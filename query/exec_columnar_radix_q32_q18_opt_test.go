@@ -1667,6 +1667,31 @@ func TestRadixPhase1L1StagePoolAndBitFilterCensus(t *testing.T) {
 	if got := collector.activeHTMem.Load(); got != 0 {
 		t.Fatalf("activeHTMem leak: %d", got)
 	}
+
+	// Verify errCensusBitFilterDense early-abort when duplicate density exceeds radixCensusBitFilterMaxSeen2Bits.
+	bfDense := acquireRadixCensusBitFilter()
+	if !bfDense.prepare(65536, 4<<20, mem) {
+		t.Fatal("bfDense.prepare failed")
+	}
+	denseChunk := make([]byte, 0, (radixCensusBitFilterMaxSeen2Bits+100)*2*32)
+	for i := uint64(1); i <= radixCensusBitFilterMaxSeen2Bits+100; i++ {
+		k := (i * mul) & radixHashPayloadMask
+		hdr := (uint64(radixPackedI32PairFlag) << 56) | k
+		binary.LittleEndian.PutUint64(rec[0:8], hdr)
+		binary.LittleEndian.PutUint64(rec[8:16], k)
+		binary.LittleEndian.PutUint64(rec[16:24], k*3)
+		binary.LittleEndian.PutUint64(rec[24:32], 1)
+		denseChunk = append(denseChunk, rec[:]...)
+		denseChunk = append(denseChunk, rec[:]...)
+	}
+	samples = samples[:0]
+	if err := bfDense.markChunkInt64Pair(context.Background(), denseChunk, 5, 0, 0, true, 10, &samples, mem); !errors.Is(err, errCensusBitFilterDense) {
+		t.Fatalf("expected errCensusBitFilterDense on duplicate-heavy chunk, got %v", err)
+	}
+	releaseRadixCensusBitFilter(bfDense, mem)
+	if got := collector.activeHTMem.Load(); got != 0 {
+		t.Fatalf("activeHTMem leak after dense abort: %d", got)
+	}
 }
 
 func BenchmarkQ32Q18Realistic_1M(b *testing.B) {

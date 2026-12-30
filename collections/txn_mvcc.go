@@ -11691,9 +11691,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			rollbackBackupRLS()
 		}
 		if err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err) {
-			for _, spec := range swapState.swaps {
-				if spec.ClearReplacementRLSIncarnation != 0 {
-					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
+			for i, spec := range swapState.swaps {
+				clearInc := spec.ClearReplacementRLSIncarnation
+				if clearInc == 0 && i < len(swapInstalled) {
+					clearInc = swapInstalled[i].installedIncarnation()
+				}
+				if clearInc != 0 {
+					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, clearInc)
+					restoreSwapBackupRLSPolicyForDBIncarnation(m.rawBackendDB(), spec.Replacement, clearInc)
 				}
 				if spec.ReplacementLease != nil {
 					spec.ReplacementLease.consumeOnSwapPublication()
@@ -12677,9 +12682,14 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			swapOutcome.Installed = swapInstalled
 			swapState.result = swapOutcome
 			if replayIntent == nil && (publishErr == nil || swapOutcome.Published) {
-				for _, spec := range swapState.swaps {
-					if spec.ClearReplacementRLSIncarnation != 0 {
-						m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
+				for i, spec := range swapState.swaps {
+					clearInc := spec.ClearReplacementRLSIncarnation
+					if clearInc == 0 && i < len(swapInstalled) {
+						clearInc = swapInstalled[i].installedIncarnation()
+					}
+					if clearInc != 0 {
+						m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, clearInc)
+						restoreSwapBackupRLSPolicyForDBIncarnation(m.rawBackendDB(), spec.Replacement, clearInc)
 					}
 					if spec.ReplacementLease != nil {
 						spec.ReplacementLease.consumeOnSwapPublication()

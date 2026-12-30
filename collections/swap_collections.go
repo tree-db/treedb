@@ -383,6 +383,13 @@ func (s CollectionSwapInstalledState) BackupIncarnation() uint64 {
 	return s.legacyBackupIncarnation
 }
 
+func (s CollectionSwapInstalledState) installedIncarnation() uint64 {
+	if s.native {
+		return s.nativeIncarnation
+	}
+	return s.legacyIncarnation
+}
+
 // CanSwapCollectionMeta reports whether meta is eligible for atomic
 // SwapCollections / RenameCollection catalog swaps.
 func CanSwapCollectionMeta(meta CollectionMeta) bool {
@@ -1086,9 +1093,14 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		}
 		outcome.Installed = installedStates
 		if replay == nil && (publishErr == nil || outcome.Published) {
-			for _, spec := range swaps {
-				if spec.ClearReplacementRLSIncarnation != 0 {
-					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
+			for i, spec := range swaps {
+				clearInc := spec.ClearReplacementRLSIncarnation
+				if clearInc == 0 && i < len(installedStates) {
+					clearInc = installedStates[i].installedIncarnation()
+				}
+				if clearInc != 0 {
+					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, clearInc)
+					restoreSwapBackupRLSPolicyForDBIncarnation(m.rawBackendDB(), spec.Replacement, clearInc)
 				}
 				if spec.ReplacementLease != nil {
 					spec.ReplacementLease.consumeOnSwapPublication()
@@ -1796,16 +1808,23 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 		if err != nil && !outcome.Published && !outcome.Ambiguous {
 			rollbackBackupRLS()
 		}
-		if owner != nil && (err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err)) {
-			for _, spec := range swaps {
-				if spec.ClearReplacementRLSIncarnation != 0 {
-					owner.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
+		if err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err) {
+			for i, spec := range swaps {
+				clearInc := spec.ClearReplacementRLSIncarnation
+				if clearInc == 0 && i < len(installedStates) {
+					clearInc = installedStates[i].installedIncarnation()
+				}
+				if clearInc != 0 {
+					if owner != nil {
+						owner.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, clearInc)
+					}
+					restoreSwapBackupRLSPolicyForDBIncarnation(m.db, spec.Replacement, clearInc)
 				}
 				if spec.ReplacementLease != nil {
 					spec.ReplacementLease.consumeOnSwapPublication()
 				}
 			}
-			if csCaptured {
+			if owner != nil && csCaptured {
 				owner.emitSwapCollectionChangeEvents(swaps, installedStates)
 			}
 		}

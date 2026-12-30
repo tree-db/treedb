@@ -2716,5 +2716,47 @@ func TestDocAlter_AutocommitAndTxDomainDefaultNotNullParity(t *testing.T) {
 		if !bytes.Contains(afterDJ, []byte(deepVal)) || !bytes.Contains(afterDJ, []byte(`"st1":"ready"`)) || !bytes.Contains(afterDJ, []byte(`"st2":"ready"`)) {
 			t.Fatalf("deep JSON sibling or domain defaults missing after backfill: len=%d", len(afterDJ))
 		}
+
+		// 5. Codex P1 regression: tx-only ALTER ADD COLUMN with a domain type
+		//    must count staged reservedTypesCollection writes in hasOtherCommittedWork
+		//    so an ambiguous post-publication error without CommitPublicationAccepted
+		//    does NOT reverse the catalog swap while leaving published domain bindings.
+		if _, err := db2.ExecContext(ctx, `CREATE DOMAIN pos_score_dom AS INT DEFAULT 7 CHECK (VALUE > 0)`); err != nil {
+			t.Fatalf("CREATE DOMAIN pos_score_dom: %v", err)
+		}
+		if _, err := db2.ExecContext(ctx, `CREATE TABLE doc_dom_ambig (id INT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE doc_dom_ambig: %v", err)
+		}
+		if _, err := db2.ExecContext(ctx, `INSERT INTO doc_dom_ambig (id) VALUES (1)`); err != nil {
+			t.Fatalf("INSERT doc_dom_ambig: %v", err)
+		}
+		txDomAmbig, err := db2.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx txDomAmbig: %v", err)
+		}
+		if _, err := txDomAmbig.ExecContext(ctx, `ALTER TABLE doc_dom_ambig ADD COLUMN score pos_score_dom NOT NULL`); err != nil {
+			_ = txDomAmbig.Rollback()
+			t.Fatalf("txDomAmbig ALTER ADD COLUMN pos_score_dom: %v", err)
+		}
+		restoreHook := tdbsql.SetSwapCollectionsAfterPublishErrHookForTest(func(_ []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error) {
+			return collections.SwapCollectionsResult{Published: true}, collections.ErrCommitAmbiguous
+		})
+		commitErr := txDomAmbig.Commit()
+		restoreHook()
+		if !errors.Is(commitErr, collections.ErrCommitAmbiguous) {
+			t.Fatalf("txDomAmbig.Commit() = %v, want ErrCommitAmbiguous", commitErr)
+		}
+		// Because storage publication happened alongside reservedTypesCollection writes,
+		// the swap MUST remain installed (matching the published domain binding).
+		var gotScore int
+		if err := db2.QueryRowContext(ctx, `SELECT score FROM doc_dom_ambig WHERE id = 1`).Scan(&gotScore); err != nil {
+			t.Fatalf("SELECT score after ambiguous published domain swap (swap erroneously reversed?): %v", err)
+		}
+		if gotScore != 7 {
+			t.Fatalf("score after ambiguous published domain swap = %d, want 7", gotScore)
+		}
+		if _, err := db2.ExecContext(ctx, `INSERT INTO doc_dom_ambig (id, score) VALUES (2, -5)`); err == nil {
+			t.Fatalf("expected domain CHECK constraint to reject score=-5 after published domain swap")
+		}
 	})
 }

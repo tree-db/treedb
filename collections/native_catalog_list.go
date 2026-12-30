@@ -43,17 +43,19 @@ func (m *NativeJSONManager) listCollectionsBounded(maxCollections int) (out []Co
 		capHint = maxCollections
 	}
 	out = make([]CollectionMeta, 0, capHint)
+	visited := 0
 	base.names.Scan(func(_ string, collection *nativeCollectionState) bool {
+		if maxCollections > 0 && visited >= maxCollections {
+			return false
+		}
+		visited++
 		if collection.schema.meta.PrivateStaging {
 			return true
-		}
-		if maxCollections > 0 && len(out) >= maxCollections {
-			truncated = true
-			return false
 		}
 		out = append(out, *collection.schema.meta.copy())
 		return true
 	})
+	truncated = maxCollections > 0 && visited < base.names.Len()
 	return out, truncated, nil
 }
 

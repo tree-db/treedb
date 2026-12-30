@@ -8,11 +8,13 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
 )
 
 const (
@@ -267,6 +269,115 @@ type swapBackupRLSBinding struct {
 	token       uint64
 	incarnation uint64
 	prev        RLSPolicy
+	hadSlot     bool
+}
+
+type swapBackupRLSKey struct {
+	db          *backenddb.DB
+	name        string
+	incarnation uint64
+}
+
+var (
+	swapBackupRLSRegistryMu sync.Mutex
+	swapBackupRLSRegistry   = make(map[swapBackupRLSKey][]*CollectionManager)
+)
+
+func registerSwapBackupRLSManager(db *backenddb.DB, name string, incarnation uint64, m *CollectionManager) {
+	if db == nil || name == "" || incarnation == 0 || m == nil {
+		return
+	}
+	key := swapBackupRLSKey{db: db, name: name, incarnation: incarnation}
+	swapBackupRLSRegistryMu.Lock()
+	list := swapBackupRLSRegistry[key]
+	found := false
+	for _, existing := range list {
+		if existing == m {
+			found = true
+			break
+		}
+	}
+	if !found {
+		swapBackupRLSRegistry[key] = append(list, m)
+	}
+	swapBackupRLSRegistryMu.Unlock()
+}
+
+func unregisterSwapBackupRLSManager(db *backenddb.DB, name string, incarnation uint64, m *CollectionManager) {
+	if db == nil || name == "" || incarnation == 0 || m == nil {
+		return
+	}
+	key := swapBackupRLSKey{db: db, name: name, incarnation: incarnation}
+	swapBackupRLSRegistryMu.Lock()
+	list := swapBackupRLSRegistry[key]
+	for i := 0; i < len(list); {
+		if list[i] == m {
+			list[i] = list[len(list)-1]
+			list[len(list)-1] = nil
+			list = list[:len(list)-1]
+			continue
+		}
+		i++
+	}
+	if len(list) == 0 {
+		delete(swapBackupRLSRegistry, key)
+	} else {
+		swapBackupRLSRegistry[key] = list
+	}
+	swapBackupRLSRegistryMu.Unlock()
+}
+
+func restoreSwapBackupRLSPolicyForDBIncarnation(db *backenddb.DB, name string, incarnation uint64) {
+	if db == nil || name == "" || incarnation == 0 {
+		return
+	}
+	key := swapBackupRLSKey{db: db, name: name, incarnation: incarnation}
+	swapBackupRLSRegistryMu.Lock()
+	list := swapBackupRLSRegistry[key]
+	delete(swapBackupRLSRegistry, key)
+	swapBackupRLSRegistryMu.Unlock()
+	for _, mgr := range list {
+		if mgr != nil {
+			mgr.restoreSwapBackupRLSPolicyByIncarnation(name, incarnation)
+		}
+	}
+}
+
+func (m *CollectionManager) clearSwapBackupRLSRegistry() {
+	if m == nil {
+		return
+	}
+	db := m.rawBackendDB()
+	m.rlsMu.Lock()
+	if len(m.swapBackupRLS) == 0 {
+		m.rlsMu.Unlock()
+		return
+	}
+	type entry struct {
+		name string
+		inc  uint64
+	}
+	entries := make([]entry, 0, len(m.swapBackupRLS))
+	for name, b := range m.swapBackupRLS {
+		if b.incarnation != 0 {
+			entries = append(entries, entry{name: name, inc: b.incarnation})
+		}
+	}
+	m.rlsMu.Unlock()
+	for _, e := range entries {
+		unregisterSwapBackupRLSManager(db, e.name, e.inc, m)
+	}
+}
+
+func (m *CollectionManager) recomputeRLSAnyEnabledLocked() {
+	anyEnabled := false
+	for _, s := range m.rlsPolicies {
+		if s != nil && s.enabled.Load() {
+			anyEnabled = true
+			break
+		}
+	}
+	m.rlsAnyEnabled.Store(anyEnabled)
 }
 
 func (m *CollectionManager) setCollectionRLSPolicyLocked(name string, norm RLSPolicy) {
@@ -279,14 +390,19 @@ func (m *CollectionManager) setCollectionRLSPolicyLocked(name string, norm RLSPo
 		m.rlsPolicies[name] = slot
 	}
 	slot.store(norm)
-	anyEnabled := false
-	for _, s := range m.rlsPolicies {
-		if s.enabled.Load() {
-			anyEnabled = true
-			break
-		}
+	m.recomputeRLSAnyEnabledLocked()
+}
+
+func (m *CollectionManager) restoreSwapBackupRLSBindingLocked(name string, b swapBackupRLSBinding) {
+	if b.hadSlot {
+		m.setCollectionRLSPolicyLocked(name, b.prev)
+		return
 	}
-	m.rlsAnyEnabled.Store(anyEnabled)
+	if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
+		slot.store(RLSPolicy{})
+		delete(m.rlsPolicies, name)
+	}
+	m.recomputeRLSAnyEnabledLocked()
 }
 
 func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolicy, incarnation uint64) uint64 {
@@ -294,12 +410,25 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 		return 0
 	}
 	norm := normalizeRLSPolicy(policy)
+	db := m.rawBackendDB()
+	var oldInc uint64
 	m.rlsMu.Lock()
 	var prev RLSPolicy
-	if existing, ok := m.swapBackupRLS[name]; ok && incarnation != 0 && existing.incarnation == incarnation {
-		prev = existing.prev
+	var hadSlot bool
+	if existing, ok := m.swapBackupRLS[name]; ok {
+		if incarnation != 0 && existing.incarnation == incarnation {
+			prev = existing.prev
+			hadSlot = existing.hadSlot
+		} else {
+			oldInc = existing.incarnation
+			if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
+				prev = slot.load()
+				hadSlot = true
+			}
+		}
 	} else if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
 		prev = slot.load()
+		hadSlot = true
 	}
 	m.setCollectionRLSPolicyLocked(name, norm)
 	m.swapBackupRLSSeq++
@@ -311,8 +440,15 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 		token:       tok,
 		incarnation: incarnation,
 		prev:        prev,
+		hadSlot:     hadSlot,
 	}
 	m.rlsMu.Unlock()
+	if oldInc != 0 && oldInc != incarnation {
+		unregisterSwapBackupRLSManager(db, name, oldInc, m)
+	}
+	if incarnation != 0 {
+		registerSwapBackupRLSManager(db, name, incarnation, m)
+	}
 	return tok
 }
 
@@ -320,28 +456,36 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByToken(name string, token
 	if m == nil || name == "" || token == 0 {
 		return
 	}
+	db := m.rawBackendDB()
 	m.rlsMu.Lock()
-	defer m.rlsMu.Unlock()
 	b, ok := m.swapBackupRLS[name]
 	if !ok || b.token != token {
+		m.rlsMu.Unlock()
 		return
 	}
 	delete(m.swapBackupRLS, name)
-	m.setCollectionRLSPolicyLocked(name, b.prev)
+	m.restoreSwapBackupRLSBindingLocked(name, b)
+	m.rlsMu.Unlock()
+	if b.incarnation != 0 {
+		unregisterSwapBackupRLSManager(db, name, b.incarnation, m)
+	}
 }
 
 func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string, incarnation uint64) {
 	if m == nil || name == "" || incarnation == 0 {
 		return
 	}
+	db := m.rawBackendDB()
 	m.rlsMu.Lock()
-	defer m.rlsMu.Unlock()
 	b, ok := m.swapBackupRLS[name]
 	if !ok || b.incarnation == 0 || b.incarnation != incarnation {
+		m.rlsMu.Unlock()
 		return
 	}
 	delete(m.swapBackupRLS, name)
-	m.setCollectionRLSPolicyLocked(name, b.prev)
+	m.restoreSwapBackupRLSBindingLocked(name, b)
+	m.rlsMu.Unlock()
+	unregisterSwapBackupRLSManager(db, name, incarnation, m)
 }
 
 // SetCollectionRLSPolicy sets the RLS policy for a named collection on this
@@ -352,10 +496,18 @@ func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy
 		return
 	}
 	norm := normalizeRLSPolicy(policy)
+	db := m.rawBackendDB()
 	m.rlsMu.Lock()
-	delete(m.swapBackupRLS, name)
+	var oldInc uint64
+	if b, ok := m.swapBackupRLS[name]; ok {
+		oldInc = b.incarnation
+		delete(m.swapBackupRLS, name)
+	}
 	m.setCollectionRLSPolicyLocked(name, norm)
 	m.rlsMu.Unlock()
+	if oldInc != 0 {
+		unregisterSwapBackupRLSManager(db, name, oldInc, m)
+	}
 }
 
 // CollectionRLSPolicy returns the effective RLS policy for a named collection.

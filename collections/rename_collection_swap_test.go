@@ -4217,6 +4217,148 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 			if !ownerFenceCol.Meta().PrivateStaging {
 				t.Fatalf("ownerFenceCol DropIndex wiped PrivateStaging=false in %s", mode)
 			}
+
+			// 2h. Autoreview regressions:
+			//     (1) Native ListCollectionsBounded counts private staging entries
+			//         against the inspection limit and sets truncated accurately.
+			//     (2) Temporary backup RLS slots are removed (not retained as
+			//         disabled tombstones) when no prior policy existed.
+			//     (3) Cross-manager DropCollection (including NativeJSONManager.DropCollection)
+			//         and cross-manager reverse swap restore temporary backup RLS on
+			//         the originating manager without overwriting explicit policy changes.
+			if !legacy {
+				privMgr, _, cleanupPrivOnly := openSwapTestManager(t, false)
+				defer cleanupPrivOnly()
+				_, _, _, pl1, err := privMgr.CreatePrivateStagingCollection(CollectionMeta{
+					Name:    "priv_only_1",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				})
+				if err != nil {
+					t.Fatalf("CreatePrivateStagingCollection priv_only_1: %v", err)
+				}
+				defer func() { _, _ = pl1.Drop() }()
+				_, _, _, pl2, err := privMgr.CreatePrivateStagingCollection(CollectionMeta{
+					Name:    "priv_only_2",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				})
+				if err != nil {
+					t.Fatalf("CreatePrivateStagingCollection priv_only_2: %v", err)
+				}
+				defer func() { _, _ = pl2.Drop() }()
+				metas, trunc, err := privMgr.ListCollectionsBounded(1)
+				if err != nil {
+					t.Fatalf("ListCollectionsBounded(1) on private-only catalog: %v", err)
+				}
+				if len(metas) != 0 || !trunc {
+					t.Fatalf("ListCollectionsBounded(1) on 2 private-only entries = (len=%d, trunc=%v), want (0, true)", len(metas), trunc)
+				}
+			}
+
+			// Temporary RLS slot cleanup: repeated bind + restore removes temporary-only slots.
+			mgrA, _, cleanupRls := openSwapTestManager(t, legacy)
+			defer cleanupRls()
+			mgrB := NewCollectionManager(mgrA.backingDB())
+			defer func() { _ = mgrB.Close() }()
+			for i := 0; i < 5; i++ {
+				bName := fmt.Sprintf("tmp_rls_bak_%d", i)
+				tok := mgrA.bindSwapBackupRLSPolicy(bName, RLSPolicy{Enabled: true, TenantField: "tenant"}, uint64(100+i))
+				// Same-incarnation rebind preserves hadSlot=false.
+				tok2 := mgrA.bindSwapBackupRLSPolicy(bName, RLSPolicy{Enabled: true, TenantField: "tenant2"}, uint64(100+i))
+				if i%2 == 0 {
+					mgrA.restoreSwapBackupRLSPolicyByToken(bName, tok2)
+					_ = tok
+				} else {
+					mgrA.restoreSwapBackupRLSPolicyByIncarnation(bName, uint64(100+i))
+				}
+			}
+			mgrA.rlsMu.RLock()
+			slotCount := len(mgrA.rlsPolicies)
+			mgrA.rlsMu.RUnlock()
+			if slotCount != 0 || mgrA.rlsAnyEnabled.Load() {
+				t.Fatalf("temporary-only RLS slots leaked in %s: slots=%d anyEnabled=%v", mode, slotCount, mgrA.rlsAnyEnabled.Load())
+			}
+
+			// Cross-manager drop restores originating manager's temporary backup RLS.
+			if _, err := mgrA.CreateCollection(&CollectionMeta{Name: "xmgr_tgt", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection xmgr_tgt: %v", err)
+			}
+			if _, err := mgrA.CreateCollection(&CollectionMeta{Name: "xmgr_repl", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection xmgr_repl: %v", err)
+			}
+			mgrA.SetCollectionRLSPolicy("xmgr_tgt", RLSPolicy{Enabled: true, TenantField: "tenant"})
+			swapResX, err := mgrA.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "xmgr_tgt",
+				Replacement:               "xmgr_repl",
+				Backup:                    "xmgr_bak",
+				PreserveTargetRLSOnBackup: true,
+			}})
+			if err != nil {
+				t.Fatalf("mgrA SwapCollections xmgr_bak in %s: %v", mode, err)
+			}
+			if !mgrA.CollectionRLSPolicy("xmgr_bak").Enabled {
+				t.Fatalf("expected mgrA temporary RLS enabled on xmgr_bak in %s", mode)
+			}
+			if !legacy {
+				// Direct NativeJSONManager.DropCollection (nil owner) must restore mgrA's RLS.
+				if dropped, dErr := mgrB.nativeJSON.DropCollection("xmgr_bak"); dErr != nil || !dropped {
+					t.Fatalf("nativeJSON.DropCollection xmgr_bak = (%v, %v)", dropped, dErr)
+				}
+			} else {
+				if dropped, dErr := mgrB.DropCollection("xmgr_bak"); dErr != nil || !dropped {
+					t.Fatalf("mgrB.DropCollection xmgr_bak = (%v, %v)", dropped, dErr)
+				}
+			}
+			if mgrA.CollectionRLSPolicy("xmgr_bak").Enabled {
+				t.Fatalf("cross-manager drop failed to restore originating mgrA backup RLS in %s", mode)
+			}
+
+			// Cross-manager reverse swap restores originating manager's temporary backup RLS,
+			// while explicit SetCollectionRLSPolicy on the backup name is NOT overwritten.
+			if _, err := mgrA.CreateCollection(&CollectionMeta{Name: "xmgr_repl2", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection xmgr_repl2: %v", err)
+			}
+			if _, err := mgrA.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "xmgr_tgt",
+				Replacement:               "xmgr_repl2",
+				Backup:                    "xmgr_bak2",
+				PreserveTargetRLSOnBackup: true,
+			}}); err != nil {
+				t.Fatalf("mgrA SwapCollections xmgr_bak2 in %s: %v", mode, err)
+			}
+			if !mgrA.CollectionRLSPolicy("xmgr_bak2").Enabled {
+				t.Fatalf("expected mgrA temporary RLS enabled on xmgr_bak2 in %s", mode)
+			}
+			if _, err := mgrB.SwapCollections([]CollectionSwapSpec{{
+				Target:      "xmgr_tgt",
+				Replacement: "xmgr_bak2",
+			}}); err != nil {
+				t.Fatalf("mgrB reverse SwapCollections xmgr_bak2 in %s: %v", mode, err)
+			}
+			if mgrA.CollectionRLSPolicy("xmgr_bak2").Enabled {
+				t.Fatalf("cross-manager reverse swap failed to restore mgrA backup RLS in %s", mode)
+			}
+
+			// Explicit policy change must NOT be overwritten by cross-manager drop.
+			if _, err := mgrA.CreateCollection(&CollectionMeta{Name: "xmgr_repl3", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}); err != nil {
+				t.Fatalf("CreateCollection xmgr_repl3: %v", err)
+			}
+			if _, err := mgrA.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "xmgr_tgt",
+				Replacement:               "xmgr_repl3",
+				Backup:                    "xmgr_bak3",
+				PreserveTargetRLSOnBackup: true,
+			}}); err != nil {
+				t.Fatalf("mgrA SwapCollections xmgr_bak3 in %s: %v", mode, err)
+			}
+			explicitPol := RLSPolicy{Enabled: true, TenantField: "explicit_org"}
+			mgrA.SetCollectionRLSPolicy("xmgr_bak3", explicitPol)
+			if dropped, dErr := mgrB.DropCollection("xmgr_bak3"); dErr != nil || !dropped {
+				t.Fatalf("mgrB.DropCollection xmgr_bak3 = (%v, %v)", dropped, dErr)
+			}
+			if got := mgrA.CollectionRLSPolicy("xmgr_bak3"); !got.Enabled || got.TenantField != "explicit_org" {
+				t.Fatalf("cross-manager drop overwrote explicit policy in %s: got %+v", mode, got)
+			}
+			_ = swapResX
 		})
 	}
 }

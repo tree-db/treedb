@@ -370,6 +370,7 @@ func (m *CollectionManager) dropCollectionInternal(name string, replay *backendd
 	if publishErr != nil {
 		if liveInc != 0 && backenddb.CommitPublicationAccepted(publishErr) {
 			m.restoreSwapBackupRLSPolicyByIncarnation(name, liveInc)
+			restoreSwapBackupRLSPolicyForDBIncarnation(m.rawBackendDB(), name, liveInc)
 		}
 		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
 			if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
@@ -383,6 +384,7 @@ func (m *CollectionManager) dropCollectionInternal(name string, replay *backendd
 	}
 	if liveInc != 0 {
 		m.restoreSwapBackupRLSPolicyByIncarnation(name, liveInc)
+		restoreSwapBackupRLSPolicyForDBIncarnation(m.rawBackendDB(), name, liveInc)
 	}
 
 	// Tombstones are now published. Mark every retiring domain dropped and
@@ -754,8 +756,11 @@ func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name st
 		}
 	}
 	if err != nil {
-		if owner != nil && existing.incarnation != 0 && (result.LogicalInstalled || backenddb.CommitPublicationAccepted(err)) {
-			owner.restoreSwapBackupRLSPolicyByIncarnation(name, existing.incarnation)
+		if existing.incarnation != 0 && (result.LogicalInstalled || backenddb.CommitPublicationAccepted(err)) {
+			if owner != nil {
+				owner.restoreSwapBackupRLSPolicyByIncarnation(name, existing.incarnation)
+			}
+			restoreSwapBackupRLSPolicyForDBIncarnation(m.db, name, existing.incarnation)
 		}
 		if result.Assigned || result.LogicalInstalled {
 			return result.LogicalInstalled, false, false, detachBackgroundColumnCompactionWithSchemaFence(m.db, name), commitAmbiguousError("native collection drop completion", err)
@@ -772,8 +777,11 @@ func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name st
 		}
 		return false, false, false, nil, err
 	}
-	if owner != nil && existing.incarnation != 0 {
-		owner.restoreSwapBackupRLSPolicyByIncarnation(name, existing.incarnation)
+	if existing.incarnation != 0 {
+		if owner != nil {
+			owner.restoreSwapBackupRLSPolicyByIncarnation(name, existing.incarnation)
+		}
+		restoreSwapBackupRLSPolicyForDBIncarnation(m.db, name, existing.incarnation)
 	}
 	m.openCache.Delete(name)
 	detachedBgWorker = detachBackgroundColumnCompactionWithSchemaFence(m.db, name)

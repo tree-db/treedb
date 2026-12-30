@@ -2573,29 +2573,15 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				ClearReplacementRLSIncarnation: stagedSwaps[i].tempIncarnation,
 			}
 		}
-		// Track whether this combined commit also includes co-committed DML on
-		// other collections or newly created tables in Phase 1. If a combined
-		// commit returns a published/ambiguous error without
-		// CommitPublicationAccepted, we must NOT reverse only the catalog swaps
-		// or drop newly created tables (which would leave other tables' DML
-		// half-committed).
 		swappedTargetNames := make(map[string]bool, len(stagedSwaps))
 		for _, s := range stagedSwaps {
 			swappedTargetNames[s.table] = true
 		}
-		hasOtherCommittedWork := len(undoFns) > 0
-		if !hasOtherCommittedWork {
-			for _, tblName := range tx.PendingWriteCollections() {
-				if !droppedSet[tblName] && !swappedTargetNames[tblName] {
-					hasOtherCommittedWork = true
-					break
-				}
-			}
-		}
 		// Stage domain/user-type column bindings for swapped tables directly into
-		// tx so they publish atomically in the same storage transaction as the
-		// collection swaps (no window where ALTER ADD COLUMN commits without its
-		// domain binding).
+		// tx BEFORE computing hasOtherCommittedWork so they publish atomically in
+		// the same storage transaction as the collection swaps and so ambiguous
+		// publication errors cannot selectively reverse only the catalog swaps
+		// while leaving published domain bindings intact.
 		for tbl, cols := range typeBindings {
 			if droppedSet[tbl] || !swappedTargetNames[tbl] {
 				continue
@@ -2617,6 +2603,21 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			} else if rErr == nil {
 				if _, iErr := tx.Insert(reservedTypesCollection, key, payload); iErr == nil {
 					atomicSwappedTypeBindings[tbl] = true
+				}
+			}
+		}
+		// Track whether this combined commit also includes co-committed DML on
+		// other collections (including staged domain/type bindings) or newly
+		// created tables in Phase 1. If a combined commit returns a
+		// published/ambiguous error without CommitPublicationAccepted, we must
+		// NOT reverse only the catalog swaps or drop newly created tables (which
+		// would leave other tables' DML or domain metadata half-committed).
+		hasOtherCommittedWork := len(undoFns) > 0 || len(atomicSwappedTypeBindings) > 0
+		if !hasOtherCommittedWork {
+			for _, tblName := range tx.PendingWriteCollections() {
+				if !droppedSet[tblName] && !swappedTargetNames[tblName] {
+					hasOtherCommittedWork = true
+					break
 				}
 			}
 		}

@@ -4789,6 +4789,21 @@ func (p *radixGroupByPlan) localPreAggBytes(buckets, maxEntries int) int64 {
 	return n
 }
 
+func (lp *radixLocalPreAgg) retainedCapBytes() int64 {
+	if lp == nil {
+		return 0
+	}
+	return int64(cap(lp.slotMeta))*2 +
+		int64(cap(lp.slots))*2 +
+		int64(cap(lp.flatI64))*16 +
+		int64(cap(lp.entI64))*int64(unsafe.Sizeof(radixEntryI64{})) +
+		int64(cap(lp.entPair))*int64(unsafe.Sizeof(radixEntryI64Pair{})) +
+		int64(cap(lp.entI64Dict))*int64(unsafe.Sizeof(radixLocalEntryI64Dict{})) +
+		int64(cap(lp.entI64I64Dict))*int64(unsafe.Sizeof(radixLocalEntryI64I64Dict{})) +
+		int64(cap(lp.counts))*8 +
+		int64(cap(lp.aggs))*radixAggStateBytes
+}
+
 func chooseRadixLocalPreAggSize(plan *radixGroupByPlan, budget int64) (buckets, maxEntries int, ok bool) {
 	buckets = radixLocalPreAggBuckets
 	maxEntries = radixLocalPreAggMaxEntries
@@ -4813,14 +4828,26 @@ func acquireRadixLocalPreAgg(plan *radixGroupByPlan, sem NullSemantics, budget i
 	var lp *radixLocalPreAgg
 	if useFlat {
 		if v := radixLocalPreAggFlatI64Pool.Get(); v != nil {
-			lp = v.(*radixLocalPreAgg)
-		} else {
+			cand := v.(*radixLocalPreAgg)
+			if budget >= 0 && cand.retainedCapBytes() > budget {
+				radixLocalPreAggFlatI64Pool.Put(cand)
+			} else {
+				lp = cand
+			}
+		}
+		if lp == nil {
 			lp = &radixLocalPreAgg{}
 		}
 	} else {
 		if v := radixLocalPreAggPool.Get(); v != nil {
-			lp = v.(*radixLocalPreAgg)
-		} else {
+			cand := v.(*radixLocalPreAgg)
+			if budget >= 0 && cand.retainedCapBytes() > budget {
+				radixLocalPreAggPool.Put(cand)
+			} else {
+				lp = cand
+			}
+		}
+		if lp == nil {
 			lp = &radixLocalPreAgg{}
 		}
 	}
@@ -5353,11 +5380,7 @@ func (w *radixPhase1Worker) flushLocalPreAggDictPart(
 	} else {
 		hashBudget := budget
 		if hashBudget >= 0 {
-			buckets := len(lp.slotMeta)
-			if lp.isFlatI64 {
-				buckets = len(lp.flatI64)
-			}
-			if used := plan.localPreAggBytes(buckets, lp.maxEntries); used >= hashBudget {
+			if used := lp.retainedCapBytes(); used >= hashBudget {
 				hashBudget = 0
 			} else {
 				hashBudget -= used
@@ -16879,6 +16902,16 @@ func (b *radixBatchComputedLUTs) syncOpenScatterCursors(w *radixPhase1Worker) {
 	}
 }
 
+func (w *radixPhase1Worker) computedLUTRetainedBytes() int64 {
+	var total int64
+	for i := range w.extractVals {
+		total += int64(cap(w.extractVals[i])) * 8
+		total += int64(cap(w.extractNull[i]))
+		total += int64(cap(w.extractValsI8[i]))
+	}
+	return total
+}
+
 func (w *radixPhase1Worker) releaseComputedLUTSlot(i int) {
 	w.extractVals[i] = nil
 	w.extractNull[i] = nil
@@ -16910,11 +16943,7 @@ func prepareRadixBatchComputedLUTsWithBudget(
 		}
 		var otherBytes int64
 		if w.localPreAgg != nil {
-			buckets := len(w.localPreAgg.slotMeta)
-			if w.localPreAgg.isFlatI64 {
-				buckets = len(w.localPreAgg.flatI64)
-			}
-			otherBytes += plan.localPreAggBytes(buckets, w.localPreAgg.maxEntries)
+			otherBytes += w.localPreAgg.retainedCapBytes()
 		}
 		for j := range w.extractVals {
 			if j == slot {
@@ -17308,7 +17337,15 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 	// LIMIT mode where direct hash filtering rejects ~97% of rows immediately.
 	startRow := 0
 	if plan.supportsLocalPreAgg && !isSampled && (w.localPreAgg == nil || !w.localPreAgg.disabled) {
-		done, sr, remM, err := cp.tryLocalPreAggBatch(ctx, plan, batch, w, store, shift, perWorkerPreAggBudget, hasExtLUT, hasExtLUTNull, preparedLUTs, filtered, matched)
+		localPreAggBudget := perWorkerPreAggBudget
+		if localPreAggBudget >= 0 {
+			if lutBytes := w.computedLUTRetainedBytes(); lutBytes >= localPreAggBudget {
+				localPreAggBudget = 0
+			} else {
+				localPreAggBudget -= lutBytes
+			}
+		}
+		done, sr, remM, err := cp.tryLocalPreAggBatch(ctx, plan, batch, w, store, shift, localPreAggBudget, hasExtLUT, hasExtLUTNull, preparedLUTs, filtered, matched)
 		if err != nil {
 			return err
 		}

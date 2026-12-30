@@ -4113,4 +4113,79 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 			t.Fatalf("expected row-by-row dict DATE_TRUNC invalid timestamp to set fallback=true")
 		}
 	})
+
+	t.Run("ComputedLUTAndLazyLocalPreAggShareSinglePerWorkerBudget", func(t *testing.T) {
+		// Both the computed-key LUT (512 * 9 = 4608 B) and the minimum flat
+		// localPreAgg table (256 * 16 = 4096 B) fit individually in a 6 KiB
+		// per-worker budget, but NOT together (8704 B > 6144 B). Combined
+		// retained backing capacities must never exceed perWorkerPreAggBudget,
+		// and oversized pooled localPreAgg tables must not bypass the cap.
+		const workerBudget = int64(6 << 10)
+		plan := &radixGroupByPlan{
+			shape:               radixShapeInt64,
+			numIntKeys:          1,
+			countStarOnly:       true,
+			packHashMask:        true,
+			keyOffset:           8,
+			fixedBytes:          16,
+			supportsLocalPreAgg: true,
+			intKeys: [2]radixIntKeySource{{
+				colSlot:      0,
+				isExtract:    true,
+				isStrExtract: true,
+				extractField: extractFieldDay,
+			}},
+		}
+		// Seed the flat localPreAgg pool with an oversized (full 8192-bucket = 128 KiB)
+		// table so acquireRadixLocalPreAgg must reject it under tight budgets.
+		bigPooled := acquireRadixLocalPreAgg(plan, NullSemanticsSQL, -1)
+		if bigPooled.retainedCapBytes() <= workerBudget {
+			t.Fatalf("expected unbounded pooled localPreAgg > %d B, got %d", workerBudget, bigPooled.retainedCapBytes())
+		}
+		releaseRadixLocalPreAgg(bigPooled)
+
+		dict := make([]string, 512)
+		codes := make([]uint32, 64)
+		for i := range dict {
+			dict[i] = fmt.Sprintf("2024-01-%02d 12:34:56", (i%28)+1)
+		}
+		for i := range codes {
+			codes[i] = uint32(i % 28)
+		}
+		batch := &collections.ProjectedColumnBatch{
+			Rows: 64,
+			Columns: []collections.ProjectedColumnSlice{{
+				Kind:         collections.ProjectedColumnString,
+				Dict:         dict,
+				DictCodesU32: codes,
+			}},
+		}
+		cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+		store := newRadixSpillStore(8, 64<<20, t.TempDir())
+		defer store.Close()
+		w := newRadixPhase1Worker(8, 1024, false, nil)
+		defer func() {
+			if w.localPreAgg != nil {
+				releaseRadixLocalPreAgg(w.localPreAgg)
+			}
+		}()
+		if err := cp.partitionBatchRadixWithLUTs(context.Background(), plan, batch, w, store, 61, 8, false, workerBudget, false, nil, nil, nil); err != nil {
+			t.Fatalf("partitionBatchRadixWithLUTs: %v", err)
+		}
+		totalRetained := w.computedLUTRetainedBytes() + w.localPreAgg.retainedCapBytes()
+		if totalRetained > workerBudget {
+			t.Fatalf("combined computed LUT (%d B) + localPreAgg (%d B) = %d B exceeded workerBudget=%d B",
+				w.computedLUTRetainedBytes(), w.localPreAgg.retainedCapBytes(), totalRetained, workerBudget)
+		}
+
+		// Also verify tight-budget acquisition rejects the oversized pooled table directly.
+		smallLP := acquireRadixLocalPreAgg(plan, NullSemanticsSQL, 4096)
+		defer releaseRadixLocalPreAgg(smallLP)
+		if smallLP.disabled {
+			t.Fatalf("expected minimum 4096 B flat localPreAgg to fit in 4096 B budget")
+		}
+		if got := smallLP.retainedCapBytes(); got > 4096 {
+			t.Fatalf("smallLP.retainedCapBytes()=%d exceeded 4096 B (oversized pooled buffer leaked)", got)
+		}
+	})
 }

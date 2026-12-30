@@ -3833,3 +3833,223 @@ func TestAutoreview6563644160_IndexedScanTopNStructuredBudgetAndBSONDecimal128(t
 		}
 	})
 }
+
+func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExactSliceCap(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("bson_binary_literal_dollar_key_and_mongo_mode_datetime_parity", func(t *testing.T) {
+		// PRRT_kwDOWSOVKs7KjVCG & PRRT_kwDOWSOVKs7KjVCL
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65638_bson_expr",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, _ := mgr.OpenCollection("ar65638_bson_expr")
+		binPayload := []byte(`{"$tag":"ok"}`)
+		ts := bson.DateTime(1750000000000)
+		rawDoc, err := bson.Marshal(bson.D{
+			{Key: "bin", Value: bson.Binary{Subtype: 0, Data: binPayload}},
+			{Key: "wrap", Value: bson.D{
+				{Key: "bin", Value: bson.Binary{Subtype: 0, Data: binPayload}},
+			}},
+			{Key: "a", Value: bson.D{
+				{Key: "ts", Value: ts},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), rawDoc); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+
+		// 1. Literal $tag inside BSON Binary JSON + fallback $binary.base64.
+		binPlan := query.QueryPlan{
+			CollectionName: "ar65638_bson_expr",
+			PostProject: []query.NamedExpr{
+				{Name: "fused_tag", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.bin"))), query.Lit(query.StringValue("$.$tag")))},
+				{Name: "proj_tag", Expr: query.Call("JSON_EXTRACT", query.Field("bin"), query.Lit(query.StringValue("$.$tag")))},
+				{Name: "nested_tag", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.bin.$tag")))},
+				{Name: "wrapper_b64", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.bin"))), query.Lit(query.StringValue("$.$binary.base64")))},
+				{Name: "nested_b64", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.bin.$binary.base64")))},
+			},
+		}
+		cpBin, err := query.Compile(col, mgr, binPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile binPlan: %v", err)
+		}
+		resBin, err := cpBin.Execute(ctx)
+		if err != nil || len(resBin.Rows) != 1 {
+			t.Fatalf("Execute binPlan = (rows=%d, err=%v), want (1, nil)", len(resBin.Rows), err)
+		}
+		vals := resBin.Rows[0].Values
+		if vals[0].Kind != query.KindString || vals[0].AsString() != "ok" {
+			t.Fatalf("fused $tag = %+v, want 'ok'", vals[0])
+		}
+		if vals[1].Kind != query.KindString || vals[1].AsString() != "ok" {
+			t.Fatalf("projected $tag = %+v, want 'ok'", vals[1])
+		}
+		if vals[2].Kind != query.KindString || vals[2].AsString() != "ok" {
+			t.Fatalf("nested $tag = %+v, want 'ok'", vals[2])
+		}
+		if vals[3].Kind != query.KindString || len(vals[3].AsString()) == 0 {
+			t.Fatalf("wrapper $binary.base64 = %+v, want non-empty base64 string", vals[3])
+		}
+		if vals[4].Kind != query.KindString || vals[4].AsString() != vals[3].AsString() {
+			t.Fatalf("nested $binary.base64 = %+v, want %q", vals[4], vals[3].AsString())
+		}
+
+		// 2. Mongo-mode BSON DateTime type parity between fused
+		//    JSON_EXTRACT(JSON_EXTRACT(_doc, '$.a'), '$.ts') and unfused
+		//    materialized PreProject slot a_slot = JSON_EXTRACT(_doc, '$.a')
+		//    followed by PostProject JSON_EXTRACT(a_slot, '$.ts').
+		mongoPlan := query.QueryPlan{
+			CollectionName: "ar65638_bson_expr",
+			PreProject: []query.NamedExpr{
+				{Name: "a_slot", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.a")))},
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "fused_ts", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.a"))), query.Lit(query.StringValue("$.ts")))},
+				{Name: "unfused_ts", Expr: query.Call("JSON_EXTRACT", query.Field("a_slot"), query.Lit(query.StringValue("$.ts")))},
+			},
+		}
+		cpMongo, err := query.Compile(col, mgr, mongoPlan, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile mongoPlan: %v", err)
+		}
+		resMongo, err := cpMongo.Execute(ctx)
+		if err != nil || len(resMongo.Rows) != 1 {
+			t.Fatalf("Execute mongoPlan = (rows=%d, err=%v), want (1, nil)", len(resMongo.Rows), err)
+		}
+		fusedTS := resMongo.Rows[0].Values[0]
+		unfusedTS := resMongo.Rows[0].Values[1]
+		if fusedTS.Kind != unfusedTS.Kind || fusedTS.Kind != query.KindObject {
+			t.Fatalf("Mongo-mode DateTime parity mismatch: fused=%+v (kind=%v) vs unfused=%+v (kind=%v)", fusedTS, fusedTS.Kind, unfusedTS, unfusedTS.Kind)
+		}
+	})
+
+	t.Run("topn_winner_template_v1_doc_extract_bounded_and_exact_slice_cap", func(t *testing.T) {
+		// Cross-file (query/exec.go) & PRRT_kwDOWSOVKs7KjLM0 (Codex exact cap)
+		// & PRRT_kwDOWSOVKs7KjVCP (ordered inline page cap without RemainingDecodeBytes).
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65638_tpl_topn",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection tpl: %v", err)
+		}
+		tplCol, _ := mgr.OpenCollection("ar65638_tpl_topn")
+		// Insert two rows with identical large template prefix so TemplateV1
+		// compresses the stored bytes tightly (~200B) while JSON expansion is ~16 KiB.
+		bigPrefix := strings.Repeat("template_prefix_segment_", 650)
+		for i := 1; i <= 2; i++ {
+			rawJSON := []byte(fmt.Sprintf(`{"grp":"g1","rank":%d,"small":"ok_%d","prefix":"%s"}`, i, i, bigPrefix))
+			enc, encErr := collections.EncodeTemplateV1DocumentJSON(rawJSON)
+			if encErr != nil {
+				t.Fatalf("EncodeTemplateV1DocumentJSON: %v", encErr)
+			}
+			if _, insErr := tplCol.Insert([]byte(fmt.Sprintf("t%d", i)), enc); insErr != nil {
+				t.Fatalf("Insert t%d: %v", i, insErr)
+			}
+		}
+
+		tplPlan := query.QueryPlan{
+			CollectionName: "ar65638_tpl_topn",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g1"))),
+			OrderBy:        []query.OrderBySpec{{Field: "rank", Desc: false}},
+			Limit:          1,
+			PostProject: []query.NamedExpr{
+				{Name: "small", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.small")))},
+			},
+		}
+		cpTplTight, err := query.Compile(tplCol, mgr, tplPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 4096,
+		})
+		if err != nil {
+			t.Fatalf("Compile tplTight: %v", err)
+		}
+		if _, err := cpTplTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("Top-N TemplateV1 JSON_EXTRACT(_doc, '$.small') tight 4 KiB err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		cpTplOK, err := query.Compile(tplCol, mgr, tplPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 128 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile tplOK: %v", err)
+		}
+		resTpl, err := cpTplOK.Execute(ctx)
+		if err != nil || len(resTpl.Rows) != 1 || resTpl.Rows[0].Values[0].AsString() != "ok_1" {
+			t.Fatalf("Top-N TemplateV1 128 KiB = (rows=%+v, err=%v), want [ok_1]", resTpl.Rows, err)
+		}
+
+		// Exact backing-slice cap (PRRT_kwDOWSOVKs7KjLM0): 65-element BSON array
+		// must have cap(elems) == 65 (not doubled 128).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65638_bson_exact_cap",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection exact cap: %v", err)
+		}
+		capCol, _ := mgr.OpenCollection("ar65638_bson_exact_cap")
+		arr65 := make(bson.A, 65)
+		for i := range arr65 {
+			arr65[i] = int32(i)
+		}
+		capDoc, err := bson.Marshal(bson.D{{Key: "grp", Value: "g1"}, {Key: "arr", Value: arr65}})
+		if err != nil {
+			t.Fatalf("bson.Marshal arr65: %v", err)
+		}
+		if _, err := capCol.Insert([]byte("c1"), capDoc); err != nil {
+			t.Fatalf("Insert c1: %v", err)
+		}
+		capPlan := query.QueryPlan{
+			CollectionName: "ar65638_bson_exact_cap",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g1"))),
+			PostProject:    []query.NamedExpr{{Name: "arr", Expr: query.Field("arr")}},
+		}
+		cpCap, err := query.Compile(capCol, mgr, capPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile capPlan: %v", err)
+		}
+		resCap, err := cpCap.Execute(ctx)
+		if err != nil || len(resCap.Rows) != 1 {
+			t.Fatalf("Execute capPlan = (rows=%d, err=%v), want (1, nil)", len(resCap.Rows), err)
+		}
+		if gotLen, gotCap := len(resCap.Rows[0].Values[0].Elems), cap(resCap.Rows[0].Values[0].Elems); gotLen != 65 || gotCap != 65 {
+			t.Fatalf("decoded BSON array (len=%d, cap=%d), want exact (65, 65)", gotLen, gotCap)
+		}
+	})
+}

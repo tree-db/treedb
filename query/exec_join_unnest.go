@@ -458,17 +458,31 @@ func bsonCoreValueToQueryValueOptsBounded(rv bsoncore.Value, arena *ByteArena, m
 		if !ok || len(arr) < 5 {
 			return NullValue(), fmt.Errorf("query: invalid BSON array")
 		}
+		// Count elements first with zero allocations so the exact backing slice
+		// is charged and allocated once without slice-doubling overrun.
 		body := arr[4 : len(arr)-1]
-		var elems []Value
+		var count int
+		for scan := body; len(scan) > 0; {
+			_, rest, ok := bsoncore.ReadElement(scan)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON array element")
+			}
+			scan = rest
+			count++
+		}
+		if count == 0 {
+			return ArrayValue(nil), nil
+		}
+		if err := budget.chargeBytes(int64(count) * valueElemSize); err != nil {
+			return Value{}, err
+		}
+		elems := make([]Value, 0, count)
 		for len(body) > 0 {
 			el, rest, ok := bsoncore.ReadElement(body)
 			if !ok {
 				return NullValue(), fmt.Errorf("query: invalid BSON array element")
 			}
 			body = rest
-			if err := budget.chargeBytes(valueElemSize); err != nil {
-				return Value{}, err
-			}
 			qv, err := bsonCoreValueToQueryValueOptsBounded(el.Value(), arena, mongoMode, budget)
 			if err != nil {
 				return Value{}, err
@@ -482,7 +496,24 @@ func bsonCoreValueToQueryValueOptsBounded(rv bsoncore.Value, arena *ByteArena, m
 			return NullValue(), fmt.Errorf("query: invalid BSON embedded document")
 		}
 		body := sub[4 : len(sub)-1]
-		var kv []Value
+		var count int
+		var keyBytes int64
+		for scan := body; len(scan) > 0; {
+			el, rest, ok := bsoncore.ReadElement(scan)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			scan = rest
+			count++
+			keyBytes += int64(len(el.Key()))
+		}
+		if count == 0 {
+			return ObjectValue(nil), nil
+		}
+		if err := budget.chargeBytes(int64(count)*2*valueElemSize + keyBytes); err != nil {
+			return Value{}, err
+		}
+		kv := make([]Value, 0, count*2)
 		for len(body) > 0 {
 			el, rest, ok := bsoncore.ReadElement(body)
 			if !ok {
@@ -490,9 +521,6 @@ func bsonCoreValueToQueryValueOptsBounded(rv bsoncore.Value, arena *ByteArena, m
 			}
 			body = rest
 			k := el.Key()
-			if err := budget.chargeBytes(2*valueElemSize + int64(len(k))); err != nil {
-				return Value{}, err
-			}
 			qv, err := bsonCoreValueToQueryValueOptsBounded(el.Value(), arena, mongoMode, budget)
 			if err != nil {
 				return Value{}, err
@@ -585,19 +613,31 @@ func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena
 		if !ok || len(arr) < 5 {
 			return NullValue(), fmt.Errorf("query: invalid BSON array")
 		}
-		// Walk raw BSON bytes without calling arr.Values() so oversized arrays
-		// fail BEFORE allocating any temporary or output element slice.
+		// Count elements with zero allocations so exact backing-slice storage
+		// is charged and allocated once without slice-doubling overrun.
 		body := arr[4 : len(arr)-1]
-		var elems []Value
+		var count int
+		for scan := body; len(scan) > 0; {
+			_, rest, ok := bsoncore.ReadElement(scan)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON array element")
+			}
+			scan = rest
+			count++
+		}
+		if count == 0 {
+			return ArrayValue(nil), nil
+		}
+		if err := charge(int64(count) * valueElemSize); err != nil {
+			return Value{}, err
+		}
+		elems := make([]Value, 0, count)
 		for len(body) > 0 {
 			el, rest, ok := bsoncore.ReadElement(body)
 			if !ok {
 				return NullValue(), fmt.Errorf("query: invalid BSON array element")
 			}
 			body = rest
-			if err := charge(valueElemSize); err != nil {
-				return Value{}, err
-			}
 			qv, err := bsonCoreValueToLookupRawDocValueBounded(el.Value(), arena, decodeExtJSON, budget)
 			if err != nil {
 				return Value{}, err
@@ -610,10 +650,27 @@ func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena
 		if !ok || len(sub) < 5 {
 			return NullValue(), fmt.Errorf("query: invalid BSON embedded document")
 		}
-		// Walk raw BSON bytes without calling sub.Elements() so wide documents
-		// fail BEFORE allocating any temporary or output slice.
+		// Count elements and key bytes with zero allocations so exact backing
+		// storage is charged and allocated once without slice-doubling overrun.
 		body := sub[4 : len(sub)-1]
-		var kv []Value
+		var count int
+		var keyBytes int64
+		for scan := body; len(scan) > 0; {
+			el, rest, ok := bsoncore.ReadElement(scan)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			scan = rest
+			count++
+			keyBytes += int64(len(el.Key()))
+		}
+		if count == 0 {
+			return ObjectValue(nil), nil
+		}
+		if err := charge(int64(count)*2*valueElemSize + keyBytes); err != nil {
+			return Value{}, err
+		}
+		kv := make([]Value, 0, count*2)
 		for len(body) > 0 {
 			el, rest, ok := bsoncore.ReadElement(body)
 			if !ok {
@@ -621,9 +678,6 @@ func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena
 			}
 			body = rest
 			k := el.Key()
-			if err := charge(2*valueElemSize + int64(len(k))); err != nil {
-				return Value{}, err
-			}
 			qv, err := bsonCoreValueToLookupRawDocValueBounded(el.Value(), arena, decodeExtJSON, budget)
 			if err != nil {
 				return Value{}, err
@@ -931,18 +985,38 @@ func parseJSONParserValueCharged(raw []byte, dt jsonparser.ValueType, decodeExtJ
 		}
 		return StringBytesValue(u), nil
 	case jsonparser.Array:
-		var elems []Value
+		var count int
+		var countErr error
+		_, parseErr := jsonparser.ArrayEach(raw, func(_ []byte, _ jsonparser.ValueType, _ int, err error) {
+			if countErr != nil {
+				return
+			}
+			if err != nil {
+				countErr = err
+				return
+			}
+			count++
+		})
+		if countErr != nil {
+			return Value{}, countErr
+		}
+		if parseErr != nil {
+			return Value{}, parseErr
+		}
+		if count == 0 {
+			return ArrayValue(nil), nil
+		}
+		if err := budget.chargeBytes(int64(count) * valueElemSize); err != nil {
+			return Value{}, err
+		}
+		elems := make([]Value, 0, count)
 		var recErr error
-		_, parseErr := jsonparser.ArrayEach(raw, func(val []byte, vdt jsonparser.ValueType, _ int, err error) {
+		_, parseErr = jsonparser.ArrayEach(raw, func(val []byte, vdt jsonparser.ValueType, _ int, err error) {
 			if recErr != nil {
 				return
 			}
 			if err != nil {
 				recErr = err
-				return
-			}
-			if cErr := budget.chargeBytes(valueElemSize); cErr != nil {
-				recErr = cErr
 				return
 			}
 			ev, perr := parseJSONParserValueCharged(val, vdt, decodeExtJSON, budget)
@@ -960,11 +1034,23 @@ func parseJSONParserValueCharged(raw []byte, dt jsonparser.ValueType, decodeExtJ
 		}
 		return ArrayValue(elems), nil
 	case jsonparser.Object:
-		var kv []Value
+		var count int
+		var keyBytes int64
+		if err := jsonparser.ObjectEach(raw, func(key, _ []byte, _ jsonparser.ValueType, _ int) error {
+			count++
+			keyBytes += int64(len(key))
+			return nil
+		}); err != nil {
+			return Value{}, err
+		}
+		if count == 0 {
+			return ObjectValue(nil), nil
+		}
+		if err := budget.chargeBytes(int64(count)*2*valueElemSize + keyBytes); err != nil {
+			return Value{}, err
+		}
+		kv := make([]Value, 0, count*2)
 		err := jsonparser.ObjectEach(raw, func(key, val []byte, vdt jsonparser.ValueType, _ int) error {
-			if cErr := budget.chargeBytes(2*valueElemSize + int64(len(key))); cErr != nil {
-				return cErr
-			}
 			ev, perr := parseJSONParserValueCharged(val, vdt, decodeExtJSON, budget)
 			if perr != nil {
 				return perr

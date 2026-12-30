@@ -1848,6 +1848,29 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 				}
 				haveVal = true
 				continue
+			case bsoncore.TypeBinary:
+				// Check whether the binary payload parses as JSON containing
+				// the literal `$`-prefixed key before falling back to the
+				// Extended JSON `$binary` wrapper.
+				rawVal, err := convertResolvedRawBSONValue(cur, nil, arena, mongoMode)
+				if err != nil {
+					return Value{}, err
+				}
+				extracted, err := applyJSONExtractToValue(rawVal, stepPath, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				if extracted.Kind != KindNull && extracted.Kind != KindMissing {
+					val = extracted
+					haveVal = true
+					continue
+				}
+				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				haveVal = true
+				continue
 			default:
 				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
 				if err != nil {
@@ -1870,6 +1893,26 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 			if strings.HasPrefix(nextSuffix[0], "$") {
 				switch nextCur.Type {
 				case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
+				case bsoncore.TypeBinary:
+					rawVal, err := convertResolvedRawBSONValue(nextCur, nil, arena, mongoMode)
+					if err != nil {
+						return Value{}, err
+					}
+					extracted, err := applyJSONExtractToValue(rawVal, nextSuffix, arena)
+					if err != nil {
+						return Value{}, err
+					}
+					if extracted.Kind != KindNull && extracted.Kind != KindMissing {
+						val = extracted
+						haveVal = true
+						continue
+					}
+					val, err = extractRawBSONScalarExtJSON(nextCur, nextSuffix, arena)
+					if err != nil {
+						return Value{}, err
+					}
+					haveVal = true
+					continue
 				default:
 					val, err = extractRawBSONScalarExtJSON(nextCur, nextSuffix, arena)
 					if err != nil {
@@ -1906,7 +1949,7 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 	if haveVal {
 		return val, nil
 	}
-	if fromContainer && !mongoMode && cur.Type == bsoncore.TypeDateTime {
+	if fromContainer && cur.Type == bsoncore.TypeDateTime {
 		return bsonCoreValueToRawExtractValue(cur, arena, mongoMode)
 	}
 	return convertResolvedRawBSONValue(cur, nil, arena, mongoMode)

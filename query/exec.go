@@ -1623,23 +1623,69 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				},
 			}
 		}
+		winnerDoc := scratch.DocBuf
+		winnerFmt := rowFmt
+		winnerMat := mat
+		ensureWinnerTemplateJSON := func() error {
+			if winnerFmt != collections.DocumentFormatTemplateV1 || len(winnerDoc) == 0 || winnerDoc[0] == '{' {
+				return nil
+			}
+			if mat == nil {
+				var mErr error
+				mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+				if mErr != nil {
+					return mErr
+				}
+			}
+			var mErr error
+			if winnerBudget != nil {
+				rem := winnerBudget.remBytes()
+				if rem <= 0 {
+					scratch.DocBuf = nil
+					scratch.JSONBuf = nil
+					return ErrMemoryLimitExceeded
+				}
+				scratch.JSONBuf, mErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.JSONBuf[:0], winnerDoc, rem)
+				if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+					scratch.DocBuf = nil
+					scratch.JSONBuf = nil
+					return ErrMemoryLimitExceeded
+				}
+				if mErr != nil {
+					scratch.DocBuf = nil
+					scratch.JSONBuf = nil
+					return mErr
+				}
+				if cErr := winnerBudget.chargeBytes(int64(cap(scratch.JSONBuf))); cErr != nil {
+					scratch.DocBuf = nil
+					scratch.JSONBuf = nil
+					return cErr
+				}
+			} else {
+				scratch.JSONBuf, mErr = mat.MaterializeJSONInto(scratch.JSONBuf[:0], winnerDoc)
+				if mErr != nil {
+					return mErr
+				}
+			}
+			winnerDoc = scratch.JSONBuf
+			winnerFmt = collections.DocumentFormatJSON
+			winnerMat = nil
+			return nil
+		}
 		if outProj != nil && len(scratch.DocBuf) > 0 {
 			if _, err := outProj.Extract(scratch.DocBuf, scratch.Projected[:len(cp.projectedFields)]); err != nil {
 				return nil, err
 			}
 			for pi := range cp.projectedFields {
 				if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
-					if rowFmt == collections.DocumentFormatTemplateV1 && mat == nil {
-						mat, err = cp.col.NewStoredDocumentJSONMaterializer()
-						if err != nil {
-							return nil, err
-						}
+					if err := ensureWinnerTemplateJSON(); err != nil {
+						return nil, err
 					}
 					var v Value
 					if winnerBudget != nil {
-						v, err = extractStructuredFieldValueBounded(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, winnerBudget)
+						v, err = extractStructuredFieldValueBounded(winnerFmt, winnerDoc, cp.projectedFields[pi], winnerMat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, winnerBudget)
 					} else {
-						v, err = extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						v, err = extractStructuredFieldValue(winnerFmt, winnerDoc, cp.projectedFields[pi], winnerMat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					}
 					if err != nil {
 						if maxMem > 0 {
@@ -1657,7 +1703,15 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				}
 			}
 		}
-		meta := cp.makeRowMeta(wid, 0, false, scratch.DocBuf, mat)
+		if maxMem > 0 && cp.scanNeedsRawDoc && winnerFmt == collections.DocumentFormatTemplateV1 {
+			if err := ensureWinnerTemplateJSON(); err != nil {
+				return nil, err
+			}
+		}
+		meta := cp.makeRowMeta(wid, 0, false, winnerDoc, winnerMat)
+		if winnerFmt == collections.DocumentFormatJSON {
+			meta.DocFormat = collections.DocumentFormatJSON
+		}
 		var outVals []Value
 		var rowBytes int64 = int64(len(wid))
 		var docCopy []byte

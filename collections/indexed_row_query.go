@@ -2346,6 +2346,7 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 			}
 			maxExtDecodeCap := req.MaxDecodeBytes
 			var maxReconstructCap int64
+			var remInlinePageCap func() (int64, error)
 			if req.MaxRawDocBytes > 0 {
 				pageRem := req.MaxRawDocBytes - pageRawBytes
 				if pageRem <= 0 {
@@ -2357,8 +2358,16 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 				// while bounding the reconstructed output itself by pageRem.
 				if reconstructedJSON {
 					maxReconstructCap = pageRem
-				} else if maxExtDecodeCap <= 0 || pageRem < maxExtDecodeCap {
-					maxExtDecodeCap = pageRem
+				} else {
+					if maxExtDecodeCap <= 0 || pageRem < maxExtDecodeCap {
+						maxExtDecodeCap = pageRem
+					}
+					// Enforce remaining page budget on inline winners BEFORE
+					// copying without invoking req.RemainingDecodeBytes.
+					inlineCap := pageRem
+					remInlinePageCap = func() (int64, error) {
+						return inlineCap, nil
+					}
 				}
 			}
 			var remLiveHeadroom func() (int64, error)
@@ -2380,10 +2389,10 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 			// Pass 1 already authorized every candidate row on this exact pinned
 			// snapshot using rlsCheck; do not re-run stateful RLS predicates after
 			// OFFSET/LIMIT. Keep external decode caps, live overlapping-buffer
-			// headroom, and returned-page MaxRawDocBytes separate; pass nil for
-			// remainingInlineLiveBytes so RemainingDecodeBytes is never invoked
-			// on plain inline rows.
-			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remLiveHeadroom, nil, maxReconstructCap, orderedChargeLive)
+			// headroom, and returned-page MaxRawDocBytes separate; pass
+			// remInlinePageCap so plain inline rows respect remaining page bytes
+			// without invoking req.RemainingDecodeBytes.
+			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remLiveHeadroom, remInlinePageCap, maxReconstructCap, orderedChargeLive)
 			if gErr != nil {
 				return IndexedRowQueryResult{}, gErr
 			}

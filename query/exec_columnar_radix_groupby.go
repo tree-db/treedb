@@ -12223,8 +12223,19 @@ const (
 type radixTopKKeyPin struct {
 	keyMem   int64
 	pinBytes int64
+	heapIdx  int
 	refs     int32
 	evicted  bool
+}
+
+func swapTopKHeapEntries(h []radixTopKItem, i, j int) {
+	h[i], h[j] = h[j], h[i]
+	if h[i].keyPin != nil {
+		h[i].keyPin.heapIdx = i
+	}
+	if h[j].keyPin != nil {
+		h[j].keyPin.heapIdx = j
+	}
 }
 
 const radixTopKKeyPinStructBytes = int64(unsafe.Sizeof(radixTopKKeyPin{}))
@@ -13166,6 +13177,10 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 			next := make([]radixTopKItem, len(h), nextCap)
 			copy(next, h)
 			h = next
+			// Publish the grown slice on the collector BEFORE refunding the old
+			// backing array or waking waiters so no concurrent reservation can
+			// claim the refund while both arrays remain referenced.
+			c.topKHeap = h
 			c.memWaitMu.Lock()
 			c.topKMem -= oldCapMem
 			c.topKHeapCapMem = growAllocBytes
@@ -13177,12 +13192,15 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 		}
 		h = append(h, item)
 		i := len(h) - 1
+		if h[i].keyPin != nil {
+			h[i].keyPin.heapIdx = i
+		}
 		for i > 0 {
 			p := (i - 1) / 2
 			if !worse(i, p) {
 				break
 			}
-			h[i], h[p] = h[p], h[i]
+			swapTopKHeapEntries(h, i, p)
 			i = p
 		}
 		c.topKHeap = h
@@ -13204,8 +13222,14 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 			}
 			evicted.keyPin.keyMem = evictedRetained
 		}
-		delta := item.memBytes - (evicted.memBytes - evictedRetained)
+		refund := evicted.memBytes - evictedRetained
+		delta := item.memBytes - refund
 		netAdd := delta - transfer
+		preAdd := transfer
+		if netAdd > 0 {
+			preAdd += netAdd
+		}
+		postRefund := preAdd - delta // == max(-netAdd, 0)
 		c.memWaitMu.Lock()
 		if c.maxMem > 0 && netAdd > 0 && c.liveStoreBytes()+c.activeHTMem.Load()+c.topKMem+c.collectedMem+netAdd > c.maxMem {
 			c.memWaitMu.Unlock()
@@ -13215,17 +13239,26 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 			c.activeHTMem.Add(-transfer)
 			*preReserved -= transfer
 		}
-		c.topKMem += delta
-		c.topKMemAtomic.Store(c.topKMem)
-		c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
-		if netAdd < 0 {
-			c.broadcastMemWaitersLocked()
+		// Never release any net freed bytes or wake waiters until h[0] has been
+		// replaced and the evicted reference dropped, while keeping peak usage
+		// strictly within maxMem (activeHTMem+topKMem changes by max(netAdd,0)).
+		if preAdd != 0 {
+			c.topKMem += preAdd
+			c.topKMemAtomic.Store(c.topKMem)
 		}
+		c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
 		c.memWaitMu.Unlock()
-		if evicted.keyPin != nil && evicted.keyPin.refs > 0 {
-			evicted.keyPin.evicted = true
+		if evicted.keyPin != nil {
+			evicted.keyPin.heapIdx = -1
+			if evicted.keyPin.refs > 0 {
+				evicted.keyPin.evicted = true
+			}
 		}
 		h[0] = item
+		if h[0].keyPin != nil {
+			h[0].keyPin.heapIdx = 0
+		}
+		evicted = radixTopKItem{}
 		hn := len(h)
 		i := 0
 		for {
@@ -13240,12 +13273,19 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 			if !worse(best, i) {
 				break
 			}
-			h[i], h[best] = h[best], h[i]
+			swapTopKHeapEntries(h, i, best)
 			i = best
 		}
 		c.topKHeap = h
 		if len(h[0].orderKeys) > 0 {
 			c.setGlobalBoundLocked(h[0].orderKeys[0], h[0].partSeq)
+		}
+		if postRefund > 0 {
+			c.memWaitMu.Lock()
+			c.topKMem -= postRefund
+			c.topKMemAtomic.Store(c.topKMem)
+			c.broadcastMemWaitersLocked()
+			c.memWaitMu.Unlock()
 		}
 		return nil
 	}
@@ -13334,7 +13374,7 @@ func (c *radixPhase2Collector) pinGlobalBound() (*radixGlobalTopKBound, *radixTo
 	if len(c.topKHeap) < c.keep || len(c.topKHeap[0].orderKeys) == 0 {
 		return nil, nil
 	}
-	pin, ok := c.tryPinTopKItemLocked(&c.topKHeap[0])
+	pin, ok := c.tryPinTopKItemLocked(0)
 	if !ok {
 		return nil, nil
 	}
@@ -13348,8 +13388,10 @@ func valueZeroCopyBytes(v Value) []byte {
 	return v.Bytes
 }
 
-func (c *radixPhase2Collector) tryPinTopKItemLocked(item *radixTopKItem) (*radixTopKKeyPin, bool) {
+func (c *radixPhase2Collector) tryPinTopKItemLocked(idx int) (*radixTopKKeyPin, bool) {
+	item := &c.topKHeap[idx]
 	if item.keyPin != nil {
+		item.keyPin.heapIdx = idx
 		item.keyPin.refs++
 		return item.keyPin, true
 	}
@@ -13373,6 +13415,7 @@ func (c *radixPhase2Collector) tryPinTopKItemLocked(item *radixTopKItem) (*radix
 	item.keyPin = &radixTopKKeyPin{
 		keyMem:   km,
 		pinBytes: pinCharge,
+		heapIdx:  idx,
 		refs:     1,
 	}
 	return item.keyPin, true
@@ -13386,13 +13429,16 @@ func (c *radixPhase2Collector) tryPinTopKItemLocked(item *radixTopKItem) (*radix
 func (c *radixPhase2Collector) popTopKRootForReplayLocked(wantCredit int64) (credited int64) {
 	evicted := c.topKHeap[0]
 	evictedRetained := int64(0)
-	if evicted.keyPin != nil && evicted.keyPin.refs > 0 {
-		evictedRetained = evicted.keyPin.keyMem
-		if evictedRetained > evicted.memBytes {
-			evictedRetained = evicted.memBytes
+	if evicted.keyPin != nil {
+		evicted.keyPin.heapIdx = -1
+		if evicted.keyPin.refs > 0 {
+			evictedRetained = evicted.keyPin.keyMem
+			if evictedRetained > evicted.memBytes {
+				evictedRetained = evicted.memBytes
+			}
+			evicted.keyPin.keyMem = evictedRetained
+			evicted.keyPin.evicted = true
 		}
-		evicted.keyPin.keyMem = evictedRetained
-		evicted.keyPin.evicted = true
 	}
 	freed := evicted.memBytes - evictedRetained
 	h := c.topKHeap
@@ -13400,6 +13446,9 @@ func (c *radixPhase2Collector) popTopKRootForReplayLocked(wantCredit int64) (cre
 	h[0] = h[last]
 	h[last] = radixTopKItem{}
 	h = h[:last]
+	if len(h) > 0 && h[0].keyPin != nil {
+		h[0].keyPin.heapIdx = 0
+	}
 	if len(h) > 1 {
 		worse := func(i, j int) bool {
 			return c.compareTopK(h[i].orderKeys, h[i].partSeq, h[i].entryIdx, h[j].orderKeys, h[j].partSeq, h[j].entryIdx) > 0
@@ -13418,7 +13467,7 @@ func (c *radixPhase2Collector) popTopKRootForReplayLocked(wantCredit int64) (cre
 			if !worse(best, i) {
 				break
 			}
-			h[i], h[best] = h[best], h[i]
+			swapTopKHeapEntries(h, i, best)
 			i = best
 		}
 	}
@@ -13503,12 +13552,10 @@ func (c *radixPhase2Collector) unpinTopKKey(pin *radixTopKKeyPin) {
 			pin.keyMem = 0
 			pin.pinBytes = 0
 		} else {
-			for i := range c.topKHeap {
-				if c.topKHeap[i].keyPin == pin {
-					c.topKHeap[i].keyPin = nil
-					break
-				}
+			if idx := pin.heapIdx; idx >= 0 && idx < len(c.topKHeap) && c.topKHeap[idx].keyPin == pin {
+				c.topKHeap[idx].keyPin = nil
 			}
+			pin.heapIdx = -1
 			releaseMem = pin.pinBytes
 			pin.pinBytes = 0
 		}
@@ -14738,7 +14785,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		c.mu.Lock()
 		for i := 0; i < len(c.topKHeap) && len(pass1Heap) < cap(pass1Heap); i++ {
 			gr := &c.topKHeap[i]
-			pin, ok := c.tryPinTopKItemLocked(gr)
+			pin, ok := c.tryPinTopKItemLocked(i)
 			if !ok {
 				pinFailed = true
 				break
@@ -14769,7 +14816,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if len(c.topKHeap) >= c.keep && c.keep > 0 {
 				gr := &c.topKHeap[0]
 				if !hasCutoff || c.compareTopK(gr.orderKeys, gr.partSeq, gr.entryIdx, keys, partSeq, entryIdx) < 0 {
-					if p, ok := c.tryPinTopKItemLocked(gr); ok {
+					if p, ok := c.tryPinTopKItemLocked(0); ok {
 						pin = p
 						hasCutoff, keys, partSeq, entryIdx = true, gr.orderKeys, gr.partSeq, gr.entryIdx
 					} else if attempt == 0 {

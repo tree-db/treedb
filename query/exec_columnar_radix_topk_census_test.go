@@ -3392,7 +3392,7 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 		c.topKMemAtomic.Store(c.topKMem)
 
 		c.mu.Lock()
-		pin, ok := c.tryPinTopKItemLocked(&c.topKHeap[0])
+		pin, ok := c.tryPinTopKItemLocked(0)
 		if !ok || pin == nil {
 			c.mu.Unlock()
 			t.Fatalf("tryPinTopKItemLocked failed")
@@ -4505,6 +4505,173 @@ func TestAcquireRadixPartTableWithSharedBudget_PooledResetBudgetAndCapacity(t *t
 		}
 		if leaked := c.activeHTMem.Load(); leaked != 0 || c.memHolders.Load() != 0 {
 			t.Fatalf("leaked activeHTMem=%d memHolders=%d", leaked, c.memHolders.Load())
+		}
+	})
+}
+
+func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *testing.T) {
+	descCP := &CompiledPlan{
+		orderBy: []compiledOrderBy{{desc: true}},
+		opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+	}
+
+	t.Run("pin_heapIdx_maintained_across_swaps_eviction_and_unpin", func(t *testing.T) {
+		c := &radixPhase2Collector{
+			cp:     descCP,
+			mode:   radixOutTopK,
+			keep:   16,
+			maxMem: 1 << 20,
+		}
+		var pins []*radixTopKKeyPin
+		// Push 10 items (triggering heap backing-array growth from 0 -> 8 -> 16)
+		// and pin every live entry as the heap reorders via sift-up/down.
+		for i := 0; i < 10; i++ {
+			it := radixTopKItem{
+				orderKeys: []Value{Int64Value(int64(100 - i*5))},
+				row:       []Value{Int64Value(int64(i))},
+				partSeq:   int64(i),
+				entryIdx:  i,
+				memBytes:  128,
+			}
+			if err := c.pushGlobalTopKLocked(it); err != nil {
+				t.Fatalf("push %d: %v", i, err)
+			}
+			// Pin all currently unpinned entries and verify heapIdx matches position.
+			for j := range c.topKHeap {
+				if c.topKHeap[j].keyPin == nil {
+					pin, ok := c.tryPinTopKItemLocked(j)
+					if !ok || pin == nil {
+						t.Fatalf("tryPinTopKItemLocked(%d) failed", j)
+					}
+					pins = append(pins, pin)
+				}
+				if c.topKHeap[j].keyPin.heapIdx != j {
+					t.Fatalf("heapIdx mismatch after push %d at j=%d: got %d", i, j, c.topKHeap[j].keyPin.heapIdx)
+				}
+			}
+		}
+		// Fill up to keep=16 and force eviction via full-heap replacement and pop.
+		for i := 10; i < 16; i++ {
+			it := radixTopKItem{
+				orderKeys: []Value{Int64Value(int64(100 - i*5))},
+				row:       []Value{Int64Value(int64(i))},
+				partSeq:   int64(i),
+				entryIdx:  i,
+				memBytes:  128,
+			}
+			if err := c.pushGlobalTopKLocked(it); err != nil {
+				t.Fatalf("push %d: %v", i, err)
+			}
+			for j := range c.topKHeap {
+				if c.topKHeap[j].keyPin != nil && c.topKHeap[j].keyPin.heapIdx != j {
+					t.Fatalf("heapIdx mismatch after fill %d at j=%d: got %d", i, j, c.topKHeap[j].keyPin.heapIdx)
+				}
+			}
+		}
+		rootPin := c.topKHeap[0].keyPin
+		if rootPin == nil {
+			var ok bool
+			rootPin, ok = c.tryPinTopKItemLocked(0)
+			if !ok {
+				t.Fatal("pin root failed")
+			}
+			pins = append(pins, rootPin)
+		}
+		// Replace root with a strictly better, smaller item (exercises postRefund after replacement).
+		repl := radixTopKItem{
+			orderKeys: []Value{Int64Value(500)},
+			row:       []Value{Int64Value(999)},
+			partSeq:   99,
+			entryIdx:  0,
+			memBytes:  64,
+		}
+		if err := c.pushGlobalTopKLocked(repl); err != nil {
+			t.Fatalf("replace root: %v", err)
+		}
+		if !rootPin.evicted || rootPin.heapIdx != -1 {
+			t.Fatalf("expected evicted rootPin evicted=true heapIdx=-1, got evicted=%v heapIdx=%d", rootPin.evicted, rootPin.heapIdx)
+		}
+		for j := range c.topKHeap {
+			if c.topKHeap[j].keyPin != nil && c.topKHeap[j].keyPin.heapIdx != j {
+				t.Fatalf("heapIdx mismatch after replace at j=%d: got %d", j, c.topKHeap[j].keyPin.heapIdx)
+			}
+		}
+		// Pop root for replay and verify remaining pin indices stay exact.
+		_ = c.popTopKRootForReplayLocked(0)
+		for j := range c.topKHeap {
+			if c.topKHeap[j].keyPin != nil && c.topKHeap[j].keyPin.heapIdx != j {
+				t.Fatalf("heapIdx mismatch after pop at j=%d: got %d", j, c.topKHeap[j].keyPin.heapIdx)
+			}
+		}
+		// Unpin all pins in O(1) and verify no stale keyPin remains on the heap.
+		for _, pin := range pins {
+			c.unpinTopKKey(pin)
+		}
+		for j := range c.topKHeap {
+			if c.topKHeap[j].keyPin != nil {
+				t.Fatalf("expected nil keyPin at j=%d after unpin", j)
+			}
+		}
+	})
+
+	t.Run("non_unique_tie_fallback_restarts_clean_phase2_state", func(t *testing.T) {
+		ctx := context.Background()
+		const numParts = 4
+		const keep = 2
+		store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+		defer store.Close()
+		// Partition 0 has two distinct tied groups with count=50; partitions 1..3 have smaller counts.
+		buf0 := makeCensusInlineStrChunk(1, 2, 50, 12)
+		if err := store.AppendChunk(0, buf0, 2); err != nil {
+			t.Fatalf("AppendChunk(0): %v", err)
+		}
+		for p := 1; p < numParts; p++ {
+			if err := store.AppendChunk(p, makeCensusInlineStrChunk(uint64(p*100+1), 1, 10, 12), 1); err != nil {
+				t.Fatalf("AppendChunk(%d): %v", p, err)
+			}
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		// Non-unique ORDER BY (count DESC only -> fullTieBreak == false).
+		cp := &CompiledPlan{
+			orderBy: []compiledOrderBy{{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 1}, desc: true}},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		plan := &radixGroupByPlan{
+			dictPreAggStr: true,
+			hasStrKey:     true,
+			shape:         radixShapeString,
+			origKeyRole:   []uint8{radixKeyRoleStr},
+			aggs:          []radixAggSpec{{op: AggCountStar}},
+		}
+		collector := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   keep,
+			maxMem: 4 << 20,
+			store:  store,
+		}
+		var seenParts [numParts]atomic.Int32
+		var sawNonEmptyHeapOnStart atomic.Bool
+		err := cp.execDictPreAggTopKCensus(ctx, plan, store, 0, nil, numParts, 1, 2<<20, keep, collector,
+			func(wCtx context.Context, st *radixSpillStore, partIdx int, partSeq int64, depth int, seed uint64, budget int64, reusableTbl **radixPartTable, l2Split **radixL2SubSplitter, chunkScratch *[]byte, scratch *ExecutorScratch) error {
+				if seenParts[partIdx].Add(1) == 1 && partIdx == 0 && len(collector.topKHeap) != 0 {
+					sawNonEmptyHeapOnStart.Store(true)
+				}
+				collector.totalGroups.Add(1)
+				return nil
+			})
+		if err != nil {
+			t.Fatalf("execDictPreAggTopKCensus tie clean restart: %v", err)
+		}
+		if sawNonEmptyHeapOnStart.Load() {
+			t.Fatalf("expected collector heap to be cleanly reset before full tie restart")
+		}
+		for p := 0; p < numParts; p++ {
+			if got := seenParts[p].Load(); got != 1 {
+				t.Fatalf("expected full clean restart to aggregate all partitions, part %d seen %d times", p, got)
+			}
 		}
 	})
 }

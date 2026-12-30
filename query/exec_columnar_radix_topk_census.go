@@ -3296,10 +3296,16 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		for i := range h {
 			pIdx := int(h[i].partSeq >> uint(4*radixMaxRecursiveDepth))
 			if drop(pIdx) {
+				if h[i].keyPin != nil {
+					h[i].keyPin.heapIdx = -1
+				}
 				continue
 			}
 			if w != i {
 				h[w] = h[i]
+			}
+			if h[w].keyPin != nil {
+				h[w].keyPin.heapIdx = w
 			}
 			newMem += h[w].memBytes
 			w++
@@ -3328,7 +3334,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				if !worse(best, i) {
 					break
 				}
-				h[i], h[best] = h[best], h[i]
+				swapTopKHeapEntries(h, i, best)
 				i = best
 			}
 		}
@@ -3349,6 +3355,34 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			collector.globalBound.Store(nil)
 		}
 		mem.topKMem.Store(collector.topKMem)
+	}
+
+	// resetCollectorForCleanRestart discards all census-populated collector
+	// state (including heap capacity) so runParallelPartitions(nil) restarts
+	// from the exact same original Phase 2 input, headroom, and worker layout
+	// as the census-disabled path. Only valid when no partition has been
+	// released from store yet.
+	resetCollectorForCleanRestart := func() {
+		for i := range collector.topKHeap {
+			if collector.topKHeap[i].keyPin != nil {
+				collector.topKHeap[i].keyPin.heapIdx = -1
+			}
+			collector.topKHeap[i] = radixTopKItem{}
+		}
+		collector.topKHeap = nil
+		collector.totalGroups.Store(0)
+		collector.foundGroups.Store(0)
+		collector.globalBound.Store(nil)
+		collector.hasHeapGlobalBound.Store(false)
+		collector.memWaitMu.Lock()
+		collector.topKHeapCapMem = 0
+		collector.topKMem = 0
+		collector.topKMemAtomic.Store(0)
+		if collector.memWaitCond != nil {
+			collector.memWaitCond.Broadcast()
+		}
+		collector.memWaitMu.Unlock()
+		mem.topKMem.Store(0)
 	}
 
 	stripPartitionsFromTopK := func(stripSet []bool) {
@@ -3490,6 +3524,32 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			// ForEachChunk reserves spillIOBytes at the actual read boundary.
 			spillIOBytes := store.PartitionSpillMinReadMemBytes(x.partIdx)
 			if collector.maxMem > 0 {
+				if !fullTieBreak && serialSentinels == 0 {
+					// When ORDER BY does not break ties uniquely under a memory
+					// budget, do not release any partition via serial sentinel
+					// aggregation (which would prevent a clean full restart if a
+					// later partition requires exact census-disabled tie layout).
+					// Instead restart cleanly from the original Phase 2 input
+					// and collector state.
+					resetCollectorForCleanRestart()
+					verifyChunkScratch.release(mem)
+					if reusableTbl != nil {
+						releaseRadixPartTable(reusableTbl)
+						reusableTbl = nil
+					}
+					if l2Split != nil {
+						releaseRadixL2SubSplitter(l2Split)
+						l2Split = nil
+					}
+					outs = nil
+					candHeap = nil
+					verifiedPart = nil
+					partMaxTiedCount = nil
+					sentineled = nil
+					mem.releaseAll()
+					radixTopKCensusLastMemFallbacks.Add(1)
+					return runParallelPartitions(nil)
+				}
 				rc := store.PartitionRowCount(x.partIdx)
 				tb := store.PartitionTotalBytes(x.partIdx)
 				canZC := (plan.hasStrKey || plan.dictPreAggStr) && !store.parts[x.partIdx].spilled && uint64(tb) <= math.MaxUint32
@@ -3705,6 +3765,30 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 		}
 		if hasTie {
+			// When no partition has been released by a serial sentinel (always
+			// true whenever collector.maxMem > 0), restart from the exact
+			// original Phase 2 input, collector state, headroom, and worker
+			// pool so L2/recursive layout and (partSeq, entryIdx) tie ordering
+			// match the census-disabled path exactly.
+			if serialSentinels == 0 {
+				resetCollectorForCleanRestart()
+				verifyChunkScratch.release(mem)
+				if reusableTbl != nil {
+					releaseRadixPartTable(reusableTbl)
+					reusableTbl = nil
+				}
+				if l2Split != nil {
+					releaseRadixL2SubSplitter(l2Split)
+					l2Split = nil
+				}
+				outs = nil
+				candHeap = nil
+				verifiedPart = nil
+				partMaxTiedCount = nil
+				sentineled = nil
+				mem.releaseAll()
+				return runParallelPartitions(nil)
+			}
 			if useStackMask {
 				stripTopKWhere(func(pIdx int) bool {
 					return pIdx >= 0 && pIdx < activeParts && tieMask[pIdx>>6]&(1<<uint(pIdx&63)) != 0

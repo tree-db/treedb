@@ -24,14 +24,15 @@ type CompiledPlan struct {
 	totalRowSlots   int
 
 	// Compiled expressions over row tuple.
-	filterExpr         *CompiledExpr
-	preProject         []compiledNamedExpr
-	unnestAliasIdx     int
-	unnestIndexIdx     int
-	lookupLocalIdx     int
-	lookupLocalSubPath []string
-	lookupAsIdx        int
-	lookupRawDocIdx    int
+	filterExpr          *CompiledExpr
+	preProject          []compiledNamedExpr
+	unnestAliasIdx      int
+	unnestIndexIdx      int
+	lookupLocalIdx      int
+	lookupLocalSubPath  []string
+	lookupAsIdx         int
+	lookupRawDocIdx     int
+	lookupRawBSONDocIdx int
 
 	// Compiled GroupBy (input exprs over row tuple; Having/PostProject/OrderBy over group tuple if GroupBy != nil).
 	hasGroupBy   bool
@@ -241,19 +242,20 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 	}
 
 	cp := &CompiledPlan{
-		col:             col,
-		resolver:        resolver,
-		plan:            plan,
-		opts:            opts,
-		slotIndex:       make(map[string]int),
-		unnestAliasIdx:  -1,
-		unnestIndexIdx:  -1,
-		lookupLocalIdx:  -1,
-		lookupAsIdx:     -1,
-		lookupRawDocIdx: -1,
-		indexCombinator: collections.IndexedPredicateAnd,
-		rlsReadCheck:    rlsReadCheck,
-		scanNeedsRawDoc: rlsReadCheck != nil,
+		col:                 col,
+		resolver:            resolver,
+		plan:                plan,
+		opts:                opts,
+		slotIndex:           make(map[string]int),
+		unnestAliasIdx:      -1,
+		unnestIndexIdx:      -1,
+		lookupLocalIdx:      -1,
+		lookupAsIdx:         -1,
+		lookupRawDocIdx:     -1,
+		lookupRawBSONDocIdx: -1,
+		indexCombinator:     collections.IndexedPredicateAnd,
+		rlsReadCheck:        rlsReadCheck,
+		scanNeedsRawDoc:     rlsReadCheck != nil,
 	}
 
 	// Track virtual/computed slots that should NOT be requested from RowFieldProjector.
@@ -284,7 +286,7 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		}
 		switch e.Kind {
 		case ExprFieldRef:
-			if e.Path == "_doc" || e.Path == PrimaryRawDocField {
+			if e.Path == "_doc" || e.Path == PrimaryRawDocField || e.Path == PrimaryRawBSONDocField {
 				if retainFullDoc {
 					cp.needsFullDoc = true
 				} else {
@@ -391,12 +393,23 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 				return nil, fmt.Errorf("%w: Lookup RawDocAs is only supported for JoinInner and JoinLeft", ErrUnsupportedPlan)
 			}
 		}
+		if plan.Lookup.RawBSONDocAs != "" {
+			if plan.Lookup.RawBSONDocAs == plan.Lookup.As || plan.Lookup.RawBSONDocAs == plan.Lookup.RawDocAs {
+				return nil, fmt.Errorf("%w: Lookup RawBSONDocAs %q must differ from As and RawDocAs", ErrUnsupportedPlan, plan.Lookup.RawBSONDocAs)
+			}
+			if plan.Lookup.JoinKind != JoinInner && plan.Lookup.JoinKind != JoinLeft {
+				return nil, fmt.Errorf("%w: Lookup RawBSONDocAs is only supported for JoinInner and JoinLeft", ErrUnsupportedPlan)
+			}
+		}
 		if plan.Lookup.LocalField != "_id" || opts.NullSemantics == NullSemanticsMongo {
 			addRowSlot(plan.Lookup.LocalField)
 		}
 		virtualSlots[plan.Lookup.As] = struct{}{}
 		if plan.Lookup.RawDocAs != "" {
 			virtualSlots[plan.Lookup.RawDocAs] = struct{}{}
+		}
+		if plan.Lookup.RawBSONDocAs != "" {
+			virtualSlots[plan.Lookup.RawBSONDocAs] = struct{}{}
 		}
 	}
 	if plan.GroupBy != nil {
@@ -414,7 +427,7 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		for _, o := range plan.OrderBy {
 			if o.Expr != nil {
 				discoverFields(o.Expr, true)
-			} else if o.Field == "_doc" || o.Field == PrimaryRawDocField {
+			} else if o.Field == "_doc" || o.Field == PrimaryRawDocField || o.Field == PrimaryRawBSONDocField {
 				cp.needsFullDoc = true
 			} else if o.Field != "" && (o.Field != "_id" || opts.NullSemantics == NullSemanticsMongo) && o.Field != "_score" {
 				addRowSlot(o.Field)
@@ -453,12 +466,18 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 			}
 			cp.lookupRawDocIdx = assignVirtualSlot(plan.Lookup.RawDocAs)
 		}
+		if plan.Lookup.RawBSONDocAs != "" {
+			if _, exists := cp.slotIndex[plan.Lookup.RawBSONDocAs]; exists {
+				return nil, fmt.Errorf("%w: Lookup RawBSONDocAs %q collides with existing tuple slot", ErrUnsupportedPlan, plan.Lookup.RawBSONDocAs)
+			}
+			cp.lookupRawBSONDocIdx = assignVirtualSlot(plan.Lookup.RawBSONDocAs)
+		}
 	}
 	cp.totalRowSlots = nextSlot
 
 	makeStageResolver := func(active map[string]struct{}) func(string) int {
 		return func(path string) int {
-			if path == PrimaryRawDocField {
+			if path == PrimaryRawDocField || path == PrimaryRawBSONDocField {
 				return -100
 			}
 			if isMetadataField(path) && !(path == "_id" && opts.NullSemantics == NullSemanticsMongo) {
@@ -557,6 +576,9 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		activeVirtual[plan.Lookup.As] = struct{}{}
 		if plan.Lookup.RawDocAs != "" {
 			activeVirtual[plan.Lookup.RawDocAs] = struct{}{}
+		}
+		if plan.Lookup.RawBSONDocAs != "" {
+			activeVirtual[plan.Lookup.RawBSONDocAs] = struct{}{}
 		}
 	}
 
@@ -1062,7 +1084,7 @@ func flipComparisonOp(op BinaryOp) BinaryOp {
 }
 
 func isMetadataField(path string) bool {
-	return path == "_id" || path == "_score" || path == "_doc" || path == PrimaryRawDocField
+	return path == "_id" || path == "_score" || path == "_doc" || path == PrimaryRawDocField || path == PrimaryRawBSONDocField
 }
 
 func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []fieldConstraint, hasResidual bool) {
@@ -1149,7 +1171,7 @@ func exprNeedsFullDoc(e *Expr, docFmt collections.DocumentFormat, params []Value
 	}
 	switch e.Kind {
 	case ExprFieldRef:
-		return e.Path == "_doc" || e.Path == PrimaryRawDocField
+		return e.Path == "_doc" || e.Path == PrimaryRawDocField || e.Path == PrimaryRawBSONDocField
 	case ExprBinary:
 		return exprNeedsFullDoc(e.Left, docFmt, params) || exprNeedsFullDoc(e.Right, docFmt, params)
 	case ExprUnary, ExprInList, ExprLike:
@@ -2988,7 +3010,7 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionM
 		} else if ob.Expr != nil && ob.Expr.Kind == ExprFieldRef {
 			field = ob.Expr.Path
 		}
-		if field == "" || field == "_id" || field == "_score" || field == "_doc" || field == PrimaryRawDocField {
+		if field == "" || field == "_id" || field == "_score" || field == "_doc" || field == PrimaryRawDocField || field == PrimaryRawBSONDocField {
 			return false
 		}
 		orderExprs[i] = Field(field)

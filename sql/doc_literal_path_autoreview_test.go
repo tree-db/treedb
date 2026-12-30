@@ -6,8 +6,10 @@ import (
 	stdsql "database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
@@ -4449,6 +4451,217 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		checkBytes("RETURNING _score", rScore, []byte{0x01, 0x02})
 		if rOidHex != sOidHex || rWhen != sWhen {
 			t.Fatalf("RETURNING vs streaming parity mismatch: oid=(%q,%q) when=(%q,%q)", rOidHex, sOidHex, rWhen, sWhen)
+		}
+
+		// 5. UPDATE RETURNING preflight must refresh the typed BSON slot so
+		//    post-update division by zero is rejected BEFORE mutating the row.
+		var divRes float64
+		if err := db.QueryRow(`UPDATE ar_bson_je SET id = 0 WHERE _id = 'b1' RETURNING DIV(1, JSON_EXTRACT(_doc, '$.id'))`).Scan(&divRes); err == nil {
+			t.Fatalf("expected UPDATE RETURNING DIV(1, JSON_EXTRACT(_doc, '$.id')) with new id=0 to fail in preflight, got %v", divRes)
+		}
+		var afterID int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.id') FROM ar_bson_je WHERE _id = 'b1'`).Scan(&afterID); err != nil {
+			t.Fatalf("SELECT after failed UPDATE RETURNING preflight: %v", err)
+		}
+		if afterID != 1 {
+			t.Fatalf("failed UPDATE RETURNING preflight mutated row: got id=%d, want 1", afterID)
+		}
+	})
+
+	t.Run("bson_autoreview_d599a385_parity_mixed_joins_extjson_declared_and_budget", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		oid, err := bson.ObjectIDFromHex("65f1a2b3c4d5e6f708192a3b")
+		if err != nil {
+			t.Fatalf("ObjectIDFromHex: %v", err)
+		}
+		whenDT := bson.NewDateTimeFromTime(time.Date(2025, 4, 5, 6, 7, 8, 0, time.UTC))
+		wantBin := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+
+		// 1. Simple static DateTime path + Undefined + non-finite Double (scalar & nested)
+		//    must produce identical relaxed Extended JSON across streaming & materialized plans.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_ext",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_ext: %v", err)
+		}
+		extCol, err := mgr.OpenCollection("ar_bson_ext")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_ext: %v", err)
+		}
+		extRaw, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "when", Value: whenDT},
+			{Key: "undef", Value: bson.Undefined{}},
+			{Key: "nanv", Value: math.NaN()},
+			{Key: "infv", Value: math.Inf(1)},
+			{Key: "nested", Value: bson.D{
+				{Key: "u", Value: bson.Undefined{}},
+				{Key: "arr", Value: bson.A{math.NaN(), math.Inf(-1)}},
+			}},
+			{Key: "items", Value: bson.A{
+				bson.D{
+					{Key: "oid", Value: oid},
+					{Key: "bin", Value: bson.Binary{Subtype: 0x05, Data: wantBin}},
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("marshal ar_bson_ext: %v", err)
+		}
+		if _, err := extCol.Insert([]byte("e1"), extRaw); err != nil {
+			t.Fatalf("insert ar_bson_ext: %v", err)
+		}
+
+		var sWhen, sUndef, sNaN, sInf, sNested string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.when'), JSON_EXTRACT(_doc, '$.undef'), JSON_EXTRACT(_doc, '$.nanv'), JSON_EXTRACT(_doc, '$.infv'), JSON_EXTRACT(_doc, '$.nested') FROM ar_bson_ext`).Scan(&sWhen, &sUndef, &sNaN, &sInf, &sNested); err != nil {
+			t.Fatalf("streaming ar_bson_ext: %v", err)
+		}
+		if !strings.Contains(sWhen, `"$date"`) {
+			t.Fatalf("streaming $.when = %q, want relaxed ExtJSON $date", sWhen)
+		}
+		if !strings.Contains(sUndef, `"$undefined"`) {
+			t.Fatalf("streaming $.undef = %q, want relaxed ExtJSON $undefined", sUndef)
+		}
+		if !strings.Contains(sNaN, `"$numberDouble"`) || !strings.Contains(sNaN, `NaN`) {
+			t.Fatalf("streaming $.nanv = %q, want relaxed ExtJSON $numberDouble NaN", sNaN)
+		}
+		if !strings.Contains(sInf, `"$numberDouble"`) || !strings.Contains(sInf, `Infinity`) {
+			t.Fatalf("streaming $.infv = %q, want relaxed ExtJSON $numberDouble Infinity", sInf)
+		}
+		if !strings.Contains(sNested, `"$undefined"`) || !strings.Contains(sNested, `"-Infinity"`) {
+			t.Fatalf("streaming $.nested = %q, want nested $undefined and -Infinity wrappers", sNested)
+		}
+
+		var mRN int64
+		var mWhen, mUndef, mNaN, mInf, mNested string
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(_doc, '$.when'), JSON_EXTRACT(_doc, '$.undef'), JSON_EXTRACT(_doc, '$.nanv'), JSON_EXTRACT(_doc, '$.infv'), JSON_EXTRACT(_doc, '$.nested') FROM ar_bson_ext`).Scan(&mRN, &mWhen, &mUndef, &mNaN, &mInf, &mNested); err != nil {
+			t.Fatalf("materialized ar_bson_ext: %v", err)
+		}
+		if mWhen != sWhen || mUndef != sUndef || mNaN != sNaN || mInf != sInf || mNested != sNested {
+			t.Fatalf("streaming vs materialized BSON mismatch: when=(%q,%q) undef=(%q,%q) nan=(%q,%q) inf=(%q,%q) nested=(%q,%q)",
+				sWhen, mWhen, sUndef, mUndef, sNaN, mNaN, sInf, mInf, sNested, mNested)
+		}
+
+		// 2. Mixed-format join (JSON left + BSON right):
+		//    - Unqualified _doc must bind to JSON left (NOT BSON right), in both SELECT and UPDATE FROM WHERE.
+		//    - Qualified BSON right r must support Extended JSON wrapper traversal ($.items[0].oid.$oid)
+		//      and native binary leaves in both streaming lookup join and materialized join.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_mix_json_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_mix_json_left: %v", err)
+		}
+		leftCol, err := mgr.OpenCollection("ar_mix_json_left")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_mix_json_left: %v", err)
+		}
+		if _, err := leftCol.Insert([]byte("l1"), []byte(`{"id":1,"fk":1,"side":"left_json","flag":"keep"}`)); err != nil {
+			t.Fatalf("insert l1: %v", err)
+		}
+		if _, err := leftCol.Insert([]byte("l2"), []byte(`{"id":2,"fk":1,"side":"left_json","flag":"other"}`)); err != nil {
+			t.Fatalf("insert l2: %v", err)
+		}
+
+		// Streaming lookup join.
+		var lSide, rOidHex string
+		var rBin []byte
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.side'), JSON_EXTRACT(r, '$.items[0].oid.$oid'), JSON_EXTRACT(r, '$.items[0].bin') FROM ar_mix_json_left AS l INNER JOIN ar_bson_ext AS r ON l.fk = r.id WHERE l.id = 1`).Scan(&lSide, &rOidHex, &rBin); err != nil {
+			t.Fatalf("streaming mixed-format lookup join: %v", err)
+		}
+		if lSide != "left_json" || rOidHex != "65f1a2b3c4d5e6f708192a3b" || !bytes.Equal(rBin, wantBin) {
+			t.Fatalf("streaming mixed-format lookup join got side=%q oid=%q bin=%x", lSide, rOidHex, rBin)
+		}
+
+		// Materialized join (window forces memTable join).
+		var mSide, mOidHex string
+		var mBin []byte
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY l.id), JSON_EXTRACT(_doc, '$.side'), JSON_EXTRACT(r, '$.items[0].oid.$oid'), JSON_EXTRACT(r, '$.items[0].bin') FROM ar_mix_json_left AS l INNER JOIN ar_bson_ext AS r ON l.fk = r.id WHERE l.id = 1`).Scan(&mRN, &mSide, &mOidHex, &mBin); err != nil {
+			t.Fatalf("materialized mixed-format join: %v", err)
+		}
+		if mSide != "left_json" || mOidHex != "65f1a2b3c4d5e6f708192a3b" || !bytes.Equal(mBin, wantBin) {
+			t.Fatalf("materialized mixed-format join got side=%q oid=%q bin=%x", mSide, mOidHex, mBin)
+		}
+
+		// Mixed-format joined UPDATE FROM WHERE using unqualified _doc must evaluate against JSON target, not BSON source.
+		if _, err := db.Exec(`UPDATE ar_mix_json_left SET side = 'updated_left' FROM ar_bson_ext AS r WHERE ar_mix_json_left.fk = r.id AND JSON_EXTRACT(_doc, '$.flag') = 'keep'`); err != nil {
+			t.Fatalf("mixed-format UPDATE FROM unqualified _doc: %v", err)
+		}
+		var updatedCnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ar_mix_json_left WHERE side = 'updated_left'`).Scan(&updatedCnt); err != nil {
+			t.Fatalf("count updated_left: %v", err)
+		}
+		if updatedCnt != 1 {
+			t.Fatalf("mixed-format UPDATE FROM updated %d rows, want 1", updatedCnt)
+		}
+
+		// 3. Declared-column BSON table preserves native binary extraction across
+		//    streaming, materialized (window), and transaction materialized plans.
+		if _, err := db.Exec(`CREATE TABLE ar_bson_decl (id BIGINT) ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE ar_bson_decl: %v", err)
+		}
+		declCol, err := mgr.OpenCollection("ar_bson_decl")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_decl: %v", err)
+		}
+		if _, err := declCol.Insert([]byte("d1"), extRaw); err != nil {
+			t.Fatalf("insert ar_bson_decl: %v", err)
+		}
+		var dStreamBin, dMatBin, dTxBin []byte
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.items[0].bin') FROM ar_bson_decl`).Scan(&dStreamBin); err != nil {
+			t.Fatalf("declared BSON streaming bin: %v", err)
+		}
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(_doc, '$.items[0].bin') FROM ar_bson_decl`).Scan(&mRN, &dMatBin); err != nil {
+			t.Fatalf("declared BSON materialized bin: %v", err)
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatalf("Begin declared BSON: %v", err)
+		}
+		if err := tx.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(_doc, '$.items[0].bin') FROM ar_bson_decl`).Scan(&mRN, &dTxBin); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("declared BSON tx materialized bin: %v", err)
+		}
+		_ = tx.Rollback()
+		if !bytes.Equal(dStreamBin, wantBin) || !bytes.Equal(dMatBin, wantBin) || !bytes.Equal(dTxBin, wantBin) {
+			t.Fatalf("declared BSON binary mismatch: stream=%x mat=%x tx=%x want=%x", dStreamBin, dMatBin, dTxBin, wantBin)
+		}
+
+		// 4. Retained raw BSON copies must be charged against MaxMemoryBytes in
+		//    materialized SELECT and RETURNING loaders.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_budget",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_budget: %v", err)
+		}
+		bCol, err := mgr.OpenCollection("ar_bson_budget")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_budget: %v", err)
+		}
+		bigRaw, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "pad", Value: bson.Binary{Subtype: 0x00, Data: bytes.Repeat([]byte("A"), 8192)}},
+		})
+		if err != nil {
+			t.Fatalf("marshal bigRaw: %v", err)
+		}
+		if _, err := bCol.Insert([]byte("b1"), bigRaw); err != nil {
+			t.Fatalf("insert bigRaw: %v", err)
+		}
+		tightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(int64(len(bigRaw))+1024)) // smaller than raw BSON + ExtJSON + fields
+		defer func() { _ = tightDB.Close() }()
+		var dummy int64
+		if err := tightDB.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id) FROM ar_bson_budget`).Scan(&dummy); err == nil {
+			t.Fatalf("expected materialized BSON SELECT to fail under tight MaxMemoryBytes")
+		}
+		if err := tightDB.QueryRow(`UPDATE ar_bson_budget SET id = 2 WHERE _id = 'b1' RETURNING id`).Scan(&dummy); err == nil {
+			t.Fatalf("expected BSON UPDATE RETURNING to fail under tight MaxMemoryBytes")
 		}
 	})
 }

@@ -1719,7 +1719,16 @@ func joinSyntheticBSONDocSlots(left, right *memTable, leftAlias, leftTable, righ
 	if right != nil {
 		rm = right.syntheticBSONDocSlots
 	}
-	return joinSlotPrefixMap(lm, rm, nLeft, leftAlias, leftTable, rightAlias, rightTable)
+	out := joinSlotPrefixMap(lm, rm, nLeft, leftAlias, leftTable, rightAlias, rightTable)
+	if out != nil && left != nil {
+		_, leftHasBSON := lm[""]
+		_, leftHasDocSlot := left.syntheticDocSlots[""]
+		_, leftHasDocCol := left.colIndex["_doc"]
+		if !leftHasBSON && (leftHasDocSlot || leftHasDocCol) {
+			delete(out, "")
+		}
+	}
+	return out
 }
 
 func (t *memTable) resolveSyntheticDocSlot(prefix string) (int, bool) {
@@ -4021,6 +4030,12 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			cols = append(cols, "_doc")
 			postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
 		}
+		bsonDocColIdx := -1
+		if col != nil && meta.Options.RowSchema == nil && col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON {
+			bsonDocColIdx = len(cols)
+			cols = append(cols, memTableRawBSONDocCol)
+			postProj = append(postProj, query.NamedExpr{Name: memTableRawBSONDocCol, Expr: query.Field(query.PrimaryRawBSONDocField)})
+		}
 		opts := ec.opts
 		opts.NullSemantics = query.NullSemanticsSQL
 		cp, err := query.Compile(col, ec.mgr, query.QueryPlan{
@@ -4037,11 +4052,15 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		tbl := newMemTable(cols)
 		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
-		if docColIdx >= 0 || hideSyntheticID {
+		if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
 			if docColIdx >= 0 {
 				tbl.hidden[docColIdx] = true
 				tbl.markSyntheticDocSlot(docColIdx)
+			}
+			if bsonDocColIdx >= 0 {
+				tbl.hidden[bsonDocColIdx] = true
+				tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
 			}
 			if hideSyntheticID {
 				tbl.hidden[0] = true
@@ -4148,14 +4167,12 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 				}
 			}
 			if len(raw) > 0 {
-				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
 					docVal = query.BytesValue(extJSON)
 				} else {
 					docVal = query.NullValue()
 				}
 			} else {
-				docBSONObjs = append(docBSONObjs, query.NullValue())
 				docVal = query.NullValue()
 			}
 		default:
@@ -4167,6 +4184,9 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			}
 		}
 		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
+		if docFmt == collections.DocumentFormatBSON {
+			docBytes += int64(len(raw)) + 24
+		}
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, exists := colSet[k]; !exists {
@@ -4176,6 +4196,13 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		}
 		if err := ec.budget.addBytes(docBytes); err != nil {
 			return false, err
+		}
+		if docFmt == collections.DocumentFormatBSON {
+			if len(raw) > 0 {
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
+			} else {
+				docBSONObjs = append(docBSONObjs, query.NullValue())
+			}
 		}
 		docIDs = append(docIDs, string(rec.ID))
 		docFields = append(docFields, fields)

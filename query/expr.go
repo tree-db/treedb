@@ -759,10 +759,17 @@ type CompiledExpr struct {
 // or UNNEST introduces a virtual alias named "_doc".
 const PrimaryRawDocField = "\x00_primary_doc"
 
+// PrimaryRawBSONDocField is an internal metadata field reference that returns
+// the primary collection's unencoded raw BSON document bytes (or NULL for
+// non-BSON collections), preserving BSON binary subtypes and Extended JSON
+// types across materialized plans.
+const PrimaryRawBSONDocField = "\x00_primary_raw_bson_doc"
+
 const (
-	specialSlotID    = -1
-	specialSlotScore = -2
-	specialSlotDoc   = -3
+	specialSlotID         = -1
+	specialSlotScore      = -2
+	specialSlotDoc        = -3
+	specialSlotRawBSONDoc = -4
 )
 
 // CompileExpr compiles an AST Expr into a CompiledExpr by resolving every
@@ -789,6 +796,9 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		}
 		if e.Path == "_doc" || e.Path == PrimaryRawDocField {
 			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotDoc}, nil
+		}
+		if e.Path == PrimaryRawBSONDocField {
+			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotRawBSONDoc}, nil
 		}
 		if idx < 0 {
 			for i := len(e.Path) - 1; i > 0; i-- {
@@ -1236,6 +1246,18 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 			default:
 				return BytesValue(meta.Document), nil
 			}
+		case specialSlotRawBSONDoc:
+			if meta.DocFormat != collections.DocumentFormatBSON || len(meta.Document) == 0 {
+				return NullValue(), nil
+			}
+			if arena != nil {
+				cp, err := arena.CopyBytes(meta.Document)
+				if err != nil {
+					return Value{}, err
+				}
+				return BytesValue(cp), nil
+			}
+			return BytesValue(bytes.Clone(meta.Document)), nil
 		default:
 			if ce.slotIdx < 0 || ce.slotIdx >= len(tuple) {
 				return MissingValue(), nil
@@ -1361,9 +1383,12 @@ func traverseObjectPath(v Value, parts []string) Value {
 
 func bsonCoreValueMatchesRelaxedExtJSON(v bsoncore.Value) bool {
 	switch v.Type {
-	case bsoncore.TypeNull, bsoncore.TypeUndefined, bsoncore.TypeBoolean,
-		bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeDouble, bsoncore.TypeString:
+	case bsoncore.TypeNull, bsoncore.TypeBoolean,
+		bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeString:
 		return true
+	case bsoncore.TypeDouble:
+		f, ok := v.DoubleOK()
+		return ok && !math.IsNaN(f) && !math.IsInf(f, 0)
 	case bsoncore.TypeArray:
 		vals, err := bsoncore.Array(v.Data).Values()
 		if err != nil {

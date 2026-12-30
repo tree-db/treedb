@@ -749,14 +749,12 @@ func loadReturningMemTableByIDs(
 				}
 			}
 			if len(raw) > 0 {
-				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
 					docVal = query.BytesValue(extJSON)
 				} else {
 					docVal = query.NullValue()
 				}
 			} else {
-				docBSONObjs = append(docBSONObjs, query.NullValue())
 				docVal = query.NullValue()
 			}
 		default:
@@ -768,6 +766,9 @@ func loadReturningMemTableByIDs(
 			}
 		}
 		docBytes := int64(56) + int64(len(id)) + estimateValueBytes(docVal)
+		if docFmt == collections.DocumentFormatBSON {
+			docBytes += int64(len(raw)) + 24
+		}
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, ok := colSet[k]; !ok {
@@ -777,6 +778,13 @@ func loadReturningMemTableByIDs(
 		}
 		if err := budget.addBytes(docBytes); err != nil {
 			return nil, err
+		}
+		if docFmt == collections.DocumentFormatBSON {
+			if len(raw) > 0 {
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
+			} else {
+				docBSONObjs = append(docBSONObjs, query.NullValue())
+			}
 		}
 		docIDs = append(docIDs, string(id))
 		docFields = append(docFields, fields)
@@ -832,9 +840,13 @@ func loadReturningMemTableByIDs(
 			row[docColIdx] = docPayloads[i]
 		}
 		if bsonDocColIdx >= 0 && bsonDocColIdx < len(row) && i < len(docBSONObjs) {
+			// Charge all row values except the raw BSON copy already reserved
+			// during document collection above, then transfer it into row.
+			if err := budget.addValues(row); err != nil {
+				return nil, err
+			}
 			row[bsonDocColIdx] = docBSONObjs[i]
-		}
-		if err := budget.addValues(row); err != nil {
+		} else if err := budget.addValues(row); err != nil {
 			return nil, err
 		}
 		tbl.rows = append(tbl.rows, row)
@@ -1082,14 +1094,12 @@ func buildReturningMemTableFromDocs(
 				}
 			}
 			if len(raw) > 0 {
-				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
 					docVal = query.BytesValue(extJSON)
 				} else {
 					docVal = query.NullValue()
 				}
 			} else {
-				docBSONObjs = append(docBSONObjs, query.NullValue())
 				docVal = query.NullValue()
 			}
 		default:
@@ -1106,6 +1116,9 @@ func buildReturningMemTableFromDocs(
 			}
 		}
 		docBytes := int64(56) + int64(len(id)) + estimateValueBytes(docVal)
+		if docFmt == collections.DocumentFormatBSON {
+			docBytes += int64(len(raw)) + 24
+		}
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, ok := colSet[k]; !ok {
@@ -1115,6 +1128,13 @@ func buildReturningMemTableFromDocs(
 		}
 		if err := budget.addBytes(docBytes); err != nil {
 			return nil, err
+		}
+		if docFmt == collections.DocumentFormatBSON {
+			if len(raw) > 0 {
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
+			} else {
+				docBSONObjs = append(docBSONObjs, query.NullValue())
+			}
 		}
 		docIDs = append(docIDs, string(id))
 		docFields = append(docFields, fields)
@@ -1180,9 +1200,11 @@ func buildReturningMemTableFromDocs(
 			row[docColIdx] = docPayloads[i]
 		}
 		if bsonDocColIdx >= 0 && bsonDocColIdx < len(row) && i < len(docBSONObjs) {
+			if err := budget.addValues(row); err != nil {
+				return nil, err
+			}
 			row[bsonDocColIdx] = docBSONObjs[i]
-		}
-		if err := budget.addValues(row); err != nil {
+		} else if err := budget.addValues(row); err != nil {
 			return nil, err
 		}
 		tbl.rows = append(tbl.rows, row)
@@ -1490,6 +1512,7 @@ func preflightUpdateReturningBudget(
 		genSchema = col.Meta().Options.RowSchema
 	}
 	docSlot, hasDoc := pre.colIndex["_doc"]
+	bsonDocSlot, hasBSONDoc := pre.syntheticBSONDocSlots[""]
 	for _, row := range pre.rows {
 		for _, op := range ops {
 			if slot, ok := pre.colIndex[op.Path]; ok && slot >= 0 && slot < len(row) {
@@ -1507,6 +1530,30 @@ func preflightUpdateReturningBudget(
 			if err := recomputeGeneratedColsOnMemRow(ctx, mgr, tableName, genSchema, pre, row); err != nil {
 				return nil, err
 			}
+		}
+		if hasBSONDoc && bsonDocSlot >= 0 && bsonDocSlot < len(row) && (len(ops) > 0 || genSchema != nil) &&
+			row[bsonDocSlot].Kind == query.KindBytes && len(row[bsonDocSlot].Bytes) > 0 {
+			bsonOps := ops
+			if genSchema != nil {
+				bsonOps = append([]compiledUpdateOp(nil), ops...)
+				for _, sc := range genSchema.Columns {
+					if sc.GeneratedExpr == "" {
+						continue
+					}
+					if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
+						bsonOps = append(bsonOps, compiledUpdateOp{
+							Path: sc.Name,
+							Kind: updateOpSet,
+							Val:  row[slot],
+						})
+					}
+				}
+			}
+			patchedBSON, _, bErr := patchBSONDocument(row[bsonDocSlot].Bytes, bsonOps)
+			if bErr != nil {
+				return nil, bErr
+			}
+			row[bsonDocSlot] = query.BytesValue(patchedBSON)
 		}
 		if hasDoc && docSlot >= 0 && docSlot < len(row) && (len(ops) > 0 || genSchema != nil) {
 			origKind := row[docSlot].Kind

@@ -2210,7 +2210,7 @@ func (cp *CompiledPlan) orderByMatchesPrimaryKeyAsc() bool {
 			return false
 		}
 	}
-	if ob.expr.slotIdx == cp.unnestAliasIdx || ob.expr.slotIdx == cp.unnestIndexIdx || ob.expr.slotIdx == cp.lookupAsIdx || ob.expr.slotIdx == cp.lookupRawDocIdx {
+	if ob.expr.slotIdx == cp.unnestAliasIdx || ob.expr.slotIdx == cp.unnestIndexIdx || ob.expr.slotIdx == cp.lookupAsIdx || ob.expr.slotIdx == cp.lookupRawDocIdx || ob.expr.slotIdx == cp.lookupRawBSONDocIdx {
 		return false
 	}
 	if cp.col == nil {

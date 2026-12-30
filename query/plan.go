@@ -178,6 +178,11 @@ type LookupSpec struct {
 	// top-level document paths (without injecting synthetic _id/_score metadata).
 	// When empty and RawDocAs is set, the full raw document is decoded.
 	RawDocFields []string
+	// RawBSONDocAs optionally names an additional virtual slot populated with
+	// raw BSON document bytes for BSON foreign collections (or NULL for
+	// non-BSON / unmatched LEFT JOIN rows) so JSON_EXTRACT_RAW_BSON preserves
+	// Extended JSON wrapper traversal and native binary leaves with parity.
+	RawBSONDocAs string
 }
 
 // NamedExpr pairs an output alias with an expression.

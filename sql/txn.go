@@ -7479,13 +7479,18 @@ func loadCollectionToMemTableInTx(
 			docColIdx = len(cols)
 			cols = append(cols, "_doc")
 		}
+		bsonDocColIdx := -1
+		if docFmt == collections.DocumentFormatBSON && meta.Options.RowSchema == nil {
+			bsonDocColIdx = len(cols)
+			cols = append(cols, memTableRawBSONDocCol)
+		}
 
 		projPaths := make([]string, 0, len(cols))
 		projectorPaths := make([]string, 0, len(cols))
 		escapeLiteralNames := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
 		colToProj := make([]int, len(cols))
 		for i, cn := range cols {
-			if cn == "_id" || cn == "_doc" {
+			if cn == "_id" || cn == "_doc" || i == bsonDocColIdx {
 				colToProj[i] = -1
 				continue
 			}
@@ -7509,11 +7514,15 @@ func loadCollectionToMemTableInTx(
 		tbl := newMemTable(cols)
 		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && escapeLiteralNames
-		if docColIdx >= 0 || hideSyntheticID {
+		if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
 			if docColIdx >= 0 {
 				tbl.hidden[docColIdx] = true
 				tbl.markSyntheticDocSlot(docColIdx)
+			}
+			if bsonDocColIdx >= 0 {
+				tbl.hidden[bsonDocColIdx] = true
+				tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
 			}
 			if hideSyntheticID {
 				tbl.hidden[0] = true
@@ -7563,6 +7572,12 @@ func loadCollectionToMemTableInTx(
 					row[i] = query.StringValue(string(rec.ID))
 				} else if cn == "_doc" {
 					row[i] = docVal
+				} else if i == bsonDocColIdx {
+					if len(rec.Document) > 0 {
+						row[i] = rawBSONDocBytesValue(rec.Document)
+					} else {
+						row[i] = query.NullValue()
+					}
 				} else {
 					v := tuple[colToProj[i]]
 					if v.Kind == query.KindMissing {
@@ -7642,15 +7657,13 @@ func loadCollectionToMemTableInTx(
 					}
 				}
 			}
-			if len(raw) > 0 {
-				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
-			} else {
-				docBSONObjs = append(docBSONObjs, query.NullValue())
-			}
 		default:
 			fields = decodeJSONFields(raw)
 		}
 		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
+		if docFmt == collections.DocumentFormatBSON {
+			docBytes += int64(len(raw)) + 24
+		}
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, exists := colSet[k]; !exists {
@@ -7660,6 +7673,13 @@ func loadCollectionToMemTableInTx(
 		}
 		if err := budget.addBytes(docBytes); err != nil {
 			return false, err
+		}
+		if docFmt == collections.DocumentFormatBSON {
+			if len(raw) > 0 {
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
+			} else {
+				docBSONObjs = append(docBSONObjs, query.NullValue())
+			}
 		}
 		docIDs = append(docIDs, string(rec.ID))
 		docFields = append(docFields, fields)

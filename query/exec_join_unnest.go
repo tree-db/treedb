@@ -572,6 +572,9 @@ func (cp *CompiledPlan) applyLookup(
 				if cp.lookupRawDocIdx >= 0 {
 					rows[i].tuple[cp.lookupRawDocIdx] = NullValue()
 				}
+				if cp.lookupRawBSONDocIdx >= 0 {
+					rows[i].tuple[cp.lookupRawBSONDocIdx] = NullValue()
+				}
 			}
 			return rows, nil
 		}
@@ -650,6 +653,8 @@ func (cp *CompiledPlan) applyLookup(
 	// Optional raw documents are stored in a side slice indexed by docSeq-1 only
 	// when RawDocAs is configured so ordinary lookups pay zero extra storage.
 	needRawDoc := cp.lookupRawDocIdx >= 0
+	needRawBSONDoc := cp.lookupRawBSONDocIdx >= 0
+	needAnyRaw := needRawDoc || needRawBSONDoc
 	type foreignMatch struct {
 		docSeq int
 		key    Value
@@ -657,6 +662,7 @@ func (cp *CompiledPlan) applyLookup(
 	}
 	foreignMap := make(map[uint64][]foreignMatch, len(uniqueKeys))
 	var foreignRawDocs []Value
+	var foreignRawBSONDocs []Value
 	nextForeignSeq := 0
 	var memUsed int64
 	for i := range rows {
@@ -666,7 +672,7 @@ func (cp *CompiledPlan) applyLookup(
 		}
 	}
 
-	addForeignMatch := func(k, obj, raw Value) error {
+	addForeignMatch := func(k, obj, raw, rawBSON Value) error {
 		nextForeignSeq++
 		seq := nextForeignSeq
 		if needRawDoc {
@@ -675,6 +681,13 @@ func (cp *CompiledPlan) applyLookup(
 				return ErrMemoryLimitExceeded
 			}
 			foreignRawDocs = append(foreignRawDocs, raw)
+		}
+		if needRawBSONDoc {
+			memUsed += ValueApproxBytes(rawBSON) + valueElemSize
+			if maxMem > 0 && memUsed > maxMem {
+				return ErrMemoryLimitExceeded
+			}
+			foreignRawBSONDocs = append(foreignRawBSONDocs, rawBSON)
 		}
 		if cp.opts.NullSemantics == NullSemanticsMongo && k.Kind == KindArray {
 			var seenForeignKeys map[uint64][]Value
@@ -839,8 +852,12 @@ func (cp *CompiledPlan) applyLookup(
 					return nil, err
 				}
 			}
+			rawBSONVal := NullValue()
+			if needRawBSONDoc && docFmt == collections.DocumentFormatBSON && len(scratch.DocBuf) > 0 {
+				rawBSONVal = BytesValue(bytes.Clone(scratch.DocBuf))
+			}
 			stats.FullDocsMaterialized++
-			if err := addForeignMatch(CloneValueOwned(k), obj, rawObj); err != nil {
+			if err := addForeignMatch(CloneValueOwned(k), obj, rawObj, rawBSONVal); err != nil {
 				return nil, err
 			}
 			scratch.RowArena.Reset()
@@ -1001,7 +1018,8 @@ func (cp *CompiledPlan) applyLookup(
 						fVals[fi] = CloneValueOwned(fv)
 					}
 					obj = buildProjectedForeignObject(projFields, fVals)
-					if needRawDoc {
+					rawBSONVal := NullValue()
+					if needAnyRaw {
 						if !docLoaded {
 							if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
 								return nil, ErrScanLimitExceeded
@@ -1017,14 +1035,24 @@ func (cp *CompiledPlan) applyLookup(
 							scratch.RowArena.Reset()
 							continue
 						}
-						rawObj, err = decodeLookupRawDoc(rowFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
-						if err != nil {
-							return nil, err
+						if needRawDoc {
+							rawObj, err = decodeLookupRawDoc(rowFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+							if err != nil {
+								return nil, err
+							}
+							if len(spec.RawDocFields) == 0 {
+								stats.FullDocsMaterialized++
+							}
 						}
-						if len(spec.RawDocFields) == 0 {
-							stats.FullDocsMaterialized++
+						if needRawBSONDoc && rowFmt == collections.DocumentFormatBSON && len(scratch.DocBuf) > 0 {
+							rawBSONVal = BytesValue(bytes.Clone(scratch.DocBuf))
 						}
 					}
+					if err := addForeignMatch(fk, obj, rawObj, rawBSONVal); err != nil {
+						return nil, err
+					}
+					scratch.RowArena.Reset()
+					continue
 				} else {
 					if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
 						return nil, ErrScanLimitExceeded
@@ -1067,12 +1095,16 @@ func (cp *CompiledPlan) applyLookup(
 							return nil, err
 						}
 					}
+					rawBSONVal := NullValue()
+					if needRawBSONDoc && docFmt == collections.DocumentFormatBSON && len(scratch.DocBuf) > 0 {
+						rawBSONVal = BytesValue(bytes.Clone(scratch.DocBuf))
+					}
 					stats.FullDocsMaterialized++
+					if err := addForeignMatch(fk, obj, rawObj, rawBSONVal); err != nil {
+						return nil, err
+					}
+					scratch.RowArena.Reset()
 				}
-				if err := addForeignMatch(fk, obj, rawObj); err != nil {
-					return nil, err
-				}
-				scratch.RowArena.Reset()
 			}
 		}
 
@@ -1112,7 +1144,7 @@ func (cp *CompiledPlan) applyLookup(
 				return colMatches[i].rowIdx < colMatches[j].rowIdx
 			})
 			for _, m := range colMatches {
-				if err := addForeignMatch(m.key, m.obj, Value{}); err != nil {
+				if err := addForeignMatch(m.key, m.obj, Value{}, Value{}); err != nil {
 					return nil, err
 				}
 			}
@@ -1129,7 +1161,8 @@ func (cp *CompiledPlan) applyLookup(
 			}
 			type rowLookupRawMatch struct {
 				rowLookupMatch
-				raw Value
+				raw     Value
+				rawBSON Value
 			}
 			var (
 				mergeMu          sync.Mutex
@@ -1271,11 +1304,18 @@ func (cp *CompiledPlan) applyLookup(
 							localFullMats++
 						}
 					}
+					rawBSONVal := NullValue()
+					if needRawBSONDoc && foreignFmt == collections.DocumentFormatBSON && len(rec.Document) > 0 {
+						rawBSONVal = BytesValue(bytes.Clone(rec.Document))
+					}
 					fkOwned := CloneValueOwned(fk)
 					idCopy := bytes.Clone(rec.ID)
 					rawBytes := int64(0)
 					if needRawDoc {
-						rawBytes = ValueApproxBytes(rawObj) + valueElemSize
+						rawBytes += ValueApproxBytes(rawObj) + valueElemSize
+					}
+					if needRawBSONDoc {
+						rawBytes += ValueApproxBytes(rawBSONVal) + valueElemSize
 					}
 					delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + rawBytes + int64(len(idCopy)) + 32
 					if maxMem > 0 && totalMem.Add(delta) > maxMem {
@@ -1286,10 +1326,11 @@ func (cp *CompiledPlan) applyLookup(
 						key:   fkOwned,
 						obj:   obj,
 					}
-					if needRawDoc {
+					if needAnyRaw {
 						localRawMatches = append(localRawMatches, rowLookupRawMatch{
 							rowLookupMatch: match,
 							raw:            rawObj,
+							rawBSON:        rawBSONVal,
 						})
 					} else {
 						localMatches = append(localMatches, match)
@@ -1320,12 +1361,12 @@ func (cp *CompiledPlan) applyLookup(
 			stats.PrimaryDocsRead += totalDocs.Load()
 			stats.FullDocsMaterialized += totalFullMats.Load()
 
-			if needRawDoc {
+			if needAnyRaw {
 				sort.Slice(mergedRawMatches, func(i, j int) bool {
 					return bytes.Compare(mergedRawMatches[i].docID, mergedRawMatches[j].docID) < 0
 				})
 				for _, m := range mergedRawMatches {
-					if err := addForeignMatch(m.key, m.obj, m.raw); err != nil {
+					if err := addForeignMatch(m.key, m.obj, m.raw, m.rawBSON); err != nil {
 						return nil, err
 					}
 				}
@@ -1334,7 +1375,7 @@ func (cp *CompiledPlan) applyLookup(
 					return bytes.Compare(mergedMatches[i].docID, mergedMatches[j].docID) < 0
 				})
 				for _, m := range mergedMatches {
-					if err := addForeignMatch(m.key, m.obj, Value{}); err != nil {
+					if err := addForeignMatch(m.key, m.obj, Value{}, Value{}); err != nil {
 						return nil, err
 					}
 				}
@@ -1350,6 +1391,7 @@ func (cp *CompiledPlan) applyLookup(
 	out := make([]stagedRow, 0, len(rows))
 	var matchScratch []Value
 	var matchRawScratch []Value
+	var matchRawBSONScratch []Value
 	outMem := memUsed
 	for i := range rows {
 		if i&1023 == 0 {
@@ -1370,6 +1412,9 @@ func (cp *CompiledPlan) applyLookup(
 		matchScratch = matchScratch[:0]
 		if needRawDoc {
 			matchRawScratch = matchRawScratch[:0]
+		}
+		if needRawBSONDoc {
+			matchRawBSONScratch = matchRawBSONScratch[:0]
 		}
 		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray && len(lv.Elems) == 0 {
 			lv = NullValue()
@@ -1414,6 +1459,9 @@ func (cp *CompiledPlan) applyLookup(
 								if needRawDoc {
 									matchRawScratch = append(matchRawScratch, foreignRawDocs[m.docSeq-1])
 								}
+								if needRawBSONDoc {
+									matchRawBSONScratch = append(matchRawBSONScratch, foreignRawBSONDocs[m.docSeq-1])
+								}
 							}
 						} else {
 							already := false
@@ -1435,6 +1483,9 @@ func (cp *CompiledPlan) applyLookup(
 								if needRawDoc {
 									matchRawScratch = append(matchRawScratch, foreignRawDocs[m.docSeq-1])
 								}
+								if needRawBSONDoc {
+									matchRawBSONScratch = append(matchRawBSONScratch, foreignRawBSONDocs[m.docSeq-1])
+								}
 							}
 						}
 					}
@@ -1447,6 +1498,9 @@ func (cp *CompiledPlan) applyLookup(
 					matchScratch = append(matchScratch, m.obj)
 					if needRawDoc {
 						matchRawScratch = append(matchRawScratch, foreignRawDocs[m.docSeq-1])
+					}
+					if needRawBSONDoc {
+						matchRawBSONScratch = append(matchRawBSONScratch, foreignRawBSONDocs[m.docSeq-1])
 					}
 				}
 			}
@@ -1465,6 +1519,9 @@ func (cp *CompiledPlan) applyLookup(
 			r.tuple[cp.lookupAsIdx] = ArrayValue(arr)
 			if needRawDoc {
 				r.tuple[cp.lookupRawDocIdx] = NullValue()
+			}
+			if needRawBSONDoc {
+				r.tuple[cp.lookupRawBSONDocIdx] = NullValue()
 			}
 			out = append(out, r)
 
@@ -1485,6 +1542,9 @@ func (cp *CompiledPlan) applyLookup(
 				if needRawDoc {
 					tup[cp.lookupRawDocIdx] = matchRawScratch[mi]
 				}
+				if needRawBSONDoc {
+					tup[cp.lookupRawBSONDocIdx] = matchRawBSONScratch[mi]
+				}
 				out = append(out, stagedRow{
 					id:       r.id,
 					tuple:    tup,
@@ -1499,6 +1559,9 @@ func (cp *CompiledPlan) applyLookup(
 				r.tuple[cp.lookupAsIdx] = NullValue()
 				if needRawDoc {
 					r.tuple[cp.lookupRawDocIdx] = NullValue()
+				}
+				if needRawBSONDoc {
+					r.tuple[cp.lookupRawBSONDocIdx] = NullValue()
 				}
 				out = append(out, r)
 			} else {
@@ -1517,6 +1580,9 @@ func (cp *CompiledPlan) applyLookup(
 					tup[cp.lookupAsIdx] = obj
 					if needRawDoc {
 						tup[cp.lookupRawDocIdx] = matchRawScratch[mi]
+					}
+					if needRawBSONDoc {
+						tup[cp.lookupRawBSONDocIdx] = matchRawBSONScratch[mi]
 					}
 					out = append(out, stagedRow{
 						id:       r.id,
@@ -1623,7 +1689,7 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 	maxMem int64,
 	stats *ExecutionStats,
 ) ([]columnarLookupMatch, bool, error) {
-	if cp.opts.NullSemantics == NullSemanticsMongo || len(spec.ForeignFields) == 0 || spec.RawDocAs != "" {
+	if cp.opts.NullSemantics == NullSemanticsMongo || len(spec.ForeignFields) == 0 || spec.RawDocAs != "" || spec.RawBSONDocAs != "" {
 		return nil, false, nil
 	}
 	if len(uniqueKeys) == 0 || len(uniqueKeys) > 64 {

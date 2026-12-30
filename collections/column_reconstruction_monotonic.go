@@ -187,7 +187,7 @@ func (c *Collection) scanDocumentsFuncWithMonotonicColumnReconstruction(snap *ba
 
 	var typedCache *typedColumnPartReconstructionCache
 	if columnStoreHasTypedColumnPartOwners(cfg) {
-		readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+		readCache, err := newColumnPhysicalAssetReadCacheForView(view, ColumnAssetReadIntegrityVerify)
 		if err != nil {
 			return false, err
 		}
@@ -347,6 +347,7 @@ func (c *Collection) typedColumnPartValuesForMonotonicWindow(snap *backenddb.Sna
 		if err != nil {
 			return nil, err
 		}
+		rc.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 		cache.ReadCache = &rc
 		defer func() { _ = cache.ReadCache.close() }()
 	}

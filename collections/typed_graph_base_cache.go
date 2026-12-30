@@ -7,6 +7,8 @@ import (
 	"sync"
 	"unsafe"
 
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/quantizedasset"
 )
 
@@ -102,10 +104,17 @@ func (c *Collection) acquireTypedGraphCapturedBaseCacheWithContext(ctx context.C
 	if !typedGraphReadOwnerLimitsValid(limits) {
 		return nil, ErrVectorIndexSnapshotMismatch
 	}
-	prepared, _, _, err := c.acquireCollectionVectorIndexPreparedSearchSlot(VectorIndexSearchOptions{IndexName: index, Context: ctx}, collectionVectorIndexPreparedSearchCacheSlot{family: collectionVectorIndexPreparedSearchFamilyCapturedBase, indexName: index}, func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
-		p, err := c.openTypedGraphCapturedBaseCache(ctx, index, limits)
+	if c == nil || c.db == nil {
+		return nil, errCollectionDBNil
+	}
+	commitSeq, systemRoot := dbCommitSeqAndSystemRoot(c.db)
+	if commitSeq == 0 || systemRoot == 0 || c.db.IsClosing() {
+		return nil, backenddb.ErrClosed
+	}
+	prepared, _, _, err := c.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(VectorIndexSearchOptions{IndexName: index, Context: ctx}, collectionVectorIndexPreparedSearchCacheSlot{family: collectionVectorIndexPreparedSearchFamilyCapturedBase, indexName: index}, func(cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+		p, err := c.openTypedGraphCapturedBaseCacheWithCipher(ctx, index, limits, cipher, cipherBound, cipherStamp)
 		return p, VectorIndexSearchResponse{}, err
-	})
+	}, c.db, commitSeq, systemRoot, nativeColumnGraphPreparedIdentity{}, false)
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +134,11 @@ func (c *Collection) acquireTypedGraphCapturedBaseCacheWithContext(ctx context.C
 }
 
 func (c *Collection) openTypedGraphCapturedBaseCache(ctx context.Context, index string, limits typedGraphReadOwnerLimits) (prepared *collectionVectorIndexPreparedSearch, err error) {
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	return c.openTypedGraphCapturedBaseCacheWithCipher(ctx, index, limits, cipher, cipherBound, cipherStamp)
+}
+
+func (c *Collection) openTypedGraphCapturedBaseCacheWithCipher(ctx context.Context, index string, limits typedGraphReadOwnerLimits, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (prepared *collectionVectorIndexPreparedSearch, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -200,11 +214,36 @@ func (c *Collection) openTypedGraphCapturedBaseCache(ctx context.Context, index 
 		return nil, errTypedGraphOwnerBudget
 	}
 	r.descriptorBytes += 2 * int64(len(base.preparedKey))
-	if err := r.reserve(&coord.typedGraphOwners, limits); err != nil {
+	// Retire stale cache-owned cipher keepers before reserving logical owner
+	// capacity so a 1-owner budget can replace an idle keeper.
+	if servingKey, keyErr := base.servingPreparedSearchKey(c); keyErr == nil {
+		servingKey.cipherStamp = cipherStamp
+		if err := c.retireTypedGraphStaleCipherKeepers(ctx, servingKey); err != nil {
+			return nil, err
+		}
+	}
+	for {
+		beforeRetireGen := coord.typedGraphOwners.retiringKeepersGeneration()
+		err = r.reserve(&coord.typedGraphOwners, limits)
+		if !errors.Is(err, errTypedGraphOwnerBudget) {
+			break
+		}
+		if beforeTypedGraphOwnerBudgetWaitForTest != nil {
+			beforeTypedGraphOwnerBudgetWaitForTest()
+		}
+		waited, waitErr := coord.typedGraphOwners.waitRetiringKeepersSinceContext(ctx, beforeRetireGen)
+		if waitErr != nil {
+			return nil, waitErr
+		}
+		if !waited {
+			break
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	var commitSeq, systemRoot uint64
-	r.capability, commitSeq, systemRoot, err = base.acquireServingHolder(ctx, c, refs, "typed_graph_captured_base_cache", limits.Physical)
+	r.capability, commitSeq, systemRoot, err = base.acquireServingHolderWithCipher(ctx, c, refs, "typed_graph_captured_base_cache", limits.Physical, cipher, cipherBound, cipherStamp)
 	if err != nil {
 		return nil, err
 	}

@@ -613,15 +613,17 @@ type Collection struct {
 	vectorPreparedSearchWaits            uint64
 	vectorPreparedSearchBuilds           uint64
 
-	vectorBufferedSearchMu            sync.RWMutex
-	vectorBufferedSearch              map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry
-	vectorBufferedSearchHits          atomic.Uint64
-	vectorBufferedSearchMisses        uint64
-	vectorBufferedSearchWaits         uint64
-	vectorBufferedSearchBuilds        uint64
-	vectorBufferedSearchInvalidations uint64
-	vectorBufferedSearchCloses        uint64
-	vectorBufferedSearchErrors        uint64
+	vectorBufferedSearchMu              sync.RWMutex
+	vectorBufferedSearch                map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry
+	vectorBufferedCapturedBaseClosingMu sync.Mutex
+	vectorBufferedCapturedBaseClosing   []capturedBaseClosingEntry
+	vectorBufferedSearchHits            atomic.Uint64
+	vectorBufferedSearchMisses          uint64
+	vectorBufferedSearchWaits           uint64
+	vectorBufferedSearchBuilds          uint64
+	vectorBufferedSearchInvalidations   uint64
+	vectorBufferedSearchCloses          uint64
+	vectorBufferedSearchErrors          uint64
 
 	typedColumnOneShotMu            sync.Mutex
 	typedColumnOneShot              map[collectionTypedColumnOneShotCacheSlot]*collectionTypedColumnOneShotCacheEntry

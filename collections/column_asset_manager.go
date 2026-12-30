@@ -779,6 +779,14 @@ func writeColumnAssetStreamToManager(rootDir string, cfg ColumnStoreConfig, kind
 // segment creation until the caller invokes the returned releasePin func
 // (after prepared-asset registration or cleanup).
 func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, kind ColumnAssetKind, generation, partID uint64, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, func(), error) {
+	return writeColumnAssetStreamToFreshSegmentWithCipherBound(rootDir, cfg, registry, kind, generation, partID, nil, false, writeFn)
+}
+
+func writeColumnAssetStreamToFreshSegmentWithCipherBound(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, kind ColumnAssetKind, generation, partID uint64, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, func(), error) {
+	return writeColumnAssetToFreshSegmentInternalWithCipherBound(rootDir, cfg, registry, nil, kind, generation, partID, cipher, cipherBound, writeFn)
+}
+
+func writeColumnAssetToFreshSegmentInternalWithCipherBound(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, directPayload []byte, kind ColumnAssetKind, generation, partID uint64, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, func(), error) {
 	if cfg.AssetManager == nil {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires asset manager")
 	}
@@ -788,8 +796,11 @@ func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig,
 	if !cfg.AssetManager.IsolatedNamespace {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires isolated namespace")
 	}
-	if writeFn == nil {
+	if directPayload == nil && writeFn == nil {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset stream writer is nil")
+	}
+	if directPayload != nil && len(directPayload) == 0 {
+		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset payload is empty")
 	}
 	if generation == 0 || partID == 0 {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires generation and part_id")
@@ -921,7 +932,7 @@ func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig,
 		return ColumnAssetRef{}, nil, err
 	}
 	clearColumnAssetSegmentDirSyncKnown(assetPath)
-	ref, _, err = writeColumnAssetStreamToOpenedSegment(rootDir, cfg, namespace, assetPath, file, true, true, ref, writeFn)
+	ref, _, err = writeColumnAssetStreamToOpenedSegmentWithPayloadAndCipherBound(rootDir, cfg, namespace, assetPath, file, true, true, ref, directPayload, cipher, cipherBound, writeFn)
 	if err != nil {
 		releasePin()
 		return ColumnAssetRef{}, nil, err
@@ -930,19 +941,16 @@ func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig,
 }
 
 func writeColumnAssetToFreshSegment(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, payload []byte, kind ColumnAssetKind, generation, partID uint64) (ColumnAssetRef, func(), error) {
+	return writeColumnAssetToFreshSegmentWithCipherBound(rootDir, cfg, registry, payload, kind, generation, partID, nil, false)
+}
+
+func writeColumnAssetToFreshSegmentWithCipherBound(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, payload []byte, kind ColumnAssetKind, generation, partID uint64, cipher *crypto.FrameCipher, cipherBound bool) (ColumnAssetRef, func(), error) {
 	if len(payload) == 0 {
 		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset payload is empty")
 	}
-	return writeColumnAssetStreamToFreshSegment(rootDir, cfg, registry, kind, generation, partID, func(rw ColumnAssetStreamReadWriter) (int64, error) {
-		n, err := rw.WriteAt(payload, 0)
-		if err != nil {
-			return 0, err
-		}
-		if n != len(payload) {
-			return 0, io.ErrShortWrite
-		}
-		return int64(n), nil
-	})
+	// Pass payload directly so encrypted writes seal payload in-place without
+	// allocating a duplicate plaintext copy in columnAssetMemRW.
+	return writeColumnAssetToFreshSegmentInternalWithCipherBound(rootDir, cfg, registry, payload, kind, generation, partID, cipher, cipherBound, nil)
 }
 
 func writeColumnAssetStreamToManagerSegmentWithStats(rootDir string, cfg ColumnStoreConfig, kind ColumnAssetKind, generation, partID uint64, fileID uint32, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
@@ -1001,6 +1009,14 @@ func writeColumnAssetStreamToManagerSegmentWithStats(rootDir string, cfg ColumnS
 }
 
 func writeColumnAssetStreamToOpenedSegment(rootDir string, cfg ColumnStoreConfig, namespace columnAssetManagerNamespace, assetPath string, file *os.File, needsDirSync, created bool, ref ColumnAssetRef, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
+	return writeColumnAssetStreamToOpenedSegmentWithCipherBound(rootDir, cfg, namespace, assetPath, file, needsDirSync, created, ref, nil, false, writeFn)
+}
+
+func writeColumnAssetStreamToOpenedSegmentWithCipherBound(rootDir string, cfg ColumnStoreConfig, namespace columnAssetManagerNamespace, assetPath string, file *os.File, needsDirSync, created bool, ref ColumnAssetRef, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
+	return writeColumnAssetStreamToOpenedSegmentWithPayloadAndCipherBound(rootDir, cfg, namespace, assetPath, file, needsDirSync, created, ref, nil, cipher, cipherBound, writeFn)
+}
+
+func writeColumnAssetStreamToOpenedSegmentWithPayloadAndCipherBound(rootDir string, cfg ColumnStoreConfig, namespace columnAssetManagerNamespace, assetPath string, file *os.File, needsDirSync, created bool, ref ColumnAssetRef, directPayload []byte, cipher *crypto.FrameCipher, cipherBound bool, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
 	fileID := ref.FileID
 	kind := ref.Kind
 	var closeStats columnPhysicalAssetSegmentCloseStats
@@ -1055,17 +1071,27 @@ func writeColumnAssetStreamToOpenedSegment(rootDir string, cfg ColumnStoreConfig
 	}
 	var length int64
 	var checksum uint32
-	if fc := columnAssetCipherForRoot(rootDir); fc != nil {
-		memRW := &columnAssetMemRW{}
-		plainLen, werr := writeFn(memRW)
-		if werr != nil {
-			return fail(werr)
+	fc := cipher
+	if !cipherBound {
+		fc = columnAssetCipherForRoot(rootDir)
+	}
+	if fc != nil {
+		var plain []byte
+		if directPayload != nil {
+			plain = directPayload
+		} else {
+			memRW := &columnAssetMemRW{}
+			plainLen, werr := writeFn(memRW)
+			if werr != nil {
+				return fail(werr)
+			}
+			if plainLen <= 0 || plainLen > int64(len(memRW.buf)) {
+				return fail(errors.New("collections: column physical asset stream payload is empty"))
+			}
+			plain = memRW.buf[:int(plainLen)]
 		}
-		if plainLen <= 0 || plainLen > int64(len(memRW.buf)) {
-			return fail(errors.New("collections: column physical asset stream payload is empty"))
-		}
-		sealed, sealErr := SealColumnAssetBlock(fc, fileID, offset, memRW.buf[:int(plainLen)])
-		memRW.buf = nil
+		sealed, sealErr := SealColumnAssetBlock(fc, fileID, offset, plain)
+		plain = nil
 		if sealErr != nil {
 			return fail(sealErr)
 		}
@@ -1078,6 +1104,16 @@ func writeColumnAssetStreamToOpenedSegment(rootDir string, cfg ColumnStoreConfig
 		}
 		length = int64(len(sealed))
 		checksum = page.Checksum(sealed)
+	} else if directPayload != nil {
+		written, werr := writeColumnAssetSegmentPayload(file, directPayload)
+		if werr != nil {
+			return fail(werr)
+		}
+		if written != len(directPayload) {
+			return fail(io.ErrShortWrite)
+		}
+		length = int64(len(directPayload))
+		checksum = page.Checksum(directPayload)
 	} else {
 		rw := &columnAssetBoundedSegmentRW{file: file, baseOffset: offset}
 		var werr error
@@ -1710,6 +1746,8 @@ type columnPhysicalAssetSegmentAppender struct {
 	closeFile                  bool
 	unlockLock                 bool
 	created                    bool
+	cipher                     *crypto.FrameCipher
+	cipherBound                bool
 	stableParent               *os.File
 	stableRegistry             *rootpublication.IdentityPinRegistry
 	stableChildName            string
@@ -1924,6 +1962,37 @@ type columnPhysicalAssetAppendSession struct {
 	stableBuilder          *rootpublication.StableResourceSetBuilder
 	stableRecoveryRetainer StableResourceCaptureRecoveryRetainer
 	newStableLinks         []columnPhysicalAssetStableLink
+	cipher                 *crypto.FrameCipher
+	cipherBound            bool
+}
+
+func (a *columnPhysicalAssetSegmentAppender) setCipherBound(fc *crypto.FrameCipher, bound bool) {
+	if a == nil {
+		return
+	}
+	a.cipher = fc
+	a.cipherBound = bound
+}
+
+func (a *columnPhysicalAssetSegmentAppender) effectiveCipher() *crypto.FrameCipher {
+	if a != nil && a.cipherBound {
+		return a.cipher
+	}
+	if a == nil {
+		return nil
+	}
+	return columnAssetCipherForRoot(a.namespace.ManagerRootDir)
+}
+
+func (s *columnPhysicalAssetAppendSession) setCipherBound(fc *crypto.FrameCipher, bound bool) {
+	if s == nil {
+		return
+	}
+	s.cipher = fc
+	s.cipherBound = bound
+	if s.active != nil {
+		s.active.setCipherBound(fc, bound)
+	}
 }
 
 type columnPhysicalAssetStableLink struct {
@@ -1993,6 +2062,7 @@ func (s *columnPhysicalAssetAppendSession) appender(fileID uint32) (*columnPhysi
 	}
 	appender.stableRecoveryRetainer = s.stableRecoveryRetainer
 	appender.candidateAdmission = s.candidateAdmission
+	appender.setCipherBound(s.cipher, s.cipherBound)
 	s.active = appender
 	s.activeFile = fileID
 	return appender, nil
@@ -2013,6 +2083,7 @@ func (s *columnPhysicalAssetAppendSession) freshAppender() (*columnPhysicalAsset
 	}
 	appender.candidateAdmission = s.candidateAdmission
 	appender.stableRecoveryRetainer = s.stableRecoveryRetainer
+	appender.setCipherBound(s.cipher, s.cipherBound)
 	s.active, s.activeFile = appender, appender.fileID
 	return appender, nil
 }
@@ -2544,11 +2615,19 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithAlignment(payload []b
 			return ColumnAssetRef{}, err
 		}
 	}
+	fc := a.effectiveCipher()
 	padding := columnAssetSegmentPrefixPadding(a.offset, alignment)
-	if int64(len(payload)) > int64(1<<63-1)-int64(padding) {
+	chargeLen := int64(len(payload))
+	if fc != nil {
+		if int64(len(payload)) > int64(1<<63-1)-columnAssetEncryptedOverhead {
+			return ColumnAssetRef{}, errors.New("collections: asset length overflow")
+		}
+		chargeLen += columnAssetEncryptedOverhead
+	}
+	if chargeLen > int64(1<<63-1)-int64(padding) {
 		return ColumnAssetRef{}, errors.New("collections: asset length overflow")
 	}
-	if err := a.candidateAdmission.charge(int64(padding)+int64(len(payload)), 0); err != nil {
+	if err := a.candidateAdmission.charge(int64(padding)+chargeLen, 0); err != nil {
 		return ColumnAssetRef{}, err
 	}
 	if padding > 0 {
@@ -2563,7 +2642,7 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithAlignment(payload []b
 			return ColumnAssetRef{}, io.ErrShortWrite
 		}
 	}
-	if fc := columnAssetCipherForRoot(a.namespace.ManagerRootDir); fc != nil {
+	if fc != nil {
 		sealed, sealErr := SealColumnAssetBlock(fc, a.fileID, a.offset, payload)
 		if sealErr != nil {
 			a.failed = true
@@ -2649,7 +2728,7 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithReservedPayload(lengt
 			return ColumnAssetRef{}, err
 		}
 	}
-	fc := columnAssetCipherForRoot(a.namespace.ManagerRootDir)
+	fc := a.effectiveCipher()
 	padding := columnAssetSegmentPrefixPadding(a.offset, alignment)
 	chargeLen := length
 	if fc != nil {
@@ -2813,7 +2892,7 @@ func (a *columnPhysicalAssetSegmentAppender) appendKinds(items []columnPhysicalA
 	}
 	const maxInt64 = int64(1<<63 - 1)
 	maxInt := int(^uint(0) >> 1)
-	fc := columnAssetCipherForRoot(a.namespace.ManagerRootDir)
+	fc := a.effectiveCipher()
 	var sealedItems [][]byte
 	if fc != nil {
 		sealedItems = make([][]byte, len(items))
@@ -3393,11 +3472,23 @@ func readColumnPhysicalAssetFromManager(rootDir string, ref ColumnAssetRef) ([]b
 	return readColumnPhysicalAssetFromManagerInto(rootDir, ref, nil)
 }
 
+func readColumnPhysicalAssetFromManagerWithCipher(rootDir string, ref ColumnAssetRef, cipher *crypto.FrameCipher) ([]byte, error) {
+	return readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, ref, nil, ColumnAssetReadIntegrityVerify, cipher, true)
+}
+
 func readColumnPhysicalAssetFromManagerInto(rootDir string, ref ColumnAssetRef, dst []byte) ([]byte, error) {
 	return readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir, ref, dst, ColumnAssetReadIntegrityVerify)
 }
 
 func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref ColumnAssetRef, dst []byte, integrity ColumnAssetReadIntegrity) ([]byte, error) {
+	return readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, ref, dst, integrity, nil, false)
+}
+
+func readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipher(rootDir string, ref ColumnAssetRef, dst []byte, integrity ColumnAssetReadIntegrity, cipher *crypto.FrameCipher) ([]byte, error) {
+	return readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, ref, dst, integrity, cipher, true)
+}
+
+func readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir string, ref ColumnAssetRef, dst []byte, integrity ColumnAssetReadIntegrity, cipher *crypto.FrameCipher, cipherBound bool) ([]byte, error) {
 	if err := validateColumnAssetRefForPlan(ref); err != nil {
 		return nil, err
 	}
@@ -3434,7 +3525,11 @@ func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref Col
 			return nil, err
 		}
 		if hasColumnAssetEncryptedEnvelope(raw) {
-			return OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+			decryptCipher := cipher
+			if !cipherBound {
+				decryptCipher = columnAssetCipherOrRoot(cipher, rootDir)
+			}
+			return OpenColumnAssetBlock(decryptCipher, ref.FileID, ref.Offset, raw)
 		}
 		return raw, nil
 	}
@@ -3458,7 +3553,11 @@ func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref Col
 		return nil, err
 	}
 	if hasColumnAssetEncryptedEnvelope(raw) {
-		return OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+		decryptCipher := cipher
+		if !cipherBound {
+			decryptCipher = columnAssetCipherOrRoot(cipher, rootDir)
+		}
+		return OpenColumnAssetBlock(decryptCipher, ref.FileID, ref.Offset, raw)
 	}
 	return raw, nil
 }
@@ -3562,6 +3661,8 @@ type columnPhysicalAssetReadCache struct {
 	segmentDir             string
 	readIntegrity          ColumnAssetReadIntegrity
 	verifyChecksum         bool
+	cipher                 *crypto.FrameCipher
+	cipherBound            bool
 	fileID                 uint32
 	file                   *columnPhysicalAssetSegmentReader
 	files                  map[uint32]*columnPhysicalAssetSegmentReader
@@ -3639,6 +3740,28 @@ func (r *columnPhysicalAssetSegmentReader) readerAt() io.ReaderAt {
 		return columnAssetMmapBytesReaderAt(r.mmap)
 	}
 	return nil
+}
+
+func (c *columnPhysicalAssetReadCache) setCipher(fc *crypto.FrameCipher) {
+	c.cipher = fc
+	c.cipherBound = true
+}
+
+func (c *columnPhysicalAssetReadCache) setCipherBound(fc *crypto.FrameCipher, bound bool) {
+	c.cipher = fc
+	c.cipherBound = bound
+}
+
+func (c *columnPhysicalAssetReadCache) copyCipherFrom(src columnPhysicalAssetReadCache) {
+	c.cipher = src.cipher
+	c.cipherBound = src.cipherBound
+}
+
+func (c *columnPhysicalAssetReadCache) effectiveCipher() *crypto.FrameCipher {
+	if c != nil && (c.cipherBound || c.cipher != nil) {
+		return c.cipher
+	}
+	return columnAssetCipherForRoot(c.rootDir)
 }
 
 func newColumnPhysicalAssetReadCache(rootDir string, namespace string) (columnPhysicalAssetReadCache, error) {
@@ -3814,6 +3937,7 @@ func (c *columnPhysicalAssetReadCache) close() error {
 		}
 		c.file = nil
 	}
+	c.fileID = 0
 	for fileID, reader := range c.files {
 		if reader == nil {
 			continue
@@ -3866,7 +3990,7 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 				return nil, err
 			}
 			if hasColumnAssetEncryptedEnvelope(raw) {
-				plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+				plain, openErr := OpenColumnAssetBlock(c.effectiveCipher(), ref.FileID, ref.Offset, raw)
 				if openErr != nil {
 					return nil, openErr
 				}
@@ -3909,7 +4033,7 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 	}
 	physRaw := raw
 	if hasColumnAssetEncryptedEnvelope(raw) {
-		plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+		plain, openErr := OpenColumnAssetBlock(c.effectiveCipher(), ref.FileID, ref.Offset, raw)
 		if openErr != nil {
 			return nil, openErr
 		}
@@ -3952,7 +4076,7 @@ func (c *columnPhysicalAssetReadCache) readServingAsset(ref ColumnAssetRef, dst 
 				return err
 			}
 			if hasColumnAssetEncryptedEnvelope(raw) {
-				plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+				plain, openErr := OpenColumnAssetBlock(c.effectiveCipher(), ref.FileID, ref.Offset, raw)
 				if openErr != nil {
 					return openErr
 				}
@@ -3995,7 +4119,7 @@ func (c *columnPhysicalAssetReadCache) readServingAsset(ref ColumnAssetRef, dst 
 		}
 		physRaw := raw
 		if hasColumnAssetEncryptedEnvelope(raw) {
-			plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+			plain, openErr := OpenColumnAssetBlock(c.effectiveCipher(), ref.FileID, ref.Offset, raw)
 			if openErr != nil {
 				return openErr
 			}
@@ -4082,7 +4206,7 @@ func (c *columnPhysicalAssetReadCache) readRangeHandle(ref ColumnAssetRef, relat
 	if end < relativeOffset || end > ref.Length {
 		return nil, nil, fmt.Errorf("collections: column physical asset range offset=%d length=%d outside ref length=%d", relativeOffset, length, ref.Length)
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		plain, err := c.read(ref, nil)
 		if err != nil {
 			return nil, nil, err
@@ -4470,7 +4594,7 @@ func (c *columnPhysicalAssetReadCache) isRemoteRef(ref ColumnAssetRef) bool {
 	if c == nil || c.servingSourceAccess != nil || ref.Namespace != c.namespace || ref.FileID == 0 {
 		return false
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		return false
 	}
 	if c.file != nil && c.fileID == ref.FileID {
@@ -4812,6 +4936,7 @@ func (s *columnPhysicalAssetAppendSession) existingOwnedAppender(marker columnMa
 	}
 	appender.stableRecoveryRetainer = s.stableRecoveryRetainer
 	appender.candidateAdmission = s.candidateAdmission
+	appender.setCipherBound(s.cipher, s.cipherBound)
 	s.active, s.activeFile = appender, marker.Ref.FileID
 	return appender, nil
 }
@@ -5590,7 +5715,7 @@ func (c *columnPhysicalAssetReadCache) isVerifiedInPersistentPool(ref ColumnAsse
 	if ref.Namespace != c.namespace {
 		return false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		return false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
@@ -5618,6 +5743,9 @@ func (c *columnPhysicalAssetReadCache) isVerifiedInPersistentPool(ref ColumnAsse
 	}
 	end := ref.Offset + ref.Length
 	if end < ref.Offset || end > int64(len(reader.mmap)) {
+		return false, nil
+	}
+	if hasColumnAssetEncryptedEnvelope(reader.mmap[ref.Offset:end]) {
 		return false, nil
 	}
 	return columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, reader.identity), nil
@@ -5643,7 +5771,7 @@ func (c *columnPhysicalAssetReadCache) isVerifiedOrSectionMetaVerifiedInPersiste
 	if ref.Namespace != c.namespace {
 		return false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		return false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
@@ -5671,6 +5799,9 @@ func (c *columnPhysicalAssetReadCache) isVerifiedOrSectionMetaVerifiedInPersiste
 	}
 	end := ref.Offset + ref.Length
 	if end < ref.Offset || end > int64(len(reader.mmap)) {
+		return false, nil
+	}
+	if hasColumnAssetEncryptedEnvelope(reader.mmap[ref.Offset:end]) {
 		return false, nil
 	}
 	return columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, reader.identity) ||
@@ -5718,7 +5849,7 @@ func (c *columnPhysicalAssetReadCache) acquireProjectedMappedViewWithOptions(ref
 	if ref.Namespace != c.namespace {
 		return columnPhysicalAssetProjectedView{}, false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		return columnPhysicalAssetProjectedView{}, false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {

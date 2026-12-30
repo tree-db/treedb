@@ -45,9 +45,9 @@ func verifyDBDirMatches(db *treedb.DB, dbDir string) error {
 	}
 	cleanOpen := filepath.Clean(openDir)
 	cleanArg := filepath.Clean(dbDir)
-	openInfo, err := os.Stat(cleanOpen)
-	if err != nil {
-		return fmt.Errorf("replication: stat db directory %q: %w", cleanOpen, err)
+	openInfo := db.DirInfo()
+	if openInfo == nil || !openInfo.IsDir() {
+		return fmt.Errorf("replication: open DB %q has no open-time directory identity", cleanOpen)
 	}
 	argInfo, err := os.Stat(cleanArg)
 	if err != nil {

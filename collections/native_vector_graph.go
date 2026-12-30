@@ -15,6 +15,7 @@ import (
 	"treedb.dev/internal/commandwalapply"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/cowbtree"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
@@ -314,6 +315,14 @@ func nativeVectorGraphHeader(meta CollectionMeta, snap *backenddb.Snapshot, root
 // constructor promise additionally covers coexisting HNSW maps, up to 33 layers
 // of 2*M adjacency, all row/ref/ID/output views and both input/decode images.
 func nativeVectorGraphCapacity(meta CollectionMeta, snap *backenddb.Snapshot, root uint64, rootDir string, def VectorIndexDefinition, h columnSourceDirectoryHeaderV2, admit func(uint64) error) (uint64, error) {
+	return nativeVectorGraphCapacityWithCipherBound(meta, snap, root, rootDir, nil, false, def, h, admit)
+}
+
+func nativeVectorGraphCapacityWithCipher(meta CollectionMeta, snap *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, def VectorIndexDefinition, h columnSourceDirectoryHeaderV2, admit func(uint64) error) (uint64, error) {
+	return nativeVectorGraphCapacityWithCipherBound(meta, snap, root, rootDir, cipher, true, def, h, admit)
+}
+
+func nativeVectorGraphCapacityWithCipherBound(meta CollectionMeta, snap *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, cipherBound bool, def VectorIndexDefinition, h columnSourceDirectoryHeaderV2, admit func(uint64) error) (uint64, error) {
 	total, err := nativeVectorGraphRowCapacity(meta, def, h.Rows)
 	if err != nil {
 		return 0, err
@@ -354,7 +363,7 @@ func nativeVectorGraphCapacity(meta CollectionMeta, snap *backenddb.Snapshot, ro
 				return 0, e
 			}
 			if bytes.HasPrefix(r.key, columnManifestPartRecordPrefixBytes) {
-				extra, _, e := nativeTypedFamilyReadCapacity(meta, snap, root, rootDir, nil, admit, r)
+				extra, _, e := nativeTypedFamilyReadCapacityWithCipherBound(meta, snap, root, rootDir, cipher, cipherBound, nil, admit, r)
 				if e != nil {
 					return 0, e
 				}
@@ -484,7 +493,8 @@ func (c *Collection) nativeRebuildVectorGraphOnce(name string) (out VectorIndexS
 			}
 		}
 		if err == nil {
-			capacity, err = nativeVectorGraphCapacity(g.probe.meta, snap, manifest.baseRoot, tx.db.ColumnAssetRootDir(), def, h, func(n uint64) error { return tx.admitStage(g, n) })
+			capCipher, capCipherBound := resolveHandleColumnAssetCipher(tx.db)
+			capacity, err = nativeVectorGraphCapacityWithCipherBound(g.probe.meta, snap, manifest.baseRoot, tx.db.ColumnAssetRootDir(), capCipher, capCipherBound, def, h, func(n uint64) error { return tx.admitStage(g, n) })
 		}
 	}
 	if err != nil {
@@ -647,7 +657,7 @@ func (c *Collection) nativeVectorGraphStatus(name string) (out VectorIndexStatus
 	// Existing record/state/schema charges retain the complete metadata controls.
 	// This narrower bound applies only to the ordinary unquantized lane. Other
 	// shapes retain their existing allowance, including quantized row metadata.
-	return columnGraphVectorIndexStatusForRecordsWithAdmission(r.database.ColumnAssetRootDir(), r.meta.Name, r.meta.Options.ColumnStore, def, records, checksum, true, func(state columnVectorIndexStateSnapshot) error {
+	return columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(r.database.ColumnAssetRootDir(), r.meta.Name, r.meta.Options.ColumnStore, def, records, checksum, true, func(state columnVectorIndexStateSnapshot) error {
 		for _, asset := range state.Assets {
 			if asset.Ref.Length <= 0 {
 				return backenddb.ErrNativeSemanticUnsupported
@@ -664,7 +674,7 @@ func (c *Collection) nativeVectorGraphStatus(name string) (out VectorIndexStatus
 			}
 		}
 		return lease.Resize(charge)
-	})
+	}, handleColumnAssetCipher(r.database))
 }
 
 func nativeVectorGraphRecordCapacity(snap *backenddb.Snapshot, root uint64, ordinary bool) (uint64, error) {
@@ -733,6 +743,11 @@ func (w *nativeTypedMaterialization) materializeVectorGraph(d *nativeTypedDelta)
 	if err != nil {
 		return err
 	}
+	cipherRootDir, dbDir, frameCipher, err := w.input.group.NativeColumnAssetCipherContext()
+	if err != nil {
+		return err
+	}
+	assetCipher, assetCipherBound := resolveHandleColumnAssetCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	records, err := nativeVectorGraphRecords(w.input.snapshot, w.input.baseManifestRoot, false)
 	if err != nil {
 		return err
@@ -742,7 +757,7 @@ func (w *nativeTypedMaterialization) materializeVectorGraph(d *nativeTypedDelta)
 		roots[w.meta.Name+"/"+root.name] = root.root
 	}
 	catalog := newCollectionCatalog(w.meta, roots)
-	rows, source, used, err := columnVectorGraphRowsFromTypedColumnSnapshot(nil, rootDir, w.input.snapshot, catalog, cfg, records, columnManifestSnapshot{Collection: w.meta.Name, Generation: h.Generation, RowCount: int(h.Rows), AppliedCommandLSN: h.AppliedCommandLSN}, recipe.def)
+	rows, source, used, err := columnVectorGraphRowsFromTypedColumnSnapshotWithCipherBound(nil, rootDir, w.input.snapshot, catalog, cfg, records, columnManifestSnapshot{Collection: w.meta.Name, Generation: h.Generation, RowCount: int(h.Rows), AppliedCommandLSN: h.AppliedCommandLSN}, recipe.def, assetCipher, assetCipherBound)
 	w.graphSource = source // Original work owns even a partial reader until cleanup.
 	defer func() { clear(rows) }()
 	if err != nil {
@@ -758,6 +773,7 @@ func (w *nativeTypedMaterialization) materializeVectorGraph(d *nativeTypedDelta)
 	if err != nil {
 		return err
 	}
+	authority.cipher, authority.cipherBound = resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	w.graphAuthority = authority
 	capture, err := typedGraphBaseCaptureAdmission(w.meta)
 	if err != nil {
@@ -999,7 +1015,8 @@ func nativeOrdinaryVectorGraphCapacity(tx *NativeJSONTxn, g *nativeJSONTxnBindin
 						}
 						var shape nativeTypedFamilyReadShape
 						var extra uint64
-						extra, _, e = nativeTypedFamilyReadCapacity(g.probe.meta, snap, root, rootDir, &shape, admit, columnManifestRecord{key: key, value: raw})
+						capCipher, capCipherBound := resolveHandleColumnAssetCipher(tx.db)
+						extra, _, e = nativeTypedFamilyReadCapacityWithCipherBound(g.probe.meta, snap, root, rootDir, capCipher, capCipherBound, &shape, admit, columnManifestRecord{key: key, value: raw})
 						if e != nil {
 							break
 						}
@@ -1180,7 +1197,8 @@ func nativeOrdinaryVectorGraphConservativeCapacity(tx *NativeJSONTxn, g *nativeJ
 		if err = validateColumnManifestIdentityAtRoot(tx.core.Snapshot(), root, *identity); err != nil {
 			return 0, 0, err
 		}
-		total, err = nativeVectorGraphCapacity(g.probe.meta, tx.core.Snapshot(), root, tx.db.ColumnAssetRootDir(), def, columnSourceDirectoryHeaderV2{Rows: physical, Generation: identity.Generation}, func(n uint64) error { return tx.admitStage(g, n) })
+		capCipher, capCipherBound := resolveHandleColumnAssetCipher(tx.db)
+		total, err = nativeVectorGraphCapacityWithCipherBound(g.probe.meta, tx.core.Snapshot(), root, tx.db.ColumnAssetRootDir(), capCipher, capCipherBound, def, columnSourceDirectoryHeaderV2{Rows: physical, Generation: identity.Generation}, func(n uint64) error { return tx.admitStage(g, n) })
 	}
 	if err != nil {
 		return 0, 0, err
@@ -1228,6 +1246,11 @@ func (w *nativeTypedMaterialization) materializeOrdinaryVectorGraph(d *nativeTyp
 	if err != nil {
 		return err
 	}
+	cipherRootDir, dbDir, frameCipher, err := w.input.group.NativeColumnAssetCipherContext()
+	if err != nil {
+		return err
+	}
+	assetCipher, assetCipherBound := resolveHandleColumnAssetCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	roots := make(map[string]uint64, len(w.roots))
 	for _, root := range w.roots {
 		roots[w.meta.Name+"/"+root.name] = root.root
@@ -1266,11 +1289,11 @@ func (w *nativeTypedMaterialization) materializeOrdinaryVectorGraph(d *nativeTyp
 		}
 	}
 	if base[0] == w.roots[0].root && base[1] == w.roots[2].root {
-		rows, source, used, err = columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(nil, rootDir, w.input.snapshot, catalog, cfg, w.records, manifest, def, nil, nil, false, int(recipe.rows))
+		rows, source, used, err = columnVectorGraphRowsFromTypedColumnSnapshotWithRootsAndCipherBound(nil, rootDir, w.input.snapshot, catalog, cfg, w.records, manifest, def, nil, nil, false, int(recipe.rows), assetCipher, assetCipherBound)
 	} else {
 		err = w.input.group.WithNativeConstructionRoots([]uint64{w.roots[0].root, w.roots[2].root}, func(it []iterator.UnsafeIterator) error {
 			var e error
-			rows, source, used, e = columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(nil, rootDir, w.input.snapshot, catalog, cfg, w.records, manifest, def, it[0], it[1], true, int(recipe.rows))
+			rows, source, used, e = columnVectorGraphRowsFromTypedColumnSnapshotWithRootsAndCipherBound(nil, rootDir, w.input.snapshot, catalog, cfg, w.records, manifest, def, it[0], it[1], true, int(recipe.rows), assetCipher, assetCipherBound)
 			return e
 		})
 	}
@@ -1294,6 +1317,7 @@ func (w *nativeTypedMaterialization) materializeOrdinaryVectorGraph(d *nativeTyp
 	if err != nil {
 		return err
 	}
+	authority.cipher, authority.cipherBound = resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	w.graphAuthority = authority
 	capture, err := typedGraphBaseCaptureAdmission(w.meta)
 	if err != nil {

@@ -780,11 +780,17 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 				}
 				ownsSnap = true
 			}
-			var openedGen uint64
-			var packOK bool
-			pack, openedGen, packOK = c.openOnlineBaseHNSWSearchPackAtSnapshot(def, snap)
+			var (
+				openedGen uint64
+				packOK    bool
+				packErr   error
+			)
+			pack, openedGen, packOK, packErr = c.openOnlineBaseHNSWSearchPackAtSnapshotWithContext(ctx, def, snap)
 			if ownsSnap {
 				_ = snap.Close()
+			}
+			if packErr != nil {
+				return resp, packErr
 			}
 			if !packOK || pack == nil {
 				return resp, ErrVectorIndexSearchUnavailable
@@ -1007,6 +1013,19 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 
 	var qView *onlineBaseQuantizedView
 	var releaseQView func()
+	qViewReleased := false
+	releaseQViewOnce := func() {
+		if !qViewReleased && releaseQView != nil {
+			qViewReleased = true
+			releaseQView()
+		}
+	}
+	evictQViewIfUnavailable := func(searchErr error) {
+		if queryMode.quantized() && qView != nil && errors.Is(searchErr, ErrVectorIndexSearchUnavailable) {
+			releaseQViewOnce()
+			c.evictOnlineBaseQuantizedView(def.Name, qView)
+		}
+	}
 	if queryMode.quantized() {
 		if _, metricErr := normalizeVectorMetric(def.Metric); metricErr != nil {
 			return resp, fmt.Errorf("%w: column_graph %q quantized filtered search uses unsupported metric %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
@@ -1022,14 +1041,20 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 			return resp, openErr
 		}
 		if qView == nil || openedGen != onlineSnap.baseGraphGeneration {
-			if releaseQView != nil {
-				releaseQView()
-			}
+			releaseQViewOnce()
 			return resp, ErrVectorIndexSnapshotMismatch
 		}
-		defer releaseQView()
+		defer releaseQViewOnce()
 		if valErr := qView.reader.validateQuantizedNativeSearchOptions(queryMode, searchOpts); valErr != nil {
 			resp.Stats = collectionVectorIndexPreparedQuantizedValidationStats(qView.reader, qView.routeStats, opts.QuantizedIndexName, queryMode)
+			_, declared := findQuantizedVectorIndex(qView.reader.def, opts.QuantizedIndexName)
+			releaseQViewOnce()
+			if declared {
+				// Evict failed quantized view so a transient score-plane load
+				// failure does not permanently poison the cache, while keeping
+				// healthy views cached on invalid query options.
+				c.evictOnlineBaseQuantizedView(def.Name, qView)
+			}
 			return resp, valErr
 		}
 	}
@@ -1091,6 +1116,7 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 	case FilteredVectorRouteExactBitmap:
 		rawBase, searchStats, err = runExactBitmap()
 		if err != nil {
+			evictQViewIfUnavailable(err)
 			return resp, err
 		}
 	case FilteredVectorRouteBitmapGatedHNSW:
@@ -1099,12 +1125,14 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 		searchOpts.HasAllowedOrdinals = true
 		rawBase, searchStats, err = runGraphSearch(searchOpts)
 		if err != nil {
+			evictQViewIfUnavailable(err)
 			return resp, err
 		}
 		targetBase := min(opts.TopK, eligibleBaseCount)
 		if len(rawBase)+eligibleDeltaCount < min(opts.TopK, M) && len(rawBase) < targetBase {
 			topUpRes, topUpSt, topUpErr := runExactBitmap()
 			if topUpErr != nil {
+				evictQViewIfUnavailable(topUpErr)
 				return resp, topUpErr
 			}
 			rawBase = topUpRes
@@ -1129,6 +1157,7 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 		}
 		rawCandidates, st, searchErr := runGraphSearch(searchOpts)
 		if searchErr != nil {
+			evictQViewIfUnavailable(searchErr)
 			return resp, searchErr
 		}
 		searchStats = st
@@ -1157,6 +1186,7 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 			gatedOpts.HasAllowedOrdinals = true
 			gatedRes, gatedSt, gatedErr := runGraphSearch(gatedOpts)
 			if gatedErr != nil {
+				evictQViewIfUnavailable(gatedErr)
 				return resp, gatedErr
 			}
 			rawBase = gatedRes
@@ -1167,6 +1197,7 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 			if len(rawBase)+eligibleDeltaCount < min(opts.TopK, M) {
 				exactRes, exactSt, exactErr := runExactBitmap()
 				if exactErr != nil {
+					evictQViewIfUnavailable(exactErr)
 					return resp, exactErr
 				}
 				rawBase = exactRes

@@ -146,7 +146,7 @@ func (s *VectorPartitionPagedSourceSessionV2) verifyPreparedSourcesV2(ctx contex
 		if a.Ref.Namespace != namespace {
 			return nil, fmt.Errorf("%w: foreign source page", ErrVectorPartitionManifestInvalid)
 		}
-		return readVectorPartitionDirectoryAssetV2(s.collection.db.ColumnAssetRootDir(), a)
+		return readVectorPartitionDirectoryAssetWithCipherV2(s.collection.db.ColumnAssetRootDir(), a, handleColumnAssetCipher(s.collection.db))
 	}
 	if r.SourceShardDirectory.Ref.Kind != "" {
 		if err := walkVectorPartitionDirectoryV2(ctx, r.SourceShardDirectory, "source", "", read, nil, func(rec VectorPartitionDirectoryRecordV2) error {
@@ -263,7 +263,7 @@ func (s *VectorPartitionPagedSourceSessionV2) readSourceRowWithCurrentChunkV2(ct
 	key := vectorPartitionDirectoryOwnerPrefixV2(identity.SourceOwner) + identity.ShardID + "\x00"
 	var expected *VectorPartitionSourceSnapshotV2
 	read := func(a VectorPartitionAssetV1) ([]byte, error) {
-		return readVectorPartitionDirectoryAssetV2(s.collection.db.ColumnAssetRootDir(), a)
+		return readVectorPartitionDirectoryAssetWithCipherV2(s.collection.db.ColumnAssetRootDir(), a, handleColumnAssetCipher(s.collection.db))
 	}
 	err := walkVectorPartitionDirectoryV2(ctx, s.manifest.PagedRootV2.SourceShardDirectory, "source", key, read, nil, func(r VectorPartitionDirectoryRecordV2) error {
 		if r.Owner != identity.SourceOwner || r.Snapshot.ShardID != identity.ShardID {

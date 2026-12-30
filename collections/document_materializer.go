@@ -13,6 +13,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/workstats"
@@ -193,7 +194,9 @@ type CollectionReadView struct {
 	assetClosedCounters             documentMaterializerAssetCounters
 	rowAssetReadCache               *columnPhysicalAssetReadCache
 	rowAssetReadIntegrity           ColumnAssetReadIntegrity
+	rowAssetCipherStamp             columnAssetCipherStamp
 	typedColumnAssetReadCache       *columnPhysicalAssetReadCache
+	typedColumnAssetCipherStamp     columnAssetCipherStamp
 	typedColumnReconstructionCache  *typedColumnPartReconstructionCache
 	columnSnapshotView              *columnPhysicalScanSnapshotView
 	preparedMaterializer            *columnPhysicalScanSnapshotView // immutable, fully validated publication metadata
@@ -783,7 +786,24 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 	if err != nil {
 		return err
 	}
-	if v.rowAssetReadCache != nil && v.rowAssetReadIntegrity == rowIntegrity && v.rowAssetReadCache.namespace == namespace {
+	var (
+		handleCipher      *crypto.FrameCipher
+		handleCipherBound bool
+		cipherStamp       columnAssetCipherStamp
+	)
+	if v.typedGraphOwner != nil &&
+		v.typedGraphOwner.overlay != nil &&
+		v.typedGraphOwner.overlay.base != nil &&
+		v.typedGraphOwner.overlay.base.reader != nil &&
+		v.typedGraphOwner.overlay.base.reader.cipherBound {
+		reader := v.typedGraphOwner.overlay.base.reader
+		handleCipher = reader.cipher
+		handleCipherBound = reader.cipherBound
+		cipherStamp = reader.cipherStamp
+	} else {
+		handleCipher, handleCipherBound, cipherStamp = resolveHandleColumnAssetCipherWithStamp(v.collection.db)
+	}
+	if v.rowAssetReadCache != nil && v.rowAssetReadIntegrity == rowIntegrity && v.rowAssetReadCache.namespace == namespace && v.rowAssetCipherStamp == cipherStamp {
 		if err := v.rowAssetReadCache.useServingSourceAccess(servingAccess); err != nil {
 			return err
 		}
@@ -800,6 +820,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		if err != nil {
 			return err
 		}
+		readCache.setCipherBound(handleCipher, handleCipherBound)
 		readCache.operationLocal = v.collection.nativeOperationLocalReads
 		readCache.returnViews = true
 		readCache.forceReadAtFallback = v.forceAssetReadAtFallbackForTest
@@ -814,8 +835,9 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		}
 		v.rowAssetReadCache = &readCache
 		v.rowAssetReadIntegrity = rowIntegrity
+		v.rowAssetCipherStamp = cipherStamp
 	}
-	if v.typedColumnAssetReadCache != nil && v.typedColumnAssetReadCache.namespace == namespace {
+	if v.typedColumnAssetReadCache != nil && v.typedColumnAssetReadCache.namespace == namespace && v.typedColumnAssetCipherStamp == cipherStamp {
 		if err := v.typedColumnAssetReadCache.useServingSourceAccess(servingAccess); err != nil {
 			return err
 		}
@@ -832,6 +854,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		if err != nil {
 			return err
 		}
+		readCache.setCipherBound(handleCipher, handleCipherBound)
 		readCache.operationLocal = v.collection.nativeOperationLocalReads
 		readCache.returnViews = true
 		readCache.forceReadAtFallback = v.forceAssetReadAtFallbackForTest
@@ -845,6 +868,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 			return err
 		}
 		v.typedColumnAssetReadCache = &readCache
+		v.typedColumnAssetCipherStamp = cipherStamp
 	}
 	return nil
 }

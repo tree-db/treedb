@@ -289,7 +289,8 @@ func (c *Collection) foldTypedGraphTimed(ctx context.Context, cold typedGraphCol
 		return err
 	}
 	stage = time.Now()
-	graph, records, identity, err := prepareColumnVectorGraphRebuildManifestForPublicationTimed(captured.meta.Name, captured.cfg, captured.meta.VectorIndexes, def, baseHeader, baseManifest.Records, captured.manifest.AppliedCommandLSN, graphRows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), timing, admission, capture)
+	cipher, cipherBound := resolveHandleColumnAssetWriteCipher(c.db)
+	graph, records, identity, err := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithCipherBound(captured.meta.Name, captured.cfg, captured.meta.VectorIndexes, def, baseHeader, baseManifest.Records, captured.manifest.AppliedCommandLSN, graphRows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), timing, admission, capture, cipher, cipherBound)
 	if timing != nil {
 		timing.AssetPreparation += time.Since(stage)
 	}

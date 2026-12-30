@@ -10,6 +10,8 @@ import (
 	"time"
 	"unsafe"
 
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/quantizedasset"
 )
 
@@ -332,6 +334,285 @@ func TestColumnGraphSharedPreparedLegacyScalarU8AssetFirstLoaderCancellationClos
 	secondResource.mu.Unlock()
 	if !secondClosed {
 		t.Fatal("holder close did not release successful retry resource")
+	}
+}
+
+func TestSharedPreparedLegacyScalarU8ReloadsOnCipherGenChange(t *testing.T) {
+	holder := &columnVectorGraphSharedPreparedSearch{}
+	descriptor := columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor{
+		definition: QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecScalarU8, Version: 1},
+	}
+	firstResource := &columnVectorGraphQuantizedAssetResource{}
+	secondResource := &columnVectorGraphQuantizedAssetResource{}
+	loads := 0
+	makeLoader := func(res *columnVectorGraphQuantizedAssetResource) func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+		return func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+			loads++
+			return columnVectorGraphQuantizedAssetLoadStatus{
+				Definition:   descriptor.definition,
+				Asset:        descriptor.assets.Codes,
+				Prepared:     &quantizedasset.Prepared{},
+				resource:     res,
+				ownsResource: true,
+			}, nil
+		}
+	}
+
+	s1 := columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
+	s2 := columnAssetCipherStamp{count: 1, hash: 22, mix: 202}
+	s3 := columnAssetCipherStamp{count: 1, hash: 33, mix: 303}
+
+	st1, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStamp(context.Background(), descriptor, s1, makeLoader(firstResource))
+	if err != nil || st1.resource != firstResource || loads != 1 {
+		t.Fatalf("first acquire=(%v, %v) loads=%d, want firstResource and loads=1", st1.resource, err, loads)
+	}
+	// Same cipher stamp reuses cached entry.
+	st2, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStamp(context.Background(), descriptor, s1, makeLoader(secondResource))
+	if err != nil || st2.resource != firstResource || loads != 1 {
+		t.Fatalf("same-stamp acquire=(%v, %v) loads=%d, want cached firstResource and loads=1", st2.resource, err, loads)
+	}
+	// Changed cipher stamp retires old entry (keeping it open for existing readers) and reloads.
+	st3, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStamp(context.Background(), descriptor, s2, makeLoader(secondResource))
+	if err != nil || st3.resource != secondResource || loads != 2 {
+		t.Fatalf("new-stamp acquire=(%v, %v) loads=%d, want secondResource and loads=2", st3.resource, err, loads)
+	}
+	// Error on a new stamp MUST NOT fall back to the retired decrypted entry.
+	sentinelErr := errors.New("explicit cipher unregistered")
+	if _, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStamp(context.Background(), descriptor, s3, func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+		loads++
+		return columnVectorGraphQuantizedAssetLoadStatus{}, sentinelErr
+	}); !errors.Is(err, sentinelErr) || loads != 3 {
+		t.Fatalf("s3 failing acquire err=%v loads=%d, want sentinelErr and loads=3", err, loads)
+	}
+	// Closing the holder must release both retired and current resources.
+	if err := holder.close(); err != nil {
+		t.Fatalf("holder close: %v", err)
+	}
+	firstResource.mu.Lock()
+	firstClosed := firstResource.closed
+	firstResource.mu.Unlock()
+	secondResource.mu.Lock()
+	secondClosed := secondResource.closed
+	secondResource.mu.Unlock()
+	if !firstClosed || !secondClosed {
+		t.Fatalf("expected holder close to release retired and current resources, got firstClosed=%t secondClosed=%t", firstClosed, secondClosed)
+	}
+}
+
+func TestSharedPreparedLegacyScalarU8ReleasesRetiredEntryOnLastLeaseClose(t *testing.T) {
+	holder := &columnVectorGraphSharedPreparedSearch{}
+	descriptor := columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor{
+		definition: QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecScalarU8, Version: 1},
+	}
+	res1 := &columnVectorGraphQuantizedAssetResource{}
+	res2 := &columnVectorGraphQuantizedAssetResource{}
+	res3 := &columnVectorGraphQuantizedAssetResource{}
+	isClosed := func(r *columnVectorGraphQuantizedAssetResource) bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.closed
+	}
+	makeLoader := func(res *columnVectorGraphQuantizedAssetResource) func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+		return func() (columnVectorGraphQuantizedAssetLoadStatus, error) {
+			return columnVectorGraphQuantizedAssetLoadStatus{
+				Definition:   descriptor.definition,
+				Asset:        descriptor.assets.Codes,
+				Prepared:     &quantizedasset.Prepared{},
+				resource:     res,
+				ownsResource: true,
+			}, nil
+		}
+	}
+
+	s1 := columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
+	s2 := columnAssetCipherStamp{count: 1, hash: 22, mix: 202}
+	s3 := columnAssetCipherStamp{count: 1, hash: 33, mix: 303}
+
+	// Acquire s1 with an active borrower lease, then retire it via s2.
+	_, rel1, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(context.Background(), descriptor, s1, makeLoader(res1))
+	if err != nil {
+		t.Fatalf("acquire s1: %v", err)
+	}
+	_, rel2, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(context.Background(), descriptor, s2, makeLoader(res2))
+	if err != nil {
+		t.Fatalf("acquire s2: %v", err)
+	}
+	if isClosed(res1) {
+		t.Fatal("retired res1 must remain open while its borrower lease is held")
+	}
+	// Closing the last borrower of retired res1 MUST close res1 immediately
+	// while the holder and res2 remain live.
+	if err := rel1(); err != nil {
+		t.Fatalf("rel1: %v", err)
+	}
+	if !isClosed(res1) {
+		t.Fatal("expected retired res1 to close immediately when its last borrower lease released")
+	}
+	if isClosed(res2) {
+		t.Fatal("current res2 must stay open")
+	}
+
+	// Release s2's lease FIRST so it is idle, then supersede it via s3.
+	// Idle res2 MUST close immediately upon retirement without waiting for holder close.
+	if err := rel2(); err != nil {
+		t.Fatalf("rel2: %v", err)
+	}
+	_, rel3, err := holder.acquireLegacyScalarU8AssetWithContextAndCipherStampLease(context.Background(), descriptor, s3, makeLoader(res3))
+	if err != nil {
+		t.Fatalf("acquire s3: %v", err)
+	}
+	if !isClosed(res2) {
+		t.Fatal("expected idle res2 to close immediately upon retirement")
+	}
+	if isClosed(res3) {
+		t.Fatal("current res3 must stay open")
+	}
+	if err := rel3(); err != nil {
+		t.Fatalf("rel3: %v", err)
+	}
+	if err := holder.close(); err != nil {
+		t.Fatalf("holder.close: %v", err)
+	}
+	if !isClosed(res3) {
+		t.Fatal("expected holder.close to close current res3")
+	}
+}
+
+func TestSharedPreparedLegacyScalarU8ZeroRowRevalidatesOnCipherGenChange(t *testing.T) {
+	q := QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecScalarU8, Version: 1}
+	cache := &columnVectorGraphLegacyScalarU8ZeroRowValidationCache{
+		descriptors: []columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor{{definition: q}},
+		entries:     make([]columnVectorGraphLegacyScalarU8ZeroRowValidationEntry, 1),
+	}
+	cache.cond = sync.NewCond(&cache.mu)
+
+	s1 := columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
+	s2 := columnAssetCipherStamp{count: 1, hash: 22, mix: 202}
+	calls := 0
+	if err := cache.validateWithContextAndCipherStamp(context.Background(), "q", q, s1, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+		calls++
+		return nil
+	}); err != nil || calls != 1 {
+		t.Fatalf("s1 first validate=(%v) calls=%d, want nil and 1", err, calls)
+	}
+	// Same cipher stamp reuses cached success.
+	if err := cache.validateWithContextAndCipherStamp(context.Background(), "q", q, s1, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+		calls++
+		return nil
+	}); err != nil || calls != 1 {
+		t.Fatalf("s1 cached validate=(%v) calls=%d, want nil and 1", err, calls)
+	}
+	// Changed cipher stamp MUST re-validate (and fail when key is missing).
+	if err := cache.validateWithContextAndCipherStamp(context.Background(), "q", q, s2, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+		calls++
+		return crypto.ErrMissingKeyRing
+	}); !errors.Is(err, crypto.ErrMissingKeyRing) || calls != 2 {
+		t.Fatalf("s2 validate=(%v) calls=%d, want ErrMissingKeyRing and 2", err, calls)
+	}
+	// Failed validation is retried on the next call for s2.
+	if err := cache.validateWithContextAndCipherStamp(context.Background(), "q", q, s2, func(columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) error {
+		calls++
+		return nil
+	}); err != nil || calls != 3 {
+		t.Fatalf("s2 retry validate=(%v) calls=%d, want nil and 3", err, calls)
+	}
+}
+
+func TestTypedGraphServingHolderKeyIncludesCipherGen(t *testing.T) {
+	dir := t.TempDir()
+	rw, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	root, err := normalizeColumnServingRoot(rw.ColumnAssetRootDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseKey := columnVectorGraphSharedPreparedSearchKey{
+		family:     columnVectorGraphSharedPreparedSearchKeyServing,
+		db:         rw,
+		assetRoot:  root,
+		collection: "docs",
+		namespace:  "ns",
+		logical:    "idx",
+		refsDigest: [32]byte{1, 2, 3},
+		refsCount:  1,
+	}
+	k1 := baseKey
+	k1.cipherStamp = columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
+	k2 := baseKey
+	k2.cipherStamp = columnAssetCipherStamp{count: 1, hash: 22, mix: 202}
+	if !k1.valid() || !k2.valid() {
+		t.Fatal("expected serving keys with non-zero cipherStamp to be valid")
+	}
+	if k1 == k2 {
+		t.Fatal("expected serving keys with different cipherStamp not to compare equal")
+	}
+	if k1.withoutCipherStamp() != baseKey || k2.withoutCipherStamp() != baseKey {
+		t.Fatal("expected withoutCipherStamp to normalize back to physical closure key")
+	}
+	genericKey := genericColumnVectorGraphSharedPreparedSearchKey("idx")
+	genericKey.cipherStamp = columnAssetCipherStamp{count: 1, hash: 11, mix: 101}
+	if !genericKey.valid() {
+		t.Fatal("expected generic key with non-zero cipherStamp to be valid")
+	}
+
+	col := &Collection{db: rw, name: "docs"}
+	limits := typedGraphPhysicalResourceLimits{Segments: 1, Descriptors: 1, MappedBytes: 1, FallbackBytes: 1, InventoryBytes: 1}
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 141, 0x21))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	sentinel := errors.New("build-invoked")
+	buildCalls := 0
+	buildFn := func(*backenddb.Snapshot, *typedGraphServingBaseMetadata, *columnServingSegmentLeaseSet) (*columnVectorGraphSharedPreparedSearch, error) {
+		buildCalls++
+		return nil, sentinel
+	}
+	_, _, s1 := resolveHandleColumnAssetCipherWithStamp(rw)
+	entryKey1 := baseKey
+	entryKey1.cipherStamp = s1
+	oldEntry := &columnVectorGraphSharedPreparedSearchCacheEntry{
+		ready:         make(chan struct{}),
+		serving:       true,
+		servingLimits: limits,
+		refs:          1, // simulate an existing reader pinning oldEntry
+		holder: &columnVectorGraphSharedPreparedSearch{
+			key: entryKey1,
+		},
+	}
+	close(oldEntry.ready)
+	col.vectorPreparedSearch = map[columnVectorGraphSharedPreparedSearchKey]*columnVectorGraphSharedPreparedSearchCacheEntry{
+		entryKey1: oldEntry,
+	}
+	// Unrelated DB registration change MUST NOT change s1 or miss cache.
+	unrelatedDir := t.TempDir()
+	RegisterColumnAssetCipher(unrelatedDir, fc)
+	UnregisterColumnAssetCipher(unrelatedDir)
+	_, _, sAfterUnrelated := resolveHandleColumnAssetCipherWithStamp(rw)
+	if sAfterUnrelated != s1 {
+		t.Fatalf("expected unrelated cipher change not to alter stamp: s1=%+v after=%+v", s1, sAfterUnrelated)
+	}
+	hitRef, _ := col.acquireColumnVectorGraphServingPreparedSearch(context.Background(), baseKey, limits, false, buildFn)
+	if col.vectorPreparedSearchHits != 1 || col.vectorPreparedSearchMisses != 0 {
+		t.Fatalf("expected hits=1 misses=0 after unrelated cipher change, got hits=%d misses=%d", col.vectorPreparedSearchHits, col.vectorPreparedSearchMisses)
+	}
+	if hitRef != nil {
+		_ = hitRef.release()
+	}
+	// Unregistering this DB's explicit cipher alters stamp so acquire misses oldEntry
+	// and enters the build path instead of reusing oldEntry.
+	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	_, _ = col.acquireColumnVectorGraphServingPreparedSearch(context.Background(), baseKey, limits, false, buildFn)
+	if col.vectorPreparedSearchMisses != 1 {
+		t.Fatalf("expected cache miss (misses=1) after matching cipher unregister, got misses=%d hits=%d", col.vectorPreparedSearchMisses, col.vectorPreparedSearchHits)
+	}
+	// Verify the old entry remains untouched in the map for existing readers.
+	if col.vectorPreparedSearch[entryKey1] != oldEntry {
+		t.Fatal("expected oldEntry to stay intact for existing readers")
 	}
 }
 

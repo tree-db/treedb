@@ -6,6 +6,7 @@ import (
 	"math"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/typeddecode"
 )
 
@@ -73,6 +74,7 @@ type columnVectorGraphPhysicalRowReader struct {
 	documentIDSource              *columnVectorGraphDocumentIDStateSource
 	documentIDStateFallbackReason typeddecode.Reason
 	quantizedAssetStatus          map[string]columnVectorGraphQuantizedAssetLoadStatus
+	legacyScalarU8Leases          []func() error
 	useResourceQuantizedAssets    bool
 	skipQuantizedAssets           bool
 	allowOlderBaseGeneration      bool
@@ -92,6 +94,10 @@ type columnVectorGraphPhysicalRowReader struct {
 	sourceAccess                        *columnVectorGraphSourceAccess
 	sharedPreparedLegacyScalarU8Assets  []columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor
 	zeroRowLegacyScalarU8Validation     *columnVectorGraphLegacyScalarU8ZeroRowValidationCache
+	validatedZeroRowCodePlanes          map[string]columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor
+	cipher                              *crypto.FrameCipher
+	cipherBound                         bool
+	cipherStamp                         columnAssetCipherStamp
 	adjacencyLayerSources               *columnVectorGraphAdjacencyDirectSources
 	layer0AdjacencySource               *columnVectorGraphLayer0AdjacencyDirectSource
 	layer0AdjacencySourceUnavailable    bool
@@ -131,6 +137,14 @@ func (c *Collection) openColumnVectorGraphPhysicalRowReaderAtSnapshot(name strin
 	return c.openColumnVectorGraphPhysicalRowReaderFromView(snap, def, graph, view, opts)
 }
 
+func (c *Collection) openColumnVectorGraphPhysicalRowReaderAtSnapshotWithCipher(name string, snap *backenddb.Snapshot, opts columnVectorGraphPhysicalRowReaderOptions, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (*columnVectorGraphPhysicalRowReader, error) {
+	def, graph, view, err := c.columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshotWithOwnerAndCipher(name, snap, opts.ownerPin, cipher, cipherBound, cipherStamp)
+	if err != nil {
+		return nil, err
+	}
+	return c.openColumnVectorGraphPhysicalRowReaderFromView(snap, def, graph, view, opts)
+}
+
 // Both current-catalog and captured-base owners use the same validated source
 // assembly and shared prepared-reader lifetime. This function does not acquire
 // a storage barrier or own the caller's snapshot.
@@ -156,6 +170,9 @@ func (c *Collection) buildColumnVectorGraphSharedPreparedSearchFromView(snap *ba
 }
 
 func (c *Collection) buildColumnVectorGraphSharedPreparedSearchFromViewWithSourceAccess(snap *backenddb.Snapshot, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, view columnPhysicalScanSnapshotView, access *columnVectorGraphSourceAccess) (*columnVectorGraphSharedPreparedSearch, error) {
+	if !view.cipherBound {
+		view.cipher, view.cipherBound, view.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+	}
 	buildReader := &columnVectorGraphPhysicalRowReader{
 		def:                                def,
 		graph:                              graph,
@@ -164,6 +181,9 @@ func (c *Collection) buildColumnVectorGraphSharedPreparedSearchFromViewWithSourc
 		quantizedAssetStatus:               make(map[string]columnVectorGraphQuantizedAssetLoadStatus),
 		skipQuantizedAssets:                true,
 		sharedPreparedLegacyScalarU8Assets: columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptors(def, view.VectorIndexState),
+		cipher:                             view.cipher,
+		cipherBound:                        view.cipherBound,
+		cipherStamp:                        view.cipherStamp,
 	}
 	success := false
 	defer func() {
@@ -221,6 +241,9 @@ func (c *Collection) openColumnVectorGraphPhysicalRowReaderWithBoundKey(snap *ba
 			return nil, fmt.Errorf("collections: column_graph %q manifest row_count=%d physical_row_count=%d: %w", def.Name, want, got, errColumnVectorGraphManifestMismatch)
 		}
 	}
+	if !view.cipherBound {
+		view.cipher, view.cipherBound, view.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+	}
 	graphReader := &columnVectorGraphPhysicalRowReader{
 		def:                        def,
 		graph:                      graph,
@@ -229,9 +252,12 @@ func (c *Collection) openColumnVectorGraphPhysicalRowReaderWithBoundKey(snap *ba
 		quantizedAssetStatus:       make(map[string]columnVectorGraphQuantizedAssetLoadStatus),
 		useResourceQuantizedAssets: opts.UseResourceQuantizedAssets,
 		skipQuantizedAssets:        opts.SkipQuantizedAssets,
+		cipher:                     view.cipher,
+		cipherBound:                view.cipherBound,
+		cipherStamp:                view.cipherStamp,
 	}
 	if sharedEligible {
-		shared, err := c.acquireColumnVectorGraphSharedPreparedSearch(key, func() (*columnVectorGraphSharedPreparedSearch, error) {
+		shared, err := c.acquireColumnVectorGraphSharedPreparedSearchWithCipherStamp(key, view.cipherStamp, func() (*columnVectorGraphSharedPreparedSearch, error) {
 			return c.buildColumnVectorGraphSharedPreparedSearchFromView(snap, def, graph, view)
 		})
 		if err != nil {
@@ -296,16 +322,21 @@ func (c *Collection) prepareColumnVectorGraphPhysicalRowReaderSourcesAtSnapshot(
 		if !view.VectorIndexStateFound {
 			return fmt.Errorf("collections: column_graph %q missing vector-index state record: %w", def.Name, errColumnVectorGraphManifestMismatch)
 		}
+		if !view.cipherBound {
+			view.cipher, view.cipherBound, view.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+		}
+		graphReader.cipher = view.cipher
+		graphReader.cipherBound = view.cipherBound
 		// Open once; omitted metadata sources borrow this reader/holder-owned pack.
 		access := graphReader.sourceAccess
-		pack, packStatus, packOpenNanos, packErr := c.openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccess(catalog.meta.Name, *baseCfg, def, graph, state, access)
+		pack, packStatus, packOpenNanos, packErr := c.openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccessAndCipherBound(catalog.meta.Name, *baseCfg, def, graph, state, access, view.cipher, view.cipherBound)
 		graphReader.hnswSearchPack = pack
 		graphReader.hnswSearchPackStatus = packStatus
 		graphReader.hnswSearchPackOpenNanos = packOpenNanos
 		if packErr != nil {
 			graphReader.hnswSearchPackStatus = columnHNSWSearchPackPreparedStatusInvalid
 		}
-		if sources, _, sourceErr := c.openColumnVectorGraphAdjacencyStateSourcesForReaderWithSourceAccess(catalog.meta.Name, *baseCfg, def, graph, state, access); sourceErr != nil {
+		if sources, _, sourceErr := openColumnVectorGraphAdjacencyStateSourcesFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *baseCfg, def, graph, state, access, view.cipher); sourceErr != nil {
 			return sourceErr
 		} else if sources != nil {
 			graphReader.adjacencyLayerSources = sources
@@ -321,7 +352,7 @@ func (c *Collection) prepareColumnVectorGraphPhysicalRowReaderSourcesAtSnapshot(
 			return errors.Join(fmt.Errorf("collections: column_graph %q missing vector-index adjacency state source: %w", def.Name, errColumnVectorGraphManifestMismatch), packErr)
 		}
 		if _, ok := findColumnVectorGraphInvNormStateAsset(state); ok {
-			source, fallbackReason, sourceErr := c.openColumnVectorGraphInvNormStateSourceForReaderWithSourceAccess(catalog.meta.Name, *baseCfg, def, graph, state, access)
+			source, fallbackReason, sourceErr := newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *baseCfg, def, graph, state, access, view.cipher)
 			if sourceErr != nil {
 				return sourceErr
 			}
@@ -335,7 +366,7 @@ func (c *Collection) prepareColumnVectorGraphPhysicalRowReaderSourcesAtSnapshot(
 			if recordsErr != nil {
 				return recordsErr
 			}
-			source, sourceErr := c.openColumnVectorGraphRowRefStateSourceForReaderWithSourceAccess(catalog.meta.Name, *baseCfg, def, graph, state, records, pack, access)
+			source, sourceErr := newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *baseCfg, def, graph, state, records, pack, access, view.cipher)
 			if sourceErr != nil {
 				return sourceErr
 			}
@@ -344,7 +375,7 @@ func (c *Collection) prepareColumnVectorGraphPhysicalRowReaderSourcesAtSnapshot(
 			graphReader.rowRefStateUnavailable = true
 		}
 		if columnVectorGraphDocumentIDStatePresent(state) {
-			source, fallbackReason, sourceErr := c.openColumnVectorGraphDocumentIDStateSourceForReaderWithSourceAccess(catalog.meta.Name, *baseCfg, def, graph, state, access)
+			source, fallbackReason, sourceErr := newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *baseCfg, def, graph, state, access, view.cipher)
 			if sourceErr != nil {
 				graphReader.documentIDStateFallbackReason = fallbackReason
 				if graphReader.documentIDStateFallbackReason == "" {
@@ -438,6 +469,10 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshot(na
 }
 
 func (c *Collection) columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshotWithOwner(name string, snap *backenddb.Snapshot, owner **ColumnAssetLifecyclePinSet) (VectorIndexDefinition, columnVectorGraphManifestSnapshot, columnPhysicalScanSnapshotView, error) {
+	return c.columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshotWithOwnerAndCipher(name, snap, owner, nil, false, columnAssetCipherStamp{})
+}
+
+func (c *Collection) columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshotWithOwnerAndCipher(name string, snap *backenddb.Snapshot, owner **ColumnAssetLifecyclePinSet, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (VectorIndexDefinition, columnVectorGraphManifestSnapshot, columnPhysicalScanSnapshotView, error) {
 	if c == nil {
 		return VectorIndexDefinition{}, columnVectorGraphManifestSnapshot{}, columnPhysicalScanSnapshotView{}, errCollectionNil
 	}
@@ -451,7 +486,7 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshotWit
 	if err != nil {
 		return VectorIndexDefinition{}, columnVectorGraphManifestSnapshot{}, columnPhysicalScanSnapshotView{}, err
 	}
-	return c.columnVectorGraphPhysicalRowReaderSnapshotViewAtCatalogWithOwner(name, snap, catalog, owner)
+	return c.columnVectorGraphPhysicalRowReaderSnapshotViewAtCatalogWithOwnerAndCipher(name, snap, catalog, owner, cipher, cipherBound, cipherStamp)
 }
 
 // The caller owns the snapshot. A captured base uses its explicitly loaded
@@ -462,6 +497,10 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderSnapshotViewAtCatalog(nam
 }
 
 func (c *Collection) columnVectorGraphPhysicalRowReaderSnapshotViewAtCatalogWithOwner(name string, snap *backenddb.Snapshot, catalog *collectionCatalog, owner **ColumnAssetLifecyclePinSet) (VectorIndexDefinition, columnVectorGraphManifestSnapshot, columnPhysicalScanSnapshotView, error) {
+	return c.columnVectorGraphPhysicalRowReaderSnapshotViewAtCatalogWithOwnerAndCipher(name, snap, catalog, owner, nil, false, columnAssetCipherStamp{})
+}
+
+func (c *Collection) columnVectorGraphPhysicalRowReaderSnapshotViewAtCatalogWithOwnerAndCipher(name string, snap *backenddb.Snapshot, catalog *collectionCatalog, owner **ColumnAssetLifecyclePinSet, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (VectorIndexDefinition, columnVectorGraphManifestSnapshot, columnPhysicalScanSnapshotView, error) {
 	if c == nil || c.db == nil || snap == nil {
 		return VectorIndexDefinition{}, columnVectorGraphManifestSnapshot{}, columnPhysicalScanSnapshotView{}, backenddb.ErrClosed
 	}
@@ -500,7 +539,7 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderSnapshotViewAtCatalogWith
 	if !ok {
 		return VectorIndexDefinition{}, columnVectorGraphManifestSnapshot{}, columnPhysicalScanSnapshotView{}, backenddb.ErrClosed
 	}
-	def, graph, view, err := c.columnVectorGraphPhysicalRowReaderViewFromRecords(def, catalog, records, owner)
+	def, graph, view, err := c.columnVectorGraphPhysicalRowReaderViewFromRecordsWithCipher(def, catalog, records, owner, cipher, cipherBound, cipherStamp)
 	view.CommitSeq = state.CommitSeq
 	return def, graph, view, err
 }
@@ -509,6 +548,10 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderSnapshotViewAtCatalogWith
 // root authority. The snapshot wrapper above validates physical root identity;
 // fold binds its eventual installed catalog only after successful publication.
 func (c *Collection) columnVectorGraphPhysicalRowReaderViewFromRecords(def VectorIndexDefinition, catalog *collectionCatalog, records []columnManifestRecord, owner **ColumnAssetLifecyclePinSet) (VectorIndexDefinition, columnVectorGraphManifestSnapshot, columnPhysicalScanSnapshotView, error) {
+	return c.columnVectorGraphPhysicalRowReaderViewFromRecordsWithCipher(def, catalog, records, owner, nil, false, columnAssetCipherStamp{})
+}
+
+func (c *Collection) columnVectorGraphPhysicalRowReaderViewFromRecordsWithCipher(def VectorIndexDefinition, catalog *collectionCatalog, records []columnManifestRecord, owner **ColumnAssetLifecyclePinSet, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (VectorIndexDefinition, columnVectorGraphManifestSnapshot, columnPhysicalScanSnapshotView, error) {
 	cfg := catalog.meta.Options.ColumnStore
 	rootID := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
 	manifest, err := decodeColumnManifestSnapshotForScan(records)
@@ -547,7 +590,10 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderViewFromRecords(def Vecto
 	if err := validateColumnVectorIndexStateAssetsForStatus(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, vectorState, graph); err != nil {
 		return VectorIndexDefinition{}, columnVectorGraphManifestSnapshot{}, columnPhysicalScanSnapshotView{}, err
 	}
-	if err := validateColumnVectorGraphInvNormStateAssetIfPresent(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, vectorState); err != nil {
+	if !cipherBound {
+		cipher, cipherBound, cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+	}
+	if err := validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, vectorState, cipher); err != nil {
 		return VectorIndexDefinition{}, columnVectorGraphManifestSnapshot{}, columnPhysicalScanSnapshotView{}, err
 	}
 	if columnVectorGraphManifestMatchStatusWithBaseChecksum(catalog.meta.Name, graph, def, *cfg, baseChecksum) != columnVectorGraphManifestMatchLoaded {
@@ -591,6 +637,9 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderViewFromRecords(def Vecto
 		},
 		ColumnAssetRootDir: c.db.ColumnAssetRootDir(),
 		AssetNamespace:     graphCfg.AssetManager.Namespace,
+		cipher:             cipher,
+		cipherBound:        cipherBound,
+		cipherStamp:        cipherStamp,
 	}
 	if owner != nil {
 		*owner, err = c.acquireTypedGraphOwnerPin(records, cfg.ActiveManifest.Generation, cfg.AssetManager.Namespace, graph, vectorState)
@@ -647,6 +696,18 @@ func (r *columnVectorGraphPhysicalRowReader) Close() error {
 			closeErr = err
 		}
 		r.quantizedAssetStatus = nil
+	}
+	r.validatedZeroRowCodePlanes = nil
+	if len(r.legacyScalarU8Leases) > 0 {
+		for _, release := range r.legacyScalarU8Leases {
+			if release == nil {
+				continue
+			}
+			if err := release(); closeErr == nil && err != nil {
+				closeErr = err
+			}
+		}
+		r.legacyScalarU8Leases = nil
 	}
 	if r.adjacencyLayerSources != nil {
 		if err := r.adjacencyLayerSources.Close(); closeErr == nil && err != nil {

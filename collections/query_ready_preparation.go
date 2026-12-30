@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -95,10 +96,11 @@ type QueryReadyColumnPreparationStats struct {
 // Close returns ErrQueryReadyColumnGenerationBusy without changing ownership
 // while runners are active, so the owner may retry after they close.
 type QueryReadyColumnPreparedGeneration struct {
-	files    QueryReadyColumnGenerationFiles
-	stats    QueryReadyColumnPreparationStats
-	identity ColumnStoreCacheIdentity
-	lifetime *queryReadyColumnPreparedLifetime
+	files       QueryReadyColumnGenerationFiles
+	stats       QueryReadyColumnPreparationStats
+	identity    ColumnStoreCacheIdentity
+	cipherStamp ColumnAssetCipherPolicyStamp
+	lifetime    *queryReadyColumnPreparedLifetime
 }
 
 // ErrQueryReadyColumnGenerationBusy reports an attempted owner Close while a
@@ -132,6 +134,15 @@ func (p *QueryReadyColumnPreparedGeneration) SnapshotIdentity() ColumnStoreCache
 	return p.identity
 }
 
+// CipherPolicyStamp returns the handle-scoped cipher policy stamp under which
+// this prepared generation's source reads, writes, and initial open executed.
+func (p *QueryReadyColumnPreparedGeneration) CipherPolicyStamp() ColumnAssetCipherPolicyStamp {
+	if p == nil {
+		return ColumnAssetCipherPolicyStamp{}
+	}
+	return p.cipherStamp
+}
+
 // Close releases the owner lease and is idempotent after successful cleanup.
 // A busy Close leaves the owner and file set valid for subsequent runners.
 func (p *QueryReadyColumnPreparedGeneration) Close() error {
@@ -144,6 +155,7 @@ func (p *QueryReadyColumnPreparedGeneration) Close() error {
 type queryReadyColumnPreparedLifetime struct {
 	collection     *Collection
 	identity       ColumnStoreCacheIdentity
+	cipherStamp    columnAssetCipherStamp
 	files          typedcolumn.QueryReadyGenerationOpenFiles
 	prepared       *queryReadyPreparedGeneration
 	onFinalRelease func() error
@@ -340,7 +352,11 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 			return nil, fmt.Errorf("%w: query-ready preparation requires insert-only base typed-column parts", ErrColumnQueryPlanUnsupported)
 		}
 	}
-	prepared, stats, _, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, key.Identity, refs, options, preparationBudget, autoWorkers)
+	// Capture one consistent handle cipher policy (read cipher, write cipher,
+	// and stamp) at the start of preparation and carry it through source reads,
+	// output writes, and initial open.
+	readCipher, writeCipher, cipherBound, policyStamp := resolveHandleColumnAssetPolicyWithStamp(c.db)
+	prepared, stats, _, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, readCipher, writeCipher, cipherBound, key.Identity, refs, options, preparationBudget, autoWorkers)
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +391,7 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	stats.BuildTime, stats.AssetPreparationTime = build.BaseBuildTime, build.AssetPreparationTime
 	stats.ManagerRegistrationTime, stats.PublicationHandoffTime = build.ManagerRegistrationTime, build.HandoffTime
 	openStarted := time.Now()
-	openLease, err := c.openCollectionQueryReadyGenerationForIdentity(identity, selectedFiles)
+	openLease, err := c.openCollectionQueryReadyGenerationForIdentityWithPolicy(identity, selectedFiles, readCipher, cipherBound, policyStamp)
 	stats.GenerationOpenTime = time.Since(openStarted)
 	if err != nil {
 		return nil, err
@@ -389,14 +405,20 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	stats.OpenDictionaryBytesDecoded = openStats.PayloadBytesDecoded
 	stats.OpenDomainsConstructed = openStats.DomainsConstructed
 	stats.TotalTime = time.Since(started)
-	lifetime := &queryReadyColumnPreparedLifetime{collection: c, identity: identity, files: selectedFiles, prepared: prepared, refs: 1}
+	lifetime := &queryReadyColumnPreparedLifetime{collection: c, identity: identity, cipherStamp: policyStamp, files: selectedFiles, prepared: prepared, refs: 1}
 	if err := c.registerPreparedQueryReadyLifetime(lifetime); err != nil {
 		retireErr := c.retireCollectionQueryReadyGenerationCache(identity, selectedFiles)
 		return nil, errors.Join(err, retireErr)
 	}
 	files.lifetime = lifetime
 	cleanup = false
-	return &QueryReadyColumnPreparedGeneration{files: files, stats: stats, identity: identity, lifetime: lifetime}, nil
+	return &QueryReadyColumnPreparedGeneration{
+		files:       files,
+		stats:       stats,
+		identity:    identity,
+		cipherStamp: ColumnAssetCipherPolicyStamp{stamp: policyStamp},
+		lifetime:    lifetime,
+	}, nil
 }
 
 func queryReadyPassOneWorkerCount(maxWorkers, sourceParts int) int {
@@ -414,19 +436,22 @@ func (c *Collection) prepareQueryReadyBaseAssetFromRefsWithAutoRetry(
 	ctx context.Context,
 	coordinator *queryReadyBuildCoordinator,
 	assetRootDir string,
+	readCipher *crypto.FrameCipher,
+	writeCipher *crypto.FrameCipher,
+	cipherBound bool,
 	baseIdentity typedcolumn.QueryReadyBaseIdentity,
 	refs []columnManifestAssetRefForScan,
 	options QueryReadyColumnPreparationOptions,
 	preparationBudget int64,
 	autoWorkers bool,
 ) (*queryReadyPreparedGeneration, QueryReadyColumnPreparationStats, []int64, error) {
-	prepared, stats, primaryBases, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, assetRootDir, baseIdentity, refs, options, preparationBudget)
+	prepared, stats, primaryBases, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, assetRootDir, readCipher, writeCipher, cipherBound, baseIdentity, refs, options, preparationBudget)
 	var boundErr *QueryReadyColumnPreparationBoundError
 	if err != nil && autoWorkers && options.MaxWorkers > 1 && errors.As(err, &boundErr) {
 		retryOpts := options
 		retryOpts.MaxWorkers = 1
 		if retryCoordinator, coordErr := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: retryOpts.MaxInFlightBytes}); coordErr == nil {
-			return prepareQueryReadyBaseAssetFromRefs(ctx, retryCoordinator, assetRootDir, baseIdentity, refs, retryOpts, retryOpts.MaxInFlightBytes)
+			return prepareQueryReadyBaseAssetFromRefs(ctx, retryCoordinator, assetRootDir, readCipher, writeCipher, cipherBound, baseIdentity, refs, retryOpts, retryOpts.MaxInFlightBytes)
 		}
 	}
 	return prepared, stats, primaryBases, err
@@ -436,6 +461,9 @@ func prepareQueryReadyBaseAssetFromRefs(
 	ctx context.Context,
 	coordinator *queryReadyBuildCoordinator,
 	assetRootDir string,
+	cipher *crypto.FrameCipher,
+	writeCipher *crypto.FrameCipher,
+	cipherBound bool,
 	baseIdentity typedcolumn.QueryReadyBaseIdentity,
 	refs []columnManifestAssetRefForScan,
 	options QueryReadyColumnPreparationOptions,
@@ -504,16 +532,24 @@ func prepareQueryReadyBaseAssetFromRefs(
 		}
 		source := refs[index]
 		ref := source.Ref
-		reserved := ref.Length
+		peakBytes, peakOverflow := queryReadySourcePartReadPeakBytes(assetRootDir, ref, cipher, cipherBound)
+		if peakOverflow {
+			return pass1Item{err: &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: options.MaxInFlightBytes}}
+		}
+		reserved := peakBytes
 		if err := reservePassOne(reserved); err != nil {
 			return pass1Item{err: err}
 		}
 		defer func() { releasePassOne(reserved) }()
 		readStarted := time.Now()
-		raw, err := readColumnPhysicalAssetFromManager(assetRootDir, ref)
+		raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(assetRootDir, ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 		readDur := time.Since(readStarted)
 		if err != nil {
 			return pass1Item{err: fmt.Errorf("collections: read query-ready source[%d]: %w", index, err)}
+		}
+		if tempDecrypt := reserved - int64(len(raw)); tempDecrypt > 0 {
+			releasePassOne(tempDecrypt)
+			reserved -= tempDecrypt
 		}
 		decodeStarted := time.Now()
 		image, err := typedcolumn.ParseColumnPartImage(raw)
@@ -632,11 +668,25 @@ func prepareQueryReadyBaseAssetFromRefs(
 	if err != nil {
 		return nil, stats, nil, err
 	}
+	writeCipherBound := cipherBound
+	if !cipherBound && coordinator != nil && coordinator.collection != nil && coordinator.collection.db != nil {
+		writeCipher, writeCipherBound = resolveHandleColumnAssetWriteCipher(coordinator.collection.db)
+	}
+	if writeCipher != nil {
+		extra, encErr := estimateQueryReadyStreamingEncryptionOverheadBytes(plan.OutputBytes())
+		if encErr != nil {
+			return nil, stats, nil, encErr
+		}
+		if extra > math.MaxInt64-buildWorkingBytes {
+			return nil, stats, nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}
+		}
+		buildWorkingBytes += extra
+	}
 	if buildWorkingBytes > preparationBudget {
 		return nil, stats, nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: buildWorkingBytes, MaxBytes: preparationBudget}
 	}
 	var emitReadNanos, emitDecodeNanos atomic.Int64
-	request := queryReadyBuildRequest{Kind: queryReadyBuildBase, Identity: baseIdentity, StreamingBasePlan: plan, StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
+	request := queryReadyBuildRequest{Kind: queryReadyBuildBase, Identity: baseIdentity, Cipher: cipher, CipherBound: cipherBound, WriteCipher: writeCipher, WriteCipherBound: writeCipherBound, StreamingBasePlan: plan, StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
 		if err := ctx.Err(); err != nil {
 			return typedcolumn.QueryReadyBasePartInput{}, err
 		}
@@ -645,7 +695,7 @@ func prepareQueryReadyBaseAssetFromRefs(
 		}
 		source := refs[index]
 		readStarted := time.Now()
-		raw, err := readColumnPhysicalAssetFromManager(assetRootDir, source.Ref)
+		raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(assetRootDir, source.Ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 		emitReadNanos.Add(time.Since(readStarted).Nanoseconds())
 		if err != nil {
 			return typedcolumn.QueryReadyBasePartInput{}, fmt.Errorf("collections: reread query-ready source[%d]: %w", index, err)
@@ -668,4 +718,43 @@ func prepareQueryReadyBaseAssetFromRefs(
 		return nil, stats, nil, err
 	}
 	return prepared, stats, primaryBases, nil
+}
+
+// queryReadySourcePartReadPeakBytes computes the peak simultaneous buffer size
+// required to read and (when encrypted) decrypt a source part before allocating
+// either ciphertext or plaintext memory. Encrypted parts hold both ciphertext
+// (ref.Length) and decrypted plaintext (ref.Length - columnAssetEncryptedOverhead)
+// concurrently during OpenColumnAssetBlock.
+func queryReadySourcePartReadPeakBytes(rootDir string, ref ColumnAssetRef, cipher *crypto.FrameCipher, cipherBound bool) (peakBytes int64, overflow bool) {
+	if ref.Length <= 0 {
+		return 0, false
+	}
+	fc := cipher
+	if !cipherBound {
+		fc = columnAssetCipherForRoot(rootDir)
+	}
+	if fc != nil && ref.Length > columnAssetEncryptedOverhead {
+		plainUpper := ref.Length - columnAssetEncryptedOverhead
+		if plainUpper > math.MaxInt64-ref.Length {
+			return math.MaxInt64, true
+		}
+		return ref.Length + plainUpper, false
+	}
+	return ref.Length, false
+}
+
+// queryReadyCheckRetainedPlusReadPeak validates that retainedBytes + peakBytes
+// fits within budget using overflow-checked arithmetic.
+func queryReadyCheckRetainedPlusReadPeak(retainedBytes, peakBytes int64, overflow bool, budget int64) error {
+	if budget <= 0 {
+		return nil
+	}
+	if overflow || peakBytes > budget || retainedBytes > budget-peakBytes {
+		required := int64(math.MaxInt64)
+		if !overflow && peakBytes <= math.MaxInt64-retainedBytes {
+			required = retainedBytes + peakBytes
+		}
+		return &QueryReadyColumnPreparationBoundError{RequiredBytes: required, MaxBytes: budget}
+	}
+	return nil
 }

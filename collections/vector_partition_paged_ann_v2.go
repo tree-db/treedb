@@ -41,7 +41,7 @@ func (s *VectorPartitionPagedSourceSessionV2) verifyANNIntentV2(ctx context.Cont
 		if a.Ref.Generation != input.Generation || a.Ref.Namespace != s.collection.currentMeta().Options.ColumnStore.AssetManager.Namespace {
 			return nil, fmt.Errorf("%w: foreign ANN page", ErrVectorPartitionManifestInvalid)
 		}
-		return readVectorPartitionDirectoryAssetV2(s.collection.db.ColumnAssetRootDir(), a)
+		return readVectorPartitionDirectoryAssetWithCipherV2(s.collection.db.ColumnAssetRootDir(), a, handleColumnAssetCipher(s.collection.db))
 	}, nil, func(r VectorPartitionDirectoryRecordV2) error {
 		if acc == nil || r.Owner != expected.GroupID {
 			if err := finish(); err != nil {

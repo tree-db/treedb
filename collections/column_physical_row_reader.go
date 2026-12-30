@@ -240,6 +240,8 @@ func newColumnPhysicalRowReaderFromSnapshotViewWithClose(view columnPhysicalScan
 	if err != nil {
 		return nil, err
 	}
+	readCache.cipher = view.cipher
+	readCache.cipherBound = view.cipherBound
 	readCache.operationLocal = opts.operationLocal
 	reader := &columnPhysicalRowReader{
 		view:           view,

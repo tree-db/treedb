@@ -414,6 +414,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForStateWithBlocked(sta
 	if err != nil {
 		return nil, nil, false, err
 	}
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	readCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = readCache.close() }()
 
@@ -549,6 +550,7 @@ func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompact
 	if err != nil {
 		return false, err
 	}
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	readCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = readCache.close() }()
 	image, err := readTypedColumnPartImageManifestForCompaction(&readCache, ref)
@@ -636,6 +638,7 @@ func (c *Collection) typedColumnPartNeedsConcreteRecompress(
 	if err != nil {
 		return false, err
 	}
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	readCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = readCache.close() }()
 	image, err := readTypedColumnPartImageManifestForCompaction(&readCache, ref)
@@ -1161,6 +1164,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabsForPreparedView(
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	readCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = readCache.close() }()
 
@@ -1168,6 +1172,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabsForPreparedView(
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	typedReadCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	typedReadCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = typedReadCache.close() }()
 
@@ -1536,6 +1541,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 				recordErr(err)
 				return
 			}
+			readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 			readCache.operationLocal = c.nativeOperationLocalReads
 			defer func() { _ = readCache.close() }()
 
@@ -1544,6 +1550,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 				recordErr(err)
 				return
 			}
+			typedReadCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 			typedReadCache.operationLocal = c.nativeOperationLocalReads
 			defer func() { _ = typedReadCache.close() }()
 
@@ -2942,6 +2949,7 @@ func (c *Collection) materializeInsertOnlyWindowIntoCompactBucket(
 	if err != nil {
 		return 0, err
 	}
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	readCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = readCache.close() }()
 
@@ -2949,6 +2957,7 @@ func (c *Collection) materializeInsertOnlyWindowIntoCompactBucket(
 	if err != nil {
 		return 0, err
 	}
+	typedReadCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	typedReadCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = typedReadCache.close() }()
 

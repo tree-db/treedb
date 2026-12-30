@@ -200,6 +200,7 @@ func decodeAndReduceColumnTypedColumnDenseInt64SpanStreaming(
 			}
 			workerCache.operationLocal = readCache.operationLocal
 			workerCache.closeError = readCache.closeError
+			workerCache.copyCipherFrom(*readCache)
 			workerCache.returnViews = false
 			workerCache.forceReadAtFallback = readCache.forceReadAtFallback
 			workerCache.trustCachedVerifyFileIdentity = readCache.trustCachedVerifyFileIdentity
@@ -417,6 +418,7 @@ func decodeAndRunColumnTypedColumnTimeOrderTopKStreaming(
 			}
 			workerCache.operationLocal = readCache.operationLocal
 			workerCache.closeError = readCache.closeError
+			workerCache.copyCipherFrom(*readCache)
 			workerCache.returnViews = false
 			workerCache.forceReadAtFallback = readCache.forceReadAtFallback
 			workerCache.trustCachedVerifyFileIdentity = readCache.trustCachedVerifyFileIdentity

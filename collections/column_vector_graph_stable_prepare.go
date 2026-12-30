@@ -271,9 +271,10 @@ func (c *Collection) PrepareVectorIndexStableClosure(name string) (*ColumnVector
 	if err := buildColumnVectorGraphAdjacency(rows, def); err != nil {
 		return nil, err
 	}
-	prepared, _, _, err := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSource(
+	cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+	prepared, _, _, err := prepareColumnVectorGraphRebuildManifestForPublicationTimedWithTypedSourceAndCipherBound(
 		baseMeta.Name, *cfg, baseMeta.VectorIndexes, def, manifest, records,
-		manifest.AppliedCommandLSN, rows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), typedSource, nil, nil, capture,
+		manifest.AppliedCommandLSN, rows, c.db.ColumnAssetRootDir(), c.db.StableResourceIdentityPinRegistry(), typedSource, nil, nil, capture, cipher, cipherBound,
 	)
 	if err != nil {
 		return nil, err

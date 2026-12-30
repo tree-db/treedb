@@ -754,27 +754,40 @@ func (c *Collection) loadColumnStoreCompactionStateWithBudget(ctx context.Contex
 		closeState()
 		return columnStoreCompactionState{}, nil, errCollectionNotFound
 	}
+	state, err := c.loadColumnStoreCompactionStateFromSnapshot(ctx, snap, catalog, cold)
+	if err != nil {
+		closeState()
+		return columnStoreCompactionState{}, nil, err
+	}
+	return state, closeState, nil
+}
+
+func (c *Collection) loadColumnStoreCompactionStateFromSnapshot(ctx context.Context, snap *backenddb.Snapshot, catalog *collectionCatalog, cold *typedGraphColdLimits) (columnStoreCompactionState, error) {
+	if err := ctx.Err(); err != nil {
+		return columnStoreCompactionState{}, err
+	}
+	if snap == nil {
+		return columnStoreCompactionState{}, backenddb.ErrClosed
+	}
+	if catalog == nil {
+		return columnStoreCompactionState{}, errCollectionNotFound
+	}
 	meta := catalog.meta
 	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
-		closeState()
-		return columnStoreCompactionState{}, nil, errors.New("collections: column store compaction requires enabled column_store")
+		return columnStoreCompactionState{}, errors.New("collections: column store compaction requires enabled column_store")
 	}
 	cfg := meta.Options.ColumnStore.copy()
 	if cfg.ActiveManifest == nil {
-		closeState()
-		return columnStoreCompactionState{}, nil, errors.New("collections: column store compaction requires active column manifest")
+		return columnStoreCompactionState{}, errors.New("collections: column store compaction requires active column manifest")
 	}
 	if cfg.RecoveryAuthoritativeManifest == nil {
-		closeState()
-		return columnStoreCompactionState{}, nil, errors.New("collections: column store compaction requires recovery-authoritative column manifest")
+		return columnStoreCompactionState{}, errors.New("collections: column store compaction requires recovery-authoritative column manifest")
 	}
 	if !columnManifestIdentityValueEqual(*cfg.ActiveManifest, *cfg.RecoveryAuthoritativeManifest) {
-		closeState()
-		return columnStoreCompactionState{}, nil, errors.New("collections: column store compaction requires active recovery-authoritative manifest")
+		return columnStoreCompactionState{}, errors.New("collections: column store compaction requires active recovery-authoritative manifest")
 	}
 	if cfg.AssetManager == nil {
-		closeState()
-		return columnStoreCompactionState{}, nil, errors.New("collections: column store compaction requires column asset manager metadata")
+		return columnStoreCompactionState{}, errors.New("collections: column store compaction requires column asset manager metadata")
 	}
 	rootName := collectionColumnManifestRootName(meta.Name)
 	if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
@@ -782,36 +795,29 @@ func (c *Collection) loadColumnStoreCompactionStateWithBudget(ctx context.Contex
 	}
 	baseRoot := catalog.rootID(rootName)
 	if baseRoot == 0 {
-		closeState()
-		return columnStoreCompactionState{}, nil, fmt.Errorf("collections: column store compaction missing manifest root %q", rootName)
+		return columnStoreCompactionState{}, fmt.Errorf("collections: column store compaction missing manifest root %q", rootName)
 	}
 	if err := validateColumnManifestIdentityAtRoot(snap, baseRoot, *cfg.ActiveManifest); err != nil {
-		closeState()
-		return columnStoreCompactionState{}, nil, err
+		return columnStoreCompactionState{}, err
 	}
 	if cfg.RecoveryAuthoritativeAppliedCommandLSN == 0 {
-		closeState()
-		return columnStoreCompactionState{}, nil, errors.New("collections: column store compaction requires recovery-authoritative AppliedCommandLSN")
+		return columnStoreCompactionState{}, errors.New("collections: column store compaction requires recovery-authoritative AppliedCommandLSN")
 	}
 	if cold != nil {
 		if err := validateTypedGraphColdManifestBudget(ctx, snap, baseRoot, *cold); err != nil {
-			closeState()
-			return columnStoreCompactionState{}, nil, err
+			return columnStoreCompactionState{}, err
 		}
 	}
 	records, err := loadColumnManifestRecordsFromRoot(snap, baseRoot)
 	if err != nil {
-		closeState()
-		return columnStoreCompactionState{}, nil, err
+		return columnStoreCompactionState{}, err
 	}
 	manifest, err := decodeColumnManifestSnapshotForScan(records)
 	if err != nil {
-		closeState()
-		return columnStoreCompactionState{}, nil, err
+		return columnStoreCompactionState{}, err
 	}
 	if err := validateColumnManifestSnapshot(manifest, records, cfg, *cfg.ActiveManifest, meta.Name, "column store compaction"); err != nil {
-		closeState()
-		return columnStoreCompactionState{}, nil, err
+		return columnStoreCompactionState{}, err
 	}
 	return columnStoreCompactionState{
 		snap:           snap,
@@ -824,7 +830,7 @@ func (c *Collection) loadColumnStoreCompactionStateWithBudget(ctx context.Contex
 		baseSystemRoot: snapshotSystemRoot(snap),
 		manifest:       manifest,
 		records:        records,
-	}, closeState, nil
+	}, nil
 }
 
 func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity) ([]columnDeclaredRow, columnPhysicalScanDiagnostics, error) {
@@ -873,6 +879,7 @@ func (c *Collection) materializeColumnStoreCompactionRowsWithPreEvolGens(ctx con
 		return nil, visible.Diagnostics, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	defer func() { _ = readCache.close() }()
 	if !preEvolGensResolved && state.cfg.SchemaEvolved && state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
 		preEvolGens, err = c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
@@ -1014,6 +1021,7 @@ func (c *Collection) columnStoreCompactionPreEvolutionGenerationsFromDisk(state 
 		return nil, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	defer func() { _ = readCache.close() }()
 	return c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
 }
@@ -1170,6 +1178,8 @@ func (c *Collection) prepareColumnPhysicalAssetRowsForCompaction(prepared Column
 	return (columnPhysicalAssetBuildContext{
 		rootDir:      c.db.ColumnAssetRootDir(),
 		registry:     c.db.StableResourceIdentityPinRegistry(),
+		cipher:       handleColumnAssetWriteCipher(c.db),
+		cipherBound:  true,
 		singleOutput: ordinaryColumnStableAuthorityEnabled(),
 	}).prepareRows(prepared, input, hookInput, rows, nil, nil, generation, columnPhysicalRowAssetPartID+input.partIDOffset, typedColumnPartAssetPartID)
 }

@@ -8740,6 +8740,8 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScra
 	return (columnPhysicalAssetBuildContext{
 		rootDir:      c.db.ColumnAssetRootDir(),
 		registry:     c.db.StableResourceIdentityPinRegistry(),
+		cipher:       handleColumnAssetWriteCipher(c.db),
+		cipherBound:  true,
 		singleOutput: ordinaryColumnStableAuthorityEnabled(),
 	}).prepareRows(prepared, input, hookInput, nil, view, view, generation, columnPhysicalRowAssetPartID+input.partIDOffset, typedColumnPartAssetPartID)
 }
@@ -8758,7 +8760,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	}
 	// Decline unencrypted disk-spill global sort-merge when column-asset
 	// encryption at rest is enabled so plaintext rows are never spilled to disk.
-	if columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil {
+	if handleColumnAssetCipher(c.db) != nil {
 		return stats, false, nil
 	}
 	typedFields := columnStoreTypedColumnPartFields(state.cfg)
@@ -9799,6 +9801,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				}
 				readCache.operationLocal = c.nativeOperationLocalReads
 				readCache.returnViews = true
+				readCache.setCipherBound(view.cipher, view.cipherBound)
 				defer func() { _ = readCache.close() }()
 
 				typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, opts.ReadIntegrity)
@@ -9808,6 +9811,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				}
 				typedReadCache.operationLocal = c.nativeOperationLocalReads
 				typedReadCache.returnViews = true
+				typedReadCache.setCipherBound(view.cipher, view.cipherBound)
 				defer func() { _ = typedReadCache.close() }()
 
 				typedCache := typedColumnPartReconstructionCache{
@@ -10369,6 +10373,7 @@ func (c *Collection) sampleGlobalSortSplitters(
 			}
 			rc.operationLocal = c.nativeOperationLocalReads
 			rc.returnViews = true
+			rc.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = rc.close() }()
 
 			var rawScratch []byte
@@ -10606,6 +10611,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 			}
 			readCache.operationLocal = c.nativeOperationLocalReads
 			readCache.returnViews = true
+			readCache.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = readCache.close() }()
 
 			typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
@@ -10615,6 +10621,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 			}
 			typedReadCache.operationLocal = c.nativeOperationLocalReads
 			typedReadCache.returnViews = true
+			typedReadCache.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = typedReadCache.close() }()
 
 			typedCache := typedColumnPartReconstructionCache{
@@ -11852,6 +11859,7 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 			}
 			readCache.operationLocal = c.nativeOperationLocalReads
 			readCache.returnViews = true
+			readCache.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = readCache.close() }()
 
 			typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
@@ -11861,6 +11869,7 @@ func (c *Collection) partitionInsertOnlyPartsInMemory(
 			}
 			typedReadCache.operationLocal = c.nativeOperationLocalReads
 			typedReadCache.returnViews = true
+			typedReadCache.setCipherBound(view.cipher, view.cipherBound)
 			defer func() { _ = typedReadCache.close() }()
 
 			typedCache := typedColumnPartReconstructionCache{

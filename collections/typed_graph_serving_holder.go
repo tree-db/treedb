@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 )
 
 var errTypedGraphServingCurrentKeyChanged = errors.New("collections: typed graph serving key changed during holder acquisition")
@@ -89,6 +90,7 @@ func (p *ColumnAssetLifecyclePinSet) bindTypedGraphServingKey(key columnVectorGr
 		return ErrVectorIndexSnapshotMismatch
 	}
 	key.db = nil
+	key.cipherStamp = columnAssetCipherStamp{}
 	p.servingProof = typedGraphServingPinProof{key: key, id: p.id, dbID: dbID}
 	return nil
 }
@@ -102,6 +104,7 @@ func (p *ColumnAssetLifecyclePinSet) authorizesTypedGraphServingKey(key columnVe
 	proof := p.servingProof
 	keyIdentity := key
 	keyIdentity.db = nil
+	keyIdentity.cipherStamp = columnAssetCipherStamp{}
 	if p.closed || p.id == 0 || p.source != ColumnAssetLifecyclePinSourcePreparedQuery || proof.key != keyIdentity || proof.id != p.id || proof.dbID == 0 {
 		return false
 	}
@@ -148,12 +151,40 @@ type typedGraphServingHolderBuild func(*backenddb.Snapshot, *typedGraphServingBa
 // caller pin and snapshot token through the same current-publication handshake
 // used by the holder builder, then transfers that pin into the capability. The
 // holder build, if needed, performs its own independent snapshot handshake.
+var typedGraphServingBuildHookForTest struct {
+	mu          sync.Mutex
+	beforeBuild func()
+}
+
+func callTypedGraphServingBeforeBuildHookForTest() {
+	typedGraphServingBuildHookForTest.mu.Lock()
+	fn := typedGraphServingBuildHookForTest.beforeBuild
+	typedGraphServingBuildHookForTest.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (b *typedGraphServingBaseMetadata) acquireServingHolder(
 	ctx context.Context,
 	c *Collection,
 	pinRefs []ColumnAssetRef,
 	pinOwner string,
 	limits typedGraphPhysicalResourceLimits,
+) (*typedGraphServingHolderCapability, uint64, uint64, error) {
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	return b.acquireServingHolderWithCipher(ctx, c, pinRefs, pinOwner, limits, cipher, cipherBound, cipherStamp)
+}
+
+func (b *typedGraphServingBaseMetadata) acquireServingHolderWithCipher(
+	ctx context.Context,
+	c *Collection,
+	pinRefs []ColumnAssetRef,
+	pinOwner string,
+	limits typedGraphPhysicalResourceLimits,
+	cipher *crypto.FrameCipher,
+	cipherBound bool,
+	cipherStamp columnAssetCipherStamp,
 ) (*typedGraphServingHolderCapability, uint64, uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -179,9 +210,7 @@ func (b *typedGraphServingBaseMetadata) acquireServingHolder(
 	if closeErr := snap.Close(); closeErr != nil {
 		return nil, 0, 0, errors.Join(closeErr, pin.Close())
 	}
-	capability, err := b.acquireServingHolderWithOwnedPinAndBuildMode(ctx, c, pin, limits, true, func(snap *backenddb.Snapshot, current *typedGraphServingBaseMetadata, pool *columnServingSegmentLeaseSet) (*columnVectorGraphSharedPreparedSearch, error) {
-		return c.buildColumnVectorGraphServingPreparedSearchFromBase(snap, current, pool)
-	})
+	capability, err := b.acquireServingHolderWithOwnedPinAndBuildModeAndCipher(ctx, c, pin, limits, true, nil, cipher, cipherBound, cipherStamp)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -192,9 +221,7 @@ func (b *typedGraphServingBaseMetadata) acquireServingHolder(
 // already have been acquired under the caller snapshot's schema/storage gate.
 // Ownership transfers on entry and is released on every failure path.
 func (b *typedGraphServingBaseMetadata) acquireServingHolderWithOwnedPin(ctx context.Context, c *Collection, pin *ColumnAssetLifecyclePinSet, limits typedGraphPhysicalResourceLimits) (*typedGraphServingHolderCapability, error) {
-	return b.acquireServingHolderWithOwnedPinAndBuildMode(ctx, c, pin, limits, false, func(snap *backenddb.Snapshot, current *typedGraphServingBaseMetadata, pool *columnServingSegmentLeaseSet) (*columnVectorGraphSharedPreparedSearch, error) {
-		return c.buildColumnVectorGraphServingPreparedSearchFromBase(snap, current, pool)
-	})
+	return b.acquireServingHolderWithOwnedPinAndBuildMode(ctx, c, pin, limits, false, nil)
 }
 
 func (b *typedGraphServingBaseMetadata) acquireServingHolderWithOwnedPinAndBuild(ctx context.Context, c *Collection, pin *ColumnAssetLifecyclePinSet, limits typedGraphPhysicalResourceLimits, build typedGraphServingHolderBuild) (*typedGraphServingHolderCapability, error) {
@@ -202,7 +229,12 @@ func (b *typedGraphServingBaseMetadata) acquireServingHolderWithOwnedPinAndBuild
 }
 
 func (b *typedGraphServingBaseMetadata) acquireServingHolderWithOwnedPinAndBuildMode(ctx context.Context, c *Collection, pin *ColumnAssetLifecyclePinSet, limits typedGraphPhysicalResourceLimits, admissionBuild bool, build typedGraphServingHolderBuild) (*typedGraphServingHolderCapability, error) {
-	if b == nil || c == nil || c.db == nil || c.db.IsClosing() || pin == nil || build == nil {
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	return b.acquireServingHolderWithOwnedPinAndBuildModeAndCipher(ctx, c, pin, limits, admissionBuild, build, cipher, cipherBound, cipherStamp)
+}
+
+func (b *typedGraphServingBaseMetadata) acquireServingHolderWithOwnedPinAndBuildModeAndCipher(ctx context.Context, c *Collection, pin *ColumnAssetLifecyclePinSet, limits typedGraphPhysicalResourceLimits, admissionBuild bool, build typedGraphServingHolderBuild, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (*typedGraphServingHolderCapability, error) {
+	if b == nil || c == nil || c.db == nil || c.db.IsClosing() || pin == nil {
 		return nil, errors.Join(ErrVectorIndexSnapshotMismatch, pin.Close())
 	}
 	key, err := b.servingPreparedSearchKey(c)
@@ -212,7 +244,7 @@ func (b *typedGraphServingBaseMetadata) acquireServingHolderWithOwnedPinAndBuild
 	if !pin.authorizesTypedGraphServingKey(key) {
 		return nil, errors.Join(ErrVectorIndexSnapshotMismatch, pin.Close())
 	}
-	ref, err := c.acquireColumnVectorGraphServingPreparedSearch(ctx, key, limits, admissionBuild, build)
+	ref, err := c.acquireColumnVectorGraphServingPreparedSearchWithCipher(ctx, key, limits, admissionBuild, build, cipher, cipherBound, cipherStamp)
 	if err != nil {
 		return nil, errors.Join(err, pin.Close())
 	}
@@ -231,7 +263,26 @@ func (c *Collection) acquireColumnVectorGraphServingPreparedSearch(
 	admissionBuild bool,
 	build typedGraphServingHolderBuild,
 ) (*columnVectorGraphSharedPreparedSearchRef, error) {
-	if c == nil || c.db == nil || (c.manager != nil && c.manager.isClosing()) || key.family != columnVectorGraphSharedPreparedSearchKeyServing || !key.valid() || key.db != c.db || key.collection != c.collectionName() || build == nil || limits.Segments <= 0 || limits.Descriptors <= 0 || limits.MappedBytes <= 0 || limits.FallbackBytes <= 0 || limits.InventoryBytes <= 0 {
+	var cipher *crypto.FrameCipher
+	var cipherBound bool
+	var cipherStamp columnAssetCipherStamp
+	if c != nil && c.db != nil {
+		cipher, cipherBound, cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+	}
+	return c.acquireColumnVectorGraphServingPreparedSearchWithCipher(ctx, key, limits, admissionBuild, build, cipher, cipherBound, cipherStamp)
+}
+
+func (c *Collection) acquireColumnVectorGraphServingPreparedSearchWithCipher(
+	ctx context.Context,
+	key columnVectorGraphSharedPreparedSearchKey,
+	limits typedGraphPhysicalResourceLimits,
+	admissionBuild bool,
+	build typedGraphServingHolderBuild,
+	cipher *crypto.FrameCipher,
+	cipherBound bool,
+	cipherStamp columnAssetCipherStamp,
+) (*columnVectorGraphSharedPreparedSearchRef, error) {
+	if c == nil || c.db == nil || (c.manager != nil && c.manager.isClosing()) || key.family != columnVectorGraphSharedPreparedSearchKeyServing || !key.valid() || key.db != c.db || key.collection != c.collectionName() || limits.Segments <= 0 || limits.Descriptors <= 0 || limits.MappedBytes <= 0 || limits.FallbackBytes <= 0 || limits.InventoryBytes <= 0 {
 		return nil, ErrVectorIndexSnapshotMismatch
 	}
 	root, err := normalizeColumnServingRoot(c.db.ColumnAssetRootDir())
@@ -244,12 +295,27 @@ func (c *Collection) acquireColumnVectorGraphServingPreparedSearch(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	key.cipherStamp = cipherStamp
 
 	c.vectorPreparedSearchMu.Lock()
 	if c.vectorPreparedSearch == nil {
 		c.vectorPreparedSearch = make(map[columnVectorGraphSharedPreparedSearchKey]*columnVectorGraphSharedPreparedSearchCacheEntry)
 	}
 	entry := c.vectorPreparedSearch[key]
+	if entry == nil {
+		c.vectorPreparedSearchMu.Unlock()
+		if err := c.retireTypedGraphStaleCipherKeepers(ctx, key); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.vectorPreparedSearchMu.Lock()
+		if c.vectorPreparedSearch == nil {
+			c.vectorPreparedSearch = make(map[columnVectorGraphSharedPreparedSearchKey]*columnVectorGraphSharedPreparedSearchCacheEntry)
+		}
+		entry = c.vectorPreparedSearch[key]
+	}
 	if entry == nil {
 		entry = &columnVectorGraphSharedPreparedSearchCacheEntry{
 			ready: make(chan struct{}), building: true, serving: true, waiters: 1, servingLimits: limits,
@@ -259,6 +325,12 @@ func (c *Collection) acquireColumnVectorGraphServingPreparedSearch(
 		c.vectorPreparedSearchBuilds++
 		c.vectorPreparedSearchMu.Unlock()
 
+		callTypedGraphServingBeforeBuildHookForTest()
+		if build == nil {
+			build = func(snap *backenddb.Snapshot, current *typedGraphServingBaseMetadata, pool *columnServingSegmentLeaseSet) (*columnVectorGraphSharedPreparedSearch, error) {
+				return c.buildColumnVectorGraphServingPreparedSearchFromBaseWithCipher(snap, current, pool, cipher, cipherBound, cipherStamp)
+			}
+		}
 		holder, buildErr := c.buildColumnVectorGraphServingPreparedSearch(key, limits, admissionBuild, build)
 		c.finishColumnVectorGraphServingPreparedSearchBuild(key, entry, holder, buildErr)
 		return c.waitColumnVectorGraphServingPreparedSearch(ctx, key, entry)
@@ -390,15 +462,23 @@ func (c *Collection) acquireColumnVectorGraphServingBuildContext(key columnVecto
 	// The first cache-miss caller may be canceled while construction runs. The
 	// synchronous builder nevertheless completes from its own background-lived
 	// snapshot and exact guardian; only the caller's later wait observes cancel.
-	return c.acquireColumnVectorGraphServingPinnedSnapshot(context.Background(), key, nil, "typed_graph_serving_holder_guardian", admissionBuild)
+	return c.acquireColumnVectorGraphServingPinnedSnapshot(context.Background(), key.withoutCipherStamp(), nil, "typed_graph_serving_holder_guardian", admissionBuild)
 }
 
 func (c *Collection) buildColumnVectorGraphServingPreparedSearchFromBase(snap *backenddb.Snapshot, base *typedGraphServingBaseMetadata, pool *columnServingSegmentLeaseSet) (*columnVectorGraphSharedPreparedSearch, error) {
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	return c.buildColumnVectorGraphServingPreparedSearchFromBaseWithCipher(snap, base, pool, cipher, cipherBound, cipherStamp)
+}
+
+func (c *Collection) buildColumnVectorGraphServingPreparedSearchFromBaseWithCipher(snap *backenddb.Snapshot, base *typedGraphServingBaseMetadata, pool *columnServingSegmentLeaseSet, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (*columnVectorGraphSharedPreparedSearch, error) {
 	if c == nil || c.db == nil || snap == nil || base == nil || pool == nil || base.view.Catalog == nil || len(base.view.Catalog.meta.VectorIndexes) != 1 || base.preparedKey == "" || !pool.matchesAuthority(c.db.ColumnAssetRootDir(), base.view.AssetNamespace, base.refs) {
 		return nil, ErrVectorIndexSnapshotMismatch
 	}
 	view := base.view
 	view.snapshot = snap
+	view.cipher = cipher
+	view.cipherBound = cipherBound
+	view.cipherStamp = cipherStamp
 	access, err := newColumnVectorGraphServingSourceAccess(context.Background(), pool)
 	if err != nil {
 		return nil, err

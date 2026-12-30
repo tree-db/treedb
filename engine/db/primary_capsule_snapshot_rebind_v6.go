@@ -62,7 +62,8 @@ func rebindPrimarySnapshotOperand(ctx context.Context, dir, sideRoot string, p *
 	return e
 }
 
-func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, dir, sideRoot string, p *pager.Pager, a *primaryarena.Arena, data, bank *snapshotIndexPageStoreV1, dataFile, bankFile *os.File, remotePaths map[string]struct{}) (uint64, uint64, error) {
+func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, rebindDir snapshotRebindDir, sideRoot string, p *pager.Pager, a *primaryarena.Arena, data, bank *snapshotIndexPageStoreV1, dataFile, bankFile *os.File, remotePaths map[string]struct{}) (uint64, uint64, error) {
+	dir := rebindDir.dir
 	// Selection, edited images, and validation copies overlap. Reserve full
 	// backing before any allocation; none escapes this unpublished-copy scope.
 	charge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(primaryRebindScratchV6{}))) + 6*retainedalloc.AllocationCharge(rootpublication.PrimaryCapsuleSizeV6)
@@ -78,7 +79,7 @@ func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, dir, sideRoot string, p
 	}
 	oldStoreID := selected.Record.StoreID
 	if oldStoreID == 0 {
-		if persisted, ok, err := LoadPersistedStoreID(dir); err == nil && ok {
+		if persisted, ok, err := rebindDir.loadPersistedStoreID(); err == nil && ok {
 			oldStoreID = persisted
 		}
 	}

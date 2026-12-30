@@ -201,7 +201,7 @@ func (c *Collection) runTypedColumnStringPredicateScanDirect(view columnPhysical
 	}
 
 	mgr := mappedresource.NewManager()
-	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(view.ColumnAssetRootDir, view.AssetNamespace, req.ColumnAssetReadIntegrity)
+	readCache, err := newColumnPhysicalAssetReadCacheForView(view, req.ColumnAssetReadIntegrity)
 	if err != nil {
 		return TypedColumnStringPredicateScanResult{Diagnostics: diag}, err
 	}

@@ -15,6 +15,7 @@ import (
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
@@ -872,6 +873,11 @@ func (w *nativeTypedMaterialization) materialize() (resultErr error) {
 	if err != nil {
 		return err
 	}
+	cipherRootDir, dbDir, frameCipher, err := w.input.group.NativeColumnAssetCipherContext()
+	if err != nil {
+		return err
+	}
+	assetCipher, assetCipherBound := resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	if cfg := w.meta.Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
 		if releaseBuild := enterActiveColumnAssetBuild(rootDir, cfg.AssetManager.Namespace); releaseBuild != nil {
 			defer releaseBuild()
@@ -882,7 +888,7 @@ func (w *nativeTypedMaterialization) materialize() (resultErr error) {
 	if err != nil {
 		return err
 	}
-	context := columnPhysicalAssetBuildContext{rootDir: rootDir, registry: registry, recovery: w.input.capture, codec: &w.codec, singleOutput: true, typedColumnOptionsValidator: validateOptions}
+	context := columnPhysicalAssetBuildContext{rootDir: rootDir, registry: registry, recovery: w.input.capture, codec: &w.codec, singleOutput: true, typedColumnOptionsValidator: validateOptions, cipher: assetCipher, cipherBound: assetCipherBound}
 	// Graph recipes are barriers: later mutations must not shadow the source
 	// visible to an earlier recipe. Reuse the original row selector per segment.
 	for first := 0; first < len(w.input.deltas); {
@@ -1635,6 +1641,14 @@ type nativeTypedFamilyReadShape struct {
 }
 
 func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snapshot, root uint64, rootDir string, shape *nativeTypedFamilyReadShape, admit func(uint64) error, selected ...columnManifestRecord) (extra, typedJSON uint64, err error) {
+	return nativeTypedFamilyReadCapacityWithCipherBound(meta, snapshot, root, rootDir, nil, false, shape, admit, selected...)
+}
+
+func nativeTypedFamilyReadCapacityWithCipher(meta CollectionMeta, snapshot *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, shape *nativeTypedFamilyReadShape, admit func(uint64) error, selected ...columnManifestRecord) (extra, typedJSON uint64, err error) {
+	return nativeTypedFamilyReadCapacityWithCipherBound(meta, snapshot, root, rootDir, cipher, true, shape, admit, selected...)
+}
+
+func nativeTypedFamilyReadCapacityWithCipherBound(meta CollectionMeta, snapshot *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, cipherBound bool, shape *nativeTypedFamilyReadShape, admit func(uint64) error, selected ...columnManifestRecord) (extra, typedJSON uint64, err error) {
 	if !nativeTypedMeta(meta) {
 		return 0, 0, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -1731,7 +1745,7 @@ func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snap
 			if e = admit(scratch); e != nil {
 				return e
 			}
-			asset, e := readColumnPhysicalAssetFromManager(rootDir, part.AssetRef)
+			asset, e := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, part.AssetRef, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 			if e != nil {
 				return e
 			}

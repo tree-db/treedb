@@ -21,6 +21,7 @@ func (s *vectorPartitionPrivateSegmentV2) append(c *Collection, generation, part
 	cfg := *c.currentMeta().Options.ColumnStore
 	registry := c.db.StableResourceIdentityPinRegistry()
 	session := newColumnPhysicalAssetAppendSessionWithStableResources(c.db.ColumnAssetRootDir(), cfg, registry, recovery)
+	session.setCipherBound(resolveHandleColumnAssetWriteCipher(c.db))
 	var appender *columnPhysicalAssetSegmentAppender
 	var err error
 	if s.plan.entry.FileID == 0 {

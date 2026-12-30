@@ -1184,7 +1184,7 @@ func TestVectorOnlineDelta_QuantizedRerank_CosineNormalizedF32V1TopologyPack(t *
 		t.Fatalf("openOnlineBaseHNSWSearchPackAtSnapshot returned unbound topology-only pack")
 	}
 
-	view, _, openedGen, err := col.openOnlineBaseQuantizedViewAtSnapshot(indexName, snap, 0)
+	view, _, openedGen, err := col.openOnlineBaseQuantizedViewAtSnapshot(context.Background(), indexName, snap, 0)
 	if err != nil {
 		t.Fatalf("openOnlineBaseQuantizedViewAtSnapshot topology-only pack: %v", err)
 	}

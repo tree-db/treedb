@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
@@ -808,6 +809,110 @@ func TestSortedBatch_ReviewFixes(t *testing.T) {
 		}
 		if allowedCount != 1 {
 			t.Fatalf("allowedCount=%d want 1", allowedCount)
+		}
+	})
+
+	t.Run("reconstruct_inline_value_detached_from_scratch_leaf", func(t *testing.T) {
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.LeafPageReadCacheEntries = 256
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		opts.ValueLog.PointerThreshold = 64 << 10 // keep values inline in outer leaves
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		d, err := owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		t.Cleanup(func() {
+			if err := mgr.Close(); err != nil {
+				t.Error(err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		cfg := &ColumnStoreConfig{
+			Enabled: true,
+			Columns: []ColumnStoreColumn{
+				{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			},
+			RetainedPayload:         ColumnRetainedPayloadNonColumn,
+			RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "inline_recon_r2", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("inline_recon_r2")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		const total = 64
+		ids := make([][]byte, total)
+		docs := make([][]byte, total)
+		for i := 0; i < total; i++ {
+			id := make([]byte, 8)
+			binary.BigEndian.PutUint64(id, uint64(i))
+			ids[i] = id
+			docs[i] = []byte(fmt.Sprintf(`{"row_id":%d,"extra":"inline_%d"}`, i, i))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+
+		view, err := col.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("OpenCollectionReadView: %v", err)
+		}
+		defer func() { _ = view.Close() }()
+		if view.nativeRead == nil || !nativeColumnNeedsReconstruct(&view.nativeRead.meta) {
+			t.Fatalf("expected nativeRead with nativeColumnNeedsReconstruct=true")
+		}
+
+		var sub nativeSortedBatchSubReader
+		if err := view.nativeRead.initSortedBatchSubReader(&sub); err != nil {
+			t.Fatalf("initSortedBatchSubReader: %v", err)
+		}
+		defer func() { _ = sub.release() }()
+
+		var refBuf []byte
+		saw := 0
+		if err := sub.child.visitSortedBatchOnChild(ids, nil, nil, true, func(idx int, id, doc []byte, format DocumentFormat, found bool) error {
+			if !found {
+				return fmt.Errorf("idx=%d unexpectedly missing", idx)
+			}
+			// Verify returned slice does not alias the child's fixed leaf scratch.
+			if sc := sub.child.scratch; sc != nil && len(doc) > 0 && len(sc.leaf) > 0 {
+				docAddr := uintptr(unsafe.Pointer(&doc[0]))
+				leafStart := uintptr(unsafe.Pointer(&sc.leaf[0]))
+				leafEnd := uintptr(unsafe.Pointer(&sc.leaf[len(sc.leaf)-1]))
+				if docAddr >= leafStart && docAddr <= leafEnd {
+					return fmt.Errorf("idx=%d reconstructed doc aliases scratch.leaf", idx)
+				}
+			}
+			refDoc, _, refFound, gErr := view.nativeRead.getIntoWithFormat(id, refBuf[:0])
+			if gErr != nil {
+				return fmt.Errorf("idx=%d getIntoWithFormat: %w", idx, gErr)
+			}
+			if !refFound || !bytes.Equal(doc, refDoc) {
+				return fmt.Errorf("idx=%d mismatch: got=%q want=%q", idx, doc, refDoc)
+			}
+			saw++
+			return nil
+		}); err != nil {
+			t.Fatalf("visitSortedBatchOnChild: %v", err)
+		}
+		if saw != total {
+			t.Fatalf("saw=%d want %d", saw, total)
 		}
 	})
 

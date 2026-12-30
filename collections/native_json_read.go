@@ -1864,8 +1864,9 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 	}
 
 	var (
-		scratch     *nativeDomainReadScratch
-		leafBatchOn bool
+		scratch           *nativeDomainReadScratch
+		leafBatchOn       bool
+		reconstructRawBuf []byte
 	)
 	endLeafBatch := func() {
 		if leafBatchOn && scratch != nil {
@@ -2020,7 +2021,22 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 			}
 		} else if reconstruct {
 			endLeafBatch()
-			out, err = r.reconstructColumnDocument(id, entry.Value)
+			if admitOutput != nil {
+				if err := admitOutput(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
+					return err
+				}
+			}
+			// Detach inline outer-leaf bytes before reconstruction so nested
+			// side-root reads (e.g., sourceReadRecordsV2) that reuse scratch.leaf
+			// cannot overwrite entry.Value before reconstruction consumes it.
+			reconstructRawBuf = append(reconstructRawBuf[:0], entry.Value...)
+			if len(reconstructRawBuf) > 0 && cap(reconstructRawBuf) > maxSortedBatchReusedDstCap {
+				raw := reconstructRawBuf
+				reconstructRawBuf = nil
+				out, err = r.reconstructColumnDocument(id, raw)
+			} else {
+				out, err = r.reconstructColumnDocument(id, reconstructRawBuf)
+			}
 			if err != nil {
 				return err
 			}
@@ -2029,6 +2045,8 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 				if cap(out) > cap(curDst) && cap(out) <= maxSortedBatchReusedDstCap {
 					curDst = out[:0]
 				}
+			} else if len(out) > 0 && len(reconstructRawBuf) > 0 && &out[0] == &reconstructRawBuf[0] {
+				out = bytes.Clone(out)
 			}
 		} else if useDst {
 			if admitOutput != nil {

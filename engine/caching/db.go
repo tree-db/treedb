@@ -46588,13 +46588,32 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			soloCombinerLeader = soloLeader
 			writerMuHeld = held
 		} else if nativeReq, ok := b.eligibleForCOWFlatCombinerNative(syncWrite); ok {
-			handled, soloLeader, held, err := b.tryCOWFlatCombinerNative(
+			handled, soloLeader, held, cleanupTarget, err := b.tryCOWFlatCombinerNative(
 				nativeReq,
 				syncWrite,
 				unlockWriteMu,
 			)
 			if handled {
 				return err
+			}
+			if cleanupTarget != 0 {
+				// Release shared write admission before waiting on semanticCleanupLoop
+				// so exclusive Close()/writeMu.Lock() cannot block behind waiting
+				// fallback members.
+				unlockWriteMu()
+				if waitErr := b.db.joinSemanticCleanupTarget(cleanupTarget); waitErr != nil {
+					if b.db.closing.Load() {
+						return backenddb.ErrClosed
+					}
+					return waitErr
+				}
+				if b.db.closing.Load() {
+					return backenddb.ErrClosed
+				}
+				if waitErr := b.db.beginDirectWriteWithCOWRefreshWait(b.rawTxnPairAdmission() != nil); waitErr != nil {
+					return waitErr
+				}
+				unlockWriteMu = b.db.writeMu.RUnlock
 			}
 			soloCombinerLeader = soloLeader
 			writerMuHeld = held

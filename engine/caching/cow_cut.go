@@ -1315,10 +1315,17 @@ func (p *cowPreparedCut) cancel() {
 	}
 }
 func (p *cowPreparedCut) drainCancelled() error {
-	refund, err := p.drainCancelledWithCompletion()
+	refund, _, err := p.drainCancelledWithCompletionAndSeq()
 	p = nil
 	refund.Close()
 	return err
+}
+
+func (p *cowPreparedCut) drainCancelledWithSeq() (uint64, error) {
+	refund, seq, err := p.drainCancelledWithCompletionAndSeq()
+	p = nil
+	refund.Close()
+	return seq, err
 }
 
 // The original containing lease also prices p and private Next. Return it only
@@ -1327,7 +1334,13 @@ func (p *cowPreparedCut) drainCancelled() error {
 // retains its SAME original object and charge through its preborn registry
 // custody; this completed private wrapper is not a second failure owner.
 func (p *cowPreparedCut) drainCancelledWithCompletion() (*memtable.COWExternalLease, error) {
+	refund, _, err := p.drainCancelledWithCompletionAndSeq()
+	return refund, err
+}
+
+func (p *cowPreparedCut) drainCancelledWithCompletionAndSeq() (*memtable.COWExternalLease, uint64, error) {
 	var cleanupErr error
+	var cleanupSeq uint64
 	var embeddedLease memtable.COWExternalLease
 	hasEmbeddedLease := false
 	next, c := p.next, p.cache
@@ -1346,7 +1359,7 @@ func (p *cowPreparedCut) drainCancelledWithCompletion() (*memtable.COWExternalLe
 			drainCOWTables(frozen)
 		}
 		clear(next.inlineShards[:])
-		c.releasePrivateSemanticState(next)
+		cleanupSeq = c.releasePrivateSemanticStateWithSeq(next)
 		basis := next.basis
 		if next.lease == &next.leaseStorage {
 			embeddedLease = next.leaseStorage
@@ -1380,7 +1393,7 @@ func (p *cowPreparedCut) drainCancelledWithCompletion() (*memtable.COWExternalLe
 		refund = nil
 		embeddedLease.Close()
 	}
-	return refund, cleanupErr
+	return refund, cleanupSeq, cleanupErr
 }
 
 func (p *cowPreparedCut) publish() *cowReadCut {

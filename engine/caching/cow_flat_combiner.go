@@ -35,23 +35,24 @@ const (
 // Pooled via cowCombinerReqPool so contended waves incur no per-request channel
 // or struct allocations; uncontended c=1 calls bypass the pool entirely.
 type cowCombinerReq struct {
-	isNative           bool
-	b                  *Batch
-	syncWrite          bool
-	allDeletes         bool
-	durability         journalDurability
-	debugPtr           bool
-	valueLogEnabled    bool
-	eligibleIdxs       []int
-	preflight          *cowGenerationPreflight
-	hasCommandWAL      bool
-	nativeReq          *cowNativeCommandWALRequest
-	nativeHasBridge    bool
-	promoted           bool
-	fallbackStandalone bool
-	err                error
-	done               chan struct{}
-	next               *cowCombinerReq
+	isNative              bool
+	b                     *Batch
+	syncWrite             bool
+	allDeletes            bool
+	durability            journalDurability
+	debugPtr              bool
+	valueLogEnabled       bool
+	eligibleIdxs          []int
+	preflight             *cowGenerationPreflight
+	hasCommandWAL         bool
+	nativeReq             *cowNativeCommandWALRequest
+	nativeHasBridge       bool
+	promoted              bool
+	fallbackStandalone    bool
+	fallbackCleanupTarget uint64
+	err                   error
+	done                  chan struct{}
+	next                  *cowCombinerReq
 }
 
 var cowCombinerReqPool = sync.Pool{
@@ -87,6 +88,7 @@ func acquireCOWCombinerReq(
 	r.nativeHasBridge = false
 	r.promoted = false
 	r.fallbackStandalone = false
+	r.fallbackCleanupTarget = 0
 	r.err = nil
 	r.next = nil
 	return r
@@ -112,6 +114,7 @@ func acquireCOWCombinerNativeReq(
 	r.nativeHasBridge = nativeReq != nil && nativeReq.bridge != nil
 	r.promoted = false
 	r.fallbackStandalone = false
+	r.fallbackCleanupTarget = 0
 	r.err = nil
 	r.next = nil
 	return r
@@ -126,6 +129,7 @@ func releaseCOWCombinerReq(r *cowCombinerReq) {
 	r.nativeHasBridge = false
 	r.promoted = false
 	r.fallbackStandalone = false
+	r.fallbackCleanupTarget = 0
 	r.err = nil
 	r.next = nil
 	cowCombinerReqPool.Put(r)
@@ -1612,6 +1616,9 @@ func (b *Batch) eligibleForCOWFlatCombinerNative(syncWrite bool) (*cowNativeComm
 	if b.db.closing.Load() || b.db.cow.readClosed.Load() || b.db.cowCombiner.poisoned.Load() {
 		return nil, false
 	}
+	if b.db.ownedCloseGuard != nil && b.db.ownedCloseGuard.CheckClose() != nil {
+		return nil, false
+	}
 	owner := b.cowState.native
 	if owner == nil || owner.plan == nil || owner.commandWALReq == nil || owner.sealTarget != nil || owner.sealReceipt != nil {
 		return nil, false
@@ -1662,7 +1669,7 @@ func (b *Batch) tryCOWFlatCombinerNative(
 	nativeReq *cowNativeCommandWALRequest,
 	syncWrite bool,
 	unlockWriteMu func(),
-) (handled bool, soloLeader bool, writerMuHeld bool, err error) {
+) (handled bool, soloLeader bool, writerMuHeld bool, cleanupTarget uint64, err error) {
 	fc := &b.db.cowCombiner
 	fc.mu.Lock()
 	if !fc.active {
@@ -1688,25 +1695,26 @@ func (b *Batch) tryCOWFlatCombinerNative(
 		return b.runCOWFlatCombinerNativeLeader(nativeReq, syncWrite, unlockWriteMu)
 	}
 	fallback := req.fallbackStandalone
+	cleanupTarget = req.fallbackCleanupTarget
 	resErr := req.err
 	releaseCOWCombinerReq(req)
 	if fallback {
-		return false, false, false, nil
+		return false, false, false, cleanupTarget, nil
 	}
 	unlockWriteMu()
-	return true, false, false, resErr
+	return true, false, false, 0, resErr
 }
 
 func (b *Batch) runCOWFlatCombinerNativeLeader(
 	nativeReq *cowNativeCommandWALRequest,
 	syncWrite bool,
 	unlockWriteMu func(),
-) (handled bool, soloLeader bool, writerMuHeld bool, err error) {
+) (handled bool, soloLeader bool, writerMuHeld bool, cleanupTarget uint64, err error) {
 	fc := &b.db.cowCombiner
 	b.db.cow.writerMu.Lock()
 	// Uncontended c=1 fast path: zero pool gets, zero channel ops, zero heap allocs.
 	if fc.queued.Load() == 0 {
-		return false, true, true, nil
+		return false, true, true, 0, nil
 	}
 
 	var stackGroup [cowFlatCombinerMaxGroup]*cowCombinerReq
@@ -1722,7 +1730,7 @@ func (b *Batch) runCOWFlatCombinerNativeLeader(
 	group = fc.popCompatibleNativeLocked(leaderReq.nativeHasBridge, leaderReq.syncWrite, group)
 	fc.mu.Unlock()
 	if len(group) == 1 {
-		return false, true, true, nil
+		return false, true, true, 0, nil
 	}
 
 	leaderCompleted := false
@@ -1734,10 +1742,10 @@ func (b *Batch) runCOWFlatCombinerNativeLeader(
 	b.db.executeNativeCOWFlatCombinerGroup(group)
 	leaderCompleted = true
 	if leaderReq.fallbackStandalone {
-		return false, false, false, nil
+		return false, false, false, leaderReq.fallbackCleanupTarget, nil
 	}
 	unlockWriteMu()
-	return true, false, false, leaderReq.err
+	return true, false, false, 0, leaderReq.err
 }
 
 func (c *cowCache) prepareNativeWaveOnlyInto(state backenddb.NativeSemanticState, dst *cowPreparedCut) (*cowPreparedCut, error) {
@@ -2074,14 +2082,13 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 		}
 		if combinedCut != nil {
-			if cleanupErr := combinedCut.drainCancelled(); cleanupErr != nil {
+			cutSeq, cleanupErr := combinedCut.drainCancelledWithSeq()
+			if cleanupErr != nil {
 				db.reportError(cleanupErr)
 			}
 			combinedCut = nil
-			if hasFallback {
-				c.semanticMu.Lock()
-				failedCleanupSeq = c.semanticEnqueued
-				c.semanticMu.Unlock()
+			if hasFallback && cutSeq > failedCleanupSeq {
+				failedCleanupSeq = cutSeq
 			}
 		}
 		if scratch != nil {
@@ -2103,10 +2110,14 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		releaseNativeWaveScratch(scratch)
 		scratch = nil
 		if failedCleanupSeq != 0 {
-			// Wait for the failed parallel wave's refund strictly after
-			// unlocking writerMu and releasing leadership so standalone retries
-			// observe reclaimed COWBudget headroom immediately.
-			_ = db.joinSemanticCleanupTarget(failedCleanupSeq)
+			// Pass the exact failed-wave cleanup seq to each fallback member so
+			// every member releases its shared db.writeMu admission BEFORE
+			// waiting on semanticCleanupLoop (never blocking exclusive Close()).
+			for _, r := range group {
+				if r.fallbackStandalone {
+					r.fallbackCleanupTarget = failedCleanupSeq
+				}
+			}
 		}
 		wakeFollowers()
 	}()

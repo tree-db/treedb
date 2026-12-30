@@ -922,13 +922,29 @@ func TestNativeCOWFlatCombiner_ParallelCapacityFallbackWaitsForRefundBeforeStand
 		wg.Wait()
 		t.Fatal("timed out waiting for semanticCleanupLoop to enter failed wave cleanup")
 	}
-	// While the failed wave's refund is blocked in semanticCleanupLoop, no
-	// member may wake and retry standalone yet.
+	// While the failed wave's refund is blocked in semanticCleanupLoop:
+	// 1. No member may wake and retry standalone yet.
+	// 2. Every waiting fallback member must have released db.writeMu.RLock()
+	//    so an exclusive db.writeMu.Lock() (e.g. Close()) succeeds promptly.
 	time.Sleep(15 * time.Millisecond)
 	if got := standaloneCalls.Load(); got != 0 {
 		close(releaseCleanup)
 		wg.Wait()
 		t.Fatalf("expected 0 standalone retries while failed wave cleanup is blocked, got %d", got)
+	}
+	writeMuAcquired := make(chan struct{})
+	go func() {
+		cache.writeMu.Lock()
+		cache.writeMu.Unlock()
+		close(writeMuAcquired)
+	}()
+	select {
+	case <-writeMuAcquired:
+	case <-time.After(2 * time.Second):
+		close(releaseCleanup)
+		<-writeMuAcquired
+		wg.Wait()
+		t.Fatal("exclusive db.writeMu.Lock() blocked while fallback members waited on joinSemanticCleanupTarget")
 	}
 
 	close(releaseCleanup)
@@ -944,5 +960,79 @@ func TestNativeCOWFlatCombiner_ParallelCapacityFallbackWaitsForRefundBeforeStand
 	}
 	if got := standaloneCalls.Load(); got != m {
 		t.Fatalf("expected %d standalone retries, got %d", m, got)
+	}
+}
+
+func TestNativeCOWFlatCombiner_CleanupCallbackBypassesWaveAdmission(t *testing.T) {
+	cache, backend := nativeBridgeFixture(t, true)
+	defer func() { _ = cache.Close() }()
+	w10_5_SeedSemanticRoot(t, cache, backend)
+
+	tx, err := backend.BeginNativeConditionalTxn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	b := cache.NewBatch()
+	defer b.Close()
+	intent := w10_5_NativeIntent(t, backend, "w28-cleanup-bypass")
+	req := &cowNativeCommandWALRequest{intent: intent}
+	b.cowState.native = &cowNativeOwner{
+		plan:          &backenddb.NativePreparedPublication{Reprepare: &w28ParallelCombinablePlan{}},
+		commandWALReq: req,
+	}
+	defer func() { b.cowState.native = nil }()
+
+	if err := cache.ownedCloseGuard.EnterCleanup(); err != nil {
+		t.Fatalf("EnterCleanup: %v", err)
+	}
+	defer cache.ownedCloseGuard.LeaveCleanup()
+
+	if gotReq, ok := b.eligibleForCOWFlatCombinerNative(false); ok || gotReq != nil {
+		t.Fatalf("expected cleanup callback to bypass eligibleForCOWFlatCombinerNative, got ok=%v req=%v", ok, gotReq)
+	}
+	if err := cache.joinSemanticCleanupTarget(1); err != nil {
+		t.Fatalf("expected cleanup callback joinSemanticCleanupTarget to return nil without waiting, got %v", err)
+	}
+}
+
+func TestNativeCOWFlatCombiner_DrainCancelledWithSeqExact(t *testing.T) {
+	cache, _ := nativeBridgeFixture(t, false)
+	defer func() { _ = cache.Close() }()
+	c := cache.cow
+
+	// Case 1: cancelling a prepared cut with no semantic root returns seq 0
+	// even if c.semanticEnqueued is non-zero.
+	c.semanticMu.Lock()
+	c.semanticEnqueued++
+	c.semanticCompleted.Add(1)
+	c.semanticMu.Unlock()
+
+	empty := &cowPreparedCut{cache: c, next: &cowReadCut{}}
+	seq, err := empty.drainCancelledWithSeq()
+	if err != nil {
+		t.Fatalf("empty drainCancelledWithSeq: %v", err)
+	}
+	if seq != 0 {
+		t.Fatalf("expected seq=0 when no semantic record enqueued, got %d", seq)
+	}
+
+	// Case 2: cancelling a prepared cut owning a semantic state returns the
+	// exact sequence assigned to that record.
+	var released atomic.Bool
+	st := newTestSemanticState(func() error { released.Store(true); return nil })
+	withSem := &cowPreparedCut{cache: c, next: &cowReadCut{semanticRootSet: st}}
+	seq, err = withSem.drainCancelledWithSeq()
+	if err != nil {
+		t.Fatalf("semantic drainCancelledWithSeq: %v", err)
+	}
+	if seq == 0 {
+		t.Fatal("expected non-zero seq when semantic record enqueued")
+	}
+	if err := cache.joinSemanticCleanupTarget(seq); err != nil {
+		t.Fatalf("joinSemanticCleanupTarget(%d): %v", seq, err)
+	}
+	if !released.Load() {
+		t.Fatal("expected semantic state released by target seq")
 	}
 }

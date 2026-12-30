@@ -406,6 +406,9 @@ func (db *DB) joinSemanticCleanupTarget(target uint64) error {
 	if c == nil || target == 0 {
 		return nil
 	}
+	if db.ownedCloseGuard != nil && db.ownedCloseGuard.CheckClose() != nil {
+		return nil
+	}
 	c.semanticMu.Lock()
 	c.semanticWaiters++
 	c.semanticWaitersAtomic.Add(1)
@@ -513,6 +516,10 @@ func (db *DB) semanticCleanupTerminalState() (terminal, closeReady bool) {
 // A private successor has no activeCuts edge. Its opening retained cut remains
 // alive until cancellation has released/enqueued these private semantic edges.
 func (c *cowCache) releasePrivateSemanticState(cut *cowReadCut) {
+	_ = c.releasePrivateSemanticStateWithSeq(cut)
+}
+
+func (c *cowCache) releasePrivateSemanticStateWithSeq(cut *cowReadCut) uint64 {
 	var semantic, frozen *rootpublication.SemanticCleanup
 	if cut.semanticRootSet != nil {
 		semantic = cut.semanticRootSet.Release()
@@ -522,9 +529,14 @@ func (c *cowCache) releasePrivateSemanticState(cut *cowReadCut) {
 		frozen = cut.frozenSemanticRootSet.Release()
 		cut.frozenSemanticRootSet = nil
 	}
+	var seq uint64
 	c.semanticMu.Lock()
 	c.enqueueSemanticLocked(semantic)
 	c.enqueueSemanticLocked(frozen)
+	if semantic != nil || frozen != nil {
+		seq = c.semanticEnqueued
+	}
 	c.semanticMu.Unlock()
 	c.wakeSemanticCleanup()
+	return seq
 }

@@ -15,6 +15,7 @@ const (
 	ColumnStatsEnvelopeVersion    = uint16(1)
 	Int64StatsPayloadVersion      = uint16(1)
 	Int64StatsPayloadVersionV2    = uint16(2)
+	Int64StatsPayloadVersionV3    = uint16(3)
 )
 
 // ColumnStatsOperation is stored as the semantic operation string advertised by
@@ -101,6 +102,8 @@ type Int64BlockStats struct {
 	HasMinMax    bool
 	Min          int64
 	Max          int64
+	HasZeroCount bool
+	ZeroCount    uint32
 }
 
 type Int64ColumnStats struct {
@@ -118,6 +121,8 @@ type Int64ColumnStats struct {
 	HasMinMax    bool
 	Min          int64
 	Max          int64
+	HasZeroCount bool
+	ZeroCount    uint64
 	Blocks       []Int64BlockStats
 }
 
@@ -250,9 +255,10 @@ func buildInt64ColumnStats(desc ColumnPartDescriptor, columnDesc ColumnPartColum
 				ColumnStatsSelectionFullBlock,
 			},
 		},
-		Blocks:    make([]Int64BlockStats, 0, len(column.Blocks)),
-		SumValid:  true,
-		HasSum128: true,
+		Blocks:       make([]Int64BlockStats, 0, len(column.Blocks)),
+		SumValid:     true,
+		HasSum128:    true,
+		HasZeroCount: true,
 	}
 	partHasMinMax := false
 	partMin, partMax := int64(0), int64(0)
@@ -305,6 +311,12 @@ func buildInt64ColumnStats(desc ColumnPartDescriptor, columnDesc ColumnPartColum
 			stats.Sum128Lo = 0
 			stats.Sum128Hi = 0
 		}
+		if stats.HasZeroCount && blockStats.HasZeroCount {
+			stats.ZeroCount += uint64(blockStats.ZeroCount)
+		} else {
+			stats.HasZeroCount = false
+			stats.ZeroCount = 0
+		}
 	}
 	if stats.Count != desc.RowCount {
 		return Int64ColumnStats{}, false, fmt.Errorf("typedcolumn: stats column %s row count=%d want part rows=%d", columnDesc.Name, stats.Count, desc.RowCount)
@@ -353,6 +365,7 @@ func buildInt64BlockStats(reader *GranuleReader, columnType ColumnType, index in
 		HasMinMax:    g.HasMinMax,
 		Min:          g.Min,
 		Max:          g.Max,
+		HasZeroCount: uint64(block.Descriptor.RowCount) <= math.MaxUint32,
 	}
 	if stats.ValueCount < 0 {
 		return Int64BlockStats{}, fmt.Errorf("value count=%d from rows=%d nulls=%d defaults=%d", stats.ValueCount, stats.RowCount, g.NullCount, g.DefaultCount)
@@ -369,6 +382,9 @@ func buildInt64BlockStats(reader *GranuleReader, columnType ColumnType, index in
 			value, err := cursor.Next()
 			if err != nil {
 				return Int64BlockStats{}, err
+			}
+			if value == 0 && stats.HasZeroCount {
+				stats.ZeroCount++
 			}
 			stats.addValueToSum(value)
 		}
@@ -387,6 +403,9 @@ func buildInt64BlockStats(reader *GranuleReader, columnType ColumnType, index in
 		return Int64BlockStats{}, fmt.Errorf("decoded values=%d want rows=%d", len(values), g.Rows)
 	}
 	for _, value := range values {
+		if value == 0 && stats.HasZeroCount {
+			stats.ZeroCount++
+		}
 		stats.addValueToSum(value)
 	}
 	return stats, nil
@@ -798,15 +817,20 @@ func encodeInt64StatsPayload(stats Int64ColumnStats) ([]byte, error) {
 func encodeInt64StatsPayloadWithCapacity(stats Int64ColumnStats, capacity int) ([]byte, error) {
 	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
 	version := Int64StatsPayloadVersion
-	if stats.HasSum128 {
-		version = Int64StatsPayloadVersionV2
-	} else {
-		for _, block := range stats.Blocks {
-			if block.HasSum128 {
-				version = Int64StatsPayloadVersionV2
-				break
-			}
+	hasSum128 := stats.HasSum128
+	hasZeroCount := stats.HasZeroCount
+	for _, block := range stats.Blocks {
+		if block.HasSum128 {
+			hasSum128 = true
 		}
+		if block.HasZeroCount {
+			hasZeroCount = true
+		}
+	}
+	if hasZeroCount {
+		version = Int64StatsPayloadVersionV3
+	} else if hasSum128 {
+		version = Int64StatsPayloadVersionV2
 	}
 	enc.u16(version)
 	enc.u16(0)
@@ -835,7 +859,7 @@ func encodeInt64StatsPayloadWithCapacity(stats Int64ColumnStats, capacity int) (
 		enc.i64(block.Min)
 		enc.i64(block.Max)
 	}
-	if version == Int64StatsPayloadVersionV2 {
+	if version >= Int64StatsPayloadVersionV2 {
 		enc.boolean(stats.HasSum128)
 		enc.u64(stats.Sum128Lo)
 		enc.i64(stats.Sum128Hi)
@@ -843,6 +867,14 @@ func encodeInt64StatsPayloadWithCapacity(stats Int64ColumnStats, capacity int) (
 			enc.boolean(block.HasSum128)
 			enc.u64(block.Sum128Lo)
 			enc.i64(block.Sum128Hi)
+		}
+	}
+	if version >= Int64StatsPayloadVersionV3 {
+		enc.boolean(stats.HasZeroCount)
+		enc.u64(stats.ZeroCount)
+		for _, block := range stats.Blocks {
+			enc.boolean(block.HasZeroCount)
+			enc.u32(block.ZeroCount)
 		}
 	}
 	return enc.bytes(), nil
@@ -854,7 +886,7 @@ func decodeInt64StatsPayload(envelope ColumnStatsEnvelope, payload []byte) (Int6
 	if err != nil {
 		return Int64ColumnStats{}, err
 	}
-	if version != Int64StatsPayloadVersion && version != Int64StatsPayloadVersionV2 {
+	if version != Int64StatsPayloadVersion && version != Int64StatsPayloadVersionV2 && version != Int64StatsPayloadVersionV3 {
 		return Int64ColumnStats{}, fmt.Errorf("typedcolumn: unsupported int64 stats payload version=%d", version)
 	}
 	reserved, err := dec.u16()
@@ -936,7 +968,7 @@ func decodeInt64StatsPayload(envelope ColumnStatsEnvelope, payload []byte) (Int6
 		}
 		stats.Blocks = append(stats.Blocks, block)
 	}
-	if version == Int64StatsPayloadVersionV2 {
+	if version >= Int64StatsPayloadVersionV2 {
 		hasSum128, err := dec.boolean()
 		if err != nil {
 			return Int64ColumnStats{}, err
@@ -968,6 +1000,44 @@ func decodeInt64StatsPayload(envelope ColumnStatsEnvelope, payload []byte) (Int6
 			stats.Blocks[i].HasSum128 = bHas
 			stats.Blocks[i].Sum128Lo = bLo
 			stats.Blocks[i].Sum128Hi = bHi
+		}
+	}
+	if version >= Int64StatsPayloadVersionV3 {
+		hasZeroCount, err := dec.boolean()
+		if err != nil {
+			return Int64ColumnStats{}, err
+		}
+		zeroCount, err := dec.u64()
+		if err != nil {
+			return Int64ColumnStats{}, err
+		}
+		if !hasZeroCount && zeroCount != 0 {
+			return Int64ColumnStats{}, fmt.Errorf("typedcolumn: int64 stats zero_count=%d with has_zero_count=false: %s", zeroCount, ColumnStatsReasonRowCountMismatch)
+		}
+		nonNull := stats.Count - stats.NullCount
+		if hasZeroCount && (nonNull < 0 || zeroCount > uint64(nonNull) || zeroCount > uint64(stats.Count)) {
+			return Int64ColumnStats{}, fmt.Errorf("typedcolumn: int64 stats zero_count=%d exceeds non_null=%d rows=%d: %s", zeroCount, nonNull, stats.Count, ColumnStatsReasonRowCountMismatch)
+		}
+		stats.HasZeroCount = hasZeroCount
+		stats.ZeroCount = zeroCount
+		for i := range stats.Blocks {
+			bHas, err := dec.boolean()
+			if err != nil {
+				return Int64ColumnStats{}, err
+			}
+			bZero, err := dec.u32()
+			if err != nil {
+				return Int64ColumnStats{}, err
+			}
+			if !bHas && bZero != 0 {
+				return Int64ColumnStats{}, fmt.Errorf("typedcolumn: int64 stats block %d zero_count=%d with has_zero_count=false: %s", i, bZero, ColumnStatsReasonRowCountMismatch)
+			}
+			bNonNull := stats.Blocks[i].RowCount - stats.Blocks[i].NullCount
+			if bHas && (bNonNull < 0 || uint64(bZero) > uint64(bNonNull) || uint64(bZero) > uint64(stats.Blocks[i].RowCount)) {
+				return Int64ColumnStats{}, fmt.Errorf("typedcolumn: int64 stats block %d zero_count=%d exceeds non_null=%d rows=%d: %s", i, bZero, bNonNull, stats.Blocks[i].RowCount, ColumnStatsReasonRowCountMismatch)
+			}
+			stats.Blocks[i].HasZeroCount = bHas
+			stats.Blocks[i].ZeroCount = bZero
 		}
 	}
 	if err := dec.finish(); err != nil {
@@ -1193,6 +1263,82 @@ func ValidateInt64ColumnStats(stats Int64ColumnStats, desc ColumnPartDescriptor,
 			return fmt.Errorf("typedcolumn: column stats %s part sum128 mismatch: %s", envelope.ColumnName, ColumnStatsReasonSumOverflow)
 		}
 	}
+	if err := validateInt64StatsZeroCounts(stats); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateZeroCountAgainstExtrema(label string, zeroCount uint64, nonNull int, defaultCount int, hasMinMax bool, minVal, maxVal int64) error {
+	if !hasMinMax || nonNull <= 0 {
+		return nil
+	}
+	switch {
+	case minVal > 0 || maxVal < 0:
+		if zeroCount != 0 {
+			return fmt.Errorf("typedcolumn: %s zero_count=%d inconsistent with min=%d max=%d: %s", label, zeroCount, minVal, maxVal, ColumnStatsReasonMinMaxMismatch)
+		}
+	case minVal == 0 && maxVal == 0:
+		if zeroCount == 0 {
+			return fmt.Errorf("typedcolumn: %s zero_count=0 inconsistent with min=0 max=0 non_null=%d: %s", label, nonNull, ColumnStatsReasonMinMaxMismatch)
+		}
+		if defaultCount == 0 && zeroCount != uint64(nonNull) {
+			return fmt.Errorf("typedcolumn: %s zero_count=%d want %d for all-zero min/max: %s", label, zeroCount, nonNull, ColumnStatsReasonRowCountMismatch)
+		}
+	case (minVal == 0 && maxVal > 0) || (minVal < 0 && maxVal == 0):
+		if nonNull < 2 || zeroCount < 1 || zeroCount > uint64(nonNull-1) {
+			return fmt.Errorf("typedcolumn: %s zero_count=%d inconsistent with min=%d max=%d non_null=%d (want 1..%d): %s", label, zeroCount, minVal, maxVal, nonNull, nonNull-1, ColumnStatsReasonMinMaxMismatch)
+		}
+	case minVal < 0 && maxVal > 0:
+		if nonNull < 2 || zeroCount > uint64(nonNull-2) {
+			return fmt.Errorf("typedcolumn: %s zero_count=%d inconsistent with min=%d max=%d non_null=%d (want 0..%d): %s", label, zeroCount, minVal, maxVal, nonNull, nonNull-2, ColumnStatsReasonMinMaxMismatch)
+		}
+	}
+	return nil
+}
+
+func validateInt64StatsZeroCounts(stats Int64ColumnStats) error {
+	if !stats.HasZeroCount && stats.ZeroCount != 0 {
+		return fmt.Errorf("typedcolumn: column stats %s zero_count=%d with has_zero_count=false: %s", stats.Envelope.ColumnName, stats.ZeroCount, ColumnStatsReasonRowCountMismatch)
+	}
+	if stats.HasZeroCount {
+		nonNull := stats.Count - stats.NullCount
+		if nonNull < 0 || stats.ZeroCount > uint64(nonNull) || stats.ZeroCount > uint64(stats.Count) {
+			return fmt.Errorf("typedcolumn: column stats %s zero_count=%d exceeds non_null=%d rows=%d: %s", stats.Envelope.ColumnName, stats.ZeroCount, nonNull, stats.Count, ColumnStatsReasonRowCountMismatch)
+		}
+		if err := validateZeroCountAgainstExtrema("column stats "+stats.Envelope.ColumnName, stats.ZeroCount, nonNull, stats.DefaultCount, stats.HasMinMax, stats.Min, stats.Max); err != nil {
+			return err
+		}
+	}
+	var zeroTotal uint64
+	allBlocksHaveZeroCount := true
+	anyBlockHasZeroCount := false
+	for i, blockStats := range stats.Blocks {
+		if !blockStats.HasZeroCount {
+			allBlocksHaveZeroCount = false
+			if blockStats.ZeroCount != 0 {
+				return fmt.Errorf("typedcolumn: column stats %s block %d zero_count=%d with has_zero_count=false: %s", stats.Envelope.ColumnName, i, blockStats.ZeroCount, ColumnStatsReasonRowCountMismatch)
+			}
+			continue
+		}
+		anyBlockHasZeroCount = true
+		bNonNull := blockStats.RowCount - blockStats.NullCount
+		if bNonNull < 0 || uint64(blockStats.ZeroCount) > uint64(bNonNull) || uint64(blockStats.ZeroCount) > uint64(blockStats.RowCount) {
+			return fmt.Errorf("typedcolumn: column stats %s block %d zero_count=%d exceeds non_null=%d rows=%d: %s", stats.Envelope.ColumnName, i, blockStats.ZeroCount, bNonNull, blockStats.RowCount, ColumnStatsReasonRowCountMismatch)
+		}
+		if err := validateZeroCountAgainstExtrema(fmt.Sprintf("column stats %s block %d", stats.Envelope.ColumnName, i), uint64(blockStats.ZeroCount), bNonNull, blockStats.DefaultCount, blockStats.HasMinMax, blockStats.Min, blockStats.Max); err != nil {
+			return err
+		}
+		zeroTotal += uint64(blockStats.ZeroCount)
+	}
+	if stats.HasZeroCount || anyBlockHasZeroCount {
+		if stats.HasZeroCount != allBlocksHaveZeroCount {
+			return fmt.Errorf("typedcolumn: column stats %s part has_zero_count=%v inconsistent with blocks (all=%v any=%v): %s", stats.Envelope.ColumnName, stats.HasZeroCount, allBlocksHaveZeroCount, anyBlockHasZeroCount, ColumnStatsReasonRowCountMismatch)
+		}
+		if stats.HasZeroCount && stats.ZeroCount != zeroTotal {
+			return fmt.Errorf("typedcolumn: column stats %s zero_count=%d want block sum=%d: %s", stats.Envelope.ColumnName, stats.ZeroCount, zeroTotal, ColumnStatsReasonRowCountMismatch)
+		}
+	}
 	return nil
 }
 
@@ -1274,6 +1420,9 @@ func ValidateInt64ColumnStatsBlockTotals(stats Int64ColumnStats) error {
 		if stats.HasSum128 != partHasSum128 || (stats.HasSum128 && (stats.Sum128Lo != partSum128Lo || stats.Sum128Hi != partSum128Hi)) {
 			return fmt.Errorf("typedcolumn: column stats %s part sum128 mismatch: %s", stats.Envelope.ColumnName, ColumnStatsReasonSumOverflow)
 		}
+	}
+	if err := validateInt64StatsZeroCounts(stats); err != nil {
+		return err
 	}
 	return nil
 }

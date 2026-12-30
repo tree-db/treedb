@@ -4446,4 +4446,65 @@ func TestAcquireRadixPartTableWithSharedBudget_PooledResetBudgetAndCapacity(t *t
 			t.Fatalf("shared.peakMem=%d exceeded flat64Bytes=%d", peak, flat64Bytes)
 		}
 	})
+
+	// 3. Kind-rank short-circuit without payload decode: under SQL DESC order,
+	//    a wide spilled Object key sorts ahead of a wide incumbent String key
+	//    purely by type rank even when both payloads cannot fit in RAM together.
+	t.Run("spilled_object_beats_incumbent_string_by_kind_rank_without_decode", func(t *testing.T) {
+		descCP := &CompiledPlan{
+			orderBy: []compiledOrderBy{{desc: true}},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		incStr := radixTopKItem{
+			orderKeys: []Value{StringValue(strings.Repeat("s", 4096))},
+			row:       []Value{StringValue("incumbent_str")},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		incStr.memBytes = tupleOwnedBytes(incStr.orderKeys) + tupleOwnedBytes(incStr.row)
+		wideObj := radixTopKItem{
+			orderKeys: []Value{ObjectValue([]Value{
+				StringValue("k"), StringValue(strings.Repeat("o", 4096)),
+			})},
+			row:      []Value{StringValue("winner_obj")},
+			partSeq:  1,
+			entryIdx: 0,
+		}
+		wideObj.memBytes = tupleOwnedBytes(wideObj.orderKeys) + tupleOwnedBytes(wideObj.row)
+
+		spillPath := filepath.Join(t.TempDir(), "kind_rank_obj_vs_str.spill")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill: %v", err)
+		}
+		if err := encodeRadixTopKItem(f, wideObj); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode wideObj: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill: %v", err)
+		}
+		// Budget fits wideObj + pass1 slot metadata (~1 KiB), NOT both 4 KiB keys simultaneously!
+		c := &radixPhase2Collector{
+			cp:       descCP,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{incStr},
+			topKMem:  incStr.memBytes,
+			maxMem:   max(incStr.memBytes, wideObj.memBytes) + 1024,
+		}
+		c.topKMemAtomic.Store(incStr.memBytes)
+		if err := c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners kind-rank object vs string: %v", err)
+		}
+		if len(c.topKHeap) != 1 || c.topKHeap[0].row[0].AsString() != "winner_obj" {
+			t.Fatalf("wrong winner: got %+v", c.topKHeap)
+		}
+		if peak := c.peakMem.Load(); peak > c.maxMem {
+			t.Fatalf("peakMem=%d exceeded maxMem=%d", peak, c.maxMem)
+		}
+		if leaked := c.activeHTMem.Load(); leaked != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d memHolders=%d", leaked, c.memHolders.Load())
+		}
+	})
 }

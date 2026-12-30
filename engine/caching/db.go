@@ -12032,14 +12032,23 @@ type DB struct {
 	autoCheckpointMaxWALBytes              atomic.Int64
 	// Immutable thresholds captured by the actually started worker, not a later
 	// StartAutoCheckpoint notification reconfiguration.
-	autoCheckpointWorkerMaxWALBytes atomic.Int64
-	autoCheckpointWorkerInterval    atomic.Int64
-	commandWALCleanupPending        atomic.Bool
-	commandWALCleanupActive         atomic.Bool
-	commandWALCleanupRequests       atomic.Uint64
-	commandWALCleanupCoalesced      atomic.Uint64
-	commandWALCleanupCompletions    atomic.Uint64
-	commandWALCleanupRetries        atomic.Uint64
+	autoCheckpointWorkerMaxWALBytes       atomic.Int64
+	autoCheckpointWorkerInterval          atomic.Int64
+	commandWALCleanupPending              atomic.Bool
+	commandWALCleanupActive               atomic.Bool
+	commandWALCleanupRequests             atomic.Uint64
+	commandWALCleanupCoalesced            atomic.Uint64
+	commandWALCleanupCompletions          atomic.Uint64
+	commandWALCleanupRetries              atomic.Uint64
+	commandWALCleanupDeferredSince        atomic.Pointer[time.Time]
+	commandWALCleanupDeferTimeoutNanos    atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxDeferAge
+	commandWALCleanupBackoffUntil         atomic.Pointer[time.Time]
+	commandWALCleanupBackoffNanos         atomic.Int64
+	commandWALCleanupBackoffMinNanos      atomic.Int64 // optional test override; 0 uses commandWALCleanupRetryInterval
+	commandWALCleanupBackoffMaxNanos      atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxBackoff
+	commandWALCleanupNow                  atomic.Pointer[func() time.Time]
+	commandWALCleanupSkippedDuringBackoff atomic.Int64
+	commandWALCleanupPressureRetryUsed    atomic.Bool
 
 	checkpointCutoverLastNanos    atomic.Int64
 	checkpointCutoverMaxNanos     atomic.Int64
@@ -23219,11 +23228,25 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 	const commandWALCleanupRetryInterval = 250 * time.Millisecond
 	var cleanupRetryTimer *time.Timer
 	cleanupRetryCh := (<-chan time.Time)(nil)
-	armCleanupRetry := func() {
+	cleanupRetryDelay := func(deferred bool) time.Duration {
+		if deferred {
+			return commandWALCleanupRetryInterval
+		}
+		if until := db.commandWALCleanupBackoffUntil.Load(); until != nil {
+			if rem := until.Sub(db.commandWALCleanupNowTime()); rem > 0 {
+				return rem
+			}
+		}
+		return commandWALCleanupRetryInterval
+	}
+	armCleanupRetry := func(delay time.Duration) {
+		if delay <= 0 {
+			delay = commandWALCleanupRetryInterval
+		}
 		if cleanupRetryTimer == nil {
-			cleanupRetryTimer = time.NewTimer(commandWALCleanupRetryInterval)
+			cleanupRetryTimer = time.NewTimer(delay)
 		} else {
-			resetTimer(cleanupRetryTimer, commandWALCleanupRetryInterval)
+			resetTimer(cleanupRetryTimer, delay)
 		}
 		cleanupRetryCh = cleanupRetryTimer.C
 	}
@@ -23257,8 +23280,8 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 				armIdle(delay)
 			}
 			if hasCleanup {
-				if cleanupRetryCh == nil && intervalCh == nil && idleCh == nil {
-					armCleanupRetry()
+				if cleanupRetryCh == nil {
+					armCleanupRetry(cleanupRetryDelay(false))
 				}
 			} else {
 				disarmCleanupRetry()
@@ -23276,8 +23299,8 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 	}
 
 	ensureDeferredCleanupRetry := func(deferred bool) {
-		if deferred && cleanupRetryCh == nil {
-			armCleanupRetry()
+		if (deferred || db.commandWALCleanupPending.Load()) && cleanupRetryCh == nil {
+			armCleanupRetry(cleanupRetryDelay(deferred))
 			db.autoCheckpointTimersArmed.Store(true)
 		}
 	}
@@ -31947,24 +31970,108 @@ func (db *DB) requestCommandWALCleanup() {
 	}
 }
 
+const defaultCommandWALCleanupMaxDeferAge = 5 * time.Second
+
 // runPendingCommandWALCleanup consumes at most one debt bit. It is called only
 // by the existing automatic-checkpoint worker after checkpointContext has
 // released flushMu and cache writer admission. A concurrent new request stays
 // latched for a later worker event rather than being cleared by this pass.
 // Returns true when pending cleanup was deferred because foreground iterators
-// are active (without consuming the pending bit).
+// are active (without consuming the pending bit). Deferral is bounded by age
+// (default 5s) and retained WAL bytes (maxWALBytes/2) so sustained overlapping
+// foreground iterators cannot starve covered WAL reclamation indefinitely.
+const (
+	defaultCommandWALCleanupBackoffMin = 250 * time.Millisecond
+	defaultCommandWALCleanupBackoffMax = 30 * time.Second
+)
+
+func (db *DB) commandWALCleanupNowTime() time.Time {
+	if fn := db.commandWALCleanupNow.Load(); fn != nil && *fn != nil {
+		return (*fn)()
+	}
+	return time.Now()
+}
+
+func (db *DB) noteCommandWALCleanupBackoff() {
+	minBackoff := time.Duration(db.commandWALCleanupBackoffMinNanos.Load())
+	if minBackoff <= 0 {
+		minBackoff = defaultCommandWALCleanupBackoffMin
+	}
+	maxBackoff := time.Duration(db.commandWALCleanupBackoffMaxNanos.Load())
+	if maxBackoff <= 0 {
+		maxBackoff = defaultCommandWALCleanupBackoffMax
+	}
+	if maxBackoff < minBackoff {
+		maxBackoff = minBackoff
+	}
+	prev := time.Duration(db.commandWALCleanupBackoffNanos.Load())
+	next := prev * 2
+	if next < minBackoff {
+		next = minBackoff
+	}
+	if next > maxBackoff {
+		next = maxBackoff
+	}
+	until := db.commandWALCleanupNowTime().Add(next)
+	db.commandWALCleanupBackoffNanos.Store(int64(next))
+	db.commandWALCleanupBackoffUntil.Store(&until)
+}
+
+func (db *DB) resetCommandWALCleanupBackoff() {
+	db.commandWALCleanupBackoffNanos.Store(0)
+	db.commandWALCleanupBackoffUntil.Store(nil)
+	db.commandWALCleanupPressureRetryUsed.Store(false)
+}
+
 func (db *DB) runPendingCommandWALCleanup() bool {
 	if db == nil {
 		return false
 	}
+	if !db.commandWALCleanupPending.Load() {
+		db.commandWALCleanupDeferredSince.Store(nil)
+		db.resetCommandWALCleanupBackoff()
+		return false
+	}
+	inBackoff := false
+	if until := db.commandWALCleanupBackoffUntil.Load(); until != nil && db.commandWALCleanupNowTime().Before(*until) {
+		inBackoff = true
+		maxWAL := db.autoCheckpointWorkerMaxWALBytes.Load()
+		bytesExceeded := maxWAL > 0 && db.effectiveWALBytes() >= maxWAL/2
+		if !bytesExceeded || !db.commandWALCleanupPressureRetryUsed.CompareAndSwap(false, true) {
+			db.commandWALCleanupSkippedDuringBackoff.Add(1)
+			return false
+		}
+	}
+	if !inBackoff {
+		db.commandWALCleanupPressureRetryUsed.Store(false)
+	}
 	if db.activeForegroundIterators.Load() > 0 {
-		return db.commandWALCleanupPending.Load()
+		since := db.commandWALCleanupDeferredSince.Load()
+		if since == nil {
+			now := time.Now()
+			if db.commandWALCleanupDeferredSince.CompareAndSwap(nil, &now) {
+				since = &now
+			} else {
+				since = db.commandWALCleanupDeferredSince.Load()
+			}
+		}
+		maxDefer := time.Duration(db.commandWALCleanupDeferTimeoutNanos.Load())
+		if maxDefer <= 0 {
+			maxDefer = defaultCommandWALCleanupMaxDeferAge
+		}
+		ageExceeded := since != nil && time.Since(*since) >= maxDefer
+		maxWAL := db.autoCheckpointWorkerMaxWALBytes.Load()
+		bytesExceeded := maxWAL > 0 && db.effectiveWALBytes() >= maxWAL/2
+		if !ageExceeded && !bytesExceeded {
+			return true
+		}
 	}
 	if !db.commandWALCleanupPending.CompareAndSwap(true, false) {
 		return false
 	}
 	maintainer, ok := db.backend.(backendDeferredCoveredPrefixMaintainer)
 	if !ok {
+		db.noteCommandWALCleanupBackoff()
 		db.commandWALCleanupPending.Store(true)
 		db.commandWALCleanupRetries.Add(1)
 		return false
@@ -31976,6 +32083,7 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 	db.checkpointStageCommandWALPostReleaseCleanup.record(time.Since(start))
 	db.commandWALCleanupActive.Store(false)
 	if err != nil || !complete {
+		db.noteCommandWALCleanupBackoff()
 		db.commandWALCleanupPending.Store(true)
 		db.commandWALCleanupRetries.Add(1)
 		if err != nil {
@@ -31983,6 +32091,8 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 		}
 		return false
 	}
+	db.commandWALCleanupDeferredSince.Store(nil)
+	db.resetCommandWALCleanupBackoff()
 	db.commandWALCleanupCompletions.Add(1)
 	return false
 }

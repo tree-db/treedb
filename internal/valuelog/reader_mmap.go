@@ -827,7 +827,7 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 		return nil, nil, false
 	}
 
-	header := data[start : start+HeaderSize]
+	header := data[start : start+HeaderSize : start+HeaderSize]
 	crcVal := binary.LittleEndian.Uint32(header[0:4])
 	version := header[4]
 	if version != Version {
@@ -847,17 +847,17 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 	if !fullRangeReadable {
 		if refreshed, ok := f.ensureMmapRangeReadable(data, start, end); ok {
 			data = refreshed
-			header = data[start : start+HeaderSize]
+			header = data[start : start+HeaderSize : start+HeaderSize]
 		} else {
 			f.mmapReadMissOutOfRange.Add(1)
 			return nil, nil, false
 		}
 	}
 
-	payload := data[start+HeaderSize : end]
+	payload := data[start+HeaderSize : end : end]
 	if verifyCRC {
 		f.noteRecordCRCCheckAt(uint64(start))
-		sum := crc.Checksum(data[start+4 : end])
+		sum := crc.Checksum(data[start+4 : end : end])
 		if sum != crcVal {
 			return nil, ErrCorrupt, true
 		}
@@ -1148,7 +1148,7 @@ func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		return nil, false, nil, false
 	}
 
-	header := data[start : start+HeaderSize]
+	header := data[start : start+HeaderSize : start+HeaderSize]
 	crcVal := binary.LittleEndian.Uint32(header[0:4])
 	version := header[4]
 	if version != Version {
@@ -1168,17 +1168,17 @@ func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 	if !fullRangeReadable {
 		if refreshed, ok := f.ensureMmapRangeReadable(data, start, end); ok {
 			data = refreshed
-			header = data[start : start+HeaderSize]
+			header = data[start : start+HeaderSize : start+HeaderSize]
 		} else {
 			f.mmapReadMissOutOfRange.Add(1)
 			return nil, false, nil, false
 		}
 	}
 
-	payload := data[start+HeaderSize : end]
+	payload := data[start+HeaderSize : end : end]
 	if verifyCRC {
 		f.noteRecordCRCCheckAt(uint64(start))
-		sum := crc.Checksum(data[start+4 : end])
+		sum := crc.Checksum(data[start+4 : end : end])
 		if sum != crcVal {
 			return nil, false, ErrCorrupt, true
 		}
@@ -1422,7 +1422,7 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		return nil, nil, false
 	}
 
-	header := data[start : start+HeaderSize]
+	header := data[start : start+HeaderSize : start+HeaderSize]
 	crcVal := binary.LittleEndian.Uint32(header[0:4])
 	version := header[4]
 	if version != Version {
@@ -1442,17 +1442,17 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 	if !fullRangeReadable {
 		if refreshed, ok := f.ensureMmapRangeReadable(data, start, end); ok {
 			data = refreshed
-			header = data[start : start+HeaderSize]
+			header = data[start : start+HeaderSize : start+HeaderSize]
 		} else {
 			f.mmapReadMissOutOfRange.Add(1)
 			return nil, nil, false
 		}
 	}
 
-	payload := data[start+HeaderSize : end]
+	payload := data[start+HeaderSize : end : end]
 	if verifyCRC {
 		f.noteRecordCRCCheckAt(uint64(start))
-		sum := crc.Checksum(data[start+4 : end])
+		sum := crc.Checksum(data[start+4 : end : end])
 		if sum != crcVal {
 			return nil, ErrCorrupt, true
 		}

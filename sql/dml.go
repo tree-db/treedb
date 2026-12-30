@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
@@ -321,7 +322,7 @@ func execUpdateCore(
 			allOps = pf.perRowOps
 		} else {
 			joinCtx := ctx
-			if !dmlStatementNeedsDoc(meta, stmt.Alias, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
+			if !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
 				joinCtx = withMultiDMLOmitDoc(ctx)
 			}
 			joinRes, err = evalMultiDMLJoin(joinCtx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
@@ -504,7 +505,7 @@ func execDeleteCore(
 	if stmt.Using != nil {
 		budget := newMemBudget(qOpts)
 		joinCtx := ctx
-		if !dmlStatementNeedsDoc(col.MetaView(), stmt.Alias, nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
+		if !dmlStatementNeedsDocWithFrom(col.MetaView(), stmt.Alias, stmt.Using, stmt.UsingJoins, nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
 			joinCtx = withMultiDMLOmitDoc(ctx)
 		}
 		joinRes, err := evalMultiDMLJoin(joinCtx, mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, nil)
@@ -1781,7 +1782,548 @@ func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	return patchJSONDocumentWithDomainChecks(context.Background(), current, ops, nil)
 }
 
+type flatJSONField struct {
+	ks, ke int
+	vs, ve int
+	kind   byte // 's' string, 'n' number, 't' true, 'f' false, 'z' null
+}
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func isJSONSafePlainASCII(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func scanFlatJSONString(b []byte, i int) (start, end, next int, ok bool) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, 0, 0, false
+	}
+	start = i + 1
+	hasNonASCII := false
+	for j := start; j < len(b); j++ {
+		c := b[j]
+		if c == '"' {
+			if hasNonASCII && !utf8.Valid(b[start:j]) {
+				return 0, 0, 0, false
+			}
+			return start, j, j + 1, true
+		}
+		if c < 0x20 || c == '\\' {
+			return 0, 0, 0, false
+		}
+		if c >= 0x80 {
+			hasNonASCII = true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+func scanFlatJSONNumber(b []byte, i int) (int, bool) {
+	n := len(b)
+	if i < n && b[i] == '-' {
+		i++
+	}
+	if i >= n {
+		return 0, false
+	}
+	if b[i] == '0' {
+		i++
+	} else if b[i] >= '1' && b[i] <= '9' {
+		i++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, false
+	}
+	if i < n && b[i] == '.' {
+		i++
+		if i >= n || b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= n || b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+func scanFlatJSONValue(b []byte, i int) (kind byte, start, end, next int, ok bool) {
+	if i >= len(b) {
+		return 0, 0, 0, 0, false
+	}
+	switch b[i] {
+	case '"':
+		s, e, nx, valid := scanFlatJSONString(b, i)
+		return 's', s, e, nx, valid
+	case 't':
+		if i+4 <= len(b) && string(b[i:i+4]) == "true" {
+			return 't', i, i + 4, i + 4, true
+		}
+	case 'f':
+		if i+5 <= len(b) && string(b[i:i+5]) == "false" {
+			return 'f', i, i + 5, i + 5, true
+		}
+	case 'n':
+		if i+4 <= len(b) && string(b[i:i+4]) == "null" {
+			return 'z', i, i + 4, i + 4, true
+		}
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		e, valid := scanFlatJSONNumber(b, i)
+		return 'n', i, e, e, valid
+	}
+	return 0, 0, 0, 0, false
+}
+
+// scanFlatJSONFields validates and indexes a flat JSON object (scalar values
+// only, unescaped strings, valid UTF-8, no duplicate keys, no trailing bytes)
+// into dst without allocating. Returns ok=false on any unsupported construct or
+// syntax error so callers fall back to json.NewDecoder with UseNumber().
+func scanFlatJSONFields(current []byte, dst []flatJSONField) ([]flatJSONField, bool) {
+	i := skipJSONWS(current, 0)
+	if i >= len(current) || current[i] != '{' {
+		return nil, false
+	}
+	i = skipJSONWS(current, i+1)
+	if i >= len(current) {
+		return nil, false
+	}
+	n := 0
+	if current[i] == '}' {
+		if skipJSONWS(current, i+1) != len(current) {
+			return nil, false
+		}
+		return dst[:0], true
+	}
+	for {
+		if n >= len(dst) {
+			return nil, false
+		}
+		ks, ke, next, ok := scanFlatJSONString(current, i)
+		if !ok {
+			return nil, false
+		}
+		keyBytes := current[ks:ke]
+		for j := 0; j < n; j++ {
+			prev := dst[j]
+			if bytes.Equal(current[prev.ks:prev.ke], keyBytes) {
+				return nil, false
+			}
+		}
+		i = skipJSONWS(current, next)
+		if i >= len(current) || current[i] != ':' {
+			return nil, false
+		}
+		i = skipJSONWS(current, i+1)
+		kind, vs, ve, vnext, ok := scanFlatJSONValue(current, i)
+		if !ok {
+			return nil, false
+		}
+		dst[n] = flatJSONField{ks: ks, ke: ke, vs: vs, ve: ve, kind: kind}
+		n++
+		i = skipJSONWS(current, vnext)
+		if i >= len(current) {
+			return nil, false
+		}
+		if current[i] == '}' {
+			if skipJSONWS(current, i+1) != len(current) {
+				return nil, false
+			}
+			return dst[:n], true
+		}
+		if current[i] != ',' {
+			return nil, false
+		}
+		i = skipJSONWS(current, i+1)
+	}
+}
+
+func canSpliceFlatJSONOps(ops []compiledUpdateOp) bool {
+	if len(ops) > 32 {
+		return false
+	}
+	for i := range ops {
+		op := &ops[i]
+		if op.IsVec || strings.IndexByte(op.Path, '.') >= 0 || !isJSONSafePlainASCII([]byte(op.Path)) {
+			return false
+		}
+		for j := i + 1; j < len(ops); j++ {
+			if ops[j].Path == op.Path {
+				return false
+			}
+		}
+		switch op.Kind {
+		case updateOpSet:
+			if op.RowCol != nil {
+				switch op.RowCol.Type {
+				case collections.RowColJSON, collections.RowColBytes, collections.RowColFloat32Vector, collections.RowColFloat64:
+					return false
+				}
+			}
+			switch op.Val.Kind {
+			case query.KindMissing, query.KindNull, query.KindBool, query.KindInt64, query.KindUint64:
+			case query.KindString:
+				if !isJSONSafePlainASCII(op.Val.Bytes) {
+					return false
+				}
+			default:
+				return false
+			}
+		case updateOpInc:
+			if op.IsFloat {
+				return false
+			}
+			if op.RowCol != nil && op.RowCol.Type == collections.RowColFloat64 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func needsJSONMarshalEscape(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c == '<' || c == '>' || c == '&' {
+			return true
+		}
+		if c == 0xe2 && i+2 < len(b) && b[i+1] == 0x80 && (b[i+2] == 0xa8 || b[i+2] == 0xa9) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkDocSignedIncInt64OK(op compiledUpdateOp, v int64) bool {
+	if op.RowCol == nil {
+		return true
+	}
+	switch op.RowCol.Type {
+	case collections.RowColInt64:
+		return checkDocIntWidthBounds(*op.RowCol, v) == nil
+	case collections.RowColUint64:
+		return v >= 0
+	}
+	return true
+}
+
+func checkDocSignedIncUint64OK(op compiledUpdateOp, v uint64) bool {
+	if op.RowCol == nil {
+		return true
+	}
+	if op.RowCol.Type == collections.RowColInt64 {
+		return v <= math.MaxInt64 && checkDocIntWidthBounds(*op.RowCol, int64(v)) == nil
+	}
+	return true
+}
+
+func encodeFlatJSONQueryIncResult(dst []byte, v query.Value, op compiledUpdateOp) ([]byte, bool) {
+	switch v.Kind {
+	case query.KindInt64:
+		if !checkDocSignedIncInt64OK(op, v.I64) {
+			return dst, false
+		}
+		return strconv.AppendInt(dst, v.I64, 10), true
+	case query.KindUint64:
+		if !checkDocSignedIncUint64OK(op, v.U64) {
+			return dst, false
+		}
+		return strconv.AppendUint(dst, v.U64, 10), true
+	default:
+		return dst, false
+	}
+}
+
+func encodeFlatJSONUint64Inc(dst []byte, u uint64, op compiledUpdateOp) ([]byte, bool) {
+	if op.IsUint {
+		v, err := applyExactSignedMagInc(false, u, op)
+		if err != nil {
+			return dst, false
+		}
+		return encodeFlatJSONQueryIncResult(dst, v, op)
+	}
+	if op.DeltaI64 >= 0 {
+		d := uint64(op.DeltaI64)
+		if u <= math.MaxUint64-d {
+			next := u + d
+			if !checkDocSignedIncUint64OK(op, next) {
+				return dst, false
+			}
+			return strconv.AppendUint(dst, next, 10), true
+		}
+		return dst, false
+	}
+	mag := uint64(-(op.DeltaI64 + 1)) + 1
+	if u >= mag {
+		next := u - mag
+		if !checkDocSignedIncUint64OK(op, next) {
+			return dst, false
+		}
+		return strconv.AppendUint(dst, next, 10), true
+	}
+	next := int64(u) + op.DeltaI64
+	if !checkDocSignedIncInt64OK(op, next) {
+		return dst, false
+	}
+	return strconv.AppendInt(dst, next, 10), true
+}
+
+func encodeFlatJSONInc(dst []byte, valBytes []byte, op compiledUpdateOp) ([]byte, bool) {
+	if i, iErr := strconv.ParseInt(string(valBytes), 10, 64); iErr == nil {
+		if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsUint && i >= 0 {
+			return encodeFlatJSONUint64Inc(dst, uint64(i), op)
+		}
+		if !op.IsUint {
+			d := op.DeltaI64
+			if (d > 0 && i > math.MaxInt64-d) || (d < 0 && i < math.MinInt64-d) {
+				return dst, false
+			}
+			next := i + d
+			if !checkDocSignedIncInt64OK(op, next) {
+				return dst, false
+			}
+			return strconv.AppendInt(dst, next, 10), true
+		}
+		curNeg := i < 0
+		var curMag uint64
+		if curNeg {
+			curMag = uint64(-(i + 1)) + 1
+		} else {
+			curMag = uint64(i)
+		}
+		v, err := applyExactSignedMagInc(curNeg, curMag, op)
+		if err != nil {
+			return dst, false
+		}
+		return encodeFlatJSONQueryIncResult(dst, v, op)
+	}
+	if u, uErr := strconv.ParseUint(string(valBytes), 10, 64); uErr == nil {
+		return encodeFlatJSONUint64Inc(dst, u, op)
+	}
+	return dst, false
+}
+
+// trySpliceFlatJSONFields emits canonical compact JSON matching json.Marshal
+// byte-for-byte on already-sorted, escape-free flat objects when every op
+// targets an existing field without errors. It validates all fields, key
+// ordering, escapes, and replacement encodings (computing the exact output
+// length on the stack with typed int64/uint64 arithmetic) before allocating
+// the output buffer once, so late fallbacks allocate zero bytes and
+// shrinking/growing string replacements never over-allocate or reallocate.
+func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool) {
+	if !canSpliceFlatJSONOps(ops) || len(fields) > 32 {
+		return nil, false, false
+	}
+	var (
+		matchedMask uint32
+		prevKey     []byte
+		fieldOp     [32]int8
+		numBuf      [32][20]byte
+		numLen      [32]uint8
+	)
+	outLen := 2 // '{' + '}'
+	for fi, f := range fields {
+		keyBytes := current[f.ks:f.ke]
+		if fi > 0 {
+			if bytes.Compare(prevKey, keyBytes) >= 0 {
+				return nil, false, false
+			}
+			outLen++ // ','
+		}
+		if needsJSONMarshalEscape(keyBytes) {
+			return nil, false, false
+		}
+		prevKey = keyBytes
+		outLen += len(keyBytes) + 3 // '"' + key + '":'
+		opIdx := -1
+		for oi := range ops {
+			if len(ops[oi].Path) == len(keyBytes) && string(keyBytes) == ops[oi].Path {
+				opIdx = oi
+				break
+			}
+		}
+		fieldOp[fi] = int8(opIdx)
+		if opIdx < 0 {
+			if f.kind == 's' {
+				if needsJSONMarshalEscape(current[f.vs:f.ve]) {
+					return nil, false, false
+				}
+				outLen += (f.ve - f.vs) + 2
+			} else {
+				outLen += f.ve - f.vs
+			}
+			continue
+		}
+		matchedMask |= 1 << uint(opIdx)
+		op := ops[opIdx]
+		if op.Kind == updateOpSet {
+			if op.Val.IsNullOrMissing() {
+				if op.RowCol != nil && !op.RowCol.Nullable {
+					return nil, false, false
+				}
+				outLen += 4 // "null"
+				continue
+			}
+			switch op.Val.Kind {
+			case query.KindBool:
+				if op.Val.Bool {
+					outLen += 4 // "true"
+				} else {
+					outLen += 5 // "false"
+				}
+			case query.KindInt64:
+				enc := strconv.AppendInt(numBuf[fi][:0], op.Val.I64, 10)
+				numLen[fi] = uint8(len(enc))
+				outLen += len(enc)
+			case query.KindUint64:
+				enc := strconv.AppendUint(numBuf[fi][:0], op.Val.U64, 10)
+				numLen[fi] = uint8(len(enc))
+				outLen += len(enc)
+			case query.KindString:
+				outLen += len(op.Val.Bytes) + 2
+			default:
+				return nil, false, false
+			}
+			continue
+		}
+		// updateOpInc
+		if f.kind == 'z' {
+			outLen += 4 // "null"
+			continue
+		}
+		if f.kind != 'n' {
+			return nil, false, false
+		}
+		enc, ok := encodeFlatJSONInc(numBuf[fi][:0], current[f.vs:f.ve], op)
+		if !ok {
+			return nil, false, false
+		}
+		numLen[fi] = uint8(len(enc))
+		outLen += len(enc)
+	}
+	for oi := range ops {
+		if matchedMask&(1<<uint(oi)) == 0 && ops[oi].Kind == updateOpSet {
+			// Fall back to map + json.Marshal so inserted keys stay canonically sorted.
+			return nil, false, false
+		}
+	}
+	out := make([]byte, 0, outLen)
+	out = append(out, '{')
+	for fi, f := range fields {
+		if fi > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, '"')
+		out = append(out, current[f.ks:f.ke]...)
+		out = append(out, '"', ':')
+		opIdx := int(fieldOp[fi])
+		if opIdx < 0 {
+			if f.kind == 's' {
+				out = append(out, current[f.vs-1:f.ve+1]...)
+			} else {
+				out = append(out, current[f.vs:f.ve]...)
+			}
+			continue
+		}
+		if n := numLen[fi]; n > 0 {
+			out = append(out, numBuf[fi][:n]...)
+			continue
+		}
+		op := ops[opIdx]
+		if op.Kind == updateOpInc || op.Val.IsNullOrMissing() {
+			out = append(out, "null"...)
+			continue
+		}
+		switch op.Val.Kind {
+		case query.KindBool:
+			if op.Val.Bool {
+				out = append(out, "true"...)
+			} else {
+				out = append(out, "false"...)
+			}
+		case query.KindString:
+			out = append(out, '"')
+			out = append(out, op.Val.Bytes...)
+			out = append(out, '"')
+		}
+	}
+	out = append(out, '}')
+	return out, !bytes.Equal(current, out), true
+}
+
+func buildFlatJSONMap(current []byte, fields []flatJSONField) map[string]any {
+	m := make(map[string]any, len(fields))
+	for _, f := range fields {
+		var val any
+		switch f.kind {
+		case 's':
+			val = string(current[f.vs:f.ve])
+		case 'n':
+			val = json.Number(string(current[f.vs:f.ve]))
+		case 't':
+			val = true
+		case 'f':
+			val = false
+		case 'z':
+			val = nil
+		}
+		m[string(current[f.ks:f.ke])] = val
+	}
+	return m
+}
+
 func patchJSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, error) {
+	var fieldBuf [32]flatJSONField
+	if fields, ok := scanFlatJSONFields(current, fieldBuf[:]); ok {
+		if len(domChecks) == 0 {
+			if out, changed, handled := trySpliceFlatJSONFields(current, fields, ops); handled {
+				return out, changed, nil
+			}
+		}
+		m := buildFlatJSONMap(current, fields)
+		if err := applyOpsToMap(m, ops); err != nil {
+			return nil, false, err
+		}
+		if len(domChecks) > 0 {
+			if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
+				return nil, false, err
+			}
+		}
+		out, err := json.Marshal(m)
+		if err != nil {
+			return nil, false, err
+		}
+		return out, !bytes.Equal(current, out), nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(current))
 	dec.UseNumber()
 	var m map[string]any
@@ -2877,31 +3419,96 @@ func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat, id []b
 	}
 }
 
+// sanitizeForBSON converts uint64 values to BSON-safe representations (int64,
+// bson.Decimal128, or float64) using copy-on-write so inputs with no uint64
+// anywhere allocate zero bytes.
+//
+// Ownership invariant: all 3 callers (buildBSONSetFields,
+// patchBSONDocumentWithDomainChecks, encodeMapForFormat) pass the returned
+// value straight to convertJSONNumbersForBSON, which mutates owned maps and
+// slices in place.
 func sanitizeForBSON(v any) any {
 	switch x := v.(type) {
 	case uint64:
-		if x <= math.MaxInt64 {
-			return int64(x)
-		}
-		if d, err := bson.ParseDecimal128(strconv.FormatUint(x, 10)); err == nil {
-			return d
-		}
-		return float64(x)
+		return sanitizeUint64ForBSON(x)
 	case []any:
-		out := make([]any, len(x))
-		for i, elem := range x {
-			out[i] = sanitizeForBSON(elem)
+		if out, changed := sanitizeForBSONSlice(x); changed {
+			return out
 		}
-		return out
+		return v
 	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = sanitizeForBSON(val)
+		if out, changed := sanitizeForBSONMap(x); changed {
+			return out
 		}
-		return out
+		return v
 	default:
 		return v
 	}
+}
+
+func sanitizeUint64ForBSON(x uint64) any {
+	if x <= math.MaxInt64 {
+		return int64(x)
+	}
+	if d, err := bson.ParseDecimal128(strconv.FormatUint(x, 10)); err == nil {
+		return d
+	}
+	return float64(x)
+}
+
+func sanitizeForBSONElem(v any) (any, bool) {
+	switch x := v.(type) {
+	case uint64:
+		return sanitizeUint64ForBSON(x), true
+	case []any:
+		if out, changed := sanitizeForBSONSlice(x); changed {
+			return out, true
+		}
+		return nil, false
+	case map[string]any:
+		if out, changed := sanitizeForBSONMap(x); changed {
+			return out, true
+		}
+		return nil, false
+	default:
+		return nil, false
+	}
+}
+
+func sanitizeForBSONSlice(x []any) ([]any, bool) {
+	var out []any
+	for i, elem := range x {
+		if se, changed := sanitizeForBSONElem(elem); changed {
+			if out == nil {
+				out = make([]any, len(x))
+				copy(out, x)
+			}
+			out[i] = se
+		}
+	}
+	if out != nil {
+		return out, true
+	}
+	return x, false
+}
+
+func sanitizeForBSONMap(x map[string]any) (map[string]any, bool) {
+	var out map[string]any
+	for k, val := range x {
+		if sv, changed := sanitizeForBSONElem(val); changed {
+			if out == nil {
+				out = make(map[string]any, len(x))
+				for k2, v2 := range x {
+					out[k2] = v2
+				}
+			}
+			out[k] = sv
+		}
+	}
+	if out != nil {
+		return out, true
+	}
+	return x, false
 }
 
 func sanitizeForJSON(v any) (any, bool) {
@@ -5760,6 +6367,61 @@ func dmlTargetAlias(table, alias string) string {
 	return dmlImplicitAlias(table)
 }
 
+type multiDMLScanOmitDocKey struct{}
+
+// withMultiDMLScanOmitDoc marks ctx strictly for an individual target scan
+// call inside loadTargetTableOmitDoc. Never attach this key to ec.ctx or
+// multi-table join contexts, because FROM/USING source loaders forward ec.ctx
+// to loadCollectionToMemTableInTx.
+func withMultiDMLScanOmitDoc(ctx context.Context) context.Context {
+	return context.WithValue(ctx, multiDMLScanOmitDocKey{}, true)
+}
+
+func multiDMLScanOmitDocFromCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(multiDMLScanOmitDocKey{}).(bool)
+	return v
+}
+
+type multiDMLTargetOmitDocOnlyKey struct{}
+
+// withMultiDMLTargetOmitDocOnly marks a multi-table DML context (such as
+// RETURNING) so target loaders omit _doc without enabling slab/buffer pooling
+// and without omitting _doc from FROM/USING source table loads.
+func withMultiDMLTargetOmitDocOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, multiDMLTargetOmitDocOnlyKey{}, true)
+}
+
+func multiDMLTargetOmitDocOnlyFromCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(multiDMLTargetOmitDocOnlyKey{}).(bool)
+	return v
+}
+
+// multiDMLShouldOmitTargetDoc reports whether target loaders may omit the
+// synthetic hidden _doc JSON column (either with pooling via
+// withMultiDMLOmitDoc, or scan-only without pooling via
+// withMultiDMLTargetOmitDocOnly for RETURNING paths).
+func multiDMLShouldOmitTargetDoc(ctx context.Context) bool {
+	return multiDMLOmitDocFromCtx(ctx) || multiDMLTargetOmitDocOnlyFromCtx(ctx)
+}
+
+func buildDMLFromQuals(from *TableRef) map[string]struct{} {
+	if from == nil {
+		return nil
+	}
+	if from.Alias != "" {
+		return map[string]struct{}{from.Alias: {}}
+	}
+	if from.Name != "" {
+		q := make(map[string]struct{}, 2)
+		q[from.Name] = struct{}{}
+		if bare := bareTableQualifier(from.Name); bare != "" {
+			q[bare] = struct{}{}
+		}
+		return q
+	}
+	return nil
+}
+
 // dmlStatementNeedsDoc reports whether a DML statement may require the
 // materialized synthetic _doc JSON column on loaded target rows.
 // It is strictly conservative: it returns false ONLY when every expression in
@@ -5773,12 +6435,35 @@ func dmlStatementNeedsDoc(
 	returning []SelectItem,
 	hasTriggers bool,
 ) bool {
+	return dmlStatementNeedsDocWithFrom(meta, targetAlias, nil, nil, assignments, where, returning, hasTriggers)
+}
+
+func dmlStatementNeedsDocWithFrom(
+	meta collections.CollectionMeta,
+	targetAlias string,
+	from *TableRef,
+	fromJoins []*JoinClause,
+	assignments []Assignment,
+	where Expr,
+	returning []SelectItem,
+	hasTriggers bool,
+) bool {
 	if hasTriggers {
 		return true
 	}
 	schema := meta.Options.RowSchema
+	isDocConstraints := false
 	if schema == nil {
-		return true
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			if len(fromJoins) > 0 {
+				return true
+			}
+			schema = docConstraintsAsTempRowSchema(meta)
+			isDocConstraints = true
+		}
+		if schema == nil {
+			return true
+		}
 	}
 	if len(schema.CheckConstraints) > 0 || rowSchemaHasGeneratedCols(schema) {
 		return true
@@ -5789,8 +6474,12 @@ func dmlStatementNeedsDoc(
 		}
 	}
 	targetQuals := buildDMLTargetQuals(meta.Name, targetAlias)
+	var fromQuals map[string]struct{}
+	if isDocConstraints {
+		fromQuals = buildDMLFromQuals(from)
+	}
 	checkExpr := func(e Expr) bool {
-		return dmlExprReferencesDocForSchema(e, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(e, targetQuals, fromQuals, schema, isDocConstraints)
 	}
 	for _, a := range assignments {
 		if strings.EqualFold(a.Column, "_doc") || strings.HasPrefix(strings.ToLower(a.Column), "_doc.") || strings.ContainsRune(a.Column, '.') {
@@ -5817,10 +6506,10 @@ func dmlStatementNeedsDoc(
 // dmlExprReferencesDoc conservatively reports whether expr might reference the
 // synthetic _doc column or a whole-row / JSON-document / opaque expression.
 func dmlExprReferencesDoc(e Expr) bool {
-	return dmlExprReferencesDocForSchema(e, nil, nil)
+	return dmlExprReferencesDocForSchema(e, nil, nil, nil, false)
 }
 
-func dmlExprReferencesDocForSchema(e Expr, targetQuals map[string]struct{}, schema *collections.RowSchema) bool {
+func dmlExprReferencesDocForSchema(e Expr, targetQuals, fromQuals map[string]struct{}, schema *collections.RowSchema, isDocConstraints bool) bool {
 	if e == nil {
 		return false
 	}
@@ -5836,61 +6525,76 @@ func dmlExprReferencesDocForSchema(e Expr, targetQuals map[string]struct{}, sche
 				return true
 			}
 		}
-		if len(n.Parts) == 2 && schema != nil {
-			if _, isTarget := targetQuals[n.Parts[0]]; isTarget {
-				col := n.Parts[1]
-				if col != "_id" && !rowSchemaHasColumn(schema, col) {
-					// memTable.resolvePath falls back to <target>._doc for undeclared fields.
-					return true
+		if schema != nil {
+			if len(n.Parts) == 1 {
+				if isDocConstraints {
+					col := n.Parts[0]
+					if col != "_id" && !rowSchemaHasColumn(schema, col) {
+						// DocumentConstraints rows can carry undeclared fields resolved via _doc.
+						return true
+					}
+				}
+			} else if len(n.Parts) == 2 {
+				if _, isTarget := targetQuals[n.Parts[0]]; isTarget {
+					col := n.Parts[1]
+					if col != "_id" && !rowSchemaHasColumn(schema, col) {
+						// memTable.resolvePath falls back to <target>._doc for undeclared fields.
+						return true
+					}
+				} else if isDocConstraints {
+					if _, isFrom := fromQuals[n.Parts[0]]; !isFrom {
+						// Unknown qualifier may resolve to a nested undeclared field on target._doc.
+						return true
+					}
 				}
 			}
 		}
 		return false
 	case *BinaryExpr:
-		return dmlExprReferencesDocForSchema(n.Left, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.Right, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Left, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.Right, targetQuals, fromQuals, schema, isDocConstraints)
 	case *UnaryExpr:
-		return dmlExprReferencesDocForSchema(n.Child, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Child, targetQuals, fromQuals, schema, isDocConstraints)
 	case *CastExpr:
-		return dmlExprReferencesDocForSchema(n.Expr, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Expr, targetQuals, fromQuals, schema, isDocConstraints)
 	case *BetweenExpr:
-		return dmlExprReferencesDocForSchema(n.Child, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.Low, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.High, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Child, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.Low, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.High, targetQuals, fromQuals, schema, isDocConstraints)
 	case *LikeExpr:
-		return dmlExprReferencesDocForSchema(n.Child, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.Pattern, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Child, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.Pattern, targetQuals, fromQuals, schema, isDocConstraints)
 	case *InExpr:
-		if dmlExprReferencesDocForSchema(n.Child, targetQuals, schema) {
+		if dmlExprReferencesDocForSchema(n.Child, targetQuals, fromQuals, schema, isDocConstraints) {
 			return true
 		}
 		for _, item := range n.List {
-			if dmlExprReferencesDocForSchema(item, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(item, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
 		return false
 	case *CaseExpr:
-		if dmlExprReferencesDocForSchema(n.Operand, targetQuals, schema) {
+		if dmlExprReferencesDocForSchema(n.Operand, targetQuals, fromQuals, schema, isDocConstraints) {
 			return true
 		}
 		for _, w := range n.Whens {
-			if dmlExprReferencesDocForSchema(w.Cond, targetQuals, schema) ||
-				dmlExprReferencesDocForSchema(w.Result, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(w.Cond, targetQuals, fromQuals, schema, isDocConstraints) ||
+				dmlExprReferencesDocForSchema(w.Result, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
-		return dmlExprReferencesDocForSchema(n.Else, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Else, targetQuals, fromQuals, schema, isDocConstraints)
 	case *ArrayExpr:
 		for _, el := range n.Elements {
-			if dmlExprReferencesDocForSchema(el, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(el, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
 		return false
 	case *SubscriptExpr:
-		return dmlExprReferencesDocForSchema(n.Target, targetQuals, schema) ||
-			dmlExprReferencesDocForSchema(n.Index, targetQuals, schema)
+		return dmlExprReferencesDocForSchema(n.Target, targetQuals, fromQuals, schema, isDocConstraints) ||
+			dmlExprReferencesDocForSchema(n.Index, targetQuals, fromQuals, schema, isDocConstraints)
 	case *JSONPathExpr:
 		// JSON path operators on root aliases / _doc / doc can read _doc.
 		return true
@@ -5906,17 +6610,17 @@ func dmlExprReferencesDocForSchema(e Expr, targetQuals map[string]struct{}, sche
 			return true
 		}
 		for _, arg := range n.Args {
-			if dmlExprReferencesDocForSchema(arg, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(arg, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
 		for _, o := range n.OrderBy {
-			if dmlExprReferencesDocForSchema(o.Expr, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(o.Expr, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
 		for _, o := range n.WithinGroup {
-			if dmlExprReferencesDocForSchema(o.Expr, targetQuals, schema) {
+			if dmlExprReferencesDocForSchema(o.Expr, targetQuals, fromQuals, schema, isDocConstraints) {
 				return true
 			}
 		}
@@ -6292,7 +6996,11 @@ func evalMultiDMLJoin(
 		if fromTbl != nil {
 			fromTbl.detachPooledSlabToExact()
 		}
-		targetTbl, err = ec.loadTableSource(targetTable, effTargetAlias)
+		if multiDMLShouldOmitTargetDoc(ctx) {
+			targetTbl, err = ec.loadTargetTableOmitDoc(targetTable, effTargetAlias)
+		} else {
+			targetTbl, err = ec.loadTableSource(targetTable, effTargetAlias)
+		}
 		if err != nil {
 			return nil, err
 		}

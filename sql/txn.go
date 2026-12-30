@@ -2284,6 +2284,13 @@ func extractJSONFieldsForTx(rawJSON []byte, paths []string, rowSchema *collectio
 	return nil
 }
 
+func rowColumnNeedsQueryCoercion(col collections.RowColumnDef) bool {
+	return col.Type == collections.RowColBytes ||
+		col.Type == collections.RowColUint64 ||
+		col.Type == collections.RowColFloat64 ||
+		(col.Type == collections.RowColJSON && col.ArrayElementType != "")
+}
+
 func coerceRowSchemaQueryValue(schema *collections.RowSchema, path string, v query.Value) query.Value {
 	if v.IsNullOrMissing() {
 		return v
@@ -3454,7 +3461,12 @@ func (c *sqlConn) execUpdateReturningInTx(
 			// and recompute SET ops and RETURNING FROM-row alignment from the
 			// refreshed rows.
 			var err error
-			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+			rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && c.connector.mgr != nil && c.connector.mgr.CollectionRLSPolicy(stmt.Table).Enabled)
+			joinCtx := ctx
+			if !rlsEnabled && !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(c.connector.mgr, stmt.Table)) {
+				joinCtx = withMultiDMLTargetOmitDocOnly(ctx)
+			}
+			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(joinCtx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 			if err != nil {
 				return nil, err
 			}
@@ -3826,7 +3838,12 @@ func (c *sqlConn) execDeleteReturningInTx(
 	)
 	if stmt.Using != nil {
 		var err error
-		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && c.connector.mgr != nil && c.connector.mgr.CollectionRLSPolicy(stmt.Table).Enabled)
+		joinCtx := ctx
+		if !rlsEnabled && !dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.Using, stmt.UsingJoins, nil, stmt.Where, stmt.Returning, tableHasTriggers(c.connector.mgr, stmt.Table)) {
+			joinCtx = withMultiDMLTargetOmitDocOnly(ctx)
+		}
+		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(joinCtx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return nil, err
 		}
@@ -5165,7 +5182,7 @@ func execUpdateInTx(
 		// captured before row locks were acquired and re-evaluate under lock.
 		ctx = withoutPreflightedChildUpdate(ctx)
 		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
-		includeDoc := rlsEnabled || len(stmt.FromJoins) > 0 || dmlStatementNeedsDoc(meta, stmt.Alias, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table))
+		includeDoc := rlsEnabled || len(stmt.FromJoins) > 0 || dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Assignments, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table))
 		joinCtx := ctx
 		if !includeDoc {
 			joinCtx = withMultiDMLOmitDoc(ctx)
@@ -6078,8 +6095,14 @@ func execDeleteInTx(
 
 	var ids [][]byte
 	if stmt.Using != nil {
+		rlsEnabled := (col != nil && col.RLSPolicy().Enabled) || (col == nil && mgr != nil && mgr.CollectionRLSPolicy(stmt.Table).Enabled)
+		includeDoc := rlsEnabled || len(stmt.UsingJoins) > 0 || dmlStatementNeedsDocWithFrom(meta, stmt.Alias, stmt.Using, stmt.UsingJoins, nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table))
+		joinCtx := ctx
+		if !includeDoc {
+			joinCtx = withMultiDMLOmitDoc(ctx)
+		}
 		var err error
-		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return 0, err
 		}
@@ -7281,9 +7304,10 @@ func loadCollectionToMemTableInTx(
 	}
 
 	docFmt := docFormatForTx(col, meta)
+	omitDoc := multiDMLScanOmitDocFromCtx(ctx)
 
 	var mat *collections.StoredDocumentJSONMaterializer
-	if docFmt == collections.DocumentFormatTemplateV1 && col != nil {
+	if !omitDoc && docFmt == collections.DocumentFormatTemplateV1 && col != nil {
 		var err error
 		mat, err = col.NewStoredDocumentJSONMaterializer()
 		if err != nil {
@@ -7298,13 +7322,16 @@ func loadCollectionToMemTableInTx(
 		scanLimit = int(opts.MaxScanDocs)
 	}
 
-	materializeDocVal := func(id, raw []byte) ([]byte, query.Value, bool, error) {
+	materializeDocVal := func(id, raw []byte, skipDocVal bool) ([]byte, query.Value, bool, error) {
 		if docFmt == collections.DocumentFormatTemplateV1 {
 			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, name, id); ok {
-				if len(stagedRaw) > 0 {
-					return stagedRaw, query.BytesValue(append([]byte(nil), stagedRaw...)), true, nil
+				if skipDocVal || len(stagedRaw) == 0 {
+					return stagedRaw, query.NullValue(), true, nil
 				}
-				return stagedRaw, query.NullValue(), true, nil
+				return stagedRaw, query.BytesValue(append([]byte(nil), stagedRaw...)), true, nil
+			}
+			if skipDocVal {
+				return raw, query.NullValue(), false, nil
 			}
 			if len(raw) > 0 && raw[0] != '{' && mat != nil {
 				var mErr error
@@ -7317,6 +7344,9 @@ func loadCollectionToMemTableInTx(
 			if len(raw) > 0 {
 				return raw, query.BytesValue(append([]byte(nil), raw...)), false, nil
 			}
+			return raw, query.NullValue(), false, nil
+		}
+		if skipDocVal {
 			return raw, query.NullValue(), false, nil
 		}
 		if docFmt == collections.DocumentFormatBSON {
@@ -7428,7 +7458,7 @@ func loadCollectionToMemTableInTx(
 					return false, err
 				}
 			}
-			rawJSON, docVal, isStaged, mErr := materializeDocVal(rec.ID, rec.Document)
+			rawJSON, docVal, isStaged, mErr := materializeDocVal(rec.ID, rec.Document, omitDoc && !hasDoc)
 			if mErr != nil {
 				return false, mErr
 			}
@@ -7518,7 +7548,7 @@ func loadCollectionToMemTableInTx(
 				return false, err
 			}
 		}
-		raw, docVal, _, mErr := materializeDocVal(rec.ID, rec.Document)
+		raw, docVal, _, mErr := materializeDocVal(rec.ID, rec.Document, false)
 		if mErr != nil {
 			return false, mErr
 		}
@@ -8754,6 +8784,85 @@ func materializeDirectPKOutCols(
 	return cp
 }
 
+const docConstraintsTempRowSchemaCacheSlots = 64
+
+type docConstraintsTempRowSchemaEntry struct {
+	dc     collections.DocumentConstraints
+	schema *collections.RowSchema
+}
+
+var docConstraintsTempRowSchemaCache [docConstraintsTempRowSchemaCacheSlots]atomic.Pointer[docConstraintsTempRowSchemaEntry]
+
+func fnv64aAddByteSQL(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	return h * 1099511628211
+}
+
+func fnv64aAddStringSQL(h uint64, s string) uint64 {
+	h = fnv64aAddByteSQL(h, 0xff)
+	for i := 0; i < len(s); i++ {
+		h = fnv64aAddByteSQL(h, s[i])
+	}
+	return fnv64aAddByteSQL(h, 0xfe)
+}
+
+func docConstraintsHashSQL(dc *collections.DocumentConstraints) uint64 {
+	var h uint64 = 14695981039346656037
+	if dc.OrderedPrimaryKeyIDs {
+		h = fnv64aAddByteSQL(h, 1)
+	} else {
+		h = fnv64aAddByteSQL(h, 0)
+	}
+	for i := range dc.Columns {
+		col := &dc.Columns[i]
+		h = fnv64aAddStringSQL(h, col.Name)
+		h = fnv64aAddStringSQL(h, string(col.Type))
+		h = fnv64aAddStringSQL(h, col.DeclaredType)
+		var flags byte
+		if col.FoldName {
+			flags |= 1 << 0
+		}
+		if col.NotNull {
+			flags |= 1 << 1
+		}
+		if col.PrimaryKey {
+			flags |= 1 << 2
+		}
+		if col.AutoIncrement {
+			flags |= 1 << 3
+		}
+		h = fnv64aAddByteSQL(h, flags)
+		if col.DefaultExpr != "" {
+			h = fnv64aAddStringSQL(h, col.DefaultExpr)
+		}
+	}
+	return h
+}
+
+func docConstraintsTempRowSchemaCached(dc *collections.DocumentConstraints) *collections.RowSchema {
+	if dc == nil || !dc.OrderedPrimaryKeyIDs || len(dc.Columns) == 0 {
+		return nil
+	}
+	slot := docConstraintsHashSQL(dc) & (docConstraintsTempRowSchemaCacheSlots - 1)
+	if cached := docConstraintsTempRowSchemaCache[slot].Load(); cached != nil && equalDocumentConstraints(&cached.dc, dc) {
+		return cached.schema
+	}
+	cols := make([]collections.RowColumnDef, len(dc.Columns))
+	for i := range dc.Columns {
+		cols[i] = dc.Columns[i].ToRowColumnDef()
+	}
+	schema := &collections.RowSchema{
+		Columns:              cols,
+		OrderedPrimaryKeyIDs: dc.OrderedPrimaryKeyIDs,
+	}
+	entry := &docConstraintsTempRowSchemaEntry{
+		dc:     *cloneDocumentConstraints(dc),
+		schema: schema,
+	}
+	docConstraintsTempRowSchemaCache[slot].Store(entry)
+	return schema
+}
+
 // tryExecuteDirectPKPointSelectInTx handles simple single-table, single-PK
 // (or _id) equality point lookups directly via tx.GetInto + RowSchemaFastProjection
 // without running selectCompiler.buildPlan() or query.CompileExpr().
@@ -8779,9 +8888,18 @@ func tryExecuteDirectPKPointSelectInTx(
 		len(sel.Select) == 0 || sel.Where == nil {
 		return nil, nil, nil, false, nil
 	}
-	schema := txMeta.Options.RowSchema
-	if col == nil || schema == nil {
+	if col == nil {
 		return nil, nil, nil, false, nil
+	}
+	if tx != nil && !tx.CanDirectProjectCollection(sel.From.Name, col) {
+		return nil, nil, nil, false, nil
+	}
+	schema := txMeta.Options.RowSchema
+	if schema == nil {
+		schema = docConstraintsTempRowSchemaCached(txMeta.Options.DocumentConstraints)
+		if schema == nil {
+			return nil, nil, nil, false, nil
+		}
 	}
 	docFmt := docFormatForTx(col, txMeta)
 	if docFmt != collections.DocumentFormatTemplateV1 {
@@ -8877,11 +8995,14 @@ func tryExecuteDirectPKPointSelectInTx(
 		}
 	}
 	if shape != nil && shape.eligible && !shapeHasQualifiedUnaliased && len(shape.preds) == 1 && shape.preds[0].op == query.OpEq {
-		fp, pkCol, ok := col.BuildRowSchemaFastProjectionWithPK(shape.colNames, slotStack[:0])
+		fp, pkCol, ok := col.BuildDirectPKFastProjectionWithPK(shape.colNames, slotStack[:0])
 		if ok && fp.MatchesSchema(schema) && shape.whereColName == pkCol.Name && pkCol.Type != collections.RowColFloat64 {
 			hasFastProj = true
 			fastProj = fp
 		} else {
+			if ok && !fp.MatchesSchema(schema) {
+				return nil, nil, nil, false, nil
+			}
 			if !schema.OrderedPrimaryKeyIDs {
 				return nil, nil, nil, false, nil
 			}
@@ -9049,10 +9170,21 @@ func tryExecuteDirectPKPointSelectInTx(
 			}
 		}
 		if len(nonIDCols) > 0 {
-			fp, ok := col.BuildRowSchemaFastProjection(nonIDCols, slotStack[:0])
-			if ok && fp.MatchesSchema(schema) {
+			fp, ok := col.BuildDirectPKFastProjection(nonIDCols, slotStack[:0])
+			if ok {
+				if !fp.MatchesSchema(schema) {
+					return nil, nil, nil, false, nil
+				}
 				fastProj = fp
 				hasFastProj = true
+			}
+		}
+	}
+
+	if txMeta.Options.RowSchema == nil && !hasFastProj {
+		for _, cn := range nonIDCols {
+			if colDef, ok := rowSchemaColumnByName(schema, cn); ok && rowColumnNeedsQueryCoercion(colDef) {
+				return nil, nil, nil, false, nil
 			}
 		}
 	}
@@ -9205,7 +9337,7 @@ func tryExecuteDirectPKPointSelectInTx(
 			stagedRaw, hasStaged = lookupStagedTemplateJSON(stagedTemplateJSON, sel.From.Name, pointID)
 		}
 		if hasStaged {
-			if err := extractJSONFieldsForTx(stagedRaw, nonIDCols, schema, nonIDVals); err != nil {
+			if err := extractJSONFieldsForTx(stagedRaw, nonIDCols, txMeta.Options.RowSchema, nonIDVals); err != nil {
 				releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 				return nil, nil, nil, true, err
 			}
@@ -9231,7 +9363,7 @@ func tryExecuteDirectPKPointSelectInTx(
 					nonIDVals[j] = query.ValueFromProjectedScalar(scalars[j])
 				}
 			} else {
-				proj, perr := col.NewRowFieldProjector(nonIDCols, collections.RowFieldProjectorOptions{})
+				proj, perr := col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, nonIDCols), collections.RowFieldProjectorOptions{})
 				if perr != nil {
 					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 					return nil, nil, nil, true, perr
@@ -9245,6 +9377,11 @@ func tryExecuteDirectPKPointSelectInTx(
 				if ferr := fillTupleFromScalarsForTx(col, docFmt, docToExtract, nonIDCols, scalars, nonIDVals); ferr != nil {
 					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
 					return nil, nil, nil, true, ferr
+				}
+				if txMeta.Options.RowSchema != nil {
+					for j, path := range nonIDCols {
+						nonIDVals[j] = coerceRowSchemaQueryValue(txMeta.Options.RowSchema, path, nonIDVals[j])
+					}
 				}
 			}
 		}

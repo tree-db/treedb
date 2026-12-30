@@ -4077,9 +4077,16 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		}
 		bnCol, _ := mgr.OpenCollection("ar65639_bin_null")
 		nullBin := []byte(`{"$binary":null}`)
+		arrBin := []byte(`{"$tag":[{"x":7}]}`)
+		litBracketBin := []byte(`{"$tag":{"[0]":{"x":9}}}`)
 		bnDoc, err := bson.Marshal(bson.D{
 			{Key: "bin", Value: bson.Binary{Subtype: 0, Data: nullBin}},
-			{Key: "wrap", Value: bson.D{{Key: "bin", Value: bson.Binary{Subtype: 0, Data: nullBin}}}},
+			{Key: "wrap", Value: bson.D{
+				{Key: "bin", Value: bson.Binary{Subtype: 0, Data: nullBin}},
+				{Key: "arr", Value: bson.Binary{Subtype: 0, Data: arrBin}},
+			}},
+			{Key: "arr", Value: bson.Binary{Subtype: 0, Data: arrBin}},
+			{Key: "lit", Value: bson.Binary{Subtype: 0, Data: litBracketBin}},
 		})
 		if err != nil {
 			t.Fatalf("bson.Marshal bnDoc: %v", err)
@@ -4092,6 +4099,9 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 			PostProject: []query.NamedExpr{
 				{Name: "top_null", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.bin"))), query.Lit(query.StringValue("$.$binary")))},
 				{Name: "nested_null", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.bin.$binary")))},
+				{Name: "top_arr", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.arr"))), query.Lit(query.StringValue("$.$tag[0].x")))},
+				{Name: "nested_arr", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.arr.$tag[0].x")))},
+				{Name: "lit_bracket", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.lit"))), query.Lit(query.StringValue("$.$tag[0].x")))},
 			},
 		}
 		cpBN, err := query.Compile(bnCol, mgr, bnPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
@@ -4104,6 +4114,13 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		}
 		if resBN.Rows[0].Values[0].Kind != query.KindNull || resBN.Rows[0].Values[1].Kind != query.KindNull {
 			t.Fatalf("literal {$binary:null} got (%+v, %+v), want (NULL, NULL)", resBN.Rows[0].Values[0], resBN.Rows[0].Values[1])
+		}
+		if resBN.Rows[0].Values[2].Kind != query.KindInt64 || resBN.Rows[0].Values[2].I64 != 7 ||
+			resBN.Rows[0].Values[3].Kind != query.KindInt64 || resBN.Rows[0].Values[3].I64 != 7 {
+			t.Fatalf("binary JSON array traversal got (%+v, %+v), want (7, 7)", resBN.Rows[0].Values[2], resBN.Rows[0].Values[3])
+		}
+		if resBN.Rows[0].Values[4].Kind != query.KindInt64 || resBN.Rows[0].Values[4].I64 != 9 {
+			t.Fatalf("binary JSON literal [0] object key got %+v, want 9", resBN.Rows[0].Values[4])
 		}
 
 		// Direct foreign _id lookup with small projection on oversized foreign doc.

@@ -803,15 +803,15 @@ func extractLookupStructuredFieldValue(
 	return extractLookupStructuredFieldValueBounded(format, rawDoc, fieldPath, mat, scratch, decodeExtJSON, nil)
 }
 
-func resolveStructuredJSONPathRawBytes(jsonDoc []byte, parts []string) ([]byte, jsonparser.ValueType, bool, error) {
-	needsObjectWalk := false
+func resolveStructuredJSONPathRawBytes(jsonDoc []byte, parts []string, allowArrayIndex bool) ([]byte, jsonparser.ValueType, bool, error) {
+	needsWalk := false
 	for _, seg := range parts {
 		if (len(seg) >= 2 && seg[0] == '[' && seg[len(seg)-1] == ']') || strings.ContainsAny(seg, `\"`) {
-			needsObjectWalk = true
+			needsWalk = true
 			break
 		}
 	}
-	if !needsObjectWalk {
+	if !needsWalk {
 		val, dt, _, err := jsonparser.Get(jsonDoc, parts...)
 		if err != nil {
 			if err == jsonparser.KeyPathNotFoundError {
@@ -821,13 +821,47 @@ func resolveStructuredJSONPathRawBytes(jsonDoc []byte, parts []string) ([]byte, 
 		}
 		return val, dt, true, nil
 	}
-	cur := jsonDoc
-	dt := jsonparser.Object
+	cur := bytes.TrimSpace(jsonDoc)
+	if len(cur) == 0 {
+		return nil, jsonparser.NotExist, false, nil
+	}
+	var dt jsonparser.ValueType
+	switch cur[0] {
+	case '{':
+		dt = jsonparser.Object
+	case '[':
+		if !allowArrayIndex {
+			return nil, jsonparser.NotExist, false, nil
+		}
+		dt = jsonparser.Array
+	default:
+		return nil, jsonparser.NotExist, false, nil
+	}
 	for _, seg := range parts {
+		isBracket := len(seg) >= 2 && seg[0] == '[' && seg[len(seg)-1] == ']'
+		if dt == jsonparser.Array {
+			if !allowArrayIndex || !isBracket {
+				return nil, jsonparser.NotExist, false, nil
+			}
+			idx, err := strconv.Atoi(seg[1 : len(seg)-1])
+			if err != nil || idx < 0 {
+				return nil, jsonparser.NotExist, false, nil
+			}
+			val, vdt, _, err := jsonparser.Get(cur, seg)
+			if err != nil {
+				if err == jsonparser.KeyPathNotFoundError {
+					return nil, jsonparser.NotExist, false, nil
+				}
+				return nil, jsonparser.NotExist, false, err
+			}
+			cur = val
+			dt = vdt
+			continue
+		}
 		if dt != jsonparser.Object {
 			return nil, jsonparser.NotExist, false, nil
 		}
-		if (len(seg) >= 2 && seg[0] == '[' && seg[len(seg)-1] == ']') || strings.ContainsAny(seg, `\"`) {
+		if isBracket || strings.ContainsAny(seg, `\"`) {
 			var foundVal []byte
 			var foundType jsonparser.ValueType
 			found := false
@@ -928,7 +962,7 @@ func extractLookupStructuredFieldValueBounded(
 				defer func() { scratch.JSONBuf = jsonDoc[:0] }()
 			}
 		}
-		rawVal, dt, found, rErr := resolveStructuredJSONPathRawBytes(jsonDoc, parts)
+		rawVal, dt, found, rErr := resolveStructuredJSONPathRawBytes(jsonDoc, parts, false)
 		if rErr != nil {
 			return Value{}, rErr
 		}
@@ -3390,7 +3424,7 @@ func extractStructuredFieldValueBounded(
 			budget.releaseBytes(tplReserved)
 		}()
 	}
-	rawVal, dt, found, rErr := resolveStructuredJSONPathRawBytes(jsonDoc, parts)
+	rawVal, dt, found, rErr := resolveStructuredJSONPathRawBytes(jsonDoc, parts, false)
 	if rErr != nil {
 		return Value{}, rErr
 	}

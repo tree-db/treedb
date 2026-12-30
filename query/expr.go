@@ -1853,7 +1853,7 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 				// the literal `$`-prefixed key (including explicit JSON null)
 				// before falling back to the Extended JSON `$binary` wrapper.
 				_, binData, _ := cur.BinaryOK()
-				if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, stepPath); rErr == nil && found {
+				if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, stepPath, true); rErr == nil && found {
 					val, err = parseJSONParserValue(rawJSON, dt, arena)
 					if err != nil {
 						return Value{}, err
@@ -1891,7 +1891,7 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 				case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
 				case bsoncore.TypeBinary:
 					_, binData, _ := nextCur.BinaryOK()
-					if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, nextSuffix); rErr == nil && found {
+					if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, nextSuffix, true); rErr == nil && found {
 						val, err = parseJSONParserValue(rawJSON, dt, arena)
 						if err != nil {
 							return Value{}, err

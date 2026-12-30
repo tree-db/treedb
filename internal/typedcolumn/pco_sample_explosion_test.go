@@ -2,6 +2,7 @@ package typedcolumn
 
 import (
 	"math/rand"
+	"sync"
 	"testing"
 
 	"treedb.dev/internal/compresspolicy"
@@ -392,5 +393,117 @@ func TestAutoCodec_PCOSampleExplosion_Uint64FallsBackFromExplodedPCO(t *testing.
 		if got[i] != vals[i] {
 			t.Fatalf("row %d mismatch: got %d want %d", i, got[i], vals[i])
 		}
+	}
+}
+
+func TestAutoCodec_PCOSampleExplosion_StableNearRawPCODoesNotReprobeEveryBlock(t *testing.T) {
+	const (
+		blockRows = 8192
+		numBlocks = 20 // > autoCodecRegimeProbeIntervalBlocks (16)
+		totalRows = blockRows * numBlocks
+	)
+	ids := make([]int64, totalRows)
+	for i := range ids {
+		ids[i] = int64(i)
+	}
+	// Uniform 57-bit random int64s:
+	//   - Span exceeds forBitpackMaxAutoBitWidth (56 bits), disqualifying FOR.
+	//   - RawInt64/Int64RLE/Delta* are near 100% raw (~64 bits/row).
+	//   - PCO encodes ~57 bits/row (~89% of raw, >= 75% near-raw threshold)
+	//     consistently across every block without exploding.
+	rng := rand.New(rand.NewSource(909))
+	const mask57 = (uint64(1) << 57) - 1
+	vals := make([]int64, totalRows)
+	for i := range vals {
+		vals[i] = int64(rng.Uint64() & mask57)
+	}
+
+	profiles := []struct {
+		name string
+		opts AutoCodecOptions
+	}{
+		{
+			name: "balanced_prefer_fast",
+			opts: AutoCodecOptions{
+				Profile:        AutoCodecBalanced,
+				Goal:           compresspolicy.GoalBalanced,
+				HasGoal:        true,
+				BalanceProfile: compresspolicy.BalanceBalancedPreferFast,
+			},
+		},
+		{
+			name: "storage_dense",
+			opts: AutoCodecOptions{
+				Profile: AutoCodecDensity,
+				Goal:    compresspolicy.GoalStorageDense,
+				HasGoal: true,
+			},
+		},
+	}
+
+	for _, tc := range profiles {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{
+				SchemaVersion: 1,
+				Columns: []ColumnDefinition{
+					{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+					{Name: "watch_id", Type: ColumnTypeInt64},
+				},
+				LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+				SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+				PartPolicy:        ColumnPartPolicy{RowsPerGranule: blockRows},
+				Compression: ColumnCompressionPolicy{
+					AutoCodec:        true,
+					AutoCodecOptions: tc.opts,
+				},
+			}
+			builder, err := NewColumnPartBuilder(opts)
+			if err != nil {
+				t.Fatalf("NewColumnPartBuilder: %v", err)
+			}
+			var (
+				probeMu      sync.Mutex
+				probedBlocks []int
+			)
+			builder.onAutoCodecProbe = func(colName string, start, end int) {
+				if colName == "watch_id" {
+					probeMu.Lock()
+					probedBlocks = append(probedBlocks, start/blockRows)
+					probeMu.Unlock()
+				}
+			}
+			part, err := builder.Build(4001, Batch{
+				Rows: totalRows,
+				Columns: map[string][]int64{
+					"id":       ids,
+					"watch_id": vals,
+				},
+			})
+			if err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+			col := part.Columns["watch_id"]
+			if len(col.Blocks) != numBlocks {
+				t.Fatalf("blocks=%d want %d", len(col.Blocks), numBlocks)
+			}
+			nearRawThreshold := (blockRows * 8 * 3) / 4
+			for bi, blk := range col.Blocks {
+				desc := blk.Descriptor
+				if desc.Encoding != EncodingPCO {
+					t.Fatalf("block %d encoding=%s (stored=%d B), want stable near-raw %s", bi, desc.Encoding, desc.StoredBytes, EncodingPCO)
+				}
+				if desc.StoredBytes < nearRawThreshold {
+					t.Fatalf("precondition failed: block %d stored=%d B < near-raw threshold %d B", bi, desc.StoredBytes, nearRawThreshold)
+				}
+			}
+			// Stable near-raw PCO must advance memo.blocksSinceProbe normally:
+			// probe block 0, reuse memo across blocks 1..16 (16 blocks), and
+			// probe again on block 17 (autoCodecRegimeProbeIntervalBlocks+1).
+			wantSecondProbe := autoCodecRegimeProbeIntervalBlocks + 1
+			if len(probedBlocks) != 2 || probedBlocks[0] != 0 || probedBlocks[1] != wantSecondProbe {
+				t.Fatalf("stable near-raw PCO probed blocks %v, want [0 %d] (must not reprobe every block)",
+					probedBlocks, wantSecondProbe)
+			}
+		})
 	}
 }

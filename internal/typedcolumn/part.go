@@ -335,6 +335,7 @@ type ColumnPartBuilder struct {
 	bytesOff            []uint64
 	autoCodecScratch    []byte
 	autoEncodingColumns map[string]bool
+	onAutoCodecProbe    func(colName string, start, end int)
 	builder             *GranuleBuilder
 }
 
@@ -454,6 +455,7 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 						identityOrder:       b.identityOrder,
 						rows:                b.rows,
 						autoEncodingColumns: b.autoEncodingColumns,
+						onAutoCodecProbe:    b.onAutoCodecProbe,
 						builder:             NewGranuleBuilder(Config{}),
 					}
 					acquiredFloat32 := false
@@ -2319,6 +2321,7 @@ type autoCodecRegimeMemo struct {
 	zstdLevel            compresspolicy.ZSTDLevelHint
 	ratio                float64
 	rawBytes             int
+	pcoNearRaw           bool
 	blocksSinceProbe     int
 	incompressibleStreak int
 	holdoffRemaining     int
@@ -2340,6 +2343,9 @@ func columnLogicalRefBytes(def ColumnDefinition, rows, fallbackRawBytes int) int
 }
 
 func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDefinition, start, end int, norm normalizedAutoCodecOptions, intent compresspolicy.Intent, colClass compresspolicy.ColumnarBlockClass) (EncodedGranule, compresspolicy.ZSTDLevelHint, error) {
+	if b.onAutoCodecProbe != nil {
+		b.onAutoCodecProbe(def.Name, start, end)
+	}
 	if !b.isLogicalEncodingAutoEligible(def) {
 		probeDef := def
 		probeDef.Compression = CompressionNone
@@ -2607,6 +2613,27 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			bestFullScore := scoreCandidate(bestFull.Encoding, bestFull.Compression, bestFullLvl, bestFull.RawBytes, bestFull.StoredBytes, rowsInBlock)
 			bestFullStoredBytes := bestFull.StoredBytes
 			explodedEnc := out.Encoding
+
+			// Re-evaluate physical AutoCodec on the already-built uncompressed
+			// full-block granule g (still intact in b.builder before trying
+			// other logical candidates) so a sample-winning encoding whose
+			// optimal physical codec shifted on the full block is scored fairly.
+			if bestEnc != EncodingRawFloat32Vector {
+				reAutoG, reAutoLvl, reAutoErr := b.applyAutoCodecToGranuleWithLevel(g, def.Type)
+				if reAutoErr != nil {
+					return EncodedGranule{}, 0, reAutoErr
+				}
+				if reAutoG.StoredBytes > 0 && (bestFullStoredBytes == 0 || reAutoG.StoredBytes < bestFullStoredBytes) {
+					bestFullStoredBytes = reAutoG.StoredBytes
+				}
+				reAutoScore := scoreCandidate(reAutoG.Encoding, reAutoG.Compression, reAutoLvl, reAutoG.RawBytes, reAutoG.StoredBytes, rowsInBlock)
+				if reAutoScore < bestFullScore {
+					reAutoG.Payload = append([]byte(nil), reAutoG.Payload...)
+					bestFull = reAutoG
+					bestFullLvl = reAutoLvl
+					bestFullScore = reAutoScore
+				}
+			}
 
 			for _, cand := range candidates {
 				if cand == explodedEnc {
@@ -2933,6 +2960,8 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 		memo.compression = g.Compression
 		memo.zstdLevel = winLevel
 		memo.rawBytes = g.RawBytes
+		memoRefBytes := columnLogicalRefBytes(def, g.Rows, 0)
+		memo.pcoNearRaw = g.Encoding == EncodingPCO && memoRefBytes > 0 && g.StoredBytes >= (memoRefBytes*3)/4
 		memo.blocksSinceProbe = 0
 		if g.RawBytes > 0 {
 			memo.ratio = float64(g.StoredBytes) / float64(g.RawBytes)
@@ -3003,7 +3032,11 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 				rowsInBlock := end - start
 				forEligible := g.HasMinMax && forBitpackBeneficial(g.Min, g.Max, rowsInBlock)
 				fullRefBytes := columnLogicalRefBytes(def, rowsInBlock, 0)
-				pcoNearRaw := memo.encoding == EncodingPCO && fullRefBytes > 0 && g.StoredBytes >= (fullRefBytes*3)/4
+				pcoNearRaw := autoLogicalEligible &&
+					memo.encoding == EncodingPCO &&
+					!memo.pcoNearRaw &&
+					fullRefBytes > 0 &&
+					g.StoredBytes >= (fullRefBytes*3)/4
 				int64NeedsReprobe := false
 				if def.Type == ColumnTypeInt64 && autoLogicalEligible {
 					if memo.encoding == EncodingRawInt64 {
@@ -3047,7 +3080,11 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 				rowsInBlock := end - start
 				forEligible := g.HasMinMax && forBitpackBeneficial(g.Min, g.Max, rowsInBlock)
 				fullRefBytes := columnLogicalRefBytes(def, rowsInBlock, 0)
-				pcoNearRaw := memo.encoding == EncodingPCO && fullRefBytes > 0 && g.StoredBytes >= (fullRefBytes*3)/4
+				pcoNearRaw := autoLogicalEligible &&
+					memo.encoding == EncodingPCO &&
+					!memo.pcoNearRaw &&
+					fullRefBytes > 0 &&
+					g.StoredBytes >= (fullRefBytes*3)/4
 				int64NeedsReprobe := false
 				if def.Type == ColumnTypeInt64 && autoLogicalEligible {
 					if memo.encoding == EncodingRawInt64 {

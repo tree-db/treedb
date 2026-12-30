@@ -128,7 +128,7 @@ func nativeScalarForwardLookup(read *NativeJSONRead, textIndex string, filters [
 // headroom needed by a later original miss phase. The build is inline on the
 // existing operation scratch and holds no encoded temporary query key.
 func nativeScalarForwardFinish(read *NativeJSONRead, build *nativeScalarForwardPlan) {
-	if build.forward.ordinals == nil {
+	if build.forward.set == nil && len(build.forward.forward) == 0 {
 		return
 	}
 	q, lease := nativeScalarForwardCompile(read, build.textIndex, build.rawFilters, build.lookupLimit, build.aggregateLimit)
@@ -204,10 +204,12 @@ func nativeScalarForwardCharge(q *nativeScalarForwardPlan, array bool) (uint64, 
 	for id := range q.ids.all {
 		sum.array(uint64(len(id)), 1)
 	}
-	sum.array(uint64(len(q.forward.sorted)), uint64(unsafe.Sizeof(uint64(0))))
-	sum.mapEntries(uint64(len(q.forward.ordinals)), uint64(unsafe.Sizeof(uint64(0)))+uint64(unsafe.Sizeof(textV2SearchForwardIdentity{})))
-	for _, identity := range q.forward.ordinals {
-		sum.array(uint64(len(identity.documentID)), 1)
+	if q.forward.set != nil {
+		sum.add(1, q.forward.set.MemBytes())
+	}
+	sum.array(uint64(len(q.forward.forward)), uint64(unsafe.Sizeof(textV2SearchForwardIdentityEntry{})))
+	for _, entry := range q.forward.forward {
+		sum.array(uint64(len(entry.documentID)), 1)
 	}
 	return sum.total, !sum.bad
 }
@@ -262,12 +264,7 @@ func nativeScalarForwardPublish(read *NativeJSONRead, q *nativeScalarForwardPlan
 	}
 	p.ids = nativeScalarIDs(ids)
 	p.status = q.status
-	p.forward = textV2SearchOrdinalAllowSet{ordinals: make(map[uint64]textV2SearchForwardIdentity, len(q.forward.ordinals)), sorted: make([]uint64, len(q.forward.sorted)), count: q.forward.count, all: q.forward.all}
-	copy(p.forward.sorted, q.forward.sorted)
-	for ordinal, identity := range q.forward.ordinals {
-		identity.documentID = strings.Clone(identity.documentID)
-		p.forward.ordinals[ordinal] = identity
-	}
+	p.forward = q.forward.cloneOwned()
 	p.published = true
 	// Stored IDs have no provenance back-edge; only the returned query adapter
 	// points at this entry. The slot's index and forward map remain read-only.

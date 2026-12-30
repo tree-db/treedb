@@ -4079,11 +4079,22 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		nullBin := []byte(`{"$binary":null}`)
 		arrBin := []byte(`{"$tag":[{"x":7}]}`)
 		litBracketBin := []byte(`{"$tag":{"[0]":{"x":9}}}`)
+		exactDec, err := bson.ParseDecimal128("42")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(42): %v", err)
+		}
+		fracDec, err := bson.ParseDecimal128("1.25")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(1.25): %v", err)
+		}
 		bnDoc, err := bson.Marshal(bson.D{
 			{Key: "bin", Value: bson.Binary{Subtype: 0, Data: nullBin}},
 			{Key: "wrap", Value: bson.D{
 				{Key: "bin", Value: bson.Binary{Subtype: 0, Data: nullBin}},
 				{Key: "arr", Value: bson.Binary{Subtype: 0, Data: arrBin}},
+				{Key: "exact_dec", Value: exactDec},
+				{Key: "frac_dec", Value: fracDec},
+				{Key: "i64", Value: int64(7)},
 			}},
 			{Key: "arr", Value: bson.Binary{Subtype: 0, Data: arrBin}},
 			{Key: "lit", Value: bson.Binary{Subtype: 0, Data: litBracketBin}},
@@ -4102,6 +4113,9 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 				{Name: "top_arr", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.arr"))), query.Lit(query.StringValue("$.$tag[0].x")))},
 				{Name: "nested_arr", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.arr.$tag[0].x")))},
 				{Name: "lit_bracket", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.lit"))), query.Lit(query.StringValue("$.$tag[0].x")))},
+				{Name: "nested_exact_dec", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.exact_dec.$numberDecimal")))},
+				{Name: "nested_frac_dec", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.frac_dec.$numberDecimal")))},
+				{Name: "nested_i64", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.i64.$numberLong")))},
 			},
 		}
 		cpBN, err := query.Compile(bnCol, mgr, bnPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
@@ -4121,6 +4135,15 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		}
 		if resBN.Rows[0].Values[4].Kind != query.KindInt64 || resBN.Rows[0].Values[4].I64 != 9 {
 			t.Fatalf("binary JSON literal [0] object key got %+v, want 9", resBN.Rows[0].Values[4])
+		}
+		if resBN.Rows[0].Values[5].Kind != query.KindNull {
+			t.Fatalf("nested exact Decimal128.$numberDecimal in SQL mode got %+v, want NULL", resBN.Rows[0].Values[5])
+		}
+		if resBN.Rows[0].Values[6].Kind != query.KindString || resBN.Rows[0].Values[6].AsString() != "1.25" {
+			t.Fatalf("nested fractional Decimal128.$numberDecimal in SQL mode got %+v, want '1.25'", resBN.Rows[0].Values[6])
+		}
+		if resBN.Rows[0].Values[7].Kind != query.KindNull {
+			t.Fatalf("nested Int64.$numberLong in SQL mode got %+v, want NULL", resBN.Rows[0].Values[7])
 		}
 
 		// Direct foreign _id lookup with small projection on oversized foreign doc.
@@ -4175,6 +4198,105 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		resFK, err := cpFKOK.Execute(ctx)
 		if err != nil || len(resFK.Rows) != 1 || resFK.Rows[0].Values[0].AsString() != "ok" {
 			t.Fatalf("direct foreign _id lookup 64 KiB = (rows=%+v, err=%v), want [ok]", resFK.Rows, err)
+		}
+	})
+
+	t.Run("autoreview_6564456008_objectid_and_raw_bson_container_arena_budget", func(t *testing.T) {
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65644_bson",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar65644_bson: %v", err)
+		}
+		col, _ := mgr.OpenCollection("ar65644_bson")
+		wantOID := bson.NewObjectID()
+		bigArr := make(bson.A, 256)
+		bigObj := make(bson.D, 256)
+		for i := 0; i < 256; i++ {
+			bigArr[i] = nil
+			bigObj[i] = bson.E{Key: fmt.Sprintf("k%03d", i), Value: int32(i)}
+		}
+		rawDoc, err := bson.Marshal(bson.D{
+			{Key: "oid", Value: wantOID},
+			{Key: "lit_oid", Value: bson.D{{Key: "$oid", Value: wantOID.Hex()}}},
+			{Key: "big_arr", Value: bigArr},
+			{Key: "big_obj", Value: bigObj},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), rawDoc); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+
+		// 1. PRRT_kwDOWSOVKs7Kkf28: direct JSON_EXTRACT(_doc, '$.oid') returns
+		//    native KindObjectID, literal {"$oid":...} returns KindObject, and
+		//    nested $.$oid wrapper traversal still returns the 24-char hex string.
+		oidPlan := query.QueryPlan{
+			CollectionName: "ar65644_bson",
+			PostProject: []query.NamedExpr{
+				{Name: "oid", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.oid")))},
+				{Name: "lit_oid", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.lit_oid")))},
+				{Name: "oid_hex", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.oid"))), query.Lit(query.StringValue("$.$oid")))},
+			},
+		}
+		cpOID, err := query.Compile(col, mgr, oidPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile oidPlan: %v", err)
+		}
+		resOID, err := cpOID.Execute(ctx)
+		if err != nil || len(resOID.Rows) != 1 {
+			t.Fatalf("Execute oidPlan = (rows=%d, err=%v)", len(resOID.Rows), err)
+		}
+		vOID := resOID.Rows[0].Values[0]
+		if vOID.Kind != query.KindObjectID || string(vOID.Bytes) != string(wantOID[:]) {
+			t.Fatalf("JSON_EXTRACT(_doc, '$.oid') = %+v, want KindObjectID(%x)", vOID, wantOID[:])
+		}
+		vLit := resOID.Rows[0].Values[1]
+		if vLit.Kind != query.KindObject {
+			t.Fatalf("JSON_EXTRACT(_doc, '$.lit_oid') kind = %v, want KindObject", vLit.Kind)
+		}
+		vHex := resOID.Rows[0].Values[2]
+		if vHex.Kind != query.KindString || vHex.AsString() != wantOID.Hex() {
+			t.Fatalf("JSON_EXTRACT(JSON_EXTRACT(_doc, '$.oid'), '$.$oid') = %+v, want %q", vHex, wantOID.Hex())
+		}
+
+		// 2. PRRT_kwDOWSOVKs7Kkf3B: raw BSON array and embedded document of
+		//    nulls/ints both charge the ByteArena budget before allocating.
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{name: "raw_bson_array_nulls", path: "$.big_arr"},
+			{name: "raw_bson_object_ints", path: "$.big_obj"},
+		} {
+			plan := query.QueryPlan{
+				CollectionName: "ar65644_bson",
+				PostProject: []query.NamedExpr{
+					{Name: "v", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue(tc.path)))},
+				},
+			}
+			cpTight, err := query.Compile(col, mgr, plan, query.QueryOptions{
+				NullSemantics:  query.NullSemanticsSQL,
+				MaxMemoryBytes: 8192,
+			})
+			if err != nil {
+				t.Fatalf("Compile %s tight: %v", tc.name, err)
+			}
+			if _, err := cpTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+				t.Fatalf("%s under tight 8 KiB budget err = %v, want ErrMemoryLimitExceeded", tc.name, err)
+			}
 		}
 	})
 }

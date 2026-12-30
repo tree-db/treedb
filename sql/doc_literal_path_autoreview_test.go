@@ -6994,4 +6994,84 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("join-shadowed JSON_EXTRACT(app.items, '$.name') = %q, want joined_carol", gotJoin)
 		}
 	})
+
+	t.Run("autoreview_6564456008_bson_objectid_writeback_and_schema_qualified_window_binary", func(t *testing.T) {
+		// 1. PRRT_kwDOWSOVKs7Kkf28: Static JSON_EXTRACT(_doc, '$.oid') preserves
+		//    native ObjectID on BSON write-back (not embedded {"$oid":...} doc),
+		//    while literal {"$oid":...} stays an embedded document.
+		for _, name := range []string{"ar65644_oid_src", "ar65644_oid_dst"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    name,
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection %s: %v", name, err)
+			}
+		}
+		srcCol, _ := mgr.OpenCollection("ar65644_oid_src")
+		dstCol, _ := mgr.OpenCollection("ar65644_oid_dst")
+		wantOID := bson.NewObjectID()
+		wantBin := bson.Binary{Subtype: 0x80, Data: []byte{0xCA, 0xFE, 0xBA, 0xBE}}
+		rawSrc, err := bson.Marshal(bson.D{
+			{Key: "oid", Value: wantOID},
+			{Key: "lit_oid", Value: bson.D{{Key: "$oid", Value: wantOID.Hex()}}},
+			{Key: "bin", Value: wantBin},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal rawSrc: %v", err)
+		}
+		if _, err := srcCol.Insert([]byte("s1"), rawSrc); err != nil {
+			t.Fatalf("Insert rawSrc: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar65644_oid_dst (_id, oid, lit_oid) SELECT 'd1', JSON_EXTRACT(_doc, '$.oid'), JSON_EXTRACT(_doc, '$.lit_oid') FROM ar65644_oid_src`); err != nil {
+			t.Fatalf("INSERT SELECT ObjectID write-back: %v", err)
+		}
+		dstDoc, err := dstCol.Get([]byte("d1"))
+		if err != nil || len(dstDoc) == 0 {
+			t.Fatalf("dstCol.Get(d1) = (len=%d, err=%v)", len(dstDoc), err)
+		}
+		oidRaw := bson.Raw(dstDoc).Lookup("oid")
+		if oidRaw.Type != bson.TypeObjectID {
+			t.Fatalf("written-back oid BSON type = %v, want TypeObjectID", oidRaw.Type)
+		}
+		if gotOID, ok := oidRaw.ObjectIDOK(); !ok || gotOID != wantOID {
+			t.Fatalf("written-back oid = (%v, %v), want %v", gotOID, ok, wantOID)
+		}
+		litRaw := bson.Raw(dstDoc).Lookup("lit_oid")
+		if litRaw.Type != bson.TypeEmbeddedDocument {
+			t.Fatalf("written-back literal $oid BSON type = %v, want TypeEmbeddedDocument", litRaw.Type)
+		}
+
+		// 2. PRRT_kwDOWSOVKs7Kkf3J: Streaming vs in-memory window parity for
+		//    schema-qualified JSON_EXTRACT(public.t, '$.bin') with nonzero BSON binary subtype.
+		var streamBin, winBin []byte
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(public.ar65644_oid_src, '$.bin') FROM public.ar65644_oid_src`).Scan(&streamBin); err != nil {
+			t.Fatalf("streaming JSON_EXTRACT(public.t, '$.bin'): %v", err)
+		}
+		var rn int
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(public.ar65644_oid_src, '$.bin'), ROW_NUMBER() OVER () FROM public.ar65644_oid_src`).Scan(&winBin, &rn); err != nil {
+			t.Fatalf("window JSON_EXTRACT(public.t, '$.bin'): %v", err)
+		}
+		if !bytes.Equal(streamBin, wantBin.Data) || !bytes.Equal(winBin, wantBin.Data) {
+			t.Fatalf("schema-qualified BSON binary parity stream=%x win=%x, want %x", streamBin, winBin, wantBin.Data)
+		}
+		// Also verify BSON write-back from window query preserves binary subtype 0x80!
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65644_bin_dst",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar65644_bin_dst: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar65644_bin_dst (_id, bin, rn) SELECT 'b1', JSON_EXTRACT(public.ar65644_oid_src, '$.bin'), ROW_NUMBER() OVER () FROM public.ar65644_oid_src`); err != nil {
+			t.Fatalf("window INSERT SELECT BSON binary: %v", err)
+		}
+		binDstCol, _ := mgr.OpenCollection("ar65644_bin_dst")
+		binDstDoc, err := binDstCol.Get([]byte("b1"))
+		if err != nil || len(binDstDoc) == 0 {
+			t.Fatalf("binDstCol.Get(b1) = (len=%d, err=%v)", len(binDstDoc), err)
+		}
+		binVal := bson.Raw(binDstDoc).Lookup("bin")
+		if sub, data, ok := binVal.BinaryOK(); !ok || sub != wantBin.Subtype || !bytes.Equal(data, wantBin.Data) {
+			t.Fatalf("window written-back BSON binary = (ok=%v, sub=0x%x, data=%x), want (true, 0x%x, %x)", ok, sub, data, wantBin.Subtype, wantBin.Data)
+		}
+	})
 }

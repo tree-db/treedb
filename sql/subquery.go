@@ -2040,6 +2040,42 @@ func (t *memTable) resolveQualifiedSyntheticBSONDocSlot(id *IdentExpr) (int, boo
 	}
 }
 
+func (t *memTable) resolveSchemaQualifiedSyntheticBSONDocSlot(id *IdentExpr) (int, bool) {
+	if t == nil || id == nil || len(id.Parts) != 2 || id.Parts[1] == "_doc" || len(t.syntheticBSONDocSlots) == 0 {
+		return -1, false
+	}
+	if len(t.qualIndex) > 0 {
+		if _, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+			return -1, false
+		}
+	}
+	schemaQual := id.Parts[0] + "." + id.Parts[1]
+	if _, exists := t.colIndex[schemaQual]; exists {
+		return -1, false
+	}
+	if t.schemaQualSources[schemaQual] {
+		if t.hasSyntheticDocSlot(schemaQual) {
+			if slot, ok := t.resolveSyntheticBSONDocSlot(schemaQual); ok {
+				return slot, true
+			}
+		}
+		if t.hasSyntheticDocSlot(id.Parts[1]) {
+			return t.resolveSyntheticBSONDocSlot(id.Parts[1])
+		}
+		return -1, false
+	}
+	if strings.EqualFold(id.Parts[0], "public") &&
+		!t.rootAliases[id.Parts[0]] &&
+		!t.rootAliases["public"] &&
+		!t.hasVisibleSource(id.Parts[0]) &&
+		t.hasVisibleSource(id.Parts[1]) {
+		if _, hasCol := t.colIndex[id.Parts[0]]; !hasCol && t.hasSyntheticDocSlot(id.Parts[1]) {
+			return t.resolveSyntheticBSONDocSlot(id.Parts[1])
+		}
+	}
+	return -1, false
+}
+
 func rawBSONDocBytesValue(raw []byte) query.Value {
 	if len(raw) == 0 {
 		return query.NullValue()
@@ -9669,6 +9705,15 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 							return nil, err
 						}
 						return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
+					}
+				}
+				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 2 && id.Parts[1] != "_doc" {
+					if bsonSlot, ok := tbl.resolveSchemaQualifiedSyntheticBSONDocSlot(id); ok {
+						a1, err := lowerExprForMem(n.Args[1], tbl, params)
+						if err != nil {
+							return nil, err
+						}
+						return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
 					}
 				}
 				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 {

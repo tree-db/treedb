@@ -1417,26 +1417,74 @@ func extractRawBSONJSONPathExtJSONFallback(rawDoc []byte, parts []string, arena 
 func bsonCoreValueToRawExtractValue(v bsoncore.Value, arena *ByteArena, mongoMode bool) (Value, error) {
 	switch v.Type {
 	case bsoncore.TypeArray:
-		vals, err := bsoncore.Array(v.Data).Values()
-		if err != nil {
-			return NullValue(), err
+		arr, ok := v.ArrayOK()
+		if !ok || len(arr) < 5 {
+			return NullValue(), fmt.Errorf("query: invalid BSON array")
 		}
-		elems := make([]Value, len(vals))
-		for i, ev := range vals {
-			qv, err := bsonCoreValueToRawExtractValue(ev, arena, mongoMode)
+		// Count elements with zero allocations and charge the output []Value
+		// backing storage against the arena budget before allocating.
+		body := arr[4 : len(arr)-1]
+		var count int
+		for scan := body; len(scan) > 0; {
+			_, rest, ok := bsoncore.ReadElement(scan)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON array element")
+			}
+			scan = rest
+			count++
+		}
+		if count == 0 {
+			return ArrayValue(nil), nil
+		}
+		if arena != nil && !arena.reserveHeapBytes(int64(count)*valueElemSize) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		elems := make([]Value, 0, count)
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON array element")
+			}
+			body = rest
+			qv, err := bsonCoreValueToRawExtractValue(el.Value(), arena, mongoMode)
 			if err != nil {
 				return Value{}, err
 			}
-			elems[i] = qv
+			elems = append(elems, qv)
 		}
 		return ArrayValue(elems), nil
 	case bsoncore.TypeEmbeddedDocument:
-		elems, err := bsoncore.Document(v.Data).Elements()
-		if err != nil {
-			return NullValue(), err
+		sub, ok := v.DocumentOK()
+		if !ok || len(sub) < 5 {
+			return NullValue(), fmt.Errorf("query: invalid BSON embedded document")
 		}
-		kv := make([]Value, 0, len(elems)*2)
-		for _, el := range elems {
+		// Count elements and key bytes with zero allocations and charge the
+		// output []Value backing storage and keys before allocating.
+		body := sub[4 : len(sub)-1]
+		var count int
+		var keyBytes int64
+		for scan := body; len(scan) > 0; {
+			el, rest, ok := bsoncore.ReadElement(scan)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			scan = rest
+			count++
+			keyBytes += int64(len(el.Key()))
+		}
+		if count == 0 {
+			return ObjectValue(nil), nil
+		}
+		if arena != nil && !arena.reserveHeapBytes(int64(count)*2*valueElemSize+keyBytes) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		kv := make([]Value, 0, count*2)
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			body = rest
 			qv, err := bsonCoreValueToRawExtractValue(el.Value(), arena, mongoMode)
 			if err != nil {
 				return Value{}, err
@@ -1536,6 +1584,19 @@ func convertResolvedRawBSONValue(cur bsoncore.Value, suffix []string, arena *Byt
 				return DateTimeValue(dt), nil
 			}
 			return Int64Value(dt), nil
+		}
+	}
+	if cur.Type == bsoncore.TypeObjectID {
+		if oid, ok := cur.ObjectIDOK(); ok {
+			if arena != nil {
+				buf, err := arena.Alloc(len(oid))
+				if err != nil {
+					return Value{}, err
+				}
+				copy(buf, oid[:])
+				return Value{Kind: KindObjectID, Bytes: buf}, nil
+			}
+			return ObjectIDValue(oid), nil
 		}
 	}
 	// Recursively convert selected values so native BSON leaves (Binary with
@@ -1682,6 +1743,70 @@ func evalJSONExtractPathSegments(ce *CompiledExpr, tuple []Value, meta RowMeta, 
 	return parseJSONPathSegments(pv.AsString()), true, nil
 }
 
+// evalRawBSONDollarSuffix evaluates a `$`-prefixed JSONPath suffix against a
+// resolved raw BSON value while matching projected-slot SQL/Mongo semantics for
+// every BSON scalar type.
+func evalRawBSONDollarSuffix(cur bsoncore.Value, suffix []string, arena *ByteArena, mongoMode, fromContainer bool) (Value, bool, error) {
+	switch cur.Type {
+	case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
+		return Value{}, false, nil
+	case bsoncore.TypeDateTime:
+		// A DateTime extracted directly from _doc projects as SQL Int64
+		// (no $date wrapper), whereas a DateTime inside a previously
+		// selected container projects as an Extended JSON {"$date":...}
+		// wrapper in bsonCoreValueToRawExtractValue.
+		if mongoMode || fromContainer {
+			v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+			return v, true, err
+		}
+		return NullValue(), true, nil
+	case bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeBoolean:
+		// In SQL mode, an intermediate JSON_EXTRACT of an int/bool
+		// yields a native SQL scalar, not an Extended JSON wrapper object;
+		// match projected-slot evaluation by returning NULL.
+		if mongoMode {
+			v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+			return v, true, err
+		}
+		return NullValue(), true, nil
+	case bsoncore.TypeDouble:
+		// Finite doubles project as native SQL Float64 (no $numberDouble wrapper),
+		// whereas non-finite doubles (NaN/Inf) project as relaxed ExtJSON wrappers.
+		if !mongoMode {
+			if f, ok := cur.DoubleOK(); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return NullValue(), true, nil
+			}
+		}
+		v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+		return v, true, err
+	case bsoncore.TypeDecimal128:
+		// Exact int64/uint64 Decimal128 values project as native SQL integers
+		// (no $numberDecimal wrapper), whereas fractional or out-of-range
+		// Decimal128 values project as relaxed ExtJSON wrappers.
+		if !mongoMode {
+			if _, convErr := bsonCoreValueToQueryValueOpts(cur, nil, false); convErr == nil {
+				return NullValue(), true, nil
+			}
+		}
+		v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+		return v, true, err
+	case bsoncore.TypeBinary:
+		// Check whether the binary payload parses as JSON containing
+		// the literal `$`-prefixed key (including explicit JSON null)
+		// before falling back to the Extended JSON `$binary` wrapper.
+		_, binData, _ := cur.BinaryOK()
+		if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, suffix, true); rErr == nil && found {
+			v, err := parseJSONParserValue(rawJSON, dt, arena)
+			return v, true, err
+		}
+		v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+		return v, true, err
+	default:
+		v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+		return v, true, err
+	}
+}
+
 // evalDirectOrNestedRawBSONJSONExtract evaluates pre-resolved direct or
 // arbitrary-depth nested JSON_EXTRACT(..., pathN) chains rooted at streaming
 // raw BSON _doc or fnJSONExtractRawBSON in a single evaluation pass:
@@ -1790,88 +1915,15 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 			continue
 		}
 		if strings.HasPrefix(stepPath[0], "$") {
-			switch cur.Type {
-			case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
-			case bsoncore.TypeDateTime:
-				// A DateTime extracted directly from _doc projects as SQL Int64
-				// (no $date wrapper), whereas a DateTime inside a previously
-				// selected container projects as an Extended JSON {"$date":...}
-				// wrapper in bsonCoreValueToRawExtractValue.
-				if mongoMode || fromContainer {
-					val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
-					if err != nil {
-						return Value{}, err
-					}
-					haveVal = true
-					continue
+			dollarVal, handled, dErr := evalRawBSONDollarSuffix(cur, stepPath, arena, mongoMode, fromContainer)
+			if dErr != nil {
+				return Value{}, dErr
+			}
+			if handled {
+				if dollarVal.Kind == KindNull {
+					return NullValue(), nil
 				}
-				return NullValue(), nil
-			case bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeBoolean:
-				// In SQL mode, an intermediate JSON_EXTRACT of an int/bool
-				// yields a native SQL scalar, not an Extended JSON wrapper object;
-				// match projected-slot evaluation by returning NULL.
-				if mongoMode {
-					val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
-					if err != nil {
-						return Value{}, err
-					}
-					haveVal = true
-					continue
-				}
-				return NullValue(), nil
-			case bsoncore.TypeDouble:
-				// Finite doubles project as native SQL Float64 (no $numberDouble wrapper),
-				// whereas non-finite doubles (NaN/Inf) project as relaxed ExtJSON wrappers.
-				if !mongoMode {
-					if f, ok := cur.DoubleOK(); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
-						return NullValue(), nil
-					}
-				}
-				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
-				if err != nil {
-					return Value{}, err
-				}
-				haveVal = true
-				continue
-			case bsoncore.TypeDecimal128:
-				// Exact int64/uint64 Decimal128 values project as native SQL integers
-				// (no $numberDecimal wrapper), whereas fractional or out-of-range
-				// Decimal128 values project as relaxed ExtJSON wrappers.
-				if !mongoMode {
-					if _, convErr := bsonCoreValueToQueryValueOpts(cur, nil, false); convErr == nil {
-						return NullValue(), nil
-					}
-				}
-				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
-				if err != nil {
-					return Value{}, err
-				}
-				haveVal = true
-				continue
-			case bsoncore.TypeBinary:
-				// Check whether the binary payload parses as JSON containing
-				// the literal `$`-prefixed key (including explicit JSON null)
-				// before falling back to the Extended JSON `$binary` wrapper.
-				_, binData, _ := cur.BinaryOK()
-				if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, stepPath, true); rErr == nil && found {
-					val, err = parseJSONParserValue(rawJSON, dt, arena)
-					if err != nil {
-						return Value{}, err
-					}
-					haveVal = true
-					continue
-				}
-				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
-				if err != nil {
-					return Value{}, err
-				}
-				haveVal = true
-				continue
-			default:
-				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
-				if err != nil {
-					return Value{}, err
-				}
+				val = dollarVal
 				haveVal = true
 				continue
 			}
@@ -1887,29 +1939,15 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 				continue
 			}
 			if strings.HasPrefix(nextSuffix[0], "$") {
-				switch nextCur.Type {
-				case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
-				case bsoncore.TypeBinary:
-					_, binData, _ := nextCur.BinaryOK()
-					if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, nextSuffix, true); rErr == nil && found {
-						val, err = parseJSONParserValue(rawJSON, dt, arena)
-						if err != nil {
-							return Value{}, err
-						}
-						haveVal = true
-						continue
+				dollarVal, handled, dErr := evalRawBSONDollarSuffix(nextCur, nextSuffix, arena, mongoMode, true)
+				if dErr != nil {
+					return Value{}, dErr
+				}
+				if handled {
+					if dollarVal.Kind == KindNull {
+						return NullValue(), nil
 					}
-					val, err = extractRawBSONScalarExtJSON(nextCur, nextSuffix, arena)
-					if err != nil {
-						return Value{}, err
-					}
-					haveVal = true
-					continue
-				default:
-					val, err = extractRawBSONScalarExtJSON(nextCur, nextSuffix, arena)
-					if err != nil {
-						return Value{}, err
-					}
+					val = dollarVal
 					haveVal = true
 					continue
 				}

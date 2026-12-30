@@ -316,6 +316,9 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 				if c.prefix != nil {
 					c.prefix.PoisonAccepted(err)
 				}
+				if c.semanticWaiters > 0 {
+					c.semanticCond.Broadcast()
+				}
 				c.semanticMu.Unlock()
 				db.retainOriginalCleanupError(err)
 				if db.notifyError != nil {
@@ -334,6 +337,9 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 			curParked = true
 			if c.prefix != nil {
 				c.prefix.PoisonAccepted(err)
+			}
+			if c.semanticWaiters > 0 {
+				c.semanticCond.Broadcast()
 			}
 			c.semanticMu.Unlock()
 			db.retainOriginalCleanupError(err)

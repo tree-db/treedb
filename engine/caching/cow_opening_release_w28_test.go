@@ -727,3 +727,84 @@ func TestSemanticCleanupPanicUnwindRestoresSuffixAndReleasesGuard(t *testing.T) 
 		t.Fatalf("cleanup guard leaked after suffix drain: %v", err)
 	}
 }
+
+func TestSemanticCleanupFailureWakesWaiterBeforeNotifyErrorReturns(t *testing.T) {
+	db, c := cowCutFixture(t)
+	db.ownedCloseGuard = db.backend.(*backenddb.DB).OwnedCallbackCloseGuard()
+
+	failErr := errors.New("p5 cleanup failure before notifyError")
+	finishStarted := make(chan struct{})
+	finishRelease := make(chan struct{})
+	notifyStarted := make(chan struct{})
+	notifyRelease := make(chan struct{})
+	db.notifyError = func(error) {
+		close(notifyStarted)
+		<-notifyRelease
+	}
+
+	s := newTestSemanticState(func() error {
+		close(finishStarted)
+		<-finishRelease
+		return failErr
+	})
+	c.semanticMu.Lock()
+	c.enqueueSemanticLocked(s.Release())
+	c.semanticMu.Unlock()
+
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		db.drainSemanticCleanup()
+	}()
+
+	select {
+	case <-finishStarted:
+	case <-time.After(5 * time.Second):
+		close(finishRelease)
+		close(notifyRelease)
+		t.Fatal("timed out waiting for cleanup record to start")
+	}
+
+	joinErrCh := make(chan error, 1)
+	go func() {
+		joinErrCh <- db.joinSemanticCleanupFrontier()
+	}()
+
+	// Wait until joinSemanticCleanupFrontier is registered as a waiter asleep
+	// on semanticCond before allowing Finish to return failErr.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c.semanticMu.Lock()
+		waiters := c.semanticWaiters
+		c.semanticMu.Unlock()
+		if waiters > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(finishRelease)
+
+	select {
+	case <-notifyStarted:
+	case <-time.After(5 * time.Second):
+		close(notifyRelease)
+		t.Fatal("timed out waiting for notifyError entry")
+	}
+
+	// Waiter MUST wake and observe failErr while notifyError is still blocked.
+	select {
+	case jErr := <-joinErrCh:
+		if !errors.Is(jErr, failErr) {
+			close(notifyRelease)
+			<-drainDone
+			t.Fatalf("expected join err %v while notifyError blocked, got %v", failErr, jErr)
+		}
+	case <-time.After(5 * time.Second):
+		close(notifyRelease)
+		<-drainDone
+		t.Fatal("frontier waiter stalled behind blocked notifyError")
+	}
+
+	close(notifyRelease)
+	<-drainDone
+}

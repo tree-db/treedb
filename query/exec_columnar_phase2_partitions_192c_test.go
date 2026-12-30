@@ -215,10 +215,15 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 			}
 		}
 
-		// With Phase-1 scatter capped at 48 workers, default 64 MiB budget at 192
-		// workers keeps all 512 partitions (48*512 = 24,576 <= 32,768 slots).
-		if npDef, shDef := chooseMKParts(192, mem64MiB); npDef != 512 || shDef != wantShift(512) {
-			t.Fatalf("default 64MiB chooseMKParts(w=192) = (%d, %d), want (512, %d)", npDef, shDef, wantShift(512))
+		// With Phase-1 scatter capped at 48 workers and 4 KiB first-slab accounting
+		// within maxMem/2 (32 MiB), default 64 MiB budget at 192 workers keeps 128
+		// partitions (48*128*4 KiB = 24 MiB <= 32 MiB) well above the 64-part floor,
+		// and 8 MiB shrinks cleanly to 16 partitions (48*16*4 KiB = 3 MiB <= 4 MiB).
+		if npDef, shDef := chooseMKParts(192, mem64MiB); npDef != 128 || shDef != wantShift(128) {
+			t.Fatalf("default 64MiB chooseMKParts(w=192) = (%d, %d), want (128, %d)", npDef, shDef, wantShift(128))
+		}
+		if np8, _ := chooseMKParts(192, mem8MiB); np8 != 16 {
+			t.Fatalf("tight 8MiB chooseMKParts(w=192) = %d, want 16 (first-slab footprint 3 MiB <= 4 MiB)", np8)
 		}
 
 		for _, w := range []int{1, 4, 8, 16, 64, 128, 192} {
@@ -813,5 +818,49 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 			t.Fatalf("dictDistinctPartLastInitWorkers=%d want 1 (idle workers must not eagerly allocate 512-part buffers)", initW)
 		}
 		assertRowsExactMatch(t, "DictDistinct_192Workers_1Part", gotRes.Rows, refRes.Rows, true)
+	})
+
+	t.Run("MultiKey_TightBudget_SerialFlushFallbackParity", func(t *testing.T) {
+		// Multi-part collection under tight MaxMemoryBytes exercises chooseMKParts
+		// first-slab budget sizing + the serial post-Phase-1 flush guard (when
+		// headroom < 2*totalLocalMem) without losing accuracy or failing under -race.
+		mgrMK, colMK, cleanupMK := openPhase2PartitionTestCollection(t, "p2_mk_tight", 6, 400)
+		defer cleanupMK()
+
+		plan := QueryPlan{
+			Filter: Gte(Field("Tag"), Lit(Int64Value(1))),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{
+					{Name: "h", Expr: Field("Host")},
+					{Name: "r", Expr: Field("Region")},
+				},
+				Aggs: []AggSpec{
+					{Name: "c", Op: AggCountStar},
+					{Name: "s", Op: AggSum, Expr: Field("Metric")},
+				},
+			},
+			OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "h", Desc: false}, {Field: "r", Desc: false}},
+			Limit:   40,
+		}
+		refCP, err := Compile(colMK, mgrMK, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 30})
+		if err != nil {
+			t.Fatalf("compile ref: %v", err)
+		}
+		refRes, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec ref: %v", err)
+		}
+
+		for _, mem := range []int64{4 << 20, 1 << 20} {
+			cpTight, err := Compile(colMK, mgrMK, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 16, MaxMemoryBytes: mem})
+			if err != nil {
+				t.Fatalf("compile tight (%d): %v", mem, err)
+			}
+			gotRes, err := cpTight.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec tight (%d): %v", mem, err)
+			}
+			assertRowsExactMatch(t, fmt.Sprintf("MultiKey_Tight_%d", mem), gotRes.Rows, refRes.Rows, true)
+		}
 	})
 }

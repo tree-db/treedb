@@ -73,18 +73,19 @@ func chooseMKParts(workers int, maxMem int64) (numParts int, partShift uint) {
 	p1Workers := phase1ScatterWorkers(workers)
 	numParts = phase2TargetParts(workers, mkDefaultParts, mkMaxParts)
 	if maxMem > 0 {
-		// Slabs are allocated lazily on demand and strictly guarded by runtime
-		// mkTryReserveMem checks; size partitions using conservative per-slot
-		// metadata/occupancy headroom (512 B/slot, matching dict-eval and
-		// dict-distinct) rather than charging 4 KiB per empty (worker, part) slot.
-		budget := maxMem / 4
-		for numParts > 16 && int64(p1Workers)*int64(numParts) > budget/512 {
+		// Account for first-slab occupancy (mkSlabSmallCap = 4 KiB per active
+		// worker-partition slot) within maxMem/2 so well-distributed workloads
+		// that touch every slot stay on the fast path without exhausting maxMem.
+		// On tight budgets (< 4 KiB * p1Workers * 16), shrink down to 16 or 1.
+		slabBudget := maxMem / 2
+		for numParts > 16 && int64(p1Workers)*int64(numParts) > slabBudget/mkSlabSmallCap {
 			numParts >>= 1
 		}
-		if int64(p1Workers)*int64(numParts) > budget/512 {
-			numParts = 16
-			if int64(p1Workers)*16 > budget/256 {
+		if int64(p1Workers)*int64(numParts) > slabBudget/mkSlabSmallCap {
+			if int64(p1Workers)*16 > slabBudget/256 {
 				numParts = 1
+			} else {
+				numParts = 16
 			}
 		}
 	}
@@ -7659,9 +7660,34 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			ws.parts[p].sealCur()
 		}
 	}
-	if len(activeWorkers) == 1 {
-		flushWorker(activeWorkers[0])
-	} else if len(activeWorkers) > 1 {
+	// Parallelize post-Phase-1 flush when memory is unbounded or headroom
+	// comfortably covers concurrent destination-slab reservations before source
+	// local tables are released; under tight finite budgets, flush serially so
+	// each worker releases its local table before the next worker allocates slabs.
+	canParallelFlush := len(activeWorkers) > 1
+	if canParallelFlush && maxMem > 0 {
+		var totalLocalMem int64
+		for _, ws := range activeWorkers {
+			if ws.wordLocal != nil {
+				totalLocalMem += ws.wordLocal.accounted
+			}
+			if ws.local != nil {
+				totalLocalMem += ws.local.accounted
+			}
+		}
+		headroom := maxMem - curMem.Load()
+		if headroom <= 0 || headroom < totalLocalMem*2 {
+			canParallelFlush = false
+		}
+	}
+	if !canParallelFlush {
+		for _, ws := range activeWorkers {
+			flushWorker(ws)
+			if flushFallback.Load() {
+				break
+			}
+		}
+	} else {
 		var flushWG sync.WaitGroup
 		flushWG.Add(len(activeWorkers) - 1)
 		for i := 1; i < len(activeWorkers); i++ {

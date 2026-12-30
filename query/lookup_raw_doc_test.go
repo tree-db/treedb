@@ -2060,5 +2060,68 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if len(resTplOrder.Rows) != 2 {
 			t.Fatalf("staged ORDER BY on TemplateV1 under %d got rows=%d, want 2", tplOrderBudget, len(resTplOrder.Rows))
 		}
+
+		// (o) PRRT_kwDOWSOVKs7Kaqo4 & PRRT_kwDOWSOVKs7Kaqo-: ordered QueryRowsWithIndexes
+		//     with IncludeRawDoc uses single query-scoped RLS authorization and
+		//     never returns a denied row with empty RawDoc, and labels DocFormat
+		//     consistently with the unordered path.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_ordered_refetch_rls",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_ordered_refetch_rls: %v", err)
+		}
+		ordCol, _ := mgr.OpenCollection("ar_ordered_refetch_rls")
+		if _, err := ordCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp"}); err != nil {
+			t.Fatalf("CreateIndex ordCol: %v", err)
+		}
+		for i, ten := range []string{"ta", "tb", "ta"} {
+			rawJSON := []byte(fmt.Sprintf(`{"grp":"g","id":%d,"tenant":"%s"}`, i+1, ten))
+			env, err := collections.EncodeTemplateV1DocumentJSON(rawJSON)
+			if err != nil {
+				t.Fatalf("EncodeTemplateV1DocumentJSON ord %d: %v", i, err)
+			}
+			if _, err := ordCol.Insert([]byte(fmt.Sprintf("o%d", i+1)), env); err != nil {
+				t.Fatalf("Insert ord %d: %v", i, err)
+			}
+		}
+		// Dynamic ReadPredicate that allows pass 1 and denies on a second check
+		// for id=3 to verify fail-closed omission (never returning empty RawDoc).
+		var checks int
+		mgr.SetCollectionRLSPolicy("ar_ordered_refetch_rls", collections.RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant",
+			ReadPredicate: func(_ context.Context, p collections.Principal, doc []byte) (bool, error) {
+				if !strings.Contains(string(doc), `"tenant":"`+p.TenantID+`"`) {
+					return false, nil
+				}
+				checks++
+				if strings.Contains(string(doc), `"id":3`) && checks > 3 {
+					return false, nil
+				}
+				return true, nil
+			},
+		})
+		ordCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "ta"})
+		ordRes, err := ordCol.QueryRowsWithIndexes(ordCtx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			OrderBy:       []collections.SortSpec{{Field: "id", Desc: false}},
+			IncludeRawDoc: true,
+		})
+		if err != nil {
+			t.Fatalf("ordered QueryRowsWithIndexes RLS: %v", err)
+		}
+		for _, r := range ordRes.Rows {
+			if len(r.RawDoc) == 0 {
+				t.Fatalf("ordered QueryRowsWithIndexes returned row %q with empty RawDoc after denial", string(r.ID))
+			}
+			if r.DocFormat != collections.DocumentFormatTemplateV1 {
+				t.Fatalf("ordered QueryRowsWithIndexes DocFormat = %q, want %q", r.DocFormat, collections.DocumentFormatTemplateV1)
+			}
+		}
+		if len(ordRes.Rows) != 1 || ordRes.Rows[0].Values[0].Int64 != 1 {
+			t.Fatalf("ordered QueryRowsWithIndexes denied-on-refetch rows = %+v, want only id=1", ordRes.Rows)
+		}
 	})
 }

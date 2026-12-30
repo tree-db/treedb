@@ -1940,22 +1940,48 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 		if req.Limit > 0 && req.Limit < take {
 			take = req.Limit
 		}
-		page := make([]IndexedRowResult, take)
-		copy(page, res.Rows[req.Offset:req.Offset+take])
+		page := make([]IndexedRowResult, 0, take)
+		var viewMeta CollectionMeta
+		if view.nativeRead != nil {
+			viewMeta = view.nativeRead.meta
+		} else if view.catalog != nil {
+			viewMeta = view.catalog.meta
+		}
+		reconstructedJSON := columnStoreCanReconstructDocument(viewMeta)
 		var pageRawBytes int64
-		for i := range page {
-			raw, fmtDoc, found, gErr := view.GetIntoWithFormat(page[i].ID, nil)
+		for _, candidate := range res.Rows[req.Offset : req.Offset+take] {
+			// Pass 1 already authorized every candidate row on this exact pinned
+			// snapshot using the query-scoped rlsCheck. Read from the same pinned
+			// view without re-consulting mutable live RLS state, and omit any
+			// missing row rather than returning a partial row with empty RawDoc.
+			raw, fmtDoc, found, gErr := view.getIntoWithFormatUnchecked(candidate.ID, nil)
 			if gErr != nil {
 				return IndexedRowQueryResult{}, gErr
 			}
-			if found {
-				pageRawBytes += int64(len(raw))
-				if req.MaxRawDocBytes > 0 && pageRawBytes > req.MaxRawDocBytes {
-					return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
-				}
-				page[i].RawDoc = raw
-				page[i].DocFormat = fmtDoc
+			if !found {
+				continue
 			}
+			if rlsCheck != nil {
+				allowed, rlsErr := rlsCheck(raw)
+				if rlsErr != nil {
+					return IndexedRowQueryResult{}, rlsErr
+				}
+				if !allowed {
+					continue
+				}
+			}
+			pageRawBytes += int64(len(raw))
+			if req.MaxRawDocBytes > 0 && pageRawBytes > req.MaxRawDocBytes {
+				return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
+			}
+			if reconstructedJSON {
+				fmtDoc = DocumentFormatJSON
+			} else {
+				fmtDoc = normalizedDocumentFormat(fmtDoc)
+			}
+			candidate.RawDoc = raw
+			candidate.DocFormat = fmtDoc
+			page = append(page, candidate)
 		}
 		res.Rows = page
 		return res, nil

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"treedb.dev/query"
 )
@@ -13,7 +14,22 @@ type valuesSetOpKind uint8
 const (
 	valuesSetOpUnion valuesSetOpKind = iota + 1
 	valuesSetOpUnionAll
+	valuesSetOpIntersect
+	valuesSetOpIntersectAll
+	valuesSetOpExcept
+	valuesSetOpExceptAll
 )
+
+func (k valuesSetOpKind) keyword() string {
+	switch k {
+	case valuesSetOpIntersect, valuesSetOpIntersectAll:
+		return "INTERSECT"
+	case valuesSetOpExcept, valuesSetOpExceptAll:
+		return "EXCEPT"
+	default:
+		return "UNION"
+	}
+}
 
 type valuesSetOpBranch struct {
 	kind valuesSetOpKind
@@ -170,14 +186,15 @@ func buildValuesSelectStmt(rows [][]Expr, numParam int) *SelectStmt {
 	}
 }
 
-// parseValuesStmt parses VALUES (...), (...) optionally followed by UNION [ALL]
-// or trailing ORDER BY / LIMIT / OFFSET / FOR UPDATE clauses.
+// parseValuesStmt parses VALUES (...), (...) optionally followed by set
+// operations (UNION / INTERSECT / EXCEPT) or trailing ORDER BY / LIMIT /
+// OFFSET / FOR UPDATE clauses.
 func (p *parser) parseValuesStmt() (*SelectStmt, error) {
 	vals, err := p.parseValuesListOnly()
 	if err != nil {
 		return nil, err
 	}
-	if p.isIdentWord("UNION") {
+	if p.atSetOperation() {
 		return p.parseSetOpTail(vals, false)
 	}
 	orderBy, err := p.parseOrderByClause()
@@ -232,7 +249,7 @@ func (p *parser) parseQueryWithSetOps() (*SelectStmt, error) {
 	return p.parseSetOpTail(sel, leftParen)
 }
 
-func (p *parser) parseSetOpBranch() (*SelectStmt, bool, error) {
+func (p *parser) parseSetOpBranch(opName string) (*SelectStmt, bool, error) {
 	switch {
 	case p.cur.Kind == TokLParen:
 		p.advance()
@@ -257,73 +274,88 @@ func (p *parser) parseSetOpBranch() (*SelectStmt, bool, error) {
 		sel, err := p.parseTableShorthand()
 		return sel, false, err
 	default:
-		return nil, false, fmt.Errorf("%w: expected SELECT or VALUES after UNION, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		return nil, false, fmt.Errorf("%w: expected SELECT or VALUES after %s, got %q at offset %d", ErrSyntax, opName, p.cur.Raw, p.cur.Pos)
 	}
 }
 
-// parseSetOpTail parses zero or more trailing UNION [ALL|DISTINCT] branches
-// and any trailing ORDER BY / LIMIT / OFFSET / FOR UPDATE applied to the union.
-func (p *parser) parseSetOpTail(left *SelectStmt, leftParenthesized bool) (*SelectStmt, error) {
-	if !p.isIdentWord("UNION") {
-		return left, nil
-	}
-	if !leftParenthesized && (len(left.OrderBy) > 0 || left.Limit != nil || left.Offset != nil || left.Locking != nil) {
-		return nil, fmt.Errorf("%w: ORDER BY/LIMIT/OFFSET/FOR UPDATE on left side of UNION requires parentheses", ErrSyntax)
-	}
-	var branches []valuesSetOpBranch
-	var orderBy []OrderByItem
-	var limit, offset Expr
-	var locking *SelectLockingClause
-	hoistedTrailing := false
+func selectHasTrailingModifiers(s *SelectStmt) bool {
+	return len(s.OrderBy) > 0 || s.Limit != nil || s.Offset != nil || s.Locking != nil
+}
 
-	for p.isIdentWord("UNION") {
+type setOpTrailingModifiers struct {
+	orderBy []OrderByItem
+	limit   Expr
+	offset  Expr
+	locking *SelectLockingClause
+	present bool
+}
+
+func extractTrailingModifiers(s *SelectStmt) (*SelectStmt, setOpTrailingModifiers) {
+	mods := setOpTrailingModifiers{
+		orderBy: s.OrderBy,
+		limit:   s.Limit,
+		offset:  s.Offset,
+		locking: s.Locking,
+		present: true,
+	}
+	cp := *s
+	cp.OrderBy = nil
+	cp.Limit = nil
+	cp.Offset = nil
+	cp.Locking = nil
+	return &cp, mods
+}
+
+func (p *parser) parseSetOpKind() (valuesSetOpKind, string) {
+	switch {
+	case p.isIdentWord("INTERSECT"):
 		p.advance()
-		kind := valuesSetOpUnion
 		if p.isIdentWord("ALL") {
-			kind = valuesSetOpUnionAll
 			p.advance()
-		} else if p.cur.Kind == TokDistinct {
+			return valuesSetOpIntersectAll, "INTERSECT"
+		}
+		if p.cur.Kind == TokDistinct {
 			p.advance()
 		}
-		rhs, rhsParen, err := p.parseSetOpBranch()
-		if err != nil {
-			return nil, err
+		return valuesSetOpIntersect, "INTERSECT"
+	case p.isIdentWord("EXCEPT"):
+		p.advance()
+		if p.isIdentWord("ALL") {
+			p.advance()
+			return valuesSetOpExceptAll, "EXCEPT"
 		}
-		if !rhsParen && (len(rhs.OrderBy) > 0 || rhs.Limit != nil || rhs.Offset != nil || rhs.Locking != nil) {
-			if p.isIdentWord("UNION") {
-				return nil, fmt.Errorf("%w: ORDER BY/LIMIT/OFFSET/FOR UPDATE before UNION requires parentheses", ErrSyntax)
-			}
-			orderBy = rhs.OrderBy
-			limit = rhs.Limit
-			offset = rhs.Offset
-			locking = rhs.Locking
-			rhsCopy := *rhs
-			rhsCopy.OrderBy = nil
-			rhsCopy.Limit = nil
-			rhsCopy.Offset = nil
-			rhsCopy.Locking = nil
-			rhs = &rhsCopy
-			hoistedTrailing = true
+		if p.cur.Kind == TokDistinct {
+			p.advance()
 		}
-		branches = append(branches, valuesSetOpBranch{kind: kind, rhs: rhs})
+		return valuesSetOpExcept, "EXCEPT"
+	default: // UNION
+		p.advance()
+		if p.isIdentWord("ALL") {
+			p.advance()
+			return valuesSetOpUnionAll, "UNION"
+		}
+		if p.cur.Kind == TokDistinct {
+			p.advance()
+		}
+		return valuesSetOpUnion, "UNION"
 	}
+}
 
-	if !hoistedTrailing {
-		var err error
-		orderBy, err = p.parseOrderByClause()
-		if err != nil {
-			return nil, err
-		}
-		limit, offset, err = p.parseLimitOffsetClauses()
-		if err != nil {
-			return nil, err
-		}
-		locking, err = p.parseLockingClause()
-		if err != nil {
-			return nil, err
-		}
+func (p *parser) parseTrailingSetOpModifiers(mods *setOpTrailingModifiers) error {
+	var err error
+	mods.orderBy, err = p.parseOrderByClause()
+	if err != nil {
+		return err
 	}
+	mods.limit, mods.offset, err = p.parseLimitOffsetClauses()
+	if err != nil {
+		return err
+	}
+	mods.locking, err = p.parseLockingClause()
+	return err
+}
 
+func (p *parser) wrapSetOpNode(left *SelectStmt, branches []valuesSetOpBranch, mods setOpTrailingModifiers) *SelectStmt {
 	var root SelectStmt
 	if left.setOp != nil || left.recursive != nil {
 		lhsCopy := *left
@@ -341,13 +373,109 @@ func (p *parser) parseSetOpTail(left *SelectStmt, leftParenthesized bool) (*Sele
 	}
 	root.setOp = &valuesSetOp{
 		branches: branches,
-		orderBy:  orderBy,
-		limit:    limit,
-		offset:   offset,
-		locking:  locking,
+		orderBy:  mods.orderBy,
+		limit:    mods.limit,
+		offset:   mods.offset,
+		locking:  mods.locking,
 	}
 	root.NumParam = p.maxParamIdx
-	return &root, nil
+	return &root
+}
+
+// parseIntersectTail folds zero or more INTERSECT [ALL|DISTINCT] branches onto
+// left. Any unparenthesized trailing ORDER BY / LIMIT / OFFSET / FOR UPDATE on
+// the final INTERSECT branch is returned via hoisted so the outermost set-op
+// level applies it per PostgreSQL precedence.
+func (p *parser) parseIntersectTail(left *SelectStmt, leftParenthesized bool) (*SelectStmt, setOpTrailingModifiers, error) {
+	if !p.isIdentWord("INTERSECT") {
+		return left, setOpTrailingModifiers{}, nil
+	}
+	if !leftParenthesized && selectHasTrailingModifiers(left) {
+		return nil, setOpTrailingModifiers{}, fmt.Errorf("%w: ORDER BY/LIMIT/OFFSET/FOR UPDATE on left side of INTERSECT requires parentheses", ErrSyntax)
+	}
+	var branches []valuesSetOpBranch
+	var hoisted setOpTrailingModifiers
+	for p.isIdentWord("INTERSECT") {
+		kind, opName := p.parseSetOpKind()
+		rhs, rhsParen, err := p.parseSetOpBranch(opName)
+		if err != nil {
+			return nil, setOpTrailingModifiers{}, err
+		}
+		if !rhsParen && selectHasTrailingModifiers(rhs) {
+			if p.atSetOperation() {
+				nextOp := strings.ToUpper(p.cur.Raw)
+				return nil, setOpTrailingModifiers{}, fmt.Errorf("%w: ORDER BY/LIMIT/OFFSET/FOR UPDATE before %s requires parentheses", ErrSyntax, nextOp)
+			}
+			rhs, hoisted = extractTrailingModifiers(rhs)
+		}
+		branches = append(branches, valuesSetOpBranch{kind: kind, rhs: rhs})
+	}
+	return p.wrapSetOpNode(left, branches, setOpTrailingModifiers{}), hoisted, nil
+}
+
+// parseSetOpTail parses zero or more trailing UNION / INTERSECT / EXCEPT
+// [ALL|DISTINCT] branches (with PostgreSQL precedence: INTERSECT binds tighter
+// than UNION and EXCEPT, which associate left-to-right) and any trailing
+// ORDER BY / LIMIT / OFFSET / FOR UPDATE applied to the set operation.
+func (p *parser) parseSetOpTail(left *SelectStmt, leftParenthesized bool) (*SelectStmt, error) {
+	if !p.atSetOperation() {
+		return left, nil
+	}
+	if !leftParenthesized && selectHasTrailingModifiers(left) {
+		opName := strings.ToUpper(p.cur.Raw)
+		return nil, fmt.Errorf("%w: ORDER BY/LIMIT/OFFSET/FOR UPDATE on left side of %s requires parentheses", ErrSyntax, opName)
+	}
+
+	var hoisted setOpTrailingModifiers
+	if p.isIdentWord("INTERSECT") {
+		var err error
+		left, hoisted, err = p.parseIntersectTail(left, leftParenthesized)
+		if err != nil {
+			return nil, err
+		}
+		if !p.isIdentWord("UNION") && !p.isIdentWord("EXCEPT") {
+			if !hoisted.present {
+				if err := p.parseTrailingSetOpModifiers(&hoisted); err != nil {
+					return nil, err
+				}
+			}
+			left.setOp.orderBy = hoisted.orderBy
+			left.setOp.limit = hoisted.limit
+			left.setOp.offset = hoisted.offset
+			left.setOp.locking = hoisted.locking
+			left.NumParam = p.maxParamIdx
+			return left, nil
+		}
+	}
+
+	var branches []valuesSetOpBranch
+	for p.isIdentWord("UNION") || p.isIdentWord("EXCEPT") {
+		kind, opName := p.parseSetOpKind()
+		rhs, rhsParen, err := p.parseSetOpBranch(opName)
+		if err != nil {
+			return nil, err
+		}
+		if !rhsParen && selectHasTrailingModifiers(rhs) {
+			if p.atSetOperation() {
+				nextOp := strings.ToUpper(p.cur.Raw)
+				return nil, fmt.Errorf("%w: ORDER BY/LIMIT/OFFSET/FOR UPDATE before %s requires parentheses", ErrSyntax, nextOp)
+			}
+			rhs, hoisted = extractTrailingModifiers(rhs)
+		} else if p.isIdentWord("INTERSECT") {
+			rhs, hoisted, err = p.parseIntersectTail(rhs, rhsParen)
+			if err != nil {
+				return nil, err
+			}
+		}
+		branches = append(branches, valuesSetOpBranch{kind: kind, rhs: rhs})
+	}
+
+	if !hoisted.present {
+		if err := p.parseTrailingSetOpModifiers(&hoisted); err != nil {
+			return nil, err
+		}
+	}
+	return p.wrapSetOpNode(left, branches, hoisted), nil
 }
 
 // parseInsertValuesUnion converts an INSERT ... VALUES (...) followed by UNION
@@ -452,7 +580,7 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 			return nil, err
 		}
 		if len(rhsTbl.columns) != len(res.columns) {
-			return nil, fmt.Errorf("%w: each UNION query must have the same number of columns (expected %d, got %d)", ErrSyntax, len(res.columns), len(rhsTbl.columns))
+			return nil, fmt.Errorf("%w: each %s query must have the same number of columns (expected %d, got %d)", ErrSyntax, br.kind.keyword(), len(res.columns), len(rhsTbl.columns))
 		}
 		// Only a type shared by every branch is known without set-op coercion.
 		rhsRows := rhsTbl.rows
@@ -521,42 +649,134 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 				res.asPGArrayCols[i] = true
 			}
 		}
-		if br.kind == valuesSetOpUnionAll {
+		switch br.kind {
+		case valuesSetOpUnionAll:
 			for _, row := range rhsRows {
 				if err := ec.budget.addValues(row); err != nil {
 					return nil, err
 				}
 				rows = append(rows, row)
 			}
-			continue
-		}
-		seen := make(map[uint64][][]query.Value, len(rows)+len(rhsRows))
-		dedup := make([][]query.Value, 0, len(rows)+len(rhsRows))
-		addUnique := func(r []query.Value, charge bool) error {
-			h := query.HashValueTuple(r)
-			for _, existing := range seen[h] {
-				if valueTuplesEqual(existing, r) {
-					return nil
+		case valuesSetOpUnion:
+			seen := make(map[uint64][][]query.Value, len(rows)+len(rhsRows))
+			dedup := make([][]query.Value, 0, len(rows)+len(rhsRows))
+			addUnique := func(r []query.Value, charge bool) error {
+				h := query.HashValueTuple(r)
+				for _, existing := range seen[h] {
+					if valueTuplesEqual(existing, r) {
+						return nil
+					}
+				}
+				if charge {
+					if err := ec.budget.addValues(r); err != nil {
+						return err
+					}
+				}
+				seen[h] = append(seen[h], r)
+				dedup = append(dedup, r)
+				return nil
+			}
+			for _, r := range rows {
+				_ = addUnique(r, false)
+			}
+			for _, r := range rhsRows {
+				if err := addUnique(r, true); err != nil {
+					return nil, err
 				}
 			}
-			if charge {
-				if err := ec.budget.addValues(r); err != nil {
-					return err
+			rows = dedup
+		case valuesSetOpIntersect, valuesSetOpIntersectAll, valuesSetOpExcept, valuesSetOpExceptAll:
+			type setOpBagEntry struct {
+				row   []query.Value
+				count int
+			}
+			rhsBag := make(map[uint64][]setOpBagEntry, len(rhsRows))
+			for _, r := range rhsRows {
+				h := query.HashValueTuple(r)
+				bucket := rhsBag[h]
+				found := false
+				for i := range bucket {
+					if valueTuplesEqual(bucket[i].row, r) {
+						bucket[i].count++
+						found = true
+						break
+					}
+				}
+				if !found {
+					rhsBag[h] = append(bucket, setOpBagEntry{row: r, count: 1})
 				}
 			}
-			seen[h] = append(seen[h], r)
-			dedup = append(dedup, r)
-			return nil
-		}
-		for _, r := range rows {
-			_ = addUnique(r, false)
-		}
-		for _, r := range rhsRows {
-			if err := addUnique(r, true); err != nil {
-				return nil, err
+			outCap := len(rows)
+			if (br.kind == valuesSetOpIntersect || br.kind == valuesSetOpIntersectAll) && len(rhsRows) < outCap {
+				outCap = len(rhsRows)
 			}
+			out := make([][]query.Value, 0, outCap)
+			switch br.kind {
+			case valuesSetOpIntersect:
+				for _, r := range rows {
+					h := query.HashValueTuple(r)
+					bucket := rhsBag[h]
+					for i := range bucket {
+						if valueTuplesEqual(bucket[i].row, r) {
+							if bucket[i].count > 0 {
+								bucket[i].count = 0
+								out = append(out, r)
+							}
+							break
+						}
+					}
+				}
+			case valuesSetOpIntersectAll:
+				for _, r := range rows {
+					h := query.HashValueTuple(r)
+					bucket := rhsBag[h]
+					for i := range bucket {
+						if valueTuplesEqual(bucket[i].row, r) {
+							if bucket[i].count > 0 {
+								bucket[i].count--
+								out = append(out, r)
+							}
+							break
+						}
+					}
+				}
+			case valuesSetOpExcept:
+				for _, r := range rows {
+					h := query.HashValueTuple(r)
+					bucket := rhsBag[h]
+					found := false
+					for i := range bucket {
+						if valueTuplesEqual(bucket[i].row, r) {
+							found = true
+							break
+						}
+					}
+					if !found {
+						rhsBag[h] = append(bucket, setOpBagEntry{row: r, count: 1})
+						out = append(out, r)
+					}
+				}
+			case valuesSetOpExceptAll:
+				for _, r := range rows {
+					h := query.HashValueTuple(r)
+					bucket := rhsBag[h]
+					matched := false
+					for i := range bucket {
+						if valueTuplesEqual(bucket[i].row, r) {
+							if bucket[i].count > 0 {
+								bucket[i].count--
+								matched = true
+							}
+							break
+						}
+					}
+					if !matched {
+						out = append(out, r)
+					}
+				}
+			}
+			rows = out
 		}
-		rows = dedup
 	}
 	res.rows = rows
 

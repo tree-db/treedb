@@ -2399,7 +2399,16 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			mutation, journalErr = c.journal.PrepareEffects(nil, nil, false, scratch.combinedEffects)
 		}
 	}
-	if usedParallelStepB && (prepErr != nil || pendingState == nil || len(combinedPub.Projections) != 0 || journalErr != nil) &&
+	if usedParallelStepB && prepErr == nil && pendingState != nil && len(combinedPub.Projections) == 0 && errors.Is(journalErr, memtable.ErrCOWCapacity) {
+		// Keep valid prepared roots and retry only journal admission once
+		// after reclaiming idle wave workers.
+		c.waveWorkers.ReleaseIdle()
+		if c.journal != nil {
+			mutation, journalErr = c.journal.PrepareEffects(nil, nil, false, scratch.combinedEffects)
+		} else {
+			journalErr = nil
+		}
+	} else if usedParallelStepB && (prepErr != nil || pendingState == nil || len(combinedPub.Projections) != 0) &&
 		(errors.Is(prepErr, memtable.ErrCOWCapacity) || errors.Is(journalErr, memtable.ErrCOWCapacity)) {
 		// Unwind partial parallel reservations and reclaim idle workers, then
 		// retry the reusable combined plan once serially (roots before journal).

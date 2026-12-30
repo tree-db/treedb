@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
@@ -818,4 +819,37 @@ func (p *cowBatchReclaimTestPlan) PrepareNativePublication(latest backenddb.Nati
 		return backenddb.NativeFinalizedPublication{}, memtable.ErrCOWCapacity
 	}
 	return p.inner.PrepareNativePublication(latest, exact)
+}
+
+func TestCOWTxnOpenReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		return
+	}
+	cache, _ := nativeBridgeFixture(t, false)
+	defer func() { _ = cache.Close() }()
+
+	// Warm worker pool so workersLease occupies budget headroom.
+	cache.cow.waveWorkers.Run(4, 64, func(int) {})
+	if cache.cow.waveWorkers.spawnedCount() == 0 {
+		t.Fatal("expected spawned wave workers")
+	}
+
+	maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
+	workersCharge := cowWaveWorkerPoolWorkersCharge(cache.cow.waveWorkers.maxWorkers)
+	used := cache.cow.budget.Stats().ReservedBytes
+	txnCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowTxnState{})))
+	freeBefore := maxInFlight - used
+	if freeBefore <= txnCharge+workersCharge {
+		t.Fatalf("unexpectedly tight fixture budget: free=%d txn=%d workers=%d", freeBefore, txnCharge, workersCharge)
+	}
+	// Size cowTxnState+extraCharge to (freeBefore + workersCharge/2): fails
+	// with ErrCOWCapacity on attempt 1 while idle workers hold workersLease,
+	// triggers ReleaseIdle(), and succeeds on retry inside cow_txn.go:95.
+	extraCharge := freeBefore - txnCharge + (workersCharge / 2)
+	var tx ConditionalTxn
+	_ = cache.initOwnedCOWTxnWithOptions(&tx, cache.cow.txnOwner, false, nil, extraCharge, false, nil, nil)
+	_ = tx.Close()
+	if cache.cow.waveWorkers.spawnedCount() != 0 {
+		t.Fatalf("expected idle workers reclaimed during initOwnedCOWTxnWithOptions, got %d", cache.cow.waveWorkers.spawnedCount())
+	}
 }

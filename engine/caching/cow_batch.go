@@ -177,11 +177,20 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			}
 			if plan.PrebuiltEffects != nil && len(b.entries) == 0 {
 				mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
+				if errors.Is(err, memtable.ErrCOWCapacity) {
+					c.waveWorkers.ReleaseIdle()
+				}
 			} else {
 				mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
+				if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+					mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
+				}
 			}
 		} else {
 			mutation, err = c.journal.Prepare(b.entries, nil, false)
+			if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+				mutation, err = c.journal.Prepare(b.entries, nil, false)
+			}
 		}
 		if err != nil {
 			return err

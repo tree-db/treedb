@@ -805,13 +805,14 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 			return colIdxSlot, nil, true
 		}
 		if strings.ContainsRune(name, '.') {
-			if _, hasSyn := t.resolveSyntheticDocSlot(""); hasSyn {
+			if docSlot, hasSyn := t.resolveSyntheticDocSlot(""); hasSyn {
 				if slot, subPath, ok := t.resolvePath(name); ok {
 					if subPath == "" {
 						return slot, nil, true
 					}
 					return slot, strings.Split(subPath, "."), true
 				}
+				return docSlot, strings.Split(name, "."), true
 			}
 		}
 		return -1, nil, false
@@ -854,12 +855,47 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 			}
 		}
 	}
+	if len(id.Parts) >= 3 {
+		if src := id.Parts[0] + "." + id.Parts[1]; t.schemaQualSources[src] && t.rootAliases[src] {
+			parts := id.Parts[2:]
+			if len(parts) == 1 && strings.ContainsRune(parts[0], '.') {
+				segs := strings.Split(parts[0], ".")
+				if len(t.qualIndex) > 0 {
+					if slot, exists := t.qualIndex[recordColumn{source: src, field: segs[0]}]; exists {
+						return slot, segs[1:], true
+					}
+				} else if slot, exists := t.colIndex[src+"."+segs[0]]; exists {
+					return slot, segs[1:], true
+				}
+				parts = segs
+			}
+			if docSlot, ok := t.resolveSyntheticDocSlot(src); ok {
+				return docSlot, parts, true
+			}
+			if docSlot, exists := t.colIndex[src+"._doc"]; exists {
+				return docSlot, parts, true
+			}
+			return -1, nil, false
+		}
+	}
 	if t.rootAliases[id.Parts[0]] {
+		parts := id.Parts[1:]
+		if len(parts) == 1 && strings.ContainsRune(parts[0], '.') {
+			segs := strings.Split(parts[0], ".")
+			if len(t.qualIndex) > 0 {
+				if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: segs[0]}]; exists {
+					return slot, segs[1:], true
+				}
+			} else if slot, exists := t.colIndex[id.Parts[0]+"."+segs[0]]; exists {
+				return slot, segs[1:], true
+			}
+			parts = segs
+		}
 		if docSlot, ok := t.resolveSyntheticDocSlot(id.Parts[0]); ok {
-			return docSlot, id.Parts[1:], true
+			return docSlot, parts, true
 		}
 		if docSlot, exists := t.colIndex[id.Parts[0]+"._doc"]; exists {
-			return docSlot, id.Parts[1:], true
+			return docSlot, parts, true
 		}
 		return -1, nil, false
 	}
@@ -952,12 +988,47 @@ func (t *memTable) resolveUnnestIdentParts(id *IdentExpr) (int, []string, bool) 
 			}
 		}
 	}
+	if len(id.Parts) >= 3 {
+		if src := id.Parts[0] + "." + id.Parts[1]; t.schemaQualSources[src] && t.rootAliases[src] {
+			parts := id.Parts[2:]
+			if len(parts) == 1 && strings.ContainsRune(parts[0], '.') {
+				segs := strings.Split(parts[0], ".")
+				if len(t.qualIndex) > 0 {
+					if slot, exists := t.qualIndex[recordColumn{source: src, field: segs[0]}]; exists {
+						return slot, segs[1:], true
+					}
+				} else if slot, exists := t.colIndex[src+"."+segs[0]]; exists {
+					return slot, segs[1:], true
+				}
+				parts = segs
+			}
+			if docSlot, ok := t.resolveSyntheticDocSlot(src); ok {
+				return docSlot, parts, true
+			}
+			if docSlot, exists := t.colIndex[src+"._doc"]; exists {
+				return docSlot, parts, true
+			}
+			return -1, nil, false
+		}
+	}
 	if t.rootAliases[id.Parts[0]] {
+		parts := id.Parts[1:]
+		if len(parts) == 1 && strings.ContainsRune(parts[0], '.') {
+			segs := strings.Split(parts[0], ".")
+			if len(t.qualIndex) > 0 {
+				if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: segs[0]}]; exists {
+					return slot, segs[1:], true
+				}
+			} else if slot, exists := t.colIndex[id.Parts[0]+"."+segs[0]]; exists {
+				return slot, segs[1:], true
+			}
+			parts = segs
+		}
 		if docSlot, ok := t.resolveSyntheticDocSlot(id.Parts[0]); ok {
-			return docSlot, id.Parts[1:], true
+			return docSlot, parts, true
 		}
 		if docSlot, exists := t.colIndex[id.Parts[0]+"._doc"]; exists {
-			return docSlot, id.Parts[1:], true
+			return docSlot, parts, true
 		}
 		return -1, nil, false
 	}

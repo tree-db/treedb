@@ -3136,12 +3136,10 @@ func (c *selectCompiler) isJoinWholeDocumentIdent(id *IdentExpr) bool {
 		return false
 	}
 	if len(id.Parts) == 1 {
-		return id.Parts[0] == c.joinAlias
+		return c.isBareForeignRef(id.Parts[0])
 	}
-	if len(id.Parts) == 2 && id.Parts[1] == "_doc" {
-		return id.Parts[0] == c.joinAlias || (c.joinTable != "" && id.Parts[0] == c.joinTable)
-	}
-	return false
+	fSegs, ok := c.matchJoinFieldSegments(id)
+	return ok && len(fSegs) == 1 && fSegs[0] == "_doc"
 }
 
 func (c *selectCompiler) primaryRawBSONDocAlias() string {

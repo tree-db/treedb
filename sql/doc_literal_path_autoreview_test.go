@@ -5093,5 +5093,68 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if derivedDocArr0 != 7 {
 			t.Fatalf("derived _doc CROSS JOIN BSON = %d, want 7", derivedDocArr0)
 		}
+
+		// 18. UNNEST alias _doc with SELECT alias in GROUP BY _doc must also stay
+		//     bound to the unnested element rather than the primary BSON document.
+		var aliasDocJSON string
+		var aliasUnnestV int64
+		if err := db.QueryRow(`SELECT _doc AS d, JSON_EXTRACT(d, '$.v') FROM ar_bson_unnest_grp CROSS JOIN UNNEST(items) AS _doc GROUP BY _doc`).Scan(&aliasDocJSON, &aliasUnnestV); err != nil {
+			t.Fatalf("UNNEST AS _doc SELECT alias GROUP BY _doc: %v", err)
+		}
+		if aliasUnnestV != 1 {
+			t.Fatalf("UNNEST AS _doc SELECT alias = (d=%q, v=%d), want v=1", aliasDocJSON, aliasUnnestV)
+		}
+
+		// 19. Qualified schemaless dotted identifier t."a.b" must resolve the same
+		//     nested path in native and window-forced materialized execution on a
+		//     nested-only schemaless collection, while a declared "a.b" column
+		//     resolves the literal "a.b" value on both paths.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_schemaless_qual_dot",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_schemaless_qual_dot: %v", err)
+		}
+		sqdCol, err := mgr.OpenCollection("ar_schemaless_qual_dot")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_schemaless_qual_dot: %v", err)
+		}
+		if _, err := sqdCol.Insert([]byte("s1"), []byte(`{"id":1,"a":{"b":7}}`)); err != nil {
+			t.Fatalf("insert s1: %v", err)
+		}
+		checkQualDotVal := func(label, q string, want int64) {
+			t.Helper()
+			var id, val int64
+			if err := db.QueryRow(q).Scan(&id, &val); err != nil {
+				t.Fatalf("%s: %v", label, err)
+			}
+			if val != want {
+				t.Fatalf("%s got %d, want %d", label, val, want)
+			}
+		}
+		checkQualDotVal("native qualified t.\"a.b\"", `SELECT t.id, t."a.b" FROM ar_schemaless_qual_dot AS t`, 7)
+		checkQualDotVal("materialized qualified t.\"a.b\"", `SELECT id, ab FROM (SELECT t.id AS id, t."a.b" AS ab, ROW_NUMBER() OVER (ORDER BY t.id) AS rn FROM ar_schemaless_qual_dot AS t) sub`, 7)
+		checkQualDotVal("native public.t.\"a.b\"", `SELECT public.ar_schemaless_qual_dot.id, public.ar_schemaless_qual_dot."a.b" FROM ar_schemaless_qual_dot`, 7)
+		checkQualDotVal("materialized public.t.\"a.b\"", `SELECT id, ab FROM (SELECT public.ar_schemaless_qual_dot.id AS id, public.ar_schemaless_qual_dot."a.b" AS ab, ROW_NUMBER() OVER (ORDER BY public.ar_schemaless_qual_dot.id) AS rn FROM ar_schemaless_qual_dot) sub`, 7)
+
+		declDotCols := []string{"id", "a.b"}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_declared_qual_dot",
+			Options: collections.CollectionOptions{
+				DocumentFormat:  collections.DocumentFormatJSON,
+				DeclaredColumns: &declDotCols,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_declared_qual_dot: %v", err)
+		}
+		dqdCol, err := mgr.OpenCollection("ar_declared_qual_dot")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_declared_qual_dot: %v", err)
+		}
+		if _, err := dqdCol.Insert([]byte("d1"), []byte(`{"id":2,"a":{"b":11},"a.b":99}`)); err != nil {
+			t.Fatalf("insert d1: %v", err)
+		}
+		checkQualDotVal("native declared t.\"a.b\"", `SELECT t.id, t."a.b" FROM ar_declared_qual_dot AS t`, 99)
+		checkQualDotVal("materialized declared t.\"a.b\"", `SELECT id, ab FROM (SELECT t.id AS id, t."a.b" AS ab, ROW_NUMBER() OVER (ORDER BY t.id) AS rn FROM ar_declared_qual_dot AS t) sub`, 99)
 	})
 }

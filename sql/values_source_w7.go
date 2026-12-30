@@ -597,8 +597,9 @@ func selectStmtNeedsExtended(s *SelectStmt) bool {
 // evalSetOpBranch evaluates a single branch of a set operation, recomputing
 // stale HasExtended flags so eligible single/join branches take the native
 // columnar fast path in evalSelectWithMode (with fail-closed fallback on
-// ErrUnsupportedSQL). When outer != nil, HasExtended stays true so correlated
-// outer references are never bypassed by evalNativeSelect.
+// ErrUnsupportedSQL or query.ErrUnsupportedPlan). When outer != nil,
+// HasExtended stays true so correlated outer references are never bypassed by
+// evalNativeSelect.
 func (ec *extendedExecCtx) evalSetOpBranch(branch *SelectStmt, outer *outerScope) (*memTable, error) {
 	if outer != nil {
 		if branch != nil && !branch.HasExtended && branch.setOp == nil && branch.recursive == nil {
@@ -608,16 +609,25 @@ func (ec *extendedExecCtx) evalSetOpBranch(branch *SelectStmt, outer *outerScope
 		}
 		return ec.evalSelect(branch, outer)
 	}
-	if branch != nil && branch.HasExtended && !selectStmtNeedsExtended(branch) {
-		nativeCopy := *branch
-		nativeCopy.HasExtended = false
-		tbl, err := ec.evalSelect(&nativeCopy, nil)
-		if err == nil || !errors.Is(err, ErrUnsupportedSQL) {
-			return tbl, err
+	if branch != nil && !selectStmtNeedsExtended(branch) {
+		if _, isCTE := ec.ctes[branch.From.Name]; !isCTE {
+			usedBefore := int64(0)
+			if ec.budget != nil {
+				usedBefore = ec.budget.used
+			}
+			nativeCopy := *branch
+			nativeCopy.HasExtended = false
+			tbl, err := ec.evalSelect(&nativeCopy, nil)
+			if err == nil || (!errors.Is(err, ErrUnsupportedSQL) && !errors.Is(err, query.ErrUnsupportedPlan)) {
+				return tbl, err
+			}
+			if ec.budget != nil && ec.budget.used != usedBefore {
+				return tbl, err
+			}
+			extCopy := *branch
+			extCopy.HasExtended = true
+			return ec.evalSelect(&extCopy, nil)
 		}
-		extCopy := *branch
-		extCopy.HasExtended = true
-		return ec.evalSelect(&extCopy, nil)
 	}
 	return ec.evalSelect(branch, nil)
 }

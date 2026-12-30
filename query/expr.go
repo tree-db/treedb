@@ -555,7 +555,7 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnSplitPart, true
 	case "INITCAP":
 		return fnInitcap, true
-	case "BTRIM":
+	case "TRIM", "BTRIM":
 		return fnBTrim, true
 	case "LTRIM":
 		return fnLTrim, true
@@ -4288,13 +4288,39 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 			cutset = cs
 		}
 		var out string
-		switch ce.fn {
-		case fnBTrim:
-			out = strings.Trim(s, cutset)
-		case fnLTrim:
-			out = strings.TrimLeft(s, cutset)
-		case fnRTrim:
-			out = strings.TrimRight(s, cutset)
+		if cutset == " " {
+			switch ce.fn {
+			case fnBTrim:
+				start, end := 0, len(s)
+				for start < end && s[start] == ' ' {
+					start++
+				}
+				for end > start && s[end-1] == ' ' {
+					end--
+				}
+				out = s[start:end]
+			case fnLTrim:
+				start := 0
+				for start < len(s) && s[start] == ' ' {
+					start++
+				}
+				out = s[start:]
+			case fnRTrim:
+				end := len(s)
+				for end > 0 && s[end-1] == ' ' {
+					end--
+				}
+				out = s[:end]
+			}
+		} else {
+			switch ce.fn {
+			case fnBTrim:
+				out = strings.Trim(s, cutset)
+			case fnLTrim:
+				out = strings.TrimLeft(s, cutset)
+			case fnRTrim:
+				out = strings.TrimRight(s, cutset)
+			}
 		}
 		return scalarStringResult(out, arena)
 

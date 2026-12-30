@@ -368,3 +368,73 @@ func TestRebindSnapshotClosesNonNilPagerReturnedWithOpenError(t *testing.T) {
 		}
 	}
 }
+
+func TestRebindDurableRootSnapshotPrivateStageBoundV1RejectsInvalidRootOrExpectedInfo(t *testing.T) {
+	dirA, origStoreIDA := makeBoundRebindFixtureDir(t)
+	dirB, origStoreIDB := makeBoundRebindFixtureDir(t)
+
+	infoA, err := os.Lstat(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootA, err := os.OpenRoot(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootA.Close()
+
+	rootB, err := os.OpenRoot(dirB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootB.Close()
+
+	filePath := filepath.Join(t.TempDir(), "not-a-dir.txt")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonDirInfo, err := os.Lstat(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertStoreIDUnchanged := func(t *testing.T, dir string, want uint64) {
+		t.Helper()
+		got, ok, err := LoadPersistedStoreID(dir)
+		if err != nil || !ok {
+			t.Fatalf("LoadPersistedStoreID(%q): ok=%t err=%v", dir, ok, err)
+		}
+		if got != want {
+			t.Fatalf("directory %q StoreID mutated: got=%d want=%d", dir, got, want)
+		}
+	}
+
+	t.Run("nil_root", func(t *testing.T) {
+		if err := RebindDurableRootSnapshotPrivateStageBoundV1(context.Background(), nil, dirA, infoA, nil); err == nil {
+			t.Fatal("expected error for nil root")
+		}
+		assertStoreIDUnchanged(t, dirA, origStoreIDA)
+	})
+
+	t.Run("nil_expectedInfo", func(t *testing.T) {
+		if err := RebindDurableRootSnapshotPrivateStageBoundV1(context.Background(), rootA, dirA, nil, nil); err == nil {
+			t.Fatal("expected error for nil expectedInfo")
+		}
+		assertStoreIDUnchanged(t, dirA, origStoreIDA)
+	})
+
+	t.Run("non_dir_expectedInfo", func(t *testing.T) {
+		if err := RebindDurableRootSnapshotPrivateStageBoundV1(context.Background(), rootA, dirA, nonDirInfo, nil); err == nil {
+			t.Fatal("expected error for non-directory expectedInfo")
+		}
+		assertStoreIDUnchanged(t, dirA, origStoreIDA)
+	})
+
+	t.Run("mismatched_root_directory", func(t *testing.T) {
+		if err := RebindDurableRootSnapshotPrivateStageBoundV1(context.Background(), rootB, dirA, infoA, nil); err == nil {
+			t.Fatal("expected error when root points to different directory than dir/expectedInfo")
+		}
+		assertStoreIDUnchanged(t, dirA, origStoreIDA)
+		assertStoreIDUnchanged(t, dirB, origStoreIDB)
+	})
+}

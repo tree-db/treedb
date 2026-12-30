@@ -3611,3 +3611,54 @@ func TestSweepStaleSnapshotStageDirs_OrphanLockRequiresValidMarker(t *testing.T)
 		}
 	})
 }
+
+func TestPublishPendingStageDirInRoot_FailsClosedWhenNoReplaceUnsupported(t *testing.T) {
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pendingBase := snapshotStagePendingDirPrefix + "noreplace"
+	finalBase := snapshotStageDirPrefix + "noreplace"
+	pendingDir := filepath.Join(stagingRoot, pendingBase)
+	finalDir := filepath.Join(stagingRoot, finalBase)
+	if err := os.Mkdir(pendingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pendingDir, "pending.txt"), []byte("pending"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(finalDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(finalDir, "existing.txt"), []byte("keep-final"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pendingInfo, err := os.Lstat(pendingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootHandle, err := os.OpenRoot(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootHandle.Close()
+
+	origRename := renameatNoReplaceFunc
+	renameatNoReplaceFunc = func(int, string, int, string) error {
+		return errors.ErrUnsupported
+	}
+	t.Cleanup(func() { renameatNoReplaceFunc = origRename })
+
+	published, err := publishPendingStageDirInRoot(rootHandle, pendingBase, finalBase, pendingInfo)
+	if published || !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("publishPendingStageDirInRoot = (%t, %v), want (false, errors.ErrUnsupported)", published, err)
+	}
+	gotPending, readErr := os.ReadFile(filepath.Join(pendingDir, "pending.txt"))
+	if readErr != nil || string(gotPending) != "pending" {
+		t.Fatalf("pending dir was moved/damaged: got=(%q, %v)", string(gotPending), readErr)
+	}
+	gotFinal, readErr := os.ReadFile(filepath.Join(finalDir, "existing.txt"))
+	if readErr != nil || string(gotFinal) != "keep-final" {
+		t.Fatalf("existing final dir was replaced/damaged: got=(%q, %v)", string(gotFinal), readErr)
+	}
+}

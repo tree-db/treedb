@@ -90,9 +90,22 @@ func RebindDurableRootSnapshotPrivateStageWithBudgetV1(ctx context.Context, dir 
 // RebindDurableRootSnapshotPrivateStageBoundV1 behaves like
 // RebindDurableRootSnapshotPrivateStageWithBudgetV1 while confining
 // destination writes, backups, index installations, and format.json updates to
-// root (and verifying dir still refers to expectedInfo before pathname reads
-// and before returning).
+// root (and verifying both root and dir still refer to expectedInfo before
+// mutating and before returning).
 func RebindDurableRootSnapshotPrivateStageBoundV1(ctx context.Context, root *os.Root, dir string, expectedInfo os.FileInfo, charge func(int64) error) error {
+	if root == nil {
+		return errors.New("treedb: bound snapshot rebind requires non-nil root")
+	}
+	if expectedInfo == nil || !expectedInfo.IsDir() {
+		return errors.New("treedb: bound snapshot rebind requires directory expectedInfo")
+	}
+	rootInfo, err := root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("treedb: stat bound snapshot stage root %q: %w", dir, err)
+	}
+	if !rootInfo.IsDir() || !os.SameFile(rootInfo, expectedInfo) {
+		return fmt.Errorf("treedb: bound snapshot stage root %q does not match expected directory", dir)
+	}
 	return rebindDurableRootSnapshotLayoutWithOptionsV1(ctx, snapshotRebindDir{
 		dir:          dir,
 		root:         root,
@@ -120,6 +133,15 @@ func (d snapshotRebindDir) verifyIdentity() error {
 	}
 	if !cur.IsDir() || !os.SameFile(cur, d.expectedInfo) {
 		return fmt.Errorf("treedb: snapshot stage directory %q changed during rebind", d.dir)
+	}
+	if d.root != nil {
+		rootInfo, err := d.root.Stat(".")
+		if err != nil {
+			return fmt.Errorf("treedb: verify bound snapshot stage root %q: %w", d.dir, err)
+		}
+		if !rootInfo.IsDir() || !os.SameFile(rootInfo, d.expectedInfo) {
+			return fmt.Errorf("treedb: bound snapshot stage root %q does not match expected directory", d.dir)
+		}
 	}
 	return nil
 }

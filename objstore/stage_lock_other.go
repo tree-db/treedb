@@ -371,26 +371,8 @@ func removeStageDirContentsThenDirInRoot(_ *os.Root, stageDir, _ string, expecte
 	return removeStageDirContentsThenDir(stageDir, expectedInfo, expectedNonce, removeOwnerLock)
 }
 
-func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase string, expectedInfo os.FileInfo) (bool, error) {
-	if stagingRoot == nil {
-		return false, errors.New("objstore: nil staging root handle")
-	}
-	curInfo, err := stagingRoot.Lstat(pendingBase)
-	if err != nil {
-		return false, err
-	}
-	if !curInfo.IsDir() || (expectedInfo != nil && !sameFileFunc(curInfo, expectedInfo)) {
-		return false, fmt.Errorf("objstore: pending stage directory %q changed before publication", pendingBase)
-	}
-	if _, dstErr := stagingRoot.Lstat(finalBase); dstErr == nil {
-		return false, os.ErrExist
-	} else if !errors.Is(dstErr, os.ErrNotExist) {
-		return false, dstErr
-	}
-	if err := stagingRoot.Rename(pendingBase, finalBase); err != nil {
-		return false, err
-	}
-	return true, nil
+func publishPendingStageDirInRoot(*os.Root, string, string, os.FileInfo) (bool, error) {
+	return false, errors.ErrUnsupported
 }
 
 func removePendingStageDirInRoot(*os.Root, string, string, os.FileInfo) (bool, error) {

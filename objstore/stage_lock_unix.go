@@ -32,8 +32,9 @@ var (
 	removeQuarantineWrapperAtFunc = func(parentFD int, base string) error {
 		return unix.Unlinkat(parentFD, base, unix.AT_REMOVEDIR)
 	}
-	beforeFinalReapMove func(parentFD int, base string)
-	afterFinalReapMove  func(parentFD int, base string)
+	renameatNoReplaceFunc = renameatNoReplace
+	beforeFinalReapMove   func(parentFD int, base string)
+	afterFinalReapMove    func(parentFD int, base string)
 )
 
 const (
@@ -1877,23 +1878,11 @@ func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase s
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR || (expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo)) {
 		return false, fmt.Errorf("objstore: pending stage directory %q changed before publication", pendingBase)
 	}
-	if err := renameatNoReplace(parentFD, pendingBase, parentFD, finalBase); err != nil {
-		if errors.Is(err, errors.ErrUnsupported) {
-			var dstSt unix.Stat_t
-			if dstErr := unix.Fstatat(parentFD, finalBase, &dstSt, unix.AT_SYMLINK_NOFOLLOW); dstErr == nil {
-				return false, os.ErrExist
-			} else if !errors.Is(dstErr, unix.ENOENT) {
-				return false, dstErr
-			}
-			if renErr := unix.Renameat(parentFD, pendingBase, parentFD, finalBase); renErr != nil {
-				return false, renErr
-			}
-		} else {
-			if errors.Is(err, unix.EEXIST) {
-				return false, &os.PathError{Op: "rename", Path: finalBase, Err: os.ErrExist}
-			}
-			return false, err
+	if err := renameatNoReplaceFunc(parentFD, pendingBase, parentFD, finalBase); err != nil {
+		if errors.Is(err, unix.EEXIST) {
+			return false, &os.PathError{Op: "rename", Path: finalBase, Err: os.ErrExist}
 		}
+		return false, err
 	}
 	if err := parentFile.Sync(); err != nil &&
 		!errors.Is(err, syscall.EINVAL) &&

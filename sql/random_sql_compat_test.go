@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -481,6 +482,8 @@ func TestRandomSQLCompat_SetOpColumnarNativeFastPath(t *testing.T) {
 		IsRefresh BIGINT NOT NULL,
 		DontCountHits BIGINT NOT NULL,
 		EventDate DATE NOT NULL,
+		OpenstatServiceName TEXT,
+		UTMSource TEXT,
 		Payload TEXT NOT NULL
 	) ENGINE = column`); err != nil {
 		t.Fatalf("CREATE TABLE hits_col: %v", err)
@@ -498,7 +501,7 @@ func TestRandomSQLCompat_SetOpColumnarNativeFastPath(t *testing.T) {
 		batchInsertBuilder strings.Builder
 	)
 	const totalRows = 1500
-	batchInsertBuilder.WriteString(`INSERT INTO hits_col (id, UserID, WithHash, IsDownload, IsRefresh, DontCountHits, EventDate, Payload) VALUES `)
+	batchInsertBuilder.WriteString(`INSERT INTO hits_col (id, UserID, WithHash, IsDownload, IsRefresh, DontCountHits, EventDate, OpenstatServiceName, UTMSource, Payload) VALUES `)
 	for i := 1; i <= totalRows; i++ {
 		uid := int64(1 + (i % 12)) // 1..12
 		withHash := int64(0)
@@ -532,11 +535,33 @@ func TestRandomSQLCompat_SetOpColumnarNativeFastPath(t *testing.T) {
 		} else {
 			earlyUsers[uid] = struct{}{}
 		}
+		openstatSQL := "NULL"
+		switch i % 6 {
+		case 0:
+			openstatSQL = `'  Yandex.Direct  '`
+		case 1:
+			openstatSQL = `'yandex.direct'`
+		case 2:
+			openstatSQL = `'   Éclair  '`
+		case 3:
+			openstatSQL = `'   '`
+		case 4:
+			openstatSQL = `''`
+		}
+		utmSQL := "NULL"
+		switch i % 4 {
+		case 0:
+			utmSQL = `'  Google  '`
+		case 1:
+			utmSQL = `'google'`
+		case 2:
+			utmSQL = `'  '`
+		}
 		if i > 1 {
 			batchInsertBuilder.WriteString(", ")
 		}
-		fmt.Fprintf(&batchInsertBuilder, "(%d, %d, %d, %d, %d, %d, '%s', '%s')",
-			i, uid, withHash, isDownload, isRefresh, dontCount, evDate, payload)
+		fmt.Fprintf(&batchInsertBuilder, "(%d, %d, %d, %d, %d, %d, '%s', %s, %s, '%s')",
+			i, uid, withHash, isDownload, isRefresh, dontCount, evDate, openstatSQL, utmSQL, payload)
 	}
 	if _, err := db.ExecContext(ctx, batchInsertBuilder.String()); err != nil {
 		t.Fatalf("INSERT hits_col: %v", err)
@@ -964,6 +989,142 @@ func TestRandomSQLCompat_SetOpColumnarNativeFastPath(t *testing.T) {
 		wantCorr := [][2]int64{{1, 10}, {1, 100}, {2, 20}, {3, 30}, {3, 300}}
 		if !reflect.DeepEqual(gotCorr, wantCorr) {
 			t.Fatalf("LATERAL UNION ALL got = %v, want %v", gotCorr, wantCorr)
+		}
+	})
+
+	// 7. R02 exact ClickBench shape: GROUP BY LOWER(TRIM(col)) + UNION ALL on
+	// columnar hits_col under tightDB (512 KiB budget proving native columnar
+	// fast path), plus TRIM/BTRIM/LTRIM/RTRIM semantics (1-arg, 2-arg, UTF-8, NULLs).
+	t.Run("R02_lower_trim_groupby_union_all_and_trim_variants", func(t *testing.T) {
+		q := `SELECT 'openstat' AS channel, LOWER(TRIM(OpenstatServiceName)) AS tag, COUNT(*) AS cnt, COUNT(DISTINCT UserID) AS users
+			FROM hits_col
+			WHERE OpenstatServiceName IS NOT NULL AND TRIM(OpenstatServiceName) <> ''
+			GROUP BY LOWER(TRIM(OpenstatServiceName))
+			UNION ALL
+			SELECT 'utm', LOWER(TRIM(UTMSource)), COUNT(*), COUNT(DISTINCT UserID)
+			FROM hits_col
+			WHERE UTMSource IS NOT NULL AND TRIM(UTMSource) <> ''
+			GROUP BY LOWER(TRIM(UTMSource))
+			ORDER BY channel, tag`
+		rows, err := tightDB.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("R02 tightDB query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type rec struct {
+			channel string
+			tag     string
+			cnt     int64
+			users   int64
+		}
+		var got []rec
+		for rows.Next() {
+			var r rec
+			if err := rows.Scan(&r.channel, &r.tag, &r.cnt, &r.users); err != nil {
+				t.Fatalf("scan R02: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err R02: %v", err)
+		}
+		// Out of 1500 rows (1..1500):
+		// OpenstatServiceName:
+		//   i%6 == 0 (250 rows, uid in {1,7}) -> '  Yandex.Direct  '
+		//   i%6 == 1 (250 rows, uid in {2,8}) -> 'yandex.direct'
+		//   combined 'yandex.direct': 500 rows, 4 distinct users ({1,2,7,8})
+		//   i%6 == 2 (250 rows, uid in {3,9}) -> '   Éclair  ' -> 'éclair': 250 rows, 2 distinct users ({3,9})
+		//   i%6 == 3 ('   '), i%6 == 4 (''), i%6 == 5 (NULL) -> excluded by WHERE
+		// UTMSource:
+		//   i%4 == 0 (375 rows, uid in {1,5,9}) -> '  Google  '
+		//   i%4 == 1 (375 rows, uid in {2,6,10}) -> 'google'
+		//   combined 'google': 750 rows, 6 distinct users ({1,2,5,6,9,10})
+		//   i%4 == 2 ('  '), i%4 == 3 (NULL) -> excluded by WHERE
+		want := []rec{
+			{"openstat", "yandex.direct", 500, 4},
+			{"openstat", "éclair", 250, 2},
+			{"utm", "google", 750, 6},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("R02 got = %+v, want %+v", got, want)
+		}
+
+		// Direct SQL parity for TRIM / BTRIM / LTRIM / RTRIM (1-arg, 2-arg, UTF-8, NULLs, empty).
+		for _, tc := range []struct {
+			q    string
+			want stdsql.NullString
+		}{
+			{`SELECT TRIM('  hello  ')`, stdsql.NullString{String: "hello", Valid: true}},
+			{`SELECT TRIM('xyxtrimyyx', 'xyz')`, stdsql.NullString{String: "trim", Valid: true}},
+			{`SELECT BTRIM('  hello  ')`, stdsql.NullString{String: "hello", Valid: true}},
+			{`SELECT BTRIM('«Éclair»', '«»')`, stdsql.NullString{String: "Éclair", Valid: true}},
+			{`SELECT LTRIM('  hello  ')`, stdsql.NullString{String: "hello  ", Valid: true}},
+			{`SELECT LTRIM('zzzytest', 'xyz')`, stdsql.NullString{String: "test", Valid: true}},
+			{`SELECT RTRIM('  hello  ')`, stdsql.NullString{String: "  hello", Valid: true}},
+			{`SELECT RTRIM('testxxzx', 'xyz')`, stdsql.NullString{String: "test", Valid: true}},
+			{`SELECT TRIM('')`, stdsql.NullString{String: "", Valid: true}},
+			{`SELECT TRIM('   ')`, stdsql.NullString{String: "", Valid: true}},
+			{`SELECT TRIM(NULL)`, stdsql.NullString{Valid: false}},
+			{`SELECT TRIM('abc', NULL)`, stdsql.NullString{Valid: false}},
+			{`SELECT LTRIM(NULL, 'a')`, stdsql.NullString{Valid: false}},
+			{`SELECT RTRIM('abc', NULL)`, stdsql.NullString{Valid: false}},
+		} {
+			var ns stdsql.NullString
+			if err := db.QueryRowContext(ctx, tc.q).Scan(&ns); err != nil {
+				t.Fatalf("%s: unexpected err: %v", tc.q, err)
+			}
+			if ns != tc.want {
+				t.Fatalf("%s = %+v, want %+v", tc.q, ns, tc.want)
+			}
+		}
+	})
+
+	// 8. evalSetOpBranch fallback on query.ErrUnsupportedPlan (e.g. HAVING without
+	// GROUP BY or aggregates on either LHS or RHS), while truly unsupported plans
+	// remain fail-closed.
+	t.Run("setop_err_unsupported_plan_fallback", func(t *testing.T) {
+		queryInts := func(q string) []int64 {
+			t.Helper()
+			rows, err := db.QueryContext(ctx, q)
+			if err != nil {
+				t.Fatalf("query %q: %v", q, err)
+			}
+			defer func() { _ = rows.Close() }()
+			var out []int64
+			for rows.Next() {
+				var v int64
+				if err := rows.Scan(&v); err != nil {
+					t.Fatalf("scan %q: %v", q, err)
+				}
+				out = append(out, v)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("rows.Err %q: %v", q, err)
+			}
+			return out
+		}
+
+		// LHS: SELECT 1 FROM small_a HAVING TRUE UNION ALL SELECT 2 -> [1, 2].
+		gotLHS := queryInts(`SELECT 1 FROM small_a HAVING TRUE UNION ALL SELECT 2`)
+		if want := []int64{1, 2}; !reflect.DeepEqual(gotLHS, want) {
+			t.Fatalf("LHS HAVING TRUE UNION ALL got = %v, want %v", gotLHS, want)
+		}
+
+		// RHS: SELECT 2 UNION ALL SELECT 1 FROM small_a HAVING TRUE -> [2, 1].
+		gotRHS := queryInts(`SELECT 2 UNION ALL SELECT 1 FROM small_a HAVING TRUE`)
+		if want := []int64{2, 1}; !reflect.DeepEqual(gotRHS, want) {
+			t.Fatalf("RHS HAVING TRUE UNION ALL got = %v, want %v", gotRHS, want)
+		}
+
+		// HAVING FALSE suppresses the single group row -> [2].
+		gotFalse := queryInts(`SELECT 1 FROM small_a HAVING FALSE UNION ALL SELECT 2`)
+		if want := []int64{2}; !reflect.DeepEqual(gotFalse, want) {
+			t.Fatalf("LHS HAVING FALSE UNION ALL got = %v, want %v", gotFalse, want)
+		}
+
+		// Truly unsupported function in set-op branch must remain fail-closed.
+		if _, err := db.QueryContext(ctx, `SELECT NO_SUCH_SCALAR_FUNC(val) FROM small_a UNION ALL SELECT 2`); !errors.Is(err, query.ErrUnsupportedPlan) {
+			t.Fatalf("expected query.ErrUnsupportedPlan for unsupported scalar function in set-op branch, got %v", err)
 		}
 	})
 }

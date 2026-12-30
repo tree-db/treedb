@@ -811,6 +811,9 @@ func (v *textV2PositionValidation) spillPartitionToMap(term string, partition *t
 		flatStart := int(partition.flatStart)
 		flatEnd := flatStart + int(partition.flatCount)
 		slice := v.flat[flatStart:flatEnd]
+		firstMultiOff := len(v.fieldArena)
+		multiWords := 0
+		hasMulti := false
 		for _, c := range slice {
 			decoded := v.decodeCompact(c)
 			if len(decoded.fields) > 0 {
@@ -818,24 +821,37 @@ func (v *textV2PositionValidation) spillPartitionToMap(term string, partition *t
 				// map entries never alias or retain the arena backing array.
 				decoded.fields = append([]uint32(nil), decoded.fields...)
 			}
-			if c.flags&textV2PosFlagMultiField != 0 && v.fieldArenaLive > 0 {
-				v.fieldArenaLive--
+			if c.flags&textV2PosFlagMultiField != 0 {
+				off := int(c.payload)
+				if !hasMulti || off < firstMultiOff {
+					firstMultiOff = off
+					hasMulti = true
+				}
+				multiWords += int(v.fieldArena[off]) + 1
+				if v.fieldArenaLive > 0 {
+					v.fieldArenaLive--
+				}
 			}
 			m[textV2PositionPostingValidationKey{ordinal: uint64(c.ordinal), generation: uint64(c.generation)}] = textV2PositionPostingValidationEntry{
 				posting:   decoded,
 				duplicate: c.flags&textV2PosFlagDuplicate != 0,
 			}
 		}
+		wasFlatTail := flatEnd == len(v.flat)
 		v.flatLive -= int(partition.flatCount)
 		if v.flatLive <= 0 {
 			v.flatLive = 0
 			v.flat = nil
-		} else if flatEnd == len(v.flat) {
+		} else if wasFlatTail {
 			v.flat = v.flat[:flatStart]
 		}
 		if v.fieldArenaLive <= 0 {
 			v.fieldArenaLive = 0
 			v.fieldArena = nil
+		} else if hasMulti && wasFlatTail && firstMultiOff+multiWords == len(v.fieldArena) {
+			// Truncate the field arena when the spilled tail run's payloads form
+			// a contiguous suffix of v.fieldArena so repeated tail spills reuse space.
+			v.fieldArena = v.fieldArena[:firstMultiOff]
 		}
 		partition.flatStart = 0
 		partition.flatCount = 0

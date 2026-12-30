@@ -35,6 +35,9 @@ func TestTextV2PositionValidation_SpillReclaimsArenasAndClonesMultiField(t *test
 
 	// Interleave a second term, then revisit "alpha" with an overlapping ordinal
 	// (simulating an overlapping mutation block) to force a spill to map.
+	// Save the original backing slice so we verify alpha's >4-field slice does
+	// not alias the arena it came from.
+	origAlphaFieldArena := v.fieldArena
 	if err := v.add("beta", makeEntry(1, 1, 40), fieldCount); err != nil {
 		t.Fatalf("add beta 1: %v", err)
 	}
@@ -48,7 +51,12 @@ func TestTextV2PositionValidation_SpillReclaimsArenasAndClonesMultiField(t *test
 			v.flatLive, v.flat == nil, v.fieldArenaLive, v.fieldArena == nil)
 	}
 
-	// Verify >4-field postings survived intact and do not alias any future fieldArena.
+	// Overwrite the original arena backing slice and re-lookup alpha to verify no aliasing.
+	for i := range origAlphaFieldArena {
+		origAlphaFieldArena[i] = 9999
+	}
+
+	// Verify >4-field postings survived intact and do not alias the original fieldArena.
 	p, ok, dup := v.lookup("alpha", 1, 1)
 	if !ok || dup {
 		t.Fatalf("lookup alpha (1,1): ok=%v dup=%v", ok, dup)
@@ -62,13 +70,15 @@ func TestTextV2PositionValidation_SpillReclaimsArenasAndClonesMultiField(t *test
 		}
 	}
 
-	// Partial spill check: tail-truncate when spilling only the newest run.
+	// Partial spill check: tail-truncate both v.flat and v.fieldArena when
+	// spilling only the newest run.
 	if err := v.add("gamma", makeEntry(1, 1, 60), fieldCount); err != nil {
 		t.Fatalf("add gamma 1: %v", err)
 	}
 	if err := v.add("gamma", makeEntry(2, 1, 70), fieldCount); err != nil {
 		t.Fatalf("add gamma 2: %v", err)
 	}
+	gammaFieldLen := len(v.fieldArena)
 	if err := v.add("delta", makeEntry(1, 1, 80), fieldCount); err != nil {
 		t.Fatalf("add delta 1: %v", err)
 	}
@@ -85,14 +95,8 @@ func TestTextV2PositionValidation_SpillReclaimsArenasAndClonesMultiField(t *test
 	if len(v.flat) != 2 || v.flatLive != 2 {
 		t.Fatalf("expected tail truncation to len=2 live=2, got len=%d live=%d", len(v.flat), v.flatLive)
 	}
-	if v.fieldArenaLive != 2 {
-		t.Fatalf("expected fieldArenaLive=2 after delta spill, got %d", v.fieldArenaLive)
-	}
-	// Mutating v.fieldArena must not affect the spilled alpha (1,1) entry.
-	for i := range v.fieldArena {
-		v.fieldArena[i] = 9999
-	}
-	if p.fieldFrequency(5) != 15 {
-		t.Fatalf("spilled >4-field slice aliased v.fieldArena: got %d want 15", p.fieldFrequency(5))
+	if v.fieldArenaLive != 2 || len(v.fieldArena) != gammaFieldLen {
+		t.Fatalf("expected fieldArenaLive=2 len=%d after delta tail spill, got live=%d len=%d",
+			gammaFieldLen, v.fieldArenaLive, len(v.fieldArena))
 	}
 }

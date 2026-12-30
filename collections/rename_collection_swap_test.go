@@ -6525,6 +6525,67 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			if err := mgrReopen.RenameCollection("cm_swap_dest", "cm_bak_moved", false); err != nil {
 				t.Fatalf("rename cm_swap_dest back to cm_bak_moved: %v", err)
 			}
+			// PRRT_kwDOWSOVKs7KeggM: Rollback of a forward swap that installed a
+			// RequiresRLS=true replacement over an unprotected target must restore
+			// the original unprotected target as openable (not carrying RequiresRLS=true).
+			if _, err := mgrReopen.CreateCollection(&CollectionMeta{
+				Name:    "cm_rb_pub_tgt",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection cm_rb_pub_tgt: %v", err)
+			}
+			if _, err := mgrReopen.CreateCollection(&CollectionMeta{
+				Name:        "cm_rb_rls_src",
+				RequiresRLS: true,
+				Options:     CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection cm_rb_rls_src: %v", err)
+			}
+			rbFwd, err := mgrReopen.SwapCollections([]CollectionSwapSpec{{
+				Target:      "cm_rb_pub_tgt",
+				Replacement: "cm_rb_rls_src",
+				Backup:      "cm_rb_pub_bak",
+			}})
+			if err != nil || !rbFwd.Published {
+				t.Fatalf("forward swap cm_rb_rls_src -> cm_rb_pub_tgt = (%+v, %v)", rbFwd, err)
+			}
+			if _, err := mgrReopen.OpenCollection("cm_rb_pub_tgt"); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("cm_rb_pub_tgt after forward RequiresRLS swap err = %v, want ErrCollectionNotFound", err)
+			}
+			if rbRev, rbErr := mgrReopen.RollbackSwappedCollections(rbFwd.Installed, false); rbErr != nil || !rbRev.Published {
+				t.Fatalf("RollbackSwappedCollections(cm_rb_pub_tgt) = (%+v, %v)", rbRev, rbErr)
+			}
+			if _, err := mgrReopen.OpenCollection("cm_rb_pub_tgt"); err != nil {
+				t.Fatalf("OpenCollection(cm_rb_pub_tgt) after rollback err = %v, want nil", err)
+			}
+			// PRRT_kwDOWSOVKs7KeggB: Public replacement protected only via SetCollectionRLSPolicy
+			// cannot be swapped onto an unprotected target, and succeeds onto a policy-protected
+			// target while persisting RequiresRLS=true.
+			mgrReopen.SetCollectionRLSPolicy("cm_bak_clone_src", RLSPolicy{Enabled: true, TenantField: "tenant"})
+			if _, err := mgrReopen.SwapCollections([]CollectionSwapSpec{{
+				Target:      "cm_rb_pub_tgt",
+				Replacement: "cm_bak_clone_src",
+				Backup:      "cm_rb_pub_bak2",
+			}}); !errors.Is(err, ErrRLSDenied) {
+				t.Fatalf("swap policy-protected public replacement into unprotected target err = %v, want ErrRLSDenied", err)
+			}
+			if _, err := mgrReopen.CreateCollection(&CollectionMeta{
+				Name:    "cm_pol_dest",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection cm_pol_dest: %v", err)
+			}
+			mgrReopen.SetCollectionRLSPolicy("cm_pol_dest", RLSPolicy{Enabled: true, TenantField: "tenant"})
+			if resPol, err := mgrReopen.SwapCollections([]CollectionSwapSpec{{
+				Target:      "cm_pol_dest",
+				Replacement: "cm_bak_clone_src",
+				Backup:      "cm_pol_dest_bak",
+			}}); err != nil || !resPol.Published {
+				t.Fatalf("swap policy-protected replacement into policy-protected target = (%+v, %v)", resPol, err)
+			}
+			if metaPol, ok := mgrReopen.CachedMeta("cm_pol_dest"); !ok || !metaPol.RequiresRLS {
+				t.Fatalf("expected cm_pol_dest RequiresRLS=true after policy-protected swap, meta=%+v ok=%v", metaPol, ok)
+			}
 			// Installing an enabled RLS policy unlocks access under that policy.
 			mgrReopen.SetCollectionRLSPolicy("cm_bak_moved", RLSPolicy{Enabled: true, TenantField: "tenant"})
 			reopenCol, err := mgrReopen.OpenCollection("cm_bak_moved")

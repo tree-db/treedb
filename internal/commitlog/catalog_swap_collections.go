@@ -15,7 +15,10 @@ const (
 	catalogSwapEntryFlagFenceBackup         = uint8(1 << 0)
 	catalogSwapEntryFlagAllocateBackupInc   = uint8(1 << 1)
 	catalogSwapEntryFlagRequireBackupRLS    = uint8(1 << 2)
-	catalogSwapEntryFlagMask                = catalogSwapEntryFlagFenceBackup | catalogSwapEntryFlagAllocateBackupInc | catalogSwapEntryFlagRequireBackupRLS
+	catalogSwapEntryFlagRequireTargetRLS    = uint8(1 << 3)
+	catalogSwapEntryFlagOverrideTargetRLS   = uint8(1 << 4)
+	catalogSwapEntryFlagTargetRequiresRLS   = uint8(1 << 5)
+	catalogSwapEntryFlagMask                = catalogSwapEntryFlagFenceBackup | catalogSwapEntryFlagAllocateBackupInc | catalogSwapEntryFlagRequireBackupRLS | catalogSwapEntryFlagRequireTargetRLS | catalogSwapEntryFlagOverrideTargetRLS | catalogSwapEntryFlagTargetRequiresRLS
 )
 
 // CatalogSwapCollectionEntry describes one atomic replacement within
@@ -29,6 +32,9 @@ type CatalogSwapCollectionEntry struct {
 	FenceBackupPrivateStaging bool
 	AllocateBackupIncarnation bool
 	RequireBackupRLS          bool
+	RequireTargetRLS          bool
+	OverrideTargetRLS         bool
+	TargetRequiresRLS         bool
 }
 
 // CatalogSwapCollectionsPayload is the deterministic payload for
@@ -115,7 +121,7 @@ func EncodeCatalogSwapCollectionsWithTxnPayload(swaps []CatalogSwapCollectionEnt
 	}
 	hasFlags := false
 	for _, s := range swaps {
-		if s.FenceBackupPrivateStaging || s.AllocateBackupIncarnation || s.RequireBackupRLS {
+		if s.FenceBackupPrivateStaging || s.AllocateBackupIncarnation || s.RequireBackupRLS || s.RequireTargetRLS || s.OverrideTargetRLS || s.TargetRequiresRLS {
 			hasFlags = true
 			break
 		}
@@ -187,6 +193,15 @@ func EncodeCatalogSwapCollectionsWithTxnPayload(swaps []CatalogSwapCollectionEnt
 			}
 			if s.RequireBackupRLS {
 				flags |= catalogSwapEntryFlagRequireBackupRLS
+			}
+			if s.RequireTargetRLS {
+				flags |= catalogSwapEntryFlagRequireTargetRLS
+			}
+			if s.OverrideTargetRLS {
+				flags |= catalogSwapEntryFlagOverrideTargetRLS
+			}
+			if s.TargetRequiresRLS {
+				flags |= catalogSwapEntryFlagTargetRequiresRLS
 			}
 			out[off] = flags
 			off++
@@ -267,6 +282,9 @@ func DecodeCatalogSwapCollectionsPayload(payload []byte) (CatalogSwapCollections
 			FenceBackupPrivateStaging: flags&catalogSwapEntryFlagFenceBackup != 0,
 			AllocateBackupIncarnation: flags&catalogSwapEntryFlagAllocateBackupInc != 0,
 			RequireBackupRLS:          flags&catalogSwapEntryFlagRequireBackupRLS != 0,
+			RequireTargetRLS:          flags&catalogSwapEntryFlagRequireTargetRLS != 0,
+			OverrideTargetRLS:         flags&catalogSwapEntryFlagOverrideTargetRLS != 0,
+			TargetRequiresRLS:         flags&catalogSwapEntryFlagTargetRequiresRLS != 0,
 		})
 	}
 	if err := validateCatalogSwapEntries(swaps); err != nil {

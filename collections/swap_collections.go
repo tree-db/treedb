@@ -117,6 +117,9 @@ type CollectionSwapSpec struct {
 	ClearReplacementRLSIncarnation uint64
 	allocateBackupIncarnation      bool
 	requireBackupRLS               bool
+	requireTargetRLS               bool
+	overrideTargetRLS              bool
+	targetRequiresRLS              bool
 }
 
 // CaptureCollectionFreshness returns a point-in-time freshness token for name
@@ -287,6 +290,38 @@ func (m *CollectionManager) collectionIncarnationWithPrivacy(name string, allowP
 	return inc, nil
 }
 
+// prepareSwapSpecsForReplacementRLS enforces replacement RLS safety before
+// catalog swap publication. A public replacement protected via
+// SetCollectionRLSPolicy (distinguished from temporary staging/backup policies
+// carrying ReplacementLease or ClearReplacementRLSIncarnation) cannot be
+// swapped onto an unprotected target, and when swapped onto a policy-protected
+// target persists RequiresRLS=true on the destination through Command WAL replay.
+func prepareSwapSpecsForReplacementRLS(owner *CollectionManager, swaps []CollectionSwapSpec) ([]CollectionSwapSpec, error) {
+	if owner == nil || len(swaps) == 0 {
+		return swaps, nil
+	}
+	var cloned []CollectionSwapSpec
+	for i, spec := range swaps {
+		if spec.overrideTargetRLS || spec.ReplacementLease != nil || spec.ClearReplacementRLSIncarnation != 0 {
+			continue
+		}
+		if !owner.hasExplicitPublicRLSPolicy(spec.Replacement) {
+			continue
+		}
+		if !owner.CollectionRLSPolicy(spec.Target).Enabled {
+			return nil, fmt.Errorf("%w: cannot swap RLS-protected replacement %q into target %q without an enabled RLS policy", ErrRLSDenied, spec.Replacement, spec.Target)
+		}
+		if cloned == nil {
+			cloned = append([]CollectionSwapSpec(nil), swaps...)
+		}
+		cloned[i].requireTargetRLS = true
+	}
+	if cloned != nil {
+		return cloned, nil
+	}
+	return swaps, nil
+}
+
 // captureSwapBackupRLSPolicies captures the effective backup RLS policy for
 // each swap spec once so backup incarnation allocation, Command-WAL encoding,
 // and temporary backup RLS binding all observe the exact same policy decision
@@ -411,6 +446,7 @@ type CollectionSwapInstalledState struct {
 	native                       bool
 	db                           *backenddb.DB
 	replacementWasPrivate        bool
+	origTargetRequiresRLS        bool
 	nativeIncarnation            uint64
 	nativeDocGen                 uint64
 	nativeSchemaHash             [32]byte
@@ -579,6 +615,9 @@ func swapSpecsToCommandWALEntriesWithPolicies(swaps []CollectionSwapSpec, captur
 			FenceBackupPrivateStaging: spec.FenceBackupPrivateStaging,
 			AllocateBackupIncarnation: allocBackupInc,
 			RequireBackupRLS:          reqBackupRLS,
+			RequireTargetRLS:          spec.requireTargetRLS,
+			OverrideTargetRLS:         spec.overrideTargetRLS,
+			TargetRequiresRLS:         spec.targetRequiresRLS,
 		}
 	}
 	return entries
@@ -777,6 +816,8 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 			Replacement:                    st.Backup,
 			ReplacementLease:               st.backupLease,
 			ClearReplacementRLSIncarnation: st.BackupIncarnation(),
+			overrideTargetRLS:              true,
+			targetRequiresRLS:              st.origTargetRequiresRLS,
 		}
 		if st.native {
 			targetExpectations[i] = txnCollectionFreshnessExpectation{
@@ -1143,6 +1184,11 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 
 	var capturedBackupPolicies []RLSPolicy
 	if replay == nil {
+		var rlsErr error
+		swaps, rlsErr = prepareSwapSpecsForReplacementRLS(m, swaps)
+		if rlsErr != nil {
+			return SwapCollectionsResult{}, rlsErr
+		}
 		capturedBackupPolicies = captureSwapBackupRLSPolicies(m, swaps)
 	}
 	snap = m.db.AcquireSnapshot()
@@ -1604,7 +1650,11 @@ func loadAndBuildLegacySwapEntries(
 		targetMetaCopy := *item.replCat.meta.copy()
 		targetMetaCopy.Name = spec.Target
 		targetMetaCopy.PrivateStaging = false
-		targetMetaCopy.RequiresRLS = item.replCat.meta.RequiresRLS || item.targetCat.meta.RequiresRLS
+		if spec.overrideTargetRLS {
+			targetMetaCopy.RequiresRLS = spec.targetRequiresRLS
+		} else {
+			targetMetaCopy.RequiresRLS = item.replCat.meta.RequiresRLS || item.targetCat.meta.RequiresRLS || spec.requireTargetRLS
+		}
 		targetMeta, err := normalizeCollectionMeta(targetMetaCopy)
 		if err != nil {
 			return nil, nil, nil, false, err
@@ -1752,6 +1802,7 @@ func loadAndBuildLegacySwapEntries(
 			native:                 false,
 			db:                     m.backingDB(),
 			replacementWasPrivate:  item.replCat.meta.PrivateStaging || spec.ReplacementLease != nil,
+			origTargetRequiresRLS:  item.targetCat.meta.RequiresRLS || (i < len(capturedBackupPolicies) && capturedBackupPolicies[i].Enabled),
 			legacyIncarnation:      replInc,
 			legacyPrimaryRoot:      installedCat.rootID(installedCat.primaryRootName),
 			legacyCatalogHash:      catHash,
@@ -1992,6 +2043,12 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 		var valReader backenddb.NativePhysicalValueReader
 		if vr, ok := capture.(backenddb.NativePhysicalValueReader); ok {
 			valReader = vr
+		}
+		var rlsErr error
+		swaps, rlsErr = prepareSwapSpecsForReplacementRLS(owner, swaps)
+		if rlsErr != nil {
+			resultErr = rlsErr
+			return
 		}
 		capturedBackupPolicies := captureSwapBackupRLSPolicies(owner, swaps)
 		inputs, effects, installedStates, needRetry, err = prepareNativeSwapInputsAndEffects(m.db, base, capture.Snapshot(), valReader, swaps, expectations, replExpectations, readExpectations, capturedBackupPolicies, true)
@@ -2243,7 +2300,11 @@ func prepareNativeSwapInputsAndEffects(
 		targetMetaCopy := *repl.schema.meta.copy()
 		targetMetaCopy.Name = spec.Target
 		targetMetaCopy.PrivateStaging = false
-		targetMetaCopy.RequiresRLS = repl.schema.meta.RequiresRLS || target.schema.meta.RequiresRLS
+		if spec.overrideTargetRLS {
+			targetMetaCopy.RequiresRLS = spec.targetRequiresRLS
+		} else {
+			targetMetaCopy.RequiresRLS = repl.schema.meta.RequiresRLS || target.schema.meta.RequiresRLS || spec.requireTargetRLS
+		}
 		newTargetMeta, err := normalizeCollectionMeta(targetMetaCopy)
 		if err != nil {
 			return nil, nil, nil, false, err
@@ -2402,6 +2463,7 @@ func prepareNativeSwapInputsAndEffects(
 			native:                true,
 			db:                    db,
 			replacementWasPrivate: in.replacement.schema.meta.PrivateStaging || in.spec.ReplacementLease != nil,
+			origTargetRequiresRLS: in.target.schema.meta.RequiresRLS || (i < len(capturedBackupPolicies) && capturedBackupPolicies[i].Enabled),
 			nativeIncarnation:     in.replacement.incarnation,
 			nativeDocGen:          in.replacement.documentGeneration,
 			nativeSchemaHash:      schemaHash,
@@ -2683,6 +2745,9 @@ func replayCatalogSwapCollectionsCommandWAL(db *backenddb.DB, env commitlog.Comm
 			FenceBackupPrivateStaging: s.FenceBackupPrivateStaging,
 			allocateBackupIncarnation: s.AllocateBackupIncarnation,
 			requireBackupRLS:          s.RequireBackupRLS,
+			requireTargetRLS:          s.RequireTargetRLS,
+			overrideTargetRLS:         s.OverrideTargetRLS,
+			targetRequiresRLS:         s.TargetRequiresRLS,
 		}
 	}
 	if len(p.TxnBatches) == 0 {

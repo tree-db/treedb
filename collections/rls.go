@@ -799,6 +799,23 @@ func (m *CollectionManager) collectionRequiresUnavailableRLS(meta CollectionMeta
 	return meta.RequiresRLS && !m.CollectionRLSPolicy(meta.Name).Enabled
 }
 
+// hasExplicitPublicRLSPolicy reports whether name has an enabled RLS policy
+// explicitly configured via SetCollectionRLSPolicy on this manager (distinguished
+// from temporary swap-backup or private-staging bindings).
+func (m *CollectionManager) hasExplicitPublicRLSPolicy(name string) bool {
+	if m == nil || name == "" || !m.rlsAnyEnabled.Load() {
+		return false
+	}
+	m.rlsMu.RLock()
+	slot := m.rlsPolicies[name]
+	_, isTempBackup := m.swapBackupRLS[name]
+	m.rlsMu.RUnlock()
+	if isTempBackup || slot == nil {
+		return false
+	}
+	return slot.enabled.Load()
+}
+
 // CollectionRLSPolicy returns the effective RLS policy for a named collection.
 func (m *CollectionManager) CollectionRLSPolicy(name string) RLSPolicy {
 	if m == nil || name == "" || !m.hasAnyRLSEnabled() {

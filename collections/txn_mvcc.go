@@ -11924,6 +11924,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				}
 			}
 		}
+		if !tx.commandWALReplay {
+			var rlsErr error
+			swapState.swaps, rlsErr = prepareSwapSpecsForReplacementRLS(tx.manager, swapState.swaps)
+			if rlsErr != nil {
+				return false, rlsErr
+			}
+		}
 		ntx.swapPlan = &nativeCatalogSwapPlan{
 			swaps:             swapState.swaps,
 			expectations:      swapState.expectations,
@@ -12744,6 +12751,11 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			}
 		}
 		if replayIntent == nil {
+			var rlsErr error
+			swapState.swaps, rlsErr = prepareSwapSpecsForReplacementRLS(m, swapState.swaps)
+			if rlsErr != nil {
+				return rlsErr
+			}
 			capturedBackupPolicies = captureSwapBackupRLSPolicies(m, swapState.swaps)
 		}
 		var swapNoop bool

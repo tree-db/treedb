@@ -647,6 +647,326 @@ func TestInt64UniversalNonExpansionAndNarrowBitpacking(t *testing.T) {
 	}
 }
 
+func TestFORBitpackOffsetWrapFailClosedAndFull64BitRange(t *testing.T) {
+	var reader GranuleReader
+
+	// (a) Corrupt FOR payloads whose offset wraps past MaxInt64 (minVal=MaxInt64, offset=1)
+	// must fail closed across bulk decode, point decode, cursor, lookup, and CountSumInt64.
+	wrapCases := []struct {
+		name     string
+		bitWidth uint8
+		rows     int
+		payload  []byte
+	}{
+		{
+			name:     "bw1_min_maxint64_offset1",
+			bitWidth: 1,
+			rows:     2,
+			// row0=0 (MaxInt64), row1=1 (wraps to MinInt64) -> 0b10 = 0x02
+			payload: []byte{0x02},
+		},
+		{
+			name:     "bw8_min_maxint64_offset1",
+			bitWidth: 8,
+			rows:     2,
+			payload:  []byte{0x00, 0x01},
+		},
+		{
+			name:     "bw64_min_maxint64_offset1",
+			bitWidth: 64,
+			rows:     2,
+			payload:  []byte{0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0},
+		},
+	}
+
+	for _, tc := range wrapCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := make([]byte, forBitpackHeaderBytes+len(tc.payload))
+			raw[0] = forBitpackVersion
+			raw[1] = tc.bitWidth
+			binary.LittleEndian.PutUint64(raw[2:10], uint64(math.MaxInt64))
+			copy(raw[forBitpackHeaderBytes:], tc.payload)
+
+			bad := EncodedGranule{
+				Rows:        tc.rows,
+				HasMinMax:   false,
+				Encoding:    EncodingFORBitpack,
+				Compression: CompressionNone,
+				RawBytes:    len(raw),
+				StoredBytes: len(raw),
+				PayloadRef:  PayloadRef{Kind: PayloadRefInline, Length: len(raw)},
+				Payload:     raw,
+			}
+
+			if _, err := reader.DecodeInt64(bad); err == nil {
+				t.Fatalf("DecodeInt64 accepted wrapped offset")
+			}
+			if _, err := reader.DecodeInt64At(bad, 1); err == nil {
+				t.Fatalf("DecodeInt64At(row=1) accepted wrapped offset")
+			}
+			if _, _, err := reader.FindInt64Row(bad, math.MinInt64); err == nil {
+				t.Fatalf("FindInt64Row(MinInt64) accepted wrapped offset")
+			}
+			if _, _, err := reader.FindInt64Row(bad, math.MaxInt64); err == nil {
+				t.Fatalf("FindInt64Row(MaxInt64) accepted wrapped offset")
+			}
+			cur, err := reader.Int64Cursor(bad)
+			if err == nil {
+				var curErr error
+				for i := 0; i < tc.rows; i++ {
+					if _, e := cur.Next(); e != nil {
+						curErr = e
+						break
+					}
+				}
+				if curErr == nil {
+					t.Fatalf("Int64Cursor accepted wrapped offset")
+				}
+			}
+			if _, _, err := reader.CountSumInt64(bad); err == nil {
+				t.Fatalf("CountSumInt64 accepted wrapped offset")
+			}
+		})
+	}
+
+	// (b) A valid 64-bit frame spanning the full [math.MinInt64, math.MaxInt64]
+	// range has minVal=math.MinInt64 so every uint64 offset is valid and decodes cleanly.
+	fullSpan := []int64{math.MinInt64, math.MaxInt64, 0, -1, 1, math.MinInt64 + 7, math.MaxInt64 - 7}
+	builder := NewGranuleBuilder(Config{Encoding: EncodingFORBitpack, Compression: CompressionNone})
+	g, err := builder.BuildInt64(fullSpan)
+	if err != nil {
+		t.Fatalf("BuildInt64(fullSpan): %v", err)
+	}
+	if got, err := reader.DecodeInt64(g); err != nil || !slices.Equal(got, fullSpan) {
+		t.Fatalf("DecodeInt64(fullSpan)=(%v,%v) want %v", got, err, fullSpan)
+	}
+	for i, want := range fullSpan {
+		got, err := reader.DecodeInt64At(g, i)
+		if err != nil || got != want {
+			t.Fatalf("DecodeInt64At(fullSpan, %d)=(%d,%v) want (%d,nil)", i, got, err, want)
+		}
+		idx, dup, err := reader.FindInt64Row(g, want)
+		if err != nil || idx != i || dup {
+			t.Fatalf("FindInt64Row(fullSpan, %d)=(%d,%v,%v) want (%d,false,nil)", want, idx, dup, err, i)
+		}
+	}
+	cur, err := reader.Int64Cursor(g)
+	if err != nil {
+		t.Fatalf("Int64Cursor(fullSpan): %v", err)
+	}
+	for i, want := range fullSpan {
+		got, err := cur.Next()
+		if err != nil || got != want {
+			t.Fatalf("Int64Cursor.Next(fullSpan, %d)=(%d,%v) want (%d,nil)", i, got, err, want)
+		}
+	}
+	if err := cur.Finish(); err != nil {
+		t.Fatalf("Int64Cursor.Finish(fullSpan): %v", err)
+	}
+	if cnt, sum, err := reader.CountSumInt64(g); err != nil || cnt != len(fullSpan) || sum != -2 {
+		t.Fatalf("CountSumInt64(fullSpan)=(%d,%d,%v) want (%d,-2,nil)", cnt, sum, err, len(fullSpan))
+	}
+}
+
+func TestFORBitpackConstantPointDecodeValidatesMalformedHeader(t *testing.T) {
+	var reader GranuleReader
+	badPayload := make([]byte, forBitpackHeaderBytes)
+	badPayload[0] = 0xFF // invalid FOR version
+	badPayload[1] = 0
+	binary.LittleEndian.PutUint64(badPayload[2:10], 42)
+
+	bad := EncodedGranule{
+		Rows:         16,
+		HasMinMax:    true,
+		Min:          42,
+		Max:          42,
+		NullCount:    0,
+		DefaultCount: 0,
+		Encoding:     EncodingFORBitpack,
+		Compression:  CompressionNone,
+		RawBytes:     len(badPayload),
+		StoredBytes:  len(badPayload),
+		PayloadRef:   PayloadRef{Kind: PayloadRefInline, Length: len(badPayload)},
+		Payload:      badPayload,
+	}
+	if v, err := reader.DecodeInt64At(bad, 0); err == nil {
+		t.Fatalf("DecodeInt64At returned (%d, nil) on constant FOR granule with malformed header; want error", v)
+	}
+}
+
+func TestFORBitpackFullBlockWidthCapEnforced(t *testing.T) {
+	const blockRows = 4096
+	const totalRows = blockRows * 2
+
+	ids := make([]int64, totalRows)
+	// Block 0: first 2048 rows narrow 16-bit (so FOR wins the 2048-row sample),
+	// remaining 2048 rows wide 63-bit random (widens full block to 63 bits > 56).
+	// Block 1: pure wide 63-bit random (tests memoized path too).
+	sampleShift := make([]int64, totalRows)
+	// Memo shift: Block 0 is pure narrow 16-bit (FOR memoized), Block 1 widens to 63-bit.
+	memoShift := make([]int64, totalRows)
+
+	state := uint64(0x13579bdf2468ace0)
+	next := func() uint64 {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		return state
+	}
+	for i := 0; i < totalRows; i++ {
+		ids[i] = int64(i)
+		if i < autoCodecJointSampleMaxRows {
+			sampleShift[i] = int64(next() & 0xffff)
+		} else {
+			sampleShift[i] = int64(next() & ((1 << 63) - 1))
+		}
+		if i < blockRows {
+			memoShift[i] = int64(next() & 0xffff)
+		} else {
+			memoShift[i] = int64(next() & ((1 << 63) - 1))
+		}
+	}
+
+	opts := Options{
+		SchemaVersion: 1,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+			{Name: "sample_shift", Type: ColumnTypeInt64},
+			{Name: "memo_shift", Type: ColumnTypeInt64},
+			{Name: "explicit_for", Type: ColumnTypeInt64, Encoding: EncodingFORBitpack},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: blockRows},
+		Compression: ColumnCompressionPolicy{
+			AutoCodec:        true,
+			AutoCodecOptions: AutoCodecOptions{Profile: AutoCodecBalanced, Goal: compresspolicy.GoalBalanced, HasGoal: true},
+		},
+	}
+	batch := Batch{
+		Rows: totalRows,
+		Columns: map[string][]int64{
+			"id":           ids,
+			"sample_shift": sampleShift,
+			"memo_shift":   memoShift,
+			"explicit_for": sampleShift,
+		},
+	}
+	part, err := BuildColumnPart(208101, opts, batch)
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+
+	for bi, blk := range part.Columns["sample_shift"].Blocks {
+		if blk.Descriptor.Encoding == EncodingFORBitpack {
+			t.Fatalf("sample_shift block %d retained EncodingFORBitpack despite 63-bit full-block width", bi)
+		}
+	}
+	if got := part.Columns["memo_shift"].Blocks[0].Descriptor.Encoding; got != EncodingFORBitpack {
+		t.Fatalf("memo_shift block 0 encoding=%s want %s", got, EncodingFORBitpack)
+	}
+	if got := part.Columns["memo_shift"].Blocks[1].Descriptor.Encoding; got == EncodingFORBitpack {
+		t.Fatalf("memo_shift block 1 retained EncodingFORBitpack despite 63-bit full-block width")
+	}
+	for bi, blk := range part.Columns["explicit_for"].Blocks {
+		if blk.Descriptor.Encoding != EncodingFORBitpack {
+			t.Fatalf("explicit_for block %d encoding=%s want %s", bi, blk.Descriptor.Encoding, EncodingFORBitpack)
+		}
+	}
+
+	var reader GranuleReader
+	for colName, want := range batch.Columns {
+		var got []int64
+		for _, blk := range part.Columns[colName].Blocks {
+			vals, err := reader.DecodeInt64(blk.Granule)
+			if err != nil {
+				t.Fatalf("DecodeInt64(%s): %v", colName, err)
+			}
+			got = append(got, vals...)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("round-trip mismatch for %s", colName)
+		}
+	}
+}
+
+func TestFORBitpackReprobesRawHoldoffOnNarrowBlock(t *testing.T) {
+	const blockRows = 4096
+	const totalRows = blockRows * 3
+
+	ids := make([]int64, totalRows)
+	vals := make([]int64, totalRows)
+	state := uint64(0x243f6a8885a308d3)
+	next := func() uint64 {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		return state
+	}
+	for i := 0; i < totalRows; i++ {
+		ids[i] = int64(i)
+		if i < blockRows*2 {
+			// Blocks 0 and 1: two incompressible 63-bit random blocks so AutoCodec
+			// enters EncodingRawInt64 holdoff (incompressibleStreak == 2).
+			vals[i] = int64(next() & ((1 << 63) - 1))
+		} else {
+			// Block 2: immediately becomes unsorted narrow 16-bit integers during holdoff.
+			vals[i] = int64(next() & 0xffff)
+		}
+	}
+
+	opts := Options{
+		SchemaVersion: 1,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+			{Name: "v", Type: ColumnTypeInt64},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: blockRows},
+		Compression: ColumnCompressionPolicy{
+			AutoCodec:        true,
+			AutoCodecOptions: AutoCodecOptions{Profile: AutoCodecBalanced, Goal: compresspolicy.GoalBalanced, HasGoal: true},
+		},
+	}
+	part, err := BuildColumnPart(208102, opts, Batch{
+		Rows:    totalRows,
+		Columns: map[string][]int64{"id": ids, "v": vals},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	col := part.Columns["v"]
+	if len(col.Blocks) != 3 {
+		t.Fatalf("expected 3 blocks, got %d", len(col.Blocks))
+	}
+	for bi := 0; bi < 2; bi++ {
+		if got := col.Blocks[bi].Descriptor.Encoding; got != EncodingRawInt64 {
+			t.Fatalf("wide block %d encoding=%s want %s", bi, got, EncodingRawInt64)
+		}
+	}
+	narrow := col.Blocks[2].Descriptor
+	if narrow.Encoding != EncodingFORBitpack {
+		t.Fatalf("narrow block 2 during raw holdoff encoding=%s want %s (stored=%d)", narrow.Encoding, EncodingFORBitpack, narrow.StoredBytes)
+	}
+	if narrow.StoredBytes > blockRows*2+forBitpackHeaderBytes {
+		t.Fatalf("narrow block 2 stored=%d exceeds 2*rows+10=%d", narrow.StoredBytes, blockRows*2+forBitpackHeaderBytes)
+	}
+
+	var reader GranuleReader
+	var got []int64
+	for _, blk := range col.Blocks {
+		decoded, err := reader.DecodeInt64(blk.Granule)
+		if err != nil {
+			t.Fatalf("DecodeInt64: %v", err)
+		}
+		got = append(got, decoded...)
+	}
+	if !slices.Equal(got, vals) {
+		t.Fatalf("round-trip mismatch on wide-wide-narrow blocks")
+	}
+}
+
 func BenchmarkFORBitpackVsDeltaVarintDecode(b *testing.B) {
 	const rows = DefaultRowsPerGranule // 8192
 	datasets := []struct {

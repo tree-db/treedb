@@ -2574,20 +2574,22 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 		}
 	}
 	// Guard against mid-block regime shifts past autoCodecJointSampleMaxRows:
-	// if the full int64 block expanded past min(rawBytes, forBytes), fall back
-	// to FOR-bitpack (if narrower than raw) or RawInt64. Because
-	// applyAutoCodecToGranuleWithLevel never exceeds raw input size,
-	// alt.StoredBytes <= targetBound <= out.StoredBytes is guaranteed.
+	// (a) if FOR won the sample but the full block widened past
+	//     forBitpackMaxAutoBitWidth (56 bits), drop back to RawInt64;
+	// (b) if any other encoding expanded past min(rawBytes, forBytes), fall
+	//     back to FOR-bitpack (if eligible) or RawInt64.
 	if def.Type == ColumnTypeInt64 && def.Encoding != EncodingNullableInt64 {
 		rowsInBlock := end - start
 		rawBytes := rowsInBlock * 8
+		forEligible := out.HasMinMax && forBitpackBeneficial(out.Min, out.Max, rowsInBlock)
 		targetEnc := EncodingRawInt64
 		targetBound := rawBytes
-		if out.HasMinMax && forBitpackBeneficial(out.Min, out.Max, rowsInBlock) {
+		if forEligible {
 			targetEnc = EncodingFORBitpack
 			targetBound = forBitpackEncodedBytes(out.Min, out.Max, rowsInBlock)
 		}
-		if out.StoredBytes >= targetBound && targetEnc != out.Encoding {
+		forDisqualified := out.Encoding == EncodingFORBitpack && !forEligible
+		if forDisqualified || (out.StoredBytes >= targetBound && targetEnc != out.Encoding) {
 			fbDef := def
 			fbDef.Encoding = targetEnc
 			fbDef.Compression = CompressionNone
@@ -2867,15 +2869,24 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 				if err != nil {
 					return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 				}
-				// Re-probe immediately if a logical encoding's raw output grew
-				// >= 15% relative to the memoized regime, or if a memoized
-				// compact int64 encoding expanded past raw int64 or FOR-bitpack.
+				// Re-probe immediately if:
+				// - a logical encoding's raw output grew >= 15% relative to the memoized regime,
+				// - a memoized FOR block widened past forBitpackMaxAutoBitWidth,
+				// - a memoized compact int64 encoding expanded past raw or eligible FOR, or
+				// - a reused RawInt64 holdoff block became narrow enough for eligible FOR.
 				rowsInBlock := end - start
-				int64Expanded := def.Type == ColumnTypeInt64 &&
-					autoLogicalEligible &&
-					isCompactLogicalEncoding(memo.encoding) &&
-					(g.StoredBytes >= rowsInBlock*8 || (g.HasMinMax && forBitpackBeneficial(g.Min, g.Max, rowsInBlock) && g.StoredBytes > forBitpackEncodedBytes(g.Min, g.Max, rowsInBlock)))
-				if int64Expanded || (memo.rawBytes > 0 && float64(g.RawBytes) >= float64(memo.rawBytes)*(1.0+autoCodecRegimeShiftDegradeRatio)) {
+				forEligible := g.HasMinMax && forBitpackBeneficial(g.Min, g.Max, rowsInBlock)
+				int64NeedsReprobe := false
+				if def.Type == ColumnTypeInt64 && autoLogicalEligible {
+					if memo.encoding == EncodingRawInt64 {
+						int64NeedsReprobe = forEligible && forBitpackEncodedBytes(g.Min, g.Max, rowsInBlock) < g.StoredBytes
+					} else if isCompactLogicalEncoding(memo.encoding) {
+						int64NeedsReprobe = (memo.encoding == EncodingFORBitpack && !forEligible) ||
+							g.StoredBytes >= rowsInBlock*8 ||
+							(forEligible && g.StoredBytes > forBitpackEncodedBytes(g.Min, g.Max, rowsInBlock))
+					}
+				}
+				if int64NeedsReprobe || (memo.rawBytes > 0 && float64(g.RawBytes) >= float64(memo.rawBytes)*(1.0+autoCodecRegimeShiftDegradeRatio)) {
 					var winLevel compresspolicy.ZSTDLevelHint
 					g, winLevel, err = b.probeJointEncodingAndCodec(batch, def, start, end, norm, intent, colClass)
 					if err != nil {
@@ -2886,7 +2897,8 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 			} else {
 				// Fast path: reuse memoized (Encoding, Compression, ZSTDLevel),
 				// strictly enforcing MinSavingsRatio and re-probing on >= 15%
-				// regime-shift degradation or int64 non-expansion violation.
+				// regime-shift degradation, int64 non-expansion / FOR width-cap
+				// violation, or a narrow block under raw memoization.
 				memo.blocksSinceProbe++
 				rawDef := def
 				rawDef.Encoding = memo.encoding
@@ -2905,11 +2917,18 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 					curRatio = float64(g.StoredBytes) / float64(g.RawBytes)
 				}
 				rowsInBlock := end - start
-				int64Expanded := def.Type == ColumnTypeInt64 &&
-					autoLogicalEligible &&
-					isCompactLogicalEncoding(memo.encoding) &&
-					(g.StoredBytes >= rowsInBlock*8 || (g.HasMinMax && forBitpackBeneficial(g.Min, g.Max, rowsInBlock) && g.StoredBytes > forBitpackEncodedBytes(g.Min, g.Max, rowsInBlock)))
-				regimeShifted := !kept || int64Expanded || (memo.ratio > 0 && curRatio >= memo.ratio*(1.0+autoCodecRegimeShiftDegradeRatio))
+				forEligible := g.HasMinMax && forBitpackBeneficial(g.Min, g.Max, rowsInBlock)
+				int64NeedsReprobe := false
+				if def.Type == ColumnTypeInt64 && autoLogicalEligible {
+					if memo.encoding == EncodingRawInt64 {
+						int64NeedsReprobe = forEligible && forBitpackEncodedBytes(g.Min, g.Max, rowsInBlock) < g.StoredBytes
+					} else if isCompactLogicalEncoding(memo.encoding) {
+						int64NeedsReprobe = (memo.encoding == EncodingFORBitpack && !forEligible) ||
+							g.StoredBytes >= rowsInBlock*8 ||
+							(forEligible && g.StoredBytes > forBitpackEncodedBytes(g.Min, g.Max, rowsInBlock))
+					}
+				}
+				regimeShifted := !kept || int64NeedsReprobe || (memo.ratio > 0 && curRatio >= memo.ratio*(1.0+autoCodecRegimeShiftDegradeRatio))
 				if regimeShifted {
 					var winLevel compresspolicy.ZSTDLevelHint
 					g, winLevel, err = b.probeJointEncodingAndCodec(batch, def, start, end, norm, intent, colClass)

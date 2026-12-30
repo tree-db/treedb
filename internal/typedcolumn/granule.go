@@ -1026,22 +1026,24 @@ func (c *int64Cursor) Next() (int64, error) {
 		}
 		return v, nil
 	case EncodingFORBitpack:
-		var v int64
+		var u uint64
 		switch c.bpBitWidth {
 		case 0:
-			v = c.bpMinDelta
 		case 8:
-			v = c.bpMinDelta + int64(c.raw[c.bpBlockStart+c.row])
+			u = uint64(c.raw[c.bpBlockStart+c.row])
 		case 16:
-			v = c.bpMinDelta + int64(binary.LittleEndian.Uint16(c.raw[c.bpBlockStart+c.row*2:]))
+			u = uint64(binary.LittleEndian.Uint16(c.raw[c.bpBlockStart+c.row*2:]))
 		case 32:
-			v = c.bpMinDelta + int64(binary.LittleEndian.Uint32(c.raw[c.bpBlockStart+c.row*4:]))
+			u = uint64(binary.LittleEndian.Uint32(c.raw[c.bpBlockStart+c.row*4:]))
 		case 64:
-			v = c.bpMinDelta + int64(binary.LittleEndian.Uint64(c.raw[c.bpBlockStart+c.row*8:]))
+			u = binary.LittleEndian.Uint64(c.raw[c.bpBlockStart+c.row*8:])
 		default:
-			u := readBitpackLSB(c.raw[c.bpBlockStart:c.bpBlockEnd], c.row*int(c.bpBitWidth), c.bpBitWidth)
-			v = c.bpMinDelta + int64(u)
+			u = readBitpackLSB(c.raw[c.bpBlockStart:c.bpBlockEnd], c.row*int(c.bpBitWidth), c.bpBitWidth)
 		}
+		if u > forBitpackMaxOffset(c.bpMinDelta) {
+			return 0, errFORBitpackOffsetOverflow()
+		}
+		v := c.bpMinDelta + int64(u)
 		c.row++
 		if c.row == c.rows {
 			c.offset = len(c.raw)

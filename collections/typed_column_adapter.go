@@ -18851,7 +18851,6 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 					g.Encoding == typedcolumn.EncodingDeltaVarint ||
 					g.Encoding == typedcolumn.EncodingDoubleDeltaVarint ||
 					g.Encoding == typedcolumn.EncodingDeltaBitpack ||
-					g.Encoding == typedcolumn.EncodingFORBitpack ||
 					g.Encoding == typedcolumn.EncodingInt64RLE ||
 					g.Encoding == typedcolumn.EncodingPCO ||
 					g.Encoding == typedcolumn.EncodingLowCardinalityUint32 ||

@@ -140,6 +140,45 @@ func parseFORBitpackHeader(raw []byte, rows int) (uint8, int64, []byte, error) {
 	return bitWidth, minVal, payload, nil
 }
 
+func forBitpackMaxOffset(minVal int64) uint64 {
+	return uint64(math.MaxInt64) - uint64(minVal)
+}
+
+func forBitpackNeedsWrapCheck(minVal int64, bitWidth uint8) bool {
+	if bitWidth == 0 {
+		return false
+	}
+	maxAllowed := forBitpackMaxOffset(minVal)
+	if bitWidth == 64 {
+		return maxAllowed != math.MaxUint64
+	}
+	maxRepresentable := (uint64(1) << bitWidth) - 1
+	return maxRepresentable > maxAllowed
+}
+
+func validateFORBitpackOffsets(payload []byte, rows int, bitWidth uint8, minVal int64) error {
+	if !forBitpackNeedsWrapCheck(minVal, bitWidth) || rows == 0 {
+		return nil
+	}
+	var buf [256]int64
+	byteOff := 0
+	for row := 0; row < rows; row += len(buf) {
+		n := rows - row
+		if n > len(buf) {
+			n = len(buf)
+		}
+		chunkBytes := (n*int(bitWidth) + 7) / 8
+		unpackDeltaBitpackValues(buf[:n], payload[byteOff:byteOff+chunkBytes], n, bitWidth, minVal)
+		byteOff += chunkBytes
+		for _, v := range buf[:n] {
+			if v < minVal {
+				return errFORBitpackOffsetOverflow()
+			}
+		}
+	}
+	return nil
+}
+
 func decodeFORBitpack(dst []int64, raw []byte, rows int) ([]int64, error) {
 	bitWidth, minVal, payload, err := parseFORBitpackHeader(raw, rows)
 	if err != nil {
@@ -159,6 +198,13 @@ func decodeFORBitpack(dst []int64, raw []byte, rows int) ([]int64, error) {
 		return out, nil
 	}
 	unpackDeltaBitpackValues(out, payload, rows, bitWidth, minVal)
+	if forBitpackNeedsWrapCheck(minVal, bitWidth) {
+		for _, v := range out {
+			if v < minVal {
+				return nil, errFORBitpackOffsetOverflow()
+			}
+		}
+	}
 	return out, nil
 }
 
@@ -188,21 +234,25 @@ func decodeFORBitpackAt(raw []byte, rows int, row int) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	var u uint64
 	switch bitWidth {
 	case 0:
 		return minVal, nil
 	case 8:
-		return minVal + int64(payload[row]), nil
+		u = uint64(payload[row])
 	case 16:
-		return minVal + int64(binary.LittleEndian.Uint16(payload[row*2:])), nil
+		u = uint64(binary.LittleEndian.Uint16(payload[row*2:]))
 	case 32:
-		return minVal + int64(binary.LittleEndian.Uint32(payload[row*4:])), nil
+		u = uint64(binary.LittleEndian.Uint32(payload[row*4:]))
 	case 64:
-		return minVal + int64(binary.LittleEndian.Uint64(payload[row*8:])), nil
+		u = binary.LittleEndian.Uint64(payload[row*8:])
 	default:
-		u := readBitpackLSB(payload, row*int(bitWidth), bitWidth)
-		return minVal + int64(u), nil
+		u = readBitpackLSB(payload, row*int(bitWidth), bitWidth)
 	}
+	if u > forBitpackMaxOffset(minVal) {
+		return 0, errFORBitpackOffsetOverflow()
+	}
+	return minVal + int64(u), nil
 }
 
 func findFORBitpackRow(raw []byte, rows int, target int64) (int, bool, error) {
@@ -212,6 +262,9 @@ func findFORBitpackRow(raw []byte, rows int, target int64) (int, bool, error) {
 	}
 	if rows == 0 {
 		return -1, false, nil
+	}
+	if err := validateFORBitpackOffsets(payload, rows, bitWidth, minVal); err != nil {
+		return -1, false, err
 	}
 	if target < minVal {
 		return -1, false, nil
@@ -361,6 +414,7 @@ func countSumFORBitpack(raw []byte, rows int) (int, int64, error) {
 	// boundary for all bitWidth in 1..64.
 	var buf [256]int64
 	var sum int64
+	needsWrapCheck := forBitpackNeedsWrapCheck(minVal, bitWidth)
 	byteOff := 0
 	for row := 0; row < rows; row += len(buf) {
 		n := rows - row
@@ -370,6 +424,13 @@ func countSumFORBitpack(raw []byte, rows int) (int, int64, error) {
 		chunkBytes := (n*int(bitWidth) + 7) / 8
 		unpackDeltaBitpackValues(buf[:n], payload[byteOff:byteOff+chunkBytes], n, bitWidth, minVal)
 		byteOff += chunkBytes
+		if needsWrapCheck {
+			for _, v := range buf[:n] {
+				if v < minVal {
+					return 0, 0, errFORBitpackOffsetOverflow()
+				}
+			}
+		}
 		for _, v := range buf[:n] {
 			if err := addCountSumInt64(&sum, v); err != nil {
 				return 0, 0, err
@@ -459,4 +520,9 @@ func errFORBitpackNonZeroPadding() error {
 //go:noinline
 func errFORBitpackTrailingBytes() error {
 	return errors.New("typedcolumn: trailing for_bitpack bytes")
+}
+
+//go:noinline
+func errFORBitpackOffsetOverflow() error {
+	return errors.New("typedcolumn: for_bitpack offset overflows int64")
 }

@@ -1598,8 +1598,11 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 			t.Fatalf("Compile one-doc budget plan: %v", err)
 		}
 		resOne, err := cpOne.Execute(ctx)
-		if err != nil || len(resOne.Rows) != 4 {
-			t.Fatalf("indexed raw-doc query under single-doc budget %d (docLen=%d) got (rows=%d, err=%v), want (4, nil)", oneDocBudget, docLen, len(resOne.Rows), err)
+		if err != nil {
+			t.Fatalf("indexed raw-doc query under single-doc budget %d (docLen=%d) err = %v", oneDocBudget, docLen, err)
+		}
+		if len(resOne.Rows) != 4 {
+			t.Fatalf("indexed raw-doc query under single-doc budget %d (docLen=%d) got rows=%d, want 4", oneDocBudget, docLen, len(resOne.Rows))
 		}
 
 		// (d) PRRT_kwDOWSOVKs7KZvOK: VisitRowsWithIndexes applies MaxRawDocBytes
@@ -1817,6 +1820,245 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 		if _, err := cpTpl.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("template-v1 expanded JSON (%dB, stored=%dB) under budget %d err = %v, want ErrMemoryLimitExceeded", len(expandedJSON), len(storedTpl), tplTightBudget, err)
+		}
+
+		// (j) PRRT_kwDOWSOVKs7KafDx: MaxDecodeBytes bounds external pointer
+		//     reads BEFORE decoding (including candidate 0), rejecting oversized
+		//     pointers with PointerSortedReads == 0.
+		diagUnder, err := col.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields:  []string{"id"},
+			IncludeRawDoc:  true,
+			MaxDecodeBytes: docLen - 1,
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			return true, nil
+		})
+		if !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) || diagUnder.PointerSortedReads != 0 {
+			t.Fatalf("VisitRowsWithIndexes(MaxDecodeBytes=%d) on %dB pointer docs got (PointerSortedReads=%d, err=%v), want (0, ErrIndexedRawDocBudgetExceeded)", docLen-1, docLen, diagUnder.PointerSortedReads, err)
+		}
+		var exactVisited int
+		diagExact, err := col.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields:  []string{"id"},
+			IncludeRawDoc:  true,
+			MaxDecodeBytes: docLen,
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			exactVisited++
+			return true, nil
+		})
+		if err != nil || exactVisited != 4 || diagExact.PointerSortedReads != 4 {
+			t.Fatalf("VisitRowsWithIndexes(MaxDecodeBytes=%d) got (visited=%d, ptrReads=%d, err=%v), want (4, 4, nil)", docLen, exactVisited, diagExact.PointerSortedReads, err)
+		}
+
+		// (k) PRRT_kwDOWSOVKs7KafD2: exact zero-alloc TemplateV1 JSON sizing
+		//     must NOT falsely reject small-integer documents whose stored 8-byte
+		//     int64 representation + key names exceeds the actual JSON length,
+		//     and must accurately reject escaped strings that expand past budget.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_tpl_exact_size",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_tpl_exact_size: %v", err)
+		}
+		intTplCol, _ := mgr.OpenCollection("ar_tpl_exact_size")
+		if _, err := intTplCol.CreateIndex(collections.IndexDefinition{
+			Name:  "idx_grp",
+			Field: "grp",
+		}); err != nil {
+			t.Fatalf("CreateIndex intTpl: %v", err)
+		}
+		var intSB strings.Builder
+		intSB.WriteString(`{"grp":"g","id":1`)
+		for fi := 0; fi < 24; fi++ {
+			fmt.Fprintf(&intSB, `,"f%02d":0`, fi)
+		}
+		intSB.WriteByte('}')
+		smallIntJSON := []byte(intSB.String())
+		smallIntEnv, err := collections.EncodeTemplateV1DocumentJSON(smallIntJSON)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON smallInt: %v", err)
+		}
+		if _, err := intTplCol.Insert([]byte("i1"), smallIntEnv); err != nil {
+			t.Fatalf("Insert smallInt: %v", err)
+		}
+		storedSmallInt, _, _ := intTplCol.GetInto([]byte("i1"), nil)
+		// Escaped string expansion: quotes double in JSON. Insert BEFORE
+		// opening intMat so its MVCC snapshot includes both templates.
+		escJSON := []byte(fmt.Sprintf(`{"grp":"e","id":2,"s":"%s"}`, strings.Repeat(`\"`, 300)))
+		escEnv, err := collections.EncodeTemplateV1DocumentJSON(escJSON)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON esc: %v", err)
+		}
+		if _, err := intTplCol.Insert([]byte("i2"), escEnv); err != nil {
+			t.Fatalf("Insert esc: %v", err)
+		}
+		storedEsc, _, _ := intTplCol.GetInto([]byte("i2"), nil)
+		// Sanity: even for compact single-digit ints, stored bytes + field-name
+		// bytes exceeds exact JSON length, so heuristic sizing would over-estimate.
+		intMat, err := intTplCol.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+		}
+		defer intMat.Close()
+		wantSmallIntJSON, err := intMat.MaterializeJSONInto(nil, storedSmallInt)
+		if err != nil {
+			t.Fatalf("MaterializeJSONInto smallInt: %v", err)
+		}
+		gotExact, err := intMat.MaterializeJSONIntoWithMaxBytes(nil, storedSmallInt, int64(len(wantSmallIntJSON)))
+		if err != nil || string(gotExact) != string(wantSmallIntJSON) || cap(gotExact) != len(wantSmallIntJSON) {
+			t.Fatalf("MaterializeJSONIntoWithMaxBytes(exact=%d) got (len=%d cap=%d err=%v)", len(wantSmallIntJSON), len(gotExact), cap(gotExact), err)
+		}
+		if _, err := intMat.MaterializeJSONIntoWithMaxBytes(nil, storedSmallInt, int64(len(wantSmallIntJSON)-1)); !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("MaterializeJSONIntoWithMaxBytes(exact-1) err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		if _, err := intMat.MaterializeJSONIntoWithMaxBytes(nil, storedEsc, int64(len(escJSON)-1)); !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("MaterializeJSONIntoWithMaxBytes(escaped-1=%d) err = %v, want ErrIndexedRawDocBudgetExceeded", len(escJSON)-1, err)
+		}
+		if gotEsc, err := intMat.MaterializeJSONIntoWithMaxBytes(nil, storedEsc, int64(len(escJSON))); err != nil || len(gotEsc) != len(escJSON) {
+			t.Fatalf("MaterializeJSONIntoWithMaxBytes(escaped=%d) got (len=%d, err=%v)", len(escJSON), len(gotEsc), err)
+		}
+		// End-to-end query with budget strictly below old heuristic
+		// (stored + stored + jsonNameBytes) yet above stored + exact JSON + tiny output.
+		exactQueryBudget := int64(len(storedSmallInt)) + int64(len(smallIntJSON)) + 192
+		intPlan := query.QueryPlan{
+			CollectionName: "ar_tpl_exact_size",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.Gt(query.Call("LENGTH", query.Field(query.PrimaryRawDocField)), query.Lit(query.Int64Value(0))),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+			},
+		}
+		cpIntExact, err := query.Compile(intTplCol, mgr, intPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: exactQueryBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile intPlan: %v", err)
+		}
+		resIntExact, err := cpIntExact.Execute(ctx)
+		if err != nil || len(resIntExact.Rows) != 1 || resIntExact.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("small-int template-v1 query under exact budget %d got (rows=%+v, err=%v), want 1 row id=1", exactQueryBudget, resIntExact, err)
+		}
+
+		// (l) PRRT_kwDOWSOVKs7KafD7: indexed lookup Strategy 2 bounds TemplateV1
+		//     expansion in decodeLookupRawDoc / decodeDocumentAsObjectOpts.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_tpl_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_tpl_lk_left: %v", err)
+		}
+		tplLeftCol, _ := mgr.OpenCollection("ar_tpl_lk_left")
+		if _, err := tplLeftCol.Insert([]byte("l1"), []byte(`{"grp":"g"}`)); err != nil {
+			t.Fatalf("Insert tplLeftCol: %v", err)
+		}
+		tplLookupPlan := query.QueryPlan{
+			CollectionName: "ar_tpl_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_tpl_expand_budget",
+				LocalField:        "grp",
+				ForeignField:      "grp",
+				As:                "r",
+				ForeignFields:     []string{"id"},
+				RawDocAs:          "raw",
+				RawDocFields:      []string{"id"},
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("r.id")},
+			},
+		}
+		cpTplLkTight, err := query.Compile(tplLeftCol, mgr, tplLookupPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: tplTightBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile tplLookupPlan tight: %v", err)
+		}
+		if _, err := cpTplLkTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("indexed lookup TemplateV1 expansion (%dB) under budget %d err = %v, want ErrMemoryLimitExceeded", len(expandedJSON), tplTightBudget, err)
+		}
+		cpTplLkOK, err := query.Compile(tplLeftCol, mgr, tplLookupPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: int64(len(expandedJSON))*2 + 8192,
+		})
+		if err != nil {
+			t.Fatalf("Compile tplLookupPlan ok: %v", err)
+		}
+		resTplLkOK, err := cpTplLkOK.Execute(ctx)
+		if err != nil || len(resTplLkOK.Rows) != 2 {
+			t.Fatalf("indexed lookup TemplateV1 with sufficient budget got (rows=%d, err=%v), want (2, nil)", len(resTplLkOK.Rows), err)
+		}
+
+		// (m) Cross-file #1: direct slab-backed indexed scan charges allocated
+		//     valSlab capacity before allocating and sizes slabs to remaining budget.
+		wideProj := make([]query.NamedExpr, 64)
+		for wi := 0; wi < 64; wi++ {
+			wideProj[wi] = query.NamedExpr{Name: fmt.Sprintf("c%02d", wi), Expr: query.Field("id")}
+		}
+		widePlan := query.QueryPlan{
+			CollectionName: "ar_tpl_exact_size",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+			PostProject:    wideProj,
+		}
+		// 1 row × 64 Value slots ≈ 2.5-3.5 KiB; 1024B cannot fit even a 1-row slab!
+		cpWideFail, err := query.Compile(intTplCol, mgr, widePlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 1024,
+		})
+		if err != nil {
+			t.Fatalf("Compile widePlan fail: %v", err)
+		}
+		if _, err := cpWideFail.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("64-col wide indexed scan under 1024B err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		// 8192B fits a 1-row (or 2-row) slab, whereas an unbudgeted 64-row slab (~196 KiB) would exceed it.
+		cpWideOK, err := query.Compile(intTplCol, mgr, widePlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 8192,
+		})
+		if err != nil {
+			t.Fatalf("Compile widePlan ok: %v", err)
+		}
+		resWideOK, err := cpWideOK.Execute(ctx)
+		if err != nil {
+			t.Fatalf("64-col wide indexed scan under 8192B err = %v", err)
+		}
+		if len(resWideOK.Rows) != 1 || len(resWideOK.Rows[0].Values) != 64 {
+			t.Fatalf("64-col wide indexed scan under 8192B got rows=%d, want 1 row × 64 cols", len(resWideOK.Rows))
+		}
+
+		// (n) Cross-file #2: indexed scan scratch (DocBuf / RowArena) is released
+		//     before staged ORDER BY finalization runs.
+		tplOrderPlan := query.QueryPlan{
+			CollectionName: "ar_tpl_expand_budget",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.Gt(query.Call("LENGTH", query.Field(query.PrimaryRawDocField)), query.Lit(query.Int64Value(0))),
+			),
+			OrderBy: []query.OrderBySpec{{Expr: query.Field("id"), Desc: true}},
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+			},
+		}
+		// Fits 1 stored doc + 1 expanded JSON (~8 KiB) + tiny staged rows/sort keys,
+		// verifying DocBuf is released cleanly before staged ORDER BY finalization.
+		tplOrderBudget := int64(len(storedTpl)) + int64(len(expandedJSON)) + 2048
+		cpTplOrder, err := query.Compile(tplCol, mgr, tplOrderPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: tplOrderBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile tplOrderPlan: %v", err)
+		}
+		resTplOrder, err := cpTplOrder.Execute(ctx)
+		if err != nil {
+			t.Fatalf("staged ORDER BY on TemplateV1 under %d err = %v", tplOrderBudget, err)
+		}
+		if len(resTplOrder.Rows) != 2 {
+			t.Fatalf("staged ORDER BY on TemplateV1 under %d got rows=%d, want 2", tplOrderBudget, len(resTplOrder.Rows))
 		}
 	})
 }

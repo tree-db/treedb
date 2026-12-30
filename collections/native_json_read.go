@@ -64,6 +64,10 @@ type nativePhysicalValueIntoReader interface {
 	NativeValueAtPointerInto(ptr page.ValuePtr, dst []byte, admitOutput func(uint64) error) ([]byte, error)
 }
 
+type nativePhysicalValueBoundedReader interface {
+	NativeValueAtPointerBounded(ptr page.ValuePtr, maxValueBytes uint64, admitOutput func(uint64) error) ([]byte, error)
+}
+
 type nativePhysicalValueBorrowedReader interface {
 	NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]byte) error) (bool, error)
 }

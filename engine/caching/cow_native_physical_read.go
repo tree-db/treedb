@@ -161,6 +161,13 @@ func (c *cowReadCut) NativeValueAtPointerInto(ptr page.ValuePtr, dst []byte, adm
 	return c.basis.nativeValueAtPointerInto(c.cache, c.dictionaryProvider(), ptr, dst, dst != nil, admitOutput)
 }
 
+func (c *cowReadCut) NativeValueAtPointerBounded(ptr page.ValuePtr, maxValueBytes uint64, admitOutput func(uint64) error) ([]byte, error) {
+	if c == nil || c.basis == nil || c.cache == nil {
+		return nil, backenddb.ErrClosed
+	}
+	return c.basis.nativeValueAtPointerWithMaxValueBytes(c.cache, c.dictionaryProvider(), ptr, maxValueBytes, nil, false, admitOutput)
+}
+
 func (c *cowReadCut) NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]byte) error) (bool, error) {
 	if c == nil || c.basis == nil || c.cache == nil {
 		return false, backenddb.ErrClosed
@@ -557,8 +564,24 @@ func cowNativeValueCheckShapeNoProvider(shape valuelog.COWRecordShape) bool {
 }
 
 func (b *cowBackendBasis) nativeValueAtPointerInto(cache *cowCache, provider cowDictionaryReadProvider, ptr page.ValuePtr, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
+	return b.nativeValueAtPointerWithMaxValueBytes(cache, provider, ptr, 0, dst, useDst, admitOutput)
+}
+
+func (b *cowBackendBasis) nativeValueAtPointerWithMaxValueBytes(cache *cowCache, provider cowDictionaryReadProvider, ptr page.ValuePtr, maxValueBytes uint64, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
 	limit := cache.budget.Limits().MaxInFlightBytes
-	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
+	valLimit := limit
+	if maxValueBytes > 0 && maxValueBytes < valLimit {
+		valLimit = maxValueBytes
+	}
+	recordLimit := limit
+	rawLimit := limit
+	if !page.ValuePtrIsGrouped(ptr) && valLimit < limit {
+		rawLimit = valLimit
+		if valLimit <= limit-valuelog.HeaderSize {
+			recordLimit = valLimit + valuelog.HeaderSize
+		}
+	}
+	limits := valuelog.COWReadLimits{MaxRecordBytes: recordLimit, MaxRawBytes: rawLimit, MaxValueBytes: valLimit}
 	// Acquire lane 0 first (preserving single-goroutine lane-0 affinity), then
 	// spill to warm/admittable physicalSlots for ALL value-log records (both
 	// block-compressed and dictionary-compressed) so concurrent readers reuse
@@ -699,6 +722,13 @@ func (c *NativeSemanticCapture) NativeValueAtPointerInto(ptr page.ValuePtr, dst 
 		return nil, backenddb.ErrClosed
 	}
 	return c.cut.basis.nativeValueAtPointerInto(c.cache, c.dictionary, ptr, dst, dst != nil, admitOutput)
+}
+
+func (c *NativeSemanticCapture) NativeValueAtPointerBounded(ptr page.ValuePtr, maxValueBytes uint64, admitOutput func(uint64) error) ([]byte, error) {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return nil, backenddb.ErrClosed
+	}
+	return c.cut.basis.nativeValueAtPointerWithMaxValueBytes(c.cache, c.dictionary, ptr, maxValueBytes, nil, false, admitOutput)
 }
 
 func (c *NativeSemanticCapture) NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]byte) error) (bool, error) {
@@ -1047,6 +1077,17 @@ func (tx *nativeConditionalTxn) NativeValueAtPointer(ptr page.ValuePtr, admitOut
 	}
 	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
 	return tx.snap.cowCut.basis.nativeValueAtPointer(tx.db.cow, provider, ptr, admitOutput)
+}
+
+func (tx *nativeConditionalTxn) NativeValueAtPointerBounded(ptr page.ValuePtr, maxValueBytes uint64, admitOutput func(uint64) error) ([]byte, error) {
+	if tx == nil || tx.nativeClosed {
+		return nil, backenddb.ErrConditionalTxnClosed
+	}
+	if err := tx.ensureOpen(); err != nil {
+		return nil, err
+	}
+	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
+	return tx.snap.cowCut.basis.nativeValueAtPointerWithMaxValueBytes(tx.db.cow, provider, ptr, maxValueBytes, nil, false, admitOutput)
 }
 
 func (tx *nativeConditionalTxn) OpenNativeGroupedValueCursor() backenddb.NativeGroupedValueCursor {

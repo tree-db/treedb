@@ -457,7 +457,7 @@ func decodeDocumentAsObject(
 	scratch *ExecutorScratch,
 	decodeExtJSON bool,
 ) (Value, error) {
-	return decodeDocumentAsObjectOpts(format, id, doc, mat, scratch, decodeExtJSON, true)
+	return decodeDocumentAsObjectOpts(format, id, doc, mat, scratch, decodeExtJSON, true, 0)
 }
 
 func bsonCoreValueToLookupRawDocValue(rv bsoncore.Value, decodeExtJSON bool) (Value, error) {
@@ -552,6 +552,7 @@ func decodeDocumentAsObjectOpts(
 	scratch *ExecutorScratch,
 	decodeExtJSON bool,
 	includeSyntheticID bool,
+	maxBytes int64,
 ) (Value, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
@@ -582,11 +583,26 @@ func decodeDocumentAsObjectOpts(
 			return NullValue(), fmt.Errorf("%w: template-v1 object decode requires JSON materializer", ErrUnsupportedPlan)
 		}
 		var err error
-		scratch.JSONBuf, err = mat.MaterializeJSONInto(scratch.JSONBuf[:0], doc)
+		if maxBytes > 0 {
+			scratch.JSONBuf, err = mat.MaterializeJSONIntoWithMaxBytes(scratch.JSONBuf[:0], doc, maxBytes)
+			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+				scratch.JSONBuf = nil
+				return NullValue(), ErrMemoryLimitExceeded
+			}
+		} else {
+			scratch.JSONBuf, err = mat.MaterializeJSONInto(scratch.JSONBuf[:0], doc)
+		}
 		if err != nil {
+			if maxBytes > 0 {
+				scratch.JSONBuf = nil
+			}
 			return NullValue(), err
 		}
-		return decodeJSONBytesAsObjectOpts(id, scratch.JSONBuf, decodeExtJSON, includeSyntheticID)
+		val, decErr := decodeJSONBytesAsObjectOpts(id, scratch.JSONBuf, decodeExtJSON, includeSyntheticID)
+		if maxBytes > 0 {
+			scratch.JSONBuf = nil
+		}
+		return val, decErr
 
 	default:
 		return decodeJSONBytesAsObjectOpts(id, doc, decodeExtJSON, includeSyntheticID)
@@ -935,7 +951,14 @@ func (cp *CompiledPlan) applyLookup(
 				}
 			}
 			if needRawDoc {
-				rawObj, err = decodeLookupRawDoc(docFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+				var rem int64
+				if maxMem > 0 {
+					rem = maxMem - memUsed
+					if rem <= 0 {
+						return nil, ErrMemoryLimitExceeded
+					}
+				}
+				rawObj, err = decodeLookupRawDoc(docFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, rem)
 				if err != nil {
 					return nil, err
 				}
@@ -1044,6 +1067,7 @@ func (cp *CompiledPlan) applyLookup(
 				ProjectFields:      reqFields,
 				IncludeRawDoc:      includeRawDoc,
 				MaxRawDocBytes:     maxSingleRawBytes,
+				MaxDecodeBytes:     maxSingleRawBytes,
 				ChargeLiveRawBytes: chargeLiveRaw,
 			}, func(r collections.IndexedRowResult) (bool, error) {
 				stats.PrimaryDocsRead++
@@ -1096,7 +1120,18 @@ func (cp *CompiledPlan) applyLookup(
 								checkDoc := docBytes
 								if rowFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
 									var matErr error
-									checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+									if maxMem > 0 {
+										rem := maxMem - memUsed
+										if rem <= 0 {
+											return false, ErrMemoryLimitExceeded
+										}
+										checkDoc, matErr = mat.MaterializeJSONIntoWithMaxBytes(nil, checkDoc, rem)
+										if errors.Is(matErr, collections.ErrIndexedRawDocBudgetExceeded) {
+											return false, ErrMemoryLimitExceeded
+										}
+									} else {
+										checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+									}
 									if matErr != nil {
 										return false, matErr
 									}
@@ -1162,7 +1197,14 @@ func (cp *CompiledPlan) applyLookup(
 							return true, nil
 						}
 						if needRawDoc {
-							rawObj, err = decodeLookupRawDoc(rowFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+							var rem int64
+							if maxMem > 0 {
+								rem = maxMem - memUsed
+								if rem <= 0 {
+									return false, ErrMemoryLimitExceeded
+								}
+							}
+							rawObj, err = decodeLookupRawDoc(rowFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, rem)
 							if err != nil {
 								return false, err
 							}
@@ -1207,7 +1249,18 @@ func (cp *CompiledPlan) applyLookup(
 					checkDoc := docBytes
 					if docFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
 						var matErr error
-						checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+						if maxMem > 0 {
+							rem := maxMem - memUsed
+							if rem <= 0 {
+								return false, ErrMemoryLimitExceeded
+							}
+							checkDoc, matErr = mat.MaterializeJSONIntoWithMaxBytes(nil, checkDoc, rem)
+							if errors.Is(matErr, collections.ErrIndexedRawDocBudgetExceeded) {
+								return false, ErrMemoryLimitExceeded
+							}
+						} else {
+							checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+						}
 						if matErr != nil {
 							return false, matErr
 						}
@@ -1221,12 +1274,19 @@ func (cp *CompiledPlan) applyLookup(
 						return true, nil
 					}
 				}
-				obj, err = decodeDocumentAsObject(docFmt, r.ID, docBytes, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+				var decodeBudget int64
+				if maxMem > 0 {
+					decodeBudget = maxMem - memUsed
+					if decodeBudget <= 0 {
+						return false, ErrMemoryLimitExceeded
+					}
+				}
+				obj, err = decodeDocumentAsObjectOpts(docFmt, r.ID, docBytes, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, true, decodeBudget)
 				if err != nil {
 					return false, err
 				}
 				if needRawDoc {
-					rawObj, err = decodeLookupRawDoc(docFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+					rawObj, err = decodeLookupRawDoc(docFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, decodeBudget)
 					if err != nil {
 						return false, err
 					}
@@ -1439,7 +1499,14 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					var rawObj Value
 					if needRawDoc {
-						rawObj, err = decodeLookupRawDoc(foreignFmt, rec.Document, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						var rem int64
+						if maxMem > 0 {
+							rem = maxMem - totalMem.Load()
+							if rem <= 0 {
+								return ErrMemoryLimitExceeded
+							}
+						}
+						rawObj, err = decodeLookupRawDoc(foreignFmt, rec.Document, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, rem)
 						if err != nil {
 							return err
 						}
@@ -2121,9 +2188,10 @@ func decodeLookupRawDoc(
 	mat *collections.StoredDocumentJSONMaterializer,
 	scratch *ExecutorScratch,
 	decodeExtJSON bool,
+	maxBytes int64,
 ) (Value, error) {
 	if len(fields) == 0 {
-		return decodeDocumentAsObjectOpts(format, nil, rawDoc, mat, scratch, decodeExtJSON, false)
+		return decodeDocumentAsObjectOpts(format, nil, rawDoc, mat, scratch, decodeExtJSON, false, maxBytes)
 	}
 	if len(rawDoc) == 0 {
 		return ObjectValue(nil), nil
@@ -2156,11 +2224,26 @@ func decodeLookupRawDoc(
 			return NullValue(), fmt.Errorf("%w: template-v1 object decode requires JSON materializer", ErrUnsupportedPlan)
 		}
 		var err error
-		scratch.JSONBuf, err = mat.MaterializeJSONInto(scratch.JSONBuf[:0], rawDoc)
+		if maxBytes > 0 {
+			scratch.JSONBuf, err = mat.MaterializeJSONIntoWithMaxBytes(scratch.JSONBuf[:0], rawDoc, maxBytes)
+			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+				scratch.JSONBuf = nil
+				return NullValue(), ErrMemoryLimitExceeded
+			}
+		} else {
+			scratch.JSONBuf, err = mat.MaterializeJSONInto(scratch.JSONBuf[:0], rawDoc)
+		}
 		if err != nil {
+			if maxBytes > 0 {
+				scratch.JSONBuf = nil
+			}
 			return NullValue(), err
 		}
-		return decodeJSONBytesAsObjectSelected(scratch.JSONBuf, fields, decodeExtJSON)
+		val, decErr := decodeJSONBytesAsObjectSelected(scratch.JSONBuf, fields, decodeExtJSON)
+		if maxBytes > 0 {
+			scratch.JSONBuf = nil
+		}
+		return val, decErr
 	default:
 		return decodeJSONBytesAsObjectSelected(rawDoc, fields, decodeExtJSON)
 	}

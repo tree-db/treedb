@@ -2318,6 +2318,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		stats.RowsExamined = res.Diagnostics.RowsFetched
 	} else if maxMem > 0 {
 		req.MaxRawDocBytes = maxMem
+		req.MaxDecodeBytes = maxMem
 		req.ChargeLiveRawBytes = chargeShared
 	}
 
@@ -2363,8 +2364,8 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	}
 
 	scratch := AcquireExecutorScratch(maxMem)
-	defer scratch.Release()
 	var docBufCharged int64
+	var mat *collections.StoredDocumentJSONMaterializer
 	if useVisitor && maxMem > 0 {
 		scratch.RowArena.Release()
 		_ = scratch.RowArena.SetBudgetHooks(
@@ -2378,7 +2379,14 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			}
 			return false
 		}
-		defer func() {
+	}
+	var scratchReleased bool
+	releaseScanScratch := func() {
+		if scratchReleased {
+			return
+		}
+		scratchReleased = true
+		if useVisitor && maxMem > 0 {
 			reclaimIdleRowArena = nil
 			scratch.RowArena.Release()
 			_ = scratch.RowArena.SetBudgetHooks(nil, nil)
@@ -2386,16 +2394,17 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 				_ = chargeShared(-docBufCharged)
 				docBufCharged = 0
 			}
-		}()
-	}
-	scratch.EnsureTuple(cp.totalRowSlots)
-
-	var mat *collections.StoredDocumentJSONMaterializer
-	defer func() {
+		}
+		scratch.DocBuf = nil
 		if mat != nil {
 			_ = mat.Close()
+			mat = nil
 		}
-	}()
+		scratch.Release()
+	}
+	defer releaseScanScratch()
+	scratch.EnsureTuple(cp.totalRowSlots)
+
 	populateIndexedRow := func(r collections.IndexedRowResult) (RowMeta, error) {
 		meta := RowMeta{ID: r.ID}
 		var docLoaded bool
@@ -2415,29 +2424,24 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 						return RowMeta{}, mErr
 					}
 				}
+				var mErr error
 				if useVisitor && maxMem > 0 {
 					rem := maxMem - sharedMem.Load() + docBufCharged
 					if rem <= 0 {
-						return RowMeta{}, ErrMemoryLimitExceeded
-					}
-					if est, ok := mat.EstimateMaterializedJSONBytes(rawDoc); ok {
-						if est > rem {
+						if reclaimIdleRowArena != nil && reclaimIdleRowArena() {
+							rem = maxMem - sharedMem.Load() + docBufCharged
+						}
+						if rem <= 0 {
 							return RowMeta{}, ErrMemoryLimitExceeded
 						}
-						if est > int64(cap(scratch.DocBuf)) {
-							delta := est - docBufCharged
-							if delta > 0 {
-								if err := chargeShared(delta); err != nil {
-									return RowMeta{}, err
-								}
-								docBufCharged += delta
-							}
-							scratch.DocBuf = make([]byte, 0, est)
-						}
 					}
+					scratch.DocBuf, mErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.DocBuf[:0], rawDoc, rem)
+					if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+						return RowMeta{}, ErrMemoryLimitExceeded
+					}
+				} else {
+					scratch.DocBuf, mErr = mat.MaterializeJSONInto(scratch.DocBuf[:0], rawDoc)
 				}
-				var mErr error
-				scratch.DocBuf, mErr = mat.MaterializeJSONInto(scratch.DocBuf[:0], rawDoc)
 				if mErr != nil {
 					return RowMeta{}, mErr
 				}
@@ -2445,18 +2449,6 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 					newCap := int64(cap(scratch.DocBuf))
 					if delta := newCap - docBufCharged; delta != 0 {
 						if err := chargeShared(delta); err != nil {
-							exactLen := int64(len(scratch.DocBuf))
-							if exactLen < newCap {
-								exact := make([]byte, exactLen)
-								copy(exact, scratch.DocBuf)
-								scratch.DocBuf = exact
-								newCap = int64(cap(scratch.DocBuf))
-								delta = newCap - docBufCharged
-								if delta == 0 || chargeShared(delta) == nil {
-									docBufCharged = newCap
-									goto docBufAdmitted
-								}
-							}
 							scratch.DocBuf = nil
 							if docBufCharged > 0 {
 								_ = chargeShared(-docBufCharged)
@@ -2467,7 +2459,6 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 						docBufCharged = newCap
 					}
 				}
-			docBufAdmitted:
 				// Reuse expanded JSON for any structured projected fields on
 				// this row so extractStructuredFieldValue does not materialize
 				// a second copy into scratch.JSONBuf.
@@ -2691,8 +2682,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		}
 
 		// Direct slab-backed []Row materialization (zero stagedRow, zero double-clone, zero sort).
-		// Cap initial slab chunk to 256 rows so large result sets respect MaxMemoryBytes
-		// incrementally instead of pre-allocating an unbounded value slab up front.
+		// Allocate value slabs lazily and charge each slab's full allocated
+		// capacity against the active memory budget before allocating so wide
+		// or low-budget scans never over-allocate past MaxMemoryBytes.
 		initCap := 64
 		if resLoaded {
 			initCap = len(res.Rows)
@@ -2703,12 +2695,15 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		if initCap > 256 {
 			initCap = 256
 		}
-		var valSlab []Value
-		if numOutCols > 0 && initCap > 0 {
-			valSlab = make([]Value, initCap*numOutCols)
+		if initCap < 1 {
+			initCap = 1
 		}
+		var valSlab []Value
 		valSlabPos := 0
-		rows := make([]Row, 0, initCap)
+		var rows []Row
+		if maxMem == 0 && initCap > 0 {
+			rows = make([]Row, 0, initCap)
+		}
 		var outMem int64
 		if err := forEachRow(func(i int, r collections.IndexedRowResult) (bool, error) {
 			if cp.opts.MaxScanDocs > 0 && int64(i+1) > cp.opts.MaxScanDocs {
@@ -2744,17 +2739,69 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			var vals []Value
 			if numOutCols > 0 {
 				if valSlabPos+numOutCols > len(valSlab) {
-					chunk := 256
-					if resLoaded {
-						chunk = min(256, max(16, len(res.Rows)-i))
+					chunk := initCap
+					if maxMem > 0 {
+						// Under a tight MaxMemoryBytes budget, grow slabs
+						// geometrically (1, 2, 4, ..., 256) so an early slab
+						// does not consume remaining headroom needed for live
+						// raw payloads or row values.
+						chunk = len(rows)
+						if chunk < 1 {
+							chunk = 1
+						}
+						if chunk > 256 {
+							chunk = 256
+						}
+					} else if valSlab != nil {
+						chunk = 256
+						if resLoaded {
+							chunk = min(256, max(16, len(res.Rows)-i))
+						}
 					}
+					if limitTarget > 0 {
+						need := limitTarget - len(rows)
+						if need < 1 {
+							need = 1
+						}
+						if need < chunk {
+							chunk = need
+						}
+					}
+					rowSlabBytes := int64(numOutCols) * valueElemSize
+					if maxMem > 0 {
+						var rem int64
+						if useVisitor {
+							rem = maxMem - sharedMem.Load()
+							if rem < rowSlabBytes && reclaimIdleRowArena != nil && reclaimIdleRowArena() {
+								rem = maxMem - sharedMem.Load()
+							}
+						} else {
+							rem = maxMem - outMem
+						}
+						maxChunk := int(rem / rowSlabBytes)
+						if maxChunk < 1 {
+							return false, ErrMemoryLimitExceeded
+						}
+						if chunk > maxChunk {
+							chunk = maxChunk
+						}
+					}
+					slabBytes := int64(chunk) * rowSlabBytes
+					if useVisitor {
+						if err := chargeShared(slabBytes); err != nil {
+							return false, err
+						}
+					} else if maxMem > 0 && outMem+slabBytes > maxMem {
+						return false, ErrMemoryLimitExceeded
+					}
+					outMem += slabBytes
 					valSlab = make([]Value, chunk*numOutCols)
 					valSlabPos = 0
 				}
 				vals = valSlab[valSlabPos : valSlabPos+numOutCols : valSlabPos+numOutCols]
 				valSlabPos += numOutCols
 			}
-			rowBytes := int64(len(r.ID)) + int64(numOutCols)*valueElemSize
+			rowBytes := int64(len(r.ID))
 			if allDirectSlots {
 				for ci := 0; ci < numOutCols; ci++ {
 					slot := directSlots[ci]
@@ -2766,7 +2813,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 							v = CloneValueOwned(v)
 						}
 						vals[ci] = v
-						rowBytes += ValueApproxBytes(v)
+						if extra := ValueApproxBytes(v) - valueElemSize; extra > 0 {
+							rowBytes += extra
+						}
 					}
 				}
 			} else {
@@ -2776,7 +2825,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 						return false, err
 					}
 					vals[pi] = CloneValueOwned(v)
-					rowBytes += ValueApproxBytes(vals[pi])
+					if extra := ValueApproxBytes(vals[pi]) - valueElemSize; extra > 0 {
+						rowBytes += extra
+					}
 				}
 			}
 			outMem += rowBytes
@@ -2875,6 +2926,11 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	if stagedMem > stats.MemoryBytesUsed {
 		stats.MemoryBytesUsed = stagedMem
 	}
+
+	// Release scan-scoped scratch (RowArena, DocBuf, template materializer)
+	// before staged ORDER BY / DISTINCT / Lookup finalization allocates its
+	// own buffers; staged rows already own cloned IDs and tuple values.
+	releaseScanScratch()
 
 	if pushedOffsetLimit {
 		return cp.finalizeStagedRowsWithBaseMem(ctx, staged, false, stagedMem, stats)

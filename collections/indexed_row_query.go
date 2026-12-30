@@ -15,6 +15,7 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 func indexedValuePtrEstBytes(ptr page.ValuePtr) int64 {
@@ -162,6 +163,12 @@ type IndexedRowQueryRequest struct {
 	Limit          int // 0 = unlimited
 	IncludeRawDoc  bool
 	MaxRawDocBytes int64 // 0 = unlimited; caps retained/visited RawDoc bytes when IncludeRawDoc is true
+	// MaxDecodeBytes, when > 0, enforces an upper bound on single external
+	// value-log pointer decodes BEFORE decompression and buffer allocation
+	// (including candidate 0), returning ErrIndexedRawDocBudgetExceeded if a
+	// decoded document exceeds this bound. Independent of post-filter
+	// MaxRawDocBytes / ChargeLiveRawBytes.
+	MaxDecodeBytes int64
 	// ChargeLiveRawBytes, when non-nil, is called outside collection and engine
 	// read locks with positive byte deltas for one live document at a time
 	// before invoking the visitor and with matching negative deltas as soon as
@@ -745,6 +752,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	}
 	physicalVal, hasPhysicalVal := r.capture.(backenddb.NativePhysicalValueReader)
 	valInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
+	valBounded, hasValBounded := r.capture.(nativePhysicalValueBoundedReader)
 
 	// Release r.mu before constructing RowFieldProjectors while keeping r open
 	// so template-v1 lookups bind to this exact same MVCC snapshot without
@@ -967,6 +975,9 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 				}
 				ptr := docs[di].entry.ValuePtr
 				admitOutput := func(n uint64) error {
+					if req.MaxDecodeBytes > 0 && n > memtable.COWAllocationCharge(uint64(req.MaxDecodeBytes)) {
+						return ErrIndexedRawDocBudgetExceeded
+					}
 					if di > 0 {
 						rem := chunkByteCap - decodedChunkBytes
 						if rem <= 0 || n > memtable.COWAllocationCharge(uint64(rem)) {
@@ -976,13 +987,18 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					return nil
 				}
 				var val []byte
-				if hasValInto {
+				if req.MaxDecodeBytes > 0 && hasValBounded {
+					val, err = valBounded.NativeValueAtPointerBounded(ptr, uint64(req.MaxDecodeBytes), admitOutput)
+					if errors.Is(err, valuelog.ErrCOWReadCapacity) {
+						err = ErrIndexedRawDocBudgetExceeded
+					}
+				} else if hasValInto {
 					val, err = valInto.NativeValueAtPointerInto(ptr, nil, admitOutput)
 				} else {
 					val, err = physicalVal.NativeValueAtPointer(ptr, admitOutput)
 				}
 				if err != nil {
-					if errors.Is(err, errIndexedChunkCapReached) {
+					if errors.Is(err, errIndexedChunkCapReached) || (di > 0 && errors.Is(err, ErrIndexedRawDocBudgetExceeded)) {
 						if di > 0 {
 							if di < cut {
 								cut = di
@@ -1396,11 +1412,46 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					return res, nil, err
 				}
 				ptr := docs[di].entry.ValuePtr
+				if req.MaxDecodeBytes > 0 {
+					if f, _, pinErr := snap.PinnedValueLogSegment(ptr.FileID); pinErr == nil && f != nil {
+						maxInt := uint64(^uint(0) >> 1)
+						valLimit := uint64(req.MaxDecodeBytes)
+						limits := valuelog.COWReadLimits{
+							MaxRecordBytes: maxInt,
+							MaxRawBytes:    maxInt,
+							MaxValueBytes:  valLimit,
+						}
+						if !page.ValuePtrIsGrouped(ptr) {
+							limits.MaxRawBytes = valLimit
+							if valLimit <= maxInt-valuelog.HeaderSize {
+								limits.MaxRecordBytes = valLimit + valuelog.HeaderSize
+							}
+						}
+						if _, inspectErr := f.InspectCOWRecord(ptr, limits); errors.Is(inspectErr, valuelog.ErrCOWReadCapacity) {
+							if di > 0 {
+								if di < cut {
+									cut = di
+								}
+								continue
+							}
+							return res, nil, ErrIndexedRawDocBudgetExceeded
+						}
+					}
+				}
 				val, err := c.db.ReadValueLogRecordAppend(ptr, nil)
 				if err != nil {
 					return res, nil, err
 				}
 				actual := int64(len(val))
+				if req.MaxDecodeBytes > 0 && actual > req.MaxDecodeBytes {
+					if di > 0 {
+						if di < cut {
+							cut = di
+						}
+						continue
+					}
+					return res, nil, ErrIndexedRawDocBudgetExceeded
+				}
 				if di > 0 && decodedChunkBytes+actual > chunkByteCap {
 					if di < cut {
 						cut = di

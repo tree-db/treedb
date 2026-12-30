@@ -1292,6 +1292,43 @@ func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, r
 	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)
 }
 
+func (r *NativeJSONRead) templateJSONAppendWithMaxBytes(dst, document []byte, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return r.templateJSONAppend(dst, document)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.closing || r.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	var lease nativeResizableTempLease
+	if err := lease.acquire(r.capture.NativeAllocator()); err != nil {
+		return nil, err
+	}
+	defer lease.close()
+	amount, err := nativeTemplateMaterializationCharge(uint64(len(document)))
+	if err != nil {
+		return nil, err
+	}
+	if err = lease.admit(amount); err != nil {
+		return nil, err
+	}
+	wrapped := nativeCachedTemplateResolver{read: r, admit: lease.admit}
+	exactLen, err := templateV1StoredDocumentJSONLen(document, &wrapped, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if exactLen > maxBytes {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	if int64(cap(dst)-len(dst)) < exactLen {
+		grown := make([]byte, len(dst), len(dst)+int(exactLen))
+		copy(grown, dst)
+		dst = grown
+	}
+	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)
+}
+
 func (r *NativeJSONRead) templateJSONProjected(document []byte, projection *documentProjection, stats *DocumentMaterializationStats) (out []byte, resultErr error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

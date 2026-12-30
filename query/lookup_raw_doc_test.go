@@ -1230,6 +1230,70 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if _, err := cpGB.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("Execute tight indexed GroupBy err = %v, want ErrMemoryLimitExceeded", err)
 		}
+
+		// Codex P2 & PRRT_kwDOWSOVKs7KY5sg: a small matching row 0 followed by an
+		// oversized row 1 (> MaxMemoryBytes) under LIMIT 1 must deliver row 0 before
+		// rejecting row 1.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_limit1_before_oversized",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_limit1_before_oversized: %v", err)
+		}
+		limCol, _ := mgr.OpenCollection("ar_limit1_before_oversized")
+		if _, err := limCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp"}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		smallRaw, _ := bson.Marshal(bson.D{
+			{Key: "grp", Value: "g"},
+			{Key: "id", Value: int64(1)},
+			{Key: "ts", Value: bson.DateTime(1700000000000)},
+			{Key: "pad", Value: "tiny"},
+		})
+		hugeRaw, _ := bson.Marshal(bson.D{
+			{Key: "grp", Value: "g"},
+			{Key: "id", Value: int64(2)},
+			{Key: "ts", Value: bson.DateTime(1700000001000)},
+			{Key: "pad", Value: strings.Repeat("H", 32<<10)},
+		})
+		if _, err := limCol.Insert([]byte("a01"), smallRaw); err != nil {
+			t.Fatalf("insert smallRaw: %v", err)
+		}
+		if _, err := limCol.Insert([]byte("a02"), hugeRaw); err != nil {
+			t.Fatalf("insert hugeRaw: %v", err)
+		}
+		limPlan := query.QueryPlan{
+			CollectionName: "ar_limit1_before_oversized",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.IsNotNull(query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.ts.$date")))),
+			),
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("id")}},
+			Limit:       1,
+		}
+		cpLim, err := query.Compile(limCol, mgr, limPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 8 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile limit1 before oversized: %v", err)
+		}
+		limRes, err := cpLim.Execute(ctx)
+		if err != nil || len(limRes.Rows) != 1 || limRes.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("LIMIT 1 before oversized doc got (rows=%+v, err=%v), want 1 row id=1", limRes, err)
+		}
+
+		// PRRT_kwDOWSOVKs7KY5sY: Offset=1, Limit=math.MaxInt on OrderBy must not overflow/panic.
+		if rMax, mErr := limCol.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			OrderBy:       []collections.SortSpec{{Field: "id", Desc: false}},
+			Offset:        1,
+			Limit:         math.MaxInt,
+			IncludeRawDoc: true,
+		}); mErr != nil || len(rMax.Rows) != 1 || rMax.Rows[0].Values[0].Int64 != 2 {
+			t.Fatalf("QueryRowsWithIndexes(Offset=1, Limit=MaxInt) got (rows=%+v, err=%v), want 1 row id=2", rMax.Rows, mErr)
+		}
 	})
 
 	// 4. Indexed lookup Strategy 2 streams foreign docs via VisitRowsWithIndexes:

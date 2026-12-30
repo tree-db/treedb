@@ -1341,9 +1341,9 @@ func TestDeltaRebase_StagedWriteSkipsTempRefreshLock(t *testing.T) {
 		t.Fatalf("concurrent update: %v", err)
 	}
 
-	// Guard sees RYOW balance=0 (fails balance >= 10); because id=1 has a staged
-	// write in tx1, filterAndLockGuardedCandidates skips LockKeyForReadCommittedRefresh
-	// and cleanly reports RowsAffected=0 with no ErrTxnConflict.
+	// Guard sees RYOW balance=0 (fails balance >= 10); because filterGuardedCandidates
+	// restricts guarded updates to the initial qualifying set without waiting on locks,
+	// it cleanly reports RowsAffected=0 with no ErrTxnConflict.
 	res, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND balance >= 10`)
 	if err != nil {
 		t.Fatalf("tx1 guarded update with staged write failed: %v", err)
@@ -1836,6 +1836,86 @@ func TestDeltaRebase_CastTargetUUIDFromGuardFallback(t *testing.T) {
 	}
 	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
 		t.Fatalf("CAST(target AS UUID) FROM guard delta rebase hits = %d, want 0", delta)
+	}
+	if n != 0 {
+		t.Fatalf("RowsAffected = %d, want 0", n)
+	}
+}
+
+func TestDeltaRebase_NestedCastInFromGuardFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ncu_acc (id INT PRIMARY KEY, txt TEXT, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ncu_acc (id, txt, balance) VALUES (1, '11111111-1111-1111-1111-111111111111', 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	targetQuals := map[string]struct{}{"ncu_acc": {}}
+	targetCols := map[string]struct{}{"id": {}, "txt": {}, "balance": {}}
+	fallbackUUID := &CastExpr{
+		Expr:       &LiteralExpr{Val: query.StringValue("11111111-1111-1111-1111-111111111111")},
+		TargetType: "UUID",
+	}
+	targetUUID := &CastExpr{
+		Expr:       &IdentExpr{Parts: []string{"ncu_acc", "txt"}},
+		TargetType: "UUID",
+	}
+	nestedCases := []struct {
+		name string
+		expr Expr
+	}{
+		{
+			name: "func_arg_cast",
+			expr: &BinaryExpr{
+				Op:    query.OpEq,
+				Left:  &FuncExpr{Name: "COALESCE", Args: []Expr{targetUUID, fallbackUUID}},
+				Right: &IdentExpr{Parts: []string{"v", "txt"}},
+			},
+		},
+		{
+			name: "in_list_cast",
+			expr: &InExpr{
+				Child: &IdentExpr{Parts: []string{"v", "txt"}},
+				List:  []Expr{targetUUID},
+			},
+		},
+		{
+			name: "like_pattern_cast",
+			expr: &LikeExpr{
+				Child:   &IdentExpr{Parts: []string{"v", "txt"}},
+				Pattern: targetUUID,
+			},
+		},
+	}
+	for _, tc := range nestedCases {
+		if !fromGuardHasUnsafeBindExpr(tc.expr, targetQuals, targetCols) {
+			t.Fatalf("%s: expected fromGuardHasUnsafeBindExpr=true", tc.name)
+		}
+	}
+
+	// End-to-end SQL check for COALESCE(CAST(t.txt AS UUID), ...) = v.txt with non-UUID text.
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE ncu_acc SET balance = balance + v.d FROM (VALUES (1, 10, 'not-a-uuid')) AS v(id, d, txt) WHERE ncu_acc.id = v.id AND COALESCE(CAST(ncu_acc.txt AS UUID), CAST('11111111-1111-1111-1111-111111111111' AS UUID)) = v.txt`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("COALESCE(CAST(target AS UUID), ...) = v.txt with non-UUID should not error: %v", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("nested CAST FROM guard delta rebase hits = %d, want 0", delta)
 	}
 	if n != 0 {
 		t.Fatalf("RowsAffected = %d, want 0", n)

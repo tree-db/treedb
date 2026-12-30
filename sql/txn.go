@@ -5524,7 +5524,15 @@ func fromGuardHasUnsafeBindExpr(expr Expr, targetQuals, targetColSet map[string]
 		// never changes comparison coercion.
 		return true
 	case *FuncExpr:
-		return exprReferencesFromIdent(n, targetQuals, targetColSet)
+		if exprReferencesFromIdent(n, targetQuals, targetColSet) {
+			return true
+		}
+		for _, arg := range n.Args {
+			if fromGuardHasUnsafeBindExpr(arg, targetQuals, targetColSet) {
+				return true
+			}
+		}
+		return false
 	case *CaseExpr:
 		if fromGuardHasUnsafeBindExpr(n.Operand, targetQuals, targetColSet) ||
 			fromGuardHasUnsafeBindExpr(n.Else, targetQuals, targetColSet) {
@@ -5546,7 +5554,8 @@ func fromGuardHasUnsafeBindExpr(expr Expr, targetQuals, targetColSet map[string]
 			return true
 		}
 		for _, item := range n.List {
-			if exprReferencesFromIdent(item, targetQuals, targetColSet) {
+			if exprReferencesFromIdent(item, targetQuals, targetColSet) ||
+				fromGuardHasUnsafeBindExpr(item, targetQuals, targetColSet) {
 				return true
 			}
 		}
@@ -5555,7 +5564,8 @@ func fromGuardHasUnsafeBindExpr(expr Expr, targetQuals, targetColSet map[string]
 		if fromGuardHasUnsafeBindExpr(n.Child, targetQuals, targetColSet) {
 			return true
 		}
-		return exprReferencesFromIdent(n.Pattern, targetQuals, targetColSet)
+		return exprReferencesFromIdent(n.Pattern, targetQuals, targetColSet) ||
+			fromGuardHasUnsafeBindExpr(n.Pattern, targetQuals, targetColSet)
 	case *ArrayExpr:
 		for _, el := range n.Elements {
 			if fromGuardHasUnsafeBindExpr(el, targetQuals, targetColSet) {

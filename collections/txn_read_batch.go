@@ -378,6 +378,10 @@ func (tx *Transaction) RunSortedBatchRanges(
 		workers = len(ids)
 	}
 	nr := st.view.nativeRead
+	if columnStoreOmitPrimaryKeyIndex(nr.meta) {
+		tx.mu.Unlock()
+		return ErrPrimaryKeyIndexOmitted
+	}
 	subs := make([]nativeSortedBatchSubReader, workers)
 	acquired := 0
 	for i := 0; i < workers; i++ {

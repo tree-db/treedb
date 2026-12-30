@@ -2128,41 +2128,90 @@ func loadCollectionRowsByIDsParallel(
 	nCols := len(cols)
 	valSize := int64(unsafe.Sizeof(query.Value{}))
 	hasBudgetLimit := budget != nil && budget.limit > 0
-	preallocSlabs := budget == nil || budget.canPreallocBytes(len(sortedIDs), nCols, valSize)
+	omitDoc := multiDMLOmitDocFromCtx(ctx)
+
+	sharedRowSlab, rowSlabHandle := acquireValuesSlabForBudget(budget, len(sortedIDs), nCols)
+	var retainedSlabCharge int64
+	if sharedRowSlab != nil && hasBudgetLimit {
+		// Account for all retained candidate slots in sharedRowSlab upfront so
+		// sparse lookups cannot bypass MaxMemoryBytes via unused slots.
+		retainedSlabCharge = int64(len(sharedRowSlab)) * valSize
+		budget.used += retainedSlabCharge
+	}
+
 	var parUsed atomic.Int64
 	if hasBudgetLimit {
 		parUsed.Store(budget.used)
 	}
 
+	if omitDoc {
+		tbl.rows, tbl.pooledRows = getPooledMemTableRows(len(sortedIDs))
+	} else {
+		tbl.rows = make([][]query.Value, 0, len(sortedIDs))
+	}
+
 	partRows := make([][][]query.Value, workers)
 	partPos := make([][]int, workers)
+	partIDChunks := make([][]*[]byte, workers)
 	partBytes := make([]int64, workers)
+	partSlabUsed := make([]int, workers)
+
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			for w := 0; w < workers; w++ {
+				if len(partIDChunks[w]) > 0 {
+					putPooledIDChunks(partIDChunks[w])
+					partIDChunks[w] = nil
+				}
+			}
+			if retainedSlabCharge > 0 {
+				budget.releaseBytes(retainedSlabCharge)
+			}
+			if rowSlabHandle != nil {
+				putPooledValuesSlab(rowSlabHandle)
+			}
+			tbl.releaseOwnedSlab()
+			tbl.releaseOwnedIDChunks()
+		}
+	}()
 
 	runWorker := func(workerID, start, end int, iterate func(dst []byte, emit func(localIdx int, id, raw []byte, found bool) error) error) error {
 		subCount := end - start
 		var (
-			rawBuf  = make([]byte, 0, 512)
-			matBuf  []byte
-			docSlab []byte
-			idChunk []byte
-			scalars []collections.ProjectedScalar
-			tuple   []query.Value
+			rawBuf              = make([]byte, 0, 512)
+			matBuf              []byte
+			docSlab             []byte
+			idChunk             []byte
+			localPooledIDChunks []*[]byte
+			scalars             []collections.ProjectedScalar
+			tuple               []query.Value
 		)
+		defer func() {
+			if len(localPooledIDChunks) > 0 {
+				partIDChunks[workerID] = localPooledIDChunks
+			}
+		}()
 		if len(projPaths) > 0 {
 			scalars = make([]collections.ProjectedScalar, len(projPaths))
 			tuple = make([]query.Value, len(projPaths))
 		}
 		localMat := mats[workerID]
 		localProj := projs[workerID]
-		localRows := make([][]query.Value, 0, subCount)
+		var localRows [][]query.Value
+		if perm == nil && omitDoc {
+			localRows = tbl.rows[start:start:end]
+		} else {
+			localRows = make([][]query.Value, 0, subCount)
+		}
 		var localPos []int
 		if perm != nil {
 			localPos = make([]int, 0, subCount)
 		}
 		var localBytes int64
-		var rowSlab []query.Value
-		if preallocSlabs && subCount > 0 && nCols > 0 {
-			rowSlab = make([]query.Value, subCount*nCols)
+		var workerSlab []query.Value
+		if sharedRowSlab != nil && nCols > 0 && end*nCols <= len(sharedRowSlab) {
+			workerSlab = sharedRowSlab[start*nCols : end*nCols : end*nCols]
 		}
 		rowSlabPos := 0
 
@@ -2181,7 +2230,15 @@ func loadCollectionRowsByIDsParallel(
 				if chunkCap < len(src) {
 					chunkCap = len(src)
 				}
-				idChunk = make([]byte, 0, chunkCap)
+				if omitDoc {
+					var h *[]byte
+					idChunk, h = getPooledIDChunk(chunkCap)
+					if h != nil {
+						localPooledIDChunks = append(localPooledIDChunks, h)
+					}
+				} else {
+					idChunk = make([]byte, 0, chunkCap)
+				}
 				if nextIDChunkCap < maxIDChunkBytes {
 					nextIDChunkCap *= 4
 					if nextIDChunkCap > maxIDChunkBytes {
@@ -2294,10 +2351,14 @@ func loadCollectionRowsByIDsParallel(
 				}
 			}
 
-			var row []query.Value
-			if rowSlab != nil && rowSlabPos+nCols <= len(rowSlab) {
-				row = rowSlab[rowSlabPos : rowSlabPos+nCols : rowSlabPos+nCols]
+			var (
+				row      []query.Value
+				fromSlab bool
+			)
+			if workerSlab != nil && rowSlabPos+nCols <= len(workerSlab) {
+				row = workerSlab[rowSlabPos : rowSlabPos+nCols : rowSlabPos+nCols]
 				rowSlabPos += nCols
+				fromSlab = true
 			} else {
 				row = make([]query.Value, nCols)
 			}
@@ -2320,7 +2381,13 @@ func loadCollectionRowsByIDsParallel(
 				}
 			}
 			if budget != nil {
-				rowBytes := int64(nCols)*valSize + estimateRowDynamicBytes(row)
+				var rowBytes int64
+				if fromSlab && hasBudgetLimit {
+					// sharedRowSlab slots were pre-charged in parUsed upfront.
+					rowBytes = estimateRowDynamicBytes(row)
+				} else {
+					rowBytes = int64(nCols)*valSize + estimateRowDynamicBytes(row)
+				}
 				if hasBudgetLimit && parUsed.Add(rowBytes) > budget.limit {
 					return query.ErrMemoryLimitExceeded
 				}
@@ -2335,17 +2402,10 @@ func loadCollectionRowsByIDsParallel(
 		if err != nil {
 			return err
 		}
-		if hasBudgetLimit && rowSlab != nil && rowSlabPos > 0 && rowSlabPos < len(rowSlab) {
-			compact := make([]query.Value, rowSlabPos)
-			copy(compact, rowSlab[:rowSlabPos])
-			for k := range localRows {
-				base := k * nCols
-				localRows[k] = compact[base : base+nCols : base+nCols]
-			}
-		}
 		partRows[workerID] = localRows
 		partPos[workerID] = localPos
 		partBytes[workerID] = localBytes
+		partSlabUsed[workerID] = rowSlabPos
 		return nil
 	}
 
@@ -2367,18 +2427,59 @@ func loadCollectionRowsByIDsParallel(
 		return nil, err
 	}
 
+	totalChunks := 0
 	totalRows := 0
+	totalSlabUsed := 0
 	var totalBytes int64
 	for w := 0; w < workers; w++ {
+		totalChunks += len(partIDChunks[w])
 		totalRows += len(partRows[w])
+		totalSlabUsed += partSlabUsed[w]
 		totalBytes += partBytes[w]
+	}
+	if totalChunks > 0 {
+		tbl.pooledIDChunks = make([]*[]byte, 0, totalChunks)
+		for w := 0; w < workers; w++ {
+			tbl.pooledIDChunks = append(tbl.pooledIDChunks, partIDChunks[w]...)
+			partIDChunks[w] = nil
+		}
 	}
 	if budget != nil && totalBytes > 0 {
 		if err := budget.addBytes(totalBytes); err != nil {
 			return nil, err
 		}
 	}
-	tbl.rows = make([][]query.Value, 0, totalRows)
+	if totalRows > 0 && sharedRowSlab != nil && (rowSlabHandle == nil || hasBudgetLimit) && totalSlabUsed < len(sharedRowSlab) {
+		// Compact sparse survivors into an exact-size unpooled slice and refund
+		// unused candidate slots immediately (also returning rowSlabHandle if pooled).
+		compact := make([]query.Value, totalSlabUsed)
+		off := 0
+		for w := 0; w < workers; w++ {
+			used := partSlabUsed[w]
+			if used == 0 {
+				continue
+			}
+			start := (len(sortedIDs) * w) / workers
+			copy(compact[off:off+used], sharedRowSlab[start*nCols:start*nCols+used])
+			rows := partRows[w]
+			for j := range rows {
+				base := off + j*nCols
+				rows[j] = compact[base : base+nCols : base+nCols]
+			}
+			off += used
+		}
+		if hasBudgetLimit {
+			unusedSlabBytes := int64(len(sharedRowSlab)-totalSlabUsed) * valSize
+			budget.releaseBytes(unusedSlabBytes)
+			retainedSlabCharge -= unusedSlabBytes
+		}
+		if rowSlabHandle != nil {
+			putPooledValuesSlab(rowSlabHandle)
+			rowSlabHandle = nil
+		}
+		sharedRowSlab = nil
+	}
+
 	if perm != nil {
 		ordered := make([][]query.Value, len(sortedIDs))
 		for w := 0; w < workers; w++ {
@@ -2393,10 +2494,38 @@ func loadCollectionRowsByIDsParallel(
 				tbl.rows = append(tbl.rows, r)
 			}
 		}
+	} else if omitDoc {
+		outLen := 0
+		for w := 0; w < workers; w++ {
+			seg := partRows[w]
+			if len(seg) == 0 {
+				continue
+			}
+			wStart := (len(sortedIDs) * w) / workers
+			if outLen != wStart {
+				copy(tbl.rows[outLen:outLen+len(seg)], seg)
+			}
+			outLen += len(seg)
+		}
+		tbl.rows = tbl.rows[:outLen]
 	} else {
 		for w := 0; w < workers; w++ {
 			tbl.rows = append(tbl.rows, partRows[w]...)
 		}
 	}
+
+	if totalRows > 0 {
+		// Surviving rows retain the allocated backing slice; keep retainedSlabCharge
+		// charged on budget.used (do not refund in defer).
+		retainedSlabCharge = 0
+		if rowSlabHandle != nil {
+			tbl.pooledSlab = rowSlabHandle
+			rowSlabHandle = nil
+		}
+	} else {
+		tbl.releaseOwnedSlab()
+		tbl.releaseOwnedIDChunks()
+	}
+	succeeded = true
 	return tbl, nil
 }

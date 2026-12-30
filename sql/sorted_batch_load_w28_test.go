@@ -294,6 +294,69 @@ func TestLoadCollectionRowsByIDs_SortedCursorAndParallel4096Parity(t *testing.T)
 			}
 		})
 	}
+
+	t.Run("sparse_parallel_max_memory_bytes", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(0)
+		if prevProcs < 2 {
+			runtime.GOMAXPROCS(2)
+			defer runtime.GOMAXPROCS(prevProcs)
+		}
+		conn, db := w12_4_openTestDB(t)
+		ctx := context.Background()
+		const table = "w28_sparse_budget"
+		col, liveIDs := w28_seedTable(t, db, conn, table, "ENGINE = row", 64)
+		pkCol, ok := orderedPrimaryKeyColumn(col.MetaView())
+		if !ok {
+			t.Fatalf("orderedPrimaryKeyColumn(%s) failed", table)
+		}
+
+		// Build 4096 sorted IDs: first 64 exist, remaining 4032 are missing.
+		sparseIDs := make([][]byte, 4096)
+		copy(sparseIDs, liveIDs)
+		for i := 64; i < 4096; i++ {
+			idBytes, encOK := encodePKQueryValueForSeek(pkCol, query.Int64Value(int64(100000+i)))
+			if !encOK {
+				t.Fatalf("encodePKQueryValueForSeek(%d) failed", 100000+i)
+			}
+			sparseIDs[i] = bytes.Clone(idBytes)
+		}
+
+		// Case A: tight MaxMemoryBytes must fail closed with ErrMemoryLimitExceeded
+		// and leave budget.used unchanged on error.
+		tightBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 4096})
+		sortedBatchParallelBatches.Store(0)
+		_, err := loadCollectionRowsByIDsWithOptions(withMultiDMLOmitDoc(ctx), col, nil, nil, table, "a", sparseIDs, tightBudget, false)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on sparse b=4096 tight budget, got %v", err)
+		}
+		if sortedBatchParallelBatches.Load() == 0 {
+			t.Fatalf("expected sparse b=4096 lookup to exercise parallel path")
+		}
+		if tightBudget.used != 0 {
+			t.Fatalf("expected budget.used==0 after ErrMemoryLimitExceeded rollback, got %d", tightBudget.used)
+		}
+
+		// Case B: budget large enough for sharedRowSlab prealloc must compact sparse
+		// survivors (64 of 4096) and refund unused slab slots so budget.used stays small.
+		largeBudget := newMemBudget(query.QueryOptions{MaxMemoryBytes: 16 << 20})
+		sortedBatchParallelBatches.Store(0)
+		tbl, err := loadCollectionRowsByIDsWithOptions(withMultiDMLOmitDoc(ctx), col, nil, nil, table, "a", sparseIDs, largeBudget, false)
+		if err != nil {
+			t.Fatalf("sparse b=4096 large budget: %v", err)
+		}
+		if sortedBatchParallelBatches.Load() == 0 {
+			t.Fatalf("expected sparse b=4096 large-budget lookup to exercise parallel path")
+		}
+		if len(tbl.rows) != 64 {
+			t.Fatalf("sparse b=4096 rows=%d want 64", len(tbl.rows))
+		}
+		// Full 4096-row slab (~6*32*4096 = 786 KiB); compacted 64 rows must be << 64 KiB.
+		if largeBudget.used <= 0 || largeBudget.used >= (64<<10) {
+			t.Fatalf("expected sparse compaction to refund unused slab slots, got budget.used=%d", largeBudget.used)
+		}
+		tbl.releaseOwnedSlab()
+		tbl.releaseOwnedIDChunks()
+	})
 }
 
 func BenchmarkLoadCollectionRowsByIDs(b *testing.B) {

@@ -1975,3 +1975,131 @@ func TestStageSnapshot_ExcludesValidityMarkerFromCopyAndBudget(t *testing.T) {
 		t.Fatalf("expected staged index.db present, stat err=%v", statErr)
 	}
 }
+
+func TestStageSnapshot_EncryptedKeyedReadOnlyLiveDB(t *testing.T) {
+	ctx := context.Background()
+	encDir := filepath.Join(t.TempDir(), "ro-enc-db")
+	var key [crypto.AES256KeySize]byte
+	for i := range key {
+		key[i] = byte(0x73 ^ i)
+	}
+	kr, err := crypto.NewSingleKeyRing(1, key[:])
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing: %v", err)
+	}
+
+	rwOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
+	rwOpts.EncryptionKeyRing = kr
+	rwOpts.ValueLog.PointerThreshold = 64
+	rw, err := treedb.Open(rwOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open(rw encrypted): %v", err)
+	}
+	wantVal := bytes.Repeat([]byte("ro-encrypted-secret-"), 24)
+	if err := rw.SetSync([]byte("secret-key"), wantVal); err != nil {
+		_ = rw.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	if err := rw.Checkpoint(); err != nil {
+		_ = rw.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close(rw): %v", err)
+	}
+
+	roOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
+	roOpts.ReadOnly = true
+	roOpts.EncryptionKeyRing = kr
+	ro, err := treedb.Open(roOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open(ro encrypted): %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	verifyCalls := 0
+	keyedVerify := func(_ context.Context, stageDir string) error {
+		vOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, stageDir)
+		vOpts.ReadOnly = true
+		vOpts.EncryptionKeyRing = kr
+		vdb, openErr := treedb.Open(vOpts)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { _ = vdb.Close() }()
+		got, getErr := vdb.Get([]byte("secret-key"))
+		if getErr != nil {
+			return getErr
+		}
+		if !bytes.Equal(got, wantVal) {
+			return errors.New("unexpected decrypted value in staged read-only copy")
+		}
+		verifyCalls++
+		return nil
+	}
+
+	// (a) Keyless closed staging (LiveDB == nil) must fail closed even while a
+	// keyed read-only handle is open in the same process (no ambient DirCipher).
+	if dir, cleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+		StagingRoot:    stagingRoot,
+		VerifySnapshot: keyedVerify,
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected keyless LiveDB==nil encrypted staging to fail closed, got dir=%q", dir)
+	} else if !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected crypto.ErrMissingKeyRing for LiveDB==nil, got %v", err)
+	}
+
+	// (b) Keyless read-only LiveDB (no FrameCipher) must fail closed.
+	keylessRO := checkpointHookDB{
+		dir:        ro.Dir(),
+		checkpoint: func() error { return db.ErrReadOnly },
+	}
+	if dir, cleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+		StagingRoot:    stagingRoot,
+		LiveDB:         keylessRO,
+		VerifySnapshot: keyedVerify,
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected keyless read-only LiveDB encrypted staging to fail closed, got dir=%q", dir)
+	} else if !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected crypto.ErrMissingKeyRing for keyless read-only LiveDB, got %v", err)
+	}
+
+	// (c) Keyed read-only LiveDB without VerifySnapshot still fails closed.
+	if dir, cleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      ro,
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected keyed read-only LiveDB without VerifySnapshot to fail closed, got dir=%q", dir)
+	} else if !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected crypto.ErrMissingKeyRing without VerifySnapshot, got %v", err)
+	}
+	if verifyCalls != 0 {
+		t.Fatalf("expected VerifySnapshot not called on fail-closed attempts, got %d", verifyCalls)
+	}
+
+	// (d) Keyed read-only LiveDB with keyed VerifySnapshot succeeds under the
+	// shared source lock without calling Checkpoint().
+	staged, cleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+		StagingRoot:    stagingRoot,
+		LiveDB:         ro,
+		VerifySnapshot: keyedVerify,
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(keyed read-only LiveDB + VerifySnapshot): %v", err)
+	}
+	defer cleanup()
+	if verifyCalls != 1 {
+		t.Fatalf("expected VerifySnapshot called once, got %d", verifyCalls)
+	}
+	if _, statErr := os.Stat(filepath.Join(staged, "index.db")); statErr != nil {
+		t.Fatalf("expected staged index.db present, stat err=%v", statErr)
+	}
+}

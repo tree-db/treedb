@@ -984,6 +984,21 @@ func waitRetryBackoff(ctx context.Context, d time.Duration) error {
 	}
 }
 
+func liveDBEncryptionKeyRing(d CheckpointDB) crypto.KeyRing {
+	if d == nil {
+		return nil
+	}
+	keyed, ok := d.(interface{ FrameCipher() *crypto.FrameCipher })
+	if !ok {
+		return nil
+	}
+	fc := keyed.FrameCipher()
+	if fc == nil {
+		return nil
+	}
+	return fc.Ring()
+}
+
 func verifyLiveDBDirMatches(d CheckpointDB, localDir string) error {
 	if d == nil {
 		return nil
@@ -1465,13 +1480,18 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	budget := newStagingByteBudget(opts.MaxBytes)
 
 	// Fast/verified path when the source LOCK can be acquired shared (closed,
-	// externally read-only, or in-process read-only stores). If a live index
-	// swap finishes between PrepareSnapshot's index.db check and our fallback
-	// swap-artifact check, retry PrepareSnapshot within a bounded loop.
+	// externally read-only, or in-process read-only stores). If a matching
+	// keyed LiveDB handle is provided, reuse its handle-owned key ring for
+	// VerifyOnly source inspection under the shared lock without checkpointing
+	// read-only handles; keyless handles and closed stores remain fail-closed.
+	// If a live index swap finishes between PrepareSnapshot's index.db check
+	// and our fallback swap-artifact check, retry PrepareSnapshot within a
+	// bounded loop.
 	var (
 		prepErr               error
 		missingDuringLiveSwap bool
 	)
+	sourceKeyRing := liveDBEncryptionKeyRing(opts.LiveDB)
 	for prepAttempt := 0; prepAttempt < maxLiveSnapshotStageAttempts; prepAttempt++ {
 		if prepAttempt > 0 {
 			if err := clearRootContents(stageDirRoot); err != nil {
@@ -1479,8 +1499,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			}
 		}
 		_, prepErr = db.PrepareSnapshot(ctx, resolvedDir, db.SnapshotPolicy{
-			VerifyOnly:     true,
-			ReadOnlySource: true,
+			VerifyOnly:        true,
+			ReadOnlySource:    true,
+			EncryptionKeyRing: sourceKeyRing,
 			Stage: func(stageCtx context.Context, _ db.SnapshotPreparation) error {
 				return populateSnapshotStageOnceInRootWithHookAndSharedBudget(stageCtx, resolvedDir, stageDirRoot, budget, nil)
 			},

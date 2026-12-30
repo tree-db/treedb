@@ -3238,11 +3238,64 @@ func (w *radixPhase1Worker) releaseDictHashScratch() {
 	w.dictCurGen = 0
 }
 
+const (
+	radixL1StageWords16K = 16384 // 128 KiB (32 * 128 * 4 uint64)
+	radixL1StageWords32K = 32768 // 256 KiB (32 * 256 * 4 uint64)
+	radixL1StageWords40K = 40960 // 320 KiB (32 * 256 * 5 uint64)
+)
+
+var (
+	radixL1Stage16KPool sync.Pool
+	radixL1Stage32KPool sync.Pool
+	radixL1Stage40KPool sync.Pool
+)
+
+func acquireRadixL1StageWords(needWords int) []uint64 {
+	switch needWords {
+	case radixL1StageWords16K:
+		if v := radixL1Stage16KPool.Get(); v != nil {
+			arr := v.(*[radixL1StageWords16K]uint64)
+			return arr[:]
+		}
+		return new([radixL1StageWords16K]uint64)[:]
+	case radixL1StageWords32K:
+		if v := radixL1Stage32KPool.Get(); v != nil {
+			arr := v.(*[radixL1StageWords32K]uint64)
+			return arr[:]
+		}
+		return new([radixL1StageWords32K]uint64)[:]
+	case radixL1StageWords40K:
+		if v := radixL1Stage40KPool.Get(); v != nil {
+			arr := v.(*[radixL1StageWords40K]uint64)
+			return arr[:]
+		}
+		return new([radixL1StageWords40K]uint64)[:]
+	}
+	return make([]uint64, needWords)
+}
+
+func releaseRadixL1StageWords(s []uint64) {
+	switch cap(s) {
+	case radixL1StageWords16K:
+		arr := (*[radixL1StageWords16K]uint64)(s[:radixL1StageWords16K])
+		radixL1Stage16KPool.Put(arr)
+	case radixL1StageWords32K:
+		arr := (*[radixL1StageWords32K]uint64)(s[:radixL1StageWords32K])
+		radixL1Stage32KPool.Put(arr)
+	case radixL1StageWords40K:
+		arr := (*[radixL1StageWords40K]uint64)(s[:radixL1StageWords40K])
+		radixL1Stage40KPool.Put(arr)
+	}
+}
+
 func (w *radixPhase1Worker) releaseL1StageScratch() {
 	if w == nil {
 		return
 	}
-	w.l1StageWords = nil
+	if w.l1StageWords != nil {
+		releaseRadixL1StageWords(w.l1StageWords)
+		w.l1StageWords = nil
+	}
 	if w.l1StageMem > 0 {
 		n := w.l1StageMem
 		w.l1StageMem = 0
@@ -3322,7 +3375,11 @@ func (w *radixPhase1Worker) tryEnsureL1StageWords(needWords int, store *radixSpi
 	if !w.tryReserveL1StageDelta(wantBytes, store) {
 		return false
 	}
-	w.l1StageWords = make([]uint64, needWords)
+	old := w.l1StageWords
+	w.l1StageWords = acquireRadixL1StageWords(needWords)
+	if old != nil {
+		releaseRadixL1StageWords(old)
+	}
 	if oldMem > 0 {
 		w.releaseL1StageDelta(oldMem)
 	}
@@ -27992,6 +28049,31 @@ func (cp *CompiledPlan) execRadixGroupByPassWithScanCount(
 // staggering starting partition across workers in parallel when >1 worker is
 // active, cancelling siblings on first error, and releasing every worker state
 // before returning.
+const radixPhase1HighCoreMaxWorkers = 128
+
+// radixPhase1ScatterWorkers scales Phase-1 scan/scatter concurrency above
+// phase1ScatterMaxWorkers (48) on high-core hosts (e.g. 192 vCPU Graviton4)
+// when the query memory budget can comfortably hold the wider scatter matrix
+// (maxMem == 0 or >= 4 GiB), while preserving exact <= 48 worker limits on
+// smaller hosts and tight memory budgets.
+func radixPhase1ScatterWorkers(workers int, maxMem int64) int {
+	base := phase1ScatterWorkers(workers)
+	if workers <= phase1ScatterMaxWorkers {
+		return base
+	}
+	if maxMem > 0 && maxMem < int64(4)<<30 {
+		return base
+	}
+	capW := radixPhase1HighCoreMaxWorkers
+	if maxMem > 0 && maxMem < int64(8)<<30 {
+		capW = 96
+	}
+	if workers < capW {
+		return workers
+	}
+	return capW
+}
+
 func flushRadixPhase1Workers(
 	ctx context.Context,
 	wStates []*radixPhase1Worker,
@@ -27999,7 +28081,7 @@ func flushRadixPhase1Workers(
 	scatterShift uint,
 	activeParts int,
 ) error {
-	var activeBuf [phase1ScatterMaxWorkers]int
+	var activeBuf [radixPhase1HighCoreMaxWorkers]int
 	activeWorkers := activeBuf[:0]
 	for i, ws := range wStates {
 		if ws != nil {
@@ -28212,10 +28294,10 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		}
 	}
 
-	// Cap Phase-1 scan/scatter concurrency at phase1ScatterWorkers(workers) (<= 48)
-	// so the scatter matrix stays L3/TLB-resident with larger zero-copy slabs and
-	// 4x lower Phase-2 chunk fan-in, while Phase 2 uses full workers across partitions.
-	phase1Workers := phase1ScatterWorkers(workers)
+	// Scale Phase-1 scan/scatter concurrency up to radixPhase1HighCoreMaxWorkers (128)
+	// on high-core hosts with generous memory budgets (unbounded or >= 4 GiB),
+	// keeping phase1ScatterWorkers(workers) (<= 48) on <= 48c hosts and tight budgets.
+	phase1Workers := radixPhase1ScatterWorkers(workers, maxMem)
 	needsSelection := cp.filterExpr != nil || useLeadingKeySample
 	var selChunkCap int
 	var selMemCap int64

@@ -35,6 +35,11 @@ var (
 	// or verification allocations cannot fit in the query memory budget and must
 	// cleanly fall back to legacy parallel partition aggregation.
 	errCensusMemExceeded = errors.New("query: radix topk census memory budget exceeded")
+
+	// errCensusWide64 is an internal sentinel returned by the compact uint32
+	// L2 sub-table when a key count exceeds math.MaxUint32-1 and requires the
+	// 64-bit radixPartCensusTable fallback for that sub-bucket.
+	errCensusWide64 = errors.New("query: radix topk census uint32 count overflow")
 )
 
 // Test/benchmark kill-switch and observability counters (unexported).
@@ -1357,9 +1362,376 @@ const (
 	radixCensusL2MaxSubK  = 32
 )
 
+// radixCensusL2SubTable is a compact SoA (keys []uint64 + counts []uint32,
+// 12 B/slot) open-addressed table for L2-resident sub-bucketed Phase-2a census.
+// Reset clears only counts (4 B/slot -> 4x less memclr), and mergeTopKInto
+// scans only counts (16 slots/cache line -> 4x less bandwidth). If any count
+// reaches math.MaxUint32-1, consumeL2SubBucket returns errCensusWide64 so the
+// caller falls back seamlessly to 64-bit radixPartCensusTable for that bucket.
+type radixCensusL2SubTable struct {
+	keys        []uint64
+	counts      []uint32
+	mask        uint64
+	growAt      int
+	count       int
+	overflow    bool
+	memExceeded bool
+	mem         *radixCensusMemTracker
+	reserved    int64
+}
+
+var radixCensusL2SubTablePool = sync.Pool{
+	New: func() any {
+		return &radixCensusL2SubTable{}
+	},
+}
+
+func acquireRadixCensusL2SubTableWithMem(estRows int, budget int64, mem *radixCensusMemTracker) (*radixCensusL2SubTable, bool) {
+	t := radixCensusL2SubTablePool.Get().(*radixCensusL2SubTable)
+	t.mem = mem
+	t.reserved = 0
+	t.memExceeded = false
+	if !t.reset(estRows, budget) {
+		releaseRadixCensusL2SubTable(t)
+		return nil, false
+	}
+	return t, true
+}
+
+func (t *radixCensusL2SubTable) releaseMem() {
+	if t == nil {
+		return
+	}
+	if t.reserved > 0 && t.mem != nil {
+		t.mem.release(t.reserved)
+	}
+	t.reserved = 0
+}
+
+func releaseRadixCensusL2SubTable(t *radixCensusL2SubTable) {
+	if t == nil {
+		return
+	}
+	t.releaseMem()
+	t.mem = nil
+	t.memExceeded = false
+	if cap(t.keys) > 1<<18 {
+		t.keys = nil
+		t.counts = nil
+	}
+	radixCensusL2SubTablePool.Put(t)
+}
+
+func (t *radixCensusL2SubTable) reset(estRows int, budget int64) bool {
+	t.count = 0
+	t.overflow = false
+	t.memExceeded = false
+	want := 64
+	if estRows > 0 {
+		target := (estRows * 10) / 6
+		if target < 64 {
+			target = 64
+		}
+		for want < target && want < (1<<24) {
+			want <<= 1
+		}
+	}
+	if budget > 0 {
+		if int64(cap(t.keys))*8+int64(cap(t.counts))*4 > budget {
+			t.keys = nil
+			t.counts = nil
+		}
+		maxSlots := int(budget / 12)
+		if maxSlots < 64 {
+			t.keys = nil
+			t.counts = nil
+			t.releaseMem()
+			t.overflow = true
+			return true
+		}
+		capPow2 := 1
+		for capPow2<<1 <= maxSlots {
+			capPow2 <<= 1
+		}
+		if want > capPow2 {
+			want = capPow2
+		}
+	}
+	wantBytes := int64(want) * 12
+	if cap(t.keys) >= want && cap(t.counts) >= want {
+		if t.mem != nil {
+			need := int64(cap(t.keys))*8 + int64(cap(t.counts))*4
+			if need > t.reserved {
+				if !t.mem.tryReserve(need - t.reserved) {
+					if cap(t.keys) > want || cap(t.counts) > want {
+						t.keys = nil
+						t.counts = nil
+						t.releaseMem()
+						if !t.mem.tryReserve(wantBytes) {
+							t.memExceeded = true
+							return false
+						}
+						t.reserved = wantBytes
+						t.keys = make([]uint64, want)
+						t.counts = make([]uint32, want)
+						t.mask = uint64(want - 1)
+						t.growAt = (want * 6) / 10
+						return true
+					}
+					t.keys = nil
+					t.counts = nil
+					t.releaseMem()
+					t.memExceeded = true
+					return false
+				}
+				t.reserved = need
+			} else if need < t.reserved {
+				t.mem.release(t.reserved - need)
+				t.reserved = need
+			}
+		}
+		t.keys = t.keys[:want]
+		t.counts = t.counts[:want]
+		clear(t.counts)
+	} else {
+		t.keys = nil
+		t.counts = nil
+		t.releaseMem()
+		if t.mem != nil {
+			if !t.mem.tryReserve(wantBytes) {
+				t.memExceeded = true
+				return false
+			}
+			t.reserved = wantBytes
+		}
+		t.keys = make([]uint64, want)
+		t.counts = make([]uint32, want)
+	}
+	t.mask = uint64(want - 1)
+	t.growAt = (want * 6) / 10
+	return true
+}
+
+func (t *radixCensusL2SubTable) grow(budget int64) bool {
+	newLen := len(t.counts) * 2
+	if newLen <= len(t.counts) || (budget > 0 && int64(newLen)*12 > budget) {
+		t.overflow = true
+		return false
+	}
+	oldCapBytes := int64(cap(t.keys))*8 + int64(cap(t.counts))*4
+	newBytes := int64(newLen) * 12
+	if t.mem != nil {
+		if !t.mem.tryReserve(newBytes) {
+			t.memExceeded = true
+			return false
+		}
+		t.reserved += newBytes
+	}
+	oldKeys := t.keys
+	oldCounts := t.counts
+	nk := make([]uint64, newLen)
+	nc := make([]uint32, newLen)
+	nm := uint64(newLen - 1)
+	for i, c := range oldCounts {
+		if c == 0 {
+			continue
+		}
+		k := oldKeys[i]
+		s := k & nm
+		for nc[s] != 0 {
+			s = (s + 1) & nm
+		}
+		nk[s] = k
+		nc[s] = c
+	}
+	t.keys = nk
+	t.counts = nc
+	t.mask = nm
+	t.growAt = (newLen * 6) / 10
+	oldKeys = nil
+	oldCounts = nil
+	if t.mem != nil {
+		t.mem.release(oldCapBytes)
+		t.reserved -= oldCapBytes
+	}
+	return true
+}
+
+func (t *radixCensusL2SubTable) consumeL2SubBucket(raw []uint64, pre []radixFlatK64Slot, budget int64) error {
+	if uint64(len(raw)) >= math.MaxUint32-1 {
+		return errCensusWide64
+	}
+	mask := t.mask
+	keys := t.keys
+	counts := t.counts
+	count := t.count
+	growAt := t.growAt
+	i := 0
+	n := len(raw)
+	for i < n {
+		for i < n && count < growAt {
+			key := raw[i]
+			i++
+			s := key & mask
+			for {
+				c := counts[s]
+				if c == 0 {
+					keys[s] = key
+					counts[s] = 1
+					count++
+					break
+				}
+				if keys[s] == key {
+					if c >= math.MaxUint32-1 {
+						return errCensusWide64
+					}
+					counts[s] = c + 1
+					break
+				}
+				s = (s + 1) & mask
+			}
+		}
+		t.count = count
+		if i < n {
+			if !t.grow(budget) {
+				if t.memExceeded {
+					return errCensusMemExceeded
+				}
+				return errCensusOverflow
+			}
+			mask = t.mask
+			keys = t.keys
+			counts = t.counts
+			growAt = t.growAt
+		}
+	}
+	j := 0
+	m := len(pre)
+	for j < m {
+		for j < m && count < growAt {
+			ent := pre[j]
+			if ent.count >= math.MaxUint32-1 {
+				return errCensusWide64
+			}
+			j++
+			key := ent.key
+			ucnt := uint32(ent.count)
+			s := key & mask
+			for {
+				c := counts[s]
+				if c == 0 {
+					keys[s] = key
+					counts[s] = ucnt
+					count++
+					break
+				}
+				if keys[s] == key {
+					sum := uint64(c) + uint64(ucnt)
+					if sum >= math.MaxUint32-1 {
+						return errCensusWide64
+					}
+					counts[s] = uint32(sum)
+					break
+				}
+				s = (s + 1) & mask
+			}
+		}
+		t.count = count
+		if j < m {
+			if !t.grow(budget) {
+				if t.memExceeded {
+					return errCensusMemExceeded
+				}
+				return errCensusOverflow
+			}
+			mask = t.mask
+			keys = t.keys
+			counts = t.counts
+			growAt = t.growAt
+		}
+	}
+	return nil
+}
+
+func (t *radixCensusL2SubTable) mergeTopKInto(keep int, top *[]radixFlatK64Slot, nextU *uint64) {
+	if t.count == 0 || keep <= 0 {
+		return
+	}
+	keys := t.keys
+	counts := t.counts
+	h := *top
+	nu := *nextU
+	i := 0
+	for ; i < len(counts) && len(h) < keep; i++ {
+		c := counts[i]
+		if c == 0 {
+			continue
+		}
+		h = append(h, radixFlatK64Slot{key: keys[i], count: uint64(c)})
+		idx := len(h) - 1
+		for idx > 0 {
+			p := (idx - 1) >> 1
+			if h[idx].count >= h[p].count {
+				break
+			}
+			h[idx], h[p] = h[p], h[idx]
+			idx = p
+		}
+	}
+	if len(h) == keep {
+		minTop := h[0].count
+		n := len(h)
+		if nu < math.MaxUint32 {
+			nu32 := uint32(nu)
+			for ; i < len(counts); i++ {
+				c32 := counts[i]
+				if c32 <= nu32 {
+					continue
+				}
+				c := uint64(c32)
+				if c > minTop {
+					if minTop > nu {
+						nu = minTop
+						if nu < math.MaxUint32 {
+							nu32 = uint32(nu)
+						} else {
+							nu32 = math.MaxUint32
+						}
+					}
+					h[0] = radixFlatK64Slot{key: keys[i], count: c}
+					idx := 0
+					for {
+						l := (idx << 1) + 1
+						if l >= n {
+							break
+						}
+						best := l
+						if r := l + 1; r < n && h[r].count < h[l].count {
+							best = r
+						}
+						if h[idx].count <= h[best].count {
+							break
+						}
+						h[idx], h[best] = h[best], h[idx]
+						idx = best
+					}
+					minTop = h[0].count
+				} else {
+					nu = c
+					nu32 = c32
+				}
+			}
+		}
+	}
+	*top = h
+	*nextU = nu
+}
+
 type radixCensusL2Scratch struct {
 	subK         int
+	rawBacking   []uint64
 	rawSubs      [radixCensusL2MaxSubK][]uint64
+	rawOwned     [radixCensusL2MaxSubK]bool
 	preSubs      [radixCensusL2MaxSubK][]radixFlatK64Slot
 	hasPre       bool
 	wordsScratch []uint64
@@ -1390,12 +1762,12 @@ func releaseRadixCensusL2Scratch(l *radixCensusL2Scratch, mem *radixCensusMemTra
 	l.reserved = 0
 	l.subK = 0
 	l.hasPre = false
+	if cap(l.rawBacking) > 1<<19 {
+		l.rawBacking = nil
+	}
 	for i := range l.rawSubs {
-		if cap(l.rawSubs[i]) > 1<<16 {
-			l.rawSubs[i] = nil
-		} else {
-			l.rawSubs[i] = l.rawSubs[i][:0]
-		}
+		l.rawSubs[i] = nil
+		l.rawOwned[i] = false
 		if cap(l.preSubs[i]) > 1<<14 {
 			l.preSubs[i] = nil
 		} else {
@@ -1414,8 +1786,10 @@ func (l *radixCensusL2Scratch) release(mem *radixCensusMemTracker) {
 	if l == nil {
 		return
 	}
+	l.rawBacking = nil
 	for i := range l.rawSubs {
 		l.rawSubs[i] = nil
+		l.rawOwned[i] = false
 		l.preSubs[i] = nil
 	}
 	l.wordsScratch = nil
@@ -1440,13 +1814,18 @@ func chooseRadixCensusL2SubK(rc int64) int {
 
 func (l *radixCensusL2Scratch) prepare(subK int, rc int64, budget int64, mem *radixCensusMemTracker) bool {
 	perSub := int(rc/int64(subK)) + int(rc/int64(subK*4)) + 64
-	wantRawBytes := int64(subK) * int64(perSub) * 8
-	// Require sub-bucket buffers + ~256 KiB L2 sub-table to fit within budget.
+	wantRawElems := subK * perSub
+	wantRawBytes := int64(wantRawElems) * 8
+	// Require sub-bucket buffers + ~192 KiB L2 sub-table to fit within budget.
 	if budget > 0 && wantRawBytes+(256<<10) > budget {
 		return false
 	}
 	l.hasPre = false
-	// Drop any unused or oversized pooled slices before reserving exact live capacity.
+	// Drop any standalone grown slices from a prior partition.
+	for i := 0; i < radixCensusL2MaxSubK; i++ {
+		l.rawSubs[i] = nil
+		l.rawOwned[i] = false
+	}
 	var retainedBytes int64
 	if cap(l.wordsScratch) > 0 {
 		if budget > 0 && int64(cap(l.wordsScratch))*8 > budget/4 {
@@ -1456,53 +1835,38 @@ func (l *radixCensusL2Scratch) prepare(subK int, rc int64, budget int64, mem *ra
 		}
 	}
 	for i := 0; i < radixCensusL2MaxSubK; i++ {
-		if i < subK {
-			if cap(l.rawSubs[i]) >= perSub {
-				if budget > 0 && int64(cap(l.rawSubs[i]))*8 > int64(perSub)*16 {
-					l.rawSubs[i] = nil
-				} else {
-					l.rawSubs[i] = l.rawSubs[i][:0]
-					retainedBytes += int64(cap(l.rawSubs[i])) * 8
-				}
+		if i < subK && cap(l.preSubs[i]) > 0 {
+			if budget > 0 && int64(cap(l.preSubs[i]))*16 > budget/8 {
+				l.preSubs[i] = nil
 			} else {
-				l.rawSubs[i] = nil
-			}
-			if cap(l.preSubs[i]) > 0 {
-				if budget > 0 && int64(cap(l.preSubs[i]))*16 > budget/8 {
-					l.preSubs[i] = nil
-				} else {
-					l.preSubs[i] = l.preSubs[i][:0]
-					retainedBytes += int64(cap(l.preSubs[i])) * 16
-				}
+				l.preSubs[i] = l.preSubs[i][:0]
+				retainedBytes += int64(cap(l.preSubs[i])) * 16
 			}
 		} else {
-			l.rawSubs[i] = nil
 			l.preSubs[i] = nil
 		}
 	}
-	var allocBytes int64
-	for i := 0; i < subK; i++ {
-		if l.rawSubs[i] == nil {
-			allocBytes += int64(perSub) * 8
-		}
+	reuseBacking := cap(l.rawBacking) >= wantRawElems && (budget <= 0 || int64(cap(l.rawBacking))*8 <= wantRawBytes*2)
+	var backingNeedBytes int64
+	if reuseBacking {
+		backingNeedBytes = int64(cap(l.rawBacking)) * 8
+	} else {
+		l.rawBacking = nil
+		backingNeedBytes = wantRawBytes
 	}
-	totalNeed := retainedBytes + allocBytes
+	totalNeed := retainedBytes + backingNeedBytes
 	if budget > 0 && totalNeed+(256<<10) > budget {
 		// Drop retained preSubs/wordsScratch and retry exact raw allocation.
 		l.wordsScratch = nil
 		for i := 0; i < subK; i++ {
 			l.preSubs[i] = nil
 		}
-		retainedBytes = 0
-		allocBytes = 0
-		for i := 0; i < subK; i++ {
-			if l.rawSubs[i] != nil {
-				retainedBytes += int64(cap(l.rawSubs[i])) * 8
-			} else {
-				allocBytes += int64(perSub) * 8
-			}
+		if reuseBacking && backingNeedBytes+(256<<10) > budget {
+			l.rawBacking = nil
+			reuseBacking = false
+			backingNeedBytes = wantRawBytes
 		}
-		totalNeed = retainedBytes + allocBytes
+		totalNeed = backingNeedBytes
 		if totalNeed+(256<<10) > budget {
 			l.release(mem)
 			return false
@@ -1520,10 +1884,14 @@ func (l *radixCensusL2Scratch) prepare(subK int, rc int64, budget int64, mem *ra
 			l.reserved = totalNeed
 		}
 	}
+	if !reuseBacking {
+		l.rawBacking = make([]uint64, wantRawElems)
+	} else {
+		l.rawBacking = l.rawBacking[:wantRawElems]
+	}
 	for i := 0; i < subK; i++ {
-		if l.rawSubs[i] == nil {
-			l.rawSubs[i] = make([]uint64, 0, perSub)
-		}
+		off := i * perSub
+		l.rawSubs[i] = l.rawBacking[off : off : off+perSub]
 	}
 	l.subK = subK
 	return true
@@ -1537,7 +1905,10 @@ func (l *radixCensusL2Scratch) appendRaw(sb uint64, key uint64, mem *radixCensus
 		if newCap < 256 {
 			newCap = 256
 		}
-		oldB := int64(oldCap) * 8
+		var oldB int64
+		if l.rawOwned[sb] {
+			oldB = int64(oldCap) * 8
+		}
 		newB := int64(newCap) * 8
 		if mem != nil {
 			if !mem.tryReserve(newB) {
@@ -1548,6 +1919,7 @@ func (l *radixCensusL2Scratch) appendRaw(sb uint64, key uint64, mem *radixCensus
 		ns := make([]uint64, len(s), newCap)
 		copy(ns, s)
 		s = ns
+		l.rawOwned[sb] = true
 		if mem != nil && oldB > 0 {
 			mem.release(oldB)
 			l.reserved -= oldB
@@ -1583,6 +1955,30 @@ func (l *radixCensusL2Scratch) appendPre(sb uint64, key, cnt uint64, mem *radixC
 		}
 	}
 	l.preSubs[sb] = append(s, radixFlatK64Slot{key: key, count: cnt})
+	return nil
+}
+
+func (l *radixCensusL2Scratch) syncRawLens(lens *[radixCensusL2MaxSubK]int) {
+	for i := 0; i < l.subK; i++ {
+		l.rawSubs[i] = l.rawSubs[i][:lens[i]]
+	}
+}
+
+func (l *radixCensusL2Scratch) growRawCursor(
+	sb uint64,
+	key uint64,
+	ptrs *[radixCensusL2MaxSubK]unsafe.Pointer,
+	lens, caps *[radixCensusL2MaxSubK]int,
+	mem *radixCensusMemTracker,
+) error {
+	l.rawSubs[sb] = l.rawSubs[sb][:lens[sb]]
+	if err := l.appendRaw(sb, key, mem); err != nil {
+		return err
+	}
+	s := l.rawSubs[sb]
+	ptrs[sb] = unsafe.Pointer(unsafe.SliceData(s))
+	lens[sb] = len(s)
+	caps[sb] = cap(s)
 	return nil
 }
 
@@ -1623,7 +2019,18 @@ func (l *radixCensusL2Scratch) scatterChunkInt64Pair(
 	wn := len(words)
 	wi := 0
 	rowIter := 0
-	subMask := uint64(l.subK - 1)
+	subK := l.subK
+	subMask := uint64(subK - 1)
+	var ptrs [radixCensusL2MaxSubK]unsafe.Pointer
+	var lens [radixCensusL2MaxSubK]int
+	var caps [radixCensusL2MaxSubK]int
+	for i := 0; i < subK; i++ {
+		s := l.rawSubs[i]
+		ptrs[i] = unsafe.Pointer(unsafe.SliceData(s))
+		lens[i] = len(s)
+		caps[i] = cap(s)
+	}
+
 	const keyMaskBits uint64 = 0x03FFFFFFFFFFFFFF
 	const wantPackedHi = uint64(radixPackedI32PairFlag) << 56
 	for wi < wn {
@@ -1631,6 +2038,7 @@ func (l *radixCensusL2Scratch) scatterChunkInt64Pair(
 			for wi+8*4 <= wn {
 				if rowIter&4095 == 0 {
 					if err := ctx.Err(); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				}
@@ -1653,10 +2061,12 @@ func (l *radixCensusL2Scratch) scatterChunkInt64Pair(
 				for k := 0; k < 8; k++ {
 					key := keys[k]
 					sb := (key >> radixCensusL2SubShift) & subMask
-					s := l.rawSubs[sb]
-					if len(s) < cap(s) {
-						l.rawSubs[sb] = append(s, key)
-					} else if err := l.appendRaw(sb, key, mem); err != nil {
+					n := lens[sb]
+					if n < caps[sb] {
+						*(*uint64)(unsafe.Add(ptrs[sb], uintptr(n)*8)) = key
+						lens[sb] = n + 1
+					} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				}
@@ -1667,6 +2077,7 @@ func (l *radixCensusL2Scratch) scatterChunkInt64Pair(
 			for wi+8*5 <= wn {
 				if rowIter&4095 == 0 {
 					if err := ctx.Err(); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				}
@@ -1686,10 +2097,12 @@ func (l *radixCensusL2Scratch) scatterChunkInt64Pair(
 				for k := 0; k < 8; k++ {
 					key := hdrs[k]
 					sb := (key >> radixCensusL2SubShift) & subMask
-					s := l.rawSubs[sb]
-					if len(s) < cap(s) {
-						l.rawSubs[sb] = append(s, key)
-					} else if err := l.appendRaw(sb, key, mem); err != nil {
+					n := lens[sb]
+					if n < caps[sb] {
+						*(*uint64)(unsafe.Add(ptrs[sb], uintptr(n)*8)) = key
+						lens[sb] = n + 1
+					} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				}
@@ -1701,6 +2114,7 @@ func (l *radixCensusL2Scratch) scatterChunkInt64Pair(
 		}
 		if rowIter&4095 == 0 {
 			if err := ctx.Err(); err != nil {
+				l.syncRawLens(&lens)
 				return err
 			}
 		}
@@ -1712,7 +2126,12 @@ func (l *radixCensusL2Scratch) scatterChunkInt64Pair(
 			wi += 4
 			key := hdr & radixHashPayloadMask
 			sb := (key >> radixCensusL2SubShift) & subMask
-			if err := l.appendRaw(sb, key, mem); err != nil {
+			n := lens[sb]
+			if n < caps[sb] {
+				*(*uint64)(unsafe.Add(ptrs[sb], uintptr(n)*8)) = key
+				lens[sb] = n + 1
+			} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+				l.syncRawLens(&lens)
 				return err
 			}
 			continue
@@ -1732,15 +2151,22 @@ func (l *radixCensusL2Scratch) scatterChunkInt64Pair(
 		key := hdr & keyMaskBits
 		sb := (key >> radixCensusL2SubShift) & subMask
 		if rowCnt == 1 {
-			if err := l.appendRaw(sb, key, mem); err != nil {
+			n := lens[sb]
+			if n < caps[sb] {
+				*(*uint64)(unsafe.Add(ptrs[sb], uintptr(n)*8)) = key
+				lens[sb] = n + 1
+			} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+				l.syncRawLens(&lens)
 				return err
 			}
 		} else {
 			if err := l.appendPre(sb, key, uint64(rowCnt), mem); err != nil {
+				l.syncRawLens(&lens)
 				return err
 			}
 		}
 	}
+	l.syncRawLens(&lens)
 	return nil
 }
 
@@ -1758,15 +2184,126 @@ func (l *radixCensusL2Scratch) scatterChunkI64I64Str(
 	n := len(chunk)
 	chunkBase := unsafe.Pointer(unsafe.SliceData(chunk))
 	rowIter := 0
-	subMask := uint64(l.subK - 1)
+	subK := l.subK
+	subMask := uint64(subK - 1)
+	var ptrs [radixCensusL2MaxSubK]unsafe.Pointer
+	var lens [radixCensusL2MaxSubK]int
+	var caps [radixCensusL2MaxSubK]int
+	for i := 0; i < subK; i++ {
+		s := l.rawSubs[i]
+		ptrs[i] = unsafe.Pointer(unsafe.SliceData(s))
+		lens[i] = len(s)
+		caps[i] = cap(s)
+	}
+
 	const keyMaskBits uint64 = 0x07FFFFFFFFFFFFFF
 	dictBit := uint64(radixDictRefFlag) << 56
 	preBit := uint64(preFlag) << 56
+	rawCheckMask := dictBit | preBit
 	for pos < n {
 		if allowDictRef && radixNativeLE {
+			// Fast 8-lane unrolled loop over contiguous 32B raw dictRef records (Q18!).
+			for pos+8*32 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						l.syncRawLens(&lens)
+						return err
+					}
+				}
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := *(*uint64)(base)
+				h1 := *(*uint64)(unsafe.Add(base, 32))
+				h2 := *(*uint64)(unsafe.Add(base, 64))
+				h3 := *(*uint64)(unsafe.Add(base, 96))
+				h4 := *(*uint64)(unsafe.Add(base, 128))
+				h5 := *(*uint64)(unsafe.Add(base, 160))
+				h6 := *(*uint64)(unsafe.Add(base, 192))
+				h7 := *(*uint64)(unsafe.Add(base, 224))
+				if ((h0^dictBit)|(h1^dictBit)|(h2^dictBit)|(h3^dictBit)|(h4^dictBit)|(h5^dictBit)|(h6^dictBit)|(h7^dictBit))&rawCheckMask != 0 {
+					break
+				}
+				rowIter += 8
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
+				for k := 0; k < 8; k++ {
+					key := keys[k]
+					sb := (key >> radixCensusL2SubShift) & subMask
+					ln := lens[sb]
+					if ln < caps[sb] {
+						*(*uint64)(unsafe.Add(ptrs[sb], uintptr(ln)*8)) = key
+						lens[sb] = ln + 1
+					} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+						l.syncRawLens(&lens)
+						return err
+					}
+				}
+				pos += 8 * 32
+			}
+			// Fast 8-lane unrolled loop over contiguous 40B preAgg dictRef records (Q18!).
+			for preFlag != 0 && pos+8*40 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						l.syncRawLens(&lens)
+						return err
+					}
+				}
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := *(*uint64)(base)
+				h1 := *(*uint64)(unsafe.Add(base, 40))
+				h2 := *(*uint64)(unsafe.Add(base, 80))
+				h3 := *(*uint64)(unsafe.Add(base, 120))
+				h4 := *(*uint64)(unsafe.Add(base, 160))
+				h5 := *(*uint64)(unsafe.Add(base, 200))
+				h6 := *(*uint64)(unsafe.Add(base, 240))
+				h7 := *(*uint64)(unsafe.Add(base, 280))
+				if (h0&h1&h2&h3&h4&h5&h6&h7)&rawCheckMask != rawCheckMask {
+					break
+				}
+				cnts := [8]int64{
+					*(*int64)(unsafe.Add(base, 24)),
+					*(*int64)(unsafe.Add(base, 64)),
+					*(*int64)(unsafe.Add(base, 104)),
+					*(*int64)(unsafe.Add(base, 144)),
+					*(*int64)(unsafe.Add(base, 184)),
+					*(*int64)(unsafe.Add(base, 224)),
+					*(*int64)(unsafe.Add(base, 264)),
+					*(*int64)(unsafe.Add(base, 304)),
+				}
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
+				rowIter += 8
+				for k := 0; k < 8; k++ {
+					rc := cnts[k]
+					if rc <= 0 {
+						continue
+					}
+					key := keys[k]
+					sb := (key >> radixCensusL2SubShift) & subMask
+					if rc == 1 {
+						ln := lens[sb]
+						if ln < caps[sb] {
+							*(*uint64)(unsafe.Add(ptrs[sb], uintptr(ln)*8)) = key
+							lens[sb] = ln + 1
+						} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+							l.syncRawLens(&lens)
+							return err
+						}
+					} else if err := l.appendPre(sb, key, uint64(rc), mem); err != nil {
+						l.syncRawLens(&lens)
+						return err
+					}
+				}
+				pos += 8 * 40
+			}
+			// Fast mixed 32B raw / 40B preAgg dictRef loop using stack cursors.
 			for pos+40 <= n {
 				if rowIter&4095 == 0 {
 					if err := ctx.Err(); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				}
@@ -1785,22 +2322,27 @@ func (l *radixCensusL2Scratch) scatterChunkI64I64Str(
 						continue
 					}
 					if rc == 1 {
-						s := l.rawSubs[sb]
-						if len(s) < cap(s) {
-							l.rawSubs[sb] = append(s, key)
-						} else if err := l.appendRaw(sb, key, mem); err != nil {
+						ln := lens[sb]
+						if ln < caps[sb] {
+							*(*uint64)(unsafe.Add(ptrs[sb], uintptr(ln)*8)) = key
+							lens[sb] = ln + 1
+						} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+							l.syncRawLens(&lens)
 							return err
 						}
 					} else if err := l.appendPre(sb, key, uint64(rc), mem); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				} else {
 					pos += 32
 					rowIter++
-					s := l.rawSubs[sb]
-					if len(s) < cap(s) {
-						l.rawSubs[sb] = append(s, key)
-					} else if err := l.appendRaw(sb, key, mem); err != nil {
+					ln := lens[sb]
+					if ln < caps[sb] {
+						*(*uint64)(unsafe.Add(ptrs[sb], uintptr(ln)*8)) = key
+						lens[sb] = ln + 1
+					} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				}
@@ -1811,6 +2353,7 @@ func (l *radixCensusL2Scratch) scatterChunkI64I64Str(
 		}
 		if rowIter&4095 == 0 {
 			if err := ctx.Err(); err != nil {
+				l.syncRawLens(&lens)
 				return err
 			}
 		}
@@ -1848,13 +2391,20 @@ func (l *radixCensusL2Scratch) scatterChunkI64I64Str(
 		key := hdr & keyMaskBits
 		sb := (key >> radixCensusL2SubShift) & subMask
 		if rowCnt == 1 {
-			if err := l.appendRaw(sb, key, mem); err != nil {
+			ln := lens[sb]
+			if ln < caps[sb] {
+				*(*uint64)(unsafe.Add(ptrs[sb], uintptr(ln)*8)) = key
+				lens[sb] = ln + 1
+			} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+				l.syncRawLens(&lens)
 				return err
 			}
 		} else if err := l.appendPre(sb, key, uint64(rowCnt), mem); err != nil {
+			l.syncRawLens(&lens)
 			return err
 		}
 	}
+	l.syncRawLens(&lens)
 	return nil
 }
 
@@ -1872,15 +2422,67 @@ func (l *radixCensusL2Scratch) scatterChunkI64Str(
 	n := len(chunk)
 	chunkBase := unsafe.Pointer(unsafe.SliceData(chunk))
 	rowIter := 0
-	subMask := uint64(l.subK - 1)
+	subK := l.subK
+	subMask := uint64(subK - 1)
+	var ptrs [radixCensusL2MaxSubK]unsafe.Pointer
+	var lens [radixCensusL2MaxSubK]int
+	var caps [radixCensusL2MaxSubK]int
+	for i := 0; i < subK; i++ {
+		s := l.rawSubs[i]
+		ptrs[i] = unsafe.Pointer(unsafe.SliceData(s))
+		lens[i] = len(s)
+		caps[i] = cap(s)
+	}
+
 	const keyMaskBits uint64 = 0x03FFFFFFFFFFFFFF
 	dictBit := uint64(radixDictRefFlag) << 56
 	preBit := uint64(preFlag) << 56
+	rawCheckMask := dictBit | preBit
 	for pos < n {
 		if allowDictRef && radixNativeLE {
+			// Fast 8-lane unrolled loop over contiguous 24B raw dictRef records.
+			for pos+8*24 <= n {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						l.syncRawLens(&lens)
+						return err
+					}
+				}
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := *(*uint64)(base)
+				h1 := *(*uint64)(unsafe.Add(base, 24))
+				h2 := *(*uint64)(unsafe.Add(base, 48))
+				h3 := *(*uint64)(unsafe.Add(base, 72))
+				h4 := *(*uint64)(unsafe.Add(base, 96))
+				h5 := *(*uint64)(unsafe.Add(base, 120))
+				h6 := *(*uint64)(unsafe.Add(base, 144))
+				h7 := *(*uint64)(unsafe.Add(base, 168))
+				if ((h0^dictBit)|(h1^dictBit)|(h2^dictBit)|(h3^dictBit)|(h4^dictBit)|(h5^dictBit)|(h6^dictBit)|(h7^dictBit))&rawCheckMask != 0 {
+					break
+				}
+				rowIter += 8
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
+				for k := 0; k < 8; k++ {
+					key := keys[k]
+					sb := (key >> radixCensusL2SubShift) & subMask
+					ln := lens[sb]
+					if ln < caps[sb] {
+						*(*uint64)(unsafe.Add(ptrs[sb], uintptr(ln)*8)) = key
+						lens[sb] = ln + 1
+					} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+						l.syncRawLens(&lens)
+						return err
+					}
+				}
+				pos += 8 * 24
+			}
 			for pos+32 <= n {
 				if rowIter&4095 == 0 {
 					if err := ctx.Err(); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				}
@@ -1899,22 +2501,27 @@ func (l *radixCensusL2Scratch) scatterChunkI64Str(
 						continue
 					}
 					if rc == 1 {
-						s := l.rawSubs[sb]
-						if len(s) < cap(s) {
-							l.rawSubs[sb] = append(s, key)
-						} else if err := l.appendRaw(sb, key, mem); err != nil {
+						ln := lens[sb]
+						if ln < caps[sb] {
+							*(*uint64)(unsafe.Add(ptrs[sb], uintptr(ln)*8)) = key
+							lens[sb] = ln + 1
+						} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+							l.syncRawLens(&lens)
 							return err
 						}
 					} else if err := l.appendPre(sb, key, uint64(rc), mem); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				} else {
 					pos += 24
 					rowIter++
-					s := l.rawSubs[sb]
-					if len(s) < cap(s) {
-						l.rawSubs[sb] = append(s, key)
-					} else if err := l.appendRaw(sb, key, mem); err != nil {
+					ln := lens[sb]
+					if ln < caps[sb] {
+						*(*uint64)(unsafe.Add(ptrs[sb], uintptr(ln)*8)) = key
+						lens[sb] = ln + 1
+					} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+						l.syncRawLens(&lens)
 						return err
 					}
 				}
@@ -1925,6 +2532,7 @@ func (l *radixCensusL2Scratch) scatterChunkI64Str(
 		}
 		if rowIter&4095 == 0 {
 			if err := ctx.Err(); err != nil {
+				l.syncRawLens(&lens)
 				return err
 			}
 		}
@@ -1962,13 +2570,20 @@ func (l *radixCensusL2Scratch) scatterChunkI64Str(
 		key := hdr & keyMaskBits
 		sb := (key >> radixCensusL2SubShift) & subMask
 		if rowCnt == 1 {
-			if err := l.appendRaw(sb, key, mem); err != nil {
+			ln := lens[sb]
+			if ln < caps[sb] {
+				*(*uint64)(unsafe.Add(ptrs[sb], uintptr(ln)*8)) = key
+				lens[sb] = ln + 1
+			} else if err := l.growRawCursor(sb, key, &ptrs, &lens, &caps, mem); err != nil {
+				l.syncRawLens(&lens)
 				return err
 			}
 		} else if err := l.appendPre(sb, key, uint64(rowCnt), mem); err != nil {
+			l.syncRawLens(&lens)
 			return err
 		}
 	}
+	l.syncRawLens(&lens)
 	return nil
 }
 
@@ -3970,12 +4585,16 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			defer wg.Done()
 			var chunkScratch radixCensusChunkScratch
 			var tbl *radixPartCensusTable
+			var subTbl *radixCensusL2SubTable
 			var l2 *radixCensusL2Scratch
 			defer func() {
 				if l2 != nil {
 					releaseRadixCensusL2Scratch(l2, mem)
 				}
 				chunkScratch.release(mem)
+				if subTbl != nil {
+					releaseRadixCensusL2SubTable(subTbl)
+				}
 				if tbl != nil {
 					releaseRadixPartCensusTable(tbl)
 				}
@@ -4000,6 +4619,9 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 					var tblReserved int64
 					if tbl != nil {
 						tblReserved = tbl.reserved
+					}
+					if subTbl != nil {
+						tblReserved += subTbl.reserved
 					}
 					var l2Reserved int64
 					if l2 != nil {
@@ -4083,6 +4705,12 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 					var nextU uint64
 					var distinct int64
 					overflowed := false
+					// Release any monolithic 64-bit table reservation before using
+					// the compact L2 SoA sub-table so reservations never stack.
+					if tbl != nil && tbl.reserved > 0 {
+						releaseRadixPartCensusTable(tbl)
+						tbl = nil
+					}
 					for sb := 0; sb < subK; sb++ {
 						raw := l2.rawSubs[sb]
 						pre := l2.preSubs[sb]
@@ -4103,9 +4731,9 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 						if sb == 0 && maxSubRows > est {
 							est = maxSubRows
 						}
-						if tbl == nil {
+						if subTbl == nil {
 							var ok bool
-							tbl, ok = acquireRadixPartCensusTableWithMem(est, subBudget, mem)
+							subTbl, ok = acquireRadixCensusL2SubTableWithMem(est, subBudget, mem)
 							if !ok {
 								if tempTopBytes > 0 {
 									mem.release(tempTopBytes)
@@ -4113,18 +4741,61 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 								triggerMemFallback()
 								return
 							}
-						} else if !tbl.reset(est, subBudget) {
+						} else if !subTbl.reset(est, subBudget) {
 							if tempTopBytes > 0 {
 								mem.release(tempTopBytes)
 							}
 							triggerMemFallback()
 							return
 						}
-						if tbl.overflow {
+						if subTbl.overflow {
 							overflowed = true
 							break
 						}
-						cErr := tbl.consumeL2SubBucket(raw, pre, subBudget)
+						cErr := subTbl.consumeL2SubBucket(raw, pre, subBudget)
+						if errors.Is(cErr, errCensusWide64) {
+							// Seamless fallback to 64-bit census table when a count >= MaxUint32-1.
+							releaseRadixCensusL2SubTable(subTbl)
+							subTbl = nil
+							if tbl == nil {
+								var ok bool
+								tbl, ok = acquireRadixPartCensusTableWithMem(est, subBudget, mem)
+								if !ok {
+									if tempTopBytes > 0 {
+										mem.release(tempTopBytes)
+									}
+									triggerMemFallback()
+									return
+								}
+							} else if !tbl.reset(est, subBudget) {
+								if tempTopBytes > 0 {
+									mem.release(tempTopBytes)
+								}
+								triggerMemFallback()
+								return
+							}
+							if tbl.overflow {
+								overflowed = true
+								break
+							}
+							cErr64 := tbl.consumeL2SubBucket(raw, pre, subBudget)
+							if errors.Is(cErr64, errCensusMemExceeded) {
+								if tempTopBytes > 0 {
+									mem.release(tempTopBytes)
+								}
+								triggerMemFallback()
+								return
+							}
+							if errors.Is(cErr64, errCensusOverflow) || tbl.overflow {
+								overflowed = true
+								break
+							}
+							distinct += int64(tbl.count)
+							tbl.mergeTopKInto(keep, &top, &nextU)
+							releaseRadixPartCensusTable(tbl)
+							tbl = nil
+							continue
+						}
 						if errors.Is(cErr, errCensusMemExceeded) {
 							if tempTopBytes > 0 {
 								mem.release(tempTopBytes)
@@ -4132,12 +4803,12 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 							triggerMemFallback()
 							return
 						}
-						if errors.Is(cErr, errCensusOverflow) || tbl.overflow {
+						if errors.Is(cErr, errCensusOverflow) || subTbl.overflow {
 							overflowed = true
 							break
 						}
-						distinct += int64(tbl.count)
-						tbl.mergeTopKInto(keep, &top, &nextU)
+						distinct += int64(subTbl.count)
+						subTbl.mergeTopKInto(keep, &top, &nextU)
 					}
 					if overflowed {
 						if tempTopBytes > 0 {
@@ -4186,6 +4857,10 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				}
 				if l2 != nil && l2.reserved > 0 {
 					l2.release(mem)
+				}
+				if subTbl != nil && subTbl.reserved > 0 {
+					releaseRadixCensusL2SubTable(subTbl)
+					subTbl = nil
 				}
 
 				if tbl == nil {
@@ -4881,7 +5556,27 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 							bandUpper := wp.maxUpper
 							bandOvf := wp.overflow
 							maxWave := max(p2Workers, 16)
+							var singleOrderSlotsNeeded int64
+							if singleOrderBy && !bandOvf {
+								aboveBand := 0
+								for hi := range collector.topKHeap {
+									if len(collector.topKHeap[hi].orderKeys) > 0 && collector.topKHeap[hi].orderKeys[0].I64 > bandUpper {
+										aboveBand++
+									}
+								}
+								need := keep - aboveBand
+								if need < 1 {
+									need = 1
+								}
+								singleOrderSlotsNeeded = int64(need)
+								if fullHeap && bandUpper == exactMin {
+									if capW := max(need, 4); capW < maxWave {
+										maxWave = capW
+									}
+								}
+							}
 							added := 0
+							var cumBandDistinct int64
 							for wi < nw && added < maxWave {
 								cur := wave[wi]
 								if cur.overflow != bandOvf || cur.maxUpper != bandUpper {
@@ -4896,6 +5591,18 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 								waveMask[p>>6] |= 1 << uint(p&63)
 								added++
 								wi++
+								// In a bandUpper==1 tier, every group has exact COUNT(*)=1
+								// (zero hash collisions possible). For single ORDER BY
+								// COUNT(*) DESC, ties break by ascending partIdx, so the
+								// earliest prefix whose cumulative distinct >= slotsNeeded
+								// is guaranteed to fill all remaining Top-K slots and
+								// prune every subsequent bandUpper==1 partition.
+								if singleOrderBy && !bandOvf && bandUpper == 1 {
+									cumBandDistinct += cur.distinct
+									if cumBandDistinct >= singleOrderSlotsNeeded {
+										break
+									}
+								}
 							}
 							if added == 0 {
 								continue
@@ -5157,6 +5864,47 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			// pool so L2/recursive layout and (partSeq, entryIdx) tie ordering
 			// match the census-disabled path exactly.
 			if serialSentinels == 0 {
+				// Restart from a clean collector state so L2/recursive layout
+				// and (partSeq, entryIdx) tie ordering match census-disabled
+				// execution exactly, while pruning partitions provably below
+				// the already-certified (finalExactMin, worstPartIdx) cutoff.
+				useSurviveStack := activeParts <= 1024
+				var surviveMask [16]uint64
+				var surviveFlags []bool
+				if !useSurviveStack {
+					surviveFlags = make([]bool, activeParts)
+				}
+				var prunedDistinct int64
+				var cumCount1Distinct int64
+				for p := 0; p < activeParts; p++ {
+					if store.PartitionRowCount(p) == 0 {
+						continue
+					}
+					o := outs[p]
+					isOvf := len(o.cands) == 1 && o.cands[0].isSentinel
+					mu := partMaxUpper(p)
+					if isOvf {
+						mu = math.MaxInt64
+					}
+					keepPart := !fullHeap || isOvf || mu > finalExactMin ||
+						(mu == finalExactMin && (!singleOrderBy || p <= worstPartIdx))
+					if keepPart && fullHeap && singleOrderBy && !isOvf && finalExactMin == 1 && mu == 1 {
+						if cumCount1Distinct >= int64(keep) {
+							keepPart = false
+						} else {
+							cumCount1Distinct += o.distinct
+						}
+					}
+					if keepPart {
+						if useSurviveStack {
+							surviveMask[p>>6] |= 1 << uint(p&63)
+						} else {
+							surviveFlags[p] = true
+						}
+					} else {
+						prunedDistinct += o.distinct
+					}
+				}
 				resetCollectorForCleanRestart()
 				verifyChunkScratch.release(mem)
 				if reusableTbl != nil {
@@ -5173,7 +5921,17 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				partMaxTiedCount = nil
 				sentineled = nil
 				mem.releaseAll()
-				return runParallelPartitions(nil)
+				if prunedDistinct > 0 {
+					collector.totalGroups.Store(prunedDistinct)
+				}
+				if useSurviveStack {
+					return runParallelPartitions(func(p int) bool {
+						return surviveMask[p>>6]&(1<<uint(p&63)) != 0
+					})
+				}
+				return runParallelPartitions(func(p int) bool {
+					return p >= 0 && p < len(surviveFlags) && surviveFlags[p]
+				})
 			}
 			if useStackMask {
 				stripTopKWhere(func(pIdx int) bool {

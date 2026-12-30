@@ -486,6 +486,10 @@ func textSearchExplainScoreTerm(term string, posting textV2SearchPostingValue, c
 		normalizedTF := float64(fieldTF) / (1 - textSearchBM25B + textSearchBM25B*(float64(norm.FieldLengths[fieldIdx])/avgLength))
 		weightedTF := ctx.fieldWeights[fieldIdx] * normalizedTF
 		component.CombinedTF += weightedTF
+		outWeighted := weightedTF
+		if math.IsInf(outWeighted, 1) {
+			outWeighted = math.MaxFloat64
+		}
 		component.Fields = append(component.Fields, TextSearchExplainScoreField{
 			Field:         field,
 			Weight:        ctx.fieldWeights[fieldIdx],
@@ -493,11 +497,14 @@ func textSearchExplainScoreTerm(term string, posting textV2SearchPostingValue, c
 			FieldLength:   norm.FieldLengths[fieldIdx],
 			AverageLength: avgLength,
 			NormalizedTF:  normalizedTF,
-			WeightedTF:    weightedTF,
+			WeightedTF:    outWeighted,
 		})
 	}
 	if component.CombinedTF > 0 {
-		component.Score = idf * ((component.CombinedTF * (textSearchBM25K1 + 1)) / (component.CombinedTF + textSearchBM25K1))
+		component.Score = textV2BM25FSaturate(idf, component.CombinedTF)
+		if math.IsInf(component.CombinedTF, 1) {
+			component.CombinedTF = math.MaxFloat64
+		}
 	}
 	return component, nil
 }

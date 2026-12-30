@@ -1285,8 +1285,9 @@ func encodeAutoBlockZSTDProbeWithDecision(dst, raw []byte, intent compresspolicy
 	defer putZstdEncoderForLevel(trialLevel, zstdEnc)
 
 	if len(raw) > autoCodecDensitySampleBytes {
-		sample := raw[:autoCodecDensitySampleBytes]
-		scratch := getAutoCodecScratch(autoCodecDensitySampleBytes)
+		sampleLen := autoCodecDensitySampleBytes
+		sample := raw[:sampleLen]
+		scratch := getAutoCodecScratch(sampleLen)
 		if stats != nil {
 			stats.zstdProbes++
 		}
@@ -1295,6 +1296,29 @@ func encodeAutoBlockZSTDProbeWithDecision(dst, raw []byte, intent compresspolicy
 		observeColumnarEncodeBounded(cal, compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: trialLevel}, int64(len(sample)), time.Since(zStart).Nanoseconds())
 		*scratch = probeOut
 		probeOK := autoCodecMeetsSavings(len(probeOut), len(sample), spec.MinSavingsRatio)
+		if !probeOK && class == compresspolicy.ColumnarBlockDictionary && len(raw) > minlz.MaxBlockSize {
+			// On >8 MiB dictionaries, a noisy leading 4 KiB prefix can mask a
+			// compressible remainder under Density too; probe bounded interior
+			// offsets before rejecting to raw.
+			maxOff := len(raw) - sampleLen
+			offsets := [3]int{maxOff / 4, maxOff / 2, (maxOff * 3) / 4}
+			prevOff := 0
+			for _, off := range offsets {
+				if off <= prevOff || off > maxOff {
+					continue
+				}
+				prevOff = off
+				if stats != nil {
+					stats.zstdProbes++
+				}
+				probeOut = zstdEnc.EncodeAll(raw[off:off+sampleLen], probeOut[:0])
+				*scratch = probeOut
+				if autoCodecMeetsSavings(len(probeOut), sampleLen, spec.MinSavingsRatio) {
+					probeOK = true
+					break
+				}
+			}
+		}
 		putAutoCodecScratch(scratch)
 		if !probeOK {
 			dec := autoCodecResultToDecision(intent, incompressibleObservedClass(dataClass), 2, CompressionNone, 0, "incompressible_probe")

@@ -357,7 +357,7 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 		}
 		// >8 MiB dictionary with an incompressible 4 KiB leading prefix and a
 		// compressible remainder must trigger the bounded multi-offset ZSTD
-		// probe and compress with ZSTD instead of falling back to raw.
+		// probe and compress with ZSTD under both Balanced and Density.
 		noisyPrefix := make([]byte, len(over8M))
 		rng := uint64(0x9e3779b97f4a7c15)
 		for i := 0; i < autoCodecDensitySampleBytes; i++ {
@@ -367,16 +367,18 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 			noisyPrefix[i] = byte(rng)
 		}
 		copy(noisyPrefix[autoCodecDensitySampleBytes:], over8M[autoCodecDensitySampleBytes:])
-		var npStats autoCodecEncodeStats
-		npCodec, npOut, npDec, npErr := encodeAutoBlockWithClassAndDecision(nil, noisyPrefix, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary, &npStats)
-		if npErr != nil {
-			t.Fatalf(">8MiB noisy-prefix dict encode: %v", npErr)
-		}
-		if npCodec != CompressionZSTD || npStats.zstdProbes < 1 || npStats.zstdTrials < 1 {
-			t.Fatalf(">8MiB noisy-prefix balanced dict expected ZSTD via multi-offset probe, got codec=%v dec=%+v stats=%+v", npCodec, npDec, npStats)
-		}
-		if got, decErr := DecodeAutoBlock(nil, npCodec, len(noisyPrefix), npOut, 0); decErr != nil || !bytes.Equal(got, noisyPrefix) {
-			t.Fatalf(">8MiB noisy-prefix dict decode failed: err=%v", decErr)
+		for _, prof := range []AutoCodecProfile{AutoCodecBalanced, AutoCodecDensity} {
+			var npStats autoCodecEncodeStats
+			npCodec, npOut, npDec, npErr := encodeAutoBlockWithClassAndDecision(nil, noisyPrefix, AutoCodecOptions{Profile: prof}, compresspolicy.ColumnarBlockDictionary, &npStats)
+			if npErr != nil {
+				t.Fatalf(">8MiB noisy-prefix dict encode (%v): %v", prof, npErr)
+			}
+			if npCodec != CompressionZSTD || npStats.zstdProbes < 2 || npStats.zstdTrials < 1 {
+				t.Fatalf(">8MiB noisy-prefix %v dict expected ZSTD via multi-offset probe, got codec=%v dec=%+v stats=%+v", prof, npCodec, npDec, npStats)
+			}
+			if got, decErr := DecodeAutoBlock(nil, npCodec, len(noisyPrefix), npOut, 0); decErr != nil || !bytes.Equal(got, noisyPrefix) {
+				t.Fatalf(">8MiB noisy-prefix %v dict decode failed: err=%v", prof, decErr)
+			}
 		}
 	}
 

@@ -2,6 +2,7 @@ package collections
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"testing"
 )
@@ -130,6 +131,21 @@ func TestTextIndexStorageStatsLowAllocParity(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("validateTextV2PositionValueMatchesPosting allocs=%v want 0", allocs)
+	}
+
+	// FieldIndex above MaxInt32 must fail closed without panicking on 32-bit targets.
+	badPos := textV2PositionValue{
+		FormatVersion: textV2FormatVersion,
+		Ordinal:       10,
+		Generation:    2,
+		Term:          "beta",
+		Fields:        []textV2PositionFieldValue{{FieldIndex: math.MaxUint32, Frequency: 1, Positions: []uint32{0}}},
+	}
+	if err := validateTextV2PositionValueForDefinition(badPos, def); err == nil {
+		t.Fatal("expected error for FieldIndex=MaxUint32")
+	}
+	if err := validateTextV2PositionValueMatchesPosting(badPos, def, posting); err == nil {
+		t.Fatal("expected error for FieldIndex=MaxUint32 in matches check")
 	}
 }
 

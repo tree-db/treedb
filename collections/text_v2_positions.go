@@ -759,7 +759,7 @@ func (v *textV2PositionValidation) encodeCompact(ordinal, generation uint64, pos
 			payload:    posting.fieldFrequency(0),
 		}, true
 	}
-	if len(v.fieldArena) > math.MaxUint32-posting.fieldCount-1 {
+	if uint64(len(v.fieldArena))+uint64(posting.fieldCount)+1 > uint64(math.MaxUint32) {
 		return textV2PositionPostingCompact{}, false
 	}
 	off := uint32(len(v.fieldArena))
@@ -877,28 +877,30 @@ func (v *textV2PositionValidation) add(term string, entry textV2PostingBlockEntr
 			return nil
 		}
 		// Hot sequential path: append directly to flat arena without allocating a per-term map.
-		if v.hasCurTerm && v.curTerm == term && entry.Ordinal <= math.MaxUint32 && entry.Generation <= math.MaxUint32 && len(v.flat) < math.MaxUint32 {
+		if v.hasCurTerm && v.curTerm == term && entry.Ordinal <= math.MaxUint32 && entry.Generation <= math.MaxUint32 {
 			if partition.flatCount == 0 {
-				prevOrd := partition.ordinal
-				prevGen := partition.entry.posting.generation
-				if entry.Ordinal > prevOrd || (entry.Ordinal == prevOrd && entry.Generation > prevGen) {
-					if c0, ok0 := v.encodeCompact(prevOrd, prevGen, partition.entry.posting); ok0 {
-						if partition.entry.duplicate {
-							c0.flags |= textV2PosFlagDuplicate
-						}
-						if c1, ok1 := v.encodeCompact(entry.Ordinal, entry.Generation, posting); ok1 {
-							start := uint32(len(v.flat))
-							v.flat = append(v.flat, c0, c1)
-							partition.flatStart = start
-							partition.flatCount = 2
-							partition.ordinal = 0
-							partition.entry = textV2PositionPostingValidationEntry{}
-							v.postings[term] = partition
-							return nil
+				if uint64(len(v.flat))+2 <= uint64(math.MaxUint32) {
+					prevOrd := partition.ordinal
+					prevGen := partition.entry.posting.generation
+					if entry.Ordinal > prevOrd || (entry.Ordinal == prevOrd && entry.Generation > prevGen) {
+						if c0, ok0 := v.encodeCompact(prevOrd, prevGen, partition.entry.posting); ok0 {
+							if partition.entry.duplicate {
+								c0.flags |= textV2PosFlagDuplicate
+							}
+							if c1, ok1 := v.encodeCompact(entry.Ordinal, entry.Generation, posting); ok1 {
+								start := uint32(len(v.flat))
+								v.flat = append(v.flat, c0, c1)
+								partition.flatStart = start
+								partition.flatCount = 2
+								partition.ordinal = 0
+								partition.entry = textV2PositionPostingValidationEntry{}
+								v.postings[term] = partition
+								return nil
+							}
 						}
 					}
 				}
-			} else {
+			} else if uint64(len(v.flat))+1 <= uint64(math.MaxUint32) {
 				tailIdx := int(partition.flatStart + partition.flatCount - 1)
 				tail := &v.flat[tailIdx]
 				ordU32 := uint32(entry.Ordinal)
@@ -1109,7 +1111,7 @@ func validateTextV2PositionValueForDefinition(value textV2PositionValue, def Tex
 		return errMalformedTextStorage("text-v2 position value has no fields")
 	}
 	for _, field := range value.Fields {
-		if int(field.FieldIndex) >= len(def.Fields) {
+		if uint64(field.FieldIndex) >= uint64(len(def.Fields)) {
 			return errMalformedTextStorage("text-v2 position field index %d outside field count %d", field.FieldIndex, len(def.Fields))
 		}
 		if uint32(len(field.Positions)) != field.Frequency {
@@ -1134,10 +1136,10 @@ func validateTextV2PositionValueMatchesPosting(value textV2PositionValue, def Te
 	if posting.fieldCount <= 512 {
 		var seenBits [8]uint64
 		for _, field := range value.Fields {
-			idx := int(field.FieldIndex)
-			if idx >= 512 {
+			if field.FieldIndex >= 512 {
 				goto mapFallback
 			}
+			idx := int(field.FieldIndex)
 			word := idx >> 6
 			mask := uint64(1) << (uint(idx) & 63)
 			if seenBits[word]&mask != 0 {

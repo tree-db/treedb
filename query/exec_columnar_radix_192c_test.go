@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
@@ -380,14 +382,14 @@ func TestRadix192c_ParallelFlushCancelAndErrorSafety(t *testing.T) {
 	const numParts = 64
 	const numWorkers = 16
 
-	t.Run("CancelDuringFlushAllFrom", func(t *testing.T) {
+	t.Run("CancelThroughProductionCoordinator", func(t *testing.T) {
 		store := newRadixSpillStore(numParts, 0, "")
 		defer store.Close()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		var wg sync.WaitGroup
+		wStates := make([]*radixPhase1Worker, numWorkers)
 		for wi := 0; wi < numWorkers; wi++ {
 			zc := acquireRadixPhase1ZeroCopyBufs(numParts)
 			ws := &radixPhase1Worker{
@@ -404,32 +406,35 @@ func TestRadix192c_ParallelFlushCancelAndErrorSafety(t *testing.T) {
 				ws.bufs[p] = ch
 				ws.counts[p] = 1
 			}
-			startPart := (wi * numParts) / numWorkers
-			wg.Add(1)
-			go func(w *radixPhase1Worker, sp int) {
-				defer wg.Done()
-				defer w.release()
-				err := w.flushAllFrom(ctx, store, sp)
-				if !errors.Is(err, context.Canceled) {
-					t.Errorf("expected context.Canceled, got %v", err)
-				}
-			}(ws, startPart)
+			wStates[wi] = ws
 		}
-		wg.Wait()
+		err := flushRadixPhase1Workers(ctx, wStates, store, 0, numParts)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from production flush coordinator, got %v", err)
+		}
+		for wi, ws := range wStates {
+			if ws != nil {
+				t.Fatalf("worker %d state was not released/cleared before coordinator returned", wi)
+			}
+		}
 	})
 
-	t.Run("ClosedStoreErrorPropagationAndCleanup", func(t *testing.T) {
-		store := newRadixSpillStore(numParts, 0, "")
-		store.Close()
+	t.Run("MidFlushSpillErrorPropagatesOriginalAndCleansSiblings", func(t *testing.T) {
+		// Create an open spill store whose spillDir points beneath a regular
+		// file so workers start flushing in parallel, then hit a deterministic
+		// spill-dir creation error mid-flush. Assert the production coordinator
+		// returns the original spill error (not context.Canceled) and stops and
+		// releases every sibling worker before returning.
+		blocker := filepath.Join(t.TempDir(), "not_a_dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write blocker: %v", err)
+		}
+		store := newRadixSpillStore(numParts, 256, filepath.Join(blocker, "spill"))
+		defer store.Close()
+		store.spillTrigger = 1
 
-		flushCtx, cancelFlush := context.WithCancel(context.Background())
-		defer cancelFlush()
-
-		var (
-			firstErr error
-			errOnce  sync.Once
-			wg       sync.WaitGroup
-		)
+		wStates := make([]*radixPhase1Worker, numWorkers)
+		workersCopy := make([]*radixPhase1Worker, numWorkers)
 		for wi := 0; wi < numWorkers; wi++ {
 			st := acquireRadixPhase1Staging(numParts, radixMinWorkerBufBytes)
 			ws := &radixPhase1Worker{
@@ -441,22 +446,56 @@ func TestRadix192c_ParallelFlushCancelAndErrorSafety(t *testing.T) {
 				ws.bufs[p] = append(ws.bufs[p], make([]byte, 24)...)
 				ws.counts[p] = 1
 			}
-			startPart := (wi * numParts) / numWorkers
-			wg.Add(1)
-			go func(w *radixPhase1Worker, sp int) {
-				defer wg.Done()
-				defer w.release()
-				if err := w.flushAllFrom(flushCtx, store, sp); err != nil {
-					errOnce.Do(func() {
-						firstErr = err
-						cancelFlush()
-					})
-				}
-			}(ws, startPart)
+			wStates[wi] = ws
+			workersCopy[wi] = ws
 		}
-		wg.Wait()
-		if firstErr == nil {
-			t.Fatalf("expected error from flushing into closed radixSpillStore")
+		err := flushRadixPhase1Workers(context.Background(), wStates, store, 0, numParts)
+		if err == nil {
+			t.Fatalf("expected spill error from production flush coordinator")
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Fatalf("expected original spill error, got context.Canceled: %v", err)
+		}
+		for wi := range wStates {
+			if wStates[wi] != nil {
+				t.Fatalf("worker %d slot not cleared before coordinator returned", wi)
+			}
+			if workersCopy[wi].staging != nil || workersCopy[wi].bufs != nil {
+				t.Fatalf("worker %d staging buffers not released before coordinator returned", wi)
+			}
+		}
+	})
+
+	t.Run("ReleaseL1StageScratchBeforeDrainAvoidsFalseSpill", func(t *testing.T) {
+		store := newRadixSpillStore(4, 16<<10, t.TempDir())
+		defer store.Close()
+		var extraMem atomic.Int64
+		store.phase1ExtraMem = &extraMem
+		store.phase1Cap = 16 << 10
+
+		ws := &radixPhase1Worker{
+			oversizeMem: &extraMem,
+			oversizeCap: 16 << 10,
+			phase1Store: store,
+		}
+		if !ws.tryReserveL1StageDelta(12<<10, store) {
+			t.Fatalf("reserve L1 stage scratch failed")
+		}
+		ws.l1StageMem = 12 << 10
+		if extraMem.Load() != 12<<10 {
+			t.Fatalf("extraMem=%d want %d", extraMem.Load(), 12<<10)
+		}
+		// Releasing idle L1 scatter scratch before draining returns the 12 KiB
+		// to the shared Phase-1 budget so a 4 KiB chunk stays resident in RAM.
+		ws.releaseL1StageScratch()
+		if extraMem.Load() != 0 || ws.l1StageMem != 0 {
+			t.Fatalf("releaseL1StageScratch did not release scratch: extraMem=%d l1StageMem=%d", extraMem.Load(), ws.l1StageMem)
+		}
+		if err := store.AppendChunk(0, make([]byte, 4096), 1); err != nil {
+			t.Fatalf("AppendChunk after releasing scratch: %v", err)
+		}
+		if store.spilledBytes.Load() != 0 {
+			t.Fatalf("expected 4KiB chunk to remain resident after releasing L1 scratch, spilledBytes=%d", store.spilledBytes.Load())
 		}
 	})
 }

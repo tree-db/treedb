@@ -20601,6 +20601,93 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	return rows, used, enough, err
 }
 
+// flushRadixPhase1Workers drains all initialized Phase-1 workers into store,
+// staggering starting partition across workers in parallel when >1 worker is
+// active, cancelling siblings on first error, and releasing every worker state
+// before returning.
+func flushRadixPhase1Workers(
+	ctx context.Context,
+	wStates []*radixPhase1Worker,
+	store *radixSpillStore,
+	scatterShift uint,
+	activeParts int,
+) error {
+	var activeBuf [phase1ScatterMaxWorkers]int
+	activeWorkers := activeBuf[:0]
+	for i, ws := range wStates {
+		if ws != nil {
+			activeWorkers = append(activeWorkers, i)
+		}
+	}
+	if len(activeWorkers) == 0 {
+		return nil
+	}
+	if len(activeWorkers) == 1 {
+		idx := activeWorkers[0]
+		ws := wStates[idx]
+		defer func() {
+			ws.release()
+			wStates[idx] = nil
+		}()
+		if ws.localPreAgg != nil && ws.localPreAgg.count > 0 {
+			if err := ws.flushLocalPreAggCrossPart(ctx, store, scatterShift); err != nil {
+				return err
+			}
+		}
+		return ws.flushAllFrom(ctx, store, 0)
+	}
+	flushCtx, cancelFlush := context.WithCancel(ctx)
+	var (
+		flushErr     error
+		flushErrOnce sync.Once
+		flushWG      sync.WaitGroup
+	)
+	setFlushErr := func(e error) {
+		if e != nil {
+			flushErrOnce.Do(func() {
+				flushErr = e
+				cancelFlush()
+			})
+		}
+	}
+	for k, idx := range activeWorkers {
+		startPart := 0
+		if activeParts > 0 {
+			startPart = (k * activeParts) / len(activeWorkers)
+		}
+		flushWG.Add(1)
+		go func(idx, startPart int) {
+			defer flushWG.Done()
+			ws := wStates[idx]
+			defer func() {
+				ws.release()
+				wStates[idx] = nil
+			}()
+			if err := flushCtx.Err(); err != nil {
+				setFlushErr(err)
+				return
+			}
+			if ws.localPreAgg != nil && ws.localPreAgg.count > 0 {
+				if err := ws.flushLocalPreAggCrossPart(flushCtx, store, scatterShift); err != nil {
+					setFlushErr(err)
+					return
+				}
+			}
+			if err := flushCtx.Err(); err != nil {
+				setFlushErr(err)
+				return
+			}
+			if err := ws.flushAllFrom(flushCtx, store, startPart); err != nil {
+				setFlushErr(err)
+				return
+			}
+		}(idx, startPart)
+	}
+	flushWG.Wait()
+	cancelFlush()
+	return flushErr
+}
+
 func radixPhase1NeedsScratch(plan *radixGroupByPlan, isSampled bool) bool {
 	if plan == nil {
 		return false
@@ -21490,6 +21577,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 	for _, ws := range wStates {
 		if ws != nil {
 			ws.partLUTs.release()
+			ws.releaseL1StageScratch()
 		}
 	}
 	if err != nil {
@@ -21507,79 +21595,8 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 	// Flush all remaining worker local pre-aggregators and staging buffers into
 	// partition store in parallel across active Phase-1 workers (staggered start
 	// partition per worker to avoid lockstep contention on partition mutexes).
-	var activeBuf [phase1ScatterMaxWorkers]int
-	activeWorkers := activeBuf[:0]
-	for i, ws := range wStates {
-		if ws != nil {
-			activeWorkers = append(activeWorkers, i)
-		}
-	}
-	if len(activeWorkers) == 1 {
-		idx := activeWorkers[0]
-		ws := wStates[idx]
-		if ws.localPreAgg != nil && ws.localPreAgg.count > 0 {
-			if err := ws.flushLocalPreAggCrossPart(ctx, store, scatterShift); err != nil {
-				return nil, true, false, err
-			}
-		}
-		if err := ws.flushAllFrom(ctx, store, 0); err != nil {
-			return nil, true, false, err
-		}
-		ws.release()
-		wStates[idx] = nil
-	} else if len(activeWorkers) > 1 {
-		flushCtx, cancelFlush := context.WithCancel(ctx)
-		var (
-			flushErr     error
-			flushErrOnce sync.Once
-			flushWG      sync.WaitGroup
-		)
-		setFlushErr := func(e error) {
-			if e != nil {
-				flushErrOnce.Do(func() {
-					flushErr = e
-					cancelFlush()
-				})
-			}
-		}
-		for k, idx := range activeWorkers {
-			startPart := 0
-			if activeParts > 0 {
-				startPart = (k * activeParts) / len(activeWorkers)
-			}
-			flushWG.Add(1)
-			go func(idx, startPart int) {
-				defer flushWG.Done()
-				ws := wStates[idx]
-				defer func() {
-					ws.release()
-					wStates[idx] = nil
-				}()
-				if err := flushCtx.Err(); err != nil {
-					setFlushErr(err)
-					return
-				}
-				if ws.localPreAgg != nil && ws.localPreAgg.count > 0 {
-					if err := ws.flushLocalPreAggCrossPart(flushCtx, store, scatterShift); err != nil {
-						setFlushErr(err)
-						return
-					}
-				}
-				if err := flushCtx.Err(); err != nil {
-					setFlushErr(err)
-					return
-				}
-				if err := ws.flushAllFrom(flushCtx, store, startPart); err != nil {
-					setFlushErr(err)
-					return
-				}
-			}(idx, startPart)
-		}
-		flushWG.Wait()
-		cancelFlush()
-		if flushErr != nil {
-			return nil, true, false, flushErr
-		}
+	if err := flushRadixPhase1Workers(ctx, wStates, store, scatterShift, activeParts); err != nil {
+		return nil, true, false, err
 	}
 	if err := store.SealForRead(); err != nil {
 		return nil, true, false, err

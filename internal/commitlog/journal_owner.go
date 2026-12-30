@@ -1914,6 +1914,215 @@ type CommandAppendOptions struct {
 	HasPayloadCRC bool
 }
 
+// CommandWaveItem describes one pre-validated, optionally pre-CRC'd V2 command
+// frame for CommandJournal.AppendCommandWaveV2.
+type CommandWaveItem struct {
+	Env                   CommandEnvelope
+	TrustedPayload        bool
+	TrustedNoExternalRIDs bool
+	PayloadCRC            uint32
+	HasPayloadCRC         bool
+}
+
+// CommandJournalWaveResult reports the contiguous LSN range and exact assigned
+// count produced by CommandJournal.AppendCommandWaveV2.
+type CommandJournalWaveResult struct {
+	FirstLSN           uint64
+	LastLSN            uint64
+	AssignedCount      int
+	FixedFlushDeferred bool
+}
+
+// AppendCommandWaveV2 validates all items strictly before reserving contiguous
+// LSNs [FirstLSN..LastLSN] under ONE j.mu acquisition, stamps frame headers in
+// scratch memory using precomputed payload CRCs, and emits stream segments via
+// vectored writev with zero payload memcpy (or fixed-WAL segments in one
+// contiguous w.fixed.pending growth when the wave fits inside the active
+// segment).
+//
+// Pre-LSN rejections and ErrCommandWaveFallback always return
+// AssignedCount == 0 with zero LSNs consumed and zero bytes written. Once LSN
+// assignment begins, any write/flush failure follows fail-stop truncation and
+// poisoning semantics and reports the exact AssignedCount.
+func (j *CommandJournal) AppendCommandWaveV2(
+	items []CommandWaveItem,
+	deferFixedFlush bool,
+	afterAppend func(firstLSN, lastLSN uint64, rotations []*CommandJournalStableRotation) error,
+) (CommandJournalWaveResult, error) {
+	if j == nil {
+		return CommandJournalWaveResult{}, errors.New("commitlog: command journal is closed")
+	}
+	if len(items) == 0 {
+		return CommandJournalWaveResult{}, nil
+	}
+	var stackPlans [32]commandFrameV2Encoding
+	var stackSizes [32]int64
+	var plans []commandFrameV2Encoding
+	var frameSizes []int64
+	if len(items) <= len(stackPlans) {
+		plans = stackPlans[:len(items)]
+		frameSizes = stackSizes[:len(items)]
+	} else {
+		plans = make([]commandFrameV2Encoding, len(items))
+		frameSizes = make([]int64, len(items))
+	}
+	var totalWaveBytes int64
+	allSmallPoint := true
+	for i := range items {
+		item := items[i]
+		if item.Env.LSN != 0 {
+			return CommandJournalWaveResult{}, errors.New("commitlog: command journal owns lsn assignment")
+		}
+		if item.Env.Version != 0 && item.Env.Version != CommandFrameVersionV2 {
+			return CommandJournalWaveResult{}, ErrCommandWaveFallback
+		}
+		if item.Env.Version == 0 && item.Env.DurabilityClass == 0 {
+			return CommandJournalWaveResult{}, ErrCommandWaveFallback
+		}
+		probe := item.Env
+		probe.LSN = 1
+		if probe.Kind == CommandKindRawKVBatch && probe.Payload == nil {
+			payload, err := EncodeRawKVBatchPayload(nil)
+			if err != nil {
+				return CommandJournalWaveResult{}, err
+			}
+			probe.Payload = payload
+		}
+		prepared, err := prepareCommandFrameV2EncodingWithTrustOptions(probe, item.TrustedPayload, item.TrustedNoExternalRIDs)
+		if err != nil {
+			return CommandJournalWaveResult{}, err
+		}
+		if prepared.externalRefsLen != 0 || prepared.preconditionsLen != 0 || prepared.assertionsLen != 0 {
+			return CommandJournalWaveResult{}, ErrCommandWaveFallback
+		}
+		if item.HasPayloadCRC {
+			prepared.payloadCRC = item.PayloadCRC
+			prepared.hasPayloadCRC = true
+		}
+		if int64(prepared.total) > int64(1<<63-1)-segmentHeaderSize {
+			return CommandJournalWaveResult{}, ErrRecordTooLarge
+		}
+		frameBytes := int64(segmentHeaderSize) + int64(prepared.total)
+		if totalWaveBytes > int64(1<<63-1)-frameBytes {
+			return CommandJournalWaveResult{}, ErrRecordTooLarge
+		}
+		if frameBytes >= fixedWALBulkStreamMinIncoming {
+			allSmallPoint = false
+		}
+		plans[i] = prepared
+		frameSizes[i] = frameBytes
+		totalWaveBytes += frameBytes
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.writer == nil || j.owner == nil {
+		return CommandJournalWaveResult{}, errors.New("commitlog: command journal is closed")
+	}
+	if durabilitycut.Enabled() {
+		return CommandJournalWaveResult{}, ErrCommandWaveFallback
+	}
+	if err := j.stableRotationFailStopErrorLocked(); err != nil {
+		return CommandJournalWaveResult{}, err
+	}
+	if err := j.writer.commandBufferError(); err != nil {
+		return CommandJournalWaveResult{}, err
+	}
+	if j.writer.cipher != nil {
+		return CommandJournalWaveResult{}, ErrCommandWaveFallback
+	}
+	for i := range plans {
+		if err := j.writer.commandFrameSizeError(plans[i].total); err != nil {
+			return CommandJournalWaveResult{}, err
+		}
+	}
+	activeBytes := j.writer.ActiveBytes()
+	if j.segmentTargetBytes > 0 && activeBytes > 0 && (activeBytes >= j.segmentTargetBytes || totalWaveBytes > j.segmentTargetBytes-activeBytes) {
+		return CommandJournalWaveResult{}, ErrCommandWaveFallback
+	}
+	if j.writer.fixed != nil {
+		if !j.writer.fixedFitsWave(frameSizes) {
+			return CommandJournalWaveResult{}, ErrCommandWaveFallback
+		}
+	} else if j.writer.containerSelection.bulkStream && j.writer.fixedBudget > 0 && FixedWALCreationSupported() {
+		if allSmallPoint && activeBytes > 0 && j.bulkStreamSmallPointStreak+len(plans) >= bulkStreamSmallPointReturnThreshold {
+			return CommandJournalWaveResult{}, ErrCommandWaveFallback
+		}
+	}
+
+	first, last, err := j.owner.reserveLSNRange(uint64(len(plans)))
+	if err != nil {
+		return CommandJournalWaveResult{}, err
+	}
+	for i := range plans {
+		plans[i].env.LSN = first + uint64(i)
+	}
+	if j.writer.fixed != nil {
+		err = j.writer.appendFixedCommandV2Wave(plans)
+	} else {
+		err = j.writer.appendStreamCommandV2Wave(plans)
+	}
+	if j.writer.commandBufRetain > 0 && cap(j.writer.scratch) > j.writer.commandBufRetain {
+		j.writer.scratch = make([]byte, 0, j.writer.commandBufRetain)
+	}
+	if err != nil {
+		err = j.writer.poisonCommandBuffer(err)
+		if j.sharedOwner {
+			_ = j.fileSync.recordFailure(err)
+		}
+		return CommandJournalWaveResult{
+			FirstLSN:      first,
+			LastLSN:       last,
+			AssignedCount: len(plans),
+		}, err
+	}
+	if j.writer.fixed == nil && j.writer.containerSelection.bulkStream && j.writer.fixedBudget > 0 && FixedWALCreationSupported() {
+		if allSmallPoint {
+			j.bulkStreamSmallPointStreak += len(plans)
+		} else {
+			j.bulkStreamSmallPointStreak = 0
+		}
+	}
+	for i := range plans {
+		j.activeSummary.recordLSN(first+uint64(i), plans[i].env.DurabilityClass == CommandDurabilityRelaxed)
+	}
+	if last > j.activeSegmentMaxLSN {
+		j.activeSegmentMaxLSN = last
+	}
+	j.cleanupEpoch++
+	j.syncAdvisoryActiveBytesLocked()
+
+	if afterAppend != nil {
+		if err := afterAppend(first, last, nil); err != nil {
+			return CommandJournalWaveResult{
+				FirstLSN:      first,
+				LastLSN:       last,
+				AssignedCount: len(plans),
+			}, err
+		}
+	}
+	fixedFlushDeferred := deferFixedFlush && j.writer.fixed != nil
+	if !fixedFlushDeferred && j.writer.fixed != nil {
+		if err := j.writer.flushFixed(); err != nil {
+			err = j.writer.poisonCommandBuffer(err)
+			if j.sharedOwner {
+				_ = j.fileSync.recordFailure(err)
+			}
+			return CommandJournalWaveResult{
+				FirstLSN:      first,
+				LastLSN:       last,
+				AssignedCount: len(plans),
+			}, err
+		}
+	}
+	return CommandJournalWaveResult{
+		FirstLSN:           first,
+		LastLSN:            last,
+		AssignedCount:      len(plans),
+		FixedFlushDeferred: fixedFlushDeferred,
+	}, nil
+}
+
 // AppendCommand validates a complete command frame, assigns the next journal
 // LSN, and appends it through this lane's single writer while holding the
 // journal mutex. This intentionally optimizes for deterministic frame order and

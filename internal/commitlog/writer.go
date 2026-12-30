@@ -35,7 +35,15 @@ const (
 	pendingAppendBatchMaxPayload     = defaultBufferSize - segmentHeaderSize
 	fixedWALBufioSize                = 4096
 	initialStreamBufioSize           = 64 << 10
+	maxWritevIOVec                   = 1024
 )
+
+// ErrCommandWaveFallback is returned pre-LSN (AssignedCount == 0) when a
+// vectored multi-frame wave append cannot run on the fast path (for example:
+// encryption enabled, extension sections present, segment rotation boundary,
+// fixed-WAL capacity exceeded, or unsupported durability/pool mode) and the
+// caller should fall back transparently to sequential per-member appends.
+var ErrCommandWaveFallback = errors.New("commitlog: command wave append requires sequential fallback")
 
 var syncDirFn = syncDir
 
@@ -264,6 +272,7 @@ type Writer struct {
 	cipherPlainScratch     []byte
 	cipherOutScratch       []byte
 	syncFn                 func(*os.File) error
+	writevFn               func(*os.File, [][]byte) (writevStats, error)
 	journalFileSync        *journalFileSync
 	closeRotateFn          func(*os.File) error
 	fileSyncCalls          atomic.Uint64
@@ -651,8 +660,30 @@ func (w *Writer) writev(parts [][]byte) error {
 	}
 
 	start := time.Now()
-	stats, err := writevFull(w.f, parts)
-	w.observeWriteSyscalls(stats.syscalls, stats.bytes, time.Since(start), err)
+	var totalStats writevStats
+	var err error
+	remaining := parts
+	for len(remaining) > 0 {
+		chunk := remaining
+		if len(chunk) > maxWritevIOVec {
+			chunk = remaining[:maxWritevIOVec]
+		}
+		var stats writevStats
+		var werr error
+		if w.writevFn != nil {
+			stats, werr = w.writevFn(w.f, chunk)
+		} else {
+			stats, werr = writevFull(w.f, chunk)
+		}
+		totalStats.syscalls += stats.syscalls
+		totalStats.bytes += stats.bytes
+		if werr != nil {
+			err = werr
+			break
+		}
+		remaining = remaining[len(chunk):]
+	}
+	w.observeWriteSyscalls(totalStats.syscalls, totalStats.bytes, time.Since(start), err)
 	if err != nil {
 		return w.poisonCommandBuffer(err)
 	}
@@ -1791,6 +1822,67 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 		return w.poisonCommandBuffer(err)
 	}
 	w.size += int64(segmentHeaderSize + plan.total)
+	return nil
+}
+
+// appendStreamCommandV2Wave stamps m fixed headers in stack/scratch memory
+// using any precomputed payload CRCs and writes [hdr_0, payload_0, ...,
+// hdr_{m-1}, payload_{m-1}] directly via writev with zero payload memcpy.
+// Callers must guarantee w.cipher == nil, w.fixed == nil, and no plan carries
+// external refs, preconditions, or result assertions.
+func (w *Writer) appendStreamCommandV2Wave(plans []commandFrameV2Encoding) error {
+	if len(plans) == 0 {
+		return nil
+	}
+	if w.pendingBatchRecs != 0 {
+		if err := w.flushPendingBatch(); err != nil {
+			return err
+		}
+	}
+	if err := w.flushBufferedCommandFrames(); err != nil {
+		return err
+	}
+	if err := w.ensureStreamStoreIDHeader(); err != nil {
+		return err
+	}
+	if err := w.bw.Flush(); err != nil {
+		return err
+	}
+	const hdrBytes = segmentHeaderSize + commandFrameHeaderSize
+	var stackHdrs [32][hdrBytes]byte
+	var stackParts [64][]byte
+	var hdrs [][hdrBytes]byte
+	var parts [][]byte
+	if len(plans) <= len(stackHdrs) {
+		hdrs = stackHdrs[:len(plans)]
+		parts = stackParts[:2*len(plans)]
+	} else {
+		hdrs = make([][hdrBytes]byte, len(plans))
+		parts = make([][]byte, 2*len(plans))
+	}
+	var totalBytes int64
+	for i := range plans {
+		plan := &plans[i]
+		hdr := hdrs[i][:]
+		frameHeader := hdr[segmentHeaderSize:]
+		plan.encodeHeaderTo(frameHeader)
+		binary.LittleEndian.PutUint32(hdr[0:4], uint32(plan.total))
+		var sum uint32
+		if plan.hasPayloadCRC {
+			sum = crc32IEEECombine(crc.Checksum(frameHeader), plan.payloadCRC, len(plan.env.Payload))
+		} else {
+			sum = crc.ChecksumParts(frameHeader, plan.env.Payload)
+		}
+		binary.LittleEndian.PutUint32(hdr[4:8], sum)
+		parts[2*i] = hdr
+		parts[2*i+1] = plan.env.Payload
+		totalBytes += int64(segmentHeaderSize + plan.total)
+	}
+	if err := w.writev(parts); err != nil {
+		return w.poisonCommandBuffer(err)
+	}
+	w.cleanEmptySynced = false
+	w.size += totalBytes
 	return nil
 }
 

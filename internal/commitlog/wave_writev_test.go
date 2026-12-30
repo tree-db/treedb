@@ -1,0 +1,398 @@
+package commitlog
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"treedb.dev/internal/crypto"
+)
+
+func makeWaveTestPayload(t *testing.T, idx int, size int) []byte {
+	t.Helper()
+	val := bytes.Repeat([]byte{byte('a' + (idx % 26))}, size)
+	payload, err := EncodeRawKVSingleOperationPayload(RawKVOperation{
+		Op:    RawKVOpSet,
+		Key:   []byte{byte('k'), byte(idx >> 8), byte(idx)},
+		Value: val,
+	})
+	if err != nil {
+		t.Fatalf("encode payload %d: %v", idx, err)
+	}
+	return payload
+}
+
+func makeWaveTestItems(t *testing.T, count, valSize int, class CommandDurabilityClass) []CommandWaveItem {
+	t.Helper()
+	items := make([]CommandWaveItem, count)
+	for i := 0; i < count; i++ {
+		payload := makeWaveTestPayload(t, i, valSize)
+		items[i] = CommandWaveItem{
+			Env: CommandEnvelope{
+				Version:         CommandFrameVersionV2,
+				DurabilityClass: class,
+				Kind:            CommandKindRawKVBatch,
+				Scope:           CommandScopeRawKV,
+				PayloadFormat:   PayloadFormatRawKVBatchV1,
+				Payload:         payload,
+			},
+			TrustedPayload:        true,
+			TrustedNoExternalRIDs: true,
+			PayloadCRC:            ChecksumCommandPayload(payload),
+			HasPayloadCRC:         true,
+		}
+	}
+	return items
+}
+
+func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
+	t.Run("stream_m16_byte_identical_single_writev_zero_copy", func(t *testing.T) {
+		dirWave := t.TempDir()
+		dirSingle := t.TempDir()
+
+		jWave, err := OpenCommandJournal(dirWave, CommandJournalOptions{
+			PreferExt4Stream: true,
+		})
+		if err != nil {
+			t.Fatalf("open wave journal: %v", err)
+		}
+		defer func() { _ = jWave.Close() }()
+
+		jSingle, err := OpenCommandJournal(dirSingle, CommandJournalOptions{
+			PreferExt4Stream: true,
+		})
+		if err != nil {
+			t.Fatalf("open single journal: %v", err)
+		}
+		defer func() { _ = jSingle.Close() }()
+
+		if jWave.writer.fixed != nil {
+			t.Fatalf("expected stream writer when PreferExt4Stream=true")
+		}
+
+		const m = 16
+		items := makeWaveTestItems(t, m, 256, CommandDurabilityRelaxed)
+
+		var capturedCalls int
+		var capturedPartsLen int
+		var capturedPayloadPtrs []*byte
+		jWave.writer.writevFn = func(f *os.File, parts [][]byte) (writevStats, error) {
+			capturedCalls++
+			capturedPartsLen = len(parts)
+			capturedPayloadPtrs = make([]*byte, 0, m)
+			for i := 0; i < m; i++ {
+				if 2*i+1 < len(parts) && len(parts[2*i+1]) > 0 {
+					capturedPayloadPtrs = append(capturedPayloadPtrs, &parts[2*i+1][0])
+				}
+			}
+			return writevFull(f, parts)
+		}
+
+		var hookFirst, hookLast uint64
+		res, err := jWave.AppendCommandWaveV2(items, false, func(firstLSN, lastLSN uint64, rotations []*CommandJournalStableRotation) error {
+			hookFirst, hookLast = firstLSN, lastLSN
+			if len(rotations) != 0 {
+				t.Errorf("expected zero rotations, got %d", len(rotations))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("AppendCommandWaveV2: %v", err)
+		}
+		if res.AssignedCount != m || res.FirstLSN != 1 || res.LastLSN != m {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if hookFirst != 1 || hookLast != m {
+			t.Fatalf("unexpected afterAppend range [%d,%d]", hookFirst, hookLast)
+		}
+		if capturedCalls != 1 {
+			t.Fatalf("writev calls = %d, want 1", capturedCalls)
+		}
+		if capturedPartsLen != 2*m {
+			t.Fatalf("writev parts = %d, want %d", capturedPartsLen, 2*m)
+		}
+		for i := 0; i < m; i++ {
+			if capturedPayloadPtrs[i] != &items[i].Env.Payload[0] {
+				t.Fatalf("member %d payload was copied (ptr=%p want=%p)", i, capturedPayloadPtrs[i], &items[i].Env.Payload[0])
+			}
+		}
+
+		for i := 0; i < m; i++ {
+			if _, err := jSingle.AppendCommand(items[i].Env); err != nil {
+				t.Fatalf("single AppendCommand[%d]: %v", i, err)
+			}
+		}
+		if err := jSingle.Flush(); err != nil {
+			t.Fatalf("single Flush: %v", err)
+		}
+
+		waveBytes, err := os.ReadFile(jWave.Path())
+		if err != nil {
+			t.Fatalf("read wave segment: %v", err)
+		}
+		singleBytes, err := os.ReadFile(jSingle.Path())
+		if err != nil {
+			t.Fatalf("read single segment: %v", err)
+		}
+		if !bytes.Equal(waveBytes, singleBytes) {
+			t.Fatalf("wave segment bytes (%d) differ from sequential single appends (%d)", len(waveBytes), len(singleBytes))
+		}
+
+		waveFrames, err := ScanCommandFramesV2(jWave.Path(), Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2(wave): %v", err)
+		}
+		singleFrames, err := ScanCommandFramesV2(jSingle.Path(), Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2(single): %v", err)
+		}
+		if len(waveFrames) != m || len(singleFrames) != m {
+			t.Fatalf("frame count mismatch: wave=%d single=%d want=%d", len(waveFrames), len(singleFrames), m)
+		}
+		for i := 0; i < m; i++ {
+			if waveFrames[i].LSN != singleFrames[i].LSN || !bytes.Equal(waveFrames[i].Payload, singleFrames[i].Payload) {
+				t.Fatalf("frame %d mismatch", i)
+			}
+		}
+	})
+
+	t.Run("stream_iov_max_chunking", func(t *testing.T) {
+		dir := t.TempDir()
+		j, err := OpenCommandJournal(dir, CommandJournalOptions{
+			PreferExt4Stream: true,
+		})
+		if err != nil {
+			t.Fatalf("open journal: %v", err)
+		}
+		defer func() { _ = j.Close() }()
+
+		const m = 520 // 2*m = 1040 > IOV_MAX (1024) -> 2 writev calls
+		items := makeWaveTestItems(t, m, 32, CommandDurabilityRelaxed)
+		var calls int
+		j.writer.writevFn = func(f *os.File, parts [][]byte) (writevStats, error) {
+			calls++
+			if len(parts) > maxWritevIOVec {
+				t.Errorf("writev chunk len=%d exceeds IOV_MAX cap %d", len(parts), maxWritevIOVec)
+			}
+			return writevFull(f, parts)
+		}
+
+		res, err := j.AppendCommandWaveV2(items, false, nil)
+		if err != nil {
+			t.Fatalf("AppendCommandWaveV2(m=%d): %v", m, err)
+		}
+		if res.AssignedCount != m || res.FirstLSN != 1 || res.LastLSN != m {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if calls != 2 {
+			t.Fatalf("writev calls = %d, want 2", calls)
+		}
+
+		frames, err := ScanCommandFramesV2(j.Path(), Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2: %v", err)
+		}
+		if len(frames) != m {
+			t.Fatalf("scanned %d frames, want %d", len(frames), m)
+		}
+		for i := 0; i < m; i++ {
+			if frames[i].LSN != uint64(i+1) || !bytes.Equal(frames[i].Payload, items[i].Env.Payload) {
+				t.Fatalf("frame %d mismatch", i)
+			}
+		}
+	})
+
+	t.Run("stream_partial_writev_truncates_and_poisons", func(t *testing.T) {
+		dir := t.TempDir()
+		j, err := OpenCommandJournal(dir, CommandJournalOptions{
+			PreferExt4Stream: true,
+		})
+		if err != nil {
+			t.Fatalf("open journal: %v", err)
+		}
+		defer func() { _ = j.Close() }()
+
+		// Seed one good frame and flush it so pre-wave size is non-zero.
+		seedPayload := makeWaveTestPayload(t, 0, 128)
+		seedLSN, err := j.AppendCommand(CommandEnvelope{
+			Version:         CommandFrameVersionV2,
+			DurabilityClass: CommandDurabilityRelaxed,
+			Kind:            CommandKindRawKVBatch,
+			Scope:           CommandScopeRawKV,
+			PayloadFormat:   PayloadFormatRawKVBatchV1,
+			Payload:         seedPayload,
+		})
+		if err != nil || seedLSN != 1 {
+			t.Fatalf("seed AppendCommand: lsn=%d err=%v", seedLSN, err)
+		}
+		if err := j.Flush(); err != nil {
+			t.Fatalf("seed Flush: %v", err)
+		}
+		goodSize := j.writer.size
+
+		const m = 8
+		items := makeWaveTestItems(t, m, 256, CommandDurabilityRelaxed)
+		injectedErr := errors.New("injected mid-writev EIO")
+		j.writer.writevFn = func(f *os.File, parts [][]byte) (writevStats, error) {
+			// Write frame 0 completely plus half of frame 1 header, then fail.
+			partial := append([]byte(nil), parts[0]...)
+			partial = append(partial, parts[1]...)
+			partial = append(partial, parts[2][:len(parts[2])/2]...)
+			n, _ := f.Write(partial)
+			return writevStats{syscalls: 1, bytes: uint64(max(n, 0))}, injectedErr
+		}
+
+		res, err := j.AppendCommandWaveV2(items, false, nil)
+		if !errors.Is(err, injectedErr) {
+			t.Fatalf("err = %v, want %v", err, injectedErr)
+		}
+		if res.AssignedCount != m || res.FirstLSN != 2 || res.LastLSN != 1+m {
+			t.Fatalf("unexpected partial-write result: %+v", res)
+		}
+		if j.writer.commandErr == nil {
+			t.Fatalf("expected writer.commandErr to be poisoned")
+		}
+		info, statErr := os.Stat(j.Path())
+		if statErr != nil {
+			t.Fatalf("stat: %v", statErr)
+		}
+		if info.Size() != goodSize {
+			t.Fatalf("file size after partial writev = %d, want truncated to %d", info.Size(), goodSize)
+		}
+		// Subsequent append must fail closed.
+		if _, err := j.AppendCommand(items[0].Env); err == nil {
+			t.Fatalf("expected subsequent append to fail closed after poisoned writev")
+		}
+	})
+
+	t.Run("pre_lsn_validation_and_fallbacks", func(t *testing.T) {
+		dir := t.TempDir()
+		j, err := OpenCommandJournal(dir, CommandJournalOptions{
+			PreferExt4Stream:   true,
+			SegmentTargetBytes: 1024,
+		})
+		if err != nil {
+			t.Fatalf("open journal: %v", err)
+		}
+		defer func() { _ = j.Close() }()
+
+		// Invalid member k > 0 (pre-assigned LSN) must reject with AssignedCount == 0.
+		badItems := makeWaveTestItems(t, 4, 64, CommandDurabilityRelaxed)
+		badItems[2].Env.LSN = 99
+		res, err := j.AppendCommandWaveV2(badItems, false, nil)
+		if err == nil || res.AssignedCount != 0 {
+			t.Fatalf("expected pre-LSN reject: res=%+v err=%v", res, err)
+		}
+		if got := j.owner.nextLSNValue(false); got != 1 {
+			t.Fatalf("nextLSN = %d, want 1 (zero LSNs consumed)", got)
+		}
+
+		// Segment boundary crossing must return ErrCommandWaveFallback with AssignedCount == 0.
+		seed := makeWaveTestItems(t, 1, 512, CommandDurabilityRelaxed)
+		if _, err := j.AppendCommand(seed[0].Env); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		if err := j.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		bigWave := makeWaveTestItems(t, 4, 256, CommandDurabilityRelaxed)
+		res, err = j.AppendCommandWaveV2(bigWave, false, nil)
+		if !errors.Is(err, ErrCommandWaveFallback) || res.AssignedCount != 0 {
+			t.Fatalf("expected segment-boundary fallback: res=%+v err=%v", res, err)
+		}
+		if got := j.owner.nextLSNValue(false); got != 2 {
+			t.Fatalf("nextLSN = %d, want 2", got)
+		}
+
+		// Encryption-at-rest must return ErrCommandWaveFallback with AssignedCount == 0.
+		encDir := t.TempDir()
+		var key [32]byte
+		if _, err := rand.Read(key[:]); err != nil {
+			t.Fatalf("rand key: %v", err)
+		}
+		ring, err := crypto.NewSingleKeyRing(1, key[:])
+		if err != nil {
+			t.Fatalf("NewSingleKeyRing: %v", err)
+		}
+		cipher, err := crypto.NewFrameCipher(ring)
+		if err != nil {
+			t.Fatalf("NewFrameCipher: %v", err)
+		}
+		jEnc, err := OpenCommandJournal(encDir, CommandJournalOptions{
+			PreferExt4Stream: true,
+			Cipher:           cipher,
+		})
+		if err != nil {
+			t.Fatalf("open encrypted journal: %v", err)
+		}
+		defer func() { _ = jEnc.Close() }()
+		encItems := makeWaveTestItems(t, 4, 64, CommandDurabilityRelaxed)
+		res, err = jEnc.AppendCommandWaveV2(encItems, false, nil)
+		if !errors.Is(err, ErrCommandWaveFallback) || res.AssignedCount != 0 {
+			t.Fatalf("expected cipher fallback: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("fixed_wal_wave_round_trip_and_capacity_fallback", func(t *testing.T) {
+		if !FixedWALCreationSupported() {
+			t.Skip("fixed-container WAL unsupported on this platform")
+		}
+		dir := t.TempDir()
+		fixedPath := filepath.Join(dir, CommandSegmentName(0, 1))
+		// Pre-create fixed container directly so this test exercises fixed_wal on
+		// both Linux and APFS/Darwin test hosts when supported.
+		fw, err := NewFixedWriterWithCapacity(fixedPath, fixedWALDefaultCapacity)
+		if err != nil {
+			t.Fatalf("NewFixedWriterWithCapacity: %v", err)
+		}
+		if err := fw.Close(); err != nil {
+			t.Fatalf("close initial fixed writer: %v", err)
+		}
+		j, err := OpenCommandJournal(dir, CommandJournalOptions{})
+		if err != nil {
+			t.Fatalf("OpenCommandJournal: %v", err)
+		}
+		defer func() { _ = j.Close() }()
+		if j.writer.fixed == nil {
+			t.Fatalf("expected fixed writer on pre-created fixed container")
+		}
+
+		const m = 8
+		items := makeWaveTestItems(t, m, 256, CommandDurabilityRelaxed)
+		res, err := j.AppendCommandWaveV2(items, true, nil)
+		if err != nil {
+			t.Fatalf("AppendCommandWaveV2(fixed defer): %v", err)
+		}
+		if res.AssignedCount != m || res.FirstLSN != 1 || res.LastLSN != m || !res.FixedFlushDeferred {
+			t.Fatalf("unexpected fixed wave result: %+v", res)
+		}
+		if err := j.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		frames, err := ScanCommandFramesV2(j.Path(), Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2(fixed): %v", err)
+		}
+		if len(frames) != m {
+			t.Fatalf("scanned %d frames, want %d", len(frames), m)
+		}
+		for i := 0; i < m; i++ {
+			if frames[i].LSN != uint64(i+1) || !bytes.Equal(frames[i].Payload, items[i].Env.Payload) {
+				t.Fatalf("fixed frame %d mismatch", i)
+			}
+		}
+
+		// Oversized wave that cannot fit remaining fixed capacity must fall back pre-LSN.
+		huge := makeWaveTestItems(t, 2, fixedWALDefaultCapacity, CommandDurabilityRelaxed)
+		res, err = j.AppendCommandWaveV2(huge, true, nil)
+		if !errors.Is(err, ErrCommandWaveFallback) || res.AssignedCount != 0 {
+			t.Fatalf("expected fixed capacity fallback: res=%+v err=%v", res, err)
+		}
+		if got := j.owner.nextLSNValue(false); got != m+1 {
+			t.Fatalf("nextLSN = %d, want %d", got, m+1)
+		}
+	})
+}

@@ -27,10 +27,17 @@ type NativeCommandWALSpareCompletion interface {
 // NativeCommandWALWaveMember describes one wave member's CommandWAL append
 // callback and optional pre-reserved barrier spare ticket for
 // NativeCommandWALWaveCompletion.RegisterNativeCommandWALWave.
+//
+// Guard and Intent optionally enable the zero-copy vectored wave append path
+// when every member in a wave (len >= 2) shares the same non-nil Guard and
+// supplies an eligible non-nil Intent. Callers that leave Guard or Intent nil
+// transparently retain the sequential AppendFrame(false) path.
 type NativeCommandWALWaveMember struct {
 	Completion  NativeCommandWALCompletion
 	AppendFrame func(bool) (uint64, error)
 	Spare       rootpublication.AcceptedTicket
+	Guard       *CommandWALStagingGuardV1
+	Intent      *CommandWALIntent
 }
 
 // NativeCommandWALWaveCompletion is an optional extension implemented by the

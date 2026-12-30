@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"os"
@@ -19,8 +20,8 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/crc"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/remotecolumn"
-	"treedb.dev/internal/typedcolumn"
 )
 
 // ============================================================================
@@ -275,9 +276,10 @@ type columnPartLookaheadPrefetcher struct {
 
 	stage1Done     []atomic.Bool
 	stage2Done     []atomic.Bool
-	partAdvised    []atomic.Int64
-	partReleased   []atomic.Bool
-	inFlightBytes  atomic.Int64
+	budgetMu       sync.Mutex
+	partAdvised    []int64
+	partReleased   []bool
+	inFlightBytes  int64
 	stage1Frontier atomic.Int64
 	stage2Frontier atomic.Int64
 }
@@ -327,50 +329,89 @@ func newColumnPartLookaheadPrefetcher(
 		allowHeaderCache: allowHeaderCache,
 		stage1Done:       make([]atomic.Bool, len(uniqueRefs)),
 		stage2Done:       make([]atomic.Bool, len(uniqueRefs)),
-		partAdvised:      make([]atomic.Int64, len(uniqueRefs)),
-		partReleased:     make([]atomic.Bool, len(uniqueRefs)),
+		partAdvised:      make([]int64, len(uniqueRefs)),
+		partReleased:     make([]bool, len(uniqueRefs)),
 	}
+}
+
+func (p *columnPartLookaheadPrefetcher) isBudgetFull() bool {
+	p.budgetMu.Lock()
+	full := p.inFlightBytes >= p.budget.maxInFlightBytes
+	p.budgetMu.Unlock()
+	return full
+}
+
+func (p *columnPartLookaheadPrefetcher) isPartReleased(partSlot int) bool {
+	if p == nil || partSlot < 0 || partSlot >= len(p.partReleased) {
+		return true
+	}
+	p.budgetMu.Lock()
+	rel := p.partReleased[partSlot]
+	p.budgetMu.Unlock()
+	return rel
+}
+
+func (p *columnPartLookaheadPrefetcher) currentInFlightBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	p.budgetMu.Lock()
+	n := p.inFlightBytes
+	p.budgetMu.Unlock()
+	return n
 }
 
 func (p *columnPartLookaheadPrefetcher) reserveBytes(partSlot int, want int64) int64 {
-	if want <= 0 {
+	if p == nil || want <= 0 || partSlot < 0 || partSlot >= len(p.partReleased) {
 		return 0
 	}
-	for {
-		cur := p.inFlightBytes.Load()
-		rem := p.budget.maxInFlightBytes - cur
-		if rem <= 0 {
-			return 0
-		}
-		grant := want
-		if grant > rem {
-			grant = rem
-		}
-		if p.inFlightBytes.CompareAndSwap(cur, cur+grant) {
-			p.partAdvised[partSlot].Add(grant)
-			return grant
-		}
+	p.budgetMu.Lock()
+	defer p.budgetMu.Unlock()
+	if p.partReleased[partSlot] {
+		return 0
 	}
+	rem := p.budget.maxInFlightBytes - p.inFlightBytes
+	if rem <= 0 {
+		return 0
+	}
+	grant := want
+	if grant > rem {
+		grant = rem
+	}
+	p.inFlightBytes += grant
+	p.partAdvised[partSlot] += grant
+	return grant
 }
 
 func (p *columnPartLookaheadPrefetcher) unreserveUnused(partSlot int, unused int64) {
-	if unused <= 0 {
+	if p == nil || unused <= 0 || partSlot < 0 || partSlot >= len(p.partReleased) {
 		return
 	}
-	p.partAdvised[partSlot].Add(-unused)
-	p.inFlightBytes.Add(-unused)
+	p.budgetMu.Lock()
+	defer p.budgetMu.Unlock()
+	if p.partReleased[partSlot] {
+		return
+	}
+	if unused > p.partAdvised[partSlot] {
+		unused = p.partAdvised[partSlot]
+	}
+	p.partAdvised[partSlot] -= unused
+	p.inFlightBytes -= unused
 }
 
 func (p *columnPartLookaheadPrefetcher) releasePart(partSlot int) {
 	if p == nil || partSlot < 0 || partSlot >= len(p.partReleased) {
 		return
 	}
-	if !p.partReleased[partSlot].CompareAndSwap(false, true) {
-		return
+	p.budgetMu.Lock()
+	if !p.partReleased[partSlot] {
+		p.partReleased[partSlot] = true
+		if n := p.partAdvised[partSlot]; n > 0 {
+			p.partAdvised[partSlot] = 0
+			p.inFlightBytes -= n
+		}
 	}
-	if n := p.partAdvised[partSlot].Swap(0); n > 0 {
-		p.inFlightBytes.Add(-n)
-	}
+	p.budgetMu.Unlock()
 }
 
 func (p *columnPartLookaheadPrefetcher) onTaskDone(taskIdx int) {
@@ -393,7 +434,7 @@ func (p *columnPartLookaheadPrefetcher) seedInitial(rc *columnPhysicalAssetReadC
 		limit = len(p.partRefs)
 	}
 	for slot := 0; slot < limit; slot++ {
-		if p.inFlightBytes.Load() >= p.budget.maxInFlightBytes {
+		if p.isBudgetFull() {
 			break
 		}
 		p.advisePartStage1(slot, rc)
@@ -414,7 +455,7 @@ func (p *columnPartLookaheadPrefetcher) onTaskStart(taskIdx int, rc *columnPhysi
 		stage1Target = len(p.partRefs) - 1
 	}
 	for steps := 0; steps < 2; steps++ {
-		if p.inFlightBytes.Load() >= p.budget.maxInFlightBytes {
+		if p.isBudgetFull() {
 			break
 		}
 		slot, ok := p.claimFrontier(&p.stage1Frontier, curSlot+1, stage1Target)
@@ -427,7 +468,7 @@ func (p *columnPartLookaheadPrefetcher) onTaskStart(taskIdx int, rc *columnPhysi
 	// Stage 2: for a part whose Stage 1 metadata was already prefetched, parse
 	// its manifest header and advise coalesced projected column sections ahead
 	// of the worker that will soon process it.
-	if p.enableStage2 && p.inFlightBytes.Load() < p.budget.maxInFlightBytes {
+	if p.enableStage2 && !p.isBudgetFull() {
 		lead := p.budget.windowParts / 2
 		if lead < 1 {
 			lead = 1
@@ -461,8 +502,37 @@ func (p *columnPartLookaheadPrefetcher) claimFrontier(frontier *atomic.Int64, mi
 	}
 }
 
+// borrowSpeculativeMappedView borrows a short-lived mapped view using an
+// ephemeral read cache so speculative lookahead advice never pins segment
+// handles/mmap leases in the advising worker's demand-read cache for the rest
+// of the scan.
+func borrowSpeculativeMappedView(
+	templateRC *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+) (columnPhysicalAssetProjectedView, *columnPhysicalAssetReadCache, func(), bool) {
+	if templateRC == nil || templateRC.rootDir == "" || templateRC.namespace == "" {
+		return columnPhysicalAssetProjectedView{}, nil, nil, false
+	}
+	specRC, err := newColumnPhysicalAssetReadCacheWithIntegrity(templateRC.rootDir, templateRC.namespace, templateRC.readIntegrity)
+	if err != nil {
+		return columnPhysicalAssetProjectedView{}, nil, nil, false
+	}
+	specRC.returnViews = true
+	specRC.forceReadAtFallback = templateRC.forceReadAtFallback
+	specRC.mmapPool = templateRC.mmapPool
+	specRC.resourceManager = templateRC.resourceManager
+	specRC.resourceScope = templateRC.resourceScope
+	specRC.resourceReason = templateRC.resourceReason
+	pview, usedLazy, err := specRC.acquireProjectedMappedView(ref)
+	if err != nil || !usedLazy || pview.reader == nil || len(pview.reader.mmap) == 0 {
+		_ = specRC.close()
+		return columnPhysicalAssetProjectedView{}, nil, nil, false
+	}
+	return pview, &specRC, func() { _ = specRC.close() }, true
+}
+
 func (p *columnPartLookaheadPrefetcher) advisePartStage1(slot int, rc *columnPhysicalAssetReadCache) {
-	if slot < 0 || slot >= len(p.partRefs) || p.partReleased[slot].Load() {
+	if slot < 0 || slot >= len(p.partRefs) || p.isPartReleased(slot) {
 		return
 	}
 	if !p.stage1Done[slot].CompareAndSwap(false, true) {
@@ -472,14 +542,13 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage1(slot int, rc *columnPhy
 	if ref.Length <= 0 {
 		return
 	}
-	if verified, err := rc.isVerifiedOrSectionMetaVerifiedInPersistentPool(ref); err == nil && verified {
+	pview, specRC, releaseView, ok := borrowSpeculativeMappedView(rc, ref)
+	if !ok {
 		return
 	}
-	pview, usedLazy, err := rc.acquireProjectedMappedView(ref)
-	if err != nil || !usedLazy || pview.reader == nil || len(pview.reader.mmap) == 0 {
-		return
-	}
-	if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
+	defer releaseView()
+	if columnAssetVerifiedChecksumCacheContains(specRC.rootDir, ref, pview.fileIdentity) ||
+		columnAssetVerifiedSectionCacheContains(specRC.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
 		return
 	}
 
@@ -523,7 +592,7 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage1(slot int, rc *columnPhy
 }
 
 func (p *columnPartLookaheadPrefetcher) advisePartStage2(slot int, rc *columnPhysicalAssetReadCache) {
-	if slot < 0 || slot >= len(p.partRefs) || p.partReleased[slot].Load() {
+	if slot < 0 || slot >= len(p.partRefs) || p.isPartReleased(slot) {
 		return
 	}
 	if !p.stage1Done[slot].Load() {
@@ -536,77 +605,30 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2(slot int, rc *columnPhy
 	if ref.Length <= 0 {
 		return
 	}
-	pview, usedLazy, err := rc.acquireProjectedMappedView(ref)
-	if err != nil || !usedLazy || !pview.sectionScoped || pview.reader == nil || len(pview.reader.mmap) == 0 {
+	pview, specRC, releaseView, ok := borrowSpeculativeMappedView(rc, ref)
+	if !ok || !pview.sectionScoped {
+		if releaseView != nil {
+			releaseView()
+		}
 		return
 	}
-	if columnAssetVerifiedChecksumCacheContains(rc.rootDir, ref, pview.fileIdentity) {
+	defer releaseView()
+	if columnAssetVerifiedChecksumCacheContains(specRC.rootDir, ref, pview.fileIdentity) {
 		return
-	}
-
-	var (
-		img    typedcolumn.ColumnPartImage
-		hasImg bool
-	)
-	if p.allowHeaderCache && p.cleanRootDir != "" {
-		if hk, ok := columnPartHeaderCacheKeyForCleanRoot(p.cleanRootDir, ref); ok {
-			if snap, hit := globalColumnPartHeaderCache.get(hk); hit {
-				img = snap.imageHeader
-				img.Bytes = pview.raw
-				hasImg = true
-			}
-		}
-	}
-	if !hasImg {
-		parsed, parseErr := typedcolumn.ParseColumnPartImage(pview.raw)
-		if parseErr != nil {
-			// Best-effort advisory only; real worker will fail closed on corrupt header.
-			return
-		}
-		img = parsed
 	}
 
 	var rangesBuf [24]columnAssetByteRange
-	ranges := rangesBuf[:0]
-	addSec := func(sec typedcolumn.ColumnPartImageSection) {
-		if sec.Offset < 0 || sec.Length <= 0 || sec.Offset > len(pview.raw) || sec.Length > len(pview.raw)-sec.Offset {
-			return
-		}
-		ranges = append(ranges, columnAssetByteRange{
-			off:    ref.Offset + int64(sec.Offset),
-			length: int64(sec.Length),
-		})
-	}
-
-	// Include layout contract & descriptor if not already verified.
-	if !columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
-		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionLayoutContract); ok {
-			addSec(sec)
-		}
-		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDescriptor); ok {
-			addSec(sec)
-		}
-		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionColumnStats); ok {
-			addSec(sec)
-		}
-	}
-	if p.includeDict {
-		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries); ok && int64(sec.Length) <= p.budget.perPartCapBytes/2 {
-			addSec(sec)
-		}
-	}
-	for _, colName := range p.projectedCols {
-		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, colName); ok {
-			addSec(sec)
-			continue
-		}
-		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnOffsets, colName); ok {
-			addSec(sec)
-		}
-		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnValues, colName); ok {
-			addSec(sec)
-		}
-	}
+	ranges := collectColumnPartStage2PrefetchRanges(
+		specRC,
+		ref,
+		pview,
+		p.projectedCols,
+		p.includeDict,
+		p.budget.perPartCapBytes,
+		p.cleanRootDir,
+		p.allowHeaderCache,
+		rangesBuf[:0],
+	)
 	if len(ranges) == 0 {
 		return
 	}
@@ -655,6 +677,12 @@ const (
 	columnGenerationSummaryMaxRawBytes     = 32 << 20
 	columnGenerationSummaryMaxStoredBytes  = 16 << 20
 	columnGenerationSummaryCacheMaxEntries = 64
+
+	columnGenerationSummaryEncryptedHeaderLen = 5
+	columnGenerationSummaryEncryptedVersion   = byte(1)
+	// Hard upper bound on sidecar file bytes (header + max stored payload +
+	// optional AEAD envelope overhead) enforced BEFORE reading the file into RAM.
+	columnGenerationSummaryMaxFileBytes = int64(columnGenerationSummaryHeaderBytes + columnGenerationSummaryMaxStoredBytes + columnGenerationSummaryEncryptedHeaderLen + crypto.FrameOverhead)
 
 	colGenPartFlagHasIntStats      uint8 = 1 << 0
 	colGenPartFlagHasSortKeyBounds uint8 = 1 << 1
@@ -1344,6 +1372,53 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 type columnGenerationSummaryCacheKey struct {
 	cleanRootDir string
 	namespace    string
+	cipher       *crypto.FrameCipher
+}
+
+var columnGenerationSummaryEncryptedMagic = [4]byte{'T', 'C', 'G', 'E'}
+
+func hasColumnGenerationSummaryEncryptedMagic(raw []byte) bool {
+	return len(raw) >= columnGenerationSummaryEncryptedHeaderLen &&
+		raw[0] == columnGenerationSummaryEncryptedMagic[0] &&
+		raw[1] == columnGenerationSummaryEncryptedMagic[1] &&
+		raw[2] == columnGenerationSummaryEncryptedMagic[2] &&
+		raw[3] == columnGenerationSummaryEncryptedMagic[3] &&
+		raw[4] == columnGenerationSummaryEncryptedVersion
+}
+
+func columnGenerationSummaryAAD(namespace string) []byte {
+	aad := make([]byte, 5+len(namespace))
+	copy(aad[:5], "tcgs\x01")
+	copy(aad[5:], namespace)
+	return aad
+}
+
+func sealColumnGenerationSummary(fc *crypto.FrameCipher, namespace string, plain []byte) ([]byte, error) {
+	if fc == nil {
+		return plain, nil
+	}
+	aad := columnGenerationSummaryAAD(namespace)
+	dst := make([]byte, columnGenerationSummaryEncryptedHeaderLen, columnGenerationSummaryEncryptedHeaderLen+len(plain)+fc.Overhead())
+	copy(dst[:4], columnGenerationSummaryEncryptedMagic[:])
+	dst[4] = columnGenerationSummaryEncryptedVersion
+	return fc.SealFrame(dst, plain, aad)
+}
+
+func openColumnGenerationSummary(fc *crypto.FrameCipher, namespace string, raw []byte) ([]byte, bool, error) {
+	if !hasColumnGenerationSummaryEncryptedMagic(raw) {
+		return raw, false, nil
+	}
+	if fc == nil {
+		return nil, true, crypto.ErrMissingKeyRing
+	}
+	if len(raw) < columnGenerationSummaryEncryptedHeaderLen+crypto.FrameOverhead {
+		return nil, true, fmt.Errorf("collections: corrupt encrypted column generation summary: truncated len=%d", len(raw))
+	}
+	plain, err := fc.OpenFrame(nil, raw[columnGenerationSummaryEncryptedHeaderLen:], columnGenerationSummaryAAD(namespace))
+	if err != nil {
+		return nil, true, fmt.Errorf("collections: decrypt column generation summary: %w", err)
+	}
+	return plain, true, nil
 }
 
 type columnGenerationSummaryFileStamp struct {
@@ -1458,11 +1533,74 @@ func statColumnGenerationSummaryFile(path string) (columnGenerationSummaryFileSt
 	if info.IsDir() {
 		return columnGenerationSummaryFileStamp{}, false, fmt.Errorf("collections: corrupt column generation summary %q is a directory", path)
 	}
+	if info.Size() > columnGenerationSummaryMaxFileBytes {
+		return columnGenerationSummaryFileStamp{}, true, fmt.Errorf("collections: corrupt column generation summary %q: size=%d exceeds max %d", path, info.Size(), columnGenerationSummaryMaxFileBytes)
+	}
 	return columnGenerationSummaryFileStamp{
 		size:        info.Size(),
 		modTimeNano: info.ModTime().UnixNano(),
 		valid:       true,
 	}, true, nil
+}
+
+// readColumnGenerationSummaryFileBounded reads at most
+// columnGenerationSummaryMaxFileBytes+1 bytes so an oversized or growing
+// sidecar file fails closed without exhausting memory.
+func readColumnGenerationSummaryFileBounded(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("collections: corrupt column generation summary %q is a directory", path)
+	}
+	if info.Size() > columnGenerationSummaryMaxFileBytes {
+		return nil, fmt.Errorf("collections: corrupt column generation summary %q: size=%d exceeds max %d", path, info.Size(), columnGenerationSummaryMaxFileBytes)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, columnGenerationSummaryMaxFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > columnGenerationSummaryMaxFileBytes {
+		return nil, fmt.Errorf("collections: corrupt column generation summary %q: size exceeds max %d", path, columnGenerationSummaryMaxFileBytes)
+	}
+	return raw, nil
+}
+
+// columnGenerationViewHasRemoteSegment reports whether ANY distinct segment
+// referenced by refs is backed by a registered remote column reader.
+func columnGenerationViewHasRemoteSegment(ns columnAssetManagerNamespace, refs []columnManifestAssetRefForScan) bool {
+	if len(refs) == 0 {
+		return false
+	}
+	var seen map[uint32]struct{}
+	firstFileID := refs[0].Ref.FileID
+	for i := range refs {
+		fid := refs[i].Ref.FileID
+		if i > 0 {
+			if fid == firstFileID {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[uint32]struct{}, 8)
+				seen[firstFileID] = struct{}{}
+			}
+			if _, dup := seen[fid]; dup {
+				continue
+			}
+			seen[fid] = struct{}{}
+		}
+		segPath := filepath.Join(ns.SegmentDir, columnAssetSegmentFileName(fid))
+		if _, _, isRemote := remotecolumn.Lookup(segPath); isRemote {
+			return true
+		}
+	}
+	return false
 }
 
 func columnGenerationSummaryMatchesView(s *ColumnGenerationSummary, view columnPhysicalScanSnapshotView, expectedDigest uint64) bool {
@@ -1513,12 +1651,10 @@ func loadColumnGenerationSummaryForView(view columnPhysicalScanSnapshotView) (*C
 	if err != nil {
 		return nil, false, nil
 	}
-	// Never bypass remote column asset readers with local sidecars.
-	if len(view.TypedColumnPartRefs) > 0 {
-		segPath := filepath.Join(ns.SegmentDir, columnAssetSegmentFileName(view.TypedColumnPartRefs[0].Ref.FileID))
-		if _, _, isRemote := remotecolumn.Lookup(segPath); isRemote {
-			return nil, false, nil
-		}
+	// Never bypass remote column asset readers with local sidecars; check EVERY
+	// distinct segment referenced by the active generation.
+	if columnGenerationViewHasRemoteSegment(ns, view.TypedColumnPartRefs) {
+		return nil, false, nil
 	}
 
 	stamp, exists, err := statColumnGenerationSummaryFile(path)
@@ -1529,10 +1665,12 @@ func loadColumnGenerationSummaryForView(view columnPhysicalScanSnapshotView) (*C
 		return nil, false, nil
 	}
 
+	fc := columnAssetCipherForRoot(view.ColumnAssetRootDir)
 	expectedDigest := columnGenerationSummaryPartsDigest(view.TypedColumnPartRefs)
 	cacheKey := columnGenerationSummaryCacheKey{
 		cleanRootDir: filepath.Clean(view.ColumnAssetRootDir),
 		namespace:    view.AssetNamespace,
+		cipher:       fc,
 	}
 	if cached, cachedStamp, ok := globalColumnGenerationSummaryCache.get(cacheKey); ok && cachedStamp == stamp {
 		if columnGenerationSummaryMatchesView(cached, view, expectedDigest) {
@@ -1542,16 +1680,25 @@ func loadColumnGenerationSummaryForView(view columnPhysicalScanSnapshotView) (*C
 		return nil, false, nil
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, err := readColumnGenerationSummaryFileBounded(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("collections: read column generation summary %q: %w", path, err)
 	}
-	decoded, err := decodeColumnGenerationSummary(raw)
+	plain, wasEncrypted, err := openColumnGenerationSummary(fc, view.AssetNamespace, raw)
 	if err != nil {
 		return nil, false, err
+	}
+	decoded, err := decodeColumnGenerationSummary(plain)
+	if err != nil {
+		return nil, false, err
+	}
+	// Never trust or consume an unencrypted plaintext sidecar under an encrypted
+	// database root; fall back cleanly to encrypted .tca reads until refreshed.
+	if fc != nil && !wasEncrypted {
+		return nil, false, nil
 	}
 	globalColumnGenerationSummaryCache.put(cacheKey, stamp, decoded)
 	if !columnGenerationSummaryMatchesView(decoded, view, expectedDigest) {
@@ -1564,13 +1711,18 @@ func loadColumnGenerationSummaryForView(view columnPhysicalScanSnapshotView) (*C
 // Generation Summary Construction & Atomic Persistence
 // ============================================================================
 
-var columnGenerationSummaryTmpSeq atomic.Uint64
+var (
+	columnGenerationSummaryTmpSeq     atomic.Uint64
+	columnGenSummaryBeforePublishHook atomic.Pointer[func()]
+)
 
 // BuildColumnGenerationSummary builds and atomically persists the compact
 // generation-level zone & stats summary sidecar for the collection's current
 // insert-only typed column generation. Returns (true, nil) if a summary is now
 // persisted for the active generation, or (false, nil) when the collection is
-// not eligible (disabled, empty, has mutations, or uses remote column assets).
+// not eligible (disabled, empty, has mutations, uses remote column assets, or
+// was superseded by a newer generation during construction). Returns
+// backenddb.ErrReadOnly / backenddb.ErrClosed when the DB cannot accept writes.
 func (c *Collection) BuildColumnGenerationSummary(ctx context.Context) (bool, error) {
 	if c == nil {
 		return false, errCollectionNil
@@ -1584,13 +1736,16 @@ func (c *Collection) BuildColumnGenerationSummary(ctx context.Context) (bool, er
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if err := c.db.CheckStorageMaintenanceReady(); err != nil {
+		return false, err
+	}
 	if err := c.flushBufferedWrites(); err != nil {
 		return false, err
 	}
 	return c.buildAndPersistColumnGenerationSummary(ctx, true)
 }
 
-func (c *Collection) maybeRefreshPendingColumnGenerationSummary(catalog *collectionCatalog) {
+func (c *Collection) scheduleOrRefreshPendingColumnGenerationSummary(catalog *collectionCatalog) {
 	if c == nil || c.db == nil || catalog == nil {
 		return
 	}
@@ -1609,15 +1764,60 @@ func (c *Collection) maybeRefreshPendingColumnGenerationSummary(catalog *collect
 	if c.pendingGenSummaryGen.Load() != gen || c.pendingGenSummaryChecksum.Load() != checksum {
 		return
 	}
+	// If mutationMu is currently held (compaction, rewrite, rollup), defer the
+	// summary rebuild until collectionMutationUnlock.Unlock() releases mutationMu
+	// so foreground writes are never blocked by sidecar I/O or fsync.
+	if c.writeDomain != nil && c.writeDomain.mutationHeld.Load() {
+		c.pendingGenSummaryReady.Store(true)
+		return
+	}
+	c.flushPendingColumnGenerationSummary(context.Background())
+}
+
+func (c *Collection) flushPendingColumnGenerationSummary(ctx context.Context) {
+	if c == nil || c.db == nil {
+		return
+	}
+	c.pendingGenSummaryReady.Store(false)
+	cs := c.currentMeta().Options.ColumnStore
+	if cs == nil || !cs.Enabled || cs.PhysicalMutationParts != 0 || cs.ActiveManifest == nil {
+		return
+	}
+	if cs.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
+		return
+	}
+	gen := cs.ActiveManifest.Generation
+	checksum := cs.ActiveManifest.Checksum
+	if gen == 0 || checksum == 0 {
+		return
+	}
+	if c.pendingGenSummaryGen.Load() != gen || c.pendingGenSummaryChecksum.Load() != checksum {
+		return
+	}
 	if !c.pendingGenSummaryChecksum.CompareAndSwap(checksum, 0) {
 		return
 	}
-	_, _ = c.buildAndPersistColumnGenerationSummary(context.Background(), true)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	_, _ = c.buildAndPersistColumnGenerationSummary(ctx, true)
 }
 
 func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context, syncFile bool) (bool, error) {
 	if c == nil || c.db == nil {
 		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := c.db.CheckStorageMaintenanceReady(); err != nil {
+		return false, err
 	}
 	if c.db.ColumnAssetRootDir() == "" {
 		return false, nil
@@ -1642,20 +1842,20 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	if err != nil {
 		return false, err
 	}
-	for i := range view.TypedColumnPartRefs {
-		segPath := filepath.Join(ns.SegmentDir, columnAssetSegmentFileName(view.TypedColumnPartRefs[i].Ref.FileID))
-		if _, _, isRemote := remotecolumn.Lookup(segPath); isRemote {
-			return false, nil
-		}
+	if columnGenerationViewHasRemoteSegment(ns, view.TypedColumnPartRefs) {
+		return false, nil
 	}
 
+	fc := columnAssetCipherForRoot(view.ColumnAssetRootDir)
 	expectedDigest := columnGenerationSummaryPartsDigest(view.TypedColumnPartRefs)
 	cacheKey := columnGenerationSummaryCacheKey{
 		cleanRootDir: filepath.Clean(view.ColumnAssetRootDir),
 		namespace:    view.AssetNamespace,
+		cipher:       fc,
 	}
 
-	// Fast no-op if a matching verified summary is already on disk.
+	// Fast no-op if a matching verified (and properly encrypted when fc != nil)
+	// summary is already on disk.
 	var prevSummary *ColumnGenerationSummary
 	if existing, stamp, ok := globalColumnGenerationSummaryCache.get(cacheKey); ok {
 		prevSummary = existing
@@ -1663,12 +1863,16 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 			return true, nil
 		}
 	} else if curStamp, exists, statErr := statColumnGenerationSummaryFile(summaryPath); statErr == nil && exists {
-		if raw, rErr := os.ReadFile(summaryPath); rErr == nil {
-			if decoded, dErr := decodeColumnGenerationSummary(raw); dErr == nil {
-				prevSummary = decoded
-				globalColumnGenerationSummaryCache.put(cacheKey, curStamp, decoded)
-				if columnGenerationSummaryMatchesView(decoded, view, expectedDigest) {
-					return true, nil
+		if raw, rErr := readColumnGenerationSummaryFileBounded(summaryPath); rErr == nil {
+			if plain, wasEncrypted, oErr := openColumnGenerationSummary(fc, view.AssetNamespace, raw); oErr == nil {
+				if decoded, dErr := decodeColumnGenerationSummary(plain); dErr == nil {
+					if fc == nil || wasEncrypted {
+						prevSummary = decoded
+						globalColumnGenerationSummaryCache.put(cacheKey, curStamp, decoded)
+						if columnGenerationSummaryMatchesView(decoded, view, expectedDigest) {
+							return true, nil
+						}
+					}
 				}
 			}
 		}
@@ -1767,126 +1971,13 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				}
 				partIdx := missingIndices[mi]
 				ref := view.TypedColumnPartRefs[partIdx].Ref
-
-				// Fast path: reuse verified header/stats already cached in RAM.
-				if hk, hasHK := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref); hasHK {
-					if poolIdent, fullVerif, metaVerif, idErr := rc.verifiedPersistentPoolIdentity(ref); idErr == nil && (fullVerif || metaVerif) {
-						if snap, hit := globalColumnPartHeaderCache.get(hk); hit && snap.statsParsed && snap.statsVerif.verifiedForPersistentPool(rc.rootDir, ref, poolIdent, fullVerif) {
-							extracted[partIdx] = buildExtractedPartFromPartStats(ref, snap.imageHeader, snap.partStats, snap.hasIntStats, sortKeyIntCol)
-							continue
-						}
-					}
-				}
-
-				pview, usedLazy, lazyErr := rc.acquireProjectedMappedView(ref)
-				if lazyErr != nil {
-					setErr(lazyErr)
+				ep, nextScratch, extractErr := extractColumnGenerationPartSummary(&rc, view, ref, sortKeyIntCol, rawScratch)
+				if extractErr != nil {
+					setErr(extractErr)
 					return
 				}
-				var (
-					raw        []byte
-					hdrImg     typedcolumn.ColumnPartImage
-					hasHdrImg  bool
-					statsVerif columnPartStatsVerification
-				)
-				if usedLazy {
-					raw = pview.raw
-					if pview.sectionScoped {
-						parsedImg, parseErr := typedcolumn.ParseColumnPartImage(raw)
-						if parseErr != nil {
-							setErr(parseErr)
-							return
-						}
-						hdrImg = parsedImg
-						hasHdrImg = true
-						lc, metaErr := verifyColumnPartMetadataSections(&rc, ref, pview, hdrImg, false, true)
-						if metaErr != nil {
-							setErr(metaErr)
-							return
-						}
-						if lc != nil {
-							if lc.HasColumnStats {
-								if sErr := verifyColumnPartColumnStatsSection(&rc, ref, pview, hdrImg, lc); sErr != nil {
-									setErr(sErr)
-									return
-								}
-								statsVerif = columnPartStatsVerification{
-									verified:     true,
-									fileIdentity: pview.fileIdentity,
-									statsOffset:  lc.ColumnStats.Offset,
-									statsLength:  lc.ColumnStats.Length,
-									statsCRC32:   lc.ColumnStats.Checksum,
-								}
-							} else if _, hasStats, secErr := hdrImg.ColumnStatsSection(); secErr != nil {
-								setErr(secErr)
-								return
-							} else if hasStats {
-								if fullErr := rc.verifyReadChecksum(pview.raw, ref, pview.reader); fullErr != nil {
-									setErr(fullErr)
-									return
-								}
-								statsVerif = columnPartStatsVerification{
-									verified:     true,
-									fullPart:     true,
-									fileIdentity: pview.fileIdentity,
-								}
-							} else {
-								if descErr := verifyColumnPartSectionChecksum(&rc, ref, pview, "descriptor", lc.Descriptor); descErr != nil {
-									setErr(descErr)
-									return
-								}
-								statsVerif = columnPartStatsVerification{
-									verified:     true,
-									fileIdentity: pview.fileIdentity,
-								}
-							}
-							if hk, hasHK := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref); hasHK {
-								globalColumnPartHeaderCache.putHeader(hk, hdrImg)
-								globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
-							}
-							columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
-						} else {
-							statsVerif = columnPartStatsVerification{
-								verified:     true,
-								fullPart:     true,
-								fileIdentity: pview.fileIdentity,
-							}
-						}
-					} else {
-						statsVerif = columnPartStatsVerification{
-							verified:     true,
-							fullPart:     true,
-							fileIdentity: pview.fileIdentity,
-						}
-					}
-				} else {
-					var readErr error
-					raw, readErr = rc.read(ref, rawScratch)
-					if readErr != nil {
-						setErr(readErr)
-						return
-					}
-					rawScratch = raw
-					statsVerif = columnPartStatsVerification{
-						verified: true,
-						fullPart: true,
-					}
-				}
-
-				if !hasHdrImg {
-					parsedImg, _, parseErr := lookupOrParseColumnPartImageCached(view.ColumnAssetRootDir, ref, raw)
-					if parseErr != nil {
-						setErr(parseErr)
-						return
-					}
-					hdrImg = parsedImg
-				}
-				partStats, hasIntStats, statsErr := lookupOrParseColumnPartStatsCached(filepath.Clean(view.ColumnAssetRootDir), ref, hdrImg, raw, true, statsVerif)
-				if statsErr != nil {
-					setErr(statsErr)
-					return
-				}
-				extracted[partIdx] = buildExtractedPartFromPartStats(ref, hdrImg, partStats, hasIntStats, sortKeyIntCol)
+				rawScratch = nextScratch
+				extracted[partIdx] = ep
 			}
 		}
 		if workers == 1 {
@@ -1970,6 +2061,31 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	if err != nil {
 		return false, err
 	}
+	onDiskBytes, err := sealColumnGenerationSummary(fc, view.AssetNamespace, encoded)
+	if err != nil {
+		return false, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if hook := columnGenSummaryBeforePublishHook.Load(); hook != nil {
+		(*hook)()
+	}
+	// Serialize sidecar publication and re-verify that this snapshot's manifest
+	// identity is still the collection's current active insert-only manifest so
+	// an older build can never overwrite a newer generation's sidecar.
+	c.genSummaryPublishMu.Lock()
+	defer c.genSummaryPublishMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	curCS := c.currentMeta().Options.ColumnStore
+	if curCS == nil || !curCS.Enabled || curCS.PhysicalMutationParts != 0 || curCS.ActiveManifest == nil ||
+		curCS.ActiveManifest.Generation != view.Diagnostics.ManifestGeneration ||
+		curCS.ActiveManifest.Checksum != view.Diagnostics.ActiveManifestChecksum {
+		return false, nil
+	}
 
 	if err := os.MkdirAll(ns.IndexDir, 0o700); err != nil {
 		return false, err
@@ -1983,7 +2099,7 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	if err != nil {
 		return false, err
 	}
-	if _, err := f.Write(encoded); err != nil {
+	if _, err := f.Write(onDiskBytes); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
 		return false, err
@@ -2018,52 +2134,6 @@ type extractedColumnGenPart struct {
 	sortKeyMin       int64
 	sortKeyMax       int64
 	intStats         map[string]ColumnGenerationInt64ColumnStats
-}
-
-func buildExtractedPartFromPartStats(
-	ref ColumnAssetRef,
-	hdrImg typedcolumn.ColumnPartImage,
-	partStats typedcolumn.ColumnPartStats,
-	hasIntStats bool,
-	sortKeyIntCol string,
-) extractedColumnGenPart {
-	rows := hdrImg.Rows
-	if rows == 0 && partStats.Rows > 0 {
-		rows = partStats.Rows
-	}
-	out := extractedColumnGenPart{
-		ref:         ref,
-		rows:        rows,
-		granules:    columnPartImageGranuleCount(hdrImg),
-		hasIntStats: hasIntStats,
-	}
-	if hasIntStats && len(partStats.Int64) > 0 {
-		out.intStats = make(map[string]ColumnGenerationInt64ColumnStats, len(partStats.Int64))
-		for colName, st := range partStats.Int64 {
-			out.intStats[colName] = ColumnGenerationInt64ColumnStats{
-				Count:        st.Count,
-				NullCount:    st.NullCount,
-				DefaultCount: st.DefaultCount,
-				ValueCount:   st.ValueCount,
-				HasMinMax:    st.HasMinMax,
-				Min:          st.Min,
-				Max:          st.Max,
-				SumValid:     st.SumValid,
-				Sum:          st.Sum,
-				HasSum128:    st.HasSum128,
-				Sum128Lo:     st.Sum128Lo,
-				Sum128Hi:     st.Sum128Hi,
-				HasZeroCount: st.HasZeroCount,
-				ZeroCount:    st.ZeroCount,
-			}
-			if sortKeyIntCol != "" && colName == sortKeyIntCol && st.HasMinMax && st.ValueCount > 0 {
-				out.hasSortKeyBounds = true
-				out.sortKeyMin = st.Min
-				out.sortKeyMax = st.Max
-			}
-		}
-	}
-	return out
 }
 
 // ============================================================================

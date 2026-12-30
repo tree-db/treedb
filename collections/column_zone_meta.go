@@ -5898,3 +5898,247 @@ func verifyColumnPartDictionaryModesIfCompact(
 	}
 	return nil
 }
+
+// collectColumnPartStage2PrefetchRanges extracts the unverified metadata and
+// projected column byte ranges for Stage-2 lookahead MADV_WILLNEED while
+// keeping internal/typedcolumn imports inside the approved column_zone_meta seam.
+func collectColumnPartStage2PrefetchRanges(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	projectedCols []string,
+	includeDict bool,
+	perPartCapBytes int64,
+	cleanRootDir string,
+	allowHeaderCache bool,
+	dst []columnAssetByteRange,
+) []columnAssetByteRange {
+	var (
+		img    typedcolumn.ColumnPartImage
+		hasImg bool
+	)
+	if allowHeaderCache && cleanRootDir != "" {
+		if hk, ok := columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, ref); ok {
+			if snap, hit := globalColumnPartHeaderCache.get(hk); hit {
+				img = snap.imageHeader
+				img.Bytes = pview.raw
+				hasImg = true
+			}
+		}
+	}
+	if !hasImg {
+		parsed, parseErr := typedcolumn.ParseColumnPartImage(pview.raw)
+		if parseErr != nil {
+			// Best-effort advisory only; real worker will fail closed on corrupt header.
+			return dst[:0]
+		}
+		img = parsed
+	}
+
+	ranges := dst[:0]
+	addSec := func(sec typedcolumn.ColumnPartImageSection) {
+		if sec.Offset < 0 || sec.Length <= 0 || sec.Offset > len(pview.raw) || sec.Length > len(pview.raw)-sec.Offset {
+			return
+		}
+		ranges = append(ranges, columnAssetByteRange{
+			off:    ref.Offset + int64(sec.Offset),
+			length: int64(sec.Length),
+		})
+	}
+
+	if !columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
+		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionLayoutContract); ok {
+			addSec(sec)
+		}
+		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDescriptor); ok {
+			addSec(sec)
+		}
+		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionColumnStats); ok {
+			addSec(sec)
+		}
+	}
+	if includeDict {
+		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries); ok && int64(sec.Length) <= perPartCapBytes/2 {
+			addSec(sec)
+		}
+	}
+	for _, colName := range projectedCols {
+		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, colName); ok {
+			addSec(sec)
+			continue
+		}
+		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnOffsets, colName); ok {
+			addSec(sec)
+		}
+		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnValues, colName); ok {
+			addSec(sec)
+		}
+	}
+	return ranges
+}
+
+// extractColumnGenerationPartSummary verifies and extracts one part's compact
+// integer zone & stats summary while keeping internal/typedcolumn imports
+// inside the approved column_zone_meta seam.
+func extractColumnGenerationPartSummary(
+	rc *columnPhysicalAssetReadCache,
+	view columnPhysicalScanSnapshotView,
+	ref ColumnAssetRef,
+	sortKeyIntCol string,
+	rawScratch []byte,
+) (extractedColumnGenPart, []byte, error) {
+	// Fast path: reuse verified header/stats already cached in RAM.
+	if hk, hasHK := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref); hasHK {
+		if poolIdent, fullVerif, metaVerif, idErr := rc.verifiedPersistentPoolIdentity(ref); idErr == nil && (fullVerif || metaVerif) {
+			if snap, hit := globalColumnPartHeaderCache.get(hk); hit && snap.statsParsed && snap.statsVerif.verifiedForPersistentPool(rc.rootDir, ref, poolIdent, fullVerif) {
+				return buildExtractedPartFromPartStats(ref, snap.imageHeader, snap.partStats, snap.hasIntStats, sortKeyIntCol), rawScratch, nil
+			}
+		}
+	}
+
+	pview, usedLazy, lazyErr := rc.acquireProjectedMappedView(ref)
+	if lazyErr != nil {
+		return extractedColumnGenPart{}, rawScratch, lazyErr
+	}
+	var (
+		raw        []byte
+		hdrImg     typedcolumn.ColumnPartImage
+		hasHdrImg  bool
+		statsVerif columnPartStatsVerification
+	)
+	if usedLazy {
+		raw = pview.raw
+		if pview.sectionScoped {
+			parsedImg, parseErr := typedcolumn.ParseColumnPartImage(raw)
+			if parseErr != nil {
+				return extractedColumnGenPart{}, rawScratch, parseErr
+			}
+			hdrImg = parsedImg
+			hasHdrImg = true
+			lc, metaErr := verifyColumnPartMetadataSections(rc, ref, pview, hdrImg, false, true)
+			if metaErr != nil {
+				return extractedColumnGenPart{}, rawScratch, metaErr
+			}
+			if lc != nil {
+				if lc.HasColumnStats {
+					if sErr := verifyColumnPartColumnStatsSection(rc, ref, pview, hdrImg, lc); sErr != nil {
+						return extractedColumnGenPart{}, rawScratch, sErr
+					}
+					statsVerif = columnPartStatsVerification{
+						verified:     true,
+						fileIdentity: pview.fileIdentity,
+						statsOffset:  lc.ColumnStats.Offset,
+						statsLength:  lc.ColumnStats.Length,
+						statsCRC32:   lc.ColumnStats.Checksum,
+					}
+				} else if _, hasStats, secErr := hdrImg.ColumnStatsSection(); secErr != nil {
+					return extractedColumnGenPart{}, rawScratch, secErr
+				} else if hasStats {
+					if fullErr := rc.verifyReadChecksum(pview.raw, ref, pview.reader); fullErr != nil {
+						return extractedColumnGenPart{}, rawScratch, fullErr
+					}
+					statsVerif = columnPartStatsVerification{
+						verified:     true,
+						fullPart:     true,
+						fileIdentity: pview.fileIdentity,
+					}
+				} else {
+					if descErr := verifyColumnPartSectionChecksum(rc, ref, pview, "descriptor", lc.Descriptor); descErr != nil {
+						return extractedColumnGenPart{}, rawScratch, descErr
+					}
+					statsVerif = columnPartStatsVerification{
+						verified:     true,
+						fileIdentity: pview.fileIdentity,
+					}
+				}
+				if hk, hasHK := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref); hasHK {
+					globalColumnPartHeaderCache.putHeader(hk, hdrImg)
+					globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
+				}
+				columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+			} else {
+				statsVerif = columnPartStatsVerification{
+					verified:     true,
+					fullPart:     true,
+					fileIdentity: pview.fileIdentity,
+				}
+			}
+		} else {
+			statsVerif = columnPartStatsVerification{
+				verified:     true,
+				fullPart:     true,
+				fileIdentity: pview.fileIdentity,
+			}
+		}
+	} else {
+		var readErr error
+		raw, readErr = rc.read(ref, rawScratch)
+		if readErr != nil {
+			return extractedColumnGenPart{}, rawScratch, readErr
+		}
+		rawScratch = raw
+		statsVerif = columnPartStatsVerification{
+			verified: true,
+			fullPart: true,
+		}
+	}
+
+	if !hasHdrImg {
+		parsedImg, _, parseErr := lookupOrParseColumnPartImageCached(view.ColumnAssetRootDir, ref, raw)
+		if parseErr != nil {
+			return extractedColumnGenPart{}, rawScratch, parseErr
+		}
+		hdrImg = parsedImg
+	}
+	partStats, hasIntStats, statsErr := lookupOrParseColumnPartStatsCached(filepath.Clean(view.ColumnAssetRootDir), ref, hdrImg, raw, true, statsVerif)
+	if statsErr != nil {
+		return extractedColumnGenPart{}, rawScratch, statsErr
+	}
+	return buildExtractedPartFromPartStats(ref, hdrImg, partStats, hasIntStats, sortKeyIntCol), rawScratch, nil
+}
+
+func buildExtractedPartFromPartStats(
+	ref ColumnAssetRef,
+	hdrImg typedcolumn.ColumnPartImage,
+	partStats typedcolumn.ColumnPartStats,
+	hasIntStats bool,
+	sortKeyIntCol string,
+) extractedColumnGenPart {
+	rows := hdrImg.Rows
+	if rows == 0 && partStats.Rows > 0 {
+		rows = partStats.Rows
+	}
+	out := extractedColumnGenPart{
+		ref:         ref,
+		rows:        rows,
+		granules:    columnPartImageGranuleCount(hdrImg),
+		hasIntStats: hasIntStats,
+	}
+	if hasIntStats && len(partStats.Int64) > 0 {
+		out.intStats = make(map[string]ColumnGenerationInt64ColumnStats, len(partStats.Int64))
+		for colName, st := range partStats.Int64 {
+			out.intStats[colName] = ColumnGenerationInt64ColumnStats{
+				Count:        st.Count,
+				NullCount:    st.NullCount,
+				DefaultCount: st.DefaultCount,
+				ValueCount:   st.ValueCount,
+				HasMinMax:    st.HasMinMax,
+				Min:          st.Min,
+				Max:          st.Max,
+				SumValid:     st.SumValid,
+				Sum:          st.Sum,
+				HasSum128:    st.HasSum128,
+				Sum128Lo:     st.Sum128Lo,
+				Sum128Hi:     st.Sum128Hi,
+				HasZeroCount: st.HasZeroCount,
+				ZeroCount:    st.ZeroCount,
+			}
+			if sortKeyIntCol != "" && colName == sortKeyIntCol && st.HasMinMax && st.ValueCount > 0 {
+				out.hasSortKeyBounds = true
+				out.sortKeyMin = st.Min
+				out.sortKeyMax = st.Max
+			}
+		}
+	}
+	return out
+}

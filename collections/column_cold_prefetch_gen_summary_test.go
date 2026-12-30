@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,9 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -991,4 +995,371 @@ func TestColumnGenerationSummary_MutationsRLSLegacyFallbackParity(t *testing.T) 
 	if err != nil || postDelRows != 299 {
 		t.Fatalf("post-delete projected scan rows=%d err=%v want 299", postDelRows, err)
 	}
+}
+
+func TestColumnGenerationSummary_EncryptedRootProtectsSidecar(t *testing.T) {
+	ctx := context.Background()
+	cols := []ColumnStoreColumn{
+		{Name: "secret_account_id", Path: "secret_account_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "secret_balance_cents", Path: "secret_balance_cents", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	col, d, cleanup := openColdV4TestCollection(t, "gen_summary_encrypted", cols, []ColumnSortKey{{Column: "secret_account_id"}}, ColumnRetainedPayloadNone)
+	defer cleanup()
+
+	rootDir := d.ColumnAssetRootDir()
+	fc := testTCAFrameCipher(t, 1, 0x42)
+	RegisterColumnAssetCipher(rootDir, fc)
+	defer UnregisterColumnAssetCipher(rootDir)
+
+	ids := [][]byte{[]byte("r1"), []byte("r2")}
+	docs := [][]byte{
+		[]byte(`{"secret_account_id":1001,"secret_balance_cents":987654321}`),
+		[]byte(`{"secret_account_id":1002,"secret_balance_cents":123456789}`),
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	built, err := col.BuildColumnGenerationSummary(ctx)
+	if err != nil || !built {
+		t.Fatalf("BuildColumnGenerationSummary: built=%v err=%v", built, err)
+	}
+
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepare view: %v", err)
+	}
+	nsName := view.AssetNamespace
+	closeView()
+
+	summaryPath, ns, err := columnGenerationSummaryFilePath(rootDir, nsName)
+	if err != nil {
+		t.Fatalf("columnGenerationSummaryFilePath: %v", err)
+	}
+	onDisk, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatalf("ReadFile summary: %v", err)
+	}
+	if !hasColumnGenerationSummaryEncryptedMagic(onDisk) {
+		t.Fatalf("encrypted root summary must carry TCGE\\x01 envelope, got prefix=%q", onDisk[:min(len(onDisk), 8)])
+	}
+	if bytes.Contains(onDisk, []byte("secret_account_id")) || bytes.Contains(onDisk, []byte("secret_balance_cents")) || bytes.Contains(onDisk, []byte("TCGS")) {
+		t.Fatalf("encrypted summary leaked plaintext column names or TCGS magic on disk")
+	}
+
+	// Hide .tca files to prove cold QueryColumnMetadataAggregates uses encrypted summary with 0 .tca opens.
+	hiddenDir := filepath.Join(t.TempDir(), "hidden_enc_segs")
+	if err := os.MkdirAll(hiddenDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	entries, err := os.ReadDir(ns.SegmentDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	var moved []string
+	restore := func() {
+		for _, name := range moved {
+			_ = os.Rename(filepath.Join(hiddenDir, name), filepath.Join(ns.SegmentDir, name))
+		}
+		moved = nil
+	}
+	defer restore()
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tca") {
+			if err := os.Rename(filepath.Join(ns.SegmentDir, e.Name()), filepath.Join(hiddenDir, e.Name())); err != nil {
+				t.Fatalf("hide %s: %v", e.Name(), err)
+			}
+			moved = append(moved, e.Name())
+		}
+	}
+
+	specs := []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "secret_balance_cents"},
+		{Op: ColumnMetadataAggMin, Column: "secret_account_id"},
+		{Op: ColumnMetadataAggMax, Column: "secret_account_id"},
+	}
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	res, err := col.QueryColumnMetadataAggregates(ctx, specs)
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates with encrypted summary: %v", err)
+	}
+	if res.Values[0].Int64 != 2 || res.Values[1].Int64 != 1111111110 || res.Values[2].Int64 != 1001 || res.Values[3].Int64 != 1002 {
+		t.Fatalf("unexpected encrypted summary agg values: %+v", res.Values)
+	}
+
+	// Unregister cipher -> MUST fail closed with crypto.ErrMissingKeyRing (never serve cached or plaintext!).
+	UnregisterColumnAssetCipher(rootDir)
+	if _, err := col.QueryColumnMetadataAggregates(ctx, specs); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("missing key err=%v want ErrMissingKeyRing", err)
+	}
+
+	// Wrong cipher key -> MUST fail closed!
+	wrongFC := testTCAFrameCipher(t, 2, 0x99)
+	RegisterColumnAssetCipher(rootDir, wrongFC)
+	if _, err := col.QueryColumnMetadataAggregates(ctx, specs); err == nil {
+		t.Fatalf("wrong key must fail closed")
+	}
+
+	// Correct key with tampered ciphertext (even byte 0 of envelope!) -> MUST fail closed!
+	RegisterColumnAssetCipher(rootDir, fc)
+	tampered := append([]byte(nil), onDisk...)
+	tampered[0] ^= 0xff
+	if err := os.WriteFile(summaryPath, tampered, 0o600); err != nil {
+		t.Fatalf("write tampered: %v", err)
+	}
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	if _, err := col.QueryColumnMetadataAggregates(ctx, specs); err == nil {
+		t.Fatalf("tampered encrypted summary byte 0 must fail closed")
+	}
+}
+
+func TestColumnGenerationSummary_HardeningRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("OversizedSidecarRejectedBeforeDecode", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), columnGenerationSummaryFileName)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatalf("OpenFile: %v", err)
+		}
+		if err := f.Truncate(columnGenerationSummaryMaxFileBytes + 1); err != nil {
+			_ = f.Close()
+			t.Fatalf("Truncate: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, _, err := statColumnGenerationSummaryFile(path); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+			t.Fatalf("statColumnGenerationSummaryFile oversized err=%v want exceeds max", err)
+		}
+		if _, err := readColumnGenerationSummaryFileBounded(path); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+			t.Fatalf("readColumnGenerationSummaryFileBounded oversized err=%v want exceeds max", err)
+		}
+	})
+
+	t.Run("NonFirstRemoteSegmentBypassesLocalSidecar", func(t *testing.T) {
+		cols := []ColumnStoreColumn{
+			{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		}
+		col, d, cleanup := openColdV4TestCollection(t, "gen_summary_nonfirst_remote", cols, nil, ColumnRetainedPayloadNone)
+		defer cleanup()
+
+		// Insert 2 parts into 2 distinct segments (or ensure second part has its own segment check).
+		for p := 0; p < 2; p++ {
+			ids := [][]byte{[]byte(fmt.Sprintf("p%d_0", p))}
+			docs := [][]byte{[]byte(fmt.Sprintf(`{"k":%d}`, p+10))}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch %d: %v", p, err)
+			}
+		}
+		if built, err := col.BuildColumnGenerationSummary(ctx); err != nil || !built {
+			t.Fatalf("BuildColumnGenerationSummary: built=%v err=%v", built, err)
+		}
+
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		defer closeView()
+		if len(view.TypedColumnPartRefs) < 2 {
+			t.Fatalf("expected >=2 parts, got %d", len(view.TypedColumnPartRefs))
+		}
+		// Force a distinct second FileID on a copy of the view to simulate multi-segment remote backing on non-first ref.
+		testView := view
+		testView.TypedColumnPartRefs = append([]columnManifestAssetRefForScan(nil), view.TypedColumnPartRefs...)
+		nonFirstFileID := view.TypedColumnPartRefs[0].Ref.FileID + 77
+		testView.TypedColumnPartRefs[1].Ref.FileID = nonFirstFileID
+
+		_, ns, err := columnGenerationSummaryFilePath(d.ColumnAssetRootDir(), view.AssetNamespace)
+		if err != nil {
+			t.Fatalf("columnGenerationSummaryFilePath: %v", err)
+		}
+		nonFirstSegPath := filepath.Join(ns.SegmentDir, columnAssetSegmentFileName(nonFirstFileID))
+		unreg := remotecolumn.Register(nonFirstSegPath, 4096, bytes.NewReader(make([]byte, 4096)), nil)
+		defer unreg()
+
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+		summary, ok, err := loadColumnGenerationSummaryForView(testView)
+		if err != nil || ok || summary != nil {
+			t.Fatalf("expected remote non-first segment to bypass local sidecar, got summary=%v ok=%v err=%v", summary, ok, err)
+		}
+	})
+
+	t.Run("ReadOnlyHandleRejectsSummaryBuild", func(t *testing.T) {
+		dir := t.TempDir()
+		cols := []ColumnStoreColumn{
+			{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		}
+		var summaryPath string
+		{
+			d, cleanupErr, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			mgr := NewCollectionManager(d)
+			colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+				DocumentFormat:      DocumentFormatJSON,
+				Columns:             cols,
+				RetainedPayload:     ColumnRetainedPayloadNone,
+				ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+				OmitPrimaryKeyIndex: true,
+			})
+			if err != nil {
+				_ = cleanupErr()
+				t.Fatalf("NewColumnCollectionOptions: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "ro_gen_sum", Options: colOpts}); err != nil {
+				_ = cleanupErr()
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("ro_gen_sum")
+			if err != nil {
+				_ = cleanupErr()
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			if _, err := col.InsertBatch([][]byte{[]byte("r1")}, [][]byte{[]byte(`{"k":7}`)}); err != nil {
+				_ = cleanupErr()
+				t.Fatalf("InsertBatch: %v", err)
+			}
+			view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+			if err != nil {
+				_ = cleanupErr()
+				t.Fatalf("prepare view: %v", err)
+			}
+			summaryPath, _, err = columnGenerationSummaryFilePath(view.ColumnAssetRootDir, view.AssetNamespace)
+			closeView()
+			if err != nil {
+				_ = cleanupErr()
+				t.Fatalf("summaryPath: %v", err)
+			}
+			if err := cleanupErr(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}
+
+		roDB, roCleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir, ReadOnly: true})
+		if err != nil {
+			t.Fatalf("Open ReadOnly: %v", err)
+		}
+		defer func() { _ = roCleanup() }()
+		roMgr := NewCollectionManager(roDB)
+		roCol, err := roMgr.OpenCollection("ro_gen_sum")
+		if err != nil {
+			t.Fatalf("OpenCollection ReadOnly: %v", err)
+		}
+		if built, err := roCol.BuildColumnGenerationSummary(ctx); !errors.Is(err, backenddb.ErrReadOnly) || built {
+			t.Fatalf("BuildColumnGenerationSummary on read-only DB: built=%v err=%v want ErrReadOnly", built, err)
+		}
+		if _, statErr := os.Stat(summaryPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("read-only BuildColumnGenerationSummary must not create sidecar, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("OlderBuildDoesNotOverwriteNewerSummary", func(t *testing.T) {
+		cols := []ColumnStoreColumn{
+			{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		}
+		col, d, cleanup := openColdV4TestCollection(t, "gen_summary_stale_race", cols, nil, ColumnRetainedPayloadNone)
+		defer cleanup()
+
+		if _, err := col.InsertBatch([][]byte{[]byte("r1")}, [][]byte{[]byte(`{"k":10}`)}); err != nil {
+			t.Fatalf("InsertBatch gen1: %v", err)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		hook := func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		columnGenSummaryBeforePublishHook.Store(&hook)
+		defer columnGenSummaryBeforePublishHook.Store(nil)
+
+		olderDone := make(chan struct {
+			built bool
+			err   error
+		}, 1)
+		go func() {
+			b, err := col.BuildColumnGenerationSummary(ctx)
+			olderDone <- struct {
+				built bool
+				err   error
+			}{built: b, err: err}
+		}()
+
+		<-entered
+		// Remove hook so the newer generation build runs unblocked.
+		columnGenSummaryBeforePublishHook.Store(nil)
+
+		// Advance generation with a second batch and build the newer generation's summary!
+		if _, err := col.InsertBatch([][]byte{[]byte("r2")}, [][]byte{[]byte(`{"k":20}`)}); err != nil {
+			close(release)
+			t.Fatalf("InsertBatch gen2: %v", err)
+		}
+		if built, err := col.BuildColumnGenerationSummary(ctx); err != nil || !built {
+			close(release)
+			t.Fatalf("newer BuildColumnGenerationSummary: built=%v err=%v", built, err)
+		}
+
+		// Resume the older build: it MUST detect it was superseded and return (false, nil) without overwriting!
+		close(release)
+		res := <-olderDone
+		if res.err != nil || res.built {
+			t.Fatalf("older build should abort cleanly as (false, nil), got built=%v err=%v", res.built, res.err)
+		}
+
+		// Verify the sidecar on disk STILL matches the newer generation (SUM(k) == 30)!
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		defer closeView()
+		summary, ok, err := loadColumnGenerationSummaryForView(view)
+		if err != nil || !ok || summary == nil || len(summary.Parts) != 2 {
+			t.Fatalf("newer summary must remain intact on disk: summary=%v ok=%v err=%v", summary, ok, err)
+		}
+	})
+
+	t.Run("LookaheadBudgetReservationsSynchronizedRaceFree", func(t *testing.T) {
+		refs := make([]ColumnAssetRef, 32)
+		for i := range refs {
+			refs[i] = ColumnAssetRef{Generation: uint64(i + 1), PartID: 2, FileID: uint32(i + 1), Length: 1 << 20}
+		}
+		p := newColumnPartLookaheadPrefetcher(refs, 8, nil, false, false, "", false)
+		if p == nil {
+			t.Fatalf("expected non-nil prefetcher")
+		}
+		var wg sync.WaitGroup
+		for slot := 0; slot < len(refs); slot++ {
+			s := slot
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				granted := p.reserveBytes(s, 2<<20)
+				if granted > 0 {
+					if cur := p.currentInFlightBytes(); cur > p.budget.maxInFlightBytes || cur < 0 {
+						t.Errorf("inFlightBytes=%d out of [0, %d]", cur, p.budget.maxInFlightBytes)
+					}
+					p.unreserveUnused(s, granted/3)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				p.releasePart(s)
+			}()
+		}
+		wg.Wait()
+		if got := p.currentInFlightBytes(); got != 0 {
+			t.Fatalf("inFlightBytes after all parts released = %d, want 0", got)
+		}
+		// Late reservation after release MUST return 0!
+		if got := p.reserveBytes(0, 1<<20); got != 0 {
+			t.Fatalf("late reservation after release returned %d, want 0", got)
+		}
+	})
 }

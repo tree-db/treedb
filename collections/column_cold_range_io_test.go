@@ -848,8 +848,20 @@ func TestColdProjectedScanCorruptionFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LayoutContractSection: %v", err)
 		}
-		// Descriptor CRC32 in LayoutContract sits at bytes [48:52] of the section.
-		corruptOffset := int64(contractSec.Offset + 48)
+		var corruptOffset int64
+		if contractSec.Compression == typedcolumn.CompressionNone {
+			// Descriptor CRC32 in an uncompressed LayoutContract sits at bytes [48:52].
+			corruptOffset = int64(contractSec.Offset + 48)
+		} else {
+			// When LayoutContract is compressed (e.g. minlz/zstd), corrupt the
+			// descriptor section payload itself so descriptor verification fails
+			// cleanly without assuming raw contract byte offsets.
+			descSec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDescriptor)
+			if !ok || descSec.Length == 0 {
+				t.Fatalf("missing descriptor section")
+			}
+			corruptOffset = int64(descSec.Offset + descSec.Length/2)
+		}
 		assetPath := corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, corruptOffset)
 		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
 

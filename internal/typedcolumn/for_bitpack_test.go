@@ -1023,3 +1023,103 @@ func BenchmarkFORBitpackVsDeltaVarintDecode(b *testing.B) {
 		}
 	}
 }
+
+func TestFORBitpackLateOutlierReconsidersCompactEncodings(t *testing.T) {
+	const blockRows = 4096
+	ids := make([]int64, blockRows)
+	vals := make([]int64, blockRows)
+	// First 2,048 rows: narrow 16-bit unsorted-ish values so FORBitpack wins the
+	// sample probe (small span, modest runs).
+	// Remaining 2,048 rows: long constant runs plus a single >56-bit outlier past
+	// row 2,048 that disqualifies FORBitpack on the full block while RLE/Delta/PCO
+	// compresses far smaller than RawInt64.
+	state := uint64(0x9e3779b97f4a7c15)
+	for i := 0; i < blockRows; i++ {
+		ids[i] = int64(i)
+		if i < 2048 {
+			state ^= state << 13
+			state ^= state >> 7
+			state ^= state << 17
+			// Small 2-element bursts of 8-bit values: FORBitpack (1 byte/row) beats RLE on the sample.
+			vals[i] = int64(state & 0xff)
+		} else {
+			vals[i] = 42
+		}
+	}
+	vals[3500] = int64(1) << 60
+
+	opts := Options{
+		SchemaVersion: 1,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+			{Name: "v", Type: ColumnTypeInt64},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: blockRows},
+		Compression: ColumnCompressionPolicy{
+			AutoCodec:        true,
+			AutoCodecOptions: AutoCodecOptions{Profile: AutoCodecBalanced, Goal: compresspolicy.GoalBalanced, HasGoal: true},
+		},
+	}
+	// 1. Confirm the sampled prefix (2,048 rows) actually selects FORBitpack so
+	//    the full-block test proves the late-outlier retry path is exercised.
+	sampleOpts := opts
+	sampleOpts.PartPolicy = ColumnPartPolicy{RowsPerGranule: autoCodecJointSampleMaxRows}
+	samplePart, err := BuildColumnPart(208500, sampleOpts, Batch{
+		Rows:    autoCodecJointSampleMaxRows,
+		Columns: map[string][]int64{"id": ids[:autoCodecJointSampleMaxRows], "v": vals[:autoCodecJointSampleMaxRows]},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart(sample): %v", err)
+	}
+	if got := samplePart.Columns["v"].Blocks[0].Descriptor.Encoding; got != EncodingFORBitpack {
+		t.Fatalf("sample prefix encoding=%s want %s", got, EncodingFORBitpack)
+	}
+
+	// 2. Compare against the old fallback: RawInt64 with physical AutoCodec.
+	rawOpts := opts
+	rawOpts.Columns = []ColumnDefinition{
+		{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+		{Name: "v", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+	}
+	rawPart, err := BuildColumnPart(208502, rawOpts, Batch{
+		Rows:    blockRows,
+		Columns: map[string][]int64{"id": ids, "v": vals},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart(raw): %v", err)
+	}
+	rawDesc := rawPart.Columns["v"].Blocks[0].Descriptor
+
+	part, err := BuildColumnPart(208501, opts, Batch{
+		Rows:    blockRows,
+		Columns: map[string][]int64{"id": ids, "v": vals},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	blk := part.Columns["v"].Blocks[0]
+	desc := blk.Descriptor
+	if desc.Encoding == EncodingFORBitpack {
+		t.Fatalf("expected FORBitpack disqualified on >56-bit late outlier")
+	}
+	if desc.Encoding == EncodingRawInt64 {
+		t.Fatalf("expected compact non-FOR logical encoding instead of RawInt64 (enc=%s comp=%s stored=%d rawAutoStored=%d)",
+			desc.Encoding, desc.Compression, desc.StoredBytes, rawDesc.StoredBytes)
+	}
+	if desc.StoredBytes >= rawDesc.StoredBytes {
+		t.Fatalf("expected reconsidered encoding (%s/%s, %d B) strictly smaller than auto-compressed RawInt64 (%s, %d B)",
+			desc.Encoding, desc.Compression, desc.StoredBytes, rawDesc.Compression, rawDesc.StoredBytes)
+	}
+	var reader GranuleReader
+	got, err := reader.DecodeInt64(blk.Granule)
+	if err != nil || len(got) != blockRows {
+		t.Fatalf("DecodeInt64: len=%d err=%v", len(got), err)
+	}
+	for i := range vals {
+		if got[i] != vals[i] {
+			t.Fatalf("row %d: got=%d want=%d", i, got[i], vals[i])
+		}
+	}
+}

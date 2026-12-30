@@ -538,8 +538,32 @@ func TestSemanticCleanupPerRecordProgress(t *testing.T) {
 		<-r1Release
 		return nil
 	})
+	// Enqueue ONLY the first record and let a frontier join waiter capture
+	// target = 1 and go to sleep on semanticCond BEFORE enqueueing s1 or
+	// starting the drain.
 	c.semanticMu.Lock()
 	c.enqueueSemanticLocked(s0.Release())
+	c.semanticMu.Unlock()
+
+	joinErrCh := make(chan error, 1)
+	go func() {
+		joinErrCh <- db.joinSemanticCleanupFrontier()
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c.semanticMu.Lock()
+		waiters := c.semanticWaiters
+		c.semanticMu.Unlock()
+		if waiters > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c.semanticMu.Lock()
+	if c.semanticWaiters == 0 {
+		c.semanticMu.Unlock()
+		t.Fatal("frontier waiter did not register before s1 enqueue")
+	}
 	c.enqueueSemanticLocked(s1.Release())
 	c.semanticMu.Unlock()
 
@@ -556,9 +580,22 @@ func TestSemanticCleanupPerRecordProgress(t *testing.T) {
 		t.Fatal("timed out waiting for second record to start")
 	}
 
-	c.semanticMu.Lock()
+	// The sleeping join waiter (target = 1) MUST wake and return nil while
+	// s1 is still blocked inside the SAME popped batch.
+	select {
+	case jErr := <-joinErrCh:
+		if jErr != nil {
+			close(r1Release)
+			<-drainDone
+			t.Fatalf("sleeping frontier waiter returned error while s1 blocked: %v", jErr)
+		}
+	case <-time.After(5 * time.Second):
+		close(r1Release)
+		<-drainDone
+		t.Fatal("sleeping frontier waiter did not wake between records in the same batch")
+	}
+
 	completedWhileBlocked := c.semanticCompleted.Load()
-	c.semanticMu.Unlock()
 	if completedWhileBlocked != 1 {
 		close(r1Release)
 		<-drainDone
@@ -571,9 +608,7 @@ func TestSemanticCleanupPerRecordProgress(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for drain completion")
 	}
-	c.semanticMu.Lock()
 	finalCompleted := c.semanticCompleted.Load()
-	c.semanticMu.Unlock()
 	if finalCompleted != 2 {
 		t.Fatalf("final semanticCompleted=%d want 2", finalCompleted)
 	}
@@ -807,4 +842,95 @@ func TestSemanticCleanupFailureWakesWaiterBeforeNotifyErrorReturns(t *testing.T)
 
 	close(notifyRelease)
 	<-drainDone
+}
+
+type p5PanicRefund struct {
+	calls atomic.Int64
+}
+
+func (r *p5PanicRefund) Close() {
+	r.calls.Add(1)
+	panic("p5 synthetic refund panic")
+}
+
+func TestSemanticCleanupRefundPanicMarksTerminalWithoutCompleting(t *testing.T) {
+	db, c := cowCutFixture(t)
+	guard := db.backend.(*backenddb.DB).OwnedCallbackCloseGuard()
+	db.ownedCloseGuard = guard
+
+	refund := &p5PanicRefund{}
+	s0 := newTestSemanticState(nil)
+	s0.refund = refund
+	s1 := newTestSemanticState(nil)
+	c.semanticMu.Lock()
+	c.enqueueSemanticLocked(s0.Release())
+	c.enqueueSemanticLocked(s1.Release())
+	c.semanticMu.Unlock()
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		db.drainSemanticCleanup()
+	}()
+	if recovered == nil {
+		t.Fatal("expected refund panic to propagate")
+	}
+	if refund.calls.Load() != 1 {
+		t.Fatalf("refund calls=%d want 1", refund.calls.Load())
+	}
+	if err := guard.CheckClose(); err != nil {
+		t.Fatalf("cleanup guard leaked after refund panic: %v", err)
+	}
+	c.semanticMu.Lock()
+	running := c.semanticRunning
+	termErr := c.semanticTerminalErr
+	completed := c.semanticCompleted.Load()
+	c.semanticMu.Unlock()
+	if running {
+		t.Fatal("semanticRunning stayed true after refund panic")
+	}
+	if termErr == nil {
+		t.Fatal("expected semanticTerminalErr recorded on interrupted refund")
+	}
+	if completed != 0 {
+		t.Fatalf("interrupted refund was reported as completed: semanticCompleted=%d want 0", completed)
+	}
+	if !c.hasPendingSemanticCleanup() {
+		t.Fatal("expected hasPendingSemanticCleanup() == true after interrupted refund")
+	}
+	if jErr := db.joinSemanticCleanupFrontier(); jErr == nil {
+		t.Fatal("expected joinSemanticCleanupFrontier to return error after interrupted refund")
+	}
+	stats := make(map[string]string)
+	db.cowStatsInto(stats)
+	if stats["treedb.cache.cow.semantic_failed"] != "1" {
+		t.Fatalf("expected semantic_failed=1 in cow stats, got %q", stats["treedb.cache.cow.semantic_failed"])
+	}
+	if stats["treedb.cache.cow.semantic_pending"] != "2" {
+		t.Fatalf("expected semantic_pending=2 in cow stats, got %q", stats["treedb.cache.cow.semantic_pending"])
+	}
+
+	// Drain untouched suffix s1; interrupted refund must NOT replay and
+	// terminal close check must refuse to refund c.lease.
+	db.drainSemanticCleanup()
+	if s1.calls != 1 || refund.calls.Load() != 1 {
+		t.Fatalf("unexpected calls after suffix drain: s1=%d refund=%d", s1.calls, refund.calls.Load())
+	}
+	if c.semanticCompleted.Load() != 1 {
+		t.Fatalf("expected only s1 completed: semanticCompleted=%d want 1", c.semanticCompleted.Load())
+	}
+	c.readClosed.Store(true)
+	c.semanticMu.Lock()
+	c.closeCleanupDone = true
+	c.semanticMu.Unlock()
+	c.activeCuts.Store(0)
+	if term, ready := db.semanticCleanupTerminalState(); !term || !ready {
+		t.Fatalf("expected terminal close state, got term=%t ready=%t", term, ready)
+	}
+	c.semanticMu.Lock()
+	leaseStillHeld := c.lease != nil
+	c.semanticMu.Unlock()
+	if !leaseStillHeld {
+		t.Fatal("semanticCleanupTerminalState refunded c.lease despite interrupted refund terminal error")
+	}
 }

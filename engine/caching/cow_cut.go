@@ -543,6 +543,7 @@ type cowCache struct {
 	reservationDrainFloor                                                                          atomic.Uint64
 	nativePressureRemembered                                                                       bool
 	semanticHead, semanticTail, semanticFailed                                                     *rootpublication.SemanticCleanup
+	semanticTerminalErr                                                                            error
 	semanticRunning, semanticStopped, closeCleanupDone                                             bool
 	semanticWakePending                                                                            atomic.Bool
 	flushWake                                                                                      chan struct{}

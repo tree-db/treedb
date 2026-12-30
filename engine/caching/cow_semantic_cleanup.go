@@ -85,7 +85,7 @@ func (c *cowCache) finishSemanticStateRelease(semantic, frozen, projection *root
 	c.enqueueSemanticLocked(projection)
 	// Enqueue MUST precede the last cut leaving the terminal predicate.
 	remaining := c.activeCuts.Add(-1)
-	if c.flushWake == nil && c.closeCleanupDone && c.readClosed.Load() && c.activeCuts.Load() == 0 && c.semanticHead == nil && c.semanticFailed == nil && !c.semanticRunning && (c.prefix == nil || !c.prefix.AcceptedCleanupFailed()) {
+	if c.flushWake == nil && c.closeCleanupDone && c.readClosed.Load() && c.activeCuts.Load() == 0 && c.semanticHead == nil && c.semanticFailed == nil && c.semanticTerminalErr == nil && !c.semanticRunning && (c.prefix == nil || !c.prefix.AcceptedCleanupFailed()) {
 		refund = c.lease
 		c.lease = nil
 	}
@@ -240,15 +240,17 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 	var cur, next *rootpublication.SemanticCleanup
 	curParked := false
 	curCounted := false
+	completing := false
 	batchDone := false
 	defer func() {
 		if batchDone {
 			return
 		}
 		// Unwind safety: park the interrupted record (if not already parked
-		// or completed) so its destructor is never replayed, and restore the
-		// untouched FIFO suffix back to the front of c.semanticHead so no
-		// queued records are lost.
+		// or completed) so its destructor is never replayed, or record a
+		// terminal error without incrementing semanticCompleted if the final
+		// refund completion itself unwound, and restore the untouched FIFO
+		// suffix back to the front of c.semanticHead.
 		var unwindErr error
 		c.semanticMu.Lock()
 		if cur != nil && !curParked {
@@ -262,8 +264,19 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 				c.prefix.PoisonAccepted(unwindErr)
 			}
 			curParked = true
-		}
-		if !curCounted {
+			if !curCounted {
+				c.semanticCompleted.Add(1)
+				curCounted = true
+			}
+		} else if completing && !curCounted && !curParked {
+			if c.semanticTerminalErr == nil {
+				c.semanticTerminalErr = rootpublication.ErrDurableRootOwnership
+			}
+			unwindErr = c.semanticTerminalErr
+			if c.prefix != nil {
+				c.prefix.PoisonAccepted(unwindErr)
+			}
+		} else if !curCounted {
 			c.semanticCompleted.Add(1)
 			curCounted = true
 		}
@@ -293,6 +306,7 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 		cur.Next = nil
 		curParked = false
 		curCounted = false
+		completing = false
 		// Guard actual destruction AND the synchronous NotifyError callback. Close
 		// from this caller must refuse before public/cache waits on this worker.
 		var completion rootpublication.SemanticCleanupCompletion
@@ -347,7 +361,9 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 		// The record can be embedded in the refunded EngineVersion. No record
 		// or Work access may follow completion of the independent receipt.
 		cur = nil
+		completing = true
 		completion.Complete()
+		completing = false
 		// Seq-cst publish of completion BEFORE checking semanticWaitersAtomic
 		// pairs with waiter Add(+1) BEFORE checking semanticCompleted.Load(),
 		// giving zero missed wakeups and zero per-record mutex locks when no
@@ -374,7 +390,7 @@ func (c *cowCache) hasPendingSemanticCleanup() bool {
 		return false
 	}
 	c.semanticMu.Lock()
-	pending := c.semanticCompleted.Load() < c.semanticEnqueued || c.semanticFailed != nil
+	pending := c.semanticCompleted.Load() < c.semanticEnqueued || c.semanticFailed != nil || c.semanticTerminalErr != nil
 	c.semanticMu.Unlock()
 	return pending
 }
@@ -409,6 +425,9 @@ func (db *DB) joinSemanticCleanupFrontierContext(ctx context.Context) error {
 	for {
 		if c.semanticFailed != nil {
 			return c.semanticFailed.Err
+		}
+		if c.semanticTerminalErr != nil {
+			return c.semanticTerminalErr
 		}
 		if c.semanticCompleted.Load() >= target {
 			return nil
@@ -445,7 +464,7 @@ func (db *DB) semanticCleanupTerminalState() (terminal, closeReady bool) {
 	c.semanticCond.Broadcast()
 	var refund *memtable.COWExternalLease
 	// Failed original work remains in terminal custody and keeps its charge.
-	if c.semanticFailed == nil && (c.prefix == nil || !c.prefix.AcceptedCleanupFailed()) {
+	if c.semanticFailed == nil && c.semanticTerminalErr == nil && (c.prefix == nil || !c.prefix.AcceptedCleanupFailed()) {
 		refund = c.lease
 		c.lease = nil
 	}

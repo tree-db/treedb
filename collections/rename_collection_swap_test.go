@@ -6563,11 +6563,36 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			// target while persisting RequiresRLS=true.
 			mgrReopen.SetCollectionRLSPolicy("cm_bak_clone_src", RLSPolicy{Enabled: true, TenantField: "tenant"})
 			if _, err := mgrReopen.SwapCollections([]CollectionSwapSpec{{
-				Target:      "cm_rb_pub_tgt",
-				Replacement: "cm_bak_clone_src",
-				Backup:      "cm_rb_pub_bak2",
+				Target:                         "cm_rb_pub_tgt",
+				Replacement:                    "cm_bak_clone_src",
+				Backup:                         "cm_rb_pub_bak2",
+				ClearReplacementRLSIncarnation: 999,
 			}}); !errors.Is(err, ErrRLSDenied) {
-				t.Fatalf("swap policy-protected public replacement into unprotected target err = %v, want ErrRLSDenied", err)
+				t.Fatalf("swap policy-protected public replacement (even with ClearReplacementRLSIncarnation) into unprotected target err = %v, want ErrRLSDenied", err)
+			}
+			// Codex PRRT_kwDOWSOVKs7Ke2HL: Unprotected target swapped with an explicit
+			// BackupRLSPolicy must return to openable (RequiresRLS=false) after rollback.
+			if _, err := mgrReopen.CreateCollection(&CollectionMeta{
+				Name:    "cm_rb_bakpol_src",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection cm_rb_bakpol_src: %v", err)
+			}
+			bakPol := RLSPolicy{Enabled: true, TenantField: "tenant"}
+			rbBakPolFwd, err := mgrReopen.SwapCollections([]CollectionSwapSpec{{
+				Target:          "cm_rb_pub_tgt",
+				Replacement:     "cm_rb_bakpol_src",
+				Backup:          "cm_rb_bakpol_bak",
+				BackupRLSPolicy: &bakPol,
+			}})
+			if err != nil || !rbBakPolFwd.Published {
+				t.Fatalf("forward swap with explicit BackupRLSPolicy = (%+v, %v)", rbBakPolFwd, err)
+			}
+			if rbBakPolRev, rbErr := mgrReopen.RollbackSwappedCollections(rbBakPolFwd.Installed, false); rbErr != nil || !rbBakPolRev.Published {
+				t.Fatalf("RollbackSwappedCollections(explicit BackupRLSPolicy) = (%+v, %v)", rbBakPolRev, rbErr)
+			}
+			if _, err := mgrReopen.OpenCollection("cm_rb_pub_tgt"); err != nil {
+				t.Fatalf("OpenCollection(cm_rb_pub_tgt) after rollback of explicit BackupRLSPolicy err = %v, want nil", err)
 			}
 			if _, err := mgrReopen.CreateCollection(&CollectionMeta{
 				Name:    "cm_pol_dest",

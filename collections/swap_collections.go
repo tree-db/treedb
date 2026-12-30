@@ -120,6 +120,7 @@ type CollectionSwapSpec struct {
 	requireTargetRLS               bool
 	overrideTargetRLS              bool
 	targetRequiresRLS              bool
+	origTargetHadRLSPolicy         bool
 }
 
 // CaptureCollectionFreshness returns a point-in-time freshness token for name
@@ -301,19 +302,30 @@ func prepareSwapSpecsForReplacementRLS(owner *CollectionManager, swaps []Collect
 		return swaps, nil
 	}
 	var cloned []CollectionSwapSpec
+	ensureCloned := func() {
+		if cloned == nil {
+			cloned = append([]CollectionSwapSpec(nil), swaps...)
+		}
+	}
 	for i, spec := range swaps {
-		if spec.overrideTargetRLS || spec.ReplacementLease != nil || spec.ClearReplacementRLSIncarnation != 0 {
+		targetPolEnabled := owner.CollectionRLSPolicy(spec.Target).Enabled
+		if targetPolEnabled {
+			ensureCloned()
+			cloned[i].origTargetHadRLSPolicy = true
+		}
+		// Never exempt based on the caller-supplied ClearReplacementRLSIncarnation
+		// hint: hasExplicitPublicRLSPolicy already distinguishes explicit public
+		// SetCollectionRLSPolicy bindings from verified temporary swap-backup bindings.
+		if spec.overrideTargetRLS || spec.ReplacementLease != nil {
 			continue
 		}
 		if !owner.hasExplicitPublicRLSPolicy(spec.Replacement) {
 			continue
 		}
-		if !owner.CollectionRLSPolicy(spec.Target).Enabled {
+		if !targetPolEnabled {
 			return nil, fmt.Errorf("%w: cannot swap RLS-protected replacement %q into target %q without an enabled RLS policy", ErrRLSDenied, spec.Replacement, spec.Target)
 		}
-		if cloned == nil {
-			cloned = append([]CollectionSwapSpec(nil), swaps...)
-		}
+		ensureCloned()
 		cloned[i].requireTargetRLS = true
 	}
 	if cloned != nil {
@@ -1802,7 +1814,7 @@ func loadAndBuildLegacySwapEntries(
 			native:                 false,
 			db:                     m.backingDB(),
 			replacementWasPrivate:  item.replCat.meta.PrivateStaging || spec.ReplacementLease != nil,
-			origTargetRequiresRLS:  item.targetCat.meta.RequiresRLS || (i < len(capturedBackupPolicies) && capturedBackupPolicies[i].Enabled),
+			origTargetRequiresRLS:  item.targetCat.meta.RequiresRLS || spec.origTargetHadRLSPolicy,
 			legacyIncarnation:      replInc,
 			legacyPrimaryRoot:      installedCat.rootID(installedCat.primaryRootName),
 			legacyCatalogHash:      catHash,
@@ -2463,7 +2475,7 @@ func prepareNativeSwapInputsAndEffects(
 			native:                true,
 			db:                    db,
 			replacementWasPrivate: in.replacement.schema.meta.PrivateStaging || in.spec.ReplacementLease != nil,
-			origTargetRequiresRLS: in.target.schema.meta.RequiresRLS || (i < len(capturedBackupPolicies) && capturedBackupPolicies[i].Enabled),
+			origTargetRequiresRLS: in.target.schema.meta.RequiresRLS || in.spec.origTargetHadRLSPolicy,
 			nativeIncarnation:     in.replacement.incarnation,
 			nativeDocGen:          in.replacement.documentGeneration,
 			nativeSchemaHash:      schemaHash,

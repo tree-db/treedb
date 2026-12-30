@@ -188,12 +188,24 @@ func planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(
 		curNeedsRecompress = false
 	}
 	for _, cand := range candidates {
+		if maxWindowMemBytes > 0 && estimateWindowMem != nil && len(cur) == 0 && estimateWindowMem(cand.rows, cand.inputBytes) > maxWindowMemBytes {
+			if cand.recompress {
+				return nil, false, fmt.Errorf("collections: insert-only recompression singleton generation=%d (%d rows, %d input bytes) exceeds window memory budget %d bytes", cand.generation, cand.rows, cand.inputBytes, maxWindowMemBytes)
+			}
+			continue
+		}
 		nextRows := curRows + cand.rows
 		nextInputBytes := saturatingAddNonNegativeInt64(curInputBytes, cand.inputBytes)
 		exceedsRows := nextRows > targetRows
 		exceedsMem := maxWindowMemBytes > 0 && estimateWindowMem != nil && estimateWindowMem(nextRows, nextInputBytes) > maxWindowMemBytes
 		if len(cur) > 0 && (exceedsRows || exceedsMem) {
 			flush()
+			if maxWindowMemBytes > 0 && estimateWindowMem != nil && estimateWindowMem(cand.rows, cand.inputBytes) > maxWindowMemBytes {
+				if cand.recompress {
+					return nil, false, fmt.Errorf("collections: insert-only recompression singleton generation=%d (%d rows, %d input bytes) exceeds window memory budget %d bytes", cand.generation, cand.rows, cand.inputBytes, maxWindowMemBytes)
+				}
+				continue
+			}
 		}
 		cur = append(cur, cand.generation)
 		curRows += cand.rows
@@ -3082,7 +3094,10 @@ func (c *Collection) columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx contex
 	if maxWindowsPerCommit <= 0 {
 		maxWindowsPerCommit = DefaultMaxInsertOnlyMergeWindowsPerCommit
 	}
-	memBudget := resolveInsertOnlyMergeWindowMemoryBudgetBytes(opts.WindowMemoryBudgetBytes)
+	memBudget := opts.WindowMemoryBudgetBytes
+	if memBudget <= 0 {
+		memBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
+	}
 
 	type waveCandidate struct {
 		windowIdx     int

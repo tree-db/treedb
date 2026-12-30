@@ -660,7 +660,7 @@ func TestGlobalSortMerge_LargerPartsReducePartCountAndDictBytes(t *testing.T) {
 			docs := make([][]byte, rowsPerPart)
 			for i := 0; i < rowsPerPart; i++ {
 				seq++
-				k0 := int64((seq*2654435761)>>16) % 1024
+				k0 := int64((int64(seq)*2654435761)>>16) % 1024
 				k1 := int64(seq)
 				m0 := int64(seq % 997)
 				s0 := vocabA[(seq*7+p*13)%len(vocabA)]
@@ -878,6 +878,16 @@ func TestInsertOnlyAutoWindowPlan_MaterializerAndMemoryBudgetBounds(t *testing.T
 	}
 	if len(oversizedWideWins) != 0 {
 		t.Fatalf("expected oversized wide fallback parts (>512MiB each) not to merge, got %v", oversizedWideWins)
+	}
+	// Over-budget recompression singleton must return an explicit error rather than
+	// enqueueing an oversized window.
+	if _, _, err := planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(oversizedWideRecs, targetWideFB, true, nil, maxMemWideFB, estWideFB); err == nil {
+		t.Fatalf("expected over-budget recompression singleton to return error")
+	}
+	// Cgroup-aware auto budget caps insert-only worker selection below host RAM.
+	cgBudget := resolveGlobalSortRawAutoTotalBudgetBytesWithInputs(96<<30, 8<<30)
+	if got := resolveInsertOnlyMergeWindowWorkers(8, 4, 1<<30, cgBudget); got != 2 {
+		t.Fatalf("cgroup-capped workers=%d want 2 (budget=%d MiB)", got, cgBudget>>20)
 	}
 
 	wideRecs := makeSyntheticManifestRecordsForAutoWindowTest(t, 10, 5_000, 256<<10, 1<<20)
@@ -1162,7 +1172,7 @@ func BenchmarkGlobalSortCompactPartSizingComparison(b *testing.B) {
 					docs := make([][]byte, rowsPerPart)
 					for i := 0; i < rowsPerPart; i++ {
 						seq++
-						k0 := int64((seq*2654435761)>>16) % 1024
+						k0 := int64((int64(seq)*2654435761)>>16) % 1024
 						k1 := int64(seq)
 						ids[i] = []byte(fmt.Sprintf("id-%07d", seq))
 						docs[i] = []byte(fmt.Sprintf(`{"k0":%d,"k1":%d,"s0":%q,"s1":%q}`, k0, k1, vocabA[(seq*7+p*13)%len(vocabA)], vocabB[(seq*11+p*5)%len(vocabB)]))
@@ -1194,5 +1204,117 @@ func BenchmarkGlobalSortCompactPartSizingComparison(b *testing.B) {
 			b.ReportMetric(float64(lastBytes), "tca_bytes")
 			b.ReportMetric(float64(lastBytes)/float64(totalRows), "bytes/row")
 		})
+	}
+}
+
+func TestInsertOnlyAutoTarget_ConsolidatesOver128KRows(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping >128k automatic compaction test in short mode")
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	d := openGlobalSortCompactTestDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	col := i6FastCompactBuildCollection(t, mgr, "auto_over_128k", true, []i6FastCompactColSpec{
+		{name: "k0", vt: string(ColumnStoreValueInt64)},
+		{name: "k1", vt: string(ColumnStoreValueInt64)},
+	}, nil)
+
+	const (
+		inputParts  = 4
+		rowsPerPart = 35_000
+		totalRows   = inputParts * rowsPerPart // 140,000 > 128,000
+	)
+	seq := 0
+	for p := 0; p < inputParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			seq++
+			ids[i] = []byte(fmt.Sprintf("id-%07d", seq))
+			docs[i] = []byte(fmt.Sprintf(`{"k0":%d,"k1":%d}`, int64(seq%1024), int64(seq)))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(part=%d): %v", p, err)
+		}
+	}
+	// With globalSortAutoTargetDesiredParts=32, automatic TargetMergedPartRows=0
+	// keeps targetRows=128,000 for 140,000 total rows (merging 3x35k -> 105k
+	// and leaving 35k), while a >=4.2M-row table scales targetRows above 128,000.
+	cols := []ColumnStoreColumn{
+		{Name: "k0", ValueType: ColumnStoreValueInt64},
+		{Name: "k1", ValueType: ColumnStoreValueInt64},
+	}
+	autoTargetLarge := resolveAutoTargetMergedPartRowsWithInputs(5_000_000, cols, 1<<30, 0)
+	if autoTargetLarge <= DefaultTargetMergedPartRows {
+		t.Fatalf("autoTargetLarge=%d want > %d", autoTargetLarge, DefaultTargetMergedPartRows)
+	}
+	largeRecs := makeSyntheticManifestRecordsForAutoWindowTest(t, inputParts, rowsPerPart, 16<<10, 16<<10)
+	largeWins, hasMut, err := planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(
+		largeRecs,
+		autoTargetLarge,
+		false,
+		nil,
+		1<<30,
+		func(rows int, inputAssetBytes int64) int64 {
+			return estimateInsertOnlyCompactBucketWindowMemoryBytes(rows, cols, inputAssetBytes)
+		},
+	)
+	if err != nil || hasMut || len(largeWins) != 1 || len(largeWins[0]) != inputParts {
+		t.Fatalf("expected 1 window of %d gens for autoTargetLarge=%d, got wins=%v hasMut=%v err=%v",
+			inputParts, autoTargetLarge, largeWins, hasMut, err)
+	}
+
+	stats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:    true,
+		WindowMemoryBudgetBytes: 1 << 30,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(auto): %v", err)
+	}
+	if !stats.Compacted || stats.RowsCompacted != totalRows {
+		t.Fatalf("unexpected auto compact stats: %+v (want compacted=true rows=%d)", stats, totalRows)
+	}
+	partsAuto, err := col.InspectTypedColumnPartMetadata(ctx)
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(auto): %v", err)
+	}
+	if len(partsAuto) != 2 || partsAuto[0].Rows != 105_000 || partsAuto[1].Rows != 35_000 {
+		t.Fatalf("partsAuto=%+v want [105000, 35000]", partsAuto)
+	}
+
+	// Consolidate the same 140,000 rows using autoTargetLarge (>128,000) to
+	// verify end-to-end publication and readback of a >128,000-row part.
+	stats, err = col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:    true,
+		TargetMergedPartRows:    autoTargetLarge,
+		WindowMemoryBudgetBytes: 1 << 30,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(autoTargetLarge=%d): %v", autoTargetLarge, err)
+	}
+	if !stats.Compacted || stats.RowsCompacted != totalRows {
+		t.Fatalf("unexpected compact stats: %+v (want compacted=true rows=%d)", stats, totalRows)
+	}
+	partsAfter, err := col.InspectTypedColumnPartMetadata(ctx)
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata: %v", err)
+	}
+	if len(partsAfter) != 1 || partsAfter[0].Rows != totalRows {
+		t.Fatalf("partsAfter=%+v want 1 part with %d rows (totalRows=%d > 128000)", partsAfter, totalRows, totalRows)
+	}
+	metaRes, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggMin, Column: "k1"},
+		{Op: ColumnMetadataAggMax, Column: "k1"},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates: %v", err)
+	}
+	if metaRes.Values[0].Int64 != totalRows || metaRes.Values[1].Int64 != 1 || metaRes.Values[2].Int64 != totalRows {
+		t.Fatalf("unexpected post-compaction aggregates: %+v", metaRes.Values)
 	}
 }

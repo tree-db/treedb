@@ -389,7 +389,20 @@ func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (ty
 	liveParts := len(livePartGens)
 	partCompactionNeeded := mutationParts > 0
 	if !partCompactionNeeded && liveParts > DefaultTypedStorageCompactPartThreshold {
-		windows, hasMut, err := planInsertOnlyCompactionMergeWindows(records, 0, false)
+		useCompactBucketMerge := false
+		if len(cfg.AggregateMetadata) == 0 && columnStoreHasTypedColumnPartOwners(*cfg) {
+			if _, expectedRowCols, _, routeErr := (columnStoreCompactionState{cfg: *cfg}).buildInsertOnlyColumnRoutes(); routeErr == nil && expectedRowCols == 0 {
+				useCompactBucketMerge = true
+			}
+		}
+		targetRows, maxWindowMemBytes, estimateWindowMem := resolveInsertOnlyAutoWindowPlanParamsWithInputs(
+			manifest.RowCount,
+			cfg.Columns,
+			useCompactBucketMerge,
+			0,
+			resolveGlobalSortRawAutoTotalBudgetBytes(),
+		)
+		windows, hasMut, err := planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(records, targetRows, false, nil, maxWindowMemBytes, estimateWindowMem)
 		if err != nil {
 			return typedStorageManifestSummary{}, err
 		}

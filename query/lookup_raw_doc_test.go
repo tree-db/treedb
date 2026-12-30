@@ -4819,5 +4819,63 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		if _, err := cpExpandTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("docExpandPlan tight budget err = %v, want ErrMemoryLimitExceeded", err)
 		}
+
+		// Review 6567028094 cross-file findings:
+		// 1. Non-indexed top-N scan on TemplateV1 with structured filter/sort field
+		//    must enforce MaxMemoryBytes before expanding oversized TemplateV1 docs.
+		// 2. Parallel lookup fallback with structured TemplateV1 foreign key (array)
+		//    must enforce MaxMemoryBytes before matching even when no local key matches.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar656702_tpl_big",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar656702_tpl_big: %v", err)
+		}
+		tplBigCol, _ := mgr.OpenCollection("ar656702_tpl_big")
+		bigTplJSON := []byte(fmt.Sprintf(`{"tags":["no_match"],"rank":1,"pad":%q}`, strings.Repeat("P", 12000)))
+		encBigTpl, err := collections.EncodeTemplateV1DocumentJSON(bigTplJSON)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON(big): %v", err)
+		}
+		if _, err := tplBigCol.Insert([]byte("b1"), encBigTpl); err != nil {
+			t.Fatalf("insert tplBigCol: %v", err)
+		}
+		topNBigPlan := query.QueryPlan{
+			CollectionName: "ar656702_tpl_big",
+			Filter:         query.Eq(query.Field("tags"), query.Lit(query.StringValue("match_none"))),
+			OrderBy:        []query.OrderBySpec{{Field: "rank", Desc: false}},
+			Limit:          1,
+		}
+		cpTopNTight, err := query.Compile(tplBigCol, mgr, topNBigPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsMongo,
+			MaxMemoryBytes: 2048,
+		})
+		if err != nil {
+			t.Fatalf("Compile topNBigPlan: %v", err)
+		}
+		if _, err := cpTopNTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("topNBigPlan tight budget err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		lkBigPlan := query.QueryPlan{
+			CollectionName: "ar656655_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar656702_tpl_big",
+				LocalField:        "fk",
+				ForeignField:      "tags",
+				As:                "m",
+				JoinKind:          query.JoinInner,
+			},
+		}
+		cpLkBigTight, err := query.Compile(lkLeft, mgr, lkBigPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsMongo,
+			MaxMemoryBytes: 2048,
+		})
+		if err != nil {
+			t.Fatalf("Compile lkBigPlan: %v", err)
+		}
+		if _, err := cpLkBigTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("lkBigPlan tight budget err = %v, want ErrMemoryLimitExceeded", err)
+		}
 	})
 }

@@ -1364,7 +1364,31 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				mu          sync.Mutex
 				workerHeaps = make([]*queryTopKHeap, workers)
 			)
-			err := cp.col.ScanBorrowedDocumentsParallel(ctx, collections.ParallelRowScanOptions{Workers: workers}, func(workerID int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
+			topNScanOpts := collections.ParallelRowScanOptions{Workers: workers}
+			if maxMem > 0 {
+				topNScanOpts.MaxRLSMaterializeBytes = func() (int64, error) {
+					return maxMem, nil
+				}
+				topNScanOpts.AdmitRLSMaterializeBytes = func(delta int64) error {
+					if delta == 0 {
+						return nil
+					}
+					if delta < 0 {
+						heapMem.Add(delta)
+						return nil
+					}
+					for {
+						cur := heapMem.Load()
+						if cur+delta > maxMem {
+							return ErrMemoryLimitExceeded
+						}
+						if heapMem.CompareAndSwap(cur, cur+delta) {
+							return nil
+						}
+					}
+				}
+			}
+			err := cp.col.ScanBorrowedDocumentsParallel(ctx, topNScanOpts, func(workerID int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
 				var proj *collections.RowFieldProjector
 				if baseProj != nil {
 					var pErr error
@@ -1394,6 +1418,46 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				localHeap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &heapMem)
 				keyBuf := make([]Value, len(cp.lateMatOrderBy))
 				var localScanned int64
+				var candReserved int64
+				releaseCandReserved := func() {
+					if candReserved > 0 {
+						heapMem.Add(-candReserved)
+						candReserved = 0
+					}
+				}
+				defer releaseCandReserved()
+				var candBudget *lookupMemBudget
+				if maxMem > 0 {
+					candBudget = &lookupMemBudget{
+						charge: func(want int64) error {
+							if want <= 0 {
+								return nil
+							}
+							for {
+								cur := heapMem.Load()
+								if cur+want > maxMem {
+									return ErrMemoryLimitExceeded
+								}
+								if heapMem.CompareAndSwap(cur, cur+want) {
+									candReserved += want
+									return nil
+								}
+							}
+						},
+						release: func(n int64) {
+							if n > 0 {
+								if n > candReserved {
+									n = candReserved
+								}
+								heapMem.Add(-n)
+								candReserved -= n
+							}
+						},
+						remaining: func() int64 {
+							return maxMem - heapMem.Load()
+						},
+					}
+				}
 
 				for {
 					if localScanned&1023 == 0 {
@@ -1403,6 +1467,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 					}
 					rec, ok, err := next()
 					if err != nil {
+						if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+							return ErrMemoryLimitExceeded
+						}
 						return err
 					}
 					if !ok {
@@ -1426,8 +1493,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 										return mErr
 									}
 								}
-								v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+								v, sErr := extractLookupStructuredFieldValueBounded(docFmt, rec.Document, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, candBudget)
 								if sErr != nil {
+									releaseCandReserved()
 									return sErr
 								}
 								scratch.Tuple[pi] = v
@@ -1443,9 +1511,11 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 					if cp.lateMatFilter != nil {
 						ok, err := cp.lateMatFilter.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 						if err != nil {
+							releaseCandReserved()
 							return err
 						}
 						if !ok {
+							releaseCandReserved()
 							scratch.RowArena.Reset()
 							continue
 						}
@@ -1453,11 +1523,14 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 					for oi, ob := range cp.lateMatOrderBy {
 						v, err := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 						if err != nil {
+							releaseCandReserved()
 							return err
 						}
 						keyBuf[oi] = v
 					}
-					if err := localHeap.consider(rec.ID, keyBuf); err != nil {
+					err = localHeap.consider(rec.ID, keyBuf)
+					releaseCandReserved()
+					if err != nil {
 						return err
 					}
 					scratch.RowArena.Reset()

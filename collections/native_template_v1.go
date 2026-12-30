@@ -1296,6 +1296,28 @@ func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, r
 	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)
 }
 
+func (r *NativeJSONRead) templateJSONLenWithMaxBytes(document []byte, maxBytes int64) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.closing || r.failure != nil {
+		return 0, backenddb.ErrClosed
+	}
+	var measureLease nativeResizableTempLease
+	if err := measureLease.acquire(r.capture.NativeAllocator()); err != nil {
+		return 0, err
+	}
+	defer measureLease.close()
+	measureResolver := nativeCachedTemplateResolver{read: r, admit: measureLease.admit, measureOnly: true}
+	exactLen, err := templateV1StoredDocumentJSONLen(document, &measureResolver, maxBytes)
+	if err != nil {
+		return 0, err
+	}
+	if maxBytes > 0 && exactLen > maxBytes {
+		return 0, ErrIndexedRawDocBudgetExceeded
+	}
+	return exactLen, nil
+}
+
 func (r *NativeJSONRead) templateJSONAppendWithMaxBytes(dst, document []byte, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		return r.templateJSONAppend(dst, document)

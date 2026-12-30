@@ -7103,6 +7103,9 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if _, err := brCol.Insert([]byte("top_arr"), []byte(`{"id":3,"items":[{"name":"top_array"}]}`)); err != nil {
 			t.Fatalf("insert top_arr: %v", err)
 		}
+		if _, err := brCol.Insert([]byte("esc_arr"), []byte(`{"id":4,"payload":{"a\"b":[7]}}`)); err != nil {
+			t.Fatalf("insert esc_arr: %v", err)
+		}
 		var combinedArr, splitArr, literalKey, topCombined string
 		if err := db.QueryRow(`SELECT _doc -> 'payload' -> 'items[0]' ->> 'name', _doc -> 'payload' -> 'items' -> '[0]' ->> 'name' FROM ar656655_bracket_arrows WHERE id = 1`).Scan(&combinedArr, &splitArr); err != nil {
 			t.Fatalf("arrow array indexing: %v", err)
@@ -7121,6 +7124,13 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		if topCombined != "top_array" {
 			t.Fatalf("top-level arrow combined bracket key got %q, want top_array", topCombined)
+		}
+		var escArrElem int
+		if err := db.QueryRow(`SELECT _doc -> 'payload' ->> 'a"b[0]' FROM ar656655_bracket_arrows WHERE id = 4`).Scan(&escArrElem); err != nil {
+			t.Fatalf("escaped key combined bracket indexing: %v", err)
+		}
+		if escArrElem != 7 {
+			t.Fatalf("escaped key combined bracket indexing got %d, want 7", escArrElem)
 		}
 	})
 }

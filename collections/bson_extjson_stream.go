@@ -295,6 +295,25 @@ func (e *bsonExtJSONEmitter) writeJSONStringBytes(s []byte) error {
 			segStart = i
 			continue
 		}
+		if r == '\u2028' || r == '\u2029' {
+			if segStart < i {
+				if err := e.writeBytes(s[segStart:i]); err != nil {
+					return err
+				}
+			}
+			if r == '\u2028' {
+				if err := e.writeString(`\u2028`); err != nil {
+					return err
+				}
+			} else {
+				if err := e.writeString(`\u2029`); err != nil {
+					return err
+				}
+			}
+			i += size
+			segStart = i
+			continue
+		}
 		i += size
 	}
 	if segStart < len(s) {
@@ -523,7 +542,7 @@ func (e *bsonExtJSONEmitter) drainStack(stack []bsonExtJSONFrame) error {
 }
 
 func appendBSONFloatString(dst []byte, f float64) []byte {
-	dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+	dst = strconv.AppendFloat(dst, f, 'G', -1, 64)
 	hasDotOrExp := false
 	for _, c := range dst {
 		if c == '.' || c == 'e' || c == 'E' {

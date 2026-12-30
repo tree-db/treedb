@@ -2271,11 +2271,25 @@ func (cp *CompiledPlan) applyLookupWithMem(
 				}
 				if maxMem > 0 {
 					scanOpts.MaxRLSMaterializeBytes = func() (int64, error) {
-						rem := maxMem - totalMem.Load()
-						if rem <= 0 {
-							return 0, ErrMemoryLimitExceeded
+						return maxMem, nil
+					}
+					scanOpts.AdmitRLSMaterializeBytes = func(delta int64) error {
+						if delta == 0 {
+							return nil
 						}
-						return rem, nil
+						if delta < 0 {
+							totalMem.Add(delta)
+							return nil
+						}
+						for {
+							cur := totalMem.Load()
+							if cur+delta > maxMem {
+								return ErrMemoryLimitExceeded
+							}
+							if totalMem.CompareAndSwap(cur, cur+delta) {
+								return nil
+							}
+						}
 					}
 				}
 			}
@@ -2331,71 +2345,10 @@ func (cp *CompiledPlan) applyLookupWithMem(
 							localDocs++
 						}
 					}
-					if foreignRLSEnforced {
-						checkDoc := rec.Document
-						if foreignFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
-							var matErr error
-							if maxMem > 0 {
-								rem := maxMem - totalMem.Load()
-								if rem <= 0 {
-									return ErrMemoryLimitExceeded
-								}
-								scratch.JSONBuf, matErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.JSONBuf[:0], checkDoc, rem)
-								if errors.Is(matErr, collections.ErrIndexedRawDocBudgetExceeded) {
-									scratch.JSONBuf = nil
-									return ErrMemoryLimitExceeded
-								}
-								checkDoc = scratch.JSONBuf
-							} else {
-								checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
-							}
-							if matErr != nil {
-								return matErr
-							}
-						}
-						allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
-						if rlsErr != nil {
-							return rlsErr
-						}
-						if !allowed {
-							continue
-						}
-					}
-					n++
-					_, err = proj.Extract(rec.Document, scratch.Projected)
-					if err != nil {
-						return err
-					}
-					var fk Value
-					if scratch.Projected[0].Kind == collections.ProjectedScalarOther {
-						fk, err = extractStructuredFieldValue(foreignFmt, rec.Document, spec.ForeignField, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
-						if err != nil {
-							return err
-						}
-					} else {
-						fk = ValueFromProjectedScalar(scratch.Projected[0])
-					}
-					if cp.opts.NullSemantics == NullSemanticsSQL && fk.IsNullOrMissing() {
-						scratch.RowArena.Reset()
-						continue
-					}
-					// Only retain foreign rows whose join key is needed by at least one local row!
-					needed := checkKeyNeeded(fk)
-					if !needed && cp.opts.NullSemantics == NullSemanticsMongo && fk.Kind == KindArray {
-						for _, elem := range fk.Elems {
-							if checkKeyNeeded(elem) {
-								needed = true
-								break
-							}
-						}
-					}
-					if !needed {
-						scratch.RowArena.Reset()
-						continue
-					}
-					// Reserve against shared totalMem before materializing full
-					// objects or cloning RawBSONDocAs so concurrent scan workers
-					// cannot oversubscribe MaxMemoryBytes.
+					// Reserve against shared totalMem before decoding structured
+					// foreign keys, fallback RLS materialization, full objects,
+					// or cloning RawBSONDocAs so concurrent scan workers cannot
+					// oversubscribe MaxMemoryBytes.
 					var reserved int64
 					reserveShared := func(want int64) error {
 						if maxMem <= 0 || want <= 0 {
@@ -2435,6 +2388,92 @@ func (cp *CompiledPlan) applyLookupWithMem(
 								return maxMem - totalMem.Load()
 							},
 						}
+					}
+					if foreignRLSEnforced && !countedInRLS.Load() {
+						checkDoc := rec.Document
+						if foreignFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
+							var matErr error
+							if maxMem > 0 {
+								rem := maxMem - totalMem.Load()
+								if rem <= 0 {
+									releaseReserved()
+									return ErrMemoryLimitExceeded
+								}
+								exactLen, lenErr := mat.MaterializedJSONLen(checkDoc, rem)
+								if lenErr != nil {
+									releaseReserved()
+									if errors.Is(lenErr, collections.ErrIndexedRawDocBudgetExceeded) {
+										return ErrMemoryLimitExceeded
+									}
+									return lenErr
+								}
+								if err := reserveShared(exactLen); err != nil {
+									releaseReserved()
+									return err
+								}
+								scratch.JSONBuf, matErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.JSONBuf[:0], checkDoc, exactLen)
+								if errors.Is(matErr, collections.ErrIndexedRawDocBudgetExceeded) {
+									scratch.JSONBuf = nil
+									releaseReserved()
+									return ErrMemoryLimitExceeded
+								}
+								checkDoc = scratch.JSONBuf
+							} else {
+								checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+							}
+							if matErr != nil {
+								releaseReserved()
+								return matErr
+							}
+						}
+						allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
+						if rlsErr != nil {
+							releaseReserved()
+							return rlsErr
+						}
+						if !allowed {
+							releaseReserved()
+							continue
+						}
+						releaseReserved()
+					}
+					n++
+					_, err = proj.Extract(rec.Document, scratch.Projected)
+					if err != nil {
+						releaseReserved()
+						return err
+					}
+					var fk Value
+					var fkCharged int64
+					if scratch.Projected[0].Kind == collections.ProjectedScalarOther {
+						fk, err = extractLookupStructuredFieldValueBounded(foreignFmt, rec.Document, spec.ForeignField, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, workerBudget)
+						if err != nil {
+							releaseReserved()
+							return err
+						}
+						fkCharged = reserved
+					} else {
+						fk = ValueFromProjectedScalar(scratch.Projected[0])
+					}
+					if cp.opts.NullSemantics == NullSemanticsSQL && fk.IsNullOrMissing() {
+						releaseReserved()
+						scratch.RowArena.Reset()
+						continue
+					}
+					// Only retain foreign rows whose join key is needed by at least one local row!
+					needed := checkKeyNeeded(fk)
+					if !needed && cp.opts.NullSemantics == NullSemanticsMongo && fk.Kind == KindArray {
+						for _, elem := range fk.Elems {
+							if checkKeyNeeded(elem) {
+								needed = true
+								break
+							}
+						}
+					}
+					if !needed {
+						releaseReserved()
+						scratch.RowArena.Reset()
+						continue
 					}
 					var obj Value
 					if !needFullObj {
@@ -2485,7 +2524,11 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						}
 						rawBSONVal = BytesValue(bytes.Clone(rec.Document))
 					}
-					if err := reserveShared(ValueApproxBytes(fk) + int64(len(rec.ID)) + 32); err != nil {
+					fkExtra := ValueApproxBytes(fk) - fkCharged
+					if fkExtra < 0 {
+						fkExtra = 0
+					}
+					if err := reserveShared(fkExtra + int64(len(rec.ID)) + 32); err != nil {
 						releaseReserved()
 						return err
 					}

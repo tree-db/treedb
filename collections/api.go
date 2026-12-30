@@ -854,6 +854,7 @@ func materializeNativeTemplateV1JSONNoCacheWithMaxBytes(nr *NativeJSONRead, dst,
 	if nr.capture == nil || nr.closing || nr.failure != nil {
 		return nil, backenddb.ErrClosed
 	}
+	var exactLen int64
 	if maxBytes > 0 {
 		// Isolate measurement-time lookup admission from render-time admission
 		// so templates are not double-charged across the two passes.
@@ -862,7 +863,8 @@ func materializeNativeTemplateV1JSONNoCacheWithMaxBytes(nr *NativeJSONRead, dst,
 			return nil, err
 		}
 		measureBase := nativeTemplateResolver{probe: nr, tempLease: &measureLease}
-		exactLen, err := templateV1StoredDocumentJSONLen(document, &measureBase, maxBytes)
+		var err error
+		exactLen, err = templateV1StoredDocumentJSONLen(document, &measureBase, maxBytes)
 		measureLease.close()
 		if err != nil {
 			return nil, err
@@ -870,13 +872,6 @@ func materializeNativeTemplateV1JSONNoCacheWithMaxBytes(nr *NativeJSONRead, dst,
 		if exactLen > maxBytes {
 			return nil, ErrIndexedRawDocBudgetExceeded
 		}
-		if int64(cap(dst)-len(dst)) < exactLen {
-			grown := make([]byte, len(dst), len(dst)+int(exactLen))
-			copy(grown, dst)
-			dst = grown
-		}
-	} else if dst == nil {
-		dst = make([]byte, 0, len(document)*2+32)
 	}
 	var lease nativeResizableTempLease
 	if err := lease.acquire(nr.capture.NativeAllocator()); err != nil {
@@ -890,12 +885,43 @@ func materializeNativeTemplateV1JSONNoCacheWithMaxBytes(nr *NativeJSONRead, dst,
 	if err := lease.admit(amount); err != nil {
 		return nil, err
 	}
+	if maxBytes > 0 {
+		if int64(cap(dst)-len(dst)) < exactLen {
+			grown := make([]byte, len(dst), len(dst)+int(exactLen))
+			copy(grown, dst)
+			dst = grown
+		}
+	} else if dst == nil {
+		dst = make([]byte, 0, len(document)*2+32)
+	}
 	base := nativeTemplateResolver{probe: nr, tempLease: &lease}
 	wrapped := nativeNoCacheJSONTemplateResolver{
 		base:  &base,
 		admit: lease.admit,
 	}
 	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)
+}
+
+func materializeNativeTemplateV1JSONLenNoCache(nr *NativeJSONRead, document []byte, maxBytes int64) (int64, error) {
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	if nr.capture == nil || nr.closing || nr.failure != nil {
+		return 0, backenddb.ErrClosed
+	}
+	var measureLease nativeResizableTempLease
+	if err := measureLease.acquire(nr.capture.NativeAllocator()); err != nil {
+		return 0, err
+	}
+	defer measureLease.close()
+	measureBase := nativeTemplateResolver{probe: nr, tempLease: &measureLease}
+	exactLen, err := templateV1StoredDocumentJSONLen(document, &measureBase, maxBytes)
+	if err != nil {
+		return 0, err
+	}
+	if maxBytes > 0 && exactLen > maxBytes {
+		return 0, ErrIndexedRawDocBudgetExceeded
+	}
+	return exactLen, nil
 }
 
 func (r *materializerNativeTemplateResolver) lookupTemplateV1ByHashOnce(hash [32]byte) (*templateV1Template, error) {
@@ -1837,6 +1863,103 @@ func byteSlicesAlias(a, b []byte) bool {
 // allocating when maxBytes > 0 and returning ErrIndexedRawDocBudgetExceeded
 // without allocating an oversized output buffer if the exact JSON exceeds
 // maxBytes. When maxBytes <= 0 it behaves identically to MaterializeJSONInto.
+// MaterializedJSONLen computes the exact materialized JSON byte length for
+// document without allocating an output buffer. When maxBytes > 0 and the
+// length exceeds maxBytes, ErrIndexedRawDocBudgetExceeded is returned.
+func (m *StoredDocumentJSONMaterializer) MaterializedJSONLen(document []byte, maxBytes int64) (int64, error) {
+	if m == nil {
+		return 0, errCollectionNil
+	}
+	switch m.documentFormat {
+	case DocumentFormatJSON:
+		n := int64(len(document))
+		if maxBytes > 0 && n > maxBytes {
+			return 0, ErrIndexedRawDocBudgetExceeded
+		}
+		return n, nil
+	case DocumentFormatBSON:
+		raw := bson.Raw(document)
+		if err := raw.Validate(); err != nil {
+			return 0, fmt.Errorf("collections: BSON stored document: %w", err)
+		}
+		limit := maxBytes
+		if limit <= 0 {
+			limit = math.MaxInt64
+		}
+		return bsonCoreDocExtJSONLenMode([]byte(raw), limit, true)
+	case DocumentFormatTemplateV1:
+		if len(document) > 0 && document[0] == '{' {
+			n := int64(len(document))
+			if maxBytes > 0 && n > maxBytes {
+				return 0, ErrIndexedRawDocBudgetExceeded
+			}
+			return n, nil
+		}
+		if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+			prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
+			if err != nil {
+				return 0, err
+			}
+			exactLen, err := templateV1StoredDocumentJSONLen(prepared[0], nextResolver, maxBytes)
+			if err != nil {
+				return 0, err
+			}
+			if maxBytes > 0 && exactLen > maxBytes {
+				return 0, ErrIndexedRawDocBudgetExceeded
+			}
+			return exactLen, nil
+		}
+		if m.columnReconstructed && !hasTemplateV1Magic(document, templateV1StoredMagic) {
+			n := int64(len(document))
+			if maxBytes > 0 && n > maxBytes {
+				return 0, ErrIndexedRawDocBudgetExceeded
+			}
+			return n, nil
+		}
+		m.mu.Lock()
+		if nr := m.nativeRead; nr != nil {
+			defer m.mu.Unlock()
+			exactLen, err := nr.templateJSONLenWithMaxBytes(document, maxBytes)
+			if err != nil && errors.Is(err, memtable.ErrCOWCapacity) {
+				if m.releaseRetainedMemoryLocked() {
+					return materializeNativeTemplateV1JSONLenNoCache(nr, document, maxBytes)
+				}
+			}
+			return exactLen, err
+		}
+		begin := m.beginForegroundRead
+		if begin == nil {
+			defer m.mu.Unlock()
+			exactLen, err := templateV1StoredDocumentJSONLen(document, m.templateResolver, maxBytes)
+			if err != nil {
+				return 0, err
+			}
+			if maxBytes > 0 && exactLen > maxBytes {
+				return 0, ErrIndexedRawDocBudgetExceeded
+			}
+			return exactLen, nil
+		}
+		m.mu.Unlock()
+		endRead := begin()
+		defer endRead()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.templateResolver == nil {
+			return 0, errTemplateV1MissingResolver
+		}
+		exactLen, err := templateV1StoredDocumentJSONLen(document, m.templateResolver, maxBytes)
+		if err != nil {
+			return 0, err
+		}
+		if maxBytes > 0 && exactLen > maxBytes {
+			return 0, ErrIndexedRawDocBudgetExceeded
+		}
+		return exactLen, nil
+	default:
+		return 0, fmt.Errorf("collections: unsupported document format %q", m.documentFormat)
+	}
+}
+
 func (m *StoredDocumentJSONMaterializer) MaterializeJSONIntoWithMaxBytes(dst, document []byte, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		return m.MaterializeJSONInto(dst, document)
@@ -3043,10 +3166,10 @@ type collectionWriteDomain struct {
 	mutationMu             sync.Mutex
 	mutationHeld           atomic.Bool
 	pendingGenSummaryOwner atomic.Pointer[Collection]
-	mu               sync.RWMutex
-	indexedAsyncMu   sync.Mutex
-	indexedAsyncCond *sync.Cond
-	indexedAsyncRun  bool
+	mu                     sync.RWMutex
+	indexedAsyncMu         sync.Mutex
+	indexedAsyncCond       *sync.Cond
+	indexedAsyncRun        bool
 	// Protected by indexedAsyncMu: uncoordinated no-WAL sync drains pause
 	// starts and ask the worker to yield after its prepared publication.
 	indexedSyncDrainWaiters int

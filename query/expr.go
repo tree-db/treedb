@@ -2341,31 +2341,35 @@ func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena, reparse
 		// jsonparser.Get interprets "[N]" as an array index rather than a literal
 		// object key, and compares raw JSON key bytes without unescaping
 		// backslashes/quotes. Walk the object directly in those cases.
+		var (
+			nextRaw  []byte
+			nextType jsonparser.ValueType
+			err      error
+		)
 		if (len(k) >= 2 && k[0] == '[' && k[len(k)-1] == ']') || strings.ContainsAny(k, `\"`) {
-			var foundRaw []byte
-			var foundType jsonparser.ValueType
 			found := false
-			err := jsonparser.ObjectEach(cur, func(key []byte, value []byte, dataType jsonparser.ValueType, _ int) error {
+			err = jsonparser.ObjectEach(cur, func(key []byte, value []byte, dataType jsonparser.ValueType, _ int) error {
 				if found {
 					return nil
 				}
 				// jsonparser.ObjectEach already unescapes keys before invoking
 				// the callback; do not unescape a second time.
 				if string(key) == k {
-					foundRaw = value
-					foundType = dataType
+					nextRaw = value
+					nextType = dataType
 					found = true
 				}
 				return nil
 			})
-			if err != nil || !found {
+			if err != nil {
 				return NullValue(), nil
 			}
-			cur = foundRaw
-			dt = foundType
-			continue
+			if !found {
+				err = jsonparser.KeyPathNotFoundError
+			}
+		} else {
+			nextRaw, nextType, _, err = jsonparser.Get(cur, k)
 		}
-		nextRaw, nextType, _, err := jsonparser.Get(cur, k)
 		if err != nil {
 			if reparseStrings {
 				if baseField, idxs, ok := splitCombinedBracketSegment(k); ok {

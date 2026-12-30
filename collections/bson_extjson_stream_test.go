@@ -22,11 +22,14 @@ func TestBSONExtJSONStreamParityAndBoundedExactLimit(t *testing.T) {
 		t.Fatalf("ParseDecimal128: %v", err)
 	}
 	doc := bson.D{
-		{Key: "str", Value: "hello \"world\"\n\t\\/\x00\x07\x1f<>&"},
+		{Key: "str", Value: "hello \"world\"\n\t\\/\x00\x07\x1f<>&\u2028\u2029"},
+		{Key: "sep_\u2028_\u2029", Value: "unicode_sep"},
 		{Key: "int32", Value: int32(-42)},
 		{Key: "int64", Value: int64(9007199254740993)},
 		{Key: "flt_whole", Value: float64(1.0)},
 		{Key: "flt_frac", Value: float64(3.25)},
+		{Key: "flt_exp_pos", Value: float64(1e20)},
+		{Key: "flt_exp_neg", Value: float64(-1.25e-20)},
 		{Key: "flt_neg0", Value: math.Copysign(0, -1)},
 		{Key: "flt_nan", Value: math.NaN()},
 		{Key: "flt_pinf", Value: math.Inf(1)},

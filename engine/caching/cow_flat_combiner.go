@@ -2420,10 +2420,16 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		if pendingState != nil {
 			record := pendingState.Release()
 			pendingState = nil
-			c.semanticMu.Lock()
-			c.enqueueSemanticLocked(record)
-			c.semanticMu.Unlock()
-			c.wakeSemanticCleanup()
+			if record != nil {
+				if comp, ferr := record.Finish(); ferr == nil {
+					comp.Complete()
+				} else {
+					prepErr = ferr
+					cancelNewlyReserved()
+					failPreLSNFallback()
+					return
+				}
+			}
 		}
 		c.waveWorkers.ReleaseIdle()
 		combinedPub, prepErr = scratch.plans[0].PrepareCombinedNativePrimaryBatch(latest, exact, scratch.plans)

@@ -1943,11 +1943,16 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil)
 	}
 	if err != nil {
-		return backenddb.NativeFinalizedPublication{State: next}, err
+		if next != nil {
+			ferr := finishPrivateNative(next.Release())
+			return backenddb.NativeFinalizedPublication{}, errors.Join(err, ferr)
+		}
+		return backenddb.NativeFinalizedPublication{}, err
 	}
 	if !next.noPendingTyped {
 		if err = nativeTypedEnsureConstructible(next, exact); err != nil {
-			return backenddb.NativeFinalizedPublication{State: next}, err
+			ferr := finishPrivateNative(next.Release())
+			return backenddb.NativeFinalizedPublication{}, errors.Join(err, ferr)
 		}
 	}
 	return backenddb.NativeFinalizedPublication{State: next}, nil

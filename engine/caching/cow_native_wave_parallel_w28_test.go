@@ -26,6 +26,7 @@ type w28ParallelCombinablePlan struct {
 	maxConcurrent  *atomic.Int64
 	seqFail        error
 	onParallel     func(runParallel func(tasks, work int, fn func(int))) (backenddb.NativeFinalizedPublication, error)
+	onSerial       func() (backenddb.NativeFinalizedPublication, error)
 }
 
 var _ backenddb.NativePrimaryBatchParallelCombinable = (*w28ParallelCombinablePlan)(nil)
@@ -60,6 +61,9 @@ func (p *w28ParallelCombinablePlan) PrepareNativePublication(_ backenddb.NativeS
 func (p *w28ParallelCombinablePlan) PrepareCombinedNativePrimaryBatch(_ backenddb.NativeSemanticState, _ *backenddb.Snapshot, _ []backenddb.NativePrimaryBatchCombinable) (backenddb.NativeFinalizedPublication, error) {
 	if p.seqCalls != nil {
 		p.seqCalls.Add(1)
+	}
+	if p.onSerial != nil {
+		return p.onSerial()
 	}
 	if p.seqFail != nil {
 		return backenddb.NativeFinalizedPublication{}, p.seqFail
@@ -409,6 +413,174 @@ func TestNativeCOWFlatCombiner_ParallelWavePartialFailureZeroBudgetLeak(t *testi
 	finalStats := budget.Stats()
 	if finalStats.ReservedBytes != 0 || finalStats.DeferredBytes != 0 || finalStats.Sources != 0 || finalStats.Generations != 0 || finalStats.ExternalLeases != 0 {
 		t.Fatalf("COWBudget leaked after parallel partial failure + Close: %+v (base=%+v)", finalStats, baseStats)
+	}
+}
+
+func TestNativeCOWFlatCombiner_ParallelRetryWaitsForPendingStateRefund(t *testing.T) {
+	cache, backend := nativeBridgeFixture(t, true)
+	w10_5_SeedSemanticRoot(t, cache, backend)
+	if err := cache.joinSemanticCleanupFrontier(); err != nil {
+		t.Fatal(err)
+	}
+	baseStats := cache.cow.budget.Stats()
+
+	var parallelCalls, seqCalls, standaloneCalls atomic.Int64
+	var stateReleased atomic.Bool
+	var fillerLease memtable.COWExternalLease
+	var fillerHeld atomic.Bool
+	defer func() {
+		if fillerHeld.CompareAndSwap(true, false) {
+			fillerLease.Close()
+		}
+	}()
+
+	const m = 8
+	const keysPerTxn = 8 // 8 * 8 = 64 >= threshold
+	const refundBytes = uint64(64 << 10)
+	refundCharge := memtable.COWAllocationCharge(refundBytes)
+
+	onParallelFail := func(runParallel func(tasks, work int, fn func(int))) (backenddb.NativeFinalizedPublication, error) {
+		var ran atomic.Int64
+		runParallel(2, 64, func(int) {
+			ran.Add(1)
+		})
+		if ran.Load() != 2 {
+			return backenddb.NativeFinalizedPublication{}, fmt.Errorf("expected 2 parallel tasks joined, got %d", ran.Load())
+		}
+		stBefore := cache.cow.budget.Stats()
+		refundLease, err := cache.cow.budget.AcquireExternalValue(refundBytes)
+		if err != nil {
+			return backenddb.NativeFinalizedPublication{}, err
+		}
+		maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
+		stNow := cache.cow.budget.Stats()
+		actualRefundCharge := stNow.ReservedBytes - stBefore.ReservedBytes
+		if actualRefundCharge == 0 {
+			actualRefundCharge = refundCharge
+		}
+		// Fill remaining headroom so the serial retry can only acquire
+		// refundBytes AFTER pendingState's immediate refund completes.
+		freeNow := uint64(0)
+		if maxInFlight > stNow.ReservedBytes {
+			freeNow = maxInFlight - stNow.ReservedBytes
+		}
+		if freeNow < actualRefundCharge {
+			refundLease.Close()
+			return backenddb.NativeFinalizedPublication{}, fmt.Errorf("unexpectedly tight fixture: freeNow=%d actualRefundCharge=%d", freeNow, actualRefundCharge)
+		}
+		fillBytes := freeNow - actualRefundCharge + (actualRefundCharge / 2)
+		var fillErr error
+		fillerLease, fillErr = cache.cow.budget.AcquireExternalValue(fillBytes)
+		if fillErr != nil {
+			refundLease.Close()
+			return backenddb.NativeFinalizedPublication{}, fillErr
+		}
+		fillerHeld.Store(true)
+		stAfterFill := cache.cow.budget.Stats()
+		if maxInFlight > stAfterFill.ReservedBytes &&
+			maxInFlight-stAfterFill.ReservedBytes >= actualRefundCharge {
+			if fillerHeld.CompareAndSwap(true, false) {
+				fillerLease.Close()
+			}
+			refundLease.Close()
+			return backenddb.NativeFinalizedPublication{}, fmt.Errorf("fixture did not constrain headroom below refund charge: free=%d charge=%d",
+				maxInFlight-stAfterFill.ReservedBytes, actualRefundCharge)
+		}
+		st := newTestSemanticState(func() error {
+			refundLease.Close()
+			stateReleased.Store(true)
+			return nil
+		})
+		return backenddb.NativeFinalizedPublication{State: st}, memtable.ErrCOWCapacity
+	}
+
+	onSerialRetry := func() (backenddb.NativeFinalizedPublication, error) {
+		if !stateReleased.Load() {
+			return backenddb.NativeFinalizedPublication{}, errors.New("serial retry ran before failed parallel pendingState refund completed")
+		}
+		retryLease, err := cache.cow.budget.AcquireExternalValue(refundBytes)
+		if err != nil {
+			return backenddb.NativeFinalizedPublication{}, fmt.Errorf("serial retry could not acquire refunded bytes: %w", err)
+		}
+		if fillerHeld.CompareAndSwap(true, false) {
+			fillerLease.Close()
+		}
+		st := newTestSemanticState(func() error {
+			retryLease.Close()
+			return nil
+		})
+		return backenddb.NativeFinalizedPublication{State: st}, nil
+	}
+
+	txs := make([]backenddb.NativeConditionalTxn, m)
+	pubs := make([]*backenddb.NativePreparedPublication, m)
+	intents := make([]*backenddb.CommandWALIntent, m)
+	for i := 0; i < m; i++ {
+		tx, err := backend.BeginNativeConditionalTxn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		txs[i] = tx
+		pubs[i], _ = w28NewParallelPub(t, cache, tx, i, keysPerTxn, &parallelCalls, &seqCalls, &standaloneCalls, nil, nil, onParallelFail)
+		pubs[i].Reprepare.(*w28ParallelCombinablePlan).onSerial = onSerialRetry
+		intents[i] = w10_5_NativeIntent(t, backend, fmt.Sprintf("w28-wait-refund-%02d", i))
+	}
+
+	cache.cow.writerMu.Lock()
+	var wg sync.WaitGroup
+	errs := make([]error, m)
+	for i := 0; i < m; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer txs[idx].Close()
+			res, err := txs[idx].CommitNative(pubs[idx], intents[idx], false)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			if !res.LogicalInstalled {
+				errs[idx] = fmt.Errorf("member %d not installed", idx)
+			}
+		}(i)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for cache.cowCombiner.queued.Load() < m-1 && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	cache.cow.writerMu.Unlock()
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("member %d failed: %v", i, err)
+		}
+	}
+	if parallelCalls.Load() == 0 {
+		t.Fatal("expected parallel Step B attempt")
+	}
+	if seqCalls.Load() != 1 {
+		t.Fatalf("expected 1 serial Step B retry, got %d", seqCalls.Load())
+	}
+	if standaloneCalls.Load() != 0 {
+		t.Fatalf("expected combined serial retry to succeed without standalone fallback, got %d standalone calls", standaloneCalls.Load())
+	}
+	if !stateReleased.Load() {
+		t.Fatal("expected failed parallel pendingState to be released before serial retry")
+	}
+	budget := cache.cow.budget
+	if err := cache.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := cache.joinSemanticCleanupFrontier(); err != nil {
+		t.Fatalf("join cleanup: %v", err)
+	}
+	if err := cache.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	finalStats := budget.Stats()
+	if finalStats.ReservedBytes != 0 || finalStats.DeferredBytes != 0 || finalStats.Sources != 0 || finalStats.Generations != 0 || finalStats.ExternalLeases != 0 {
+		t.Fatalf("COWBudget leaked after refund-waited serial retry + Close: %+v (base=%+v)", finalStats, baseStats)
 	}
 }
 

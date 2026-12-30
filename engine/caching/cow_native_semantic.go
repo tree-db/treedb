@@ -2,6 +2,7 @@ package caching
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -860,6 +861,9 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		charge += memtable.COWAllocationCharge(bridge.NativeCommandWALCompletionBytes())
 	}
 	completionLease, completionErr := db.cow.budget.AcquireExternalValue(charge)
+	if errors.Is(completionErr, memtable.ErrCOWCapacity) && db.cow.waveWorkers.ReleaseIdle() {
+		completionLease, completionErr = db.cow.budget.AcquireExternalValue(charge)
+	}
 	if completionErr != nil {
 		return result, completionErr
 	}

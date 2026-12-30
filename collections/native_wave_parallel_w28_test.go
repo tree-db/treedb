@@ -131,11 +131,12 @@ func TestNativeCOWFlatCombiner_MultiCollectionWaveAndRecovery(t *testing.T) {
 	w10_5_SeedDoc(t, mgr, "w28_transfers", "seed", []byte(`{"v":0}`))
 
 	// Deterministically queue 32 concurrent multi-collection transactions
-	// (2 accounts + 2 transfers = 4 mutations/tx; waves >= 16 txns exceed the
-	// >= 64 parallel threshold) by synchronizing all goroutines AFTER
-	// BeginTransaction() + Insert() so they enter tx.Commit(ctx) together.
+	// (16 accounts + 16 transfers = 32 mutations/tx; ANY combined wave of
+	// >= 2 txns meets the >= 64 parallel Step B threshold) by synchronizing
+	// all goroutines AFTER BeginTransaction() + Insert() so they enter
+	// tx.Commit(ctx) together.
 	const m = 32
-	const perCol = 2
+	const perCol = 16
 	type docKey struct {
 		col string
 		id  string
@@ -216,6 +217,17 @@ func TestNativeCOWFlatCombiner_MultiCollectionWaveAndRecovery(t *testing.T) {
 	}
 	if got := w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_fallbacks"); got != 0 {
 		t.Fatalf("expected 0 native combiner fallbacks in recovery test, got %d", got)
+	}
+	if runtime.GOMAXPROCS(0) >= 2 {
+		if got := w10_5_StatU64(stats, "treedb.cache.cow.native_wave_worker_dispatches"); got == 0 {
+			t.Fatalf("expected native_wave_worker_dispatches > 0 for combined wave with >= 32 mutations/tx (GOMAXPROCS=%d), stats: groups=%d coalesced=%d dispatches=%d fallbacks=%d",
+				runtime.GOMAXPROCS(0),
+				w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_groups"),
+				w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_coalesced_commits"),
+				got,
+				w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_fallbacks"),
+			)
+		}
 	}
 
 	// Simulate crash by copying DB directory before closing.

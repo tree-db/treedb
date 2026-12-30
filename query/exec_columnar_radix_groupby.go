@@ -26425,6 +26425,16 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupByWithScanCount(
 	}
 
 	sampleParts := chooseRadixSampleParts(numParts, mode, cp.havingExpr, keep)
+	if sampleParts > 0 && maxScan > 0 {
+		if hooks := radixTestHooks.Load(); hooks == nil || hooks.forceSampleParts == 0 {
+			if cp.radixBudgetTightForSpeculative(ctx, maxScan, scanCount, 3, true) {
+				// Avoid speculative sampling + retry passes exhausting a tight
+				// MaxScanDocs budget when one direct full pass fits without
+				// enough headroom for speculative work.
+				sampleParts = 0
+			}
+		}
+	}
 	if sampleParts > 0 {
 		rows, used, enough, err := cp.execRadixGroupByPassWithScanCount(
 			ctx, plan, workers, maxMem, maxScan,
@@ -26578,17 +26588,98 @@ func radixColumnBlockCacheDisabled() bool {
 	return err == nil && mb == 0
 }
 
+const radixLeadSampleProbeMaxRows = 65536
+
+// radixBudgetTightForSpeculative reports whether remaining MaxScanDocs fits one
+// direct full pass (totalRows <= remaining) but lacks headroom for worst-case
+// speculative passes (worstCasePasses*totalRows + probeReserve > remaining).
+// When remaining has ample headroom, speculative sampling stays enabled to
+// preserve value-set zone/granule pruning; when remaining < totalRows, normal
+// execution is kept so early-stop / ErrScanLimitExceeded semantics stay intact.
+// Under RLS, only a planner-bound single-tenant equality predicate is queried
+// (via QueryColumnMetadataAggregatesForBoundRLSEq) so this preflight never
+// falls back to scanning rows without honoring MaxScanDocs.
+func (cp *CompiledPlan) radixBudgetTightForSpeculative(
+	ctx context.Context,
+	maxScan int64,
+	scanCount *atomic.Int64,
+	worstCasePasses int64,
+	includeProbe bool,
+) bool {
+	if maxScan <= 0 || cp == nil || cp.col == nil {
+		return false
+	}
+	var (
+		metaRes collections.ColumnMetadataAggResult
+		err     error
+	)
+	specs := []collections.ColumnMetadataAggSpec{
+		{Op: collections.ColumnMetadataAggCountStar},
+	}
+	if cp.rlsOnlyFilter {
+		metaRes, err = cp.col.QueryColumnMetadataAggregatesForBoundRLSEq(ctx, specs, cp.rlsOnlyTenantField, cp.rlsOnlyTenantVal)
+	} else if cp.col.RLSEnabled() {
+		// Generic QueryColumnMetadataAggregates can fall back to scanning
+		// mixed-tenant parts without honoring MaxScanDocs.
+		return false
+	} else {
+		metaRes, err = cp.col.QueryColumnMetadataAggregates(ctx, specs)
+	}
+	if err != nil || len(metaRes.Values) == 0 || !metaRes.Values[0].HasValue {
+		return false
+	}
+	totalRows := metaRes.Values[0].Int64
+	if totalRows <= 0 {
+		return false
+	}
+	var used int64
+	if scanCount != nil {
+		used = scanCount.Load()
+	}
+	remaining := maxScan - used
+	if remaining <= 0 || totalRows > remaining {
+		return false
+	}
+	if worstCasePasses <= 1 {
+		return true
+	}
+	var probeReserve int64
+	if includeProbe {
+		probeReserve = radixLeadSampleProbeMaxRows
+		if totalRows < probeReserve {
+			probeReserve = totalRows
+		}
+	}
+	if totalRows > (math.MaxInt64-probeReserve)/worstCasePasses {
+		return true
+	}
+	return remaining < totalRows*worstCasePasses+probeReserve
+}
+
 // shouldProbeRadixLeadingKey reports whether the collection is large enough
 // (>= 16 parts, or > 8,192 rows / > 1 standard granule) and supports bounded
-// granule-level decoding (block cache enabled and non-evolved parts) so a
-// leading-key value-set probe amortizes over subsequent zone/granule pruning
-// without decoding an entire >65,536-row part before the callback runs.
-func (cp *CompiledPlan) shouldProbeRadixLeadingKey(ctx context.Context) bool {
+// granule-level decoding (block cache enabled, non-evolved parts, and a
+// zero-copy-cacheable int64 leading column) so a leading-key value-set probe
+// amortizes over subsequent zone/granule pruning without decoding an entire
+// >65,536-row part before the callback runs.
+func (cp *CompiledPlan) shouldProbeRadixLeadingKey(ctx context.Context, leadColName string) bool {
 	if cp == nil || cp.col == nil || radixColumnBlockCacheDisabled() {
 		return false
 	}
-	if meta := cp.col.MetaView(); meta.Options.ColumnStore != nil && meta.Options.ColumnStore.SchemaEvolved {
-		return false
+	if meta := cp.col.MetaView(); meta.Options.ColumnStore != nil {
+		if meta.Options.ColumnStore.SchemaEvolved {
+			return false
+		}
+		for _, col := range meta.Options.ColumnStore.Columns {
+			if col.Name == leadColName || col.Path == leadColName {
+				// Non-int64 integer columns (e.g. UINT32) are excluded from
+				// zero-copy granule caching and fall back to whole-part decode.
+				if col.ValueType != collections.ColumnStoreValueInt64 {
+					return false
+				}
+				break
+			}
+		}
 	}
 	parts, err := cp.col.ColumnStoreActivePartCount(ctx)
 	if err != nil || parts <= 0 {
@@ -27279,6 +27370,9 @@ func (cp *CompiledPlan) execRadixGroupByPassWithScanCount(
 
 	rows, used, enough, usedValueSet, err := runAttempt(sampleParts > 0)
 	if err == nil && used && !enough && sampleParts > 0 && usedValueSet {
+		if maxScan > 0 && cp.radixBudgetTightForSpeculative(ctx, maxScan, sharedScanCount, 2, false) {
+			return rows, used, false, nil
+		}
 		// Composite-key value-set sampling (e.g., skewed prefix yielding < keep
 		// groups, or concurrent deletes of sampled keys) did not satisfy LIMIT.
 		// Retry with leading-key hash sampling and the original zone predicates
@@ -27795,7 +27889,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 			hooks := radixTestHooks.Load()
 			allowProbe := (hooks == nil || hooks.forceSampleParts == 0) &&
 				(cp.filterExpr == nil || (hasFastFilter && !hasDictFilterPred)) &&
-				cp.shouldProbeRadixLeadingKey(ctx)
+				cp.shouldProbeRadixLeadingKey(ctx, leadName)
 			if allowProbe {
 				targetK := keep + min(max(keep/4, 2), 8)
 				if targetK > 64 {

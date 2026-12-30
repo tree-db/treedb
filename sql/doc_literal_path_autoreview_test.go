@@ -4852,6 +4852,23 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if !bytes.Equal(grpBin, wantBin) || grpU64 != 9223372036854775809 || grpCnt != 2 {
 			t.Fatalf("GROUP BY _doc BSON mismatch: bin=%x u64=%d cnt=%d", grpBin, grpU64, grpCnt)
 		}
+		// Same GROUP BY _doc query inside an explicit transaction must also
+		// resolve PrimaryRawBSONDocField to the raw BSON bytes (not NULL).
+		txGrp, err := db.Begin()
+		if err != nil {
+			t.Fatalf("Begin txGrp: %v", err)
+		}
+		var txGrpBin []byte
+		var txGrpU64 uint64
+		var txGrpCnt int64
+		if err := txGrp.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.bin'), JSON_EXTRACT(_doc, '$.u64'), COUNT(*) FROM ar_bson_grp GROUP BY _doc`).Scan(&txGrpBin, &txGrpU64, &txGrpCnt); err != nil {
+			_ = txGrp.Rollback()
+			t.Fatalf("tx GROUP BY _doc BSON native extraction: %v", err)
+		}
+		_ = txGrp.Rollback()
+		if !bytes.Equal(txGrpBin, wantBin) || txGrpU64 != 9223372036854775809 || txGrpCnt != 2 {
+			t.Fatalf("tx GROUP BY _doc BSON mismatch: bin=%x u64=%d cnt=%d", txGrpBin, txGrpU64, txGrpCnt)
+		}
 
 		// 10. Scalar index pushdown on BSON must stay eligible for both independent
 		//     indexed conjuncts alongside raw BSON JSON_EXTRACT and compatible

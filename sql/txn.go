@@ -6601,7 +6601,7 @@ func newTxWhereEvaluator(
 		if path == "_id" {
 			return -1
 		}
-		if path == "_doc" || path == query.PrimaryRawDocField {
+		if path == "_doc" || path == query.PrimaryRawDocField || path == query.PrimaryRawBSONDocField {
 			needsDoc = true
 			return -1
 		}
@@ -9711,7 +9711,7 @@ func executeSelectInTxCoreWithMeta(
 		if path == "_id" {
 			return -1
 		}
-		if path == "_doc" || path == query.PrimaryRawDocField {
+		if path == "_doc" || path == query.PrimaryRawDocField || path == query.PrimaryRawBSONDocField {
 			needsDoc = true
 			return -1
 		}
@@ -11018,6 +11018,19 @@ func (a *txAggAccum) add(v query.Value, memUsed *int64, maxMem int64) error {
 			}
 			a.best = owned
 		}
+	case query.AggFirst:
+		if a.hasVal || v.IsNullOrMissing() {
+			return nil
+		}
+		if memUsed != nil {
+			addBytes := query.ValueApproxBytes(v)
+			if maxMem > 0 && *memUsed+addBytes > maxMem {
+				return query.ErrMemoryLimitExceeded
+			}
+			*memUsed += addBytes
+		}
+		a.hasVal = true
+		a.best = query.CloneValueOwned(v)
 	}
 	return nil
 }
@@ -11056,7 +11069,7 @@ func (a *txAggAccum) result() query.Value {
 			return query.Float64Value(f / float64(a.count))
 		}
 		return query.Float64Value(float64(a.sumInt) / float64(a.count))
-	case query.AggMin, query.AggMax:
+	case query.AggMin, query.AggMax, query.AggFirst:
 		if !a.hasVal {
 			return query.NullValue()
 		}

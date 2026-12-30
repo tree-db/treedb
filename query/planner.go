@@ -3037,6 +3037,9 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionM
 	if cp.opts.NullSemantics == NullSemanticsMongo && exprRefsFieldName(plan.Filter, "_id") {
 		return false
 	}
+	if exprNeedsFullDoc(plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params) {
+		return false
+	}
 
 	postProjectRawExpr := make(map[string]*Expr, len(cp.postProject))
 	for i, p := range cp.postProject {

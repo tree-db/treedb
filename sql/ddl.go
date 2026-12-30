@@ -1390,6 +1390,8 @@ func buildCreateTableMetaWithProfile(
 			compressionProfile      collections.CompressionBalanceProfile
 			hasCompressionProfile   bool
 			compressionProfileKey   string
+			forceDocConstraints     bool
+			hasDocConstraintsOpt    bool
 		)
 		for _, opt := range stmt.Options {
 			switch opt.Key {
@@ -1419,6 +1421,19 @@ func buildCreateTableMetaWithProfile(
 					return err
 				}
 				cfg.DocumentFormat = f
+			case "document_constraints":
+				if opt.IsList {
+					return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+				}
+				switch strings.ToLower(strings.TrimSpace(opt.Value)) {
+				case "strict", "true", "on", "1":
+					forceDocConstraints = true
+				case "auto", "false", "off", "0":
+					forceDocConstraints = false
+				default:
+					return fmt.Errorf("treedb/sql: invalid document_constraints %q (expected 'strict' or 'auto')", opt.Value)
+				}
+				hasDocConstraintsOpt = true
 			case "sort_key":
 				sk, err := parseDDLSortKey(opt)
 				if err != nil {
@@ -1699,6 +1714,13 @@ func buildCreateTableMetaWithProfile(
 			return out, nil
 		}
 
+		if hasDocConstraintsOpt && engine != collections.EngineDocument {
+			return fmt.Errorf("treedb/sql: CREATE TABLE option \"document_constraints\" is only supported for ENGINE = document")
+		}
+		if forceDocConstraints && len(stmt.Columns) == 0 {
+			return errors.New("treedb/sql: document_constraints requires declared columns")
+		}
+
 		var initialVectorIndexes []collections.VectorIndexDefinition
 		var docConstraints *collections.DocumentConstraints
 
@@ -1707,7 +1729,7 @@ func buildCreateTableMetaWithProfile(
 			if hasColumnFilter {
 				return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = document")
 			}
-			hasDocConstraint := hasPrimaryKey
+			hasDocConstraint := hasPrimaryKey || forceDocConstraints
 			for _, col := range stmt.Columns {
 				if !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
 					hasDocConstraint = true

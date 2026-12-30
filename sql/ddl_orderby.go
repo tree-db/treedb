@@ -579,6 +579,11 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 				colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptionsAndUserType(cc.ToRowColumnDef(), vectorDimsByCol, true, colUserTypes[colName]))
 			} else if ut := colUserTypes[colName]; ut != "" {
 				colDefs = append(colDefs, quoteShowCreateIdent(colName)+" "+formatShowCreateUserTypeName(ut))
+			} else {
+				// Declared-only unconstrained document column (DocumentConstraints == nil):
+				// emit nullable TEXT so replay preserves DeclaredColumns order and
+				// positional INSERT without inventing DocumentConstraints.
+				colDefs = append(colDefs, quoteShowCreateIdent(colName)+" TEXT")
 			}
 		}
 		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
@@ -641,6 +646,18 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 		case collections.DocumentFormatBSON:
 			withOpts = append(withOpts, "document_format = 'bson'")
 		}
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			needsExplicitDocConstraints := true
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				if cc.PrimaryKey || cc.NotNull || cc.AutoIncrement || cc.DefaultExpr != "" {
+					needsExplicitDocConstraints = false
+					break
+				}
+			}
+			if needsExplicitDocConstraints {
+				withOpts = append(withOpts, "document_constraints = 'strict'")
+			}
+		}
 	}
 	if profile.Valid() && (profile != collections.CompressionBalanceAuto || defaultProfile != collections.CompressionBalanceAuto) {
 		withOpts = append(withOpts, "compression_profile = '"+profile.String()+"'")
@@ -698,12 +715,12 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 			}
 			return colUserTypes != nil && colUserTypes[colName] != ""
 		}
-		// Only reject missing column type metadata when SHOW CREATE would emit a
-		// partial column list (some columns have constraints or user-type bindings
-		// while others have no persisted SQL type). Fully unconstrained document
-		// tables without UNIQUE constraints continue to emit table-level DDL.
-		hasRecoverableCols := len(dcByName) > 0 || len(colUserTypes) > 0
-		if hasRecoverableCols {
+		// When DocumentConstraints is active, replaying an untyped declared
+		// column alongside constrained columns would invent a wrong constraint
+		// type; reject explicitly with SQLSTATE 0A000. When DocumentConstraints
+		// is nil, declared-only columns emit nullable TEXT so replay preserves
+		// DeclaredColumns order without inventing DocumentConstraints.
+		if len(dcByName) > 0 {
 			for _, colName := range orderedCols {
 				if hasColumnType(colName) {
 					continue

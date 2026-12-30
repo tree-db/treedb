@@ -4617,10 +4617,46 @@ func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndSho
 	if !strings.Contains(unionDDL, "ar65647_union_dom") || !strings.Contains(unionDDL, "ar65647_nn_def") || !strings.Contains(unionDDL, "NOT NULL") {
 		t.Fatalf("SHOW CREATE TABLE ar65647_union_ok = %q, want both domain d and req ar65647_nn_def NOT NULL", unionDDL)
 	}
-	// Table mixing an unrecoverable plain nullable column with a constrained/domain column
-	// returns explicit 0A000 instead of silently omitting the plain column.
-	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_unrec (plain INT, d ar65647_union_dom) ENGINE = document`); err != nil {
+	// Declared-only unconstrained document table preserves declared column names &
+	// order on SHOW CREATE replay without inventing DocumentConstraints, so
+	// positional INSERT keeps working identically.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_decl_only (a INT, b TEXT) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_decl_only: %v", err)
+	}
+	var declOnlyDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_decl_only`).Scan(&showTbl, &declOnlyDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_decl_only: %v", err)
+	}
+	if !strings.Contains(declOnlyDDL, "a TEXT") || !strings.Contains(declOnlyDDL, "b TEXT") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_decl_only = %q, want declared columns a and b", declOnlyDDL)
+	}
+	replayDeclOnly := strings.Replace(declOnlyDDL, "ar65647_decl_only", "ar65647_decl_only_rt", 1)
+	if _, err := db.ExecContext(ctx, replayDeclOnly); err != nil {
+		t.Fatalf("replay ar65647_decl_only (%s): %v", replayDeclOnly, err)
+	}
+	declRTCol, err := mgr.OpenCollection("ar65647_decl_only_rt")
+	if err != nil {
+		t.Fatalf("OpenCollection ar65647_decl_only_rt: %v", err)
+	}
+	if declRTCol.Meta().Options.DocumentConstraints != nil {
+		t.Fatalf("replayed declared-only doc table invented DocumentConstraints: %+v", declRTCol.Meta().Options.DocumentConstraints)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_decl_only_rt VALUES (123, 'ok')`); err != nil {
+		t.Fatalf("positional INSERT on replayed declared-only doc table: %v", err)
+	}
+	var gotA int
+	var gotB string
+	if err := db.QueryRowContext(ctx, `SELECT a, b FROM ar65647_decl_only_rt`).Scan(&gotA, &gotB); err != nil || gotA != 123 || gotB != "ok" {
+		t.Fatalf("SELECT replayed declared-only doc table = (%d, %q, %v), want (123, 'ok', nil)", gotA, gotB, err)
+	}
+
+	// Table mixing an unrecoverable plain nullable column with DocumentConstraints
+	// returns explicit 0A000 instead of silently inventing a constraint type for plain.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_unrec (plain INT) ENGINE = document`); err != nil {
 		t.Fatalf("CREATE ar65647_unrec: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_unrec ADD COLUMN req ar65647_nn_def NOT NULL`); err != nil {
+		t.Fatalf("ALTER ar65647_unrec ADD COLUMN req: %v", err)
 	}
 	var tmpDDL string
 	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_unrec`).Scan(&showTbl, &tmpDDL); err == nil {

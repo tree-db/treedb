@@ -2877,9 +2877,22 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				var cleanErr error
 				// Only drop staged replacements when publication never happened
 				// or reverse-swap reconciliation succeeded cleanly; leave
-				// unresolved replacements fenced for reconciliation.
+				// unresolved replacements fenced for reconciliation while
+				// releasing in-memory staging leases so guarded reclamation is
+				// not blocked.
 				if !ambiguousSwap || recErr == nil {
 					cleanErr = cleanupStagedTemps()
+				} else {
+					for _, s := range stagedSwaps {
+						if s.tempLease != nil {
+							s.tempLease.Release()
+						}
+					}
+					for _, inst := range swapRes.Installed {
+						if l := inst.BackupLease(); l != nil {
+							l.Release()
+						}
+					}
 				}
 				undoErr := runUndo()
 				if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {

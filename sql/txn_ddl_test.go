@@ -1212,6 +1212,43 @@ func TestShowCreateTable_DocumentPreservesTimestampWithTimeZone(t *testing.T) {
 	if !bytes.Contains([]byte(ddl), []byte(`TIMESTAMP(3) WITHOUT TIME ZONE`)) {
 		t.Fatalf("SHOW CREATE lost TIMESTAMP(3) WITHOUT TIME ZONE: %s", ddl)
 	}
+	if !bytes.Contains([]byte(ddl), []byte(`document_constraints = 'strict'`)) {
+		t.Fatalf("SHOW CREATE missing document_constraints = 'strict' for nullable-only DocumentConstraints: %s", ddl)
+	}
+	replayDDL := strings.Replace(ddl, "doc_tstz", "doc_tstz_replay", 1)
+	if _, err := db.Exec(replayDDL); err != nil {
+		t.Fatalf("replay SHOW CREATE doc_tstz (%s): %v", replayDDL, err)
+	}
+	replayCol, err := mgr.OpenCollection("doc_tstz_replay")
+	if err != nil {
+		t.Fatalf("OpenCollection doc_tstz_replay: %v", err)
+	}
+	if dc := replayCol.Meta().Options.DocumentConstraints; dc == nil || len(dc.Columns) != 2 ||
+		dc.Columns[0].DeclaredType != "TIMESTAMPTZ(6)" ||
+		dc.Columns[1].DeclaredType != "TIMESTAMP(3)" {
+		t.Fatalf("replayed doc_tstz_replay lost DocumentConstraints: %+v", dc)
+	}
+	// Also verify nullable-only INT DocumentConstraints round-trips via SHOW CREATE
+	// and preserves typed validation & coercion on replay.
+	if _, err := db.Exec(`CREATE TABLE doc_null_strict (n INT) ENGINE = document WITH (document_constraints = 'strict')`); err != nil {
+		t.Fatalf("CREATE TABLE doc_null_strict: %v", err)
+	}
+	var strictTbl, strictDDL string
+	if err := db.QueryRow(`SHOW CREATE TABLE doc_null_strict`).Scan(&strictTbl, &strictDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE doc_null_strict: %v", err)
+	}
+	if !strings.Contains(strictDDL, `document_constraints = 'strict'`) {
+		t.Fatalf("SHOW CREATE doc_null_strict missing document_constraints = 'strict': %s", strictDDL)
+	}
+	if _, err := db.Exec(strings.Replace(strictDDL, "doc_null_strict", "doc_null_strict_rt", 1)); err != nil {
+		t.Fatalf("replay doc_null_strict: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO doc_null_strict_rt (n) VALUES ('not-an-int')`); err == nil {
+		t.Fatalf("replayed doc_null_strict_rt accepted non-integer string; DocumentConstraints validation was lost")
+	}
+	if _, err := db.Exec(`INSERT INTO doc_null_strict_rt (n) VALUES (42)`); err != nil {
+		t.Fatalf("replayed doc_null_strict_rt rejected valid integer: %v", err)
+	}
 }
 
 func TestDocAlter_AutoreviewExistingValidationAndTemplateV1Compound(t *testing.T) {

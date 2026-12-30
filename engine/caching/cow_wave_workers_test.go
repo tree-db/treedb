@@ -698,17 +698,8 @@ func TestCOWWaveWorkerPoolReleaseIdleReclaimsAndRestarts(t *testing.T) {
 }
 
 func TestNewCOWCache_TightBudgetStartsInlineWithoutWorkerPool(t *testing.T) {
-	// Verify newCOWCache admits the optional worker pool AFTER required startup
-	// allocations: filling remaining headroom to below cowWaveWorkerPoolStructCharge
-	// still succeeds cleanly when the pool cannot be admitted, and executes inline.
-	budget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer budget.Close()
-
-	// Simulate post-startup tight headroom directly on the optional pool ctor:
-	// required cache startup uses the same budget before pool admission.
+	// Verify Open leaves waveWorkers nil with zero pool/worker lease reserved
+	// until an eligible parallel dispatch runs with GOMAXPROCS >= 2.
 	cache, backend := nativeBridgeFixture(t, false)
 	defer func() {
 		if err := cache.Close(); err != nil {
@@ -719,21 +710,148 @@ func TestNewCOWCache_TightBudgetStartsInlineWithoutWorkerPool(t *testing.T) {
 	if cache.cow == nil {
 		t.Fatal("expected initialized cowCache")
 	}
-	// Confirm pool admitted cleanly after startup and releases cleanly on Close.
-	if cache.cow.waveWorkers != nil {
-		if st := cache.cow.budget.Stats(); st.ExternalLeases == 0 {
-			t.Fatalf("expected pool lease accounted in cow.budget: %+v", st)
-		}
+	if p := cache.cow.waveWorkers.Load(); p != nil {
+		t.Fatalf("expected lazy waveWorkers to be nil right after Open, got %+v", p)
 	}
-	// Verify ReleaseIdle via tryReleaseIdleGenericReadScratch reclaims workers.
-	cache.cow.waveWorkers.Run(4, 64, func(int) {})
-	if runtime.GOMAXPROCS(0) >= 2 && cache.cow.waveWorkers.spawnedCount() > 0 {
+	// Below threshold must NOT allocate a pool or acquire a lease.
+	cache.cow.runWave(4, 32, func(int) {})
+	if p := cache.cow.waveWorkers.Load(); p != nil {
+		t.Fatalf("expected below-threshold runWave to leave waveWorkers nil, got %+v", p)
+	}
+	// Eligible wave allocates the pool lazily when GOMAXPROCS >= 2;
+	// tryReleaseIdleGenericReadScratch reclaims both workers and pool lease.
+	cache.cow.runWave(4, 64, func(int) {})
+	if runtime.GOMAXPROCS(0) >= 2 {
+		p := cache.cow.waveWorkers.Load()
+		if p == nil || p.spawnedCount() == 0 {
+			t.Fatalf("expected lazy pool + workers after eligible runWave")
+		}
 		if !cache.cow.tryReleaseIdleGenericReadScratch() {
 			t.Fatal("expected tryReleaseIdleGenericReadScratch to reclaim idle wave workers")
 		}
-		if cache.cow.waveWorkers.spawnedCount() != 0 {
-			t.Fatalf("expected 0 idle workers after reclaim, got %d", cache.cow.waveWorkers.spawnedCount())
+		if p := cache.cow.waveWorkers.Load(); p != nil {
+			t.Fatalf("expected idle reclaim to clear waveWorkers and poolLease, got %+v", p)
 		}
+	}
+}
+
+func TestNewCOWCache_LazyPoolZeroLeaseOnOpenAndSerialBatch(t *testing.T) {
+	cache, _ := nativeBridgeFixture(t, false)
+	defer func() {
+		if err := cache.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if p := cache.cow.waveWorkers.Load(); p != nil {
+		t.Fatalf("expected nil waveWorkers after Open, got %+v", p)
+	}
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+	// Even an eligible-sized wave must NOT allocate the pool under GOMAXPROCS=1.
+	cache.cow.runWave(4, 64, func(int) {})
+	if p := cache.cow.waveWorkers.Load(); p != nil {
+		t.Fatalf("expected nil waveWorkers under GOMAXPROCS=1, got %+v", p)
+	}
+	// Tight-budget serial batch fitting all remaining headroom succeeds because
+	// no unstarted poolLease occupies COWBudget.
+	b := cache.NewBatch()
+	if b == &cowDeniedBatch {
+		t.Fatal("expected serial batch admission to succeed without poolLease overhead")
+	}
+	if err := b.Set([]byte("serial-k"), []byte("serial-v")); err != nil {
+		_ = b.Close()
+		t.Fatalf("serial batch Set: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		_ = b.Close()
+		t.Fatalf("serial batch Write: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("serial batch Close: %v", err)
+	}
+	if p := cache.cow.waveWorkers.Load(); p != nil {
+		t.Fatalf("expected nil waveWorkers after serial batch under GOMAXPROCS=1, got %+v", p)
+	}
+}
+
+func TestCOWSnapshotFromCutReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		return
+	}
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxGenerationBytes = 64 << 20
+	limits.MaxTotalBytes = 64 << 20
+	limits.MaxInFlightBytes = 64 << 20
+	cache, _ := nativeBridgeFixtureWithLimits(t, false, limits)
+	defer func() {
+		if err := cache.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	// Warm the lazy wave worker pool so both poolLease and workersLease are active.
+	cache.cow.runWave(4, 64, func(int) {})
+	p := cache.cow.waveWorkers.Load()
+	if p == nil || p.spawnedCount() == 0 {
+		t.Fatal("expected spawned wave workers before snapshot reclaim test")
+	}
+	poolAndWorkersCharge := cowWaveWorkerPoolStructCharge() + cowWaveWorkerPoolWorkersCharge(p.maxWorkers)
+
+	// Retain a cut directly and compute snapshotFromCOWCutInto's extra charge.
+	cut := cache.cow.retainCut()
+	if cut == nil {
+		t.Fatal("expected active cut")
+	}
+	extra := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(boundedCachingSnapshot{})))
+	if cut.domains == nil {
+		domBytes, ok := cowCutDomainsCharge(len(cut.shards), len(cut.frozen))
+		if !ok {
+			_ = cache.cow.releaseCut(cut)
+			t.Fatal("cowCutDomainsCharge overflow")
+		}
+		extra += domBytes
+	}
+
+	maxTotal := cache.cow.budget.Limits().MaxTotalBytes
+	used := cache.cow.budget.Stats().TotalBytes
+	if maxTotal <= used+extra {
+		_ = cache.cow.releaseCut(cut)
+		t.Fatalf("unexpectedly tight fixture budget: maxTotal=%d used=%d extra=%d", maxTotal, used, extra)
+	}
+	freeBefore := maxTotal - used
+	// Consume remaining headroom so COWRoot.Acquire(extra) hits ErrCOWCapacity
+	// until idle waveWorkers (poolLease + workersLease) are reclaimed.
+	bump := extra / 2
+	if half := poolAndWorkersCharge / 2; half < bump {
+		bump = half
+	}
+	if bump == 0 {
+		bump = 1
+	}
+	fillBytes := freeBefore - extra + bump
+	filler, err := cache.cow.budget.AcquireExternalValue(fillBytes)
+	if err != nil {
+		_ = cache.cow.releaseCut(cut)
+		t.Fatalf("acquire filler: %v", err)
+	}
+	defer filler.Close()
+
+	stAfterFill := cache.cow.budget.Stats()
+	if maxTotal > stAfterFill.TotalBytes && maxTotal-stAfterFill.TotalBytes >= extra {
+		_ = cache.cow.releaseCut(cut)
+		t.Fatalf("filler did not constrain TotalBytes headroom below snapshot extra: free=%d extra=%d",
+			maxTotal-stAfterFill.TotalBytes, extra)
+	}
+
+	snap, err := cache.snapshotFromCOWCutInto(cut, nil, false)
+	if err != nil {
+		t.Fatalf("snapshotFromCOWCutInto failed instead of reclaiming idle waveWorkers: %v", err)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatalf("snap.Close: %v", err)
+	}
+	if p := cache.cow.waveWorkers.Load(); p != nil {
+		t.Fatalf("expected idle waveWorkers reclaimed by snapshotFromCOWCutInto, got %+v", p)
 	}
 }
 
@@ -745,9 +863,10 @@ func TestCOWBatchStandaloneWriteReclaimsIdleWaveWorkersOnCapacity(t *testing.T) 
 	defer func() { _ = cache.Close() }()
 	w10_5_SeedSemanticRoot(t, cache, backend)
 
-	// Warm worker pool so workersLease is retained in cache.cow.budget.
-	cache.cow.waveWorkers.Run(4, 64, func(int) {})
-	if cache.cow.waveWorkers.spawnedCount() == 0 {
+	// Warm worker pool so poolLease + workersLease are retained in cache.cow.budget.
+	cache.cow.runWave(4, 64, func(int) {})
+	p := cache.cow.waveWorkers.Load()
+	if p == nil || p.spawnedCount() == 0 {
 		t.Fatal("expected spawned wave workers before standalone write")
 	}
 
@@ -782,8 +901,8 @@ func TestCOWBatchStandaloneWriteReclaimsIdleWaveWorkersOnCapacity(t *testing.T) 
 	if attempts.Load() != 1 {
 		t.Fatalf("one-shot PrepareNativePublication must NOT be retried: attempts=%d, want 1", attempts.Load())
 	}
-	if cache.cow.waveWorkers.spawnedCount() != 0 {
-		t.Fatalf("expected idle workers reclaimed on ErrCOWCapacity, got %d", cache.cow.waveWorkers.spawnedCount())
+	if p := cache.cow.waveWorkers.Load(); p != nil {
+		t.Fatalf("expected idle workers reclaimed on ErrCOWCapacity, got %+v", p)
 	}
 	if got := cache.cow.budget.Stats().ExternalLeases; got >= int(beforeLeases) {
 		t.Fatalf("expected ExternalLeases to drop after idle worker reclaim: before=%d after=%d", beforeLeases, got)
@@ -828,14 +947,15 @@ func TestCOWTxnOpenReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
 	cache, _ := nativeBridgeFixture(t, false)
 	defer func() { _ = cache.Close() }()
 
-	// Warm worker pool so workersLease occupies budget headroom.
-	cache.cow.waveWorkers.Run(4, 64, func(int) {})
-	if cache.cow.waveWorkers.spawnedCount() == 0 {
+	// Warm worker pool so poolLease + workersLease occupy budget headroom.
+	cache.cow.runWave(4, 64, func(int) {})
+	p := cache.cow.waveWorkers.Load()
+	if p == nil || p.spawnedCount() == 0 {
 		t.Fatal("expected spawned wave workers")
 	}
 
 	maxInFlight := cache.cow.budget.Limits().MaxInFlightBytes
-	workersCharge := cowWaveWorkerPoolWorkersCharge(cache.cow.waveWorkers.maxWorkers)
+	workersCharge := cowWaveWorkerPoolWorkersCharge(p.maxWorkers)
 	used := cache.cow.budget.Stats().ReservedBytes
 	txnCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowTxnState{})))
 	freeBefore := maxInFlight - used
@@ -844,12 +964,12 @@ func TestCOWTxnOpenReclaimsIdleWaveWorkersOnCapacity(t *testing.T) {
 	}
 	// Size cowTxnState+extraCharge to (freeBefore + workersCharge/2): fails
 	// with ErrCOWCapacity on attempt 1 while idle workers hold workersLease,
-	// triggers ReleaseIdle(), and succeeds on retry inside cow_txn.go:95.
+	// triggers releaseIdleWaveWorkers(), and succeeds on retry inside cow_txn.go:95.
 	extraCharge := freeBefore - txnCharge + (workersCharge / 2)
 	var tx ConditionalTxn
 	_ = cache.initOwnedCOWTxnWithOptions(&tx, cache.cow.txnOwner, false, nil, extraCharge, false, nil, nil)
 	_ = tx.Close()
-	if cache.cow.waveWorkers.spawnedCount() != 0 {
-		t.Fatalf("expected idle workers reclaimed during initOwnedCOWTxnWithOptions, got %d", cache.cow.waveWorkers.spawnedCount())
+	if p := cache.cow.waveWorkers.Load(); p != nil {
+		t.Fatalf("expected idle workers reclaimed during initOwnedCOWTxnWithOptions, got %+v", p)
 	}
 }

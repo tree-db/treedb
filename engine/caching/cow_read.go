@@ -147,7 +147,7 @@ type cowOwnedIterator struct {
 }
 
 func (db *DB) cowIterator(start, end []byte, reverse bool) (merging.Iterator, error) {
-	lease, err := db.cow.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowOwnedIterator{}))))
+	lease, err := db.cow.acquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowOwnedIterator{}))))
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +328,7 @@ func (s *Snapshot) buildCOWIteratorLocked(start, end []byte, reverse bool) (merg
 		bytes += memtable.COWAllocationCharge(tree.OwnedPointerProjectionAllocationSize()) + memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0))))
 		bytes += cowReadWorkspaceInspectionCharge()
 	}
-	lease, err := s.cowCache.budget.AcquireExternal(bytes)
+	lease, err := s.cowCache.acquireExternal(bytes)
 	if err != nil {
 		return nil, err
 	}

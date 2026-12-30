@@ -1138,7 +1138,7 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		scratchBytes += memtable.COWAllocationCharge(uint64(totalEntries) * uint64(unsafe.Sizeof(cowLiveResource{})))
 	}
 	var err error
-	scratchLease, err = c.budget.AcquireExternal(scratchBytes)
+	scratchLease, err = c.acquireExternal(scratchBytes)
 	if err != nil {
 		poisonWave(assignedCount, err)
 		return
@@ -1151,6 +1151,9 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			combinedEntries = append(combinedEntries, group[k].b.entries...)
 		}
 		mutation, err = c.journal.Prepare(combinedEntries, nil, false)
+		if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+			mutation, err = c.journal.Prepare(combinedEntries, nil, false)
+		}
 		if err != nil {
 			poisonWave(assignedCount, err)
 			return
@@ -1203,7 +1206,7 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 							}
 							ownerBytes := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowLiveResource{}))) +
 								memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0))))
-							ownerLease, leaseErr := c.budget.AcquireExternal(ownerBytes)
+							ownerLease, leaseErr := c.acquireExternal(ownerBytes)
 							if leaseErr != nil {
 								poisonWave(assignedCount, leaseErr)
 								return
@@ -1450,11 +1453,11 @@ type nativeWaveScratch struct {
 func (s *nativeWaveScratch) runDepsParallel(tasks, work int, fn func(int)) {
 	// Scale work by /8 so cowWaveWorkerPool's threshold=64 triggers at >=512 deps,
 	// keeping smaller waves inline at 0.7-3.0 us without wakeup latency.
-	s.stepBCache.waveWorkers.Run(tasks, work/8, fn)
+	s.stepBCache.runWave(tasks, work/8, fn)
 }
 
 func (s *nativeWaveScratch) runStepBParallel(tasks, work int, fn func(int)) {
-	if s.stepBInOuter || s.stepBCache == nil || s.stepBCache.waveWorkers == nil {
+	if s.stepBInOuter || !s.stepBCache.waveWorkersAvailable() {
 		for i := 0; i < tasks; i++ {
 			fn(i)
 		}
@@ -1466,7 +1469,7 @@ func (s *nativeWaveScratch) runStepBParallel(tasks, work int, fn func(int)) {
 		s.stepBJournalDispatched = true
 		c := s.stepBCache
 		effects := s.combinedEffects
-		c.waveWorkers.Run(1+tasks, work, func(idx int) {
+		c.runWave(1+tasks, work, func(idx int) {
 			if idx == 0 {
 				s.stepBMutation, s.stepBJournalErr = c.journal.PrepareEffects(nil, nil, false, effects)
 				return
@@ -1475,7 +1478,7 @@ func (s *nativeWaveScratch) runStepBParallel(tasks, work int, fn func(int)) {
 		})
 		return
 	}
-	s.stepBCache.waveWorkers.Run(tasks, work, fn)
+	s.stepBCache.runWave(tasks, work, fn)
 }
 
 func (s *nativeWaveScratch) inspectPrimaryKey(incarnation uint64, key []byte) bool {
@@ -1744,7 +1747,7 @@ func (c *cowCache) prepareNativeWaveOnlyInto(state backenddb.NativeSemanticState
 	old := c.cut
 	shards := len(c.writers)
 	bytes := cowWriteCutCharge(shards) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowPreparedCut{})))
-	leaseVal, err := c.budget.AcquireExternalValue(bytes)
+	leaseVal, err := c.acquireExternalValue(bytes)
 	if err != nil {
 		return nil, err
 	}
@@ -2197,13 +2200,13 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 					valErr = c.journal.ValidateCurrentDependencies(plan.StartSequence, plan.Effects)
 				}
 			} else {
-				if len(plan.Dependencies) >= cowNativeWaveDepParallelMinCount && c.waveWorkers != nil {
+				if len(plan.Dependencies) >= cowNativeWaveDepParallelMinCount && c.waveWorkersAvailable() {
 					changed, valErr = c.journal.ValidateDependenciesParallel(plan.StartSequence, plan.Dependencies, scratch.depRunFn)
 				} else {
 					changed, valErr = c.journal.DependenciesChanged(plan.StartSequence, plan.Dependencies)
 				}
 				if valErr == nil && !changed {
-					if len(plan.Effects) >= cowNativeWaveDepParallelMinCount && c.waveWorkers != nil {
+					if len(plan.Effects) >= cowNativeWaveDepParallelMinCount && c.waveWorkersAvailable() {
 						changed, valErr = c.journal.ValidateDependenciesParallel(plan.StartSequence, plan.Effects, scratch.depRunFn)
 					} else {
 						changed, valErr = c.journal.DependenciesChanged(plan.StartSequence, plan.Effects)
@@ -2353,7 +2356,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		journalErr        error
 		usedParallelStepB bool
 	)
-	if scratch.totalMutations >= cowNativeWaveParallelMinMutations && c.waveWorkers != nil {
+	if scratch.totalMutations >= cowNativeWaveParallelMinMutations && c.waveWorkersAvailable() {
 		usedParallelStepB = true
 		if parComb, ok := scratch.plans[0].(backenddb.NativePrimaryBatchParallelCombinable); ok {
 			scratch.stepBJournalPending = c.journal != nil
@@ -2373,7 +2376,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 		} else if c.journal != nil {
 			effects := scratch.combinedEffects
-			c.waveWorkers.Run(2, scratch.totalMutations, func(idx int) {
+			c.runWave(2, scratch.totalMutations, func(idx int) {
 				if idx == 0 {
 					scratch.stepBMutation, scratch.stepBJournalErr = c.journal.PrepareEffects(nil, nil, false, effects)
 					return
@@ -2402,7 +2405,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	if usedParallelStepB && prepErr == nil && pendingState != nil && len(combinedPub.Projections) == 0 && errors.Is(journalErr, memtable.ErrCOWCapacity) {
 		// Keep valid prepared roots and retry only journal admission once
 		// after reclaiming idle wave workers.
-		c.waveWorkers.ReleaseIdle()
+		c.releaseIdleWaveWorkers()
 		if c.journal != nil {
 			mutation, journalErr = c.journal.PrepareEffects(nil, nil, false, scratch.combinedEffects)
 		} else {
@@ -2426,7 +2429,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			failPreLSNFallback()
 			return
 		}
-		c.waveWorkers.ReleaseIdle()
+		c.releaseIdleWaveWorkers()
 		combinedPub, prepErr = scratch.plans[0].PrepareCombinedNativePrimaryBatch(latest, exact, scratch.plans)
 		pendingState = combinedPub.State
 		journalErr = nil
@@ -2442,7 +2445,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	var cutErr error
 	combinedCut, cutErr = c.prepareNativeWaveOnlyInto(pendingState, &scratch.combinedCutStorage)
-	if errors.Is(cutErr, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+	if errors.Is(cutErr, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
 		combinedCut, cutErr = c.prepareNativeWaveOnlyInto(pendingState, &scratch.combinedCutStorage)
 	}
 	if cutErr != nil {

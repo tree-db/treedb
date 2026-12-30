@@ -163,7 +163,7 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 						// Never retry a one-shot native plan after call 1 may have
 						// consumed borrowed custody; reclaim idle workers so the
 						// caller's retry/reconstruction starts with freed headroom.
-						c.waveWorkers.ReleaseIdle()
+						c.releaseIdleWaveWorkers()
 					}
 					return prepareErr
 				}
@@ -177,18 +177,18 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			}
 			if plan.PrebuiltEffects != nil && len(b.entries) == 0 {
 				mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
-				if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+				if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
 					mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
 				}
 			} else {
 				mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
-				if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+				if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
 					mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
 				}
 			}
 		} else {
 			mutation, err = c.journal.Prepare(b.entries, nil, false)
-			if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+			if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
 				mutation, err = c.journal.Prepare(b.entries, nil, false)
 			}
 		}
@@ -222,7 +222,7 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 	}
 	reusePrediction := len(b.shardCnts) == shards && len(b.cowState.predictionGroups) == shards && len(b.cowState.predictionStorage) == n
 	bytes := cowPreparationScratchCharge(shards, n, pointerCount, reusePrediction)
-	lease, err := c.budget.AcquireExternal(bytes)
+	lease, err := c.acquireExternal(bytes)
 	if err != nil {
 		return err
 	}
@@ -325,7 +325,7 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			}
 			for _, id := range p.dictionaries[i] {
 				ownerBytes := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowLiveResource{}))) + memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0))))
-				ownerLease, e := c.budget.AcquireExternal(ownerBytes)
+				ownerLease, e := c.acquireExternal(ownerBytes)
 				if e != nil {
 					return e
 				}

@@ -549,7 +549,11 @@ type cowCache struct {
 	semanticWakePending                                                                            atomic.Bool
 	flushWake                                                                                      chan struct{}
 	pointStaging                                                                                   *cowPointStaging
-	waveWorkers                                                                                    *cowWaveWorkerPool
+	waveWorkersMu                                                                                  sync.Mutex
+	waveWorkers                                                                                    atomic.Pointer[cowWaveWorkerPool]
+	waveWorkersDispatches                                                                          atomic.Uint64
+	waveWorkersEnabled                                                                             bool
+	waveWorkersClosed                                                                              bool
 }
 
 // Backend wrapper capture uses a separate lease: a basis can outlive every
@@ -929,6 +933,9 @@ func (db *DB) snapshotFromCOWCutInto(cut *cowReadCut, dst *boundedCachingSnapsho
 		extra += domBytes
 	}
 	pin, err := cut.shards[0].root.Acquire(extra)
+	if errors.Is(err, memtable.ErrCOWCapacity) && db.cow.releaseIdleWaveWorkers() {
+		pin, err = cut.shards[0].root.Acquire(extra)
+	}
 	if err != nil {
 		return nil, joinCOWCleanupError(err, db.cow.releaseCut(cut))
 	}
@@ -1068,7 +1075,7 @@ func (c *cowCache) prepareNative(groups [][]memtable.COWMutation, opts []memtabl
 		}
 	}
 	bytes := cowPreparedCutCharge(len(groups), len(old.frozen), needsSuccessors)
-	lease, err := c.budget.AcquireExternal(bytes)
+	lease, err := c.acquireExternal(bytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1106,7 +1113,7 @@ func (c *cowCache) prepareNative(groups [][]memtable.COWMutation, opts []memtabl
 			}
 		}
 		staged, err := c.writers[i].Prepare(groups[i], opts[i])
-		if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+		if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
 			staged, err = c.writers[i].Prepare(groups[i], opts[i])
 		}
 		if err != nil {
@@ -1200,10 +1207,7 @@ func (c *cowCache) prepareNativeOnlyInto(native *cowNativeOwner, dst *cowPrepare
 	old := c.cut
 	shards := len(c.writers)
 	bytes := cowWriteCutCharge(shards) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowPreparedCut{})))
-	leaseVal, err := c.budget.AcquireExternalValue(bytes)
-	if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
-		leaseVal, err = c.budget.AcquireExternalValue(bytes)
-	}
+	leaseVal, err := c.acquireExternalValue(bytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1603,7 +1607,7 @@ func (c *cowCache) closeWithBudget(closeBudget bool) error {
 		retired[i] = w.Close()
 	}
 	c.writerMu.Unlock()
-	c.waveWorkers.Close()
+	c.closeWaveWorkers()
 	if closeBudget {
 		c.budget.Close()
 	}

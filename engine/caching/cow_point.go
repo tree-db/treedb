@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"errors"
 	"time"
 	"unsafe"
 
@@ -218,6 +219,9 @@ func (st *cowPointStaging) prepareInlinePointLocked() (err error) {
 			}
 		}()
 		mutation, prepErr := c.journal.Prepare(st.entries[:], nil, false)
+		if errors.Is(prepErr, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+			mutation, prepErr = c.journal.Prepare(st.entries[:], nil, false)
+		}
 		if prepErr != nil {
 			return prepErr
 		}
@@ -235,7 +239,7 @@ func (st *cowPointStaging) prepareInlinePointLocked() (err error) {
 	c.prepareCalls.Add(1)
 	old := c.cut
 	shards := len(c.writers)
-	leaseVal, err := c.budget.AcquireExternalValue(cowWriteCutCharge(shards))
+	leaseVal, err := c.acquireExternalValue(cowWriteCutCharge(shards))
 	if err != nil {
 		return err
 	}

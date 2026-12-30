@@ -560,7 +560,7 @@ func (tx *nativeConditionalTxn) AdmitNativeBytes(bytes uint64) (backenddb.Native
 	if err := tx.ensureOpen(); err != nil {
 		return nil, err
 	}
-	return tx.db.cow.budget.AdmitNativeBytes(bytes)
+	return tx.db.cow.admitNativeBytes(bytes)
 }
 func (tx *nativeConditionalTxn) NativeAllocator() backenddb.NativeSemanticAllocator {
 	if tx == nil || tx.nativeClosed || tx.closed || tx.db == nil {

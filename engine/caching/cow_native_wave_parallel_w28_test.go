@@ -230,10 +230,10 @@ func TestNativeCOWFlatCombiner_ParallelWaveStepBAndBelowThreshold(t *testing.T) 
 		if tasksSeen.Load() < 2 {
 			t.Fatalf("expected >=2 parallel collection tasks executed, got %d", tasksSeen.Load())
 		}
-		if cache.cow.waveWorkers.spawnedCount() == 0 && runtime.GOMAXPROCS(0) >= 2 {
+		if p := cache.cow.waveWorkers.Load(); (p == nil || p.spawnedCount() == 0) && runtime.GOMAXPROCS(0) >= 2 {
 			t.Fatalf("expected cowWaveWorkerPool workers to spawn for >=64-mutation wave")
 		}
-		if runtime.GOMAXPROCS(0) >= 2 && cache.cow.waveWorkers.dispatchCount() == 0 {
+		if runtime.GOMAXPROCS(0) >= 2 && cache.cow.waveWorkersDispatches.Load() == 0 {
 			t.Fatalf("expected native wave worker dispatches > 0 for gated >=64-mutation wave")
 		}
 		if got := cache.cowCombiner.nativeFallbacks.Load(); got != 0 {
@@ -300,8 +300,8 @@ func TestNativeCOWFlatCombiner_ParallelWaveStepBAndBelowThreshold(t *testing.T) 
 			t.Fatalf("below-threshold wave expected inline seq path: seq=%d parallel=%d standalone=%d",
 				seqCalls.Load(), parallelCalls.Load(), standaloneCalls.Load())
 		}
-		if got := cache.cow.waveWorkers.spawnedCount(); got != 0 {
-			t.Fatalf("below-threshold wave spawned %d workers, want 0", got)
+		if p := cache.cow.waveWorkers.Load(); p != nil {
+			t.Fatalf("below-threshold wave allocated worker pool (%d workers), want nil", p.spawnedCount())
 		}
 	})
 }
@@ -628,7 +628,8 @@ func TestNativeCOWFlatCombiner_ValidateDependenciesParallelThreshold(t *testing.
 
 	s := acquireNativeWaveScratch()
 	defer releaseNativeWaveScratch(s)
-	s.stepBCache = &cowCache{waveWorkers: pool}
+	s.stepBCache = &cowCache{waveWorkersEnabled: true}
+	s.stepBCache.waveWorkers.Store(pool)
 
 	// Below 512 deps: work/8 < 64 -> must remain inline with 0 spawned workers.
 	var count atomic.Int64

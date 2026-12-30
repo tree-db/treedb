@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 )
 
@@ -62,6 +63,7 @@ type cowWaveWorkerPool struct {
 
 	// Observability and COWBudget accounting for retained pool/worker memory.
 	dispatches      atomic.Uint64
+	onDispatch      *atomic.Uint64
 	budget          *memtable.COWBudget
 	poolLease       memtable.COWExternalLease
 	hasPoolLease    bool
@@ -218,6 +220,9 @@ func (p *cowWaveWorkerPool) runParallel(numTasks int, fn func(taskIdx int)) {
 		p.workers[i].wake <- struct{}{}
 	}
 	p.dispatches.Add(1)
+	if p.onDispatch != nil {
+		p.onDispatch.Add(1)
+	}
 
 	leaderFinished := false
 	defer func() {
@@ -362,12 +367,39 @@ func (p *cowWaveWorkerPool) ReleaseIdle() bool {
 	return true
 }
 
+// tryBeginIdleClose transitions an idle pool to closed without blocking an
+// active wave or re-entrant caller. Callers that receive true must call
+// closeAndReportRefunded to join any stopped workers and refund leases.
+func (p *cowWaveWorkerPool) tryBeginIdleClose() bool {
+	if p == nil || p.closedAtomic.Load() {
+		return false
+	}
+	if !p.runMu.TryLock() {
+		return false
+	}
+	if p.closed {
+		p.runMu.Unlock()
+		return false
+	}
+	p.closed = true
+	p.closedAtomic.Store(true)
+	if p.stopCh != nil {
+		close(p.stopCh)
+	}
+	p.runMu.Unlock()
+	return true
+}
+
 // Close idempotently stops and joins all spawned worker goroutines and refunds
 // any COWBudget leases retained by the pool. Any subsequent Run calls execute
 // synchronously on the caller goroutine.
 func (p *cowWaveWorkerPool) Close() {
+	_ = p.closeAndReportRefunded()
+}
+
+func (p *cowWaveWorkerPool) closeAndReportRefunded() bool {
 	if p == nil {
-		return
+		return false
 	}
 	p.runMu.Lock()
 	if !p.closed {
@@ -409,4 +441,132 @@ func (p *cowWaveWorkerPool) Close() {
 	if hasPoolLease {
 		poolLease.Close()
 	}
+	return hasWorkersLease || hasPoolLease
+}
+
+func (c *cowCache) waveWorkersAvailable() bool {
+	if c == nil || runtime.GOMAXPROCS(0) <= 1 {
+		return false
+	}
+	if c.waveWorkers.Load() != nil {
+		return true
+	}
+	c.waveWorkersMu.Lock()
+	ok := c.waveWorkersEnabled && !c.waveWorkersClosed
+	c.waveWorkersMu.Unlock()
+	return ok
+}
+
+func (c *cowCache) ensureWaveWorkers() *cowWaveWorkerPool {
+	if c == nil {
+		return nil
+	}
+	if p := c.waveWorkers.Load(); p != nil {
+		return p
+	}
+	if runtime.GOMAXPROCS(0) <= 1 {
+		return nil
+	}
+	c.waveWorkersMu.Lock()
+	defer c.waveWorkersMu.Unlock()
+	if c.waveWorkersClosed || !c.waveWorkersEnabled {
+		return nil
+	}
+	if p := c.waveWorkers.Load(); p != nil {
+		return p
+	}
+	maxWorkers := runtime.GOMAXPROCS(0)
+	if maxWorkers <= 1 {
+		return nil
+	}
+	p := newCOWWaveWorkerPoolWithBudget(maxWorkers, defaultCOWWaveWorkerThreshold, c.budget)
+	if p == nil {
+		return nil
+	}
+	p.onDispatch = &c.waveWorkersDispatches
+	c.waveWorkers.Store(p)
+	return p
+}
+
+func (c *cowCache) runWave(numTasks, totalWork int, fn func(taskIdx int)) {
+	if numTasks <= 0 || fn == nil {
+		return
+	}
+	if c == nil || numTasks == 1 || totalWork < defaultCOWWaveWorkerThreshold || runtime.GOMAXPROCS(0) <= 1 {
+		for i := 0; i < numTasks; i++ {
+			fn(i)
+		}
+		return
+	}
+	p := c.ensureWaveWorkers()
+	if p == nil {
+		for i := 0; i < numTasks; i++ {
+			fn(i)
+		}
+		return
+	}
+	p.Run(numTasks, totalWork, fn)
+}
+
+func (c *cowCache) releaseIdleWaveWorkers() bool {
+	if c == nil || c.waveWorkers.Load() == nil {
+		return false
+	}
+	if !c.waveWorkersMu.TryLock() {
+		return false
+	}
+	p := c.waveWorkers.Load()
+	if p == nil || !p.tryBeginIdleClose() {
+		c.waveWorkersMu.Unlock()
+		return false
+	}
+	c.waveWorkers.Store(nil)
+	refunded := p.closeAndReportRefunded()
+	c.waveWorkersMu.Unlock()
+	return refunded
+}
+
+func (c *cowCache) closeWaveWorkers() {
+	if c == nil {
+		return
+	}
+	c.waveWorkersMu.Lock()
+	c.waveWorkersClosed = true
+	p := c.waveWorkers.Swap(nil)
+	c.waveWorkersMu.Unlock()
+	if p != nil {
+		p.Close()
+	}
+}
+
+func (c *cowCache) acquireExternal(bytes uint64) (*memtable.COWExternalLease, error) {
+	lease, err := c.budget.AcquireExternal(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+		lease, err = c.budget.AcquireExternal(bytes)
+	}
+	return lease, err
+}
+
+func (c *cowCache) acquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
+	lease, err := c.budget.AcquireExternalValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+		lease, err = c.budget.AcquireExternalValue(bytes)
+	}
+	return lease, err
+}
+
+func (c *cowCache) acquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
+	lease, err := c.budget.AcquireExternalResizableValue(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+		lease, err = c.budget.AcquireExternalResizableValue(bytes)
+	}
+	return lease, err
+}
+
+func (c *cowCache) admitNativeBytes(bytes uint64) (backenddb.NativeAllocationReceipt, error) {
+	lease, err := c.budget.AdmitNativeBytes(bytes)
+	if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkers() {
+		lease, err = c.budget.AdmitNativeBytes(bytes)
+	}
+	return lease, err
 }

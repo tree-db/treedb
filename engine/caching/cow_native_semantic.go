@@ -2,7 +2,6 @@ package caching
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -39,7 +38,7 @@ func (db *DB) CaptureNativeSemanticState(owner *transactionowner.Owner) (*Native
 	if db == nil || db.cow == nil || owner == nil || db.cow.txnOwner != owner {
 		return nil, ErrCOWUnsupported
 	}
-	lease, err := db.cow.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeSemanticCapture{}))))
+	lease, err := db.cow.acquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeSemanticCapture{}))))
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +64,7 @@ func (db *DB) CapturePooledNativeSemanticState(owner *transactionowner.Owner) (*
 	if db == nil || db.cow == nil || owner == nil || db.cow.txnOwner != owner {
 		return nil, ErrCOWUnsupported
 	}
-	lease, err := db.cow.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeSemanticCapture{}))))
+	lease, err := db.cow.acquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeSemanticCapture{}))))
 	if err != nil {
 		return nil, err
 	}
@@ -268,21 +267,21 @@ func (c *NativeSemanticCapture) AdmitNativeBytes(bytes uint64) (backenddb.Native
 	if c == nil || c.cut == nil || c.cache == nil {
 		return nil, backenddb.ErrClosed
 	}
-	return c.cache.budget.AdmitNativeBytes(bytes)
+	return c.cache.admitNativeBytes(bytes)
 }
 
 func (c *NativeSemanticCapture) AcquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
 	if c == nil || c.cut == nil || c.cache == nil {
 		return memtable.COWExternalLease{}, backenddb.ErrClosed
 	}
-	return c.cache.budget.AcquireExternalValue(bytes)
+	return c.cache.acquireExternalValue(bytes)
 }
 
 func (c *NativeSemanticCapture) AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
 	if c == nil || c.cut == nil || c.cache == nil {
 		return memtable.COWExternalLease{}, backenddb.ErrClosed
 	}
-	return c.cache.budget.AcquireExternalResizableValue(bytes)
+	return c.cache.acquireExternalResizableValue(bytes)
 }
 
 func (c *NativeSemanticCapture) NativeAllocator() backenddb.NativeSemanticAllocator {
@@ -488,7 +487,7 @@ func (b *Batch) SetNativeSemanticPublication(owner *transactionowner.Owner, nati
 		return err
 	}
 	c := b.db.cow
-	lease, err := c.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
+	lease, err := c.acquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
 	if err != nil {
 		return err
 	}
@@ -776,7 +775,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 			}
 		}()
 		if sync {
-			lease, admissionErr := db.cow.budget.AdmitNativeBytes(backenddb.NativeSealReceiptAllocationBytes())
+			lease, admissionErr := db.cow.admitNativeBytes(backenddb.NativeSealReceiptAllocationBytes())
 			if admissionErr != nil {
 				return result, admissionErr
 			}
@@ -860,10 +859,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 	if bridge != nil {
 		charge += memtable.COWAllocationCharge(bridge.NativeCommandWALCompletionBytes())
 	}
-	completionLease, completionErr := db.cow.budget.AcquireExternalValue(charge)
-	if errors.Is(completionErr, memtable.ErrCOWCapacity) && db.cow.waveWorkers.ReleaseIdle() {
-		completionLease, completionErr = db.cow.budget.AcquireExternalValue(charge)
-	}
+	completionLease, completionErr := db.cow.acquireExternalValue(charge)
 	if completionErr != nil {
 		return result, completionErr
 	}

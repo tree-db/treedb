@@ -15350,9 +15350,13 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		if err := cowOwner.bindAcceptedPrefix(provider); err != nil {
 			return nil, err
 		}
-		// Admit the optional wave worker pool strictly after required startup
+		// Enable lazy wave worker pool creation strictly after required startup
 		// allocations and mandatory accepted-prefix binding have succeeded.
-		cowOwner.waveWorkers = newCOWWaveWorkerPoolWithBudget(0, defaultCOWWaveWorkerThreshold, cowOwner.budget)
+		// No pool object or COWBudget lease is reserved until an eligible
+		// parallel dispatch runs with GOMAXPROCS >= 2.
+		cowOwner.waveWorkersMu.Lock()
+		cowOwner.waveWorkersEnabled = true
+		cowOwner.waveWorkersMu.Unlock()
 	}
 	var (
 		indexer        *memtable.HashSortedIndexer
@@ -39495,7 +39499,7 @@ func (db *DB) Stats() map[string]string {
 		stats["treedb.cache.cow.native_combiner_groups"] = strconv.FormatUint(db.cowCombiner.nativeGroups.Load(), 10)
 		stats["treedb.cache.cow.native_combiner_coalesced_commits"] = strconv.FormatUint(db.cowCombiner.nativeCoalescedCommits.Load(), 10)
 		stats["treedb.cache.cow.native_combiner_fallbacks"] = strconv.FormatUint(db.cowCombiner.nativeFallbacks.Load(), 10)
-		stats["treedb.cache.cow.native_wave_worker_dispatches"] = strconv.FormatUint(db.cow.waveWorkers.dispatchCount(), 10)
+		stats["treedb.cache.cow.native_wave_worker_dispatches"] = strconv.FormatUint(db.cow.waveWorkersDispatches.Load(), 10)
 	}
 	backendVlogMmap := backendVlogMmapStatsSnapshot(stats)
 	stats["treedb.process.identity.wal_dir"] = db.dir
@@ -46522,7 +46526,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			return err
 		}
 		err := b.cowPrepareWriteStorage()
-		if errors.Is(err, memtable.ErrCOWCapacity) && b.db.cow.waveWorkers.ReleaseIdle() {
+		if errors.Is(err, memtable.ErrCOWCapacity) && b.db.cow.releaseIdleWaveWorkers() {
 			err = b.cowPrepareWriteStorage()
 		}
 		if err != nil {
@@ -46604,7 +46608,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			if pressureRollover {
 				pressureRolloverUsed = true
 			}
-			if pressure && b.db.cow.waveWorkers.ReleaseIdle() {
+			if pressure && b.db.cow.releaseIdleWaveWorkers() {
 				rollover, pressure, pressureRollover, err = b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, cowPreflight)
 				if pressureRollover {
 					pressureRolloverUsed = true

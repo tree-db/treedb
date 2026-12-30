@@ -29,6 +29,84 @@ const (
 // or its ETag does not match expectedETag.
 var ErrPreconditionFailed = errors.New("objstore: precondition failed")
 
+// ErrConditionalRequestConflict is returned when an S3-compatible server
+// responds with HTTP 409 ConditionalRequestConflict during a conditional PUT.
+// It wraps ErrPreconditionFailed for backwards compatibility with callers that
+// check errors.Is(err, ErrPreconditionFailed), while allowing callers such as
+// StageIncrementalSnapshot to retry concurrent-write conflicts rather than
+// assuming the target object already exists.
+var ErrConditionalRequestConflict = fmt.Errorf("%w: conditional request conflict", ErrPreconditionFailed)
+
+// ErrConditionalPutMissingETag is returned when an HTTP conditional PUT
+// (If-None-Match or If-Match) commits with a 2xx response that omits ETag.
+var ErrConditionalPutMissingETag = errors.New("objstore: conditional put committed without ETag")
+
+type precomputedSHA256ContextKey struct{}
+
+type precomputedSHA256Hint struct {
+	reader *os.File
+	offset int64
+	size   int64
+	sha256 string
+}
+
+func withPrecomputedSHA256(ctx context.Context, r *os.File, offset, size int64, sha string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r == nil || size <= 0 || offset < 0 || !isValidSHA256Hex(sha) {
+		return ctx
+	}
+	return context.WithValue(ctx, precomputedSHA256ContextKey{}, precomputedSHA256Hint{
+		reader: r,
+		offset: offset,
+		size:   size,
+		sha256: strings.ToLower(sha),
+	})
+}
+
+// bytePreservingReaderUnwrapper is optionally implemented by unexported or
+// instrumentation reader wrappers (such as objstore/meter's
+// countingReadAtSeeker) that forward every Read/ReadAt/Seek byte-for-byte
+// without altering content or position.
+type bytePreservingReaderUnwrapper interface {
+	UnwrapBytePreservingReader() (io.Reader, bool)
+}
+
+func precomputedSHA256FromContext(ctx context.Context, r io.Reader, offset, size int64) string {
+	if ctx == nil || r == nil {
+		return ""
+	}
+	cur := r
+	var f *os.File
+	for depth := 0; depth <= maxBackendUnwrapDepth; depth++ {
+		if file, ok := cur.(*os.File); ok {
+			f = file
+			break
+		}
+		if depth == maxBackendUnwrapDepth {
+			return ""
+		}
+		uw, ok := cur.(bytePreservingReaderUnwrapper)
+		if !ok {
+			return ""
+		}
+		next, ok := uw.UnwrapBytePreservingReader()
+		if !ok || next == nil {
+			return ""
+		}
+		cur = next
+	}
+	if f == nil {
+		return ""
+	}
+	hint, ok := ctx.Value(precomputedSHA256ContextKey{}).(precomputedSHA256Hint)
+	if !ok || hint.reader != f || hint.offset != offset || hint.size != size || !isValidSHA256Hex(hint.sha256) {
+		return ""
+	}
+	return hint.sha256
+}
+
 // ConditionalBackend is an optional Backend extension providing atomic
 // compare-and-swap (CAS) object writes using S3/HTTP conditional headers
 // (If-None-Match: * and If-Match: <etag>) or local atomic primitives.
@@ -241,8 +319,8 @@ func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, con
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		etag := normalizeETag(resp.Header.Get("ETag"))
-		if condHeader != "" && etag == "" {
-			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag", key, condHeader, condValue, resp.StatusCode)
+		if condHeader != "" && !isStrongETag(etag) {
+			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning a strong ETag (got %q): %w", key, condHeader, condValue, resp.StatusCode, etag, ErrConditionalPutMissingETag)
 		}
 		return etag, nil
 	case http.StatusPreconditionFailed:
@@ -253,7 +331,7 @@ func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, con
 		if condHeader != "" {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			if isS3ConditionalConflictBody(errBody) {
-				return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d (ConditionalRequestConflict)", ErrPreconditionFailed, key, condHeader, condValue, resp.StatusCode)
+				return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d", ErrConditionalRequestConflict, key, condHeader, condValue, resp.StatusCode)
 			}
 		}
 	case http.StatusNotFound:
@@ -351,7 +429,14 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 		if ra, okRA := r.(io.ReaderAt); okRA {
 			if s, okSeek := r.(io.Seeker); okSeek {
 				if baseOff, seekErr := s.Seek(0, io.SeekCurrent); seekErr == nil {
-					if presetHash == "" {
+					effectiveHash := presetHash
+					if (effectiveHash == "" || strings.EqualFold(effectiveHash, unsignedPayloadSHA256)) && size > 0 {
+						if ctxSHA := precomputedSHA256FromContext(ctx, r, baseOff, size); ctxSHA != "" {
+							effectiveHash = ctxSHA
+							req.Header.Set("X-Amz-Content-Sha256", ctxSHA)
+						}
+					}
+					if effectiveHash == "" {
 						if size <= maxStreamingSeekHashBytes {
 							h := sha256.New()
 							n, copyErr := io.Copy(h, io.NewSectionReader(ra, baseOff, size))
@@ -438,8 +523,14 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		etag := normalizeETag(resp.Header.Get("ETag"))
-		if condHeader != "" && etag == "" {
-			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag", key, condHeader, condValue, resp.StatusCode)
+		if condHeader != "" && !isStrongETag(etag) {
+			missingErr := fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning a strong ETag (got %q): %w", key, condHeader, condValue, resp.StatusCode, etag, ErrConditionalPutMissingETag)
+			if advanceSeeker != nil {
+				if _, seekErr := advanceSeeker.Seek(advanceTo, io.SeekStart); seekErr != nil {
+					return "", errors.Join(missingErr, fmt.Errorf("objstore: advance PutReader cursor for %q: %w", key, seekErr))
+				}
+			}
+			return "", missingErr
 		}
 		if advanceSeeker != nil {
 			if _, seekErr := advanceSeeker.Seek(advanceTo, io.SeekStart); seekErr != nil {
@@ -455,7 +546,7 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 		if condHeader != "" {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			if isS3ConditionalConflictBody(errBody) {
-				return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d (ConditionalRequestConflict)", ErrPreconditionFailed, key, condHeader, condValue, resp.StatusCode)
+				return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d", ErrConditionalRequestConflict, key, condHeader, condValue, resp.StatusCode)
 			}
 		}
 	case http.StatusNotFound:
@@ -466,80 +557,105 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 	return "", fmt.Errorf("objstore: PUT %q failed with status %d", key, resp.StatusCode)
 }
 
-func (b *FSBackend) linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath string, info os.FileInfo, etag string) (published bool, err error) {
+func (b *FSBackend) linkTempFileIfAbsentLocked(key, cleanKey, full string, pub *fsTempPublication) error {
 	if _, statErr := os.Stat(full); statErr == nil {
-		return false, fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
+		return fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return false, statErr
+		return statErr
 	}
 
-	if linkErr := os.Link(tmpPath, full); linkErr != nil {
+	usedLink := true
+	if linkErr := os.Link(pub.path, full); linkErr != nil {
 		if errors.Is(linkErr, os.ErrExist) {
-			return false, fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
+			return fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
 		}
 		// Fallback for filesystems without hard-link support (e.g. some Windows
 		// or FUSE mounts): root lock serializes writers and os.Rename publishes
 		// complete synced bytes atomically.
 		if _, statErr := os.Stat(full); statErr == nil {
-			return false, fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
+			return fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return false, statErr
+			return statErr
 		}
-		if renameErr := os.Rename(tmpPath, full); renameErr != nil {
-			return false, renameErr
+		if renameErr := os.Rename(pub.path, full); renameErr != nil {
+			return renameErr
 		}
+		usedLink = false
 	} else {
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(pub.path)
 	}
 
-	b.cachePublishedETag(cleanKey, info, etag)
-	return true, nil
+	// Hard-link publication bumps ctime (and unlinking bumps it again), which
+	// can fall in the same coarse filesystem timestamp tick. Only allow verified
+	// cache seeding on the direct os.Rename path.
+	pub.finish(b, cleanKey, !usedLink)
+	return nil
 }
 
-func (b *FSBackend) writeTempFileReader(dir, key string, r io.Reader, size int64) (string, os.FileInfo, string, error) {
+func (b *FSBackend) writeTempFileReader(ctx context.Context, dir, key string, r io.Reader, size int64) (fsTempPublication, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", nil, "", err
+		return fsTempPublication{}, err
 	}
 	tmp, err := os.CreateTemp(dir, ".objstore-*.tmp")
 	if err != nil {
-		return "", nil, "", err
+		return fsTempPublication{}, err
 	}
 	tmpPath := tmp.Name()
 	keep := false
 	defer func() {
 		if !keep {
+			if tmp != nil {
+				_ = tmp.Close()
+				tmp = nil
+			}
 			_ = os.Remove(tmpPath)
 		}
 	}()
 
 	h := sha256.New()
 	if size > 0 {
-		n, copyErr := io.Copy(io.MultiWriter(tmp, h), &exactSizeReader{r: r, remaining: size})
+		n, copyErr := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, &exactSizeReader{r: r, remaining: size}))
 		if copyErr != nil {
-			_ = tmp.Close()
-			return "", nil, "", copyErr
+			return fsTempPublication{}, copyErr
 		}
 		if n != size {
-			_ = tmp.Close()
-			return "", nil, "", fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
+			return fsTempPublication{}, fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
 		}
 	}
 	if b.publicFiles {
 		if err := tmp.Chmod(0644); err != nil {
-			_ = tmp.Close()
-			return "", nil, "", err
+			return fsTempPublication{}, err
 		}
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return "", nil, "", err
+		return fsTempPublication{}, err
 	}
-	info, _ := tmp.Stat()
-	if err := tmp.Close(); err != nil {
-		return "", nil, "", err
+	var (
+		preID fsFileIdentity
+		okPre bool
+	)
+	if info, statErr := tmp.Stat(); statErr == nil {
+		preID, okPre = fsFileIdentityOfFile(tmp, info)
+	}
+	pub := fsTempPublication{
+		path:  tmpPath,
+		preID: preID,
+		okPre: okPre,
+		size:  size,
+		etag:  `"` + hex.EncodeToString(h.Sum(nil)) + `"`,
+	}
+	if fsKeepTempOpenAcrossRename {
+		pub.file = tmp
+		tmp = nil
+	} else {
+		closeErr := tmp.Close()
+		tmp = nil
+		if closeErr != nil {
+			return fsTempPublication{}, closeErr
+		}
 	}
 	keep = true
-	return tmpPath, info, `"` + hex.EncodeToString(h.Sum(nil)) + `"`, nil
+	return pub, nil
 }
 
 // PutIfAbsent atomically creates key on the local filesystem only if it does
@@ -557,16 +673,11 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
+	pub, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return "", err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer pub.cleanup()
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -574,12 +685,10 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 	}
 	defer unlock()
 
-	published, err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath, info, etag)
-	if err != nil {
+	if err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, &pub); err != nil {
 		return "", err
 	}
-	cleanup = !published
-	return etag, nil
+	return pub.etag, nil
 }
 
 // PutIfMatch atomically replaces key on the local filesystem only if key exists
@@ -601,16 +710,11 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
+	pub, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return "", err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer pub.cleanup()
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -628,7 +732,7 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	// Hash the open regular file directly under the root mutation lock rather
 	// than trusting the (inode, size, mtime) ETag cache, so an external
 	// in-place overwrite with preserved/restored mtime can never pass CAS.
-	curETag, etagErr := hashOpenFileETag(curFile)
+	curETag, etagErr := hashOpenFileETagCtx(ctx, curFile)
 	_ = curFile.Close()
 	if etagErr != nil {
 		return "", etagErr
@@ -636,12 +740,11 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	if !etagsMatch(curETag, expected) {
 		return "", fmt.Errorf("%w: key %q etag %s != expected %s", ErrPreconditionFailed, key, curETag, expected)
 	}
-	if err := replaceFSObject(tmpPath, full); err != nil {
+	if err := replaceFSObject(pub.path, full); err != nil {
 		return "", err
 	}
-	cleanup = false
-	b.cachePublishedETag(cleanKey, info, etag)
-	return etag, nil
+	pub.finish(b, cleanKey, true)
+	return pub.etag, nil
 }
 
 // PutReader streams payload bytes from r into a temporary file on disk and
@@ -663,16 +766,11 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileReader(filepath.Dir(full), key, r, size)
+	pub, err := b.writeTempFileReader(ctx, filepath.Dir(full), key, r, size)
 	if err != nil {
 		return "", err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer pub.cleanup()
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -680,12 +778,11 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 	}
 	defer unlock()
 
-	if err := replaceFSObject(tmpPath, full); err != nil {
+	if err := replaceFSObject(pub.path, full); err != nil {
 		return "", err
 	}
-	cleanup = false
-	b.cachePublishedETag(cleanKey, info, etag)
-	return etag, nil
+	pub.finish(b, cleanKey, true)
+	return pub.etag, nil
 }
 
 // PutReaderIfAbsent streams payload bytes from r into a temporary file on disk
@@ -711,16 +808,11 @@ func (b *FSBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Read
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileReader(filepath.Dir(full), key, r, size)
+	pub, err := b.writeTempFileReader(ctx, filepath.Dir(full), key, r, size)
 	if err != nil {
 		return "", err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer pub.cleanup()
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -728,10 +820,8 @@ func (b *FSBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Read
 	}
 	defer unlock()
 
-	published, err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath, info, etag)
-	if err != nil {
+	if err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, &pub); err != nil {
 		return "", err
 	}
-	cleanup = !published
-	return etag, nil
+	return pub.etag, nil
 }

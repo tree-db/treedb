@@ -122,3 +122,36 @@ func TestStaticRejectsSymlinks(t *testing.T) {
 		t.Fatal("pointer touched", err)
 	}
 }
+
+func TestStaticExport_ExplicitTempDir(t *testing.T) {
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing-tmpdir"))
+	src, dst, scratch := t.TempDir(), t.TempDir(), t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, src)
+	opts.ValueLog.PointerThreshold = 64
+	db, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSync([]byte("k"), bytes.Repeat([]byte("z"), 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := objstore.ExportStaticWithOptions(context.Background(), src, dst, objstore.StaticOptions{
+		TempDir: scratch,
+	})
+	if err != nil {
+		t.Fatalf("ExportStaticWithOptions(TempDir): %v", err)
+	}
+	if len(m.RemoteSegments) == 0 {
+		t.Fatal("expected remote segments")
+	}
+	entries, err := os.ReadDir(scratch)
+	if err != nil {
+		t.Fatalf("ReadDir(scratch): %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("leaked temp files in scratch: %v", entries)
+	}
+}

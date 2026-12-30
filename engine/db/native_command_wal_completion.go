@@ -28,25 +28,23 @@ type NativeCommandWALSpareCompletion interface {
 // callback and optional pre-reserved barrier spare ticket for
 // NativeCommandWALWaveCompletion.RegisterNativeCommandWALWave.
 //
-// Guard and Intent optionally enable the zero-copy vectored wave append path
-// when every member in a wave (len >= 2) shares the same non-nil Guard and
-// supplies an eligible non-nil Intent. Callers that leave Guard or Intent nil
-// transparently retain the sequential AppendFrame(false) path.
+// AcquireGuard and Intent optionally enable the zero-copy vectored wave append
+// path when every member in a wave (len >= 2) supplies non-nil AcquireGuard and
+// Intent. AcquireGuard is always invoked strictly AFTER acquiring
+// commandWALPublicOperationGate.RLock and commandWALPublicPublishMu.Lock,
+// preventing lock-order inversion by construction. Callers that leave
+// AcquireGuard or Intent nil transparently retain the sequential
+// AppendFrame(false) path.
 //
 // RecordAssigned is optionally invoked on the vectored path once per assigned
 // member right after AppendNativeWaveParticipants returns assigned LSNs (with
 // the append error, if any) so callers can record accepted-prefix and receipt
 // state without re-entering AppendFrame. It is not called on the sequential
 // AppendFrame fallback path (where AppendFrame already owns receipt recording).
-// AcquireGuard optionally acquires and returns the wave's shared staging
-// guard from inside RegisterNativeCommandWALWave (strictly AFTER acquiring
-// commandWALPublicOperationGate.RLock and commandWALPublicPublishMu.Lock,
-// preserving the exact lock order as AppendFrame).
 type NativeCommandWALWaveMember struct {
 	Completion     NativeCommandWALCompletion
 	AppendFrame    func(bool) (uint64, error)
 	Spare          rootpublication.AcceptedTicket
-	Guard          *CommandWALStagingGuardV1
 	AcquireGuard   func() (*CommandWALStagingGuardV1, error)
 	Intent         *CommandWALIntent
 	RecordAssigned func(CommandWALLSNRange, error) error

@@ -48,30 +48,64 @@ func makeWaveTestItems(t *testing.T, count, valSize int, class CommandDurability
 	return items
 }
 
+func openStreamCommandJournalForTest(t *testing.T, dir string, opts CommandJournalOptions) *CommandJournal {
+	t.Helper()
+	j, err := openCommandJournal(dir, opts, false)
+	if err != nil {
+		t.Fatalf("openStreamCommandJournalForTest: %v", err)
+	}
+	if j.writer.fixed != nil {
+		// Force an empty explicit stream segment (fixedCapacity=0) so stream
+		// writev tests run identically on ext4, tmpfs, XFS, overlay, and APFS.
+		oldBudget := j.writer.fixedBudget
+		oldSeq := j.writer.segmentSeq
+		path := j.path
+		if err := j.writer.Close(); err != nil {
+			_ = j.owner.Close()
+			t.Fatalf("close initial fixed writer: %v", err)
+		}
+		if err := os.Remove(path); err != nil {
+			_ = j.owner.Close()
+			t.Fatalf("remove initial fixed segment: %v", err)
+		}
+		sw, err := NewWriterWithOptions(path, Options{
+			MaxSegmentSize:                  opts.MaxSegmentSize,
+			BufferSize:                      opts.BufferSize,
+			DeferredCommandBufferSize:       opts.DeferredCommandBufferSize,
+			DeferredCommandBufferRetainSize: opts.DeferredCommandBufferRetainSize,
+			Compress:                        opts.Compress,
+			Cipher:                          opts.Cipher,
+			LaneID:                          uint32(opts.Lane),
+			SegmentID:                       uint32(oldSeq),
+			StoreID:                         opts.StoreID,
+		})
+		if err != nil {
+			_ = j.owner.Close()
+			t.Fatalf("NewWriterWithOptions(explicit stream): %v", err)
+		}
+		sw.fixedBudget = oldBudget
+		sw.segmentSeq = oldSeq
+		sw.journalFileSync = &j.fileSync
+		j.writer = sw
+		j.syncAdvisoryActiveBytesLocked()
+	}
+	if j.writer.fixed != nil {
+		_ = j.Close()
+		t.Fatalf("expected stream writer, got fixed container")
+	}
+	return j
+}
+
 func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 	t.Run("stream_m16_byte_identical_single_writev_zero_copy", func(t *testing.T) {
 		dirWave := t.TempDir()
 		dirSingle := t.TempDir()
 
-		jWave, err := OpenCommandJournal(dirWave, CommandJournalOptions{
-			PreferExt4Stream: true,
-		})
-		if err != nil {
-			t.Fatalf("open wave journal: %v", err)
-		}
+		jWave := openStreamCommandJournalForTest(t, dirWave, CommandJournalOptions{})
 		defer func() { _ = jWave.Close() }()
 
-		jSingle, err := OpenCommandJournal(dirSingle, CommandJournalOptions{
-			PreferExt4Stream: true,
-		})
-		if err != nil {
-			t.Fatalf("open single journal: %v", err)
-		}
+		jSingle := openStreamCommandJournalForTest(t, dirSingle, CommandJournalOptions{})
 		defer func() { _ = jSingle.Close() }()
-
-		if jWave.writer.fixed != nil {
-			t.Fatalf("expected stream writer when PreferExt4Stream=true")
-		}
 
 		const m = 16
 		items := makeWaveTestItems(t, m, 256, CommandDurabilityRelaxed)
@@ -140,6 +174,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		if !bytes.Equal(waveBytes, singleBytes) {
 			t.Fatalf("wave segment bytes (%d) differ from sequential single appends (%d)", len(waveBytes), len(singleBytes))
 		}
+		if jWave.writer.writtenFileBytes != int64(len(waveBytes)) {
+			t.Fatalf("writtenFileBytes = %d, want %d", jWave.writer.writtenFileBytes, len(waveBytes))
+		}
 
 		waveFrames, err := ScanCommandFramesV2(jWave.Path(), Options{})
 		if err != nil {
@@ -161,12 +198,7 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 
 	t.Run("stream_iov_max_chunking", func(t *testing.T) {
 		dir := t.TempDir()
-		j, err := OpenCommandJournal(dir, CommandJournalOptions{
-			PreferExt4Stream: true,
-		})
-		if err != nil {
-			t.Fatalf("open journal: %v", err)
-		}
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
 		defer func() { _ = j.Close() }()
 
 		const m = 520 // 2*m = 1040 > IOV_MAX (1024) -> 2 writev calls
@@ -207,12 +239,7 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 
 	t.Run("stream_partial_writev_truncates_and_poisons", func(t *testing.T) {
 		dir := t.TempDir()
-		j, err := OpenCommandJournal(dir, CommandJournalOptions{
-			PreferExt4Stream: true,
-		})
-		if err != nil {
-			t.Fatalf("open journal: %v", err)
-		}
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
 		defer func() { _ = j.Close() }()
 
 		// Seed one good frame and flush it so pre-wave size is non-zero.
@@ -270,13 +297,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 
 	t.Run("pre_lsn_validation_and_fallbacks", func(t *testing.T) {
 		dir := t.TempDir()
-		j, err := OpenCommandJournal(dir, CommandJournalOptions{
-			PreferExt4Stream:   true,
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{
 			SegmentTargetBytes: 1024,
 		})
-		if err != nil {
-			t.Fatalf("open journal: %v", err)
-		}
 		defer func() { _ = j.Close() }()
 
 		// Invalid member k > 0 (pre-assigned LSN) must reject with AssignedCount == 0.
@@ -321,13 +344,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFrameCipher: %v", err)
 		}
-		jEnc, err := OpenCommandJournal(encDir, CommandJournalOptions{
-			PreferExt4Stream: true,
-			Cipher:           cipher,
+		jEnc := openStreamCommandJournalForTest(t, encDir, CommandJournalOptions{
+			Cipher: cipher,
 		})
-		if err != nil {
-			t.Fatalf("open encrypted journal: %v", err)
-		}
 		defer func() { _ = jEnc.Close() }()
 		encItems := makeWaveTestItems(t, 4, 64, CommandDurabilityRelaxed)
 		res, err = jEnc.AppendCommandWaveV2(encItems, false, nil)
@@ -338,13 +357,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		// Empty segment where cumulative wave bytes exceed SegmentTargetBytes must
 		// return ErrCommandWaveFallback pre-LSN (only frame 0 may exceed target).
 		emptyDir := t.TempDir()
-		jEmpty, err := OpenCommandJournal(emptyDir, CommandJournalOptions{
-			PreferExt4Stream:   true,
+		jEmpty := openStreamCommandJournalForTest(t, emptyDir, CommandJournalOptions{
 			SegmentTargetBytes: 1024,
 		})
-		if err != nil {
-			t.Fatalf("open empty journal: %v", err)
-		}
 		defer func() { _ = jEmpty.Close() }()
 		crossItems := makeWaveTestItems(t, 2, 600, CommandDurabilityRelaxed)
 		res, err = jEmpty.AppendCommandWaveV2(crossItems, false, nil)
@@ -358,13 +373,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		// Non-empty pendingStableRotations must fall back pre-LSN without
 		// consuming LSNs or invoking the wave hook.
 		rotDir := t.TempDir()
-		jRot, err := OpenCommandJournal(rotDir, CommandJournalOptions{
-			PreferExt4Stream:       true,
+		jRot := openStreamCommandJournalForTest(t, rotDir, CommandJournalOptions{
 			CaptureStableResources: true,
 		})
-		if err != nil {
-			t.Fatalf("open rot journal: %v", err)
-		}
 		defer func() { _ = jRot.Close() }()
 		jRot.pendingStableRotations = append(jRot.pendingStableRotations, &CommandJournalStableRotation{})
 		rotItems := makeWaveTestItems(t, 2, 64, CommandDurabilityRelaxed)
@@ -389,10 +400,7 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		// (a) Streak one below threshold + [small, large] must return
 		//     ErrCommandWaveFallback pre-LSN without mutating streak or LSNs.
 		dirA := t.TempDir()
-		jA, err := OpenCommandJournal(dirA, CommandJournalOptions{PreferExt4Stream: true})
-		if err != nil {
-			t.Fatalf("open jA: %v", err)
-		}
+		jA := openStreamCommandJournalForTest(t, dirA, CommandJournalOptions{})
 		defer func() { _ = jA.Close() }()
 		jA.writer.containerSelection.bulkStream = true
 		jA.writer.fixedBudget = fixedWALDefaultCapacity
@@ -484,13 +492,9 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		// (a) StoreID header (24B) counted on fresh empty stream: two frames
 		//     whose encoded sizes total exactly SegmentTargetBytes must fall back.
 		sidDir := t.TempDir()
-		jSID, err := OpenCommandJournal(sidDir, CommandJournalOptions{
-			PreferExt4Stream: true,
-			StoreID:          42,
+		jSID := openStreamCommandJournalForTest(t, sidDir, CommandJournalOptions{
+			StoreID: 42,
 		})
-		if err != nil {
-			t.Fatalf("open jSID: %v", err)
-		}
 		defer func() { _ = jSID.Close() }()
 		two := makeWaveTestItems(t, 2, 128, CommandDurabilityRelaxed)
 		var exactWave int64
@@ -536,12 +540,7 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			return
 		}
 		laDir := t.TempDir()
-		jLA, err := OpenCommandJournal(laDir, CommandJournalOptions{
-			PreferExt4Stream: true,
-		})
-		if err != nil {
-			t.Fatalf("open jLA: %v", err)
-		}
+		jLA := openStreamCommandJournalForTest(t, laDir, CommandJournalOptions{})
 		defer func() {
 			jLA.mu.Lock()
 			if jLA.fixedAhead != nil {

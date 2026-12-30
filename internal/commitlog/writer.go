@@ -298,6 +298,19 @@ type writerFileSink struct {
 	dstFile dstFile
 }
 
+const walWritebackChunkBytes = 2 << 20
+
+func (w *Writer) recordStreamFileBytesWritten(n int64) {
+	if w == nil || n <= 0 || w.fixed != nil {
+		return
+	}
+	w.writtenFileBytes += n
+	if w.dstFile == nil && w.f != nil && w.writtenFileBytes-w.writebackHintOffset >= walWritebackChunkBytes {
+		w.writebackHintOffset = w.writtenFileBytes
+		_ = stableio.BeginWriteback(w.f, uint64(w.writtenFileBytes))
+	}
+}
+
 func (s *writerFileSink) Write(p []byte) (int, error) {
 	if s == nil || (s.file == nil && s.dstFile == nil) {
 		return 0, os.ErrInvalid
@@ -311,7 +324,7 @@ func (s *writerFileSink) Write(p []byte) (int, error) {
 		if s.owner != nil {
 			s.owner.observeWriteSyscalls(1, uint64(max(n, 0)), time.Since(start), err)
 			if err == nil && n > 0 {
-				s.owner.writtenFileBytes += int64(n)
+				s.owner.recordStreamFileBytesWritten(int64(n))
 			}
 		}
 		return n, err
@@ -324,13 +337,8 @@ func (s *writerFileSink) Write(p []byte) (int, error) {
 	n, err := s.file.Write(p)
 	if s.owner != nil {
 		s.owner.observeWriteSyscalls(1, uint64(max(n, 0)), time.Since(start), err)
-		if err == nil && n > 0 && s.owner.fixed == nil {
-			s.owner.writtenFileBytes += int64(n)
-			const walWritebackChunkBytes = 2 << 20
-			if s.owner.writtenFileBytes-s.owner.writebackHintOffset >= walWritebackChunkBytes {
-				s.owner.writebackHintOffset = s.owner.writtenFileBytes
-				_ = stableio.BeginWriteback(s.file, uint64(s.owner.writtenFileBytes))
-			}
+		if err == nil && n > 0 {
+			s.owner.recordStreamFileBytesWritten(int64(n))
 		}
 	}
 	return n, err
@@ -686,6 +694,9 @@ func (w *Writer) writev(parts [][]byte) error {
 	w.observeWriteSyscalls(totalStats.syscalls, totalStats.bytes, time.Since(start), err)
 	if err != nil {
 		return w.poisonCommandBuffer(err)
+	}
+	if totalStats.bytes > 0 {
+		w.recordStreamFileBytesWritten(int64(totalStats.bytes))
 	}
 	return nil
 }

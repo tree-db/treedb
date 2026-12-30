@@ -109,9 +109,11 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			badComps[i] = c
 			badMembers[i] = backenddb.NativeCommandWALWaveMember{
 				Completion: c,
-				Guard:      guard,
-				Intent:     intent,
-				Spare:      sp,
+				AcquireGuard: func() (*backenddb.CommandWALStagingGuardV1, error) {
+					return guard, nil
+				},
+				Intent: intent,
+				Spare:  sp,
 				AppendFrame: func(bool) (uint64, error) {
 					t.Fatalf("AppendFrame should not run on non-fallback validation error")
 					return 0, nil
@@ -184,6 +186,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		comps := make([]backenddb.NativeCommandWALCompletion, m)
 		members := make([]backenddb.NativeCommandWALWaveMember, m)
 		recorded := make([]backenddb.CommandWALLSNRange, m)
+		acquireGuard := func() (*backenddb.CommandWALStagingGuardV1, error) {
+			return guard, nil
+		}
 		for i := 0; i < m; i++ {
 			c, err := database.PrepareNativeCommandWAL(256, true)
 			if err != nil {
@@ -197,10 +202,10 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			idx := i
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
-				Completion: c,
-				Guard:      guard,
-				Intent:     intent,
-				Spare:      sp,
+				Completion:   c,
+				AcquireGuard: acquireGuard,
+				Intent:       intent,
+				Spare:        sp,
 				RecordAssigned: func(r backenddb.CommandWALLSNRange, rerr error) error {
 					if rerr != nil {
 						return fmt.Errorf("unexpected append err for member %d: %w", idx, rerr)
@@ -370,6 +375,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		comps := make([]backenddb.NativeCommandWALCompletion, m)
 		members := make([]backenddb.NativeCommandWALWaveMember, m)
 		recorded := make([]backenddb.CommandWALLSNRange, m)
+		acquireGuard := func() (*backenddb.CommandWALStagingGuardV1, error) {
+			return guard, nil
+		}
 		for i := 0; i < m; i++ {
 			c, err := database.PrepareNativeCommandWAL(256, false)
 			if err != nil {
@@ -379,9 +387,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			idx := i
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
-				Completion: c,
-				Guard:      guard,
-				Intent:     intent,
+				Completion:   c,
+				AcquireGuard: acquireGuard,
+				Intent:       intent,
 				RecordAssigned: func(r backenddb.CommandWALLSNRange, rerr error) error {
 					if rerr != nil {
 						return rerr
@@ -460,6 +468,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		comps := make([]backenddb.NativeCommandWALCompletion, m)
 		members := make([]backenddb.NativeCommandWALWaveMember, m)
 		calls := 0
+		acquireGuard := func() (*backenddb.CommandWALStagingGuardV1, error) {
+			return guard, nil
+		}
 		for i := 0; i < m; i++ {
 			c, err := database.PrepareNativeCommandWAL(256, true)
 			if err != nil {
@@ -474,10 +485,10 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			idx := i
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
-				Completion: c,
-				Guard:      guard,
-				Intent:     intent,
-				Spare:      sp,
+				Completion:   c,
+				AcquireGuard: acquireGuard,
+				Intent:       intent,
+				Spare:        sp,
 				RecordAssigned: func(backenddb.CommandWALLSNRange, error) error {
 					calls++
 					if idx == 2 {
@@ -567,6 +578,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		const m = 2
 		comps := make([]backenddb.NativeCommandWALCompletion, m)
 		members := make([]backenddb.NativeCommandWALWaveMember, m)
+		acquireGuard2 := func() (*backenddb.CommandWALStagingGuardV1, error) {
+			return guard2, nil
+		}
 		for i := 0; i < m; i++ {
 			c, err := db1.PrepareNativeCommandWAL(256, true)
 			if err != nil {
@@ -580,10 +594,10 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			intent := makeKVWaveIntent(t, b1, fmt.Sprintf("xdb-%d", i), 64)
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
-				Completion: c,
-				Guard:      guard2,
-				Intent:     intent,
-				Spare:      sp,
+				Completion:   c,
+				AcquireGuard: acquireGuard2,
+				Intent:       intent,
+				Spare:        sp,
 				AppendFrame: func(bool) (uint64, error) {
 					t.Fatalf("AppendFrame must not run on cross-DB guard mismatch")
 					return 0, nil
@@ -800,6 +814,9 @@ func TestRegisterPublicCommandWALNativeWave_PostAssignFailurePoisonsGroup(t *tes
 	const m = 4
 	comps := make([]backenddb.NativeCommandWALCompletion, m)
 	members := make([]backenddb.NativeCommandWALWaveMember, m)
+	acquireGuard := func() (*backenddb.CommandWALStagingGuardV1, error) {
+		return guard, nil
+	}
 	for i := 0; i < m; i++ {
 		c, err := database.PrepareNativeCommandWAL(256, true)
 		if err != nil {
@@ -813,10 +830,10 @@ func TestRegisterPublicCommandWALNativeWave_PostAssignFailurePoisonsGroup(t *tes
 		intent := makeKVWaveIntent(t, backend, fmt.Sprintf("poison-%d", i), 64)
 		comps[i] = c
 		members[i] = backenddb.NativeCommandWALWaveMember{
-			Completion: c,
-			Guard:      guard,
-			Intent:     intent,
-			Spare:      sp,
+			Completion:   c,
+			AcquireGuard: acquireGuard,
+			Intent:       intent,
+			Spare:        sp,
 			AppendFrame: func(bool) (uint64, error) {
 				t.Fatalf("AppendFrame must not run")
 				return 0, nil
@@ -896,6 +913,9 @@ func BenchmarkNativeWaveCommandWALAppend(b *testing.B) {
 					payloads[i] = payload
 				}
 
+				acquireGuard := func() (*backenddb.CommandWALStagingGuardV1, error) {
+					return guard, nil
+				}
 				comps := make([]backenddb.NativeCommandWALCompletion, m)
 				members := make([]backenddb.NativeCommandWALWaveMember, m)
 				intents := make([]*backenddb.CommandWALIntent, m)
@@ -945,7 +965,7 @@ func BenchmarkNativeWaveCommandWALAppend(b *testing.B) {
 							},
 						}
 						if mode == "vectored" {
-							members[i].Guard = guard
+							members[i].AcquireGuard = acquireGuard
 							members[i].Intent = intent
 						}
 					}

@@ -4369,13 +4369,6 @@ func verifyColumnPartSectionChecksumsBatch(
 	if len(unverified) == 0 {
 		return nil
 	}
-	var advisedStack [16]bool
-	var advised []bool
-	if len(unverified) <= len(advisedStack) {
-		advised = advisedStack[:len(unverified)]
-	} else {
-		advised = make([]bool, len(unverified))
-	}
 	if pview.reader != nil && len(pview.reader.mmap) > 0 {
 		var rawRangesStack [16]columnAssetByteRange
 		rawRanges := rawRangesStack[:0]
@@ -4400,44 +4393,13 @@ func verifyColumnPartSectionChecksumsBatch(
 		for _, r := range coalesced {
 			madviseColumnAssetWillNeedMinWithHook(pview.reader.mmap, r.off, r.length, columnAssetMadvisePrefetchMinBytes)
 		}
-		if len(coalesced) > 0 {
-			for ui, idx := range unverified {
-				sec := pending[idx].sec
-				if sec.Length <= 0 {
-					advised[ui] = true
-					continue
-				}
-				sStart := ref.Offset + int64(sec.Offset)
-				sEnd := sStart + int64(sec.Length)
-				// Check whether all bytes of [sStart, sEnd) are covered by the
-				// sorted coalesced runs (a large section may span multiple <= 2 MiB runs).
-				covered := sStart
-				for _, r := range coalesced {
-					rEnd := r.off + r.length
-					if rEnd <= covered {
-						continue
-					}
-					if r.off > covered {
-						break
-					}
-					covered = rEnd
-					if covered >= sEnd {
-						advised[ui] = true
-						break
-					}
-				}
-			}
-		}
 	}
-	for ui, idx := range unverified {
+	// Verify all pending sections without issuing additional per-section
+	// MADV_WILLNEED calls so sections beyond columnAssetBatchMadviseMaxBytes
+	// cannot bypass the batch byte cap.
+	for _, idx := range unverified {
 		p := pending[idx]
-		var err error
-		if advised[ui] {
-			err = verifyColumnPartSectionChecksumNoPrefetch(rc, ref, pview, p.label, p.sec)
-		} else {
-			err = verifyColumnPartSectionChecksum(rc, ref, pview, p.label, p.sec)
-		}
-		if err != nil {
+		if err := verifyColumnPartSectionChecksumNoPrefetch(rc, ref, pview, p.label, p.sec); err != nil {
 			return err
 		}
 	}

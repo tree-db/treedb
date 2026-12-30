@@ -1097,6 +1097,14 @@ func (c *Collection) columnAssetRewriteRootDescriptorPreflight(state columnAsset
 }
 
 func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMeta(baseMeta, updatedMeta CollectionMeta, expectedCommitSeq, expectedSystemRoot uint64, rootNames []string, baseRootIDs map[string]uint64, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+	return c.buildColumnAssetRewriteSystemDeltaIteratorForMetaWithSummaryRefresh(baseMeta, updatedMeta, expectedCommitSeq, expectedSystemRoot, rootNames, baseRootIDs, rootIDs, true)
+}
+
+func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMetaNoSummaryRefresh(baseMeta, updatedMeta CollectionMeta, expectedCommitSeq, expectedSystemRoot uint64, rootNames []string, baseRootIDs map[string]uint64, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+	return c.buildColumnAssetRewriteSystemDeltaIteratorForMetaWithSummaryRefresh(baseMeta, updatedMeta, expectedCommitSeq, expectedSystemRoot, rootNames, baseRootIDs, rootIDs, false)
+}
+
+func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMetaWithSummaryRefresh(baseMeta, updatedMeta CollectionMeta, expectedCommitSeq, expectedSystemRoot uint64, rootNames []string, baseRootIDs map[string]uint64, rootIDs []uint64, refreshGenSummary bool) (iterator.UnsafeIterator, error) {
 	if len(rootIDs) != len(rootNames) {
 		return nil, unexpectedOrderedRootCountError(baseMeta.Name, len(rootNames), len(rootIDs))
 	}
@@ -1115,9 +1123,11 @@ func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMeta(baseMeta,
 		}
 		updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
 	}
-	if cs := updatedMeta.Options.ColumnStore; cs != nil && cs.Enabled && cs.PhysicalMutationParts == 0 && cs.ActiveManifest != nil && cs.ActiveManifest.Generation != 0 && cs.ActiveManifest.Checksum != 0 {
-		c.pendingGenSummaryGen.Store(cs.ActiveManifest.Generation)
-		c.pendingGenSummaryChecksum.Store(cs.ActiveManifest.Checksum)
+	if refreshGenSummary {
+		if cs := updatedMeta.Options.ColumnStore; cs != nil && cs.Enabled && cs.PhysicalMutationParts == 0 && cs.ActiveManifest != nil && cs.ActiveManifest.Generation != 0 && cs.ActiveManifest.Checksum != 0 {
+			c.pendingGenSummaryGen.Store(cs.ActiveManifest.Generation)
+			c.pendingGenSummaryChecksum.Store(cs.ActiveManifest.Checksum)
+		}
 	}
 	return buildSystemDeltaIterator(updates)
 }

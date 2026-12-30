@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,9 +14,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/typedcolumn"
@@ -1295,26 +1298,34 @@ func TestColumnGenerationSummary_HardeningRegressions(t *testing.T) {
 		// Remove hook so the newer generation build runs unblocked.
 		columnGenSummaryBeforePublishHook.Store(nil)
 
-		// Advance generation with a second batch and build the newer generation's summary!
-		if _, err := col.InsertBatch([][]byte{[]byte("r2")}, [][]byte{[]byte(`{"k":20}`)}); err != nil {
+		// Advance generation and build the newer summary through a SECOND distinct
+		// Collection handle on the same DB so col1's cached currentMeta() stays stale!
+		mgr2 := NewCollectionManager(d)
+		col2, err := mgr2.OpenCollection("gen_summary_stale_race")
+		if err != nil {
 			close(release)
-			t.Fatalf("InsertBatch gen2: %v", err)
+			t.Fatalf("OpenCollection second handle: %v", err)
 		}
-		if built, err := col.BuildColumnGenerationSummary(ctx); err != nil || !built {
+		if _, err := col2.InsertBatch([][]byte{[]byte("r2")}, [][]byte{[]byte(`{"k":20}`)}); err != nil {
 			close(release)
-			t.Fatalf("newer BuildColumnGenerationSummary: built=%v err=%v", built, err)
+			t.Fatalf("InsertBatch gen2 via col2: %v", err)
+		}
+		if built, err := col2.BuildColumnGenerationSummary(ctx); err != nil || !built {
+			close(release)
+			t.Fatalf("newer BuildColumnGenerationSummary via col2: built=%v err=%v", built, err)
 		}
 
-		// Resume the older build: it MUST detect it was superseded and return (false, nil) without overwriting!
+		// Resume the older build on col1: it MUST detect it was superseded across
+		// handles and return (false, nil) without overwriting!
 		close(release)
 		res := <-olderDone
 		if res.err != nil || res.built {
-			t.Fatalf("older build should abort cleanly as (false, nil), got built=%v err=%v", res.built, res.err)
+			t.Fatalf("older build on col1 should abort cleanly as (false, nil), got built=%v err=%v", res.built, res.err)
 		}
 
-		// Verify the sidecar on disk STILL matches the newer generation (SUM(k) == 30)!
+		// Verify the sidecar on disk STILL matches the newer generation (2 parts)!
 		resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
-		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		view, closeView, err := col2.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
 		if err != nil {
 			t.Fatalf("prepare view: %v", err)
 		}
@@ -1360,6 +1371,358 @@ func TestColumnGenerationSummary_HardeningRegressions(t *testing.T) {
 		// Late reservation after release MUST return 0!
 		if got := p.reserveBytes(0, 1<<20); got != 0 {
 			t.Fatalf("late reservation after release returned %d, want 0", got)
+		}
+	})
+
+	t.Run("CompactWithPositiveMutationLockTimeoutRefreshesSummary", func(t *testing.T) {
+		dir := t.TempDir()
+		cols := []ColumnStoreColumn{
+			{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		}
+		openCol := func() (*Collection, func() error) {
+			d, cleanupErr, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+			}
+			mgr := NewCollectionManager(d)
+			col, err := mgr.OpenCollection("timeout_compact_summary")
+			if err != nil {
+				_ = cleanupErr()
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			return col, cleanupErr
+		}
+
+		// Create collection and insert 4 batches.
+		var wantCount, wantSum int64
+		var rootDir, assetNamespace string
+		{
+			d, cleanupErr, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+			}
+			mgr := NewCollectionManager(d)
+			colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+				DocumentFormat:      DocumentFormatJSON,
+				Columns:             cols,
+				SortKey:             []ColumnSortKey{{Column: "k"}},
+				RetainedPayload:     ColumnRetainedPayloadNone,
+				ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+				OmitPrimaryKeyIndex: true,
+			})
+			if err != nil {
+				_ = cleanupErr()
+				t.Fatalf("NewColumnCollectionOptions: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "timeout_compact_summary", Options: colOpts}); err != nil {
+				_ = cleanupErr()
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("timeout_compact_summary")
+			if err != nil {
+				_ = cleanupErr()
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			for b := 0; b < 4; b++ {
+				const n = 100
+				ids := make([][]byte, n)
+				docs := make([][]byte, n)
+				for i := 0; i < n; i++ {
+					v := int64(b*100 + i + 1)
+					wantCount++
+					wantSum += v
+					ids[i] = []byte(fmt.Sprintf("b%d_r%03d", b, i))
+					docs[i] = []byte(fmt.Sprintf(`{"k":%d}`, v))
+				}
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					_ = cleanupErr()
+					t.Fatalf("InsertBatch %d: %v", b, err)
+				}
+			}
+
+			// Compact with a POSITIVE mutationLockTimeout (exercises lockMutationWithOptionalTimeout).
+			if _, err := col.columnStoreCompactWithLockTimeout(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				TargetMergedPartRows: 200,
+			}, 5*time.Second); err != nil {
+				_ = cleanupErr()
+				t.Fatalf("columnStoreCompactWithLockTimeout(1): %v", err)
+			}
+			view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+			if err != nil {
+				_ = cleanupErr()
+				t.Fatalf("prepare view: %v", err)
+			}
+			rootDir = view.ColumnAssetRootDir
+			assetNamespace = view.AssetNamespace
+			closeView()
+
+			resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+			if err := cleanupErr(); err != nil {
+				t.Fatalf("close 1: %v", err)
+			}
+		}
+
+		summaryPath, ns, err := columnGenerationSummaryFilePath(rootDir, assetNamespace)
+		if err != nil {
+			t.Fatalf("columnGenerationSummaryFilePath: %v", err)
+		}
+		if _, err := os.Stat(summaryPath); err != nil {
+			t.Fatalf("expected gen_summary_v1.tcs after columnStoreCompactWithLockTimeout: %v", err)
+		}
+
+		verifyColdZeroPartOpens := func(expCount, expSum, expMin, expMax int64) {
+			t.Helper()
+			col, cleanup := openCol()
+			defer func() { _ = cleanup() }()
+
+			hiddenDir := filepath.Join(t.TempDir(), "hidden_segments")
+			if err := os.MkdirAll(hiddenDir, 0o700); err != nil {
+				t.Fatalf("MkdirAll hiddenDir: %v", err)
+			}
+			segEntries, err := os.ReadDir(ns.SegmentDir)
+			if err != nil {
+				t.Fatalf("ReadDir segments: %v", err)
+			}
+			var moved []string
+			defer func() {
+				for _, name := range moved {
+					_ = os.Rename(filepath.Join(hiddenDir, name), filepath.Join(ns.SegmentDir, name))
+				}
+			}()
+			for _, e := range segEntries {
+				if strings.HasSuffix(e.Name(), ".tca") {
+					if err := os.Rename(filepath.Join(ns.SegmentDir, e.Name()), filepath.Join(hiddenDir, e.Name())); err != nil {
+						t.Fatalf("hide %s: %v", e.Name(), err)
+					}
+					moved = append(moved, e.Name())
+				}
+			}
+			if len(moved) == 0 {
+				t.Fatalf("expected at least one .tca file")
+			}
+
+			resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+			fullBefore := columnAssetFullChecksumBytes.Load()
+			secBefore := columnAssetSectionChecksumBytes.Load()
+
+			specs := []ColumnMetadataAggSpec{
+				{Op: ColumnMetadataAggCountStar},
+				{Op: ColumnMetadataAggSum, Column: "k"},
+				{Op: ColumnMetadataAggMin, Column: "k"},
+				{Op: ColumnMetadataAggMax, Column: "k"},
+			}
+			res, err := col.QueryColumnMetadataAggregates(ctx, specs)
+			if err != nil {
+				t.Fatalf("cold QueryColumnMetadataAggregates failed with hidden .tca files: %v", err)
+			}
+			if columnAssetFullChecksumBytes.Load() != fullBefore || columnAssetSectionChecksumBytes.Load() != secBefore {
+				t.Fatalf("expected 0 .tca CRC bytes via generation summary")
+			}
+			if res.RowsExamined != expCount ||
+				!res.Values[0].HasValue || res.Values[0].Int64 != expCount ||
+				!res.Values[1].HasValue || res.Values[1].Int64 != expSum ||
+				!res.Values[2].HasValue || res.Values[2].Int64 != expMin ||
+				!res.Values[3].HasValue || res.Values[3].Int64 != expMax {
+				t.Fatalf("unexpected agg results: rows=%d vals=%+v, want %d/%d/%d/%d",
+					res.RowsExamined, res.Values, expCount, expSum, expMin, expMax)
+			}
+		}
+
+		// Generation 1 must be answered cold with 0 .tca opens.
+		verifyColdZeroPartOpens(wantCount, wantSum, 1, 400)
+
+		// Append 2 more batches and compact again with a positive mutationLockTimeout;
+		// gen_summary_v1.tcs must automatically refresh to the newer generation!
+		{
+			col, cleanup := openCol()
+			for b := 4; b < 6; b++ {
+				const n = 100
+				ids := make([][]byte, n)
+				docs := make([][]byte, n)
+				for i := 0; i < n; i++ {
+					v := int64(b*100 + i + 1)
+					wantCount++
+					wantSum += v
+					ids[i] = []byte(fmt.Sprintf("b%d_r%03d", b, i))
+					docs[i] = []byte(fmt.Sprintf(`{"k":%d}`, v))
+				}
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					_ = cleanup()
+					t.Fatalf("InsertBatch %d: %v", b, err)
+				}
+			}
+			if _, err := col.columnStoreCompactWithLockTimeout(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				TargetMergedPartRows: 250,
+			}, 5*time.Second); err != nil {
+				_ = cleanup()
+				t.Fatalf("columnStoreCompactWithLockTimeout(2): %v", err)
+			}
+			resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+			if err := cleanup(); err != nil {
+				t.Fatalf("close 2: %v", err)
+			}
+		}
+
+		// Generation 2 must also be answered cold with 0 .tca opens and updated stats.
+		verifyColdZeroPartOpens(wantCount, wantSum, 1, 600)
+	})
+
+	t.Run("SameSizeSameMtimeReplacementInvalidatesCache", func(t *testing.T) {
+		cols := []ColumnStoreColumn{
+			{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		}
+		col, _, cleanup := openColdV4TestCollection(t, "gen_summary_same_mtime", cols, nil, ColumnRetainedPayloadNone)
+		defer cleanup()
+
+		if _, err := col.InsertBatch([][]byte{[]byte("r1")}, [][]byte{[]byte(`{"k":42}`)}); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		if built, err := col.BuildColumnGenerationSummary(ctx); err != nil || !built {
+			t.Fatalf("BuildColumnGenerationSummary: built=%v err=%v", built, err)
+		}
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		defer closeView()
+
+		// Warm the in-memory summary cache.
+		if summary, ok, err := loadColumnGenerationSummaryForView(view); err != nil || !ok || summary == nil {
+			t.Fatalf("initial loadColumnGenerationSummaryForView: summary=%v ok=%v err=%v", summary, ok, err)
+		}
+
+		summaryPath, ns, err := columnGenerationSummaryFilePath(view.ColumnAssetRootDir, view.AssetNamespace)
+		if err != nil {
+			t.Fatalf("columnGenerationSummaryFilePath: %v", err)
+		}
+		origInfo, err := os.Stat(summaryPath)
+		if err != nil {
+			t.Fatalf("Stat orig: %v", err)
+		}
+		origBytes, err := os.ReadFile(summaryPath)
+		if err != nil {
+			t.Fatalf("ReadFile orig: %v", err)
+		}
+
+		// Atomically replace with a corrupted file of the EXACT SAME SIZE and EXACT SAME MTIME!
+		badBytes := append([]byte(nil), origBytes...)
+		badBytes[len(badBytes)-1] ^= 0xff
+		tmpBad := filepath.Join(ns.TempDir, "same_size_same_mtime_bad.tcs")
+		if err := os.WriteFile(tmpBad, badBytes, 0o600); err != nil {
+			t.Fatalf("WriteFile bad: %v", err)
+		}
+		origMtime := origInfo.ModTime()
+		if err := os.Chtimes(tmpBad, origMtime, origMtime); err != nil {
+			t.Fatalf("Chtimes bad: %v", err)
+		}
+		if err := os.Rename(tmpBad, summaryPath); err != nil {
+			t.Fatalf("Rename bad: %v", err)
+		}
+
+		// Without clearing cache, the next load MUST detect the inode/ctime change
+		// and fail closed on the corrupted bytes instead of returning a cached hit!
+		if _, _, err := loadColumnGenerationSummaryForView(view); err == nil {
+			t.Fatalf("expected corruption error after same-size same-mtime replacement, got nil")
+		}
+	})
+
+	t.Run("SummaryCacheBoundedByDecodedMemory", func(t *testing.T) {
+		makeSummary := func(numParts int) *ColumnGenerationSummary {
+			parts := make([]ColumnGenerationPartSummary, numParts)
+			for i := range parts {
+				parts[i] = ColumnGenerationPartSummary{
+					Ref:           ColumnAssetRef{Generation: 1, PartID: uint64(i + 1), FileID: 1, Offset: int64(i * 100), Length: 100, Checksum: uint32(i + 1)},
+					Rows:          10,
+					HasIntStats:   true,
+					intColIndices: []uint32{0, 1},
+					intColStats:   []ColumnGenerationInt64ColumnStats{{Count: 10, ValueCount: 10}, {Count: 10, ValueCount: 10}},
+				}
+			}
+			s := &ColumnGenerationSummary{
+				ManifestGeneration: 1,
+				ColNames:           []string{"a", "b"},
+				Parts:              parts,
+			}
+			s.buildIndexes()
+			return s
+		}
+
+		small := makeSummary(2)
+		smallBytes := estimateColumnGenerationSummaryBytes(small)
+		cache := &columnGenerationSummaryCache{
+			maxEntries: 64,
+			maxBytes:   smallBytes*2 + smallBytes/2, // fits at most 2 small entries
+		}
+
+		stamp := func(ino uint64) columnGenerationSummaryFileStamp {
+			return columnGenerationSummaryFileStamp{dev: 1, ino: ino, size: 128, modTimeNano: 1, changeTimeNano: 1, valid: true}
+		}
+		k1 := columnGenerationSummaryCacheKey{cleanRootDir: "/r", namespace: "ns1"}
+		k2 := columnGenerationSummaryCacheKey{cleanRootDir: "/r", namespace: "ns2"}
+		k3 := columnGenerationSummaryCacheKey{cleanRootDir: "/r", namespace: "ns3"}
+		kHuge := columnGenerationSummaryCacheKey{cleanRootDir: "/r", namespace: "huge"}
+
+		cache.put(k1, stamp(1), small)
+		cache.put(k2, stamp(2), small)
+		cache.put(k3, stamp(3), small)
+		if cache.totalBytes > cache.maxBytes || len(cache.entries) != 2 {
+			t.Fatalf("expected 2 entries within byte budget: entries=%d totalBytes=%d maxBytes=%d", len(cache.entries), cache.totalBytes, cache.maxBytes)
+		}
+		if _, _, ok := cache.get(k1); ok {
+			t.Fatalf("expected k1 evicted by decoded-memory budget")
+		}
+		if _, _, ok := cache.get(k2); !ok {
+			t.Fatalf("expected k2 retained")
+		}
+		if _, _, ok := cache.get(k3); !ok {
+			t.Fatalf("expected k3 retained")
+		}
+
+		// Oversized single entry must be skipped without evicting k2/k3.
+		huge := makeSummary(100)
+		cache.put(kHuge, stamp(4), huge)
+		if _, _, ok := cache.get(kHuge); ok {
+			t.Fatalf("oversized summary must not be cached")
+		}
+		if len(cache.entries) != 2 || cache.totalBytes > cache.maxBytes {
+			t.Fatalf("oversized skip disturbed existing entries: entries=%d totalBytes=%d", len(cache.entries), cache.totalBytes)
+		}
+	})
+
+	t.Run("MalformedHighCountSidecarRejectedPreAlloc", func(t *testing.T) {
+		buildRawFrame := func(colCount, partCount uint32, payload []byte) []byte {
+			var hdr [columnGenerationSummaryHeaderBytes]byte
+			binary.LittleEndian.PutUint32(hdr[0:4], columnGenerationSummaryMagic)
+			binary.LittleEndian.PutUint16(hdr[4:6], columnGenerationSummaryVersion)
+			binary.LittleEndian.PutUint16(hdr[6:8], 0) // uncompressed raw payload
+			binary.LittleEndian.PutUint64(hdr[8:16], 1)
+			binary.LittleEndian.PutUint64(hdr[16:24], 1)
+			binary.LittleEndian.PutUint64(hdr[24:32], 1)
+			binary.LittleEndian.PutUint64(hdr[32:40], 1)
+			binary.LittleEndian.PutUint32(hdr[40:44], partCount)
+			binary.LittleEndian.PutUint32(hdr[44:48], colCount)
+			binary.LittleEndian.PutUint32(hdr[48:52], uint32(len(payload)))
+			binary.LittleEndian.PutUint32(hdr[52:56], uint32(len(payload)))
+			binary.LittleEndian.PutUint32(hdr[56:60], crc.Checksum(payload))
+			binary.LittleEndian.PutUint32(hdr[60:64], crc.Checksum(hdr[0:60]))
+			out := make([]byte, 0, len(hdr)+len(payload))
+			out = append(out, hdr[:]...)
+			out = append(out, payload...)
+			return out
+		}
+
+		// Valid CRC frame claiming 500,000 parts in a 32-byte payload -> must fail pre-alloc!
+		badParts := buildRawFrame(0, 500_000, make([]byte, 32))
+		if _, err := decodeColumnGenerationSummary(badParts); err == nil || !strings.Contains(err.Error(), "cannot fit in remaining") {
+			t.Fatalf("expected pre-alloc rejection for huge part_count, got err=%v", err)
+		}
+
+		// Valid CRC frame claiming 50,000 columns in a 16-byte payload -> must fail pre-alloc!
+		badCols := buildRawFrame(50_000, 0, make([]byte, 16))
+		if _, err := decodeColumnGenerationSummary(badCols); err == nil || !strings.Contains(err.Error(), "cannot fit in remaining") {
+			t.Fatalf("expected pre-alloc rejection for huge col_count, got err=%v", err)
 		}
 	})
 }

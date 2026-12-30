@@ -218,6 +218,12 @@ func (c *Collection) lockMutationWithOptionalTimeout(ctx context.Context, timeou
 	if lockCancel != nil {
 		lockCancel()
 	}
+	if err == nil {
+		// Preserve the parent operation context rather than the canceled
+		// acquisition-only timeout context for post-unlock work such as
+		// deferred generation-summary refreshes.
+		unlock.ctx = ctx
+	}
 	return unlock, err
 }
 

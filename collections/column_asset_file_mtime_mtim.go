@@ -13,3 +13,10 @@ func columnAssetStatModTimeUnixNano(stat *syscall.Stat_t) int64 {
 	}
 	return int64(stat.Mtim.Sec)*int64(time.Second) + int64(stat.Mtim.Nsec)
 }
+
+func columnAssetStatChangeTimeUnixNano(stat *syscall.Stat_t) int64 {
+	if stat == nil {
+		return 0
+	}
+	return int64(stat.Ctim.Sec)*int64(time.Second) + int64(stat.Ctim.Nsec)
+}

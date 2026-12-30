@@ -592,7 +592,6 @@ type Collection struct {
 	pendingGenSummaryGen                 atomic.Uint64
 	pendingGenSummaryChecksum            atomic.Uint64
 	pendingGenSummaryReady               atomic.Bool
-	genSummaryPublishMu                  sync.Mutex
 	semanticStreamBlockIDFallback        semanticStreamBlockIDAllocatorState
 	insertStatsMu                        sync.RWMutex
 	lastInsertStats                      *CollectionInsertStats

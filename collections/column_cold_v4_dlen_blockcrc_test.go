@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1427,5 +1428,56 @@ func TestColdV4StatsVerificationProvenance_TopKAndWarmCacheFailClosed(t *testing
 	// True score==0 count across both parts is exactly 1 (p=0, i=0), NOT 199!
 	if !res.Values[0].HasValue || res.Values[0].Int64 != 1 {
 		t.Fatalf("QueryColumnMetadataAggregates reused unverified cached stats: got %+v want 1", res.Values[0])
+	}
+}
+
+func TestScanColumnMetaDictIndexedV2_DefensiveBounds(t *testing.T) {
+	// 1. Reject column count > 65536 before preallocating index tables.
+	hdr := make([]byte, 12+65537*columnMetaDictIndexedMinEntryBytes)
+	binary.LittleEndian.PutUint32(hdr[0:4], columnMetaDictDenseMagic)
+	binary.LittleEndian.PutUint16(hdr[4:6], columnMetaDictIndexedVersion)
+	binary.LittleEndian.PutUint32(hdr[8:12], 65537)
+	out := make([]columnMetaStringMinMax, 1)
+	if err := scanColumnMetaDictIndexedV2(hdr, map[string]int{"c": 0}, out, nil); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+		t.Fatalf("expected column count max error, got %v", err)
+	}
+
+	buildSingleBlock := func(flags uint16, block []byte) []byte {
+		name := "c"
+		headerLen := 12 + 4 + len(name) + 32
+		buf := make([]byte, headerLen+len(block))
+		binary.LittleEndian.PutUint32(buf[0:4], columnMetaDictDenseMagic)
+		binary.LittleEndian.PutUint16(buf[4:6], columnMetaDictIndexedVersion)
+		binary.LittleEndian.PutUint32(buf[8:12], 1)
+		off := 12
+		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(name)))
+		off += 4
+		copy(buf[off:], name)
+		off += len(name)
+		binary.LittleEndian.PutUint32(buf[off:off+4], 1) // entryCount
+		binary.LittleEndian.PutUint16(buf[off+4:off+6], flags)
+		binary.LittleEndian.PutUint16(buf[off+6:off+8], uint16(typedcolumn.CompressionNone))
+		binary.LittleEndian.PutUint64(buf[off+8:off+16], uint64(headerLen))
+		binary.LittleEndian.PutUint64(buf[off+16:off+24], uint64(len(block)))
+		binary.LittleEndian.PutUint64(buf[off+24:off+32], uint64(len(block)))
+		copy(buf[headerLen:], block)
+		return buf
+	}
+
+	// 2. Reject dense entry string > 1 MiB.
+	const over1MiB = columnMetaMaxDictStringBytes + 1
+	denseBlock := make([]byte, 4+over1MiB)
+	binary.LittleEndian.PutUint32(denseBlock[0:4], over1MiB)
+	var ws columnMetaWorkerScratch
+	if err := scanColumnMetaDictIndexedV2(buildSingleBlock(columnMetaDictIndexedFlagDense, denseBlock), map[string]int{"c": 0}, out, &ws); err == nil || !strings.Contains(err.Error(), "string length") {
+		t.Fatalf("expected dense string length limit error, got %v", err)
+	}
+
+	// 3. Reject sparse entry string > 1 MiB.
+	sparseBlock := make([]byte, 12+over1MiB)
+	binary.LittleEndian.PutUint64(sparseBlock[0:8], 0)
+	binary.LittleEndian.PutUint32(sparseBlock[8:12], over1MiB)
+	if err := scanColumnMetaDictIndexedV2(buildSingleBlock(0, sparseBlock), map[string]int{"c": 0}, out, &ws); err == nil || !strings.Contains(err.Error(), "string length") {
+		t.Fatalf("expected sparse string length limit error, got %v", err)
 	}
 }

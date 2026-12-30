@@ -2537,9 +2537,17 @@ func scanColumnMetaDictIndexedV2(
 	if uint64(count)*columnMetaDictIndexedMinEntryBytes > uint64(len(data)-off) {
 		return fmt.Errorf("indexed dictionary count=%d exceeds remaining bytes=%d", count, len(data)-off)
 	}
+	const columnMetaDictIndexedMaxColumns = 65536
+	if uint64(count) > columnMetaDictIndexedMaxColumns {
+		return fmt.Errorf("indexed dictionary column count=%d exceeds max=%d", count, columnMetaDictIndexedMaxColumns)
+	}
 	maxRawBytes := columnMetaDictSectionMaxRawBytes()
-	entries := make([]columnMetaDictIndexedEntry, 0, int(count))
-	seenNames := make(map[string]struct{}, int(count))
+	prealloc := int(count)
+	if prealloc > 256 {
+		prealloc = 256
+	}
+	entries := make([]columnMetaDictIndexedEntry, 0, prealloc)
+	seenNames := make(map[string]struct{}, prealloc)
 	for idx := uint32(0); idx < count; idx++ {
 		if len(data)-off < 4 {
 			return fmt.Errorf("truncated indexed dictionary column name length")
@@ -2810,9 +2818,9 @@ func scanColumnMetaDictIndexedV2(
 				}
 				sLen := binary.LittleEndian.Uint32(blockBytes[blockOff : blockOff+4])
 				blockOff += 4
-				if uint64(sLen) > uint64(len(blockBytes)-blockOff) {
+				if uint64(sLen) > columnMetaMaxDictStringBytes || uint64(sLen) > uint64(len(blockBytes)-blockOff) {
 					ws.trimDictScratch()
-					return fmt.Errorf("truncated indexed dense dictionary %q string payload", entry.name)
+					return fmt.Errorf("invalid indexed dense dictionary %q string length=%d", entry.name, sLen)
 				}
 				s := blockBytes[blockOff : blockOff+int(sLen)]
 				blockOff += int(sLen)
@@ -2838,9 +2846,9 @@ func scanColumnMetaDictIndexedV2(
 				blockOff += 8
 				sLen := binary.LittleEndian.Uint32(blockBytes[blockOff : blockOff+4])
 				blockOff += 4
-				if uint64(sLen) > uint64(len(blockBytes)-blockOff) {
+				if uint64(sLen) > columnMetaMaxDictStringBytes || uint64(sLen) > uint64(len(blockBytes)-blockOff) {
 					ws.trimDictScratch()
-					return fmt.Errorf("truncated indexed sparse dictionary %q string payload", entry.name)
+					return fmt.Errorf("invalid indexed sparse dictionary %q string length=%d", entry.name, sLen)
 				}
 				s := blockBytes[blockOff : blockOff+int(sLen)]
 				blockOff += int(sLen)

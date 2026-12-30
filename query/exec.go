@@ -1099,19 +1099,8 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 	var winners []queryTopKEntry
 
 	if len(cp.indexPreds) > 0 {
-		// Phase 1a: Indexed candidate scan projecting ONLY Filter + OrderBy fields.
-		res, err := cp.col.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
-			Predicates:    cp.indexPreds,
-			Combinator:    cp.indexCombinator,
-			ProjectFields: cp.lateMatScanFields,
-		})
-		if err != nil {
-			return nil, err
-		}
-		stats.IndexCandidates = res.Diagnostics.IndexCandidates
-		stats.RowsExamined = res.Diagnostics.RowsFetched
-		stats.PrimaryDocsRead = res.Diagnostics.RowsFetched
-
+		// Phase 1a: Stream indexed candidate projections directly into the
+		// budgeted top-K heap without materializing an unbounded projection slice.
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
 		scratch.EnsureTuple(len(cp.lateMatScanFields))
@@ -1126,12 +1115,20 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		var heapMem atomic.Int64
 		heap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &heapMem)
 		keyBuf := make([]Value, len(cp.lateMatOrderBy))
-		for i, r := range res.Rows {
-			if i&1023 == 0 {
+		rowIdx := 0
+		var extraPrimaryReads int64
+		diag, err := cp.col.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    cp.indexPreds,
+			Combinator:    cp.indexCombinator,
+			ProjectFields: cp.lateMatScanFields,
+			MaxScanDocs:   cp.opts.MaxScanDocs,
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			if rowIdx&1023 == 0 {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return false, err
 				}
 			}
+			rowIdx++
 			clear(scratch.Tuple)
 			var docLoaded, docFound bool
 			var rowFmt collections.DocumentFormat
@@ -1141,9 +1138,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 						var gErr error
 						scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormatContext(ctx, r.ID, scratch.DocBuf[:0])
 						if gErr != nil {
-							return nil, gErr
+							return false, gErr
 						}
-						stats.PrimaryDocsRead++
+						extraPrimaryReads++
 						docLoaded = true
 					}
 					if docFound && len(scratch.DocBuf) > 0 {
@@ -1151,12 +1148,12 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 							var mErr error
 							mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
 							if mErr != nil {
-								return nil, mErr
+								return false, mErr
 							}
 						}
 						v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if sErr != nil {
-							return nil, sErr
+							return false, sErr
 						}
 						scratch.Tuple[pi] = v
 						continue
@@ -1168,24 +1165,37 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			if cp.indexResidual && cp.lateMatFilter != nil {
 				ok, err := cp.lateMatFilter.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
-					return nil, err
+					return false, err
 				}
 				if !ok {
 					scratch.RowArena.Reset()
-					continue
+					return true, nil
 				}
 			}
 			for oi, ob := range cp.lateMatOrderBy {
 				v, err := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
-					return nil, err
+					return false, err
 				}
 				keyBuf[oi] = v
 			}
-			if err := heap.consider(r.ID, keyBuf); err != nil {
-				return nil, err
+			if err := heap.consider(bytes.Clone(r.ID), keyBuf); err != nil {
+				return false, err
 			}
 			scratch.RowArena.Reset()
+			return true, nil
+		})
+		stats.IndexCandidates = diag.IndexCandidates
+		stats.RowsExamined = diag.RowsFetched
+		stats.PrimaryDocsRead = diag.RowsFetched + extraPrimaryReads
+		if err != nil {
+			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+				return nil, ErrMemoryLimitExceeded
+			}
+			if errors.Is(err, collections.ErrIndexedScanLimitExceeded) {
+				return nil, ErrScanLimitExceeded
+			}
+			return nil, err
 		}
 		if used := heapMem.Load(); used > stats.MemoryBytesUsed {
 			stats.MemoryBytesUsed = used
@@ -2253,14 +2263,19 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 ) ([]Row, error) {
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
 	orderSatisfiedByID := cp.orderByMatchesPrimaryKeyAsc()
-	useVisitor := cp.scanNeedsRawDoc
+	// Stream via VisitRowsWithIndexes whenever raw documents, a memory budget,
+	// or a scan-doc cap is active so we never materialize an unbounded buffered
+	// projection slice ahead of executor accounting.
+	useVisitor := cp.scanNeedsRawDoc || maxMem > 0 || cp.opts.MaxScanDocs > 0
+	pushOffsetLimit := !residual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID && cp.plan.Limit > 0
 	req := collections.IndexedRowQueryRequest{
 		Predicates:    preds,
 		Combinator:    combinator,
 		ProjectFields: cp.projectedFields,
 		IncludeRawDoc: cp.scanNeedsRawDoc,
+		MaxScanDocs:   cp.opts.MaxScanDocs,
 	}
-	if !useVisitor && !residual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID && cp.plan.Limit > 0 {
+	if pushOffsetLimit {
 		req.Offset = cp.plan.Offset
 		req.Limit = cp.plan.Limit
 	}
@@ -2310,16 +2325,29 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
 				return nil, ErrMemoryLimitExceeded
 			}
+			if errors.Is(err, collections.ErrIndexedScanLimitExceeded) {
+				return nil, ErrScanLimitExceeded
+			}
 			return nil, err
 		}
 		resLoaded = true
 		stats.IndexCandidates = res.Diagnostics.IndexCandidates
 		stats.PrimaryDocsRead = res.Diagnostics.RowsFetched
 		stats.RowsExamined = res.Diagnostics.RowsFetched
-	} else if maxMem > 0 {
+	} else if cp.scanNeedsRawDoc && maxMem > 0 {
 		req.MaxRawDocBytes = maxMem
 		req.MaxDecodeBytes = maxMem
 		req.ChargeLiveRawBytes = chargeShared
+		req.RemainingDecodeBytes = func() (int64, error) {
+			rem := maxMem - sharedMem.Load()
+			if rem <= 0 && reclaimIdleRowArena != nil && reclaimIdleRowArena() {
+				rem = maxMem - sharedMem.Load()
+			}
+			if rem <= 0 {
+				return 0, ErrMemoryLimitExceeded
+			}
+			return rem, nil
+		}
 	}
 
 	forEachRow := func(fn func(i int, r collections.IndexedRowResult) (bool, error)) error {
@@ -2357,6 +2385,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		if err != nil {
 			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
 				return ErrMemoryLimitExceeded
+			}
+			if errors.Is(err, collections.ErrIndexedScanLimitExceeded) {
+				return ErrScanLimitExceeded
 			}
 			return err
 		}
@@ -2570,7 +2601,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	}
 
 	// Non-GroupBy (or Lookup) path.
-	pushedOffsetLimit := resLoaded && req.Limit > 0
+	pushedOffsetLimit := pushOffsetLimit
 	if cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID {
 		numOutCols := len(cp.postProject)
 		usePostProject := numOutCols > 0

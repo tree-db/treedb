@@ -1031,6 +1031,7 @@ func (cp *CompiledPlan) applyLookup(
 			includeRawDoc := needFullObj || needAnyRaw
 			var maxSingleRawBytes int64
 			var chargeLiveRaw func(int64) error
+			var remDecodeBytes func() (int64, error)
 			if includeRawDoc && maxMem > 0 {
 				rem := maxMem - memUsed
 				if rem <= 0 {
@@ -1055,6 +1056,20 @@ func (cp *CompiledPlan) applyLookup(
 					memUsed += delta
 					return nil
 				}
+				remDecodeBytes = func() (int64, error) {
+					r := maxMem - memUsed
+					if r <= 0 {
+						return 0, ErrMemoryLimitExceeded
+					}
+					return r, nil
+				}
+			}
+			var remScanDocs int64
+			if cp.opts.MaxScanDocs > 0 {
+				remScanDocs = cp.opts.MaxScanDocs - stats.PrimaryDocsRead
+				if remScanDocs <= 0 {
+					return nil, ErrScanLimitExceeded
+				}
 			}
 			diag, err := foreignView.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
 				Predicates: []collections.IndexedScalarPredicate{
@@ -1064,11 +1079,13 @@ func (cp *CompiledPlan) applyLookup(
 						Values:    batchVals,
 					},
 				},
-				ProjectFields:      reqFields,
-				IncludeRawDoc:      includeRawDoc,
-				MaxRawDocBytes:     maxSingleRawBytes,
-				MaxDecodeBytes:     maxSingleRawBytes,
-				ChargeLiveRawBytes: chargeLiveRaw,
+				ProjectFields:        reqFields,
+				IncludeRawDoc:        includeRawDoc,
+				MaxRawDocBytes:       maxSingleRawBytes,
+				MaxDecodeBytes:       maxSingleRawBytes,
+				RemainingDecodeBytes: remDecodeBytes,
+				MaxScanDocs:          remScanDocs,
+				ChargeLiveRawBytes:   chargeLiveRaw,
 			}, func(r collections.IndexedRowResult) (bool, error) {
 				stats.PrimaryDocsRead++
 				if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
@@ -1306,6 +1323,9 @@ func (cp *CompiledPlan) applyLookup(
 			if err != nil {
 				if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
 					return nil, ErrMemoryLimitExceeded
+				}
+				if errors.Is(err, collections.ErrIndexedScanLimitExceeded) {
+					return nil, ErrScanLimitExceeded
 				}
 				return nil, err
 			}

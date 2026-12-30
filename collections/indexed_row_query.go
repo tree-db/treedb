@@ -150,6 +150,12 @@ func UnionSortedDocIDSets(sets ...SortedDocIDSet) SortedDocIDSet {
 // retaining requested raw document copies exceeds IndexedRowQueryRequest.MaxRawDocBytes.
 var ErrIndexedRawDocBudgetExceeded = errors.New("collections: indexed raw-document budget exceeded")
 
+// ErrIndexedScanLimitExceeded is returned by QueryRowsWithIndexes /
+// VisitRowsWithIndexes when the number of primary document candidates read
+// exceeds IndexedRowQueryRequest.MaxScanDocs (counted before decoding and
+// row-level filtering).
+var ErrIndexedScanLimitExceeded = errors.New("collections: indexed scan limit exceeded")
+
 var errIndexedChunkCapReached = errors.New("collections: indexed chunk cap reached")
 
 // IndexedRowQueryRequest configures Collection.QueryRowsWithIndexes.
@@ -169,6 +175,15 @@ type IndexedRowQueryRequest struct {
 	// decoded document exceeds this bound. Independent of post-filter
 	// MaxRawDocBytes / ChargeLiveRawBytes.
 	MaxDecodeBytes int64
+	// RemainingDecodeBytes, when non-nil, is invoked outside collection and
+	// engine read locks before each external value-log decode (streaming one
+	// row at a time) to tighten the pre-decode cap to the caller's live
+	// remaining memory headroom. Returning <= 0 or an error aborts before decode.
+	RemainingDecodeBytes func() (int64, error)
+	// MaxScanDocs, when > 0, caps the number of live primary document
+	// candidates inspected before pointer decode and row-level filtering,
+	// returning ErrIndexedScanLimitExceeded if exceeded.
+	MaxScanDocs int64
 	// ChargeLiveRawBytes, when non-nil, is called outside collection and engine
 	// read locks with positive byte deltas for one live document at a time
 	// before invoking the visitor and with matching negative deltas as soon as
@@ -361,7 +376,7 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes limit cannot be negative")
 	}
 	if len(req.OrderBy) > 0 || req.Offset > 0 {
-		if req.ResidualFilter == nil && rlsCheck == nil && !req.IncludeRawDoc {
+		if req.ResidualFilter == nil && rlsCheck == nil && !req.IncludeRawDoc && req.MaxDecodeBytes <= 0 && req.RemainingDecodeBytes == nil && req.MaxScanDocs <= 0 {
 			return c.queryRowsWithIndexesLateMaterialized(ctx, req)
 		}
 		return c.queryRowsWithIndexesResidualOrdered(ctx, req, rlsCheck)
@@ -784,7 +799,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	enforceRawDocCap := req.IncludeRawDoc && req.MaxRawDocBytes > 0
 	visitRawCap := visit != nil && enforceRawDocCap
 	chunkCap := indexedRowQueryChunkSize
-	if req.ChargeLiveRawBytes != nil {
+	if req.ChargeLiveRawBytes != nil || req.RemainingDecodeBytes != nil {
 		// Stream one row at a time when sharing a live-byte budget with the
 		// caller so unread prefetched rows never compete with row zero or the
 		// visitor callback's own retained output/group/lookup budget.
@@ -849,6 +864,19 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		if req.Limit > 0 && emitted >= req.Limit {
 			break
 		}
+		effectiveDecodeCap := req.MaxDecodeBytes
+		if req.RemainingDecodeBytes != nil {
+			rem, remErr := req.RemainingDecodeBytes()
+			if remErr != nil {
+				return res, nil, remErr
+			}
+			if rem <= 0 {
+				return res, nil, ErrIndexedRawDocBudgetExceeded
+			}
+			if effectiveDecodeCap <= 0 || rem < effectiveDecodeCap {
+				effectiveDecodeCap = rem
+			}
+		}
 		if err := lockRead(); err != nil {
 			return res, nil, err
 		}
@@ -869,6 +897,12 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					return res, nil, err
 				} else if handled {
 					if val != nil {
+						if req.MaxScanDocs > 0 && int64(totalResolved) >= req.MaxScanDocs {
+							if len(docs) > 0 {
+								break
+							}
+							return res, nil, ErrIndexedScanLimitExceeded
+						}
 						nextBytes := int64(len(val))
 						if len(docs) > 0 && chunkRawBytes+nextBytes > chunkByteCap {
 							break
@@ -897,6 +931,12 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			if entry.Flags&node.FlagTombstone != 0 {
 				idx++
 				continue
+			}
+			if req.MaxScanDocs > 0 && int64(totalResolved) >= req.MaxScanDocs {
+				if len(docs) > 0 {
+					break
+				}
+				return res, nil, ErrIndexedScanLimitExceeded
 			}
 			isPtr := entry.Flags&node.FlagPointer != 0
 			if !isPtr {
@@ -975,7 +1015,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 				}
 				ptr := docs[di].entry.ValuePtr
 				admitOutput := func(n uint64) error {
-					if req.MaxDecodeBytes > 0 && n > memtable.COWAllocationCharge(uint64(req.MaxDecodeBytes)) {
+					if effectiveDecodeCap > 0 && n > memtable.COWAllocationCharge(uint64(effectiveDecodeCap)) {
 						return ErrIndexedRawDocBudgetExceeded
 					}
 					if di > 0 {
@@ -987,8 +1027,8 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					return nil
 				}
 				var val []byte
-				if req.MaxDecodeBytes > 0 && hasValBounded {
-					val, err = valBounded.NativeValueAtPointerBounded(ptr, uint64(req.MaxDecodeBytes), admitOutput)
+				if effectiveDecodeCap > 0 && hasValBounded {
+					val, err = valBounded.NativeValueAtPointerBounded(ptr, uint64(effectiveDecodeCap), admitOutput)
 					if errors.Is(err, valuelog.ErrCOWReadCapacity) {
 						err = ErrIndexedRawDocBudgetExceeded
 					}
@@ -1259,7 +1299,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 	enforceRawDocCap := req.IncludeRawDoc && req.MaxRawDocBytes > 0
 	visitRawCap := visit != nil && enforceRawDocCap
 	chunkCap := indexedRowQueryChunkSize
-	if req.ChargeLiveRawBytes != nil {
+	if req.ChargeLiveRawBytes != nil || req.RemainingDecodeBytes != nil {
 		// Stream one row at a time when sharing a live-byte budget with the
 		// caller so unread prefetched rows never compete with row zero or the
 		// visitor callback's own retained output/group/lookup budget.
@@ -1323,6 +1363,19 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		if req.Limit > 0 && emitted >= req.Limit {
 			break
 		}
+		effectiveDecodeCap := req.MaxDecodeBytes
+		if req.RemainingDecodeBytes != nil {
+			rem, remErr := req.RemainingDecodeBytes()
+			if remErr != nil {
+				return res, nil, remErr
+			}
+			if rem <= 0 {
+				return res, nil, ErrIndexedRawDocBudgetExceeded
+			}
+			if effectiveDecodeCap <= 0 || rem < effectiveDecodeCap {
+				effectiveDecodeCap = rem
+			}
+		}
 		docs = docs[:0]
 		ptrIndices = ptrIndices[:0]
 		var chunkRawBytes int64
@@ -1346,6 +1399,12 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 			if entry.Flags&node.FlagTombstone != 0 {
 				idx++
 				continue
+			}
+			if req.MaxScanDocs > 0 && int64(totalResolved) >= req.MaxScanDocs {
+				if len(docs) > 0 {
+					break
+				}
+				return res, nil, ErrIndexedScanLimitExceeded
 			}
 			isPtr := entry.Flags&node.FlagPointer != 0
 			if !isPtr {
@@ -1412,10 +1471,10 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					return res, nil, err
 				}
 				ptr := docs[di].entry.ValuePtr
-				if req.MaxDecodeBytes > 0 {
+				if effectiveDecodeCap > 0 {
 					if f, _, pinErr := snap.PinnedValueLogSegment(ptr.FileID); pinErr == nil && f != nil {
 						maxInt := uint64(^uint(0) >> 1)
-						valLimit := uint64(req.MaxDecodeBytes)
+						valLimit := uint64(effectiveDecodeCap)
 						limits := valuelog.COWReadLimits{
 							MaxRecordBytes: maxInt,
 							MaxRawBytes:    maxInt,
@@ -1443,7 +1502,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					return res, nil, err
 				}
 				actual := int64(len(val))
-				if req.MaxDecodeBytes > 0 && actual > req.MaxDecodeBytes {
+				if effectiveDecodeCap > 0 && actual > effectiveDecodeCap {
 					if di > 0 {
 						if di < cut {
 							cut = di
@@ -1950,6 +2009,9 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 		reconstructedJSON := columnStoreCanReconstructDocument(viewMeta)
 		var pageRawBytes int64
 		for _, candidate := range res.Rows[req.Offset : req.Offset+take] {
+			if err := ctx.Err(); err != nil {
+				return IndexedRowQueryResult{}, err
+			}
 			// Pass 1 already authorized every candidate row on this exact pinned
 			// snapshot using the query-scoped rlsCheck. Read from the same pinned
 			// view without re-consulting mutable live RLS state, and omit any
@@ -1982,6 +2044,9 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 			candidate.RawDoc = raw
 			candidate.DocFormat = fmtDoc
 			page = append(page, candidate)
+		}
+		if err := ctx.Err(); err != nil {
+			return IndexedRowQueryResult{}, err
 		}
 		res.Rows = page
 		return res, nil

@@ -2123,5 +2123,103 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if len(ordRes.Rows) != 1 || ordRes.Rows[0].Values[0].Int64 != 1 {
 			t.Fatalf("ordered QueryRowsWithIndexes denied-on-refetch rows = %+v, want only id=1", ordRes.Rows)
 		}
+
+		// (p) Cross-file: Offset/OrderBy with MaxDecodeBytes > 0 routes through
+		//     the budget-aware indexed path and rejects oversized pointers before decode.
+		if lateRes, err := col.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields:  []string{"id"},
+			Offset:         1,
+			MaxDecodeBytes: docLen - 1,
+		}); !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) || lateRes.Diagnostics.PointerSortedReads != 0 {
+			t.Fatalf("Offset+MaxDecodeBytes got (ptrReads=%d, err=%v), want (0, ErrIndexedRawDocBudgetExceeded)", lateRes.Diagnostics.PointerSortedReads, err)
+		}
+
+		// (q) PRRT_kwDOWSOVKs7KbPeF & PRRT_kwDOWSOVKs7KbbEx: RemainingDecodeBytes
+		//     tightens pre-decode bound dynamically after earlier rows retain memory.
+		var dynCalls int
+		dynDiag, err := col.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			IncludeRawDoc: true,
+			RemainingDecodeBytes: func() (int64, error) {
+				dynCalls++
+				if dynCalls == 1 {
+					return docLen, nil
+				}
+				return docLen - 1, nil
+			},
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			return true, nil
+		})
+		if !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) || dynDiag.PointerSortedReads != 1 {
+			t.Fatalf("RemainingDecodeBytes tightening on row 2 got (ptrReads=%d, err=%v), want (1, ErrIndexedRawDocBudgetExceeded)", dynDiag.PointerSortedReads, err)
+		}
+
+		// (r) PRRT_kwDOWSOVKs7KbPeK: MaxScanDocs counts candidates BEFORE RLS filtering.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_maxscan_rls",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_maxscan_rls: %v", err)
+		}
+		msCol, _ := mgr.OpenCollection("ar_maxscan_rls")
+		if _, err := msCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp"}); err != nil {
+			t.Fatalf("CreateIndex msCol: %v", err)
+		}
+		for i := 0; i < 5; i++ {
+			ten := "tb"
+			if i == 4 {
+				ten = "ta"
+			}
+			if _, err := msCol.Insert([]byte(fmt.Sprintf("m%d", i)), []byte(fmt.Sprintf(`{"grp":"g","id":%d,"tenant":"%s"}`, i+1, ten))); err != nil {
+				t.Fatalf("Insert msCol %d: %v", i, err)
+			}
+		}
+		mgr.SetCollectionRLSPolicy("ar_maxscan_rls", collections.RLSPolicy{Enabled: true, TenantField: "tenant"})
+		msPlan := query.QueryPlan{
+			CollectionName: "ar_maxscan_rls",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+			PostProject:    []query.NamedExpr{{Name: "id", Expr: query.Field("id")}},
+		}
+		cpMS, err := query.Compile(msCol, mgr, msPlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			MaxScanDocs:   2,
+		})
+		if err != nil {
+			t.Fatalf("Compile msPlan: %v", err)
+		}
+		if _, err := cpMS.Execute(collections.WithPrincipal(ctx, collections.Principal{TenantID: "ta"})); !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("MaxScanDocs=2 across 4 RLS-denied docs err = %v, want ErrScanLimitExceeded", err)
+		}
+
+		// (s) PRRT_kwDOWSOVKs7KbbEq: context cancellation during ordered IncludeRawDoc
+		//     refetch aborts with context.Canceled instead of returning success.
+		cancelCtx, cancel := context.WithCancel(collections.WithPrincipal(ctx, collections.Principal{TenantID: "ta"}))
+		var cancelChecks int
+		mgr.SetCollectionRLSPolicy("ar_ordered_refetch_rls", collections.RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant",
+			ReadPredicate: func(_ context.Context, p collections.Principal, doc []byte) (bool, error) {
+				if !strings.Contains(string(doc), `"tenant":"`+p.TenantID+`"`) {
+					return false, nil
+				}
+				cancelChecks++
+				// Cancel during pass 2 refetch on the first row.
+				if cancelChecks == 3 {
+					cancel()
+				}
+				return true, nil
+			},
+		})
+		if _, err := ordCol.QueryRowsWithIndexes(cancelCtx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			OrderBy:       []collections.SortSpec{{Field: "id", Desc: false}},
+			IncludeRawDoc: true,
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ordered IncludeRawDoc canceled during refetch err = %v, want context.Canceled", err)
+		}
+		cancel()
 	})
 }

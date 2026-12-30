@@ -111,7 +111,7 @@ func (m *CollectionManager) dropCollectionInternal(name string, replay *backendd
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
 		defer m.exitChangeStreamCommit(csExclusive)
 		dropped, err := m.nativeJSON.dropCollectionWithIncarnationAndPrivacy(m, name, expectedIncarnation, allowPrivateStaging, requireUnownedPrivateStaging, requirePersistedPrivateStaging)
-		if err == nil && dropped && csCaptured && !allowPrivateStaging {
+		if dropped && csCaptured && !allowPrivateStaging {
 			m.emitDropCollectionChangeEvent(name)
 		}
 		return dropped, err

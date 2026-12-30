@@ -144,6 +144,7 @@ type ChangeEvent struct {
 	DocumentFormat         DocumentFormat      `json:"documentFormat,omitempty"`
 	ClusterTime            time.Time           `json:"clusterTime"`
 	CommittedLSN           uint64              `json:"committedLsn"`
+	capturedRLSPolicy      *RLSPolicy
 }
 
 // WatchOptions configures a CollectionManager.Watch stream.
@@ -370,6 +371,7 @@ type changeEventDraft struct {
 	priorDocument  []byte
 	documentFormat DocumentFormat
 	privateStaging bool
+	verifiedPublic bool
 }
 
 func (c *Collection) isPrivateStagingHandle() bool {
@@ -980,10 +982,27 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 }
 
 func (cs *ChangeStream) filterRLSEvent(ev ChangeEvent) (ChangeEvent, bool) {
-	if cs == nil || cs.manager == nil || !cs.manager.rlsAnyEnabled.Load() {
+	if cs == nil || cs.manager == nil {
+		return ev, true
+	}
+	if ev.capturedRLSPolicy != nil && ev.capturedRLSPolicy.Enabled {
+		var ok bool
+		ev, ok = cs.filterRLSEventWithPolicy(ev, *ev.capturedRLSPolicy)
+		if !ok {
+			return ChangeEvent{}, false
+		}
+	}
+	if !cs.manager.rlsAnyEnabled.Load() {
 		return ev, true
 	}
 	policy := cs.manager.CollectionRLSPolicy(ev.Collection)
+	if !policy.Enabled {
+		return ev, true
+	}
+	return cs.filterRLSEventWithPolicy(ev, policy)
+}
+
+func (cs *ChangeStream) filterRLSEventWithPolicy(ev ChangeEvent, policy RLSPolicy) (ChangeEvent, bool) {
 	if !policy.Enabled {
 		return ev, true
 	}
@@ -1341,18 +1360,69 @@ func (m *CollectionManager) emitChangeEventWithPrior(op ChangeOperationType, col
 	m.emitChangeEvents(single[:])
 }
 
+func (m *CollectionManager) invalidatePersistedChangeStreamHistoryForCollection(collection string) {
+	if m == nil || collection == "" {
+		return
+	}
+	hub := m.getChangeStreamHub()
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.closed || !hub.historyPersist || hub.historyLen() == 0 {
+		return
+	}
+	lastMatch := -1
+	for i := 0; i < hub.historyLen(); i++ {
+		ev := hub.historyAt(i)
+		if ev.Collection == collection && ev.capturedRLSPolicy != nil && ev.capturedRLSPolicy.Enabled {
+			lastMatch = i
+		}
+	}
+	if lastMatch < 0 {
+		return
+	}
+	n := hub.historyLen()
+	evicted := make([]ChangeEvent, 0, lastMatch+1)
+	kept := make([]ChangeEvent, 0, n-(lastMatch+1))
+	for i := 0; i < n; i++ {
+		ev := hub.historyAt(i)
+		if i <= lastMatch {
+			if !hub.persistedUpTo.IsZero() && ev.Token.Compare(hub.persistedUpTo) <= 0 {
+				evicted = append(evicted, ev)
+			}
+		} else {
+			kept = append(kept, ev)
+		}
+	}
+	trimTok := hub.historyAt(lastMatch).Token
+	if trimTok.Compare(hub.trimmedThrough) > 0 {
+		hub.trimmedThrough = trimTok
+	}
+	hub.historyClear()
+	for i := range kept {
+		_, _ = hub.historyAppend(kept[i])
+	}
+	if err := hub.persistDeltaLocked(m, nil, evicted); err != nil {
+		if hub.lastToken.Compare(hub.trimmedThrough) > 0 {
+			hub.trimmedThrough = hub.lastToken
+		}
+		hub.historyClear()
+	}
+}
+
 func (m *CollectionManager) emitDropCollectionChangeEvent(collection string) {
-	if !m.changeStreamEnabled() || m.isPrivateStagingCollection(collection) {
+	if !m.changeStreamEnabled() {
 		return
 	}
 	var drafts [2]changeEventDraft
 	drafts[0] = changeEventDraft{
-		op:         ChangeOpDrop,
-		collection: collection,
+		op:             ChangeOpDrop,
+		collection:     collection,
+		verifiedPublic: true,
 	}
 	drafts[1] = changeEventDraft{
-		op:         ChangeOpInvalidate,
-		collection: collection,
+		op:             ChangeOpInvalidate,
+		collection:     collection,
+		verifiedPublic: true,
 	}
 	m.emitChangeEvents(drafts[:])
 }
@@ -1365,24 +1435,28 @@ func (m *CollectionManager) emitRenameCollectionChangeEvent(from, to string, dro
 	if droppedTarget {
 		drafts = append(drafts,
 			changeEventDraft{
-				op:         ChangeOpDrop,
-				collection: to,
+				op:             ChangeOpDrop,
+				collection:     to,
+				verifiedPublic: true,
 			},
 			changeEventDraft{
-				op:         ChangeOpInvalidate,
-				collection: to,
+				op:             ChangeOpInvalidate,
+				collection:     to,
+				verifiedPublic: true,
 			},
 		)
 	}
 	drafts = append(drafts,
 		changeEventDraft{
-			op:           ChangeOpRename,
-			collection:   from,
-			toCollection: to,
+			op:             ChangeOpRename,
+			collection:     from,
+			toCollection:   to,
+			verifiedPublic: true,
 		},
 		changeEventDraft{
-			op:         ChangeOpInvalidate,
-			collection: from,
+			op:             ChangeOpInvalidate,
+			collection:     from,
+			verifiedPublic: true,
 		},
 	)
 	m.emitChangeEvents(drafts)
@@ -1557,9 +1631,18 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	if !m.changeStreamEnabled() || len(drafts) == 0 {
 		return
 	}
+	isSuppressed := func(d changeEventDraft) bool {
+		if d.privateStaging {
+			return true
+		}
+		if d.verifiedPublic {
+			return false
+		}
+		return m.isPrivateStagingCollection(d.collection)
+	}
 	hasPrivate := false
 	for i := range drafts {
-		if drafts[i].privateStaging || m.isPrivateStagingCollection(drafts[i].collection) {
+		if isSuppressed(drafts[i]) {
 			hasPrivate = true
 			break
 		}
@@ -1567,7 +1650,7 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	if hasPrivate {
 		filtered := make([]changeEventDraft, 0, len(drafts))
 		for i := range drafts {
-			if !drafts[i].privateStaging && !m.isPrivateStagingCollection(drafts[i].collection) {
+			if !isSuppressed(drafts[i]) {
 				filtered = append(filtered, drafts[i])
 			}
 		}
@@ -1615,17 +1698,25 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 		if len(d.priorDocument) > 0 {
 			priorCopy = bytes.Clone(d.priorDocument)
 		}
+		var capturedRLS *RLSPolicy
+		if m.rlsAnyEnabled.Load() {
+			if p := m.CollectionRLSPolicy(d.collection); p.Enabled {
+				pCopy := p
+				capturedRLS = &pCopy
+			}
+		}
 		ev := ChangeEvent{
-			Token:          tok,
-			OperationType:  d.op,
-			Collection:     d.collection,
-			ToCollection:   d.toCollection,
-			DocumentID:     idCopy,
-			FullDocument:   docCopy,
-			PriorDocument:  priorCopy,
-			DocumentFormat: d.documentFormat,
-			ClusterTime:    now,
-			CommittedLSN:   lsn,
+			Token:             tok,
+			OperationType:     d.op,
+			Collection:        d.collection,
+			ToCollection:      d.toCollection,
+			DocumentID:        idCopy,
+			FullDocument:      docCopy,
+			PriorDocument:     priorCopy,
+			DocumentFormat:    d.documentFormat,
+			ClusterTime:       now,
+			CommittedLSN:      lsn,
+			capturedRLSPolicy: capturedRLS,
 		}
 		emitted[i] = ev
 		hub.lastToken = tok

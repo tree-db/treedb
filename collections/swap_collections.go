@@ -301,7 +301,9 @@ func captureSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSw
 		}
 		if spec.BackupRLSPolicy != nil {
 			policies[i] = *spec.BackupRLSPolicy
-		} else if spec.PreserveTargetRLSOnBackup && owner != nil {
+		} else if (spec.PreserveTargetRLSOnBackup || !spec.FenceBackupPrivateStaging) && owner != nil {
+			// Unfenced backups are publicly openable; inherit the target's RLS
+			// policy by default unless the caller explicitly overrides it.
 			policies[i] = owner.CollectionRLSPolicy(spec.Target)
 		}
 	}
@@ -895,12 +897,14 @@ func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwa
 			} else {
 				m.emitChangeEvents([]changeEventDraft{
 					{
-						op:         ChangeOpDrop,
-						collection: spec.Target,
+						op:             ChangeOpDrop,
+						collection:     spec.Target,
+						verifiedPublic: true,
 					},
 					{
-						op:         ChangeOpInvalidate,
-						collection: spec.Target,
+						op:             ChangeOpInvalidate,
+						collection:     spec.Target,
+						verifiedPublic: true,
 					},
 				})
 			}

@@ -3417,4 +3417,84 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 			}
 		})
 	}
+
+	// 4. PRRT_kwDOWSOVKs7KaJv3: adopting an existing JSON base64 BYTEA field into a
+	//    BYTEA domain must decode the stored base64 bytes before running domain casts
+	//    and CHECKs, and must NOT double-encode "YWJj" into "WVdKag==".
+	for _, inTx := range []bool{false, true} {
+		mode := "autocommit"
+		if inTx {
+			mode = "transactional"
+		}
+		t.Run("bytea_domain_decodes_existing_json_storage_"+mode, func(t *testing.T) {
+			mgr, db, cleanup := openDocAlterTestDB(t, false)
+			defer cleanup()
+			ctx := context.Background()
+
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN bin3 AS BYTEA CHECK (octet_length(VALUE) = 3)`); err != nil {
+				t.Fatalf("CREATE DOMAIN bin3: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN bin4 AS BYTEA CHECK (octet_length(VALUE) = 4)`); err != nil {
+				t.Fatalf("CREATE DOMAIN bin4: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE t_bin_dom (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE TABLE t_bin_dom: %v", err)
+			}
+			col, err := mgr.OpenCollection("t_bin_dom")
+			if err != nil {
+				t.Fatalf("OpenCollection t_bin_dom: %v", err)
+			}
+			if _, err := col.Insert([]byte("b1"), []byte(`{"id":1,"bin":"YWJj"}`)); err != nil {
+				t.Fatalf("Insert t_bin_dom: %v", err)
+			}
+
+			// bin4 (octet_length = 4) must REJECT "YWJj" (which decodes to 3 bytes "abc", not 4 literal ASCII bytes).
+			if inTx {
+				txBad, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx bad: %v", err)
+				}
+				if _, err := txBad.ExecContext(ctx, `ALTER TABLE t_bin_dom ADD COLUMN bin bin4`); err == nil {
+					_ = txBad.Rollback()
+					t.Fatalf("tx ALTER with bin4 unexpectedly accepted 3-byte base64 value YWJj")
+				}
+				_ = txBad.Rollback()
+			} else {
+				if _, err := db.ExecContext(ctx, `ALTER TABLE t_bin_dom ADD COLUMN bin bin4`); err == nil {
+					t.Fatalf("autocommit ALTER with bin4 unexpectedly accepted 3-byte base64 value YWJj")
+				}
+			}
+
+			if inTx {
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `ALTER TABLE t_bin_dom ADD COLUMN bin bin3`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("tx ALTER ADD COLUMN bin: %v", err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatalf("tx Commit: %v", err)
+				}
+			} else {
+				if _, err := db.ExecContext(ctx, `ALTER TABLE t_bin_dom ADD COLUMN bin bin3`); err != nil {
+					t.Fatalf("autocommit ALTER ADD COLUMN bin: %v", err)
+				}
+			}
+
+			// Verify stored JSON still holds base64 "YWJj" (3 bytes "abc"), NOT double-encoded "WVdKag==".
+			col2, err := mgr.OpenCollection("t_bin_dom")
+			if err != nil {
+				t.Fatalf("reopen t_bin_dom: %v", err)
+			}
+			gotRaw, found, err := col2.GetInto([]byte("b1"), nil)
+			if err != nil || !found {
+				t.Fatalf("GetInto b1: found=%v err=%v", found, err)
+			}
+			if !strings.Contains(string(gotRaw), `"YWJj"`) || strings.Contains(string(gotRaw), `"WVdKag=="`) {
+				t.Fatalf("%s ALTER BYTEA domain corrupted stored JSON: %s", mode, string(gotRaw))
+			}
+		})
+	}
 }

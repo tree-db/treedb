@@ -477,6 +477,9 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByToken(name string, token
 	if b.incarnation != 0 {
 		unregisterSwapBackupRLSManager(db, name, b.incarnation, m)
 	}
+	if !b.hadSlot || !b.prev.Enabled {
+		m.invalidatePersistedChangeStreamHistoryForCollection(name)
+	}
 }
 
 func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string, incarnation uint64) {
@@ -495,6 +498,9 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string,
 	m.rlsMu.Unlock()
 	m.rlsBitmapCache.InvalidateCollection(name)
 	unregisterSwapBackupRLSManager(db, name, incarnation, m)
+	if !b.hadSlot || !b.prev.Enabled {
+		m.invalidatePersistedChangeStreamHistoryForCollection(name)
+	}
 }
 
 // SetCollectionRLSPolicy sets the RLS policy for a named collection on this

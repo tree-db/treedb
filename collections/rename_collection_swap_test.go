@@ -6005,4 +6005,197 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			}
 		})
 	}
+
+	// 4. Unfenced public swap backup inherits target RLS by default; historical
+	//    backup events stay protected after backup drop removes its temporary RLS.
+	t.Run("unfenced_backup_inherits_rls_and_protects_history_after_drop", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, false)
+		defer cleanup()
+
+		for _, name := range []string{"pub_rls_t", "pub_rls_r"} {
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    name,
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection %s: %v", name, err)
+			}
+		}
+		mgr.SetCollectionRLSPolicy("pub_rls_t", RLSPolicy{Enabled: true, TenantField: "tenant"})
+		tCol, _ := mgr.OpenCollection("pub_rls_t")
+		ctxA := WithPrincipal(context.Background(), Principal{TenantID: "ta"})
+		ctxB := WithPrincipal(context.Background(), Principal{TenantID: "tb"})
+		if _, err := tCol.InsertContext(ctxA, []byte("a1"), []byte(`{"tenant":"ta","secret":"alpha"}`)); err != nil {
+			t.Fatalf("Insert a1: %v", err)
+		}
+
+		// Start a watcher to anchor resume token before the swap and backup activity.
+		anchorCtx, cancelAnchor := context.WithCancel(WithPrincipal(context.Background(), Principal{AllowBypass: true}))
+		anchorCS, err := mgr.Watch(anchorCtx, WatchOptions{BufferSize: 32})
+		if err != nil {
+			cancelAnchor()
+			t.Fatalf("anchor Watch: %v", err)
+		}
+		// Emit one baseline event so we have a valid non-zero resume token.
+		if _, err := tCol.InsertContext(ctxA, []byte("a0"), []byte(`{"tenant":"ta","secret":"base"}`)); err != nil {
+			anchorCS.Close()
+			cancelAnchor()
+			t.Fatalf("Insert a0: %v", err)
+		}
+		evCtx0, cancelEv0 := context.WithTimeout(context.Background(), 2*time.Second)
+		baseEv, err := anchorCS.Next(evCtx0)
+		cancelEv0()
+		if err != nil {
+			anchorCS.Close()
+			cancelAnchor()
+			t.Fatalf("anchor Next: %v", err)
+		}
+		resumeTok := baseEv.Token
+
+		// Swap with unfenced public backup and NO PreserveTargetRLSOnBackup/BackupRLSPolicy:
+		// must inherit target's RLS policy by default!
+		res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+			Target:      "pub_rls_t",
+			Replacement: "pub_rls_r",
+			Backup:      "pub_rls_bak",
+		}})
+		if err != nil || !res.Published {
+			anchorCS.Close()
+			cancelAnchor()
+			t.Fatalf("SwapCollections = (%+v, %v), want Published=true", res, err)
+		}
+		bakPolicy := mgr.CollectionRLSPolicy("pub_rls_bak")
+		if !bakPolicy.Enabled || bakPolicy.TenantField != "tenant" {
+			anchorCS.Close()
+			cancelAnchor()
+			t.Fatalf("unfenced backup RLS = %+v, want Enabled=true TenantField=tenant", bakPolicy)
+		}
+		// Emit a document mutation on the public backup while its temporary RLS policy is active.
+		bakCol, err := mgr.OpenCollection("pub_rls_bak")
+		if err != nil {
+			anchorCS.Close()
+			cancelAnchor()
+			t.Fatalf("OpenCollection pub_rls_bak: %v", err)
+		}
+		if _, err := bakCol.InsertContext(ctxA, []byte("bak_a2"), []byte(`{"tenant":"ta","secret":"top_secret"}`)); err != nil {
+			anchorCS.Close()
+			cancelAnchor()
+			t.Fatalf("Insert bak_a2: %v", err)
+		}
+		anchorCS.Close()
+		cancelAnchor()
+
+		// Drop the backup collection, which restores pub_rls_bak's prior (disabled) RLS policy.
+		if _, err := mgr.DropCollection("pub_rls_bak"); err != nil {
+			t.Fatalf("DropCollection pub_rls_bak: %v", err)
+		}
+		if mgr.CollectionRLSPolicy("pub_rls_bak").Enabled {
+			t.Fatalf("expected pub_rls_bak temporary RLS to be restored to disabled after drop")
+		}
+
+		// Tenant B resuming history for pub_rls_bak AFTER backup drop must either
+		// fail closed with ErrChangeStreamHistoryLost (persisted history trimmed)
+		// or filter out Tenant A's event via capturedRLSPolicy (never leaking it).
+		resBCtx, cancelResB := context.WithCancel(ctxB)
+		defer cancelResB()
+		csB, err := mgr.Watch(resBCtx, WatchOptions{Collection: "pub_rls_bak", ResumeAfter: &resumeTok, BufferSize: 32})
+		if err != nil {
+			if !errors.Is(err, ErrChangeStreamHistoryLost) {
+				t.Fatalf("Watch B resume unexpected err = %v (want nil or ErrChangeStreamHistoryLost)", err)
+			}
+		} else {
+			defer csB.Close()
+			for {
+				ev, ok, tErr := csB.TryNext()
+				if tErr != nil {
+					t.Fatalf("csB TryNext: %v", tErr)
+				}
+				if !ok {
+					break
+				}
+				if ev.OperationType == ChangeOpInsert && string(ev.DocumentID) == "bak_a2" {
+					t.Fatalf("unauthorized tenant_b received historical backup insert event after backup RLS removal: %+v", ev)
+				}
+			}
+		}
+
+		// Tenant A resuming history either fails closed (when persisted history was
+		// trimmed on temporary policy removal) or sees its own authorized event.
+		resACtx, cancelResA := context.WithCancel(ctxA)
+		defer cancelResA()
+		csA, err := mgr.Watch(resACtx, WatchOptions{Collection: "pub_rls_bak", ResumeAfter: &resumeTok, BufferSize: 32})
+		if err != nil {
+			if !errors.Is(err, ErrChangeStreamHistoryLost) {
+				t.Fatalf("Watch A resume unexpected err = %v (want nil or ErrChangeStreamHistoryLost)", err)
+			}
+		} else {
+			defer csA.Close()
+			sawA := false
+			for {
+				ev, ok, tErr := csA.TryNext()
+				if tErr != nil {
+					t.Fatalf("csA TryNext: %v", tErr)
+				}
+				if !ok {
+					break
+				}
+				if ev.OperationType == ChangeOpInsert && string(ev.DocumentID) == "bak_a2" {
+					sawA = true
+				}
+			}
+			if !sawA {
+				t.Fatalf("authorized tenant_a missed its historical backup insert event on resume")
+			}
+		}
+	})
+
+	// 5. Public drop and rename events carrying verifiedPublic are not suppressed
+	//    even if a private staging reservation subsequently claims the vacated name.
+	t.Run("verified_public_drop_and_rename_not_suppressed_by_staging_name_reuse", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, false)
+		defer cleanup()
+
+		watchCtx, cancelWatch := context.WithCancel(WithPrincipal(context.Background(), Principal{AllowBypass: true}))
+		defer cancelWatch()
+		cs, err := mgr.Watch(watchCtx, WatchOptions{Collection: "vacated_name", BufferSize: 32})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		defer cs.Close()
+
+		// Register a private staging reservation on "vacated_name", simulating a
+		// concurrent CreatePrivateStagingCollection after catalog unlock and before emit.
+		lease := mgr.registerPrivateStagingLease("vacated_name", 99)
+		defer lease.Release()
+
+		mgr.emitDropCollectionChangeEvent("vacated_name")
+		mgr.emitRenameCollectionChangeEvent("vacated_name", "moved_name", false)
+
+		var sawDrop, sawRename int
+		var sawInvalidate int
+		for i := 0; i < 4; i++ {
+			evCtx, cancelEv := context.WithTimeout(context.Background(), 2*time.Second)
+			ev, err := cs.Next(evCtx)
+			cancelEv()
+			if err != nil {
+				t.Fatalf("event %d missing (suppressed by staging name reuse?): %v", i, err)
+			}
+			switch ev.OperationType {
+			case ChangeOpDrop:
+				if ev.Collection == "vacated_name" {
+					sawDrop++
+				}
+			case ChangeOpRename:
+				if ev.Collection == "vacated_name" && ev.ToCollection == "moved_name" {
+					sawRename++
+				}
+			case ChangeOpInvalidate:
+				if ev.Collection == "vacated_name" {
+					sawInvalidate++
+				}
+			}
+		}
+		if sawDrop != 1 || sawRename != 1 || sawInvalidate != 2 {
+			t.Fatalf("sawDrop=%d sawRename=%d sawInvalidate=%d, want (1, 1, 2)", sawDrop, sawRename, sawInvalidate)
+		}
+	})
 }

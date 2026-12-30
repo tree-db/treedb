@@ -6643,7 +6643,18 @@ func validateExistingAlterDocFieldValue(
 		return query.Value{}, false, err
 	}
 	if !val.IsNullOrMissing() && colUT != nil && colUT.Kind == UserTypeDomain {
-		castVal, err := evalUserTypeCastValueContext(ctx, val, colUT)
+		domainInput := val
+		// Existing BYTEA fields in JSON documents are stored as encoded text;
+		// decode their storage representation before evaluating domain casts
+		// and CHECK constraints so BYTEA domains inspect the decoded bytes.
+		if mc.rowType == collections.RowColBytes && val.Kind == query.KindString {
+			decoded, dErr := decodeSQLBytesString(colDef.Name, val.AsString())
+			if dErr != nil {
+				return query.Value{}, false, dErr
+			}
+			domainInput = query.BytesValue(decoded)
+		}
+		castVal, err := evalUserTypeCastValueContext(ctx, domainInput, colUT)
 		if err != nil {
 			return query.Value{}, false, err
 		}
@@ -6653,7 +6664,7 @@ func validateExistingAlterDocFieldValue(
 		if isJSONDomainUserType(colUT) {
 			return query.Value{}, false, nil
 		}
-		if !alterDomainValuesIdentical(val, castVal) {
+		if !alterDomainValuesIdentical(domainInput, castVal) {
 			return castVal, true, nil
 		}
 	}

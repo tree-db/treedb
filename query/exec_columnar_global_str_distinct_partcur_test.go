@@ -212,25 +212,60 @@ func TestGlobalStrDistinct_MixedPartsEndToEndParity(t *testing.T) {
 		})
 	}
 
-	// Regression for #1987: disable dict-ref pinning and alternate hashed -> unhashed
-	// -> hashed batches on a single worker so both the inline L1d partCur fast path
-	// and the synced fallback appendPartitioned path share the same partitions and
-	// seal multiple 4K->16K->64K slabs on one worker.
+	// Regression for #1987: disable dict-ref pinning and drive 6 parts of distinct
+	// Cyrillic strings all hashing to partition 0 through alternating hashed ->
+	// unhashed -> hashed batches on a single worker, guaranteeing multiple 4K->16K
+	// ->64K slab seals in partition 0 across both inline append paths.
 	t.Run("single_worker_mixed_hashed_unhashed_no_dictref", func(t *testing.T) {
+		mgrP0, colP0, cleanupP0 := openW15AQ05Collection(t, "hits_distinct_part0_seal", false)
+		defer cleanupP0()
+
+		const (
+			p0Parts       = 6
+			p0RowsPerPart = 450
+		)
+		p0Expected := make(map[string]struct{}, p0Parts*p0RowsPerPart)
+		nonce := 0
+		for p := 0; p < p0Parts; p++ {
+			ids := make([][]byte, p0RowsPerPart)
+			docs := make([][]byte, p0RowsPerPart)
+			for i := 0; i < p0RowsPerPart; i++ {
+				var phrase string
+				for {
+					nonce++
+					cand := fmt.Sprintf("яндекс-поиск-парт0-слаб-%07d-utf8-переполнение", nonce)
+					if int(xxh3.HashString(cand)>>globalStrDistinctPartShift) == 0 {
+						phrase = cand
+						break
+					}
+				}
+				p0Expected[phrase] = struct{}{}
+				ids[i] = []byte(fmt.Sprintf("p%d_r%05d", p, i))
+				docs[i] = []byte(fmt.Sprintf(`{"SearchPhrase":%q}`, phrase))
+			}
+			if _, err := colP0.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("insert part0 batch %d: %v", p, err)
+			}
+		}
+		wantP0Distinct := int64(len(p0Expected))
+
 		globalStrDistinctW16COptForceDisable.Store(false)
 		columnarDictHashesForceDisable.Store(false)
 		globalStrDistinctDictRefForceDisable.Store(true)
+		var obs globalStrDistinctInlineObserver
+		globalStrDistinctInlineTestObserver.Store(&obs)
 		var batchSeq atomic.Int64
-		dropOdd := func(batch *collections.ProjectedColumnBatch) bool {
+		dropEven := func(batch *collections.ProjectedColumnBatch) bool {
 			return batchSeq.Add(1)%2 == 0
 		}
-		globalStrDistinctDropPreHashesHook.Store(&dropOdd)
+		globalStrDistinctDropPreHashesHook.Store(&dropEven)
 		defer func() {
 			globalStrDistinctDictRefForceDisable.Store(false)
 			globalStrDistinctDropPreHashesHook.Store(nil)
+			globalStrDistinctInlineTestObserver.Store(nil)
 		}()
 
-		cp, err := Compile(col, mgr, plan, QueryOptions{
+		cp, err := Compile(colP0, mgrP0, plan, QueryOptions{
 			NullSemantics:  NullSemanticsSQL,
 			Workers:        1,
 			MaxMemoryBytes: 64 << 20,
@@ -239,20 +274,24 @@ func TestGlobalStrDistinct_MixedPartsEndToEndParity(t *testing.T) {
 			t.Fatalf("compile: %v", err)
 		}
 		for iter := 0; iter < 3; iter++ {
-			fastBefore := globalStrDistinctInlineFastBatches.Load()
-			fallbackBefore := globalStrDistinctInlineFallbackBatches.Load()
+			fastBefore := obs.fastBatches.Load()
+			fallbackBefore := obs.fallbackBatches.Load()
+			sealsBefore := obs.slab64KSeals.Load()
 			res, err := cp.Execute(ctx)
 			if err != nil {
 				t.Fatalf("exec iter=%d: %v", iter, err)
 			}
-			if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != wantDistinct {
-				t.Fatalf("iter=%d: got=%v want=%d", iter, res.Rows, wantDistinct)
+			if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != wantP0Distinct {
+				t.Fatalf("iter=%d: got=%v want=%d", iter, res.Rows, wantP0Distinct)
 			}
-			if globalStrDistinctInlineFastBatches.Load() <= fastBefore {
+			if obs.fastBatches.Load() <= fastBefore {
 				t.Fatalf("iter=%d: expected inline partCur fast path to run", iter)
 			}
-			if globalStrDistinctInlineFallbackBatches.Load() <= fallbackBefore {
+			if obs.fallbackBatches.Load() <= fallbackBefore {
 				t.Fatalf("iter=%d: expected inline fallback appendPartitioned path to run", iter)
+			}
+			if obs.slab64KSeals.Load() <= sealsBefore {
+				t.Fatalf("iter=%d: expected at least one 64 KiB slab seal in partition 0", iter)
 			}
 		}
 	})

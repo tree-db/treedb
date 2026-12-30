@@ -4687,10 +4687,16 @@ var globalStrDistinctDictRefAllowPartHook atomic.Pointer[func(*collections.Proje
 // exercise hashed -> unhashed -> hashed inline cursor transitions deterministically.
 var globalStrDistinctDropPreHashesHook atomic.Pointer[func(*collections.ProjectedColumnBatch) bool]
 
-var (
-	globalStrDistinctInlineFastBatches     atomic.Int64
-	globalStrDistinctInlineFallbackBatches atomic.Int64
-)
+// globalStrDistinctInlineObserver is an opt-in test-only observer loaded once
+// per tryExecColumnarGlobalStringCountDistinct execution; when nil (all
+// production calls) zero atomic counters are touched.
+type globalStrDistinctInlineObserver struct {
+	fastBatches     atomic.Int64
+	fallbackBatches atomic.Int64
+	slab64KSeals    atomic.Int64
+}
+
+var globalStrDistinctInlineTestObserver atomic.Pointer[globalStrDistinctInlineObserver]
 
 // globalStrDistinctDictRefBypassCostModel is an internal test-only toggle used
 // by A/B benchmarks and unit tests to bypass the W15A avgDictStrLen/32MiB
@@ -6925,6 +6931,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		return nil
 	}
 
+	inlineObs := globalStrDistinctInlineTestObserver.Load()
 	appendPartitionedSlow := func(workerID int, wp *globalStrDistinctWorkerParts, partIdx int, h uint64, b []byte, recSize int) error {
 		pb := &wp.parts[partIdx]
 		tightBudget := maxMem > 0 && (tinyBudget || curMem.Load() >= pressureWatermark)
@@ -6990,6 +6997,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 		}
 
+		if inlineObs != nil && cap(pb.buf) >= dictSlabTier2Size {
+			inlineObs.slab64KSeals.Add(1)
+		}
 		pb.appendChunked(h, b, recSize, wantCap)
 		curBytes := pb.approxBytes()
 		if curBytes > pb.accounted {
@@ -7345,7 +7355,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					dictOffsets := col.DictOffsets
 					if hasPreHashes {
 						if useW16COpt {
-							globalStrDistinctInlineFastBatches.Add(1)
+							if inlineObs != nil {
+								inlineObs.fastBatches.Add(1)
+							}
 							var hot *globalStrSharedHotInline
 							if allowSharedHot && !tr.skipHot {
 								hot = sharedHot.Load()
@@ -7480,7 +7492,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 								partCur[partIdx] = wp.parts[partIdx].buf
 							}
 						} else {
-							globalStrDistinctInlineFallbackBatches.Add(1)
+							if inlineObs != nil {
+								inlineObs.fallbackBatches.Add(1)
+							}
 							for i, ci := range newCodes {
 								if i&1023 == 0 {
 									if err := ctx.Err(); err != nil {
@@ -7494,7 +7508,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							}
 						}
 					} else {
-						globalStrDistinctInlineFallbackBatches.Add(1)
+						if inlineObs != nil {
+							inlineObs.fallbackBatches.Add(1)
+						}
 						for i, ci := range newCodes {
 							if i&1023 == 0 {
 								if err := ctx.Err(); err != nil {

@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -242,6 +243,410 @@ func TestExtractColumnPartStringDictMinMax_CorruptFailsClosed(t *testing.T) {
 	oobImg.Sections[dictIdx].Length = len(img.Bytes) + 100
 	if err := extractColumnPartStringDictMinMax(oobImg, img.Bytes, map[string]int{"EventDate": 0}, out, &ws); err == nil {
 		t.Fatalf("expected error on out-of-bounds dictionary section")
+	}
+}
+
+func makeIncompressibleDictEntries(prefix string, count int, valueLen int) map[string]int64 {
+	m := make(map[string]int64, count)
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+	buf := make([]byte, valueLen)
+	for i := 0; i < count; i++ {
+		h := uint64(i+1)*0x9e3779b97f4a7c15 ^ uint64(len(prefix))*0xbf58476d1ce4e5b9
+		for j := range buf {
+			h ^= h >> 12
+			h ^= h << 25
+			h ^= h >> 27
+			buf[j] = alphabet[(h*0x2545f4914f6cdd1d)%uint64(len(alphabet))]
+		}
+		m[fmt.Sprintf("%s_%04d_%s", prefix, i, string(buf))] = int64(i)
+	}
+	return m
+}
+
+func maxCompressedV2ColumnRawLen(t *testing.T, payload []byte) int {
+	t.Helper()
+	if len(payload) < 12 ||
+		binary.LittleEndian.Uint32(payload[0:4]) != columnMetaDictDenseMagic ||
+		binary.LittleEndian.Uint16(payload[4:6]) != columnMetaDictIndexedVersion {
+		t.Fatalf("expected indexed v2 dictionary payload")
+	}
+	count := binary.LittleEndian.Uint32(payload[8:12])
+	off := 12
+	maxRaw := 0
+	for i := uint32(0); i < count; i++ {
+		nameLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+		off += 4 + nameLen
+		codec := typedcolumn.Compression(binary.LittleEndian.Uint16(payload[off+6 : off+8]))
+		rawLen := int(binary.LittleEndian.Uint64(payload[off+24 : off+32]))
+		off += 32
+		if codec != typedcolumn.CompressionNone && rawLen > maxRaw {
+			maxRaw = rawLen
+		}
+	}
+	return maxRaw
+}
+
+func TestExtractColumnPartStringDictMinMax_IndexedV2ContainerExceedsMaxRawBytes(t *testing.T) {
+	defer columnMetaMaxDictSectionRawBytesOverride.Store(0)
+
+	dicts := map[string]map[string]int64{
+		"EventDate": {
+			"2013-07-15": 0,
+			"2013-07-01": 1,
+			"2013-07-31": 2,
+		},
+	}
+	bigWantMin := make(map[string]string, 6)
+	bigWantMax := make(map[string]string, 6)
+	for i := 0; i < 6; i++ {
+		col := fmt.Sprintf("Big%d", i)
+		entries := makeIncompressibleDictEntries(col, 64, 64)
+		dicts[col] = entries
+		first := true
+		for v := range entries {
+			if first {
+				bigWantMin[col], bigWantMax[col], first = v, v, false
+			} else if v < bigWantMin[col] {
+				bigWantMin[col] = v
+			} else if v > bigWantMax[col] {
+				bigWantMax[col] = v
+			}
+		}
+	}
+
+	var ws columnMetaWorkerScratch
+	defer ws.close()
+
+	t.Run("indexed_v2_uncompressed_container_and_column_over_cap", func(t *testing.T) {
+		img := i4bDictV2BuildPartImage(t, dicts, typedcolumn.CompressionNone, true)
+		parsed, err := typedcolumn.ParseColumnPartImage(img.Bytes)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		sec := i4bDictV2FindSection(t, parsed)
+		if sec.Length <= 4096 {
+			t.Fatalf("expected multi-column indexed v2 section > 4096 bytes, got %d", sec.Length)
+		}
+		// Set cap strictly below BOTH the combined section length and a single Big0 column.
+		columnMetaMaxDictSectionRawBytesOverride.Store(2048)
+
+		// 1. Small requested column (EventDate) succeeds with sec.RawBytes == sec.Length.
+		out := make([]columnMetaStringMinMax, 1)
+		if err := extractColumnPartStringDictMinMax(parsed, img.Bytes, map[string]int{"EventDate": 0}, out, &ws); err != nil {
+			t.Fatalf("indexed v2 EventDate over container cap failed: %v", err)
+		}
+		if !out[0].found || !out[0].hasValue || out[0].minStr != "2013-07-01" || out[0].maxStr != "2013-07-31" {
+			t.Fatalf("unexpected EventDate min/max: %+v", out[0])
+		}
+
+		// 2. Also succeeds when sec.RawBytes == 0 (uncompressed container default).
+		zeroRawImg := parsed
+		zeroRawImg.Sections = append([]typedcolumn.ColumnPartImageSection(nil), parsed.Sections...)
+		for i := range zeroRawImg.Sections {
+			if zeroRawImg.Sections[i].Kind == typedcolumn.ColumnPartImageSectionDictionaries {
+				zeroRawImg.Sections[i].RawBytes = 0
+			}
+		}
+		if err := extractColumnPartStringDictMinMax(zeroRawImg, img.Bytes, map[string]int{"EventDate": 0}, out, &ws); err != nil {
+			t.Fatalf("indexed v2 with RawBytes=0 failed: %v", err)
+		}
+		if !out[0].found || !out[0].hasValue || out[0].minStr != "2013-07-01" || out[0].maxStr != "2013-07-31" {
+			t.Fatalf("unexpected EventDate min/max (RawBytes=0): %+v", out[0])
+		}
+
+		// 3. Requesting an uncompressed Big0 column (> cap) ALSO succeeds zero-copy.
+		if err := extractColumnPartStringDictMinMax(parsed, img.Bytes, map[string]int{"Big0": 0}, out, &ws); err != nil {
+			t.Fatalf("indexed v2 uncompressed Big0 over cap failed: %v", err)
+		}
+		if !out[0].found || !out[0].hasValue || out[0].minStr != bigWantMin["Big0"] || out[0].maxStr != bigWantMax["Big0"] {
+			t.Fatalf("unexpected Big0 min/max: got (%q, %q) want (%q, %q)", out[0].minStr, out[0].maxStr, bigWantMin["Big0"], bigWantMax["Big0"])
+		}
+
+		// 4. Mismatched sec.RawBytes fails closed.
+		badRawImg := parsed
+		badRawImg.Sections = append([]typedcolumn.ColumnPartImageSection(nil), parsed.Sections...)
+		for i := range badRawImg.Sections {
+			if badRawImg.Sections[i].Kind == typedcolumn.ColumnPartImageSectionDictionaries {
+				badRawImg.Sections[i].RawBytes = sec.Length - 1
+			}
+		}
+		if err := extractColumnPartStringDictMinMax(badRawImg, img.Bytes, map[string]int{"EventDate": 0}, out, &ws); err == nil {
+			t.Fatalf("expected error on indexed v2 sec.RawBytes != sec.Length")
+		}
+
+		// 5. Non-zero reserved header bytes fail closed.
+		badResRaw := append([]byte(nil), img.Bytes...)
+		binary.LittleEndian.PutUint16(badResRaw[sec.Offset+6:sec.Offset+8], 1)
+		if err := extractColumnPartStringDictMinMax(parsed, badResRaw, map[string]int{"EventDate": 0}, out, &ws); err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("expected reserved header error, got %v", err)
+		}
+	})
+
+	t.Run("indexed_v2_per_col_compressed_container_over_cap_and_col_cap_enforced", func(t *testing.T) {
+		img := i4bDictV2BuildPartImage(t, dicts, typedcolumn.CompressionZSTD, true)
+		parsed, err := typedcolumn.ParseColumnPartImage(img.Bytes)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		sec := i4bDictV2FindSection(t, parsed)
+		maxColRaw := maxCompressedV2ColumnRawLen(t, img.Bytes[sec.Offset:sec.Offset+sec.Length])
+		if maxColRaw <= 0 || maxColRaw >= sec.Length {
+			t.Fatalf("test setup requires 0 < maxColRaw(%d) < sec.Length(%d)", maxColRaw, sec.Length)
+		}
+		// Cap is strictly above every individual compressed column's rawLen, but
+		// strictly below the combined v2 container sec.Length.
+		capBetween := maxColRaw + (sec.Length-maxColRaw)/2
+		if capBetween >= sec.Length {
+			capBetween = sec.Length - 1
+		}
+		columnMetaMaxDictSectionRawBytesOverride.Store(int64(capBetween))
+
+		out := make([]columnMetaStringMinMax, 2)
+		if err := extractColumnPartStringDictMinMax(parsed, img.Bytes, map[string]int{"EventDate": 0, "Big0": 1}, out, &ws); err != nil {
+			t.Fatalf("indexed v2 per-col compressed over container cap failed (cap=%d maxColRaw=%d secLen=%d): %v", capBetween, maxColRaw, sec.Length, err)
+		}
+		if !out[0].hasValue || out[0].minStr != "2013-07-01" || out[0].maxStr != "2013-07-31" {
+			t.Fatalf("unexpected EventDate min/max: %+v", out[0])
+		}
+		if !out[1].hasValue || out[1].minStr != bigWantMin["Big0"] || out[1].maxStr != bigWantMax["Big0"] {
+			t.Fatalf("unexpected Big0 min/max: got (%q, %q)", out[1].minStr, out[1].maxStr)
+		}
+
+		// Lower cap below maxColRaw: per-column compressed rawLen check MUST fail closed.
+		columnMetaMaxDictSectionRawBytesOverride.Store(int64(maxColRaw - 1))
+		if err := extractColumnPartStringDictMinMax(parsed, img.Bytes, map[string]int{"EventDate": 0}, out[:1], &ws); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+			t.Fatalf("expected per-column compressed rawLen cap failure, got %v", err)
+		}
+	})
+
+	t.Run("legacy_v1_v0_and_outer_compressed_still_fail_closed_over_cap", func(t *testing.T) {
+		columnMetaMaxDictSectionRawBytesOverride.Store(4096)
+
+		// 1. Legacy v1 dense uncompressed > cap fails closed.
+		v1Img := i4bDictV2BuildPartImage(t, dicts, typedcolumn.CompressionNone, false)
+		v1Parsed, err := typedcolumn.ParseColumnPartImage(v1Img.Bytes)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage(v1): %v", err)
+		}
+		if v1Sec := i4bDictV2FindSection(t, v1Parsed); v1Sec.Length <= 4096 {
+			t.Fatalf("expected v1 section > 4096 bytes, got %d", v1Sec.Length)
+		}
+		out := make([]columnMetaStringMinMax, 1)
+		if err := extractColumnPartStringDictMinMax(v1Parsed, v1Img.Bytes, map[string]int{"EventDate": 0}, out, &ws); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+			t.Fatalf("expected legacy v1 over cap to fail closed, got %v", err)
+		}
+
+		// 2. Legacy v0 raw (sparse codes) uncompressed > cap fails closed.
+		sparseDicts := map[string]map[string]int64{
+			"EventDate": {"2013-07-01": 10, "2013-07-31": 20},
+			"BigSparse": func() map[string]int64 {
+				m := make(map[string]int64, 128)
+				for i := 0; i < 128; i++ {
+					m[fmt.Sprintf("https://sparse.test/%04d/%s", i, strings.Repeat("a", 48))] = int64(i*2 + 1)
+				}
+				return m
+			}(),
+		}
+		v0Img := i4bDictV2BuildPartImage(t, sparseDicts, typedcolumn.CompressionNone, false)
+		v0Parsed, err := typedcolumn.ParseColumnPartImage(v0Img.Bytes)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage(v0): %v", err)
+		}
+		if v0Sec := i4bDictV2FindSection(t, v0Parsed); v0Sec.Length <= 4096 {
+			t.Fatalf("expected v0 section > 4096 bytes, got %d", v0Sec.Length)
+		}
+		if err := extractColumnPartStringDictMinMax(v0Parsed, v0Img.Bytes, map[string]int{"EventDate": 0}, out, &ws); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+			t.Fatalf("expected legacy v0 over cap to fail closed, got %v", err)
+		}
+
+		// 3. Outer-compressed dictionary sections (ZSTD & MinLZ) > cap fail closed.
+		for _, comp := range []typedcolumn.Compression{typedcolumn.CompressionZSTD, typedcolumn.CompressionMinLZ} {
+			compImg := i4bDictV2BuildPartImage(t, dicts, comp, false)
+			compParsed, err := typedcolumn.ParseColumnPartImage(compImg.Bytes)
+			if err != nil {
+				t.Fatalf("ParseColumnPartImage(%s): %v", comp, err)
+			}
+			if compSec := i4bDictV2FindSection(t, compParsed); compSec.RawBytes <= 4096 {
+				t.Fatalf("expected outer-%s raw bytes > 4096, got %d", comp, compSec.RawBytes)
+			}
+			if err := extractColumnPartStringDictMinMax(compParsed, compImg.Bytes, map[string]int{"EventDate": 0}, out, &ws); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+				t.Fatalf("expected outer-%s over cap to fail closed, got %v", comp, err)
+			}
+		}
+	})
+}
+
+func TestQueryColumnMetadataAggregates_ColdV4IndexedV2StringDict_PerColumnVerificationAndOverCap(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("platform does not support mmap-backed cold section-scoped verification")
+	}
+	defer columnMetaMaxDictSectionRawBytesOverride.Store(0)
+
+	ctx := context.Background()
+	cols := []ColumnStoreColumn{
+		{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	const numBigCols = 6
+	for i := 0; i < numBigCols; i++ {
+		name := fmt.Sprintf("BigStr%d", i)
+		cols = append(cols, ColumnStoreColumn{
+			Name:       name,
+			Path:       name,
+			ValueType:  ColumnStoreValueString,
+			Dictionary: true,
+			Owner:      TypedStorageOwnerColumnPart,
+		})
+	}
+	col, d, cleanup := openColdV4TestCollection(
+		t,
+		"cold_v4_dict_minmax_overcap",
+		cols,
+		[]ColumnSortKey{{Column: "CounterID"}},
+		ColumnRetainedPayloadNone,
+	)
+	defer cleanup()
+
+	const numParts = 2
+	const rowsPerPart = 320
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			ids[i] = []byte(fmt.Sprintf("p%d-r%04d", p, i))
+			dt := fmt.Sprintf("2013-07-%02d", 1+((p*11+i)%31))
+			row := map[string]any{
+				"CounterID": int64(p*1000 + i),
+				"EventDate": dt,
+			}
+			for b := 0; b < numBigCols; b++ {
+				h := uint64(p*10000+i*37+b*997+1) * 0x9e3779b97f4a7c15
+				var buf [64]byte
+				const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+				for j := range buf {
+					h ^= h >> 12
+					h ^= h << 25
+					h ^= h >> 27
+					buf[j] = alphabet[(h*0x2545f4914f6cdd1d)%uint64(len(alphabet))]
+				}
+				row[fmt.Sprintf("BigStr%d", b)] = fmt.Sprintf("p%d_c%d_%04d_%s", p, b, i, string(buf[:]))
+			}
+			raw, err := json.Marshal(row)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			docs[i] = raw
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	rootDir := d.ColumnAssetRootDir()
+	ref0, img0, lc0 := inspectPartLayoutChecksumsAt(t, col, d, 0)
+	ref1, img1, lc1 := inspectPartLayoutChecksumsAt(t, col, d, 1)
+	if lc0.Version != typedcolumn.ColumnPartLayoutContractVersionV4 || !lc0.HasDictIndexHeader {
+		t.Fatalf("expected v4 layout contract with HasDictIndexHeader=true, got ver=%d hasDictIdx=%v", lc0.Version, lc0.HasDictIndexHeader)
+	}
+	if lc1.Version != typedcolumn.ColumnPartLayoutContractVersionV4 || !lc1.HasDictIndexHeader {
+		t.Fatalf("expected v4 layout contract on part 1, got ver=%d hasDictIdx=%v", lc1.Version, lc1.HasDictIndexHeader)
+	}
+
+	dictSec0 := i4bDictV2FindSection(t, img0)
+	dictSec1 := i4bDictV2FindSection(t, img1)
+	maxColRaw := maxCompressedV2ColumnRawLen(t, img0.Bytes[dictSec0.Offset:dictSec0.Offset+dictSec0.Length])
+	if r1 := maxCompressedV2ColumnRawLen(t, img1.Bytes[dictSec1.Offset:dictSec1.Offset+dictSec1.Length]); r1 > maxColRaw {
+		maxColRaw = r1
+	}
+	minSecLen := dictSec0.Length
+	if dictSec1.Length < minSecLen {
+		minSecLen = dictSec1.Length
+	}
+	if maxColRaw >= minSecLen {
+		t.Fatalf("test setup requires maxColRaw(%d) < minSecLen(%d)", maxColRaw, minSecLen)
+	}
+	capBetween := maxColRaw + (minSecLen-maxColRaw)/2
+	if capBetween >= minSecLen {
+		capBetween = minSecLen - 1
+	}
+	columnMetaMaxDictSectionRawBytesOverride.Store(int64(capBetween))
+
+	q6Specs := []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggMin, Column: "EventDate"},
+		{Op: ColumnMetadataAggMax, Column: "EventDate"},
+	}
+
+	// 1. Cold v4 string MIN/MAX succeeds even when combined part_dictionaries
+	// exceeds the cap, and checksums ONLY dictionaries_index + EventDate dict!
+	resetAllColdColumnCachesForRoot(rootDir)
+	fullBefore := columnAssetFullChecksumBytes.Load()
+	secBefore := columnAssetSectionChecksumBytes.Load()
+
+	res, err := col.QueryColumnMetadataAggregates(ctx, q6Specs)
+	if err != nil {
+		t.Fatalf("cold QueryColumnMetadataAggregates(MIN/MAX EventDate): %v", err)
+	}
+	fullDelta := columnAssetFullChecksumBytes.Load() - fullBefore
+	secDelta := columnAssetSectionChecksumBytes.Load() - secBefore
+	if fullDelta != 0 {
+		t.Fatalf("expected 0 full-part CRC bytes on cold v4 string dict metadata agg, got %d", fullDelta)
+	}
+	if !res.Values[0].HasValue || !res.Values[0].IsString || res.Values[0].String != "2013-07-01" {
+		t.Fatalf("unexpected MIN(EventDate): %+v", res.Values[0])
+	}
+	if !res.Values[1].HasValue || !res.Values[1].IsString || res.Values[1].String != "2013-07-31" {
+		t.Fatalf("unexpected MAX(EventDate): %+v", res.Values[1])
+	}
+
+	wantVerifiedBytes := int64(
+		lc0.DictionaryIndexHeader.Length + lc0.Columns["EventDate"].Dictionary.Length +
+			lc1.DictionaryIndexHeader.Length + lc1.Columns["EventDate"].Dictionary.Length,
+	)
+	if secDelta != wantVerifiedBytes {
+		t.Fatalf("cold v4 string MIN/MAX checksummed %d bytes, want exact dictionaries_index+EventDate sum %d (total part_dictionaries=%d+%d must NOT be hashed)",
+			secDelta, wantVerifiedBytes, dictSec0.Length, dictSec1.Length)
+	}
+	if !sectionCacheStateForRef(t, col, rootDir, ref0, lc0.DictionaryIndexHeader) ||
+		!sectionCacheStateForRef(t, col, rootDir, ref0, lc0.Columns["EventDate"].Dictionary) ||
+		!sectionCacheStateForRef(t, col, rootDir, ref1, lc1.DictionaryIndexHeader) ||
+		!sectionCacheStateForRef(t, col, rootDir, ref1, lc1.Columns["EventDate"].Dictionary) {
+		t.Fatalf("expected dictionaries_index and EventDate dictionary to be verified and cached on both parts")
+	}
+	if sectionCacheStateForRef(t, col, rootDir, ref0, lc0.Descriptor) ||
+		sectionCacheStateForRef(t, col, rootDir, ref0, lc0.ColumnStats) ||
+		sectionCacheStateForRef(t, col, rootDir, ref1, lc1.Descriptor) ||
+		sectionCacheStateForRef(t, col, rootDir, ref1, lc1.ColumnStats) {
+		t.Fatalf("part_descriptor and column_stats must NOT be verified for string-only v4 metadata agg")
+	}
+	for i := 0; i < numBigCols; i++ {
+		bigName := fmt.Sprintf("BigStr%d", i)
+		if sectionCacheStateForRef(t, col, rootDir, ref0, lc0.Columns[bigName].Dictionary) ||
+			sectionCacheStateForRef(t, col, rootDir, ref1, lc1.Columns[bigName].Dictionary) {
+			t.Fatalf("unrelated dictionary column %q must NOT be verified during MIN/MAX(EventDate)", bigName)
+		}
+	}
+
+	// 2. Corrupting an unrelated BigStr0 dictionary block MUST NOT affect MIN/MAX(EventDate).
+	big0Sec := lc0.Columns["BigStr0"].Dictionary
+	restoreBig0 := flipSegmentByteAt(t, rootDir, ref0, big0Sec.Offset+big0Sec.Length/2)
+	resetAllColdColumnCachesForRoot(rootDir)
+	res2, err := col.QueryColumnMetadataAggregates(ctx, q6Specs)
+	restoreBig0()
+	if err != nil {
+		t.Fatalf("corrupt unrelated BigStr0 should not affect MIN/MAX(EventDate), got %v", err)
+	}
+	if res2.Values[0].String != "2013-07-01" || res2.Values[1].String != "2013-07-31" {
+		t.Fatalf("unexpected MIN/MAX(EventDate) with corrupt unrelated column: %+v", res2.Values)
+	}
+
+	// 3. Corrupting EventDate's dictionary block MUST fail closed with a checksum error.
+	edSec := lc0.Columns["EventDate"].Dictionary
+	restoreED := flipSegmentByteAt(t, rootDir, ref0, edSec.Offset+edSec.Length/2)
+	resetAllColdColumnCachesForRoot(rootDir)
+	_, err = col.QueryColumnMetadataAggregates(ctx, q6Specs)
+	restoreED()
+	if err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("corrupt EventDate dictionary err=%v want checksum failure", err)
 	}
 }
 

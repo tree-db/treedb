@@ -1277,37 +1277,74 @@ func bsonRawStringBytes(value bson.RawValue) ([]byte, bool) {
 }
 
 // boundedBSONExtJSONWriter streams canonical Extended JSON bytes into dst while
-// enforcing limit BEFORE growing the buffer beyond limit+1 (allowing the single
-// trailing newline emitted by bson.NewExtJSONValueWriter).
+// enforcing limit BEFORE growing the buffer beyond limit (accounting for the
+// single trailing newline emitted by bson.NewExtJSONValueWriter and any
+// old/new buffer overlap during growth).
 type boundedBSONExtJSONWriter struct {
-	buf   []byte
-	start int
-	limit int64
+	buf       []byte
+	start     int
+	limit     int64
+	pendingNL bool
 }
 
 func (w *boundedBSONExtJSONWriter) Write(p []byte) (int, error) {
 	if w.limit < 0 {
 		return 0, ErrIndexedRawDocBudgetExceeded
 	}
+	origLen := len(p)
+	if origLen == 0 {
+		return 0, nil
+	}
+	if w.pendingNL {
+		// Another write arrived after a deferred trailing newline at the exact
+		// limit, so the newline was not trailing and output exceeds w.limit.
+		return 0, ErrIndexedRawDocBudgetExceeded
+	}
 	written := int64(len(w.buf) - w.start)
-	// Allow at most one extra byte beyond w.limit for the single trailing '\n'
-	// emitted by bson.NewExtJSONValueWriter, without overflowing w.limit == math.MaxInt64.
-	var remaining int64
-	if written <= w.limit {
-		remaining = w.limit - written
-		if remaining < math.MaxInt64 {
-			remaining++
-		}
-	} else if written-1 == w.limit {
-		remaining = 0
-	} else {
+	remaining := w.limit - written
+	if remaining < 0 {
 		return 0, ErrIndexedRawDocBudgetExceeded
 	}
 	if int64(len(p)) > remaining {
-		return 0, ErrIndexedRawDocBudgetExceeded
+		// Allow a single trailing '\n' emitted by bson.NewExtJSONValueWriter
+		// without growing w.buf past w.start + w.limit.
+		if p[len(p)-1] == '\n' && int64(len(p)-1) == remaining {
+			w.pendingNL = true
+			p = p[:len(p)-1]
+			if len(p) == 0 {
+				return origLen, nil
+			}
+		} else {
+			return 0, ErrIndexedRawDocBudgetExceeded
+		}
+	}
+	need := len(w.buf) + len(p)
+	if need > cap(w.buf) {
+		oldAddedCap := int64(cap(w.buf) - w.start)
+		if oldAddedCap < 0 {
+			oldAddedCap = 0
+		}
+		minNewAdded := int64(need - w.start)
+		availForNew := w.limit - oldAddedCap
+		if minNewAdded > availForNew {
+			return 0, ErrIndexedRawDocBudgetExceeded
+		}
+		newAdded := oldAddedCap * 2
+		if newAdded < minNewAdded {
+			newAdded = minNewAdded
+		}
+		if newAdded > availForNew {
+			newAdded = availForNew
+		}
+		if newAdded > int64(math.MaxInt-w.start) {
+			return 0, ErrIndexedRawDocBudgetExceeded
+		}
+		newBuf := make([]byte, len(w.buf), w.start+int(newAdded))
+		copy(newBuf, w.buf)
+		w.buf = newBuf
 	}
 	w.buf = append(w.buf, p...)
-	return len(p), nil
+	return origLen, nil
 }
 
 // AppendBSONExtJSONWithMaxBytes appends canonical Extended JSON for raw BSON
@@ -1334,6 +1371,19 @@ func appendBSONExtJSONWithMaxBytesMode(dst []byte, raw bson.Raw, maxBytes int64,
 	}
 	if bsonExtJSONMinLenExceedsMode(raw, maxBytes, canonical) {
 		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	if len(dst) == 0 && cap(dst) == 0 && maxBytes > 0 {
+		est := int64(len(raw))*2 + 32
+		if est < 64 {
+			est = 64
+		}
+		if est > maxBytes {
+			est = maxBytes
+		}
+		if est > int64(math.MaxInt) {
+			est = int64(math.MaxInt)
+		}
+		dst = make([]byte, 0, int(est))
 	}
 	w := boundedBSONExtJSONWriter{
 		buf:   dst,

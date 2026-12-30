@@ -43,6 +43,13 @@ type ParallelRowScanOptions struct {
 	StartID []byte
 	// EndID is the exclusive upper bound on document IDs (empty means unbounded).
 	EndID []byte
+	// BeforeRLSCheck is invoked on every scanned candidate document BEFORE
+	// RLS evaluation (when RLS is active) so callers can enforce scan limits
+	// even when RLS rejects candidate rows.
+	BeforeRLSCheck func() error
+	// MaxRLSMaterializeBytes bounds TemplateV1 JSON materialization performed
+	// during RLS evaluation (nil means unbounded).
+	MaxRLSMaterializeBytes func() (int64, error)
 }
 
 // ScanBorrowedDocumentsParallel scans live primary collection documents in
@@ -105,7 +112,19 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 						if err != nil || !ok {
 							return rec, ok, err
 						}
-						allowed, rlsCheckErr := c.checkRLSReadWithMaterializer(ctx, p, policy, format, rec.Document, mat, &jsonScratch)
+						if opts.BeforeRLSCheck != nil {
+							if err := opts.BeforeRLSCheck(); err != nil {
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						var maxMatBytes int64
+						if opts.MaxRLSMaterializeBytes != nil {
+							maxMatBytes, err = opts.MaxRLSMaterializeBytes()
+							if err != nil {
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						allowed, rlsCheckErr := c.checkRLSReadWithMaterializerBounded(ctx, p, policy, format, rec.Document, mat, &jsonScratch, maxMatBytes)
 						if rlsCheckErr != nil {
 							return BorrowedDocumentRecord{}, false, rlsCheckErr
 						}
@@ -225,7 +244,19 @@ func (c *Collection) ScanBorrowedDocumentsParallelPartitions(
 						if err != nil || !ok {
 							return rec, ok, err
 						}
-						allowed, rlsCheckErr := c.checkRLSReadWithMaterializer(ctx, p, policy, format, rec.Document, mat, &jsonScratch)
+						if opts.BeforeRLSCheck != nil {
+							if err := opts.BeforeRLSCheck(); err != nil {
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						var maxMatBytes int64
+						if opts.MaxRLSMaterializeBytes != nil {
+							maxMatBytes, err = opts.MaxRLSMaterializeBytes()
+							if err != nil {
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						allowed, rlsCheckErr := c.checkRLSReadWithMaterializerBounded(ctx, p, policy, format, rec.Document, mat, &jsonScratch, maxMatBytes)
 						if rlsCheckErr != nil {
 							return BorrowedDocumentRecord{}, false, rlsCheckErr
 						}

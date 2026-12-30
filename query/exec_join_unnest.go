@@ -1874,7 +1874,38 @@ func (cp *CompiledPlan) applyLookupWithMem(
 				if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead+batchVisited+batchExtraReads > cp.opts.MaxScanDocs {
 					return false, ErrScanLimitExceeded
 				}
-				fk := CloneValueOwned(ValueFromProjectedScalar(r.Values[0]))
+				var rowBudget *lookupMemBudget
+				var rowCharged int64
+				if maxMem > 0 {
+					rowBudget = &lookupMemBudget{
+						charge: func(n int64) error {
+							if n <= 0 {
+								return nil
+							}
+							if memUsed+rowCharged+n > maxMem {
+								return ErrMemoryLimitExceeded
+							}
+							rowCharged += n
+							return nil
+						},
+						release: func(n int64) {
+							if n > 0 {
+								rowCharged -= n
+								if rowCharged < 0 {
+									rowCharged = 0
+								}
+							}
+						},
+						remaining: func() int64 {
+							return maxMem - memUsed - rowCharged
+						},
+					}
+				}
+				fkBorrowed := ValueFromProjectedScalar(r.Values[0])
+				if err := rowBudget.chargeBytes(ValueApproxBytes(fkBorrowed)); err != nil {
+					return false, err
+				}
+				fk := CloneValueOwned(fkBorrowed)
 				var obj Value
 				var rawObj Value
 				if !needFullObj {
@@ -1906,7 +1937,7 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						}
 						var mErr error
 						if maxMem > 0 {
-							rem := maxMem - memUsed
+							rem := maxMem - memUsed - rowCharged
 							if rem <= 0 {
 								return ErrMemoryLimitExceeded
 							}
@@ -1920,14 +1951,14 @@ func (cp *CompiledPlan) applyLookupWithMem(
 								return mErr
 							}
 							bufCap := int64(cap(scratch.JSONBuf))
-							if memUsed+bufCap > maxMem {
+							if memUsed+rowCharged+bufCap > maxMem {
 								scratch.JSONBuf = nil
 								return ErrMemoryLimitExceeded
 							}
 							memUsed += bufCap
 							templateJSONCharged = bufCap
-							if memUsed > stats.MemoryBytesUsed {
-								stats.MemoryBytesUsed = memUsed
+							if memUsed+rowCharged > stats.MemoryBytesUsed {
+								stats.MemoryBytesUsed = memUsed + rowCharged
 							}
 						} else {
 							scratch.JSONBuf, mErr = mat.MaterializeJSONInto(scratch.JSONBuf[:0], docBytes)
@@ -1938,33 +1969,6 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						docBytes = scratch.JSONBuf
 						rowFmt = collections.DocumentFormatJSON
 						return nil
-					}
-					var rowBudget *lookupMemBudget
-					var rowCharged int64
-					if maxMem > 0 {
-						rowBudget = &lookupMemBudget{
-							charge: func(n int64) error {
-								if n <= 0 {
-									return nil
-								}
-								if memUsed+rowCharged+n > maxMem {
-									return ErrMemoryLimitExceeded
-								}
-								rowCharged += n
-								return nil
-							},
-							release: func(n int64) {
-								if n > 0 {
-									rowCharged -= n
-									if rowCharged < 0 {
-										rowCharged = 0
-									}
-								}
-							},
-							remaining: func() int64 {
-								return maxMem - memUsed - rowCharged
-							},
-						}
 					}
 					fVals := make([]Value, len(projFields))
 					for fi, fn := range projFields {
@@ -1995,11 +1999,11 @@ func (cp *CompiledPlan) applyLookupWithMem(
 							}
 							fVals[fi] = fv
 						} else {
-							fv = CloneValueOwned(ValueFromProjectedScalar(r.Values[fi+1]))
-							if err := rowBudget.chargeBytes(ValueApproxBytes(fv)); err != nil {
+							fvBorrowed := ValueFromProjectedScalar(r.Values[fi+1])
+							if err := rowBudget.chargeBytes(ValueApproxBytes(fvBorrowed)); err != nil {
 								return false, err
 							}
-							fVals[fi] = fv
+							fVals[fi] = CloneValueOwned(fvBorrowed)
 						}
 					}
 					obj = buildProjectedForeignObject(projFields, fVals)
@@ -2022,21 +2026,7 @@ func (cp *CompiledPlan) applyLookupWithMem(
 							return true, nil
 						}
 						if needRawDoc {
-							// Reserve projected object bytes against memUsed while
-							// ensureBoundedTemplateJSON expands TemplateV1 so both
-							// live buffers share one exact remaining budget.
-							if maxMem > 0 && rowCharged > 0 {
-								memUsed += rowCharged
-								if memUsed > maxMem {
-									memUsed -= rowCharged
-									return false, ErrMemoryLimitExceeded
-								}
-								err = ensureBoundedTemplateJSON()
-								memUsed -= rowCharged
-								if err != nil {
-									return false, err
-								}
-							} else if err := ensureBoundedTemplateJSON(); err != nil {
+							if err := ensureBoundedTemplateJSON(); err != nil {
 								return false, err
 							}
 							rawObj, err = decodeLookupRawDoc(rowFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, rowBudget)
@@ -2088,7 +2078,7 @@ func (cp *CompiledPlan) applyLookupWithMem(
 					if docFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
 						var matErr error
 						if maxMem > 0 {
-							rem := maxMem - memUsed
+							rem := maxMem - memUsed - rowCharged
 							if rem <= 0 {
 								return false, ErrMemoryLimitExceeded
 							}
@@ -2110,31 +2100,6 @@ func (cp *CompiledPlan) applyLookupWithMem(
 					if !allowed {
 						scratch.RowArena.Reset()
 						return true, nil
-					}
-				}
-				var rowBudget *lookupMemBudget
-				if maxMem > 0 {
-					rem := maxMem - memUsed
-					if rem <= 0 {
-						return false, ErrMemoryLimitExceeded
-					}
-					rowBudget = &lookupMemBudget{
-						charge: func(n int64) error {
-							if n <= 0 {
-								return nil
-							}
-							rem -= n
-							if rem < 0 {
-								return ErrMemoryLimitExceeded
-							}
-							return nil
-						},
-						release: func(n int64) {
-							if n > 0 {
-								rem += n
-							}
-						},
-						remaining: func() int64 { return rem },
 					}
 				}
 				obj, err = decodeDocumentAsObjectOpts(docFmt, r.ID, docBytes, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, true, rowBudget)
@@ -2248,7 +2213,31 @@ func (cp *CompiledPlan) applyLookupWithMem(
 			totalMem.Store(memUsed)
 			prevDocs := stats.PrimaryDocsRead
 
-			err = foreignCol.ScanBorrowedDocumentsParallel(ctx, collections.ParallelRowScanOptions{Workers: workers}, func(_ int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
+			scanOpts := collections.ParallelRowScanOptions{Workers: workers}
+			var countedInRLS atomic.Bool
+			if foreignRLSEnforced {
+				scanOpts.BeforeRLSCheck = func() error {
+					countedInRLS.Store(true)
+					if cp.opts.MaxScanDocs > 0 {
+						if prevDocs+totalDocs.Add(1) > cp.opts.MaxScanDocs {
+							return ErrScanLimitExceeded
+						}
+					} else {
+						totalDocs.Add(1)
+					}
+					return nil
+				}
+				if maxMem > 0 {
+					scanOpts.MaxRLSMaterializeBytes = func() (int64, error) {
+						rem := maxMem - totalMem.Load()
+						if rem <= 0 {
+							return 0, ErrMemoryLimitExceeded
+						}
+						return rem, nil
+					}
+				}
+			}
+			err = foreignCol.ScanBorrowedDocumentsParallel(ctx, scanOpts, func(_ int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
 				proj, pErr := foreignCol.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{})
 				if pErr != nil {
 					return pErr
@@ -2283,16 +2272,41 @@ func (cp *CompiledPlan) applyLookupWithMem(
 					}
 					rec, ok, err := next()
 					if err != nil {
+						if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+							return ErrMemoryLimitExceeded
+						}
 						return err
 					}
 					if !ok {
 						break
 					}
+					if !countedInRLS.Load() {
+						if cp.opts.MaxScanDocs > 0 {
+							if prevDocs+totalDocs.Add(1) > cp.opts.MaxScanDocs {
+								return ErrScanLimitExceeded
+							}
+						} else {
+							localDocs++
+						}
+					}
 					if foreignRLSEnforced {
 						checkDoc := rec.Document
 						if foreignFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
 							var matErr error
-							checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+							if maxMem > 0 {
+								rem := maxMem - totalMem.Load()
+								if rem <= 0 {
+									return ErrMemoryLimitExceeded
+								}
+								scratch.JSONBuf, matErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.JSONBuf[:0], checkDoc, rem)
+								if errors.Is(matErr, collections.ErrIndexedRawDocBudgetExceeded) {
+									scratch.JSONBuf = nil
+									return ErrMemoryLimitExceeded
+								}
+								checkDoc = scratch.JSONBuf
+							} else {
+								checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+							}
 							if matErr != nil {
 								return matErr
 							}
@@ -2306,13 +2320,6 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						}
 					}
 					n++
-					if cp.opts.MaxScanDocs > 0 {
-						if prevDocs+totalDocs.Add(1) > cp.opts.MaxScanDocs {
-							return ErrScanLimitExceeded
-						}
-					} else {
-						localDocs++
-					}
 					_, err = proj.Extract(rec.Document, scratch.Projected)
 					if err != nil {
 						return err
@@ -2400,12 +2407,12 @@ func (cp *CompiledPlan) applyLookupWithMem(
 								}
 								fVals[fi] = fv
 							} else {
-								ownedFV := CloneValueOwned(ValueFromProjectedScalar(scratch.Projected[fi+1]))
-								if err := workerBudget.chargeBytes(ValueApproxBytes(ownedFV)); err != nil {
+								fvBorrowed := ValueFromProjectedScalar(scratch.Projected[fi+1])
+								if err := workerBudget.chargeBytes(ValueApproxBytes(fvBorrowed)); err != nil {
 									releaseReserved()
 									return err
 								}
-								fVals[fi] = ownedFV
+								fVals[fi] = CloneValueOwned(fvBorrowed)
 							}
 						}
 						obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
@@ -2435,6 +2442,10 @@ func (cp *CompiledPlan) applyLookupWithMem(
 							return err
 						}
 						rawBSONVal = BytesValue(bytes.Clone(rec.Document))
+					}
+					if err := reserveShared(ValueApproxBytes(fk) + int64(len(rec.ID)) + 32); err != nil {
+						releaseReserved()
+						return err
 					}
 					fkOwned := CloneValueOwned(fk)
 					idCopy := bytes.Clone(rec.ID)
@@ -3048,6 +3059,23 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 				}
 			}
 			fillTupleFromColumnBatch(tuple, batch.Columns, r)
+			est := ValueApproxBytes(tuple[0]) + int64(len(spec.ForeignFields))*2*valueElemSize + 32
+			for fi, fn := range spec.ForeignFields {
+				est += int64(len(fn)) + ValueApproxBytes(tuple[fi+1])
+			}
+			var reservedCol int64
+			if maxMem > 0 && est > 0 {
+				for {
+					cur := totalMem.Load()
+					if cur+est > maxMem {
+						return ErrMemoryLimitExceeded
+					}
+					if totalMem.CompareAndSwap(cur, cur+est) {
+						reservedCol = est
+						break
+					}
+				}
+			}
 			fkOwned := CloneValueOwned(tuple[0])
 			fVals := make([]Value, len(spec.ForeignFields))
 			for fi := range spec.ForeignFields {
@@ -3055,8 +3083,22 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 			}
 			obj := buildProjectedForeignObject(spec.ForeignFields, fVals)
 			delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + 32
-			if maxMem > 0 && totalMem.Add(delta) > maxMem {
-				return ErrMemoryLimitExceeded
+			if maxMem > 0 {
+				diff := delta - reservedCol
+				if diff > 0 {
+					for {
+						cur := totalMem.Load()
+						if cur+diff > maxMem {
+							totalMem.Add(-reservedCol)
+							return ErrMemoryLimitExceeded
+						}
+						if totalMem.CompareAndSwap(cur, cur+diff) {
+							break
+						}
+					}
+				} else if diff < 0 {
+					totalMem.Add(diff)
+				}
 			}
 			local = append(local, columnarLookupMatch{
 				partIdx: batch.PartIdx,

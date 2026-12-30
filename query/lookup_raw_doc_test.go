@@ -4442,5 +4442,68 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		if gotIdx != gotScan || gotIdx != 1 {
 			t.Fatalf("duplicate nested BSON RLS lookup mismatch: indexed=%d, scan=%d, want both 1", gotIdx, gotScan)
 		}
+
+		// 5. Autoreview 6564946478:
+		//    (a) AppendBSONRelaxedExtJSONWithMaxBytes caps buffer capacity to <= maxBytes.
+		smallBSON, err := bson.Marshal(bson.D{{Key: "k", Value: strings.Repeat("x", 120)}})
+		if err != nil {
+			t.Fatalf("bson.Marshal smallBSON: %v", err)
+		}
+		outExt, err := collections.AppendBSONRelaxedExtJSONWithMaxBytes(nil, bson.Raw(smallBSON), 200)
+		if err != nil {
+			t.Fatalf("AppendBSONRelaxedExtJSONWithMaxBytes(200): %v", err)
+		}
+		if int64(cap(outExt)) > 200 {
+			t.Fatalf("AppendBSONRelaxedExtJSONWithMaxBytes cap=%d exceeds maxBytes=200", cap(outExt))
+		}
+
+		//    (b) Parallel row lookup counts candidate documents toward MaxScanDocs
+		//        BEFORE an opaque RLS predicate rejects all rows.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65649_rls_scan_limit",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection rls_scan_limit: %v", err)
+		}
+		mgr.SetCollectionRLSPolicy("ar65649_rls_scan_limit", collections.RLSPolicy{
+			Enabled: true,
+			ReadPredicate: func(_ context.Context, _ collections.Principal, _ []byte) (bool, error) {
+				return false, nil
+			},
+		})
+		rlsLimCol, err := mgr.OpenCollection("ar65649_rls_scan_limit")
+		if err != nil {
+			t.Fatalf("OpenCollection rls_scan_limit: %v", err)
+		}
+		bypassCtx := collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+		for i := 0; i < 6; i++ {
+			if _, err := rlsLimCol.InsertContext(bypassCtx, []byte(fmt.Sprintf("r%02d", i)), []byte(`{"fk":"k1","v":1}`)); err != nil {
+				t.Fatalf("Insert r%02d: %v", i, err)
+			}
+		}
+		rlsLimPlan := query.QueryPlan{
+			CollectionName: "ar65647_rls_lhs",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar65649_rls_scan_limit",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				ForeignFields:     []string{"v"},
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "v", Expr: query.Field("r.v")},
+			},
+		}
+		cpRLSLim, err := query.Compile(lhsCol, mgr, rlsLimPlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			MaxScanDocs:   3,
+		})
+		if err != nil {
+			t.Fatalf("Compile rlsLimPlan: %v", err)
+		}
+		if _, err := cpRLSLim.Execute(t1Ctx); !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("parallel opaque RLS lookup with MaxScanDocs=3 err = %v, want ErrScanLimitExceeded", err)
+		}
 	})
 }

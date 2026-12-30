@@ -1545,11 +1545,12 @@ func marshalAndParseRawBSONScalarExtJSON(v bsoncore.Value, keys []string, arena 
 			extJSON, err = bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
 		}
 		arena.releaseHeapBytes(wrapEst)
-		if err == nil && rem < 0 && len(extJSON) > 0 {
-			if !arena.reserveHeapBytes(int64(len(extJSON))) {
+		if err == nil && len(extJSON) > 0 {
+			extCap := int64(cap(extJSON))
+			if !arena.reserveHeapBytes(extCap) {
 				return Value{}, ErrMemoryLimitExceeded
 			}
-			defer arena.releaseHeapBytes(int64(len(extJSON)))
+			defer arena.releaseHeapBytes(extCap)
 		}
 	} else {
 		wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", v))

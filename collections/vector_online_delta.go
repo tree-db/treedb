@@ -428,13 +428,24 @@ func (v *onlineBaseQuantizedView) close() error {
 }
 
 func (s *onlineVectorIndexState) closeBaseQuantizedView() error {
+	return s.closeBaseQuantizedViewWithTracker(nil)
+}
+
+func (s *onlineVectorIndexState) closeBaseQuantizedViewWithTracker(cs *onlineVectorCollectionState) error {
 	if s == nil {
 		return nil
 	}
 	s.baseQuantizedMu.Lock()
 	old := s.baseQuantized
 	s.baseQuantized = nil
+	var finish func()
+	if old != nil && cs != nil {
+		finish = cs.registerBaseQuantizedViewRetirement()
+	}
 	s.baseQuantizedMu.Unlock()
+	if finish != nil {
+		defer finish()
+	}
 	return old.close()
 }
 
@@ -716,24 +727,75 @@ func (s *onlineVectorIndexState) shouldAutoCompactLocked() bool {
 // onlineVectorCollectionState holds per-collection online vector index states
 // and coordinates background compaction lifecycle cleanly on Close.
 type onlineVectorCollectionState struct {
-	mu                  sync.RWMutex
-	indexes             map[string]*onlineVectorIndexState
-	compactSem          chan struct{}
-	bgMu                sync.Mutex
-	bgCtx               context.Context
-	bgCancel            context.CancelFunc
-	bgWG                sync.WaitGroup
-	baseQuantizedRetire sync.WaitGroup
-	closed              atomic.Bool
+	mu                    sync.RWMutex
+	indexes               map[string]*onlineVectorIndexState
+	compactSem            chan struct{}
+	bgMu                  sync.Mutex
+	bgCtx                 context.Context
+	bgCancel              context.CancelFunc
+	bgWG                  sync.WaitGroup
+	baseQuantizedRetireMu sync.Mutex
+	baseQuantizedRetiring map[chan struct{}]struct{}
+	closed                atomic.Bool
 }
 
-func (cs *onlineVectorCollectionState) retireBaseQuantizedView(v *onlineBaseQuantizedView) {
-	if cs == nil || v == nil {
+// registerBaseQuantizedViewRetirement records an in-flight base quantized view
+// close under the leaf baseQuantizedRetireMu so any concurrent drain
+// (closeBaseQuantizedViews / Close) waits for it to finish. Callers MUST invoke
+// this BEFORE releasing st.baseQuantizedMu when detaching a cached view.
+func (cs *onlineVectorCollectionState) registerBaseQuantizedViewRetirement() func() {
+	if cs == nil {
+		return func() {}
+	}
+	doneCh := make(chan struct{})
+	cs.baseQuantizedRetireMu.Lock()
+	if cs.baseQuantizedRetiring == nil {
+		cs.baseQuantizedRetiring = make(map[chan struct{}]struct{})
+	}
+	cs.baseQuantizedRetiring[doneCh] = struct{}{}
+	cs.baseQuantizedRetireMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cs.baseQuantizedRetireMu.Lock()
+			delete(cs.baseQuantizedRetiring, doneCh)
+			cs.baseQuantizedRetireMu.Unlock()
+			close(doneCh)
+		})
+	}
+}
+
+// waitBaseQuantizedViewRetirements waits for all base quantized view
+// retirements registered before this call to finish closing. It snapshots the
+// active completion channels under the leaf mutex and waits outside the lock so
+// concurrent live drains and new retirements never panic or livelock.
+func (cs *onlineVectorCollectionState) waitBaseQuantizedViewRetirements() {
+	if cs == nil {
 		return
 	}
-	cs.baseQuantizedRetire.Add(1)
+	cs.baseQuantizedRetireMu.Lock()
+	pending := make([]chan struct{}, 0, len(cs.baseQuantizedRetiring))
+	for ch := range cs.baseQuantizedRetiring {
+		pending = append(pending, ch)
+	}
+	cs.baseQuantizedRetireMu.Unlock()
+	for _, ch := range pending {
+		<-ch
+	}
+}
+
+func retireBaseQuantizedViewAsync(v *onlineBaseQuantizedView, finish func()) {
+	if v == nil {
+		if finish != nil {
+			finish()
+		}
+		return
+	}
 	go func() {
-		defer cs.baseQuantizedRetire.Done()
+		if finish != nil {
+			defer finish()
+		}
 		_ = v.close()
 	}()
 }
@@ -797,9 +859,9 @@ func (cs *onlineVectorCollectionState) closeBaseQuantizedViews() error {
 	cs.mu.RUnlock()
 	var closeErr error
 	for _, st := range states {
-		closeErr = errors.Join(closeErr, st.closeBaseQuantizedView())
+		closeErr = errors.Join(closeErr, st.closeBaseQuantizedViewWithTracker(cs))
 	}
-	cs.baseQuantizedRetire.Wait()
+	cs.waitBaseQuantizedViewRetirements()
 	return closeErr
 }
 
@@ -833,7 +895,7 @@ func (cs *onlineVectorCollectionState) markAllUnhydrated() {
 	for _, st := range states {
 		st.cleanBase.Store(nil)
 		st.verifiedOnline.Store(nil)
-		_ = st.closeBaseQuantizedView()
+		_ = st.closeBaseQuantizedViewWithTracker(cs)
 		st.mu.Lock()
 		st.mutationEpoch++
 		st.hydrated = false
@@ -2529,7 +2591,10 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 
 		// Fast path: reuse cached immutable quantized base reader only when
 		// generation, schema generation, and handle cipher stamp all match.
-		var stale *onlineBaseQuantizedView
+		var (
+			stale       *onlineBaseQuantizedView
+			staleFinish func()
+		)
 		st.baseQuantizedMu.Lock()
 		if v := st.baseQuantized; v != nil {
 			if v.baseGraphGeneration == onlineSnap.baseGraphGeneration &&
@@ -2544,11 +2609,12 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 			} else if v.cipherStamp != wantStamp {
 				stale = v
 				st.baseQuantized = nil
+				staleFinish = cs.registerBaseQuantizedViewRetirement()
 			}
 		}
 		st.baseQuantizedMu.Unlock()
 		if stale != nil {
-			cs.retireBaseQuantizedView(stale)
+			retireBaseQuantizedViewAsync(stale, staleFinish)
 		}
 
 		newView, status, openedGen, err := c.openOnlineBaseQuantizedView(ctx, onlineSnap.def, onlineSnap.baseGraphGeneration)
@@ -2592,11 +2658,15 @@ func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineS
 			existing.mu.RUnlock()
 		}
 		old := st.baseQuantized
+		var oldFinish func()
+		if old != nil {
+			oldFinish = cs.registerBaseQuantizedViewRetirement()
+		}
 		st.baseQuantized = newView
 		newView.mu.RLock()
 		st.baseQuantizedMu.Unlock()
 		if old != nil {
-			cs.retireBaseQuantizedView(old)
+			retireBaseQuantizedViewAsync(old, oldFinish)
 		}
 		return newView, newView.mu.RUnlock, status, openedGen, nil
 	}
@@ -2618,13 +2688,20 @@ func (c *Collection) evictOnlineBaseQuantizedView(indexName string, target *onli
 		return
 	}
 	st.baseQuantizedMu.Lock()
-	var evicted *onlineBaseQuantizedView
+	var (
+		evicted *onlineBaseQuantizedView
+		finish  func()
+	)
 	if st.baseQuantized == target {
 		evicted = st.baseQuantized
 		st.baseQuantized = nil
+		finish = cs.registerBaseQuantizedViewRetirement()
 	}
 	st.baseQuantizedMu.Unlock()
 	if evicted != nil {
+		if finish != nil {
+			defer finish()
+		}
 		_ = evicted.close()
 	}
 }

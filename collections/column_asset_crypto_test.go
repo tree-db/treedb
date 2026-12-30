@@ -4482,7 +4482,7 @@ func TestOnlineBaseQuantizedViewInvalidatedOnCipherPolicyChange(t *testing.T) {
 		t.Fatalf("expected acquireOnlineBaseQuantizedView to fail after removing explicit cipher, got view=%v", v3)
 	}
 	cs := col.getOnlineVectorCollectionState()
-	cs.baseQuantizedRetire.Wait()
+	cs.waitBaseQuantizedViewRetirements()
 	v2.mu.RLock()
 	v2Closed := v2.closed
 	v2.mu.RUnlock()
@@ -4615,6 +4615,187 @@ func TestFilteredOnlineQuantizedRouteEvictsOnScorePlaneLoadErrorOnly(t *testing.
 	if len(resp.Results) == 0 {
 		t.Fatal("expected non-empty filtered quantized search results after recovery")
 	}
+}
+
+func TestOnlineBaseQuantizedViewRetirementTrackingAcrossEvictMarkUnhydratedAndConcurrentDrains(t *testing.T) {
+	t.Run("evict_blocks_concurrent_drain_until_reader_releases", func(t *testing.T) {
+		rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, false)
+		defer func() {
+			_ = mgr.Close()
+			_ = rw.Close()
+		}()
+
+		onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+		if err != nil {
+			t.Fatalf("onlineVectorSnapshot: %v", err)
+		}
+		v1, release1, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+		if err != nil {
+			t.Fatalf("acquireOnlineBaseQuantizedView: %v", err)
+		}
+
+		cs := col.getOnlineVectorCollectionState()
+		st := cs.getOrCreate(onlineSnap.def)
+
+		evictDone := make(chan struct{})
+		go func() {
+			defer close(evictDone)
+			col.evictOnlineBaseQuantizedView("embedding_graph", v1)
+		}()
+
+		// Wait until evict has detached st.baseQuantized (and registered retirement)
+		// while still blocked on v1.mu.Lock() inside v1.close().
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			st.baseQuantizedMu.Lock()
+			detached := st.baseQuantized == nil
+			st.baseQuantizedMu.Unlock()
+			if detached {
+				break
+			}
+			if time.Now().After(deadline) {
+				release1()
+				t.Fatal("timed out waiting for evictOnlineBaseQuantizedView to detach cached view")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			_ = cs.closeBaseQuantizedViews()
+		}()
+
+		select {
+		case <-drainDone:
+			release1()
+			t.Fatal("closeBaseQuantizedViews returned before blocked evict finished closing detached view")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		release1()
+		select {
+		case <-evictDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for evictOnlineBaseQuantizedView to finish")
+		}
+		select {
+		case <-drainDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for closeBaseQuantizedViews to finish")
+		}
+		v1.mu.RLock()
+		closed := v1.closed
+		v1.mu.RUnlock()
+		if !closed {
+			t.Fatal("expected evicted view to be closed after drain returned")
+		}
+	})
+
+	t.Run("mark_all_unhydrated_blocks_concurrent_drain_until_reader_releases", func(t *testing.T) {
+		rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, false)
+		defer func() {
+			_ = mgr.Close()
+			_ = rw.Close()
+		}()
+
+		onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+		if err != nil {
+			t.Fatalf("onlineVectorSnapshot: %v", err)
+		}
+		v1, release1, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+		if err != nil {
+			t.Fatalf("acquireOnlineBaseQuantizedView: %v", err)
+		}
+
+		cs := col.getOnlineVectorCollectionState()
+		st := cs.getOrCreate(onlineSnap.def)
+
+		unhydrateDone := make(chan struct{})
+		go func() {
+			defer close(unhydrateDone)
+			cs.markAllUnhydrated()
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			st.baseQuantizedMu.Lock()
+			detached := st.baseQuantized == nil
+			st.baseQuantizedMu.Unlock()
+			if detached {
+				break
+			}
+			if time.Now().After(deadline) {
+				release1()
+				t.Fatal("timed out waiting for markAllUnhydrated to detach cached view")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			_ = cs.closeBaseQuantizedViews()
+		}()
+
+		select {
+		case <-drainDone:
+			release1()
+			t.Fatal("closeBaseQuantizedViews returned before markAllUnhydrated finished closing detached view")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		release1()
+		select {
+		case <-unhydrateDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for markAllUnhydrated to finish")
+		}
+		select {
+		case <-drainDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for closeBaseQuantizedViews to finish")
+		}
+		v1.mu.RLock()
+		closed := v1.closed
+		v1.mu.RUnlock()
+		if !closed {
+			t.Fatal("expected view detached by markAllUnhydrated to be closed after drain returned")
+		}
+	})
+
+	t.Run("concurrent_live_drains_and_async_retirements_race_clean", func(t *testing.T) {
+		cs := newOnlineVectorCollectionState()
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 25; j++ {
+					v := &onlineBaseQuantizedView{}
+					v.mu.RLock()
+					finish := cs.registerBaseQuantizedViewRetirement()
+					retireBaseQuantizedViewAsync(v, finish)
+					time.Sleep(time.Microsecond * 100)
+					v.mu.RUnlock()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 25; j++ {
+					_ = cs.closeBaseQuantizedViews()
+				}
+			}()
+		}
+		wg.Wait()
+		cs.waitBaseQuantizedViewRetirements()
+		cs.baseQuantizedRetireMu.Lock()
+		remaining := len(cs.baseQuantizedRetiring)
+		cs.baseQuantizedRetireMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("expected 0 remaining base quantized retirements, got %d", remaining)
+		}
+	})
 }
 
 func TestNonCapturedBufferedSearchRetirementHonorsContextCancellation(t *testing.T) {

@@ -1980,12 +1980,14 @@ func (j *CommandJournal) AppendCommandWaveV2(
 		}
 		probe := item.Env
 		probe.LSN = 1
+		normalizedNilRawKV := false
 		if probe.Kind == CommandKindRawKVBatch && probe.Payload == nil {
 			payload, err := EncodeRawKVBatchPayload(nil)
 			if err != nil {
 				return CommandJournalWaveResult{}, err
 			}
 			probe.Payload = payload
+			normalizedNilRawKV = true
 		}
 		prepared, err := prepareCommandFrameV2EncodingWithTrustOptions(probe, item.TrustedPayload, item.TrustedNoExternalRIDs)
 		if err != nil {
@@ -1994,7 +1996,7 @@ func (j *CommandJournal) AppendCommandWaveV2(
 		if prepared.externalRefsLen != 0 || prepared.preconditionsLen != 0 || prepared.assertionsLen != 0 {
 			return CommandJournalWaveResult{}, ErrCommandWaveFallback
 		}
-		if item.HasPayloadCRC {
+		if item.HasPayloadCRC && !normalizedNilRawKV {
 			prepared.payloadCRC = item.PayloadCRC
 			prepared.hasPayloadCRC = true
 		}
@@ -2135,10 +2137,44 @@ func (j *CommandJournal) AppendCommandWaveV2(
 			}, err
 		}
 	}
-	if lastTotal := frameSizes[len(frameSizes)-1]; j.segmentTargetBytes <= 0 || j.writer.ActiveBytes() < j.segmentTargetBytes {
-		lastRelaxed := plans[len(plans)-1].env.DurabilityClass == CommandDurabilityRelaxed && !deferFixedFlush
-		if err := j.maybeStartFixedWALAheadLocked(lastTotal, lastRelaxed); err != nil {
-			err = j.writer.poisonCommandBuffer(err)
+	if j.segmentTargetBytes <= 0 || j.writer.ActiveBytes() < j.segmentTargetBytes {
+		var aheadErr error
+		if j.writer.fixed != nil {
+			// Check the dominating frame per durability class so a large frame
+			// followed by a small frame in the same wave still triggers
+			// fixed-WAL lookahead (matching single-frame append behavior).
+			var maxDurableFrame, maxRelaxedFrame, maxRelaxedNonBulkFrame int64
+			for i, total := range frameSizes {
+				relaxed := plans[i].env.DurabilityClass == CommandDurabilityRelaxed && !deferFixedFlush
+				if !relaxed {
+					if total > maxDurableFrame {
+						maxDurableFrame = total
+					}
+					continue
+				}
+				if total > maxRelaxedFrame {
+					maxRelaxedFrame = total
+				}
+				if total < fixedWALBulkStreamMinIncoming && total > maxRelaxedNonBulkFrame {
+					maxRelaxedNonBulkFrame = total
+				}
+			}
+			if maxDurableFrame > 0 {
+				aheadErr = j.maybeStartFixedWALAheadLocked(maxDurableFrame, false)
+			}
+			if aheadErr == nil && j.fixedAhead == nil && maxRelaxedFrame > 0 {
+				aheadErr = j.maybeStartFixedWALAheadLocked(maxRelaxedFrame, true)
+			}
+			if aheadErr == nil && j.fixedAhead == nil && maxRelaxedNonBulkFrame > 0 && maxRelaxedNonBulkFrame != maxRelaxedFrame {
+				aheadErr = j.maybeStartFixedWALAheadLocked(maxRelaxedNonBulkFrame, true)
+			}
+		} else {
+			lastTotal := frameSizes[len(frameSizes)-1]
+			lastRelaxed := plans[len(plans)-1].env.DurabilityClass == CommandDurabilityRelaxed && !deferFixedFlush
+			aheadErr = j.maybeStartFixedWALAheadLocked(lastTotal, lastRelaxed)
+		}
+		if aheadErr != nil {
+			err := j.writer.poisonCommandBuffer(aheadErr)
 			if j.sharedOwner {
 				_ = j.fileSync.recordFailure(err)
 			}

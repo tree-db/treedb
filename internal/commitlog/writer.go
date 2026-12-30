@@ -242,6 +242,8 @@ type Writer struct {
 	fileSink               writerFileSink
 	scratch                []byte
 	encScratch             []byte
+	waveHdrScratch         []byte
+	wavePartsScratch       [][]byte
 	commandBuf             []byte
 	commandBufLimit        int
 	commandBufRetain       int
@@ -1860,21 +1862,21 @@ func (w *Writer) appendStreamCommandV2Wave(plans []commandFrameV2Encoding) error
 		return err
 	}
 	const hdrBytes = segmentHeaderSize + commandFrameHeaderSize
-	var stackHdrs [32][hdrBytes]byte
-	var stackParts [64][]byte
-	var hdrs [][hdrBytes]byte
-	var parts [][]byte
-	if len(plans) <= len(stackHdrs) {
-		hdrs = stackHdrs[:len(plans)]
-		parts = stackParts[:2*len(plans)]
-	} else {
-		hdrs = make([][hdrBytes]byte, len(plans))
-		parts = make([][]byte, 2*len(plans))
+	needHdr := len(plans) * hdrBytes
+	if cap(w.waveHdrScratch) < needHdr {
+		w.waveHdrScratch = make([]byte, needHdr)
 	}
+	hdrBuf := w.waveHdrScratch[:needHdr]
+	needParts := 2 * len(plans)
+	if cap(w.wavePartsScratch) < needParts {
+		w.wavePartsScratch = make([][]byte, needParts)
+	}
+	parts := w.wavePartsScratch[:needParts]
+	defer clear(parts)
 	var totalBytes int64
 	for i := range plans {
 		plan := &plans[i]
-		hdr := hdrs[i][:]
+		hdr := hdrBuf[i*hdrBytes : (i+1)*hdrBytes]
 		frameHeader := hdr[segmentHeaderSize:]
 		plan.encodeHeaderTo(frameHeader)
 		binary.LittleEndian.PutUint32(hdr[0:4], uint32(plan.total))

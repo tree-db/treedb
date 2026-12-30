@@ -634,4 +634,145 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			t.Fatalf("nextLSN = %d, want %d", got, m+1)
 		}
 	})
+
+	t.Run("nil_rawkv_payload_discards_caller_crc", func(t *testing.T) {
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
+		defer func() { _ = j.Close() }()
+
+		items := []CommandWaveItem{
+			{
+				Env: CommandEnvelope{
+					Version:         CommandFrameVersionV2,
+					DurabilityClass: CommandDurabilityRelaxed,
+					Kind:            CommandKindRawKVBatch,
+					Scope:           CommandScopeRawKV,
+					PayloadFormat:   PayloadFormatRawKVBatchV1,
+					Payload:         nil,
+				},
+				PayloadCRC:    0xdeadbeef,
+				HasPayloadCRC: true,
+			},
+			makeWaveTestItems(t, 1, 64, CommandDurabilityRelaxed)[0],
+		}
+		res, err := j.AppendCommandWaveV2(items, false, nil)
+		if err != nil || res.AssignedCount != 2 {
+			t.Fatalf("AppendCommandWaveV2(nil rawkv + bad crc): res=%+v err=%v", res, err)
+		}
+		frames, err := ScanCommandFramesV2(j.Path(), Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2: %v", err)
+		}
+		if len(frames) != 2 {
+			t.Fatalf("scanned %d frames, want 2", len(frames))
+		}
+		wantPayload, err := EncodeRawKVBatchPayload(nil)
+		if err != nil {
+			t.Fatalf("EncodeRawKVBatchPayload(nil): %v", err)
+		}
+		if !bytes.Equal(frames[0].Payload, wantPayload) {
+			t.Fatalf("frame 0 payload mismatch: got %x want %x", frames[0].Payload, wantPayload)
+		}
+	})
+
+	t.Run("fixed_wal_large_then_small_wave_triggers_lookahead", func(t *testing.T) {
+		if !FixedWALCreationSupported() {
+			t.Skip("fixed-container WAL unsupported on this platform")
+		}
+		dir := t.TempDir()
+		fixedPath := filepath.Join(dir, CommandSegmentName(0, 1))
+		fw, err := NewFixedWriterWithCapacity(fixedPath, fixedWALDefaultCapacity)
+		if err != nil {
+			t.Fatalf("NewFixedWriterWithCapacity: %v", err)
+		}
+		if err := fw.Close(); err != nil {
+			t.Fatalf("close initial fixed writer: %v", err)
+		}
+		j, err := OpenCommandJournal(dir, CommandJournalOptions{})
+		if err != nil {
+			t.Fatalf("OpenCommandJournal: %v", err)
+		}
+		defer func() {
+			j.mu.Lock()
+			if j.fixedAhead != nil {
+				j.cancelFixedWALAheadLocked()
+				done := j.fixedAhead.initDone
+				j.mu.Unlock()
+				if done != nil {
+					<-done
+				}
+			} else {
+				j.mu.Unlock()
+			}
+			_ = j.Close()
+		}()
+		if j.writer.fixed == nil {
+			t.Fatalf("expected fixed writer")
+		}
+		large := makeWaveTestItems(t, 1, 1280<<10, CommandDurabilityDurable)[0]
+		small := makeWaveTestItems(t, 1, 64, CommandDurabilityDurable)[0]
+		res, err := j.AppendCommandWaveV2([]CommandWaveItem{large, small}, false, nil)
+		if err != nil || res.AssignedCount != 2 {
+			t.Fatalf("AppendCommandWaveV2(large+small): res=%+v err=%v", res, err)
+		}
+		j.mu.Lock()
+		ahead := j.fixedAhead
+		occ := j.writer.fixed.physical - fixedWALHeaderSize
+		thresh := fixedWALAheadOccupancyThreshold(j.writer.fixed.capacity)
+		j.mu.Unlock()
+		if occ >= thresh {
+			t.Fatalf("test setup expected occupancy %d < durable threshold %d", occ, thresh)
+		}
+		if ahead == nil {
+			t.Fatalf("expected large-then-small wave below occupancy threshold to trigger fixed-WAL lookahead")
+		}
+	})
+
+	t.Run("stream_wave_scratch_zero_allocs_and_cleared", func(t *testing.T) {
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{})
+		defer func() { _ = j.Close() }()
+
+		const m = 8
+		items := makeWaveTestItems(t, m, 256, CommandDurabilityRelaxed)
+		plans := make([]commandFrameV2Encoding, m)
+		for i := range items {
+			env := items[i].Env
+			env.LSN = uint64(i + 1)
+			p, err := prepareCommandFrameV2EncodingWithTrustOptions(env, items[i].TrustedPayload, items[i].TrustedNoExternalRIDs)
+			if err != nil {
+				t.Fatalf("prepare[%d]: %v", i, err)
+			}
+			plans[i] = p
+		}
+		var sawPartsLen int
+		j.writer.writevFn = func(_ *os.File, parts [][]byte) (writevStats, error) {
+			sawPartsLen = len(parts)
+			var total uint64
+			for _, p := range parts {
+				total += uint64(len(p))
+			}
+			return writevStats{syscalls: 1, bytes: total}, nil
+		}
+		// Warm writer-owned scratch once.
+		if err := j.writer.appendStreamCommandV2Wave(plans); err != nil {
+			t.Fatalf("warmup appendStreamCommandV2Wave: %v", err)
+		}
+		if sawPartsLen != 2*m {
+			t.Fatalf("writev parts len = %d, want %d", sawPartsLen, 2*m)
+		}
+		for i, p := range j.writer.wavePartsScratch[:2*m] {
+			if p != nil {
+				t.Fatalf("wavePartsScratch[%d] not cleared after writev", i)
+			}
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			if err := j.writer.appendStreamCommandV2Wave(plans); err != nil {
+				t.Fatalf("appendStreamCommandV2Wave: %v", err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("appendStreamCommandV2Wave allocs/op = %v, want 0", allocs)
+		}
+	})
 }

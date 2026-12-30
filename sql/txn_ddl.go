@@ -1041,17 +1041,19 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			}
 			existingDeclared := documentDeclaredAndConstrainedColumns(meta)
 			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
-			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, colDef, mc, hasDomainDefaultExpr)
-			if dcErr != nil {
-				return nil, dcErr
-			}
 			var existingBindings map[string]string
-			if isUserType && (c.txTypeBindings == nil || c.txTypeBindings[stmt.Table] == nil) {
+			if c.txTypeBindings != nil && c.txTypeBindings[stmt.Table] != nil {
+				existingBindings = c.txTypeBindings[stmt.Table]
+			} else if isUserType || (meta.Options.DocumentConstraints == nil && (!colDef.Nullable || colDef.AutoIncrement) && len(existingDeclared) > 0) {
 				var bErr error
 				existingBindings, bErr = loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
 				if bErr != nil {
 					return nil, bErr
 				}
+			}
+			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, existingBindings, colDef, mc, hasDomainDefaultExpr)
+			if dcErr != nil {
+				return nil, dcErr
 			}
 			docNonEmptyChecked := false
 			docNonEmpty := false
@@ -1101,6 +1103,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			extended[len(existingDeclared)] = colDef.Name
 			newMeta := meta
 			newMeta.Options.DeclaredColumns = &extended
+			if colDef.TypeName != "" || mc.rowType != "" {
+				newMeta.Options.DeclaredColumnTypes = cloneAndSetDeclaredColumnType(meta.Options.DeclaredColumnTypes, colDef.Name, canonicalDeclaredDocumentColumnSQLType(colDef, mc))
+			}
 			newMeta.Options.DocumentConstraints = nextDC
 			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 				return nil, err

@@ -4617,18 +4617,18 @@ func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndSho
 	if !strings.Contains(unionDDL, "ar65647_union_dom") || !strings.Contains(unionDDL, "ar65647_nn_def") || !strings.Contains(unionDDL, "NOT NULL") {
 		t.Fatalf("SHOW CREATE TABLE ar65647_union_ok = %q, want both domain d and req ar65647_nn_def NOT NULL", unionDDL)
 	}
-	// Declared-only unconstrained document table preserves declared column names &
-	// order on SHOW CREATE replay without inventing DocumentConstraints, so
-	// positional INSERT keeps working identically.
-	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_decl_only (a INT, b TEXT) ENGINE = document`); err != nil {
+	// Declared-only unconstrained document table preserves declared column names,
+	// types, and order on SHOW CREATE replay without inventing DocumentConstraints,
+	// so positional INSERT keeps working identically.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_decl_only (a BIGINT, b TEXT) ENGINE = document`); err != nil {
 		t.Fatalf("CREATE ar65647_decl_only: %v", err)
 	}
 	var declOnlyDDL string
 	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_decl_only`).Scan(&showTbl, &declOnlyDDL); err != nil {
 		t.Fatalf("SHOW CREATE TABLE ar65647_decl_only: %v", err)
 	}
-	if !strings.Contains(declOnlyDDL, "a TEXT") || !strings.Contains(declOnlyDDL, "b TEXT") {
-		t.Fatalf("SHOW CREATE TABLE ar65647_decl_only = %q, want declared columns a and b", declOnlyDDL)
+	if !strings.Contains(declOnlyDDL, "a BIGINT") || !strings.Contains(declOnlyDDL, "b TEXT") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_decl_only = %q, want declared columns a BIGINT and b TEXT", declOnlyDDL)
 	}
 	replayDeclOnly := strings.Replace(declOnlyDDL, "ar65647_decl_only", "ar65647_decl_only_rt", 1)
 	if _, err := db.ExecContext(ctx, replayDeclOnly); err != nil {
@@ -4650,22 +4650,76 @@ func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndSho
 		t.Fatalf("SELECT replayed declared-only doc table = (%d, %q, %v), want (123, 'ok', nil)", gotA, gotB, err)
 	}
 
-	// Table mixing an unrecoverable plain nullable column with DocumentConstraints
-	// returns explicit 0A000 instead of silently inventing a constraint type for plain.
-	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_unrec (plain INT) ENGINE = document`); err != nil {
-		t.Fatalf("CREATE ar65647_unrec: %v", err)
+	// SQL-created declared-only table promoted by adding a NOT NULL domain column
+	// with a default preserves original column types in SHOW CREATE and replays cleanly.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_promoted (plain INT) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_promoted: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_unrec ADD COLUMN req ar65647_nn_def NOT NULL`); err != nil {
-		t.Fatalf("ALTER ar65647_unrec ADD COLUMN req: %v", err)
+	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_promoted ADD COLUMN req ar65647_nn_def NOT NULL`); err != nil {
+		t.Fatalf("ALTER ar65647_promoted ADD COLUMN req: %v", err)
+	}
+	var promotedDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_promoted`).Scan(&showTbl, &promotedDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_promoted: %v", err)
+	}
+	if !strings.Contains(promotedDDL, "plain INTEGER") || !strings.Contains(promotedDDL, "ar65647_nn_def") || !strings.Contains(promotedDDL, "NOT NULL") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_promoted = %q, want plain INTEGER and req ar65647_nn_def NOT NULL", promotedDDL)
+	}
+	replayPromoted := strings.Replace(promotedDDL, "ar65647_promoted", "ar65647_promoted_rt", 1)
+	if _, err := db.ExecContext(ctx, replayPromoted); err != nil {
+		t.Fatalf("replay ar65647_promoted (%s): %v", replayPromoted, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_promoted_rt (plain, req) VALUES (7, NULL)`); err == nil {
+		t.Fatalf("replayed promoted doc table accepted NULL for NOT NULL column req")
+	}
+
+	// Older legacy catalog with DeclaredColumns but NO DeclaredColumnTypes fails
+	// closed with SQLSTATE 0A000 on both SHOW CREATE TABLE and promoting ALTER.
+	legacyUntypedCols := []string{"plain"}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "ar65647_legacy_untyped",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DocumentFormat:  collections.DocumentFormatJSON,
+			DeclaredColumns: &legacyUntypedCols,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection ar65647_legacy_untyped: %v", err)
 	}
 	var tmpDDL string
-	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_unrec`).Scan(&showTbl, &tmpDDL); err == nil {
-		t.Fatalf("SHOW CREATE TABLE ar65647_unrec unexpectedly succeeded with %q, want SQLSTATE 0A000", tmpDDL)
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_legacy_untyped`).Scan(&showTbl, &tmpDDL); err == nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_legacy_untyped unexpectedly succeeded with %q, want SQLSTATE 0A000", tmpDDL)
 	} else {
 		var se *tdbsql.SQLStateError
 		if !errors.As(err, &se) || se.Code != "0A000" {
-			t.Fatalf("SHOW CREATE TABLE ar65647_unrec err = %v, want SQLSTATE 0A000", err)
+			t.Fatalf("SHOW CREATE TABLE ar65647_legacy_untyped err = %v, want SQLSTATE 0A000", err)
 		}
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_legacy_untyped ADD COLUMN req ar65647_nn_def NOT NULL`); err == nil {
+		t.Fatalf("autocommit ALTER promoting legacy untyped catalog unexpectedly succeeded")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "0A000" {
+			t.Fatalf("autocommit ALTER legacy untyped err = %v, want SQLSTATE 0A000", err)
+		}
+	}
+	txLegacy, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx legacy untyped: %v", err)
+	}
+	if _, err := txLegacy.ExecContext(ctx, `ALTER TABLE ar65647_legacy_untyped ADD COLUMN req ar65647_nn_def NOT NULL`); err == nil {
+		_ = txLegacy.Rollback()
+		t.Fatalf("tx ALTER promoting legacy untyped catalog unexpectedly succeeded")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "0A000" {
+			_ = txLegacy.Rollback()
+			t.Fatalf("tx ALTER legacy untyped err = %v, want SQLSTATE 0A000", err)
+		}
+	}
+	_ = txLegacy.Rollback()
+	if colLegacy, err := mgr.OpenCollection("ar65647_legacy_untyped"); err != nil || colLegacy.Meta().Options.DocumentConstraints != nil {
+		t.Fatalf("legacy untyped catalog mutated after rejected ALTER: err=%v dc=%+v", err, colLegacy.Meta().Options.DocumentConstraints)
 	}
 
 	// 5. PRRT_kwDOWSOVKs7Kla4s: nullable domain column with UNIQUE constraint

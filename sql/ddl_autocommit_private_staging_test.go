@@ -1,13 +1,17 @@
 package sql
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openPersistentNativeSQLTestManager(t *testing.T, dir string) (*collections.CollectionManager, func()) {
@@ -245,4 +249,223 @@ func TestAutocommitAlterAddColumn_PrivateStagingInvisibilityAndCrashReclaim(t *t
 			}
 		})
 	}
+}
+
+func TestAutoreview6565257278_RLSReservedNamespaceOIDBitVarbitAndAtomicRowAlterBindings(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. PRRT_kwDOWSOVKs7Kl1Lz: An existing RequiresRLS table whose RLS policy is
+	//    unavailable fails closed on OpenCollection, yet stays reserved in the SQL
+	//    namespace for both autocommit and transactional CREATE VIEW.
+	t.Run("rls_unavailable_table_reserved_in_sql_namespace", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:        "rls_hidden_tbl",
+			RequiresRLS: true,
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection rls_hidden_tbl: %v", err)
+		}
+		// OpenCollection still fails closed when required RLS policy is unavailable.
+		if _, err := mgr.OpenCollection("rls_hidden_tbl"); !errors.Is(err, collections.ErrCollectionNotFound) {
+			t.Fatalf("OpenCollection on RLS-unavailable table = %v, want ErrCollectionNotFound", err)
+		}
+		// Autocommit CREATE VIEW with the same name must reject as already existing.
+		if _, err := db.ExecContext(ctx, `CREATE VIEW rls_hidden_tbl AS SELECT 1 AS x`); err == nil {
+			t.Fatalf("autocommit CREATE VIEW collided with RLS-unavailable table")
+		} else if !strings.Contains(err.Error(), "already exists") {
+			t.Fatalf("autocommit CREATE VIEW err = %v, want already exists error", err)
+		}
+		// Transactional CREATE VIEW must also reject with 42P07 (either on DDL or commit).
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		_, execErr := tx.ExecContext(ctx, `CREATE VIEW rls_hidden_tbl AS SELECT 1 AS x`)
+		var commitErr error
+		if execErr == nil {
+			commitErr = tx.Commit()
+		} else {
+			_ = tx.Rollback()
+		}
+		finalErr := execErr
+		if finalErr == nil {
+			finalErr = commitErr
+		}
+		if finalErr == nil {
+			t.Fatalf("transactional CREATE VIEW collided with RLS-unavailable table")
+		}
+		var se *SQLStateError
+		if !errors.As(finalErr, &se) || se.Code != "42P07" {
+			t.Fatalf("transactional CREATE VIEW err = %v, want SQLSTATE 42P07", finalErr)
+		}
+	})
+
+	// 2. Cross-file 2 & 3: OID preserves PostgreSQL catalog type OID 26 and
+	//    SHOW CREATE replay; BIT / BIT(n) / VARBIT / VARBIT(n) preserve exact
+	//    type & length modifiers in SHOW CREATE and replay on BOTH ENGINE = row
+	//    and ENGINE = column.
+	t.Run("oid_catalog_and_bit_varbit_show_create_row_and_column", func(t *testing.T) {
+		opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+		opts.DisableBackgroundPrune = true
+		opts.IndexOuterLeavesInValueLog = true
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		defer func() { _ = cleanup() }()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		for _, eng := range []string{"row", "column"} {
+			tbl := "ar656525_types_" + eng
+			pkSuffix := ""
+			if eng == "row" {
+				pkSuffix = " PRIMARY KEY"
+			}
+			createSQL := fmt.Sprintf(`CREATE TABLE %s (
+				id INT%s,
+				rel OID,
+				b1 BIT,
+				b4 BIT(4),
+				vb VARBIT,
+				vb8 VARBIT(8)
+			) ENGINE = %s`, tbl, pkSuffix, eng)
+			if _, err := db.ExecContext(ctx, createSQL); err != nil {
+				t.Fatalf("CREATE %s: %v", tbl, err)
+			}
+			if eng == "row" {
+				col, err := mgr.OpenCollection(tbl)
+				if err != nil {
+					t.Fatalf("OpenCollection %s: %v", tbl, err)
+				}
+				var oidCol collections.RowColumnDef
+				for _, c := range col.Meta().Options.RowSchema.Columns {
+					if c.Name == "rel" {
+						oidCol = c
+					}
+				}
+				pgOID, _, _, _ := TypeFromRowColumn(oidCol).ToCatalogMeta()
+				if pgOID != 26 {
+					t.Fatalf("ENGINE = row OID column TypeFromRowColumn catalog OID = %d, want 26 (declared=%q)", pgOID, oidCol.DeclaredType)
+				}
+				var catalogOID int
+				if err := db.QueryRowContext(ctx, `SELECT a.atttypid FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = '`+tbl+`' AND a.attname = 'rel'`).Scan(&catalogOID); err != nil {
+					t.Fatalf("pg_attribute lookup for %s.rel: %v", tbl, err)
+				}
+				if catalogOID != 26 {
+					t.Fatalf("pg_attribute.atttypid for %s.rel = %d, want 26", tbl, catalogOID)
+				}
+			}
+
+			var showTbl, showDDL string
+			if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE `+tbl).Scan(&showTbl, &showDDL); err != nil {
+				t.Fatalf("SHOW CREATE TABLE %s: %v", tbl, err)
+			}
+			for _, want := range []string{"rel OID", "b1 BIT", "b4 BIT(4)", "vb VARBIT", "vb8 VARBIT(8)"} {
+				if !strings.Contains(showDDL, want) {
+					t.Fatalf("SHOW CREATE TABLE %s = %q, missing %q", tbl, showDDL, want)
+				}
+			}
+			replayTbl := tbl + "_rt"
+			replayDDL := strings.Replace(showDDL, tbl, replayTbl, 1)
+			if _, err := db.ExecContext(ctx, replayDDL); err != nil {
+				t.Fatalf("replay %s (%s): %v", replayTbl, replayDDL, err)
+			}
+			var rtDDL string
+			if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE `+replayTbl).Scan(&showTbl, &rtDDL); err != nil {
+				t.Fatalf("SHOW CREATE TABLE %s: %v", replayTbl, err)
+			}
+			for _, want := range []string{"rel OID", "b1 BIT", "b4 BIT(4)", "vb VARBIT", "vb8 VARBIT(8)"} {
+				if !strings.Contains(rtDDL, want) {
+					t.Fatalf("replayed SHOW CREATE TABLE %s = %q, missing %q", replayTbl, rtDDL, want)
+				}
+			}
+		}
+	})
+
+	// 3. Cross-file 4: Autocommit ALTER TABLE stages domain binding updates in
+	//    the exact same commit as the collection swap; injecting a failure right
+	//    before commit leaves BOTH original schema AND original bindings intact,
+	//    and a subsequent clean ALTER retypes cleanly with updated SHOW CREATE.
+	t.Run("autocommit_row_alter_atomic_domain_bindings_failure_injection", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar656525_dom AS INT CHECK (VALUE > 0)`); err != nil {
+			t.Fatalf("CREATE DOMAIN: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE ar656525_atomic_row (id INT PRIMARY KEY, v ar656525_dom) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO ar656525_atomic_row (id, v) VALUES (1, 10)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		injectedErr := errors.New("injected catalog write failure before atomic row alter commit")
+		failHook := func(table string) error {
+			if table == "ar656525_atomic_row" {
+				return injectedErr
+			}
+			return nil
+		}
+		testBeforeAutocommitRowAlterCommitHook.Store(&failHook)
+		_, alterErr := db.ExecContext(ctx, `ALTER TABLE ar656525_atomic_row ALTER COLUMN v TYPE TEXT`)
+		testBeforeAutocommitRowAlterCommitHook.Store(nil)
+		if !errors.Is(alterErr, injectedErr) {
+			t.Fatalf("ALTER with injected failure = %v, want %v", alterErr, injectedErr)
+		}
+		// Original row schema AND original domain binding must BOTH survive intact.
+		colAfterFail, err := mgr.OpenCollection("ar656525_atomic_row")
+		if err != nil {
+			t.Fatalf("OpenCollection after failed alter: %v", err)
+		}
+		if gotType := colAfterFail.Meta().Options.RowSchema.Columns[1].Type; gotType != collections.RowColInt64 {
+			t.Fatalf("failed alter leaked schema change: col v type = %v, want RowColInt64", gotType)
+		}
+		var showTbl, showBefore string
+		if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar656525_atomic_row`).Scan(&showTbl, &showBefore); err != nil {
+			t.Fatalf("SHOW CREATE after failed alter: %v", err)
+		}
+		if !strings.Contains(showBefore, "ar656525_dom") {
+			t.Fatalf("failed alter lost domain binding in SHOW CREATE: %q", showBefore)
+		}
+		// Clean retry succeeds atomically: schema is TEXT and stale domain binding is cleared.
+		if _, err := db.ExecContext(ctx, `ALTER TABLE ar656525_atomic_row ALTER COLUMN v TYPE TEXT`); err != nil {
+			t.Fatalf("clean ALTER COLUMN v TYPE TEXT: %v", err)
+		}
+		var showAfter string
+		if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar656525_atomic_row`).Scan(&showTbl, &showAfter); err != nil {
+			t.Fatalf("SHOW CREATE after clean alter: %v", err)
+		}
+		if strings.Contains(showAfter, "ar656525_dom") || !strings.Contains(showAfter, "v TEXT") {
+			t.Fatalf("SHOW CREATE after clean alter = %q, want v TEXT without stale domain", showAfter)
+		}
+		if _, err := db.ExecContext(ctx, `DROP DOMAIN ar656525_dom`); err != nil {
+			t.Fatalf("DROP DOMAIN after retype failed (stale binding?): %v", err)
+		}
+	})
 }

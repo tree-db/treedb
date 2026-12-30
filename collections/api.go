@@ -2571,6 +2571,13 @@ type IndexComponent struct {
 	Direction IndexDirection `json:"direction"`
 }
 
+// DeclaredColumnType persists a column's canonical SQL type spelling on
+// EngineDocument collections independently of DocumentConstraints.
+type DeclaredColumnType struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
 type CollectionOptions struct {
 	AllowArrayValuesInIndex bool `json:"allow_array_values_in_index,omitempty"`
 	// Engine declares the first-class storage and query engine preset for this
@@ -2591,6 +2598,11 @@ type CollectionOptions struct {
 	// order independently of physical storage projection order (e.g. when
 	// WITH (columns = ...) reorders or projects columns).
 	DeclaredColumns *[]string `json:"declared_columns,omitempty"`
+	// DeclaredColumnTypes optionally persists canonical SQL type declarations
+	// for EngineDocument columns independently of DocumentConstraints so
+	// SHOW CREATE TABLE and ALTER TABLE can preserve and replay declared types
+	// without inventing constraints.
+	DeclaredColumnTypes *[]DeclaredColumnType `json:"declared_column_types,omitempty"`
 	// TypedColumnOrderBy persists the declared SQL ORDER BY (col1, col2, ...)
 	// clustering order for typed-column and hybrid tables across reopen.
 	TypedColumnOrderBy *[]string `json:"typed_column_order_by,omitempty"`
@@ -6418,6 +6430,60 @@ func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {
 	}
 	collection.ensureAutoCompactionStartedAndTrigger()
 	return collection, nil
+}
+
+// CollectionNameReserved reports whether a non-staging collection with name
+// exists in the catalog, including collections whose required RLS policy is
+// currently unavailable and therefore fail closed on OpenCollection.
+func (m *CollectionManager) CollectionNameReserved(name string) (bool, error) {
+	if m != nil && m.initializationError != nil {
+		return false, m.initializationError
+	}
+	if m == nil {
+		return false, errCollectionManagerNil
+	}
+	if m.isClosing() {
+		return false, backenddb.ErrClosed
+	}
+	if err := ValidateCollectionName(name); err != nil {
+		return false, err
+	}
+	if m.isPrivateStagingCollection(name) {
+		return false, nil
+	}
+	if m.nativeJSON != nil {
+		col, err := m.openNativeCollection(name)
+		if err != nil {
+			if errors.Is(err, ErrCollectionNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		return !col.currentMeta().PrivateStaging, nil
+	}
+	if m.db == nil {
+		return false, errCollectionDBNil
+	}
+	if col, ok := m.openCollectionFromWriteDomainCache(name); ok {
+		if m.db.IsClosing() {
+			return false, backenddb.ErrClosed
+		}
+		return !col.currentMeta().PrivateStaging, nil
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return false, backenddb.ErrClosed
+	}
+	snap.MarkForegroundRead()
+	defer func() { _ = snap.Close() }()
+	catalog, err := loadCollectionCatalog(snap, name)
+	if err != nil {
+		return false, err
+	}
+	if catalog == nil {
+		return false, nil
+	}
+	return !catalog.meta.PrivateStaging, nil
 }
 
 func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, commandWALIntent *backenddb.CommandWALIntent) (*Collection, error) {

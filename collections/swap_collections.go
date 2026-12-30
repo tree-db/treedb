@@ -855,6 +855,7 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 				skipLegacyDomainCheck:  true,
 				legacyIncarnation:      st.legacyIncarnation,
 				legacyPrimaryRoot:      st.legacyPrimaryRoot,
+				legacyCatalogBaseline:  st.legacyCatalogHashValid,
 				legacyCatalogHash:      st.legacyCatalogHash,
 				legacyCatalogHashValid: st.legacyCatalogHashValid,
 			}
@@ -864,6 +865,7 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 				skipLegacyDomainCheck:  true,
 				legacyIncarnation:      st.legacyBackupIncarnation,
 				legacyPrimaryRoot:      st.legacyBackupPrimaryRoot,
+				legacyCatalogBaseline:  st.legacyBackupCatalogHashValid,
 				legacyCatalogHash:      st.legacyBackupCatalogHash,
 				legacyCatalogHashValid: st.legacyBackupCatalogHashValid,
 			}

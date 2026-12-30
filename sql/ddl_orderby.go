@@ -315,7 +315,7 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 		return "SMALLINT", true
 	case "INT4":
 		return "INTEGER", true
-	case "INTEGER", "INT", "SMALLINT", "BIGINT",
+	case "INTEGER", "INT", "SMALLINT", "BIGINT", "OID",
 		"REAL", "FLOAT4", "DOUBLE PRECISION",
 		"NUMERIC", "DECIMAL",
 		"BOOLEAN", "TEXT", "VARCHAR", "CHAR", "BIT", "VARBIT",
@@ -412,11 +412,14 @@ func formatShowCreateUserTypeName(raw string) string {
 	return quoteShowCreateIdent(schema) + "." + quoteShowCreateIdent(name)
 }
 
-func formatShowCreateRowColumnDefWithOptionsAndUserType(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool, userTypeName string) string {
+func isPreservedBitOrVarbitDeclaredType(preserved string) bool {
+	return preserved == "BIT" || preserved == "VARBIT" ||
+		strings.HasPrefix(preserved, "BIT(") || strings.HasPrefix(preserved, "VARBIT(")
+}
+
+func formatShowCreateRowColumnType(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool) string {
 	typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
-	if userTypeName != "" {
-		typeStr = formatShowCreateUserTypeName(userTypeName)
-	} else if col.AutoIncrement && col.Type == collections.RowColInt64 {
+	if col.AutoIncrement && col.Type == collections.RowColInt64 {
 		typeStr = "BIGSERIAL"
 		if preserveDeclaredType && col.ArrayElementType == "" && col.DeclaredType != "" {
 			switch strings.ToUpper(strings.TrimSpace(col.DeclaredType)) {
@@ -434,7 +437,10 @@ func formatShowCreateRowColumnDefWithOptionsAndUserType(col collections.RowColum
 		if preserved, ok := formatPreservedShowCreateDeclaredType(col.DeclaredType); ok {
 			if preserveDeclaredType {
 				typeStr = preserved
+			} else if col.Type == collections.RowColInt64 && preserved == "OID" {
+				typeStr = preserved
 			} else if col.Type == collections.RowColString && (preserved == "DATE" || preserved == "UUID" ||
+				isPreservedBitOrVarbitDeclaredType(preserved) ||
 				preserved == "TIMESTAMP" || strings.HasPrefix(preserved, "TIMESTAMP(") ||
 				preserved == "TIMESTAMPTZ" || strings.HasPrefix(preserved, "TIMESTAMPTZ(")) {
 				typeStr = preserved
@@ -443,6 +449,14 @@ func formatShowCreateRowColumnDefWithOptionsAndUserType(col collections.RowColum
 				typeStr = preserved
 			}
 		}
+	}
+	return typeStr
+}
+
+func formatShowCreateRowColumnDefWithOptionsAndUserType(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool, userTypeName string) string {
+	typeStr := formatShowCreateRowColumnType(col, vectorDimsByCol, preserveDeclaredType)
+	if userTypeName != "" {
+		typeStr = formatShowCreateUserTypeName(userTypeName)
 	}
 	def := quoteShowCreateIdent(col.Name) + " " + typeStr
 	if !col.Nullable && !col.AutoIncrement {
@@ -579,11 +593,8 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 				colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptionsAndUserType(cc.ToRowColumnDef(), vectorDimsByCol, true, colUserTypes[colName]))
 			} else if ut := colUserTypes[colName]; ut != "" {
 				colDefs = append(colDefs, quoteShowCreateIdent(colName)+" "+formatShowCreateUserTypeName(ut))
-			} else {
-				// Declared-only unconstrained document column (DocumentConstraints == nil):
-				// emit nullable TEXT so replay preserves DeclaredColumns order and
-				// positional INSERT without inventing DocumentConstraints.
-				colDefs = append(colDefs, quoteShowCreateIdent(colName)+" TEXT")
+			} else if declType := lookupDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName); declType != "" {
+				colDefs = append(colDefs, quoteShowCreateIdent(colName)+" "+declType)
 			}
 		}
 		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
@@ -599,7 +610,8 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 				typeStr = formatShowCreateUserTypeName(ut)
 			} else if rawDecl := declaredByCol[field.Name]; rawDecl != "" {
 				if preserved, ok := formatPreservedShowCreateDeclaredType(rawDecl); ok {
-					if preserved == "DATE" || preserved == "UUID" ||
+					if preserved == "OID" || preserved == "DATE" || preserved == "UUID" ||
+						isPreservedBitOrVarbitDeclaredType(preserved) ||
 						preserved == "TIMESTAMP" || strings.HasPrefix(preserved, "TIMESTAMP(") ||
 						preserved == "TIMESTAMPTZ" || strings.HasPrefix(preserved, "TIMESTAMPTZ(") ||
 						preserved == "NUMERIC" || preserved == "DECIMAL" ||
@@ -713,23 +725,28 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 			if _, ok := dcByName[colName]; ok {
 				return true
 			}
+			if lookupDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName) != "" {
+				return true
+			}
 			return colUserTypes != nil && colUserTypes[colName] != ""
 		}
-		// When DocumentConstraints is active, replaying an untyped declared
-		// column alongside constrained columns would invent a wrong constraint
-		// type; reject explicitly with SQLSTATE 0A000. When DocumentConstraints
-		// is nil, declared-only columns emit nullable TEXT so replay preserves
-		// DeclaredColumns order without inventing DocumentConstraints.
-		if len(dcByName) > 0 {
-			for _, colName := range orderedCols {
-				if hasColumnType(colName) {
-					continue
-				}
-				return &SQLStateError{
-					Code:    "0A000",
-					Message: fmt.Sprintf("SHOW CREATE TABLE does not support ENGINE = document table %q: column %q has no persisted SQL type metadata", meta.Name, colName),
-				}
+		// Reject older ENGINE = document catalogs whose declared column types
+		// were not persisted rather than emitting DDL that drops or rewrites
+		// the declared column list.
+		for _, colName := range orderedCols {
+			if hasColumnType(colName) {
+				continue
 			}
+			return &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("SHOW CREATE TABLE does not support ENGINE = document table %q: column %q has no persisted SQL type metadata", meta.Name, colName),
+			}
+		}
+		hasUniqueKeyType := func(colName string) bool {
+			if _, ok := dcByName[colName]; ok {
+				return true
+			}
+			return colUserTypes != nil && colUserTypes[colName] != ""
 		}
 		for _, idx := range meta.Indexes {
 			if !idx.Constraint || !idx.Unique {
@@ -745,7 +762,7 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 				keyCols = []string{idx.Field}
 			}
 			for _, kc := range keyCols {
-				if !hasColumnType(kc) {
+				if !hasUniqueKeyType(kc) {
 					return &SQLStateError{
 						Code:    "0A000",
 						Message: fmt.Sprintf("SHOW CREATE TABLE does not yet support ENGINE = document table %q with UNIQUE constraints (column SQL types are not persisted)", meta.Name),

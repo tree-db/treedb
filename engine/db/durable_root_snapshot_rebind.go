@@ -613,12 +613,26 @@ func (b *snapshotRollbackBackup) discard() error {
 	return b.rebindDir.remove(n)
 }
 
-func copySnapshotRollbackFile(rebindDir snapshotRebindDir, srcName, dstName string, charge func(int64) error) error {
+func copySnapshotRollbackFile(rebindDir snapshotRebindDir, srcName, dstName string, charge func(int64) error) (retErr error) {
 	in, err := rebindDir.open(srcName)
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	var out *os.File
+	created := false
+	defer func() {
+		if in != nil {
+			retErr = errors.Join(retErr, in.Close())
+			in = nil
+		}
+		if out != nil {
+			retErr = errors.Join(retErr, out.Close())
+			out = nil
+		}
+		if retErr != nil && created {
+			_ = rebindDir.remove(dstName)
+		}
+	}()
 	info, err := in.Stat()
 	if err != nil {
 		return err
@@ -628,7 +642,6 @@ func copySnapshotRollbackFile(rebindDir snapshotRebindDir, srcName, dstName stri
 			return err
 		}
 	}
-	var out *os.File
 	if rebindDir.root != nil {
 		out, err = rebindDir.root.OpenFile(dstName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
 	} else {
@@ -637,13 +650,13 @@ func copySnapshotRollbackFile(rebindDir snapshotRebindDir, srcName, dstName stri
 	if err != nil {
 		return err
 	}
+	created = true
 	_, copyErr := io.Copy(out, in)
-	closeErr := out.Close()
-	if err := errors.Join(copyErr, closeErr); err != nil {
-		_ = rebindDir.remove(dstName)
-		return err
-	}
-	return nil
+	outCloseErr := out.Close()
+	out = nil
+	inCloseErr := in.Close()
+	in = nil
+	return errors.Join(copyErr, outCloseErr, inCloseErr)
 }
 
 func createSnapshotRollbackBackup(rebindDir snapshotRebindDir, pattern, targetName string, privateStage, allowCopyFallback bool, charge func(int64) error) (*snapshotRollbackBackup, error) {
@@ -767,8 +780,11 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, rebindDir s
 	if err != nil {
 		return 0, 0, fmt.Errorf("treedb: open snapshot index pager for durable-root rebind: %w", err)
 	}
-	indexPager, err := pager.OpenOwnedFileWithOptions(pagerFile, indexPath, 64<<20, pager.OpenOptions{})
+	indexPager, err := openOwnedSnapshotRebindPagerFn(pagerFile, indexPath, 64<<20, pager.OpenOptions{})
 	if err != nil {
+		if indexPager != nil {
+			return 0, 0, errors.Join(err, indexPager.Close())
+		}
 		return 0, 0, err
 	}
 	closeWith := func(operationErr error) (uint64, uint64, error) {

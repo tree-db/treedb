@@ -208,12 +208,33 @@ func syncPrimarySnapshotNamespaceV5(dir string) error {
 	return errors.Join(snapshotRebindSyncNamespaceFn(parent), parent.Close())
 }
 
+var (
+	copyPrimarySnapshotIndexV5CloseSourceFn = func(f *os.File) error { return f.Close() }
+	openOwnedSnapshotRebindPagerFn          = pager.OpenOwnedFileWithOptions
+)
+
 func copyPrimarySnapshotIndexV5(ctx context.Context, rebindDir snapshotRebindDir, srcName string, charge func(int64) error) (name string, target *os.File, size int64, result error) {
 	source, err := rebindDir.open(srcName)
 	if err != nil {
 		return "", nil, 0, err
 	}
-	defer func() { result = errors.Join(result, source.Close()) }()
+	defer func() {
+		if source != nil {
+			result = errors.Join(result, copyPrimarySnapshotIndexV5CloseSourceFn(source))
+			source = nil
+		}
+		if result != nil {
+			if target != nil {
+				result = errors.Join(result, target.Close())
+				target = nil
+			}
+			if name != "" {
+				_ = rebindDir.remove(name)
+				name = ""
+			}
+			size = 0
+		}
+	}()
 	stat, err := source.Stat()
 	if err != nil {
 		return "", nil, 0, err
@@ -234,18 +255,6 @@ func copyPrimarySnapshotIndexV5(ctx context.Context, rebindDir snapshotRebindDir
 		return "", nil, 0, err
 	}
 	name, target, size = copyName, copyFile, stat.Size()
-	defer func() {
-		if result != nil {
-			if target != nil {
-				result = errors.Join(result, target.Close())
-				target = nil
-			}
-			if name != "" {
-				_ = rebindDir.remove(name)
-				name = ""
-			}
-		}
-	}()
 	var buffer [64 * 1024]byte
 	lr := io.LimitReader(source, size)
 	var copied int64
@@ -361,8 +370,11 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, rebindDir snapshot
 	if err != nil {
 		return 0, 0, err
 	}
-	dataPager, err := pager.OpenOwnedFileWithOptions(dataPagerFile, dataPath, 64<<20, pager.OpenOptions{})
+	dataPager, err := openOwnedSnapshotRebindPagerFn(dataPagerFile, dataPath, 64<<20, pager.OpenOptions{})
 	if err != nil {
+		if dataPager != nil {
+			return 0, 0, errors.Join(err, dataPager.Close())
+		}
 		return 0, 0, err
 	}
 	bankArenaFile, err := rebindDir.openRW(bankName)

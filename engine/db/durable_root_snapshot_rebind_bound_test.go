@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -250,5 +251,120 @@ func TestCopyPrimarySnapshotIndexV5ChargesOpenedHandleBeforeWriting(t *testing.T
 	got, err := os.ReadFile(filepath.Join(dir, copyName))
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("copied primary index mismatch: len=%d err=%v", len(got), err)
+	}
+}
+
+func TestCopyPrimarySnapshotIndexV5CleansUpTempCopyOnSourceCloseError(t *testing.T) {
+	dir := t.TempDir()
+	payload := bytes.Repeat([]byte("Q"), 2*page.PageSize)
+	if err := os.WriteFile(filepath.Join(dir, primaryIndexFileName), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebindDir := snapshotRebindDir{dir: dir, root: root, expectedInfo: info}
+
+	closeErr := errors.New("injected source close failure")
+	prevClose := copyPrimarySnapshotIndexV5CloseSourceFn
+	copyPrimarySnapshotIndexV5CloseSourceFn = func(f *os.File) error {
+		_ = f.Close()
+		return closeErr
+	}
+	defer func() { copyPrimarySnapshotIndexV5CloseSourceFn = prevClose }()
+
+	copyName, copyFile, size, err := copyPrimarySnapshotIndexV5(context.Background(), rebindDir, primaryIndexFileName, nil)
+	if !errors.Is(err, closeErr) {
+		t.Fatalf("expected injected closeErr, got %v", err)
+	}
+	if copyName != "" || copyFile != nil || size != 0 {
+		if copyFile != nil {
+			_ = copyFile.Close()
+		}
+		t.Fatalf("expected empty return values after source.Close() failure, got (%q, %v, %d)", copyName, copyFile, size)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".primary-root-rebind-") {
+			t.Fatalf("orphaned temp file %q remained after source.Close() failure", entry.Name())
+		}
+	}
+}
+
+func TestRebindSnapshotClosesNonNilPagerReturnedWithOpenError(t *testing.T) {
+	dir := t.TempDir()
+	payload := bytes.Repeat([]byte("R"), 4*page.PageSize)
+	if err := os.WriteFile(filepath.Join(dir, indexFileName), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, primaryIndexFileName), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebindDir := snapshotRebindDir{dir: dir, root: root, expectedInfo: info}
+
+	injectedOpenErr := errors.New("injected pager open failure with non-nil pager")
+	var openedFiles []*os.File
+	prevOpen := openOwnedSnapshotRebindPagerFn
+	openOwnedSnapshotRebindPagerFn = func(file *os.File, diagnosticPath string, chunkSize int64, opts pager.OpenOptions) (*pager.Pager, error) {
+		p, openErr := pager.OpenOwnedFileWithOptions(file, diagnosticPath, chunkSize, opts)
+		if openErr != nil {
+			return p, openErr
+		}
+		openedFiles = append(openedFiles, file)
+		return p, injectedOpenErr
+	}
+	defer func() { openOwnedSnapshotRebindPagerFn = prevOpen }()
+
+	// 1. Durable-root snapshot rebind closes non-nil pager returned with error.
+	indexFile, err := root.OpenFile(indexFileName, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	if _, _, err := rebindDurableRootSnapshotFileWithContextV1(context.Background(), rebindDir, "", indexFileName, indexFile, nil); !errors.Is(err, injectedOpenErr) {
+		t.Fatalf("rebindDurableRootSnapshotFileWithContextV1: expected injectedOpenErr, got %v", err)
+	}
+
+	// 2. Primary v5 snapshot rebind closes non-nil pager returned with error.
+	dataFile, err := root.OpenFile(indexFileName, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dataFile.Close()
+	bankFile, err := root.OpenFile(primaryIndexFileName, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bankFile.Close()
+	if _, _, err := rebindDurablePrimarySnapshotFilesV5(context.Background(), rebindDir, "", indexFileName, primaryIndexFileName, dataFile, bankFile, nil); !errors.Is(err, injectedOpenErr) {
+		t.Fatalf("rebindDurablePrimarySnapshotFilesV5: expected injectedOpenErr, got %v", err)
+	}
+
+	if len(openedFiles) != 2 {
+		t.Fatalf("expected 2 intercepted pager opens, got %d", len(openedFiles))
+	}
+	for i, f := range openedFiles {
+		if _, statErr := f.Stat(); statErr == nil {
+			_ = f.Close()
+			t.Fatalf("opened pager file %d remained open after non-nil pager error return", i)
+		}
 	}
 }

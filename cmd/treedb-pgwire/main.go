@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -34,6 +38,7 @@ func main() {
 type pgwireCLIOptions struct {
 	network                   string
 	addr                      string
+	pprofAddr                 string
 	storeOpts                 treedb.Options
 	docFormat                 collections.DocumentFormat
 	defaultEngine             string
@@ -88,6 +93,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	dir := fs.String("dir", "./treedb-pgwire-data", "TreeDB data directory")
 	network := fs.String("network", "tcp", "listen network: tcp or unix")
 	addr := fs.String("addr", "127.0.0.1:5432", "listen address (host:port for tcp, socket path for unix)")
+	pprofAddr := fs.String("pprof-addr", "", "optional loopback HTTP address for net/http/pprof diagnostics (e.g. 127.0.0.1:6060); empty disables")
 	durability := fs.String("durability", "durable", "durability profile: durable (command-wal-durable), relaxed (command-wal-relaxed), or fast (no-wal-fast)")
 	format := fs.String("format", "template-v1", "default document format: template-v1, json, or bson")
 	defaultEngine := fs.String("default-engine", "auto", "default CREATE TABLE engine: auto (row for typed tables, document for schemaless tables), document, row, column, hybrid, or vector")
@@ -109,6 +115,9 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		return pgwireCLIOptions{}, err
 	}
 
+	if err := validatePGWirePprofAddr(*pprofAddr); err != nil {
+		return pgwireCLIOptions{}, err
+	}
 	if *maxMemoryBytes < 0 {
 		return pgwireCLIOptions{}, fmt.Errorf("invalid -max-memory-bytes %d: must be >= 0", *maxMemoryBytes)
 	}
@@ -160,6 +169,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	return pgwireCLIOptions{
 		network:                   *network,
 		addr:                      *addr,
+		pprofAddr:                 *pprofAddr,
 		storeOpts:                 opts,
 		docFormat:                 docFormat,
 		defaultEngine:             eng,
@@ -205,12 +215,121 @@ func parseCompressionProfileFlags(profileRaw, goalRaw string) (treedb.Compressio
 	return profile, true, nil
 }
 
+func validatePGWirePprofAddr(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid -pprof-addr %q: %w", addr, err)
+	}
+	if port == "" {
+		return fmt.Errorf("invalid -pprof-addr %q: missing port", addr)
+	}
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("invalid -pprof-addr %q: must be loopback", addr)
+		}
+	}
+	return nil
+}
+
+func newPGWirePprofMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return mux
+}
+
+type pgwirePprofServer struct {
+	ln     net.Listener
+	srv    *http.Server
+	done   chan error
+	closed sync.Once
+	err    error
+}
+
+func startPGWirePprofServer(addr string) (*pgwirePprofServer, error) {
+	if addr == "" {
+		return nil, nil
+	}
+	if err := validatePGWirePprofAddr(addr); err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen pprof %s: %w", addr, err)
+	}
+	srv := &http.Server{
+		Addr:              ln.Addr().String(),
+		Handler:           newPGWirePprofMux(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	done := make(chan error, 1)
+	go func() {
+		err := srv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		done <- err
+	}()
+	return &pgwirePprofServer{
+		ln:   ln,
+		srv:  srv,
+		done: done,
+	}, nil
+}
+
+func (p *pgwirePprofServer) Addr() string {
+	if p == nil || p.ln == nil {
+		return ""
+	}
+	return p.ln.Addr().String()
+}
+
+func (p *pgwirePprofServer) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.closed.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdownErr := p.srv.Shutdown(ctx)
+		if errors.Is(shutdownErr, http.ErrServerClosed) {
+			shutdownErr = nil
+		}
+		if shutdownErr != nil {
+			shutdownErr = errors.Join(shutdownErr, p.srv.Close())
+		}
+		serveErr := <-p.done
+		p.err = errors.Join(shutdownErr, serveErr)
+	})
+	return p.err
+}
+
 func run(args []string) (retErr error) {
 	cfg, err := parsePGWireArgs(args)
 	if err != nil {
 		return err
 	}
 	applyPGWireGoMemLimit(cfg.goMemLimit)
+
+	if cfg.pprofAddr != "" {
+		pprofSrv, err := startPGWirePprofServer(cfg.pprofAddr)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if closeErr := pprofSrv.Close(); closeErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("close pprof server: %w", closeErr))
+			}
+		}()
+		fmt.Fprintf(os.Stderr, "treedb-pgwire: pprof listening on http://%s/debug/pprof/\n", pprofSrv.Addr())
+	}
 
 	mgr, owner, err := openPGWireStoreForMode(cfg.defaultEngine, cfg.storageBackend, cfg.storeOpts)
 	if err != nil {

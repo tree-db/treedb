@@ -9,12 +9,14 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -1696,5 +1698,157 @@ func TestPGWireMaxConcurrentQueriesFlagAndConfig(t *testing.T) {
 	}
 	if got := liveCfg.serverConfig().MaxConcurrentQueries; got != 2 {
 		t.Fatalf("liveCfg.serverConfig().MaxConcurrentQueries = %d, want 2", got)
+	}
+}
+
+func TestPGWirePprofAddrFlag(t *testing.T) {
+	// 1. Default -pprof-addr is empty (disabled).
+	defCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir()})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(default): %v", err)
+	}
+	if defCfg.pprofAddr != "" {
+		t.Fatalf("default pprofAddr = %q, want empty", defCfg.pprofAddr)
+	}
+	pprofSrv, err := startPGWirePprofServer("")
+	if err != nil || pprofSrv != nil {
+		t.Fatalf("startPGWirePprofServer(\"\") = (%v, %v), want (nil, nil)", pprofSrv, err)
+	}
+
+	// 2. Rejects malformed and non-loopback addresses.
+	for _, bad := range []string{
+		"not-a-hostport",
+		"127.0.0.1",
+		"127.0.0.1:",
+		":6060",
+		"   ",
+		"0.0.0.0:6060",
+		"[::]:6060",
+		"192.168.1.5:6060",
+		"example.com:6060",
+		"localhost.example.com:6060",
+	} {
+		t.Run("reject_"+bad, func(t *testing.T) {
+			if _, err := parsePGWireArgs([]string{"-dir", t.TempDir(), "-pprof-addr", bad}); err == nil {
+				t.Fatalf("expected error for invalid -pprof-addr %q, got nil", bad)
+			}
+			if srv, err := startPGWirePprofServer(bad); err == nil {
+				_ = srv.Close()
+				t.Fatalf("expected startPGWirePprofServer(%q) to fail, got nil", bad)
+			}
+		})
+	}
+
+	// Fail closed in run() without touching -dir on disk.
+	nonExistentDir := filepath.Join(t.TempDir(), "must-not-be-created")
+	if err := run([]string{"-dir", nonExistentDir, "-pprof-addr", "0.0.0.0:6060"}); err == nil {
+		t.Fatalf("expected run() error for non-loopback -pprof-addr")
+	}
+	if _, statErr := os.Stat(nonExistentDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected invalid -pprof-addr not to touch disk, statErr=%v", statErr)
+	}
+
+	// 3. Accepts loopback addresses.
+	for _, good := range []string{
+		"127.0.0.1:0",
+		"[::1]:0",
+		"localhost:0",
+		"127.0.0.1:6060",
+	} {
+		t.Run("accept_"+good, func(t *testing.T) {
+			cfg, err := parsePGWireArgs([]string{"-dir", t.TempDir(), "-pprof-addr", good})
+			if err != nil {
+				t.Fatalf("parsePGWireArgs(-pprof-addr %q): %v", good, err)
+			}
+			if cfg.pprofAddr != good {
+				t.Fatalf("pprofAddr = %q, want %q", cfg.pprofAddr, good)
+			}
+		})
+	}
+}
+
+func TestPGWirePprofServerLiveAndShutdown(t *testing.T) {
+	pprofSrv, err := startPGWirePprofServer("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("startPGWirePprofServer: %v", err)
+	}
+	if pprofSrv == nil || pprofSrv.Addr() == "" {
+		t.Fatalf("expected live pprof server with bound address")
+	}
+	t.Cleanup(func() {
+		_ = pprofSrv.Close()
+	})
+
+	addr := pprofSrv.Addr()
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: tr}
+
+	// GET /debug/pprof/ -> HTTP 200 containing "Types of profiles".
+	resp, err := client.Get("http://" + addr + "/debug/pprof/")
+	if err != nil {
+		t.Fatalf("GET /debug/pprof/: %v", err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read /debug/pprof/ body: %v", readErr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /debug/pprof/ status=%d want %d", resp.StatusCode, http.StatusOK)
+	}
+	if !strings.Contains(string(body), "Types of profiles") {
+		t.Fatalf("GET /debug/pprof/ body missing \"Types of profiles\": %q", string(body))
+	}
+
+	// GET /debug/pprof/cmdline -> HTTP 200.
+	cmdResp, err := client.Get("http://" + addr + "/debug/pprof/cmdline")
+	if err != nil {
+		t.Fatalf("GET /debug/pprof/cmdline: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, cmdResp.Body)
+	_ = cmdResp.Body.Close()
+	if cmdResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /debug/pprof/cmdline status=%d want %d", cmdResp.StatusCode, http.StatusOK)
+	}
+
+	// Unregistered routes return 404 on the dedicated ServeMux.
+	nfResp, err := client.Get("http://" + addr + "/not-a-pprof-route")
+	if err != nil {
+		t.Fatalf("GET /not-a-pprof-route: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, nfResp.Body)
+	_ = nfResp.Body.Close()
+	if nfResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /not-a-pprof-route status=%d want %d", nfResp.StatusCode, http.StatusNotFound)
+	}
+
+	// Clean shutdown closes the listener and is idempotent.
+	if err := pprofSrv.Close(); err != nil {
+		t.Fatalf("pprofSrv.Close(): %v", err)
+	}
+	if err := pprofSrv.Close(); err != nil {
+		t.Fatalf("second pprofSrv.Close(): %v", err)
+	}
+	conn, dialErr := net.DialTimeout("tcp", addr, time.Second)
+	if dialErr == nil {
+		_ = conn.Close()
+		t.Fatalf("expected pprof listener %s to be closed after Close()", addr)
+	}
+
+	// Startup returns listen errors cleanly when port is already bound.
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen occupied: %v", err)
+	}
+	defer func() { _ = occupied.Close() }()
+
+	nonExistentDir := filepath.Join(t.TempDir(), "must-not-be-created-on-bind-err")
+	err = run([]string{"-dir", nonExistentDir, "-pprof-addr", occupied.Addr().String()})
+	if err == nil || !strings.Contains(err.Error(), "listen pprof") {
+		t.Fatalf("expected listen pprof error for occupied port, got: %v", err)
+	}
+	if _, statErr := os.Stat(nonExistentDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected pprof listen failure not to touch disk, statErr=%v", statErr)
 	}
 }

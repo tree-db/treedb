@@ -6309,7 +6309,10 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 		// up an incarnation by name; if unknown, leave it for startup reclamation.
 		if createdMeta != nil && !existed && installedInc != 0 {
 			if lease != nil {
-				_, _ = lease.Drop()
+				if _, dropErr := lease.Drop(); dropErr != nil {
+					lease.Release()
+					err = errors.Join(err, dropErr)
+				}
 			} else {
 				_, _ = m.dropOwnedPrivateStagingIfIncarnation(name, installedInc)
 			}
@@ -6322,15 +6325,21 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 		return nil, 0, true, nil, nil
 	}
 	if installedInc == 0 || lease == nil {
+		var dropErr error
 		if lease != nil {
-			_, _ = lease.Drop()
+			if _, dropErr = lease.Drop(); dropErr != nil {
+				lease.Release()
+			}
 		}
-		return nil, 0, false, nil, fmt.Errorf("collections: staging collection %q has zero incarnation", name)
+		return nil, 0, false, nil, errors.Join(fmt.Errorf("collections: staging collection %q has zero incarnation", name), dropErr)
 	}
 
 	col, openErr := m.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
 	if openErr != nil {
 		_, dropErr := lease.Drop()
+		if dropErr != nil {
+			lease.Release()
+		}
 		return nil, 0, false, nil, errors.Join(openErr, dropErr)
 	}
 	if !col.currentMeta().PrivateStaging {

@@ -7071,6 +7071,27 @@ func TestAutoreview6560003529_PrivateBackupHistoryReclaimAndLazyRLSDeletePreimag
 				t.Fatalf("Watch resume after private backup drop got (%+v, %v, %v), want doc o3", evAfter, okAfter, errAfter)
 			}
 
+			// PRRT_kwDOWSOVKs7KcuDU: a failed swap reusing "reused_bak" rolls back
+			// temporary backup RLS via token without trimming durable watch history.
+			if _, failErr := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "priv_target",
+				Replacement:               "missing_repl_for_rollback_test",
+				Backup:                    "reused_bak",
+				PreserveTargetRLSOnBackup: true,
+			}}); failErr == nil {
+				t.Fatalf("expected failed swap against missing replacement to return error")
+			}
+			// Resume on other_col from resumeTok MUST still succeed.
+			wAfterFail, err := mgr.Watch(context.Background(), WatchOptions{Collection: "other_col", ResumeAfter: &resumeTok, BufferSize: 32})
+			if err != nil {
+				t.Fatalf("Watch resume after failed swap rollback trimmed history: %v", err)
+			}
+			evAfterFail, okAfterFail, errAfterFail := wAfterFail.TryNext()
+			_ = wAfterFail.Close()
+			if errAfterFail != nil || !okAfterFail || string(evAfterFail.DocumentID) != "o3" {
+				t.Fatalf("Watch resume after failed swap rollback got (%+v, %v, %v), want doc o3", evAfterFail, okAfterFail, errAfterFail)
+			}
+
 			// 2. PRRT_kwDOWSOVKs7KcWQ6 & PRRT_kwDOWSOVKs7KcWRB: releasing a fenced
 			//    backup lease (failed-drop handoff) while mgr stays open keeps it
 			//    hidden and lets a sibling manager reclaim it cleanly even after an

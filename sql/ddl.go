@@ -6525,41 +6525,208 @@ func execAlterDocumentTableAddColumn(
 	return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, snapTx, snapReadTx, &targetFreshness, col, meta, table, ColumnDef{Name: colName, Nullable: true}, mappedSQLColumnType{}, nil, "", meta.Options.DocumentConstraints, nil)
 }
 
-// extractFirstJSONTopLevelField decodes the FIRST occurrence of top-level key
-// colName in jsonBytes (matching normal JSON SELECT semantics when a JSON
-// document contains duplicate keys), returning both the decoded query.Value and
-// the exact raw json.Number text when the field is a JSON number.
-func extractFirstJSONTopLevelField(jsonBytes []byte, colName string) (val query.Value, rawNum string, exists bool, err error) {
-	dec := json.NewDecoder(bytes.NewReader(jsonBytes))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil {
-		return query.Value{}, "", false, err
+// extractFirstJSONPathField decodes the FIRST occurrence along a dot-separated
+// path in jsonBytes (matching patchJSONDocumentSetField and normal JSON SELECT
+// semantics when a JSON object contains duplicate keys), returning both the
+// decoded query.Value and the exact trimmed raw JSON bytes of the matched value.
+func extractFirstJSONPathField(jsonBytes []byte, parts []string) (val query.Value, rawJSON []byte, exists bool, err error) {
+	if len(parts) == 0 {
+		return query.Value{}, nil, false, nil
 	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return query.Value{}, "", false, nil
-	}
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return query.Value{}, "", false, err
+	cur := jsonBytes
+	for depth, targetKey := range parts {
+		dec := json.NewDecoder(bytes.NewReader(cur))
+		tok, dErr := dec.Token()
+		if dErr != nil {
+			return query.Value{}, nil, false, dErr
 		}
-		k, ok := keyTok.(string)
-		if !ok {
-			return query.Value{}, "", false, fmt.Errorf("treedb/sql: expected JSON object key")
+		if d, ok := tok.(json.Delim); !ok || d != '{' {
+			return query.Value{}, nil, false, nil
 		}
-		var rawVal any
-		if err := dec.Decode(&rawVal); err != nil {
-			return query.Value{}, "", false, err
-		}
-		if k == colName {
-			if num, ok := rawVal.(json.Number); ok {
-				return anyToQueryValue(num), num.String(), true, nil
+		var matched json.RawMessage
+		found := false
+		for dec.More() {
+			keyTok, kErr := dec.Token()
+			if kErr != nil {
+				return query.Value{}, nil, false, kErr
 			}
-			return anyToQueryValue(rawVal), "", true, nil
+			k, ok := keyTok.(string)
+			if !ok {
+				return query.Value{}, nil, false, fmt.Errorf("treedb/sql: expected JSON object key")
+			}
+			var rawVal json.RawMessage
+			if vErr := dec.Decode(&rawVal); vErr != nil {
+				return query.Value{}, nil, false, vErr
+			}
+			if k == targetKey && !found {
+				matched = rawVal
+				found = true
+				break
+			}
 		}
+		if !found {
+			return query.Value{}, nil, false, nil
+		}
+		trimmed := bytes.TrimSpace(matched)
+		if depth == len(parts)-1 {
+			valDec := json.NewDecoder(bytes.NewReader(trimmed))
+			valDec.UseNumber()
+			var decoded any
+			if uErr := valDec.Decode(&decoded); uErr != nil {
+				return query.Value{}, nil, false, uErr
+			}
+			return anyToQueryValue(decoded), trimmed, true, nil
+		}
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return query.Value{}, nil, false, nil
+		}
+		cur = trimmed
 	}
-	return query.Value{}, "", false, nil
+	return query.Value{}, nil, false, nil
+}
+
+// bsonRawValueToJSONDomainText serializes a BSON RawValue into JSON text for
+// JSON/JSONB domain validation without rejecting finite Decimal128 values
+// (including nested inside arrays and documents) and preserving string quotes.
+func bsonRawValueToJSONDomainText(rv bson.RawValue) (query.Value, error) {
+	if rv.Type == 0 || rv.Type == bson.TypeNull || rv.Type == bson.TypeUndefined {
+		return query.NullValue(), nil
+	}
+	var buf bytes.Buffer
+	if err := writeBSONRawValueAsJSONDomainText(&buf, rv, 0); err != nil {
+		return query.Value{}, err
+	}
+	return query.StringValue(buf.String()), nil
+}
+
+func writeBSONRawValueAsJSONDomainText(buf *bytes.Buffer, rv bson.RawValue, depth int) error {
+	if depth > 256 {
+		return fmt.Errorf("treedb/sql: BSON JSON domain nesting depth exceeded")
+	}
+	switch rv.Type {
+	case bson.TypeNull, bson.TypeUndefined:
+		buf.WriteString("null")
+		return nil
+	case bson.TypeBoolean:
+		b, ok := rv.BooleanOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON boolean")
+		}
+		if b {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case bson.TypeInt32:
+		n, ok := rv.Int32OK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON int32")
+		}
+		buf.WriteString(strconv.FormatInt(int64(n), 10))
+		return nil
+	case bson.TypeInt64:
+		n, ok := rv.Int64OK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON int64")
+		}
+		buf.WriteString(strconv.FormatInt(n, 10))
+		return nil
+	case bson.TypeDouble:
+		f, ok := rv.DoubleOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON double")
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("treedb/sql: non-finite BSON double cannot be validated as JSON")
+		}
+		buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+		return nil
+	case bson.TypeDecimal128:
+		d, ok := rv.Decimal128OK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON decimal128")
+		}
+		if d.IsNaN() || d.IsInf() != 0 {
+			return fmt.Errorf("treedb/sql: non-finite BSON decimal128 cannot be validated as JSON")
+		}
+		buf.WriteString(d.String())
+		return nil
+	case bson.TypeString:
+		s, ok := rv.StringValueOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON string")
+		}
+		enc, err := json.Marshal(s)
+		if err != nil {
+			return err
+		}
+		buf.Write(enc)
+		return nil
+	case bson.TypeArray:
+		arr, ok := rv.ArrayOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON array")
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			return err
+		}
+		buf.WriteByte('[')
+		for i, el := range vals {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeBSONRawValueAsJSONDomainText(buf, el, depth+1); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	case bson.TypeEmbeddedDocument:
+		doc, ok := rv.DocumentOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON document")
+		}
+		elems, err := doc.Elements()
+		if err != nil {
+			return err
+		}
+		buf.WriteByte('{')
+		for i, el := range elems {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			kBytes, err := json.Marshal(el.Key())
+			if err != nil {
+				return err
+			}
+			buf.Write(kBytes)
+			buf.WriteByte(':')
+			if err := writeBSONRawValueAsJSONDomainText(buf, el.Value(), depth+1); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	default:
+		// Fallback for non-JSON BSON types (ObjectID, DateTime, Binary, etc.):
+		// wrap in a single-element doc and extract its Extended JSON value.
+		wrapped, err := bson.Marshal(bson.D{{Key: "v", Value: rv}})
+		if err != nil {
+			return err
+		}
+		ext, err := bson.MarshalExtJSON(bson.Raw(wrapped), true, false)
+		if err != nil {
+			return err
+		}
+		_, rawVal, found, err := extractFirstJSONPathField(ext, []string{"v"})
+		if err != nil || !found {
+			return fmt.Errorf("treedb/sql: failed to convert BSON value to JSON: %v", err)
+		}
+		buf.Write(rawVal)
+		return nil
+	}
 }
 
 func extractExistingDocFieldForAlter(
@@ -6567,7 +6734,7 @@ func extractExistingDocFieldForAlter(
 	mat *collections.StoredDocumentJSONMaterializer,
 	rawDoc []byte,
 	colName string,
-	preserveRawJSONNum bool,
+	preserveRawJSON bool,
 ) (val query.Value, exists bool, envDoc []byte, err error) {
 	doc := rawDoc
 	docFmt := format
@@ -6583,18 +6750,52 @@ func extractExistingDocFieldForAlter(
 			docFmt = collections.DocumentFormatJSON
 		}
 	}
+	pathParts := strings.Split(colName, ".")
 	if docFmt == collections.DocumentFormatJSON {
-		v, rawNum, found, jErr := extractFirstJSONTopLevelField(doc, colName)
+		v, rawJSON, found, jErr := extractFirstJSONPathField(doc, pathParts)
 		if jErr != nil {
 			return query.Value{}, false, envDoc, jErr
 		}
 		if !found {
 			return query.Value{}, false, envDoc, nil
 		}
-		if preserveRawJSONNum && v.Kind == query.KindFloat64 && rawNum != "" {
-			return query.StringValue(rawNum), true, envDoc, nil
+		if preserveRawJSON {
+			if bytes.Equal(rawJSON, []byte("null")) {
+				return query.NullValue(), true, envDoc, nil
+			}
+			return query.StringValue(string(rawJSON)), true, envDoc, nil
 		}
 		return v, true, envDoc, nil
+	}
+	if docFmt == collections.DocumentFormatBSON && preserveRawJSON {
+		rv, lErr := bson.Raw(doc).LookupErr(pathParts...)
+		if lErr != nil {
+			return query.Value{}, false, envDoc, nil
+		}
+		jv, jErr := bsonRawValueToJSONDomainText(rv)
+		if jErr != nil {
+			return query.Value{}, false, envDoc, jErr
+		}
+		return jv, true, envDoc, nil
+	}
+	if format == collections.DocumentFormatTemplateV1 && preserveRawJSON {
+		if mat != nil || collections.IsStagedTemplateV1Envelope(rawDoc) {
+			materialized, mErr := materializeTemplateV1DocJSON(rawDoc, nil, false, mat, nil, nil)
+			if mErr != nil {
+				return query.Value{}, false, envDoc, mErr
+			}
+			_, rawJSON, found, jErr := extractFirstJSONPathField(materialized, pathParts)
+			if jErr != nil {
+				return query.Value{}, false, envDoc, jErr
+			}
+			if !found {
+				return query.Value{}, false, envDoc, nil
+			}
+			if bytes.Equal(rawJSON, []byte("null")) {
+				return query.NullValue(), true, envDoc, nil
+			}
+			return query.StringValue(string(rawJSON)), true, envDoc, nil
+		}
 	}
 	var out [1]query.Value
 	if err := extractDocFieldsWithoutColForTx(docFmt, doc, []string{colName}, nil, out[:]); err != nil {
@@ -6602,15 +6803,6 @@ func extractExistingDocFieldForAlter(
 	}
 	if out[0].Kind == query.KindMissing {
 		return query.Value{}, false, envDoc, nil
-	}
-	if preserveRawJSONNum && out[0].Kind == query.KindFloat64 && format == collections.DocumentFormatTemplateV1 {
-		if mat != nil || collections.IsStagedTemplateV1Envelope(rawDoc) {
-			if materialized, mErr := materializeTemplateV1DocJSON(rawDoc, nil, false, mat, nil, nil); mErr == nil {
-				if _, rawNum, found, jErr := extractFirstJSONTopLevelField(materialized, colName); jErr == nil && found && rawNum != "" {
-					return query.StringValue(rawNum), true, envDoc, nil
-				}
-			}
-		}
 	}
 	return out[0], true, envDoc, nil
 }

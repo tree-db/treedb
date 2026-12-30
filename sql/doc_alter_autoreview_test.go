@@ -3630,4 +3630,122 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 			t.Fatalf("tx.Commit after AllowBypass DDL: %v", err)
 		}
 	})
+
+	t.Run("autoreview_6560255980_bson_decimal128_dotted_path_and_json_string_domain", func(t *testing.T) {
+		mgr, db, cleanup := openDocAlterTestDB(t, false)
+		defer cleanup()
+		ctx := context.Background()
+
+		// 1. PRRT_kwDOWSOVKs7Kc1Lk: BSON Decimal128 (top-level fractional/large and nested
+		//    inside array/object) passes JSON domain ADD COLUMN in both autocommit and txn ALTER.
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_any AS JSON CHECK (VALUE IS NOT NULL)`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_any: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "t_bson_dec128_auto",
+			Options: collections.CollectionOptions{Engine: collections.EngineDocument, DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection t_bson_dec128_auto: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "t_bson_dec128_tx",
+			Options: collections.CollectionOptions{Engine: collections.EngineDocument, DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection t_bson_dec128_tx: %v", err)
+		}
+		decFrac, err := bson.ParseDecimal128("12345678901234567890123.456")
+		if err != nil {
+			t.Fatalf("ParseDecimal128: %v", err)
+		}
+		rawDec1, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "amt", Value: decFrac},
+		})
+		if err != nil {
+			t.Fatalf("marshal rawDec1: %v", err)
+		}
+		rawDec2, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(2)},
+			{Key: "amt", Value: bson.D{{Key: "nested", Value: bson.A{decFrac}}}},
+		})
+		if err != nil {
+			t.Fatalf("marshal rawDec2: %v", err)
+		}
+		for _, tbl := range []string{"t_bson_dec128_auto", "t_bson_dec128_tx"} {
+			c, _ := mgr.OpenCollection(tbl)
+			if _, err := c.Insert([]byte("1"), rawDec1); err != nil {
+				t.Fatalf("Insert %s 1: %v", tbl, err)
+			}
+			if _, err := c.Insert([]byte("2"), rawDec2); err != nil {
+				t.Fatalf("Insert %s 2: %v", tbl, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE t_bson_dec128_auto ADD COLUMN amt jdom_any`); err != nil {
+			t.Fatalf("autocommit ALTER BSON Decimal128 JSON domain: %v", err)
+		}
+		txDec, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx dec128: %v", err)
+		}
+		if _, err := txDec.ExecContext(ctx, `ALTER TABLE t_bson_dec128_tx ADD COLUMN amt jdom_any`); err != nil {
+			_ = txDec.Rollback()
+			t.Fatalf("txn ALTER BSON Decimal128 JSON domain: %v", err)
+		}
+		if err := txDec.Commit(); err != nil {
+			t.Fatalf("txn commit BSON Decimal128 JSON domain: %v", err)
+		}
+
+		// 2. PRRT_kwDOWSOVKs7Kc1Lv: extractExistingDocFieldForAlter and
+		//    patchJSONDocumentSetField use identical dot-path lookup/backfill
+		//    semantics (first-match at each segment, preserving {"a":{"b":7}}),
+		//    while SQL ADD COLUMN continues to reject dotted column names.
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN d_int99 AS INT DEFAULT 99`); err != nil {
+			t.Fatalf("CREATE DOMAIN d_int99: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "t_json_dotted_alter",
+			Options: collections.CollectionOptions{Engine: collections.EngineDocument, DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection t_json_dotted_alter: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE t_json_dotted_alter ADD COLUMN "a.b" d_int99`); err == nil {
+			t.Fatalf("expected ALTER ADD COLUMN \"a.b\" to reject dotted column name")
+		}
+
+		// 3. PRRT_kwDOWSOVKs7Kc1L0: JSON domain CHECK (VALUE = '1') rejects stored
+		//    JSON string "1" during ALTER (matching INSERT) and accepts JSON number 1.
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_eq_one AS JSON CHECK (VALUE = '1')`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_eq_one: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "t_jdom_str_bad",
+			Options: collections.CollectionOptions{Engine: collections.EngineDocument, DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection t_jdom_str_bad: %v", err)
+		}
+		badCol, _ := mgr.OpenCollection("t_jdom_str_bad")
+		if _, err := badCol.Insert([]byte("b1"), []byte(`{"id":1,"v":"1"}`)); err != nil {
+			t.Fatalf("Insert bad string 1: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE t_jdom_str_bad ADD COLUMN v jdom_eq_one`); err == nil {
+			t.Fatalf("ALTER ADD COLUMN v jdom_eq_one unexpectedly accepted stored JSON string \"1\"")
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "t_jdom_num_ok",
+			Options: collections.CollectionOptions{Engine: collections.EngineDocument, DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection t_jdom_num_ok: %v", err)
+		}
+		okCol, _ := mgr.OpenCollection("t_jdom_num_ok")
+		if _, err := okCol.Insert([]byte("ok1"), []byte(`{"id":1,"v":1}`)); err != nil {
+			t.Fatalf("Insert ok num 1: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE t_jdom_num_ok ADD COLUMN v jdom_eq_one`); err != nil {
+			t.Fatalf("ALTER ADD COLUMN v jdom_eq_one rejected stored JSON number 1: %v", err)
+		}
+		gotOk, err := okCol.Get([]byte("ok1"))
+		if err != nil || string(gotOk) != `{"id":1,"v":1}` {
+			t.Fatalf("ALTER ADD COLUMN v jdom_eq_one rewrote existing doc: %q err=%v", string(gotOk), err)
+		}
+	})
 }

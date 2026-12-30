@@ -2599,8 +2599,11 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		for i := range stagedSwaps {
 			s := &stagedSwaps[i]
 			if s.tempLease != nil {
-				if _, err := s.tempLease.Drop(); err != nil && !errors.Is(err, collections.ErrTxnConflict) {
-					dropErr = errors.Join(dropErr, err)
+				if _, err := s.tempLease.Drop(); err != nil {
+					s.tempLease.Release()
+					if !errors.Is(err, collections.ErrTxnConflict) {
+						dropErr = errors.Join(dropErr, err)
+					}
 				}
 			} else if s.tempName != "" && s.tempIncarnation != 0 {
 				if _, err := mgr.DropCollectionIfIncarnation(s.tempName, s.tempIncarnation); err != nil {
@@ -3120,10 +3123,11 @@ func stageTxTableReplacement(
 	stagedOK := false
 	defer func() {
 		if !stagedOK {
-			// Drop releases the lease only once the owned incarnation is
-			// confirmed gone; propagate any cleanup error and never unfence
-			// on a failed or ambiguous drop.
+			// If cleanup drop fails before publication, hand the persisted
+			// PrivateStaging incarnation off to the abandoned-staging reclaimer
+			// via Release() while preserving the error.
 			if _, dropErr := privLease.Drop(); dropErr != nil {
+				privLease.Release()
 				retErr = errors.Join(retErr, fmt.Errorf("sql: cleanup staged replacement %q: %w", tempName, dropErr))
 			}
 		}

@@ -737,9 +737,9 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByToken(name string, token
 		unregisterSwapBackupRLSManager(db, name, b.incarnation, m)
 		deleteDBSwapBackupRLSPolicy(db, name, b.incarnation)
 	}
-	if !b.hadSlot || !b.prev.Enabled {
-		m.invalidatePersistedChangeStreamHistoryForCollection(name)
-	}
+	// Token-based restoration is only used when rolling back or reconciling a
+	// swap that did not install, so the backup never became visible or emitted
+	// events; do not trim durable change-stream history for prior public names.
 }
 
 func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string, incarnation uint64) {

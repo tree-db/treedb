@@ -20,7 +20,6 @@ import (
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/internal/vectorpartition"
 )
 
 const (
@@ -364,10 +363,14 @@ func loadTypedColumnPartMetadataRecordsV2(
 
 	const hardRecords = 1 << 20
 	const hardBytes = 64 << 20
+	if header.Parts > uint64(hardRecords) {
+		return nil, 0, ErrColumnAssetReachabilityManifestLimit
+	}
 	var (
 		records      []columnManifestRecord
 		capCharge    uint64
 		maxPartBytes uint64
+		refs         uint64
 		rows         uint64
 		seenRecords  = 1
 		seenBytes    = int64(len(columnSourceDirectoryHeaderKeyV2) + len(entry.Value))
@@ -381,7 +384,7 @@ func loadTypedColumnPartMetadataRecordsV2(
 		}
 	}
 
-	scanPrefix := func(prefix []byte, isPart bool) error {
+	scanPrefix := func(prefix []byte, isPart, retain bool) error {
 		it, err := snap.IteratorAtRoot(root, prefix, prefixEnd(prefix))
 		if err != nil {
 			return err
@@ -410,8 +413,11 @@ func loadTypedColumnPartMetadataRecordsV2(
 				if decErr != nil {
 					return decErr
 				}
-				if generation == 0 || generation > header.Generation || ref.Generation != generation || ref.PartID != partID || count <= 0 || count > vectorpartition.MaxSourceChunkRowsV2 {
+				if generation == 0 || generation > header.Generation {
 					return errors.New("collections: source directory V2 part identity/bounds")
+				}
+				if err := validateColumnSourceDirectoryPartBoundsV2(ref, generation, partID, count); err != nil {
+					return err
 				}
 				op, ok := columnPhysicalScanOperationFromBytes(reason)
 				if !ok || op != ColumnPublishOperationInsert {
@@ -422,9 +428,6 @@ func loadTypedColumnPartMetadataRecordsV2(
 					rows += uint64(count)
 				case ColumnAssetKindTCS1TypedColumnPart:
 					if ref.PartID == typedColumnPartAssetPartID {
-						if ref.Length < 0 {
-							return backenddb.ErrNativeSemanticUnsupported
-						}
 						if uint64(ref.Length) > maxPartBytes {
 							maxPartBytes = uint64(ref.Length)
 						}
@@ -433,56 +436,65 @@ func loadTypedColumnPartMetadataRecordsV2(
 					return errors.New("collections: source directory V2 unsupported asset kind")
 				}
 			}
-			if len(records) == cap(records) {
-				newCap := cap(records) * 2
-				if newCap == 0 {
-					newCap = 16
-				}
-				if newCap > hardRecords {
-					newCap = hardRecords
-				}
-				newCapBytes, mulErr := nativeTypedCheckedMul(uint64(newCap), uint64(unsafe.Sizeof(columnManifestRecord{})))
-				if mulErr != nil {
-					return mulErr
+			refs++
+			if retain {
+				if len(records) == cap(records) {
+					newCap := cap(records) * 2
+					if newCap == 0 {
+						newCap = 16
+					}
+					if newCap > hardRecords {
+						newCap = hardRecords
+					}
+					newCapBytes, mulErr := nativeTypedCheckedMul(uint64(newCap), uint64(unsafe.Sizeof(columnManifestRecord{})))
+					if mulErr != nil {
+						return mulErr
+					}
+					if admitBytes != nil {
+						if err := admitBytes(newCapBytes); err != nil {
+							return err
+						}
+					}
+					grown := make([]columnManifestRecord, len(records), newCap)
+					copy(grown, records)
+					records = grown
+					if releaseBytes != nil && capCharge > 0 {
+						releaseBytes(capCharge)
+					}
+					capCharge = newCapBytes
 				}
 				if admitBytes != nil {
-					if err := admitBytes(newCapBytes); err != nil {
+					kvBytes := uint64(len(key))
+					if addErr := nativeTypedCheckedAdd(&kvBytes, uint64(len(value))); addErr != nil {
+						return addErr
+					}
+					if err := admitBytes(kvBytes); err != nil {
 						return err
 					}
 				}
-				grown := make([]columnManifestRecord, len(records), newCap)
-				copy(grown, records)
-				records = grown
-				if releaseBytes != nil && capCharge > 0 {
-					releaseBytes(capCharge)
-				}
-				capCharge = newCapBytes
+				records = append(records, columnManifestRecord{
+					key:   append([]byte(nil), key...),
+					value: append([]byte(nil), value...),
+				})
 			}
-			if admitBytes != nil {
-				kvBytes := uint64(len(key))
-				if addErr := nativeTypedCheckedAdd(&kvBytes, uint64(len(value))); addErr != nil {
-					return addErr
-				}
-				if err := admitBytes(kvBytes); err != nil {
-					return err
-				}
-			}
-			records = append(records, columnManifestRecord{
-				key:   append([]byte(nil), key...),
-				value: append([]byte(nil), value...),
-			})
 			it.Next()
 		}
 		return it.Error()
 	}
-	if err := scanPrefix(columnManifestPartRecordPrefixBytes, true); err != nil {
+	if err := scanPrefix(columnManifestPartRecordPrefixBytes, true, true); err != nil {
 		return nil, 0, err
 	}
-	if rows != header.Rows {
-		return nil, 0, errors.New("collections: source directory V2 incomplete row coverage")
-	}
-	if err := scanPrefix(columnManifestAggregateMetadataRecordPrefixBytes, false); err != nil {
+	if err := scanPrefix(columnManifestAggregateMetadataRecordPrefixBytes, false, true); err != nil {
 		return nil, 0, err
+	}
+	if err := scanPrefix(columnManifestDictionaryCodesRecordPrefixBytes, false, false); err != nil {
+		return nil, 0, err
+	}
+	if err := scanPrefix(columnManifestInt64ValuesRecordPrefixBytes, false, false); err != nil {
+		return nil, 0, err
+	}
+	if refs != header.Parts || rows != header.Rows {
+		return nil, 0, errors.New("collections: source directory V2 incomplete asset/row coverage")
 	}
 	return records, maxPartBytes, nil
 }

@@ -20,12 +20,15 @@ import (
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
+	"treedb.dev/internal/vectorpartition"
 )
 
 func testTCAKeyRing(t *testing.T, keyID uint32, seed byte) *crypto.StaticKeyRing {
@@ -7900,4 +7903,259 @@ func TestOnlineBaseHNSWSearchPackOpenPreservesContextCancellation(t *testing.T) 
 	if handle3 == nil || !handle3.Released() {
 		t.Fatalf("expected SearchVectorIndexFiltered mapped handle released on cancel, handle=%v released=%v", handle3 != nil, handle3 != nil && handle3.Released())
 	}
+}
+
+func TestInspectTypedColumnPartMetadataV2RejectsIncompleteInventoryAndOversizedParts(t *testing.T) {
+	findTypedPartRecord := func(t *testing.T, d *backenddb.DB, colName string) (rootName string, rootID uint64, rec columnManifestRecord, part columnManifestPartSnapshot) {
+		t.Helper()
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+		defer func() { _ = snap.Close() }()
+		catalog, err := loadCollectionCatalog(snap, colName)
+		if err != nil || catalog == nil {
+			t.Fatalf("loadCollectionCatalog: catalog=%v err=%v", catalog != nil, err)
+		}
+		rootName = collectionColumnManifestRootName(colName)
+		rootID = catalog.rootID(rootName)
+		if rootID == 0 {
+			t.Fatalf("missing manifest root %q", rootName)
+		}
+		it, err := snap.IteratorAtRoot(rootID, columnManifestPartRecordPrefixBytes, prefixEnd(columnManifestPartRecordPrefixBytes))
+		if err != nil {
+			t.Fatalf("IteratorAtRoot: %v", err)
+		}
+		defer it.Close()
+		for it.Valid() {
+			k := append([]byte(nil), it.UnsafeKey()...)
+			v := append([]byte(nil), it.UnsafeValue()...)
+			decoded, decErr := decodeColumnManifestPartRecord(v)
+			if decErr != nil {
+				t.Fatalf("decodeColumnManifestPartRecord: %v", decErr)
+			}
+			if decoded.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart && decoded.AssetRef.PartID == typedColumnPartAssetPartID {
+				return rootName, rootID, columnManifestRecord{key: k, value: v}, decoded
+			}
+			it.Next()
+		}
+		t.Fatal("expected TCS1TypedColumnPart record in V2 manifest root")
+		return "", 0, columnManifestRecord{}, columnManifestPartSnapshot{}
+	}
+
+	publishManifestDelta := func(t *testing.T, d *backenddb.DB, rootName string, oldRoot uint64, mt *memtable.Memtable) {
+		t.Helper()
+		payload, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{{
+			Op:    commitlog.RawKVOpSet,
+			Key:   []byte("test/v2-manifest-mutate"),
+			Value: []byte("1"),
+		}})
+		if err != nil {
+			t.Fatalf("EncodeRawKVBatchPayload: %v", err)
+		}
+		intent, err := d.NewCommandWALIntent(commitlog.CommandKindRawKVBatch, commitlog.CommandScopeRawKV, commitlog.PayloadFormatRawKVBatchV1, payload)
+		if err != nil {
+			t.Fatalf("NewCommandWALIntent: %v", err)
+		}
+		mt.Freeze()
+		deltaIt := mt.NewIterator(nil, nil)
+		defer func() { _ = deltaIt.Close() }()
+		_, rootIDs, err := d.PublishOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+			[]backenddb.OrderedRootDeltaPublishInput{{BaseRoot: oldRoot, Iter: deltaIt}},
+			nil,
+			intent,
+			func(_ backenddb.CommandWALPublishContext, ids []uint64) (iterator.UnsafeIterator, error) {
+				return buildSystemDeltaIterator(map[string][]byte{
+					systemCollectionRootKey(rootName): encodeRootID(ids[0]),
+				})
+			},
+		)
+		if err != nil {
+			t.Fatalf("PublishOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder: %v", err)
+		}
+		if len(rootIDs) != 1 || rootIDs[0] == 0 {
+			t.Fatalf("unexpected rootIDs=%v", rootIDs)
+		}
+	}
+
+	t.Run("non_native_missing_typed_part_record_rejected", func(t *testing.T) {
+		_, d, c := openTypedMinimaCollection(t)
+		defer func() { _ = d.Close() }()
+
+		ownership, input := sourceImportFixtureV2(t, c, 2)
+		input.DocumentRevisions = []uint64{1, 2}
+		ids, retained, columns := sourceImportRowsV2("v2-inc-a", "v2-inc-b")
+		if _, err := c.ImportVectorPartitionSourceChunkV2(ownership, input, ids, retained, columns); err != nil {
+			t.Fatalf("ImportVectorPartitionSourceChunkV2: %v", err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("d.Checkpoint: %v", err)
+		}
+		if _, err := c.InspectTypedColumnPartMetadata(context.Background()); err != nil {
+			t.Fatalf("baseline InspectTypedColumnPartMetadata: %v", err)
+		}
+
+		// Delete the typed-column part record without affecting row coverage.
+		rootName, oldRoot, rec, _ := findTypedPartRecord(t, d, c.Meta().Name)
+		mt := memtable.New()
+		mt.Delete(rec.key)
+		publishManifestDelta(t, d, rootName, oldRoot, mt)
+
+		_, err := c.InspectTypedColumnPartMetadata(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "incomplete asset/row coverage") {
+			t.Fatalf("expected incomplete asset/row coverage error for missing V2 typed part, got: %v", err)
+		}
+	})
+
+	t.Run("native_missing_typed_part_record_rejected", func(t *testing.T) {
+		if !ordinaryColumnStableAuthorityEnabled() {
+			t.Skip("stable relative namespace unavailable")
+		}
+		dir := t.TempDir()
+		opts := nativeTypedGroupOptions(dir)
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
+
+		meta := typedMinimaCollectionMeta()
+		meta.Indexes = nil
+		meta.TextIndexes = nil
+		meta.Options.ColumnStore.Columns = []ColumnStoreColumn{
+			{Name: "embedding", Path: "embedding", ValueType: ColumnStoreValueFloat32Vector, Owner: TypedStorageOwnerColumnPart, VectorDims: 8},
+			{Name: "content", Path: "content", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+			{Name: "user", Path: "user", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+			{Name: "path", Path: "path", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+		}
+		if _, err := mgr.CreateCollection(&meta); err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		ownership, input := sourceImportFixtureV2(t, col, 2)
+		input.DocumentRevisions = []uint64{10, 20}
+		ids, retained, columns := sourceImportRowsV2("nv2-inc-a", "nv2-inc-b")
+		if _, err := col.ImportVectorPartitionSourceChunkV2(ownership, input, ids, retained, columns); err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("ImportVectorPartitionSourceChunkV2: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("owner.Checkpoint: %v", err)
+		}
+		if _, err := col.InspectTypedColumnPartMetadata(context.Background()); err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("baseline native InspectTypedColumnPartMetadata: %v", err)
+		}
+
+		// Close native handle, open the underlying DB directly to remove the
+		// typed-column part record from the durable V2 manifest root without
+		// altering row coverage, then reopen as a native semantic DB.
+		rawDir := col.nativeJSON.db.Dir()
+		if err := mgr.Close(); err != nil {
+			_ = owner.Close()
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		if err := owner.Close(); err != nil {
+			t.Fatalf("owner.Close: %v", err)
+		}
+
+		rawDB, err := backenddb.Open(backenddb.Options{
+			Dir:                    rawDir,
+			DisableBackgroundPrune: true,
+			ResolvedProfile:        backenddb.ProfileCommandWALDurable,
+		})
+		if err != nil {
+			t.Fatalf("backenddb.Open(%q): %v", rawDir, err)
+		}
+		rootName, oldRoot, rec, _ := findTypedPartRecord(t, rawDB, meta.Name)
+		mt := memtable.New()
+		mt.Delete(rec.key)
+		publishManifestDelta(t, rawDB, rootName, oldRoot, mt)
+		if err := rawDB.Checkpoint(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("rawDB.Checkpoint: %v", err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("rawDB.Close: %v", err)
+		}
+
+		reopened, err := treedb.Open(nativeTypedGroupOptions(dir))
+		if err != nil {
+			t.Fatalf("treedb.Open(reopen): %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		reopenedBackend, err := reopened.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend(reopen): %v", err)
+		}
+		reopenedMgr := NewCollectionManager(reopenedBackend)
+		defer func() { _ = reopenedMgr.Close() }()
+		reopenedCol, err := reopenedMgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection(reopen): %v", err)
+		}
+
+		_, err = reopenedCol.InspectTypedColumnPartMetadata(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "incomplete asset/row coverage") {
+			t.Fatalf("expected incomplete asset/row coverage error for native missing V2 typed part, got: %v", err)
+		}
+	})
+
+	t.Run("non_native_oversized_typed_part_length_rejected_before_allocation", func(t *testing.T) {
+		_, d, c := openTypedMinimaCollection(t)
+		defer func() { _ = d.Close() }()
+
+		ownership, input := sourceImportFixtureV2(t, c, 2)
+		input.DocumentRevisions = []uint64{1, 2}
+		ids, retained, columns := sourceImportRowsV2("v2-big-a", "v2-big-b")
+		if _, err := c.ImportVectorPartitionSourceChunkV2(ownership, input, ids, retained, columns); err != nil {
+			t.Fatalf("ImportVectorPartitionSourceChunkV2: %v", err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("d.Checkpoint: %v", err)
+		}
+
+		for _, badLen := range []int64{vectorpartition.MaxSourceChunkBytesV2 + 1, 1 << 30} {
+			rootName, oldRoot, rec, oldPart := findTypedPartRecord(t, d, c.Meta().Name)
+			oversizedRef := oldPart.AssetRef
+			oversizedRef.Length = badLen
+			patchedVal, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+				Ref:          oversizedRef,
+				Rows:         oldPart.Rows,
+				Bytes:        badLen,
+				PublishID:    oldPart.PublishID,
+				GenerationID: oldPart.GenerationID,
+				Reason:       oldPart.Reason,
+				PartRole:     oldPart.PartRole,
+				SortKey:      columnSortKeyMatchString(oldPart.SortKey),
+			})
+			if err != nil {
+				t.Fatalf("encodeColumnManifestPartRecord(len=%d): %v", badLen, err)
+			}
+			mt := memtable.New()
+			mt.Set(rec.key, patchedVal)
+			publishManifestDelta(t, d, rootName, oldRoot, mt)
+
+			_, err = c.InspectTypedColumnPartMetadata(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "source directory part identity or bounds") {
+				t.Fatalf("expected part identity/bounds error for oversized V2 typed part len=%d, got: %v", badLen, err)
+			}
+		}
+	})
 }

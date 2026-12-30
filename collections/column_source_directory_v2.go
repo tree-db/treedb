@@ -396,6 +396,13 @@ func sourceDirectoryDurablePublicationV2(delta ColumnManifestRootDelta, namespac
 	return rootpublication.StableLogicalObligationRequirements{}, mutation, fallback, work, nil
 }
 
+func validateColumnSourceDirectoryPartBoundsV2(ref ColumnAssetRef, generation, partID uint64, rows int) error {
+	if ref.Generation != generation || ref.PartID != partID || rows <= 0 || rows > vectorpartition.MaxSourceChunkRowsV2 || ref.Length <= 0 || ref.Length > vectorpartition.MaxSourceChunkBytesV2 {
+		return errors.New("collections: source directory part identity or bounds")
+	}
+	return nil
+}
+
 func sourceDirectoryPartRefAtSnapshotV2(snap *backenddb.Snapshot, root uint64, cfg ColumnStoreConfig, generation, partID uint64, kind ColumnAssetKind) (columnManifestAssetRefForScan, error) {
 	var zero columnManifestAssetRefForScan
 	if snap == nil || root == 0 || cfg.ActiveManifest == nil || cfg.ActiveManifest.Format != columnSourceDirectoryFormatV2 || cfg.AssetManager == nil || generation == 0 || generation > cfg.ActiveManifest.Generation {
@@ -415,8 +422,11 @@ func sourceDirectoryPartRefAtSnapshotV2(snap *backenddb.Snapshot, root uint64, c
 	if err != nil {
 		return zero, err
 	}
-	if ref.Kind != kind || ref.Generation != generation || ref.PartID != partID || rows <= 0 || rows > vectorpartition.MaxSourceChunkRowsV2 || ref.Length > vectorpartition.MaxSourceChunkBytesV2 {
+	if ref.Kind != kind {
 		return zero, errors.New("collections: source directory part identity or bounds")
+	}
+	if err := validateColumnSourceDirectoryPartBoundsV2(ref, generation, partID, rows); err != nil {
+		return zero, err
 	}
 	op, ok := columnPhysicalScanOperationFromBytes(reason)
 	if !ok || op != ColumnPublishOperationInsert {

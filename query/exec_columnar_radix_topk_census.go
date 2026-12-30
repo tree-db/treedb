@@ -4138,10 +4138,10 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 						distinct += int64(tbl.count)
 						tbl.mergeTopKInto(keep, &top, &nextU)
 					}
-					if tempTopBytes > 0 {
-						mem.release(tempTopBytes)
-					}
 					if overflowed {
+						if tempTopBytes > 0 {
+							mem.release(tempTopBytes)
+						}
 						candBytes := int64(unsafe.Sizeof(radixCensusCand{}))
 						if !mem.tryReserve(candBytes) {
 							triggerMemFallback()
@@ -4157,6 +4157,9 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 						if len(top) > 0 {
 							candBytes := int64(len(top)) * int64(unsafe.Sizeof(radixCensusCand{}))
 							if !mem.tryReserve(candBytes) {
+								if tempTopBytes > 0 {
+									mem.release(tempTopBytes)
+								}
 								triggerMemFallback()
 								return
 							}
@@ -4168,6 +4171,9 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 									upper:   clampU64ToI64(it.count),
 								}
 							}
+						}
+						if tempTopBytes > 0 {
+							mem.release(tempTopBytes)
 						}
 						outs[p] = partCensusOut{
 							cands:     cands,
@@ -4910,6 +4916,8 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 							}
 						}
 						if prunedDistinct > 0 {
+							// Matches the existing execDictPreAggTopKCensus convention
+							// (outs[p].distinct for skipped partitions at Phase-2b init).
 							collector.totalGroups.Add(prunedDistinct)
 						}
 						return nil

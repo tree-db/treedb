@@ -625,6 +625,23 @@ func TestRadixQ18Class_WaveSentinel_L2Census_SharedLUT_And_Int64ExtractParity(t 
 				numKeys:  3,
 				orderCol: 3,
 			},
+			{
+				name: "Int64Int64String_Keep25",
+				plan: QueryPlan{
+					GroupBy: &GroupBySpec{
+						Keys: []NamedExpr{
+							{Name: "k_user", Expr: Field("k_user")},
+							{Name: "m", Expr: Call("EXTRACT", Lit(StringValue("minute")), Field("ts_str"))},
+							{Name: "phrase", Expr: Field("phrase")},
+						},
+						Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+					},
+					OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}},
+					Limit:   25,
+				},
+				numKeys:  3,
+				orderCol: 3,
+			},
 		}
 
 		for _, tc := range plans {
@@ -873,6 +890,201 @@ func TestRadixQ18Class_WaveSentinel_L2Census_SharedLUT_And_Int64ExtractParity(t 
 			})
 		}
 	})
+}
+
+func TestRadixComputedLUTCache_AccountsPinnedDictBackingAndRejectsOverBudget(t *testing.T) {
+	makeSlice := func(arenaBytes int) *collections.ProjectedColumnSlice {
+		arena := make([]byte, arenaBytes)
+		copy(arena, "2013-07-15 00:01:02")
+		offs := []uint32{0, 19, uint32(arenaBytes)}
+		return &collections.ProjectedColumnSlice{
+			DictImmutable: true,
+			DictArena:     arena,
+			DictOffsets:   offs,
+		}
+	}
+
+	s1 := makeSlice(64 << 10)
+	ck1I8, dictBytes1, ok := makeRadixComputedLUTKey(s1, false, extractFieldMinute, 0, true)
+	if !ok {
+		t.Fatalf("expected valid key for immutable dict")
+	}
+	wantDictBytes1 := int64(cap(s1.DictArena)) + int64(cap(s1.DictOffsets))*4
+	if dictBytes1 != wantDictBytes1 {
+		t.Fatalf("dictRetainedBytes=%d want=%d", dictBytes1, wantDictBytes1)
+	}
+
+	// Budget of 4 KiB fits a 2-byte LUT + 128B overhead, but MUST reject because
+	// retaining s1's 64 KiB arena+offsets via map keys exceeds the cache cap.
+	tight := newRadixComputedLUTCache(4 << 10)
+	if ent, admitted, built := tight.getOrBuild(ck1I8, 2, dictBytes1, func(e *radixComputedLUTEntry) {
+		t.Fatalf("build callback must not run when admission is rejected")
+	}); admitted || built || ent != nil {
+		t.Fatalf("expected rejection on tight budget, got admitted=%v built=%v ent=%v", admitted, built, ent)
+	}
+	if len(tight.entries) != 0 || len(tight.pinnedDicts) != 0 || tight.usedBytes != 0 {
+		t.Fatalf("rejected admission must retain zero entries/dicts/bytes: entries=%d pinned=%d used=%d",
+			len(tight.entries), len(tight.pinnedDicts), tight.usedBytes)
+	}
+
+	// Budget of 100 KiB fits s1's 64 KiB backing + two LUT variants on s1 (dict
+	// charged ONCE), then rejects a second distinct 64 KiB dictionary s2.
+	cache := newRadixComputedLUTCache(100 << 10)
+	ent1, admitted, built := cache.getOrBuild(ck1I8, 2, dictBytes1, func(e *radixComputedLUTEntry) {
+		e.hasLUT = true
+	})
+	if !admitted || !built || ent1 == nil {
+		t.Fatalf("expected first admission to succeed")
+	}
+	usedAfterFirst := cache.usedBytes
+	if usedAfterFirst < wantDictBytes1 {
+		t.Fatalf("usedBytes=%d must include pinned dict backing %d", usedAfterFirst, wantDictBytes1)
+	}
+
+	// Second variant on the SAME dictionary must NOT double-charge dictBytes1.
+	ck1I64, dictBytes1Again, ok := makeRadixComputedLUTKey(s1, false, extractFieldMinute, 0, false)
+	if !ok || dictBytes1Again != dictBytes1 {
+		t.Fatalf("expected matching key/bytes for second variant")
+	}
+	ent2, admitted, built := cache.getOrBuild(ck1I64, 18, dictBytes1Again, func(e *radixComputedLUTEntry) {
+		e.hasLUT = true
+	})
+	if !admitted || !built || ent2 == nil {
+		t.Fatalf("expected second variant on already-pinned dict to succeed")
+	}
+	if delta := cache.usedBytes - usedAfterFirst; delta != 18+128 {
+		t.Fatalf("second variant delta=%d want=%d (must not double-charge dict)", delta, 18+128)
+	}
+
+	// Second distinct 64 KiB dictionary pushes total over 100 KiB -> rejected.
+	s2 := makeSlice(64 << 10)
+	ck2I8, dictBytes2, ok := makeRadixComputedLUTKey(s2, false, extractFieldMinute, 0, true)
+	if !ok {
+		t.Fatalf("expected valid key for s2")
+	}
+	if ent, admitted, built := cache.getOrBuild(ck2I8, 2, dictBytes2, func(e *radixComputedLUTEntry) {
+		t.Fatalf("s2 build callback must not run when combined pinned dicts exceed cap")
+	}); admitted || built || ent != nil {
+		t.Fatalf("expected s2 rejection, got admitted=%v built=%v ent=%v", admitted, built, ent)
+	}
+	if len(cache.pinnedDicts) != 1 {
+		t.Fatalf("expected only 1 pinned dict after s2 rejection, got %d", len(cache.pinnedDicts))
+	}
+}
+
+func TestRadixComputedLUTCache_CachedCompactI8RejectionSkipsLocalRebuild(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	defer cleanupDB()
+	mgr := collections.NewCollectionManager(d)
+	defer mgr.Close()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "k_user", "path": "k_user", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "ts_str", "path": "ts_str", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "phrase", "path": "phrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "q18_bad_ts", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("q18_bad_ts")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	// Single 40K-row part split across 8 workers; includes an unparseable timestamp
+	// so prepareExtractLUTI8 returns hasNull=true (compact i8 LUT rejected and cached).
+	const nRows = 40000
+	ids := make([][]byte, nRows)
+	docs := make([][]byte, nRows)
+	for i := 0; i < nRows; i++ {
+		ids[i] = []byte(fmt.Sprintf("r%d", i))
+		ts := fmt.Sprintf("2013-07-15 00:%02d:00", i%60)
+		if i%1000 == 0 {
+			ts = "not-a-timestamp"
+		}
+		docs[i] = []byte(fmt.Sprintf(`{"k_user":%d,"ts_str":"%s","phrase":"p%d"}`, i%50, ts, i%8))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "k_user", Expr: Field("k_user")},
+				{Name: "m", Expr: Call("EXTRACT", Lit(StringValue("minute")), Field("ts_str"))},
+				{Name: "phrase", Expr: Field("phrase")},
+			},
+			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+		},
+		OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}},
+		Limit:   10,
+	}
+	fullPlan := plan
+	fullPlan.Limit = 0
+
+	ctx := context.Background()
+	radixTestHooks.Store(&radixSpillTestHooks{forceDisable: true})
+	cpFull, err := Compile(col, mgr, fullPlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2})
+	if err != nil {
+		radixTestHooks.Store(nil)
+		t.Fatalf("compile full: %v", err)
+	}
+	fullRes, err := cpFull.Execute(ctx)
+	cpGen, err2 := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2})
+	if err2 != nil {
+		radixTestHooks.Store(nil)
+		t.Fatalf("compile gen: %v", err2)
+	}
+	genRes, err2 := cpGen.Execute(ctx)
+	radixTestHooks.Store(nil)
+	if err != nil || err2 != nil {
+		t.Fatalf("exec generic: %v / %v", err, err2)
+	}
+
+	var lutBuilds atomic.Int64
+	radixTestHooks.Store(&radixSpillTestHooks{
+		onComputedLUTBuild: func() { lutBuilds.Add(1) },
+	})
+	cpGot, err := Compile(col, mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        8,
+		MaxMemoryBytes: 256 << 20,
+	})
+	if err != nil {
+		radixTestHooks.Store(nil)
+		t.Fatalf("compile got: %v", err)
+	}
+	gotRes, err := cpGot.Execute(ctx)
+	radixTestHooks.Store(nil)
+	if err != nil {
+		t.Fatalf("exec got: %v", err)
+	}
+	// Expect exactly 1 build callback for the first batch (which populates both the
+	// cached i8 rejection and the cached i64 LUT, firing onComputedLUTBuild once),
+	// and ZERO rebuilds across all remaining granules and workers.
+	if gotBuilds := lutBuilds.Load(); gotBuilds != 1 {
+		t.Fatalf("expected 1 computed LUT build across 8 workers despite compact i8 rejection, got %d", gotBuilds)
+	}
+	assertQ32Q18TopKParity(t, "bad_ts_cached_i8_reject", gotRes, genRes, fullRes, 3, 3)
 }
 
 func BenchmarkQ32Q18Realistic_1M(b *testing.B) {

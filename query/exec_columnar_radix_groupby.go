@@ -23574,18 +23574,22 @@ type radixComputedLUTEntry struct {
 
 // radixComputedLUTCache shares immutable per-part extract/DATE_TRUNC dictionary
 // lookup tables across Phase-1 workers and zero-copy granule batches within a
-// single radix GROUP BY query pass. Strictly query-scoped and memory-budgeted.
+// single radix GROUP BY query pass. Strictly query-scoped and memory-budgeted,
+// accounting for both computed LUT storage and newly pinned immutable dictionary
+// backing slices (arena + offsets) retained via map keys.
 type radixComputedLUTCache struct {
-	mu        sync.Mutex
-	entries   map[radixComputedLUTKey]*radixComputedLUTEntry
-	usedBytes int64
-	maxBytes  int64 // 0 = unbounded, >0 = hard cap
+	mu          sync.Mutex
+	entries     map[radixComputedLUTKey]*radixComputedLUTEntry
+	pinnedDicts map[radixDictRefKey]struct{}
+	usedBytes   int64
+	maxBytes    int64 // 0 = unbounded, >0 = hard cap
 }
 
 func newRadixComputedLUTCache(maxBytes int64) *radixComputedLUTCache {
 	return &radixComputedLUTCache{
-		entries:  make(map[radixComputedLUTKey]*radixComputedLUTEntry, 8),
-		maxBytes: maxBytes,
+		entries:     make(map[radixComputedLUTKey]*radixComputedLUTEntry, 8),
+		pinnedDicts: make(map[radixDictRefKey]struct{}, 8),
+		maxBytes:    maxBytes,
 	}
 }
 
@@ -23595,10 +23599,11 @@ func makeRadixComputedLUTKey(
 	extractField extractFieldKind,
 	dateTruncU dateTruncUnit,
 	isI8 bool,
-) (radixComputedLUTKey, bool) {
+) (radixComputedLUTKey, int64, bool) {
 	if c == nil || !c.DictImmutable || len(c.DictOffsets) < 2 || len(c.DictArena) == 0 {
-		return radixComputedLUTKey{}, false
+		return radixComputedLUTKey{}, 0, false
 	}
+	dictRetainedBytes := int64(cap(c.DictArena)) + int64(cap(c.DictOffsets))*4
 	return radixComputedLUTKey{
 		dictKey: radixDictRefKey{
 			offPtr:   unsafe.Pointer(unsafe.SliceData(c.DictOffsets)),
@@ -23610,12 +23615,13 @@ func makeRadixComputedLUTKey(
 		extractField: extractField,
 		dateTruncU:   dateTruncU,
 		isI8:         isI8,
-	}, true
+	}, dictRetainedBytes, true
 }
 
 func (c *radixComputedLUTCache) getOrBuild(
 	key radixComputedLUTKey,
 	estBytes int64,
+	dictRetainedBytes int64,
 	build func(e *radixComputedLUTEntry),
 ) (*radixComputedLUTEntry, bool, bool) {
 	if c == nil || estBytes <= 0 {
@@ -23628,12 +23634,20 @@ func (c *radixComputedLUTCache) getOrBuild(
 		return existing, true, false
 	}
 	const entryOverhead = 128
+	const dictPinOverhead = 64
 	need := estBytes + entryOverhead
+	_, dictPinned := c.pinnedDicts[key.dictKey]
+	if !dictPinned {
+		need += dictRetainedBytes + dictPinOverhead
+	}
 	if c.maxBytes > 0 && c.usedBytes+need > c.maxBytes {
 		c.mu.Unlock()
 		return nil, false, false
 	}
 	c.usedBytes += need
+	if !dictPinned {
+		c.pinnedDicts[key.dictKey] = struct{}{}
+	}
 	ent := &radixComputedLUTEntry{ready: make(chan struct{})}
 	c.entries[key] = ent
 	c.mu.Unlock()
@@ -23829,15 +23843,16 @@ func prepareRadixBatchComputedLUTsWithBudget(
 					c0.Valid == nil && c0.Missing == nil && len(c0.Int64s) >= batch.Rows &&
 					c1.Valid == nil && c1.Missing == nil && (len(c1.DictCodesU32) >= batch.Rows || len(c1.DictCodes) >= batch.Rows) &&
 					sc.Valid == nil && sc.Missing == nil && radixDictLen(sc) > 0 && (len(sc.DictCodesU32) >= batch.Rows || len(sc.DictCodes) >= batch.Rows) {
+					cachedI8Rejected := false
 					if w.lutCache != nil {
-						if ck, okKey := makeRadixComputedLUTKey(c1, false, src.extractField, 0, true); okKey {
+						if ck, dictBytes, okKey := makeRadixComputedLUTKey(c1, false, src.extractField, 0, true); okKey {
 							var ent *radixComputedLUTEntry
 							var cachedOK, didBuild bool
 							if w.lastLUTEntry[i] != nil && w.lastLUTKey[i] == ck {
 								ent = w.lastLUTEntry[i]
 								cachedOK = true
 							} else {
-								ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen), func(e *radixComputedLUTEntry) {
+								ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen), dictBytes, func(e *radixComputedLUTEntry) {
 									var vs []int8
 									okI8, hn := prepareExtractLUTI8(c1, src.extractField, &vs)
 									e.valsI8 = vs
@@ -23852,25 +23867,28 @@ func prepareRadixBatchComputedLUTsWithBudget(
 							if didBuild {
 								builtAny = true
 							}
-							if cachedOK && ent.hasLUT {
-								w.extractValsI8[i] = ent.valsI8
-								w.extractSharedI8[i] = true
-								w.extractI8HasNull[i] = false
-								if w.extractSharedI64[i] {
-									w.extractVals[i] = nil
-									w.extractNull[i] = nil
-									w.extractSharedI64[i] = false
-								} else {
-									w.extractVals[i] = w.extractVals[i][:0]
-									w.extractNull[i] = w.extractNull[i][:0]
+							if cachedOK {
+								if ent.hasLUT {
+									w.extractValsI8[i] = ent.valsI8
+									w.extractSharedI8[i] = true
+									w.extractI8HasNull[i] = false
+									if w.extractSharedI64[i] {
+										w.extractVals[i] = nil
+										w.extractNull[i] = nil
+										w.extractSharedI64[i] = false
+									} else {
+										w.extractVals[i] = w.extractVals[i][:0]
+										w.extractNull[i] = w.extractNull[i][:0]
+									}
+									out.hasExtLUT[i] = true
+									out.extLUTHasNull[i] = false
+									continue
 								}
-								out.hasExtLUT[i] = true
-								out.extLUTHasNull[i] = false
-								continue
+								cachedI8Rejected = true
 							}
 						}
 					}
-					if fitsSlot(i, 0, 0, dLen) {
+					if !cachedI8Rejected && fitsSlot(i, 0, 0, dLen) {
 						w.detachSharedLUTI8(i)
 						builtAny = true
 						okI8, hn := prepareExtractLUTI8(c1, src.extractField, &w.extractValsI8[i])
@@ -23889,14 +23907,14 @@ func prepareRadixBatchComputedLUTsWithBudget(
 				}
 			}
 			if w.lutCache != nil {
-				if ck, okKey := makeRadixComputedLUTKey(cSrc, false, src.extractField, 0, false); okKey {
+				if ck, dictBytes, okKey := makeRadixComputedLUTKey(cSrc, false, src.extractField, 0, false); okKey {
 					var ent *radixComputedLUTEntry
 					var cachedOK, didBuild bool
 					if w.lastLUTEntry[i] != nil && w.lastLUTKey[i] == ck {
 						ent = w.lastLUTEntry[i]
 						cachedOK = true
 					} else {
-						ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen)*9, func(e *radixComputedLUTEntry) {
+						ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen)*9, dictBytes, func(e *radixComputedLUTEntry) {
 							var vs []int64
 							var ns []uint8
 							e.hasLUT = prepareExtractLUT(cSrc, src.extractField, &vs, &ns)
@@ -23949,14 +23967,14 @@ func prepareRadixBatchComputedLUTsWithBudget(
 				continue
 			}
 			if w.lutCache != nil {
-				if ck, okKey := makeRadixComputedLUTKey(cSrc, true, 0, src.dateTruncUnit, false); okKey {
+				if ck, dictBytes, okKey := makeRadixComputedLUTKey(cSrc, true, 0, src.dateTruncUnit, false); okKey {
 					var ent *radixComputedLUTEntry
 					var cachedOK, didBuild bool
 					if w.lastLUTEntry[i] != nil && w.lastLUTKey[i] == ck {
 						ent = w.lastLUTEntry[i]
 						cachedOK = true
 					} else {
-						ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen)*9, func(e *radixComputedLUTEntry) {
+						ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen)*9, dictBytes, func(e *radixComputedLUTEntry) {
 							var vs []int64
 							var ns []uint8
 							hasLUT, ok := prepareDateTruncLUT(cSrc, src.dateTruncUnit, &vs, &ns)
@@ -29010,8 +29028,12 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		if ws != nil {
 			ws.partLUTs.release()
 			ws.releaseL1StageScratch()
+			ws.lutCache = nil
+			ws.lastLUTKey = [2]radixComputedLUTKey{}
+			ws.lastLUTEntry = [2]*radixComputedLUTEntry{}
 		}
 	}
+	computedLUTCache = nil
 	if err != nil {
 		if errors.Is(err, errRadixFallback) {
 			return nil, false, false, nil

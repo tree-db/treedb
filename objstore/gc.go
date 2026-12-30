@@ -230,6 +230,51 @@ func SupportsConditional(backend Backend) bool {
 	return ok
 }
 
+// SupportsAuthoritativeETagReads reports whether backend's authoritative
+// primary exposes a routing-safe ETag read capability (RoutedGetWithETagBackend,
+// RoutedStreamGetWithETagBackend, or non-promoted GetWithETagBackend).
+func SupportsAuthoritativeETagReads(backend Backend) bool {
+	auth, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return false
+	}
+	return canReadAuthoritativeWithETag(auth)
+}
+
+// SupportsFencedGC reports whether backend's authoritative primary supports
+// CAS-fenced GarbageCollectRemote (ListBackend, DeleteBackend,
+// ConditionalBackend, and routing-safe ETag reads).
+func SupportsFencedGC(backend Backend) bool {
+	auth, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return false
+	}
+	if _, ok := auth.(ListBackend); !ok {
+		return false
+	}
+	if _, ok := auth.(DeleteBackend); !ok {
+		return false
+	}
+	if _, ok := auth.(ConditionalBackend); !ok {
+		return false
+	}
+	return canReadAuthoritativeWithETag(auth)
+}
+
+// ReadAuthoritativeWithETag reads key and its ETag from backend's authoritative
+// primary (never falling over to a FailoverBackend mirror and never invoking a
+// promoted unrouted GetWithETag method on an opaque wrapper).
+func ReadAuthoritativeWithETag(ctx context.Context, backend Backend, key string) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	auth, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return nil, "", err
+	}
+	return readAuthoritativeBytesWithETag(ctx, auth, nil, key, -1)
+}
+
 func canonicalizeGCPrefix(prefix string) (string, error) {
 	trimmed := strings.TrimSpace(strings.ReplaceAll(prefix, "\\", "/"))
 	trimmed = strings.TrimPrefix(trimmed, "/")

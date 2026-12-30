@@ -282,6 +282,20 @@ func TestManager_TargetValidation(t *testing.T) {
 				{Name: "child", Prefix: "team/snapshots/sub", LocalDir: t.TempDir()},
 			},
 		},
+		{
+			name: "overlapping_objects_namespace",
+			targets: []Target{
+				{Name: "parent", Prefix: "team", LocalDir: t.TempDir()},
+				{Name: "child", Prefix: "team/objects", LocalDir: t.TempDir()},
+			},
+		},
+		{
+			name: "overlapping_objects_sha_namespace",
+			targets: []Target{
+				{Name: "parent", Prefix: "team", LocalDir: t.TempDir()},
+				{Name: "child", Prefix: "team/objects/ab/ab" + strings.Repeat("0", 62), LocalDir: t.TempDir()},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -570,6 +584,10 @@ type casRaceBackend struct {
 	putIfMatchCalls    atomic.Int64
 }
 
+func (b *casRaceBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
+}
+
 func (b *casRaceBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
 	b.putIfMatchCalls.Add(1)
 	if key == b.conflictKey && b.injectConflictOnce.CompareAndSwap(true, false) {
@@ -734,5 +752,301 @@ func TestManager_MaxTargetsRotationPanicRecoveryAndPrefixLockCleanup(t *testing.
 	}
 	if sumP.TargetsFailed != 1 || !strings.Contains(sumP.Results[0].LastError, "panic: boom") {
 		t.Fatalf("expected recovered panic status, got %+v", sumP)
+	}
+}
+
+type routedGetWithETagOnlyBackend struct {
+	inner       *objstore.MemoryBackend
+	routedReads atomic.Int64
+	putIfMatch  atomic.Int64
+	deletes     atomic.Int64
+}
+
+var (
+	_ objstore.Backend                  = (*routedGetWithETagOnlyBackend)(nil)
+	_ objstore.ConditionalBackend       = (*routedGetWithETagOnlyBackend)(nil)
+	_ objstore.ListBackend              = (*routedGetWithETagOnlyBackend)(nil)
+	_ objstore.DeleteBackend            = (*routedGetWithETagOnlyBackend)(nil)
+	_ objstore.RoutedGetWithETagBackend = (*routedGetWithETagOnlyBackend)(nil)
+)
+
+func (b *routedGetWithETagOnlyBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *routedGetWithETagOnlyBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *routedGetWithETagOnlyBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *routedGetWithETagOnlyBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *routedGetWithETagOnlyBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	return b.inner.List(ctx, prefix, cursor, maxKeys)
+}
+func (b *routedGetWithETagOnlyBackend) Delete(ctx context.Context, key string) error {
+	b.deletes.Add(1)
+	return b.inner.Delete(ctx, key)
+}
+func (b *routedGetWithETagOnlyBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, ct)
+}
+func (b *routedGetWithETagOnlyBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	b.putIfMatch.Add(1)
+	return b.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+func (b *routedGetWithETagOnlyBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	b.routedReads.Add(1)
+	return b.inner.GetWithETag(ctx, key)
+}
+
+type routedStreamGetWithETagOnlyBackend struct {
+	inner       *objstore.MemoryBackend
+	streamReads atomic.Int64
+	putIfMatch  atomic.Int64
+	deletes     atomic.Int64
+}
+
+var (
+	_ objstore.Backend                        = (*routedStreamGetWithETagOnlyBackend)(nil)
+	_ objstore.ConditionalBackend             = (*routedStreamGetWithETagOnlyBackend)(nil)
+	_ objstore.ListBackend                    = (*routedStreamGetWithETagOnlyBackend)(nil)
+	_ objstore.DeleteBackend                  = (*routedStreamGetWithETagOnlyBackend)(nil)
+	_ objstore.RoutedStreamGetWithETagBackend = (*routedStreamGetWithETagOnlyBackend)(nil)
+)
+
+func (b *routedStreamGetWithETagOnlyBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *routedStreamGetWithETagOnlyBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *routedStreamGetWithETagOnlyBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *routedStreamGetWithETagOnlyBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *routedStreamGetWithETagOnlyBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	return b.inner.List(ctx, prefix, cursor, maxKeys)
+}
+func (b *routedStreamGetWithETagOnlyBackend) Delete(ctx context.Context, key string) error {
+	b.deletes.Add(1)
+	return b.inner.Delete(ctx, key)
+}
+func (b *routedStreamGetWithETagOnlyBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, ct)
+}
+func (b *routedStreamGetWithETagOnlyBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	b.putIfMatch.Add(1)
+	return b.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+func (b *routedStreamGetWithETagOnlyBackend) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	b.streamReads.Add(1)
+	data, etag, err := b.inner.GetWithETag(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return io.NopCloser(bytes.NewReader(data)), etag, nil
+}
+
+func TestManager_RoutedETagBackendsSupportCASPublishAndGC(t *testing.T) {
+	ctx := context.Background()
+
+	runSuite := func(t *testing.T, b objstore.Backend, getReads func() int64, getPutIfMatch func() int64, getDeletes func() int64) {
+		t.Helper()
+		d, dbDir := openTestDB(t)
+		writeWaveAndCheckpoint(t, d, "r1", 10)
+
+		mgr, err := NewManager(Options{
+			Backend:             b,
+			BasePrefix:          "routed",
+			KeepRecentSnapshots: 1,
+			MinObjectAge:        0,
+			TargetsFn: func() []Target {
+				return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if sum, err := mgr.RunOnce(ctx, ""); err != nil || sum.TargetsOK != 1 || sum.GCErrors != 0 {
+			t.Fatalf("run 1: sum=%+v err=%v", sum, err)
+		}
+		writeWaveAndCheckpoint(t, d, "r2", 10)
+		time.Sleep(1100 * time.Millisecond)
+		sum2, err := mgr.RunOnce(ctx, "")
+		if err != nil || sum2.TargetsOK != 1 || sum2.GCErrors != 0 {
+			t.Fatalf("run 2: sum=%+v err=%v", sum2, err)
+		}
+		if getReads() == 0 {
+			t.Fatalf("expected routed ETag reads to be used")
+		}
+		if getPutIfMatch() == 0 {
+			t.Fatalf("expected fenced CAS PutIfMatch to be used")
+		}
+		if getDeletes() == 0 || sum2.GCDeleted == 0 {
+			t.Fatalf("expected scheduled GC to delete expired snapshot (deletes=%d, gcDeleted=%d)", getDeletes(), sum2.GCDeleted)
+		}
+	}
+
+	t.Run("routed_get_with_etag_only", func(t *testing.T) {
+		b := &routedGetWithETagOnlyBackend{inner: objstore.NewMemoryBackend()}
+		runSuite(t, b, b.routedReads.Load, b.putIfMatch.Load, b.deletes.Load)
+	})
+
+	t.Run("routed_stream_get_with_etag_only", func(t *testing.T) {
+		b := &routedStreamGetWithETagOnlyBackend{inner: objstore.NewMemoryBackend()}
+		runSuite(t, b, b.streamReads.Load, b.putIfMatch.Load, b.deletes.Load)
+	})
+}
+
+func TestManager_StalePrevManifestAfterExternalWriterAndGC(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+
+	// DB A (owned by Manager) and DB B (external writer).
+	dbA, dirA := openTestDB(t)
+	writeWaveAndCheckpoint(t, dbA, "writer-a-wave1", 20)
+
+	dbB, dirB := openTestDB(t)
+	writeWaveAndCheckpoint(t, dbB, "writer-b-wave1", 20)
+
+	mgr, err := NewManager(Options{
+		Backend:            mem,
+		BasePrefix:         "shared",
+		VerifyPriorObjects: false, // relies on prevManifest validation when pointer changes
+		TargetsFn: func() []Target {
+			return []Target{{Name: "db", Prefix: "db", LocalDir: dirA}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Step 1: Manager publishes S1 from DB A (caching S1 in prevManifest).
+	sum1, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum1.TargetsOK != 1 {
+		t.Fatalf("Manager S1: sum=%+v err=%v", sum1, err)
+	}
+
+	// Step 2: External writer publishes S2 from DB B and runs GC keeping only S2,
+	// deleting S1's manifest and S1-only segment objects.
+	time.Sleep(1100 * time.Millisecond)
+	const fullPrefix = "shared/db"
+	_, ptrETag, err := mem.GetWithETag(ctx, fullPrefix+"/"+objstore.DefaultManifestFileName)
+	if err != nil {
+		t.Fatalf("GetWithETag before S2: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(ctx, nil, dirB, mem, fullPrefix, nil, objstore.PublishOptions{})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot S2: %v", err)
+	}
+	if _, err := objstore.PublishManifestConditional(ctx, mem, fullPrefix, m2, ptrETag); err != nil {
+		t.Fatalf("PublishManifestConditional S2: %v", err)
+	}
+	gcStats, err := objstore.GarbageCollectRemote(ctx, mem, fullPrefix, objstore.GCOptions{
+		KeepRecentSnapshots: 1,
+		MinObjectAge:        0,
+	})
+	if err != nil {
+		t.Fatalf("GarbageCollectRemote after S2: %v", err)
+	}
+	if gcStats.ExpiredManifestsDeleted == 0 {
+		t.Fatalf("expected GC to delete S1 manifest, got %+v", gcStats)
+	}
+
+	// Step 3: Manager publishes S3 from DB A (unchanged local files since S1).
+	// Manager must detect the remote pointer no longer matches cached S1 and
+	// re-upload any GC-deleted segments instead of leaving dangling refs.
+	time.Sleep(1100 * time.Millisecond)
+	sum3, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum3.TargetsOK != 1 {
+		t.Fatalf("Manager S3: sum=%+v err=%v", sum3, err)
+	}
+
+	// Step 4: Restore S3 into a fresh directory and verify all DB A keys exist.
+	restoreDir := filepath.Join(t.TempDir(), "restored")
+	if _, _, err := objstore.RestoreSnapshot(ctx, mem, fullPrefix, restoreDir); err != nil {
+		t.Fatalf("RestoreSnapshot S3: %v", err)
+	}
+	restoredDB, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, restoreDir))
+	if err != nil {
+		t.Fatalf("treedb.Open restored: %v", err)
+	}
+	defer func() { _ = restoredDB.Close() }()
+	for i := 0; i < 20; i++ {
+		key := fmt.Sprintf("k/writer-a-wave1/%05d", i)
+		val, err := restoredDB.Get([]byte(key))
+		if err != nil || len(val) == 0 {
+			t.Fatalf("restoredDB.Get(%q) = (%d bytes, %v), want non-empty value", key, len(val), err)
+		}
+	}
+}
+
+func TestManager_ConcurrentStopWaitsForShutdown(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	_, dbDir := openTestDB(t)
+
+	inRun := make(chan struct{})
+	exitGate := make(chan struct{})
+	var exited atomic.Bool
+
+	mgr, err := NewManager(Options{
+		Backend:  mem,
+		Interval: 5 * time.Millisecond,
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "slow",
+				Prefix:   "slow",
+				LocalDir: dbDir,
+				StageDir: func(sctx context.Context) (string, func(), error) {
+					select {
+					case <-inRun:
+					default:
+						close(inRun)
+					}
+					<-sctx.Done()
+					<-exitGate
+					exited.Store(true)
+					return "", nil, sctx.Err()
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	mgr.Start(ctx)
+	<-inRun
+
+	stop1Done := make(chan struct{})
+	stop2Done := make(chan struct{})
+	go func() {
+		mgr.Stop()
+		close(stop1Done)
+	}()
+	go func() {
+		mgr.Stop()
+		close(stop2Done)
+	}()
+
+	// Neither Stop() caller may return before the scheduler & run have exited.
+	select {
+	case <-stop1Done:
+		t.Fatalf("Stop caller 1 returned before shutdown completed (exited=%v)", exited.Load())
+	case <-stop2Done:
+		t.Fatalf("Stop caller 2 returned before shutdown completed (exited=%v)", exited.Load())
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(exitGate)
+	<-stop1Done
+	<-stop2Done
+	if !exited.Load() {
+		t.Fatalf("expected run to have exited before Stop callers returned")
 	}
 }

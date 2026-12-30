@@ -286,6 +286,9 @@ func (c *Config) Validate() error {
 	if (provider == ProviderMinIO || provider == ProviderCustom) && endpoint == "" {
 		return fmt.Errorf("backup: %s provider requires endpoint_url", provider)
 	}
+	if c.EffectiveRegion() == "" {
+		return fmt.Errorf("backup.region: region is required for %s provider", provider)
+	}
 	if endpoint != "" {
 		if err := validateEndpointURL(endpoint, "backup.endpoint_url"); err != nil {
 			return err
@@ -414,6 +417,9 @@ func validateEndpointURL(raw, field string) error {
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		return fmt.Errorf("%s: must be an http or https URL with a host", field)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("%s: must not contain query parameters or fragments", field)
 	}
 	return nil
 }

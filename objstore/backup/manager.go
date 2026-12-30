@@ -347,8 +347,8 @@ func (m *Manager) sweepStaleStagingDirs() {
 }
 
 // Stop cancels the active scheduler generation and any in-flight RunOnce cycle,
-// then waits for both to exit cleanly. Stop is idempotent and safe to call
-// multiple times.
+// then waits for both to exit cleanly. Stop is idempotent and concurrent Stop
+// callers all wait until the active scheduler goroutine and run have exited.
 func (m *Manager) Stop() {
 	if m == nil {
 		return
@@ -360,7 +360,6 @@ func (m *Manager) Stop() {
 	m.started = false
 	m.swept = false
 	m.cancel = nil
-	m.loopDone = nil
 	runCancel := m.activeRunCancel
 	runDone := m.activeRunDone
 	m.lifeMu.Unlock()
@@ -380,7 +379,6 @@ func (m *Manager) Stop() {
 }
 
 func (m *Manager) runLoop(ctx context.Context, done chan struct{}, gen uint64) {
-	defer close(done)
 	defer func() {
 		if r := recover(); r != nil {
 			m.logf("backup: scheduler loop recovered from panic: %v", r)
@@ -394,6 +392,7 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, gen uint64) {
 			m.nextRunAt = time.Time{}
 			m.mu.Unlock()
 		}
+		close(done)
 		m.lifeMu.Unlock()
 	}()
 
@@ -546,26 +545,31 @@ func validateTargetInventory(basePrefix string, targets []Target) error {
 	for i := 0; i < len(validPrefixes); i++ {
 		for j := i + 1; j < len(validPrefixes); j++ {
 			a, b := validPrefixes[i], validPrefixes[j]
-			if prefixInSnapshotsNamespace(a.prefix, b.prefix) {
-				return fmt.Errorf("backup: target %q prefix %q overlaps target %q snapshots namespace", b.name, b.prefix, a.name)
+			if ns, ok := prefixInManagedNamespace(a.prefix, b.prefix); ok {
+				return fmt.Errorf("backup: target %q prefix %q overlaps target %q %s namespace", b.name, b.prefix, a.name, ns)
 			}
-			if prefixInSnapshotsNamespace(b.prefix, a.prefix) {
-				return fmt.Errorf("backup: target %q prefix %q overlaps target %q snapshots namespace", a.name, a.prefix, b.name)
+			if ns, ok := prefixInManagedNamespace(b.prefix, a.prefix); ok {
+				return fmt.Errorf("backup: target %q prefix %q overlaps target %q %s namespace", a.name, a.prefix, b.name, ns)
 			}
 		}
 	}
 	return nil
 }
 
-func prefixInSnapshotsNamespace(parent, child string) bool {
+func prefixInManagedNamespace(parent, child string) (string, bool) {
 	if parent == child {
-		return false
+		return "", false
 	}
-	snapsPrefix := "snapshots"
-	if parent != "" {
-		snapsPrefix = parent + "/snapshots"
+	for _, ns := range []string{"snapshots", "objects"} {
+		managed := ns
+		if parent != "" {
+			managed = parent + "/" + ns
+		}
+		if child == managed || strings.HasPrefix(child, managed+"/") {
+			return ns, true
+		}
 	}
-	return child == snapsPrefix || strings.HasPrefix(child, snapsPrefix+"/")
+	return "", false
 }
 
 func (m *Manager) selectTargets(all []Target, onlyTarget string) []Target {
@@ -870,7 +874,7 @@ func (m *Manager) logGCSkipOnce() {
 	}
 	m.mu.Unlock()
 	if shouldLog {
-		m.logf("backup: skipping remote GC because backend does not implement ListBackend, DeleteBackend, ConditionalBackend, and GetWithETagBackend")
+		m.logf("backup: skipping remote GC because authoritative backend does not support ListBackend, DeleteBackend, ConditionalBackend, and routing-safe ETag reads")
 	}
 }
 
@@ -895,46 +899,36 @@ func snapshotLogicalBytes(manifest *objstore.SnapshotManifest) int64 {
 }
 
 func supportsGC(b objstore.Backend) bool {
-	if b == nil {
-		return false
-	}
-	_, okList := b.(objstore.ListBackend)
-	_, okDel := b.(objstore.DeleteBackend)
-	_, okCond := b.(objstore.ConditionalBackend)
-	_, okGetETag := b.(objstore.GetWithETagBackend)
-	return okList && okDel && okCond && okGetETag
-}
-
-func readPointerWithETag(ctx context.Context, b objstore.Backend, key string) ([]byte, string, bool, error) {
-	if rgwe, ok := b.(objstore.RoutedGetWithETagBackend); ok {
-		raw, etag, err := rgwe.GetWithETagRouted(ctx, key)
-		if !errors.Is(err, errors.ErrUnsupported) {
-			return raw, etag, true, err
-		}
-	}
-	if gwe, ok := b.(objstore.GetWithETagBackend); ok {
-		raw, etag, err := gwe.GetWithETag(ctx, key)
-		return raw, etag, true, err
-	}
-	return nil, "", false, nil
+	return objstore.SupportsFencedGC(b)
 }
 
 func (m *Manager) checkRemoteGCLease(ctx context.Context, fullPrefix string) error {
-	if _, okCond := m.opts.Backend.(objstore.ConditionalBackend); !okCond {
+	if !objstore.SupportsConditional(m.opts.Backend) || !objstore.SupportsAuthoritativeETagReads(m.opts.Backend) {
 		return nil
 	}
 	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
-	raw, _, supported, err := readPointerWithETag(ctx, m.opts.Backend, pointerKey)
-	if !supported {
-		return nil
-	}
+	raw, _, err := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey)
 	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) {
+		if errors.Is(err, objstore.ErrNotFound) || errors.Is(err, errors.ErrUnsupported) {
 			return nil
 		}
 		return fmt.Errorf("read current manifest %q: %w", pointerKey, err)
 	}
 	return checkActiveRemoteGCLease(raw, time.Now().UTC())
+}
+
+func prevManifestMatchesRemotePointer(raw []byte, prev *objstore.SnapshotManifest) bool {
+	if prev == nil || len(raw) == 0 {
+		return false
+	}
+	var cur objstore.SnapshotManifest
+	if err := json.Unmarshal(raw, &cur); err != nil {
+		return false
+	}
+	return cur.SnapshotID != "" &&
+		cur.SnapshotID == prev.SnapshotID &&
+		cur.MetaFile == prev.MetaFile &&
+		cur.MetaSHA256 == prev.MetaSHA256
 }
 
 func checkActiveRemoteGCLease(raw []byte, now time.Time) error {
@@ -961,41 +955,46 @@ func checkActiveRemoteGCLease(raw []byte, now time.Time) error {
 }
 
 func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
+	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
 	cb, okCond := m.opts.Backend.(objstore.ConditionalBackend)
-	_, okGWE := m.opts.Backend.(objstore.GetWithETagBackend)
-	_, okRGWE := m.opts.Backend.(objstore.RoutedGetWithETagBackend)
-	if !okCond || (!okGWE && !okRGWE) {
-		return objstore.PublishIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, prev, opts)
+	if !okCond || !objstore.SupportsConditional(m.opts.Backend) || !objstore.SupportsAuthoritativeETagReads(m.opts.Backend) {
+		return m.publishUnconditional(ctx, localDir, fullPrefix, pointerKey, prev, opts)
 	}
 
-	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
 	var lastErr error
 	for attempt := 0; attempt < maxPublishCASRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		var expectedETag string
-		raw, etag, supported, getErr := readPointerWithETag(ctx, m.opts.Backend, pointerKey)
-		if !supported {
-			return objstore.PublishIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, prev, opts)
-		}
-		if getErr == nil {
-			if leaseErr := checkActiveRemoteGCLease(raw, time.Now().UTC()); leaseErr != nil {
-				return nil, leaseErr
-			}
-			expectedETag = etag
-		} else if !errors.Is(getErr, objstore.ErrNotFound) {
-			return nil, fmt.Errorf("read current manifest etag %q: %w", pointerKey, getErr)
-		}
-
-		// On retry after a pointer CAS conflict, clear prev and verify remote
-		// object presence so any objects swept by an intervening GC are re-staged.
 		attemptPrev := prev
 		attemptOpts := opts
 		if attempt > 0 {
 			attemptPrev = nil
 			attemptOpts.VerifyPriorObjects = true
 		}
+
+		raw, etag, getErr := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey)
+		if errors.Is(getErr, errors.ErrUnsupported) {
+			return m.publishUnconditional(ctx, localDir, fullPrefix, pointerKey, prev, opts)
+		}
+		if getErr == nil {
+			if leaseErr := checkActiveRemoteGCLease(raw, time.Now().UTC()); leaseErr != nil {
+				return nil, leaseErr
+			}
+			expectedETag = etag
+			if attemptPrev != nil && !prevManifestMatchesRemotePointer(raw, attemptPrev) {
+				// Remote pointer changed (e.g. external writer + GC); discard
+				// cached prevManifest so deleted objects are never reused.
+				attemptPrev = nil
+			}
+		} else if errors.Is(getErr, objstore.ErrNotFound) {
+			// Remote pointer does not exist; never trust cached prevManifest.
+			attemptPrev = nil
+		} else {
+			return nil, fmt.Errorf("read current manifest etag %q: %w", pointerKey, getErr)
+		}
+
 		manifest, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, attemptPrev, attemptOpts)
 		if err != nil {
 			return nil, err
@@ -1004,7 +1003,7 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 			if errors.Is(err, objstore.ErrPreconditionFailed) && attempt+1 < maxPublishCASRetries {
 				// Re-check whether the conflict was caused by an active GC lease;
 				// if so, fail immediately instead of fighting GC.
-				if curRaw, _, ok, rErr := readPointerWithETag(ctx, m.opts.Backend, pointerKey); ok && rErr == nil {
+				if curRaw, _, rErr := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey); rErr == nil {
 					if leaseErr := checkActiveRemoteGCLease(curRaw, time.Now().UTC()); leaseErr != nil {
 						return nil, leaseErr
 					}
@@ -1017,6 +1016,21 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 		return manifest, nil
 	}
 	return nil, lastErr
+}
+
+func (m *Manager) publishUnconditional(ctx context.Context, localDir, fullPrefix, pointerKey string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
+	if prev != nil {
+		raw, err := m.opts.Backend.Get(ctx, pointerKey)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			prev = nil
+		} else if !prevManifestMatchesRemotePointer(raw, prev) {
+			prev = nil
+		}
+	}
+	return objstore.PublishIncrementalSnapshot(ctx, nil, localDir, m.opts.Backend, fullPrefix, prev, opts)
 }
 
 func validateAndNormalizePrefix(raw string) (string, error) {

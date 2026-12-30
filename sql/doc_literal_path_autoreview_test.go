@@ -6668,6 +6668,45 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("3-level nested BSON NULL short-circuit got %q, want NULL", gotShortCircuit.String)
 		}
 
+		// PRRT_kwDOWSOVKs7KZvOV: fused nested BSON JSON_EXTRACT preserves JSON
+		// parsing of BSON Binary payloads at "$" and nested paths while keeping
+		// explicit "$binary" wrapper traversal.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_bin_extract",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_bin_extract: %v", err)
+		}
+		binCol, _ := mgr.OpenCollection("ar_bson_bin_extract")
+		binRaw, err := bson.Marshal(bson.D{
+			{Key: "obj", Value: bson.D{
+				{Key: "payload", Value: bson.Binary{Subtype: 0x00, Data: []byte(`{"k":1}`)}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("marshal binRaw: %v", err)
+		}
+		if _, err := binCol.Insert([]byte("b1"), binRaw); err != nil {
+			t.Fatalf("insert binRaw: %v", err)
+		}
+		var fusedRootK, projRootK, fusedNestedK, projNestedK int64
+		var binSubType string
+		if err := db.QueryRow(`
+			SELECT
+				JSON_EXTRACT(JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj.payload'), '$'), '$.k'),
+				JSON_EXTRACT(JSON_EXTRACT(sub.p, '$'), '$.k'),
+				JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj'), '$.payload.k'),
+				JSON_EXTRACT(sub.o, '$.payload.k'),
+				JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj.payload'), '$.$binary.subType')
+			FROM ar_bson_bin_extract,
+			LATERAL (SELECT JSON_EXTRACT(_doc, '$.obj') AS o, JSON_EXTRACT(_doc, '$.obj.payload') AS p) AS sub
+		`).Scan(&fusedRootK, &projRootK, &fusedNestedK, &projNestedK, &binSubType); err != nil {
+			t.Fatalf("fused BSON binary JSON_EXTRACT query failed: %v", err)
+		}
+		if fusedRootK != 1 || projRootK != 1 || fusedNestedK != 1 || projNestedK != 1 || binSubType != "00" {
+			t.Fatalf("BSON binary JSON_EXTRACT mismatch: fusedRootK=%d projRootK=%d fusedNestedK=%d projNestedK=%d subType=%q", fusedRootK, projRootK, fusedNestedK, projNestedK, binSubType)
+		}
+
 		// UPDATE RETURNING raw-BSON demand alignment (WHERE uses _doc, RETURNING only id).
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 			Name:    "ar_upd_ret_bson_align",

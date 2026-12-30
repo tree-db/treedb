@@ -1601,5 +1601,80 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if err != nil || len(resOne.Rows) != 4 {
 			t.Fatalf("indexed raw-doc query under single-doc budget %d (docLen=%d) got (rows=%d, err=%v), want (4, nil)", oneDocBudget, docLen, len(resOne.Rows), err)
 		}
+
+		// (d) PRRT_kwDOWSOVKs7KZvOK: VisitRowsWithIndexes applies MaxRawDocBytes
+		//     AFTER ResidualFilter/RLS so oversized filtered-out rows do not abort
+		//     qualifying smaller rows.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_postfilter_cap",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_postfilter_cap: %v", err)
+		}
+		pfCol, _ := mgr.OpenCollection("ar_postfilter_cap")
+		if _, err := pfCol.CreateIndex(collections.IndexDefinition{
+			Name:      "idx_grp",
+			Field:     "grp",
+			ValueType: collections.IndexValueBSONOrderedV2,
+		}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		bigFiltered, _ := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "grp", Value: "g"},
+			{Key: "pad", Value: strings.Repeat("X", 10<<10)},
+		})
+		smallMatch, _ := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(2)},
+			{Key: "grp", Value: "g"},
+			{Key: "pad", Value: strings.Repeat("Y", 256)},
+		})
+		_, _ = pfCol.Insert([]byte("f0"), bigFiltered)
+		_, _ = pfCol.Insert([]byte("f1"), smallMatch)
+		var pfVisited []int64
+		if _, err := pfCol.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			ResidualFilter: &collections.IndexPartialFilter{
+				Conditions: []collections.IndexPartialCondition{{Field: "id", Op: collections.IndexPartialOpEq, Value: int64(2)}},
+			},
+			IncludeRawDoc:  true,
+			MaxRawDocBytes: 2048,
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			pfVisited = append(pfVisited, r.Values[0].Int64)
+			return true, nil
+		}); err != nil || len(pfVisited) != 1 || pfVisited[0] != 2 {
+			t.Fatalf("VisitRowsWithIndexes post-filter MaxRawDocBytes got (visited=%v, err=%v), want ([2], nil)", pfVisited, err)
+		}
+
+		// (e) PRRT_kwDOWSOVKs7KZvOX: indexed scan carries staged memory into finalization
+		//     so staged tuples + cloned ORDER BY sort keys share one MaxMemoryBytes cap.
+		//     4 docs × ~5KB = ~20KB staged, + ~20KB cloned sort keys = ~40KB total:
+		//     fits separately under 28KB, must fail together with ErrMemoryLimitExceeded.
+		sortBudget := 4*docLen + 8192
+		if sortBudget >= 8*docLen {
+			t.Fatalf("unexpected docLen=%d", docLen)
+		}
+		sortPlan := query.QueryPlan{
+			CollectionName: "ar_ptr_budget",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.Gt(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.id"))), query.Lit(query.Int64Value(0))),
+			),
+			OrderBy: []query.OrderBySpec{{Expr: query.Field("pad"), Desc: true}},
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+			},
+		}
+		cpSort, err := query.Compile(col, mgr, sortPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: sortBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile staged+sort budget plan: %v", err)
+		}
+		if _, err := cpSort.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("staged+sort under combined budget %d (4*docLen=%d) err = %v, want ErrMemoryLimitExceeded", sortBudget, 4*docLen, err)
+		}
 	})
 }

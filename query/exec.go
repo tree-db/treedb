@@ -2794,9 +2794,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	}
 
 	if pushedOffsetLimit {
-		return cp.finalizeStagedRows(ctx, staged, false, stats)
+		return cp.finalizeStagedRowsWithBaseMem(ctx, staged, false, stagedMem, stats)
 	}
-	return cp.finishStagedPipeline(ctx, staged, stats)
+	return cp.finishStagedPipelineWithBaseMem(ctx, staged, stagedMem, stats)
 }
 
 // --- Route 6: Parallel Projected Scan ---
@@ -3322,6 +3322,10 @@ func (cp *CompiledPlan) execParallelGroupBy(
 // --- Shared Post-Processing Pipeline ---
 
 func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stagedRow, stats *ExecutionStats) ([]Row, error) {
+	return cp.finishStagedPipelineWithBaseMem(ctx, staged, 0, stats)
+}
+
+func (cp *CompiledPlan) finishStagedPipelineWithBaseMem(ctx context.Context, staged []stagedRow, baseMem int64, stats *ExecutionStats) ([]Row, error) {
 	var postMat *collections.StoredDocumentJSONMaterializer
 	if cp.col != nil && cp.col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatTemplateV1 {
 		var mErr error
@@ -3337,10 +3341,24 @@ func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stage
 		if err != nil {
 			return nil, err
 		}
+		baseMem = 0
+		for i := range staged {
+			baseMem += int64(len(staged[i].id)) + int64(len(staged[i].doc)) + int64(len(staged[i].tuple))*valueElemSize
+			for _, tv := range staged[i].tuple {
+				baseMem += ValueApproxBytes(tv)
+			}
+		}
 	}
 
 	if cp.hasGroupBy {
 		maxMem := cp.opts.effectiveMaxMemoryBytes()
+		groupMaxMem := maxMem
+		if maxMem > 0 && baseMem > 0 {
+			groupMaxMem = maxMem - baseMem
+			if groupMaxMem <= 0 {
+				return nil, ErrMemoryLimitExceeded
+			}
+		}
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
 		if cap(scratch.GroupKeys) < len(cp.groupKeys) {
@@ -3348,7 +3366,7 @@ func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stage
 		} else {
 			scratch.GroupKeys = scratch.GroupKeys[:len(cp.groupKeys)]
 		}
-		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem, nil)
+		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, groupMaxMem, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -3366,13 +3384,13 @@ func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stage
 			scratch.RowArena.Reset()
 		}
 		stats.GroupsCreated = int64(len(tbl.entries))
-		if tbl.memoryUsed() > stats.MemoryBytesUsed {
-			stats.MemoryBytesUsed = tbl.memoryUsed()
+		if baseMem+tbl.memoryUsed() > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = baseMem + tbl.memoryUsed()
 		}
 		return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
 	}
 
-	return cp.finalizeStagedRows(ctx, staged, true, stats)
+	return cp.finalizeStagedRowsWithBaseMem(ctx, staged, true, baseMem, stats)
 }
 
 type topKGroupEntry struct {
@@ -3734,10 +3752,18 @@ func (cp *CompiledPlan) emitGroupedRows(ctx context.Context, filtered [][]Value,
 }
 
 func (cp *CompiledPlan) finalizeStagedRows(ctx context.Context, staged []stagedRow, applyOffsetLimit bool, stats *ExecutionStats) ([]Row, error) {
-	return cp.finalizeStagedRowsSkipOrder(ctx, staged, applyOffsetLimit, false, stats)
+	return cp.finalizeStagedRowsSkipOrderWithBaseMem(ctx, staged, applyOffsetLimit, false, 0, stats)
+}
+
+func (cp *CompiledPlan) finalizeStagedRowsWithBaseMem(ctx context.Context, staged []stagedRow, applyOffsetLimit bool, baseMem int64, stats *ExecutionStats) ([]Row, error) {
+	return cp.finalizeStagedRowsSkipOrderWithBaseMem(ctx, staged, applyOffsetLimit, false, baseMem, stats)
 }
 
 func (cp *CompiledPlan) finalizeStagedRowsSkipOrder(ctx context.Context, staged []stagedRow, applyOffsetLimit bool, skipOrderBy bool, stats *ExecutionStats) ([]Row, error) {
+	return cp.finalizeStagedRowsSkipOrderWithBaseMem(ctx, staged, applyOffsetLimit, skipOrderBy, 0, stats)
+}
+
+func (cp *CompiledPlan) finalizeStagedRowsSkipOrderWithBaseMem(ctx context.Context, staged []stagedRow, applyOffsetLimit bool, skipOrderBy bool, baseMem int64, stats *ExecutionStats) ([]Row, error) {
 	var postMat *collections.StoredDocumentJSONMaterializer
 	if cp.col != nil && cp.col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatTemplateV1 {
 		var mErr error
@@ -3774,10 +3800,13 @@ func (cp *CompiledPlan) finalizeStagedRowsSkipOrder(ctx context.Context, staged 
 				scratch.RowArena.Reset()
 			}
 			sortMem += rowBytes
-			if maxMem > 0 && sortMem > maxMem {
+			if maxMem > 0 && baseMem+sortMem > maxMem {
 				return nil, ErrMemoryLimitExceeded
 			}
 			keys[i] = k
+		}
+		if stats != nil && baseMem+sortMem > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = baseMem + sortMem
 		}
 		idxs := make([]int, len(staged))
 		for i := range idxs {
@@ -3881,7 +3910,7 @@ func (cp *CompiledPlan) finalizeStagedRowsSkipOrder(ctx context.Context, staged 
 			distinctSeen[h] = append(distinctSeen[h], vals)
 		}
 		outMem += rowBytes
-		if maxMem > 0 && outMem > maxMem {
+		if maxMem > 0 && baseMem+outMem > maxMem {
 			return nil, ErrMemoryLimitExceeded
 		}
 
@@ -3897,8 +3926,8 @@ func (cp *CompiledPlan) finalizeStagedRowsSkipOrder(ctx context.Context, staged 
 			Score:    r.score,
 		})
 	}
-	if stats != nil && outMem > stats.MemoryBytesUsed {
-		stats.MemoryBytesUsed = outMem
+	if stats != nil && baseMem+outMem > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = baseMem + outMem
 	}
 
 	if applyOffsetLimit {

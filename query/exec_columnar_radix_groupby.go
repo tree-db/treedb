@@ -5351,7 +5351,19 @@ func (w *radixPhase1Worker) flushLocalPreAggDictPart(
 	if hasPreHashes {
 		preHashes = preHashes[:dictLen]
 	} else {
-		dHashes, dGen, dCurGen, useDictHash = w.prepareDictHashes(dictLen, budget)
+		hashBudget := budget
+		if hashBudget >= 0 {
+			buckets := len(lp.slotMeta)
+			if lp.isFlatI64 {
+				buckets = len(lp.flatI64)
+			}
+			if used := plan.localPreAggBytes(buckets, lp.maxEntries); used >= hashBudget {
+				hashBudget = 0
+			} else {
+				hashBudget -= used
+			}
+		}
+		dHashes, dGen, dCurGen, useDictHash = w.prepareDictHashes(dictLen, hashBudget)
 	}
 	cursors := w.initVarCursors(len(w.bufs))
 	cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
@@ -20116,33 +20128,63 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		}
 	}
 
+	// Reserve a bounded slice of the Phase-1 budget for worker pre-aggregation
+	// buffers (dictCounts, dictAggs, dictGen/Active/Hashes, localPreAgg) BEFORE
+	// fitting either zero-copy or compact staging so live pre-agg buffers and
+	// oversized admissions cannot together exceed maxMem.
+	var preAggMemCap int64
+	if maxMem > 0 && allowOptionalDictReserve {
+		preAggMemCap = maxMem / 8
+		remForPreAgg := maxMem - dictPinCap - selMemCap - lutMemCap
+		if remForPreAgg < 0 {
+			remForPreAgg = 0
+		}
+		if preAggMemCap > remForPreAgg {
+			preAggMemCap = remForPreAgg
+		}
+		if preAggMemCap > 0 && store.spillTrigger > 0 {
+			if reduced := store.spillTrigger - preAggMemCap; reduced >= 4096 {
+				store.spillTrigger = reduced
+			} else if maxMem/4 >= 1024 {
+				store.spillTrigger = maxMem / 4
+			} else {
+				store.spillTrigger = 1024
+			}
+		}
+	}
+
 	// Phase 1: Parallel scan & radix partitioning into hash-disjoint partitions.
 	var (
 		disableDictLUTs = !allowOptionalDictReserve && maxMem > 0
 		oversizeMem     atomic.Int64
 		oversizeCap     int64
 	)
-	phase1Reserved := dictPinCap + lutMemCap + selMemCap
+	phase1Reserved := dictPinCap + lutMemCap + selMemCap + preAggMemCap
 	var zeroCopyMaxSlab int
 	if allowOptionalDictReserve {
 		zeroCopyMaxSlab = chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, phase1Reserved)
 	}
 	if maxMem > 0 && zeroCopyMaxSlab == 0 {
 		// Fit compact staging + Phase-1 reserves + spill trigger strictly within
-		// maxMem. Before failing closed, retry with optional dictionary reserves
-		// (LUTs, then dictionary pinning) disabled so tight budgets still run on
-		// bounded no-LUT filtering and inline string records.
+		// maxMem. Before failing closed, retry with optional reserves
+		// (pre-aggregation, LUTs, then dictionary pinning) disabled so tight
+		// budgets still run on bounded no-LUT filtering and inline string records.
 		effWorkers, effTrigger, fitErr := fitRadixCompactPhase1Budget(maxMem, store.spillTrigger, phase1Reserved, workers, activeParts, workerBufBytes)
+		if fitErr != nil && preAggMemCap > 0 {
+			preAggMemCap = 0
+			phase1Reserved = dictPinCap + lutMemCap + selMemCap
+			effWorkers, effTrigger, fitErr = fitRadixCompactPhase1Budget(maxMem, store.spillTrigger, phase1Reserved, workers, activeParts, workerBufBytes)
+		}
 		if fitErr != nil && lutMemCap > 0 {
 			lutMemCap = 0
 			disableDictLUTs = true
-			phase1Reserved = dictPinCap + selMemCap
+			phase1Reserved = dictPinCap + selMemCap + preAggMemCap
 			effWorkers, effTrigger, fitErr = fitRadixCompactPhase1Budget(maxMem, store.spillTrigger, phase1Reserved, workers, activeParts, workerBufBytes)
 		}
 		if fitErr != nil && dictPinCap > 0 {
 			dictPinCap = 0
 			dictReg = nil
-			phase1Reserved = lutMemCap + selMemCap
+			phase1Reserved = lutMemCap + selMemCap + preAggMemCap
 			effWorkers, effTrigger, fitErr = fitRadixCompactPhase1Budget(maxMem, store.spillTrigger, phase1Reserved, workers, activeParts, workerBufBytes)
 		}
 		if fitErr != nil {
@@ -20394,7 +20436,11 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 
 		perWorkerPreAggBudget := int64(-1)
 		if maxMem > 0 {
-			perWorkerPreAggBudget = maxMem / int64(8*workers)
+			if preAggMemCap > 0 {
+				perWorkerPreAggBudget = preAggMemCap / int64(workers)
+			} else {
+				perWorkerPreAggBudget = 0
+			}
 		}
 
 		allPredsTrue := hasFastFilter && allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics)

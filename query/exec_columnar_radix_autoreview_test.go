@@ -3703,4 +3703,113 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		}
 		wWaiter.releaseOversizePart(1)
 	})
+
+	// 17. Phase-1 pre-aggregation memory (preAggMemCap = maxMem/8) is reserved
+	//     BEFORE fitting staging/oversizeCap so live worker dictCounts buffers
+	//     plus oversized admissions cannot push Phase 1 above maxMem; retrying
+	//     with allowOptionalDictReserve=false sheds preAggMemCap (disabling
+	//     pre-agg buffers) so records fitting the reclaimed budget succeed.
+	t.Run("Phase1PreAggReservedInOversizeCap", func(t *testing.T) {
+		const (
+			paMaxMem    = int64(32 << 10) // 32 KiB
+			paWorkers   = 1
+			paParts     = 2
+			paWorkerBuf = 4096 // compactStaging = 8 KiB
+		)
+		// With allowOptionalDictReserve=true:
+		//   dictPinCap = 8 KiB, preAggMemCap = 4 KiB => phase1Reserved = 12 KiB
+		//   oversizeCap = 32 - 8 - 12 = 12 KiB.
+		// A 14 KiB dictionary entry would have fit if preAggMemCap were omitted
+		// (16 KiB) while dictCounts is live, so attempt 1 MUST return
+		// errRadixOversizeAdmission, and full execRadixGroupByPass retry
+		// (allowOptionalDictReserve=false => preAggMemCap=0, oversizeCap=24 KiB)
+		// MUST succeed. A 26 KiB entry MUST still fail closed.
+		buildPlan := func(name string, bigLen int) (*CompiledPlan, *radixGroupByPlan, func()) {
+			d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatalf("%s: open treedb: %v", name, err)
+			}
+			mgr := collections.NewCollectionManager(d)
+			var colOpts collections.CollectionOptions
+			if err := json.Unmarshal([]byte(`{
+				"document_format": "json",
+				"primary_layout": "row",
+				"column_sidecars": {
+					"profile_support": "benchmark-relaxed",
+					"columns": [
+						{"name": "k", "path": "k", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"}
+					]
+				}
+			}`), &colOpts); err != nil {
+				t.Fatalf("%s: unmarshal colOpts: %v", name, err)
+			}
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: name, Options: colOpts}); err != nil {
+				t.Fatalf("%s: CreateCollection: %v", name, err)
+			}
+			col, err := mgr.OpenCollection(name)
+			if err != nil {
+				t.Fatalf("%s: OpenCollection: %v", name, err)
+			}
+			// Populate 128 dictionary entries (dictCounts = 1 KiB <= 4 KiB preAgg budget)
+			// plus one oversized entry of bigLen bytes.
+			for i := 0; i < 127; i++ {
+				if _, err := col.Insert([]byte(fmt.Sprintf("r%03d", i)), []byte(fmt.Sprintf(`{"k":"key_%03d"}`, i))); err != nil {
+					t.Fatalf("%s: Insert small %d: %v", name, i, err)
+				}
+			}
+			if _, err := col.Insert([]byte("rbig"), []byte(fmt.Sprintf(`{"k":%q}`, strings.Repeat("p", bigLen)))); err != nil {
+				t.Fatalf("%s: Insert big: %v", name, err)
+			}
+			if err := col.Flush(); err != nil {
+				t.Fatalf("%s: Flush: %v", name, err)
+			}
+			cp, err := Compile(col, mgr, QueryPlan{
+				CollectionName: name,
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+					Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+				},
+			}, QueryOptions{NullSemantics: NullSemanticsSQL, MaxMemoryBytes: paMaxMem})
+			if err != nil {
+				t.Fatalf("%s: Compile: %v", name, err)
+			}
+			rg, ok := cp.compileRadixGroupByPlan()
+			if !ok || !rg.dictPreAggStr {
+				t.Fatalf("%s: expected dictPreAggStr radix plan, got ok=%v dictPreAggStr=%v", name, ok, rg != nil && rg.dictPreAggStr)
+			}
+			return cp, rg, func() {
+				_ = mgr.Close()
+				_ = d.Close()
+				cleanup()
+			}
+		}
+
+		cp14, rg14, clean14 := buildPlan("preagg_oversize_14k", 14<<10)
+		defer clean14()
+		var sc atomic.Int64
+		var stats ExecutionStats
+		_, _, _, attempt1Err := cp14.execRadixGroupByPassWithDictReserve(
+			context.Background(), rg14, paWorkers, paMaxMem, 0, paParts, paWorkerBuf,
+			0, radixOutAll, 0, 0, false, true, &sc, &stats,
+		)
+		if !errors.Is(attempt1Err, errRadixOversizeAdmission) {
+			t.Fatalf("attempt 1 with live preAggMemCap reserved and 14 KiB entry: err=%v, want errRadixOversizeAdmission", attempt1Err)
+		}
+		rows, used, _, retryErr := cp14.execRadixGroupByPass(
+			context.Background(), rg14, paWorkers, paMaxMem, 0, paParts, paWorkerBuf,
+			0, radixOutAll, 0, 0, false, &stats,
+		)
+		if retryErr != nil || !used || len(rows) != 128 {
+			t.Fatalf("retry shedding preAggMemCap on 14 KiB entry: used=%v len=%d err=%v, want used=true len=128 err=nil", used, len(rows), retryErr)
+		}
+
+		cp26, rg26, clean26 := buildPlan("preagg_oversize_26k", 26<<10)
+		defer clean26()
+		if _, _, _, err := cp26.execRadixGroupByPass(
+			context.Background(), rg26, paWorkers, paMaxMem, 0, paParts, paWorkerBuf,
+			0, radixOutAll, 0, 0, false, &stats,
+		); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("26 KiB entry exceeding reclaimed compact cap: err=%v, want ErrMemoryLimitExceeded", err)
+		}
+	})
 }

@@ -20678,7 +20678,11 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 	var selMemCap int64
 	phase1Workers, selChunkCap, selMemCap, err := planRadixSelectionBudget(maxMem, phase1Workers, needsSelection)
 	if err != nil {
-		return nil, false, false, err
+		// Fall back to the general executor when the pre-scan radix selection
+		// budget cannot fit even one row index: a filter that prunes every part
+		// before any batch callback can still return an empty result without
+		// allocating a group table, while surviving batches still enforce maxMem.
+		return nil, false, false, nil
 	}
 	if selMemCap > 0 && store.spillTrigger > 0 {
 		if reduced := store.spillTrigger - selMemCap; reduced >= 4096 {

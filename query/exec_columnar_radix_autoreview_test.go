@@ -4735,3 +4735,78 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		}
 	})
 }
+
+func TestRadixSelectionBudget_TinyBudgetPrunedQueryFallsBack(t *testing.T) {
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "grp", "path": "grp", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "val", "path": "val", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal options: %v", err)
+	}
+	meta := collections.CollectionMeta{
+		Name:    "radix_tiny_budget_pruned",
+		Options: colOpts,
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const nRows = 128
+	ids := make([][]byte, nRows)
+	docs := make([][]byte, nRows)
+	for i := 0; i < nRows; i++ {
+		ids[i] = []byte(fmt.Sprintf("r%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"grp":%d,"val":%d}`, i%8, i+1))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	plan := QueryPlan{
+		CollectionName: meta.Name,
+		Filter:         Gt(Field("val"), Lit(Int64Value(999999))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+	}
+	// Budget below 64B cannot fit even 1 selection index in maxMem/8 on 64-bit,
+	// so the radix pre-scan admission must fall back to the general executor,
+	// which prunes every part via zone maps and returns 0 rows cleanly.
+	cp, err := Compile(col, mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		MaxMemoryBytes: 32,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute pruned query with 32B budget: %v", err)
+	}
+	if len(res.Rows) != 0 {
+		t.Fatalf("got %d rows, want 0", len(res.Rows))
+	}
+}

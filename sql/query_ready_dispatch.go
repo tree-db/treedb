@@ -203,6 +203,9 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 				<-wait.done
 			}
 			if wait.err != nil {
+				if h.col != nil && h.col.ColumnAssetCipherPolicyStamp() != curKey.cipherStamp {
+					continue
+				}
 				return nil, nil, wait.err
 			}
 			continue
@@ -269,6 +272,11 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 			delete(h.qrInflight, curKey)
 		}
 		if buildErr != nil {
+			if !h.qrRetiring && h.col != nil && h.col.ColumnAssetCipherPolicyStamp() != curKey.cipherStamp {
+				close(build.done)
+				h.qrMu.Unlock()
+				continue
+			}
 			build.err = buildErr
 			close(build.done)
 			h.qrMu.Unlock()

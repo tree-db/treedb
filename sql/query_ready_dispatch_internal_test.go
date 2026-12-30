@@ -515,3 +515,134 @@ func TestSQLQueryReadyStaleCipherStampNotTreatedAsWarm(t *testing.T) {
 		t.Fatal("wide-table query after cipher change unexpectedly rebuilt QRBG")
 	}
 }
+
+func TestSQLQueryReadyFailedBuildAndWaiterRetryOnCipherPolicyChange(t *testing.T) {
+	t.Run("policy_change_retries_builder_and_same_key_waiter", func(t *testing.T) {
+		dir, h, cleanup := openInternalQRDispatchHandle(t)
+		defer cleanup()
+
+		fcB := makeInternalTestFrameCipher(t, 305, 0x45)
+		defer collections.UnregisterColumnAssetCipher(dir)
+
+		stampA := h.col.ColumnAssetCipherPolicyStamp()
+		started1 := make(chan struct{})
+		release1 := make(chan struct{})
+		staleErr := errors.New("stale policy read failure")
+
+		var calls atomic.Int32
+		h.qrPrepareHook = func(buildCtx context.Context, opts collections.QueryReadyColumnPreparationOptions) (*collections.QueryReadyColumnPreparedGeneration, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(started1)
+				<-release1
+				return nil, staleErr
+			}
+			return h.col.PrepareQueryReadyColumnGeneration(buildCtx, opts)
+		}
+
+		type res struct {
+			prep *collections.QueryReadyColumnPreparedGeneration
+			rel  func()
+			err  error
+		}
+		builderCh := make(chan res, 1)
+		go func() {
+			p, r, e := h.acquireQueryReadyPrepared(context.Background(), 0)
+			builderCh <- res{p, r, e}
+		}()
+		<-started1
+
+		// Launch a concurrent waiter while stampA is still active so it joins
+		// the exact same-key in-flight build.
+		waiterCh := make(chan res, 1)
+		go func() {
+			p, r, e := h.acquireQueryReadyPrepared(context.Background(), 0)
+			waiterCh <- res{p, r, e}
+		}()
+		time.Sleep(50 * time.Millisecond)
+
+		// Change the handle cipher policy while attempt 1 is in flight, then
+		// let attempt 1 fail with staleErr.
+		collections.RegisterColumnAssetCipher(dir, fcB)
+		stampB := h.col.ColumnAssetCipherPolicyStamp()
+		if stampB == stampA {
+			close(release1)
+			t.Fatal("expected distinct stampB")
+		}
+		close(release1)
+
+		b := <-builderCh
+		w := <-waiterCh
+		if b.err != nil || w.err != nil {
+			if b.rel != nil {
+				b.rel()
+			}
+			if w.rel != nil {
+				w.rel()
+			}
+			t.Fatalf("expected both builder and same-key waiter to retry and succeed under stampB: builder=%v waiter=%v", b.err, w.err)
+		}
+		defer b.rel()
+		defer w.rel()
+
+		if b.prep == nil || w.prep == nil {
+			t.Fatalf("expected non-nil prepared generations: builder=%v waiter=%v", b.prep, w.prep)
+		}
+		if b.prep != w.prep {
+			t.Fatalf("expected builder and waiter to share the single published stampB generation")
+		}
+		if b.prep.CipherPolicyStamp() != stampB {
+			t.Fatalf("expected published stampB=%+v, got %+v", stampB, b.prep.CipherPolicyStamp())
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected exactly 2 build attempts (1 failed under stampA + 1 succeeded under stampB), got %d", calls.Load())
+		}
+	})
+
+	t.Run("unchanged_policy_propagates_error_without_retrying", func(t *testing.T) {
+		_, h, cleanup := openInternalQRDispatchHandle(t)
+		defer cleanup()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		permErr := errors.New("permanent prepare failure")
+
+		var calls atomic.Int32
+		h.qrPrepareHook = func(buildCtx context.Context, opts collections.QueryReadyColumnPreparationOptions) (*collections.QueryReadyColumnPreparedGeneration, error) {
+			calls.Add(1)
+			close(started)
+			<-release
+			return nil, permErr
+		}
+
+		builderErrCh := make(chan error, 1)
+		go func() {
+			_, r, e := h.acquireQueryReadyPrepared(context.Background(), 0)
+			if r != nil {
+				r()
+			}
+			builderErrCh <- e
+		}()
+		<-started
+
+		waiterErrCh := make(chan error, 1)
+		go func() {
+			_, r, e := h.acquireQueryReadyPrepared(context.Background(), 0)
+			if r != nil {
+				r()
+			}
+			waiterErrCh <- e
+		}()
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+
+		bErr := <-builderErrCh
+		wErr := <-waiterErrCh
+		if !errors.Is(bErr, permErr) || !errors.Is(wErr, permErr) {
+			t.Fatalf("expected permanent error propagated to both builder and waiter: builder=%v waiter=%v", bErr, wErr)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected exactly 1 build attempt without retry, got %d", calls.Load())
+		}
+	})
+}

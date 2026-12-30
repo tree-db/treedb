@@ -16,6 +16,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
@@ -1595,5 +1596,114 @@ func TestQueryReadySQLSkipsColdWideTableQRBG(t *testing.T) {
 	if hits2+misses2 <= beforeSixHits+beforeSixMisses {
 		t.Fatalf("expected 6-column distinct-name/path table (<12 declared columns) to use QueryReady cache, before=(%d,%d) after=(%d,%d)",
 			beforeSixHits, beforeSixMisses, hits2, misses2)
+	}
+}
+
+func TestSQLQueryReadyCacheInvalidatesOnExplicitCipherUnregister(t *testing.T) {
+	fx := qrdOpenBlueskyFixture(t, false, 1)
+	defer func() { _ = fx.closeDB() }()
+
+	connector := tdbsql.NewConnector(fx.mgr)
+	defer func() { _ = connector.Close() }()
+	db := stdsql.OpenDB(connector)
+	defer func() { _ = db.Close() }()
+
+	ctx := context.Background()
+	var key [crypto.AES256KeySize]byte
+	for i := range key {
+		key[i] = byte(0x5a ^ i)
+	}
+	kr, err := crypto.NewSingleKeyRing(1, key[:])
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing: %v", err)
+	}
+	fc, err := crypto.NewFrameCipher(kr)
+	if err != nil {
+		t.Fatalf("NewFrameCipher: %v", err)
+	}
+
+	// Register an explicit column-asset cipher on the fixture's root dir so the
+	// first SQL query prepares and caches an encrypted QueryReady generation.
+	collections.RegisterColumnAssetCipher(fx.dir, fc)
+	regActive := true
+	defer func() {
+		if regActive {
+			collections.UnregisterColumnAssetCipher(fx.dir)
+		}
+	}()
+
+	const q = `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC, event ASC`
+	runQuery := func() [][2]any {
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("QueryContext: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var out [][2]any
+		for rows.Next() {
+			var ev stdsql.NullString
+			var cnt int64
+			if err := rows.Scan(&ev, &cnt); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			out = append(out, [2]any{ev.String, cnt})
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		return out
+	}
+
+	tokBefore, err := fx.col.CaptureStateToken()
+	if err != nil {
+		t.Fatalf("CaptureStateToken(before): %v", err)
+	}
+	stampBefore := fx.col.ColumnAssetCipherPolicyStamp()
+
+	want := runQuery()
+	if len(want) == 0 {
+		t.Fatal("expected non-empty SQL query-ready results")
+	}
+	h1, m1 := connector.QueryReadyCacheStats()
+	if m1 != 1 {
+		t.Fatalf("expected initial SQL QueryReady miss=1, got hits=%d misses=%d", h1, m1)
+	}
+
+	// Second query under the same cipher stamp must hit the cached prepared generation.
+	gotHit := runQuery()
+	if !reflect.DeepEqual(gotHit, want) {
+		t.Fatalf("cached query mismatch: got=%v want=%v", gotHit, want)
+	}
+	h2, m2 := connector.QueryReadyCacheStats()
+	if h2 != h1+1 || m2 != m1 {
+		t.Fatalf("expected warm SQL QueryReady cache hit, before=(%d,%d) after=(%d,%d)", h1, m1, h2, m2)
+	}
+
+	// Unregister the explicit cipher WITHOUT mutating the collection (same
+	// CollectionStateToken, changed ColumnAssetCipherPolicyStamp).
+	collections.UnregisterColumnAssetCipher(fx.dir)
+	regActive = false
+
+	tokAfter, err := fx.col.CaptureStateToken()
+	if err != nil {
+		t.Fatalf("CaptureStateToken(after): %v", err)
+	}
+	if tokAfter != tokBefore {
+		t.Fatalf("expected CollectionStateToken unchanged across cipher unregister")
+	}
+	stampAfter := fx.col.ColumnAssetCipherPolicyStamp()
+	if stampAfter == stampBefore {
+		t.Fatalf("expected ColumnAssetCipherPolicyStamp to change on cipher unregister")
+	}
+
+	// SQL must invalidate the stale encrypted prepared generation and rebuild
+	// cleanly under the new plaintext policy instead of failing on old encrypted files.
+	gotAfter := runQuery()
+	if !reflect.DeepEqual(gotAfter, want) {
+		t.Fatalf("post-unregister SQL query mismatch: got=%v want=%v", gotAfter, want)
+	}
+	h3, m3 := connector.QueryReadyCacheStats()
+	if m3 != m2+1 {
+		t.Fatalf("expected SQL QueryReady cache invalidation + rebuild (misses=%d want %d), hits=%d", m3, m2+1, h3)
 	}
 }

@@ -216,6 +216,12 @@ func (c *Collection) ensurePinnedQueryReadyFiles(ctx context.Context, opts Query
 	return c.ensureQueryReadyColumnGeneration(ctx, opts, true, skipFlush)
 }
 
+var (
+	errQueryReadyAutoCipherStampChanged = errors.New("collections: query-ready auto cipher policy stamp changed")
+	queryReadyAutoBeforeLockHookForTest func()
+	queryReadyAutoBeforeInstallForTest  func()
+)
+
 func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts QueryReadyColumnPreparationOptions, pin bool, skipFlush bool) (QueryReadyColumnGenerationFiles, ColumnStoreCacheIdentity, QueryReadyColumnPreparationStats, func() error, error) {
 	started := time.Now()
 	if ctx == nil {
@@ -249,6 +255,29 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 	}
 	preparationBudget := opts.MaxInFlightBytes / int64(opts.MaxWorkers)
 
+	const maxCipherStampRetries = 4
+	for attempt := 0; attempt < maxCipherStampRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
+		}
+		files, identity, stats, releaseFn, attemptErr := c.ensureQueryReadyColumnGenerationOnce(ctx, started, opts, coordinator, preparationBudget, autoWorkers, pin)
+		if errors.Is(attemptErr, errQueryReadyAutoCipherStampChanged) {
+			continue
+		}
+		return files, identity, stats, releaseFn, attemptErr
+	}
+	return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, errQueryReadyAutoCipherStampChanged
+}
+
+func (c *Collection) ensureQueryReadyColumnGenerationOnce(
+	ctx context.Context,
+	started time.Time,
+	opts QueryReadyColumnPreparationOptions,
+	coordinator *queryReadyBuildCoordinator,
+	preparationBudget int64,
+	autoWorkers bool,
+	pin bool,
+) (QueryReadyColumnGenerationFiles, ColumnStoreCacheIdentity, QueryReadyColumnPreparationStats, func() error, error) {
 	view, closeView, err := c.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
 	if closeView != nil {
 		defer closeView()
@@ -275,6 +304,10 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 		return refs[i].Ref.PartID < refs[j].Ref.PartID
 	})
 
+	if hook := queryReadyAutoBeforeLockHookForTest; hook != nil {
+		hook()
+	}
+
 	var state *queryReadyAutoCacheState
 	for {
 		state = queryReadyAutoStateFor(c)
@@ -285,6 +318,16 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 		state.mu.Unlock()
 	}
 	defer state.mu.Unlock()
+
+	// Recheck the scan view's cipher stamp against the live handle policy
+	// under state.mu -> explicitColumnAssetCiphersMu.RLock before building so
+	// a delayed stale scan view never builds or replaces a newer cached entry.
+	explicitColumnAssetCiphersMu.RLock()
+	curStamp := resolveHandleColumnAssetCipherStampLocked(c.db)
+	explicitColumnAssetCiphersMu.RUnlock()
+	if view.cipherStamp != curStamp {
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, errQueryReadyAutoCipherStampChanged
+	}
 
 	pinFilesLocked := func(files QueryReadyColumnGenerationFiles) (func() error, error) {
 		if !pin || files.lifetime == nil {
@@ -359,6 +402,9 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 					for _, asset := range newAssets {
 						_ = asset.release()
 					}
+					if errors.Is(err, errQueryReadyAutoCipherStampChanged) {
+						return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
+					}
 				}
 			}
 		}
@@ -393,6 +439,9 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 					}
 					for _, asset := range newAssets {
 						_ = asset.release()
+					}
+					if errors.Is(err, errQueryReadyAutoCipherStampChanged) {
+						return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 					}
 				}
 			}
@@ -533,6 +582,15 @@ func (c *Collection) installQueryReadyAutoSnapshotLocked(
 		SnapshotGeneration: key.Identity.Generation,
 		Bound:              typedcolumn.DefaultQueryReadyDeltaBoundPolicy(),
 	}
+	if hook := queryReadyAutoBeforeInstallForTest; hook != nil {
+		hook()
+	}
+	explicitColumnAssetCiphersMu.RLock()
+	curStamp := resolveHandleColumnAssetCipherStampLocked(c.db)
+	explicitColumnAssetCiphersMu.RUnlock()
+	if cipherStamp != curStamp {
+		return QueryReadyColumnGenerationFiles{}, errQueryReadyAutoCipherStampChanged
+	}
 	openStarted := time.Now()
 	openLease, err := c.openCollectionQueryReadyGenerationForIdentity(identity, selectedFiles)
 	stats.GenerationOpenTime = time.Since(openStarted)
@@ -547,6 +605,13 @@ func (c *Collection) installQueryReadyAutoSnapshotLocked(
 	stats.OpenPartsDecoded = openStats.PartsDecoded
 	stats.OpenDictionaryBytesDecoded = openStats.PayloadBytesDecoded
 	stats.OpenDomainsConstructed = openStats.DomainsConstructed
+
+	explicitColumnAssetCiphersMu.RLock()
+	if curStamp = resolveHandleColumnAssetCipherStampLocked(c.db); cipherStamp != curStamp {
+		explicitColumnAssetCiphersMu.RUnlock()
+		_ = c.retireCollectionQueryReadyGenerationCache(identity, selectedFiles)
+		return QueryReadyColumnGenerationFiles{}, errQueryReadyAutoCipherStampChanged
+	}
 
 	// Retain assets for the snapshot lifetime (separate from the cache state references).
 	snapshotAssets := make([]*queryReadySharedAsset, 0, 1+len(deltas))
@@ -615,6 +680,7 @@ func (c *Collection) installQueryReadyAutoSnapshotLocked(
 	state.files = files
 	state.stats = stats
 	state.lifetime = newLifetime
+	explicitColumnAssetCiphersMu.RUnlock()
 
 	// Retire previous snapshot lifetime and state-owned references.
 	if oldLifetime != nil {

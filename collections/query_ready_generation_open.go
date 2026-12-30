@@ -155,6 +155,10 @@ func (c *Collection) openCollectionQueryReadyGeneration(files typedcolumn.QueryR
 	return c.openCollectionQueryReadyGenerationForIdentity(identity, files)
 }
 
+var (
+	queryReadyGenerationBeforeLockHookForTest func()
+)
+
 func (c *Collection) openCollectionQueryReadyGenerationForIdentity(identity ColumnStoreCacheIdentity, files typedcolumn.QueryReadyGenerationOpenFiles) (*collectionQueryReadyGenerationLease, error) {
 	key, ok := collectionQueryReadyGenerationOpenKey(identity)
 	if !ok {
@@ -164,11 +168,18 @@ func (c *Collection) openCollectionQueryReadyGenerationForIdentity(identity Colu
 		return nil, &typedcolumn.QueryReadyGenerationOpenError{State: typedcolumn.QueryReadyOpenUnsupportedOrStale, Err: errors.New("collections: query-ready file set does not match current column-store identity")}
 	}
 
-	openCipher, openCipherBound, openCipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
-	files.DecryptFileRange = queryReadyDecryptFileRangeFunc(openCipher, openCipherBound)
+	if hook := queryReadyGenerationBeforeLockHookForTest; hook != nil {
+		hook()
+	}
 
 	var closeOld *typedcolumn.QueryReadyGenerationOpenCache
+	// Acquire queryReadyGenerationMu before explicitColumnAssetCiphersMu.RLock
+	// (explicitColumnAssetCiphersMu is a leaf lock) so cipher policy selection,
+	// cache lookup, and publication are atomic with respect to cipher updates.
 	c.queryReadyGenerationMu.Lock()
+	explicitColumnAssetCiphersMu.RLock()
+	openCipher, openCipherBound, openCipherStamp := resolveHandleColumnAssetCipherWithStampLocked(c.db)
+	files.DecryptFileRange = queryReadyDecryptFileRangeFunc(openCipher, openCipherBound)
 	entry := c.queryReadyGenerationEntry
 	if entry != nil && entry.identity == identity && entry.cipherStamp == openCipherStamp && collectionQueryReadyGenerationFileSelectionEqual(entry.files, files) {
 		c.queryReadyGenerationHits++
@@ -185,6 +196,7 @@ func (c *Collection) openCollectionQueryReadyGenerationForIdentity(identity Colu
 		c.queryReadyGenerationBuilds++
 	}
 	entry.refs++
+	explicitColumnAssetCiphersMu.RUnlock()
 	c.queryReadyGenerationMu.Unlock()
 	if closeOld != nil {
 		_ = closeOld.Close()

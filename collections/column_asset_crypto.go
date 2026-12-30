@@ -119,6 +119,23 @@ func resolveHandleColumnAssetCipherWithStamp(db *backenddb.DB) (cipher *crypto.F
 
 // resolveHandleColumnAssetCipherStamp returns the authoritative explicit
 // cipher stamp for db without allocating cipher slices or combined rings.
+// ColumnAssetCipherPolicyStamp is an opaque, comparable token representing the
+// active handle-scoped column-asset cipher policy for a collection's database.
+// Downstream caches keyed by CollectionStateToken can include this stamp so
+// explicit cipher registration/unregistration invalidates stale cached state.
+type ColumnAssetCipherPolicyStamp struct {
+	stamp columnAssetCipherStamp
+}
+
+// ColumnAssetCipherPolicyStamp returns the current opaque handle-scoped
+// column-asset cipher policy stamp for this collection's backing database.
+func (c *Collection) ColumnAssetCipherPolicyStamp() ColumnAssetCipherPolicyStamp {
+	if c == nil || c.db == nil {
+		return ColumnAssetCipherPolicyStamp{}
+	}
+	return ColumnAssetCipherPolicyStamp{stamp: resolveHandleColumnAssetCipherStamp(c.db)}
+}
+
 func resolveHandleColumnAssetCipherStamp(db *backenddb.DB) columnAssetCipherStamp {
 	if db == nil {
 		return columnAssetCipherStamp{}

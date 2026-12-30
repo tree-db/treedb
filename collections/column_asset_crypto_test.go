@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -4946,4 +4947,268 @@ func TestQueryReadyEncryptedSourceReadReservesDecryptionWorkspaceBeforeAlloc(t *
 	if boundErr.RequiredBytes != wantPeak || boundErr.MaxBytes != budget {
 		t.Fatalf("unexpected boundErr=%+v want required=%d max=%d", boundErr, wantPeak, budget)
 	}
+}
+
+func setupPlaintextQueryReadyTestCollection(t *testing.T) (*backenddb.DB, *CollectionManager, *Collection) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	rw := openCollectionCommandWALDB(t, dir)
+	mgr := NewCollectionManager(rw)
+	var colOpts CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format":"json",
+		"column_store":{
+			"enabled":true,
+			"columns":[
+				{"name":"grp","path":"grp","value_type":"string","dictionary":true,"owner":"typed_column_part"},
+				{"name":"val","path":"val","value_type":"int64","owner":"typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		_ = mgr.Close()
+		_ = rw.Close()
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	colOpts.ColumnStore.RetainedPayload = ColumnRetainedPayloadNonColumn
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "qr_stamp_items", Options: colOpts}); err != nil {
+		_ = mgr.Close()
+		_ = rw.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("qr_stamp_items")
+	if err != nil {
+		_ = mgr.Close()
+		_ = rw.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	ids := make([][]byte, 16)
+	docs := make([][]byte, 16)
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("k-%03d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"grp":"g%d","val":%d}`, i%4, i+1))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		_ = mgr.Close()
+		_ = rw.Close()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	return rw, mgr, col
+}
+
+func TestQueryReadyGenerationOpenCacheDoesNotEvictNewerCipherStamp(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires mmap support")
+	}
+	rw, mgr, col := setupPlaintextQueryReadyTestCollection(t)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	// Prepare a plaintext query-ready generation so files remain readable across
+	// explicit cipher stamp transitions.
+	if _, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err != nil {
+		t.Fatalf("EnsureQueryReadyColumnGeneration: %v", err)
+	}
+	col.queryReadyGenerationMu.Lock()
+	if col.queryReadyGenerationEntry == nil {
+		col.queryReadyGenerationMu.Unlock()
+		t.Fatal("missing queryReadyGenerationEntry after EnsureQueryReadyColumnGeneration")
+	}
+	identity := col.queryReadyGenerationEntry.identity
+	openFiles := cloneCollectionQueryReadyGenerationOpenFiles(col.queryReadyGenerationEntry.files)
+	col.queryReadyGenerationMu.Unlock()
+
+	// Coordinate Goroutine A (paused right before queryReadyGenerationMu.Lock)
+	// against a cipher registration change (stamp A -> stamp B) and Goroutine B
+	// opening under stamp B.
+	entered := make(chan struct{})
+	releaseA := make(chan struct{})
+	var hookMu sync.Mutex
+	hooked := false
+	origHook := queryReadyGenerationBeforeLockHookForTest
+	queryReadyGenerationBeforeLockHookForTest = func() {
+		hookMu.Lock()
+		first := !hooked
+		hooked = true
+		hookMu.Unlock()
+		if first {
+			close(entered)
+			<-releaseA
+		}
+	}
+	defer func() { queryReadyGenerationBeforeLockHookForTest = origHook }()
+
+	errA := make(chan error, 1)
+	go func() {
+		lease, openErr := col.openCollectionQueryReadyGenerationForIdentity(identity, openFiles)
+		if openErr == nil && lease != nil {
+			openErr = lease.Close()
+		}
+		errA <- openErr
+	}()
+
+	<-entered
+
+	// Rotate explicit cipher while Goroutine A is paused before taking the lock.
+	fc := testTCAFrameCipher(t, 200, 0x9c)
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+	defer UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+	stampB := resolveHandleColumnAssetCipherStamp(rw)
+
+	// Goroutine B opens and publishes entryB under stampB.
+	leaseB, err := col.openCollectionQueryReadyGenerationForIdentity(identity, openFiles)
+	if err != nil {
+		close(releaseA)
+		t.Fatalf("openCollectionQueryReadyGenerationForIdentity(stampB): %v", err)
+	}
+	col.queryReadyGenerationMu.Lock()
+	entryB := col.queryReadyGenerationEntry
+	col.queryReadyGenerationMu.Unlock()
+	if entryB == nil || entryB.cipherStamp != stampB {
+		_ = leaseB.Close()
+		close(releaseA)
+		t.Fatalf("expected entryB with stampB=%+v, got %+v", stampB, entryB)
+	}
+
+	// Unblock Goroutine A: it must resolve live stampB under lock and hit entryB
+	// without evicting or replacing it.
+	close(releaseA)
+	if aErr := <-errA; aErr != nil {
+		_ = leaseB.Close()
+		t.Fatalf("Goroutine A openCollectionQueryReadyGenerationForIdentity: %v", aErr)
+	}
+	if err := leaseB.Close(); err != nil {
+		t.Fatalf("leaseB.Close: %v", err)
+	}
+
+	col.queryReadyGenerationMu.Lock()
+	finalEntry := col.queryReadyGenerationEntry
+	col.queryReadyGenerationMu.Unlock()
+	if finalEntry != entryB || finalEntry.stale || finalEntry.cipherStamp != stampB {
+		t.Fatalf("stale opener replaced newer stampB entry: final=%+v want=%+v", finalEntry, entryB)
+	}
+}
+
+func TestQueryReadyAutoCacheStaleScanViewDoesNotReplaceNewerCipherStamp(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires mmap support")
+	}
+	rw, mgr, col := setupPlaintextQueryReadyTestCollection(t)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	// Subtest 1: scan view captured under stampA, paused before state.mu.Lock
+	// while cipher switches to stampB and Goroutine B populates auto cache.
+	t.Run("stale_scan_view_before_lock", func(t *testing.T) {
+		fc := testTCAFrameCipher(t, 201, 0x9d)
+		RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+		regActive := true
+		defer func() {
+			if regActive {
+				UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+			}
+		}()
+
+		entered := make(chan struct{})
+		releaseA := make(chan struct{})
+		var hookMu sync.Mutex
+		hooked := false
+		origHook := queryReadyAutoBeforeLockHookForTest
+		queryReadyAutoBeforeLockHookForTest = func() {
+			hookMu.Lock()
+			first := !hooked
+			hooked = true
+			hookMu.Unlock()
+			if first {
+				close(entered)
+				<-releaseA
+			}
+		}
+		defer func() { queryReadyAutoBeforeLockHookForTest = origHook }()
+
+		errA := make(chan error, 1)
+		go func() {
+			_, _, e := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+			errA <- e
+		}()
+
+		<-entered
+
+		// Move policy to stampB (unregistered) and populate auto cache via caller B.
+		UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+		regActive = false
+		stampB := resolveHandleColumnAssetCipherStamp(rw)
+		if _, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err != nil {
+			close(releaseA)
+			t.Fatalf("caller B EnsureQueryReadyColumnGeneration: %v", err)
+		}
+		state := queryReadyAutoStateFor(col)
+		state.mu.Lock()
+		lifetimeB := state.lifetime
+		cachedStampB := state.cipherStamp
+		state.mu.Unlock()
+		if lifetimeB == nil || cachedStampB != stampB {
+			close(releaseA)
+			t.Fatalf("expected state populated for stampB=%+v, got stamp=%+v lifetime=%v", stampB, cachedStampB, lifetimeB)
+		}
+
+		// Resume caller A: it must notice stamp mismatch before building, retry
+		// with a fresh scan view, and reuse lifetimeB without replacing it.
+		close(releaseA)
+		if e := <-errA; e != nil {
+			t.Fatalf("caller A EnsureQueryReadyColumnGeneration: %v", e)
+		}
+		state.mu.Lock()
+		finalLifetime := state.lifetime
+		finalStamp := state.cipherStamp
+		state.mu.Unlock()
+		if finalLifetime != lifetimeB || finalStamp != stampB {
+			t.Fatalf("stale scan view replaced newer stampB auto cache: got lifetime=%v stamp=%+v, want lifetime=%v stamp=%+v",
+				finalLifetime, finalStamp, lifetimeB, stampB)
+		}
+	})
+
+	// Subtest 2: cipher stamp changes mid-build right before publication.
+	t.Run("cipher_change_before_publish_retries_without_publishing_stale", func(t *testing.T) {
+		if err := col.CloseQueryReadyColumnGenerationCache(); err != nil {
+			t.Fatalf("CloseQueryReadyColumnGenerationCache: %v", err)
+		}
+		fc := testTCAFrameCipher(t, 202, 0x9e)
+		RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+		regActive := true
+		defer func() {
+			if regActive {
+				UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+			}
+		}()
+
+		var hookOnce sync.Once
+		origInstallHook := queryReadyAutoBeforeInstallForTest
+		queryReadyAutoBeforeInstallForTest = func() {
+			hookOnce.Do(func() {
+				UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+				regActive = false
+			})
+		}
+		defer func() { queryReadyAutoBeforeInstallForTest = origInstallHook }()
+
+		if _, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err != nil {
+			t.Fatalf("EnsureQueryReadyColumnGeneration across mid-build cipher change: %v", err)
+		}
+		wantStamp := resolveHandleColumnAssetCipherStamp(rw)
+		state := queryReadyAutoStateFor(col)
+		state.mu.Lock()
+		gotStamp := state.cipherStamp
+		gotValid := state.valid
+		state.mu.Unlock()
+		if !gotValid || gotStamp != wantStamp {
+			t.Fatalf("expected published auto state to match post-change stamp=%+v, got valid=%t stamp=%+v", wantStamp, gotValid, gotStamp)
+		}
+	})
 }

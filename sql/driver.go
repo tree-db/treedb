@@ -136,9 +136,7 @@ type cachedCollectionHandle struct {
 	ordFilters     map[cachedVectorOrdinalFilterKey]*cachedVectorOrdinalFilterEntry
 
 	qrMu       sync.Mutex
-	qrPrepared *collections.QueryReadyColumnPreparedGeneration
-	qrToken    collections.CollectionStateToken
-	qrRefs     int
+	qrEntry    *qrPreparedEntry
 	qrRetiring bool
 	qrBuild    *qrInflightBuild
 }

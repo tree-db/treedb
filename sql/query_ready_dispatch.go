@@ -60,6 +60,18 @@ func (h *cachedCollectionHandle) closeCaches() {
 	}
 }
 
+type qrPreparedCacheKey struct {
+	token       collections.CollectionStateToken
+	cipherStamp collections.ColumnAssetCipherPolicyStamp
+}
+
+type qrPreparedEntry struct {
+	key      qrPreparedCacheKey
+	prepared *collections.QueryReadyColumnPreparedGeneration
+	refs     int
+	retired  bool
+}
+
 func (h *cachedCollectionHandle) closeQueryReadyPrepared() {
 	if h == nil {
 		return
@@ -67,10 +79,12 @@ func (h *cachedCollectionHandle) closeQueryReadyPrepared() {
 	h.qrMu.Lock()
 	h.qrRetiring = true
 	var toClose *collections.QueryReadyColumnPreparedGeneration
-	if h.qrRefs == 0 && h.qrPrepared != nil {
-		toClose = h.qrPrepared
-		h.qrPrepared = nil
-		h.qrToken = collections.CollectionStateToken{}
+	if h.qrEntry != nil {
+		h.qrEntry.retired = true
+		if h.qrEntry.refs == 0 {
+			toClose = h.qrEntry.prepared
+		}
+		h.qrEntry = nil
 	}
 	h.qrMu.Unlock()
 	if toClose != nil {
@@ -83,21 +97,24 @@ func (h *cachedCollectionHandle) cachedQueryReadyStats() (collections.QueryReady
 		return collections.QueryReadyColumnPreparationStats{}, false
 	}
 	h.qrMu.Lock()
-	prep := h.qrPrepared
-	retiring := h.qrRetiring
+	var prep *collections.QueryReadyColumnPreparedGeneration
+	if h.qrEntry != nil && !h.qrRetiring {
+		prep = h.qrEntry.prepared
+	}
 	h.qrMu.Unlock()
-	if prep == nil || retiring {
+	if prep == nil {
 		return collections.QueryReadyColumnPreparationStats{}, false
 	}
 	return prep.Stats(), true
 }
 
 // qrInflightBuild deduplicates concurrent QueryReadyColumnPreparedGeneration
-// builds for the same cachedCollectionHandle and CollectionStateToken.
+// builds for the same cachedCollectionHandle, CollectionStateToken, and
+// handle-scoped ColumnAssetCipherPolicyStamp.
 type qrInflightBuild struct {
-	token collections.CollectionStateToken
-	done  chan struct{}
-	err   error
+	key  qrPreparedCacheKey
+	done chan struct{}
+	err  error
 }
 
 func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
@@ -116,10 +133,12 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 	if err != nil || !curTok.Available() || curTok != h.token {
 		h.qrMu.Lock()
 		var stale *collections.QueryReadyColumnPreparedGeneration
-		if h.qrRefs == 0 && h.qrPrepared != nil {
-			stale = h.qrPrepared
-			h.qrPrepared = nil
-			h.qrToken = collections.CollectionStateToken{}
+		if h.qrEntry != nil {
+			h.qrEntry.retired = true
+			if h.qrEntry.refs == 0 {
+				stale = h.qrEntry.prepared
+			}
+			h.qrEntry = nil
 		}
 		h.qrMu.Unlock()
 		if stale != nil {
@@ -129,23 +148,38 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 	}
 
 	for {
+		curKey := qrPreparedCacheKey{
+			token:       curTok,
+			cipherStamp: h.col.ColumnAssetCipherPolicyStamp(),
+		}
+		var staleClose *collections.QueryReadyColumnPreparedGeneration
 		h.qrMu.Lock()
 		if h.qrRetiring {
 			h.qrMu.Unlock()
 			return nil, nil, collections.ErrColumnQueryPlanUnsupported
 		}
-		if h.qrPrepared != nil && h.qrToken == curTok {
-			prep := h.qrPrepared
-			h.qrRefs++
+		if h.qrEntry != nil && h.qrEntry.key == curKey {
+			entry := h.qrEntry
+			entry.refs++
 			h.qrMu.Unlock()
 			if h.owner != nil {
 				h.owner.qrGenHits.Add(1)
 			}
-			return prep, func() { h.releaseQueryReadyPrepared(prep) }, nil
+			return entry.prepared, func() { h.releaseQueryReadyPreparedEntry(entry) }, nil
 		}
-		if h.qrBuild != nil && h.qrBuild.token == curTok {
+		if h.qrEntry != nil && h.qrEntry.key != curKey {
+			h.qrEntry.retired = true
+			if h.qrEntry.refs == 0 {
+				staleClose = h.qrEntry.prepared
+			}
+			h.qrEntry = nil
+		}
+		if h.qrBuild != nil && h.qrBuild.key == curKey {
 			wait := h.qrBuild
 			h.qrMu.Unlock()
+			if staleClose != nil {
+				_ = staleClose.Close()
+			}
 			if ctx != nil {
 				select {
 				case <-wait.done:
@@ -161,11 +195,14 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 			continue
 		}
 		build := &qrInflightBuild{
-			token: curTok,
-			done:  make(chan struct{}),
+			key:  curKey,
+			done: make(chan struct{}),
 		}
 		h.qrBuild = build
 		h.qrMu.Unlock()
+		if staleClose != nil {
+			_ = staleClose.Close()
+		}
 
 		prepOpts := collections.QueryReadyColumnPreparationOptions{}
 		if maxMemBytes > 0 {
@@ -177,6 +214,7 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 		}
 		built, buildErr := h.col.PrepareQueryReadyColumnGeneration(buildCtx, prepOpts)
 
+		postStamp := h.col.ColumnAssetCipherPolicyStamp()
 		h.qrMu.Lock()
 		if h.qrBuild == build {
 			h.qrBuild = nil
@@ -194,13 +232,25 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 			_ = built.Close()
 			return nil, nil, collections.ErrColumnQueryPlanUnsupported
 		}
-		var old *collections.QueryReadyColumnPreparedGeneration
-		if h.qrRefs == 0 && h.qrPrepared != nil {
-			old = h.qrPrepared
+		if postStamp != curKey.cipherStamp {
+			close(build.done)
+			h.qrMu.Unlock()
+			_ = built.Close()
+			continue
 		}
-		h.qrPrepared = built
-		h.qrToken = curTok
-		h.qrRefs++
+		var old *collections.QueryReadyColumnPreparedGeneration
+		if h.qrEntry != nil {
+			h.qrEntry.retired = true
+			if h.qrEntry.refs == 0 {
+				old = h.qrEntry.prepared
+			}
+		}
+		entry := &qrPreparedEntry{
+			key:      curKey,
+			prepared: built,
+			refs:     1,
+		}
+		h.qrEntry = entry
 		close(build.done)
 		h.qrMu.Unlock()
 		if old != nil {
@@ -209,23 +259,25 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 		if h.owner != nil {
 			h.owner.qrGenMisses.Add(1)
 		}
-		return built, func() { h.releaseQueryReadyPrepared(built) }, nil
+		return built, func() { h.releaseQueryReadyPreparedEntry(entry) }, nil
 	}
 }
 
-func (h *cachedCollectionHandle) releaseQueryReadyPrepared(prep *collections.QueryReadyColumnPreparedGeneration) {
-	if h == nil || prep == nil {
+func (h *cachedCollectionHandle) releaseQueryReadyPreparedEntry(entry *qrPreparedEntry) {
+	if h == nil || entry == nil {
 		return
 	}
 	var toClose *collections.QueryReadyColumnPreparedGeneration
 	h.qrMu.Lock()
-	if h.qrRefs > 0 {
-		h.qrRefs--
+	if entry.refs > 0 {
+		entry.refs--
 	}
-	if h.qrRetiring && h.qrRefs == 0 && h.qrPrepared != nil {
-		toClose = h.qrPrepared
-		h.qrPrepared = nil
-		h.qrToken = collections.CollectionStateToken{}
+	if entry.refs == 0 && (entry.retired || h.qrRetiring) {
+		if h.qrEntry == entry {
+			h.qrEntry = nil
+		}
+		toClose = entry.prepared
+		entry.prepared = nil
 	}
 	h.qrMu.Unlock()
 	if toClose != nil {
@@ -2694,7 +2746,7 @@ func (h *cachedCollectionHandle) hasPreparedQRBG() bool {
 		return false
 	}
 	h.qrMu.Lock()
-	ok := h.qrPrepared != nil
+	ok := h.qrEntry != nil && !h.qrRetiring
 	h.qrMu.Unlock()
 	return ok
 }

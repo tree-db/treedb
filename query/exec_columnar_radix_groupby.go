@@ -2229,7 +2229,17 @@ func evalColumnarFastFilterMaskNoLUTCore(
 				return nil, false, nil
 			}
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-			if !isDictStringColumn(col, n) && !(col.Kind == collections.ProjectedColumnString && len(col.Strings) == n) {
+			if isLightDictEmptyPred(col, p) {
+				if !isDictColumnCodeReady(col, n) {
+					return nil, false, nil
+				}
+				if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+					return dstRows[:0], true, nil
+				}
+				if p.kind == colPredDictNeq && col.DictEmptyCode < 0 && col.Valid == nil && col.Missing == nil {
+					continue
+				}
+			} else if !isDictStringColumn(col, n) && !(col.Kind == collections.ProjectedColumnString && len(col.Strings) == n) {
 				return nil, false, nil
 			}
 		default:
@@ -2324,6 +2334,10 @@ func evalColumnarFastFilterMaskNoLUTCore(
 			case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 				if nullable && columnarRowIsNullOrMissing(col, r) {
 					keep = false
+					break
+				}
+				if isLightDictEmptyPred(col, p) {
+					keep = rowMatchesDictEmptyPred(col, p.kind == colPredDictEq, r)
 					break
 				}
 				var b []byte
@@ -28127,6 +28141,8 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 	hasPushedFilter := len(fastFilter) > 0
 	hasResidualFilter := len(residualFilter) > 0
 	hasFastFilter := hasPushedFilter && !hasResidualFilter
+	dictReqs := cp.computeGroupByDictRequirements(fastFilter, residualFilter, false)
+	zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
@@ -28556,8 +28572,8 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		preFilterCountsScan = preFilter != nil
 		preCols = preFilter.preFilterColumns()
 	}
-	useZeroCopyGranules := !usePreFilterGranule && preFilter == nil && !partDictBeneficial && !(hasPushedFilter && fastFilterHasDictPred(fastFilter))
-	populateDictHashes := wantPopulateDictHashes(plan.hasStrKey && !useLeadingKeySample)
+	useZeroCopyGranules := !usePreFilterGranule && preFilter == nil && !partDictBeneficial && !(hasPushedFilter && fastFilterHasNonEmptyDictPred(fastFilter, cp.columnarFields, dictReqs))
+	populateDictHashes := wantPopulateDictHashes(plan.hasStrKey && !useLeadingKeySample && len(dictReqs) == 0)
 
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
@@ -28567,6 +28583,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictHashes:            populateDictHashes,
+		DictRequirements:              dictReqs,
 		ZeroCopyGranules:              useZeroCopyGranules,
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preCols,
@@ -28921,6 +28938,9 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 					ws.selRows = matched[:0]
 				}
 				if !fastMatched {
+					if batchHasLightDictOnlyColumn(batch) {
+						return collections.ErrColumnQueryPlanUnsupported
+					}
 					if ws.scratch == nil {
 						ws.scratch = AcquireExecutorScratch(maxMem)
 						ws.scratch.EnsureTuple(cp.totalRowSlots)
@@ -28983,7 +29003,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 					matched = sel
 					ws.selRows = sel[:0]
 				}
-				if len(matched) == 0 {
+				if filtered && len(matched) == 0 {
 					return nil
 				}
 			}

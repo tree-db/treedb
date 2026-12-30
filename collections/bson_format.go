@@ -1294,6 +1294,13 @@ func (w *boundedBSONExtJSONWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// AppendBSONExtJSONWithMaxBytes appends canonical Extended JSON for raw BSON
+// into dst while rejecting documents whose Extended JSON output exceeds
+// maxBytes (when > 0) before buffering output.
+func AppendBSONExtJSONWithMaxBytes(dst []byte, raw bson.Raw, maxBytes int64) ([]byte, error) {
+	return appendBSONExtJSONWithMaxBytes(dst, raw, maxBytes)
+}
+
 func appendBSONExtJSONWithMaxBytes(dst []byte, raw bson.Raw, maxBytes int64) ([]byte, error) {
 	if maxBytes < 0 {
 		return nil, ErrIndexedRawDocBudgetExceeded

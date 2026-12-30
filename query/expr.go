@@ -1818,6 +1818,21 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 				}
 				haveVal = true
 				continue
+			case bsoncore.TypeDecimal128:
+				// Exact int64/uint64 Decimal128 values project as native SQL integers
+				// (no $numberDecimal wrapper), whereas fractional or out-of-range
+				// Decimal128 values project as relaxed ExtJSON wrappers.
+				if !mongoMode {
+					if _, convErr := bsonCoreValueToQueryValueOpts(cur, nil, false); convErr == nil {
+						return NullValue(), nil
+					}
+				}
+				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				haveVal = true
+				continue
 			default:
 				val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
 				if err != nil {

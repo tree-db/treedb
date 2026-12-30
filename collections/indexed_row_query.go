@@ -1647,10 +1647,11 @@ func projectResolvedPrimaryDocsChunk(
 			return true, nil
 		}
 		if rlsCheck != nil {
-			// Charge live source bytes before RLS evaluation and bound any
-			// TemplateV1 JSON materialization inside RLS to remaining headroom
-			// so a compact stored doc cannot expand past MaxMemoryBytes even
-			// when RLS rejects it.
+			// Charge live source bytes before RLS evaluation for all formats,
+			// and request materialization headroom ONLY when rawDoc is an
+			// encoded TemplateV1 payload that actually requires expansion during
+			// RLS evaluation (so an inline JSON/BSON row using the exact last
+			// byte of budget is not falsely rejected).
 			if req.ChargeLiveRawBytes != nil && docs[i].chargedBytes == 0 {
 				sz := int64(len(rawDoc))
 				if err := chargeLive(sz); err != nil {
@@ -1659,25 +1660,28 @@ func projectResolvedPrimaryDocsChunk(
 				}
 				docs[i].chargedBytes = sz
 			}
-			rlsMatCap := req.MaxDecodeBytes
-			if req.IncludeRawDoc && req.MaxRawDocBytes > 0 && (rlsMatCap <= 0 || req.MaxRawDocBytes < rlsMatCap) {
-				rlsMatCap = req.MaxRawDocBytes
-			}
-			if req.RemainingDecodeBytes != nil {
-				rem, remErr := req.RemainingDecodeBytes()
-				if remErr != nil {
-					releaseDoc(i)
-					return false, remErr
+			var rlsMatCap int64
+			if hasTemplateV1Magic(rawDoc, templateV1StoredMagic) || hasTemplateV1Magic(rawDoc, templateV1InputMagic) {
+				rlsMatCap = req.MaxDecodeBytes
+				if req.IncludeRawDoc && req.MaxRawDocBytes > 0 && (rlsMatCap <= 0 || req.MaxRawDocBytes < rlsMatCap) {
+					rlsMatCap = req.MaxRawDocBytes
 				}
-				if docs[i].chargedBytes == 0 {
-					rem -= int64(len(rawDoc))
-				}
-				if rem <= 0 {
-					releaseDoc(i)
-					return false, ErrIndexedRawDocBudgetExceeded
-				}
-				if rlsMatCap <= 0 || rem < rlsMatCap {
-					rlsMatCap = rem
+				if req.RemainingDecodeBytes != nil {
+					rem, remErr := req.RemainingDecodeBytes()
+					if remErr != nil {
+						releaseDoc(i)
+						return false, remErr
+					}
+					if docs[i].chargedBytes == 0 {
+						rem -= int64(len(rawDoc))
+					}
+					if rem <= 0 {
+						releaseDoc(i)
+						return false, ErrIndexedRawDocBudgetExceeded
+					}
+					if rlsMatCap <= 0 || rem < rlsMatCap {
+						rlsMatCap = rem
+					}
 				}
 			}
 			allowed, err := rlsCheck(rawDoc, rlsMatCap)

@@ -1166,6 +1166,15 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			RemainingDecodeBytes:      topNRemDecode,
 			ChargeLiveRawBytes:        topNChargeLive,
 		}, func(r collections.IndexedRowResult) (bool, error) {
+			if topNChargeLive != nil {
+				defer func() {
+					if topNDocBufCharged > 0 {
+						_ = topNChargeLive(-topNDocBufCharged)
+						topNDocBufCharged = 0
+						scratch.DocBuf = nil
+					}
+				}()
+			}
 			if rowIdx&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return false, err
@@ -2452,6 +2461,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	}
 
 	var extraPrimaryReads int64
+	var releaseRowDocBuf func()
 	forEachRow := func(fn func(i int, r collections.IndexedRowResult) (bool, error)) error {
 		if resLoaded {
 			for i, r := range res.Rows {
@@ -2461,6 +2471,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 					}
 				}
 				keep, err := fn(i, r)
+				if releaseRowDocBuf != nil {
+					releaseRowDocBuf()
+				}
 				if err != nil {
 					return err
 				}
@@ -2479,6 +2492,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			}
 			idx := rowIdx
 			rowIdx++
+			if releaseRowDocBuf != nil {
+				defer releaseRowDocBuf()
+			}
 			return fn(idx, r)
 		})
 		stats.IndexCandidates = diag.IndexCandidates
@@ -2504,17 +2520,29 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	var docBufCharged int64
 	var mat *collections.StoredDocumentJSONMaterializer
 	if useVisitor && maxMem > 0 {
+		releaseRowDocBuf = func() {
+			if docBufCharged > 0 {
+				_ = chargeShared(-docBufCharged)
+				docBufCharged = 0
+				scratch.DocBuf = nil
+			}
+		}
 		scratch.RowArena.Release()
 		_ = scratch.RowArena.SetBudgetHooks(
 			func(delta int64) bool { return chargeShared(delta) == nil },
 			func(delta int64) { _ = chargeShared(-delta) },
 		)
 		reclaimIdleRowArena = func() bool {
+			reclaimed := false
+			if docBufCharged > 0 {
+				releaseRowDocBuf()
+				reclaimed = true
+			}
 			if scratch.RowArena.hasEmptyRetainedChunk() {
 				scratch.RowArena.Release()
-				return true
+				reclaimed = true
 			}
-			return false
+			return reclaimed
 		}
 	}
 	var scratchReleased bool

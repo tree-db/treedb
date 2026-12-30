@@ -2882,28 +2882,39 @@ func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, 
 	}
 	maxInt := uint64(^uint(0) >> 1)
 	valLimit := uint64(maxDecodedBytes)
-	// Bound compressed input and full-frame scratch separately from the
-	// selected-value cap so grouped pointers never leave frame scratch unbounded
-	// (maxInt), while still admitting standard multi-record grouped frames (up to 16x).
+	// Keep MaxValueBytes tied strictly to the selected-document budget while
+	// bounding grouped-frame stored record and decoded frame scratch separately
+	// against the format's explicit record/frame ceilings (never maxInt and never
+	// rejecting a valid pointer in a large multi-record group whose selected
+	// document fits).
 	frameLimit := valLimit
-	if page.ValuePtrIsGrouped(ptr) {
-		if valLimit <= maxInt/16 {
-			frameLimit = valLimit * 16
-		} else {
-			frameLimit = maxInt
-		}
-	}
 	recordLimit := maxInt
-	if frameLimit <= maxInt-HeaderSize {
+	if page.ValuePtrIsGrouped(ptr) {
+		recordLimit = uint64(page.ValuePtrGroupedMaxRecordLen)
+		if limits.MaxRecordSize > 0 && uint64(limits.MaxRecordSize) < recordLimit {
+			recordLimit = uint64(limits.MaxRecordSize)
+		}
+		if limits.MaxRecordSize > 0 {
+			frameLimit = uint64(limits.MaxRecordSize)
+		} else {
+			frameLimit = uint64(page.ValuePtrGroupedMaxRecordLen)
+		}
+		if valLimit > frameLimit {
+			frameLimit = valLimit
+		}
+		if frameLimit <= maxInt-HeaderSize && frameLimit+HeaderSize > recordLimit {
+			recordLimit = frameLimit + HeaderSize
+		}
+	} else if frameLimit <= maxInt-HeaderSize {
 		recordLimit = frameLimit + HeaderSize
 	}
-	limits := COWReadLimits{
+	cowLimits := COWReadLimits{
 		MaxRecordBytes: recordLimit,
 		MaxRawBytes:    frameLimit,
 		MaxValueBytes:  valLimit,
 	}
 	oldLen := len(dst)
-	_, inspectErr := f.InspectCOWRecord(ptr, limits)
+	_, inspectErr := f.InspectCOWRecord(ptr, cowLimits)
 	if inspectErr != nil {
 		if errors.Is(inspectErr, ErrCOWReadCapacity) {
 			return nil, ErrCOWReadCapacity

@@ -3285,5 +3285,65 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if rlsPredCalls != 0 || liveRLSCharged != 0 {
 			t.Fatalf("TemplateV1 RLS QueryRowsWithIndexes leaked charge or ran predicate: rlsPredCalls=%d live=%d", rlsPredCalls, liveRLSCharged)
 		}
+
+		// (at) Codex PRRT_kwDOWSOVKs7KehNf: SQL chained JSON_EXTRACT on exact
+		//      integral Decimal128("42") returns NULL (matching projected native int),
+		//      while fractional Decimal128("42.5") keeps $numberDecimal wrapper traversal.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_dec128_chain",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_dec128_chain: %v", err)
+		}
+		dcCol, _ := mgr.OpenCollection("ar_bson_dec128_chain")
+		decInt, err := bson.ParseDecimal128("42")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(42): %v", err)
+		}
+		decFrac, err := bson.ParseDecimal128("42.5")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(42.5): %v", err)
+		}
+		dcRaw, _ := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "di", Value: decInt},
+			{Key: "df", Value: decFrac},
+		})
+		if _, err := dcCol.Insert([]byte("d1"), dcRaw); err != nil {
+			t.Fatalf("Insert ar_bson_dec128_chain: %v", err)
+		}
+		dcPlan := query.QueryPlan{
+			CollectionName: "ar_bson_dec128_chain",
+			PostProject: []query.NamedExpr{
+				{
+					Name: "int_chained",
+					Expr: query.Call("JSON_EXTRACT",
+						query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.di"))),
+						query.Lit(query.StringValue("$.$numberDecimal")),
+					),
+				},
+				{
+					Name: "frac_chained",
+					Expr: query.Call("JSON_EXTRACT",
+						query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.df"))),
+						query.Lit(query.StringValue("$.$numberDecimal")),
+					),
+				},
+			},
+		}
+		cpDC, err := query.Compile(dcCol, mgr, dcPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile dcPlan: %v", err)
+		}
+		resDC, err := cpDC.Execute(ctx)
+		if err != nil || len(resDC.Rows) != 1 {
+			t.Fatalf("Execute dcPlan got (rows=%d, err=%v), want (1, nil)", len(resDC.Rows), err)
+		}
+		if resDC.Rows[0].Values[0].Kind != query.KindNull {
+			t.Fatalf("SQL chained Decimal128(\"42\") -> $numberDecimal = %+v, want NULL", resDC.Rows[0].Values[0])
+		}
+		if resDC.Rows[0].Values[1].Kind != query.KindString || resDC.Rows[0].Values[1].AsString() != "42.5" {
+			t.Fatalf("SQL chained Decimal128(\"42.5\") -> $numberDecimal = %+v, want \"42.5\"", resDC.Rows[0].Values[1])
+		}
 	})
 }

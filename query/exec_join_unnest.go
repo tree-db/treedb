@@ -452,6 +452,7 @@ func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMod
 // injecting the storage document ID as "_id" when absent.
 type lookupMemBudget struct {
 	charge    func(int64) error
+	release   func(int64)
 	remaining func() int64
 }
 
@@ -460,6 +461,13 @@ func (b *lookupMemBudget) chargeBytes(n int64) error {
 		return nil
 	}
 	return b.charge(n)
+}
+
+func (b *lookupMemBudget) releaseBytes(n int64) {
+	if b == nil || b.release == nil || n <= 0 {
+		return
+	}
+	b.release(n)
 }
 
 func (b *lookupMemBudget) remBytes() int64 {
@@ -555,14 +563,39 @@ func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena
 		}
 		return qv, err
 	}
+	// Reserve wrapper + Extended JSON output BEFORE building and encoding so a
+	// large non-native BSON leaf (e.g. regex pattern) cannot exhaust memory.
+	wrapEst := int64(len(rv.Data)) + 16
+	if err := charge(wrapEst); err != nil {
+		return Value{}, err
+	}
 	wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", rv))
-	extJSON, mErr := bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
+	var (
+		extJSON []byte
+		mErr    error
+	)
+	if budget != nil {
+		rem := budget.remBytes()
+		if rem <= 0 {
+			budget.releaseBytes(wrapEst)
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		extJSON, mErr = collections.AppendBSONExtJSONWithMaxBytes(nil, bson.Raw(wrapped), rem)
+		if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+			budget.releaseBytes(wrapEst)
+			return Value{}, ErrMemoryLimitExceeded
+		}
+	} else {
+		extJSON, mErr = bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
+	}
+	budget.releaseBytes(wrapEst)
 	if mErr != nil {
 		return Value{}, err
 	}
 	if err := charge(int64(len(extJSON))); err != nil {
 		return Value{}, err
 	}
+	defer budget.releaseBytes(int64(len(extJSON)))
 	raw, dt, _, gErr := jsonparser.Get(extJSON, "v")
 	if gErr != nil {
 		return NullValue(), nil
@@ -630,8 +663,28 @@ func extractLookupStructuredFieldValue(
 	scratch *ExecutorScratch,
 	decodeExtJSON bool,
 ) (Value, error) {
+	return extractLookupStructuredFieldValueBounded(format, rawDoc, fieldPath, mat, scratch, decodeExtJSON, nil)
+}
+
+func extractLookupStructuredFieldValueBounded(
+	format collections.DocumentFormat,
+	rawDoc []byte,
+	fieldPath string,
+	mat *collections.StoredDocumentJSONMaterializer,
+	scratch *ExecutorScratch,
+	decodeExtJSON bool,
+	budget *lookupMemBudget,
+) (Value, error) {
 	if format != collections.DocumentFormatBSON {
-		return extractStructuredFieldValue(format, rawDoc, fieldPath, mat, scratch, decodeExtJSON)
+		v, err := extractStructuredFieldValue(format, rawDoc, fieldPath, mat, scratch, decodeExtJSON)
+		if err != nil {
+			return Value{}, err
+		}
+		owned := CloneValueOwned(v)
+		if err := budget.chargeBytes(ValueApproxBytes(owned)); err != nil {
+			return Value{}, err
+		}
+		return owned, nil
 	}
 	if len(rawDoc) == 0 {
 		return MissingValue(), nil
@@ -647,7 +700,14 @@ func extractLookupStructuredFieldValue(
 	if err != nil {
 		return MissingValue(), nil
 	}
-	return bsonCoreValueToLookupRawDocValueWithArena(rv, &scratch.RowArena, decodeExtJSON)
+	if budget != nil {
+		return bsonCoreValueToLookupRawDocValueBounded(rv, nil, decodeExtJSON, budget)
+	}
+	v, err := bsonCoreValueToLookupRawDocValueWithArena(rv, &scratch.RowArena, decodeExtJSON)
+	if err != nil {
+		return Value{}, err
+	}
+	return CloneValueOwned(v), nil
 }
 
 func parseJSONParserValueCharged(raw []byte, dt jsonparser.ValueType, decodeExtJSON bool, budget *lookupMemBudget) (Value, error) {
@@ -810,7 +870,10 @@ func decodeDocumentAsObjectOpts(
 		if mat == nil {
 			return NullValue(), fmt.Errorf("%w: template-v1 object decode requires JSON materializer", ErrUnsupportedPlan)
 		}
-		var err error
+		var (
+			err         error
+			tplReserved int64
+		)
 		if budget != nil {
 			rem := budget.remBytes()
 			if rem <= 0 {
@@ -830,9 +893,17 @@ func decodeDocumentAsObjectOpts(
 			}
 			return NullValue(), err
 		}
+		if budget != nil {
+			tplReserved = int64(cap(scratch.JSONBuf))
+			if cErr := budget.chargeBytes(tplReserved); cErr != nil {
+				scratch.JSONBuf = nil
+				return NullValue(), cErr
+			}
+		}
 		val, decErr := decodeJSONBytesAsObjectOpts(id, scratch.JSONBuf, decodeExtJSON, includeSyntheticID, budget)
 		if budget != nil {
 			scratch.JSONBuf = nil
+			budget.releaseBytes(tplReserved)
 		}
 		return val, decErr
 
@@ -1224,6 +1295,11 @@ func (cp *CompiledPlan) applyLookupWithMem(
 							}
 							return nil
 						},
+						release: func(n int64) {
+							if n > 0 {
+								rem += n
+							}
+						},
 						remaining: func() int64 { return rem },
 					}
 				}
@@ -1509,6 +1585,33 @@ func (cp *CompiledPlan) applyLookupWithMem(
 							return true, nil
 						}
 					}
+					var rowBudget *lookupMemBudget
+					var rowCharged int64
+					if maxMem > 0 {
+						rowBudget = &lookupMemBudget{
+							charge: func(n int64) error {
+								if n <= 0 {
+									return nil
+								}
+								if memUsed+rowCharged+n > maxMem {
+									return ErrMemoryLimitExceeded
+								}
+								rowCharged += n
+								return nil
+							},
+							release: func(n int64) {
+								if n > 0 {
+									rowCharged -= n
+									if rowCharged < 0 {
+										rowCharged = 0
+									}
+								}
+							},
+							remaining: func() int64 {
+								return maxMem - memUsed - rowCharged
+							},
+						}
+					}
 					fVals := make([]Value, len(projFields))
 					for fi, fn := range projFields {
 						var fv Value
@@ -1529,17 +1632,21 @@ func (cp *CompiledPlan) applyLookupWithMem(
 								if err := ensureBoundedTemplateJSON(); err != nil {
 									return false, err
 								}
-								fv, err = extractLookupStructuredFieldValue(rowFmt, docBytes, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+								fv, err = extractLookupStructuredFieldValueBounded(rowFmt, docBytes, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, rowBudget)
 								if err != nil {
 									return false, err
 								}
 							} else {
 								fv = NullValue()
 							}
+							fVals[fi] = fv
 						} else {
-							fv = ValueFromProjectedScalar(r.Values[fi+1])
+							fv = CloneValueOwned(ValueFromProjectedScalar(r.Values[fi+1]))
+							if err := rowBudget.chargeBytes(ValueApproxBytes(fv)); err != nil {
+								return false, err
+							}
+							fVals[fi] = fv
 						}
-						fVals[fi] = CloneValueOwned(fv)
 					}
 					obj = buildProjectedForeignObject(projFields, fVals)
 					rawBSONVal := NullValue()
@@ -1560,28 +1667,22 @@ func (cp *CompiledPlan) applyLookupWithMem(
 							scratch.RowArena.Reset()
 							return true, nil
 						}
-						var rowBudget *lookupMemBudget
-						if maxMem > 0 {
-							rem := maxMem - memUsed - ValueApproxBytes(obj)
-							if rem <= 0 {
-								return false, ErrMemoryLimitExceeded
-							}
-							rowBudget = &lookupMemBudget{
-								charge: func(n int64) error {
-									if n <= 0 {
-										return nil
-									}
-									rem -= n
-									if rem < 0 {
-										return ErrMemoryLimitExceeded
-									}
-									return nil
-								},
-								remaining: func() int64 { return rem },
-							}
-						}
 						if needRawDoc {
-							if err := ensureBoundedTemplateJSON(); err != nil {
+							// Reserve projected object bytes against memUsed while
+							// ensureBoundedTemplateJSON expands TemplateV1 so both
+							// live buffers share one exact remaining budget.
+							if maxMem > 0 && rowCharged > 0 {
+								memUsed += rowCharged
+								if memUsed > maxMem {
+									memUsed -= rowCharged
+									return false, ErrMemoryLimitExceeded
+								}
+								err = ensureBoundedTemplateJSON()
+								memUsed -= rowCharged
+								if err != nil {
+									return false, err
+								}
+							} else if err := ensureBoundedTemplateJSON(); err != nil {
 								return false, err
 							}
 							rawObj, err = decodeLookupRawDoc(rowFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, rowBudget)
@@ -1673,6 +1774,11 @@ func (cp *CompiledPlan) applyLookupWithMem(
 								return ErrMemoryLimitExceeded
 							}
 							return nil
+						},
+						release: func(n int64) {
+							if n > 0 {
+								rem += n
+							}
 						},
 						remaining: func() int64 { return rem },
 					}
@@ -1913,6 +2019,15 @@ func (cp *CompiledPlan) applyLookupWithMem(
 					if maxMem > 0 {
 						workerBudget = &lookupMemBudget{
 							charge: reserveShared,
+							release: func(n int64) {
+								if n > 0 {
+									if n > reserved {
+										n = reserved
+									}
+									totalMem.Add(-n)
+									reserved -= n
+								}
+							},
 							remaining: func() int64 {
 								return maxMem - totalMem.Load()
 							},
@@ -1924,20 +2039,20 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						for fi, fn := range spec.ForeignFields {
 							var fv Value
 							if scratch.Projected[fi+1].Kind == collections.ProjectedScalarOther {
-								fv, err = extractLookupStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+								fv, err = extractLookupStructuredFieldValueBounded(foreignFmt, rec.Document, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, workerBudget)
 								if err != nil {
 									releaseReserved()
 									return err
 								}
+								fVals[fi] = fv
 							} else {
-								fv = ValueFromProjectedScalar(scratch.Projected[fi+1])
+								ownedFV := CloneValueOwned(ValueFromProjectedScalar(scratch.Projected[fi+1]))
+								if err := workerBudget.chargeBytes(ValueApproxBytes(ownedFV)); err != nil {
+									releaseReserved()
+									return err
+								}
+								fVals[fi] = ownedFV
 							}
-							ownedFV := CloneValueOwned(fv)
-							if err := workerBudget.chargeBytes(ValueApproxBytes(ownedFV)); err != nil {
-								releaseReserved()
-								return err
-							}
-							fVals[fi] = ownedFV
 						}
 						obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
 					} else {
@@ -2695,7 +2810,10 @@ func decodeLookupRawDoc(
 		if mat == nil {
 			return NullValue(), fmt.Errorf("%w: template-v1 object decode requires JSON materializer", ErrUnsupportedPlan)
 		}
-		var err error
+		var (
+			err         error
+			tplReserved int64
+		)
 		if budget != nil {
 			rem := budget.remBytes()
 			if rem <= 0 {
@@ -2715,9 +2833,17 @@ func decodeLookupRawDoc(
 			}
 			return NullValue(), err
 		}
+		if budget != nil {
+			tplReserved = int64(cap(scratch.JSONBuf))
+			if cErr := budget.chargeBytes(tplReserved); cErr != nil {
+				scratch.JSONBuf = nil
+				return NullValue(), cErr
+			}
+		}
 		val, decErr := decodeJSONBytesAsObjectSelected(scratch.JSONBuf, fields, decodeExtJSON, budget)
 		if budget != nil {
 			scratch.JSONBuf = nil
+			budget.releaseBytes(tplReserved)
 		}
 		return val, decErr
 	default:

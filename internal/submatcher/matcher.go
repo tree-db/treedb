@@ -160,12 +160,13 @@ type mergedEventField struct {
 
 // Snapshot is an immutable compiled subscription index safe for concurrent reads.
 type Snapshot struct {
-	allIDs      *ordinalset.Set
-	activeIDs   []uint32
-	threshold   int
-	exactScope  map[string]*ordinalset.Set
-	prefixScope map[string]*ordinalset.Set
-	anyScope    *ordinalset.Set
+	allIDs               *ordinalset.Set
+	activeIDs            []uint32
+	threshold            int
+	exactScope           map[string]*ordinalset.Set
+	prefixScope          map[string]*ordinalset.Set
+	lifecyclePrefixScope map[string]*ordinalset.Set
+	anyScope             *ordinalset.Set
 
 	posIndex  map[fieldKey]*ordinalset.Set
 	negOpType map[ScalarKey]*ordinalset.Set
@@ -455,44 +456,40 @@ func (s *Snapshot) Match(ev Event) []uint32 {
 }
 
 func (s *Snapshot) lifecycleScopeCandidates(opType, scopeKey string) (*ordinalset.Set, bool) {
-	switch opType {
-	case "invalidate", "dropDatabase":
-		// Match collections.matchesWatchEvent semantics:
-		// exact match on exactScope or prefixScope equality (never arbitrary
-		// prefix containment, so dropping "db.orders" does not invalidate "db.").
-		var out *ordinalset.Set
-		var owned bool
-		add := func(set *ordinalset.Set) {
-			if set == nil || set.IsEmpty() {
-				return
-			}
-			if out == nil {
-				out = set
-				return
-			}
-			dst := ordinalset.AcquireSet()
-			next := ordinalset.Or(dst, out, set)
-			if owned {
-				ordinalset.ReleaseSet(out)
-			}
-			if next == dst {
-				out = next
-				owned = true
-			} else {
-				ordinalset.ReleaseSet(dst)
-				out = next
-				owned = false
-			}
-		}
-		add(s.anyScope)
-		if scopeKey != "" {
-			add(s.exactScope[scopeKey])
-			add(s.prefixScope[scopeKey])
-		}
-		if out == nil {
+	if scopeKey == "" {
+		if opType == "invalidate" || opType == "dropDatabase" {
 			return ordinalset.Empty(), false
 		}
-		return out, owned
+		return s.scopeCandidates(scopeKey)
+	}
+	switch opType {
+	case "dropDatabase":
+		// Match collections/change_stream.go:1046-1057: only matching nonempty prefix.
+		if set := s.lifecyclePrefixScope[scopeKey]; set != nil && !set.IsEmpty() {
+			return set, false
+		}
+		return ordinalset.Empty(), false
+	case "invalidate":
+		// Match collections/change_stream.go:1046-1057: exact scope or prefix equality
+		// (never unscoped anyScope or arbitrary prefix containment).
+		exact := s.exactScope[scopeKey]
+		prefix := s.lifecyclePrefixScope[scopeKey]
+		if exact == nil || exact.IsEmpty() {
+			if prefix != nil && !prefix.IsEmpty() {
+				return prefix, false
+			}
+			return ordinalset.Empty(), false
+		}
+		if prefix == nil || prefix.IsEmpty() {
+			return exact, false
+		}
+		dst := ordinalset.AcquireSet()
+		next := ordinalset.Or(dst, exact, prefix)
+		if next == dst {
+			return next, true
+		}
+		ordinalset.ReleaseSet(dst)
+		return next, false
 	default:
 		return s.scopeCandidates(scopeKey)
 	}
@@ -582,6 +579,7 @@ func buildSnapshot(subs map[uint32]Subscription, threshold int) *Snapshot {
 		threshold:               threshold,
 		exactScope:              make(map[string]*ordinalset.Set),
 		prefixScope:             make(map[string]*ordinalset.Set),
+		lifecyclePrefixScope:    make(map[string]*ordinalset.Set),
 		posIndex:                make(map[fieldKey]*ordinalset.Set),
 		negOpType:               make(map[ScalarKey]*ordinalset.Set),
 		negColl:                 make(map[ScalarKey]*ordinalset.Set),
@@ -592,6 +590,7 @@ func buildSnapshot(subs map[uint32]Subscription, threshold int) *Snapshot {
 	var anyScopeB ordinalset.Builder
 	exactB := make(map[string]*ordinalset.Builder)
 	prefixB := make(map[string]*ordinalset.Builder)
+	lifecyclePrefixB := make(map[string]*ordinalset.Builder)
 	posB := make(map[fieldKey]*ordinalset.Builder)
 	negOpB := make(map[ScalarKey]*ordinalset.Builder)
 	negCollB := make(map[ScalarKey]*ordinalset.Builder)
@@ -634,6 +633,9 @@ func buildSnapshot(subs map[uint32]Subscription, threshold int) *Snapshot {
 
 	for _, id := range ids {
 		sub := subs[id]
+		if sub.PrefixCollection != "" {
+			getB(lifecyclePrefixB, sub.PrefixCollection).AddU32(id)
+		}
 		switch {
 		case sub.ExactCollection != "":
 			getB(exactB, sub.ExactCollection).AddU32(id)
@@ -697,6 +699,9 @@ func buildSnapshot(subs map[uint32]Subscription, threshold int) *Snapshot {
 	}
 	for k, b := range prefixB {
 		s.prefixScope[k] = mustBuild(b)
+	}
+	for k, b := range lifecyclePrefixB {
+		s.lifecyclePrefixScope[k] = mustBuild(b)
 	}
 	for k, b := range posB {
 		s.posIndex[k] = mustBuild(b)

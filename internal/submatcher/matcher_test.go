@@ -247,6 +247,25 @@ func TestSubmatcherThresholdAndConcurrency(t *testing.T) {
 	if got := m.Match(Event{OperationType: "invalidate", ScopeKey: "orders", IsLifecycle: true}); len(got) != 0 {
 		t.Fatalf("below threshold lifecycle leaked out-of-scope subs: got=%v", got)
 	}
+
+	// Lifecycle parity: unscoped, exact-only, prefix-only, and dual-scope watches.
+	lm := NewMatcher(1)
+	lm.Upsert(Subscription{ID: 1})                                                        // unscoped
+	lm.Upsert(Subscription{ID: 2, ExactCollection: "db.orders"})                          // exact-only
+	lm.Upsert(Subscription{ID: 3, PrefixCollection: "db."})                               // prefix-only
+	lm.Upsert(Subscription{ID: 4, ExactCollection: "db.orders", PrefixCollection: "db."}) // dual-scope
+	if got := lm.Match(Event{OperationType: "dropDatabase", ScopeKey: "db.", IsLifecycle: true}); !slices.Equal(got, []uint32{3, 4}) {
+		t.Fatalf("dropDatabase db. got=%v want [3 4]", got)
+	}
+	if got := lm.Match(Event{OperationType: "dropDatabase", ScopeKey: "db.orders", IsLifecycle: true}); len(got) != 0 {
+		t.Fatalf("dropDatabase db.orders got=%v want []", got)
+	}
+	if got := lm.Match(Event{OperationType: "invalidate", ScopeKey: "db.", IsLifecycle: true}); !slices.Equal(got, []uint32{3, 4}) {
+		t.Fatalf("invalidate db. got=%v want [3 4]", got)
+	}
+	if got := lm.Match(Event{OperationType: "invalidate", ScopeKey: "db.orders", IsLifecycle: true}); !slices.Equal(got, []uint32{2, 4}) {
+		t.Fatalf("invalidate db.orders got=%v want [2 4]", got)
+	}
 	m.Upsert(Subscription{ID: 16, ExactCollection: "orders"})
 	// At threshold (16): scopes down to ID 16.
 	if got := m.Match(Event{Collection: "orders"}); !slices.Equal(got, []uint32{16}) {

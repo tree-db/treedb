@@ -80,8 +80,7 @@ func TestInt64StatsZeroCountRoundTripAndValidation(t *testing.T) {
 				t.Fatalf("BuildColumnPart: %v", err)
 			}
 			img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
-				LayoutLogicalTypes:     map[string]string{"id": "int64", "v": "int64"},
-				EnableLayoutContractV4: true,
+				LayoutLogicalTypes: map[string]string{"id": "int64", "v": "int64"},
 			})
 			if err != nil {
 				t.Fatalf("BuildColumnPartImage: %v", err)
@@ -158,18 +157,18 @@ func TestInt64StatsZeroCountNarrowIntegerTypes(t *testing.T) {
 func TestInt64StatsZeroCountCorruptAndLegacyCompat(t *testing.T) {
 	base := Int64ColumnStats{
 		Envelope: ColumnStatsEnvelope{
-			Version:     ColumnStatsEnvelopeVersion,
-			PartID:      7,
-			ColumnName:  "x",
-			ColumnType:  ColumnTypeInt64,
-			Encoding:    EncodingRawInt64,
-			Compression: CompressionNone,
-			Rows:        10,
-			Blocks:      2,
-			NullCount:   4,
+			Version:      ColumnStatsEnvelopeVersion,
+			PartID:       7,
+			ColumnName:   "x",
+			ColumnType:   ColumnTypeInt64,
+			Encoding:     EncodingRawInt64,
+			Compression:  CompressionNone,
+			Rows:         10,
+			Blocks:       2,
+			NullCount:    4,
 			VisibleCount: 10,
-			ValueCount:  6,
-			PayloadKind: ColumnStatsPayloadInt64V1,
+			ValueCount:   6,
+			PayloadKind:  ColumnStatsPayloadInt64V1,
 		},
 		Count:        10,
 		NullCount:    4,
@@ -373,7 +372,6 @@ func TestLayoutContractV4RoundTripFastParseAndBlockCRC32(t *testing.T) {
 			opts: ColumnPartImageOptions{
 				Dictionaries:              dicts,
 				PerColumnDictionaryBlocks: true,
-				EnableLayoutContractV4:    true,
 			},
 		},
 		{
@@ -382,7 +380,6 @@ func TestLayoutContractV4RoundTripFastParseAndBlockCRC32(t *testing.T) {
 				Dictionaries:              dicts,
 				PerColumnDictionaryBlocks: true,
 				SectionCompression:        CompressionZSTD,
-				EnableLayoutContractV4:    true,
 			},
 		},
 		{
@@ -392,7 +389,6 @@ func TestLayoutContractV4RoundTripFastParseAndBlockCRC32(t *testing.T) {
 				PerColumnDictionaryBlocks: true,
 				SectionAutoCodec:          true,
 				SectionAutoCodecOptions:   AutoCodecOptions{Profile: AutoCodecBalanced},
-				EnableLayoutContractV4:    true,
 			},
 		},
 	} {
@@ -537,7 +533,6 @@ func TestLayoutContractV4CorruptionFailsClosed(t *testing.T) {
 	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
 		Dictionaries:              dicts,
 		PerColumnDictionaryBlocks: true,
-		EnableLayoutContractV4:    true,
 	})
 	if err != nil {
 		t.Fatalf("BuildColumnPartImage: %v", err)
@@ -589,7 +584,7 @@ func TestLayoutContractV4CorruptionFailsClosed(t *testing.T) {
 	v3Img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
 		Dictionaries:              dicts,
 		PerColumnDictionaryBlocks: true,
-		EnableLayoutContractV4:    false,
+		DisableLayoutContractV4:   true,
 	})
 	if err != nil {
 		t.Fatalf("BuildColumnPartImage(v3): %v", err)
@@ -638,8 +633,7 @@ func TestLayoutContractV4NoStatsNoDictsAndOffsetsList(t *testing.T) {
 		t.Fatalf("BuildColumnPart: %v", err)
 	}
 	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
-		LayoutLogicalTypes:     map[string]string{"id": "int64", "payload": "bytes"},
-		EnableLayoutContractV4: true,
+		LayoutLogicalTypes: map[string]string{"id": "int64", "payload": "bytes"},
 	})
 	if err != nil {
 		t.Fatalf("BuildColumnPartImage: %v", err)
@@ -681,7 +675,6 @@ func TestLayoutContractV4RejectsTruncatedTableOnlyDLEN(t *testing.T) {
 	opts := ColumnPartImageOptions{
 		Dictionaries:              dicts,
 		PerColumnDictionaryBlocks: true,
-		EnableLayoutContractV4:    true,
 	}
 	img, err := BuildColumnPartImage(part, opts)
 	if err != nil {

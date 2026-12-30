@@ -669,9 +669,14 @@ func queryReadyBaseRewriteLayoutContractChecksum(tb testing.TB, image *ColumnPar
 			encodeColumnPartLayoutContractSection(&enc, aux.Section)
 		}
 	}
+	if contract.Version >= ColumnPartLayoutContractVersionV4 {
+		encodeColumnPartLayoutContractSection(&enc, contract.ColumnStats)
+		encodeColumnPartLayoutContractSection(&enc, contract.DictLengths)
+		encodeColumnPartLayoutContractSection(&enc, contract.DictLengthsIndex)
+	}
 	enc.u32(uint32(len(contract.Columns)))
 	for _, contractColumn := range contract.Columns {
-		if err := encodeColumnPartLayoutContractColumn(&enc, contractColumn); err != nil {
+		if err := encodeColumnPartLayoutContractColumnWithVersion(&enc, contractColumn, contract.Version); err != nil {
 			tb.Fatalf("encode layout contract column %s: %v", contractColumn.Name, err)
 		}
 	}

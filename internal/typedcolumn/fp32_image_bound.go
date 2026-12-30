@@ -105,7 +105,7 @@ func FP32ImageEncodedUpperBound(opts Options, rows int, imageOpts ColumnPartImag
 	// list extensions/dictionaries); 88 bytes per block. Logical strings owned
 	// by image options are included rather than assuming their spelling.
 	lcHeaderBytes := int64(80)
-	if imageOpts.EnableLayoutContractV4 {
+	if !imageOpts.DisableLayoutContractV4 {
 		lcHeaderBytes += 60 // ColumnStats + DictLengths + DictLengthsIndex (3 x 20B)
 	}
 	n.add(lcHeaderBytes + 2*152 + pn + vn + int64(len(imageOpts.LayoutLogicalTypes[p.Name])) + int64(len(imageOpts.LayoutLogicalTypes[v.Name])))

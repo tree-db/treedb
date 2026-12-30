@@ -360,12 +360,12 @@ type ColumnPartImageOptions struct {
 	// blocks using dictionaryIndexedFlagFSST (1 << 2). Defaults to false in
 	// CP8 until all direct DICT v2 parsers (CP9b) support the flag.
 	AllowFSSTDictionaries bool
-	// EnableLayoutContractV4 emits ColumnPartLayoutContract in format v4
-	// (adding ColumnStats + DictLengths/DictLengthsIndex section descriptors
-	// and per-block PayloadCRC32 in the existing 88-byte block slot). Defaults
-	// to false in PR C1 until PR C2 updates collections/column_zone_meta.go to
-	// delegate directly to ParseColumnPartLayoutContractFast.
-	EnableLayoutContractV4               bool
+	// DisableLayoutContractV4 forces emitting legacy ColumnPartLayoutContract
+	// format v3 instead of the default format v4 (which adds ColumnStats +
+	// DictLengths/DictLengthsIndex section descriptors and per-block
+	// PayloadCRC32 in the existing 88-byte block slot). Intended only for
+	// backward-compatibility tests.
+	DisableLayoutContractV4              bool
 	PruningMetadataSectionCompression    Compression
 	PruningMetadataSectionCompressionSet bool
 	// EncodeWorkers bounds intra-part parallel dictionary/section encoding

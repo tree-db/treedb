@@ -702,9 +702,9 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 	if descriptorData.section.Kind != ColumnPartImageSectionDescriptor {
 		return nil, fmt.Errorf("typedcolumn: layout contract requires descriptor section")
 	}
-	version := ColumnPartLayoutContractVersion
-	if opts.EnableLayoutContractV4 {
-		version = ColumnPartLayoutContractVersionV4
+	version := ColumnPartLayoutContractVersionV4
+	if opts.DisableLayoutContractV4 {
+		version = ColumnPartLayoutContractVersion
 	}
 	var (
 		dictBytes           []byte

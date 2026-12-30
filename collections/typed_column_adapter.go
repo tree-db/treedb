@@ -204,6 +204,10 @@ type typedColumnAdapterColumn struct {
 	DictionaryValuesByCode []string
 	dictValuesOrder        typedColumnAdapterDictOrder
 	cachedProjectedDict    *columnBlockCachedDict
+	dictReq                ProjectedDictRequirement
+	dictLengths            *columnBlockCachedDictLengths
+	dictEmptyCode          int32
+	hasDictEmptyCode       bool
 	FixedWidthEncoding     ColumnFixedWidthEncoding
 }
 
@@ -13122,6 +13126,11 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 						dst.DictSorted = dictSorted
 						dst.DictRuneLens = dictRuneLens
 						dst.DictHashes = dictHashes
+						applyProjectedColumnDictLightMeta(&dst, &col, nil, nil)
+						dst.DictCodes = scanned.Columns[col.Definition.Name]
+						batch.Columns[i] = dst
+						continue
+					} else if applyProjectedColumnDictLightMeta(&dst, &col, nil, nil) {
 						dst.DictCodes = scanned.Columns[col.Definition.Name]
 						batch.Columns[i] = dst
 						continue
@@ -13315,7 +13324,8 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 
 				case ColumnStoreValueString:
 					if field.Dictionary {
-						if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictImmutable, dictSorted, dictRuneLens, dictHashes, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes, populateDictRuneLens, populateDictHashes); haveDict {
+						dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictImmutable, dictSorted, dictRuneLens, dictHashes, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes, populateDictRuneLens, populateDictHashes)
+						if haveDict || col.hasDictEmptyCode {
 							codes := prev.DictCodes
 							if cap(codes) < rowCount {
 								codes = make([]int64, rowCount)
@@ -13349,16 +13359,19 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 								}
 							}
 							dst.Kind = ProjectedColumnString
-							dst.Dict = dict
-							dst.DictBytes = dictBytes
-							dst.DictArena = dictArena
-							dst.DictOffsets = dictOffsets
-							dst.DictAllASCII = dictAllASCII
-							dst.DictValidUTF8 = dictValidUTF8
-							dst.DictImmutable = dictImmutable
-							dst.DictSorted = dictSorted
-							dst.DictRuneLens = dictRuneLens
-							dst.DictHashes = dictHashes
+							if haveDict {
+								dst.Dict = dict
+								dst.DictBytes = dictBytes
+								dst.DictArena = dictArena
+								dst.DictOffsets = dictOffsets
+								dst.DictAllASCII = dictAllASCII
+								dst.DictValidUTF8 = dictValidUTF8
+								dst.DictImmutable = dictImmutable
+								dst.DictSorted = dictSorted
+								dst.DictRuneLens = dictRuneLens
+								dst.DictHashes = dictHashes
+							}
+							applyProjectedColumnDictLightMeta(&dst, &col, nil, nil)
 							dst.DictCodes = codes
 							handled = true
 						}
@@ -13516,18 +13529,20 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 }
 
 type typedColumnProjectedColumnScratch struct {
-	int64s      []int64
-	uint32s     []uint32
-	float64s    []float64
-	bools       []bool
-	strings     []string
-	bytes       [][]byte
-	dict        []string
-	dictBytes   [][]byte
-	dictArena   []byte
-	dictOffsets []uint32
-	valid       []bool
-	missing     []bool
+	int64s       []int64
+	uint32s      []uint32
+	float64s     []float64
+	bools        []bool
+	strings      []string
+	bytes        [][]byte
+	dict         []string
+	dictBytes    [][]byte
+	dictArena    []byte
+	dictOffsets  []uint32
+	dictRuneLens []uint32
+	dictByteLens []uint32
+	valid        []bool
+	missing      []bool
 }
 
 type typedColumnProjectedBatchScratch struct {
@@ -14409,7 +14424,7 @@ func typedColumnAdapterCanCacheColumnGranules(
 			return true
 		case ColumnStoreValueString:
 			return field.Dictionary &&
-				(col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0)
+				(col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0 || col.hasDictEmptyCode)
 		}
 	}
 	return false
@@ -14656,6 +14671,9 @@ func typedColumnAdapterScanZeroCopyGranulesWithCacheRange(
 					dst.DictArena = dictArena
 					dst.DictOffsets = dictOffsets
 				}
+				applyProjectedColumnDictLightMeta(&dst, col, &colScratch.dictRuneLens, &colScratch.dictByteLens)
+			} else if len(col.DictionaryValuesByCode) == 0 && len(col.Dictionary) == 0 && col.hasDictEmptyCode {
+				applyProjectedColumnDictLightMeta(&dst, col, &colScratch.dictRuneLens, &colScratch.dictByteLens)
 			} else {
 				prevDict := ProjectedColumnSlice{
 					Dict:        colScratch.dict,
@@ -14681,6 +14699,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCacheRange(
 				dst.DictSorted = dictSorted
 				dst.DictRuneLens = dictRuneLens
 				dst.DictHashes = dictHashes
+				applyProjectedColumnDictLightMeta(&dst, col, &colScratch.dictRuneLens, &colScratch.dictByteLens)
 			}
 		}
 		zcBatch.Columns[i] = dst
@@ -14880,9 +14899,187 @@ func typedColumnAdapterCanCachePayloadGranulesBeforeDict(
 ) bool {
 	if field.Nullable && field.ValueType == ColumnStoreValueString {
 		return field.Dictionary && partCol.Definition.Encoding == typedcolumn.EncodingNullableInt64 &&
-			(partCol.Definition.Cardinality > 0 || col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0)
+			(partCol.Definition.Cardinality > 0 || col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0 || col.hasDictEmptyCode)
 	}
 	return typedColumnAdapterCanCacheColumnGranules(field, col, partCol)
+}
+
+func computeEmptyCodeFromProjectedSlice(dst *ProjectedColumnSlice) int32 {
+	if dst == nil {
+		return -1
+	}
+	if len(dst.DictOffsets) > 1 {
+		n := len(dst.DictOffsets) - 1
+		if dst.DictSorted {
+			if dst.DictOffsets[0] == dst.DictOffsets[1] {
+				return 0
+			}
+			return -1
+		}
+		for i := 0; i < n; i++ {
+			if dst.DictOffsets[i] == dst.DictOffsets[i+1] {
+				return int32(i)
+			}
+		}
+		return -1
+	}
+	if len(dst.Dict) > 0 {
+		if dst.DictSorted {
+			if len(dst.Dict[0]) == 0 {
+				return 0
+			}
+			return -1
+		}
+		for i, s := range dst.Dict {
+			if len(s) == 0 {
+				return int32(i)
+			}
+		}
+		return -1
+	}
+	if len(dst.DictBytes) > 0 {
+		if dst.DictSorted {
+			if len(dst.DictBytes[0]) == 0 {
+				return 0
+			}
+			return -1
+		}
+		for i, b := range dst.DictBytes {
+			if len(b) == 0 {
+				return int32(i)
+			}
+		}
+		return -1
+	}
+	return -1
+}
+
+func computeFallbackLengthsFromProjectedSlice(
+	dst *ProjectedColumnSlice,
+	runeScratch *[]uint32,
+	byteScratch *[]uint32,
+) (runeLens []uint32, byteLens []uint32) {
+	if dst == nil {
+		return nil, nil
+	}
+	var n int
+	switch {
+	case len(dst.DictOffsets) > 1:
+		n = len(dst.DictOffsets) - 1
+	case len(dst.Dict) > 0:
+		n = len(dst.Dict)
+	case len(dst.DictBytes) > 0:
+		n = len(dst.DictBytes)
+	default:
+		return nil, nil
+	}
+	allocU32 := func(scratch *[]uint32, size int) []uint32 {
+		if scratch != nil {
+			buf := *scratch
+			if cap(buf) < size {
+				buf = make([]uint32, size)
+			} else {
+				buf = buf[:size]
+			}
+			*scratch = buf
+			return buf
+		}
+		return make([]uint32, size)
+	}
+	byteLens = allocU32(byteScratch, n)
+	if len(dst.DictOffsets) > 1 {
+		for i := 0; i < n; i++ {
+			byteLens[i] = dst.DictOffsets[i+1] - dst.DictOffsets[i]
+		}
+	} else if len(dst.Dict) > 0 {
+		for i := 0; i < n; i++ {
+			byteLens[i] = uint32(len(dst.Dict[i]))
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			byteLens[i] = uint32(len(dst.DictBytes[i]))
+		}
+	}
+	if dst.DictAllASCII {
+		return byteLens, byteLens
+	}
+	if len(dst.DictRuneLens) == n && dst.DictValidUTF8 {
+		return dst.DictRuneLens, byteLens
+	}
+	runeLens = allocU32(runeScratch, n)
+	if len(dst.DictOffsets) > 1 {
+		arena := dst.DictArena
+		for i := 0; i < n; i++ {
+			runeLens[i] = uint32(utf8.RuneCount(arena[dst.DictOffsets[i]:dst.DictOffsets[i+1]]))
+		}
+	} else if len(dst.Dict) > 0 {
+		for i := 0; i < n; i++ {
+			runeLens[i] = uint32(utf8.RuneCountInString(dst.Dict[i]))
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			runeLens[i] = uint32(utf8.RuneCount(dst.DictBytes[i]))
+		}
+	}
+	return runeLens, byteLens
+}
+
+// applyProjectedColumnDictLightMeta attaches DLEN v1 metadata (DictEmptyCode,
+// HasDictEmptyCode, DictRuneLens, DictByteLens) to dst. When the column was
+// satisfied without decoding part_dictionaries, it populates dst directly from
+// col.dictLengths / col.dictEmptyCode and returns true. When a full dictionary
+// was decoded (e.g. promoted or legacy fallback), it ensures callers requesting
+// ProjectedDictEmptyOnly or ProjectedDictLengthsOnly always receive populated
+// DictEmptyCode and (for LengthsOnly) DictRuneLens + DictByteLens.
+func applyProjectedColumnDictLightMeta(
+	dst *ProjectedColumnSlice,
+	col *typedColumnAdapterColumn,
+	runeScratch *[]uint32,
+	byteScratch *[]uint32,
+) bool {
+	if dst == nil || col == nil {
+		return false
+	}
+	hasFull := len(dst.DictOffsets) > 1 || len(dst.Dict) > 0 || len(dst.DictBytes) > 0
+	if !hasFull {
+		if !col.hasDictEmptyCode {
+			return false
+		}
+		dst.HasDictEmptyCode = true
+		dst.DictEmptyCode = col.dictEmptyCode
+		if col.dictLengths != nil {
+			dst.DictRuneLens = col.dictLengths.runeLens
+			dst.DictByteLens = col.dictLengths.byteLens
+			dst.DictAllASCII = col.dictLengths.allASCII
+			dst.DictValidUTF8 = col.dictLengths.validUTF8
+			dst.DictImmutable = true
+		}
+		return true
+	}
+	if col.dictReq == ProjectedDictFull && !col.hasDictEmptyCode {
+		return true
+	}
+	dst.HasDictEmptyCode = true
+	if col.hasDictEmptyCode {
+		dst.DictEmptyCode = col.dictEmptyCode
+	} else {
+		dst.DictEmptyCode = computeEmptyCodeFromProjectedSlice(dst)
+	}
+	if col.dictReq == ProjectedDictLengthsOnly {
+		if col.dictLengths != nil {
+			dst.DictRuneLens = col.dictLengths.runeLens
+			dst.DictByteLens = col.dictLengths.byteLens
+			dst.DictValidUTF8 = col.dictLengths.validUTF8
+		} else {
+			rLens, bLens := computeFallbackLengthsFromProjectedSlice(dst, runeScratch, byteScratch)
+			dst.DictRuneLens = rLens
+			dst.DictByteLens = bLens
+			if dst.DictAllASCII {
+				dst.DictValidUTF8 = true
+			}
+		}
+	}
+	return true
 }
 
 func attachProjectedColumnDictForZeroCopy(
@@ -14944,6 +15141,11 @@ func attachProjectedColumnDictForZeroCopy(
 			dst.DictArena = dictArena
 			dst.DictOffsets = dictOffsets
 		}
+		applyProjectedColumnDictLightMeta(&dst, col, &colScratch.dictRuneLens, &colScratch.dictByteLens)
+		return dst, true
+	}
+	if len(col.DictionaryValuesByCode) == 0 && len(col.Dictionary) == 0 && col.hasDictEmptyCode {
+		applyProjectedColumnDictLightMeta(&dst, col, &colScratch.dictRuneLens, &colScratch.dictByteLens)
 		return dst, true
 	}
 	prevDict := ProjectedColumnSlice{
@@ -14970,6 +15172,7 @@ func attachProjectedColumnDictForZeroCopy(
 	dst.DictSorted = dictSorted
 	dst.DictRuneLens = dictRuneLens
 	dst.DictHashes = dictHashes
+	applyProjectedColumnDictLightMeta(&dst, col, &colScratch.dictRuneLens, &colScratch.dictByteLens)
 	return dst, true
 }
 
@@ -15052,6 +15255,8 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		nil,
 		verifyPayloadCol,
 		verifyPayloadData,
+		nil,
+		nil,
 		fn,
 	)
 }
@@ -15093,6 +15298,8 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 	verifyPayloadDictModes func(modes map[string]typedColumnAdapterDictionaryMode) error,
 	verifyPayloadCol func(idx int) error,
 	verifyPayloadData func() error,
+	resolvePayloadDictLightReqs func() error,
+	payloadBlockVerifier *columnPartBlockVerifyState,
 	fn func(workerID int, batch *ProjectedColumnBatch) error,
 ) (typedColumnZeroCopyPreFilterScanResult, error) {
 	if parsed == nil || parsed.part == nil || parsed.part.Part == nil || !cacheable || cache == nil || !cache.enabled() ||
@@ -15356,13 +15563,14 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 		kind: columnBlockCacheKindGranule,
 	}
 	allPayloadDictModes := payloadAdapterOpts.DictionaryModes
-	canDeferPayloadDicts := len(allPayloadDictModes) > 0 && (partDictFilter != nil || len(payloadDictFilterIdx) > 0)
+	canDeferPayloadDicts := (len(allPayloadDictModes) > 0 || resolvePayloadDictLightReqs != nil) && (partDictFilter != nil || len(payloadDictFilterIdx) > 0)
 	var decodedPayloadDicts map[string]bool
 	var remainingPayloadDictModes map[string]typedColumnAdapterDictionaryMode
+	payloadLightReqsResolved := resolvePayloadDictLightReqs == nil
 	payloadFilterReady := false
 	remainingPayloadReady := false
-	remainingPayloadVerified := verifyPayloadData == nil
-	deferVerifyRemaining := len(payloadDictFilterIdx) > 0 && verifyPayloadCol != nil && verifyPayloadData != nil
+	remainingPayloadVerified := verifyPayloadData == nil && payloadBlockVerifier == nil
+	deferVerifyRemaining := len(payloadDictFilterIdx) > 0 && ((verifyPayloadCol != nil && verifyPayloadData != nil) || payloadBlockVerifier != nil)
 	var verifiedPayloadCols []bool
 	if deferVerifyRemaining {
 		verifiedPayloadCols = make([]bool, nPayload)
@@ -15591,13 +15799,19 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 
 		if !payloadFilterReady && nPayload > 0 {
 			if !canDeferPayloadDicts {
-				needUnlock := len(allPayloadDictModes) > 0 || (verifyPayloadData != nil && !deferVerifyRemaining)
+				needUnlock := len(allPayloadDictModes) > 0 || !payloadLightReqsResolved || (verifyPayloadData != nil && !deferVerifyRemaining)
 				if needUnlock {
 					unlockPrune()
 					if len(allPayloadDictModes) > 0 {
 						if err := verifyAndDecodePayloadDictSubset(allPayloadDictModes); err != nil {
 							return res, err
 						}
+					}
+					if !payloadLightReqsResolved {
+						if err := resolvePayloadDictLightReqs(); err != nil {
+							return res, err
+						}
+						payloadLightReqsResolved = true
 					}
 					if verifyPayloadData != nil && !deferVerifyRemaining {
 						if err := verifyPayloadData(); err != nil {
@@ -15631,6 +15845,18 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 				if partDictFilter != nil {
 					keepPart, pdfErr := runPartDictFilterLazy(partDictFilter, workerID, baseBatch.Generation, baseBatch.PartID, baseBatch.PartIdx, part, func(colName string) error {
 						dictKey, mode, ok := resolvePayloadDictModeKey(colName)
+						if !ok {
+							if col := part.columnPtrByName(colName); col != nil &&
+								col.Field.ValueType == ColumnStoreValueString &&
+								col.Field.Dictionary &&
+								col.cachedProjectedDict.count() == 0 &&
+								len(col.DictionaryValuesByCode) == 0 &&
+								len(col.Dictionary) == 0 {
+								dictKey = col.Definition.Name
+								mode = typedColumnAdapterDictionaryMode{ValuesByCode: true}
+								ok = true
+							}
+						}
 						if !ok || decodedPayloadDicts[dictKey] {
 							return nil
 						}
@@ -15703,6 +15929,12 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 						if err := verifyAndDecodePayloadDictSubset(remModes); err != nil {
 							return res, err
 						}
+					}
+					if !payloadLightReqsResolved {
+						if err := resolvePayloadDictLightReqs(); err != nil {
+							return res, err
+						}
+						payloadLightReqsResolved = true
 					}
 					if verifyPayloadData != nil {
 						if err := verifyPayloadData(); err != nil {
@@ -15790,7 +16022,16 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 		if len(payloadDictFilterIdx) > 0 {
 			granuleKept := true
 			for _, i := range payloadDictFilterIdx {
-				if verifyPayloadCol != nil && !remainingPayloadVerified && (len(verifiedPayloadCols) <= i || !verifiedPayloadCols[i]) {
+				if payloadBlockVerifier != nil {
+					if payloadBlockVerifier.needsVerifyColBlock(i, bi) {
+						unlockPrune()
+						if err := payloadBlockVerifier.verifyColBlock(i, bi); err != nil {
+							return res, err
+						}
+						lockPrune()
+						refreshCacheIDsAfterRelock(true)
+					}
+				} else if verifyPayloadCol != nil && !remainingPayloadVerified && (len(verifiedPayloadCols) <= i || !verifiedPayloadCols[i]) {
 					unlockPrune()
 					if err := verifyPayloadCol(i); err != nil {
 						return res, err
@@ -15817,7 +16058,8 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 		}
 
 		if !remainingPayloadReady && nPayload > 0 {
-			if len(remainingPayloadDictModes) > 0 || (!remainingPayloadVerified && verifyPayloadData != nil) {
+			needBlockVerify := payloadBlockVerifier != nil && payloadBlockVerifier.needsVerifyRemainingBlock(bi, isPayloadDictFilter)
+			if len(remainingPayloadDictModes) > 0 || !payloadLightReqsResolved || needBlockVerify || (!remainingPayloadVerified && verifyPayloadData != nil) {
 				unlockPrune()
 				if len(remainingPayloadDictModes) > 0 {
 					if err := verifyAndDecodePayloadDictSubset(remainingPayloadDictModes); err != nil {
@@ -15825,7 +16067,17 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 					}
 					remainingPayloadDictModes = nil
 				}
-				if !remainingPayloadVerified && verifyPayloadData != nil {
+				if !payloadLightReqsResolved {
+					if err := resolvePayloadDictLightReqs(); err != nil {
+						return res, err
+					}
+					payloadLightReqsResolved = true
+				}
+				if needBlockVerify {
+					if err := payloadBlockVerifier.verifyRemainingBlock(bi, isPayloadDictFilter); err != nil {
+						return res, err
+					}
+				} else if !remainingPayloadVerified && verifyPayloadData != nil {
 					if err := verifyPayloadData(); err != nil {
 						return res, err
 					}
@@ -15843,6 +16095,13 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
 				}
 			}
 			remainingPayloadReady = true
+		} else if nPayload > 0 && payloadBlockVerifier != nil && payloadBlockVerifier.needsVerifyRemainingBlock(bi, isPayloadDictFilter) {
+			unlockPrune()
+			if err := payloadBlockVerifier.verifyRemainingBlock(bi, isPayloadDictFilter); err != nil {
+				return res, err
+			}
+			lockPrune()
+			refreshCacheIDsAfterRelock(true)
 		}
 
 		for i := 0; i < nPayload; i++ {
@@ -16016,6 +16275,9 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						dst.DictArena = dictArena
 						dst.DictOffsets = dictOffsets
 					}
+					applyProjectedColumnDictLightMeta(&dst, col, &colScratch.dictRuneLens, &colScratch.dictByteLens)
+				} else if len(col.DictionaryValuesByCode) == 0 && len(col.Dictionary) == 0 && col.hasDictEmptyCode {
+					applyProjectedColumnDictLightMeta(&dst, col, &colScratch.dictRuneLens, &colScratch.dictByteLens)
 				} else {
 					prevDict := ProjectedColumnSlice{
 						Dict:        colScratch.dict,
@@ -16041,6 +16303,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						dst.DictSorted = dictSorted
 						dst.DictRuneLens = dictRuneLens
 						dst.DictHashes = dictHashes
+						applyProjectedColumnDictLightMeta(&dst, col, &colScratch.dictRuneLens, &colScratch.dictByteLens)
 					}
 				}
 			}
@@ -17642,15 +17905,17 @@ func typedColumnAdapterParseStatsOnly(raw []byte) (typedcolumn.ColumnPartStats, 
 }
 
 type typedColumnAdapterInt64MetaStat struct {
-	ValueCount int
-	SumValid   bool
-	Sum        int64
-	HasSum128  bool
-	Sum128Lo   uint64
-	Sum128Hi   int64
-	HasMinMax  bool
-	Min        int64
-	Max        int64
+	ValueCount   int
+	SumValid     bool
+	Sum          int64
+	HasSum128    bool
+	Sum128Lo     uint64
+	Sum128Hi     int64
+	HasMinMax    bool
+	Min          int64
+	Max          int64
+	HasZeroCount bool
+	ZeroCount    uint64
 }
 
 type typedColumnAdapterMetadataPartSummary struct {
@@ -17692,15 +17957,17 @@ func typedColumnAdapterParseMetadataSummary(raw []byte, needIntStats bool, strin
 						return out, err
 					}
 					out.IntStats[name] = typedColumnAdapterInt64MetaStat{
-						ValueCount: st.ValueCount,
-						SumValid:   st.SumValid,
-						Sum:        st.Sum,
-						HasSum128:  st.HasSum128,
-						Sum128Lo:   st.Sum128Lo,
-						Sum128Hi:   st.Sum128Hi,
-						HasMinMax:  st.HasMinMax,
-						Min:        st.Min,
-						Max:        st.Max,
+						ValueCount:   st.ValueCount,
+						SumValid:     st.SumValid,
+						Sum:          st.Sum,
+						HasSum128:    st.HasSum128,
+						Sum128Lo:     st.Sum128Lo,
+						Sum128Hi:     st.Sum128Hi,
+						HasMinMax:    st.HasMinMax,
+						Min:          st.Min,
+						Max:          st.Max,
+						HasZeroCount: st.HasZeroCount,
+						ZeroCount:    st.ZeroCount,
 					}
 				}
 			}

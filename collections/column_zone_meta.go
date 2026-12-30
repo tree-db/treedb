@@ -31,6 +31,8 @@ type ColumnMetadataAggOp uint8
 const (
 	ColumnMetadataAggCountStar ColumnMetadataAggOp = iota + 1
 	ColumnMetadataAggCount
+	ColumnMetadataAggCountNonZero
+	ColumnMetadataAggCountZero
 	ColumnMetadataAggSum
 	ColumnMetadataAggSumAddConst
 	ColumnMetadataAggSumSubConst
@@ -348,6 +350,8 @@ func (c *Collection) queryColumnMetadataAggregates(
 		switch sp.Op {
 		case ColumnMetadataAggCountStar,
 			ColumnMetadataAggCount,
+			ColumnMetadataAggCountNonZero,
+			ColumnMetadataAggCountZero,
 			ColumnMetadataAggSum,
 			ColumnMetadataAggSumAddConst,
 			ColumnMetadataAggSumSubConst,
@@ -448,7 +452,10 @@ func (c *Collection) queryColumnMetadataAggregates(
 	if len(view.AssetRefs) == 0 {
 		out := make([]ColumnMetadataAggValue, len(specs))
 		for i, sp := range specs {
-			if sp.Op == ColumnMetadataAggCountStar || sp.Op == ColumnMetadataAggCount {
+			if sp.Op == ColumnMetadataAggCountStar ||
+				sp.Op == ColumnMetadataAggCount ||
+				sp.Op == ColumnMetadataAggCountNonZero ||
+				sp.Op == ColumnMetadataAggCountZero {
 				out[i] = ColumnMetadataAggValue{HasValue: true, Int64: 0}
 			}
 		}
@@ -616,7 +623,10 @@ func (c *Collection) queryColumnMetadataAggregates(
 	if len(tasks) == 0 {
 		out := make([]ColumnMetadataAggValue, len(specs))
 		for i, sp := range specs {
-			if sp.Op == ColumnMetadataAggCountStar || sp.Op == ColumnMetadataAggCount {
+			if sp.Op == ColumnMetadataAggCountStar ||
+				sp.Op == ColumnMetadataAggCount ||
+				sp.Op == ColumnMetadataAggCountNonZero ||
+				sp.Op == ColumnMetadataAggCountZero {
 				out[i] = ColumnMetadataAggValue{HasValue: true, Int64: 0}
 			}
 		}
@@ -818,10 +828,35 @@ func (c *Collection) queryColumnMetadataAggregates(
 						lazyHeaderImg = hdrImg
 						hasLazyHeaderImg = true
 						var metaErr error
-						lc, metaErr = verifyColumnPartMetadataSections(&rc, ref, pview, hdrImg, true, hasHeaderKey)
+						lc, metaErr = verifyColumnPartMetadataSections(&rc, ref, pview, hdrImg, false, hasHeaderKey)
 						if metaErr != nil {
 							setErr(metaErr)
 							return
+						}
+						if lc != nil {
+							verifyDesc := false
+							if needIntStats {
+								if lc.HasColumnStats {
+									if statsErr := verifyColumnPartColumnStatsSection(&rc, ref, pview, hdrImg, lc); statsErr != nil {
+										setErr(statsErr)
+										return
+									}
+								} else {
+									verifyDesc = true
+								}
+							} else if lc.Version < typedcolumn.ColumnPartLayoutContractVersionV4 {
+								verifyDesc = true
+							}
+							if verifyDesc {
+								if descErr := verifyColumnPartSectionChecksum(&rc, ref, pview, "descriptor", lc.Descriptor); descErr != nil {
+									setErr(descErr)
+									return
+								}
+							}
+							if hasHeaderKey {
+								lc = globalColumnPartHeaderCache.putLayoutChecksums(headerKey, lc)
+							}
+							columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
 						}
 					}
 				} else {
@@ -1016,6 +1051,26 @@ func (c *Collection) queryColumnMetadataAggregates(
 				switch sp.Op {
 				case ColumnMetadataAggCount:
 					localAccs[i].count += int64(st.ValueCount)
+				case ColumnMetadataAggCountNonZero:
+					if !st.HasZeroCount {
+						setErr(fmt.Errorf("%w: missing zero_count stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
+						return
+					}
+					if st.ValueCount < 0 || st.ZeroCount > uint64(st.ValueCount) {
+						setErr(fmt.Errorf("%w: invalid zero_count=%d value_count=%d for %q", ErrColumnQueryPlanUnsupported, st.ZeroCount, st.ValueCount, resolvedCols[i]))
+						return
+					}
+					localAccs[i].count += int64(uint64(st.ValueCount) - st.ZeroCount)
+				case ColumnMetadataAggCountZero:
+					if !st.HasZeroCount {
+						setErr(fmt.Errorf("%w: missing zero_count stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
+						return
+					}
+					if st.ValueCount < 0 || st.ZeroCount > uint64(st.ValueCount) {
+						setErr(fmt.Errorf("%w: invalid zero_count=%d value_count=%d for %q", ErrColumnQueryPlanUnsupported, st.ZeroCount, st.ValueCount, resolvedCols[i]))
+						return
+					}
+					localAccs[i].count += int64(st.ZeroCount)
 				case ColumnMetadataAggSum, ColumnMetadataAggSumAddConst, ColumnMetadataAggSumSubConst, ColumnMetadataAggSumMulConst, ColumnMetadataAggAvg:
 					if !st.SumValid && !st.HasSum128 {
 						setErr(fmt.Errorf("%w: part int64 sum overflow for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
@@ -1156,7 +1211,7 @@ func (c *Collection) queryColumnMetadataAggregates(
 	for i, sp := range specs {
 		a := accs[i]
 		switch sp.Op {
-		case ColumnMetadataAggCountStar, ColumnMetadataAggCount:
+		case ColumnMetadataAggCountStar, ColumnMetadataAggCount, ColumnMetadataAggCountNonZero, ColumnMetadataAggCountZero:
 			out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.count}
 		case ColumnMetadataAggSum:
 			if a.count == 0 {
@@ -1378,6 +1433,14 @@ func (c *Collection) queryColumnMetadataAggregatesRLSFallback(
 				switch sp.Op {
 				case ColumnMetadataAggCount:
 					la[i].count++
+				case ColumnMetadataAggCountNonZero:
+					if v != 0 {
+						la[i].count++
+					}
+				case ColumnMetadataAggCountZero:
+					if v == 0 {
+						la[i].count++
+					}
 				case ColumnMetadataAggSum, ColumnMetadataAggAvg:
 					la[i].count++
 					la[i].sumBig.Add(la[i].sumBig, big.NewInt(v))
@@ -1459,7 +1522,7 @@ func (c *Collection) queryColumnMetadataAggregatesRLSFallback(
 	for i, sp := range specs {
 		a := accs[i]
 		switch sp.Op {
-		case ColumnMetadataAggCountStar, ColumnMetadataAggCount:
+		case ColumnMetadataAggCountStar, ColumnMetadataAggCount, ColumnMetadataAggCountNonZero, ColumnMetadataAggCountZero:
 			out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.count}
 		case ColumnMetadataAggSum:
 			if a.count > 0 {
@@ -1663,6 +1726,14 @@ func (c *Collection) queryColumnMetadataAggregatesRetainedRLSFallback(
 				switch sp.Op {
 				case ColumnMetadataAggCount:
 					la[i].count++
+				case ColumnMetadataAggCountNonZero:
+					if v != 0 {
+						la[i].count++
+					}
+				case ColumnMetadataAggCountZero:
+					if v == 0 {
+						la[i].count++
+					}
 				case ColumnMetadataAggSum, ColumnMetadataAggAvg:
 					la[i].count++
 					la[i].sumBig.Add(la[i].sumBig, big.NewInt(v))
@@ -1745,7 +1816,7 @@ func (c *Collection) queryColumnMetadataAggregatesRetainedRLSFallback(
 	for i, sp := range specs {
 		a := accs[i]
 		switch sp.Op {
-		case ColumnMetadataAggCountStar, ColumnMetadataAggCount:
+		case ColumnMetadataAggCountStar, ColumnMetadataAggCount, ColumnMetadataAggCountNonZero, ColumnMetadataAggCountZero:
 			out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.count}
 		case ColumnMetadataAggSum:
 			if a.count > 0 {
@@ -3875,15 +3946,17 @@ func lookupOrParseColumnPartMetadataSummaryInCache(cache *columnPartHeaderCache,
 					return out, false, err
 				}
 				out.IntStats[name] = typedColumnAdapterInt64MetaStat{
-					ValueCount: st.ValueCount,
-					SumValid:   st.SumValid,
-					Sum:        st.Sum,
-					HasSum128:  st.HasSum128,
-					Sum128Lo:   st.Sum128Lo,
-					Sum128Hi:   st.Sum128Hi,
-					HasMinMax:  st.HasMinMax,
-					Min:        st.Min,
-					Max:        st.Max,
+					ValueCount:   st.ValueCount,
+					SumValid:     st.SumValid,
+					Sum:          st.Sum,
+					HasSum128:    st.HasSum128,
+					Sum128Lo:     st.Sum128Lo,
+					Sum128Hi:     st.Sum128Hi,
+					HasMinMax:    st.HasMinMax,
+					Min:          st.Min,
+					Max:          st.Max,
+					HasZeroCount: st.HasZeroCount,
+					ZeroCount:    st.ZeroCount,
 				}
 			}
 		}
@@ -3898,27 +3971,6 @@ func lookupOrParseColumnPartMetadataSummaryInCache(cache *columnPartHeaderCache,
 // Section-scoped layout-contract checksum index for cold projected scans
 // =============================================================================
 
-const (
-	columnPartLayoutContractLegacyVersion  uint16 = 2
-	columnPartLayoutContractV2HeaderBytes         = 56
-	columnPartLayoutContractV3HeaderBytes         = 80
-	columnPartLayoutContractSectionBytes          = 20
-	columnPartLayoutContractColScalarBytes        = 76
-	columnPartLayoutContractBlockBytes            = 88
-	columnPartLayoutContractMaxStringBytes        = 1 << 20
-	columnPartLayoutContractDictFlag              = uint32(1 << 4)
-	columnPartLayoutContractValidFlagsMask        = uint32(0xff)
-)
-
-type columnPartColumnLayoutChecksums struct {
-	section       typedcolumn.ColumnPartLayoutContractSection
-	offsets       typedcolumn.ColumnPartLayoutContractSection
-	values        typedcolumn.ColumnPartLayoutContractSection
-	dictionary    typedcolumn.ColumnPartLayoutContractSection
-	hasOffsetsVal bool
-	hasDictionary bool
-}
-
 type columnPartV2DictIndexRange struct {
 	blockOff int
 	compLen  int
@@ -3930,17 +3982,9 @@ type columnPartV2DictIndexTable struct {
 }
 
 type columnPartLayoutChecksums struct {
-	version            uint16
-	partID             uint64
-	rows               int
-	imageVersion       uint16
-	manifestBytes      int
-	descriptor         typedcolumn.ColumnPartLayoutContractSection
-	dictIndexHeader    typedcolumn.ColumnPartLayoutContractSection
-	hasDictIndexHeader bool
-	auxDictionaries    map[string]typedcolumn.ColumnPartLayoutContractSection
-	columns            map[string]columnPartColumnLayoutChecksums
-	verifiedDictIndex  atomic.Pointer[columnPartV2DictIndexTable]
+	*typedcolumn.ColumnPartLayoutContractFast
+	verifiedDictIndex      atomic.Pointer[columnPartV2DictIndexTable]
+	verifiedDictLengthsIdx atomic.Pointer[typedcolumn.DictLengthsIndex]
 }
 
 func (c *columnPartHeaderCache) getLayoutChecksums(key columnPartHeaderCacheKey) (*columnPartLayoutChecksums, bool) {
@@ -3990,242 +4034,16 @@ func (c *columnPartHeaderCache) putLayoutChecksums(key columnPartHeaderCacheKey,
 	return lc
 }
 
-func decodeLayoutContractSectionBytes(data []byte) (typedcolumn.ColumnPartLayoutContractSection, error) {
-	if len(data) < columnPartLayoutContractSectionBytes {
-		return typedcolumn.ColumnPartLayoutContractSection{}, fmt.Errorf("collections: truncated layout contract section")
-	}
-	off64 := int64(binary.LittleEndian.Uint64(data[0:8]))
-	len64 := int64(binary.LittleEndian.Uint64(data[8:16]))
-	crc32Val := binary.LittleEndian.Uint32(data[16:20])
-	if off64 < 0 || len64 < 0 || int64(int(off64)) != off64 || int64(int(len64)) != len64 {
-		return typedcolumn.ColumnPartLayoutContractSection{}, fmt.Errorf("collections: invalid layout contract section offset=%d length=%d", off64, len64)
-	}
-	return typedcolumn.ColumnPartLayoutContractSection{
-		Offset:   int(off64),
-		Length:   int(len64),
-		Checksum: crc32Val,
-	}, nil
-}
-
-// parseColumnPartLayoutChecksumsFast extracts header identity and per-column
-// section checksums from a writer-certified ColumnPartLayoutContract section
-// in O(columns), skipping each column's fixed 88-byte per-block entries in O(1)
-// without allocating block slices.
+// parseColumnPartLayoutChecksumsFast delegates directly to
+// typedcolumn.ParseColumnPartLayoutContractFast (supporting v2, v3, and v4 with
+// compact 16-byte per-block PayloadCRC32 descriptors).
 func parseColumnPartLayoutChecksumsFast(data []byte) (*columnPartLayoutChecksums, error) {
-	if len(data) < columnPartLayoutContractV2HeaderBytes {
-		return nil, fmt.Errorf("collections: truncated layout contract header len=%d", len(data))
-	}
-	version := binary.LittleEndian.Uint16(data[0:2])
-	if version != columnPartLayoutContractLegacyVersion && version != typedcolumn.ColumnPartLayoutContractVersion {
-		return nil, fmt.Errorf("collections: unsupported layout contract version=%d", version)
-	}
-	if reserved := binary.LittleEndian.Uint16(data[2:4]); reserved != 0 {
-		return nil, fmt.Errorf("collections: layout contract reserved=%d want 0", reserved)
-	}
-	partID := binary.LittleEndian.Uint64(data[4:12])
-	rows64 := int64(binary.LittleEndian.Uint64(data[12:20]))
-	if rows64 < 0 || int64(int(rows64)) != rows64 {
-		return nil, fmt.Errorf("collections: invalid layout contract rows=%d", rows64)
-	}
-	imageVersion := binary.LittleEndian.Uint16(data[20:22])
-	if reserved := binary.LittleEndian.Uint16(data[22:24]); reserved != 0 {
-		return nil, fmt.Errorf("collections: layout contract image reserved=%d want 0", reserved)
-	}
-	manifestBytes64 := int64(binary.LittleEndian.Uint64(data[24:32]))
-	if manifestBytes64 < 0 || int64(int(manifestBytes64)) != manifestBytes64 {
-		return nil, fmt.Errorf("collections: invalid layout contract manifest_bytes=%d", manifestBytes64)
-	}
-	descSec, err := decodeLayoutContractSectionBytes(data[32:52])
+	fast, err := typedcolumn.ParseColumnPartLayoutContractFast(data)
 	if err != nil {
 		return nil, err
 	}
-	off := 52
-	var dictIndexHeader typedcolumn.ColumnPartLayoutContractSection
-	var hasDictIndexHeader bool
-	var auxDicts map[string]typedcolumn.ColumnPartLayoutContractSection
-	if version >= typedcolumn.ColumnPartLayoutContractVersion {
-		if len(data) < columnPartLayoutContractV3HeaderBytes {
-			return nil, fmt.Errorf("collections: truncated v3 layout contract header len=%d", len(data))
-		}
-		dictIndexHeader, err = decodeLayoutContractSectionBytes(data[52:72])
-		if err != nil {
-			return nil, err
-		}
-		hasDictIndexHeader = dictIndexHeader != (typedcolumn.ColumnPartLayoutContractSection{})
-		auxCount := binary.LittleEndian.Uint32(data[72:76])
-		if !hasDictIndexHeader && auxCount > 0 {
-			return nil, fmt.Errorf("collections: layout contract has %d aux dictionaries without dictionary index header", auxCount)
-		}
-		off = 76
-		if uint64(auxCount)*24 > uint64(len(data)-off) {
-			return nil, fmt.Errorf("collections: layout contract aux dictionary count=%d exceeds remaining bytes=%d", auxCount, len(data)-off)
-		}
-		if auxCount > 0 {
-			auxDicts = make(map[string]typedcolumn.ColumnPartLayoutContractSection, int(auxCount))
-			for i := uint32(0); i < auxCount; i++ {
-				if len(data)-off < 4 {
-					return nil, fmt.Errorf("collections: truncated layout contract aux dictionary %d name len", i)
-				}
-				nameLen := binary.LittleEndian.Uint32(data[off : off+4])
-				off += 4
-				if nameLen > columnPartLayoutContractMaxStringBytes || uint64(nameLen) > uint64(len(data)-off) {
-					return nil, fmt.Errorf("collections: invalid layout contract aux dictionary %d name len=%d", i, nameLen)
-				}
-				auxName := string(data[off : off+int(nameLen)])
-				off += int(nameLen)
-				if _, dup := auxDicts[auxName]; dup {
-					return nil, fmt.Errorf("collections: duplicate layout contract aux dictionary %q", auxName)
-				}
-				if len(data)-off < columnPartLayoutContractSectionBytes {
-					return nil, fmt.Errorf("collections: truncated layout contract aux dictionary %q section", auxName)
-				}
-				auxSec, err := decodeLayoutContractSectionBytes(data[off : off+columnPartLayoutContractSectionBytes])
-				if err != nil {
-					return nil, err
-				}
-				off += columnPartLayoutContractSectionBytes
-				auxDicts[auxName] = auxSec
-			}
-		}
-	}
-	if len(data)-off < 4 {
-		return nil, fmt.Errorf("collections: truncated layout contract column count")
-	}
-	colCount := binary.LittleEndian.Uint32(data[off : off+4])
-	off += 4
-	if uint64(colCount)*96 > uint64(len(data)-off) {
-		return nil, fmt.Errorf("collections: layout contract column count=%d exceeds remaining bytes=%d", colCount, len(data)-off)
-	}
-
-	cols := make(map[string]columnPartColumnLayoutChecksums, int(colCount))
-	for i := uint32(0); i < colCount; i++ {
-		if len(data)-off < 4 {
-			return nil, fmt.Errorf("collections: truncated layout contract column %d name len", i)
-		}
-		nameLen := binary.LittleEndian.Uint32(data[off : off+4])
-		off += 4
-		if nameLen == 0 || nameLen > columnPartLayoutContractMaxStringBytes || uint64(nameLen) > uint64(len(data)-off) {
-			return nil, fmt.Errorf("collections: invalid layout contract column %d name len=%d", i, nameLen)
-		}
-		name := string(data[off : off+int(nameLen)])
-		off += int(nameLen)
-		if _, dup := cols[name]; dup {
-			return nil, fmt.Errorf("collections: duplicate layout contract column %q", name)
-		}
-
-		if len(data)-off < 4 {
-			return nil, fmt.Errorf("collections: truncated layout contract column %q logical type len", name)
-		}
-		ltLen := binary.LittleEndian.Uint32(data[off : off+4])
-		off += 4
-		if ltLen > columnPartLayoutContractMaxStringBytes || uint64(ltLen) > uint64(len(data)-off) {
-			return nil, fmt.Errorf("collections: invalid layout contract column %q logical type len=%d", name, ltLen)
-		}
-		off += int(ltLen)
-
-		// columnType(2) + encoding(2) + compression(2) + reserved(2) + flags(4) + rows(8) = 20 bytes
-		if len(data)-off < 20+columnPartLayoutContractSectionBytes {
-			return nil, fmt.Errorf("collections: truncated layout contract column %q header", name)
-		}
-		encoding := typedcolumn.Encoding(binary.LittleEndian.Uint16(data[off+2 : off+4]))
-		if reserved := binary.LittleEndian.Uint16(data[off+6 : off+8]); reserved != 0 {
-			return nil, fmt.Errorf("collections: layout contract column %q reserved=%d want 0", name, reserved)
-		}
-		flags := binary.LittleEndian.Uint32(data[off+8 : off+12])
-		if flags&^columnPartLayoutContractValidFlagsMask != 0 {
-			return nil, fmt.Errorf("collections: layout contract column %q unsupported flags=0x%x", name, flags)
-		}
-		colRows64 := int64(binary.LittleEndian.Uint64(data[off+12 : off+20]))
-		if colRows64 < 0 {
-			return nil, fmt.Errorf("collections: layout contract column %q negative rows=%d", name, colRows64)
-		}
-		off += 20
-
-		sec, err := decodeLayoutContractSectionBytes(data[off : off+columnPartLayoutContractSectionBytes])
-		if err != nil {
-			return nil, err
-		}
-		off += columnPartLayoutContractSectionBytes
-
-		entry := columnPartColumnLayoutChecksums{section: sec}
-		if encoding == typedcolumn.EncodingRawUint32OffsetsList || encoding == typedcolumn.EncodingRawBytesOffsets {
-			if len(data)-off < 2*columnPartLayoutContractSectionBytes+16 {
-				return nil, fmt.Errorf("collections: truncated layout contract column %q offsets/values", name)
-			}
-			offsetsSec, err := decodeLayoutContractSectionBytes(data[off : off+columnPartLayoutContractSectionBytes])
-			if err != nil {
-				return nil, err
-			}
-			off += columnPartLayoutContractSectionBytes
-			valuesSec, err := decodeLayoutContractSectionBytes(data[off : off+columnPartLayoutContractSectionBytes])
-			if err != nil {
-				return nil, err
-			}
-			off += columnPartLayoutContractSectionBytes
-			off += 16 // offsetsBytes(8) + valuesBytes(8)
-			entry.offsets = offsetsSec
-			entry.values = valuesSec
-			entry.hasOffsetsVal = true
-		}
-
-		if len(data)-off < columnPartLayoutContractColScalarBytes+columnPartLayoutContractSectionBytes+4 {
-			return nil, fmt.Errorf("collections: truncated layout contract column %q scalars", name)
-		}
-		endianCode := binary.LittleEndian.Uint16(data[off+48 : off+50])
-		if endianCode > uint16(typedcolumn.ColumnPartLayoutEndianCodecDefined) {
-			return nil, fmt.Errorf("collections: layout contract column %q unsupported endian=%d", name, endianCode)
-		}
-		if endianRes := binary.LittleEndian.Uint16(data[off+50 : off+52]); endianRes != 0 {
-			return nil, fmt.Errorf("collections: layout contract column %q endian reserved=%d want 0", name, endianRes)
-		}
-		off += columnPartLayoutContractColScalarBytes
-
-		dictSec, err := decodeLayoutContractSectionBytes(data[off : off+columnPartLayoutContractSectionBytes])
-		if err != nil {
-			return nil, err
-		}
-		off += columnPartLayoutContractSectionBytes
-		if flags&columnPartLayoutContractDictFlag != 0 && dictSec != (typedcolumn.ColumnPartLayoutContractSection{}) {
-			entry.dictionary = dictSec
-			entry.hasDictionary = true
-		}
-
-		if len(data)-off < 4 {
-			return nil, fmt.Errorf("collections: truncated layout contract column %q collation len", name)
-		}
-		collLen := binary.LittleEndian.Uint32(data[off : off+4])
-		off += 4
-		if collLen > columnPartLayoutContractMaxStringBytes || uint64(collLen) > uint64(len(data)-off) {
-			return nil, fmt.Errorf("collections: invalid layout contract column %q collation len=%d", name, collLen)
-		}
-		off += int(collLen)
-
-		if len(data)-off < 4 {
-			return nil, fmt.Errorf("collections: truncated layout contract column %q block count", name)
-		}
-		blockCount := binary.LittleEndian.Uint32(data[off : off+4])
-		off += 4
-		skipBytes := uint64(blockCount) * columnPartLayoutContractBlockBytes
-		if skipBytes > uint64(len(data)-off) {
-			return nil, fmt.Errorf("collections: layout contract column %q block count=%d exceeds remaining bytes=%d", name, blockCount, len(data)-off)
-		}
-		off += int(skipBytes)
-		cols[name] = entry
-	}
-	if off != len(data) {
-		return nil, fmt.Errorf("collections: layout contract has %d trailing bytes", len(data)-off)
-	}
 	return &columnPartLayoutChecksums{
-		version:            version,
-		partID:             partID,
-		rows:               int(rows64),
-		imageVersion:       imageVersion,
-		manifestBytes:      int(manifestBytes64),
-		descriptor:         descSec,
-		dictIndexHeader:    dictIndexHeader,
-		hasDictIndexHeader: hasDictIndexHeader,
-		auxDictionaries:    auxDicts,
-		columns:            cols,
+		ColumnPartLayoutContractFast: fast,
 	}, nil
 }
 
@@ -4440,23 +4258,23 @@ func verifyColumnPartMetadataSections(
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		if parsedLC.partID != image.PartID || parsedLC.rows != image.Rows || parsedLC.imageVersion != image.Version || parsedLC.manifestBytes != image.ManifestBytes {
+		if parsedLC.PartID != image.PartID || parsedLC.Rows != image.Rows || parsedLC.ImageVersion != image.Version || parsedLC.ManifestBytes != image.ManifestBytes {
 			return nil, fmt.Errorf("collections: column physical asset layout contract header mismatch part_id=(%d,%d) rows=(%d,%d) version=(%d,%d) manifest=(%d,%d)",
-				parsedLC.partID, image.PartID, parsedLC.rows, image.Rows, parsedLC.imageVersion, image.Version, parsedLC.manifestBytes, image.ManifestBytes)
+				parsedLC.PartID, image.PartID, parsedLC.Rows, image.Rows, parsedLC.ImageVersion, image.Version, parsedLC.ManifestBytes, image.ManifestBytes)
 		}
 		descSec, okDesc := findColumnPartImageSection(image, typedcolumn.ColumnPartImageSectionDescriptor)
 		if !okDesc {
 			return nil, fmt.Errorf("collections: column physical asset missing descriptor section")
 		}
-		if parsedLC.descriptor.Offset != descSec.Offset || parsedLC.descriptor.Length != descSec.Length {
+		if parsedLC.Descriptor.Offset != descSec.Offset || parsedLC.Descriptor.Length != descSec.Length {
 			return nil, fmt.Errorf("collections: column physical asset descriptor section bounds=(%d,%d) do not match layout contract=(%d,%d)",
-				descSec.Offset, descSec.Length, parsedLC.descriptor.Offset, parsedLC.descriptor.Length)
+				descSec.Offset, descSec.Length, parsedLC.Descriptor.Offset, parsedLC.Descriptor.Length)
 		}
 		lc = parsedLC
 	}
 
 	if verifyDescriptor {
-		if err := verifyColumnPartSectionChecksum(rc, ref, pview, "descriptor", lc.descriptor); err != nil {
+		if err := verifyColumnPartSectionChecksum(rc, ref, pview, "descriptor", lc.Descriptor); err != nil {
 			return nil, err
 		}
 		if hasHK {
@@ -4465,6 +4283,927 @@ func verifyColumnPartMetadataSections(
 		columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
 	}
 	return lc, nil
+}
+
+// verifyColumnPartColumnStatsSection validates and CRC32C-verifies only the
+// part's column_stats section against Layout Contract v4's ColumnStats entry,
+// allowing metadata aggregates and stats-before-descriptor integer zone pruning
+// to avoid reading or decompressing part_descriptor.
+func verifyColumnPartColumnStatsSection(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	image typedcolumn.ColumnPartImage,
+	lc *columnPartLayoutChecksums,
+) error {
+	if !pview.sectionScoped || lc == nil {
+		return nil
+	}
+	if !lc.HasColumnStats {
+		return fmt.Errorf("collections: column physical asset layout contract lacks column_stats checksum")
+	}
+	statsSec, okStats, err := image.ColumnStatsSection()
+	if err != nil {
+		return err
+	}
+	if !okStats {
+		return fmt.Errorf("collections: column physical asset missing column_stats section declared in layout contract")
+	}
+	if statsSec.Offset != lc.ColumnStats.Offset || statsSec.Length != lc.ColumnStats.Length {
+		return fmt.Errorf("collections: column physical asset column_stats section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+			statsSec.Offset, statsSec.Length, lc.ColumnStats.Offset, lc.ColumnStats.Length)
+	}
+	return verifyColumnPartSectionChecksum(rc, ref, pview, "column_stats", lc.ColumnStats)
+}
+
+func lookupOrParseColumnPartStatsCached(
+	cleanRootDir string,
+	ref ColumnAssetRef,
+	image typedcolumn.ColumnPartImage,
+	raw []byte,
+	cacheable bool,
+) (typedcolumn.ColumnPartStats, bool, error) {
+	var hk columnPartHeaderCacheKey
+	var hasHK bool
+	if cacheable && cleanRootDir != "" {
+		hk, hasHK = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, ref)
+		if hasHK {
+			if snap, ok := globalColumnPartHeaderCache.get(hk); ok && snap.statsParsed {
+				return snap.partStats, snap.hasIntStats, nil
+			}
+		}
+	}
+	section, ok, err := image.ColumnStatsSection()
+	if err != nil {
+		return typedcolumn.ColumnPartStats{}, false, err
+	}
+	if !ok {
+		if hasHK {
+			globalColumnPartHeaderCache.putHeaderAndStats(hk, image, false, typedcolumn.ColumnPartStats{}, nil)
+		}
+		return typedcolumn.ColumnPartStats{}, false, nil
+	}
+	end := section.Offset + section.Length
+	if section.Offset < 0 || section.Length < 0 || end > len(raw) {
+		return typedcolumn.ColumnPartStats{}, false, fmt.Errorf("collections: column stats section out of bounds")
+	}
+	partStats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw[section.Offset:end])
+	if err != nil {
+		return typedcolumn.ColumnPartStats{}, false, err
+	}
+	if partStats.PartID != image.PartID || partStats.Rows != image.Rows {
+		return typedcolumn.ColumnPartStats{}, false, fmt.Errorf("collections: column stats header part_id=%d rows=%d mismatch image part_id=%d rows=%d", partStats.PartID, partStats.Rows, image.PartID, image.Rows)
+	}
+	var intMeta map[string]typedColumnAdapterInt64MetaStat
+	if len(partStats.Int64) > 0 {
+		intMeta = make(map[string]typedColumnAdapterInt64MetaStat, len(partStats.Int64))
+		for name, st := range partStats.Int64 {
+			if err := typedcolumn.ValidateInt64ColumnStatsBlockTotals(st); err != nil {
+				return typedcolumn.ColumnPartStats{}, false, err
+			}
+			intMeta[name] = typedColumnAdapterInt64MetaStat{
+				ValueCount:   st.ValueCount,
+				SumValid:     st.SumValid,
+				Sum:          st.Sum,
+				HasSum128:    st.HasSum128,
+				Sum128Lo:     st.Sum128Lo,
+				Sum128Hi:     st.Sum128Hi,
+				HasMinMax:    st.HasMinMax,
+				Min:          st.Min,
+				Max:          st.Max,
+				HasZeroCount: st.HasZeroCount,
+				ZeroCount:    st.ZeroCount,
+			}
+		}
+	}
+	if hasHK {
+		globalColumnPartHeaderCache.putHeaderAndStats(hk, image, true, partStats, intMeta)
+	}
+	return partStats, true, nil
+}
+
+func evalIntZoneBoundsMatchesPred(
+	pred ColumnZonePredicate,
+	nullable bool,
+	hasRange bool,
+	allNull bool,
+	nullOrDefCnt int,
+	minV int64,
+	maxV int64,
+) bool {
+	if !pred.Negated && pred.Op == ColumnZoneOpIn && len(pred.IntSet) == 0 {
+		return false
+	}
+	if nullable && (pred.Op == ColumnZoneOpNeq || pred.Negated) {
+		return true
+	}
+	op, neg := typedColumnAdapterNormalizeZoneOp(pred.Op, pred.Negated)
+	if pred.RequireNoNullsToPrune {
+		if allNull || (nullable && nullOrDefCnt > 0) {
+			return true
+		}
+	} else if allNull {
+		switch op {
+		case ColumnZoneOpEq, ColumnZoneOpLt, ColumnZoneOpLte, ColumnZoneOpGt, ColumnZoneOpGte:
+			return false
+		case ColumnZoneOpIn:
+			if !neg {
+				return false
+			}
+		}
+		return true
+	}
+	if !hasRange {
+		return true
+	}
+	switch op {
+	case ColumnZoneOpEq:
+		return pred.IntVal >= minV && pred.IntVal <= maxV
+	case ColumnZoneOpNeq:
+		return !(minV == pred.IntVal && maxV == pred.IntVal && nullOrDefCnt == 0)
+	case ColumnZoneOpLt:
+		return minV < pred.IntVal
+	case ColumnZoneOpLte:
+		return minV <= pred.IntVal
+	case ColumnZoneOpGt:
+		return maxV > pred.IntVal
+	case ColumnZoneOpGte:
+		return maxV >= pred.IntVal
+	case ColumnZoneOpIn:
+		if !neg {
+			for _, v := range pred.IntSet {
+				if v >= minV && v <= maxV {
+					return true
+				}
+			}
+			return false
+		}
+		if len(pred.IntSet) > 0 && minV == maxV && nullOrDefCnt == 0 {
+			for _, v := range pred.IntSet {
+				if minV == v {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return true
+}
+
+func evalIntZoneBoundsMatchesTopK(
+	topKBound *ColumnTopKBound,
+	topKNullsLast bool,
+	hasRange bool,
+	allNull bool,
+	hasNull bool,
+	minV int64,
+	maxV int64,
+) bool {
+	if topKBound == nil || topKBound.IsString {
+		return true
+	}
+	boundVal, active := topKBound.Current()
+	if !active {
+		return true
+	}
+	if !topKNullsLast {
+		if hasNull {
+			return true
+		}
+		if !hasRange {
+			return true
+		}
+		if topKBound.Desc {
+			return maxV >= boundVal
+		}
+		return minV <= boundVal
+	}
+	if allNull {
+		return false
+	}
+	if !hasRange {
+		return true
+	}
+	if topKBound.Desc {
+		return maxV >= boundVal
+	}
+	return minV <= boundVal
+}
+
+// columnPartStatsMatchesNonStringZone evaluates non-string integer ZonePredicates
+// and optional non-string TopKBound directly against verified ColumnPartStats
+// (both part-level and, when enableBlockPruning is true, per-block) BEFORE
+// reading or decompressing part_descriptor. Conservatively returns true when
+// stats are absent for any referenced column (e.g., pre-evolution parts).
+func columnPartStatsMatchesNonStringZone(
+	partStats typedcolumn.ColumnPartStats,
+	partRows int,
+	fieldByName map[string]TypedStorageField,
+	preds []ColumnZonePredicate,
+	topKBound *ColumnTopKBound,
+	topKNullsLast bool,
+	enableBlockPruning bool,
+	enableTopKBlockPruning bool,
+) bool {
+	if len(preds) > 0 && partRows <= 0 {
+		return false
+	}
+	numBlocks := 0
+	for _, pred := range preds {
+		if pred.IsString {
+			continue
+		}
+		if !pred.Negated && pred.Op == ColumnZoneOpIn && len(pred.IntSet) == 0 {
+			return false
+		}
+		f, ok := fieldByName[pred.Column]
+		if !ok || projectedColumnKindForValueType(f.ValueType) != ProjectedColumnInt64 {
+			continue
+		}
+		physName := f.Name
+		if physName == "" {
+			physName = f.Path
+		}
+		st, ok := partStats.Int64Column(physName)
+		if !ok {
+			continue
+		}
+		rows := partRows
+		if st.Count > 0 {
+			rows = st.Count
+		}
+		nullOrDef := st.NullCount
+		if rows > st.ValueCount && rows-st.ValueCount > nullOrDef {
+			nullOrDef = rows - st.ValueCount
+		}
+		if !evalIntZoneBoundsMatchesPred(pred, f.Nullable, st.HasMinMax, st.ValueCount == 0, nullOrDef, st.Min, st.Max) {
+			return false
+		}
+		if numBlocks == 0 && len(st.Blocks) > 0 {
+			numBlocks = len(st.Blocks)
+		}
+	}
+
+	var topKField TypedStorageField
+	var topKStats typedcolumn.Int64ColumnStats
+	hasTopKStats := false
+	if topKBound != nil && !topKBound.IsString && topKBound.Column != "" && topKBound.hasActiveBound() {
+		if f, ok := fieldByName[topKBound.Column]; ok && columnMetadataAggSupportsIntStats(f.ValueType) {
+			physName := f.Name
+			if physName == "" {
+				physName = f.Path
+			}
+			if st, ok := partStats.Int64Column(physName); ok {
+				rows := st.Count
+				hasNull := st.NullCount > 0 || st.ValueCount < rows
+				if !evalIntZoneBoundsMatchesTopK(topKBound, topKNullsLast, st.HasMinMax, st.ValueCount == 0, hasNull, st.Min, st.Max) {
+					return false
+				}
+				topKField = f
+				topKStats = st
+				hasTopKStats = true
+				if numBlocks == 0 && enableTopKBlockPruning && len(st.Blocks) > 0 {
+					numBlocks = len(st.Blocks)
+				}
+			}
+		}
+	}
+
+	if !enableBlockPruning || numBlocks <= 1 || partRows <= 0 {
+		return true
+	}
+
+	// Check whether at least one block survives all integer predicates (and
+	// Top-K block bound if enabled). If zero blocks survive, prune the entire
+	// part without touching part_descriptor.
+	for bi := 0; bi < numBlocks; bi++ {
+		blockOK := true
+		for _, pred := range preds {
+			if pred.IsString {
+				continue
+			}
+			f, ok := fieldByName[pred.Column]
+			if !ok || projectedColumnKindForValueType(f.ValueType) != ProjectedColumnInt64 {
+				continue
+			}
+			physName := f.Name
+			if physName == "" {
+				physName = f.Path
+			}
+			st, ok := partStats.Int64Column(physName)
+			if !ok || len(st.Blocks) != numBlocks {
+				continue
+			}
+			blk := st.Blocks[bi]
+			bNullOrDef := blk.NullCount
+			if blk.RowCount > blk.ValueCount && blk.RowCount-blk.ValueCount > bNullOrDef {
+				bNullOrDef = blk.RowCount - blk.ValueCount
+			}
+			if !evalIntZoneBoundsMatchesPred(pred, f.Nullable, blk.HasMinMax, blk.ValueCount == 0, bNullOrDef, blk.Min, blk.Max) {
+				blockOK = false
+				break
+			}
+		}
+		if blockOK && enableTopKBlockPruning && hasTopKStats && len(topKStats.Blocks) == numBlocks {
+			_ = topKField
+			blk := topKStats.Blocks[bi]
+			bHasNull := blk.NullCount > 0 || blk.ValueCount < blk.RowCount
+			if !evalIntZoneBoundsMatchesTopK(topKBound, topKNullsLast, blk.HasMinMax, blk.ValueCount == 0, bHasNull, blk.Min, blk.Max) {
+				blockOK = false
+			}
+		}
+		if blockOK {
+			return true
+		}
+	}
+	return false
+}
+
+const columnPartSelectiveBlockCRCMaxPct = 70
+
+type columnPartPendingBlockVerify struct {
+	label  string
+	offset int
+	length int
+	crc32  uint32
+}
+
+// verifyColumnPartBlockChecksumsBatch runs 2-pass upfront MADV_WILLNEED + CRC32
+// verification across selected per-block byte ranges WITHOUT marking whole
+// column sections in columnAssetVerifiedSectionCache (so unverified sibling
+// blocks always verify fail-closed on future queries).
+func verifyColumnPartBlockChecksumsBatch(
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	pending []columnPartPendingBlockVerify,
+) error {
+	if len(pending) == 0 {
+		return nil
+	}
+	for i := range pending {
+		p := pending[i]
+		if p.offset < 0 || p.length < 0 || p.offset > len(pview.raw) || p.length > len(pview.raw)-p.offset {
+			return fmt.Errorf("collections: column physical asset %s block [%d:%d] outside raw len=%d", p.label, p.offset, p.offset+p.length, len(pview.raw))
+		}
+	}
+	if pview.reader != nil && len(pview.reader.mmap) > 0 {
+		var advisedBytes int64
+		for i := range pending {
+			p := pending[i]
+			if p.length == 0 {
+				continue
+			}
+			blkLen := int64(p.length)
+			if advisedBytes > 0 && advisedBytes+blkLen > columnAssetBatchMadviseMaxBytes {
+				continue
+			}
+			madviseColumnAssetWillNeedWithHook(pview.reader.mmap, ref.Offset+int64(p.offset), blkLen)
+			advisedBytes += blkLen
+		}
+	}
+	for i := range pending {
+		p := pending[i]
+		blkBytes := pview.raw[p.offset : p.offset+p.length]
+		columnAssetSectionChecksumBytes.Add(int64(len(blkBytes)))
+		if got := crc.Checksum(blkBytes); got != p.crc32 {
+			return fmt.Errorf("collections: column physical asset %s block checksum=%08x does not match layout contract payload_crc32=%08x", p.label, got, p.crc32)
+		}
+	}
+	return nil
+}
+
+func validateColumnPartBlockRange(
+	physName string,
+	colLC typedcolumn.ColumnPartLayoutContractFastColumn,
+	part *typedColumnAdapterPart,
+	blockIdx int,
+	br typedcolumn.ColumnPartLayoutContractBlockRange,
+) (int, int, error) {
+	secStart := uint64(colLC.Section.Offset)
+	secEnd := secStart + uint64(colLC.Section.Length)
+	blkEnd := br.Offset + uint64(br.Length)
+	if br.Offset < secStart || blkEnd < br.Offset || blkEnd > secEnd || blkEnd > uint64(math.MaxInt) {
+		return 0, 0, fmt.Errorf("collections: column physical asset column %q block %d range [%d:%d] outside section [%d:%d]",
+			physName, blockIdx, br.Offset, blkEnd, secStart, secEnd)
+	}
+	if part != nil && part.Part != nil {
+		if partCol, ok := part.Part.Columns[physName]; ok {
+			if len(partCol.Blocks) != colLC.BlockCount {
+				return 0, 0, fmt.Errorf("collections: column physical asset column %q descriptor blocks=%d mismatch layout contract blocks=%d",
+					physName, len(partCol.Blocks), colLC.BlockCount)
+			}
+			if blockIdx >= 0 && blockIdx < len(partCol.Blocks) && partCol.Blocks[blockIdx].Descriptor.StoredBytes != int(br.Length) {
+				return 0, 0, fmt.Errorf("collections: column physical asset column %q block %d stored_bytes=%d mismatch layout contract length=%d",
+					physName, blockIdx, partCol.Blocks[blockIdx].Descriptor.StoredBytes, br.Length)
+			}
+		}
+	}
+	return int(br.Offset), int(br.Length), nil
+}
+
+// verifyColumnPartSelectedBlockChecksums verifies projected columns using
+// Layout Contract v4 per-block PayloadCRC32 whenever keepBlock selects a strict
+// subset of blocks whose combined bytes are < 70% of a column section (and the
+// whole column section is not already cached as verified). Falls back cleanly
+// to whole-section verification (and caches the whole section) when all blocks
+// survive, surviving bytes >= 70%, or on legacy v2/v3 / offsets-list columns.
+func verifyColumnPartSelectedBlockChecksums(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	image typedcolumn.ColumnPartImage,
+	part *typedColumnAdapterPart,
+	lc *columnPartLayoutChecksums,
+	colNames []string,
+	skipCols []bool,
+	keepBlock []bool,
+) error {
+	if !pview.sectionScoped || lc == nil || len(colNames) == 0 {
+		return nil
+	}
+	if len(keepBlock) == 0 {
+		return verifyColumnPartProjectedColumnSections(rc, ref, pview, image, part, lc, colNames, skipCols)
+	}
+	keptCount := 0
+	for _, keep := range keepBlock {
+		if keep {
+			keptCount++
+		}
+	}
+	if keptCount == 0 {
+		return nil
+	}
+	if keptCount >= len(keepBlock) {
+		return verifyColumnPartProjectedColumnSections(rc, ref, pview, image, part, lc, colNames, skipCols)
+	}
+
+	var wholePendingStack [16]columnPartPendingSectionVerify
+	wholePending := wholePendingStack[:0]
+	var blockPendingStack [32]columnPartPendingBlockVerify
+	blockPending := blockPendingStack[:0]
+
+	for i, name := range colNames {
+		if i < len(skipCols) && skipCols[i] {
+			continue
+		}
+		physName := name
+		if part != nil {
+			if col, ok := part.columnByName(name); ok {
+				physName = col.Definition.Name
+			}
+		}
+		colLC, ok := lc.Columns[physName]
+		if !ok {
+			return fmt.Errorf("collections: column physical asset column %q missing from layout contract", physName)
+		}
+		if colLC.HasOffsetsValues {
+			offsetsSec, okOff := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnOffsets, physName)
+			if !okOff {
+				return fmt.Errorf("collections: column physical asset column %q missing manifest offsets section", physName)
+			}
+			if offsetsSec.Offset != colLC.Offsets.Offset || offsetsSec.Length != colLC.Offsets.Length {
+				return fmt.Errorf("collections: column physical asset column %q offsets section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+					physName, offsetsSec.Offset, offsetsSec.Length, colLC.Offsets.Offset, colLC.Offsets.Length)
+			}
+			valuesSec, okVal := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnValues, physName)
+			if !okVal {
+				return fmt.Errorf("collections: column physical asset column %q missing manifest values section", physName)
+			}
+			if valuesSec.Offset != colLC.Values.Offset || valuesSec.Length != colLC.Values.Length {
+				return fmt.Errorf("collections: column physical asset column %q values section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+					physName, valuesSec.Offset, valuesSec.Length, colLC.Values.Offset, colLC.Values.Length)
+			}
+			wholePending = append(wholePending,
+				columnPartPendingSectionVerify{label: "column " + physName + " offsets", sec: colLC.Offsets},
+				columnPartPendingSectionVerify{label: "column " + physName + " values", sec: colLC.Values},
+			)
+			continue
+		}
+		colSec, okSec := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnData, physName)
+		if !okSec {
+			return fmt.Errorf("collections: column physical asset column %q missing manifest data section", physName)
+		}
+		if colSec.Offset != colLC.Section.Offset || colSec.Length != colLC.Section.Length {
+			return fmt.Errorf("collections: column physical asset column %q section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+				physName, colSec.Offset, colSec.Length, colLC.Section.Offset, colLC.Section.Length)
+		}
+		// Already verified as a whole section: O(1) skip.
+		if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, colLC.Section.Offset, colLC.Section.Length, colLC.Section.Checksum) {
+			continue
+		}
+		useSelective := colLC.HasBlockCRC32() &&
+			colSec.Compression == typedcolumn.CompressionNone &&
+			colLC.BlockCount == len(keepBlock) &&
+			colLC.Section.Length > 0
+		if useSelective {
+			blocks, okBlocks := lc.ColumnBlocks(physName)
+			if !okBlocks || len(blocks) != len(keepBlock) {
+				useSelective = false
+			} else {
+				var selectedBytes int64
+				for bi, keep := range keepBlock {
+					if keep {
+						selectedBytes += int64(blocks[bi].Length)
+					}
+				}
+				if selectedBytes*100 < int64(colLC.Section.Length)*columnPartSelectiveBlockCRCMaxPct {
+					for bi, keep := range keepBlock {
+						if !keep {
+							continue
+						}
+						br := blocks[bi]
+						bOff, bLen, err := validateColumnPartBlockRange(physName, colLC, part, bi, br)
+						if err != nil {
+							return err
+						}
+						blockPending = append(blockPending, columnPartPendingBlockVerify{
+							label:  fmt.Sprintf("column %s[%d]", physName, bi),
+							offset: bOff,
+							length: bLen,
+							crc32:  br.PayloadCRC32,
+						})
+					}
+					continue
+				}
+			}
+		}
+		wholePending = append(wholePending, columnPartPendingSectionVerify{label: "column " + physName, sec: colLC.Section})
+	}
+
+	if err := verifyColumnPartBlockChecksumsBatch(ref, pview, blockPending); err != nil {
+		return err
+	}
+	return verifyColumnPartSectionChecksumsBatch(rc, ref, pview, wholePending)
+}
+
+// columnPartBlockVerifyState tracks per-column, per-block CRC32 verification
+// across streaming granules in a single part scan (zero-copy PreFilterGranule).
+// It verifies only surviving blocks via Layout Contract v4 PayloadCRC32 without
+// polluting columnAssetVerifiedSectionCache with partial-column verifications,
+// and upgrades a column to whole-section verification once cumulative verified
+// block bytes reach >= 70% of the section.
+type columnPartBlockVerifyState struct {
+	rc            *columnPhysicalAssetReadCache
+	ref           ColumnAssetRef
+	pview         columnPhysicalAssetProjectedView
+	image         typedcolumn.ColumnPartImage
+	part          *typedColumnAdapterPart
+	lc            *columnPartLayoutChecksums
+	colNames      []string
+	physNames     []string
+	skipCols      []bool
+	numBlocks     int
+	wholeVerified []bool
+	blockVerified []bool // flattened [colIdx*numBlocks + blockIdx]
+	verifiedBytes []int64
+}
+
+func newColumnPartBlockVerifyState(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	image typedcolumn.ColumnPartImage,
+	part *typedColumnAdapterPart,
+	lc *columnPartLayoutChecksums,
+	colNames []string,
+	skipCols []bool,
+	numBlocks int,
+) *columnPartBlockVerifyState {
+	if !pview.sectionScoped || lc == nil || len(colNames) == 0 {
+		return nil
+	}
+	n := len(colNames)
+	st := &columnPartBlockVerifyState{
+		rc:            rc,
+		ref:           ref,
+		pview:         pview,
+		image:         image,
+		part:          part,
+		lc:            lc,
+		colNames:      colNames,
+		physNames:     make([]string, n),
+		skipCols:      skipCols,
+		numBlocks:     numBlocks,
+		wholeVerified: make([]bool, n),
+		verifiedBytes: make([]int64, n),
+	}
+	if numBlocks > 0 {
+		st.blockVerified = make([]bool, n*numBlocks)
+	}
+	for i, name := range colNames {
+		if i < len(skipCols) && skipCols[i] {
+			st.wholeVerified[i] = true
+			continue
+		}
+		physName := name
+		if part != nil {
+			if col, ok := part.columnByName(name); ok {
+				physName = col.Definition.Name
+			}
+		}
+		st.physNames[i] = physName
+		if colLC, ok := lc.Columns[physName]; ok && !colLC.HasOffsetsValues {
+			if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, colLC.Section.Offset, colLC.Section.Length, colLC.Section.Checksum) {
+				st.wholeVerified[i] = true
+			}
+		}
+	}
+	return st
+}
+
+func (s *columnPartBlockVerifyState) needsVerifyColBlock(colIdx, blockIdx int) bool {
+	if s == nil || colIdx < 0 || colIdx >= len(s.colNames) {
+		return false
+	}
+	if s.wholeVerified[colIdx] {
+		return false
+	}
+	if s.numBlocks > 0 && blockIdx >= 0 && blockIdx < s.numBlocks {
+		return !s.blockVerified[colIdx*s.numBlocks+blockIdx]
+	}
+	return true
+}
+
+func (s *columnPartBlockVerifyState) needsVerifyRemainingBlock(blockIdx int, exclude []bool) bool {
+	if s == nil {
+		return false
+	}
+	for i := range s.colNames {
+		if i < len(exclude) && exclude[i] {
+			continue
+		}
+		if s.needsVerifyColBlock(i, blockIdx) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *columnPartBlockVerifyState) enqueueColBlock(
+	colIdx int,
+	blockIdx int,
+	wholePending *[]columnPartPendingSectionVerify,
+	wholeColIdxs *[]int,
+	blockPending *[]columnPartPendingBlockVerify,
+	blockColIdxs *[]int,
+) error {
+	if !s.needsVerifyColBlock(colIdx, blockIdx) {
+		return nil
+	}
+	physName := s.physNames[colIdx]
+	colLC, ok := s.lc.Columns[physName]
+	if !ok {
+		return fmt.Errorf("collections: column physical asset column %q missing from layout contract", physName)
+	}
+	if colLC.HasOffsetsValues {
+		offsetsSec, okOff := findColumnPartImageColumnSection(s.image, typedcolumn.ColumnPartImageSectionColumnOffsets, physName)
+		if !okOff {
+			return fmt.Errorf("collections: column physical asset column %q missing manifest offsets section", physName)
+		}
+		if offsetsSec.Offset != colLC.Offsets.Offset || offsetsSec.Length != colLC.Offsets.Length {
+			return fmt.Errorf("collections: column physical asset column %q offsets section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+				physName, offsetsSec.Offset, offsetsSec.Length, colLC.Offsets.Offset, colLC.Offsets.Length)
+		}
+		valuesSec, okVal := findColumnPartImageColumnSection(s.image, typedcolumn.ColumnPartImageSectionColumnValues, physName)
+		if !okVal {
+			return fmt.Errorf("collections: column physical asset column %q missing manifest values section", physName)
+		}
+		if valuesSec.Offset != colLC.Values.Offset || valuesSec.Length != colLC.Values.Length {
+			return fmt.Errorf("collections: column physical asset column %q values section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+				physName, valuesSec.Offset, valuesSec.Length, colLC.Values.Offset, colLC.Values.Length)
+		}
+		*wholePending = append(*wholePending,
+			columnPartPendingSectionVerify{label: "column " + physName + " offsets", sec: colLC.Offsets},
+			columnPartPendingSectionVerify{label: "column " + physName + " values", sec: colLC.Values},
+		)
+		*wholeColIdxs = append(*wholeColIdxs, colIdx)
+		return nil
+	}
+	colSec, okSec := findColumnPartImageColumnSection(s.image, typedcolumn.ColumnPartImageSectionColumnData, physName)
+	if !okSec {
+		return fmt.Errorf("collections: column physical asset column %q missing manifest data section", physName)
+	}
+	if colSec.Offset != colLC.Section.Offset || colSec.Length != colLC.Section.Length {
+		return fmt.Errorf("collections: column physical asset column %q section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+			physName, colSec.Offset, colSec.Length, colLC.Section.Offset, colLC.Section.Length)
+	}
+	if columnAssetVerifiedSectionCacheContains(s.rc.rootDir, s.ref, s.pview.fileIdentity, colLC.Section.Offset, colLC.Section.Length, colLC.Section.Checksum) {
+		s.wholeVerified[colIdx] = true
+		return nil
+	}
+	if colLC.HasBlockCRC32() &&
+		colSec.Compression == typedcolumn.CompressionNone &&
+		colLC.BlockCount > 1 &&
+		blockIdx >= 0 && blockIdx < colLC.BlockCount &&
+		s.numBlocks == colLC.BlockCount &&
+		colLC.Section.Length > 0 {
+		if br, okBR := s.lc.ColumnBlockRange(physName, blockIdx); okBR {
+			nextBytes := s.verifiedBytes[colIdx] + int64(br.Length)
+			if nextBytes*100 < int64(colLC.Section.Length)*columnPartSelectiveBlockCRCMaxPct {
+				bOff, bLen, err := validateColumnPartBlockRange(physName, colLC, s.part, blockIdx, br)
+				if err != nil {
+					return err
+				}
+				*blockPending = append(*blockPending, columnPartPendingBlockVerify{
+					label:  fmt.Sprintf("column %s[%d]", physName, blockIdx),
+					offset: bOff,
+					length: bLen,
+					crc32:  br.PayloadCRC32,
+				})
+				*blockColIdxs = append(*blockColIdxs, colIdx)
+				return nil
+			}
+		}
+	}
+	*wholePending = append(*wholePending, columnPartPendingSectionVerify{label: "column " + physName, sec: colLC.Section})
+	*wholeColIdxs = append(*wholeColIdxs, colIdx)
+	return nil
+}
+
+func (s *columnPartBlockVerifyState) verifyColBlock(colIdx, blockIdx int) error {
+	if !s.needsVerifyColBlock(colIdx, blockIdx) {
+		return nil
+	}
+	var wholePending [2]columnPartPendingSectionVerify
+	wp := wholePending[:0]
+	var wholeIdxs [1]int
+	wi := wholeIdxs[:0]
+	var blockPending [1]columnPartPendingBlockVerify
+	bp := blockPending[:0]
+	var blockIdxs [1]int
+	bi := blockIdxs[:0]
+	if err := s.enqueueColBlock(colIdx, blockIdx, &wp, &wi, &bp, &bi); err != nil {
+		return err
+	}
+	if err := verifyColumnPartBlockChecksumsBatch(s.ref, s.pview, bp); err != nil {
+		return err
+	}
+	for k, ci := range bi {
+		s.blockVerified[ci*s.numBlocks+blockIdx] = true
+		s.verifiedBytes[ci] += int64(bp[k].length)
+	}
+	if err := verifyColumnPartSectionChecksumsBatch(s.rc, s.ref, s.pview, wp); err != nil {
+		return err
+	}
+	for _, ci := range wi {
+		s.wholeVerified[ci] = true
+	}
+	return nil
+}
+
+func (s *columnPartBlockVerifyState) verifyRemainingBlock(blockIdx int, exclude []bool) error {
+	if s == nil {
+		return nil
+	}
+	var wholePendingStack [16]columnPartPendingSectionVerify
+	wp := wholePendingStack[:0]
+	var wholeIdxsStack [16]int
+	wi := wholeIdxsStack[:0]
+	var blockPendingStack [16]columnPartPendingBlockVerify
+	bp := blockPendingStack[:0]
+	var blockIdxsStack [16]int
+	bi := blockIdxsStack[:0]
+	for i := range s.colNames {
+		if i < len(exclude) && exclude[i] {
+			continue
+		}
+		if err := s.enqueueColBlock(i, blockIdx, &wp, &wi, &bp, &bi); err != nil {
+			return err
+		}
+	}
+	if err := verifyColumnPartBlockChecksumsBatch(s.ref, s.pview, bp); err != nil {
+		return err
+	}
+	for k, ci := range bi {
+		s.blockVerified[ci*s.numBlocks+blockIdx] = true
+		s.verifiedBytes[ci] += int64(bp[k].length)
+	}
+	if err := verifyColumnPartSectionChecksumsBatch(s.rc, s.ref, s.pview, wp); err != nil {
+		return err
+	}
+	for _, ci := range wi {
+		s.wholeVerified[ci] = true
+	}
+	return nil
+}
+
+// verifyAndParseColumnPartDictLengthsIndex validates and CRC32C-verifies ONLY
+// the DLEN v1 index prefix (never touching DLEN payloads or part_dictionaries)
+// and caches the parsed *typedcolumn.DictLengthsIndex on lc. Returns ok=false
+// for legacy parts without a DLEN v1 section or without a v4 layout contract.
+func verifyAndParseColumnPartDictLengthsIndex(
+	rc *columnPhysicalAssetReadCache,
+	ref ColumnAssetRef,
+	pview columnPhysicalAssetProjectedView,
+	image typedcolumn.ColumnPartImage,
+	raw []byte,
+	lc *columnPartLayoutChecksums,
+) (typedcolumn.ColumnPartImageSection, *typedcolumn.DictLengthsIndex, bool, error) {
+	dlenSec, hasDLEN, err := image.DictLengthsSection()
+	if err != nil {
+		return typedcolumn.ColumnPartImageSection{}, nil, false, err
+	}
+	if !hasDLEN {
+		return typedcolumn.ColumnPartImageSection{}, nil, false, nil
+	}
+	if pview.sectionScoped && lc != nil {
+		if !lc.HasDictLengths {
+			return typedcolumn.ColumnPartImageSection{}, nil, false, nil
+		}
+		if dlenSec.Offset != lc.DictLengths.Offset || dlenSec.Length != lc.DictLengths.Length {
+			return typedcolumn.ColumnPartImageSection{}, nil, false, fmt.Errorf("collections: column physical asset dict_lengths section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+				dlenSec.Offset, dlenSec.Length, lc.DictLengths.Offset, lc.DictLengths.Length)
+		}
+		idxSec := lc.DictLengthsIndex
+		if idxSec.Offset != dlenSec.Offset || idxSec.Length <= 0 || idxSec.Length > dlenSec.Length {
+			return typedcolumn.ColumnPartImageSection{}, nil, false, fmt.Errorf("collections: column physical asset dict_lengths_index bounds=(%d,%d) invalid for section=(%d,%d)",
+				idxSec.Offset, idxSec.Length, dlenSec.Offset, dlenSec.Length)
+		}
+		if err := verifyColumnPartSectionChecksum(rc, ref, pview, "dict_lengths_index", idxSec); err != nil {
+			return typedcolumn.ColumnPartImageSection{}, nil, false, err
+		}
+		if cachedIdx := lc.verifiedDictLengthsIdx.Load(); cachedIdx != nil && int(cachedIdx.TableBytes) == idxSec.Length {
+			return dlenSec, cachedIdx, true, nil
+		}
+		idxBytes := pview.raw[idxSec.Offset : idxSec.Offset+idxSec.Length]
+		idx, err := typedcolumn.ParseDictLengthsIndex(idxBytes)
+		if err != nil {
+			return typedcolumn.ColumnPartImageSection{}, nil, false, err
+		}
+		if int(idx.TableBytes) != idxSec.Length {
+			return typedcolumn.ColumnPartImageSection{}, nil, false, fmt.Errorf("collections: column physical asset dict_lengths_index table_bytes=%d mismatch layout contract length=%d",
+				idx.TableBytes, idxSec.Length)
+		}
+		lc.verifiedDictLengthsIdx.Store(idx)
+		return dlenSec, idx, true, nil
+	}
+	if dlenSec.Offset < 0 || dlenSec.Length <= 0 || dlenSec.Offset > len(raw) || dlenSec.Length > len(raw)-dlenSec.Offset {
+		return typedcolumn.ColumnPartImageSection{}, nil, false, fmt.Errorf("collections: column physical asset dict_lengths section [%d:%d] outside raw len=%d",
+			dlenSec.Offset, dlenSec.Offset+dlenSec.Length, len(raw))
+	}
+	idx, err := typedcolumn.ParseDictLengthsIndexFull(raw[dlenSec.Offset : dlenSec.Offset+dlenSec.Length])
+	if err != nil {
+		return typedcolumn.ColumnPartImageSection{}, nil, false, err
+	}
+	return dlenSec, idx, true, nil
+}
+
+// loadColumnPartDictLengthsColumn loads and caches a single column's decoded
+// DLEN v1 lengths using columnBlockCacheKindDictLengths, reading and CRC32C-
+// verifying only that column's payload slice on cache miss.
+func loadColumnPartDictLengthsColumn(
+	dlenSec typedcolumn.ColumnPartImageSection,
+	idx *typedcolumn.DictLengthsIndex,
+	raw []byte,
+	colName string,
+	cache *columnBlockCache,
+	partKey columnBlockPartKey,
+	cacheable bool,
+) (*columnBlockCachedDictLengths, bool, error) {
+	if idx == nil {
+		return nil, false, nil
+	}
+	meta, ok := idx.Column(colName)
+	if !ok {
+		return nil, false, nil
+	}
+	if cacheable && cache != nil && cache.enabled() {
+		if cached, hit := cache.getDictLengths(partKey, colName); hit {
+			return cached, true, nil
+		}
+	}
+	start := uint64(dlenSec.Offset) + meta.SectionPayloadOffset(idx.TableBytes)
+	end := start + uint64(meta.PayloadLen)
+	secEnd := uint64(dlenSec.Offset) + uint64(dlenSec.Length)
+	if end < start || end > secEnd || end > uint64(len(raw)) {
+		return nil, false, fmt.Errorf("collections: column physical asset dict_lengths column %q payload [%d:%d] outside section [%d:%d]",
+			colName, start, end, dlenSec.Offset, secEnd)
+	}
+	var payload []byte
+	if meta.PayloadLen > 0 {
+		payload = raw[start:end]
+		columnAssetSectionChecksumBytes.Add(int64(len(payload)))
+	}
+	decoded, err := typedcolumn.DecodeDictLengthsColumnPayload(meta, payload)
+	if err != nil {
+		return nil, false, err
+	}
+	entry := newColumnBlockCachedDictLengths(
+		decoded.EntryCount,
+		decoded.EmptyCode,
+		decoded.AllASCII,
+		decoded.ValidUTF8,
+		decoded.MinRuneLen,
+		decoded.MaxRuneLen,
+		decoded.MinByteLen,
+		decoded.MaxByteLen,
+		decoded.RuneLens,
+		decoded.ByteLens,
+	)
+	if cacheable && cache != nil && cache.enabled() {
+		cache.putDictLengths(partKey, colName, entry)
+	}
+	return entry, true, nil
 }
 
 func verifyColumnPartProjectedColumnSections(
@@ -4492,30 +5231,30 @@ func verifyColumnPartProjectedColumnSections(
 				physName = col.Definition.Name
 			}
 		}
-		colLC, ok := lc.columns[physName]
+		colLC, ok := lc.Columns[physName]
 		if !ok {
 			return fmt.Errorf("collections: column physical asset column %q missing from layout contract", physName)
 		}
-		if colLC.hasOffsetsVal {
+		if colLC.HasOffsetsValues {
 			offsetsSec, okOff := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnOffsets, physName)
 			if !okOff {
 				return fmt.Errorf("collections: column physical asset column %q missing manifest offsets section", physName)
 			}
-			if offsetsSec.Offset != colLC.offsets.Offset || offsetsSec.Length != colLC.offsets.Length {
+			if offsetsSec.Offset != colLC.Offsets.Offset || offsetsSec.Length != colLC.Offsets.Length {
 				return fmt.Errorf("collections: column physical asset column %q offsets section bounds=(%d,%d) do not match layout contract=(%d,%d)",
-					physName, offsetsSec.Offset, offsetsSec.Length, colLC.offsets.Offset, colLC.offsets.Length)
+					physName, offsetsSec.Offset, offsetsSec.Length, colLC.Offsets.Offset, colLC.Offsets.Length)
 			}
 			valuesSec, okVal := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnValues, physName)
 			if !okVal {
 				return fmt.Errorf("collections: column physical asset column %q missing manifest values section", physName)
 			}
-			if valuesSec.Offset != colLC.values.Offset || valuesSec.Length != colLC.values.Length {
+			if valuesSec.Offset != colLC.Values.Offset || valuesSec.Length != colLC.Values.Length {
 				return fmt.Errorf("collections: column physical asset column %q values section bounds=(%d,%d) do not match layout contract=(%d,%d)",
-					physName, valuesSec.Offset, valuesSec.Length, colLC.values.Offset, colLC.values.Length)
+					physName, valuesSec.Offset, valuesSec.Length, colLC.Values.Offset, colLC.Values.Length)
 			}
 			pending = append(pending,
-				columnPartPendingSectionVerify{label: "column " + physName + " offsets", sec: colLC.offsets},
-				columnPartPendingSectionVerify{label: "column " + physName + " values", sec: colLC.values},
+				columnPartPendingSectionVerify{label: "column " + physName + " offsets", sec: colLC.Offsets},
+				columnPartPendingSectionVerify{label: "column " + physName + " values", sec: colLC.Values},
 			)
 			continue
 		}
@@ -4523,11 +5262,11 @@ func verifyColumnPartProjectedColumnSections(
 		if !okSec {
 			return fmt.Errorf("collections: column physical asset column %q missing manifest data section", physName)
 		}
-		if colSec.Offset != colLC.section.Offset || colSec.Length != colLC.section.Length {
+		if colSec.Offset != colLC.Section.Offset || colSec.Length != colLC.Section.Length {
 			return fmt.Errorf("collections: column physical asset column %q section bounds=(%d,%d) do not match layout contract=(%d,%d)",
-				physName, colSec.Offset, colSec.Length, colLC.section.Offset, colLC.section.Length)
+				physName, colSec.Offset, colSec.Length, colLC.Section.Offset, colLC.Section.Length)
 		}
-		pending = append(pending, columnPartPendingSectionVerify{label: "column " + physName, sec: colLC.section})
+		pending = append(pending, columnPartPendingSectionVerify{label: "column " + physName, sec: colLC.Section})
 	}
 	return verifyColumnPartSectionChecksumsBatch(rc, ref, pview, pending)
 }
@@ -4624,7 +5363,7 @@ func verifyColumnPartDictionaryIndexHeader(
 		return typedcolumn.ColumnPartImageSection{}, nil, fmt.Errorf("collections: column physical asset dictionaries index header requires uncompressed dense dictionaries section, got encoding=%s compression=%s",
 			dictSec.Encoding, dictSec.Compression)
 	}
-	hdr := lc.dictIndexHeader
+	hdr := lc.DictionaryIndexHeader
 	if hdr.Offset != dictSec.Offset || hdr.Length <= 0 || hdr.Length > dictSec.Length {
 		return typedcolumn.ColumnPartImageSection{}, nil, fmt.Errorf("collections: column physical asset dictionaries index header bounds=(%d,%d) invalid for section=(%d,%d)",
 			hdr.Offset, hdr.Length, dictSec.Offset, dictSec.Length)
@@ -4655,10 +5394,10 @@ func resolveColumnPartV2DictEntrySection(
 		contractSec typedcolumn.ColumnPartLayoutContractSection
 		hasContract bool
 	)
-	if colLC, ok := lc.columns[physName]; ok && colLC.hasDictionary {
-		contractSec = colLC.dictionary
+	if colLC, ok := lc.Columns[physName]; ok && colLC.HasDictionary {
+		contractSec = colLC.Dictionary
 		hasContract = true
-	} else if auxSec, ok := lc.auxDictionaries[physName]; ok {
+	} else if auxSec, ok := lc.AuxDictionaries[physName]; ok {
 		contractSec = auxSec
 		hasContract = true
 	}
@@ -4705,7 +5444,7 @@ func verifyColumnPartDictionarySectionForContract(
 	physName string,
 	dictContract typedcolumn.ColumnPartLayoutContractSection,
 ) error {
-	if lc != nil && lc.hasDictIndexHeader {
+	if lc != nil && lc.HasDictIndexHeader {
 		dictSec, idxTable, err := verifyColumnPartDictionaryIndexHeader(rc, ref, pview, image, lc)
 		if err != nil {
 			return err
@@ -4745,7 +5484,7 @@ func verifyColumnPartDictionarySectionIfCompact(
 	if !pview.sectionScoped || lc == nil || len(dictColNames) == 0 {
 		return nil
 	}
-	if lc.hasDictIndexHeader {
+	if lc.HasDictIndexHeader {
 		dictSec, idxTable, err := verifyColumnPartDictionaryIndexHeader(rc, ref, pview, image, lc)
 		if err != nil {
 			return err
@@ -4776,8 +5515,8 @@ func verifyColumnPartDictionarySectionIfCompact(
 				physName = col.Definition.Name
 			}
 		}
-		if colLC, ok := lc.columns[physName]; ok && colLC.hasDictionary {
-			return verifyColumnPartDictionarySectionForContract(rc, ref, pview, image, lc, physName, colLC.dictionary)
+		if colLC, ok := lc.Columns[physName]; ok && colLC.HasDictionary {
+			return verifyColumnPartDictionarySectionForContract(rc, ref, pview, image, lc, physName, colLC.Dictionary)
 		}
 	}
 	return nil
@@ -4795,7 +5534,7 @@ func verifyColumnPartDictionaryModesIfCompact(
 	if !pview.sectionScoped || lc == nil || len(dictModes) == 0 {
 		return nil
 	}
-	if lc.hasDictIndexHeader {
+	if lc.HasDictIndexHeader {
 		dictSec, idxTable, err := verifyColumnPartDictionaryIndexHeader(rc, ref, pview, image, lc)
 		if err != nil {
 			return err
@@ -4844,8 +5583,8 @@ func verifyColumnPartDictionaryModesIfCompact(
 				physName = col.Definition.Name
 			}
 		}
-		if colLC, ok := lc.columns[physName]; ok && colLC.hasDictionary {
-			return verifyColumnPartDictionarySectionForContract(rc, ref, pview, image, lc, physName, colLC.dictionary)
+		if colLC, ok := lc.Columns[physName]; ok && colLC.HasDictionary {
+			return verifyColumnPartDictionarySectionForContract(rc, ref, pview, image, lc, physName, colLC.Dictionary)
 		}
 	}
 	return nil

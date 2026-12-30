@@ -220,7 +220,7 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 	bound.add(&meta, 4, bound.product(uint64(g), 60+2*pn))        // marks
 	bound.add(&meta, rowLocatorContiguousPayloadBytes+4)          // locators, including empty representation
 	lcHeaderBytes := uint64(80)
-	if imageOpts.EnableLayoutContractV4 {
+	if !imageOpts.DisableLayoutContractV4 {
 		lcHeaderBytes += 60 // ColumnStats + DictLengths + DictLengthsIndex (3 x 20B)
 	}
 	bound.add(&meta, lcHeaderBytes+2*152, pn, vn, uint64(len(imageOpts.LayoutLogicalTypes[p.Name])), uint64(len(imageOpts.LayoutLogicalTypes[v.Name])), uint64(len(imageOpts.DictionaryCollation[p.Name])), uint64(len(imageOpts.DictionaryCollation[v.Name])), bound.product(uint64(g), 2*88))

@@ -7705,7 +7705,7 @@ func (t *radixPartTable) ensureEntryBudget(strAdd int) error {
 					if err2 := t.checkBudget(int64(minCap)); err2 == nil {
 						newCap = minCap
 					} else {
-						return err
+						return err2
 					}
 				}
 			} else {

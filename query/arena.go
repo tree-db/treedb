@@ -97,6 +97,22 @@ func (a *ByteArena) hasEmptyRetainedChunk() bool {
 	return len(a.chunks) == 1 && len(a.cur) == 0 && a.allocatedBytes > 0
 }
 
+// remainingBudgetBytes returns the remaining heap headroom within the arena's
+// maxBytes budget after subtracting currently retained arena capacity (-1 if
+// unlimited). Callers that allocate on the Go heap without going through
+// ByteArena.Alloc (such as array_fill) must use this instead of
+// maxContiguousAlloc so an empty retained chunk is not double-spent.
+func (a *ByteArena) remainingBudgetBytes() int64 {
+	if a == nil || a.maxBytes <= 0 {
+		return -1
+	}
+	rem := a.maxBytes - a.allocatedBytes
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
 // maxContiguousAlloc returns the largest single Alloc(n) that can currently
 // succeed within the arena's maxBytes budget (-1 if unlimited).
 func (a *ByteArena) maxContiguousAlloc() int64 {

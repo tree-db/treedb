@@ -341,11 +341,8 @@ func TestW20_AcquireRebaseLocks_LazyCheckoutWhenFullyLocked(t *testing.T) {
 		"ord_1": func(liveDoc []byte) ([]byte, bool, error) { return liveDoc, false, nil },
 		"ord_2": func(liveDoc []byte) ([]byte, bool, error) { return liveDoc, false, nil },
 	}
-	if st.writes == nil {
-		st.writes = make(map[string]txnStagedWrite, 2)
-	}
 	batchHandle := &txnRebaseBatchHandle{}
-	st.writes["idx_1"] = txnStagedWrite{op: txnOpPut, rebaseBatch: batchHandle}
+	st.staged.setWriteString("idx_1", txnStagedWrite{op: txnOpPut, rebaseBatch: batchHandle})
 	st.indexedRebaseCount = 1
 
 	tx.ensureRowLocksMapLocked(4)
@@ -599,7 +596,7 @@ func TestW20_BatchDocChunksInternAndRecycleUnderContendedRebaseLock(t *testing.T
 	tx1.mu.Lock()
 	st1 := tx1.collectionState("w20_intern")
 	targetID := string(ids[0])
-	w := st1.writes[targetID]
+	w, _ := st1.staged.getWriteString(targetID)
 	// Install a synthetic batchDocChunks-backed rebase key in st1.rebases and
 	// invoke the actual production acquireRebaseLocksForCommitLocked path.
 	chunkBackedKey := unsafeStringFromBytes(w.docID)

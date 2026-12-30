@@ -447,7 +447,7 @@ func TestTxnInsertBatchAndReserveStagedWritesW6C4(t *testing.T) {
 	st := tx.collectionState("items")
 	for i := 0; i < nRows; i++ {
 		k := fmt.Sprintf("row-%04d", i)
-		w, ok := st.writes[k]
+		w, ok := st.staged.getWriteString(k)
 		if !ok {
 			tx.mu.Unlock()
 			_ = tx.Abort()
@@ -465,7 +465,7 @@ func TestTxnInsertBatchAndReserveStagedWritesW6C4(t *testing.T) {
 		}
 		// Append to a copy of slice header and confirm next entry is untouched.
 		_ = append(w.document, '!')
-		b, hasBase := st.snapBaseline[k]
+		b, hasBase := st.staged.getBaselineString(k)
 		if !hasBase || b.existed || b.baseSeq != tx.startSeq {
 			tx.mu.Unlock()
 			_ = tx.Abort()
@@ -1187,7 +1187,7 @@ func TestTxnKeyVerSkewedHotShardNoPrematureEvictionW6C4(t *testing.T) {
 		manager:  mgr,
 		startSeq: 1,
 		collections: map[string]*txnCollectionState{
-			"skew": {name: "skew", hasWrites: true, writes: hotWrites},
+			"skew": {name: "skew", hasWrites: true, staged: testStagedFromMap(hotWrites)},
 		},
 	}
 	mgr.activeTxnCount.Add(1)
@@ -1272,9 +1272,9 @@ func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
 			"cap": {
 				name:      "cap",
 				hasWrites: true,
-				writes: map[string]txnStagedWrite{
+				staged: testStagedFromMap(map[string]txnStagedWrite{
 					k0: {op: txnOpPut, docID: []byte(k0)},
-				},
+				}),
 			},
 		},
 	}
@@ -1313,9 +1313,9 @@ func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
 			"cap": {
 				name:      "cap",
 				hasWrites: true,
-				writes: map[string]txnStagedWrite{
+				staged: testStagedFromMap(map[string]txnStagedWrite{
 					kNew: {op: txnOpPut, docID: []byte(kNew)},
-				},
+				}),
 			},
 		},
 	}
@@ -1368,9 +1368,9 @@ func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
 				"col": {
 					name:      "col",
 					hasWrites: true,
-					writes: map[string]txnStagedWrite{
+					staged: testStagedFromMap(map[string]txnStagedWrite{
 						key: {op: txnOpPut, docID: []byte(key)},
-					},
+					}),
 				},
 			},
 		}
@@ -1452,9 +1452,9 @@ func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
 				"col": {
 					name:      "col",
 					hasWrites: true,
-					writes: map[string]txnStagedWrite{
+					staged: testStagedFromMap(map[string]txnStagedWrite{
 						k2: {op: txnOpPut, docID: []byte(k2)},
-					},
+					}),
 				},
 			},
 		}
@@ -1563,7 +1563,7 @@ func TestTxnKeyVerConcurrentDisjointShardsCapEnforcedW6C4(t *testing.T) {
 				manager:  mgr,
 				startSeq: 1,
 				collections: map[string]*txnCollectionState{
-					"conc": {name: "conc", hasWrites: true, writes: writes},
+					"conc": {name: "conc", hasWrites: true, staged: testStagedFromMap(writes)},
 				},
 			}
 			mgr.activeTxnCount.Add(1)
@@ -1683,7 +1683,7 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	var slabStart, slabEnd uintptr
 	writer.mu.Lock()
 	st := writer.collectionState("slab_pin")
-	for _, w := range st.writes {
+	st.staged.forEachWrite(func(_ string, w txnStagedWrite) bool {
 		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(w.docID)))
 		end := ptr + uintptr(len(w.docID))
 		if slabStart == 0 || ptr < slabStart {
@@ -1692,7 +1692,8 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 		if end > slabEnd {
 			slabEnd = end
 		}
-	}
+		return true
+	})
 	writer.mu.Unlock()
 	if slabStart == 0 || slabEnd <= slabStart {
 		_ = writer.Abort()
@@ -1750,7 +1751,7 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	var slab2Start, slab2End uintptr
 	writer2.mu.Lock()
 	st2 := writer2.collectionState("slab_pin")
-	for _, w := range st2.writes {
+	st2.staged.forEachWrite(func(_ string, w txnStagedWrite) bool {
 		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(w.docID)))
 		end := ptr + uintptr(len(w.docID))
 		if slab2Start == 0 || ptr < slab2Start {
@@ -1759,7 +1760,8 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 		if end > slab2End {
 			slab2End = end
 		}
-	}
+		return true
+	})
 	writer2.mu.Unlock()
 	if err := writer2.Commit(ctx); err != nil {
 		t.Fatalf("writer2 Commit: %v", err)
@@ -1946,9 +1948,9 @@ func TestTxnKeyVerCrossShardStaleReclaimAtGlobalCapW6C4(t *testing.T) {
 			"col": {
 				name:      "col",
 				hasWrites: true,
-				writes: map[string]txnStagedWrite{
+				staged: testStagedFromMap(map[string]txnStagedWrite{
 					dstKey: {op: txnOpPut, docID: []byte(dstKey)},
-				},
+				}),
 			},
 		},
 	}
@@ -2108,7 +2110,7 @@ func TestTxnCollectionVerMonotonicOutOfOrderRLockW6C4(t *testing.T) {
 			"orders": {
 				name:      "orders",
 				hasWrites: true,
-				writes:    map[string]txnStagedWrite{"k2": {op: txnOpPut, docID: []byte("k2")}},
+				staged:    testStagedFromMap(map[string]txnStagedWrite{"k2": {op: txnOpPut, docID: []byte("k2")}}),
 			},
 		},
 	}
@@ -2119,7 +2121,7 @@ func TestTxnCollectionVerMonotonicOutOfOrderRLockW6C4(t *testing.T) {
 			"orders": {
 				name:      "orders",
 				hasWrites: true,
-				writes:    map[string]txnStagedWrite{"k1": {op: txnOpPut, docID: []byte("k1")}},
+				staged:    testStagedFromMap(map[string]txnStagedWrite{"k1": {op: txnOpPut, docID: []byte("k1")}}),
 			},
 		},
 	}
@@ -2208,7 +2210,7 @@ func TestTxnKeyVerBoundedCrossShardReclaimLivePinnedW6C4(t *testing.T) {
 		manager:  mgr,
 		startSeq: 2,
 		collections: map[string]*txnCollectionState{
-			"pin": {name: "pin", hasWrites: true, writes: writes},
+			"pin": {name: "pin", hasWrites: true, staged: testStagedFromMap(writes)},
 		},
 	}
 	mgr.activeTxnCount.Add(1)
@@ -2361,9 +2363,9 @@ func TestTxnKeyVerEmptyDstShardRecoversFromPopulatedShardAtCapW6C4(t *testing.T)
 			"rec": {
 				name:      "rec",
 				hasWrites: true,
-				writes: map[string]txnStagedWrite{
+				staged: testStagedFromMap(map[string]txnStagedWrite{
 					kB: {op: txnOpPut, docID: []byte(kB)},
-				},
+				}),
 			},
 		},
 	}
@@ -2448,7 +2450,7 @@ func TestTxnInsertBatchDocChunksBounded64KiBW6C4(t *testing.T) {
 	st := tx.collectionState("chunked_docs")
 	for i := 0; i < nRows; i++ {
 		k := string(ids[i])
-		w, ok := st.writes[k]
+		w, ok := st.staged.getWriteBytes(ids[i])
 		if !ok {
 			tx.mu.Unlock()
 			_ = tx.Abort()
@@ -2949,7 +2951,7 @@ func TestTxnKeyVerIncrementalStaleReclaimBelowHardCapW6C4(t *testing.T) {
 		startSeq:    1,
 		commitState: cs,
 		collections: map[string]*txnCollectionState{
-			"cold": {name: "cold", hasWrites: true, writes: writes},
+			"cold": {name: "cold", hasWrites: true, staged: testStagedFromMap(writes)},
 		},
 	}
 	mgr.activeTxnCount.Add(1)
@@ -2997,9 +2999,9 @@ func TestTxnKeyVerIncrementalStaleReclaimBelowHardCapW6C4(t *testing.T) {
 				"cold": {
 					name:      "cold",
 					hasWrites: true,
-					writes: map[string]txnStagedWrite{
+					staged: testStagedFromMap(map[string]txnStagedWrite{
 						hotKey: {op: txnOpPut, docID: []byte(hotKey)},
-					},
+					}),
 				},
 			},
 		}
@@ -3057,7 +3059,7 @@ func TestTxnKeyVerIncrementalPrunePinnedSkipAndBoundedBudgetW6C4(t *testing.T) {
 			startSeq:    1,
 			commitState: cs,
 			collections: map[string]*txnCollectionState{
-				"pinned": {name: "pinned", hasWrites: true, writes: writes},
+				"pinned": {name: "pinned", hasWrites: true, staged: testStagedFromMap(writes)},
 			},
 		}
 		mgr.activeTxnCount.Add(1)
@@ -3091,7 +3093,7 @@ func TestTxnKeyVerIncrementalPrunePinnedSkipAndBoundedBudgetW6C4(t *testing.T) {
 					"pinned": {
 						name:      "pinned",
 						hasWrites: true,
-						writes:    map[string]txnStagedWrite{k: {op: txnOpPut, docID: []byte(k)}},
+						staged:    testStagedFromMap(map[string]txnStagedWrite{k: {op: txnOpPut, docID: []byte(k)}}),
 					},
 				},
 			}
@@ -3168,7 +3170,7 @@ func TestTxnKeyVerIncrementalPrunePinnedSkipAndBoundedBudgetW6C4(t *testing.T) {
 			startSeq:    1,
 			commitState: cs,
 			collections: map[string]*txnCollectionState{
-				"budget": {name: "budget", hasWrites: true, writes: staleWrites},
+				"budget": {name: "budget", hasWrites: true, staged: testStagedFromMap(staleWrites)},
 			},
 		}
 		mgr.activeTxnCount.Add(1)
@@ -3184,7 +3186,7 @@ func TestTxnKeyVerIncrementalPrunePinnedSkipAndBoundedBudgetW6C4(t *testing.T) {
 			startSeq:    1,
 			commitState: cs,
 			collections: map[string]*txnCollectionState{
-				"budget": {name: "budget", hasWrites: true, writes: liveWrites},
+				"budget": {name: "budget", hasWrites: true, staged: testStagedFromMap(liveWrites)},
 			},
 		}
 		mgr.activeTxnCount.Add(1)
@@ -3457,7 +3459,7 @@ func TestTxnKeyVerHardEvictDirectSlotTransferSingleAttemptW6C4(t *testing.T) {
 			"evict": {
 				name:      "evict",
 				hasWrites: true,
-				writes:    map[string]txnStagedWrite{keyB: {op: txnOpPut, docID: []byte(keyB)}},
+				staged:    testStagedFromMap(map[string]txnStagedWrite{keyB: {op: txnOpPut, docID: []byte(keyB)}}),
 			},
 		},
 	}
@@ -3495,7 +3497,7 @@ func TestTxnKeyVerHardEvictDirectSlotTransferSingleAttemptW6C4(t *testing.T) {
 			"evict": {
 				name:      "evict",
 				hasWrites: true,
-				writes:    map[string]txnStagedWrite{keyA: {op: txnOpPut, docID: []byte(keyA)}},
+				staged:    testStagedFromMap(map[string]txnStagedWrite{keyA: {op: txnOpPut, docID: []byte(keyA)}}),
 			},
 		},
 	}
@@ -3548,9 +3550,9 @@ func TestTxnReserveStagedWritesLazyAfterReadW6C4(t *testing.T) {
 	tx.mu.Lock()
 	st := tx.collectionState("lazy_col")
 	hint := tx.stagedWriteHints["lazy_col"]
-	writesNil := st != nil && st.writes == nil
+	writesNil := st != nil && !st.staged.isAllocated()
 	rebasesNil := st != nil && st.rebases == nil
-	baselineNil := st != nil && st.snapBaseline == nil
+	baselineNil := st != nil && !st.staged.isAllocated()
 	tx.mu.Unlock()
 
 	if st == nil {
@@ -3572,8 +3574,8 @@ func TestTxnReserveStagedWritesLazyAfterReadW6C4(t *testing.T) {
 		t.Fatalf("Insert: %v", err)
 	}
 	tx.mu.Lock()
-	writesAllocated := st.writes != nil
-	baselineAllocated := st.snapBaseline != nil
+	writesAllocated := st.staged.isAllocated()
+	baselineAllocated := st.staged.isAllocated()
 	rebasesStillNil := st.rebases == nil
 	tx.mu.Unlock()
 	if !writesAllocated || !baselineAllocated || !rebasesStillNil {
@@ -3700,7 +3702,7 @@ func TestTxnCloseO1MinActiveSeqNoScanWhenPinnedW6C4(t *testing.T) {
 		startSeq:    1,
 		commitState: cs,
 		collections: map[string]*txnCollectionState{
-			"pin_close": {name: "pin_close", hasWrites: true, writes: writes},
+			"pin_close": {name: "pin_close", hasWrites: true, staged: testStagedFromMap(writes)},
 		},
 	}
 	mgr.activeTxnCount.Add(1)
@@ -3810,8 +3812,9 @@ func TestTxnReserveStagedWritesTrackedReadDoesNotSpendHintW6C4(t *testing.T) {
 
 	tx.mu.Lock()
 	st := tx.collectionState("read_hint")
-	writesNil := st != nil && st.writes == nil
-	baselineOK := st != nil && st.snapBaseline != nil && st.snapBaseline["k1"].existed
+	writesNil := st != nil && st.staged.writesLen() == 0
+	b, hasB := st.staged.getBaselineString("k1")
+	baselineOK := st != nil && hasB && b.existed
 	tx.mu.Unlock()
 	if !writesNil || !baselineOK {
 		t.Fatalf("expected writes==nil and baseline captured for k1, got writesNil=%v baselineOK=%v", writesNil, baselineOK)

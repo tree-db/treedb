@@ -90,7 +90,13 @@ type txnRebaseCounters struct {
 	rebaseRejected    atomic.Uint64
 }
 
-var txnManagerRebaseCounters sync.Map // *CollectionManager -> *txnRebaseCounters
+var (
+	txnManagerRebaseCounters sync.Map // *CollectionManager -> *txnRebaseCounters
+
+	// Diagnostic counters for commitNativeLocked Step 3 live-read fast paths.
+	txnCommitLiveReadsSkipped   atomic.Uint64
+	txnCommitLiveReadsPerformed atomic.Uint64
+)
 
 func getTxnRebaseCounters(m *CollectionManager) *txnRebaseCounters {
 	if m == nil {
@@ -662,7 +668,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 			completed := true
 			remainingCols := len(s.keyVerByCol)
 			for col, entry := range s.keyVerByCol {
-		m := entry.m
+				m := entry.m
 				remaining := budget - examined
 				if remaining <= 0 {
 					completed = false
@@ -908,7 +914,7 @@ func (cs *txnCommitShardTable) reset() {
 			s.freeKeyVerSlots = nil
 		} else {
 			for col, entry := range s.keyVerByCol {
-		m := entry.m
+				m := entry.m
 				if len(s.freeColMaps) >= txnMaxFreeColMaps {
 					break
 				}
@@ -3058,6 +3064,9 @@ type txnCollectionState struct {
 	origMeta             CollectionMeta
 	nativeIncarnation    uint64
 	nativeDocGen         uint64
+	snapNonTxnCleanToken uint64
+	snapNonTxnDocGen     uint64
+	snapNonTxnDocGenSet  bool
 	legacyDomain         *collectionWriteDomain
 	writes               map[string]txnStagedWrite
 	rebases              map[string]TxnReadCommittedRebaseFunc
@@ -3537,20 +3546,23 @@ func (st *txnCollectionState) hasStagedDDL() bool {
 }
 
 type txnSavepointCollection struct {
-	writes             map[string]txnStagedWrite
-	rebases            map[string]TxnReadCommittedRebaseFunc
-	indexedRebaseCount int
-	rebaseBatches      []*txnRebaseBatchHandle
-	snapBaseline       map[string]txnSnapBaseline
-	hasWrites          bool
-	meta               CollectionMeta
-	nativeIncarnation  uint64
-	nativeDocGen       uint64
-	stagedCreated      bool
-	stagedDropped      bool
-	schemaAltered      bool
-	indexAltered       bool
-	existedInSnap      bool
+	writes               map[string]txnStagedWrite
+	rebases              map[string]TxnReadCommittedRebaseFunc
+	indexedRebaseCount   int
+	rebaseBatches        []*txnRebaseBatchHandle
+	snapBaseline         map[string]txnSnapBaseline
+	hasWrites            bool
+	meta                 CollectionMeta
+	nativeIncarnation    uint64
+	nativeDocGen         uint64
+	snapNonTxnCleanToken uint64
+	snapNonTxnDocGen     uint64
+	snapNonTxnDocGenSet  bool
+	stagedCreated        bool
+	stagedDropped        bool
+	schemaAltered        bool
+	indexAltered         bool
+	existedInSnap        bool
 }
 
 // TxnStagedDDLState summarizes the staged DDL overlay state of a collection
@@ -3636,6 +3648,7 @@ type Transaction struct {
 	borrowedMatMu          sync.Mutex // leaf lock (lock order: tx.mu -> borrowedMatMu -> mat.mu -> nativeRead.mu)
 	manager                *CollectionManager
 	startSeq               uint64
+	snapNonTxnCleanToken   uint64 // encodeSnapNonTxnCleanToken(begin, end, captured); 0 means unknown or dirty
 	elrDepTicket           uint64
 	rebaseSetSeq           uint64
 	snap                   *backenddb.Snapshot             // shared DB snapshot for legacy mode
@@ -3650,9 +3663,9 @@ type Transaction struct {
 	borrowedMaterializers  []*StoredDocumentJSONMaterializer
 	hotScratch             *txnHotScratch
 	docCloneSlab           []byte
-	docCloneSlabOff        int
 	rowLockKeyScratch      *txnRowLockKeyScratch
-	rowLockKeyOff          int
+	docCloneSlabOff        uint32
+	rowLockKeyOff          uint32
 	cold                   *txnColdState
 	rowLockTable           *txnRowLockTable
 	commitState            *txnCommitShardTable
@@ -3666,6 +3679,22 @@ type Transaction struct {
 	forceFullRefresh       bool
 	closed                 bool
 	rowLockKeyRetained     bool
+}
+
+// encodeSnapNonTxnCleanToken losslessly packs (begin, end, captured) into a
+// single uint64 token. Non-zero means captured && begin == end && end < math.MaxUint64,
+// storing end+1; zero means unknown or a non-transactional write overlapped capture.
+func encodeSnapNonTxnCleanToken(begin, end uint64, captured bool) uint64 {
+	if !captured || begin != end || end == math.MaxUint64 {
+		return 0
+	}
+	return end + 1
+}
+
+// snapNonTxnTokenClean reports whether no non-transactional write started since
+// token was captured.
+func snapNonTxnTokenClean(tok, curNonTxnBegin uint64) bool {
+	return tok != 0 && curNonTxnBegin == tok-1
 }
 
 func (tx *Transaction) ensureColdLocked() *txnColdState {
@@ -3938,7 +3967,7 @@ func (tx *Transaction) cloneDocBytesLocked(doc []byte) []byte {
 		tx.docCloneSlab = tx.ensureHotScratchLocked().docCloneInline[:]
 		tx.docCloneSlabOff = 0
 	}
-	if len(tx.docCloneSlab)-tx.docCloneSlabOff < n {
+	if len(tx.docCloneSlab)-int(tx.docCloneSlabOff) < n {
 		nextCap := len(tx.docCloneSlab) * 2
 		if nextCap < 1024 {
 			nextCap = 1024
@@ -3952,11 +3981,11 @@ func (tx *Transaction) cloneDocBytesLocked(doc []byte) []byte {
 		tx.docCloneSlab = make([]byte, nextCap)
 		tx.docCloneSlabOff = 0
 	}
-	off := tx.docCloneSlabOff
+	off := int(tx.docCloneSlabOff)
 	end := off + n
 	out := tx.docCloneSlab[off:end:end]
 	copy(out, doc)
-	tx.docCloneSlabOff = end
+	tx.docCloneSlabOff = uint32(end)
 	return out
 }
 
@@ -3985,7 +4014,7 @@ func (tx *Transaction) internRowLockKeyLocked(id []byte) string {
 			tx.rowLockKeyOff = 0
 		}
 	}
-	if len(ks.slab)-tx.rowLockKeyOff < n {
+	if len(ks.slab)-int(tx.rowLockKeyOff) < n {
 		nextCap := len(ks.slab) * 2
 		if nextCap < 256 {
 			nextCap = 256
@@ -3999,10 +4028,10 @@ func (tx *Transaction) internRowLockKeyLocked(id []byte) string {
 		ks.slab = make([]byte, nextCap)
 		tx.rowLockKeyOff = 0
 	}
-	start := tx.rowLockKeyOff
+	start := int(tx.rowLockKeyOff)
 	end := start + n
 	copy(ks.slab[start:end], id)
-	tx.rowLockKeyOff = end
+	tx.rowLockKeyOff = uint32(end)
 	return unsafeStringFromBytes(ks.slab[start:end])
 }
 
@@ -4600,8 +4629,11 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	}
 
 	var (
-		snap          *backenddb.Snapshot
-		nativeCapture backenddb.NativeSemanticCapture
+		snap            *backenddb.Snapshot
+		nativeCapture   backenddb.NativeSemanticCapture
+		snapNonTxnBegin uint64
+		snapNonTxnEnd   uint64
+		snapNonTxnCap   bool
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
@@ -4610,7 +4642,10 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 			return nil, backenddb.ErrClosed
 		}
 		var err error
+		snapNonTxnEnd = m.nonTxnEndSeq.Load()
 		nativeCapture, err = m.nativeJSON.db.CapturePooledNativeSemanticState()
+		snapNonTxnBegin = m.nonTxnBeginSeq.Load()
+		snapNonTxnCap = true
 		cs.nativeSeqFence.RUnlock()
 		if err != nil {
 			rollbackBegin()
@@ -4627,6 +4662,7 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	tx.snap = snap
 	tx.nativeCapture = nativeCapture
 	tx.borrowedMatCapture = nativeCapture
+	tx.snapNonTxnCleanToken = encodeSnapNonTxnCleanToken(snapNonTxnBegin, snapNonTxnEnd, snapNonTxnCap)
 	tx.elrDepTicket = m.currentELRTicket()
 	m.txnCommitMu.RUnlock()
 
@@ -4716,6 +4752,9 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		newNativeCapture backenddb.NativeSemanticCapture
 		inPlaceRefresher nativeCutInPlaceRefresher
 		inPlaceRefreshed bool
+		newNonTxnBegin   uint64
+		newNonTxnEnd     uint64
+		newNonTxnCap     bool
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
@@ -4737,18 +4776,24 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			}
 		}
 		if inPlaceRefresher != nil {
+			newNonTxnEnd = m.nonTxnEndSeq.Load()
 			if err := inPlaceRefresher.BeginRefreshNativeCut(); err != nil {
 				cs.nativeSeqFence.RUnlock()
 				m.txnCommitMu.RUnlock()
 				tx.setBorrowedMaterializerCaptureLocked(tx.nativeCapture)
 				return err
 			}
+			newNonTxnBegin = m.nonTxnBeginSeq.Load()
+			newNonTxnCap = true
 			newNativeCapture = tx.nativeCapture
 			inPlaceRefreshed = true
 			cs.nativeSeqFence.RUnlock()
 		} else {
 			var err error
+			newNonTxnEnd = m.nonTxnEndSeq.Load()
 			newNativeCapture, err = m.nativeJSON.db.CapturePooledNativeSemanticState()
+			newNonTxnBegin = m.nonTxnBeginSeq.Load()
+			newNonTxnCap = true
 			cs.nativeSeqFence.RUnlock()
 			if err != nil {
 				m.txnCommitMu.RUnlock()
@@ -4907,6 +4952,16 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			}
 			delete(st.snapBaseline, docKey)
 		}
+		if newNonTxnCap && len(st.snapBaseline) == 0 && !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
+			st.snapNonTxnCleanToken = encodeSnapNonTxnCleanToken(newNonTxnBegin, newNonTxnEnd, true)
+			if rv.view != nil && rv.view.nativeRead != nil && rv.view.nativeRead.collection != nil {
+				st.snapNonTxnDocGen = rv.docGen
+				st.snapNonTxnDocGenSet = true
+			} else {
+				st.snapNonTxnDocGen = 0
+				st.snapNonTxnDocGenSet = false
+			}
+		}
 	}
 	if inPlaceRefreshed {
 		inPlaceRefresher.CommitRefreshNativeCut()
@@ -4924,6 +4979,9 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	}
 	tx.snap = newSnap
 	tx.startSeq = newSeq
+	if newNonTxnCap {
+		tx.snapNonTxnCleanToken = encodeSnapNonTxnCleanToken(newNonTxnBegin, newNonTxnEnd, true)
+	}
 	tx.forceFullRefresh = false
 	if ticket := m.currentELRTicket(); ticket > tx.elrDepTicket {
 		tx.elrDepTicket = ticket
@@ -8417,20 +8475,23 @@ func (tx *Transaction) Savepoint(name string) error {
 			}
 		}
 		spCols[colName] = txnSavepointCollection{
-			writes:             cloneTxnWritesMap(st.writes),
-			rebases:            cloneTxnRebasesMap(st.rebases),
-			indexedRebaseCount: st.indexedRebaseCount,
-			rebaseBatches:      cloneTxnRebaseBatches(st.rebaseBatches),
-			snapBaseline:       spSnapBaseline,
-			hasWrites:          st.hasWrites,
-			meta:               st.meta,
-			nativeIncarnation:  st.nativeIncarnation,
-			nativeDocGen:       st.nativeDocGen,
-			stagedCreated:      st.stagedCreated,
-			stagedDropped:      st.stagedDropped,
-			schemaAltered:      st.schemaAltered,
-			indexAltered:       st.indexAltered,
-			existedInSnap:      st.existedInSnap,
+			writes:               cloneTxnWritesMap(st.writes),
+			rebases:              cloneTxnRebasesMap(st.rebases),
+			indexedRebaseCount:   st.indexedRebaseCount,
+			rebaseBatches:        cloneTxnRebaseBatches(st.rebaseBatches),
+			snapBaseline:         spSnapBaseline,
+			hasWrites:            st.hasWrites,
+			meta:                 st.meta,
+			nativeIncarnation:    st.nativeIncarnation,
+			nativeDocGen:         st.nativeDocGen,
+			snapNonTxnCleanToken: st.snapNonTxnCleanToken,
+			snapNonTxnDocGen:     st.snapNonTxnDocGen,
+			snapNonTxnDocGenSet:  st.snapNonTxnDocGenSet,
+			stagedCreated:        st.stagedCreated,
+			stagedDropped:        st.stagedDropped,
+			schemaAltered:        st.schemaAltered,
+			indexAltered:         st.indexAltered,
+			existedInSnap:        st.existedInSnap,
 		}
 		return true
 	})
@@ -8544,6 +8605,9 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 				}
 			}
 			st.meta = saved.meta
+			st.snapNonTxnCleanToken = saved.snapNonTxnCleanToken
+			st.snapNonTxnDocGen = saved.snapNonTxnDocGen
+			st.snapNonTxnDocGenSet = saved.snapNonTxnDocGenSet
 			if saved.existedInSnap && saved.nativeIncarnation != 0 {
 				st.nativeIncarnation = saved.nativeIncarnation
 				st.nativeDocGen = saved.nativeDocGen
@@ -9354,6 +9418,11 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	st.origMeta = meta
 	st.nativeIncarnation = nativeIncarnation
 	st.nativeDocGen = nativeDocGen
+	st.snapNonTxnCleanToken = tx.snapNonTxnCleanToken
+	if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
+		st.snapNonTxnDocGen = nativeDocGen
+		st.snapNonTxnDocGenSet = true
+	}
 	st.legacyDomain = legacyDomain
 	st.existedInSnap = true
 	tx.setColLocked(name, st)
@@ -10649,6 +10718,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		return true
 	})
 
+	var dirtyRebaseKeys map[txnKeyID]struct{}
 	if shardMask != 0 {
 		cs.lockShardMask(shardMask)
 		var (
@@ -10671,6 +10741,12 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					conflictErr = err
 					return false
 				}
+				if isRebase && tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
+					if dirtyRebaseKeys == nil {
+						dirtyRebaseKeys = make(map[txnKeyID]struct{}, 4)
+					}
+					dirtyRebaseKeys[txnKeyID{collection: colName, docID: docKey}] = struct{}{}
+				}
 			}
 			if validateReads {
 				for docKey := range st.reads {
@@ -10681,6 +10757,12 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 						waitFlag = wait
 						conflictErr = err
 						return false
+					}
+					if isRebase && tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
+						if dirtyRebaseKeys == nil {
+							dirtyRebaseKeys = make(map[txnKeyID]struct{}, 4)
+						}
+						dirtyRebaseKeys[txnKeyID{collection: colName, docID: docKey}] = struct{}{}
 					}
 				}
 			}
@@ -10794,6 +10876,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		return false, err
 	}
+	ntx.fromMVCCManager = m
 	if tx.cold != nil && tx.cold.testWrapNativeCore != nil {
 		ntx.core = tx.cold.testWrapNativeCore(ntx.core)
 	}
@@ -10891,14 +10974,42 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}()
 	tx.clearNoopRebaseKeysLocked()
+	curNonTxnBegin := m.nonTxnBeginSeq.Load()
+	csEvictedMax := cs.evictedSeqMax.Load()
+	var (
+		skippedLiveReads   uint64
+		performedLiveReads uint64
+	)
+	defer func() {
+		if skippedLiveReads > 0 {
+			txnCommitLiveReadsSkipped.Add(skippedLiveReads)
+		}
+		if performedLiveReads > 0 {
+			txnCommitLiveReadsPerformed.Add(performedLiveReads)
+		}
+	}()
 	var liveCheckErr error
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			return true
 		}
 		bound := prep.hasBoundCol(colName)
-		var roLiveRead *NativeJSONRead
-		if !bound {
+		var (
+			roLiveRead    *NativeJSONRead
+			liveDocGen    uint64
+			liveDocGenSet bool
+		)
+		if bound {
+			for i := range ntx.bindings {
+				if ntx.bindings[i].name == colName {
+					if ntx.bindings[i].probe.collection != nil {
+						liveDocGen = ntx.bindings[i].probe.collection.documentGeneration
+						liveDocGenSet = true
+					}
+					break
+				}
+			}
+		} else {
 			liveRead, capErr := tx.manager.nativeJSON.Capture(colName)
 			if capErr != nil {
 				if errors.Is(capErr, ErrCollectionNotFound) || errors.Is(capErr, tree.ErrKeyNotFound) {
@@ -10916,12 +11027,103 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				return false
 			}
 			roLiveRead = liveRead
+			liveDocGen = liveRead.collection.documentGeneration
+			liveDocGenSet = true
 		}
-		checkKey := func(docKey string, docID []byte, allowRebase bool) error {
+		nonTxnClean := snapNonTxnTokenClean(st.snapNonTxnCleanToken, curNonTxnBegin)
+		colClean := nonTxnClean && st.snapNonTxnDocGenSet && liveDocGenSet && liveDocGen == st.snapNonTxnDocGen
+		checkKey := func(docKey string, docID []byte, allowRebase bool, w txnStagedWrite, fromWrite bool) error {
 			if len(docID) == 0 {
 				docIDBuf = append(docIDBuf[:0], docKey...)
 				docID = docIDBuf
 			}
+			var rebaseFn TxnReadCommittedRebaseFunc
+			isRebase := false
+			if allowRebase {
+				isRebase = w.rebaseBatch != nil
+				if !isRebase && len(st.rebases) > 0 {
+					rebaseFn, isRebase = st.rebases[docKey]
+				}
+			}
+			b, hasBaseline := st.snapBaseline[docKey]
+			baseSeq := tx.startSeq
+			if hasBaseline {
+				baseSeq = b.baseSeq
+			}
+			canSkip := colClean
+			if !canSkip && nonTxnClean && csEvictedMax <= baseSeq {
+				if isRebase {
+					_, dirty := dirtyRebaseKeys[txnKeyID{collection: colName, docID: docKey}]
+					canSkip = !dirty
+				} else {
+					canSkip = true
+				}
+			}
+			if canSkip {
+				if isRebase {
+					if !b.existed {
+						if !validateOnly {
+							tx.addRebaseRejected()
+						}
+						return ErrTxnConflict
+					}
+					keepOldDoc := forceKeepOldDoc || m.changeStreamEnabled()
+					out := txnRebaseOutcome{
+						doc:     w.document,
+						changed: !w.noopRebase,
+					}
+					resolvedFast := w.rebaseInput != nil
+					if resolvedFast && keepOldDoc && (out.changed || !w.readOnlyCallback) {
+						out.oldDoc = tx.cloneDocBytesLocked(w.rebaseInput)
+					}
+					if resolvedFast {
+						if out.changed && !keepOldDoc {
+							anyChangedRebaseWithoutOldDoc = true
+						}
+						fastPathCount++
+						if attemptRebaseUpdates == nil {
+							hint := st.rebaseCount()
+							if hint > txnRebaseOutcomeMapPoolMaxLen {
+								attemptRebaseUpdatesOversized = true
+								attemptRebaseUpdates = make(map[txnKeyID]txnRebaseOutcome, hint)
+							} else {
+								attemptRebaseUpdates = globalTxnRebaseOutcomeMapPool.get(hint)
+							}
+						}
+						rk := txnKeyID{collection: colName, docID: docKey}
+						attemptRebaseUpdates[rk] = out
+						if !out.changed {
+							if !validateOnly {
+								tx.markNoopRebaseKeyLocked(rk)
+							}
+							if bound {
+								if depErr := ntx.TrackReadKeyDependency(colName, docID); depErr != nil {
+									return depErr
+								}
+							}
+						}
+						skippedLiveReads++
+						return nil
+					}
+				} else if fromWrite {
+					if w.op == txnOpDelete && !b.existed && bound {
+						if depErr := ntx.TrackReadKeyDependency(colName, docID); depErr != nil {
+							return depErr
+						}
+					}
+					skippedLiveReads++
+					return nil
+				} else {
+					if bound {
+						if depErr := ntx.TrackReadKeyDependency(colName, docID); depErr != nil {
+							return depErr
+						}
+					}
+					skippedLiveReads++
+					return nil
+				}
+			}
+			performedLiveReads++
 			var liveDoc []byte
 			var liveErr error
 			if bound {
@@ -10946,46 +11148,37 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			} else if cap(liveDoc) > cap(liveDocBuf) {
 				liveDocBuf = liveDoc
 			}
-			b := st.snapBaseline[docKey]
 			snapExists := b.existed
 			snapDoc := b.doc
-			if allowRebase {
-				w := st.writes[docKey]
-				var rebaseFn TxnReadCommittedRebaseFunc
-				isRebase := w.rebaseBatch != nil
-				if !isRebase && len(st.rebases) > 0 {
-					rebaseFn, isRebase = st.rebases[docKey]
+			if isRebase {
+				keepOldDoc := forceKeepOldDoc || m.changeStreamEnabled()
+				out, fast, rbErr := tx.resolveRebaseWriteAtCommitLocked(st, &w, liveDoc, liveDoc != nil, rebaseFn, keepOldDoc, validateOnly)
+				if rbErr != nil {
+					return rbErr
 				}
-				if isRebase {
-					keepOldDoc := forceKeepOldDoc || m.changeStreamEnabled()
-					out, fast, rbErr := tx.resolveRebaseWriteAtCommitLocked(st, &w, liveDoc, liveDoc != nil, rebaseFn, keepOldDoc, validateOnly)
-					if rbErr != nil {
-						return rbErr
-					}
-					if out.changed && !keepOldDoc {
-						anyChangedRebaseWithoutOldDoc = true
-					}
-					if fast {
-						fastPathCount++
+				if out.changed && !keepOldDoc {
+					anyChangedRebaseWithoutOldDoc = true
+				}
+				if fast {
+					fastPathCount++
+				} else {
+					rebasedCount++
+				}
+				if attemptRebaseUpdates == nil {
+					hint := st.rebaseCount()
+					if hint > txnRebaseOutcomeMapPoolMaxLen {
+						attemptRebaseUpdatesOversized = true
+						attemptRebaseUpdates = make(map[txnKeyID]txnRebaseOutcome, hint)
 					} else {
-						rebasedCount++
+						attemptRebaseUpdates = globalTxnRebaseOutcomeMapPool.get(hint)
 					}
-					if attemptRebaseUpdates == nil {
-						hint := st.rebaseCount()
-						if hint > txnRebaseOutcomeMapPoolMaxLen {
-							attemptRebaseUpdatesOversized = true
-							attemptRebaseUpdates = make(map[txnKeyID]txnRebaseOutcome, hint)
-						} else {
-							attemptRebaseUpdates = globalTxnRebaseOutcomeMapPool.get(hint)
-						}
-					}
-					rk := txnKeyID{collection: colName, docID: docKey}
-					attemptRebaseUpdates[rk] = out
-					if !out.changed && !validateOnly {
-						tx.markNoopRebaseKeyLocked(rk)
-					}
-					return nil
 				}
+				rk := txnKeyID{collection: colName, docID: docKey}
+				attemptRebaseUpdates[rk] = out
+				if !out.changed && !validateOnly {
+					tx.markNoopRebaseKeyLocked(rk)
+				}
+				return nil
 			}
 			if snapExists != (liveDoc != nil) || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
 				return ErrTxnConflict
@@ -10994,7 +11187,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		var checkErr error
 		for docKey, w := range st.writes {
-			if checkErr = checkKey(docKey, w.docID, true); checkErr != nil {
+			if checkErr = checkKey(docKey, w.docID, true, w, true); checkErr != nil {
 				break
 			}
 		}
@@ -11006,7 +11199,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				if st.isRebaseKey(docKey) {
 					continue
 				}
-				if checkErr = checkKey(docKey, nil, false); checkErr != nil {
+				if checkErr = checkKey(docKey, nil, false, txnStagedWrite{}, false); checkErr != nil {
 					break
 				}
 			}

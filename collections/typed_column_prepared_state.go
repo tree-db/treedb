@@ -1290,7 +1290,10 @@ func typedColumnApplyPreparedInt64Pruning(part *typedColumnPreparedPartState, re
 		oldNonEmpty := !block.CandidateSelection.IsEmpty()
 		var newSelection typedcolumn.RowSelection
 		if hasNextPartSel {
-			if block.CandidateSelection.IsAll() {
+			// Reuse compact candidates directly; project dense sparse candidates
+			// through nextPartSel so fragmented matches exceeding the bitmap
+			// crossover stay stored as a compact bitmap.
+			if block.CandidateSelection.IsAll() && (candidate.Selection.Kind() != typedcolumn.RowSelectionSparse || candidate.Selection.Count() <= (block.Descriptor.RowCount-1)/64) {
 				newSelection = candidate.Selection
 			} else {
 				// ProjectBlock returns owned, non-aliasing slices so stored per-block

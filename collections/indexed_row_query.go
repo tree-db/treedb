@@ -11,9 +11,17 @@ import (
 	"strings"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
 )
+
+func indexedValuePtrEstBytes(ptr page.ValuePtr) int64 {
+	if page.ValuePtrIsGrouped(ptr) {
+		return 0
+	}
+	return int64(page.ValuePtrRecordLength(ptr))
+}
 
 // IndexedPredicateOp selects the secondary-index predicate operator.
 type IndexedPredicateOp string
@@ -386,6 +394,32 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 // matching rows against this view's pinned snapshot without acquiring a new
 // snapshot or observing concurrent writes committed after OpenCollectionReadView.
 func (v *CollectionReadView) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQueryRequest) (IndexedRowQueryResult, error) {
+	res, err := v.queryOrVisitRowsWithIndexes(ctx, req, nil)
+	return res, err
+}
+
+// VisitRowsWithIndexes evaluates secondary index predicates and streams
+// matching rows against this view's pinned snapshot without buffering the full
+// raw-document batch in memory. Slices inside the IndexedRowResult passed to
+// visit (including RawDoc, ID, and Values byte slices) are only valid for the
+// duration of the callback.
+func (v *CollectionReadView) VisitRowsWithIndexes(
+	ctx context.Context,
+	req IndexedRowQueryRequest,
+	visit func(IndexedRowResult) (bool, error),
+) (IndexedRowQueryDiagnostics, error) {
+	if visit == nil {
+		return IndexedRowQueryDiagnostics{}, errors.New("collections: VisitRowsWithIndexes requires a non-nil callback")
+	}
+	res, err := v.queryOrVisitRowsWithIndexes(ctx, req, visit)
+	return res.Diagnostics, err
+}
+
+func (v *CollectionReadView) queryOrVisitRowsWithIndexes(
+	ctx context.Context,
+	req IndexedRowQueryRequest,
+	visit func(IndexedRowResult) (bool, error),
+) (IndexedRowQueryResult, error) {
 	if v == nil || v.collection == nil {
 		return IndexedRowQueryResult{}, errCollectionNil
 	}
@@ -460,7 +494,7 @@ func (v *CollectionReadView) QueryRowsWithIndexes(ctx context.Context, req Index
 		if v.closed {
 			return IndexedRowQueryResult{}, backenddb.ErrClosed
 		}
-		res, _, err := v.collection.queryNativeReadRowsWithIndexes(ctx, v.nativeRead, req, combinator, compiledResidual, allFields, fieldToSlot, nil, rlsCheck)
+		res, _, err := v.collection.queryNativeReadRowsWithIndexes(ctx, v.nativeRead, req, combinator, compiledResidual, allFields, fieldToSlot, nil, rlsCheck, visit)
 		return res, err
 	}
 	if err := v.validateOpen(); err != nil {
@@ -468,7 +502,7 @@ func (v *CollectionReadView) QueryRowsWithIndexes(ctx context.Context, req Index
 	}
 	endForegroundRead := v.beginForegroundRead()
 	defer endForegroundRead()
-	res, _, err := v.collection.queryLegacySnapshotRowsWithIndexes(ctx, v.snapshot, v.catalog, nil, nil, req, combinator, compiledResidual, allFields, fieldToSlot, nil, rlsCheck)
+	res, _, err := v.collection.queryLegacySnapshotRowsWithIndexes(ctx, v.snapshot, v.catalog, nil, nil, req, combinator, compiledResidual, allFields, fieldToSlot, nil, rlsCheck, visit)
 	return res, err
 }
 
@@ -565,8 +599,13 @@ func (c *Collection) queryNativeRowsWithIndexes(
 		return res, nil, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, r.Close()) }()
-	return c.queryNativeReadRowsWithIndexes(ctx, r, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
+	return c.queryNativeReadRowsWithIndexes(ctx, r, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck, nil)
 }
+
+const (
+	indexedRowQueryChunkSize     = 256
+	indexedRowVisitChunkMaxBytes = 2 << 20
+)
 
 func (c *Collection) queryNativeReadRowsWithIndexes(
 	ctx context.Context,
@@ -578,6 +617,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	fieldToSlot map[string]int,
 	orderFields []string,
 	rlsCheck func([]byte) (bool, error),
+	visit func(IndexedRowResult) (bool, error),
 ) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	r.mu.Lock()
 	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
@@ -592,6 +632,19 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			r.mu.Unlock()
 			locked = false
 		}
+	}
+	lockRead := func() error {
+		if locked {
+			return nil
+		}
+		r.mu.Lock()
+		if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+			r.mu.Unlock()
+			return backenddb.ErrClosed
+		}
+		r.visits++
+		locked = true
+		return nil
 	}
 	defer unlockRead()
 	if r.collection == nil {
@@ -638,7 +691,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		return res, nil, nil
 	}
 
-	// 2. Resolve primary B+Tree entries for winning IDs at the SAME snapshot.
+	// 2. Prepare primary reader and projectors once for this snapshot.
 	primDomain, ok := r.collection.domains.Get("primary")
 	if !ok {
 		return res, nil, nil
@@ -651,126 +704,17 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	if err != nil {
 		return res, nil, err
 	}
-
-	earlyStopDocs := 0
-	if req.Limit > 0 && compiledResidual == nil && len(req.OrderBy) == 0 && rlsCheck == nil {
-		if req.Offset >= 0 && req.Offset <= math.MaxInt-req.Limit {
-			earlyStopDocs = req.Offset + req.Limit
-		}
-	}
-	initDocCap := winners.Len()
-	if earlyStopDocs > 0 && earlyStopDocs < initDocCap {
-		initDocCap = earlyStopDocs
-	}
-	docs := make([]resolvedPrimaryDoc, 0, initDocCap)
-	ptrIndices := make([]int, 0)
 	typedMeta := nativeTypedMeta(r.meta)
-	for i, id := range winners.IDs {
-		if err := ctx.Err(); err != nil {
-			return res, nil, err
-		}
-		if typedMeta {
-			if val, handled, err := r.pendingTypedValueLocked(id, true, nil); err != nil {
-				return res, nil, err
-			} else if handled {
-				if val != nil {
-					docs = append(docs, resolvedPrimaryDoc{
-						idIndex:       i,
-						id:            id,
-						rawDoc:        val,
-						reconstructed: true,
-					})
-					if earlyStopDocs > 0 && len(docs) >= earlyStopDocs {
-						break
-					}
-				}
-				continue
-			}
-		}
-		entry, err := primRead.getEntry(id, scratch, r.readLeaf)
-		if err != nil {
-			if errors.Is(err, tree.ErrKeyNotFound) {
-				continue
-			}
-			return res, nil, err
-		}
-		if entry.Flags&node.FlagTombstone != 0 {
-			continue
-		}
-		rec := resolvedPrimaryDoc{
-			idIndex: i,
-			id:      id,
-			entry:   entry,
-			isPtr:   entry.Flags&node.FlagPointer != 0,
-		}
-		if !rec.isPtr {
-			rec.rawDoc = bytes.Clone(entry.Value)
-		} else {
-			ptrIndices = append(ptrIndices, len(docs))
-		}
-		docs = append(docs, rec)
-		if earlyStopDocs > 0 && len(docs) >= earlyStopDocs {
-			break
-		}
+	needsReconstruct := nativeColumnNeedsReconstruct(&r.meta)
+	docFmt := normalizedDocumentFormat(r.meta.Options.DocumentFormat)
+	if columnStoreCanReconstructDocument(r.meta) {
+		docFmt = DocumentFormatJSON
 	}
+	physicalVal, hasPhysicalVal := r.capture.(backenddb.NativePhysicalValueReader)
+	valInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
 
-	// 3. Sort external ValuePtr reads by (FileID, Offset) for sequential
-	// grouped-frame batch reads from the value log.
-	if len(ptrIndices) > 0 {
-		sort.Slice(ptrIndices, func(i, j int) bool {
-			a := docs[ptrIndices[i]].entry.ValuePtr
-			b := docs[ptrIndices[j]].entry.ValuePtr
-			if a.FileID != b.FileID {
-				return a.FileID < b.FileID
-			}
-			return a.Offset < b.Offset
-		})
-		physicalVal, ok := r.capture.(backenddb.NativePhysicalValueReader)
-		if !ok {
-			return res, nil, backenddb.ErrNativeSemanticUnsupported
-		}
-		valInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
-		var valBuf []byte
-		for _, idx := range ptrIndices {
-			if err := ctx.Err(); err != nil {
-				return res, nil, err
-			}
-			ptr := docs[idx].entry.ValuePtr
-			var val []byte
-			if hasValInto {
-				valBuf, err = valInto.NativeValueAtPointerInto(ptr, valBuf[:0], nil)
-				if err != nil {
-					return res, nil, err
-				}
-				val = bytes.Clone(valBuf)
-			} else {
-				val, err = physicalVal.NativeValueAtPointer(ptr, nil)
-				if err != nil {
-					return res, nil, err
-				}
-			}
-			docs[idx].rawDoc = val
-			res.Diagnostics.PointerSortedReads++
-		}
-	}
-	if nativeColumnNeedsReconstruct(&r.meta) {
-		for i := range docs {
-			if err := ctx.Err(); err != nil {
-				return res, nil, err
-			}
-			if docs[i].reconstructed {
-				continue
-			}
-			reconstructed, err := r.reconstructColumnDocument(docs[i].id, docs[i].rawDoc)
-			if err != nil {
-				return res, nil, err
-			}
-			docs[i].rawDoc = reconstructed
-		}
-	}
-
-	// Release r.mu before constructing/running RowFieldProjector while keeping r
-	// open so template-v1 lookups bind to this exact same MVCC snapshot without
+	// Release r.mu before constructing RowFieldProjectors while keeping r open
+	// so template-v1 lookups bind to this exact same MVCC snapshot without
 	// re-entering r.mu.
 	unlockRead()
 	var projector *RowFieldProjector
@@ -781,7 +725,6 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		}
 		defer func() { resultErr = errors.Join(resultErr, projector.Close()) }()
 	}
-
 	var orderProjector *RowFieldProjector
 	if len(orderFields) > 0 {
 		orderProjector, err = c.newRowFieldProjectorWithNativeRead(orderFields, RowFieldProjectorOptions{NormalizeExtendedJSONNumbers: true}, r)
@@ -791,12 +734,261 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		defer func() { resultErr = errors.Join(resultErr, orderProjector.Close()) }()
 	}
 
-	// 4. Project fields via RowFieldProjector, apply optional ResidualFilter & Limit.
-	docFmt := normalizedDocumentFormat(r.meta.Options.DocumentFormat)
-	if columnStoreCanReconstructDocument(r.meta) {
-		docFmt = DocumentFormatJSON
+	earlyStopDocs := 0
+	if req.Limit > 0 && compiledResidual == nil && len(req.OrderBy) == 0 && rlsCheck == nil {
+		if req.Offset >= 0 && req.Offset <= math.MaxInt-req.Limit {
+			earlyStopDocs = req.Offset + req.Limit
+		}
 	}
-	return projectResolvedPrimaryDocs(docs, req, docFmt, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics, rlsCheck)
+	chunkCap := indexedRowQueryChunkSize
+	if winners.Len() < chunkCap {
+		chunkCap = winners.Len()
+	}
+	if earlyStopDocs > 0 && earlyStopDocs < chunkCap {
+		chunkCap = earlyStopDocs
+	}
+	visitChunkByteCap := int64(indexedRowVisitChunkMaxBytes)
+	if visit != nil && req.MaxRawDocBytes > 0 {
+		if q := req.MaxRawDocBytes / 4; q < visitChunkByteCap {
+			visitChunkByteCap = max(int64(1), q)
+		}
+	}
+	canFilterChunk := compiledResidual != nil || rlsCheck != nil
+
+	slots := make([]ProjectedScalar, len(allFields))
+	var orderSlots []ProjectedScalar
+	if orderProjector != nil && len(orderFields) > 0 {
+		orderSlots = make([]ProjectedScalar, len(orderFields))
+		orderKeys = make([][]ProjectedScalar, 0, chunkCap)
+	}
+	outSlots := make([]int, len(req.ProjectFields))
+	for i, f := range req.ProjectFields {
+		outSlots[i] = fieldToSlot[f]
+	}
+
+	docs := make([]resolvedPrimaryDoc, 0, chunkCap)
+	ptrIndices := make([]int, 0, chunkCap)
+	var (
+		valBuf           []byte
+		retainedRawBytes int64
+		emitted          int
+		totalResolved    int
+	)
+
+	for idx := 0; idx < len(winners.IDs); {
+		if earlyStopDocs > 0 && totalResolved >= earlyStopDocs {
+			break
+		}
+		if req.Limit > 0 && emitted >= req.Limit {
+			break
+		}
+		if err := lockRead(); err != nil {
+			return res, nil, err
+		}
+		docs = docs[:0]
+		ptrIndices = ptrIndices[:0]
+		var chunkRawBytes int64
+
+		for idx < len(winners.IDs) && len(docs) < chunkCap {
+			if earlyStopDocs > 0 && totalResolved >= earlyStopDocs {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return res, nil, err
+			}
+			id := winners.IDs[idx]
+			if typedMeta {
+				if val, handled, err := r.pendingTypedValueLocked(id, true, nil); err != nil {
+					return res, nil, err
+				} else if handled {
+					if val != nil {
+						nextBytes := int64(len(val))
+						if req.IncludeRawDoc && req.MaxRawDocBytes > 0 {
+							if visit != nil {
+								if nextBytes > req.MaxRawDocBytes {
+									return res, nil, ErrIndexedRawDocBudgetExceeded
+								}
+								if len(docs) > 0 && chunkRawBytes+nextBytes > visitChunkByteCap {
+									break
+								}
+							} else if retainedRawBytes+chunkRawBytes+nextBytes > req.MaxRawDocBytes {
+								if canFilterChunk && len(docs) > 0 {
+									break
+								}
+								return res, nil, ErrIndexedRawDocBudgetExceeded
+							}
+						} else if visit != nil && len(docs) > 0 && chunkRawBytes+nextBytes > visitChunkByteCap {
+							break
+						}
+						chunkRawBytes += nextBytes
+						docs = append(docs, resolvedPrimaryDoc{
+							idIndex:       idx,
+							id:            id,
+							rawDoc:        val,
+							reconstructed: true,
+						})
+						totalResolved++
+					}
+					idx++
+					continue
+				}
+			}
+			entry, err := primRead.getEntry(id, scratch, r.readLeaf)
+			if err != nil {
+				if errors.Is(err, tree.ErrKeyNotFound) {
+					idx++
+					continue
+				}
+				return res, nil, err
+			}
+			if entry.Flags&node.FlagTombstone != 0 {
+				idx++
+				continue
+			}
+			isPtr := entry.Flags&node.FlagPointer != 0
+			var estBytes int64
+			if isPtr {
+				estBytes = indexedValuePtrEstBytes(entry.ValuePtr)
+			} else {
+				estBytes = int64(len(entry.Value))
+			}
+			if req.IncludeRawDoc && req.MaxRawDocBytes > 0 {
+				if visit != nil {
+					if estBytes > req.MaxRawDocBytes {
+						return res, nil, ErrIndexedRawDocBudgetExceeded
+					}
+					if len(docs) > 0 && chunkRawBytes+estBytes > visitChunkByteCap {
+						break
+					}
+				} else if retainedRawBytes+chunkRawBytes+estBytes > req.MaxRawDocBytes {
+					if canFilterChunk && len(docs) > 0 {
+						break
+					}
+					return res, nil, ErrIndexedRawDocBudgetExceeded
+				}
+			} else if visit != nil && len(docs) > 0 && chunkRawBytes+estBytes > visitChunkByteCap {
+				break
+			}
+			rec := resolvedPrimaryDoc{
+				idIndex: idx,
+				id:      id,
+				entry:   entry,
+				isPtr:   isPtr,
+			}
+			if !isPtr {
+				rec.rawDoc = bytes.Clone(entry.Value)
+				chunkRawBytes += int64(len(rec.rawDoc))
+			} else {
+				chunkRawBytes += estBytes
+				ptrIndices = append(ptrIndices, len(docs))
+			}
+			docs = append(docs, rec)
+			totalResolved++
+			idx++
+		}
+
+		// 3. Sort external ValuePtr reads in this chunk by (FileID, Offset).
+		if len(ptrIndices) > 0 {
+			sort.Slice(ptrIndices, func(i, j int) bool {
+				a := docs[ptrIndices[i]].entry.ValuePtr
+				b := docs[ptrIndices[j]].entry.ValuePtr
+				if a.FileID != b.FileID {
+					return a.FileID < b.FileID
+				}
+				return a.Offset < b.Offset
+			})
+			if !hasPhysicalVal {
+				return res, nil, backenddb.ErrNativeSemanticUnsupported
+			}
+			for _, di := range ptrIndices {
+				if err := ctx.Err(); err != nil {
+					return res, nil, err
+				}
+				ptr := docs[di].entry.ValuePtr
+				est := indexedValuePtrEstBytes(ptr)
+				var val []byte
+				if hasValInto {
+					valBuf, err = valInto.NativeValueAtPointerInto(ptr, valBuf[:0], nil)
+					if err != nil {
+						return res, nil, err
+					}
+					actual := int64(len(valBuf))
+					if req.IncludeRawDoc && req.MaxRawDocBytes > 0 {
+						if visit != nil {
+							if actual > req.MaxRawDocBytes {
+								return res, nil, ErrIndexedRawDocBudgetExceeded
+							}
+						} else if retainedRawBytes+chunkRawBytes-est+actual > req.MaxRawDocBytes {
+							return res, nil, ErrIndexedRawDocBudgetExceeded
+						}
+					}
+					val = bytes.Clone(valBuf)
+				} else {
+					val, err = physicalVal.NativeValueAtPointer(ptr, nil)
+					if err != nil {
+						return res, nil, err
+					}
+					actual := int64(len(val))
+					if req.IncludeRawDoc && req.MaxRawDocBytes > 0 {
+						if visit != nil {
+							if actual > req.MaxRawDocBytes {
+								return res, nil, ErrIndexedRawDocBudgetExceeded
+							}
+						} else if retainedRawBytes+chunkRawBytes-est+actual > req.MaxRawDocBytes {
+							return res, nil, ErrIndexedRawDocBudgetExceeded
+						}
+					}
+				}
+				chunkRawBytes += int64(len(val)) - est
+				docs[di].rawDoc = val
+				res.Diagnostics.PointerSortedReads++
+			}
+		}
+		if needsReconstruct {
+			for i := range docs {
+				if err := ctx.Err(); err != nil {
+					return res, nil, err
+				}
+				if docs[i].reconstructed {
+					continue
+				}
+				oldLen := int64(len(docs[i].rawDoc))
+				reconstructed, err := r.reconstructColumnDocument(docs[i].id, docs[i].rawDoc)
+				if err != nil {
+					return res, nil, err
+				}
+				newLen := int64(len(reconstructed))
+				if req.IncludeRawDoc && req.MaxRawDocBytes > 0 {
+					if visit != nil {
+						if newLen > req.MaxRawDocBytes {
+							return res, nil, ErrIndexedRawDocBudgetExceeded
+						}
+					} else if retainedRawBytes+chunkRawBytes-oldLen+newLen > req.MaxRawDocBytes {
+						return res, nil, ErrIndexedRawDocBudgetExceeded
+					}
+				}
+				chunkRawBytes += newLen - oldLen
+				docs[i].rawDoc = reconstructed
+			}
+		}
+		unlockRead()
+
+		if len(docs) == 0 {
+			continue
+		}
+		stop, err := projectResolvedPrimaryDocsChunk(
+			docs, req, docFmt, compiledResidual, projector, outSlots, slots, fieldToSlot,
+			orderProjector, orderSlots, len(orderFields), rlsCheck, visit,
+			&res, &orderKeys, &retainedRawBytes, &emitted,
+		)
+		if err != nil {
+			return res, nil, err
+		}
+		if stop {
+			break
+		}
+	}
+	return res, orderKeys, nil
 }
 
 func (c *Collection) queryLegacyRowsWithIndexes(
@@ -865,7 +1057,7 @@ func (c *Collection) queryLegacyRowsWithIndexesOnce(
 	if catalog == nil {
 		return res, nil, errCollectionNotFound
 	}
-	return c.queryLegacySnapshotRowsWithIndexes(ctx, snap, catalog, domain, unlockDomain, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
+	return c.queryLegacySnapshotRowsWithIndexes(ctx, snap, catalog, domain, unlockDomain, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck, nil)
 }
 
 func (c *Collection) queryLegacySnapshotRowsWithIndexes(
@@ -881,6 +1073,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 	fieldToSlot map[string]int,
 	orderFields []string,
 	rlsCheck func([]byte) (bool, error),
+	visit func(IndexedRowResult) (bool, error),
 ) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	// 1. Evaluate all secondary index predicates at this single snapshot.
 	sets := make([]SortedDocIDSet, len(req.Predicates))
@@ -911,6 +1104,12 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		res.Diagnostics.IndexCandidates += int64(sets[i].Len())
 	}
 
+	// Release domain.mu once snapshot index evaluation is complete; all primary
+	// and projector reads below use the immutable snapshot + catalog directly.
+	if unlockDomain != nil {
+		unlockDomain()
+	}
+
 	var winners SortedDocIDSet
 	if combinator == IndexedPredicateAnd {
 		winners = IntersectSortedDocIDSets(sets...)
@@ -922,91 +1121,6 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		return res, nil, nil
 	}
 
-	// 2. Resolve primary B+Tree entries for winning IDs at the SAME snapshot.
-	primRootName := collectionPrimaryRootName(catalog.meta.Name)
-	earlyStopDocs := 0
-	if req.Limit > 0 && compiledResidual == nil && len(req.OrderBy) == 0 && rlsCheck == nil {
-		if req.Offset >= 0 && req.Offset <= math.MaxInt-req.Limit {
-			earlyStopDocs = req.Offset + req.Limit
-		}
-	}
-	initDocCap := winners.Len()
-	if earlyStopDocs > 0 && earlyStopDocs < initDocCap {
-		initDocCap = earlyStopDocs
-	}
-	docs := make([]resolvedPrimaryDoc, 0, initDocCap)
-	ptrIndices := make([]int, 0)
-	for i, id := range winners.IDs {
-		if err := ctx.Err(); err != nil {
-			return res, nil, err
-		}
-		entry, _, err := collectionGetEntryAtCatalogRoot(snap, catalog, primRootName, id)
-		if err != nil {
-			if errors.Is(err, tree.ErrKeyNotFound) {
-				continue
-			}
-			return res, nil, err
-		}
-		if entry.Flags&node.FlagTombstone != 0 {
-			continue
-		}
-		rec := resolvedPrimaryDoc{
-			idIndex: i,
-			id:      id,
-			entry:   entry,
-			isPtr:   entry.Flags&node.FlagPointer != 0,
-		}
-		if !rec.isPtr {
-			rec.rawDoc = bytes.Clone(entry.Value)
-		} else {
-			ptrIndices = append(ptrIndices, len(docs))
-		}
-		docs = append(docs, rec)
-		if earlyStopDocs > 0 && len(docs) >= earlyStopDocs {
-			break
-		}
-	}
-
-	// 3. Sort external ValuePtr reads by (FileID, Offset).
-	if len(ptrIndices) > 0 {
-		sort.Slice(ptrIndices, func(i, j int) bool {
-			a := docs[ptrIndices[i]].entry.ValuePtr
-			b := docs[ptrIndices[j]].entry.ValuePtr
-			if a.FileID != b.FileID {
-				return a.FileID < b.FileID
-			}
-			return a.Offset < b.Offset
-		})
-		for _, idx := range ptrIndices {
-			if err := ctx.Err(); err != nil {
-				return res, nil, err
-			}
-			val, err := c.db.ReadValueLogRecordAppend(docs[idx].entry.ValuePtr, nil)
-			if err != nil {
-				return res, nil, err
-			}
-			docs[idx].rawDoc = val
-			res.Diagnostics.PointerSortedReads++
-		}
-	}
-	if columnStoreCanReconstructDocument(catalog.meta) {
-		for i := range docs {
-			if err := ctx.Err(); err != nil {
-				return res, nil, err
-			}
-			reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, docs[i].id, docs[i].rawDoc)
-			if err != nil {
-				return res, nil, err
-			}
-			docs[i].rawDoc = reconstructed
-		}
-	}
-
-	// Release domain.mu before constructing RowFieldProjector so template-v1
-	// buffer cloning never re-enters domain.mu.RLock while a writer is queued.
-	if unlockDomain != nil {
-		unlockDomain()
-	}
 	var (
 		projector *RowFieldProjector
 		err       error
@@ -1026,57 +1140,246 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		}
 		defer func() { _ = orderProjector.Close() }()
 	}
+	needsReconstruct := columnStoreCanReconstructDocument(catalog.meta)
 	docFmt := normalizedDocumentFormat(catalog.meta.Options.DocumentFormat)
-	if columnStoreCanReconstructDocument(catalog.meta) {
+	if needsReconstruct {
 		docFmt = DocumentFormatJSON
 	}
-	return projectResolvedPrimaryDocs(docs, req, docFmt, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics, rlsCheck)
-}
 
-func projectResolvedPrimaryDocs(
-	docs []resolvedPrimaryDoc,
-	req IndexedRowQueryRequest,
-	docFmt DocumentFormat,
-	compiledResidual *compiledPartialFilter,
-	projector *RowFieldProjector,
-	allFields []string,
-	fieldToSlot map[string]int,
-	orderProjector *RowFieldProjector,
-	numOrderFields int,
-	diag IndexedRowQueryDiagnostics,
-	rlsCheck func([]byte) (bool, error),
-) (IndexedRowQueryResult, [][]ProjectedScalar, error) {
-	res := IndexedRowQueryResult{Diagnostics: diag}
+	// 2. Resolve and project primary entries in bounded chunks at the SAME snapshot.
+	primRootName := collectionPrimaryRootName(catalog.meta.Name)
+	earlyStopDocs := 0
+	if req.Limit > 0 && compiledResidual == nil && len(req.OrderBy) == 0 && rlsCheck == nil {
+		if req.Offset >= 0 && req.Offset <= math.MaxInt-req.Limit {
+			earlyStopDocs = req.Offset + req.Limit
+		}
+	}
+	chunkCap := indexedRowQueryChunkSize
+	if winners.Len() < chunkCap {
+		chunkCap = winners.Len()
+	}
+	if earlyStopDocs > 0 && earlyStopDocs < chunkCap {
+		chunkCap = earlyStopDocs
+	}
+	visitChunkByteCap := int64(indexedRowVisitChunkMaxBytes)
+	if visit != nil && req.MaxRawDocBytes > 0 {
+		if q := req.MaxRawDocBytes / 4; q < visitChunkByteCap {
+			visitChunkByteCap = max(int64(1), q)
+		}
+	}
+	canFilterChunk := compiledResidual != nil || rlsCheck != nil
+
 	slots := make([]ProjectedScalar, len(allFields))
 	var orderSlots []ProjectedScalar
-	var orderKeys [][]ProjectedScalar
-	if orderProjector != nil && numOrderFields > 0 {
-		orderSlots = make([]ProjectedScalar, numOrderFields)
-		orderKeys = make([][]ProjectedScalar, 0, len(docs))
+	if orderProjector != nil && len(orderFields) > 0 {
+		orderSlots = make([]ProjectedScalar, len(orderFields))
+		orderKeys = make([][]ProjectedScalar, 0, chunkCap)
 	}
 	outSlots := make([]int, len(req.ProjectFields))
 	for i, f := range req.ProjectFields {
 		outSlots[i] = fieldToSlot[f]
 	}
-	var rawDocBytes int64
 
-	for _, doc := range docs {
-		if req.Limit > 0 && len(res.Rows) >= req.Limit {
+	docs := make([]resolvedPrimaryDoc, 0, chunkCap)
+	ptrIndices := make([]int, 0, chunkCap)
+	var (
+		retainedRawBytes int64
+		emitted          int
+		totalResolved    int
+	)
+
+	for idx := 0; idx < len(winners.IDs); {
+		if earlyStopDocs > 0 && totalResolved >= earlyStopDocs {
 			break
 		}
-		if rlsCheck != nil {
-			allowed, err := rlsCheck(doc.rawDoc)
-			if err != nil {
+		if req.Limit > 0 && emitted >= req.Limit {
+			break
+		}
+		docs = docs[:0]
+		ptrIndices = ptrIndices[:0]
+		var chunkRawBytes int64
+
+		for idx < len(winners.IDs) && len(docs) < chunkCap {
+			if earlyStopDocs > 0 && totalResolved >= earlyStopDocs {
+				break
+			}
+			if err := ctx.Err(); err != nil {
 				return res, nil, err
 			}
+			id := winners.IDs[idx]
+			entry, _, err := collectionGetEntryAtCatalogRoot(snap, catalog, primRootName, id)
+			if err != nil {
+				if errors.Is(err, tree.ErrKeyNotFound) {
+					idx++
+					continue
+				}
+				return res, nil, err
+			}
+			if entry.Flags&node.FlagTombstone != 0 {
+				idx++
+				continue
+			}
+			isPtr := entry.Flags&node.FlagPointer != 0
+			var estBytes int64
+			if isPtr {
+				estBytes = indexedValuePtrEstBytes(entry.ValuePtr)
+			} else {
+				estBytes = int64(len(entry.Value))
+			}
+			if req.IncludeRawDoc && req.MaxRawDocBytes > 0 {
+				if visit != nil {
+					if estBytes > req.MaxRawDocBytes {
+						return res, nil, ErrIndexedRawDocBudgetExceeded
+					}
+					if len(docs) > 0 && chunkRawBytes+estBytes > visitChunkByteCap {
+						break
+					}
+				} else if retainedRawBytes+chunkRawBytes+estBytes > req.MaxRawDocBytes {
+					if canFilterChunk && len(docs) > 0 {
+						break
+					}
+					return res, nil, ErrIndexedRawDocBudgetExceeded
+				}
+			} else if visit != nil && len(docs) > 0 && chunkRawBytes+estBytes > visitChunkByteCap {
+				break
+			}
+			rec := resolvedPrimaryDoc{
+				idIndex: idx,
+				id:      id,
+				entry:   entry,
+				isPtr:   isPtr,
+			}
+			if !isPtr {
+				rec.rawDoc = bytes.Clone(entry.Value)
+				chunkRawBytes += int64(len(rec.rawDoc))
+			} else {
+				chunkRawBytes += estBytes
+				ptrIndices = append(ptrIndices, len(docs))
+			}
+			docs = append(docs, rec)
+			totalResolved++
+			idx++
+		}
+
+		// 3. Sort external ValuePtr reads in this chunk by (FileID, Offset).
+		if len(ptrIndices) > 0 {
+			sort.Slice(ptrIndices, func(i, j int) bool {
+				a := docs[ptrIndices[i]].entry.ValuePtr
+				b := docs[ptrIndices[j]].entry.ValuePtr
+				if a.FileID != b.FileID {
+					return a.FileID < b.FileID
+				}
+				return a.Offset < b.Offset
+			})
+			for _, di := range ptrIndices {
+				if err := ctx.Err(); err != nil {
+					return res, nil, err
+				}
+				ptr := docs[di].entry.ValuePtr
+				est := indexedValuePtrEstBytes(ptr)
+				val, err := c.db.ReadValueLogRecordAppend(ptr, nil)
+				if err != nil {
+					return res, nil, err
+				}
+				actual := int64(len(val))
+				if req.IncludeRawDoc && req.MaxRawDocBytes > 0 {
+					if visit != nil {
+						if actual > req.MaxRawDocBytes {
+							return res, nil, ErrIndexedRawDocBudgetExceeded
+						}
+					} else if retainedRawBytes+chunkRawBytes-est+actual > req.MaxRawDocBytes {
+						return res, nil, ErrIndexedRawDocBudgetExceeded
+					}
+				}
+				chunkRawBytes += actual - est
+				docs[di].rawDoc = val
+				res.Diagnostics.PointerSortedReads++
+			}
+		}
+		if needsReconstruct {
+			for i := range docs {
+				if err := ctx.Err(); err != nil {
+					return res, nil, err
+				}
+				oldLen := int64(len(docs[i].rawDoc))
+				reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, docs[i].id, docs[i].rawDoc)
+				if err != nil {
+					return res, nil, err
+				}
+				newLen := int64(len(reconstructed))
+				if req.IncludeRawDoc && req.MaxRawDocBytes > 0 {
+					if visit != nil {
+						if newLen > req.MaxRawDocBytes {
+							return res, nil, ErrIndexedRawDocBudgetExceeded
+						}
+					} else if retainedRawBytes+chunkRawBytes-oldLen+newLen > req.MaxRawDocBytes {
+						return res, nil, ErrIndexedRawDocBudgetExceeded
+					}
+				}
+				chunkRawBytes += newLen - oldLen
+				docs[i].rawDoc = reconstructed
+			}
+		}
+
+		if len(docs) == 0 {
+			continue
+		}
+		stop, err := projectResolvedPrimaryDocsChunk(
+			docs, req, docFmt, compiledResidual, projector, outSlots, slots, fieldToSlot,
+			orderProjector, orderSlots, len(orderFields), rlsCheck, visit,
+			&res, &orderKeys, &retainedRawBytes, &emitted,
+		)
+		if err != nil {
+			return res, nil, err
+		}
+		if stop {
+			break
+		}
+	}
+	return res, orderKeys, nil
+}
+
+func projectResolvedPrimaryDocsChunk(
+	docs []resolvedPrimaryDoc,
+	req IndexedRowQueryRequest,
+	docFmt DocumentFormat,
+	compiledResidual *compiledPartialFilter,
+	projector *RowFieldProjector,
+	outSlots []int,
+	slots []ProjectedScalar,
+	fieldToSlot map[string]int,
+	orderProjector *RowFieldProjector,
+	orderSlots []ProjectedScalar,
+	numOrderFields int,
+	rlsCheck func([]byte) (bool, error),
+	visit func(IndexedRowResult) (bool, error),
+	res *IndexedRowQueryResult,
+	orderKeys *[][]ProjectedScalar,
+	retainedRawBytes *int64,
+	emitted *int,
+) (bool, error) {
+	for i := range docs {
+		rawDoc := docs[i].rawDoc
+		if req.Limit > 0 && *emitted >= req.Limit {
+			docs[i].rawDoc = nil
+			return true, nil
+		}
+		if rlsCheck != nil {
+			allowed, err := rlsCheck(rawDoc)
+			if err != nil {
+				docs[i].rawDoc = nil
+				return false, err
+			}
 			if !allowed {
+				docs[i].rawDoc = nil
 				continue
 			}
 		}
 		res.Diagnostics.RowsFetched++
 		if projector != nil {
-			if _, err := projector.Extract(doc.rawDoc, slots); err != nil {
-				return res, nil, err
+			if _, err := projector.Extract(rawDoc, slots); err != nil {
+				docs[i].rawDoc = nil
+				return false, err
 			}
 			if compiledResidual != nil {
 				matched, needsFallback := compiledResidual.matchesProjectedSlots(slots, fieldToSlot)
@@ -1090,53 +1393,81 @@ func projectResolvedPrimaryDocs(
 						}
 					}
 					var err error
-					matched, err = compiledResidual.matchesDocumentBytes(doc.rawDoc, projector.format, resolver)
+					matched, err = compiledResidual.matchesDocumentBytes(rawDoc, projector.format, resolver)
 					if err != nil {
-						return res, nil, err
+						docs[i].rawDoc = nil
+						return false, err
 					}
 				}
 				if !matched {
+					docs[i].rawDoc = nil
 					continue
 				}
 			}
 		}
 		rowVals := make([]ProjectedScalar, len(outSlots))
-		for i, slotIdx := range outSlots {
+		for oi, slotIdx := range outSlots {
 			sv := slots[slotIdx]
-			if (sv.Kind == ProjectedScalarString || sv.Kind == ProjectedScalarBytes) && len(sv.Bytes) > 0 {
+			if visit == nil && (sv.Kind == ProjectedScalarString || sv.Kind == ProjectedScalarBytes) && len(sv.Bytes) > 0 {
 				sv.Bytes = bytes.Clone(sv.Bytes)
 			}
-			rowVals[i] = sv
+			rowVals[oi] = sv
 		}
 		if orderProjector != nil && numOrderFields > 0 {
-			if _, err := orderProjector.Extract(doc.rawDoc, orderSlots); err != nil {
-				return res, nil, err
+			if _, err := orderProjector.Extract(rawDoc, orderSlots); err != nil {
+				docs[i].rawDoc = nil
+				return false, err
 			}
 			k := make([]ProjectedScalar, numOrderFields)
-			for i := 0; i < numOrderFields; i++ {
-				sv := orderSlots[i]
+			for oi := 0; oi < numOrderFields; oi++ {
+				sv := orderSlots[oi]
 				if (sv.Kind == ProjectedScalarString || sv.Kind == ProjectedScalarBytes) && len(sv.Bytes) > 0 {
 					sv.Bytes = bytes.Clone(sv.Bytes)
 				}
-				k[i] = sv
+				k[oi] = sv
 			}
-			orderKeys = append(orderKeys, k)
+			*orderKeys = append(*orderKeys, k)
+		}
+		if visit != nil {
+			row := IndexedRowResult{
+				ID:     docs[i].id,
+				Values: rowVals,
+			}
+			if req.IncludeRawDoc {
+				row.RawDoc = rawDoc
+				row.DocFormat = docFmt
+			}
+			keepGoing, err := visit(row)
+			docs[i].rawDoc = nil
+			if err != nil {
+				return false, err
+			}
+			*emitted++
+			if !keepGoing {
+				return true, nil
+			}
+			continue
 		}
 		row := IndexedRowResult{
-			ID:     bytes.Clone(doc.id),
+			ID:     bytes.Clone(docs[i].id),
 			Values: rowVals,
 		}
 		if req.IncludeRawDoc {
-			rawDocBytes += int64(len(doc.rawDoc))
-			if req.MaxRawDocBytes > 0 && rawDocBytes > req.MaxRawDocBytes {
-				return res, nil, ErrIndexedRawDocBudgetExceeded
+			sz := int64(len(rawDoc))
+			if req.MaxRawDocBytes > 0 && *retainedRawBytes+sz > req.MaxRawDocBytes {
+				docs[i].rawDoc = nil
+				return false, ErrIndexedRawDocBudgetExceeded
 			}
-			row.RawDoc = bytes.Clone(doc.rawDoc)
+			*retainedRawBytes += sz
+			// Transfer already-owned payload directly into row without cloning.
+			row.RawDoc = rawDoc
 			row.DocFormat = docFmt
 		}
+		docs[i].rawDoc = nil
 		res.Rows = append(res.Rows, row)
+		*emitted++
 	}
-	return res, orderKeys, nil
+	return false, nil
 }
 
 func partialFilterToScalarFilterExpr(compiled *compiledPartialFilter) (*ScalarFilterExpr, error) {

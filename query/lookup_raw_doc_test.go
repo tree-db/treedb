@@ -995,6 +995,54 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if vals[5].Kind != query.KindString || vals[5].AsString() != "from_json_str" {
 			t.Fatalf("nested_str_json = %v, want from_json_str", vals[5])
 		}
+
+		// Verify PreProject + PostProject parity against the exact same BSON row
+		// in both SQL and Mongo modes (nested JSON string reparsing and $date traversal).
+		for _, sem := range []query.NullSemantics{query.NullSemanticsSQL, query.NullSemanticsMongo} {
+			ppPlan := query.QueryPlan{
+				CollectionName: "ar_nested_bson",
+				PreProject: []query.NamedExpr{
+					{Name: "a_obj", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.a")))},
+					{Name: "ts_val", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.a.ts")))},
+				},
+				PostProject: []query.NamedExpr{
+					{Name: "pp_str_json", Expr: query.Call("JSON_EXTRACT", query.Field("a_obj"), query.Lit(query.StringValue("$.nested_json.k")))},
+					{Name: "pp_ts_ext", Expr: query.Call("JSON_EXTRACT", query.Field("a_obj"), query.Lit(query.StringValue("$.ts.$date")))},
+					{Name: "pp_status", Expr: query.Call("JSON_EXTRACT", query.Field("a_obj"), query.Lit(query.StringValue("$.status")))},
+					{Name: "pp_missing", Expr: query.Call("JSON_EXTRACT", query.Field("a_obj"), query.Lit(query.StringValue("$.missing")))},
+					{Name: "pp_dt_date", Expr: query.Call("JSON_EXTRACT", query.Field("ts_val"), query.Lit(query.StringValue("$.$date")))},
+				},
+			}
+			ppCP, err := query.Compile(col, mgr, ppPlan, query.QueryOptions{NullSemantics: sem})
+			if err != nil {
+				t.Fatalf("Compile PreProject (sem=%v): %v", sem, err)
+			}
+			ppRes, err := ppCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute PreProject (sem=%v): %v", sem, err)
+			}
+			if len(ppRes.Rows) != 1 {
+				t.Fatalf("PreProject rows=%d want 1", len(ppRes.Rows))
+			}
+			pv := ppRes.Rows[0].Values
+			if pv[0].Kind != query.KindString || pv[0].AsString() != "from_json_str" {
+				t.Fatalf("sem=%v PreProject nested_json.k = %v, want from_json_str", sem, pv[0])
+			}
+			if pv[1].Kind != query.KindString || !strings.HasPrefix(pv[1].AsString(), "2023-11-14T") {
+				t.Fatalf("sem=%v PreProject a_obj.ts.$date = %v, want ISO date string", sem, pv[1])
+			}
+			if pv[2].Kind != query.KindString || pv[2].AsString() != "ready" {
+				t.Fatalf("sem=%v PreProject a_obj.status = %v, want ready", sem, pv[2])
+			}
+			if !pv[3].IsNullOrMissing() {
+				t.Fatalf("sem=%v PreProject a_obj.missing = %v, want NULL", sem, pv[3])
+			}
+			if sem == query.NullSemanticsMongo {
+				if pv[4].Kind != query.KindString || !strings.HasPrefix(pv[4].AsString(), "2023-11-14T") {
+					t.Fatalf("mongo PreProject ts_val.$date = %v, want ISO date string", pv[4])
+				}
+			}
+		}
 	})
 
 	// 2. Raw-doc residual query with MaxScanDocs=1 and LIMIT 1 enforces MaxScanDocs
@@ -1168,8 +1216,11 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 	})
 
-	// 4. Indexed lookup Strategy 2 charges unread batch RawDocs and retained matches together.
-	t.Run("indexed_lookup_combined_raw_and_matches_budget", func(t *testing.T) {
+	// 4. Indexed lookup Strategy 2 streams foreign docs via VisitRowsWithIndexes:
+	//    - Ordinary full-object lookup with lookup-side RLS does NOT buffer the whole raw batch
+	//      (succeeds under a budget smaller than the full batch of rejected+kept raw docs).
+	//    - Retaining decoded matches beyond MaxMemoryBytes still fails cleanly.
+	t.Run("indexed_lookup_streams_without_buffering_raw_batch", func(t *testing.T) {
 		for _, name := range []string{"ar_lk_left", "ar_lk_right"} {
 			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 				Name:    name,
@@ -1191,10 +1242,15 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 			t.Fatalf("insert left: %v", err)
 		}
 		var totalForeignRaw int64
-		for i := 0; i < 4; i++ {
+		for i := 0; i < 6; i++ {
+			tenant := "other"
+			if i == 0 {
+				tenant = "allow"
+			}
 			rDoc, err := bson.Marshal(bson.D{
 				{Key: "fk", Value: int64(1)},
-				{Key: "pad", Value: strings.Repeat("R", 2048)},
+				{Key: "tenant", Value: tenant},
+				{Key: "pad", Value: strings.Repeat("R", 4096)},
 			})
 			if err != nil {
 				t.Fatalf("marshal right %d: %v", i, err)
@@ -1205,10 +1261,49 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 			}
 		}
 
-		// Requesting RawDocAs + RawBSONDocAs + full object makes each decoded match
-		// exceed its own RawDoc size, so mid-batch (matches 0..i + unread RawDocs i+1..3)
-		// exceeds totalForeignRaw alone even when totalForeignRaw fits.
-		plan := query.QueryPlan{
+		// Enable declarative RLS on rightCol so 5 of 6 foreign rows are rejected before retention.
+		mgr.SetCollectionRLSPolicy("ar_lk_right", collections.RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant",
+		})
+		rlsCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "allow"})
+
+		// Ordinary full-object lookup (no ForeignFields, no RawDocAs, no RawBSONDocAs):
+		// Budget is strictly SMALLER than totalForeignRaw (~24KB), yet large enough for
+		// the 1 allowed match (~5KB) + 1 borrowed doc. Must SUCCEED without buffering the batch.
+		ordinaryPlan := query.QueryPlan{
+			CollectionName: "ar_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "fk", Expr: query.Field("fk")},
+				{Name: "tenant", Expr: query.Field("r.tenant")},
+			},
+		}
+		subBatchBudget := totalForeignRaw / 2
+		cpOrd, err := query.Compile(leftCol, mgr, ordinaryPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: subBatchBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile ordinary lookup: %v", err)
+		}
+		resOrd, err := cpOrd.Execute(rlsCtx)
+		if err != nil {
+			t.Fatalf("ordinary full-object lookup failed under sub-batch budget %d (totalForeignRaw=%d): %v", subBatchBudget, totalForeignRaw, err)
+		}
+		if len(resOrd.Rows) != 1 || resOrd.Rows[0].Values[1].AsString() != "allow" {
+			t.Fatalf("ordinary lookup rows = %+v, want 1 row for tenant=allow", resOrd.Rows)
+		}
+
+		// With bypass (all 6 rows retained with RawDocAs+RawBSONDocAs), tight budget must fail cleanly.
+		bypassCtx := collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+		fullRetainPlan := query.QueryPlan{
 			CollectionName: "ar_lk_left",
 			Lookup: &query.LookupSpec{
 				ForeignCollection: "ar_lk_right",
@@ -1223,33 +1318,15 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 				{Name: "fk", Expr: query.Field("fk")},
 			},
 		}
-		cpUnbounded, err := query.Compile(leftCol, mgr, plan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-		if err != nil {
-			t.Fatalf("Compile unbounded lookup: %v", err)
-		}
-		resUnbounded, err := cpUnbounded.Execute(ctx)
-		if err != nil {
-			t.Fatalf("Execute unbounded lookup: %v", err)
-		}
-		if len(resUnbounded.Rows) != 4 {
-			t.Fatalf("unbounded lookup rows = %d, want 4", len(resUnbounded.Rows))
-		}
-		// Budget strictly above totalForeignRaw + small left row, yet below combined peak.
-		midBudget := totalForeignRaw + 2048
-		if midBudget >= resUnbounded.Stats.MemoryBytesUsed {
-			t.Fatalf("unexpected lookup budget relationship: totalForeignRaw=%d midBudget=%d peak=%d",
-				totalForeignRaw, midBudget, resUnbounded.Stats.MemoryBytesUsed)
-		}
-		cpTight, err := query.Compile(leftCol, mgr, plan, query.QueryOptions{
+		cpTight, err := query.Compile(leftCol, mgr, fullRetainPlan, query.QueryOptions{
 			NullSemantics:  query.NullSemanticsSQL,
-			MaxMemoryBytes: midBudget,
+			MaxMemoryBytes: totalForeignRaw / 2,
 		})
 		if err != nil {
 			t.Fatalf("Compile tight lookup: %v", err)
 		}
-		if _, err := cpTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
-			t.Fatalf("Execute tight lookup (budget=%d, totalForeignRaw=%d, peak=%d) err = %v, want ErrMemoryLimitExceeded",
-				midBudget, totalForeignRaw, resUnbounded.Stats.MemoryBytesUsed, err)
+		if _, err := cpTight.Execute(bypassCtx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("Execute tight lookup err = %v, want ErrMemoryLimitExceeded", err)
 		}
 	})
 }

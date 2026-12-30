@@ -2237,6 +2237,12 @@ func (cp *CompiledPlan) execIndexedRowScanCore(ctx context.Context, stats *Execu
 	return cp.execIndexedRowScanCoreWithPreds(ctx, stats, emit, cp.indexPreds, cp.indexCombinator, cp.indexResidual)
 }
 
+// ScanNeedsRawDoc reports whether the compiled scan route requires raw primary
+// document bytes alongside projected fields.
+func (cp *CompiledPlan) ScanNeedsRawDoc() bool {
+	return cp != nil && cp.scanNeedsRawDoc
+}
+
 func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	ctx context.Context,
 	stats *ExecutionStats,
@@ -2484,12 +2490,14 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 						return nil, err
 					}
 					if !ok {
+						releaseRowRawDoc(i)
 						scratch.RowArena.Reset()
 						continue
 					}
 				}
 				if offsetRemaining > 0 {
 					offsetRemaining--
+					releaseRowRawDoc(i)
 					scratch.RowArena.Reset()
 					continue
 				}
@@ -2521,6 +2529,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 				if err := emit(reusedVals); err != nil {
 					return nil, err
 				}
+				releaseRowRawDoc(i)
 				emitted++
 				scratch.RowArena.Reset()
 				if limitTarget > 0 && emitted >= limitTarget {

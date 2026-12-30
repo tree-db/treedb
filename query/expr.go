@@ -1582,24 +1582,72 @@ func applyJSONExtractToValue(src Value, path []string, arena *ByteArena) (Value,
 	if src.IsNullOrMissing() {
 		return NullValue(), nil
 	}
-	if src.Kind == KindObject || src.Kind == KindArray {
-		res := traverseObjectPath(src, path)
-		if res.Kind == KindMissing {
-			return NullValue(), nil
+	if len(path) == 0 {
+		if src.Kind == KindString || src.Kind == KindBytes {
+			raw, dt, _, err := jsonparser.Get(src.Bytes)
+			if err != nil {
+				return NullValue(), nil
+			}
+			return parseJSONParserValue(raw, dt, arena)
 		}
-		return res, nil
-	}
-	if len(path) == 0 && (src.Kind == KindInt64 || src.Kind == KindUint64 || src.Kind == KindFloat64 || src.Kind == KindBool) {
 		return src, nil
 	}
-	if src.Kind != KindString && src.Kind != KindBytes {
+	cur := src
+	for i, p := range path {
+		switch cur.Kind {
+		case KindString, KindBytes:
+			raw, dt, _, err := jsonparser.Get(cur.Bytes, path[i:]...)
+			if err != nil {
+				return NullValue(), nil
+			}
+			return parseJSONParserValue(raw, dt, arena)
+		case KindDateTime:
+			if strings.HasPrefix(p, "$") {
+				bv := bsoncore.Value{
+					Type: bsoncore.TypeDateTime,
+					Data: bsoncore.AppendDateTime(nil, cur.I64),
+				}
+				return extractRawBSONScalarExtJSON(bv, path[i:], arena)
+			}
+			return NullValue(), nil
+		case KindObjectID:
+			if len(cur.Bytes) == 12 && strings.HasPrefix(p, "$") {
+				bv := bsoncore.Value{
+					Type: bsoncore.TypeObjectID,
+					Data: cur.Bytes,
+				}
+				return extractRawBSONScalarExtJSON(bv, path[i:], arena)
+			}
+			return NullValue(), nil
+		case KindArray:
+			if len(p) < 3 || p[0] != '[' || p[len(p)-1] != ']' {
+				return NullValue(), nil
+			}
+			idx, err := strconv.Atoi(p[1 : len(p)-1])
+			if err != nil || idx < 0 || idx >= len(cur.Elems) {
+				return NullValue(), nil
+			}
+			cur = cur.Elems[idx]
+		case KindObject:
+			found := false
+			for j := 0; j+1 < len(cur.Elems); j += 2 {
+				if cur.Elems[j].Kind == KindString && string(cur.Elems[j].Bytes) == p {
+					cur = cur.Elems[j+1]
+					found = true
+					break
+				}
+			}
+			if !found {
+				return NullValue(), nil
+			}
+		default:
+			return NullValue(), nil
+		}
+	}
+	if cur.IsNullOrMissing() {
 		return NullValue(), nil
 	}
-	raw, dt, _, err := jsonparser.Get(src.Bytes, path...)
-	if err != nil {
-		return NullValue(), nil
-	}
-	return parseJSONParserValue(raw, dt, arena)
+	return cur, nil
 }
 
 func evalJSONExtractPathSegments(ce *CompiledExpr, tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) ([]string, bool, error) {

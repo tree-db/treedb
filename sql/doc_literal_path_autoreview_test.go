@@ -6508,5 +6508,65 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if !bytes.Equal(plainBin, wantBytes) || !bytes.Equal(collBin, wantBytes) {
 			t.Fatalf("BSON binary field mismatch: plain=%x collision=%x want=%x", plainBin, collBin, wantBytes)
 		}
+
+		// 10. Autoreview 6557579590 regressions (PRRT_kwDOWSOVKs7KYCwl, KYCwp):
+		//     - SQL SELECT on an indexed raw-doc route shares a single MaxMemoryBytes
+		//       budget across raw docs and buffered result rows (does not double-budget
+		//       through streamedRows).
+		//     - QueryRowsWithIndexes enforces MaxRawDocBytes before allocating all
+		//       remaining primary doc buffers.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_sql_idx_raw_mem",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_sql_idx_raw_mem: %v", err)
+		}
+		sirmCol, _ := mgr.OpenCollection("ar_sql_idx_raw_mem")
+		var sirmRawTotal int64
+		for i := 0; i < 4; i++ {
+			raw, _ := bson.Marshal(bson.D{
+				{Key: "id", Value: int64(i + 1)},
+				{Key: "grp", Value: "g"},
+				{Key: "ts", Value: bson.DateTime(1700000000000 + int64(i)*1000)},
+				{Key: "pad", Value: strings.Repeat("M", 4096)},
+			})
+			sirmRawTotal += int64(len(raw))
+			_, _ = sirmCol.Insert([]byte(fmt.Sprintf("m%02d", i)), raw)
+		}
+		// Reject oversized raw batch in QueryRowsWithIndexes before fetching all docs.
+		if _, qErr := sirmCol.QueryRowsWithIndexes(context.Background(), collections.IndexedRowQueryRequest{
+			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields:  []string{"id"},
+			IncludeRawDoc:  true,
+			MaxRawDocBytes: sirmRawTotal / 2,
+		}); !errors.Is(qErr, collections.ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("QueryRowsWithIndexes over MaxRawDocBytes err = %v, want ErrIndexedRawDocBudgetExceeded", qErr)
+		}
+		// SQL SELECT projecting pad twice alongside a raw-doc extraction fits rawTotal alone
+		// (~16.5KB) and fits output rows alone (~16.5KB for 2 rows) if checked separately,
+		// yet exceeds midBudget (~18KB) when retained RawDocs + buffered SQL output rows share
+		// one MaxMemoryBytes budget.
+		sirmMidBudget := sirmRawTotal + 1024
+		sirmTightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(sirmMidBudget))
+		defer func() { _ = sirmTightDB.Close() }()
+		rows, rErr := sirmTightDB.Query(`
+			SELECT id, pad, pad, JSON_EXTRACT(_doc, '$.ts.$date')
+			FROM ar_sql_idx_raw_mem
+			WHERE grp = 'g'
+		`)
+		if rErr == nil {
+			for rows.Next() {
+			}
+			rErr = rows.Err()
+			_ = rows.Close()
+		}
+		if !errors.Is(rErr, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("SQL indexed raw-doc SELECT under combined budget %d (rawTotal=%d) err = %v, want ErrMemoryLimitExceeded", sirmMidBudget, sirmRawTotal, rErr)
+		}
 	})
 }

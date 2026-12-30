@@ -751,12 +751,11 @@ func (cp *CompiledPlan) applyLookup(
 		}
 	}
 
-	var batchRawBytes int64
 	checkForeignMem := func() error {
-		if cur := memUsed + batchRawBytes; cur > stats.MemoryBytesUsed {
-			stats.MemoryBytesUsed = cur
+		if memUsed > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = memUsed
 		}
-		if maxMem > 0 && memUsed+batchRawBytes > maxMem {
+		if maxMem > 0 && memUsed > maxMem {
 			return ErrMemoryLimitExceeded
 		}
 		return nil
@@ -1007,15 +1006,15 @@ func (cp *CompiledPlan) applyLookup(
 				batchVals[i-start] = ValueToAny(uniqueKeys[i])
 			}
 			includeRawDoc := needFullObj || needAnyRaw
-			var maxRawBytes int64
+			var maxSingleRawBytes int64
 			if includeRawDoc && maxMem > 0 {
 				rem := maxMem - memUsed
 				if rem <= 0 {
 					return nil, ErrMemoryLimitExceeded
 				}
-				maxRawBytes = rem
+				maxSingleRawBytes = rem
 			}
-			res, err := foreignView.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			diag, err := foreignView.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
 				Predicates: []collections.IndexedScalarPredicate{
 					{
 						IndexName: foreignIdxName,
@@ -1025,35 +1024,12 @@ func (cp *CompiledPlan) applyLookup(
 				},
 				ProjectFields:  reqFields,
 				IncludeRawDoc:  includeRawDoc,
-				MaxRawDocBytes: maxRawBytes,
-			})
-			if err != nil {
-				if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
-					return nil, ErrMemoryLimitExceeded
+				MaxRawDocBytes: maxSingleRawBytes,
+			}, func(r collections.IndexedRowResult) (bool, error) {
+				stats.PrimaryDocsRead++
+				if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
+					return false, ErrScanLimitExceeded
 				}
-				return nil, err
-			}
-			stats.IndexCandidates += res.Diagnostics.IndexCandidates
-			stats.PrimaryDocsRead += res.Diagnostics.RowsFetched
-			if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
-				return nil, ErrScanLimitExceeded
-			}
-			batchRawBytes = 0
-			if includeRawDoc {
-				for i := range res.Rows {
-					batchRawBytes += int64(len(res.Rows[i].RawDoc))
-				}
-				if err := checkForeignMem(); err != nil {
-					return nil, err
-				}
-			}
-			releaseBatchRawDoc := func(idx int) {
-				if includeRawDoc && len(res.Rows[idx].RawDoc) > 0 {
-					batchRawBytes -= int64(len(res.Rows[idx].RawDoc))
-					res.Rows[idx].RawDoc = nil
-				}
-			}
-			for ri, r := range res.Rows {
 				fk := CloneValueOwned(ValueFromProjectedScalar(r.Values[0]))
 				var obj Value
 				var rawObj Value
@@ -1085,11 +1061,11 @@ func (cp *CompiledPlan) applyLookup(
 							if !docLoaded {
 								scratch.DocBuf, rowFmt, docFound, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
 								if err != nil {
-									return nil, err
+									return false, err
 								}
 								stats.PrimaryDocsRead++
 								if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
-									return nil, ErrScanLimitExceeded
+									return false, ErrScanLimitExceeded
 								}
 								docBytes = scratch.DocBuf
 								docLoaded = true
@@ -1102,20 +1078,19 @@ func (cp *CompiledPlan) applyLookup(
 									var matErr error
 									checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
 									if matErr != nil {
-										return nil, matErr
+										return false, matErr
 									}
 								}
 								var rlsErr error
 								allowed, rlsErr = foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
 								if rlsErr != nil {
-									return nil, rlsErr
+									return false, rlsErr
 								}
 							}
 						}
 						if !allowed {
-							releaseBatchRawDoc(ri)
 							scratch.RowArena.Reset()
-							continue
+							return true, nil
 						}
 					}
 					fVals := make([]Value, len(projFields))
@@ -1125,11 +1100,11 @@ func (cp *CompiledPlan) applyLookup(
 							if !docLoaded {
 								scratch.DocBuf, rowFmt, docFound, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
 								if err != nil {
-									return nil, err
+									return false, err
 								}
 								stats.PrimaryDocsRead++
 								if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
-									return nil, ErrScanLimitExceeded
+									return false, ErrScanLimitExceeded
 								}
 								docBytes = scratch.DocBuf
 								docLoaded = true
@@ -1137,7 +1112,7 @@ func (cp *CompiledPlan) applyLookup(
 							if docFound && len(docBytes) > 0 {
 								fv, err = extractLookupStructuredFieldValue(rowFmt, docBytes, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 								if err != nil {
-									return nil, err
+									return false, err
 								}
 							} else {
 								fv = NullValue()
@@ -1152,25 +1127,24 @@ func (cp *CompiledPlan) applyLookup(
 					if needAnyRaw {
 						if !docLoaded {
 							if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
-								return nil, ErrScanLimitExceeded
+								return false, ErrScanLimitExceeded
 							}
 							scratch.DocBuf, rowFmt, docFound, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
 							if err != nil {
-								return nil, err
+								return false, err
 							}
 							stats.PrimaryDocsRead++
 							docBytes = scratch.DocBuf
 							docLoaded = true
 						}
 						if !docFound {
-							releaseBatchRawDoc(ri)
 							scratch.RowArena.Reset()
-							continue
+							return true, nil
 						}
 						if needRawDoc {
 							rawObj, err = decodeLookupRawDoc(rowFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 							if err != nil {
-								return nil, err
+								return false, err
 							}
 							if len(spec.RawDocFields) == 0 {
 								stats.FullDocsMaterialized++
@@ -1180,79 +1154,81 @@ func (cp *CompiledPlan) applyLookup(
 							rawBSONVal = BytesValue(bytes.Clone(docBytes))
 						}
 					}
-					releaseBatchRawDoc(ri)
 					if err := addForeignMatch(fk, obj, rawObj, rawBSONVal); err != nil {
-						return nil, err
+						return false, err
 					}
 					scratch.RowArena.Reset()
-					continue
-				} else {
-					var (
-						found    bool
-						docFmt   collections.DocumentFormat
-						docBytes []byte
-					)
-					if includeRawDoc && len(r.RawDoc) > 0 {
-						docBytes = r.RawDoc
-						docFmt = r.DocFormat
-						found = true
-					} else {
-						if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
-							return nil, ErrScanLimitExceeded
-						}
-						scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
-						if err != nil {
-							return nil, err
-						}
-						stats.PrimaryDocsRead++
-						docBytes = scratch.DocBuf
-					}
-					if !found {
-						releaseBatchRawDoc(ri)
-						continue
-					}
-					if foreignRLSEnforced {
-						checkDoc := docBytes
-						if docFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
-							var matErr error
-							checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
-							if matErr != nil {
-								return nil, matErr
-							}
-						}
-						allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
-						if rlsErr != nil {
-							return nil, rlsErr
-						}
-						if !allowed {
-							releaseBatchRawDoc(ri)
-							scratch.RowArena.Reset()
-							continue
-						}
-					}
-					obj, err = decodeDocumentAsObject(docFmt, r.ID, docBytes, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
-					if err != nil {
-						return nil, err
-					}
-					if needRawDoc {
-						rawObj, err = decodeLookupRawDoc(docFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
-						if err != nil {
-							return nil, err
-						}
-					}
-					rawBSONVal := NullValue()
-					if needRawBSONDoc && docFmt == collections.DocumentFormatBSON && len(docBytes) > 0 {
-						rawBSONVal = BytesValue(bytes.Clone(docBytes))
-					}
-					releaseBatchRawDoc(ri)
-					stats.FullDocsMaterialized++
-					if err := addForeignMatch(fk, obj, rawObj, rawBSONVal); err != nil {
-						return nil, err
-					}
-					scratch.RowArena.Reset()
+					return true, nil
 				}
+				var (
+					found    bool
+					docFmt   collections.DocumentFormat
+					docBytes []byte
+				)
+				if includeRawDoc && len(r.RawDoc) > 0 {
+					docBytes = r.RawDoc
+					docFmt = r.DocFormat
+					found = true
+				} else {
+					if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
+						return false, ErrScanLimitExceeded
+					}
+					scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+					if err != nil {
+						return false, err
+					}
+					stats.PrimaryDocsRead++
+					docBytes = scratch.DocBuf
+				}
+				if !found {
+					return true, nil
+				}
+				if foreignRLSEnforced {
+					checkDoc := docBytes
+					if docFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
+						var matErr error
+						checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+						if matErr != nil {
+							return false, matErr
+						}
+					}
+					allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
+					if rlsErr != nil {
+						return false, rlsErr
+					}
+					if !allowed {
+						scratch.RowArena.Reset()
+						return true, nil
+					}
+				}
+				obj, err = decodeDocumentAsObject(docFmt, r.ID, docBytes, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+				if err != nil {
+					return false, err
+				}
+				if needRawDoc {
+					rawObj, err = decodeLookupRawDoc(docFmt, docBytes, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+					if err != nil {
+						return false, err
+					}
+				}
+				rawBSONVal := NullValue()
+				if needRawBSONDoc && docFmt == collections.DocumentFormatBSON && len(docBytes) > 0 {
+					rawBSONVal = BytesValue(bytes.Clone(docBytes))
+				}
+				stats.FullDocsMaterialized++
+				if err := addForeignMatch(fk, obj, rawObj, rawBSONVal); err != nil {
+					return false, err
+				}
+				scratch.RowArena.Reset()
+				return true, nil
+			})
+			stats.IndexCandidates += diag.IndexCandidates
+			if err != nil {
+				if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+					return nil, ErrMemoryLimitExceeded
+				}
+				return nil, err
 			}
-			batchRawBytes = 0
 		}
 
 	default:

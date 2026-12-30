@@ -192,31 +192,37 @@ func (p *cowWaveWorkerPool) recordPanic(r any) {
 
 func (p *cowWaveWorkerPool) runWaveTasks() {
 	normalReturn := false
+	innerFinished := false
+	var panicVal any
 	defer func() {
-		if r := recover(); r != nil {
-			p.recordPanic(r)
-			// Stop unstarted tasks from being claimed while letting siblings
-			// finish their currently executing fn(j) before the barrier opens.
-			p.nextTask.Store(p.numTasks)
-			normalReturn = true
-			return
-		}
-		if !normalReturn {
-			// runtime.Goexit() bypasses recover(); halt unstarted claims and
-			// flag the wave so the leader never returns silently.
+		if !innerFinished {
+			// runtime.Goexit() bypasses recover() and skips code after the inner func().
 			p.recordPanic(errCOWWaveGoexit)
 			p.nextTask.Store(p.numTasks)
 		}
 	}()
-	fn := p.fn
-	n := p.numTasks
-	for {
-		idx := p.nextTask.Add(1) - 1
-		if idx >= n {
-			normalReturn = true
-			return
+	func() {
+		defer func() {
+			if !normalReturn {
+				panicVal = recover()
+			}
+		}()
+		fn := p.fn
+		n := p.numTasks
+		for {
+			idx := p.nextTask.Add(1) - 1
+			if idx >= n {
+				normalReturn = true
+				return
+			}
+			fn(int(idx))
 		}
-		fn(int(idx))
+	}()
+	innerFinished = true
+	if !normalReturn {
+		// Real panic (including panic(nil) under GODEBUG=panicnil=1).
+		p.recordPanic(panicVal)
+		p.nextTask.Store(p.numTasks)
 	}
 }
 

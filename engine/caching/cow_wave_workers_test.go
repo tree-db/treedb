@@ -1,7 +1,10 @@
 package caching
 
 import (
+	"os"
+	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -412,6 +415,51 @@ func TestCOWWaveWorkerPoolGoexitRecovery(t *testing.T) {
 			t.Fatalf("Close after Goexit waves leaked goroutines: got=%d base=%d", got, base)
 		}
 	})
+}
+
+func TestCOWWaveWorkerPoolPanicNilUnderPanicNilDebug(t *testing.T) {
+	if os.Getenv("TREEDB_WAVE_WORKER_PANICNIL_CHILD") == "1" {
+		pool := newCOWWaveWorkerPool(4, 64)
+		defer pool.Close()
+
+		// Warm pool so helpers exist.
+		pool.Run(4, 128, func(int) {})
+
+		var didUnwind atomic.Bool
+		var recovered any = "sentinel-not-overwritten"
+		func() {
+			defer func() {
+				didUnwind.Store(true)
+				recovered = recover()
+			}()
+			pool.Run(4, 128, func(idx int) {
+				if idx == 1 {
+					panic(nil)
+				}
+			})
+		}()
+		if !didUnwind.Load() {
+			t.Fatal("expected panic(nil) wave to unwind leader")
+		}
+		if recovered != nil {
+			t.Fatalf("expected recovered panic value nil under GODEBUG=panicnil=1, got %T (%v)", recovered, recovered)
+		}
+
+		// Pool must stay usable (no worker falsely marked dead or stuck).
+		var sum atomic.Int64
+		pool.Run(8, 128, func(idx int) { sum.Add(int64(idx + 1)) })
+		if sum.Load() != 36 {
+			t.Fatalf("post-panic(nil) sum=%d want 36", sum.Load())
+		}
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCOWWaveWorkerPoolPanicNilUnderPanicNilDebug$")
+	cmd.Env = append(os.Environ(), "TREEDB_WAVE_WORKER_PANICNIL_CHILD=1", "GODEBUG=panicnil=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("panicnil subprocess failed: %v\noutput:\n%s", err, strings.TrimSpace(string(out)))
+	}
 }
 
 func BenchmarkCOWWaveWorkerPool(b *testing.B) {

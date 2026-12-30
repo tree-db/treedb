@@ -304,6 +304,26 @@ type NativePrimaryBatchCombinable interface {
 	PrepareCombinedNativePrimaryBatch(latest NativeSemanticState, exact *Snapshot, plans []NativePrimaryBatchCombinable) (NativeFinalizedPublication, error)
 }
 
+// NativePrimaryBatchParallelCombinable is an optional extension of
+// NativePrimaryBatchCombinable that lets callers (such as caching's
+// cowFlatCombiner) pass a persistent worker-pool runner without creating an
+// import cycle. Implementations that only satisfy NativePrimaryBatchCombinable
+// continue to work via sequential fallback.
+type NativePrimaryBatchParallelCombinable interface {
+	NativePrimaryBatchCombinable
+	// PrepareCombinedNativePrimaryBatchParallel merges plans[0..m-1] (including
+	// receiver as plans[0]) against latest/exact using runParallel to fan out
+	// independent per-collection sort and root preparation work. Callers must
+	// wait for all dispatched tasks to complete before returning or unwinding
+	// partial COWBudget allocations.
+	PrepareCombinedNativePrimaryBatchParallel(
+		latest NativeSemanticState,
+		exact *Snapshot,
+		plans []NativePrimaryBatchCombinable,
+		runParallel func(tasks, work int, fn func(int)),
+	) (NativeFinalizedPublication, error)
+}
+
 // NativeConditionalTxn borrows the opening cut of the existing P1 transaction.
 // CommitNative and Close end that original transaction and its opening lifetime.
 type NativeConditionalTxn interface {

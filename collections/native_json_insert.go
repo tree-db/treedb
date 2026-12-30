@@ -335,6 +335,10 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 }
 
 func prepareNativeSinglePrimaryUpdateWithDelta(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, genDelta uint64) (*nativeEngineVersion, *nativeCollectionState, error) {
+	return prepareNativeSinglePrimaryUpdateWithDeltaParallel(base, c, entries, primaryPolicy, verifiedInBase, reportProjection, knownBrandNewKeys, prebuiltBulk, genDelta, nil)
+}
+
+func prepareNativeSinglePrimaryUpdateWithDeltaParallel(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, genDelta uint64, runParallel func(tasks, work int, fn func(int))) (*nativeEngineVersion, *nativeCollectionState, error) {
 	if base == nil || base.inventory != nil {
 		return nil, nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -394,7 +398,7 @@ func prepareNativeSinglePrimaryUpdateWithDelta(base *nativeEngineVersion, c *nat
 		policy = old.storagePolicy
 		interpretation = old.interpretation
 	}
-	domain, stagedWarm, err := stageNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk)
+	domain, stagedWarm, err := stageNativeDomainUpdateObservedWithAdmitParallel(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk, runParallel)
 	if domain != nil {
 		p.ownedDomains = append(p.ownedDomains, domain)
 	}
@@ -1027,7 +1031,20 @@ func unwindNativeMultiPrimaryStaging(
 // the stack, and guarantees exact refcount and COWExternalLease cleanup on
 // every failure path.
 func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, reportProjection bool) (*nativeEngineVersion, error) {
+	return prepareNativeMultiPrimaryUpdatesParallel(base, changes, reportProjection, false, nil)
+}
+
+func prepareNativeMultiPrimaryUpdatesParallel(
+	base *nativeEngineVersion,
+	changes []nativeJSONPrimaryChange,
+	reportProjection bool,
+	sortAndCheck bool,
+	runParallel func(tasks, work int, fn func(int)),
+) (*nativeEngineVersion, error) {
 	count := len(changes)
+	if count == 0 || count > nativeMultiPrimaryFastMax {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
 	allocator := base.allocator
 	if allocator == nil {
 		return nil, backenddb.ErrNativeSemanticUnsupported
@@ -1106,7 +1123,14 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	// Count warm roots up front so the temporary staging buffer is admitted
 	// before allocation and skipped entirely when warmCount == 0.
 	warmCount := 0
+	totalEntries := 0
+	maxEntries := 0
 	for i := 0; i < count; i++ {
+		n := len(changes[i].entries)
+		totalEntries += n
+		if n > maxEntries {
+			maxEntries = n
+		}
 		if oldDomains[i] != nil && oldDomains[i].pending != nil {
 			warmCount++
 		}
@@ -1124,6 +1148,28 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	)
 	for i := 0; i < count; i++ {
 		warmSlotIdx[i] = -1
+		old := oldDomains[i]
+		rootID := uint64(0)
+		policy := changes[i].primaryPolicy
+		interpretation := uint64(1)
+		if old != nil {
+			rootID = old.baseRoot
+			policy = old.storagePolicy
+			interpretation = old.interpretation
+		}
+		if err := validateNativeDomainPrepareArgs(old, "primary", rootID, interpretation, policy, allocator); err != nil {
+			return nil, err
+		}
+		rootIDs[i] = rootID
+		policies[i] = policy
+		interpretations[i] = interpretation
+	}
+	nextWarmSlot := 0
+	for i := 0; i < count; i++ {
+		if oldDomains[i] != nil && oldDomains[i].pending != nil {
+			warmSlotIdx[i] = nextWarmSlot
+			nextWarmSlot++
+		}
 	}
 	if warmCount > 0 {
 		stagingCharge := memtable.COWAllocationCharge(uint64(warmCount) * uint64(unsafe.Sizeof(memtable.COWRootPrepared{})))
@@ -1143,48 +1189,156 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		}
 		warmStagingBuf = acquireNativeMultiPrimaryWarmStaging()
 	}
-	nextWarmSlot := 0
-	for i := 0; i < count; i++ {
-		change := &changes[i]
-		c := change.collection
-		old := oldDomains[i]
-		rootID := uint64(0)
-		policy := change.primaryPolicy
-		interpretation := uint64(1)
-		if old != nil {
-			rootID = old.baseRoot
-			policy = old.storagePolicy
-			interpretation = old.interpretation
-		}
-		if err := validateNativeDomainPrepareArgs(old, "primary", rootID, interpretation, policy, allocator); err != nil {
-			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
-			return nil, err
-		}
-		rootIDs[i] = rootID
-		policies[i] = policy
-		interpretations[i] = interpretation
-		var rerr error
-		if old != nil && old.pending != nil {
-			slot := nextWarmSlot
-			nextWarmSlot++
-			warmSlotIdx[i] = slot
-			prepareOpts := memtable.COWPrepareOptions{
-				KnownBrandNewKeys: change.knownBrandNewKeys,
-				PrebuiltBulk:      change.prebuiltPrimary,
+	if runParallel != nil && count == 2 && maxEntries >= 512 {
+		// Two-phase fan-out for large 2-collection waves (e.g. accounts + transfers):
+		// Phase 1 overlaps both collection sorts/dup-checks with sibling journal prep
+		// and joins, leaving s.stepBInOuter == false.
+		if sortAndCheck {
+			var sortErrs [nativeMultiPrimaryFastMax]error
+			runParallel(count, totalEntries, func(i int) {
+				entries := changes[i].entries
+				slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+					return bytes.Compare(a.Key, b.Key)
+				})
+				for j := 1; j < len(entries); j++ {
+					if bytes.Equal(entries[j-1].Key, entries[j].Key) {
+						sortErrs[i] = backenddb.ErrConcurrentModification
+						return
+					}
+				}
+			})
+			for i := 0; i < count; i++ {
+				if sortErrs[i] != nil {
+					unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
+					return nil, sortErrs[i]
+				}
 			}
-			rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
-		} else {
-			coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootID, interpretation, policy, change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
 		}
-		if rerr != nil {
+		// Phase 2 runs each collection at top level so buildCOWPrebuiltBulkForPrepare
+		// fans out across the full worker pool instead of capping at 2 serial tasks.
+		for i := 0; i < count; i++ {
+			change := &changes[i]
+			c := change.collection
+			old := oldDomains[i]
+			var rerr error
+			if old != nil && old.pending != nil {
+				slot := warmSlotIdx[i]
+				prepareOpts := memtable.COWPrepareOptions{
+					KnownBrandNewKeys: change.knownBrandNewKeys,
+					PrebuiltBulk:      change.prebuiltPrimary,
+					RunParallel:       runParallel,
+				}
+				rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
+			} else {
+				coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootIDs[i], interpretations[i], policies[i], change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
+			}
+			if rerr != nil {
+				if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
+					rerr = &nativeInsertProjectedRefusal{
+						pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
+						schema:   weak.Make(c.schema),
+					}
+				}
+				unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
+				return nil, rerr
+			}
+		}
+	} else if runParallel != nil && (count > 1 || sortAndCheck) {
+		var taskErrs [nativeMultiPrimaryFastMax]error
+		parallelDone := false
+		defer func() {
+			if !parallelDone {
+				unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
+			}
+		}()
+		runParallel(count, totalEntries, func(i int) {
+			change := &changes[i]
+			if sortAndCheck {
+				entries := change.entries
+				slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+					return bytes.Compare(a.Key, b.Key)
+				})
+				for j := 1; j < len(entries); j++ {
+					if bytes.Equal(entries[j-1].Key, entries[j].Key) {
+						taskErrs[i] = backenddb.ErrConcurrentModification
+						return
+					}
+				}
+			}
+			old := oldDomains[i]
+			var rerr error
+			if old != nil && old.pending != nil {
+				slot := warmSlotIdx[i]
+				// Outer pool barrier owns all workers; leave RunParallel nil so
+				// smaller/3..4-collection waves skip buildCOWPrebuiltBulkForPrepare
+				// pre-scan overhead.
+				prepareOpts := memtable.COWPrepareOptions{
+					KnownBrandNewKeys: change.knownBrandNewKeys,
+					PrebuiltBulk:      change.prebuiltPrimary,
+				}
+				rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
+			} else {
+				coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootIDs[i], interpretations[i], policies[i], change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
+			}
+			taskErrs[i] = rerr
+		})
+		// Wait for all dispatched tasks above before inspecting any error;
+		// lowest collection index wins deterministically on multi-error.
+		for i := 0; i < count; i++ {
+			rerr := taskErrs[i]
+			if rerr == nil {
+				continue
+			}
 			if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
+				c := changes[i].collection
 				rerr = &nativeInsertProjectedRefusal{
 					pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
 					schema:   weak.Make(c.schema),
 				}
 			}
-			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
+			parallelDone = true
 			return nil, rerr
+		}
+		parallelDone = true
+	} else {
+		for i := 0; i < count; i++ {
+			change := &changes[i]
+			c := change.collection
+			if sortAndCheck {
+				entries := change.entries
+				slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+					return bytes.Compare(a.Key, b.Key)
+				})
+				for j := 1; j < len(entries); j++ {
+					if bytes.Equal(entries[j-1].Key, entries[j].Key) {
+						unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
+						return nil, backenddb.ErrConcurrentModification
+					}
+				}
+			}
+			old := oldDomains[i]
+			var rerr error
+			if old != nil && old.pending != nil {
+				slot := warmSlotIdx[i]
+				prepareOpts := memtable.COWPrepareOptions{
+					KnownBrandNewKeys: change.knownBrandNewKeys,
+					PrebuiltBulk:      change.prebuiltPrimary,
+				}
+				rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
+			} else {
+				coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootIDs[i], interpretations[i], policies[i], change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
+			}
+			if rerr != nil {
+				if refusal, ok := rerr.(*memtable.COWProjectedGenerationRefusal); ok {
+					rerr = &nativeInsertProjectedRefusal{
+						pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
+						schema:   weak.Make(c.schema),
+					}
+				}
+				unwindNativeMultiPrimaryStaging(warmStagingBuf, warmCount, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
+				return nil, rerr
+			}
 		}
 	}
 
@@ -1579,6 +1733,15 @@ func prepareCombinedNativePrimaryUpdates(
 	exact *backenddb.Snapshot,
 	plans []backenddb.NativePrimaryBatchCombinable,
 ) (backenddb.NativeFinalizedPublication, error) {
+	return prepareCombinedNativePrimaryUpdatesParallel(latest, exact, plans, nil)
+}
+
+func prepareCombinedNativePrimaryUpdatesParallel(
+	latest backenddb.NativeSemanticState,
+	exact *backenddb.Snapshot,
+	plans []backenddb.NativePrimaryBatchCombinable,
+	runParallel func(tasks, work int, fn func(int)),
+) (backenddb.NativeFinalizedPublication, error) {
 	if exact == nil || len(plans) < 2 {
 		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -1676,36 +1839,62 @@ func prepareCombinedNativePrimaryUpdates(
 			}
 		}
 	}
-	for k := 0; k < numCols; k++ {
-		entries := changes[k].entries
-		slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
-			return bytes.Compare(a.Key, b.Key)
-		})
-		for j := 1; j < len(entries); j++ {
-			if bytes.Equal(entries[j-1].Key, entries[j].Key) {
-				return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
-			}
-		}
-	}
-
 	var (
 		next *nativeEngineVersion
 		err  error
 	)
 	if numCols == 1 {
-		next, _, err = prepareNativeSinglePrimaryUpdateWithDelta(
-			base,
-			changes[0].collection,
-			changes[0].entries,
-			changes[0].primaryPolicy,
-			true,
-			reportProjection,
-			changes[0].knownBrandNewKeys,
-			nil,
-			changes[0].generationDelta,
-		)
+		sortSingle := func() {
+			entries := changes[0].entries
+			slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+				return bytes.Compare(a.Key, b.Key)
+			})
+			for j := 1; j < len(entries); j++ {
+				if bytes.Equal(entries[j-1].Key, entries[j].Key) {
+					err = backenddb.ErrConcurrentModification
+					return
+				}
+			}
+		}
+		if runParallel != nil && totalMuts >= 64 {
+			// Phase 1 overlaps sort/dup-check with sibling journal prep and joins,
+			// releasing s.stepBInOuter so Phase 2 bulk encoding fans out across all workers.
+			runParallel(1, totalMuts, func(int) { sortSingle() })
+		} else {
+			sortSingle()
+		}
+		if err == nil {
+			next, _, err = prepareNativeSinglePrimaryUpdateWithDeltaParallel(
+				base,
+				changes[0].collection,
+				changes[0].entries,
+				changes[0].primaryPolicy,
+				true,
+				reportProjection,
+				changes[0].knownBrandNewKeys,
+				nil,
+				changes[0].generationDelta,
+				runParallel,
+			)
+		}
+	} else if runParallel != nil {
+		// Defer per-collection sort + dup-key check into the parallel barrier
+		// so sorting, root preparation, and caller-supplied sibling work
+		// (e.g. txnhistory.PrepareEffects) overlap across cores.
+		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, true, runParallel)
 	} else {
-		next, err = prepareNativeMultiPrimaryUpdates(base, changes[:numCols], reportProjection)
+		for k := 0; k < numCols; k++ {
+			entries := changes[k].entries
+			slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+				return bytes.Compare(a.Key, b.Key)
+			})
+			for j := 1; j < len(entries); j++ {
+				if bytes.Equal(entries[j-1].Key, entries[j].Key) {
+					return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
+				}
+			}
+		}
+		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil)
 	}
 	if err != nil {
 		return backenddb.NativeFinalizedPublication{State: next}, err

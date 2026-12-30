@@ -892,8 +892,8 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		if r.completion != nil {
 			r.completion.ReleaseNativeCommandWAL()
 		}
-		regFn, appFn, waveAppFn := r.registerFn, r.appendFn, r.waveAppendFn
-		*r = cowNativeCommandWALRequest{registerFn: regFn, appendFn: appFn, waveAppendFn: waveAppFn}
+		regFn, appFn, waveAppFn, waveRecFn := r.registerFn, r.appendFn, r.waveAppendFn, r.waveRecordAssignedFn
+		*r = cowNativeCommandWALRequest{registerFn: regFn, appendFn: appFn, waveAppendFn: waveAppFn, waveRecordAssignedFn: waveRecFn}
 		cowNativeCommandWALRequestPool.Put(r)
 		r = nil
 		completionLease.Close()
@@ -963,19 +963,20 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 // All escaping callback carriers and the public registration are admitted from
 // the original native budget before assignment, and scrubbed only after ACK.
 type cowNativeCommandWALRequest struct {
-	batch        *Batch
-	backend      *backenddb.DB
-	native       *backenddb.NativePreparedPublication
-	intent       *backenddb.CommandWALIntent
-	owner        *transactionowner.Owner
-	bridge       backenddb.NativeCommandWALCompletionBridge
-	completion   backenddb.NativeCommandWALCompletion
-	result       backenddb.NativeCommandWALCompletionResult
-	barrierSpare rootpublication.AcceptedTicket
-	durable      bool
-	registerFn   func() error
-	appendFn     func(bool) (uint64, error)
-	waveAppendFn func(bool) (uint64, error)
+	batch                *Batch
+	backend              *backenddb.DB
+	native               *backenddb.NativePreparedPublication
+	intent               *backenddb.CommandWALIntent
+	owner                *transactionowner.Owner
+	bridge               backenddb.NativeCommandWALCompletionBridge
+	completion           backenddb.NativeCommandWALCompletion
+	result               backenddb.NativeCommandWALCompletionResult
+	barrierSpare         rootpublication.AcceptedTicket
+	durable              bool
+	registerFn           func() error
+	appendFn             func(bool) (uint64, error)
+	waveAppendFn         func(bool) (uint64, error)
+	waveRecordAssignedFn func(backenddb.CommandWALLSNRange, error) error
 }
 
 var cowNativeCommandWALRequestPool = sync.Pool{
@@ -984,6 +985,7 @@ var cowNativeCommandWALRequestPool = sync.Pool{
 		r.registerFn = r.register
 		r.appendFn = r.append
 		r.waveAppendFn = r.appendWave
+		r.waveRecordAssignedFn = r.recordWaveAssigned
 		return r
 	},
 }
@@ -1145,4 +1147,8 @@ func (r *cowNativeCommandWALRequest) appendWave(capturedDurable bool) (uint64, e
 		return 0, backenddb.ErrCommandWALRejected
 	}
 	return lsn, nil
+}
+
+func (r *cowNativeCommandWALRequest) recordWaveAssigned(assigned backenddb.CommandWALLSNRange, appendErr error) error {
+	return r.batch.recordCOWAppendRange(r.owner, assigned, appendErr, false)
 }

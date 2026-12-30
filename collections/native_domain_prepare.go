@@ -208,6 +208,10 @@ func publishStagedNativeWarmRoots(head *stagedNativeWarmRoot) {
 //     draining the private generation on metadata refusal). Returns
 //     (domain_with_live_pending, nil, nil).
 func stageNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeDomainState, *stagedNativeWarmRoot, error) {
+	return stageNativeDomainUpdateObservedWithAdmitParallel(base, name, baseRoot, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk, nil)
+}
+
+func stageNativeDomainUpdateObservedWithAdmitParallel(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, runParallel func(tasks, work int, fn func(int))) (*nativeDomainState, *stagedNativeWarmRoot, error) {
 	if err := validateNativeDomainPrepareArgs(base, name, baseRoot, interpretation, policy, allocator); err != nil {
 		return nil, nil, err
 	}
@@ -239,6 +243,7 @@ func stageNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name stri
 		prepareOpts := memtable.COWPrepareOptions{
 			KnownBrandNewKeys: knownBrandNewKeys,
 			PrebuiltBulk:      prebuiltBulk,
+			RunParallel:       runParallel,
 		}
 		if err := base.pending.PrepareInto(&staged.prepared, entries, prepareOpts, reportProjection); err != nil {
 			staged.closeLease()

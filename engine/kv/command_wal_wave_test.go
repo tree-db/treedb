@@ -643,6 +643,7 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			}
 		}
 
+		liveBefore := database.commandWALLiveFrames.Load()
 		var recovered any
 		func() {
 			defer func() { recovered = recover() }()
@@ -653,6 +654,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		}
 		if recCalls != 2 {
 			t.Fatalf("RecordAssigned calls = %d, want 2 (must not re-enter after panic)", recCalls)
+		}
+		if gotDelta := database.commandWALLiveFrames.Load() - liveBefore; gotDelta != m {
+			t.Fatalf("commandWALLiveFrames delta = %d, want %d (must not double-count on panic unwind)", gotDelta, m)
 		}
 		// Verify public gates were released cleanly on unwind.
 		database.commandWALPublicOperationGate.Lock()

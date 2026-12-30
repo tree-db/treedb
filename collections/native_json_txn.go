@@ -2270,8 +2270,19 @@ func (p *nativeJSONLogicalGroup) InspectNativePrimaryBatch(latest backenddb.Nati
 	return true
 }
 
+var _ backenddb.NativePrimaryBatchParallelCombinable = (*nativeJSONLogicalGroup)(nil)
+
 func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatch(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot, plans []backenddb.NativePrimaryBatchCombinable) (backenddb.NativeFinalizedPublication, error) {
 	return prepareCombinedNativePrimaryUpdates(latest, exact, plans)
+}
+
+func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatchParallel(
+	latest backenddb.NativeSemanticState,
+	exact *backenddb.Snapshot,
+	plans []backenddb.NativePrimaryBatchCombinable,
+	runParallel func(tasks, work int, fn func(int)),
+) (backenddb.NativeFinalizedPublication, error) {
+	return prepareCombinedNativePrimaryUpdatesParallel(latest, exact, plans, runParallel)
 }
 
 func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {

@@ -557,6 +557,10 @@ type COWPrepareOptions struct {
 	// PrebuiltBulk is an optional off-gate pre-encoded sorted non-delete run
 	// for entries, built via BuildCOWPrebuiltBulk.
 	PrebuiltBulk *COWPrebuiltBulk
+	// RunParallel optionally fans out intra-collection bulk-run encoding and
+	// Bloom construction when len(entries) >= cowBulkParallelMinEntries.
+	// Callers must guarantee all dispatched tasks complete before return.
+	RunParallel func(tasks, work int, fn func(int))
 }
 
 type COWCharge struct {
@@ -1915,7 +1919,11 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		}
 		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
 	} else if useBulk {
-		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones, opts.PrebuiltBulk)
+		pb := opts.PrebuiltBulk
+		if pb == nil && opts.RunParallel != nil && !bulkPlan.compact && len(entries) >= cowBulkParallelMinEntries && cowEntriesStrictlySortedNonDelete(entries) {
+			pb = buildCOWPrebuiltBulkForPrepare(entries, c.Payload, bulkPlan.bloomCharge > 0, opts.RunParallel)
+		}
+		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones, pb)
 		nextDeltaAdded := w.deltaAdded + bulkAdded
 		if dst != nil {
 			*dst = COWPrepared{

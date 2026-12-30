@@ -1,0 +1,450 @@
+package caching
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/txnhistory"
+)
+
+type w28ParallelCombinablePlan struct {
+	cache          *cowCache
+	incarnations   []uint64
+	keys           [][]byte
+	parallelCalls  *atomic.Int64
+	seqCalls       *atomic.Int64
+	standaloneCall *atomic.Int64
+	tasksSeen      *atomic.Int64
+	maxConcurrent  *atomic.Int64
+	onParallel     func(runParallel func(tasks, work int, fn func(int))) (backenddb.NativeFinalizedPublication, error)
+}
+
+var _ backenddb.NativePrimaryBatchParallelCombinable = (*w28ParallelCombinablePlan)(nil)
+
+func (p *w28ParallelCombinablePlan) CanCombineNativePrimaryBatch() bool { return true }
+
+func (p *w28ParallelCombinablePlan) InspectNativePrimaryBatch(latest backenddb.NativeSemanticState, visit func(incarnation uint64, key []byte) bool) bool {
+	if latest == nil {
+		return false
+	}
+	for i := range p.keys {
+		if !visit(p.incarnations[i], p.keys[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *w28ParallelCombinablePlan) PrepareNativePublication(_ backenddb.NativeSemanticState, _ *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
+	if p.standaloneCall != nil {
+		p.standaloneCall.Add(1)
+	}
+	lease, err := p.cache.budget.AdmitNativeBytes(uint64(unsafe.Sizeof(testSemanticState{})))
+	if err != nil {
+		return backenddb.NativeFinalizedPublication{}, err
+	}
+	st := newTestSemanticState(nil)
+	st.refund = lease
+	return backenddb.NativeFinalizedPublication{State: st}, nil
+}
+
+func (p *w28ParallelCombinablePlan) PrepareCombinedNativePrimaryBatch(_ backenddb.NativeSemanticState, _ *backenddb.Snapshot, _ []backenddb.NativePrimaryBatchCombinable) (backenddb.NativeFinalizedPublication, error) {
+	if p.seqCalls != nil {
+		p.seqCalls.Add(1)
+	}
+	lease, err := p.cache.budget.AdmitNativeBytes(uint64(unsafe.Sizeof(testSemanticState{})))
+	if err != nil {
+		return backenddb.NativeFinalizedPublication{}, err
+	}
+	st := newTestSemanticState(nil)
+	st.refund = lease
+	return backenddb.NativeFinalizedPublication{State: st}, nil
+}
+
+func (p *w28ParallelCombinablePlan) PrepareCombinedNativePrimaryBatchParallel(
+	_ backenddb.NativeSemanticState,
+	_ *backenddb.Snapshot,
+	_ []backenddb.NativePrimaryBatchCombinable,
+	runParallel func(tasks, work int, fn func(int)),
+) (backenddb.NativeFinalizedPublication, error) {
+	if p.parallelCalls != nil {
+		p.parallelCalls.Add(1)
+	}
+	if p.onParallel != nil {
+		return p.onParallel(runParallel)
+	}
+	const numColTasks = 2
+	var active atomic.Int64
+	runParallel(numColTasks, 64, func(idx int) {
+		if p.tasksSeen != nil {
+			p.tasksSeen.Add(1)
+		}
+		cur := active.Add(1)
+		if p.maxConcurrent != nil {
+			for {
+				prev := p.maxConcurrent.Load()
+				if cur <= prev || p.maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+		}
+		time.Sleep(time.Millisecond)
+		active.Add(-1)
+	})
+	lease, err := p.cache.budget.AdmitNativeBytes(uint64(unsafe.Sizeof(testSemanticState{})))
+	if err != nil {
+		return backenddb.NativeFinalizedPublication{}, err
+	}
+	st := newTestSemanticState(nil)
+	st.refund = lease
+	return backenddb.NativeFinalizedPublication{State: st}, nil
+}
+
+func w28NewParallelPub(
+	t *testing.T,
+	cache *DB,
+	tx backenddb.NativeConditionalTxn,
+	member int,
+	nKeys int,
+	parallelCalls, seqCalls, standaloneCalls, tasksSeen, maxConcurrent *atomic.Int64,
+	onParallel func(runParallel func(tasks, work int, fn func(int))) (backenddb.NativeFinalizedPublication, error),
+) (*backenddb.NativePreparedPublication, *w10_5_TestCustody) {
+	t.Helper()
+	lease, err := cache.cow.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(w10_5_TestCustody{}))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	custody := &w10_5_TestCustody{lease: lease}
+	incs := make([]uint64, nKeys)
+	keys := make([][]byte, nKeys)
+	effs := make([]txnhistory.Effect, nKeys)
+	for k := 0; k < nKeys; k++ {
+		inc := uint64(1 + (k % 2))
+		key := []byte(fmt.Sprintf("w28-m%02d-k%02d", member, k))
+		incs[k] = inc
+		keys[k] = key
+		effs[k] = txnhistory.Effect{
+			Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: inc, Domain: 1, Interpretation: 1},
+			Kind:      txnhistory.PointEffect,
+			Key:       key,
+		}
+	}
+	plan := &w28ParallelCombinablePlan{
+		cache:          cache.cow,
+		incarnations:   incs,
+		keys:           keys,
+		parallelCalls:  parallelCalls,
+		seqCalls:       seqCalls,
+		standaloneCall: standaloneCalls,
+		tasksSeen:      tasksSeen,
+		maxConcurrent:  maxConcurrent,
+		onParallel:     onParallel,
+	}
+	pub := &backenddb.NativePreparedPublication{
+		Basis:         tx.State(),
+		StartSequence: tx.LogicalSequence(),
+		Reprepare:     plan,
+		Custody:       custody,
+		Effects:       effs,
+	}
+	return pub, custody
+}
+
+func TestNativeCOWFlatCombiner_ParallelWaveStepBAndBelowThreshold(t *testing.T) {
+	t.Run("above_threshold_dispatches_parallel_step_b", func(t *testing.T) {
+		baseGoroutines := runtime.NumGoroutine()
+		cache, backend := nativeBridgeFixture(t, true)
+		w10_5_SeedSemanticRoot(t, cache, backend)
+
+		var parallelCalls, seqCalls, standaloneCalls, tasksSeen, maxConcurrent atomic.Int64
+		const m = 16
+		const keysPerTxn = 4 // 16 * 4 = 64 >= cowNativeWaveParallelMinMutations
+
+		txs := make([]backenddb.NativeConditionalTxn, m)
+		pubs := make([]*backenddb.NativePreparedPublication, m)
+		intents := make([]*backenddb.CommandWALIntent, m)
+		for i := 0; i < m; i++ {
+			tx, err := backend.BeginNativeConditionalTxn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			txs[i] = tx
+			pubs[i], _ = w28NewParallelPub(t, cache, tx, i, keysPerTxn, &parallelCalls, &seqCalls, &standaloneCalls, &tasksSeen, &maxConcurrent, nil)
+			intents[i] = w10_5_NativeIntent(t, backend, fmt.Sprintf("w28-p-%02d", i))
+		}
+
+		// Hold writerMu briefly so all 16 commits queue into one wave.
+		cache.cow.writerMu.Lock()
+		var wg sync.WaitGroup
+		errs := make([]error, m)
+		start := make(chan struct{})
+		for i := 0; i < m; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				defer txs[idx].Close()
+				res, err := txs[idx].CommitNative(pubs[idx], intents[idx], false)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
+				if !res.LogicalInstalled {
+					errs[idx] = fmt.Errorf("commit %d not logically installed", idx)
+				}
+			}(i)
+		}
+		close(start)
+		deadline := time.Now().Add(2 * time.Second)
+		for cache.cowCombiner.queued.Load() < m-1 && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		cache.cow.writerMu.Unlock()
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("member %d commit failed: %v", i, err)
+			}
+		}
+		if parallelCalls.Load() == 0 {
+			t.Fatalf("expected PrepareCombinedNativePrimaryBatchParallel to run, got parallel=%d seq=%d standalone=%d",
+				parallelCalls.Load(), seqCalls.Load(), standaloneCalls.Load())
+		}
+		if tasksSeen.Load() < 2 {
+			t.Fatalf("expected >=2 parallel collection tasks executed, got %d", tasksSeen.Load())
+		}
+		if cache.cow.waveWorkers.spawnedCount() == 0 && runtime.GOMAXPROCS(0) >= 2 {
+			t.Fatalf("expected cowWaveWorkerPool workers to spawn for >=64-mutation wave")
+		}
+		if runtime.GOMAXPROCS(0) >= 2 && maxConcurrent.Load() < 2 {
+			t.Fatalf("expected >=2 concurrent Step B tasks when GOMAXPROCS=%d, got maxConcurrent=%d", runtime.GOMAXPROCS(0), maxConcurrent.Load())
+		}
+
+		// Close DB and confirm zero leaked waveWorkers goroutines.
+		if err := cache.Close(); err != nil {
+			t.Fatalf("cache.Close: %v", err)
+		}
+		if got := waitForGoroutinesAtMost(t, baseGoroutines+4, 1*time.Second); got > baseGoroutines+4 {
+			t.Fatalf("possible goroutine leak after Close: got=%d base=%d", got, baseGoroutines)
+		}
+	})
+
+	t.Run("below_threshold_stays_inline_zero_workers", func(t *testing.T) {
+		cache, backend := nativeBridgeFixture(t, true)
+		w10_5_SeedSemanticRoot(t, cache, backend)
+
+		var parallelCalls, seqCalls, standaloneCalls atomic.Int64
+		const m = 4
+		const keysPerTxn = 2 // 4 * 2 = 8 < 64
+
+		txs := make([]backenddb.NativeConditionalTxn, m)
+		pubs := make([]*backenddb.NativePreparedPublication, m)
+		intents := make([]*backenddb.CommandWALIntent, m)
+		for i := 0; i < m; i++ {
+			tx, err := backend.BeginNativeConditionalTxn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			txs[i] = tx
+			pubs[i], _ = w28NewParallelPub(t, cache, tx, i, keysPerTxn, &parallelCalls, &seqCalls, &standaloneCalls, nil, nil, nil)
+			intents[i] = w10_5_NativeIntent(t, backend, fmt.Sprintf("w28-s-%02d", i))
+		}
+
+		cache.cow.writerMu.Lock()
+		var wg sync.WaitGroup
+		errs := make([]error, m)
+		for i := 0; i < m; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				defer txs[idx].Close()
+				_, errs[idx] = txs[idx].CommitNative(pubs[idx], intents[idx], false)
+			}(i)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for cache.cowCombiner.queued.Load() < m-1 && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		cache.cow.writerMu.Unlock()
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("small wave member %d failed: %v", i, err)
+			}
+		}
+		if seqCalls.Load() == 0 || parallelCalls.Load() != 0 {
+			t.Fatalf("below-threshold wave expected inline seq path: seq=%d parallel=%d standalone=%d",
+				seqCalls.Load(), parallelCalls.Load(), standaloneCalls.Load())
+		}
+		if got := cache.cow.waveWorkers.spawnedCount(); got != 0 {
+			t.Fatalf("below-threshold wave spawned %d workers, want 0", got)
+		}
+	})
+}
+
+func TestNativeCOWFlatCombiner_ParallelWavePartialFailureZeroBudgetLeak(t *testing.T) {
+	cache, backend := nativeBridgeFixture(t, true)
+	w10_5_SeedSemanticRoot(t, cache, backend)
+	if err := cache.joinSemanticCleanupFrontier(); err != nil {
+		t.Fatal(err)
+	}
+	baseStats := cache.cow.budget.Stats()
+
+	var parallelCalls, seqCalls, standaloneCalls atomic.Int64
+	var stateReleased atomic.Bool
+	const m = 8
+	const keysPerTxn = 8 // 8 * 8 = 64 >= threshold
+
+	onParallelFail := func(runParallel func(tasks, work int, fn func(int))) (backenddb.NativeFinalizedPublication, error) {
+		var ran atomic.Int64
+		runParallel(2, 64, func(int) {
+			ran.Add(1)
+		})
+		if ran.Load() != 2 {
+			return backenddb.NativeFinalizedPublication{}, fmt.Errorf("expected 2 parallel tasks joined, got %d", ran.Load())
+		}
+		// Allocate a real COWBudget-charged state and return it ALONGSIDE ErrCOWCapacity
+		// while task 0 (c.journal.PrepareEffects) succeeded in the same barrier.
+		lease, err := cache.cow.budget.AdmitNativeBytes(uint64(unsafe.Sizeof(testSemanticState{})))
+		if err != nil {
+			return backenddb.NativeFinalizedPublication{}, err
+		}
+		st := newTestSemanticState(func() error { stateReleased.Store(true); return nil })
+		st.refund = lease
+		return backenddb.NativeFinalizedPublication{State: st}, memtable.ErrCOWCapacity
+	}
+
+	txs := make([]backenddb.NativeConditionalTxn, m)
+	pubs := make([]*backenddb.NativePreparedPublication, m)
+	intents := make([]*backenddb.CommandWALIntent, m)
+	for i := 0; i < m; i++ {
+		tx, err := backend.BeginNativeConditionalTxn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		txs[i] = tx
+		pubs[i], _ = w28NewParallelPub(t, cache, tx, i, keysPerTxn, &parallelCalls, &seqCalls, &standaloneCalls, nil, nil, onParallelFail)
+		intents[i] = w10_5_NativeIntent(t, backend, fmt.Sprintf("w28-fail-%02d", i))
+	}
+
+	cache.cow.writerMu.Lock()
+	var wg sync.WaitGroup
+	errs := make([]error, m)
+	for i := 0; i < m; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer txs[idx].Close()
+			res, err := txs[idx].CommitNative(pubs[idx], intents[idx], false)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			if !res.LogicalInstalled {
+				errs[idx] = fmt.Errorf("fallback commit %d not installed", idx)
+			}
+		}(i)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for cache.cowCombiner.queued.Load() < m-1 && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	cache.cow.writerMu.Unlock()
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("fallback member %d failed: %v", i, err)
+		}
+	}
+	if parallelCalls.Load() == 0 {
+		t.Fatal("expected parallel Step B to run before failing back standalone")
+	}
+	if standaloneCalls.Load() != m {
+		t.Fatalf("expected all %d members to fall back standalone pre-LSN, got %d", m, standaloneCalls.Load())
+	}
+	if err := cache.joinSemanticCleanupFrontier(); err != nil {
+		t.Fatal(err)
+	}
+	if !stateReleased.Load() {
+		t.Fatal("expected partial parallel pendingState to be released via semantic cleanup")
+	}
+	if gotEffects, _, _ := cache.cow.journal.State(); gotEffects != 1+m*keysPerTxn {
+		t.Fatalf("journal effects = %d, want %d (seed + %d standalone fallbacks * %d effects, zero leaked prepared mutation)", gotEffects, 1+m*keysPerTxn, m, keysPerTxn)
+	}
+	budget := cache.cow.budget
+	if err := cache.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint after fallback: %v", err)
+	}
+	if err := cache.joinSemanticCleanupFrontier(); err != nil {
+		t.Fatalf("join cleanup after checkpoint: %v", err)
+	}
+	if err := cache.Close(); err != nil {
+		t.Fatalf("close after parallel fallback: %v", err)
+	}
+	finalStats := budget.Stats()
+	if finalStats.ReservedBytes != 0 || finalStats.DeferredBytes != 0 || finalStats.Sources != 0 || finalStats.Generations != 0 || finalStats.ExternalLeases != 0 {
+		t.Fatalf("COWBudget leaked after parallel partial failure + Close: %+v (base=%+v)", finalStats, baseStats)
+	}
+}
+
+func TestNativeCOWFlatCombiner_ValidateDependenciesParallelThreshold(t *testing.T) {
+	pool := newCOWWaveWorkerPool(4, defaultCOWWaveWorkerThreshold)
+	defer pool.Close()
+
+	s := acquireNativeWaveScratch()
+	defer releaseNativeWaveScratch(s)
+	s.stepBCache = &cowCache{waveWorkers: pool}
+
+	// Below 512 deps: work/8 < 64 -> must remain inline with 0 spawned workers.
+	var count atomic.Int64
+	s.depRunFn(4, 500, func(int) { count.Add(1) })
+	if count.Load() != 4 || pool.spawnedCount() != 0 {
+		t.Fatalf("work=500 expected inline 4/0, got %d/%d", count.Load(), pool.spawnedCount())
+	}
+
+	// At 512 deps: work/8 == 64 -> spawns workers when GOMAXPROCS >= 2.
+	count.Store(0)
+	s.depRunFn(4, 512, func(int) { count.Add(1) })
+	if count.Load() != 4 {
+		t.Fatalf("work=512 executed %d, want 4", count.Load())
+	}
+	if runtime.GOMAXPROCS(0) >= 2 && pool.spawnedCount() == 0 {
+		t.Fatal("work=512 expected worker fan-out")
+	}
+}
+
+func TestNativeCOWFlatCombiner_ZeroAllocRecordAssigned(t *testing.T) {
+	req := cowNativeCommandWALRequestPool.Get().(*cowNativeCommandWALRequest)
+	if req.waveRecordAssignedFn == nil {
+		t.Fatal("expected waveRecordAssignedFn bound in cowNativeCommandWALRequestPool.New")
+	}
+	bound := req.waveRecordAssignedFn
+	allocs := testing.AllocsPerRun(100, func() {
+		var member backenddb.NativeCommandWALWaveMember
+		member.RecordAssigned = req.waveRecordAssignedFn
+		if member.RecordAssigned == nil {
+			panic("nil waveRecordAssignedFn")
+		}
+		regFn, appFn, waveAppFn, waveRecFn := req.registerFn, req.appendFn, req.waveAppendFn, req.waveRecordAssignedFn
+		*req = cowNativeCommandWALRequest{registerFn: regFn, appendFn: appFn, waveAppendFn: waveAppFn, waveRecordAssignedFn: waveRecFn}
+	})
+	cowNativeCommandWALRequestPool.Put(req)
+	if allocs != 0 {
+		t.Fatalf("zero-alloc waveRecordAssignedFn binding allocated %.2f allocs/op, want 0", allocs)
+	}
+	_ = bound
+}
+
+// Verify err sentinel usage stays clean across platforms.
+var _ = errors.Is

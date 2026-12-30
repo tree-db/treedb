@@ -944,6 +944,9 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 				if req.ChargeLiveRawBytes != nil && compiledResidual == nil && actual > 0 {
 					// Admit known inline document bytes outside r.mu BEFORE cloning
 					// so an oversized inline row cannot exceed the live budget.
+					// Never carry borrowed entry.Value bytes across unlockRead():
+					// re-read from the pinned snapshot under the reacquired lock
+					// before cloning.
 					unlockRead()
 					if cErr := chargeLive(actual); cErr != nil {
 						return res, nil, cErr
@@ -952,6 +955,34 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						_ = chargeLive(-actual)
 						return res, nil, lErr
 					}
+					reread, rErr := primRead.getEntry(id, scratch, r.readLeaf)
+					if rErr != nil {
+						unlockRead()
+						_ = chargeLive(-actual)
+						if errors.Is(rErr, tree.ErrKeyNotFound) {
+							if lErr := lockRead(); lErr != nil {
+								return res, nil, lErr
+							}
+							idx++
+							continue
+						}
+						return res, nil, rErr
+					}
+					if reread.Flags&node.FlagTombstone != 0 {
+						unlockRead()
+						_ = chargeLive(-actual)
+						if lErr := lockRead(); lErr != nil {
+							return res, nil, lErr
+						}
+						idx++
+						continue
+					}
+					if reread.Flags&node.FlagPointer != 0 || int64(len(reread.Value)) != actual {
+						unlockRead()
+						_ = chargeLive(-actual)
+						return res, nil, backenddb.ErrNativeSemanticUnsupported
+					}
+					entry = reread
 					inlineCharged = actual
 				}
 				raw := bytes.Clone(entry.Value)
@@ -999,6 +1030,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		// under read locks) and compare COWAllocationCharge against monotonic
 		// rounded limits before enforcing exact decoded lengths.
 		cut := len(docs)
+		var pendingRelease int64
 		if len(ptrIndices) > 0 {
 			effectiveDecodeCap := req.MaxDecodeBytes
 			if req.RemainingDecodeBytes != nil {
@@ -1088,6 +1120,8 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					// singleton chunk by dropping/rewinding any later buffered
 					// suffix rows decoded earlier in physical pointer order.
 					for j := 1; j < cut; j++ {
+						pendingRelease += docs[j].chargedBytes
+						docs[j].chargedBytes = 0
 						docs[j].rawDoc = nil
 					}
 					cut = 1
@@ -1107,6 +1141,8 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		if cut < len(docs) {
 			rewindIdx := docs[cut].idIndex
 			for j := cut; j < len(docs); j++ {
+				pendingRelease += docs[j].chargedBytes
+				docs[j].chargedBytes = 0
 				docs[j].rawDoc = nil
 			}
 			totalResolved -= len(docs) - cut
@@ -1144,6 +1180,8 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			if reconCut < len(docs) {
 				rewindIdx := docs[reconCut].idIndex
 				for j := reconCut; j < len(docs); j++ {
+					pendingRelease += docs[j].chargedBytes
+					docs[j].chargedBytes = 0
 					docs[j].rawDoc = nil
 				}
 				totalResolved -= len(docs) - reconCut
@@ -1152,6 +1190,24 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			}
 		}
 		unlockRead()
+
+		if pendingRelease != 0 {
+			_ = chargeLive(-pendingRelease)
+			pendingRelease = 0
+		}
+		if req.ChargeLiveRawBytes != nil && needsReconstruct {
+			for i := range docs {
+				if docs[i].chargedBytes > 0 {
+					newLen := int64(len(docs[i].rawDoc))
+					if delta := newLen - docs[i].chargedBytes; delta != 0 {
+						if err := chargeLive(delta); err != nil {
+							return res, nil, err
+						}
+						docs[i].chargedBytes = newLen
+					}
+				}
+			}
+		}
 
 		if len(docs) == 0 {
 			continue
@@ -1552,6 +1608,10 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					// singleton chunk by dropping/rewinding any later buffered
 					// suffix rows decoded earlier in physical pointer order.
 					for j := 1; j < cut; j++ {
+						if docs[j].chargedBytes != 0 {
+							_ = chargeLive(-docs[j].chargedBytes)
+							docs[j].chargedBytes = 0
+						}
 						docs[j].rawDoc = nil
 					}
 					cut = 1
@@ -1571,6 +1631,10 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		if cut < len(docs) {
 			rewindIdx := docs[cut].idIndex
 			for j := cut; j < len(docs); j++ {
+				if docs[j].chargedBytes != 0 {
+					_ = chargeLive(-docs[j].chargedBytes)
+					docs[j].chargedBytes = 0
+				}
 				docs[j].rawDoc = nil
 			}
 			totalResolved -= len(docs) - cut
@@ -1606,11 +1670,28 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 			if reconCut < len(docs) {
 				rewindIdx := docs[reconCut].idIndex
 				for j := reconCut; j < len(docs); j++ {
+					if docs[j].chargedBytes != 0 {
+						_ = chargeLive(-docs[j].chargedBytes)
+						docs[j].chargedBytes = 0
+					}
 					docs[j].rawDoc = nil
 				}
 				totalResolved -= len(docs) - reconCut
 				docs = docs[:reconCut]
 				idx = rewindIdx
+			}
+			if req.ChargeLiveRawBytes != nil {
+				for i := range docs {
+					if docs[i].chargedBytes > 0 {
+						newLen := int64(len(docs[i].rawDoc))
+						if delta := newLen - docs[i].chargedBytes; delta != 0 {
+							if err := chargeLive(delta); err != nil {
+								return res, nil, err
+							}
+							docs[i].chargedBytes = newLen
+						}
+					}
+				}
 			}
 		}
 
@@ -1686,9 +1767,6 @@ func projectResolvedPrimaryDocsChunk(
 			var rlsMatCap int64
 			if hasTemplateV1Magic(rawDoc, templateV1StoredMagic) || hasTemplateV1Magic(rawDoc, templateV1InputMagic) {
 				rlsMatCap = req.MaxDecodeBytes
-				if req.IncludeRawDoc && req.MaxRawDocBytes > 0 && (rlsMatCap <= 0 || req.MaxRawDocBytes < rlsMatCap) {
-					rlsMatCap = req.MaxRawDocBytes
-				}
 				if req.RemainingDecodeBytes != nil {
 					rem, remErr := req.RemainingDecodeBytes()
 					if remErr != nil {

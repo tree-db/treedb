@@ -926,12 +926,16 @@ func (c *Collection) materializeRLSDocBounded(
 		return doc, format, nil
 	}
 	if hasTemplateV1Magic(doc, templateV1InputMagic) {
-		jsonDoc, err := materializeTemplateV1InputEnvelopeJSON(doc)
+		var dst []byte
+		if jsonScratch != nil {
+			dst = (*jsonScratch)[:0]
+		}
+		jsonDoc, err := materializeTemplateV1InputEnvelopeJSONBounded(doc, dst, maxMaterializeBytes)
 		if err != nil {
 			return nil, "", err
 		}
-		if maxMaterializeBytes > 0 && int64(len(jsonDoc)) > maxMaterializeBytes {
-			return nil, "", ErrIndexedRawDocBudgetExceeded
+		if jsonScratch != nil {
+			*jsonScratch = jsonDoc
 		}
 		return jsonDoc, DocumentFormatJSON, nil
 	}
@@ -984,6 +988,10 @@ func (c *Collection) materializeRLSDocBounded(
 }
 
 func materializeTemplateV1InputEnvelopeJSON(doc []byte) ([]byte, error) {
+	return materializeTemplateV1InputEnvelopeJSONBounded(doc, nil, 0)
+}
+
+func materializeTemplateV1InputEnvelopeJSONBounded(doc []byte, dst []byte, maxMaterializeBytes int64) ([]byte, error) {
 	parsed, err := parseTemplateV1InsertEnvelope(doc)
 	if err != nil {
 		return nil, err
@@ -1009,7 +1017,12 @@ func materializeTemplateV1InputEnvelopeJSON(doc []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return appendTemplateV1StoredDocumentJSON(nil, stored, mem)
+	if maxMaterializeBytes > 0 {
+		if _, err := templateV1StoredDocumentJSONLen(stored, mem, maxMaterializeBytes); err != nil {
+			return nil, err
+		}
+	}
+	return appendTemplateV1StoredDocumentJSON(dst, stored, mem)
 }
 
 func looksLikeBSONDoc(doc []byte) bool {

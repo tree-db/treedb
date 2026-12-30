@@ -3432,5 +3432,85 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if err != nil || len(resCD.Rows) != 1 || resCD.Rows[0].Values[0].Kind != query.KindObject {
 			t.Fatalf("SQL JSON_EXTRACT(JSON_EXTRACT(_doc,'$.a'),'$.ts') = (%+v, %v), want Object({$date:...})", resCD, err)
 		}
+
+		// (aw) Codex PRRT_kwDOWSOVKs7KfR_X: Structured lookup projection on a
+		//      foreign literal key containing backslash+escape (e.g. `a\b`) must
+		//      not unescape jsonparser.ObjectEach callback keys twice.
+		for _, tc := range []struct {
+			name   string
+			format collections.DocumentFormat
+		}{
+			{name: "json", format: collections.DocumentFormatJSON},
+			{name: "template_v1", format: collections.DocumentFormatTemplateV1},
+		} {
+			lName := "ar_bs_lk_l_" + tc.name
+			rName := "ar_bs_lk_r_" + tc.name
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    lName,
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection(%s): %v", lName, err)
+			}
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    rName,
+				Options: collections.CollectionOptions{DocumentFormat: tc.format},
+				Indexes: []collections.IndexDefinition{
+					{Name: "idx_id", Field: "id", ValueType: collections.IndexValueString},
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection(%s): %v", rName, err)
+			}
+			bsL, _ := mgr.OpenCollection(lName)
+			bsR, _ := mgr.OpenCollection(rName)
+			if _, err := bsL.Insert([]byte("l1"), []byte(`{"fk":"k1"}`)); err != nil {
+				t.Fatalf("insert %s: %v", lName, err)
+			}
+			rawRight := []byte(`{"id":"k1","a\\b":{"nested":42}}`)
+			if tc.format == collections.DocumentFormatTemplateV1 {
+				rawRight, err = collections.EncodeTemplateV1DocumentJSON(rawRight)
+				if err != nil {
+					t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+				}
+			}
+			if _, err := bsR.Insert([]byte("r1"), rawRight); err != nil {
+				t.Fatalf("insert %s: %v", rName, err)
+			}
+			escBS := `a\\b`
+			bsPlan := query.QueryPlan{
+				CollectionName: lName,
+				Lookup: &query.LookupSpec{
+					ForeignCollection: rName,
+					LocalField:        "fk",
+					ForeignField:      "id",
+					As:                "r",
+					ForeignFields:     []string{escBS},
+					JoinKind:          query.JoinInner,
+				},
+				PostProject: []query.NamedExpr{
+					{Name: "obj", Expr: query.Field(`r.a\b`)},
+				},
+			}
+			cpBS, err := query.Compile(bsL, mgr, bsPlan, query.QueryOptions{
+				NullSemantics:  query.NullSemanticsSQL,
+				MaxMemoryBytes: 64 << 10,
+			})
+			if err != nil {
+				t.Fatalf("Compile bsPlan(%s): %v", tc.name, err)
+			}
+			resBS, err := cpBS.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute bsPlan(%s) err = %v", tc.name, err)
+			}
+			if len(resBS.Rows) != 1 {
+				t.Fatalf("Execute bsPlan(%s) rows = %d, want 1", tc.name, len(resBS.Rows))
+			}
+			gotObj := resBS.Rows[0].Values[0]
+			if gotObj.Kind != query.KindObject {
+				t.Fatalf("bsPlan(%s) r.a\\b = %+v (kind=%v), want KindObject", tc.name, gotObj, gotObj.Kind)
+			}
+			if len(gotObj.Elems) != 2 || gotObj.Elems[0].AsString() != "nested" || gotObj.Elems[1].Kind != query.KindInt64 || gotObj.Elems[1].I64 != 42 {
+				t.Fatalf("bsPlan(%s) r.a\\b.Elems = %+v, want [nested: 42]", tc.name, gotObj.Elems)
+			}
+		}
 	})
 }

@@ -1286,8 +1286,24 @@ type boundedBSONExtJSONWriter struct {
 }
 
 func (w *boundedBSONExtJSONWriter) Write(p []byte) (int, error) {
+	if w.limit < 0 {
+		return 0, ErrIndexedRawDocBudgetExceeded
+	}
 	written := int64(len(w.buf) - w.start)
-	if int64(len(p)) > w.limit+1-written {
+	// Allow at most one extra byte beyond w.limit for the single trailing '\n'
+	// emitted by bson.NewExtJSONValueWriter, without overflowing w.limit == math.MaxInt64.
+	var remaining int64
+	if written <= w.limit {
+		remaining = w.limit - written
+		if remaining < math.MaxInt64 {
+			remaining++
+		}
+	} else if written-1 == w.limit {
+		remaining = 0
+	} else {
+		return 0, ErrIndexedRawDocBudgetExceeded
+	}
+	if int64(len(p)) > remaining {
 		return 0, ErrIndexedRawDocBudgetExceeded
 	}
 	w.buf = append(w.buf, p...)

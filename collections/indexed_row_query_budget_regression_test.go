@@ -1,0 +1,458 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
+)
+
+func TestBoundedBSONExtJSON_MaxInt64NoOverflow(t *testing.T) {
+	emptyDoc, err := bson.Marshal(bson.D{})
+	if err != nil {
+		t.Fatalf("marshal empty bson: %v", err)
+	}
+	nonEmptyDoc, err := bson.Marshal(bson.D{{Key: "k", Value: "v"}, {Key: "n", Value: int32(7)}})
+	if err != nil {
+		t.Fatalf("marshal bson: %v", err)
+	}
+	for _, limit := range []int64{math.MaxInt64, math.MaxInt64 - 1} {
+		for _, tc := range []struct {
+			name string
+			raw  bson.Raw
+		}{
+			{name: "empty", raw: emptyDoc},
+			{name: "non_empty", raw: nonEmptyDoc},
+		} {
+			gotCanon, err := AppendBSONExtJSONWithMaxBytes(nil, tc.raw, limit)
+			if err != nil {
+				t.Fatalf("AppendBSONExtJSONWithMaxBytes(%s, %d): %v", tc.name, limit, err)
+			}
+			if len(gotCanon) == 0 || gotCanon[0] != '{' {
+				t.Fatalf("canonical extjson(%s, %d) = %q, want JSON object", tc.name, limit, gotCanon)
+			}
+			gotRelaxed, err := AppendBSONRelaxedExtJSONWithMaxBytes(nil, tc.raw, limit)
+			if err != nil {
+				t.Fatalf("AppendBSONRelaxedExtJSONWithMaxBytes(%s, %d): %v", tc.name, limit, err)
+			}
+			if len(gotRelaxed) == 0 || gotRelaxed[0] != '{' {
+				t.Fatalf("relaxed extjson(%s, %d) = %q, want JSON object", tc.name, limit, gotRelaxed)
+			}
+		}
+	}
+}
+
+func TestTemplateV1InputEnvelopeRLS_BoundedBeforeMaterialization(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name:    "rls_td1i_bounded",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	rawJSON := []byte(`{"tenant_id":"t1","blob":"` + strings.Repeat("a", 8192) + `"}`)
+	envelope, err := EncodeTemplateV1DocumentJSON(rawJSON)
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+	}
+	if !hasTemplateV1Magic(envelope, templateV1InputMagic) {
+		t.Fatalf("expected TD1I input envelope magic")
+	}
+
+	policy := RLSPolicy{Enabled: true, TenantField: "tenant_id"}
+	principal := Principal{TenantID: "t1"}
+
+	// Cap strictly smaller than expanded JSON must fail with ErrIndexedRawDocBudgetExceeded
+	// during measurement before allocating output JSON.
+	allowed, err := col.CheckRLSReadBounded(context.Background(), principal, policy, envelope, 256)
+	if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) || allowed {
+		t.Fatalf("CheckRLSReadBounded(cap=256) = (%v, %v), want (false, ErrIndexedRawDocBudgetExceeded)", allowed, err)
+	}
+	// Pre-sized dst scratch must not be written to when measurement rejects.
+	var scratch [64]byte
+	out, err := materializeTemplateV1InputEnvelopeJSONBounded(envelope, scratch[:0], 256)
+	if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) || out != nil {
+		t.Fatalf("materializeTemplateV1InputEnvelopeJSONBounded(cap=256) = (%q, %v), want (nil, ErrIndexedRawDocBudgetExceeded)", out, err)
+	}
+	// Sufficient cap succeeds.
+	allowed, err = col.CheckRLSReadBounded(context.Background(), principal, policy, envelope, int64(len(rawJSON)+64))
+	if err != nil || !allowed {
+		t.Fatalf("CheckRLSReadBounded(sufficient) = (%v, %v), want (true, nil)", allowed, err)
+	}
+}
+
+func TestIndexedRowQuery_NativeInlineChargeReentrantReadNoCorruption(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold, opts.MaxWALBytes = 1<<30, -1
+	opts.BackgroundCheckpointInterval, opts.BackgroundCheckpointIdleDuration = -1, -1
+	opts.BackgroundIndexVacuumInterval = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	native, err := NewNativeJSONManager(backend)
+	if err != nil {
+		t.Fatalf("NewNativeJSONManager: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "native_inline_reentrant",
+		Indexes: []IndexDefinition{
+			{Name: "idx_grp", Field: "grp", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	doc1 := []byte(`{"grp":"g1","payload":"FIRST_ROW_DATA_` + strings.Repeat("1", 120) + `"}`)
+	doc2 := []byte(`{"grp":"g2","payload":"SECOND_ROW_DATA_` + strings.Repeat("2", 120) + `"}`)
+	if _, err := col.Insert([]byte("k1"), doc1); err != nil {
+		t.Fatalf("Insert k1: %v", err)
+	}
+	if _, err := col.Insert([]byte("k2"), doc2); err != nil {
+		t.Fatalf("Insert k2: %v", err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	readView, err := native.Capture(meta.Name)
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	defer func() { _ = readView.Close() }()
+
+	var live int64
+	reentrantDone := false
+	req := IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+		},
+		IncludeRawDoc: true,
+		ChargeLiveRawBytes: func(delta int64) error {
+			live += delta
+			if delta > 0 && !reentrantDone {
+				reentrantDone = true
+				// Reentrantly read another row on the SAME NativeJSONRead view
+				// while r.mu is unlocked to overwrite its shared leaf scratch.
+				other, gErr := readView.Get([]byte("k2"))
+				if gErr != nil {
+					return gErr
+				}
+				if !bytes.Equal(other, doc2) {
+					return errors.New("reentrant Get(k2) mismatch")
+				}
+			}
+			return nil
+		},
+	}
+	var visited [][]byte
+	_, _, err = col.queryNativeReadRowsWithIndexes(context.Background(), readView, req, IndexedPredicateAnd, nil, nil, nil, nil, nil, func(row IndexedRowResult) (bool, error) {
+		visited = append(visited, bytes.Clone(row.RawDoc))
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("queryNativeReadRowsWithIndexes: %v", err)
+	}
+	if !reentrantDone {
+		t.Fatalf("expected reentrant read callback to fire on inline row")
+	}
+	if live != 0 {
+		t.Fatalf("final live charged bytes = %d, want 0", live)
+	}
+	if len(visited) != 1 || !bytes.Equal(visited[0], doc1) {
+		t.Fatalf("visited[0] = %q, want %q", visited, doc1)
+	}
+}
+
+func TestIndexedRowQuery_ReconstructedColumnLiveChargeReconciled(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	bigText := strings.Repeat("X", 2048)
+
+	runMode := func(t *testing.T, useNative bool) {
+		t.Helper()
+		var (
+			mgr *CollectionManager
+			col *Collection
+		)
+		meta := &CollectionMeta{
+			Name: "col_recon_charge",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled: true,
+					Columns: []ColumnStoreColumn{
+						{Name: "big", Path: "big", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					},
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+					Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				},
+			},
+		}
+		doc := []byte(`{"grp":"g1","big":"` + bigText + `","s":1}`)
+		if useNative {
+			dir := t.TempDir()
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+			opts.MemtableMode = "cow_btree"
+			opts.FlushThreshold, opts.MaxWALBytes = 1<<30, -1
+			opts.BackgroundCheckpointInterval, opts.BackgroundCheckpointIdleDuration = -1, -1
+			opts.BackgroundIndexVacuumInterval = -1
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = owner.Close() })
+			backend, err := owner.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			mgr = NewCollectionManager(backend)
+			t.Cleanup(func() { _ = mgr.Close() })
+			nativeMeta := &CollectionMeta{
+				Name: "col_recon_charge",
+				Options: CollectionOptions{
+					ColumnStore: &ColumnStoreConfig{
+						Enabled: true,
+						Columns: []ColumnStoreColumn{
+							{Name: "grp", Path: "grp", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+							{Name: "big", Path: "big", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+						},
+						RetainedPayload:         ColumnRetainedPayloadNonColumn,
+						RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+					},
+				},
+				Indexes: []IndexDefinition{
+					{Name: "idx_grp", Field: "grp", ValueType: IndexValueString},
+				},
+			}
+			if _, err := mgr.CreateCollection(nativeMeta); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			var err2 error
+			col, err2 = mgr.OpenCollection(nativeMeta.Name)
+			if err2 != nil {
+				t.Fatalf("OpenCollection: %v", err2)
+			}
+			if ids, _, err := col.InsertTypedBatchWithStats(
+				[][]byte{[]byte("d1")},
+				[][]byte{[]byte(`{"id":"d1","s":1}`)},
+				[]TypedColumnBatch{
+					{Name: "grp", Strings: []string{"g1"}},
+					{Name: "big", Strings: []string{bigText}},
+				},
+			); err != nil || len(ids) != 1 {
+				t.Fatalf("InsertTypedBatchWithStats: ids=%v err=%v", ids, err)
+			}
+			if err := owner.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint: %v", err)
+			}
+		} else {
+			dir := t.TempDir()
+			d := evolveSidecarOpenDB(t, dir)
+			t.Cleanup(func() { _ = d.Close() })
+			mgr = NewCollectionManager(d)
+			t.Cleanup(func() { _ = mgr.Close() })
+			if _, err := mgr.CreateCollection(meta); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			var err error
+			col, err = mgr.OpenCollection(meta.Name)
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			if _, err := col.Insert([]byte("d1"), doc); err != nil {
+				t.Fatalf("Insert: %v", err)
+			}
+			if _, err := col.CreateIndex(IndexDefinition{Name: "idx_grp", Field: "grp", ValueType: IndexValueString}); err != nil {
+				t.Fatalf("CreateIndex: %v", err)
+			}
+		}
+
+		// 1. Sufficient budget: visitor must observe live charge >= reconstructed length.
+		var live, seenLiveInVisit int64
+		var gotLen int64
+		_, err := col.VisitRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{
+				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+			},
+			IncludeRawDoc: true,
+			ChargeLiveRawBytes: func(delta int64) error {
+				live += delta
+				return nil
+			},
+		}, func(row IndexedRowResult) (bool, error) {
+			seenLiveInVisit = live
+			gotLen = int64(len(row.RawDoc))
+			var m map[string]any
+			if uErr := json.Unmarshal(row.RawDoc, &m); uErr != nil {
+				return false, uErr
+			}
+			if m["big"] != bigText {
+				return false, errors.New("reconstructed big field mismatch")
+			}
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("QueryRowsWithIndexesVisitContext(sufficient): %v", err)
+		}
+		if gotLen < int64(len(bigText)) {
+			t.Fatalf("gotLen = %d, want >= %d", gotLen, len(bigText))
+		}
+		if seenLiveInVisit != gotLen {
+			t.Fatalf("live charge inside visitor = %d, want reconstructed length %d", seenLiveInVisit, gotLen)
+		}
+		if live != 0 {
+			t.Fatalf("final live charge = %d, want 0", live)
+		}
+
+		// 2. Budget strictly between small retained JSON (~16 bytes) and reconstructed
+		//    document (~2080 bytes) must reject BEFORE reaching the visitor and release charge.
+		live = 0
+		budget := int64(256)
+		visitorCalled := false
+		_, err = col.VisitRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{
+				{IndexName: "idx_grp", Op: IndexedPredicateEq, Value: "g1"},
+			},
+			IncludeRawDoc: true,
+			ChargeLiveRawBytes: func(delta int64) error {
+				if live+delta > budget {
+					return ErrIndexedRawDocBudgetExceeded
+				}
+				live += delta
+				return nil
+			},
+		}, func(row IndexedRowResult) (bool, error) {
+			visitorCalled = true
+			return true, nil
+		})
+		if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("QueryRowsWithIndexesVisitContext(tight budget) err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		if visitorCalled {
+			t.Fatalf("visitor must not be called when reconstructed doc exceeds live budget")
+		}
+		if live != 0 {
+			t.Fatalf("final live charge after rejection = %d, want 0", live)
+		}
+	}
+
+	t.Run("native", func(t *testing.T) { runMode(t, true) })
+	t.Run("legacy", func(t *testing.T) { runMode(t, false) })
+}
+
+func TestIndexedRowQuery_TemplateV1RLSIgnoresMaxRawDocBytes(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name: "td1_rls_max_raw_cap",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "idx_k", Field: "k", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	mgr.SetCollectionRLSPolicy(meta.Name, RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+	})
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Long repeated field names compress heavily in stored TD1D while expanding
+	// significantly in temporary JSON during RLS evaluation.
+	var sb strings.Builder
+	sb.WriteString(`{"tenant_id":"t1","k":"v1"`)
+	for i := 0; i < 40; i++ {
+		sb.WriteString(`,"very_long_template_field_name_for_compression_ratio_`)
+		sb.WriteByte(byte('a' + (i / 26)))
+		sb.WriteByte(byte('a' + (i % 26)))
+		sb.WriteString(`":1`)
+	}
+	sb.WriteByte('}')
+	expandedJSON := []byte(sb.String())
+	encoded, err := EncodeTemplateV1DocumentJSON(expandedJSON)
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+	}
+	ctx := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	if _, err := col.InsertContext(ctx, []byte("d1"), encoded); err != nil {
+		t.Fatalf("InsertContext: %v", err)
+	}
+
+	// Measure stored TD1D raw payload size.
+	probe, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_k", Op: IndexedPredicateEq, Value: "v1"},
+		},
+		IncludeRawDoc: true,
+	})
+	if err != nil || len(probe.Rows) != 1 {
+		t.Fatalf("probe query = (rows=%d, err=%v), want (1, nil)", len(probe.Rows), err)
+	}
+	storedLen := int64(len(probe.Rows[0].RawDoc))
+	expandedLen := int64(len(expandedJSON))
+	if storedLen >= expandedLen {
+		t.Fatalf("expected stored TD1D (%d) < expanded JSON (%d)", storedLen, expandedLen)
+	}
+
+	// MaxRawDocBytes fits stored TD1D payload (storedLen) while being strictly
+	// smaller than expanded JSON (expandedLen). RLS materialization must use
+	// MaxDecodeBytes (not MaxRawDocBytes), so the query succeeds!
+	res, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_k", Op: IndexedPredicateEq, Value: "v1"},
+		},
+		IncludeRawDoc:  true,
+		MaxRawDocBytes: storedLen,
+		MaxDecodeBytes: expandedLen + 128,
+	})
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatalf("QueryRowsWithIndexesContext(MaxRawDocBytes=%d < expanded=%d) = (rows=%d, err=%v), want (1, nil)",
+			storedLen, expandedLen, len(res.Rows), err)
+	}
+
+	// Post-RLS raw output check still enforces MaxRawDocBytes when storedLen > MaxRawDocBytes.
+	_, err = col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_k", Op: IndexedPredicateEq, Value: "v1"},
+		},
+		IncludeRawDoc:  true,
+		MaxRawDocBytes: storedLen - 1,
+		MaxDecodeBytes: expandedLen + 128,
+	})
+	if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("QueryRowsWithIndexesContext(MaxRawDocBytes=%d) err = %v, want ErrIndexedRawDocBudgetExceeded", storedLen-1, err)
+	}
+}

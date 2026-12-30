@@ -695,13 +695,12 @@ func resolveStructuredJSONPathRawBytes(jsonDoc []byte, parts []string) ([]byte, 
 			var foundType jsonparser.ValueType
 			found := false
 			err := jsonparser.ObjectEach(cur, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
-				k := string(key)
-				if bytes.IndexByte(key, '\\') >= 0 {
-					if u, uErr := jsonparser.Unescape(key, nil); uErr == nil {
-						k = string(u)
-					}
+				if found {
+					return nil
 				}
-				if k == seg {
+				// jsonparser.ObjectEach already unescapes keys before invoking
+				// the callback; do not unescape a second time.
+				if string(key) == seg {
 					foundVal = value
 					foundType = dataType
 					found = true

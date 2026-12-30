@@ -19954,6 +19954,12 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			sampleParts, mode, keep, offset, isFallbackFromSample, false, &sharedScanCount, stats,
 		)
 	}
+	if errors.Is(err, errRadixOversizeAdmission) && workers > 1 {
+		rows, used, enough, err = cp.execRadixGroupByPassWithDictReserve(
+			ctx, plan, 1, maxMem, maxScan, numParts, workerBufBytes,
+			sampleParts, mode, keep, offset, isFallbackFromSample, false, &sharedScanCount, stats,
+		)
+	}
 	if errors.Is(err, errRadixOversizeAdmission) {
 		return rows, used, enough, ErrMemoryLimitExceeded
 	}
@@ -20808,7 +20814,9 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		if errors.Is(err, errRadixFallback) {
 			return nil, false, false, nil
 		}
-		if errors.Is(err, errRadixOversizeAdmission) && !(allowOptionalDictReserve && maxMem > 0 && (dictPinCap > 0 || lutMemCap > 0)) {
+		canRetryDict := allowOptionalDictReserve && maxMem > 0 && (dictPinCap > 0 || lutMemCap > 0)
+		canRetryFewerWorkers := maxMem > 0 && workers > 1
+		if errors.Is(err, errRadixOversizeAdmission) && !canRetryDict && !canRetryFewerWorkers {
 			return nil, true, false, ErrMemoryLimitExceeded
 		}
 		return nil, true, false, err

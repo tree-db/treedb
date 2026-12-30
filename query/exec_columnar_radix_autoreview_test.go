@@ -3454,6 +3454,69 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		if err := runCase("retry_within_budget_ok", 8<<10); err != nil {
 			t.Fatalf("control record within compact budget failed: %v", err)
 		}
+
+		// Multi-worker request (workers=4) on a single-task scan with a record
+		// that exceeds the 4-worker compact oversize cap (48KiB - 4*2*4KiB = 16KiB)
+		// but fits the 1-worker retry cap (48KiB - 1*2*4KiB = 40KiB) must succeed.
+		dMulti, cleanMulti, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("multi-worker open treedb: %v", err)
+		}
+		defer func() {
+			_ = dMulti.Close()
+			cleanMulti()
+		}()
+		mgrMulti := collections.NewCollectionManager(dMulti)
+		defer func() { _ = mgrMulti.Close() }()
+		var multiOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{
+			"document_format": "json",
+			"primary_layout": "row",
+			"column_sidecars": {
+				"profile_support": "benchmark-relaxed",
+				"columns": [
+					{"name": "k", "path": "k", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"},
+					{"name": "v", "path": "v", "value_type": "int64", "nullable": true, "owner": "typed_column_part"}
+				]
+			}
+		}`), &multiOpts); err != nil {
+			t.Fatalf("unmarshal multiOpts: %v", err)
+		}
+		if _, err := mgrMulti.CreateCollection(&collections.CollectionMeta{Name: "retry_fewer_workers", Options: multiOpts}); err != nil {
+			t.Fatalf("CreateCollection retry_fewer_workers: %v", err)
+		}
+		colMulti, err := mgrMulti.OpenCollection("retry_fewer_workers")
+		if err != nil {
+			t.Fatalf("OpenCollection retry_fewer_workers: %v", err)
+		}
+		if _, err := colMulti.Insert([]byte("r1"), []byte(fmt.Sprintf(`{"k":%q,"v":1}`, strings.Repeat("z", 18<<10)))); err != nil {
+			t.Fatalf("Insert retry_fewer_workers: %v", err)
+		}
+		if err := colMulti.Flush(); err != nil {
+			t.Fatalf("Flush retry_fewer_workers: %v", err)
+		}
+		const multiMaxMem = int64(48 << 10)
+		cpMulti, err := Compile(colMulti, mgrMulti, QueryPlan{
+			CollectionName: "retry_fewer_workers",
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+				Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+			},
+		}, QueryOptions{NullSemantics: NullSemanticsSQL, MaxMemoryBytes: multiMaxMem})
+		if err != nil {
+			t.Fatalf("Compile retry_fewer_workers: %v", err)
+		}
+		rgMulti, ok := cpMulti.compileRadixGroupByPlan()
+		if !ok {
+			t.Fatalf("expected radix group-by plan for retry_fewer_workers")
+		}
+		var statsMulti ExecutionStats
+		if _, used, _, err := cpMulti.execRadixGroupByPass(
+			context.Background(), rgMulti, 4, multiMaxMem, 0, 2, 4096,
+			0, radixOutAll, 0, 0, false, &statsMulti,
+		); err != nil || !used {
+			t.Fatalf("fewer-workers compact retry failed: used=%v err=%v", used, err)
+		}
 	})
 
 	// 16. Zero-copy AppendOwnedChunkTransfer enforces the shared Phase-1 cap,

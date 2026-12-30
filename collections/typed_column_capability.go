@@ -359,6 +359,7 @@ func validateTypedColumnProductionInt64Definition(field TypedStorageField, def t
 		typedcolumn.EncodingDeltaVarint,
 		typedcolumn.EncodingDoubleDeltaVarint,
 		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingFORBitpack,
 		typedcolumn.EncodingInt64RLE,
 		typedcolumn.EncodingPCO:
 		return nil
@@ -611,6 +612,7 @@ func typedColumnProductionEncodingKnown(encoding typedcolumn.Encoding) bool {
 		typedcolumn.EncodingDeltaVarint,
 		typedcolumn.EncodingDoubleDeltaVarint,
 		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingFORBitpack,
 		typedcolumn.EncodingInt64RLE,
 		typedcolumn.EncodingPCO,
 		typedcolumn.EncodingNullableInt64,
@@ -672,6 +674,7 @@ func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnP
 		typedcolumn.EncodingDeltaVarint,
 		typedcolumn.EncodingDoubleDeltaVarint,
 		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingFORBitpack,
 		typedcolumn.EncodingPCO:
 	default:
 		return fmt.Errorf("%w: primary-id column %q encoding=%s is unsupported", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Encoding)
@@ -685,6 +688,7 @@ func isTypedColumnAutoInt64Encoding(enc typedcolumn.Encoding) bool {
 		typedcolumn.EncodingDeltaVarint,
 		typedcolumn.EncodingDoubleDeltaVarint,
 		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingFORBitpack,
 		typedcolumn.EncodingPCO,
 		typedcolumn.EncodingInt64RLE:
 		return true

@@ -3123,5 +3123,167 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if _, err := cpSC.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("scan-based full-object BSON lookup under 8KiB err = %v, want ErrMemoryLimitExceeded", err)
 		}
+
+		// (aq) PRRT_kwDOWSOVKs7Kd6oy: Compact JSON array expanding to a large
+		//      Value tree fails during JSON lookup decode under MaxMemoryBytes.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_json_arr_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_json_arr_lk_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_json_arr_lk_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_json_arr_lk_right: %v", err)
+		}
+		jaLeft, _ := mgr.OpenCollection("ar_json_arr_lk_left")
+		jaRight, _ := mgr.OpenCollection("ar_json_arr_lk_right")
+		_, _ = jaLeft.Insert([]byte("l1"), []byte(`{"fk":"k1"}`))
+		var arrBuf strings.Builder
+		arrBuf.WriteString(`{"fk":"k1","arr":[`)
+		for i := 0; i < 300; i++ {
+			if i > 0 {
+				arrBuf.WriteByte(',')
+			}
+			arrBuf.WriteString("0")
+		}
+		arrBuf.WriteString(`]}`)
+		_, _ = jaRight.Insert([]byte("r1"), []byte(arrBuf.String()))
+		jaPlan := query.QueryPlan{
+			CollectionName: "ar_json_arr_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_json_arr_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{{Name: "fk", Expr: query.Field("fk")}},
+		}
+		cpJA, err := query.Compile(jaLeft, mgr, jaPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 8 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile jaPlan: %v", err)
+		}
+		if _, err := cpJA.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("compact JSON array lookup under 8KiB err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// (ar) PRRT_kwDOWSOVKs7Kd6o2: Indexed lookup holding full object + RawDoc +
+		//      RawBSONDoc shares ONE combined per-row decode budget across all three.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_shared_row_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_shared_row_lk_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_shared_row_lk_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_shared_row_lk_right: %v", err)
+		}
+		srLeft, _ := mgr.OpenCollection("ar_shared_row_lk_left")
+		srRight, _ := mgr.OpenCollection("ar_shared_row_lk_right")
+		if _, err := srRight.CreateIndex(collections.IndexDefinition{Name: "idx_fk", Field: "fk", ValueType: collections.IndexValueBSONOrderedV2}); err != nil {
+			t.Fatalf("CreateIndex srRight: %v", err)
+		}
+		srLDoc, _ := bson.Marshal(bson.D{{Key: "fk", Value: "k1"}})
+		srRDoc, _ := bson.Marshal(bson.D{{Key: "fk", Value: "k1"}, {Key: "pad", Value: strings.Repeat("Z", 3200)}})
+		_, _ = srLeft.Insert([]byte("l1"), srLDoc)
+		_, _ = srRight.Insert([]byte("r1"), srRDoc)
+		// ~3.2 KiB per representation; 6.5 KiB fits any one representation alone,
+		// but NOT obj + rawObj + rawBSONVal simultaneously (~9.6 KiB).
+		srPlan := query.QueryPlan{
+			CollectionName: "ar_shared_row_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_shared_row_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				RawDocAs:          "raw",
+				RawBSONDocAs:      "raw_bson",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{{Name: "fk", Expr: query.Field("fk")}},
+		}
+		cpSR, err := query.Compile(srLeft, mgr, srPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 6500,
+		})
+		if err != nil {
+			t.Fatalf("Compile srPlan: %v", err)
+		}
+		if _, err := cpSR.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("combined obj+rawDoc+rawBSONDoc indexed lookup under 6500B err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// (as) PRRT_kwDOWSOVKs7Kd6pC: Indexed query on TemplateV1 collection with RLS
+		//      enforces MaxDecodeBytes / RemainingDecodeBytes BEFORE unbounded RLS JSON
+		//      materialization even when the RLS policy would reject the candidate row.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_tpl_rls_budget",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_tpl_rls_budget: %v", err)
+		}
+		rlsTplCol, _ := mgr.OpenCollection("ar_tpl_rls_budget")
+		if _, err := rlsTplCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueString}); err != nil {
+			t.Fatalf("CreateIndex rlsTplCol: %v", err)
+		}
+		makeTplRLSDoc := func(seq int) []byte {
+			var b strings.Builder
+			fmt.Fprintf(&b, `{"grp":"g","tenant":"other","seq":%d`, seq)
+			for i := 0; i < 40; i++ {
+				fmt.Fprintf(&b, `,"very_long_rls_template_field_%02d_%s":%d`, i, strings.Repeat("k", 160), i+seq)
+			}
+			b.WriteString(`}`)
+			return []byte(b.String())
+		}
+		tplRLSEnv1, err := collections.EncodeTemplateV1DocumentJSON(makeTplRLSDoc(1))
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON 1: %v", err)
+		}
+		tplRLSEnv2, err := collections.EncodeTemplateV1DocumentJSON(makeTplRLSDoc(2))
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON 2: %v", err)
+		}
+		if _, err := rlsTplCol.InsertBatch([][]byte{[]byte("t1"), []byte("t2")}, [][]byte{tplRLSEnv1, tplRLSEnv2}); err != nil {
+			t.Fatalf("InsertBatch rlsTplCol: %v", err)
+		}
+		var rlsPredCalls int
+		mgr.SetCollectionRLSPolicy("ar_tpl_rls_budget", collections.RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant",
+			ReadPredicate: func(_ context.Context, _ collections.Principal, _ []byte) (bool, error) {
+				rlsPredCalls++
+				return false, nil
+			},
+		})
+		var liveRLSCharged int64
+		if _, err := rlsTplCol.QueryRowsWithIndexes(collections.WithPrincipal(ctx, collections.Principal{TenantID: "mine"}), collections.IndexedRowQueryRequest{
+			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields:  []string{"grp"},
+			MaxDecodeBytes: 2048,
+			ChargeLiveRawBytes: func(delta int64) error {
+				liveRLSCharged += delta
+				if liveRLSCharged > 2048 {
+					return query.ErrMemoryLimitExceeded
+				}
+				return nil
+			},
+			RemainingDecodeBytes: func() (int64, error) {
+				return 2048 - liveRLSCharged, nil
+			},
+		}); !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) && !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("TemplateV1 RLS QueryRowsWithIndexes under 2KiB err = %v (rlsPredCalls=%d, live=%d), want budget error", err, rlsPredCalls, liveRLSCharged)
+		}
+		if rlsPredCalls != 0 || liveRLSCharged != 0 {
+			t.Fatalf("TemplateV1 RLS QueryRowsWithIndexes leaked charge or ran predicate: rlsPredCalls=%d live=%d", rlsPredCalls, liveRLSCharged)
+		}
 	})
 }

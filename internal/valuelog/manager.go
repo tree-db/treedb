@@ -2882,16 +2882,25 @@ func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, 
 	}
 	maxInt := uint64(^uint(0) >> 1)
 	valLimit := uint64(maxDecodedBytes)
-	limits := COWReadLimits{
-		MaxRecordBytes: maxInt,
-		MaxRawBytes:    maxInt,
-		MaxValueBytes:  valLimit,
-	}
-	if !page.ValuePtrIsGrouped(ptr) {
-		limits.MaxRawBytes = valLimit
-		if valLimit <= maxInt-HeaderSize {
-			limits.MaxRecordBytes = valLimit + HeaderSize
+	// Bound compressed input and full-frame scratch separately from the
+	// selected-value cap so grouped pointers never leave frame scratch unbounded
+	// (maxInt), while still admitting standard multi-record grouped frames (up to 16x).
+	frameLimit := valLimit
+	if page.ValuePtrIsGrouped(ptr) {
+		if valLimit <= maxInt/16 {
+			frameLimit = valLimit * 16
+		} else {
+			frameLimit = maxInt
 		}
+	}
+	recordLimit := maxInt
+	if frameLimit <= maxInt-HeaderSize {
+		recordLimit = frameLimit + HeaderSize
+	}
+	limits := COWReadLimits{
+		MaxRecordBytes: recordLimit,
+		MaxRawBytes:    frameLimit,
+		MaxValueBytes:  valLimit,
 	}
 	oldLen := len(dst)
 	_, inspectErr := f.InspectCOWRecord(ptr, limits)
@@ -2902,51 +2911,45 @@ func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, 
 		if !errors.Is(inspectErr, ErrCOWReadUnsupported) {
 			return nil, inspectErr
 		}
-		// Template-encoded or unsupported COW shape: enforce maxDecodedBytes on
-		// template expansion via tightened DecodeOptions BEFORE allocating output.
-		if verifyCRC {
-			f.noteRecordCRCCheckAt(ptr.Offset)
-		}
-		opts := f.templateDecodeOpts
-		limitInt := int(maxDecodedBytes)
-		if maxDecodedBytes > int64(maxInt) {
-			limitInt = int(maxInt)
-		}
-		if opts.MaxDecodedBytes <= 0 || limitInt < opts.MaxDecodedBytes {
-			opts.MaxDecodedBytes = limitInt
-		}
-		var tail []byte
-		if oldLen <= cap(dst) {
-			tail = dst[oldLen:cap(dst)]
-		}
-		val, usedDst, err := readAtWithDictCipherToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, opts, f.cipher, tail[:0], f.takeDecodeScratch, f.releaseDecodeScratch)
-		if err != nil {
-			if errors.Is(err, templ.ErrDecodedTooLarge) {
-				return nil, ErrCOWReadCapacity
-			}
-			return nil, err
-		}
-		if int64(len(val)) > maxDecodedBytes {
+	}
+	// Apply tightened template decode limits on BOTH successful inspection
+	// (e.g., compressed grouped template frames whose encoded payload passed
+	// inspection before decompression) and ErrCOWReadUnsupported so template
+	// expansion is always bounded BEFORE allocating output.
+	if verifyCRC {
+		f.noteRecordCRCCheckAt(ptr.Offset)
+	}
+	opts := f.templateDecodeOpts
+	limitInt := int(maxDecodedBytes)
+	if maxDecodedBytes > int64(maxInt) {
+		limitInt = int(maxInt)
+	}
+	if opts.MaxDecodedBytes <= 0 || limitInt < opts.MaxDecodedBytes {
+		opts.MaxDecodedBytes = limitInt
+	}
+	var tail []byte
+	if oldLen <= cap(dst) {
+		tail = dst[oldLen:cap(dst)]
+	}
+	val, usedDst, err := readAtWithDictCipherToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, opts, f.cipher, tail[:0], f.takeDecodeScratch, f.releaseDecodeScratch)
+	if err != nil {
+		if errors.Is(err, templ.ErrDecodedTooLarge) {
 			return nil, ErrCOWReadCapacity
 		}
-		if usedDst {
-			return dst[:oldLen+len(val)], nil
-		}
-		if oldLen == 0 {
-			return val, nil
-		}
-		dst = grow(dst, len(val))
-		copy(dst[oldLen:], val)
-		return dst, nil
-	}
-	out, err := f.ReadAppend(ptr, verifyCRC, dst)
-	if err != nil {
 		return nil, err
 	}
-	if int64(len(out)-oldLen) > maxDecodedBytes {
+	if int64(len(val)) > maxDecodedBytes {
 		return nil, ErrCOWReadCapacity
 	}
-	return out, nil
+	if usedDst {
+		return dst[:oldLen+len(val)], nil
+	}
+	if oldLen == 0 {
+		return val, nil
+	}
+	dst = grow(dst, len(val))
+	copy(dst[oldLen:], val)
+	return dst, nil
 }
 
 // ReadRIDUnverified reads only the record id metadata for a same-process

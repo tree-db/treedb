@@ -368,10 +368,10 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 	if err != nil {
 		return IndexedRowQueryResult{}, err
 	}
-	var rlsCheck func([]byte) (bool, error)
+	var rlsCheck func([]byte, int64) (bool, error)
 	if policy.Enabled && !bypassRLS {
-		rlsCheck = func(rawDoc []byte) (bool, error) {
-			return c.CheckRLSRead(ctx, p, policy, rawDoc)
+		rlsCheck = func(rawDoc []byte, maxMatBytes int64) (bool, error) {
+			return c.CheckRLSReadBounded(ctx, p, policy, rawDoc, maxMatBytes)
 		}
 	}
 	if len(req.Predicates) == 0 {
@@ -491,11 +491,11 @@ func (v *CollectionReadView) queryOrVisitRowsWithIndexes(
 	if err := ctx.Err(); err != nil {
 		return IndexedRowQueryResult{}, err
 	}
-	var rlsCheck func([]byte) (bool, error)
+	var rlsCheck func([]byte, int64) (bool, error)
 	if policy := v.collection.RLSPolicy(); policy.Enabled && !v.rlsBypass {
 		if v.rlsEnforce {
-			rlsCheck = func(rawDoc []byte) (bool, error) {
-				return v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, policy, rawDoc)
+			rlsCheck = func(rawDoc []byte, maxMatBytes int64) (bool, error) {
+				return v.collection.CheckRLSReadBounded(v.rlsCtx, v.rlsPrincipal, policy, rawDoc, maxMatBytes)
 			}
 		} else {
 			p, curPolicy, bypassRLS, err := v.collection.ResolveRLSPrincipal(ctx)
@@ -503,8 +503,8 @@ func (v *CollectionReadView) queryOrVisitRowsWithIndexes(
 				return IndexedRowQueryResult{}, err
 			}
 			if curPolicy.Enabled && !bypassRLS {
-				rlsCheck = func(rawDoc []byte) (bool, error) {
-					return v.collection.CheckRLSRead(ctx, p, curPolicy, rawDoc)
+				rlsCheck = func(rawDoc []byte, maxMatBytes int64) (bool, error) {
+					return v.collection.CheckRLSReadBounded(ctx, p, curPolicy, rawDoc, maxMatBytes)
 				}
 			}
 		}
@@ -576,7 +576,7 @@ func (c *Collection) queryRowsWithIndexesWithOrder(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
-	rlsCheck func([]byte) (bool, error),
+	rlsCheck func([]byte, int64) (bool, error),
 ) (IndexedRowQueryResult, [][]ProjectedScalar, error) {
 	if c.nativeJSON != nil {
 		return c.queryNativeRowsWithIndexes(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
@@ -655,7 +655,7 @@ func (c *Collection) queryNativeRowsWithIndexes(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
-	rlsCheck func([]byte) (bool, error),
+	rlsCheck func([]byte, int64) (bool, error),
 ) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	r, err := c.nativeJSON.Capture(c.name)
 	if err != nil {
@@ -679,7 +679,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
-	rlsCheck func([]byte) (bool, error),
+	rlsCheck func([]byte, int64) (bool, error),
 	visit func(IndexedRowResult) (bool, error),
 ) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	r.mu.Lock()
@@ -1165,7 +1165,7 @@ func (c *Collection) queryLegacyRowsWithIndexes(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
-	rlsCheck func([]byte) (bool, error),
+	rlsCheck func([]byte, int64) (bool, error),
 ) (IndexedRowQueryResult, [][]ProjectedScalar, error) {
 	const maxConcurrentRetries = 32
 	for attempt := 0; attempt < maxConcurrentRetries; attempt++ {
@@ -1189,7 +1189,7 @@ func (c *Collection) queryLegacyRowsWithIndexesOnce(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
-	rlsCheck func([]byte) (bool, error),
+	rlsCheck func([]byte, int64) (bool, error),
 ) (IndexedRowQueryResult, [][]ProjectedScalar, error) {
 	var res IndexedRowQueryResult
 	if err := c.flushBufferedWrites(); err != nil {
@@ -1238,7 +1238,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
-	rlsCheck func([]byte) (bool, error),
+	rlsCheck func([]byte, int64) (bool, error),
 	visit func(IndexedRowResult) (bool, error),
 ) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	// 1. Evaluate all secondary index predicates at this single snapshot.
@@ -1622,7 +1622,7 @@ func projectResolvedPrimaryDocsChunk(
 	orderProjector *RowFieldProjector,
 	orderSlots []ProjectedScalar,
 	numOrderFields int,
-	rlsCheck func([]byte) (bool, error),
+	rlsCheck func([]byte, int64) (bool, error),
 	visit func(IndexedRowResult) (bool, error),
 	res *IndexedRowQueryResult,
 	orderKeys *[][]ProjectedScalar,
@@ -1647,7 +1647,40 @@ func projectResolvedPrimaryDocsChunk(
 			return true, nil
 		}
 		if rlsCheck != nil {
-			allowed, err := rlsCheck(rawDoc)
+			// Charge live source bytes before RLS evaluation and bound any
+			// TemplateV1 JSON materialization inside RLS to remaining headroom
+			// so a compact stored doc cannot expand past MaxMemoryBytes even
+			// when RLS rejects it.
+			if req.ChargeLiveRawBytes != nil && docs[i].chargedBytes == 0 {
+				sz := int64(len(rawDoc))
+				if err := chargeLive(sz); err != nil {
+					releaseDoc(i)
+					return false, err
+				}
+				docs[i].chargedBytes = sz
+			}
+			rlsMatCap := req.MaxDecodeBytes
+			if req.IncludeRawDoc && req.MaxRawDocBytes > 0 && (rlsMatCap <= 0 || req.MaxRawDocBytes < rlsMatCap) {
+				rlsMatCap = req.MaxRawDocBytes
+			}
+			if req.RemainingDecodeBytes != nil {
+				rem, remErr := req.RemainingDecodeBytes()
+				if remErr != nil {
+					releaseDoc(i)
+					return false, remErr
+				}
+				if docs[i].chargedBytes == 0 {
+					rem -= int64(len(rawDoc))
+				}
+				if rem <= 0 {
+					releaseDoc(i)
+					return false, ErrIndexedRawDocBudgetExceeded
+				}
+				if rlsMatCap <= 0 || rem < rlsMatCap {
+					rlsMatCap = rem
+				}
+			}
+			allowed, err := rlsCheck(rawDoc, rlsMatCap)
 			if err != nil {
 				releaseDoc(i)
 				return false, err
@@ -1720,7 +1753,7 @@ func projectResolvedPrimaryDocsChunk(
 				releaseDoc(i)
 				return false, ErrIndexedRawDocBudgetExceeded
 			}
-			if req.ChargeLiveRawBytes != nil {
+			if req.ChargeLiveRawBytes != nil && docs[i].chargedBytes == 0 {
 				sz := int64(len(rawDoc))
 				if err := chargeLive(sz); err != nil {
 					releaseDoc(i)
@@ -1902,7 +1935,7 @@ func (c *Collection) queryRowsWithIndexesLateMaterialized(ctx context.Context, r
 	return out, nil
 }
 
-func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, req IndexedRowQueryRequest, rlsCheck func([]byte) (bool, error)) (IndexedRowQueryResult, error) {
+func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, req IndexedRowQueryRequest, rlsCheck func([]byte, int64) (bool, error)) (IndexedRowQueryResult, error) {
 	if c == nil {
 		return IndexedRowQueryResult{}, errCollectionNil
 	}

@@ -484,7 +484,13 @@ func (c *Collection) rlsDocFormat() DocumentFormat {
 
 // CheckRLSRead evaluates the RLS read policy against doc for principal p.
 func (c *Collection) CheckRLSRead(ctx context.Context, p Principal, policy RLSPolicy, doc []byte) (bool, error) {
-	return c.checkRLSReadWithMaterializer(ctx, p, policy, c.rlsDocFormat(), doc, nil, nil)
+	return c.checkRLSReadWithMaterializerBounded(ctx, p, policy, c.rlsDocFormat(), doc, nil, nil, 0)
+}
+
+// CheckRLSReadBounded evaluates the RLS read policy against doc while capping
+// TemplateV1 JSON materialization to maxMaterializeBytes when > 0.
+func (c *Collection) CheckRLSReadBounded(ctx context.Context, p Principal, policy RLSPolicy, doc []byte, maxMaterializeBytes int64) (bool, error) {
+	return c.checkRLSReadWithMaterializerBounded(ctx, p, policy, c.rlsDocFormat(), doc, nil, nil, maxMaterializeBytes)
 }
 
 func (c *Collection) checkRLSReadWithMaterializer(
@@ -496,10 +502,23 @@ func (c *Collection) checkRLSReadWithMaterializer(
 	mat *StoredDocumentJSONMaterializer,
 	jsonScratch *[]byte,
 ) (bool, error) {
+	return c.checkRLSReadWithMaterializerBounded(ctx, p, policy, format, doc, mat, jsonScratch, 0)
+}
+
+func (c *Collection) checkRLSReadWithMaterializerBounded(
+	ctx context.Context,
+	p Principal,
+	policy RLSPolicy,
+	format DocumentFormat,
+	doc []byte,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+	maxMaterializeBytes int64,
+) (bool, error) {
 	if !policy.Enabled || p.AllowBypass {
 		return true, nil
 	}
-	evalDoc, evalFormat, err := c.materializeRLSDoc(doc, format, mat, jsonScratch)
+	evalDoc, evalFormat, err := c.materializeRLSDocBounded(doc, format, mat, jsonScratch, maxMaterializeBytes)
 	if err != nil {
 		return false, err
 	}
@@ -893,6 +912,16 @@ func (c *Collection) materializeRLSDoc(
 	mat *StoredDocumentJSONMaterializer,
 	jsonScratch *[]byte,
 ) ([]byte, DocumentFormat, error) {
+	return c.materializeRLSDocBounded(doc, format, mat, jsonScratch, 0)
+}
+
+func (c *Collection) materializeRLSDocBounded(
+	doc []byte,
+	format DocumentFormat,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+	maxMaterializeBytes int64,
+) ([]byte, DocumentFormat, error) {
 	if len(doc) == 0 {
 		return doc, format, nil
 	}
@@ -900,6 +929,9 @@ func (c *Collection) materializeRLSDoc(
 		jsonDoc, err := materializeTemplateV1InputEnvelopeJSON(doc)
 		if err != nil {
 			return nil, "", err
+		}
+		if maxMaterializeBytes > 0 && int64(len(jsonDoc)) > maxMaterializeBytes {
+			return nil, "", ErrIndexedRawDocBudgetExceeded
 		}
 		return jsonDoc, DocumentFormatJSON, nil
 	}
@@ -912,7 +944,15 @@ func (c *Collection) materializeRLSDoc(
 			if jsonScratch != nil {
 				dst = (*jsonScratch)[:0]
 			}
-			raw, err := mat.MaterializeJSONInto(dst, doc)
+			var (
+				raw []byte
+				err error
+			)
+			if maxMaterializeBytes > 0 {
+				raw, err = mat.MaterializeJSONIntoWithMaxBytes(dst, doc, maxMaterializeBytes)
+			} else {
+				raw, err = mat.MaterializeJSONInto(dst, doc)
+			}
 			if err != nil {
 				return nil, "", err
 			}
@@ -929,7 +969,12 @@ func (c *Collection) materializeRLSDoc(
 			return nil, "", err
 		}
 		defer func() { _ = oneShot.Close() }()
-		raw, err := oneShot.MaterializeJSONInto(nil, doc)
+		var raw []byte
+		if maxMaterializeBytes > 0 {
+			raw, err = oneShot.MaterializeJSONIntoWithMaxBytes(nil, doc, maxMaterializeBytes)
+		} else {
+			raw, err = oneShot.MaterializeJSONInto(nil, doc)
+		}
 		if err != nil {
 			return nil, "", err
 		}

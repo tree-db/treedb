@@ -2412,6 +2412,23 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		}
 	}
 
+	if maxMem > 0 {
+		req.MaxDecodeBytes = maxMem
+		req.ChargeLiveRawBytes = chargeShared
+		req.RemainingDecodeBytes = func() (int64, error) {
+			rem := maxMem - sharedMem.Load()
+			if rem <= 0 && reclaimIdleRowArena != nil && reclaimIdleRowArena() {
+				rem = maxMem - sharedMem.Load()
+			}
+			if rem <= 0 {
+				return 0, ErrMemoryLimitExceeded
+			}
+			return rem, nil
+		}
+		if cp.scanNeedsRawDoc {
+			req.MaxRawDocBytes = maxMem
+		}
+	}
 	var (
 		res       collections.IndexedRowQueryResult
 		resLoaded bool
@@ -2432,22 +2449,6 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		stats.IndexCandidates = res.Diagnostics.IndexCandidates
 		stats.PrimaryDocsRead = res.Diagnostics.RowsFetched
 		stats.RowsExamined = res.Diagnostics.RowsFetched
-	} else if maxMem > 0 {
-		req.MaxDecodeBytes = maxMem
-		req.ChargeLiveRawBytes = chargeShared
-		req.RemainingDecodeBytes = func() (int64, error) {
-			rem := maxMem - sharedMem.Load()
-			if rem <= 0 && reclaimIdleRowArena != nil && reclaimIdleRowArena() {
-				rem = maxMem - sharedMem.Load()
-			}
-			if rem <= 0 {
-				return 0, ErrMemoryLimitExceeded
-			}
-			return rem, nil
-		}
-		if cp.scanNeedsRawDoc {
-			req.MaxRawDocBytes = maxMem
-		}
 	}
 
 	var extraPrimaryReads int64

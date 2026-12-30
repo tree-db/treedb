@@ -6142,10 +6142,10 @@ func (t *radixPartTable) decodeChunkWords(chunk []byte) ([]uint64, error) {
 				return nil, errRadixPartitionTooLarge
 			}
 		}
-		// Reserve peak overlap (old + new wordsScratch coexisting until replaced)
-		// when shared-budgeted, and drop undersized pooled scratch before
-		// allocating its replacement so old+new buffers do not coexist in L2.
-		if err := t.ensureSharedBudget(t.memBytes() + newBytes); err != nil {
+		// Because old wordsScratch is discarded before allocating its replacement,
+		// reserve only the post-replacement size (memBytes - oldBytes + newBytes)
+		// and keep the old slice intact if reservation fails.
+		if err := t.ensureSharedBudget(t.memBytes() - oldBytes + newBytes); err != nil {
 			return nil, err
 		}
 		t.wordsScratch = nil
@@ -11072,7 +11072,8 @@ func (s *radixL2SubSplitter) prepareWithBudget(k, estPerSub int, budget *radixPh
 	return true
 }
 
-func (s *radixL2SubSplitter) growSubBuf(dst []byte, need int) ([]byte, error) {
+func (s *radixL2SubSplitter) growSubBuf(sp int, need int) ([]byte, error) {
+	dst := s.bufs[sp]
 	curCap := cap(dst)
 	var newCap int
 	if curCap >= 64<<10 {
@@ -11089,12 +11090,14 @@ func (s *radixL2SubSplitter) growSubBuf(dst []byte, need int) ([]byte, error) {
 	newCap = (newCap + 63) &^ 63
 	if s.budget != nil || s.budgetMax > 0 {
 		// Reserve the new backing array BEFORE allocating it while dst is
-		// still live, then refund dst's capacity immediately after copy.
+		// still live, publish the replacement into s.bufs[sp] so the old array
+		// is no longer reachable, and only then refund dst's capacity.
 		if !s.reserve(int64(newCap)) {
 			return dst, errRadixL2BudgetExceeded
 		}
 		nb := make([]byte, len(dst), newCap)
 		copy(nb, dst)
+		s.bufs[sp] = nb
 		if curCap > 0 {
 			s.refund(int64(curCap))
 		}
@@ -11102,6 +11105,7 @@ func (s *radixL2SubSplitter) growSubBuf(dst []byte, need int) ([]byte, error) {
 	}
 	nb := make([]byte, len(dst), newCap)
 	copy(nb, dst)
+	s.bufs[sp] = nb
 	return nb, nil
 }
 
@@ -11322,7 +11326,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 						dLen := len(dst)
 						if dLen+32 > cap(dst) {
 							var err error
-							dst, err = s.growSubBuf(dst, 32)
+							dst, err = s.growSubBuf(sp, 32)
 							if err != nil {
 								return err
 							}
@@ -11340,7 +11344,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 						dLen := len(dst)
 						if dLen+preFixed > cap(dst) {
 							var err error
-							dst, err = s.growSubBuf(dst, preFixed)
+							dst, err = s.growSubBuf(sp, preFixed)
 							if err != nil {
 								return err
 							}
@@ -11358,7 +11362,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 					dLen := len(dst)
 					if dLen+40 > cap(dst) {
 						var err error
-						dst, err = s.growSubBuf(dst, 40)
+						dst, err = s.growSubBuf(sp, 40)
 						if err != nil {
 							return err
 						}
@@ -11385,7 +11389,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 						dLen := len(dst)
 						if dLen+preFixed > cap(dst) {
 							var err error
-							dst, err = s.growSubBuf(dst, preFixed)
+							dst, err = s.growSubBuf(sp, preFixed)
 							if err != nil {
 								return err
 							}
@@ -11403,7 +11407,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 					dLen := len(dst)
 					if dLen+32 > cap(dst) {
 						var err error
-						dst, err = s.growSubBuf(dst, 32)
+						dst, err = s.growSubBuf(sp, 32)
 						if err != nil {
 							return err
 						}
@@ -11430,7 +11434,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 						dLen := len(dst)
 						if dLen+preFixed > cap(dst) {
 							var err error
-							dst, err = s.growSubBuf(dst, preFixed)
+							dst, err = s.growSubBuf(sp, preFixed)
 							if err != nil {
 								return err
 							}
@@ -11448,7 +11452,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 					dLen := len(dst)
 					if dLen+24 > cap(dst) {
 						var err error
-						dst, err = s.growSubBuf(dst, 24)
+						dst, err = s.growSubBuf(sp, 24)
 						if err != nil {
 							return err
 						}
@@ -11496,7 +11500,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 							dLen := len(dst)
 							if dLen+8 > cap(dst) {
 								var err error
-								dst, err = s.growSubBuf(dst, 8)
+								dst, err = s.growSubBuf(sp, 8)
 								if err != nil {
 									return err
 								}
@@ -11529,7 +11533,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 								dLen := len(dst)
 								if dLen+8 > cap(dst) {
 									var err error
-									dst, err = s.growSubBuf(dst, 8)
+									dst, err = s.growSubBuf(sp, 8)
 									if err != nil {
 										finalizeRawSubBlocks()
 										return err
@@ -11550,7 +11554,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 						dLen := len(dst)
 						if dLen+preFixed > cap(dst) {
 							var err error
-							dst, err = s.growSubBuf(dst, preFixed)
+							dst, err = s.growSubBuf(sp, preFixed)
 							if err != nil {
 								return err
 							}
@@ -11568,7 +11572,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 					dLen := len(dst)
 					if dLen+16 > cap(dst) {
 						var err error
-						dst, err = s.growSubBuf(dst, 16)
+						dst, err = s.growSubBuf(sp, 16)
 						if err != nil {
 							return err
 						}
@@ -11615,7 +11619,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 			dLen := len(dst)
 			if dLen+recBytes > cap(dst) {
 				var err error
-				dst, err = s.growSubBuf(dst, recBytes)
+				dst, err = s.growSubBuf(sp, recBytes)
 				if err != nil {
 					return err
 				}
@@ -11659,7 +11663,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 			dLen := len(dst)
 			if dLen+recLen > cap(dst) {
 				var err error
-				dst, err = s.growSubBuf(dst, recLen)
+				dst, err = s.growSubBuf(sp, recLen)
 				if err != nil {
 					return err
 				}
@@ -11693,7 +11697,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 				dLen := len(dst)
 				if dLen+recLen > cap(dst) {
 					var err error
-					dst, err = s.growSubBuf(dst, recLen)
+					dst, err = s.growSubBuf(sp, recLen)
 					if err != nil {
 						return err
 					}
@@ -11713,7 +11717,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 				dLen := len(dst)
 				if dLen+recLen > cap(dst) {
 					var err error
-					dst, err = s.growSubBuf(dst, recLen)
+					dst, err = s.growSubBuf(sp, recLen)
 					if err != nil {
 						return err
 					}
@@ -11736,7 +11740,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 			dLen := len(dst)
 			if dLen+recLen > cap(dst) {
 				var err error
-				dst, err = s.growSubBuf(dst, recLen)
+				dst, err = s.growSubBuf(sp, recLen)
 				if err != nil {
 					return err
 				}
@@ -11776,7 +11780,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 		dLen := len(dst)
 		if dLen+recLen > cap(dst) {
 			var err error
-			dst, err = s.growSubBuf(dst, recLen)
+			dst, err = s.growSubBuf(sp, recLen)
 			if err != nil {
 				return err
 			}

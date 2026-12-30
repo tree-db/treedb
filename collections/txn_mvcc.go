@@ -5216,6 +5216,167 @@ func (tx *Transaction) GetInto(collectionName string, documentID []byte, dst []b
 //
 // The callback runs while holding the transaction lock and must not call other
 // methods on the same Transaction.
+// TransactionCollectionScan is a cursor for streaming bounded pages from a
+// transaction-visible collection view while preserving preexisting staged puts
+// and deletes without copying or sorting writes staged after cursor creation.
+type TransactionCollectionScan struct {
+	tx             *Transaction
+	collectionName string
+	staged         []txnStagedWrite
+	stagedIdx      int
+	afterID        []byte
+	done           bool
+}
+
+// BeginCollectionScan opens a cursor over the collection's visible rows at the
+// current transaction state (merging the pinned snapshot with preexisting
+// staged writes sorted once up front). Subsequent StagePatchDocuments calls on
+// completed pages do not force re-copying or re-sorting staged writes.
+func (tx *Transaction) BeginCollectionScan(collectionName string) (*TransactionCollectionScan, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return nil, ErrTxnClosed
+	}
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
+	if err != nil {
+		return nil, err
+	}
+	st.scanned = true
+
+	var staged []txnStagedWrite
+	if len(st.writes) > 0 {
+		staged = make([]txnStagedWrite, 0, len(st.writes))
+		for _, w := range st.writes {
+			staged = append(staged, w)
+		}
+		sort.Slice(staged, func(i, j int) bool {
+			return bytes.Compare(staged[i].docID, staged[j].docID) < 0
+		})
+	}
+	return &TransactionCollectionScan{
+		tx:             tx,
+		collectionName: collectionName,
+		staged:         staged,
+	}, nil
+}
+
+// NextPage emits up to maxDocuments visible rows strictly after the previous
+// page's last emitted document ID and returns whether more rows remain.
+func (s *TransactionCollectionScan) NextPage(maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	if s == nil || s.tx == nil {
+		return false, ErrTxnClosed
+	}
+	if s.done {
+		return false, nil
+	}
+	if maxDocuments <= 0 {
+		return false, errors.New("collections: max documents must be positive")
+	}
+	if fn == nil {
+		return false, errors.New("collections: scan callback is nil")
+	}
+	tx := s.tx
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return false, ErrTxnClosed
+	}
+	st, err := tx.ensureCollectionWithModeLocked(s.collectionName, true)
+	if err != nil {
+		return false, err
+	}
+	st.scanned = true
+
+	// Advance cursor past any preexisting staged writes at or before s.afterID
+	// in O(1) amortized time across pages.
+	if len(s.afterID) > 0 {
+		for s.stagedIdx < len(s.staged) && bytes.Compare(s.staged[s.stagedIdx].docID, s.afterID) <= 0 {
+			s.stagedIdx++
+		}
+	}
+	stagedIdx := s.stagedIdx
+	emitted := 0
+	truncated := false
+	stopped := false
+
+	emitRecord := func(id, doc []byte) (bool, error) {
+		if emitted >= maxDocuments {
+			truncated = true
+			stopped = true
+			return false, nil
+		}
+		if tx.shouldTrackReadsLocked() {
+			tx.recordReadLocked(st, id)
+		}
+		emitted++
+		s.afterID = append(s.afterID[:0], id...)
+		cont, cbErr := fn(DocumentRecord{
+			ID:       append([]byte(nil), id...),
+			Document: cloneTxnDocumentBytes(doc),
+		})
+		if cbErr != nil {
+			stopped = true
+			return false, cbErr
+		}
+		if !cont {
+			stopped = true
+			return false, nil
+		}
+		return true, nil
+	}
+
+	visitSnapshot := func(rec DocumentRecord) (bool, error) {
+		for stagedIdx < len(s.staged) && bytes.Compare(s.staged[stagedIdx].docID, rec.ID) < 0 {
+			w := s.staged[stagedIdx]
+			if w.op == txnOpPut {
+				cont, cbErr := emitRecord(w.docID, w.document)
+				if cbErr != nil || !cont {
+					return false, cbErr
+				}
+			}
+			stagedIdx++
+		}
+		if stagedIdx < len(s.staged) && bytes.Equal(s.staged[stagedIdx].docID, rec.ID) {
+			w := s.staged[stagedIdx]
+			if w.op == txnOpDelete {
+				stagedIdx++
+				return true, nil
+			}
+			cont, cbErr := emitRecord(w.docID, w.document)
+			if cbErr != nil || !cont {
+				return false, cbErr
+			}
+			stagedIdx++
+			return true, nil
+		}
+		return emitRecord(rec.ID, rec.Document)
+	}
+
+	if err := tx.scanViewAfterLocked(st, s.afterID, visitSnapshot); err != nil {
+		return false, err
+	}
+
+	for !stopped && stagedIdx < len(s.staged) {
+		w := s.staged[stagedIdx]
+		if w.op == txnOpPut {
+			cont, cbErr := emitRecord(w.docID, w.document)
+			if cbErr != nil {
+				return false, cbErr
+			}
+			if !cont {
+				break
+			}
+		}
+		stagedIdx++
+	}
+
+	if !truncated {
+		s.done = true
+	}
+	return truncated, nil
+}
+
 func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
 	return tx.ScanAfter(collectionName, nil, maxDocuments, fn)
 }
@@ -5241,11 +5402,13 @@ func (tx *Transaction) ScanAfter(collectionName string, afterID []byte, maxDocum
 	}
 	st.scanned = true
 
-	// Collect sorted staged writes for this collection (if any).
+	// Collect only sorted staged writes strictly after afterID (if any).
 	var staged []txnStagedWrite
 	if len(st.writes) > 0 {
-		staged = make([]txnStagedWrite, 0, len(st.writes))
 		for _, w := range st.writes {
+			if len(afterID) > 0 && bytes.Compare(w.docID, afterID) <= 0 {
+				continue
+			}
 			staged = append(staged, w)
 		}
 		sort.Slice(staged, func(i, j int) bool {
@@ -5257,11 +5420,6 @@ func (tx *Transaction) ScanAfter(collectionName string, afterID []byte, maxDocum
 	truncated := false
 	stopped := false
 	stagedIdx := 0
-	if len(afterID) > 0 {
-		for stagedIdx < len(staged) && bytes.Compare(staged[stagedIdx].docID, afterID) <= 0 {
-			stagedIdx++
-		}
-	}
 
 	emitRecord := func(id, doc []byte) (bool, error) {
 		if emitted >= maxDocuments {

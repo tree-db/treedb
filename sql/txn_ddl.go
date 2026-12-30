@@ -3368,13 +3368,18 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 		defer func() { _ = mat.Close() }()
 	}
 
-	// Process bounded pages from the transaction-visible scan so even large
-	// tables avoid full-table temporary buffers. Release tx.mu after each page
-	// BEFORE evaluating defaults or CHECK expressions (which may call catalog
-	// functions like to_regclass that re-acquire tx.mu). Take an internal
-	// savepoint lazily before staging the first modified batch so any later
-	// validation error rolls back all staged writes atomically.
+	// Process bounded pages via a cursor that snapshots preexisting staged
+	// writes once up front so subsequent StagePatchDocuments batches never
+	// force re-copying or re-sorting accumulated backfill writes. Release tx.mu
+	// after each page BEFORE evaluating defaults or CHECK expressions (which
+	// may call catalog functions like to_regclass that re-acquire tx.mu). Take
+	// an internal savepoint lazily before staging the first modified batch so
+	// any later validation error rolls back all staged writes atomically.
 	const alterDocPageSize = 1024
+	scanCursor, err := c.activeTx.BeginCollectionScan(table)
+	if err != nil {
+		return err
+	}
 	type scannedAlterDoc struct {
 		id      []byte
 		baseDoc []byte
@@ -3382,7 +3387,6 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	pageDocs := make([]scannedAlterDoc, 0, alterDocPageSize)
 	batchChanged := make([]collections.DocumentRecord, 0, alterDocPageSize)
 	var (
-		afterID            []byte
 		savepointName      string
 		savedStagedTplJSON map[string][]byte
 	)
@@ -3413,7 +3417,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			return err
 		}
 		pageDocs = pageDocs[:0]
-		truncated, err := c.activeTx.ScanAfter(table, afterID, alterDocPageSize, func(rec collections.DocumentRecord) (bool, error) {
+		truncated, err := scanCursor.NextPage(alterDocPageSize, func(rec collections.DocumentRecord) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -3433,7 +3437,6 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 		if len(pageDocs) == 0 {
 			break
 		}
-		afterID = append(afterID[:0], pageDocs[len(pageDocs)-1].id...)
 
 		batchChanged = batchChanged[:0]
 		for _, item := range pageDocs {

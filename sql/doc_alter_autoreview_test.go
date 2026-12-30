@@ -4141,11 +4141,20 @@ func TestAutoreview6562586012_BSONExactJSONDefaultsStreamingAlterAndJSONNullDoma
 			t.Fatalf("autocommit failed ALTER leaked partial backfill: count=(%d, %v)", untouched, err)
 		}
 
-		// Transactional success (>1024 rows) with read-your-own-writes before commit.
+		// Transactional success (>1024 rows) with preexisting in-tx puts AND deletes
+		// across page boundaries plus read-your-own-writes before commit.
 		seedTable(t, "ar_stream_tx_ok", false)
 		txOK, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatalf("BeginTx ok: %v", err)
+		}
+		if _, err := txOK.ExecContext(ctx, `DELETE FROM ar_stream_tx_ok WHERE _id = '00001100'`); err != nil {
+			_ = txOK.Rollback()
+			t.Fatalf("pre-ALTER DELETE in txOK: %v", err)
+		}
+		if _, err := txOK.ExecContext(ctx, `INSERT INTO ar_stream_tx_ok (id) VALUES (99999)`); err != nil {
+			_ = txOK.Rollback()
+			t.Fatalf("pre-ALTER INSERT in txOK: %v", err)
 		}
 		if _, err := txOK.ExecContext(ctx, `ALTER TABLE ar_stream_tx_ok ADD COLUMN tag ar_stream_tag_v2`); err != nil {
 			_ = txOK.Rollback()
@@ -4154,6 +4163,11 @@ func TestAutoreview6562586012_BSONExactJSONDefaultsStreamingAlterAndJSONNullDoma
 		if err := txOK.QueryRowContext(ctx, `SELECT COUNT(*) FROM ar_stream_tx_ok WHERE tag = 'v2'`).Scan(&cnt); err != nil || cnt != totalRows {
 			_ = txOK.Rollback()
 			t.Fatalf("in-tx streaming count = (%d, %v), want (%d, nil)", cnt, err, totalRows)
+		}
+		var insertedTag string
+		if err := txOK.QueryRowContext(ctx, `SELECT tag FROM ar_stream_tx_ok WHERE id = 99999`).Scan(&insertedTag); err != nil || insertedTag != "v2" {
+			_ = txOK.Rollback()
+			t.Fatalf("in-tx preexisting insert tag = (%q, %v), want ('v2', nil)", insertedTag, err)
 		}
 		if err := txOK.Commit(); err != nil {
 			t.Fatalf("Commit txOK: %v", err)

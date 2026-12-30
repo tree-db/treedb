@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -897,6 +898,84 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		frames, err := ScanCommandFramesV2(path, Options{})
 		if err != nil {
 			t.Fatalf("ScanCommandFramesV2 after short pre-wave flush rollback: %v", err)
+		}
+		if len(frames) != 0 {
+			t.Fatalf("expected 0 recovered frames, got %d", len(frames))
+		}
+	})
+
+	t.Run("dual_buffer_bw_and_commandBuf_short_flush_no_extend", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{
+			DeferredCommandBufferSize: 4096,
+		})
+		path := j.Path()
+
+		// Populate BOTH w.bw (via AppendCommandV2) AND w.commandBuf (via
+		// AppendCommandV2Buffered), then trigger flushBufferedCommandFrames
+		// inside AppendCommandWaveV2 with a short underlying writer.
+		simErr := errors.New("simulated short dual-buffer flush")
+		j.writer.bw = bufio.NewWriterSize(&partialStoreIDWriter{
+			f:     j.writer.f,
+			limit: 16,
+			err:   simErr,
+		}, 4096)
+
+		prior := makeWaveTestItems(t, 1, 64, CommandDurabilityRelaxed)[0]
+		priorEnv := prior.Env
+		priorEnv.LSN = 1
+		if err := j.writer.AppendCommandV2(priorEnv); err != nil {
+			t.Fatalf("buffer prior frame in w.bw: %v", err)
+		}
+		if j.writer.bw.Buffered() == 0 {
+			t.Fatal("expected bytes buffered in w.bw")
+		}
+
+		bufItem := makeWaveTestItems(t, 1, 64, CommandDurabilityRelaxed)[0]
+		bufEnv := bufItem.Env
+		bufEnv.LSN = 2
+		plan, err := prepareCommandFrameV2EncodingWithTrustOptions(bufEnv, bufItem.TrustedPayload, bufItem.TrustedNoExternalRIDs)
+		if err != nil {
+			t.Fatalf("prepare bufEnv: %v", err)
+		}
+		total := segmentHeaderSize + plan.total
+		off, err := j.writer.reserveCommandBufferSpace(total)
+		if err != nil {
+			t.Fatalf("reserveCommandBufferSpace: %v", err)
+		}
+		dst := j.writer.commandBuf[off : off+total]
+		binary.LittleEndian.PutUint32(dst[0:4], uint32(plan.total))
+		plan.encodeHeaderTo(dst[segmentHeaderSize : segmentHeaderSize+commandFrameHeaderSize])
+		copy(dst[segmentHeaderSize+commandFrameHeaderSize:], plan.env.Payload)
+		if len(j.writer.commandBuf) == 0 {
+			t.Fatal("expected bytes buffered in w.commandBuf")
+		}
+
+		items := makeWaveTestItems(t, 2, 64, CommandDurabilityRelaxed)
+		res, err := j.AppendCommandWaveV2(items, false, nil)
+		if !errors.Is(err, simErr) {
+			t.Fatalf("expected %v, got res=%+v err=%v", simErr, res, err)
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			t.Fatalf("stat segment: %v", statErr)
+		}
+		if info.Size() != 0 {
+			t.Fatalf("segment size = %d after short dual-buffer flush, want 0 (must not zero-extend)", info.Size())
+		}
+		_ = j.Close()
+
+		reopened, err := OpenCommandJournal(dir, CommandJournalOptions{})
+		if err != nil {
+			t.Fatalf("reopen after dual-buffer short flush rollback: %v", err)
+		}
+		_ = reopened.Close()
+		frames, err := ScanCommandFramesV2(path, Options{})
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2 after dual-buffer short flush rollback: %v", err)
 		}
 		if len(frames) != 0 {
 			t.Fatalf("expected 0 recovered frames, got %d", len(frames))

@@ -1791,30 +1791,7 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
-	preStoreIDSize := w.size
-	preStoreIDWritten := w.streamStoreIDWritten
-	preStoreIDStreamBytes := w.streamWrittenBytes
-	preFlushBuffered := int64(w.bw.Buffered())
-	if err := w.ensureStreamStoreIDHeader(); err != nil {
-		return err
-	}
-	if err := w.bw.Flush(); err != nil {
-		if !preStoreIDWritten && w.streamStoreIDWritten {
-			// Roll back uncommitted StoreID metadata so poisonCommandBuffer
-			// truncates back to preStoreIDSize instead of extending a torn
-			// StoreID record with zero padding (ErrCorrupt on reopen).
-			w.size = preStoreIDSize
-			w.streamWrittenBytes = preStoreIDStreamBytes
-			w.streamStoreIDWritten = false
-		}
-		if preFlushBuffered > 0 {
-			// Also roll back previously buffered (un-flushed) frame bytes so
-			// poisonCommandBuffer never zero-extends past a short flush.
-			rollback := max(int64(0), preStoreIDSize-preFlushBuffered)
-			if rollback < w.size {
-				w.size = rollback
-			}
-		}
+	if err := w.flushStreamBufioWithRollback(); err != nil {
 		return err
 	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
@@ -1877,30 +1854,7 @@ func (w *Writer) appendStreamCommandV2Wave(plans []commandFrameV2Encoding) error
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
-	preStoreIDSize := w.size
-	preStoreIDWritten := w.streamStoreIDWritten
-	preStoreIDStreamBytes := w.streamWrittenBytes
-	preFlushBuffered := int64(w.bw.Buffered())
-	if err := w.ensureStreamStoreIDHeader(); err != nil {
-		return err
-	}
-	if err := w.bw.Flush(); err != nil {
-		if !preStoreIDWritten && w.streamStoreIDWritten {
-			// Roll back uncommitted StoreID metadata so poisonCommandBuffer
-			// truncates back to preStoreIDSize instead of extending a torn
-			// StoreID record with zero padding (ErrCorrupt on reopen).
-			w.size = preStoreIDSize
-			w.streamWrittenBytes = preStoreIDStreamBytes
-			w.streamStoreIDWritten = false
-		}
-		if preFlushBuffered > 0 {
-			// Also roll back previously buffered (un-flushed) frame bytes so
-			// poisonCommandBuffer never zero-extends past a short flush.
-			rollback := max(int64(0), preStoreIDSize-preFlushBuffered)
-			if rollback < w.size {
-				w.size = rollback
-			}
-		}
+	if err := w.flushStreamBufioWithRollback(); err != nil {
 		return err
 	}
 	const hdrBytes = segmentHeaderSize + commandFrameHeaderSize
@@ -2878,11 +2832,8 @@ func (w *Writer) flushBufferedCommandFrames() error {
 	if w.f == nil && w.dstFile == nil {
 		return w.poisonCommandBuffer(errors.New("commitlog: nil writer"))
 	}
-	if err := w.ensureStreamStoreIDHeader(); err != nil {
-		return w.poisonCommandBuffer(err)
-	}
 	if w.cipher != nil {
-		if err := w.bw.Flush(); err != nil {
+		if err := w.flushStreamBufioWithRollback(); err != nil {
 			return w.poisonCommandBuffer(err)
 		}
 		for off := 0; off < len(w.commandBuf); {
@@ -2937,7 +2888,7 @@ func (w *Writer) flushBufferedCommandFrames() error {
 		binary.LittleEndian.PutUint32(w.commandBuf[off+4:off+8], crc.Checksum(frame))
 		off = frameEnd
 	}
-	if err := w.bw.Flush(); err != nil {
+	if err := w.flushStreamBufioWithRollback(); err != nil {
 		return w.poisonCommandBuffer(err)
 	}
 	flushed := len(w.commandBuf)
@@ -2946,6 +2897,39 @@ func (w *Writer) flushBufferedCommandFrames() error {
 	}
 	w.size += int64(flushed)
 	w.trimCommandBufferAfterFlush()
+	return nil
+}
+
+// flushStreamBufioWithRollback ensures the stream StoreID header (if needed)
+// and flushes w.bw. On error it rolls back uncommitted StoreID metadata and any
+// previously buffered (un-flushed) frame bytes from w.size so
+// poisonCommandBuffer truncates back to the last complete flushed boundary
+// instead of zero-extending a short write.
+func (w *Writer) flushStreamBufioWithRollback() error {
+	preStoreIDSize := w.size
+	preStoreIDWritten := w.streamStoreIDWritten
+	preStoreIDStreamBytes := w.streamWrittenBytes
+	preFlushBuffered := int64(w.bw.Buffered())
+	rollback := func() {
+		if !preStoreIDWritten && w.streamStoreIDWritten {
+			w.size = preStoreIDSize
+			w.streamWrittenBytes = preStoreIDStreamBytes
+			w.streamStoreIDWritten = false
+		}
+		if preFlushBuffered > 0 {
+			if target := max(int64(0), preStoreIDSize-preFlushBuffered); target < w.size {
+				w.size = target
+			}
+		}
+	}
+	if err := w.ensureStreamStoreIDHeader(); err != nil {
+		rollback()
+		return err
+	}
+	if err := w.bw.Flush(); err != nil {
+		rollback()
+		return err
+	}
 	return nil
 }
 

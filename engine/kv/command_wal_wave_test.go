@@ -470,6 +470,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 	})
 
 	t.Run("record_assigned_error_poisons_group_and_cancels_spares", func(t *testing.T) {
+		if !commitlog.NativeWritevSupported() && !commitlog.FixedWALCreationSupported() {
+			t.Skip("vectored command WAL wave unsupported on this platform")
+		}
 		opts := OptionsFor(ProfileCommandWALDurable, t.TempDir())
 		opts.MemtableMode = "cow_btree"
 		opts.FlushThreshold = 64 << 20
@@ -916,6 +919,9 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 }
 
 func TestRegisterPublicCommandWALNativeWave_PostAssignFailurePoisonsGroup(t *testing.T) {
+	if !commitlog.NativeWritevSupported() && !commitlog.FixedWALCreationSupported() {
+		t.Skip("vectored command WAL wave unsupported on this platform")
+	}
 	w10_5_RegisterNoopNativeCommand()
 	opts := OptionsFor(ProfileCommandWALDurable, t.TempDir())
 	opts.MemtableMode = "cow_btree"

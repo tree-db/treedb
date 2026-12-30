@@ -13,6 +13,8 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24801,7 +24803,7 @@ func scatterDenseI64StrCodes[C ~int64 | ~uint32](
 	)
 	if hasPreHashes {
 		preHashes = preHashes[:uDict]
-	} else {
+	} else if !filtered || len(matched) >= 64 || int(uDict) <= len(matched)*4 {
 		dHashes, dGen, dCurGen, useDictHash = w.prepareDictHashes(int(uDict), budget)
 	}
 	cursors := w.initVarCursors(partLimit)
@@ -25411,7 +25413,7 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 	)
 	if hasPreHashes {
 		preHashes = preHashes[:uDict]
-	} else {
+	} else if !filtered || len(matched) >= 64 || int(uDict) <= len(matched)*4 {
 		dHashes, dGen, dCurGen, useDictHash = w.prepareDictHashes(int(uDict), budget)
 	}
 	cursors := w.initVarCursors(partLimit)
@@ -26374,6 +26376,21 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, error) {
+	var scanCount atomic.Int64
+	return cp.tryExecColumnarRadixGroupByWithScanCount(ctx, workers, maxMem, maxScan, &scanCount, stats)
+}
+
+func (cp *CompiledPlan) tryExecColumnarRadixGroupByWithScanCount(
+	ctx context.Context,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	scanCount *atomic.Int64,
+	stats *ExecutionStats,
+) ([]Row, bool, error) {
+	if scanCount == nil {
+		scanCount = new(atomic.Int64)
+	}
 	plan, ok := cp.compileRadixGroupByPlan()
 	if !ok {
 		return nil, false, nil
@@ -26409,38 +26426,439 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 
 	sampleParts := chooseRadixSampleParts(numParts, mode, cp.havingExpr, keep)
 	if sampleParts > 0 {
-		rows, used, enough, err := cp.execRadixGroupByPass(
+		rows, used, enough, err := cp.execRadixGroupByPassWithScanCount(
 			ctx, plan, workers, maxMem, maxScan,
 			numParts, workerBufBytes, sampleParts,
-			mode, keep, offset, false, stats,
+			mode, keep, offset, false, scanCount, stats,
 		)
 		if err != nil || !used || enough {
 			return rows, used, err
 		}
 		// Sampled partitions yielded < offset+limit groups while matching rows
-		// existed: fall back cleanly to a full scan over all numParts partitions.
-		rows, used, _, err = cp.execRadixGroupByPass(
+		// existed: fall back cleanly to a full scan over all numParts partitions,
+		// carrying the same cumulative scanCount and MaxScanDocs budget.
+		rows, used, _, err = cp.execRadixGroupByPassWithScanCount(
 			ctx, plan, workers, maxMem, maxScan,
 			numParts, workerBufBytes, 0,
-			mode, keep, offset, true, stats,
+			mode, keep, offset, true, scanCount, stats,
 		)
 		return rows, used, err
 	}
 
-	rows, used, _, err := cp.execRadixGroupByPass(
+	rows, used, _, err := cp.execRadixGroupByPassWithScanCount(
 		ctx, plan, workers, maxMem, maxScan,
 		numParts, workerBufBytes, 0,
-		mode, keep, offset, false, stats,
+		mode, keep, offset, false, scanCount, stats,
 	)
 	return rows, used, err
 }
 
-// granuleHasLeadingKeySample reports whether any visible row in batch has a
-// leading int64 key k0 whose hash lands in the leading-key sample partition
-// range [0, leadSampleLimit). Fails open (returns true) if colSlot is not a
-// materialized ProjectedColumnInt64 so the batch callback can trigger clean
-// fallback.
+type radixLeadSampleTestStats struct {
+	usedValueSet        bool
+	sampleSize          int
+	contiguous          bool
+	populateDictHashes  bool
+	partsTotal          int64
+	partsPruned         int64
+	granulesScanned     int64
+	granulesPruned      int64
+	preFilterGranPruned int64
+	probeChunkCap       int
+	probeMaxChunkLen    int
+	probeMaxBatchRows   int
+}
+
+type radixLeadProbeMeta struct {
+	chunkCap     int
+	maxChunkLen  int
+	maxBatchRows int
+	rowsExamined int64
+}
+
+var radixLeadSampleStatsHook atomic.Pointer[func(radixLeadSampleTestStats)]
+var radixForceFallbackAfterScan atomic.Bool
+
+var errRadixSampleProbeDone = errors.New("query: radix leading-key sample probe done")
+
+// radixLeadKeySample describes the leading int64 key sampling predicate used
+// during Phase 1 for unordered GROUP BY k0, ... LIMIT K (no ORDER BY, no
+// HAVING, no DISTINCT).
+//
+// Two modes are supported:
+//   - Value-set mode (useValueSet == true): matches rows whose non-null k0 is
+//     an exact member of the sorted, deduplicated slice values (len <= 64,
+//     minVal = values[0], maxVal = values[len-1]). Because the exact value set
+//     is also pushed via ZonePredicates (Eq / Gte+Lte / In), parts and granules
+//     whose [Min, Max] are disjoint from values are pruned before decoding k0
+//     or secondary columns, and surviving granules still prune via
+//     PreFilterGranule before decoding secondary string columns/dictionaries.
+//   - Hash mode (useValueSet == false): matches rows whose leading-key hash
+//     fmix64(k0)>>leadShift < leadSampleLimit (and NULLs when radixHashInt64
+//     hashes NULL into [0, leadSampleLimit)).
+type radixLeadKeySample struct {
+	useValueSet     bool
+	contiguous      bool
+	values          []int64
+	minVal          int64
+	maxVal          int64
+	leadShift       uint
+	leadSampleLimit uint64
+}
+
+func (s *radixLeadKeySample) allowsNull() bool {
+	if s.useValueSet {
+		return false
+	}
+	return radixHashInt64(0, true, 0)>>s.leadShift < s.leadSampleLimit
+}
+
+// containsInRange reports whether k0 (already known to satisfy
+// s.minVal <= k0 <= s.maxVal) belongs to s.values.
+func (s *radixLeadKeySample) containsInRange(k0 int64) bool {
+	if s.contiguous || k0 == s.minVal || k0 == s.maxVal {
+		return true
+	}
+	vals := s.values
+	lo, hi := 1, len(vals)-1
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if vals[mid] < k0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(vals) && vals[lo] == k0
+}
+
+func (s *radixLeadKeySample) containsInt64(k0 int64) bool {
+	if !s.useValueSet {
+		return fmix64(uint64(k0))>>s.leadShift < s.leadSampleLimit
+	}
+	if k0 < s.minVal || k0 > s.maxVal {
+		return false
+	}
+	return s.containsInRange(k0)
+}
+
+// zonePredicates returns exact conjunctive zone predicates restricting colName
+// to s.values without integer overflow (safe for math.MinInt64/math.MaxInt64).
+func (s *radixLeadKeySample) zonePredicates(colName string) []collections.ColumnZonePredicate {
+	if !s.useValueSet || len(s.values) == 0 {
+		return nil
+	}
+	if len(s.values) == 1 {
+		return []collections.ColumnZonePredicate{
+			{Column: colName, Op: collections.ColumnZoneOpEq, IntVal: s.minVal},
+		}
+	}
+	if s.contiguous {
+		return []collections.ColumnZonePredicate{
+			{Column: colName, Op: collections.ColumnZoneOpGte, IntVal: s.minVal},
+			{Column: colName, Op: collections.ColumnZoneOpLte, IntVal: s.maxVal},
+		}
+	}
+	return []collections.ColumnZonePredicate{
+		{Column: colName, Op: collections.ColumnZoneOpIn, IntSet: s.values},
+	}
+}
+
+// radixColumnBlockCacheDisabled reports whether TREEDB_COLUMN_BLOCK_CACHE_MB
+// disables the column block cache (matching collections/column_block_cache.go).
+// When the block cache is disabled, ScanProjectedColumnsParallel cannot use
+// ZeroCopyGranules and falls back to decoding whole parts before invoking the
+// callback, so the leading-key value-set probe is skipped to avoid decoding
+// parts larger than its 65,536-row cap.
+func radixColumnBlockCacheDisabled() bool {
+	raw := strings.TrimSpace(os.Getenv("TREEDB_COLUMN_BLOCK_CACHE_MB"))
+	if raw == "" {
+		return false
+	}
+	mb, err := strconv.ParseInt(raw, 10, 64)
+	return err == nil && mb == 0
+}
+
+// shouldProbeRadixLeadingKey reports whether the collection is large enough
+// (>= 16 parts, or > 8,192 rows / > 1 standard granule) and supports bounded
+// granule-level decoding (block cache enabled and non-evolved parts) so a
+// leading-key value-set probe amortizes over subsequent zone/granule pruning
+// without decoding an entire >65,536-row part before the callback runs.
+func (cp *CompiledPlan) shouldProbeRadixLeadingKey(ctx context.Context) bool {
+	if cp == nil || cp.col == nil || radixColumnBlockCacheDisabled() {
+		return false
+	}
+	if meta := cp.col.MetaView(); meta.Options.ColumnStore != nil && meta.Options.ColumnStore.SchemaEvolved {
+		return false
+	}
+	parts, err := cp.col.ColumnStoreActivePartCount(ctx)
+	if err != nil || parts <= 0 {
+		return false
+	}
+	if parts >= 16 {
+		return true
+	}
+	metaRes, metaErr := cp.col.QueryColumnMetadataAggregates(ctx, []collections.ColumnMetadataAggSpec{
+		{Op: collections.ColumnMetadataAggCountStar},
+	})
+	if metaErr != nil || len(metaRes.Values) == 0 || !metaRes.Values[0].HasValue {
+		return false
+	}
+	return metaRes.Values[0].Int64 > 8192
+}
+
+// probeRadixLeadingKeySample scans a tiny bounded prefix (typically 1 granule
+// on 1 worker, capped at 65,536 visible rows) of the leading int64 GROUP BY
+// column (plus any pure non-dictionary fast-filter columns) to collect up to
+// targetK smallest distinct non-null leading-key values. Every visible probed
+// batch is charged to scanCount (even when no usable value set is produced) so
+// MaxScanDocs and ExecutionStats.RowsExamined account for combined probe +
+// aggregation work. When evaluating fastFilter, row selection uses a bounded
+// chunk buffer (<= min(1024, selChunkCap) when selChunkCap > 0, or 1024) so
+// whole-part non-zero-copy scans (e.g. block cache disabled) never allocate an
+// unbounded selection slice. Returns an empty radixLeadKeySample
+// (useValueSet=false) when probing cannot gather at least minRequired distinct
+// values or encounters an unsupported column layout, so the caller falls back
+// seamlessly to leading-key hash sampling.
+func (cp *CompiledPlan) probeRadixLeadingKeySample(
+	ctx context.Context,
+	leadColName string,
+	fastFilter []columnarFastPred,
+	zonePreds []collections.ColumnZonePredicate,
+	targetK int,
+	minRequired int,
+	selChunkCap int,
+	scanCount *atomic.Int64,
+	maxScan int64,
+) (radixLeadKeySample, radixLeadProbeMeta, error) {
+	if targetK <= 0 {
+		return radixLeadKeySample{}, radixLeadProbeMeta{}, nil
+	}
+	if targetK > 64 {
+		targetK = 64
+	}
+	if minRequired < 1 {
+		minRequired = 1
+	}
+	const defaultProbeSelChunkCap = 1024
+	probeChunkCap := defaultProbeSelChunkCap
+	if selChunkCap > 0 && selChunkCap < probeChunkCap {
+		probeChunkCap = selChunkCap
+	}
+	meta := radixLeadProbeMeta{chunkCap: probeChunkCap}
+
+	probeCols := make([]string, 1, 1+len(fastFilter))
+	probeCols[0] = leadColName
+	var remapped []columnarFastPred
+	if len(fastFilter) > 0 {
+		remapped = make([]columnarFastPred, len(fastFilter))
+		for i, p := range fastFilter {
+			if p.slotIdx < 0 || p.slotIdx >= len(cp.columnarFields) {
+				return radixLeadKeySample{}, meta, nil
+			}
+			colName := cp.columnarFields[p.slotIdx]
+			slot := -1
+			for j, existing := range probeCols {
+				if existing == colName {
+					slot = j
+					break
+				}
+			}
+			if slot < 0 {
+				slot = len(probeCols)
+				probeCols = append(probeCols, colName)
+			}
+			p.slotIdx = slot
+			remapped[i] = p
+		}
+	}
+
+	const (
+		probeGranuleWindow = 8192
+		maxProbeRows       = 65536
+	)
+	var (
+		pickedBuf     [64]int64
+		picked        = pickedBuf[:0]
+		probeExamined int64
+		probeInvalid  bool
+		selBuf        []int
+	)
+	addVal := func(v int64) {
+		n := len(picked)
+		if n == targetK && v >= picked[n-1] {
+			return
+		}
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if picked[mid] < v {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < n && picked[lo] == v {
+			return
+		}
+		if n < targetK {
+			picked = append(picked, 0)
+			copy(picked[lo+1:], picked[lo:n])
+			picked[lo] = v
+		} else {
+			copy(picked[lo+1:], picked[lo:n-1])
+			picked[lo] = v
+		}
+	}
+
+	probeOpts := collections.ColumnarBatchScanOptions{
+		EnforceRLS:                    true,
+		Workers:                       1,
+		ZonePredicates:                zonePreds,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
+		PopulateDictHashes:            false,
+		ZeroCopyGranules:              true,
+		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
+	}
+
+	_, err := cp.col.ScanProjectedColumnsParallel(ctx, probeCols, probeOpts, func(_ int, batch *collections.ProjectedColumnBatch) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if batch.Rows > meta.maxBatchRows {
+			meta.maxBatchRows = batch.Rows
+		}
+		vc := columnarBatchVisibleRows(batch)
+		probeExamined += vc
+		meta.rowsExamined = probeExamined
+		if scanCount != nil {
+			if n := scanCount.Add(vc); maxScan > 0 && n > maxScan {
+				return ErrScanLimitExceeded
+			}
+		} else if maxScan > 0 && probeExamined > maxScan {
+			return ErrScanLimitExceeded
+		}
+		if batch.Rows == 0 || vc == 0 {
+			return nil
+		}
+		leadCol := &batch.Columns[0]
+		if leadCol.Kind != collections.ProjectedColumnInt64 || len(leadCol.Int64s) != batch.Rows {
+			probeInvalid = true
+			return errRadixSampleProbeDone
+		}
+		vals := leadCol.Int64s
+		valid := leadCol.Valid
+		missing := leadCol.Missing
+		vis := batch.Visible
+
+		if len(remapped) == 0 || allColumnarFastPredsAlwaysTrue(batch, remapped, cp.opts.NullSemantics) {
+			if vis == nil && valid == nil && missing == nil {
+				for r, v := range vals {
+					addVal(v)
+					if len(picked) >= targetK && r+1 >= probeGranuleWindow {
+						return errRadixSampleProbeDone
+					}
+				}
+			} else {
+				for r, v := range vals {
+					if vis != nil && !vis[r] {
+						continue
+					}
+					if (missing != nil && missing[r]) || (valid != nil && !valid[r]) {
+						continue
+					}
+					addVal(v)
+					if len(picked) >= targetK && r+1 >= probeGranuleWindow {
+						return errRadixSampleProbeDone
+					}
+				}
+			}
+		} else {
+			if cap(selBuf) != probeChunkCap {
+				selBuf = make([]int, 0, probeChunkCap)
+			}
+			seenMatched := 0
+			ok, fErr := evalColumnarFastFilterMaskNoLUTChunked(
+				ctx, batch, remapped, selBuf[:0:probeChunkCap], probeChunkCap, cp.opts.NullSemantics,
+				func(chunk []int) error {
+					if len(chunk) > meta.maxChunkLen {
+						meta.maxChunkLen = len(chunk)
+					}
+					if valid == nil && missing == nil {
+						for _, r := range chunk {
+							addVal(vals[r])
+							seenMatched++
+							if len(picked) >= targetK && seenMatched >= probeGranuleWindow {
+								return errRadixSampleProbeDone
+							}
+						}
+					} else {
+						for _, r := range chunk {
+							if (missing != nil && missing[r]) || (valid != nil && !valid[r]) {
+								continue
+							}
+							addVal(vals[r])
+							seenMatched++
+							if len(picked) >= targetK && seenMatched >= probeGranuleWindow {
+								return errRadixSampleProbeDone
+							}
+						}
+					}
+					return nil
+				},
+			)
+			if fErr != nil {
+				return fErr
+			}
+			if !ok {
+				probeInvalid = true
+				return errRadixSampleProbeDone
+			}
+		}
+
+		// Stop before decoding another granule that could overshoot maxProbeRows.
+		if len(picked) >= targetK || probeExamined+probeGranuleWindow > maxProbeRows {
+			return errRadixSampleProbeDone
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errRadixSampleProbeDone) {
+		if errors.Is(err, ErrScanLimitExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return radixLeadKeySample{}, meta, err
+		}
+		return radixLeadKeySample{}, meta, nil
+	}
+	if probeInvalid || len(picked) == 0 || len(picked) < minRequired {
+		return radixLeadKeySample{}, meta, nil
+	}
+	outVals := make([]int64, len(picked))
+	copy(outVals, picked)
+	minV := outVals[0]
+	maxV := outVals[len(outVals)-1]
+	contiguous := uint64(maxV)-uint64(minV) == uint64(len(outVals)-1)
+	return radixLeadKeySample{
+		useValueSet: true,
+		contiguous:  contiguous,
+		values:      outVals,
+		minVal:      minV,
+		maxVal:      maxV,
+	}, meta, nil
+}
+
 func granuleHasLeadingKeySample(batch *collections.ProjectedColumnBatch, colSlot int, leadShift uint, leadSampleLimit uint64) bool {
+	sample := radixLeadKeySample{
+		leadShift:       leadShift,
+		leadSampleLimit: leadSampleLimit,
+	}
+	return granuleHasLeadingKeySampleSpec(batch, colSlot, &sample)
+}
+
+// granuleHasLeadingKeySampleSpec reports whether any visible row in batch has a
+// leading int64 key k0 matching sample (either exact value-set membership or
+// hash partition [0, leadSampleLimit)). Fails open (returns true) if colSlot is
+// not a materialized ProjectedColumnInt64 so the batch callback can trigger
+// clean fallback.
+func granuleHasLeadingKeySampleSpec(batch *collections.ProjectedColumnBatch, colSlot int, sample *radixLeadKeySample) bool {
 	if colSlot < 0 || colSlot >= len(batch.Columns) {
 		return true
 	}
@@ -26453,6 +26871,25 @@ func granuleHasLeadingKeySample(batch *collections.ProjectedColumnBatch, colSlot
 	valid := c.Valid
 	missing := c.Missing
 	if vis == nil && valid == nil && missing == nil {
+		if sample.useValueSet {
+			lo, hi := sample.minVal, sample.maxVal
+			if sample.contiguous {
+				for _, k0 := range vals {
+					if k0 >= lo && k0 <= hi {
+						return true
+					}
+				}
+				return false
+			}
+			for _, k0 := range vals {
+				if k0 >= lo && k0 <= hi && sample.containsInRange(k0) {
+					return true
+				}
+			}
+			return false
+		}
+		leadShift := sample.leadShift
+		leadSampleLimit := sample.leadSampleLimit
 		for _, k0 := range vals {
 			if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
 				return true
@@ -26460,7 +26897,7 @@ func granuleHasLeadingKeySample(batch *collections.ProjectedColumnBatch, colSlot
 		}
 		return false
 	}
-	nullInSample := radixHashInt64(0, true, 0)>>leadShift < leadSampleLimit
+	nullInSample := sample.allowsNull()
 	for r, k0 := range vals {
 		if vis != nil && !vis[r] {
 			continue
@@ -26471,16 +26908,13 @@ func granuleHasLeadingKeySample(batch *collections.ProjectedColumnBatch, colSlot
 			}
 			continue
 		}
-		if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+		if sample.containsInt64(k0) {
 			return true
 		}
 	}
 	return false
 }
 
-// filterRowsByLeadingKeySample selects visible (or already-filtered) rows whose
-// leading int64 key k0 hashes into [0, leadSampleLimit). When filtered is true,
-// dst may alias matched[:0] for zero-allocation in-place compaction.
 func filterRowsByLeadingKeySample(
 	batch *collections.ProjectedColumnBatch,
 	colSlot int,
@@ -26490,14 +26924,51 @@ func filterRowsByLeadingKeySample(
 	matched []int,
 	dst []int,
 ) []int {
+	sample := radixLeadKeySample{
+		leadShift:       leadShift,
+		leadSampleLimit: leadSampleLimit,
+	}
+	return filterRowsByLeadingKeySampleSpec(batch, colSlot, &sample, filtered, matched, dst)
+}
+
+// filterRowsByLeadingKeySampleSpec selects visible (or already-filtered) rows whose
+// leading int64 key k0 matches sample. When filtered is true, dst may alias
+// matched[:0] for zero-allocation in-place compaction.
+func filterRowsByLeadingKeySampleSpec(
+	batch *collections.ProjectedColumnBatch,
+	colSlot int,
+	sample *radixLeadKeySample,
+	filtered bool,
+	matched []int,
+	dst []int,
+) []int {
 	c := &batch.Columns[colSlot]
 	vals := c.Int64s
 	valid := c.Valid
 	missing := c.Missing
-	nullInSample := radixHashInt64(0, true, 0)>>leadShift < leadSampleLimit
+	nullInSample := sample.allowsNull()
 	out := dst[:0]
 	if filtered {
 		if valid == nil && missing == nil {
+			if sample.useValueSet {
+				lo, hi := sample.minVal, sample.maxVal
+				if sample.contiguous {
+					for _, r := range matched {
+						if k0 := vals[r]; k0 >= lo && k0 <= hi {
+							out = append(out, r)
+						}
+					}
+					return out
+				}
+				for _, r := range matched {
+					if k0 := vals[r]; k0 >= lo && k0 <= hi && sample.containsInRange(k0) {
+						out = append(out, r)
+					}
+				}
+				return out
+			}
+			leadShift := sample.leadShift
+			leadSampleLimit := sample.leadSampleLimit
 			for _, r := range matched {
 				if fmix64(uint64(vals[r]))>>leadShift < leadSampleLimit {
 					out = append(out, r)
@@ -26512,7 +26983,7 @@ func filterRowsByLeadingKeySample(
 				}
 				continue
 			}
-			if fmix64(uint64(vals[r]))>>leadShift < leadSampleLimit {
+			if sample.containsInt64(vals[r]) {
 				out = append(out, r)
 			}
 		}
@@ -26520,6 +26991,25 @@ func filterRowsByLeadingKeySample(
 	}
 	vis := batch.Visible
 	if vis == nil && valid == nil && missing == nil {
+		if sample.useValueSet {
+			lo, hi := sample.minVal, sample.maxVal
+			if sample.contiguous {
+				for r, k0 := range vals {
+					if k0 >= lo && k0 <= hi {
+						out = append(out, r)
+					}
+				}
+				return out
+			}
+			for r, k0 := range vals {
+				if k0 >= lo && k0 <= hi && sample.containsInRange(k0) {
+					out = append(out, r)
+				}
+			}
+			return out
+		}
+		leadShift := sample.leadShift
+		leadSampleLimit := sample.leadSampleLimit
 		for r, k0 := range vals {
 			if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
 				out = append(out, r)
@@ -26537,16 +27027,13 @@ func filterRowsByLeadingKeySample(
 			}
 			continue
 		}
-		if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+		if sample.containsInt64(k0) {
 			out = append(out, r)
 		}
 	}
 	return out
 }
 
-// emitLeadingKeySampleRowChunks streams leading-key sampled row indices from an
-// unfiltered batch in bounded chunks of at most chunkCap using selBuf without
-// allocating an unbounded batch-wide selection slice.
 func emitLeadingKeySampleRowChunks(
 	ctx context.Context,
 	batch *collections.ProjectedColumnBatch,
@@ -26557,12 +27044,31 @@ func emitLeadingKeySampleRowChunks(
 	chunkCap int,
 	fn func([]int) error,
 ) error {
+	sample := radixLeadKeySample{
+		leadShift:       leadShift,
+		leadSampleLimit: leadSampleLimit,
+	}
+	return emitLeadingKeySampleRowChunksSpec(ctx, batch, colSlot, &sample, selBuf, chunkCap, fn)
+}
+
+// emitLeadingKeySampleRowChunksSpec streams leading-key sampled row indices from an
+// unfiltered batch in bounded chunks of at most chunkCap using selBuf without
+// allocating an unbounded batch-wide selection slice.
+func emitLeadingKeySampleRowChunksSpec(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	colSlot int,
+	sample *radixLeadKeySample,
+	selBuf []int,
+	chunkCap int,
+	fn func([]int) error,
+) error {
 	c := &batch.Columns[colSlot]
 	vals := c.Int64s
 	valid := c.Valid
 	missing := c.Missing
 	vis := batch.Visible
-	nullInSample := radixHashInt64(0, true, 0)>>leadShift < leadSampleLimit
+	nullInSample := sample.allowsNull()
 	chunk := selBuf[:0]
 	if vis == nil && valid == nil && missing == nil {
 		for r, k0 := range vals {
@@ -26571,7 +27077,7 @@ func emitLeadingKeySampleRowChunks(
 					return err
 				}
 			}
-			if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+			if sample.containsInt64(k0) {
 				chunk = append(chunk, r)
 				if len(chunk) >= chunkCap {
 					if err := fn(chunk); err != nil {
@@ -26603,7 +27109,7 @@ func emitLeadingKeySampleRowChunks(
 				}
 				continue
 			}
-			if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+			if sample.containsInt64(k0) {
 				chunk = append(chunk, r)
 				if len(chunk) >= chunkCap {
 					if err := fn(chunk); err != nil {
@@ -26720,24 +27226,65 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	stats *ExecutionStats,
 ) ([]Row, bool, bool, error) {
 	var sharedScanCount atomic.Int64
-	rows, used, enough, err := cp.execRadixGroupByPassWithDictReserve(
+	return cp.execRadixGroupByPassWithScanCount(
 		ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
-		sampleParts, mode, keep, offset, isFallbackFromSample, true, &sharedScanCount, stats,
+		sampleParts, mode, keep, offset, isFallbackFromSample, &sharedScanCount, stats,
 	)
-	if errors.Is(err, errRadixOversizeAdmission) {
-		rows, used, enough, err = cp.execRadixGroupByPassWithDictReserve(
+}
+
+func (cp *CompiledPlan) execRadixGroupByPassWithScanCount(
+	ctx context.Context,
+	plan *radixGroupByPlan,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	numParts int,
+	workerBufBytes int,
+	sampleParts int, // > 0: only materialize partitions [0, sampleParts)
+	mode radixOutputMode,
+	keep int,
+	offset int,
+	isFallbackFromSample bool,
+	sharedScanCount *atomic.Int64,
+	stats *ExecutionStats,
+) ([]Row, bool, bool, error) {
+	if sharedScanCount == nil {
+		sharedScanCount = new(atomic.Int64)
+	}
+	runAttempt := func(allowValueSetProbe bool) ([]Row, bool, bool, bool, error) {
+		var usedVS bool
+		rows, used, enough, err := cp.execRadixGroupByPassWithOpts(
 			ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
-			sampleParts, mode, keep, offset, isFallbackFromSample, false, &sharedScanCount, stats,
+			sampleParts, mode, keep, offset, isFallbackFromSample, true, allowValueSetProbe, &usedVS, sharedScanCount, stats,
 		)
+		if errors.Is(err, errRadixOversizeAdmission) {
+			usedVS = false
+			rows, used, enough, err = cp.execRadixGroupByPassWithOpts(
+				ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
+				sampleParts, mode, keep, offset, isFallbackFromSample, false, allowValueSetProbe, &usedVS, sharedScanCount, stats,
+			)
+		}
+		if errors.Is(err, errRadixOversizeAdmission) && workers > 1 {
+			usedVS = false
+			rows, used, enough, err = cp.execRadixGroupByPassWithOpts(
+				ctx, plan, 1, maxMem, maxScan, numParts, workerBufBytes,
+				sampleParts, mode, keep, offset, isFallbackFromSample, false, allowValueSetProbe, &usedVS, sharedScanCount, stats,
+			)
+		}
+		if errors.Is(err, errRadixOversizeAdmission) {
+			return rows, used, enough, usedVS, ErrMemoryLimitExceeded
+		}
+		return rows, used, enough, usedVS, err
 	}
-	if errors.Is(err, errRadixOversizeAdmission) && workers > 1 {
-		rows, used, enough, err = cp.execRadixGroupByPassWithDictReserve(
-			ctx, plan, 1, maxMem, maxScan, numParts, workerBufBytes,
-			sampleParts, mode, keep, offset, isFallbackFromSample, false, &sharedScanCount, stats,
-		)
-	}
-	if errors.Is(err, errRadixOversizeAdmission) {
-		return rows, used, enough, ErrMemoryLimitExceeded
+
+	rows, used, enough, usedValueSet, err := runAttempt(sampleParts > 0)
+	if err == nil && used && !enough && sampleParts > 0 && usedValueSet {
+		// Composite-key value-set sampling (e.g., skewed prefix yielding < keep
+		// groups, or concurrent deletes of sampled keys) did not satisfy LIMIT.
+		// Retry with leading-key hash sampling and the original zone predicates
+		// under the same cumulative scanCount before falling back to a full
+		// scan over all numParts partitions.
+		rows, used, enough, _, err = runAttempt(false)
 	}
 	return rows, used, enough, err
 }
@@ -26858,6 +27405,32 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 	scanCount *atomic.Int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, bool, error) {
+	return cp.execRadixGroupByPassWithOpts(
+		ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
+		sampleParts, mode, keep, offset, isFallbackFromSample, allowOptionalDictReserve,
+		sampleParts > 0, nil, scanCount, stats,
+	)
+}
+
+func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
+	ctx context.Context,
+	plan *radixGroupByPlan,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	numParts int,
+	workerBufBytes int,
+	sampleParts int, // > 0: only materialize partitions [0, sampleParts)
+	mode radixOutputMode,
+	keep int,
+	offset int,
+	isFallbackFromSample bool,
+	allowOptionalDictReserve bool,
+	allowValueSetProbe bool,
+	usedValueSetOut *bool,
+	scanCount *atomic.Int64,
+	stats *ExecutionStats,
+) ([]Row, bool, bool, error) {
 	isSampled := sampleParts > 0
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
@@ -26917,7 +27490,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 
 	var dictReg *radixDictRefRegistry
 	var dictPinCap int64
-	if plan.supportsDictRef() && (allowOptionalDictReserve || maxMem == 0) {
+	if plan.supportsDictRef() && !useLeadingKeySample && (allowOptionalDictReserve || maxMem == 0) {
 		if maxMem == 0 {
 			dictReg = newRadixDictRefRegistry(0)
 		} else if maxMem >= 4096 {
@@ -27209,9 +27782,53 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		usePreFilterGranule bool
 		preFilterCountsScan bool
 		leadPreSlot         = -1
+		leadSample          = radixLeadKeySample{
+			leadShift:       leadShift,
+			leadSampleLimit: leadSampleLimit,
+		}
+		probeMeta     radixLeadProbeMeta
+		scanZonePreds = zonePreds
 	)
 	if useLeadingKeySample {
 		leadName := cp.columnarFields[plan.intKeys[0].colSlot]
+		if allowValueSetProbe && keep <= 64 {
+			hooks := radixTestHooks.Load()
+			allowProbe := (hooks == nil || hooks.forceSampleParts == 0) &&
+				(cp.filterExpr == nil || (hasFastFilter && !hasDictFilterPred)) &&
+				cp.shouldProbeRadixLeadingKey(ctx)
+			if allowProbe {
+				targetK := keep + min(max(keep/4, 2), 8)
+				if targetK > 64 {
+					targetK = 64
+				}
+				minRequired := 1
+				if plan.numIntKeys == 1 && !plan.hasStrKey {
+					minRequired = keep
+				}
+				var probeFilter []columnarFastPred
+				if cp.filterExpr != nil {
+					probeFilter = fastFilter
+				}
+				probed, pMeta, probeErr := cp.probeRadixLeadingKeySample(ctx, leadName, probeFilter, zonePreds, targetK, minRequired, selChunkCap, scanCount, maxScan)
+				probeMeta = pMeta
+				if probeErr != nil {
+					return nil, true, false, probeErr
+				}
+				if probed.useValueSet {
+					leadSample = probed
+					if usedValueSetOut != nil {
+						*usedValueSetOut = true
+					}
+					sampleZPs := leadSample.zonePredicates(leadName)
+					if len(sampleZPs) > 0 {
+						merged := make([]collections.ColumnZonePredicate, len(zonePreds), len(zonePreds)+len(sampleZPs))
+						copy(merged, zonePreds)
+						merged = append(merged, sampleZPs...)
+						scanZonePreds = merged
+					}
+				}
+			}
+		}
 		if preFilter != nil {
 			baseCols := preFilter.preFilterColumns()
 			preCols = make([]string, len(baseCols), len(baseCols)+1)
@@ -27238,15 +27855,16 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		preCols = preFilter.preFilterColumns()
 	}
 	useZeroCopyGranules := !usePreFilterGranule && preFilter == nil && !partDictBeneficial && !(hasPushedFilter && fastFilterHasDictPred(fastFilter))
+	populateDictHashes := wantPopulateDictHashes(plan.hasStrKey && !useLeadingKeySample)
 
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
 		Workers:                       phase1Workers,
-		ZonePredicates:                zonePreds,
+		ZonePredicates:                scanZonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
-		PopulateDictHashes:            wantPopulateDictHashes(plan.hasStrKey),
+		PopulateDictHashes:            populateDictHashes,
 		ZeroCopyGranules:              useZeroCopyGranules,
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preCols,
@@ -27260,7 +27878,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 					return false, err
 				}
 				matchedRows.Add(1)
-				return granuleHasLeadingKeySample(preBatch, leadPreSlot, leadShift, leadSampleLimit), nil
+				return granuleHasLeadingKeySampleSpec(preBatch, leadPreSlot, &leadSample), nil
 			}
 		} else {
 			scanOpts.PreFilterGranule = func(_ int, preBatch *collections.ProjectedColumnBatch) (bool, error) {
@@ -27275,7 +27893,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 					return false, nil
 				}
 				matchedRows.Add(vc)
-				return granuleHasLeadingKeySample(preBatch, leadPreSlot, leadShift, leadSampleLimit), nil
+				return granuleHasLeadingKeySampleSpec(preBatch, leadPreSlot, &leadSample), nil
 			}
 		}
 	} else if usePreFilterGranule {
@@ -27299,7 +27917,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		if batch.Rows == 0 {
 			return nil
 		}
-		if !batchMatchesRadixPlan(batch, plan) {
+		if !batchMatchesRadixPlan(batch, plan) || radixForceFallbackAfterScan.Load() {
 			return errRadixFallback
 		}
 
@@ -27459,7 +28077,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 						hooks.onSelectionChunk()
 					}
 					if useLeadingKeySample {
-						chunk = filterRowsByLeadingKeySample(batch, plan.intKeys[0].colSlot, leadShift, leadSampleLimit, true, chunk, chunk[:0])
+						chunk = filterRowsByLeadingKeySampleSpec(batch, plan.intKeys[0].colSlot, &leadSample, true, chunk, chunk[:0])
 						if len(chunk) == 0 {
 							return nil
 						}
@@ -27676,7 +28294,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 				selBuf := ws.selRows[:0:selChunkCap]
 				isCompositeDictPreAgg := plan.shape == radixShapeInt64String || plan.shape == radixShapeInt64Int64String
 				batchComputedLUTs := radixBatchComputedLUTs{deferDictFlush: true}
-				chunkErr := emitLeadingKeySampleRowChunks(ctx, batch, plan.intKeys[0].colSlot, leadShift, leadSampleLimit, selBuf, selChunkCap, func(chunk []int) error {
+				chunkErr := emitLeadingKeySampleRowChunksSpec(ctx, batch, plan.intKeys[0].colSlot, &leadSample, selBuf, selChunkCap, func(chunk []int) error {
 					return cp.partitionBatchRadixWithLUTs(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, true, chunk, dictFilterLUT, &batchComputedLUTs)
 				})
 				if chunkErr != nil {
@@ -27691,7 +28309,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 				}
 				return nil
 			}
-			matched = filterRowsByLeadingKeySample(batch, plan.intKeys[0].colSlot, leadShift, leadSampleLimit, filtered, matched, ws.selRows[:0])
+			matched = filterRowsByLeadingKeySampleSpec(batch, plan.intKeys[0].colSlot, &leadSample, filtered, matched, ws.selRows[:0])
 			ws.selRows = matched[:0]
 			filtered = true
 			if len(matched) == 0 {
@@ -27731,6 +28349,24 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 			return nil, true, false, ErrMemoryLimitExceeded
 		}
 		return nil, true, false, err
+	}
+	if useLeadingKeySample {
+		if hook := radixLeadSampleStatsHook.Load(); hook != nil && *hook != nil {
+			(*hook)(radixLeadSampleTestStats{
+				usedValueSet:        leadSample.useValueSet,
+				sampleSize:          len(leadSample.values),
+				contiguous:          leadSample.contiguous,
+				populateDictHashes:  populateDictHashes,
+				partsTotal:          scanStats.PartsTotal,
+				partsPruned:         scanStats.PartsPruned,
+				granulesScanned:     scanStats.GranulesScanned,
+				granulesPruned:      scanStats.GranulesPruned,
+				preFilterGranPruned: scanStats.PreFilterGranulesPruned,
+				probeChunkCap:       probeMeta.chunkCap,
+				probeMaxChunkLen:    probeMeta.maxChunkLen,
+				probeMaxBatchRows:   probeMeta.maxBatchRows,
+			})
+		}
 	}
 
 	// Flush all remaining worker local pre-aggregators and staging buffers into
@@ -27780,8 +28416,9 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		}
 	}
 	if totalRows == 0 {
-		if isSampled && matchedRows.Load() > 0 {
-			// Matching rows existed but all hashed outside [0, sampleParts): fall back.
+		if isSampled && (matchedRows.Load() > 0 || leadSample.useValueSet) {
+			// Matching rows existed outside the sampled partitions or value-set
+			// zone predicates may have pruned non-empty parts/granules: fall back.
 			return nil, true, false, nil
 		}
 		stats.RowsExamined = scanCount.Load()

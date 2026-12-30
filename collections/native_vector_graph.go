@@ -45,16 +45,24 @@ type nativeOrdinaryGraphPendingCodec uint32
 
 // Each nibble records the selected producer codec policies for the ordinal/
 // vector data. Uncompressed fallback stays within that policy's promise.
-// Joining parts is a scalar OR, so mixed policies cannot look compatible.
-// In successful ordinary native work, zero means no typed source was emitted.
+// Bit 8 records whether metadata sections consumed by projection/certification
+// may use ZSTD. Joining parts is a scalar OR, so mixed policies cannot look
+// compatible. In successful ordinary native work, zero means no typed source
+// was emitted.
 type nativeOrdinaryGraphSourceCodecs uint16
+
+const nativeOrdinaryGraphSourceMetaZSTDBit nativeOrdinaryGraphSourceCodecs = 1 << 8
 
 func (c nativeOrdinaryGraphPendingCodec) sourceCodecs() nativeOrdinaryGraphSourceCodecs {
 	ordinal, vector := c&255, c>>8&255
 	if ordinal < 1 || ordinal > 4 || vector < 1 || vector > 4 {
 		return 0
 	}
-	return 1<<(ordinal-1) | 1<<(vector-1+4)
+	out := nativeOrdinaryGraphSourceCodecs(1<<(ordinal-1) | 1<<(vector-1+4))
+	if c&nativeOrdinaryGraphPendingMetaZSTDBit != 0 {
+		out |= nativeOrdinaryGraphSourceMetaZSTDBit
+	}
+	return out
 }
 
 var errNativeGraphPreparationStale = fmt.Errorf("collections: graph source handed off before assignment: %w", backenddb.ErrRootPublicationBasisMismatch)
@@ -107,9 +115,11 @@ func nativeGraphPreparationOnlyStale(err error) bool {
 	}
 }
 
+const nativeOrdinaryGraphPendingMetaZSTDBit nativeOrdinaryGraphPendingCodec = 1 << 16
+
 func (c nativeOrdinaryGraphPendingCodec) needsZSTD() bool {
 	zstd := nativeOrdinaryGraphPendingCodec(typedcolumn.CompressionZSTD) + 1
-	return c&255 == zstd || c>>8&255 == zstd
+	return c&255 == zstd || c>>8&255 == zstd || c&nativeOrdinaryGraphPendingMetaZSTDBit != 0
 }
 
 func nativeOrdinaryGraphPendingSourceCodec(meta CollectionMeta) (nativeOrdinaryGraphPendingCodec, error) {
@@ -138,9 +148,9 @@ func nativeOrdinaryGraphPendingSourceCodecForOptions(opts typedColumnAdapterOpti
 		return 0, backenddb.ErrNativeSemanticUnsupported
 	}
 	// appendColumnSections copies these definitions' granule codecs to each
-	// column-data section. imageOptions.SectionCompression applies only to
-	// locator/dictionary/pruning metadata (canCompressImageSection), which the
-	// supplied graph projection skips. Keep ordinal and vector codecs distinct.
+	// column-data section. imageOptions.SectionCompression / SectionAutoCodec
+	// also compress descriptor, sort-key-mark, stats, and layout-contract
+	// metadata sections consumed by projection/certification.
 	ordinal := typedColumnAdapterPrimaryIDDefinition(opts).Compression
 	vector := columns[0].Definition.Compression
 	for _, codec := range [...]typedcolumn.Compression{ordinal, vector} {
@@ -151,6 +161,9 @@ func nativeOrdinaryGraphPendingSourceCodecForOptions(opts typedColumnAdapterOpti
 		}
 	}
 	codec := nativeOrdinaryGraphPendingCodec(ordinal) + 1 | (nativeOrdinaryGraphPendingCodec(vector)+1)<<8
+	if opts.SectionCompressionSet && opts.SectionCompression == typedcolumn.CompressionZSTD {
+		codec |= nativeOrdinaryGraphPendingMetaZSTDBit
+	}
 	return codec, nil
 }
 
@@ -990,7 +1003,7 @@ func nativeOrdinaryVectorGraphCapacity(tx *NativeJSONTxn, g *nativeJSONTxnBindin
 						if e != nil {
 							break
 						}
-						needsZSTD = needsZSTD || shape.columnDataZSTD
+						needsZSTD = needsZSTD || shape.columnDataZSTD || shape.metadataZSTD
 						if e = nativeTypedCheckedAdd(&source.TypedSourceDecodedBytes, shape.decodedBytes); e != nil {
 							break
 						}
@@ -1012,9 +1025,9 @@ func nativeOrdinaryVectorGraphCapacity(tx *NativeJSONTxn, g *nativeJSONTxnBindin
 			return 0, 0, 0, 0, e
 		}
 	}
-	// The supplied vector reader skips metadata decompression. Keep ALL stored
-	// and decoded source cohorts above, and reserve the original fixed decoder
-	// whenever a captured data section or the bound pending producer needs it.
+	// Reserve the original fixed decoder whenever a captured data or metadata
+	// section consumed by projection/certification, or the bound pending
+	// producer, can require ZSTD decompression.
 	if needsZSTD {
 		source.TypedSourceDecoderBytes, err = nativeTypedDecoderFixedCapacity()
 		if err != nil {

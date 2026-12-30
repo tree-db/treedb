@@ -2880,3 +2880,57 @@ func TestStageSnapshot_RejectsRemoteSnapshotAndLegacyMarkersAndSkipsCheckpoint(t
 		t.Fatalf("expected 0 Checkpoint calls on remote-backed source, got %d", checkpointCalls)
 	}
 }
+
+func TestStageSnapshot_RejectsSymlinkWALInPrivateClosedAndSharedLockModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating directory symlinks requires elevated privileges on Windows")
+	}
+	ctx := context.Background()
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "closed-db")
+	outsideDir := filepath.Join(base, "outside-clean")
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d := openStagingTestDB(t, dbDir)
+	if err := d.SetSync([]byte("k"), []byte("v")); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	walPath := filepath.Join(dbDir, "wal")
+	if err := os.RemoveAll(walPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, walPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. PrivateClosed staging must reject symlink wal fail-closed.
+	if staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot:   stagingRoot,
+		PrivateClosed: true,
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected PrivateClosed StageSnapshotDir to reject symlink wal, got %q", staged)
+	}
+
+	// 2. Default closed shared-lock staging (PrepareSnapshot) must also reject symlink wal fail-closed.
+	if staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected shared-lock StageSnapshotDir to reject symlink wal, got %q", staged)
+	}
+}

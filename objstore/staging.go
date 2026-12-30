@@ -1295,18 +1295,6 @@ func checkNoUnrecoveredWALInRoot(ctx context.Context, srcRoot *os.Root, dir stri
 	if err := verifySourceDirIdentity(dir, srcDirInfo); err != nil {
 		return err
 	}
-	if err := collectionwal.RequireCleanForOfflineMaintenanceContext(ctx, dir); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
-		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files: %w", dir, err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := verifySourceDirIdentity(dir, srcDirInfo); err != nil {
-		return err
-	}
 	info, err := srcRoot.Lstat("wal")
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1319,6 +1307,18 @@ func checkNoUnrecoveredWALInRoot(ctx context.Context, srcRoot *os.Root, dir stri
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files (wal)", dir)
+	}
+	if err := collectionwal.RequireCleanForOfflineMaintenanceInRootContext(ctx, srcRoot, dir); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files: %w", dir, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := verifySourceDirIdentity(dir, srcDirInfo); err != nil {
+		return err
 	}
 	var found string
 	walkErr := walkRootEntries(ctx, srcRoot, "wal", func(relSlash string, entry fs.DirEntry) error {

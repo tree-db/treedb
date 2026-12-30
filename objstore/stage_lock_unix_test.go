@@ -3941,3 +3941,74 @@ func TestSweepQuarantinedPendingStage_PreservesUnexpectedExtraFile(t *testing.T)
 		t.Fatalf("expected lock %q to remain preserved: %v", lockPath, lockStatErr)
 	}
 }
+
+func TestStageSnapshot_RejectsFIFOWALWithoutBlockingInPrivateClosedAndSharedLockModes(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "closed-db")
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d := openStagingTestDB(t, dbDir)
+	if err := d.SetSync([]byte("k"), []byte("v")); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	walPath := filepath.Join(dbDir, "wal")
+	if err := os.RemoveAll(walPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(walPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo(wal): %v", err)
+	}
+
+	// 1. PrivateClosed staging must fail promptly without blocking on FIFO wal.
+	donePrivate := make(chan error, 1)
+	go func() {
+		_, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+			StagingRoot:   stagingRoot,
+			PrivateClosed: true,
+		})
+		if cleanup != nil {
+			cleanup()
+		}
+		donePrivate <- err
+	}()
+	select {
+	case err := <-donePrivate:
+		if err == nil {
+			t.Fatal("expected PrivateClosed StageSnapshotDir to reject FIFO wal")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("PrivateClosed StageSnapshotDir blocked on FIFO wal")
+	}
+
+	// 2. Shared-lock staging (PrepareSnapshot) must also fail promptly without blocking on FIFO wal.
+	doneShared := make(chan error, 1)
+	go func() {
+		_, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+		})
+		if cleanup != nil {
+			cleanup()
+		}
+		doneShared <- err
+	}()
+	select {
+	case err := <-doneShared:
+		if err == nil {
+			t.Fatal("expected shared-lock StageSnapshotDir to reject FIFO wal")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shared-lock StageSnapshotDir blocked on FIFO wal")
+	}
+}

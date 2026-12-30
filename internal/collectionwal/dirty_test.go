@@ -85,4 +85,29 @@ func TestDirtySegmentsContextAndRequireCleanHonorCancellation(t *testing.T) {
 	if err := RequireCleanForOfflineMaintenanceContext(context.Background(), dir); !errors.Is(err, ErrCollectionWALRecoveryRequired) {
 		t.Fatalf("RequireCleanForOfflineMaintenanceContext(active) err=%v, want ErrCollectionWALRecoveryRequired", err)
 	}
+
+	// Missing wal/ and missing dbDir both return clean.
+	emptyDB := t.TempDir()
+	if dirty, err := DirtySegments(emptyDB); err != nil || len(dirty) != 0 {
+		t.Fatalf("DirtySegments(no wal dir) = (%v, %v), want empty/nil", dirty, err)
+	}
+	if dirty, err := DirtySegments(filepath.Join(emptyDB, "missing")); err != nil || len(dirty) != 0 {
+		t.Fatalf("DirtySegments(missing dbDir) = (%v, %v), want empty/nil", dirty, err)
+	}
+	root, err := os.OpenRoot(emptyDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := RequireCleanForOfflineMaintenanceInRootContext(context.Background(), root, emptyDB); err != nil {
+		t.Fatalf("RequireCleanForOfflineMaintenanceInRootContext(no wal dir) = %v, want nil", err)
+	}
+
+	// Non-directory wal entry must fail closed.
+	if err := os.WriteFile(filepath.Join(emptyDB, "wal"), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RequireCleanForOfflineMaintenanceInRootContext(context.Background(), root, emptyDB); err == nil {
+		t.Fatal("expected regular file wal to fail closed, got nil")
+	}
 }

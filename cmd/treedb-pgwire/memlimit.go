@@ -21,7 +21,47 @@ const (
 	pgwireAutoGoMemLimitFloorThreshold   int64 = 512 << 20 // 512 MiB
 	pgwireAutoGoMemLimitFloorBytes       int64 = 256 << 20 // 256 MiB
 	pgwireCgroupMemoryUnlimitedSentinel  int64 = 1 << 60   // >= 1 EiB treated as unlimited (cgroup v1 sentinel)
+	pgwireAutoMaxConcurrentQueriesMinCap       = 16
 )
+
+// resolveAutoMaxConcurrentQueries derives a memory-safe query concurrency limit
+// from the effective Go soft memory limit and per-query memory budget.
+// Returns 0 (unlimited) when either budget is non-positive so existing default
+// configurations without -max-memory-bytes remain unchanged.
+func resolveAutoMaxConcurrentQueries(effectiveGoMemLimitBytes, maxMemoryBytes int64, gomaxprocs int) int {
+	if maxMemoryBytes <= 0 || effectiveGoMemLimitBytes <= 0 {
+		return 0
+	}
+	maxCap := pgwireAutoMaxConcurrentQueriesMinCap
+	if gomaxprocs > maxCap {
+		maxCap = gomaxprocs
+	}
+	q := effectiveGoMemLimitBytes / maxMemoryBytes
+	if q < 1 {
+		return 1
+	}
+	if q > int64(maxCap) {
+		return maxCap
+	}
+	return int(q)
+}
+
+func resolvePGWireMaxConcurrentQueries(flagVal int, effectiveGoMemLimitBytes, maxMemoryBytes int64, gomaxprocs int) int {
+	if flagVal < 0 {
+		return 0
+	}
+	if flagVal > 0 {
+		return flagVal
+	}
+	return resolveAutoMaxConcurrentQueries(effectiveGoMemLimitBytes, maxMemoryBytes, gomaxprocs)
+}
+
+func effectivePGWireGoMemLimitBytes() int64 {
+	if lim := debug.SetMemoryLimit(-1); lim > 0 && lim < math.MaxInt64 {
+		return lim
+	}
+	return 0
+}
 
 // resolveAutoGoMemLimitBytes computes a conservative soft GOMEMLIMIT from the
 // effective host/cgroup memory budget: 60% of RAM, clamped to leave at least

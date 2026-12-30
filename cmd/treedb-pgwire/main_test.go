@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -1474,5 +1476,195 @@ func TestPGWireStorageBackendSelection(t *testing.T) {
 	}
 	if _, err := cli.query(`CREATE TEXT INDEX docs_bo_fts ON docs_bo (body)`); err == nil || !strings.Contains(err.Error(), "command_wal_v2") {
 		t.Fatalf("expected command_wal_v2 rejection for CREATE TEXT INDEX under -storage-backend=backend-only durable mode, got: %v", err)
+	}
+}
+
+func TestResolveAutoMaxConcurrentQueries(t *testing.T) {
+	const (
+		MiB = int64(1 << 20)
+		GiB = int64(1 << 30)
+	)
+	cases := []struct {
+		name           string
+		hostRAM        int64
+		goMemLimit     int64
+		maxMemoryBytes int64
+		gomaxprocs     int
+		want           int
+	}{
+		{
+			name:           "no_max_memory_bytes_unlimited",
+			goMemLimit:     9600 * MiB,
+			maxMemoryBytes: 0,
+			gomaxprocs:     8,
+			want:           0,
+		},
+		{
+			name:           "no_go_mem_limit_unlimited",
+			goMemLimit:     0,
+			maxMemoryBytes: 2 * GiB,
+			gomaxprocs:     8,
+			want:           0,
+		},
+		{
+			name:           "2GiB_vm_auto_limit_1GiB_query",
+			hostRAM:        2 * GiB,
+			maxMemoryBytes: 1 * GiB,
+			gomaxprocs:     2,
+			want:           1,
+		},
+		{
+			name:           "2GiB_vm_query_larger_than_limit_clamps_to_1",
+			hostRAM:        2 * GiB,
+			maxMemoryBytes: 2 * GiB,
+			gomaxprocs:     2,
+			want:           1,
+		},
+		{
+			name:           "4GiB_vm_2GiB_query",
+			hostRAM:        4 * GiB,
+			maxMemoryBytes: 2 * GiB,
+			gomaxprocs:     2,
+			want:           1,
+		},
+		{
+			name:           "8GiB_vm_2_4GiB_query",
+			hostRAM:        8 * GiB,
+			maxMemoryBytes: (24 * GiB) / 10,
+			gomaxprocs:     4,
+			want:           2,
+		},
+		{
+			name:           "16GiB_vm_3_2GiB_query",
+			hostRAM:        16 * GiB,
+			maxMemoryBytes: (32 * GiB) / 10,
+			gomaxprocs:     8,
+			want:           3,
+		},
+		{
+			name:           "32GiB_vm_4GiB_query",
+			hostRAM:        32 * GiB,
+			maxMemoryBytes: 4 * GiB,
+			gomaxprocs:     8,
+			want:           4,
+		},
+		{
+			name:           "384GiB_host_24GiB_query",
+			hostRAM:        384 * GiB,
+			maxMemoryBytes: 24 * GiB,
+			gomaxprocs:     64,
+			want:           9,
+		},
+		{
+			name:           "clamped_to_min_ceiling_16_on_small_cpu_host",
+			goMemLimit:     20 * GiB,
+			maxMemoryBytes: 64 * MiB,
+			gomaxprocs:     4,
+			want:           16,
+		},
+		{
+			name:           "clamped_to_gomaxprocs_when_above_16",
+			goMemLimit:     230 * GiB,
+			maxMemoryBytes: 64 * MiB,
+			gomaxprocs:     64,
+			want:           64,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			goMem := tc.goMemLimit
+			if tc.hostRAM > 0 {
+				goMem = resolveAutoGoMemLimitBytes(tc.hostRAM)
+			}
+			got := resolveAutoMaxConcurrentQueries(goMem, tc.maxMemoryBytes, tc.gomaxprocs)
+			if got != tc.want {
+				t.Fatalf("resolveAutoMaxConcurrentQueries(goMem=%d, maxMem=%d, procs=%d) = %d, want %d",
+					goMem, tc.maxMemoryBytes, tc.gomaxprocs, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPGWireMaxConcurrentQueriesFlagAndConfig(t *testing.T) {
+	const GiB = int64(1 << 30)
+
+	// 1. Default without -max-memory-bytes remains unlimited (0).
+	defCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir()})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(default): %v", err)
+	}
+	if defCfg.maxConcurrentQueries != 0 {
+		t.Fatalf("default maxConcurrentQueries = %d, want 0", defCfg.maxConcurrentQueries)
+	}
+	if got := defCfg.serverConfigWithLimits(resolveAutoGoMemLimitBytes(16*GiB), 8).MaxConcurrentQueries; got != 0 {
+		t.Fatalf("default without -max-memory-bytes got MaxConcurrentQueries=%d, want 0", got)
+	}
+
+	// 2. Auto-derived when -max-memory-bytes > 0 and -max-concurrent-queries == 0.
+	autoCfg, err := parsePGWireArgs([]string{
+		"-dir", t.TempDir(),
+		"-max-memory-bytes", fmt.Sprintf("%d", (32*GiB)/10),
+	})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(auto): %v", err)
+	}
+	if got := autoCfg.serverConfigWithLimits(resolveAutoGoMemLimitBytes(16*GiB), 8).MaxConcurrentQueries; got != 3 {
+		t.Fatalf("auto 16GiB/3.2GiB got MaxConcurrentQueries=%d, want 3", got)
+	}
+
+	// 3. Explicit positive -max-concurrent-queries overrides auto derivation even without -max-memory-bytes.
+	explicitCfg, err := parsePGWireArgs([]string{
+		"-dir", t.TempDir(),
+		"-max-concurrent-queries", "5",
+	})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(explicit): %v", err)
+	}
+	if explicitCfg.maxConcurrentQueries != 5 {
+		t.Fatalf("explicit maxConcurrentQueries = %d, want 5", explicitCfg.maxConcurrentQueries)
+	}
+	if got := explicitCfg.serverConfigWithLimits(resolveAutoGoMemLimitBytes(16*GiB), 8).MaxConcurrentQueries; got != 5 {
+		t.Fatalf("explicit serverConfig got MaxConcurrentQueries=%d, want 5", got)
+	}
+
+	// 4. Negative -max-concurrent-queries (-1) explicitly disables admission cap even with -max-memory-bytes > 0.
+	disabledCfg, err := parsePGWireArgs([]string{
+		"-dir", t.TempDir(),
+		"-max-memory-bytes", fmt.Sprintf("%d", 2*GiB),
+		"-max-concurrent-queries", "-1",
+	})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(disabled): %v", err)
+	}
+	if disabledCfg.maxConcurrentQueries != -1 {
+		t.Fatalf("disabled maxConcurrentQueries = %d, want -1", disabledCfg.maxConcurrentQueries)
+	}
+	if got := disabledCfg.serverConfigWithLimits(resolveAutoGoMemLimitBytes(8*GiB), 4).MaxConcurrentQueries; got != 0 {
+		t.Fatalf("disabled serverConfig got MaxConcurrentQueries=%d, want 0", got)
+	}
+
+	// 5. Integration with applyPGWireGoMemLimitWithDetector + serverConfig().
+	prevLimit := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() {
+		debug.SetMemoryLimit(prevLimit)
+		collections.RefreshMemoryLimitDefaults()
+	})
+	t.Setenv("GOMEMLIMIT", "")
+	debug.SetMemoryLimit(math.MaxInt64)
+
+	applied, ok := applyPGWireGoMemLimitWithDetector(0, func() int64 { return 8 * GiB })
+	if !ok || applied != resolveAutoGoMemLimitBytes(8*GiB) {
+		t.Fatalf("applyPGWireGoMemLimitWithDetector(8GiB) = (%d, %v)", applied, ok)
+	}
+	liveCfg, err := parsePGWireArgs([]string{
+		"-dir", t.TempDir(),
+		"-max-memory-bytes", fmt.Sprintf("%d", (24*GiB)/10),
+	})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(live): %v", err)
+	}
+	if got := liveCfg.serverConfig().MaxConcurrentQueries; got != 2 {
+		t.Fatalf("liveCfg.serverConfig().MaxConcurrentQueries = %d, want 2", got)
 	}
 }

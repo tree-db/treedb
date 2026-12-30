@@ -49,6 +49,12 @@ type Config struct {
 	// opened by the server. Values <= 0 use the engine default (64 MiB).
 	MaxMemoryBytes int64
 
+	// MaxConcurrentQueries limits the number of concurrently executing heavy
+	// queries via a FIFO admission semaphore. Values <= 0 disable the cap
+	// (unlimited concurrency). Lightweight healthcheck, session, and
+	// transaction-control statements always bypass the gate.
+	MaxConcurrentQueries int
+
 	// SQLOptions are forwarded to tdbsql.OpenDB when DB is nil.
 	SQLOptions []tdbsql.Option
 
@@ -78,6 +84,7 @@ type Server struct {
 	db        *stdsql.DB
 	ownsDB    bool
 	cfg       Config
+	admission *queryAdmissionGate
 	nextPID   atomic.Int32
 	baseCtx   context.Context
 	cancelFn  context.CancelFunc
@@ -134,6 +141,7 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 		db:        db,
 		ownsDB:    ownsDB,
 		cfg:       cfg,
+		admission: newQueryAdmissionGate(cfg.MaxConcurrentQueries),
 		baseCtx:   ctx,
 		cancelFn:  cancel,
 		conns:     make(map[net.Conn]struct{}),
@@ -1643,6 +1651,16 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 		return ErrInFailedTxn, nil
 	}
 
+	if c.srv.admission != nil {
+		release, err := c.srv.admission.acquire(ctx, stmt)
+		if err != nil {
+			return err, nil
+		}
+		if release != nil {
+			defer release()
+		}
+	}
+
 	c.ensureImplicitAdvScope()
 
 	// COPY ... FROM STDIN / COPY ... FROM '<path_or_glob>'
@@ -2277,6 +2295,15 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			return c.wc.flush()
 		}
+		if c.srv.admission != nil {
+			release, err := c.srv.admission.acquire(ctx, ps.rawSQL)
+			if err != nil {
+				return c.failExtended(err)
+			}
+			if release != nil {
+				defer release()
+			}
+		}
 		if c.hasExplicitTx() {
 			c.txHasExecutedQuery = true
 		}
@@ -2321,6 +2348,15 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				return c.wc.writeCommandCompleteCount(ps.tag, 0)
 			}
 			return c.wc.writeCommandComplete(ps.tag)
+		}
+		if c.srv.admission != nil {
+			release, err := c.srv.admission.acquire(ctx, ps.rawSQL)
+			if err != nil {
+				return c.failExtended(err)
+			}
+			if release != nil {
+				defer release()
+			}
 		}
 		c.ensureImplicitAdvScope()
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
@@ -2515,6 +2551,15 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				return c.wc.writeCommandCompleteCount(ps.tag, 0)
 			}
 			return c.wc.writeCommandComplete(ps.tag)
+		}
+		if c.srv.admission != nil {
+			release, err := c.srv.admission.acquire(ctx, ps.rawSQL)
+			if err != nil {
+				return c.failExtended(err)
+			}
+			if release != nil {
+				defer release()
+			}
 		}
 		c.ensureImplicitAdvScope()
 		startedImplicit, err := c.ensureImplicitDMLTx(c.sqlPreparedTarget(ps.ast))

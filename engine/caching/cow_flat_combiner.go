@@ -2352,6 +2352,29 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	if scratch.accepted[0].nativeHasBridge {
 		waveMembersActive = m
+		vectoredWave, hasVectoredWave := scratch.accepted[0].nativeReq.completion.(backenddb.NativeCommandWALVectoredWaveCompletion)
+		allowVectored := hasVectoredWave && fc.onNativeWaveMidAppendForTest == nil && m >= 2
+		for i := 0; allowVectored && i < m; i++ {
+			if scratch.accepted[i].nativeReq.intent == nil {
+				allowVectored = false
+			}
+		}
+		var acquireWaveGuard func() (*backenddb.CommandWALStagingGuardV1, error)
+		member0SeqAttempted := false
+		if allowVectored {
+			b0 := scratch.accepted[0].b
+			o0 := scratch.accepted[0].nativeReq.owner
+			g := &scratch.activeGroup
+			acquireWaveGuard = func() (*backenddb.CommandWALStagingGuardV1, error) {
+				g.member0Attempted = true
+				g.cur = b0
+				defer func() { g.cur = nil }()
+				if err := b0.AcquireCOWAppendGuard(o0); err != nil {
+					return nil, err
+				}
+				return g.sharedGuard, nil
+			}
+		}
 		for i := 0; i < m; i++ {
 			ri := scratch.accepted[i]
 			nr := ri.nativeReq
@@ -2360,15 +2383,41 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			spare := nr.barrierSpare
 			nr.barrierSpare = rootpublication.AcceptedTicket{}
-			scratch.waveMembers[i] = backenddb.NativeCommandWALWaveMember{
+			appendFn := nr.waveAppendFn
+			if allowVectored && i == 0 {
+				origAppend0 := appendFn
+				appendFn = func(syncOrCap bool) (uint64, error) {
+					member0SeqAttempted = true
+					return origAppend0(syncOrCap)
+				}
+			}
+			member := backenddb.NativeCommandWALWaveMember{
 				Completion:  nr.completion,
-				AppendFrame: nr.waveAppendFn,
+				AppendFrame: appendFn,
 				Spare:       spare,
 			}
+			if allowVectored {
+				member.Intent = nr.intent
+				member.SharesGuard = true
+				bi, oi := ri.b, nr.owner
+				member.RecordAssigned = func(assigned backenddb.CommandWALLSNRange, appendErr error) error {
+					return bi.recordCOWAppendRange(oi, assigned, appendErr, false)
+				}
+			}
+			scratch.waveMembers[i] = member
 		}
-		waveComp := scratch.accepted[0].nativeReq.completion.(backenddb.NativeCommandWALWaveCompletion)
 		walAppendInFlight = true
-		regAssigned, pubUnlock, regErr := waveComp.RegisterNativeCommandWALWave(scratch.waveMembers[:m])
+		var (
+			regAssigned int
+			pubUnlock   func()
+			regErr      error
+		)
+		if allowVectored {
+			regAssigned, pubUnlock, regErr = vectoredWave.RegisterNativeCommandWALWaveWithGuard(scratch.waveMembers[:m], acquireWaveGuard)
+		} else {
+			waveComp := scratch.accepted[0].nativeReq.completion.(backenddb.NativeCommandWALWaveCompletion)
+			regAssigned, pubUnlock, regErr = waveComp.RegisterNativeCommandWALWave(scratch.waveMembers[:m])
+		}
 		walAppendInFlight = false
 		wavePublicUnlock = pubUnlock
 		assignedCount = regAssigned
@@ -2398,7 +2447,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			waveMembersActive = 0
 			cancelNewlyReserved()
-			if !scratch.activeGroup.member0Attempted && errors.Is(regErr, memtable.ErrCOWCapacity) {
+			if (allowVectored && !member0SeqAttempted) || (!scratch.activeGroup.member0Attempted && errors.Is(regErr, memtable.ErrCOWCapacity)) {
 				failPreLSNFallback()
 				return
 			}

@@ -3,6 +3,7 @@
 package commitlog
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -1237,6 +1238,163 @@ type failSyncDSTFile struct {
 }
 
 func (f *failSyncDSTFile) Sync() error { return f.err }
+
+// Regression test for #2039 r14: openWriterWithWorld and rotateWorldWriter must
+// initialize/reset lastCompleteRecordEnd to the segment's starting size so a
+// failed first buffered flush after reopening a non-empty WAL preserves existing
+// records instead of truncating to 0.
+func TestCommitLog_DST_ReopenNonEmptyShortFlushPreservesExisting(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 1}, func(h *dsttest.Harness) {
+		h.Host("wal", func(w *dst.World) {
+			if err := w.FS().MkdirAll(commitlogDSTDir, 0o700); err != nil {
+				h.Failf("mkdir: %v", err)
+				return
+			}
+			p := "wal/reopen.log"
+			wr, err := NewWriterWithOptions(p, Options{World: w})
+			if err != nil {
+				h.Failf("open initial writer: %v", err)
+				return
+			}
+			payload1, err := EncodeRawKVSingleOperationPayload(RawKVOperation{
+				Op: RawKVOpSet, Key: []byte("k1"), Value: []byte("v1"),
+			})
+			if err != nil {
+				_ = wr.Close()
+				h.Failf("encode payload1: %v", err)
+				return
+			}
+			if err := wr.AppendCommandV2(CommandEnvelope{
+				Version:         CommandFrameVersionV2,
+				DurabilityClass: CommandDurabilityRelaxed,
+				LSN:             1,
+				Kind:            CommandKindRawKVBatch,
+				Scope:           CommandScopeRawKV,
+				PayloadFormat:   PayloadFormatRawKVBatchV1,
+				Payload:         payload1,
+			}); err != nil {
+				_ = wr.Close()
+				h.Failf("append frame1: %v", err)
+				return
+			}
+			if err := wr.Close(); err != nil {
+				h.Failf("close initial writer: %v", err)
+				return
+			}
+			origInfo, err := w.FS().Stat(p)
+			if err != nil || origInfo.Size() <= 0 {
+				h.Failf("stat initial segment: size=%v err=%v", origInfo, err)
+				return
+			}
+			existingSize := origInfo.Size()
+
+			wr, err = NewWriterWithOptions(p, Options{World: w})
+			if err != nil {
+				h.Failf("reopen writer: %v", err)
+				return
+			}
+			if wr.lastCompleteRecordEnd != existingSize {
+				_ = wr.Close()
+				h.Failf("reopened lastCompleteRecordEnd=%d, want %d", wr.lastCompleteRecordEnd, existingSize)
+				return
+			}
+
+			// Fail the first buffered flush after reopen with a short write.
+			simErr := errors.New("dst short flush")
+			wr.bw = bufio.NewWriterSize(&shortDSTWriter{df: wr.dstFile, limit: 8, err: simErr}, 4096)
+			if err := wr.AppendCommandV2(CommandEnvelope{
+				Version:         CommandFrameVersionV2,
+				DurabilityClass: CommandDurabilityRelaxed,
+				LSN:             2,
+				Kind:            CommandKindRawKVBatch,
+				Scope:           CommandScopeRawKV,
+				PayloadFormat:   PayloadFormatRawKVBatchV1,
+				Payload:         payload1,
+			}); err != nil {
+				_ = wr.Close()
+				h.Failf("append buffered frame2: %v", err)
+				return
+			}
+			flushErr := wr.flushStreamBufioWithRollback()
+			if !errors.Is(flushErr, simErr) {
+				_ = wr.Close()
+				h.Failf("flushStreamBufioWithRollback err=%v, want %v", flushErr, simErr)
+				return
+			}
+			_ = wr.poisonCommandBuffer(flushErr)
+			_ = wr.Close()
+
+			afterInfo, err := w.FS().Stat(p)
+			if err != nil {
+				h.Failf("stat after short flush: %v", err)
+				return
+			}
+			if afterInfo.Size() != existingSize {
+				h.Failf("segment size=%d after reopened short flush, want %d", afterInfo.Size(), existingSize)
+				return
+			}
+			r, err := NewReaderWithOptions(p, Options{World: w})
+			if err != nil {
+				h.Failf("open reader: %v", err)
+				return
+			}
+			defer func() { _ = r.Close() }()
+			env, err := r.ReadCommandFrameV2()
+			if err != nil || env.LSN != 1 {
+				h.Failf("ReadCommandFrameV2 env=%+v err=%v, want LSN=1", env, err)
+				return
+			}
+			if _, err := r.ReadCommandFrameV2(); !errors.Is(err, io.EOF) {
+				h.Failf("expected io.EOF after frame 1, got %v", err)
+				return
+			}
+
+			// Verify rotateWorldWriter resets lastCompleteRecordEnd to 0 on a new segment.
+			rotWr, err := NewWriterWithOptions("wal/rot1.log", Options{World: w})
+			if err != nil {
+				h.Failf("open rot writer: %v", err)
+				return
+			}
+			defer func() { _ = rotWr.Close() }()
+			if err := rotWr.AppendCommandV2(CommandEnvelope{
+				Version:         CommandFrameVersionV2,
+				DurabilityClass: CommandDurabilityRelaxed,
+				LSN:             1,
+				Kind:            CommandKindRawKVBatch,
+				Scope:           CommandScopeRawKV,
+				PayloadFormat:   PayloadFormatRawKVBatchV1,
+				Payload:         payload1,
+			}); err != nil {
+				h.Failf("append rot1 frame: %v", err)
+				return
+			}
+			if err := rotWr.RotateTo("wal/rot2.log"); err != nil {
+				h.Failf("RotateTo rot2: %v", err)
+				return
+			}
+			if rotWr.lastCompleteRecordEnd != 0 {
+				h.Failf("rotated lastCompleteRecordEnd=%d, want 0", rotWr.lastCompleteRecordEnd)
+				return
+			}
+			h.Mark("dst reopen short flush preserved existing record")
+		})
+	})
+}
+
+type shortDSTWriter struct {
+	df    dstFile
+	limit int
+	err   error
+}
+
+func (s *shortDSTWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if n > s.limit {
+		n = s.limit
+	}
+	written, _ := writeWorldFile(s.df, p[:n])
+	return written, s.err
+}
 
 // Regression test for PR #922: Writer.Sync must propagate an error returned by
 // the underlying simulated file's Sync instead of returning nil.

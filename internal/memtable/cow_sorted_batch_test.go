@@ -881,23 +881,66 @@ func BenchmarkCOWSortedBatchLookup(b *testing.B) {
 	}
 }
 
-// BenchmarkCOWSortedBatchLookup_16OverlappingRuns measures sorted batch lookup
-// across 16 overlapping Bloom-enabled bulk runs (no base cowbtree), split into
-// distinct-key newest-run hits (HitLatest), oldest-run hits (HitOldest), and
-// in-range misses (MissAll). Distinct pools are built locally so the shared
-// cow_bulk_bloom_test.go fixture stays untouched.
-func BenchmarkCOWSortedBatchLookup_16OverlappingRuns(b *testing.B) {
-	bulk, _, _, _ := makeBench16OverlappingRuns(true)
-	seen := make(map[string]int, bulk.count)
-	for i := range bulk.runs {
-		bulk.runs[i].sharedPrefix = cowSharedPrefixU16(bulk.runs[i].minKey, bulk.runs[i].maxKey)
-		for j := range bulk.runs[i].entries {
-			seen[bulk.runs[i].entries[j].key] = i
+// makeBenchSortedBatch16OverlappingRuns builds a benchmark-local 16-run
+// overlapping Bloom-enabled bulk fixture with sharedPrefix metadata and
+// >= 4,096 distinct keys in every probe pool (HitLatest, HitOldest, MissAll),
+// leaving cow_bulk_bloom_test.go untouched.
+func makeBenchSortedBatch16OverlappingRuns() (bulk *cowBulkRuns, hitLatest, hitOldest, missAll [][]byte) {
+	const (
+		numRuns  = 16
+		perRun   = 6400
+		keyspace = 300_000
+	)
+	rng := rand.New(rand.NewSource(204216))
+	runs := make([]cowBulkRun, numRuns)
+	seen := make(map[string]int, numRuns*perRun)
+	totalCount := 0
+	var globalMin, globalMax string
+
+	for r := 0; r < numRuns; r++ {
+		keySet := make(map[string]struct{}, perRun)
+		keySet[fmt.Sprintf("acct/%06d", 0)] = struct{}{}
+		keySet[fmt.Sprintf("acct/%06d", keyspace-1)] = struct{}{}
+		for len(keySet) < perRun {
+			keySet[fmt.Sprintf("acct/%06d", 1+rng.Intn(keyspace-2))] = struct{}{}
+		}
+		keys := make([]string, 0, len(keySet))
+		for k := range keySet {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		ents := make([]cowDeltaEntry, len(keys))
+		for i, k := range keys {
+			seen[k] = r
+			ents[i] = cowDeltaEntry{key: k, value: cowEmptyInlineValue}
+		}
+		runs[r] = cowBulkRun{
+			minKey:       ents[0].key,
+			maxKey:       ents[len(ents)-1].key,
+			entries:      ents,
+			sharedPrefix: cowSharedPrefixU16(ents[0].key, ents[len(ents)-1].key),
+			rawInline:    true,
+			bloom:        cowBulkBloomBuildEntries(ents),
+		}
+		totalCount += len(ents)
+		if r == 0 || runs[r].minKey < globalMin {
+			globalMin = runs[r].minKey
+		}
+		if r == 0 || runs[r].maxKey > globalMax {
+			globalMax = runs[r].maxKey
 		}
 	}
-	latestRunIdx := len(bulk.runs) - 1
-	hitLatest := make([][]byte, 0, len(bulk.runs[latestRunIdx].entries))
-	hitOldest := make([][]byte, 0, len(bulk.runs[0].entries))
+
+	bulk = &cowBulkRuns{
+		runs:   runs,
+		count:  totalCount,
+		minKey: globalMin,
+		maxKey: globalMax,
+	}
+
+	latestRunIdx := numRuns - 1
+	hitLatest = make([][]byte, 0, perRun)
+	hitOldest = make([][]byte, 0, perRun)
 	for k, latestRun := range seen {
 		if latestRun == latestRunIdx {
 			hitLatest = append(hitLatest, []byte(k))
@@ -913,30 +956,32 @@ func BenchmarkCOWSortedBatchLookup_16OverlappingRuns(b *testing.B) {
 	sortKeys(hitLatest)
 	sortKeys(hitOldest)
 
-	// Collect distinct in-range missing keys spread evenly across the keyspace.
-	missAll := make([][]byte, 0, 4096)
-	const maxMissProbe = 100_000
-	for i := 1; i < maxMissProbe-1 && len(missAll) < 4096; i += 17 {
+	missAll = make([][]byte, 0, 4096)
+	for i := 1; i < keyspace-1 && len(missAll) < 4096; i += 43 {
 		k := fmt.Sprintf("acct/%06d", i)
-		if k > bulk.minKey && k < bulk.maxKey {
-			if _, ok := seen[k]; !ok {
-				missAll = append(missAll, []byte(k))
-			}
+		if _, ok := seen[k]; !ok {
+			missAll = append(missAll, []byte(k))
 		}
 	}
-	for i := 1; i < maxMissProbe-1 && len(missAll) < 4096; i++ {
-		if i%17 == 1 {
+	for i := 1; i < keyspace-1 && len(missAll) < 4096; i++ {
+		if i%43 == 1 {
 			continue
 		}
 		k := fmt.Sprintf("acct/%06d", i)
-		if k > bulk.minKey && k < bulk.maxKey {
-			if _, ok := seen[k]; !ok {
-				missAll = append(missAll, []byte(k))
-			}
+		if _, ok := seen[k]; !ok {
+			missAll = append(missAll, []byte(k))
 		}
 	}
 	sortKeys(missAll)
+	return bulk, hitLatest, hitOldest, missAll
+}
 
+// BenchmarkCOWSortedBatchLookup_16OverlappingRuns measures sorted batch lookup
+// across 16 overlapping Bloom-enabled bulk runs (no base cowbtree), split into
+// distinct-key newest-run hits (HitLatest), oldest-run hits (HitOldest), and
+// in-range misses (MissAll) for all N=64, 256, 1024, 4096 with zero skips.
+func BenchmarkCOWSortedBatchLookup_16OverlappingRuns(b *testing.B) {
+	bulk, hitLatest, hitOldest, missAll := makeBenchSortedBatch16OverlappingRuns()
 	root := &COWRoot{bulk: bulk}
 	cases := []struct {
 		name string
@@ -947,13 +992,10 @@ func BenchmarkCOWSortedBatchLookup_16OverlappingRuns(b *testing.B) {
 		{"MissAll", missAll},
 	}
 	for _, tc := range cases {
+		if len(tc.pool) < 4096 {
+			b.Fatalf("%s distinct pool has %d keys, want >= 4096", tc.name, len(tc.pool))
+		}
 		for _, n := range []int{64, 256, 1024, 4096} {
-			if n > len(tc.pool) {
-				b.Run(fmt.Sprintf("%s/N=%d", tc.name, n), func(b *testing.B) {
-					b.Skipf("distinct pool has %d keys < %d", len(tc.pool), n)
-				})
-				continue
-			}
 			queries := make([][]byte, n)
 			for i := 0; i < n; i++ {
 				queries[i] = tc.pool[(i*len(tc.pool))/n]

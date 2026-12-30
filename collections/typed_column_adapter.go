@@ -10113,7 +10113,11 @@ func typedColumnAdapterPrepareInt64PredicateAggregateTargetedPartFromSections(fi
 	if image.PartID != refPartID || image.Rows != typedRows || image.Rows != physicalRows {
 		return nil, fmt.Errorf("collections: typed_column_part aggregate image/ref mismatch image_part=%d ref_part=%d image_rows=%d typed_manifest_rows=%d physical_rows=%d", image.PartID, refPartID, image.Rows, typedRows, physicalRows)
 	}
-	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorSection(descriptorRaw)
+	descriptorSection, err := typedColumnAdapterImageSingleSection(image, typedcolumn.ColumnPartImageSectionDescriptor)
+	if err != nil {
+		return nil, err
+	}
+	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -17468,7 +17472,7 @@ func typedColumnAdapterParseStatsOnly(raw []byte) (typedcolumn.ColumnPartStats, 
 	if section.Offset < 0 || section.Length < 0 || end > len(raw) {
 		return typedcolumn.ColumnPartStats{}, image.Rows, false, fmt.Errorf("collections: column stats section out of bounds")
 	}
-	stats, err := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+	stats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw[section.Offset:end])
 	if err != nil {
 		return typedcolumn.ColumnPartStats{}, image.Rows, false, err
 	}
@@ -17514,7 +17518,7 @@ func typedColumnAdapterParseMetadataSummary(raw []byte, needIntStats bool, strin
 			if section.Offset < 0 || section.Length < 0 || end > len(raw) {
 				return out, fmt.Errorf("collections: column stats section out of bounds")
 			}
-			partStats, err := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+			partStats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw[section.Offset:end])
 			if err != nil {
 				return out, err
 			}
@@ -18655,7 +18659,7 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 		if err != nil {
 			return nil, true, err
 		}
-		desc, partCols, err := typedcolumn.DecodeColumnPartDescriptorSection(descriptorRaw)
+		desc, partCols, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 		if err != nil {
 			return nil, true, err
 		}

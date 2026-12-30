@@ -4267,7 +4267,7 @@ func populateAndOrderProjectedPartTasksByZone(
 					if section.Offset < 0 || section.Length < 0 || end > len(raw) {
 						return rawScratch, fmt.Errorf("collections: columnar zone stats out of bounds generation=%d part_id=%d", ref.Generation, ref.PartID)
 					}
-					partStats, decErr := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+					partStats, decErr := typedcolumn.DecodeColumnPartStatsImageSection(section, raw[section.Offset:end])
 					if decErr != nil {
 						return rawScratch, fmt.Errorf("collections: columnar zone stats decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, decErr)
 					}

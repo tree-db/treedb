@@ -309,6 +309,7 @@ func execUpdateCore(
 	// Multi-table UPDATE ... FROM execution.
 	if stmt.From != nil {
 		budget := newMemBudget(qOpts)
+		budget.needRawBSON = dmlNeedsRawBSON(stmt.Assignments, stmt.Where, stmt.Returning)
 		var (
 			joinRes  *multiDMLJoinResult
 			allOps   [][]compiledUpdateOp
@@ -504,6 +505,7 @@ func execDeleteCore(
 	// Multi-table DELETE ... USING execution.
 	if stmt.Using != nil {
 		budget := newMemBudget(qOpts)
+		budget.needRawBSON = dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning)
 		joinCtx := ctx
 		if !dmlStatementNeedsDoc(col.MetaView(), stmt.Alias, nil, stmt.Where, stmt.Returning, tableHasTriggers(mgr, stmt.Table)) {
 			joinCtx = withMultiDMLOmitDoc(ctx)

@@ -1523,7 +1523,7 @@ func loadCollectionRowsByIDsWithOptions(
 	}
 	needDoc := includeDoc || hasDoc
 	bsonDocColIdx := -1
-	if needDoc && docFmt == collections.DocumentFormatBSON && meta.Options.RowSchema == nil {
+	if needDoc && budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON && meta.Options.RowSchema == nil {
 		bsonDocColIdx = len(cols)
 		cols = append(cols, memTableRawBSONDocCol)
 	}

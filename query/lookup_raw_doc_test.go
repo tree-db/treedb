@@ -793,4 +793,122 @@ func TestLookupSpec_BSONRawDocFieldsOrderAndSignedDecimal128(t *testing.T) {
 			})
 		}
 	})
+
+	// 4. Legacy BSON UnnestSpec.Path must preserve bsoncore.Document.LookupErr
+	//    semantics: canonical "arr.0.items" matches index 0 while noncanonical
+	//    "arr.01.items" must NOT match index 1.
+	t.Run("legacy_bson_unnest_path_noncanonical_array_segment", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "unnest_legacy_bson",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection unnest_legacy_bson: %v", err)
+		}
+		uc, _ := mgr.OpenCollection("unnest_legacy_bson")
+		rawDoc, err := bson.Marshal(bson.D{
+			{Key: "arr", Value: bson.A{
+				bson.D{{Key: "items", Value: bson.A{int64(10)}}},
+				bson.D{{Key: "items", Value: bson.A{int64(20)}}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("marshal unnest_legacy_bson: %v", err)
+		}
+		if _, err := uc.Insert([]byte("u1"), rawDoc); err != nil {
+			t.Fatalf("insert u1: %v", err)
+		}
+
+		runUnnest := func(path string) []int64 {
+			cp, err := query.Compile(uc, mgr, query.QueryPlan{
+				CollectionName: "unnest_legacy_bson",
+				Unnest:         &query.UnnestSpec{Path: path, Alias: "item"},
+				PostProject:    []query.NamedExpr{{Name: "item", Expr: query.Field("item")}},
+			}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+			if err != nil {
+				t.Fatalf("Compile(%q): %v", path, err)
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute(%q): %v", path, err)
+			}
+			out := make([]int64, len(res.Rows))
+			for i, r := range res.Rows {
+				out[i] = r.Values[0].I64
+			}
+			return out
+		}
+		if got := runUnnest("arr.0.items"); len(got) != 1 || got[0] != 10 {
+			t.Fatalf("canonical arr.0.items = %v, want [10]", got)
+		}
+		if got := runUnnest("arr.1.items"); len(got) != 1 || got[0] != 20 {
+			t.Fatalf("canonical arr.1.items = %v, want [20]", got)
+		}
+		if got := runUnnest("arr.01.items"); len(got) != 0 {
+			t.Fatalf("noncanonical arr.01.items = %v, want []", got)
+		}
+	})
+
+	// 5. Indexed JSON lookup with RawBSONDocAs must NOT perform extra primary
+	//    document fetches (the slot is guaranteed NULL for non-BSON collections).
+	t.Run("indexed_json_lookup_skips_primary_reads_for_raw_bson_slot", func(t *testing.T) {
+		for _, name := range []string{"json_l_skip", "json_r_skip"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    name,
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection %s: %v", name, err)
+			}
+		}
+		jl, _ := mgr.OpenCollection("json_l_skip")
+		jr, _ := mgr.OpenCollection("json_r_skip")
+		if _, err := jr.CreateIndex(collections.IndexDefinition{Name: "idx_k", Field: "k"}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		if _, err := jl.Insert([]byte("l1"), []byte(`{"k":1}`)); err != nil {
+			t.Fatalf("insert jl: %v", err)
+		}
+		if _, err := jr.Insert([]byte("r1"), []byte(`{"k":1,"tag":"ok"}`)); err != nil {
+			t.Fatalf("insert jr: %v", err)
+		}
+
+		runLookup := func(rawBSONAs string) *query.QueryResult {
+			proj := []query.NamedExpr{
+				{Name: "k", Expr: query.Field("r.k")},
+			}
+			if rawBSONAs != "" {
+				proj = append(proj, query.NamedExpr{Name: "rb", Expr: query.Field(rawBSONAs)})
+			}
+			cp, err := query.Compile(jl, mgr, query.QueryPlan{
+				CollectionName: "json_l_skip",
+				Lookup: &query.LookupSpec{
+					ForeignCollection: "json_r_skip",
+					LocalField:        "k",
+					ForeignField:      "k",
+					As:                "r",
+					ForeignFields:     []string{"k"},
+					RawBSONDocAs:      rawBSONAs,
+					JoinKind:          query.JoinInner,
+				},
+				PostProject: proj,
+			}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+			if err != nil {
+				t.Fatalf("Compile(rawBSONAs=%q): %v", rawBSONAs, err)
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute(rawBSONAs=%q): %v", rawBSONAs, err)
+			}
+			return res
+		}
+
+		baseRes := runLookup("")
+		bsonSlotRes := runLookup("raw_bson")
+		if len(bsonSlotRes.Rows) != 1 || !bsonSlotRes.Rows[0].Values[1].IsNullOrMissing() {
+			t.Fatalf("expected 1 row with NULL raw_bson slot, got %+v", bsonSlotRes.Rows)
+		}
+		if bsonSlotRes.Stats.PrimaryDocsRead != baseRes.Stats.PrimaryDocsRead {
+			t.Fatalf("PrimaryDocsRead with RawBSONDocAs on JSON = %d, want %d (same as without RawBSONDocAs)",
+				bsonSlotRes.Stats.PrimaryDocsRead, baseRes.Stats.PrimaryDocsRead)
+		}
+	})
 }

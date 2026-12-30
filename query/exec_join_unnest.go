@@ -228,6 +228,15 @@ func lookupBSONUnnestPath(doc []byte, pathParts []string, literalKeys bool) (bso
 	if len(pathParts) == 0 {
 		return bsoncore.Value{}, false
 	}
+	if !literalKeys {
+		// Preserve legacy UnnestSpec.Path semantics via bsoncore.Document.LookupErr
+		// (so noncanonical array segments such as "01" do not match index "1").
+		rv, err := bsoncore.Document(doc).LookupErr(pathParts...)
+		if err != nil {
+			return bsoncore.Value{}, false
+		}
+		return rv, true
+	}
 	cur := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: doc}
 	for _, part := range pathParts {
 		switch cur.Type {
@@ -721,7 +730,8 @@ func (cp *CompiledPlan) applyLookup(
 	// Optional raw documents are stored in a side slice indexed by docSeq-1 only
 	// when RawDocAs is configured so ordinary lookups pay zero extra storage.
 	needRawDoc := cp.lookupRawDocIdx >= 0
-	needRawBSONDoc := cp.lookupRawBSONDocIdx >= 0
+	hasRawBSONSlot := cp.lookupRawBSONDocIdx >= 0
+	needRawBSONDoc := hasRawBSONSlot && foreignFmt == collections.DocumentFormatBSON
 	needAnyRaw := needRawDoc || needRawBSONDoc
 	type foreignMatch struct {
 		docSeq int
@@ -1588,7 +1598,7 @@ func (cp *CompiledPlan) applyLookup(
 			if needRawDoc {
 				r.tuple[cp.lookupRawDocIdx] = NullValue()
 			}
-			if needRawBSONDoc {
+			if hasRawBSONSlot {
 				r.tuple[cp.lookupRawBSONDocIdx] = NullValue()
 			}
 			out = append(out, r)
@@ -1612,6 +1622,8 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				if needRawBSONDoc {
 					tup[cp.lookupRawBSONDocIdx] = matchRawBSONScratch[mi]
+				} else if hasRawBSONSlot {
+					tup[cp.lookupRawBSONDocIdx] = NullValue()
 				}
 				out = append(out, stagedRow{
 					id:       r.id,
@@ -1628,7 +1640,7 @@ func (cp *CompiledPlan) applyLookup(
 				if needRawDoc {
 					r.tuple[cp.lookupRawDocIdx] = NullValue()
 				}
-				if needRawBSONDoc {
+				if hasRawBSONSlot {
 					r.tuple[cp.lookupRawBSONDocIdx] = NullValue()
 				}
 				out = append(out, r)
@@ -1651,6 +1663,8 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					if needRawBSONDoc {
 						tup[cp.lookupRawBSONDocIdx] = matchRawBSONScratch[mi]
+					} else if hasRawBSONSlot {
+						tup[cp.lookupRawBSONDocIdx] = NullValue()
 					}
 					out = append(out, stagedRow{
 						id:       r.id,

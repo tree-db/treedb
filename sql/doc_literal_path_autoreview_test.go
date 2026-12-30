@@ -5578,5 +5578,74 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if grpVal != "20" || grpCnt != 2 {
 			t.Fatalf("grouped window JSON_EXTRACT(p._doc, '$.x') = (%q, cnt=%d), want (\"20\", cnt=2)", grpVal, grpCnt)
 		}
+
+		// 5. Windowed UNNEST alias must NOT shadow whole-document JSON reads
+		//    (_doc->>'elem', static JSON_EXTRACT(_doc, '$.elem'), dynamic JSON_EXTRACT(_doc, p)).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_unnest_shadow",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_unnest_shadow: %v", err)
+		}
+		usCol, _ := mgr.OpenCollection("ar_unnest_shadow")
+		if _, err := usCol.Insert([]byte("u1"), []byte(`{"elem":"stored","items":["expanded"],"p":"$.elem"}`)); err != nil {
+			t.Fatalf("insert ar_unnest_shadow: %v", err)
+		}
+		var uBare, uArrow, uStatic, uDyn string
+		var uRN int64
+		if err := db.QueryRow(
+			`SELECT elem, _doc->>'elem', JSON_EXTRACT(_doc, '$.elem'), JSON_EXTRACT(_doc, p), ROW_NUMBER() OVER () FROM ar_unnest_shadow, UNNEST(items) AS elem`,
+		).Scan(&uBare, &uArrow, &uStatic, &uDyn, &uRN); err != nil {
+			t.Fatalf("windowed UNNEST shadow query: %v", err)
+		}
+		if uBare != "expanded" || uArrow != "stored" || uStatic != "stored" || uDyn != "stored" {
+			t.Fatalf("windowed UNNEST shadow got bare=%q arrow=%q static=%q dyn=%q, want expanded/stored/stored/stored",
+				uBare, uArrow, uStatic, uDyn)
+		}
+
+		// 6. Extended BSON read and RETURNING that do NOT use JSON_EXTRACT must
+		//    not retain/charge a second full raw BSON copy under a tight budget.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_tight_mem",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_tight_mem: %v", err)
+		}
+		tmCol, _ := mgr.OpenCollection("ar_bson_tight_mem")
+		bigPad := strings.Repeat("Z", 32<<10)
+		bigRaw, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "pad", Value: bigPad},
+		})
+		if err != nil {
+			t.Fatalf("marshal bigRaw: %v", err)
+		}
+		if _, err := tmCol.Insert([]byte("t1"), bigRaw); err != nil {
+			t.Fatalf("insert t1: %v", err)
+		}
+		// Tight budget large enough for decoded fields + ExtJSON payload (and
+		// result row) but strictly smaller than adding a redundant 32 KiB raw
+		// BSON copy per row.
+		tightLimit := int64(len(bigRaw)*2 + 12<<10)
+		tightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(tightLimit))
+		defer func() { _ = tightDB.Close() }()
+		var gotID, gotRN int64
+		if err := tightDB.QueryRow(`SELECT id, ROW_NUMBER() OVER () FROM ar_bson_tight_mem`).Scan(&gotID, &gotRN); err != nil {
+			t.Fatalf("tight-budget extended BSON read without JSON_EXTRACT failed: %v", err)
+		}
+		if gotID != 1 || gotRN != 1 {
+			t.Fatalf("tight-budget extended BSON read got (%d, %d), want (1, 1)", gotID, gotRN)
+		}
+		// RETURNING charges decoded fields + ExtJSON payload during scan and
+		// row assembly (~4x payload), strictly below retaining a 5th raw BSON copy.
+		retTightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(int64(len(bigRaw)*4+12<<10)))
+		defer func() { _ = retTightDB.Close() }()
+		var retID int64
+		if err := retTightDB.QueryRow(`INSERT INTO ar_bson_tight_mem (id, pad) VALUES (2, ?) RETURNING id`, bigPad).Scan(&retID); err != nil {
+			t.Fatalf("tight-budget BSON INSERT RETURNING id failed: %v", err)
+		}
+		if retID != 2 {
+			t.Fatalf("tight-budget BSON INSERT RETURNING id = %d, want 2", retID)
+		}
 	})
 }

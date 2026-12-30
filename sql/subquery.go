@@ -29,6 +29,200 @@ type memBudget struct {
 	used           int64
 	limit          int64
 	maxResultBytes int64
+	needRawBSON    bool
+}
+
+func (b *memBudget) wantsRawBSON() bool {
+	return b != nil && b.needRawBSON
+}
+
+func exprNeedsRawBSON(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		if strings.EqualFold(n.Name, "JSON_EXTRACT") {
+			return true
+		}
+		for _, a := range n.Args {
+			if exprNeedsRawBSON(a) {
+				return true
+			}
+		}
+		for _, ob := range n.OrderBy {
+			if exprNeedsRawBSON(ob.Expr) {
+				return true
+			}
+		}
+		for _, ob := range n.WithinGroup {
+			if exprNeedsRawBSON(ob.Expr) {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return exprNeedsRawBSON(n.Left) || exprNeedsRawBSON(n.Right)
+	case *UnaryExpr:
+		return exprNeedsRawBSON(n.Child)
+	case *CastExpr:
+		return exprNeedsRawBSON(n.Expr)
+	case *arrayToStringCastExpr:
+		return exprNeedsRawBSON(n.Expr)
+	case *CaseExpr:
+		if exprNeedsRawBSON(n.Operand) || exprNeedsRawBSON(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprNeedsRawBSON(w.Cond) || exprNeedsRawBSON(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *InExpr:
+		if exprNeedsRawBSON(n.Child) {
+			return true
+		}
+		for _, v := range n.List {
+			if exprNeedsRawBSON(v) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return exprNeedsRawBSON(n.Child) || exprNeedsRawBSON(n.Low) || exprNeedsRawBSON(n.High)
+	case *LikeExpr:
+		return exprNeedsRawBSON(n.Child) || exprNeedsRawBSON(n.Pattern)
+	case *JSONPathExpr:
+		return exprNeedsRawBSON(n.Target)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if exprNeedsRawBSON(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprNeedsRawBSON(n.Target) || exprNeedsRawBSON(n.Index)
+	case *WindowExpr:
+		if exprNeedsRawBSON(n.Func) {
+			return true
+		}
+		if n.Over != nil {
+			for _, p := range n.Over.PartitionBy {
+				if exprNeedsRawBSON(p) {
+					return true
+				}
+			}
+			for _, ob := range n.Over.OrderBy {
+				if exprNeedsRawBSON(ob.Expr) {
+					return true
+				}
+			}
+		}
+		return false
+	case *SubqueryExpr:
+		return selectStmtNeedsRawBSON(n.Query)
+	case *ExistsExpr:
+		return selectStmtNeedsRawBSON(n.Query)
+	case *InSubqueryExpr:
+		return exprNeedsRawBSON(n.Child) || selectStmtNeedsRawBSON(n.Query)
+	default:
+		return false
+	}
+}
+
+func selectItemsNeedRawBSON(items []SelectItem) bool {
+	for _, it := range items {
+		if exprNeedsRawBSON(it.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func joinClauseNeedsRawBSON(j *JoinClause) bool {
+	if j == nil {
+		return false
+	}
+	if exprNeedsRawBSON(j.OnExpr) || selectStmtNeedsRawBSON(j.Subquery) {
+		return true
+	}
+	if j.TableFunc != nil {
+		for _, a := range j.TableFunc.Args {
+			if exprNeedsRawBSON(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectStmtNeedsRawBSON(s *SelectStmt) bool {
+	if s == nil {
+		return false
+	}
+	for _, cte := range s.With {
+		if selectStmtNeedsRawBSON(cte.Query) {
+			return true
+		}
+	}
+	if selectItemsNeedRawBSON(s.Select) || exprNeedsRawBSON(s.Where) || exprNeedsRawBSON(s.Having) {
+		return true
+	}
+	for _, g := range s.GroupBy {
+		if exprNeedsRawBSON(g) {
+			return true
+		}
+	}
+	for _, ob := range s.OrderBy {
+		if exprNeedsRawBSON(ob.Expr) {
+			return true
+		}
+	}
+	if selectStmtNeedsRawBSON(s.From.Subquery) {
+		return true
+	}
+	if s.From.TableFunc != nil {
+		for _, a := range s.From.TableFunc.Args {
+			if exprNeedsRawBSON(a) {
+				return true
+			}
+		}
+	}
+	if joinClauseNeedsRawBSON(s.Join) {
+		return true
+	}
+	for _, j := range s.ExtraJoins {
+		if joinClauseNeedsRawBSON(j) {
+			return true
+		}
+	}
+	for _, vr := range s.Values {
+		for _, e := range vr {
+			if exprNeedsRawBSON(e) {
+				return true
+			}
+		}
+	}
+	if s.recursive != nil && selectStmtNeedsRawBSON(s.recursive.term) {
+		return true
+	}
+	for _, br := range s.SetOpQueries() {
+		if selectStmtNeedsRawBSON(br) {
+			return true
+		}
+	}
+	return false
+}
+
+func dmlNeedsRawBSON(assignments []Assignment, where Expr, returning []SelectItem) bool {
+	for _, a := range assignments {
+		if exprNeedsRawBSON(a.Value) {
+			return true
+		}
+	}
+	return exprNeedsRawBSON(where) || selectItemsNeedRawBSON(returning)
 }
 
 // canPreallocValuesSlab reports whether eagerly allocating rows*cols query.Value
@@ -2230,6 +2424,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	if err := ec.ctx.Err(); err != nil {
 		return nil, err
 	}
+	if ec.budget != nil && !ec.budget.needRawBSON && selectStmtNeedsRawBSON(stmt) {
+		ec.budget.needRawBSON = true
+	}
 	if stmt.recursive != nil {
 		return ec.evalRecursiveCTE(stmt, outer)
 	}
@@ -4194,7 +4391,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
 		}
 		bsonDocColIdx := -1
-		if col != nil && meta.Options.RowSchema == nil && col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON {
+		if ec.budget.wantsRawBSON() && col != nil && meta.Options.RowSchema == nil && col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON {
 			bsonDocColIdx = len(cols)
 			cols = append(cols, memTableRawBSONDocCol)
 			postProj = append(postProj, query.NamedExpr{Name: memTableRawBSONDocCol, Expr: query.Field(query.PrimaryRawBSONDocField)})
@@ -4269,7 +4466,8 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 	var docIDs []string
 	var docPayloads []query.Value
 	var docBSONObjs []query.Value
-	if docFmt == collections.DocumentFormatBSON {
+	wantRawBSON := ec.budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON
+	if wantRawBSON {
 		docBSONObjs = make([]query.Value, 0)
 	}
 
@@ -4347,7 +4545,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			}
 		}
 		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
-		if docFmt == collections.DocumentFormatBSON {
+		if wantRawBSON {
 			docBytes += int64(len(raw)) + 24
 		}
 		for k, v := range fields {
@@ -4360,7 +4558,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		if err := ec.budget.addBytes(docBytes); err != nil {
 			return false, err
 		}
-		if docFmt == collections.DocumentFormatBSON {
+		if wantRawBSON {
 			if len(raw) > 0 {
 				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 			} else {
@@ -4391,7 +4589,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		cols = append(cols, memTableRawDocCol)
 	}
 	bsonDocColIdx := -1
-	if docFmt == collections.DocumentFormatBSON {
+	if wantRawBSON {
 		bsonDocColIdx = len(cols)
 		cols = append(cols, memTableRawBSONDocCol)
 	}
@@ -9072,7 +9270,8 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 						}
 					}
 				} else if isDoc {
-					if !isReservedJSONMetadataName(n.Path[0]) || !tbl.hasSyntheticDocSlot("") {
+					_, isUnnestAlias := tbl.unnestAliasSlots[n.Path[0]]
+					if !isUnnestAlias && (!isReservedJSONMetadataName(n.Path[0]) || !tbl.hasSyntheticDocSlot("")) {
 						if slot, exists := tbl.colIndex[n.Path[0]]; exists {
 							if len(n.Path) == 1 {
 								out = query.Field(fmt.Sprintf("__slot_%d", slot))
@@ -9310,12 +9509,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 								if bsonSlot, ok := tbl.resolveSyntheticBSONDocSlot(""); ok {
 									return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), query.Lit(pv)), nil
 								}
-								if len(segs) == 1 && (!isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot("")) {
+								_, isUnnestAlias := tbl.unnestAliasSlots[segs[0]]
+								if !isUnnestAlias && len(segs) == 1 && (!isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot("")) {
 									if slot, exists := tbl.colIndex[segs[0]]; exists {
 										return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
 									}
 								}
-								if len(segs) > 1 && (!isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot("")) {
+								if !isUnnestAlias && len(segs) > 1 && (!isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot("")) {
 									if slot, exists := tbl.colIndex[segs[0]]; exists {
 										if tbl.isJSONB(slot) {
 											return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(segs[1:], ".")))), nil

@@ -709,7 +709,8 @@ func loadReturningMemTableByIDs(
 	docIDs := make([]string, 0, len(ids))
 	docPayloads := make([]query.Value, 0, len(ids))
 	var docBSONObjs []query.Value
-	if docFmt == collections.DocumentFormatBSON {
+	wantRawBSON := budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON
+	if wantRawBSON {
 		docBSONObjs = make([]query.Value, 0, len(ids))
 	}
 
@@ -772,7 +773,7 @@ func loadReturningMemTableByIDs(
 			}
 		}
 		docBytes := int64(56) + int64(len(id)) + estimateValueBytes(docVal)
-		if docFmt == collections.DocumentFormatBSON {
+		if wantRawBSON {
 			docBytes += int64(len(raw)) + 24
 		}
 		for k, v := range fields {
@@ -785,7 +786,7 @@ func loadReturningMemTableByIDs(
 		if err := budget.addBytes(docBytes); err != nil {
 			return nil, err
 		}
-		if docFmt == collections.DocumentFormatBSON {
+		if wantRawBSON {
 			if len(raw) > 0 {
 				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 			} else {
@@ -804,7 +805,7 @@ func loadReturningMemTableByIDs(
 		colSet["_doc"] = docColIdx
 	}
 	bsonDocColIdx := -1
-	if docFmt == collections.DocumentFormatBSON {
+	if wantRawBSON {
 		bsonDocColIdx = len(cols)
 		cols = append(cols, memTableRawBSONDocCol)
 	}
@@ -1057,7 +1058,8 @@ func buildReturningMemTableFromDocs(
 	docIDs := make([]string, 0, len(ids))
 	docPayloads := make([]query.Value, 0, len(ids))
 	var docBSONObjs []query.Value
-	if docFmt == collections.DocumentFormatBSON {
+	wantRawBSON := budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON
+	if wantRawBSON {
 		docBSONObjs = make([]query.Value, 0, len(ids))
 	}
 
@@ -1122,7 +1124,7 @@ func buildReturningMemTableFromDocs(
 			}
 		}
 		docBytes := int64(56) + int64(len(id)) + estimateValueBytes(docVal)
-		if docFmt == collections.DocumentFormatBSON {
+		if wantRawBSON {
 			docBytes += int64(len(raw)) + 24
 		}
 		for k, v := range fields {
@@ -1135,7 +1137,7 @@ func buildReturningMemTableFromDocs(
 		if err := budget.addBytes(docBytes); err != nil {
 			return nil, err
 		}
-		if docFmt == collections.DocumentFormatBSON {
+		if wantRawBSON {
 			if len(raw) > 0 {
 				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 			} else {
@@ -1154,7 +1156,7 @@ func buildReturningMemTableFromDocs(
 		colSet["_doc"] = docColIdx
 	}
 	bsonDocColIdx := -1
-	if docFmt == collections.DocumentFormatBSON {
+	if wantRawBSON {
 		bsonDocColIdx = len(cols)
 		cols = append(cols, memTableRawBSONDocCol)
 	}
@@ -1468,6 +1470,7 @@ func preflightUpdateReturningBudget(
 		return nil, nil
 	}
 	preflightBudget := newMemBudget(qOpts)
+	preflightBudget.needRawBSON = selectItemsNeedRawBSON(items)
 	for _, id := range ids {
 		if err := preflightBudget.addBytes(int64(len(id)) + 24); err != nil {
 			return nil, err
@@ -1635,6 +1638,7 @@ func execInsertReturning(
 		return nil, err
 	}
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
 	}
@@ -2059,6 +2063,7 @@ func execUpdateReturning(
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(stmt.Assignments, stmt.Where, stmt.Returning)
 
 	// Multi-table UPDATE ... FROM ... RETURNING execution.
 	if stmt.From != nil {
@@ -2401,6 +2406,7 @@ func execDeleteReturning(
 	meta := col.Meta()
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning)
 
 	// Multi-table DELETE ... USING ... RETURNING execution.
 	if stmt.Using != nil {

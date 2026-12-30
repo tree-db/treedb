@@ -3220,6 +3220,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		return nil, err
 	}
 	budget := newMemBudget(c.effectiveQueryOptsWithCtx(ctx))
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 	selectColCount := -1
 	effectiveStmt := stmt
 	if stmt.Select != nil {
@@ -3500,6 +3501,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	format := docFormatForTx(col, meta)
 	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(stmt.Assignments, stmt.Where, stmt.Returning)
 
 	rcLock := shouldRCLockDML(ctx, c.activeTx, stmt.Table)
 	var lockTracker *pooledStmtRowLockTracker
@@ -3887,6 +3889,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	format := docFormatForTx(col, meta)
 	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning)
 
 	rcLock := shouldRCLockDML(ctx, c.activeTx, stmt.Table)
 	var lockTracker *pooledStmtRowLockTracker
@@ -6429,6 +6432,7 @@ func evalMultiDMLJoinWithRCLock(
 			evalCtx = withMultiDMLSkipRCLock(ctx)
 		}
 		budget := newMemBudget(qOpts)
+		budget.needRawBSON = exprNeedsRawBSON(where)
 		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(evalCtx, pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
 		if err != nil {
 			if len(retainedIDChunks) > 0 && lockTracker != nil && lockTracker.len() > 0 {
@@ -7480,7 +7484,7 @@ func loadCollectionToMemTableInTx(
 			cols = append(cols, "_doc")
 		}
 		bsonDocColIdx := -1
-		if docFmt == collections.DocumentFormatBSON && meta.Options.RowSchema == nil {
+		if budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON && meta.Options.RowSchema == nil {
 			bsonDocColIdx = len(cols)
 			cols = append(cols, memTableRawBSONDocCol)
 		}
@@ -7610,7 +7614,8 @@ func loadCollectionToMemTableInTx(
 	var docIDs []string
 	var docPayloads []query.Value
 	var docBSONObjs []query.Value
-	if docFmt == collections.DocumentFormatBSON {
+	wantRawBSON := budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON
+	if wantRawBSON {
 		docBSONObjs = make([]query.Value, 0)
 	}
 
@@ -7661,7 +7666,7 @@ func loadCollectionToMemTableInTx(
 			fields = decodeJSONFields(raw)
 		}
 		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
-		if docFmt == collections.DocumentFormatBSON {
+		if wantRawBSON {
 			docBytes += int64(len(raw)) + 24
 		}
 		for k, v := range fields {
@@ -7674,7 +7679,7 @@ func loadCollectionToMemTableInTx(
 		if err := budget.addBytes(docBytes); err != nil {
 			return false, err
 		}
-		if docFmt == collections.DocumentFormatBSON {
+		if wantRawBSON {
 			if len(raw) > 0 {
 				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 			} else {
@@ -7705,7 +7710,7 @@ func loadCollectionToMemTableInTx(
 		cols = append(cols, memTableRawDocCol)
 	}
 	bsonDocColIdx := -1
-	if docFmt == collections.DocumentFormatBSON {
+	if wantRawBSON {
 		bsonDocColIdx = len(cols)
 		cols = append(cols, memTableRawBSONDocCol)
 	}

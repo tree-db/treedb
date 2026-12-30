@@ -643,12 +643,15 @@ func (c *Collection) queryColumnMetadataAggregates(
 		if genSummaryErr != nil {
 			return ColumnMetadataAggResult{}, genSummaryErr
 		}
+		if err := ctx.Err(); err != nil {
+			return ColumnMetadataAggResult{}, err
+		}
 		if hasGenSummary {
 			taskRefs := make([]ColumnAssetRef, len(tasks))
 			for i := range tasks {
 				taskRefs[i] = tasks[i].typedRef.Ref
 			}
-			return evaluateMetadataAggregatesFromGenerationSummary(genSummary, taskRefs, specs, resolvedCols)
+			return evaluateMetadataAggregatesFromGenerationSummary(ctx, genSummary, taskRefs, specs, resolvedCols)
 		}
 	}
 
@@ -5878,13 +5881,20 @@ func collectColumnPartStage2PrefetchRanges(
 	var (
 		img    typedcolumn.ColumnPartImage
 		hasImg bool
+		lc     *columnPartLayoutChecksums
 	)
+	metaVerified := columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
 	if allowHeaderCache && cleanRootDir != "" {
 		if hk, ok := columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, ref); ok {
 			if snap, hit := globalColumnPartHeaderCache.get(hk); hit {
 				img = snap.imageHeader
 				img.Bytes = pview.raw
 				hasImg = true
+			}
+			if metaVerified {
+				if cachedLC, hitLC := globalColumnPartHeaderCache.getLayoutChecksums(hk); hitLC {
+					lc = cachedLC
+				}
 			}
 		}
 	}
@@ -5895,6 +5905,16 @@ func collectColumnPartStage2PrefetchRanges(
 			return dst[:0]
 		}
 		img = parsed
+	}
+
+	sectionAlreadyVerified := func(sec typedcolumn.ColumnPartImageSection, contractSec typedcolumn.ColumnPartLayoutContractSection) bool {
+		if lc == nil || contractSec.Length <= 0 {
+			return false
+		}
+		if sec.Offset != contractSec.Offset || sec.Length != contractSec.Length {
+			return false
+		}
+		return columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, contractSec.Offset, contractSec.Length, contractSec.Checksum)
 	}
 
 	ranges := dst[:0]
@@ -5908,7 +5928,7 @@ func collectColumnPartStage2PrefetchRanges(
 		})
 	}
 
-	if !columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
+	if !metaVerified {
 		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionLayoutContract); ok {
 			addSec(sec)
 		}
@@ -5921,19 +5941,47 @@ func collectColumnPartStage2PrefetchRanges(
 	}
 	if includeDict {
 		if sec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries); ok && int64(sec.Length) <= perPartCapBytes/2 {
-			addSec(sec)
+			// For v3+ indexed dictionaries (lc.HasDictIndexHeader), partial entry
+			// verification must NOT be treated as whole-section verification.
+			wholeDictVerified := false
+			if lc != nil && !lc.HasDictIndexHeader {
+				for _, colLC := range lc.Columns {
+					if colLC.HasDictionary && sectionAlreadyVerified(sec, colLC.Dictionary) {
+						wholeDictVerified = true
+						break
+					}
+				}
+			}
+			if !wholeDictVerified {
+				addSec(sec)
+			}
 		}
 	}
 	for _, colName := range projectedCols {
+		var (
+			colLC   typedcolumn.ColumnPartLayoutContractFastColumn
+			okColLC bool
+		)
+		if lc != nil {
+			colLC, okColLC = lc.Columns[colName]
+		}
 		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, colName); ok {
-			addSec(sec)
+			// Block-verified columns never populate the whole-section cache key,
+			// so only a true whole-section verification hit omits the range.
+			if !(okColLC && !colLC.HasOffsetsValues && sectionAlreadyVerified(sec, colLC.Section)) {
+				addSec(sec)
+			}
 			continue
 		}
 		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnOffsets, colName); ok {
-			addSec(sec)
+			if !(okColLC && colLC.HasOffsetsValues && sectionAlreadyVerified(sec, colLC.Offsets)) {
+				addSec(sec)
+			}
 		}
 		if sec, ok := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnValues, colName); ok {
-			addSec(sec)
+			if !(okColLC && colLC.HasOffsetsValues && sectionAlreadyVerified(sec, colLC.Values)) {
+				addSec(sec)
+			}
 		}
 	}
 	return ranges

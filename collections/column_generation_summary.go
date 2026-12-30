@@ -275,7 +275,8 @@ type columnPartLookaheadPrefetcher struct {
 	cleanRootDir     string
 	allowHeaderCache bool
 
-	stage1Done     []atomic.Bool
+	stage1Claimed  []atomic.Bool
+	stage1Ready    []atomic.Bool
 	stage2Done     []atomic.Bool
 	budgetMu       sync.Mutex
 	partAdvised    []int64
@@ -328,7 +329,8 @@ func newColumnPartLookaheadPrefetcher(
 		enableStage2:     enableStage2 && len(projectedCols) > 0,
 		cleanRootDir:     cleanRootDir,
 		allowHeaderCache: allowHeaderCache,
-		stage1Done:       make([]atomic.Bool, len(uniqueRefs)),
+		stage1Claimed:    make([]atomic.Bool, len(uniqueRefs)),
+		stage1Ready:      make([]atomic.Bool, len(uniqueRefs)),
 		stage2Done:       make([]atomic.Bool, len(uniqueRefs)),
 		partAdvised:      make([]int64, len(uniqueRefs)),
 		partReleased:     make([]bool, len(uniqueRefs)),
@@ -466,9 +468,10 @@ func (p *columnPartLookaheadPrefetcher) onTaskStart(taskIdx int, rc *columnPhysi
 		p.advisePartStage1(slot, rc)
 	}
 
-	// Stage 2: for a part whose Stage 1 metadata was already prefetched, parse
-	// its manifest header and advise coalesced projected column sections ahead
-	// of the worker that will soon process it.
+	// Stage 2: for a part whose Stage 1 metadata hints have already been
+	// published (or confirmed in the verification cache), parse its manifest
+	// header and advise coalesced projected column sections ahead of the worker.
+	// Unready slots are left eligible for retry rather than skipped permanently.
 	if p.enableStage2 && !p.isBudgetFull() {
 		lead := p.budget.windowParts / 2
 		if lead < 1 {
@@ -478,8 +481,48 @@ func (p *columnPartLookaheadPrefetcher) onTaskStart(taskIdx int, rc *columnPhysi
 		if stage2Target >= len(p.partRefs) {
 			stage2Target = len(p.partRefs) - 1
 		}
-		if slot, ok := p.claimFrontier(&p.stage2Frontier, curSlot+1, stage2Target); ok {
-			p.advisePartStage2(slot, rc)
+		if slot, ok := p.claimReadyStage2Slot(curSlot+1, stage2Target); ok {
+			p.advisePartStage2Claimed(slot, rc)
+		}
+	}
+}
+
+func (p *columnPartLookaheadPrefetcher) claimReadyStage2Slot(minSlot, maxSlot int) (int, bool) {
+	if minSlot > maxSlot {
+		return 0, false
+	}
+	start := int(p.stage2Frontier.Load())
+	if start < minSlot {
+		start = minSlot
+	}
+	for s := start; s <= maxSlot; s++ {
+		if p.isPartReleased(s) || p.stage2Done[s].Load() {
+			p.advanceFrontierMonotonic(&p.stage2Frontier, int64(s+1))
+			continue
+		}
+		if !p.stage1Ready[s].Load() {
+			// Stage 1 is still in progress (or did not run yet): leave s eligible
+			// for retry on a future onTaskStart without advancing stage2Frontier past it.
+			continue
+		}
+		if p.stage2Done[s].CompareAndSwap(false, true) {
+			if s == start {
+				p.advanceFrontierMonotonic(&p.stage2Frontier, int64(s+1))
+			}
+			return s, true
+		}
+	}
+	return 0, false
+}
+
+func (p *columnPartLookaheadPrefetcher) advanceFrontierMonotonic(frontier *atomic.Int64, target int64) {
+	for {
+		cur := frontier.Load()
+		if cur >= target {
+			return
+		}
+		if frontier.CompareAndSwap(cur, target) {
+			return
 		}
 	}
 }
@@ -545,7 +588,7 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage1(slot int, rc *columnPhy
 	if slot < 0 || slot >= len(p.partRefs) || p.isPartReleased(slot) {
 		return
 	}
-	if !p.stage1Done[slot].CompareAndSwap(false, true) {
+	if !p.stage1Claimed[slot].CompareAndSwap(false, true) {
 		return
 	}
 	ref := p.partRefs[slot]
@@ -559,6 +602,7 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage1(slot int, rc *columnPhy
 	defer releaseView()
 	if columnAssetVerifiedChecksumCacheContains(specRC.rootDir, ref, pview.fileIdentity) ||
 		columnAssetVerifiedSectionCacheContains(specRC.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
+		p.stage1Ready[slot].Store(true)
 		return
 	}
 
@@ -581,6 +625,8 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage1(slot int, rc *columnPhy
 	}
 	granted := p.reserveBytes(slot, want)
 	if granted <= 0 {
+		// Allow Stage 1 retry once budget frees up; do not publish stage1Ready.
+		p.stage1Claimed[slot].Store(false)
 		return
 	}
 	var coalescedBuf [4]columnAssetByteRange
@@ -599,16 +645,24 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage1(slot int, rc *columnPhy
 	if advised < granted {
 		p.unreserveUnused(slot, granted-advised)
 	}
+	p.stage1Ready[slot].Store(true)
 }
 
 func (p *columnPartLookaheadPrefetcher) advisePartStage2(slot int, rc *columnPhysicalAssetReadCache) {
 	if slot < 0 || slot >= len(p.partRefs) || p.isPartReleased(slot) {
 		return
 	}
-	if !p.stage1Done[slot].Load() {
+	if !p.stage1Ready[slot].Load() {
 		return
 	}
 	if !p.stage2Done[slot].CompareAndSwap(false, true) {
+		return
+	}
+	p.advisePartStage2Claimed(slot, rc)
+}
+
+func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *columnPhysicalAssetReadCache) {
+	if slot < 0 || slot >= len(p.partRefs) || p.isPartReleased(slot) {
 		return
 	}
 	ref := p.partRefs[slot]
@@ -890,15 +944,50 @@ func columnGenerationSummaryPartsDigestFromSummary(parts []ColumnGenerationPartS
 	return sum
 }
 
+var (
+	errColumnGenerationSummaryExceedsBudget        = errors.New("collections: column generation summary exceeds size/memory budget")
+	columnGenerationSummaryMaxDecodedBytesOverride atomic.Int64
+)
+
+func columnGenerationSummaryMaxDecodedBytesLimit() int64 {
+	if v := columnGenerationSummaryMaxDecodedBytesOverride.Load(); v > 0 {
+		return v
+	}
+	return columnGenerationSummaryMaxDecodedBytes
+}
+
+// columnGenerationSummaryDecodedBytes computes the exact decoded-memory budget
+// shared by the encoder/publisher, decoder, and LRU cache so a sidecar that
+// would fail decoder memory checks is never published on disk.
+func columnGenerationSummaryDecodedBytes(s *ColumnGenerationSummary) int64 {
+	if s == nil {
+		return 0
+	}
+	total := int64(unsafe.Sizeof(ColumnGenerationSummary{}))
+	total += int64(len(s.ColNames)) * (int64(unsafe.Sizeof("")) + 48)
+	for _, name := range s.ColNames {
+		total += int64(len(name))
+	}
+	total += int64(len(s.Parts)) * (int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48)
+	perStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationInt64ColumnStats{}))
+	for i := range s.Parts {
+		total += int64(len(s.Parts[i].intColStats)) * perStatBytes
+	}
+	return total
+}
+
 func encodeColumnGenerationSummary(s *ColumnGenerationSummary) ([]byte, error) {
 	if s == nil {
 		return nil, errors.New("collections: nil column generation summary")
 	}
 	if len(s.Parts) > columnGenerationSummaryMaxParts {
-		return nil, fmt.Errorf("collections: column generation summary part_count=%d exceeds max %d", len(s.Parts), columnGenerationSummaryMaxParts)
+		return nil, fmt.Errorf("%w: part_count=%d exceeds max %d", errColumnGenerationSummaryExceedsBudget, len(s.Parts), columnGenerationSummaryMaxParts)
 	}
 	if len(s.ColNames) > columnGenerationSummaryMaxColumns {
-		return nil, fmt.Errorf("collections: column generation summary column_count=%d exceeds max %d", len(s.ColNames), columnGenerationSummaryMaxColumns)
+		return nil, fmt.Errorf("%w: column_count=%d exceeds max %d", errColumnGenerationSummaryExceedsBudget, len(s.ColNames), columnGenerationSummaryMaxColumns)
+	}
+	if maxDecoded := columnGenerationSummaryMaxDecodedBytesLimit(); columnGenerationSummaryDecodedBytes(s) > maxDecoded {
+		return nil, fmt.Errorf("%w: decoded_bytes=%d exceeds max %d", errColumnGenerationSummaryExceedsBudget, columnGenerationSummaryDecodedBytes(s), maxDecoded)
 	}
 
 	var payload bytes.Buffer
@@ -1000,7 +1089,7 @@ func encodeColumnGenerationSummary(s *ColumnGenerationSummary) ([]byte, error) {
 
 	rawPayload := payload.Bytes()
 	if len(rawPayload) > columnGenerationSummaryMaxRawBytes {
-		return nil, fmt.Errorf("collections: column generation summary raw_bytes=%d exceeds max %d", len(rawPayload), columnGenerationSummaryMaxRawBytes)
+		return nil, fmt.Errorf("%w: raw_bytes=%d exceeds max %d", errColumnGenerationSummaryExceedsBudget, len(rawPayload), columnGenerationSummaryMaxRawBytes)
 	}
 
 	storedPayload := rawPayload
@@ -1017,7 +1106,7 @@ func encodeColumnGenerationSummary(s *ColumnGenerationSummary) ([]byte, error) {
 		}
 	}
 	if len(storedPayload) > columnGenerationSummaryMaxStoredBytes {
-		return nil, fmt.Errorf("collections: column generation summary stored_bytes=%d exceeds max %d", len(storedPayload), columnGenerationSummaryMaxStoredBytes)
+		return nil, fmt.Errorf("%w: stored_bytes=%d exceeds max %d", errColumnGenerationSummaryExceedsBudget, len(storedPayload), columnGenerationSummaryMaxStoredBytes)
 	}
 
 	out := make([]byte, columnGenerationSummaryHeaderBytes+len(storedPayload))
@@ -1157,12 +1246,13 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 		return v, nil
 	}
 
+	maxDecodedBytes := columnGenerationSummaryMaxDecodedBytesLimit()
 	var decodedBytes int64 = int64(unsafe.Sizeof(ColumnGenerationSummary{}))
 	if int64(colCount)*columnGenerationSummaryMinColNameBytes > int64(len(payload)-pos) {
 		return nil, fmt.Errorf("collections: corrupt column generation summary: column_count=%d cannot fit in remaining %d bytes", colCount, len(payload)-pos)
 	}
 	colAllocBytes := int64(colCount) * (int64(unsafe.Sizeof("")) + 48)
-	if decodedBytes+colAllocBytes > columnGenerationSummaryMaxDecodedBytes {
+	if decodedBytes+colAllocBytes > maxDecodedBytes {
 		return nil, fmt.Errorf("collections: corrupt column generation summary: column_count=%d exceeds decoded memory budget", colCount)
 	}
 	decodedBytes += colAllocBytes
@@ -1177,7 +1267,7 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 			return nil, errors.New("collections: corrupt column generation summary: column name length out of bounds")
 		}
 		decodedBytes += int64(nLen)
-		if decodedBytes > columnGenerationSummaryMaxDecodedBytes {
+		if decodedBytes > maxDecodedBytes {
 			return nil, errors.New("collections: corrupt column generation summary: decoded column names exceed memory budget")
 		}
 		colNames[i] = string(payload[pos : pos+int(nLen)])
@@ -1188,7 +1278,7 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 		return nil, fmt.Errorf("collections: corrupt column generation summary: part_count=%d cannot fit in remaining %d bytes", partCount, len(payload)-pos)
 	}
 	partAllocBytes := int64(partCount) * (int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48)
-	if decodedBytes+partAllocBytes > columnGenerationSummaryMaxDecodedBytes {
+	if decodedBytes+partAllocBytes > maxDecodedBytes {
 		return nil, fmt.Errorf("collections: corrupt column generation summary: part_count=%d exceeds decoded memory budget", partCount)
 	}
 	decodedBytes += partAllocBytes
@@ -1284,7 +1374,7 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 				return nil, fmt.Errorf("collections: corrupt column generation summary: int_col_count=%d cannot fit in remaining %d bytes", intColCount64, len(payload)-pos)
 			}
 			statAllocBytes := int64(intColCount64) * (int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationInt64ColumnStats{})))
-			if decodedBytes+statAllocBytes > columnGenerationSummaryMaxDecodedBytes {
+			if decodedBytes+statAllocBytes > maxDecodedBytes {
 				return nil, errors.New("collections: corrupt column generation summary: decoded stats exceed memory budget")
 			}
 			decodedBytes += statAllocBytes
@@ -1482,20 +1572,8 @@ type columnGenerationSummaryFileStamp struct {
 }
 
 func estimateColumnGenerationSummaryBytes(s *ColumnGenerationSummary) int64 {
-	if s == nil {
-		return 0
-	}
-	total := int64(unsafe.Sizeof(*s))
-	total += int64(len(s.ColNames)) * (int64(unsafe.Sizeof("")) + 48)
-	for _, name := range s.ColNames {
-		total += int64(len(name))
-	}
-	total += int64(len(s.Parts)) * (int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48)
-	perStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationInt64ColumnStats{}))
-	for i := range s.Parts {
-		total += int64(len(s.Parts[i].intColStats)) * perStatBytes
-	}
-	if total <= 0 {
+	total := columnGenerationSummaryDecodedBytes(s)
+	if s != nil && total <= 0 {
 		return 1
 	}
 	return total
@@ -2186,8 +2264,17 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	}
 	summary.buildIndexes()
 
+	// Do not publish a summary that would exceed the reader's decoded-memory or
+	// wire limits; skip cleanly so readers fall back to the valid .tca assets
+	// instead of failing closed on an unreadable sidecar.
+	if columnGenerationSummaryDecodedBytes(summary) > columnGenerationSummaryMaxDecodedBytesLimit() {
+		return false, nil
+	}
 	encoded, err := encodeColumnGenerationSummary(summary)
 	if err != nil {
+		if errors.Is(err, errColumnGenerationSummaryExceedsBudget) {
+			return false, nil
+		}
 		return false, err
 	}
 	onDiskBytes, err := sealColumnGenerationSummary(fc, view.AssetNamespace, encoded)
@@ -2376,11 +2463,17 @@ func applyPartTaskZoneSummaryFromGenSummary(
 // parity (including exact overflow / missing-stats ErrColumnQueryPlanUnsupported
 // semantics) with the per-part path in queryColumnMetadataAggregates.
 func evaluateMetadataAggregatesFromGenerationSummary(
+	ctx context.Context,
 	summary *ColumnGenerationSummary,
 	refs []ColumnAssetRef,
 	specs []ColumnMetadataAggSpec,
 	resolvedCols []string,
 ) (ColumnMetadataAggResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ColumnMetadataAggResult{}, err
+		}
+	}
 	type sumAcc struct {
 		count  int64
 		sumBig *big.Int
@@ -2408,6 +2501,11 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 	var totalRows int64
 	var partsScanned int64
 	for _, ref := range refs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return ColumnMetadataAggResult{}, err
+			}
+		}
 		part, ok := summary.partByRef(ref)
 		if !ok {
 			return ColumnMetadataAggResult{}, fmt.Errorf("%w: generation summary missing part gen=%d part_id=%d", ErrColumnQueryPlanUnsupported, ref.Generation, ref.PartID)
@@ -2550,6 +2648,11 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 		}
 	}
 
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ColumnMetadataAggResult{}, err
+		}
+	}
 	return ColumnMetadataAggResult{
 		Values:       out,
 		RowsExamined: totalRows,

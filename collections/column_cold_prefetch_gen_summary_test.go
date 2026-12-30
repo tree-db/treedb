@@ -1725,4 +1725,225 @@ func TestColumnGenerationSummary_HardeningRegressions(t *testing.T) {
 			t.Fatalf("expected pre-alloc rejection for huge col_count, got err=%v", err)
 		}
 	})
+
+	t.Run("SummaryExceedingDecodedBudgetSkipsPublicationAndFallsBack", func(t *testing.T) {
+		cols := []ColumnStoreColumn{
+			{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "v", Path: "v", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		}
+		col, d, cleanup := openColdV4TestCollection(t, "gen_summary_decoded_budget", cols, nil, ColumnRetainedPayloadNone)
+		defer cleanup()
+
+		for p := 0; p < 4; p++ {
+			ids := [][]byte{[]byte(fmt.Sprintf("p%d_r0", p)), []byte(fmt.Sprintf("p%d_r1", p))}
+			docs := [][]byte{
+				[]byte(fmt.Sprintf(`{"k":%d,"v":10}`, p*10+1)),
+				[]byte(fmt.Sprintf(`{"k":%d,"v":20}`, p*10+2)),
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch %d: %v", p, err)
+			}
+		}
+
+		// Force a tight decoded-memory budget (512 B) that a compact 4-part summary
+		// fits well within wire limits (<< 32 MiB raw / 16 MiB stored) yet exceeds
+		// in decoded Go struct/stat memory.
+		columnGenerationSummaryMaxDecodedBytesOverride.Store(512)
+		defer columnGenerationSummaryMaxDecodedBytesOverride.Store(0)
+
+		built, err := col.BuildColumnGenerationSummary(ctx)
+		if err != nil {
+			t.Fatalf("BuildColumnGenerationSummary should skip cleanly on decoded budget overflow, got err=%v", err)
+		}
+		if built {
+			t.Fatalf("BuildColumnGenerationSummary must return built=false when decoded budget exceeded")
+		}
+
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		summaryPath, _, err := columnGenerationSummaryFilePath(view.ColumnAssetRootDir, view.AssetNamespace)
+		closeView()
+		if err != nil {
+			t.Fatalf("columnGenerationSummaryFilePath: %v", err)
+		}
+		if _, statErr := os.Stat(summaryPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("oversized-decoded summary must not be published on disk, stat err=%v", statErr)
+		}
+
+		// Queries must still succeed cleanly via .tca fallback.
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+		aggRes, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+			{Op: ColumnMetadataAggCountStar},
+			{Op: ColumnMetadataAggSum, Column: "v"},
+		})
+		if err != nil {
+			t.Fatalf("QueryColumnMetadataAggregates fallback failed: %v", err)
+		}
+		if aggRes.RowsExamined != 8 || aggRes.Values[1].Int64 != 120 {
+			t.Fatalf("unexpected fallback agg result: rows=%d vals=%+v", aggRes.RowsExamined, aggRes.Values)
+		}
+	})
+
+	t.Run("Stage1ClaimAndReadySplitLeavesUnreadyStage2Eligible", func(t *testing.T) {
+		refs := make([]ColumnAssetRef, 4)
+		for i := range refs {
+			refs[i] = ColumnAssetRef{Generation: 1, PartID: uint64(i + 1), FileID: 1, Offset: int64(i * 4096), Length: 4096}
+		}
+		p := newColumnPartLookaheadPrefetcher(refs, 4, []string{"k"}, false, true, "", false)
+		if p == nil {
+			t.Fatalf("expected non-nil prefetcher")
+		}
+		// Simulate Stage 1 having claimed slot 1 without publishing stage1Ready yet.
+		p.stage1Claimed[1].Store(true)
+		if slot, ok := p.claimReadyStage2Slot(1, 2); ok {
+			t.Fatalf("Stage 2 must not claim unready slot 1 (got slot=%d)", slot)
+		}
+		if got := p.stage2Frontier.Load(); got != 0 {
+			t.Fatalf("stage2Frontier advanced to %d past unready slot 1", got)
+		}
+		// Once Stage 1 finishes and publishes stage1Ready, slot 1 MUST be eligible for retry.
+		p.stage1Ready[1].Store(true)
+		slot, ok := p.claimReadyStage2Slot(1, 2)
+		if !ok || slot != 1 {
+			t.Fatalf("Stage 2 should claim slot 1 after stage1Ready=true, got slot=%d ok=%v", slot, ok)
+		}
+	})
+
+	t.Run("Stage2LookaheadSkipsVerifiedWholePayloadSections", func(t *testing.T) {
+		cols := []ColumnStoreColumn{
+			{Name: "a", Path: "a", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			{Name: "b", Path: "b", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		}
+		col, d, cleanup := openColdV4TestCollection(t, "stage2_skip_verified", cols, nil, ColumnRetainedPayloadNone)
+		defer cleanup()
+
+		const n = 200
+		ids := make([][]byte, n)
+		docs := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			ids[i] = []byte(fmt.Sprintf("r%04d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"a":%d,"b":%d}`, i, i*3))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		defer closeView()
+		if len(view.TypedColumnPartRefs) == 0 {
+			t.Fatalf("expected typed column part ref")
+		}
+		ref := view.TypedColumnPartRefs[0].Ref
+
+		rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(view.ColumnAssetRootDir, view.AssetNamespace, ColumnAssetReadIntegrityCachedVerify)
+		if err != nil {
+			t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity: %v", err)
+		}
+		defer func() { _ = rc.close() }()
+		rc.returnViews = true
+
+		pview, usedLazy, err := rc.acquireProjectedMappedView(ref)
+		if err != nil || !usedLazy {
+			t.Fatalf("acquireProjectedMappedView: usedLazy=%v err=%v", usedLazy, err)
+		}
+		img, err := typedcolumn.ParseColumnPartImage(pview.raw)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		lc, err := verifyColumnPartMetadataSections(&rc, ref, pview, img, true, true)
+		if err != nil || lc == nil {
+			t.Fatalf("verifyColumnPartMetadataSections: lc=%v err=%v", lc, err)
+		}
+		// Mark ONLY column "a" whole section verified (leave "b" unverified).
+		colA := lc.Columns["a"]
+		colB := lc.Columns["b"]
+		if err := verifyColumnPartSectionChecksum(&rc, ref, pview, "column a", colA.Section); err != nil {
+			t.Fatalf("verify column a: %v", err)
+		}
+
+		cleanRoot := filepath.Clean(d.ColumnAssetRootDir())
+		ranges := collectColumnPartStage2PrefetchRanges(&rc, ref, pview, []string{"a", "b"}, false, 8<<20, cleanRoot, true, nil)
+		wantBOff := ref.Offset + int64(colB.Section.Offset)
+		wantAOff := ref.Offset + int64(colA.Section.Offset)
+		foundA := false
+		foundB := false
+		for _, r := range ranges {
+			if r.off == wantAOff && r.length == int64(colA.Section.Length) {
+				foundA = true
+			}
+			if r.off == wantBOff && r.length == int64(colB.Section.Length) {
+				foundB = true
+			}
+		}
+		if foundA {
+			t.Fatalf("Stage 2 lookahead must omit already-verified whole section for column a (ranges=%+v)", ranges)
+		}
+		if !foundB {
+			t.Fatalf("Stage 2 lookahead must still include unverified section for column b (ranges=%+v)", ranges)
+		}
+	})
+
+	t.Run("CanceledContextHonoredInSummaryAggregatesAndAllPrunedScan", func(t *testing.T) {
+		cols := []ColumnStoreColumn{
+			{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		}
+		col, _, cleanup := openColdV4TestCollection(t, "gen_summary_cancel", cols, nil, ColumnRetainedPayloadNone)
+		defer cleanup()
+
+		for p := 0; p < 3; p++ {
+			ids := [][]byte{[]byte(fmt.Sprintf("p%d_r0", p))}
+			docs := [][]byte{[]byte(fmt.Sprintf(`{"k":%d}`, p+1))}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch %d: %v", p, err)
+			}
+		}
+		if built, err := col.BuildColumnGenerationSummary(ctx); err != nil || !built {
+			t.Fatalf("BuildColumnGenerationSummary: built=%v err=%v", built, err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+
+		// 1. Direct summary evaluator must honor ctx.Err().
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		summary, ok, err := loadColumnGenerationSummaryForView(view)
+		if err != nil || !ok || summary == nil {
+			closeView()
+			t.Fatalf("loadColumnGenerationSummaryForView: summary=%v ok=%v err=%v", summary, ok, err)
+		}
+		refs := make([]ColumnAssetRef, len(view.TypedColumnPartRefs))
+		for i := range view.TypedColumnPartRefs {
+			refs[i] = view.TypedColumnPartRefs[i].Ref
+		}
+		closeView()
+
+		if _, err := evaluateMetadataAggregatesFromGenerationSummary(canceledCtx, summary, refs, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountStar}}, []string{""}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("evaluateMetadataAggregatesFromGenerationSummary with canceled ctx = %v, want context.Canceled", err)
+		}
+
+		// 2. Public QueryColumnMetadataAggregates with canceled ctx must return context.Canceled.
+		if _, err := col.QueryColumnMetadataAggregates(canceledCtx, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountStar}}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("QueryColumnMetadataAggregates with canceled ctx = %v, want context.Canceled", err)
+		}
+
+		// 3. All-pruned ScanProjectedColumnsParallel with canceled ctx must return context.Canceled.
+		_, scanErr := col.ScanProjectedColumnsParallel(canceledCtx, []string{"k"}, ColumnarBatchScanOptions{
+			ZonePredicates: []ColumnZonePredicate{
+				{Column: "k", Op: ColumnZoneOpEq, IntVal: 999999},
+			},
+		}, func(_ int, _ *ProjectedColumnBatch) error {
+			return nil
+		})
+		if !errors.Is(scanErr, context.Canceled) {
+			t.Fatalf("ScanProjectedColumnsParallel (all-pruned) with canceled ctx = %v, want context.Canceled", scanErr)
+		}
+	})
 }

@@ -875,11 +875,21 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		if gsErr != nil {
 			return ColumnarBatchScanStats{PartsTotal: int64(totalParts)}, gsErr
 		}
+		if err := ctx.Err(); err != nil {
+			return ColumnarBatchScanStats{PartsTotal: int64(totalParts)}, err
+		}
 		if hasGS {
 			genSummary = gs
 			if hasNonStringZonePredEarly {
 				surviving := tasks[:0]
 				for _, task := range tasks {
+					if err := ctx.Err(); err != nil {
+						return ColumnarBatchScanStats{
+							PartsTotal:     int64(totalParts),
+							PartsPruned:    genSummaryPrunedParts,
+							GranulesPruned: genSummaryPrunedGran,
+						}, err
+					}
 					partSum, ok := genSummary.partByRef(task.typedRef.Ref)
 					if ok && partSum.HasIntStats && !columnGenerationPartSummaryMatchesNonStringZone(genSummary, partSum, fieldByName, opts.ZonePredicates) {
 						genSummaryPrunedParts++
@@ -889,6 +899,13 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					surviving = append(surviving, task)
 				}
 				tasks = surviving
+				if err := ctx.Err(); err != nil {
+					return ColumnarBatchScanStats{
+						PartsTotal:     int64(totalParts),
+						PartsPruned:    genSummaryPrunedParts,
+						GranulesPruned: genSummaryPrunedGran,
+					}, err
+				}
 				if len(tasks) == 0 {
 					return ColumnarBatchScanStats{
 						PartsTotal:     int64(totalParts),

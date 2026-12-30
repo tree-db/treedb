@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 
@@ -1019,5 +1020,521 @@ func TestSubqueryDecorrelate_ReviewRegressions_NonScalarUUIDAndVolatileInner(t *
 		saggValGot[2].subCnt != 2 || !saggValGot[2].subSum.Valid || saggValGot[2].subSum.Int64 != 20 || saggValGot[2].grpRows != 1 ||
 		saggValGot[3].subCnt != 2 || !saggValGot[3].subSum.Valid || saggValGot[3].subSum.Int64 != 30 || saggValGot[3].grpRows != 2 {
 		t.Fatalf("repeated scalar agg GROUP BY (ValMap) got %+v", saggValGot)
+	}
+}
+
+func TestSubqueryDecorrelate_NativeWhereInAndNotIn_SemanticsAndParity(t *testing.T) {
+	db, cleanup := setupDecorrelateHitsFixture(t)
+	defer cleanup()
+
+	// Helper to collect int64 IDs from a query.
+	queryIDs := func(q string) []int64 {
+		t.Helper()
+		rows, err := db.Query(q)
+		if err != nil {
+			t.Fatalf("query %q: %v", q, err)
+		}
+		defer func() { _ = rows.Close() }()
+		var out []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan %q: %v", q, err)
+			}
+			out = append(out, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err %q: %v", q, err)
+		}
+		return out
+	}
+
+	// Compare native columnar outer table execution directly against a CTE outer
+	// table (which forces the memTable extended path) for exact SQL 3-valued parity.
+	parityCases := []struct {
+		name      string
+		whereExpr string
+		wantIDs   []int64
+	}{
+		{
+			name:      "IN_small_int_set_non_null",
+			whereExpr: `ClientIP IN (SELECT ClientIP FROM hits WHERE IsMobile = 1 AND ClientIP IS NOT NULL)`,
+			wantIDs:   []int64{1, 2, 3, 5},
+		},
+		{
+			name:      "IN_int_set_with_inner_NULL",
+			whereExpr: `ClientIP IN (SELECT ClientIP FROM hits WHERE IsMobile = 1)`,
+			wantIDs:   []int64{1, 2, 3, 5},
+		},
+		{
+			name:      "IN_empty_set",
+			whereExpr: `ClientIP IN (SELECT ClientIP FROM empty_hits)`,
+			wantIDs:   nil,
+		},
+		{
+			name:      "NOT_IN_empty_set_includes_NULL_outer",
+			whereExpr: `ClientIP NOT IN (SELECT ClientIP FROM empty_hits)`,
+			wantIDs:   []int64{1, 2, 3, 4, 5, 6, 7},
+		},
+		{
+			name:      "NOT_IN_non_null_set_excludes_NULL_outer",
+			whereExpr: `ClientIP NOT IN (SELECT ClientIP FROM hits WHERE IsMobile = 1 AND ClientIP IS NOT NULL)`,
+			wantIDs:   []int64{4},
+		},
+		{
+			name:      "NOT_IN_set_containing_NULL_returns_empty",
+			whereExpr: `ClientIP NOT IN (SELECT ClientIP FROM hits WHERE IsMobile = 1)`,
+			wantIDs:   nil,
+		},
+		{
+			name:      "NOT_IN_only_NULL_returns_empty",
+			whereExpr: `ClientIP NOT IN (SELECT ClientIP FROM hits WHERE ClientIP IS NULL)`,
+			wantIDs:   nil,
+		},
+		{
+			name:      "NOT_wrapping_IN_with_inner_NULL_3vl",
+			whereExpr: `NOT (ClientIP IN (SELECT ClientIP FROM hits WHERE IsMobile = 1))`,
+			wantIDs:   nil,
+		},
+		{
+			name:      "NOT_wrapping_IN_without_inner_NULL_3vl",
+			whereExpr: `NOT (ClientIP IN (SELECT ClientIP FROM hits WHERE IsMobile = 1 AND ClientIP IS NOT NULL))`,
+			wantIDs:   []int64{4},
+		},
+		{
+			name:      "NOT_wrapping_NOT_IN_with_inner_NULL_3vl",
+			whereExpr: `NOT (ClientIP NOT IN (SELECT ClientIP FROM hits WHERE IsMobile = 1))`,
+			wantIDs:   []int64{1, 2, 3, 5},
+		},
+		{
+			name:      "IN_with_inner_NULL_OR_id6_3vl",
+			whereExpr: `(ClientIP IN (SELECT ClientIP FROM hits WHERE IsMobile = 1)) OR id = 6`,
+			wantIDs:   []int64{1, 2, 3, 5, 6},
+		},
+		{
+			name:      "IN_with_inner_NULL_IS_NULL_3vl",
+			whereExpr: `(ClientIP IN (SELECT ClientIP FROM hits WHERE IsMobile = 1)) IS NULL`,
+			wantIDs:   []int64{4, 6, 7},
+		},
+		{
+			name:      "IN_string_set_non_null",
+			whereExpr: `Region IN (SELECT Region FROM hits WHERE IsMobile = 1 AND Region IS NOT NULL)`,
+			wantIDs:   []int64{3, 4},
+		},
+		{
+			name:      "NOT_IN_string_set_non_null",
+			whereExpr: `Region NOT IN (SELECT Region FROM hits WHERE IsMobile = 1 AND Region IS NOT NULL)`,
+			wantIDs:   []int64{1, 2, 6},
+		},
+		{
+			name:      "NOT_IN_string_set_with_NULL",
+			whereExpr: `Region NOT IN (SELECT Region FROM hits WHERE IsMobile = 1)`,
+			wantIDs:   nil,
+		},
+	}
+
+	for _, tc := range parityCases {
+		t.Run(tc.name, func(t *testing.T) {
+			nativeSQL := fmt.Sprintf(`SELECT id FROM hits WHERE %s ORDER BY id`, tc.whereExpr)
+			cteSQL := fmt.Sprintf(`WITH h AS (SELECT id, UserAgent, IsMobile, ClientIP, CounterID, AdvEngineID, NetMajor, HTTPError, ResponseTime, OptVal, Region FROM hits) SELECT id FROM h WHERE %s ORDER BY id`, tc.whereExpr)
+
+			gotNative := queryIDs(nativeSQL)
+			gotCTE := queryIDs(cteSQL)
+			if fmt.Sprint(gotNative) != fmt.Sprint(tc.wantIDs) {
+				t.Fatalf("native %s: got %v, want %v", tc.name, gotNative, tc.wantIDs)
+			}
+			if fmt.Sprint(gotCTE) != fmt.Sprint(gotNative) {
+				t.Fatalf("parity %s: native=%v vs cte=%v", tc.name, gotNative, gotCTE)
+			}
+		})
+	}
+
+	// CTE source consumed by IN subquery on a columnar outer table.
+	cteInIDs := queryIDs(`
+		WITH top_c AS (
+			SELECT CounterID FROM hits WHERE CounterID IS NOT NULL GROUP BY CounterID HAVING COUNT(*) >= 3
+		)
+		SELECT id FROM hits WHERE CounterID IN (SELECT CounterID FROM top_c) ORDER BY id
+	`)
+	if fmt.Sprint(cteInIDs) != "[1 2 3]" {
+		t.Fatalf("CTE IN subquery got %v, want [1 2 3]", cteInIDs)
+	}
+
+	// Large (>100) distinct int64 IN / NOT IN set on columnar tables (with duplicates & NULL).
+	if _, err := db.Exec(`CREATE TABLE lg_outer (id INT, k INT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE lg_inner (id INT, k INT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	{
+		var b strings.Builder
+		b.WriteString(`INSERT INTO lg_outer VALUES `)
+		for i := 0; i < 200; i++ {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "(%d, %d)", i, i)
+		}
+		b.WriteString(", (999, NULL)")
+		if _, err := db.Exec(b.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	{
+		var b strings.Builder
+		b.WriteString(`INSERT INTO lg_inner VALUES `)
+		rid := 1
+		for k := 0; k < 240; k += 2 {
+			for dup := 0; dup < 2; dup++ {
+				if rid > 1 {
+					b.WriteString(", ")
+				}
+				fmt.Fprintf(&b, "(%d, %d)", rid, k)
+				rid++
+			}
+		}
+		fmt.Fprintf(&b, ", (%d, NULL)", rid)
+		if _, err := db.Exec(b.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM lg_outer WHERE k IN (SELECT k FROM lg_inner WHERE k IS NOT NULL)`).Scan(&cnt); err != nil || cnt != 100 {
+		t.Fatalf("large IN non-null got (%d, %v), want (100, nil)", cnt, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM lg_outer WHERE k NOT IN (SELECT k FROM lg_inner WHERE k IS NOT NULL)`).Scan(&cnt); err != nil || cnt != 100 {
+		t.Fatalf("large NOT IN non-null got (%d, %v), want (100, nil)", cnt, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM lg_outer WHERE k NOT IN (SELECT k FROM lg_inner)`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("large NOT IN with NULL got (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	// Non-scalar BYTEA IN subquery falls back cleanly via preResolvedWhere without error.
+	if _, err := db.Exec(`CREATE TABLE bin_in_o (id INT PRIMARY KEY, payload BYTEA)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE bin_in_i (id INT PRIMARY KEY, payload BYTEA)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO bin_in_o VALUES (1, '\xdeadbeef'), (2, '\xcafebabe'), (3, NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO bin_in_i VALUES (1, '\xdeadbeef')`); err != nil {
+		t.Fatal(err)
+	}
+	binIDs := queryIDs(`SELECT id FROM bin_in_o WHERE payload IN (SELECT payload FROM bin_in_i) ORDER BY id`)
+	if fmt.Sprint(binIDs) != "[1]" {
+		t.Fatalf("BYTEA IN got %v, want [1]", binIDs)
+	}
+
+	// UUID IN subquery: normalizes uppercase/lowercase and errors on invalid UUID.
+	const u1 = "550e8400-e29b-41d4-a716-446655440000"
+	const u1Upper = "550E8400-E29B-41D4-A716-446655440000"
+	const u2 = "550e8400-e29b-41d4-a716-446655440001"
+	if _, err := db.Exec(`CREATE TABLE uuid_in_o (id INT PRIMARY KEY, uid UUID)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE uuid_in_txt (id INT PRIMARY KEY, raw TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`INSERT INTO uuid_in_o VALUES (1, '%s'), (2, '%s'), (3, NULL)`, u1, u2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`INSERT INTO uuid_in_txt VALUES (1, '%s')`, u1Upper)); err != nil {
+		t.Fatal(err)
+	}
+	uuidIDs := queryIDs(`SELECT id FROM uuid_in_o WHERE uid IN (SELECT raw FROM uuid_in_txt) ORDER BY id`)
+	if fmt.Sprint(uuidIDs) != "[1]" {
+		t.Fatalf("UUID IN valid text got %v, want [1]", uuidIDs)
+	}
+	if _, err := db.Exec(`INSERT INTO uuid_in_txt VALUES (2, 'not-a-uuid')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Query(`SELECT id FROM uuid_in_o WHERE uid IN (SELECT raw FROM uuid_in_txt)`); err == nil || !strings.Contains(err.Error(), "invalid input syntax for type uuid") {
+		t.Fatalf("UUID IN invalid text got err=%v, want invalid uuid syntax error", err)
+	}
+
+	// Error cases: multi-column IN subquery -> ErrSyntax; correlated IN -> ErrUnsupportedSQL.
+	if _, err := db.Query(`SELECT id FROM hits WHERE ClientIP IN (SELECT ClientIP, CounterID FROM hits)`); !errors.Is(err, tdbsql.ErrSyntax) {
+		t.Fatalf("multi-col IN subquery got err=%v, want ErrSyntax", err)
+	}
+	if _, err := db.Query(`SELECT h.id FROM hits h WHERE h.ClientIP IN (SELECT m.ClientIP FROM hits m WHERE m.CounterID = h.CounterID)`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("correlated IN subquery got err=%v, want ErrUnsupportedSQL", err)
+	}
+}
+
+func TestSubqueryDecorrelate_NativeWhereScalarSubquery_SemanticsAndParity(t *testing.T) {
+	db, cleanup := setupDecorrelateHitsFixture(t)
+	defer cleanup()
+
+	if _, err := db.Exec(`
+		CREATE TABLE events (
+			id BIGINT,
+			EventDate DATE,
+			EventTime TIMESTAMP,
+			CounterID INT,
+			Score DOUBLE PRECISION,
+			Tag TEXT
+		) ENGINE = column
+	`); err != nil {
+		t.Fatalf("create events: %v", err)
+	}
+	eventInserts := []string{
+		`(1, '2013-07-01', '2013-07-01 10:00:00', 10, 1.5, 'a')`,
+		`(2, '2013-07-15', '2013-07-15 12:30:00', 10, 2.5, 'b')`,
+		`(3, '2013-07-31', '2013-07-31 23:59:59', 10, 3.5, 'c')`,
+		`(4, '2013-07-31', '2013-07-31 23:59:59', 20, 4.5, 'c')`,
+		`(5, '2013-07-10', '2013-07-10 08:00:00', 20, NULL, NULL)`,
+	}
+	for _, vals := range eventInserts {
+		if _, err := db.Exec(`INSERT INTO events VALUES ` + vals); err != nil {
+			t.Fatalf("insert events %s: %v", vals, err)
+		}
+	}
+
+	queryIDs := func(q string) []int64 {
+		t.Helper()
+		rows, err := db.Query(q)
+		if err != nil {
+			t.Fatalf("query %q: %v", q, err)
+		}
+		defer func() { _ = rows.Close() }()
+		var out []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan %q: %v", q, err)
+			}
+			out = append(out, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err %q: %v", q, err)
+		}
+		return out
+	}
+
+	// 1. WHERE EventDate = (SELECT MAX(EventDate) FROM events)
+	got := queryIDs(`SELECT id FROM events WHERE EventDate = (SELECT MAX(EventDate) FROM events) ORDER BY id`)
+	if fmt.Sprint(got) != "[3 4]" {
+		t.Fatalf("MAX(EventDate) scalar WHERE got %v, want [3 4]", got)
+	}
+	gotCTE := queryIDs(`WITH e AS (SELECT id, EventDate, EventTime, CounterID, Score, Tag FROM events) SELECT id FROM e WHERE EventDate = (SELECT MAX(EventDate) FROM events) ORDER BY id`)
+	if fmt.Sprint(gotCTE) != fmt.Sprint(got) {
+		t.Fatalf("MAX(EventDate) parity: native=%v vs cte=%v", got, gotCTE)
+	}
+
+	// 2. WHERE EventTime = (SELECT MAX(EventTime) FROM events)
+	got = queryIDs(`SELECT id FROM events WHERE EventTime = (SELECT MAX(EventTime) FROM events) ORDER BY id`)
+	if fmt.Sprint(got) != "[3 4]" {
+		t.Fatalf("MAX(EventTime) scalar WHERE got %v, want [3 4]", got)
+	}
+
+	// 3. WHERE CounterID = (SELECT CounterID FROM events GROUP BY CounterID ORDER BY COUNT(*) DESC LIMIT 1)
+	got = queryIDs(`SELECT id FROM events WHERE CounterID = (SELECT CounterID FROM events GROUP BY CounterID ORDER BY COUNT(*) DESC LIMIT 1) ORDER BY id`)
+	if fmt.Sprint(got) != "[1 2 3]" {
+		t.Fatalf("top CounterID scalar WHERE got %v, want [1 2 3]", got)
+	}
+
+	// 4. WHERE Score BETWEEN (SELECT MIN(Score) ...) AND (SELECT MAX(Score) ...)
+	got = queryIDs(`SELECT id FROM events WHERE Score BETWEEN (SELECT MIN(Score) FROM events WHERE CounterID = 10) AND (SELECT MAX(Score) FROM events WHERE CounterID = 10) ORDER BY id`)
+	if fmt.Sprint(got) != "[1 2 3]" {
+		t.Fatalf("BETWEEN scalar subqueries got %v, want [1 2 3]", got)
+	}
+
+	// 5. 0-row scalar subquery -> NULL.
+	got = queryIDs(`SELECT id FROM hits WHERE ClientIP = (SELECT ClientIP FROM empty_hits LIMIT 1) ORDER BY id`)
+	if len(got) != 0 {
+		t.Fatalf("0-row scalar eq got %v, want empty", got)
+	}
+	got = queryIDs(`SELECT id FROM hits WHERE ClientIP = COALESCE((SELECT ClientIP FROM empty_hits LIMIT 1), 200) ORDER BY id`)
+	if fmt.Sprint(got) != "[4]" {
+		t.Fatalf("0-row scalar COALESCE got %v, want [4]", got)
+	}
+
+	// 6. Combined scalar + IN + EXISTS in the same WHERE clause!
+	got = queryIDs(`
+		SELECT h.id
+		FROM hits h
+		WHERE h.CounterID = (SELECT CounterID FROM hits WHERE CounterID IS NOT NULL GROUP BY CounterID ORDER BY COUNT(*) DESC LIMIT 1)
+		  AND h.ClientIP IN (SELECT ClientIP FROM hits WHERE IsMobile = 1 AND ClientIP IS NOT NULL)
+		  AND EXISTS (SELECT 1 FROM hits m WHERE m.Region = h.Region AND m.IsMobile = 1)
+		ORDER BY h.id
+	`)
+	if fmt.Sprint(got) != "[3]" {
+		t.Fatalf("combined scalar+IN+EXISTS WHERE got %v, want [3]", got)
+	}
+
+	// 7. Mixed correlated scalar agg + uncorrelated IN falls back cleanly to extended path.
+	got = queryIDs(`
+		SELECT h.id
+		FROM hits h
+		WHERE h.CounterID IN (SELECT CounterID FROM hits WHERE CounterID IS NOT NULL)
+		  AND (SELECT COUNT(*) FROM hits m WHERE m.CounterID = h.CounterID AND m.AdvEngineID <> 0) > 0
+		ORDER BY h.id
+	`)
+	if fmt.Sprint(got) != "[1 2 3]" {
+		t.Fatalf("mixed correlated scalar agg + IN got %v, want [1 2 3]", got)
+	}
+
+	// 8. Error cases: 2-row scalar subquery -> cardinality error; 2-column -> ErrSyntax.
+	if _, err := db.Query(`SELECT id FROM events WHERE CounterID = (SELECT CounterID FROM events LIMIT 2)`); err == nil || !strings.Contains(err.Error(), "more than one row") {
+		t.Fatalf("2-row scalar subquery got err=%v, want cardinality error", err)
+	}
+	if _, err := db.Query(`SELECT id FROM events WHERE CounterID = (SELECT CounterID, Tag FROM events LIMIT 1)`); !errors.Is(err, tdbsql.ErrSyntax) {
+		t.Fatalf("2-col scalar subquery got err=%v, want ErrSyntax", err)
+	}
+}
+
+func TestSubqueryDecorrelate_NativeWhereInAndScalar_ProvesColumnarPathWithoutMemTable(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	setupDB := tdbsql.OpenDB(mgr)
+	defer func() { _ = setupDB.Close() }()
+
+	if _, err := setupDB.Exec(`
+		CREATE TABLE big_col (
+			id BIGINT,
+			CounterID INT,
+			EventDate TEXT,
+			Payload TEXT
+		) ENGINE = column
+	`); err != nil {
+		t.Fatalf("create big_col: %v", err)
+	}
+
+	// Insert 2,000 rows each carrying a 2 KiB Payload (~4 MiB total) in batched
+	// multi-row INSERTs. Under a 512 KiB MaxMemoryBytes budget, materializing
+	// big_col into a memTable fails with query.ErrMemoryLimitExceeded, whereas
+	// native columnar execution projects only CounterID/EventDate and succeeds
+	// well inside the budget!
+	pad := strings.Repeat("x", 2048)
+	const batchSize = 200
+	for start := 1; start <= 2000; start += batchSize {
+		end := start + batchSize - 1
+		if end > 2000 {
+			end = 2000
+		}
+		var b strings.Builder
+		b.WriteString(`INSERT INTO big_col VALUES `)
+		args := make([]any, 0, (end-start+1)*4)
+		pIdx := 1
+		for i := start; i <= end; i++ {
+			if i > start {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "($%d, $%d, $%d, $%d)", pIdx, pIdx+1, pIdx+2, pIdx+3)
+			pIdx += 4
+			// CounterID distribution: 1..100, with CounterID=7 boosted so it is the unique top CounterID.
+			cid := (i % 100) + 1
+			if i <= 150 {
+				cid = 7
+			}
+			evDate := fmt.Sprintf("2013-07-%02d", (i%31)+1)
+			args = append(args, i, cid, evDate, pad)
+		}
+		if _, err := setupDB.Exec(b.String(), args...); err != nil {
+			t.Fatalf("insert batch %d..%d: %v", start, end, err)
+		}
+	}
+
+	// Open DB with tight 512 KiB memory budget.
+	tightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(512*1024))
+	defer func() { _ = tightDB.Close() }()
+
+	// Sanity check: forcing memTable materialization of big_col via CTE MUST fail
+	// with ErrMemoryLimitExceeded under the 512 KiB budget.
+	var dummy int64
+	if err := tightDB.QueryRow(`
+		WITH c AS (SELECT id, CounterID, EventDate, Payload FROM big_col)
+		SELECT COUNT(*) FROM c WHERE EventDate = '2013-07-31'
+	`).Scan(&dummy); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected CTE memTable materialization to hit ErrMemoryLimitExceeded, got (%d, %v)", dummy, err)
+	}
+
+	// Compute expected counts on unconstrained DB first.
+	var wantMaxDate, wantTopCID, wantIn, wantNotIn, wantCTEIn int64
+	qMaxDate := `SELECT COUNT(*) FROM big_col WHERE EventDate = (SELECT MAX(EventDate) FROM big_col)`
+	qTopCID := `SELECT COUNT(*) FROM big_col WHERE CounterID = (SELECT CounterID FROM big_col GROUP BY CounterID ORDER BY COUNT(*) DESC LIMIT 1)`
+	qIn := `SELECT COUNT(*) FROM big_col WHERE CounterID IN (SELECT CounterID FROM big_col WHERE EventDate = '2013-07-31')`
+	qNotIn := `SELECT COUNT(*) FROM big_col WHERE CounterID NOT IN (SELECT CounterID FROM big_col WHERE CounterID <= 10)`
+	qCTEIn := `WITH top_c AS (SELECT CounterID FROM big_col GROUP BY CounterID ORDER BY COUNT(*) DESC LIMIT 5) SELECT COUNT(*) FROM big_col WHERE CounterID IN (SELECT CounterID FROM top_c)`
+
+	if err := setupDB.QueryRow(qMaxDate).Scan(&wantMaxDate); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupDB.QueryRow(qTopCID).Scan(&wantTopCID); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupDB.QueryRow(qIn).Scan(&wantIn); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupDB.QueryRow(qNotIn).Scan(&wantNotIn); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupDB.QueryRow(qCTEIn).Scan(&wantCTEIn); err != nil {
+		t.Fatal(err)
+	}
+
+	// All 5 queries MUST succeed under the tight 512 KiB budget (proving native
+	// columnar execution skipped outer memTable materialization!) with exact counts.
+	checks := []struct {
+		name string
+		sql  string
+		want int64
+	}{
+		{"scalar_MAX_EventDate", qMaxDate, wantMaxDate},
+		{"scalar_top_CounterID", qTopCID, wantTopCID},
+		{"uncorrelated_IN", qIn, wantIn},
+		{"uncorrelated_NOT_IN", qNotIn, wantNotIn},
+		{"CTE_IN", qCTEIn, wantCTEIn},
+	}
+	for _, tc := range checks {
+		var got int64
+		if err := tightDB.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s under 512 KiB budget failed (did it fall back to memTable?): %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// Pre-cancelled context must fail promptly with context.Canceled.
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := setupDB.QueryContext(ctxCancel, qIn); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled native IN got err=%v, want context.Canceled", err)
+	}
+	if _, err := setupDB.QueryContext(ctxCancel, qMaxDate); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled native scalar got err=%v, want context.Canceled", err)
+	}
+
+	// Concurrent -race stress across native IN, NOT IN, and scalar WHERE pushdown.
+	const workers = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*3)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var c int64
+			if err := setupDB.QueryRow(qIn).Scan(&c); err != nil || c != wantIn {
+				errCh <- fmt.Errorf("concurrent IN: got (%d, %v), want (%d, nil)", c, err, wantIn)
+				return
+			}
+			if err := setupDB.QueryRow(qNotIn).Scan(&c); err != nil || c != wantNotIn {
+				errCh <- fmt.Errorf("concurrent NOT IN: got (%d, %v), want (%d, nil)", c, err, wantNotIn)
+				return
+			}
+			if err := setupDB.QueryRow(qTopCID).Scan(&c); err != nil || c != wantTopCID {
+				errCh <- fmt.Errorf("concurrent scalar: got (%d, %v), want (%d, nil)", c, err, wantTopCID)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

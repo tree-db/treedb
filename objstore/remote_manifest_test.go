@@ -10306,26 +10306,30 @@ func TestCachedRangeReaderAt_DirectBatchedSpanReusesStrongPinWithoutSecondFullDo
 
 	dst0 := make([]byte, 32)
 	dst1 := make([]byte, 32)
-	errCh := make(chan error, 1)
+	span2ErrCh := make(chan error, 1)
 	go func() {
-		errCh <- r.ReadRanges(ctx, []int64{0, blockSize}, []int64{32, 32}, [][]byte{dst0, dst1})
+		_, rerr := r.ReadAt(dst1, blockSize)
+		span2ErrCh <- rerr
 	}()
 
-	// Wait until span 2 is inside its initial unpinned probe, AND wait until span 1
-	// has finished full-object verification (fullObjReadCount == 1) and retired its flight.
+	// Deterministically wait until span 2 is paused inside its initial unpinned
+	// probe (offset > 0, expectedETag == "") before launching span 1.
 	<-b.span2ProbeHit
-	deadline := time.Now().Add(3 * time.Second)
-	for b.fullObjReadCount.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+
+	// Run span 1 to completion so it finishes full-object verification, latches
+	// the strong ETag pin, and retires its verification flight before span 2
+	// reaches readDirectDigestVerified.
+	if _, err := r.ReadAt(dst0, 0); err != nil {
+		close(b.releaseSpan2)
+		t.Fatalf("ReadAt span 1: %v", err)
 	}
-	time.Sleep(25 * time.Millisecond) // allow span 1 to finish latching & retiring flight
 	close(b.releaseSpan2)
 
-	if err := <-errCh; err != nil {
-		t.Fatalf("ReadRanges: %v", err)
+	if err := <-span2ErrCh; err != nil {
+		t.Fatalf("ReadAt span 2: %v", err)
 	}
 	if !bytes.Equal(dst0, want[:32]) || !bytes.Equal(dst1, want[blockSize:blockSize+32]) {
-		t.Fatalf("ReadRanges payload mismatch")
+		t.Fatalf("ReadAt payload mismatch")
 	}
 	if b.fullObjReadCount.Load() != 1 {
 		t.Fatalf("expected exactly 1 full-object download, got %d", b.fullObjReadCount.Load())
@@ -10984,6 +10988,45 @@ func TestFailoverBackend_Review6554455269EdgeCases(t *testing.T) {
 			t.Fatalf("expected deferred primary digest retry (calls=%d, want 1)", primary.rangeCalls.Load())
 		}
 	})
+
+	// 6. PRRT_kwDOWSOVKs7KTB7J: valid base-only primary defers to verified mirror;
+	//    mirror holds stale/different same-size bytes -> primary recovers cleanly
+	//    via its full SHA-256 digest verification path.
+	t.Run("deferred_primary_retries_when_mirror_returns_stale_bytes", func(t *testing.T) {
+		staleBytes := append([]byte(nil), want...)
+		staleBytes[0] ^= 0xff
+		primary := &countingGatedBaseBackend{data: want, etag: `"primary-base-v1"`}
+		mirror := &customETagVerifiedBackend{data: staleBytes, etag: `"mirror-stale-v1"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+			FallbackOnNotFound: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-base-v1"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, 32)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt with stale mirror and valid deferred primary: %v", err)
+		}
+		if !bytes.Equal(got, want[:32]) {
+			t.Fatalf("payload mismatch")
+		}
+		if mirror.verifiedCalls.Load() == 0 {
+			t.Fatalf("expected verified mirror to be attempted first")
+		}
+		if primary.rangeCalls.Load() != 1 {
+			t.Fatalf("expected deferred primary digest retry (calls=%d, want 1)", primary.rangeCalls.Load())
+		}
+	})
 }
 
 type countingBufferedOnlyBackend struct {
@@ -11077,6 +11120,253 @@ func TestStageIncrementalSnapshot_InventoryRejectsUnsupportedBackendBeforeUpload
 		}
 		if w.putCalls.Load() != 0 {
 			t.Fatalf("expected 0 Put calls before rejection, got %d", w.putCalls.Load())
+		}
+	})
+}
+
+type etagLessBufferedVRBackend struct {
+	mu       sync.Mutex
+	objs     map[string][]byte
+	putCalls atomic.Int64
+}
+
+func (b *etagLessBufferedVRBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.putCalls.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.objs == nil {
+		b.objs = make(map[string][]byte)
+	}
+	b.objs[key] = append([]byte(nil), data...)
+	return nil
+}
+
+func (b *etagLessBufferedVRBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data, ok := b.objs[key]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return append([]byte(nil), data...), nil
+}
+
+func (b *etagLessBufferedVRBackend) OpenGetWithETagRouted(_ context.Context, key string) (io.ReadCloser, string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data, ok := b.objs[key]
+	if !ok {
+		return nil, "", ErrNotFound
+	}
+	return io.NopCloser(bytes.NewReader(append([]byte(nil), data...))), "", nil
+}
+
+func (b *etagLessBufferedVRBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data, ok := b.objs[key]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if offset < 0 || length < 0 || offset+length > int64(len(data)) {
+		return nil, ErrRemoteSnapshotStale
+	}
+	return append([]byte(nil), data[offset:offset+length]...), nil
+}
+
+func (b *etagLessBufferedVRBackend) Stat(_ context.Context, key string) (ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data, ok := b.objs[key]
+	if !ok {
+		return ObjectMeta{}, ErrNotFound
+	}
+	return ObjectMeta{Size: int64(len(data)), ETag: ""}, nil
+}
+
+func (b *etagLessBufferedVRBackend) GetRangeVerified(_ context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data, ok := b.objs[key]
+	if !ok {
+		return RangeResponse{}, ErrNotFound
+	}
+	if expectedSize >= 0 && int64(len(data)) != expectedSize {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	if expectedETag != "" {
+		return RangeResponse{}, rangehttp.ErrMissingETag
+	}
+	if offset < 0 || length < 0 || offset+length > int64(len(data)) {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	return RangeResponse{
+		Data:      append([]byte(nil), data[offset:offset+length]...),
+		TotalSize: int64(len(data)),
+		ETag:      "",
+	}, nil
+}
+
+func TestStageIncrementalSnapshot_NonInventoryETagLessDedupAfterSHA256(t *testing.T) {
+	ctx := context.Background()
+	idxData := []byte("idx-etagless-dedup")
+	segData := bytes.Repeat([]byte("etagless-segment-payload-"), 128)
+	segSHA := sha256HexBytes(segData)
+	segKey := fmt.Sprintf("pfx/objects/%s/%s/value-l255-000001.log", segSHA[:2], segSHA)
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &SnapshotInventory{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		Files: []SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: sha256HexBytes(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+
+	t.Run("streaming_http_non_inventory_dedup_succeeds_without_etag", func(t *testing.T) {
+		var mu sync.Mutex
+		objs := map[string][]byte{segKey: append([]byte(nil), segData...)}
+		var segPuts atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := strings.TrimPrefix(r.URL.Path, "/")
+			switch r.Method {
+			case http.MethodPut:
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				objs[key] = body
+				mu.Unlock()
+				if key == segKey {
+					segPuts.Add(1)
+				}
+				w.WriteHeader(http.StatusOK)
+			case http.MethodHead:
+				mu.Lock()
+				data, ok := objs[key]
+				mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+				w.WriteHeader(http.StatusOK)
+			case http.MethodGet:
+				mu.Lock()
+				data, ok := objs[key]
+				mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+					var start, end int64
+					if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && start < int64(len(data)) {
+						if end >= int64(len(data)) {
+							end = int64(len(data)) - 1
+						}
+						slice := data[start : end+1]
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+						w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = w.Write(slice)
+						return
+					}
+				}
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(data)
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+		defer srv.Close()
+
+		hb := NewHTTPBackend(srv.URL, srv.Client(), nil)
+		m, err := StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-http-etagless-noninv",
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("non-inventory StageIncrementalSnapshot on ETag-less HTTPBackend: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != "" {
+			t.Fatalf("RemoteSegments=%+v, want 1 segment with empty ETag", m.RemoteSegments)
+		}
+		if segPuts.Load() != 0 {
+			t.Fatalf("expected 0 segment PUTs on dedup hit, got %d", segPuts.Load())
+		}
+
+		// Inventory-backed staging still enforces strong ETag on the same ETag-less HTTPBackend.
+		if _, err := StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-http-etagless-inv",
+			Inventory:   inv,
+			Concurrency: 1,
+		}); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("inventory StageIncrementalSnapshot on ETag-less HTTPBackend err=%v, want ErrPreconditionFailed", err)
+		}
+
+		// Same-size corrupt remote bytes are still rejected on non-inventory dedup.
+		corrupt := append([]byte(nil), segData...)
+		corrupt[0] ^= 0xff
+		mu.Lock()
+		objs[segKey] = corrupt
+		mu.Unlock()
+		if _, err := StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-http-etagless-corrupt",
+			Concurrency: 1,
+		}); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("corrupt non-inventory dedup err=%v, want ErrPreconditionFailed", err)
+		}
+	})
+
+	t.Run("buffered_vr_non_inventory_dedup_succeeds_without_etag", func(t *testing.T) {
+		b := &etagLessBufferedVRBackend{
+			objs: map[string][]byte{segKey: append([]byte(nil), segData...)},
+		}
+		m, err := StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-buf-etagless-noninv",
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("non-inventory StageIncrementalSnapshot on ETag-less buffered VR backend: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != "" {
+			t.Fatalf("RemoteSegments=%+v, want 1 segment with empty ETag", m.RemoteSegments)
+		}
+		// Only meta.tar.zst was uploaded (segment was deduplicated).
+		if b.putCalls.Load() != 1 {
+			t.Fatalf("expected 1 Put (meta only, segment deduped), got %d", b.putCalls.Load())
+		}
+
+		// Inventory-backed staging still enforces strong ETag on the same buffered VR backend.
+		if _, err := StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-buf-etagless-inv",
+			Inventory:   inv,
+			Concurrency: 1,
+		}); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("inventory StageIncrementalSnapshot on ETag-less buffered VR backend err=%v, want ErrPreconditionFailed", err)
+		}
+
+		// Same-size corrupt remote bytes are still rejected on buffered non-inventory dedup.
+		corrupt := append([]byte(nil), segData...)
+		corrupt[0] ^= 0xff
+		b.mu.Lock()
+		b.objs[segKey] = corrupt
+		b.mu.Unlock()
+		if _, err := StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-buf-etagless-corrupt",
+			Concurrency: 1,
+		}); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("corrupt buffered non-inventory dedup err=%v, want ErrPreconditionFailed", err)
 		}
 	})
 }

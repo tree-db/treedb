@@ -1298,10 +1298,11 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 		f.fallbackReads.Add(1)
 	}
 	res.attempted = primaryAttempted || res.attempted
-	if err != nil && primaryDeferredToMirror && ctx.Err() == nil && !isGenuineStaleErr(err) {
-		// Preferred verified mirror is unavailable; fall back to the base-only
-		// primary's full SHA-256 digest verification path (preserving
-		// replica-local ETag pin checks and repeated-verification policy).
+	if err != nil && primaryDeferredToMirror && ctx.Err() == nil {
+		// Preferred verified mirror is unavailable or returned stale bytes;
+		// fall back to the base-only primary's full SHA-256 digest verification
+		// path (preserving replica-local ETag pin checks and
+		// repeated-verification policy).
 		if tryDigestPrimary, digestProbe := f.acquirePrimaryAttempt(); tryDigestPrimary {
 			digestReq := primaryReq
 			digestReq.allowRaw = true

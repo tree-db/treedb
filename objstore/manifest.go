@@ -2285,10 +2285,14 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 					alreadyVerified = true
 				} else if statErr == nil && meta.Size == size {
 					if conflictRequireETag && !isStrongETag(meta.ETag) {
-						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true, true)
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true, false)
 						if verifyErr != nil {
 							return RemoteObjectRef{}, verifyErr
 						}
+						// Non-inventory dedup accepts an exact size + SHA-256
+						// match even when the backend omits ETags (subsequent
+						// unpinned reads rely on retained verified bytes or
+						// AllowRepeatedFullObjectVerify).
 						etag = verifiedETag
 					} else {
 						etag = meta.ETag
@@ -2480,10 +2484,13 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			etag = verifiedETag
 		} else if statErr == nil && meta.Size == int64(len(raw)) {
 			if conflictRequireETag && !isStrongETag(meta.ETag) {
-				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, meta, true, true)
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, meta, true, false)
 				if verifyErr != nil {
 					return RemoteObjectRef{}, verifyErr
 				}
+				// Non-inventory dedup accepts an exact size + SHA-256 match
+				// even when the backend omits ETags (subsequent unpinned reads
+				// rely on retained verified bytes or AllowRepeatedFullObjectVerify).
 				etag = verifiedETag
 			} else {
 				etag = meta.ETag

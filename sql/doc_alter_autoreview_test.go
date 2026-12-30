@@ -4910,3 +4910,170 @@ func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndSho
 	}
 	mgr.SetCollectionRLSPolicy("_treedb_sql_types", collections.RLSPolicy{})
 }
+
+func TestDocAlter_ReadCommitted_PriorWriteOrRowLockAcceptsDisjointInsertBeforeAlter(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			// 1. Disjoint insert committed before READ COMMITTED ALTER (with prior
+			//    write or FOR UPDATE row lock in tx1) is incorporated and commits cleanly.
+			for _, priorMode := range []string{"prior_write", "prior_row_lock"} {
+				t.Run(priorMode+"_disjoint_insert_before_alter", func(t *testing.T) {
+					_, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+					defer cleanup()
+					ctx := context.Background()
+
+					if _, err := db.ExecContext(ctx, `CREATE TABLE docs_rc_disjoint (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+						t.Fatalf("CREATE TABLE: %v", err)
+					}
+					if _, err := db.ExecContext(ctx, `INSERT INTO docs_rc_disjoint (id, name) VALUES (1, 'seed')`); err != nil {
+						t.Fatalf("seed INSERT: %v", err)
+					}
+
+					tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+					if err != nil {
+						t.Fatalf("BeginTx: %v", err)
+					}
+					if priorMode == "prior_write" {
+						if _, err := tx1.ExecContext(ctx, `UPDATE docs_rc_disjoint SET name = 'tx1_updated' WHERE id = 1`); err != nil {
+							_ = tx1.Rollback()
+							t.Fatalf("tx1 prior UPDATE: %v", err)
+						}
+					} else {
+						var got string
+						if err := tx1.QueryRowContext(ctx, `SELECT name FROM docs_rc_disjoint WHERE id = 1 FOR UPDATE`).Scan(&got); err != nil {
+							_ = tx1.Rollback()
+							t.Fatalf("tx1 FOR UPDATE: %v", err)
+						}
+					}
+
+					// Concurrent disjoint insert committed BEFORE tx1's ALTER refresh.
+					if _, err := db.ExecContext(ctx, `INSERT INTO docs_rc_disjoint (id, name) VALUES (2, 'peer_disjoint')`); err != nil {
+						_ = tx1.Rollback()
+						t.Fatalf("peer disjoint INSERT: %v", err)
+					}
+
+					// READ COMMITTED refreshes before ALTER, incorporating row 2 into the replacement.
+					if _, err := tx1.ExecContext(ctx, `ALTER TABLE docs_rc_disjoint ADD COLUMN extra TEXT`); err != nil {
+						_ = tx1.Rollback()
+						t.Fatalf("tx1 ALTER TABLE: %v", err)
+					}
+					if err := tx1.Commit(); err != nil {
+						t.Fatalf("tx1.Commit() failed after disjoint insert before ALTER: %v", err)
+					}
+
+					var cnt int
+					if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM docs_rc_disjoint`).Scan(&cnt); err != nil {
+						t.Fatalf("post-commit COUNT: %v", err)
+					}
+					if cnt != 2 {
+						t.Fatalf("post-commit COUNT = %d, want 2 (both original/updated row 1 and disjoint peer row 2)", cnt)
+					}
+					var peerName string
+					if err := db.QueryRowContext(ctx, `SELECT name FROM docs_rc_disjoint WHERE id = 2`).Scan(&peerName); err != nil || peerName != "peer_disjoint" {
+						t.Fatalf("peer row 2 = (%q, %v), want (peer_disjoint, nil)", peerName, err)
+					}
+					if _, err := db.ExecContext(ctx, `UPDATE docs_rc_disjoint SET extra = 'ok' WHERE id = 2`); err != nil {
+						t.Fatalf("post-commit UPDATE added column extra: %v", err)
+					}
+				})
+			}
+
+			// 2. Concurrent schema change (CREATE INDEX) before ALTER is still rejected.
+			t.Run("prior_write_concurrent_schema_change_rejected", func(t *testing.T) {
+				mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+				defer cleanup()
+				ctx := context.Background()
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE docs_rc_schema (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE TABLE: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO docs_rc_schema (id, name) VALUES (1, 'seed')`); err != nil {
+					t.Fatalf("seed INSERT: %v", err)
+				}
+
+				tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				if _, err := tx1.ExecContext(ctx, `UPDATE docs_rc_schema SET name = 'tx1_updated' WHERE id = 1`); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("tx1 prior UPDATE: %v", err)
+				}
+				col, err := mgr.OpenCollection("docs_rc_schema")
+				if err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				if _, err := col.CreateIndex(collections.IndexDefinition{Name: "idx_rc_schema_peer", Field: "name"}); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("peer CreateIndex: %v", err)
+				}
+				if _, err := tx1.ExecContext(ctx, `ALTER TABLE docs_rc_schema ADD COLUMN extra TEXT`); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("tx1 ALTER: %v", err)
+				}
+				if err := tx1.Commit(); err == nil {
+					t.Fatalf("expected commit to reject concurrent schema change before ALTER")
+				} else if !errors.Is(err, collections.ErrTxnConflict) && !strings.Contains(strings.ToLower(err.Error()), "conflict") {
+					t.Fatalf("expected ErrTxnConflict, got: %v", err)
+				}
+			})
+
+			// 3. Disjoint insert committed AFTER ALTER (not incorporated into the
+			//    replacement) is still rejected even after a later RC refresh.
+			t.Run("unincorporated_insert_after_alter_still_rejected", func(t *testing.T) {
+				_, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+				defer cleanup()
+				ctx := context.Background()
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE docs_rc_after (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE TABLE: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO docs_rc_after (id, name) VALUES (1, 'seed')`); err != nil {
+					t.Fatalf("seed INSERT: %v", err)
+				}
+
+				tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				if _, err := tx1.ExecContext(ctx, `UPDATE docs_rc_after SET name = 'tx1_updated' WHERE id = 1`); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("tx1 prior UPDATE: %v", err)
+				}
+				if _, err := tx1.ExecContext(ctx, `ALTER TABLE docs_rc_after ADD COLUMN extra TEXT`); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("tx1 ALTER: %v", err)
+				}
+				// Concurrent insert arrives AFTER ALTER scanned and backfilled.
+				if _, err := db.ExecContext(ctx, `INSERT INTO docs_rc_after (id, name) VALUES (2, 'late_peer')`); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("late peer INSERT: %v", err)
+				}
+				// Subsequent RC statement triggers RefreshForStatement; must keep ALTER's earlier data baseline.
+				var cnt int
+				if err := tx1.QueryRowContext(ctx, `SELECT COUNT(*) FROM docs_rc_after`).Scan(&cnt); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("post-alter SELECT: %v", err)
+				}
+				if err := tx1.Commit(); err == nil {
+					t.Fatalf("expected commit to reject unincorporated insert arriving after ALTER")
+				} else if !errors.Is(err, collections.ErrTxnConflict) && !strings.Contains(strings.ToLower(err.Error()), "conflict") {
+					t.Fatalf("expected ErrTxnConflict, got: %v", err)
+				}
+				var lateName string
+				if err := db.QueryRowContext(ctx, `SELECT name FROM docs_rc_after WHERE id = 2`).Scan(&lateName); err != nil || lateName != "late_peer" {
+					t.Fatalf("late peer row 2 was lost: (%q, %v)", lateName, err)
+				}
+			})
+		})
+	}
+}

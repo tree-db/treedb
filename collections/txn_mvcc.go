@@ -2478,9 +2478,10 @@ func (s *txnInFlightSlot) hasWaitCh() bool {
 }
 
 type txnSnapBaseline struct {
-	existed bool
-	baseSeq uint64
-	doc     []byte
+	existed    bool
+	preRefresh bool
+	baseSeq    uint64
+	doc        []byte
 }
 
 const (
@@ -4851,6 +4852,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		legacyCatalogHashValid bool
 		snapLegacyIncarnation  uint64
 		existedInSnap          bool
+		markPreRefresh         bool
 	}
 	var rebuiltBuf [4]refreshedView
 	var rebuilt []refreshedView
@@ -4899,6 +4901,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			legacyCatalogHashValid = st.legacyCatalogHashValid
 			snapLegacyIncarnation  = st.snapLegacyIncarnation
 			existedInSnap          = st.existedInSnap
+			markPreRefresh         = false
 			err                    error
 		)
 		if m.nativeJSON != nil {
@@ -4916,8 +4919,9 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 					schemaHashValid = false
 				}
 			} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
-				// Keep staged DDL tied to its original identity. Otherwise a
-				// refresh could hide a concurrent schema change from commit.
+				// Keep staged DDL tied to its original identity and data baseline.
+				// Otherwise a refresh could hide a concurrent schema change or an
+				// unincorporated write from commit.
 				if !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
 					existedInSnap = true
 					snapIncarnation = view.nativeRead.collection.incarnation
@@ -4935,6 +4939,25 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 					} else {
 						schemaHash = [32]byte{}
 						schemaHashValid = false
+					}
+				} else if !st.hasStagedDDL() &&
+					view.nativeRead.collection.incarnation == st.snapNativeIncarnation &&
+					view.nativeRead.collection.schema != nil &&
+					st.nativeSchemaHashValid {
+					// Prior writes or row locks on this collection keep original
+					// incarnation, schema, and per-key baselines pinned, while
+					// advancing the whole-collection data generation to match the
+					// refreshed view when schema is unchanged so a subsequent ALTER
+					// scans and validates against the same snapshot.
+					newSchemaHash, fpErr := view.nativeRead.collection.schema.schemaFingerprint()
+					if fpErr != nil {
+						_ = view.releasePooled()
+						rebuildErr = fpErr
+						return false
+					}
+					if newSchemaHash == st.nativeSchemaHash {
+						docGen = view.nativeRead.collection.documentGeneration
+						markPreRefresh = true
 					}
 				}
 			}
@@ -4982,6 +5005,33 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 					legacyCatalogHash = [32]byte{}
 					legacyCatalogHashValid = false
 				}
+			} else if !st.hasStagedDDL() && catalog != nil && st.legacyCatalog != nil {
+				inc, incErr := loadLegacyCatalogIncarnation(newSnap, name)
+				if incErr != nil {
+					if view != nil {
+						_ = view.releasePooled()
+					}
+					rebuildErr = incErr
+					return false
+				}
+				if inc == st.snapLegacyIncarnation {
+					sameSchema, sErr := legacyCatalogSameSchema(st.legacyCatalog, catalog)
+					if sErr != nil {
+						if view != nil {
+							_ = view.releasePooled()
+						}
+						rebuildErr = sErr
+						return false
+					}
+					if sameSchema {
+						legacyPrimaryRoot = catalog.rootID(catalog.primaryRootName)
+						legacyCatalog = catalog
+						legacyCatalogBaseline = true
+						legacyCatalogHash = [32]byte{}
+						legacyCatalogHashValid = false
+						markPreRefresh = true
+					}
+				}
 			}
 		}
 		meta, err = viewMetaReadOnly(view, st.col)
@@ -5009,6 +5059,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			legacyCatalogHashValid: legacyCatalogHashValid,
 			snapLegacyIncarnation:  snapLegacyIncarnation,
 			existedInSnap:          existedInSnap,
+			markPreRefresh:         markPreRefresh,
 		})
 		return true
 	})
@@ -5055,14 +5106,22 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
 			st.oversizedMaps |= txnStateOversizedSnapBaseline
 		}
-		for docKey := range st.snapBaseline {
+		for docKey, b := range st.snapBaseline {
 			if st.writes != nil {
 				if _, written := st.writes[docKey]; written {
+					if rv.markPreRefresh && !b.preRefresh {
+						b.preRefresh = true
+						st.snapBaseline[docKey] = b
+					}
 					continue
 				}
 			}
 			if tx.rowLocks != nil {
 				if _, locked := tx.rowLocks[txnKeyID{collection: name, docID: docKey}]; locked {
+					if rv.markPreRefresh && !b.preRefresh {
+						b.preRefresh = true
+						st.snapBaseline[docKey] = b
+					}
 					continue
 				}
 			}
@@ -14361,6 +14420,68 @@ func collectionMetaSchemaFingerprint(meta CollectionMeta) ([32]byte, error) {
 	return sha256.Sum256(rawMeta), nil
 }
 
+func legacyCatalogSchemaFingerprint(cat *collectionCatalog) ([32]byte, error) {
+	var zero [32]byte
+	if cat == nil {
+		return zero, nil
+	}
+	normalized, err := normalizeCollectionMeta(cat.meta)
+	if err != nil {
+		return zero, err
+	}
+	rawMeta, err := json.Marshal(collectionMetaDisk{
+		Version:       encodedCollectionMetaVersion(normalized),
+		Name:          normalized.Name,
+		Options:       normalized.Options,
+		Indexes:       normalized.Indexes,
+		VectorIndexes: normalized.VectorIndexes,
+		TextIndexes:   normalized.TextIndexes,
+	})
+	if err != nil {
+		return zero, err
+	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(rawMeta)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(rawMeta)
+	if len(cat.roots) > 0 {
+		names := make([]string, 0, len(cat.roots))
+		for k := range cat.roots {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(names)))
+		_, _ = h.Write(lenBuf[:])
+		for _, k := range names {
+			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(k)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.Write([]byte(k))
+		}
+	} else {
+		binary.LittleEndian.PutUint64(lenBuf[:], 0)
+		_, _ = h.Write(lenBuf[:])
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+func legacyCatalogSameSchema(a, b *collectionCatalog) (bool, error) {
+	if a == nil || b == nil {
+		return false, nil
+	}
+	fa, err := legacyCatalogSchemaFingerprint(a)
+	if err != nil {
+		return false, err
+	}
+	fb, err := legacyCatalogSchemaFingerprint(b)
+	if err != nil {
+		return false, err
+	}
+	return fa == fb, nil
+}
+
 func legacyCatalogFingerprint(cat *collectionCatalog) ([32]byte, error) {
 	var zero [32]byte
 	if cat == nil {
@@ -14545,6 +14666,18 @@ func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *Collection
 		viewSchemaHashValid = true
 	}
 	var pointReads []txnPointReadExpectation
+	var keys []string
+	var seen map[string]struct{}
+	addKey := func(docKey string) {
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[docKey]; dup {
+			return
+		}
+		seen[docKey] = struct{}{}
+		keys = append(keys, docKey)
+	}
 	if tx.shouldValidateReadsLocked() {
 		if identityOnly && tx.opts.Isolation == IsolationSerializable && st.scanned {
 			// A serializable scan over the swap target requires whole-collection
@@ -14555,50 +14688,40 @@ func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *Collection
 		// Whole-target freshness (!identityOnly) is set: a READ COMMITTED refresh
 		// can advance whole-collection freshness while retaining older
 		// TrackReadSet key baselines that must still be validated at swap time.
-		var keys []string
-		var seen map[string]struct{}
-		if len(st.reads) > 0 {
-			keys = make([]string, 0, len(st.reads))
-			for docKey := range st.reads {
-				keys = append(keys, docKey)
+		for docKey := range st.reads {
+			addKey(docKey)
+		}
+		for lk := range tx.rowLocks {
+			if lk.collection == name {
+				addKey(lk.docID)
 			}
 		}
-		if len(tx.rowLocks) > 0 {
-			for lk := range tx.rowLocks {
-				if lk.collection != name {
-					continue
-				}
-				if st.reads != nil {
-					if _, ok := st.reads[lk.docID]; ok {
-						continue
-					}
-				}
-				if seen == nil {
-					seen = make(map[string]struct{})
-				}
-				if _, dup := seen[lk.docID]; dup {
-					continue
-				}
-				seen[lk.docID] = struct{}{}
-				keys = append(keys, lk.docID)
+	}
+	if !identityOnly && len(st.snapBaseline) > 0 {
+		// Preserve per-key conflict detection for writes/row-locks captured
+		// before a READ COMMITTED refresh advanced whole-collection data
+		// freshness for a subsequent ALTER.
+		for docKey, b := range st.snapBaseline {
+			if b.preRefresh {
+				addKey(docKey)
 			}
 		}
-		if len(keys) > 0 {
-			sort.Strings(keys)
-			pointReads = make([]txnPointReadExpectation, 0, len(keys))
-			for _, docKey := range keys {
-				b := st.snapBaseline[docKey]
-				var docCopy []byte
-				if b.existed {
-					docCopy = append([]byte(nil), b.doc...)
-				}
-				pointReads = append(pointReads, txnPointReadExpectation{
-					docKey:  docKey,
-					baseSeq: tx.keyBaseSeqLocked(st, docKey),
-					existed: b.existed,
-					doc:     docCopy,
-				})
+	}
+	if len(keys) > 0 {
+		sort.Strings(keys)
+		pointReads = make([]txnPointReadExpectation, 0, len(keys))
+		for _, docKey := range keys {
+			b := st.snapBaseline[docKey]
+			var docCopy []byte
+			if b.existed {
+				docCopy = append([]byte(nil), b.doc...)
 			}
+			pointReads = append(pointReads, txnPointReadExpectation{
+				docKey:  docKey,
+				baseSeq: tx.keyBaseSeqLocked(st, docKey),
+				existed: b.existed,
+				doc:     docCopy,
+			})
 		}
 	}
 	trackedReadDocGen := st.nativeDocGen
@@ -14932,7 +15055,28 @@ func (tx *Transaction) CheckCollectionSnapshotFresh(name string) error {
 			return ErrTxnConflict
 		}
 		defer func() { _ = liveRead.Close() }()
-		return exp.checkNativeCollection(liveRead.collection)
+		if err := exp.checkNativeCollection(liveRead.collection); err != nil {
+			return err
+		}
+		if len(exp.pointReads) > 0 {
+			if err := exp.checkPointReadKeyVerConflicts(); err != nil {
+				return err
+			}
+			var docBuf []byte
+			for _, pr := range exp.pointReads {
+				liveDoc, _, liveFound, gErr := liveRead.getIntoWithFormat([]byte(pr.docKey), docBuf[:0])
+				if gErr != nil {
+					return gErr
+				}
+				if liveFound {
+					docBuf = liveDoc
+				}
+				if pr.existed != liveFound || (pr.existed && !bytes.Equal(pr.doc, liveDoc)) {
+					return ErrTxnConflict
+				}
+			}
+		}
+		return nil
 	}
 
 	if err := exp.checkLegacyDomain(tx.manager, name); err != nil {

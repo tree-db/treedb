@@ -12,10 +12,12 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/ordinalset"
 	"treedb.dev/internal/tree"
 )
 
@@ -458,11 +460,18 @@ func (id textV2SearchIdentity) compare(other textV2SearchIdentity) int {
 	return 0
 }
 
+type textV2SearchForwardIdentityEntry struct {
+	ordinal    uint64
+	documentID string
+	generation uint64
+	flags      byte
+}
+
 type textV2SearchOrdinalAllowSet struct {
-	ordinals map[uint64]textV2SearchForwardIdentity
-	sorted   []uint64
-	count    int
-	all      bool
+	set     *ordinalset.Set
+	forward []textV2SearchForwardIdentityEntry // optional, sorted ascending by ordinal
+	count   int
+	all     bool
 }
 
 func (s *textV2SearchOrdinalAllowSet) empty() bool {
@@ -476,35 +485,69 @@ func (s *textV2SearchOrdinalAllowSet) size() int {
 	return s.count
 }
 
+func (s *textV2SearchOrdinalAllowSet) hasForward() bool {
+	return s != nil && len(s.forward) > 0
+}
+
+func (s *textV2SearchOrdinalAllowSet) lookupForward(ordinal uint64) (textV2SearchForwardIdentityEntry, bool) {
+	if s == nil || len(s.forward) == 0 {
+		return textV2SearchForwardIdentityEntry{}, false
+	}
+	idx := sort.Search(len(s.forward), func(i int) bool { return s.forward[i].ordinal >= ordinal })
+	if idx >= len(s.forward) || s.forward[idx].ordinal != ordinal {
+		return textV2SearchForwardIdentityEntry{}, false
+	}
+	return s.forward[idx], true
+}
+
 func (s *textV2SearchOrdinalAllowSet) contains(ordinal uint64) bool {
 	if s == nil || s.all {
 		return true
 	}
-	_, ok := s.ordinals[ordinal]
+	if s.set != nil {
+		return s.set.Contains(ordinal)
+	}
+	_, ok := s.lookupForward(ordinal)
 	return ok
 }
 
 func (s *textV2SearchOrdinalAllowSet) intersects(first, last uint64) bool {
-	_, _, ok := s.rangeBounds(first, last)
-	return ok
-}
-
-func (s *textV2SearchOrdinalAllowSet) rangeBounds(first, last uint64) (int, int, bool) {
 	if first > last {
-		return 0, 0, false
+		return false
 	}
 	if s == nil {
-		return 0, 0, true
+		return true
 	}
-	if len(s.sorted) == 0 {
+	if s.set == nil {
+		return false
+	}
+	return s.set.IntersectsRange(first, last)
+}
+
+func (s *textV2SearchOrdinalAllowSet) rangeCount(first, last uint64) uint64 {
+	if first > last || s == nil {
+		return 0
+	}
+	if s.set == nil {
+		return 0
+	}
+	return s.set.RangeCount(first, last)
+}
+
+func (s *textV2SearchOrdinalAllowSet) forEachInRange(first, last uint64, fn func(uint64) bool) {
+	if first > last || s == nil || s.set == nil {
+		return
+	}
+	s.set.ForEachInRange(first, last, fn)
+}
+
+func (s *textV2SearchOrdinalAllowSet) minMax() (uint64, uint64, bool) {
+	if s == nil || s.set == nil || s.set.IsEmpty() {
 		return 0, 0, false
 	}
-	start := sort.Search(len(s.sorted), func(i int) bool { return s.sorted[i] >= first })
-	if start >= len(s.sorted) || s.sorted[start] > last {
-		return 0, 0, false
-	}
-	end := sort.Search(len(s.sorted), func(i int) bool { return s.sorted[i] > last })
-	return start, end, true
+	lo, ok1 := s.set.Min()
+	hi, ok2 := s.set.Max()
+	return lo, hi, ok1 && ok2
 }
 
 type textV2SearchTopCandidate struct {
@@ -1098,7 +1141,11 @@ func executeTextV2SearchWithContextAtSnapshot(
 		allowNewCandidates := operator != TextSearchOperatorAND || i == 0
 		var candidateFilter *textV2SearchOrdinalAllowSet
 		if !allowNewCandidates && len(candidates) > 0 {
-			candidateFilter = newTextV2SearchCandidateOrdinalFilter(candidates)
+			var cfErr error
+			candidateFilter, cfErr = newTextV2SearchCandidateOrdinalFilter(catalog, candidates)
+			if cfErr != nil {
+				return textV2FailClosedOrCanceled(ctx, response, cfErr)
+			}
 		}
 		truncated, err := scanTextV2SearchPostingBlocksTermWithCandidateFilter(snap, catalog, ctx, &cache, term, candidates, allowNewCandidates, candidateLimit, maxPostingsScanned, allowSet, candidateFilter, &response.Stats)
 		if err != nil {
@@ -1363,7 +1410,7 @@ func newTextV2SearchOrdinalAllowSet(snap *backenddb.Snapshot, catalog *collectio
 		}
 		defer points.close()
 	}
-	set := &textV2SearchOrdinalAllowSet{ordinals: make(map[uint64]textV2SearchForwardIdentity, len(ids)), sorted: make([]uint64, 0, len(ids))}
+	forward := make([]textV2SearchForwardIdentityEntry, 0, len(ids))
 	for _, id := range ids {
 		documentID := []byte(id)
 		var doc textV2DocIDValue
@@ -1387,15 +1434,60 @@ func newTextV2SearchOrdinalAllowSet(snap *backenddb.Snapshot, catalog *collectio
 		if doc.Ordinal >= ctx.status.NextOrdinal || doc.Generation > ctx.status.DocMapGeneration || doc.tombstoned() {
 			return nil, errMalformedTextStorage("text-v2 docid mapping for scalar-filtered document %q outside status snapshot", id)
 		}
-		if previous, exists := set.ordinals[doc.Ordinal]; exists {
-			return nil, errMalformedTextStorage("text-v2 distinct scalar IDs %q and %q share ordinal %d", previous.documentID, id, doc.Ordinal)
-		}
-		set.ordinals[doc.Ordinal] = textV2SearchForwardIdentity{documentID: id, generation: doc.Generation, flags: doc.Flags}
-		set.sorted = append(set.sorted, doc.Ordinal)
+		forward = append(forward, textV2SearchForwardIdentityEntry{
+			ordinal:    doc.Ordinal,
+			documentID: id,
+			generation: doc.Generation,
+			flags:      doc.Flags,
+		})
 	}
-	slices.Sort(set.sorted)
-	set.count = len(set.sorted)
-	set.all = uint64(set.count) == ctx.status.LiveDocuments
+	slices.SortFunc(forward, func(a, b textV2SearchForwardIdentityEntry) int {
+		if a.ordinal < b.ordinal {
+			return -1
+		}
+		if a.ordinal > b.ordinal {
+			return 1
+		}
+		return strings.Compare(a.documentID, b.documentID)
+	})
+	var builder ordinalset.Builder
+	var distinctContainers, distinctEpochs uint64
+	var lastContainer, lastEpoch uint64
+	for i := range forward {
+		ord := forward[i].ordinal
+		if i > 0 && ord == forward[i-1].ordinal {
+			return nil, errMalformedTextStorage("text-v2 distinct scalar IDs %q and %q share ordinal %d", forward[i-1].documentID, forward[i].documentID, ord)
+		}
+		cKey := ord >> 16
+		eKey := ord >> 32
+		if i == 0 || cKey != lastContainer {
+			distinctContainers++
+			lastContainer = cKey
+		}
+		if i == 0 || eKey != lastEpoch {
+			distinctEpochs++
+			lastEpoch = eKey
+		}
+	}
+	// Reserve conservative Roaring builder scratch (per-container + lookup page
+	// + epoch tracking) plus materialized bitmap envelope before Builder.Add
+	// whenever the ordinal set promotes beyond SmallSorted (>64 entries).
+	if err := admitOrdinalSetBuildSorted(catalog, len(forward), distinctContainers, distinctEpochs, true); err != nil {
+		return nil, err
+	}
+	for i := range forward {
+		builder.Add(forward[i].ordinal)
+	}
+	ordSet, err := builder.Build()
+	if err != nil {
+		return nil, err
+	}
+	set := &textV2SearchOrdinalAllowSet{
+		set:     ordSet,
+		forward: forward,
+		count:   len(forward),
+		all:     uint64(len(forward)) == ctx.status.LiveDocuments,
+	}
 	// Nothing is retained until every original missing/future/tombstone/duplicate
 	// forward-identity check above succeeded. Final successful query completion
 	// alone attempts publication, after all original operation admission.
@@ -2124,9 +2216,9 @@ func (s *textV2ANDBlockMaxTermState) ensureDecoded(ctx *textV2SearchContext, fie
 	if s.decoded {
 		return false, nil
 	}
-	allowIdx, allowEnd, filterAllowed := 0, 0, false
+	filterAllowed := false
 	if allowSet != nil && !allowSet.all {
-		allowIdx, allowEnd, filterAllowed = allowSet.rangeBounds(s.block.Summary.FirstOrdinal, s.block.Summary.LastOrdinal)
+		filterAllowed = allowSet.intersects(s.block.Summary.FirstOrdinal, s.block.Summary.LastOrdinal)
 		if !filterAllowed {
 			if stats != nil {
 				stats.TextPostingBlocksSkipped++
@@ -2165,16 +2257,11 @@ func (s *textV2ANDBlockMaxTermState) ensureDecoded(ctx *textV2SearchContext, fie
 		if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.RootGeneration {
 			return false, errMalformedTextStorage("text-v2 posting entry outside status snapshot")
 		}
-		if filterAllowed {
-			for allowIdx < allowEnd && allowSet.sorted[allowIdx] < entry.Ordinal {
-				allowIdx++
+		if filterAllowed && !allowSet.contains(entry.Ordinal) {
+			if stats != nil {
+				stats.TextScalarPostingsRejected++
 			}
-			if allowIdx >= allowEnd || allowSet.sorted[allowIdx] != entry.Ordinal {
-				if stats != nil {
-					stats.TextScalarPostingsRejected++
-				}
-				continue
-			}
+			continue
 		}
 		posting, err := textV2SearchPostingValueFromEntry(entry, fieldCount)
 		if err != nil {
@@ -3178,19 +3265,83 @@ func textV2SearchRemainingPostingBudget(maxPostingsScanned int, stats *TextSearc
 	return maxPostingsScanned - int(stats.TextPostingsScanned)
 }
 
-func newTextV2SearchCandidateOrdinalFilter(candidates map[uint64]*textV2SearchCandidate) *textV2SearchOrdinalAllowSet {
-	if len(candidates) == 0 {
+func admitOrdinalSetSlice(catalog *collectionCatalog, count int) error {
+	if count <= 0 || catalog == nil || catalog.nativeText == nil {
 		return nil
+	}
+	var sum nativeTextAdmissionSum
+	sum.array(uint64(count), uint64(unsafe.Sizeof(uint64(0))))
+	sum.add(1, uint64(unsafe.Sizeof(ordinalset.Set{}))+uint64(unsafe.Sizeof(textV2SearchOrdinalAllowSet{})))
+	if count <= 64 {
+		sum.array(uint64(count), uint64(unsafe.Sizeof(uint64(0))))
+	}
+	if sum.bad {
+		return memtable.ErrCOWCapacity
+	}
+	return catalog.nativeText.admit(sum.total)
+}
+
+func admitOrdinalSetBuildSorted(catalog *collectionCatalog, count int, distinctContainers, distinctEpochs uint64, includeSlice bool) error {
+	if count <= 64 || catalog == nil || catalog.nativeText == nil {
+		return nil
+	}
+	const (
+		perContainerBuildBytes = 2048 // container struct + 1 KiB lookup/array scratch + materialized copy
+		perEpochBuildBytes     = 1024 // epoch header + B-tree tracking
+	)
+	var sum nativeTextAdmissionSum
+	sum.array(distinctContainers, perContainerBuildBytes)
+	sum.array(distinctEpochs, perEpochBuildBytes)
+	if includeSlice {
+		sum.array(uint64(count), uint64(unsafe.Sizeof(uint64(0))))
+	}
+	if sum.bad {
+		return memtable.ErrCOWCapacity
+	}
+	return catalog.nativeText.admit(sum.total)
+}
+
+func newTextV2SearchCandidateOrdinalFilter(catalog *collectionCatalog, candidates map[uint64]*textV2SearchCandidate) (*textV2SearchOrdinalAllowSet, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	if err := admitOrdinalSetSlice(catalog, len(candidates)); err != nil {
+		return nil, err
 	}
 	sorted := make([]uint64, 0, len(candidates))
 	for ordinal := range candidates {
 		sorted = append(sorted, ordinal)
 	}
 	slices.Sort(sorted)
-	return &textV2SearchOrdinalAllowSet{
-		sorted: sorted,
-		count:  len(sorted),
+	var distinctContainers, distinctEpochs uint64
+	var lastContainer, lastEpoch uint64
+	for i, ord := range sorted {
+		cKey := ord >> 16
+		eKey := ord >> 32
+		if i == 0 || cKey != lastContainer {
+			distinctContainers++
+			lastContainer = cKey
+		}
+		if i == 0 || eKey != lastEpoch {
+			distinctEpochs++
+			lastEpoch = eKey
+		}
 	}
+	if err := admitOrdinalSetBuildSorted(catalog, len(sorted), distinctContainers, distinctEpochs, false); err != nil {
+		return nil, err
+	}
+	var b ordinalset.Builder
+	for _, ord := range sorted {
+		b.Add(ord)
+	}
+	set, err := b.Build()
+	if err != nil {
+		return nil, err
+	}
+	return &textV2SearchOrdinalAllowSet{
+		set:   set,
+		count: len(sorted),
+	}, nil
 }
 
 func scanTextV2SearchPostingBlocksTerm(
@@ -3236,15 +3387,17 @@ func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
 	var hasCandidateBounds bool
 	var candidateMin, candidateMax uint64
 	var upperBounded bool
-	if candidateFilter != nil && len(candidateFilter.sorted) > 0 {
-		hasCandidateBounds = true
-		candidateMin = candidateFilter.sorted[0]
-		candidateMax = candidateFilter.sorted[len(candidateFilter.sorted)-1]
-		if candidateMax < math.MaxUint64 {
-			candidateEnd := encodeTextV2PostingBlockKey(term, candidateMax+1, 0)
-			if endKey == nil || bytes.Compare(candidateEnd, endKey) < 0 {
-				endKey = candidateEnd
-				upperBounded = true
+	if candidateFilter != nil {
+		if lo, hi, ok := candidateFilter.minMax(); ok {
+			hasCandidateBounds = true
+			candidateMin = lo
+			candidateMax = hi
+			if candidateMax < math.MaxUint64 {
+				candidateEnd := encodeTextV2PostingBlockKey(term, candidateMax+1, 0)
+				if endKey == nil || bytes.Compare(candidateEnd, endKey) < 0 {
+					endKey = candidateEnd
+					upperBounded = true
+				}
 			}
 		}
 	}
@@ -3789,7 +3942,7 @@ func validateTextV2PositionPostingAtSnapshot(snap *backenddb.Snapshot, catalog *
 // instead of repeating a hash lookup for every source record. Selection never
 // skips parsing or validation, including records absent from the allow-set.
 type textV2SearchBlockSelection struct {
-	ordinals []uint64
+	allowSet *textV2SearchOrdinalAllowSet
 	all      bool
 }
 
@@ -3803,22 +3956,15 @@ func newTextV2SearchBlockSelection(allowed *textV2SearchOrdinalAllowSet, start u
 	if last < start {
 		last = math.MaxUint64
 	}
-	first, end, _ := allowed.rangeBounds(start, last)
-	return textV2SearchBlockSelection{ordinals: allowed.sorted[first:end]}, min(int(count), end-first)
+	inBlock := allowed.rangeCount(start, last)
+	return textV2SearchBlockSelection{allowSet: allowed}, int(min(count, inBlock))
 }
 
 func (s *textV2SearchBlockSelection) keep(ordinal uint64) bool {
 	if s.all {
 		return true
 	}
-	for len(s.ordinals) > 0 && s.ordinals[0] < ordinal {
-		s.ordinals = s.ordinals[1:]
-	}
-	if len(s.ordinals) == 0 || s.ordinals[0] != ordinal {
-		return false
-	}
-	s.ordinals = s.ordinals[1:]
-	return true
+	return s.allowSet.contains(ordinal)
 }
 
 func decodeTextV2SearchNormBlock(raw []byte) (textV2SearchNormBlock, error) {
@@ -4418,7 +4564,7 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 	}
 	// The decoder still validates the complete consumed record. Validate every
 	// retained known tuple before any caller can tombstone/score-bound skip it.
-	if cache.allowed != nil {
+	if cache.allowed != nil && cache.allowed.hasForward() {
 		if f := decoded.flat; f != nil {
 			for wordIdx, word := range f.present {
 				for word != 0 {
@@ -4426,7 +4572,7 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 					word &= word - 1
 					slot := uint64(wordIdx*64 + bit)
 					ordinal := f.blockStart + slot
-					if known, ok := cache.allowed.ordinals[ordinal]; ok && known.documentID != "" {
+					if known, ok := cache.allowed.lookupForward(ordinal); ok && known.documentID != "" {
 						gen := f.generationAt(slot)
 						flags := f.flags[slot]
 						if ordinal >= ctx.status.NextOrdinal || gen > ctx.status.NormGeneration || gen != known.generation || flags != known.flags {
@@ -4437,7 +4583,7 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 			}
 		} else {
 			for _, entry := range decoded.Entries {
-				if known, ok := cache.allowed.ordinals[entry.Ordinal]; ok && known.documentID != "" {
+				if known, ok := cache.allowed.lookupForward(entry.Ordinal); ok && known.documentID != "" {
 					if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.NormGeneration || entry.Generation != known.generation || entry.Flags != known.flags {
 						return textV2SearchNormBlock{}, false, errMalformedTextStorage("text-v2 norm/forward identity mismatch for ordinal %d", entry.Ordinal)
 					}
@@ -4651,35 +4797,45 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInAllowedRange(snap *backend
 	for i := range mins {
 		mins[i] = math.MaxUint32
 	}
-	start, end, ok := allowSet.rangeBounds(first, last)
-	if !ok {
+	if !allowSet.intersects(first, last) {
 		return false, true, nil
 	}
-	for i := start; i < end; i++ {
-		ordinal := allowSet.sorted[i]
+	var iterErr error
+	complete = true
+	allowSet.forEachInRange(first, last, func(ordinal uint64) bool {
 		blockStart := textV2OrdinalBlockStart(ordinal, textV2DefaultNormBlockSize)
 		if blockStart == 0 {
-			return false, false, errMalformedTextStorage("text-v2 invalid scalar norm ordinal %d", ordinal)
+			complete = false
+			iterErr = errMalformedTextStorage("text-v2 invalid scalar norm ordinal %d", ordinal)
+			return false
 		}
 		block, found, err := cache.normBlockAtOptional(snap, catalog, ctx, blockStart, stats)
 		if err != nil {
-			return false, false, err
+			complete = false
+			iterErr = err
+			return false
 		}
 		if !found {
-			return hasLive, false, nil
+			complete = false
+			return false
 		}
 		entry, found := block.find(ordinal)
 		if !found {
-			return hasLive, false, nil
+			complete = false
+			return false
 		}
 		if len(entry.FieldLengths) != len(ctx.fieldNames) {
-			return false, false, errMalformedTextStorage("text-v2 scalar norm entry field count %d want %d", len(entry.FieldLengths), len(ctx.fieldNames))
+			complete = false
+			iterErr = errMalformedTextStorage("text-v2 scalar norm entry field count %d want %d", len(entry.FieldLengths), len(ctx.fieldNames))
+			return false
 		}
 		if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.NormGeneration {
-			return false, false, errMalformedTextStorage("text-v2 scalar norm entry outside status snapshot")
+			complete = false
+			iterErr = errMalformedTextStorage("text-v2 scalar norm entry outside status snapshot")
+			return false
 		}
 		if entry.tombstoned() {
-			continue
+			return true
 		}
 		for fieldIdx, length := range entry.FieldLengths {
 			if length < mins[fieldIdx] {
@@ -4687,15 +4843,16 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInAllowedRange(snap *backend
 			}
 		}
 		hasLive = true
-	}
-	return hasLive, true, nil
+		return true
+	})
+	return hasLive, complete, iterErr
 }
 
 // identityEntry is shared by exact, all block-max scorers, and phrase scoring.
 // Unknown/unfiltered ordinals retain the original inverse-sidecar validation.
 func (cache *textV2SearchBlockCache) identityEntry(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, ordinal uint64) (textV2SearchIdentity, bool, error) {
-	if cache.allowed != nil {
-		if known, ok := cache.allowed.ordinals[ordinal]; ok && known.documentID != "" {
+	if cache.allowed != nil && cache.allowed.hasForward() {
+		if known, ok := cache.allowed.lookupForward(ordinal); ok && known.documentID != "" {
 			norm, found, err := cache.normEntry(snap, catalog, ctx, ordinal, nil)
 			if err != nil || !found {
 				return textV2SearchIdentity{}, false, err
@@ -4878,21 +5035,25 @@ func (cache *textV2SearchBlockCache) minDocumentIDInAllowedRange(snap *backenddb
 	if first == 0 || last < first {
 		return minimum, false, false, errMalformedTextStorage("text-v2 invalid scalar docmap range [%d,%d]", first, last)
 	}
-	start, end, ok := allowSet.rangeBounds(first, last)
-	if !ok {
+	if !allowSet.intersects(first, last) {
 		return minimum, false, true, nil
 	}
 	var minIDBuf []byte
-	for _, ordinal := range allowSet.sorted[start:end] {
+	var iterErr error
+	complete = true
+	allowSet.forEachInRange(first, last, func(ordinal uint64) bool {
 		identity, found, err := cache.identityEntry(snap, catalog, ctx, ordinal)
 		if err != nil {
-			return minimum, false, false, err
+			complete = false
+			iterErr = err
+			return false
 		}
 		if !found {
-			return minimum, hasLive, false, nil
+			complete = false
+			return false
 		}
 		if identity.tombstoned() {
-			continue
+			return true
 		}
 		if !hasLive || identity.compare(minimum) < 0 {
 			if identity.known == "" && len(identity.inverse) > 0 {
@@ -4902,8 +5063,9 @@ func (cache *textV2SearchBlockCache) minDocumentIDInAllowedRange(snap *backenddb
 			minimum = identity
 		}
 		hasLive = true
-	}
-	return minimum, hasLive, true, nil
+		return true
+	})
+	return minimum, hasLive, complete, iterErr
 }
 
 func orderTextV2SearchScanTerms(terms []string, operator TextSearchOperator, stats map[string]textV2TermStatsValue) []string {

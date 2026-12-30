@@ -1676,14 +1676,36 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 	if isLightweightAdmissionBypassSQL(sql) {
 		return nil, nil, nil
 	}
-	if rel, err, ok := c.srv.admission.tryAcquire(ctx); ok || err != nil {
+	var (
+		rel func()
+		err error
+		ok  bool
+	)
+	if rel, err, ok = c.srv.admission.tryAcquire(ctx); !ok && err == nil {
+		if wErr := c.flushBufferedReplies(); wErr != nil {
+			return nil, nil, wErr
+		}
+		rel, err = c.srv.admission.acquireBlocking(ctx)
+	}
+	if err != nil || rel == nil {
 		return rel, err, nil
 	}
-	if err := c.flushBufferedReplies(); err != nil {
-		return nil, nil, err
+	if cap(c.srv.admission.sem) <= 2 {
+		// On memory-constrained hosts (1-2 heavy query slots), proactively shed
+		// cold block-cache entries between heavy queries when runtime memory
+		// exceeds 65% of GOMEMLIMIT so stale dictionaries do not stack with the
+		// active query's working set.
+		collections.TrimGlobalColumnBlockCacheForPressure()
+		origRel := rel
+		var released atomic.Bool
+		rel = func() {
+			if released.CompareAndSwap(false, true) {
+				collections.TrimGlobalColumnBlockCacheForPressure()
+				origRel()
+			}
+		}
 	}
-	rel, err := c.srv.admission.acquireBlocking(ctx)
-	return rel, err, nil
+	return rel, nil, nil
 }
 
 func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sqlErr error, wireErr error) {

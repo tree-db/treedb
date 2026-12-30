@@ -16,6 +16,8 @@ import (
 
 const (
 	pgwireAutoGoMemLimitPct              int64 = 60
+	pgwireAutoGoMemLimitSmallHostPct     int64 = 50
+	pgwireAutoGoMemLimitSmallHostMaxRAM  int64 = 10 << 30  // 10 GiB: small hosts use 50% for extra OS/GC headroom
 	pgwireAutoGoMemLimitReserveThreshold int64 = 4 << 30   // 4 GiB
 	pgwireAutoGoMemLimitMinHeadroomBytes int64 = 2 << 30   // 2 GiB OS page-cache/kernel reserve on >= 4 GiB hosts
 	pgwireAutoGoMemLimitFloorThreshold   int64 = 512 << 20 // 512 MiB
@@ -68,14 +70,19 @@ func effectivePGWireGoMemLimitBytes() int64 {
 }
 
 // resolveAutoGoMemLimitBytes computes a conservative soft GOMEMLIMIT from the
-// effective host/cgroup memory budget: 60% of RAM, clamped to leave at least
-// 2 GiB for OS page cache and kernel overhead on >= 4 GiB hosts, with a
-// 256 MiB floor on >= 512 MiB hosts. Returns 0 when effectiveHostRAM <= 0.
+// effective host/cgroup memory budget: 50% of RAM on small hosts (<= 10 GiB)
+// and 60% of RAM on larger hosts (> 10 GiB), clamped to leave at least 2 GiB
+// for OS page cache and kernel overhead on >= 4 GiB hosts, with a 256 MiB
+// floor on >= 512 MiB hosts. Returns 0 when effectiveHostRAM <= 0.
 func resolveAutoGoMemLimitBytes(effectiveHostRAM int64) int64 {
 	if effectiveHostRAM <= 0 {
 		return 0
 	}
-	limit := (effectiveHostRAM/100)*pgwireAutoGoMemLimitPct + ((effectiveHostRAM%100)*pgwireAutoGoMemLimitPct)/100
+	pct := pgwireAutoGoMemLimitPct
+	if effectiveHostRAM <= pgwireAutoGoMemLimitSmallHostMaxRAM {
+		pct = pgwireAutoGoMemLimitSmallHostPct
+	}
+	limit := (effectiveHostRAM/100)*pct + ((effectiveHostRAM%100)*pct)/100
 	if effectiveHostRAM >= pgwireAutoGoMemLimitReserveThreshold {
 		if maxAllowed := effectiveHostRAM - pgwireAutoGoMemLimitMinHeadroomBytes; limit > maxAllowed {
 			limit = maxAllowed

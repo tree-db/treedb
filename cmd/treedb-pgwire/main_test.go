@@ -1530,11 +1530,18 @@ func TestResolveAutoMaxConcurrentQueries(t *testing.T) {
 			want:           1,
 		},
 		{
-			name:           "8GiB_vm_1_9GiB_query_with_20pct_headroom",
+			name:           "8GiB_vm_1_6GiB_query_with_50pct_memlimit_and_20pct_headroom",
+			hostRAM:        8 * GiB,
+			maxMemoryBytes: (16 * GiB) / 10,
+			gomaxprocs:     4,
+			want:           2,
+		},
+		{
+			name:           "8GiB_vm_1_9GiB_query_reserves_headroom",
 			hostRAM:        8 * GiB,
 			maxMemoryBytes: (19 * GiB) / 10,
 			gomaxprocs:     4,
-			want:           2,
+			want:           1,
 		},
 		{
 			name:           "8GiB_vm_2_4GiB_query_reserves_headroom",
@@ -1542,6 +1549,13 @@ func TestResolveAutoMaxConcurrentQueries(t *testing.T) {
 			maxMemoryBytes: (24 * GiB) / 10,
 			gomaxprocs:     4,
 			want:           1,
+		},
+		{
+			name:           "10GiB_vm_2GiB_query_with_50pct_memlimit",
+			hostRAM:        10 * GiB,
+			maxMemoryBytes: 2 * GiB,
+			gomaxprocs:     4,
+			want:           2,
 		},
 		{
 			name:           "16GiB_vm_3_2GiB_query_reserves_headroom",
@@ -1676,7 +1690,7 @@ func TestPGWireMaxConcurrentQueriesFlagAndConfig(t *testing.T) {
 	}
 
 	// 5. Integration with applyPGWireGoMemLimitWithDetector + serverConfig().
-	// 8 GiB RAM -> 4.8 GiB GOMEMLIMIT -> 3.84 GiB query budget (80%) / 1.9 GiB = 2.
+	// 8 GiB RAM -> 4.0 GiB GOMEMLIMIT (50% small-host cap) -> 3.2 GiB query budget (80%) / 1.6 GiB = 2.
 	prevLimit := debug.SetMemoryLimit(-1)
 	t.Cleanup(func() {
 		debug.SetMemoryLimit(prevLimit)
@@ -1691,13 +1705,23 @@ func TestPGWireMaxConcurrentQueriesFlagAndConfig(t *testing.T) {
 	}
 	liveCfg, err := parsePGWireArgs([]string{
 		"-dir", t.TempDir(),
-		"-max-memory-bytes", fmt.Sprintf("%d", (19*GiB)/10),
+		"-max-memory-bytes", fmt.Sprintf("%d", (16*GiB)/10),
 	})
 	if err != nil {
 		t.Fatalf("parsePGWireArgs(live): %v", err)
 	}
 	if got := liveCfg.serverConfig().MaxConcurrentQueries; got != 2 {
 		t.Fatalf("liveCfg.serverConfig().MaxConcurrentQueries = %d, want 2", got)
+	}
+	tightCfg, err := parsePGWireArgs([]string{
+		"-dir", t.TempDir(),
+		"-max-memory-bytes", fmt.Sprintf("%d", (19*GiB)/10),
+	})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs(tight): %v", err)
+	}
+	if got := tightCfg.serverConfig().MaxConcurrentQueries; got != 1 {
+		t.Fatalf("tightCfg.serverConfig().MaxConcurrentQueries = %d, want 1", got)
 	}
 }
 

@@ -495,20 +495,26 @@ func (p *columnPartLookaheadPrefetcher) claimReadyCachedStage2Slot(minSlot, maxS
 	if start < minSlot {
 		start = minSlot
 	}
+	seenGap := false
 	for s := start; s <= maxSlot; s++ {
 		if p.isPartReleased(s) || p.stage2Done[s].Load() {
-			p.advanceFrontierMonotonic(&p.stage2Frontier, int64(s+1))
+			if !seenGap {
+				p.advanceFrontierMonotonic(&p.stage2Frontier, int64(s+1))
+			}
 			continue
 		}
 		if !p.stage1Ready[s].Load() {
+			seenGap = true
 			continue
 		}
 		ref := p.partRefs[s]
 		if ref.Length <= 0 {
+			seenGap = true
 			continue
 		}
 		hk, ok := columnPartHeaderCacheKeyForCleanRoot(p.cleanRootDir, ref)
 		if !ok {
+			seenGap = true
 			continue
 		}
 		snap, hit := globalColumnPartHeaderCache.get(hk)
@@ -516,14 +522,16 @@ func (p *columnPartLookaheadPrefetcher) claimReadyCachedStage2Slot(minSlot, maxS
 			// Header is still cold: skip without consuming stage2Done or
 			// advancing stage2Frontier so a later warm candidate can be advised
 			// and this slot stays eligible once its header is cached.
+			seenGap = true
 			continue
 		}
 		if p.stage2Done[s].CompareAndSwap(false, true) {
-			if s == start {
+			if !seenGap && s == start {
 				p.advanceFrontierMonotonic(&p.stage2Frontier, int64(s+1))
 			}
 			return s, &snap, true
 		}
+		seenGap = true
 	}
 	return 0, nil, false
 }

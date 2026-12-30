@@ -1811,6 +1811,47 @@ func TestColumnGenerationSummary_HardeningRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("Stage2ColdHeaderSkipsWithoutAdvancingFrontier", func(t *testing.T) {
+		root := t.TempDir()
+		ref1 := ColumnAssetRef{Namespace: "ns", Kind: ColumnAssetKindTCS1TypedColumnPart, Generation: 1, PartID: 2, FileID: 1, Offset: 0, Length: 64, Checksum: 1}
+		ref2 := ColumnAssetRef{Namespace: "ns", Kind: ColumnAssetKindTCS1TypedColumnPart, Generation: 2, PartID: 2, FileID: 1, Offset: 64, Length: 64, Checksum: 2}
+		p := newColumnPartLookaheadPrefetcher([]ColumnAssetRef{ref1, ref2}, 1, []string{"a"}, false, true, root, true)
+		p.stage1Ready[0].Store(true)
+		p.stage1Ready[1].Store(true)
+
+		hk1, ok := columnPartHeaderCacheKeyForCleanRoot(root, ref1)
+		if !ok {
+			t.Fatalf("expected header cache key for ref1")
+		}
+		hk2, ok := columnPartHeaderCacheKeyForCleanRoot(root, ref2)
+		if !ok {
+			t.Fatalf("expected header cache key for ref2")
+		}
+		// Only warm ref2 (slot 1); ref1 (slot 0) remains cold.
+		globalColumnPartHeaderCache.putHeader(hk2, typedcolumn.ColumnPartImage{PartID: ref2.PartID, Rows: 10})
+		t.Cleanup(func() {
+			globalColumnPartHeaderCache.invalidateRoot(root)
+		})
+
+		slot, snap, claimed := p.claimReadyCachedStage2Slot(0, 1)
+		if !claimed || slot != 1 || snap == nil {
+			t.Fatalf("expected warm slot 1 claimed, got slot=%d snap=%v claimed=%v", slot, snap, claimed)
+		}
+		// Repeating lookup while slot 0 is still cold MUST NOT advance frontier past slot 0.
+		if slot2, _, claimed2 := p.claimReadyCachedStage2Slot(0, 1); claimed2 {
+			t.Fatalf("expected no claim while slot 0 cold and slot 1 done, got slot=%d", slot2)
+		}
+		if got := p.stage2Frontier.Load(); got != 0 {
+			t.Fatalf("stage2Frontier=%d want 0 while slot 0 remains cold", got)
+		}
+		// Once slot 0 warms, it MUST still be claimable.
+		globalColumnPartHeaderCache.putHeader(hk1, typedcolumn.ColumnPartImage{PartID: ref1.PartID, Rows: 10})
+		slot3, snap3, claimed3 := p.claimReadyCachedStage2Slot(0, 1)
+		if !claimed3 || slot3 != 0 || snap3 == nil {
+			t.Fatalf("expected warmed slot 0 claimed, got slot=%d snap=%v claimed=%v", slot3, snap3, claimed3)
+		}
+	})
+
 	t.Run("Stage2LookaheadSkipsVerifiedWholePayloadSections", func(t *testing.T) {
 		if !i2MmapPoolPlatformSupportsMmap() {
 			t.Skip("mmap-backed Stage 2 lookahead requires platform mmap support")

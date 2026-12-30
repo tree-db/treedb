@@ -101,6 +101,15 @@ func checkpointLiveDB(ctx context.Context, liveDB CheckpointDB) error {
 	return ctx.Err()
 }
 
+// StageLiveDB is a live database handle bound to the source directory being
+// staged via StageSnapshotDir. It embeds CheckpointDB and exposes the
+// open-time directory identity so adapters without DirInfo are rejected at
+// compile time.
+type StageLiveDB interface {
+	CheckpointDB
+	DirInfo() os.FileInfo
+}
+
 // StageDirOptions configures StageSnapshotDir.
 type StageDirOptions struct {
 	// StagingRoot is an optional dedicated directory under which temporary
@@ -112,8 +121,8 @@ type StageDirOptions struct {
 	// unbounded.
 	MaxBytes int64
 	// LiveDB is an optional live database handle bound to dbDir. When non-nil,
-	// StageSnapshotDir resolves dbDir and verifies LiveDB.Dir() refers to the
-	// same directory before checkpointing. If LiveDB implements
+	// StageSnapshotDir resolves dbDir and verifies LiveDB.DirInfo() refers to
+	// the same bound directory before checkpointing. If LiveDB implements
 	// ContextCheckpointDB (CheckpointContext(context.Context) error), it is
 	// called with ctx; otherwise LiveDB.Checkpoint() runs as a synchronous
 	// durability barrier and ctx cancellation is checked immediately before and
@@ -125,7 +134,7 @@ type StageDirOptions struct {
 	// supported by verified closed-store staging because db.PrepareSnapshot
 	// opens the source without a key ring; open encrypted stores with their key
 	// ring and pass LiveDB (and VerifySnapshot) instead.
-	LiveDB CheckpointDB
+	LiveDB StageLiveDB
 	// VerifySnapshot is an optional verifier invoked on the private rebound
 	// stageDir copy (with no LOCK file present) after staging a live or
 	// PrivateClosed snapshot. Callers staging encrypted live stores supply a
@@ -1395,7 +1404,7 @@ func liveDBEncryptionKeyRing(d CheckpointDB) crypto.KeyRing {
 	return fc.Ring()
 }
 
-func verifyLiveDBDirMatches(d CheckpointDB, localDir string, srcDirInfo os.FileInfo) error {
+func verifyLiveDBDirMatches(d StageLiveDB, localDir string, srcDirInfo os.FileInfo) error {
 	if d == nil {
 		return nil
 	}
@@ -1408,11 +1417,7 @@ func verifyLiveDBDirMatches(d CheckpointDB, localDir string, srcDirInfo os.FileI
 	if srcDirInfo == nil || !srcDirInfo.IsDir() {
 		return fmt.Errorf("objstore: missing bound directory identity for localDir %q", cleanLocalDir)
 	}
-	withDirInfo, ok := d.(interface{ DirInfo() os.FileInfo })
-	if !ok {
-		return fmt.Errorf("objstore: open DB %q does not expose open-time directory identity (DirInfo)", cleanDBDir)
-	}
-	liveDirInfo := withDirInfo.DirInfo()
+	liveDirInfo := d.DirInfo()
 	if liveDirInfo == nil || !liveDirInfo.IsDir() {
 		return fmt.Errorf("objstore: open DB %q returned nil or non-directory DirInfo", cleanDBDir)
 	}

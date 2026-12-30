@@ -2275,20 +2275,16 @@ func TestStageSnapshot_RetriesWhenIndexDBMomentarilyMissingDuringOnlineSwap(t *t
 	}
 }
 
-type noDirInfoCheckpointDB struct {
-	dir string
+var _ StageLiveDB = (*treedb.DB)(nil)
+
+type customDirInfoStageLiveDB struct {
+	dir     string
+	dirInfo os.FileInfo
 }
 
-func (c noDirInfoCheckpointDB) Dir() string       { return c.dir }
-func (c noDirInfoCheckpointDB) Checkpoint() error { return nil }
-
-type nilDirInfoCheckpointDB struct {
-	dir string
-}
-
-func (c nilDirInfoCheckpointDB) Dir() string          { return c.dir }
-func (c nilDirInfoCheckpointDB) Checkpoint() error    { return nil }
-func (c nilDirInfoCheckpointDB) DirInfo() os.FileInfo { return nil }
+func (c customDirInfoStageLiveDB) Dir() string          { return c.dir }
+func (c customDirInfoStageLiveDB) Checkpoint() error    { return nil }
+func (c customDirInfoStageLiveDB) DirInfo() os.FileInfo { return c.dirInfo }
 
 func TestStageSnapshot_RejectsLiveDBReplacedDirectoryBeforeStaging(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -2360,28 +2356,36 @@ func TestStageSnapshot_RejectsLiveDBWithoutOpenTimeDirIdentity(t *testing.T) {
 	d := openStagingTestDB(t, dbDir)
 	defer func() { _ = d.Close() }()
 
-	t.Run("missing_DirInfo_method", func(t *testing.T) {
+	t.Run("nil_DirInfo", func(t *testing.T) {
 		staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 			StagingRoot: stagingRoot,
-			LiveDB:      noDirInfoCheckpointDB{dir: dbDir},
+			LiveDB:      customDirInfoStageLiveDB{dir: dbDir, dirInfo: nil},
 		})
 		if err == nil {
 			cleanup()
-			t.Fatalf("expected failure when LiveDB omits DirInfo(), got staged=%q", staged)
+			t.Fatalf("expected failure when LiveDB.DirInfo() returns nil, got staged=%q", staged)
 		}
 		if !strings.Contains(err.Error(), "DirInfo") {
 			t.Fatalf("expected DirInfo error, got %v", err)
 		}
 	})
 
-	t.Run("nil_DirInfo", func(t *testing.T) {
+	t.Run("non_directory_DirInfo", func(t *testing.T) {
+		regFile := filepath.Join(base, "not-a-dir.txt")
+		if err := os.WriteFile(regFile, []byte("file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		regInfo, err := os.Stat(regFile)
+		if err != nil {
+			t.Fatal(err)
+		}
 		staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 			StagingRoot: stagingRoot,
-			LiveDB:      nilDirInfoCheckpointDB{dir: dbDir},
+			LiveDB:      customDirInfoStageLiveDB{dir: dbDir, dirInfo: regInfo},
 		})
 		if err == nil {
 			cleanup()
-			t.Fatalf("expected failure when LiveDB.DirInfo() returns nil, got staged=%q", staged)
+			t.Fatalf("expected failure when LiveDB.DirInfo() returns non-directory FileInfo, got staged=%q", staged)
 		}
 		if !strings.Contains(err.Error(), "DirInfo") {
 			t.Fatalf("expected DirInfo error, got %v", err)

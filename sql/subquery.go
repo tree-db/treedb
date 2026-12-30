@@ -142,6 +142,38 @@ func selectItemsNeedRawBSON(items []SelectItem) bool {
 	return false
 }
 
+func tableRefNeedsRawBSON(ref *TableRef) bool {
+	if ref == nil {
+		return false
+	}
+	if selectStmtNeedsRawBSON(ref.Subquery) {
+		return true
+	}
+	if ref.TableFunc != nil {
+		for _, a := range ref.TableFunc.Args {
+			if exprNeedsRawBSON(a) {
+				return true
+			}
+		}
+		if jt := ref.TableFunc.JSONTable; jt != nil {
+			if exprNeedsRawBSON(jt.CtxExpr) || exprNeedsRawBSON(jt.PathExpr) {
+				return true
+			}
+			for _, ve := range jt.VarExprs {
+				if exprNeedsRawBSON(ve) {
+					return true
+				}
+			}
+			for _, col := range jt.Cols {
+				if exprNeedsRawBSON(col.EmpDefExpr) || exprNeedsRawBSON(col.ErrDefExpr) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func joinClauseNeedsRawBSON(j *JoinClause) bool {
 	if j == nil {
 		return false
@@ -1648,8 +1680,8 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 	if strings.Contains(tableName, ".") && tableName != alias {
 		schemaQual = map[string]bool{tableName: true}
 	}
-	explicitForeignDoc := alias == "doc" && !t.isDeclaredDocColumn()
-	docRootDeclared := !explicitForeignDoc && (t.docRootIsDeclaredCol || (t.isDeclaredDocColumn() && roots["doc"]))
+	explicitForeignDoc := (alias == "doc" || (alias == "" && bareTableQualifier(tableName) == "doc")) && !t.isDeclaredDocColumn()
+	docRootDeclared := !explicitForeignDoc && (t.docRootIsDeclaredCol || t.isDeclaredDocColumn())
 	return &memTable{
 		columns:               t.columns,
 		populateCols:          t.populateCols,
@@ -4810,7 +4842,7 @@ func (ec *extendedExecCtx) execMemJoin(
 		explicitForeignDoc := left.explicitDocRootAlias || right.explicitDocRootAlias ||
 			(leftAlias == "doc" && !left.isDeclaredDocColumn()) ||
 			rightAlias == "doc"
-		docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol)
+		docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol || left.isDeclaredDocColumn() || right.isDeclaredDocColumn())
 		unnestSlots := joinUnnestAliasSlots(left, right, nLeft, colIdx)
 		return &memTable{
 			columns:               outCols,

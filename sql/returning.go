@@ -351,9 +351,8 @@ func attachFromColsForReturning(
 	}
 
 	explicitForeignDoc := targetTbl.explicitDocRootAlias || fromTbl.explicitDocRootAlias ||
-		(targetAlias == "doc" && !targetTbl.isDeclaredDocColumn()) ||
-		fromTbl.rootAliases["doc"]
-	docRootDeclared := !explicitForeignDoc && (targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol)
+		(targetAlias == "doc" && !targetTbl.isDeclaredDocColumn())
+	docRootDeclared := !explicitForeignDoc && (targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol || targetTbl.isDeclaredDocColumn() || fromTbl.isDeclaredDocColumn())
 
 	return &memTable{
 		columns:               outCols,

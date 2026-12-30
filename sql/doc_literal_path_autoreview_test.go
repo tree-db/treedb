@@ -5708,5 +5708,179 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if err := tx.Commit(); err != nil {
 			t.Fatalf("tx.Commit: %v", err)
 		}
+
+		// 8. Nested JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), '$.$date') preserves
+		//    BSON wrapper traversal in both streaming and materialized paths without
+		//    changing standalone integer DateTime or JSON-string re-parsing.
+		whenDT := bson.NewDateTimeFromTime(time.Date(2025, 4, 5, 6, 7, 8, 0, time.UTC))
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_dt",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_dt: %v", err)
+		}
+		dtCol, err := mgr.OpenCollection("ar_bson_dt")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_dt: %v", err)
+		}
+		dtRaw, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "when", Value: whenDT},
+		})
+		if err != nil {
+			t.Fatalf("marshal ar_bson_dt: %v", err)
+		}
+		if _, err := dtCol.Insert([]byte("d1"), dtRaw); err != nil {
+			t.Fatalf("insert ar_bson_dt: %v", err)
+		}
+		var sNestDate, mNestDate string
+		var mNestRN int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), '$.$date') FROM ar_bson_dt`).Scan(&sNestDate); err != nil {
+			t.Fatalf("streaming nested JSON_EXTRACT($.when, $.$date): %v", err)
+		}
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), '$.$date') FROM ar_bson_dt`).Scan(&mNestRN, &mNestDate); err != nil {
+			t.Fatalf("materialized nested JSON_EXTRACT($.when, $.$date): %v", err)
+		}
+		if !strings.Contains(sNestDate, "2025-04-05T06:07:08") || mNestDate != sNestDate {
+			t.Fatalf("nested $.when -> $.$date = (%q, %q), want ISO-8601 parity", sNestDate, mNestDate)
+		}
+
+		// 9. Correlated LATERAL JSON_EXTRACT(s._doc, '$.when') returns integer epoch
+		//    milliseconds matching direct outer extraction.
+		var latDirect, latInner int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(s._doc, '$.when'), l.w FROM ar_bson_dt AS s CROSS JOIN LATERAL (SELECT JSON_EXTRACT(s._doc, '$.when') AS w) AS l`).Scan(&latDirect, &latInner); err != nil {
+			t.Fatalf("correlated LATERAL JSON_EXTRACT(s._doc, '$.when'): %v", err)
+		}
+		if latDirect != int64(whenDT) || latInner != int64(whenDT) {
+			t.Fatalf("LATERAL $.when = (direct=%d, lateral=%d), want %d", latDirect, latInner, int64(whenDT))
+		}
+
+		// 10. UPDATE FROM / DELETE USING with JSON_EXTRACT only in JOIN ON or WHERE
+		//     (including BEFORE DELETE ROW trigger count and transaction execution).
+		if _, err := db.Exec(`CREATE TABLE ar_joinon_tgt (id INT PRIMARY KEY, val TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE ar_joinon_tgt: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE ar_joinon_log (id INT PRIMARY KEY, tag TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE ar_joinon_log: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar_joinon_tgt (id, val) VALUES (1, 'init')`); err != nil {
+			t.Fatalf("INSERT ar_joinon_tgt: %v", err)
+		}
+		if _, err := db.Exec(`CREATE FUNCTION ar_joinon_del_trig() RETURNS TRIGGER AS $$ INSERT INTO ar_joinon_log (id, tag) VALUES (1, 'fired'); $$ LANGUAGE SQL`); err != nil {
+			t.Fatalf("CREATE FUNCTION ar_joinon_del_trig: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TRIGGER trg_ar_joinon_del BEFORE DELETE ON ar_joinon_tgt FOR EACH ROW EXECUTE FUNCTION ar_joinon_del_trig()`); err != nil {
+			t.Fatalf("CREATE TRIGGER trg_ar_joinon_del: %v", err)
+		}
+		txJoinOn, err := db.Begin()
+		if err != nil {
+			t.Fatalf("Begin txJoinOn: %v", err)
+		}
+		if _, err := txJoinOn.Exec(fmt.Sprintf(`UPDATE ar_joinon_tgt AS t SET val = 'hit' FROM (SELECT 1 AS k) AS a JOIN ar_bson_dt AS s ON s.id = a.k AND JSON_EXTRACT(s._doc, '$.when') = %d WHERE t.id = a.k`, int64(whenDT))); err != nil {
+			_ = txJoinOn.Rollback()
+			t.Fatalf("tx UPDATE FROM JOIN ON $.when: %v", err)
+		}
+		var gotVal string
+		if err := txJoinOn.QueryRow(`SELECT val FROM ar_joinon_tgt WHERE id = 1`).Scan(&gotVal); err != nil || gotVal != "hit" {
+			_ = txJoinOn.Rollback()
+			t.Fatalf("after tx UPDATE FROM JOIN ON $.when: val=(%q, %v), want hit", gotVal, err)
+		}
+		if _, err := txJoinOn.Exec(fmt.Sprintf(`DELETE FROM ar_joinon_tgt AS t USING ar_bson_dt AS s WHERE t.id = s.id AND JSON_EXTRACT(s._doc, '$.when') = %d`, int64(whenDT))); err != nil {
+			_ = txJoinOn.Rollback()
+			t.Fatalf("tx DELETE USING WHERE $.when with BEFORE DELETE trigger: %v", err)
+		}
+		var trigTag string
+		if err := txJoinOn.QueryRow(`SELECT tag FROM ar_joinon_log WHERE id = 1`).Scan(&trigTag); err != nil || trigTag != "fired" {
+			_ = txJoinOn.Rollback()
+			t.Fatalf("BEFORE DELETE trigger on DELETE USING WHERE $.when: tag=(%q, %v), want fired", trigTag, err)
+		}
+		if err := txJoinOn.Commit(); err != nil {
+			t.Fatalf("Commit txJoinOn: %v", err)
+		}
+
+		// 11. Declared 'doc' column stays ahead of a joined aliased table whose
+		//     physical name is 'doc' (CROSS JOIN doc AS r), in both SELECT and UPDATE FROM.
+		if _, err := db.Exec(`CREATE TABLE ar_lhs_has_doc (id INT PRIMARY KEY, doc TEXT, city TEXT)`); err != nil {
+			t.Fatalf("CREATE ar_lhs_has_doc: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE doc (id INT PRIMARY KEY, city TEXT)`); err != nil {
+			t.Fatalf("CREATE doc: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar_lhs_has_doc (id, doc, city) VALUES (1, '{"city":"from_col"}', 'init')`); err != nil {
+			t.Fatalf("INSERT ar_lhs_has_doc: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO doc (id, city) VALUES (1, 'from_table')`); err != nil {
+			t.Fatalf("INSERT doc: %v", err)
+		}
+		var gotArrowCity, gotExtractCity string
+		var docRN int64
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY l.id), doc->>'city', JSON_EXTRACT(doc, '$.city') FROM ar_lhs_has_doc AS l CROSS JOIN doc AS r`).Scan(&docRN, &gotArrowCity, &gotExtractCity); err != nil {
+			t.Fatalf("SELECT doc->>'city' CROSS JOIN doc AS r: %v", err)
+		}
+		if gotArrowCity != "from_col" || gotExtractCity != "from_col" {
+			t.Fatalf("declared doc col shadowed by aliased physical table doc: arrow=%q extract=%q, want from_col", gotArrowCity, gotExtractCity)
+		}
+		var retDocCity string
+		if err := db.QueryRow(`UPDATE ar_lhs_has_doc AS l SET city = doc->>'city' FROM doc AS r WHERE l.id = r.id RETURNING doc->>'city'`).Scan(&retDocCity); err != nil {
+			t.Fatalf("UPDATE FROM doc AS r RETURNING doc->>'city': %v", err)
+		}
+		if retDocCity != "from_col" {
+			t.Fatalf("UPDATE FROM doc AS r RETURNING doc->>'city' = %q, want from_col", retDocCity)
+		}
+
+		// 12. Covering index-only COUNT(*) for simple top-level BSON JSON_EXTRACT(_doc, '$.status') = 'active'
+		//     reads 0 primary documents.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bson_cov",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+			Indexes: []collections.IndexDefinition{{
+				Name:      "idx_status",
+				Field:     "status",
+				ValueType: collections.IndexValueBSONOrderedV2,
+			}},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_cov: %v", err)
+		}
+		covCol, err := mgr.OpenCollection("ar_bson_cov")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_cov: %v", err)
+		}
+		for i, st := range []string{"active", "inactive", "active"} {
+			raw, err := bson.Marshal(bson.D{
+				{Key: "id", Value: int64(i + 1)},
+				{Key: "status", Value: st},
+			})
+			if err != nil {
+				t.Fatalf("marshal ar_bson_cov %d: %v", i, err)
+			}
+			if _, err := covCol.Insert([]byte(fmt.Sprintf("c%d", i)), raw); err != nil {
+				t.Fatalf("insert ar_bson_cov %d: %v", i, err)
+			}
+		}
+		covPlan, err := query.Compile(covCol, mgr, query.QueryPlan{
+			CollectionName: "ar_bson_cov",
+			Filter:         query.Eq(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.status"))), query.Lit(query.StringValue("active"))),
+			GroupBy: &query.GroupBySpec{
+				Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile ar_bson_cov: %v", err)
+		}
+		if covPlan.Explain().Route != query.RouteCoveringIndex {
+			t.Fatalf("ar_bson_cov route = %v, want RouteCoveringIndex", covPlan.Explain().Route)
+		}
+		covRes, err := covPlan.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute ar_bson_cov: %v", err)
+		}
+		if covRes.Stats.PrimaryDocsRead != 0 {
+			t.Fatalf("ar_bson_cov PrimaryDocsRead = %d, want 0", covRes.Stats.PrimaryDocsRead)
+		}
+		if len(covRes.Rows) != 1 || covRes.Rows[0].Values[0].I64 != 2 {
+			t.Fatalf("ar_bson_cov result = %+v, want cnt=2", covRes.Rows)
+		}
 	})
 }

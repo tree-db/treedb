@@ -1506,6 +1506,103 @@ func extractRawBSONJSONPath(rawDoc []byte, parts []string, arena *ByteArena, mon
 	return bsonCoreValueToRawExtractValue(cur, arena, mongoMode)
 }
 
+func rawBSONPathResolvesToString(rawDoc []byte, parts []string) bool {
+	if len(rawDoc) == 0 || bson.Raw(rawDoc).Validate() != nil {
+		return false
+	}
+	cur := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: rawDoc}
+	for _, p := range parts {
+		switch cur.Type {
+		case bsoncore.TypeArray:
+			if len(p) < 3 || p[0] != '[' || p[len(p)-1] != ']' {
+				return false
+			}
+			idx, err := strconv.Atoi(p[1 : len(p)-1])
+			if err != nil || idx < 0 {
+				return false
+			}
+			el, err := bsoncore.Array(cur.Data).IndexErr(uint(idx))
+			if err != nil {
+				return false
+			}
+			cur = el
+		case bsoncore.TypeEmbeddedDocument:
+			rv, err := bsoncore.Document(cur.Data).LookupErr(p)
+			if err != nil {
+				return false
+			}
+			cur = rv
+		default:
+			return false
+		}
+	}
+	return cur.Type == bsoncore.TypeString
+}
+
+func evalJSONExtractPathSegments(ce *CompiledExpr, tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) ([]string, bool, error) {
+	if len(ce.jsonPath) > 0 {
+		return ce.jsonPath, true, nil
+	}
+	pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return nil, false, err
+	}
+	if pv.IsNullOrMissing() {
+		return nil, false, nil
+	}
+	return parseJSONPathSegments(pv.AsString()), true, nil
+}
+
+// extractNestedRawBSONSource flattens direct or nested JSON_EXTRACT calls over
+// a raw BSON document (streaming meta.Document or in-memory fnJSONExtractRawBSON)
+// into a single (rawDoc, combinedPath) traversal so Extended JSON wrappers such
+// as JSON_EXTRACT(JSON_EXTRACT(_doc, '$.when'), '$.$date') preserve BSON type
+// information while leaving JSON-encoded BSON strings to normal string parsing.
+func extractNestedRawBSONSource(ce *CompiledExpr, tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) ([]byte, []string, bool, error) {
+	if ce == nil || ce.kind != ExprFunc || len(ce.args) != 2 {
+		return nil, nil, false, nil
+	}
+	switch ce.fn {
+	case fnJSONExtractRawBSON:
+		src, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if src.IsNullOrMissing() || src.Kind != KindBytes || len(src.Bytes) == 0 {
+			return nil, nil, false, nil
+		}
+		path, ok, err := evalJSONExtractPathSegments(ce, tuple, meta, arena, semantics)
+		if err != nil || !ok {
+			return nil, nil, false, err
+		}
+		return src.Bytes, path, true, nil
+	case fnJSONExtract:
+		if ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+			path, ok, err := evalJSONExtractPathSegments(ce, tuple, meta, arena, semantics)
+			if err != nil || !ok {
+				return nil, nil, false, err
+			}
+			return meta.Document, path, true, nil
+		}
+		rawDoc, innerPath, ok, err := extractNestedRawBSONSource(ce.args[0], tuple, meta, arena, semantics)
+		if err != nil || !ok {
+			return nil, nil, false, err
+		}
+		outerPath, ok, err := evalJSONExtractPathSegments(ce, tuple, meta, arena, semantics)
+		if err != nil || !ok {
+			return nil, nil, false, err
+		}
+		if len(outerPath) > 0 && rawBSONPathResolvesToString(rawDoc, innerPath) {
+			return nil, nil, false, nil
+		}
+		combined := make([]string, len(innerPath)+len(outerPath))
+		copy(combined, innerPath)
+		copy(combined[len(innerPath):], outerPath)
+		return rawDoc, combined, true, nil
+	}
+	return nil, nil, false, nil
+}
+
 func traverseLiteralObjectKeysWithArena(v Value, keys []string, arena *ByteArena, reparseStrings bool) (Value, error) {
 	cur := v
 	for ki, k := range keys {
@@ -3187,19 +3284,10 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if len(ce.args) != 2 {
 			return NullValue(), nil
 		}
-		if ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
-			path := ce.jsonPath
-			if len(path) == 0 {
-				pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
-				if err != nil {
-					return Value{}, err
-				}
-				if pv.IsNullOrMissing() {
-					return NullValue(), nil
-				}
-				path = parseJSONPathSegments(pv.AsString())
-			}
-			return extractRawBSONJSONPath(meta.Document, path, arena, semantics == NullSemanticsMongo)
+		if rawDoc, combinedPath, ok, err := extractNestedRawBSONSource(ce, tuple, meta, arena, semantics); err != nil {
+			return Value{}, err
+		} else if ok {
+			return extractRawBSONJSONPath(rawDoc, combinedPath, arena, semantics == NullSemanticsMongo)
 		}
 		src, err := ce.args[0].Eval(tuple, meta, arena, semantics)
 		if err != nil {

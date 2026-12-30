@@ -437,6 +437,47 @@ func (b *lateralOuterBinding) hasInnerIdent(id *IdentExpr, aliases, columns, loc
 	return columns[root] || localAliases[root] || columns[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)]
 }
 
+func (b *lateralOuterBinding) substituteRawBSONDocIdent(id *IdentExpr, innerAliases, innerCols, localAliases map[string]bool) (*LiteralExpr, bool) {
+	if id == nil || len(id.Parts) == 0 || b.left == nil || b.row == nil || len(b.left.syntheticBSONDocSlots) == 0 {
+		return nil, false
+	}
+	var bsonSlot int
+	var ok bool
+	if len(id.Parts) == 1 {
+		base := id.Parts[0]
+		if localAliases[base] || innerCols[base] || (b.foldLocal && (innerCols[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)])) {
+			return nil, false
+		}
+		isRoot, isDoc := b.left.resolveMemJSONTarget(base)
+		if isRoot {
+			bsonSlot, ok = b.left.resolveSyntheticBSONDocSlot(base)
+		} else if isDoc {
+			bsonSlot, ok = b.left.resolveSyntheticBSONDocSlot("")
+		}
+	} else if id.Parts[len(id.Parts)-1] == "_doc" {
+		root := id.Parts[0]
+		if strings.EqualFold(root, "public") && len(id.Parts) >= 3 && !innerAliases["public"] && !b.left.rootAliases["public"] {
+			root = id.Parts[1]
+		}
+		if innerAliases[root] || (b.foldLocal && innerAliases[id.PostgresPart(0)]) {
+			return nil, false
+		}
+		prefix := strings.Join(id.Parts[:len(id.Parts)-1], ".")
+		bsonSlot, ok = b.left.resolveSyntheticBSONDocSlot(prefix)
+		if !ok && strings.EqualFold(id.Parts[0], "public") && len(id.Parts) == 3 {
+			bsonSlot, ok = b.left.resolveSyntheticBSONDocSlot(id.Parts[1])
+		}
+	}
+	if !ok || bsonSlot < 0 || bsonSlot >= len(b.row) {
+		return nil, false
+	}
+	val := b.row[bsonSlot]
+	if val.Kind != query.KindBytes || len(val.Bytes) == 0 {
+		return nil, false
+	}
+	return &LiteralExpr{Val: val}, true
+}
+
 func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ctes map[string]*memTable) Expr {
 	if e == nil || b.err != nil {
 		return e
@@ -486,6 +527,16 @@ func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ct
 		cp.Target = rw(n.Target)
 		return &cp
 	case *FuncExpr:
+		if strings.EqualFold(n.Name, "JSON_EXTRACT") && len(n.Args) == 2 {
+			if id, ok := n.Args[0].(*IdentExpr); ok {
+				if rawLit, ok := b.substituteRawBSONDocIdent(id, ia, ic, la); ok {
+					return &FuncExpr{
+						Name: "JSON_EXTRACT_RAW_BSON",
+						Args: []Expr{rawLit, rw(n.Args[1])},
+					}
+				}
+			}
+		}
 		cp := *n
 		cp.Args = rwSlice(n.Args)
 		return &cp
@@ -871,7 +922,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 	explicitForeignDoc := left.explicitDocRootAlias || right.explicitDocRootAlias ||
 		(leftAlias == "doc" && !left.isDeclaredDocColumn()) ||
 		rightAlias == "doc"
-	docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol)
+	docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol || left.isDeclaredDocColumn() || right.isDeclaredDocColumn())
 	unnestSlots := joinUnnestAliasSlots(left, right, nLeft, colIdx)
 	return &memTable{
 		columns:               outCols,

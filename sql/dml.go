@@ -6835,6 +6835,18 @@ func evalMultiDMLJoin(
 	if budget == nil {
 		budget = newMemBudget(qOpts)
 	}
+	if !budget.needRawBSON {
+		if exprNeedsRawBSON(where) || tableRefNeedsRawBSON(fromRef) {
+			budget.needRawBSON = true
+		} else {
+			for _, j := range fromJoins {
+				if joinClauseNeedsRawBSON(j) {
+					budget.needRawBSON = true
+					break
+				}
+			}
+		}
+	}
 	qParams := make([]query.Value, len(params))
 	for i, p := range params {
 		if p.IsVec {
@@ -6917,6 +6929,10 @@ func evalMultiDMLJoin(
 		if err != nil {
 			return nil, err
 		}
+	}
+	if fromAlias == "doc" && fromTbl != nil {
+		fromTbl.explicitDocRootAlias = true
+		fromTbl.docRootIsDeclaredCol = false
 	}
 
 	for idx, j := range fromJoins {
@@ -7174,9 +7190,8 @@ func evalMultiDMLJoin(
 	}
 
 	explicitForeignDoc := targetTbl.explicitDocRootAlias || fromTbl.explicitDocRootAlias ||
-		(targetAlias == "doc" && !targetTbl.isDeclaredDocColumn()) ||
-		fromTbl.rootAliases["doc"]
-	docRootDeclared := !explicitForeignDoc && (targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol)
+		(targetAlias == "doc" && !targetTbl.isDeclaredDocColumn())
+	docRootDeclared := !explicitForeignDoc && (targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol || targetTbl.isDeclaredDocColumn() || fromTbl.isDeclaredDocColumn())
 
 	joinedTbl := &memTable{
 		columns:               outCols,

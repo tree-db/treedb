@@ -2474,6 +2474,61 @@ func exprReferencesMetadata(e *Expr) bool {
 
 // --- Route 5: Covering Index-Only Query (PrimaryDocsRead == 0) ---
 
+func bsonHasCoveringStringEqIndex(meta collections.CollectionMeta, field string) bool {
+	if !strings.EqualFold(string(meta.Options.DocumentFormat), string(collections.DocumentFormatBSON)) {
+		return false
+	}
+	if meta.Options.AllowArrayValuesInIndex || strings.Contains(field, ".") {
+		return false
+	}
+	for _, idx := range meta.Indexes {
+		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey {
+			continue
+		}
+		if idx.ValueType != collections.IndexValueBSONOrderedV2 &&
+			!(idx.ValueType == collections.IndexValueString && meta.Options.RowSchema != nil) {
+			continue
+		}
+		for _, c := range indexComponentFields(idx) {
+			if c == field {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// extractCoveringConjunctiveConstraints extends extractConjunctiveConstraints
+// strictly for Route 5 (Covering Index-Only COUNT(*)) so top-level BSON
+// JSON_EXTRACT(_doc, '$.field') = '<string>' equalities against a matching
+// non-sparse, non-partial, non-multikey ordered index stay covered without
+// globally clearing residual checks for vector or column-sidecar planners.
+func extractCoveringConjunctiveConstraints(e *Expr, params []Value, meta collections.CollectionMeta) ([]fieldConstraint, bool) {
+	if e == nil {
+		return nil, false
+	}
+	if e.Kind == ExprBinary {
+		if e.BinOp == OpAnd {
+			lc, lr := extractCoveringConjunctiveConstraints(e.Left, params, meta)
+			rc, rr := extractCoveringConjunctiveConstraints(e.Right, params, meta)
+			return append(lc, rc...), lr || rr
+		}
+		if e.BinOp == OpEq {
+			if field, ok := extractRawDocSimpleJSONPath(e.Left, params); ok && bsonHasCoveringStringEqIndex(meta, field) {
+				if v, ok := resolveLiteralOrParam(e.Right, params); ok && v.Kind == KindString {
+					return []fieldConstraint{{field: field, op: OpEq, val: v}}, false
+				}
+			}
+			if field, ok := extractRawDocSimpleJSONPath(e.Right, params); ok && bsonHasCoveringStringEqIndex(meta, field) {
+				if v, ok := resolveLiteralOrParam(e.Left, params); ok && v.Kind == KindString {
+					return []fieldConstraint{{field: field, op: OpEq, val: v}}, false
+				}
+			}
+		}
+	}
+	return extractConjunctiveConstraints(e, params)
+}
+
 func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bool {
 	plan := cp.plan
 	if plan.Unnest != nil || plan.Lookup != nil || len(plan.PreProject) > 0 || plan.Having != nil {
@@ -2489,7 +2544,7 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 	var constraints []fieldConstraint
 	if plan.Filter != nil {
 		var residual bool
-		constraints, residual = extractConjunctiveConstraints(plan.Filter, cp.opts.Params)
+		constraints, residual = extractCoveringConjunctiveConstraints(plan.Filter, cp.opts.Params, meta)
 		if residual {
 			return false
 		}

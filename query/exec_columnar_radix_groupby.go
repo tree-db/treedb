@@ -5130,6 +5130,7 @@ type radixPartTable struct {
 	counts           []int64
 	aggs             []radixAggState
 	valBufScratch    []uint64
+	aggStateScratch  []radixAggState
 	wordsScratch     []uint64
 	sharedBudget     *radixPhase2Collector
 	sharedReserved   int64
@@ -5554,11 +5555,29 @@ func newRadixPartTableInternal(
 	return newRadixPartTableWithSharedBudget(plan, seed, estRows, estTotalBytes, budgetBytes, semantics, exactSumStr, zeroCopyChunks, exactPreSize, nil)
 }
 
+func (p *radixGroupByPlan) phase2TableValScratchLen() int {
+	if p == nil || p.useFlatI64Table() || p.valInputCount <= 8 {
+		return 0
+	}
+	return p.valInputCount
+}
+
+func (p *radixGroupByPlan) phase2TableAggStateScratchLen() int {
+	if p == nil || p.useFlatI64Table() || len(p.aggs) <= 8 {
+		return 0
+	}
+	return len(p.aggs)
+}
+
+func (p *radixGroupByPlan) phase2TableScratchBytes() int64 {
+	return int64(p.phase2TableValScratchLen())*8 + int64(p.phase2TableAggStateScratchLen())*radixAggStateBytes
+}
+
 func minRadixPartTableInitBytes(plan *radixGroupByPlan) int64 {
 	if plan != nil && plan.useFlatI64Table() {
 		return 16 * radixFlatI64SlotBytes
 	}
-	return 16 * radixBucketBytes
+	return 16*radixBucketBytes + plan.phase2TableScratchBytes()
 }
 
 func newRadixPartTableWithPreReservedBudget(
@@ -5641,15 +5660,17 @@ func newRadixPartTableWithPreReservedBudget(
 	} else {
 		initBuckets = computeRadixInitBuckets(estRows, budgetBytes)
 	}
+	scratchBytes := plan.phase2TableScratchBytes()
 	bucketBytes := int64(initBuckets) * radixBucketBytes
-	if budgetBytes > 0 && bucketBytes > budgetBytes {
+	minInitBytes := bucketBytes + scratchBytes
+	if budgetBytes > 0 && minInitBytes > budgetBytes {
 		releasePreReserved()
 		return nil, errRadixPartitionTooLarge
 	}
 	preReserved := preReservedTbl
 	if shared != nil && shared.maxMem > 0 {
-		// Reserve upfront before allocating bucket/entry/arena slices.
-		estInit := bucketBytes
+		// Reserve upfront before allocating bucket/scratch/entry/arena slices.
+		estInit := minInitBytes
 		if plan != nil {
 			estTotal := plan.worstCasePhase2TableBytes(estRows, estTotalBytes, zeroCopyChunks && plan.hasStrKey)
 			if budgetBytes > 0 && estTotal > budgetBytes {
@@ -5662,17 +5683,17 @@ func newRadixPartTableWithPreReservedBudget(
 		if preReserved == 0 {
 			if shared.tryReserveActiveMemHeld(estInit) {
 				preReserved = estInit
-			} else if estInit > bucketBytes && shared.tryReserveActiveMemHeld(bucketBytes) {
-				preReserved = bucketBytes
+			} else if estInit > minInitBytes && shared.tryReserveActiveMemHeld(minInitBytes) {
+				preReserved = minInitBytes
 			} else {
-				return nil, radixSharedBudgetDeniedError{needBytes: bucketBytes}
+				return nil, radixSharedBudgetDeniedError{needBytes: minInitBytes}
 			}
-		} else if bucketBytes > preReserved {
-			if shared.tryReserveActiveMem(bucketBytes - preReserved) {
-				preReserved = bucketBytes
+		} else if minInitBytes > preReserved {
+			if shared.tryReserveActiveMem(minInitBytes - preReserved) {
+				preReserved = minInitBytes
 			} else {
 				releasePreReserved()
-				return nil, radixSharedBudgetDeniedError{needBytes: bucketBytes}
+				return nil, radixSharedBudgetDeniedError{needBytes: minInitBytes}
 			}
 		} else if estInit > preReserved && shared.tryReserveActiveMem(estInit-preReserved) {
 			preReserved = estInit
@@ -5696,8 +5717,11 @@ func newRadixPartTableWithPreReservedBudget(
 		t.sharedReserved = preReserved
 		preReservedTbl = 0
 	}
-	if plan.valInputCount > 0 {
-		t.valBufScratch = make([]uint64, plan.valInputCount)
+	if n := plan.phase2TableValScratchLen(); n > 0 {
+		t.valBufScratch = make([]uint64, n)
+	}
+	if n := plan.phase2TableAggStateScratchLen(); n > 0 {
+		t.aggStateScratch = make([]radixAggState, n)
 	}
 	// Cap pre-sizing to the actual shared reservation so preSizeSlicesMode never
 	// allocates past what was reserved from the shared collector.
@@ -5905,7 +5929,19 @@ func acquireRadixPartTableWithSharedBudget(
 					releaseRadixPartTable(t)
 					return newRadixPartTableWithSharedBudget(plan, seed, estRows, estTotalBytes, budgetBytes, semantics, exactSumStr, zeroCopyChunks, exactPreSize, shared)
 				}
-				needMem := (curMem - curBucketMem) + wantBucketMem
+				needValScratch := plan.phase2TableValScratchLen()
+				needAggScratch := plan.phase2TableAggStateScratchLen()
+				curValScratchMem := int64(cap(t.valBufScratch)) * 8
+				wantValScratchMem := curValScratchMem
+				if needValScratch > cap(t.valBufScratch) {
+					wantValScratchMem = int64(needValScratch) * 8
+				}
+				curAggScratchMem := int64(cap(t.aggStateScratch)) * radixAggStateBytes
+				wantAggScratchMem := curAggScratchMem
+				if needAggScratch > cap(t.aggStateScratch) {
+					wantAggScratchMem = int64(needAggScratch) * radixAggStateBytes
+				}
+				needMem := (curMem - curBucketMem - curValScratchMem - curAggScratchMem) + wantBucketMem + wantValScratchMem + wantAggScratchMem
 				if curMem > needMem {
 					needMem = curMem
 				}
@@ -5938,8 +5974,17 @@ func acquireRadixPartTableWithSharedBudget(
 				}
 			}
 			t.resetForNextPartitionInternal(seed, estRows, estTotalBytes, budgetBytes, zeroCopyChunks, exactPreSize)
-			if plan.valInputCount > len(t.valBufScratch) {
-				t.valBufScratch = make([]uint64, plan.valInputCount)
+			if n := plan.phase2TableValScratchLen(); n > cap(t.valBufScratch) {
+				t.valBufScratch = nil
+				t.valBufScratch = make([]uint64, n)
+			} else if n > len(t.valBufScratch) {
+				t.valBufScratch = t.valBufScratch[:n]
+			}
+			if n := plan.phase2TableAggStateScratchLen(); n > cap(t.aggStateScratch) {
+				t.aggStateScratch = nil
+				t.aggStateScratch = make([]radixAggState, n)
+			} else if n > len(t.aggStateScratch) {
+				t.aggStateScratch = t.aggStateScratch[:n]
 			}
 			postMem := t.memBytes()
 			if (budgetBytes <= 0 || postMem <= budgetBytes) && t.ensureSharedBudget(postMem) == nil {
@@ -6168,6 +6213,8 @@ func (t *radixPartTable) memBytes() int64 {
 		int64(cap(t.counts))*8 +
 		int64(cap(t.aggs))*radixAggStateBytes +
 		int64(cap(t.strArena)) +
+		int64(cap(t.valBufScratch))*8 +
+		int64(cap(t.aggStateScratch))*radixAggStateBytes +
 		int64(cap(t.wordsScratch))*8 +
 		int64(cap(t.chunkRefs))*radixChunkRefBytes
 	switch t.plan.shape {
@@ -8009,7 +8056,19 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 		if numAggs <= len(stateStack) {
 			states = stateStack[:numAggs]
 		} else {
-			states = make([]radixAggState, numAggs)
+			if cap(t.aggStateScratch) < numAggs {
+				oldBytes := int64(cap(t.aggStateScratch)) * radixAggStateBytes
+				newBytes := int64(numAggs) * radixAggStateBytes
+				if t.budgetBytes > 0 && t.memBytes()-oldBytes+newBytes > t.budgetBytes {
+					return errRadixPartitionTooLarge
+				}
+				if err := t.ensureSharedBudget(t.memBytes() - oldBytes + newBytes); err != nil {
+					return err
+				}
+				t.aggStateScratch = nil
+				t.aggStateScratch = make([]radixAggState, numAggs)
+			}
+			states = t.aggStateScratch[:numAggs]
 		}
 	}
 
@@ -8443,7 +8502,19 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 		if numAggs <= len(stateStack) {
 			states = stateStack[:numAggs]
 		} else {
-			states = make([]radixAggState, numAggs)
+			if cap(t.aggStateScratch) < numAggs {
+				oldBytes := int64(cap(t.aggStateScratch)) * radixAggStateBytes
+				newBytes := int64(numAggs) * radixAggStateBytes
+				if t.budgetBytes > 0 && t.memBytes()-oldBytes+newBytes > t.budgetBytes {
+					return errRadixPartitionTooLarge
+				}
+				if err := t.ensureSharedBudget(t.memBytes() - oldBytes + newBytes); err != nil {
+					return err
+				}
+				t.aggStateScratch = nil
+				t.aggStateScratch = make([]radixAggState, numAggs)
+			}
+			states = t.aggStateScratch[:numAggs]
 		}
 	}
 
@@ -9340,7 +9411,19 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 		if numAggs <= len(stateStack) {
 			states = stateStack[:numAggs]
 		} else {
-			states = make([]radixAggState, numAggs)
+			if cap(t.aggStateScratch) < numAggs {
+				oldBytes := int64(cap(t.aggStateScratch)) * radixAggStateBytes
+				newBytes := int64(numAggs) * radixAggStateBytes
+				if t.budgetBytes > 0 && t.memBytes()-oldBytes+newBytes > t.budgetBytes {
+					return errRadixPartitionTooLarge
+				}
+				if err := t.ensureSharedBudget(t.memBytes() - oldBytes + newBytes); err != nil {
+					return err
+				}
+				t.aggStateScratch = nil
+				t.aggStateScratch = make([]radixAggState, numAggs)
+			}
+			states = t.aggStateScratch[:numAggs]
 		}
 		t.allSingleRow = false
 		fixed := p.fixedBytes
@@ -9784,7 +9867,19 @@ func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) e
 		if numAggs <= len(stateStack) {
 			states = stateStack[:numAggs]
 		} else {
-			states = make([]radixAggState, numAggs)
+			if cap(t.aggStateScratch) < numAggs {
+				oldBytes := int64(cap(t.aggStateScratch)) * radixAggStateBytes
+				newBytes := int64(numAggs) * radixAggStateBytes
+				if t.budgetBytes > 0 && t.memBytes()-oldBytes+newBytes > t.budgetBytes {
+					return errRadixPartitionTooLarge
+				}
+				if err := t.ensureSharedBudget(t.memBytes() - oldBytes + newBytes); err != nil {
+					return err
+				}
+				t.aggStateScratch = nil
+				t.aggStateScratch = make([]radixAggState, numAggs)
+			}
+			states = t.aggStateScratch[:numAggs]
 		}
 	}
 	valStart := keyOff + 8
@@ -10342,7 +10437,19 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 		if numAggs <= len(stateStack) {
 			states = stateStack[:numAggs]
 		} else {
-			states = make([]radixAggState, numAggs)
+			if cap(t.aggStateScratch) < numAggs {
+				oldBytes := int64(cap(t.aggStateScratch)) * radixAggStateBytes
+				newBytes := int64(numAggs) * radixAggStateBytes
+				if t.budgetBytes > 0 && t.memBytes()-oldBytes+newBytes > t.budgetBytes {
+					return errRadixPartitionTooLarge
+				}
+				if err := t.ensureSharedBudget(t.memBytes() - oldBytes + newBytes); err != nil {
+					return err
+				}
+				t.aggStateScratch = nil
+				t.aggStateScratch = make([]radixAggState, numAggs)
+			}
+			states = t.aggStateScratch[:numAggs]
 		}
 	}
 	valStart := keyOff + 16
@@ -10901,7 +11008,7 @@ func (p *radixGroupByPlan) worstCasePhase2TableBytes(rows, totalBytes int64, zer
 		return alignGoAllocBytes(int64(buckets) * radixFlatI64SlotBytes)
 	}
 	entCap := max(int64(64), rows+rows/8)
-	n := int64(buckets)*radixBucketBytes + alignGoAllocBytes(entCap*p.entryStructBytes())
+	n := int64(buckets)*radixBucketBytes + alignGoAllocBytes(entCap*p.entryStructBytes()) + p.phase2TableScratchBytes()
 	if p.countStarOnly {
 		n += alignGoAllocBytes(entCap * 8)
 	} else if len(p.aggs) > 0 {
@@ -10969,6 +11076,9 @@ func reusableTableFitsBudget(t *radixPartTable, plan *radixGroupByPlan, rows, to
 	} else {
 		n += int64(cap(t.chunkRefs)) * radixChunkRefBytes
 	}
+	n += int64(cap(t.wordsScratch)) * 8
+	n += max(int64(cap(t.valBufScratch))*8, int64(plan.phase2TableValScratchLen())*8)
+	n += max(int64(cap(t.aggStateScratch))*radixAggStateBytes, int64(plan.phase2TableAggStateScratchLen())*radixAggStateBytes)
 	return n <= budget
 }
 
@@ -17466,23 +17576,6 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 		// tuples so entries already beaten by other partitions skip allocation.
 		gbFinal := loadPinnedGlobalBound()
 		if c.maxMem > 0 {
-			// Helper that streams an entry straight from tbl into the spill file
-			// via zero-copy tupScratch without allocating an owned row copy.
-			spillEntryDirect := func(item localTopK, spillW io.Writer) error {
-				if err := tbl.fillTuple(item.entryIdx, tupScratch, false, &scratch.RowArena); err != nil {
-					scratch.RowArena.Reset()
-					return err
-				}
-				err := encodeRadixTopKItem(spillW, radixTopKItem{
-					orderKeys: item.orderKeys,
-					row:       tupScratch,
-					partSeq:   partSeq,
-					entryIdx:  item.entryIdx,
-					memBytes:  item.keyBytes + extraBorrowedKeyBytes(item.orderKeys) + tupleOwnedBytes(tupScratch),
-				})
-				scratch.RowArena.Reset()
-				return err
-			}
 			// tryMaterializeWinner reserves the full owned row + borrowed key
 			// cost BEFORE cloning so derived keys / exact SUM string payloads
 			// never allocate uncharged owned rows. Returns ok=false when the
@@ -17649,6 +17742,51 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						spillWriterReserved = 0
 					}
 				}
+				shedSpillWriterBuf := func() error {
+					if spillBuf != nil {
+						if err := spillBuf.Flush(); err != nil {
+							return err
+						}
+						spillBuf = nil
+					}
+					if spillFile != nil {
+						spillWriter = spillFile
+					}
+					if spillWriterReserved > 0 {
+						c.releaseActiveMem(spillWriterReserved)
+						c.broadcastMemReleased()
+						spillWriterReserved = 0
+					}
+					return nil
+				}
+				// Stream an entry straight from tbl into the spill file via
+				// zero-copy tupScratch without allocating an owned row copy.
+				// If RowArena hits the budget while the optional spill writer
+				// buffer is still charged, flush & shed the buffer and retry once.
+				spillEntryDirect := func(item localTopK) error {
+					if err := tbl.fillTuple(item.entryIdx, tupScratch, false, &scratch.RowArena); err != nil {
+						scratch.RowArena.Release()
+						if !errors.Is(err, ErrMemoryLimitExceeded) || spillWriterReserved == 0 {
+							return err
+						}
+						if sErr := shedSpillWriterBuf(); sErr != nil {
+							return sErr
+						}
+						if err2 := tbl.fillTuple(item.entryIdx, tupScratch, false, &scratch.RowArena); err2 != nil {
+							scratch.RowArena.Reset()
+							return err2
+						}
+					}
+					err := encodeRadixTopKItem(spillWriter, radixTopKItem{
+						orderKeys: item.orderKeys,
+						row:       tupScratch,
+						partSeq:   partSeq,
+						entryIdx:  item.entryIdx,
+						memBytes:  item.keyBytes + extraBorrowedKeyBytes(item.orderKeys) + tupleOwnedBytes(tupScratch),
+					})
+					scratch.RowArena.Reset()
+					return err
+				}
 				startSpillWinners := func() error {
 					if c.store == nil {
 						return ErrMemoryLimitExceeded
@@ -17729,7 +17867,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					if err := startSpillWinners(); err != nil {
 						return err
 					}
-					if err := spillEntryDirect(item, spillWriter); err != nil {
+					if err := spillEntryDirect(item); err != nil {
 						return err
 					}
 					lh[li].orderKeys = nil
@@ -17748,7 +17886,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						}
 					}
 					if spilledWinners {
-						if err := spillEntryDirect(remItem, spillWriter); err != nil {
+						if err := spillEntryDirect(remItem); err != nil {
 							return err
 						}
 						lh[ri].orderKeys = nil
@@ -17779,7 +17917,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					if err := startSpillWinners(); err != nil {
 						return err
 					}
-					if err := spillEntryDirect(remItem, spillWriter); err != nil {
+					if err := spillEntryDirect(remItem); err != nil {
 						return err
 					}
 					lh[ri].orderKeys = nil

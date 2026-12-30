@@ -5953,4 +5953,128 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			})
 		}
 	})
+
+	t.Run("tableScratchAccountingIncludesValBufAndAggStateScratch", func(t *testing.T) {
+		aggs := make([]radixAggSpec, 10)
+		for i := range aggs {
+			aggs[i] = radixAggSpec{op: AggSum}
+		}
+		plan := &radixGroupByPlan{
+			shape:               radixShapeInt64,
+			origKeyRole:         []uint8{radixKeyRoleInt0},
+			valInputCount:       10,
+			aggs:                aggs,
+			supportsLocalPreAgg: true,
+		}
+		wantScratch := int64(10)*8 + int64(10)*radixAggStateBytes
+		if got := plan.phase2TableScratchBytes(); got != wantScratch {
+			t.Fatalf("phase2TableScratchBytes = %d, want %d", got, wantScratch)
+		}
+		minInit := minRadixPartTableInitBytes(plan)
+		if minInit != 16*radixBucketBytes+wantScratch {
+			t.Fatalf("minRadixPartTableInitBytes = %d, want %d", minInit, 16*radixBucketBytes+wantScratch)
+		}
+		// Budget strictly smaller than buckets+scratch must fail with errRadixPartitionTooLarge.
+		if tbl, err := newRadixPartTableWithSharedBudget(plan, 0, 1, 64, minInit-1, NullSemanticsSQL, false, false, false, nil); !errors.Is(err, errRadixPartitionTooLarge) {
+			if tbl != nil {
+				releaseRadixPartTable(tbl)
+			}
+			t.Fatalf("expected errRadixPartitionTooLarge when budget < buckets+scratch, got tbl=%v err=%v", tbl != nil, err)
+		}
+		// Shared collector with maxMem = minInit-1 must deny before allocation.
+		cTight := &radixPhase2Collector{maxMem: minInit - 1}
+		if tbl, err := newRadixPartTableWithSharedBudget(plan, 0, 1, 64, 0, NullSemanticsSQL, false, false, false, cTight); err == nil {
+			releaseRadixPartTable(tbl)
+			t.Fatalf("expected shared budget denial when maxMem < buckets+scratch")
+		}
+		if cTight.activeHTMem.Load() != 0 || cTight.memHolders.Load() != 0 {
+			t.Fatalf("leaked shared budget on denial: active=%d holders=%d", cTight.activeHTMem.Load(), cTight.memHolders.Load())
+		}
+		// Exact worst-case budget must fit table + both scratch slices cleanly.
+		wc := plan.worstCasePhase2TableBytes(1, 64, false)
+		cFit := &radixPhase2Collector{maxMem: wc}
+		tbl, err := newRadixPartTableWithSharedBudget(plan, 0, 1, 64, wc, NullSemanticsSQL, false, false, false, cFit)
+		if err != nil {
+			t.Fatalf("newRadixPartTableWithSharedBudget(wc=%d): %v", wc, err)
+		}
+		if cap(tbl.valBufScratch) < 10 || cap(tbl.aggStateScratch) < 10 {
+			releaseRadixPartTable(tbl)
+			t.Fatalf("scratch slices not allocated: val=%d agg=%d", cap(tbl.valBufScratch), cap(tbl.aggStateScratch))
+		}
+		if tbl.memBytes() > wc || cFit.activeHTMem.Load() != tbl.memBytes() {
+			gotM := tbl.memBytes()
+			gotA := cFit.activeHTMem.Load()
+			releaseRadixPartTable(tbl)
+			t.Fatalf("memBytes=%d activeHTMem=%d wc=%d", gotM, gotA, wc)
+		}
+		releaseRadixPartTable(tbl)
+		if cFit.activeHTMem.Load() != 0 || cFit.memHolders.Load() != 0 {
+			t.Fatalf("leaked after release: active=%d holders=%d", cFit.activeHTMem.Load(), cFit.memHolders.Load())
+		}
+	})
+
+	t.Run("finalWinnerDirectSpillShedsWriterBufOnRowArenaOOM", func(t *testing.T) {
+		// Verify that when final-winner direct-spill hits ErrMemoryLimitExceeded
+		// inside tbl.fillTuple (because exactSumStr allocates in scratch.RowArena)
+		// while the 4 KiB spillBuf is charged, spillEntryDirect sheds spillBuf
+		// and retries unbuffered instead of failing.
+		plan := &radixGroupByPlan{
+			shape:       radixShapeInt64,
+			origKeyRole: []uint8{radixKeyRoleInt0},
+			aggs:        []radixAggSpec{{op: AggSum}},
+		}
+		ent := []radixEntryI64{{key: 1}, {key: 2}}
+		aggs := []radixAggState{
+			{count: 1, i64: 100, hi: 1},
+			{count: 1, i64: 200, hi: 2},
+		}
+		tbl := &radixPartTable{
+			plan:        plan,
+			exactSumStr: true,
+			count:       2,
+			entI64:      ent,
+			aggs:        aggs,
+		}
+		cp := &CompiledPlan{
+			orderBy: []compiledOrderBy{{desc: true}},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		store := newRadixSpillStore(2, 4096, t.TempDir())
+		defer store.Close()
+
+		// Reserve simulated live table bytes released by onTableDone, leaving
+		// enough headroom for lh + 512B/4KiB spillBuf, but tight enough that
+		// RowArena needs the spillBuf bytes released to materialize exactSumStr.
+		const liveTblBytes = 4096
+		const maxMem = liveTblBytes + 1024
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   2,
+			maxMem: maxMem,
+			store:  store,
+		}
+		if !c.tryReserveActiveMemHeld(liveTblBytes) {
+			t.Fatalf("failed to reserve liveTblBytes")
+		}
+		released := false
+		onTableDone := func() (int32, int64) {
+			if !released {
+				released = true
+				c.releaseActiveMemHolder(liveTblBytes)
+			}
+			return 0, 0
+		}
+		var s ExecutorScratch
+		defer s.Release()
+		if err := c.harvestTableWithRelease(context.Background(), tbl, 0, &s, onTableDone, 1, liveTblBytes); err != nil {
+			t.Fatalf("harvestTableWithRelease with tight spillBuf budget failed: %v", err)
+		}
+		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked active=%d holders=%d", c.activeHTMem.Load(), c.memHolders.Load())
+		}
+		if len(c.topKHeap) != 2 {
+			t.Fatalf("topKHeap len = %d, want 2", len(c.topKHeap))
+		}
+	})
 }

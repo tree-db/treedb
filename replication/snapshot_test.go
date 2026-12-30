@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -804,5 +805,80 @@ func TestExportSnapshotCut_CanceledReleasesPartitionLock(t *testing.T) {
 		Applier:     applier,
 	}); err != nil {
 		t.Fatalf("expected subsequent ExportSnapshotCut to succeed after canceled call released lock, got %v", err)
+	}
+}
+
+func TestExportSnapshotCutRejectsReplacedDBDirAtSamePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("renaming open database directory is not supported on Windows")
+	}
+	ctx := context.Background()
+	base := t.TempDir()
+	dir1 := filepath.Join(base, "db1")
+	dir2 := filepath.Join(base, "db2")
+	moved1 := filepath.Join(base, "db1-moved")
+
+	db1, err := treedb.Open(treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dir1))
+	if err != nil {
+		t.Fatalf("treedb.Open(dir1): %v", err)
+	}
+	defer func() {
+		_ = db1.Close()
+		_ = os.RemoveAll(moved1)
+	}()
+	applier, err := replication.NewStateApplier(db1, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+	wm := replication.Watermark{PartitionID: "p-replaced", Epoch: 1, Term: 1, Index: 1}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/k1"), []byte("v1"))
+	}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	db2, err := treedb.Open(treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dir2))
+	if err != nil {
+		t.Fatalf("treedb.Open(dir2): %v", err)
+	}
+	if err := db2.SetSync([]byte("user/k2"), []byte("v2")); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Checkpoint(); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(dir1, moved1); err != nil {
+		t.Fatalf("rename dir1 aside: %v", err)
+	}
+	if err := os.Rename(dir2, dir1); err != nil {
+		t.Fatalf("rename dir2 into dir1: %v", err)
+	}
+
+	backend := objstore.NewMemoryBackend()
+	_, _, err = replication.ExportSnapshotCut(ctx, db1, dir1, backend, "p-replaced", wm, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "cut-replaced"},
+		Applier:     applier,
+	})
+	if err == nil {
+		t.Fatal("expected ExportSnapshotCut to reject replaced DB directory at same path")
+	}
+	if !strings.Contains(err.Error(), "does not match open DB directory") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	page, listErr := backend.List(ctx, "", "", 0)
+	if listErr != nil {
+		t.Fatalf("backend.List: %v", listErr)
+	}
+	if len(page.Objects) != 0 {
+		t.Fatalf("expected 0 uploaded objects on rejected DB directory mismatch, got %v", page.Objects)
 	}
 }

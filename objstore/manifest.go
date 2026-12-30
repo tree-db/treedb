@@ -647,9 +647,9 @@ func verifyDBDirMatches(d *treedb.DB, localDir string) error {
 	}
 	cleanDBDir := filepath.Clean(dbDir)
 	cleanLocalDir := filepath.Clean(localDir)
-	dbInfo, err := os.Stat(cleanDBDir)
-	if err != nil {
-		return fmt.Errorf("objstore: stat open DB directory %q: %w", cleanDBDir, err)
+	dbInfo := d.DirInfo()
+	if dbInfo == nil || !dbInfo.IsDir() {
+		return fmt.Errorf("objstore: open DB %q has no open-time directory identity", cleanDBDir)
 	}
 	localInfo, err := os.Stat(cleanLocalDir)
 	if err != nil {

@@ -1042,3 +1042,64 @@ func TestStageIncrementalSnapshot_StreamingHeapAlloc(t *testing.T) {
 		t.Fatalf("expected streaming TotalAlloc delta < %d bytes (1 segment), got %d bytes", segSize, streamAlloc)
 	}
 }
+
+func TestStageIncrementalSnapshotRejectsReplacedDBDirAtSamePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("renaming open database directory is not supported on Windows")
+	}
+	ctx := context.Background()
+	base := t.TempDir()
+	dir1 := filepath.Join(base, "db1")
+	dir2 := filepath.Join(base, "db2")
+	moved1 := filepath.Join(base, "db1-moved")
+
+	db1 := openTestStandaloneDB(t, dir1)
+	defer func() {
+		_ = db1.Close()
+		_ = os.RemoveAll(moved1)
+	}()
+	if err := db1.SetSync([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2 := openTestStandaloneDB(t, dir2)
+	if err := db2.SetSync([]byte("k2"), []byte("v2")); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Checkpoint(); err != nil {
+		_ = db2.Close()
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(dir1, moved1); err != nil {
+		t.Fatalf("rename dir1 aside: %v", err)
+	}
+	if err := os.Rename(dir2, dir1); err != nil {
+		t.Fatalf("rename dir2 into dir1: %v", err)
+	}
+
+	backend := objstore.NewMemoryBackend()
+	_, err := objstore.StageIncrementalSnapshot(ctx, db1, dir1, backend, "tenant/replaced", nil, objstore.PublishOptions{
+		SnapshotID: "snap-replaced",
+	})
+	if err == nil {
+		t.Fatal("expected StageIncrementalSnapshot to reject replaced DB directory at same path")
+	}
+	if !strings.Contains(err.Error(), "does not match open DB directory") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	page, listErr := backend.List(ctx, "", "", 0)
+	if listErr != nil {
+		t.Fatalf("backend.List: %v", listErr)
+	}
+	if len(page.Objects) != 0 {
+		t.Fatalf("expected 0 uploaded objects on rejected DB directory mismatch, got %v", page.Objects)
+	}
+}

@@ -114,13 +114,30 @@ func acquireSharedSourceLockInRoot(srcRoot *os.Root, resolvedDir string, srcDirI
 	if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
 		return nil, false, false, err
 	}
-	if linfo, statErr := srcRoot.Lstat(lockName); statErr != nil {
+	linfo, statErr := srcRoot.Lstat(lockName)
+	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return nil, false, true, nil
 		}
 		return nil, false, false, statErr
-	} else if !linfo.Mode().IsRegular() {
+	}
+	if !linfo.Mode().IsRegular() {
 		return nil, false, false, fmt.Errorf("objstore: source lock %q is not a regular file", lockName)
+	}
+	inspectFile, openErr := srcRoot.Open(lockName)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, false, true, nil
+		}
+		return nil, false, false, openErr
+	}
+	defer inspectFile.Close()
+	inspectInfo, inspectStatErr := inspectFile.Stat()
+	if inspectStatErr != nil {
+		return nil, false, false, inspectStatErr
+	}
+	if !inspectInfo.Mode().IsRegular() || !os.SameFile(linfo, inspectInfo) {
+		return nil, false, false, fmt.Errorf("%w: source lock %q changed during open", errSnapshotSourceChanged, lockName)
 	}
 	lf, lockErr := lockfile.AcquireShared(filepath.Join(resolvedDir, lockName))
 	if lockErr != nil {
@@ -131,6 +148,27 @@ func acquireSharedSourceLockInRoot(srcRoot *os.Root, resolvedDir string, srcDirI
 			return nil, false, true, nil
 		}
 		return nil, false, false, lockErr
+	}
+	same, sameErr := lf.SameFile(inspectFile)
+	if sameErr != nil {
+		_ = lf.Close()
+		return nil, false, false, fmt.Errorf("objstore: verify source lock %q identity: %w", lockName, sameErr)
+	}
+	if !same {
+		_ = lf.Close()
+		return nil, false, false, fmt.Errorf("%w: source lock %q changed during acquisition", errSnapshotSourceChanged, lockName)
+	}
+	curInfo, curErr := srcRoot.Lstat(lockName)
+	if curErr != nil {
+		_ = lf.Close()
+		if errors.Is(curErr, os.ErrNotExist) {
+			return nil, false, false, fmt.Errorf("%w: source lock %q disappeared during acquisition", errSnapshotSourceChanged, lockName)
+		}
+		return nil, false, false, curErr
+	}
+	if !curInfo.Mode().IsRegular() || !os.SameFile(inspectInfo, curInfo) {
+		_ = lf.Close()
+		return nil, false, false, fmt.Errorf("%w: source lock %q changed during acquisition", errSnapshotSourceChanged, lockName)
 	}
 	if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
 		_ = lf.Close()

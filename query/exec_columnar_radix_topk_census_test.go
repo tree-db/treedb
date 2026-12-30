@@ -4835,4 +4835,59 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("leaked activeHTMem=%d memHolders=%d", leaked, c.memHolders.Load())
 		}
 	})
+
+	t.Run("harvest_reserves_output_slice_capacity_growth_within_maxMem", func(t *testing.T) {
+		plan := &radixGroupByPlan{
+			shape:         radixShapeString,
+			origKeyRole:   []uint8{radixKeyRoleStr},
+			aggs:          []radixAggSpec{{op: AggCountStar}},
+			countStarOnly: true,
+		}
+		makeTbl := func(rows int) *radixPartTable {
+			tbl := &radixPartTable{
+				plan:     plan,
+				count:    rows,
+				counts:   make([]int64, rows),
+				entStr:   make([]radixEntryStr, rows),
+				strArena: make([]byte, 0, rows*16),
+			}
+			for i := 0; i < rows; i++ {
+				s := fmt.Sprintf("k_%04d", i)
+				off := uint64(len(tbl.strArena))
+				tbl.strArena = append(tbl.strArena, s...)
+				tbl.entStr[i] = radixEntryStr{off: off, length: uint32(len(s))}
+				tbl.counts[i] = int64(i + 1)
+			}
+			return tbl
+		}
+		cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+		for _, mode := range []radixOutputMode{radixOutAll, radixOutUnorderedLimit} {
+			tbl := makeTbl(20)
+			const maxMem = int64(32 << 10)
+			c := &radixPhase2Collector{
+				cp:     cp,
+				mode:   mode,
+				keep:   20,
+				maxMem: maxMem,
+			}
+			var scratch ExecutorScratch
+			if err := c.harvestTable(context.Background(), tbl, 0, &scratch); err != nil {
+				t.Fatalf("mode=%v harvestTable: %v", mode, err)
+			}
+			if len(c.partRows) != 1 || len(c.partRows[0].rows) != 20 {
+				t.Fatalf("mode=%v partRows=%+v, want 20 rows", mode, c.partRows)
+			}
+			if peak := c.peakMem.Load(); peak > maxMem {
+				t.Fatalf("mode=%v peakMem=%d exceeded maxMem=%d", mode, peak, maxMem)
+			}
+			if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+				t.Fatalf("mode=%v leaked activeHTMem=%d memHolders=%d", mode, c.activeHTMem.Load(), c.memHolders.Load())
+			}
+			// collectedMem must account for the final outer slice backing capacity too.
+			minSliceCapMem := int64(cap(c.partRows[0].rows)) * int64(unsafe.Sizeof([]Value{}))
+			if c.collectedMem < minSliceCapMem {
+				t.Fatalf("mode=%v collectedMem=%d < outer slice cap bytes=%d", mode, c.collectedMem, minSliceCapMem)
+			}
+		}
+	})
 }

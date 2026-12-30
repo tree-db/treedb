@@ -15079,13 +15079,15 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		selOffsets     []int64
 		selCapMem      int64
 		selCapHolders  int32
+		selOwnsCap     bool
 	)
 	defer func() {
 		selOffsets = nil
-		if selCapHolders > 0 {
+		if selOwnsCap && selCapHolders > 0 {
 			c.releaseActiveMemHolders(selCapMem, selCapHolders)
 			selCapMem = 0
 			selCapHolders = 0
+			selOwnsCap = false
 		}
 	}()
 	if keepSpill <= len(selOffsetStack) {
@@ -15105,12 +15107,15 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		} else if wantSelBytes < pass1CapMem && acquireReplayMem(wantSelBytes, pass1CapHolders, pass1CapMem) {
 			selCapMem = wantSelBytes
 			selCapHolders = 1
+			selOwnsCap = true
 			selOffsets = make([]int64, keepSpill)
 			for i := 0; i < keepSpill; i++ {
 				selOffsets[i] = pass1Heap[i].keysOffset
 			}
 			releasePass1()
 		} else {
+			// Retain pass1Heap in place; defer releasePass1() remains the sole
+			// cleanup owner of pass1CapMem/pass1CapHolders.
 			selCapMem = pass1CapMem
 			selCapHolders = pass1CapHolders
 		}
@@ -15482,9 +15487,56 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 		}
 	}
 
+	const rowSliceHdrBytes = int64(unsafe.Sizeof([]Value{}))
+	appendBudgetedRow := func(dst *[][]Value, capLimit int, row []Value, reserveFn func(int64) bool, refundFn func(int64), localMemPtr *int64) bool {
+		s := *dst
+		if len(s) == cap(s) {
+			oldCap := cap(s)
+			newCap := oldCap * 2
+			if newCap < 8 {
+				newCap = 8
+			}
+			if capLimit > 0 && newCap > capLimit {
+				newCap = capLimit
+			}
+			if newCap < len(s)+1 {
+				newCap = len(s) + 1
+			}
+			if c.maxMem > 0 {
+				newBytes := int64(newCap) * rowSliceHdrBytes
+				if !reserveFn(newBytes) {
+					if newCap > len(s)+1 {
+						newCap = len(s) + 1
+						newBytes = int64(newCap) * rowSliceHdrBytes
+						if !reserveFn(newBytes) {
+							return false
+						}
+					} else {
+						return false
+					}
+				}
+				next := make([][]Value, len(s), newCap)
+				copy(next, s)
+				*dst = next
+				oldBytes := int64(oldCap) * rowSliceHdrBytes
+				if oldBytes > 0 {
+					refundFn(oldBytes)
+				}
+				*localMemPtr += newBytes - oldBytes
+				s = next
+			} else {
+				next := make([][]Value, len(s), newCap)
+				copy(next, s)
+				*dst = next
+				*localMemPtr += int64(newCap-oldCap) * rowSliceHdrBytes
+				s = next
+			}
+		}
+		*dst = append(s, row)
+		return true
+	}
 	switch c.mode {
 	case radixOutUnorderedLimit:
-		const rowSliceHdrBytes = int64(unsafe.Sizeof([]Value{}))
 		var (
 			local         [][]Value
 			localMem      int64
@@ -15561,10 +15613,10 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						scratch.RowArena.Reset()
 						return err
 					}
-					estRowBytes = tupleOwnedBytes(tupScratch) + rowSliceHdrBytes
+					estRowBytes = tupleOwnedBytes(tupScratch)
 					scratch.RowArena.Reset()
 				} else {
-					estRowBytes = tbl.entryOwnedBytesBound(i) + rowSliceHdrBytes
+					estRowBytes = tbl.entryOwnedBytesBound(i)
 				}
 				if !reserveLocal(estRowBytes) {
 					if ctx != nil && ctx.Err() != nil {
@@ -15584,7 +15636,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				}
 				return err
 			}
-			rowBytes := tupleOwnedBytes(row) + rowSliceHdrBytes
+			rowBytes := tupleOwnedBytes(row)
 			if c.maxMem > 0 {
 				if estRowBytes > rowBytes {
 					refundLocal(estRowBytes - rowBytes)
@@ -15604,8 +15656,20 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					}
 				}
 			}
+			if !appendBudgetedRow(&local, c.keep, row, reserveLocal, refundLocal, &localMem) {
+				if c.maxMem > 0 && rowBytes > 0 {
+					refundLocal(rowBytes)
+				}
+				if ctx != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if c.foundGroups.Load() >= keep64 {
+					c.earlyStop.Store(true)
+					break
+				}
+				return ErrMemoryLimitExceeded
+			}
 			localMem += rowBytes
-			local = append(local, row)
 			if c.foundGroups.Add(1) >= keep64 {
 				c.earlyStop.Store(true)
 				break
@@ -17167,7 +17231,6 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 		return nil
 
 	default: // radixOutAll
-		const rowSliceHdrBytes = int64(unsafe.Sizeof([]Value{}))
 		var (
 			local         [][]Value
 			localMem      int64
@@ -17175,7 +17238,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			localHeld     bool
 		)
 		if c.maxMem <= 0 {
-			local = make([][]Value, 0, min(n, 1024))
+			initCap := min(n, 1024)
+			local = make([][]Value, 0, initCap)
+			localMem += int64(initCap) * rowSliceHdrBytes
 		}
 		defer func() {
 			if localHeld {
@@ -17272,9 +17337,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				} else {
 					estRowTotal = tbl.entryOwnedBytesBound(i)
 				}
-				estExtra = (estRowTotal - rowSlotBytes) + rowSliceHdrBytes
-				if estExtra < rowSliceHdrBytes {
-					estExtra = rowSliceHdrBytes
+				estExtra = estRowTotal - rowSlotBytes
+				if estExtra < 0 {
+					estExtra = 0
 				}
 				if needNewSlab {
 					// When headroom is tight, shrink slabRows down to fit the
@@ -17323,9 +17388,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			}
 			actualRowBytes := tupleOwnedBytes(row)
 			if c.maxMem > 0 {
-				actualExtra := (actualRowBytes - rowSlotBytes) + rowSliceHdrBytes
-				if actualExtra < rowSliceHdrBytes {
-					actualExtra = rowSliceHdrBytes
+				actualExtra := actualRowBytes - rowSlotBytes
+				if actualExtra < 0 {
+					actualExtra = 0
 				}
 				if estExtra > actualExtra {
 					refundLocal(estExtra - actualExtra)
@@ -17339,9 +17404,14 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				}
 				localMem += actualExtra
 			} else {
-				localMem += actualRowBytes + rowSliceHdrBytes
+				localMem += actualRowBytes
 			}
-			local = append(local, row)
+			if !appendBudgetedRow(&local, n, row, reserveLocal, refundLocal, &localMem) {
+				if ctx != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return ErrMemoryLimitExceeded
+			}
 		}
 		if len(local) > 0 {
 			c.mu.Lock()
@@ -24520,6 +24590,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 									break
 								}
 								subTblReserved = need
+							} else if need < subTblReserved {
+								excess := subTblReserved - need
+								collector.releaseActiveMem(excess)
+								collector.broadcastMemReleased()
+								subTblReserved = need
 							}
 						}
 						curSubBudget := subBudget
@@ -24606,6 +24681,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 								*reusableTbl = subTbl
 							} else {
 								releaseRadixPartTable(subTbl)
+							}
+							if collector.maxMem > 0 {
+								splitter.releaseSubBuf(sp)
 							}
 						}
 						if harvestErr != nil {

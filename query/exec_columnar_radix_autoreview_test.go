@@ -4385,4 +4385,162 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 				w2.computedLUTRetainedBytes(), w2.localPreAgg.retainedCapBytes(), dictHashRetained2, totalRetained2, flushWorkerBudget)
 		}
 	})
+
+	t.Run("DictHashScratchCountedInLUTAndLocalPreAggAndL1StageBudgeted", func(t *testing.T) {
+		// 1. Two-batch LUT admission with retained dictHash scratch:
+		//    Batch 1 warms 6,144 B of dictHash scratch; Batch 2 admits a 4,608 B
+		//    computed LUT under an 8 KiB budget. Combined retained bytes must
+		//    stay <= 8192 B (releasing dictHash scratch before admitting the LUT).
+		const budget8K = int64(8192)
+		var w radixPhase1Worker
+		defer w.release()
+		if _, _, _, ok := w.prepareDictHashes(512, budget8K); !ok {
+			t.Fatalf("expected initial prepareDictHashes(512, 8192) to succeed")
+		}
+		if got := w.dictHashRetainedBytes(); got != 512*12 {
+			t.Fatalf("dictHashRetainedBytes=%d, want 6144", got)
+		}
+		tsDict := make([]string, 512)
+		for i := range tsDict {
+			tsDict[i] = fmt.Sprintf("2024-01-%02d 00:00:00", (i%28)+1)
+		}
+		codes := make([]uint32, 32)
+		for i := range codes {
+			codes[i] = uint32(i % 28)
+		}
+		planLUT := &radixGroupByPlan{
+			shape:      radixShapeInt64,
+			numIntKeys: 1,
+			intKeys: [2]radixIntKeySource{{
+				colSlot:      0,
+				isExtract:    true,
+				isStrExtract: true,
+				extractField: extractFieldDay,
+			}},
+		}
+		batchLUT := &collections.ProjectedColumnBatch{
+			Rows: 32,
+			Columns: []collections.ProjectedColumnSlice{{
+				Kind:         collections.ProjectedColumnString,
+				Dict:         tsDict,
+				DictCodesU32: codes,
+			}},
+		}
+		if _, err := prepareRadixBatchComputedLUTsWithBudget(planLUT, batchLUT, &w, false, budget8K); err != nil {
+			t.Fatalf("prepareRadixBatchComputedLUTsWithBudget: %v", err)
+		}
+		if total := w.computedLUTRetainedBytes() + w.dictHashRetainedBytes(); total > budget8K {
+			t.Fatalf("LUT(%d)+dictHash(%d)=%d exceeded budget=%d",
+				w.computedLUTRetainedBytes(), w.dictHashRetainedBytes(), total, budget8K)
+		}
+
+		// 2. Dense scatter (without precomputed DictHashes) -> localPreAgg
+		//    (with precomputed DictHashes): retained localPreAgg + dictHash
+		//    must stay <= workerBudget.
+		minMaxEntries := radixLocalPreAggMaxEntries / (radixLocalPreAggBuckets / radixLocalPreAggMinBuckets)
+		planComp := &radixGroupByPlan{
+			shape:               radixShapeInt64String,
+			numIntKeys:          1,
+			hasStrKey:           true,
+			strKeySlot:          1,
+			countStarOnly:       true,
+			packHashMask:        true,
+			keyOffset:           8,
+			fixedBytes:          20,
+			preAggBit:           1,
+			preAggFixedBytes:    28,
+			supportsLocalPreAgg: true,
+			intKeys:             [2]radixIntKeySource{{colSlot: 0}},
+		}
+		minLP := planComp.localPreAggBytes(radixLocalPreAggMinBuckets, minMaxEntries)
+		transBudget := minLP + 1024 // fits minLP, NOT minLP + 6144 B dictHashes
+		store := newRadixSpillStore(8, 64<<20, t.TempDir())
+		defer store.Close()
+		st := acquireRadixPhase1StagingBounded(8, 1024)
+		w2 := &radixPhase1Worker{
+			ctx:         context.Background(),
+			staging:     st,
+			bufs:        st.bufs,
+			counts:      st.counts,
+			oversizeCap: 1,
+		}
+		defer w2.release()
+		if _, _, _, ok := w2.prepareDictHashes(512, transBudget); !ok {
+			t.Fatalf("expected warm prepareDictHashes(512, %d) to succeed", transBudget)
+		}
+		strArena := make([]byte, 0, 512*8)
+		strOffsets := make([]uint32, 513)
+		strHashes := make([]uint64, 512)
+		for i := 0; i < 512; i++ {
+			strOffsets[i] = uint32(len(strArena))
+			s := fmt.Sprintf("k%04d", i)
+			strArena = append(strArena, s...)
+			strHashes[i] = uint64(i+1) * 0x9e3779b97f4a7c15
+		}
+		strOffsets[512] = uint32(len(strArena))
+		c0 := make([]int64, 64)
+		c1 := make([]uint32, 64)
+		for i := range c0 {
+			c0[i] = int64(i % 4)
+			c1[i] = uint32(i % 4)
+		}
+		batchPreHash := &collections.ProjectedColumnBatch{
+			Rows: 64,
+			Columns: []collections.ProjectedColumnSlice{
+				{Kind: collections.ProjectedColumnInt64, Int64s: c0},
+				{Kind: collections.ProjectedColumnString, DictArena: strArena, DictOffsets: strOffsets, DictHashes: strHashes, DictCodesU32: c1},
+			},
+		}
+		cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+		if err := cp.partitionBatchRadixWithLUTs(context.Background(), planComp, batchPreHash, w2, store, 61, 8, false, transBudget, false, nil, nil, nil); err != nil {
+			t.Fatalf("partitionBatchRadixWithLUTs transition: %v", err)
+		}
+		if total := w2.localPreAgg.retainedCapBytes() + w2.dictHashRetainedBytes() + w2.computedLUTRetainedBytes(); total > transBudget {
+			t.Fatalf("transition localPreAgg(%d)+dictHash(%d)+LUT(%d)=%d exceeded transBudget=%d",
+				w2.localPreAgg.retainedCapBytes(), w2.dictHashRetainedBytes(), w2.computedLUTRetainedBytes(), total, transBudget)
+		}
+
+		// 3. Two-pass scatter scratch (l1PairStage 320 KiB and l1Rec4Stage 256 KiB)
+		//    must be mutually exclusive, charged to oversizeMem, released on w.release(),
+		//    and skipped under tight caps (< 256 KiB).
+		var extraMem atomic.Int64
+		w3 := &radixPhase1Worker{
+			oversizeMem: &extraMem,
+			oversizeCap: 400 << 10, // fits either 320 KiB OR 256 KiB, NOT both (576 KiB)
+		}
+		if s5, ok := w3.tryAcquireL1PairStage(8192, nil); !ok || len(s5) != 8192 {
+			t.Fatalf("expected l1PairStage(8192) to fit in 400 KiB cap")
+		}
+		if got := extraMem.Load(); got != 320<<10 {
+			t.Fatalf("after l1PairStage extraMem=%d, want %d", got, 320<<10)
+		}
+		if s4, ok := w3.tryAcquireL1Rec4Stage(8192, nil); !ok || len(s4) != 8192 {
+			t.Fatalf("expected l1Rec4Stage(8192) to release l1PairStage and fit in 400 KiB cap")
+		}
+		if w3.l1PairStage != nil {
+			t.Fatalf("expected l1PairStage released when switching to l1Rec4Stage")
+		}
+		if got := extraMem.Load(); got != 256<<10 {
+			t.Fatalf("after l1Rec4Stage extraMem=%d, want %d", got, 256<<10)
+		}
+		w3.release()
+		if got := extraMem.Load(); got != 0 {
+			t.Fatalf("after w3.release() extraMem=%d, want 0", got)
+		}
+
+		// Tight 128 KiB cap must reject both 2-pass buffers cleanly.
+		w4 := &radixPhase1Worker{
+			oversizeMem: &extraMem,
+			oversizeCap: 128 << 10,
+		}
+		if _, ok := w4.tryAcquireL1PairStage(8192, nil); ok {
+			t.Fatalf("expected l1PairStage(8192) rejected under 128 KiB cap")
+		}
+		if _, ok := w4.tryAcquireL1Rec4Stage(8192, nil); ok {
+			t.Fatalf("expected l1Rec4Stage(8192) rejected under 128 KiB cap")
+		}
+		if got := extraMem.Load(); got != 0 {
+			t.Fatalf("rejected 2-pass stage left extraMem=%d, want 0", got)
+		}
+	})
 }

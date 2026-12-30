@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -628,6 +629,7 @@ func TestMain(m *testing.M) {
             self.assertEqual(plans[0].tests, ["TestLegacyTag"])
 
     def test_testing_t_type_aliases_same_and_cross_file_recognized(self) -> None:
+        # Go's cmd/go/internal/load/test.go rejects `*MyT` (only `*T` or `*pkg.T` is valid).
         same_file_alias = '''package sample
 
 import "testing"
@@ -640,10 +642,10 @@ func TestSameFileAlias(t *MyT) {
 '''
         self.assertEqual(
             [s.name for s in run_touched_go_tests.parse_go_test_functions(same_file_alias)],
-            ["TestSameFileAlias"],
+            [],
         )
 
-        # Cross-file alias: this file does not import "testing" at all.
+        # Cross-file alias `type T = testing.T` (and dot-import `*T`) IS runnable.
         cross_file_alias = '''package sample
 
 func TestCrossFileAlias(t *T) {
@@ -807,6 +809,60 @@ func TestMain(m *M) {
             _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
             self.assertEqual(len(plans), 1)
             self.assertEqual(plans[0].tests, ["TestLegacy"])
+
+    def test_unicode_lowercase_empty_result_list_and_invalid_import_not_skipped(self) -> None:
+        # Unicode lowercase after `Test` is NOT a runnable test in Go (`unicode.IsLower`).
+        # An empty result list `()` before `{` IS a runnable test in Go.
+        src = '''package sample
+
+import "testing"
+
+func Testé(t *testing.T) {}
+func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
+'''
+        self.assertEqual(
+            [s.name for s in run_touched_go_tests.parse_go_test_functions(src)],
+            ["TestEmptyResults"],
+        )
+        # Verify empty-result-list test is actually executed (not compile-only) and fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(tmp, "pkg/empty_res_test.go", src)
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/empty-res")
+            _write(
+                tmp,
+                "pkg/empty_res_test.go",
+                src.replace("must run and fail", "must run and fail v2"),
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "edit empty-result-list test")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].tests, ["TestEmptyResults"])
+            if shutil.which("go") is not None:
+                rc = run_touched_go_tests.execute_plans(tmp, plans, timeout="30s")
+                self.assertNotEqual(rc, 0)
+
+        # Invalid import path containing "no go files" must NOT be treated as a
+        # build-constraint exclusion.
+        self.assertFalse(
+            run_touched_go_tests._is_go_list_no_files_error('invalid import path: "no go files"')
+        )
+        self.assertTrue(
+            run_touched_go_tests._is_go_list_no_files_error("no Go files in /tmp/pkg")
+        )
+        self.assertTrue(
+            run_touched_go_tests._is_go_list_no_files_error(
+                "build constraints exclude all Go files in /tmp/pkg"
+            )
+        )
 
 
 if __name__ == "__main__":

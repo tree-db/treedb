@@ -62,7 +62,7 @@ class PackagePlan:
 
 
 def _is_go_test_name(name: str) -> bool:
-    """Follow Go testing rules: TestXxx where char after 'Test' is not ASCII lowercase.
+    """Follow Go testing rules: TestXxx where char after 'Test' is not Unicode lowercase.
 
     Note: `TestMain(m *testing.M)` is excluded by `_is_single_testing_t_param`,
     whereas `TestMain(t *testing.T)` is a normal runnable test in `go test`.
@@ -72,7 +72,7 @@ def _is_go_test_name(name: str) -> bool:
     if len(name) == 4:
         return True
     ch = name[4]
-    return not ("a" <= ch <= "z")
+    return not ch.islower()
 
 
 def tokenize_go(source: str) -> list[tuple[str, str, int, int]]:
@@ -270,7 +270,8 @@ def _is_single_testing_t_param(
     else:
         type_tokens = cleaned
 
-    # Qualified pointer type: `*qual.TypeName`
+    # Qualified pointer type: `*qual.T` (Go cmd/go/internal/load/test.go requires
+    # the selector name to be `T`, rejecting `*qual.MyT` or `*testing.M`).
     if (
         len(type_tokens) == 4
         and type_tokens[0] == ("PUNCT", "*")
@@ -280,23 +281,17 @@ def _is_single_testing_t_param(
     ):
         qual = type_tokens[1][1]
         type_name = type_tokens[3][1]
-        if qual in testing_qualifiers:
-            return type_name == "T"
-        if qual == "testing" and testing_qualifiers:
-            # File explicitly imported `"testing"` under an alias/dot rather than `testing`.
+        if type_name != "T":
             return False
-        if fn_name == "TestMain" and type_name == "M":
+        if qual == "testing" and testing_qualifiers and "testing" not in testing_qualifiers:
+            # File explicitly imported `"testing"` under an alias/dot rather than `testing`.
             return False
         return True
 
-    # Unqualified pointer type: `*TypeName` (dot-import `*T` or same/cross-file type alias `type MyT = testing.T`)
+    # Unqualified pointer type: `*T` (dot-import or `type T = testing.T` alias;
+    # Go's `cmd/go/internal/load/test.go` rejects `*MyT`).
     if len(type_tokens) == 2 and type_tokens[0] == ("PUNCT", "*") and type_tokens[1][0] == "IDENT":
-        type_name = type_tokens[1][1]
-        if fn_name == "TestMain" and type_name == "M":
-            return False
-        if "" in testing_qualifiers and type_name in ("M", "B", "F"):
-            return False
-        return True
+        return type_tokens[1][1] == "T"
 
     return False
 
@@ -364,13 +359,22 @@ def parse_go_test_functions(source: str) -> list[FuncSpan]:
                     param_tokens.append(tk)
                 j += 1
 
-            # Runnable `func TestXxx(t *testing.T)` has no return signature; `{` follows immediately.
+            # Runnable `func TestXxx(t *testing.T)` has no return signature (or an
+            # empty result list `()`), followed immediately by `{`.
+            body_idx = j
+            if (
+                body_idx + 1 < m
+                and tokens[body_idx][:2] == ("PUNCT", "(")
+                and tokens[body_idx + 1][:2] == ("PUNCT", ")")
+            ):
+                body_idx += 2
             if (
                 _is_go_test_name(fn_name)
                 and _is_single_testing_t_param(fn_name, param_tokens, testing_qualifiers)
-                and j < m
-                and tokens[j][:2] == ("PUNCT", "{")
+                and body_idx < m
+                and tokens[body_idx][:2] == ("PUNCT", "{")
             ):
+                j = body_idx
                 bdepth = 1
                 end_line = tokens[j][3]
                 j += 1
@@ -731,6 +735,16 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
     return merge_base, head_sha, plans
 
 
+def _is_go_list_no_files_error(err_msg: str) -> bool:
+    """Match Go `go/build` no-files/constraint-exclusion diagnostics, not arbitrary import-path text."""
+    lower = err_msg.strip().lower()
+    return (
+        "build constraints exclude all go files in " in lower
+        or lower.startswith("no go files in ")
+        or ": no go files in " in lower
+    )
+
+
 def _active_package_test_files(mod_cwd: str, pkg_arg: str, env: dict[str, str]) -> tuple[set[str] | None, str]:
     """Return active test filenames (TestGoFiles + XTestGoFiles) under `go list -race`, or None to let `go test` surface compile errors."""
     proc = subprocess.run(
@@ -751,8 +765,7 @@ def _active_package_test_files(mod_cwd: str, pkg_arg: str, env: dict[str, str]) 
     out = proc.stdout.strip()
     if not out:
         err_msg = proc.stderr.strip()
-        lower = err_msg.lower()
-        if "build constraints exclude all go files" in lower or "no go files" in lower:
+        if _is_go_list_no_files_error(err_msg):
             return set(), err_msg
         return None, ""
     try:
@@ -762,8 +775,7 @@ def _active_package_test_files(mod_cwd: str, pkg_arg: str, env: dict[str, str]) 
     err_obj = info.get("Error") or {}
     err_msg = str(err_obj.get("Err") or "").strip()
     if err_msg:
-        lower = err_msg.lower()
-        if "build constraints exclude all go files" in lower or "no go files" in lower:
+        if _is_go_list_no_files_error(err_msg):
             return set(), err_msg
         # Surface genuine syntax/type/import errors via `go test` so the step fails loudly.
         return None, ""

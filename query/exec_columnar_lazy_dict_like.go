@@ -368,7 +368,7 @@ func (c *columnarLazyDictLikeCache) evalPartDictLikePrefilter(
 			// Fail open: do not prune part; evalFilter will propagate ErrMemoryLimitExceeded.
 			return true
 		}
-		hits := buildDictPredLUT(&col, p, lut)
+		hits := buildDictPredLUTWithBudget(&col, p, lut, c.curMem, c.maxMem)
 		slot.partIdx = partIdx
 		slot.gen = gen
 		slot.partID = partID
@@ -526,7 +526,7 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 					c.budgetErr = err
 					return nil, false
 				}
-				hits := buildDictPredLUT(col, p, lut)
+				hits := buildDictPredLUTWithBudget(col, p, lut, c.curMem, c.maxMem)
 				slot.partIdx = batch.PartIdx
 				slot.gen = batch.Generation
 				slot.partID = batch.PartID
@@ -575,7 +575,7 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 				c.budgetErr = err
 				return nil, false
 			}
-			hits := buildDictPredLUT(col, p, lut)
+			hits := buildDictPredLUTWithBudget(col, p, lut, c.curMem, c.maxMem)
 			slot.partIdx = batch.PartIdx
 			slot.gen = batch.Generation
 			slot.partID = batch.PartID
@@ -697,7 +697,7 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 				c.budgetErr = err
 				return nil, false
 			}
-			hits := buildDictPredLUT(col, p, lut)
+			hits := buildDictPredLUTWithBudget(col, p, lut, c.curMem, c.maxMem)
 			slot.partIdx = batch.PartIdx
 			slot.gen = batch.Generation
 			slot.partID = batch.PartID

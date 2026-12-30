@@ -5651,28 +5651,53 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			orderBy: []compiledOrderBy{{expr: orderCE, desc: false}},
 			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
 		}
-		// Budget large enough for 2-3 winners in topK + 1 RowArena chunk (1027B)
-		// when lh is spilled and optional 512B spill buffer is shed, but tight
-		// enough that holding lh + evaluating the next row's LOWER(k) triggers
-		// sort-key ErrMemoryLimitExceeded -> enterContendedSpill(-1, nil, false)
-		// and buffer shedding!
+		// Simulate live partition table memory held during the scan and released
+		// via onTableDone() before replaySpilledTopKWinners.
+		// Budget (6000B) fits:
+		//   - live table (3800B) + lh (2 winners, ~2280B) -> OK while inserting
+		//   - live table (3800B) + lh (~2280B) + LOWER(k) RowArena (1027B) = ~7107B > 6000B
+		//     -> sort-key eval hits ErrMemoryLimitExceeded -> spills lh via
+		//        enterContendedSpill(-1, nil, false)
+		//   - live table (3800B) + optional 512B spill buf + LOWER(k) RowArena (1027B)
+		//     when maxMem=5200 -> 5339B > 5200B -> sheds optional 512B spill buf
+		//     and retries unbuffered (3800 + 1027 = 4827B <= 5200B), reusing
+		//     tupScratch without a duplicate fillTuple
+		//   - after scan, onTableDone() releases 3800B so replaySpilledTopKWinners
+		//     fits keep=2 winners (~4700B) cleanly within maxMem=5200B.
 		c := &radixPhase2Collector{
 			cp:     cp,
 			store:  store,
 			mode:   radixOutTopK,
-			keep:   3,
-			maxMem: 4800,
+			keep:   2,
+			maxMem: 5200,
 		}
+		const tblHeldBytes int64 = 3800
+		if !c.tryReserveActiveMemHeld(tblHeldBytes) {
+			t.Fatalf("failed to pre-reserve simulated table memory")
+		}
+		tblReleased := false
+		onTableDone := func() (int32, int64) {
+			if !tblReleased {
+				tblReleased = true
+				c.releaseActiveMemHolders(tblHeldBytes, 1)
+			}
+			return 0, 0
+		}
+		defer func() {
+			if !tblReleased {
+				c.releaseActiveMemHolders(tblHeldBytes, 1)
+			}
+		}()
 		scratch := AcquireExecutorScratch(c.maxMem)
 		defer scratch.Release()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := c.harvestTableWithRelease(ctx, tbl, 1, scratch, nil, 0, 0); err != nil {
+		if err := c.harvestTableWithRelease(ctx, tbl, 1, scratch, onTableDone, 1, tblHeldBytes); err != nil {
 			t.Fatalf("harvestTableWithRelease under tight sort-key budget failed: %v", err)
 		}
-		if len(c.topKHeap) != 3 {
-			t.Fatalf("expected 3 top-K winners, got %d", len(c.topKHeap))
+		if len(c.topKHeap) != 2 {
+			t.Fatalf("expected 2 top-K winners, got %d", len(c.topKHeap))
 		}
 		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
 			t.Fatalf("leaked activeHTMem=%d memHolders=%d", c.activeHTMem.Load(), c.memHolders.Load())

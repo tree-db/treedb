@@ -6537,6 +6537,7 @@ func TestInspectTypedColumnPartMetadataChargesCumulativeSummariesAgainstNativeBu
 		_ = read.Close()
 		t.Fatalf("expected *memtable.COWBudget, got %T", read.capture.NativeAllocator())
 	}
+	captureReserved := budget.Stats().ReservedBytes
 	_ = read.Close()
 
 	baseStats := budget.Stats()
@@ -6544,17 +6545,37 @@ func TestInspectTypedColumnPartMetadataChargesCumulativeSummariesAgainstNativeBu
 	if limitBytes <= baseStats.ReservedBytes {
 		t.Fatalf("unexpected tight baseline budget: limit=%d stats=%+v", limitBytes, baseStats)
 	}
+	var captureOverhead uint64
+	if captureReserved > baseStats.ReservedBytes {
+		captureOverhead = captureReserved - baseStats.ReservedBytes
+	}
+	probeLease, err := budget.AcquireExternal(0)
+	if err != nil {
+		t.Fatalf("AcquireExternal(0): %v", err)
+	}
+	leaseOverhead := budget.Stats().ReservedBytes - baseStats.ReservedBytes
+	probeLease.Close()
+
 	available := limitBytes - baseStats.ReservedBytes
 	partScratch := maxPartBytes * 16
-	// Allow manifest + 16x single-part scratch + half of cumulative summaries.
-	desiredHeadroom := manifestCharge + partScratch + totalSummaryBytes/2
-	if available <= desiredHeadroom {
-		t.Fatalf("insufficient budget headroom for test: available=%d desired=%d", available, desiredHeadroom)
+	// Allow capture + lease header + manifest + 16x single-part scratch + half
+	// of cumulative summaries, using AcquireExternal (exact bytes, no 8 KiB
+	// AdmitNativeBytes page rounding) so the budget window is deterministic.
+	desiredHeadroom := manifestCharge + partScratch + captureOverhead + leaseOverhead + totalSummaryBytes/2
+	if available <= desiredHeadroom+leaseOverhead {
+		t.Fatalf("insufficient budget headroom for test: available=%d desired=%d leaseOverhead=%d", available, desiredHeadroom, leaseOverhead)
 	}
-	holdBytes := available - desiredHeadroom
-	holdLease, err := budget.AdmitNativeBytes(holdBytes)
+	holdBytes := available - desiredHeadroom - leaseOverhead
+	holdLease, err := budget.AcquireExternal(holdBytes)
 	if err != nil {
-		t.Fatalf("AdmitNativeBytes(%d): %v", holdBytes, err)
+		t.Fatalf("AcquireExternal(%d): %v", holdBytes, err)
+	}
+	remHeadroom := limitBytes - budget.Stats().ReservedBytes
+	minHeadroom := manifestCharge + partScratch + captureOverhead + leaseOverhead
+	maxHeadroom := minHeadroom + totalSummaryBytes
+	if remHeadroom < minHeadroom || remHeadroom >= maxHeadroom {
+		holdLease.Close()
+		t.Fatalf("expected exact headroom in [%d, %d), got %d", minHeadroom, maxHeadroom, remHeadroom)
 	}
 
 	_, err = col.InspectTypedColumnPartMetadata(context.Background())

@@ -1305,3 +1305,154 @@ func TestPrepareNativeMultiPrimary_TwoPhaseSkipsWhenNoLargeWarmRoot(t *testing.T
 		t.Fatalf("release nextMixed: %v", cerr)
 	}
 }
+
+func TestPrepareCombinedNativePrimaryUpdatesParallel_DefersWarmRootsWithPendingTyped(t *testing.T) {
+	metas := []CollectionMeta{
+		{Name: "w28_dt_a", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+		{Name: "w28_dt_b", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
+	}
+	owner, _, cols, _ := w7_1381_openFixture(t, metas)
+	doc := w7_1381_marshalDoc(t, "v", 1)
+	for i := range cols {
+		if _, err := cols[i].Insert([]byte("k0"), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := cols[0].nativeJSON.Capture(metas[0].Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	coldBase := probe.capture.State().(*nativeEngineVersion)
+
+	isoBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		isoBudget.Close()
+		w7_1381_assertIsolatedBudgetZero(t, "deferred warm w/ pending typed close", isoBudget, true)
+	}()
+
+	makeEntries := func(prefix string, n int) []memtable.COWMutation {
+		out := make([]memtable.COWMutation, n)
+		for i := range out {
+			out[i] = memtable.COWMutation{
+				Key:   []byte(fmt.Sprintf("%s-%06d", prefix, i)),
+				Value: doc,
+				Flags: node.FlagInline,
+			}
+		}
+		return out
+	}
+	colA, _ := coldBase.names.Get(metas[0].Name)
+	colB, _ := coldBase.names.Get(metas[1].Name)
+	warmBase, err := prepareNativeMultiPrimaryUpdates(
+		w7_1381_shallowEngine(coldBase, isoBudget),
+		[]nativeJSONPrimaryChange{
+			{collection: colA, entries: makeEntries("sa", 8)},
+			{collection: colB, entries: makeEntries("sb", 8)},
+		},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("seed warmBase: %v", err)
+	}
+	defer func() {
+		if cerr := finishPrivateNative(warmBase.Release()); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
+
+	// Simulate unrelated pending typed work (noPendingTyped == false).
+	baseWithTyped := w7_1381_shallowEngine(warmBase, isoBudget)
+	baseWithTyped.noPendingTyped = false
+	before := isoBudget.Stats()
+
+	makePlan := func(name string, col *nativeCollectionState, key string) *nativeJSONLogicalGroup {
+		return &nativeJSONLogicalGroup{
+			count:   1,
+			custody: &nativeMutationCustody{},
+			bindings: []nativeJSONTxnBinding{{
+				name:        name,
+				incarnation: col.incarnation,
+				plan: &nativeJSONLogicalInsert{
+					mutations: []memtable.COWMutation{{Key: []byte(key), Value: doc, Flags: node.FlagInline}},
+				},
+			}},
+		}
+	}
+	wColA, _ := warmBase.names.Get(metas[0].Name)
+	wColB, _ := warmBase.names.Get(metas[1].Name)
+
+	// 1. Single-collection combined branch defers warm root even when noPendingTyped == false.
+	pub1, err := prepareCombinedNativePrimaryUpdatesParallel(
+		baseWithTyped,
+		probe.capture.Snapshot(),
+		[]backenddb.NativePrimaryBatchCombinable{
+			makePlan(metas[0].Name, wColA, "u1"),
+			makePlan(metas[0].Name, wColA, "u2"),
+		},
+		nil,
+	)
+	if err != nil {
+		if pub1.State != nil {
+			_ = finishPrivateNative(pub1.State.Release())
+		}
+		t.Fatalf("single-col prepare failed: %v", err)
+	}
+	next1 := pub1.State.(*nativeEngineVersion)
+	if next1.deferredSingleWarm == nil {
+		_ = finishPrivateNative(next1.Release())
+		t.Fatal("expected deferredSingleWarm != nil when noPendingTyped == false")
+	}
+	if mid := isoBudget.Stats(); mid.HistoryBytes != before.HistoryBytes {
+		next1.CancelDeferredRoots()
+		_ = finishPrivateNative(next1.Release())
+		t.Fatalf("live-generation HistoryBytes changed before commit: before=%d mid=%d", before.HistoryBytes, mid.HistoryBytes)
+	}
+	next1.CancelDeferredRoots()
+	if cerr := finishPrivateNative(next1.Release()); cerr != nil {
+		t.Fatalf("release next1: %v", cerr)
+	}
+	if after := isoBudget.Stats(); after.HistoryBytes != before.HistoryBytes || after.ReservedBytes != before.ReservedBytes || after.DeferredBytes != before.DeferredBytes || after.ExternalLeases != before.ExternalLeases {
+		t.Fatalf("budget leaked after cancelling deferred single warm root:\nbefore=%+v\nafter =%+v", before, after)
+	}
+
+	// 2. Multi-collection combined branch defers warm roots even when noPendingTyped == false.
+	pub2, err := prepareCombinedNativePrimaryUpdatesParallel(
+		baseWithTyped,
+		probe.capture.Snapshot(),
+		[]backenddb.NativePrimaryBatchCombinable{
+			makePlan(metas[0].Name, wColA, "m1"),
+			makePlan(metas[1].Name, wColB, "m2"),
+		},
+		nil,
+	)
+	if err != nil {
+		if pub2.State != nil {
+			_ = finishPrivateNative(pub2.State.Release())
+		}
+		t.Fatalf("multi-col prepare failed: %v", err)
+	}
+	next2 := pub2.State.(*nativeEngineVersion)
+	if next2.deferredWarm == nil {
+		_ = finishPrivateNative(next2.Release())
+		t.Fatal("expected deferredWarm != nil when noPendingTyped == false")
+	}
+	if mid := isoBudget.Stats(); mid.HistoryBytes != before.HistoryBytes {
+		next2.CancelDeferredRoots()
+		_ = finishPrivateNative(next2.Release())
+		t.Fatalf("live-generation HistoryBytes changed before commit (multi): before=%d mid=%d", before.HistoryBytes, mid.HistoryBytes)
+	}
+	next2.CancelDeferredRoots()
+	if cerr := finishPrivateNative(next2.Release()); cerr != nil {
+		t.Fatalf("release next2: %v", cerr)
+	}
+	if after := isoBudget.Stats(); after.HistoryBytes != before.HistoryBytes || after.ReservedBytes != before.ReservedBytes || after.DeferredBytes != before.DeferredBytes || after.ExternalLeases != before.ExternalLeases {
+		t.Fatalf("budget leaked after cancelling deferred multi warm roots:\nbefore=%+v\nafter =%+v", before, after)
+	}
+}

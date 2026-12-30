@@ -2023,14 +2023,14 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 				nil,
 				changes[0].generationDelta,
 				runParallel,
-				base.noPendingTyped,
+				true,
 			)
 		}
 	} else if runParallel != nil {
 		// Defer per-collection sort + dup-key check into the parallel barrier
 		// so sorting, root preparation, and caller-supplied sibling work
 		// (e.g. txnhistory.PrepareEffects) overlap across cores.
-		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, true, runParallel, base.noPendingTyped)
+		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, true, runParallel, true)
 	} else {
 		for k := 0; k < numCols; k++ {
 			entries := changes[k].entries
@@ -2043,7 +2043,7 @@ func prepareCombinedNativePrimaryUpdatesParallel(
 				}
 			}
 		}
-		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil, base.noPendingTyped)
+		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil, true)
 	}
 	if err != nil {
 		return nativeFinalizedPublication(next), err

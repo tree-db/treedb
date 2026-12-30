@@ -115,6 +115,7 @@ type CollectionSwapSpec struct {
 	BackupRLSPolicy                *RLSPolicy
 	PreserveTargetRLSOnBackup      bool
 	ClearReplacementRLSIncarnation uint64
+	allocateBackupIncarnation      bool
 }
 
 // CaptureCollectionFreshness returns a point-in-time freshness token for name
@@ -285,6 +286,28 @@ func (m *CollectionManager) collectionIncarnationWithPrivacy(name string, allowP
 	return inc, nil
 }
 
+// captureSwapBackupRLSPolicies captures the effective backup RLS policy for
+// each swap spec once so backup incarnation allocation, Command-WAL encoding,
+// and temporary backup RLS binding all observe the exact same policy decision
+// even if SetCollectionRLSPolicy runs concurrently.
+func captureSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapSpec) []RLSPolicy {
+	if len(swaps) == 0 {
+		return nil
+	}
+	policies := make([]RLSPolicy, len(swaps))
+	for i, spec := range swaps {
+		if spec.Backup == "" {
+			continue
+		}
+		if spec.BackupRLSPolicy != nil {
+			policies[i] = *spec.BackupRLSPolicy
+		} else if spec.PreserveTargetRLSOnBackup && owner != nil {
+			policies[i] = owner.CollectionRLSPolicy(spec.Target)
+		}
+	}
+	return policies
+}
+
 // bindSwapBackupRLSPolicies binds any BackupRLSPolicy / PreserveTargetRLSOnBackup
 // specs onto their backup collection names AFTER storage has confirmed
 // backup-name vacancy under the catalog swap lock. Each temporary binding
@@ -293,6 +316,10 @@ func (m *CollectionManager) collectionIncarnationWithPrivacy(name string, allowP
 // binding is still current) and guarded drop / reverse-swap cleanup restores
 // only the binding belonging to the removed backup incarnation.
 func bindSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState) func() {
+	return bindSwapBackupRLSPoliciesWithCaptured(owner, swaps, installed, captureSwapBackupRLSPolicies(owner, swaps))
+}
+
+func bindSwapBackupRLSPoliciesWithCaptured(owner *CollectionManager, swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState, capturedPolicies []RLSPolicy) func() {
 	if owner == nil {
 		return func() {}
 	}
@@ -306,10 +333,8 @@ func bindSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapS
 			continue
 		}
 		var pol RLSPolicy
-		if spec.BackupRLSPolicy != nil {
-			pol = *spec.BackupRLSPolicy
-		} else if spec.PreserveTargetRLSOnBackup {
-			pol = owner.CollectionRLSPolicy(spec.Target)
+		if i < len(capturedPolicies) {
+			pol = capturedPolicies[i]
 		}
 		if pol.Enabled {
 			var bakInc uint64
@@ -528,13 +553,19 @@ func swapCollectionAllNames(swaps []CollectionSwapSpec) []string {
 }
 
 func swapSpecsToCommandWALEntries(swaps []CollectionSwapSpec) []commitlog.CatalogSwapCollectionEntry {
+	return swapSpecsToCommandWALEntriesWithPolicies(swaps, nil)
+}
+
+func swapSpecsToCommandWALEntriesWithPolicies(swaps []CollectionSwapSpec, capturedPolicies []RLSPolicy) []commitlog.CatalogSwapCollectionEntry {
 	entries := make([]commitlog.CatalogSwapCollectionEntry, len(swaps))
 	for i, spec := range swaps {
+		allocBackupInc := spec.Backup != "" && (spec.FenceBackupPrivateStaging || spec.allocateBackupIncarnation || (i < len(capturedPolicies) && capturedPolicies[i].Enabled))
 		entries[i] = commitlog.CatalogSwapCollectionEntry{
 			Target:                    spec.Target,
 			Replacement:               spec.Replacement,
 			Backup:                    spec.Backup,
 			FenceBackupPrivateStaging: spec.FenceBackupPrivateStaging,
+			AllocateBackupIncarnation: allocBackupInc,
 		}
 	}
 	return entries
@@ -1032,11 +1063,15 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		}
 	}
 
+	var capturedBackupPolicies []RLSPolicy
+	if replay == nil {
+		capturedBackupPolicies = captureSwapBackupRLSPolicies(m, swaps)
+	}
 	snap = m.db.AcquireSnapshot()
 	if snap == nil {
 		return SwapCollectionsResult{}, fmt.Errorf("collections: database is closed")
 	}
-	entryMap, loaded, installedStates, isNoop, err := loadAndBuildLegacySwapEntries(m, snap, swaps, expectations, replExpectations, readExpectations, replay != nil)
+	entryMap, loaded, installedStates, isNoop, err := loadAndBuildLegacySwapEntries(m, snap, swaps, expectations, replExpectations, readExpectations, capturedBackupPolicies, replay != nil)
 	_ = snap.Close()
 	if err != nil {
 		return SwapCollectionsResult{}, err
@@ -1048,19 +1083,11 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		return SwapCollectionsResult{Published: true}, nil
 	}
 
-	entries := make([]systemTargetEntry, 0, len(entryMap))
-	for _, entry := range entryMap {
-		entries = append(entries, entry)
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return bytes.Compare(entries[i].key, entries[j].key) < 0
-	})
-
 	var intent *backenddb.CommandWALIntent
 	if m.db.CommandWALEnabled() || replay != nil {
 		intent = replay
 		if intent == nil {
-			payload, encErr := commitlog.EncodeCatalogSwapCollectionsPayload(swapSpecsToCommandWALEntries(swaps))
+			payload, encErr := commitlog.EncodeCatalogSwapCollectionsPayload(swapSpecsToCommandWALEntriesWithPolicies(swaps, capturedBackupPolicies))
 			if encErr != nil {
 				return SwapCollectionsResult{}, encErr
 			}
@@ -1082,8 +1109,23 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		outcome           SwapCollectionsResult
 		rollbackBackupRLS = func() {}
 	)
-	if replay == nil {
-		rollbackBackupRLS = bindSwapBackupRLSPolicies(m, swaps, installedStates)
+	buildSwapDelta := func() (iterator.UnsafeIterator, error) {
+		finalMap, incErr := finalizeLegacySwapBackupIncarnations(m.db, entryMap, loaded, installedStates)
+		if incErr != nil {
+			return nil, incErr
+		}
+		if replay == nil {
+			rollbackBackupRLS()
+			rollbackBackupRLS = bindSwapBackupRLSPoliciesWithCaptured(m, swaps, installedStates, capturedBackupPolicies)
+		}
+		entries := make([]systemTargetEntry, 0, len(finalMap))
+		for _, entry := range finalMap {
+			entries = append(entries, entry)
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return bytes.Compare(entries[i].key, entries[j].key) < 0
+		})
+		return &systemTargetIterator{entries: entries}, nil
 	}
 	func() {
 		var csCaptured bool
@@ -1093,15 +1135,20 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 			defer m.exitChangeStreamCommit(csExclusive)
 		}
 		if intent != nil {
-			publishErr = m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
-				_, _, err := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(nil, nil, intent, func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
-					return &systemTargetIterator{entries: entries}, nil
+			publishErr = retryOrderedRootPublishConflict(func() error {
+				return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+					_, _, err := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(nil, nil, intent, func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
+						return buildSwapDelta()
+					})
+					return err
 				})
-				return err
 			})
 		} else {
-			_, _, publishErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
-				return &systemTargetIterator{entries: entries}, nil
+			publishErr = retryOrderedRootPublishConflict(func() error {
+				_, _, err := m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+					return buildSwapDelta()
+				})
+				return err
 			})
 		}
 		if publishErr == nil {
@@ -1174,6 +1221,7 @@ type legacySwapLoaded struct {
 	hasTargetDocGen   bool
 	targetIncarnation []byte
 	hasTargetInc      bool
+	allocateBackupInc bool
 	targetVecVers     map[string][]byte
 	installedState    CollectionSwapInstalledState
 }
@@ -1276,39 +1324,10 @@ func loadAndBuildLegacySwapEntries(
 	expectations []txnCollectionFreshnessExpectation,
 	replExpectations []txnCollectionFreshnessExpectation,
 	readExpectations []txnCollectionFreshnessExpectation,
+	capturedBackupPolicies []RLSPolicy,
 	isReplay bool,
 ) (map[string]systemTargetEntry, []legacySwapLoaded, []CollectionSwapInstalledState, bool, error) {
 	loaded := make([]legacySwapLoaded, len(swaps))
-	var (
-		nextLegacyInc      uint64
-		allocatedLegacyInc bool
-	)
-	allocateLegacyBackupIncarnation := func() ([]byte, error) {
-		if !allocatedLegacyInc {
-			rawNext, found, err := getSystemValue(snap, nativeCatalogNextIncarnationKey)
-			if err != nil {
-				return nil, err
-			}
-			if found {
-				v, err := nativeCatalogIdentityValue(rawNext, true)
-				if err != nil {
-					return nil, err
-				}
-				nextLegacyInc = v
-			}
-			if nextLegacyInc == 0 {
-				nextLegacyInc = 1
-			}
-			allocatedLegacyInc = true
-		}
-		inc := nextLegacyInc
-		nextLegacyInc++
-		rec, err := nativeCatalogIdentityRecord(inc, false)
-		if err != nil {
-			return nil, err
-		}
-		return bytes.Clone(rec[:]), nil
-	}
 	for _, re := range readExpectations {
 		if !re.active {
 			continue
@@ -1449,32 +1468,23 @@ func loadAndBuildLegacySwapEntries(
 				return nil, nil, nil, false, err
 			}
 			item.targetIncarnation = bytes.Clone(item.targetIncarnation)
-			if !isReplay {
-				var curTargetInc uint64
-				if item.hasTargetInc {
-					if v, incErr := nativeCatalogIdentityValue(item.targetIncarnation, false); incErr == nil {
-						curTargetInc = v
-					}
+			var curTargetInc uint64
+			if item.hasTargetInc {
+				if v, incErr := nativeCatalogIdentityValue(item.targetIncarnation, false); incErr == nil {
+					curTargetInc = v
 				}
-				if curTargetInc == 0 {
-					var bakPol RLSPolicy
-					if spec.BackupRLSPolicy != nil {
-						bakPol = *spec.BackupRLSPolicy
-					} else if spec.PreserveTargetRLSOnBackup {
-						bakPol = m.CollectionRLSPolicy(spec.Target)
-					}
-					if spec.FenceBackupPrivateStaging || bakPol.Enabled {
-						// Pre-incarnation legacy table: allocate a persisted
-						// unique incarnation for the backup atomically inside
-						// this swap commit so private-staging fencing and
-						// temporary RLS bindings are uniquely scoped.
-						encInc, incErr := allocateLegacyBackupIncarnation()
-						if incErr != nil {
-							return nil, nil, nil, false, incErr
-						}
-						item.targetIncarnation = encInc
-						item.hasTargetInc = true
-					}
+			}
+			if curTargetInc == 0 {
+				var bakPolEnabled bool
+				if i < len(capturedBackupPolicies) {
+					bakPolEnabled = capturedBackupPolicies[i].Enabled
+				}
+				if spec.FenceBackupPrivateStaging || spec.allocateBackupIncarnation || bakPolEnabled {
+					// Pre-incarnation legacy table: defer backup incarnation
+					// allocation to finalizeLegacySwapBackupIncarnations under
+					// the serialized publication lock so disjoint creates/swaps
+					// and publish retries never collide on the counter.
+					item.allocateBackupInc = true
 				}
 			}
 			if len(targetCat.meta.VectorIndexes) > 0 {
@@ -1685,19 +1695,101 @@ func loadAndBuildLegacySwapEntries(
 			item.installedState.legacyBackupCatalogHashValid = true
 		}
 	}
-	if allocatedLegacyInc {
-		nextRec, err := nativeCatalogIdentityRecord(nextLegacyInc, true)
-		if err != nil {
-			return nil, nil, nil, false, err
-		}
-		setInline(nativeCatalogNextIncarnationKey, bytes.Clone(nextRec[:]))
-	}
-
 	installedStates := make([]CollectionSwapInstalledState, len(loaded))
 	for i := range loaded {
 		installedStates[i] = loaded[i].installedState
 	}
 	return entryMap, loaded, installedStates, false, nil
+}
+
+func finalizeLegacySwapBackupIncarnations(
+	db *backenddb.DB,
+	baseEntries map[string]systemTargetEntry,
+	loaded []legacySwapLoaded,
+	installed []CollectionSwapInstalledState,
+) (map[string]systemTargetEntry, error) {
+	needAlloc := false
+	for i := range loaded {
+		if loaded[i].allocateBackupInc {
+			needAlloc = true
+			break
+		}
+	}
+	if !needAlloc {
+		return baseEntries, nil
+	}
+	current := db.AcquireSnapshot()
+	if current == nil {
+		return nil, backenddb.ErrClosed
+	}
+	defer func() { _ = current.Close() }()
+	return finalizeLegacySwapBackupIncarnationsWithSnapshot(current, baseEntries, loaded, installed)
+}
+
+func finalizeLegacySwapBackupIncarnationsWithSnapshot(
+	current *backenddb.Snapshot,
+	baseEntries map[string]systemTargetEntry,
+	loaded []legacySwapLoaded,
+	installed []CollectionSwapInstalledState,
+) (map[string]systemTargetEntry, error) {
+	needAlloc := false
+	for i := range loaded {
+		if loaded[i].allocateBackupInc {
+			needAlloc = true
+			break
+		}
+	}
+	if !needAlloc {
+		return baseEntries, nil
+	}
+	rawNext, found, err := getSystemValue(current, nativeCatalogNextIncarnationKey)
+	if err != nil {
+		return nil, err
+	}
+	nextLegacyInc := uint64(1)
+	if found {
+		v, err := nativeCatalogIdentityValue(rawNext, true)
+		if err != nil {
+			return nil, err
+		}
+		if v > 0 {
+			nextLegacyInc = v
+		}
+	}
+	out := make(map[string]systemTargetEntry, len(baseEntries)+len(loaded)+1)
+	for k, v := range baseEntries {
+		out[k] = v
+	}
+	for i := range loaded {
+		if !loaded[i].allocateBackupInc {
+			continue
+		}
+		inc := nextLegacyInc
+		nextLegacyInc++
+		rec, err := nativeCatalogIdentityRecord(inc, false)
+		if err != nil {
+			return nil, err
+		}
+		key := nativeCatalogIncarnationPrefix + loaded[i].spec.Backup
+		out[key] = systemTargetEntry{
+			key:   []byte(key),
+			value: bytes.Clone(rec[:]),
+			flags: node.FlagInline,
+		}
+		if i < len(installed) {
+			installed[i].legacyBackupIncarnation = inc
+		}
+	}
+	nextRec, err := nativeCatalogIdentityRecord(nextLegacyInc, true)
+	if err != nil {
+		return nil, err
+	}
+	out[nativeCatalogNextIncarnationKey] = systemTargetEntry{
+		key:   []byte(nativeCatalogNextIncarnationKey),
+		value: bytes.Clone(nextRec[:]),
+		flags: node.FlagInline,
+	}
+	return out, nil
 }
 
 func (m *NativeJSONManager) swapCollectionsWithExpectations(
@@ -1840,7 +1932,8 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 			StartSequence: capture.LogicalSequence(),
 			Effects:       swapCatalogHistoryEffects(swaps),
 		}
-		payload, err := commitlog.EncodeCatalogSwapCollectionsPayload(swapSpecsToCommandWALEntries(swaps))
+		capturedBackupPolicies := captureSwapBackupRLSPolicies(owner, swaps)
+		payload, err := commitlog.EncodeCatalogSwapCollectionsPayload(swapSpecsToCommandWALEntriesWithPolicies(swaps, capturedBackupPolicies))
 		if err != nil {
 			resultErr = errors.Join(err, cancelPrivateNativePublication(native))
 			return
@@ -1859,7 +1952,7 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 		// Backup vacancy is now confirmed under nativeCreateMu + m.mu; bind
 		// any backup RLS policies BEFORE publication and roll them back only
 		// if publication fails without becoming visible.
-		rollbackBackupRLS := bindSwapBackupRLSPolicies(owner, swaps, installedStates)
+		rollbackBackupRLS := bindSwapBackupRLSPoliciesWithCaptured(owner, swaps, installedStates, capturedBackupPolicies)
 
 		var result backenddb.NativePublicationResult
 		if hookRes, hookErr, fired := runTestNativeSwapWriteHook(swaps); fired {
@@ -2499,6 +2592,7 @@ func replayCatalogSwapCollectionsCommandWAL(db *backenddb.DB, env commitlog.Comm
 			Replacement:               s.Replacement,
 			Backup:                    s.Backup,
 			FenceBackupPrivateStaging: s.FenceBackupPrivateStaging,
+			allocateBackupIncarnation: s.AllocateBackupIncarnation,
 		}
 	}
 	if len(p.TxnBatches) == 0 {
@@ -2590,7 +2684,7 @@ func replayCatalogSwapCollectionsNativeBatches(
 		return backenddb.ErrClosed
 	}
 
-	swapEntryMap, _, _, swapNoop, err := loadAndBuildLegacySwapEntries(manager, snapshot, specs, nil, nil, nil, true)
+	swapEntryMap, swapLoaded, _, swapNoop, err := loadAndBuildLegacySwapEntries(manager, snapshot, specs, nil, nil, nil, nil, true)
 	if err != nil {
 		return err
 	}
@@ -2598,6 +2692,10 @@ func replayCatalogSwapCollectionsNativeBatches(
 		return manager.withCommandWALPublishCoordinatorForIntent(intent, func() error {
 			return db.PublishStagedCommandWALNoop(intent, false)
 		})
+	}
+	swapEntryMap, err = finalizeLegacySwapBackupIncarnationsWithSnapshot(snapshot, swapEntryMap, swapLoaded, nil)
+	if err != nil {
+		return err
 	}
 
 	read := func(key string) ([]byte, error) { return snapshot.GetAtRoot(token.SystemRootPageID, []byte(key)) }

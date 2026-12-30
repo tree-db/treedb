@@ -2239,6 +2239,7 @@ type nativeCatalogSwapPlan struct {
 	readExpectations  []txnCollectionFreshnessExpectation
 	txnBatches        []commitlog.CollectionTxnBatch
 	owner             *CollectionManager
+	backupRLSPolicies []RLSPolicy
 	rollbackBackupRLS *func()
 	installed         *[]CollectionSwapInstalledState
 	inputs            *[]nativeCatalogSwapInput
@@ -2380,7 +2381,7 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 			if *p.swapPlan.rollbackBackupRLS != nil {
 				(*p.swapPlan.rollbackBackupRLS)()
 			}
-			*p.swapPlan.rollbackBackupRLS = bindSwapBackupRLSPolicies(p.swapPlan.owner, p.swapPlan.swaps, installed)
+			*p.swapPlan.rollbackBackupRLS = bindSwapBackupRLSPoliciesWithCaptured(p.swapPlan.owner, p.swapPlan.swaps, installed, p.swapPlan.backupRLSPolicies)
 		}
 		swapNames := make(map[string]struct{}, 3*len(p.swapPlan.swaps))
 		for _, spec := range p.swapPlan.swaps {
@@ -2992,7 +2993,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	if swapPlan != nil {
 		var encErr error
 		payload, encErr = commitlog.EncodeCatalogSwapCollectionsWithTxnPayload(
-			swapSpecsToCommandWALEntries(swapPlan.swaps),
+			swapSpecsToCommandWALEntriesWithPolicies(swapPlan.swaps, swapPlan.backupRLSPolicies),
 			swapPlan.txnBatches,
 		)
 		if encErr != nil {

@@ -5000,3 +5000,274 @@ func TestCollectionManagerClose_ReleasesOwnedPrivateStagingReservations(t *testi
 		t.Fatalf("expected mgr3 startup reclamation to drop close_reclaim_stage, got err=%v", err)
 	}
 }
+
+func TestSwapCollections_LegacyBackupIncarnationSerializationReplayAndRLS(t *testing.T) {
+	t.Run("bind_rejects_zero_incarnation_enabled_rls", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, true)
+		defer cleanup()
+
+		tok := mgr.bindSwapBackupRLSPolicy("zero_inc_bak", RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant_id",
+		}, 0)
+		if tok != 0 {
+			t.Fatalf("bindSwapBackupRLSPolicy(enabled, inc=0) = %d, want 0", tok)
+		}
+		if pol := mgr.CollectionRLSPolicy("zero_inc_bak"); pol.Enabled {
+			t.Fatalf("expected zero-incarnation enabled backup RLS policy to be rejected, got %+v", pol)
+		}
+	})
+
+	t.Run("wal_replay_preserves_backup_incarnations", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			withTxn     bool
+			fenced      bool
+			allocBackup bool
+		}{
+			{name: "swaps_only_fenced", withTxn: false, fenced: true, allocBackup: true},
+			{name: "swaps_only_rls_only", withTxn: false, fenced: false, allocBackup: true},
+			{name: "with_txn_fenced", withTxn: true, fenced: true, allocBackup: true},
+			{name: "with_txn_rls_only", withTxn: true, fenced: false, allocBackup: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				// Seed base DB without Command-WAL, strip target's persisted
+				// incarnation to simulate a pre-incarnation legacy table, then
+				// enable Command-WAL v2 and append an unapplied V3 swap frame.
+				db1, err := backenddb.Open(backenddb.Options{
+					Dir:        dir,
+					Durability: backenddb.DurabilityDurable,
+				})
+				if err != nil {
+					t.Fatalf("backenddb.Open: %v", err)
+				}
+				mgr1 := NewCollectionManager(db1)
+				for _, cname := range []string{"preinc_t", "preinc_r", "preinc_dml"} {
+					if _, err := mgr1.CreateCollection(&CollectionMeta{
+						Name:    cname,
+						Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+					}); err != nil {
+						t.Fatalf("CreateCollection %s: %v", cname, err)
+					}
+				}
+				if _, _, err := db1.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+					return &systemTargetIterator{
+						entries: []systemTargetEntry{{
+							key:   []byte(nativeCatalogIncarnationPrefix + "preinc_t"),
+							flags: node.FlagTombstone,
+						}},
+					}, nil
+				}); err != nil {
+					t.Fatalf("strip preinc_t incarnation: %v", err)
+				}
+				snapBefore := db1.AcquireSnapshot()
+				rawNextBefore, foundBefore, err := getSystemValue(snapBefore, nativeCatalogNextIncarnationKey)
+				_ = snapBefore.Close()
+				if err != nil || !foundBefore {
+					t.Fatalf("read next incarnation before: found=%v err=%v", foundBefore, err)
+				}
+				nextBefore, err := nativeCatalogIdentityValue(rawNextBefore, true)
+				if err != nil {
+					t.Fatalf("decode next incarnation before: %v", err)
+				}
+				if err := mgr1.Close(); err != nil {
+					t.Fatalf("mgr1.Close: %v", err)
+				}
+				if err := db1.Close(); err != nil {
+					t.Fatalf("db1.Close: %v", err)
+				}
+				if err := saveCollectionCommandWALFormat(dir); err != nil {
+					t.Fatalf("saveCollectionCommandWALFormat: %v", err)
+				}
+				nextLSN := uint64(1)
+
+				swapEntry := commitlog.CatalogSwapCollectionEntry{
+					Target:                    "preinc_t",
+					Replacement:               "preinc_r",
+					Backup:                    "preinc_bak",
+					FenceBackupPrivateStaging: tc.fenced,
+					AllocateBackupIncarnation: tc.allocBackup,
+				}
+				var txnBatches []commitlog.CollectionTxnBatch
+				if tc.withTxn {
+					txnBatches = []commitlog.CollectionTxnBatch{{
+						Collection: "preinc_dml",
+						Puts: []commitlog.CollectionDocument{
+							{ID: []byte("k1"), Document: []byte(`{"v":"replayed"}`)},
+						},
+					}}
+				}
+				payload, err := commitlog.EncodeCatalogSwapCollectionsWithTxnPayload([]commitlog.CatalogSwapCollectionEntry{swapEntry}, txnBatches)
+				if err != nil {
+					t.Fatalf("EncodeCatalogSwapCollectionsWithTxnPayload: %v", err)
+				}
+				writeCollectionCommandWALFrame(t, dir, nextLSN, commitlog.CommandKindCatalogSwapCollections, commitlog.PayloadFormatCatalogSwapCollectionsV1, payload)
+
+				db2 := openCollectionCommandWALDB(t, dir)
+				defer func() { _ = db2.Close() }()
+
+				snapAfter := db2.AcquireSnapshot()
+				bakInc, err := loadLegacyCatalogIncarnation(snapAfter, "preinc_bak")
+				rawNextAfter, foundAfter, nextErr := getSystemValue(snapAfter, nativeCatalogNextIncarnationKey)
+				_ = snapAfter.Close()
+				if err != nil {
+					t.Fatalf("loadLegacyCatalogIncarnation(preinc_bak): %v", err)
+				}
+				if bakInc != nextBefore {
+					t.Fatalf("replayed backup incarnation = %d, want %d", bakInc, nextBefore)
+				}
+				if nextErr != nil || !foundAfter {
+					t.Fatalf("read next incarnation after replay: found=%v err=%v", foundAfter, nextErr)
+				}
+				nextAfter, err := nativeCatalogIdentityValue(rawNextAfter, true)
+				if err != nil || nextAfter != nextBefore+1 {
+					t.Fatalf("next incarnation after replay = (%d, %v), want %d", nextAfter, err, nextBefore+1)
+				}
+
+				mgr2 := NewCollectionManager(db2)
+				defer func() { _ = mgr2.Close() }()
+				if tc.fenced {
+					if _, err := mgr2.CollectionIncarnation("preinc_bak"); !errors.Is(err, ErrCollectionNotFound) {
+						t.Fatalf("expected fenced replayed backup to be reclaimed on manager startup, got err=%v", err)
+					}
+				} else {
+					gotInc, err := mgr2.CollectionIncarnation("preinc_bak")
+					if err != nil || gotInc != bakInc {
+						t.Fatalf("expected unfenced RLS backup to retain incarnation %d, got (%d, %v)", bakInc, gotInc, err)
+					}
+				}
+				if tc.withTxn {
+					dCol, err := mgr2.OpenCollection("preinc_dml")
+					if err != nil {
+						t.Fatalf("OpenCollection preinc_dml: %v", err)
+					}
+					raw, err := dCol.Get([]byte("k1"))
+					if err != nil || !bytes.Contains(raw, []byte(`"replayed"`)) {
+						t.Fatalf("preinc_dml[k1] = (%q, %v), want replayed", raw, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent_create_and_preincarnation_swap_distinct_incarnations", func(t *testing.T) {
+		mgr, _, cleanup := openSwapTestManager(t, true)
+		defer cleanup()
+
+		const iters = 8
+		for i := 0; i < iters; i++ {
+			tName := fmt.Sprintf("conc_t_%d", i)
+			rName := fmt.Sprintf("conc_r_%d", i)
+			for _, n := range []string{tName, rName} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    n,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", n, err)
+				}
+			}
+			if _, _, err := mgr.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+				return &systemTargetIterator{
+					entries: []systemTargetEntry{{
+						key:   []byte(nativeCatalogIncarnationPrefix + tName),
+						flags: node.FlagTombstone,
+					}},
+				}, nil
+			}); err != nil {
+				t.Fatalf("strip incarnation %s: %v", tName, err)
+			}
+		}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2*iters)
+		bakIncs := make([]uint64, iters)
+		for i := 0; i < iters; i++ {
+			i := i
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+					Target:                    fmt.Sprintf("conc_t_%d", i),
+					Replacement:               fmt.Sprintf("conc_r_%d", i),
+					Backup:                    fmt.Sprintf("conc_b_%d", i),
+					FenceBackupPrivateStaging: true,
+				}})
+				if err != nil || !res.Published || len(res.Installed) != 1 {
+					errCh <- fmt.Errorf("SwapCollections(%d): res=%+v err=%v", i, res, err)
+					return
+				}
+				bakIncs[i] = res.Installed[0].BackupIncarnation()
+				if l := res.Installed[0].BackupLease(); l != nil {
+					l.Release()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				var lastErr error
+				for attempt := 0; attempt < 32; attempt++ {
+					_, lastErr = mgr.CreateCollection(&CollectionMeta{
+						Name:    fmt.Sprintf("conc_other_%d", i),
+						Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+					})
+					if lastErr == nil {
+						return
+					}
+					if !strings.Contains(lastErr.Error(), "concurrent modification detected") {
+						break
+					}
+				}
+				errCh <- fmt.Errorf("CreateCollection(conc_other_%d): %w", i, lastErr)
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+
+		snap := mgr.db.AcquireSnapshot()
+		defer func() { _ = snap.Close() }()
+		rawNext, found, err := getSystemValue(snap, nativeCatalogNextIncarnationKey)
+		if err != nil || !found {
+			t.Fatalf("read next incarnation: found=%v err=%v", found, err)
+		}
+		nextInc, err := nativeCatalogIdentityValue(rawNext, true)
+		if err != nil {
+			t.Fatalf("decode next incarnation: %v", err)
+		}
+		seen := make(map[uint64]string)
+		checkUnique := func(name string, inc uint64) {
+			t.Helper()
+			if inc == 0 {
+				t.Fatalf("%s has zero incarnation", name)
+			}
+			if inc >= nextInc {
+				t.Fatalf("%s incarnation %d >= nextInc %d", name, inc, nextInc)
+			}
+			if prev, dup := seen[inc]; dup {
+				t.Fatalf("duplicate incarnation %d shared by %s and %s", inc, prev, name)
+			}
+			seen[inc] = name
+		}
+		for i := 0; i < iters; i++ {
+			bName := fmt.Sprintf("conc_b_%d", i)
+			bInc, err := loadLegacyCatalogIncarnation(snap, bName)
+			if err != nil {
+				t.Fatalf("loadLegacyCatalogIncarnation(%s): %v", bName, err)
+			}
+			if bInc != bakIncs[i] {
+				t.Fatalf("%s persisted inc=%d != installed inc=%d", bName, bInc, bakIncs[i])
+			}
+			checkUnique(bName, bInc)
+
+			oName := fmt.Sprintf("conc_other_%d", i)
+			oInc, err := loadLegacyCatalogIncarnation(snap, oName)
+			if err != nil {
+				t.Fatalf("loadLegacyCatalogIncarnation(%s): %v", oName, err)
+			}
+			checkUnique(oName, oInc)
+		}
+	})
+}

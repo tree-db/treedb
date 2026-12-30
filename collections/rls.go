@@ -410,6 +410,12 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 		return 0
 	}
 	norm := normalizeRLSPolicy(policy)
+	if norm.Enabled && incarnation == 0 {
+		// Cleanup and reverse-swap restoration match temporary backup bindings
+		// strictly by nonzero incarnation, so never install an enabled
+		// temporary policy without a persisted incarnation.
+		return 0
+	}
 	db := m.rawBackendDB()
 	var oldInc uint64
 	m.rlsMu.Lock()

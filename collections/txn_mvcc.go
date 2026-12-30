@@ -11679,6 +11679,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			readExpectations:  readOnlyExps,
 			txnBatches:        swapTxnBatches,
 			owner:             tx.manager,
+			backupRLSPolicies: captureSwapBackupRLSPolicies(tx.manager, swapState.swaps),
 			rollbackBackupRLS: &rollbackBackupRLS,
 			installed:         &swapInstalled,
 			inputs:            &swapInputs,
@@ -12472,10 +12473,11 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 	}
 
 	var (
-		swapEntryMap      map[string]systemTargetEntry
-		swapLoaded        []legacySwapLoaded
-		swapInstalled     []CollectionSwapInstalledState
-		rollbackBackupRLS = func() {}
+		swapEntryMap           map[string]systemTargetEntry
+		swapLoaded             []legacySwapLoaded
+		swapInstalled          []CollectionSwapInstalledState
+		capturedBackupPolicies []RLSPolicy
+		rollbackBackupRLS      = func() {}
 	)
 	if swapState != nil {
 		var readOnlyExps []txnCollectionFreshnessExpectation
@@ -12490,6 +12492,9 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				}
 			}
 		}
+		if replayIntent == nil {
+			capturedBackupPolicies = captureSwapBackupRLSPolicies(m, swapState.swaps)
+		}
 		var swapNoop bool
 		var swapErr error
 		swapEntryMap, swapLoaded, swapInstalled, swapNoop, swapErr = loadAndBuildLegacySwapEntries(
@@ -12499,6 +12504,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			swapState.expectations,
 			nil,
 			readOnlyExps,
+			capturedBackupPolicies,
 			replayIntent != nil,
 		)
 		if swapErr != nil {
@@ -12515,7 +12521,6 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			return nil
 		}
 		if replayIntent == nil {
-			rollbackBackupRLS = bindSwapBackupRLSPolicies(m, swapState.swaps, swapInstalled)
 			defer func() {
 				if !swapState.result.Published && !swapState.result.Ambiguous {
 					rollbackBackupRLS()
@@ -12601,8 +12606,16 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		if swapState == nil {
 			return buildSystemDeltaIterator(updates)
 		}
-		merged := make(map[string]systemTargetEntry, len(swapEntryMap)+len(updates))
-		for k, entry := range swapEntryMap {
+		finalSwapMap, incErr := finalizeLegacySwapBackupIncarnations(m.db, swapEntryMap, swapLoaded, swapInstalled)
+		if incErr != nil {
+			return nil, incErr
+		}
+		if replayIntent == nil {
+			rollbackBackupRLS()
+			rollbackBackupRLS = bindSwapBackupRLSPoliciesWithCaptured(m, swapState.swaps, swapInstalled, capturedBackupPolicies)
+		}
+		merged := make(map[string]systemTargetEntry, len(finalSwapMap)+len(updates))
+		for k, entry := range finalSwapMap {
 			merged[k] = entry
 		}
 		for k, v := range updates {
@@ -12626,7 +12639,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		if intent == nil {
 			if swapState != nil {
 				payload, err := commitlog.EncodeCatalogSwapCollectionsWithTxnPayload(
-					swapSpecsToCommandWALEntries(swapState.swaps),
+					swapSpecsToCommandWALEntriesWithPolicies(swapState.swaps, capturedBackupPolicies),
 					txnBatches,
 				)
 				if err != nil {
@@ -12667,23 +12680,29 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		}
 		if len(allOrdered) == 0 && swapState != nil {
 			if intent != nil {
-				publishErr = m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+				publishErr = retryOrderedRootPublishConflict(func() error {
+					return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+						var pubErr error
+						newSystemRoot, newRootIDs, pubErr = m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+							nil,
+							nil,
+							intent,
+							func(_ backenddb.CommandWALPublishContext, rIDs []uint64) (iterator.UnsafeIterator, error) {
+								return buildSystemDelta(rIDs)
+							},
+						)
+						return pubErr
+					})
+				})
+			} else {
+				publishErr = retryOrderedRootPublishConflict(func() error {
 					var pubErr error
-					newSystemRoot, newRootIDs, pubErr = m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+					newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(
 						nil,
-						nil,
-						intent,
-						func(_ backenddb.CommandWALPublishContext, rIDs []uint64) (iterator.UnsafeIterator, error) {
-							return buildSystemDelta(rIDs)
-						},
+						buildSystemDelta,
 					)
 					return pubErr
 				})
-			} else {
-				newSystemRoot, newRootIDs, publishErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(
-					nil,
-					buildSystemDelta,
-				)
 			}
 		} else if intent != nil {
 			publishErr = retryOrderedRootPublishConflict(func() error {

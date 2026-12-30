@@ -13,6 +13,8 @@ const (
 	catalogSwapCollectionEntryHeaderSize    = 4 + 4 + 4
 	catalogSwapCollectionEntryHeaderSizeV3  = 4 + 4 + 4 + 1
 	catalogSwapEntryFlagFenceBackup         = uint8(1 << 0)
+	catalogSwapEntryFlagAllocateBackupInc   = uint8(1 << 1)
+	catalogSwapEntryFlagMask                = catalogSwapEntryFlagFenceBackup | catalogSwapEntryFlagAllocateBackupInc
 )
 
 // CatalogSwapCollectionEntry describes one atomic replacement within
@@ -24,6 +26,7 @@ type CatalogSwapCollectionEntry struct {
 	Replacement               string
 	Backup                    string
 	FenceBackupPrivateStaging bool
+	AllocateBackupIncarnation bool
 }
 
 // CatalogSwapCollectionsPayload is the deterministic payload for
@@ -60,7 +63,7 @@ func validateCatalogSwapEntries(swaps []CatalogSwapCollectionEntry) error {
 			if !addName(s.Backup) {
 				return ErrCorrupt
 			}
-		} else if s.FenceBackupPrivateStaging {
+		} else if s.FenceBackupPrivateStaging || s.AllocateBackupIncarnation {
 			return ErrCorrupt
 		}
 	}
@@ -110,7 +113,7 @@ func EncodeCatalogSwapCollectionsWithTxnPayload(swaps []CatalogSwapCollectionEnt
 	}
 	hasFlags := false
 	for _, s := range swaps {
-		if s.FenceBackupPrivateStaging {
+		if s.FenceBackupPrivateStaging || s.AllocateBackupIncarnation {
 			hasFlags = true
 			break
 		}
@@ -177,6 +180,9 @@ func EncodeCatalogSwapCollectionsWithTxnPayload(swaps []CatalogSwapCollectionEnt
 			if s.FenceBackupPrivateStaging {
 				flags |= catalogSwapEntryFlagFenceBackup
 			}
+			if s.AllocateBackupIncarnation {
+				flags |= catalogSwapEntryFlagAllocateBackupInc
+			}
 			out[off] = flags
 			off++
 		}
@@ -235,7 +241,7 @@ func DecodeCatalogSwapCollectionsPayload(payload []byte) (CatalogSwapCollections
 		if version == catalogSwapCollectionsPayloadVersionV3 {
 			flags = payload[off]
 			off++
-			if flags&^catalogSwapEntryFlagFenceBackup != 0 {
+			if flags&^catalogSwapEntryFlagMask != 0 {
 				return CatalogSwapCollectionsPayload{}, ErrCorrupt
 			}
 		}
@@ -254,6 +260,7 @@ func DecodeCatalogSwapCollectionsPayload(payload []byte) (CatalogSwapCollections
 			Replacement:               repl,
 			Backup:                    backup,
 			FenceBackupPrivateStaging: flags&catalogSwapEntryFlagFenceBackup != 0,
+			AllocateBackupIncarnation: flags&catalogSwapEntryFlagAllocateBackupInc != 0,
 		})
 	}
 	if err := validateCatalogSwapEntries(swaps); err != nil {

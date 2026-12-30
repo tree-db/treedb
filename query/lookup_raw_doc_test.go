@@ -3,6 +3,7 @@ package query_test
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -627,6 +628,148 @@ func TestLookupSpec_BSONRawDocFieldsOrderAndSignedDecimal128(t *testing.T) {
 		}
 		if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindString || res.Rows[0].Values[0].AsString() != "alpha" {
 			t.Fatalf("got %+v, want [alpha]", res.Rows)
+		}
+	})
+
+	// 3. Nested BSON container with native Binary + fractional Decimal128 must
+	//    preserve native Binary subtype while falling back to Extended JSON
+	//    only for the unsupported Decimal128 leaf across ALL lookup strategies
+	//    (scan, secondary index, primary-key _id) for both full and ForeignFields
+	//    projections; scaled uint64 Decimal128 (9223372036854775809.0), signed
+	//    Decimal128 (-42), and non-finite Double (+Inf) must stay native on raw
+	//    BSON JSON_EXTRACT while explicit $numberDecimal paths keep Extended JSON.
+	t.Run("nested_leaf_fallback_projected_strategies_and_scaled_decimal128", func(t *testing.T) {
+		fracDec, err := bson.ParseDecimal128("12.34")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(12.34): %v", err)
+		}
+		scaledU64, err := bson.ParseDecimal128("9223372036854775809.0")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(scaled u64): %v", err)
+		}
+		unscaledU64, err := bson.ParseDecimal128("9223372036854775809")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(unscaled u64): %v", err)
+		}
+		signedDec, err := bson.ParseDecimal128("-42")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(-42): %v", err)
+		}
+
+		for _, strat := range []string{"scan", "indexed", "pk"} {
+			t.Run(strat, func(t *testing.T) {
+				lName := "leaf_l_" + strat
+				rName := "leaf_r_" + strat
+				if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+					Name:    lName,
+					Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", lName, err)
+				}
+				if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+					Name:    rName,
+					Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", rName, err)
+				}
+				lc, _ := mgr.OpenCollection(lName)
+				rc, _ := mgr.OpenCollection(rName)
+				if strat == "indexed" {
+					if _, err := rc.CreateIndex(collections.IndexDefinition{Name: "idx_k", Field: "k"}); err != nil {
+						t.Fatalf("CreateIndex: %v", err)
+					}
+				}
+				lDoc, err := bson.Marshal(bson.D{{Key: "k", Value: "r1"}})
+				if err != nil {
+					t.Fatalf("marshal lDoc: %v", err)
+				}
+				if _, err := lc.Insert([]byte("l1"), lDoc); err != nil {
+					t.Fatalf("insert l1: %v", err)
+				}
+				rDoc, err := bson.Marshal(bson.D{
+					{Key: "_id", Value: "r1"},
+					{Key: "k", Value: "r1"},
+					{Key: "meta", Value: bson.D{
+						{Key: "bin", Value: bson.Binary{Subtype: 0x05, Data: []byte("abc")}},
+						{Key: "dec", Value: fracDec},
+					}},
+					{Key: "u_scaled", Value: scaledU64},
+					{Key: "u_plain", Value: unscaledU64},
+					{Key: "neg", Value: signedDec},
+					{Key: "inf", Value: math.Inf(1)},
+				})
+				if err != nil {
+					t.Fatalf("marshal rDoc: %v", err)
+				}
+				if _, err := rc.Insert([]byte("r1"), rDoc); err != nil {
+					t.Fatalf("insert r1: %v", err)
+				}
+				foreignKey := "k"
+				if strat == "pk" {
+					foreignKey = "_id"
+				}
+				for _, foreignFields := range [][]string{nil, {"meta"}} {
+					plan := query.QueryPlan{
+						CollectionName: lName,
+						Lookup: &query.LookupSpec{
+							ForeignCollection: rName,
+							LocalField:        "k",
+							ForeignField:      foreignKey,
+							As:                "r",
+							ForeignFields:     foreignFields,
+							RawDocAs:          "raw",
+							RawBSONDocAs:      "raw_bson",
+							JoinKind:          query.JoinInner,
+						},
+						PostProject: []query.NamedExpr{
+							{Name: "bin", Expr: query.Call("JSON_EXTRACT", query.Field("r"), query.Lit(query.StringValue("$.meta.bin")))},
+							{Name: "dec", Expr: query.Call("JSON_EXTRACT", query.Field("r"), query.Lit(query.StringValue("$.meta.dec.$numberDecimal")))},
+							{Name: "raw_bin", Expr: query.Call("JSON_EXTRACT", query.Field("raw"), query.Lit(query.StringValue("$.meta.bin")))},
+							{Name: "u_scaled", Expr: query.Call("JSON_EXTRACT_RAW_BSON", query.Field("raw_bson"), query.Lit(query.StringValue("$.u_scaled")))},
+							{Name: "u_plain", Expr: query.Call("JSON_EXTRACT_RAW_BSON", query.Field("raw_bson"), query.Lit(query.StringValue("$.u_plain")))},
+							{Name: "u_wrap", Expr: query.Call("JSON_EXTRACT_RAW_BSON", query.Field("raw_bson"), query.Lit(query.StringValue("$.u_scaled.$numberDecimal")))},
+							{Name: "neg", Expr: query.Call("JSON_EXTRACT_RAW_BSON", query.Field("raw_bson"), query.Lit(query.StringValue("$.neg")))},
+							{Name: "inf", Expr: query.Call("JSON_EXTRACT_RAW_BSON", query.Field("raw_bson"), query.Lit(query.StringValue("$.inf")))},
+						},
+					}
+					cp, err := query.Compile(lc, mgr, plan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+					if err != nil {
+						t.Fatalf("Compile (%s, ff=%v): %v", strat, foreignFields, err)
+					}
+					res, err := cp.Execute(ctx)
+					if err != nil {
+						t.Fatalf("Execute (%s, ff=%v): %v", strat, foreignFields, err)
+					}
+					if len(res.Rows) != 1 {
+						t.Fatalf("rows (%s, ff=%v) = %d, want 1", strat, foreignFields, len(res.Rows))
+					}
+					vals := res.Rows[0].Values
+					if vals[0].Kind != query.KindBytes || vals[0].I64 != 0x05 || string(vals[0].Bytes) != "abc" {
+						t.Fatalf("r.meta.bin (%s, ff=%v) = %#v, want KindBytes subtype=5 'abc'", strat, foreignFields, vals[0])
+					}
+					if vals[1].Kind != query.KindString || vals[1].AsString() != "12.34" {
+						t.Fatalf("r.meta.dec.$numberDecimal (%s, ff=%v) = %#v, want '12.34'", strat, foreignFields, vals[1])
+					}
+					if vals[2].Kind != query.KindBytes || vals[2].I64 != 0x05 || string(vals[2].Bytes) != "abc" {
+						t.Fatalf("raw.meta.bin (%s, ff=%v) = %#v, want KindBytes subtype=5 'abc'", strat, foreignFields, vals[2])
+					}
+					if vals[3].Kind != query.KindUint64 || vals[3].U64 != 9223372036854775809 {
+						t.Fatalf("u_scaled = %#v, want uint64(9223372036854775809)", vals[3])
+					}
+					if vals[4].Kind != query.KindUint64 || vals[4].U64 != 9223372036854775809 {
+						t.Fatalf("u_plain = %#v, want uint64(9223372036854775809)", vals[4])
+					}
+					if vals[5].Kind != query.KindString || vals[5].AsString() != "9223372036854775809.0" {
+						t.Fatalf("u_wrap = %#v, want '9223372036854775809.0'", vals[5])
+					}
+					if vals[6].Kind != query.KindInt64 || vals[6].I64 != -42 {
+						t.Fatalf("neg = %#v, want int64(-42)", vals[6])
+					}
+					if vals[7].Kind != query.KindObject {
+						t.Fatalf("inf = %#v, want relaxed ExtJSON $numberDouble object", vals[7])
+					}
+				}
+			})
 		}
 	})
 }

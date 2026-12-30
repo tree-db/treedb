@@ -5552,5 +5552,31 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if dArrow != "20" || dExtract != "20" {
 			t.Fatalf("derived real _doc got (%q, %q), want (20, 20)", dArrow, dExtract)
 		}
+
+		// 4. Materialized GROUP BY t._doc on a BSON collection whose rows have
+		//    equal stored `_doc` fields (`{"x":20}`) and different top-level `x`
+		//    values (`10` vs `30`) must keep JSON_EXTRACT(t._doc, '$.x') bound to
+		//    the grouped stored `_doc` key (20), NOT the first row's whole doc.
+		bRaw2, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(2)},
+			{Key: "x", Value: int64(30)},
+			{Key: "_doc", Value: bson.D{{Key: "x", Value: int64(20)}}},
+		})
+		if err != nil {
+			t.Fatalf("marshal bRaw2: %v", err)
+		}
+		if _, err := brCol.Insert([]byte("b2"), bRaw2); err != nil {
+			t.Fatalf("insert b2: %v", err)
+		}
+		var grpVal string
+		var grpCnt, grpRN int64
+		if err := db.QueryRow(
+			`SELECT JSON_EXTRACT(p._doc, '$.x'), COUNT(*), ROW_NUMBER() OVER () FROM ar_qdoc_bson_r p GROUP BY p._doc`,
+		).Scan(&grpVal, &grpCnt, &grpRN); err != nil {
+			t.Fatalf("grouped window JSON_EXTRACT(p._doc, '$.x'): %v", err)
+		}
+		if grpVal != "20" || grpCnt != 2 {
+			t.Fatalf("grouped window JSON_EXTRACT(p._doc, '$.x') = (%q, cnt=%d), want (\"20\", cnt=2)", grpVal, grpCnt)
+		}
 	})
 }

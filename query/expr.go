@@ -1463,16 +1463,15 @@ func extractRawBSONJSONPath(rawDoc []byte, parts []string, arena *ByteArena, mon
 			return extractRawBSONJSONPathExtJSONFallback(rawDoc, parts, arena)
 		}
 	}
-	// Preserve native BSON Binary subtypes and exact uint64 Decimal128 values
-	// at the leaf (SQL stores uint64 > MaxInt64 as BSON Decimal128), while
-	// matching relaxed Extended JSON for other Decimal128 values and explicit
-	// "$numberDecimal" member paths (which already took the fallback above).
+	// Preserve native BSON Binary subtypes and exact integer Decimal128 values
+	// (int64 and uint64) at the leaf, while matching relaxed Extended JSON for
+	// non-finite doubles (NaN/Infinity — preserving streaming vs materialized
+	// parity), fractional/out-of-range Decimal128, and explicit wrapper paths
+	// (e.g. "$numberDecimal"/"$numberDouble", which already took the fallback above).
 	if cur.Type == bsoncore.TypeBinary || cur.Type == bsoncore.TypeDecimal128 || bsonCoreValueMatchesRelaxedExtJSON(cur) {
 		v, err := bsonCoreValueToQueryValueOpts(cur, arena, mongoMode)
 		if err == nil {
-			if cur.Type != bsoncore.TypeDecimal128 || v.Kind == KindUint64 {
-				return v, nil
-			}
+			return v, nil
 		} else if !errors.Is(err, ErrUnsupportedPlan) {
 			return v, err
 		}

@@ -7228,20 +7228,26 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		kName := fmt.Sprintf("__grp_%d", i)
 		rawBSONSlot := -1
 		if id, ok := ge.(*IdentExpr); ok {
+			slot, subParts, resolved := src.resolveIdentParts(id)
 			if len(id.Parts) == 1 {
 				base := id.Parts[0]
 				if isRoot, isDoc := src.resolveMemJSONTarget(base); isRoot || isDoc {
-					prefix := ""
-					if isRoot {
-						prefix = base
-					}
-					if bs, ok := src.resolveSyntheticBSONDocSlot(prefix); ok {
-						rawBSONSlot = bs
+					isSyntheticKey := (!resolved && isRoot) || (resolved && len(subParts) == 0 && slot < len(src.syntheticDocCols) && src.syntheticDocCols[slot])
+					if isSyntheticKey {
+						prefix := ""
+						if isRoot {
+							prefix = base
+						}
+						if bs, ok := src.resolveSyntheticBSONDocSlot(prefix); ok {
+							rawBSONSlot = bs
+						}
 					}
 				}
 			} else if len(id.Parts) >= 2 && id.Parts[len(id.Parts)-1] == "_doc" {
-				if bs, ok := src.resolveQualifiedSyntheticBSONDocSlot(id); ok {
-					rawBSONSlot = bs
+				if docSlot, hasDoc := src.resolveQualifiedSyntheticDocSlot(id); hasDoc && resolved && len(subParts) == 0 && slot == docSlot {
+					if bs, ok := src.resolveQualifiedSyntheticBSONDocSlot(id); ok {
+						rawBSONSlot = bs
+					}
 				}
 			}
 		}

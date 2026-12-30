@@ -362,8 +362,12 @@ func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMod
 				return Uint64Value(u), nil
 			}
 			if r, rok := new(big.Rat).SetString(ds); rok && r.IsInt() {
-				if num := r.Num(); num.IsInt64() {
+				num := r.Num()
+				if num.IsInt64() {
 					return Int64Value(num.Int64()), nil
+				}
+				if num.IsUint64() {
+					return Uint64Value(num.Uint64()), nil
 				}
 			}
 		}
@@ -447,13 +451,49 @@ func decodeDocumentAsObject(
 }
 
 func bsonCoreValueToLookupRawDocValue(rv bsoncore.Value, decodeExtJSON bool) (Value, error) {
-	qv, err := bsonCoreValueToQueryValueOpts(rv, nil, decodeExtJSON)
+	return bsonCoreValueToLookupRawDocValueWithArena(rv, nil, decodeExtJSON)
+}
+
+func bsonCoreValueToLookupRawDocValueWithArena(rv bsoncore.Value, arena *ByteArena, decodeExtJSON bool) (Value, error) {
+	switch rv.Type {
+	case bsoncore.TypeArray:
+		arr, _ := rv.ArrayOK()
+		vals, err := arr.Values()
+		if err != nil {
+			return NullValue(), err
+		}
+		elems := make([]Value, len(vals))
+		for i, ev := range vals {
+			qv, err := bsonCoreValueToLookupRawDocValueWithArena(ev, arena, decodeExtJSON)
+			if err != nil {
+				return Value{}, err
+			}
+			elems[i] = qv
+		}
+		return ArrayValue(elems), nil
+	case bsoncore.TypeEmbeddedDocument:
+		sub, _ := rv.DocumentOK()
+		elems, err := sub.Elements()
+		if err != nil {
+			return NullValue(), err
+		}
+		kv := make([]Value, 0, len(elems)*2)
+		for _, el := range elems {
+			qv, err := bsonCoreValueToLookupRawDocValueWithArena(el.Value(), arena, decodeExtJSON)
+			if err != nil {
+				return Value{}, err
+			}
+			kv = append(kv, StringValue(el.Key()), qv)
+		}
+		return ObjectValue(kv), nil
+	}
+	qv, err := bsonCoreValueToQueryValueOpts(rv, arena, decodeExtJSON)
 	if err == nil || decodeExtJSON || !errors.Is(err, ErrUnsupportedPlan) {
 		return qv, err
 	}
-	// Preserve unsupported BSON member types (e.g. fractional Decimal128) as
-	// relaxed Extended JSON in SQL raw-doc slots so unrelated BSON members do
-	// not abort lookup JSON_EXTRACT queries on other fields.
+	// Preserve unsupported BSON leaf types (e.g. fractional Decimal128) as
+	// relaxed Extended JSON in SQL lookup/raw-doc slots without downgrading
+	// sibling native leaves inside the same container.
 	wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", rv))
 	extJSON, mErr := bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
 	if mErr != nil {
@@ -463,7 +503,35 @@ func bsonCoreValueToLookupRawDocValue(rv bsoncore.Value, decodeExtJSON bool) (Va
 	if gErr != nil {
 		return NullValue(), nil
 	}
-	return parseJSONParserValue(raw, dt, nil)
+	return parseJSONParserValue(raw, dt, arena)
+}
+
+func extractLookupStructuredFieldValue(
+	format collections.DocumentFormat,
+	rawDoc []byte,
+	fieldPath string,
+	mat *collections.StoredDocumentJSONMaterializer,
+	scratch *ExecutorScratch,
+	decodeExtJSON bool,
+) (Value, error) {
+	if format != collections.DocumentFormatBSON {
+		return extractStructuredFieldValue(format, rawDoc, fieldPath, mat, scratch, decodeExtJSON)
+	}
+	if len(rawDoc) == 0 {
+		return MissingValue(), nil
+	}
+	parts, err := collections.SplitEscapedFieldPath(fieldPath)
+	if err != nil {
+		parts = splitUnnestPath(fieldPath)
+	}
+	if len(parts) == 0 {
+		return MissingValue(), nil
+	}
+	rv, err := bsoncore.Document(rawDoc).LookupErr(parts...)
+	if err != nil {
+		return MissingValue(), nil
+	}
+	return bsonCoreValueToLookupRawDocValueWithArena(rv, &scratch.RowArena, decodeExtJSON)
 }
 
 func decodeDocumentAsObjectOpts(
@@ -830,7 +898,7 @@ func (cp *CompiledPlan) applyLookup(
 				for fi, fn := range spec.ForeignFields {
 					var fv Value
 					if scratch.Projected[fi].Kind == collections.ProjectedScalarOther {
-						fv, err = extractStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						fv, err = extractLookupStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
 							return nil, err
 						}
@@ -1005,7 +1073,7 @@ func (cp *CompiledPlan) applyLookup(
 								docLoaded = true
 							}
 							if docFound && len(scratch.DocBuf) > 0 {
-								fv, err = extractStructuredFieldValue(rowFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+								fv, err = extractLookupStructuredFieldValue(rowFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 								if err != nil {
 									return nil, err
 								}
@@ -1277,7 +1345,7 @@ func (cp *CompiledPlan) applyLookup(
 						for fi, fn := range spec.ForeignFields {
 							var fv Value
 							if scratch.Projected[fi+1].Kind == collections.ProjectedScalarOther {
-								fv, err = extractStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+								fv, err = extractLookupStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 								if err != nil {
 									return err
 								}

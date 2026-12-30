@@ -41,7 +41,7 @@ func TestCOWSemanticCleanupGuardDrainBatch(t *testing.T) {
 					t.Fatalf("record %d did not finish/refund exactly once", i)
 				}
 			}
-			if c.semanticHead != nil || c.semanticTail != nil || c.semanticFailed != nil || c.semanticRunning || c.semanticCompleted != uint64(tc.n) || c.semanticEnqueued != uint64(tc.n) {
+			if c.semanticHead != nil || c.semanticTail != nil || c.semanticFailed != nil || c.semanticRunning || c.semanticCompleted.Load() != uint64(tc.n) || c.semanticEnqueued != uint64(tc.n) {
 				t.Fatal("drain lost original queue/frontier state")
 			}
 			if after := c.budget.Stats(); after.ExternalBytes != before.ExternalBytes || after.ReservedBytes != before.ReservedBytes {

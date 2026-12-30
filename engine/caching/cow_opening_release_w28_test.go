@@ -361,8 +361,8 @@ func TestSemanticCleanupBatchedDrain(t *testing.T) {
 		if c.semanticFailed != &states[failIdx].cleanup {
 			t.Fatal("failed record not parked on semanticFailed")
 		}
-		if c.semanticCompleted != total || c.semanticEnqueued != total {
-			t.Fatalf("frontier mismatch: completed=%d enqueued=%d want %d", c.semanticCompleted, c.semanticEnqueued, total)
+		if c.semanticCompleted.Load() != total || c.semanticEnqueued != total {
+			t.Fatalf("frontier mismatch: completed=%d enqueued=%d want %d", c.semanticCompleted.Load(), c.semanticEnqueued, total)
 		}
 		if after := c.budget.Stats(); after.ExternalBytes != before.ExternalBytes+failedCharge {
 			t.Fatalf("expected only failed record retained: before=%d failedCharge=%d after=%d", before.ExternalBytes, failedCharge, after.ExternalBytes)
@@ -513,7 +513,7 @@ func TestSemanticCleanupConcurrentDrainAndCloseNoOwnershipRace(t *testing.T) {
 		}
 		c.semanticMu.Lock()
 		head, failed, running := c.semanticHead, c.semanticFailed, c.semanticRunning
-		completed, enqueued := c.semanticCompleted, c.semanticEnqueued
+		completed, enqueued := c.semanticCompleted.Load(), c.semanticEnqueued
 		poisoned := c.prefix != nil && c.prefix.AcceptedCleanupFailed()
 		c.semanticMu.Unlock()
 		if head != nil || failed != nil || running || poisoned || completed != enqueued {
@@ -557,7 +557,7 @@ func TestSemanticCleanupPerRecordProgress(t *testing.T) {
 	}
 
 	c.semanticMu.Lock()
-	completedWhileBlocked := c.semanticCompleted
+	completedWhileBlocked := c.semanticCompleted.Load()
 	c.semanticMu.Unlock()
 	if completedWhileBlocked != 1 {
 		close(r1Release)
@@ -572,7 +572,7 @@ func TestSemanticCleanupPerRecordProgress(t *testing.T) {
 		t.Fatal("timed out waiting for drain completion")
 	}
 	c.semanticMu.Lock()
-	finalCompleted := c.semanticCompleted
+	finalCompleted := c.semanticCompleted.Load()
 	c.semanticMu.Unlock()
 	if finalCompleted != 2 {
 		t.Fatalf("final semanticCompleted=%d want 2", finalCompleted)
@@ -717,7 +717,7 @@ func TestSemanticCleanupPanicUnwindRestoresSuffixAndReleasesGuard(t *testing.T) 
 			s0.calls, s1.calls, s2.calls, s3.calls)
 	}
 	c.semanticMu.Lock()
-	head, running, completed, enqueued := c.semanticHead, c.semanticRunning, c.semanticCompleted, c.semanticEnqueued
+	head, running, completed, enqueued := c.semanticHead, c.semanticRunning, c.semanticCompleted.Load(), c.semanticEnqueued
 	c.semanticMu.Unlock()
 	if head != nil || running || completed != 4 || enqueued != 4 {
 		t.Fatalf("invalid post-drain state: head=%v running=%t completed=%d enqueued=%d",

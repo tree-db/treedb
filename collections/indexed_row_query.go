@@ -211,6 +211,7 @@ type IndexedRowQueryDiagnostics struct {
 	IndexCandidates    int64
 	IntersectedDocs    int64
 	RowsFetched        int64
+	DocsScanned        int64
 	PointerSortedReads int64
 }
 
@@ -1137,6 +1138,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			break
 		}
 	}
+	res.Diagnostics.DocsScanned = int64(totalResolved)
 	return res, orderKeys, nil
 }
 
@@ -1596,6 +1598,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 			break
 		}
 	}
+	res.Diagnostics.DocsScanned = int64(totalResolved)
 	return res, orderKeys, nil
 }
 

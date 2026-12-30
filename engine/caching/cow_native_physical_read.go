@@ -569,6 +569,10 @@ func (b *cowBackendBasis) nativeValueAtPointerInto(cache *cowCache, provider cow
 
 func (b *cowBackendBasis) nativeValueAtPointerWithMaxValueBytes(cache *cowCache, provider cowDictionaryReadProvider, ptr page.ValuePtr, maxValueBytes uint64, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
 	limit := cache.budget.Limits().MaxInFlightBytes
+	// Keep workspace/dictionary admission on cache-budget limits so a small
+	// document compressed with a larger dictionary is never falsely rejected;
+	// apply the caller's maxValueBytes cap strictly to value inspection/cache checks.
+	cacheLimits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
 	valLimit := limit
 	if maxValueBytes > 0 && maxValueBytes < valLimit {
 		valLimit = maxValueBytes
@@ -581,7 +585,7 @@ func (b *cowBackendBasis) nativeValueAtPointerWithMaxValueBytes(cache *cowCache,
 			recordLimit = valLimit + valuelog.HeaderSize
 		}
 	}
-	limits := valuelog.COWReadLimits{MaxRecordBytes: recordLimit, MaxRawBytes: rawLimit, MaxValueBytes: valLimit}
+	inspectLimits := valuelog.COWReadLimits{MaxRecordBytes: recordLimit, MaxRawBytes: rawLimit, MaxValueBytes: valLimit}
 	// Acquire lane 0 first (preserving single-goroutine lane-0 affinity), then
 	// spill to warm/admittable physicalSlots for ALL value-log records (both
 	// block-compressed and dictionary-compressed) so concurrent readers reuse
@@ -589,11 +593,11 @@ func (b *cowBackendBasis) nativeValueAtPointerWithMaxValueBytes(cache *cowCache,
 	if mu, slotReader, ok := cache.tryLockPhysicalLane(cowValuePtrStripe(ptr)); ok {
 		defer mu.Unlock()
 		fresh := *slotReader == nil
-		w, err := cache.physicalWorkspaceSlotLocked(slotReader, limits)
+		w, err := cache.physicalWorkspaceSlotLocked(slotReader, cacheLimits)
 		if err != nil {
 			return nil, err
 		}
-		owned, err := b.readNativeValueWithWorkspace(cache, w, provider, ptr, dst, useDst, admitOutput)
+		owned, err := b.readNativeValueWithWorkspaceLimits(cache, w, inspectLimits, provider, ptr, dst, useDst, admitOutput)
 		if err != nil && fresh && *slotReader == w && len(w.codecs) == 0 && w.allocations == nil {
 			*slotReader = nil
 			w.close()
@@ -607,16 +611,20 @@ func (b *cowBackendBasis) nativeValueAtPointerWithMaxValueBytes(cache *cowCache,
 	if err != nil {
 		return nil, err
 	}
-	w := cowReadWorkspace{budget: cache.budget, limits: limits}
+	w := cowReadWorkspace{budget: cache.budget, limits: cacheLimits}
 	defer func() {
 		w.closeValueScratch()
 		w.budget = nil
 		inspectLease.Close()
 	}()
-	return b.readNativeValueWithWorkspace(cache, &w, provider, ptr, dst, useDst, admitOutput)
+	return b.readNativeValueWithWorkspaceLimits(cache, &w, inspectLimits, provider, ptr, dst, useDst, admitOutput)
 }
 
 func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowReadWorkspace, provider cowDictionaryReadProvider, ptr page.ValuePtr, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
+	return b.readNativeValueWithWorkspaceLimits(cache, w, w.limits, provider, ptr, dst, useDst, admitOutput)
+}
+
+func (b *cowBackendBasis) readNativeValueWithWorkspaceLimits(cache *cowCache, w *cowReadWorkspace, inspectLimits valuelog.COWReadLimits, provider cowDictionaryReadProvider, ptr page.ValuePtr, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
 	f, _, err := b.snapshot.PinnedValueLogSegment(ptr.FileID)
 	if err != nil {
 		return nil, err
@@ -627,7 +635,7 @@ func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowRe
 			checkShape = cowNativeValueCheckShapeNoProvider
 		}
 		if admitOutput == nil {
-			if owned, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, w.limits, checkShape, dst, useDst, false); hit {
+			if owned, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, inspectLimits, checkShape, dst, useDst, false); hit {
 				return owned, nil
 			}
 		} else {
@@ -645,7 +653,7 @@ func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowRe
 			} else {
 				scratch = scratch[:0]
 			}
-			if val, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, w.limits, checkShape, scratch, true, true); hit {
+			if val, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, inspectLimits, checkShape, scratch, true, true); hit {
 				if err := admitOutput(memtable.COWAllocationCharge(uint64(len(val)))); err != nil {
 					return nil, err
 				}
@@ -658,7 +666,7 @@ func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowRe
 			}
 		}
 	}
-	shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(ptr, w.limits, w.cachedLeafReadScratch())
+	shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(ptr, inspectLimits, w.cachedLeafReadScratch())
 	if err != nil {
 		return nil, err
 	}

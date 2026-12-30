@@ -1440,8 +1440,10 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 			t.Fatalf("Execute tight lookup err = %v, want ErrMemoryLimitExceeded", err)
 		}
 
-		// Projection-only indexed lookup (IncludeRawDoc=false) must NOT apply the
-		// raw-document cap to unselected large fields in the foreign collection.
+		// Projection-only indexed lookup still decodes primary foreign documents
+		// before field extraction, so a budget smaller than a single foreign
+		// document (~4.1 KiB) fails cleanly with ErrMemoryLimitExceeded, while a
+		// single-document budget (6 KiB < totalForeignRaw ~24 KiB) succeeds.
 		projOnlyPlan := query.QueryPlan{
 			CollectionName: "ar_lk_left",
 			Lookup: &query.LookupSpec{
@@ -1457,18 +1459,26 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 				{Name: "tenant", Expr: query.Field("r.tenant")},
 			},
 		}
-		// Budget (2 KiB) is strictly smaller than each ~4.1 KiB foreign raw doc,
-		// yet plenty for the projected scalar match.
-		cpProjOnly, err := query.Compile(leftCol, mgr, projOnlyPlan, query.QueryOptions{
+		cpProjTooTight, err := query.Compile(leftCol, mgr, projOnlyPlan, query.QueryOptions{
 			NullSemantics:  query.NullSemanticsSQL,
 			MaxMemoryBytes: 2 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile projection-only too-tight lookup: %v", err)
+		}
+		if _, err := cpProjTooTight.Execute(rlsCtx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("projection-only indexed lookup under 2KiB (<4.1KiB doc) err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		cpProjOnly, err := query.Compile(leftCol, mgr, projOnlyPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 6 << 10,
 		})
 		if err != nil {
 			t.Fatalf("Compile projection-only lookup: %v", err)
 		}
 		resProjOnly, err := cpProjOnly.Execute(rlsCtx)
 		if err != nil {
-			t.Fatalf("projection-only indexed lookup failed under 2KiB budget: %v", err)
+			t.Fatalf("projection-only indexed lookup failed under 6KiB budget: %v", err)
 		}
 		if len(resProjOnly.Rows) != 1 || resProjOnly.Rows[0].Values[1].AsString() != "allow" || resProjOnly.Stats.IndexCandidates == 0 {
 			t.Fatalf("projection-only lookup rows = %+v (IndexCandidates=%d), want 1 allow row via index", resProjOnly.Rows, resProjOnly.Stats.IndexCandidates)
@@ -2354,6 +2364,220 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 			},
 		}); !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
 			t.Fatalf("ordered IncludeRawDoc with shrunk RemainingDecodeBytes err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
+
+		// (y) PRRT_kwDOWSOVKs7Kb8F7: structured indexed projection charges live
+		//     borrowed raw document bytes alongside materialized structured values.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_struct_live_charge",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_struct_live_charge: %v", err)
+		}
+		slcCol, _ := mgr.OpenCollection("ar_struct_live_charge")
+		if _, err := slcCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp"}); err != nil {
+			t.Fatalf("CreateIndex slcCol: %v", err)
+		}
+		slcRaw := []byte(fmt.Sprintf(`{"grp":"g","id":1,"meta":{"payload":"%s"}}`, strings.Repeat("M", 4096)))
+		if _, err := slcCol.Insert([]byte("slc1"), slcRaw); err != nil {
+			t.Fatalf("Insert slcCol: %v", err)
+		}
+		slcPlan := query.QueryPlan{
+			CollectionName: "ar_struct_live_charge",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+				{Name: "meta", Expr: query.Field("meta")},
+			},
+		}
+		// Budget exceeds one raw doc (~4.1 KiB) and one projected map (~4.2 KiB)
+		// individually, yet cannot hold both simultaneously (~8.3 KiB).
+		cpSLC, err := query.Compile(slcCol, mgr, slcPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 6 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile slcPlan: %v", err)
+		}
+		if _, err := cpSLC.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("structured projection live raw + materialized value under 6KiB err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// (z) PRRT_kwDOWSOVKs7Kb8pQ: indexed Top-N accounts pre-RLS candidate
+		//     reads so winner refetch cannot push total primary reads over MaxScanDocs.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_topn_rls_scan",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_topn_rls_scan: %v", err)
+		}
+		tnCol, _ := mgr.OpenCollection("ar_topn_rls_scan")
+		if _, err := tnCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp"}); err != nil {
+			t.Fatalf("CreateIndex tnCol: %v", err)
+		}
+		_, _ = tnCol.Insert([]byte("t1"), []byte(`{"grp":"g","id":1,"rank":1,"tenant":"tb","meta":{"x":1}}`))
+		_, _ = tnCol.Insert([]byte("t2"), []byte(`{"grp":"g","id":2,"rank":2,"tenant":"ta","meta":{"x":2}}`))
+		mgr.SetCollectionRLSPolicy("ar_topn_rls_scan", collections.RLSPolicy{Enabled: true, TenantField: "tenant"})
+		tnPlan := query.QueryPlan{
+			CollectionName: "ar_topn_rls_scan",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+			OrderBy:        []query.OrderBySpec{{Field: "rank", Desc: false}},
+			Limit:          1,
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+				{Name: "meta", Expr: query.Field("meta")},
+			},
+		}
+		cpTN, err := query.Compile(tnCol, mgr, tnPlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			MaxScanDocs:   2,
+		})
+		if err != nil {
+			t.Fatalf("Compile tnPlan: %v", err)
+		}
+		if _, err := cpTN.Execute(collections.WithPrincipal(ctx, collections.Principal{TenantID: "ta"})); !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("indexed Top-N with 1 RLS-denied + 1 allowed + winner refetch under MaxScanDocs=2 err = %v, want ErrScanLimitExceeded", err)
+		}
+
+		// (aa) PRRT_kwDOWSOVKs7Kb8F-: TemplateV1 structured lookup field extraction
+		//      enforces MaxMemoryBytes on expanded JSON instead of unbounded materialization.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_tpl_struct_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_tpl_struct_lk_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_tpl_struct_lk_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_tpl_struct_lk_right: %v", err)
+		}
+		tlLeft, _ := mgr.OpenCollection("ar_tpl_struct_lk_left")
+		tlRight, _ := mgr.OpenCollection("ar_tpl_struct_lk_right")
+		if _, err := tlRight.CreateIndex(collections.IndexDefinition{Name: "idx_fk", Field: "fk", ValueType: collections.IndexValueString}); err != nil {
+			t.Fatalf("CreateIndex tlRight: %v", err)
+		}
+		if _, err := tlLeft.Insert([]byte("l1"), []byte(`{"fk":"k2"}`)); err != nil {
+			t.Fatalf("Insert tlLeft: %v", err)
+		}
+		// Insert two TemplateV1 docs with the same schema and long repeated keys
+		// so the 2nd doc ("r2", fk="k2") compresses to a tiny stored TemplateV1
+		// payload while expanding to ~8 KiB of JSON during structured lookup extraction.
+		makeTplLookupDoc := func(fk string) []byte {
+			var b strings.Builder
+			fmt.Fprintf(&b, `{"fk":%q,"meta":{"k0":"v0"`, fk)
+			for i := 0; i < 40; i++ {
+				fmt.Fprintf(&b, `,"very_long_template_meta_field_%02d_%s":%d`, i, strings.Repeat("k", 160), i)
+			}
+			b.WriteString(`}}`)
+			return []byte(b.String())
+		}
+		tplLkRaw1 := makeTplLookupDoc("k1")
+		tplLkEnv1, err := collections.EncodeTemplateV1DocumentJSON(tplLkRaw1)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON lookup right 1: %v", err)
+		}
+		if _, err := tlRight.Insert([]byte("r1"), tplLkEnv1); err != nil {
+			t.Fatalf("Insert tlRight r1: %v", err)
+		}
+		tplLkRaw2 := makeTplLookupDoc("k2")
+		tplLkEnv2, err := collections.EncodeTemplateV1DocumentJSON(tplLkRaw2)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON lookup right 2: %v", err)
+		}
+		if _, err := tlRight.Insert([]byte("r2"), tplLkEnv2); err != nil {
+			t.Fatalf("Insert tlRight r2: %v", err)
+		}
+		storedLkTpl, _, _ := tlRight.GetInto([]byte("r2"), nil)
+		// Budget larger than stored compressed TemplateV1 doc (~300 B) yet strictly
+		// smaller than the expanded JSON (~8 KiB), proving ensureBoundedTemplateJSON
+		// enforces MaxMemoryBytes on TemplateV1 expansion during structured extraction.
+		tplLkBudget := int64(len(storedLkTpl)) + 1024
+		if tplLkBudget >= int64(len(tplLkRaw2)) {
+			t.Fatalf("expected lookup template compression: stored=%d expanded=%d", len(storedLkTpl), len(tplLkRaw2))
+		}
+		tlPlan := query.QueryPlan{
+			CollectionName: "ar_tpl_struct_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_tpl_struct_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				ForeignFields:     []string{"meta"},
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "fk", Expr: query.Field("fk")},
+				{Name: "meta", Expr: query.Field("r.meta")},
+			},
+		}
+		cpTL, err := query.Compile(tlLeft, mgr, tlPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: tplLkBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile tlPlan: %v", err)
+		}
+		resTL, err := cpTL.Execute(ctx)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			idxChk, idxErr := tlRight.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+				Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_fk", Op: collections.IndexedPredicateIn, Values: []any{"k2"}}},
+				ProjectFields: []string{"fk", "meta"},
+			})
+			t.Fatalf("TemplateV1 structured lookup extraction under %dB (stored=%dB expanded=%dB) rows=%d stats=%+v idxChk=(rows=%d diag=%+v err=%v) err = %v, want ErrMemoryLimitExceeded", tplLkBudget, len(storedLkTpl), len(tplLkRaw2), len(resTL.Rows), resTL.Stats, len(idxChk.Rows), idxChk.Diagnostics, idxErr, err)
+		}
+
+		// (ab) PRRT_kwDOWSOVKs7Kb8Fx: lookup accounts pre-RLS denied foreign reads
+		//      into PrimaryDocsRead so MaxScanDocs holds across foreign lookup keys.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_rls_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_rls_lk_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_rls_lk_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_rls_lk_right: %v", err)
+		}
+		rlLeft, _ := mgr.OpenCollection("ar_rls_lk_left")
+		rlRight, _ := mgr.OpenCollection("ar_rls_lk_right")
+		if _, err := rlRight.CreateIndex(collections.IndexDefinition{Name: "idx_fk", Field: "fk", ValueType: collections.IndexValueString}); err != nil {
+			t.Fatalf("CreateIndex rlRight: %v", err)
+		}
+		_, _ = rlLeft.Insert([]byte("ll1"), []byte(`{"fk":"k1"}`))
+		_, _ = rlLeft.Insert([]byte("ll2"), []byte(`{"fk":"k2"}`))
+		_, _ = rlRight.Insert([]byte("rr1"), []byte(`{"fk":"k1","tenant":"tb"}`))
+		_, _ = rlRight.Insert([]byte("rr2"), []byte(`{"fk":"k1","tenant":"tb"}`))
+		_, _ = rlRight.Insert([]byte("rr3"), []byte(`{"fk":"k2","tenant":"ta"}`))
+		mgr.SetCollectionRLSPolicy("ar_rls_lk_right", collections.RLSPolicy{Enabled: true, TenantField: "tenant"})
+		rlPlan := query.QueryPlan{
+			CollectionName: "ar_rls_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_rls_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				ForeignFields:     []string{"tenant"},
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "fk", Expr: query.Field("fk")},
+				{Name: "tenant", Expr: query.Field("r.tenant")},
+			},
+		}
+		// 2 primary rows + 2 RLS-denied k1 foreign rows + 1 allowed k2 foreign row = 5 reads > MaxScanDocs=4.
+		cpRL, err := query.Compile(rlLeft, mgr, rlPlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			MaxScanDocs:   4,
+		})
+		if err != nil {
+			t.Fatalf("Compile rlPlan: %v", err)
+		}
+		if _, err := cpRL.Execute(collections.WithPrincipal(ctx, collections.Principal{TenantID: "ta"})); !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("lookup with pre-RLS denied foreign reads under MaxScanDocs=4 err = %v, want ErrScanLimitExceeded", err)
 		}
 	})
 }

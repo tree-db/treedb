@@ -1211,7 +1211,11 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		})
 		stats.IndexCandidates = diag.IndexCandidates
 		stats.RowsExamined = diag.RowsFetched
-		stats.PrimaryDocsRead = diag.RowsFetched + extraPrimaryReads
+		preRLSScanned := diag.DocsScanned
+		if diag.RowsFetched > preRLSScanned {
+			preRLSScanned = diag.RowsFetched
+		}
+		stats.PrimaryDocsRead = preRLSScanned + extraPrimaryReads
 		if err != nil {
 			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
 				return nil, ErrMemoryLimitExceeded
@@ -2366,6 +2370,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		stats.RowsExamined = res.Diagnostics.RowsFetched
 	} else if maxMem > 0 {
 		req.MaxDecodeBytes = maxMem
+		req.ChargeLiveRawBytes = chargeShared
 		req.RemainingDecodeBytes = func() (int64, error) {
 			rem := maxMem - sharedMem.Load()
 			if rem <= 0 && reclaimIdleRowArena != nil && reclaimIdleRowArena() {
@@ -2378,7 +2383,6 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		}
 		if cp.scanNeedsRawDoc {
 			req.MaxRawDocBytes = maxMem
-			req.ChargeLiveRawBytes = chargeShared
 		}
 	}
 
@@ -2413,7 +2417,11 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			return fn(idx, r)
 		})
 		stats.IndexCandidates = diag.IndexCandidates
-		stats.PrimaryDocsRead = diag.RowsFetched + extraPrimaryReads
+		preRLSScanned := diag.DocsScanned
+		if diag.RowsFetched > preRLSScanned {
+			preRLSScanned = diag.RowsFetched
+		}
+		stats.PrimaryDocsRead = preRLSScanned + extraPrimaryReads
 		stats.RowsExamined = diag.RowsFetched
 		if err != nil {
 			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {

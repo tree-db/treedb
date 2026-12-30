@@ -224,7 +224,7 @@ func openFileInRootNoFollow(root *os.Root, name string, flags int, perm uint32) 
 		return nil, err
 	}
 	defer dirFile.Close()
-	fd, err := unix.Openat(int(dirFile.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, perm)
+	fd, err := unix.Openat(int(dirFile.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, perm)
 	if err != nil {
 		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
 	}
@@ -783,7 +783,7 @@ func acquireSharedSourceLockInRoot(srcRoot *os.Root, _ string, _ os.FileInfo, lo
 	if srcRoot == nil {
 		return nil, false, false, errors.New("objstore: nil source root handle")
 	}
-	f, err := openFileInRootNoFollow(srcRoot, lockName, unix.O_RDONLY, 0)
+	f, err := openFileInRootNoFollow(srcRoot, lockName, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT) {
 			return nil, false, true, nil

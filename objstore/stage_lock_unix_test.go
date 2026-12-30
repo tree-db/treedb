@@ -3662,3 +3662,70 @@ func TestPublishPendingStageDirInRoot_FailsClosedWhenNoReplaceUnsupported(t *tes
 		t.Fatalf("existing final dir was replaced/damaged: got=(%q, %v)", string(gotFinal), readErr)
 	}
 }
+
+func TestAcquireSharedSourceLockInRoot_RejectsFIFOWithoutBlocking(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockFIFO := filepath.Join(dbDir, snapshotStageLockFileName)
+	if err := unix.Mkfifo(lockFIFO, 0o600); err != nil {
+		t.Fatalf("Mkfifo(%q): %v", lockFIFO, err)
+	}
+	srcRoot, err := os.OpenRoot(dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcRoot.Close()
+	srcInfo, err := srcRoot.Stat(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct acquireSharedSourceLockInRoot must reject the FIFO promptly without blocking.
+	doneDirect := make(chan error, 1)
+	go func() {
+		rel, locked, missing, err := acquireSharedSourceLockInRoot(srcRoot, dbDir, srcInfo, snapshotStageLockFileName)
+		if rel != nil {
+			rel()
+		}
+		if locked || missing {
+			doneDirect <- errors.New("unexpected locked or missing result for FIFO LOCK")
+			return
+		}
+		doneDirect <- err
+	}()
+	select {
+	case err := <-doneDirect:
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular-file error for FIFO LOCK, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("acquireSharedSourceLockInRoot blocked on FIFO LOCK")
+	}
+
+	// 2. StageSnapshotDir must also fail promptly without blocking on the FIFO LOCK.
+	doneStage := make(chan error, 1)
+	go func() {
+		_, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+		})
+		if cleanup != nil {
+			cleanup()
+		}
+		doneStage <- err
+	}()
+	select {
+	case err := <-doneStage:
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected StageSnapshotDir non-regular-file error for FIFO LOCK, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StageSnapshotDir blocked on FIFO LOCK")
+	}
+}

@@ -807,9 +807,10 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		}
 		result.Consumed = true
 		if sealed != nil {
+			native.ReturnCustodyOnInstall = false
 			b.cowState.native.sealTarget = sealed
 			b.cowState.native.sealReceipt = sealed
-			err = b.WriteSync()
+			err = b.Write()
 		} else {
 			native.ReturnCustodyOnInstall = returnCustodyOnInstall &&
 				native.Reprepare != nil && native.Finalizer == nil && native.Resources == nil &&
@@ -829,8 +830,12 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 			openingReleaseErr = b.releaseInstalledStandaloneOpening()
 		}
 		if err == nil && sealed != nil {
-			result.Seal = sealed.Receipt()
-			err = result.Seal.Wait(context.Background())
+			err = db.Checkpoint()
+			if err == nil {
+				b.cowState.receipt.SealedLogicalSeq = b.cowState.receipt.LogicalSeq
+				result.Seal = sealed.Receipt()
+				err = result.Seal.Wait(context.Background())
+			}
 		}
 		err = joinCOWCleanupError(err, openingReleaseErr)
 		return result, err

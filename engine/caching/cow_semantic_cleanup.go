@@ -133,6 +133,12 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 	// marker to this invocation, including completion refunds, never the worker
 	// loop: the same worker may publish again after this function returns.
 	guard := db.ownedCloseGuard
+	// Dedicated semanticCleanupLoop passes its non-zero workerGID and never
+	// invokes drainSemanticCleanupWithGID reentrantly from inside a callback.
+	// External callers pass workerGID == 0 and must distinguish callback
+	// reentry (fail closed immediately) from concurrent drains (wait until
+	// semanticRunning clears and LeaveCleanup has executed).
+	reentrant := workerGID == 0 && guard != nil && guard.CheckClose() != nil
 	entered := false
 	defer func() {
 		if entered {
@@ -140,12 +146,12 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 		}
 	}()
 	c.semanticMu.Lock()
-	// Yield when another goroutine (e.g., writer-assist on ErrCOWCapacity)
-	// currently owns the serialized cleanup drain. Nested same-goroutine calls
-	// pass workerGID == 0 and must still enter guard to fail closed.
-	if workerGID != 0 && c.semanticRunning {
-		c.semanticMu.Unlock()
-		return
+	if !reentrant && c.semanticRunning {
+		c.semanticWaiters++
+		for c.semanticRunning {
+			c.semanticCond.Wait()
+		}
+		c.semanticWaiters--
 	}
 	if c.semanticHead == nil {
 		if !c.semanticRunning {
@@ -161,12 +167,17 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 	head := popSemanticBatchLocked(c, semanticCleanupDrainBatch)
 	c.semanticMu.Unlock()
 	for {
-		var completed uint64
-		completed, _, entered = db.finishSemanticCleanupBatch(guard, workerGID, entered, head)
+		_, entered = db.finishSemanticCleanupBatch(guard, workerGID, entered, head)
 		c.semanticMu.Lock()
-		c.semanticCompleted += completed
 		if c.semanticHead == nil {
 			if claimedRunning {
+				// Release the cleanup guard lane strictly BEFORE clearing
+				// semanticRunning and broadcasting so woken waiters/worker
+				// never observe g.cleanup != 0 (ErrDurableRootOwnership).
+				if entered {
+					entered = false
+					guard.LeaveCleanup()
+				}
 				c.semanticRunning = false
 			}
 			c.semanticWakePending.Store(false)
@@ -175,9 +186,6 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 			}
 			c.semanticMu.Unlock()
 			return
-		}
-		if c.semanticWaiters > 0 {
-			c.semanticCond.Broadcast()
 		}
 		head = popSemanticBatchLocked(c, semanticCleanupDrainBatch)
 		c.semanticMu.Unlock()
@@ -203,7 +211,7 @@ func popSemanticBatchLocked(c *cowCache, max int) *rootpublication.SemanticClean
 	return head
 }
 
-func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuard, workerGID uint64, entered bool, head *rootpublication.SemanticCleanup) (completed, succeeded uint64, enteredOut bool) {
+func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuard, workerGID uint64, entered bool, head *rootpublication.SemanticCleanup) (succeeded uint64, enteredOut bool) {
 	c := db.cow
 	for record := head; record != nil; {
 		next := record.Next
@@ -258,18 +266,26 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 		// or Work access may follow completion of the independent receipt.
 		record = nil
 		completion.Complete()
-		completed++
+		// Publish FIFO progress right after each record completes so waiters
+		// targeting an earlier frontier do not stall behind later slow records
+		// in the same popped batch.
+		c.semanticMu.Lock()
+		c.semanticCompleted++
+		if c.semanticWaiters > 0 {
+			c.semanticCond.Broadcast()
+		}
+		c.semanticMu.Unlock()
 		record = next
 	}
-	return completed, succeeded, entered
+	return succeeded, entered
 }
 
 // assistSemanticCleanupOnCapacity performs at most one bounded synchronous
 // drain batch (or waits for one active drain batch to advance) when a writer
-// observes ErrCOWCapacity and retired semantic cleanup records are queued.
-// Callers must NOT hold writerMu, writeMu, or semanticMu. Returns true only
-// when queued semantic cleanup work reclaimed capacity (or an active worker
-// advanced while waiting).
+// observes ErrCOWCapacity and retired semantic cleanup records are queued or
+// the last detached batch is still in flight. Callers must NOT hold writerMu,
+// writeMu, or semanticMu. Returns true only when queued semantic cleanup work
+// reclaimed capacity (or an active worker advanced while waiting).
 func (db *DB) assistSemanticCleanupOnCapacity() bool {
 	if db == nil || db.cow == nil {
 		return false
@@ -281,7 +297,7 @@ func (db *DB) assistSemanticCleanupOnCapacity() bool {
 	}
 	guard := db.ownedCloseGuard
 	c.semanticMu.Lock()
-	if c.semanticFailed != nil || c.semanticStopped || c.semanticHead == nil {
+	if c.semanticFailed != nil || c.semanticStopped {
 		c.semanticMu.Unlock()
 		return false
 	}
@@ -292,7 +308,9 @@ func (db *DB) assistSemanticCleanupOnCapacity() bool {
 		}
 		startCompleted := c.semanticCompleted
 		c.semanticWaiters++
-		wakeSemanticCleanup(c.flushWake)
+		if c.semanticHead != nil {
+			wakeSemanticCleanup(c.flushWake)
+		}
 		for c.semanticRunning && c.semanticCompleted == startCompleted && !c.semanticStopped && c.semanticFailed == nil {
 			c.semanticCond.Wait()
 		}
@@ -300,6 +318,10 @@ func (db *DB) assistSemanticCleanupOnCapacity() bool {
 		progressed := c.semanticCompleted > startCompleted && c.semanticFailed == nil
 		c.semanticMu.Unlock()
 		return progressed
+	}
+	if c.semanticHead == nil {
+		c.semanticMu.Unlock()
+		return false
 	}
 	c.semanticRunning = true
 	head := popSemanticBatchLocked(c, semanticCleanupDrainBatch)
@@ -311,11 +333,17 @@ func (db *DB) assistSemanticCleanupOnCapacity() bool {
 			guard.LeaveCleanup()
 		}
 	}()
-	var completed, succeeded uint64
-	completed, succeeded, entered = db.finishSemanticCleanupBatch(guard, 0, entered, head)
+	var succeeded uint64
+	succeeded, entered = db.finishSemanticCleanupBatch(guard, 0, entered, head)
+	// Release the cleanup guard lane strictly BEFORE clearing semanticRunning
+	// and broadcasting/waking so no waiter or semanticCleanupLoop observes
+	// g.cleanup != 0 and fails with ErrDurableRootOwnership.
+	if entered {
+		entered = false
+		guard.LeaveCleanup()
+	}
 
 	c.semanticMu.Lock()
-	c.semanticCompleted += completed
 	c.semanticRunning = false
 	needWake := c.semanticHead != nil || c.readClosed.Load()
 	if !needWake {

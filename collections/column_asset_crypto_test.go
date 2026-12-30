@@ -8158,4 +8158,103 @@ func TestInspectTypedColumnPartMetadataV2RejectsIncompleteInventoryAndOversizedP
 			}
 		}
 	})
+
+	t.Run("validates_malformed_and_mismatched_v2_sidecar_records", func(t *testing.T) {
+		type sidecarCase struct {
+			name    string
+			makeRec func(t *testing.T, part columnManifestPartSnapshot) (key, value []byte)
+		}
+		cases := []sidecarCase{
+			{
+				name: "malformed_dictionary_codes",
+				makeRec: func(_ *testing.T, part columnManifestPartSnapshot) ([]byte, []byte) {
+					return columnManifestDictionaryCodesRecordKey(part.AssetRef.Generation, 1, "content"), []byte("malformed-dict-sidecar")
+				},
+			},
+			{
+				name: "malformed_int64_values",
+				makeRec: func(_ *testing.T, part columnManifestPartSnapshot) ([]byte, []byte) {
+					return columnManifestInt64ValuesRecordKey(part.AssetRef.Generation, 1, "score"), []byte("malformed-i64-sidecar")
+				},
+			},
+			{
+				name: "mismatched_aggregate_metadata_key_name",
+				makeRec: func(t *testing.T, part columnManifestPartSnapshot) ([]byte, []byte) {
+					t.Helper()
+					aggRef := part.AssetRef
+					aggRef.Kind = ColumnAssetKindTCS1AggregateMetadata
+					aggRef.PartID = 1
+					val, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+						Ref:          aggRef,
+						Rows:         part.Rows,
+						Bytes:        aggRef.Length,
+						PublishID:    part.PublishID,
+						GenerationID: part.GenerationID,
+						Reason:       "agg-value-name",
+					})
+					if err != nil {
+						t.Fatalf("encodeColumnManifestPartRecord(agg): %v", err)
+					}
+					return columnManifestAggregateMetadataRecordKey(part.AssetRef.Generation, 1, "agg-different-key-name"), val
+				},
+			},
+			{
+				name: "mismatched_aggregate_metadata_non_live_part",
+				makeRec: func(t *testing.T, part columnManifestPartSnapshot) ([]byte, []byte) {
+					t.Helper()
+					aggRef := part.AssetRef
+					aggRef.Kind = ColumnAssetKindTCS1AggregateMetadata
+					aggRef.PartID = 999
+					val, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+						Ref:          aggRef,
+						Rows:         part.Rows,
+						Bytes:        aggRef.Length,
+						PublishID:    part.PublishID,
+						GenerationID: part.GenerationID,
+						Reason:       "agg-orphan",
+					})
+					if err != nil {
+						t.Fatalf("encodeColumnManifestPartRecord(agg orphan): %v", err)
+					}
+					return columnManifestAggregateMetadataRecordKey(part.AssetRef.Generation, 999, "agg-orphan"), val
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, d, c := openTypedMinimaCollection(t)
+				defer func() { _ = d.Close() }()
+
+				ownership, input := sourceImportFixtureV2(t, c, 2)
+				input.DocumentRevisions = []uint64{1, 2}
+				ids, retained, columns := sourceImportRowsV2("v2-sc-a", "v2-sc-b")
+				if _, err := c.ImportVectorPartitionSourceChunkV2(ownership, input, ids, retained, columns); err != nil {
+					t.Fatalf("ImportVectorPartitionSourceChunkV2: %v", err)
+				}
+				if err := d.Checkpoint(); err != nil {
+					t.Fatalf("d.Checkpoint: %v", err)
+				}
+
+				// Replace the typed-column part record with one malformed/mismatched
+				// sidecar record so total asset count (header.Parts) and row count
+				// (header.Rows) remain unchanged; inspection must still fail on
+				// sidecar decoding/validation rather than counting it as coverage.
+				rootName, oldRoot, rec, oldPart := findTypedPartRecord(t, d, c.Meta().Name)
+				sidecarKey, sidecarVal := tc.makeRec(t, oldPart)
+				mt := memtable.New()
+				mt.Delete(rec.key)
+				mt.Set(sidecarKey, sidecarVal)
+				publishManifestDelta(t, d, rootName, oldRoot, mt)
+
+				_, err := c.InspectTypedColumnPartMetadata(context.Background())
+				if err == nil {
+					t.Fatalf("expected InspectTypedColumnPartMetadata to reject %s", tc.name)
+				}
+				if strings.Contains(err.Error(), "incomplete asset/row coverage") {
+					t.Fatalf("expected sidecar validation error (not coverage mismatch) for %s, got: %v", tc.name, err)
+				}
+			})
+		}
+	})
 }

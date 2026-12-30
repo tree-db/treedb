@@ -369,6 +369,9 @@ func loadTypedColumnPartMetadataRecordsV2(
 	var (
 		records      []columnManifestRecord
 		capCharge    uint64
+		live         columnManifestLivePartRowsForScan
+		liveCharge   uint64
+		liveParts    int
 		maxPartBytes uint64
 		refs         uint64
 		rows         uint64
@@ -384,7 +387,7 @@ func loadTypedColumnPartMetadataRecordsV2(
 		}
 	}
 
-	scanPrefix := func(prefix []byte, isPart, retain bool) error {
+	scanPrefix := func(prefix []byte, retain bool, visit func(key, value []byte) error) error {
 		it, err := snap.IteratorAtRoot(root, prefix, prefixEnd(prefix))
 		if err != nil {
 			return err
@@ -404,37 +407,8 @@ func loadTypedColumnPartMetadataRecordsV2(
 			}
 			seenRecords++
 			seenBytes += int64(len(key) + len(value))
-			if isPart {
-				generation, partID, keyErr := columnManifestPartKeyFromRecordKeyForScan(key)
-				if keyErr != nil {
-					return keyErr
-				}
-				ref, count, _, _, _, reason, decErr := decodeColumnManifestPartFieldsForScan(value, cfg.AssetManager.Namespace)
-				if decErr != nil {
-					return decErr
-				}
-				if generation == 0 || generation > header.Generation {
-					return errors.New("collections: source directory V2 part identity/bounds")
-				}
-				if err := validateColumnSourceDirectoryPartBoundsV2(ref, generation, partID, count); err != nil {
-					return err
-				}
-				op, ok := columnPhysicalScanOperationFromBytes(reason)
-				if !ok || op != ColumnPublishOperationInsert {
-					return errors.New("collections: source directory V2 refuses mutation part")
-				}
-				switch ref.Kind {
-				case ColumnAssetKindTCS1PartImage:
-					rows += uint64(count)
-				case ColumnAssetKindTCS1TypedColumnPart:
-					if ref.PartID == typedColumnPartAssetPartID {
-						if uint64(ref.Length) > maxPartBytes {
-							maxPartBytes = uint64(ref.Length)
-						}
-					}
-				default:
-					return errors.New("collections: source directory V2 unsupported asset kind")
-				}
+			if err := visit(key, value); err != nil {
+				return err
 			}
 			refs++
 			if retain {
@@ -481,18 +455,85 @@ func loadTypedColumnPartMetadataRecordsV2(
 		}
 		return it.Error()
 	}
-	if err := scanPrefix(columnManifestPartRecordPrefixBytes, true, true); err != nil {
+	if err := scanPrefix(columnManifestPartRecordPrefixBytes, true, func(key, value []byte) error {
+		generation, partID, keyErr := columnManifestPartKeyFromRecordKeyForScan(key)
+		if keyErr != nil {
+			return keyErr
+		}
+		ref, count, _, _, _, reason, decErr := decodeColumnManifestPartFieldsForScan(value, cfg.AssetManager.Namespace)
+		if decErr != nil {
+			return decErr
+		}
+		if generation == 0 || generation > header.Generation {
+			return errors.New("collections: source directory V2 part identity/bounds")
+		}
+		if err := validateColumnSourceDirectoryPartBoundsV2(ref, generation, partID, count); err != nil {
+			return err
+		}
+		op, ok := columnPhysicalScanOperationFromBytes(reason)
+		if !ok || op != ColumnPublishOperationInsert {
+			return errors.New("collections: source directory V2 refuses mutation part")
+		}
+		if _, roleErr := decodeColumnManifestPartRoleForScan(value, ref, reason); roleErr != nil {
+			return roleErr
+		}
+		if _, sortErr := decodeColumnManifestPartSortKeyForScan(value); sortErr != nil {
+			return sortErr
+		}
+		switch ref.Kind {
+		case ColumnAssetKindTCS1PartImage:
+			rows += uint64(count)
+		case ColumnAssetKindTCS1TypedColumnPart:
+			if ref.PartID == typedColumnPartAssetPartID {
+				if uint64(ref.Length) > maxPartBytes {
+					maxPartBytes = uint64(ref.Length)
+				}
+			}
+		default:
+			return errors.New("collections: source directory V2 unsupported asset kind")
+		}
+		if admitBytes != nil {
+			entryCharge := uint64(128) + uint64(unsafe.Sizeof([2]uint64{})) + uint64(unsafe.Sizeof(int(0)))
+			if liveParts == 0 {
+				if addErr := nativeTypedCheckedAdd(&entryCharge, 64); addErr != nil {
+					return addErr
+				}
+			}
+			if err := admitBytes(entryCharge); err != nil {
+				return err
+			}
+			if addErr := nativeTypedCheckedAdd(&liveCharge, entryCharge); addErr != nil {
+				return addErr
+			}
+		}
+		liveParts++
+		live.add(generation, partID, count)
+		return nil
+	}); err != nil {
 		return nil, 0, err
 	}
-	if err := scanPrefix(columnManifestAggregateMetadataRecordPrefixBytes, false, true); err != nil {
+	if err := scanPrefix(columnManifestAggregateMetadataRecordPrefixBytes, true, func(key, value []byte) error {
+		_, decErr := decodeColumnManifestAggregateMetadataRecordForScan(key, value, cfg.AssetManager.Namespace, header.Generation, &live, "")
+		return decErr
+	}); err != nil {
 		return nil, 0, err
 	}
-	if err := scanPrefix(columnManifestDictionaryCodesRecordPrefixBytes, false, false); err != nil {
+	if err := scanPrefix(columnManifestDictionaryCodesRecordPrefixBytes, false, func(key, value []byte) error {
+		_, decErr := decodeColumnManifestDictionaryCodesRecordForScan(key, value, cfg.AssetManager.Namespace, header.Generation, &live, "")
+		return decErr
+	}); err != nil {
 		return nil, 0, err
 	}
-	if err := scanPrefix(columnManifestInt64ValuesRecordPrefixBytes, false, false); err != nil {
+	if err := scanPrefix(columnManifestInt64ValuesRecordPrefixBytes, false, func(key, value []byte) error {
+		_, decErr := decodeColumnManifestInt64ValuesRecordForScan(key, value, cfg.AssetManager.Namespace, header.Generation, &live, "")
+		return decErr
+	}); err != nil {
 		return nil, 0, err
 	}
+	if releaseBytes != nil && liveCharge > 0 {
+		releaseBytes(liveCharge)
+	}
+	live = columnManifestLivePartRowsForScan{}
 	if refs != header.Parts || rows != header.Rows {
 		return nil, 0, errors.New("collections: source directory V2 incomplete asset/row coverage")
 	}

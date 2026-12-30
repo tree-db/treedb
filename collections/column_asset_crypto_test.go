@@ -6991,3 +6991,120 @@ func TestTypedGraphOwnerBudgetWaitsForAnyRetiringKeeperOnSameAccounting(t *testi
 		_ = gotOwner.o.Close()
 	}
 }
+
+func TestInspectTypedColumnPartMetadataSupportsSourceDirectoryV2(t *testing.T) {
+	t.Run("native_v2_source_import", func(t *testing.T) {
+		if !ordinaryColumnStableAuthorityEnabled() {
+			t.Skip("stable relative namespace unavailable")
+		}
+		opts := nativeTypedGroupOptions(t.TempDir())
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = owner.Close() }()
+
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
+		defer func() { _ = mgr.Close() }()
+
+		meta := typedMinimaCollectionMeta()
+		meta.Indexes = nil
+		meta.TextIndexes = nil
+		meta.Options.ColumnStore.Columns = []ColumnStoreColumn{
+			{Name: "embedding", Path: "embedding", ValueType: ColumnStoreValueFloat32Vector, Owner: TypedStorageOwnerColumnPart, VectorDims: 8},
+			{Name: "content", Path: "content", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+			{Name: "user", Path: "user", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+			{Name: "path", Path: "path", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+		}
+		if _, err := mgr.CreateCollection(&meta); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if col.nativeJSON == nil || col.db != nil {
+			t.Fatalf("expected native typed collection, got nativeJSON=%v db=%v", col.nativeJSON != nil, col.db != nil)
+		}
+
+		ownership, input := sourceImportFixtureV2(t, col, 2)
+		input.DocumentRevisions = []uint64{10, 20}
+		ids, retained, columns := sourceImportRowsV2("nv2-a", "nv2-b")
+		if _, err := col.ImportVectorPartitionSourceChunkV2(ownership, input, ids, retained, columns); err != nil {
+			t.Fatalf("ImportVectorPartitionSourceChunkV2: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("owner.Checkpoint: %v", err)
+		}
+		if gotMeta := col.Meta(); gotMeta.Options.ColumnStore == nil || gotMeta.Options.ColumnStore.ActiveManifest == nil || gotMeta.Options.ColumnStore.ActiveManifest.Format != columnSourceDirectoryFormatV2 {
+			t.Fatalf("expected active V2 source directory manifest, got %+v", gotMeta.Options.ColumnStore)
+		}
+
+		captureBudget := func() memtable.COWStats {
+			t.Helper()
+			r, capErr := col.nativeJSON.Capture(col.name)
+			if capErr != nil {
+				t.Fatalf("Capture: %v", capErr)
+			}
+			stats := r.capture.NativeAllocator().(interface{ Stats() memtable.COWStats }).Stats()
+			_ = r.Close()
+			return stats
+		}
+		beforeStats := captureBudget()
+
+		parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+		if err != nil {
+			t.Fatalf("InspectTypedColumnPartMetadata(native V2): %v", err)
+		}
+		if len(parts) == 0 {
+			t.Fatal("expected at least one V2 part metadata summary")
+		}
+		totalRows := 0
+		codecCount := 0
+		for _, p := range parts {
+			totalRows += p.Rows
+			codecCount += len(p.ColumnCodecs)
+		}
+		if totalRows != 2 {
+			t.Fatalf("expected totalRows=2 from V2 part summaries, got %d (%+v)", totalRows, parts)
+		}
+		if codecCount == 0 {
+			t.Fatalf("expected non-empty typed-column codec metadata from V2 parts, got %+v", parts)
+		}
+		if afterStats := captureBudget(); afterStats.ExternalLeases != beforeStats.ExternalLeases || afterStats.ReservedBytes != beforeStats.ReservedBytes {
+			t.Fatalf("expected native allocator leases/bytes restored: before=%+v after=%+v", beforeStats, afterStats)
+		}
+	})
+
+	t.Run("non_native_v2_source_import", func(t *testing.T) {
+		_, d, c := openTypedMinimaCollection(t)
+		defer func() { _ = d.Close() }()
+
+		ownership, input := sourceImportFixtureV2(t, c, 2)
+		input.DocumentRevisions = []uint64{1, 2}
+		ids, retained, columns := sourceImportRowsV2("v2-a", "v2-b")
+		if _, err := c.ImportVectorPartitionSourceChunkV2(ownership, input, ids, retained, columns); err != nil {
+			t.Fatalf("ImportVectorPartitionSourceChunkV2: %v", err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("d.Checkpoint: %v", err)
+		}
+		parts, err := c.InspectTypedColumnPartMetadata(context.Background())
+		if err != nil {
+			t.Fatalf("InspectTypedColumnPartMetadata(non-native V2): %v", err)
+		}
+		totalRows := 0
+		codecCount := 0
+		for _, p := range parts {
+			totalRows += p.Rows
+			codecCount += len(p.ColumnCodecs)
+		}
+		if totalRows != 2 || codecCount == 0 {
+			t.Fatalf("expected rows=2 and non-empty codecs from non-native V2 parts, got rows=%d codecs=%d (%+v)", totalRows, codecCount, parts)
+		}
+	})
+}

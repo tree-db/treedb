@@ -3,6 +3,8 @@ package collections
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -15,8 +17,10 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commandwalbarrier"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
+	"treedb.dev/internal/vectorpartition"
 )
 
 const (
@@ -118,6 +122,41 @@ func (c *Collection) InspectTypedColumnPartMetadata(ctx context.Context) ([]Comp
 	if _, err := c.FlushColumnarBuffer(); err != nil {
 		return nil, err
 	}
+	if meta := c.currentMeta(); meta.Options.ColumnStore != nil &&
+		meta.Options.ColumnStore.ActiveManifest != nil &&
+		meta.Options.ColumnStore.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
+		snap := c.db.AcquireSnapshot()
+		if snap == nil {
+			return nil, backenddb.ErrClosed
+		}
+		defer func() { _ = snap.Close() }()
+		catalog, err := loadCollectionCatalog(snap, meta.Name)
+		if err != nil {
+			return nil, err
+		}
+		if catalog == nil {
+			return nil, errCollectionNotFound
+		}
+		if catalog.meta.Options.ColumnStore == nil || !catalog.meta.Options.ColumnStore.Enabled {
+			return nil, errors.New("collections: column store compaction requires enabled column_store")
+		}
+		cfg := catalog.meta.Options.ColumnStore.copy()
+		if cfg.ActiveManifest != nil && cfg.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
+			rootName := collectionColumnManifestRootName(catalog.meta.Name)
+			if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
+				rootName = cfg.ManifestRoot.Name
+			}
+			baseRoot := catalog.rootID(rootName)
+			if baseRoot == 0 {
+				return nil, fmt.Errorf("collections: typed-column metadata inspection missing manifest root %q", rootName)
+			}
+			records, _, err := loadTypedColumnPartMetadataRecordsV2(ctx, snap, baseRoot, catalog.meta.Name, cfg, nil)
+			if err != nil {
+				return nil, err
+			}
+			return inspectTypedColumnPartMetadataFromRecords(ctx, c.db, cfg, records, c.nativeOperationLocalReads)
+		}
+	}
 	state, closeState, err := c.loadColumnStoreCompactionState(ctx)
 	if closeState != nil {
 		defer closeState()
@@ -167,52 +206,77 @@ func (c *Collection) inspectNativeTypedColumnPartMetadata(ctx context.Context) (
 	if err := validateColumnManifestIdentityAtRoot(snap, manifest.baseRoot, *cfg.ActiveManifest); err != nil {
 		return nil, err
 	}
-	manifestCharge, err := nativeTypedReadManifestCapacity(snap, manifest.baseRoot, nil)
+
+	lease, err := read.capture.NativeAllocator().AdmitNativeBytes(0)
 	if err != nil {
-		return nil, err
-	}
-	lease, err := read.capture.NativeAllocator().AdmitNativeBytes(manifestCharge)
-	if err != nil {
-		return nil, fmt.Errorf("native typed-column metadata manifest reserve %d bytes: %w", manifestCharge, err)
+		return nil, fmt.Errorf("native typed-column metadata manifest reserve: %w", err)
 	}
 	defer lease.Close()
 
-	records, err := loadColumnManifestRecordsFromRoot(snap, manifest.baseRoot)
-	if err != nil {
-		return nil, err
-	}
-	decoded, err := decodeColumnManifestSnapshotForScan(records)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateColumnManifestSnapshot(decoded, records, cfg, *cfg.ActiveManifest, read.meta.Name, "typed-column metadata inspection"); err != nil {
-		return nil, err
-	}
-
-	// Preflight peak single-part workspace (raw + decrypted + manifest + stats)
-	// before opening or reading any typed-column part image.
-	var maxPartBytes uint64
-	for _, rec := range records {
-		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
-			continue
+	var (
+		records      []columnManifestRecord
+		maxPartBytes uint64
+		totalCharge  uint64
+	)
+	if cfg.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
+		admitV2Bytes := func(n uint64) error {
+			if addErr := nativeTypedCheckedAdd(&totalCharge, n); addErr != nil {
+				return addErr
+			}
+			if resizeErr := lease.Resize(totalCharge); resizeErr != nil {
+				return fmt.Errorf("native typed-column metadata V2 manifest reserve %d bytes: %w", totalCharge, resizeErr)
+			}
+			return nil
 		}
-		part, decErr := decodeColumnManifestPartRecord(rec.value)
+		records, maxPartBytes, err = loadTypedColumnPartMetadataRecordsV2(ctx, snap, manifest.baseRoot, read.meta.Name, cfg, admitV2Bytes)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		manifestCharge, capErr := nativeTypedReadManifestCapacity(snap, manifest.baseRoot, nil)
+		if capErr != nil {
+			return nil, capErr
+		}
+		if err := lease.Resize(manifestCharge); err != nil {
+			return nil, fmt.Errorf("native typed-column metadata manifest reserve %d bytes: %w", manifestCharge, err)
+		}
+		totalCharge = manifestCharge
+
+		records, err = loadColumnManifestRecordsFromRoot(snap, manifest.baseRoot)
+		if err != nil {
+			return nil, err
+		}
+		decoded, decErr := decodeColumnManifestSnapshotForScan(records)
 		if decErr != nil {
 			return nil, decErr
 		}
-		if part.PartRole == ColumnManifestPartRoleTombstone {
-			continue
+		if err := validateColumnManifestSnapshot(decoded, records, cfg, *cfg.ActiveManifest, read.meta.Name, "typed-column metadata inspection"); err != nil {
+			return nil, err
 		}
-		if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart && part.AssetRef.PartID == typedColumnPartAssetPartID {
-			if part.AssetRef.Length < 0 {
-				return nil, backenddb.ErrNativeSemanticUnsupported
+
+		// Preflight peak single-part workspace (raw + decrypted + manifest + stats)
+		// before opening or reading any typed-column part image.
+		for _, rec := range records {
+			if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+				continue
 			}
-			if uint64(part.AssetRef.Length) > maxPartBytes {
-				maxPartBytes = uint64(part.AssetRef.Length)
+			part, decErr := decodeColumnManifestPartRecord(rec.value)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if part.PartRole == ColumnManifestPartRoleTombstone {
+				continue
+			}
+			if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart && part.AssetRef.PartID == typedColumnPartAssetPartID {
+				if part.AssetRef.Length < 0 {
+					return nil, backenddb.ErrNativeSemanticUnsupported
+				}
+				if uint64(part.AssetRef.Length) > maxPartBytes {
+					maxPartBytes = uint64(part.AssetRef.Length)
+				}
 			}
 		}
 	}
-	totalCharge := manifestCharge
 	if maxPartBytes > 0 {
 		partScratch, mulErr := nativeTypedCheckedMul(maxPartBytes, 16)
 		if mulErr != nil {
@@ -235,6 +299,155 @@ func (c *Collection) inspectNativeTypedColumnPartMetadata(ctx context.Context) (
 		return nil
 	}
 	return inspectTypedColumnPartMetadataFromRecordsWithCharge(ctx, read.database, cfg, records, true, chargeSummary)
+}
+
+func loadTypedColumnPartMetadataRecordsV2(
+	ctx context.Context,
+	snap *backenddb.Snapshot,
+	root uint64,
+	collectionName string,
+	cfg ColumnStoreConfig,
+	admitBytes func(uint64) error,
+) ([]columnManifestRecord, uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if snap == nil || root == 0 || !cfg.Enabled || cfg.AssetManager == nil ||
+		cfg.ActiveManifest == nil || cfg.RecoveryAuthoritativeManifest == nil ||
+		cfg.ActiveManifest.Format != columnSourceDirectoryFormatV2 ||
+		cfg.ActiveManifest.Version != 2 ||
+		!columnManifestIdentityValueEqual(*cfg.ActiveManifest, *cfg.RecoveryAuthoritativeManifest) {
+		return nil, 0, errors.New("collections: incomplete source directory V2 identity")
+	}
+	if err := validateColumnManifestIdentityAtRoot(snap, root, *cfg.ActiveManifest); err != nil {
+		return nil, 0, err
+	}
+	entry, err := snap.GetEntryAtRoot(root, []byte(columnSourceDirectoryHeaderKeyV2))
+	if err != nil {
+		return nil, 0, err
+	}
+	if entry.Flags&(node.FlagPointer|node.FlagTombstone) != 0 {
+		return nil, 0, errors.New("collections: source directory header is not inline")
+	}
+	header, err := decodeColumnSourceDirectoryHeaderV2(entry.Value)
+	if err != nil {
+		return nil, 0, err
+	}
+	schema, err := VectorPartitionSourceSchemaDigestV2(cfg)
+	if err != nil {
+		return nil, 0, err
+	}
+	if header.Generation != cfg.ActiveManifest.Generation ||
+		header.CollectionDigest != sha256.Sum256([]byte(collectionName)) ||
+		header.SchemaDigest != schema ||
+		header.AppliedCommandLSN != cfg.RecoveryAuthoritativeAppliedCommandLSN ||
+		binary.BigEndian.Uint64(header.Digest[:8]) != cfg.ActiveManifest.Checksum {
+		return nil, 0, errors.New("collections: source directory V2 identity mismatch")
+	}
+
+	const hardRecords = 1 << 20
+	const hardBytes = 64 << 20
+	var (
+		records      []columnManifestRecord
+		maxPartBytes uint64
+		rows         uint64
+		seenRecords  = 1
+		seenBytes    = int64(len(columnSourceDirectoryHeaderKeyV2) + len(entry.Value))
+	)
+	if seenBytes > hardBytes {
+		return nil, 0, ErrColumnAssetReachabilityManifestLimit
+	}
+	if admitBytes != nil {
+		if err := admitBytes(uint64(seenBytes)); err != nil {
+			return nil, 0, err
+		}
+	}
+
+	scanPrefix := func(prefix []byte, isPart bool) error {
+		it, err := snap.IteratorAtRoot(root, prefix, prefixEnd(prefix))
+		if err != nil {
+			return err
+		}
+		defer it.Close()
+		for it.Valid() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			key := it.UnsafeKey()
+			value, _, flags := it.UnsafeEntry()
+			if flags&(node.FlagPointer|node.FlagTombstone) != 0 || len(value) > 3000 {
+				return errors.New("collections: source directory asset record is not bounded inline data")
+			}
+			if seenRecords >= hardRecords || int64(len(key))+int64(len(value)) > hardBytes-seenBytes {
+				return ErrColumnAssetReachabilityManifestLimit
+			}
+			seenRecords++
+			seenBytes += int64(len(key) + len(value))
+			if isPart {
+				generation, partID, keyErr := columnManifestPartKeyFromRecordKeyForScan(key)
+				if keyErr != nil {
+					return keyErr
+				}
+				ref, count, _, _, _, reason, decErr := decodeColumnManifestPartFieldsForScan(value, cfg.AssetManager.Namespace)
+				if decErr != nil {
+					return decErr
+				}
+				if generation == 0 || generation > header.Generation || ref.Generation != generation || ref.PartID != partID || count <= 0 || count > vectorpartition.MaxSourceChunkRowsV2 {
+					return errors.New("collections: source directory V2 part identity/bounds")
+				}
+				op, ok := columnPhysicalScanOperationFromBytes(reason)
+				if !ok || op != ColumnPublishOperationInsert {
+					return errors.New("collections: source directory V2 refuses mutation part")
+				}
+				switch ref.Kind {
+				case ColumnAssetKindTCS1PartImage:
+					rows += uint64(count)
+				case ColumnAssetKindTCS1TypedColumnPart:
+					if ref.PartID == typedColumnPartAssetPartID {
+						if ref.Length < 0 {
+							return backenddb.ErrNativeSemanticUnsupported
+						}
+						if uint64(ref.Length) > maxPartBytes {
+							maxPartBytes = uint64(ref.Length)
+						}
+					}
+				default:
+					return errors.New("collections: source directory V2 unsupported asset kind")
+				}
+			}
+			if admitBytes != nil {
+				recCharge := uint64(unsafe.Sizeof(columnManifestRecord{}))
+				if addErr := nativeTypedCheckedAdd(&recCharge, uint64(len(key))); addErr != nil {
+					return addErr
+				}
+				if addErr := nativeTypedCheckedAdd(&recCharge, uint64(len(value))); addErr != nil {
+					return addErr
+				}
+				if err := admitBytes(recCharge); err != nil {
+					return err
+				}
+			}
+			records = append(records, columnManifestRecord{
+				key:   append([]byte(nil), key...),
+				value: append([]byte(nil), value...),
+			})
+			it.Next()
+		}
+		return it.Error()
+	}
+	if err := scanPrefix(columnManifestPartRecordPrefixBytes, true); err != nil {
+		return nil, 0, err
+	}
+	if rows != header.Rows {
+		return nil, 0, errors.New("collections: source directory V2 incomplete row coverage")
+	}
+	if err := scanPrefix(columnManifestAggregateMetadataRecordPrefixBytes, false); err != nil {
+		return nil, 0, err
+	}
+	return records, maxPartBytes, nil
 }
 
 func compactedPartMetadataSummaryRetainedBytes(summary CompactedPartMetadataSummary) (uint64, error) {

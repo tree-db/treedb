@@ -1,6 +1,7 @@
 package query
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -785,6 +786,252 @@ func TestDictEvalPhase2Table_EmptyStringReplacementAndArenaCompaction(t *testing
 			}
 		}
 	})
+}
+
+func TestDictEvalSpillStore_BoundedOpenWritersAndAppendReopen(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("Sequential256Parts_DefaultCap64_3Rounds", func(t *testing.T) {
+		const (
+			numParts = 256
+			rounds   = 3
+			maxMem   = 4 << 20
+		)
+		var curMem, peakMem atomic.Int64
+		store := newDictEvalSpillStore(numParts, maxMem, &curMem, &peakMem, "")
+		defer store.Close()
+
+		expected := make([][][]byte, numParts)
+		for r := 0; r < rounds; r++ {
+			for p := 0; p < numParts; p++ {
+				payload := []byte(fmt.Sprintf("part=%04d|round=%d|payload=%s", p, r, strings.Repeat("x", (p%17)+1)))
+				if err := store.AppendChunk(p, payload, r+1); err != nil {
+					t.Fatalf("AppendChunk(part=%d, round=%d): %v", p, r, err)
+				}
+				expected[p] = append(expected[p], payload)
+				if openNow := store.OpenWriterCount(); openNow > dictEvalMaxOpenSpillWriters {
+					t.Fatalf("OpenWriterCount=%d exceeds cap %d (part=%d round=%d)", openNow, dictEvalMaxOpenSpillWriters, p, r)
+				}
+			}
+		}
+
+		if peakOpen := store.PeakOpenWriterCount(); peakOpen > dictEvalMaxOpenSpillWriters || peakOpen == 0 {
+			t.Fatalf("PeakOpenWriterCount=%d want in [1, %d]", peakOpen, dictEvalMaxOpenSpillWriters)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		if openNow := store.OpenWriterCount(); openNow != 0 {
+			t.Fatalf("OpenWriterCount after SealForRead=%d want 0", openNow)
+		}
+		if gotCur := curMem.Load(); gotCur != 0 {
+			t.Fatalf("curMem after SealForRead=%d want 0", gotCur)
+		}
+		if gotPeak := peakMem.Load(); gotPeak > maxMem {
+			t.Fatalf("peakMem=%d exceeds maxMem=%d", gotPeak, maxMem)
+		}
+
+		spillDir := store.Dir()
+		var scratch []byte
+		for p := 0; p < numParts; p++ {
+			var gotChunks [][]byte
+			var gotRecs int
+			if err := store.ForEachChunk(ctx, p, &scratch, func(chunk []byte, recs int) error {
+				cp := append([]byte(nil), chunk...)
+				gotChunks = append(gotChunks, cp)
+				gotRecs += recs
+				return nil
+			}); err != nil {
+				t.Fatalf("ForEachChunk(part=%d): %v", p, err)
+			}
+			if len(gotChunks) != len(expected[p]) {
+				t.Fatalf("part %d chunk count=%d want %d", p, len(gotChunks), len(expected[p]))
+			}
+			wantRecs := rounds * (rounds + 1) / 2
+			if gotRecs != wantRecs {
+				t.Fatalf("part %d recs=%d want %d", p, gotRecs, wantRecs)
+			}
+			for i := range expected[p] {
+				if !bytes.Equal(gotChunks[i], expected[p][i]) {
+					t.Fatalf("part %d chunk %d=%q want %q", p, i, gotChunks[i], expected[p][i])
+				}
+			}
+		}
+
+		store.Close()
+		if spillDir != "" {
+			if _, err := os.Stat(spillDir); !os.IsNotExist(err) {
+				t.Fatalf("spill dir %q still exists after Close: %v", spillDir, err)
+			}
+		}
+	})
+
+	t.Run("Concurrent160Parts_TightCap8_WithDropBuffers", func(t *testing.T) {
+		const (
+			numParts    = 160
+			maxOpen     = 8
+			numWorkers  = 16 // intentionally > maxOpen to exercise writerCond waiting
+			roundsPerW  = 4
+			maxMem      = 2 << 20
+		)
+		var curMem, peakMem atomic.Int64
+		store := newDictEvalSpillStoreWithMaxOpen(numParts, maxOpen, maxMem, &curMem, &peakMem, "")
+		defer store.Close()
+
+		var (
+			wg    sync.WaitGroup
+			errCh = make(chan error, numWorkers+1)
+		)
+		for w := 0; w < numWorkers; w++ {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				for r := 0; r < roundsPerW; r++ {
+					for step := 0; step < numParts; step++ {
+						p := (step + workerID*13 + r*7) % numParts
+						payload := []byte(fmt.Sprintf("w=%02d|r=%d|p=%04d", workerID, r, p))
+						if err := store.AppendChunk(p, payload, 1); err != nil {
+							errCh <- fmt.Errorf("worker %d part %d round %d: %w", workerID, p, r, err)
+							return
+						}
+					}
+					if workerID%4 == 0 {
+						if err := store.DropWriterBuffers(); err != nil {
+							errCh <- fmt.Errorf("worker %d DropWriterBuffers: %w", workerID, err)
+							return
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent spill error: %v", err)
+		}
+
+		if peakOpen := store.PeakOpenWriterCount(); peakOpen > maxOpen || peakOpen == 0 {
+			t.Fatalf("PeakOpenWriterCount=%d want in [1, %d]", peakOpen, maxOpen)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		if openNow := store.OpenWriterCount(); openNow != 0 {
+			t.Fatalf("OpenWriterCount after SealForRead=%d want 0", openNow)
+		}
+		if gotCur := curMem.Load(); gotCur != 0 {
+			t.Fatalf("curMem after SealForRead=%d want 0", gotCur)
+		}
+		if gotPeak := peakMem.Load(); gotPeak > maxMem {
+			t.Fatalf("peakMem=%d exceeds maxMem=%d", gotPeak, maxMem)
+		}
+
+		var scratch []byte
+		wantChunksPerPart := numWorkers * roundsPerW
+		for p := 0; p < numParts; p++ {
+			seen := make(map[string]int, wantChunksPerPart)
+			var gotRecs int
+			if err := store.ForEachChunk(ctx, p, &scratch, func(chunk []byte, recs int) error {
+				seen[string(chunk)]++
+				gotRecs += recs
+				return nil
+			}); err != nil {
+				t.Fatalf("ForEachChunk(part=%d): %v", p, err)
+			}
+			if gotRecs != wantChunksPerPart {
+				t.Fatalf("part %d recs=%d want %d", p, gotRecs, wantChunksPerPart)
+			}
+			for w := 0; w < numWorkers; w++ {
+				for r := 0; r < roundsPerW; r++ {
+					want := fmt.Sprintf("w=%02d|r=%d|p=%04d", w, r, p)
+					if seen[want] != 1 {
+						t.Fatalf("part %d missing or duplicate chunk %q (count=%d)", p, want, seen[want])
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("Max1024Parts_DefaultCap64_2Rounds", func(t *testing.T) {
+		const (
+			numParts = dictEvalMaxParts
+			maxMem   = 8 << 20
+		)
+		var curMem, peakMem atomic.Int64
+		store := newDictEvalSpillStore(numParts, maxMem, &curMem, &peakMem, "")
+		defer store.Close()
+
+		for r := 0; r < 2; r++ {
+			for p := 0; p < numParts; p++ {
+				payload := []byte(fmt.Sprintf("p%04d-r%d", p, r))
+				if err := store.AppendChunk(p, payload, 1); err != nil {
+					t.Fatalf("AppendChunk(part=%d, round=%d): %v", p, r, err)
+				}
+			}
+		}
+		if peakOpen := store.PeakOpenWriterCount(); peakOpen > dictEvalMaxOpenSpillWriters {
+			t.Fatalf("PeakOpenWriterCount=%d exceeds cap %d", peakOpen, dictEvalMaxOpenSpillWriters)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		if openNow := store.OpenWriterCount(); openNow != 0 {
+			t.Fatalf("OpenWriterCount after SealForRead=%d want 0", openNow)
+		}
+		var scratch []byte
+		for p := 0; p < numParts; p++ {
+			var chunks []string
+			if err := store.ForEachChunk(ctx, p, &scratch, func(chunk []byte, recs int) error {
+				chunks = append(chunks, string(chunk))
+				return nil
+			}); err != nil {
+				t.Fatalf("ForEachChunk(part=%d): %v", p, err)
+			}
+			want0 := fmt.Sprintf("p%04d-r0", p)
+			want1 := fmt.Sprintf("p%04d-r1", p)
+			if len(chunks) != 2 || chunks[0] != want0 || chunks[1] != want1 {
+				t.Fatalf("part %d chunks=%v want [%q %q]", p, chunks, want0, want1)
+			}
+		}
+	})
+}
+
+func TestDictEvalPhase2Table_EnsureStrArenaCapReservesReplacementBuffer(t *testing.T) {
+	tbl := &dictEvalPhase2Table{
+		strArena: make([]byte, 4096, 4096),
+	}
+	baseBytes := tbl.approxBytes()
+	tbl.accounted = baseBytes
+
+	// Budget allows baseBytes + delta (4096) but NOT simultaneous oldCap (4096) + newCap (8192).
+	// ensureStrArenaCap must reserve full newCap during copy and fail closed instead of exceeding maxMem.
+	var curMem, peakMem atomic.Int64
+	curMem.Store(baseBytes)
+	peakMem.Store(baseBytes)
+	tightMax := baseBytes + 4096 + 1024 // >= baseBytes + delta(4096), but < baseBytes + need(6144)
+	if err := tbl.ensureStrArenaCap(2048, tightMax, &curMem, &peakMem); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("ensureStrArenaCap under tight simultaneous-buffer budget: got err=%v want ErrMemoryLimitExceeded", err)
+	}
+	if curMem.Load() != baseBytes {
+		t.Fatalf("curMem after failed growth=%d want %d", curMem.Load(), baseBytes)
+	}
+
+	// With enough budget for simultaneous oldCap (4096) + need (6144), growth succeeds,
+	// peakMem captures the simultaneous peak, and oldCap is refunded after swap.
+	okMax := baseBytes + 6144
+	if err := tbl.ensureStrArenaCap(2048, okMax, &curMem, &peakMem); err != nil {
+		t.Fatalf("ensureStrArenaCap under sufficient budget: %v", err)
+	}
+	if peakMem.Load() < baseBytes+6144 {
+		t.Fatalf("peakMem=%d did not capture simultaneous old+new arena peak (>= %d)", peakMem.Load(), baseBytes+6144)
+	}
+	if peakMem.Load() > okMax {
+		t.Fatalf("peakMem=%d exceeded okMax=%d", peakMem.Load(), okMax)
+	}
+	wantFinal := tbl.approxBytes()
+	if curMem.Load() != wantFinal {
+		t.Fatalf("curMem after growth swap=%d want %d (oldCap refunded)", curMem.Load(), wantFinal)
+	}
 }
 
 func BenchmarkColumnarDictEvalQ28_HotVsSpilled(b *testing.B) {

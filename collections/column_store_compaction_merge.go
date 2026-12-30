@@ -3130,6 +3130,9 @@ func (c *Collection) columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx contex
 	if len(windows) == 0 {
 		return stats, nil
 	}
+	// Coalesce generation-summary sidecar refreshes across intermediate merge
+	// waves and flush once for the final published generation when exiting.
+	defer c.deferPendingColumnGenerationSummary(ctx)()
 	maxWindowsPerCommit := opts.MaxWindowsPerCommit
 	if maxWindowsPerCommit <= 0 {
 		maxWindowsPerCommit = DefaultMaxInsertOnlyMergeWindowsPerCommit

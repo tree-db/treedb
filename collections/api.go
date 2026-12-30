@@ -592,6 +592,7 @@ type Collection struct {
 	pendingGenSummaryGen                 atomic.Uint64
 	pendingGenSummaryChecksum            atomic.Uint64
 	pendingGenSummaryReady               atomic.Bool
+	pendingGenSummaryDeferDepth          atomic.Int32
 	semanticStreamBlockIDFallback        semanticStreamBlockIDAllocatorState
 	insertStatsMu                        sync.RWMutex
 	lastInsertStats                      *CollectionInsertStats
@@ -5260,7 +5261,7 @@ func (unlock collectionMutationUnlock) Unlock() {
 	unlock.domain.mutationHeld.Store(false)
 	unlock.domain.mutationMu.Unlock()
 	unlock.domain.observeMutationLock(unlock.wait, hold)
-	if unlock.col != nil && unlock.col.pendingGenSummaryReady.Load() {
+	if unlock.col != nil && unlock.col.pendingGenSummaryDeferDepth.Load() == 0 && unlock.col.pendingGenSummaryReady.Load() {
 		unlock.col.flushPendingColumnGenerationSummary(unlock.ctx)
 	}
 }

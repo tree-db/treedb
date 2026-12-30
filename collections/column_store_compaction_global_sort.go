@@ -92,17 +92,43 @@ const maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes int64 = 2 << 30
 const maxGlobalSortPhase3VeryHighRAMPerWorkerBudgetBytes int64 = 8 << 30
 
 const (
-	// globalSortAutoTargetDesiredParts is the target L1 part count for large
-	// tables when TargetMergedPartRows is left automatic (0) and host/cgroup
-	// memory allows larger consolidated parts: few enough parts to avoid cold
-	// file-open and dictionary duplication overhead, while preserving fine
-	// sort-key zone-map pruning and multi-core scan parallelism.
+	// globalSortAutoTargetDesiredParts is the baseline target L1 part count
+	// for large tables on <= 48-core hosts when TargetMergedPartRows is left
+	// automatic (0) and host/cgroup memory allows larger consolidated parts:
+	// few enough parts to avoid cold file-open and dictionary duplication
+	// overhead, while preserving fine sort-key zone-map pruning and multi-core
+	// scan parallelism.
 	globalSortAutoTargetDesiredParts = 32
 
-	// globalSortAutoTargetMaxRows caps automatic merged part row targets so
-	// single-part dictionary/arena footprints remain bounded and point-lookup
-	// zone-map selectivity stays high (exact multiple of 8192-row granules).
+	// globalSortAutoTargetMaxDesiredParts caps CPU-core-scaled target L1 part
+	// counts on high-core hosts (e.g. 192-vCPU hosts -> (192*2)/3 = 128) so
+	// per-part dictionary/regex/LIKE and scan fan-out keep all cores saturated
+	// without over-fragmenting into thousands of tiny parts.
+	globalSortAutoTargetMaxDesiredParts = 128
+
+	// globalSortAutoTargetMaxRows caps automatic merged part row targets for
+	// narrow / numeric-heavy schemas so single-part footprints remain bounded
+	// and point-lookup zone-map selectivity stays high (exact multiple of
+	// 8192-row granules).
 	globalSortAutoTargetMaxRows = 4_096_000
+
+	// globalSortAutoTargetMediumStringColsThreshold and
+	// globalSortAutoTargetMediumStringMaxRows cap automatic part row targets
+	// on schemas with moderate string-column fan-out (8..15 string columns) so
+	// per-part string dictionaries stay safely below the 256 MiB compressed-
+	// dictionary limit (exact multiple of 8192-row granules).
+	globalSortAutoTargetMediumStringColsThreshold = 8
+	globalSortAutoTargetMediumStringMaxRows       = 1_048_576 // 128 * 8192
+
+	// globalSortAutoTargetWideStringColsThreshold and
+	// globalSortAutoTargetWideStringMaxRows cap automatic part row targets on
+	// wide string-heavy schemas (>= 16 string columns) across all host sizes
+	// so single-column string dictionaries stay below the 256 MiB compressed-
+	// dictionary limit (preserving FrontCoded/FSST + ZSTD), Phase-3 buckets
+	// fit in RAM without spilling to disk, and multi-core per-part workloads
+	// stay saturated (exact multiple of 8192-row granules).
+	globalSortAutoTargetWideStringColsThreshold = 16
+	globalSortAutoTargetWideStringMaxRows       = 786_432 // 96 * 8192
 
 	// globalSortAutoTargetLowRAMMaxRows caps automatic target rows on
 	// memory-constrained hosts/cgroups (effective auto budget <= 2 GiB, i.e.
@@ -684,12 +710,53 @@ func estimateGlobalSortAutoTargetRowWorkingBytes(cols []ColumnStoreColumn) int64
 	}
 	// Conservatively account for live bucket storage + concurrent emitter
 	// staging (~2.5x fixed row width), sort index scratch (~68B/row), and
-	// amortized per-string-column dictionary/arena staging (~24B/col/row).
-	working := saturatingAddInt64((fixedRowBytes*5)/2+68, saturatingMulInt64(stringCols, 24))
+	// amortized per-string-column dictionary/arena + double-packed emit
+	// staging (~40B/col/row).
+	working := saturatingAddInt64((fixedRowBytes*5)/2+68, saturatingMulInt64(stringCols, 40))
 	if working < 128 {
 		working = 128
 	}
 	return working
+}
+
+func countGlobalSortAutoTargetStringCols(cols []ColumnStoreColumn) int {
+	stringCols := 0
+	for i := range cols {
+		switch cols[i].ValueType {
+		case ColumnStoreValueString, ColumnStoreValueStringList:
+			stringCols++
+		}
+	}
+	return stringCols
+}
+
+func resolveGlobalSortAutoTargetDesiredParts(maxProcs int) int64 {
+	desired := int64(globalSortAutoTargetDesiredParts)
+	if maxProcs > globalSortAutoTargetDesiredParts {
+		scaled := int64(globalSortAutoTargetMaxDesiredParts)
+		if int64(maxProcs) <= math.MaxInt64/2 {
+			scaled = (int64(maxProcs) * 2) / 3
+		}
+		if scaled > desired {
+			desired = scaled
+		}
+	}
+	if desired > globalSortAutoTargetMaxDesiredParts {
+		desired = globalSortAutoTargetMaxDesiredParts
+	}
+	return desired
+}
+
+func resolveGlobalSortAutoTargetMaxRows(cols []ColumnStoreColumn) int64 {
+	stringCols := countGlobalSortAutoTargetStringCols(cols)
+	switch {
+	case stringCols >= globalSortAutoTargetWideStringColsThreshold:
+		return globalSortAutoTargetWideStringMaxRows
+	case stringCols >= globalSortAutoTargetMediumStringColsThreshold:
+		return globalSortAutoTargetMediumStringMaxRows
+	default:
+		return globalSortAutoTargetMaxRows
+	}
 }
 
 func resolveGlobalSortPhase3MaxPerWorkerBudgetBytes(totalBudget int64) int64 {
@@ -723,7 +790,7 @@ func resolveAutoTargetMergedPartRows(totalRows int, cols []ColumnStoreColumn, ex
 	if explicitMemBudget <= 0 {
 		rawAutoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
 	}
-	return resolveAutoTargetMergedPartRowsWithInputs(totalRows, cols, explicitMemBudget, rawAutoTotalBudget)
+	return resolveAutoTargetMergedPartRowsWithInputsAndProcs(totalRows, cols, explicitMemBudget, rawAutoTotalBudget, runtime.GOMAXPROCS(0))
 }
 
 func resolveAutoTargetMergedPartRowsWithInputs(
@@ -732,15 +799,27 @@ func resolveAutoTargetMergedPartRowsWithInputs(
 	explicitMemBudget int64,
 	rawAutoTotalBudget int64,
 ) int {
+	return resolveAutoTargetMergedPartRowsWithInputsAndProcs(totalRows, cols, explicitMemBudget, rawAutoTotalBudget, runtime.GOMAXPROCS(0))
+}
+
+func resolveAutoTargetMergedPartRowsWithInputsAndProcs(
+	totalRows int,
+	cols []ColumnStoreColumn,
+	explicitMemBudget int64,
+	rawAutoTotalBudget int64,
+	maxProcs int,
+) int {
 	if totalRows <= DefaultTargetMergedPartRows {
 		return DefaultTargetMergedPartRows
 	}
-	scaleTarget := (int64(totalRows)-1)/globalSortAutoTargetDesiredParts + 1
+	desiredParts := resolveGlobalSortAutoTargetDesiredParts(maxProcs)
+	schemaMaxRows := resolveGlobalSortAutoTargetMaxRows(cols)
+	scaleTarget := (int64(totalRows)-1)/desiredParts + 1
 	if scaleTarget < DefaultTargetMergedPartRows {
 		scaleTarget = DefaultTargetMergedPartRows
 	}
-	if scaleTarget > globalSortAutoTargetMaxRows {
-		scaleTarget = globalSortAutoTargetMaxRows
+	if scaleTarget > schemaMaxRows {
+		scaleTarget = schemaMaxRows
 	}
 
 	var (
@@ -779,11 +858,12 @@ func resolveAutoTargetMergedPartRowsWithInputs(
 		return DefaultTargetMergedPartRows
 	}
 	aligned := (target / globalSortAutoTargetGranuleAlignRows) * globalSortAutoTargetGranuleAlignRows
-	if aligned >= DefaultTargetMergedPartRows {
-		target = aligned
+	if aligned < DefaultTargetMergedPartRows {
+		return DefaultTargetMergedPartRows
 	}
-	if target > globalSortAutoTargetMaxRows {
-		target = globalSortAutoTargetMaxRows
+	target = aligned
+	if target > schemaMaxRows {
+		target = schemaMaxRows
 	}
 	return int(target)
 }
@@ -829,17 +909,20 @@ func estimateGlobalSortBucketWorkerPeakBytesWithCap(cols []ColumnStoreColumn, ta
 	if est < rowBytes || est > capBytes {
 		est = capBytes
 	}
+	workingEst := saturatingMulInt64(int64(targetRows), estimateGlobalSortAutoTargetRowWorkingBytes(cols))
 	if capBytes > maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes {
-		// On > 32 GiB hosts where per-worker budgets can exceed 2 GiB, align
-		// the per-worker reservation with the auto target working-set estimate
-		// so consolidated wide buckets stay in RAM without early spill splits.
-		workingEst := saturatingMulInt64(int64(targetRows), estimateGlobalSortAutoTargetRowWorkingBytes(cols))
-		if workingEst > capBytes {
-			workingEst = capBytes
-		}
-		if workingEst > est {
-			est = workingEst
-		}
+		// On > 32 GiB hosts where per-worker budgets can exceed 2 GiB, reserve
+		// 1.5x targetRows working-set headroom (matching splitThreshold =
+		// targetRows*3/2) so skewed wide string buckets stay in RAM during
+		// Phase 3 sort+emit without triggering external spill runs while inner
+		// per-column workers keep all CPU cores saturated.
+		workingEst = saturatingAddInt64(workingEst, workingEst/2)
+	}
+	if workingEst > capBytes {
+		workingEst = capBytes
+	}
+	if workingEst > est {
+		est = workingEst
 	}
 	if est < globalSortMergeAutoPerWorkerTargetBytes {
 		return globalSortMergeAutoPerWorkerTargetBytes
@@ -1032,6 +1115,7 @@ func estimateGlobalSortExplicitAutoBucketWorkerTargetBytes(cols []ColumnStoreCol
 	colBytes := saturatingMulInt64(int64(len(cols)), 4<<20)
 	est := saturatingAddInt64(rowBytes, colBytes)
 	workingEst := saturatingMulInt64(int64(targetRows), estimateGlobalSortAutoTargetRowWorkingBytes(cols))
+	workingEst = saturatingAddInt64(workingEst, workingEst/2)
 	if workingEst > est {
 		est = workingEst
 	}

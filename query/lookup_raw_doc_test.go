@@ -730,6 +730,7 @@ func TestLookupSpec_BSONRawDocFieldsOrderAndSignedDecimal128(t *testing.T) {
 							{Name: "u_wrap", Expr: query.Call("JSON_EXTRACT_RAW_BSON", query.Field("raw_bson"), query.Lit(query.StringValue("$.u_scaled.$numberDecimal")))},
 							{Name: "neg", Expr: query.Call("JSON_EXTRACT_RAW_BSON", query.Field("raw_bson"), query.Lit(query.StringValue("$.neg")))},
 							{Name: "inf", Expr: query.Call("JSON_EXTRACT_RAW_BSON", query.Field("raw_bson"), query.Lit(query.StringValue("$.inf")))},
+							{Name: "meta_parent", Expr: query.Call("JSON_EXTRACT_RAW_BSON", query.Field("raw_bson"), query.Lit(query.StringValue("$.meta")))},
 						},
 					}
 					cp, err := query.Compile(lc, mgr, plan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
@@ -767,6 +768,26 @@ func TestLookupSpec_BSONRawDocFieldsOrderAndSignedDecimal128(t *testing.T) {
 					}
 					if vals[7].Kind != query.KindObject {
 						t.Fatalf("inf = %#v, want relaxed ExtJSON $numberDouble object", vals[7])
+					}
+					// Parent extraction `$.meta` must preserve native Binary subtype
+					// alongside Extended JSON `$numberDecimal` for fractional Decimal128.
+					if vals[8].Kind != query.KindObject {
+						t.Fatalf("meta_parent = %#v, want KindObject", vals[8])
+					}
+					var gotBin, gotDec query.Value
+					for i := 0; i+1 < len(vals[8].Elems); i += 2 {
+						switch vals[8].Elems[i].AsString() {
+						case "bin":
+							gotBin = vals[8].Elems[i+1]
+						case "dec":
+							gotDec = vals[8].Elems[i+1]
+						}
+					}
+					if gotBin.Kind != query.KindBytes || gotBin.I64 != 0x05 || string(gotBin.Bytes) != "abc" {
+						t.Fatalf("meta_parent.bin = %#v, want KindBytes subtype=5 'abc'", gotBin)
+					}
+					if gotDec.Kind != query.KindObject || len(gotDec.Elems) != 2 || gotDec.Elems[0].AsString() != "$numberDecimal" || gotDec.Elems[1].AsString() != "12.34" {
+						t.Fatalf("meta_parent.dec = %#v, want {$numberDecimal: '12.34'}", gotDec)
 					}
 				}
 			})

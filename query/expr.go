@@ -1381,47 +1381,71 @@ func traverseObjectPath(v Value, parts []string) Value {
 	return cur
 }
 
-func bsonCoreValueMatchesRelaxedExtJSON(v bsoncore.Value) bool {
-	switch v.Type {
-	case bsoncore.TypeNull, bsoncore.TypeBoolean,
-		bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeString:
-		return true
-	case bsoncore.TypeDouble:
-		f, ok := v.DoubleOK()
-		return ok && !math.IsNaN(f) && !math.IsInf(f, 0)
-	case bsoncore.TypeArray:
-		vals, err := bsoncore.Array(v.Data).Values()
-		if err != nil {
-			return false
-		}
-		for _, ev := range vals {
-			if !bsonCoreValueMatchesRelaxedExtJSON(ev) {
-				return false
-			}
-		}
-		return true
-	case bsoncore.TypeEmbeddedDocument:
-		elems, err := bsoncore.Document(v.Data).Elements()
-		if err != nil {
-			return false
-		}
-		for _, el := range elems {
-			if !bsonCoreValueMatchesRelaxedExtJSON(el.Value()) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
-}
-
 func extractRawBSONJSONPathExtJSONFallback(rawDoc []byte, parts []string, arena *ByteArena) (Value, error) {
 	extJSON, mErr := bson.MarshalExtJSON(bson.Raw(rawDoc), false, false)
 	if mErr != nil {
 		return Value{}, mErr
 	}
 	raw, dt, _, gErr := jsonparser.Get(extJSON, parts...)
+	if gErr != nil {
+		return NullValue(), nil
+	}
+	return parseJSONParserValue(raw, dt, arena)
+}
+
+func bsonCoreValueToRawExtractValue(v bsoncore.Value, arena *ByteArena, mongoMode bool) (Value, error) {
+	switch v.Type {
+	case bsoncore.TypeArray:
+		vals, err := bsoncore.Array(v.Data).Values()
+		if err != nil {
+			return NullValue(), err
+		}
+		elems := make([]Value, len(vals))
+		for i, ev := range vals {
+			qv, err := bsonCoreValueToRawExtractValue(ev, arena, mongoMode)
+			if err != nil {
+				return Value{}, err
+			}
+			elems[i] = qv
+		}
+		return ArrayValue(elems), nil
+	case bsoncore.TypeEmbeddedDocument:
+		elems, err := bsoncore.Document(v.Data).Elements()
+		if err != nil {
+			return NullValue(), err
+		}
+		kv := make([]Value, 0, len(elems)*2)
+		for _, el := range elems {
+			qv, err := bsonCoreValueToRawExtractValue(el.Value(), arena, mongoMode)
+			if err != nil {
+				return Value{}, err
+			}
+			kv = append(kv, StringValue(el.Key()), qv)
+		}
+		return ObjectValue(kv), nil
+	case bsoncore.TypeNull, bsoncore.TypeBoolean,
+		bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeString,
+		bsoncore.TypeBinary, bsoncore.TypeDecimal128:
+		qv, err := bsonCoreValueToQueryValueOpts(v, arena, mongoMode)
+		if err == nil {
+			return qv, nil
+		}
+		if !errors.Is(err, ErrUnsupportedPlan) {
+			return Value{}, err
+		}
+	case bsoncore.TypeDouble:
+		if f, ok := v.DoubleOK(); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return Float64Value(f), nil
+		}
+	}
+	// Leaf requires relaxed Extended JSON (e.g. fractional/out-of-range
+	// Decimal128, non-finite Double, DateTime, ObjectID, Undefined).
+	wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", v))
+	extJSON, err := bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
+	if err != nil {
+		return NullValue(), nil
+	}
+	raw, dt, _, gErr := jsonparser.Get(extJSON, "v")
 	if gErr != nil {
 		return NullValue(), nil
 	}
@@ -1463,20 +1487,12 @@ func extractRawBSONJSONPath(rawDoc []byte, parts []string, arena *ByteArena, mon
 			return extractRawBSONJSONPathExtJSONFallback(rawDoc, parts, arena)
 		}
 	}
-	// Preserve native BSON Binary subtypes and exact integer Decimal128 values
-	// (int64 and uint64) at the leaf, while matching relaxed Extended JSON for
-	// non-finite doubles (NaN/Infinity — preserving streaming vs materialized
-	// parity), fractional/out-of-range Decimal128, and explicit wrapper paths
-	// (e.g. "$numberDecimal"/"$numberDouble", which already took the fallback above).
-	if cur.Type == bsoncore.TypeBinary || cur.Type == bsoncore.TypeDecimal128 || bsonCoreValueMatchesRelaxedExtJSON(cur) {
-		v, err := bsonCoreValueToQueryValueOpts(cur, arena, mongoMode)
-		if err == nil {
-			return v, nil
-		} else if !errors.Is(err, ErrUnsupportedPlan) {
-			return v, err
-		}
-	}
-	return extractRawBSONJSONPathExtJSONFallback(rawDoc, parts, arena)
+	// Recursively convert selected values so native BSON leaves (Binary with
+	// subtype, exact int64/uint64 Decimal128, finite doubles, ints, strings,
+	// bools, null) stay native inside selected objects/arrays while leaves that
+	// require relaxed Extended JSON (fractional Decimal128, non-finite doubles,
+	// DateTime, ObjectID, Undefined) fall back leaf-by-leaf.
+	return bsonCoreValueToRawExtractValue(cur, arena, mongoMode)
 }
 
 func traverseLiteralObjectKeysWithArena(v Value, keys []string, arena *ByteArena, reparseStrings bool) (Value, error) {

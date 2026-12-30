@@ -23,9 +23,10 @@ import (
 )
 
 var (
-	errRadixFallback          = errors.New("query: radix groupby fallback")
-	errRadixPartitionTooLarge = errors.New("query: radix partition exceeds memory budget")
-	errRadixL2BudgetExceeded  = errors.New("query: radix L2 sub-split exceeds budget")
+	errRadixFallback           = errors.New("query: radix groupby fallback")
+	errRadixPartitionTooLarge  = errors.New("query: radix partition exceeds memory budget")
+	errRadixSharedBudgetDenied = errors.New("query: radix shared memory budget denied")
+	errRadixL2BudgetExceeded   = errors.New("query: radix L2 sub-split exceeds budget")
 )
 
 type radixKeyShape uint8
@@ -5131,11 +5132,11 @@ func (t *radixPartTable) ensureSharedBudget(targetBytes int64) error {
 	delta := targetBytes - t.sharedReserved
 	if t.sharedReserved == 0 {
 		if !t.sharedBudget.tryReserveActiveMemHeld(delta) {
-			return errRadixPartitionTooLarge
+			return errRadixSharedBudgetDenied
 		}
 	} else {
 		if !t.sharedBudget.tryReserveActiveMem(delta) {
-			return errRadixPartitionTooLarge
+			return errRadixSharedBudgetDenied
 		}
 	}
 	t.sharedReserved = targetBytes
@@ -5543,7 +5544,14 @@ func newRadixPartTableInternal(
 	return newRadixPartTableWithSharedBudget(plan, seed, estRows, estTotalBytes, budgetBytes, semantics, exactSumStr, zeroCopyChunks, exactPreSize, nil)
 }
 
-func newRadixPartTableWithSharedBudget(
+func minRadixPartTableInitBytes(plan *radixGroupByPlan) int64 {
+	if plan != nil && plan.useFlatI64Table() {
+		return 16 * radixFlatI64SlotBytes
+	}
+	return 16 * radixBucketBytes
+}
+
+func newRadixPartTableWithPreReservedBudget(
 	plan *radixGroupByPlan,
 	seed uint64,
 	estRows int64,
@@ -5554,16 +5562,34 @@ func newRadixPartTableWithSharedBudget(
 	zeroCopyChunks bool,
 	exactPreSize bool,
 	shared *radixPhase2Collector,
+	preReservedTbl int64,
 ) (*radixPartTable, error) {
+	releasePreReserved := func() {
+		if shared != nil && preReservedTbl > 0 {
+			shared.releaseHeldHTMem(preReservedTbl)
+			preReservedTbl = 0
+		}
+	}
 	if plan.useFlatI64Table() {
 		initBuckets := computeRadixFlatI64InitBuckets(estRows, budgetBytes, exactPreSize)
 		initBytes := int64(initBuckets) * radixFlatI64SlotBytes
 		if budgetBytes > 0 && initBytes > budgetBytes {
+			releasePreReserved()
 			return nil, errRadixPartitionTooLarge
 		}
+		reserved := preReservedTbl
 		if shared != nil && shared.maxMem > 0 {
-			if !shared.tryReserveActiveMemHeld(initBytes) {
-				return nil, errRadixPartitionTooLarge
+			if reserved == 0 {
+				if !shared.tryReserveActiveMemHeld(initBytes) {
+					return nil, errRadixSharedBudgetDenied
+				}
+				reserved = initBytes
+			} else if initBytes > reserved {
+				if !shared.tryReserveActiveMem(initBytes - reserved) {
+					releasePreReserved()
+					return nil, errRadixSharedBudgetDenied
+				}
+				reserved = initBytes
 			}
 		}
 		t := &radixPartTable{
@@ -5575,13 +5601,17 @@ func newRadixPartTableWithSharedBudget(
 			flatI64:     make([]radixFlatI64Slot, initBuckets),
 			growAt:      radixGrowAt(initBuckets),
 		}
-		if shared != nil && shared.maxMem > 0 {
+		if shared != nil && shared.maxMem > 0 && reserved > 0 {
 			t.sharedBudget = shared
-			t.sharedReserved = initBytes
+			t.sharedReserved = reserved
+			preReservedTbl = 0
 		}
 		if budgetBytes > 0 && t.memBytes() > budgetBytes {
 			t.releaseSharedBudget()
 			return nil, errRadixPartitionTooLarge
+		}
+		if t.sharedReserved > 0 {
+			t.shrinkSharedBudget(t.memBytes())
 		}
 		return t, nil
 	}
@@ -5603,9 +5633,10 @@ func newRadixPartTableWithSharedBudget(
 	}
 	bucketBytes := int64(initBuckets) * radixBucketBytes
 	if budgetBytes > 0 && bucketBytes > budgetBytes {
+		releasePreReserved()
 		return nil, errRadixPartitionTooLarge
 	}
-	var preReserved int64
+	preReserved := preReservedTbl
 	if shared != nil && shared.maxMem > 0 {
 		// Reserve upfront before allocating bucket/entry/arena slices.
 		estInit := bucketBytes
@@ -5618,12 +5649,23 @@ func newRadixPartTableWithSharedBudget(
 				estInit = estTotal
 			}
 		}
-		if shared.tryReserveActiveMemHeld(estInit) {
+		if preReserved == 0 {
+			if shared.tryReserveActiveMemHeld(estInit) {
+				preReserved = estInit
+			} else if estInit > bucketBytes && shared.tryReserveActiveMemHeld(bucketBytes) {
+				preReserved = bucketBytes
+			} else {
+				return nil, errRadixSharedBudgetDenied
+			}
+		} else if bucketBytes > preReserved {
+			if shared.tryReserveActiveMem(bucketBytes - preReserved) {
+				preReserved = bucketBytes
+			} else {
+				releasePreReserved()
+				return nil, errRadixSharedBudgetDenied
+			}
+		} else if estInit > preReserved && shared.tryReserveActiveMem(estInit-preReserved) {
 			preReserved = estInit
-		} else if estInit > bucketBytes && shared.tryReserveActiveMemHeld(bucketBytes) {
-			preReserved = bucketBytes
-		} else {
-			return nil, errRadixPartitionTooLarge
 		}
 	}
 
@@ -5642,6 +5684,7 @@ func newRadixPartTableWithSharedBudget(
 	if preReserved > 0 {
 		t.sharedBudget = shared
 		t.sharedReserved = preReserved
+		preReservedTbl = 0
 	}
 	if plan.valInputCount > 0 {
 		t.valBufScratch = make([]uint64, plan.valInputCount)
@@ -5666,6 +5709,21 @@ func newRadixPartTableWithSharedBudget(
 		t.shrinkSharedBudget(curMem)
 	}
 	return t, nil
+}
+
+func newRadixPartTableWithSharedBudget(
+	plan *radixGroupByPlan,
+	seed uint64,
+	estRows int64,
+	estTotalBytes int64,
+	budgetBytes int64,
+	semantics NullSemantics,
+	exactSumStr bool,
+	zeroCopyChunks bool,
+	exactPreSize bool,
+	shared *radixPhase2Collector,
+) (*radixPartTable, error) {
+	return newRadixPartTableWithPreReservedBudget(plan, seed, estRows, estTotalBytes, budgetBytes, semantics, exactSumStr, zeroCopyChunks, exactPreSize, shared, 0)
 }
 
 func acquireRadixPartTable(
@@ -12484,6 +12542,79 @@ func (c *radixPhase2Collector) releaseSpillReadMem(delta int64) {
 	c.releaseActiveMemHolder(delta)
 }
 
+// waitSharedBudgetProgress waits for another runnable holder/worker to release
+// memory when at least needBytes could fit once peer/reclaimable memory frees.
+// Returns true if headroom is already >= needBytes or a peer released memory
+// while waiting; returns false if no runnable peer can make progress, needBytes
+// exceeds irreducible capacity, or ctx is canceled.
+func (c *radixPhase2Collector) waitSharedBudgetProgress(ctx context.Context, needBytes int64, selfHolders int32, selfHeldBytes int64) bool {
+	if c == nil || c.maxMem <= 0 || needBytes <= 0 {
+		return false
+	}
+	c.memWaitMu.Lock()
+	curHeadroom := func() int64 {
+		return c.maxMem - c.liveStoreBytes() - c.activeHTMem.Load() - c.topKMem - c.collectedMem
+	}
+	if curHeadroom() >= needBytes {
+		c.memWaitMu.Unlock()
+		return true
+	}
+	var stopCancel func() bool
+	if ctx != nil {
+		stopCancel = context.AfterFunc(ctx, c.broadcastMemReleased)
+	}
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			c.memWaitMu.Unlock()
+			if stopCancel != nil {
+				stopCancel()
+			}
+			return false
+		}
+		hasRunnablePeer := c.memHolders.Load() > c.waiterHeldCount+selfHolders ||
+			(c.store != nil && c.activePhase2Workers.Load() > c.waiterWorkers+1)
+		irreducibleStore := c.liveStoreBytes()
+		if hasRunnablePeer && c.store != nil {
+			irreducibleStore = 0
+		}
+		if !hasRunnablePeer ||
+			irreducibleStore+c.topKMem+c.collectedMem+selfHeldBytes+needBytes > c.maxMem {
+			c.memWaitMu.Unlock()
+			if stopCancel != nil {
+				stopCancel()
+			}
+			return false
+		}
+		if c.memWaitCond == nil {
+			c.memWaitCond = sync.NewCond(&c.memWaitMu)
+		}
+		waitGen := c.waiterHeldGen
+		c.waiterHeldCount += selfHolders
+		c.waiterWorkers++
+		c.memWaitCond.Wait()
+		if c.waiterHeldGen == waitGen {
+			c.waiterHeldCount -= selfHolders
+			c.waiterWorkers--
+		}
+		if curHeadroom() >= needBytes {
+			c.memWaitMu.Unlock()
+			if stopCancel != nil {
+				stopCancel()
+			}
+			return true
+		}
+	}
+}
+
+func (c *radixPhase2Collector) splitHeldMemHolder() {
+	if c == nil {
+		return
+	}
+	c.memWaitMu.Lock()
+	c.memHolders.Add(1)
+	c.memWaitMu.Unlock()
+}
+
 func (c *radixPhase2Collector) currentHeadroomBytes() int64 {
 	if c == nil || c.maxMem <= 0 {
 		return 0
@@ -14836,6 +14967,116 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		return hasCutoff, keys, partSeq, entryIdx, pin
 	}
 
+	// Exact bounded-memory eviction helper for Pass 1: when c.topKHeap fills
+	// the shared budget so pass1Heap cannot even reserve another slot, prove
+	// and reclaim c.topKHeap[0] under c.mu whenever at least
+	// needBetter = c.keep - (len(c.topKHeap) - 1) distinct spilled candidates
+	// across {cand} U {p in pass1Heap : p.itemIdx >= 0} strictly beat it.
+	reclaimProvenGlobalLoserForPass1 := func(cand pass1Candidate) (bool, error) {
+		if c.keep <= 0 {
+			return false, nil
+		}
+		var (
+			preRes        int64
+			preResHolders int32
+		)
+		releasePreRes := func() {
+			if preResHolders > 0 {
+				c.releaseActiveMemHolders(preRes, preResHolders)
+				preRes = 0
+				preResHolders = 0
+			}
+		}
+		defer releasePreRes()
+		for {
+			var (
+				needWait bool
+				cmpErr   error
+				evicted  bool
+			)
+			c.mu.Lock()
+			if len(c.topKHeap) == 0 {
+				c.mu.Unlock()
+				return false, nil
+			}
+			needBetter := c.keep - (len(c.topKHeap) - 1)
+			if needBetter <= 0 {
+				c.mu.Unlock()
+				return false, nil
+			}
+			gr := &c.topKHeap[0]
+			betterCount := 0
+			checkCand := func(p pass1Candidate) bool {
+				if !p.keysOnDisk {
+					if c.compareTopK(p.orderKeys, p.partSeq, p.entryIdx, gr.orderKeys, gr.partSeq, gr.entryIdx) < 0 {
+						betterCount++
+					}
+					return true
+				}
+				cmp, err := compareOnDiskToKeys(
+					p, gr.orderKeys, gr.partSeq, gr.entryIdx,
+					pass1Holders+pass1CapHolders+cand.holders+preResHolders,
+					pass1HeldBytes+pass1CapMem+cand.keyMem+preRes,
+					true, preRes,
+				)
+				if errors.Is(err, errOnDiskCmpNeedWait) {
+					needWait = true
+					return false
+				}
+				if err != nil {
+					cmpErr = err
+					return false
+				}
+				if cmp < 0 {
+					betterCount++
+				}
+				return true
+			}
+			if checkCand(cand) && betterCount < needBetter {
+				for i := range pass1Heap {
+					if pass1Heap[i].itemIdx < 0 {
+						continue
+					}
+					if !checkCand(pass1Heap[i]) {
+						break
+					}
+					if betterCount >= needBetter {
+						break
+					}
+				}
+			}
+			if !needWait && cmpErr == nil && betterCount >= needBetter {
+				_ = c.popTopKRootForReplayLocked(0)
+				evicted = true
+			}
+			c.mu.Unlock()
+			if evicted {
+				return true, nil
+			}
+			if cmpErr != nil {
+				return false, cmpErr
+			}
+			if !needWait {
+				return false, nil
+			}
+			want := onDiskCmpWaitNeed
+			releasePreRes()
+			if !acquireReplayMem(want, pass1Holders+pass1CapHolders+cand.holders, pass1HeldBytes+pass1CapMem+cand.keyMem) {
+				if cErr := ctx.Err(); cErr != nil {
+					return false, cErr
+				}
+				if demotePass1KeysToDisk(nil) && acquireReplayMem(want, pass1Holders+pass1CapHolders+cand.holders, pass1HeldBytes+pass1CapMem+cand.keyMem) {
+					preRes = want
+					preResHolders = 1
+					continue
+				}
+				return false, nil
+			}
+			preRes = want
+			preResHolders = 1
+		}
+	}
+
 	var filePos int64
 	for itemIdx := 0; ; itemIdx++ {
 		if ctx != nil {
@@ -14913,6 +15154,17 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 					err = ensurePass1HeapCap(len(pass1Heap)+1, 0, 0)
 				}
 				if errors.Is(err, ErrMemoryLimitExceeded) && demotePass1KeysToDisk(nil) {
+					err = ensurePass1HeapCap(len(pass1Heap)+1, cand.holders, cand.keyMem)
+				}
+				for errors.Is(err, ErrMemoryLimitExceeded) {
+					evicted, evErr := reclaimProvenGlobalLoserForPass1(cand)
+					if evErr != nil {
+						err = evErr
+						break
+					}
+					if !evicted {
+						break
+					}
 					err = ensurePass1HeapCap(len(pass1Heap)+1, cand.holders, cand.keyMem)
 				}
 				if err != nil {
@@ -24838,8 +25090,25 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		var tbl *radixPartTable
 		var err error
-		for tryShared := 0; tryShared < 2; tryShared++ {
-			if tryShared == 0 && collector.maxMem <= 0 && reusableTbl != nil && *reusableTbl != nil && (tblBudget <= 0 || (*reusableTbl).memBytes() <= tblBudget) {
+		const maxSharedAttempts = 8
+		var (
+			jointPreReservedTbl  int64
+			jointPreReservedRead int64
+			retriedDirect        bool
+			retriedJointRead     bool
+		)
+		releaseJointPreReserved := func() {
+			if jointPreReservedTbl > 0 {
+				collector.releaseHeldHTMem(jointPreReservedTbl)
+				jointPreReservedTbl = 0
+			}
+			if jointPreReservedRead > 0 {
+				collector.releaseSpillReadMem(jointPreReservedRead)
+				jointPreReservedRead = 0
+			}
+		}
+		for attempt := 0; attempt < maxSharedAttempts; attempt++ {
+			if attempt == 0 && jointPreReservedTbl == 0 && collector.maxMem <= 0 && reusableTbl != nil && *reusableTbl != nil && (tblBudget <= 0 || (*reusableTbl).memBytes() <= tblBudget) {
 				tbl = *reusableTbl
 				*reusableTbl = nil
 				tbl.resetForNextPartitionWithOpts(seed, rc, tb, tblBudget, canZeroCopyStr)
@@ -24848,7 +25117,13 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					releaseRadixPartTable(*reusableTbl)
 					*reusableTbl = nil
 				}
-				tbl, err = acquireRadixPartTableWithSharedBudget(plan, seed, rc, tb, tblBudget, cp.opts.NullSemantics, cp.opts.ExactIntSumString, canZeroCopyStr, false, collector)
+				if jointPreReservedTbl > 0 {
+					preTbl := jointPreReservedTbl
+					jointPreReservedTbl = 0
+					tbl, err = newRadixPartTableWithPreReservedBudget(plan, seed, rc, tb, tblBudget, cp.opts.NullSemantics, cp.opts.ExactIntSumString, canZeroCopyStr, false, collector, preTbl)
+				} else {
+					tbl, err = acquireRadixPartTableWithSharedBudget(plan, seed, rc, tb, tblBudget, cp.opts.NullSemantics, cp.opts.ExactIntSumString, canZeroCopyStr, false, collector)
+				}
 			}
 			if err == nil {
 				tbl.dictRefs = dictRefs
@@ -24860,22 +25135,102 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					tblHolders = 1
 					tblHeldBytes += tbl.sharedReserved
 				}
-				err = st.ForEachChunkWithHeldOpts(wCtx, partIdx, chunkScratch, tblHolders, tblHeldBytes, forceDirectRead, func(ch []byte) error {
-					return tbl.consumeChunk(wCtx, ch)
-				})
+				if jointPreReservedRead > 0 {
+					preRead := jointPreReservedRead
+					err = st.ForEachChunkWithHeldPreReserved(wCtx, partIdx, chunkScratch, tblHolders+1, tblHeldBytes+preRead, preRead, func(ch []byte) error {
+						return tbl.consumeChunk(wCtx, ch)
+					})
+					collector.releaseSpillReadMem(preRead)
+					jointPreReservedRead = 0
+				} else {
+					err = st.ForEachChunkWithHeldOpts(wCtx, partIdx, chunkScratch, tblHolders, tblHeldBytes, forceDirectRead, func(ch []byte) error {
+						return tbl.consumeChunk(wCtx, ch)
+					})
+				}
 			}
 			if err == nil {
+				releaseJointPreReserved()
 				break
 			}
 			releaseRadixPartTable(tbl)
 			tbl = nil
+			releaseJointPreReserved()
+
+			if collector.maxMem <= 0 {
+				break
+			}
+			minReadNeed := int64(0)
+			if st.parts[partIdx].spilled && st.readBudget != nil && st.readBudget.maxMem > 0 {
+				minReadNeed = st.PartitionSpillMinReadMemBytes(partIdx)
+			}
+			minTblNeed := minRadixPartTableInitBytes(plan)
+			if errors.Is(err, errRadixSpillReadBudgetDenied) && st.parts[partIdx].spilled && !retriedJointRead {
+				retriedJointRead = true
+				// Reserve table initial buckets and largest direct-read frame
+				// atomically so competing workers serialize cleanly instead of
+				// grabbing tables and starving each other of spill-read budget.
+				jointNeed := minTblNeed + minReadNeed
+				if collector.acquireActiveMemWait(wCtx, jointNeed, 0, curHeldBytes()) {
+					if minReadNeed > 0 {
+						collector.splitHeldMemHolder()
+						jointPreReservedRead = minReadNeed
+					}
+					jointPreReservedTbl = minTblNeed
+					sharedCap := collector.currentHeadroomBytes() + jointPreReservedTbl
+					if effBudget > 0 && effBudget-minReadNeed >= 4096 && effBudget-minReadNeed < sharedCap {
+						sharedCap = effBudget - minReadNeed
+					}
+					if sharedCap < minTblNeed {
+						sharedCap = minTblNeed
+					}
+					tblBudget = sharedCap
+					forceDirectRead = true
+					continue
+				}
+				break
+			}
+			if errors.Is(err, errRadixSharedBudgetDenied) {
+				waitNeed := minTblNeed + minReadNeed
+				if collector.waitSharedBudgetProgress(wCtx, waitNeed, 0, curHeldBytes()) {
+					remAvail := collector.currentHeadroomBytes()
+					if minReadNeed > 0 {
+						if spillReadNeed+4096 > remAvail {
+							spillReadNeed = minReadNeed
+							forceDirectRead = true
+						}
+						sharedCap := remAvail - spillReadNeed
+						if sharedCap < minTblNeed && spillReadNeed > minReadNeed {
+							spillReadNeed = minReadNeed
+							forceDirectRead = true
+							sharedCap = remAvail - minReadNeed
+						}
+						if effBudget > 0 && effBudget-spillReadNeed >= 4096 && effBudget-spillReadNeed < sharedCap {
+							sharedCap = effBudget - spillReadNeed
+						}
+						if sharedCap >= minTblNeed {
+							tblBudget = sharedCap
+							continue
+						}
+					} else {
+						sharedCap := remAvail
+						if effBudget > 0 && effBudget < sharedCap {
+							sharedCap = effBudget
+						}
+						if sharedCap >= minTblNeed {
+							tblBudget = sharedCap
+							continue
+						}
+					}
+				}
+				break
+			}
 			// Before recursively re-splitting a spilled partition (which cannot
 			// shrink a single wide inline string record), retry once with an
 			// explicitly unbuffered direct spill read and a table cap sized to
 			// current shared headroom after subtracting only the largest frame
 			// and collected output memory.
-			if tryShared == 0 && st.parts[partIdx].spilled && errors.Is(err, errRadixPartitionTooLarge) && collector.maxMem > 0 {
-				minReadNeed := st.PartitionSpillMinReadMemBytes(partIdx)
+			if !retriedDirect && st.parts[partIdx].spilled && errors.Is(err, errRadixPartitionTooLarge) {
+				retriedDirect = true
 				sharedCap := collector.currentHeadroomBytes() - minReadNeed
 				if sharedCap >= 4096 && (sharedCap > tblBudget || spillReadNeed > minReadNeed) {
 					tblBudget = sharedCap
@@ -24885,6 +25240,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			}
 			break
 		}
+		releaseJointPreReserved()
 
 		if err == nil {
 			htMem := tbl.memBytes()
@@ -24950,7 +25306,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		releaseRadixPartTable(tbl)
 		tbl = nil
-		if !errors.Is(err, errRadixPartitionTooLarge) && !errors.Is(err, errRadixSpillReadBudgetDenied) {
+		if !errors.Is(err, errRadixPartitionTooLarge) && !errors.Is(err, errRadixSpillReadBudgetDenied) && !errors.Is(err, errRadixSharedBudgetDenied) {
 			st.ReleasePartition(partIdx)
 			return err
 		}

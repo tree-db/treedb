@@ -1024,7 +1024,22 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 	return s.ForEachChunkWithHeldOpts(ctx, partIdx, scratchBuf, selfHolders, selfHeldBytes, false, fn)
 }
 
+func validateRadixSpillFrameLen(rawLen uint32, maxChunkBytes int64) (int, error) {
+	if uint64(rawLen) > uint64(math.MaxInt) || int64(rawLen) > maxChunkBytes {
+		return 0, fmt.Errorf("query: corrupt spill chunk header length %d (max %d)", rawLen, maxChunkBytes)
+	}
+	return int(rawLen), nil
+}
+
 func (s *radixSpillStore) ForEachChunkWithHeldOpts(ctx context.Context, partIdx int, scratchBuf *[]byte, selfHolders int32, selfHeldBytes int64, forceDirect bool, fn func(chunk []byte) error) error {
+	return s.forEachChunkWithHeldOptsInternal(ctx, partIdx, scratchBuf, selfHolders, selfHeldBytes, forceDirect, 0, fn)
+}
+
+func (s *radixSpillStore) ForEachChunkWithHeldPreReserved(ctx context.Context, partIdx int, scratchBuf *[]byte, selfHolders int32, selfHeldBytes int64, preReservedReadBytes int64, fn func(chunk []byte) error) error {
+	return s.forEachChunkWithHeldOptsInternal(ctx, partIdx, scratchBuf, selfHolders, selfHeldBytes, true, preReservedReadBytes, fn)
+}
+
+func (s *radixSpillStore) forEachChunkWithHeldOptsInternal(ctx context.Context, partIdx int, scratchBuf *[]byte, selfHolders int32, selfHeldBytes int64, forceDirect bool, preReservedReadBytes int64, fn func(chunk []byte) error) error {
 	p := &s.parts[partIdx]
 	if p.rowCount == 0 {
 		return nil
@@ -1045,7 +1060,7 @@ func (s *radixSpillStore) ForEachChunkWithHeldOpts(ctx context.Context, partIdx 
 	if readerBufBytes < 16 {
 		readerBufBytes = 16
 	}
-	if forceDirect {
+	if forceDirect || preReservedReadBytes > 0 {
 		readerBufBytes = 0
 	}
 	if s.readBudget != nil && s.readBudget.maxMem > 0 {
@@ -1053,53 +1068,60 @@ func (s *radixSpillStore) ForEachChunkWithHeldOpts(ctx context.Context, partIdx 
 		// fallback workers and recursive substores never hold uncharged buffers.
 		*scratchBuf = nil
 		maxFrame := p.maxSpillChunkBytes
-		// Try the preferred reader buffer first, then gracefully degrade to
-		// smaller buffers and finally an unbuffered direct reader (0 reader
-		// bytes) when headroom is tight so tight budgets can still stream
-		// spilled partitions without exceeding maxMem.
-		candidates := [...]int{readerBufBytes, 4096, 1024, 0}
-		if forceDirect {
-			candidates = [...]int{0, 0, 0, 0}
-		}
 		var reservedBytes int64
-		acquired := false
-		lastTried := -1
-		for i, cand := range candidates {
-			if cand > readerBufBytes || cand == lastTried {
-				continue
+		if preReservedReadBytes >= maxFrame && (preReservedReadBytes > 0 || maxFrame == 0) && readerBufBytes == 0 {
+			// Caller already holds a joint direct-read reservation covering maxFrame.
+			defer func() {
+				*scratchBuf = nil
+			}()
+		} else {
+			// Try the preferred reader buffer first, then gracefully degrade to
+			// smaller buffers and finally an unbuffered direct reader (0 reader
+			// bytes) when headroom is tight so tight budgets can still stream
+			// spilled partitions without exceeding maxMem.
+			candidates := [...]int{readerBufBytes, 4096, 1024, 0}
+			if forceDirect {
+				candidates = [...]int{0, 0, 0, 0}
 			}
-			lastTried = cand
-			need := int64(cand) + maxFrame
-			var ok bool
-			if cand == 0 {
-				ok = s.readBudget.acquireActiveMemWait(ctx, need, selfHolders, selfHeldBytes)
-			} else if i == 0 && need <= s.readBudget.maxMem-s.readBudget.liveStoreBytes()-s.readBudget.topKMemAtomic.Load()-selfHeldBytes {
-				ok = s.readBudget.acquireActiveMemWait(ctx, need, selfHolders, selfHeldBytes)
-			} else {
-				ok = s.readBudget.tryReserveActiveMemHeld(need)
+			acquired := false
+			lastTried := -1
+			for i, cand := range candidates {
+				if cand > readerBufBytes || cand == lastTried {
+					continue
+				}
+				lastTried = cand
+				need := int64(cand) + maxFrame
+				var ok bool
+				if cand == 0 {
+					ok = s.readBudget.acquireActiveMemWait(ctx, need, selfHolders, selfHeldBytes)
+				} else if i == 0 && need <= s.readBudget.maxMem-s.readBudget.liveStoreBytes()-s.readBudget.topKMemAtomic.Load()-selfHeldBytes {
+					ok = s.readBudget.acquireActiveMemWait(ctx, need, selfHolders, selfHeldBytes)
+				} else {
+					ok = s.readBudget.tryReserveActiveMemHeld(need)
+				}
+				if ok {
+					readerBufBytes = cand
+					reservedBytes = need
+					acquired = true
+					break
+				}
+				if ctx != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
 			}
-			if ok {
-				readerBufBytes = cand
-				reservedBytes = need
-				acquired = true
-				break
+			if !acquired {
+				if ctx != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return errRadixSpillReadBudgetDenied
 			}
-			if ctx != nil && ctx.Err() != nil {
-				return ctx.Err()
-			}
+			defer func() {
+				*scratchBuf = nil
+				if reservedBytes > 0 {
+					s.readBudget.releaseSpillReadMem(reservedBytes)
+				}
+			}()
 		}
-		if !acquired {
-			if ctx != nil && ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return errRadixSpillReadBudgetDenied
-		}
-		defer func() {
-			*scratchBuf = nil
-			if reservedBytes > 0 {
-				s.readBudget.releaseSpillReadMem(reservedBytes)
-			}
-		}()
 	}
 
 	f, err := os.Open(p.spillPath)
@@ -1112,18 +1134,30 @@ func (s *radixSpillStore) ForEachChunkWithHeldOpts(ctx context.Context, partIdx 
 	if readerBufBytes > 0 {
 		r = bufio.NewReaderSize(f, readerBufBytes)
 	}
-	var hdr [4]byte
+	var (
+		hdr              [4]byte
+		readPayloadBytes int64
+	)
 	for {
 		_, err := io.ReadFull(r, hdr[:])
 		if errors.Is(err, io.EOF) {
+			if readPayloadBytes != p.diskBytes {
+				return fmt.Errorf("query: truncated spill partition %d: read %d payload bytes, want %d: %w", partIdx, readPayloadBytes, p.diskBytes, io.ErrUnexpectedEOF)
+			}
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("query: read spill chunk header: %w", err)
 		}
-		n := int(binary.LittleEndian.Uint32(hdr[:]))
+		n, err := validateRadixSpillFrameLen(binary.LittleEndian.Uint32(hdr[:]), p.maxSpillChunkBytes)
+		if err != nil {
+			return err
+		}
 		if n == 0 {
 			continue
+		}
+		if p.diskBytes-readPayloadBytes < int64(n) {
+			return fmt.Errorf("query: corrupt spill partition %d: frame length %d exceeds remaining %d bytes", partIdx, n, p.diskBytes-readPayloadBytes)
 		}
 		buf := *scratchBuf
 		if cap(buf) < n {
@@ -1140,6 +1174,7 @@ func (s *radixSpillStore) ForEachChunkWithHeldOpts(ctx context.Context, partIdx 
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return fmt.Errorf("query: read spill chunk body: %w", err)
 		}
+		readPayloadBytes += int64(n)
 		if err := fn(buf); err != nil {
 			return err
 		}

@@ -2713,9 +2713,9 @@ func TestRadixCollector_SharedBudgetAtomicityAndParallelWaitNoDeadlock(t *testin
 		c.addHeldHTMem(400)
 		defer c.releaseHeldHTMem(400)
 		tbl, err := acquireRadixPartTableWithSharedBudget(plan, 1, 16, 256, 512, NullSemanticsSQL, false, false, false, c)
-		if !errors.Is(err, errRadixPartitionTooLarge) || tbl != nil {
+		if !errors.Is(err, errRadixSharedBudgetDenied) || tbl != nil {
 			releaseRadixPartTable(tbl)
-			t.Fatalf("expected upfront shared-budget rejection, got tbl=%v err=%v", tbl, err)
+			t.Fatalf("expected upfront shared-budget rejection (errRadixSharedBudgetDenied), got tbl=%v err=%v", tbl, err)
 		}
 		if got := c.activeHTMem.Load(); got != 400 {
 			t.Fatalf("failed upfront reservation mutated activeHTMem: got %d want 400", got)
@@ -5048,6 +5048,202 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			if c.collectedMem < minSliceCapMem {
 				t.Fatalf("mode=%v collectedMem=%d < outer slice cap bytes=%d", mode, c.collectedMem, minSliceCapMem)
 			}
+		}
+	})
+
+	t.Run("spill_frame_length_validation_and_frame_boundary_truncation", func(t *testing.T) {
+		if _, err := validateRadixSpillFrameLen(math.MaxUint32, 1024); err == nil {
+			t.Fatalf("expected validateRadixSpillFrameLen(MaxUint32, 1024) to fail")
+		}
+		if _, err := validateRadixSpillFrameLen(2048, 1024); err == nil {
+			t.Fatalf("expected validateRadixSpillFrameLen(2048, 1024) to fail")
+		}
+		if n, err := validateRadixSpillFrameLen(1024, 1024); err != nil || n != 1024 {
+			t.Fatalf("expected validateRadixSpillFrameLen(1024, 1024) = (1024, nil), got (%d, %v)", n, err)
+		}
+
+		// Create a sealed spilled partition with 2 complete frames.
+		dir := t.TempDir()
+		store := newRadixSpillStore(2, 16, dir)
+		defer store.Close()
+		frame1 := bytes.Repeat([]byte("A"), 64)
+		frame2 := bytes.Repeat([]byte("B"), 64)
+		if err := store.AppendChunk(0, frame1, 1); err != nil {
+			t.Fatalf("AppendChunk frame1: %v", err)
+		}
+		if err := store.AppendChunk(0, frame2, 1); err != nil {
+			t.Fatalf("AppendChunk frame2: %v", err)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		p := &store.parts[0]
+		if !p.spilled || p.spillPath == "" {
+			t.Fatalf("expected partition 0 to be spilled")
+		}
+		origBytes, err := os.ReadFile(p.spillPath)
+		if err != nil {
+			t.Fatalf("ReadFile spillPath: %v", err)
+		}
+		// 1) Truncate exactly at the frame boundary (drop complete trailing frame2).
+		frame1WithHdr := 4 + len(frame1)
+		if len(origBytes) <= frame1WithHdr {
+			t.Fatalf("unexpected spill file length %d", len(origBytes))
+		}
+		if err := os.WriteFile(p.spillPath, origBytes[:frame1WithHdr], 0o600); err != nil {
+			t.Fatalf("WriteFile truncated: %v", err)
+		}
+		var scratch []byte
+		if err := store.ForEachChunkWithHeldOpts(context.Background(), 0, &scratch, 0, 0, true, func([]byte) error { return nil }); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("ForEachChunkWithHeldOpts on frame-boundary truncation: got %v, want io.ErrUnexpectedEOF", err)
+		}
+		mem := &radixCensusMemTracker{collector: &radixPhase2Collector{maxMem: 1 << 20}, store: store}
+		var cScratch radixCensusChunkScratch
+		if err := forEachCensusChunk(store, 0, &cScratch, mem, func([]byte) error { return nil }); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("forEachCensusChunk on frame-boundary truncation: got %v, want io.ErrUnexpectedEOF", err)
+		}
+		cScratch.release(mem)
+
+		// 2) Corrupt frame header with length > p.maxSpillChunkBytes: must return
+		//    a corruption error (not ErrMemoryLimitExceeded / errCensusMemExceeded).
+		corrupt := append([]byte(nil), origBytes...)
+		binary.LittleEndian.PutUint32(corrupt[:4], uint32(p.maxSpillChunkBytes+64))
+		if err := os.WriteFile(p.spillPath, corrupt, 0o600); err != nil {
+			t.Fatalf("WriteFile corrupt: %v", err)
+		}
+		if err := store.ForEachChunkWithHeldOpts(context.Background(), 0, &scratch, 0, 0, true, func([]byte) error { return nil }); err == nil || errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("ForEachChunkWithHeldOpts on oversized header: got %v, want corruption error", err)
+		}
+		if err := forEachCensusChunk(store, 0, &cScratch, mem, func([]byte) error { return nil }); err == nil || errors.Is(err, errCensusMemExceeded) || errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("forEachCensusChunk on oversized header: got %v, want corruption error", err)
+		}
+		cScratch.release(mem)
+	})
+
+	t.Run("replay_spilled_topk_reclaims_proven_loser_when_heap_fills_budget", func(t *testing.T) {
+		cp := &CompiledPlan{
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{
+				{desc: false, nullsLast: true},
+			},
+		}
+		loser1 := radixTopKItem{
+			orderKeys: []Value{Int64Value(100)},
+			row:       []Value{Int64Value(100), StringValue(strings.Repeat("x", 1024))},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		loser1.memBytes = tupleOwnedBytes(loser1.orderKeys) + tupleOwnedBytes(loser1.row)
+		keeper := radixTopKItem{
+			orderKeys: []Value{Int64Value(50)},
+			row:       []Value{Int64Value(50), StringValue(strings.Repeat("y", 1024))},
+			partSeq:   1,
+			entryIdx:  1,
+		}
+		keeper.memBytes = tupleOwnedBytes(keeper.orderKeys) + tupleOwnedBytes(keeper.row)
+
+		// Leave only 16 bytes of headroom (< sizeof(pass1Candidate)) so Pass 1
+		// cannot allocate even 1 slot without first proving and reclaiming loser1.
+		residentTotal := loser1.memBytes + keeper.memBytes
+		c := &radixPhase2Collector{
+			cp:      cp,
+			mode:    radixOutTopK,
+			keep:    2,
+			maxMem:  residentTotal + 16,
+			topKMem: residentTotal,
+		}
+		c.topKMemAtomic.Store(residentTotal)
+		// Max-heap root is the worst resident row (key=100).
+		c.topKHeap = []radixTopKItem{loser1, keeper}
+
+		// Spill a strictly better candidate (key=1) whose final replacement fits.
+		spillWinner := radixTopKItem{
+			orderKeys: []Value{Int64Value(1)},
+			row:       []Value{Int64Value(1), StringValue(strings.Repeat("z", 256))},
+			partSeq:   2,
+			entryIdx:  0,
+		}
+		spillWinner.memBytes = tupleOwnedBytes(spillWinner.orderKeys) + tupleOwnedBytes(spillWinner.row)
+		spillPath := filepath.Join(t.TempDir(), "topk_spill_full_budget.bin")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill file: %v", err)
+		}
+		if err := encodeRadixTopKItem(f, spillWinner); err != nil {
+			_ = f.Close()
+			t.Fatalf("encodeRadixTopKItem: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill file: %v", err)
+		}
+		if err := c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners with full resident heap: %v", err)
+		}
+		if len(c.topKHeap) != 2 {
+			t.Fatalf("expected 2 Top-K winners, got %d", len(c.topKHeap))
+		}
+		gotKeys := []int64{c.topKHeap[0].orderKeys[0].I64, c.topKHeap[1].orderKeys[0].I64}
+		sort.Slice(gotKeys, func(i, j int) bool { return gotKeys[i] < gotKeys[j] })
+		if gotKeys[0] != 1 || gotKeys[1] != 50 {
+			t.Fatalf("final Top-K keys = %v, want [1 50]", gotKeys)
+		}
+		if peak := c.peakMem.Load(); peak > c.maxMem {
+			t.Fatalf("peakMem=%d exceeded maxMem=%d", peak, c.maxMem)
+		}
+		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d memHolders=%d", c.activeHTMem.Load(), c.memHolders.Load())
+		}
+	})
+
+	t.Run("wait_shared_budget_progress_and_joint_spill_read_prereserved", func(t *testing.T) {
+		c := &radixPhase2Collector{
+			maxMem: 512,
+		}
+		// No runnable peer -> waitSharedBudgetProgress must return false immediately.
+		if c.waitSharedBudgetProgress(context.Background(), 600, 0, 0) {
+			t.Fatalf("expected waitSharedBudgetProgress to return false when need > maxMem")
+		}
+		// Peer holds 400B, releases after 15ms -> waiter must wake and return true.
+		c.addHeldHTMem(400)
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			c.releaseHeldHTMem(400)
+		}()
+		if !c.waitSharedBudgetProgress(context.Background(), 256, 0, 0) {
+			t.Fatalf("expected waitSharedBudgetProgress to wake and return true after peer release")
+		}
+
+		// Verify ForEachChunkWithHeldPreReserved streams using caller-owned budget
+		// without tripping errRadixSpillReadBudgetDenied when headroom is 0.
+		dir := t.TempDir()
+		store := newRadixSpillStore(2, 16, dir)
+		defer store.Close()
+		store.readBudget = c
+		payload := bytes.Repeat([]byte("P"), 128)
+		if err := store.AppendChunk(0, payload, 1); err != nil {
+			t.Fatalf("AppendChunk: %v", err)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		minRead := store.PartitionSpillMinReadMemBytes(0)
+		if !c.acquireActiveMemWait(context.Background(), 512, 0, 0) {
+			t.Fatalf("acquireActiveMemWait(512) failed")
+		}
+		defer c.releaseActiveMemHolder(512)
+		var scratch []byte
+		seen := 0
+		if err := store.ForEachChunkWithHeldPreReserved(context.Background(), 0, &scratch, 1, 512, minRead, func(ch []byte) error {
+			if !bytes.Equal(ch, payload) {
+				return fmt.Errorf("payload mismatch")
+			}
+			seen++
+			return nil
+		}); err != nil {
+			t.Fatalf("ForEachChunkWithHeldPreReserved: %v", err)
+		}
+		if seen != 1 {
+			t.Fatalf("expected 1 chunk, got %d", seen)
 		}
 	})
 }

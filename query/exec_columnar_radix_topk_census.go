@@ -1475,18 +1475,30 @@ func forEachCensusChunk(
 	if readerBufBytes > 0 {
 		r = bufio.NewReaderSize(f, readerBufBytes)
 	}
-	var hdr [4]byte
+	var (
+		hdr              [4]byte
+		readPayloadBytes int64
+	)
 	for {
 		_, err := io.ReadFull(r, hdr[:])
 		if errors.Is(err, io.EOF) {
+			if readPayloadBytes != p.diskBytes {
+				return fmt.Errorf("query: truncated spill partition %d: read %d payload bytes, want %d: %w", partIdx, readPayloadBytes, p.diskBytes, io.ErrUnexpectedEOF)
+			}
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("query: read spill chunk header: %w", err)
 		}
-		n := int(binary.LittleEndian.Uint32(hdr[:]))
+		n, err := validateRadixSpillFrameLen(binary.LittleEndian.Uint32(hdr[:]), p.maxSpillChunkBytes)
+		if err != nil {
+			return err
+		}
 		if n == 0 {
 			continue
+		}
+		if p.diskBytes-readPayloadBytes < int64(n) {
+			return fmt.Errorf("query: corrupt spill partition %d: frame length %d exceeds remaining %d bytes", partIdx, n, p.diskBytes-readPayloadBytes)
 		}
 		buf, err := scratch.ensure(n, mem)
 		if err != nil {
@@ -1495,6 +1507,7 @@ func forEachCensusChunk(
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return fmt.Errorf("query: read spill chunk body: %w", err)
 		}
+		readPayloadBytes += int64(n)
 		if err := fn(buf); err != nil {
 			return err
 		}

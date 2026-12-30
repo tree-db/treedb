@@ -206,12 +206,6 @@ func TestNativeCOWFlatCombiner_MultiCollectionWaveAndRecovery(t *testing.T) {
 
 	runWave("w1", m, perCol)
 	stats := db.Stats()
-	if runtime.GOMAXPROCS(0) >= 2 && w10_5_StatU64(stats, "treedb.cache.cow.native_wave_worker_dispatches") == 0 {
-		// Retry once with 16 x 8-mutation (128-mutation) txns staged behind the
-		// exact same pre-commit barrier.
-		runWave("w2", 16, 4)
-		stats = db.Stats()
-	}
 	if got := w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_groups"); got == 0 {
 		t.Fatalf("expected combined native wave groups > 0, stats: groups=%d coalesced=%d dispatches=%d fallbacks=%d",
 			got,
@@ -222,16 +216,6 @@ func TestNativeCOWFlatCombiner_MultiCollectionWaveAndRecovery(t *testing.T) {
 	}
 	if got := w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_fallbacks"); got != 0 {
 		t.Fatalf("expected 0 native combiner fallbacks in recovery test, got %d", got)
-	}
-	if runtime.GOMAXPROCS(0) >= 2 {
-		if got := w10_5_StatU64(stats, "treedb.cache.cow.native_wave_worker_dispatches"); got == 0 {
-			t.Fatalf("expected parallel Step B worker dispatches > 0 at GOMAXPROCS=%d (groups=%d coalesced=%d fallbacks=%d)",
-				runtime.GOMAXPROCS(0),
-				w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_groups"),
-				w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_coalesced_commits"),
-				w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_fallbacks"),
-			)
-		}
 	}
 
 	// Simulate crash by copying DB directory before closing.
@@ -354,6 +338,9 @@ func BenchmarkNativeMultiCollectionWaveScaling_Relaxed(b *testing.B) {
 }
 
 func TestPrepareNativeSinglePrimary_WarmRunnerPanicZeroBudgetLeak(t *testing.T) {
+	if w7BulkInsertSafeBuild {
+		t.Skip("buildCOWPrebuiltBulkForPrepare requires !treedb_safe zero-copy strings")
+	}
 	metas := []CollectionMeta{
 		{Name: "w28_single_panic", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
 	}
@@ -460,6 +447,9 @@ func TestPrepareNativeSinglePrimary_WarmRunnerPanicZeroBudgetLeak(t *testing.T) 
 }
 
 func TestPrepareNativeMultiPrimary_TwoColLargeRunnerPanicZeroBudgetLeak(t *testing.T) {
+	if w7BulkInsertSafeBuild {
+		t.Skip("buildCOWPrebuiltBulkForPrepare requires !treedb_safe zero-copy strings")
+	}
 	metas := []CollectionMeta{
 		{Name: "w28_p_acc", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},
 		{Name: "w28_p_trf", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}},

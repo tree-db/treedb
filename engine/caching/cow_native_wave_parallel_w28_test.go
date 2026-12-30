@@ -24,6 +24,7 @@ type w28ParallelCombinablePlan struct {
 	standaloneCall *atomic.Int64
 	tasksSeen      *atomic.Int64
 	maxConcurrent  *atomic.Int64
+	seqFail        error
 	onParallel     func(runParallel func(tasks, work int, fn func(int))) (backenddb.NativeFinalizedPublication, error)
 }
 
@@ -59,6 +60,9 @@ func (p *w28ParallelCombinablePlan) PrepareNativePublication(_ backenddb.NativeS
 func (p *w28ParallelCombinablePlan) PrepareCombinedNativePrimaryBatch(_ backenddb.NativeSemanticState, _ *backenddb.Snapshot, _ []backenddb.NativePrimaryBatchCombinable) (backenddb.NativeFinalizedPublication, error) {
 	if p.seqCalls != nil {
 		p.seqCalls.Add(1)
+	}
+	if p.seqFail != nil {
+		return backenddb.NativeFinalizedPublication{}, p.seqFail
 	}
 	lease, err := p.cache.budget.AdmitNativeBytes(uint64(unsafe.Sizeof(testSemanticState{})))
 	if err != nil {
@@ -225,6 +229,12 @@ func TestNativeCOWFlatCombiner_ParallelWaveStepBAndBelowThreshold(t *testing.T) 
 		if cache.cow.waveWorkers.spawnedCount() == 0 && runtime.GOMAXPROCS(0) >= 2 {
 			t.Fatalf("expected cowWaveWorkerPool workers to spawn for >=64-mutation wave")
 		}
+		if runtime.GOMAXPROCS(0) >= 2 && cache.cow.waveWorkers.dispatchCount() == 0 {
+			t.Fatalf("expected native wave worker dispatches > 0 for gated >=64-mutation wave")
+		}
+		if got := cache.cowCombiner.nativeFallbacks.Load(); got != 0 {
+			t.Fatalf("expected 0 native combiner fallbacks for gated wave, got %d", got)
+		}
 		if runtime.GOMAXPROCS(0) >= 2 && maxConcurrent.Load() < 2 {
 			t.Fatalf("expected >=2 concurrent Step B tasks when GOMAXPROCS=%d, got maxConcurrent=%d", runtime.GOMAXPROCS(0), maxConcurrent.Load())
 		}
@@ -334,6 +344,7 @@ func TestNativeCOWFlatCombiner_ParallelWavePartialFailureZeroBudgetLeak(t *testi
 		}
 		txs[i] = tx
 		pubs[i], _ = w28NewParallelPub(t, cache, tx, i, keysPerTxn, &parallelCalls, &seqCalls, &standaloneCalls, nil, nil, onParallelFail)
+		pubs[i].Reprepare.(*w28ParallelCombinablePlan).seqFail = memtable.ErrCOWCapacity
 		intents[i] = w10_5_NativeIntent(t, backend, fmt.Sprintf("w28-fail-%02d", i))
 	}
 
@@ -369,6 +380,9 @@ func TestNativeCOWFlatCombiner_ParallelWavePartialFailureZeroBudgetLeak(t *testi
 	}
 	if parallelCalls.Load() == 0 {
 		t.Fatal("expected parallel Step B to run before failing back standalone")
+	}
+	if seqCalls.Load() != 1 {
+		t.Fatalf("expected 1 serial Step B retry after parallel ErrCOWCapacity, got %d", seqCalls.Load())
 	}
 	if standaloneCalls.Load() != m {
 		t.Fatalf("expected all %d members to fall back standalone pre-LSN, got %d", m, standaloneCalls.Load())

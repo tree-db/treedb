@@ -2348,11 +2348,13 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	}
 
 	var (
-		combinedPub backenddb.NativeFinalizedPublication
-		prepErr     error
-		journalErr  error
+		combinedPub       backenddb.NativeFinalizedPublication
+		prepErr           error
+		journalErr        error
+		usedParallelStepB bool
 	)
 	if scratch.totalMutations >= cowNativeWaveParallelMinMutations && c.waveWorkers != nil {
+		usedParallelStepB = true
 		if parComb, ok := scratch.plans[0].(backenddb.NativePrimaryBatchParallelCombinable); ok {
 			scratch.stepBJournalPending = c.journal != nil
 			scratch.stepBJournalDispatched = false
@@ -2397,10 +2399,32 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			mutation, journalErr = c.journal.PrepareEffects(nil, nil, false, scratch.combinedEffects)
 		}
 	}
-	if prepErr != nil || pendingState == nil || len(combinedPub.Projections) != 0 || journalErr != nil {
-		if errors.Is(prepErr, memtable.ErrCOWCapacity) || errors.Is(journalErr, memtable.ErrCOWCapacity) {
-			c.waveWorkers.ReleaseIdle()
+	if usedParallelStepB && (prepErr != nil || pendingState == nil || len(combinedPub.Projections) != 0 || journalErr != nil) &&
+		(errors.Is(prepErr, memtable.ErrCOWCapacity) || errors.Is(journalErr, memtable.ErrCOWCapacity)) {
+		// Unwind partial parallel reservations and reclaim idle workers, then
+		// retry the reusable combined plan once serially (roots before journal).
+		if mutation.Valid() {
+			mutation.Cancel()
+			mutation = txnMutationOwner{}
+			c.updateTxnStats()
 		}
+		if pendingState != nil {
+			record := pendingState.Release()
+			pendingState = nil
+			c.semanticMu.Lock()
+			c.enqueueSemanticLocked(record)
+			c.semanticMu.Unlock()
+			c.wakeSemanticCleanup()
+		}
+		c.waveWorkers.ReleaseIdle()
+		combinedPub, prepErr = scratch.plans[0].PrepareCombinedNativePrimaryBatch(latest, exact, scratch.plans)
+		pendingState = combinedPub.State
+		journalErr = nil
+		if prepErr == nil && pendingState != nil && len(combinedPub.Projections) == 0 && c.journal != nil {
+			mutation, journalErr = c.journal.PrepareEffects(nil, nil, false, scratch.combinedEffects)
+		}
+	}
+	if prepErr != nil || pendingState == nil || len(combinedPub.Projections) != 0 || journalErr != nil {
 		cancelNewlyReserved()
 		failPreLSNFallback()
 		return

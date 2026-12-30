@@ -46521,7 +46521,11 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			}
 			return err
 		}
-		if err := b.cowPrepareWriteStorage(); err != nil {
+		err := b.cowPrepareWriteStorage()
+		if errors.Is(err, memtable.ErrCOWCapacity) && b.db.cow.waveWorkers.ReleaseIdle() {
+			err = b.cowPrepareWriteStorage()
+		}
+		if err != nil {
 			unlockWriteMu()
 			return err
 		}

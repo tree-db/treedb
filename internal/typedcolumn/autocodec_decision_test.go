@@ -134,8 +134,9 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 		}
 	}
 
-	// Large logical string dictionary under balanced L1 excludes ZSTD because
-	// its 4.5 read-amp exceeds the objective-specific 4.0 ceiling.
+	// Large logical string dictionary under balanced L1 resolves
+	// SectionRoleFullDictionary -> BalanceReadHeavyFullSection (8.0 read-amp
+	// ceiling >= 4.5), so ZSTD is eligible for competition alongside MinLZ.
 	var dictBuf bytes.Buffer
 	for i := 0; dictBuf.Len() < DefaultAutoCodecBalancedLargeBlockBytes+1024; i++ {
 		fmt.Fprintf(&dictBuf, "https://example.org/assets/namespace-%02d/item-%06d/segment\n", i%32, i)
@@ -146,8 +147,8 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 	if err != nil {
 		t.Fatalf("large dict encode: %v", err)
 	}
-	if dStats.zstdTrials != 0 || dStats.zstdProbes != 0 {
-		t.Fatalf("balanced L1 large dict ran wasted ZSTD work: stats=%+v", dStats)
+	if dStats.zstdTrials == 0 && dStats.zstdProbes == 0 {
+		t.Fatalf("balanced L1 large dict expected ZSTD probe/trial under BalanceReadHeavyFullSection (8.0 >= 4.5), got stats=%+v", dStats)
 	}
 	if dDec.ObservedClass != "large_dictionary" {
 		t.Fatalf("expected observed_class=large_dictionary, got %+v", dDec)
@@ -155,11 +156,33 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 	if dDec.Counters.EffectiveIntent != "column:net_bytes_cold" {
 		t.Fatalf("large dict EffectiveIntent=%q, want column:net_bytes_cold", dDec.Counters.EffectiveIntent)
 	}
-	if dCodec != CompressionMinLZ || dDec.ActualCodec != "minlz" {
-		t.Fatalf("expected balanced L1 large dict to exclude ZSTD (4.5 > 4.0) and pick MinLZ, got codec=%v dec=%+v", dCodec, dDec)
+	if dCodec != CompressionMinLZ && dCodec != CompressionZSTD {
+		t.Fatalf("expected balanced L1 large dict to pick minlz or zstd, got codec=%v dec=%+v", dCodec, dDec)
 	}
 	if got, err := DecodeAutoBlock(nil, dCodec, len(dRaw), dOut, 0); err != nil || !bytes.Equal(got, dRaw) {
 		t.Fatalf("large dict decode failed: err=%v", err)
+	}
+	// Strict read-amp caller cap (4.0 or 2.0) or explicit BalanceBalanced (4.0)
+	// still excludes ZSTD (4.5 > 4.0) without wasting ZSTD trials.
+	for _, tc := range []struct {
+		name string
+		opts AutoCodecOptions
+	}{
+		{"cap_4_0", AutoCodecOptions{Profile: AutoCodecBalanced, MaxReadAmpFactor: 4.0}},
+		{"cap_2_0", AutoCodecOptions{Profile: AutoCodecBalanced, MaxReadAmpFactor: 2.0}},
+		{"balance_balanced_4_0", AutoCodecOptions{Profile: AutoCodecBalanced, BalanceProfile: compresspolicy.BalanceBalanced}},
+	} {
+		var capStats autoCodecEncodeStats
+		capCodec, capOut, capDec, capErr := encodeAutoBlockWithClassAndDecision(nil, dRaw, tc.opts, compresspolicy.ColumnarBlockDictionary, &capStats)
+		if capErr != nil {
+			t.Fatalf("large dict %s encode: %v", tc.name, capErr)
+		}
+		if capStats.zstdTrials != 0 || capStats.zstdProbes != 0 || capCodec != CompressionMinLZ || capDec.ActualCodec != "minlz" {
+			t.Fatalf("large dict %s must exclude ZSTD without wasted trials and pick minlz, got codec=%v dec=%+v stats=%+v", tc.name, capCodec, capDec, capStats)
+		}
+		if got, decErr := DecodeAutoBlock(nil, capCodec, len(dRaw), capOut, 0); decErr != nil || !bytes.Equal(got, dRaw) {
+			t.Fatalf("large dict %s decode failed: err=%v", tc.name, decErr)
+		}
 	}
 	// Cold balanced and explicit ZSTDExtraSavingsRatio override still trial ZSTD
 	// on large logical dictionaries (8.0 read-amp ceiling > 4.5).
@@ -299,18 +322,30 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 		}
 	}
 
-	// >8 MiB blocks still honor shared eligibility and read-amp ceilings:
-	// balanced large logical dictionary excludes ZSTD (4.5 > 4.0) -> raw;
-	// speed profile skips ZSTD completely -> raw.
+	// >8 MiB blocks honor SectionRoleFullDictionary's BalanceReadHeavyFullSection
+	// (8.0 >= 4.5) under balanced L1 by compressing with ZSTD instead of falling
+	// back to raw, while explicit strict read-amp caps (<= 4.0) report
+	// read_amp_ceiling and speed profile skips ZSTD (block_exceeds_minlz_limit).
 	if !testing.Short() {
 		over8M := bytes.Repeat([]byte("https://example.org/assets/ns-00/item-000001/segment\n"), (minlz.MaxBlockSize+64)/53+1)
 		var balOverStats autoCodecEncodeStats
-		balOverCodec, _, balOverDec, balOverErr := encodeAutoBlockWithClassAndDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary, &balOverStats)
+		balOverCodec, balOverOut, balOverDec, balOverErr := encodeAutoBlockWithClassAndDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary, &balOverStats)
 		if balOverErr != nil {
 			t.Fatalf(">8MiB balanced dict encode: %v", balOverErr)
 		}
-		if balOverCodec != CompressionNone || balOverDec.ActualCodec != "raw" || balOverDec.FallbackReason != "read_amp_ceiling" || balOverStats.zstdTrials != 0 || balOverStats.zstdProbes != 0 {
-			t.Fatalf(">8MiB balanced large dict must skip ZSTD (4.5 > 4.0) and stay raw, got codec=%v dec=%+v stats=%+v", balOverCodec, balOverDec, balOverStats)
+		if balOverCodec != CompressionZSTD || !strings.HasPrefix(balOverDec.ActualCodec, "zstd_") || balOverStats.zstdTrials < 1 {
+			t.Fatalf(">8MiB balanced large dict must compress with ZSTD under BalanceReadHeavyFullSection (8.0 >= 4.5), got codec=%v dec=%+v stats=%+v", balOverCodec, balOverDec, balOverStats)
+		}
+		if got, decErr := DecodeAutoBlock(nil, balOverCodec, len(over8M), balOverOut, 0); decErr != nil || !bytes.Equal(got, over8M) {
+			t.Fatalf(">8MiB balanced large dict decode failed: err=%v", decErr)
+		}
+		var capOverStats autoCodecEncodeStats
+		capOverCodec, _, capOverDec, capOverErr := encodeAutoBlockWithClassAndDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecBalanced, MaxReadAmpFactor: 2.0}, compresspolicy.ColumnarBlockDictionary, &capOverStats)
+		if capOverErr != nil {
+			t.Fatalf(">8MiB strict read-amp dict encode: %v", capOverErr)
+		}
+		if capOverCodec != CompressionNone || capOverDec.ActualCodec != "raw" || capOverDec.FallbackReason != "read_amp_ceiling" || capOverStats.zstdTrials != 0 || capOverStats.zstdProbes != 0 {
+			t.Fatalf(">8MiB strict read-amp large dict must skip ZSTD (4.5 > 2.0) and stay raw/read_amp_ceiling, got codec=%v dec=%+v stats=%+v", capOverCodec, capOverDec, capOverStats)
 		}
 		var spdOverStats autoCodecEncodeStats
 		spdOverCodec, _, spdOverDec, spdOverErr := encodeAutoBlockWithClassAndDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecSpeed}, compresspolicy.ColumnarBlockDictionary, &spdOverStats)
@@ -323,8 +358,9 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 	}
 
 	// Front-coded dictionary crossing the 256 KiB threshold keeps large_dictionary
-	// classification and 4.5 > 4.0 read-amp rejection when denseRawSize >= 256 KiB
-	// is supplied as logicalSize.
+	// classification when denseRawSize >= 256 KiB is supplied as logicalSize:
+	// balanced L1 admits ZSTD via BalanceReadHeavyFullSection (8.0 >= 4.5),
+	// while an explicit strict read-amp cap (<= 4.0) still rejects ZSTD with 0 trials.
 	const denseLogicalSize = DefaultAutoCodecBalancedLargeBlockBytes + 64<<10
 	frontPayload := dRaw[:80<<10]
 	var fcStats autoCodecEncodeStats
@@ -332,11 +368,22 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 	if fcErr != nil {
 		t.Fatalf("front-coded large dict encode: %v", fcErr)
 	}
-	if fcDec.ObservedClass != "large_dictionary" || fcStats.zstdTrials != 0 || fcCodec != CompressionMinLZ {
-		t.Fatalf("front-coded large dict expected large_dictionary + 0 ZSTD trials + minlz, got codec=%v dec=%+v stats=%+v", fcCodec, fcDec, fcStats)
+	if fcDec.ObservedClass != "large_dictionary" || (fcStats.zstdTrials == 0 && fcStats.zstdProbes == 0) || (fcCodec != CompressionMinLZ && fcCodec != CompressionZSTD) {
+		t.Fatalf("front-coded large dict expected large_dictionary + ZSTD eligible + minlz/zstd, got codec=%v dec=%+v stats=%+v", fcCodec, fcDec, fcStats)
 	}
 	if got, decErr := DecodeAutoBlock(nil, fcCodec, len(frontPayload), fcOut, 0); decErr != nil || !bytes.Equal(got, frontPayload) {
 		t.Fatalf("front-coded large dict decode failed: err=%v", decErr)
+	}
+	var fcCapStats autoCodecEncodeStats
+	fcCapCodec, fcCapOut, fcCapDec, fcCapErr := encodeAutoBlockWithClassLogicalSizeAndDecision(nil, frontPayload, AutoCodecOptions{Profile: AutoCodecBalanced, MaxReadAmpFactor: 4.0}, compresspolicy.ColumnarBlockDictionary, denseLogicalSize, &fcCapStats)
+	if fcCapErr != nil {
+		t.Fatalf("front-coded large dict strict cap encode: %v", fcCapErr)
+	}
+	if fcCapDec.ObservedClass != "large_dictionary" || fcCapStats.zstdTrials != 0 || fcCapStats.zstdProbes != 0 || fcCapCodec != CompressionMinLZ {
+		t.Fatalf("front-coded large dict strict cap expected large_dictionary + 0 ZSTD trials + minlz, got codec=%v dec=%+v stats=%+v", fcCapCodec, fcCapDec, fcCapStats)
+	}
+	if got, decErr := DecodeAutoBlock(nil, fcCapCodec, len(frontPayload), fcCapOut, 0); decErr != nil || !bytes.Equal(got, frontPayload) {
+		t.Fatalf("front-coded large dict strict cap decode failed: err=%v", decErr)
 	}
 }
 

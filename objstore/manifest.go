@@ -624,6 +624,46 @@ func primarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
 	return primarySupportsVerifiedRangeWithSeen(b, nil, nil, 0)
 }
 
+func hasPrimarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
+	cur := b
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if cur == nil {
+			return false
+		}
+		if _, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool }); ok {
+			return true
+		}
+		uw, ok := cur.(transparentBackendUnwrapper)
+		if !ok {
+			return false
+		}
+		cur = uw.UnwrapTransparentBackend()
+	}
+	if cur == nil {
+		return false
+	}
+	_, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool })
+	return ok
+}
+
+// leafSupportsRoutingSafeVerifiedRange reports whether b itself exposes a
+// routing-safe verified-range capability (via SelfVerifyingRangeBackend,
+// RoutedVerifiedRangeBackend, or a non-promoted VerifiedRangeBackend).
+func leafSupportsRoutingSafeVerifiedRange(b Backend) bool {
+	if b == nil {
+		return false
+	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		_, hasVR := b.(VerifiedRangeBackend)
+		return hasVR
+	}
+	if _, hasRVR := b.(RoutedVerifiedRangeBackend); hasRVR {
+		return true
+	}
+	vr, ok := unroutedVerifiedRangeBackend(b)
+	return ok && vr != nil
+}
+
 func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*FailoverBackend]struct{}, seenWrappers map[any]struct{}, transparentDepth int) bool {
 	if cur == nil {
 		return false
@@ -660,18 +700,12 @@ func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*Failove
 			}
 			return primarySupportsVerifiedRangeWithSeen(next, seenFailover, seenWrappers, transparentDepth+1)
 		}
-		if _, hasRVR := cur.(RoutedVerifiedRangeBackend); hasRVR {
-			return true
-		}
-		if _, hasVR := cur.(VerifiedRangeBackend); !hasVR {
-			return false
-		}
 		// Do not blindly treat a promoted FailoverBackend.GetRangeVerified as
 		// self-verifying on a transparent wrapper that embeds *FailoverBackend.
 		if fb := embeddedFailoverBackend(cur); fb != nil {
 			return primarySupportsVerifiedRangeWithSeen(fb, seenFailover, seenWrappers, 0)
 		}
-		return true
+		return leafSupportsRoutingSafeVerifiedRange(cur)
 	}
 	// 4. Opaque wrapper exposing PrimarySupportsVerifiedRange().
 	if pvr, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool }); ok {
@@ -692,12 +726,9 @@ func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*Failove
 		}
 		return pvr.PrimarySupportsVerifiedRange()
 	}
-	// 5. Leaf backend.
-	if _, hasRVR := cur.(RoutedVerifiedRangeBackend); hasRVR {
-		return true
-	}
-	_, hasVR := cur.(VerifiedRangeBackend)
-	return hasVR
+	// 5. Leaf backend: only accept routing-safe verified-range implementations
+	// (never promoted VerifiedRangeBackend methods on opaque embedded wrappers).
+	return leafSupportsRoutingSafeVerifiedRange(cur)
 }
 
 // unroutedVerifiedRangeBackend returns b as a VerifiedRangeBackend when
@@ -1379,6 +1410,34 @@ func (h *RemoteHandle) ColumnAssetReader(relPath string) (*CachedRangeReaderAt, 
 	return rd, ok
 }
 
+func remoteObjectRefMatches(a, b RemoteObjectRef) bool {
+	aKey, aErr := cleanObjectKey(a.ObjectKey)
+	bKey, bErr := cleanObjectKey(b.ObjectKey)
+	if aErr != nil || bErr != nil || aKey != bKey {
+		return false
+	}
+	return a.Bytes == b.Bytes &&
+		strings.EqualFold(strings.TrimSpace(a.SHA256), strings.TrimSpace(b.SHA256)) &&
+		normalizeETag(a.ETag) == normalizeETag(b.ETag)
+}
+
+func snapshotManifestContainsRef(m *SnapshotManifest, ref RemoteObjectRef) bool {
+	if m == nil {
+		return false
+	}
+	for _, seg := range m.RemoteSegments {
+		if remoteObjectRefMatches(seg, ref) {
+			return true
+		}
+	}
+	for _, asset := range m.RemoteColumnAssets {
+		if remoteObjectRefMatches(asset, ref) {
+			return true
+		}
+	}
+	return false
+}
+
 // OpenRemoteAssetReader opens a CachedRangeReaderAt for ref using this handle's
 // backend, prefix, cache, and DisableDataCache configuration, registering it so
 // Stats, ResetStats, and Close include it.
@@ -1386,7 +1445,11 @@ func (h *RemoteHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*CachedRangeR
 	if h == nil {
 		return nil, errors.New("objstore: RemoteHandle is nil")
 	}
-	rd, err := openRemoteAssetReaderWithReplicaPin(h.backend, h.prefix, ref, h.readerOpts, h.manifestReplica)
+	pinReplica := ""
+	if snapshotManifestContainsRef(h.Manifest, ref) {
+		pinReplica = h.manifestReplica
+	}
+	rd, err := openRemoteAssetReaderWithReplicaPin(h.backend, h.prefix, ref, h.readerOpts, pinReplica)
 	if err != nil {
 		return nil, err
 	}
@@ -1491,7 +1554,11 @@ func (h *RemoteBackendHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*Cache
 	if h == nil {
 		return nil, errors.New("objstore: RemoteBackendHandle is nil")
 	}
-	rd, err := openRemoteAssetReaderWithReplicaPin(h.storageBackend, h.prefix, ref, h.readerOpts, h.manifestReplica)
+	pinReplica := ""
+	if snapshotManifestContainsRef(h.Manifest, ref) {
+		pinReplica = h.manifestReplica
+	}
+	rd, err := openRemoteAssetReaderWithReplicaPin(h.storageBackend, h.prefix, ref, h.readerOpts, pinReplica)
 	if err != nil {
 		return nil, err
 	}
@@ -1801,7 +1868,6 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if err != nil {
 		return nil, err
 	}
-	_, origIsVR := backend.(VerifiedRangeBackend)
 	conflictRequireETag := primarySupportsVerifiedRangeThroughTransparent(backend) ||
 		primarySupportsVerifiedRangeThroughTransparent(authBackend)
 	requireRangeETag := expected != nil && conflictRequireETag
@@ -2037,7 +2103,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		metaBytes = metaBuf.Bytes()
 		break
 	}
-	if expected != nil && origIsVR && (len(segmentFiles) > 0 || len(colAssetFiles) > 0) {
+	if expected != nil && (isFailoverThroughTransparent(backend) || hasPrimarySupportsVerifiedRangeThroughTransparent(backend)) && (len(segmentFiles) > 0 || len(colAssetFiles) > 0) {
 		if !primarySupportsVerifiedRangeThroughTransparent(backend) {
 			return nil, fmt.Errorf("objstore: inventory-backed staging requires failover primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
 		}

@@ -608,11 +608,14 @@ func (c *verifyIOCounter) addFrom(other *verifyIOCounter) {
 }
 
 type baseVerifyCoordinator interface {
+	canRetain() bool
+	checkRepeatedFullVerify(replicaPath string) error
+	markUnretainedFullVerify(replicaPath string)
 	acquire(replicaPath string) (flight *baseVerifyFlight, isLeader bool)
 	finish(replicaPath string, flight *baseVerifyFlight, err error, callerCanceled bool, strongETag string)
 	tryCache(offset, length int64) ([]byte, bool)
 	prepareSpool(totalSize int64) *verifiedSpool
-	onVerified(spool *verifiedSpool)
+	onVerified(spool *verifiedSpool) bool
 }
 
 type baseVerifyFlight struct {
@@ -817,7 +820,7 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 			}
 		} else {
 			data, strongETag, attempted, err := tryUnpinnedVerifiedCandidate(ctx, b, req, replicaPath)
-			if !errors.Is(err, errors.ErrUnsupported) {
+			if !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, errRepeatedFullVerifyUnsupported) {
 				return data, strongETag, replicaPath, true, attempted, err
 			}
 		}
@@ -826,14 +829,14 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 		return nil, "", replicaPath, false, false, errors.ErrUnsupported
 	}
 
-	// When block caching is enabled, coalesce concurrent base-only verification
-	// passes per replica path and share verified bytes via RAMCache or a
-	// bounded verified spool cleaned up on reader Close.
+	// When local retention is enabled (!DisableDataCache), coalesce concurrent
+	// base-only verification passes per replica path and share verified bytes
+	// via RAMCache or a bounded verified spool cleaned up on reader Close.
 	var (
 		flight *baseVerifyFlight
 		spool  *verifiedSpool
 	)
-	if req.baseVerify != nil {
+	if req.baseVerify != nil && req.baseVerify.canRetain() {
 		for {
 			if cached, ok := req.baseVerify.tryCache(req.offset, req.length); ok {
 				return cached, "", replicaPath, false, false, nil
@@ -854,7 +857,7 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 					return cached, "", replicaPath, false, false, nil
 				}
 				// Object was not retained in cache/spool (e.g. over spool
-				// budget); run a direct verification pass without looping.
+				// budget); proceed to repeated-verify policy check.
 				break
 			}
 			if fl.callerCanceled {
@@ -878,6 +881,12 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 				spool.release()
 			}
 		}()
+	}
+	if req.baseVerify != nil {
+		if err := req.baseVerify.checkRepeatedFullVerify(replicaPath); err != nil {
+			retErr = err
+			return nil, "", replicaPath, false, false, err
+		}
 	}
 
 	attempted := false
@@ -920,11 +929,13 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, req cache
 		callerCanceled = ctx.Err() != nil
 		return nil, "", replicaPath, false, attempted, err
 	}
-	if spool != nil {
-		if spool.valid() {
-			req.baseVerify.onVerified(spool)
-			spool = nil
-		}
+	retained := false
+	if spool != nil && spool.valid() && req.baseVerify != nil && req.baseVerify.canRetain() {
+		retained = req.baseVerify.onVerified(spool)
+		spool = nil
+	}
+	if !retained && req.baseVerify != nil {
+		req.baseVerify.markUnretainedFullVerify(replicaPath)
 	}
 	return data, "", replicaPath, false, attempted, nil
 }
@@ -934,7 +945,7 @@ func tryUnpinnedVerifiedCandidate(ctx context.Context, b Backend, req cachedFail
 		flight *baseVerifyFlight
 		spool  *verifiedSpool
 	)
-	if req.baseVerify != nil {
+	if req.baseVerify != nil && req.baseVerify.canRetain() {
 		for {
 			if cached, ok := req.baseVerify.tryCache(req.offset, req.length); ok {
 				return cached, "", false, nil
@@ -968,7 +979,7 @@ func tryUnpinnedVerifiedCandidate(ctx context.Context, b Backend, req cachedFail
 					return nil, "", false, rerr
 				}
 				// Object was not retained in cache/spool (e.g. over spool
-				// budget); run a direct read without looping.
+				// budget); proceed to repeated-verify policy check.
 				break
 			}
 			if fl.callerCanceled {
@@ -994,6 +1005,12 @@ func tryUnpinnedVerifiedCandidate(ctx context.Context, b Backend, req cachedFail
 			}
 		}()
 	}
+	if req.baseVerify != nil {
+		if err := req.baseVerify.checkRepeatedFullVerify(replicaPath); err != nil {
+			retErr = err
+			return nil, "", false, err
+		}
+	}
 
 	data, strongETag, _, attempted, err := verifyCandidateRangeBySHA256(ctx, b, req.key, req.offset, req.length, req.expectedSize, req.expectedSHA, true, req.opTimeout, req.ioCounter, spool)
 	retErr = err
@@ -1002,13 +1019,17 @@ func tryUnpinnedVerifiedCandidate(ctx context.Context, b Backend, req cachedFail
 		return nil, "", attempted, err
 	}
 	retETag = strongETag
-	if spool != nil && spool.valid() && strongETag == "" {
-		// Retain/populate verified bytes when the replica omitted a strong ETag
-		// so subsequent uncached blocks do not repeat the full-object download.
-		// When a strong ETag was observed, future misses take the fast 1-request
-		// pinned path (and coalesced waiters use retETag directly).
-		req.baseVerify.onVerified(spool)
-		spool = nil
+	if strongETag == "" {
+		retained := false
+		if spool != nil && spool.valid() && req.baseVerify != nil && req.baseVerify.canRetain() {
+			// Retain/populate verified bytes when the replica omitted a strong ETag
+			// so subsequent uncached blocks do not repeat the full-object download.
+			retained = req.baseVerify.onVerified(spool)
+			spool = nil
+		}
+		if !retained && req.baseVerify != nil {
+			req.baseVerify.markUnretainedFullVerify(replicaPath)
+		}
 	}
 	return data, strongETag, attempted, nil
 }
@@ -1104,7 +1125,7 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 		}()
 		primaryAttempted = attempted
 		if !errors.Is(err, errFailoverTryMirror) {
-			if !(errors.Is(err, errors.ErrUnsupported) && (f.fallbackOnNotFound || req.verifiedModeLatched) && f.fallback != nil) {
+			if !(errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, errRepeatedFullVerifyUnsupported) && (f.fallbackOnNotFound || req.verifiedModeLatched) && f.fallback != nil) {
 				if err == nil && attempted {
 					f.primaryReads.Add(1)
 				}

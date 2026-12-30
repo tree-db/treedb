@@ -4919,8 +4919,10 @@ func TestCachedRangeReaderAt_RoutedVerifiedRangeEmbeddingHTTP(t *testing.T) {
 		t.Fatalf("expected GetRangeVerifiedRouted to be invoked")
 	}
 
-	// Opaque wrapper embedding *HTTPBackend without GetRangeVerifiedRouted must
-	// NOT downgrade to raw GetRange when the snapshot is pinned by an ETag.
+	// Opaque wrapper embedding *HTTPBackend without GetRangeVerifiedRouted does
+	// not expose a routing-safe verified-range method, so it must fall back to
+	// overridden GetRange (never promoted HTTPBackend.GetRangeVerified) even
+	// when opened with a manifest ETag.
 	pinnedFallbackReader, err := NewCachedRangeReaderAt(baseWrap, objKey, segSHA, int64(len(segData)), RangeReaderOptions{
 		ETag:    m.RemoteSegments[0].ETag,
 		Context: ctx,
@@ -4928,16 +4930,21 @@ func TestCachedRangeReaderAt_RoutedVerifiedRangeEmbeddingHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCachedRangeReaderAt pinned fallback: %v", err)
 	}
-	if _, err := pinnedFallbackReader.ReadAt(make([]byte, len(segData)), 0); !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("pinned fallback ReadAt err=%v, want ErrUnsupported", err)
+	gotPinnedFB := make([]byte, len(segData))
+	if _, err := pinnedFallbackReader.ReadAt(gotPinnedFB, 0); err != nil {
+		t.Fatalf("pinned fallback ReadAt: %v", err)
 	}
 	_ = pinnedFallbackReader.Close()
-	if baseWrap.getRngCalls.Load() != 0 {
-		t.Fatalf("pinned fallback getRngCalls=%d, want 0", baseWrap.getRngCalls.Load())
+	if !bytes.Equal(gotPinnedFB, segData) {
+		t.Fatalf("pinned fallback ReadAt=%q, want %q", gotPinnedFB, segData)
+	}
+	if baseWrap.getRngCalls.Load() == 0 {
+		t.Fatalf("expected overridden GetRange fallback to be invoked for pinned opaque wrapper")
 	}
 
-	// Without a pinned ETag, an unverified wrapper still falls back to
+	// Without a pinned ETag, the unverified wrapper also falls back to
 	// overridden GetRange (never promoted HTTPBackend.GetRangeVerified).
+	prevGetRng := baseWrap.getRngCalls.Load()
 	fallbackReader, err := NewCachedRangeReaderAt(baseWrap, objKey, segSHA, int64(len(segData)), RangeReaderOptions{
 		Context: ctx,
 	})
@@ -4952,7 +4959,7 @@ func TestCachedRangeReaderAt_RoutedVerifiedRangeEmbeddingHTTP(t *testing.T) {
 	if !bytes.Equal(gotFB, segData) {
 		t.Fatalf("fallback ReadAt=%q, want %q", gotFB, segData)
 	}
-	if baseWrap.getRngCalls.Load() == 0 {
+	if baseWrap.getRngCalls.Load() <= prevGetRng {
 		t.Fatalf("expected overridden GetRange fallback to be invoked")
 	}
 }
@@ -5775,8 +5782,10 @@ func TestCachedRangeReaderAt_FailoverRawThenVerifiedMirrorAllowed(t *testing.T) 
 		t.Fatalf("NewFailoverBackend: %v", err)
 	}
 	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha256HexBytes(data), int64(len(data)), RangeReaderOptions{
-		BlockSize: blockSize,
-		Context:   ctx,
+		BlockSize:                     blockSize,
+		DisableDataCache:              true,
+		AllowRepeatedFullObjectVerify: true,
+		Context:                       ctx,
 	})
 	if err != nil {
 		t.Fatalf("NewCachedRangeReaderAt: %v", err)
@@ -6011,8 +6020,10 @@ func TestCachedRangeReaderAt_FailoverStaysOnVerifiedMirrorAfterPrimaryCooldown(t
 		t.Fatalf("NewFailoverBackend: %v", err)
 	}
 	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha256HexBytes(data), int64(len(data)), RangeReaderOptions{
-		BlockSize: blockSize,
-		Context:   ctx,
+		BlockSize:                     blockSize,
+		DisableDataCache:              true,
+		AllowRepeatedFullObjectVerify: true,
+		Context:                       ctx,
 	})
 	if err != nil {
 		t.Fatalf("NewCachedRangeReaderAt: %v", err)
@@ -6361,8 +6372,9 @@ func TestCachedRangeReaderAt_MirrorETagPinnedAcrossReads(t *testing.T) {
 			t.Fatalf("NewFailoverBackend: %v", err)
 		}
 		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha256HexBytes(dataV1), int64(len(dataV1)), RangeReaderOptions{
-			BlockSize: blockSize,
-			Context:   ctx,
+			BlockSize:        blockSize,
+			DisableDataCache: true,
+			Context:          ctx,
 		})
 		if err != nil {
 			t.Fatalf("NewCachedRangeReaderAt: %v", err)
@@ -6473,8 +6485,10 @@ func TestCachedRangeReaderAt_BaseOnlyPrimaryRetainsFirstObservedETag(t *testing.
 		t.Fatalf("NewFailoverBackend: %v", err)
 	}
 	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha256HexBytes(dataV1), int64(len(dataV1)), RangeReaderOptions{
-		BlockSize: blockSize,
-		Context:   ctx,
+		BlockSize:                     blockSize,
+		DisableDataCache:              true,
+		AllowRepeatedFullObjectVerify: true,
+		Context:                       ctx,
 	})
 	if err != nil {
 		t.Fatalf("NewCachedRangeReaderAt: %v", err)
@@ -6539,16 +6553,16 @@ func TestCachedRangeReaderAt_BaseOnlyFallbackVerifiedBySHA256(t *testing.T) {
 		statsBeforeB1 := fallback.statCalls.Load()
 		rangesBeforeB1 := fallback.getRangeCalls.Load()
 
-		// Block 1 uses latched "mirror-etag-1" via a single Stat + GetRange (no rehash).
+		// Block 1 reuses the bounded retained verified spool (zero extra Stat/GetRange).
 		buf1 := make([]byte, 16)
 		if _, err := r.ReadAt(buf1, blockSize); err != nil {
-			t.Fatalf("ReadAt block 1 via latched base-only fallback: %v", err)
+			t.Fatalf("ReadAt block 1 via retained base-only spool: %v", err)
 		}
 		if !bytes.Equal(buf1, bytes.Repeat([]byte("B"), 16)) {
 			t.Fatalf("buf1=%q, want BBB...", buf1)
 		}
-		if fallback.statCalls.Load()-statsBeforeB1 != 1 || fallback.getRangeCalls.Load()-rangesBeforeB1 != 1 {
-			t.Fatalf("block 1 delta stat=%d range=%d, want (1, 1) without rehash", fallback.statCalls.Load()-statsBeforeB1, fallback.getRangeCalls.Load()-rangesBeforeB1)
+		if fallback.statCalls.Load()-statsBeforeB1 != 0 || fallback.getRangeCalls.Load()-rangesBeforeB1 != 0 {
+			t.Fatalf("block 1 delta stat=%d range=%d, want (0, 0) via retained verified spool", fallback.statCalls.Load()-statsBeforeB1, fallback.getRangeCalls.Load()-rangesBeforeB1)
 		}
 	})
 
@@ -7333,29 +7347,54 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverCoalescingAndBlockCaching(t *testin
 			t.Fatalf("NewFailoverBackend: %v", err)
 		}
 		ramCache := NewSharedRangeBlockCache(4 << 20)
-		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+
+		// Default (AllowRepeatedFullObjectVerify=false): first uncached read
+		// succeeds without populating RAMCache; second uncached read fails
+		// closed with ErrUnsupported and zero additional backend download.
+		rFailClosed, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
 			BlockSize:        blockSize,
 			RAMCache:         ramCache,
 			DisableDataCache: true,
 			Context:          ctx,
 		})
 		if err != nil {
-			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			t.Fatalf("NewCachedRangeReaderAt fail-closed: %v", err)
 		}
-		defer func() { _ = r.Close() }()
+		defer func() { _ = rFailClosed.Close() }()
+		if _, err := rFailClosed.ReadAt(make([]byte, 32), 0); err != nil {
+			t.Fatalf("ReadAt block 0: %v", err)
+		}
+		if _, err := rFailClosed.ReadAt(make([]byte, 32), blockSize); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("ReadAt block 1 default DisableDataCache err=%v, want ErrUnsupported", err)
+		}
+		if ramCache.Len() != 0 || primary.rangeCalls.Load() != 1 {
+			t.Fatalf("fail-closed DisableDataCache: ramLen=%d rangeCalls=%d, want (0, 1)", ramCache.Len(), primary.rangeCalls.Load())
+		}
 
+		// Opt-in (AllowRepeatedFullObjectVerify=true): allows repeated digest-verified passes.
+		rOptIn, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize:                     blockSize,
+			RAMCache:                      ramCache,
+			DisableDataCache:              true,
+			AllowRepeatedFullObjectVerify: true,
+			Context:                       ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt opt-in: %v", err)
+		}
+		defer func() { _ = rOptIn.Close() }()
 		for blk := 0; blk < 2; blk++ {
 			off := int64(blk) * blockSize
 			got := make([]byte, 32)
-			if _, err := r.ReadAt(got, off); err != nil {
-				t.Fatalf("ReadAt block %d: %v", blk, err)
+			if _, err := rOptIn.ReadAt(got, off); err != nil {
+				t.Fatalf("ReadAt opt-in block %d: %v", blk, err)
 			}
 		}
 		if ramCache.Len() != 0 {
 			t.Fatalf("expected RAMCache untouched with DisableDataCache=true, got %d entries", ramCache.Len())
 		}
-		if primary.rangeCalls.Load() != 2 {
-			t.Fatalf("DisableDataCache rangeCalls=%d, want 2", primary.rangeCalls.Load())
+		if primary.rangeCalls.Load() != 3 {
+			t.Fatalf("DisableDataCache opt-in total rangeCalls=%d, want 3", primary.rangeCalls.Load())
 		}
 	})
 }
@@ -8193,6 +8232,349 @@ func TestCachedRangeReaderAt_VerifiedPrimaryFailsOverToBaseOnlyMirror(t *testing
 		defer func() { _ = r.Close() }()
 		if _, err := r.ReadAt(make([]byte, 32), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
 			t.Fatalf("corrupt base-only mirror err=%v, want ErrRemoteSnapshotStale", err)
+		}
+	})
+}
+
+func TestOpenRemoteAssetReader_ArbitraryCallerRefDoesNotInheritFallbackManifestReplica(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dbInst, err := treedb.Open(treedb.Options{Dir: srcDir})
+	if err != nil {
+		t.Fatalf("treedb.Open src: %v", err)
+	}
+	batch := dbInst.NewBatch()
+	if err := batch.Set([]byte("k1"), bytes.Repeat([]byte("manifest-val-"), 16)); err != nil {
+		_ = batch.Close()
+		_ = dbInst.Close()
+		t.Fatalf("batch.Set: %v", err)
+	}
+	if err := batch.WriteSync(); err != nil {
+		_ = batch.Close()
+		_ = dbInst.Close()
+		t.Fatalf("batch.WriteSync: %v", err)
+	}
+	_ = batch.Close()
+
+	primary := newPrefixedETagFaultBackend("primary")
+	mirror := newPrefixedETagFaultBackend("mirror")
+	const prefix = "arb-ref/test"
+	if _, err := PublishSnapshot(ctx, dbInst, srcDir, primary, prefix, PublishOptions{
+		SnapshotID: "snap-arb-ref",
+		BlockSize:  4 << 10,
+	}); err != nil {
+		_ = dbInst.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	_ = dbInst.Close()
+	if _, _, err := MirrorSnapshot(ctx, primary, mirror, prefix, MirrorOptions{}); err != nil {
+		t.Fatalf("MirrorSnapshot: %v", err)
+	}
+
+	// Seed an arbitrary standalone asset NOT present in the manifest with distinct primary vs mirror ETags.
+	extraData := []byte("arbitrary-caller-supplied-asset-payload")
+	extraSHA := sha256HexBytes(extraData)
+	const extraObjKey = "objects/ex/extra.tca"
+	fullExtraKey := joinPrefixKey(prefix, extraObjKey)
+	if err := primary.Put(ctx, fullExtraKey, extraData, "application/octet-stream"); err != nil {
+		t.Fatalf("put primary extra: %v", err)
+	}
+	if err := mirror.Put(ctx, fullExtraKey, extraData, "application/octet-stream"); err != nil {
+		t.Fatalf("put mirror extra: %v", err)
+	}
+	primaryExtraMeta, err := primary.Stat(ctx, fullExtraKey)
+	if err != nil {
+		t.Fatalf("stat primary extra: %v", err)
+	}
+	callerRef := RemoteObjectRef{
+		Path:      "column_assets/extra.tca",
+		ObjectKey: extraObjKey,
+		Bytes:     int64(len(extraData)),
+		SHA256:    extraSHA,
+		ETag:      primaryExtraMeta.ETag, // primary-side ETag, NOT from fallback manifest!
+	}
+
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{Cooldown: time.Minute, FailureThreshold: 1})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	// Keep primary down so manifests are served from fallback ("f") AND reads hit fallback ("f").
+	primary.inner.setFail(errors.New("primary offline"))
+
+	// 1. RemoteHandle.OpenRemoteAssetReader
+	rh, err := OpenRemoteSnapshot(ctx, filepath.Join(t.TempDir(), "rh"), fb, prefix, OpenOptions{BlockSize: 4 << 10})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot: %v", err)
+	}
+	defer func() { _ = rh.Close() }()
+	rd1, err := rh.OpenRemoteAssetReader(callerRef)
+	if err != nil {
+		t.Fatalf("RemoteHandle.OpenRemoteAssetReader: %v", err)
+	}
+	got1 := make([]byte, len(extraData))
+	if _, err := rd1.ReadAt(got1, 0); err != nil || !bytes.Equal(got1, extraData) {
+		t.Fatalf("RemoteHandle arbitrary ref ReadAt: got=%q err=%v", got1, err)
+	}
+
+	// 2. RemoteBackendHandle.OpenRemoteAssetReader
+	bh, err := OpenRemoteBackend(ctx, filepath.Join(t.TempDir(), "bh"), fb, prefix, OpenOptions{BlockSize: 4 << 10})
+	if err != nil {
+		t.Fatalf("OpenRemoteBackend: %v", err)
+	}
+	defer func() { _ = bh.Close() }()
+	rd2, err := bh.OpenRemoteAssetReader(callerRef)
+	if err != nil {
+		t.Fatalf("RemoteBackendHandle.OpenRemoteAssetReader: %v", err)
+	}
+	got2 := make([]byte, len(extraData))
+	if _, err := rd2.ReadAt(got2, 0); err != nil || !bytes.Equal(got2, extraData) {
+		t.Fatalf("RemoteBackendHandle arbitrary ref ReadAt: got=%q err=%v", got2, err)
+	}
+
+	// 3. SplitEntry.OpenAssetReader
+	ssManifest := SplitSetManifest{
+		SchemaVersion: SplitSetManifestSchemaVersion,
+		SetID:         "ss-arb-ref",
+		Splits: []SplitDescriptor{{
+			SplitID: "s1",
+			Prefix:  "",
+			Assets:  []RemoteObjectRef{},
+		}},
+	}
+	rawSS, err := json.Marshal(ssManifest)
+	if err != nil {
+		t.Fatalf("marshal splitset: %v", err)
+	}
+	if err := mirror.Put(ctx, joinPrefixKey(prefix, DefaultSplitSetFileName), rawSS, "application/json"); err != nil {
+		t.Fatalf("put mirror splitset: %v", err)
+	}
+	ss, err := OpenSplitSet(ctx, t.TempDir(), fb, prefix, SplitSetOpenOptions{OpenSplits: false})
+	if err != nil {
+		t.Fatalf("OpenSplitSet: %v", err)
+	}
+	defer func() { _ = ss.Close() }()
+	split, ok := ss.SplitByID("s1")
+	if !ok {
+		t.Fatalf("missing split s1")
+	}
+	rd3, err := split.OpenAssetReader(callerRef)
+	if err != nil {
+		t.Fatalf("SplitEntry.OpenAssetReader: %v", err)
+	}
+	got3 := make([]byte, len(extraData))
+	if _, err := rd3.ReadAt(got3, 0); err != nil || !bytes.Equal(got3, extraData) {
+		t.Fatalf("SplitEntry arbitrary ref ReadAt: got=%q err=%v", got3, err)
+	}
+}
+
+type opaqueKeyPrefixEmbeddedFSBackend struct {
+	*FSBackend
+	prefix string
+}
+
+func (w *opaqueKeyPrefixEmbeddedFSBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.FSBackend.Put(ctx, joinPrefixKey(w.prefix, key), data, contentType)
+}
+func (w *opaqueKeyPrefixEmbeddedFSBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.FSBackend.Get(ctx, joinPrefixKey(w.prefix, key))
+}
+func (w *opaqueKeyPrefixEmbeddedFSBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return w.FSBackend.GetRange(ctx, joinPrefixKey(w.prefix, key), offset, length)
+}
+func (w *opaqueKeyPrefixEmbeddedFSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.FSBackend.Stat(ctx, joinPrefixKey(w.prefix, key))
+}
+
+func TestCachedRangeReaderAt_OpaquePrefixWrapperEmbeddingFSBackendWithManifestETag(t *testing.T) {
+	ctx := context.Background()
+	fsb, err := NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	w := &opaqueKeyPrefixEmbeddedFSBackend{FSBackend: fsb, prefix: "tenant-a"}
+	want := []byte("opaque-prefix-wrapper-embedding-fsbackend-bytes")
+	if err := w.Put(ctx, "seg.log", want, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	meta, err := w.Stat(ctx, "seg.log")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if primarySupportsVerifiedRangeThroughTransparent(w) {
+		t.Fatalf("opaque wrapper inheriting GetRangeVerified must not count as routing-safe verified-range capable")
+	}
+	r, err := NewCachedRangeReaderAt(w, "seg.log", sha256HexBytes(want), int64(len(want)), RangeReaderOptions{
+		ETag:    meta.ETag,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	got := make([]byte, len(want))
+	if _, err := r.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt opaque key-prefix wrapper with manifest ETag failed: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got=%q, want %q", got, want)
+	}
+}
+
+func TestCachedRangeReaderAt_RepeatedFullObjectVerifyFailClosedAndOptIn(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	const numBlocks = 4
+	want := make([]byte, numBlocks*blockSize) // 256 KiB
+	for i := range want {
+		want[i] = byte((i*71 + 13) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	t.Run("over_spool_budget_default_fails_closed_second_read", func(t *testing.T) {
+		origObjCap := maxBaseVerifySpoolObjectBytes
+		maxBaseVerifySpoolObjectBytes = 64 << 10
+		t.Cleanup(func() { maxBaseVerifySpoolObjectBytes = origObjCap })
+
+		primary := &delayedChunkVerifiedBackend{data: want, etag: ""}
+		fb, err := NewFailoverBackend(primary, NewMemoryBackend(), FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "big.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got0 := make([]byte, 32)
+		if _, err := r.ReadAt(got0, 0); err != nil {
+			t.Fatalf("ReadAt block 0: %v", err)
+		}
+		if !bytes.Equal(got0, want[:32]) {
+			t.Fatalf("block 0 mismatch")
+		}
+		callsAfterFirst := primary.rangeCalls.Load()
+		if _, err := r.ReadAt(make([]byte, 32), blockSize); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("ReadAt block 1 over spool budget err=%v, want ErrUnsupported", err)
+		}
+		if primary.rangeCalls.Load() != callsAfterFirst {
+			t.Fatalf("repeated full download occurred despite default fail-closed: before=%d after=%d", callsAfterFirst, primary.rangeCalls.Load())
+		}
+	})
+
+	t.Run("over_spool_budget_opt_in_allows_repeated_verify", func(t *testing.T) {
+		origObjCap := maxBaseVerifySpoolObjectBytes
+		maxBaseVerifySpoolObjectBytes = 64 << 10
+		t.Cleanup(func() { maxBaseVerifySpoolObjectBytes = origObjCap })
+
+		primary := &delayedChunkVerifiedBackend{data: want, etag: ""}
+		fb, err := NewFailoverBackend(primary, NewMemoryBackend(), FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "big.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize:                     blockSize,
+			AllowRepeatedFullObjectVerify: true,
+			Context:                       ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		for blk := 0; blk < 2; blk++ {
+			off := int64(blk) * blockSize
+			got := make([]byte, 32)
+			if _, err := r.ReadAt(got, off); err != nil {
+				t.Fatalf("opt-in ReadAt block %d: %v", blk, err)
+			}
+			if !bytes.Equal(got, want[off:off+32]) {
+				t.Fatalf("block %d mismatch", blk)
+			}
+		}
+		if primary.rangeCalls.Load() != 2 {
+			t.Fatalf("opt-in rangeCalls=%d, want 2", primary.rangeCalls.Load())
+		}
+	})
+
+	t.Run("over_spool_budget_with_strong_etag_uses_fast_pinned_path", func(t *testing.T) {
+		origObjCap := maxBaseVerifySpoolObjectBytes
+		maxBaseVerifySpoolObjectBytes = 64 << 10
+		t.Cleanup(func() { maxBaseVerifySpoolObjectBytes = origObjCap })
+
+		primary := &delayedChunkVerifiedBackend{data: want, etag: `"strong-v1"`}
+		fb, err := NewFailoverBackend(primary, NewMemoryBackend(), FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "big.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		// Block 0 verifies full object and latches strong ETag pin.
+		if _, err := r.ReadAt(make([]byte, 32), 0); err != nil {
+			t.Fatalf("ReadAt block 0: %v", err)
+		}
+		bytesAfterB0 := primary.bytesServed.Load()
+		// Block 1 must succeed on the fast 1-request pinned path (only the requested span served, not the full object!).
+		got1 := make([]byte, 32)
+		if _, err := r.ReadAt(got1, blockSize); err != nil {
+			t.Fatalf("ReadAt block 1 pinned fast path: %v", err)
+		}
+		if !bytes.Equal(got1, want[blockSize:blockSize+32]) {
+			t.Fatalf("block 1 mismatch")
+		}
+		if delta := primary.bytesServed.Load() - bytesAfterB0; delta != int64(len(got1)) {
+			t.Fatalf("block 1 pinned delta bytes=%d, want %d (single-range fast read)", delta, len(got1))
+		}
+	})
+
+	t.Run("no_ram_or_disk_cache_still_retains_bounded_spool", func(t *testing.T) {
+		usedBefore := baseVerifySpoolUsedBytes.Load()
+		primary := &countingGatedBaseBackend{data: want, etag: `"p-noblkcache"`}
+		mirror := &countingGatedBaseBackend{data: want, etag: `"m-noblkcache"`}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			BlockSize: blockSize,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+
+		for blk := 0; blk < numBlocks; blk++ {
+			off := int64(blk) * blockSize
+			got := make([]byte, 32)
+			if _, err := r.ReadAt(got, off); err != nil {
+				_ = r.Close()
+				t.Fatalf("ReadAt block %d: %v", blk, err)
+			}
+			if !bytes.Equal(got, want[off:off+32]) {
+				_ = r.Close()
+				t.Fatalf("block %d mismatch", blk)
+			}
+		}
+		if primary.rangeCalls.Load() != 1 || primary.bytesServed.Load() != int64(len(want)) {
+			_ = r.Close()
+			t.Fatalf("expected 1 download with retained spool (no RAM/Disk cache): calls=%d bytes=%d", primary.rangeCalls.Load(), primary.bytesServed.Load())
+		}
+		if err := r.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if gotUsed := baseVerifySpoolUsedBytes.Load() - usedBefore; gotUsed != 0 {
+			t.Fatalf("spool budget not released on Close: delta=%d", gotUsed)
 		}
 	})
 }

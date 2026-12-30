@@ -44,14 +44,15 @@ func (s *RangeReaderStats) Add(other RangeReaderStats) {
 
 // RangeReaderOptions configures CachedRangeReaderAt.
 type RangeReaderOptions struct {
-	BlockSize           int64
-	PrefetchBlocks      int
-	PrefetchConcurrency int
-	RAMCache            *SharedRangeBlockCache
-	DiskCache           *DiskRangeBlockCache
-	DisableDataCache    bool
-	ETag                string
-	Context             context.Context
+	BlockSize                     int64
+	PrefetchBlocks                int
+	PrefetchConcurrency           int
+	RAMCache                      *SharedRangeBlockCache
+	DiskCache                     *DiskRangeBlockCache
+	DisableDataCache              bool
+	AllowRepeatedFullObjectVerify bool
+	ETag                          string
+	Context                       context.Context
 }
 
 // CachedRangeReaderAt adapts an object-storage Backend into a block-cached
@@ -130,22 +131,23 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 		diskCache = opts.DiskCache
 	}
 	source := &rangeSource{
-		backend:          backend,
-		failover:         fo,
-		failoverMeters:   meters,
-		routedVerified:   rvr,
-		verified:         vr,
-		hasVerifier:      hasVerifier,
-		isFailover:       isFailover,
-		initialPinned:    initialPinned,
-		key:              cleanedKey,
-		sha:              sha,
-		size:             size,
-		blockSize:        blockSize,
-		ramCache:         ramCache,
-		diskCache:        diskCache,
-		disableDataCache: opts.DisableDataCache,
-		replicaPins:      replicaPins,
+		backend:                 backend,
+		failover:                fo,
+		failoverMeters:          meters,
+		routedVerified:          rvr,
+		verified:                vr,
+		hasVerifier:             hasVerifier,
+		isFailover:              isFailover,
+		initialPinned:           initialPinned,
+		key:                     cleanedKey,
+		sha:                     sha,
+		size:                    size,
+		blockSize:               blockSize,
+		ramCache:                ramCache,
+		diskCache:               diskCache,
+		disableDataCache:        opts.DisableDataCache,
+		allowRepeatedFullVerify: opts.AllowRepeatedFullObjectVerify,
+		replicaPins:             replicaPins,
 	}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
@@ -258,10 +260,7 @@ func backendSupportsVerifiedRangeForReader(b Backend, allowFallback bool, seenFa
 			return backendSupportsVerifiedRangeForReader(next, allowFallback, seenFailover, transparentDepth+1)
 		}
 	}
-	if _, hasRVR := b.(RoutedVerifiedRangeBackend); hasRVR {
-		return true
-	}
-	if vr, ok := unroutedVerifiedRangeBackend(b); ok && vr != nil {
+	if leafSupportsRoutingSafeVerifiedRange(b) {
 		return true
 	}
 	return primarySupportsVerifiedRangeThroughTransparent(b)
@@ -484,28 +483,30 @@ func (s *verifiedSpool) release() {
 // rangeSource verifies object-storage identity. Its ETag mutex is never held
 // across a backend read.
 type rangeSource struct {
-	backend          Backend
-	failover         *FailoverBackend
-	failoverMeters   []TransparentRangeMeter
-	routedVerified   RoutedVerifiedRangeBackend
-	verified         VerifiedRangeBackend
-	hasVerifier      bool
-	isFailover       bool
-	initialPinned    bool
-	key              string
-	sha              string
-	size             int64
-	blockSize        int64
-	ramCache         *SharedRangeBlockCache
-	diskCache        *DiskRangeBlockCache
-	disableDataCache bool
+	backend                 Backend
+	failover                *FailoverBackend
+	failoverMeters          []TransparentRangeMeter
+	routedVerified          RoutedVerifiedRangeBackend
+	verified                VerifiedRangeBackend
+	hasVerifier             bool
+	isFailover              bool
+	initialPinned           bool
+	key                     string
+	sha                     string
+	size                    int64
+	blockSize               int64
+	ramCache                *SharedRangeBlockCache
+	diskCache               *DiskRangeBlockCache
+	disableDataCache        bool
+	allowRepeatedFullVerify bool
 
 	etagMu      sync.Mutex
 	replicaPins map[string]string
 	mode        rangeReadMode
 
-	baseVerifyMu      sync.Mutex
-	baseVerifyFlights map[string]*baseVerifyFlight
+	baseVerifyMu         sync.Mutex
+	baseVerifyFlights    map[string]*baseVerifyFlight
+	unretainedFullVerify map[string]bool
 
 	spoolMu       sync.RWMutex
 	closed        bool
@@ -526,8 +527,32 @@ func (r *rangeSource) close() error {
 	return nil
 }
 
-func (r *rangeSource) canCacheVerifiedBlocks() bool {
-	return !r.disableDataCache && (r.ramCache != nil || r.diskCache != nil) && r.blockSize > 0
+func (r *rangeSource) canRetain() bool {
+	return !r.disableDataCache && r.blockSize > 0
+}
+
+var errRepeatedFullVerifyUnsupported = fmt.Errorf("objstore: repeated full-object verification requires AllowRepeatedFullObjectVerify: %w", errors.ErrUnsupported)
+
+func (r *rangeSource) checkRepeatedFullVerify(replicaPath string) error {
+	if r.allowRepeatedFullVerify {
+		return nil
+	}
+	r.baseVerifyMu.Lock()
+	blocked := r.unretainedFullVerify[replicaPath]
+	r.baseVerifyMu.Unlock()
+	if blocked {
+		return fmt.Errorf("%w (key=%q replica=%q)", errRepeatedFullVerifyUnsupported, r.key, replicaPath)
+	}
+	return nil
+}
+
+func (r *rangeSource) markUnretainedFullVerify(replicaPath string) {
+	r.baseVerifyMu.Lock()
+	if r.unretainedFullVerify == nil {
+		r.unretainedFullVerify = make(map[string]bool, 2)
+	}
+	r.unretainedFullVerify[replicaPath] = true
+	r.baseVerifyMu.Unlock()
 }
 
 func (r *rangeSource) acquire(replicaPath string) (*baseVerifyFlight, bool) {
@@ -557,7 +582,7 @@ func (r *rangeSource) finish(replicaPath string, fl *baseVerifyFlight, err error
 }
 
 func (r *rangeSource) prepareSpool(totalSize int64) *verifiedSpool {
-	if !r.canCacheVerifiedBlocks() || totalSize <= 0 {
+	if !r.canRetain() || totalSize <= 0 {
 		return nil
 	}
 	r.spoolMu.RLock()
@@ -596,23 +621,25 @@ func (r *rangeSource) prepareSpool(totalSize int64) *verifiedSpool {
 	}
 }
 
-func (r *rangeSource) onVerified(spool *verifiedSpool) {
+func (r *rangeSource) onVerified(spool *verifiedSpool) bool {
 	if spool == nil {
-		return
+		return false
 	}
-	if !r.canCacheVerifiedBlocks() || !spool.valid() {
+	if !r.canRetain() || !spool.valid() {
 		spool.release()
-		return
+		return false
 	}
 	// If the entire object fits in RAMCache without self-eviction, populate
 	// RAMCache directly (keeping DiskRangeBlockCache strictly demand-driven)
 	// and release the temporary buffer/spool immediately.
 	if r.ramCache != nil && spool.size <= r.ramCache.MaxBytes() {
+		populatedAll := true
 		for blkIdx, off := int64(0), int64(0); off < spool.size; blkIdx, off = blkIdx+1, off+r.blockSize {
 			blkLen := min(r.blockSize, spool.size-off)
 			buf := make([]byte, blkLen)
 			n, err := spool.readAt(buf, off)
 			if (err != nil && !errors.Is(err, io.EOF)) || int64(n) != blkLen {
+				populatedAll = false
 				break
 			}
 			r.ramCache.Put(remotereader.BlockKey{
@@ -622,25 +649,32 @@ func (r *rangeSource) onVerified(spool *verifiedSpool) {
 			}, buf)
 		}
 		spool.release()
-		return
+		return populatedAll
 	}
 	// Otherwise retain the bounded verified spool on this reader until Close()
-	// so sequential reads over objects larger than RAMCache (or DiskCache-only
-	// readers) avoid re-downloading the full object without thrashing RAM or
-	// eagerly writing unrequested blocks to persistent DiskRangeBlockCache.
+	// so sequential reads over objects larger than RAMCache (or readers with
+	// DiskCache-only or no block cache) avoid re-downloading the full object
+	// without thrashing RAM or eagerly writing unrequested blocks to
+	// persistent DiskRangeBlockCache.
 	r.spoolMu.Lock()
-	if r.closed || r.verifiedSpool != nil {
+	if r.closed {
 		r.spoolMu.Unlock()
 		spool.release()
-		return
+		return false
+	}
+	if r.verifiedSpool != nil {
+		r.spoolMu.Unlock()
+		spool.release()
+		return true
 	}
 	r.verifiedSpool = spool
 	r.spoolCleanup = runtime.AddCleanup(r, func(sp *verifiedSpool) { sp.release() }, spool)
 	r.spoolMu.Unlock()
+	return true
 }
 
 func (r *rangeSource) tryCache(offset, length int64) ([]byte, bool) {
-	if !r.canCacheVerifiedBlocks() || offset < 0 || length < 0 || offset > r.size {
+	if !r.canRetain() || offset < 0 || length < 0 || offset > r.size {
 		return nil, false
 	}
 	wantEnd := min(offset+length, r.size)
@@ -731,15 +765,9 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		// Stat+GetRange on base-only candidates) strictly on the exact
 		// candidate backend that serves the range bytes. This also keeps a
 		// verified mirror available when a base-only primary's circuit opens.
-		var (
-			ioCounter *verifyIOCounter
-			coord     baseVerifyCoordinator
-		)
+		var ioCounter *verifyIOCounter
 		if len(r.failoverMeters) > 0 {
 			ioCounter = &verifyIOCounter{}
-		}
-		if r.canCacheVerifiedBlocks() {
-			coord = r
 		}
 		req := cachedFailoverReadReq{
 			key:                 r.key,
@@ -751,7 +779,7 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			verifiedModeLatched: verifiedModeLatched,
 			pinLookup:           r.pinForReplica,
 			ioCounter:           ioCounter,
-			baseVerify:          coord,
+			baseVerify:          r,
 		}
 		start := time.Now()
 		data, etag, rp, verified, attempted, ferr := r.failover.readRangeForCachedReader(ctx, req)

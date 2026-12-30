@@ -515,7 +515,14 @@ func (e *SplitEntry) OpenAssetReader(ref RemoteObjectRef) (*CachedRangeReaderAt,
 	}
 	e.mu.RUnlock()
 
-	rd, err := openRemoteAssetReaderWithReplicaPin(e.storageBackend, e.splitPrefix, ref, e.baseReaderOptions(), e.manifestReplica)
+	pinReplica := ""
+	for _, asset := range e.Descriptor.Assets {
+		if remoteObjectRefMatches(asset, ref) {
+			pinReplica = e.manifestReplica
+			break
+		}
+	}
+	rd, err := openRemoteAssetReaderWithReplicaPin(e.storageBackend, e.splitPrefix, ref, e.baseReaderOptions(), pinReplica)
 	if err != nil {
 		return nil, err
 	}

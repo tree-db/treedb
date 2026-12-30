@@ -777,7 +777,26 @@ type connHandler struct {
 	activeIsBatch  bool
 	connCancelSlot reusableCancelSlot
 	connBatchSlot  reusableCancelSlot
+
+	disconnectMu           sync.Mutex
+	disconnectTimer        *time.Timer
+	disconnectGen          uint64
+	disconnectCompletedGen uint64
+	disconnectActive       bool
+	disconnectArmed        bool
+	disconnectInterval     time.Duration
+	disconnectStopCh       chan struct{}
+	disconnectDoneCh       chan struct{}
 }
+
+var (
+	// disconnectPollGrace is the delay before starting peer-disconnect polling
+	// for an active query so fast queries incur zero goroutine/syscall overhead.
+	disconnectPollGrace = 250 * time.Millisecond
+	// disconnectPollInterval is the cadence for checking connDisconnected once
+	// an active query runs past disconnectPollGrace.
+	disconnectPollInterval = 250 * time.Millisecond
+)
 
 func (c *connHandler) databaseName() string {
 	if c != nil {
@@ -896,7 +915,127 @@ func (c *connHandler) beginActiveCtxForBatch(implicitBatch bool) (context.Contex
 	c.activeCtx = ctx
 	c.activeCtxDB = c.dbCtxName
 	c.activeCtxImplicit = implicitBatch
+	c.startDisconnectWatchdog()
 	return ctx, noopActiveCancel
+}
+
+func (c *connHandler) startDisconnectWatchdog() {
+	if c == nil || c.nc == nil {
+		return
+	}
+	if _, ok := c.nc.(syscall.Conn); !ok {
+		return
+	}
+	if c.disconnectArmed {
+		c.stopDisconnectWatchdog()
+	}
+	grace := disconnectPollGrace
+	if grace <= 0 {
+		grace = time.Millisecond
+	}
+	interval := disconnectPollInterval
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	c.disconnectMu.Lock()
+	c.disconnectGen++
+	c.disconnectActive = true
+	c.disconnectInterval = interval
+	c.disconnectStopCh = nil
+	c.disconnectDoneCh = nil
+	c.disconnectMu.Unlock()
+
+	c.disconnectArmed = true
+	if c.disconnectTimer == nil {
+		c.disconnectTimer = time.AfterFunc(grace, c.onDisconnectTimer)
+	} else {
+		c.disconnectTimer.Reset(grace)
+	}
+}
+
+func (c *connHandler) stopDisconnectWatchdog() {
+	if c == nil || !c.disconnectArmed {
+		return
+	}
+	c.disconnectArmed = false
+	if c.disconnectTimer != nil && c.disconnectTimer.Stop() {
+		c.disconnectMu.Lock()
+		c.disconnectActive = false
+		c.disconnectMu.Unlock()
+		return
+	}
+
+	c.disconnectMu.Lock()
+	c.disconnectActive = false
+	if c.disconnectStopCh != nil {
+		close(c.disconnectStopCh)
+		c.disconnectStopCh = nil
+	}
+	if c.disconnectCompletedGen == c.disconnectGen {
+		c.disconnectMu.Unlock()
+		return
+	}
+	if c.disconnectDoneCh == nil {
+		c.disconnectDoneCh = make(chan struct{})
+	}
+	doneCh := c.disconnectDoneCh
+	c.disconnectMu.Unlock()
+	<-doneCh
+}
+
+func (c *connHandler) onDisconnectTimer() {
+	c.disconnectMu.Lock()
+	gen := c.disconnectGen
+	if !c.disconnectActive {
+		c.disconnectCompletedGen = gen
+		if c.disconnectDoneCh != nil {
+			close(c.disconnectDoneCh)
+			c.disconnectDoneCh = nil
+		}
+		c.disconnectMu.Unlock()
+		return
+	}
+	interval := c.disconnectInterval
+	stopCh := make(chan struct{})
+	c.disconnectStopCh = stopCh
+	c.disconnectMu.Unlock()
+
+	c.pollDisconnectUntilStopped(stopCh, interval)
+
+	c.disconnectMu.Lock()
+	c.disconnectCompletedGen = gen
+	c.disconnectStopCh = nil
+	if c.disconnectDoneCh != nil {
+		close(c.disconnectDoneCh)
+		c.disconnectDoneCh = nil
+	}
+	c.disconnectMu.Unlock()
+}
+
+func (c *connHandler) pollDisconnectUntilStopped(stopCh <-chan struct{}, interval time.Duration) {
+	if connDisconnected(c.nc) {
+		c.cancelActiveQuery()
+		return
+	}
+	var baseDone <-chan struct{}
+	if c.srv != nil && c.srv.baseCtx != nil {
+		baseDone = c.srv.baseCtx.Done()
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-baseDone:
+			return
+		case <-ticker.C:
+			if connDisconnected(c.nc) {
+				c.cancelActiveQuery()
+				return
+			}
+		}
+	}
 }
 
 func (c *connHandler) endActiveCtx(cancel context.CancelFunc) {
@@ -915,6 +1054,7 @@ func (c *connHandler) endActiveCtx(cancel context.CancelFunc) {
 		*slot = reusableCancelSlot{}
 	}
 	c.activeMu.Unlock()
+	c.stopDisconnectWatchdog()
 	if canceledCancel != nil {
 		canceledCancel()
 	}
@@ -1191,6 +1331,8 @@ func (c *connHandler) releaseSessionAdvisoryLocks() {
 
 func (c *connHandler) cleanup() {
 	c.cancelActiveQuery()
+	c.stopDisconnectWatchdog()
+	c.disconnectTimer = nil
 	c.resetReusableCancelSlots()
 	c.closeAllPortals()
 	for _, ps := range c.stmts {

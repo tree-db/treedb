@@ -23741,6 +23741,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		return nil, true, true, nil
 	}
 
+	estTopKWinners := keep
+	if totalRows > 0 && int64(estTopKWinners) > totalRows {
+		estTopKWinners = int(totalRows)
+	}
+
 	// Ensure Phase 2 has enough RAM headroom for active hash tables. On large
 	// budgets (>= 1 GiB) where 512/1024 partitions keep per-worker working sets
 	// small, reserve max(maxMem/8, 2*p2Workers*estPartMem) (capped at maxMem/2)
@@ -23765,7 +23770,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			}
 		}
 		topKReserve := int64(0)
-		if mode == radixOutTopK && keep > 0 {
+		if mode == radixOutTopK && estTopKWinners > 0 {
 			avgRowBytes := plan.entryBytesEstimate() + 256
 			if totalRows > 0 {
 				if est := (totalBytes / totalRows) * 3; est > avgRowBytes {
@@ -23775,7 +23780,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			// Reserve headroom in the shared Phase-2 budget for the global Top-K
 			// heap (backing array + materialized winner tuples) without clamping
 			// away the adaptive large-memory target for small LIMIT queries.
-			topKReserve = estimateCappedTopKReserve(keep, radixTopKItemStructBytes+avgRowBytes, maxMem/2)
+			topKReserve = estimateCappedTopKReserve(estTopKWinners, radixTopKItemStructBytes+avgRowBytes, maxMem/2)
 			p2TargetLive -= topKReserve
 			if p2TargetLive < 0 {
 				p2TargetLive = 0
@@ -23807,14 +23812,14 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	var partBudget int64
 	if maxMem > 0 {
 		htTotalBudget := maxMem - store.LiveMemBytes() - pinnedDictMem
-		if mode == radixOutTopK && keep > 0 {
+		if mode == radixOutTopK && estTopKWinners > 0 {
 			avgRowBytes := plan.entryBytesEstimate() + 256
 			if totalRows > 0 {
 				if est := (totalBytes / totalRows) * 3; est > avgRowBytes {
 					avgRowBytes = est
 				}
 			}
-			topKReserve := estimateCappedTopKReserve(keep, radixTopKItemStructBytes+avgRowBytes, htTotalBudget/2)
+			topKReserve := estimateCappedTopKReserve(estTopKWinners, radixTopKItemStructBytes+avgRowBytes, htTotalBudget/2)
 			htTotalBudget -= topKReserve
 		}
 		minHTBudget := maxMem / 2

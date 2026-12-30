@@ -3805,6 +3805,17 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				}
 			}
 		}
+		if !extracted && collections.IsStagedTemplateV1Envelope(raw) {
+			if len(incPaths) <= len(valsBuf) {
+				vals = valsBuf[:len(incPaths)]
+			} else {
+				vals = make([]collections.ProjectedScalar, len(incPaths))
+			}
+			if _, err := collections.ExtractStagedTemplateV1Fields(raw, incPaths, vals); err != nil {
+				return nil, err
+			}
+			extracted = true
+		}
 		if !extracted {
 			localProj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
 			if err != nil {

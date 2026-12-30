@@ -5996,6 +5996,13 @@ func patchDocBytesForTxWithMatProjIntoCore(
 				templateV1PatchSlicePool.Put(sp)
 			}
 		}()
+		if mat == nil && col == nil && collections.IsStagedTemplateV1Envelope(current) {
+			reencoded, changed, err := collections.PatchStagedTemplateV1Document(current, patches)
+			if err != nil || !changed {
+				return nil, nil, false, err
+			}
+			return reencoded, nil, true, nil
+		}
 		callerProvidedMat := mat != nil
 		if mat == nil && lazyCommitMat != nil && col != nil {
 			mat, err = lazyCommitMat.acquireCommitMat()

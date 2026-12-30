@@ -1327,4 +1327,53 @@ func TestDocAlter_AutoreviewExistingValidationAndTemplateV1Compound(t *testing.T
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("Commit tx template-v1 compound: %v", err)
 	}
+
+	// 3. Same-transaction CREATE (template-v1) + INSERT + domain-default ALTER
+	//    backfill (which clears stagedTemplateJSON) + UPDATE (SET and INC) +
+	//    pre-commit SELECT + COMMIT + post-commit SELECT must all succeed without
+	//    requiring a live collection handle.
+	if _, err := db.Exec(`CREATE DOMAIN ar_tpl_score_dom AS INT DEFAULT 10`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_tpl_score_dom: %v", err)
+	}
+	tx2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin tx2 template-v1 backfill update: %v", err)
+	}
+	if _, err := tx2.Exec(`CREATE TABLE doc_tpl_backfill_upd (id INT PRIMARY KEY, name TEXT) ENGINE = document WITH (document_format = 'template_v1')`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 CREATE doc_tpl_backfill_upd: %v", err)
+	}
+	if _, err := tx2.Exec(`INSERT INTO doc_tpl_backfill_upd (id, name) VALUES (1, 'alice')`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 INSERT doc_tpl_backfill_upd: %v", err)
+	}
+	if _, err := tx2.Exec(`ALTER TABLE doc_tpl_backfill_upd ADD COLUMN score ar_tpl_score_dom NOT NULL`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 ALTER ADD COLUMN domain default: %v", err)
+	}
+	if _, err := tx2.Exec(`UPDATE doc_tpl_backfill_upd SET name = 'bob', score = score + 5 WHERE id = 1`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 UPDATE after domain-default backfill: %v", err)
+	}
+	var preName string
+	var preScore int
+	if err := tx2.QueryRow(`SELECT name, score FROM doc_tpl_backfill_upd WHERE id = 1`).Scan(&preName, &preScore); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 pre-commit SELECT after UPDATE: %v", err)
+	}
+	if preName != "bob" || preScore != 15 {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 pre-commit got (%q, %d), want (bob, 15)", preName, preScore)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatalf("Commit tx2 template-v1 backfill update: %v", err)
+	}
+	var postName string
+	var postScore int
+	if err := db.QueryRow(`SELECT name, score FROM doc_tpl_backfill_upd WHERE id = 1`).Scan(&postName, &postScore); err != nil {
+		t.Fatalf("post-commit SELECT after tx2: %v", err)
+	}
+	if postName != "bob" || postScore != 15 {
+		t.Fatalf("post-commit got (%q, %d), want (bob, 15)", postName, postScore)
+	}
 }

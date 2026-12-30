@@ -2337,10 +2337,13 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 			i = base | ((i + 1) & shardMask)
 		}
 		if !found && j.shards[shardIdx].count >= shardMask {
-			j.evictForShardSpace(shardIdx, 0)
+			j.convertToSingleShard()
+			shardMask = j.shardMask
+			base = 0
+			shardIdx = 0
 			i = globalHome
 			for index[i].seq != 0 {
-				i = base | ((i + 1) & shardMask)
+				i = (i + 1) & shardMask
 			}
 		}
 		recordMask := len(j.records) - 1
@@ -2687,10 +2690,13 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 				i = base | ((i + 1) & shardMask)
 			}
 			if !found && j.shards[shardIdx].count >= shardMask {
-				j.evictForShardSpace(shardIdx, idx)
+				j.convertToSingleShard()
+				shardMask = j.shardMask
+				base = 0
+				shardIdx = 0
 				i = globalHome
 				for index[i].seq != 0 {
-					i = base | ((i + 1) & shardMask)
+					i = (i + 1) & shardMask
 				}
 			}
 			slot := (j.head + j.count) & recordMask

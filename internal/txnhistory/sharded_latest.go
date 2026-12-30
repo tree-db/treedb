@@ -56,18 +56,56 @@ func (j *History) initLatestShards(n int) {
 	j.shardShift = uint8(bits.TrailingZeros(uint(shardCap)))
 }
 
-// evictForShardSpace retires oldest FIFO records until shardIdx has strictly
-// fewer than shardCap-1 live entries, preserving at least one empty sentinel
-// slot so linear probing always terminates. keepCount protects entries already
-// written by the in-progress batch.
-func (j *History) evictForShardSpace(shardIdx uint32, keepCount int) {
-	for j.shards[shardIdx].count >= j.shardMask && j.count > keepCount {
-		if headSlot := j.records[j.head].indexSlot; headSlot == bulkIndexSlot || headSlot == bulkExternalSlot {
-			j.evictBulkPointsHead()
-		} else {
-			j.Evict()
-		}
+// convertToSingleShard collapses the 16-shard index into a single open-addressed
+// table over the existing j.index backing slice in place (zero allocations, zero
+// FIFO evictions). Called only on the rare adversarial skew event where one
+// shard reaches shardMask live entries while the global ring still has room.
+func (j *History) convertToSingleShard() {
+	if j.numShards <= 1 {
+		return
 	}
+	index := j.index
+	indexMask := uint32(len(index) - 1)
+	clear(index)
+	clear(j.shards[:])
+	j.numShards = 1
+	j.shardMask = indexMask
+	j.shardShift = uint8(bits.TrailingZeros(uint(len(index))))
+
+	recordMask := len(j.records) - 1
+	var cachedNS Namespace
+	var cachedNSID uint16
+	var cachedNSHash uint64
+	hasCachedNS := false
+	var count uint32
+	for k := 0; k < j.count; k++ {
+		slot := (j.head + k) & recordMask
+		rec := &j.records[slot]
+		if rec.rangeEffect || rec.barrier || rec.indexSlot < 0 {
+			continue
+		}
+		if !hasCachedNS || rec.namespace != cachedNS {
+			cachedNS = rec.namespace
+			cachedNSID, cachedNSHash, _ = j.lookupNamespace(rec.namespace)
+			hasCachedNS = true
+		}
+		fullHash := maphash.String(j.seed, rec.key) ^ cachedNSHash
+		home := uint32(fullHash) & indexMask
+		wantTagHomeNS := packLatestTagHomeNS(home, fullHash, cachedNSID)
+		i := home
+		for index[i].seq != 0 {
+			i = (i + 1) & indexMask
+		}
+		index[i] = latest{
+			key:  rec.key,
+			seq:  rec.seq,
+			meta: packLatestMeta(wantTagHomeNS, int32(slot)),
+		}
+		rec.indexSlot = int32(i)
+		count++
+	}
+	j.shards[0].count = count
+	j.points = int(count)
 }
 
 // ValidateDependenciesParallel validates dependencies against the History using

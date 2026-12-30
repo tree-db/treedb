@@ -518,7 +518,9 @@ func TestShardedLatestAdversarialSingleShardOverflowSafe(t *testing.T) {
 		t.Fatalf("found only %d keys for shard 0, want %d", len(keys), wantKeys)
 	}
 
-	// Installing all of them must NEVER infinite-loop or break invariants.
+	// Installing all of them must NEVER infinite-loop, evict unrelated FIFO
+	// records, or break invariants: once shard 0 hits shardMask, the table
+	// transitions in-place to 1-shard mode with zero evictions.
 	for i, k := range keys {
 		seq := uint64(i + 1)
 		p, err := h.PrepareEffects(nil, nil, false, []Effect{{Namespace: ns, Kind: PointEffect, Key: k}})
@@ -527,17 +529,134 @@ func TestShardedLatestAdversarialSingleShardOverflowSafe(t *testing.T) {
 		}
 	}
 	verifyHistoryInvariants(t, h)
-	if h.shards[0].count >= uint32(shardCap) {
-		t.Fatalf("shard 0 count=%d must stay < shardCap=%d (empty sentinel required)", h.shards[0].count, shardCap)
+	if h.numShards != 1 {
+		t.Fatalf("numShards=%d want 1 after shard overflow conversion", h.numShards)
 	}
 	_, _, floor := h.State()
-	if floor == 0 {
-		t.Fatal("expected FIFO eviction to advance floor on shard overflow")
+	if floor != 0 {
+		t.Fatalf("unexpected FIFO eviction on shard overflow: floor=%d want 0", floor)
 	}
-	// Latest key must still be present.
-	if !h.PointChangedIn(floor, ns, keys[len(keys)-1]) {
-		t.Fatal("latest key lost after shard overflow eviction")
+	// All keys must remain present.
+	for i, k := range keys {
+		if !h.PointChangedIn(0, ns, k) {
+			t.Fatalf("key %d lost after shard overflow conversion", i)
+		}
 	}
+}
+
+func TestShardedLatestSkewedShardConversionNoPrematureEviction(t *testing.T) {
+	// Matches production conditional history ring size (4096 records, 16 shards
+	// of 512 slots each with max occupancy 511).
+	const ringSize = 4096
+	h, err := New(ringSize, 32<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	ns := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 0, Interpretation: 1}
+	indexMask := uint32(len(h.index) - 1)
+	const otherCount = 3583
+	const shard0Fill = 511
+	const shard0Extra = 2 // 3583 + 511 + 2 = 4096 (exact ring capacity, 0 evictions)
+
+	otherKeys := make([][]byte, 0, otherCount)
+	shard0Keys := make([][]byte, 0, shard0Fill+shard0Extra)
+	for i := 0; (len(otherKeys) < otherCount || len(shard0Keys) < shard0Fill+shard0Extra) && i < 200000; i++ {
+		k := []byte(fmt.Sprintf("skew-%d", i))
+		fullHash := h.hashKey(ns, string(k))
+		s := (uint32(fullHash) & indexMask) >> h.shardShift
+		if s == 0 {
+			if len(shard0Keys) < shard0Fill+shard0Extra {
+				shard0Keys = append(shard0Keys, k)
+			}
+		} else {
+			if len(otherKeys) < otherCount {
+				otherKeys = append(otherKeys, k)
+			}
+		}
+	}
+	if len(otherKeys) < otherCount || len(shard0Keys) < shard0Fill+shard0Extra {
+		t.Fatalf("collected other=%d/%d shard0=%d/%d", len(otherKeys), otherCount, len(shard0Keys), shard0Fill+shard0Extra)
+	}
+
+	seq := uint64(0)
+	// Insert 3,583 older records in shards 1..15.
+	for _, k := range otherKeys {
+		seq++
+		p, err := h.PrepareEffects(nil, nil, false, []Effect{{Namespace: ns, Kind: PointEffect, Key: k}})
+		if err != nil || !h.Install(p, seq) {
+			t.Fatalf("install other seq=%d failed: %v", seq, err)
+		}
+	}
+	// Fill shard 0 to its exact max occupancy (511/512).
+	for i := 0; i < shard0Fill; i++ {
+		seq++
+		p, err := h.PrepareEffects(nil, nil, false, []Effect{{Namespace: ns, Kind: PointEffect, Key: shard0Keys[i]}})
+		if err != nil || !h.Install(p, seq) {
+			t.Fatalf("install shard0 seq=%d failed: %v", seq, err)
+		}
+	}
+	if h.numShards != latestShardCount {
+		t.Fatalf("expected %d shards before overflow, got %d", latestShardCount, h.numShards)
+	}
+	if h.shards[0].count != 511 {
+		t.Fatalf("shard 0 count=%d want 511", h.shards[0].count)
+	}
+
+	// Insert 2 more distinct keys in shard 0 (total 4096 == ring capacity).
+	// Must convert in-place to 1-shard with ZERO FIFO evictions and floor == 0.
+	for i := shard0Fill; i < shard0Fill+shard0Extra; i++ {
+		seq++
+		p, err := h.PrepareEffects(nil, nil, false, []Effect{{Namespace: ns, Kind: PointEffect, Key: shard0Keys[i]}})
+		if err != nil || !h.Install(p, seq) {
+			t.Fatalf("install shard0 extra %d failed: %v", i, err)
+		}
+	}
+	if h.numShards != 1 {
+		t.Fatalf("numShards=%d want 1 after conversion", h.numShards)
+	}
+	count, _, floor := h.State()
+	if count != ringSize || floor != 0 {
+		t.Fatalf("state after conversion: count=%d want %d, floor=%d want 0", count, ringSize, floor)
+	}
+	// Unrelated conditional transaction opened at seq 0 must NOT see ErrTooOld.
+	if err := h.Check(0); err != nil {
+		t.Fatalf("Check(0)=%v want nil (no premature ErrTooOld)", err)
+	}
+	verifyHistoryInvariants(t, h)
+
+	// Exact lookup parity for older records in other shards and all shard-0 keys.
+	for i, k := range otherKeys {
+		kSeq := uint64(i + 1)
+		if !h.PointChangedIn(0, ns, k) || h.PointChangedIn(kSeq, ns, k) {
+			t.Fatalf("other key %d lookup parity failed at seq=%d", i, kSeq)
+		}
+	}
+	for i, k := range shard0Keys {
+		kSeq := uint64(otherCount + i + 1)
+		if !h.PointChangedIn(0, ns, k) || h.PointChangedIn(kSeq, ns, k) {
+			t.Fatalf("shard0 key %d lookup parity failed at seq=%d", i, kSeq)
+		}
+	}
+
+	// Post-conversion ValidateDependenciesParallel and IndexPreparedParallel work cleanly.
+	deps := []Dependency{
+		{Namespace: ns, Kind: PointEffect, Key: otherKeys[0]},
+		{Namespace: ns, Kind: PointEffect, Key: []byte("nonexistent-key")},
+	}
+	if ch, err := h.ValidateDependenciesParallel(0, deps, testParallelRunner); !ch || err != nil {
+		t.Fatalf("post-conversion ValidateDependenciesParallel=(%v, %v) want (true, nil)", ch, err)
+	}
+	seq++
+	p, err := h.PrepareEffects(nil, nil, false, []Effect{
+		{Namespace: ns, Kind: PointEffect, Key: shard0Keys[0]},
+		{Namespace: ns, Kind: PointEffect, Key: otherKeys[0]},
+	})
+	if err != nil || !h.IndexPreparedParallel(p, seq, testParallelRunner) {
+		t.Fatalf("post-conversion IndexPreparedParallel failed: %v", err)
+	}
+	verifyHistoryInvariants(t, h)
 }
 
 func BenchmarkTxnHistoryShardedOps(b *testing.B) {

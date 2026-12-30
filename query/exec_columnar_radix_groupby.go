@@ -15102,46 +15102,49 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		return false
 	}
 	skipSpillBytesCtx := func(n int64) error {
-		if br == nil {
-			if n <= 0 {
+		if n <= 0 {
+			return nil
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if br != nil {
+			buffered := int64(br.Buffered())
+			if n <= buffered {
+				discarded, err := br.Discard(int(n))
+				if err != nil {
+					return err
+				}
+				if int64(discarded) != n {
+					return io.ErrUnexpectedEOF
+				}
 				return nil
 			}
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			cur, err := rf.Seek(0, io.SeekCurrent)
+			rawPos, err := rf.Seek(0, io.SeekCurrent)
 			if err != nil {
 				return err
 			}
-			if cur < 0 || cur > spillSize || n > spillSize-cur {
+			logicalPos := rawPos - buffered
+			if logicalPos < 0 || logicalPos > spillSize || n > spillSize-logicalPos {
 				return io.ErrUnexpectedEOF
 			}
-			_, err = rf.Seek(n, io.SeekCurrent)
+			if _, err := rf.Seek(logicalPos+n, io.SeekStart); err != nil {
+				return err
+			}
+			br.Reset(rf)
+			return nil
+		}
+		cur, err := rf.Seek(0, io.SeekCurrent)
+		if err != nil {
 			return err
 		}
-		const maxStep = int64(64 << 10)
-		for n > 0 {
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			step := n
-			if step > maxStep {
-				step = maxStep
-			}
-			discarded, err := br.Discard(int(step))
-			if err != nil {
-				return err
-			}
-			if int64(discarded) != step {
-				return io.ErrUnexpectedEOF
-			}
-			n -= step
+		if cur < 0 || cur > spillSize || n > spillSize-cur {
+			return io.ErrUnexpectedEOF
 		}
-		return nil
+		_, err = rf.Seek(n, io.SeekCurrent)
+		return err
 	}
 	// Pass 1: budgeted key-only selection pass seeded with pinned references to
 	// the current global Top-K heap candidates (itemIdx == -1, keyPin keeps
@@ -16975,11 +16978,6 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if itemHolders > 0 {
 				c.releaseActiveMemHolders(keyHeld, itemHolders)
 			}
-			if hdr.rowEncodedBytes > 0 {
-				if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {
-					return skipErr
-				}
-			}
 			continue
 		}
 		rowMem := hdr.rowMemBytes
@@ -17048,11 +17046,6 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		if !canWin {
 			if itemHolders > 0 {
 				c.releaseActiveMemHolders(keyHeld+extraHeld, itemHolders)
-			}
-			if hdr.rowEncodedBytes > 0 {
-				if skipErr := skipSpillBytesCtx(hdr.rowEncodedBytes); skipErr != nil {
-					return skipErr
-				}
 			}
 			continue
 		}

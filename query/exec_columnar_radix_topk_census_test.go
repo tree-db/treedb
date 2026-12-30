@@ -6112,4 +6112,79 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("strArena resized %d times for 150 short keys under tight budget, want <= 8 (logarithmic)", resizes)
 		}
 	})
+
+	t.Run("replay_skip_large_discarded_payloads_seeks_and_validates_eof", func(t *testing.T) {
+		spillFile := filepath.Join(t.TempDir(), "skip_large_payload.bin")
+		f, err := os.Create(spillFile)
+		if err != nil {
+			t.Fatalf("create spill file: %v", err)
+		}
+		widePayload := StringValue(strings.Repeat("P", 128<<10))
+		for i := 0; i < 6; i++ {
+			k := int64(100 - i) // i=5 (key=95) is the sole Top-1 winner
+			rowVal := widePayload
+			rowMem := int64(128<<10) + 256
+			if i == 5 {
+				rowVal = StringValue("winner_payload")
+				rowMem = 256
+			}
+			item := radixTopKItem{
+				orderKeys: []Value{Int64Value(k)},
+				row:       []Value{Int64Value(k), rowVal},
+				partSeq:   1,
+				entryIdx:  i,
+				memBytes:  rowMem,
+			}
+			if err := encodeRadixTopKItem(f, item); err != nil {
+				_ = f.Close()
+				t.Fatalf("encode item %d: %v", i, err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill file: %v", err)
+		}
+
+		cp := &CompiledPlan{
+			orderBy: []compiledOrderBy{{desc: false}},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   1,
+			maxMem: 64 << 10,
+		}
+		if err := c.replaySpilledTopKWinners(context.Background(), spillFile, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners with 128 KiB discarded payloads failed: %v", err)
+		}
+		if len(c.topKHeap) != 1 || c.topKHeap[0].orderKeys[0].I64 != 95 || c.topKHeap[0].row[1].AsString() != "winner_payload" {
+			t.Fatalf("unexpected topKHeap: %+v", c.topKHeap)
+		}
+		if c.activeHTMem.Load() != 0 || c.memHolders.Load() != 0 {
+			t.Fatalf("leaked activeHTMem=%d memHolders=%d", c.activeHTMem.Load(), c.memHolders.Load())
+		}
+
+		// Truncate inside the first wide payload so logicalPos + n > spillSize
+		// and verify seek-based skip returns io.ErrUnexpectedEOF.
+		truncFile := filepath.Join(t.TempDir(), "skip_trunc.bin")
+		raw, err := os.ReadFile(spillFile)
+		if err != nil {
+			t.Fatalf("read spillFile: %v", err)
+		}
+		if err := os.WriteFile(truncFile, raw[:32<<10], 0o600); err != nil {
+			t.Fatalf("write truncFile: %v", err)
+		}
+		cTrunc := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   1,
+			maxMem: 64 << 10,
+		}
+		if err := cTrunc.replaySpilledTopKWinners(context.Background(), truncFile, 0, 0); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated spill seek-skip err = %v, want io.ErrUnexpectedEOF", err)
+		}
+		if cTrunc.activeHTMem.Load() != 0 || cTrunc.memHolders.Load() != 0 {
+			t.Fatalf("leaked on truncated spill activeHTMem=%d memHolders=%d", cTrunc.activeHTMem.Load(), cTrunc.memHolders.Load())
+		}
+	})
 }

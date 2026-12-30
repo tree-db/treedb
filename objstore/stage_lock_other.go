@@ -229,6 +229,10 @@ func tryLockExistingStageDirForSweep(string, os.FileInfo) (string, os.FileInfo, 
 	return "", nil, nil, false, errStageDirLockUnsupported
 }
 
+func tryLockExistingStageDirForSweepInRoot(*os.Root, string, os.FileInfo) (string, os.FileInfo, func(), bool, error) {
+	return "", nil, nil, false, errStageDirLockUnsupported
+}
+
 func clearDirContentsBound(dir string, expectedInfo os.FileInfo) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -324,26 +328,43 @@ func sameQuarantineWrapper(reapDir string, expectedReapInfo os.FileInfo) bool {
 	return curInfo.IsDir() && os.SameFile(curInfo, expectedReapInfo)
 }
 
-func removeQuarantineWrapperAndOwner(reapDir string, expectedReapInfo os.FileInfo) {
+func removeQuarantineWrapperAndOwner(reapDir string, expectedReapInfo os.FileInfo) error {
 	if reapDir == "" {
-		return
+		return nil
 	}
 	if expectedReapInfo != nil {
 		curInfo, err := os.Lstat(reapDir)
-		if err != nil || !curInfo.IsDir() || !os.SameFile(curInfo, expectedReapInfo) {
-			return
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !curInfo.IsDir() || !os.SameFile(curInfo, expectedReapInfo) {
+			return nil
 		}
 	}
-	_ = os.Remove(reapDir)
+	if err := os.Remove(reapDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func sweepQuarantineDirUnix(string, string) (bool, error) {
 	return false, nil
 }
 
+func sweepQuarantineDirInRootUnix(*os.Root, string, string) (bool, error) {
+	return false, nil
+}
+
 func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string, removeOwnerLock func() error) (bool, error) {
 	res, err := removeStageDirContentsThenDirState(stageDir, expectedInfo, expectedNonce, "", "", nil, removeOwnerLock)
 	return res.removed, err
+}
+
+func removeStageDirContentsThenDirInRoot(_ *os.Root, stageDir, _ string, expectedInfo os.FileInfo, expectedNonce string, removeOwnerLock func() error) (bool, error) {
+	return removeStageDirContentsThenDir(stageDir, expectedInfo, expectedNonce, removeOwnerLock)
 }
 
 func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInfo, expectedNonce, existingReapDir, existingReapEntry string, existingReapDirInfo os.FileInfo, removeOwnerLock func() error) (stageCleanupResult, error) {

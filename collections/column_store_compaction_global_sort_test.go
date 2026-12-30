@@ -2294,8 +2294,29 @@ func TestGlobalSortPhase3AutoBudgetCapAndScratchTrim(t *testing.T) {
 	if singleAtCut != defaultGlobalSortMergeMemoryBudgetBytes {
 		t.Fatalf("single-bucket at 5GiB rawAuto=%d, want %d", singleAtCut, int64(defaultGlobalSortMergeMemoryBudgetBytes))
 	}
-	if singleJustAbove != defaultGlobalSortMergeMemoryBudgetBytes {
-		t.Fatalf("single-bucket at 5GiB+2 rawAuto=%d, want smooth %d (no jump)", singleJustAbove, int64(defaultGlobalSortMergeMemoryBudgetBytes))
+	if singleJustAbove != defaultGlobalSortMergeMemoryBudgetBytes+1 {
+		t.Fatalf("single-bucket at 5GiB+2 rawAuto=%d, want smooth %d (no 4x jump)", singleJustAbove, int64(defaultGlobalSortMergeMemoryBudgetBytes)+1)
+	}
+	// 48 GiB host (rawAuto = 12 GiB -> 6 GiB Phase 3 total) preserves full 2 GiB
+	// per-worker / direct-compaction ceiling (no regression above 32 GiB).
+	_, single48GiB := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		0, 1, 16, 0, 12<<30, wideCols, 131072,
+	)
+	if single48GiB != maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes {
+		t.Fatalf("single-bucket at 48GiB host (12GiB rawAuto)=%d, want full %d",
+			single48GiB, int64(maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes))
+	}
+	// resolveGlobalSortInMemSortWorkers reduces concurrency before spilling when
+	// all 16 concurrent sort scratches exceed the in-memory budget but 4 fit.
+	inMemTestBuckets := make([]*compactSortBucket, 16)
+	for i := range inMemTestBuckets {
+		inMemTestBuckets[i] = &compactSortBucket{rows: 10000} // 10000 * 68 = 680,000 B scratch each
+	}
+	if gotW := resolveGlobalSortInMemSortWorkers(inMemTestBuckets, nil, 16, 3_000_000); gotW != 4 {
+		t.Fatalf("resolveGlobalSortInMemSortWorkers(budget=3MB)=%d, want 4", gotW)
+	}
+	if gotW := resolveGlobalSortInMemSortWorkers(inMemTestBuckets, nil, 16, 500_000); gotW != 0 {
+		t.Fatalf("resolveGlobalSortInMemSortWorkers(budget=500KB)=%d, want 0 (spill)", gotW)
 	}
 	// Constrained host (e.g. GOMEMLIMIT=1GiB -> ~341 MiB raw auto budget) must
 	// drop to 1 worker and stay within the constrained budget.

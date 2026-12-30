@@ -646,16 +646,16 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 	perWorkerBudget := totalBudget / int64(workers)
 	maxPerWorker := int64(defaultGlobalSortMergeMemoryBudgetBytes)
 	if totalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
-		// Smoothly ramp the automatic per-worker ceiling from 512 MiB at
-		// totalBudget = 2.5 GiB to 2 GiB at totalBudget = 8 GiB (64 GiB host)
-		// so a 1-bucket compaction never jumps 4x across the 2.5 GiB threshold:
-		//   (2048 MiB - 512 MiB) / (8192 MiB - 2560 MiB) = 1536 / 5632 = 3 / 11.
-		const rampSpan = int64(8<<30) - maxGlobalSortPhase3AutoTotalBudgetBytes
+		// Smoothly ramp the automatic per-worker ceiling with slope 1 from
+		// 512 MiB at totalBudget = 2.5 GiB (20 GiB host) to 2 GiB at
+		// totalBudget = 4 GiB (32 GiB host), preserving full 2 GiB direct-
+		// compaction and per-worker eligibility on all >= 32 GiB hosts without
+		// a 4x jump across 2.5 GiB.
 		excess := totalBudget - maxGlobalSortPhase3AutoTotalBudgetBytes
-		if excess >= rampSpan {
+		if excess >= maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes-maxPerWorker {
 			maxPerWorker = maxGlobalSortPhase3HighRAMPerWorkerBudgetBytes
 		} else {
-			maxPerWorker += (excess * 3) / 11
+			maxPerWorker += excess
 		}
 	}
 	if perWorkerBudget > maxPerWorker {
@@ -2897,6 +2897,25 @@ func inMemBucketsFitBudgetWithSortScratch(
 	if bucketWorkers < 1 {
 		bucketWorkers = 1
 	}
+	return resolveGlobalSortInMemSortWorkers(buckets, sortColIdxInAll, bucketWorkers, totalBudget) >= bucketWorkers
+}
+
+// resolveGlobalSortInMemSortWorkers returns the largest worker count in
+// [1..maxWorkers] for which total retained in-memory bucket capacity plus
+// concurrent Phase 3 sort scratch fits within totalBudget, or 0 if even a
+// single worker exceeds totalBudget (requiring disk spill fallback).
+func resolveGlobalSortInMemSortWorkers(
+	buckets []*compactSortBucket,
+	sortColIdxInAll []int,
+	maxWorkers int,
+	totalBudget int64,
+) int {
+	if maxWorkers < 1 {
+		maxWorkers = 1
+	}
+	if totalBudget <= 0 {
+		return maxWorkers
+	}
 	var retained int64
 	var scratchSizes []int64
 	for _, b := range buckets {
@@ -2905,7 +2924,7 @@ func inMemBucketsFitBudgetWithSortScratch(
 		}
 		capBytes := b.capacityBytes()
 		if capBytes > math.MaxInt64-retained {
-			return false
+			return 0
 		}
 		retained += capBytes
 		if b.rows <= 1 {
@@ -2921,20 +2940,30 @@ func inMemBucketsFitBudgetWithSortScratch(
 		scratchSizes = append(scratchSizes, estScratch)
 	}
 	if retained > totalBudget {
-		return false
+		return 0
 	}
-	if len(scratchSizes) > bucketWorkers {
-		sort.Slice(scratchSizes, func(i, j int) bool { return scratchSizes[i] > scratchSizes[j] })
-		scratchSizes = scratchSizes[:bucketWorkers]
+	if len(scratchSizes) == 0 {
+		return maxWorkers
+	}
+	sort.Slice(scratchSizes, func(i, j int) bool { return scratchSizes[i] > scratchSizes[j] })
+	limit := len(scratchSizes)
+	if limit > maxWorkers {
+		limit = maxWorkers
 	}
 	var sortScratch int64
-	for _, s := range scratchSizes {
-		if s > math.MaxInt64-sortScratch {
-			return false
+	fit := 0
+	for i := 0; i < limit; i++ {
+		s := scratchSizes[i]
+		if s > math.MaxInt64-sortScratch || retained > totalBudget-(sortScratch+s) {
+			break
 		}
 		sortScratch += s
+		fit = i + 1
 	}
-	return retained <= totalBudget-sortScratch
+	if fit == len(scratchSizes) {
+		return maxWorkers
+	}
+	return fit
 }
 
 func resolveGlobalSortInMemScatterTotalBudget(explicitMemBudget int64) int64 {
@@ -7809,11 +7838,12 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	}
 
 	var (
-		spillDir      string
-		writers       []*globalSortSpillBucketWriter
-		inMemBuckets  []*compactSortBucket
-		physBytesRead int64
-		bucketCount   int
+		spillDir         string
+		writers          []*globalSortSpillBucketWriter
+		inMemBuckets     []*compactSortBucket
+		inMemSortWorkers int
+		physBytesRead    int64
+		bucketCount      int
 	)
 	defer func() {
 		for _, b := range inMemBuckets {
@@ -7860,7 +7890,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 					state.cfg.Columns,
 					targetRows,
 				)
-				if inMemBucketsFitBudgetWithSortScratch(inMemBuckets, sortColIdxInAll, bucketWorkers, inMemTotalBudget) {
+				inMemSortWorkers = resolveGlobalSortInMemSortWorkers(inMemBuckets, sortColIdxInAll, bucketWorkers, inMemTotalBudget)
+				if inMemSortWorkers > 0 {
 					usedInMem = true
 					globalSortMergePhase1ScatterInMemCompactions.Add(1)
 				} else {
@@ -8073,6 +8104,9 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	}
 
 	bucketWorkers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows)
+	if len(inMemBuckets) > 0 && inMemSortWorkers > 0 && inMemSortWorkers < bucketWorkers {
+		bucketWorkers = inMemSortWorkers
+	}
 	externalMergeMaxFanIn, externalMergeMaxConcurrency := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(
 		bucketWorkers,
 		resolveGlobalSortMergeMaxTotalFDs(),

@@ -666,16 +666,21 @@ func computeIngestCompactMemoryPolicy(normOpts IngestFilesOptions, workerCount i
 		workerBatchBytes = defaultIngestFilesTargetBatchBytes
 	}
 	workerRowHintBatchBytes := workerBatchBytes
-	if colCount >= ingestCompactWideSchemaCols && workerCount > 1 && budgetLimit > 0 {
+	if budgetLimit > 0 {
 		perWorker := budgetLimit / int64(workerCount)
-		if perWorker > 0 && perWorker < workerRowHintBatchBytes {
+		if perWorker < 1 {
+			perWorker = 1
+		}
+		if perWorker < workerRowHintBatchBytes {
 			workerRowHintBatchBytes = perWorker
 		}
-		if perWorker < ingestCompactMinWorkerBatchBytes {
-			perWorker = ingestCompactMinWorkerBatchBytes
-		}
-		if perWorker < workerBatchBytes {
-			workerBatchBytes = perWorker
+		if colCount >= ingestCompactWideSchemaCols && workerCount > 1 {
+			if perWorker < ingestCompactMinWorkerBatchBytes {
+				perWorker = ingestCompactMinWorkerBatchBytes
+			}
+			if perWorker < workerBatchBytes {
+				workerBatchBytes = perWorker
+			}
 		}
 	}
 	poolMaxRetainBytes := max(workerBatchBytes+workerBatchBytes/4, int64(16<<20))

@@ -5565,13 +5565,27 @@ func TestIngestCompactMemoryPolicyAndPoolTotalLimit(t *testing.T) {
 	}
 
 	// Tight container cgroup limit (256 MiB, no GOMEMLIMIT) must bound both wide
-	// and narrow automatic ingest budgets to cgroup/4 = 64 MiB.
+	// and narrow automatic ingest budgets to cgroup/4 = 64 MiB, AND cap the compact
+	// Parquet row-capacity hint per worker for narrow schemas so column backing
+	// arrays do not preallocate beyond the cgroup budget before row 1 is charged.
 	const cgroup256MiB = int64(256) << 20
 	if got := computeIngestBudgetLimitWithMemoryInputs(w16Opts, 105, true, host32GiB, cgroup256MiB, math.MaxInt64); got != 64<<20 {
 		t.Fatalf("wide 16-worker 256MiB-cgroup budgetLimit=%d, want %d", got, int64(64<<20))
 	}
-	if got := computeIngestBudgetLimitWithMemoryInputs(defaultOpts, 8, true, host32GiB, cgroup256MiB, math.MaxInt64); got != 64<<20 {
-		t.Fatalf("narrow 8-worker 256MiB-cgroup budgetLimit=%d, want %d", got, int64(64<<20))
+	narrow24Budget := computeIngestBudgetLimitWithMemoryInputs(defaultOpts, 24, true, host32GiB, cgroup256MiB, math.MaxInt64)
+	if narrow24Budget != 64<<20 {
+		t.Fatalf("narrow 8-worker 256MiB-cgroup budgetLimit=%d, want %d", narrow24Budget, int64(64<<20))
+	}
+	narrow24Pol := computeIngestCompactMemoryPolicy(defaultOpts, 8, 24, narrow24Budget)
+	if narrow24Pol.workerRowHintBatchBytes != 8<<20 {
+		t.Fatalf("narrow 8-worker 256MiB-cgroup workerRowHintBatchBytes=%d, want %d", narrow24Pol.workerRowHintBatchBytes, int64(8<<20))
+	}
+	const narrow24FixedRowBytes = int64(24 * 8)
+	rowHint := compactParquetRowHint(defaultOpts.BatchSize, narrow24Pol.workerRowHintBatchBytes, narrow24FixedRowBytes, 256000)
+	preallocAllWorkers := int64(8) * int64(rowHint) * narrow24FixedRowBytes
+	if preallocAllWorkers > narrow24Budget {
+		t.Fatalf("narrow 8-worker 256MiB-cgroup preallocated column backing arrays=%d (rowHint=%d) exceed budget %d",
+			preallocAllWorkers, rowHint, narrow24Budget)
 	}
 	singleCgroupOpts := defaultOpts
 	singleCgroupOpts.Workers = 1

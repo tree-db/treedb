@@ -3605,9 +3605,231 @@ func TestAutoreview6563010547_LateMaterializedTopNBoundsWinnerReadsAndTemplateV1
 			if err != nil {
 				t.Fatalf("Execute(ok) err = %v", err)
 			}
-			if len(res.Rows) != 2 || res.Rows[0].Values[0].I64 != 1 || res.Rows[1].Values[0].I64 != 2 {
+			if len(res.Rows) != 2 || res.Rows[0].Values[0].Kind != query.KindInt64 || res.Rows[0].Values[0].I64 != 1 || res.Rows[1].Values[0].I64 != 2 {
 				t.Fatalf("Execute(ok) rows = %+v, want 2 rows ranked 1, 2", res.Rows)
 			}
 		})
 	}
+}
+
+func TestAutoreview6563644160_IndexedScanTopNStructuredBudgetAndBSONDecimal128(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("regular_indexed_scan_and_topn_candidate_bound_compact_wide_array", func(t *testing.T) {
+		// PRRT_kwDOWSOVKs7Ki-MZ & PRRT_kwDOWSOVKs7Ki-MR & Cross-file:
+		// A compact JSON array [0,0,...] fits inside MaxMemoryBytes as raw JSON
+		// (~630B) while its decoded []Value (~14.4 KiB) exceeds MaxMemoryBytes.
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65636_wide_arr",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, _ := mgr.OpenCollection("ar65636_wide_arr")
+
+		var arrBuilder strings.Builder
+		arrBuilder.WriteByte('[')
+		for i := 0; i < 300; i++ {
+			if i > 0 {
+				arrBuilder.WriteByte(',')
+			}
+			arrBuilder.WriteByte('0')
+		}
+		arrBuilder.WriteByte(']')
+		// Row is rejected by residual filter keep == true, yet decoding arr
+		// expands 601 JSON bytes to 300*48 = 14,400 bytes in Go Values.
+		rawDoc := []byte(`{"grp":"g1","keep":false,"rank":1,"arr":` + arrBuilder.String() + `}`)
+		if _, err := col.Insert([]byte("w1"), rawDoc); err != nil {
+			t.Fatalf("Insert w1: %v", err)
+		}
+		keepDoc := []byte(`{"grp":"g2","keep":true,"rank":1,"arr":` + arrBuilder.String() + `}`)
+		if _, err := col.Insert([]byte("w2"), keepDoc); err != nil {
+			t.Fatalf("Insert w2: %v", err)
+		}
+
+		// 1. Regular indexed scan (PRRT_kwDOWSOVKs7Ki-MZ): residual rejects row,
+		//    must still fail with ErrMemoryLimitExceeded under 4 KiB budget.
+		regPlan := query.QueryPlan{
+			CollectionName: "ar65636_wide_arr",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g1"))),
+				query.Eq(query.Field("keep"), query.Lit(query.BoolValue(true))),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "arr", Expr: query.Field("arr")},
+			},
+		}
+		cpRegTight, err := query.Compile(col, mgr, regPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 4096,
+		})
+		if err != nil {
+			t.Fatalf("Compile regTight: %v", err)
+		}
+		if _, err := cpRegTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("regular indexed scan wide-array rejected row err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		cpRegOK, err := query.Compile(col, mgr, regPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile regOK: %v", err)
+		}
+		if res, err := cpRegOK.Execute(ctx); err != nil || len(res.Rows) != 0 {
+			t.Fatalf("regular indexed scan sufficient budget = (rows=%d, err=%v), want (0, nil)", len(res.Rows), err)
+		}
+
+		// 2. Top-N candidate scan (PRRT_kwDOWSOVKs7Ki-MR): arr referenced in
+		//    residual filter on discarded candidate must fail under 4 KiB budget.
+		topNCandPlan := query.QueryPlan{
+			CollectionName: "ar65636_wide_arr",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g1"))),
+				query.And(
+					query.Eq(query.Field("keep"), query.Lit(query.BoolValue(true))),
+					query.IsNotNull(query.Field("arr")),
+				),
+			),
+			OrderBy: []query.OrderBySpec{{Field: "rank", Desc: false}},
+			Limit:   1,
+			PostProject: []query.NamedExpr{
+				{Name: "rank", Expr: query.Field("rank")},
+			},
+		}
+		cpTopNCandTight, err := query.Compile(col, mgr, topNCandPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 4096,
+		})
+		if err != nil {
+			t.Fatalf("Compile topNCandTight: %v", err)
+		}
+		if _, err := cpTopNCandTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("Top-N candidate scan wide-array rejected row err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// 3. Top-N winner output cloning (Cross-file): decoded arr (~14.4 KiB)
+		//    + cloned output arr (~14.4 KiB) = ~29.5 KiB > 20 KiB, while raw +
+		//    decoded alone (~15 KiB) < 20 KiB. Must reject BEFORE cloning.
+		topNWinnerPlan := query.QueryPlan{
+			CollectionName: "ar65636_wide_arr",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g2"))),
+			OrderBy:        []query.OrderBySpec{{Field: "rank", Desc: false}},
+			Limit:          1,
+			PostProject: []query.NamedExpr{
+				{Name: "arr", Expr: query.Field("arr")},
+			},
+		}
+		cpWinTight, err := query.Compile(col, mgr, topNWinnerPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 20 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile winTight: %v", err)
+		}
+		if _, err := cpWinTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("Top-N winner clone exceeding 20 KiB err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		cpWinOK, err := query.Compile(col, mgr, topNWinnerPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile winOK: %v", err)
+		}
+		if res, err := cpWinOK.Execute(ctx); err != nil || len(res.Rows) != 1 || len(res.Rows[0].Values[0].Elems) != 300 {
+			t.Fatalf("Top-N winner 64 KiB = (rows=%d, err=%v), want 1 row with 300 elems", len(res.Rows), err)
+		}
+	})
+
+	t.Run("bson_fractional_decimal128_projection_parity_between_regular_and_topn", func(t *testing.T) {
+		// PRRT_kwDOWSOVKs7Ki-Mg: Under SQL null semantics, projecting a
+		// fractional BSON Decimal128 must return ErrUnsupportedPlan on BOTH the
+		// regular indexed scan and the late-materialized Top-N winner path.
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65636_bson_dec",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, _ := mgr.OpenCollection("ar65636_bson_dec")
+		fracDec, err := bson.ParseDecimal128("12.34")
+		if err != nil {
+			t.Fatalf("ParseDecimal128: %v", err)
+		}
+		rawBSON, err := bson.Marshal(bson.D{
+			{Key: "grp", Value: "g1"},
+			{Key: "rank", Value: int64(1)},
+			{Key: "dec", Value: fracDec},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := col.Insert([]byte("b1"), rawBSON); err != nil {
+			t.Fatalf("Insert b1: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			plan query.QueryPlan
+		}{
+			{
+				name: "regular_indexed_scan",
+				plan: query.QueryPlan{
+					CollectionName: "ar65636_bson_dec",
+					Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g1"))),
+					PostProject:    []query.NamedExpr{{Name: "dec", Expr: query.Field("dec")}},
+				},
+			},
+			{
+				name: "topn_winner_materialization",
+				plan: query.QueryPlan{
+					CollectionName: "ar65636_bson_dec",
+					Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g1"))),
+					OrderBy:        []query.OrderBySpec{{Field: "rank", Desc: false}},
+					Limit:          1,
+					PostProject:    []query.NamedExpr{{Name: "dec", Expr: query.Field("dec")}},
+				},
+			},
+		} {
+			cp, err := query.Compile(col, mgr, tc.plan, query.QueryOptions{
+				NullSemantics:  query.NullSemanticsSQL,
+				MaxMemoryBytes: 64 << 10,
+			})
+			if err != nil {
+				t.Fatalf("Compile(%s): %v", tc.name, err)
+			}
+			if _, err := cp.Execute(ctx); !errors.Is(err, query.ErrUnsupportedPlan) {
+				t.Fatalf("%s fractional Decimal128 projection err = %v, want ErrUnsupportedPlan", tc.name, err)
+			}
+		}
+	})
 }

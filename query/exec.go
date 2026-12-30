@@ -1166,8 +1166,40 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			RemainingDecodeBytes:      topNRemDecode,
 			ChargeLiveRawBytes:        topNChargeLive,
 		}, func(r collections.IndexedRowResult) (bool, error) {
+			var candStructCharged int64
+			var candBudget *lookupMemBudget
 			if topNChargeLive != nil {
+				candBudget = &lookupMemBudget{
+					charge: func(n int64) error {
+						if err := topNChargeLive(n); err != nil {
+							return ErrMemoryLimitExceeded
+						}
+						candStructCharged += n
+						return nil
+					},
+					release: func(n int64) {
+						if n <= 0 {
+							return
+						}
+						if n > candStructCharged {
+							n = candStructCharged
+						}
+						_ = topNChargeLive(-n)
+						candStructCharged -= n
+					},
+					remaining: func() int64 {
+						rem := maxMem - heapMem.Load()
+						if rem < 0 {
+							return 0
+						}
+						return rem
+					},
+				}
 				defer func() {
+					if candStructCharged > 0 {
+						_ = topNChargeLive(-candStructCharged)
+						candStructCharged = 0
+					}
 					if topNDocBufCharged > 0 {
 						_ = topNChargeLive(-topNDocBufCharged)
 						topNDocBufCharged = 0
@@ -1248,7 +1280,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 							rawDoc = scratch.DocBuf
 							rowFmt = collections.DocumentFormatJSON
 						}
-						v, sErr := extractStructuredFieldValue(rowFmt, rawDoc, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						v, sErr := extractStructuredFieldValueBounded(rowFmt, rawDoc, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, candBudget)
 						if sErr != nil {
 							return false, sErr
 						}
@@ -1605,7 +1637,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 					}
 					var v Value
 					if winnerBudget != nil {
-						v, err = extractLookupStructuredFieldValueBounded(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, winnerBudget)
+						v, err = extractStructuredFieldValueBounded(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, winnerBudget)
 					} else {
 						v, err = extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					}
@@ -1639,32 +1671,47 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			rowBytes += int64(len(docCopy))
 		}
 		if len(cp.postProject) > 0 {
+			sliceBytes := int64(len(cp.postProject)) * valueElemSize
+			if maxMem > 0 && winnerLive+rowBytes+sliceBytes > maxMem {
+				scratch.DocBuf = nil
+				scratch.JSONBuf = nil
+				return nil, ErrMemoryLimitExceeded
+			}
 			outVals = make([]Value, len(cp.postProject))
-			rowBytes += int64(len(outVals)) * valueElemSize
+			rowBytes += sliceBytes
 			for pi, pp := range cp.postProject {
 				v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
 					return nil, err
 				}
-				outVals[pi] = CloneValueOwned(v)
-				rowBytes += ValueApproxBytes(outVals[pi])
-				if maxMem > 0 && winnerLive+rowBytes > maxMem {
+				vBytes := ValueApproxBytes(v)
+				if maxMem > 0 && winnerLive+rowBytes+vBytes > maxMem {
 					scratch.DocBuf = nil
 					scratch.JSONBuf = nil
 					return nil, ErrMemoryLimitExceeded
 				}
+				outVals[pi] = CloneValueOwned(v)
+				rowBytes += vBytes
 			}
 		} else {
+			sliceBytes := int64(len(cp.projectedFields)) * valueElemSize
+			if maxMem > 0 && winnerLive+rowBytes+sliceBytes > maxMem {
+				scratch.DocBuf = nil
+				scratch.JSONBuf = nil
+				return nil, ErrMemoryLimitExceeded
+			}
 			outVals = make([]Value, len(cp.projectedFields))
-			rowBytes += int64(len(outVals)) * valueElemSize
+			rowBytes += sliceBytes
 			for pi := range cp.projectedFields {
-				outVals[pi] = CloneValueOwned(scratch.Tuple[pi])
-				rowBytes += ValueApproxBytes(outVals[pi])
-				if maxMem > 0 && winnerLive+rowBytes > maxMem {
+				v := scratch.Tuple[pi]
+				vBytes := ValueApproxBytes(v)
+				if maxMem > 0 && winnerLive+rowBytes+vBytes > maxMem {
 					scratch.DocBuf = nil
 					scratch.JSONBuf = nil
 					return nil, ErrMemoryLimitExceeded
 				}
+				outVals[pi] = CloneValueOwned(v)
+				rowBytes += vBytes
 			}
 		}
 		if used := winnerLive + rowBytes; used > stats.MemoryBytesUsed {
@@ -2600,15 +2647,52 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 
 	scratch := AcquireExecutorScratch(maxMem)
 	var docBufCharged int64
+	var rowStructCharged int64
+	var rowStructBudget *lookupMemBudget
 	var mat *collections.StoredDocumentJSONMaterializer
-	if useVisitor && maxMem > 0 {
+	if maxMem > 0 {
+		rowStructBudget = &lookupMemBudget{
+			charge: func(n int64) error {
+				if err := chargeShared(n); err != nil {
+					return err
+				}
+				rowStructCharged += n
+				return nil
+			},
+			release: func(n int64) {
+				if n <= 0 {
+					return
+				}
+				if n > rowStructCharged {
+					n = rowStructCharged
+				}
+				_ = chargeShared(-n)
+				rowStructCharged -= n
+			},
+			remaining: func() int64 {
+				rem := maxMem - sharedMem.Load()
+				if rem <= 0 && reclaimIdleRowArena != nil && reclaimIdleRowArena() {
+					rem = maxMem - sharedMem.Load()
+				}
+				if rem < 0 {
+					return 0
+				}
+				return rem
+			},
+		}
 		releaseRowDocBuf = func() {
+			if rowStructCharged > 0 {
+				_ = chargeShared(-rowStructCharged)
+				rowStructCharged = 0
+			}
 			if docBufCharged > 0 {
 				_ = chargeShared(-docBufCharged)
 				docBufCharged = 0
 				scratch.DocBuf = nil
 			}
 		}
+	}
+	if useVisitor && maxMem > 0 {
 		scratch.RowArena.Release()
 		_ = scratch.RowArena.SetBudgetHooks(
 			func(delta int64) bool { return chargeShared(delta) == nil },
@@ -2630,6 +2714,10 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			return
 		}
 		scratchReleased = true
+		if rowStructCharged > 0 {
+			_ = chargeShared(-rowStructCharged)
+			rowStructCharged = 0
+		}
 		if useVisitor && maxMem > 0 {
 			reclaimIdleRowArena = nil
 			scratch.RowArena.Release()
@@ -2753,7 +2841,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 					if err := ensureBoundedTemplateJSON(); err != nil {
 						return RowMeta{}, err
 					}
-					v, sErr := extractStructuredFieldValue(rowFmt, rawDoc, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+					v, sErr := extractStructuredFieldValueBounded(rowFmt, rawDoc, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, rowStructBudget)
 					if sErr != nil {
 						return RowMeta{}, sErr
 					}

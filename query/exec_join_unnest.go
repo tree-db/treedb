@@ -448,6 +448,89 @@ func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMod
 	}
 }
 
+func bsonCoreValueToQueryValueOptsBounded(rv bsoncore.Value, arena *ByteArena, mongoMode bool, budget *lookupMemBudget) (Value, error) {
+	if budget == nil {
+		return bsonCoreValueToQueryValueOpts(rv, arena, mongoMode)
+	}
+	switch rv.Type {
+	case bsoncore.TypeArray:
+		arr, ok := rv.ArrayOK()
+		if !ok || len(arr) < 5 {
+			return NullValue(), fmt.Errorf("query: invalid BSON array")
+		}
+		body := arr[4 : len(arr)-1]
+		var elems []Value
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON array element")
+			}
+			body = rest
+			if err := budget.chargeBytes(valueElemSize); err != nil {
+				return Value{}, err
+			}
+			qv, err := bsonCoreValueToQueryValueOptsBounded(el.Value(), arena, mongoMode, budget)
+			if err != nil {
+				return Value{}, err
+			}
+			elems = append(elems, qv)
+		}
+		return ArrayValue(elems), nil
+	case bsoncore.TypeEmbeddedDocument:
+		sub, ok := rv.DocumentOK()
+		if !ok || len(sub) < 5 {
+			return NullValue(), fmt.Errorf("query: invalid BSON embedded document")
+		}
+		body := sub[4 : len(sub)-1]
+		var kv []Value
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			body = rest
+			k := el.Key()
+			if err := budget.chargeBytes(2*valueElemSize + int64(len(k))); err != nil {
+				return Value{}, err
+			}
+			qv, err := bsonCoreValueToQueryValueOptsBounded(el.Value(), arena, mongoMode, budget)
+			if err != nil {
+				return Value{}, err
+			}
+			kv = append(kv, StringValue(k), qv)
+		}
+		return ObjectValue(kv), nil
+	case bsoncore.TypeString:
+		s, _ := rv.StringValueOK()
+		if arena != nil {
+			cp, err := arena.CopyString(s)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		}
+		if err := budget.chargeBytes(int64(len(s))); err != nil {
+			return Value{}, err
+		}
+		return StringValue(s), nil
+	case bsoncore.TypeBinary:
+		subtype, b, _ := rv.BinaryOK()
+		if arena != nil {
+			cp, err := arena.CopyBytes(b)
+			if err != nil {
+				return Value{}, err
+			}
+			return BytesWithSubtypeValue(cp, subtype), nil
+		}
+		if err := budget.chargeBytes(int64(len(b))); err != nil {
+			return Value{}, err
+		}
+		return BytesWithSubtypeValue(bytes.Clone(b), subtype), nil
+	default:
+		return bsonCoreValueToQueryValueOpts(rv, arena, mongoMode)
+	}
+}
+
 // decodeDocumentAsObject decodes a stored document into a KindObject Value,
 // injecting the storage document ID as "_id" when absent.
 type lookupMemBudget struct {
@@ -3038,6 +3121,89 @@ func splitUnnestPath(path string) []string {
 // extractStructuredFieldValue decodes a non-scalar (array or object) field from
 // rawDoc into a typed KindArray/KindObject Value when RowFieldProjector emits
 // ProjectedScalarOther. Scalar fields never invoke this helper.
+func extractStructuredFieldValueBounded(
+	format collections.DocumentFormat,
+	rawDoc []byte,
+	fieldPath string,
+	mat *collections.StoredDocumentJSONMaterializer,
+	scratch *ExecutorScratch,
+	decodeExtJSON bool,
+	budget *lookupMemBudget,
+) (Value, error) {
+	if budget == nil {
+		return extractStructuredFieldValue(format, rawDoc, fieldPath, mat, scratch, decodeExtJSON)
+	}
+	if len(rawDoc) == 0 {
+		return MissingValue(), nil
+	}
+	parts, err := collections.SplitEscapedFieldPath(fieldPath)
+	if err != nil {
+		parts = splitUnnestPath(fieldPath)
+	}
+	if len(parts) == 0 {
+		return MissingValue(), nil
+	}
+	if format == collections.DocumentFormatBSON {
+		rv, err := bsoncore.Document(rawDoc).LookupErr(parts...)
+		if err != nil {
+			return MissingValue(), nil
+		}
+		if rv.Type == bsoncore.TypeDecimal128 {
+			h, l, ok := rv.Decimal128OK()
+			if !ok {
+				return Value{}, fmt.Errorf("%w: invalid BSON Decimal128", ErrUnsupportedPlan)
+			}
+			ds := bson.NewDecimal128(h, l).String()
+			if r, rok := new(big.Rat).SetString(ds); rok && r.IsInt() {
+				if num := r.Num(); num.IsInt64() {
+					return Int64Value(num.Int64()), nil
+				}
+			}
+			return Value{}, fmt.Errorf("%w: BSON Decimal128 %s is not an exact int64", ErrUnsupportedPlan, ds)
+		}
+		return bsonCoreValueToQueryValueOptsBounded(rv, nil, decodeExtJSON, budget)
+	}
+	jsonDoc := rawDoc
+	var tplReserved int64
+	if format == collections.DocumentFormatTemplateV1 && rawDoc[0] != '{' {
+		if mat == nil {
+			return NullValue(), nil
+		}
+		rem := budget.remBytes()
+		if rem <= 0 {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		var mErr error
+		scratch.JSONBuf, mErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.JSONBuf[:0], rawDoc, rem)
+		if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+			scratch.JSONBuf = nil
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		if mErr != nil {
+			scratch.JSONBuf = nil
+			return Value{}, mErr
+		}
+		jsonDoc = scratch.JSONBuf
+		tplReserved = int64(cap(scratch.JSONBuf))
+		if cErr := budget.chargeBytes(tplReserved); cErr != nil {
+			scratch.JSONBuf = nil
+			return Value{}, cErr
+		}
+		defer func() {
+			scratch.JSONBuf = nil
+			budget.releaseBytes(tplReserved)
+		}()
+	}
+	rawVal, dt, found, rErr := resolveStructuredJSONPathRawBytes(jsonDoc, parts)
+	if rErr != nil {
+		return Value{}, rErr
+	}
+	if !found {
+		return MissingValue(), nil
+	}
+	return parseJSONParserValueCharged(rawVal, dt, decodeExtJSON, budget)
+}
+
 func extractStructuredFieldValue(
 	format collections.DocumentFormat,
 	rawDoc []byte,

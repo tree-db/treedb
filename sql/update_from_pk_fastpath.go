@@ -1521,12 +1521,32 @@ func loadCollectionRowsByIDsWithOptions(
 		docColIdx = len(cols)
 		cols = append(cols, "_doc")
 	}
+	needDoc := includeDoc || hasDoc
+	bsonDocColIdx := -1
+	if needDoc && docFmt == collections.DocumentFormatBSON && meta.Options.RowSchema == nil {
+		bsonDocColIdx = len(cols)
+		cols = append(cols, memTableRawBSONDocCol)
+	}
 
 	tbl := newAliasedMemTable(cols, alias, name)
-	if docColIdx >= 0 {
+	if docColIdx >= 0 || bsonDocColIdx >= 0 {
 		tbl.hidden = make([]bool, len(cols))
-		tbl.hidden[docColIdx] = true
-		tbl.markSyntheticDocSlot(docColIdx)
+		if docColIdx >= 0 {
+			tbl.hidden[docColIdx] = true
+			tbl.markSyntheticDocSlot(docColIdx)
+		}
+		if bsonDocColIdx >= 0 {
+			tbl.hidden[bsonDocColIdx] = true
+			tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
+			if alias != "" {
+				tbl.syntheticBSONDocSlots[alias] = bsonDocColIdx
+			}
+			if name != "" {
+				if _, exists := tbl.syntheticBSONDocSlots[name]; !exists {
+					tbl.syntheticBSONDocSlots[name] = bsonDocColIdx
+				}
+			}
+		}
 	}
 	tempSchema := docConstraintsAsTempRowSchema(meta)
 	markMemTablePGArrayCols(tbl, tempSchema)
@@ -1536,7 +1556,6 @@ func loadCollectionRowsByIDsWithOptions(
 		return tbl, nil
 	}
 
-	needDoc := includeDoc || hasDoc
 	var mat *collections.StoredDocumentJSONMaterializer
 	if needDoc && docFmt == collections.DocumentFormatTemplateV1 && col != nil {
 		mat, err = col.NewStoredDocumentJSONMaterializer()
@@ -1557,7 +1576,7 @@ func loadCollectionRowsByIDsWithOptions(
 			colToProj[i] = -1
 			continue
 		}
-		if cn == "_doc" {
+		if cn == "_doc" || i == bsonDocColIdx {
 			colToProj[i] = -1
 			continue
 		}
@@ -1735,9 +1754,10 @@ func loadCollectionRowsByIDsWithOptions(
 		}
 
 		var (
-			rawJSON  []byte
-			docVal   query.Value
-			isStaged bool
+			rawJSON    []byte
+			docVal     query.Value
+			bsonDocVal query.Value
+			isStaged   bool
 		)
 		if docFmt == collections.DocumentFormatTemplateV1 {
 			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, name, id); ok {
@@ -1774,12 +1794,16 @@ func loadCollectionRowsByIDsWithOptions(
 			docVal = query.NullValue()
 		} else if docFmt == collections.DocumentFormatBSON {
 			if len(raw) > 0 {
+				if bsonDocColIdx >= 0 {
+					bsonDocVal = rawBSONDocBytesValue(raw)
+				}
 				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
 					docVal = query.BytesValue(extJSON)
 				} else {
 					docVal = query.NullValue()
 				}
 			} else {
+				bsonDocVal = query.NullValue()
 				docVal = query.NullValue()
 			}
 		} else {
@@ -1837,6 +1861,8 @@ func loadCollectionRowsByIDsWithOptions(
 				}
 			} else if ci == idSlotIdx {
 				row[ci] = copyIDOwned(id)
+			} else if ci == bsonDocColIdx {
+				row[ci] = bsonDocVal
 			} else {
 				row[ci] = docVal
 			}

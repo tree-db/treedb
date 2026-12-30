@@ -4663,5 +4663,69 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if err := tightDB.QueryRow(`UPDATE ar_bson_budget SET id = 2 WHERE _id = 'b1' RETURNING id`).Scan(&dummy); err == nil {
 			t.Fatalf("expected BSON UPDATE RETURNING to fail under tight MaxMemoryBytes")
 		}
+
+		// 5. Exact uint64 (> MaxInt64) BSON Decimal128 values must decode as native
+		//    uint64 in primary & joined JSON_EXTRACT while preserving $numberDecimal
+		//    for explicit wrapper paths and fractional Decimal128 values.
+		u64Dec, err := bson.ParseDecimal128("9223372036854775809")
+		if err != nil {
+			t.Fatalf("ParseDecimal128 u64: %v", err)
+		}
+		fracDec, err := bson.ParseDecimal128("12.34")
+		if err != nil {
+			t.Fatalf("ParseDecimal128 frac: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_u64",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_u64: %v", err)
+		}
+		u64Col, err := mgr.OpenCollection("ar_bson_u64")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_u64: %v", err)
+		}
+		u64Raw, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "u64", Value: u64Dec},
+			{Key: "frac", Value: fracDec},
+			{Key: "items", Value: bson.A{bson.D{{Key: "bin", Value: bson.Binary{Subtype: 0x05, Data: wantBin}}}}},
+			{Key: "tag", Value: "init"},
+		})
+		if err != nil {
+			t.Fatalf("marshal u64Raw: %v", err)
+		}
+		if _, err := u64Col.Insert([]byte("u1"), u64Raw); err != nil {
+			t.Fatalf("insert u1: %v", err)
+		}
+		var gotU64 uint64
+		var gotU64Wrap, gotFrac string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.u64'), JSON_EXTRACT(_doc, '$.u64.$numberDecimal'), JSON_EXTRACT(_doc, '$.frac') FROM ar_bson_u64`).Scan(&gotU64, &gotU64Wrap, &gotFrac); err != nil {
+			t.Fatalf("primary BSON u64 JSON_EXTRACT: %v", err)
+		}
+		if gotU64 != 9223372036854775809 || gotU64Wrap != "9223372036854775809" || !strings.Contains(gotFrac, `"$numberDecimal"`) {
+			t.Fatalf("primary BSON u64 mismatch: u64=%d wrap=%q frac=%q", gotU64, gotU64Wrap, gotFrac)
+		}
+		var joinU64 uint64
+		var joinU64Wrap, joinFrac string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(r, '$.u64'), JSON_EXTRACT(r, '$.u64.$numberDecimal'), JSON_EXTRACT(r, '$.frac') FROM ar_mix_json_left AS l INNER JOIN ar_bson_u64 AS r ON l.fk = r.id WHERE l.id = 1`).Scan(&joinU64, &joinU64Wrap, &joinFrac); err != nil {
+			t.Fatalf("joined BSON u64 JSON_EXTRACT: %v", err)
+		}
+		if joinU64 != 9223372036854775809 || joinU64Wrap != "9223372036854775809" || !strings.Contains(joinFrac, `"$numberDecimal"`) {
+			t.Fatalf("joined BSON u64 mismatch: u64=%d wrap=%q frac=%q", joinU64, joinU64Wrap, joinFrac)
+		}
+
+		// 6. Primary-key fast-path UPDATE ... FROM with BSON binary JSON_EXTRACT
+		//    predicate must match native binary bytes identically to full-scan path.
+		if _, err := db.Exec(`UPDATE ar_bson_u64 SET tag = 'pk_hit' FROM ar_mix_json_left AS l WHERE ar_bson_u64._id = 'u1' AND l.id = 1 AND JSON_EXTRACT(ar_bson_u64._doc, '$.items[0].bin') = $1`, wantBin); err != nil {
+			t.Fatalf("PK fast-path UPDATE FROM BSON binary predicate: %v", err)
+		}
+		var gotTag string
+		if err := db.QueryRow(`SELECT tag FROM ar_bson_u64 WHERE _id = 'u1'`).Scan(&gotTag); err != nil {
+			t.Fatalf("SELECT tag after PK fast-path UPDATE: %v", err)
+		}
+		if gotTag != "pk_hit" {
+			t.Fatalf("PK fast-path UPDATE FROM BSON binary predicate did not update row: got tag=%q, want pk_hit", gotTag)
+		}
 	})
 }

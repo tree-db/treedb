@@ -9015,6 +9015,21 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				return nil, fmt.Errorf("%w: JSON_EXTRACT requires 2 arguments", ErrSyntax)
 			}
 			if tbl != nil {
+				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) >= 2 && id.Parts[len(id.Parts)-1] == "_doc" {
+					prefix := strings.Join(id.Parts[:len(id.Parts)-1], ".")
+					if !tbl.hasSyntheticDocSlot(prefix) && len(id.Parts) == 3 {
+						prefix = id.Parts[1]
+					}
+					if tbl.hasSyntheticDocSlot(prefix) {
+						if bsonSlot, ok := tbl.resolveSyntheticBSONDocSlot(prefix); ok {
+							a1, err := lowerExprForMem(n.Args[1], tbl, params)
+							if err != nil {
+								return nil, err
+							}
+							return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
+						}
+					}
+				}
 				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 {
 					base := id.Parts[0]
 					isRoot, isDoc := tbl.resolveMemJSONTarget(base)

@@ -1494,13 +1494,9 @@ func (m *CollectionManager) emitDropCollectionChangeEvent(collection string) {
 	m.emitChangeEvents(drafts[:])
 }
 
-func (m *CollectionManager) emitRenameCollectionChangeEvent(from, to string, droppedTarget bool) {
-	if !m.changeStreamEnabled() {
-		return
-	}
-	drafts := make([]changeEventDraft, 0, 4)
+func appendRenameCollectionChangeEventDrafts(dst []changeEventDraft, from, to string, droppedTarget bool) []changeEventDraft {
 	if droppedTarget {
-		drafts = append(drafts,
+		dst = append(dst,
 			changeEventDraft{
 				op:             ChangeOpDrop,
 				collection:     to,
@@ -1513,7 +1509,7 @@ func (m *CollectionManager) emitRenameCollectionChangeEvent(from, to string, dro
 			},
 		)
 	}
-	drafts = append(drafts,
+	return append(dst,
 		changeEventDraft{
 			op:             ChangeOpRename,
 			collection:     from,
@@ -1526,6 +1522,13 @@ func (m *CollectionManager) emitRenameCollectionChangeEvent(from, to string, dro
 			verifiedPublic: true,
 		},
 	)
+}
+
+func (m *CollectionManager) emitRenameCollectionChangeEvent(from, to string, droppedTarget bool) {
+	if !m.changeStreamEnabled() {
+		return
+	}
+	drafts := appendRenameCollectionChangeEventDrafts(make([]changeEventDraft, 0, 4), from, to, droppedTarget)
 	m.emitChangeEvents(drafts)
 }
 

@@ -11972,8 +11972,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		if mustRecord {
 			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 			if csCaptured && (err == nil || outcome.Published) {
-				tx.manager.emitSwapCollectionChangeEvents(swapState.swaps, swapInstalled)
-				tx.emitChangeStreamEventsLocked(attemptRebaseUpdates)
+				tx.emitSwapAndDocChangeStreamEventsLocked(swapState.swaps, swapInstalled, attemptRebaseUpdates)
 			}
 		}
 		if needDetachFence {
@@ -12978,8 +12977,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				}
 			}
 			if replayIntent == nil && (publishErr == nil || swapOutcome.Published) && csCaptured {
-				m.emitSwapCollectionChangeEvents(swapState.swaps, swapInstalled)
-				tx.emitChangeStreamEventsLocked(legacyRebaseOutcomes)
+				tx.emitSwapAndDocChangeStreamEventsLocked(swapState.swaps, swapInstalled, legacyRebaseOutcomes)
 			}
 		} else if replayIntent == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
 			tx.emitChangeStreamEventsLocked(legacyRebaseOutcomes)
@@ -13212,9 +13210,9 @@ func (tx *Transaction) buildChangeStreamDraftsLocked(colName string, rebaseOutco
 	return drafts
 }
 
-func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
-	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() || tx.colCountLocked() == 0 {
-		return
+func (tx *Transaction) collectChangeStreamDraftsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) []changeEventDraft {
+	if tx == nil || tx.colCountLocked() == 0 {
+		return nil
 	}
 	colNames := make([]string, 0, tx.colCountLocked())
 	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
@@ -13224,13 +13222,31 @@ func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]
 		return true
 	})
 	if len(colNames) == 0 {
-		return
+		return nil
 	}
 	sort.Strings(colNames)
 	var drafts []changeEventDraft
 	for _, colName := range colNames {
 		drafts = append(drafts, tx.buildChangeStreamDraftsLocked(colName, rebaseOutcomes)...)
 	}
+	return drafts
+}
+
+func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
+	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() {
+		return
+	}
+	if drafts := tx.collectChangeStreamDraftsLocked(rebaseOutcomes); len(drafts) > 0 {
+		tx.manager.emitChangeEvents(drafts)
+	}
+}
+
+func (tx *Transaction) emitSwapAndDocChangeStreamEventsLocked(swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState, rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
+	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() {
+		return
+	}
+	drafts := buildSwapCollectionChangeEventDrafts(swaps, installed)
+	drafts = append(drafts, tx.collectChangeStreamDraftsLocked(rebaseOutcomes)...)
 	if len(drafts) > 0 {
 		tx.manager.emitChangeEvents(drafts)
 	}

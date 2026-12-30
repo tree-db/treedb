@@ -889,37 +889,48 @@ func (m *CollectionManager) attachSwapBackupPrivateStagingLeases(swaps []Collect
 	}
 }
 
-func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState) {
-	if !m.changeStreamEnabled() {
-		return
+func buildSwapCollectionChangeEventDrafts(swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState) []changeEventDraft {
+	if len(swaps) == 0 {
+		return nil
 	}
+	drafts := make([]changeEventDraft, 0, 4*len(swaps))
 	for i, spec := range swaps {
 		replPrivate := spec.ReplacementLease != nil || (i < len(installed) && installed[i].replacementWasPrivate)
 		if replPrivate {
 			if spec.Backup != "" && !spec.FenceBackupPrivateStaging {
-				m.emitRenameCollectionChangeEvent(spec.Target, spec.Backup, false)
+				drafts = appendRenameCollectionChangeEventDrafts(drafts, spec.Target, spec.Backup, false)
 			} else {
-				m.emitChangeEvents([]changeEventDraft{
-					{
+				drafts = append(drafts,
+					changeEventDraft{
 						op:             ChangeOpDrop,
 						collection:     spec.Target,
 						verifiedPublic: true,
 					},
-					{
+					changeEventDraft{
 						op:             ChangeOpInvalidate,
 						collection:     spec.Target,
 						verifiedPublic: true,
 					},
-				})
+				)
 			}
 			continue
 		}
 		if spec.Backup != "" && !spec.FenceBackupPrivateStaging {
-			m.emitRenameCollectionChangeEvent(spec.Target, spec.Backup, false)
-			m.emitRenameCollectionChangeEvent(spec.Replacement, spec.Target, false)
+			drafts = appendRenameCollectionChangeEventDrafts(drafts, spec.Target, spec.Backup, false)
+			drafts = appendRenameCollectionChangeEventDrafts(drafts, spec.Replacement, spec.Target, false)
 		} else {
-			m.emitRenameCollectionChangeEvent(spec.Replacement, spec.Target, true)
+			drafts = appendRenameCollectionChangeEventDrafts(drafts, spec.Replacement, spec.Target, true)
 		}
+	}
+	return drafts
+}
+
+func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState) {
+	if !m.changeStreamEnabled() {
+		return
+	}
+	if drafts := buildSwapCollectionChangeEventDrafts(swaps, installed); len(drafts) > 0 {
+		m.emitChangeEvents(drafts)
 	}
 }
 

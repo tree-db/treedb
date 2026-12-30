@@ -123,7 +123,7 @@ func (m *CollectionManager) OpenCollectionShared(name string) (*Collection, erro
 		if err != nil {
 			return nil, err
 		}
-		if m.isPrivateStagingCollection(name) || col.currentMeta().PrivateStaging {
+		if m.isPrivateStagingCollection(name) || col.currentMeta().PrivateStaging || m.collectionRequiresUnavailableRLS(col.currentMeta()) {
 			return nil, ErrCollectionNotFound
 		}
 		return col, nil

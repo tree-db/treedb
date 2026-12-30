@@ -6439,6 +6439,24 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			if _, err := mgrReopen.OpenCollection("cm_bak_moved"); !errors.Is(err, ErrCollectionNotFound) {
 				t.Fatalf("reopened mgr OpenCollection(cm_bak_moved) without policy err = %v, want ErrCollectionNotFound", err)
 			}
+			// PRRT_kwDOWSOVKs7KbdRB: shared open and transactional Get/Scan
+			// must also reject a RequiresRLS backup when no policy is configured.
+			if _, err := mgrReopen.OpenCollectionShared("cm_bak_moved"); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("reopened mgr OpenCollectionShared(cm_bak_moved) without policy err = %v, want ErrCollectionNotFound", err)
+			}
+			reopenTx, err := mgrReopen.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("BeginTransaction on reopen: %v", err)
+			}
+			if _, err := reopenTx.Get("cm_bak_moved", []byte("a1")); !errors.Is(err, ErrCollectionNotFound) {
+				_ = reopenTx.Abort()
+				t.Fatalf("reopened tx.Get(cm_bak_moved) without policy err = %v, want ErrCollectionNotFound", err)
+			}
+			if _, err := reopenTx.Scan("cm_bak_moved", 10, func(DocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrCollectionNotFound) {
+				_ = reopenTx.Abort()
+				t.Fatalf("reopened tx.Scan(cm_bak_moved) without policy err = %v, want ErrCollectionNotFound", err)
+			}
+			_ = reopenTx.Abort()
 			// Installing an enabled RLS policy unlocks access under that policy.
 			mgrReopen.SetCollectionRLSPolicy("cm_bak_moved", RLSPolicy{Enabled: true, TenantField: "tenant"})
 			reopenCol, err := mgrReopen.OpenCollection("cm_bak_moved")
@@ -6703,4 +6721,162 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			t.Fatalf("reopened AllowBypass watcher on cs_cb = %+v, want 1 event c2", evs)
 		}
 	})
+
+	// 9. PRRT_kwDOWSOVKs7KbT3k & PRRT_kwDOWSOVKs7KbT3Z: standalone public swap
+	//    and swap+DML transaction emit ALL catalog + document change-stream
+	//    events in ONE atomic batch (single Token.LSN) and survive clean reopen.
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run("atomic_single_batch_swap_and_txn_change_stream_"+mode, func(t *testing.T) {
+			dir := t.TempDir()
+			openMgr := func() (*CollectionManager, func()) {
+				if legacy {
+					d, err := backenddb.Open(backenddb.Options{
+						Dir:                    dir,
+						Durability:             backenddb.DurabilityDurable,
+						DisableBackgroundPrune: true,
+					})
+					if err != nil {
+						t.Fatalf("backenddb.Open: %v", err)
+					}
+					m := NewCollectionManager(d)
+					return m, func() {
+						_ = m.Close()
+						_ = d.Close()
+					}
+				}
+				td, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALRelaxed, dir))
+				if err != nil {
+					t.Fatalf("treedb.Open: %v", err)
+				}
+				backend, err := td.NativeSemanticBackend()
+				if err != nil {
+					_ = td.Close()
+					t.Fatalf("NativeSemanticBackend: %v", err)
+				}
+				m := NewCollectionManager(backend)
+				return m, func() {
+					_ = m.Close()
+					_ = td.Close()
+				}
+			}
+
+			mgr, close1 := openMgr()
+			if err := mgr.EnableChangeStreamHistory(256); err != nil {
+				t.Fatalf("EnableChangeStreamHistory: %v", err)
+			}
+			for _, name := range []string{"as_anchor", "as_t1", "as_r1", "as_t2", "as_r2", "as_dml"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			ancCol, _ := mgr.OpenCollection("as_anchor")
+			if _, err := ancCol.Insert([]byte("k0"), []byte(`{"v":0}`)); err != nil {
+				t.Fatalf("Insert anchor: %v", err)
+			}
+			hub := mgr.getChangeStreamHub()
+			hub.mu.Lock()
+			anchorEv, ok := hub.historyLast()
+			hub.mu.Unlock()
+			if !ok {
+				t.Fatalf("expected anchor event in change stream history")
+			}
+			resumeTok := anchorEv.Token
+
+			// (a) Standalone SwapCollections with public replacement + public backup:
+			//     both target->backup and replacement->target renames must share one LSN.
+			if res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:      "as_t1",
+				Replacement: "as_r1",
+				Backup:      "as_b1",
+			}}); err != nil || !res.Published {
+				t.Fatalf("standalone SwapCollections = (%+v, %v)", res, err)
+			}
+
+			// (b) Swap transaction that also writes a document to as_dml:
+			//     all swap events + insert event must share one LSN.
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			if _, err := tx.Meta("as_t2"); err != nil {
+				_ = tx.Abort()
+				t.Fatalf("tx.Meta(as_t2): %v", err)
+			}
+			if _, err := tx.Insert("as_dml", []byte("doc1"), []byte(`{"v":42}`)); err != nil {
+				_ = tx.Abort()
+				t.Fatalf("tx.Insert: %v", err)
+			}
+			if res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:                  "as_t2",
+				Replacement:             "as_r2",
+				Backup:                  "as_b2",
+				AllowTargetIdentityOnly: true,
+			}}); err != nil || !res.Published {
+				t.Fatalf("CommitWithCollectionSwaps = (%+v, %v)", res, err)
+			}
+
+			close1()
+
+			// Reopen and verify all standalone-swap events share 1 LSN, and all
+			// swap-txn catalog + DML events share 1 LSN, with zero lost events.
+			mgr2, close2 := openMgr()
+			defer close2()
+			wCtx, cancelW := context.WithCancel(context.Background())
+			defer cancelW()
+			cs, err := mgr2.Watch(wCtx, WatchOptions{ResumeAfter: &resumeTok, BufferSize: 64})
+			if err != nil {
+				t.Fatalf("Watch resume after reopen: %v", err)
+			}
+			defer cs.Close()
+			var (
+				standaloneLSN uint64
+				standaloneCnt int
+				txnLSN        uint64
+				txnRenameCnt  int
+				txnInsertCnt  int
+			)
+			for {
+				ev, ok, tErr := cs.TryNext()
+				if tErr != nil {
+					t.Fatalf("TryNext: %v", tErr)
+				}
+				if !ok {
+					break
+				}
+				switch {
+				case ev.OperationType == ChangeOpRename && (ev.Collection == "as_t1" || ev.Collection == "as_r1"):
+					if standaloneLSN == 0 {
+						standaloneLSN = ev.Token.LSN
+					} else if ev.Token.LSN != standaloneLSN {
+						t.Fatalf("standalone swap renames split across LSNs %d and %d", standaloneLSN, ev.Token.LSN)
+					}
+					standaloneCnt++
+				case ev.OperationType == ChangeOpRename && (ev.Collection == "as_t2" || ev.Collection == "as_r2"):
+					if txnLSN == 0 {
+						txnLSN = ev.Token.LSN
+					} else if ev.Token.LSN != txnLSN {
+						t.Fatalf("swap txn events split across LSNs %d and %d", txnLSN, ev.Token.LSN)
+					}
+					txnRenameCnt++
+				case ev.OperationType == ChangeOpInsert && ev.Collection == "as_dml" && string(ev.DocumentID) == "doc1":
+					if txnLSN == 0 {
+						txnLSN = ev.Token.LSN
+					} else if ev.Token.LSN != txnLSN {
+						t.Fatalf("swap txn insert LSN %d != swap rename LSN %d", ev.Token.LSN, txnLSN)
+					}
+					txnInsertCnt++
+				}
+			}
+			if standaloneCnt != 2 || txnRenameCnt != 2 || txnInsertCnt != 1 {
+				t.Fatalf("reopened counts standalone=%d txnRename=%d txnInsert=%d, want (2, 2, 1)", standaloneCnt, txnRenameCnt, txnInsertCnt)
+			}
+		})
+	}
 }

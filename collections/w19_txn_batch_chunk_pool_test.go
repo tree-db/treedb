@@ -120,7 +120,7 @@ func TestW19_TxnBatchDocChunkPool_ReuseAcrossTxsAndGC(t *testing.T) {
 		}
 		st1 := tx1.collectionState("w19_ins")
 		for i := 0; i < n; i++ {
-			w, ok := st1.writes[string(ids1[i])]
+			w, ok := st1.staged.getWriteBytes(ids1[i])
 			if !ok {
 				tx1.mu.Unlock()
 				_ = tx1.Abort()
@@ -265,13 +265,13 @@ func TestW19_TxnBatchDocChunkPool_ReuseAcrossTxsAndGC(t *testing.T) {
 		st1 := tx1.collectionState("w19_rep")
 		for i := 0; i < n; i++ {
 			k := string(ids[i])
-			w := st1.writes[k]
+			w, _ := st1.staged.getWriteString(k)
 			if cap(w.docID) != len(w.docID) || cap(w.document) != len(w.document) {
 				tx1.mu.Unlock()
 				_ = tx1.Abort()
 				t.Fatalf("tx1 ReplaceBatch write[%d] not cap-clamped", i)
 			}
-			b := st1.snapBaseline[k]
+			b, _ := st1.staged.getBaselineString(k)
 			if !b.existed || cap(b.doc) != len(b.doc) || !bytes.Equal(b.doc, seedDocs[i]) {
 				tx1.mu.Unlock()
 				_ = tx1.Abort()

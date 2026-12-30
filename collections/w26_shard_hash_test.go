@@ -268,17 +268,13 @@ func TestW26_ColNameCloneAndNoCallerBufferPinning(t *testing.T) {
 	docBufStart := uintptr(unsafe.Pointer(unsafe.SliceData(docBuf)))
 	docBufEnd := docBufStart + uintptr(len(docBuf))
 
+	ephemSt := &txnCollectionState{name: ephemeralCol, hasWrites: true}
+	ephemSt.staged.setWriteString(ephemeralDoc, txnStagedWrite{op: txnOpPut, docID: docBuf[:len("ephemeral_doc")]})
 	writer := &Transaction{
 		manager:  mgr,
 		startSeq: 1,
 		collections: map[string]*txnCollectionState{
-			ephemeralCol: {
-				name:      ephemeralCol,
-				hasWrites: true,
-				writes: map[string]txnStagedWrite{
-					ephemeralDoc: {op: txnOpPut, docID: docBuf[:len("ephemeral_doc")]},
-				},
-			},
+			ephemeralCol: ephemSt,
 		},
 	}
 	mgr.activeTxnCount.Add(1)
@@ -350,14 +346,16 @@ func TestW26_KeyVerMultiColHardEvictAndReset(t *testing.T) {
 	targetShard := 0
 	txCols := make(map[string]*txnCollectionState, len(cols))
 	for _, col := range cols {
-		writes := make(map[string]txnStagedWrite, perCol)
-		for i := 0; len(writes) < perCol; i++ {
+		sc := &txnCollectionState{name: col, hasWrites: true}
+		count := 0
+		for i := 0; count < perCol; i++ {
 			k := fmt.Sprintf("%s-k-%d", col, i)
 			if txnKeyShardIndex(col, k) == targetShard {
-				writes[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+				sc.staged.setWriteString(k, txnStagedWrite{op: txnOpPut, docID: []byte(k)})
+				count++
 			}
 		}
-		txCols[col] = &txnCollectionState{name: col, hasWrites: true, writes: writes}
+		txCols[col] = sc
 	}
 
 	writer := &Transaction{

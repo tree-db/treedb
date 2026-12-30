@@ -285,19 +285,23 @@ func TestW9_1435_StageReadCommittedRebaseBatchReadOnly_Parity(t *testing.T) {
 			// while acct-004 chained with readOnly has readOnlyCallback == true.
 			tx.mu.Lock()
 			st := tx.collectionState("accounts")
-			if st.writes["acct-002"].readOnlyCallback {
+			w2, _ := st.staged.getWriteString("acct-002")
+			if w2.readOnlyCallback {
 				tx.mu.Unlock()
 				t.Fatal("acct-002 chained with non-readOnly must have readOnlyCallback == false")
 			}
-			if !st.writes["acct-004"].readOnlyCallback {
+			w4, _ := st.staged.getWriteString("acct-004")
+			if !w4.readOnlyCallback {
 				tx.mu.Unlock()
 				t.Fatal("acct-004 chained with readOnly must have readOnlyCallback == true")
 			}
-			if !st.writes["acct-005"].noopRebase {
+			w5, _ := st.staged.getWriteString("acct-005")
+			if !w5.noopRebase {
 				tx.mu.Unlock()
 				t.Fatal("acct-005 net +10/-10 must have noopRebase == true")
 			}
-			if !st.writes["acct-003"].noopRebase {
+			w3, _ := st.staged.getWriteString("acct-003")
+			if !w3.noopRebase {
 				tx.mu.Unlock()
 				t.Fatal("acct-003 delta 0 must have noopRebase == true")
 			}
@@ -546,7 +550,7 @@ func TestW9_1435_StageReadCommittedRebaseBatchReadOnly_NonAliasingSlabs(t *testi
 	st := tx.collectionState("accounts")
 	for i, id := range ids {
 		k := string(id)
-		w, ok := st.writes[k]
+		w, ok := st.staged.getWriteString(k)
 		if !ok {
 			tx.mu.Unlock()
 			t.Fatalf("missing staged write for %s", k)
@@ -559,7 +563,8 @@ func TestW9_1435_StageReadCommittedRebaseBatchReadOnly_NonAliasingSlabs(t *testi
 			tx.mu.Unlock()
 			t.Fatalf("row %d (%s) priorDocument corrupted", i, k)
 		}
-		if !bytes.Equal(st.snapBaseline[k].doc, origDocs[i]) {
+		sb, _ := st.staged.getBaselineString(k)
+		if !bytes.Equal(sb.doc, origDocs[i]) {
 			tx.mu.Unlock()
 			t.Fatalf("row %d (%s) snapBaseline.doc corrupted", i, k)
 		}
@@ -580,7 +585,7 @@ func TestW9_1435_StageReadCommittedRebaseBatchReadOnly_NonAliasingSlabs(t *testi
 		}
 		// Ensure row i and row i+1 rebaseInput slices do not overlap.
 		if i > 0 {
-			prevW := st.writes[string(ids[i-1])]
+			prevW, _ := st.staged.getWriteBytes(ids[i-1])
 			if byteSlicesAlias(w.rebaseInput, prevW.rebaseInput) {
 				tx.mu.Unlock()
 				t.Fatalf("row %d rebaseInput aliases row %d rebaseInput", i, i-1)

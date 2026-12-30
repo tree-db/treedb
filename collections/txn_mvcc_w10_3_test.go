@@ -162,7 +162,7 @@ func TestW10_3_KeyVerUint64SlabNoPinAndConcurrentConflictRace(t *testing.T) {
 	}
 	var slabStart, slabEnd uintptr
 	writer.mu.Lock()
-	for _, w := range writer.collectionState("slab_w10_3").writes {
+	writer.collectionState("slab_w10_3").staged.forEachWrite(func(_ string, w txnStagedWrite) bool {
 		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(w.docID)))
 		end := ptr + uintptr(len(w.docID))
 		if slabStart == 0 || ptr < slabStart {
@@ -171,7 +171,8 @@ func TestW10_3_KeyVerUint64SlabNoPinAndConcurrentConflictRace(t *testing.T) {
 		if end > slabEnd {
 			slabEnd = end
 		}
-	}
+		return true
+	})
 	writer.mu.Unlock()
 	if err := writer.Commit(ctx); err != nil {
 		_ = observer.Abort()
@@ -1293,30 +1294,18 @@ func TestW10_3_RebaseWatchStartedBeforeChangeStreamLockPreservesLivePreImage(t *
 func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 	// 1. Multi-col linear bound scan (<= 8 cols), zero stale slice bleed across
 	//    pooled cycles, and oversized slice (> 4096) drop.
+	c1 := &txnCollectionState{name: "c1", hasWrites: true}
+	c1.staged.setWriteString("k2", txnStagedWrite{op: txnOpPut, docID: []byte("k2"), document: []byte(`{"a":2}`)})
+	c1.staged.setWriteString("k1", txnStagedWrite{op: txnOpPut, docID: []byte("k1"), document: []byte(`{"a":1}`)})
+	c1.staged.captureBaselineString("k1", txnSnapBaseline{existed: false})
+	c1.staged.captureBaselineString("k2", txnSnapBaseline{existed: true})
+	c2 := &txnCollectionState{name: "c2", hasWrites: true}
+	c2.staged.setWriteString("d1", txnStagedWrite{op: txnOpDelete, docID: []byte("d1")})
+	c2.staged.captureBaselineString("d1", txnSnapBaseline{existed: true})
 	txA := &Transaction{
 		collections: map[string]*txnCollectionState{
-			"c1": {
-				name:      "c1",
-				hasWrites: true,
-				writes: map[string]txnStagedWrite{
-					"k2": {op: txnOpPut, docID: []byte("k2"), document: []byte(`{"a":2}`)},
-					"k1": {op: txnOpPut, docID: []byte("k1"), document: []byte(`{"a":1}`)},
-				},
-				snapBaseline: map[string]txnSnapBaseline{
-					"k1": {existed: false},
-					"k2": {existed: true},
-				},
-			},
-			"c2": {
-				name:      "c2",
-				hasWrites: true,
-				writes: map[string]txnStagedWrite{
-					"d1": {op: txnOpDelete, docID: []byte("d1")},
-				},
-				snapBaseline: map[string]txnSnapBaseline{
-					"d1": {existed: true},
-				},
-			},
+			"c1": c1,
+			"c2": c2,
 		},
 	}
 
@@ -1333,18 +1322,12 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 	releaseNativeCommitPrep(prepA)
 
 	// Reuse pooled prep for a smaller 1-collection transaction and confirm zero bleed.
+	onlyCol := &txnCollectionState{name: "only", hasWrites: true}
+	onlyCol.staged.setWriteString("x", txnStagedWrite{op: txnOpPut, docID: []byte("x"), document: []byte(`{"x":1}`)})
+	onlyCol.staged.captureBaselineString("x", txnSnapBaseline{existed: false})
 	txB := &Transaction{
 		collections: map[string]*txnCollectionState{
-			"only": {
-				name:      "only",
-				hasWrites: true,
-				writes: map[string]txnStagedWrite{
-					"x": {op: txnOpPut, docID: []byte("x"), document: []byte(`{"x":1}`)},
-				},
-				snapBaseline: map[string]txnSnapBaseline{
-					"x": {existed: false},
-				},
-			},
+			"only": onlyCol,
 		},
 	}
 	prepB := txB.prepareNativeCommitLocked()
@@ -1357,14 +1340,10 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 	txMany := &Transaction{collections: make(map[string]*txnCollectionState, 10)}
 	for i := 0; i < 10; i++ {
 		name := fmt.Sprintf("col-%02d", i)
-		txMany.collections[name] = &txnCollectionState{
-			name:      name,
-			hasWrites: true,
-			writes: map[string]txnStagedWrite{
-				"k": {op: txnOpPut, docID: []byte("k"), document: []byte(`{}`)},
-			},
-			snapBaseline: map[string]txnSnapBaseline{"k": {existed: false}},
-		}
+		sc := &txnCollectionState{name: name, hasWrites: true}
+		sc.staged.setWriteString("k", txnStagedWrite{op: txnOpPut, docID: []byte("k"), document: []byte(`{}`)})
+		sc.staged.captureBaselineString("k", txnSnapBaseline{existed: false})
+		txMany.collections[name] = sc
 	}
 	prepMany := txMany.prepareNativeCommitLocked()
 	if prepMany.boundCols == nil || len(prepMany.boundCols) != 10 {
@@ -1377,7 +1356,7 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 
 	// 3. Oversized slices (> 4096) are dropped on release.
 	bigPrep := getNativeCommitPrep()
-	bigPrep.sortedKeys = make([]string, 5000)
+	bigPrep.sortedItems = make([]txnStagedSortItem, 5000)
 	bigPrep.batches = []txnNativeColBatch{
 		{
 			colName:    "big",
@@ -1386,8 +1365,8 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 		},
 	}
 	releaseNativeCommitPrep(bigPrep)
-	if bigPrep.sortedKeys != nil {
-		t.Fatalf("expected oversized sortedKeys to be dropped on release, got cap=%d", cap(bigPrep.sortedKeys))
+	if bigPrep.sortedItems != nil {
+		t.Fatalf("expected oversized sortedItems to be dropped on release, got cap=%d", cap(bigPrep.sortedItems))
 	}
 	if cap(bigPrep.batches) > 0 {
 		b0 := bigPrep.batches[:1][0]
@@ -1397,27 +1376,25 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 	}
 
 	// 3b. Multi-collection descending write counts (col1=64 keys, col2=4 keys):
-	//     verify prep.sortedKeys[:cap] retains zero stale docKey string headers
-	//     after prepareNativeCommitLocked and after releaseNativeCommitPrep.
+	//     verify prep.sortedItems is reset cleanly (and strictly sorted fast-path
+	//     avoids even allocating sortedItems with 0 sort comparisons).
 	{
-		largeWrites := make(map[string]txnStagedWrite, 64)
-		largeBase := make(map[string]txnSnapBaseline, 64)
+		largeSt := &txnCollectionState{name: "a_large", hasWrites: true}
 		for i := 0; i < 64; i++ {
 			k := fmt.Sprintf("large-key-%03d", i)
-			largeWrites[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k), document: []byte(`{"n":1}`)}
-			largeBase[k] = txnSnapBaseline{existed: false}
+			largeSt.staged.setWriteString(k, txnStagedWrite{op: txnOpPut, docID: []byte(k), document: []byte(`{"n":1}`)})
+			largeSt.staged.captureBaselineString(k, txnSnapBaseline{existed: false})
 		}
-		smallWrites := make(map[string]txnStagedWrite, 4)
-		smallBase := make(map[string]txnSnapBaseline, 4)
+		smallSt := &txnCollectionState{name: "b_small", hasWrites: true}
 		for i := 0; i < 4; i++ {
 			k := fmt.Sprintf("small-key-%03d", i)
-			smallWrites[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k), document: []byte(`{"n":2}`)}
-			smallBase[k] = txnSnapBaseline{existed: false}
+			smallSt.staged.setWriteString(k, txnStagedWrite{op: txnOpPut, docID: []byte(k), document: []byte(`{"n":2}`)})
+			smallSt.staged.captureBaselineString(k, txnSnapBaseline{existed: false})
 		}
 		txDesc := &Transaction{
 			collections: map[string]*txnCollectionState{
-				"a_large": {name: "a_large", hasWrites: true, writes: largeWrites, snapBaseline: largeBase},
-				"b_small": {name: "b_small", hasWrites: true, writes: smallWrites, snapBaseline: smallBase},
+				"a_large": largeSt,
+				"b_small": smallSt,
 			},
 		}
 		prepDesc := txDesc.prepareNativeCommitLocked()
@@ -1425,21 +1402,13 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 			releaseNativeCommitPrep(prepDesc)
 			t.Fatalf("unexpected descending batches: %+v", prepDesc.batches)
 		}
-		if cap(prepDesc.sortedKeys) < 64 {
+		if prepDesc.lastSortComparisons != 0 {
 			releaseNativeCommitPrep(prepDesc)
-			t.Fatalf("expected sortedKeys cap >= 64, got %d", cap(prepDesc.sortedKeys))
-		}
-		for i, s := range prepDesc.sortedKeys[:cap(prepDesc.sortedKeys)] {
-			if s != "" {
-				releaseNativeCommitPrep(prepDesc)
-				t.Fatalf("stale docKey retained in sortedKeys[%d] after prepareNativeCommitLocked: %q", i, s)
-			}
+			t.Fatalf("expected 0 sort comparisons for strictly sorted keys, got %d", prepDesc.lastSortComparisons)
 		}
 		releaseNativeCommitPrep(prepDesc)
-		for i, s := range prepDesc.sortedKeys[:cap(prepDesc.sortedKeys)] {
-			if s != "" {
-				t.Fatalf("stale docKey retained in sortedKeys[%d] after releaseNativeCommitPrep: %q", i, s)
-			}
+		if len(prepDesc.sortedItems) != 0 {
+			t.Fatalf("expected sortedItems len 0 after releaseNativeCommitPrep, got %d", len(prepDesc.sortedItems))
 		}
 	}
 
@@ -1460,10 +1429,11 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 
 func BenchmarkW10_3_RecordCommittedKeysBatch1024(b *testing.B) {
 	const nKeys = 1024
-	writes := make(map[string]txnStagedWrite, nKeys)
+	var stagedBench txnStagedTable
+	stagedBench.ensure(nKeys, nil, nil, nil)
 	for i := 0; i < nKeys; i++ {
 		k := fmt.Sprintf("bench-key-%06d", i)
-		writes[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k)}
+		stagedBench.setWriteString(k, txnStagedWrite{op: txnOpPut, docID: []byte(k)})
 	}
 
 	b.Run("WithOlderActiveTxn", func(b *testing.B) {
@@ -1490,7 +1460,7 @@ func BenchmarkW10_3_RecordCommittedKeysBatch1024(b *testing.B) {
 			startSeq:    1,
 			commitState: cs,
 			collections: map[string]*txnCollectionState{
-				"bench": {name: "bench", hasWrites: true, writes: writes},
+				"bench": {name: "bench", hasWrites: true, staged: stagedBench},
 			},
 		}
 		mgr.activeTxnCount.Add(1)
@@ -1535,7 +1505,7 @@ func BenchmarkW10_3_RecordCommittedKeysBatch1024(b *testing.B) {
 			startSeq:    1,
 			commitState: cs,
 			collections: map[string]*txnCollectionState{
-				"bench": {name: "bench", hasWrites: true, writes: writes},
+				"bench": {name: "bench", hasWrites: true, staged: stagedBench},
 			},
 		}
 		mgr.activeTxnCount.Add(1)
@@ -1584,30 +1554,18 @@ func BenchmarkW10_3_RecordLockedReadDocBatch1024(b *testing.B) {
 }
 
 func BenchmarkW10_3_PrepareNativeCommitLocked2Col3Keys(b *testing.B) {
+	ordSt := &txnCollectionState{name: "orders", hasWrites: true}
+	ordSt.staged.setWriteString("ord-100", txnStagedWrite{op: txnOpPut, docID: []byte("ord-100"), document: []byte(`{"id":100}`)})
+	ordSt.staged.setWriteString("ord-101", txnStagedWrite{op: txnOpPut, docID: []byte("ord-101"), document: []byte(`{"id":101}`)})
+	ordSt.staged.captureBaselineString("ord-100", txnSnapBaseline{existed: false})
+	ordSt.staged.captureBaselineString("ord-101", txnSnapBaseline{existed: true})
+	acctSt := &txnCollectionState{name: "accounts", hasWrites: true}
+	acctSt.staged.setWriteString("acct-042", txnStagedWrite{op: txnOpPut, docID: []byte("acct-042"), document: []byte(`{"bal":50}`)})
+	acctSt.staged.captureBaselineString("acct-042", txnSnapBaseline{existed: true})
 	tx := &Transaction{
 		collections: map[string]*txnCollectionState{
-			"orders": {
-				name:      "orders",
-				hasWrites: true,
-				writes: map[string]txnStagedWrite{
-					"ord-100": {op: txnOpPut, docID: []byte("ord-100"), document: []byte(`{"id":100}`)},
-					"ord-101": {op: txnOpPut, docID: []byte("ord-101"), document: []byte(`{"id":101}`)},
-				},
-				snapBaseline: map[string]txnSnapBaseline{
-					"ord-100": {existed: false},
-					"ord-101": {existed: true},
-				},
-			},
-			"accounts": {
-				name:      "accounts",
-				hasWrites: true,
-				writes: map[string]txnStagedWrite{
-					"acct-042": {op: txnOpPut, docID: []byte("acct-042"), document: []byte(`{"bal":50}`)},
-				},
-				snapBaseline: map[string]txnSnapBaseline{
-					"acct-042": {existed: true},
-				},
-			},
+			"orders":   ordSt,
+			"accounts": acctSt,
 		},
 	}
 

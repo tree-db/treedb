@@ -791,11 +791,11 @@ func TestW8_TxnReplaceBatchParityAndRollback(t *testing.T) {
 		if _, ok := stB.reads["missing_a"]; !ok {
 			t.Fatalf("expected missing key to be recorded in st.reads under Serializable")
 		}
-		if len(stB.writes) != len(stL.writes) {
-			t.Fatalf("writes len mismatch: batch=%d loop=%d", len(stB.writes), len(stL.writes))
+		if stB.staged.writesLen() != stL.staged.writesLen() {
+			t.Fatalf("writes len mismatch: batch=%d loop=%d", stB.staged.writesLen(), stL.staged.writesLen())
 		}
-		for k, wL := range stL.writes {
-			wB, ok := stB.writes[k]
+		stL.staged.forEachWrite(func(k string, wL txnStagedWrite) bool {
+			wB, ok := stB.staged.getWriteString(k)
 			if !ok {
 				t.Fatalf("missing staged write %q in ReplaceBatch", k)
 			}
@@ -805,19 +805,21 @@ func TestW8_TxnReplaceBatchParityAndRollback(t *testing.T) {
 			if wB.document == nil {
 				t.Fatalf("expected non-nil empty slice for %q", k)
 			}
+			return true
+		})
+		if stB.staged.baselinesLen() != stL.staged.baselinesLen() {
+			t.Fatalf("snapBaseline len mismatch: batch=%d loop=%d", stB.staged.baselinesLen(), stL.staged.baselinesLen())
 		}
-		if len(stB.snapBaseline) != len(stL.snapBaseline) {
-			t.Fatalf("snapBaseline len mismatch: batch=%d loop=%d", len(stB.snapBaseline), len(stL.snapBaseline))
-		}
-		for k, bL := range stL.snapBaseline {
-			bB, ok := stB.snapBaseline[k]
+		stL.staged.forEachBaseline(func(k string, bL txnSnapBaseline) bool {
+			bB, ok := stB.staged.getBaselineString(k)
 			if !ok {
 				t.Fatalf("missing snapBaseline %q in ReplaceBatch", k)
 			}
 			if bB.existed != bL.existed || !bytes.Equal(bB.doc, bL.doc) {
 				t.Fatalf("snapBaseline mismatch for %q: batch=%+v loop=%+v", k, bB, bL)
 			}
-		}
+			return true
+		})
 		txL.mu.Unlock()
 		txB.mu.Unlock()
 	})
@@ -860,7 +862,7 @@ func TestW8_TxnReplaceBatchParityAndRollback(t *testing.T) {
 			tx.mu.Unlock()
 			t.Fatalf("expected at least 1 lockedReadCache entry from RC refresh, got %d", len(st.lockedReadCache))
 		}
-		if b := st.snapBaseline[string(lockIDs[0])]; cap(b.doc) >= txnInsertBatchDocChunkBytes {
+		if b, _ := st.staged.getBaselineBytes(lockIDs[0]); cap(b.doc) >= txnInsertBatchDocChunkBytes {
 			tx.mu.Unlock()
 			t.Fatalf("expected tightened docChunk cap < %d for 16 small docs, got cap=%d", txnInsertBatchDocChunkBytes, cap(b.doc))
 		}
@@ -1015,9 +1017,9 @@ func TestW8_TxnReplaceBatchParityAndRollback(t *testing.T) {
 			t.Fatalf("expected ErrCollectionNotFound, got n=%d err=%v", n, err)
 		}
 		tx.mu.Lock()
-		if st := tx.collectionState("items"); st != nil && (len(st.writes) != 0 || len(st.reads) != 0 || len(st.snapBaseline) != 0) {
+		if st := tx.collectionState("items"); st != nil && (st.staged.writesLen() != 0 || len(st.reads) != 0 || st.staged.baselinesLen() != 0) {
 			tx.mu.Unlock()
-			t.Fatalf("validation failure mutated state: writes=%d reads=%d base=%d", len(st.writes), len(st.reads), len(st.snapBaseline))
+			t.Fatalf("validation failure mutated state: writes=%d reads=%d base=%d", st.staged.writesLen(), len(st.reads), st.staged.baselinesLen())
 		}
 		tx.mu.Unlock()
 

@@ -347,10 +347,10 @@ func TestW13_3_InsertBatchDuplicateDetectionAndZeroAlloc(t *testing.T) {
 			// Verify zero partial writes staged.
 			tx.mu.Lock()
 			st := tx.collectionState("batch_col")
-			if st != nil && len(st.writes) != 0 {
+			if st != nil && st.staged.writesLen() != 0 {
 				tx.mu.Unlock()
 				_ = tx.Abort()
-				t.Fatalf("n=%d staged %d partial writes on duplicate error", n, len(st.writes))
+				t.Fatalf("n=%d staged %d partial writes on duplicate error", n, st.staged.writesLen())
 			}
 			tx.mu.Unlock()
 			_ = tx.Abort()
@@ -397,8 +397,7 @@ func TestW13_3_InsertBatchDuplicateDetectionAndZeroAlloc(t *testing.T) {
 	allocs := testing.AllocsPerRun(50, func() {
 		txWarm.mu.Lock()
 		st := txWarm.collectionState("batch_col")
-		clear(st.writes)
-		clear(st.snapBaseline)
+		st.staged.clearKeepCap()
 		txWarm.docCloneSlabOff = 0
 		txWarm.mu.Unlock()
 		if err := txWarm.InsertBatch("batch_col", probeID, probeDoc); err != nil {
@@ -450,17 +449,17 @@ func TestW13_3_UpdateCallbackMutationSafetyAndHotScratchIsolation(t *testing.T) 
 	}
 	tx1.mu.Lock()
 	st1 := tx1.collectionState("upd_col")
-	if got := st1.snapBaseline["u1"].doc; !bytes.Equal(got, origDoc) {
+	if b, _ := st1.staged.getBaselineString("u1"); !bytes.Equal(b.doc, origDoc) {
 		tx1.mu.Unlock()
 		_ = tx1.Abort()
 		_ = tx2.Abort()
-		t.Fatalf("snapBaseline corrupted by callback mutation: got %q want %q", got, origDoc)
+		t.Fatalf("snapBaseline corrupted by callback mutation: got %q want %q", b.doc, origDoc)
 	}
-	if got := st1.writes["u1"].priorDocument; !bytes.Equal(got, origDoc) {
+	if w, _ := st1.staged.getWriteString("u1"); !bytes.Equal(w.priorDocument, origDoc) {
 		tx1.mu.Unlock()
 		_ = tx1.Abort()
 		_ = tx2.Abort()
-		t.Fatalf("priorDocument corrupted by callback mutation: got %q want %q", got, origDoc)
+		t.Fatalf("priorDocument corrupted by callback mutation: got %q want %q", w.priorDocument, origDoc)
 	}
 	tx1.mu.Unlock()
 

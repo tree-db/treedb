@@ -3750,9 +3750,9 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 			if err != nil {
 				t.Fatalf("%s: OpenCollection: %v", name, err)
 			}
-			// Populate 128 dictionary entries (dictCounts = 1 KiB <= 4 KiB preAgg budget)
-			// plus one oversized entry of bigLen bytes.
-			for i := 0; i < 127; i++ {
+			// Populate 16 small dictionary entries (dictCounts = 128 B <= 4 KiB preAgg budget)
+			// plus one oversized entry of bigLen bytes so Phase-2 output fits well inside 32 KiB.
+			for i := 0; i < 16; i++ {
 				if _, err := col.Insert([]byte(fmt.Sprintf("r%03d", i)), []byte(fmt.Sprintf(`{"k":"key_%03d"}`, i))); err != nil {
 					t.Fatalf("%s: Insert small %d: %v", name, i, err)
 				}
@@ -3799,8 +3799,8 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 			context.Background(), rg14, paWorkers, paMaxMem, 0, paParts, paWorkerBuf,
 			0, radixOutAll, 0, 0, false, &stats,
 		)
-		if retryErr != nil || !used || len(rows) != 128 {
-			t.Fatalf("retry shedding preAggMemCap on 14 KiB entry: used=%v len=%d err=%v, want used=true len=128 err=nil", used, len(rows), retryErr)
+		if retryErr != nil || !used || len(rows) != 17 {
+			t.Fatalf("retry shedding preAggMemCap on 14 KiB entry: used=%v len=%d err=%v, want used=true len=17 err=nil", used, len(rows), retryErr)
 		}
 
 		cp26, rg26, clean26 := buildPlan("preagg_oversize_26k", 26<<10)

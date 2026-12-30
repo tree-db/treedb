@@ -819,6 +819,7 @@ func collectionVectorIndexPreparedQuantizedAssetShareable(status columnVectorGra
 	case QuantizedVectorCodecScalarU8,
 		QuantizedVectorCodecFloat16,
 		QuantizedVectorCodecBFloat16,
+		QuantizedVectorCodecScaledBFloat16,
 		QuantizedVectorCodecFP8E4M3:
 		return true
 	case QuantizedVectorCodecSQ4:

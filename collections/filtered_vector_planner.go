@@ -84,6 +84,8 @@ func filteredVectorScoreBytesPerVec(def VectorIndexDefinition, queryMode columnV
 		return dims, true
 	case QuantizedVectorCodecFloat16, QuantizedVectorCodecBFloat16:
 		return dims * 2, true
+	case QuantizedVectorCodecScaledBFloat16:
+		return dims*2 + 4, true
 	case QuantizedVectorCodecSQ4:
 		b := (dims + 1) / 2
 		if b < 4 {

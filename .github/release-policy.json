@@ -830,6 +830,7 @@
     "treedb.dev/internal/nativewire": 1,
     "treedb.dev/internal/node": 1,
     "treedb.dev/internal/ordinalset": 1,
+    "treedb.dev/internal/submatcher": 1,
     "treedb.dev/internal/outerleaf": 1,
     "treedb.dev/internal/pager": 1,
     "treedb.dev/internal/powerlosscert": 1,

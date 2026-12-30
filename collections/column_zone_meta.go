@@ -5943,6 +5943,7 @@ func collectColumnPartStage2PrefetchRanges(
 		allowHeaderCache,
 		nil,
 		false,
+		nil,
 		dst,
 	)
 }
@@ -5958,6 +5959,7 @@ func collectColumnPartStage2PrefetchRangesWithCachedHeader(
 	allowHeaderCache bool,
 	cachedSnap *columnPartHeaderCacheSnapshot,
 	cachedHeaderOnly bool,
+	lightDictCols map[string]struct{},
 	dst []columnAssetByteRange,
 ) []columnAssetByteRange {
 	var (
@@ -6050,6 +6052,11 @@ func collectColumnPartStage2PrefetchRangesWithCachedHeader(
 				addContractSec(metaSec)
 			}
 			for _, colName := range projectedCols {
+				if lc.HasDictLengths && lightDictCols != nil {
+					if _, isLight := lightDictCols[colName]; isLight {
+						continue
+					}
+				}
 				if colLC, ok := lc.Columns[colName]; ok && colLC.HasDictionary {
 					addContractSec(colLC.Dictionary)
 				}

@@ -2276,6 +2276,7 @@ func TestColumnColdExactWillNeedAndStage2Scoping(t *testing.T) {
 		// Capture exact payload_big ranges across all parts and pre-warm ONLY
 		// headers so Stage 2 lookahead is eligible to fire during the scan.
 		payloadRanges := make([]columnAssetByteRange, 0, len(view.TypedColumnPartRefs))
+		filterRanges := make([]columnAssetByteRange, 0, len(view.TypedColumnPartRefs))
 		partImgs := make([]typedcolumn.ColumnPartImage, 0, len(view.TypedColumnPartRefs))
 		{
 			rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(rootDir, view.AssetNamespace, ColumnAssetReadIntegrityVerify)
@@ -2298,10 +2299,19 @@ func TestColumnColdExactWillNeedAndStage2Scoping(t *testing.T) {
 					_ = rc.close()
 					t.Fatalf("missing payload_big section")
 				}
+				fSec, fOk := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, "filter_str")
+				if !fOk || fSec.Length <= 0 {
+					_ = rc.close()
+					t.Fatalf("missing filter_str section")
+				}
 				partImgs = append(partImgs, img)
 				payloadRanges = append(payloadRanges, columnAssetByteRange{
 					off:    pr.Ref.Offset + int64(sec.Offset),
 					length: int64(sec.Length),
+				})
+				filterRanges = append(filterRanges, columnAssetByteRange{
+					off:    pr.Ref.Offset + int64(fSec.Offset),
+					length: int64(fSec.Length),
 				})
 			}
 			_ = rc.close()
@@ -2341,12 +2351,107 @@ func TestColumnColdExactWillNeedAndStage2Scoping(t *testing.T) {
 		if stats.PartsPruned != int64(len(view.TypedColumnPartRefs)) {
 			t.Fatalf("expected all %d parts pruned, got stats=%+v", len(view.TypedColumnPartRefs), stats)
 		}
-		for _, pr := range payloadRanges {
-			for _, ev := range advised {
-				if ev.off == pr.off && ev.length == pr.length {
-					t.Fatalf("PreFilterGranule scan must NOT advise payload_big exact range [%d:%d] when rejected", pr.off, pr.off+pr.length)
+		// Reject any half-open overlap with payload_big (excluding Stage 1's
+		// part-boundary prefix/tail hints), and verify filter_str was advised
+		// deterministically by Stage 2 or demand read.
+		isStage1Hint := func(ev columnAssetByteRange) bool {
+			for _, pr := range view.TypedColumnPartRefs {
+				if ev.off == pr.Ref.Offset && ev.length <= columnLookaheadMetaPrefixBytes+columnAssetMadviseCoalesceGapBytes+columnLookaheadMetaTailBytes {
+					return true
+				}
+				if ev.off+ev.length == pr.Ref.Offset+pr.Ref.Length && ev.length <= columnLookaheadMetaTailBytes {
+					return true
 				}
 			}
+			return false
+		}
+		sawFilter := false
+		for _, ev := range advised {
+			if isStage1Hint(ev) {
+				continue
+			}
+			for _, fr := range filterRanges {
+				if ev.off < fr.off+fr.length && fr.off < ev.off+ev.length {
+					sawFilter = true
+				}
+			}
+			for _, pr := range payloadRanges {
+				if ev.off < pr.off+pr.length && pr.off < ev.off+ev.length {
+					t.Fatalf("PreFilterGranule scan must NOT advise overlapping payload_big range [%d:%d] (got event [%d:%d])", pr.off, pr.off+pr.length, ev.off, ev.off+ev.length)
+				}
+			}
+		}
+		if !sawFilter {
+			t.Fatalf("expected at least one filter_str range advised outside Stage 1 hints, got events=%+v", advised)
+		}
+	})
+
+	t.Run("Stage2ExcludesDLENCoveredLightDicts", func(t *testing.T) {
+		if !i2MmapPoolPlatformSupportsMmap() {
+			t.Skip("mmap-backed Stage 2 lookahead requires platform mmap support")
+		}
+		cols := []ColumnStoreColumn{
+			{Name: "full_col", Path: "full_col", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+			{Name: "light_col", Path: "light_col", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		}
+		col, d, cleanup := openColdV4TestCollection(t, "stage2_dlen_light_dict", cols, nil, ColumnRetainedPayloadNone)
+		defer cleanup()
+
+		const n = 200
+		ids := make([][]byte, n)
+		docs := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			ids[i] = []byte(fmt.Sprintf("r%04d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"full_col":"f%03d","light_col":"l%03d_%s"}`, i%40, i%40, strings.Repeat("x", 32)))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		defer closeView()
+		ref := view.TypedColumnPartRefs[0].Ref
+		rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(view.ColumnAssetRootDir, view.AssetNamespace, ColumnAssetReadIntegrityCachedVerify)
+		if err != nil {
+			t.Fatalf("read cache: %v", err)
+		}
+		defer func() { _ = rc.close() }()
+		rc.returnViews = true
+		pview, usedLazy, err := rc.acquireProjectedMappedView(ref)
+		if err != nil || !usedLazy {
+			t.Fatalf("acquireProjectedMappedView: usedLazy=%v err=%v", usedLazy, err)
+		}
+		img, err := typedcolumn.ParseColumnPartImage(pview.raw)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		lc, err := verifyColumnPartMetadataSections(&rc, ref, pview, img, true, true)
+		if err != nil || lc == nil || !lc.HasDictIndexHeader || !lc.HasDictLengths {
+			t.Fatalf("expected v4 indexed dict + DLEN metadata, lc=%v err=%v", lc, err)
+		}
+		fullDict := lc.Columns["full_col"].Dictionary
+		lightDict := lc.Columns["light_col"].Dictionary
+		cleanRoot := filepath.Clean(d.ColumnAssetRootDir())
+		lightSet := map[string]struct{}{"light_col": {}}
+		ranges := collectColumnPartStage2PrefetchRangesWithCachedHeader(
+			&rc, ref, pview, []string{"full_col", "light_col"}, true, 8<<20, cleanRoot, true, nil, false, lightSet, nil,
+		)
+		foundFull, foundLight := false, false
+		for _, r := range ranges {
+			if r.off == ref.Offset+int64(fullDict.Offset) && r.length == int64(fullDict.Length) {
+				foundFull = true
+			}
+			if r.off == ref.Offset+int64(lightDict.Offset) && r.length == int64(lightDict.Length) {
+				foundLight = true
+			}
+		}
+		if !foundFull {
+			t.Fatalf("expected full_col dict block advised in Stage 2, ranges=%+v", ranges)
+		}
+		if foundLight {
+			t.Fatalf("expected DLEN-covered light_col dict block excluded in Stage 2, ranges=%+v", ranges)
 		}
 	})
 }

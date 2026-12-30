@@ -6052,12 +6052,16 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if shortCircuit.Valid {
 			t.Fatalf("shortCircuit = %q, want NULL", shortCircuit.String)
 		}
-		var directObjWhen, inlineObjWhen int64
+		var directObjWhen int64
+		var inlineObjWhen, projObjWhen string
 		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.obj.when'), JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj'), '$.when') FROM ar_bson_nest`).Scan(&directObjWhen, &inlineObjWhen); err != nil {
 			t.Fatalf("direct vs inline obj.when: %v", err)
 		}
-		if directObjWhen != dtMs || inlineObjWhen != dtMs {
-			t.Fatalf("direct vs inline obj.when = (%d, %d), want (%d, %d)", directObjWhen, inlineObjWhen, dtMs, dtMs)
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(sub.o, '$.when') FROM (SELECT JSON_EXTRACT(_doc, '$.obj') AS o FROM ar_bson_nest) AS sub`).Scan(&projObjWhen); err != nil {
+			t.Fatalf("projected obj.when: %v", err)
+		}
+		if directObjWhen != dtMs || inlineObjWhen != projObjWhen || !strings.Contains(inlineObjWhen, "2024-03-09T") {
+			t.Fatalf("direct/inline/projected obj.when = (%d, %q, %q), want (%d, parity $date object)", directObjWhen, inlineObjWhen, projObjWhen, dtMs)
 		}
 		var inlineObjWhenDate, projObjWhenDate string
 		if err := db.QueryRow(`SELECT JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj'), '$.when.$date') FROM ar_bson_nest`).Scan(&inlineObjWhenDate); err != nil {
@@ -6678,15 +6682,15 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if gotDeepDate != "2023-11-14T22:13:20Z" {
 			t.Fatalf("3-level nested BSON JSON_EXTRACT got %q, want 2023-11-14T22:13:20Z", gotDeepDate)
 		}
-		var gotChainedScalarDate stdsql.NullString
+		var gotChainedScalarDate string
 		if err := db.QueryRow(`
 			SELECT JSON_EXTRACT(JSON_EXTRACT(JSON_EXTRACT(_doc, '$.a'), '$.ts'), '$.$date')
 			FROM ar_deep_bson_extract
 		`).Scan(&gotChainedScalarDate); err != nil {
-			t.Fatalf("3-level chained scalar DateTime JSON_EXTRACT failed: %v", err)
+			t.Fatalf("3-level container-selected DateTime JSON_EXTRACT failed: %v", err)
 		}
-		if gotChainedScalarDate.Valid {
-			t.Fatalf("3-level chained scalar DateTime JSON_EXTRACT got %q, want NULL", gotChainedScalarDate.String)
+		if gotChainedScalarDate != "2023-11-14T22:13:20Z" {
+			t.Fatalf("3-level container-selected DateTime JSON_EXTRACT got %q, want 2023-11-14T22:13:20Z", gotChainedScalarDate)
 		}
 		var gotShortCircuit stdsql.NullString
 		if err := db.QueryRow(`

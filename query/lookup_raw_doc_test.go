@@ -980,8 +980,8 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if vals[0].Kind != query.KindInt64 || vals[0].I64 != int64(ts) {
 			t.Fatalf("direct_ts = %v (kind=%v), want int64(%d)", vals[0], vals[0].Kind, ts)
 		}
-		if vals[1].Kind != query.KindInt64 || vals[1].I64 != int64(ts) {
-			t.Fatalf("nested_ts = %v (kind=%v), want int64(%d) matching direct_ts", vals[1], vals[1].Kind, ts)
+		if vals[1].Kind != query.KindObject {
+			t.Fatalf("nested_ts = %v (kind=%v), want Object({$date:...}) matching projected container semantics", vals[1], vals[1].Kind)
 		}
 		if vals[2].Kind != query.KindString || !strings.HasPrefix(vals[2].AsString(), "2023-11-14T") {
 			t.Fatalf("nested_ts_ext = %v (kind=%v), want ISO date string", vals[2], vals[2].Kind)
@@ -3344,6 +3344,93 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 		if resDC.Rows[0].Values[1].Kind != query.KindString || resDC.Rows[0].Values[1].AsString() != "42.5" {
 			t.Fatalf("SQL chained Decimal128(\"42.5\") -> $numberDecimal = %+v, want \"42.5\"", resDC.Rows[0].Values[1])
+		}
+
+		// (au) PRRT_kwDOWSOVKs7Ke3Un: Capped vs uncapped SQL lookup on BSON CodeWithScope
+		//      with int32 in $scope must produce identical relaxed Extended JSON numbers
+		//      (not canonical $numberInt wrapper under MaxMemoryBytes).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_cws_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_cws_lk_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_cws_lk_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_cws_lk_right: %v", err)
+		}
+		cwsL, _ := mgr.OpenCollection("ar_cws_lk_left")
+		cwsR, _ := mgr.OpenCollection("ar_cws_lk_right")
+		cwsLDoc, _ := bson.Marshal(bson.D{{Key: "fk", Value: "k1"}})
+		cwsRDoc, _ := bson.Marshal(bson.D{
+			{Key: "fk", Value: "k1"},
+			{Key: "fn", Value: bson.CodeWithScope{Code: "function(){return x;}", Scope: bson.D{{Key: "x", Value: int32(7)}}}},
+		})
+		_, _ = cwsL.Insert([]byte("l1"), cwsLDoc)
+		_, _ = cwsR.Insert([]byte("r1"), cwsRDoc)
+		cwsPlan := query.QueryPlan{
+			CollectionName: "ar_cws_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_cws_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{{Name: "x", Expr: query.Field("r.fn.$scope.x")}},
+		}
+		cpCWSUncapped, err := query.Compile(cwsL, mgr, cwsPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile cws uncapped: %v", err)
+		}
+		resCWSUncapped, err := cpCWSUncapped.Execute(ctx)
+		if err != nil || len(resCWSUncapped.Rows) != 1 || resCWSUncapped.Rows[0].Values[0].Kind != query.KindInt64 || resCWSUncapped.Rows[0].Values[0].I64 != 7 {
+			t.Fatalf("uncapped CodeWithScope $scope.x = (%+v, %v), want Int64(7)", resCWSUncapped, err)
+		}
+		cpCWSCapped, err := query.Compile(cwsL, mgr, cwsPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL, MaxMemoryBytes: 16 << 10})
+		if err != nil {
+			t.Fatalf("Compile cws capped: %v", err)
+		}
+		resCWSCapped, err := cpCWSCapped.Execute(ctx)
+		if err != nil || len(resCWSCapped.Rows) != 1 || resCWSCapped.Rows[0].Values[0].Kind != query.KindInt64 || resCWSCapped.Rows[0].Values[0].I64 != 7 {
+			t.Fatalf("capped CodeWithScope $scope.x = (%+v, %v), want Int64(7) matching uncapped", resCWSCapped, err)
+		}
+
+		// (av) Codex PRRT_kwDOWSOVKs7Ke3LE: SQL JSON_EXTRACT(JSON_EXTRACT(_doc,'$.a'),'$.ts')
+		//      on BSON a:{ts:DateTime} returns {"$date":...} matching projected container semantics.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_cont_dt",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_cont_dt: %v", err)
+		}
+		cdCol, _ := mgr.OpenCollection("ar_bson_cont_dt")
+		cdRaw, _ := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "a", Value: bson.D{{Key: "ts", Value: bson.DateTime(1700000000000)}}},
+		})
+		_, _ = cdCol.Insert([]byte("c1"), cdRaw)
+		cdPlan := query.QueryPlan{
+			CollectionName: "ar_bson_cont_dt",
+			PostProject: []query.NamedExpr{
+				{
+					Name: "chained_obj",
+					Expr: query.Call("JSON_EXTRACT",
+						query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.a"))),
+						query.Lit(query.StringValue("$.ts")),
+					),
+				},
+			},
+		}
+		cpCD, err := query.Compile(cdCol, mgr, cdPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile cdPlan: %v", err)
+		}
+		resCD, err := cpCD.Execute(ctx)
+		if err != nil || len(resCD.Rows) != 1 || resCD.Rows[0].Values[0].Kind != query.KindObject {
+			t.Fatalf("SQL JSON_EXTRACT(JSON_EXTRACT(_doc,'$.a'),'$.ts') = (%+v, %v), want Object({$date:...})", resCD, err)
 		}
 	})
 }

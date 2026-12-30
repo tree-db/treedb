@@ -2533,16 +2533,13 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			func(delta int64) { _ = chargeShared(-delta) },
 		)
 		reclaimIdleRowArena = func() bool {
-			reclaimed := false
-			if docBufCharged > 0 {
-				releaseRowDocBuf()
-				reclaimed = true
-			}
+			// Mid-row reclaim must only release idle RowArena storage; never
+			// drop scratch.DocBuf while RowMeta.Document may still reference it.
 			if scratch.RowArena.hasEmptyRetainedChunk() {
 				scratch.RowArena.Release()
-				reclaimed = true
+				return true
 			}
-			return reclaimed
+			return false
 		}
 	}
 	var scratchReleased bool
@@ -2986,6 +2983,22 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 				for ci := 0; ci < numOutCols; ci++ {
 					slot := directSlots[ci]
 					if slot >= 0 {
+						if extra := ValueApproxBytes(scratch.Tuple[slot]) - valueElemSize; extra > 0 {
+							rowBytes += extra
+						}
+					}
+				}
+				if useVisitor {
+					if err := chargeShared(rowBytes); err != nil {
+						return false, err
+					}
+				} else if maxMem > 0 && outMem+rowBytes > maxMem {
+					return false, ErrMemoryLimitExceeded
+				}
+				outMem += rowBytes
+				for ci := 0; ci < numOutCols; ci++ {
+					slot := directSlots[ci]
+					if slot >= 0 {
 						// r.Values from VisitRowsWithIndexes are borrowed; clone them
 						// (and also clone values written into scratch.RowArena).
 						v := scratch.Tuple[slot]
@@ -2993,9 +3006,6 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 							v = CloneValueOwned(v)
 						}
 						vals[ci] = v
-						if extra := ValueApproxBytes(v) - valueElemSize; extra > 0 {
-							rowBytes += extra
-						}
 					}
 				}
 			} else {
@@ -3004,19 +3014,22 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 					if err != nil {
 						return false, err
 					}
-					vals[pi] = CloneValueOwned(v)
-					if extra := ValueApproxBytes(vals[pi]) - valueElemSize; extra > 0 {
+					vals[pi] = v
+					if extra := ValueApproxBytes(v) - valueElemSize; extra > 0 {
 						rowBytes += extra
 					}
 				}
-			}
-			outMem += rowBytes
-			if useVisitor {
-				if err := chargeShared(rowBytes); err != nil {
-					return false, err
+				if useVisitor {
+					if err := chargeShared(rowBytes); err != nil {
+						return false, err
+					}
+				} else if maxMem > 0 && outMem+rowBytes > maxMem {
+					return false, ErrMemoryLimitExceeded
 				}
-			} else if maxMem > 0 && outMem > maxMem {
-				return false, ErrMemoryLimitExceeded
+				outMem += rowBytes
+				for pi := range cp.postProject {
+					vals[pi] = CloneValueOwned(vals[pi])
+				}
 			}
 			var rowID []byte
 			if !cp.opts.OmitRowID {
@@ -3080,19 +3093,23 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			}
 			scratch.Tuple[pp.slotIdx] = v
 		}
-		tup := make([]Value, cp.totalRowSlots)
 		var rowBytes int64 = int64(len(r.ID)) + int64(cp.totalRowSlots)*valueElemSize
-		for ti := range tup {
-			tup[ti] = CloneValueOwned(scratch.Tuple[ti])
-			rowBytes += ValueApproxBytes(tup[ti])
+		for ti := 0; ti < cp.totalRowSlots; ti++ {
+			if extra := ValueApproxBytes(scratch.Tuple[ti]) - valueElemSize; extra > 0 {
+				rowBytes += extra
+			}
 		}
-		stagedMem += rowBytes
 		if useVisitor {
 			if err := chargeShared(rowBytes); err != nil {
 				return false, err
 			}
-		} else if maxMem > 0 && stagedMem > maxMem {
+		} else if maxMem > 0 && stagedMem+rowBytes > maxMem {
 			return false, ErrMemoryLimitExceeded
+		}
+		stagedMem += rowBytes
+		tup := make([]Value, cp.totalRowSlots)
+		for ti := range tup {
+			tup[ti] = CloneValueOwned(scratch.Tuple[ti])
 		}
 		staged = append(staged, stagedRow{id: bytes.Clone(r.ID), tuple: tup})
 		scratch.RowArena.Reset()

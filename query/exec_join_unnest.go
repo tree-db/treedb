@@ -580,7 +580,7 @@ func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena
 			budget.releaseBytes(wrapEst)
 			return Value{}, ErrMemoryLimitExceeded
 		}
-		extJSON, mErr = collections.AppendBSONExtJSONWithMaxBytes(nil, bson.Raw(wrapped), rem)
+		extJSON, mErr = collections.AppendBSONRelaxedExtJSONWithMaxBytes(nil, bson.Raw(wrapped), rem)
 		if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
 			budget.releaseBytes(wrapEst)
 			return Value{}, ErrMemoryLimitExceeded
@@ -666,6 +666,71 @@ func extractLookupStructuredFieldValue(
 	return extractLookupStructuredFieldValueBounded(format, rawDoc, fieldPath, mat, scratch, decodeExtJSON, nil)
 }
 
+func resolveStructuredJSONPathRawBytes(jsonDoc []byte, parts []string) ([]byte, jsonparser.ValueType, bool, error) {
+	needsObjectWalk := false
+	for _, seg := range parts {
+		if (len(seg) >= 2 && seg[0] == '[' && seg[len(seg)-1] == ']') || strings.ContainsAny(seg, `\"`) {
+			needsObjectWalk = true
+			break
+		}
+	}
+	if !needsObjectWalk {
+		val, dt, _, err := jsonparser.Get(jsonDoc, parts...)
+		if err != nil {
+			if err == jsonparser.KeyPathNotFoundError {
+				return nil, jsonparser.NotExist, false, nil
+			}
+			return nil, jsonparser.NotExist, false, err
+		}
+		return val, dt, true, nil
+	}
+	cur := jsonDoc
+	dt := jsonparser.Object
+	for _, seg := range parts {
+		if dt != jsonparser.Object {
+			return nil, jsonparser.NotExist, false, nil
+		}
+		if (len(seg) >= 2 && seg[0] == '[' && seg[len(seg)-1] == ']') || strings.ContainsAny(seg, `\"`) {
+			var foundVal []byte
+			var foundType jsonparser.ValueType
+			found := false
+			err := jsonparser.ObjectEach(cur, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+				k := string(key)
+				if bytes.IndexByte(key, '\\') >= 0 {
+					if u, uErr := jsonparser.Unescape(key, nil); uErr == nil {
+						k = string(u)
+					}
+				}
+				if k == seg {
+					foundVal = value
+					foundType = dataType
+					found = true
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, jsonparser.NotExist, false, err
+			}
+			if !found {
+				return nil, jsonparser.NotExist, false, nil
+			}
+			cur = foundVal
+			dt = foundType
+		} else {
+			val, vdt, _, err := jsonparser.Get(cur, seg)
+			if err != nil {
+				if err == jsonparser.KeyPathNotFoundError {
+					return nil, jsonparser.NotExist, false, nil
+				}
+				return nil, jsonparser.NotExist, false, err
+			}
+			cur = val
+			dt = vdt
+		}
+	}
+	return cur, dt, true, nil
+}
+
 func extractLookupStructuredFieldValueBounded(
 	format collections.DocumentFormat,
 	rawDoc []byte,
@@ -675,17 +740,6 @@ func extractLookupStructuredFieldValueBounded(
 	decodeExtJSON bool,
 	budget *lookupMemBudget,
 ) (Value, error) {
-	if format != collections.DocumentFormatBSON {
-		v, err := extractStructuredFieldValue(format, rawDoc, fieldPath, mat, scratch, decodeExtJSON)
-		if err != nil {
-			return Value{}, err
-		}
-		owned := CloneValueOwned(v)
-		if err := budget.chargeBytes(ValueApproxBytes(owned)); err != nil {
-			return Value{}, err
-		}
-		return owned, nil
-	}
 	if len(rawDoc) == 0 {
 		return MissingValue(), nil
 	}
@@ -695,6 +749,57 @@ func extractLookupStructuredFieldValueBounded(
 	}
 	if len(parts) == 0 {
 		return MissingValue(), nil
+	}
+	if format != collections.DocumentFormatBSON {
+		jsonDoc := rawDoc
+		var tplReserved int64
+		if format == collections.DocumentFormatTemplateV1 && rawDoc[0] != '{' {
+			if mat == nil {
+				return NullValue(), nil
+			}
+			var mErr error
+			if budget != nil {
+				rem := budget.remBytes()
+				if rem <= 0 {
+					return Value{}, ErrMemoryLimitExceeded
+				}
+				scratch.JSONBuf, mErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.JSONBuf[:0], rawDoc, rem)
+				if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+					scratch.JSONBuf = nil
+					return Value{}, ErrMemoryLimitExceeded
+				}
+			} else {
+				scratch.JSONBuf, mErr = mat.MaterializeJSONInto(scratch.JSONBuf[:0], rawDoc)
+			}
+			if mErr != nil {
+				if budget != nil {
+					scratch.JSONBuf = nil
+				}
+				return Value{}, mErr
+			}
+			jsonDoc = scratch.JSONBuf
+			if budget != nil {
+				tplReserved = int64(cap(scratch.JSONBuf))
+				if cErr := budget.chargeBytes(tplReserved); cErr != nil {
+					scratch.JSONBuf = nil
+					return Value{}, cErr
+				}
+				defer func() {
+					scratch.JSONBuf = nil
+					budget.releaseBytes(tplReserved)
+				}()
+			} else {
+				defer func() { scratch.JSONBuf = jsonDoc[:0] }()
+			}
+		}
+		rawVal, dt, found, rErr := resolveStructuredJSONPathRawBytes(jsonDoc, parts)
+		if rErr != nil {
+			return Value{}, rErr
+		}
+		if !found {
+			return MissingValue(), nil
+		}
+		return parseJSONParserValueCharged(rawVal, dt, decodeExtJSON, budget)
 	}
 	rv, err := bsoncore.Document(rawDoc).LookupErr(parts...)
 	if err != nil {

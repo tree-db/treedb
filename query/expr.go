@@ -1736,8 +1736,9 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 		return NullValue(), nil
 	}
 	var (
-		val     Value
-		haveVal bool
+		val           Value
+		haveVal       bool
+		fromContainer bool
 	)
 	if len(suffix) > 0 {
 		val, err = extractRawBSONScalarExtJSON(cur, suffix, arena)
@@ -1791,10 +1792,24 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 		if strings.HasPrefix(stepPath[0], "$") {
 			switch cur.Type {
 			case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
-			case bsoncore.TypeDateTime, bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeBoolean:
-				// In SQL mode, an intermediate JSON_EXTRACT of a DateTime/int/bool
-				// yields a native SQL scalar (e.g. epoch-ms Int64), not an Extended JSON
-				// wrapper object; match projected-slot evaluation by returning NULL.
+			case bsoncore.TypeDateTime:
+				// A DateTime extracted directly from _doc projects as SQL Int64
+				// (no $date wrapper), whereas a DateTime inside a previously
+				// selected container projects as an Extended JSON {"$date":...}
+				// wrapper in bsonCoreValueToRawExtractValue.
+				if mongoMode || fromContainer {
+					val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
+					if err != nil {
+						return Value{}, err
+					}
+					haveVal = true
+					continue
+				}
+				return NullValue(), nil
+			case bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeBoolean:
+				// In SQL mode, an intermediate JSON_EXTRACT of an int/bool
+				// yields a native SQL scalar, not an Extended JSON wrapper object;
+				// match projected-slot evaluation by returning NULL.
 				if mongoMode {
 					val, err = extractRawBSONScalarExtJSON(cur, stepPath, arena)
 					if err != nil {
@@ -1848,6 +1863,7 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 				return NullValue(), nil
 			}
 			if len(nextSuffix) == 0 {
+				fromContainer = true
 				cur = nextCur
 				continue
 			}
@@ -1889,6 +1905,9 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 	}
 	if haveVal {
 		return val, nil
+	}
+	if fromContainer && !mongoMode && cur.Type == bsoncore.TypeDateTime {
+		return bsonCoreValueToRawExtractValue(cur, arena, mongoMode)
 	}
 	return convertResolvedRawBSONValue(cur, nil, arena, mongoMode)
 }

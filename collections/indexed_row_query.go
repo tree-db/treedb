@@ -940,13 +940,28 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 				if len(docs) > 0 && chunkRawBytes+actual > chunkByteCap {
 					break
 				}
+				var inlineCharged int64
+				if req.ChargeLiveRawBytes != nil && compiledResidual == nil && actual > 0 {
+					// Admit known inline document bytes outside r.mu BEFORE cloning
+					// so an oversized inline row cannot exceed the live budget.
+					unlockRead()
+					if cErr := chargeLive(actual); cErr != nil {
+						return res, nil, cErr
+					}
+					if lErr := lockRead(); lErr != nil {
+						_ = chargeLive(-actual)
+						return res, nil, lErr
+					}
+					inlineCharged = actual
+				}
 				raw := bytes.Clone(entry.Value)
 				chunkRawBytes += actual
 				docs = append(docs, resolvedPrimaryDoc{
-					idIndex: idx,
-					id:      id,
-					entry:   entry,
-					rawDoc:  raw,
+					idIndex:      idx,
+					id:           id,
+					entry:        entry,
+					rawDoc:       raw,
+					chargedBytes: inlineCharged,
 				})
 				totalResolved++
 				idx++
@@ -1424,13 +1439,21 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 				if len(docs) > 0 && chunkRawBytes+actual > chunkByteCap {
 					break
 				}
+				var inlineCharged int64
+				if req.ChargeLiveRawBytes != nil && compiledResidual == nil && actual > 0 {
+					if cErr := chargeLive(actual); cErr != nil {
+						return res, nil, cErr
+					}
+					inlineCharged = actual
+				}
 				raw := bytes.Clone(entry.Value)
 				chunkRawBytes += actual
 				docs = append(docs, resolvedPrimaryDoc{
-					idIndex: idx,
-					id:      id,
-					entry:   entry,
-					rawDoc:  raw,
+					idIndex:      idx,
+					id:           id,
+					entry:        entry,
+					rawDoc:       raw,
+					chargedBytes: inlineCharged,
 				})
 				totalResolved++
 				idx++

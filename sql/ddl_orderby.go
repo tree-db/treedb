@@ -318,10 +318,16 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 	case "INTEGER", "INT", "SMALLINT", "BIGINT", "OID",
 		"REAL", "FLOAT4", "DOUBLE PRECISION",
 		"NUMERIC", "DECIMAL",
-		"BOOLEAN", "TEXT", "VARCHAR", "CHAR", "BIT", "VARBIT",
+		"BOOLEAN", "TEXT", "VARCHAR", "CHAR", "NAME",
+		"BIT", "VARBIT", "BIT VARYING",
 		"JSON", "JSONB", "DATE", "UUID",
 		"TIMESTAMP", "TIMESTAMPTZ",
-		"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE":
+		"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE",
+		"TIMETZ", "INTERVAL",
+		"INET", "CIDR", "MACADDR", "MACADDR8", "MONEY",
+		"REGCLASS", "REGTYPE", "REGPROC", "JSONPATH",
+		"TSVECTOR", "TSQUERY", "REGCONFIG",
+		"BYTEA", "BINARY", "VARBINARY", "BLOB":
 		return d, true
 	}
 	for _, tzSuffix := range []string{" WITH TIME ZONE", " WITHOUT TIME ZONE"} {
@@ -375,7 +381,7 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 				}
 			}
 		}
-		for _, prefix := range []string{"VARCHAR(", "CHAR(", "BIT(", "VARBIT(", "TIMESTAMP(", "TIMESTAMPTZ(", "VECTOR("} {
+		for _, prefix := range []string{"VARCHAR(", "CHAR(", "BIT(", "VARBIT(", "BIT VARYING(", "TIMESTAMP(", "TIMESTAMPTZ(", "TIMETZ(", "VECTOR("} {
 			if strings.HasPrefix(d, prefix) {
 				inner := strings.TrimSpace(d[len(prefix) : len(d)-1])
 				if inner != "" {
@@ -413,8 +419,9 @@ func formatShowCreateUserTypeName(raw string) string {
 }
 
 func isPreservedBitOrVarbitDeclaredType(preserved string) bool {
-	return preserved == "BIT" || preserved == "VARBIT" ||
-		strings.HasPrefix(preserved, "BIT(") || strings.HasPrefix(preserved, "VARBIT(")
+	return preserved == "BIT" || preserved == "VARBIT" || preserved == "BIT VARYING" ||
+		strings.HasPrefix(preserved, "BIT(") || strings.HasPrefix(preserved, "VARBIT(") ||
+		strings.HasPrefix(preserved, "BIT VARYING(")
 }
 
 func formatShowCreateRowColumnType(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool) string {

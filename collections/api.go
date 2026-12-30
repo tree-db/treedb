@@ -6211,7 +6211,7 @@ func (m *CollectionManager) hasPersistedRequiresRLSForScope(exact, scopePrefix s
 		meta, decErr := decodeCollectionMeta(raw)
 		return decErr == nil && meta.RequiresRLS
 	}
-	prefix := []byte(systemCollectionMetaPrefix)
+	prefix := []byte(systemCollectionMetaPrefix + scopePrefix)
 	it, err := snap.IteratorAtRootWithOptions(state.SystemRootPageID, prefix, prefixEnd(prefix), backenddb.IteratorOptions{IncludeTombstones: true})
 	if err != nil {
 		return false

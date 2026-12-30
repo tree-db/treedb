@@ -7507,6 +7507,17 @@ func TestAutoreview6563692057_BackupRLSExplicitDisableAndLeaseRebind(t *testing.
 	if _, wErr := m1.Watch(context.Background(), WatchOptions{Collection: "rls_bak", BufferSize: 8}); !errors.Is(wErr, ErrRLSMissingPrincipal) {
 		t.Fatalf("unauthenticated Watch on explicitly disabled RequiresRLS backup err = %v, want ErrRLSMissingPrincipal", wErr)
 	}
+	if _, wErr := m1.Watch(context.Background(), WatchOptions{CollectionPrefix: "rls_", BufferSize: 8}); !errors.Is(wErr, ErrRLSMissingPrincipal) {
+		t.Fatalf("unauthenticated prefix Watch(rls_) on RequiresRLS backup err = %v, want ErrRLSMissingPrincipal", wErr)
+	}
+	if _, wErr := m1.Watch(context.Background(), WatchOptions{BufferSize: 8}); !errors.Is(wErr, ErrRLSMissingPrincipal) {
+		t.Fatalf("unauthenticated global Watch on RequiresRLS backup err = %v, want ErrRLSMissingPrincipal", wErr)
+	}
+	wUnrelated, wErr := m1.Watch(context.Background(), WatchOptions{CollectionPrefix: "unrelated_", BufferSize: 8})
+	if wErr != nil {
+		t.Fatalf("unauthenticated non-matching prefix Watch(unrelated_) err = %v, want nil", wErr)
+	}
+	_ = wUnrelated.Close()
 	tenantCtx := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
 	bypassCtx := WithPrincipal(context.Background(), Principal{AllowBypass: true})
 	bakColFromM2, err := m2.OpenCollection("rls_bak")

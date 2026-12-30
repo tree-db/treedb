@@ -4681,18 +4681,53 @@ func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndSho
 		t.Fatalf("replayed promoted doc table accepted NULL for NOT NULL column req")
 	}
 
-	// Cross-file 1 (6565657354): CREATE TABLE LIKE on a promoted mixed document
-	// table preserves BOTH declaration-only and constrained columns in order.
-	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_promoted_like (LIKE ar65647_promoted) ENGINE = document`); err != nil {
-		t.Fatalf("CREATE TABLE LIKE ar65647_promoted: %v", err)
+	// Cross-file 1 (6565657354) + Codex P2 PRRT_kwDOWSOVKs7KnByd / PRRT_kwDOWSOVKs7KnByj +
+	// PRRT_kwDOWSOVKs7KnHcY: CREATE TABLE LIKE on a promoted mixed document table
+	// (including an unconstrained array column with modifiers like VARCHAR(12)[]
+	// and supported PG scalar types like INET / TIMETZ) preserves ALL declaration-only
+	// and constrained columns + types in order AND carries the exact constrained-column
+	// subset so plain/addr stay unconstrained and req stays NOT NULL.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_promoted_arr (plain INT, tags VARCHAR(12)[], addr INET, tz TIMETZ) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_promoted_arr: %v", err)
+	}
+	var promotedArrDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_promoted_arr`).Scan(&showTbl, &promotedArrDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_promoted_arr: %v", err)
+	}
+	if !strings.Contains(promotedArrDDL, "addr INET") || !strings.Contains(promotedArrDDL, "tz TIMETZ") || !strings.Contains(promotedArrDDL, "tags VARCHAR(12)[]") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_promoted_arr = %q, want addr INET, tz TIMETZ, tags VARCHAR(12)[]", promotedArrDDL)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_promoted_arr ADD COLUMN req ar65647_nn_def NOT NULL`); err != nil {
+		t.Fatalf("ALTER ar65647_promoted_arr ADD COLUMN req: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_promoted_like (LIKE ar65647_promoted_arr) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE LIKE ar65647_promoted_arr: %v", err)
 	}
 	likeCol, err := mgr.OpenCollection("ar65647_promoted_like")
 	if err != nil {
 		t.Fatalf("OpenCollection ar65647_promoted_like: %v", err)
 	}
-	if likeCol.Meta().Options.DeclaredColumns == nil || len(*likeCol.Meta().Options.DeclaredColumns) != 2 ||
-		(*likeCol.Meta().Options.DeclaredColumns)[0] != "plain" || (*likeCol.Meta().Options.DeclaredColumns)[1] != "req" {
-		t.Fatalf("LIKE ar65647_promoted DeclaredColumns = %+v, want [plain req]", likeCol.Meta().Options.DeclaredColumns)
+	if likeCol.Meta().Options.DeclaredColumns == nil || len(*likeCol.Meta().Options.DeclaredColumns) != 5 ||
+		(*likeCol.Meta().Options.DeclaredColumns)[0] != "plain" || (*likeCol.Meta().Options.DeclaredColumns)[1] != "tags" ||
+		(*likeCol.Meta().Options.DeclaredColumns)[2] != "addr" || (*likeCol.Meta().Options.DeclaredColumns)[3] != "tz" ||
+		(*likeCol.Meta().Options.DeclaredColumns)[4] != "req" {
+		t.Fatalf("LIKE ar65647_promoted_arr DeclaredColumns = %+v, want [plain tags addr tz req]", likeCol.Meta().Options.DeclaredColumns)
+	}
+	var promotedLikeDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_promoted_like`).Scan(&showTbl, &promotedLikeDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_promoted_like: %v", err)
+	}
+	if !strings.Contains(promotedLikeDDL, "addr INET") || !strings.Contains(promotedLikeDDL, "tz TIMETZ") || !strings.Contains(promotedLikeDDL, "tags VARCHAR(12)[]") || !strings.Contains(promotedLikeDDL, "document_constraints = (req)") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_promoted_like = %q, want addr INET, tz TIMETZ, tags VARCHAR(12)[], and document_constraints = (req)", promotedLikeDDL)
+	}
+	if likeCol.Meta().Options.DocumentConstraints == nil || len(likeCol.Meta().Options.DocumentConstraints.Columns) != 1 || likeCol.Meta().Options.DocumentConstraints.Columns[0].Name != "req" {
+		t.Fatalf("LIKE ar65647_promoted_arr DocumentConstraints = %+v, want only [req]", likeCol.Meta().Options.DocumentConstraints)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_promoted_like (plain, req) VALUES ('non_int_ok', 7)`); err != nil {
+		t.Fatalf("LIKE ar65647_promoted_like rejected string in unconstrained plain: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_promoted_like (plain, req) VALUES (1, NULL)`); err == nil {
+		t.Fatalf("LIKE ar65647_promoted_like accepted NULL for NOT NULL column req")
 	}
 
 	// PRRT_kwDOWSOVKs7Km0gZ: Array modifiers (VARCHAR(12)[]) and fixed vector

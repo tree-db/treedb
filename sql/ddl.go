@@ -2568,6 +2568,8 @@ func expandCreateTableLikes(
 		copiedIndexes       []collections.IndexDefinition
 		copiedTextIndexes   []collections.TextIndexDefinition
 		copiedVectorIndexes []collections.VectorIndexDefinition
+		inheritedDCCols     []string
+		hasPartialDocLike   bool
 	)
 
 	likeIdx := 0
@@ -2592,6 +2594,16 @@ func expandCreateTableLikes(
 			srcCols, err := likeColumnsFromMeta(srcMeta, lc, srcUserTypes)
 			if err != nil {
 				return err
+			}
+			if srcMeta.Options.RowSchema == nil && collections.InferCollectionEngine(srcMeta) == collections.EngineDocument &&
+				srcMeta.Options.DocumentConstraints != nil && len(srcMeta.Options.DocumentConstraints.Columns) > 0 {
+				orderedSrcCols := documentDeclaredAndConstrainedColumns(srcMeta)
+				if len(srcMeta.Options.DocumentConstraints.Columns) < len(orderedSrcCols) {
+					hasPartialDocLike = true
+				}
+				for _, cc := range srcMeta.Options.DocumentConstraints.Columns {
+					inheritedDCCols = append(inheritedDCCols, cc.Name)
+				}
 			}
 			expanded.Columns = append(expanded.Columns, srcCols...)
 
@@ -2685,7 +2697,40 @@ func expandCreateTableLikes(
 		expanded.TablePrimaryKey = ""
 	}
 
+	if hasPartialDocLike && strings.EqualFold(strings.TrimSpace(expanded.Engine), "document") && !hasExplicitDocConstraintsOption(expanded.Options) {
+		seenDC := make(map[string]struct{}, len(inheritedDCCols)+len(expanded.Columns))
+		dcList := make([]string, 0, len(inheritedDCCols)+len(expanded.Columns))
+		for _, name := range inheritedDCCols {
+			if _, ok := seenDC[name]; !ok {
+				seenDC[name] = struct{}{}
+				dcList = append(dcList, name)
+			}
+		}
+		for _, col := range expanded.Columns {
+			if col.PrimaryKey || !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+				if _, ok := seenDC[col.Name]; !ok {
+					seenDC[col.Name] = struct{}{}
+					dcList = append(dcList, col.Name)
+				}
+			}
+		}
+		if len(dcList) > 0 && len(dcList) < len(expanded.Columns) {
+			opts := append([]DDLOption(nil), expanded.Options...)
+			opts = append(opts, DDLOption{Key: "document_constraints", IsList: true, List: dcList})
+			expanded.Options = opts
+		}
+	}
+
 	return &expanded, copiedIndexes, copiedTextIndexes, copiedVectorIndexes, nil
+}
+
+func hasExplicitDocConstraintsOption(opts []DDLOption) bool {
+	for _, opt := range opts {
+		if strings.EqualFold(opt.Key, "document_constraints") {
+			return true
+		}
+	}
+	return false
 }
 
 func lookupLikeSourceMeta(
@@ -2736,11 +2781,40 @@ func likeColumnDefFromDeclaredSQLType(colName, declType string) ColumnDef {
 			}
 		}
 	}
-	typeName := raw
-	if !strings.Contains(raw, "[]") {
-		if base, _, hasParen := strings.Cut(raw, "("); hasParen {
-			typeName = strings.TrimSpace(base)
+	if dims := countSQLArrayDims(raw); dims > 0 {
+		base := raw
+		for {
+			upper := strings.ToUpper(strings.TrimSpace(base))
+			switch {
+			case strings.HasSuffix(upper, "[]"):
+				base = strings.TrimSpace(base[:len(base)-2])
+			case strings.HasSuffix(upper, " ARRAY"):
+				base = strings.TrimSpace(base[:len(base)-len(" ARRAY")])
+			default:
+				goto haveLikeArrayBase
+			}
 		}
+	haveLikeArrayBase:
+		baseNoMod, _, _ := strings.Cut(base, "(")
+		return ColumnDef{
+			Name:         colName,
+			TypeName:     strings.TrimSpace(baseNoMod) + strings.Repeat("[]", dims),
+			declaredType: raw,
+			Nullable:     true,
+		}
+	}
+	typeName := raw
+	if base, _, hasParen := strings.Cut(raw, "("); hasParen {
+		typeName = strings.TrimSpace(base)
+	}
+	upperRaw := strings.ToUpper(strings.Join(strings.Fields(raw), " "))
+	switch {
+	case strings.HasPrefix(upperRaw, "TIMESTAMP") && strings.HasSuffix(upperRaw, " WITH TIME ZONE"):
+		typeName = "TIMESTAMPTZ"
+	case strings.HasPrefix(upperRaw, "TIMESTAMP") && strings.HasSuffix(upperRaw, " WITHOUT TIME ZONE"):
+		typeName = "TIMESTAMP"
+	case strings.HasPrefix(upperRaw, "TIME") && strings.HasSuffix(upperRaw, " WITH TIME ZONE"):
+		typeName = "TIMETZ"
 	}
 	return ColumnDef{
 		Name:         colName,
@@ -2753,16 +2827,19 @@ func likeColumnDefFromDeclaredSQLType(colName, declType string) ColumnDef {
 func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause, srcUserTypes map[string]string) ([]ColumnDef, error) {
 	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
 	if meta.Options.RowSchema == nil && collections.InferCollectionEngine(meta) == collections.EngineDocument {
+		if meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0 {
+			if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+				return nil, fmt.Errorf("%w: CREATE TABLE ... LIKE document table %q with declared columns is not supported (column types are not persisted on ENGINE = document)", ErrUnsupportedSQL, meta.Name)
+			}
+			return nil, nil
+		}
 		orderedCols := documentDeclaredAndConstrainedColumns(meta)
 		if len(orderedCols) == 0 {
 			return nil, nil
 		}
-		var dcByName map[string]collections.DocumentColumnConstraint
-		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
-			dcByName = make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
-			for _, cc := range meta.Options.DocumentConstraints.Columns {
-				dcByName[cc.Name] = cc
-			}
+		dcByName := make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
+		for _, cc := range meta.Options.DocumentConstraints.Columns {
+			dcByName[cc.Name] = cc
 		}
 		cols := make([]ColumnDef, 0, len(orderedCols))
 		for _, colName := range orderedCols {
@@ -6645,7 +6722,13 @@ func declaredDocumentColumnType(colDef ColumnDef, mc mappedSQLColumnType) string
 	if mc.isVector && colDef.VectorDims > 0 {
 		return fmt.Sprintf("VECTOR(%d)", colDef.VectorDims)
 	}
-	return declaredRowColumnType(colDef.TypeName, colDef.declaredType)
+	if decl := declaredRowColumnType(colDef.TypeName, colDef.declaredType); decl != "" {
+		return decl
+	}
+	if preserved, ok := formatPreservedShowCreateDeclaredType(colDef.TypeName); ok {
+		return preserved
+	}
+	return ""
 }
 
 func canonicalDeclaredDocumentColumnSQLType(colDef ColumnDef, mc mappedSQLColumnType) string {

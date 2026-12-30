@@ -144,7 +144,10 @@ func (m *NativeJSONManager) hasPersistedRequiresRLSForScope(exact, scopePrefix s
 		return found && col != nil && col.schema != nil && col.schema.meta != nil && col.schema.meta.RequiresRLS
 	}
 	found := false
-	base.names.Scan(func(_ string, collection *nativeCollectionState) bool {
+	visit := func(name string, collection *nativeCollectionState) bool {
+		if scopePrefix != "" && !strings.HasPrefix(name, scopePrefix) {
+			return false
+		}
 		if collection == nil || collection.schema == nil || collection.schema.meta == nil {
 			return true
 		}
@@ -154,6 +157,11 @@ func (m *NativeJSONManager) hasPersistedRequiresRLSForScope(exact, scopePrefix s
 			return false
 		}
 		return true
-	})
+	}
+	if scopePrefix != "" {
+		base.names.Ascend(scopePrefix, visit)
+	} else {
+		base.names.Scan(visit)
+	}
 	return found
 }

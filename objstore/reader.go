@@ -95,6 +95,7 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 	hasVerifier := backendSupportsVerifiedRangeForReader(backend, !primaryOnlyReads(opts.Context), nil, 0)
 	fo, meters := transparentFailoverBackendWithMeters(backend)
 	isFailover := isFailoverThroughTransparent(backend)
+	rejectedPromotedVerifier := !isFailover && !hasVerifier && implementsVerifiedRangeThroughTransparent(backend)
 	if !hasVerifier {
 		rvr = nil
 		vr = nil
@@ -140,24 +141,25 @@ func newCachedRangeReaderAtWithReplicaPin(backend Backend, key, segmentSHA256 st
 		diskCache = opts.DiskCache
 	}
 	source := &rangeSource{
-		backend:                 backend,
-		failover:                fo,
-		failoverMeters:          meters,
-		routedVerified:          rvr,
-		verified:                vr,
-		hasVerifier:             hasVerifier,
-		isFailover:              isFailover,
-		initialPinned:           initialPinned,
-		key:                     cleanedKey,
-		sha:                     sha,
-		size:                    size,
-		blockSize:               blockSize,
-		ramCache:                ramCache,
-		diskCache:               diskCache,
-		disableDataCache:        opts.DisableDataCache,
-		allowRepeatedFullVerify: opts.AllowRepeatedFullObjectVerify,
-		replicaPins:             replicaPins,
-		weakETag:                weakETag,
+		backend:                  backend,
+		failover:                 fo,
+		failoverMeters:           meters,
+		routedVerified:           rvr,
+		verified:                 vr,
+		hasVerifier:              hasVerifier,
+		isFailover:               isFailover,
+		rejectedPromotedVerifier: rejectedPromotedVerifier,
+		initialPinned:            initialPinned,
+		key:                      cleanedKey,
+		sha:                      sha,
+		size:                     size,
+		blockSize:                blockSize,
+		ramCache:                 ramCache,
+		diskCache:                diskCache,
+		disableDataCache:         opts.DisableDataCache,
+		allowRepeatedFullVerify:  opts.AllowRepeatedFullObjectVerify,
+		replicaPins:              replicaPins,
+		weakETag:                 weakETag,
 	}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
@@ -365,6 +367,29 @@ func isFailoverThroughTransparent(b Backend) bool {
 	return embeddedFailoverBackend(cur) != nil
 }
 
+func implementsVerifiedRangeThroughTransparent(b Backend) bool {
+	cur := b
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if cur == nil {
+			return false
+		}
+		if _, ok := cur.(VerifiedRangeBackend); ok {
+			return true
+		}
+		uw, ok := cur.(transparentBackendUnwrapper)
+		if !ok {
+			return false
+		}
+		next := uw.UnwrapTransparentBackend()
+		if next == nil {
+			return false
+		}
+		cur = next
+	}
+	_, ok := cur.(VerifiedRangeBackend)
+	return ok
+}
+
 type rangeReadMode uint8
 
 const (
@@ -493,22 +518,23 @@ func (s *verifiedSpool) release() {
 // rangeSource verifies object-storage identity. Its ETag mutex is never held
 // across a backend read.
 type rangeSource struct {
-	backend                 Backend
-	failover                *FailoverBackend
-	failoverMeters          []TransparentRangeMeter
-	routedVerified          RoutedVerifiedRangeBackend
-	verified                VerifiedRangeBackend
-	hasVerifier             bool
-	isFailover              bool
-	initialPinned           bool
-	key                     string
-	sha                     string
-	size                    int64
-	blockSize               int64
-	ramCache                *SharedRangeBlockCache
-	diskCache               *DiskRangeBlockCache
-	disableDataCache        bool
-	allowRepeatedFullVerify bool
+	backend                  Backend
+	failover                 *FailoverBackend
+	failoverMeters           []TransparentRangeMeter
+	routedVerified           RoutedVerifiedRangeBackend
+	verified                 VerifiedRangeBackend
+	hasVerifier              bool
+	isFailover               bool
+	rejectedPromotedVerifier bool
+	initialPinned            bool
+	key                      string
+	sha                      string
+	size                     int64
+	blockSize                int64
+	ramCache                 *SharedRangeBlockCache
+	diskCache                *DiskRangeBlockCache
+	disableDataCache         bool
+	allowRepeatedFullVerify  bool
 
 	etagMu      sync.Mutex
 	replicaPins map[string]string
@@ -779,6 +805,120 @@ func (r *rangeSource) pinForReplica(replicaPath string) string {
 	pin := r.replicaPins[replicaPath]
 	r.etagMu.Unlock()
 	return pin
+}
+
+func (r *rangeSource) readDirectBaseDigestVerified(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
+	const replicaPath = ""
+	var (
+		flight *baseVerifyFlight
+		spool  *verifiedSpool
+	)
+	for {
+		if r.canRetain() {
+			if cached, ok := r.tryCache(startOff, fetchLen); ok {
+				return cached, nil
+			}
+		}
+		if err := r.checkRepeatedFullVerify(replicaPath); err != nil {
+			return nil, err
+		}
+		fl, isLeader := r.acquire(replicaPath)
+		if isLeader {
+			if r.canRetain() {
+				if cached, ok := r.tryCache(startOff, fetchLen); ok {
+					r.finish(replicaPath, fl, nil, false, "")
+					return cached, nil
+				}
+			}
+			if err := r.checkRepeatedFullVerify(replicaPath); err != nil {
+				r.finish(replicaPath, fl, err, false, "")
+				return nil, err
+			}
+			flight = fl
+			if r.canRetain() {
+				spool = r.prepareSpool(r.size)
+			}
+			break
+		}
+		select {
+		case <-fl.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if fl.err == nil {
+			if r.canRetain() {
+				if cached, ok := r.tryCache(startOff, fetchLen); ok {
+					return cached, nil
+				}
+			}
+			continue
+		}
+		if fl.callerCanceled {
+			continue
+		}
+		return nil, fl.err
+	}
+
+	// Verify metadata through the wrapper's own Stat (never invoking a rejected
+	// promoted GetRangeVerified) before streaming the full object via GetRange.
+	meta, err := r.backend.Stat(ctx, r.key)
+	if err != nil {
+		if spool != nil {
+			spool.release()
+		}
+		r.finish(replicaPath, flight, err, ctx.Err() != nil, "")
+		return nil, err
+	}
+	if meta.Size != r.size {
+		staleErr := fmt.Errorf("%w: size mismatch for %q (got %d, want %d)", ErrRemoteSnapshotStale, r.key, meta.Size, r.size)
+		if spool != nil {
+			spool.release()
+		}
+		r.finish(replicaPath, flight, staleErr, false, "")
+		return nil, staleErr
+	}
+	r.etagMu.Lock()
+	pinnedETag := r.replicaPins[""]
+	expectedWeak := r.weakETag
+	r.etagMu.Unlock()
+	if pinnedETag != "" && meta.ETag != "" && !etagsMatch(meta.ETag, pinnedETag) {
+		staleErr := fmt.Errorf("%w: ETag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, r.key, meta.ETag, pinnedETag)
+		if spool != nil {
+			spool.release()
+		}
+		r.finish(replicaPath, flight, staleErr, false, "")
+		return nil, staleErr
+	}
+	if expectedWeak != "" && normalizeETag(meta.ETag) != expectedWeak {
+		staleErr := fmt.Errorf("%w: weak ETag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, r.key, meta.ETag, expectedWeak)
+		if spool != nil {
+			spool.release()
+		}
+		r.finish(replicaPath, flight, staleErr, false, "")
+		return nil, staleErr
+	}
+
+	data, _, _, _, verr := verifyCandidateRangeBySHA256(ctx, r.backend, r.key, startOff, fetchLen, r.size, r.sha, false, "", 0, nil, spool)
+	if verr != nil {
+		if spool != nil {
+			spool.release()
+		}
+		r.finish(replicaPath, flight, verr, ctx.Err() != nil, "")
+		return nil, verr
+	}
+	retained := false
+	if spool != nil {
+		if spool.valid() {
+			retained = r.onVerified(spool)
+		} else {
+			spool.release()
+		}
+	}
+	if !retained {
+		r.markUnretainedFullVerify(replicaPath)
+	}
+	r.finish(replicaPath, flight, nil, false, "")
+	return data, nil
 }
 
 func (r *rangeSource) readDirectDigestVerified(ctx context.Context, startOff, fetchLen int64, expectedWeakETag string) ([]byte, error) {
@@ -1359,6 +1499,9 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			}
 			return r.readDirectDigestVerified(ctx, startOff, fetchLen, expectedWeak)
 		}
+	}
+	if !handled && r.rejectedPromotedVerifier {
+		return r.readDirectBaseDigestVerified(ctx, startOff, fetchLen)
 	}
 	if !handled {
 		// Never downgrade to raw GetRange after verified mode is latched, when

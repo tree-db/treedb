@@ -203,7 +203,7 @@ func (f *FailoverBackend) PutReader(ctx context.Context, key string, r io.Reader
 		ctx = context.Background()
 	}
 	sb, ok := f.primary.(StreamingPutBackend)
-	if !ok {
+	if !ok || !canUseUnroutedOptionalMethod(f.primary, streamPutBackendType) {
 		return "", fmt.Errorf("objstore: failover primary backend does not support StreamingPutBackend: %w", errors.ErrUnsupported)
 	}
 	return sb.PutReader(ctx, key, r, size, contentType)
@@ -215,8 +215,14 @@ func (f *FailoverBackend) PutReaderIfAbsent(ctx context.Context, key string, r i
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if rcsb, ok := f.primary.(RoutedConditionalStreamingPutBackend); ok {
+		etag, err := rcsb.PutReaderIfAbsentRouted(ctx, key, r, size, contentType)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return etag, err
+		}
+	}
 	csb, ok := f.primary.(ConditionalStreamingPutBackend)
-	if !ok {
+	if !ok || !canUseUnroutedOptionalMethod(f.primary, condStreamPutBackendType) {
 		return "", fmt.Errorf("objstore: failover primary backend does not support ConditionalStreamingPutBackend: %w", errors.ErrUnsupported)
 	}
 	return csb.PutReaderIfAbsent(ctx, key, r, size, contentType)
@@ -240,8 +246,14 @@ func (f *FailoverBackend) GetWithETag(ctx context.Context, key string) ([]byte, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if rgwe, ok := f.primary.(RoutedGetWithETagBackend); ok {
+		data, etag, err := rgwe.GetWithETagRouted(ctx, key)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return data, etag, err
+		}
+	}
 	gwe, ok := f.primary.(GetWithETagBackend)
-	if !ok {
+	if !ok || !canUseUnroutedOptionalMethod(f.primary, getWithETagBackendType) {
 		return nil, "", fmt.Errorf("objstore: failover primary backend does not support GetWithETagBackend: %w", errors.ErrUnsupported)
 	}
 	return gwe.GetWithETag(ctx, key)

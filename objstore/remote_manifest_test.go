@@ -8432,6 +8432,81 @@ func TestCachedRangeReaderAt_OpaquePrefixWrapperEmbeddingFSBackendWithManifestET
 	if !bytes.Equal(got, want) {
 		t.Fatalf("got=%q, want %q", got, want)
 	}
+
+	// Same-size mutated bytes behind the opaque wrapper must be rejected with
+	// ErrRemoteSnapshotStale (never served unchecked via raw GetRange).
+	mutated := append([]byte(nil), want...)
+	mutated[0] ^= 0xff
+	if err := w.Put(ctx, "seg.log", mutated, "application/octet-stream"); err != nil {
+		t.Fatalf("Put mutated: %v", err)
+	}
+	mutMeta, err := w.Stat(ctx, "seg.log")
+	if err != nil {
+		t.Fatalf("Stat mutated: %v", err)
+	}
+	// Reject both when ETag differs (stale manifest pin) and when ETag matches
+	// the mutated file (caught by full SHA-256 verification).
+	for _, tc := range []struct {
+		name string
+		etag string
+	}{
+		{name: "stale_etag", etag: meta.ETag},
+		{name: "matching_etag_corrupt_bytes", etag: mutMeta.ETag},
+		{name: "unpinned_corrupt_bytes", etag: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rMut, err := NewCachedRangeReaderAt(w, "seg.log", sha256HexBytes(want), int64(len(want)), RangeReaderOptions{
+				ETag:    tc.etag,
+				Context: ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = rMut.Close() }()
+			if _, err := rMut.ReadAt(make([]byte, len(want)), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+				t.Fatalf("ReadAt mutated opaque wrapper (%s) err=%v, want ErrRemoteSnapshotStale", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestFailoverBackend_OpaquePrimaryRejectsPromotedOptionalForwards(t *testing.T) {
+	ctx := context.Background()
+	fsb, err := NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	primary := &opaqueKeyPrefixEmbeddedFSBackend{FSBackend: fsb, prefix: "tenant-a"}
+	fb, err := NewFailoverBackend(primary, NewMemoryBackend(), FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+
+	payload := []byte("should-not-be-consumed")
+	br := bytes.NewReader(payload)
+	if _, err := fb.PutReaderIfAbsent(ctx, "k1", br, int64(len(payload)), "application/octet-stream"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("PutReaderIfAbsent err=%v, want ErrUnsupported", err)
+	}
+	if br.Len() != len(payload) {
+		t.Fatalf("PutReaderIfAbsent consumed reader: remaining=%d, want %d", br.Len(), len(payload))
+	}
+	if _, err := fsb.Stat(ctx, "k1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("untranslated key k1 unexpectedly written: err=%v", err)
+	}
+
+	br2 := bytes.NewReader(payload)
+	if _, err := fb.PutReader(ctx, "k2", br2, int64(len(payload)), "application/octet-stream"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("PutReader err=%v, want ErrUnsupported", err)
+	}
+	if br2.Len() != len(payload) {
+		t.Fatalf("PutReader consumed reader: remaining=%d, want %d", br2.Len(), len(payload))
+	}
+	if _, err := fsb.Stat(ctx, "k2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("untranslated key k2 unexpectedly written: err=%v", err)
+	}
+	if _, _, err := fb.GetWithETag(ctx, "k3"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("GetWithETag err=%v, want ErrUnsupported", err)
+	}
 }
 
 func TestCachedRangeReaderAt_RepeatedFullObjectVerifyFailClosedAndOptIn(t *testing.T) {

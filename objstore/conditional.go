@@ -524,7 +524,13 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		etag := normalizeETag(resp.Header.Get("ETag"))
 		if condHeader != "" && !isStrongETag(etag) {
-			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning a strong ETag (got %q): %w", key, condHeader, condValue, resp.StatusCode, etag, ErrConditionalPutMissingETag)
+			missingErr := fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning a strong ETag (got %q): %w", key, condHeader, condValue, resp.StatusCode, etag, ErrConditionalPutMissingETag)
+			if advanceSeeker != nil {
+				if _, seekErr := advanceSeeker.Seek(advanceTo, io.SeekStart); seekErr != nil {
+					return "", errors.Join(missingErr, fmt.Errorf("objstore: advance PutReader cursor for %q: %w", key, seekErr))
+				}
+			}
+			return "", missingErr
 		}
 		if advanceSeeker != nil {
 			if _, seekErr := advanceSeeker.Seek(advanceTo, io.SeekStart); seekErr != nil {

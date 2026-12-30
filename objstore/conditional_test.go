@@ -5075,3 +5075,73 @@ func TestStageIncrementalSnapshot_PrecomputedSHA256OverridesUnsignedPayload(t *t
 		t.Fatalf("explicit hex preset sent %q, want %q", got, customHex)
 	}
 }
+
+func TestHTTPBackend_PutReaderIfAbsent_SeekerCursorOnCommittedMissingETag(t *testing.T) {
+	ctx := context.Background()
+	prefix := []byte("leading-header-")
+	payload := []byte("conditional-streaming-body-bytes")
+	full := append(append([]byte(nil), prefix...), payload...)
+	startOff := int64(len(prefix))
+	wantEnd := startOff + int64(len(payload))
+
+	cases := []struct {
+		name        string
+		status      int
+		etag        string
+		wantErr     error
+		wantPos     int64
+		expectExist bool
+	}{
+		{
+			name:    "committed_missing_etag_advances_cursor",
+			status:  http.StatusOK,
+			etag:    "",
+			wantErr: objstore.ErrConditionalPutMissingETag,
+			wantPos: wantEnd,
+		},
+		{
+			name:    "committed_weak_etag_advances_cursor",
+			status:  http.StatusCreated,
+			etag:    `W/"weak-v1"`,
+			wantErr: objstore.ErrConditionalPutMissingETag,
+			wantPos: wantEnd,
+		},
+		{
+			name:    "precondition_failed_leaves_cursor_unchanged",
+			status:  http.StatusPreconditionFailed,
+			etag:    "",
+			wantErr: objstore.ErrPreconditionFailed,
+			wantPos: startOff,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tc.etag != "" {
+					w.Header().Set("ETag", tc.etag)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+
+			hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+			br := bytes.NewReader(full)
+			if _, err := br.Seek(startOff, io.SeekStart); err != nil {
+				t.Fatalf("Seek start: %v", err)
+			}
+			_, err := hb.PutReaderIfAbsent(ctx, "obj.bin", br, int64(len(payload)), "application/octet-stream")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("PutReaderIfAbsent err=%v, want %v", err, tc.wantErr)
+			}
+			pos, err := br.Seek(0, io.SeekCurrent)
+			if err != nil {
+				t.Fatalf("Seek current: %v", err)
+			}
+			if pos != tc.wantPos {
+				t.Fatalf("seeker cursor=%d, want %d", pos, tc.wantPos)
+			}
+		})
+	}
+}

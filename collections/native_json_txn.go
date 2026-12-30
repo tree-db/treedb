@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math/bits"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commandwalapply"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
@@ -405,6 +407,7 @@ type NativeJSONTxn struct {
 	releaseLogicalInstallFence        func()
 	afterCommitNativeFallback         func(logicalInstalled bool)
 	fromMVCCManager                   *CollectionManager
+	waveRebaseEntries                 []nativeWaveRebaseEntry
 }
 
 const (
@@ -2244,6 +2247,110 @@ type nativeJSONLogicalInsert struct {
 	knownBrandNewKeys bool
 }
 
+type nativeWaveCachedTemplateResolver struct {
+	domainKey templateV1DomainCacheKey
+	hasDomain bool
+	localByID [4]*templateV1Template
+	localLen  int
+	overflow  []*templateV1Template
+}
+
+func (r *nativeWaveCachedTemplateResolver) remember(tpl *templateV1Template) {
+	if r == nil || tpl == nil {
+		return
+	}
+	for i := 0; i < r.localLen; i++ {
+		if r.localByID[i].id == tpl.id {
+			return
+		}
+	}
+	for _, existing := range r.overflow {
+		if existing.id == tpl.id {
+			return
+		}
+	}
+	if r.localLen < len(r.localByID) {
+		r.localByID[r.localLen] = tpl
+		r.localLen++
+		return
+	}
+	r.overflow = append(r.overflow, tpl)
+}
+
+func (r *nativeWaveCachedTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	if r == nil {
+		return nil, errors.New("collections: template-v1 resolver unavailable for wave rebase")
+	}
+	for i := 0; i < r.localLen; i++ {
+		if r.localByID[i].id == id {
+			return r.localByID[i], nil
+		}
+	}
+	for _, tpl := range r.overflow {
+		if tpl.id == id {
+			return tpl, nil
+		}
+	}
+	if r.hasDomain {
+		if tpl, ok := globalNativeCommittedTemplateCache.lookupID(r.domainKey, id); ok {
+			return tpl, nil
+		}
+	}
+	return nil, errors.New("collections: template-v1 definition not cached for wave rebase")
+}
+
+func (r *nativeWaveCachedTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
+	if r == nil {
+		return nil, errors.New("collections: template-v1 resolver unavailable for wave rebase")
+	}
+	for i := 0; i < r.localLen; i++ {
+		if r.localByID[i].hash == hash {
+			return r.localByID[i], nil
+		}
+	}
+	for _, tpl := range r.overflow {
+		if tpl.hash == hash {
+			return tpl, nil
+		}
+	}
+	if r.hasDomain {
+		if tpl, ok := globalNativeCommittedTemplateCache.lookupHash(r.domainKey, hash); ok {
+			return tpl, nil
+		}
+	}
+	return nil, errors.New("collections: template-v1 hash not cached for wave rebase")
+}
+
+func (r *nativeWaveCachedTemplateResolver) nextTemplateV1ID() (uint64, error) {
+	return 0, errors.New("collections: template-v1 allocation unsupported during wave rebase")
+}
+
+type nativeWaveRebaseBindingMeta struct {
+	incarnation       uint64
+	baseRoot          uint64
+	docFormat         DocumentFormat
+	templates         *nativeWaveCachedTemplateResolver
+	rowSchema         *RowSchema
+	compiledRowSchema *compiledRowSchema
+	hasRebase         bool
+}
+type nativeWaveRebaseEntry struct {
+	incarnation uint64
+	key         []byte
+	stagedDoc   []byte
+	rebaseFn    TxnReadCommittedRebaseFunc
+	batch       *txnRebaseBatchHandle
+	batchIdx    int32
+	readOnly    bool
+}
+
+type nativeJSONWaveRebasePlan struct {
+	entries     []nativeWaveRebaseEntry
+	bindings    []nativeWaveRebaseBindingMeta // captured BEFORE probe is cleared
+	effectFlags []bool
+	depFlags    []bool
+	origMembers []commitlog.CompositeMutationMember
+}
 type nativeJSONLogicalGroup struct {
 	bindings                  []nativeJSONTxnBinding
 	changes                   []nativeJSONPrimaryChange
@@ -2258,6 +2365,7 @@ type nativeJSONLogicalGroup struct {
 	returnCustodyOnInstall    bool
 	reportProjectedGeneration bool
 	participants              []*backenddb.CommandWALIntent
+	rebase                    *nativeJSONWaveRebasePlan
 }
 
 var _ backenddb.NativePrimaryBatchCombinable = (*nativeJSONLogicalGroup)(nil)
@@ -2312,6 +2420,575 @@ func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatchParallel(
 	runParallel func(tasks, work int, fn func(int)),
 ) (backenddb.NativeFinalizedPublication, error) {
 	return prepareCombinedNativePrimaryUpdatesParallel(latest, exact, plans, runParallel)
+}
+
+var _ backenddb.NativePointRebaseCombinable = (*nativeJSONLogicalGroup)(nil)
+
+func (p *nativeJSONLogicalGroup) findWaveRebaseEntry(incarnation uint64, key []byte) *nativeWaveRebaseEntry {
+	if p == nil || p.rebase == nil {
+		return nil
+	}
+	entries := p.rebase.entries
+	for i := range entries {
+		if entries[i].incarnation == incarnation && bytes.Equal(entries[i].key, key) {
+			return &entries[i]
+		}
+	}
+	return nil
+}
+
+func (p *nativeJSONLogicalGroup) findWaveRebaseBindingMeta(incarnation uint64) *nativeWaveRebaseBindingMeta {
+	if p == nil || p.rebase == nil {
+		return nil
+	}
+	bs := p.rebase.bindings
+	for i := range bs {
+		if bs[i].incarnation == incarnation {
+			return &bs[i]
+		}
+	}
+	return nil
+}
+
+func isAllowedPrimaryOnlyRebaseDomains(c *nativeCollectionState) bool {
+	if c == nil {
+		return false
+	}
+	if c.domains.Len() == 1 {
+		return true
+	}
+	if c.domains.Len() == 2 && c.schema.meta != nil &&
+		normalizedDocumentFormat(c.schema.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+		_, hasTpl := c.domains.Get("templates")
+		return hasTpl
+	}
+	return false
+}
+
+func (p *nativeJSONLogicalGroup) HasRebasablePoints() bool {
+	if p == nil || p.rebase == nil || len(p.rebase.entries) == 0 || !p.CanCombineNativePrimaryBatch() {
+		return false
+	}
+	rp := p.rebase
+	if len(rp.origMembers) != p.count || len(rp.bindings) != p.count {
+		return false
+	}
+	anyRebaseBinding := false
+	for i := 0; i < p.count; i++ {
+		bm := &rp.bindings[i]
+		if !bm.hasRebase {
+			continue
+		}
+		anyRebaseBinding = true
+		if rp.origMembers[i].Kind != commitlog.CommandKindCollectionUpdateBatchByID ||
+			rp.origMembers[i].PayloadFormat != commitlog.PayloadFormatCollectionUpdateBatchByIDV1 {
+			return false
+		}
+		g := &p.bindings[i]
+		for j := range g.plan.mutations {
+			if g.plan.mutations[j].Flags != node.FlagInline || g.plan.mutations[j].Remove {
+				return false
+			}
+		}
+	}
+	return anyRebaseBinding
+}
+
+func (p *nativeJSONLogicalGroup) IsRebasableEffect(effectIdx int) bool {
+	if p == nil || p.rebase == nil || effectIdx < 0 || effectIdx >= len(p.rebase.effectFlags) {
+		return false
+	}
+	return p.rebase.effectFlags[effectIdx]
+}
+
+func (p *nativeJSONLogicalGroup) IsRebasableDependency(depIdx int) bool {
+	if p == nil || p.rebase == nil || depIdx < 0 || depIdx >= len(p.rebase.depFlags) {
+		return false
+	}
+	return p.rebase.depFlags[depIdx]
+}
+
+func (p *nativeJSONLogicalGroup) InspectNativePointRebase(latest backenddb.NativeSemanticState, visit func(incarnation uint64, key, stagedDoc []byte, rebasable bool) bool) bool {
+	if !p.HasRebasablePoints() {
+		return false
+	}
+	base, ok := latest.(*nativeEngineVersion)
+	if !ok || base == nil || base.inventory != nil {
+		return false
+	}
+	for i := 0; i < p.count; i++ {
+		g := &p.bindings[i]
+		bm := &p.rebase.bindings[i]
+		c, cok := base.collections.Get(g.incarnation)
+		named, nok := base.names.Get(g.name)
+		if !cok || !nok || named.incarnation != g.incarnation || c == nil {
+			return false
+		}
+		if bm.hasRebase {
+			if !isAllowedPrimaryOnlyRebaseDomains(c) || !isPrimaryOnlyRebaseMeta(c.schema.meta) {
+				return false
+			}
+			for j := range g.plan.mutations {
+				mut := &g.plan.mutations[j]
+				if mut.Flags != node.FlagInline || mut.Remove {
+					return false
+				}
+				rebasable := p.findWaveRebaseEntry(g.incarnation, mut.Key) != nil
+				if !visit(g.incarnation, mut.Key, mut.Value, rebasable) {
+					return false
+				}
+			}
+		} else {
+			for j := range g.plan.mutations {
+				mut := &g.plan.mutations[j]
+				if !visit(g.incarnation, mut.Key, mut.Value, false) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (p *nativeJSONLogicalGroup) LookupPrimaryDoc(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot, incarnation uint64, key, dst []byte) ([]byte, bool, error) {
+	base, ok := latest.(*nativeEngineVersion)
+	if !ok || base == nil || base.inventory != nil {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	c, cok := base.collections.Get(incarnation)
+	if !cok || c == nil || !isAllowedPrimaryOnlyRebaseDomains(c) || !isPrimaryOnlyRebaseMeta(c.schema.meta) {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	domain, dok := c.domains.Get("primary")
+	if !dok || domain == nil {
+		return nil, false, nil
+	}
+	if domain.pending != nil {
+		if row, found := domain.pending.Get(key); found {
+			if row.Flags&node.FlagTombstone != 0 {
+				return nil, false, nil
+			}
+			if row.Flags != node.FlagInline {
+				return nil, false, backenddb.ErrNativeSemanticUnsupported
+			}
+			return append(dst[:0], nativeBorrowedStringBytes(row.Value)...), true, nil
+		}
+	}
+	if row, found := domain.captured.get(key); found {
+		if row.Flags&node.FlagTombstone != 0 {
+			return nil, false, nil
+		}
+		if row.Flags != node.FlagInline {
+			return nil, false, backenddb.ErrNativeSemanticUnsupported
+		}
+		return append(dst[:0], nativeBorrowedStringBytes(row.Value)...), true, nil
+	}
+	if domain.baseRoot == 0 || exact == nil {
+		return nil, false, nil
+	}
+	r, err := newNativeDomainRead(domain, exact)
+	if err != nil {
+		return nil, false, err
+	}
+	var readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)
+	if p.opening != nil {
+		if lr, ok := p.opening.(backenddb.NativePhysicalLeafReader); ok {
+			if bm := p.findWaveRebaseBindingMeta(incarnation); bm != nil && bm.baseRoot == domain.baseRoot {
+				readLeaf = lr.NativeLeafPage
+			}
+		}
+	}
+	var scratch nativeDomainReadScratch
+	entry, err := r.baseEntry(key, &scratch, readLeaf)
+	if err != nil {
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return nil, false, nil
+	}
+	if entry.Flags != node.FlagInline {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	return append(dst[:0], entry.Value...), true, nil
+}
+
+func (p *nativeJSONLogicalGroup) RebaseWavePoint(incarnation uint64, key, workingDoc []byte) ([]byte, bool, error) {
+	e := p.findWaveRebaseEntry(incarnation, key)
+	if e == nil {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	bm := p.findWaveRebaseBindingMeta(incarnation)
+	if bm == nil {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	input := workingDoc
+	if !e.readOnly {
+		input = cloneTxnDocumentBytes(workingDoc)
+	}
+	var (
+		newDoc  []byte
+		changed bool
+		err     error
+	)
+	if e.rebaseFn != nil {
+		newDoc, changed, err = e.rebaseFn(input)
+	} else if e.batch != nil {
+		e.batch.needsCleanup = e.batch.onCommitCleanup != nil
+		e.batch.needsRelease = e.batch.onRebaseResolved != nil
+		newDoc, changed, err = e.batch.commitFn(int(e.batchIdx), input)
+	} else {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !changed || len(newDoc) == 0 {
+		return nil, false, nil
+	}
+	if !e.readOnly || byteSlicesAlias(newDoc, workingDoc) {
+		newDoc = cloneTxnDocumentBytes(newDoc)
+	}
+	switch normalizedDocumentFormat(bm.docFormat) {
+	case DocumentFormatTemplateV1:
+		if bm.templates == nil {
+			return nil, false, nil
+		}
+		baseRoot, bErr := parseTemplateV1StoredDocument(workingDoc)
+		if bErr != nil {
+			return nil, false, nil
+		}
+		// Accept either a stored TD1D binary doc directly or a self-contained
+		// TD1I+TD1H ingest envelope (e.g. from PatchTemplateV1Document) that
+		// resolves strictly against already-cached templates without learning.
+		if len(newDoc) >= 4 && newDoc[0] == 'T' && newDoc[1] == 'D' && newDoc[2] == '1' && newDoc[3] == 'I' {
+			opts := collectionOptions{
+				documentFormat:   DocumentFormatTemplateV1,
+				templateResolver: bm.templates,
+				learnTemplateIDs: false,
+			}
+			converted, _, learned, _, pErr := prepareInsertDocuments([][]byte{newDoc}, opts)
+			if pErr != nil || len(learned) != 0 || len(converted) != 1 || len(converted[0]) == 0 {
+				return nil, false, nil
+			}
+			newDoc = converted[0]
+		}
+		newRoot, nErr := parseTemplateV1StoredDocument(newDoc)
+		if nErr != nil || newRoot.templateID != baseRoot.templateID {
+			return nil, false, nil
+		}
+		allStored, vErr := validateTemplateV1AllStoredChunk([][]byte{newDoc}, bm.templates)
+		if !allStored || vErr != nil {
+			return nil, false, nil
+		}
+		if bm.rowSchema != nil {
+			if sErr := validateTemplateV1DocumentsAgainstRowSchema([][]byte{newDoc}, bm.rowSchema, bm.compiledRowSchema, bm.templates); sErr != nil {
+				return nil, false, nil
+			}
+		}
+	case DocumentFormatJSON:
+		if !json.Valid(newDoc) {
+			return nil, false, nil
+		}
+	case DocumentFormatBSON:
+		if err := validateBSONReplacementPreservesID(workingDoc, newDoc, collectionOptions{documentFormat: DocumentFormatBSON}); err != nil {
+			return nil, false, nil
+		}
+	}
+	return newDoc, true, nil
+}
+
+func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.CommandWALIntent, rebasedDocs []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+	if !p.HasRebasablePoints() || len(rebasedDocs) == 0 || intent == nil {
+		return backenddb.CommandWALPayloadBackup{}, false, nil
+	}
+	findDoc := func(inc uint64, key []byte) ([]byte, bool) {
+		for i := range rebasedDocs {
+			if rebasedDocs[i].Incarnation == inc && bytes.Equal(rebasedDocs[i].Key, key) {
+				return rebasedDocs[i].Doc, true
+			}
+		}
+		return nil, false
+	}
+	rp := p.rebase
+	if p.count == 1 {
+		g := &p.bindings[0]
+		docs := make([]commitlog.CollectionDocument, len(g.plan.mutations))
+		anyChanged := false
+		for j := range g.plan.mutations {
+			mut := &g.plan.mutations[j]
+			doc := mut.Value
+			if nextDoc, ok := findDoc(g.incarnation, mut.Key); ok {
+				if len(nextDoc) == 0 {
+					return backenddb.CommandWALPayloadBackup{}, false, backenddb.ErrCommandWALRejected
+				}
+				doc = nextDoc
+				anyChanged = true
+			}
+			docs[j] = commitlog.CollectionDocument{ID: mut.Key, Document: doc}
+		}
+		if !anyChanged {
+			return backenddb.CommandWALPayloadBackup{}, false, nil
+		}
+		payload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+		if err != nil {
+			return backenddb.CommandWALPayloadBackup{}, false, err
+		}
+		backup, err := intent.ReplaceTrustedPayloadAndPrecomputeCRC(payload)
+		if err != nil {
+			return backenddb.CommandWALPayloadBackup{}, false, err
+		}
+		return backup, true, nil
+	}
+	var memberBuf [nativeMultiPrimaryFastMax]commitlog.CompositeMutationMember
+	members := memberBuf[:p.count]
+	anyMemberChanged := false
+	for bi := 0; bi < p.count; bi++ {
+		g := &p.bindings[bi]
+		changed := false
+		for j := range g.plan.mutations {
+			if _, ok := findDoc(g.incarnation, g.plan.mutations[j].Key); ok {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			members[bi] = rp.origMembers[bi]
+			continue
+		}
+		docs := make([]commitlog.CollectionDocument, len(g.plan.mutations))
+		for j := range g.plan.mutations {
+			mut := &g.plan.mutations[j]
+			doc := mut.Value
+			if nextDoc, ok := findDoc(g.incarnation, mut.Key); ok {
+				if len(nextDoc) == 0 {
+					return backenddb.CommandWALPayloadBackup{}, false, backenddb.ErrCommandWALRejected
+				}
+				doc = nextDoc
+			}
+			docs[j] = commitlog.CollectionDocument{ID: mut.Key, Document: doc}
+		}
+		memberPayload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+		if err != nil {
+			return backenddb.CommandWALPayloadBackup{}, false, err
+		}
+		members[bi] = commitlog.CompositeMutationMember{
+			Kind:          commitlog.CommandKindCollectionUpdateBatchByID,
+			Incarnation:   g.incarnation,
+			PayloadFormat: commitlog.PayloadFormatCollectionUpdateBatchByIDV1,
+			Payload:       memberPayload,
+		}
+		anyMemberChanged = true
+	}
+	if !anyMemberChanged {
+		return backenddb.CommandWALPayloadBackup{}, false, nil
+	}
+	planned, planErr := commitlog.PlanCompositeMutationPayload(members)
+	if planErr != nil {
+		return backenddb.CommandWALPayloadBackup{}, false, planErr
+	}
+	if planned > commitlog.MaxCompositeMutationPayloadBytesV1 {
+		return backenddb.CommandWALPayloadBackup{}, false, memtable.ErrCOWCapacity
+	}
+	payload, err := commitlog.EncodeCompositeMutationPayloadTo(make([]byte, 0, planned), members)
+	if err != nil {
+		return backenddb.CommandWALPayloadBackup{}, false, err
+	}
+	backup, err := intent.ReplaceTrustedPayloadAndPrecomputeCRC(payload)
+	if err != nil {
+		return backenddb.CommandWALPayloadBackup{}, false, err
+	}
+	return backup, true, nil
+}
+
+func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryRebaseBatch(
+	latest backenddb.NativeSemanticState,
+	exact *backenddb.Snapshot,
+	plans []backenddb.NativePrimaryBatchCombinable,
+	finalDoc func(incarnation uint64, key []byte) ([]byte, bool),
+	runParallel func(tasks, work int, fn func(int)),
+) (backenddb.NativeFinalizedPublication, error) {
+	return prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(latest, exact, plans, finalDoc, runParallel)
+}
+
+func isPrimaryOnlyRebaseMeta(meta *CollectionMeta) bool {
+	if meta == nil {
+		return false
+	}
+	if len(meta.Indexes) != 0 || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 {
+		return false
+	}
+	return !nativeTypedMeta(*meta) && !nativeColumnNeedsReconstruct(meta)
+}
+
+func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, members []commitlog.CompositeMutationMember) *nativeJSONWaveRebasePlan {
+	if len(t.waveRebaseEntries) == 0 || len(members) != t.count || t.count <= 0 || t.count > nativeMultiPrimaryFastMax {
+		return nil
+	}
+	entries := t.waveRebaseEntries
+	bindingMetas := make([]nativeWaveRebaseBindingMeta, t.count)
+	anyRebaseBinding := false
+	for i := 0; i < t.count; i++ {
+		g := &t.bindings[i]
+		if g.plan == nil || len(g.plan.additional) != 0 || g.plan.typed != nil || g.plan.prebuiltPrimary != nil || len(g.plan.mutations) == 0 {
+			return nil
+		}
+		hasRebase := false
+		for ei := range entries {
+			if entries[ei].incarnation == g.incarnation {
+				hasRebase = true
+				break
+			}
+		}
+		bm := nativeWaveRebaseBindingMeta{
+			incarnation: g.incarnation,
+			docFormat:   normalizedDocumentFormat(g.probe.meta.Options.DocumentFormat),
+			hasRebase:   hasRebase,
+		}
+		if g.probe.domain.domain != nil {
+			bm.baseRoot = g.probe.domain.domain.baseRoot
+		}
+		if hasRebase {
+			anyRebaseBinding = true
+			if members[i].Kind != commitlog.CommandKindCollectionUpdateBatchByID ||
+				members[i].PayloadFormat != commitlog.PayloadFormatCollectionUpdateBatchByIDV1 {
+				return nil
+			}
+			if !isPrimaryOnlyRebaseMeta(&g.probe.meta) {
+				return nil
+			}
+			for j := range g.plan.mutations {
+				if g.plan.mutations[j].Flags != node.FlagInline || g.plan.mutations[j].Remove {
+					return nil
+				}
+			}
+			if bm.docFormat == DocumentFormatTemplateV1 {
+				cached := &nativeWaveCachedTemplateResolver{
+					domainKey: g.templateResolverStorage.domainKey,
+					hasDomain: g.templateResolverStorage.hasDomainKey,
+				}
+				for li := 0; li < g.templateResolverStorage.localIDCount; li++ {
+					cached.remember(g.templateResolverStorage.localByID[li])
+				}
+				// Pre-seed every rebasable TD1D mutation's template definition
+				// from g.plan.mutations (canonical stored TD1D, never stagedDoc
+				// which may be a TD1I ingest envelope) while g.probe is still
+				// live so RebaseWavePoint never touches cleared probe or mutates
+				// t.dependencies inside writerMu.
+				for ei := range entries {
+					if entries[ei].incarnation != g.incarnation {
+						continue
+					}
+					var storedDoc []byte
+					for j := range g.plan.mutations {
+						if bytes.Equal(g.plan.mutations[j].Key, entries[ei].key) {
+							storedDoc = g.plan.mutations[j].Value
+							break
+						}
+					}
+					if len(storedDoc) == 0 {
+						return nil
+					}
+					root, pErr := parseTemplateV1StoredDocument(storedDoc)
+					if pErr != nil {
+						return nil
+					}
+					if _, lErr := cached.lookupTemplateV1(root.templateID); lErr != nil {
+						if g.templates == nil {
+							return nil
+						}
+						tpl, rErr := g.templates.lookupTemplateV1(root.templateID)
+						if rErr != nil {
+							return nil
+						}
+						cached.remember(tpl)
+					}
+				}
+				bm.templates = cached
+				if g.probe.meta.Options.RowSchema != nil {
+					var schemaState *nativeSchemaState
+					if g.probe.collection != nil {
+						schemaState = g.probe.collection.schema
+					}
+					planner, pErr := nativeJSONInsertPlannerForSchema(schemaState, g.probe.meta)
+					if pErr != nil {
+						return nil
+					}
+					bm.rowSchema = planner.options.rowSchema
+					bm.compiledRowSchema = planner.options.compiledRowSchema
+					if bm.rowSchema != nil && bm.compiledRowSchema == nil {
+						compiled, cErr := compileRowSchemaCached(bm.rowSchema)
+						if cErr != nil {
+							return nil
+						}
+						bm.compiledRowSchema = compiled
+					}
+				}
+			}
+		}
+		bindingMetas[i] = bm
+	}
+	if !anyRebaseBinding {
+		return nil
+	}
+	// Verify every waveRebaseEntry matches an actual inline mutation in t.bindings.
+	for i := range entries {
+		matched := false
+		for bi := 0; bi < t.count; bi++ {
+			g := &t.bindings[bi]
+			if g.incarnation != entries[i].incarnation {
+				continue
+			}
+			for j := range g.plan.mutations {
+				if bytes.Equal(g.plan.mutations[j].Key, entries[i].key) {
+					matched = true
+					break
+				}
+			}
+			break
+		}
+		if !matched {
+			return nil
+		}
+	}
+	isRebPoint := func(ns txnhistory.Namespace, key []byte) bool {
+		for bi := 0; bi < t.count; bi++ {
+			g := &t.bindings[bi]
+			if g.namespace() != ns {
+				continue
+			}
+			for i := range entries {
+				if entries[i].incarnation == g.incarnation && bytes.Equal(entries[i].key, key) {
+					return true
+				}
+			}
+			return false
+		}
+		return false
+	}
+	effectFlags := make([]bool, len(effects))
+	for i := range effects {
+		if effects[i].Kind == txnhistory.PointEffect && isRebPoint(effects[i].Namespace, effects[i].Key) {
+			effectFlags[i] = true
+		}
+	}
+	depFlags := make([]bool, len(t.dependencies))
+	for i := range t.dependencies {
+		if t.dependencies[i].Kind == txnhistory.PointEffect && isRebPoint(t.dependencies[i].Namespace, t.dependencies[i].Key) {
+			depFlags[i] = true
+		}
+	}
+	origMembers := make([]commitlog.CompositeMutationMember, len(members))
+	copy(origMembers, members)
+	return &nativeJSONWaveRebasePlan{
+		entries:     entries,
+		bindings:    bindingMetas,
+		effectFlags: effectFlags,
+		depFlags:    depFlags,
+		origMembers: origMembers,
+	}
 }
 
 var _ backenddb.NativeLogicalPlanWithReclaimer = (*nativeJSONLogicalGroup)(nil)
@@ -2950,6 +3627,10 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	}
 	t.logicalGroup = nativeJSONLogicalGroup{bindings: t.bindings, count: t.count, bootstrap: t.imported, opening: t.core, custody: t.custody, raw: t.rawStaged, returnCustodyOnInstall: returnCustodyOnInstall, reportProjectedGeneration: projected != nil}
 	plan := &t.logicalGroup
+	if len(t.waveRebaseEntries) > 0 && !sealed && apply == nil && !typedGroup && !t.rawStaged && memberCount == t.count && t.count <= nativeMultiPrimaryFastMax {
+		plan.rebase = t.buildWaveRebasePlanLocked(effects, members[:memberCount])
+	}
+	t.waveRebaseEntries = nil
 	if t.count <= len(plan.singleChange) {
 		plan.changes = plan.singleChange[:t.count]
 	} else if t.multiBacking != nil && len(t.multiBacking.changes) >= t.count {
@@ -3766,6 +4447,7 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.commitAfterCommit = nil
 	t.commitHooks = nil
 	t.commitAfterCommitHooks = nil
+	t.waveRebaseEntries = nil
 	clear(t.commitCountCoords)
 	t.commitCountCoords = nil
 	clear(t.commitCountCoordBuf[:])

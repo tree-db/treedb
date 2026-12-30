@@ -339,6 +339,113 @@ type NativePrimaryBatchParallelCombinable interface {
 	) (NativeFinalizedPublication, error)
 }
 
+// NativeWaveRebasedDoc carries a single wave-folded document replacement for
+// (Incarnation, Key) produced in cowFlatCombiner Step A.
+type NativeWaveRebasedDoc struct {
+	Incarnation uint64
+	Key         []byte
+	Doc         []byte
+}
+
+// CommandWALPayloadBackup holds the pre-rewrite payload bytes and CRC metadata
+// of a pre-assignment trusted CommandWALIntent so a pre-LSN wave abort or
+// fallback can restore the exact original intent before standalone execution.
+type CommandWALPayloadBackup struct {
+	payload                []byte
+	payloadCRC             uint32
+	hasPayloadCRC          bool
+	precompressedPayload   []byte
+	rawKVCompressedChecked bool
+}
+
+// ReplaceTrustedPayloadAndPrecomputeCRC updates a pre-assignment trusted
+// CommandWALIntent with a re-encoded payload (for example after folding a
+// commuting Read-Committed rebase inside a native flat-combiner wave) and
+// refreshes its IEEE CRC32 via PrecomputePayloadCRC. Must only be called
+// strictly before LSN assignment.
+func (intent *CommandWALIntent) ReplaceTrustedPayloadAndPrecomputeCRC(payload []byte) (CommandWALPayloadBackup, error) {
+	if intent == nil || intent.AssignedLSN() != 0 || intent.inner.staged || !intent.inner.trustedPayload {
+		return CommandWALPayloadBackup{}, ErrCommandWALRejected
+	}
+	if len(payload) == 0 || len(payload) > commitlog.MaxCompositeMutationPayloadBytesV1 {
+		return CommandWALPayloadBackup{}, ErrCommandWALRejected
+	}
+	backup := CommandWALPayloadBackup{
+		payload:                intent.inner.payload,
+		payloadCRC:             intent.inner.payloadCRC,
+		hasPayloadCRC:          intent.inner.hasPayloadCRC,
+		precompressedPayload:   intent.inner.precompressedPayload,
+		rawKVCompressedChecked: intent.inner.rawKVCompressedChecked,
+	}
+	intent.inner.payload = payload
+	intent.inner.precompressedPayload = nil
+	intent.inner.rawKVCompressedChecked = false
+	intent.inner.payloadCRC = 0
+	intent.inner.hasPayloadCRC = false
+	intent.PrecomputePayloadCRC()
+	return backup, nil
+}
+
+// RestoreTrustedPayload restores the pre-rewrite payload and CRC metadata of a
+// pre-assignment trusted CommandWALIntent after a pre-LSN wave fallback.
+func (intent *CommandWALIntent) RestoreTrustedPayload(backup CommandWALPayloadBackup) {
+	if intent == nil || intent.AssignedLSN() != 0 || intent.inner.staged {
+		return
+	}
+	intent.inner.payload = backup.payload
+	intent.inner.payloadCRC = backup.payloadCRC
+	intent.inner.hasPayloadCRC = backup.hasPayloadCRC
+	intent.inner.precompressedPayload = backup.precompressedPayload
+	intent.inner.rawKVCompressedChecked = backup.rawKVCompressedChecked
+}
+
+// NativePointRebaseCombinable is an optional extension of
+// NativePrimaryBatchCombinable implemented by primary-only native collection
+// mutation plans that carry commuting Read-Committed point rebase callbacks.
+// All folding, validation, and CommandWALIntent re-encoding happen strictly
+// pre-LSN inside cowFlatCombiner Step A.
+type NativePointRebaseCombinable interface {
+	NativePrimaryBatchCombinable
+	// HasRebasablePoints reports whether this plan has at least one primary
+	// point rebase eligible for same-key wave folding.
+	HasRebasablePoints() bool
+	// IsRebasableEffect reports whether plan.Effects[effectIdx] targets a
+	// rebasable primary point key owned by this plan.
+	IsRebasableEffect(effectIdx int) bool
+	// IsRebasableDependency reports whether plan.Dependencies[depIdx] targets
+	// a rebasable primary point key owned by this plan (never catalog or
+	// unrelated read-set dependencies).
+	IsRebasableDependency(depIdx int) bool
+	// InspectNativePointRebase validates bindings against latest and visits
+	// each touched (incarnation, primaryKey, stagedDoc, rebasable) tuple in
+	// plan order. Returning false rejects the member cleanly from the wave.
+	InspectNativePointRebase(latest NativeSemanticState, visit func(incarnation uint64, key, stagedDoc []byte, rebasable bool) bool) bool
+	// LookupPrimaryDoc reads the current inline document bytes for
+	// (incarnation, key) from latest/exact into dst (or returns a read-only
+	// slice valid for the duration of Step A).
+	LookupPrimaryDoc(latest NativeSemanticState, exact *Snapshot, incarnation uint64, key, dst []byte) (doc []byte, found bool, err error)
+	// RebaseWavePoint evaluates the member's Read-Committed rebase callback
+	// for (incarnation, key) against workingDoc without mutating member plan
+	// state or custody. Returning changed=false or err!=nil rejects the member
+	// cleanly to standalone fallback (never poisoning the wave).
+	RebaseWavePoint(incarnation uint64, key, workingDoc []byte) (newDoc []byte, changed bool, err error)
+	// StageWaveRebasedIntent re-encodes intent's CommandWAL payload using
+	// rebasedDocs and refreshes its payload CRC strictly pre-LSN. It returns a
+	// backup so any pre-LSN wave abort can restore the original intent cleanly.
+	StageWaveRebasedIntent(intent *CommandWALIntent, rebasedDocs []NativeWaveRebasedDoc) (CommandWALPayloadBackup, bool, error)
+	// PrepareCombinedNativePrimaryRebaseBatch merges plans[0..m-1] against
+	// latest/exact keeping only the final folded mutation per unique
+	// (incarnation, primaryKey). Any non-nil State on error is ONE owned
+	// private edge.
+	PrepareCombinedNativePrimaryRebaseBatch(
+		latest NativeSemanticState,
+		exact *Snapshot,
+		plans []NativePrimaryBatchCombinable,
+		finalDoc func(incarnation uint64, key []byte) ([]byte, bool),
+		runParallel func(tasks, work int, fn func(int)),
+	) (NativeFinalizedPublication, error)
+}
+
 // NativeConditionalTxn borrows the opening cut of the existing P1 transaction.
 // CommitNative and Close end that original transaction and its opening lifetime.
 type NativeConditionalTxn interface {

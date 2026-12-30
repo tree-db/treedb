@@ -796,10 +796,8 @@ func (ce *CompiledExpr) evalArrayFill(tuple []Value, meta RowMeta, arena *ByteAr
 		}
 		allocBytes += prefix * elemPayload
 	}
-	if arena != nil {
-		if lim := arena.remainingBudgetBytes(); lim >= 0 && allocBytes > lim {
-			return Value{}, fmt.Errorf("%w: array_fill allocation exceeds memory budget", ErrMemoryLimitExceeded)
-		}
+	if arena != nil && !arena.checkHeapBudget(allocBytes) {
+		return Value{}, fmt.Errorf("%w: array_fill allocation exceeds memory budget", ErrMemoryLimitExceeded)
 	}
 	return buildFilledArray(fillVal, dims), nil
 }

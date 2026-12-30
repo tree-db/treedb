@@ -6187,4 +6187,39 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("leaked on truncated spill activeHTMem=%d memHolders=%d", cTrunc.activeHTMem.Load(), cTrunc.memHolders.Load())
 		}
 	})
+
+	t.Run("array_fill_reclaims_empty_retained_arena_chunk_and_respects_live_bytes", func(t *testing.T) {
+		arena := NewByteArena(32 << 10)
+		defer arena.Release()
+		if _, err := arena.Alloc(1); err != nil {
+			t.Fatalf("initial 1-byte Alloc: %v", err)
+		}
+		ce := &CompiledExpr{
+			kind: ExprFunc,
+			fn:   fnArrayFill,
+			args: []*CompiledExpr{
+				{kind: ExprLiteral, lit: Int64Value(1)},
+				{kind: ExprLiteral, lit: ArrayValue([]Value{Int64Value(1)})},
+			},
+		}
+		// While the chunk holds live bytes, remaining headroom is 0 so array_fill must fail.
+		if _, err := ce.Eval(nil, RowMeta{}, arena, NullSemanticsSQL); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("array_fill with live 32 KiB chunk err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		// Reset retains the empty 32 KiB chunk; array_fill must reclaim it and succeed.
+		arena.Reset()
+		if !arena.hasEmptyRetainedChunk() {
+			t.Fatalf("expected empty retained chunk after Reset")
+		}
+		val, err := ce.Eval(nil, RowMeta{}, arena, NullSemanticsSQL)
+		if err != nil {
+			t.Fatalf("array_fill after Reset with empty retained chunk failed: %v", err)
+		}
+		if val.Kind != KindArray || len(val.Elems) != 1 || val.Elems[0].I64 != 1 {
+			t.Fatalf("unexpected array_fill result: %+v", val)
+		}
+		if arena.AllocatedBytes() != 0 {
+			t.Fatalf("expected idle retained chunk released, AllocatedBytes=%d", arena.AllocatedBytes())
+		}
+	})
 }

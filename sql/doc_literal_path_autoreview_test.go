@@ -6332,5 +6332,45 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if len(res2.Rows) != 1 || res2.Rows[0].Values[0].I64 != 6 || res2.Stats.RowsExamined != 3 {
 			t.Fatalf("idxPlan2 got rows=%+v examined=%d, want [id=6] examined=3", res2.Rows, res2.Stats.RowsExamined)
 		}
+
+		// 8. Codex P2 (PRRT_kwDOWSOVKs7KXUsm): inner LATERAL alias reusing an outer
+		//    BSON table alias must shadow whole-document references (`JSON_EXTRACT(l, '$.n')`).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_lat_shadow_lhs",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_lat_shadow_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_lat_shadow_rhs",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_lat_shadow_rhs: %v", err)
+		}
+		lshCol, _ := mgr.OpenCollection("ar_lat_shadow_lhs")
+		rshCol, _ := mgr.OpenCollection("ar_lat_shadow_rhs")
+		rawLHS, _ := bson.Marshal(bson.D{{Key: "outer_id", Value: int64(1)}, {Key: "n", Value: "from_outer"}})
+		rawRHS, _ := bson.Marshal(bson.D{{Key: "id", Value: int64(1)}, {Key: "n", Value: "from_inner"}})
+		_, _ = lshCol.Insert([]byte("l1"), rawLHS)
+		_, _ = rshCol.Insert([]byte("r1"), rawRHS)
+		var shadowGot string
+		if err := db.QueryRow(`
+			SELECT s.v
+			FROM ar_lat_shadow_lhs AS l
+			CROSS JOIN LATERAL (
+				SELECT JSON_EXTRACT(l, '$.n') AS v
+				FROM ar_lat_shadow_rhs AS l
+				WHERE l.id = outer_id
+			) AS s
+		`).Scan(&shadowGot); err != nil {
+			t.Fatalf("LATERAL inner alias shadowing outer BSON alias: %v", err)
+		}
+		if shadowGot != "from_inner" {
+			t.Fatalf("LATERAL inner alias shadow got %q, want from_inner", shadowGot)
+		}
 	})
 }

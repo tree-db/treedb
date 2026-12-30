@@ -314,6 +314,11 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 			return id
 		}
 		slot, subParts, ok = b.left.resolveIdentParts(id)
+		if ok && len(subParts) == 0 &&
+			(b.left.isSyntheticRawDocCol(slot) || (slot >= 0 && slot < len(b.left.syntheticDocCols) && b.left.syntheticDocCols[slot])) &&
+			(innerAliases[col] || (b.foldLocal && innerAliases[id.PostgresPart(0)])) {
+			return id
+		}
 	} else {
 		root := id.Parts[0]
 		if strings.EqualFold(root, "public") && len(id.Parts) >= 3 && !innerAliases["public"] && !b.left.rootAliases["public"] {
@@ -445,7 +450,8 @@ func (b *lateralOuterBinding) substituteRawBSONDocIdent(id *IdentExpr, innerAlia
 	var ok bool
 	if len(id.Parts) == 1 {
 		base := id.Parts[0]
-		if localAliases[base] || innerCols[base] || (b.foldLocal && (innerCols[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)])) {
+		if localAliases[base] || innerCols[base] || innerAliases[base] ||
+			(b.foldLocal && (innerCols[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)] || innerAliases[id.PostgresPart(0)])) {
 			return nil, false
 		}
 		isRoot, isDoc := b.left.resolveMemJSONTarget(base)

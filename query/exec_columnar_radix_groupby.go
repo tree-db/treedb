@@ -5257,6 +5257,7 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 		return
 	}
 	var maxExtra int64 = math.MaxInt64
+	hasCap := budgetBytes > 0
 	if budgetBytes > 0 {
 		// On normal partitions, cap eager pre-sizing at half of budgetBytes so
 		// skewed/repeating partitions never trigger false recursive splits.
@@ -5272,6 +5273,16 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 			return
 		}
 		maxExtra = preLimit - cur
+	}
+	if t.sharedBudget != nil && t.sharedBudget.maxMem > 0 {
+		hasCap = true
+		rem := t.sharedReserved - t.memBytes()
+		if rem <= 0 {
+			return
+		}
+		if rem < maxExtra {
+			maxExtra = rem
+		}
 	}
 
 	var initEnt int
@@ -5322,7 +5333,7 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 				unitBytes += aggPerEnt
 			}
 			targetEnt := initEnt
-			if budgetBytes > 0 && unitBytes > 0 {
+			if hasCap && unitBytes > 0 {
 				var curHeld int64
 				if needEnt {
 					curHeld += int64(curEntCap) * perEnt
@@ -5339,7 +5350,7 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 			if targetEnt >= 32 {
 				if needEnt && curEntCap < targetEnt {
 					entCap := targetEnt
-					if budgetBytes > 0 {
+					if hasCap {
 						if maxAllowed := curEntCap + int(maxExtra/perEnt); entCap > maxAllowed {
 							entCap = maxAllowed
 						}
@@ -5363,14 +5374,14 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 							t.entI64I64Str = nil
 							t.entI64I64Str = make([]radixEntryI64I64Str, 0, entCap)
 						}
-						if budgetBytes > 0 {
+						if hasCap {
 							maxExtra -= delta
 						}
 					}
 				}
 				if needCounts && cap(t.counts) < targetEnt && maxExtra > 0 {
 					cntCap := targetEnt
-					if budgetBytes > 0 {
+					if hasCap {
 						if maxAllowed := cap(t.counts) + int(maxExtra/8); cntCap > maxAllowed {
 							cntCap = maxAllowed
 						}
@@ -5379,14 +5390,14 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 						delta := int64(cntCap-cap(t.counts)) * 8
 						t.counts = nil
 						t.counts = make([]int64, 0, cntCap)
-						if budgetBytes > 0 {
+						if hasCap {
 							maxExtra -= delta
 						}
 					}
 				} else if needAggs && cap(t.aggs) < targetEnt*len(plan.aggs) && maxExtra > 0 {
 					nAggs := len(plan.aggs)
 					wantAggs := targetEnt * nAggs
-					if budgetBytes > 0 {
+					if hasCap {
 						if maxAllowed := cap(t.aggs) + int(maxExtra/radixAggStateBytes); wantAggs > maxAllowed {
 							wantAggs = (maxAllowed / nAggs) * nAggs
 						}
@@ -5395,7 +5406,7 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 						delta := int64(wantAggs-cap(t.aggs)) * radixAggStateBytes
 						t.aggs = nil
 						t.aggs = make([]radixAggState, 0, wantAggs)
-						if budgetBytes > 0 {
+						if hasCap {
 							maxExtra -= delta
 						}
 					}
@@ -5409,7 +5420,7 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 		if wantArena > radixMaxPreSizeArenaBytes {
 			wantArena = radixMaxPreSizeArenaBytes
 		}
-		if budgetBytes > 0 {
+		if hasCap {
 			if avail := maxExtra + int64(cap(t.strArena)); wantArena > avail {
 				wantArena = avail
 			}
@@ -5769,21 +5780,96 @@ func acquireRadixPartTableWithSharedBudget(
 		curMem := t.memBytes()
 		if budgetBytes <= 0 || (curMem <= budgetBytes && reusableTableFitsBudget(t, plan, estRows, estTotalBytes, zeroCopyChunks, budgetBytes)) {
 			if shared != nil && shared.maxMem > 0 {
-				if curMem > 0 && !shared.tryReserveActiveMemHeld(curMem) {
+				var haveBuckets int
+				var curBucketMem, wantBucketMem int64
+				if plan.useFlatI64Table() {
+					haveBuckets = cap(t.flatI64)
+					if haveBuckets > 0 {
+						wantBuckets := computeRadixFlatI64InitBuckets(estRows, budgetBytes, exactPreSize)
+						curBucketMem = int64(haveBuckets) * radixFlatI64SlotBytes
+						allocBuckets := wantBuckets
+						if allocBuckets > haveBuckets && budgetBytes > 0 {
+							avail := budgetBytes - (curMem - curBucketMem)
+							maxB := int(avail / radixFlatI64SlotBytes)
+							for allocBuckets > maxB && allocBuckets > 16 {
+								allocBuckets >>= 1
+							}
+						}
+						if allocBuckets > haveBuckets {
+							wantBucketMem = int64(allocBuckets) * radixFlatI64SlotBytes
+						} else {
+							wantBucketMem = curBucketMem
+						}
+					}
+				} else {
+					haveBuckets = min(cap(t.slotMeta), cap(t.slots))
+					if haveBuckets > 0 {
+						var wantBuckets int
+						if exactPreSize {
+							wantBuckets = computeRadixInitBuckets(estRows, 0)
+							for int64(radixGrowAt(wantBuckets)) <= estRows && wantBuckets < (1<<30) {
+								wantBuckets <<= 1
+							}
+						} else {
+							wantBuckets = computeRadixInitBuckets(estRows, budgetBytes)
+						}
+						curBucketMem = int64(cap(t.slotMeta))*2 + int64(cap(t.slots))*4
+						allocBuckets := wantBuckets
+						if allocBuckets > haveBuckets && budgetBytes > 0 {
+							avail := budgetBytes - (curMem - curBucketMem)
+							maxB := int(avail / radixBucketBytes)
+							for allocBuckets > maxB && allocBuckets > 16 {
+								allocBuckets >>= 1
+							}
+						}
+						if allocBuckets > haveBuckets {
+							wantBucketMem = int64(allocBuckets) * radixBucketBytes
+						} else {
+							wantBucketMem = curBucketMem
+						}
+					}
+				}
+				// Incompatible pooled layout (zero reusable buckets, e.g., non-flat
+				// table popped for flat COUNT(*) or scratch-only retained state):
+				// bypass pooled reset and use the upfront-reserving constructor so
+				// replacement buckets are never allocated before reserving shared memory.
+				if haveBuckets == 0 {
 					releaseRadixPartTable(t)
 					return newRadixPartTableWithSharedBudget(plan, seed, estRows, estTotalBytes, budgetBytes, semantics, exactSumStr, zeroCopyChunks, exactPreSize, shared)
 				}
-				t.sharedBudget = shared
-				t.sharedReserved = curMem
+				needMem := (curMem - curBucketMem) + wantBucketMem
+				if curMem > needMem {
+					needMem = curMem
+				}
+				if budgetBytes > 0 && needMem > budgetBytes {
+					releaseRadixPartTable(t)
+					return newRadixPartTableWithSharedBudget(plan, seed, estRows, estTotalBytes, budgetBytes, semantics, exactSumStr, zeroCopyChunks, exactPreSize, shared)
+				}
+				reserveBytes := needMem
+				if !plan.useFlatI64Table() && plan != nil {
+					estTotal := plan.worstCasePhase2TableBytes(estRows, estTotalBytes, zeroCopyChunks && plan.hasStrKey)
+					if budgetBytes > 0 && estTotal > budgetBytes {
+						estTotal = budgetBytes
+					}
+					if estTotal > shared.maxMem {
+						estTotal = shared.maxMem
+					}
+					if estTotal > reserveBytes {
+						reserveBytes = estTotal
+					}
+				}
+				if shared.tryReserveActiveMemHeld(reserveBytes) {
+					t.sharedBudget = shared
+					t.sharedReserved = reserveBytes
+				} else if reserveBytes > needMem && shared.tryReserveActiveMemHeld(needMem) {
+					t.sharedBudget = shared
+					t.sharedReserved = needMem
+				} else {
+					releaseRadixPartTable(t)
+					return newRadixPartTableWithSharedBudget(plan, seed, estRows, estTotalBytes, budgetBytes, semantics, exactSumStr, zeroCopyChunks, exactPreSize, shared)
+				}
 			}
-			// Under shared budget, avoid growing pooled slices beyond what was reserved
-			// during reset, then restore the caller's real per-table budgetBytes.
-			resetBudget := budgetBytes
-			if shared != nil && shared.maxMem > 0 && curMem > 0 && (resetBudget <= 0 || curMem < resetBudget) {
-				resetBudget = curMem
-			}
-			t.resetForNextPartitionInternal(seed, estRows, estTotalBytes, resetBudget, zeroCopyChunks, exactPreSize)
-			t.budgetBytes = budgetBytes
+			t.resetForNextPartitionInternal(seed, estRows, estTotalBytes, budgetBytes, zeroCopyChunks, exactPreSize)
 			if plan.valInputCount > len(t.valBufScratch) {
 				t.valBufScratch = make([]uint64, plan.valInputCount)
 			}

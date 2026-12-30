@@ -4365,3 +4365,85 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 		}
 	})
 }
+
+func TestAcquireRadixPartTableWithSharedBudget_PooledResetBudgetAndCapacity(t *testing.T) {
+	flatPlan := &radixGroupByPlan{
+		shape:         radixShapeInt64,
+		countStarOnly: true,
+		packHashMask:  true,
+		keyOffset:     8,
+		fixedBytes:    16,
+	}
+
+	// 1. Incompatible non-flat pooled table (retaining only scratch/chunkRefs
+	//    after flat cleanup) must NOT allocate replacement buckets before
+	//    reserving from shared budget; when shared.maxMem < 16*radixFlatI64SlotBytes
+	//    (256 B), acquire fails closed with errRadixPartitionTooLarge and leaves
+	//    shared.activeHTMem == 0 and peakMem == 0.
+	t.Run("incompatible_pooled_table_reserves_before_allocating", func(t *testing.T) {
+		nonFlat := &radixPartTable{
+			slotMeta:     make([]uint16, 64),
+			slots:        make([]uint32, 64),
+			wordsScratch: make([]uint64, 16), // 128 B retained scratch
+		}
+		radixPartTablePool.Put(nonFlat)
+		shared := &radixPhase2Collector{maxMem: 16*radixFlatI64SlotBytes - 1}
+		tbl, err := acquireRadixPartTableWithSharedBudget(flatPlan, 1, 16, 0, 4096, NullSemanticsSQL, false, false, false, shared)
+		if !errors.Is(err, errRadixPartitionTooLarge) || tbl != nil {
+			if tbl != nil {
+				releaseRadixPartTable(tbl)
+			}
+			t.Fatalf("incompatible pooled table under tight shared cap: tbl=%v err=%v, want (nil, errRadixPartitionTooLarge)", tbl != nil, err)
+		}
+		if got := shared.activeHTMem.Load(); got != 0 {
+			t.Fatalf("shared.activeHTMem leaked=%d, want 0", got)
+		}
+		if got := shared.peakMem.Load(); got != 0 {
+			t.Fatalf("shared.peakMem=%d, want 0", got)
+		}
+	})
+
+	// 2. Already-reserved 64-slot pooled flat table (1024 B) with a 4096 B
+	//    per-table budget and estRows=32 must keep all 64 slots usable under a
+	//    1024 B shared budget instead of shrinking to 32 slots and failing
+	//    growFlatI64 on the 20th distinct key.
+	t.Run("keeps_already_reserved_flat_capacity_usable", func(t *testing.T) {
+		pooled := &radixPartTable{
+			flatI64: make([]radixFlatI64Slot, 64),
+		}
+		radixPartTablePool.Put(pooled)
+		const flat64Bytes = int64(64) * radixFlatI64SlotBytes
+		shared := &radixPhase2Collector{maxMem: flat64Bytes}
+		tbl, err := acquireRadixPartTableWithSharedBudget(flatPlan, 1, 32, 0, 4096, NullSemanticsSQL, false, false, false, shared)
+		if err != nil {
+			t.Fatalf("acquireRadixPartTableWithSharedBudget(64-slot pooled): %v", err)
+		}
+		defer releaseRadixPartTable(tbl)
+		if len(tbl.flatI64) != 64 {
+			t.Fatalf("len(tbl.flatI64) = %d, want 64 (already-reserved slots must remain usable)", len(tbl.flatI64))
+		}
+		if got := shared.activeHTMem.Load(); got != flat64Bytes {
+			t.Fatalf("shared.activeHTMem = %d, want %d", got, flat64Bytes)
+		}
+		// Build one 8-byte-aligned raw int64 block with 32 distinct keys so
+		// decodeChunkWords uses zero-copy words (0 wordsScratch allocation).
+		words := make([]uint64, 33)
+		words[0] = (uint64(radixRawI64BlockFlag) << 56) | 32
+		for i := 1; i <= 32; i++ {
+			words[i] = uint64(i)
+		}
+		chunk := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(words))), len(words)*8)
+		if err := tbl.consumeChunkInt64Flat(context.Background(), chunk); err != nil {
+			t.Fatalf("consumeChunkInt64Flat(32 distinct keys) failed unexpectedly (premature grow?): %v", err)
+		}
+		if tbl.count != 32 {
+			t.Fatalf("tbl.count = %d, want 32", tbl.count)
+		}
+		if len(tbl.flatI64) != 64 {
+			t.Fatalf("tbl.flatI64 grew unexpectedly to %d", len(tbl.flatI64))
+		}
+		if peak := shared.peakMem.Load(); peak > flat64Bytes {
+			t.Fatalf("shared.peakMem=%d exceeded flat64Bytes=%d", peak, flat64Bytes)
+		}
+	})
+}

@@ -5271,3 +5271,186 @@ func TestSwapCollections_LegacyBackupIncarnationSerializationReplayAndRLS(t *tes
 		}
 	})
 }
+
+func TestAutoreview6556705771_SwapUnincorporatedWritesAndPinnedStagingPrivacy(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			// 1. PRRT_kwDOWSOVKs7KWh6c: Reject CommitWithSwaps when:
+			//    (a) swap target has staged DROP+CREATE + buffered writes without TargetWritesIncorporated
+			//    (b) non-target staged-created collection has buffered writes
+			//    (c) non-target schema-altered collection has buffered writes
+			for _, name := range []string{"tgt_recreate", "other_alter", "repl_a", "repl_b", "repl_c"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection(%s): %v", name, err)
+				}
+			}
+
+			// 1a. Staged DROP+CREATE on swap target with buffered writes and TargetWritesIncorporated=false.
+			tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("Begin tx1: %v", err)
+			}
+			if _, err := tx1.Get("tgt_recreate", []byte("seed")); err != nil {
+				t.Fatalf("tx1 prime read: %v", err)
+			}
+			if err := tx1.StageDropCollection("tgt_recreate"); err != nil {
+				t.Fatalf("StageDropCollection: %v", err)
+			}
+			if err := tx1.StageCreateCollection(CollectionMeta{
+				Name:    "tgt_recreate",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("StageCreateCollection: %v", err)
+			}
+			if _, err := tx1.Insert("tgt_recreate", []byte("lost_row"), []byte(`{"id":1}`)); err != nil {
+				t.Fatalf("tx1 Insert staged recreated target: %v", err)
+			}
+			if _, err := tx1.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:                   "tgt_recreate",
+				Replacement:              "repl_a",
+				TargetWritesIncorporated: false,
+			}}); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("CommitWithCollectionSwaps staged-recreated target without TargetWritesIncorporated = %v, want ErrTxnConflict", err)
+			}
+
+			// 1b. Non-target staged-created collection with buffered writes.
+			tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("Begin tx2: %v", err)
+			}
+			if _, err := tx2.Get("tgt_recreate", []byte("seed")); err != nil {
+				t.Fatalf("tx2 prime read: %v", err)
+			}
+			if err := tx2.StageCreateCollection(CollectionMeta{
+				Name:    "unswapped_created",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("StageCreateCollection unswapped_created: %v", err)
+			}
+			if _, err := tx2.Insert("unswapped_created", []byte("k1"), []byte(`{"id":1}`)); err != nil {
+				t.Fatalf("tx2 Insert unswapped_created: %v", err)
+			}
+			if _, err := tx2.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:      "tgt_recreate",
+				Replacement: "repl_b",
+			}}); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("CommitWithCollectionSwaps with non-target staged-created writes = %v, want ErrTxnConflict", err)
+			}
+
+			// 1c. Non-target schema-altered collection with buffered writes.
+			tx3, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("Begin tx3: %v", err)
+			}
+			if _, err := tx3.Get("tgt_recreate", []byte("seed")); err != nil {
+				t.Fatalf("tx3 prime read: %v", err)
+			}
+			if err := tx3.StageAlterMeta("other_alter", CollectionMeta{
+				Name:    "other_alter",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("StageAlterMeta other_alter: %v", err)
+			}
+			if _, err := tx3.Insert("other_alter", []byte("k1"), []byte(`{"id":1}`)); err != nil {
+				t.Fatalf("tx3 Insert other_alter: %v", err)
+			}
+			if _, err := tx3.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:      "tgt_recreate",
+				Replacement: "repl_c",
+			}}); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("CommitWithCollectionSwaps with non-target schema-altered writes = %v, want ErrTxnConflict", err)
+			}
+
+			// 2. PRRT_kwDOWSOVKs7KWh6j: First tx.Get and tx.Scan on a collection
+			//    whose name was dropped and reused for private staging AFTER tx
+			//    pinned its snapshot must still read the pinned public incarnation,
+			//    while writes retain live handle validation and a fresh tx sees not-found.
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "reused_snap_name",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection reused_snap_name: %v", err)
+			}
+			pubCol, err := mgr.OpenCollection("reused_snap_name")
+			if err != nil {
+				t.Fatalf("OpenCollection reused_snap_name: %v", err)
+			}
+			if _, err := pubCol.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+				t.Fatalf("Insert reused_snap_name: %v", err)
+			}
+			readTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("Begin readTx: %v", err)
+			}
+			defer func() { _ = readTx.Abort() }()
+
+			scanTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("Begin scanTx: %v", err)
+			}
+			defer func() { _ = scanTx.Abort() }()
+
+			// Drop the public collection and immediately reuse the exact same name
+			// for a private staging collection.
+			if dropped, err := mgr.DropCollection("reused_snap_name"); err != nil || !dropped {
+				t.Fatalf("DropCollection reused_snap_name: dropped=%v err=%v", dropped, err)
+			}
+			privCol, _, _, privLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "reused_snap_name",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil {
+				t.Fatalf("CreatePrivateStagingCollection reused_snap_name: %v", err)
+			}
+			defer privLease.Release()
+			if _, err := privCol.Insert([]byte("k1"), []byte(`{"v":999}`)); err != nil {
+				t.Fatalf("Insert privCol: %v", err)
+			}
+
+			// First Get on readTx (never touched reused_snap_name before reuse) sees public v=1.
+			gotDoc, err := readTx.Get("reused_snap_name", []byte("k1"))
+			if err != nil {
+				t.Fatalf("first readTx.Get after name reused for private staging: %v", err)
+			}
+			if string(gotDoc) != `{"v":1}` {
+				t.Fatalf("readTx.Get got %q, want {\"v\":1}", string(gotDoc))
+			}
+			// Writes on readTx must still enforce live handle validation.
+			if _, err := readTx.Insert("reused_snap_name", []byte("k2"), []byte(`{"v":2}`)); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("readTx.Insert after name reused for private staging = %v, want ErrCollectionNotFound", err)
+			}
+
+			// First Scan on scanTx (never touched reused_snap_name before reuse) sees public v=1.
+			var scanned []string
+			if _, err := scanTx.Scan("reused_snap_name", 10, func(rec DocumentRecord) (bool, error) {
+				scanned = append(scanned, string(rec.ID)+"="+string(rec.Document))
+				return true, nil
+			}); err != nil {
+				t.Fatalf("first scanTx.Scan after name reused for private staging: %v", err)
+			}
+			if len(scanned) != 1 || scanned[0] != `k1={"v":1}` {
+				t.Fatalf("scanTx.Scan got %v, want [k1={\"v\":1}]", scanned)
+			}
+
+			// Fresh tx opened after reuse must NOT see the private staging collection.
+			freshTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("Begin freshTx: %v", err)
+			}
+			defer func() { _ = freshTx.Abort() }()
+			if _, err := freshTx.Get("reused_snap_name", []byte("k1")); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("freshTx.Get on private staging = %v, want ErrCollectionNotFound", err)
+			}
+		})
+	}
+}

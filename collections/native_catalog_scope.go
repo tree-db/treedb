@@ -95,7 +95,7 @@ func (m *NativeJSONManager) captureCatalogWithLease(name string, privateLease *P
 	if err != nil {
 		return nil, err
 	}
-	if scope.collection.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, scope.collection.schema.meta.Name) {
+	if scope.collection.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, scope.collection.schema.meta.Name, scope.collection.incarnation) {
 		if privateLease == nil || !privateLease.matchesDB(m.db, scope.collection.schema.meta.Name, scope.collection.incarnation) {
 			return nil, tree.ErrKeyNotFound
 		}

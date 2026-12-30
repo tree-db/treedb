@@ -898,7 +898,7 @@ func (c *Collection) nativeGetManyViewBorrowedCut(
 		return "", true, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
 	}
 	meta := col.schema.meta
-	if meta.PrivateStaging || isPrivateStagingCollectionOnDB(c.nativeJSON.db, meta.Name) {
+	if meta.PrivateStaging || isPrivateStagingIncarnationOnDB(c.nativeJSON.db, meta.Name, col.incarnation) {
 		if c.privateStagingLease == nil || !c.privateStagingLease.matchesDB(c.nativeJSON.db, meta.Name, col.incarnation) {
 			handled = true
 			return "", true, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
@@ -1273,6 +1273,27 @@ func (c *Collection) openNativeReadViewFromCapture(capture backenddb.NativeSeman
 	return v, nil
 }
 
+func (m *NativeJSONManager) openNativeReadViewFromCapturePooled(capture backenddb.NativeSemanticCapture, name string) (*CollectionReadView, error) {
+	read, err := m.captureFromSharedCapturePooled(capture, name)
+	if err != nil {
+		return nil, err
+	}
+	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{})))
+	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(capture.NativeAllocator(), charge)
+	if err != nil {
+		return nil, joinErrors(err, read.releasePooled())
+	}
+	v := collectionReadViewPool.Get().(*CollectionReadView)
+	*v = CollectionReadView{collection: nil, nativeRead: read, pooled: true}
+	if useVal {
+		v.nativeLeaseVal = leaseVal
+		v.nativeLease = &v.nativeLeaseVal
+	} else {
+		v.nativeLease = leasePtr
+	}
+	return v, nil
+}
+
 // openNativeReadViewFromCapturePooled opens a single-owner pooled
 // CollectionReadView backed by collectionReadViewPool and nativeJSONReadPool.
 // Callers MUST NOT expose the view externally and MUST terminate it with a
@@ -1370,7 +1391,7 @@ func (m *CollectionManager) InspectNativeCatalogMetas(fn func(name string, meta 
 		if col == nil || col.schema == nil || col.schema.meta == nil {
 			return true
 		}
-		if col.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, name) {
+		if col.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, name, col.incarnation) {
 			return true
 		}
 		return fn(name, col.schema.meta)
@@ -1429,7 +1450,7 @@ func (c *Collection) InspectNativeMeta(fn func(meta *CollectionMeta) error) (han
 	if col.schema == nil || col.schema.meta == nil {
 		return false, nil
 	}
-	if col.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(c.nativeJSON.db, col.schema.meta.Name) {
+	if col.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(c.nativeJSON.db, col.schema.meta.Name, col.incarnation) {
 		if c.privateStagingLease == nil || !c.privateStagingLease.matchesDB(c.nativeJSON.db, col.schema.meta.Name, col.incarnation) {
 			handled = true
 			return true, joinErrors(ErrCollectionNotFound, tree.ErrKeyNotFound)

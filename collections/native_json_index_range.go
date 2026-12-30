@@ -349,7 +349,7 @@ func (c *Collection) scanNativeIndexRangeBorrowedCut(
 		return false, false, true, tree.ErrKeyNotFound
 	}
 	meta := col.schema.meta
-	if meta.PrivateStaging || isPrivateStagingCollectionOnDB(c.nativeJSON.db, meta.Name) {
+	if meta.PrivateStaging || isPrivateStagingIncarnationOnDB(c.nativeJSON.db, meta.Name, col.incarnation) {
 		if c.privateStagingLease == nil || !c.privateStagingLease.matchesDB(c.nativeJSON.db, meta.Name, col.incarnation) {
 			return false, false, true, tree.ErrKeyNotFound
 		}

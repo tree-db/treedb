@@ -167,7 +167,7 @@ func (m *NativeJSONManager) newReadFromCaptureWithLease(capture backenddb.Native
 		return nil, err
 	}
 	c := r.collection
-	if c.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, c.schema.meta.Name) {
+	if c.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, c.schema.meta.Name, c.incarnation) {
 		if privateLease == nil || !privateLease.matchesDB(m.db, c.schema.meta.Name, c.incarnation) {
 			return nil, tree.ErrKeyNotFound
 		}
@@ -319,7 +319,7 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 		return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 	}
 	meta := col.schema.meta
-	if meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, meta.Name) {
+	if meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, meta.Name, col.incarnation) {
 		if privateLease == nil || !privateLease.matchesDB(m.db, meta.Name, col.incarnation) {
 			return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 		}
@@ -432,7 +432,7 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte, pr
 		return nil, "", err
 	}
 	meta := col.schema.meta
-	if meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, meta.Name) {
+	if meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, meta.Name, col.incarnation) {
 		if privateLease == nil || !privateLease.matchesDB(m.db, meta.Name, col.incarnation) {
 			return nil, "", tree.ErrKeyNotFound
 		}
@@ -676,7 +676,7 @@ func (m *NativeJSONManager) withOneShotReadWithLease(name string, privateLease *
 		return err
 	}
 	c := r.collection
-	if c.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(m.db, c.schema.meta.Name) {
+	if c.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, c.schema.meta.Name, c.incarnation) {
 		if privateLease == nil || !privateLease.matchesDB(m.db, c.schema.meta.Name, c.incarnation) {
 			return tree.ErrKeyNotFound
 		}

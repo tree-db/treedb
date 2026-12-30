@@ -187,7 +187,7 @@ func (c *Collection) countNativeOmitPrimaryKeyIndexRows() (total int64, resultEr
 	if err != nil {
 		return 0, err
 	}
-	if state.schema.meta.PrivateStaging || isPrivateStagingCollectionOnDB(c.nativeJSON.db, state.schema.meta.Name) {
+	if state.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(c.nativeJSON.db, state.schema.meta.Name, state.incarnation) {
 		if c.privateStagingLease == nil || !c.privateStagingLease.matchesDB(c.nativeJSON.db, state.schema.meta.Name, state.incarnation) {
 			return 0, errors.Join(ErrCollectionNotFound, tree.ErrKeyNotFound)
 		}

@@ -5845,6 +5845,20 @@ func isPrivateStagingCollectionOnDB(db *backenddb.DB, name string) bool {
 	return active
 }
 
+func isPrivateStagingIncarnationOnDB(db *backenddb.DB, name string, incarnation uint64) bool {
+	if db == nil || name == "" || incarnation == 0 {
+		return false
+	}
+	dbCoord := collectionDBSchemaCoordinatorForDB(db)
+	if dbCoord == nil {
+		return false
+	}
+	dbCoord.stagingMu.RLock()
+	res, active := dbCoord.privateStaging[name]
+	dbCoord.stagingMu.RUnlock()
+	return active && res.incarnation == incarnation
+}
+
 func (m *CollectionManager) isPrivateStagingCollection(name string) bool {
 	if m == nil || name == "" {
 		return false
@@ -6687,7 +6701,7 @@ func (c *Collection) allowsNativeCollectionState(colState *nativeCollectionState
 	if colState == nil || colState.schema == nil || colState.schema.meta == nil {
 		return false
 	}
-	if !colState.schema.meta.PrivateStaging && !isPrivateStagingCollectionOnDB(c.nativeJSON.db, colState.schema.meta.Name) {
+	if !colState.schema.meta.PrivateStaging && !isPrivateStagingIncarnationOnDB(c.nativeJSON.db, colState.schema.meta.Name, colState.incarnation) {
 		return true
 	}
 	return c.privateStagingLease != nil && c.privateStagingLease.matchesDB(c.nativeJSON.db, colState.schema.meta.Name, colState.incarnation)

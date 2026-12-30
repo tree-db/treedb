@@ -3084,13 +3084,14 @@ type txnCollectionState struct {
 	hasWrites              bool
 
 	// Transactional DDL overlay state (staged in-memory until commit).
-	stagedCreated bool
-	stagedDropped bool
-	schemaAltered bool
-	indexAltered  bool
-	existedInSnap bool
-	boundCreated  bool
-	oversizedMaps uint8
+	stagedCreated    bool
+	stagedDropped    bool
+	schemaAltered    bool
+	indexAltered     bool
+	existedInSnap    bool
+	boundCreated     bool
+	readOnlySnapOnly bool
+	oversizedMaps    uint8
 
 	// Cleared pooled maps/arena retained across transactions while keeping
 	// active staging fields lazily nil until actually needed.
@@ -5174,7 +5175,7 @@ func (tx *Transaction) GetInto(collectionName string, documentID []byte, dst []b
 	if len(documentID) == 0 {
 		return dst[:0], false, errors.New("collections: document id cannot be empty")
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
 	if err != nil {
 		return dst[:0], false, err
 	}
@@ -5213,7 +5214,7 @@ func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(Doc
 	if fn == nil {
 		return false, errors.New("collections: scan callback is nil")
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
 	if err != nil {
 		return false, err
 	}
@@ -8948,20 +8949,22 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 		}
 		var swapOverlapErr error
 		tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
-			if st == nil || st.stagedCreated || st.stagedDropped {
+			if st == nil || st.stagedDropped {
 				return true
 			}
+			hasBufferedWrites := (st.hasWrites && len(st.writes) > 0) || st.hasAnyRebases()
 			if _, isTarget := swapTargetSet[name]; isTarget {
-				if !swapTargetAllowDiscard[name] && st.hasWrites && len(st.writes) > 0 {
+				if !swapTargetAllowDiscard[name] && hasBufferedWrites {
 					swapOverlapErr = fmt.Errorf("%w: buffered DML on swap target %q not marked incorporated into replacement", ErrTxnConflict, name)
 					return false
 				}
 				return true
 			}
-			if st.schemaAltered {
-				return true
+			if (st.stagedCreated || st.schemaAltered) && hasBufferedWrites {
+				swapOverlapErr = fmt.Errorf("%w: buffered DML on staged DDL collection %q cannot commit alongside swap batch", ErrTxnConflict, name)
+				return false
 			}
-			if _, clash := swapNonTargetSet[name]; clash && st.hasWrites && len(st.writes) > 0 {
+			if _, clash := swapNonTargetSet[name]; clash && hasBufferedWrites {
 				swapOverlapErr = fmt.Errorf("%w: buffered DML on swap collection %q overlaps swap batch", ErrTxnConflict, name)
 				return false
 			}
@@ -9659,6 +9662,10 @@ func (tx *Transaction) AuthorizeRLSBypassForCollection(ctx context.Context, tabl
 }
 
 func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState, error) {
+	return tx.ensureCollectionWithModeLocked(name, false)
+}
+
+func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool) (*txnCollectionState, error) {
 	if tx.manager != nil && tx.manager.CollectionRLSPolicy(name).Enabled {
 		if _, bypassed := tx.authorizedRLSBypass[name]; !bypassed {
 			return nil, ErrRLSMissingPrincipal
@@ -9668,11 +9675,56 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		if st.stagedDropped {
 			return nil, ErrCollectionNotFound
 		}
+		if !forRead && st.readOnlySnapOnly {
+			var (
+				col *Collection
+				err error
+			)
+			if tx.commandWALReplay {
+				col, err = tx.manager.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
+				if err == nil && col != nil {
+					col.commandWALReplay = true
+				}
+			} else {
+				col, err = tx.manager.OpenCollectionShared(name)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if tx.manager.nativeJSON != nil {
+				liveRead, liveErr := tx.manager.nativeJSON.Capture(name)
+				if liveErr != nil {
+					if errors.Is(liveErr, ErrCollectionNotFound) || errors.Is(liveErr, tree.ErrKeyNotFound) {
+						return nil, ErrTxnConflict
+					}
+					return nil, liveErr
+				}
+				liveInc := uint64(0)
+				if liveRead != nil {
+					if liveRead.collection != nil {
+						liveInc = liveRead.collection.incarnation
+					}
+					_ = liveRead.Close()
+				}
+				if liveInc == 0 {
+					return nil, ErrTxnConflict
+				}
+				st.nativeIncarnation = liveInc
+			} else {
+				if col.writeDomain == nil || col.writeDomain.dropped.Load() {
+					return nil, ErrTxnConflict
+				}
+				st.legacyDomain = col.writeDomain
+			}
+			st.col = col
+			st.readOnlySnapOnly = false
+		}
 		return st, nil
 	}
 	var (
-		col *Collection
-		err error
+		col              *Collection
+		err              error
+		readOnlySnapOnly bool
 	)
 	if tx.commandWALReplay {
 		col, err = tx.manager.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
@@ -9683,7 +9735,12 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		col, err = tx.manager.OpenCollectionShared(name)
 	}
 	if err != nil {
-		return nil, err
+		if !forRead || tx.commandWALReplay || tx.opts.Isolation == IsolationReadCommitted ||
+			(!errors.Is(err, ErrCollectionNotFound) && !errors.Is(err, tree.ErrKeyNotFound)) {
+			return nil, err
+		}
+		readOnlySnapOnly = true
+		err = nil
 	}
 	var (
 		view                   *CollectionReadView
@@ -9700,13 +9757,28 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		existedInSnap          bool
 	)
 	if tx.manager.nativeJSON != nil {
-		view, err = col.openNativeReadViewFromCapturePooled(tx.nativeCapture)
-		if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
-			return nil, err
+		if readOnlySnapOnly {
+			if tx.nativeCapture == nil {
+				return nil, ErrCollectionNotFound
+			}
+			v, rErr := tx.manager.nativeJSON.openNativeReadViewFromCapturePooled(tx.nativeCapture, name)
+			if rErr != nil {
+				if errors.Is(rErr, tree.ErrKeyNotFound) || errors.Is(rErr, ErrCollectionNotFound) {
+					return nil, ErrCollectionNotFound
+				}
+				return nil, rErr
+			}
+			view = v
+		} else {
+			view, err = col.openNativeReadViewFromCapturePooled(tx.nativeCapture)
+			if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+				return nil, err
+			}
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				view = nil
+			}
 		}
-		if errors.Is(err, tree.ErrKeyNotFound) {
-			view = nil
-		} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
+		if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
 			existedInSnap = true
 			snapNativeIncarnation = view.nativeRead.collection.incarnation
 			nativeIncarnation = snapNativeIncarnation
@@ -9720,7 +9792,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 				nativeSchemaHashValid = true
 			}
 		}
-		if nativeIncarnation == 0 {
+		if !readOnlySnapOnly && nativeIncarnation == 0 {
 			// Bind live handle identity ONLY for DML commit routing. Do NOT
 			// set existedInSnap or snapNativeIncarnation from the live catalog.
 			liveRead, liveErr := tx.manager.nativeJSON.Capture(name)
@@ -9746,6 +9818,32 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 				return nil, ErrTxnConflict
 			}
 		}
+	} else if readOnlySnapOnly {
+		if tx.snap == nil {
+			return nil, ErrCollectionNotFound
+		}
+		catalog, catErr := loadCollectionCatalog(tx.snap, name)
+		if catErr != nil {
+			return nil, catErr
+		}
+		if catalog == nil {
+			return nil, ErrCollectionNotFound
+		}
+		snapLegacyIncarnation, err = loadLegacyCatalogIncarnation(tx.snap, name)
+		if err != nil {
+			return nil, err
+		}
+		if catalog.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(tx.manager.backingDB(), name, snapLegacyIncarnation) {
+			return nil, ErrCollectionNotFound
+		}
+		existedInSnap = true
+		legacyPrimaryRoot = catalog.rootID(catalog.primaryRootName)
+		legacyCatalogHash, err = legacyCatalogFingerprint(catalog)
+		if err != nil {
+			return nil, err
+		}
+		legacyCatalogHashValid = true
+		view = newCollectionReadViewAtSnapshot(&Collection{db: tx.manager.backingDB(), name: name, manager: tx.manager}, tx.snap, catalog, false, mappedresource.ScopeCollectionReadView)
 	} else {
 		legacyDomain = col.writeDomain
 		if legacyDomain == nil || legacyDomain.dropped.Load() {
@@ -9825,6 +9923,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	st.snapLegacyIncarnation = snapLegacyIncarnation
 	st.legacyDomain = legacyDomain
 	st.existedInSnap = existedInSnap
+	st.readOnlySnapOnly = readOnlySnapOnly
 	tx.setColLocked(name, st)
 	return st, nil
 }

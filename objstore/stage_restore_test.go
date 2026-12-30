@@ -1332,3 +1332,144 @@ func TestStageIncrementalSnapshot_RejectsReadOnlyRemoteBackedBeforeUploadAndAllo
 		t.Fatalf("unexpected hybrid manifest: %+v", stagedHybrid)
 	}
 }
+
+func TestStageIncrementalSnapshot_LargeHybridMarkerAndStrictMarkerValidation(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	d := openTestStandaloneDB(t, srcDir)
+	largeVal := bytes.Repeat([]byte("large-hybrid-marker-payload-"), 128)
+	if err := d.SetSync([]byte("k-large"), largeVal); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+
+	mem := objstore.NewMemoryBackend()
+	prevManifest, err := objstore.PublishSnapshot(ctx, d, srcDir, mem, "tenant/large-marker", objstore.PublishOptions{
+		SnapshotID: "snap-base-large",
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid hybrid marker strictly > 64 MiB must stream cleanly through
+	// StageIncrementalSnapshot preflight AND carry-forward.
+	hybridDir := filepath.Join(t.TempDir(), "hybrid-large-marker")
+	hHandle, err := objstore.OpenHybridSnapshot(ctx, hybridDir, mem, "tenant/large-marker", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot: %v", err)
+	}
+	if err := hHandle.DB.SetSync([]byte("k-new"), []byte("v-new")); err != nil {
+		_ = hHandle.Close()
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(hybridDir, ".objstore_valid.json")
+	origMarker, err := os.ReadFile(markerPath)
+	if err != nil {
+		_ = hHandle.Close()
+		t.Fatal(err)
+	}
+	trimmed := bytes.TrimSpace(origMarker)
+	if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '}' {
+		_ = hHandle.Close()
+		t.Fatalf("unexpected marker shape: %q", string(trimmed))
+	}
+	// Stream >64 MiB of valid JSON whitespace before the closing '}' without
+	// allocating a single 65 MiB slice in the test.
+	f, err := os.OpenFile(markerPath, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = hHandle.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.Write(trimmed[:len(trimmed)-1]); err != nil {
+		_ = f.Close()
+		_ = hHandle.Close()
+		t.Fatal(err)
+	}
+	padChunk := bytes.Repeat([]byte(" "), 1<<20) // 1 MiB chunk
+	for i := 0; i < 65; i++ {                    // 65 MiB > 64 MiB maxValidityMarkerBytes
+		if _, err := f.Write(padChunk); err != nil {
+			_ = f.Close()
+			_ = hHandle.Close()
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.Write([]byte("}\n")); err != nil {
+		_ = f.Close()
+		_ = hHandle.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = hHandle.Close()
+		t.Fatal(err)
+	}
+	info, err := os.Stat(markerPath)
+	if err != nil || info.Size() <= 64<<20 {
+		_ = hHandle.Close()
+		t.Fatalf("expected hybrid marker > 64 MiB, stat=(%v, %v)", info, err)
+	}
+
+	staged, err := objstore.StageIncrementalSnapshot(ctx, hHandle.DB, hybridDir, mem, "tenant/large-marker", prevManifest, objstore.PublishOptions{
+		SnapshotID: "snap-hybrid-large-marker",
+	})
+	_ = hHandle.Close()
+	if err != nil {
+		t.Fatalf("expected >64 MiB valid hybrid marker to succeed in StageIncrementalSnapshot, got %v", err)
+	}
+	if len(staged.RemoteSegments) == 0 {
+		t.Fatalf("expected carried-forward remote segments in staged manifest, got %+v", staged)
+	}
+
+	// 2. Duplicate hybrid keys and malformed remote_segments elements MUST be
+	// rejected at preflight BEFORE any backend Put calls.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "duplicate_hybrid_keys",
+			body: `{"snapshot_id":"s1","hybrid":true,"hybrid":false,"remote_backed":true}`,
+		},
+		{
+			name: "duplicate_remote_backed_keys",
+			body: `{"snapshot_id":"s1","remote_backed":true,"remote_backed":false}`,
+		},
+		{
+			name: "malformed_remote_segments_element",
+			body: `{"snapshot_id":"s1","hybrid":true,"remote_backed":true,"remote_segments":[123]}`,
+		},
+		{
+			name: "null_remote_segments_element",
+			body: `{"snapshot_id":"s1","hybrid":true,"remote_backed":true,"remote_segments":[null]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badDir := filepath.Join(t.TempDir(), tc.name)
+			if err := os.MkdirAll(badDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(badDir, "index.db"), []byte("meta"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(badDir, ".objstore_valid.json"), []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			spy := &putCountingBackend{MemoryBackend: objstore.NewMemoryBackend()}
+			if _, err := objstore.StageIncrementalSnapshot(ctx, nil, badDir, spy, "tenant/bad", nil, objstore.PublishOptions{
+				SnapshotID: "snap-bad",
+			}); err == nil {
+				t.Fatalf("expected %s marker to be rejected at preflight", tc.name)
+			}
+			if spy.puts.Load() != 0 {
+				t.Fatalf("expected 0 backend Put calls for rejected %s marker, got %d", tc.name, spy.puts.Load())
+			}
+		})
+	}
+}

@@ -2,6 +2,7 @@ package objstore
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -1655,6 +1656,196 @@ func isValidityMarkerRemoteBacked(marker localValidityMarker) bool {
 		strings.TrimSpace(marker.ManifestSHA256) != ""
 }
 
+func decodePublishRemoteObjectRefArray(dec *json.Decoder, field string) ([]RemoteObjectRef, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok == nil {
+		return nil, nil
+	}
+	if tok != json.Delim('[') {
+		return nil, fmt.Errorf("expected JSON array or null for %s, got %v", field, tok)
+	}
+	var refs []RemoteObjectRef
+	for dec.More() {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("invalid %s element: %w", field, err)
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return nil, fmt.Errorf("expected JSON object element in %s", field)
+		}
+		var ref RemoteObjectRef
+		subDec := json.NewDecoder(bytes.NewReader(trimmed))
+		subDec.DisallowUnknownFields()
+		if err := subDec.Decode(&ref); err != nil {
+			return nil, fmt.Errorf("decode %s element: %w", field, err)
+		}
+		if trailing, err := subDec.Token(); err != io.EOF {
+			if err != nil {
+				return nil, fmt.Errorf("decode %s element: %w", field, err)
+			}
+			return nil, fmt.Errorf("unexpected trailing token %v in %s element", trailing, field)
+		}
+		refs = append(refs, ref)
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if end != json.Delim(']') {
+		return nil, fmt.Errorf("unexpected JSON token %v, want ]", end)
+	}
+	return refs, nil
+}
+
+// readValidatedPublishValidityMarker opens .objstore_valid.json strictly inside
+// dir via *os.Root (no-follow, regular file, FIFO-safe) and streams its JSON
+// payload without the 64 MiB staging cap so large valid OpenHybridSnapshot
+// markers are accepted while rejecting duplicate/conflicting keys, wrong field
+// types, malformed RemoteObjectRef elements, deep nesting, or trailing garbage.
+func readValidatedPublishValidityMarker(dir string) (marker localValidityMarker, exists bool, remoteBacked bool, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return localValidityMarker{}, false, false, err
+	}
+	defer root.Close()
+	f, exists, err := openOptionalRegularFileInRoot(root, validityMarkerFileName)
+	if err != nil || !exists {
+		return localValidityMarker{}, exists, false, err
+	}
+	defer f.Close()
+
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 64<<10))
+	tok, err := dec.Token()
+	if err != nil {
+		return localValidityMarker{}, true, false, err
+	}
+	if tok != json.Delim('{') {
+		return localValidityMarker{}, true, false, fmt.Errorf("expected JSON object, got %v", tok)
+	}
+
+	seen := make(map[string]struct{}, 8)
+	sawRemoteBacked := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return localValidityMarker{}, true, false, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return localValidityMarker{}, true, false, fmt.Errorf("expected JSON object key, got %T", keyTok)
+		}
+		lower := strings.ToLower(key)
+		switch lower {
+		case "snapshot_id", "meta_sha256", "manifest_sha256":
+			if _, dup := seen[lower]; dup {
+				return localValidityMarker{}, true, false, fmt.Errorf("duplicate key %q in validity marker", key)
+			}
+			seen[lower] = struct{}{}
+			valTok, err := dec.Token()
+			if err != nil {
+				return localValidityMarker{}, true, false, err
+			}
+			var s string
+			if valTok != nil {
+				strVal, ok := valTok.(string)
+				if !ok {
+					return localValidityMarker{}, true, false, fmt.Errorf("expected string for %s, got %T", key, valTok)
+				}
+				s = strVal
+			}
+			switch lower {
+			case "snapshot_id":
+				marker.SnapshotID = s
+			case "meta_sha256":
+				marker.MetaSHA256 = s
+			case "manifest_sha256":
+				marker.ManifestSHA256 = s
+			}
+		case "remote_backed":
+			if _, dup := seen[lower]; dup {
+				return localValidityMarker{}, true, false, fmt.Errorf("duplicate key %q in validity marker", key)
+			}
+			seen[lower] = struct{}{}
+			valTok, err := dec.Token()
+			if err != nil {
+				return localValidityMarker{}, true, false, err
+			}
+			if valTok != nil {
+				b, ok := valTok.(bool)
+				if !ok {
+					return localValidityMarker{}, true, false, fmt.Errorf("expected bool for remote_backed, got %T", valTok)
+				}
+				sawRemoteBacked = true
+				marker.RemoteBacked = b
+			}
+		case "hybrid":
+			if _, dup := seen[lower]; dup {
+				return localValidityMarker{}, true, false, fmt.Errorf("duplicate key %q in validity marker", key)
+			}
+			seen[lower] = struct{}{}
+			valTok, err := dec.Token()
+			if err != nil {
+				return localValidityMarker{}, true, false, err
+			}
+			if valTok != nil {
+				b, ok := valTok.(bool)
+				if !ok {
+					return localValidityMarker{}, true, false, fmt.Errorf("expected bool for hybrid, got %T", valTok)
+				}
+				marker.Hybrid = b
+			}
+		case "remote_segments":
+			if _, dup := seen[lower]; dup {
+				return localValidityMarker{}, true, false, fmt.Errorf("duplicate key %q in validity marker", key)
+			}
+			seen[lower] = struct{}{}
+			refs, err := decodePublishRemoteObjectRefArray(dec, key)
+			if err != nil {
+				return localValidityMarker{}, true, false, err
+			}
+			marker.RemoteSegments = refs
+		case "remote_column_assets":
+			if _, dup := seen[lower]; dup {
+				return localValidityMarker{}, true, false, fmt.Errorf("duplicate key %q in validity marker", key)
+			}
+			seen[lower] = struct{}{}
+			refs, err := decodePublishRemoteObjectRefArray(dec, key)
+			if err != nil {
+				return localValidityMarker{}, true, false, err
+			}
+			marker.RemoteColumnAssets = refs
+		default:
+			if err := skipJSONValue(dec, 1); err != nil {
+				return localValidityMarker{}, true, false, err
+			}
+		}
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return localValidityMarker{}, true, false, err
+	}
+	if end != json.Delim('}') {
+		return localValidityMarker{}, true, false, fmt.Errorf("expected }, got %v", end)
+	}
+	if trailing, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return localValidityMarker{}, true, false, err
+		}
+		return localValidityMarker{}, true, false, fmt.Errorf("unexpected trailing JSON token %v", trailing)
+	}
+
+	remoteBacked = marker.RemoteBacked ||
+		marker.Hybrid ||
+		len(marker.RemoteSegments) > 0 ||
+		len(marker.RemoteColumnAssets) > 0 ||
+		(!sawRemoteBacked && (strings.TrimSpace(marker.MetaSHA256) != "" || strings.TrimSpace(marker.ManifestSHA256) != ""))
+	return marker, true, remoteBacked, nil
+}
+
 func joinPrefixKey(prefix string, parts ...string) string {
 	cleanParts := make([]string, 0, len(parts)+1)
 	p := strings.Trim(strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/"), "/")
@@ -1886,11 +2077,6 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		if err := opts.Inventory.CheckLimits(0, 0); err != nil {
 			return nil, err
 		}
-		if exists, remoteBacked, _, markerErr := inspectLocalValidityMarker(localDir); markerErr != nil {
-			return nil, fmt.Errorf("objstore: read validity marker in %q: %w", localDir, markerErr)
-		} else if exists && remoteBacked {
-			return nil, errors.New("objstore: inventory requires a fully local snapshot")
-		}
 		expected = make(inventoryCheck, len(opts.Inventory.Files))
 		for _, file := range opts.Inventory.Files {
 			expected[file.Path] = file
@@ -1938,9 +2124,14 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			return nil, err
 		}
 	}
-	if exists, remoteBacked, hybrid, markerErr := inspectLocalValidityMarker(localDir); markerErr != nil {
+	publishMarker, hasPublishMarker, publishRemoteBacked, markerErr := readValidatedPublishValidityMarker(localDir)
+	if markerErr != nil {
 		return nil, fmt.Errorf("objstore: read validity marker in %q: %w", localDir, markerErr)
-	} else if exists && remoteBacked && !hybrid {
+	}
+	if opts.Inventory != nil && hasPublishMarker && publishRemoteBacked {
+		return nil, errors.New("objstore: inventory requires a fully local snapshot")
+	}
+	if hasPublishMarker && publishRemoteBacked && !publishMarker.Hybrid {
 		return nil, fmt.Errorf("objstore: read-only remote-backed snapshot source %q cannot be published directly; materialize locally via RestoreSnapshot first", localDir)
 	}
 	if d != nil {
@@ -2672,7 +2863,8 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	// reference MUST match the mounted base snapshot's exact object identity
 	// (ObjectKey, Bytes, and SHA256) so an unrelated prev manifest with matching
 	// segment filenames can never substitute different object contents.
-	if marker, ok := readValidityMarker(localDir); ok && marker.Hybrid {
+	if hasPublishMarker && publishMarker.Hybrid {
+		marker := publishMarker
 		carryForward := func(mountedRefs []RemoteObjectRef, localRefs []RemoteObjectRef, prevByPath map[string]RemoteObjectRef, kind string) ([]RemoteObjectRef, error) {
 			if len(mountedRefs) == 0 {
 				return localRefs, nil

@@ -4727,5 +4727,16 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if gotTag != "pk_hit" {
 			t.Fatalf("PK fast-path UPDATE FROM BSON binary predicate did not update row: got tag=%q, want pk_hit", gotTag)
 		}
+
+		// 7. Explicit table alias in DELETE/UPDATE RETURNING must register the
+		//    raw BSON slot so JSON_EXTRACT(t._doc, '$.items[0].bin') returns
+		//    native bytes identically to unqualified JSON_EXTRACT(_doc, ...).
+		var delUnqualBin, delAliasBin []byte
+		if err := db.QueryRow(`DELETE FROM ar_bson_u64 AS t WHERE _id = 'u1' RETURNING JSON_EXTRACT(_doc, '$.items[0].bin'), JSON_EXTRACT(t._doc, '$.items[0].bin')`).Scan(&delUnqualBin, &delAliasBin); err != nil {
+			t.Fatalf("DELETE AS t RETURNING JSON_EXTRACT(t._doc, '$.items[0].bin'): %v", err)
+		}
+		if !bytes.Equal(delUnqualBin, wantBin) || !bytes.Equal(delAliasBin, wantBin) {
+			t.Fatalf("DELETE AS t RETURNING binary mismatch: unqual=%x alias=%x want=%x", delUnqualBin, delAliasBin, wantBin)
+		}
 	})
 }

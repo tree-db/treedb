@@ -166,6 +166,12 @@ func registerReturningTableAlias(tbl *memTable, alias string) {
 		tbl.colIndex[alias+"."+c] = i
 		tbl.qualIndex[recordColumn{source: alias, field: c}] = i
 	}
+	if def, ok := tbl.syntheticDocSlots[""]; ok {
+		tbl.syntheticDocSlots[alias] = def
+	}
+	if def, ok := tbl.syntheticBSONDocSlots[""]; ok {
+		tbl.syntheticBSONDocSlots[alias] = def
+	}
 	if tbl.rootAliases == nil {
 		tbl.rootAliases = make(map[string]bool, 2)
 	}

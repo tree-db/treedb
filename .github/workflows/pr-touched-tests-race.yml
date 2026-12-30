@@ -61,7 +61,8 @@ jobs:
           if git rev-parse --verify HEAD^2 >/dev/null 2>&1 && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             python3 -B .github/scripts/run_touched_go_tests.py \
               --base HEAD^1 \
-              --head HEAD
+              --head HEAD \
+              --short
           else
             if ! git merge-base "refs/remotes/origin/${BASE_REF}" HEAD >/dev/null 2>&1; then
               git fetch --no-tags --depth=200 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" "refs/pull/${PR_NUMBER}/merge" || \
@@ -72,9 +73,16 @@ jobs:
               git fetch --no-tags --unshallow origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" "refs/pull/${PR_NUMBER}/merge" || \
                 git fetch --no-tags --unshallow origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
             fi
-            git rev-parse --verify HEAD^1 >/dev/null 2>&1
-            git merge-base "refs/remotes/origin/${BASE_REF}" HEAD >/dev/null 2>&1
-            python3 -B .github/scripts/run_touched_go_tests.py \
-              --base "refs/remotes/origin/${BASE_REF}" \
-              --head HEAD
+            if git rev-parse --verify HEAD^2 >/dev/null 2>&1 && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              python3 -B .github/scripts/run_touched_go_tests.py \
+                --base HEAD^1 \
+                --head HEAD \
+                --short
+            else
+              git merge-base "refs/remotes/origin/${BASE_REF}" HEAD >/dev/null 2>&1
+              python3 -B .github/scripts/run_touched_go_tests.py \
+                --base "refs/remotes/origin/${BASE_REF}" \
+                --head HEAD \
+                --short
+            fi
           fi

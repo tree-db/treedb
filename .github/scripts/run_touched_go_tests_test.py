@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -858,8 +859,32 @@ func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
             self.assertEqual(len(plans), 1)
             self.assertEqual(plans[0].tests, ["TestEmptyResults"])
             if shutil.which("go") is not None:
-                rc = run_touched_go_tests.execute_plans(tmp, plans, timeout="30s")
-                self.assertNotEqual(rc, 0)
+                script_path = os.path.join(
+                    os.path.dirname(os.path.abspath(run_touched_go_tests.__file__)),
+                    "run_touched_go_tests.py",
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        script_path,
+                        "--repo-root",
+                        tmp,
+                        "--base",
+                        base_sha,
+                        "--head",
+                        pr_head,
+                        "--timeout",
+                        "30s",
+                    ],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                combined = proc.stdout + "\n" + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, combined)
+                self.assertIn("=== RUN   TestEmptyResults", combined)
+                self.assertIn("must run and fail v2", combined)
 
         # Invalid import path containing "no go files" must NOT be treated as a
         # build-constraint exclusion.
@@ -874,6 +899,63 @@ func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
                 "build constraints exclude all Go files in /tmp/pkg"
             )
         )
+
+    def test_changed_testmain_hook_executes_under_race_even_with_no_named_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(
+                tmp,
+                "pkg/main_test.go",
+                'package pkg\n\nimport (\n\t"os"\n\t"testing"\n)\n\nfunc TestMain(m *testing.M) {\n\tos.Exit(m.Run())\n}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init TestMain")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/testmain-fail")
+            _write(
+                tmp,
+                "pkg/main_test.go",
+                'package pkg\n\nimport (\n\t"fmt"\n\t"os"\n\t"testing"\n)\n\nfunc TestMain(m *testing.M) {\n\t_ = m.Run()\n\tfmt.Fprintln(os.Stderr, "testmain runtime failure sentinel")\n\tos.Exit(1)\n}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "modify TestMain to fail at runtime")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].tests, [])
+            self.assertEqual(plans[0].test_main_files, ["pkg/main_test.go"])
+            self.assertEqual(plans[0].to_dict()["mode"], "run_testmain")
+            self.assertEqual(plans[0].to_dict()["run_regex"], "^$")
+            if shutil.which("go") is not None:
+                script_path = os.path.join(
+                    os.path.dirname(os.path.abspath(run_touched_go_tests.__file__)),
+                    "run_touched_go_tests.py",
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        script_path,
+                        "--repo-root",
+                        tmp,
+                        "--base",
+                        base_sha,
+                        "--head",
+                        pr_head,
+                        "--timeout",
+                        "30s",
+                        "--short",
+                    ],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                combined = proc.stdout + "\n" + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, combined)
+                self.assertIn("testmain runtime failure sentinel", combined)
 
     def test_go_build_after_block_comment_terminator_on_same_line_ignored(self) -> None:
         # Go ignores //go:build when preceded by /* ... */ on the same physical line

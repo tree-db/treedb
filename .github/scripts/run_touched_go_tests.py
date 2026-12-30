@@ -47,10 +47,18 @@ class PackagePlan:
     touched_files: list[str]
     tests: list[str]
     file_tests: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    test_main_files: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
-        mode = "run_tests" if self.tests else "compile_only"
-        run_regex = f"^({'|'.join(self.tests)})$" if self.tests else None
+        if self.tests:
+            mode = "run_tests"
+            run_regex: str | None = f"^({'|'.join(self.tests)})$"
+        elif self.test_main_files:
+            mode = "run_testmain"
+            run_regex = "^$"
+        else:
+            mode = "compile_only"
+            run_regex = None
         return {
             "module_dir": self.module_dir,
             "package": self.package,
@@ -58,6 +66,7 @@ class PackagePlan:
             "touched_files": list(self.touched_files),
             "tests": list(self.tests),
             "file_tests": {k: list(v) for k, v in sorted(self.file_tests.items())},
+            "test_main_files": list(self.test_main_files),
             "run_regex": run_regex,
         }
 
@@ -254,12 +263,12 @@ def _find_testing_import_qualifiers(tokens: list[tuple[str, str, int, int]]) -> 
     return qualifiers
 
 
-def _is_single_testing_t_param(
-    fn_name: str,
+def _is_single_testing_param(
     param_tokens: list[tuple[str, str, int, int]],
     testing_qualifiers: set[str],
+    expected_type: str,
 ) -> bool:
-    """Return True iff parameter tokens can represent a single `*testing.T` (including type aliases)."""
+    """Return True iff parameter tokens represent a single `*testing.<expected_type>` (or alias)."""
     cleaned = [(k, t) for (k, t, _, _) in param_tokens]
     if cleaned and cleaned[-1] == ("PUNCT", ","):
         cleaned = cleaned[:-1]
@@ -271,8 +280,7 @@ def _is_single_testing_t_param(
     else:
         type_tokens = cleaned
 
-    # Qualified pointer type: `*qual.T` (Go cmd/go/internal/load/test.go requires
-    # the selector name to be `T`, rejecting `*qual.MyT` or `*testing.M`).
+    # Qualified pointer type: `*qual.<expected_type>`
     if (
         len(type_tokens) == 4
         and type_tokens[0] == ("PUNCT", "*")
@@ -282,29 +290,38 @@ def _is_single_testing_t_param(
     ):
         qual = type_tokens[1][1]
         type_name = type_tokens[3][1]
-        if type_name != "T":
+        if type_name != expected_type:
             return False
         if qual == "testing" and testing_qualifiers and "testing" not in testing_qualifiers:
             # File explicitly imported `"testing"` under an alias/dot rather than `testing`.
             return False
         return True
 
-    # Unqualified pointer type: `*T` (dot-import or `type T = testing.T` alias;
-    # Go's `cmd/go/internal/load/test.go` rejects `*MyT`).
+    # Unqualified pointer type: `*<expected_type>` (dot-import or `type T = testing.T` alias)
     if len(type_tokens) == 2 and type_tokens[0] == ("PUNCT", "*") and type_tokens[1][0] == "IDENT":
-        return type_tokens[1][1] == "T"
+        return type_tokens[1][1] == expected_type
 
     return False
 
 
-def parse_go_test_functions(source: str) -> list[FuncSpan]:
-    """Extract top-level `func TestXxx(t *testing.T)` (including type aliases) line spans from Go source."""
+def _is_single_testing_t_param(
+    fn_name: str,
+    param_tokens: list[tuple[str, str, int, int]],
+    testing_qualifiers: set[str],
+) -> bool:
+    """Return True iff parameter tokens can represent a single `*testing.T` (including type aliases)."""
+    return _is_single_testing_param(param_tokens, testing_qualifiers, "T")
+
+
+def _parse_go_test_and_main_functions(source: str) -> tuple[list[FuncSpan], list[FuncSpan]]:
+    """Extract top-level `func TestXxx(t *testing.T)` and `func TestMain(m *testing.M)` spans."""
     tokens = tokenize_go(source)
     testing_qualifiers = _find_testing_import_qualifiers(tokens)
     m = len(tokens)
     idx = 0
     brace_depth = 0
-    results: list[FuncSpan] = []
+    tests: list[FuncSpan] = []
+    test_mains: list[FuncSpan] = []
 
     while idx < m:
         kind, text, start_line, _ = tokens[idx]
@@ -360,8 +377,8 @@ def parse_go_test_functions(source: str) -> list[FuncSpan]:
                     param_tokens.append(tk)
                 j += 1
 
-            # Runnable `func TestXxx(t *testing.T)` has no return signature (or an
-            # empty result list `()`), followed immediately by `{`.
+            # Runnable `func TestXxx(t *testing.T)` or `func TestMain(m *testing.M)`
+            # has no return signature (or an empty result list `()`), followed by `{`.
             body_idx = j
             if (
                 body_idx + 1 < m
@@ -369,12 +386,15 @@ def parse_go_test_functions(source: str) -> list[FuncSpan]:
                 and tokens[body_idx + 1][:2] == ("PUNCT", ")")
             ):
                 body_idx += 2
-            if (
+            is_test = (
                 _is_go_test_name(fn_name)
                 and _is_single_testing_t_param(fn_name, param_tokens, testing_qualifiers)
-                and body_idx < m
-                and tokens[body_idx][:2] == ("PUNCT", "{")
-            ):
+            )
+            is_test_main = (
+                fn_name == "TestMain"
+                and _is_single_testing_param(param_tokens, testing_qualifiers, "M")
+            )
+            if (is_test or is_test_main) and body_idx < m and tokens[body_idx][:2] == ("PUNCT", "{"):
                 j = body_idx
                 bdepth = 1
                 end_line = tokens[j][3]
@@ -388,13 +408,23 @@ def parse_go_test_functions(source: str) -> list[FuncSpan]:
                         if bdepth == 0:
                             end_line = tk[3]
                     j += 1
-                results.append(FuncSpan(name=fn_name, start_line=func_line, end_line=end_line))
+                span = FuncSpan(name=fn_name, start_line=func_line, end_line=end_line)
+                if is_test:
+                    tests.append(span)
+                else:
+                    test_mains.append(span)
                 idx = j
                 continue
 
         idx += 1
 
-    return results
+    return tests, test_mains
+
+
+def parse_go_test_functions(source: str) -> list[FuncSpan]:
+    """Extract top-level `func TestXxx(t *testing.T)` (including type aliases) line spans from Go source."""
+    tests, _ = _parse_go_test_and_main_functions(source)
+    return tests
 
 
 def parse_diff_hunks(diff_text: str) -> list[HunkSpan]:
@@ -643,7 +673,7 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
     ).stdout
     entries = _parse_raw_diff_z(raw_bytes)
 
-    grouped: dict[tuple[str, str], tuple[list[str], dict[str, set[str]]]] = {}
+    grouped: dict[tuple[str, str], tuple[list[str], dict[str, set[str]], set[str]]] = {}
     for entry in sorted(entries, key=lambda e: e.new_path):
         rel_posix = entry.new_path
         if _is_excluded_test_path(rel_posix):
@@ -652,7 +682,8 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
             # Skip non-regular entries at HEAD (e.g. symlinks or gitlinks).
             continue
         src = _run_git_lf_text(repo_root, ["show", f"{head_sha}:{rel_posix}"])
-        funcs = parse_go_test_functions(src)
+        funcs, test_mains = _parse_go_test_and_main_functions(src)
+        test_main_touched = False
 
         if entry.status.startswith("R") and entry.old_path is not None:
             old_posix = entry.old_path
@@ -681,14 +712,17 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
                     )
                     hunks = parse_diff_hunks(diff_out)
                     matched = {fn.name for fn in funcs if any(h.intersects(fn) for h in hunks)}
+                    test_main_touched = any(h.intersects(tm) for tm in test_mains for h in hunks)
             else:
                 # Moved into a new package, renamed from non-test/non-regular file, or
                 # filename/header build constraint changed -> run all runnable tests in file.
                 matched = {fn.name for fn in funcs}
+                test_main_touched = bool(test_mains)
         elif entry.status in ("A", "T"):
             # Newly added regular *_test.go file or typechange (e.g. symlink -> regular
             # file): select all runnable tests directly and retain for compile coverage.
             matched = {fn.name for fn in funcs}
+            test_main_touched = bool(test_mains)
         else:
             if entry.old_oid and entry.old_oid == entry.new_oid:
                 # Pure metadata/mode-only change with identical blob content.
@@ -714,18 +748,22 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
                 # legacy `// +build !race`) can make existing tests newly eligible
                 # without touching any function body lines.
                 matched = {fn.name for fn in funcs}
+                test_main_touched = bool(test_mains)
             else:
                 matched = {fn.name for fn in funcs if any(h.intersects(fn) for h in hunks)}
+                test_main_touched = any(h.intersects(tm) for tm in test_mains for h in hunks)
 
         key = _resolve_module_and_package(repo_root, head_sha, rel_posix)
         if key not in grouped:
-            grouped[key] = ([], {})
+            grouped[key] = ([], {}, set())
         grouped[key][0].append(rel_posix)
         grouped[key][1][rel_posix] = matched
+        if test_main_touched:
+            grouped[key][2].add(rel_posix)
 
     plans: list[PackagePlan] = []
     for (mod_dir, pkg_arg) in sorted(grouped.keys()):
-        files, by_file = grouped[(mod_dir, pkg_arg)]
+        files, by_file, tm_files = grouped[(mod_dir, pkg_arg)]
         all_tests = sorted({t for ts in by_file.values() for t in ts})
         plans.append(
             PackagePlan(
@@ -734,6 +772,7 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
                 touched_files=sorted(files),
                 tests=all_tests,
                 file_tests={f: sorted(ts) for f, ts in sorted(by_file.items())},
+                test_main_files=sorted(tm_files),
             )
         )
     return merge_base, head_sha, plans
@@ -835,11 +874,14 @@ def execute_plans(
                 )
             else:
                 selected_tests = list(plan.tests)
+            active_touched_set = set(active_touched)
+            run_test_main = any(rel in active_touched_set for rel in plan.test_main_files)
         else:
             selected_tests = list(plan.tests)
+            run_test_main = bool(plan.test_main_files)
 
-        if selected_tests:
-            run_regex = f"^({'|'.join(selected_tests)})$"
+        if selected_tests or run_test_main:
+            run_regex = f"^({'|'.join(selected_tests)})$" if selected_tests else "^$"
             cmd = [
                 "go",
                 "test",

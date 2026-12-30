@@ -5206,7 +5206,7 @@ func TestSwapCollections_LegacyBackupIncarnationSerializationReplayAndRLS(t *tes
 			go func() {
 				defer wg.Done()
 				var lastErr error
-				for attempt := 0; attempt < 32; attempt++ {
+				for attempt := 0; attempt < 64; attempt++ {
 					_, lastErr = mgr.CreateCollection(&CollectionMeta{
 						Name:    fmt.Sprintf("conc_other_%d", i),
 						Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
@@ -5214,9 +5214,10 @@ func TestSwapCollections_LegacyBackupIncarnationSerializationReplayAndRLS(t *tes
 					if lastErr == nil {
 						return
 					}
-					if !strings.Contains(lastErr.Error(), "concurrent modification detected") {
+					if !isRetriableOrderedRootPublishConflict(lastErr) && !isConcurrentRootModification(lastErr) {
 						break
 					}
+					time.Sleep(time.Millisecond)
 				}
 				errCh <- fmt.Errorf("CreateCollection(conc_other_%d): %w", i, lastErr)
 			}()

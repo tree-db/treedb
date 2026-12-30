@@ -248,6 +248,28 @@ func attachFromColsForReturning(
 			qualIdx[rc] = nTarget + idx
 		}
 	}
+	if len(fromTbl.qualIndex) == 0 {
+		for k, idx := range fromTbl.colIndex {
+			if idx < 0 || idx >= len(fromTbl.columns) {
+				continue
+			}
+			c := fromTbl.columns[idx]
+			if k == c || !strings.HasSuffix(k, "."+c) {
+				continue
+			}
+			src := k[:len(k)-len(c)-1]
+			if src == "" {
+				continue
+			}
+			rc := recordColumn{source: src, field: c}
+			if _, exists := qualIdx[rc]; !exists {
+				qualIdx[rc] = nTarget + idx
+			}
+			if strings.Contains(src, ".") {
+				schemaQualSources[src] = true
+			}
+		}
+	}
 	for s, v := range fromTbl.schemaQualSources {
 		if v {
 			schemaQualSources[s] = true

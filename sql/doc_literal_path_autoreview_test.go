@@ -4073,5 +4073,64 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if unaliasedNestedCnt != 0 {
 			t.Fatalf("unaliased derived UNNEST(a.b) count = %d, want 0", unaliasedNestedCnt)
 		}
+
+		// 14o. Post-join quoted UNNEST("l.items") resolves literal column "l.items"
+		//      distinct from qualified l.items (both when literal is present and absent).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_qu_lhs_both",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_qu_lhs_both: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_qu_lhs_only_items",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_qu_lhs_only_items: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE ar6552_qu_rhs (id INT PRIMARY KEY)`); err != nil {
+			t.Fatalf("CREATE ar6552_qu_rhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ar6552_qu_rhs VALUES (1)`); err != nil {
+			t.Fatalf("INSERT ar6552_qu_rhs: %v", err)
+		}
+		quBoth, _ := mgr.OpenCollection("ar6552_qu_lhs_both")
+		if _, err := quBoth.Insert([]byte("b1"), []byte(`{"id":1,"items":[1],"l.items":[2]}`)); err != nil {
+			t.Fatalf("Insert quBoth: %v", err)
+		}
+		quOnly, _ := mgr.OpenCollection("ar6552_qu_lhs_only_items")
+		if _, err := quOnly.Insert([]byte("o1"), []byte(`{"id":1,"items":[1]}`)); err != nil {
+			t.Fatalf("Insert quOnly: %v", err)
+		}
+		var quPresent int64
+		if err := db.QueryRow(`SELECT e FROM ar6552_qu_lhs_both AS l JOIN ar6552_qu_rhs AS r ON l.id = r.id, UNNEST("l.items") AS e`).Scan(&quPresent); err != nil {
+			t.Fatalf("post-join UNNEST(\"l.items\") present: %v", err)
+		}
+		if quPresent != 2 {
+			t.Fatalf("post-join UNNEST(\"l.items\") present = %d, want 2", quPresent)
+		}
+		var quAbsentCnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ar6552_qu_lhs_only_items AS l JOIN ar6552_qu_rhs AS r ON l.id = r.id, UNNEST("l.items") AS e`).Scan(&quAbsentCnt); err != nil {
+			t.Fatalf("post-join UNNEST(\"l.items\") absent: %v", err)
+		}
+		if quAbsentCnt != 0 {
+			t.Fatalf("post-join UNNEST(\"l.items\") absent count = %d, want 0", quAbsentCnt)
+		}
+
+		// 14p. Codex P2 regression: correlated LATERAL over derived CAST(... AS JSONB)
+		//      decodes base JSON text while preserving strict nested traversal.
+		var latDerivedV int64
+		if err := db.QueryRow(`SELECT s.v FROM (SELECT CAST('{"v":7}' AS JSONB) AS payload) AS l CROSS JOIN LATERAL (SELECT l.payload.v AS v) AS s`).Scan(&latDerivedV); err != nil {
+			t.Fatalf("LATERAL derived JSONB l.payload.v: %v", err)
+		}
+		if latDerivedV != 7 {
+			t.Fatalf("LATERAL derived JSONB l.payload.v = %d, want 7", latDerivedV)
+		}
 	})
 }

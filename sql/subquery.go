@@ -790,19 +790,17 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 		if slot, ok := t.unnestAliasSlots[name]; ok {
 			return slot, nil, true
 		}
-		colIdxSlot, hasColIdx := t.colIndex[name]
 		for i, c := range t.columns {
 			if c == name && !t.isSyntheticRawDocCol(i) {
-				if !hasColIdx || i < colIdxSlot {
-					return i, nil, true
-				}
-				break
+				return i, nil, true
 			}
 		}
-		if hasColIdx {
-			return colIdxSlot, nil, true
+		if colIdxSlot, hasColIdx := t.colIndex[name]; hasColIdx {
+			if colIdxSlot < 0 || colIdxSlot >= len(t.columns) || t.columns[colIdxSlot] == name {
+				return colIdxSlot, nil, true
+			}
 		}
-		if strings.ContainsRune(name, '.') {
+		if dot := strings.IndexByte(name, '.'); dot > 0 && !t.rootAliases[name[:dot]] {
 			if _, hasSyn := t.resolveSyntheticDocSlot(""); hasSyn {
 				if slot, subPath, ok := t.resolvePath(name); ok {
 					if subPath == "" {
@@ -838,10 +836,8 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 			}
 		}
 	} else {
-		if t.rootAliases[id.Parts[0]] || (len(id.Parts) >= 3 && t.rootAliases[id.Parts[0]+"."+id.Parts[1]]) {
-			if slot, exists := t.colIndex[id.Path()]; exists {
-				return slot, nil, true
-			}
+		if slot, exists := t.colIndex[id.Path()]; exists && (slot < 0 || slot >= len(t.columns) || t.columns[slot] != id.Path()) {
+			return slot, nil, true
 		}
 		if len(id.Parts) > 2 {
 			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
@@ -849,10 +845,9 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 					return slot, subParts, true
 				}
 			}
-			if t.rootAliases[id.Parts[0]] {
-				if slot, exists := t.colIndex[id.Parts[0]+"."+id.Parts[1]]; exists {
-					return slot, id.Parts[2:], true
-				}
+			prefix2 := id.Parts[0] + "." + id.Parts[1]
+			if slot, exists := t.colIndex[prefix2]; exists && (slot < 0 || slot >= len(t.columns) || t.columns[slot] != prefix2) {
+				return slot, id.Parts[2:], true
 			}
 		}
 	}

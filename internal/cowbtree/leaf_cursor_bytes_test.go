@@ -243,3 +243,59 @@ func TestBytesLeafCursorClearsStackOnInitAndReset(t *testing.T) {
 	cur.Init(nil)
 	assertStackZero("Init(nil)", &cur)
 }
+
+func TestBytesLeafCursorMultiFrameAncestorPop(t *testing.T) {
+	m := NewMap[string, string](2)
+	const n = 200
+	for i := 0; i < n; i++ {
+		m.Set(fmt.Sprintf("k%04d", i*2), fmt.Sprintf("v%04d", i*2))
+	}
+	sealed := m.SealOwned()
+
+	// Find a cached leaf whose stack depth is in [3, bytesLeafCursorMaxDepth]
+	// and whose two deepest ancestor frames both have hasUpper == true.
+	var cur BytesLeafCursor[string]
+	cur.Init(sealed)
+	foundStart := false
+	for i := 0; i < n; i++ {
+		k := []byte(fmt.Sprintf("k%04d", i*2))
+		if _, _, ok := cur.Get(k); !ok {
+			t.Fatalf("expected hit for %q", k)
+		}
+		if cur.leaf != nil && cur.depth >= 3 && cur.depth <= bytesLeafCursorMaxDepth &&
+			cur.stack[cur.depth-1].hasUpper && cur.stack[cur.depth-2].hasUpper &&
+			cur.stack[cur.depth-2].upper > cur.maxKey {
+			foundStart = true
+			break
+		}
+	}
+	if !foundStart {
+		t.Fatalf("failed to find leaf with depth in [3,%d] and two deepest frames bounded", bytesLeafCursorMaxDepth)
+	}
+
+	startDepth := cur.depth
+	target := cur.stack[cur.depth-2].upper
+	wantK, wantV, wantOK := GetEntryBytes(sealed, []byte(target))
+	if !wantOK {
+		t.Fatalf("expected ancestor separator %q to exist in map", target)
+	}
+
+	// Jumping directly to an ancestor separator at or above both deepest frames'
+	// upper bounds must pop at least 2 frames and return the exact entry.
+	gotK, gotV, gotOK := cur.Get([]byte(target))
+	if gotOK != wantOK || gotK != wantK || gotV != wantV {
+		t.Fatalf("jump to %q: got (%q, %q, %v), want (%q, %q, %v)", target, gotK, gotV, gotOK, wantK, wantV, wantOK)
+	}
+	if cur.depth > startDepth-2 {
+		t.Fatalf("expected cur.depth <= %d after popping two bounded frames, got %d", startDepth-2, cur.depth)
+	}
+
+	// Verify subsequent forward lookups (miss immediately after target + remaining keys).
+	for _, probe := range []string{target + "!", fmt.Sprintf("k%04d", (n-1)*2), "zzzz"} {
+		wk, wv, wok := GetEntryBytes(sealed, []byte(probe))
+		gk, gv, gok := cur.Get([]byte(probe))
+		if gok != wok || gk != wk || gv != wv {
+			t.Fatalf("post-pop probe %q: got (%q, %q, %v), want (%q, %q, %v)", probe, gk, gv, gok, wk, wv, wok)
+		}
+	}
+}

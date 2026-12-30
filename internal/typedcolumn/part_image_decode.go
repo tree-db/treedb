@@ -6201,11 +6201,13 @@ func DecodeColumnPartLayoutContractImageSection(section ColumnPartImageSection, 
 	return DecodeColumnPartLayoutContract(data)
 }
 
-// EstimateColumnPartMetadataDecompressionBytes returns a checked upper bound on
-// transient heap bytes required to decompress compressed metadata sections
-// (descriptor, sort-key marks, column stats, layout contract, pruning metadata)
-// during inspection or streaming emission.
-func EstimateColumnPartMetadataDecompressionBytes(image ColumnPartImage) (int64, error) {
+// EstimateQueryReadyMetadataDecompressionBytes returns a checked upper bound on
+// transient heap bytes required to decompress compressed metadata sections that
+// query-ready inspection and streaming emission actually decode (descriptor,
+// sort-key marks, and layout contract). Column stats and pruning metadata are
+// excluded because query-ready inspection leaves both read options disabled and
+// their stored bytes are already counted in the image size.
+func EstimateQueryReadyMetadataDecompressionBytes(image ColumnPartImage) (int64, error) {
 	var total int64
 	for _, sec := range image.Sections {
 		if sec.Compression == CompressionNone {
@@ -6214,15 +6216,13 @@ func EstimateColumnPartMetadataDecompressionBytes(image ColumnPartImage) (int64,
 		switch sec.Kind {
 		case ColumnPartImageSectionDescriptor,
 			ColumnPartImageSectionSortKeyMarks,
-			ColumnPartImageSectionColumnStats,
-			ColumnPartImageSectionLayoutContract,
-			ColumnPartImageSectionPruningMetadata:
+			ColumnPartImageSectionLayoutContract:
 			if sec.RawBytes < 0 || sec.RawBytes > maxCompressedImageSectionRawBytes {
 				return 0, fmt.Errorf("typedcolumn: section %s raw bytes=%d out of range", sec.Kind, sec.RawBytes)
 			}
 			raw64 := int64(sec.RawBytes)
 			if raw64 > math.MaxInt64-total {
-				return 0, fmt.Errorf("typedcolumn: metadata decompression estimate overflow")
+				return 0, fmt.Errorf("typedcolumn: query-ready metadata decompression estimate overflow")
 			}
 			total += raw64
 		}

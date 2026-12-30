@@ -256,12 +256,12 @@ func TestQueryReadyStreamingEmitCompressedMetadataAndBudget(t *testing.T) {
 	if descSec.Compression != CompressionZSTD {
 		t.Fatalf("expected compressed descriptor, got %s", descSec.Compression)
 	}
-	metaDecomp, err := EstimateColumnPartMetadataDecompressionBytes(img)
+	metaDecomp, err := EstimateQueryReadyMetadataDecompressionBytes(img)
 	if err != nil {
-		t.Fatalf("EstimateColumnPartMetadataDecompressionBytes: %v", err)
+		t.Fatalf("EstimateQueryReadyMetadataDecompressionBytes: %v", err)
 	}
 	if metaDecomp < int64(descSec.RawBytes) {
-		t.Fatalf("EstimateColumnPartMetadataDecompressionBytes=%d want >= descriptor RawBytes=%d", metaDecomp, descSec.RawBytes)
+		t.Fatalf("EstimateQueryReadyMetadataDecompressionBytes=%d want >= descriptor RawBytes=%d", metaDecomp, descSec.RawBytes)
 	}
 
 	input := QueryReadyBasePartInput{SourceGeneration: 1, Image: img}
@@ -308,6 +308,131 @@ func TestQueryReadyStreamingEmitCompressedMetadataAndBudget(t *testing.T) {
 		if len(opened.Parts) != 1 || opened.Parts[0].Image.Rows != part.Descriptor.RowCount {
 			t.Fatalf("reopened parts=%d rows=%d want 1/%d", len(opened.Parts), opened.Parts[0].Image.Rows, part.Descriptor.RowCount)
 		}
+	}
+}
+
+func TestQueryReadyMetadataDecompressionBudgetExcludesStatsAndPruning(t *testing.T) {
+	// Build a part with compressed Descriptor, SortKeyMarks, LayoutContract,
+	// ColumnStats, and PruningMetadata (low-cardinality int64 columns produce
+	// substantial pruning metadata).
+	const (
+		numCols        = 24
+		rows           = 4096
+		rowsPerGranule = 128
+	)
+	cols := make([]ColumnDefinition, 0, numCols+1)
+	cols = append(cols, ColumnDefinition{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64})
+	batchCols := make(map[string][]int64, numCols+1)
+	ids := make([]int64, rows)
+	for r := 0; r < rows; r++ {
+		ids[r] = int64(r + 1)
+	}
+	batchCols["id"] = ids
+	for c := 0; c < numCols; c++ {
+		name := fmt.Sprintf("low_%02d", c)
+		cols = append(cols, ColumnDefinition{Name: name, Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint})
+		vals := make([]int64, rows)
+		for r := 0; r < rows; r++ {
+			vals[r] = int64((r + c) % 8)
+		}
+		batchCols[name] = vals
+	}
+	opts := Options{
+		SchemaVersion:     1,
+		SchemaMode:        ColumnSchemaFixed,
+		Columns:           cols,
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy: ColumnPartPolicy{
+			RowsPerGranule: rowsPerGranule,
+		},
+	}
+	part, err := BuildColumnPart(2002, opts, Batch{Rows: rows, Columns: batchCols})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	if part.PruningMetadata.Empty() {
+		t.Fatalf("expected non-empty PruningMetadata for low-cardinality int64 columns")
+	}
+
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		SectionCompression:                   CompressionZSTD,
+		PruningMetadataSectionCompression:    CompressionZSTD,
+		PruningMetadataSectionCompressionSet: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+
+	descSec := mustValidationSection(t, img, ColumnPartImageSectionDescriptor)
+	marksSec := mustValidationSection(t, img, ColumnPartImageSectionSortKeyMarks)
+	layoutSec := mustValidationSection(t, img, ColumnPartImageSectionLayoutContract)
+	statsSec := mustValidationSection(t, img, ColumnPartImageSectionColumnStats)
+	pruningSec, ok, err := img.PruningMetadataSection()
+	if err != nil || !ok {
+		t.Fatalf("PruningMetadataSection ok=%v err=%v", ok, err)
+	}
+	if statsSec.Compression != CompressionZSTD || statsSec.RawBytes <= 0 {
+		t.Fatalf("expected zstd-compressed column stats, got comp=%s raw=%d", statsSec.Compression, statsSec.RawBytes)
+	}
+	if pruningSec.Compression != CompressionZSTD || pruningSec.RawBytes <= 0 {
+		t.Fatalf("expected zstd-compressed pruning metadata, got comp=%s raw=%d", pruningSec.Compression, pruningSec.RawBytes)
+	}
+
+	var wantUsed int64
+	for _, sec := range []ColumnPartImageSection{descSec, marksSec, layoutSec} {
+		if sec.Compression != CompressionNone {
+			wantUsed += int64(sec.RawBytes)
+		}
+	}
+	gotDecomp, err := EstimateQueryReadyMetadataDecompressionBytes(img)
+	if err != nil {
+		t.Fatalf("EstimateQueryReadyMetadataDecompressionBytes: %v", err)
+	}
+	if gotDecomp != wantUsed {
+		t.Fatalf("EstimateQueryReadyMetadataDecompressionBytes=%d want %d (must exclude stats=%d and pruning=%d)",
+			gotDecomp, wantUsed, statsSec.RawBytes, pruningSec.RawBytes)
+	}
+
+	input := QueryReadyBasePartInput{SourceGeneration: 1, Image: img}
+	id := QueryReadyBaseIdentity{Generation: 1, SchemaHash: sha256.Sum256([]byte("tight-budget-exclude-stats-pruning"))}
+	planner, err := NewQueryReadyBaseStreamingPlanner(id, 1)
+	if err != nil {
+		t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+	}
+	if err := planner.Add(input); err != nil {
+		t.Fatalf("planner.Add: %v", err)
+	}
+	plan, err := planner.Finish()
+	if err != nil {
+		t.Fatalf("planner.Finish: %v", err)
+	}
+	peak, err := plan.EstimatedStreamingFilePeakBytes()
+	if err != nil {
+		t.Fatalf("EstimatedStreamingFilePeakBytes: %v", err)
+	}
+	// A tight budget set at the exact estimated peak would have been exceeded if
+	// unused stats/pruning decompression buffers were erroneously added.
+	tightBudget := peak
+	if inflated := peak + int64(statsSec.RawBytes) + int64(pruningSec.RawBytes); inflated <= tightBudget {
+		t.Fatalf("expected unused stats+pruning raw bytes (%d+%d) to exceed tight budget %d", statsSec.RawBytes, pruningSec.RawBytes, tightBudget)
+	}
+	if peak > tightBudget {
+		t.Fatalf("EstimatedStreamingFilePeakBytes=%d exceeded tight budget %d", peak, tightBudget)
+	}
+
+	tmpPath := filepath.Join(t.TempDir(), "tight_budget.qrbg")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("open temp file: %v", err)
+	}
+	load := func(i int) (QueryReadyBasePartInput, error) { return input, nil }
+	if _, err := plan.EmitToReadWriterAt(f, load); err != nil {
+		_ = f.Close()
+		t.Fatalf("EmitToReadWriterAt: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close temp file: %v", err)
 	}
 }
 

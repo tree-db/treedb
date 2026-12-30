@@ -528,7 +528,7 @@ func prepareQueryReadyBaseAssetFromRefs(
 		if err != nil {
 			return pass1Item{err: fmt.Errorf("collections: estimate query-ready source[%d] execution: %w", index, err)}
 		}
-		metaDecomp, err := typedcolumn.EstimateColumnPartMetadataDecompressionBytes(image)
+		metaDecomp, err := typedcolumn.EstimateQueryReadyMetadataDecompressionBytes(image)
 		if err != nil {
 			return pass1Item{err: fmt.Errorf("collections: estimate query-ready source[%d] metadata decompression: %w", index, err)}
 		}

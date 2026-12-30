@@ -425,7 +425,7 @@ func (p *QueryReadyBaseStreamingPlanner) InspectPart(input QueryReadyBasePartInp
 	if err != nil {
 		return QueryReadyBaseInspectedPart{}, err
 	}
-	metaDecomp, err := EstimateColumnPartMetadataDecompressionBytes(parsed)
+	metaDecomp, err := EstimateQueryReadyMetadataDecompressionBytes(parsed)
 	if err != nil {
 		return QueryReadyBaseInspectedPart{}, err
 	}

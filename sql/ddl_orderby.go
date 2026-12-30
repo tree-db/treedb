@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -691,6 +692,12 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 				dcByName[cc.Name] = struct{}{}
 			}
 		}
+		hasColumnType := func(colName string) bool {
+			if _, ok := dcByName[colName]; ok {
+				return true
+			}
+			return colUserTypes != nil && colUserTypes[colName] != ""
+		}
 		// Only reject missing column type metadata when SHOW CREATE would emit a
 		// partial column list (some columns have constraints or user-type bindings
 		// while others have no persisted SQL type). Fully unconstrained document
@@ -698,10 +705,7 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 		hasRecoverableCols := len(dcByName) > 0 || len(colUserTypes) > 0
 		if hasRecoverableCols {
 			for _, colName := range orderedCols {
-				if _, ok := dcByName[colName]; ok {
-					continue
-				}
-				if colUserTypes != nil && colUserTypes[colName] != "" {
+				if hasColumnType(colName) {
 					continue
 				}
 				return &SQLStateError{
@@ -710,9 +714,21 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 				}
 			}
 		}
-		if len(dcByName) == 0 {
-			for _, idx := range meta.Indexes {
-				if idx.Constraint && idx.Unique {
+		for _, idx := range meta.Indexes {
+			if !idx.Constraint || !idx.Unique {
+				continue
+			}
+			var keyCols []string
+			if len(idx.Components) > 0 {
+				keyCols = make([]string, len(idx.Components))
+				for i, comp := range idx.Components {
+					keyCols[i] = comp.Field
+				}
+			} else if idx.Field != "" {
+				keyCols = []string{idx.Field}
+			}
+			for _, kc := range keyCols {
+				if !hasColumnType(kc) {
 					return &SQLStateError{
 						Code:    "0A000",
 						Message: fmt.Sprintf("SHOW CREATE TABLE does not yet support ENGINE = document table %q with UNIQUE constraints (column SQL types are not persisted)", meta.Name),
@@ -724,28 +740,37 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 	return nil
 }
 
-func resolveShowCreateColumnUserTypes(mgr *collections.CollectionManager, txTypeBindings map[string]map[string]string, table string) map[string]string {
+func resolveShowCreateColumnUserTypes(mgr *collections.CollectionManager, txTypeBindings map[string]map[string]string, table string) (map[string]string, error) {
 	if txTypeBindings != nil {
 		if cols, ok := txTypeBindings[table]; ok {
-			return cols
+			return cols, nil
 		}
 	}
 	if mgr == nil {
-		return nil
+		return nil, nil
 	}
 	typesCol, err := mgr.OpenCollection(reservedTypesCollection)
-	if err != nil || typesCol == nil {
-		return nil
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if typesCol == nil {
+		return nil, nil
 	}
 	raw, err := typesCol.Get([]byte("col:" + table))
-	if err != nil || len(raw) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
 	}
 	var rec persistedTableTypeBindings
-	if json.Unmarshal(raw, &rec) != nil {
-		return nil
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil, fmt.Errorf("treedb/sql: decode type bindings for table %q: %w", table, err)
 	}
-	return rec.Columns
+	return rec.Columns, nil
 }
 
 func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string, defaultProfile collections.CompressionBalanceProfile) (driver.Rows, error) {
@@ -764,7 +789,10 @@ func execShowCreateTableInTxWithDefaultAndTypes(ctx context.Context, mgr *collec
 			if st.StagedDropped {
 				return nil, fmt.Errorf("treedb/sql: table %q does not exist", table)
 			}
-			colUserTypes := resolveShowCreateColumnUserTypes(mgr, txTypeBindings, st.Meta.Name)
+			colUserTypes, err := resolveShowCreateColumnUserTypes(mgr, txTypeBindings, st.Meta.Name)
+			if err != nil {
+				return nil, err
+			}
 			if err := validateShowCreateTableSupported(st.Meta, colUserTypes); err != nil {
 				return nil, err
 			}
@@ -793,7 +821,10 @@ func execShowCreateTableWithDefault(ctx context.Context, mgr *collections.Collec
 		return nil, fmt.Errorf("treedb/sql: table %q does not exist: %w", table, err)
 	}
 	meta := col.Meta()
-	colUserTypes := resolveShowCreateColumnUserTypes(mgr, nil, meta.Name)
+	colUserTypes, err := resolveShowCreateColumnUserTypes(mgr, nil, meta.Name)
+	if err != nil {
+		return nil, err
+	}
 	if err := validateShowCreateTableSupported(meta, colUserTypes); err != nil {
 		return nil, err
 	}

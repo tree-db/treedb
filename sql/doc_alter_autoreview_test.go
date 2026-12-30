@@ -4476,7 +4476,7 @@ func TestAutoreview6564414176_EmptyDocShowCreateAndTxBindingLookupErrors(t *test
 
 func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndShowCreateUnion(t *testing.T) {
 	ctx := context.Background()
-	_, db, cleanup := openDocAlterTestDB(t, false)
+	mgr, db, cleanup := openDocAlterTestDB(t, false)
 	defer cleanup()
 
 	// 1. PRRT_kwDOWSOVKs7Kk-6P: CREATE TABLE t () + ADD COLUMN a INT + ADD COLUMN b INT[]
@@ -4631,4 +4631,45 @@ func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndSho
 			t.Fatalf("SHOW CREATE TABLE ar65647_unrec err = %v, want SQLSTATE 0A000", err)
 		}
 	}
+
+	// 5. PRRT_kwDOWSOVKs7Kla4s: nullable domain column with UNIQUE constraint
+	//    succeeds in SHOW CREATE TABLE and round-trips both domain and UNIQUE.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar65647_uemail AS TEXT CHECK (LENGTH(VALUE) > 3)`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar65647_uemail: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_dom_uniq (email ar65647_uemail UNIQUE) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE ar65647_dom_uniq: %v", err)
+	}
+	var domUniqDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_dom_uniq`).Scan(&showTbl, &domUniqDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_dom_uniq: %v", err)
+	}
+	if !strings.Contains(domUniqDDL, "ar65647_uemail") || !strings.Contains(domUniqDDL, "UNIQUE") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_dom_uniq = %q, want ar65647_uemail and UNIQUE", domUniqDDL)
+	}
+	replayDomUniq := strings.ReplaceAll(domUniqDDL, "ar65647_dom_uniq", "ar65647_dom_uniq_rt")
+	if _, err := db.ExecContext(ctx, replayDomUniq); err != nil {
+		t.Fatalf("replay ar65647_dom_uniq (%s): %v", replayDomUniq, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_dom_uniq_rt (email) VALUES ('a@b.com')`); err != nil {
+		t.Fatalf("first insert into replayed dom_uniq: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_dom_uniq_rt (email) VALUES ('a@b.com')`); err == nil {
+		t.Fatalf("duplicate insert into replayed dom_uniq unexpectedly succeeded")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_dom_uniq_rt (email) VALUES ('x')`); err == nil {
+		t.Fatalf("domain-violating insert into replayed dom_uniq unexpectedly succeeded")
+	}
+
+	// 6. PRRT_kwDOWSOVKs7Kla41: SHOW CREATE TABLE propagates type catalog read errors
+	//    instead of silently falling back to storage types.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_row_dom (id INT PRIMARY KEY, email ar65647_uemail) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE ar65647_row_dom: %v", err)
+	}
+	mgr.SetCollectionRLSPolicy("_treedb_sql_types", collections.RLSPolicy{Enabled: true, TenantField: "tenant"})
+	defer mgr.SetCollectionRLSPolicy("_treedb_sql_types", collections.RLSPolicy{})
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_row_dom`).Scan(&showTbl, &tmpDDL); err == nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_row_dom succeeded with %q despite _treedb_sql_types read error", tmpDDL)
+	}
+	mgr.SetCollectionRLSPolicy("_treedb_sql_types", collections.RLSPolicy{})
 }

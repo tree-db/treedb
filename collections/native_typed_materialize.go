@@ -1768,10 +1768,7 @@ func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snap
 							shape.columnDataZSTD = true
 						case typedcolumn.ColumnPartImageSectionDescriptor,
 							typedcolumn.ColumnPartImageSectionSortKeyMarks,
-							typedcolumn.ColumnPartImageSectionColumnStats,
-							typedcolumn.ColumnPartImageSectionLayoutContract,
-							typedcolumn.ColumnPartImageSectionRowLocators,
-							typedcolumn.ColumnPartImageSectionPruningMetadata:
+							typedcolumn.ColumnPartImageSectionLayoutContract:
 							shape.metadataZSTD = true
 						}
 					}

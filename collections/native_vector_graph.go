@@ -45,16 +45,24 @@ type nativeOrdinaryGraphPendingCodec uint32
 
 // Each nibble records the selected producer codec policies for the ordinal/
 // vector data. Uncompressed fallback stays within that policy's promise.
-// Joining parts is a scalar OR, so mixed policies cannot look compatible.
-// In successful ordinary native work, zero means no typed source was emitted.
+// Bit 8 records whether metadata sections consumed by projection/certification
+// may use ZSTD. Joining parts is a scalar OR, so mixed policies cannot look
+// compatible. In successful ordinary native work, zero means no typed source
+// was emitted.
 type nativeOrdinaryGraphSourceCodecs uint16
+
+const nativeOrdinaryGraphSourceMetaZSTDBit nativeOrdinaryGraphSourceCodecs = 1 << 8
 
 func (c nativeOrdinaryGraphPendingCodec) sourceCodecs() nativeOrdinaryGraphSourceCodecs {
 	ordinal, vector := c&255, c>>8&255
 	if ordinal < 1 || ordinal > 4 || vector < 1 || vector > 4 {
 		return 0
 	}
-	return 1<<(ordinal-1) | 1<<(vector-1+4)
+	out := nativeOrdinaryGraphSourceCodecs(1<<(ordinal-1) | 1<<(vector-1+4))
+	if c&nativeOrdinaryGraphPendingMetaZSTDBit != 0 {
+		out |= nativeOrdinaryGraphSourceMetaZSTDBit
+	}
+	return out
 }
 
 var errNativeGraphPreparationStale = fmt.Errorf("collections: graph source handed off before assignment: %w", backenddb.ErrRootPublicationBasisMismatch)

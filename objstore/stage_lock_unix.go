@@ -42,6 +42,52 @@ var (
 	errOptionalFileOversized  = errors.New("objstore: file exceeds maximum size")
 )
 
+func checkSnapshotStagingPlatformSupported() error {
+	return nil
+}
+
+// checkStagingRootNoReplaceRenameInRoot probes atomic no-replace rename support
+// on the staging-root filesystem using an ephemeral probe directory BEFORE any
+// stage directory or owner lock is allocated.
+func checkStagingRootNoReplaceRenameInRoot(stagingRoot *os.Root) error {
+	if stagingRoot == nil {
+		return errors.New("objstore: nil staging root handle")
+	}
+	parentFile, err := stagingRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	defer parentFile.Close()
+	parentFD := int(parentFile.Fd())
+
+	for attempt := 0; attempt < 8; attempt++ {
+		var raw [8]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return fmt.Errorf("objstore: generate no-replace rename probe name: %w", err)
+		}
+		suffix := hex.EncodeToString(raw[:])
+		srcName := ".treedb-noreplace-probe-" + suffix + "-src"
+		dstName := ".treedb-noreplace-probe-" + suffix + "-dst"
+		if mkErr := unix.Mkdirat(parentFD, srcName, 0o700); mkErr != nil {
+			if errors.Is(mkErr, unix.EEXIST) {
+				continue
+			}
+			return fmt.Errorf("objstore: create no-replace rename probe dir: %w", mkErr)
+		}
+		renErr := renameatNoReplaceFunc(parentFD, srcName, parentFD, dstName)
+		if renErr == nil {
+			_ = unix.Unlinkat(parentFD, dstName, unix.AT_REMOVEDIR)
+			return nil
+		}
+		_ = unix.Unlinkat(parentFD, srcName, unix.AT_REMOVEDIR)
+		if errors.Is(renErr, unix.EEXIST) {
+			continue
+		}
+		return fmt.Errorf("objstore: staging root filesystem does not support atomic no-replace rename: %w", renErr)
+	}
+	return errors.New("objstore: failed to probe staging root atomic no-replace rename after name collisions")
+}
+
 func syncDirFD(fd int) error {
 	err := unix.Fsync(fd)
 	if err != nil &&
@@ -2195,7 +2241,7 @@ func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootP
 	if beforePendingReapMove != nil {
 		beforePendingReapMove(parentFD, pendingBase)
 	}
-	if err := renameatNoReplaceFunc(parentFD, pendingBase, reapFD, "stage"); err != nil {
+	if err := unix.Renameat(parentFD, pendingBase, reapFD, "stage"); err != nil {
 		rmWrapErr := cleanupReapDir(true)
 		retained := ""
 		if rmWrapErr != nil {

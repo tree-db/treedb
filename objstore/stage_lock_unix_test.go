@@ -4330,3 +4330,58 @@ func TestWalkRootEntries_RejectsChildReplacedWithFIFOOrSymlinkWithoutBlocking(t 
 		}
 	})
 }
+
+func TestStageSnapshot_UnsupportedNoReplaceRenameLeavesNoArtifacts(t *testing.T) {
+	cases := []struct {
+		name    string
+		wantErr error
+	}{
+		{name: "eopnotsupp", wantErr: unix.EOPNOTSUPP},
+		{name: "err_unsupported", wantErr: errors.ErrUnsupported},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			dbDir := filepath.Join(base, "db")
+			d := openStagingTestDB(t, dbDir)
+			defer func() { _ = d.Close() }()
+
+			stagingRoot := filepath.Join(base, "stage-root")
+			if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			origRename := renameatNoReplaceFunc
+			renameatNoReplaceFunc = func(int, string, int, string) error {
+				return tc.wantErr
+			}
+			t.Cleanup(func() { renameatNoReplaceFunc = origRename })
+
+			staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+				StagingRoot: stagingRoot,
+				LiveDB:      d,
+			})
+			if err == nil {
+				if cleanup != nil {
+					cleanup()
+				}
+				t.Fatalf("expected StageSnapshotDir to fail when no-replace rename returns %v, got staged=%q", tc.wantErr, staged)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected error wrapping %v, got %v", tc.wantErr, err)
+			}
+
+			entries, readErr := os.ReadDir(stagingRoot)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			for _, entry := range entries {
+				name := entry.Name()
+				if name == stagingRootLockFileName {
+					continue
+				}
+				t.Fatalf("unexpected artifact left in stagingRoot after unsupported no-replace rename failure: %q", name)
+			}
+		})
+	}
+}

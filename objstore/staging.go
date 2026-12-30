@@ -212,17 +212,19 @@ func canonicalizeStagingRoot(root string) (string, error) {
 }
 
 // SweepStaleSnapshotStageDirs removes orphaned treedb-snap-* directories left
-// inside an explicit dedicated stagingRoot by a prior crashed process. It is a
-// safe no-op when directory locking is unsupported on the platform, when
-// stagingRoot is empty, does not exist, or matches os.TempDir() (verified via
-// os.SameFile; stat errors also skip), or when the staging-root lock is busy.
-// Explicit roots are cleaned and resolved with the same policy as
-// StageSnapshotDir before checking os.TempDir(), locking, or enumerating
-// entries. It only removes real direct subdirectories whose sibling <dir>.lock
-// file is unlocked and contains the exact owner marker bound to both that
-// directory's filesystem identity (dev:ino) and the matching per-stage nonce
-// stored in <dir>/.treedb-stage-nonce; lock-less, unmarked, nonce-less, or
-// mismatched directories, regular files, and symlinks are never deleted.
+// inside an explicit dedicated stagingRoot by a prior crashed process. It is
+// supported on linux and darwin and is a safe no-op on other platforms (such as
+// Windows, which uses lockless staging, or unsupported targets where
+// StageSnapshotDir fails closed with errors.ErrUnsupported), when stagingRoot
+// is empty, does not exist, or matches os.TempDir() (verified via os.SameFile;
+// stat errors also skip), or when the staging-root lock is busy. Explicit roots
+// are cleaned and resolved with the same policy as StageSnapshotDir before
+// checking os.TempDir(), locking, or enumerating entries. It only removes real
+// direct subdirectories whose sibling <dir>.lock file is unlocked and contains
+// the exact owner marker bound to both that directory's filesystem identity
+// (dev:ino) and the matching per-stage nonce stored in
+// <dir>/.treedb-stage-nonce; lock-less, unmarked, nonce-less, or mismatched
+// directories, regular files, and symlinks are never deleted.
 func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	if !stageDirLockSupported {
 		return 0, nil
@@ -1431,25 +1433,33 @@ var checkDurableRootSnapshotRebindSupported = db.CheckDurableRootSnapshotRebindS
 
 // StageSnapshotDir optionally checkpoints opts.LiveDB (after verifying its
 // directory matches dbDir) and materializes an isolated physical snapshot
-// physical snapshot directory (copying metadata files, .log segments, and .tca
-// column assets bounded to their captured size) so uploads never read a
-// mutating live DB directory. When opts.StagingRoot is non-empty and distinct
-// from os.TempDir() on platforms with staging directory locks (linux and
-// darwin), temp wrapper directories are created inside it with a sibling
-// owner lock and per-stage nonce, and the pure "<stageRoot>/data" subdirectory
-// is returned as dir. On platforms without staging directory locks or when the
-// resolved root is os.TempDir(), no wrapper lock or nonce is created and the
-// stage directory itself is returned directly. When opts.MaxBytes > 0, total
-// copied bytes are bounded to opts.MaxBytes and the staging dir is cleaned up
-// on overflow. Any db.PrepareSnapshot lock is released before returning so no
-// store lock is held across remote network I/O. Closed encrypted stores are
-// unsupported by verified closed-store staging because db.PrepareSnapshot opens
-// the source without a key ring; missing-key errors fail closed without
-// bypassing verification. When staging fails on a lockless stage (os.TempDir()
-// or a platform without staging directory locks) and cleanup fails transiently,
-// cleanup may be returned non-nil alongside the error so the caller can retry
-// removal. When a sibling owner lock exists, cleanup is nil on error and the
-// owner lock is released so SweepStaleSnapshotStageDirs can reclaim it.
+// directory (copying metadata files, .log segments, and .tca column assets
+// bounded to their captured size) so uploads never read a mutating live DB
+// directory.
+//
+// Supported platforms: linux and darwin support locked/sweepable staging with
+// atomic no-replace publication; Windows uses lockless staging; other Unix and
+// unsupported targets without atomic no-replace rename support (FreeBSD,
+// NetBSD, OpenBSD, AIX, Solaris, etc.) fail closed with errors.ErrUnsupported
+// rather than leaving unreapable directories.
+//
+// When opts.StagingRoot is non-empty and distinct from os.TempDir() on linux or
+// darwin, StageSnapshotDir probes atomic no-replace rename support on the
+// staging-root filesystem before allocating any stage or owner lock, creates a
+// temp wrapper directory with a sibling owner lock and per-stage nonce, and
+// returns the pure "<stageRoot>/data" subdirectory as dir. On Windows or when
+// the resolved root is os.TempDir(), no wrapper lock or nonce is created and
+// the stage directory itself is returned directly. When opts.MaxBytes > 0,
+// total copied bytes are bounded to opts.MaxBytes and the staging dir is
+// cleaned up on overflow. Any db.PrepareSnapshot lock is released before
+// returning so no store lock is held across remote network I/O. Closed
+// encrypted stores are unsupported by verified closed-store staging because
+// db.PrepareSnapshot opens the source without a key ring; missing-key errors
+// fail closed without bypassing verification. When staging fails on a lockless
+// stage (os.TempDir() or Windows) and cleanup fails transiently, cleanup may be
+// returned non-nil alongside the error so the caller can retry removal. When a
+// sibling owner lock exists, cleanup is nil on error and the owner lock is
+// released so SweepStaleSnapshotStageDirs can reclaim it.
 func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (dir string, cleanup func(), err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1465,6 +1475,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	}
 	if err := checkDurableRootSnapshotRebindSupported(); err != nil {
 		return "", nil, fmt.Errorf("objstore: snapshot staging unsupported: %w", err)
+	}
+	if err := checkSnapshotStagingPlatformSupported(); err != nil {
+		return "", nil, err
 	}
 	stagingRoot := strings.TrimSpace(opts.StagingRoot)
 	effectiveRoot := stagingRoot
@@ -1608,6 +1621,12 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		return "", nil, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
 	}
 	hasSiblingLock := useLocks
+	if hasSiblingLock {
+		if probeErr := checkStagingRootNoReplaceRenameInRoot(stagingRootHandle); probeErr != nil {
+			releaseRoot()
+			return "", nil, probeErr
+		}
+	}
 	var (
 		stageRootBase     string
 		stageRootDir      string

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -24,6 +25,17 @@ const (
 )
 
 var errStageDirLockUnsupported = errors.New("objstore: stage directory flock is unsupported on this platform")
+
+func checkSnapshotStagingPlatformSupported() error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	return fmt.Errorf("objstore: snapshot staging is unsupported on %s without atomic no-replace rename support: %w", runtime.GOOS, errors.ErrUnsupported)
+}
+
+func checkStagingRootNoReplaceRenameInRoot(*os.Root) error {
+	return nil
+}
 
 func formatStageOwnerMarker(os.FileInfo, string) (string, bool) {
 	return "", false

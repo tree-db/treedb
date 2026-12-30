@@ -1462,6 +1462,191 @@ func TestDeltaRebase_GuardedValuesZeroMatchFallsBackForErrors(t *testing.T) {
 	}
 }
 
+func TestDeltaRebase_OwnedGuardSurvivesArenaMutationAtCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE accounts (id INT PRIMARY KEY, status TEXT, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, status, balance) VALUES (1, 'open', 15)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	parsed, err := Parse(`UPDATE accounts SET balance = balance - 10 WHERE id = 1 AND status = 'open'`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	uStmt := parsed.(*UpdateStmt)
+
+	rawTx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = rawTx.Abort() }()
+	sc := &sqlConn{connector: conn, activeTx: rawTx}
+	var staged map[string]map[string][]byte
+
+	affected, err := execUpdateInTx(ctx, sc, conn.mgr, rawTx, &staged, uStmt, nil, query.QueryOptions{})
+	if err != nil || affected != 1 {
+		t.Fatalf("execUpdateInTx: affected=%d err=%v, want 1, nil", affected, err)
+	}
+
+	// Simulate parser-arena clear/reuse by mutating the original AST's
+	// identifier slice and string literal bytes in place after staging.
+	// (Use a string literal rather than a small int64 that may be interned.)
+	whereAnd := uStmt.Where.(*BinaryExpr)
+	guardBin := whereAnd.Right.(*BinaryExpr)
+	guardBin.Left.(*IdentExpr).Parts[0] = "corrupted_col"
+	lit := guardBin.Right.(*LiteralExpr)
+	if len(lit.Val.Bytes) > 0 {
+		lit.Val.Bytes[0] = 'X'
+	}
+
+	// Commit a competing update flipping status -> 'closed' so rawTx's
+	// commit-time rebase MUST re-evaluate the ORIGINAL owned guard
+	// (status = 'open') -> ErrTxnConflict / 40001.
+	if _, err := db.ExecContext(ctx, `UPDATE accounts SET status = 'closed' WHERE id = 1`); err != nil {
+		t.Fatalf("competing update: %v", err)
+	}
+	if err := rawTx.Commit(ctx); !isDocRebaseTxnConflictErr(err) {
+		t.Fatalf("rawTx.Commit after arena mutation: got err=%v, want ErrTxnConflict / 40001", err)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1`).Scan(&bal); err != nil {
+		t.Fatalf("SELECT balance: %v", err)
+	}
+	if bal != 15 {
+		t.Fatalf("balance = %d, want 15", bal)
+	}
+}
+
+func TestDeltaRebase_PointGuardValidatedWhenRowMissing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uuid_miss (id INT PRIMARY KEY, token UUID, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE uuid_miss SET balance = balance + 1 WHERE id = 999 AND token = 'not-a-uuid'`)
+	_ = tx.Rollback()
+	if err == nil {
+		t.Fatal("expected invalid UUID compile error even when target PK is missing, got nil")
+	}
+}
+
+func TestDeltaRebase_GuardedValuesUnsafeOrCastFallsBack(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sc_acc (id INT PRIMARY KEY, active INT, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO sc_acc (id, active, balance) VALUES (1, 1, 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE sc_acc SET balance = balance - v.amt FROM (VALUES (1, 10, 'not-a-num')) AS v(id, amt, label) WHERE sc_acc.id = v.id AND (sc_acc.active = 1 OR sc_acc.balance > CAST(v.label AS BIGINT))`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("short-circuit OR+CAST guard should succeed via fallback, got: %v", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("unsafe OR+CAST FROM guard delta rebase hits = %d, want 0", delta)
+	}
+	if n != 1 {
+		t.Fatalf("RowsAffected = %d, want 1", n)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM sc_acc WHERE id = 1`).Scan(&bal); err != nil {
+		t.Fatalf("SELECT balance: %v", err)
+	}
+	if bal != 90 {
+		t.Fatalf("balance = %d, want 90", bal)
+	}
+}
+
+func TestDeltaRebase_GuardedValuesLargeInListBudgetFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, conn, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE in_acc (id INT PRIMARY KEY, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	const nRows = 16
+	var insVals, fromVals []string
+	for i := 1; i <= nRows; i++ {
+		insVals = append(insVals, fmt.Sprintf("(%d, 50)", i))
+		fromVals = append(fromVals, fmt.Sprintf("(%d, 10)", i))
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO in_acc (id, balance) VALUES `+strings.Join(insVals, ", ")); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	var inItems []string
+	for i := 0; i < 64; i++ {
+		inItems = append(inItems, fmt.Sprintf("%d", i+1))
+	}
+	// Guard references v.amt inside an IN list of 64 items across 16 rows:
+	// nodeCount > 64 => estBytes > 16 * 64 * 128 = 131072 > 65536 budget.
+	qStr := `UPDATE in_acc SET balance = balance - v.amt FROM (VALUES ` + strings.Join(fromVals, ", ") +
+		`) AS v(id, amt) WHERE in_acc.id = v.id AND (in_acc.balance - v.amt) IN (` + strings.Join(inItems, ", ") + `)`
+	parsed, err := Parse(qStr)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	uStmt := parsed.(*UpdateStmt)
+
+	rawTx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = rawTx.Abort() }()
+	sc := &sqlConn{connector: conn, activeTx: rawTx}
+	var staged map[string]map[string][]byte
+
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	affected, err := execUpdateInTx(ctx, sc, conn.mgr, rawTx, &staged, uStmt, nil, query.QueryOptions{MaxMemoryBytes: 65536})
+	if err != nil {
+		t.Fatalf("execUpdateInTx budget fallback failed: %v", err)
+	}
+	if err := rawTx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("over-budget per-row guard expansion delta rebase hits = %d, want 0", delta)
+	}
+	if affected != nRows {
+		t.Fatalf("affected = %d, want %d", affected, nRows)
+	}
+}
+
 func BenchmarkDeltaRebaseHotRow(b *testing.B) {
 	cases := []struct {
 		name   string

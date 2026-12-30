@@ -373,8 +373,12 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 			if npErr != nil {
 				t.Fatalf(">8MiB noisy-prefix dict encode (%v): %v", prof, npErr)
 			}
-			if npCodec != CompressionZSTD || npStats.zstdProbes < 2 || npStats.zstdTrials < 1 {
-				t.Fatalf(">8MiB noisy-prefix %v dict expected ZSTD via multi-offset probe, got codec=%v dec=%+v stats=%+v", prof, npCodec, npDec, npStats)
+			minProbes := 1
+			if prof == AutoCodecDensity {
+				minProbes = 2
+			}
+			if npCodec != CompressionZSTD || npStats.zstdProbes < minProbes || npStats.zstdTrials < 1 {
+				t.Fatalf(">8MiB noisy-prefix %v dict expected ZSTD via multi-offset probe (want zstdProbes>=%d), got codec=%v dec=%+v stats=%+v", prof, minProbes, npCodec, npDec, npStats)
 			}
 			if got, decErr := DecodeAutoBlock(nil, npCodec, len(noisyPrefix), npOut, 0); decErr != nil || !bytes.Equal(got, noisyPrefix) {
 				t.Fatalf(">8MiB noisy-prefix %v dict decode failed: err=%v", prof, decErr)

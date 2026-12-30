@@ -6525,6 +6525,43 @@ func execAlterDocumentTableAddColumn(
 	return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, snapTx, snapReadTx, &targetFreshness, col, meta, table, ColumnDef{Name: colName, Nullable: true}, mappedSQLColumnType{}, nil, "", meta.Options.DocumentConstraints, nil)
 }
 
+// extractFirstJSONTopLevelField decodes the FIRST occurrence of top-level key
+// colName in jsonBytes (matching normal JSON SELECT semantics when a JSON
+// document contains duplicate keys), returning both the decoded query.Value and
+// the exact raw json.Number text when the field is a JSON number.
+func extractFirstJSONTopLevelField(jsonBytes []byte, colName string) (val query.Value, rawNum string, exists bool, err error) {
+	dec := json.NewDecoder(bytes.NewReader(jsonBytes))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return query.Value{}, "", false, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return query.Value{}, "", false, nil
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return query.Value{}, "", false, err
+		}
+		k, ok := keyTok.(string)
+		if !ok {
+			return query.Value{}, "", false, fmt.Errorf("treedb/sql: expected JSON object key")
+		}
+		var rawVal any
+		if err := dec.Decode(&rawVal); err != nil {
+			return query.Value{}, "", false, err
+		}
+		if k == colName {
+			if num, ok := rawVal.(json.Number); ok {
+				return anyToQueryValue(num), num.String(), true, nil
+			}
+			return anyToQueryValue(rawVal), "", true, nil
+		}
+	}
+	return query.Value{}, "", false, nil
+}
+
 func extractExistingDocFieldForAlter(
 	format collections.DocumentFormat,
 	mat *collections.StoredDocumentJSONMaterializer,
@@ -6546,6 +6583,19 @@ func extractExistingDocFieldForAlter(
 			docFmt = collections.DocumentFormatJSON
 		}
 	}
+	if docFmt == collections.DocumentFormatJSON {
+		v, rawNum, found, jErr := extractFirstJSONTopLevelField(doc, colName)
+		if jErr != nil {
+			return query.Value{}, false, envDoc, jErr
+		}
+		if !found {
+			return query.Value{}, false, envDoc, nil
+		}
+		if preserveRawJSONNum && v.Kind == query.KindFloat64 && rawNum != "" {
+			return query.StringValue(rawNum), true, envDoc, nil
+		}
+		return v, true, envDoc, nil
+	}
 	var out [1]query.Value
 	if err := extractDocFieldsWithoutColForTx(docFmt, doc, []string{colName}, nil, out[:]); err != nil {
 		return query.Value{}, false, envDoc, err
@@ -6553,27 +6603,11 @@ func extractExistingDocFieldForAlter(
 	if out[0].Kind == query.KindMissing {
 		return query.Value{}, false, envDoc, nil
 	}
-	if preserveRawJSONNum && out[0].Kind == query.KindFloat64 {
-		var jsonBytes []byte
-		switch format {
-		case collections.DocumentFormatJSON:
-			jsonBytes = rawDoc
-		case collections.DocumentFormatTemplateV1:
-			if mat != nil || collections.IsStagedTemplateV1Envelope(rawDoc) {
-				if materialized, mErr := materializeTemplateV1DocJSON(rawDoc, nil, false, mat, nil, nil); mErr == nil {
-					jsonBytes = materialized
-				}
-			} else {
-				jsonBytes = rawDoc
-			}
-		}
-		if len(jsonBytes) > 0 {
-			dec := json.NewDecoder(bytes.NewReader(jsonBytes))
-			dec.UseNumber()
-			var obj map[string]any
-			if dErr := dec.Decode(&obj); dErr == nil {
-				if num, ok := obj[colName].(json.Number); ok {
-					return query.StringValue(num.String()), true, envDoc, nil
+	if preserveRawJSONNum && out[0].Kind == query.KindFloat64 && format == collections.DocumentFormatTemplateV1 {
+		if mat != nil || collections.IsStagedTemplateV1Envelope(rawDoc) {
+			if materialized, mErr := materializeTemplateV1DocJSON(rawDoc, nil, false, mat, nil, nil); mErr == nil {
+				if _, rawNum, found, jErr := extractFirstJSONTopLevelField(materialized, colName); jErr == nil && found && rawNum != "" {
+					return query.StringValue(rawNum), true, envDoc, nil
 				}
 			}
 		}

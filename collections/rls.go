@@ -519,11 +519,11 @@ func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy
 		delete(m.swapBackupRLS, name)
 	}
 	m.setCollectionRLSPolicyLocked(name, norm)
-	m.rlsMu.Unlock()
-	m.rlsBitmapCache.InvalidateCollection(name)
 	if oldInc != 0 {
 		unregisterSwapBackupRLSManager(db, name, oldInc, m)
 	}
+	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
 }
 
 // CollectionRLSPolicy returns the effective RLS policy for a named collection.

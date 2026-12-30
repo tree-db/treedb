@@ -1082,7 +1082,11 @@ func evalDomainDefaultQueryValueAndValidateContext(ctx context.Context, ut *pers
 		if err != nil {
 			return query.Value{}, err
 		}
-		v, err = evalDMLExprContext(ctx, expr, nil, mgr)
+		if isJSONDomainUserType(ut) {
+			v, err = evalDMLExprForDocJSON(ctx, expr, nil, mgr)
+		} else {
+			v, err = evalDMLExprContext(ctx, expr, nil, mgr)
+		}
 		if err != nil {
 			return query.Value{}, err
 		}

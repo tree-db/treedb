@@ -3671,43 +3671,45 @@ var txnHotScratchPool = sync.Pool{
 // transaction with snapshot isolation, read-your-own-writes, optimistic
 // write-conflict detection, and atomic all-or-nothing commit.
 type Transaction struct {
-	mu                     sync.Mutex
-	borrowedMatMu          sync.Mutex // leaf lock (lock order: tx.mu -> borrowedMatMu -> mat.mu -> nativeRead.mu)
-	manager                *CollectionManager
-	startSeq               uint64
-	elrDepTicket           uint64
-	rebaseSetSeq           uint64
-	snap                   *backenddb.Snapshot             // shared DB snapshot for legacy mode
-	nativeCapture          backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
-	borrowedMatCapture     backenddb.NativeSemanticCapture
-	colInline              [2]*txnCollectionState
-	collections            map[string]*txnCollectionState
-	stagedWriteHints       map[string]int
-	rowLocks               map[txnKeyID]RowLockMode
-	rowLockCounts          map[string]int
-	authorizedRLSBypass    map[string]struct{}
-	borrowedMatInlineBuf   [2]*StoredDocumentJSONMaterializer
-	borrowedMaterializers  []*StoredDocumentJSONMaterializer
-	hotScratch             *txnHotScratch
-	docCloneSlab           []byte
-	docCloneSlabOff        int
-	rowLockKeyScratch      *txnRowLockKeyScratch
-	rowLockKeyOff          int
-	cold                   *txnColdState
-	rowLockTable           *txnRowLockTable
-	commitState            *txnCommitShardTable
-	inFlightSlot           txnInFlightSlot
-	opts                   TransactionOptions
-	colInlineCount         uint8
-	hasRowLocks            bool
-	publishedEarlyWrites   bool
-	rowLocksPoolTier       uint8
-	rowLockCountsOversized bool
-	borrowedMatClosed      bool
-	forceFullRefresh       bool
-	commandWALReplay       bool
-	closed                 bool
-	rowLockKeyRetained     bool
+	mu                           sync.Mutex
+	borrowedMatMu                sync.Mutex // leaf lock (lock order: tx.mu -> borrowedMatMu -> mat.mu -> nativeRead.mu)
+	manager                      *CollectionManager
+	startSeq                     uint64
+	elrDepTicket                 uint64
+	rebaseSetSeq                 uint64
+	snap                         *backenddb.Snapshot             // shared DB snapshot for legacy mode
+	nativeCapture                backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
+	borrowedMatCapture           backenddb.NativeSemanticCapture
+	colInline                    [2]*txnCollectionState
+	collections                  map[string]*txnCollectionState
+	stagedWriteHints             map[string]int
+	rowLocks                     map[txnKeyID]RowLockMode
+	rowLockCounts                map[string]int
+	authorizedRLSBypass          map[string]struct{}
+	authorizedDDLCommitRLSBypass map[string]struct{}
+	scopedDataRLSBypass          map[string]int
+	borrowedMatInlineBuf         [2]*StoredDocumentJSONMaterializer
+	borrowedMaterializers        []*StoredDocumentJSONMaterializer
+	hotScratch                   *txnHotScratch
+	docCloneSlab                 []byte
+	docCloneSlabOff              int
+	rowLockKeyScratch            *txnRowLockKeyScratch
+	rowLockKeyOff                int
+	cold                         *txnColdState
+	rowLockTable                 *txnRowLockTable
+	commitState                  *txnCommitShardTable
+	inFlightSlot                 txnInFlightSlot
+	opts                         TransactionOptions
+	colInlineCount               uint8
+	hasRowLocks                  bool
+	publishedEarlyWrites         bool
+	rowLocksPoolTier             uint8
+	rowLockCountsOversized       bool
+	borrowedMatClosed            bool
+	forceFullRefresh             bool
+	commandWALReplay             bool
+	closed                       bool
+	rowLockKeyRetained           bool
 }
 
 func (tx *Transaction) ensureColdLocked() *txnColdState {
@@ -5126,7 +5128,7 @@ func (tx *Transaction) Meta(collectionName string) (CollectionMeta, error) {
 	if tx.closed {
 		return CollectionMeta{}, ErrTxnClosed
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
 	if err != nil {
 		return CollectionMeta{}, err
 	}
@@ -5144,7 +5146,7 @@ func (tx *Transaction) MetaView(collectionName string) (CollectionMeta, error) {
 	if tx.closed {
 		return CollectionMeta{}, ErrTxnClosed
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
 	if err != nil {
 		return CollectionMeta{}, err
 	}
@@ -9021,6 +9023,9 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 			if _, bypassed := tx.authorizedRLSBypass[name]; bypassed {
 				return true
 			}
+			if _, bypassed := tx.authorizedDDLCommitRLSBypass[name]; bypassed {
+				return true
+			}
 			if tx.manager.CollectionRLSPolicy(name).Enabled {
 				rlsMissing = true
 				return false
@@ -9661,13 +9666,113 @@ func (tx *Transaction) AuthorizeRLSBypassForCollection(ctx context.Context, tabl
 	return nil
 }
 
+// AuthorizeScopedRLSBypassForCollection authorizes internal DDL operations on
+// an RLS-enabled collection for the duration of the returned release callback,
+// without granting unrestricted data-access bypass to later statements in the
+// same transaction. Callers must defer the returned release callback and may
+// call RetainDDLCommitRLSBypassForCollection once the DDL stages cleanly so
+// internal commit processing retains commit-time authorization.
+func (tx *Transaction) AuthorizeScopedRLSBypassForCollection(ctx context.Context, table string) (func(), error) {
+	if tx == nil || tx.manager == nil || table == "" {
+		return func() {}, nil
+	}
+	if !tx.manager.CollectionRLSPolicy(table).Enabled {
+		return func() {}, nil
+	}
+	p, ok := PrincipalFromContext(ctx)
+	if !ok {
+		return func() {}, ErrRLSMissingPrincipal
+	}
+	if !p.AllowBypass {
+		return func() {}, fmt.Errorf("%w: DDL on RLS-enabled table %q requires an AllowBypass principal", ErrRLSDenied, table)
+	}
+	tx.mu.Lock()
+	if tx.scopedDataRLSBypass == nil {
+		tx.scopedDataRLSBypass = make(map[string]int, 1)
+	}
+	tx.scopedDataRLSBypass[table]++
+	tx.mu.Unlock()
+	var released bool
+	return func() {
+		tx.mu.Lock()
+		if !released {
+			released = true
+			if n := tx.scopedDataRLSBypass[table]; n <= 1 {
+				delete(tx.scopedDataRLSBypass, table)
+			} else {
+				tx.scopedDataRLSBypass[table] = n - 1
+			}
+		}
+		tx.mu.Unlock()
+	}, nil
+}
+
+// RetainDDLCommitRLSBypassForCollection records commit-time DDL authorization
+// for table after a DDL statement has been authorized and staged. It does NOT
+// authorize later user data statements in the same transaction.
+func (tx *Transaction) RetainDDLCommitRLSBypassForCollection(ctx context.Context, table string) {
+	if tx == nil || tx.manager == nil || table == "" || !tx.manager.CollectionRLSPolicy(table).Enabled {
+		return
+	}
+	p, ok := PrincipalFromContext(ctx)
+	if !ok || !p.AllowBypass {
+		return
+	}
+	tx.mu.Lock()
+	if tx.authorizedDDLCommitRLSBypass == nil {
+		tx.authorizedDDLCommitRLSBypass = make(map[string]struct{}, 1)
+	}
+	tx.authorizedDDLCommitRLSBypass[table] = struct{}{}
+	tx.mu.Unlock()
+}
+
+// EnterAuthorizedDDLCommitRLSBypass temporarily activates scoped data-access
+// bypass for tables already authorized for DDL commit processing, strictly for
+// the duration of internal commit-time DDL staging.
+func (tx *Transaction) EnterAuthorizedDDLCommitRLSBypass() func() {
+	if tx == nil {
+		return func() {}
+	}
+	tx.mu.Lock()
+	if len(tx.authorizedDDLCommitRLSBypass) == 0 {
+		tx.mu.Unlock()
+		return func() {}
+	}
+	tables := make([]string, 0, len(tx.authorizedDDLCommitRLSBypass))
+	if tx.scopedDataRLSBypass == nil {
+		tx.scopedDataRLSBypass = make(map[string]int, len(tx.authorizedDDLCommitRLSBypass))
+	}
+	for tbl := range tx.authorizedDDLCommitRLSBypass {
+		tables = append(tables, tbl)
+		tx.scopedDataRLSBypass[tbl]++
+	}
+	tx.mu.Unlock()
+	var released bool
+	return func() {
+		tx.mu.Lock()
+		if !released {
+			released = true
+			for _, tbl := range tables {
+				if n := tx.scopedDataRLSBypass[tbl]; n <= 1 {
+					delete(tx.scopedDataRLSBypass, tbl)
+				} else {
+					tx.scopedDataRLSBypass[tbl] = n - 1
+				}
+			}
+		}
+		tx.mu.Unlock()
+	}
+}
+
 func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState, error) {
 	return tx.ensureCollectionWithModeLocked(name, false)
 }
 
 func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool) (*txnCollectionState, error) {
 	if tx.manager != nil && tx.manager.CollectionRLSPolicy(name).Enabled {
-		if _, bypassed := tx.authorizedRLSBypass[name]; !bypassed {
+		_, permBypassed := tx.authorizedRLSBypass[name]
+		scopedBypassed := tx.scopedDataRLSBypass[name] > 0
+		if !permBypassed && !scopedBypassed {
 			return nil, ErrRLSMissingPrincipal
 		}
 	}
@@ -9706,12 +9811,21 @@ func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool)
 					}
 					_ = liveRead.Close()
 				}
-				if liveInc == 0 {
+				if liveInc == 0 || st.snapNativeIncarnation == 0 || liveInc != st.snapNativeIncarnation {
 					return nil, ErrTxnConflict
 				}
 				st.nativeIncarnation = liveInc
 			} else {
-				if col.writeDomain == nil || col.writeDomain.dropped.Load() {
+				if col.writeDomain == nil || col.writeDomain.dropped.Load() || st.snapLegacyIncarnation == 0 {
+					return nil, ErrTxnConflict
+				}
+				liveSnap := tx.manager.backingDB().AcquireSnapshot()
+				if liveSnap == nil {
+					return nil, backenddb.ErrClosed
+				}
+				liveInc, incErr := loadLegacyCatalogIncarnation(liveSnap, name)
+				_ = liveSnap.Close()
+				if incErr != nil || liveInc == 0 || liveInc != st.snapLegacyIncarnation {
 					return nil, ErrTxnConflict
 				}
 				st.legacyDomain = col.writeDomain

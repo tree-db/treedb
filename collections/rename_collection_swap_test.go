@@ -3308,21 +3308,30 @@ func TestPrivateStagingSwap_EmitsIncomingRenameAfterReleasingLease(t *testing.T)
 				if !sawScopedDrop || !sawScopedInvalidate {
 					t.Fatalf("missing swap change events on scoped watcher: sawScopedDrop=%v sawScopedInvalidate=%v", sawScopedDrop, sawScopedInvalidate)
 				}
-				// Also verify durable/resumed change-stream history does NOT expose cs_bak or cs_repl_stage.
+				// Also verify durable/resumed change-stream history does NOT expose cs_bak or cs_repl_stage
+				// and DOES include the public ChangeOpDrop event for cs_target.
 				histWatch, hErr := m.Watch(watchCtx, WatchOptions{StartAfter: &ChangeResumeToken{}})
-				if hErr == nil {
-					defer func() { _ = histWatch.Close() }()
-					hCtx, hCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-					defer hCancel()
-					for {
-						ev, err := histWatch.Next(hCtx)
-						if err != nil {
-							break
-						}
-						if ev.Collection == "cs_bak" || ev.ToCollection == "cs_bak" || ev.Collection == "cs_repl_stage" || ev.ToCollection == "cs_repl_stage" {
-							t.Fatalf("private staging or fenced backup name leaked into resumed change-stream history: %+v", ev)
-						}
+				if hErr != nil {
+					t.Fatalf("histWatch resume failed: %v", hErr)
+				}
+				defer func() { _ = histWatch.Close() }()
+				hCtx, hCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer hCancel()
+				sawHistDrop := false
+				for {
+					ev, err := histWatch.Next(hCtx)
+					if err != nil {
+						break
 					}
+					if ev.Collection == "cs_bak" || ev.ToCollection == "cs_bak" || ev.Collection == "cs_repl_stage" || ev.ToCollection == "cs_repl_stage" {
+						t.Fatalf("private staging or fenced backup name leaked into resumed change-stream history: %+v", ev)
+					}
+					if ev.OperationType == ChangeOpDrop && ev.Collection == "cs_target" {
+						sawHistDrop = true
+					}
+				}
+				if !sawHistDrop {
+					t.Fatalf("resumed change-stream history missing expected ChangeOpDrop event for cs_target")
 				}
 			})
 		}
@@ -6198,4 +6207,62 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			t.Fatalf("sawDrop=%d sawRename=%d sawInvalidate=%d, want (1, 1, 2)", sawDrop, sawRename, sawInvalidate)
 		}
 	})
+
+	// 6. CodeRabbit regressions (PRRT_kwDOWSOVKs7KabI6 & PRRT_kwDOWSOVKs7KabI_):
+	//    - tx.Meta and tx.MetaView succeed from pinned snapshot after concurrent drop.
+	//    - Stale transaction cannot write into a concurrently dropped-and-recreated collection.
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run("snap_only_meta_and_reject_write_after_drop_recreate_"+mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			colName := "drop_recreate_" + mode
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    colName,
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, _ := mgr.OpenCollection(colName)
+			if _, err := col.Insert([]byte("old"), []byte(`{"v":1}`)); err != nil {
+				t.Fatalf("Insert old: %v", err)
+			}
+
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			defer func() { _ = tx.Abort() }()
+
+			// Drop collection concurrently BEFORE tx binds it.
+			if _, err := mgr.DropCollection(colName); err != nil {
+				t.Fatalf("DropCollection: %v", err)
+			}
+			// Snapshot reads + Meta/MetaView must still succeed from pinned snapshot.
+			if got, err := tx.Get(colName, []byte("old")); err != nil || !bytes.Contains(got, []byte(`"v":1`)) {
+				t.Fatalf("tx.Get after drop = (%q, %v), want v:1", got, err)
+			}
+			if m, err := tx.Meta(colName); err != nil || m.Name != colName {
+				t.Fatalf("tx.Meta after drop = (%+v, %v), want %s", m, err, colName)
+			}
+			if mv, err := tx.MetaView(colName); err != nil || mv.Name != colName {
+				t.Fatalf("tx.MetaView after drop = (%+v, %v), want %s", mv, err, colName)
+			}
+
+			// Recreate collection with the same name; stale tx write MUST return ErrTxnConflict.
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    colName,
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("recreate CreateCollection: %v", err)
+			}
+			if _, err := tx.Insert(colName, []byte("stale_new"), []byte(`{"v":99}`)); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("stale tx.Insert into recreated collection err = %v, want ErrTxnConflict", err)
+			}
+		})
+	}
 }

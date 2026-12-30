@@ -3497,4 +3497,137 @@ func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testi
 			}
 		})
 	}
+
+	// 5. CodeRabbit 652b3baf regressions:
+	//    - PRRT_kwDOWSOVKs7KabJN: duplicate JSON keys validate the FIRST occurrence matching SELECT.
+	//    - PRRT_kwDOWSOVKs7KabJW: JSON domain default returning a JSON string preserves string type.
+	//    - PRRT_kwDOWSOVKs7KabJb: AllowBypass DDL in a tx does NOT leak bypass to later SELECTs.
+	t.Run("duplicate_json_keys_match_select_first_occurrence", func(t *testing.T) {
+		for _, inTx := range []bool{false, true} {
+			mode := "autocommit"
+			if inTx {
+				mode = "transactional"
+			}
+			t.Run(mode, func(t *testing.T) {
+				mgr, db, cleanup := openDocAlterTestDB(t, false)
+				defer cleanup()
+				ctx := context.Background()
+
+				if _, err := db.ExecContext(ctx, `CREATE DOMAIN pos_i AS INT CHECK (VALUE > 0)`); err != nil {
+					t.Fatalf("CREATE DOMAIN pos_i: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `CREATE TABLE t_dup_ok (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE TABLE t_dup_ok: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `CREATE TABLE t_dup_bad (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE TABLE t_dup_bad: %v", err)
+				}
+				okCol, _ := mgr.OpenCollection("t_dup_ok")
+				badCol, _ := mgr.OpenCollection("t_dup_bad")
+				// First occurrence is 7 (> 0) for t_dup_ok; first occurrence is -1 (<= 0) for t_dup_bad.
+				_, _ = okCol.Insert([]byte("k1"), []byte(`{"id":1,"x":7,"x":-1}`))
+				_, _ = badCol.Insert([]byte("k1"), []byte(`{"id":1,"x":-1,"x":7}`))
+
+				runAlter := func(tbl string) error {
+					q := "ALTER TABLE " + tbl + " ADD COLUMN x pos_i"
+					if !inTx {
+						_, err := db.ExecContext(ctx, q)
+						return err
+					}
+					tx, err := db.BeginTx(ctx, nil)
+					if err != nil {
+						return err
+					}
+					if _, err := tx.ExecContext(ctx, q); err != nil {
+						_ = tx.Rollback()
+						return err
+					}
+					return tx.Commit()
+				}
+				if err := runAlter("t_dup_ok"); err != nil {
+					t.Fatalf("%s ALTER t_dup_ok (first x=7) failed: %v", mode, err)
+				}
+				if err := runAlter("t_dup_bad"); err == nil {
+					t.Fatalf("%s ALTER t_dup_bad (first x=-1) unexpectedly succeeded", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("json_domain_default_preserves_string_provenance", func(t *testing.T) {
+		_, db, cleanup := openDocAlterTestDB(t, false)
+		defer cleanup()
+		ctx := context.Background()
+
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_str AS JSON DEFAULT JSON_EXTRACT('{"x":"123"}', '$.x')`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_str: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE DOMAIN jdom_hello AS JSON DEFAULT JSON_EXTRACT('{"x":"hello"}', '$.x')`); err != nil {
+			t.Fatalf("CREATE DOMAIN jdom_hello: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE t_jdom_def (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE t_jdom_def: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO t_jdom_def (id) VALUES (1)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE t_jdom_def ADD COLUMN s jdom_str`); err != nil {
+			t.Fatalf("ALTER ADD s jdom_str: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE t_jdom_def ADD COLUMN h jdom_hello`); err != nil {
+			t.Fatalf("ALTER ADD h jdom_hello: %v", err)
+		}
+		var docStr string
+		if err := db.QueryRowContext(ctx, `SELECT CAST(_doc AS TEXT) FROM t_jdom_def WHERE id = 1`).Scan(&docStr); err != nil {
+			t.Fatalf("SELECT _doc: %v", err)
+		}
+		if !strings.Contains(docStr, `"s":"123"`) || !strings.Contains(docStr, `"h":"hello"`) {
+			t.Fatalf("JSON domain defaults lost string provenance: %s", docStr)
+		}
+	})
+
+	t.Run("ddl_rls_bypass_does_not_leak_to_later_data_statements", func(t *testing.T) {
+		mgr, db, cleanup := openDocAlterTestDB(t, false)
+		defer cleanup()
+		ctx := context.Background()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE t_rls_ddl_scope (id INT, tenant TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO t_rls_ddl_scope (id, tenant) VALUES (1, 't1'), (2, 't2')`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+		mgr.SetCollectionRLSPolicy("t_rls_ddl_scope", collections.RLSPolicy{Enabled: true, TenantField: "tenant"})
+
+		bypassCtx := collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+		tenant1Ctx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "t1"})
+
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		// Before DDL: principal-less SELECT must fail with missing principal.
+		var cnt int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM t_rls_ddl_scope`).Scan(&cnt); err == nil {
+			t.Fatalf("principal-less SELECT before DDL unexpectedly succeeded: cnt=%d", cnt)
+		}
+		// Run DDL with AllowBypass principal.
+		if _, err := tx.ExecContext(bypassCtx, `ALTER TABLE t_rls_ddl_scope ADD COLUMN extra TEXT`); err != nil {
+			t.Fatalf("ALTER TABLE with AllowBypass: %v", err)
+		}
+		// After DDL: principal-less SELECT must STILL fail!
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM t_rls_ddl_scope`).Scan(&cnt); err == nil {
+			t.Fatalf("principal-less SELECT after AllowBypass DDL leaked bypass: cnt=%d", cnt)
+		}
+		// Tenant-only SELECT must ALSO be rejected rather than inheriting unrestricted AllowBypass access.
+		if err := tx.QueryRowContext(tenant1Ctx, `SELECT COUNT(*) FROM t_rls_ddl_scope`).Scan(&cnt); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+			t.Fatalf("tenant1 SELECT after AllowBypass DDL got (cnt=%d, err=%v), want ErrRLSMissingPrincipal", cnt, err)
+		}
+		// Commit must still succeed cleanly.
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("tx.Commit after AllowBypass DDL: %v", err)
+		}
+	})
 }

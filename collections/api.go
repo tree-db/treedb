@@ -1745,7 +1745,7 @@ func ExtractStagedTemplateV1Fields(document []byte, paths []string, out []Projec
 		numPaths: len(paths),
 		root:     root,
 	}
-	return p.extractTemplateV1(document, out)
+	return p.Extract(document, out)
 }
 
 // StoredDocumentTemplateV1IngestEnvelope converts a stored (TD1D) or ingest

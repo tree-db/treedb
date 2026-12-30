@@ -742,9 +742,11 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
 	}
 
-	if err := c.activeTx.AuthorizeRLSBypassForCollection(ctx, stmt.Table); err != nil {
+	releaseBypass, err := c.activeTx.AuthorizeScopedRLSBypassForCollection(ctx, stmt.Table)
+	if err != nil {
 		return nil, err
 	}
+	defer releaseBypass()
 
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
@@ -778,6 +780,7 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 	if err := c.activeTx.StageIndexMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
+	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	c.txDDLOps = append(c.txDDLOps, txDDLOp{
 		kind:      txDDLOpCreateIndex,
 		table:     stmt.Table,
@@ -926,6 +929,7 @@ func (c *sqlConn) execDropIndexInTx(ctx context.Context, stmt *DropIndexStmt) (d
 	if err := c.activeTx.StageIndexMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
+	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	c.txDDLOps = append(c.txDDLOps, txDDLOp{
 		kind:    txDDLOpDropIndex,
 		table:   stmt.Table,
@@ -992,9 +996,11 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
 	}
 
-	if err := c.activeTx.AuthorizeRLSBypassForCollection(ctx, stmt.Table); err != nil {
+	releaseBypass, err := c.activeTx.AuthorizeScopedRLSBypassForCollection(ctx, stmt.Table)
+	if err != nil {
 		return nil, err
 	}
+	defer releaseBypass()
 
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
@@ -1091,6 +1097,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 				return nil, err
 			}
+			c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 			if isUserType {
 				if c.txTypeBindings == nil {
 					c.txTypeBindings = make(map[string]map[string]string)
@@ -1273,6 +1280,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
+	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	if isUserType {
 		if c.txTypeBindings == nil {
 			c.txTypeBindings = make(map[string]map[string]string)
@@ -1330,9 +1338,11 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
 	}
 
-	if err := c.activeTx.AuthorizeRLSBypassForCollection(ctx, stmt.Table); err != nil {
+	releaseBypass, err := c.activeTx.AuthorizeScopedRLSBypassForCollection(ctx, stmt.Table)
+	if err != nil {
 		return nil, err
 	}
+	defer releaseBypass()
 
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
@@ -1792,6 +1802,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
+	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	return driver.RowsAffected(0), nil
 }
 
@@ -2000,6 +2011,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 	}
 	defer releaseBarrier()
+	releaseCommitBypass := tx.EnterAuthorizedDDLCommitRLSBypass()
+	defer releaseCommitBypass()
 
 	stagedList := tx.StagedDDLCollections()
 	releaseNames, err := lockRelationCreates(ctx, mgr, stagedList, ddlOps)

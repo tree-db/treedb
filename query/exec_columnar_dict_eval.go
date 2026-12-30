@@ -4682,6 +4682,16 @@ var globalStrDistinctW16COptForceDisable atomic.Bool
 // mixed immutable + non-immutable part execution end-to-end.
 var globalStrDistinctDictRefAllowPartHook atomic.Pointer[func(*collections.ProjectedColumnBatch) bool]
 
+// globalStrDistinctDropPreHashesHook is an optional test-only predicate that
+// simulates per-batch DictHashes omission on a single worker so tests can
+// exercise hashed -> unhashed -> hashed inline cursor transitions deterministically.
+var globalStrDistinctDropPreHashesHook atomic.Pointer[func(*collections.ProjectedColumnBatch) bool]
+
+var (
+	globalStrDistinctInlineFastBatches     atomic.Int64
+	globalStrDistinctInlineFallbackBatches atomic.Int64
+)
+
 // globalStrDistinctDictRefBypassCostModel is an internal test-only toggle used
 // by A/B benchmarks and unit tests to bypass the W15A avgDictStrLen/32MiB
 // dict-ref cost-model gate (reproducing pre-W15A behavior).
@@ -7297,7 +7307,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				preHashes := col.DictHashes
 				hasPreHashes := len(preHashes) >= dictLen
 				if hasPreHashes {
-					preHashes = preHashes[:dictLen]
+					if hook := globalStrDistinctDropPreHashesHook.Load(); hook != nil && (*hook)(batch) {
+						hasPreHashes = false
+					} else {
+						preHashes = preHashes[:dictLen]
+					}
 				}
 				if refID, ok := pinDictRef(); ok {
 					refHi := uint64(refID) << 32
@@ -7331,6 +7345,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					dictOffsets := col.DictOffsets
 					if hasPreHashes {
 						if useW16COpt {
+							globalStrDistinctInlineFastBatches.Add(1)
 							var hot *globalStrSharedHotInline
 							if allowSharedHot && !tr.skipHot {
 								hot = sharedHot.Load()
@@ -7465,6 +7480,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 								partCur[partIdx] = wp.parts[partIdx].buf
 							}
 						} else {
+							globalStrDistinctInlineFallbackBatches.Add(1)
 							for i, ci := range newCodes {
 								if i&1023 == 0 {
 									if err := ctx.Err(); err != nil {
@@ -7478,6 +7494,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							}
 						}
 					} else {
+						globalStrDistinctInlineFallbackBatches.Add(1)
 						for i, ci := range newCodes {
 							if i&1023 == 0 {
 								if err := ctx.Err(); err != nil {

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/zeebo/xxh3"
+	"treedb.dev/collections"
 )
 
 // TestGlobalStrDistinct_PartCurSyncAcrossMixedHashPaths verifies that mixing
@@ -175,6 +176,8 @@ func TestGlobalStrDistinct_MixedPartsEndToEndParity(t *testing.T) {
 	defer func() {
 		globalStrDistinctW16COptForceDisable.Store(false)
 		columnarDictHashesForceDisable.Store(false)
+		globalStrDistinctDictRefForceDisable.Store(false)
+		globalStrDistinctDropPreHashesHook.Store(nil)
 	}()
 	for _, tc := range []struct {
 		name          string
@@ -208,4 +211,49 @@ func TestGlobalStrDistinct_MixedPartsEndToEndParity(t *testing.T) {
 			}
 		})
 	}
+
+	// Regression for #1987: disable dict-ref pinning and alternate hashed -> unhashed
+	// -> hashed batches on a single worker so both the inline L1d partCur fast path
+	// and the synced fallback appendPartitioned path share the same partitions and
+	// seal multiple 4K->16K->64K slabs on one worker.
+	t.Run("single_worker_mixed_hashed_unhashed_no_dictref", func(t *testing.T) {
+		globalStrDistinctW16COptForceDisable.Store(false)
+		columnarDictHashesForceDisable.Store(false)
+		globalStrDistinctDictRefForceDisable.Store(true)
+		var batchSeq atomic.Int64
+		dropOdd := func(batch *collections.ProjectedColumnBatch) bool {
+			return batchSeq.Add(1)%2 == 0
+		}
+		globalStrDistinctDropPreHashesHook.Store(&dropOdd)
+		defer func() {
+			globalStrDistinctDictRefForceDisable.Store(false)
+			globalStrDistinctDropPreHashesHook.Store(nil)
+		}()
+
+		cp, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        1,
+			MaxMemoryBytes: 64 << 20,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		for iter := 0; iter < 3; iter++ {
+			fastBefore := globalStrDistinctInlineFastBatches.Load()
+			fallbackBefore := globalStrDistinctInlineFallbackBatches.Load()
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec iter=%d: %v", iter, err)
+			}
+			if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != wantDistinct {
+				t.Fatalf("iter=%d: got=%v want=%d", iter, res.Rows, wantDistinct)
+			}
+			if globalStrDistinctInlineFastBatches.Load() <= fastBefore {
+				t.Fatalf("iter=%d: expected inline partCur fast path to run", iter)
+			}
+			if globalStrDistinctInlineFallbackBatches.Load() <= fallbackBefore {
+				t.Fatalf("iter=%d: expected inline fallback appendPartitioned path to run", iter)
+			}
+		}
+	})
 }

@@ -2370,7 +2370,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				return nil
 			}
 			if entry.IsDir() {
-				if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+				if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") || isReservedLeafPackCopyDirRelPath(relSlash) {
 					return fs.SkipDir
 				}
 				return nil

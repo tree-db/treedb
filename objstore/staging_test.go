@@ -3275,3 +3275,130 @@ func TestStageSnapshot_ConsolidatesDescendantContainmentScans(t *testing.T) {
 		t.Fatalf("closed existing explicit root descendant walks = %d, want 1", walks)
 	}
 }
+
+func TestStageSnapshot_ExcludesLeafPackCopyScratchDir(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+	if err := d.SetSync([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetSync([]byte("k2"), bytes.Repeat([]byte("payload-"), 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Measure baseline staged snapshot size without unpublished leaf-pack scratch.
+	baseStage, baseCleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		LiveDB:      d,
+		StagingRoot: filepath.Join(base, "stage-base"),
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(baseline): %v", err)
+	}
+	var baseSize int64
+	if walkErr := filepath.WalkDir(baseStage, func(p string, entry fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		baseSize += info.Size()
+		return nil
+	}); walkErr != nil {
+		baseCleanup()
+		t.Fatalf("walk baseline stage: %v", walkErr)
+	}
+	baseCleanup()
+	if baseSize <= 0 {
+		t.Fatalf("expected positive baseline snapshot size, got %d", baseSize)
+	}
+
+	// Create an unpublished engine leaf-pack scratch subtree directly under
+	// leaf_vlog/ with a .log file much larger than MaxBytes headroom.
+	const scratchLogSize = 4 << 20
+	packDir := filepath.Join(dbDir, "leaf_vlog", ".leaf-pack-copy-12345")
+	packLeafDir := filepath.Join(packDir, "leaf_vlog")
+	if err := os.MkdirAll(packLeafDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scratchLogPath := filepath.Join(packLeafDir, "value-l255-999999.log")
+	if err := os.WriteFile(scratchLogPath, bytes.Repeat([]byte("x"), scratchLogSize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "scratch.meta"), bytes.Repeat([]byte("m"), 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. StageSnapshotDir with tight MaxBytes (enough for copy + durable-root
+	// rebind, strictly smaller than scratchLogSize) must succeed and omit the
+	// entire .leaf-pack-copy-* subtree.
+	tightMaxBytes := baseSize*3 + 64<<10
+	if tightMaxBytes >= scratchLogSize {
+		t.Fatalf("unexpected tightMaxBytes=%d >= scratchLogSize=%d", tightMaxBytes, scratchLogSize)
+	}
+	stagedDir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		LiveDB:      d,
+		StagingRoot: filepath.Join(base, "stage-with-scratch"),
+		MaxBytes:    tightMaxBytes,
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir with unpublished leaf-pack scratch failed (MaxBytes=%d): %v", tightMaxBytes, err)
+	}
+	defer cleanup()
+	if _, statErr := os.Lstat(filepath.Join(stagedDir, "leaf_vlog", ".leaf-pack-copy-12345")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected .leaf-pack-copy-12345 excluded from staged snapshot, statErr=%v", statErr)
+	}
+
+	// 2. Mutating and removing the unpublished leaf-pack scratch between
+	// pre-copy and post-copy inventory passes must succeed in a single pass
+	// without triggering spurious source-changed retries.
+	singlePassDst := filepath.Join(base, "single-pass-dst")
+	if err := os.MkdirAll(singlePassDst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hookRan := false
+	if err := populateSnapshotStageOnceWithHook(ctx, dbDir, singlePassDst, func() {
+		hookRan = true
+		_ = os.WriteFile(scratchLogPath, []byte("mutated-in-flight"), 0o600)
+		_ = os.RemoveAll(packDir)
+	}); err != nil {
+		t.Fatalf("populateSnapshotStageOnceWithHook with mutating leaf-pack scratch: %v", err)
+	}
+	if !hookRan {
+		t.Fatal("expected beforeCopyMeta hook to run")
+	}
+
+	// 3. A symlink at leaf_vlog/.leaf-pack-copy-* must STILL be rejected.
+	if runtime.GOOS != "windows" {
+		outside := filepath.Join(base, "outside")
+		if err := os.MkdirAll(outside, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symPath := filepath.Join(dbDir, "leaf_vlog", ".leaf-pack-copy-sym")
+		if err := os.Symlink(outside, symPath); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(symPath) })
+		_, symCleanup, symErr := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+			LiveDB:      d,
+			StagingRoot: filepath.Join(base, "stage-sym"),
+		})
+		if symCleanup != nil {
+			symCleanup()
+		}
+		if !errors.Is(symErr, errSnapshotSymlink) {
+			t.Fatalf("expected errSnapshotSymlink for symlink at leaf_vlog/.leaf-pack-copy-sym, got %v", symErr)
+		}
+	}
+}

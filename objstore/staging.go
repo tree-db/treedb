@@ -2704,6 +2704,9 @@ func walkSnapshotFilesInRoot(ctx context.Context, srcRoot *os.Root) (metaFiles, 
 			return fmt.Errorf("%w: %q", errSnapshotSymlink, relSlash)
 		}
 		if entry.Type().IsDir() {
+			if isReservedLeafPackCopyDirRelPath(relSlash) {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if relSlash == validityMarkerFileName {
@@ -2729,6 +2732,14 @@ func walkSnapshotFilesInRoot(ctx context.Context, srcRoot *os.Root) (metaFiles, 
 	sort.Strings(metaFiles)
 	sort.Strings(immutableFiles)
 	return metaFiles, immutableFiles, nil
+}
+
+func isReservedLeafPackCopyDirRelPath(relSlash string) bool {
+	rest, ok := strings.CutPrefix(relSlash, "leaf_vlog/")
+	if !ok {
+		return false
+	}
+	return !strings.Contains(rest, "/") && strings.HasPrefix(rest, ".leaf-pack-copy-")
 }
 
 func isSnapshotImmutableRelPath(relSlash string) bool {

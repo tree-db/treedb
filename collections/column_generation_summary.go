@@ -2029,6 +2029,28 @@ func (c *Collection) BuildColumnGenerationSummary(ctx context.Context) (bool, er
 	return c.buildAndPersistColumnGenerationSummary(ctx, true)
 }
 
+func (c *Collection) deferPendingColumnGenerationSummary(ctx context.Context) func() {
+	if c == nil {
+		return func() {}
+	}
+	c.pendingGenSummaryDeferDepth.Add(1)
+	return func() {
+		if c.pendingGenSummaryDeferDepth.Add(-1) != 0 {
+			return
+		}
+		if c.writeDomain != nil && c.writeDomain.mutationHeld.Load() {
+			c.writeDomain.pendingGenSummaryOwner.Store(c)
+			if c.writeDomain.mutationHeld.Load() {
+				return
+			}
+			c.writeDomain.pendingGenSummaryOwner.CompareAndSwap(c, nil)
+		}
+		if c.pendingGenSummaryReady.Load() {
+			c.flushPendingColumnGenerationSummary(ctx)
+		}
+	}
+}
+
 func (c *Collection) scheduleOrRefreshPendingColumnGenerationSummary(catalog *collectionCatalog) {
 	if c == nil || c.db == nil || catalog == nil {
 		return
@@ -2048,11 +2070,11 @@ func (c *Collection) scheduleOrRefreshPendingColumnGenerationSummary(catalog *co
 	if c.pendingGenSummaryGen.Load() != gen || c.pendingGenSummaryChecksum.Load() != checksum {
 		return
 	}
-	// If mutationMu is currently held (compaction, rewrite, rollup), defer the
-	// summary rebuild until collectionMutationUnlock.Unlock() releases mutationMu
-	// so foreground writes are never blocked by sidecar I/O or fsync.
-	if c.writeDomain != nil && c.writeDomain.mutationHeld.Load() {
-		c.pendingGenSummaryReady.Store(true)
+	// If mutationMu is currently held (compaction, rewrite, rollup) or an outer
+	// multi-wave compaction scope is deferring refreshes, mark ready and defer
+	// until the scope exits so intermediate waves do not rebuild/fsync repeatedly.
+	c.pendingGenSummaryReady.Store(true)
+	if c.pendingGenSummaryDeferDepth.Load() > 0 || (c.writeDomain != nil && c.writeDomain.mutationHeld.Load()) {
 		return
 	}
 	c.flushPendingColumnGenerationSummary(context.Background())
@@ -2060,6 +2082,12 @@ func (c *Collection) scheduleOrRefreshPendingColumnGenerationSummary(catalog *co
 
 func (c *Collection) flushPendingColumnGenerationSummary(ctx context.Context) {
 	if c == nil || c.db == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	c.pendingGenSummaryReady.Store(false)
@@ -2078,16 +2106,16 @@ func (c *Collection) flushPendingColumnGenerationSummary(ctx context.Context) {
 	if c.pendingGenSummaryGen.Load() != gen || c.pendingGenSummaryChecksum.Load() != checksum {
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return
-	}
 	if !c.pendingGenSummaryChecksum.CompareAndSwap(checksum, 0) {
 		return
 	}
-	_, _ = c.buildAndPersistColumnGenerationSummary(ctx, true)
+	if _, err := c.buildAndPersistColumnGenerationSummary(ctx, true); err != nil &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) &&
+		c.pendingGenSummaryGen.Load() == gen {
+		if c.pendingGenSummaryChecksum.CompareAndSwap(0, checksum) {
+			c.pendingGenSummaryReady.Store(true)
+		}
+	}
 }
 
 func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context, syncFile bool) (bool, error) {

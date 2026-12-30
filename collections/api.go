@@ -592,6 +592,7 @@ type Collection struct {
 	pendingGenSummaryGen                 atomic.Uint64
 	pendingGenSummaryChecksum            atomic.Uint64
 	pendingGenSummaryReady               atomic.Bool
+	pendingGenSummaryDeferDepth          atomic.Int32
 	semanticStreamBlockIDFallback        semanticStreamBlockIDAllocatorState
 	insertStatsMu                        sync.RWMutex
 	lastInsertStats                      *CollectionInsertStats
@@ -2889,8 +2890,9 @@ type collectionWriteDomain struct {
 	// mutationMu serializes root descriptor publishes for handles opened
 	// through the same manager so optimistic retries do not starve under
 	// sustained collection write contention.
-	mutationMu       sync.Mutex
-	mutationHeld     atomic.Bool
+	mutationMu             sync.Mutex
+	mutationHeld           atomic.Bool
+	pendingGenSummaryOwner atomic.Pointer[Collection]
 	mu               sync.RWMutex
 	indexedAsyncMu   sync.Mutex
 	indexedAsyncCond *sync.Cond
@@ -5262,8 +5264,17 @@ func (unlock collectionMutationUnlock) Unlock() {
 	unlock.domain.mutationHeld.Store(false)
 	unlock.domain.mutationMu.Unlock()
 	unlock.domain.observeMutationLock(unlock.wait, hold)
-	if unlock.col != nil && unlock.col.pendingGenSummaryReady.Load() {
+	if unlock.col != nil && unlock.col.pendingGenSummaryDeferDepth.Load() == 0 && unlock.col.pendingGenSummaryReady.Load() {
+		unlock.domain.pendingGenSummaryOwner.CompareAndSwap(unlock.col, nil)
 		unlock.col.flushPendingColumnGenerationSummary(unlock.ctx)
+	}
+	if owner := unlock.domain.pendingGenSummaryOwner.Swap(nil); owner != nil && owner != unlock.col {
+		if owner.pendingGenSummaryDeferDepth.Load() == 0 && owner.pendingGenSummaryReady.Load() {
+			owner.flushPendingColumnGenerationSummary(unlock.ctx)
+		} else {
+			// Restore owner if it is still deferred so a subsequent unlock drains it.
+			unlock.domain.pendingGenSummaryOwner.CompareAndSwap(nil, owner)
+		}
 	}
 }
 

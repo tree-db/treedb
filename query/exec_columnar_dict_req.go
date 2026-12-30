@@ -286,7 +286,7 @@ func (cp *CompiledPlan) dictEvalPlanSupportsLengthsOnly(plan columnarDictEvalPla
 	}
 	switch plan.keyKind {
 	case dictEvalKeyGlobal:
-	case dictEvalKeyRegexpReplace:
+	case dictEvalKeyRegexpReplace, dictEvalKeyStringExpr:
 		if !plan.sameColOnly {
 			return false
 		}

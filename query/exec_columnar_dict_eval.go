@@ -1666,6 +1666,7 @@ const (
 	dictEvalKeyGlobal dictEvalKeyKind = iota
 	dictEvalKeyField
 	dictEvalKeyRegexpReplace
+	dictEvalKeyStringExpr
 )
 
 type dictEvalAggKind uint8
@@ -1720,6 +1721,41 @@ func extractDirectConstRegexpReplace(ce *CompiledExpr) (int, bool) {
 	return arg.slotIdx, true
 }
 
+// extractDirectSingleDictStringExpr recognizes pure SQL string-to-string
+// transforms over a single top-level field with constant arguments:
+// LOWER(Field(slot)), UPPER(Field(slot)), and SUBSTRING(Field(slot), constInt [, constInt]).
+// Restricted to NullSemanticsSQL so NULL->NULL and non-null string->string
+// hold identically to generic row evaluation.
+func extractDirectSingleDictStringExpr(ce *CompiledExpr, semantics NullSemantics) (int, bool) {
+	if semantics != NullSemanticsSQL || ce == nil || ce.kind != ExprFunc || len(ce.args) == 0 {
+		return -1, false
+	}
+	arg := ce.args[0]
+	if arg == nil || arg.kind != ExprFieldRef || arg.slotIdx < 0 || len(arg.subPath) != 0 {
+		return -1, false
+	}
+	switch ce.fn {
+	case fnLower, fnUpper:
+		if len(ce.args) != 1 {
+			return -1, false
+		}
+		return arg.slotIdx, true
+	case fnSubstring:
+		if len(ce.args) != 2 && len(ce.args) != 3 {
+			return -1, false
+		}
+		if ce.args[1] == nil || ce.args[1].kind != ExprLiteral || ce.args[1].lit.Kind != KindInt64 {
+			return -1, false
+		}
+		if len(ce.args) == 3 && (ce.args[2] == nil || ce.args[2].kind != ExprLiteral || ce.args[2].lit.Kind != KindInt64) {
+			return -1, false
+		}
+		return arg.slotIdx, true
+	default:
+		return -1, false
+	}
+}
+
 // compileColumnarDictEvalPlan compiles a dictionary-level evaluation plan for
 // queries with length(dictCol) aggregates (e.g. Q27) and/or REGEXP_REPLACE(dictCol, ...)
 // group keys (e.g. Q28). Returns (plan, false) for queries that don't use any
@@ -1744,6 +1780,11 @@ func (cp *CompiledPlan) compileColumnarDictEvalPlan() (columnarDictEvalPlan, boo
 			p.keySlot = ke.slotIdx
 		} else if slot, ok := extractDirectConstRegexpReplace(ke); ok {
 			p.keyKind = dictEvalKeyRegexpReplace
+			p.keySlot = slot
+			p.keyExpr = ke
+			usesDictFeature = true
+		} else if slot, ok := extractDirectSingleDictStringExpr(ke, cp.opts.NullSemantics); ok {
+			p.keyKind = dictEvalKeyStringExpr
 			p.keySlot = slot
 			p.keyExpr = ke
 			usesDictFeature = true

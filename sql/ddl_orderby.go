@@ -375,7 +375,7 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 				}
 			}
 		}
-		for _, prefix := range []string{"VARCHAR(", "CHAR(", "BIT(", "VARBIT(", "TIMESTAMP(", "TIMESTAMPTZ("} {
+		for _, prefix := range []string{"VARCHAR(", "CHAR(", "BIT(", "VARBIT(", "TIMESTAMP(", "TIMESTAMPTZ(", "VECTOR("} {
 			if strings.HasPrefix(d, prefix) {
 				inner := strings.TrimSpace(d[len(prefix) : len(d)-1])
 				if inner != "" {
@@ -432,6 +432,10 @@ func formatShowCreateRowColumnType(col collections.RowColumnDef, vectorDimsByCol
 	} else if col.Type == collections.RowColFloat32Vector {
 		if dim := vectorDimsByCol[col.Name]; dim > 0 {
 			typeStr = fmt.Sprintf("VECTOR(%d)", dim)
+		} else if col.DeclaredType != "" {
+			if preserved, ok := formatPreservedShowCreateDeclaredType(col.DeclaredType); ok && strings.HasPrefix(preserved, "VECTOR(") {
+				typeStr = preserved
+			}
 		}
 	} else if col.ArrayElementType == "" && col.DeclaredType != "" {
 		if preserved, ok := formatPreservedShowCreateDeclaredType(col.DeclaredType); ok {
@@ -631,6 +635,8 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 		b.WriteString(" (")
 		b.WriteString(strings.Join(colDefs, ", "))
 		b.WriteString(")")
+	} else if isExplicitZeroColumnTable(meta) {
+		b.WriteString(" ()")
 	}
 
 	eng := collections.InferCollectionEngine(meta)
@@ -659,15 +665,25 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 			withOpts = append(withOpts, "document_format = 'bson'")
 		}
 		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
-			needsExplicitDocConstraints := true
-			for _, cc := range meta.Options.DocumentConstraints.Columns {
-				if cc.PrimaryKey || cc.NotNull || cc.AutoIncrement || cc.DefaultExpr != "" {
-					needsExplicitDocConstraints = false
-					break
+			orderedCols := documentDeclaredAndConstrainedColumns(meta)
+			dcCols := meta.Options.DocumentConstraints.Columns
+			if len(dcCols) < len(orderedCols) {
+				quoted := make([]string, len(dcCols))
+				for i, cc := range dcCols {
+					quoted[i] = quoteShowCreateIdent(cc.Name)
 				}
-			}
-			if needsExplicitDocConstraints {
-				withOpts = append(withOpts, "document_constraints = 'strict'")
+				withOpts = append(withOpts, "document_constraints = ("+strings.Join(quoted, ", ")+")")
+			} else {
+				needsExplicitDocConstraints := true
+				for _, cc := range dcCols {
+					if cc.PrimaryKey || cc.NotNull || cc.AutoIncrement || cc.DefaultExpr != "" {
+						needsExplicitDocConstraints = false
+						break
+					}
+				}
+				if needsExplicitDocConstraints {
+					withOpts = append(withOpts, "document_constraints = 'strict'")
+				}
 			}
 		}
 	}
@@ -742,12 +758,6 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 				Message: fmt.Sprintf("SHOW CREATE TABLE does not support ENGINE = document table %q: column %q has no persisted SQL type metadata", meta.Name, colName),
 			}
 		}
-		hasUniqueKeyType := func(colName string) bool {
-			if _, ok := dcByName[colName]; ok {
-				return true
-			}
-			return colUserTypes != nil && colUserTypes[colName] != ""
-		}
 		for _, idx := range meta.Indexes {
 			if !idx.Constraint || !idx.Unique {
 				continue
@@ -762,7 +772,7 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTy
 				keyCols = []string{idx.Field}
 			}
 			for _, kc := range keyCols {
-				if !hasUniqueKeyType(kc) {
+				if !hasColumnType(kc) {
 					return &SQLStateError{
 						Code:    "0A000",
 						Message: fmt.Sprintf("SHOW CREATE TABLE does not yet support ENGINE = document table %q with UNIQUE constraints (column SQL types are not persisted)", meta.Name),

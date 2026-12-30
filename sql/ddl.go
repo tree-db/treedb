@@ -1377,6 +1377,7 @@ func buildCreateTableMetaWithProfile(
 			hasCompressionProfile   bool
 			compressionProfileKey   string
 			forceDocConstraints     bool
+			docConstraintCols       []string
 			hasDocConstraintsOpt    bool
 		)
 		for _, opt := range stmt.Options {
@@ -1409,15 +1410,35 @@ func buildCreateTableMetaWithProfile(
 				cfg.DocumentFormat = f
 			case "document_constraints":
 				if opt.IsList {
-					return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
-				}
-				switch strings.ToLower(strings.TrimSpace(opt.Value)) {
-				case "strict", "true", "on", "1":
-					forceDocConstraints = true
-				case "auto", "false", "off", "0":
+					if len(opt.List) == 0 {
+						return fmt.Errorf("treedb/sql: option %q list cannot be empty", opt.Key)
+					}
+					seen := make(map[string]struct{}, len(opt.List))
+					cols := make([]string, 0, len(opt.List))
+					for _, rawCol := range opt.List {
+						name := strings.TrimSpace(rawCol)
+						if name == "" {
+							return fmt.Errorf("treedb/sql: option %q contains empty column name", opt.Key)
+						}
+						if _, dup := seen[name]; dup {
+							return fmt.Errorf("treedb/sql: option %q lists duplicate column %q", opt.Key, name)
+						}
+						seen[name] = struct{}{}
+						cols = append(cols, name)
+					}
+					docConstraintCols = cols
 					forceDocConstraints = false
-				default:
-					return fmt.Errorf("treedb/sql: invalid document_constraints %q (expected 'strict' or 'auto')", opt.Value)
+				} else {
+					switch strings.ToLower(strings.TrimSpace(opt.Value)) {
+					case "strict", "true", "on", "1":
+						forceDocConstraints = true
+						docConstraintCols = nil
+					case "auto", "false", "off", "0":
+						forceDocConstraints = false
+						docConstraintCols = nil
+					default:
+						return fmt.Errorf("treedb/sql: invalid document_constraints %q (expected 'strict', 'auto', or a column list)", opt.Value)
+					}
 				}
 				hasDocConstraintsOpt = true
 			case "sort_key":
@@ -1703,7 +1724,7 @@ func buildCreateTableMetaWithProfile(
 		if hasDocConstraintsOpt && engine != collections.EngineDocument {
 			return fmt.Errorf("treedb/sql: CREATE TABLE option \"document_constraints\" is only supported for ENGINE = document")
 		}
-		if forceDocConstraints && len(stmt.Columns) == 0 {
+		if (forceDocConstraints || len(docConstraintCols) > 0) && len(stmt.Columns) == 0 {
 			return errors.New("treedb/sql: document_constraints requires declared columns")
 		}
 
@@ -1715,31 +1736,45 @@ func buildCreateTableMetaWithProfile(
 			if hasColumnFilter {
 				return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = document")
 			}
-			hasDocConstraint := hasPrimaryKey || forceDocConstraints
-			for _, col := range stmt.Columns {
-				if !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
-					hasDocConstraint = true
-					break
-				}
-			}
-			if hasDocConstraint && len(stmt.Columns) > 0 {
-				cols := make([]collections.DocumentColumnConstraint, len(stmt.Columns))
-				for i, col := range stmt.Columns {
-					if mappedCols[i].arrayElemType != "" || strings.Contains(col.TypeName, "[]") {
-						return &SQLStateError{
-							Code:    "0A000",
-							Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", col.Name),
-						}
+			buildDocConstraintCol := func(idx int) (collections.DocumentColumnConstraint, error) {
+				col := stmt.Columns[idx]
+				if mappedCols[idx].arrayElemType != "" || strings.Contains(col.TypeName, "[]") {
+					return collections.DocumentColumnConstraint{}, &SQLStateError{
+						Code:    "0A000",
+						Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", col.Name),
 					}
-					cols[i] = collections.DocumentColumnConstraint{
-						Name:          col.Name,
-						Type:          mappedCols[i].rowType,
-						DeclaredType:  declaredRowColumnType(col.TypeName, col.declaredType),
-						FoldName:      col.foldName,
-						NotNull:       !col.Nullable,
-						PrimaryKey:    col.PrimaryKey,
-						AutoIncrement: col.AutoIncrement,
-						DefaultExpr:   col.DefaultExpr,
+				}
+				return collections.DocumentColumnConstraint{
+					Name:          col.Name,
+					Type:          mappedCols[idx].rowType,
+					DeclaredType:  declaredDocumentColumnType(col, mappedCols[idx]),
+					FoldName:      col.foldName,
+					NotNull:       !col.Nullable,
+					PrimaryKey:    col.PrimaryKey,
+					AutoIncrement: col.AutoIncrement,
+					DefaultExpr:   col.DefaultExpr,
+				}, nil
+			}
+			if len(docConstraintCols) > 0 {
+				constrainedSet := make(map[string]struct{}, len(docConstraintCols))
+				cols := make([]collections.DocumentColumnConstraint, 0, len(docConstraintCols))
+				for _, name := range docConstraintCols {
+					idx, ok := colIdxByName[name]
+					if !ok {
+						return fmt.Errorf("treedb/sql: document_constraints references undeclared column %q", name)
+					}
+					cc, err := buildDocConstraintCol(idx)
+					if err != nil {
+						return err
+					}
+					constrainedSet[name] = struct{}{}
+					cols = append(cols, cc)
+				}
+				for _, col := range stmt.Columns {
+					if col.PrimaryKey || !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+						if _, ok := constrainedSet[col.Name]; !ok {
+							return fmt.Errorf("treedb/sql: constrained column %q must be included in document_constraints list", col.Name)
+						}
 					}
 				}
 				docConstraints = &collections.DocumentConstraints{
@@ -1748,6 +1783,31 @@ func buildCreateTableMetaWithProfile(
 				}
 				if err := collections.ValidateDocumentConstraints(docConstraints); err != nil {
 					return err
+				}
+			} else {
+				hasDocConstraint := hasPrimaryKey || forceDocConstraints
+				for _, col := range stmt.Columns {
+					if !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+						hasDocConstraint = true
+						break
+					}
+				}
+				if hasDocConstraint && len(stmt.Columns) > 0 {
+					cols := make([]collections.DocumentColumnConstraint, len(stmt.Columns))
+					for i := range stmt.Columns {
+						cc, err := buildDocConstraintCol(i)
+						if err != nil {
+							return err
+						}
+						cols[i] = cc
+					}
+					docConstraints = &collections.DocumentConstraints{
+						Columns:              cols,
+						OrderedPrimaryKeyIDs: hasPrimaryKey && pkColName != "_id",
+					}
+					if err := collections.ValidateDocumentConstraints(docConstraints); err != nil {
+						return err
+					}
 				}
 			}
 
@@ -2044,7 +2104,12 @@ func buildCreateTableMetaWithProfile(
 				if cfg.RowSchema != nil {
 					valCol = cfg.RowSchema.Columns[i]
 				} else {
-					valCol = docConstraints.Columns[i].ToRowColumnDef()
+					for _, cc := range docConstraints.Columns {
+						if cc.Name == col.Name {
+							valCol = cc.ToRowColumnDef()
+							break
+						}
+					}
 				}
 				if ut, isUT, uErr := lookupUserTypeForColumnDef(mgr, col); uErr != nil {
 					return uErr
@@ -2516,7 +2581,15 @@ func expandCreateTableLikes(
 				return err
 			}
 
-			srcCols, err := likeColumnsFromMeta(srcMeta, lc)
+			var srcUserTypes map[string]string
+			if srcMeta.Options.RowSchema == nil && collections.InferCollectionEngine(srcMeta) == collections.EngineDocument {
+				var utErr error
+				srcUserTypes, utErr = loadTableColumnBindingsCtx(ctx, mgr, lc.SourceTable)
+				if utErr != nil {
+					return utErr
+				}
+			}
+			srcCols, err := likeColumnsFromMeta(srcMeta, lc, srcUserTypes)
 			if err != nil {
 				return err
 			}
@@ -2649,8 +2722,105 @@ func lookupLikeSourceMeta(
 	return meta, nil
 }
 
-func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause) ([]ColumnDef, error) {
+func likeColumnDefFromDeclaredSQLType(colName, declType string) ColumnDef {
+	raw := strings.TrimSpace(declType)
+	if upper := strings.ToUpper(raw); strings.HasPrefix(upper, "VECTOR(") && strings.HasSuffix(upper, ")") {
+		dimStr := strings.TrimSpace(upper[len("VECTOR(") : len(upper)-1])
+		if dim, err := strconv.Atoi(dimStr); err == nil && dim > 0 {
+			return ColumnDef{
+				Name:         colName,
+				TypeName:     "VECTOR",
+				declaredType: fmt.Sprintf("VECTOR(%d)", dim),
+				VectorDims:   dim,
+				Nullable:     true,
+			}
+		}
+	}
+	typeName := raw
+	if !strings.Contains(raw, "[]") {
+		if base, _, hasParen := strings.Cut(raw, "("); hasParen {
+			typeName = strings.TrimSpace(base)
+		}
+	}
+	return ColumnDef{
+		Name:         colName,
+		TypeName:     typeName,
+		declaredType: raw,
+		Nullable:     true,
+	}
+}
+
+func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause, srcUserTypes map[string]string) ([]ColumnDef, error) {
 	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
+	if meta.Options.RowSchema == nil && collections.InferCollectionEngine(meta) == collections.EngineDocument {
+		orderedCols := documentDeclaredAndConstrainedColumns(meta)
+		if len(orderedCols) == 0 {
+			return nil, nil
+		}
+		var dcByName map[string]collections.DocumentColumnConstraint
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			dcByName = make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				dcByName[cc.Name] = cc
+			}
+		}
+		cols := make([]ColumnDef, 0, len(orderedCols))
+		for _, colName := range orderedCols {
+			if cc, ok := dcByName[colName]; ok {
+				rc := cc.ToRowColumnDef()
+				typeName, err := rowColumnTypeToSQLType(rc.Type)
+				if err != nil {
+					return nil, err
+				}
+				declaredType := rowDeclaredSQLType(rc)
+				vecDims := 0
+				if upper := strings.ToUpper(strings.TrimSpace(declaredType)); strings.HasPrefix(upper, "VECTOR(") && strings.HasSuffix(upper, ")") {
+					if dim, convErr := strconv.Atoi(strings.TrimSpace(upper[len("VECTOR(") : len(upper)-1])); convErr == nil && dim > 0 {
+						typeName = "VECTOR"
+						vecDims = dim
+					}
+				} else if rc.ArrayElementType != "" {
+					typeName = rc.ArrayElementType + "[]"
+				} else if declaredType != "" {
+					typeName, _, _ = strings.Cut(declaredType, "(")
+				}
+				if ut := srcUserTypes[colName]; ut != "" {
+					typeName = ut
+					declaredType = ""
+				}
+				var defaultExpr string
+				if lc.IncludeDefaults {
+					defaultExpr = rc.DefaultExpr
+				}
+				cols = append(cols, ColumnDef{
+					Name:          rc.Name,
+					TypeName:      typeName,
+					declaredType:  declaredType,
+					foldName:      rc.FoldName,
+					VectorDims:    vecDims,
+					Nullable:      rc.Nullable,
+					PrimaryKey:    lc.IncludeIndexes && rc.PrimaryKey,
+					AutoIncrement: lc.IncludeDefaults && rc.AutoIncrement,
+					DefaultExpr:   defaultExpr,
+				})
+				continue
+			}
+			if ut := srcUserTypes[colName]; ut != "" {
+				cols = append(cols, ColumnDef{
+					Name:     colName,
+					TypeName: ut,
+					Nullable: true,
+				})
+				continue
+			}
+			if declType := lookupDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName); declType != "" {
+				cols = append(cols, likeColumnDefFromDeclaredSQLType(colName, declType))
+				continue
+			}
+			return nil, fmt.Errorf("%w: CREATE TABLE ... LIKE document table %q with declared column %q is not supported (column SQL type is not persisted)", ErrUnsupportedSQL, meta.Name, colName)
+		}
+		return cols, nil
+	}
 	if rowSchema := docConstraintsAsTempRowSchema(meta); rowSchema != nil {
 		vecDims := make(map[string]int)
 		if meta.Options.ColumnSidecars != nil {
@@ -6471,11 +6641,53 @@ func defaultUserTypeSchemaFromMeta(meta collections.CollectionMeta) *collections
 	return &collections.RowSchema{Columns: cols}
 }
 
+func declaredDocumentColumnType(colDef ColumnDef, mc mappedSQLColumnType) string {
+	if mc.isVector && colDef.VectorDims > 0 {
+		return fmt.Sprintf("VECTOR(%d)", colDef.VectorDims)
+	}
+	return declaredRowColumnType(colDef.TypeName, colDef.declaredType)
+}
+
 func canonicalDeclaredDocumentColumnSQLType(colDef ColumnDef, mc mappedSQLColumnType) string {
+	if mc.isVector && colDef.VectorDims > 0 {
+		return fmt.Sprintf("VECTOR(%d)", colDef.VectorDims)
+	}
+	if mc.arrayElemType != "" || strings.Contains(colDef.TypeName, "[]") || strings.Contains(colDef.declaredType, "[]") {
+		raw := strings.TrimSpace(colDef.declaredType)
+		if raw == "" {
+			raw = strings.TrimSpace(colDef.TypeName)
+		}
+		dims := countSQLArrayDims(raw)
+		if dims <= 0 {
+			dims = 1
+		}
+		base := raw
+		for {
+			upper := strings.ToUpper(strings.TrimSpace(base))
+			switch {
+			case strings.HasSuffix(upper, "[]"):
+				base = strings.TrimSpace(base[:len(base)-2])
+			case strings.HasSuffix(upper, " ARRAY"):
+				base = strings.TrimSpace(base[:len(base)-len(" ARRAY")])
+			default:
+				goto haveArrayBase
+			}
+		}
+	haveArrayBase:
+		if preserved, ok := formatPreservedShowCreateDeclaredType(base); ok {
+			return preserved + strings.Repeat("[]", dims)
+		}
+		if mc.arrayElemType != "" {
+			return strings.ToUpper(mc.arrayElemType) + strings.Repeat("[]", dims)
+		}
+		if base != "" {
+			return strings.ToUpper(base) + strings.Repeat("[]", dims)
+		}
+	}
 	rowCol := collections.RowColumnDef{
 		Name:             colDef.Name,
 		Type:             mc.rowType,
-		DeclaredType:     declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+		DeclaredType:     declaredDocumentColumnType(colDef, mc),
 		FoldName:         colDef.foldName,
 		Nullable:         true,
 		AutoIncrement:    colDef.AutoIncrement,
@@ -6532,7 +6744,7 @@ func appendDocumentConstraintForAlter(
 	newCol := collections.DocumentColumnConstraint{
 		Name:          colDef.Name,
 		Type:          mc.rowType,
-		DeclaredType:  declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+		DeclaredType:  declaredDocumentColumnType(colDef, mc),
 		FoldName:      colDef.foldName,
 		NotNull:       !colDef.Nullable,
 		AutoIncrement: colDef.AutoIncrement,
@@ -6562,12 +6774,6 @@ func appendDocumentConstraintForAlter(
 					return nil, &SQLStateError{
 						Code:    "0A000",
 						Message: fmt.Sprintf("cannot promote ENGINE = document table %q to document_constraints: existing column %q has no persisted SQL type metadata", meta.Name, colName),
-					}
-				}
-				if ut == "" && strings.Contains(declType, "[]") {
-					return nil, &SQLStateError{
-						Code:    "0A000",
-						Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", colName),
 					}
 				}
 			}

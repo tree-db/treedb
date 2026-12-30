@@ -4651,26 +4651,113 @@ func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndSho
 	}
 
 	// SQL-created declared-only table promoted by adding a NOT NULL domain column
-	// with a default preserves original column types in SHOW CREATE and replays cleanly.
+	// with a default preserves BOTH original column types AND the exact constrained
+	// column subset in SHOW CREATE and replays faithfully (accepting out-of-type
+	// values in formerly declaration-only plain while rejecting NULL in req).
 	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_promoted (plain INT) ENGINE = document`); err != nil {
 		t.Fatalf("CREATE ar65647_promoted: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_promoted ADD COLUMN req ar65647_nn_def NOT NULL`); err != nil {
 		t.Fatalf("ALTER ar65647_promoted ADD COLUMN req: %v", err)
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_promoted (plain, req) VALUES ('non_int_ok', 7)`); err != nil {
+		t.Fatalf("original ar65647_promoted rejected string in unconstrained plain: %v", err)
+	}
 	var promotedDDL string
 	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_promoted`).Scan(&showTbl, &promotedDDL); err != nil {
 		t.Fatalf("SHOW CREATE TABLE ar65647_promoted: %v", err)
 	}
-	if !strings.Contains(promotedDDL, "plain INTEGER") || !strings.Contains(promotedDDL, "ar65647_nn_def") || !strings.Contains(promotedDDL, "NOT NULL") {
-		t.Fatalf("SHOW CREATE TABLE ar65647_promoted = %q, want plain INTEGER and req ar65647_nn_def NOT NULL", promotedDDL)
+	if !strings.Contains(promotedDDL, "plain INTEGER") || !strings.Contains(promotedDDL, "ar65647_nn_def") || !strings.Contains(promotedDDL, "NOT NULL") || !strings.Contains(promotedDDL, "document_constraints = (req)") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_promoted = %q, want plain INTEGER, req ar65647_nn_def NOT NULL, and document_constraints = (req)", promotedDDL)
 	}
 	replayPromoted := strings.Replace(promotedDDL, "ar65647_promoted", "ar65647_promoted_rt", 1)
 	if _, err := db.ExecContext(ctx, replayPromoted); err != nil {
 		t.Fatalf("replay ar65647_promoted (%s): %v", replayPromoted, err)
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_promoted_rt (plain, req) VALUES ('non_int_ok', 7)`); err != nil {
+		t.Fatalf("replayed ar65647_promoted_rt rejected string in unconstrained plain: %v", err)
+	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO ar65647_promoted_rt (plain, req) VALUES (7, NULL)`); err == nil {
 		t.Fatalf("replayed promoted doc table accepted NULL for NOT NULL column req")
+	}
+
+	// Cross-file 1 (6565657354): CREATE TABLE LIKE on a promoted mixed document
+	// table preserves BOTH declaration-only and constrained columns in order.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_promoted_like (LIKE ar65647_promoted) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE LIKE ar65647_promoted: %v", err)
+	}
+	likeCol, err := mgr.OpenCollection("ar65647_promoted_like")
+	if err != nil {
+		t.Fatalf("OpenCollection ar65647_promoted_like: %v", err)
+	}
+	if likeCol.Meta().Options.DeclaredColumns == nil || len(*likeCol.Meta().Options.DeclaredColumns) != 2 ||
+		(*likeCol.Meta().Options.DeclaredColumns)[0] != "plain" || (*likeCol.Meta().Options.DeclaredColumns)[1] != "req" {
+		t.Fatalf("LIKE ar65647_promoted DeclaredColumns = %+v, want [plain req]", likeCol.Meta().Options.DeclaredColumns)
+	}
+
+	// PRRT_kwDOWSOVKs7Km0gZ: Array modifiers (VARCHAR(12)[]) and fixed vector
+	// dimensions (VECTOR(3)) round-trip cleanly in document SHOW CREATE (both
+	// declaration-only and constrained).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_arr_vec (tags VARCHAR(12)[], emb VECTOR(3)) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_arr_vec: %v", err)
+	}
+	var arrVecDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_arr_vec`).Scan(&showTbl, &arrVecDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_arr_vec: %v", err)
+	}
+	if !strings.Contains(arrVecDDL, "tags VARCHAR(12)[]") || !strings.Contains(arrVecDDL, "emb VECTOR(3)") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_arr_vec = %q, want tags VARCHAR(12)[] and emb VECTOR(3)", arrVecDDL)
+	}
+	replayArrVec := strings.Replace(arrVecDDL, "ar65647_arr_vec", "ar65647_arr_vec_rt", 1)
+	if _, err := db.ExecContext(ctx, replayArrVec); err != nil {
+		t.Fatalf("replay ar65647_arr_vec (%s): %v", replayArrVec, err)
+	}
+	var rtArrVecDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_arr_vec_rt`).Scan(&showTbl, &rtArrVecDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_arr_vec_rt: %v", err)
+	}
+	if !strings.Contains(rtArrVecDDL, "tags VARCHAR(12)[]") || !strings.Contains(rtArrVecDDL, "emb VECTOR(3)") {
+		t.Fatalf("replayed SHOW CREATE TABLE ar65647_arr_vec_rt = %q, want tags VARCHAR(12)[] and emb VECTOR(3)", rtArrVecDDL)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_constrained_vec (id INT PRIMARY KEY, emb VECTOR(3)) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_constrained_vec: %v", err)
+	}
+	var cVecDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_constrained_vec`).Scan(&showTbl, &cVecDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_constrained_vec: %v", err)
+	}
+	if !strings.Contains(cVecDDL, "emb VECTOR(3)") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_constrained_vec = %q, want emb VECTOR(3)", cVecDDL)
+	}
+	replayCVec := strings.Replace(cVecDDL, "ar65647_constrained_vec", "ar65647_constrained_vec_rt", 1)
+	if _, err := db.ExecContext(ctx, replayCVec); err != nil {
+		t.Fatalf("replay ar65647_constrained_vec (%s): %v", replayCVec, err)
+	}
+
+	// Cross-file 2 (6565657354): Explicit empty column list () is preserved in
+	// SHOW CREATE and replayed table still exposes 0 columns on SELECT *.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_empty_cols () ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_empty_cols: %v", err)
+	}
+	var emptyDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_empty_cols`).Scan(&showTbl, &emptyDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_empty_cols: %v", err)
+	}
+	if !strings.Contains(emptyDDL, "ar65647_empty_cols ()") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_empty_cols = %q, want explicit ()", emptyDDL)
+	}
+	replayEmpty := strings.Replace(emptyDDL, "ar65647_empty_cols", "ar65647_empty_cols_rt", 1)
+	if _, err := db.ExecContext(ctx, replayEmpty); err != nil {
+		t.Fatalf("replay ar65647_empty_cols (%s): %v", replayEmpty, err)
+	}
+	emptyRows, err := db.QueryContext(ctx, `SELECT * FROM ar65647_empty_cols_rt`)
+	if err != nil {
+		t.Fatalf("SELECT * FROM ar65647_empty_cols_rt: %v", err)
+	}
+	emptyCols, colErr := emptyRows.Columns()
+	_ = emptyRows.Close()
+	if colErr != nil || len(emptyCols) != 0 {
+		t.Fatalf("replayed empty table SELECT * columns = (%v, %v), want 0 columns", emptyCols, colErr)
 	}
 
 	// Older legacy catalog with DeclaredColumns but NO DeclaredColumnTypes fails

@@ -6187,5 +6187,150 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if latDate != wantDateISO {
 			t.Fatalf("correlated LATERAL BSON wrapper extraction got %q, want %q", latDate, wantDateISO)
 		}
+
+		// 7. Autoreview 6557095670 & 6557044xxx regressions:
+		//    - Nested BSON wrapper traversal through intermediate object and array (`$.obj` -> `$.bin.$binary.subType`, `$.arr` -> `$[0].bin.$binary.subType`).
+		//    - Lateral BSON extraction respects visible `public` outer relation alias.
+		//    - Selective BSON JSON_EXTRACT filter uses RouteIndexedRowScan and examines only indexed candidates.
+		rawNestWrap, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(2)},
+			{Key: "obj", Value: bson.D{
+				{Key: "bin", Value: bson.Binary{Subtype: 0x05, Data: []byte("hi")}},
+				{Key: "when", Value: bson.DateTime(dtMs)},
+			}},
+			{Key: "arr", Value: bson.A{
+				bson.D{{Key: "bin", Value: bson.Binary{Subtype: 0x04, Data: []byte("yo")}}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("marshal rawNestWrap: %v", err)
+		}
+		if _, err := bwdCol.Insert([]byte("w2"), rawNestWrap); err != nil {
+			t.Fatalf("insert w2: %v", err)
+		}
+		var objSubType, arrSubType string
+		if err := db.QueryRow(`
+			SELECT
+				JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj'), '$.bin.$binary.subType'),
+				JSON_EXTRACT(JSON_EXTRACT(_doc, '$.arr'), '$[0].bin.$binary.subType')
+			FROM ar_bson_wrap_dyn WHERE id = 2
+		`).Scan(&objSubType, &arrSubType); err != nil {
+			t.Fatalf("nested object/array BSON binary wrapper extraction: %v", err)
+		}
+		if objSubType != "05" || arrSubType != "04" {
+			t.Fatalf("nested BSON binary subType got (obj=%q, arr=%q), want (05, 04)", objSubType, arrSubType)
+		}
+
+		// Visible `public` alias in lateral must NOT be stripped to read BSON source `b`.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_pub_shadow_b",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_pub_shadow_b: %v", err)
+		}
+		psbCol, _ := mgr.OpenCollection("ar_pub_shadow_b")
+		rawPSB, _ := bson.Marshal(bson.D{{Key: "id", Value: int64(1)}, {Key: "x", Value: "from_bson_b"}})
+		_, _ = psbCol.Insert([]byte("b1"), rawPSB)
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_pub_shadow_pub",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_pub_shadow_pub: %v", err)
+		}
+		pspCol, _ := mgr.OpenCollection("ar_pub_shadow_pub")
+		_, _ = pspCol.Insert([]byte("p1"), []byte(`{"id":1,"b":{"_doc":{"x":"from_public_alias"}}}`))
+		var gotPubX string
+		if err := db.QueryRow(`
+			SELECT lat.v
+			FROM ar_pub_shadow_b AS b
+			JOIN ar_pub_shadow_pub AS public ON b.id = public.id
+			CROSS JOIN LATERAL (SELECT JSON_EXTRACT(public.b._doc, '$.x') AS v) AS lat
+		`).Scan(&gotPubX); err != nil {
+			t.Fatalf("lateral visible public alias query: %v", err)
+		}
+		if gotPubX != "from_public_alias" {
+			t.Fatalf("lateral visible public alias got %q, want from_public_alias", gotPubX)
+		}
+
+		// Row-returning selective BSON JSON_EXTRACT filter uses RouteIndexedRowScan
+		// and examines only indexed candidates (both direct BSON string eq and
+		// independent indexed conjunct + residual BSON JSON_EXTRACT with OFFSET/LIMIT).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bson_idx_rows",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_status", Field: "status", ValueType: collections.IndexValueBSONOrderedV2},
+				{Name: "idx_tag", Field: "tag", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_idx_rows: %v", err)
+		}
+		birCol, _ := mgr.OpenCollection("ar_bson_idx_rows")
+		for i := 0; i < 20; i++ {
+			st := "cold"
+			tag := "other"
+			if i == 3 || i == 11 {
+				st = "hot"
+			}
+			if i == 4 || i == 5 || i == 6 {
+				tag = "target"
+			}
+			raw, _ := bson.Marshal(bson.D{
+				{Key: "id", Value: int64(i)},
+				{Key: "status", Value: st},
+				{Key: "tag", Value: tag},
+				{Key: "when", Value: bson.DateTime(dtMs + int64(i)*1000)},
+			})
+			_, _ = birCol.Insert([]byte(fmt.Sprintf("r%02d", i)), raw)
+		}
+		idxPlan1, err := query.Compile(birCol, mgr, query.QueryPlan{
+			CollectionName: "ar_bson_idx_rows",
+			Filter:         query.Eq(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.status"))), query.Lit(query.StringValue("hot"))),
+			PostProject:    []query.NamedExpr{{Name: "id", Expr: query.Field("id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("compile idxPlan1: %v", err)
+		}
+		if idxPlan1.Explain().Route != query.RouteIndexedRowScan {
+			t.Fatalf("idxPlan1 route = %v, want RouteIndexedRowScan", idxPlan1.Explain().Route)
+		}
+		res1, err := idxPlan1.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("exec idxPlan1: %v", err)
+		}
+		if len(res1.Rows) != 2 || res1.Stats.RowsExamined != 2 {
+			t.Fatalf("idxPlan1 rows=%d examined=%d, want 2/2", len(res1.Rows), res1.Stats.RowsExamined)
+		}
+
+		// Independent indexed conjunct (`tag = 'target'`) + residual BSON JSON_EXTRACT + OFFSET 1 LIMIT 1.
+		idxPlan2, err := query.Compile(birCol, mgr, query.QueryPlan{
+			CollectionName: "ar_bson_idx_rows",
+			Filter: query.And(
+				query.Eq(query.Field("tag"), query.Lit(query.StringValue("target"))),
+				query.Gte(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.when"))), query.Lit(query.Int64Value(dtMs+5000))),
+			),
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("id")}},
+			Offset:      1,
+			Limit:       1,
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("compile idxPlan2: %v", err)
+		}
+		if idxPlan2.Explain().Route != query.RouteIndexedRowScan {
+			t.Fatalf("idxPlan2 route = %v, want RouteIndexedRowScan", idxPlan2.Explain().Route)
+		}
+		res2, err := idxPlan2.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("exec idxPlan2: %v", err)
+		}
+		if len(res2.Rows) != 1 || res2.Rows[0].Values[0].I64 != 6 || res2.Stats.RowsExamined != 3 {
+			t.Fatalf("idxPlan2 got rows=%+v examined=%d, want [id=6] examined=3", res2.Rows, res2.Stats.RowsExamined)
+		}
 	})
 }

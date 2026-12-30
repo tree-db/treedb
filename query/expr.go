@@ -1471,8 +1471,8 @@ func extractRawBSONScalarExtJSON(v bsoncore.Value, suffix []string, arena *ByteA
 	return parseJSONParserValue(raw, dt, arena)
 }
 
-func lookupRawBSONPathWithSuffix(rawDoc []byte, parts []string) (cur bsoncore.Value, suffix []string, found bool) {
-	cur = bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: rawDoc}
+func lookupRawBSONValueWithSuffix(start bsoncore.Value, parts []string) (cur bsoncore.Value, suffix []string, found bool) {
+	cur = start
 	for i, p := range parts {
 		switch cur.Type {
 		case bsoncore.TypeArray:
@@ -1499,6 +1499,10 @@ func lookupRawBSONPathWithSuffix(rawDoc []byte, parts []string) (cur bsoncore.Va
 		}
 	}
 	return cur, nil, true
+}
+
+func lookupRawBSONPathWithSuffix(rawDoc []byte, parts []string) (cur bsoncore.Value, suffix []string, found bool) {
+	return lookupRawBSONValueWithSuffix(bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: rawDoc}, parts)
 }
 
 func convertResolvedRawBSONValue(cur bsoncore.Value, suffix []string, arena *ByteArena, mongoMode bool) (Value, error) {
@@ -1674,6 +1678,16 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 		default:
 			v, err := extractRawBSONScalarExtJSON(cur, outerPath, arena)
 			return v, true, err
+		}
+	}
+	if len(outerPath) > 0 && (cur.Type == bsoncore.TypeEmbeddedDocument || cur.Type == bsoncore.TypeArray) {
+		if outerCur, outerSuffix, outerFound := lookupRawBSONValueWithSuffix(cur, outerPath); outerFound && len(outerSuffix) > 0 && strings.HasPrefix(outerSuffix[0], "$") {
+			switch outerCur.Type {
+			case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
+			default:
+				v, err := extractRawBSONScalarExtJSON(outerCur, outerSuffix, arena)
+				return v, true, err
+			}
 		}
 	}
 	innerVal, err := convertResolvedRawBSONValue(cur, nil, arena, mongoMode)

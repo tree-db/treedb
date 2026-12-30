@@ -2250,6 +2250,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		Predicates:    preds,
 		Combinator:    combinator,
 		ProjectFields: cp.projectedFields,
+		IncludeRawDoc: cp.scanNeedsRawDoc,
 	}
 	if !residual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID && cp.plan.Limit > 0 {
 		req.Offset = cp.plan.Offset
@@ -2274,35 +2275,63 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			_ = mat.Close()
 		}
 	}()
-	populateIndexedRow := func(r collections.IndexedRowResult) error {
+	populateIndexedRow := func(r collections.IndexedRowResult) (RowMeta, error) {
+		meta := RowMeta{ID: r.ID}
 		var docLoaded bool
 		var docFound bool
 		var rowFmt collections.DocumentFormat
+		var rawDoc []byte
+		if cp.scanNeedsRawDoc && len(r.RawDoc) > 0 {
+			rawDoc = r.RawDoc
+			rowFmt = r.DocFormat
+			docLoaded = true
+			docFound = true
+			if rowFmt == collections.DocumentFormatTemplateV1 && rawDoc[0] != '{' {
+				if mat == nil {
+					var mErr error
+					mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+					if mErr != nil {
+						return RowMeta{}, mErr
+					}
+				}
+				var mErr error
+				scratch.DocBuf, mErr = mat.MaterializeJSONInto(scratch.DocBuf[:0], rawDoc)
+				if mErr != nil {
+					return RowMeta{}, mErr
+				}
+				meta.Document = scratch.DocBuf
+				meta.DocFormat = collections.DocumentFormatJSON
+			} else {
+				meta.Document = rawDoc
+				meta.DocFormat = rowFmt
+			}
+		}
 		for pi := 0; pi < len(r.Values) && pi < len(cp.projectedFields); pi++ {
 			if r.Values[pi].Kind == collections.ProjectedScalarOther {
 				if !docLoaded {
 					if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
-						return ErrScanLimitExceeded
+						return RowMeta{}, ErrScanLimitExceeded
 					}
 					var gErr error
 					scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormatContext(ctx, r.ID, scratch.DocBuf[:0])
 					if gErr != nil {
-						return gErr
+						return RowMeta{}, gErr
 					}
+					rawDoc = scratch.DocBuf
 					stats.PrimaryDocsRead++
 					docLoaded = true
 				}
-				if docFound && len(scratch.DocBuf) > 0 {
+				if docFound && len(rawDoc) > 0 {
 					if rowFmt == collections.DocumentFormatTemplateV1 && mat == nil {
 						var mErr error
 						mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
 						if mErr != nil {
-							return mErr
+							return RowMeta{}, mErr
 						}
 					}
-					v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+					v, sErr := extractStructuredFieldValue(rowFmt, rawDoc, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if sErr != nil {
-						return sErr
+						return RowMeta{}, sErr
 					}
 					scratch.Tuple[pi] = v
 					continue
@@ -2310,7 +2339,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			}
 			scratch.Tuple[pi] = ValueFromProjectedScalar(r.Values[pi])
 		}
-		return nil
+		return meta, nil
 	}
 
 	// Fast direct GroupBy path when no Lookup.
@@ -2335,10 +2364,10 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 				return nil, ErrScanLimitExceeded
 			}
 			clear(scratch.Tuple)
-			if err := populateIndexedRow(r); err != nil {
+			meta, err := populateIndexedRow(r)
+			if err != nil {
 				return nil, err
 			}
-			meta := RowMeta{ID: r.ID}
 			if residual && cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
@@ -2421,11 +2450,11 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 					return nil, ErrScanLimitExceeded
 				}
 				clear(scratch.Tuple)
-				if err := populateIndexedRow(r); err != nil {
+				meta, err := populateIndexedRow(r)
+				if err != nil {
 					return nil, err
 				}
-				meta := RowMeta{ID: r.ID}
-				if cp.indexResidual && cp.filterExpr != nil {
+				if residual && cp.filterExpr != nil {
 					ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 					if err != nil {
 						return nil, err
@@ -2504,10 +2533,10 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 				return nil, ErrScanLimitExceeded
 			}
 			clear(scratch.Tuple)
-			if err := populateIndexedRow(r); err != nil {
+			meta, err := populateIndexedRow(r)
+			if err != nil {
 				return nil, err
 			}
-			meta := RowMeta{ID: r.ID}
 			if residual && cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
@@ -2601,11 +2630,11 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			return nil, ErrScanLimitExceeded
 		}
 		clear(scratch.Tuple)
-		if err := populateIndexedRow(r); err != nil {
+		meta, err := populateIndexedRow(r)
+		if err != nil {
 			return nil, err
 		}
-		meta := RowMeta{ID: r.ID}
-		if cp.indexResidual && cp.filterExpr != nil {
+		if residual && cp.filterExpr != nil {
 			ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 			if err != nil {
 				return nil, err

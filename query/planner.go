@@ -857,7 +857,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	// RouteIndexedRowScan fetches only Offset+Limit primary documents in a
 	// single pass with zero heap or second-pass refetch (strictly dominating
 	// two-pass RouteLateMaterializedTopN).
-	if len(cp.indexPreds) > 0 && !cp.indexResidual && !cp.hasGroupBy && plan.Lookup == nil && !plan.Distinct && plan.Unnest == nil && !cp.needsFullDoc && !cp.scanNeedsRawDoc && len(plan.OrderBy) > 0 && cp.orderByMatchesPrimaryKeyAsc() {
+	if len(cp.indexPreds) > 0 && !cp.indexResidual && !cp.hasGroupBy && plan.Lookup == nil && !plan.Distinct && plan.Unnest == nil && !cp.needsFullDoc && cp.rlsReadCheck == nil && len(plan.OrderBy) > 0 && cp.orderByMatchesPrimaryKeyAsc() {
 		cp.explain.Route = RouteIndexedRowScan
 		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.QueryRowsWithIndexes (order satisfied by primary key)")
 		return nil
@@ -869,7 +869,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	}
 
 	// 7. Indexed Row Scan.
-	if len(cp.indexPreds) > 0 && plan.Unnest == nil && !cp.needsFullDoc && !cp.scanNeedsRawDoc {
+	if len(cp.indexPreds) > 0 && plan.Unnest == nil && !cp.needsFullDoc && cp.rlsReadCheck == nil {
 		cp.explain.Route = RouteIndexedRowScan
 		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.QueryRowsWithIndexes")
 		return nil
@@ -1342,7 +1342,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 		return
 	}
 	needsFullDoc := exprNeedsFullDoc(cp.plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params)
-	constraints, residual := extractConjunctiveConstraints(cp.plan.Filter, cp.opts.Params)
+	constraints, residual := extractCoveringConjunctiveConstraints(cp.plan.Filter, cp.opts.Params, meta)
 	if needsFullDoc {
 		residual = true
 	}

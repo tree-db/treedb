@@ -462,11 +462,7 @@ func (b *lateralOuterBinding) substituteRawBSONDocIdent(id *IdentExpr, innerAlia
 		if innerAliases[root] || (b.foldLocal && innerAliases[id.PostgresPart(0)]) {
 			return nil, false
 		}
-		prefix := strings.Join(id.Parts[:len(id.Parts)-1], ".")
-		bsonSlot, ok = b.left.resolveSyntheticBSONDocSlot(prefix)
-		if !ok && strings.EqualFold(id.Parts[0], "public") && len(id.Parts) == 3 {
-			bsonSlot, ok = b.left.resolveSyntheticBSONDocSlot(id.Parts[1])
-		}
+		bsonSlot, ok = b.left.resolveQualifiedSyntheticBSONDocSlot(id)
 	}
 	if !ok || bsonSlot < 0 || bsonSlot >= len(b.row) {
 		return nil, false

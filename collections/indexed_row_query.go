@@ -145,12 +145,15 @@ type IndexedRowQueryRequest struct {
 	OrderBy        []SortSpec
 	Offset         int
 	Limit          int // 0 = unlimited
+	IncludeRawDoc  bool
 }
 
 // IndexedRowResult holds one projected row returned by QueryRowsWithIndexes.
 type IndexedRowResult struct {
-	ID     []byte
-	Values []ProjectedScalar
+	ID        []byte
+	Values    []ProjectedScalar
+	RawDoc    []byte
+	DocFormat DocumentFormat
 }
 
 // IndexedRowQueryDiagnostics reports execution counters for QueryRowsWithIndexes.
@@ -330,7 +333,7 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes limit cannot be negative")
 	}
 	if len(req.OrderBy) > 0 || req.Offset > 0 {
-		if req.ResidualFilter == nil && rlsCheck == nil {
+		if req.ResidualFilter == nil && rlsCheck == nil && !req.IncludeRawDoc {
 			return c.queryRowsWithIndexesLateMaterialized(ctx, req)
 		}
 		return c.queryRowsWithIndexesResidualOrdered(ctx, req, rlsCheck)
@@ -784,7 +787,11 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	}
 
 	// 4. Project fields via RowFieldProjector, apply optional ResidualFilter & Limit.
-	return projectResolvedPrimaryDocs(docs, req, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics, rlsCheck)
+	docFmt := normalizedDocumentFormat(r.meta.Options.DocumentFormat)
+	if columnStoreCanReconstructDocument(r.meta) {
+		docFmt = DocumentFormatJSON
+	}
+	return projectResolvedPrimaryDocs(docs, req, docFmt, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics, rlsCheck)
 }
 
 func (c *Collection) queryLegacyRowsWithIndexes(
@@ -1014,12 +1021,17 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		}
 		defer func() { _ = orderProjector.Close() }()
 	}
-	return projectResolvedPrimaryDocs(docs, req, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics, rlsCheck)
+	docFmt := normalizedDocumentFormat(catalog.meta.Options.DocumentFormat)
+	if columnStoreCanReconstructDocument(catalog.meta) {
+		docFmt = DocumentFormatJSON
+	}
+	return projectResolvedPrimaryDocs(docs, req, docFmt, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics, rlsCheck)
 }
 
 func projectResolvedPrimaryDocs(
 	docs []resolvedPrimaryDoc,
 	req IndexedRowQueryRequest,
+	docFmt DocumentFormat,
 	compiledResidual *compiledPartialFilter,
 	projector *RowFieldProjector,
 	allFields []string,
@@ -1104,10 +1116,15 @@ func projectResolvedPrimaryDocs(
 			}
 			orderKeys = append(orderKeys, k)
 		}
-		res.Rows = append(res.Rows, IndexedRowResult{
+		row := IndexedRowResult{
 			ID:     bytes.Clone(doc.id),
 			Values: rowVals,
-		})
+		}
+		if req.IncludeRawDoc {
+			row.RawDoc = bytes.Clone(doc.rawDoc)
+			row.DocFormat = docFmt
+		}
+		res.Rows = append(res.Rows, row)
 	}
 	return res, orderKeys, nil
 }

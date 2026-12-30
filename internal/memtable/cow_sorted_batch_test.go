@@ -471,21 +471,37 @@ func TestCOWSortedBatchCursorEquivalenceAndZeroAlloc(t *testing.T) {
 func TestCOWSortedBatchCursorOrderedFallback(t *testing.T) {
 	budget, writer := cowOrderedLifecycleWriter(t)
 	t.Cleanup(func() { cowTestClose(writer); budget.Close() })
-	root := cowTestPublish(t, writer, []COWMutation{
+	muts := []COWMutation{
 		cowOrderedLifecycleMutation(t, "a", 10, "1"),
 		cowOrderedLifecycleMutation(t, "c", 10, "3"),
 		cowOrderedLifecycleMutation(t, "e", 10, "5"),
-	})
+	}
+	absentMut := cowOrderedLifecycleMutation(t, "b", 10, "")
+	root := cowTestPublish(t, writer, muts)
 	t.Cleanup(func() { cowTestRelease(root) })
 
 	var cur COWSortedBatchCursor
 	cur.Init(root)
-	for _, k := range []string{"", "a", "b", "c", "d", "e", "f", "a"} {
-		want, wantOK := root.Get([]byte(k))
-		got, gotOK := cur.LookupRaw([]byte(k))
+	// Query actual MVCC-encoded physical keys (hits, absent physical key, and backtrack).
+	for _, m := range muts {
+		want, wantOK := root.Get(m.Key)
+		got, gotOK := cur.LookupRaw(m.Key)
+		if !wantOK || !gotOK || got != want || got.Value != string(m.Value) {
+			t.Fatalf("ordered hit %q: got (%+v,%v), want (%+v,%v) value=%q", m.Key, got, gotOK, want, wantOK, m.Value)
+		}
+	}
+	for _, k := range [][]byte{nil, absentMut.Key, muts[0].Key} {
+		want, wantOK := root.Get(k)
+		got, gotOK := cur.LookupRaw(k)
 		if gotOK != wantOK || got != want {
 			t.Fatalf("ordered %q: got (%+v,%v), want (%+v,%v)", k, got, gotOK, want, wantOK)
 		}
+	}
+	if _, ok := cur.LookupRaw(absentMut.Key); ok {
+		t.Fatalf("expected miss for absent physical key %q", absentMut.Key)
+	}
+	if rec, ok := cur.LookupRaw(muts[0].Key); !ok || rec.Value != string(muts[0].Value) {
+		t.Fatalf("expected backtrack hit for %q, got (%+v,%v)", muts[0].Key, rec, ok)
 	}
 }
 

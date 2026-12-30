@@ -823,9 +823,18 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 		}
 	}
 	activeBytes := j.writer.ActiveBytes()
+	pendingStoreIDBytes := j.writer.pendingStreamStoreIDBytes()
 
 	physicalFits := j.writer.fixedFitsAppend(total)
-	logicalCrossing := j.segmentTargetBytes > 0 && activeBytes > 0 && (activeBytes >= j.segmentTargetBytes || total > j.segmentTargetBytes-activeBytes)
+	effectiveActive := activeBytes
+	if activeBytes > 0 && pendingStoreIDBytes > 0 {
+		if effectiveActive > int64(1<<63-1)-pendingStoreIDBytes {
+			effectiveActive = j.segmentTargetBytes
+		} else {
+			effectiveActive += pendingStoreIDBytes
+		}
+	}
+	logicalCrossing := j.segmentTargetBytes > 0 && activeBytes > 0 && (effectiveActive >= j.segmentTargetBytes || total > j.segmentTargetBytes-effectiveActive)
 	returnToFixed := false
 	if j.writer.fixed == nil && j.writer.containerSelection.bulkStream && !observe && j.writer.fixedBudget > 0 && FixedWALCreationSupported() {
 		if total < fixedWALBulkStreamMinIncoming {
@@ -2043,13 +2052,17 @@ func (j *CommandJournal) AppendCommandWaveV2(
 		}
 	}
 	activeBytes := j.writer.ActiveBytes()
-	pendingStoreIDBytes := int64(0)
-	if j.writer.fixed == nil && j.writer.storeID != 0 && !j.writer.streamStoreIDWritten && j.writer.size == 0 {
-		pendingStoreIDBytes = int64(segmentHeaderSize + 16)
-	}
+	pendingStoreIDBytes := j.writer.pendingStreamStoreIDBytes()
 	if j.segmentTargetBytes > 0 {
 		if activeBytes > 0 {
-			if activeBytes >= j.segmentTargetBytes || totalWaveBytes > j.segmentTargetBytes-activeBytes {
+			effectiveActive := activeBytes
+			if pendingStoreIDBytes > 0 {
+				if effectiveActive > int64(1<<63-1)-pendingStoreIDBytes {
+					return CommandJournalWaveResult{}, ErrCommandWaveFallback
+				}
+				effectiveActive += pendingStoreIDBytes
+			}
+			if effectiveActive >= j.segmentTargetBytes || totalWaveBytes > j.segmentTargetBytes-effectiveActive {
 				return CommandJournalWaveResult{}, ErrCommandWaveFallback
 			}
 		} else if len(frameSizes) >= 2 && (pendingStoreIDBytes > j.segmentTargetBytes || totalWaveBytes > j.segmentTargetBytes-pendingStoreIDBytes) {

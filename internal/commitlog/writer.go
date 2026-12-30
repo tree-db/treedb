@@ -3149,6 +3149,13 @@ func (w *Writer) writeSegment(payload []byte) error {
 	return nil
 }
 
+func (w *Writer) pendingStreamStoreIDBytes() int64 {
+	if w == nil || w.fixed != nil || w.storeID == 0 || w.streamStoreIDWritten || w.size != 0 {
+		return 0
+	}
+	return int64(segmentHeaderSize + 16)
+}
+
 func (w *Writer) ensureStreamStoreIDHeader() error {
 	if w == nil || w.fixed != nil || w.storeID == 0 || w.streamStoreIDWritten || w.size != 0 {
 		return nil

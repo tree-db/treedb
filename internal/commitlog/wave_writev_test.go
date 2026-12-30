@@ -1338,6 +1338,82 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			t.Fatalf("expected pendingRecordEnds cleared after direct flush, got len=%d", got)
 		}
 	})
+
+	t.Run("pending_store_id_counted_with_deferred_buffered_frames", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{
+			StoreID:                   42,
+			DeferredCommandBufferSize: 4096,
+		})
+		defer func() { _ = j.Close() }()
+
+		// Buffer one valid frame in commandBuf so ActiveBytes() > 0 while
+		// w.size == 0 and the 24B StoreID header is still unwritten.
+		bufItem := makeWaveTestItems(t, 1, 64, CommandDurabilityRelaxed)[0]
+		bufEnv := bufItem.Env
+		bufEnv.LSN = 1
+		bufPlan, err := prepareCommandFrameV2EncodingWithTrustOptions(bufEnv, bufItem.TrustedPayload, bufItem.TrustedNoExternalRIDs)
+		if err != nil {
+			t.Fatalf("prepare deferred frame: %v", err)
+		}
+		deferredLen := segmentHeaderSize + bufPlan.total
+		off, err := j.writer.reserveCommandBufferSpace(deferredLen)
+		if err != nil {
+			t.Fatalf("reserveCommandBufferSpace: %v", err)
+		}
+		dst := j.writer.commandBuf[off : off+deferredLen]
+		binary.LittleEndian.PutUint32(dst[0:4], uint32(bufPlan.total))
+		bufPlan.encodeHeaderTo(dst[segmentHeaderSize : segmentHeaderSize+commandFrameHeaderSize])
+		copy(dst[segmentHeaderSize+commandFrameHeaderSize:], bufPlan.env.Payload)
+
+		waveItems := makeWaveTestItems(t, 2, 64, CommandDurabilityRelaxed)
+		var waveBytes int64
+		for _, it := range waveItems {
+			env := it.Env
+			env.LSN = 1
+			p, err := prepareCommandFrameV2EncodingWithTrustOptions(env, it.TrustedPayload, it.TrustedNoExternalRIDs)
+			if err != nil {
+				t.Fatalf("prepare wave item: %v", err)
+			}
+			waveBytes += int64(segmentHeaderSize + p.total)
+		}
+		if j.writer.ActiveBytes() <= 0 || j.writer.size != 0 || j.writer.pendingStreamStoreIDBytes() != int64(segmentHeaderSize+16) {
+			t.Fatalf("unexpected setup: active=%d size=%d pendingStoreID=%d",
+				j.writer.ActiveBytes(), j.writer.size, j.writer.pendingStreamStoreIDBytes())
+		}
+		// Exact boundary: fits without the 24B pending StoreID record, crosses with it.
+		j.segmentTargetBytes = j.writer.ActiveBytes() + waveBytes
+
+		// Wait: keep waveItems LSN==0 and seed owner past deferred frame LSN=1.
+		if err := j.owner.seedInitialLSN(2); err != nil {
+			t.Fatalf("seedInitialLSN: %v", err)
+		}
+		res, err := j.AppendCommandWaveV2(waveItems, false, nil)
+		if !errors.Is(err, ErrCommandWaveFallback) || res.AssignedCount != 0 {
+			t.Fatalf("expected ErrCommandWaveFallback with pending StoreID counted: res=%+v err=%v", res, err)
+		}
+
+		// Set target so adding the first sequential frame crosses ONLY when the
+		// pending 24B StoreID record is counted, and confirm it rotates cleanly.
+		firstEnv := waveItems[0].Env
+		firstEnv.LSN = 1
+		firstPlan, err := prepareCommandFrameV2EncodingWithTrustOptions(firstEnv, waveItems[0].TrustedPayload, waveItems[0].TrustedNoExternalRIDs)
+		if err != nil {
+			t.Fatalf("prepare first sequential frame: %v", err)
+		}
+		firstFrameBytes := int64(segmentHeaderSize + firstPlan.total)
+		j.segmentTargetBytes = j.writer.ActiveBytes() + firstFrameBytes
+		seqBefore := j.segmentSeq
+		if _, err := j.AppendCommand(waveItems[0].Env); err != nil {
+			t.Fatalf("AppendCommand sequential fallback: %v", err)
+		}
+		if j.segmentSeq <= seqBefore {
+			t.Fatalf("expected sequential fallback append to rotate past SegmentTargetBytes (seqBefore=%d after=%d)", seqBefore, j.segmentSeq)
+		}
+	})
 }
 
 type failOnWriteFileSink struct {

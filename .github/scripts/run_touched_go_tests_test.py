@@ -970,6 +970,110 @@ func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
             ("go:build", "//go:build !race"),
         )
 
+    def test_parse_skipped_tests_and_short_skip_reporting(self) -> None:
+        sample = "\n".join([
+            "=== RUN   TestPass",
+            "--- PASS: TestPass (0.01s)",
+            "=== RUN   TestStandaloneServerGoRunHelp",
+            "    server_test.go:12: skipping under -short",
+            "--- SKIP: TestStandaloneServerGoRunHelp (0.00s)",
+            "=== RUN   TestParent/SubSkip",
+            "--- SKIP: TestParent/SubSkip (0.00s)",
+            "--- SKIP: TestStandaloneServerGoRunHelp (0.00s)",
+            "PASS",
+        ])
+        self.assertEqual(
+            run_touched_go_tests.parse_skipped_tests(sample),
+            ["TestStandaloneServerGoRunHelp", "TestParent/SubSkip"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(tmp, "pkg/skip_test.go", "package pkg\n\nimport \"testing\"\n\nfunc TestKeep(t *testing.T) {}\n")
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "base")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _write(
+                tmp,
+                "pkg/skip_test.go",
+                (
+                    "package pkg\n\nimport \"testing\"\n\n"
+                    "func TestKeep(t *testing.T) {}\n\n"
+                    "func TestSkippedUnderShort(t *testing.T) {\n"
+                    "\tif testing.Short() {\n"
+                    "\t\tt.Skip(\"slow test\")\n"
+                    "\t}\n"
+                    "}\n"
+                ),
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "add short-skipped test")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            if shutil.which("go") is not None:
+                script_path = os.path.join(
+                    os.path.dirname(os.path.abspath(run_touched_go_tests.__file__)),
+                    "run_touched_go_tests.py",
+                )
+                summary_path = os.path.join(tmp, "summary.md")
+                env = os.environ.copy()
+                env["GITHUB_ACTIONS"] = "true"
+                env["GITHUB_STEP_SUMMARY"] = summary_path
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        script_path,
+                        "--repo-root",
+                        tmp,
+                        "--base",
+                        base_sha,
+                        "--head",
+                        pr_head,
+                        "--timeout",
+                        "30s",
+                        "--short",
+                    ],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+                self.assertIn("[warn-short-skip]", proc.stdout)
+                self.assertIn("TestSkippedUnderShort", proc.stdout)
+                self.assertIn("::warning title=Touched Go test skipped under -short::", proc.stdout)
+                with open(summary_path, "r", encoding="utf-8") as fh:
+                    summary = fh.read()
+                self.assertIn("TestSkippedUnderShort", summary)
+                self.assertIn("go test -race -count=1 ./pkg -run '^(TestSkippedUnderShort)$'", summary)
+
+    def test_nested_module_short_skip_rerun_command_changes_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary_path = os.path.join(tmp, "summary.md")
+            old_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = summary_path
+            try:
+                run_touched_go_tests._report_short_skips(
+                    "sub/mod with space",
+                    ".",
+                    ["TestNestedSkip"],
+                    "^(TestNestedSkip)$",
+                )
+            finally:
+                if old_summary is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = old_summary
+            with open(summary_path, "r", encoding="utf-8") as fh:
+                summary = fh.read()
+            self.assertIn(
+                "(cd 'sub/mod with space' && go test -race -count=1 . -run '^(TestNestedSkip)$')",
+                summary,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -379,17 +381,213 @@ func TestRadix192c_EndToEndParityAndParallelFlush(t *testing.T) {
 }
 
 func TestRadix192c_ParallelFlushCancelAndErrorSafety(t *testing.T) {
-	const numParts = 64
-	const numWorkers = 16
+	// Build a multi-part fixture (24 parts x 256 rows = 6,144 rows) so Phase 1
+	// populates many active workers and enters the production parallel flush
+	// coordinator in execRadixGroupByPass. With forcePartitions=128 and
+	// MaxMemoryBytes=128KiB (spillTrigger=64KiB), per-worker partition staging
+	// holds only a few tuples during Phase 1 (zero spills in Phase 1), then the
+	// post-Phase-1 parallel flush coordinator pushes store.liveMemBytes over
+	// spillTrigger across concurrent workers.
+	const totalRows = 6144
+	rows := make([]map[string]any, 0, totalRows)
+	for i := 0; i < totalRows; i++ {
+		rows = append(rows, map[string]any{
+			"WatchID":         int64(10000 + i),
+			"UserID":          int64(1000 + (i % 509)),
+			"ClientIP":        int64(500 + (i % 97)),
+			"SearchEngineID":  int64(i % 13),
+			"IsRefresh":       int64(i % 2),
+			"ResolutionWidth": int64(800 + (i%5)*160),
+			"SearchPhrase":    fmt.Sprintf("p-%d", i%61),
+			"URL":             fmt.Sprintf("https://example.com/%d", i%127),
+		})
+	}
+	fx := openRadix192cMultiPartFixture(t, rows, 256)
+	defer fx.close()
 
-	t.Run("CancelThroughProductionCoordinator", func(t *testing.T) {
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "SearchEngineID", Expr: Field("SearchEngineID")},
+				{Name: "ClientIP", Expr: Field("ClientIP")},
+			},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("c"), Desc: true},
+			{Expr: Field("SearchEngineID"), Desc: false, NullsLast: true},
+			{Expr: Field("ClientIP"), Desc: false, NullsLast: true},
+		},
+		Limit: 25,
+	}
+
+	cpRow, err := Compile(fx.rowCol, fx.mgr, plan, QueryOptions{
+		NullSemantics: NullSemanticsSQL,
+		Workers:       4,
+	})
+	if err != nil {
+		t.Fatalf("compile row baseline: %v", err)
+	}
+	resRow, err := cpRow.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("exec row baseline: %v", err)
+	}
+	wantRows := resRow.Rows
+
+	t.Run("ExecRadixGroupByPass_SpillErrorDuringParallelFlush", func(t *testing.T) {
+		defer radixTestHooks.Store(nil)
+
+		var (
+			hookCalls   atomic.Int64
+			capturedMu  sync.Mutex
+			capturedDir string
+		)
+		radixTestHooks.Store(&radixSpillTestHooks{
+			forcePartitions: 128,
+			onSpillDir: func(dir string) {
+				hookCalls.Add(1)
+				capturedMu.Lock()
+				capturedDir = dir
+				capturedMu.Unlock()
+				// Remove the spill directory right before spillPartitionLocked
+				// calls os.Create(part_XXXX.bin), injecting a deterministic
+				// real spill error (os.ErrNotExist) inside the production
+				// parallel flush coordinator after workers have started.
+				_ = os.RemoveAll(dir)
+			},
+		})
+
+		cp, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        16,
+			MaxMemoryBytes: 128 << 10,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		_, execErr := cp.Execute(context.Background())
+		if hookCalls.Load() == 0 {
+			t.Fatalf("expected onSpillDir hook to fire during parallel flush")
+		}
+		if execErr == nil {
+			t.Fatalf("expected spill error from execRadixGroupByPass, got nil")
+		}
+		if !errors.Is(execErr, os.ErrNotExist) || !strings.Contains(execErr.Error(), "create spill partition file") {
+			t.Fatalf("expected original wrapped spill os.ErrNotExist error, got: %v", execErr)
+		}
+		capturedMu.Lock()
+		dir := capturedDir
+		capturedMu.Unlock()
+		if dir != "" {
+			if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected spill dir %q to be absent after error, statErr=%v", dir, statErr)
+			}
+		}
+
+		// Verify pooled worker state was cleanly released by running a clean
+		// follow-up query with hooks disabled and checking exact parity.
+		radixTestHooks.Store(nil)
+		got, _, tel := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        16,
+			MaxMemoryBytes: 128 << 10,
+		}, false)
+		if !tel.usedRadix {
+			t.Fatalf("expected follow-up query to use radix path")
+		}
+		assertRowsExactMatch(t, "followup_after_spill_error", got, wantRows, true)
+	})
+
+	t.Run("ExecRadixGroupByPass_CancelDuringParallelFlush", func(t *testing.T) {
+		defer radixTestHooks.Store(nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var (
+			hookCalls   atomic.Int64
+			capturedMu  sync.Mutex
+			capturedDir string
+		)
+		radixTestHooks.Store(&radixSpillTestHooks{
+			forcePartitions: 128,
+			onSpillDir: func(dir string) {
+				hookCalls.Add(1)
+				capturedMu.Lock()
+				capturedDir = dir
+				capturedMu.Unlock()
+				// Cancel context mid-flush after workers have started spilling
+				// so sibling flush goroutines observe flushCtx cancellation.
+				cancel()
+			},
+		})
+
+		cp, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        16,
+			MaxMemoryBytes: 128 << 10,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		_, execErr := cp.Execute(ctx)
+		if hookCalls.Load() == 0 {
+			t.Fatalf("expected onSpillDir hook to fire mid-flush before cancellation")
+		}
+		if !errors.Is(execErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled from execRadixGroupByPass, got: %v", execErr)
+		}
+
+		// Verify store.Close() cleaned up the spill directory before return.
+		capturedMu.Lock()
+		dir := capturedDir
+		capturedMu.Unlock()
+		if dir != "" {
+			if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected store.Close() to remove spill dir %q on cancel, statErr=%v", dir, statErr)
+			}
+		}
+
+		// Verify clean follow-up execution after mid-flush cancellation.
+		radixTestHooks.Store(nil)
+		got, _, tel := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        16,
+			MaxMemoryBytes: 128 << 10,
+		}, false)
+		if !tel.usedRadix {
+			t.Fatalf("expected follow-up query to use radix path")
+		}
+		assertRowsExactMatch(t, "followup_after_cancel", got, wantRows, true)
+	})
+
+	t.Run("FlushAllFrom_MidFlightCancelAndWorkerRelease", func(t *testing.T) {
+		const numParts = 128
+		const numWorkers = 8
+
 		store := newRadixSpillStore(numParts, 0, "")
 		defer store.Close()
 
 		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
+		defer cancel()
 
-		wStates := make([]*radixPhase1Worker, numWorkers)
+		// Cancel context dynamically after workers have started and polled ctx
+		// at least once (i==0), verifying sibling workers observe cancellation
+		// mid-loop (at i==16) and release() clears all worker state.
+		var errChecks atomic.Int64
+		midCtx := &cancelAfterNthErrCtx{
+			Context: ctx,
+			cancel:  cancel,
+			failAt:  int64(numWorkers + 1),
+			onBefore: func(_ int64) {
+				errChecks.Add(1)
+			},
+		}
+
+		workers := make([]*radixPhase1Worker, numWorkers)
 		for wi := 0; wi < numWorkers; wi++ {
 			zc := acquireRadixPhase1ZeroCopyBufs(numParts)
 			ws := &radixPhase1Worker{
@@ -406,25 +604,47 @@ func TestRadix192c_ParallelFlushCancelAndErrorSafety(t *testing.T) {
 				ws.bufs[p] = ch
 				ws.counts[p] = 1
 			}
-			wStates[wi] = ws
+			workers[wi] = ws
 		}
-		err := flushRadixPhase1Workers(ctx, wStates, store, 0, numParts)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled from production flush coordinator, got %v", err)
+
+		var (
+			canceledCount atomic.Int64
+			wg            sync.WaitGroup
+		)
+		startGate := make(chan struct{})
+		for wi := 0; wi < numWorkers; wi++ {
+			startPart := (wi * numParts) / numWorkers
+			wg.Add(1)
+			go func(w *radixPhase1Worker, sp int) {
+				defer wg.Done()
+				defer w.release()
+				<-startGate
+				err := w.flushAllFrom(midCtx, store, sp)
+				if errors.Is(err, context.Canceled) {
+					canceledCount.Add(1)
+				} else if err != nil {
+					t.Errorf("unexpected non-cancel error: %v", err)
+				}
+			}(workers[wi], startPart)
 		}
-		for wi, ws := range wStates {
-			if ws != nil {
-				t.Fatalf("worker %d state was not released/cleared before coordinator returned", wi)
+		close(startGate)
+		wg.Wait()
+
+		if canceledCount.Load() == 0 {
+			t.Fatalf("expected sibling workers to observe mid-flight context.Canceled (checks=%d)", errChecks.Load())
+		}
+		for wi, w := range workers {
+			if w.bufs != nil || w.zcMeta != nil || w.staging != nil || w.localPreAgg != nil {
+				t.Fatalf("worker %d state not cleanly released: bufs=%v zcMeta=%v staging=%v localPreAgg=%v",
+					wi, w.bufs != nil, w.zcMeta != nil, w.staging != nil, w.localPreAgg != nil)
 			}
 		}
 	})
 
-	t.Run("MidFlushSpillErrorPropagatesOriginalAndCleansSiblings", func(t *testing.T) {
-		// Create an open spill store whose spillDir points beneath a regular
-		// file so workers start flushing in parallel, then hit a deterministic
-		// spill-dir creation error mid-flush. Assert the production coordinator
-		// returns the original spill error (not context.Canceled) and stops and
-		// releases every sibling worker before returning.
+	t.Run("ProductionCoordinator_MidFlushSpillErrorAndReleaseL1Scratch", func(t *testing.T) {
+		const numParts = 64
+		const numWorkers = 16
+
 		blocker := filepath.Join(t.TempDir(), "not_a_dir")
 		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 			t.Fatalf("write blocker: %v", err)
@@ -464,38 +684,32 @@ func TestRadix192c_ParallelFlushCancelAndErrorSafety(t *testing.T) {
 				t.Fatalf("worker %d staging buffers not released before coordinator returned", wi)
 			}
 		}
-	})
 
-	t.Run("ReleaseL1StageScratchBeforeDrainAvoidsFalseSpill", func(t *testing.T) {
-		store := newRadixSpillStore(4, 16<<10, t.TempDir())
-		defer store.Close()
+		// Verify releaseL1StageScratch returns idle scatter scratch to the shared
+		// Phase-1 budget before draining so resident chunks avoid false spills.
+		store2 := newRadixSpillStore(4, 16<<10, t.TempDir())
+		defer store2.Close()
 		var extraMem atomic.Int64
-		store.phase1ExtraMem = &extraMem
-		store.phase1Cap = 16 << 10
-
-		ws := &radixPhase1Worker{
+		store2.phase1ExtraMem = &extraMem
+		store2.phase1Cap = 16 << 10
+		ws2 := &radixPhase1Worker{
 			oversizeMem: &extraMem,
 			oversizeCap: 16 << 10,
-			phase1Store: store,
+			phase1Store: store2,
 		}
-		if !ws.tryReserveL1StageDelta(12<<10, store) {
+		if !ws2.tryReserveL1StageDelta(12<<10, store2) {
 			t.Fatalf("reserve L1 stage scratch failed")
 		}
-		ws.l1StageMem = 12 << 10
-		if extraMem.Load() != 12<<10 {
-			t.Fatalf("extraMem=%d want %d", extraMem.Load(), 12<<10)
+		ws2.l1StageMem = 12 << 10
+		ws2.releaseL1StageScratch()
+		if extraMem.Load() != 0 || ws2.l1StageMem != 0 {
+			t.Fatalf("releaseL1StageScratch did not release scratch: extraMem=%d l1StageMem=%d", extraMem.Load(), ws2.l1StageMem)
 		}
-		// Releasing idle L1 scatter scratch before draining returns the 12 KiB
-		// to the shared Phase-1 budget so a 4 KiB chunk stays resident in RAM.
-		ws.releaseL1StageScratch()
-		if extraMem.Load() != 0 || ws.l1StageMem != 0 {
-			t.Fatalf("releaseL1StageScratch did not release scratch: extraMem=%d l1StageMem=%d", extraMem.Load(), ws.l1StageMem)
-		}
-		if err := store.AppendChunk(0, make([]byte, 4096), 1); err != nil {
+		if err := store2.AppendChunk(0, make([]byte, 4096), 1); err != nil {
 			t.Fatalf("AppendChunk after releasing scratch: %v", err)
 		}
-		if store.spilledBytes.Load() != 0 {
-			t.Fatalf("expected 4KiB chunk to remain resident after releasing L1 scratch, spilledBytes=%d", store.spilledBytes.Load())
+		if store2.spilledBytes.Load() != 0 {
+			t.Fatalf("expected 4KiB chunk to remain resident after releasing L1 scratch, spilledBytes=%d", store2.spilledBytes.Load())
 		}
 	})
 }

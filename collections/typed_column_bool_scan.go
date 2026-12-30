@@ -739,17 +739,6 @@ func (s *TypedColumnBoolPredicateAggregateSession) scanPreparedAggregateColumnSt
 	for blockIdx := range preparedColumn.BlockPlans {
 		block := &preparedColumn.BlockPlans[blockIdx]
 		result.Diagnostics.BlocksConsidered++
-		if preparedColumn.HasPartSelection {
-			hasAny, err := preparedColumn.PartSelection.HasAnyInBlock(block.Descriptor.FirstRow, block.Descriptor.RowCount)
-			if err != nil {
-				return false, err
-			}
-			if !hasAny {
-				result.Diagnostics.BlocksPruned++
-				recordTypedColumnSelectionDiagnostics(&result.Diagnostics, block.CandidateSelection)
-				continue
-			}
-		}
 		if block.CandidateSelection.IsEmpty() {
 			result.Diagnostics.BlocksPruned++
 			recordTypedColumnSelectionDiagnostics(&result.Diagnostics, block.CandidateSelection)

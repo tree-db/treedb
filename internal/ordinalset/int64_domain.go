@@ -129,6 +129,18 @@ func (d *Int64DomainSet) Release() {
 	d.set = nil
 }
 
+// ForEach invokes fn for every non-null int64 key in ascending order until fn
+// returns false.
+func (d *Int64DomainSet) ForEach(fn func(int64) bool) {
+	if d == nil || d.set == nil || fn == nil {
+		return
+	}
+	base := uint64(d.minKey)
+	d.set.ForEach(func(off uint64) bool {
+		return fn(int64(base + off))
+	})
+}
+
 // Hash64 returns a deterministic 64-bit hash of the domain bounds, null flag,
 // and ascending key values for canonical expression keying.
 func (d *Int64DomainSet) Hash64() uint64 {

@@ -358,6 +358,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			ordinalset.ReleaseSet(baseLeafFileSet)
 		}
 	}()
+	var memoLeafFileSets []*ordinalset.Set
+	defer func() {
+		for _, s := range memoLeafFileSets {
+			ordinalset.ReleaseSet(s)
+		}
+	}()
 	if collectRefs || collectSegments {
 		result.valueLogReferencedSegments = make(map[uint32]struct{})
 	}
@@ -1165,6 +1171,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				taken, takeErr := entryLeafFiles.takeSet()
 				if takeErr != nil {
 					return nil, takeErr
+				}
+				if taken != nil {
+					memoLeafFileSets = append(memoLeafFileSets, taken)
 				}
 				entry.leafFileIDs = taken
 			}

@@ -261,6 +261,23 @@ func TestDictDistinctPhase2Skew_ChooseShardsPolicy(t *testing.T) {
 			t.Fatalf("tight maxMem should fall back to S=1: shards=%v sharded=%d maxS=%d tasks=%d", shards, sharded, maxS, tasks)
 		}
 	})
+
+	t.Run("high_key_count_concurrent_peak_mem", func(t *testing.T) {
+		// Regression for #2012 (5093411213): admission must not cap estKeys at
+		// 4,096 or ignore concurrent shard tables + pair sets. With 50,000 keys
+		// each shard table needs ~2.3 MiB, so a 6 MiB remaining budget cannot
+		// safely host S>=2 concurrent tables plus pair sets and must stay S=1.
+		nonEmpty := []int{0}
+		recs := []int{50_000}
+		vals := []int{50_000}
+		bytes := []int{4 << 20}
+		shards, tasks, sharded, maxS := chooseDictDistinctPhase2Shards(
+			nonEmpty, recs, vals, bytes, int64(bytes[0]), 64, 8<<20, 2<<20, dictDistinctSkewMinPartBytes, false,
+		)
+		if sharded != 0 || maxS != 1 || shards[0] != 1 || tasks != 1 {
+			t.Fatalf("high-key-count tight budget should stay S=1: shards=%v sharded=%d maxS=%d tasks=%d", shards, sharded, maxS, tasks)
+		}
+	})
 }
 
 func TestDictDistinctPhase2Skew_UnitShardedConsumeAndMerge(t *testing.T) {
@@ -395,7 +412,7 @@ func TestDictDistinctPhase2Skew_UnitShardedConsumeAndMerge(t *testing.T) {
 
 			dst := shardTbls[0]
 			for s := 1; s < S; s++ {
-				if err := dst.mergeShardedDistinctCounts(shardTbls[s], 0, &cur, &peak); err != nil {
+				if err := dst.mergeShardedDistinctCounts(ctx, &cancelBool, shardTbls[s], 0, &cur, &peak); err != nil {
 					t.Fatalf("merge shard %d: %v", s, err)
 				}
 				cur.Add(-shardTbls[s].accounted)
@@ -878,6 +895,510 @@ func TestDictDistinctPhase2Skew_TightMemoryBudgetFallbackAndCancel(t *testing.T)
 		}
 		if _, err := cp.Execute(cctx); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+}
+
+func TestDictDistinctPhase2Skew_TightBudgetShardedVsUnshardedParity(t *testing.T) {
+	ctx := context.Background()
+	// Pre-compute 500 distinct group keys whose top 7 hash bits are zero so
+	// they all land in partition 0 for every numParts <= 128. Using 1 part
+	// eliminates Phase-1 multi-worker memory jitter so the sharded-vs-unsharded
+	// budget ladder compares Phase-2 memory cleanly at every exact budget.
+	const (
+		numHotKeys    = 500
+		valsPerHotKey = 24
+		parts         = 1
+		partRows      = numHotKeys * valsPerHotKey // 12,000 rows total
+	)
+	hotKeys := make([]string, 0, numHotKeys)
+	for n := 0; len(hotKeys) < numHotKeys; n++ {
+		k := fmt.Sprintf("HotPart0Key_%06d", n)
+		if (xxh3.Hash([]byte(k)) >> 57) == 0 {
+			hotKeys = append(hotKeys, k)
+		}
+	}
+
+	col, mgr, cleanup := openSkewedDictDistinctTestCollection(t, false, parts, partRows, numHotKeys, func(p, j, idx int) (string, bool, int64, bool) {
+		kIdx := j % numHotKeys
+		vOff := j / numHotKeys
+		return hotKeys[kIdx], false, int64(kIdx*1000 + vOff), false
+	})
+	defer cleanup()
+
+	plans := []struct {
+		name     string
+		plan     QueryPlan
+		sortRows bool
+	}{
+		{
+			name: "TopK_Limit10",
+			plan: QueryPlan{
+				Filter: Neq(Field("MobilePhoneModel"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "MobilePhoneModel", Expr: Field("MobilePhoneModel")}},
+					Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+				},
+				OrderBy: []OrderBySpec{{Field: "u", Desc: true}, {Field: "MobilePhoneModel"}},
+				Limit:   10,
+			},
+		},
+		{
+			name: "Full_NoLimit",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "MobilePhoneModel", Expr: Field("MobilePhoneModel")}},
+					Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+				},
+			},
+			sortRows: true,
+		},
+	}
+
+	defer func() {
+		dictDistinctPartForceDisable.Store(false)
+		dictDistinctPhase2SkewForceDisable.Store(false)
+		dictDistinctPhase2SkewMinBytesOverride.Store(0)
+		dictDistinctPhase2SkewInjectShardOOM.Store(false)
+	}()
+
+	// Ladder of tight budgets spanning failure -> boundary -> comfortable fit,
+	// including budgets >= 1 MiB where tinyBudget is false and sharding is
+	// actively considered.
+	budgets := []int64{
+		256 << 10,
+		512 << 10,
+		768 << 10,
+		1 << 20,
+		1280 << 10,
+		1536 << 10,
+		2 << 20,
+		3 << 20,
+		4 << 20,
+		8 << 20,
+	}
+
+	for _, tc := range plans {
+		t.Run(tc.name, func(t *testing.T) {
+			dictDistinctPartForceDisable.Store(false)
+			dictDistinctPhase2SkewInjectShardOOM.Store(false)
+
+			var passingBudgets int
+			var baselineRows []string
+
+			for _, budget := range budgets {
+				// Run unsharded (S=1) at this exact budget.
+				dictDistinctPhase2SkewForceDisable.Store(true)
+				dictDistinctPhase2SkewMinBytesOverride.Store(0)
+				cpS1, err := Compile(col, mgr, tc.plan, QueryOptions{
+					NullSemantics:  NullSemanticsSQL,
+					Workers:        16,
+					MaxMemoryBytes: budget,
+				})
+				if err != nil {
+					t.Fatalf("compile S=1 budget=%d: %v", budget, err)
+				}
+				resS1, errS1 := cpS1.Execute(ctx)
+
+				// Run sharding-enabled at the exact same budget.
+				dictDistinctPhase2SkewForceDisable.Store(false)
+				dictDistinctPhase2SkewMinBytesOverride.Store(1)
+				cpSharded, err := Compile(col, mgr, tc.plan, QueryOptions{
+					NullSemantics:  NullSemanticsSQL,
+					Workers:        16,
+					MaxMemoryBytes: budget,
+				})
+				if err != nil {
+					t.Fatalf("compile sharded budget=%d: %v", budget, err)
+				}
+				resSharded, errSharded := cpSharded.Execute(ctx)
+
+				if errS1 == nil {
+					if errSharded != nil {
+						t.Fatalf("budget=%d: unsharded succeeded (peak=%d) but sharding enabled failed: %v",
+							budget, resS1.Stats.MemoryBytesUsed, errSharded)
+					}
+					if resSharded.Stats.MemoryBytesUsed > budget {
+						t.Fatalf("budget=%d: sharded MemoryBytesUsed=%d exceeded budget",
+							budget, resSharded.Stats.MemoryBytesUsed)
+					}
+					want := formatDistinctGroupRows(resS1.Rows, tc.sortRows)
+					got := formatDistinctGroupRows(resSharded.Rows, tc.sortRows)
+					assertSkewRowsEqual(t, fmt.Sprintf("%s_budget=%d", tc.name, budget), got, want)
+					passingBudgets++
+					if baselineRows == nil {
+						baselineRows = want
+					}
+				} else if !errors.Is(errS1, ErrMemoryLimitExceeded) {
+					t.Fatalf("budget=%d: unexpected S=1 err: %v", budget, errS1)
+				} else if errSharded != nil && !errors.Is(errSharded, ErrMemoryLimitExceeded) {
+					t.Fatalf("budget=%d: unexpected sharded err: %v", budget, errSharded)
+				}
+			}
+
+			if passingBudgets == 0 {
+				t.Fatalf("%s: expected at least one passing budget", tc.name)
+			}
+
+			// Deterministic runtime OOM fallback verification: run under a
+			// memory budget where sharding is admitted (S>=2) and inject a
+			// mid-shard ErrMemoryLimitExceeded while sibling shards are running
+			// concurrently. Verify all shard tables/sets are released cleanly,
+			// the hot partition is retried unsharded (S=1) while Phase-1 slabs
+			// remain intact, telemetry reports S=1 fallback, and output matches
+			// the unsharded baseline exactly under -race.
+			t.Run("RuntimeOOMFallbackToUnsharded", func(t *testing.T) {
+				const fbBudget = 8 << 20
+				fallbacksBefore := dictDistinctPhase2SkewOOMFallbacks.Load()
+				dictDistinctPhase2SkewForceDisable.Store(false)
+				dictDistinctPhase2SkewMinBytesOverride.Store(1)
+				dictDistinctPhase2SkewInjectShardOOM.Store(true)
+				defer dictDistinctPhase2SkewInjectShardOOM.Store(false)
+
+				cpFB, err := Compile(col, mgr, tc.plan, QueryOptions{
+					NullSemantics:  NullSemanticsSQL,
+					Workers:        16,
+					MaxMemoryBytes: fbBudget,
+				})
+				if err != nil {
+					t.Fatalf("compile runtime fallback: %v", err)
+				}
+				resFB, err := cpFB.Execute(ctx)
+				if err != nil {
+					t.Fatalf("expected runtime OOM fallback to succeed, got err: %v", err)
+				}
+				if resFB.Stats.MemoryBytesUsed > fbBudget {
+					t.Fatalf("MemoryBytesUsed=%d exceeded fbBudget=%d", resFB.Stats.MemoryBytesUsed, fbBudget)
+				}
+				if dictDistinctPhase2SkewOOMFallbacks.Load() <= fallbacksBefore {
+					t.Fatalf("expected runtime OOM fallback counter to increment (before=%d after=%d)",
+						fallbacksBefore, dictDistinctPhase2SkewOOMFallbacks.Load())
+				}
+				if sp := dictDistinctPhase2SkewLastShardedParts.Load(); sp != 0 {
+					t.Fatalf("expected effective shardedParts=0 after hot-partition OOM fallback, got %d", sp)
+				}
+				got := formatDistinctGroupRows(resFB.Rows, tc.sortRows)
+				assertSkewRowsEqual(t, tc.name+"_runtime_fallback", got, baselineRows)
+			})
+		})
+	}
+}
+
+func TestDictDistinctPhase2Skew_GOMAXPROCSCap(t *testing.T) {
+	t.Run("helper_unit", func(t *testing.T) {
+		if got := dictDistinctSkewParallelism(64, 1, false); got != 1 {
+			t.Fatalf("dictDistinctSkewParallelism(64, 1, false) = %d, want 1", got)
+		}
+		if got := dictDistinctSkewParallelism(64, 4, false); got != 4 {
+			t.Fatalf("dictDistinctSkewParallelism(64, 4, false) = %d, want 4", got)
+		}
+		if got := dictDistinctSkewParallelism(4, 16, false); got != 4 {
+			t.Fatalf("dictDistinctSkewParallelism(4, 16, false) = %d, want 4", got)
+		}
+		if got := dictDistinctSkewParallelism(64, 1, true); got != 64 {
+			t.Fatalf("dictDistinctSkewParallelism(64, 1, true) = %d, want 64 (override preserved)", got)
+		}
+	})
+
+	t.Run("gomaxprocs_1_disables_sharding_without_override", func(t *testing.T) {
+		ctx := context.Background()
+		// Create a genuine >256 KiB hot partition (~48k distinct int64 values
+		// -> ~384 KiB in a single partition) so production skew thresholds
+		// (dictDistinctSkewMinPartBytes=256KiB, dictDistinctSkewMinVals=1024)
+		// are naturally met WITHOUT any minBytesOverride hook.
+		col, mgr, cleanup := openSkewedDictDistinctTestCollection(t, false, 4, 16384, 32, func(p, j, idx int) (string, bool, int64, bool) {
+			if j%10 < 9 {
+				return "SuperHotModel", false, int64(idx), false
+			}
+			return fmt.Sprintf("Cold_%02d", idx%20), false, int64(idx % 50), false
+		})
+		defer cleanup()
+
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "MobilePhoneModel", Expr: Field("MobilePhoneModel")}},
+				Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+			},
+			OrderBy: []OrderBySpec{{Field: "u", Desc: true}, {Field: "MobilePhoneModel"}},
+			Limit:   10,
+		}
+
+		defer func() {
+			dictDistinctPartForceDisable.Store(false)
+			dictDistinctPhase2SkewForceDisable.Store(false)
+			dictDistinctPhase2SkewMinBytesOverride.Store(0)
+			dictDistinctPhase2SkewInjectShardOOM.Store(false)
+		}()
+		dictDistinctPartForceDisable.Store(false)
+		dictDistinctPhase2SkewForceDisable.Store(false)
+		dictDistinctPhase2SkewMinBytesOverride.Store(0)
+		dictDistinctPhase2SkewInjectShardOOM.Store(false)
+
+		prevProcs := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		cp1, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics: NullSemanticsSQL,
+			Workers:       64,
+		})
+		if err != nil {
+			t.Fatalf("compile GOMAXPROCS=1: %v", err)
+		}
+		res1, err := cp1.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec GOMAXPROCS=1: %v", err)
+		}
+		if sp := dictDistinctPhase2SkewLastShardedParts.Load(); sp != 0 {
+			t.Fatalf("GOMAXPROCS=1 with Workers=64 must not sub-shard without force hook, got shardedParts=%d maxShards=%d",
+				sp, dictDistinctPhase2SkewLastMaxShards.Load())
+		}
+		if ms := dictDistinctPhase2SkewLastMaxShards.Load(); ms != 1 {
+			t.Fatalf("GOMAXPROCS=1 expected maxShards=1, got %d", ms)
+		}
+
+		// Raise GOMAXPROCS to 4 with the same explicit Workers=64 and confirm
+		// sharding activates AND stays capped at <= 4 shards.
+		runtime.GOMAXPROCS(4)
+		cp4, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics: NullSemanticsSQL,
+			Workers:       64,
+		})
+		if err != nil {
+			t.Fatalf("compile GOMAXPROCS=4: %v", err)
+		}
+		res4, err := cp4.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec GOMAXPROCS=4: %v", err)
+		}
+		if sp := dictDistinctPhase2SkewLastShardedParts.Load(); sp <= 0 {
+			t.Fatalf("GOMAXPROCS=4 expected sharding to activate on >256KiB hot partition, got shardedParts=%d", sp)
+		}
+		if ms := dictDistinctPhase2SkewLastMaxShards.Load(); ms < 2 || ms > 4 {
+			t.Fatalf("GOMAXPROCS=4 with Workers=64 expected maxShards in [2, 4], got %d", ms)
+		}
+		assertSkewRowsEqual(t, "gomaxprocs_1_vs_4",
+			formatDistinctGroupRows(res4.Rows, false),
+			formatDistinctGroupRows(res1.Rows, false),
+		)
+	})
+}
+
+type cancelAfterNthErrCtx struct {
+	context.Context
+	cancel   context.CancelFunc
+	armed    *atomic.Bool
+	calls    atomic.Int64
+	failAt   int64
+	onBefore func(callNum int64)
+}
+
+func (c *cancelAfterNthErrCtx) Err() error {
+	if c.armed == nil || c.armed.Load() {
+		n := c.calls.Add(1)
+		if c.onBefore != nil {
+			c.onBefore(n)
+		}
+		if c.failAt > 0 && n >= c.failAt {
+			c.cancel()
+		}
+	}
+	return c.Context.Err()
+}
+
+func TestDictDistinctPhase2Skew_MidMergeCancel(t *testing.T) {
+	t.Run("direct_merge_ctx_cancel_mid_table", func(t *testing.T) {
+		const numKeys = 4096
+		var cur, peak atomic.Int64
+		dst := newDictDistinctPhase2Table(numKeys*2, 0)
+		src := newDictDistinctPhase2Table(numKeys*2, 0)
+		dst.accounted = dst.approxBytes()
+		src.accounted = src.approxBytes()
+		cur.Add(dst.accounted + src.accounted)
+
+		for i := 0; i < numKeys; i++ {
+			kb := []byte(fmt.Sprintf("merge_key_%05d", i))
+			h := xxh3.Hash(kb)
+			gi, _, err := dst.findOrInsert(kb, h, 0, &cur, &peak)
+			if err != nil {
+				t.Fatalf("dst insert %d: %v", i, err)
+			}
+			dst.distinctCounts[gi] = 1
+			si, _, err := src.findOrInsert(kb, h, 0, &cur, &peak)
+			if err != nil {
+				t.Fatalf("src insert %d: %v", i, err)
+			}
+			src.distinctCounts[si] = 10
+		}
+
+		baseCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// Call 1 = entry check, Call 2 = si==0 (merges 0..1023), Call 3 = si==1024 -> cancel!
+		cctx := &cancelAfterNthErrCtx{
+			Context: baseCtx,
+			cancel:  cancel,
+			failAt:  3,
+		}
+		var cancelFlag atomic.Bool
+		err := dst.mergeShardedDistinctCounts(cctx, &cancelFlag, src, 0, &cur, &peak)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled mid-merge, got %v", err)
+		}
+		if dst.distinctCounts[0] != 11 {
+			t.Fatalf("expected first chunk (0..1023) to be merged before cancel, got dst.distinctCounts[0]=%d", dst.distinctCounts[0])
+		}
+		if dst.distinctCounts[numKeys-1] != 1 {
+			t.Fatalf("expected tail entries to remain unmerged after mid-merge cancel, got dst.distinctCounts[%d]=%d", numKeys-1, dst.distinctCounts[numKeys-1])
+		}
+		cur.Add(-(dst.accounted + src.accounted))
+		dst.accounted = 0
+		src.accounted = 0
+		if cur.Load() != 0 {
+			t.Fatalf("curMem leaked: %d", cur.Load())
+		}
+	})
+
+	t.Run("direct_merge_peer_cancel_flag_mid_table", func(t *testing.T) {
+		const numKeys = 4096
+		var cur, peak atomic.Int64
+		dst := newDictDistinctPhase2Table(numKeys*2, 0)
+		src := newDictDistinctPhase2Table(numKeys*2, 0)
+		dst.accounted = dst.approxBytes()
+		src.accounted = src.approxBytes()
+		cur.Add(dst.accounted + src.accounted)
+
+		for i := 0; i < numKeys; i++ {
+			kb := []byte(fmt.Sprintf("peer_key_%05d", i))
+			h := xxh3.Hash(kb)
+			gi, _, err := dst.findOrInsert(kb, h, 0, &cur, &peak)
+			if err != nil {
+				t.Fatalf("dst insert %d: %v", i, err)
+			}
+			dst.distinctCounts[gi] = 1
+			si, _, err := src.findOrInsert(kb, h, 0, &cur, &peak)
+			if err != nil {
+				t.Fatalf("src insert %d: %v", i, err)
+			}
+			src.distinctCounts[si] = 7
+		}
+
+		var cancelFlag atomic.Bool
+		// Set cancelFlag on call 2 (si==0) so si==1024 observes cancelFlag==true
+		// even though ctx.Err() remains nil.
+		cctx := &cancelAfterNthErrCtx{
+			Context: context.Background(),
+			onBefore: func(callNum int64) {
+				if callNum == 2 {
+					cancelFlag.Store(true)
+				}
+			},
+		}
+		err := dst.mergeShardedDistinctCounts(cctx, &cancelFlag, src, 0, &cur, &peak)
+		if err != nil {
+			t.Fatalf("expected nil on peer cancel flag stop, got %v", err)
+		}
+		if dst.distinctCounts[0] != 8 {
+			t.Fatalf("expected first chunk (0..1023) to be merged before peer stop, got %d", dst.distinctCounts[0])
+		}
+		if dst.distinctCounts[numKeys-1] != 1 {
+			t.Fatalf("expected tail entries to remain unmerged after peer cancel flag, got %d", dst.distinctCounts[numKeys-1])
+		}
+	})
+
+	t.Run("end_to_end_cancel_after_merge_started_no_partial_harvest", func(t *testing.T) {
+		ctx := context.Background()
+		col, mgr, cleanup := openSkewedDictDistinctTestCollection(t, false, 8, 1024, 32, func(p, j, idx int) (string, bool, int64, bool) {
+			if j%10 < 9 {
+				return "MergeHotModel", false, int64((idx*2654435761)>>10) % 4000, false
+			}
+			return fmt.Sprintf("MergeCold_%02d", idx%25), false, int64(idx % 50), false
+		})
+		defer cleanup()
+
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "MobilePhoneModel", Expr: Field("MobilePhoneModel")}},
+				Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+			},
+			OrderBy: []OrderBySpec{{Field: "u", Desc: true}, {Field: "MobilePhoneModel"}},
+			Limit:   10,
+		}
+
+		defer func() {
+			dictDistinctPartForceDisable.Store(false)
+			dictDistinctPhase2SkewForceDisable.Store(false)
+			dictDistinctPhase2SkewMinBytesOverride.Store(0)
+			dictDistinctPhase2SkewInjectShardOOM.Store(false)
+			dictDistinctPhase2SkewOnMerge.Store(nil)
+		}()
+		dictDistinctPartForceDisable.Store(false)
+		dictDistinctPhase2SkewForceDisable.Store(false)
+		dictDistinctPhase2SkewMinBytesOverride.Store(1)
+		dictDistinctPhase2SkewInjectShardOOM.Store(false)
+
+		// Let shard 1 finish merging partial counts into dst, then cancel ctx
+		// as shard 2 begins merging. Verify ctx.Err() is propagated, remaining
+		// shards (3..S-1) are NOT merged, and partial counts in dst are NOT
+		// harvested.
+		baseCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var (
+			targetPart     atomic.Int64
+			targetPartMaxS atomic.Int64
+			armed          atomic.Bool
+		)
+		targetPart.Store(-1)
+		onMerge := func(partIdx, shard int) {
+			if shard == 2 && targetPart.CompareAndSwap(-1, int64(partIdx)) {
+				targetPartMaxS.Store(int64(shard))
+				armed.Store(true)
+				return
+			}
+			if int64(partIdx) == targetPart.Load() {
+				for {
+					prev := targetPartMaxS.Load()
+					if int64(shard) <= prev || targetPartMaxS.CompareAndSwap(prev, int64(shard)) {
+						break
+					}
+				}
+			}
+		}
+		dictDistinctPhase2SkewOnMerge.Store(&onMerge)
+
+		cctx := &cancelAfterNthErrCtx{
+			Context: baseCtx,
+			cancel:  cancel,
+			armed:   &armed,
+			failAt:  1,
+		}
+		cp, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics: NullSemanticsSQL,
+			Workers:       64,
+		})
+		if err != nil {
+			t.Fatalf("compile mid-merge cancel: %v", err)
+		}
+		res, err := cp.Execute(cctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after merge started, got res=%v err=%v", res, err)
+		}
+		if res != nil {
+			t.Fatalf("expected nil result on mid-merge cancellation (no partial harvest), got %d rows", len(res.Rows))
+		}
+		if targetPart.Load() < 0 {
+			t.Fatalf("expected onMerge hook to fire at shard 2 after shard 1 merged")
+		}
+		if gotMax := targetPartMaxS.Load(); gotMax != 2 {
+			t.Fatalf("expected merge to stop immediately on shard 2 after cancel, got max shard=%d", gotMax)
+		}
+
+		// Verify a clean follow-up execution succeeds with no leaked state.
+		dictDistinctPhase2SkewOnMerge.Store(nil)
+		resOK, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("follow-up Execute after mid-merge cancel failed: %v", err)
+		}
+		if len(resOK.Rows) == 0 {
+			t.Fatalf("expected non-empty rows on follow-up Execute")
 		}
 	})
 }

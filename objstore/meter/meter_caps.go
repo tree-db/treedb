@@ -1,6 +1,11 @@
 package meter
 
-import "treedb.dev/objstore"
+import (
+	"context"
+	"io"
+
+	"treedb.dev/objstore"
+)
 
 type fullMeteredBackend struct {
 	*MeteredBackend
@@ -26,15 +31,16 @@ func (w *wrap000) UnwrapTransparentBackend() objstore.Backend {
 }
 
 var (
-	_ objstore.Backend                        = (*MeteredBackend)(nil)
-	_ objstore.Backend                        = (*fullMeteredBackend)(nil)
-	_ objstore.VerifiedRangeBackend           = (*fullMeteredBackend)(nil)
-	_ objstore.GetWithETagBackend             = (*fullMeteredBackend)(nil)
-	_ objstore.ListBackend                    = (*fullMeteredBackend)(nil)
-	_ objstore.DeleteBackend                  = (*fullMeteredBackend)(nil)
-	_ objstore.ConditionalBackend             = (*fullMeteredBackend)(nil)
-	_ objstore.StreamingPutBackend            = (*fullMeteredBackend)(nil)
-	_ objstore.ConditionalStreamingPutBackend = (*fullMeteredBackend)(nil)
+	_ objstore.Backend                              = (*MeteredBackend)(nil)
+	_ objstore.Backend                              = (*fullMeteredBackend)(nil)
+	_ objstore.VerifiedRangeBackend                 = (*fullMeteredBackend)(nil)
+	_ objstore.GetWithETagBackend                   = (*fullMeteredBackend)(nil)
+	_ objstore.ListBackend                          = (*fullMeteredBackend)(nil)
+	_ objstore.DeleteBackend                        = (*fullMeteredBackend)(nil)
+	_ objstore.ConditionalBackend                   = (*fullMeteredBackend)(nil)
+	_ objstore.StreamingPutBackend                  = (*fullMeteredBackend)(nil)
+	_ objstore.ConditionalStreamingPutBackend       = (*fullMeteredBackend)(nil)
+	_ objstore.RoutedConditionalStreamingPutBackend = (*fullMeteredBackend)(nil)
 )
 
 const (
@@ -1322,3 +1328,2069 @@ func (w *wrap123) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap(
 func (w *wrap124) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
 func (w *wrap125) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
 func (w *wrap126) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+
+// Routed ETag read forwarding lives on each unexported wrapper struct (never
+// on exported *MeteredBackend) so embedding *MeteredBackend cannot promote
+// them while independent Routed* interfaces work even when inner omits
+// GetWithETagBackend.
+func (w *fullMeteredBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *fullMeteredBackend) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap000) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap000) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap001) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap001) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap002) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap002) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap003) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap003) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap004) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap004) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap005) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap005) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap006) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap006) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap007) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap007) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap008) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap008) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap009) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap009) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap010) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap010) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap011) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap011) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap012) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap012) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap013) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap013) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap014) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap014) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap015) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap015) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap016) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap016) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap017) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap017) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap018) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap018) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap019) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap019) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap020) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap020) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap021) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap021) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap022) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap022) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap023) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap023) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap024) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap024) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap025) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap025) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap026) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap026) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap027) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap027) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap028) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap028) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap029) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap029) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap030) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap030) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap031) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap031) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap032) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap032) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap033) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap033) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap034) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap034) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap035) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap035) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap036) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap036) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap037) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap037) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap038) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap038) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap039) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap039) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap040) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap040) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap041) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap041) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap042) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap042) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap043) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap043) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap044) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap044) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap045) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap045) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap046) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap046) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap047) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap047) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap048) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap048) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap049) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap049) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap050) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap050) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap051) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap051) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap052) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap052) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap053) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap053) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap054) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap054) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap055) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap055) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap056) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap056) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap057) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap057) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap058) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap058) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap059) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap059) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap060) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap060) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap061) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap061) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap062) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap062) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap063) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap063) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap064) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap064) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap065) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap065) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap066) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap066) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap067) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap067) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap068) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap068) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap069) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap069) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap070) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap070) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap071) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap071) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap072) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap072) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap073) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap073) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap074) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap074) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap075) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap075) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap076) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap076) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap077) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap077) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap078) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap078) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap079) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap079) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap080) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap080) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap081) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap081) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap082) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap082) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap083) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap083) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap084) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap084) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap085) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap085) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap086) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap086) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap087) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap087) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap088) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap088) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap089) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap089) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap090) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap090) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap091) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap091) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap092) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap092) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap093) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap093) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap094) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap094) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap095) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap095) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap096) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap096) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap097) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap097) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap098) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap098) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap099) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap099) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap100) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap100) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap101) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap101) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap102) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap102) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap103) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap103) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap104) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap104) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap105) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap105) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap106) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap106) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap107) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap107) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap108) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap108) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap109) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap109) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap110) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap110) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap111) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap111) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap112) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap112) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap113) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap113) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap114) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap114) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap115) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap115) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap116) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap116) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap117) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap117) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap118) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap118) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap119) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap119) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap120) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap120) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap121) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap121) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap122) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap122) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap123) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap123) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap124) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap124) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap125) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap125) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap126) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap126) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+
+func (w *fullMeteredBackend) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap000) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap001) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap002) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap003) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap004) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap005) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap006) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap007) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap008) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap009) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap010) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap011) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap012) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap013) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap014) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap015) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap016) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap017) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap018) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap019) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap020) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap021) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap022) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap023) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap024) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap025) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap026) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap027) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap028) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap029) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap030) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap031) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap032) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap033) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap034) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap035) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap036) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap037) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap038) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap039) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap040) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap041) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap042) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap043) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap044) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap045) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap046) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap047) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap048) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap049) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap050) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap051) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap052) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap053) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap054) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap055) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap056) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap057) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap058) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap059) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap060) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap061) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap062) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap063) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap064) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap065) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap066) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap067) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap068) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap069) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap070) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap071) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap072) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap073) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap074) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap075) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap076) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap077) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap078) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap079) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap080) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap081) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap082) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap083) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap084) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap085) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap086) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap087) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap088) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap089) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap090) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap091) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap092) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap093) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap094) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap095) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap096) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap097) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap098) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap099) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap100) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap101) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap102) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap103) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap104) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap105) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap106) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap107) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap108) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap109) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap110) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap111) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap112) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap113) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap114) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap115) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap116) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap117) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap118) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap119) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap120) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap121) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap122) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap123) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap124) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap125) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap126) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+}
+
+func (w *fullMeteredBackend) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap000) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap001) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap002) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap003) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap004) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap005) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap006) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap007) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap008) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap009) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap010) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap011) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap012) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap013) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap014) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap015) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap016) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap017) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap018) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap019) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap020) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap021) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap022) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap023) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap024) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap025) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap026) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap027) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap028) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap029) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap030) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap031) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap032) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap033) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap034) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap035) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap036) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap037) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap038) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap039) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap040) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap041) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap042) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap043) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap044) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap045) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap046) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap047) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap048) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap049) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap050) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap051) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap052) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap053) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap054) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap055) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap056) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap057) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap058) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap059) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap060) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap061) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap062) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap063) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap064) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap065) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap066) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap067) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap068) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap069) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap070) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap071) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap072) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap073) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap074) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap075) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap076) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap077) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap078) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap079) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap080) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap081) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap082) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap083) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap084) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap085) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap086) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap087) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap088) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap089) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap090) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap091) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap092) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap093) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap094) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap095) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap096) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap097) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap098) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap099) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap100) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap101) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap102) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap103) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap104) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap105) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap106) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap107) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap108) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap109) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap110) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap111) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap112) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap113) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap114) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap115) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap116) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap117) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap118) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap119) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap120) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap121) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap122) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap123) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap124) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap125) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap126) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+// Routed conditional streaming put forwarding lives on each unexported
+// wrapper struct (never on exported *MeteredBackend) so embedding
+// *MeteredBackend cannot promote it while independent
+// RoutedConditionalStreamingPutBackend works even when inner omits
+// ConditionalStreamingPutBackend.
+func (w *fullMeteredBackend) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap000) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap001) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap002) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap003) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap004) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap005) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap006) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap007) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap008) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap009) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap010) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap011) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap012) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap013) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap014) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap015) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap016) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap017) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap018) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap019) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap020) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap021) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap022) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap023) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap024) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap025) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap026) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap027) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap028) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap029) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap030) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap031) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap032) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap033) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap034) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap035) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap036) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap037) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap038) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap039) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap040) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap041) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap042) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap043) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap044) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap045) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap046) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap047) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap048) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap049) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap050) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap051) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap052) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap053) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap054) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap055) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap056) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap057) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap058) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap059) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap060) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap061) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap062) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap063) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap064) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap065) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap066) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap067) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap068) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap069) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap070) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap071) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap072) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap073) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap074) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap075) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap076) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap077) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap078) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap079) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap080) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap081) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap082) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap083) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap084) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap085) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap086) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap087) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap088) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap089) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap090) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap091) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap092) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap093) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap094) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap095) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap096) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap097) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap098) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap099) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap100) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap101) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap102) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap103) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap104) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap105) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap106) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap107) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap108) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap109) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap110) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap111) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap112) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap113) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap114) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap115) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap116) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap117) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap118) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap119) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap120) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap121) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap122) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap123) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap124) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap125) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+func (w *wrap126) PutReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return w.putReaderIfAbsentRouted(ctx, key, r, size, contentType)
+}
+
+// ForwardsVerifiedRange lives on each unexported wrapper struct (never on
+// exported *MeteredBackend) so primarySupportsVerifiedRangeThroughTransparent
+// unwraps meter wrappers to inspect the inner backend's actual verified-range
+// capability (including routed-only implementations).
+func (w *fullMeteredBackend) ForwardsVerifiedRange() bool { return true }
+func (w *wrap000) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap001) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap002) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap003) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap004) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap005) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap006) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap007) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap008) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap009) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap010) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap011) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap012) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap013) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap014) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap015) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap016) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap017) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap018) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap019) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap020) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap021) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap022) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap023) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap024) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap025) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap026) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap027) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap028) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap029) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap030) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap031) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap032) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap033) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap034) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap035) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap036) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap037) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap038) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap039) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap040) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap041) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap042) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap043) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap044) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap045) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap046) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap047) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap048) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap049) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap050) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap051) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap052) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap053) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap054) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap055) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap056) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap057) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap058) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap059) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap060) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap061) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap062) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap063) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap064) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap065) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap066) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap067) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap068) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap069) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap070) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap071) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap072) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap073) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap074) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap075) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap076) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap077) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap078) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap079) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap080) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap081) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap082) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap083) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap084) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap085) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap086) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap087) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap088) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap089) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap090) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap091) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap092) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap093) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap094) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap095) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap096) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap097) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap098) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap099) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap100) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap101) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap102) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap103) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap104) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap105) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap106) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap107) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap108) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap109) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap110) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap111) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap112) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap113) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap114) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap115) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap116) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap117) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap118) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap119) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap120) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap121) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap122) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap123) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap124) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap125) ForwardsVerifiedRange() bool            { return true }
+func (w *wrap126) ForwardsVerifiedRange() bool            { return true }

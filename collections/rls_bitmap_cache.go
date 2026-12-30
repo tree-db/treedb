@@ -55,7 +55,6 @@ type rlsVectorBitmapEntry struct {
 }
 
 type rlsCachedEntry struct {
-	key            rlsCacheKey
 	collectionName string
 	textSet        *ordinalset.Set
 	vectorEntry    rlsVectorBitmapEntry
@@ -140,7 +139,12 @@ func (c *rlsTenantBitmapCache) InvalidateCollection(collectionName string) {
 			kept = append(kept, k)
 		}
 		clear(c.order[len(kept):])
-		c.order = kept
+		if len(c.entries) == 0 {
+			c.entries = nil
+			c.order = nil
+		} else {
+			c.order = kept
+		}
 		c.orderHead = 0
 		c.entriesCount.Store(int64(len(c.entries)))
 	}
@@ -154,7 +158,7 @@ func (c *rlsTenantBitmapCache) Purge() {
 		return
 	}
 	c.mu.Lock()
-	clear(c.entries)
+	c.entries = nil
 	c.order = nil
 	c.orderHead = 0
 	c.usedBytes = 0
@@ -189,8 +193,9 @@ func rlsOrdinalSetBytes(s *ordinalset.Set) uint64 {
 }
 
 func rlsTextEntryBytes(key rlsTextBitmapKey, set *ordinalset.Set) uint64 {
+	// Account for both external rlsCacheKey copies (map key + FIFO order slot).
 	return uint64(unsafe.Sizeof(rlsCachedEntry{})) +
-		uint64(unsafe.Sizeof(rlsCacheKey{})) +
+		2*uint64(unsafe.Sizeof(rlsCacheKey{})) +
 		uint64(len(key.collectionName)+len(key.indexName)+len(key.tenantID)) +
 		rlsOrdinalSetBytes(set)
 }
@@ -259,6 +264,10 @@ func (c *rlsTenantBitmapCache) evictOverflowLocked(maxBytes uint64) {
 	if c.orderHead == len(c.order) {
 		c.order = c.order[:0]
 		c.orderHead = 0
+		if len(c.entries) == 0 {
+			c.entries = nil
+			c.order = nil
+		}
 		return
 	}
 	if c.orderHead >= 64 && c.orderHead*2 >= len(c.order) {
@@ -290,8 +299,8 @@ func (c *rlsTenantBitmapCache) PutText(key rlsTextBitmapKey, set *ordinalset.Set
 	if c == nil || set == nil || key.collectionName == "" || key.tenantID == "" {
 		return false
 	}
+	ck := rlsCacheKey{domain: rlsDomainTextIndex, text: key}
 	entry := &rlsCachedEntry{
-		key:            rlsCacheKey{domain: rlsDomainTextIndex, text: key},
 		collectionName: key.collectionName,
 		textSet:        set,
 		bytes:          rlsTextEntryBytes(key, set),
@@ -301,7 +310,7 @@ func (c *rlsTenantBitmapCache) PutText(key rlsTextBitmapKey, set *ordinalset.Set
 	if key.policyGeneration != c.policyEpochs[key.collectionName] {
 		return false
 	}
-	return c.storeLocked(entry.key, entry)
+	return c.storeLocked(ck, entry)
 }
 
 // GetVector looks up an immutable vector-pack-domain visibility entry.
@@ -326,8 +335,9 @@ func (c *rlsTenantBitmapCache) PutVector(key rlsVectorBitmapKey, vecEntry rlsVec
 		return false
 	}
 	totalIDBytes, deltaBytes := rlsVectorDeltaBytes(vecEntry.onlineDeltaDocIDs)
+	// Account for both external rlsCacheKey copies (map key + FIFO order slot).
 	entryBytes := uint64(unsafe.Sizeof(rlsCachedEntry{})) +
-		uint64(unsafe.Sizeof(rlsCacheKey{})) +
+		2*uint64(unsafe.Sizeof(rlsCacheKey{})) +
 		uint64(len(key.collectionName)+len(key.indexName)+len(key.tenantID)) +
 		rlsOrdinalSetBytes(vecEntry.basePackRows) +
 		deltaBytes
@@ -338,8 +348,8 @@ func (c *rlsTenantBitmapCache) PutVector(key rlsVectorBitmapKey, vecEntry rlsVec
 		basePackRows:      vecEntry.basePackRows,
 		onlineDeltaDocIDs: cloneCompactSortedDocIDSet(vecEntry.onlineDeltaDocIDs, totalIDBytes),
 	}
+	ck := rlsCacheKey{domain: rlsDomainVectorPack, vector: key}
 	entry := &rlsCachedEntry{
-		key:            rlsCacheKey{domain: rlsDomainVectorPack, vector: key},
 		collectionName: key.collectionName,
 		vectorEntry:    compactEntry,
 		bytes:          entryBytes,
@@ -349,7 +359,7 @@ func (c *rlsTenantBitmapCache) PutVector(key rlsVectorBitmapKey, vecEntry rlsVec
 	if key.policyGeneration != c.policyEpochs[key.collectionName] {
 		return false
 	}
-	return c.storeLocked(entry.key, entry)
+	return c.storeLocked(ck, entry)
 }
 
 // UnionOrdinalSets returns the union of immutable per-tenant sets without

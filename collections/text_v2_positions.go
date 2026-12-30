@@ -687,12 +687,14 @@ func writeTextV2PositionEntriesForDocument(table memtable.Table, ordinal, genera
 // pointer-free 16-byte/entry arena (`flat`) with zero per-term Go map buckets,
 // spilling to `entries` only for out-of-order term revisits or >uint32 keys.
 type textV2PositionValidation struct {
-	postings   map[string]textV2PositionPostingValidationPartition
-	flat       []textV2PositionPostingCompact
-	fieldArena []uint32
-	curTerm    string
-	hasCurTerm bool
-	docMap     *textV2DocMapBlockValue
+	postings       map[string]textV2PositionPostingValidationPartition
+	flat           []textV2PositionPostingCompact
+	flatLive       int
+	fieldArena     []uint32
+	fieldArenaLive int
+	curTerm        string
+	hasCurTerm     bool
+	docMap         *textV2DocMapBlockValue
 }
 
 const (
@@ -803,15 +805,79 @@ func (v *textV2PositionValidation) decodeCompact(c textV2PositionPostingCompact)
 	return out
 }
 
+func shrinkTextV2Arena[T any](s []T) []T {
+	if len(s) == 0 {
+		return nil
+	}
+	if cap(s) >= 256 && len(s)*4 <= cap(s) {
+		return append(make([]T, 0, len(s)), s...)
+	}
+	return s
+}
+
 func (v *textV2PositionValidation) spillPartitionToMap(term string, partition *textV2PositionPostingValidationPartition) {
 	m := make(map[textV2PositionPostingValidationKey]textV2PositionPostingValidationEntry, max(2, int(partition.flatCount)+1))
 	if partition.flatCount > 0 {
-		slice := v.flat[partition.flatStart : partition.flatStart+partition.flatCount]
+		flatStart := int(partition.flatStart)
+		flatEnd := flatStart + int(partition.flatCount)
+		slice := v.flat[flatStart:flatEnd]
+		extraFieldWords := 0
+		var inlineProbe textV2SearchPostingValue
 		for _, c := range slice {
+			if c.flags&textV2PosFlagMultiField != 0 {
+				if fc := int(v.fieldArena[int(c.payload)]); fc > len(inlineProbe.inlineFields) {
+					extraFieldWords += fc
+				}
+			}
+		}
+		var fieldCopy []uint32
+		if extraFieldWords > 0 {
+			// Allocate one spill-owned buffer for all >4-field frequency slices
+			// so spilled map entries never alias v.fieldArena or create one heap
+			// allocation per posting.
+			fieldCopy = make([]uint32, 0, extraFieldWords)
+		}
+		firstMultiOff := len(v.fieldArena)
+		multiWords := 0
+		hasMulti := false
+		for _, c := range slice {
+			decoded := v.decodeCompact(c)
+			if len(decoded.fields) > 0 {
+				start := len(fieldCopy)
+				fieldCopy = append(fieldCopy, decoded.fields...)
+				decoded.fields = fieldCopy[start:len(fieldCopy):len(fieldCopy)]
+			}
+			if c.flags&textV2PosFlagMultiField != 0 {
+				off := int(c.payload)
+				if !hasMulti || off < firstMultiOff {
+					firstMultiOff = off
+					hasMulti = true
+				}
+				multiWords += int(v.fieldArena[off]) + 1
+				if v.fieldArenaLive > 0 {
+					v.fieldArenaLive--
+				}
+			}
 			m[textV2PositionPostingValidationKey{ordinal: uint64(c.ordinal), generation: uint64(c.generation)}] = textV2PositionPostingValidationEntry{
-				posting:   v.decodeCompact(c),
+				posting:   decoded,
 				duplicate: c.flags&textV2PosFlagDuplicate != 0,
 			}
+		}
+		wasFlatTail := flatEnd == len(v.flat)
+		v.flatLive -= int(partition.flatCount)
+		if v.flatLive <= 0 {
+			v.flatLive = 0
+			v.flat = nil
+		} else if wasFlatTail {
+			v.flat = shrinkTextV2Arena(v.flat[:flatStart])
+		}
+		if v.fieldArenaLive <= 0 {
+			v.fieldArenaLive = 0
+			v.fieldArena = nil
+		} else if hasMulti && wasFlatTail && firstMultiOff+multiWords == len(v.fieldArena) {
+			// Truncate the field arena when the spilled tail run's payloads form
+			// a contiguous suffix of v.fieldArena so repeated tail spills reuse space.
+			v.fieldArena = shrinkTextV2Arena(v.fieldArena[:firstMultiOff])
 		}
 		partition.flatStart = 0
 		partition.flatCount = 0
@@ -883,6 +949,7 @@ func (v *textV2PositionValidation) add(term string, entry textV2PostingBlockEntr
 					prevOrd := partition.ordinal
 					prevGen := partition.entry.posting.generation
 					if entry.Ordinal > prevOrd || (entry.Ordinal == prevOrd && entry.Generation > prevGen) {
+						prevFieldLen := len(v.fieldArena)
 						if c0, ok0 := v.encodeCompact(prevOrd, prevGen, partition.entry.posting); ok0 {
 							if partition.entry.duplicate {
 								c0.flags |= textV2PosFlagDuplicate
@@ -890,6 +957,13 @@ func (v *textV2PositionValidation) add(term string, entry textV2PostingBlockEntr
 							if c1, ok1 := v.encodeCompact(entry.Ordinal, entry.Generation, posting); ok1 {
 								start := uint32(len(v.flat))
 								v.flat = append(v.flat, c0, c1)
+								v.flatLive += 2
+								if c0.flags&textV2PosFlagMultiField != 0 {
+									v.fieldArenaLive++
+								}
+								if c1.flags&textV2PosFlagMultiField != 0 {
+									v.fieldArenaLive++
+								}
 								partition.flatStart = start
 								partition.flatCount = 2
 								partition.ordinal = 0
@@ -897,6 +971,7 @@ func (v *textV2PositionValidation) add(term string, entry textV2PostingBlockEntr
 								v.postings[term] = partition
 								return nil
 							}
+							v.fieldArena = v.fieldArena[:prevFieldLen]
 						}
 					}
 				}
@@ -912,6 +987,10 @@ func (v *textV2PositionValidation) add(term string, entry textV2PostingBlockEntr
 				if ordU32 > tail.ordinal || (ordU32 == tail.ordinal && genU32 > tail.generation) {
 					if c, ok := v.encodeCompact(entry.Ordinal, entry.Generation, posting); ok {
 						v.flat = append(v.flat, c)
+						v.flatLive++
+						if c.flags&textV2PosFlagMultiField != 0 {
+							v.fieldArenaLive++
+						}
 						partition.flatCount++
 						v.postings[term] = partition
 						return nil

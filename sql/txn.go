@@ -5423,6 +5423,66 @@ func countGuardExprNodes(expr Expr) (int64, bool) {
 	return count, true
 }
 
+func guardExprHasJSONPath(expr Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch n := expr.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return false
+	case *JSONPathExpr:
+		return true
+	case *BinaryExpr:
+		return guardExprHasJSONPath(n.Left) || guardExprHasJSONPath(n.Right)
+	case *UnaryExpr:
+		return guardExprHasJSONPath(n.Child)
+	case *CastExpr:
+		return guardExprHasJSONPath(n.Expr)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if guardExprHasJSONPath(a) {
+				return true
+			}
+		}
+		return false
+	case *CaseExpr:
+		if guardExprHasJSONPath(n.Operand) || guardExprHasJSONPath(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if guardExprHasJSONPath(w.Cond) || guardExprHasJSONPath(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return guardExprHasJSONPath(n.Child) || guardExprHasJSONPath(n.Low) || guardExprHasJSONPath(n.High)
+	case *InExpr:
+		if guardExprHasJSONPath(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if guardExprHasJSONPath(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return guardExprHasJSONPath(n.Child) || guardExprHasJSONPath(n.Pattern)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if guardExprHasJSONPath(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return guardExprHasJSONPath(n.Target) || guardExprHasJSONPath(n.Index)
+	default:
+		return true
+	}
+}
+
 func fromGuardHasUnsafeBindExpr(expr Expr, targetQuals, targetColSet map[string]struct{}) bool {
 	if expr == nil {
 		return false
@@ -6822,7 +6882,13 @@ func execUpdateInTx(
 										params:    cloneGuardParams(params),
 										qOpts:     qOpts,
 									}
-									if !exprReferencesFromIdent(rawGuard, targetQuals, targetColSet) {
+									if guardExprHasJSONPath(rawGuard) {
+										// Fail closed for any JSONPathExpr in an UPDATE ... FROM guard
+										// so a FROM alias matching a target JSON column name (e.g.
+										// target col v vs VALUES alias v in v->>'gate') always keeps
+										// normal join binding semantics.
+										guardOK = false
+									} else if !exprReferencesFromIdent(rawGuard, targetQuals, targetColSet) {
 										ownedGuard, okClone := cloneGuardExprOwned(rawGuard)
 										if !okClone {
 											guardOK = false

@@ -1156,36 +1156,28 @@ func TestDeltaRebase_WhereGuardMultiRowRefreshBothUpdated(t *testing.T) {
 		t.Fatalf("txDebit initial balances = (%d, %d), want (0, 0)", b1, b2)
 	}
 
-	// Pass VALUES in reverse key order (2, 1) to also exercise canonical sort.
-	execDone := make(chan error, 1)
-	var affected atomic.Int64
-	go func() {
-		res, err := txDebit.ExecContext(ctx, `UPDATE accounts SET balance = balance - v.amt FROM (VALUES (2, 10), (1, 10)) AS v(id, amt) WHERE accounts.id = v.id AND accounts.balance >= v.amt`)
-		if err != nil {
-			execDone <- err
-			return
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			execDone <- err
-			return
-		}
-		affected.Store(n)
-		execDone <- nil
-	}()
-
-	// UPDATE ... FROM (VALUES ...) restricts rebasing strictly to the initial
-	// qualifying set (matching normal RC UPDATE ... FROM semantics), so rows
-	// that failed the guard on txDebit's initial snapshot are neither locked
-	// nor admitted when txFund commits concurrently.
-	if err := txFund.Commit(); err != nil {
-		t.Fatalf("txFund Commit: %v", err)
-	}
-	if err := <-execDone; err != nil {
+	// Run txDebit's UPDATE ... FROM synchronously while txFund still holds its
+	// uncommitted writes so txDebit's statement snapshot deterministically sees
+	// balance = 0 for both rows. UPDATE ... FROM (VALUES ...) restricts rebasing
+	// strictly to the initial qualifying set (matching normal RC UPDATE ... FROM
+	// semantics), so neither row is locked or admitted.
+	res, err := txDebit.ExecContext(ctx, `UPDATE accounts SET balance = balance - v.amt FROM (VALUES (2, 10), (1, 10)) AS v(id, amt) WHERE accounts.id = v.id AND accounts.balance >= v.amt`)
+	if err != nil {
+		_ = txFund.Rollback()
 		t.Fatalf("txDebit Exec: %v", err)
 	}
-	if affected.Load() != 0 {
-		t.Fatalf("txDebit RowsAffected = %d, want 0 (initial qualifying set)", affected.Load())
+	n, err := res.RowsAffected()
+	if err != nil {
+		_ = txFund.Rollback()
+		t.Fatalf("txDebit RowsAffected err: %v", err)
+	}
+	if n != 0 {
+		_ = txFund.Rollback()
+		t.Fatalf("txDebit RowsAffected = %d, want 0 (initial qualifying set)", n)
+	}
+
+	if err := txFund.Commit(); err != nil {
+		t.Fatalf("txFund Commit: %v", err)
 	}
 
 	// Both rows must remain unlocked while txDebit is still open.
@@ -1709,6 +1701,54 @@ func TestDeltaRebase_GuardedValuesInAndLikeFromFallback(t *testing.T) {
 				t.Fatalf("%s delta rebase hits = %d, want 0", tc.name, delta)
 			}
 		})
+	}
+}
+
+func TestDeltaRebase_GuardedValuesJSONPathAliasConflictFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE jp_acc (id INT PRIMARY KEY, v JSON, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO jp_acc (id, v, balance) VALUES (1, '{"gate":"open"}', 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// Target has a JSON column named `v` with gate='open', while the VALUES
+	// source is also aliased as `v` with column `gate='closed'`. The normal
+	// join resolves v->>'gate' through the source alias (no match, 0 rows);
+	// our guard path MUST fail closed so it does not misclassify `v` as the
+	// target JSON column and take the singleGuard branch.
+	before := sqlReadCommittedDeltaRebaseHits.Load()
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE jp_acc SET balance = balance - v.amt FROM (VALUES (1, 10, 'closed')) AS v(id, amt, gate) WHERE jp_acc.id = v.id AND v->>'gate' = 'open'`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("Exec: %v", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+		t.Fatalf("JSON-path alias-conflict guard delta rebase hits = %d, want 0", delta)
+	}
+	if n != 0 {
+		t.Fatalf("RowsAffected = %d, want 0 (source alias v must win over target JSON column v)", n)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM jp_acc WHERE id = 1`).Scan(&bal); err != nil {
+		t.Fatalf("SELECT balance: %v", err)
+	}
+	if bal != 100 {
+		t.Fatalf("balance = %d, want 100", bal)
 	}
 }
 

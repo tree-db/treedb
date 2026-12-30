@@ -1012,9 +1012,13 @@ func (c *Collection) ResolveRLSPrincipal(ctx context.Context) (p Principal, poli
 	if !c.RLSEnabled() {
 		return Principal{}, RLSPolicy{}, true, nil
 	}
+	return c.resolveRLSPrincipalForMeta(ctx, c.currentMeta())
+}
+
+func (c *Collection) resolveRLSPrincipalForMeta(ctx context.Context, meta CollectionMeta) (p Principal, policy RLSPolicy, bypass bool, err error) {
 	policy = c.RLSPolicy()
 	if !policy.Enabled {
-		if c.currentMeta().RequiresRLS {
+		if meta.RequiresRLS {
 			p, ok := PrincipalFromContext(ctx)
 			if ok && p.AllowBypass {
 				return p, RLSPolicy{}, true, nil
@@ -2005,12 +2009,26 @@ func (c *Collection) getUnchecked(documentID []byte) ([]byte, error) {
 // cross-tenant documents return (dst[:0], "", false, nil) so callers treat them
 // identically to missing rows.
 func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.GetIntoWithFormat(documentID, dst)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return dst[:0], "", false, err
+		val, fmtID, found, fastErr := c.GetIntoWithFormat(documentID, dst)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return val, fmtID, found, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return dst[:0], "", false, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return dst[:0], "", false, err
+		}
 	}
 	var (
 		val   []byte
@@ -2024,7 +2042,7 @@ func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []
 		readDst = nil
 	}
 	if c != nil && c.nativeJSON != nil {
-		val, fmtID, found, err = c.nativeGetIntoWithFormat(documentID, readDst)
+		val, fmtID, found, err = c.nativeGetIntoWithFormatAccess(documentID, readDst, true)
 	} else {
 		val, found, err = c.getIntoUnchecked(documentID, readDst)
 		if err == nil {
@@ -2056,12 +2074,26 @@ func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []
 // ErrRLSMissingPrincipal, and missing or cross-tenant documents return
 // ErrNotFound so document existence is never leaked.
 func (c *Collection) GetContext(ctx context.Context, documentID []byte) ([]byte, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.Get(documentID)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return nil, err
+		out, fastErr := c.Get(documentID)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return out, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	out, found, err := c.getIntoUnchecked(documentID, nil)
 	if err != nil {

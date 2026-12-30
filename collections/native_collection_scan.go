@@ -20,6 +20,10 @@ func nativeScanNeedsReconstruct(meta CollectionMeta, typed bool) bool {
 // Native scans retain one complete cut for traversal and document resolution.
 // The original native owner has no mutable buffered writes to flush.
 func (c *Collection) nativeScanDocuments(afterID []byte, maxDocuments int, documents bool, fn func(DocumentRecord) (bool, error)) (truncated bool, resultErr error) {
+	return c.nativeScanDocumentsWithAccess(afterID, maxDocuments, documents, c.privateStagingLease != nil, nil, fn)
+}
+
+func (c *Collection) nativeScanDocumentsWithAccess(afterID []byte, maxDocuments int, documents, allowRequiresRLS bool, validateCaptured func(CollectionMeta) error, fn func(DocumentRecord) (bool, error)) (truncated bool, resultErr error) {
 	if maxDocuments <= 0 {
 		return false, errors.New("collections: max documents must be positive")
 	}
@@ -29,11 +33,21 @@ func (c *Collection) nativeScanDocuments(afterID []byte, maxDocuments int, docum
 	if c.manager.isClosing() {
 		return false, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, allowRequiresRLS)
 	if err != nil {
+		if errors.Is(err, ErrRLSMissingPrincipal) {
+			return false, ErrRLSMissingPrincipal
+		}
 		return false, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
+	if validateCaptured != nil {
+		if err := validateCaptured(read.meta); err != nil {
+			return false, err
+		}
+	} else if !allowRequiresRLS && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	return read.scanDocuments(afterID, maxDocuments, documents, fn)
 }
 
@@ -151,6 +165,10 @@ func (r *NativeJSONRead) scanDocuments(afterID []byte, maxDocuments int, documen
 // per-row key/value cloning. The callback runs while r.mu is held and must not
 // mutate or retain the borrowed slices or reenter Collection.
 func (c *Collection) nativeScanBorrowedDocuments(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
+	return c.nativeScanBorrowedDocumentsWithAccess(afterID, maxDocuments, c.privateStagingLease != nil, fn)
+}
+
+func (c *Collection) nativeScanBorrowedDocumentsWithAccess(afterID []byte, maxDocuments int, allowRequiresRLS bool, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
 	if maxDocuments <= 0 {
 		return false, errors.New("collections: max documents must be positive")
 	}
@@ -160,11 +178,17 @@ func (c *Collection) nativeScanBorrowedDocuments(afterID []byte, maxDocuments in
 	if c.manager.isClosing() {
 		return false, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, allowRequiresRLS)
 	if err != nil {
+		if errors.Is(err, ErrRLSMissingPrincipal) {
+			return false, ErrRLSMissingPrincipal
+		}
 		return false, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
+	if !allowRequiresRLS && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	return read.scanBorrowedDocuments(afterID, maxDocuments, fn)
 }
 
@@ -427,11 +451,17 @@ func (c *Collection) nativeScanDocumentIDsPhysical(maxEntries int, fn func([]byt
 	if c.manager.isClosing() {
 		return 0, false, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil)
 	if err != nil {
+		if errors.Is(err, ErrRLSMissingPrincipal) {
+			return 0, false, ErrRLSMissingPrincipal
+		}
 		return 0, false, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, read.Close()) }()
+	if c.privateStagingLease == nil && c.RLSEnabled() {
+		return 0, false, ErrRLSMissingPrincipal
+	}
 	return read.scanDocumentIDsPhysical(maxEntries, fn)
 }
 

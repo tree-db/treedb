@@ -675,18 +675,26 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, docume
 }
 
 func (c *Collection) nativeGetInto(id, dst []byte) ([]byte, bool, error) {
-	value, _, found, err := c.nativeGetIntoWithFormat(id, dst)
+	return c.nativeGetIntoWithAccess(id, dst, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeGetIntoWithAccess(id, dst []byte, allowRequiresRLS bool) ([]byte, bool, error) {
+	value, _, found, err := c.nativeGetIntoWithFormatAccess(id, dst, allowRequiresRLS)
 	return value, found, err
 }
 
 func (c *Collection) nativeGetIntoWithFormat(id, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	return c.nativeGetIntoWithFormatAccess(id, dst, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeGetIntoWithFormatAccess(id, dst []byte, allowRequiresRLS bool) ([]byte, DocumentFormat, bool, error) {
 	if c.manager.isClosing() {
 		return dst[:0], "", false, backenddb.ErrClosed
 	}
 	if len(id) == 0 {
 		return dst[:0], "", false, errors.New("collections: document id cannot be empty")
 	}
-	value, format, err := c.nativeJSON.getIntoWithFormatAndLeaseAndRLS(c.name, id, dst, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
+	value, format, err := c.nativeJSON.getIntoWithFormatAndLeaseAndRLS(c.name, id, dst, c.privateStagingLease, allowRequiresRLS)
 	if errors.Is(err, ErrRLSMissingPrincipal) {
 		return dst[:0], format, false, ErrRLSMissingPrincipal
 	}

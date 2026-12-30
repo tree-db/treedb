@@ -14407,12 +14407,14 @@ func collectionMetaSchemaFingerprint(meta CollectionMeta) ([32]byte, error) {
 		return zero, err
 	}
 	rawMeta, err := json.Marshal(collectionMetaDisk{
-		Version:       encodedCollectionMetaVersion(normalized),
-		Name:          normalized.Name,
-		Options:       normalized.Options,
-		Indexes:       normalized.Indexes,
-		VectorIndexes: normalized.VectorIndexes,
-		TextIndexes:   normalized.TextIndexes,
+		Version:        encodedCollectionMetaVersion(normalized),
+		Name:           normalized.Name,
+		Options:        normalized.Options,
+		Indexes:        normalized.Indexes,
+		VectorIndexes:  normalized.VectorIndexes,
+		TextIndexes:    normalized.TextIndexes,
+		PrivateStaging: normalized.PrivateStaging,
+		RequiresRLS:    normalized.RequiresRLS,
 	})
 	if err != nil {
 		return zero, err
@@ -14430,12 +14432,14 @@ func legacyCatalogSchemaFingerprint(cat *collectionCatalog) ([32]byte, error) {
 		return zero, err
 	}
 	rawMeta, err := json.Marshal(collectionMetaDisk{
-		Version:       encodedCollectionMetaVersion(normalized),
-		Name:          normalized.Name,
-		Options:       normalized.Options,
-		Indexes:       normalized.Indexes,
-		VectorIndexes: normalized.VectorIndexes,
-		TextIndexes:   normalized.TextIndexes,
+		Version:        encodedCollectionMetaVersion(normalized),
+		Name:           normalized.Name,
+		Options:        normalized.Options,
+		Indexes:        normalized.Indexes,
+		VectorIndexes:  normalized.VectorIndexes,
+		TextIndexes:    normalized.TextIndexes,
+		PrivateStaging: normalized.PrivateStaging,
+		RequiresRLS:    normalized.RequiresRLS,
 	})
 	if err != nil {
 		return zero, err
@@ -14492,12 +14496,14 @@ func legacyCatalogFingerprint(cat *collectionCatalog) ([32]byte, error) {
 		return zero, err
 	}
 	rawMeta, err := json.Marshal(collectionMetaDisk{
-		Version:       encodedCollectionMetaVersion(normalized),
-		Name:          normalized.Name,
-		Options:       normalized.Options,
-		Indexes:       normalized.Indexes,
-		VectorIndexes: normalized.VectorIndexes,
-		TextIndexes:   normalized.TextIndexes,
+		Version:        encodedCollectionMetaVersion(normalized),
+		Name:           normalized.Name,
+		Options:        normalized.Options,
+		Indexes:        normalized.Indexes,
+		VectorIndexes:  normalized.VectorIndexes,
+		TextIndexes:    normalized.TextIndexes,
+		PrivateStaging: normalized.PrivateStaging,
+		RequiresRLS:    normalized.RequiresRLS,
 	})
 	if err != nil {
 		return zero, err

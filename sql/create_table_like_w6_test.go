@@ -422,6 +422,31 @@ func TestCreateTableLikeFailClosedW6(t *testing.T) {
 	createTableLikeExec(t, db, `CREATE TABLE fc_doc_src (s TEXT) ENGINE = document`)
 	createTableLikeExec(t, db, `CREATE VIEW fc_view AS SELECT id, v FROM fc_src`)
 
+	// SQL-created unconstrained document tables persist DeclaredColumnTypes, so
+	// CREATE TABLE ... LIKE recovers column types and succeeds.
+	createTableLikeExec(t, db, `CREATE TABLE fc_doc_like (LIKE fc_doc_src) ENGINE = document`)
+	createTableLikeExec(t, db, `INSERT INTO fc_doc_like (s) VALUES ('hello')`)
+	var gotDocVal string
+	if err := db.QueryRow(`SELECT s FROM fc_doc_like`).Scan(&gotDocVal); err != nil {
+		t.Fatalf("SELECT s FROM fc_doc_like: %v", err)
+	}
+	if gotDocVal != "hello" {
+		t.Fatalf("fc_doc_like s=%q, want %q", gotDocVal, "hello")
+	}
+
+	// Legacy unconstrained document catalogs without DeclaredColumnTypes must
+	// still fail closed with ErrUnsupportedSQL.
+	legacyCols := []string{"s"}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "fc_doc_legacy_untyped",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DeclaredColumns: &legacyCols,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(fc_doc_legacy_untyped): %v", err)
+	}
+
 	// Missing source relation -> ErrCollectionNotFound + PG message.
 	if _, err := db.Exec(`CREATE TABLE fc_missing (LIKE no_such_table)`); !errors.Is(err, collections.ErrCollectionNotFound) {
 		t.Fatalf("LIKE missing table: want ErrCollectionNotFound, got %v", err)
@@ -432,7 +457,7 @@ func TestCreateTableLikeFailClosedW6(t *testing.T) {
 	// Unsupported variants must fail closed with ErrUnsupportedSQL.
 	unsupported := []string{
 		`CREATE TABLE fc_v (LIKE fc_view)`,
-		`CREATE TABLE fc_doc_like (LIKE fc_doc_src)`,
+		`CREATE TABLE fc_doc_legacy_like (LIKE fc_doc_legacy_untyped)`,
 		`CREATE TABLE fc_ident (LIKE fc_src INCLUDING IDENTITY)`,
 		`CREATE GLOBAL TEMP TABLE fc_global (id INT)`,
 	}

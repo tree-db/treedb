@@ -27812,31 +27812,49 @@ func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.
 }
 
 func (c *Collection) cachedCatalogForOneShotRead(p *pager.Pager, systemRoot, commitSeq uint64) *collectionCatalog {
-	if c == nil || p == nil || systemRoot == 0 || c.privateStagingLease != nil {
+	catalog, err := c.cachedCatalogForOneShotReadWithAccess(p, systemRoot, commitSeq, false)
+	if err != nil {
 		return nil
+	}
+	return catalog
+}
+
+func (c *Collection) cachedCatalogForOneShotReadWithAccess(p *pager.Pager, systemRoot, commitSeq uint64, allowRequiresRLS bool) (*collectionCatalog, error) {
+	if c == nil || p == nil || systemRoot == 0 || c.privateStagingLease != nil {
+		return nil, nil
+	}
+	checkOneShot := func(catalog *collectionCatalog) (*collectionCatalog, error) {
+		if catalog == nil {
+			return nil, nil
+		}
+		if catalog.meta.PrivateStaging {
+			return nil, nil
+		}
+		if catalog.meta.RequiresRLS && !allowRequiresRLS {
+			return nil, ErrRLSMissingPrincipal
+		}
+		return catalog, nil
 	}
 	if cached := c.catalogCache.Load(); cached != nil &&
 		cached.pager == p &&
 		cached.systemRoot == systemRoot &&
 		cached.commitSeq == commitSeq {
-		if cached.catalog != nil && cached.catalog.meta.PrivateStaging {
-			return nil
-		}
-		return cached.catalog
+		return checkOneShot(cached.catalog)
 	}
 	if domain := c.writeDomain; domain != nil {
 		if cached := domain.catalogCache.Load(); cached != nil &&
 			cached.pager == p &&
 			cached.systemRoot == systemRoot &&
 			cached.commitSeq == commitSeq {
-			if cached.catalog != nil && cached.catalog.meta.PrivateStaging {
-				return nil
+			visible, err := checkOneShot(cached.catalog)
+			if err != nil || visible == nil {
+				return nil, err
 			}
 			c.catalogCache.Store(cached)
-			return cached.catalog
+			return visible, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (c *Collection) cachedCatalogForState(p *pager.Pager, systemRoot, commitSeq uint64) *collectionCatalog {
@@ -27871,6 +27889,10 @@ func (c *Collection) cachedCatalogForSnapshot(snap *backenddb.Snapshot) *collect
 }
 
 func (c *Collection) catalogForSnapshotWithOptions(snap *backenddb.Snapshot, writeDomainLocked, enforcePrivateStaging bool) (*collectionCatalog, error) {
+	return c.catalogForSnapshotWithAccess(snap, writeDomainLocked, enforcePrivateStaging, true)
+}
+
+func (c *Collection) catalogForSnapshotWithAccess(snap *backenddb.Snapshot, writeDomainLocked, enforcePrivateStaging, allowRequiresRLS bool) (*collectionCatalog, error) {
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
@@ -27879,18 +27901,20 @@ func (c *Collection) catalogForSnapshotWithOptions(snap *backenddb.Snapshot, wri
 	commitSeq := snapshotCommitSeq(snap)
 
 	checkVisible := func(catalog *collectionCatalog) (*collectionCatalog, error) {
-		if !enforcePrivateStaging || catalog == nil {
-			return catalog, nil
-		}
-		if !catalog.meta.PrivateStaging && (c == nil || c.privateStagingLease == nil) {
-			return catalog, nil
-		}
-		allowed, err := c.allowsLegacyPrivateStagingCatalog(snap, catalog)
-		if err != nil {
-			return nil, err
-		}
-		if !allowed {
+		if catalog == nil {
 			return nil, nil
+		}
+		if enforcePrivateStaging && (catalog.meta.PrivateStaging || (c != nil && c.privateStagingLease != nil)) {
+			allowed, err := c.allowsLegacyPrivateStagingCatalog(snap, catalog)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				return nil, nil
+			}
+		}
+		if !allowRequiresRLS && catalog.meta.RequiresRLS && (c == nil || c.privateStagingLease == nil) {
+			return nil, ErrRLSMissingPrincipal
 		}
 		return catalog, nil
 	}
@@ -29819,7 +29843,7 @@ func (c *Collection) Get(documentID []byte) ([]byte, error) {
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
 	}
-	out, found, err := c.getIntoUnchecked(documentID, nil)
+	out, found, err := c.getIntoWithAccess(documentID, nil, c != nil && c.privateStagingLease != nil)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -29954,10 +29978,11 @@ func (c *Collection) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, D
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return dst[:0], "", false, ErrPrimaryKeyIndexOmitted
 	}
+	allowRequiresRLS := c != nil && c.privateStagingLease != nil
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeGetIntoWithFormat(documentID, dst)
+		return c.nativeGetIntoWithFormatAccess(documentID, dst, allowRequiresRLS)
 	}
-	val, found, err := c.getIntoUnchecked(documentID, dst)
+	val, found, err := c.getIntoWithAccess(documentID, dst, allowRequiresRLS)
 	if err != nil {
 		return val, "", false, err
 	}
@@ -29968,7 +29993,7 @@ func (c *Collection) GetInto(documentID []byte, dst []byte) ([]byte, bool, error
 	if c.RLSEnabled() {
 		return dst[:0], false, ErrRLSMissingPrincipal
 	}
-	return c.getIntoUnchecked(documentID, dst)
+	return c.getIntoWithAccess(documentID, dst, c != nil && c.privateStagingLease != nil)
 }
 
 var emptyCollectionDocBytes = []byte{}
@@ -30843,11 +30868,15 @@ func (c *Collection) collectBufferedDocumentsManyAndPinSnapshotLocked(
 }
 
 func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bool, error) {
+	return c.getIntoWithAccess(documentID, dst, true)
+}
+
+func (c *Collection) getIntoWithAccess(documentID []byte, dst []byte, allowRequiresRLS bool) ([]byte, bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return dst[:0], false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeGetInto(documentID, dst)
+		return c.nativeGetIntoWithAccess(documentID, dst, allowRequiresRLS)
 	}
 	if c == nil {
 		return dst[:0], false, errCollectionNil
@@ -30858,7 +30887,7 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 	if len(documentID) == 0 {
 		return dst[:0], false, errors.New("collections: document id cannot be empty")
 	}
-	if value, buffered, found, err := c.getBufferedDocumentInto(documentID, dst); err != nil {
+	if value, buffered, found, err := c.getBufferedDocumentIntoWithAccess(documentID, dst, allowRequiresRLS); err != nil {
 		return dst[:0], false, err
 	} else if buffered {
 		c.db.NotifyForegroundRead()
@@ -30875,7 +30904,10 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 			needFallback = true
 			return nil
 		}
-		catalog := c.cachedCatalogForOneShotRead(view.Pager(), state.SystemRootPageID, state.CommitSeq)
+		catalog, accessErr := c.cachedCatalogForOneShotReadWithAccess(view.Pager(), state.SystemRootPageID, state.CommitSeq, allowRequiresRLS)
+		if accessErr != nil {
+			return accessErr
+		}
 		if catalog == nil ||
 			catalog.nativeText != nil ||
 			columnStoreCanReconstructDocument(catalog.meta) ||
@@ -30902,7 +30934,7 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 		return dst[:0], false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		return dst[:0], false, err
 	}
@@ -30932,6 +30964,10 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 }
 
 func (c *Collection) getBufferedDocumentInto(documentID []byte, dst []byte) ([]byte, bool, bool, error) {
+	return c.getBufferedDocumentIntoWithAccess(documentID, dst, true)
+}
+
+func (c *Collection) getBufferedDocumentIntoWithAccess(documentID []byte, dst []byte, allowRequiresRLS bool) ([]byte, bool, bool, error) {
 	if c == nil || c.writeDomain == nil {
 		return nil, false, false, nil
 	}
@@ -30947,6 +30983,10 @@ func (c *Collection) getBufferedDocumentInto(documentID []byte, dst []byte) ([]b
 	meta := domain.meta
 	if meta.Name == "" {
 		meta = c.currentMeta()
+	}
+	if !allowRequiresRLS && meta.RequiresRLS && c.privateStagingLease == nil {
+		domain.mu.RUnlock()
+		return nil, false, false, ErrRLSMissingPrincipal
 	}
 	needsColumnDocumentIndex := bufferedNonColumnJSONNeedsReconstruction(meta) && pendingBufferedColumnDocumentIndexNeedsBuildLocked(domain)
 	if (domain.primaryRunIndex == nil && hasBufferedPrimaryRootRuns(domain, c.currentMeta().Name)) || needsColumnDocumentIndex {
@@ -33791,10 +33831,14 @@ func (c *Collection) ScanDocumentIDsFunc(maxDocuments int, fn func([]byte) (bool
 	if c != nil && c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.scanDocumentIDsFuncUnchecked(maxDocuments, fn)
+	return c.scanDocumentIDsFuncWithAccess(maxDocuments, fn, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]byte) (bool, error)) (bool, error) {
+	return c.scanDocumentIDsFuncWithAccess(maxDocuments, fn, true)
+}
+
+func (c *Collection) scanDocumentIDsFuncWithAccess(maxDocuments int, fn func([]byte) (bool, error), allowRequiresRLS bool) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
@@ -33802,7 +33846,7 @@ func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]by
 		if fn == nil {
 			return false, errors.New("collections: scan callback is nil")
 		}
-		return c.nativeScanDocuments(nil, maxDocuments, false, func(record DocumentRecord) (bool, error) { return fn(record.ID) })
+		return c.nativeScanDocumentsWithAccess(nil, maxDocuments, false, allowRequiresRLS, nil, func(record DocumentRecord) (bool, error) { return fn(record.ID) })
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -33824,12 +33868,15 @@ func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]by
 		return false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		return false, err
 	}
 	if catalog == nil {
 		return false, errCollectionNotFound
+	}
+	if !allowRequiresRLS && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
 	}
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), nil, nil, false)
 	if err != nil {
@@ -33904,12 +33951,15 @@ func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte)
 		return 0, false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, c.privateStagingLease != nil)
 	if err != nil {
 		return 0, false, err
 	}
 	if catalog == nil {
 		return 0, false, errCollectionNotFound
+	}
+	if c.privateStagingLease == nil && c.RLSEnabled() {
+		return 0, false, ErrRLSMissingPrincipal
 	}
 	rootName := collectionPrimaryRootName(catalog.meta.Name)
 	if maxEntries == 0 {
@@ -33955,11 +34005,13 @@ func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte)
 // calls fn for primary collection records until maxDocuments is reached, the
 // collection is exhausted, or fn returns false. The returned boolean is true
 // only when additional documents were present beyond the maxDocuments limit.
+var errScanRLSPolicyChanged = errors.New("collections: rls policy changed during scan capture")
+
 func (c *Collection) ScanDocumentsFunc(maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.scanDocumentsFunc(nil, maxDocuments, fn, false)
+	return c.scanDocumentsFuncWithAccess(nil, maxDocuments, fn, false, false, c != nil && c.privateStagingLease != nil, nil)
 }
 
 // ScanDocumentsAfterFunc is the bounded cursor form of ScanDocumentsFunc.
@@ -33968,7 +34020,7 @@ func (c *Collection) ScanDocumentsAfterFunc(afterID []byte, maxDocuments int, fn
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.scanDocumentsFunc(afterID, maxDocuments, fn, false)
+	return c.scanDocumentsFuncWithAccess(afterID, maxDocuments, fn, false, false, c != nil && c.privateStagingLease != nil, nil)
 }
 
 // ScanDocumentsAfterFuncContext is the context- and RLS-aware bounded cursor
@@ -33983,17 +34035,50 @@ func (c *Collection) ScanDocumentsAfterFuncContext(ctx context.Context, afterID 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	p, policy, bypassRLS, err := c.ResolveRLSPrincipal(ctx)
+	_, policy, bypassRLS, err := c.ResolveRLSPrincipal(ctx)
 	if err != nil {
 		return false, err
 	}
+	principalFromCtx, hasPrincipal := PrincipalFromContext(ctx)
+	explicitBypass := hasPrincipal && principalFromCtx.AllowBypass
 	if !policy.Enabled || bypassRLS {
-		return c.scanDocumentsFunc(afterID, maxDocuments, func(rec DocumentRecord) (bool, error) {
+		allowRequiresRLS := c.privateStagingLease != nil || explicitBypass
+		validateCaptured := func(capturedMeta CollectionMeta) error {
+			if explicitBypass || c.privateStagingLease != nil {
+				return nil
+			}
+			_, livePolicy, liveBypass, liveErr := c.resolveRLSPrincipalForMeta(ctx, capturedMeta)
+			if liveErr != nil {
+				return liveErr
+			}
+			if livePolicy.Enabled && !liveBypass {
+				return errScanRLSPolicyChanged
+			}
+			return nil
+		}
+		trunc, scanErr := c.scanDocumentsFuncWithAccess(afterID, maxDocuments, func(rec DocumentRecord) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
 			return fn(rec)
-		}, false)
+		}, false, false, allowRequiresRLS, validateCaptured)
+		if !errors.Is(scanErr, errScanRLSPolicyChanged) {
+			return trunc, scanErr
+		}
+		// Policy became active concurrently before capture; resolve and enter
+		// the RLS-filtered scan path below without delivering unfiltered rows.
+		_, _, bypassRLS, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return false, err
+		}
+		if bypassRLS {
+			return c.scanDocumentsFuncWithAccess(afterID, maxDocuments, func(rec DocumentRecord) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				return fn(rec)
+			}, false, false, true, nil)
+		}
 	}
 	emitted := 0
 	truncated := false
@@ -34001,18 +34086,28 @@ func (c *Collection) ScanDocumentsAfterFuncContext(ctx context.Context, afterID 
 	for {
 		batchCount := 0
 		var lastID []byte
-		pageTrunc, scanErr := c.scanDocumentsFunc(curAfter, maxDocuments, func(rec DocumentRecord) (bool, error) {
+		var activePrincipal Principal
+		var activePolicy RLSPolicy
+		var activeBypass bool
+		validateCaptured := func(capturedMeta CollectionMeta) error {
+			var resolveErr error
+			activePrincipal, activePolicy, activeBypass, resolveErr = c.resolveRLSPrincipalForMeta(ctx, capturedMeta)
+			return resolveErr
+		}
+		pageTrunc, scanErr := c.scanDocumentsFuncWithAccess(curAfter, maxDocuments, func(rec DocumentRecord) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
 			batchCount++
 			lastID = bytes.Clone(rec.ID)
-			allowed, rErr := c.CheckRLSRead(ctx, p, policy, rec.Document)
-			if rErr != nil {
-				return false, rErr
-			}
-			if !allowed {
-				return true, nil
+			if !activeBypass && activePolicy.Enabled {
+				allowed, rErr := c.CheckRLSRead(ctx, activePrincipal, activePolicy, rec.Document)
+				if rErr != nil {
+					return false, rErr
+				}
+				if !allowed {
+					return true, nil
+				}
 			}
 			if emitted >= maxDocuments {
 				truncated = true
@@ -34020,7 +34115,7 @@ func (c *Collection) ScanDocumentsAfterFuncContext(ctx context.Context, afterID 
 			}
 			emitted++
 			return fn(rec)
-		}, false)
+		}, false, false, true, validateCaptured)
 		if scanErr != nil {
 			return false, scanErr
 		}
@@ -34036,11 +34131,15 @@ func (c *Collection) scanDocumentsFunc(afterID []byte, maxDocuments int, fn func
 }
 
 func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked bool) (bool, error) {
+	return c.scanDocumentsFuncWithAccess(afterID, maxDocuments, fn, admissionLocked, vectorMutationLocked, true, nil)
+}
+
+func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked, allowRequiresRLS bool, validateCaptured func(CollectionMeta) error) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeScanDocuments(afterID, maxDocuments, true, fn)
+		return c.nativeScanDocumentsWithAccess(afterID, maxDocuments, true, allowRequiresRLS, validateCaptured, fn)
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -34072,12 +34171,19 @@ func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, ma
 		return false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		return false, err
 	}
 	if catalog == nil {
 		return false, errCollectionNotFound
+	}
+	if validateCaptured != nil {
+		if err := validateCaptured(catalog.meta); err != nil {
+			return false, err
+		}
+	} else if !allowRequiresRLS && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
 	}
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), afterID, nil, false)
 	if err != nil {

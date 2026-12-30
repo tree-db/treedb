@@ -2824,19 +2824,16 @@ func likeColumnDefFromDeclaredSQLType(colName, declType string) ColumnDef {
 func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause, srcUserTypes map[string]string) ([]ColumnDef, error) {
 	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
 	if meta.Options.RowSchema == nil && collections.InferCollectionEngine(meta) == collections.EngineDocument {
-		if meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0 {
-			if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
-				return nil, fmt.Errorf("%w: CREATE TABLE ... LIKE document table %q with declared columns is not supported (column types are not persisted on ENGINE = document)", ErrUnsupportedSQL, meta.Name)
-			}
-			return nil, nil
-		}
 		orderedCols := documentDeclaredAndConstrainedColumns(meta)
 		if len(orderedCols) == 0 {
 			return nil, nil
 		}
-		dcByName := make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
-		for _, cc := range meta.Options.DocumentConstraints.Columns {
-			dcByName[cc.Name] = cc
+		var dcByName map[string]collections.DocumentColumnConstraint
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			dcByName = make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				dcByName[cc.Name] = cc
+			}
 		}
 		cols := make([]ColumnDef, 0, len(orderedCols))
 		for _, colName := range orderedCols {

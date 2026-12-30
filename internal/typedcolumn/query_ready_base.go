@@ -836,7 +836,7 @@ func (p *QueryReadyBaseStreamingPlan) EmitToReadWriterAt(rw interface {
 		// Record lightweight dictionary metadata for Phase 2 without retaining image bytes.
 		meta := streamPartDictMeta{imageOffset: expected.imageOffset}
 		if descSec, derr := parsed.singleSection(ColumnPartImageSectionDescriptor); derr == nil {
-			_, descCols, cerr := decodeColumnPartDescriptorSection(input.Image.Bytes[descSec.Offset : descSec.Offset+descSec.Length])
+			_, descCols, cerr := DecodeColumnPartDescriptorImageSection(descSec, input.Image.Bytes[descSec.Offset:descSec.Offset+descSec.Length])
 			if cerr != nil {
 				return cerr
 			}

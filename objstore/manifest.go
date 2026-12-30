@@ -736,12 +736,31 @@ func primarySupportsVerifiedRangeWithSeen(cur Backend, seenFailover map[*Failove
 // SelfVerifyingRangeBackend or b does not inherit VerifiedRangeBackend through
 // an opaque embedded struct.
 func unroutedVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
+	return unroutedVerifiedRangeBackendWithDepth(b, 0)
+}
+
+func unroutedVerifiedRangeBackendWithDepth(b Backend, depth int) (VerifiedRangeBackend, bool) {
 	if b == nil {
 		return nil, false
 	}
 	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
 		vr, hasVR := b.(VerifiedRangeBackend)
 		return vr, hasVR
+	}
+	if uw, ok := b.(transparentBackendUnwrapper); ok {
+		if depth >= maxBackendUnwrapDepth {
+			return nil, false
+		}
+		if fwd, ok := b.(interface{ ForwardsVerifiedRange() bool }); ok && fwd.ForwardsVerifiedRange() {
+			vr, hasVR := b.(VerifiedRangeBackend)
+			if !hasVR {
+				return nil, false
+			}
+			if _, innerOK := unroutedVerifiedRangeBackendWithDepth(uw.UnwrapTransparentBackend(), depth+1); innerOK {
+				return vr, true
+			}
+			return nil, false
+		}
 	}
 	if canUseUnroutedOptionalMethod(b, verifiedRangeBackendType) {
 		vr, hasVR := b.(VerifiedRangeBackend)
@@ -776,12 +795,7 @@ func isVerifiedRangeBackendForVerify(b Backend) (VerifiedRangeBackend, bool) {
 	if vr, ok := isKnownVerifiedRangeBackend(b); ok {
 		return vr, true
 	}
-	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
-		if vr, ok := b.(VerifiedRangeBackend); ok {
-			return vr, true
-		}
-	}
-	return nil, false
+	return unroutedVerifiedRangeBackend(b)
 }
 
 func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr VerifiedRangeBackend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, requireETag bool) (string, error) {

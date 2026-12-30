@@ -2692,7 +2692,7 @@ func (b *vrOnlyRoutedGWE) GetRange(ctx context.Context, key string, offset, leng
 	return b.inner.GetRange(ctx, key, offset, length)
 }
 func (b *vrOnlyRoutedGWE) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
-	return b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	return objstore.RangeResponse{}, errors.ErrUnsupported
 }
 func (b *vrOnlyRoutedGWE) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
 	return b.inner.Stat(ctx, key)

@@ -581,10 +581,37 @@ func (r *rangeSource) acquire(replicaPath string) (*baseVerifyFlight, bool) {
 }
 
 func (r *rangeSource) finish(replicaPath string, fl *baseVerifyFlight, err error, callerCanceled bool, strongETag string) {
+	normETag := ""
+	if err == nil && strongETag != "" && isStrongETag(strongETag) {
+		normETag = normalizeETag(strongETag)
+		r.etagMu.Lock()
+		if r.mode == rangeModeRaw && r.failover == nil {
+			err = errors.ErrUnsupported
+			normETag = ""
+		} else if r.failover == nil && r.weakETag != "" {
+			err = fmt.Errorf("%w: weak ETag %q replaced by %q for %q", ErrRemoteSnapshotStale, r.weakETag, normETag, r.key)
+			normETag = ""
+		} else {
+			pinned := r.replicaPins[replicaPath]
+			if pinned == "" {
+				if r.replicaPins == nil {
+					r.replicaPins = make(map[string]string, 2)
+				}
+				r.replicaPins[replicaPath] = normETag
+				r.mode = rangeModeVerified
+			} else if !etagsMatch(normETag, pinned) {
+				err = fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, pinned, normETag, r.key)
+				normETag = ""
+			} else {
+				r.mode = rangeModeVerified
+			}
+		}
+		r.etagMu.Unlock()
+	}
 	r.baseVerifyMu.Lock()
 	fl.err = err
 	fl.callerCanceled = callerCanceled
-	fl.strongETag = strongETag
+	fl.strongETag = normETag
 	if r.baseVerifyFlights[replicaPath] == fl {
 		delete(r.baseVerifyFlights, replicaPath)
 	}
@@ -772,6 +799,18 @@ func (r *rangeSource) readDirectDigestVerified(ctx context.Context, startOff, fe
 		if checkValidatorConflict() {
 			return nil, fmt.Errorf("%w: weak ETag mismatch for %q", ErrRemoteSnapshotStale, r.key)
 		}
+		if expectedWeakETag == "" {
+			if pinned := r.pinForReplica(replicaPath); isStrongETag(pinned) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				resp, rerr := readRangeVerifiedBackend(ctx, r.backend, r.key, startOff, fetchLen, r.size, pinned)
+				if rerr != nil {
+					return nil, rerr
+				}
+				return resp.Data, nil
+			}
+		}
 		if r.canRetain() {
 			if cached, ok := r.tryCache(startOff, fetchLen); ok {
 				return cached, nil
@@ -785,6 +824,19 @@ func (r *rangeSource) readDirectDigestVerified(ctx context.Context, startOff, fe
 			if checkValidatorConflict() {
 				r.finish(replicaPath, fl, nil, false, "")
 				return nil, fmt.Errorf("%w: weak ETag mismatch for %q", ErrRemoteSnapshotStale, r.key)
+			}
+			if expectedWeakETag == "" {
+				if pinned := r.pinForReplica(replicaPath); isStrongETag(pinned) {
+					r.finish(replicaPath, fl, nil, false, "")
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					resp, rerr := readRangeVerifiedBackend(ctx, r.backend, r.key, startOff, fetchLen, r.size, pinned)
+					if rerr != nil {
+						return nil, rerr
+					}
+					return resp.Data, nil
+				}
 			}
 			if r.canRetain() {
 				if cached, ok := r.tryCache(startOff, fetchLen); ok {

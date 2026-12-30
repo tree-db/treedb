@@ -10106,3 +10106,318 @@ func TestCachedRangeReaderAt_DirectUnpinnedStrongETagVerifiesSHA256BeforeAdoptio
 		}
 	})
 }
+
+// explicitUnmarkedCondVRBackend implements ConditionalBackend and an explicit,
+// non-promoted VerifiedRangeBackend.GetRangeVerified without implementing
+// SelfVerifyingRangeBackend, GetWithETagBackend, or streaming helpers.
+type explicitUnmarkedCondVRBackend struct {
+	inner            *MemoryBackend
+	force412Once     atomic.Bool
+	getRangeVerCalls atomic.Int64
+}
+
+func (b *explicitUnmarkedCondVRBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *explicitUnmarkedCondVRBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *explicitUnmarkedCondVRBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *explicitUnmarkedCondVRBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *explicitUnmarkedCondVRBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	if strings.Contains(key, "value-l255-000001.log") && b.force412Once.CompareAndSwap(true, false) {
+		// Simulate a concurrent winner having just written identical bytes.
+		if err := b.inner.Put(ctx, key, data, ct); err != nil {
+			return "", err
+		}
+		return "", ErrPreconditionFailed
+	}
+	return b.inner.PutIfAbsent(ctx, key, data, ct)
+}
+func (b *explicitUnmarkedCondVRBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+func (b *explicitUnmarkedCondVRBackend) GetRangeVerified(ctx context.Context, key string, off, n, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.getRangeVerCalls.Add(1)
+	return b.inner.GetRangeVerified(ctx, key, off, n, expectedSize, expectedETag)
+}
+
+func TestStageIncrementalSnapshot_ExplicitUnmarkedVerifiedRangeBackend(t *testing.T) {
+	ctx := context.Background()
+	segData := make([]byte, 128<<10)
+	for i := range segData {
+		segData[i] = byte((i*17 + 5) & 0xff)
+	}
+	segSHA := sha256HexBytes(segData)
+	idxData := []byte("idx-unmarked-vr")
+	idxSHA := sha256HexBytes(idxData)
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	inv := &SnapshotInventory{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		Files: []SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+
+	// 1. 412 race during StageIncrementalSnapshot verifies winning identical object via explicit GetRangeVerified.
+	t.Run("412_race_uses_explicit_get_range_verified", func(t *testing.T) {
+		b := &explicitUnmarkedCondVRBackend{inner: NewMemoryBackend()}
+		b.force412Once.Store(true)
+		m, err := StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-unmarked-412",
+			Inventory:   inv,
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot 412 race: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || !isStrongETag(m.RemoteSegments[0].ETag) {
+			t.Fatalf("unexpected RemoteSegments: %+v", m.RemoteSegments)
+		}
+		if b.getRangeVerCalls.Load() == 0 {
+			t.Fatalf("expected explicit GetRangeVerified to be used for 412 verification")
+		}
+	})
+
+	// 2. Inventory dedup hit (object already exists before Stat) uses bounded explicit GetRangeVerified.
+	t.Run("inventory_dedup_hit_uses_explicit_get_range_verified", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		objKey := fmt.Sprintf("pfx/objects/%s/%s/value-l255-000001.log", segSHA[:2], segSHA)
+		if err := mem.Put(ctx, objKey, segData, "application/octet-stream"); err != nil {
+			t.Fatalf("seed existing object: %v", err)
+		}
+		b := &explicitUnmarkedCondVRBackend{inner: mem}
+		m, err := StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-unmarked-dedup",
+			Inventory:   inv,
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot inventory dedup hit: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || !isStrongETag(m.RemoteSegments[0].ETag) {
+			t.Fatalf("unexpected RemoteSegments: %+v", m.RemoteSegments)
+		}
+		if b.getRangeVerCalls.Load() == 0 {
+			t.Fatalf("expected explicit GetRangeVerified to be used for inventory dedup verification")
+		}
+	})
+}
+
+type stagedTwoSpanDirectVRBackend struct {
+	data             []byte
+	etag             string
+	span2ProbeHit    chan struct{}
+	releaseSpan2     chan struct{}
+	span2Once        sync.Once
+	fullObjReadCount atomic.Int64
+	shortReadCount   atomic.Int64
+}
+
+func (b *stagedTwoSpanDirectVRBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *stagedTwoSpanDirectVRBackend) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (b *stagedTwoSpanDirectVRBackend) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (b *stagedTwoSpanDirectVRBackend) Stat(context.Context, string) (ObjectMeta, error) {
+	return ObjectMeta{Size: int64(len(b.data)), ETag: b.etag}, nil
+}
+func (b *stagedTwoSpanDirectVRBackend) GetRangeVerified(_ context.Context, _ string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	// Pause span 2's initial unpinned probe (offset > 0, expectedETag == "") until
+	// span 1 has completed full-object verification and pinned b.etag!
+	if offset > 0 && expectedETag == "" {
+		b.span2Once.Do(func() { close(b.span2ProbeHit) })
+		<-b.releaseSpan2
+	}
+	if offset == 0 && length == int64(len(b.data)) {
+		b.fullObjReadCount.Add(1)
+	} else if expectedETag != "" {
+		b.shortReadCount.Add(1)
+	}
+	if expectedSize >= 0 && int64(len(b.data)) != expectedSize {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	if expectedETag != "" && !etagsMatch(b.etag, expectedETag) {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	end := min(offset+length, int64(len(b.data)))
+	return RangeResponse{
+		Data:      append([]byte(nil), b.data[offset:end]...),
+		TotalSize: int64(len(b.data)),
+		ETag:      b.etag,
+	}, nil
+}
+
+func TestCachedRangeReaderAt_DirectBatchedSpanReusesStrongPinWithoutSecondFullDownload(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*23 + 3) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	b := &stagedTwoSpanDirectVRBackend{
+		data:          want,
+		etag:          `"direct-strong-v1"`,
+		span2ProbeHit: make(chan struct{}),
+		releaseSpan2:  make(chan struct{}),
+	}
+	r, err := NewCachedRangeReaderAt(b, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize:           blockSize,
+		PrefetchConcurrency: 2,
+		DisableDataCache:    true,
+		Context:             ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	dst0 := make([]byte, 32)
+	dst1 := make([]byte, 32)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.ReadRanges(ctx, []int64{0, blockSize}, []int64{32, 32}, [][]byte{dst0, dst1})
+	}()
+
+	// Wait until span 2 is inside its initial unpinned probe, AND wait until span 1
+	// has finished full-object verification (fullObjReadCount == 1) and retired its flight.
+	<-b.span2ProbeHit
+	deadline := time.Now().Add(3 * time.Second)
+	for b.fullObjReadCount.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond) // allow span 1 to finish latching & retiring flight
+	close(b.releaseSpan2)
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("ReadRanges: %v", err)
+	}
+	if !bytes.Equal(dst0, want[:32]) || !bytes.Equal(dst1, want[blockSize:blockSize+32]) {
+		t.Fatalf("ReadRanges payload mismatch")
+	}
+	if b.fullObjReadCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 full-object download, got %d", b.fullObjReadCount.Load())
+	}
+	if b.shortReadCount.Load() != 1 {
+		t.Fatalf("expected span 2 to reuse strong pin via 1 short pinned read, got %d", b.shortReadCount.Load())
+	}
+}
+
+type pausingTransparentMeterWrapper struct {
+	*FailoverBackend
+	onMeterHit chan struct{}
+	release    chan struct{}
+	paused     atomic.Bool
+}
+
+func (w *pausingTransparentMeterWrapper) UnwrapTransparentBackend() Backend {
+	return w.FailoverBackend
+}
+func (w *pausingTransparentMeterWrapper) ForwardsVerifiedRange() bool { return true }
+func (w *pausingTransparentMeterWrapper) RecordTransparentRangeRead(bool, uint64, time.Duration, error) {
+	if w.paused.CompareAndSwap(false, true) {
+		close(w.onMeterHit)
+		<-w.release
+	}
+}
+func (w *pausingTransparentMeterWrapper) RecordTransparentVerificationIO(int64, int64, int64, int64, int64) {
+}
+
+func TestCachedRangeReaderAt_FailoverPublishesStrongPinBeforeRetiringFlight(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*37 + 11) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	primary := &stagedTwoSpanDirectVRBackend{
+		data:          want,
+		etag:          `"failover-strong-v1"`,
+		span2ProbeHit: make(chan struct{}),
+		releaseSpan2:  make(chan struct{}),
+	}
+	// Release span2Probe gate unused here (failover does not do an unpinned offset>0 probe).
+	close(primary.releaseSpan2)
+
+	fb, err := NewFailoverBackend(primary, NewMemoryBackend(), FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped := &pausingTransparentMeterWrapper{
+		FailoverBackend: fb,
+		onMeterHit:      make(chan struct{}),
+		release:         make(chan struct{}),
+	}
+	r, err := NewCachedRangeReaderAt(wrapped, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize:        blockSize,
+		DisableDataCache: true,
+		Context:          ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Miss 1 completes full-object verification, retires flight, and pauses inside
+	// RecordTransparentRangeRead BEFORE rangeSource.read reaches its post-read etagMu block.
+	err1 := make(chan error, 1)
+	go func() {
+		buf0 := make([]byte, 32)
+		_, rerr := r.ReadAt(buf0, 0)
+		if rerr == nil && !bytes.Equal(buf0, want[:32]) {
+			rerr = errors.New("block 0 mismatch")
+		}
+		err1 <- rerr
+	}()
+
+	<-wrapped.onMeterHit
+
+	// While Miss 1 is paused after flight retirement, Miss 2 arrives on block 1.
+	// Because finish() published the strong replica pin BEFORE retiring the flight,
+	// Miss 2 must take the fast 1-request pinned path with ZERO second full download!
+	buf1 := make([]byte, 32)
+	if _, err := r.ReadAt(buf1, blockSize); err != nil {
+		close(wrapped.release)
+		t.Fatalf("Miss 2 ReadAt while Miss 1 paused in metering: %v", err)
+	}
+	if !bytes.Equal(buf1, want[blockSize:blockSize+32]) {
+		close(wrapped.release)
+		t.Fatalf("block 1 mismatch")
+	}
+	close(wrapped.release)
+
+	if err := <-err1; err != nil {
+		t.Fatalf("Miss 1 ReadAt: %v", err)
+	}
+	if primary.fullObjReadCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 full-object download, got %d", primary.fullObjReadCount.Load())
+	}
+	if primary.shortReadCount.Load() != 1 {
+		t.Fatalf("expected Miss 2 to use published strong pin via 1 short read, got %d", primary.shortReadCount.Load())
+	}
+}

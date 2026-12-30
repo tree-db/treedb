@@ -3422,7 +3422,7 @@ func (b *customVRNoRoutedETag) GetRange(ctx context.Context, key string, offset,
 	return b.inner.GetRange(ctx, key, offset, length)
 }
 func (b *customVRNoRoutedETag) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
-	return b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	return objstore.RangeResponse{}, errors.ErrUnsupported
 }
 func (b *customVRNoRoutedETag) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
 	return b.inner.Stat(ctx, key)
@@ -4226,7 +4226,7 @@ func (w *racingConflictVRWrapper) GetRange(ctx context.Context, key string, offs
 	return w.inner.GetRange(ctx, key, offset, length)
 }
 func (w *racingConflictVRWrapper) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
-	return w.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	return objstore.RangeResponse{}, errors.ErrUnsupported
 }
 func (w *racingConflictVRWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
 	return w.inner.Stat(ctx, key)

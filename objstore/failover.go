@@ -987,6 +987,21 @@ func tryUnpinnedVerifiedCandidate(ctx context.Context, b Backend, req cachedFail
 	)
 	if req.baseVerify != nil {
 		for {
+			if req.pinLookup != nil {
+				if pinned := req.pinLookup(replicaPath); isStrongETag(pinned) {
+					if err := ctx.Err(); err != nil {
+						return nil, "", false, err
+					}
+					opCtx, cancel := withPerOpTimeout(ctx, req.opTimeout)
+					resp, rerr := readRangeVerifiedBackend(opCtx, b, req.key, req.offset, req.length, req.expectedSize, pinned)
+					cancel()
+					if !errors.Is(rerr, errors.ErrUnsupported) {
+						req.ioCounter.add(0, 1, int64(len(resp.Data)))
+						return resp.Data, resp.ETag, true, rerr
+					}
+					return nil, "", false, rerr
+				}
+			}
 			if req.baseVerify.canRetain() {
 				if cached, ok := req.baseVerify.tryCache(req.offset, req.length); ok {
 					return cached, "", false, nil
@@ -997,6 +1012,22 @@ func tryUnpinnedVerifiedCandidate(ctx context.Context, b Backend, req cachedFail
 			}
 			fl, isLeader := req.baseVerify.acquire(replicaPath)
 			if isLeader {
+				if req.pinLookup != nil {
+					if pinned := req.pinLookup(replicaPath); isStrongETag(pinned) {
+						req.baseVerify.finish(replicaPath, fl, nil, false, "")
+						if err := ctx.Err(); err != nil {
+							return nil, "", false, err
+						}
+						opCtx, cancel := withPerOpTimeout(ctx, req.opTimeout)
+						resp, rerr := readRangeVerifiedBackend(opCtx, b, req.key, req.offset, req.length, req.expectedSize, pinned)
+						cancel()
+						if !errors.Is(rerr, errors.ErrUnsupported) {
+							req.ioCounter.add(0, 1, int64(len(resp.Data)))
+							return resp.Data, resp.ETag, true, rerr
+						}
+						return nil, "", false, rerr
+					}
+				}
 				if req.baseVerify.canRetain() {
 					if cached, ok := req.baseVerify.tryCache(req.offset, req.length); ok {
 						req.baseVerify.finish(replicaPath, fl, nil, false, "")

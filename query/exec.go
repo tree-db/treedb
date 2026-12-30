@@ -2273,14 +2273,24 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		}
 	}
 	chargeShared := func(delta int64) error {
-		cur := sharedMem.Add(delta)
-		if delta > 0 {
-			recordPeak(cur)
-			if maxMem > 0 && cur > maxMem {
+		if delta == 0 {
+			return nil
+		}
+		if delta < 0 {
+			sharedMem.Add(delta)
+			return nil
+		}
+		for {
+			prev := sharedMem.Load()
+			next := prev + delta
+			if maxMem > 0 && next > maxMem {
 				return ErrMemoryLimitExceeded
 			}
+			if sharedMem.CompareAndSwap(prev, next) {
+				recordPeak(next)
+				return nil
+			}
 		}
-		return nil
 	}
 
 	var (

@@ -12,6 +12,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
 )
@@ -160,10 +161,11 @@ type IndexedRowQueryRequest struct {
 	Offset         int
 	Limit          int // 0 = unlimited
 	IncludeRawDoc  bool
-	MaxRawDocBytes int64 // 0 = unlimited; caps total retained RawDoc bytes when IncludeRawDoc is true
-	// ChargeLiveRawBytes, when non-nil, is called with positive byte deltas
-	// before retaining live visitor/chunk payloads and with matching negative
-	// deltas as soon as those payloads are dropped.
+	MaxRawDocBytes int64 // 0 = unlimited; caps retained/visited RawDoc bytes when IncludeRawDoc is true
+	// ChargeLiveRawBytes, when non-nil, is called outside collection and engine
+	// read locks with positive byte deltas for one live document at a time
+	// before invoking the visitor and with matching negative deltas as soon as
+	// that payload is dropped.
 	ChargeLiveRawBytes func(delta int64) error
 }
 
@@ -771,7 +773,19 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			earlyStopDocs = req.Offset + req.Limit
 		}
 	}
+	enforceRawDocCap := req.IncludeRawDoc && req.MaxRawDocBytes > 0
+	visitRawCap := visit != nil && enforceRawDocCap
+	var maxRawAllocCharge uint64
+	if visitRawCap {
+		maxRawAllocCharge = memtable.COWAllocationCharge(uint64(req.MaxRawDocBytes))
+	}
 	chunkCap := indexedRowQueryChunkSize
+	if req.ChargeLiveRawBytes != nil {
+		// Stream one row at a time when sharing a live-byte budget with the
+		// caller so unread prefetched rows never compete with row zero or the
+		// visitor callback's own retained output/group/lookup budget.
+		chunkCap = 1
+	}
 	if winners.Len() < chunkCap {
 		chunkCap = winners.Len()
 	}
@@ -779,7 +793,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		chunkCap = earlyStopDocs
 	}
 	chunkByteCap := int64(indexedRowVisitChunkMaxBytes)
-	if visit != nil && req.MaxRawDocBytes > 0 {
+	if visitRawCap {
 		if q := req.MaxRawDocBytes / 4; q < chunkByteCap {
 			chunkByteCap = max(int64(1), q)
 		}
@@ -824,6 +838,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		docs[i].rawDoc = nil
 	}
 	defer func() {
+		unlockRead()
 		if req.ChargeLiveRawBytes != nil && liveChargedBytes != 0 {
 			_ = req.ChargeLiveRawBytes(-liveChargedBytes)
 			liveChargedBytes = 0
@@ -861,17 +876,11 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						if len(docs) > 0 && chunkRawBytes+nextBytes > chunkByteCap {
 							break
 						}
-						if visit != nil && req.MaxRawDocBytes > 0 && nextBytes > req.MaxRawDocBytes {
+						if visitRawCap && nextBytes > req.MaxRawDocBytes {
 							if len(docs) > 0 {
 								break
 							}
 							return res, nil, ErrIndexedRawDocBudgetExceeded
-						}
-						if err := chargeLive(nextBytes); err != nil {
-							if len(docs) > 0 {
-								break
-							}
-							return res, nil, err
 						}
 						chunkRawBytes += nextBytes
 						docs = append(docs, resolvedPrimaryDoc{
@@ -879,7 +888,6 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 							id:            id,
 							rawDoc:        val,
 							reconstructed: true,
-							chargedBytes:  nextBytes,
 						})
 						totalResolved++
 					}
@@ -905,26 +913,19 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 				if len(docs) > 0 && chunkRawBytes+actual > chunkByteCap {
 					break
 				}
-				if visit != nil && req.MaxRawDocBytes > 0 && actual > req.MaxRawDocBytes {
+				if visitRawCap && actual > req.MaxRawDocBytes {
 					if len(docs) > 0 {
 						break
 					}
 					return res, nil, ErrIndexedRawDocBudgetExceeded
 				}
-				if err := chargeLive(actual); err != nil {
-					if len(docs) > 0 {
-						break
-					}
-					return res, nil, err
-				}
 				raw := bytes.Clone(entry.Value)
 				chunkRawBytes += actual
 				docs = append(docs, resolvedPrimaryDoc{
-					idIndex:      idx,
-					id:           id,
-					entry:        entry,
-					rawDoc:       raw,
-					chargedBytes: actual,
+					idIndex: idx,
+					id:      id,
+					entry:   entry,
+					rawDoc:  raw,
 				})
 				totalResolved++
 				idx++
@@ -957,9 +958,10 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		}
 
 		// 3. Sort all external ValuePtr reads in this bounded window by
-		// (FileID, Offset) for sequential/grouped frame reuse. Decode directly
-		// into admitted owned storage (no retained scratch valBuf) and defer
-		// any size/budget error until all earlier document-ID rows are delivered.
+		// (FileID, Offset) for sequential/grouped frame reuse. Keep lock-held
+		// output admission internal (never invoking user ChargeLiveRawBytes
+		// under read locks) and compare COWAllocationCharge against monotonic
+		// rounded limits before enforcing exact decoded lengths.
 		cut := len(docs)
 		if len(ptrIndices) > 0 {
 			sort.Slice(ptrIndices, func(i, j int) bool {
@@ -987,19 +989,16 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					return res, nil, err
 				}
 				ptr := docs[di].entry.ValuePtr
-				var admitted int64
 				admitOutput := func(n uint64) error {
-					sz := int64(n)
-					if visit != nil && req.MaxRawDocBytes > 0 && sz > req.MaxRawDocBytes {
+					if visitRawCap && n > maxRawAllocCharge {
 						return ErrIndexedRawDocBudgetExceeded
 					}
-					if di > 0 && decodedChunkBytes+sz-admitted > chunkByteCap {
-						return errIndexedChunkCapReached
+					if di > 0 {
+						rem := chunkByteCap - decodedChunkBytes
+						if rem <= 0 || n > memtable.COWAllocationCharge(uint64(rem)) {
+							return errIndexedChunkCapReached
+						}
 					}
-					if err := chargeLive(sz - admitted); err != nil {
-						return err
-					}
-					admitted = sz
 					return nil
 				}
 				var val []byte
@@ -1009,52 +1008,18 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					val, err = physicalVal.NativeValueAtPointer(ptr, admitOutput)
 				}
 				if err != nil {
-					if admitted != 0 {
-						_ = chargeLive(-admitted)
-						admitted = 0
-					}
-					if errors.Is(err, errIndexedChunkCapReached) || errors.Is(err, ErrIndexedRawDocBudgetExceeded) || req.ChargeLiveRawBytes != nil {
+					if errors.Is(err, errIndexedChunkCapReached) || errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
 						if di > 0 {
 							if di < cut {
 								cut = di
 							}
 							continue
 						}
-						if errors.Is(err, errIndexedChunkCapReached) {
-							admitSingle := func(n uint64) error {
-								sz := int64(n)
-								if visit != nil && req.MaxRawDocBytes > 0 && sz > req.MaxRawDocBytes {
-									return ErrIndexedRawDocBudgetExceeded
-								}
-								if err := chargeLive(sz - admitted); err != nil {
-									return err
-								}
-								admitted = sz
-								return nil
-							}
-							if hasValInto {
-								val, err = valInto.NativeValueAtPointerInto(ptr, nil, admitSingle)
-							} else {
-								val, err = physicalVal.NativeValueAtPointer(ptr, admitSingle)
-							}
-							if err != nil {
-								if admitted != 0 {
-									_ = chargeLive(-admitted)
-								}
-								return res, nil, err
-							}
-						} else {
-							return res, nil, err
-						}
-					} else {
-						return res, nil, err
 					}
+					return res, nil, err
 				}
 				actual := int64(len(val))
-				if visit != nil && req.MaxRawDocBytes > 0 && actual > req.MaxRawDocBytes {
-					if admitted != 0 {
-						_ = chargeLive(-admitted)
-					}
+				if visitRawCap && actual > req.MaxRawDocBytes {
 					if di > 0 {
 						if di < cut {
 							cut = di
@@ -1064,27 +1029,11 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					return res, nil, ErrIndexedRawDocBudgetExceeded
 				}
 				if di > 0 && decodedChunkBytes+actual > chunkByteCap {
-					if admitted != 0 {
-						_ = chargeLive(-admitted)
-					}
 					if di < cut {
 						cut = di
 					}
 					continue
 				}
-				if err := chargeLive(actual - admitted); err != nil {
-					if admitted != 0 {
-						_ = chargeLive(-admitted)
-					}
-					if di > 0 {
-						if di < cut {
-							cut = di
-						}
-						continue
-					}
-					return res, nil, err
-				}
-				docs[di].chargedBytes = actual
 				docs[di].rawDoc = val
 				decodedChunkBytes += actual
 				if indexedValuePtrEstBytes(ptr) == 0 && actual > 0 {
@@ -1099,7 +1048,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		if cut < len(docs) {
 			rewindIdx := docs[cut].idIndex
 			for j := cut; j < len(docs); j++ {
-				releaseDocAt(j)
+				docs[j].rawDoc = nil
 			}
 			totalResolved -= len(docs) - cut
 			docs = docs[:cut]
@@ -1107,8 +1056,8 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		}
 
 		// 4. Column reconstruction in strict document-ID order, enforcing
-		// chunkByteCap, MaxRawDocBytes, and ChargeLiveRawBytes after expansion
-		// while delivering any valid prefix before cutting/erroring.
+		// chunkByteCap and MaxRawDocBytes after expansion while delivering any
+		// valid prefix before cutting/erroring.
 		if needsReconstruct && len(docs) > 0 {
 			var reconBytes int64
 			reconCut := len(docs)
@@ -1120,13 +1069,12 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					reconBytes += int64(len(docs[i].rawDoc))
 					continue
 				}
-				oldLen := docs[i].chargedBytes
 				reconstructed, err := r.reconstructColumnDocument(docs[i].id, docs[i].rawDoc)
 				if err != nil {
 					return res, nil, err
 				}
 				newLen := int64(len(reconstructed))
-				if visit != nil && req.MaxRawDocBytes > 0 && newLen > req.MaxRawDocBytes {
+				if visitRawCap && newLen > req.MaxRawDocBytes {
 					if i > 0 {
 						reconCut = i
 						break
@@ -1137,14 +1085,6 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					reconCut = i
 					break
 				}
-				if err := chargeLive(newLen - oldLen); err != nil {
-					if i > 0 {
-						reconCut = i
-						break
-					}
-					return res, nil, err
-				}
-				docs[i].chargedBytes = newLen
 				docs[i].rawDoc = reconstructed
 				docs[i].reconstructed = true
 				reconBytes += newLen
@@ -1152,7 +1092,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			if reconCut < len(docs) {
 				rewindIdx := docs[reconCut].idIndex
 				for j := reconCut; j < len(docs); j++ {
-					releaseDocAt(j)
+					docs[j].rawDoc = nil
 				}
 				totalResolved -= len(docs) - reconCut
 				docs = docs[:reconCut]
@@ -1163,6 +1103,24 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 
 		if len(docs) == 0 {
 			continue
+		}
+		if req.ChargeLiveRawBytes != nil {
+			// Charge live payloads outside collection/engine read locks. Because
+			// chunkCap is 1 whenever ChargeLiveRawBytes is set, len(docs) == 1
+			// and no speculative suffix competes with this row or the visitor.
+			for i := range docs {
+				sz := int64(len(docs[i].rawDoc))
+				if err := chargeLive(sz); err != nil {
+					for j := 0; j < i; j++ {
+						releaseDocAt(j)
+					}
+					for j := i; j < len(docs); j++ {
+						docs[j].rawDoc = nil
+					}
+					return res, nil, err
+				}
+				docs[i].chargedBytes = sz
+			}
 		}
 		stop, err := projectResolvedPrimaryDocsChunk(
 			docs, req, docFmt, compiledResidual, projector, outSlots, slots, fieldToSlot,
@@ -1342,7 +1300,15 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 			earlyStopDocs = req.Offset + req.Limit
 		}
 	}
+	enforceRawDocCap := req.IncludeRawDoc && req.MaxRawDocBytes > 0
+	visitRawCap := visit != nil && enforceRawDocCap
 	chunkCap := indexedRowQueryChunkSize
+	if req.ChargeLiveRawBytes != nil {
+		// Stream one row at a time when sharing a live-byte budget with the
+		// caller so unread prefetched rows never compete with row zero or the
+		// visitor callback's own retained output/group/lookup budget.
+		chunkCap = 1
+	}
 	if winners.Len() < chunkCap {
 		chunkCap = winners.Len()
 	}
@@ -1350,7 +1316,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		chunkCap = earlyStopDocs
 	}
 	chunkByteCap := int64(indexedRowVisitChunkMaxBytes)
-	if visit != nil && req.MaxRawDocBytes > 0 {
+	if visitRawCap {
 		if q := req.MaxRawDocBytes / 4; q < chunkByteCap {
 			chunkByteCap = max(int64(1), q)
 		}
@@ -1438,26 +1404,19 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 				if len(docs) > 0 && chunkRawBytes+actual > chunkByteCap {
 					break
 				}
-				if visit != nil && req.MaxRawDocBytes > 0 && actual > req.MaxRawDocBytes {
+				if visitRawCap && actual > req.MaxRawDocBytes {
 					if len(docs) > 0 {
 						break
 					}
 					return res, nil, ErrIndexedRawDocBudgetExceeded
 				}
-				if err := chargeLive(actual); err != nil {
-					if len(docs) > 0 {
-						break
-					}
-					return res, nil, err
-				}
 				raw := bytes.Clone(entry.Value)
 				chunkRawBytes += actual
 				docs = append(docs, resolvedPrimaryDoc{
-					idIndex:      idx,
-					id:           id,
-					entry:        entry,
-					rawDoc:       raw,
-					chargedBytes: actual,
+					idIndex: idx,
+					id:      id,
+					entry:   entry,
+					rawDoc:  raw,
 				})
 				totalResolved++
 				idx++
@@ -1515,7 +1474,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					return res, nil, err
 				}
 				actual := int64(len(val))
-				if visit != nil && req.MaxRawDocBytes > 0 && actual > req.MaxRawDocBytes {
+				if visitRawCap && actual > req.MaxRawDocBytes {
 					if di > 0 {
 						if di < cut {
 							cut = di
@@ -1530,16 +1489,6 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					}
 					continue
 				}
-				if err := chargeLive(actual); err != nil {
-					if di > 0 {
-						if di < cut {
-							cut = di
-						}
-						continue
-					}
-					return res, nil, err
-				}
-				docs[di].chargedBytes = actual
 				docs[di].rawDoc = val
 				decodedChunkBytes += actual
 				if indexedValuePtrEstBytes(ptr) == 0 && actual > 0 {
@@ -1554,7 +1503,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		if cut < len(docs) {
 			rewindIdx := docs[cut].idIndex
 			for j := cut; j < len(docs); j++ {
-				releaseDocAt(j)
+				docs[j].rawDoc = nil
 			}
 			totalResolved -= len(docs) - cut
 			docs = docs[:cut]
@@ -1573,13 +1522,12 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					reconBytes += int64(len(docs[i].rawDoc))
 					continue
 				}
-				oldLen := docs[i].chargedBytes
 				reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, docs[i].id, docs[i].rawDoc)
 				if err != nil {
 					return res, nil, err
 				}
 				newLen := int64(len(reconstructed))
-				if visit != nil && req.MaxRawDocBytes > 0 && newLen > req.MaxRawDocBytes {
+				if visitRawCap && newLen > req.MaxRawDocBytes {
 					if i > 0 {
 						reconCut = i
 						break
@@ -1590,14 +1538,6 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					reconCut = i
 					break
 				}
-				if err := chargeLive(newLen - oldLen); err != nil {
-					if i > 0 {
-						reconCut = i
-						break
-					}
-					return res, nil, err
-				}
-				docs[i].chargedBytes = newLen
 				docs[i].rawDoc = reconstructed
 				docs[i].reconstructed = true
 				reconBytes += newLen
@@ -1605,7 +1545,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 			if reconCut < len(docs) {
 				rewindIdx := docs[reconCut].idIndex
 				for j := reconCut; j < len(docs); j++ {
-					releaseDocAt(j)
+					docs[j].rawDoc = nil
 				}
 				totalResolved -= len(docs) - reconCut
 				docs = docs[:reconCut]
@@ -1615,6 +1555,21 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 
 		if len(docs) == 0 {
 			continue
+		}
+		if req.ChargeLiveRawBytes != nil {
+			for i := range docs {
+				sz := int64(len(docs[i].rawDoc))
+				if err := chargeLive(sz); err != nil {
+					for j := 0; j < i; j++ {
+						releaseDocAt(j)
+					}
+					for j := i; j < len(docs); j++ {
+						docs[j].rawDoc = nil
+					}
+					return res, nil, err
+				}
+				docs[i].chargedBytes = sz
+			}
 		}
 		stop, err := projectResolvedPrimaryDocsChunk(
 			docs, req, docFmt, compiledResidual, projector, outSlots, slots, fieldToSlot,

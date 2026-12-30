@@ -6621,5 +6621,135 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if !errors.Is(rErr, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("SQL indexed raw-doc SELECT under combined budget %d (rawTotal=%d) err = %v, want ErrMemoryLimitExceeded", sirmMidBudget, sirmRawTotal, rErr)
 		}
+
+		// 11. CodeRabbit c827ee40 regressions (PRRT_kwDOWSOVKs7KZF6M, KZF6W, KZF6a):
+		//     - 3-level nested JSON_EXTRACT over BSON preserves DateTime $date wrapper
+		//       and NULL short-circuiting.
+		//     - UPDATE ... WHERE JSON_EXTRACT(_doc, ...) RETURNING id reserves the same
+		//       raw-BSON demand in preflight and final reload (zero partial writes).
+		//     - Schemaless UPDATE ... SET newval = ... RETURNING id reserves both
+		//       query.Value headers in preflight so budget exhaustion leaves zero partial writes.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_deep_bson_extract",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_deep_bson_extract: %v", err)
+		}
+		deepCol, _ := mgr.OpenCollection("ar_deep_bson_extract")
+		deepRaw, err := bson.Marshal(bson.D{
+			{Key: "a", Value: bson.D{
+				{Key: "ts", Value: bson.DateTime(1700000000000)},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("marshal deepRaw: %v", err)
+		}
+		if _, err := deepCol.Insert([]byte("d1"), deepRaw); err != nil {
+			t.Fatalf("insert deepRaw: %v", err)
+		}
+		var gotDeepDate string
+		if err := db.QueryRow(`
+			SELECT JSON_EXTRACT(JSON_EXTRACT(JSON_EXTRACT(_doc, '$.a'), '$.ts'), '$.$date')
+			FROM ar_deep_bson_extract
+		`).Scan(&gotDeepDate); err != nil {
+			t.Fatalf("3-level nested BSON JSON_EXTRACT failed: %v", err)
+		}
+		if gotDeepDate != "2023-11-14T22:13:20Z" {
+			t.Fatalf("3-level nested BSON JSON_EXTRACT got %q, want 2023-11-14T22:13:20Z", gotDeepDate)
+		}
+		var gotShortCircuit stdsql.NullString
+		if err := db.QueryRow(`
+			SELECT JSON_EXTRACT(JSON_EXTRACT(JSON_EXTRACT(_doc, '$.missing'), '$.ts'), CAST(1/0 AS TEXT))
+			FROM ar_deep_bson_extract
+		`).Scan(&gotShortCircuit); err != nil {
+			t.Fatalf("3-level nested BSON NULL short-circuit failed: %v", err)
+		}
+		if gotShortCircuit.Valid {
+			t.Fatalf("3-level nested BSON NULL short-circuit got %q, want NULL", gotShortCircuit.String)
+		}
+
+		// UPDATE RETURNING raw-BSON demand alignment (WHERE uses _doc, RETURNING only id).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_upd_ret_bson_align",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_upd_ret_bson_align: %v", err)
+		}
+		alignCol, _ := mgr.OpenCollection("ar_upd_ret_bson_align")
+		alignRaw, _ := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "pad", Value: "old"},
+		})
+		if _, err := alignCol.Insert([]byte("a1"), alignRaw); err != nil {
+			t.Fatalf("insert alignRaw: %v", err)
+		}
+		alignDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(143360))
+		defer func() { _ = alignDB.Close() }()
+		var gotAlignID int64
+		if err := alignDB.QueryRow(`
+			UPDATE ar_upd_ret_bson_align
+			SET pad = REPEAT('x', 32768)
+			WHERE JSON_EXTRACT(_doc, '$.id') = 1
+			RETURNING id
+		`).Scan(&gotAlignID); err != nil || gotAlignID != 1 {
+			t.Fatalf("UPDATE RETURNING with WHERE _doc under 143360B got (id=%d, err=%v), want (1, nil)", gotAlignID, err)
+		}
+		// Reset and verify tighter budget fails in preflight with ZERO partial writes.
+		if _, _, err := alignCol.Update([]byte("a1"), func([]byte) ([]byte, bool, error) { return alignRaw, true, nil }); err != nil {
+			t.Fatalf("reset alignRaw: %v", err)
+		}
+		alignTooTightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(100000))
+		defer func() { _ = alignTooTightDB.Close() }()
+		if err := alignTooTightDB.QueryRow(`
+			UPDATE ar_upd_ret_bson_align
+			SET pad = REPEAT('x', 32768)
+			WHERE JSON_EXTRACT(_doc, '$.id') = 1
+			RETURNING id
+		`).Scan(&gotAlignID); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("tight UPDATE RETURNING expected ErrMemoryLimitExceeded, got %v", err)
+		}
+		var padAfterFail string
+		if err := db.QueryRow(`SELECT pad FROM ar_upd_ret_bson_align WHERE id = 1`).Scan(&padAfterFail); err != nil || padAfterFail != "old" {
+			t.Fatalf("failed tight UPDATE RETURNING mutated pad=%q (err=%v), want untouched 'old'", padAfterFail, err)
+		}
+
+		// Schemaless UPDATE RETURNING adding a new field must reserve both query.Value
+		// headers in preflight so budget exhaustion leaves zero partial writes.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_upd_ret_newfield",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_upd_ret_newfield: %v", err)
+		}
+		nfCol, _ := mgr.OpenCollection("ar_upd_ret_newfield")
+		if _, err := nfCol.Insert([]byte("k"), []byte(`{"id":1}`)); err != nil {
+			t.Fatalf("insert ar_upd_ret_newfield: %v", err)
+		}
+		for _, limit := range []int64{66300, 66340, 66380, 66420, 66460} {
+			if _, _, err := nfCol.Update([]byte("k"), func([]byte) ([]byte, bool, error) { return []byte(`{"id":1}`), true, nil }); err != nil {
+				t.Fatalf("reset ar_upd_ret_newfield: %v", err)
+			}
+			nfDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(limit))
+			var retID int64
+			uErr := nfDB.QueryRow(`
+				UPDATE ar_upd_ret_newfield
+				SET newval = REPEAT('x', 16384)
+				WHERE _id = 'k'
+				RETURNING id
+			`).Scan(&retID)
+			_ = nfDB.Close()
+			if uErr != nil {
+				if !errors.Is(uErr, query.ErrMemoryLimitExceeded) {
+					t.Fatalf("limit=%d unexpected error: %v", limit, uErr)
+				}
+				var gotLen stdsql.NullInt64
+				if err := db.QueryRow(`SELECT LENGTH(newval) FROM ar_upd_ret_newfield WHERE _id = 'k'`).Scan(&gotLen); err != nil {
+					t.Fatalf("check untouched after limit=%d fail: %v", limit, err)
+				}
+				if gotLen.Valid {
+					t.Fatalf("limit=%d failed with ErrMemoryLimitExceeded yet mutated newval (len=%d)!", limit, gotLen.Int64)
+				}
+			}
+		}
 	})
 }

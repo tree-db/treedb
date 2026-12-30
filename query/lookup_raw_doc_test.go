@@ -1439,5 +1439,167 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if _, err := cpTight.Execute(bypassCtx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("Execute tight lookup err = %v, want ErrMemoryLimitExceeded", err)
 		}
+
+		// Projection-only indexed lookup (IncludeRawDoc=false) must NOT apply the
+		// raw-document cap to unselected large fields in the foreign collection.
+		projOnlyPlan := query.QueryPlan{
+			CollectionName: "ar_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				ForeignFields:     []string{"tenant"},
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "fk", Expr: query.Field("fk")},
+				{Name: "tenant", Expr: query.Field("r.tenant")},
+			},
+		}
+		// Budget (2 KiB) is strictly smaller than each ~4.1 KiB foreign raw doc,
+		// yet plenty for the projected scalar match.
+		cpProjOnly, err := query.Compile(leftCol, mgr, projOnlyPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 2 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile projection-only lookup: %v", err)
+		}
+		resProjOnly, err := cpProjOnly.Execute(rlsCtx)
+		if err != nil {
+			t.Fatalf("projection-only indexed lookup failed under 2KiB budget: %v", err)
+		}
+		if len(resProjOnly.Rows) != 1 || resProjOnly.Rows[0].Values[1].AsString() != "allow" || resProjOnly.Stats.IndexCandidates == 0 {
+			t.Fatalf("projection-only lookup rows = %+v (IndexCandidates=%d), want 1 allow row via index", resProjOnly.Rows, resProjOnly.Stats.IndexCandidates)
+		}
+	})
+
+	// 5. Autoreview c827ee40 regressions:
+	//    - Pointer-backed 5KB doc passes MaxRawDocBytes=6000 (not rejected by rounded COWAllocationCharge).
+	//    - ChargeLiveRawBytes runs outside CollectionReadView read locks (re-entrant GetIntoWithFormat does not deadlock).
+	//    - Single-row live-budget streaming does not let prefetched rows consume the visitor's output budget.
+	t.Run("pointer_exact_raw_cap_reentrant_hook_and_single_row_budget", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_ptr_budget",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_ptr_budget: %v", err)
+		}
+		col, err := mgr.OpenCollection("ar_ptr_budget")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.CreateIndex(collections.IndexDefinition{
+			Name:      "idx_grp",
+			Field:     "grp",
+			ValueType: collections.IndexValueBSONOrderedV2,
+		}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		var docLen int64
+		for i := 0; i < 4; i++ {
+			raw, err := bson.Marshal(bson.D{
+				{Key: "id", Value: int64(i + 1)},
+				{Key: "grp", Value: "g"},
+				{Key: "pad", Value: strings.Repeat("P", 4950)},
+			})
+			if err != nil {
+				t.Fatalf("marshal %d: %v", i, err)
+			}
+			docLen = int64(len(raw))
+			if _, err := col.Insert([]byte(fmt.Sprintf("p%02d", i)), raw); err != nil {
+				t.Fatalf("insert %d: %v", i, err)
+			}
+		}
+		if err := mgr.FlushAll(); err != nil {
+			t.Fatalf("FlushAll: %v", err)
+		}
+		// Flush/checkpoint into value-log pointers so native pointer path is exercised.
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+
+		// (a) ~5,000-byte pointer-backed docs must pass MaxRawDocBytes=6000 even though
+		//     COWAllocationCharge(5000) rounds above 5000, and fail MaxRawDocBytes=docLen-1.
+		var visited int
+		if _, err := col.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields:  []string{"id"},
+			IncludeRawDoc:  true,
+			MaxRawDocBytes: 6000,
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			visited++
+			return true, nil
+		}); err != nil || visited != 4 {
+			t.Fatalf("VisitRowsWithIndexes(MaxRawDocBytes=6000) on ~%d-byte pointer docs got (visited=%d, err=%v), want (4, nil)", docLen, visited, err)
+		}
+		if _, err := col.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:     []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields:  []string{"id"},
+			IncludeRawDoc:  true,
+			MaxRawDocBytes: docLen - 1,
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			return true, nil
+		}); !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("VisitRowsWithIndexes(MaxRawDocBytes=%d) on %d-byte doc err = %v, want ErrIndexedRawDocBudgetExceeded", docLen-1, docLen, err)
+		}
+
+		// (b) Re-entering CollectionReadView.GetIntoWithFormat inside ChargeLiveRawBytes
+		//     must not deadlock on NativeJSONRead.mu or engine physical read locks.
+		view, err := col.OpenCollectionReadView()
+		if err != nil {
+			t.Fatalf("OpenCollectionReadView: %v", err)
+		}
+		defer func() { _ = view.Close() }()
+		var reentered int
+		if _, err := view.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			IncludeRawDoc: true,
+			ChargeLiveRawBytes: func(delta int64) error {
+				if delta > 0 {
+					buf, _, found, gErr := view.GetIntoWithFormat([]byte("p00"), nil)
+					if gErr != nil || !found || len(buf) == 0 {
+						return fmt.Errorf("re-entrant GetIntoWithFormat failed: found=%v len=%d err=%v", found, len(buf), gErr)
+					}
+					reentered++
+				}
+				return nil
+			},
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			return true, nil
+		}); err != nil || reentered != 4 {
+			t.Fatalf("re-entrant ChargeLiveRawBytes got (reentered=%d, err=%v), want (4, nil)", reentered, err)
+		}
+
+		// (c) Budget large enough for 1 live raw doc + all 4 tiny retained output rows,
+		//     but strictly smaller than 2 live raw docs: must succeed without prefetched
+		//     rows starving the visitor's retained output budget or leaking rejected charges.
+		oneDocBudget := docLen + 2048
+		if oneDocBudget >= 2*docLen {
+			t.Fatalf("unexpected docLen=%d", docLen)
+		}
+		plan := query.QueryPlan{
+			CollectionName: "ar_ptr_budget",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.Gt(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.id"))), query.Lit(query.Int64Value(0))),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+			},
+		}
+		cpOne, err := query.Compile(col, mgr, plan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: oneDocBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile one-doc budget plan: %v", err)
+		}
+		resOne, err := cpOne.Execute(ctx)
+		if err != nil || len(resOne.Rows) != 4 {
+			t.Fatalf("indexed raw-doc query under single-doc budget %d (docLen=%d) got (rows=%d, err=%v), want (4, nil)", oneDocBudget, docLen, len(resOne.Rows), err)
+		}
 	})
 }

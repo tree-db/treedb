@@ -1511,7 +1511,9 @@ func preflightUpdateReturningBudget(
 		var addedMetaBytes int64
 		if isSchemaless {
 			for _, cn := range addedColNames {
-				addedMetaBytes += 48 + int64(len(cn)) + int64(unsafe.Sizeof(query.Value{}))
+				// Reserve field-map entry plus both query.Value headers charged
+				// during schemaless collection and row assembly.
+				addedMetaBytes += 48 + int64(len(cn)) + 2*int64(unsafe.Sizeof(query.Value{}))
 			}
 			if err := preflightBudget.addBytes(int64(len(pre.rows)) * addedMetaBytes); err != nil {
 				return nil, err
@@ -2186,6 +2188,7 @@ func execUpdateReturning(
 		}
 		// Build and project RETURNING rows BEFORE applying mutations so
 		// runtime or budget errors leave zero partial writes.
+		budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 		targetRetTbl, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
 		if err != nil {
 			return nil, stats, err
@@ -2204,6 +2207,11 @@ func execUpdateReturning(
 		}
 		return rows, stats, nil
 	}
+
+	// Single-table RETURNING paths only retain raw BSON when RETURNING needs it,
+	// matching preflightUpdateReturningBudget so preflight and reload reserve
+	// identical representations.
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 
 	if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, stats, err
@@ -2499,6 +2507,7 @@ func execDeleteReturning(
 			origDocs = append(origDocs, cur)
 			rowIndices = append(rowIndices, i)
 		}
+		budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 		targetRetTbl, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, origDocs, format, budget)
 		if err != nil {
 			return nil, err
@@ -2522,6 +2531,11 @@ func execDeleteReturning(
 		}
 		return rows, nil
 	}
+
+	// Single-table RETURNING paths only retain raw BSON when RETURNING needs it,
+	// matching preflightUpdateReturningBudget so preflight and reload reserve
+	// identical representations.
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 
 	if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, err

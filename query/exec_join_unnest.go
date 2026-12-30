@@ -1008,17 +1008,28 @@ func (cp *CompiledPlan) applyLookup(
 			includeRawDoc := needFullObj || needAnyRaw
 			var maxSingleRawBytes int64
 			var chargeLiveRaw func(int64) error
-			if maxMem > 0 {
+			if includeRawDoc && maxMem > 0 {
 				rem := maxMem - memUsed
 				if rem <= 0 {
 					return nil, ErrMemoryLimitExceeded
 				}
 				maxSingleRawBytes = rem
 				chargeLiveRaw = func(delta int64) error {
-					memUsed += delta
-					if delta > 0 {
-						return checkForeignMem()
+					if delta == 0 {
+						return nil
 					}
+					if delta > 0 {
+						next := memUsed + delta
+						if next > maxMem {
+							return ErrMemoryLimitExceeded
+						}
+						memUsed = next
+						if memUsed > stats.MemoryBytesUsed {
+							stats.MemoryBytesUsed = memUsed
+						}
+						return nil
+					}
+					memUsed += delta
 					return nil
 				}
 			}

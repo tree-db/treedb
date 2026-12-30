@@ -364,13 +364,73 @@ func (db *DB) LockCommandWALPublish() func() {
 // drains registered staged-command barriers before the caller appends a frame.
 // The returned guard also pins teardown and must be released after raw publish.
 func (db *DB) LockCommandWALPublishWithBarriers() (func(), error) {
+	return db.lockCommandWALPublishWithBarriersContext(context.Background())
+}
+
+func (db *DB) lockCommandWALPublishWithBarriersContext(ctx context.Context) (func(), error) {
 	if db == nil || !db.commandWAL {
 		return func() {}, nil
 	}
-	if err := db.acquireCommandWALPublishWithBarriersForOwner(nil); err != nil {
+	if ctx == nil || ctx.Done() == nil {
+		if err := db.acquireCommandWALPublishWithBarriersForOwner(nil); err != nil {
+			return nil, err
+		}
+		return db.unlockCommandWALRawPublishWithAdmissionAndTeardown, nil
+	}
+	if err := db.acquireCommandWALPublishWithBarriersForOwnerContext(ctx, nil); err != nil {
 		return nil, err
 	}
 	return db.unlockCommandWALRawPublishWithAdmissionAndTeardown, nil
+}
+
+func (db *DB) acquireCommandWALPublishWithBarriersForOwnerContext(ctx context.Context, owner *transactionowner.Owner) error {
+	if db != nil && db.nativeSemanticActive.Load() && (owner == nil || owner != db.privateCOWOwner) {
+		return ErrNativeSemanticUnsupported
+	}
+	if db == nil || !db.commandWAL {
+		return ErrCommandWALUnsupported
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := rlockRWMutexContext(ctx, &db.teardownMu); err != nil {
+			return err
+		}
+		if db.closing.Load() {
+			db.teardownMu.RUnlock()
+			return ErrClosed
+		}
+		if err := lockRWMutexContext(ctx, &db.commandWALRawAdmissionMu); err != nil {
+			db.teardownMu.RUnlock()
+			return err
+		}
+		if err := lockRWMutexContext(ctx, &db.commandWALRawPublishMu); err != nil {
+			db.commandWALRawAdmissionMu.Unlock()
+			db.teardownMu.RUnlock()
+			return err
+		}
+		if db.nativeSemanticActive.Load() && (owner == nil || owner != db.privateCOWOwner) {
+			db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
+			return ErrNativeSemanticUnsupported
+		}
+		if db.closing.Load() {
+			db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
+			return ErrClosed
+		}
+		err := db.runCommandWALRawPublishBarriers()
+		if err == nil {
+			return nil
+		}
+		drain := commandWALPendingDrain(err)
+		db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
+		if drain == nil {
+			return err
+		}
+		if err := drain.Run(ctx); err != nil {
+			return err
+		}
+	}
 }
 
 func (db *DB) acquireCommandWALPublishWithBarriersForOwner(owner *transactionowner.Owner) error {
@@ -502,8 +562,25 @@ func (db *DB) unlockCommandWALRawPublishWithAdmissionAndTeardown() {
 // publishers that already own a teardown read lease. Reacquiring an RWMutex
 // read lease while Close is queued would deadlock under writer preference.
 func (db *DB) lockCommandWALPublishWithBarriersTeardownPinned() (func(), error) {
-	db.commandWALRawAdmissionMu.Lock()
-	db.commandWALRawPublishMu.Lock()
+	return db.lockCommandWALPublishWithBarriersTeardownPinnedContext(context.Background())
+}
+
+func (db *DB) lockCommandWALPublishWithBarriersTeardownPinnedContext(ctx context.Context) (func(), error) {
+	if ctx != nil && ctx.Done() != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := lockRWMutexContext(ctx, &db.commandWALRawAdmissionMu); err != nil {
+			return nil, err
+		}
+		if err := lockRWMutexContext(ctx, &db.commandWALRawPublishMu); err != nil {
+			db.commandWALRawAdmissionMu.Unlock()
+			return nil, err
+		}
+	} else {
+		db.commandWALRawAdmissionMu.Lock()
+		db.commandWALRawPublishMu.Lock()
+	}
 	if err := db.runCommandWALRawPublishBarriers(); err != nil {
 		db.unlockCommandWALRawPublishWithAdmission()
 		return nil, err

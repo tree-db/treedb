@@ -2981,6 +2981,34 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 	return ec.loadTableSourceWithWhere(name, alias, nil)
 }
 
+func (ec *extendedExecCtx) loadTargetTableOmitDoc(name, alias string) (*memTable, error) {
+	if cteTbl, ok := ec.ctes[name]; ok {
+		return cteTbl.cloneWithAlias(alias, name), nil
+	}
+	col, err := ec.mgr.OpenCollection(name)
+	if err == nil {
+		if partMeta, isPart, pErr := lookupPartitionedParent(ec.mgr, name); pErr != nil {
+			return nil, pErr
+		} else if isPart {
+			return ec.loadPartitionedTableSource(col, partMeta, name, alias, nil)
+		}
+		if ec.loadTable != nil {
+			return ec.loadTable(withMultiDMLScanOmitDoc(ec.ctx), col, name, alias, ec.budget)
+		}
+		return ec.loadCollectionToMemTableWithOmitDoc(col, name, alias, true)
+	}
+	if errors.Is(err, collections.ErrCollectionNotFound) && ec.loadTable != nil {
+		tbl, lErr := ec.loadTable(withMultiDMLScanOmitDoc(ec.ctx), nil, name, alias, ec.budget)
+		if lErr == nil {
+			return tbl, nil
+		}
+		if !errors.Is(lErr, collections.ErrCollectionNotFound) {
+			return nil, lErr
+		}
+	}
+	return ec.loadTableSourceWithWhere(name, alias, nil)
+}
+
 func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Expr) (*memTable, error) {
 	// 1. Check active CTEs first (standard SQL shadowing).
 	if cteTbl, ok := ec.ctes[name]; ok {
@@ -3188,6 +3216,10 @@ func applyCollectionMemTableTypes(tbl *memTable, meta collections.CollectionMeta
 }
 
 func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
+	return ec.loadCollectionToMemTableWithOmitDoc(col, name, alias, false)
+}
+
+func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.Collection, name, alias string, omitDoc bool) (*memTable, error) {
 	meta := col.Meta()
 	if isExplicitZeroColumnTable(meta) {
 		opts := ec.opts
@@ -3240,7 +3272,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		if !hasDoc {
 			docColIdx = len(cols)
 			cols = append(cols, "_doc")
-			postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
+			if omitDoc {
+				postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Lit(query.NullValue())})
+			} else {
+				postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
+			}
 		}
 		opts := ec.opts
 		opts.NullSemantics = query.NullSemanticsSQL

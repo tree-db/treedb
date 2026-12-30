@@ -530,7 +530,9 @@ func (s *typedColumnL0BufferState) ensureHooks() {
 					return err
 				},
 				DrainContext: func(ctx context.Context) error {
-					s.mu.Lock()
+					if err := tryMutexLockWithContext(ctx, &s.mu); err != nil {
+						return err
+					}
 					col := s.collection
 					s.mu.Unlock()
 					if col == nil {
@@ -908,7 +910,9 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 }
 
 func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, func(), error) {
-	state.mu.Lock()
+	if err := tryMutexLockWithContext(ctx, &state.mu); err != nil {
+		return TypedColumnL0BufferFlushStats{}, nil, err
+	}
 	if len(state.batches) == 0 {
 		state.mu.Unlock()
 		return TypedColumnL0BufferFlushStats{}, nil, nil

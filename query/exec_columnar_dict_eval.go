@@ -559,9 +559,18 @@ func evalDictLikeEntry(b []byte, p *columnarFastPred) bool {
 // unique dictionary entry in col, writing 0/1 match flags into lut and
 // returning the number of matching dictionary entries.
 func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred, lut []uint8) int {
+	return buildDictPredLUTWithBudget(col, p, lut, nil, 0)
+}
+
+func buildDictPredLUTWithBudget(col *collections.ProjectedColumnSlice, p *columnarFastPred, lut []uint8, curMem *atomic.Int64, maxMem int64) int {
 	dictLen := dictColumnLen(col)
 	if dictLen == 0 {
 		return 0
+	}
+	if col.DictImmutable && (p.kind == colPredDictLike || p.kind == colPredDictMultiLike) {
+		if hits, ok := tryBuildDictPredLUTWithTrigram(col, p, lut, dictLen, curMem, maxMem); ok {
+			return hits
+		}
 	}
 	// Contiguous-arena SIMD fast paths when DictArena + DictOffsets are present.
 	if len(col.DictOffsets) == dictLen+1 {
@@ -569,7 +578,7 @@ func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred
 			if p.likeFast == likeFastContains {
 				return evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.likeNeedle, p.negated, nil, lut)
 			}
-			if p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2 {
+			if dictLikeBytePrefilterSound(col, p) {
 				return evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.prefilterLiteral, p.negated, func(b []byte) bool {
 					return matchSQLLike(b, p.likePattern, false)
 				}, lut)
@@ -4682,6 +4691,22 @@ var globalStrDistinctW16COptForceDisable atomic.Bool
 // mixed immutable + non-immutable part execution end-to-end.
 var globalStrDistinctDictRefAllowPartHook atomic.Pointer[func(*collections.ProjectedColumnBatch) bool]
 
+// globalStrDistinctDropPreHashesHook is an optional test-only predicate that
+// simulates per-batch DictHashes omission on a single worker so tests can
+// exercise hashed -> unhashed -> hashed inline cursor transitions deterministically.
+var globalStrDistinctDropPreHashesHook atomic.Pointer[func(*collections.ProjectedColumnBatch) bool]
+
+// globalStrDistinctInlineObserver is an opt-in test-only observer loaded once
+// per tryExecColumnarGlobalStringCountDistinct execution; when nil (all
+// production calls) zero atomic counters are touched.
+type globalStrDistinctInlineObserver struct {
+	fastBatches     atomic.Int64
+	fallbackBatches atomic.Int64
+	slab64KSeals    atomic.Int64
+}
+
+var globalStrDistinctInlineTestObserver atomic.Pointer[globalStrDistinctInlineObserver]
+
 // globalStrDistinctDictRefBypassCostModel is an internal test-only toggle used
 // by A/B benchmarks and unit tests to bypass the W15A avgDictStrLen/32MiB
 // dict-ref cost-model gate (reproducing pre-W15A behavior).
@@ -6915,6 +6940,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		return nil
 	}
 
+	inlineObs := globalStrDistinctInlineTestObserver.Load()
 	appendPartitionedSlow := func(workerID int, wp *globalStrDistinctWorkerParts, partIdx int, h uint64, b []byte, recSize int) error {
 		pb := &wp.parts[partIdx]
 		tightBudget := maxMem > 0 && (tinyBudget || curMem.Load() >= pressureWatermark)
@@ -6980,6 +7006,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 		}
 
+		if inlineObs != nil && cap(pb.buf) >= dictSlabTier2Size {
+			inlineObs.slab64KSeals.Add(1)
+		}
 		pb.appendChunked(h, b, recSize, wantCap)
 		curBytes := pb.approxBytes()
 		if curBytes > pb.accounted {
@@ -7297,7 +7326,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				preHashes := col.DictHashes
 				hasPreHashes := len(preHashes) >= dictLen
 				if hasPreHashes {
-					preHashes = preHashes[:dictLen]
+					if hook := globalStrDistinctDropPreHashesHook.Load(); hook != nil && (*hook)(batch) {
+						hasPreHashes = false
+					} else {
+						preHashes = preHashes[:dictLen]
+					}
 				}
 				if refID, ok := pinDictRef(); ok {
 					refHi := uint64(refID) << 32
@@ -7331,6 +7364,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					dictOffsets := col.DictOffsets
 					if hasPreHashes {
 						if useW16COpt {
+							if inlineObs != nil {
+								inlineObs.fastBatches.Add(1)
+							}
 							var hot *globalStrSharedHotInline
 							if allowSharedHot && !tr.skipHot {
 								hot = sharedHot.Load()
@@ -7465,6 +7501,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 								partCur[partIdx] = wp.parts[partIdx].buf
 							}
 						} else {
+							if inlineObs != nil {
+								inlineObs.fallbackBatches.Add(1)
+							}
 							for i, ci := range newCodes {
 								if i&1023 == 0 {
 									if err := ctx.Err(); err != nil {
@@ -7472,27 +7511,15 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 									}
 								}
 								b := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
-								if len(b) == 0 {
-									hasEmpty.Store(true)
-									continue
-								}
-								if uint64(len(b)) > math.MaxUint32-12 {
-									return ErrMemoryLimitExceeded
-								}
-								h := preHashes[ci]
-								partIdx := int(h >> globalStrDistinctPartShift)
-								pb := &wp.parts[partIdx]
-								recSize := 12 + len(b)
-								if len(pb.buf)+recSize <= cap(pb.buf) {
-									pb.appendInline(h, b, recSize)
-									continue
-								}
-								if err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize); err != nil {
+								if err := appendPartitionedWithHash(workerID, wp, preHashes[ci], b); err != nil {
 									return err
 								}
 							}
 						}
 					} else {
+						if inlineObs != nil {
+							inlineObs.fallbackBatches.Add(1)
+						}
 						for i, ci := range newCodes {
 							if i&1023 == 0 {
 								if err := ctx.Err(); err != nil {
@@ -7500,22 +7527,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 								}
 							}
 							b := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
-							if len(b) == 0 {
-								hasEmpty.Store(true)
-								continue
-							}
-							if uint64(len(b)) > math.MaxUint32-12 {
-								return ErrMemoryLimitExceeded
-							}
-							h := xxh3.Hash(b)
-							partIdx := int(h >> globalStrDistinctPartShift)
-							pb := &wp.parts[partIdx]
-							recSize := 12 + len(b)
-							if len(pb.buf)+recSize <= cap(pb.buf) {
-								pb.appendInline(h, b, recSize)
-								continue
-							}
-							if err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize); err != nil {
+							if err := appendPartitioned(workerID, wp, b); err != nil {
 								return err
 							}
 						}

@@ -422,3 +422,266 @@ func TestColumnarBufferSingleAtomicWorkIndicatorSurvivesRequeue(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointContextCancelsWhenColumnarStateMuHeld(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	meta := CollectionMeta{
+		Name: "col_barrier_smu_ctx",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "content", Path: "content", ValueType: ColumnStoreValueString},
+				},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	state := getTypedColumnL0BufferState(col, true)
+	if state == nil {
+		t.Fatal("expected non-nil typedColumnL0BufferState")
+	}
+	state.uncommittedRows.Store(1)
+	defer state.uncommittedRows.Store(0)
+
+	state.mu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.CheckpointContext(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			state.mu.Unlock()
+			t.Fatalf("expected DeadlineExceeded while columnar s.mu held, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		state.mu.Unlock()
+		t.Fatal("CheckpointContext blocked on columnar s.mu after context deadline")
+	}
+	state.mu.Unlock()
+}
+
+func TestCheckpointContextCancelsDrainCleanupAndResumesDeferredAsyncFlush(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	meta := CollectionMeta{
+		Name: "deferred_async_resume_ctx",
+		Options: CollectionOptions{
+			BufferedIndexedWrites:     true,
+			BufferedIndexedAsyncFlush: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "name", Field: "name", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("u1")}, [][]byte{[]byte(`{"name":"ada"}`)}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	domain := col.writeDomain
+	domain.mu.Lock()
+	rotateIndexedMutableToFlushUnitForAsyncLocked(domain)
+	domain.indexedAsyncFlushDeferred = true
+	// Keep domain.mu held across CheckpointContext cancellation so deferred
+	// drain cleanup cannot acquire domain.mu synchronously and must hand off
+	// recovery to a background goroutine without blocking CheckpointContext.
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.CheckpointContext(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			domain.mu.Unlock()
+			t.Fatalf("expected DeadlineExceeded while domain.mu held, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		domain.mu.Unlock()
+		t.Fatal("CheckpointContext blocked during cancelled drain cleanup while domain.mu held")
+	}
+	domain.mu.Unlock()
+
+	// Once domain.mu is released, the handed-off recovery goroutine must start
+	// the deferred async flush so queued writes are never stranded.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		domain.waitIndexedAsyncFlush()
+		domain.mu.RLock()
+		remaining := domain.count
+		deferred := domain.indexedAsyncFlushDeferred
+		domain.mu.RUnlock()
+		if remaining == 0 && !deferred {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("deferred async flush stayed stranded after domain.mu release: remaining=%d deferred=%v", remaining, deferred)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	doc, err := col.Get([]byte("u1"))
+	if err != nil || len(doc) == 0 {
+		t.Fatalf("expected deferred doc flushed and readable, got doc=%q err=%v", doc, err)
+	}
+}
+
+func TestChannelSelectWaitsCancelWithoutReacquiringMutex(t *testing.T) {
+	// 1. waitIndexedPrepareFreezeLockedContext must cancel without reacquiring domain.mu.
+	domain := &collectionWriteDomain{}
+	domain.mu.Lock()
+	domain.beginIndexedPrepareFreezeLocked()
+	entered := make(chan struct{})
+	done := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	go func() {
+		domain.mu.Lock()
+		close(entered)
+		_, err := domain.waitIndexedPrepareFreezeLockedContext(ctx)
+		done <- err
+	}()
+	// Release domain.mu so goroutine enters waitIndexedPrepareFreezeLockedContext,
+	// then reacquire and hold domain.mu across ctx cancellation.
+	domain.mu.Unlock()
+	<-entered
+	// Wait until waitIndexedPrepareFreezeLockedContext drops domain.mu and parks on indexedPrepareCh.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		domain.mu.Lock()
+		ch := domain.indexedPrepareCh
+		if ch != nil {
+			// Keep domain.mu HELD across ctx expiration!
+			break
+		}
+		domain.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("waitIndexedPrepareFreezeLockedContext did not park on indexedPrepareCh")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			domain.finishIndexedPrepareFreezeLocked()
+			domain.mu.Unlock()
+			t.Fatalf("waitIndexedPrepareFreezeLockedContext: expected DeadlineExceeded, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		domain.finishIndexedPrepareFreezeLocked()
+		domain.mu.Unlock()
+		t.Fatal("waitIndexedPrepareFreezeLockedContext blocked trying to reacquire domain.mu on cancel")
+	}
+	domain.finishIndexedPrepareFreezeLocked()
+	domain.mu.Unlock()
+
+	// 2. waitForCommandWALStageReservationLockedContext must cancel without reacquiring coord.mu.
+	coord := newCollectionCommandWALCoordinator()
+	coord.owner = domain
+	domain.commandWALStageReservations.Store(1)
+	defer domain.commandWALStageReservations.Store(0)
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() {
+		coord.mu.Lock()
+		done2 <- coord.waitForCommandWALStageReservationLockedContext(ctx2, domain)
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		coord.mu.Lock()
+		if coord.stageCh != nil {
+			// Keep coord.mu HELD across ctx2 expiration!
+			break
+		}
+		coord.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("waitForCommandWALStageReservationLockedContext did not park on stageCh")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-done2:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			coord.mu.Unlock()
+			t.Fatalf("waitForCommandWALStageReservationLockedContext: expected DeadlineExceeded, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		coord.mu.Unlock()
+		t.Fatal("waitForCommandWALStageReservationLockedContext blocked trying to reacquire coord.mu on cancel")
+	}
+	coord.mu.Unlock()
+}
+
+func TestHasPendingCheckpointWritesNonBlockingOnIndexedAsyncMu(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	meta := CollectionMeta{Name: "nonblocking_async_mu"}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	col.writeDomain.indexedAsyncMu.Lock()
+	defer col.writeDomain.indexedAsyncMu.Unlock()
+
+	if !mgr.hasPendingCheckpointWrites() {
+		t.Fatal("expected hasPendingCheckpointWrites to return true immediately when indexedAsyncMu is contended")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.CheckpointContext(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded while indexedAsyncMu held, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CheckpointContext blocked while indexedAsyncMu held")
+	}
+}

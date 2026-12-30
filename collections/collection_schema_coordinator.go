@@ -508,6 +508,25 @@ func (coord *collectionSchemaCoordinator) partitionLiveCarrierList() []*columnGr
 	return out
 }
 
+func (coord *collectionSchemaCoordinator) tryPartitionLiveCarrierList() ([]*columnGraphPartitionLiveCarrier, bool) {
+	if coord == nil {
+		return nil, true
+	}
+	if !coord.partitionLiveMu.TryRLock() {
+		return nil, false
+	}
+	if len(coord.partitionLiveCarriers) == 0 {
+		coord.partitionLiveMu.RUnlock()
+		return nil, true
+	}
+	out := make([]*columnGraphPartitionLiveCarrier, 0, len(coord.partitionLiveCarriers))
+	for _, carrier := range coord.partitionLiveCarriers {
+		out = append(out, carrier)
+	}
+	coord.partitionLiveMu.RUnlock()
+	return out, true
+}
+
 func (coord *collectionSchemaCoordinator) hasPartitionLiveCarrier() bool {
 	if coord == nil {
 		return false
@@ -747,10 +766,17 @@ func (coord *collectionSchemaCoordinator) unregisterDomain(domain *collectionWri
 }
 
 func (coord *collectionSchemaCoordinator) snapshotDomains() []*collectionWriteDomain {
+	domains, _ := coord.snapshotDomainsContext(context.Background())
+	return domains
+}
+
+func (coord *collectionSchemaCoordinator) snapshotDomainsContext(ctx context.Context) ([]*collectionWriteDomain, error) {
 	if coord == nil {
-		return nil
+		return nil, nil
 	}
-	coord.domainsMu.Lock()
+	if err := tryMutexLockWithContext(ctx, &coord.domainsMu); err != nil {
+		return nil, err
+	}
 	defer coord.domainsMu.Unlock()
 	out := make([]*collectionWriteDomain, 0, len(coord.domains))
 	for domain := range coord.domains {
@@ -758,7 +784,7 @@ func (coord *collectionSchemaCoordinator) snapshotDomains() []*collectionWriteDo
 			out = append(out, domain)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (coord *collectionSchemaCoordinator) lockChunkLifecycle(ctx context.Context, parentID string) (func(), error) {

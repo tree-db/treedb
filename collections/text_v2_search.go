@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/tree"
 )
 
@@ -151,33 +153,58 @@ type textV2NormBlockMinSummary struct {
 	mins     []uint32
 }
 
+const (
+	textV2SearchDefaultDocMapMaxBlocks = 4
+	textV2SearchMaxNormBlocks          = 32
+)
+
 type textV2SearchBlockCache struct {
-	normBlocks       map[uint64]textV2SearchNormBlock
-	normBlockMins    map[uint64]textV2NormBlockMinSummary
-	normBlockPool    []textV2SearchNormBlock
-	normRawScratch   []byte
-	normReaderInit   bool
-	normReader       *backenddb.SnapshotRootReader
-	docMapBlocks     map[uint64]textV2SearchDocMapBlock
-	docMapBlockPool  []textV2SearchDocMapBlock
-	docMapRawScratch []byte
+	normBlocks         map[uint64]textV2SearchNormBlock
+	flatNormSlots      []*textV2SearchFlatNormBlock
+	normBlockMins      map[uint64]textV2NormBlockMinSummary
+	normBlockPool      []textV2SearchNormBlock
+	lastNormBlockStart uint64
+	lastNormBlock      textV2SearchNormBlock
+	normRawScratch     []byte
+	normReaderInit     bool
+	normReader         *backenddb.SnapshotRootReader
+	docMapBlocks       map[uint64]textV2SearchDocMapBlock
+	docMapBlockPool    []textV2SearchDocMapBlock
+	docMapRawScratch   []byte
 	// Immutable for this query. Nil/all retain complete blocks, including
 	// historical entries; strict filters retain only their selected ordinals.
 	allowed *textV2SearchOrdinalAllowSet
 	// Optional hard cap on retained sidecar blocks per map during monotonic
 	// streaming scans (0 = unbounded).
 	maxBlocks int
+	// Optional override for normBlocks and normBlockMins capacity (0 = maxBlocks).
+	maxNormBlocks int
+}
+
+func (cache *textV2SearchBlockCache) effectiveMaxNormBlocks() int {
+	if cache == nil {
+		return 0
+	}
+	if cache.maxNormBlocks > 0 {
+		return cache.maxNormBlocks
+	}
+	return cache.maxBlocks
 }
 
 func (cache *textV2SearchBlockCache) recycleNormBlock(block textV2SearchNormBlock) {
 	if cache == nil || len(cache.normBlockPool) >= 4 {
 		return
 	}
-	if cache.maxBlocks > 0 && len(cache.normBlocks)+len(cache.normBlockPool) >= cache.maxBlocks {
+	maxNorm := cache.effectiveMaxNormBlocks()
+	if maxNorm > 0 && len(cache.normBlocks)+len(cache.normBlockPool) >= maxNorm {
 		return
 	}
-	if cap(block.Entries) == 0 && cap(block.FieldLengths) == 0 {
+	if block.flat == nil && cap(block.Entries) == 0 && cap(block.FieldLengths) == 0 {
 		return
+	}
+	if block.flat != nil {
+		block.flat.blockStart = 0
+		block.flat.present = [2]uint64{}
 	}
 	block.Entries = block.Entries[:0]
 	block.FieldLengths = block.FieldLengths[:0]
@@ -223,9 +250,23 @@ func (cache *textV2SearchBlockCache) evictBefore(ordinal uint64) {
 	if cache == nil || ordinal == 0 {
 		return
 	}
+	for _, slot := range cache.flatNormSlots {
+		if slot != nil && slot.blockStart != 0 && slot.blockSize > 0 && slot.blockStart <= math.MaxUint64-uint64(slot.blockSize) && slot.blockStart+uint64(slot.blockSize) <= ordinal {
+			if cache.lastNormBlockStart == slot.blockStart {
+				cache.lastNormBlockStart = 0
+				cache.lastNormBlock = textV2SearchNormBlock{}
+			}
+			slot.blockStart = 0
+			slot.present = [2]uint64{}
+		}
+	}
 	for blockStart, block := range cache.normBlocks {
 		if block.BlockSize > 0 && blockStart <= math.MaxUint64-uint64(block.BlockSize) && blockStart+uint64(block.BlockSize) <= ordinal {
 			delete(cache.normBlocks, blockStart)
+			if cache.lastNormBlockStart == blockStart {
+				cache.lastNormBlockStart = 0
+				cache.lastNormBlock = textV2SearchNormBlock{}
+			}
 			cache.recycleNormBlock(block)
 		}
 	}
@@ -246,7 +287,8 @@ func (cache *textV2SearchBlockCache) putNormBlockMinSummary(blockStart uint64, s
 	if cache.normBlockMins == nil {
 		cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
 	}
-	if _, exists := cache.normBlockMins[blockStart]; !exists && cache.maxBlocks > 0 && len(cache.normBlockMins) >= cache.maxBlocks {
+	maxNorm := cache.effectiveMaxNormBlocks()
+	if _, exists := cache.normBlockMins[blockStart]; !exists && maxNorm > 0 && len(cache.normBlockMins) >= maxNorm {
 		evictTextV2SmallestBlockKey(cache.normBlockMins)
 	}
 	cache.normBlockMins[blockStart] = summary
@@ -266,12 +308,59 @@ func evictTextV2SmallestBlockKey[V any](m map[uint64]V) {
 	}
 }
 
+type textV2SearchFlatNormBlock struct {
+	blockStart      uint64
+	blockSize       uint32
+	fieldCount      uint32
+	present         [2]uint64
+	flags           [128]byte
+	gen             [128]uint64
+	len16           []uint16
+	len32           []uint32
+	lenScratch      [4]uint32
+	lenScratchSlice []uint32
+}
+
+func (f *textV2SearchFlatNormBlock) generationAt(slot uint64) uint64 {
+	return f.gen[slot]
+}
+
+func (f *textV2SearchFlatNormBlock) lengthsAt(slot uint64) []uint32 {
+	fc := int(f.fieldCount)
+	base := int(slot) * fc
+	if f.len32 != nil {
+		return f.len32[base : base+fc]
+	}
+	var out []uint32
+	if fc <= len(f.lenScratch) {
+		out = f.lenScratch[:fc]
+	} else {
+		if cap(f.lenScratchSlice) < fc {
+			f.lenScratchSlice = make([]uint32, fc)
+		}
+		out = f.lenScratchSlice[:fc]
+	}
+	for j := 0; j < fc; j++ {
+		out[j] = uint32(f.len16[base+j])
+	}
+	return out
+}
+
+func (f *textV2SearchFlatNormBlock) lengthAt(slot uint64, fieldIdx int) uint32 {
+	idx := int(slot)*int(f.fieldCount) + fieldIdx
+	if f.len32 != nil {
+		return f.len32[idx]
+	}
+	return uint32(f.len16[idx])
+}
+
 type textV2SearchNormBlock struct {
 	BlockStart   uint64
 	BlockSize    uint32
 	FieldCount   uint32
 	Entries      []textV2SearchNormEntry
 	FieldLengths []uint32
+	flat         *textV2SearchFlatNormBlock
 }
 
 type textV2SearchNormEntry struct {
@@ -419,24 +508,82 @@ func (s *textV2SearchOrdinalAllowSet) rangeBounds(first, last uint64) (int, int,
 }
 
 type textV2SearchTopCandidate struct {
-	ordinal    uint64
-	generation uint64
-	documentID []byte
-	score      float64
-	term       string
-	posting    textV2SearchPostingValue
-	hasPosting bool
-	detail     *textV2SearchCandidate
+	ordinal       uint64
+	generation    uint64
+	documentID    []byte
+	knownID       string
+	docIDResolved bool
+	score         float64
+	term          string
+	posting       textV2SearchPostingValue
+	hasPosting    bool
+	detail        *textV2SearchCandidate
+}
+
+func (c textV2SearchTopCandidate) hasID() bool {
+	return c.docIDResolved || c.knownID != "" || c.documentID != nil
+}
+
+func (c textV2SearchTopCandidate) identity() textV2SearchIdentity {
+	if c.knownID != "" {
+		return textV2SearchIdentity{known: c.knownID}
+	}
+	return textV2SearchIdentity{inverse: c.documentID}
+}
+
+func (c textV2SearchTopCandidate) documentIDBytes() []byte {
+	if c.documentID != nil {
+		return append([]byte(nil), c.documentID...)
+	}
+	if c.knownID != "" {
+		return []byte(c.knownID)
+	}
+	return nil
 }
 
 type textV2SearchTopK struct {
-	limit      int
-	candidates []textV2SearchTopCandidate
+	limit                  int
+	useHeap                bool
+	candidates             []textV2SearchTopCandidate
+	incomingScratch        []byte
+	incomingScratchCharged uint64
+}
+
+func (t *textV2SearchTopK) detachIncomingID(src []byte, r *textV2TopCandidateResolver, stackBuf *[64]byte) ([]byte, error) {
+	if len(src) <= len(stackBuf) {
+		return append(stackBuf[:0], src...), nil
+	}
+	// Grow with an explicit capacity and admit the capacity delta BEFORE
+	// allocating so retained scratch never exceeds the admitted COW charge.
+	if len(src) > cap(t.incomingScratch) {
+		newCap := len(src)
+		if doubled := cap(t.incomingScratch) * 2; doubled > newCap {
+			newCap = doubled
+		}
+		if r != nil && r.catalog != nil && r.catalog.nativeText != nil {
+			charge := memtable.COWAllocationCharge(uint64(newCap))
+			if charge > t.incomingScratchCharged {
+				if err := r.catalog.nativeText.admit(charge - t.incomingScratchCharged); err != nil {
+					return nil, err
+				}
+				t.incomingScratchCharged = charge
+			}
+		}
+		t.incomingScratch = make([]byte, len(src), newCap)
+		copy(t.incomingScratch, src)
+		return t.incomingScratch, nil
+	}
+	t.incomingScratch = t.incomingScratch[:len(src)]
+	copy(t.incomingScratch, src)
+	return t.incomingScratch, nil
 }
 
 func (t *textV2SearchTopK) threshold() (float64, bool) {
 	if t == nil || t.limit <= 0 || len(t.candidates) < t.limit {
 		return 0, false
+	}
+	if t.useHeap {
+		return t.candidates[0].score, true
 	}
 	return t.candidates[len(t.candidates)-1].score, true
 }
@@ -444,6 +591,9 @@ func (t *textV2SearchTopK) threshold() (float64, bool) {
 func (t *textV2SearchTopK) worst() (textV2SearchTopCandidate, bool) {
 	if t == nil || t.limit <= 0 || len(t.candidates) < t.limit {
 		return textV2SearchTopCandidate{}, false
+	}
+	if t.useHeap {
+		return t.candidates[0], true
 	}
 	return t.candidates[len(t.candidates)-1], true
 }
@@ -455,8 +605,10 @@ func (t *textV2SearchTopK) needsDocumentIDForScore(score float64) bool {
 	if len(t.candidates) < t.limit {
 		return true
 	}
-	worst := t.candidates[len(t.candidates)-1].score
-	return score >= worst
+	if t.useHeap {
+		return score >= t.candidates[0].score
+	}
+	return score >= t.candidates[len(t.candidates)-1].score
 }
 
 func (t *textV2SearchTopK) add(candidate textV2SearchTopCandidate) bool {
@@ -467,6 +619,10 @@ func (t *textV2SearchTopK) add(candidate textV2SearchTopCandidate) bool {
 func (t *textV2SearchTopK) addCandidate(candidate textV2SearchTopCandidate) (int, bool, bool) {
 	if t == nil || t.limit <= 0 {
 		return -1, false, false
+	}
+	if t.useHeap {
+		pos, admitted, thresholdChanged, _ := t.addCandidateHeap(candidate, textV2SearchIdentity{}, false, nil)
+		return pos, admitted, thresholdChanged
 	}
 	beforeThreshold, beforeReady := t.threshold()
 	if len(t.candidates) == t.limit && !textV2TopCandidateLess(candidate, t.candidates[len(t.candidates)-1]) {
@@ -485,11 +641,309 @@ func (t *textV2SearchTopK) addCandidate(candidate textV2SearchTopCandidate) (int
 	return pos, true, afterReady && (!beforeReady || afterThreshold > beforeThreshold)
 }
 
+func (t *textV2SearchTopK) addCandidateHeap(
+	candidate textV2SearchTopCandidate,
+	incomingDocMap textV2SearchIdentity,
+	hasIncomingDocMap bool,
+	r *textV2TopCandidateResolver,
+) (int, bool, bool, error) {
+	if t == nil || t.limit <= 0 || math.IsNaN(candidate.score) || math.IsInf(candidate.score, 0) {
+		return -1, false, false, nil
+	}
+	if len(t.candidates) >= t.limit && candidate.score < t.candidates[0].score {
+		return -1, false, false, nil
+	}
+	// Detach recyclable incoming docmap bytes before any heap comparison can
+	// resolve a sibling/grandchild and overwrite the shared arena.
+	var incomingBuf [64]byte
+	var detachedIncoming []byte
+	var detachedR textV2TopCandidateResolver
+	if r != nil && r.hasIncoming && r.incomingDocMap.known == "" && len(r.incomingDocMap.inverse) > 0 {
+		copied, err := t.detachIncomingID(r.incomingDocMap.inverse, r, &incomingBuf)
+		if err != nil {
+			return -1, false, false, err
+		}
+		detachedIncoming = copied
+		detachedR = *r
+		detachedR.incomingDocMap.inverse = copied
+		r = &detachedR
+	}
+	beforeThreshold, beforeReady := t.threshold()
+	if len(t.candidates) < t.limit {
+		pos := len(t.candidates)
+		t.candidates = append(t.candidates, candidate)
+		pos, err := t.heapSiftUp(pos, r)
+		if err != nil {
+			return -1, false, false, err
+		}
+		afterThreshold, afterReady := t.threshold()
+		return pos, true, afterReady && (!beforeReady || afterThreshold > beforeThreshold), nil
+	}
+	worst := &t.candidates[0]
+	if candidate.score < worst.score {
+		return -1, false, false, nil
+	}
+	if candidate.score == worst.score {
+		if hasIncomingDocMap && incomingDocMap.known == "" && len(incomingDocMap.inverse) > 0 && r != nil && !worst.hasID() {
+			if len(detachedIncoming) == len(incomingDocMap.inverse) && len(detachedIncoming) > 0 {
+				incomingDocMap.inverse = detachedIncoming
+			} else {
+				var tieBuf [64]byte
+				copied, err := t.detachIncomingID(incomingDocMap.inverse, r, &tieBuf)
+				if err != nil {
+					return -1, false, false, err
+				}
+				incomingDocMap.inverse = copied
+			}
+		}
+		if r != nil && !worst.hasID() {
+			if err := r.resolve(worst); err != nil {
+				return -1, false, false, err
+			}
+		}
+		var cmp int
+		if hasIncomingDocMap {
+			cmp = incomingDocMap.compare(worst.identity())
+		} else {
+			cmp = compareTopCandidateID(candidate, *worst)
+		}
+		if cmp >= 0 {
+			return -1, false, false, nil
+		}
+		t.candidates[0] = candidate
+		if r != nil && !t.candidates[0].hasID() {
+			if hasIncomingDocMap {
+				if err := resolveTopCandidateFromDocMap(r.catalog, &t.candidates[0], incomingDocMap); err != nil {
+					return -1, false, false, err
+				}
+			} else if err := r.resolve(&t.candidates[0]); err != nil {
+				return -1, false, false, err
+			}
+		}
+	} else {
+		t.candidates[0] = candidate
+	}
+	pos, err := t.heapSiftDown(0, r)
+	if err != nil {
+		return -1, false, false, err
+	}
+	afterThreshold, afterReady := t.threshold()
+	return pos, true, afterReady && (!beforeReady || afterThreshold > beforeThreshold), nil
+}
+
+func (t *textV2SearchTopK) heapWorse(a, b *textV2SearchTopCandidate, r *textV2TopCandidateResolver) (bool, error) {
+	if a.score != b.score {
+		return a.score < b.score, nil
+	}
+	if r != nil {
+		// Resolve the incoming candidate before any other candidate because
+		// resolving a sibling can evict and overwrite the recyclable docmap
+		// arena backing r.incomingDocMap.inverse.
+		if r.hasIncoming && !b.hasID() && b.ordinal == r.incomingOrdinal {
+			if err := r.resolve(b); err != nil {
+				return false, err
+			}
+		}
+		if !a.hasID() {
+			if err := r.resolve(a); err != nil {
+				return false, err
+			}
+		}
+		if !b.hasID() {
+			if err := r.resolve(b); err != nil {
+				return false, err
+			}
+		}
+	}
+	return compareTopCandidateID(*a, *b) > 0, nil
+}
+
+func (t *textV2SearchTopK) heapSiftUp(i int, r *textV2TopCandidateResolver) (int, error) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		worse, err := t.heapWorse(&t.candidates[i], &t.candidates[parent], r)
+		if err != nil {
+			return i, err
+		}
+		if !worse {
+			break
+		}
+		t.candidates[i], t.candidates[parent] = t.candidates[parent], t.candidates[i]
+		i = parent
+	}
+	return i, nil
+}
+
+func (t *textV2SearchTopK) heapSiftDown(i int, r *textV2TopCandidateResolver) (int, error) {
+	n := len(t.candidates)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		worstIdx := i
+		worse, err := t.heapWorse(&t.candidates[left], &t.candidates[worstIdx], r)
+		if err != nil {
+			return i, err
+		}
+		if worse {
+			worstIdx = left
+		}
+		right := left + 1
+		if right < n {
+			worse, err = t.heapWorse(&t.candidates[right], &t.candidates[worstIdx], r)
+			if err != nil {
+				return i, err
+			}
+			if worse {
+				worstIdx = right
+			}
+		}
+		if worstIdx == i {
+			break
+		}
+		t.candidates[i], t.candidates[worstIdx] = t.candidates[worstIdx], t.candidates[i]
+		i = worstIdx
+	}
+	return i, nil
+}
+
+func (t *textV2SearchTopK) ensureWorstDocumentID(r *textV2TopCandidateResolver) error {
+	if t == nil || t.limit <= 0 || len(t.candidates) < t.limit || r == nil {
+		return nil
+	}
+	idx := len(t.candidates) - 1
+	if t.useHeap {
+		idx = 0
+	}
+	if t.candidates[idx].hasID() {
+		return nil
+	}
+	return r.resolve(&t.candidates[idx])
+}
+
+func resolveTopCandidateFromDocMap(catalog *collectionCatalog, c *textV2SearchTopCandidate, docMap textV2SearchIdentity) error {
+	if docMap.known != "" {
+		c.knownID = docMap.known
+		c.docIDResolved = true
+		return nil
+	}
+	if catalog != nil && catalog.nativeText != nil {
+		if err := catalog.nativeText.admitTopCandidateID(uint64(len(docMap.inverse))); err != nil {
+			return err
+		}
+	}
+	c.documentID = docMap.appendTo(nil)
+	c.docIDResolved = true
+	return nil
+}
+
+type textV2TopCandidateResolver struct {
+	snap            *backenddb.Snapshot
+	catalog         *collectionCatalog
+	ctx             *textV2SearchContext
+	cache           *textV2SearchBlockCache
+	incomingOrdinal uint64
+	incomingDocMap  textV2SearchIdentity
+	hasIncoming     bool
+	custom          func(*textV2SearchTopCandidate) error
+}
+
+func (r *textV2TopCandidateResolver) resolve(c *textV2SearchTopCandidate) error {
+	if r.hasIncoming && c.ordinal == r.incomingOrdinal {
+		return resolveTopCandidateFromDocMap(r.catalog, c, r.incomingDocMap)
+	}
+	if r.custom != nil {
+		return r.custom(c)
+	}
+	loaded, ok, err := r.cache.identityEntry(r.snap, r.catalog, r.ctx, c.ordinal)
+	if err != nil {
+		return err
+	}
+	if !ok || loaded.tombstoned() || loaded.Generation != c.generation {
+		return errMalformedTextStorage("text-v2 docmap identity changed or missing for ordinal %d", c.ordinal)
+	}
+	return resolveTopCandidateFromDocMap(r.catalog, c, loaded)
+}
+
+func (t *textV2SearchTopK) finalizeSorted(
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	ctx *textV2SearchContext,
+	cache *textV2SearchBlockCache,
+) error {
+	if t == nil || len(t.candidates) == 0 {
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.reqErr(); err != nil {
+			return err
+		}
+	}
+	hasUnresolved := false
+	for i := range t.candidates {
+		if !t.candidates[i].hasID() {
+			hasUnresolved = true
+			break
+		}
+	}
+	if hasUnresolved {
+		// Sort in place by ordinal (zero scratch allocation) so docmap block
+		// fetches proceed monotonically and each 128-doc block is loaded at most once.
+		slices.SortFunc(t.candidates, func(a, b textV2SearchTopCandidate) int {
+			if a.ordinal < b.ordinal {
+				return -1
+			}
+			if a.ordinal > b.ordinal {
+				return 1
+			}
+			return 0
+		})
+		for i := range t.candidates {
+			c := &t.candidates[i]
+			if c.hasID() {
+				continue
+			}
+			if ctx != nil {
+				if err := ctx.reqErr(); err != nil {
+					return err
+				}
+			}
+			loaded, ok, err := cache.identityEntry(snap, catalog, ctx, c.ordinal)
+			if err != nil {
+				return err
+			}
+			if !ok || loaded.tombstoned() || loaded.Generation != c.generation {
+				return errMalformedTextStorage("text-v2 docmap identity changed or missing for ordinal %d", c.ordinal)
+			}
+			if err := resolveTopCandidateFromDocMap(catalog, c, loaded); err != nil {
+				return err
+			}
+		}
+	}
+	slices.SortFunc(t.candidates, textV2TopCandidateCompare)
+	return nil
+}
+
+func compareTopCandidateID(a, b textV2SearchTopCandidate) int {
+	return a.identity().compare(b.identity())
+}
+
+func textV2TopCandidateCompare(a, b textV2SearchTopCandidate) int {
+	if a.score != b.score {
+		if a.score > b.score {
+			return -1
+		}
+		return 1
+	}
+	return compareTopCandidateID(a, b)
+}
+
 func textV2TopCandidateLess(a, b textV2SearchTopCandidate) bool {
 	if a.score != b.score {
 		return a.score > b.score
 	}
-	return bytes.Compare(a.documentID, b.documentID) < 0
+	return compareTopCandidateID(a, b) < 0
 }
 
 func (ctx *textV2SearchContext) reqErr() error {
@@ -1001,8 +1455,8 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 		fallbackOpts.textV2DisableBlockMax = true
 		return executeTextV2SearchWithContextAtSnapshot(c, snap, catalog, ctx, idx, fallbackOpts, []string{term}, TextSearchOperatorOR, allowSet, candidateLimit, maxPostingsScanned, resultMode, fallback)
 	}
-	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 4}
-	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
+	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: textV2SearchDefaultDocMapMaxBlocks, maxNormBlocks: textV2SearchMaxNormBlocks}
+	top := textV2SearchTopK{limit: opts.TopK, useHeap: true, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
 	fieldCount := len(ctx.fieldNames)
 	termIDF, err := textV2SearchTermIDF(term, ctx)
 	if err != nil {
@@ -1177,24 +1631,26 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 			if docMap.tombstoned() {
 				continue
 			}
-			beforeThreshold, beforeReady := top.threshold()
-			topCandidate := textV2SearchTopCandidate{ordinal: entry.Ordinal, generation: entry.Generation, documentID: docMap.candidateID(), score: score}
+			topCandidate := textV2SearchTopCandidate{ordinal: entry.Ordinal, generation: entry.Generation, knownID: docMap.known, docIDResolved: docMap.known != "", score: score}
 			if resultMode != textSearchResultScoreOnly || response.Explain != nil {
 				topCandidate.term = term
 				topCandidate.posting = posting
 				topCandidate.hasPosting = true
 			}
-			pos, admitted, _ := top.addCandidate(topCandidate)
-			if admitted && docMap.known == "" {
-				if catalog != nil && catalog.nativeText != nil {
-					if err := catalog.nativeText.admitTopCandidateID(uint64(len(top.candidates[pos].documentID))); err != nil {
-						return textV2FailClosedOrCanceled(ctx, response, err)
-					}
-				}
-				top.candidates[pos].documentID = docMap.appendTo(nil)
+			resolver := textV2TopCandidateResolver{
+				snap:            snap,
+				catalog:         catalog,
+				ctx:             ctx,
+				cache:           &cache,
+				incomingOrdinal: entry.Ordinal,
+				incomingDocMap:  docMap,
+				hasIncoming:     true,
 			}
-			afterThreshold, afterReady := top.threshold()
-			if afterReady && (!beforeReady || afterThreshold > beforeThreshold) {
+			_, _, thresholdChanged, err := top.addCandidateHeap(topCandidate, docMap, true, &resolver)
+			if err != nil {
+				return textV2FailClosedOrCanceled(ctx, response, err)
+			}
+			if thresholdChanged {
 				response.Stats.TextBlockMaxThresholds++
 			}
 		}
@@ -1222,6 +1678,9 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 		response.Results = []TextSearchResult{}
 		return response, nil
 	}
+	if err := top.finalizeSorted(snap, catalog, ctx, &cache); err != nil {
+		return textV2FailClosedOrCanceled(ctx, response, err)
+	}
 	response.Stats.TextCandidatesReturned = uint64(len(top.candidates))
 	response.Results = make([]TextSearchResult, len(top.candidates))
 	for i, candidate := range top.candidates {
@@ -1231,7 +1690,7 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 			}
 		}
 		result := TextSearchResult{
-			DocumentID: append([]byte(nil), candidate.documentID...),
+			DocumentID: candidate.documentIDBytes(),
 			IndexName:  idx.Name,
 			Rank:       i + 1,
 			Score:      candidate.score,
@@ -1348,8 +1807,8 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 		states = append(states, state)
 	}
 
-	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 4}
-	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
+	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: textV2SearchDefaultDocMapMaxBlocks, maxNormBlocks: textV2SearchMaxNormBlocks}
+	top := textV2SearchTopK{limit: opts.TopK, useHeap: true, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
 	var hasLastSeen bool
 	var lastSeenOrdinal uint64
 	scanStart := time.Now()
@@ -1458,6 +1917,9 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 		response.Results = []TextSearchResult{}
 		return response, nil
 	}
+	if err := top.finalizeSorted(snap, catalog, ctx, &cache); err != nil {
+		return textV2FailClosedOrCanceled(ctx, response, err)
+	}
 	response.Stats.TextCandidatesReturned = uint64(len(top.candidates))
 	response.Results = make([]TextSearchResult, len(top.candidates))
 	for i, candidate := range top.candidates {
@@ -1466,8 +1928,9 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 				return response, err
 			}
 		}
+		docID := candidate.documentIDBytes()
 		result := TextSearchResult{
-			DocumentID: append([]byte(nil), candidate.documentID...),
+			DocumentID: docID,
 			IndexName:  idx.Name,
 			Rank:       i + 1,
 			Score:      candidate.score,
@@ -1476,10 +1939,13 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 		var detail *textV2SearchCandidate
 		if candidate.detail != nil {
 			detail = candidate.detail
+			if detail.documentID == nil {
+				detail.documentID = docID
+			}
 		} else if (resultMode != textSearchResultScoreOnly || response.Explain != nil) && len(terms) > 1 {
 			var truncated bool
 			var err error
-			detail, truncated, err = buildTextV2SearchCandidateForTopTerms(snap, catalog, ctx, terms, candidate.ordinal, candidate.generation, candidate.documentID, candidate.score, maxPostingsScanned, &response.Stats)
+			detail, truncated, err = buildTextV2SearchCandidateForTopTerms(snap, catalog, ctx, terms, candidate.ordinal, candidate.generation, docID, candidate.score, maxPostingsScanned, &response.Stats)
 			if err != nil {
 				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
@@ -1943,26 +2409,28 @@ func visitTextV2ANDBlockMaxOverlap(
 							return false, false, errMalformedTextStorage("text-v2 norm/docmap generation mismatch for ordinal %d", target)
 						}
 						if !docMap.tombstoned() {
-							topCandidate := textV2SearchTopCandidate{ordinal: target, generation: norm.Generation, documentID: docMap.candidateID(), score: score}
-							pos, admitted, thresholdChanged := top.addCandidate(topCandidate)
-							if admitted {
-								if docMap.known == "" {
-									if catalog != nil && catalog.nativeText != nil {
-										if err := catalog.nativeText.admitTopCandidateID(uint64(len(top.candidates[pos].documentID))); err != nil {
-											return false, false, err
-										}
+							topCandidate := textV2SearchTopCandidate{ordinal: target, generation: norm.Generation, knownID: docMap.known, docIDResolved: docMap.known != "", score: score}
+							resolver := textV2TopCandidateResolver{
+								snap:            snap,
+								catalog:         catalog,
+								ctx:             ctx,
+								cache:           cache,
+								incomingOrdinal: target,
+								incomingDocMap:  docMap,
+								hasIncoming:     true,
+							}
+							pos, admitted, thresholdChanged, err := top.addCandidateHeap(topCandidate, docMap, true, &resolver)
+							if err != nil {
+								return false, false, err
+							}
+							if admitted && retainDetail {
+								detail := &textV2SearchCandidate{ordinal: target, generation: norm.Generation, documentID: top.candidates[pos].documentID, score: score}
+								for _, state := range states {
+									if err := detail.addPostingValue(state.term, state.entries[state.entryIdx].value); err != nil {
+										return false, false, err
 									}
-									top.candidates[pos].documentID = docMap.appendTo(nil)
 								}
-								if retainDetail {
-									detail := &textV2SearchCandidate{ordinal: target, generation: norm.Generation, documentID: top.candidates[pos].documentID, score: score}
-									for _, state := range states {
-										if err := detail.addPostingValue(state.term, state.entries[state.entryIdx].value); err != nil {
-											return false, false, err
-										}
-									}
-									top.candidates[pos].detail = detail
-								}
+								top.candidates[pos].detail = detail
 							}
 							if stats != nil && thresholdChanged {
 								stats.TextBlockMaxThresholds++
@@ -2042,8 +2510,8 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 		states = append(states, state)
 	}
 
-	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 4}
-	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
+	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: textV2SearchDefaultDocMapMaxBlocks, maxNormBlocks: textV2SearchMaxNormBlocks}
+	top := textV2SearchTopK{limit: opts.TopK, useHeap: true, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
 	activeScratch := make([]*textV2ANDBlockMaxTermState, 0, len(states))
 	var consecutiveFailedTightens int
 	var tightenSkipRemaining int
@@ -2154,6 +2622,9 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 		response.Results = []TextSearchResult{}
 		return response, nil
 	}
+	if err := top.finalizeSorted(snap, catalog, ctx, &cache); err != nil {
+		return textV2FailClosedOrCanceled(ctx, response, err)
+	}
 	response.Stats.TextCandidatesReturned = uint64(len(top.candidates))
 	response.Results = make([]TextSearchResult, len(top.candidates))
 	for i, candidate := range top.candidates {
@@ -2162,8 +2633,9 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 				return response, err
 			}
 		}
+		docID := candidate.documentIDBytes()
 		result := TextSearchResult{
-			DocumentID: append([]byte(nil), candidate.documentID...),
+			DocumentID: docID,
 			IndexName:  idx.Name,
 			Rank:       i + 1,
 			Score:      candidate.score,
@@ -2172,15 +2644,18 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 		var detail *textV2SearchCandidate
 		if candidate.detail != nil {
 			detail = candidate.detail
+			if detail.documentID == nil {
+				detail.documentID = docID
+			}
 		} else if candidate.hasPosting {
-			detail = &textV2SearchCandidate{ordinal: candidate.ordinal, generation: candidate.generation, documentID: append([]byte(nil), candidate.documentID...), score: candidate.score}
+			detail = &textV2SearchCandidate{ordinal: candidate.ordinal, generation: candidate.generation, documentID: append([]byte(nil), docID...), score: candidate.score}
 			if err := detail.addPostingValue(candidate.term, candidate.posting); err != nil {
 				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 		} else if resultMode != textSearchResultScoreOnly || response.Explain != nil {
 			var truncated bool
 			var err error
-			detail, truncated, err = buildTextV2SearchCandidateForTopMatchingTerms(snap, catalog, ctx, terms, candidate.ordinal, candidate.generation, candidate.documentID, candidate.score, maxPostingsScanned, &response.Stats)
+			detail, truncated, err = buildTextV2SearchCandidateForTopMatchingTerms(snap, catalog, ctx, terms, candidate.ordinal, candidate.generation, docID, candidate.score, maxPostingsScanned, &response.Stats)
 			if err != nil {
 				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
@@ -2523,33 +2998,35 @@ func visitTextV2ORBlockMaxCandidate(
 					return false, errMalformedTextStorage("text-v2 norm/docmap generation mismatch for ordinal %d", target)
 				}
 				if !docMap.tombstoned() {
-					topCandidate := textV2SearchTopCandidate{ordinal: target, generation: norm.Generation, documentID: docMap.candidateID(), score: score}
-					pos, admitted, thresholdChanged := top.addCandidate(topCandidate)
-					if admitted {
-						if docMap.known == "" {
-							if catalog != nil && catalog.nativeText != nil {
-								if err := catalog.nativeText.admitTopCandidateID(uint64(len(top.candidates[pos].documentID))); err != nil {
-									return false, err
-								}
+					topCandidate := textV2SearchTopCandidate{ordinal: target, generation: norm.Generation, knownID: docMap.known, docIDResolved: docMap.known != "", score: score}
+					resolver := textV2TopCandidateResolver{
+						snap:            snap,
+						catalog:         catalog,
+						ctx:             ctx,
+						cache:           cache,
+						incomingOrdinal: target,
+						incomingDocMap:  docMap,
+						hasIncoming:     true,
+					}
+					pos, admitted, thresholdChanged, err := top.addCandidateHeap(topCandidate, docMap, true, &resolver)
+					if err != nil {
+						return false, err
+					}
+					if admitted && retainDetail {
+						detail := &textV2SearchCandidate{ordinal: target, generation: norm.Generation, documentID: top.candidates[pos].documentID, score: score}
+						for _, state := range scoreStates {
+							if state == nil || state.exhausted || state.currentFirst() != target || state.entryIdx >= len(state.entries) || state.entries[state.entryIdx].ordinal != target {
+								continue
 							}
-							top.candidates[pos].documentID = docMap.appendTo(nil)
-						}
-						if retainDetail {
-							detail := &textV2SearchCandidate{ordinal: target, generation: norm.Generation, documentID: top.candidates[pos].documentID, score: score}
-							for _, state := range scoreStates {
-								if state == nil || state.exhausted || state.currentFirst() != target || state.entryIdx >= len(state.entries) || state.entries[state.entryIdx].ordinal != target {
-									continue
-								}
-								posting := state.entries[state.entryIdx].value
-								if posting.generation != norm.Generation {
-									continue
-								}
-								if err := detail.addPostingValue(state.term, posting); err != nil {
-									return false, err
-								}
+							posting := state.entries[state.entryIdx].value
+							if posting.generation != norm.Generation {
+								continue
 							}
-							top.candidates[pos].detail = detail
+							if err := detail.addPostingValue(state.term, posting); err != nil {
+								return false, err
+							}
 						}
+						top.candidates[pos].detail = detail
 					}
 					if stats != nil && thresholdChanged {
 						stats.TextBlockMaxThresholds++
@@ -2627,7 +3104,7 @@ func scoreTextV2ANDBlockMaxCandidate(states []*textV2ANDBlockMaxTermState, ctx *
 			combinedTF += ctx.fieldWeights[fieldIdx] * normalizedTF
 		}
 		if combinedTF > 0 {
-			score += idf * ((combinedTF * (textSearchBM25K1 + 1)) / (combinedTF + textSearchBM25K1))
+			score += textV2BM25FSaturate(idf, combinedTF)
 		}
 	}
 	return score, nil
@@ -3047,7 +3524,33 @@ func textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(idf float64, summa
 	if combinedTFUpper <= 0 {
 		return 0, nil
 	}
-	return idf * ((combinedTFUpper * (textSearchBM25K1 + 1)) / (combinedTFUpper + textSearchBM25K1)), nil
+	return textV2BM25FUpperBoundSaturate(idf, combinedTFUpper), nil
+}
+
+func textV2BM25FSaturate(idf, combinedTF float64) float64 {
+	if combinedTF <= 0 || idf == 0 || math.IsNaN(combinedTF) || math.IsNaN(idf) {
+		return 0
+	}
+	num := combinedTF * (textSearchBM25K1 + 1)
+	den := combinedTF + textSearchBM25K1
+	if math.IsInf(num, 1) || math.IsInf(den, 1) {
+		return idf * (textSearchBM25K1 + 1)
+	}
+	return idf * (num / den)
+}
+
+func textV2BM25FUpperBoundSaturate(idf, combinedTF float64) float64 {
+	if combinedTF <= 0 || idf == 0 || math.IsNaN(combinedTF) || math.IsNaN(idf) {
+		return 0
+	}
+	num := combinedTF * (textSearchBM25K1 + 1)
+	den := combinedTF + textSearchBM25K1
+	if math.IsInf(num, 1) || math.IsInf(den, 1) {
+		// Return +Inf when the bound calculation overflows so block-max pruning
+		// never skips a finite document score that rounds above idf*(k1+1).
+		return math.Inf(1)
+	}
+	return idf * (num / den)
 }
 
 func textV2SearchTightUpperBoundSkipsRange(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, upperBound float64, first, last uint64, top *textV2SearchTopK) (bool, error) {
@@ -3059,13 +3562,27 @@ func textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap *backenddb.Snapshot,
 	if !ok {
 		return false, nil
 	}
+	if math.IsNaN(upperBound) || math.IsNaN(worst.score) {
+		return false, nil
+	}
 	if upperBound < worst.score {
 		return true, nil
 	}
 	if upperBound > worst.score {
 		return false, nil
 	}
-	if allowSet == nil && len(supersetMinDocID) > 0 && bytes.Compare(supersetMinDocID, worst.documentID) >= 0 {
+	resolver := textV2TopCandidateResolver{
+		snap:    snap,
+		catalog: catalog,
+		ctx:     ctx,
+		cache:   cache,
+	}
+	if err := top.ensureWorstDocumentID(&resolver); err != nil {
+		return false, err
+	}
+	worst, _ = top.worst()
+	worstID := worst.identity()
+	if allowSet == nil && len(supersetMinDocID) > 0 && (textV2SearchIdentity{inverse: supersetMinDocID}).compare(worstID) >= 0 {
 		return true, nil
 	}
 	minDocID, hasLive, complete, err := cache.minDocumentIDInAllowedRange(snap, catalog, ctx, allowSet, first, last)
@@ -3078,7 +3595,7 @@ func textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap *backenddb.Snapshot,
 	if !hasLive {
 		return true, nil
 	}
-	return minDocID.compare(textV2SearchIdentity{inverse: worst.documentID}) >= 0, nil
+	return minDocID.compare(worstID) >= 0, nil
 }
 
 func scoreTextV2SearchPostingValue(term string, posting textV2SearchPostingValue, ctx *textV2SearchContext, norm textV2SearchNormEntry) (float64, error) {
@@ -3115,7 +3632,7 @@ func scoreTextV2SearchPostingValue(term string, posting textV2SearchPostingValue
 	if combinedTF <= 0 {
 		return 0, nil
 	}
-	return idf * ((combinedTF * (textSearchBM25K1 + 1)) / (combinedTF + textSearchBM25K1)), nil
+	return textV2BM25FSaturate(idf, combinedTF), nil
 }
 
 func scoreTextV2SearchCandidate(candidate *textV2SearchCandidate, terms []string, ctx *textV2SearchContext, norm textV2SearchNormEntry) (float64, error) {
@@ -3156,7 +3673,7 @@ func scoreTextV2SearchCandidate(candidate *textV2SearchCandidate, terms []string
 			combinedTF += ctx.fieldWeights[fieldIdx] * normalizedTF
 		}
 		if combinedTF > 0 {
-			score += idf * ((combinedTF * (textSearchBM25K1 + 1)) / (combinedTF + textSearchBM25K1))
+			score += textV2BM25FSaturate(idf, combinedTF)
 		}
 	}
 	return score, nil
@@ -3413,7 +3930,187 @@ func decodeTextV2SearchNormBlockSelectedInto(reuse textV2SearchNormBlock, raw []
 	return block, nil
 }
 
+func decodeTextV2SearchNormBlockFlatInto(reuse textV2SearchNormBlock, raw []byte, expectedFieldCount uint32, allowed *textV2SearchOrdinalAllowSet) (textV2SearchNormBlock, error) {
+	cur, err := textV2ValueCursor(raw, textV2NormBlockValueVersion, "norm block")
+	if err != nil {
+		return textV2SearchNormBlock{}, err
+	}
+	blockStart, err := cur.readUvarint()
+	if err != nil {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm block start: %v", err)
+	}
+	blockSizeRaw, err := cur.readUvarint()
+	if err != nil {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm block size: %v", err)
+	}
+	fieldCountRaw, err := cur.readUvarint()
+	if err != nil {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm field count: %v", err)
+	}
+	entryCount, err := cur.readUvarint()
+	if err != nil {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm entry count: %v", err)
+	}
+	if entryCount > uint64(cur.remaining()+1) {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm entry count too large")
+	}
+	blockSize := checkedTextUint32(blockSizeRaw)
+	fieldCount := checkedTextUint32(fieldCountRaw)
+	if err := validateTextV2BlockHeader(blockStart, blockSizeRaw, blockSize, "norm"); err != nil {
+		return textV2SearchNormBlock{}, err
+	}
+	if uint64(fieldCount) != fieldCountRaw || fieldCount == 0 {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm field count invalid")
+	}
+	if blockSize != textV2DefaultNormBlockSize {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm block size %d want %d", blockSize, textV2DefaultNormBlockSize)
+	}
+	if expectedFieldCount > 0 && fieldCount != expectedFieldCount {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm field count %d want %d", fieldCount, expectedFieldCount)
+	}
+	if fieldCount > textV2PostingBlockMaxFieldCount || uint64(blockSize) > uint64(int(^uint(0)>>1))/uint64(fieldCount) {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm block too large")
+	}
+	if entryCount > 0 && fieldCountRaw > 0 && entryCount > uint64(cur.remaining())/fieldCountRaw {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm field count exceeds remaining payload")
+	}
+	if entryCount > uint64(int(^uint(0)>>1)) || entryCount*fieldCountRaw > uint64(int(^uint(0)>>1)) {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm block too large")
+	}
+	selection, _ := newTextV2SearchBlockSelection(allowed, blockStart, blockSize, entryCount)
+	flat := reuse.flat
+	if flat == nil {
+		flat = &textV2SearchFlatNormBlock{}
+	}
+	needLengths := int(blockSize) * int(fieldCountRaw)
+	flat.blockStart = blockStart
+	flat.blockSize = blockSize
+	flat.fieldCount = fieldCount
+	flat.present = [2]uint64{}
+	if flat.len32 != nil {
+		if cap(flat.len32) < needLengths {
+			flat.len32 = make([]uint32, needLengths)
+		} else {
+			flat.len32 = flat.len32[:needLengths]
+		}
+	} else {
+		if cap(flat.len16) < needLengths {
+			flat.len16 = make([]uint16, needLengths)
+		} else {
+			flat.len16 = flat.len16[:needLengths]
+		}
+	}
+	promoteLen32 := func(curBase, curField int) {
+		if flat.len32 != nil {
+			return
+		}
+		buf := make([]uint32, needLengths)
+		for wordIdx, word := range flat.present {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				word &= word - 1
+				s := wordIdx*64 + bit
+				base := s * int(fieldCount)
+				for j := 0; j < int(fieldCount); j++ {
+					buf[base+j] = uint32(flat.len16[base+j])
+				}
+			}
+		}
+		// Copy already-decoded fields of the current entry before it is marked present.
+		for j := 0; j < curField; j++ {
+			buf[curBase+j] = uint32(flat.len16[curBase+j])
+		}
+		flat.len32 = buf
+		flat.len16 = nil
+	}
+
+	var prev uint64
+	fc := int(fieldCount)
+	for i := uint64(0); i < entryCount; i++ {
+		ordinal, err := cur.readUvarint()
+		if err != nil {
+			return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm entry[%d] ordinal: %v", i, err)
+		}
+		generation, err := cur.readUvarint()
+		if err != nil {
+			return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm entry[%d] generation: %v", i, err)
+		}
+		if cur.remaining() == 0 {
+			return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm entry[%d] missing flags", i)
+		}
+		flags := cur.buf[cur.pos]
+		cur.pos++
+		if err := validateTextV2BlockEntry(blockStart, blockSize, ordinal, generation, flags, prev, i, "norm"); err != nil {
+			return textV2SearchNormBlock{}, err
+		}
+		keep := selection.keep(ordinal)
+		if keep {
+			slot := ordinal - blockStart
+			flat.gen[slot] = generation
+			flat.flags[slot] = flags
+			base := int(slot) * fc
+			for j := 0; j < fc; j++ {
+				length, err := cur.readUvarint()
+				if err != nil {
+					return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm entry[%d] field[%d] length: %v", i, j, err)
+				}
+				if uint64(checkedTextUint32(length)) != length {
+					return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm entry[%d] field[%d] length overflows uint32", i, j)
+				}
+				if flat.len32 != nil {
+					flat.len32[base+j] = uint32(length)
+				} else if length <= math.MaxUint16 {
+					flat.len16[base+j] = uint16(length)
+				} else {
+					promoteLen32(base, j)
+					flat.len32[base+j] = uint32(length)
+				}
+			}
+			// Mark present after promoting/populating lengths for this slot.
+			flat.present[slot>>6] |= uint64(1) << (slot & 63)
+		} else {
+			for j := 0; j < fc; j++ {
+				length, err := cur.readUvarint()
+				if err != nil {
+					return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm entry[%d] field[%d] length: %v", i, j, err)
+				}
+				if uint64(checkedTextUint32(length)) != length {
+					return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm entry[%d] field[%d] length overflows uint32", i, j)
+				}
+			}
+		}
+		prev = ordinal
+	}
+	if cur.remaining() != 0 {
+		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm trailing bytes")
+	}
+	return textV2SearchNormBlock{
+		BlockStart: blockStart,
+		BlockSize:  blockSize,
+		FieldCount: fieldCount,
+		flat:       flat,
+	}, nil
+}
+
 func (b textV2SearchNormBlock) find(ordinal uint64) (textV2SearchNormEntry, bool) {
+	if f := b.flat; f != nil {
+		if ordinal < f.blockStart {
+			return textV2SearchNormEntry{}, false
+		}
+		slot := ordinal - f.blockStart
+		if slot >= uint64(f.blockSize) {
+			return textV2SearchNormEntry{}, false
+		}
+		if f.present[slot>>6]&(uint64(1)<<(slot&63)) == 0 {
+			return textV2SearchNormEntry{}, false
+		}
+		return textV2SearchNormEntry{
+			Ordinal:      ordinal,
+			Generation:   f.generationAt(slot),
+			Flags:        f.flags[slot],
+			FieldLengths: f.lengthsAt(slot),
+		}, true
+	}
 	i := sort.Search(len(b.Entries), func(i int) bool { return b.Entries[i].Ordinal >= ordinal })
 	if i < len(b.Entries) && b.Entries[i].Ordinal == ordinal {
 		return b.Entries[i], true
@@ -3517,51 +4214,142 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 	if blockStart == 0 {
 		return textV2SearchNormBlock{}, false, errMalformedTextStorage("text-v2 invalid norm block start")
 	}
-	if cache.normBlocks == nil {
-		cache.normBlocks = make(map[uint64]textV2SearchNormBlock)
+	if cache.lastNormBlockStart == blockStart {
+		return cache.lastNormBlock, true, nil
 	}
-	block, ok := cache.normBlocks[blockStart]
-	if ok {
-		return block, true, nil
-	}
-	// Evict before decoding on cache miss so at most maxBlocks (4) live blocks
-	// ever coexist (maxBlocks-1 cached + 1 in-flight decode).
-	if cache.maxBlocks > 0 && len(cache.normBlocks) >= cache.maxBlocks {
-		var oldest uint64
-		hasOldest := false
-		for k := range cache.normBlocks {
-			if !hasOldest || k < oldest {
-				oldest = k
-				hasOldest = true
+	directMapped := cache.maxNormBlocks == textV2SearchMaxNormBlocks
+	var directSlotIdx uint64
+	var directReuse textV2SearchNormBlock
+	if directMapped {
+		directSlotIdx = ((blockStart - 1) / uint64(textV2DefaultNormBlockSize)) & (textV2SearchMaxNormBlocks - 1)
+		if cache.flatNormSlots != nil {
+			if slot := cache.flatNormSlots[directSlotIdx]; slot != nil && slot.blockStart == blockStart {
+				block := textV2SearchNormBlock{
+					BlockStart: slot.blockStart,
+					BlockSize:  slot.blockSize,
+					FieldCount: slot.fieldCount,
+					flat:       slot,
+				}
+				cache.lastNormBlockStart = blockStart
+				cache.lastNormBlock = block
+				return block, true, nil
+			} else if slot != nil {
+				if cache.lastNormBlockStart == slot.blockStart {
+					cache.lastNormBlockStart = 0
+					cache.lastNormBlock = textV2SearchNormBlock{}
+				}
+				directReuse = textV2SearchNormBlock{flat: slot}
 			}
 		}
-		if hasOldest {
-			evicted := cache.normBlocks[oldest]
-			delete(cache.normBlocks, oldest)
-			cache.recycleNormBlock(evicted)
+	} else {
+		if cache.normBlocks == nil {
+			cache.normBlocks = make(map[uint64]textV2SearchNormBlock)
+		}
+		block, ok := cache.normBlocks[blockStart]
+		if ok {
+			cache.lastNormBlockStart = blockStart
+			cache.lastNormBlock = block
+			return block, true, nil
+		}
+		// Evict before decoding on cache miss so at most maxNorm live blocks
+		// ever coexist (maxNorm-1 cached + 1 in-flight decode).
+		maxNorm := cache.effectiveMaxNormBlocks()
+		if maxNorm > 0 && len(cache.normBlocks) >= maxNorm {
+			var oldest uint64
+			hasOldest := false
+			for k := range cache.normBlocks {
+				if !hasOldest || k < oldest {
+					oldest = k
+					hasOldest = true
+				}
+			}
+			if hasOldest {
+				evicted := cache.normBlocks[oldest]
+				delete(cache.normBlocks, oldest)
+				if cache.lastNormBlockStart == oldest {
+					cache.lastNormBlockStart = 0
+					cache.lastNormBlock = textV2SearchNormBlock{}
+				}
+				cache.recycleNormBlock(evicted)
+			}
 		}
 	}
 	var blockKeyBuf [10]byte
 	blockKeyBuf[0] = textV2KeyVersion
 	blockKeyBuf[1] = textV2KeyKindBlock
 	binary.BigEndian.PutUint64(blockKeyBuf[2:], blockStart)
+	useFlat := directMapped || cache.maxNormBlocks > 0 || cache.maxBlocks > 0 || (catalog != nil && catalog.nativeText != nil && catalog.nativeText.servingStreaming)
 	var decoded textV2SearchNormBlock
 	if catalog != nil && catalog.nativeText != nil {
 		var found bool
 		var err error
-		reuse := cache.borrowNormBlock()
-		decoded, found, err = catalog.nativeText.normBlockSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], cache.allowed)
+		reuse := directReuse
+		if !directMapped {
+			reuse = cache.borrowNormBlock()
+		}
+		var beforeAlloc func() (textV2SearchNormBlock, error)
+		if useFlat && reuse.flat == nil && catalog.nativeText.servingStreaming {
+			beforeAlloc = func() (textV2SearchNormBlock, error) {
+				err := catalog.nativeText.admitNormBlockSlot()
+				if err == nil {
+					return textV2SearchNormBlock{}, nil
+				}
+				if errors.Is(err, memtable.ErrCOWCapacity) {
+					if directMapped && cache.flatNormSlots != nil {
+						for vi, victim := range cache.flatNormSlots {
+							if victim != nil {
+								delete(cache.normBlockMins, victim.blockStart)
+								if cache.lastNormBlockStart == victim.blockStart {
+									cache.lastNormBlockStart = 0
+									cache.lastNormBlock = textV2SearchNormBlock{}
+								}
+								cache.flatNormSlots[vi] = nil
+								return textV2SearchNormBlock{flat: victim}, nil
+							}
+						}
+					} else if !directMapped && len(cache.normBlocks) > 0 {
+						for k, victim := range cache.normBlocks {
+							delete(cache.normBlocks, k)
+							delete(cache.normBlockMins, k)
+							if cache.lastNormBlockStart == k {
+								cache.lastNormBlockStart = 0
+								cache.lastNormBlock = textV2SearchNormBlock{}
+							}
+							if victim.flat != nil {
+								return textV2SearchNormBlock{flat: victim.flat}, nil
+							}
+						}
+					}
+				}
+				return textV2SearchNormBlock{}, err
+			}
+		}
+		if useFlat {
+			decoded, found, err = catalog.nativeText.normBlockFlatSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], uint32(len(ctx.fieldNames)), cache.allowed, beforeAlloc)
+		} else {
+			decoded, found, err = catalog.nativeText.normBlockSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], cache.allowed)
+		}
 		// A codec error follows a successful lookup; lookup/admission errors
 		// precede this counter, exactly as on the owned fetch path.
 		if stats != nil && (err == nil || found) {
 			stats.TextNormLookups++
 		}
 		if err != nil {
-			cache.recycleNormBlock(reuse)
+			if directMapped && reuse.flat != nil {
+				reuse.flat.blockStart = 0
+				reuse.flat.present = [2]uint64{}
+			} else if !directMapped {
+				cache.recycleNormBlock(reuse)
+			}
 			return textV2SearchNormBlock{}, false, err
 		}
 		if !found {
-			cache.recycleNormBlock(reuse)
+			if directMapped && reuse.flat != nil {
+				reuse.flat.blockStart = 0
+				reuse.flat.present = [2]uint64{}
+			} else if !directMapped {
+				cache.recycleNormBlock(reuse)
+			}
 			return textV2SearchNormBlock{}, false, nil
 		}
 	} else {
@@ -3600,29 +4388,73 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 		if !found {
 			return textV2SearchNormBlock{}, false, nil
 		}
-		reuse := cache.borrowNormBlock()
-		decoded, err = decodeTextV2SearchNormBlockSelectedInto(reuse, raw, cache.allowed)
+		reuse := directReuse
+		if !directMapped {
+			reuse = cache.borrowNormBlock()
+		}
+		if useFlat {
+			decoded, err = decodeTextV2SearchNormBlockFlatInto(reuse, raw, uint32(len(ctx.fieldNames)), cache.allowed)
+		} else {
+			decoded, err = decodeTextV2SearchNormBlockSelectedInto(reuse, raw, cache.allowed)
+		}
 		if err != nil {
-			cache.recycleNormBlock(reuse)
+			if directMapped && reuse.flat != nil {
+				reuse.flat.blockStart = 0
+				reuse.flat.present = [2]uint64{}
+			} else if !directMapped {
+				cache.recycleNormBlock(reuse)
+			}
 			return textV2SearchNormBlock{}, false, err
 		}
 	}
 	if decoded.BlockStart != blockStart || decoded.BlockSize != textV2DefaultNormBlockSize || decoded.FieldCount != uint32(len(ctx.fieldNames)) {
-		cache.recycleNormBlock(decoded)
+		if directMapped && decoded.flat != nil {
+			decoded.flat.blockStart = 0
+			decoded.flat.present = [2]uint64{}
+		} else if !directMapped {
+			cache.recycleNormBlock(decoded)
+		}
 		return textV2SearchNormBlock{}, false, errMalformedTextStorage("text-v2 norm block key/value mismatch")
 	}
 	// The decoder still validates the complete consumed record. Validate every
 	// retained known tuple before any caller can tombstone/score-bound skip it.
 	if cache.allowed != nil {
-		for _, entry := range decoded.Entries {
-			if known, ok := cache.allowed.ordinals[entry.Ordinal]; ok && known.documentID != "" {
-				if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.NormGeneration || entry.Generation != known.generation || entry.Flags != known.flags {
-					return textV2SearchNormBlock{}, false, errMalformedTextStorage("text-v2 norm/forward identity mismatch for ordinal %d", entry.Ordinal)
+		if f := decoded.flat; f != nil {
+			for wordIdx, word := range f.present {
+				for word != 0 {
+					bit := bits.TrailingZeros64(word)
+					word &= word - 1
+					slot := uint64(wordIdx*64 + bit)
+					ordinal := f.blockStart + slot
+					if known, ok := cache.allowed.ordinals[ordinal]; ok && known.documentID != "" {
+						gen := f.generationAt(slot)
+						flags := f.flags[slot]
+						if ordinal >= ctx.status.NextOrdinal || gen > ctx.status.NormGeneration || gen != known.generation || flags != known.flags {
+							return textV2SearchNormBlock{}, false, errMalformedTextStorage("text-v2 norm/forward identity mismatch for ordinal %d", ordinal)
+						}
+					}
+				}
+			}
+		} else {
+			for _, entry := range decoded.Entries {
+				if known, ok := cache.allowed.ordinals[entry.Ordinal]; ok && known.documentID != "" {
+					if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.NormGeneration || entry.Generation != known.generation || entry.Flags != known.flags {
+						return textV2SearchNormBlock{}, false, errMalformedTextStorage("text-v2 norm/forward identity mismatch for ordinal %d", entry.Ordinal)
+					}
 				}
 			}
 		}
 	}
-	cache.normBlocks[blockStart] = decoded
+	if directMapped {
+		if cache.flatNormSlots == nil {
+			cache.flatNormSlots = make([]*textV2SearchFlatNormBlock, textV2SearchMaxNormBlocks)
+		}
+		cache.flatNormSlots[directSlotIdx] = decoded.flat
+	} else {
+		cache.normBlocks[blockStart] = decoded
+	}
+	cache.lastNormBlockStart = blockStart
+	cache.lastNormBlock = decoded
 	return decoded, true, nil
 }
 
@@ -3713,6 +4545,46 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInRange(snap *backenddb.Snap
 			for i := range blockMins {
 				blockMins[i] = math.MaxUint32
 			}
+		}
+		if f := block.flat; f != nil {
+			fc := len(ctx.fieldNames)
+			if int(f.fieldCount) != fc {
+				return false, false, errMalformedTextStorage("text-v2 norm entry field count %d want %d", f.fieldCount, fc)
+			}
+			for ordinal := overlapFirst; ordinal <= overlapLast; ordinal++ {
+				slot := ordinal - f.blockStart
+				if slot >= uint64(f.blockSize) || f.present[slot>>6]&(uint64(1)<<(slot&63)) == 0 {
+					if fullBlock {
+						cache.putNormBlockMinSummary(blockStart, textV2NormBlockMinSummary{hasLive: blockHasLive, complete: false})
+					}
+					return hasLive, false, nil
+				}
+				gen := f.generationAt(slot)
+				if ordinal >= ctx.status.NextOrdinal || gen > ctx.status.NormGeneration {
+					return false, false, errMalformedTextStorage("text-v2 norm entry outside status snapshot")
+				}
+				if f.flags[slot]&textV2DocFlagTombstone == 0 {
+					for fieldIdx := 0; fieldIdx < fc; fieldIdx++ {
+						length := f.lengthAt(slot, fieldIdx)
+						if length < mins[fieldIdx] {
+							mins[fieldIdx] = length
+						}
+						if fullBlock && length < blockMins[fieldIdx] {
+							blockMins[fieldIdx] = length
+						}
+					}
+					hasLive = true
+					blockHasLive = true
+				}
+			}
+			if fullBlock {
+				cache.putNormBlockMinSummary(blockStart, textV2NormBlockMinSummary{hasLive: blockHasLive, complete: true, mins: blockMins})
+			}
+			if blockStart > math.MaxUint64-uint64(textV2DefaultNormBlockSize) {
+				break
+			}
+			blockStart += uint64(textV2DefaultNormBlockSize)
+			continue
 		}
 		idx := sort.Search(len(block.Entries), func(i int) bool { return block.Entries[i].Ordinal >= overlapFirst })
 		expectedOrdinal := overlapFirst

@@ -13,6 +13,7 @@ import (
 type collectionCommandWALCoordinator struct {
 	mu               sync.Mutex
 	cond             *sync.Cond
+	stageCh          chan struct{}
 	owner            *collectionWriteDomain
 	typedUpsertGroup *typedUpsertGroup
 }
@@ -57,6 +58,19 @@ func (coord *collectionCommandWALCoordinator) condLocked() *sync.Cond {
 	return coord.cond
 }
 
+func (coord *collectionCommandWALCoordinator) broadcastStageLocked() {
+	if coord == nil {
+		return
+	}
+	if coord.stageCh != nil {
+		close(coord.stageCh)
+		coord.stageCh = nil
+	}
+	if coord.cond != nil {
+		coord.cond.Broadcast()
+	}
+}
+
 func (domain *collectionWriteDomain) commandWALCoordinatorForDomain(db *backenddb.DB) *collectionCommandWALCoordinator {
 	if domain == nil {
 		return nil
@@ -99,9 +113,7 @@ func (domain *collectionWriteDomain) reserveCommandWALCoordinatorOwnerLocked() {
 	}
 	coord.owner = domain
 	domain.commandWALCoordinatorOwned.Store(true)
-	if cond := coord.condLocked(); cond != nil {
-		cond.Broadcast()
-	}
+	coord.broadcastStageLocked()
 	coord.mu.Unlock()
 }
 
@@ -121,9 +133,7 @@ func (domain *collectionWriteDomain) clearCommandWALCoordinatorOwnerIfNoPendingL
 	if coord.owner == domain {
 		coord.owner = nil
 		domain.commandWALCoordinatorOwned.Store(false)
-		if cond := coord.condLocked(); cond != nil {
-			cond.Broadcast()
-		}
+		coord.broadcastStageLocked()
 	}
 	coord.mu.Unlock()
 }
@@ -161,9 +171,7 @@ func (c *Collection) lockCommandWALStageCoordinatorWithRawPublishState(rawPublis
 			domain.commandWALStageReservations.Add(1)
 			coord.owner = domain
 			domain.commandWALCoordinatorOwned.Store(true)
-			if cond := coord.condLocked(); cond != nil {
-				cond.Broadcast()
-			}
+			coord.broadcastStageLocked()
 			coord.mu.Unlock()
 			var unlockOnce sync.Once
 			return func() {
@@ -245,45 +253,46 @@ func (domain *collectionWriteDomain) finishCommandWALStageReservation() {
 		domain.commandWALStageReservations.Store(0)
 		panic("collections: command WAL stage reservation underflow")
 	}
-	if cond := coord.condLocked(); cond != nil {
-		cond.Broadcast()
-	}
+	coord.broadcastStageLocked()
 }
 
 func (coord *collectionCommandWALCoordinator) waitForCommandWALStageReservationLocked(owner *collectionWriteDomain) {
 	_ = coord.waitForCommandWALStageReservationLockedContext(context.Background(), owner)
 }
 
+// waitForCommandWALStageReservationLockedContext waits for owner's stage
+// reservation to finish. Caller must hold coord.mu on entry. On nil error,
+// coord.mu remains locked on return; on non-nil error (cancellation), coord.mu
+// has already been released so cancellation never blocks reacquiring coord.mu.
 func (coord *collectionCommandWALCoordinator) waitForCommandWALStageReservationLockedContext(ctx context.Context, owner *collectionWriteDomain) error {
 	if coord == nil || owner == nil {
 		return nil
 	}
-	cond := coord.condLocked()
-	if cond == nil {
-		return nil
-	}
-	if ctx != nil && ctx.Done() != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		stop := context.AfterFunc(ctx, func() {
-			coord.mu.Lock()
-			cond.Broadcast()
-			coord.mu.Unlock()
-		})
-		defer stop()
-	}
 	for coord.owner == owner && collectionCommandWALDomainStageReserved(owner) {
-		if ctx != nil {
+		if ctx != nil && ctx.Done() != nil {
 			if err := ctx.Err(); err != nil {
+				coord.mu.Unlock()
 				return err
 			}
 		}
-		cond.Wait()
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil && coord.owner == owner && collectionCommandWALDomainStageReserved(owner) {
-			return err
+		ch := coord.stageCh
+		if ch == nil {
+			ch = make(chan struct{})
+			coord.stageCh = ch
+		}
+		coord.mu.Unlock()
+		if ctx != nil && ctx.Done() != nil {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if err := tryMutexLockWithContext(ctx, &coord.mu); err != nil {
+				return err
+			}
+		} else {
+			<-ch
+			coord.mu.Lock()
 		}
 	}
 	return nil
@@ -425,10 +434,10 @@ func (m *CollectionManager) lockCommandWALPublishCoordinatorWithRawPublishStateC
 		}
 		if collectionCommandWALDomainStageReserved(owner) {
 			waitErr := coord.waitForCommandWALStageReservationLockedContext(ctx, owner)
-			coord.mu.Unlock()
 			if waitErr != nil {
 				return nil, waitErr
 			}
+			coord.mu.Unlock()
 			continue
 		}
 		coord.mu.Unlock()
@@ -523,7 +532,8 @@ func (m *CollectionManager) hasPendingCheckpointWrites() bool {
 		}
 		pending := domain.count != 0 || hasBufferedNoIndexTableWritesLocked(domain) || hasBufferedIndexedPendingWrites(domain)
 		domain.mu.RUnlock()
-		if pending || domain.indexedAsyncFlushRunning() {
+		running, _ := domain.indexedAsyncFlushRunningNonBlocking()
+		if pending || running {
 			m.domainMu.RUnlock()
 			return true
 		}
@@ -534,7 +544,7 @@ func (m *CollectionManager) hasPendingCheckpointWrites() bool {
 	}
 	defer m.collectionsMu.RUnlock()
 	for collection := range m.collections {
-		if collection != nil && collection.hasDirtyNativeVectorIndex() {
+		if collection != nil && collection.hasDirtyNativeVectorIndexNonBlocking() {
 			return true
 		}
 	}
@@ -559,10 +569,10 @@ func collectionCommandWALPendingDomainDrain(db *backenddb.DB, owner *collectionW
 					return err
 				}
 				err := coord.waitForCommandWALStageReservationLockedContext(ctx, owner)
-				coord.mu.Unlock()
 				if err != nil {
 					return err
 				}
+				coord.mu.Unlock()
 			}
 			return flushCollectionWriteDomainContext(ctx, db, owner)
 		},

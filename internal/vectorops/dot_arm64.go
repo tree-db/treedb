@@ -24,8 +24,16 @@ func DotFloat32(left, right []float32) float32 {
 	if n == 0 {
 		return 0
 	}
+	// Below axiomhq/simd-go's 32-element threshold, dispatch directly to our
+	// short-vector NEON kernel instead of falling back to Go scalar code.
+	if n < dotFloat32OptimizedMinLength {
+		return dotFloat32ShortNEON(&left[0], &right[0], n)
+	}
 	return axiomsimd.DotProductFloat32(left[:n], right[:n])
 }
+
+//go:noescape
+func dotFloat32ShortNEON(left, right *float32, n int) float32
 
 // DotFloat32Implementation identifies the active DotFloat32 implementation.
 func DotFloat32Implementation() string { return dotFloat32Implementation }

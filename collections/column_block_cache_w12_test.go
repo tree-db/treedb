@@ -169,18 +169,85 @@ func TestColumnBlockCache_W12_MemoryLimitAdaptiveShedding(t *testing.T) {
 		t.Fatalf("double-trimmed within same GC cycle: afterTrim1=%d afterSecondCall=%d", afterTrim1, got)
 	}
 
-	// 5. Next GC cycle with persistent pressure trims down to minFloor (maxBytes/4 = 4 MiB)
-	// and never violates budget or drops below 0.
+	// 5. Potentially overlapping GC cycle (postCycle+1 = 11) must STILL be guarded
+	// because Go's GC cycle counter counts completions, so cycle 11 may already
+	// have been concurrently marking when trim 1 unlinked victims.
 	simGCCycle.Store(11)
 	simUsed.Store(19 << 20)
 	cache.maybeTrimForMemoryLimit()
+	if got := cache.Stats().UsedBytes; got != afterTrim1 {
+		t.Fatalf("double-trimmed on potentially overlapping cycle postCycle+1: afterTrim1=%d got=%d", afterTrim1, got)
+	}
+
+	// 6. Full post-eviction GC cycle (postCycle+2 = 12) with persistent pressure
+	// trims down toward minFloor (min(maxBytes/4, limit/16)) and never violates
+	// budget or drops below 0.
+	simGCCycle.Store(12)
+	cache.maybeTrimForMemoryLimit()
 	afterTrim2 := cache.Stats().UsedBytes
 	if afterTrim2 >= afterTrim1 {
-		t.Fatalf("expected further trim on next GC cycle: afterTrim1=%d afterTrim2=%d", afterTrim1, afterTrim2)
+		t.Fatalf("expected further trim after full post-eviction GC cycle (postCycle+2): afterTrim1=%d afterTrim2=%d", afterTrim1, afterTrim2)
 	}
 	if afterTrim2 < 0 || afterTrim2 > maxBytes {
 		t.Fatalf("invalid UsedBytes after trim: %d", afterTrim2)
 	}
+
+	// 7. If a GC cycle completes DURING eviction (pre=10, post=11), the
+	// post-eviction sample must anchor minNextTrimGCCycle at postCycle+2 = 13,
+	// so cycle 12 cannot double-trim and cycle 13 can.
+	t.Run("gc_cycle_completes_during_eviction", func(t *testing.T) {
+		c2 := newColumnBlockCache(maxBytes)
+		defer c2.Close()
+
+		var (
+			lim2   atomic.Int64
+			used2  atomic.Int64
+			cycle2 atomic.Uint64
+			hooked atomic.Bool
+		)
+		lim2.Store(20 << 20)
+		cycle2.Store(10)
+		c2.memLimitFn = func() int64 { return lim2.Load() }
+		c2.memUsageFn = func() (int64, uint64, bool) { return used2.Load(), cycle2.Load(), true }
+		c2.testEvictColdPassHook = func(pass int) {
+			if pass == 0 && hooked.CompareAndSwap(false, true) {
+				cycle2.Store(11)
+			}
+		}
+
+		for i := 0; i < 88; i++ {
+			pk := i5BlockCachePartKey("/tmp/w12_mem_midgc", "ns", uint32(i+1), 0)
+			if !c2.putGranule(pk, "col", 0, makeGran(int64(i))) {
+				t.Fatalf("put granule %d failed", i)
+			}
+		}
+		before := c2.Stats().UsedBytes
+		used2.Store(17 << 20) // 85% > 78%; target=13 MiB -> excess=4 MiB
+		c2.maybeTrimForMemoryLimit()
+		if !hooked.Load() {
+			t.Fatalf("expected testEvictColdPassHook to fire during first trim")
+		}
+		after1 := c2.Stats().UsedBytes
+		if after1 >= before-(3<<20) {
+			t.Fatalf("expected first trim to shed >= 3 MiB: before=%d after=%d", before, after1)
+		}
+
+		// Cycle 12 is postCycle+1 (not preCycle+2), so it must still be blocked.
+		used2.Store(19 << 20)
+		cycle2.Store(12)
+		c2.maybeTrimForMemoryLimit()
+		if got := c2.Stats().UsedBytes; got != after1 {
+			t.Fatalf("trimmed too early on cycle 12 after mid-eviction GC (postCycle=11): after1=%d got=%d", after1, got)
+		}
+
+		// Cycle 13 is postCycle+2, so persistent pressure must trim again.
+		cycle2.Store(13)
+		c2.maybeTrimForMemoryLimit()
+		after2 := c2.Stats().UsedBytes
+		if after2 >= after1 {
+			t.Fatalf("expected further trim on cycle 13 (postCycle+2): after1=%d after2=%d", after1, after2)
+		}
+	})
 }
 
 func TestColumnBlockCache_W12_ForwardUpgradeNoDoubleAccounting(t *testing.T) {
@@ -696,15 +763,15 @@ func TestColumnBlockCache_W12_ZeroCopyScanChecksMemoryPressure(t *testing.T) {
 }
 
 func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testing.T) {
-	// 16 MiB cache, 20 MiB GOMEMLIMIT -> 4 MiB floor. Two 3 MiB entries (6 MiB
-	// total) give a 2 MiB floor allowance; evicting either 3 MiB entry would
-	// drop below the 4 MiB floor, so neither may be removed.
+	// 16 MiB cache, 64 MiB GOMEMLIMIT -> min(16/4, 64/16) = 4 MiB floor. Two 3 MiB
+	// entries (6 MiB total) give a 2 MiB floor allowance; evicting either 3 MiB entry
+	// would drop below the 4 MiB floor, so neither may be removed.
 	const maxBytes int64 = 16 << 20
 	cache := newColumnBlockCache(maxBytes)
 	defer cache.Close()
 
-	cache.memLimitFn = func() int64 { return 20 << 20 }
-	cache.memUsageFn = func() (int64, uint64, bool) { return 18 << 20, 1, true }
+	cache.memLimitFn = func() int64 { return 64 << 20 }
+	cache.memUsageFn = func() (int64, uint64, bool) { return 56 << 20, 1, true }
 
 	makeWideGranule := func(n int) *columnBlockCachedGranule {
 		vals := make([]int64, n)

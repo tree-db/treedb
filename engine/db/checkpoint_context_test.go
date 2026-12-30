@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -718,4 +719,69 @@ func TestCheckpointContextCancelsWhilePublishPrepareWriterWaitingAndPreservesSta
 	if !durable.Load() {
 		t.Fatal("expected staged system op callback after Checkpoint")
 	}
+}
+
+func TestPublishOrderedRootDeltaGroupContextCancelsOnWriteMuAndDurablePublishMu(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// 1. Cancels promptly when writeMu is held.
+	d.writeMu.Lock()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel1()
+	done1 := make(chan error, 1)
+	go func() {
+		_, _, err := d.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilderContext(
+			ctx1,
+			nil,
+			func() error { return nil },
+			func([]uint64) (iterator.UnsafeIterator, error) { return nil, nil },
+		)
+		done1 <- err
+	}()
+	select {
+	case err := <-done1:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			d.writeMu.Unlock()
+			t.Fatalf("expected DeadlineExceeded on writeMu, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		d.writeMu.Unlock()
+		t.Fatal("PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilderContext blocked on writeMu")
+	}
+	d.writeMu.Unlock()
+
+	// 2. Cancels promptly when durablePublishMu is held and releases writeMu.
+	d.durablePublishMu.Lock()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() {
+		_, _, err := d.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilderContext(
+			ctx2,
+			nil,
+			func() error { return nil },
+			func([]uint64) (iterator.UnsafeIterator, error) { return nil, nil },
+		)
+		done2 <- err
+	}()
+	select {
+	case err := <-done2:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			d.durablePublishMu.Unlock()
+			t.Fatalf("expected DeadlineExceeded on durablePublishMu, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		d.durablePublishMu.Unlock()
+		t.Fatal("PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilderContext blocked on durablePublishMu")
+	}
+	d.durablePublishMu.Unlock()
+	if !d.writeMu.TryLock() {
+		t.Fatal("writeMu leaked after durablePublishMu cancellation")
+	}
+	d.writeMu.Unlock()
 }

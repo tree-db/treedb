@@ -90,14 +90,14 @@ type dictEvalSpillTestHooks struct {
 }
 
 type dictEvalSpillTelemetry struct {
-	spilledBytes    int64
-	spilledChunks   int64
-	recursiveSplits int64
-	highDictBatches int64
+	spilledBytes        int64
+	spilledChunks       int64
+	spilledDictRefReads int64
+	recursiveSplits     int64
+	highDictBatches     int64
 }
 
 var dictEvalSpillHooks atomic.Pointer[dictEvalSpillTestHooks]
-var dictEvalSpillDictRefConsumed atomic.Int64
 
 func mixDictEvalHash(h uint64, depth int) uint64 {
 	x := h ^ (uint64(depth) * 0x9e3779b97f4a7c15)
@@ -3403,6 +3403,17 @@ func (t *dictEvalPhase2Table) consumeChunkCopied(
 	maxMem int64,
 	curMem, peakMem *atomic.Int64,
 ) error {
+	return t.consumeChunkCopiedInternal(buf, count, layout, maxMem, curMem, peakMem, nil)
+}
+
+func (t *dictEvalPhase2Table) consumeChunkCopiedInternal(
+	buf []byte,
+	count int,
+	layout *dictEvalAggLayout,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+	dictRefReads *int64,
+) error {
 	stride := layout.scalarStride
 	numStr := layout.numStrExt
 	scalarBytes := stride * 8
@@ -3458,7 +3469,9 @@ func (t *dictEvalPhase2Table) consumeChunkCopied(
 						return fmt.Errorf("query: out-of-range dict-eval spilled dict-code %d at rec %d/%d", code, i, count)
 					}
 					sb = d.arena[d.offsets[code]:d.offsets[code+1]]
-					dictEvalSpillDictRefConsumed.Add(1)
+					if dictRefReads != nil {
+						*dictRefReads++
+					}
 				} else {
 					if uint64(sl) > uint64(len(buf)-sPos) {
 						return fmt.Errorf("query: truncated dict-eval spilled chunk string at rec %d/%d", i, count)
@@ -3556,6 +3569,26 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, error) {
+	var usedDictRef atomic.Bool
+	rows, ok, err := cp.tryExecColumnarDictEvalPartitionedMode(ctx, workers, maxMem, maxScan, stats, true, &usedDictRef)
+	if err != nil && errors.Is(err, ErrMemoryLimitExceeded) && usedDictRef.Load() && maxMem > 0 && !radixDictRefForceDisable.Load() {
+		// All pinned dictionaries were released by tryExecColumnarDictEvalPartitionedMode's
+		// defer; retry once with dictRef disabled so large Phase-2 result sets that
+		// fit with inline extrema never fail solely due to pinned dictionaries.
+		return cp.tryExecColumnarDictEvalPartitionedMode(ctx, workers, maxMem, maxScan, stats, false, nil)
+	}
+	return rows, ok, err
+}
+
+func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
+	ctx context.Context,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	stats *ExecutionStats,
+	allowDictRef bool,
+	usedDictRef *atomic.Bool,
+) ([]Row, bool, error) {
 	if dictEvalPartForceDisable.Load() {
 		return nil, false, nil
 	}
@@ -3627,7 +3660,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	minSlabCap, maxSlabCap := chooseDictSlabBounds(phase1Workers, numParts, maxMem)
 
 	var dictReg *radixDictRefRegistry
-	if numStr > 0 && !tinyBudget && !radixDictRefForceDisable.Load() {
+	if allowDictRef && numStr > 0 && !tinyBudget && !radixDictRefForceDisable.Load() {
 		if maxMem == 0 {
 			dictReg = newRadixDictRefRegistry(0)
 		} else if maxMem >= 4<<20 {
@@ -3647,6 +3680,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		waitingWorkers            atomic.Int32
 		recursiveSplits           atomic.Int64
 		highDictBatches           atomic.Int64
+		spilledDictRefReads       atomic.Int64
 		spillStoreMu              sync.Mutex
 		spillStorePtr             atomic.Pointer[dictEvalSpillStore]
 		spillWaitMu               sync.Mutex
@@ -3776,10 +3810,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				sc = s.spilledChunks.Load()
 			}
 			hooks.onComplete(dictEvalSpillTelemetry{
-				spilledBytes:    sb,
-				spilledChunks:   sc,
-				recursiveSplits: recursiveSplits.Load(),
-				highDictBatches: highDictBatches.Load(),
+				spilledBytes:        sb,
+				spilledChunks:       sc,
+				spilledDictRefReads: spilledDictRefReads.Load(),
+				recursiveSplits:     recursiveSplits.Load(),
+				highDictBatches:     highDictBatches.Load(),
 			})
 		}
 	}
@@ -4980,6 +5015,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				workerLastDictArenaLen[workerID] = len(dictArena)
 				batchDictRefID = refID
 				useBatchDictRef = true
+				if usedDictRef != nil && !usedDictRef.Load() {
+					usedDictRef.Store(true)
+				}
 			}
 		}
 
@@ -6184,9 +6222,17 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 			var buildErr error
 			if isSpilled {
+				var countPtr *int64
+				var localDictRefReads int64
+				if hooks := dictEvalSpillHooks.Load(); hooks != nil && hooks.onComplete != nil {
+					countPtr = &localDictRefReads
+				}
 				buildErr = spillStore.ForEachChunk(ctx, p, &readScratch, func(chunk []byte, recs int) error {
-					return tbl.consumeChunkCopied(chunk, recs, &layout, tblMaxMem, &curMem, &peakMem)
+					return tbl.consumeChunkCopiedInternal(chunk, recs, &layout, tblMaxMem, &curMem, &peakMem, countPtr)
 				})
+				if localDictRefReads > 0 {
+					spilledDictRefReads.Add(localDictRefReads)
+				}
 			} else {
 				// Stream every worker's chunked slabs for partition p zero-copy into tbl.
 				for w := 0; w < phase1Workers && buildErr == nil; w++ {
@@ -6709,9 +6755,17 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			} else {
 				tbl.accounted = initBytes
 				tbl.dictRefs = dictRefs
+				var countPtr *int64
+				var localDictRefReads int64
+				if hooks := dictEvalSpillHooks.Load(); hooks != nil && hooks.onComplete != nil {
+					countPtr = &localDictRefReads
+				}
 				buildErr = store.ForEachChunk(ctx, partIdx, &readScratch, func(chunk []byte, recs int) error {
-					return tbl.consumeChunkCopied(chunk, recs, &layout, partTblMaxMem, &curMem, &peakMem)
+					return tbl.consumeChunkCopiedInternal(chunk, recs, &layout, partTblMaxMem, &curMem, &peakMem, countPtr)
 				})
+				if localDictRefReads > 0 {
+					spilledDictRefReads.Add(localDictRefReads)
+				}
 			}
 
 			if buildErr == nil {

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/zeebo/xxh3"
 	"treedb.dev"
@@ -774,12 +775,30 @@ func TestDictEvalOpt_DictRefHeadroomAndSpillReader(t *testing.T) {
 		Limit:   50,
 	}
 
-	// Verify headroom helper directly: at 4 MiB, reserves 2 MiB for Phase 1/2 working set.
+	// Verify headroom helper and registerDictRefCharged admission boundary:
+	// at 4 MiB budget (pin cap = 1 MiB, total cutoff = 2 MiB), a 512 KiB dict
+	// is admitted when curMem leaves room under 2 MiB, and declined when curMem
+	// pushes total accounted memory into (2 MiB, 4 MiB).
 	if got := dictRefMaxMem(4 << 20); got != 2<<20 {
 		t.Fatalf("dictRefMaxMem(4MiB)=%d want %d", got, 2<<20)
 	}
 	if got := dictRefMaxMem(0); got != 0 {
 		t.Fatalf("dictRefMaxMem(0)=%d want 0", got)
+	}
+	{
+		reg := newRadixDictRefRegistry((4 << 20) / 4)
+		arenaA := make([]byte, 256<<10)
+		offsA := []uint32{0, uint32(len(arenaA))}
+		arenaB := make([]byte, 256<<10)
+		offsB := []uint32{0, uint32(len(arenaB))}
+		var cur, peak atomic.Int64
+		cur.Store((2 << 20) - int64(len(arenaA)) - int64(len(offsA))*4 - 16*int64(unsafe.Sizeof(radixDictRef{})))
+		if _, ok := registerDictRefCharged(reg, arenaA, offsA, dictRefMaxMem(4<<20), &cur, &peak); !ok {
+			t.Fatalf("expected dictA fitting within pin cap and <=2 MiB cutoff to be admitted")
+		}
+		if _, ok := registerDictRefCharged(reg, arenaB, offsB, dictRefMaxMem(4<<20), &cur, &peak); ok {
+			t.Fatalf("expected dictB pushing curMem into (2 MiB, 4 MiB) to be declined")
+		}
 	}
 
 	const budget = 4 << 20
@@ -813,7 +832,6 @@ func TestDictEvalOpt_DictRefHeadroomAndSpillReader(t *testing.T) {
 	})
 	defer dictEvalSpillHooks.Store(prevHooks)
 
-	beforeRefReads := dictEvalSpillDictRefConsumed.Load()
 	refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: budget})
 	if err != nil {
 		t.Fatalf("compile dictRef: %v", err)
@@ -822,13 +840,12 @@ func TestDictEvalOpt_DictRefHeadroomAndSpillReader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exec dictRef (budget=%d): %v", budget, err)
 	}
-	refReadsDelta := dictEvalSpillDictRefConsumed.Load() - beforeRefReads
 	if !gotStats.Load() || lastStats.spilledChunks <= 0 {
 		t.Fatalf("expected disk spill under 4 MiB budget, gotStats=%v spilledChunks=%d spilledBytes=%d",
 			gotStats.Load(), lastStats.spilledChunks, lastStats.spilledBytes)
 	}
-	if refReadsDelta <= 0 {
-		t.Fatalf("expected spill reader to consume >=1 dictRef record, got delta=%d", refReadsDelta)
+	if lastStats.spilledDictRefReads <= 0 {
+		t.Fatalf("expected spill reader to consume >=1 dictRef record, got %d", lastStats.spilledDictRefReads)
 	}
 	if len(refRes.Rows) != len(inlineRes.Rows) {
 		t.Fatalf("row count mismatch dictRef=%d inline=%d", len(refRes.Rows), len(inlineRes.Rows))
@@ -846,6 +863,31 @@ func TestDictEvalOpt_DictRefHeadroomAndSpillReader(t *testing.T) {
 				t.Fatalf("row %d col %d str %q != %q", i, j, string(gv.Bytes), string(wv.Bytes))
 			}
 		}
+	}
+
+	// 3. Large non-LIMIT result set under the same tight budget: dictRef path
+	// must match forced-inline (never failing solely due to pinned dicts).
+	largePlan := plan
+	largePlan.Limit = 0
+	radixDictRefForceDisable.Store(true)
+	largeInlineCP, err := Compile(col, mgr, largePlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: budget})
+	if err != nil {
+		radixDictRefForceDisable.Store(false)
+		t.Fatalf("compile large inline: %v", err)
+	}
+	largeInlineRes, inlineErr := largeInlineCP.Execute(ctx)
+	radixDictRefForceDisable.Store(false)
+
+	largeRefCP, err := Compile(col, mgr, largePlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: budget})
+	if err != nil {
+		t.Fatalf("compile large dictRef: %v", err)
+	}
+	largeRefRes, refErr := largeRefCP.Execute(ctx)
+	if (inlineErr == nil) != (refErr == nil) {
+		t.Fatalf("large non-LIMIT budget parity mismatch: inlineErr=%v refErr=%v", inlineErr, refErr)
+	}
+	if inlineErr == nil && len(largeRefRes.Rows) != len(largeInlineRes.Rows) {
+		t.Fatalf("large non-LIMIT row count mismatch dictRef=%d inline=%d", len(largeRefRes.Rows), len(largeInlineRes.Rows))
 	}
 }
 

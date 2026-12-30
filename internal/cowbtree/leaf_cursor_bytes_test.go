@@ -172,3 +172,63 @@ func TestBytesLeafCursorMultiLevelParityAndZeroAlloc(t *testing.T) {
 		})
 	}
 }
+
+func TestBytesLeafCursorClearsStackOnInitAndReset(t *testing.T) {
+	multi := NewMap[string, string](32)
+	for i := 0; i < 400; i++ {
+		multi.Set(fmt.Sprintf("k%04d", i), fmt.Sprintf("v%04d", i))
+	}
+	multi = multi.SealOwned()
+
+	single := NewMap[string, string](32)
+	single.Set("s0", "sv0")
+	single = single.SealOwned()
+
+	assertStackZero := func(label string, cur *BytesLeafCursor[string]) {
+		t.Helper()
+		for i, f := range cur.stack {
+			if f != (bytesLeafFrame[string]{}) {
+				t.Fatalf("%s: stack[%d] retained stale frame %+v", label, i, f)
+			}
+		}
+		if cur.depth != 0 || cur.leaf != nil || cur.maxKey != "" || cur.hasMax || cur.pos != 0 {
+			t.Fatalf("%s: cursor retained stale state depth=%d leaf=%v maxKey=%q hasMax=%v pos=%d",
+				label, cur.depth, cur.leaf, cur.maxKey, cur.hasMax, cur.pos)
+		}
+	}
+
+	var cur BytesLeafCursor[string]
+	cur.Init(multi)
+	if _, _, ok := cur.Get([]byte("k0200")); !ok {
+		t.Fatal("expected hit on multi-level map")
+	}
+	if cur.depth == 0 || cur.stack[0].node == nil {
+		t.Fatalf("expected populated ancestor stack after multi-level lookup, depth=%d", cur.depth)
+	}
+
+	// Rebinding to a single-leaf map must clear all prior ancestor frames.
+	cur.Init(single)
+	assertStackZero("Init(single)", &cur)
+	if k, v, ok := cur.Get([]byte("s0")); !ok || k != "s0" || v != "sv0" {
+		t.Fatalf("single-leaf lookup failed: (%q, %q, %v)", k, v, ok)
+	}
+
+	// Reset after multi-level traversal must clear all ancestor frames.
+	cur.Init(multi)
+	if _, _, ok := cur.Get([]byte("k0250")); !ok {
+		t.Fatal("expected hit on multi-level map")
+	}
+	if cur.depth == 0 || cur.stack[0].node == nil {
+		t.Fatalf("expected populated ancestor stack before Reset, depth=%d", cur.depth)
+	}
+	cur.Reset()
+	assertStackZero("Reset()", &cur)
+
+	// Rebinding to nil must clear all ancestor frames.
+	cur.Init(multi)
+	if _, _, ok := cur.Get([]byte("k0300")); !ok {
+		t.Fatal("expected hit on multi-level map")
+	}
+	cur.Init(nil)
+	assertStackZero("Init(nil)", &cur)
+}

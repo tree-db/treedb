@@ -560,6 +560,86 @@ func TestCOWSortedBatchCursorRunExhaustion(t *testing.T) {
 	}
 }
 
+func TestCOWSortedBatchCursorDeferredBulkRevalidation(t *testing.T) {
+	longPfx := strings.Repeat("Z", 80) + "/"
+	makeLong := func(n int) string { return fmt.Sprintf("%s%04d", longPfx, n) }
+
+	bulkEntries := make([]cowDeltaEntry, 64)
+	for i := range bulkEntries {
+		k := makeLong(i * 2)
+		bulkEntries[i] = cowDeltaEntry{key: k, value: cowValue(fmt.Sprintf("b-%d", i*2))}
+	}
+	runs := []cowBulkRun{{
+		minKey:       bulkEntries[0].key,
+		maxKey:       bulkEntries[len(bulkEntries)-1].key,
+		entries:      bulkEntries,
+		sharedPrefix: cowSharedPrefixU16(bulkEntries[0].key, bulkEntries[len(bulkEntries)-1].key),
+		rawInline:    true,
+		bloom:        cowBulkBloomBuildEntries(bulkEntries),
+	}}
+	root := &COWRoot{
+		delta: []cowDeltaEntry{
+			{key: makeLong(10), value: cowEncodeValue(COWMutation{Value: []byte("l0-10"), Flags: node.FlagInline})},
+		},
+		bulk: &cowBulkRuns{
+			runs:   runs,
+			count:  len(bulkEntries),
+			minKey: runs[0].minKey,
+			maxKey: runs[0].maxKey,
+		},
+	}
+
+	var cur COWSortedBatchCursor
+	cur.Init(root)
+
+	// 1. Lookup past bulk maxKey marks bulkAllExhausted=true and sets prevTruncated=true.
+	if _, ok := cur.LookupRaw([]byte(makeLong(999))); ok {
+		t.Fatal("expected miss past bulk maxKey")
+	}
+	if !cur.bulkAllExhausted || cur.bulkNeedReval {
+		t.Fatalf("expected bulkAllExhausted=true bulkNeedReval=false, got all=%v needReval=%v", cur.bulkAllExhausted, cur.bulkNeedReval)
+	}
+
+	// 2. Truncated >64B key hitting L0 defers bulk revalidation without touching bulk state.
+	rec, ok := cur.LookupRaw([]byte(makeLong(10)))
+	if !ok || rec.Value != "l0-10" {
+		t.Fatalf("expected L0 hit, got (%+v, %v)", rec, ok)
+	}
+	if !cur.bulkNeedReval || !cur.bulkAllExhausted {
+		t.Fatalf("expected deferred bulk revalidation while L0 hit: needReval=%v all=%v", cur.bulkNeedReval, cur.bulkAllExhausted)
+	}
+
+	// 3. A subsequent shorter (<=64B) key with identical prefix still triggers
+	//    deferred bulk revalidation when it misses L0 and reaches bulk.
+	if _, ok := cur.LookupRaw([]byte(longPfx[:64])); ok {
+		t.Fatal("expected miss on 64B prefix")
+	}
+	if cur.bulkNeedReval || cur.bulkAllExhausted {
+		t.Fatalf("expected bulk revalidated and un-exhausted after reaching bulk: needReval=%v all=%v", cur.bulkNeedReval, cur.bulkAllExhausted)
+	}
+
+	// 4. Advance bulk mid-way, hit L0 with >64B out-of-order key (defers), then
+	//    miss L0 with an earlier >64B bulk key to verify exact revalidation.
+	if rec, ok := cur.LookupRaw([]byte(makeLong(40))); !ok || rec.Value != "b-40" {
+		t.Fatalf("expected bulk hit b-40, got (%+v, %v)", rec, ok)
+	}
+	if cur.bulkPos[0] == 0 {
+		t.Fatal("expected bulkPos[0] advanced")
+	}
+	if rec, ok := cur.LookupRaw([]byte(makeLong(10))); !ok || rec.Value != "l0-10" {
+		t.Fatalf("expected L0 hit l0-10, got (%+v, %v)", rec, ok)
+	}
+	if !cur.bulkNeedReval || cur.bulkPos[0] == 0 {
+		t.Fatalf("expected deferred bulk revalidation leaving bulkPos[0] untouched: needReval=%v pos=%d", cur.bulkNeedReval, cur.bulkPos[0])
+	}
+	if rec, ok := cur.LookupRaw([]byte(makeLong(12))); !ok || rec.Value != "b-12" {
+		t.Fatalf("expected bulk hit b-12 after deferred revalidation, got (%+v, %v)", rec, ok)
+	}
+	if cur.bulkNeedReval {
+		t.Fatal("expected bulkNeedReval cleared after reaching bulk layer")
+	}
+}
+
 func makeBenchSortedBatchCOWRoot() (*COWRoot, [][]byte) {
 	const totalKeys = 100_000
 	pfx := "doc/tenant-0001/"

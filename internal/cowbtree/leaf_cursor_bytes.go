@@ -28,23 +28,16 @@ type BytesLeafCursor[V any] struct {
 	stack  [bytesLeafCursorMaxDepth]bytesLeafFrame[V]
 }
 
-// Init binds c to an immutable Map and resets any cached leaf/stack position.
+// Init binds c to an immutable Map and resets all cached leaf/stack state so no
+// pointers or separator strings from a previous Map remain retained.
 func (c *BytesLeafCursor[V]) Init(tr *Map[string, V]) {
-	c.tree = tr
-	c.leaf = nil
-	c.maxKey = ""
-	c.pos = 0
-	c.depth = 0
-	c.hasMax = false
+	*c = BytesLeafCursor[V]{tree: tr}
 }
 
-// Reset clears cached leaf and ancestor positions while keeping the bound Map.
+// Reset clears cached leaf and ancestor positions (including stack references)
+// while keeping the bound Map.
 func (c *BytesLeafCursor[V]) Reset() {
-	c.leaf = nil
-	c.maxKey = ""
-	c.pos = 0
-	c.depth = 0
-	c.hasMax = false
+	*c = BytesLeafCursor[V]{tree: c.tree}
 }
 
 // Get looks up key in the bound immutable Map, returning the tree's existing

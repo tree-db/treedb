@@ -38,6 +38,7 @@ type COWSortedBatchCursor struct {
 	l0Exhausted      bool
 	l1Exhausted      bool
 	bulkAllExhausted bool
+	bulkNeedReval    bool
 	hasPrev          bool
 	prevTruncated    bool
 	prevBuf          [cowSortedBatchPrevBufSize]byte
@@ -79,6 +80,7 @@ func (c *COWSortedBatchCursor) resetLayers() {
 	c.bulkExhausted = 0
 	c.bulkEntered = 0
 	c.bulkAllExhausted = false
+	c.bulkNeedReval = false
 	if c.root != nil && c.root.bulk != nil {
 		n := len(c.root.bulk.runs)
 		if n > cowBulkMaxRuns {
@@ -91,11 +93,11 @@ func (c *COWSortedBatchCursor) resetLayers() {
 	c.treeCursor.Reset()
 }
 
-// revalidateTruncatedLayers validates per-layer immutable owned string bounds
-// when the previous or current key exceeds cowSortedBatchPrevBufSize so
-// arbitrarily long keys sharing a common prefix never lose correctness or
-// unnecessarily thrash unrelated layers.
-func (c *COWSortedBatchCursor) revalidateTruncatedLayers(r *COWRoot, key []byte) {
+// revalidateTruncatedL0L1 validates L0/L1 immutable owned string bounds when
+// the previous or current key exceeds cowSortedBatchPrevBufSize. Bulk-run
+// revalidation is deferred via bulkNeedReval until a lookup actually reaches
+// the bulk layer, avoiding O(runs) work on L0/L1 hits.
+func (c *COWSortedBatchCursor) revalidateTruncatedL0L1(r *COWRoot, key []byte) {
 	if len(r.delta) > 0 {
 		if c.l0Exhausted && cowKeyCompareFast(r.delta[len(r.delta)-1].key, key) >= 0 {
 			c.l0Exhausted = false
@@ -119,29 +121,33 @@ func (c *COWSortedBatchCursor) revalidateTruncatedLayers(r *COWRoot, key []byte)
 			}
 		}
 	}
-	if r.bulk != nil && len(r.bulk.runs) > 0 {
-		if c.bulkAllExhausted && cowKeyCompareFast(r.bulk.maxKey, key) >= 0 {
-			c.bulkAllExhausted = false
-		}
-		n := len(r.bulk.runs)
-		if n > cowBulkMaxRuns {
-			n = cowBulkMaxRuns
-		}
-		for i := 0; i < n; i++ {
-			run := &r.bulk.runs[i]
-			bit := uint32(1) << uint(i)
-			if c.bulkExhausted&bit != 0 && cowKeyCompareFast(run.maxKey, key) >= 0 {
-				c.bulkExhausted &^= bit
+}
+
+func (c *COWSortedBatchCursor) revalidateBulk(r *COWRoot, key []byte) {
+	if r.bulk == nil || len(r.bulk.runs) == 0 {
+		return
+	}
+	if c.bulkAllExhausted && cowKeyCompareFast(r.bulk.maxKey, key) >= 0 {
+		c.bulkAllExhausted = false
+	}
+	n := len(r.bulk.runs)
+	if n > cowBulkMaxRuns {
+		n = cowBulkMaxRuns
+	}
+	for i := 0; i < n; i++ {
+		run := &r.bulk.runs[i]
+		bit := uint32(1) << uint(i)
+		if c.bulkExhausted&bit != 0 && cowKeyCompareFast(run.maxKey, key) >= 0 {
+			c.bulkExhausted &^= bit
+			c.bulkEntered &^= bit
+			c.bulkPos[i] = 0
+		} else {
+			if c.bulkEntered&bit != 0 && cowKeyCompareFast(run.minKey, key) > 0 {
 				c.bulkEntered &^= bit
 				c.bulkPos[i] = 0
-			} else {
-				if c.bulkEntered&bit != 0 && cowKeyCompareFast(run.minKey, key) > 0 {
-					c.bulkEntered &^= bit
-					c.bulkPos[i] = 0
-				} else if c.bulkPos[i] > 0 && c.bulkPos[i] <= len(run.entries) &&
-					cowKeyCompareFast(run.entries[c.bulkPos[i]-1].key, key) >= 0 {
-					c.bulkPos[i] = 0
-				}
+			} else if c.bulkPos[i] > 0 && c.bulkPos[i] <= len(run.entries) &&
+				cowKeyCompareFast(run.entries[c.bulkPos[i]-1].key, key) >= 0 {
+				c.bulkPos[i] = 0
 			}
 		}
 	}
@@ -178,7 +184,8 @@ func (c *COWSortedBatchCursor) LookupRaw(key []byte) (COWRecord, bool) {
 			if cmpPrefix < 0 {
 				c.resetLayers()
 			} else if c.prevTruncated || len(key) > cowSortedBatchPrevBufSize {
-				c.revalidateTruncatedLayers(r, key)
+				c.revalidateTruncatedL0L1(r, key)
+				c.bulkNeedReval = true
 			}
 			if len(key) <= cowSortedBatchPrevBufSize {
 				c.prevLen = copy(c.prevBuf[:], key)
@@ -224,11 +231,17 @@ func (c *COWSortedBatchCursor) LookupRaw(key []byte) (COWRecord, bool) {
 	}
 
 	// Layer 3: bulk runs (newest to oldest) with entered/exhausted bitmasks & bloom pruning.
-	if r.bulk != nil && !c.bulkAllExhausted {
-		rec, allExhausted, ok := r.bulk.advanceGet(&c.bulkPos, &c.bulkExhausted, &c.bulkEntered, int(c.bulkSkip), key)
-		c.bulkAllExhausted = allExhausted
-		if ok {
-			return rec, true
+	if r.bulk != nil {
+		if c.bulkNeedReval {
+			c.revalidateBulk(r, key)
+			c.bulkNeedReval = false
+		}
+		if !c.bulkAllExhausted {
+			rec, allExhausted, ok := r.bulk.advanceGet(&c.bulkPos, &c.bulkExhausted, &c.bulkEntered, int(c.bulkSkip), key)
+			c.bulkAllExhausted = allExhausted
+			if ok {
+				return rec, true
+			}
 		}
 	}
 

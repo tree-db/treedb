@@ -297,7 +297,7 @@ func TestStandaloneNativeOpeningPreservedOnAssignedFailureAndIdempotentRelease(t
 	}
 }
 
-func TestSemanticCleanupBatchedDrainAndCapacityAssist(t *testing.T) {
+func TestSemanticCleanupBatchedDrain(t *testing.T) {
 	t.Run("batched_drain_with_middle_failure", func(t *testing.T) {
 		db, c := cowCutFixture(t)
 		guard := db.backend.(*backenddb.DB).OwnedCallbackCloseGuard()
@@ -370,144 +370,6 @@ func TestSemanticCleanupBatchedDrainAndCapacityAssist(t *testing.T) {
 		if err := guard.CheckClose(); err != nil {
 			t.Fatalf("cleanup guard leaked: %v", err)
 		}
-	})
-
-	t.Run("capacity_assist_reclaims_queued_leases_without_err_capacity", func(t *testing.T) {
-		registerNativeBridgeTestCommand()
-		cache, _ := nativeBridgeFixture(t, true)
-		c := cache.cow
-		// Pause background drain by detaching flushWake so queued retired
-		// records sit in semanticHead until writer-assist drains them on
-		// ErrCOWCapacity.
-		c.semanticMu.Lock()
-		origWake := c.flushWake
-		c.flushWake = nil
-		c.semanticMu.Unlock()
-		defer func() {
-			c.semanticMu.Lock()
-			c.flushWake = origWake
-			c.semanticMu.Unlock()
-		}()
-
-		capture, err := cache.CaptureNativeCut()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer capture.Close()
-		b := cache.NewBatchWithSize(0)
-		defer b.Close()
-
-		ownerCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{})))
-		const queuedCount = 16
-		const perLease = 16 << 10
-		states := make([]*testSemanticState, queuedCount)
-		refunds := make([]*observingSemanticRefund, queuedCount)
-		for i := 0; i < queuedCount; i++ {
-			lease, err := c.budget.AcquireExternal(perLease)
-			if err != nil {
-				t.Fatal(err)
-			}
-			refunds[i] = &observingSemanticRefund{lease: lease, observe: func() {}}
-			states[i] = newTestSemanticState(nil)
-			states[i].refund = refunds[i]
-			c.semanticMu.Lock()
-			c.enqueueSemanticLocked(states[i].Release())
-			c.semanticMu.Unlock()
-		}
-
-		// Consume remaining in-flight headroom down to just below ownerCharge
-		// so SetNativeSemanticPublication MUST trigger writer-assist drain.
-		stats := c.budget.Stats()
-		limits := c.budget.Limits()
-		if limits.MaxInFlightBytes <= stats.ReservedBytes {
-			t.Fatalf("unexpectedly exhausted budget: stats=%+v limits=%+v", stats, limits)
-		}
-		fillerBytes := limits.MaxInFlightBytes - stats.ReservedBytes - ownerCharge/2
-		filler, err := c.budget.AcquireExternalValue(fillerBytes)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer filler.Close()
-
-		// Confirm raw AcquireExternalValue fails with ErrCOWCapacity right now.
-		if _, rawErr := c.budget.AcquireExternalValue(ownerCharge); !errors.Is(rawErr, memtable.ErrCOWCapacity) {
-			t.Fatalf("expected raw ErrCOWCapacity before assist, got %v", rawErr)
-		}
-
-		pubState := newTestSemanticState(nil)
-		pub := backenddb.NativePreparedPublication{
-			Basis:         capture.State(),
-			State:         pubState,
-			StartSequence: capture.LogicalSequence(),
-		}
-		if err := b.SetNativeSemanticPublication(c.txnOwner, &pub); err != nil {
-			t.Fatalf("SetNativeSemanticPublication failed instead of assisting semantic drain: %v", err)
-		}
-		if err := b.releaseNativePublication(); err != nil {
-			t.Fatal(err)
-		}
-		for i, r := range refunds {
-			if r.calls != 1 {
-				t.Fatalf("queued record %d was not drained by writer-assist: calls=%d", i, r.calls)
-			}
-		}
-		// Drain the final pubState record via original worker and close caller
-		// handles before checking zeroed COW stats after cache.Close().
-		if err := b.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := capture.Close(); err != nil {
-			t.Fatal(err)
-		}
-		filler.Close()
-		c.semanticMu.Lock()
-		c.flushWake = origWake
-		c.semanticMu.Unlock()
-		c.wakeSemanticCleanup()
-		if err := cache.joinSemanticCleanupFrontier(); err != nil {
-			t.Fatal(err)
-		}
-		if err := cache.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if after := cache.COWMemoryStats(); after.TotalBytes != 0 || after.ReservedBytes != 0 || after.ExternalLeases != 0 {
-			t.Fatalf("non-zero COW stats after close: %+v", after)
-		}
-	})
-
-	t.Run("capacity_assist_reentry_and_empty_running_guards", func(t *testing.T) {
-		db, c := cowCutFixture(t)
-		guard := db.backend.(*backenddb.DB).OwnedCallbackCloseGuard()
-		db.ownedCloseGuard = guard
-
-		// Non-reentrant inside cleanup callback.
-		state := newTestSemanticState(nil)
-		c.semanticMu.Lock()
-		c.enqueueSemanticLocked(state.Release())
-		c.semanticMu.Unlock()
-		if err := guard.EnterCleanup(); err != nil {
-			t.Fatal(err)
-		}
-		if db.assistSemanticCleanupOnCapacity() {
-			guard.LeaveCleanup()
-			t.Fatal("assistSemanticCleanupOnCapacity ran reentrantly inside cleanup callback")
-		}
-		guard.LeaveCleanup()
-		db.drainSemanticCleanup()
-
-		// Must return false promptly when semanticHead == nil even if semanticRunning == true.
-		c.semanticMu.Lock()
-		c.semanticRunning = true
-		c.semanticMu.Unlock()
-		if db.assistSemanticCleanupOnCapacity() {
-			c.semanticMu.Lock()
-			c.semanticRunning = false
-			c.semanticMu.Unlock()
-			t.Fatal("expected false with empty queue")
-		}
-		c.semanticMu.Lock()
-		c.semanticRunning = false
-		c.semanticMu.Unlock()
 	})
 }
 
@@ -585,7 +447,7 @@ func TestStandaloneNativeConcurrentStressAndPeakLeases(t *testing.T) {
 	}
 }
 
-func TestSemanticCleanupAssistWorkerAndCloseNoOwnershipRace(t *testing.T) {
+func TestSemanticCleanupConcurrentDrainAndCloseNoOwnershipRace(t *testing.T) {
 	const rounds = 20
 	for round := 0; round < rounds; round++ {
 		registerNativeBridgeTestCommand()
@@ -596,27 +458,13 @@ func TestSemanticCleanupAssistWorkerAndCloseNoOwnershipRace(t *testing.T) {
 			notifyErrs.Add(1)
 		}
 
-		// Enqueue retired records holding real leases while assist, direct
-		// drain, semanticCleanupLoop, and Close race on semanticRunning and
-		// ownedCloseGuard.cleanup.
+		// Enqueue retired records holding real leases while concurrent direct
+		// drains, semanticCleanupLoop, and Close serialize on semanticRunning
+		// and ownedCloseGuard.cleanup.
 		const totalRecords = 128
 		stopHelpers := make(chan struct{})
 		var helperWG sync.WaitGroup
-		for a := 0; a < 4; a++ {
-			helperWG.Add(1)
-			go func() {
-				defer helperWG.Done()
-				for {
-					select {
-					case <-stopHelpers:
-						return
-					default:
-						cache.assistSemanticCleanupOnCapacity()
-					}
-				}
-			}()
-		}
-		for d := 0; d < 2; d++ {
+		for d := 0; d < 4; d++ {
 			helperWG.Add(1)
 			go func() {
 				defer helperWG.Done()
@@ -647,9 +495,9 @@ func TestSemanticCleanupAssistWorkerAndCloseNoOwnershipRace(t *testing.T) {
 			c.wakeSemanticCleanup()
 		}
 
-		// Close concurrently while assist and direct drain goroutines are still
-		// active; pre-Close records MUST be completely drained before Close
-		// returns, with zero ErrDurableRootOwnership or prefix poison.
+		// Close concurrently while direct drain goroutines are still active;
+		// pre-Close records MUST be completely drained before Close returns,
+		// with zero ErrDurableRootOwnership or prefix poison.
 		closeErr := cache.Close()
 		close(stopHelpers)
 		helperWG.Wait()
@@ -678,170 +526,57 @@ func TestSemanticCleanupAssistWorkerAndCloseNoOwnershipRace(t *testing.T) {
 	}
 }
 
-func TestSemanticCleanupPerRecordProgressAndLastDetachedBatchRetry(t *testing.T) {
-	t.Run("per_record_progress_unblocks_while_later_record_blocked", func(t *testing.T) {
-		db, c := cowCutFixture(t)
-		db.ownedCloseGuard = db.backend.(*backenddb.DB).OwnedCallbackCloseGuard()
+func TestSemanticCleanupPerRecordProgress(t *testing.T) {
+	db, c := cowCutFixture(t)
+	db.ownedCloseGuard = db.backend.(*backenddb.DB).OwnedCallbackCloseGuard()
 
-		r1Started := make(chan struct{})
-		r1Release := make(chan struct{})
-		s0 := newTestSemanticState(nil)
-		s1 := newTestSemanticState(func() error {
-			close(r1Started)
-			<-r1Release
-			return nil
-		})
-		c.semanticMu.Lock()
-		c.enqueueSemanticLocked(s0.Release())
-		c.enqueueSemanticLocked(s1.Release())
-		c.semanticMu.Unlock()
+	r1Started := make(chan struct{})
+	r1Release := make(chan struct{})
+	s0 := newTestSemanticState(nil)
+	s1 := newTestSemanticState(func() error {
+		close(r1Started)
+		<-r1Release
+		return nil
+	})
+	c.semanticMu.Lock()
+	c.enqueueSemanticLocked(s0.Release())
+	c.enqueueSemanticLocked(s1.Release())
+	c.semanticMu.Unlock()
 
-		drainDone := make(chan struct{})
-		go func() {
-			defer close(drainDone)
-			db.drainSemanticCleanup()
-		}()
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		db.drainSemanticCleanup()
+	}()
 
-		select {
-		case <-r1Started:
-		case <-time.After(5 * time.Second):
-			close(r1Release)
-			t.Fatal("timed out waiting for second record to start")
-		}
-
-		c.semanticMu.Lock()
-		completedWhileBlocked := c.semanticCompleted
-		c.semanticMu.Unlock()
-		if completedWhileBlocked != 1 {
-			close(r1Release)
-			<-drainDone
-			t.Fatalf("expected record 0 progress published before record 1 finished: semanticCompleted=%d want 1", completedWhileBlocked)
-		}
-
+	select {
+	case <-r1Started:
+	case <-time.After(5 * time.Second):
 		close(r1Release)
-		select {
-		case <-drainDone:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for drain completion")
-		}
-		c.semanticMu.Lock()
-		finalCompleted := c.semanticCompleted
-		c.semanticMu.Unlock()
-		if finalCompleted != 2 {
-			t.Fatalf("final semanticCompleted=%d want 2", finalCompleted)
-		}
-	})
+		t.Fatal("timed out waiting for second record to start")
+	}
 
-	t.Run("last_detached_batch_in_flight_waits_and_retries", func(t *testing.T) {
-		registerNativeBridgeTestCommand()
-		cache, _ := nativeBridgeFixture(t, true)
-		c := cache.cow
+	c.semanticMu.Lock()
+	completedWhileBlocked := c.semanticCompleted
+	c.semanticMu.Unlock()
+	if completedWhileBlocked != 1 {
+		close(r1Release)
+		<-drainDone
+		t.Fatalf("expected record 0 progress published before record 1 finished: semanticCompleted=%d want 1", completedWhileBlocked)
+	}
 
-		capture, err := cache.CaptureNativeCut()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer capture.Close()
-		b := cache.NewBatchWithSize(0)
-		defer b.Close()
-
-		ownerCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{})))
-		lease, err := c.budget.AcquireExternal(16 << 10)
-		if err != nil {
-			t.Fatal(err)
-		}
-		started := make(chan struct{})
-		release := make(chan struct{})
-		state := newTestSemanticState(func() error {
-			close(started)
-			<-release
-			return nil
-		})
-		state.refund = &observingSemanticRefund{lease: lease, observe: func() {}}
-		c.semanticMu.Lock()
-		c.enqueueSemanticLocked(state.Release())
-		c.semanticMu.Unlock()
-		c.wakeSemanticCleanup()
-
-		// Wait until semanticCleanupLoop has detached the sole record (so
-		// semanticHead == nil && semanticRunning == true) before its refund.
-		select {
-		case <-started:
-		case <-time.After(5 * time.Second):
-			close(release)
-			t.Fatal("timed out waiting for last detached batch to start")
-		}
-
-		c.semanticMu.Lock()
-		headNow, runningNow := c.semanticHead, c.semanticRunning
-		c.semanticMu.Unlock()
-		if headNow != nil || !runningNow {
-			close(release)
-			t.Fatalf("expected detached in-flight batch (head=nil, running=true), got head=%v running=%t", headNow, runningNow)
-		}
-
-		// Saturate remaining in-flight budget below ownerCharge.
-		stats := c.budget.Stats()
-		limits := c.budget.Limits()
-		filler, err := c.budget.AcquireExternalValue(limits.MaxInFlightBytes - stats.ReservedBytes - ownerCharge/2)
-		if err != nil {
-			close(release)
-			t.Fatal(err)
-		}
-		defer filler.Close()
-
-		pubState := newTestSemanticState(nil)
-		pub := backenddb.NativePreparedPublication{
-			Basis:         capture.State(),
-			State:         pubState,
-			StartSequence: capture.LogicalSequence(),
-		}
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- b.SetNativeSemanticPublication(c.txnOwner, &pub)
-		}()
-
-		// Give the writer goroutine a moment to hit ErrCOWCapacity and wait.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			c.semanticMu.Lock()
-			waiters := c.semanticWaiters
-			c.semanticMu.Unlock()
-			if waiters > 0 {
-				break
-			}
-			time.Sleep(time.Millisecond)
-		}
-		close(release)
-
-		select {
-		case setErr := <-errCh:
-			if setErr != nil {
-				t.Fatalf("SetNativeSemanticPublication failed instead of waiting on last detached batch: %v", setErr)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for SetNativeSemanticPublication retry")
-		}
-		if err := b.releaseNativePublication(); err != nil {
-			t.Fatal(err)
-		}
-		if err := b.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := capture.Close(); err != nil {
-			t.Fatal(err)
-		}
-		filler.Close()
-		if err := cache.joinSemanticCleanupFrontier(); err != nil {
-			t.Fatal(err)
-		}
-		if err := cache.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if after := cache.COWMemoryStats(); after.TotalBytes != 0 || after.ReservedBytes != 0 || after.ExternalLeases != 0 {
-			t.Fatalf("non-zero COW stats after close: %+v", after)
-		}
-	})
+	close(r1Release)
+	select {
+	case <-drainDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for drain completion")
+	}
+	c.semanticMu.Lock()
+	finalCompleted := c.semanticCompleted
+	c.semanticMu.Unlock()
+	if finalCompleted != 2 {
+		t.Fatalf("final semanticCompleted=%d want 2", finalCompleted)
+	}
 }
 
 func TestStandaloneNativeNoWALSyncReleasesOpeningBeforeCheckpoint(t *testing.T) {

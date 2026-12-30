@@ -2,7 +2,6 @@ package caching
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -488,7 +487,7 @@ func (b *Batch) SetNativeSemanticPublication(owner *transactionowner.Owner, nati
 		return err
 	}
 	c := b.db.cow
-	lease, err := b.db.acquireExternalValueWithSemanticAssist(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
+	lease, err := c.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
 	if err != nil {
 		return err
 	}
@@ -554,25 +553,6 @@ func (b *Batch) releaseNativePublication() error {
 	owner.releaseAfterComplete()
 	owner = nil
 	return closeErr
-}
-
-// acquireExternalValueWithSemanticAssist retries a single bounded semantic
-// cleanup drain when ErrCOWCapacity is observed with retired cleanup records
-// queued. Callers must NOT hold writerMu, writeMu, or semanticMu.
-func (db *DB) acquireExternalValueWithSemanticAssist(charge uint64) (memtable.COWExternalLease, error) {
-	lease, err := db.cow.budget.AcquireExternalValue(charge)
-	if errors.Is(err, memtable.ErrCOWCapacity) && db.assistSemanticCleanupOnCapacity() {
-		lease, err = db.cow.budget.AcquireExternalValue(charge)
-	}
-	return lease, err
-}
-
-func (db *DB) admitNativeBytesWithSemanticAssist(bytes uint64) (backenddb.NativeAllocationReceipt, error) {
-	receipt, err := db.cow.budget.AdmitNativeBytes(bytes)
-	if errors.Is(err, memtable.ErrCOWCapacity) && db.assistSemanticCleanupOnCapacity() {
-		receipt, err = db.cow.budget.AdmitNativeBytes(bytes)
-	}
-	return receipt, err
 }
 
 // releaseInstalledStandaloneOpening detaches and releases the standalone
@@ -795,7 +775,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 			}
 		}()
 		if sync {
-			lease, admissionErr := db.admitNativeBytesWithSemanticAssist(backenddb.NativeSealReceiptAllocationBytes())
+			lease, admissionErr := db.cow.budget.AdmitNativeBytes(backenddb.NativeSealReceiptAllocationBytes())
 			if admissionErr != nil {
 				return result, admissionErr
 			}
@@ -884,7 +864,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 	if bridge != nil {
 		charge += memtable.COWAllocationCharge(bridge.NativeCommandWALCompletionBytes())
 	}
-	completionLease, completionErr := db.acquireExternalValueWithSemanticAssist(charge)
+	completionLease, completionErr := db.cow.budget.AcquireExternalValue(charge)
 	if completionErr != nil {
 		return result, completionErr
 	}

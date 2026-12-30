@@ -6089,21 +6089,17 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			if uErr != nil {
 				return uErr
 			}
-			var domainDefault query.Value
-			hasDomainDefault := false
+			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+			var docNonEmptyVal bool
 			if isUserType && colUT.Kind == UserTypeDomain {
 				nonEmpty, nErr := checkDocNonEmpty()
 				if nErr != nil {
 					return nErr
 				}
-				if nonEmpty {
-					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr)
-					if dErr != nil {
+				docNonEmptyVal = nonEmpty
+				if nonEmpty && !hasDomainDefaultExpr {
+					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr); dErr != nil {
 						return dErr
-					}
-					if !dv.IsNullOrMissing() {
-						domainDefault = dv
-						hasDomainDefault = true
 					}
 				}
 			}
@@ -6112,14 +6108,28 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				if nErr != nil {
 					return nErr
 				}
-				if nonEmpty && !hasDomainDefault {
+				docNonEmptyVal = nonEmpty
+				if nonEmpty && !hasDomainDefaultExpr {
 					if colDef.AutoIncrement {
 						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
 					}
 					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 				}
 			}
-			if err := execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, stmt.Table, colDef.Name, nextDC, hasDomainDefault, domainDefault); err != nil {
+			var evalRowDefault func() (query.Value, error)
+			if hasDomainDefaultExpr && docNonEmptyVal {
+				evalRowDefault = func() (query.Value, error) {
+					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr)
+					if dErr != nil {
+						return query.Value{}, dErr
+					}
+					if !colDef.Nullable && dv.IsNullOrMissing() {
+						return query.Value{}, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+					}
+					return dv, nil
+				}
+			}
+			if err := execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, stmt.Table, colDef.Name, nextDC, evalRowDefault); err != nil {
 				return err
 			}
 			return addTableColumnUserType(ctx, mgr, stmt.Table, colDef)
@@ -6174,13 +6184,13 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			return err
 		}
 	}
-	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty {
-		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
-	}
-
 	colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
 	if uErr != nil {
 		return uErr
+	}
+	hasDomainDefaultExpr := colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty && !hasDomainDefaultExpr {
+		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
 	// Build updated CollectionMeta with extended RowSchema.
@@ -6198,15 +6208,10 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 
 		GeneratedExpr: colDef.GeneratedExpr,
 	}
-	var domainBackfillRV collections.RowValue
-	hasDomainBackfill := false
-	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain {
-		rv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], mgr)
-		if dErr != nil {
+	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain && !hasDomainDefaultExpr {
+		if _, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], mgr); dErr != nil {
 			return dErr
 		}
-		domainBackfillRV = rv
-		hasDomainBackfill = true
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -6294,8 +6299,15 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 					}
 				}
 				rowVals[len(oldCols)] = gv
-			} else if hasDomainBackfill {
-				rowVals[len(oldCols)] = domainBackfillRV
+			} else if hasDomainDefaultExpr {
+				dv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], mgr)
+				if dErr != nil {
+					return dErr
+				}
+				if !colDef.Nullable && dv.IsNull {
+					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+				}
+				rowVals[len(oldCols)] = dv
 			} else {
 				rowVals[len(oldCols)] = collections.RowNull()
 			}
@@ -6303,10 +6315,15 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}
 
-	// Stage the new schema in a temporary collection and atomically swap it into
-	// place via RenameCollection so the original table is never destroyed before
-	// the replacement is durably populated.
-	var tempName string
+	// Stage the new schema in a private staging collection so external
+	// collection-catalog callers never observe the partially populated copy
+	// and crash recovery reclaims it if publication never completes.
+	var (
+		tempName  string
+		tempCol   *collections.Collection
+		tempInc   uint64
+		tempLease *collections.PrivateStagingLease
+	)
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		tempMeta := meta
@@ -6316,33 +6333,34 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			extended := append(append([]string(nil), (*meta.Options.DeclaredColumns)...), colDef.Name)
 			tempMeta.Options.DeclaredColumns = &extended
 		}
-		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		sc, inc, existed, lease, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
 		if cErr != nil {
 			return cErr
 		}
 		if !existed {
 			tempName = cand
+			tempCol = sc
+			tempInc = inc
+			tempLease = lease
 			break
 		}
 	}
-	if tempName == "" {
+	if tempName == "" || tempCol == nil || tempLease == nil {
 		return fmt.Errorf("treedb/sql: failed to allocate staging collection for ALTER TABLE %q", stmt.Table)
 	}
 	published := false
 	defer func() {
-		if !published {
-			_, _ = mgr.DropCollection(tempName)
+		if !published && tempLease != nil {
+			_, _ = tempLease.Drop()
+			tempLease.Release()
 		}
 	}()
 
-	tempCol, err := mgr.OpenCollection(tempName)
-	if err != nil {
-		return err
-	}
 	if policy.Enabled {
-		// Apply RLS policy to the staging collection BEFORE inserting any rows so
-		// another connection cannot read protected tenant data during migration.
-		tempCol.SetRLSPolicy(policy)
+		// Apply incarnation-scoped RLS policy to the staging collection BEFORE
+		// inserting any rows so another connection cannot read protected tenant
+		// data during migration.
+		tempLease.BindTemporaryRLSPolicy(policy)
 	}
 	if len(savedIDs) > 0 {
 		const chunkSize = 1024
@@ -6359,7 +6377,25 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			}
 		}
 	}
-	if err := mgr.RenameCollection(tempName, stmt.Table, true); err != nil {
+	if hook := testBeforeAutocommitAlterPublishHook.Load(); hook != nil && *hook != nil {
+		if hErr := (*hook)(tempName); hErr != nil {
+			if errors.Is(hErr, errTestSimulateAlterCrash) {
+				// Simulate process crash before publication: skip deferred drop
+				// and release the in-memory lease so startup reclamation on
+				// reopen must discover and reclaim the persisted PrivateStaging copy.
+				published = true
+				tempLease.Release()
+			}
+			return hErr
+		}
+	}
+	if _, err := mgr.SwapCollections([]collections.CollectionSwapSpec{{
+		Target:                         stmt.Table,
+		Replacement:                    tempName,
+		ExpectedReplacementIncarnation: tempInc,
+		ReplacementLease:               tempLease,
+		ClearReplacementRLSIncarnation: tempInc,
+	}}); err != nil {
 		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
 			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
 		}
@@ -6439,6 +6475,11 @@ func appendDocumentConstraintForAlter(
 	return nextDC, nil
 }
 
+var (
+	testBeforeAutocommitAlterPublishHook atomic.Pointer[func(tempName string) error]
+	errTestSimulateAlterCrash            = errors.New("test: simulated crash before autocommit alter publication")
+)
+
 func execAlterDocumentTableAddColumn(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -6447,7 +6488,7 @@ func execAlterDocumentTableAddColumn(
 	table string,
 	colName string,
 ) error {
-	return execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, table, colName, meta.Options.DocumentConstraints, false, query.NullValue())
+	return execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, table, colName, meta.Options.DocumentConstraints, nil)
 }
 
 func execAlterDocumentTableAddColumnWithDefault(
@@ -6458,8 +6499,7 @@ func execAlterDocumentTableAddColumnWithDefault(
 	table string,
 	colName string,
 	nextDC *collections.DocumentConstraints,
-	hasDefault bool,
-	defaultVal query.Value,
+	evalDefault func() (query.Value, error),
 ) error {
 	if documentColumnExistsInMeta(meta, colName) {
 		return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colName, table)
@@ -6506,47 +6546,6 @@ func execAlterDocumentTableAddColumnWithDefault(
 		defer func() { _ = mat.Close() }()
 	}
 
-	var (
-		encodedJSONDefault []byte
-		defCoreVal         bsoncore.Value
-		tplPatches         []collections.TemplateV1FieldPatch
-	)
-	if hasDefault && len(res.Rows) > 0 {
-		goDefault := queryValueToGo(defaultVal)
-		switch format {
-		case collections.DocumentFormatBSON:
-			defDocBytes, bErr := bson.Marshal(bson.D{{Key: colName, Value: goDefault}})
-			if bErr != nil {
-				return bErr
-			}
-			defElems, bErr := bson.Raw(defDocBytes).Elements()
-			if bErr != nil || len(defElems) != 1 {
-				if bErr == nil {
-					bErr = fmt.Errorf("treedb/sql: failed to encode BSON default for column %q", colName)
-				}
-				return bErr
-			}
-			dv := defElems[0].Value()
-			defCoreVal = bsoncore.Value{Type: bsoncore.Type(dv.Type), Data: dv.Value}
-		case collections.DocumentFormatTemplateV1:
-			var pErr error
-			tplPatches, pErr = buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
-				Kind: updateOpSet,
-				Path: colName,
-				Val:  defaultVal,
-			}})
-			if pErr != nil {
-				return pErr
-			}
-		case collections.DocumentFormatJSON:
-			var jErr error
-			encodedJSONDefault, jErr = marshalJSONValueRaw(goDefault)
-			if jErr != nil {
-				return jErr
-			}
-		}
-	}
-
 	savedIDs := make([][]byte, len(res.Rows))
 	savedDocs := make([][]byte, len(res.Rows))
 	for i, r := range res.Rows {
@@ -6555,8 +6554,30 @@ func execAlterDocumentTableAddColumnWithDefault(
 		if getErr != nil {
 			return getErr
 		}
+		var (
+			rowHasDefault bool
+			rowDefaultVal query.Value
+		)
+		if evalDefault != nil {
+			dv, evalErr := evalDefault()
+			if evalErr != nil {
+				return evalErr
+			}
+			if !dv.IsNullOrMissing() {
+				rowHasDefault = true
+				rowDefaultVal = dv
+			}
+		}
 		if mat != nil {
-			if hasDefault {
+			if rowHasDefault {
+				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
+					Kind: updateOpSet,
+					Path: colName,
+					Val:  rowDefaultVal,
+				}})
+				if pErr != nil {
+					return pErr
+				}
 				patched, changed, pErr := mat.PatchTemplateV1DocumentInto(nil, rawDoc, tplPatches)
 				if pErr != nil {
 					return pErr
@@ -6574,13 +6595,30 @@ func execAlterDocumentTableAddColumnWithDefault(
 					return getErr
 				}
 			}
-		} else if hasDefault && format == collections.DocumentFormatJSON {
+		} else if rowHasDefault && format == collections.DocumentFormatJSON {
+			encodedJSONDefault, jErr := marshalJSONValueRaw(queryValueToGo(rowDefaultVal))
+			if jErr != nil {
+				return jErr
+			}
 			patched, pErr := patchJSONDocumentSetField(rawDoc, colName, encodedJSONDefault)
 			if pErr != nil {
 				return pErr
 			}
 			rawDoc = patched
-		} else if hasDefault && format == collections.DocumentFormatBSON {
+		} else if rowHasDefault && format == collections.DocumentFormatBSON {
+			defDocBytes, bErr := bson.Marshal(bson.D{{Key: colName, Value: queryValueToGo(rowDefaultVal)}})
+			if bErr != nil {
+				return bErr
+			}
+			defElems, bErr := bson.Raw(defDocBytes).Elements()
+			if bErr != nil || len(defElems) != 1 {
+				if bErr == nil {
+					bErr = fmt.Errorf("treedb/sql: failed to encode BSON default for column %q", colName)
+				}
+				return bErr
+			}
+			dv := defElems[0].Value()
+			defCoreVal := bsoncore.Value{Type: bsoncore.Type(dv.Type), Data: dv.Value}
 			raw := bson.Raw(rawDoc)
 			if vErr := raw.Validate(); vErr != nil {
 				return vErr
@@ -6599,7 +6637,6 @@ func execAlterDocumentTableAddColumnWithDefault(
 				out = bsoncore.AppendValueElement(out, k, bsoncore.Value{Type: bsoncore.Type(rv.Type), Data: rv.Value})
 			}
 			out = bsoncore.AppendValueElement(out, colName, defCoreVal)
-			var bErr error
 			out, bErr = bsoncore.AppendDocumentEnd(out, idx)
 			if bErr != nil {
 				return bErr
@@ -6614,38 +6651,43 @@ func execAlterDocumentTableAddColumnWithDefault(
 	copy(extended, existingDeclared)
 	extended[len(existingDeclared)] = colName
 
-	var tempName string
+	var (
+		tempName  string
+		tempCol   *collections.Collection
+		tempInc   uint64
+		tempLease *collections.PrivateStagingLease
+	)
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		tempMeta := meta
 		tempMeta.Name = cand
 		tempMeta.Options.DeclaredColumns = &extended
 		tempMeta.Options.DocumentConstraints = nextDC
-		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		sc, inc, existed, lease, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
 		if cErr != nil {
 			return cErr
 		}
 		if !existed {
 			tempName = cand
+			tempCol = sc
+			tempInc = inc
+			tempLease = lease
 			break
 		}
 	}
-	if tempName == "" {
+	if tempName == "" || tempCol == nil || tempLease == nil {
 		return fmt.Errorf("treedb/sql: failed to allocate staging collection for ALTER TABLE %q", table)
 	}
 	published := false
 	defer func() {
-		if !published {
-			_, _ = mgr.DropCollection(tempName)
+		if !published && tempLease != nil {
+			_, _ = tempLease.Drop()
+			tempLease.Release()
 		}
 	}()
 
-	tempCol, err := mgr.OpenCollection(tempName)
-	if err != nil {
-		return err
-	}
 	if policy.Enabled {
-		tempCol.SetRLSPolicy(policy)
+		tempLease.BindTemporaryRLSPolicy(policy)
 	}
 	if len(savedIDs) > 0 {
 		const chunkSize = 1024
@@ -6662,7 +6704,22 @@ func execAlterDocumentTableAddColumnWithDefault(
 			}
 		}
 	}
-	if err := mgr.RenameCollection(tempName, table, true); err != nil {
+	if hook := testBeforeAutocommitAlterPublishHook.Load(); hook != nil && *hook != nil {
+		if hErr := (*hook)(tempName); hErr != nil {
+			if errors.Is(hErr, errTestSimulateAlterCrash) {
+				published = true
+				tempLease.Release()
+			}
+			return hErr
+		}
+	}
+	if _, err := mgr.SwapCollections([]collections.CollectionSwapSpec{{
+		Target:                         table,
+		Replacement:                    tempName,
+		ExpectedReplacementIncarnation: tempInc,
+		ReplacementLease:               tempLease,
+		ClearReplacementRLSIncarnation: tempInc,
+	}}); err != nil {
 		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
 			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
 		}

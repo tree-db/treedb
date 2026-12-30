@@ -4449,4 +4449,70 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 			hub.mu.Unlock()
 		})
 	}
+
+	// Regression for treedb-autoreview 6554221960: legacy no-index buffered
+	// Insert must reject post-Release writes on a private staging handle without
+	// mutating the write domain buffer, while still allowing previously accepted
+	// buffered rows to flush cleanly.
+	t.Run("legacy_buffered_insert_rejected_after_lease_release", func(t *testing.T) {
+		d, err := backenddb.Open(backenddb.Options{
+			Dir:                    t.TempDir(),
+			Durability:             backenddb.DurabilityWALOffRelaxed,
+			DisableBackgroundPrune: true,
+		})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		stageCol, _, _, lease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+			Name:    "priv_buf_json",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		})
+		if err != nil {
+			t.Fatalf("CreatePrivateStagingCollection: %v", err)
+		}
+		if stageCol.writeDomain == nil {
+			t.Fatalf("expected legacy relaxed-durability collection to have a writeDomain")
+		}
+		if _, err := stageCol.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+			t.Fatalf("stageCol.Insert k1 before Release: %v", err)
+		}
+		stageCol.writeDomain.mu.RLock()
+		beforeCount := stageCol.writeDomain.count
+		stageCol.writeDomain.mu.RUnlock()
+		if beforeCount != 1 {
+			t.Fatalf("expected k1 buffered in writeDomain (count=%d, want 1)", beforeCount)
+		}
+
+		lease.Release()
+
+		if _, err := stageCol.Insert([]byte("k2"), []byte(`{"v":2}`)); err == nil {
+			t.Fatalf("expected legacy buffered Insert after lease.Release() to fail")
+		} else if !errors.Is(err, errCollectionNotFound) && !strings.Contains(err.Error(), "collection not found") {
+			t.Fatalf("unexpected error for post-Release buffered Insert: %v", err)
+		}
+
+		stageCol.writeDomain.mu.RLock()
+		afterCount := stageCol.writeDomain.count
+		_, _, _, foundK2 := stageCol.writeDomain.table.GetEntry([]byte("k2"))
+		stageCol.writeDomain.mu.RUnlock()
+		if afterCount != 1 || foundK2 {
+			t.Fatalf("rejected post-Release buffered Insert mutated writeDomain: count=%d foundK2=%v", afterCount, foundK2)
+		}
+
+		// Previously accepted buffered row must still flush cleanly via the shared
+		// write-domain flusher without being blocked by the post-Release fence.
+		if err := stageCol.Flush(); err != nil {
+			t.Fatalf("Flush after post-Release rejection: %v", err)
+		}
+		stageCol.writeDomain.mu.RLock()
+		flushedCount := stageCol.writeDomain.count
+		stageCol.writeDomain.mu.RUnlock()
+		if flushedCount != 0 {
+			t.Fatalf("expected writeDomain count=0 after Flush, got %d", flushedCount)
+		}
+	})
 }

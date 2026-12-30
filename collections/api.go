@@ -8195,6 +8195,23 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 		domain.mu.Unlock()
 		return nil, false, errCollectionNotFound
 	}
+	if catalog.meta.PrivateStaging && !c.commandWALReplay {
+		snap := c.db.AcquireSnapshot()
+		if snap == nil {
+			domain.mu.Unlock()
+			return nil, false, backenddb.ErrClosed
+		}
+		allowed, privErr := c.allowsLegacyPrivateStagingCatalog(snap, catalog)
+		_ = snap.Close()
+		if privErr != nil {
+			domain.mu.Unlock()
+			return nil, false, privErr
+		}
+		if !allowed {
+			domain.mu.Unlock()
+			return nil, false, errCollectionNotFound
+		}
+	}
 	c.setMeta(catalog.meta)
 	if err := c.requireColumnStoreCommandWAL(catalog.meta, nil); err != nil {
 		domain.mu.Unlock()

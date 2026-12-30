@@ -796,6 +796,160 @@ func TestSQLTxnDDL_AlterAddColumnDefaultPreservesUntouchedJSONRawBytes(t *testin
 	}
 }
 
+func TestSQLTxnDDL_AlterAddColumnDomainDefault_VolatileAndNotNull(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	for _, ddl := range []string{
+		`CREATE DOMAIN rand_dom AS DOUBLE PRECISION DEFAULT random()`,
+		`CREATE DOMAIN nn_def_dom AS BIGINT DEFAULT 7`,
+		`CREATE DOMAIN no_def_dom AS BIGINT`,
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("exec %q: %v", ddl, err)
+		}
+	}
+
+	assertDistinctFloatRows := func(t *testing.T, queryer interface {
+		Query(string, ...any) (*stdsql.Rows, error)
+	}, q string, wantRows int) {
+		t.Helper()
+		rows, err := queryer.Query(q)
+		if err != nil {
+			t.Fatalf("query %q: %v", q, err)
+		}
+		defer func() { _ = rows.Close() }()
+		seen := make(map[float64]struct{}, wantRows)
+		count := 0
+		for rows.Next() {
+			var v float64
+			if err := rows.Scan(&v); err != nil {
+				t.Fatalf("scan %q: %v", q, err)
+			}
+			seen[v] = struct{}{}
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err %q: %v", q, err)
+		}
+		if count != wantRows {
+			t.Fatalf("query %q returned %d rows, want %d", q, count, wantRows)
+		}
+		if len(seen) < 2 {
+			t.Fatalf("query %q produced identical values across all %d rows (%v); expected per-row volatile evaluation", q, wantRows, seen)
+		}
+	}
+
+	// 1. Populated document table — autocommit volatile domain default.
+	if _, err := db.Exec(`CREATE TABLE doc_auto_dom (id BIGINT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE doc_auto_dom: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO doc_auto_dom (_id, id) VALUES ('1', 1), ('2', 2), ('3', 3)`); err != nil {
+		t.Fatalf("INSERT doc_auto_dom: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE doc_auto_dom ADD COLUMN r rand_dom`); err != nil {
+		t.Fatalf("ALTER TABLE doc_auto_dom ADD COLUMN r rand_dom: %v", err)
+	}
+	assertDistinctFloatRows(t, db, `SELECT r FROM doc_auto_dom ORDER BY id`, 3)
+
+	// 2. Populated document table — in-tx volatile domain default (RYOW + post-commit).
+	if _, err := db.Exec(`CREATE TABLE doc_tx_dom (id BIGINT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE doc_tx_dom: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO doc_tx_dom (_id, id) VALUES ('1', 1), ('2', 2), ('3', 3)`); err != nil {
+		t.Fatalf("INSERT doc_tx_dom: %v", err)
+	}
+	txDoc, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin doc_tx_dom: %v", err)
+	}
+	if _, err := txDoc.Exec(`ALTER TABLE doc_tx_dom ADD COLUMN r rand_dom`); err != nil {
+		_ = txDoc.Rollback()
+		t.Fatalf("tx ALTER TABLE doc_tx_dom: %v", err)
+	}
+	assertDistinctFloatRows(t, txDoc, `SELECT r FROM doc_tx_dom ORDER BY id`, 3)
+	if err := txDoc.Commit(); err != nil {
+		t.Fatalf("Commit doc_tx_dom: %v", err)
+	}
+	assertDistinctFloatRows(t, db, `SELECT r FROM doc_tx_dom ORDER BY id`, 3)
+
+	// 3. Populated row table — autocommit volatile domain default AND NOT NULL inherited domain default.
+	if _, err := db.Exec(`CREATE TABLE row_auto_dom (id BIGINT PRIMARY KEY, name TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE row_auto_dom: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO row_auto_dom (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')`); err != nil {
+		t.Fatalf("INSERT row_auto_dom: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE row_auto_dom ADD COLUMN r rand_dom`); err != nil {
+		t.Fatalf("ALTER TABLE row_auto_dom ADD COLUMN r rand_dom: %v", err)
+	}
+	assertDistinctFloatRows(t, db, `SELECT r FROM row_auto_dom ORDER BY id`, 3)
+	if _, err := db.Exec(`ALTER TABLE row_auto_dom ADD COLUMN n nn_def_dom NOT NULL`); err != nil {
+		t.Fatalf("ALTER TABLE row_auto_dom ADD COLUMN n nn_def_dom NOT NULL: %v", err)
+	}
+	var sumN int64
+	if err := db.QueryRow(`SELECT SUM(n) FROM row_auto_dom`).Scan(&sumN); err != nil {
+		t.Fatalf("SELECT SUM(n) row_auto_dom: %v", err)
+	}
+	if sumN != 21 {
+		t.Fatalf("row_auto_dom SUM(n) = %d, want 21", sumN)
+	}
+	if _, err := db.Exec(`ALTER TABLE row_auto_dom ADD COLUMN bad no_def_dom NOT NULL`); err == nil {
+		t.Fatalf("expected autocommit ADD COLUMN no_def_dom NOT NULL on populated row table to fail")
+	}
+
+	// 4. Populated row table — in-tx volatile domain default AND NOT NULL inherited domain default.
+	if _, err := db.Exec(`CREATE TABLE row_tx_dom (id BIGINT PRIMARY KEY, name TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE row_tx_dom: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO row_tx_dom (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')`); err != nil {
+		t.Fatalf("INSERT row_tx_dom: %v", err)
+	}
+	txRow, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin row_tx_dom: %v", err)
+	}
+	if _, err := txRow.Exec(`ALTER TABLE row_tx_dom ADD COLUMN r rand_dom`); err != nil {
+		_ = txRow.Rollback()
+		t.Fatalf("tx ALTER TABLE row_tx_dom ADD COLUMN r: %v", err)
+	}
+	if _, err := txRow.Exec(`ALTER TABLE row_tx_dom ADD COLUMN n nn_def_dom NOT NULL`); err != nil {
+		_ = txRow.Rollback()
+		t.Fatalf("tx ALTER TABLE row_tx_dom ADD COLUMN n NOT NULL: %v", err)
+	}
+	assertDistinctFloatRows(t, txRow, `SELECT r FROM row_tx_dom ORDER BY id`, 3)
+	if err := txRow.QueryRow(`SELECT SUM(n) FROM row_tx_dom`).Scan(&sumN); err != nil {
+		_ = txRow.Rollback()
+		t.Fatalf("tx RYOW SUM(n) row_tx_dom: %v", err)
+	}
+	if sumN != 21 {
+		_ = txRow.Rollback()
+		t.Fatalf("tx RYOW row_tx_dom SUM(n) = %d, want 21", sumN)
+	}
+	if err := txRow.Commit(); err != nil {
+		t.Fatalf("Commit row_tx_dom: %v", err)
+	}
+	assertDistinctFloatRows(t, db, `SELECT r FROM row_tx_dom ORDER BY id`, 3)
+	if err := db.QueryRow(`SELECT SUM(n) FROM row_tx_dom`).Scan(&sumN); err != nil {
+		t.Fatalf("post-commit SUM(n) row_tx_dom: %v", err)
+	}
+	if sumN != 21 {
+		t.Fatalf("post-commit row_tx_dom SUM(n) = %d, want 21", sumN)
+	}
+
+	txBad, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin txBad: %v", err)
+	}
+	if _, err := txBad.Exec(`ALTER TABLE row_tx_dom ADD COLUMN bad no_def_dom NOT NULL`); err == nil {
+		_ = txBad.Rollback()
+		t.Fatalf("expected in-tx ADD COLUMN no_def_dom NOT NULL on populated row table to fail")
+	}
+	_ = txBad.Rollback()
+}
+
 func TestShowCreateTable_DocumentPreservesTimestampWithTimeZone(t *testing.T) {
 	mgr, cleanup := openNativeSQLTestManager(t)
 	defer cleanup()

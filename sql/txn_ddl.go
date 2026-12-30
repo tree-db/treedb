@@ -969,21 +969,17 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				docNonEmptyChecked = true
 				return docNonEmpty, nil
 			}
-			var domainDefault query.Value
-			hasDomainDefault := false
+			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+			var docNonEmptyVal bool
 			if isUserType && colUT.Kind == UserTypeDomain {
 				nonEmpty, nErr := checkDocNonEmpty()
 				if nErr != nil {
 					return nil, nErr
 				}
-				if nonEmpty {
-					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr)
-					if dErr != nil {
+				docNonEmptyVal = nonEmpty
+				if nonEmpty && !hasDomainDefaultExpr {
+					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
 						return nil, dErr
-					}
-					if !dv.IsNullOrMissing() {
-						domainDefault = dv
-						hasDomainDefault = true
 					}
 				}
 			}
@@ -992,15 +988,26 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				if nErr != nil {
 					return nil, nErr
 				}
-				if nonEmpty && !hasDomainDefault {
+				docNonEmptyVal = nonEmpty
+				if nonEmpty && !hasDomainDefaultExpr {
 					if colDef.AutoIncrement {
 						return nil, fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
 					}
 					return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 				}
 			}
-			if hasDomainDefault {
-				if err := c.stageDocumentColumnDefaultBackfillInTx(ctx, stmt.Table, meta, colDef.Name, domainDefault); err != nil {
+			if hasDomainDefaultExpr && docNonEmptyVal {
+				evalRowDefault := func() (query.Value, error) {
+					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr)
+					if dErr != nil {
+						return query.Value{}, dErr
+					}
+					if !colDef.Nullable && dv.IsNullOrMissing() {
+						return query.Value{}, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+					}
+					return dv, nil
+				}
+				if err := c.stageDocumentColumnDefaultBackfillInTx(ctx, stmt.Table, meta, colDef.Name, evalRowDefault); err != nil {
 					return nil, err
 				}
 			}
@@ -1053,7 +1060,8 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	}); err != nil {
 		return nil, err
 	}
-	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty {
+	hasDomainDefaultExpr := colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty && !hasDomainDefaultExpr {
 		return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
@@ -1091,20 +1099,15 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		newMeta.Options.DeclaredColumns = &extended
 	}
 
-	var domainBackfillRV collections.RowValue
-	hasDomainBackfill := false
-	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain {
-		rv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], c.connector.mgr)
-		if dErr != nil {
+	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain && !hasDomainDefaultExpr {
+		if _, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], c.connector.mgr); dErr != nil {
 			return nil, dErr
 		}
-		domainBackfillRV = rv
-		hasDomainBackfill = true
 	}
 
 	// If non-empty and the new column has a computed value (_id, SERIAL, generated, or domain default),
 	// materialize the updated rows into the tx write-set so RYOW sees them immediately.
-	if nonEmpty && (colDef.Name == "_id" || colDef.AutoIncrement || colDef.GeneratedExpr != "" || (hasDomainBackfill && !domainBackfillRV.IsNull)) {
+	if nonEmpty && (colDef.Name == "_id" || colDef.AutoIncrement || colDef.GeneratedExpr != "" || hasDomainDefaultExpr) {
 		col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 		format := docFormatForTx(col, meta)
 		ids, oldRows, err := extractRowSchemaValuesFromTx(ctx, col, c.activeTx, c.stagedTemplateJSON, stmt.Table, meta)
@@ -1156,7 +1159,14 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				}
 				rv[len(oldCols)] = gv
 			} else {
-				rv[len(oldCols)] = domainBackfillRV
+				dv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], c.connector.mgr)
+				if dErr != nil {
+					return nil, dErr
+				}
+				if !colDef.Nullable && dv.IsNull {
+					return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+				}
+				rv[len(oldCols)] = dv
 			}
 			newRows[rIdx] = rv
 		}
@@ -3163,7 +3173,7 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 	table string,
 	meta collections.CollectionMeta,
 	colName string,
-	defaultVal query.Value,
+	evalDefault func() (query.Value, error),
 ) error {
 	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, table)
 	format := docFormatForTx(col, meta)
@@ -3178,56 +3188,39 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 		defer func() { _ = mat.Close() }()
 	}
 
-	goDefault := queryValueToGo(defaultVal)
-	var encodedJSONDefault []byte
-	if format != collections.DocumentFormatBSON {
-		var err error
-		encodedJSONDefault, err = marshalJSONValueRaw(goDefault)
-		if err != nil {
-			return err
-		}
-	}
-	var defCoreVal bsoncore.Value
-	if format == collections.DocumentFormatBSON {
-		defDocBytes, err := bson.Marshal(bson.D{{Key: colName, Value: goDefault}})
-		if err != nil {
-			return err
-		}
-		defElems, err := bson.Raw(defDocBytes).Elements()
-		if err != nil || len(defElems) != 1 {
-			if err == nil {
-				err = fmt.Errorf("treedb/sql: failed to encode BSON default for column %q", colName)
-			}
-			return err
-		}
-		dv := defElems[0].Value()
-		defCoreVal = bsoncore.Value{Type: bsoncore.Type(dv.Type), Data: dv.Value}
-	}
-
 	var (
-		recs       []collections.DocumentRecord
-		rawJSONs   [][]byte
-		tplEnc     collections.TemplateV1Encoder
-		tplPatches []collections.TemplateV1FieldPatch
+		recs     []collections.DocumentRecord
+		rawJSONs [][]byte
+		tplEnc   collections.TemplateV1Encoder
 	)
-	if format == collections.DocumentFormatTemplateV1 && mat != nil {
-		var pErr error
-		tplPatches, pErr = buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
-			Kind: updateOpSet,
-			Path: colName,
-			Val:  defaultVal,
-		}})
-		if pErr != nil {
-			return pErr
-		}
-	}
 	_, err := c.activeTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
+		defaultVal, evalErr := evalDefault()
+		if evalErr != nil {
+			return false, evalErr
+		}
+		if defaultVal.IsNullOrMissing() {
+			return true, nil
+		}
 		idCopy := append([]byte(nil), rec.ID...)
 		switch format {
 		case collections.DocumentFormatBSON:
+			goDefault := queryValueToGo(defaultVal)
+			defDocBytes, bErr := bson.Marshal(bson.D{{Key: colName, Value: goDefault}})
+			if bErr != nil {
+				return false, bErr
+			}
+			defElems, bErr := bson.Raw(defDocBytes).Elements()
+			if bErr != nil || len(defElems) != 1 {
+				if bErr == nil {
+					bErr = fmt.Errorf("treedb/sql: failed to encode BSON default for column %q", colName)
+				}
+				return false, bErr
+			}
+			dv := defElems[0].Value()
+			defCoreVal := bsoncore.Value{Type: bsoncore.Type(dv.Type), Data: dv.Value}
 			raw := bson.Raw(rec.Document)
 			if err := raw.Validate(); err != nil {
 				return false, err
@@ -3253,6 +3246,14 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: out})
 		case collections.DocumentFormatTemplateV1:
 			if mat != nil {
+				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
+					Kind: updateOpSet,
+					Path: colName,
+					Val:  defaultVal,
+				}})
+				if pErr != nil {
+					return false, pErr
+				}
 				patched, changed, pErr := mat.PatchTemplateV1DocumentInto(nil, rec.Document, tplPatches)
 				if pErr != nil {
 					return false, pErr
@@ -3271,6 +3272,10 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 				} else {
 					jsonDoc = rec.Document
 				}
+				encodedJSONDefault, err := marshalJSONValueRaw(queryValueToGo(defaultVal))
+				if err != nil {
+					return false, err
+				}
 				newJSON, err := patchJSONDocumentSetField(jsonDoc, colName, encodedJSONDefault)
 				if err != nil {
 					return false, err
@@ -3283,6 +3288,10 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 				rawJSONs = append(rawJSONs, newJSON)
 			}
 		default:
+			encodedJSONDefault, err := marshalJSONValueRaw(queryValueToGo(defaultVal))
+			if err != nil {
+				return false, err
+			}
 			newJSON, err := patchJSONDocumentSetField(rec.Document, colName, encodedJSONDefault)
 			if err != nil {
 				return false, err

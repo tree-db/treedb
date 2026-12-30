@@ -12,9 +12,8 @@ func (tx *Transaction) HasStagedWrite(collectionName string, id []byte) bool {
 		return false
 	}
 	st := tx.lookupColLocked(collectionName)
-	if st == nil || st.writes == nil {
+	if st == nil {
 		return false
 	}
-	_, ok := st.writes[unsafeStringFromBytes(id)]
-	return ok
+	return st.staged.hasWriteBytes(id)
 }

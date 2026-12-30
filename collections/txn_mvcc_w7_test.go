@@ -145,7 +145,7 @@ func TestW7_1383_LockKeysForReadCommittedRefreshBatch_ParityAndAllocs(t *testing
 	}
 	txSingle.mu.Lock()
 	singleReadsLen := len(txSingle.collectionState("items").reads)
-	singleBaseLen := len(txSingle.collectionState("items").snapBaseline)
+	singleBaseLen := txSingle.collectionState("items").staged.baselinesLen()
 	txSingle.mu.Unlock()
 	if err := txSingle.Abort(); err != nil {
 		t.Fatalf("txSingle.Abort: %v", err)
@@ -176,7 +176,7 @@ func TestW7_1383_LockKeysForReadCommittedRefreshBatch_ParityAndAllocs(t *testing
 	}
 	txBatch.mu.Lock()
 	batchReadsLen := len(txBatch.collectionState("items").reads)
-	batchBaseLen := len(txBatch.collectionState("items").snapBaseline)
+	batchBaseLen := txBatch.collectionState("items").staged.baselinesLen()
 	txBatch.mu.Unlock()
 	if batchReadsLen != singleReadsLen || batchBaseLen != singleBaseLen {
 		t.Fatalf("reads/baseline parity mismatch: batch=(%d,%d) single=(%d,%d)", batchReadsLen, batchBaseLen, singleReadsLen, singleBaseLen)
@@ -436,7 +436,7 @@ func TestW7_1383_LockKeysForReadCommittedRefreshBatch_ContentionNoWaitSkipLocked
 		t.Fatalf("expected ids[2] released by RestoreRowLockBatch")
 	}
 	readerDel.mu.Lock()
-	delBase, delBaseOK := readerDel.collectionState("items").snapBaseline[string(ids[3])]
+	delBase, delBaseOK := readerDel.collectionState("items").staged.getBaselineBytes(ids[3])
 	readerDel.mu.Unlock()
 	if !delBaseOK || delBase.existed {
 		t.Fatalf("expected refreshed non-existence snapBaseline for deleted ids[3] to remain intact after RestoreRowLockBatch, got ok=%v base=%+v", delBaseOK, delBase)
@@ -570,91 +570,91 @@ func TestW7_1383_TxnCollectionStatePool_IsolationAndOversizedDrop(t *testing.T) 
 	st.schemaAltered = true
 	st.indexAltered = true
 	st.existedInSnap = true
-	st.writes = make(map[string]txnStagedWrite, 16)
-	st.writes["k1"] = txnStagedWrite{op: txnOpPut}
+	st.ensureStagedTable(16)
+	st.staged.setWriteString("k1", txnStagedWrite{op: txnOpPut})
 	st.rebases = make(map[string]TxnReadCommittedRebaseFunc, 16)
 	st.rebases["k1"] = func(doc []byte) ([]byte, bool, error) { return doc, false, nil }
 	st.reads = make(map[string]struct{}, 16)
 	st.reads["k1"] = struct{}{}
-	st.snapBaseline = make(map[string]txnSnapBaseline, 16)
-	st.snapBaseline["k1"] = txnSnapBaseline{existed: true, baseSeq: 7}
+	st.staged.captureBaselineString("k1", txnSnapBaseline{existed: true, baseSeq: 7})
 	st.lockedReadCache = make(map[string]lockedReadSpan, 16)
 	st.lockedReadCache["k1"] = lockedReadSpan{start: 0, end: 4}
 	st.lockedReadArena = make([]byte, 4, 1024)
 
 	putTxnCollectionState(st)
-	// Verify every active field is zeroed/nilled and bounded maps/arena are cleared & stashed in pooled*.
+	// Verify every active field is zeroed/nilled and bounded buffers/maps/arena are cleared & stashed in pooled*.
 	if st.name != "" || st.col != nil || st.view != nil || st.meta.Name != "" || st.origMeta.Name != "" ||
 		st.nativeIncarnation != 0 || st.nativeDocGen != 0 || st.legacyDomain != nil ||
 		st.scanned || st.lockedReadCacheBytes != 0 || st.hasWrites ||
 		st.stagedCreated || st.stagedDropped || st.schemaAltered || st.indexAltered || st.existedInSnap ||
-		st.writes != nil || st.rebases != nil || st.reads != nil ||
-		st.snapBaseline != nil || st.lockedReadCache != nil || st.lockedReadArena != nil {
+		st.staged.isAllocated() || st.staged.buckets != nil || st.staged.keyArena != nil ||
+		st.rebases != nil || st.reads != nil ||
+		st.lockedReadCache != nil || st.lockedReadArena != nil {
 		t.Fatalf("expected all active fields reset after putTxnCollectionState, got %+v", st)
 	}
-	if st.pooledWrites == nil || len(st.pooledWrites) != 0 ||
+	if st.pooledStagedEntries == nil || len(st.pooledStagedEntries) != 0 ||
+		st.pooledStagedBuckets == nil || len(st.pooledStagedBuckets) != 0 || cap(st.pooledStagedBuckets) == 0 ||
+		st.pooledStagedKeyArena == nil || len(st.pooledStagedKeyArena) != 0 ||
 		st.pooledRebases == nil || len(st.pooledRebases) != 0 ||
 		st.pooledReads == nil || len(st.pooledReads) != 0 ||
-		st.pooledSnapBaseline == nil || len(st.pooledSnapBaseline) != 0 ||
 		st.pooledLockedReadCache == nil || len(st.pooledLockedReadCache) != 0 ||
 		st.pooledLockedReadArena == nil || len(st.pooledLockedReadArena) != 0 {
-		t.Fatalf("expected all bounded maps and arena cleared and stashed in pooled* fields")
+		t.Fatalf("expected all bounded staged buffers, maps, and arena cleared and stashed in pooled* fields")
 	}
 
-	// Oversized maps (>8192) and oversized arena (>64 KiB) MUST be dropped (nilled) in both active and pooled* slots.
+	// Oversized staged table (>8192), oversized maps (>8192), and oversized arena (>64 KiB) MUST be dropped (nilled) in both active and pooled* slots.
 	big := &txnCollectionState{
-		writes:          make(map[string]txnStagedWrite, txnCollectionStatePoolMaxMapLen+2),
 		rebases:         make(map[string]TxnReadCommittedRebaseFunc, txnCollectionStatePoolMaxMapLen+2),
 		reads:           make(map[string]struct{}, txnCollectionStatePoolMaxMapLen+2),
-		snapBaseline:    make(map[string]txnSnapBaseline, txnCollectionStatePoolMaxMapLen+2),
 		lockedReadCache: make(map[string]lockedReadSpan, txnCollectionStatePoolMaxMapLen+2),
 		lockedReadArena: make([]byte, 0, txnCollectionStatePoolMaxArenaCap+1),
 	}
+	big.ensureStagedTable(txnCollectionStatePoolMaxMapLen + 2)
 	for i := 0; i <= txnCollectionStatePoolMaxMapLen; i++ {
 		k := fmt.Sprintf("k%d", i)
-		big.writes[k] = txnStagedWrite{op: txnOpPut}
+		big.staged.setWriteString(k, txnStagedWrite{op: txnOpPut})
 		big.rebases[k] = func(doc []byte) ([]byte, bool, error) { return doc, false, nil }
 		big.reads[k] = struct{}{}
-		big.snapBaseline[k] = txnSnapBaseline{existed: true}
+		big.staged.captureBaselineString(k, txnSnapBaseline{existed: true})
 		big.lockedReadCache[k] = lockedReadSpan{}
 	}
 	putTxnCollectionState(big)
-	if big.writes != nil || big.rebases != nil || big.reads != nil ||
-		big.snapBaseline != nil || big.lockedReadCache != nil || big.lockedReadArena != nil ||
-		big.pooledWrites != nil || big.pooledRebases != nil || big.pooledReads != nil ||
-		big.pooledSnapBaseline != nil || big.pooledLockedReadCache != nil || big.pooledLockedReadArena != nil {
-		t.Fatalf("expected oversized maps (>%d) and arena (>%d) to be nilled on pool put",
+	if big.staged.isAllocated() || big.staged.buckets != nil || big.staged.keyArena != nil ||
+		big.rebases != nil || big.reads != nil ||
+		big.lockedReadCache != nil || big.lockedReadArena != nil ||
+		big.pooledStagedEntries != nil || big.pooledStagedBuckets != nil || big.pooledStagedKeyArena != nil ||
+		big.pooledRebases != nil || big.pooledReads != nil ||
+		big.pooledLockedReadCache != nil || big.pooledLockedReadArena != nil {
+		t.Fatalf("expected oversized staged table/maps (>%d) and arena (>%d) to be nilled on pool put",
 			txnCollectionStatePoolMaxMapLen, txnCollectionStatePoolMaxArenaCap)
 	}
 
-	// Maps pre-sized above 8192 (e.g. via ReserveStagedWrites) or grown above
+	// Maps/tables pre-sized above 8192 (e.g. via ReserveStagedWrites) or grown above
 	// 8192 and subsequently shrunk via delete before close MUST also be dropped
 	// rather than pooled with large retained bucket arrays.
 	shrunk := &txnCollectionState{}
-	shrunk.ensureWritesMap(txnCollectionStatePoolMaxMapLen + 100)
-	shrunk.writes["k0"] = txnStagedWrite{op: txnOpPut}
+	shrunk.ensureStagedTable(txnCollectionStatePoolMaxMapLen + 100)
+	shrunk.staged.setWriteString("k0", txnStagedWrite{op: txnOpPut})
+	shrunk.staged.captureBaselineString("k0", txnSnapBaseline{existed: true})
 	shrunk.ensureRebasesMap(4)
 	shrunk.ensureReadsMap(4)
-	shrunk.ensureSnapBaselineMap(4)
 	for i := 0; i <= txnCollectionStatePoolMaxMapLen; i++ {
 		k := fmt.Sprintf("k%d", i)
 		shrunk.rebases[k] = func(doc []byte) ([]byte, bool, error) { return doc, false, nil }
 		shrunk.reads[k] = struct{}{}
-		shrunk.snapBaseline[k] = txnSnapBaseline{existed: true}
 	}
-	shrunk.oversizedMaps |= txnStateOversizedRebases | txnStateOversizedReads | txnStateOversizedSnapBaseline
+	shrunk.oversizedMaps |= txnStateOversizedRebases | txnStateOversizedReads
 	for i := 1; i <= txnCollectionStatePoolMaxMapLen; i++ {
 		k := fmt.Sprintf("k%d", i)
 		delete(shrunk.rebases, k)
 		delete(shrunk.reads, k)
-		delete(shrunk.snapBaseline, k)
 	}
-	if len(shrunk.writes) != 1 || len(shrunk.rebases) != 1 || len(shrunk.reads) != 1 || len(shrunk.snapBaseline) != 1 {
+	if shrunk.staged.writesLen() != 1 || len(shrunk.rebases) != 1 || len(shrunk.reads) != 1 || shrunk.staged.baselinesLen() != 1 {
 		t.Fatalf("unexpected pre-put shrunk lengths")
 	}
 	putTxnCollectionState(shrunk)
-	if shrunk.pooledWrites != nil || shrunk.pooledRebases != nil || shrunk.pooledReads != nil || shrunk.pooledSnapBaseline != nil || shrunk.oversizedMaps != 0 {
-		t.Fatalf("expected maps that ever exceeded %d buckets to be dropped on pool put even after shrinking, got %+v",
+	if shrunk.pooledStagedEntries != nil || shrunk.pooledStagedBuckets != nil || shrunk.pooledRebases != nil || shrunk.pooledReads != nil || shrunk.oversizedMaps != 0 {
+		t.Fatalf("expected tables/maps that ever exceeded %d entries to be dropped on pool put even after shrinking, got %+v",
 			txnCollectionStatePoolMaxMapLen, shrunk)
 	}
 
@@ -668,9 +668,9 @@ func TestW7_1383_TxnCollectionStatePool_IsolationAndOversizedDrop(t *testing.T) 
 	}
 	txBigHint.mu.Lock()
 	stBigHint := txBigHint.collectionState("accounts")
-	if stBigHint.oversizedMaps&txnStateOversizedWrites == 0 {
+	if stBigHint.oversizedMaps&txnStateOversizedStaged == 0 {
 		txBigHint.mu.Unlock()
-		t.Fatalf("expected ReserveStagedWrites > %d to mark txnStateOversizedWrites", txnCollectionStatePoolMaxMapLen)
+		t.Fatalf("expected ReserveStagedWrites > %d to mark txnStateOversizedStaged", txnCollectionStatePoolMaxMapLen)
 	}
 	txBigHint.mu.Unlock()
 	if err := txBigHint.Abort(); err != nil {

@@ -1371,8 +1371,9 @@ func TestW5Patch_StageReadCommittedRebase_MutatingCallbackIsolation(t *testing.T
 
 	tx.mu.Lock()
 	st := tx.collectionState("accounts")
-	snapDoc := string(st.snapBaseline["1"].doc)
-	w1 := st.writes["1"]
+	sb, _ := st.staged.getBaselineString("1")
+	snapDoc := string(sb.doc)
+	w1, _ := st.staged.getWriteString("1")
 	tx.mu.Unlock()
 	if snapDoc != `{"balance":100}` {
 		_ = tx.Abort()
@@ -1397,7 +1398,7 @@ func TestW5Patch_StageReadCommittedRebase_MutatingCallbackIsolation(t *testing.T
 		retainedNewDoc[i] = 'Q'
 	}
 	tx.mu.Lock()
-	w2 := tx.collectionState("accounts").writes["1"]
+	w2, _ := tx.collectionState("accounts").staged.getWriteString("1")
 	tx.mu.Unlock()
 	if string(w2.priorDocument) != `{"balance":100}` || string(w2.rebaseInput) != `{"balance":100}` {
 		_ = tx.Abort()
@@ -1506,7 +1507,7 @@ func TestW5Patch_StageReadCommittedRebaseReadOnly_ContractsAndSavepoints(t *test
 		t.Fatalf("aliasing guard rebase: matched=%v changed=%v err=%v", matched, changed, err)
 	}
 	tx.mu.Lock()
-	wAlias := tx.collectionState("accounts").writes["1"]
+	wAlias, _ := tx.collectionState("accounts").staged.getWriteString("1")
 	tx.mu.Unlock()
 	if byteSlicesAlias(wAlias.document, observedLiveDoc) || byteSlicesAlias(wAlias.document, wAlias.priorDocument) || byteSlicesAlias(wAlias.document, wAlias.rebaseInput) {
 		_ = tx.Abort()
@@ -1580,7 +1581,7 @@ func TestW5Patch_StageReadCommittedRebaseReadOnly_LockedReadCacheHitMiss(t *test
 	tx.mu.Lock()
 	st := tx.collectionState("accounts")
 	_, stillCached := st.lockedReadCache["k_hit"]
-	wHit := st.writes["k_hit"]
+	wHit, _ := st.staged.getWriteString("k_hit")
 	arena := st.lockedReadArena
 	tx.mu.Unlock()
 	if stillCached {

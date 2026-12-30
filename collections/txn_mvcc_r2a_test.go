@@ -34,19 +34,19 @@ func TestTxnKeyVer_PruneAndNoFalseConflictBeyond65536(t *testing.T) {
 			"orders": {
 				name:      "orders",
 				hasWrites: true,
-				writes:    make(map[string]txnStagedWrite, totalKeys),
 			},
 		},
 	}
+	writerTx.collections["orders"].ensureStagedTable(totalKeys)
 	mgr.activeTxnCount.Add(1)
 	mgr.registerActiveTxn(writerTx, writerTx.startSeq)
 
 	for i := 0; i < totalKeys; i++ {
 		k := fmt.Sprintf("k-%d", i)
-		writerTx.collections["orders"].writes[k] = txnStagedWrite{
+		writerTx.collections["orders"].staged.setWriteString(k, txnStagedWrite{
 			op:    txnOpPut,
 			docID: []byte(k),
-		}
+		})
 	}
 
 	newSeq := mgr.txnSeq.Add(1)
@@ -83,12 +83,10 @@ func TestTxnKeyVer_PruneAndNoFalseConflictBeyond65536(t *testing.T) {
 			"orders": {
 				name:      "orders",
 				hasWrites: true,
-				writes: map[string]txnStagedWrite{
-					"after-prune": {op: txnOpPut, docID: []byte("after-prune")},
-				},
 			},
 		},
 	}
+	writer2.collections["orders"].staged.setWriteString("after-prune", txnStagedWrite{op: txnOpPut, docID: []byte("after-prune")})
 	mgr.activeTxnCount.Add(1)
 	mgr.registerActiveTxn(writer2, writer2.startSeq)
 

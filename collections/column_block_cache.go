@@ -1892,6 +1892,19 @@ func newColumnBlockCachedInt64Granule(values []int64, valid, missing []bool) *co
 }
 
 func newColumnBlockCachedInt64GranuleWithPolicy(values []int64, valid, missing []bool, compact32 bool) *columnBlockCachedGranule {
+	return newColumnBlockCachedInt64GranuleInternal(values, valid, missing, compact32, true)
+}
+
+// newColumnBlockCachedInt64GranuleFromScratch constructs a compact int64
+// cached granule from a caller-owned scratch slice without retaining values.
+// Compact representations (int8/int16/int32/uint32) copy directly into the
+// compact backing slice; only the wide int64 fallback allocates and copies a
+// dedicated []int64 slice.
+func newColumnBlockCachedInt64GranuleFromScratch(values []int64, valid, missing []bool, compact32 bool) *columnBlockCachedGranule {
+	return newColumnBlockCachedInt64GranuleInternal(values, valid, missing, compact32, false)
+}
+
+func newColumnBlockCachedInt64GranuleInternal(values []int64, valid, missing []bool, compact32, takeOwnership bool) *columnBlockCachedGranule {
 	g := &columnBlockCachedGranule{
 		kind: ProjectedColumnInt64,
 		rows: len(values),
@@ -1999,8 +2012,15 @@ func newColumnBlockCachedInt64GranuleWithPolicy(values []int64, valid, missing [
 			g.uint32s = dst
 			approx += int64(cap(dst)) * 4
 		default:
-			approx += int64(cap(values)) * 8
-			g.int64s = values[:n:n]
+			if takeOwnership {
+				approx += int64(cap(values)) * 8
+				g.int64s = values[:n:n]
+			} else {
+				dst := make([]int64, n)
+				copy(dst, values)
+				approx += int64(cap(dst)) * 8
+				g.int64s = dst[:n:n]
+			}
 		}
 	}
 	if n := len(valid); n > 0 {
@@ -2138,6 +2158,19 @@ func newColumnBlockCachedUint32GranuleWithPolicy(codes []uint32, valid, missing 
 // can borrow []uint32 zero-copy with zero widening. Falls back to int64s only
 // when any value is < 0 or > math.MaxUint32.
 func newColumnBlockCachedDictCodesGranule(values []int64, valid, missing []bool) *columnBlockCachedGranule {
+	return newColumnBlockCachedDictCodesGranuleInternal(values, valid, missing, true)
+}
+
+// newColumnBlockCachedDictCodesGranuleFromScratch constructs a cached
+// dictionary-codes granule from a caller-owned scratch slice without retaining
+// values. When all codes fit in [0, MaxUint32] it copies directly into a
+// compact []uint32; only the int64 fallback allocates and copies a dedicated
+// []int64 slice.
+func newColumnBlockCachedDictCodesGranuleFromScratch(values []int64, valid, missing []bool) *columnBlockCachedGranule {
+	return newColumnBlockCachedDictCodesGranuleInternal(values, valid, missing, false)
+}
+
+func newColumnBlockCachedDictCodesGranuleInternal(values []int64, valid, missing []bool, takeOwnership bool) *columnBlockCachedGranule {
 	g := &columnBlockCachedGranule{
 		kind: ProjectedColumnInt64,
 		rows: len(values),
@@ -2198,9 +2231,14 @@ func newColumnBlockCachedDictCodesGranule(values []int64, valid, missing []bool)
 			}
 			g.uint32s = dst[:n:n]
 			approx += int64(cap(dst)) * 4
-		} else {
+		} else if takeOwnership {
 			approx += int64(cap(values)) * 8
 			g.int64s = values[:n:n]
+		} else {
+			dst := make([]int64, n)
+			copy(dst, values)
+			approx += int64(cap(dst)) * 8
+			g.int64s = dst[:n:n]
 		}
 	}
 	if n := len(valid); n > 0 {

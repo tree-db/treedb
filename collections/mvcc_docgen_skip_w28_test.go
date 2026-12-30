@@ -366,7 +366,7 @@ func TestCommitNativeLocked_ChangeStreamOldDocPreservedOnFastPathRebase(t *testi
 	resetCommitLiveReadCounters()
 	tx.mu.Lock()
 	st := tx.lookupColLocked("cs_rebase")
-	w := st.writes["k1"]
+	w, _ := st.staged.getWriteString("k1")
 	if !bytes.Equal(w.rebaseInput, origDoc) {
 		tx.mu.Unlock()
 		_ = tx.Abort()

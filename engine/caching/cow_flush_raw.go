@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"errors"
 	"unsafe"
 
 	"treedb.dev/engine/batch"
@@ -17,16 +18,16 @@ type cowFrozenMerge struct {
 // Admit optional fan-in workspace from the source budget, outside the protected
 // maintenance tranche used by the physical build. Each cursor acquires its own
 // root view and traversal storage through the existing COW owner.
-func openCOWFrozenMerge(budget *memtable.COWBudget, sources []cowTable) (cowFrozenMerge, error) {
+func openCOWFrozenMerge(c *cowCache, sources []cowTable) (cowFrozenMerge, error) {
 	if len(sources) < 2 {
 		return cowFrozenMerge{}, nil
 	}
 	n := uint64(len(sources))
-	lease, err := budget.AcquireExternal(
+	lease, err := c.acquireExternal(
 		memtable.COWAllocationCharge(n*uint64(unsafe.Sizeof(stableOpMergeItem{}))) +
 			memtable.COWAllocationCharge(n*uint64(unsafe.Sizeof(stableUnsafeOpIter{}))),
 	)
-	if err == memtable.ErrCOWCapacity {
+	if errors.Is(err, memtable.ErrCOWCapacity) {
 		return cowFrozenMerge{}, nil
 	}
 	if err != nil {
@@ -38,10 +39,17 @@ func openCOWFrozenMerge(budget *memtable.COWBudget, sources []cowTable) (cowFroz
 		lease:   lease,
 	}
 	for i := range sources {
+		gen := c.reclaimGen()
 		it := sources[i].newIterator(nil, nil, false)
+		if err := it.Error(); errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(gen) {
+			if closeErr := it.Close(); closeErr != nil {
+				return cowFrozenMerge{}, joinCOWCleanupError(closeErr, m.close())
+			}
+			it = sources[i].newIterator(nil, nil, false)
+		}
 		if err := it.Error(); err != nil {
 			cleanupErr := joinCOWCleanupError(it.Close(), m.close())
-			if err == memtable.ErrCOWCapacity && cleanupErr == nil {
+			if errors.Is(err, memtable.ErrCOWCapacity) && cleanupErr == nil {
 				// The one-cursor path can still progress under a small view
 				// limit. No build has started and all provisional views are gone.
 				return cowFrozenMerge{}, nil
@@ -77,7 +85,7 @@ func (m *cowFrozenMerge) close() error {
 // including after the cursor advances or closes. The caller stages the tail
 // separately from preceding chunks so it can release the raw buffer before
 // final publication.
-func writeCOWFrozenRawChunks(sources []cowTable, merge *cowFrozenMerge, chunkCap int, write func([]batch.Entry) error) ([]batch.Entry, error) {
+func writeCOWFrozenRawChunks(c *cowCache, sources []cowTable, merge *cowFrozenMerge, chunkCap int, write func([]batch.Entry) error) ([]batch.Entry, error) {
 	ops := make([]batch.Entry, 0, chunkCap)
 	writeChunk := func() error {
 		if err := write(ops); err != nil {
@@ -105,7 +113,14 @@ func writeCOWFrozenRawChunks(sources []cowTable, merge *cowFrozenMerge, chunkCap
 		// Preserve per-source batches and the existing physical precedence
 		// on fallback. Hold the prior tail through empty trailing sources.
 		for i := range sources {
+			gen := c.reclaimGen()
 			it := sources[i].newIterator(nil, nil, false)
+			if errors.Is(it.Error(), memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(gen) {
+				if closeErr := it.Close(); closeErr != nil {
+					return nil, closeErr
+				}
+				it = sources[i].newIterator(nil, nil, false)
+			}
 			if err := streamCOWFrozenSource(it, emit, func() error {
 				if len(ops) == 0 {
 					return nil

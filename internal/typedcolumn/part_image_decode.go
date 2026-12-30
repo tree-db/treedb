@@ -230,10 +230,10 @@ func parseColumnPartImage(data []byte, totalBytes int) (ColumnPartImage, error) 
 			Compression: Compression(compression),
 			RawBytes:    int(rawBytes),
 		}
-		if err := validateImageSectionCompression(section); err != nil {
+		if err := validateImageSectionBounds(section, int(manifestBytes), totalBytes); err != nil {
 			return ColumnPartImage{}, err
 		}
-		if err := validateImageSectionBounds(section, int(manifestBytes), totalBytes); err != nil {
+		if err := validateImageSectionCompression(section); err != nil {
 			return ColumnPartImage{}, err
 		}
 		sections = append(sections, section)
@@ -306,7 +306,11 @@ func ColumnPartFromImageWithOptions(image ColumnPartImage, opts ColumnPartImageR
 	if err != nil {
 		return nil, err
 	}
-	desc, columns, err := decodeColumnPartDescriptorSection(image.sectionBytes(descriptorSection))
+	descriptorBytes, err := image.descriptorSectionBytes(descriptorSection)
+	if err != nil {
+		return nil, err
+	}
+	desc, columns, err := decodeColumnPartDescriptorSection(descriptorBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -998,6 +1002,8 @@ func maxDecodedBlockRawBytes(columnType ColumnType, cardinality uint32, fixedWid
 			return checkedMulInt(rows, binary.MaxVarintLen64, "varint bytes")
 		case EncodingDeltaBitpack:
 			return maxDeltaBitpackRawBytesChecked(rows)
+		case EncodingFORBitpack:
+			return maxFORBitpackRawBytesChecked(rows)
 		case EncodingInt64RLE:
 			return maxInt64RLERawBytesChecked(rows)
 		case EncodingPCO:
@@ -1449,7 +1455,15 @@ func decodeSortKeyMarksSection(image ColumnPartImage) ([]SortKeyMark, error) {
 	if err != nil {
 		return nil, err
 	}
-	return DecodeColumnPartSortKeyMarksSectionPayload(image.sectionBytes(section))
+	return DecodeColumnPartSortKeyMarksImageSection(section, image.sectionBytes(section))
+}
+
+func DecodeColumnPartSortKeyMarksImageSection(section ColumnPartImageSection, payload []byte) ([]SortKeyMark, error) {
+	data, err := decompressMetadataImageSection(section, payload, ColumnPartImageSectionSortKeyMarks, "sort key marks")
+	if err != nil {
+		return nil, err
+	}
+	return DecodeColumnPartSortKeyMarksSectionPayload(data)
 }
 
 func DecodeColumnPartSortKeyMarksSectionPayload(data []byte) ([]SortKeyMark, error) {
@@ -5590,7 +5604,11 @@ func (i ColumnPartImage) lowCardinalityColumnCardinalities() (map[string]uint32,
 	if err != nil {
 		return nil, err
 	}
-	_, columns, err := decodeColumnPartDescriptorSection(i.sectionBytes(descriptorSection))
+	descriptorBytes, err := i.descriptorSectionBytes(descriptorSection)
+	if err != nil {
+		return nil, fmt.Errorf("typedcolumn: decode descriptor for dictionaries: %w", err)
+	}
+	_, columns, err := decodeColumnPartDescriptorSection(descriptorBytes)
 	if err != nil {
 		return nil, fmt.Errorf("typedcolumn: decode descriptor for dictionaries: %w", err)
 	}
@@ -6142,6 +6160,78 @@ func (i ColumnPartImage) dictionarySectionBytesInto(section ColumnPartImageSecti
 	return out, scratch, err
 }
 
+func decompressMetadataImageSection(section ColumnPartImageSection, payload []byte, wantKind ColumnPartImageSectionKind, label string) ([]byte, error) {
+	if section.Kind != wantKind {
+		return nil, fmt.Errorf("typedcolumn: %s section kind=%s want %s", label, section.Kind, wantKind)
+	}
+	rawBytes := section.RawBytes
+	if rawBytes == 0 && section.Compression == CompressionNone {
+		rawBytes = section.Length
+	}
+	return sectionPayloadBytesWithKnownRawLength(section, payload, rawBytes, maxCompressedImageSectionRawBytes, label)
+}
+
+func (i ColumnPartImage) descriptorSectionBytes(section ColumnPartImageSection) ([]byte, error) {
+	return decompressMetadataImageSection(section, i.sectionBytes(section), ColumnPartImageSectionDescriptor, "descriptor")
+}
+
+func DecodeColumnPartDescriptorImageSection(section ColumnPartImageSection, payload []byte) (ColumnPartDescriptor, map[string]ColumnPartColumn, error) {
+	data, err := decompressMetadataImageSection(section, payload, ColumnPartImageSectionDescriptor, "descriptor")
+	if err != nil {
+		return ColumnPartDescriptor{}, nil, err
+	}
+	return decodeColumnPartDescriptorSection(data)
+}
+
+func DecodeColumnPartStatsImageSection(section ColumnPartImageSection, payload []byte) (ColumnPartStats, error) {
+	data, err := decompressMetadataImageSection(section, payload, ColumnPartImageSectionColumnStats, "column stats")
+	if err != nil {
+		return ColumnPartStats{}, err
+	}
+	return DecodeColumnPartStatsSection(data)
+}
+
+func DecompressColumnPartLayoutContractSection(section ColumnPartImageSection, payload []byte) ([]byte, error) {
+	return decompressMetadataImageSection(section, payload, ColumnPartImageSectionLayoutContract, "layout contract")
+}
+
+func DecodeColumnPartLayoutContractImageSection(section ColumnPartImageSection, payload []byte) (ColumnPartLayoutContract, error) {
+	data, err := DecompressColumnPartLayoutContractSection(section, payload)
+	if err != nil {
+		return ColumnPartLayoutContract{}, err
+	}
+	return DecodeColumnPartLayoutContract(data)
+}
+
+// EstimateQueryReadyMetadataDecompressionBytes returns a checked upper bound on
+// transient heap bytes required to decompress compressed metadata sections that
+// query-ready inspection and streaming emission actually decode (descriptor,
+// sort-key marks, and layout contract). Column stats and pruning metadata are
+// excluded because query-ready inspection leaves both read options disabled and
+// their stored bytes are already counted in the image size.
+func EstimateQueryReadyMetadataDecompressionBytes(image ColumnPartImage) (int64, error) {
+	var total int64
+	for _, sec := range image.Sections {
+		if sec.Compression == CompressionNone {
+			continue
+		}
+		switch sec.Kind {
+		case ColumnPartImageSectionDescriptor,
+			ColumnPartImageSectionSortKeyMarks,
+			ColumnPartImageSectionLayoutContract:
+			if sec.RawBytes < 0 || sec.RawBytes > maxCompressedImageSectionRawBytes {
+				return 0, fmt.Errorf("typedcolumn: section %s raw bytes=%d out of range", sec.Kind, sec.RawBytes)
+			}
+			raw64 := int64(sec.RawBytes)
+			if raw64 > math.MaxInt64-total {
+				return 0, fmt.Errorf("typedcolumn: query-ready metadata decompression estimate overflow")
+			}
+			total += raw64
+		}
+	}
+	return total, nil
+}
+
 func (i ColumnPartImage) pruningMetadataSectionBytes(section ColumnPartImageSection) ([]byte, error) {
 	rawBytes := section.RawBytes
 	if rawBytes == 0 && section.Compression == CompressionNone {
@@ -6244,10 +6334,10 @@ func (i ColumnPartImage) validateForRead() error {
 		if err := validateImageSectionCategory(section.Kind, section.Category); err != nil {
 			return err
 		}
-		if err := validateImageSectionCompression(section); err != nil {
+		if err := validateImageSectionBounds(section, i.ManifestBytes, len(i.Bytes)); err != nil {
 			return err
 		}
-		if err := validateImageSectionBounds(section, i.ManifestBytes, len(i.Bytes)); err != nil {
+		if err := validateImageSectionCompression(section); err != nil {
 			return err
 		}
 	}
@@ -6330,6 +6420,30 @@ func validateImageSectionCompression(section ColumnPartImageSection) error {
 			}
 			if section.RawBytes > maxCompressedPruningMetadataSectionRawBytes {
 				return fmt.Errorf("typedcolumn: section %s raw bytes=%d exceeds max=%d", section.Kind, section.RawBytes, maxCompressedPruningMetadataSectionRawBytes)
+			}
+			return nil
+		default:
+			return fmt.Errorf("typedcolumn: section %s compression=%s is unsupported", section.Kind, section.Compression)
+		}
+	case ColumnPartImageSectionDescriptor,
+		ColumnPartImageSectionSortKeyMarks,
+		ColumnPartImageSectionColumnStats,
+		ColumnPartImageSectionLayoutContract:
+		if section.Encoding != 0 {
+			return fmt.Errorf("typedcolumn: section %s encoding=%s is unsupported", section.Kind, section.Encoding)
+		}
+		switch section.Compression {
+		case CompressionNone:
+			if section.RawBytes != 0 && section.RawBytes != section.Length {
+				return fmt.Errorf("typedcolumn: section %s raw bytes=%d length=%d for uncompressed section", section.Kind, section.RawBytes, section.Length)
+			}
+			return nil
+		case CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionMinLZ:
+			if section.RawBytes <= 0 {
+				return fmt.Errorf("typedcolumn: section %s compressed raw bytes=%d is invalid", section.Kind, section.RawBytes)
+			}
+			if section.RawBytes > maxCompressedImageSectionRawBytes {
+				return fmt.Errorf("typedcolumn: section %s raw bytes=%d exceeds max=%d", section.Kind, section.RawBytes, maxCompressedImageSectionRawBytes)
 			}
 			return nil
 		default:

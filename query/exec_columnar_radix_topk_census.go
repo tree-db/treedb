@@ -319,24 +319,38 @@ func (t *radixPartCensusTable) consumeChunk(ctx context.Context, chunk []byte, b
 	rowIter := 0
 	for pos < n {
 		// Fast 8-lane unrolled loop over contiguous 24B dictRef records (zero DictArena touches).
+		const dictRefWant = uint64(radixDictRefFlag) << 56
 		for pos+8*24 <= n && t.count+8 < t.growAt {
 			if rowIter&4095 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
-			var hdrs [8]uint64
-			var cnts [8]int64
-			allRef := uint64(radixDictRefFlag) << 56
-			for k := 0; k < 8; k++ {
-				rec := (*[24]byte)(unsafe.Add(chunkBase, uintptr(pos+k*24)))
-				h := binary.LittleEndian.Uint64(rec[0:8])
-				hdrs[k] = h
-				cnts[k] = int64(binary.LittleEndian.Uint64(rec[16:24]))
-				allRef &= h
-			}
-			if uint8(allRef>>56)&radixDictRefFlag == 0 {
+			base := unsafe.Add(chunkBase, uintptr(pos))
+			h0 := binary.LittleEndian.Uint64((*(*[8]byte)(base))[:])
+			h1 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 24)))[:])
+			h2 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 48)))[:])
+			h3 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 72)))[:])
+			h4 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 96)))[:])
+			h5 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 120)))[:])
+			h6 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 144)))[:])
+			h7 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 168)))[:])
+			if (h0&h1&h2&h3&h4&h5&h6&h7)&dictRefWant == 0 {
 				break
+			}
+			cnts := [8]int64{
+				int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 16)))[:])),
+				int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 40)))[:])),
+				int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 64)))[:])),
+				int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 88)))[:])),
+				int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 112)))[:])),
+				int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 136)))[:])),
+				int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 160)))[:])),
+				int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 184)))[:])),
+			}
+			keys := [8]uint64{
+				h0 & radixCensusKeyMask, h1 & radixCensusKeyMask, h2 & radixCensusKeyMask, h3 & radixCensusKeyMask,
+				h4 & radixCensusKeyMask, h5 & radixCensusKeyMask, h6 & radixCensusKeyMask, h7 & radixCensusKeyMask,
 			}
 			rowIter += 8
 			mask := t.mask
@@ -346,7 +360,7 @@ func (t *radixPartCensusTable) consumeChunk(ctx context.Context, chunk []byte, b
 				if cnts[k] <= 0 {
 					continue
 				}
-				key := hdrs[k] & radixCensusKeyMask
+				key := keys[k]
 				ucnt := uint64(cnts[k])
 				s := key & mask
 				for {
@@ -421,6 +435,8 @@ func (t *radixPartCensusTable) consumeChunkI64Str(ctx context.Context, chunk []b
 	const keyMaskBits uint64 = 0x03FFFFFFFFFFFFFF // 56-bit hash + 2-bit key nullMask
 	for pos < n {
 		if allowDictRef && t.count+8 < t.growAt {
+			rawCheckMask := uint64(radixDictRefFlag|preFlag) << 56
+			const rawWant = uint64(radixDictRefFlag) << 56
 			// Fast 8-lane unrolled loop over contiguous 24B raw dictRef records.
 			for pos+8*24 <= n && t.count+8 < t.growAt {
 				if rowIter&4095 == 0 {
@@ -428,26 +444,27 @@ func (t *radixPartCensusTable) consumeChunkI64Str(ctx context.Context, chunk []b
 						return err
 					}
 				}
-				var hdrs [8]uint64
-				okBatch := true
-				for k := 0; k < 8; k++ {
-					h := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+k*24))))[:])
-					hf := uint8(h >> 56)
-					if hf&radixDictRefFlag == 0 || (preFlag != 0 && hf&preFlag != 0) {
-						okBatch = false
-						break
-					}
-					hdrs[k] = h
-				}
-				if !okBatch {
+				h0 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos))))[:])
+				h1 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+24))))[:])
+				h2 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+48))))[:])
+				h3 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+72))))[:])
+				h4 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+96))))[:])
+				h5 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+120))))[:])
+				h6 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+144))))[:])
+				h7 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+168))))[:])
+				if ((h0^rawWant)|(h1^rawWant)|(h2^rawWant)|(h3^rawWant)|(h4^rawWant)|(h5^rawWant)|(h6^rawWant)|(h7^rawWant))&rawCheckMask != 0 {
 					break
 				}
 				rowIter += 8
 				mask := t.mask
 				slots := t.slots
 				count := t.count
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
 				for k := 0; k < 8; k++ {
-					key := hdrs[k] & keyMaskBits
+					key := keys[k]
 					s := key & mask
 					for {
 						c := slots[s].count
@@ -468,28 +485,38 @@ func (t *radixPartCensusTable) consumeChunkI64Str(ctx context.Context, chunk []b
 				pos += 8 * 24
 			}
 			// Fast 8-lane unrolled loop over contiguous 32B preAgg dictRef records.
+			preWantMask := uint64(radixDictRefFlag|preFlag) << 56
 			for preFlag != 0 && pos+8*32 <= n && t.count+8 < t.growAt {
 				if rowIter&4095 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
 				}
-				var hdrs [8]uint64
-				var cnts [8]int64
-				okBatch := true
-				for k := 0; k < 8; k++ {
-					rec := (*[32]byte)(unsafe.Add(chunkBase, uintptr(pos+k*32)))
-					h := binary.LittleEndian.Uint64(rec[0:8])
-					hf := uint8(h >> 56)
-					if hf&(radixDictRefFlag|preFlag) != (radixDictRefFlag | preFlag) {
-						okBatch = false
-						break
-					}
-					hdrs[k] = h
-					cnts[k] = int64(binary.LittleEndian.Uint64(rec[16:24]))
-				}
-				if !okBatch {
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := binary.LittleEndian.Uint64((*(*[8]byte)(base))[:])
+				h1 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 32)))[:])
+				h2 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 64)))[:])
+				h3 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 96)))[:])
+				h4 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 128)))[:])
+				h5 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 160)))[:])
+				h6 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 192)))[:])
+				h7 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 224)))[:])
+				if (h0&h1&h2&h3&h4&h5&h6&h7)&preWantMask != preWantMask {
 					break
+				}
+				cnts := [8]int64{
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 16)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 48)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 80)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 112)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 144)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 176)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 208)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 240)))[:])),
+				}
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
 				}
 				rowIter += 8
 				mask := t.mask
@@ -499,7 +526,7 @@ func (t *radixPartCensusTable) consumeChunkI64Str(ctx context.Context, chunk []b
 					if cnts[k] <= 0 {
 						continue
 					}
-					key := hdrs[k] & keyMaskBits
+					key := keys[k]
 					ucnt := uint64(cnts[k])
 					s := key & mask
 					for {
@@ -586,6 +613,8 @@ func (t *radixPartCensusTable) consumeChunkI64I64Str(ctx context.Context, chunk 
 	const keyMaskBits uint64 = 0x07FFFFFFFFFFFFFF // 56-bit hash + 3-bit key nullMask
 	for pos < n {
 		if allowDictRef && t.count+8 < t.growAt {
+			rawCheckMask := uint64(radixDictRefFlag|preFlag) << 56
+			const rawWant = uint64(radixDictRefFlag) << 56
 			// Fast 8-lane unrolled loop over contiguous 32B raw dictRef records (Q18!).
 			for pos+8*32 <= n && t.count+8 < t.growAt {
 				if rowIter&4095 == 0 {
@@ -593,26 +622,27 @@ func (t *radixPartCensusTable) consumeChunkI64I64Str(ctx context.Context, chunk 
 						return err
 					}
 				}
-				var hdrs [8]uint64
-				okBatch := true
-				for k := 0; k < 8; k++ {
-					h := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+k*32))))[:])
-					hf := uint8(h >> 56)
-					if hf&radixDictRefFlag == 0 || (preFlag != 0 && hf&preFlag != 0) {
-						okBatch = false
-						break
-					}
-					hdrs[k] = h
-				}
-				if !okBatch {
+				h0 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos))))[:])
+				h1 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+32))))[:])
+				h2 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+64))))[:])
+				h3 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+96))))[:])
+				h4 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+128))))[:])
+				h5 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+160))))[:])
+				h6 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+192))))[:])
+				h7 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(chunkBase, uintptr(pos+224))))[:])
+				if ((h0^rawWant)|(h1^rawWant)|(h2^rawWant)|(h3^rawWant)|(h4^rawWant)|(h5^rawWant)|(h6^rawWant)|(h7^rawWant))&rawCheckMask != 0 {
 					break
 				}
 				rowIter += 8
 				mask := t.mask
 				slots := t.slots
 				count := t.count
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
+				}
 				for k := 0; k < 8; k++ {
-					key := hdrs[k] & keyMaskBits
+					key := keys[k]
 					s := key & mask
 					for {
 						c := slots[s].count
@@ -633,28 +663,38 @@ func (t *radixPartCensusTable) consumeChunkI64I64Str(ctx context.Context, chunk 
 				pos += 8 * 32
 			}
 			// Fast 8-lane unrolled loop over contiguous 40B preAgg dictRef records.
+			preWantMask := uint64(radixDictRefFlag|preFlag) << 56
 			for preFlag != 0 && pos+8*40 <= n && t.count+8 < t.growAt {
 				if rowIter&4095 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
 				}
-				var hdrs [8]uint64
-				var cnts [8]int64
-				okBatch := true
-				for k := 0; k < 8; k++ {
-					rec := (*[40]byte)(unsafe.Add(chunkBase, uintptr(pos+k*40)))
-					h := binary.LittleEndian.Uint64(rec[0:8])
-					hf := uint8(h >> 56)
-					if hf&(radixDictRefFlag|preFlag) != (radixDictRefFlag | preFlag) {
-						okBatch = false
-						break
-					}
-					hdrs[k] = h
-					cnts[k] = int64(binary.LittleEndian.Uint64(rec[24:32]))
-				}
-				if !okBatch {
+				base := unsafe.Add(chunkBase, uintptr(pos))
+				h0 := binary.LittleEndian.Uint64((*(*[8]byte)(base))[:])
+				h1 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 40)))[:])
+				h2 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 80)))[:])
+				h3 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 120)))[:])
+				h4 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 160)))[:])
+				h5 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 200)))[:])
+				h6 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 240)))[:])
+				h7 := binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 280)))[:])
+				if (h0&h1&h2&h3&h4&h5&h6&h7)&preWantMask != preWantMask {
 					break
+				}
+				cnts := [8]int64{
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 24)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 64)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 104)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 144)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 184)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 224)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 264)))[:])),
+					int64(binary.LittleEndian.Uint64((*(*[8]byte)(unsafe.Add(base, 304)))[:])),
+				}
+				keys := [8]uint64{
+					h0 & keyMaskBits, h1 & keyMaskBits, h2 & keyMaskBits, h3 & keyMaskBits,
+					h4 & keyMaskBits, h5 & keyMaskBits, h6 & keyMaskBits, h7 & keyMaskBits,
 				}
 				rowIter += 8
 				mask := t.mask
@@ -664,7 +704,7 @@ func (t *radixPartCensusTable) consumeChunkI64I64Str(ctx context.Context, chunk 
 					if cnts[k] <= 0 {
 						continue
 					}
-					key := hdrs[k] & keyMaskBits
+					key := keys[k]
 					ucnt := uint64(cnts[k])
 					s := key & mask
 					for {
@@ -888,9 +928,12 @@ func (t *radixPartCensusTable) consumeChunkInt64Pair(
 				mask := t.mask
 				slots := t.slots
 				count := t.count
-				hdrs := [8]uint64{h0, h1, h2, h3, h4, h5, h6, h7}
+				keys := [8]uint64{
+					h0 & radixHashPayloadMask, h1 & radixHashPayloadMask, h2 & radixHashPayloadMask, h3 & radixHashPayloadMask,
+					h4 & radixHashPayloadMask, h5 & radixHashPayloadMask, h6 & radixHashPayloadMask, h7 & radixHashPayloadMask,
+				}
 				for k := 0; k < 8; k++ {
-					key := hdrs[k] & radixHashPayloadMask
+					key := keys[k]
 					s := key & mask
 					for {
 						c := slots[s].count

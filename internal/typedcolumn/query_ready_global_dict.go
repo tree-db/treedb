@@ -1024,7 +1024,7 @@ func buildQueryReadyGlobalDictSection(partImages []ColumnPartImage) ([]byte, err
 		if err != nil {
 			return nil, err
 		}
-		_, cols, err := decodeColumnPartDescriptorSection(partImages[partIdx].sectionBytes(descSec))
+		_, cols, err := DecodeColumnPartDescriptorImageSection(descSec, partImages[partIdx].sectionBytes(descSec))
 		if err != nil {
 			return nil, err
 		}

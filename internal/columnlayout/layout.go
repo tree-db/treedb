@@ -278,7 +278,7 @@ func CapabilitiesFor(desc Descriptor) Capabilities {
 				caps.Reducers.Int64Streaming = true
 			}
 		}
-	case typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingInt64RLE:
+	case typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingFORBitpack, typedcolumn.EncodingInt64RLE:
 		caps.Layout.Kind = LayoutVariableWidth
 		caps.Layout.VariableWidth = true
 		caps.Layout.Endian = EndianCodecDefined
@@ -1187,7 +1187,7 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 	switch physical {
 	case typedcolumn.ColumnTypeInt64:
 		switch encoding {
-		case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingInt64RLE, typedcolumn.EncodingPCO, typedcolumn.EncodingNullableInt64:
+		case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingFORBitpack, typedcolumn.EncodingInt64RLE, typedcolumn.EncodingPCO, typedcolumn.EncodingNullableInt64:
 			return ReasonSupported, true
 		}
 	case typedcolumn.ColumnTypeLowCardinalityCode:

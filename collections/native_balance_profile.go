@@ -65,7 +65,7 @@ func (p *nativeBalanceProfileMutation) PrepareNativePublication(latest backenddb
 	}
 	next, err := prepareNativeBalanceProfileReplacement(base, old, newMeta, effects)
 	if err != nil {
-		return backenddb.NativeFinalizedPublication{State: next}, err
+		return nativeFinalizedPublication(next), err
 	}
 	collection, _ := next.collections.Get(old.incarnation)
 	(nativeCollectionLifetime{}).Retain(collection)

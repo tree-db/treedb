@@ -104,6 +104,27 @@ func (m *NativeJSONManager) captureFromSharedCapturePooled(capture backenddb.Nat
 	return m.captureFromSharedCaptureWithPool(capture, name, true)
 }
 
+func acquireNativeValueOrPointer(source any, alloc backenddb.NativeSemanticAllocator, charge uint64) (memtable.COWExternalLease, *memtable.COWExternalLease, bool, error) {
+	if valAlloc, ok := source.(nativeExternalValueAllocator); ok {
+		v, err := valAlloc.AcquireExternalValue(charge)
+		return v, nil, true, err
+	}
+	if valAlloc, ok := alloc.(nativeExternalValueAllocator); ok {
+		reclaimer, hasReclaimer := source.(nativeWaveWorkerReclaimer)
+		var gen uint64
+		if hasReclaimer {
+			gen = reclaimer.WaveWorkerReclaimGen()
+		}
+		v, err := valAlloc.AcquireExternalValue(charge)
+		if errors.Is(err, memtable.ErrCOWCapacity) && hasReclaimer && reclaimer.ReleaseIdleWaveWorkersSince(gen) {
+			v, err = valAlloc.AcquireExternalValue(charge)
+		}
+		return v, nil, true, err
+	}
+	p, err := reclaimAwareAllocator(source, alloc).AdmitNativeBytes(charge)
+	return memtable.COWExternalLease{}, p, false, err
+}
+
 func (m *NativeJSONManager) captureFromSharedCaptureWithPool(capture backenddb.NativeSemanticCapture, name string, pooled bool) (*NativeJSONRead, error) {
 	if err := ValidateCollectionName(name); err != nil {
 		return nil, err
@@ -115,19 +136,7 @@ func (m *NativeJSONManager) captureFromSharedCaptureWithPool(capture backenddb.N
 	for _, bytes := range valuelog.COWInspectionMetadataAllocationSizes() {
 		charge += memtable.COWAllocationCharge(bytes)
 	}
-	alloc := capture.NativeAllocator()
-	var (
-		leaseVal memtable.COWExternalLease
-		leasePtr *memtable.COWExternalLease
-		useVal   bool
-		err      error
-	)
-	if valAlloc, ok := alloc.(nativeExternalValueAllocator); ok {
-		leaseVal, err = valAlloc.AcquireExternalValue(charge)
-		useVal = true
-	} else {
-		leasePtr, err = alloc.AdmitNativeBytes(charge)
-	}
+	leaseVal, leasePtr, useVal, err := acquireNativeValueOrPointer(capture, capture.NativeAllocator(), charge)
 	if err != nil {
 		return nil, err
 	}
@@ -673,20 +682,15 @@ var nativeDomainReadScratchPool = sync.Pool{
 func (r *NativeJSONRead) physicalScratch() (*nativeDomainReadScratch, error) {
 	if r.scratch == nil {
 		charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainReadScratch{})))
-		alloc := r.capture.NativeAllocator()
+		v, p, useVal, err := acquireNativeValueOrPointer(r.capture, r.capture.NativeAllocator(), charge)
+		if err != nil {
+			return nil, err
+		}
 		var lease *memtable.COWExternalLease
-		if valAlloc, ok := alloc.(nativeExternalValueAllocator); ok {
-			v, err := valAlloc.AcquireExternalValue(charge)
-			if err != nil {
-				return nil, err
-			}
+		if useVal {
 			r.scratchLeaseVal = v
 			lease = &r.scratchLeaseVal
 		} else {
-			p, err := alloc.AdmitNativeBytes(charge)
-			if err != nil {
-				return nil, err
-			}
 			lease = p
 		}
 		r.scratch = nativeDomainReadScratchPool.Get().(*nativeDomainReadScratch)
@@ -1187,7 +1191,7 @@ func (r *NativeJSONRead) readValue(ptr page.ValuePtr, admitOutput func(uint64) e
 	if err != nil {
 		return nil, err
 	}
-	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(charge)
+	lease, err := reclaimAwareAllocator(r.capture, r.capture.NativeAllocator()).AdmitNativeBytes(charge)
 	if err != nil {
 		return nil, err
 	}
@@ -1259,7 +1263,7 @@ func (r *NativeJSONRead) loadLeaf(ptr page.LeafLogPtr, dst []byte) ([]byte, erro
 	if physical, ok := r.capture.(backenddb.NativePhysicalLeafReader); ok {
 		return physical.NativeLeafPage(ptr, dst)
 	}
-	return readNativeSnapshotLeaf(r.capture.Snapshot(), r.capture.NativeAllocator(), ptr, dst)
+	return readNativeSnapshotLeaf(r.capture.Snapshot(), reclaimAwareAllocator(r.capture, r.capture.NativeAllocator()), ptr, dst)
 }
 
 // The exact enclosing Snapshot and original allocator are borrowed only through

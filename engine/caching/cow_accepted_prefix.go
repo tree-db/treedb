@@ -49,7 +49,7 @@ func (c *cowCache) bindAcceptedPrefix(provider backendSnapshotProvider) error {
 	if err != nil {
 		return memtable.ErrCOWCapacity
 	}
-	lease, err := c.budget.AcquireExternal(bytes)
+	lease, err := c.acquireExternal(bytes)
 	if err != nil {
 		return err
 	}

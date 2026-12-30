@@ -11094,11 +11094,16 @@ func TestFailoverBackend_Review6554455269EdgeCases(t *testing.T) {
 		}()
 
 		<-primary.firstRangeHit
+		defer close(primary.releaseRange)
 		cancel()
-		close(primary.releaseRange)
 
-		if err := <-errCh; !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled deferred primary retry err=%v, want context.Canceled", err)
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled deferred primary retry err=%v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for canceled deferred primary retry")
 		}
 	})
 

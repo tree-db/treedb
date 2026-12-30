@@ -300,7 +300,7 @@ func (p *nativeJSONCreatePlan) PrepareNativePublication(latest backenddb.NativeS
 	}
 	next, err := prepareNativeCatalogReplacement(base, nil, p.collection, p.mutations)
 	// Every nonnil partial successor belongs to lower cleanup, even on error.
-	return backenddb.NativeFinalizedPublication{State: next}, err
+	return nativeFinalizedPublication(next), err
 }
 
 func (p *nativeJSONCreatePlan) close() error {

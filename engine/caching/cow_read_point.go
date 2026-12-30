@@ -125,7 +125,7 @@ func (b *cowBackendBasis) appendInline(db *DB, key, dst []byte, freshOwner *cowF
 		// owner for reuse unless its original cut actually refuses admission.
 		*freshOwner = cowReadHandoffLocked(mu, slotReader, fresh, !handled, err)
 	}()
-	w, err := b.workspaceLocked(slotReader, db.cow.budget, db.cow.readLimits())
+	w, err := b.workspaceLockedWithCache(slotReader, db.cow, db.cow.budget, db.cow.readLimits())
 	if err != nil {
 		return dst, node.LeafEntry{}, true, err
 	}

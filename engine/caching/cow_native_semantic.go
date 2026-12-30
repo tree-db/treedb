@@ -38,7 +38,7 @@ func (db *DB) CaptureNativeSemanticState(owner *transactionowner.Owner) (*Native
 	if db == nil || db.cow == nil || owner == nil || db.cow.txnOwner != owner {
 		return nil, ErrCOWUnsupported
 	}
-	lease, err := db.cow.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeSemanticCapture{}))))
+	lease, err := db.cow.acquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeSemanticCapture{}))))
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +64,7 @@ func (db *DB) CapturePooledNativeSemanticState(owner *transactionowner.Owner) (*
 	if db == nil || db.cow == nil || owner == nil || db.cow.txnOwner != owner {
 		return nil, ErrCOWUnsupported
 	}
-	lease, err := db.cow.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeSemanticCapture{}))))
+	lease, err := db.cow.acquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeSemanticCapture{}))))
 	if err != nil {
 		return nil, err
 	}
@@ -267,21 +267,35 @@ func (c *NativeSemanticCapture) AdmitNativeBytes(bytes uint64) (backenddb.Native
 	if c == nil || c.cut == nil || c.cache == nil {
 		return nil, backenddb.ErrClosed
 	}
-	return c.cache.budget.AdmitNativeBytes(bytes)
+	return c.cache.admitNativeBytes(bytes)
 }
 
 func (c *NativeSemanticCapture) AcquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
 	if c == nil || c.cut == nil || c.cache == nil {
 		return memtable.COWExternalLease{}, backenddb.ErrClosed
 	}
-	return c.cache.budget.AcquireExternalValue(bytes)
+	return c.cache.acquireExternalValue(bytes)
 }
 
 func (c *NativeSemanticCapture) AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
 	if c == nil || c.cut == nil || c.cache == nil {
 		return memtable.COWExternalLease{}, backenddb.ErrClosed
 	}
-	return c.cache.budget.AcquireExternalResizableValue(bytes)
+	return c.cache.acquireExternalResizableValue(bytes)
+}
+
+func (c *NativeSemanticCapture) WaveWorkerReclaimGen() uint64 {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return 0
+	}
+	return c.cache.reclaimGen()
+}
+
+func (c *NativeSemanticCapture) ReleaseIdleWaveWorkersSince(gen uint64) bool {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return false
+	}
+	return c.cache.releaseIdleWaveWorkersSince(gen)
 }
 
 func (c *NativeSemanticCapture) NativeAllocator() backenddb.NativeSemanticAllocator {
@@ -487,7 +501,7 @@ func (b *Batch) SetNativeSemanticPublication(owner *transactionowner.Owner, nati
 		return err
 	}
 	c := b.db.cow
-	lease, err := c.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
+	lease, err := c.acquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
 	if err != nil {
 		return err
 	}
@@ -688,6 +702,20 @@ func (c *cowReadCut) NativeAllocator() backenddb.NativeSemanticAllocator {
 	return c.cache.budget
 }
 
+func (c *cowReadCut) WaveWorkerReclaimGen() uint64 {
+	if c == nil || c.cache == nil {
+		return 0
+	}
+	return c.cache.reclaimGen()
+}
+
+func (c *cowReadCut) ReleaseIdleWaveWorkersSince(gen uint64) bool {
+	if c == nil || c.cache == nil {
+		return false
+	}
+	return c.cache.releaseIdleWaveWorkersSince(gen)
+}
+
 func (c *cowReadCut) Release() error {
 	if c == nil || c.cache == nil {
 		return nil
@@ -775,7 +803,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 			}
 		}()
 		if sync {
-			lease, admissionErr := db.cow.budget.AdmitNativeBytes(backenddb.NativeSealReceiptAllocationBytes())
+			lease, admissionErr := db.cow.admitNativeBytes(backenddb.NativeSealReceiptAllocationBytes())
 			if admissionErr != nil {
 				return result, admissionErr
 			}
@@ -859,7 +887,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 	if bridge != nil {
 		charge += memtable.COWAllocationCharge(bridge.NativeCommandWALCompletionBytes())
 	}
-	completionLease, completionErr := db.cow.budget.AcquireExternalValue(charge)
+	completionLease, completionErr := db.cow.acquireExternalValue(charge)
 	if completionErr != nil {
 		return result, completionErr
 	}
@@ -892,8 +920,8 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		if r.completion != nil {
 			r.completion.ReleaseNativeCommandWAL()
 		}
-		regFn, appFn, waveAppFn := r.registerFn, r.appendFn, r.waveAppendFn
-		*r = cowNativeCommandWALRequest{registerFn: regFn, appendFn: appFn, waveAppendFn: waveAppFn}
+		regFn, appFn, waveAppFn, waveRecFn := r.registerFn, r.appendFn, r.waveAppendFn, r.waveRecordAssignedFn
+		*r = cowNativeCommandWALRequest{registerFn: regFn, appendFn: appFn, waveAppendFn: waveAppFn, waveRecordAssignedFn: waveRecFn}
 		cowNativeCommandWALRequestPool.Put(r)
 		r = nil
 		completionLease.Close()
@@ -963,19 +991,20 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 // All escaping callback carriers and the public registration are admitted from
 // the original native budget before assignment, and scrubbed only after ACK.
 type cowNativeCommandWALRequest struct {
-	batch        *Batch
-	backend      *backenddb.DB
-	native       *backenddb.NativePreparedPublication
-	intent       *backenddb.CommandWALIntent
-	owner        *transactionowner.Owner
-	bridge       backenddb.NativeCommandWALCompletionBridge
-	completion   backenddb.NativeCommandWALCompletion
-	result       backenddb.NativeCommandWALCompletionResult
-	barrierSpare rootpublication.AcceptedTicket
-	durable      bool
-	registerFn   func() error
-	appendFn     func(bool) (uint64, error)
-	waveAppendFn func(bool) (uint64, error)
+	batch                *Batch
+	backend              *backenddb.DB
+	native               *backenddb.NativePreparedPublication
+	intent               *backenddb.CommandWALIntent
+	owner                *transactionowner.Owner
+	bridge               backenddb.NativeCommandWALCompletionBridge
+	completion           backenddb.NativeCommandWALCompletion
+	result               backenddb.NativeCommandWALCompletionResult
+	barrierSpare         rootpublication.AcceptedTicket
+	durable              bool
+	registerFn           func() error
+	appendFn             func(bool) (uint64, error)
+	waveAppendFn         func(bool) (uint64, error)
+	waveRecordAssignedFn func(backenddb.CommandWALLSNRange, error) error
 }
 
 var cowNativeCommandWALRequestPool = sync.Pool{
@@ -984,6 +1013,7 @@ var cowNativeCommandWALRequestPool = sync.Pool{
 		r.registerFn = r.register
 		r.appendFn = r.append
 		r.waveAppendFn = r.appendWave
+		r.waveRecordAssignedFn = r.recordWaveAssigned
 		return r
 	},
 }
@@ -1145,4 +1175,8 @@ func (r *cowNativeCommandWALRequest) appendWave(capturedDurable bool) (uint64, e
 		return 0, backenddb.ErrCommandWALRejected
 	}
 	return lsn, nil
+}
+
+func (r *cowNativeCommandWALRequest) recordWaveAssigned(assigned backenddb.CommandWALLSNRange, appendErr error) error {
+	return r.batch.recordCOWAppendRange(r.owner, assigned, appendErr, false)
 }

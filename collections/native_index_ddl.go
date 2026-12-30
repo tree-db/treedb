@@ -89,7 +89,7 @@ func (p *nativeIndexMutation) PrepareNativePublication(latest backenddb.NativeSe
 		(nativeCollectionLifetime{}).Retain(c)
 		p.custody.adoptCollection(c)
 	}
-	return backenddb.NativeFinalizedPublication{State: next}, err
+	return nativeFinalizedPublication(next), err
 }
 
 // These four fields are the physical outputs of columnPublishUpdatedMeta,

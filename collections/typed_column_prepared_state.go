@@ -23,7 +23,7 @@ const (
 	maxTypedColumnPreparedMetadataBatchGapBytes      = 8 << 10
 	maxTypedColumnPreparedMetadataBatchOverreadBytes = 8 << 10
 	maxTypedColumnPreparedMetadataBatchSpanBytes     = 64 << 10
-	maxTypedColumnPreparedMetadataBatchSections      = 6
+	maxTypedColumnPreparedMetadataBatchSections      = 7
 	maxTypedColumnPreparedRangeCacheEntries          = 8
 	maxTypedColumnPreparedRangeCacheEntryBytes       = maxTypedColumnPreparedMetadataBatchSpanBytes
 )
@@ -608,6 +608,13 @@ func typedColumnPreparedPrefetchMetadataSections(image typedcolumn.ColumnPartIma
 			}
 		}
 	}
+	if contractSection, err := image.LayoutContractSection(); err == nil {
+		if contractSection.Length <= maxTypedColumnPreparedRangeCacheEntryBytes {
+			if err := appendSection(contractSection); err != nil {
+				return err
+			}
+		}
+	}
 	if typedColumnPreparedRequestsIncludeDictionaries(requests) {
 		dictionarySection, err := typedColumnAdapterImageSingleSection(image, typedcolumn.ColumnPartImageSectionDictionaries)
 		if err != nil {
@@ -668,7 +675,7 @@ func typedColumnPreparedReadImageAndDescriptorWithPrefetch(ref ColumnAssetRef, r
 	if err != nil {
 		return typedcolumn.ColumnPartImage{}, typedcolumn.ColumnPartDescriptor{}, nil, 0, nil, nil, err
 	}
-	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorSection(descriptorRaw)
+	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 	if err != nil {
 		return typedcolumn.ColumnPartImage{}, typedcolumn.ColumnPartDescriptor{}, nil, 0, nil, nil, err
 	}
@@ -1125,7 +1132,7 @@ func typedColumnAttachPreparedSortKey(part *typedColumnPreparedPartState, image 
 	if err != nil {
 		return diag, err
 	}
-	marks, err := typedcolumn.DecodeColumnPartSortKeyMarksSectionPayload(marksRaw)
+	marks, err := typedcolumn.DecodeColumnPartSortKeyMarksImageSection(marksSection, marksRaw)
 	if err != nil {
 		return diag, err
 	}
@@ -2497,7 +2504,7 @@ func typedColumnAttachPreparedStats(part *typedColumnPreparedPartState, image ty
 	if err != nil {
 		return err
 	}
-	stats, err := typedcolumn.DecodeColumnPartStatsSection(raw)
+	stats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw)
 	if err != nil {
 		return err
 	}

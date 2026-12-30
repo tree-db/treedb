@@ -22,16 +22,118 @@ type nativeEngineVersion struct {
 	// catalog contains actual pending system-tree mutations, independently of
 	// touched physical collection domains. Its native generation consumes the
 	// same active+captured Sources bound before the first catalog mutation.
-	catalog         *nativeDomainState
-	inventory       *nativeResourceInventory
-	nextIncarnation uint64
-	allocator       backenddb.NativeSemanticAllocator
-	maintenance     backenddb.NativeSemanticAllocator
-	preparation     *nativeEnginePreparation
-	build           *nativeEngineBuild
-	cleanup         rootpublication.SemanticCleanup
-	refund          *nativeEngineRefund
-	noPendingTyped  bool
+	catalog            *nativeDomainState
+	inventory          *nativeResourceInventory
+	nextIncarnation    uint64
+	allocator          backenddb.NativeSemanticAllocator
+	maintenance        backenddb.NativeSemanticAllocator
+	preparation        *nativeEnginePreparation
+	build              *nativeEngineBuild
+	cleanup            rootpublication.SemanticCleanup
+	refund             *nativeEngineRefund
+	deferredWarm       *nativeDeferredWarmRoots
+	deferredSingleWarm *stagedNativeWarmRoot
+	noPendingTyped     bool
+}
+
+type nativeDeferredWarmRoots struct {
+	buf             *[nativeMultiPrimaryFastMax]memtable.COWRootPrepared
+	count           int
+	slots           int
+	slotIdx         [nativeMultiPrimaryFastMax]int
+	domains         [nativeMultiPrimaryFastMax]*nativeDomainState
+	hasStagingVal   bool
+	stagingLeaseVal memtable.COWExternalLease
+	stagingLeasePtr *memtable.COWExternalLease
+	hasSelfVal      bool
+	selfLeaseVal    memtable.COWExternalLease
+	selfLeasePtr    *memtable.COWExternalLease
+}
+
+func (e *nativeEngineVersion) CommitDeferredRoots() {
+	if e == nil {
+		return
+	}
+	if sw := e.deferredSingleWarm; sw != nil {
+		e.deferredSingleWarm = nil
+		sw.publish()
+	}
+	if e.deferredWarm == nil {
+		return
+	}
+	dw := e.deferredWarm
+	e.deferredWarm = nil
+	for i := 0; i < dw.slots; i++ {
+		if slot := dw.slotIdx[i]; slot >= 0 && dw.domains[i] != nil {
+			dw.domains[i].pending = dw.buf[slot].Publish()
+			dw.domains[i] = nil
+		}
+	}
+	releaseNativeMultiPrimaryWarmStaging(dw.buf, dw.count)
+	dw.buf = nil
+	dw.count = 0
+	if dw.hasStagingVal {
+		l := dw.stagingLeaseVal
+		dw.stagingLeaseVal = memtable.COWExternalLease{}
+		dw.hasStagingVal = false
+		l.Close()
+	} else if dw.stagingLeasePtr != nil {
+		l := dw.stagingLeasePtr
+		dw.stagingLeasePtr = nil
+		l.Close()
+	}
+	if dw.hasSelfVal {
+		l := dw.selfLeaseVal
+		dw.selfLeaseVal = memtable.COWExternalLease{}
+		dw.hasSelfVal = false
+		l.Close()
+	} else if self := dw.selfLeasePtr; self != nil {
+		dw.selfLeasePtr = nil
+		self.Close()
+	}
+}
+
+func (e *nativeEngineVersion) CancelDeferredRoots() {
+	if e == nil {
+		return
+	}
+	if sw := e.deferredSingleWarm; sw != nil {
+		e.deferredSingleWarm = nil
+		sw.cancel()
+	}
+	if e.deferredWarm == nil {
+		return
+	}
+	dw := e.deferredWarm
+	e.deferredWarm = nil
+	for i := 0; i < dw.count; i++ {
+		dw.buf[i].Cancel()
+	}
+	for i := 0; i < dw.slots; i++ {
+		dw.domains[i] = nil
+	}
+	releaseNativeMultiPrimaryWarmStaging(dw.buf, dw.count)
+	dw.buf = nil
+	dw.count = 0
+	if dw.hasStagingVal {
+		l := dw.stagingLeaseVal
+		dw.stagingLeaseVal = memtable.COWExternalLease{}
+		dw.hasStagingVal = false
+		l.Close()
+	} else if dw.stagingLeasePtr != nil {
+		l := dw.stagingLeasePtr
+		dw.stagingLeasePtr = nil
+		l.Close()
+	}
+	if dw.hasSelfVal {
+		l := dw.selfLeaseVal
+		dw.selfLeaseVal = memtable.COWExternalLease{}
+		dw.hasSelfVal = false
+		l.Close()
+	} else if self := dw.selfLeasePtr; self != nil {
+		dw.selfLeasePtr = nil
+		self.Close()
+	}
 }
 
 // This independently preborn original accounting receipt owns no engine,
@@ -92,7 +194,7 @@ func newNativeEngineVersion(names *cowbtree.OwnedMap[string, *nativeCollectionSt
 		return nil, err
 	}
 	refund := &nativeEngineRefund{lease: lease}
-	e := &nativeEngineVersion{names: names, collections: collections, pending: pending, nextIncarnation: nextIncarnation, allocator: allocator, maintenance: maintenance, refund: refund}
+	e := &nativeEngineVersion{names: names, collections: collections, pending: pending, nextIncarnation: nextIncarnation, allocator: rawNativeSemanticAllocator(allocator), maintenance: rawNativeSemanticAllocator(maintenance), refund: refund}
 	e.refs.Store(1)
 	e.cleanup.Work = e
 	return e, nil
@@ -120,6 +222,7 @@ func (e *nativeEngineVersion) Release() *rootpublication.SemanticCleanup {
 // successful fields and original independent receipts; failed originals remain
 // on this same work. Final accounting follows the worker's record/Work detach.
 func (e *nativeEngineVersion) FinishSemanticCleanup() (rootpublication.SemanticCleanupCompletion, error) {
+	e.CancelDeferredRoots()
 	if e.build != nil {
 		child, err := e.build.finish()
 		e.refund.children.Append(child)

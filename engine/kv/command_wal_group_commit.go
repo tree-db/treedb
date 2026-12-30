@@ -700,6 +700,14 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 		// anyDurable here would falsely force ErrCommandWaveFallback on every
 		// all-relaxed wave.
 		lsnRange, waveAssigned, waveErr := sharedGuard.AppendNativeWaveParticipants(intents, true, false)
+		pendingRangeRecorded := false
+		recordPendingRange := func(firstLSN, lastLSN uint64) {
+			if pendingRangeRecorded {
+				return
+			}
+			pendingRangeRecorded = true
+			tdb.recordPublicCommandWALPendingLSNRange(firstLSN, lastLSN)
+		}
 		if waveAssigned > 0 && lsnRange.First != 0 {
 			defer func() {
 				if returned {
@@ -709,7 +717,7 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 				// LSNs were already assigned: fail closed while public gates are
 				// still held, without re-entering RecordAssigned or swallowing panic.
 				lastAssigned := lsnRange.First + uint64(waveAssigned) - 1
-				tdb.recordPublicCommandWALPendingLSNRange(lsnRange.First, lastAssigned)
+				recordPendingRange(lsnRange.First, lastAssigned)
 				for i := 0; i < waveAssigned && i < len(members); i++ {
 					mc := comps[i]
 					mc.registered = true
@@ -729,7 +737,7 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 		} else if waveErr != nil {
 			if waveAssigned > 0 && lsnRange.First != 0 {
 				lastAssigned := lsnRange.First + uint64(waveAssigned) - 1
-				tdb.recordPublicCommandWALPendingLSNRange(lsnRange.First, lastAssigned)
+				recordPendingRange(lsnRange.First, lastAssigned)
 				for i := 0; i < waveAssigned && i < len(members); i++ {
 					lsn := lsnRange.First + uint64(i)
 					mc := comps[i]
@@ -753,7 +761,7 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 			failErr := backenddb.ErrCommandWALRejected
 			if waveAssigned > 0 && lsnRange.First != 0 {
 				lastAssigned := lsnRange.First + uint64(waveAssigned) - 1
-				tdb.recordPublicCommandWALPendingLSNRange(lsnRange.First, lastAssigned)
+				recordPendingRange(lsnRange.First, lastAssigned)
 				for i := 0; i < waveAssigned && i < len(members); i++ {
 					lsn := lsnRange.First + uint64(i)
 					mc := comps[i]
@@ -774,7 +782,7 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 			returned = true
 			return waveAssigned, unlockFn, failErr
 		} else {
-			tdb.recordPublicCommandWALPendingLSNRange(lsnRange.First, lsnRange.Last)
+			recordPendingRange(lsnRange.First, lsnRange.Last)
 			var recordErr error
 			for i := range members {
 				if fn := members[i].RecordAssigned; fn != nil {

@@ -88,7 +88,7 @@ func (t *NativeJSONTxn) attachNativeOrdinaryColumnGraph(g *nativeJSONTxnBinding)
 			}
 		}
 	}
-	lease, err := t.core.NativeAllocator().AdmitNativeBytes(retained)
+	lease, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(retained)
 	if err != nil {
 		return err
 	}
@@ -97,7 +97,7 @@ func (t *NativeJSONTxn) attachNativeOrdinaryColumnGraph(g *nativeJSONTxnBinding)
 			lease.Close()
 		}
 	}()
-	work, err := t.core.NativeAllocator().AdmitNativeBytes(scratch)
+	work, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(scratch)
 	if err != nil {
 		return err
 	}

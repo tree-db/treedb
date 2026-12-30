@@ -284,6 +284,21 @@ type NativeLogicalPlan interface {
 	PrepareNativePublication(latest NativeSemanticState, exact *Snapshot) (NativeFinalizedPublication, error)
 }
 
+// NativeWaveWorkerReclaimer exposes optional idle wave-worker reclamation so
+// standalone one-shot preparation can reclaim idle worker leases before
+// failing an individual COWBudget admission with ErrCOWCapacity.
+type NativeWaveWorkerReclaimer interface {
+	WaveWorkerReclaimGen() uint64
+	ReleaseIdleWaveWorkersSince(genBefore uint64) bool
+}
+
+// NativeLogicalPlanWithReclaimer is an optional extension of NativeLogicalPlan
+// that lets caching pass its cut-bound idle wave-worker reclaimer into a
+// one-shot publication preparation without retrying the whole plan.
+type NativeLogicalPlanWithReclaimer interface {
+	PrepareNativePublicationWithReclaimer(latest NativeSemanticState, exact *Snapshot, reclaimer NativeWaveWorkerReclaimer) (NativeFinalizedPublication, error)
+}
+
 // NativePrimaryBatchCombinable is an optional internal capability implemented
 // ONLY by primary-only native collection mutation plans that can coalesce
 // multiple pairwise-disjoint concurrent commits into a single combined
@@ -302,6 +317,26 @@ type NativePrimaryBatchCombinable interface {
 	// cleanly fall back standalone. Any non-nil State on error is ONE owned
 	// private edge whose Release refunds 100% of COWBudget bytes and refcounts.
 	PrepareCombinedNativePrimaryBatch(latest NativeSemanticState, exact *Snapshot, plans []NativePrimaryBatchCombinable) (NativeFinalizedPublication, error)
+}
+
+// NativePrimaryBatchParallelCombinable is an optional extension of
+// NativePrimaryBatchCombinable that lets callers (such as caching's
+// cowFlatCombiner) pass a persistent worker-pool runner without creating an
+// import cycle. Implementations that only satisfy NativePrimaryBatchCombinable
+// continue to work via sequential fallback.
+type NativePrimaryBatchParallelCombinable interface {
+	NativePrimaryBatchCombinable
+	// PrepareCombinedNativePrimaryBatchParallel merges plans[0..m-1] (including
+	// receiver as plans[0]) against latest/exact using runParallel to fan out
+	// independent per-collection sort and root preparation work. Callers must
+	// wait for all dispatched tasks to complete before returning or unwinding
+	// partial COWBudget allocations.
+	PrepareCombinedNativePrimaryBatchParallel(
+		latest NativeSemanticState,
+		exact *Snapshot,
+		plans []NativePrimaryBatchCombinable,
+		runParallel func(tasks, work int, fn func(int)),
+	) (NativeFinalizedPublication, error)
 }
 
 // NativeConditionalTxn borrows the opening cut of the existing P1 transaction.
@@ -337,6 +372,19 @@ type NativePublicationFinalizer interface {
 type NativeFinalizedPublication struct {
 	State       NativeSemanticState
 	Projections []rootpublication.ParticipantProjection
+}
+
+// NativeDeferredRootPublisher is optionally implemented by a
+// NativeSemanticState whose warm COW root preparations remain staged
+// (cancellable) until the combiner commits past journal admission, cut
+// admission, and WAL LSN assignment. CommitDeferredRoots and
+// CancelDeferredRoots are idempotent and infallible. Calling
+// CancelDeferredRoots synchronously before standalone fallback (or releasing
+// the state without calling CommitDeferredRoots) cancels all staged warm
+// roots, leaving live-generation history unchanged on pre-LSN fallback.
+type NativeDeferredRootPublisher interface {
+	CommitDeferredRoots()
+	CancelDeferredRoots()
 }
 
 // NativeAllocationReceipt is an independently admitted accounting authority.

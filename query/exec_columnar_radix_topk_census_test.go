@@ -6338,3 +6338,127 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 		}
 	})
 }
+
+func makeBenchCensusInt64PairChunk(nRecs int, distinctMask uint64, packedI32 bool) []byte {
+	recBytes := 40
+	var hdrFlag uint64
+	if packedI32 {
+		recBytes = 32
+		hdrFlag = uint64(radixPackedI32PairFlag) << 56
+	}
+	buf := make([]byte, nRecs*recBytes)
+	var x uint64 = 0x9e3779b97f4a7c15
+	for i := 0; i < nRecs; i++ {
+		// SplitMix64 deterministic pseudo-random key stream.
+		x += 0x9e3779b97f4a7c15
+		z := x
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		z ^= z >> 31
+		k := (z & distinctMask) + 1
+		// Re-hash k so keys scatter uniformly across table slots like real XXH3 hashes.
+		h := (k * 0x9e3779b97f4a7c15) ^ ((k * 0xbf58476d1ce4e5b9) >> 29)
+		h = (h & 0x00FFFFFFFFFFFFFF) | hdrFlag
+		off := i * recBytes
+		binary.LittleEndian.PutUint64(buf[off:off+8], h)
+	}
+	return buf
+}
+
+func makeBenchCensusI64I64StrDictRefChunk(nRecs int, distinctMask uint64, preAgg bool) []byte {
+	const benchPreAggFlag byte = 0x40
+	recBytes := 32
+	hdrFlag := uint64(radixDictRefFlag) << 56
+	if preAgg {
+		recBytes = 40
+		hdrFlag = uint64(radixDictRefFlag|benchPreAggFlag) << 56
+	}
+	buf := make([]byte, nRecs*recBytes)
+	var x uint64 = 0x517cc1b727220a95
+	for i := 0; i < nRecs; i++ {
+		x += 0x9e3779b97f4a7c15
+		z := x
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		z ^= z >> 31
+		k := (z & distinctMask) + 1
+		h := (k * 0x9e3779b97f4a7c15) ^ ((k * 0xbf58476d1ce4e5b9) >> 29)
+		h = (h & 0x00FFFFFFFFFFFFFF) | hdrFlag
+		off := i * recBytes
+		binary.LittleEndian.PutUint64(buf[off:off+8], h)
+		if preAgg {
+			binary.LittleEndian.PutUint64(buf[off+24:off+32], 3)
+		}
+	}
+	return buf
+}
+
+func BenchmarkRadixPartCensusTable_ConsumeChunk(b *testing.B) {
+	ctx := context.Background()
+	const nRecs = 131072
+	const budget = int64(32 << 20)
+
+	cases := []struct {
+		name         string
+		initSlots    int
+		distinctMask uint64
+		kind         string
+	}{
+		{"Int64Pair5W_512Slots_L1", 512, 255, "pair5w"},
+		{"Int64Pair5W_64KSlots_1MiB", 65536, 32767, "pair5w"},
+		{"Int64Pair5W_256KSlots_4MiB", 262144, 131071, "pair5w"},
+		{"Int64Pair4WPacked_256KSlots_4MiB", 262144, 131071, "pair4w"},
+		{"I64I64Str32B_256KSlots_4MiB", 262144, 131071, "i64i64str32"},
+		{"I64I64StrPre40B_256KSlots_4MiB", 262144, 131071, "i64i64str40"},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			var chunk []byte
+			switch tc.kind {
+			case "pair5w":
+				chunk = makeBenchCensusInt64PairChunk(nRecs, tc.distinctMask, false)
+			case "pair4w":
+				chunk = makeBenchCensusInt64PairChunk(nRecs, tc.distinctMask, true)
+			case "i64i64str32":
+				chunk = makeBenchCensusI64I64StrDictRefChunk(nRecs, tc.distinctMask, false)
+			case "i64i64str40":
+				chunk = makeBenchCensusI64I64StrDictRefChunk(nRecs, tc.distinctMask, true)
+			}
+			tbl := acquireRadixPartCensusTable(tc.initSlots, budget)
+			defer releaseRadixPartCensusTable(tbl)
+			// Pre-populate so probes hit a realistic steady-state ~50% full table.
+			var err error
+			switch tc.kind {
+			case "pair5w":
+				err = tbl.consumeChunkInt64Pair(ctx, chunk, 5, 0, 0, false, budget)
+			case "pair4w":
+				err = tbl.consumeChunkInt64Pair(ctx, chunk, 5, 0, 0, true, budget)
+			case "i64i64str32":
+				err = tbl.consumeChunkI64I64Str(ctx, chunk, 0, true, budget)
+			case "i64i64str40":
+				err = tbl.consumeChunkI64I64Str(ctx, chunk, 0x40, true, budget)
+			}
+			if err != nil {
+				b.Fatalf("warmup: %v", err)
+			}
+			b.ResetTimer()
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				switch tc.kind {
+				case "pair5w":
+					err = tbl.consumeChunkInt64Pair(ctx, chunk, 5, 0, 0, false, budget)
+				case "pair4w":
+					err = tbl.consumeChunkInt64Pair(ctx, chunk, 5, 0, 0, true, budget)
+				case "i64i64str32":
+					err = tbl.consumeChunkI64I64Str(ctx, chunk, 0, true, budget)
+				case "i64i64str40":
+					err = tbl.consumeChunkI64I64Str(ctx, chunk, 0x40, true, budget)
+				}
+				if err != nil {
+					b.Fatalf("consume: %v", err)
+				}
+			}
+		})
+	}
+}

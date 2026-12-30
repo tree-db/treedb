@@ -1872,35 +1872,38 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	if err != nil {
 		return nil, err
 	}
-	if opts.AutoCodec {
-		for i := range columns {
-			// Column index i+1 skips the leading primary-id column in partOpts.Columns.
-			if i+1 >= len(partOpts.Columns) || partOpts.Columns[i+1].Name != columns[i].Definition.Name {
-				continue
+	for i := range columns {
+		// Column index i+1 skips the leading primary-id column in partOpts.Columns.
+		if i+1 >= len(partOpts.Columns) || partOpts.Columns[i+1].Name != columns[i].Definition.Name {
+			continue
+		}
+		field := columns[i].Field
+		def := &partOpts.Columns[i+1]
+		if field.ValueType == ColumnStoreValueInt64 &&
+			!field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingDefault &&
+			!opts.Int64EncodingSet && def.Type == typedcolumn.ColumnTypeInt64 {
+			def.Encoding = 0
+			continue
+		}
+		if !opts.AutoCodec {
+			continue
+		}
+		switch field.ValueType {
+		case ColumnStoreValueFloat32Vector:
+			if !opts.isVectorIndexedField(field) && def.Encoding == typedcolumn.EncodingRawFloat32Vector {
+				def.Encoding = 0
 			}
-			field := columns[i].Field
-			def := &partOpts.Columns[i+1]
-			switch field.ValueType {
-			case ColumnStoreValueFloat32Vector:
-				if !opts.isVectorIndexedField(field) && def.Encoding == typedcolumn.EncodingRawFloat32Vector {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueInt64:
-				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingDefault && !opts.Int64EncodingSet && def.Type == typedcolumn.ColumnTypeInt64 {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueFloat32:
-				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat32 {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueDouble:
-				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat64 {
-					def.Encoding = 0
-				}
-			case ColumnStoreValueString:
-				if !field.Nullable && def.Type == typedcolumn.ColumnTypeLowCardinalityCode && def.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-					def.Encoding = 0
-				}
+		case ColumnStoreValueFloat32:
+			if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat32 {
+				def.Encoding = 0
+			}
+		case ColumnStoreValueDouble:
+			if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat64 {
+				def.Encoding = 0
+			}
+		case ColumnStoreValueString:
+			if !field.Nullable && def.Type == typedcolumn.ColumnTypeLowCardinalityCode && def.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+				def.Encoding = 0
 			}
 		}
 	}
@@ -1908,12 +1911,23 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	if err != nil {
 		return nil, err
 	}
-	if opts.AutoCodec {
+	syncDefs := opts.AutoCodec
+	if !syncDefs {
+		for i := range columns {
+			if built, ok := part.Columns[columns[i].Definition.Name]; ok && built.Definition.Encoding != columns[i].Definition.Encoding {
+				syncDefs = true
+				break
+			}
+		}
+	}
+	if syncDefs {
 		synced := append([]typedColumnAdapterColumn(nil), columns...)
 		for i := range synced {
 			if built, ok := part.Columns[synced[i].Definition.Name]; ok {
 				synced[i].Definition.Encoding = built.Definition.Encoding
-				synced[i].Definition.Compression = built.Definition.Compression
+				if opts.AutoCodec {
+					synced[i].Definition.Compression = built.Definition.Compression
+				}
 			}
 		}
 		columns = synced
@@ -10113,7 +10127,11 @@ func typedColumnAdapterPrepareInt64PredicateAggregateTargetedPartFromSections(fi
 	if image.PartID != refPartID || image.Rows != typedRows || image.Rows != physicalRows {
 		return nil, fmt.Errorf("collections: typed_column_part aggregate image/ref mismatch image_part=%d ref_part=%d image_rows=%d typed_manifest_rows=%d physical_rows=%d", image.PartID, refPartID, image.Rows, typedRows, physicalRows)
 	}
-	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorSection(descriptorRaw)
+	descriptorSection, err := typedColumnAdapterImageSingleSection(image, typedcolumn.ColumnPartImageSectionDescriptor)
+	if err != nil {
+		return nil, err
+	}
+	desc, columns, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -17468,7 +17486,7 @@ func typedColumnAdapterParseStatsOnly(raw []byte) (typedcolumn.ColumnPartStats, 
 	if section.Offset < 0 || section.Length < 0 || end > len(raw) {
 		return typedcolumn.ColumnPartStats{}, image.Rows, false, fmt.Errorf("collections: column stats section out of bounds")
 	}
-	stats, err := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+	stats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw[section.Offset:end])
 	if err != nil {
 		return typedcolumn.ColumnPartStats{}, image.Rows, false, err
 	}
@@ -17514,7 +17532,7 @@ func typedColumnAdapterParseMetadataSummary(raw []byte, needIntStats bool, strin
 			if section.Offset < 0 || section.Length < 0 || end > len(raw) {
 				return out, fmt.Errorf("collections: column stats section out of bounds")
 			}
-			partStats, err := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+			partStats, err := typedcolumn.DecodeColumnPartStatsImageSection(section, raw[section.Offset:end])
 			if err != nil {
 				return out, err
 			}
@@ -18655,7 +18673,7 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 		if err != nil {
 			return nil, true, err
 		}
-		desc, partCols, err := typedcolumn.DecodeColumnPartDescriptorSection(descriptorRaw)
+		desc, partCols, err := typedcolumn.DecodeColumnPartDescriptorImageSection(descriptorSection, descriptorRaw)
 		if err != nil {
 			return nil, true, err
 		}

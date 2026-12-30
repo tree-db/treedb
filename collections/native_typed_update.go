@@ -111,11 +111,11 @@ func (t *NativeJSONTxn) validateNativeTypedUpdateReplacement(g *nativeJSONTxnBin
 	if err != nil {
 		return err
 	}
-	lease, err := t.core.NativeAllocator().AdmitNativeBytes(retained)
+	lease, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(retained)
 	if err != nil {
 		return err
 	}
-	work, err := t.core.NativeAllocator().AdmitNativeBytes(scratch)
+	work, err := reclaimAwareAllocator(t.core, t.core.NativeAllocator()).AdmitNativeBytes(scratch)
 	if err != nil {
 		lease.Close()
 		return err
@@ -139,7 +139,7 @@ func (t *NativeJSONTxn) validateNativeTypedUpdateReplacement(g *nativeJSONTxnBin
 	if err != nil {
 		return err
 	}
-	if err = work.Resize(max(scratch, validation)); err != nil {
+	if err = resizeNativeLeaseWithReclaim(t.core, work, max(scratch, validation)); err != nil {
 		return err
 	}
 	if err = nativeTypedValidateResidual(g.probe.meta, rows, residual); err != nil {

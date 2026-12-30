@@ -74,7 +74,7 @@ func (c *Collection) prepareNativeInsertBatchOwned(ids, documents [][]byte, maxO
 		// before the native residual transform can remove them. The separate
 		// publisher allowance is not parser credit or an allocator admission.
 		capacity := reserve - preparedInsertPublisherReserveBytes()
-		lease, err := tx.core.NativeAllocator().AdmitNativeBytes(uint64(capacity))
+		lease, err := reclaimAwareAllocator(tx.core, tx.core.NativeAllocator()).AdmitNativeBytes(uint64(capacity))
 		if err != nil {
 			return nil, err
 		}

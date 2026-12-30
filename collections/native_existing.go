@@ -1164,7 +1164,7 @@ func (c *Collection) openNativeReadViewContext(ctx context.Context) (*Collection
 			continue
 		}
 		charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{})))
-		leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(read.capture.NativeAllocator(), charge)
+		leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(reclaimAwareAllocator(read.capture, read.capture.NativeAllocator()), charge)
 		if err != nil {
 			return nil, joinErrors(err, read.Close())
 		}
@@ -1212,7 +1212,7 @@ func (c *Collection) openNativeReadViewFromCapture(capture backenddb.NativeSeman
 		return nil, err
 	}
 	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{})))
-	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(capture.NativeAllocator(), charge)
+	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(reclaimAwareAllocator(capture, capture.NativeAllocator()), charge)
 	if err != nil {
 		return nil, joinErrors(err, read.releasePooled())
 	}
@@ -1239,7 +1239,7 @@ func (c *Collection) openNativeReadViewFromCapturePooled(capture backenddb.Nativ
 		return nil, err
 	}
 	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{})))
-	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(capture.NativeAllocator(), charge)
+	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(reclaimAwareAllocator(capture, capture.NativeAllocator()), charge)
 	if err != nil {
 		return nil, joinErrors(err, read.releasePooled())
 	}

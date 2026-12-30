@@ -2,6 +2,7 @@ package caching
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -86,19 +87,29 @@ func (b *cowBackendBasis) lockReadLane(seed uint32) (*sync.Mutex, **cowReadWorks
 // traversal and, for successor reads, bounded Snappy/LZ4 leaf decoding. Generic
 // dictionary-free decoding belongs to the original cowCache.
 func (b *cowBackendBasis) physicalWorkspaceLocked(budget *memtable.COWBudget, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
-	return b.workspaceLocked(&b.reader, budget, limits)
+	return b.workspaceLockedWithCache(&b.reader, nil, budget, limits)
+}
+
+func (b *cowBackendBasis) physicalWorkspaceLockedWithCache(cache *cowCache, budget *memtable.COWBudget, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
+	return b.workspaceLockedWithCache(&b.reader, cache, budget, limits)
 }
 
 // The original basis retains authority; each slot owns only admitted scratch.
 // Its own mutex protects both lazy admission and the caller's inspection limits.
 func (b *cowBackendBasis) workspaceLocked(reader **cowReadWorkspace, budget *memtable.COWBudget, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
+	return b.workspaceLockedWithCache(reader, nil, budget, limits)
+}
+
+func (b *cowBackendBasis) workspaceLockedWithCache(reader **cowReadWorkspace, cache *cowCache, budget *memtable.COWBudget, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
 	if *reader == nil {
-		w, err := admitCOWReadWorkspace(budget, limits)
+		w, err := admitCOWReadWorkspaceReclaim(cache, budget, limits)
 		if err != nil {
 			return nil, err
 		}
 		w.basis = b.snapshot
 		*reader = w
+	} else if cache != nil && (*reader).reclaimCache == nil {
+		(*reader).reclaimCache = cache
 	}
 	(*reader).limits = limits
 	return *reader, nil
@@ -548,6 +559,13 @@ type cowCache struct {
 	semanticWakePending                                                                            atomic.Bool
 	flushWake                                                                                      chan struct{}
 	pointStaging                                                                                   *cowPointStaging
+	waveWorkersMu                                                                                  sync.Mutex
+	waveWorkers                                                                                    atomic.Pointer[cowWaveWorkerPool]
+	waveWorkersReclaiming                                                                          atomic.Int32
+	waveWorkersReclaimGen                                                                          atomic.Uint64
+	waveWorkersDispatches                                                                          atomic.Uint64
+	waveWorkersEnabled                                                                             bool
+	waveWorkersClosed                                                                              bool
 }
 
 // Backend wrapper capture uses a separate lease: a basis can outlive every
@@ -634,7 +652,7 @@ func (c *cowCache) tryLockPhysicalLane(seed uint32) (*sync.Mutex, **cowReadWorks
 // snapshot/basis remain nil even across physical handoffs.
 func (c *cowCache) physicalWorkspaceSlotLocked(reader **cowReadWorkspace, limits valuelog.COWReadLimits) (*cowReadWorkspace, error) {
 	if *reader == nil {
-		w, err := admitCOWReadWorkspace(c.budget, limits)
+		w, err := admitCOWReadWorkspaceReclaim(c, c.budget, limits)
 		if err != nil {
 			return nil, err
 		}
@@ -926,7 +944,11 @@ func (db *DB) snapshotFromCOWCutInto(cut *cowReadCut, dst *boundedCachingSnapsho
 		}
 		extra += domBytes
 	}
+	reclaimGen := db.cow.reclaimGen()
 	pin, err := cut.shards[0].root.Acquire(extra)
+	if errors.Is(err, memtable.ErrCOWCapacity) && db.cow.releaseIdleWaveWorkersSince(reclaimGen) {
+		pin, err = cut.shards[0].root.Acquire(extra)
+	}
 	if err != nil {
 		return nil, joinCOWCleanupError(err, db.cow.releaseCut(cut))
 	}
@@ -1066,7 +1088,7 @@ func (c *cowCache) prepareNative(groups [][]memtable.COWMutation, opts []memtabl
 		}
 	}
 	bytes := cowPreparedCutCharge(len(groups), len(old.frozen), needsSuccessors)
-	lease, err := c.budget.AcquireExternal(bytes)
+	lease, err := c.acquireExternal(bytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1103,7 +1125,11 @@ func (c *cowCache) prepareNative(groups [][]memtable.COWMutation, opts []memtabl
 				return p, err
 			}
 		}
+		reclaimGen := c.reclaimGen()
 		staged, err := c.writers[i].Prepare(groups[i], opts[i])
+		if errors.Is(err, memtable.ErrCOWCapacity) && c.releaseIdleWaveWorkersSince(reclaimGen) {
+			staged, err = c.writers[i].Prepare(groups[i], opts[i])
+		}
 		if err != nil {
 			p.cancel()
 			return p, err
@@ -1195,7 +1221,7 @@ func (c *cowCache) prepareNativeOnlyInto(native *cowNativeOwner, dst *cowPrepare
 	old := c.cut
 	shards := len(c.writers)
 	bytes := cowWriteCutCharge(shards) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowPreparedCut{})))
-	leaseVal, err := c.budget.AcquireExternalValue(bytes)
+	leaseVal, err := c.acquireExternalValue(bytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1289,10 +1315,17 @@ func (p *cowPreparedCut) cancel() {
 	}
 }
 func (p *cowPreparedCut) drainCancelled() error {
-	refund, err := p.drainCancelledWithCompletion()
+	refund, _, err := p.drainCancelledWithCompletionAndSeq()
 	p = nil
 	refund.Close()
 	return err
+}
+
+func (p *cowPreparedCut) drainCancelledWithSeq() (uint64, error) {
+	refund, seq, err := p.drainCancelledWithCompletionAndSeq()
+	p = nil
+	refund.Close()
+	return seq, err
 }
 
 // The original containing lease also prices p and private Next. Return it only
@@ -1301,7 +1334,13 @@ func (p *cowPreparedCut) drainCancelled() error {
 // retains its SAME original object and charge through its preborn registry
 // custody; this completed private wrapper is not a second failure owner.
 func (p *cowPreparedCut) drainCancelledWithCompletion() (*memtable.COWExternalLease, error) {
+	refund, _, err := p.drainCancelledWithCompletionAndSeq()
+	return refund, err
+}
+
+func (p *cowPreparedCut) drainCancelledWithCompletionAndSeq() (*memtable.COWExternalLease, uint64, error) {
 	var cleanupErr error
+	var cleanupSeq uint64
 	var embeddedLease memtable.COWExternalLease
 	hasEmbeddedLease := false
 	next, c := p.next, p.cache
@@ -1320,7 +1359,7 @@ func (p *cowPreparedCut) drainCancelledWithCompletion() (*memtable.COWExternalLe
 			drainCOWTables(frozen)
 		}
 		clear(next.inlineShards[:])
-		c.releasePrivateSemanticState(next)
+		cleanupSeq = c.releasePrivateSemanticStateWithSeq(next)
 		basis := next.basis
 		if next.lease == &next.leaseStorage {
 			embeddedLease = next.leaseStorage
@@ -1354,7 +1393,7 @@ func (p *cowPreparedCut) drainCancelledWithCompletion() (*memtable.COWExternalLe
 		refund = nil
 		embeddedLease.Close()
 	}
-	return refund, cleanupErr
+	return refund, cleanupSeq, cleanupErr
 }
 
 func (p *cowPreparedCut) publish() *cowReadCut {
@@ -1594,10 +1633,11 @@ func (c *cowCache) closeWithBudget(closeBudget bool) error {
 	for i, w := range c.writers {
 		retired[i] = w.Close()
 	}
+	c.writerMu.Unlock()
+	c.closeWaveWorkers()
 	if closeBudget {
 		c.budget.Close()
 	}
-	c.writerMu.Unlock()
 	for i := range retired {
 		retired[i].Drain()
 		c.successors[i].drain()

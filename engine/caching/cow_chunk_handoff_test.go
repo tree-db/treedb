@@ -408,7 +408,7 @@ func TestCOWFrozenRawChunksFinalizeAfterCursorClose(t *testing.T) {
 				}
 			}
 			var chunks []int
-			tail, err := writeCOWFrozenRawChunks(nil, &merge, 2, func(ops []batch.Entry) error {
+			tail, err := writeCOWFrozenRawChunks(nil, nil, &merge, 2, func(ops []batch.Entry) error {
 				chunks = append(chunks, len(ops))
 				return tc.writeErr
 			})

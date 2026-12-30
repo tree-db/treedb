@@ -915,3 +915,326 @@ func TestColumnarBufferDrainCancelsBeforeDirectPublishAndPreservesUncommittedRow
 		})
 	}
 }
+
+func TestDeferredIndexedAsyncFlushResumesAfterExitingWorkerClearsRunFlag(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	meta := CollectionMeta{
+		Name: "deferred_exiting_worker_race",
+		Options: CollectionOptions{
+			BufferedIndexedWrites:     true,
+			BufferedIndexedAsyncFlush: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "name", Field: "name", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("u1")}, [][]byte{[]byte(`{"name":"ada"}`)}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	domain := col.writeDomain
+	// Simulate an exiting worker that still has indexedAsyncRun=true while a
+	// sync drain release attempts to resume deferred units.
+	if !domain.beginIndexedAsyncFlush() {
+		t.Fatal("expected beginIndexedAsyncFlush to succeed")
+	}
+	domain.mu.Lock()
+	rotateIndexedMutableToFlushUnitForAsyncLocked(domain)
+	domain.indexedAsyncFlushDeferred = true
+	domain.mu.Unlock()
+
+	// Drain release runs while indexedAsyncRun is still true: deferred flag
+	// must be preserved rather than dropped when scheduling fails.
+	col.startDeferredIndexedAsyncFlush()
+	domain.mu.RLock()
+	stillDeferred := domain.indexedAsyncFlushDeferred
+	domain.mu.RUnlock()
+	if !stillDeferred {
+		domain.finishIndexedAsyncFlush(nil)
+		t.Fatal("indexedAsyncFlushDeferred was lost when resume raced exiting worker")
+	}
+
+	// Worker clears indexedAsyncRun and runs the worker-exit resume check.
+	domain.finishIndexedAsyncFlush(nil)
+	collectionForWriteDomainPublication(d, domain).startDeferredIndexedAsyncFlush()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		domain.waitIndexedAsyncFlush()
+		domain.mu.RLock()
+		remaining := domain.count
+		deferred := domain.indexedAsyncFlushDeferred
+		domain.mu.RUnlock()
+		if remaining == 0 && !deferred {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queued flush units stayed stranded after worker exit: remaining=%d deferred=%v", remaining, deferred)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	doc, err := col.Get([]byte("u1"))
+	if err != nil || len(doc) == 0 {
+		t.Fatalf("expected deferred doc flushed after worker exit, got doc=%q err=%v", doc, err)
+	}
+}
+
+func TestCanceledColumnarDrainRequeuesWithoutBlockingOnStateMu(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	meta := CollectionMeta{
+		Name: "col_requeue_no_smu",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "content", Path: "content", ValueType: ColumnStoreValueString},
+				},
+				L0Buffer: &TypedColumnL0BufferConfig{
+					Enabled:         true,
+					WriteBufferRows: 100,
+				},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatchColumnarBuffered(
+		[][]byte{[]byte("r1"), []byte("r2")},
+		[][]byte{[]byte(`{"content":"one"}`), []byte(`{"content":"two"}`)},
+	); err != nil {
+		t.Fatalf("InsertBatchColumnarBuffered: %v", err)
+	}
+	state := getTypedColumnL0BufferState(col, false)
+	if state == nil {
+		t.Fatal("expected non-nil typedColumnL0BufferState")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stateMuLocked atomic.Bool
+	restoreHook := setTypedColumnL0BufferBeforeFlushTestHook(func() error {
+		// Hold state.mu while returning cancellation so requeueColumnarBatches
+		// would deadlock if it tried to acquire state.mu.
+		state.mu.Lock()
+		stateMuLocked.Store(true)
+		cancel()
+		return context.Canceled
+	})
+	defer func() {
+		restoreHook()
+		if stateMuLocked.Swap(false) {
+			state.mu.Unlock()
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := col.flushColumnarBufferStateWithContext(ctx, state)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled columnar drain blocked on state.mu during requeue")
+	}
+	if !stateMuLocked.Load() {
+		t.Fatal("expected hook to hold state.mu across requeue")
+	}
+	if !state.hasUncommittedWork() || state.uncommittedRows.Load() != 2 || state.retryRowsAtomic.Load() != 2 {
+		t.Fatalf("expected 2 preserved retry rows, hasWork=%v uncommitted=%d retry=%d",
+			state.hasUncommittedWork(), state.uncommittedRows.Load(), state.retryRowsAtomic.Load())
+	}
+
+	// Release state.mu, clear hook, and confirm next flush commits those exact batches.
+	restoreHook()
+	if stateMuLocked.Swap(false) {
+		state.mu.Unlock()
+	}
+	stats, err := col.flushColumnarBufferWithContext(context.Background())
+	if err != nil {
+		t.Fatalf("flushColumnarBufferWithContext after requeue: %v", err)
+	}
+	if stats.FlushedRows != 2 {
+		t.Fatalf("FlushedRows=%d want 2", stats.FlushedRows)
+	}
+	if state.hasUncommittedWork() || state.uncommittedRows.Load() != 0 || state.retryRowsAtomic.Load() != 0 {
+		t.Fatalf("expected empty buffer after commit, hasWork=%v uncommitted=%d retry=%d",
+			state.hasUncommittedWork(), state.uncommittedRows.Load(), state.retryRowsAtomic.Load())
+	}
+	for _, id := range [][]byte{[]byte("r1"), []byte("r2")} {
+		doc, err := col.Get(id)
+		if err != nil || len(doc) == 0 {
+			t.Fatalf("expected committed row %q, got doc=%q err=%v", id, doc, err)
+		}
+	}
+}
+
+func TestFlushAllContextPreservesAccumulatedErrorOnCancellation(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	metaA := CollectionMeta{Name: "flush_all_preserve_err_a"}
+	if _, err := mgr.CreateCollection(&metaA); err != nil {
+		t.Fatalf("CreateCollection(a): %v", err)
+	}
+	colA, err := mgr.OpenCollection(metaA.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection(a): %v", err)
+	}
+	// Create a second collection on a separate manager so its domain is not in
+	// mgr.domains, then register its handle in mgr.collections so the domains
+	// loop deterministically records priorErr before the collections loop hits
+	// the contended partitionLiveMu on colB.
+	otherMgr := NewCollectionManager(d)
+	metaB := CollectionMeta{Name: "flush_all_preserve_err_b"}
+	if _, err := otherMgr.CreateCollection(&metaB); err != nil {
+		t.Fatalf("CreateCollection(b): %v", err)
+	}
+	colB, err := otherMgr.OpenCollection(metaB.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection(b): %v", err)
+	}
+
+	priorErr := errors.New("prior domain flush failure")
+	colA.writeDomain.indexedAsyncMu.Lock()
+	colA.writeDomain.indexedAsyncErr = priorErr
+	colA.writeDomain.indexedAsyncMu.Unlock()
+
+	coordB := colB.collectionSchemaCoordinator()
+	if coordB == nil {
+		t.Fatal("expected non-nil schema coordinator")
+	}
+	mgr.collectionsMu.Lock()
+	if mgr.collections == nil {
+		mgr.collections = make(map[*Collection]struct{})
+	}
+	mgr.collections[colB] = struct{}{}
+	mgr.collectionsMu.Unlock()
+	defer func() {
+		mgr.collectionsMu.Lock()
+		delete(mgr.collections, colB)
+		mgr.collectionsMu.Unlock()
+	}()
+
+	coordB.partitionLiveMu.Lock()
+	defer coordB.partitionLiveMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- mgr.FlushAllContext(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, priorErr) {
+			t.Fatalf("FlushAllContext dropped prior error: got %v, want %v", err, priorErr)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("FlushAllContext missing DeadlineExceeded: got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("FlushAllContext blocked on partitionLiveMu after context deadline")
+	}
+}
+
+func TestVectorAdmissionContextCancelsOnRegistryLocksAndReleasesAdmissionMu(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	meta := CollectionMeta{Name: "vec_admission_registry_ctx"}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	coord := col.collectionSchemaCoordinator()
+	if coord == nil {
+		t.Fatal("expected non-nil schema coordinator")
+	}
+	admissionMu := col.nativeVectorAdmissionMutex()
+
+	// 1. Contended coord.partitionLiveMu must cancel promptly and release admissionMu.
+	coord.partitionLiveMu.Lock()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel1()
+	if unlock, err := col.lockVectorIndexPublicationAdmissionContext(ctx1); !errors.Is(err, context.DeadlineExceeded) {
+		if unlock != nil {
+			unlock()
+		}
+		coord.partitionLiveMu.Unlock()
+		t.Fatalf("expected DeadlineExceeded on partitionLiveMu, got %v", err)
+	}
+	coord.partitionLiveMu.Unlock()
+	if !admissionMu.TryLock() {
+		t.Fatal("admissionMu leaked after partitionLiveMu cancellation")
+	}
+	admissionMu.Unlock()
+
+	// 2. Contended domain.nativeVectorIndexesMu must cancel promptly and release admissionMu.
+	col.writeDomain.nativeVectorIndexesMu.Lock()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel2()
+	if unlock, err := col.lockVectorIndexPublicationAdmissionContext(ctx2); !errors.Is(err, context.DeadlineExceeded) {
+		if unlock != nil {
+			unlock()
+		}
+		col.writeDomain.nativeVectorIndexesMu.Unlock()
+		t.Fatalf("expected DeadlineExceeded on nativeVectorIndexesMu, got %v", err)
+	}
+	col.writeDomain.nativeVectorIndexesMu.Unlock()
+	if !admissionMu.TryLock() {
+		t.Fatal("admissionMu leaked after nativeVectorIndexesMu cancellation")
+	}
+	admissionMu.Unlock()
+}

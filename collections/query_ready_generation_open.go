@@ -343,6 +343,17 @@ func (c *Collection) hasCollectionQueryReadyGenerationCache() bool {
 	return c.queryReadyGenerationEntry != nil || len(c.queryReadyPreparedLifetimes) > 0
 }
 
+func (c *Collection) hasCollectionQueryReadyGenerationCacheNonBlocking() bool {
+	if c == nil {
+		return false
+	}
+	if !c.queryReadyGenerationMu.TryLock() {
+		return true
+	}
+	defer c.queryReadyGenerationMu.Unlock()
+	return c.queryReadyGenerationEntry != nil || len(c.queryReadyPreparedLifetimes) > 0
+}
+
 func (c *Collection) registerPreparedQueryReadyLifetime(l *queryReadyColumnPreparedLifetime) error {
 	if c == nil || l == nil {
 		return nil

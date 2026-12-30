@@ -551,7 +551,11 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 			return status, errors.New("collections: foreign partition persistence owner")
 		}
 	}
-	if owner != nil && idx.needsNativeFullSnapshotAutoPersist() {
+	needsFullSnapshot, err := idx.needsNativeFullSnapshotAutoPersistContext(ctx)
+	if err != nil {
+		return status, err
+	}
+	if owner != nil && needsFullSnapshot {
 		generation, state, err := c.currentVectorIndexDocumentStateWithWriteDomainLockState(false)
 		if err != nil {
 			return status, err
@@ -564,7 +568,7 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 		}
 		return idx.saveNativeSnapshotPreparedWithCommandWALIntentContext(ctx, replay)
 	}
-	if idx.needsNativeFullSnapshotAutoPersist() {
+	if needsFullSnapshot {
 		return idx.saveNativeSnapshotWithCoverageLockedAndCommandWALIntentContext(ctx, replay)
 	}
 	if owner == nil {
@@ -1559,6 +1563,17 @@ func (idx *columnGraphPartitionLiveCarrier) needsNativeAutoPersist() bool {
 	return idx.dirtyMeta || (idx.mutationSeq != 0 && (idx.persistedEpoch == 0 || idx.persistedSnapshotDirty))
 }
 
+func (idx *columnGraphPartitionLiveCarrier) needsNativeAutoPersistContext(ctx context.Context) (bool, error) {
+	if idx == nil {
+		return false, nil
+	}
+	if err := tryRWMutexRLockWithContext(ctx, &idx.mu); err != nil {
+		return false, err
+	}
+	defer idx.mu.RUnlock()
+	return idx.dirtyMeta || (idx.mutationSeq != 0 && (idx.persistedEpoch == 0 || idx.persistedSnapshotDirty)), nil
+}
+
 func (idx *columnGraphPartitionLiveCarrier) needsNativeAutoPersistNonBlocking() bool {
 	if idx == nil {
 		return false
@@ -1577,6 +1592,17 @@ func (idx *columnGraphPartitionLiveCarrier) needsNativeFullSnapshotAutoPersist()
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	return idx.fullSnapshotBaseEpoch != 0 && idx.mutationSeq != 0
+}
+
+func (idx *columnGraphPartitionLiveCarrier) needsNativeFullSnapshotAutoPersistContext(ctx context.Context) (bool, error) {
+	if idx == nil {
+		return false, nil
+	}
+	if err := tryRWMutexRLockWithContext(ctx, &idx.mu); err != nil {
+		return false, err
+	}
+	defer idx.mu.RUnlock()
+	return idx.fullSnapshotBaseEpoch != 0 && idx.mutationSeq != 0, nil
 }
 
 func validateVectorIndexPersistNode(node vectorIndexPersistNode, meta vectorIndexPersistMeta) string {

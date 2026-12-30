@@ -508,6 +508,25 @@ func (coord *collectionSchemaCoordinator) partitionLiveCarrierList() []*columnGr
 	return out
 }
 
+func (coord *collectionSchemaCoordinator) partitionLiveCarrierListContext(ctx context.Context) ([]*columnGraphPartitionLiveCarrier, error) {
+	if coord == nil {
+		return nil, nil
+	}
+	if err := tryRWMutexRLockWithContext(ctx, &coord.partitionLiveMu); err != nil {
+		return nil, err
+	}
+	if len(coord.partitionLiveCarriers) == 0 {
+		coord.partitionLiveMu.RUnlock()
+		return nil, nil
+	}
+	out := make([]*columnGraphPartitionLiveCarrier, 0, len(coord.partitionLiveCarriers))
+	for _, carrier := range coord.partitionLiveCarriers {
+		out = append(out, carrier)
+	}
+	coord.partitionLiveMu.RUnlock()
+	return out, nil
+}
+
 func (coord *collectionSchemaCoordinator) tryPartitionLiveCarrierList() ([]*columnGraphPartitionLiveCarrier, bool) {
 	if coord == nil {
 		return nil, true
@@ -535,6 +554,18 @@ func (coord *collectionSchemaCoordinator) hasPartitionLiveCarrier() bool {
 	has := len(coord.partitionLiveCarriers) != 0
 	coord.partitionLiveMu.RUnlock()
 	return has
+}
+
+func (coord *collectionSchemaCoordinator) hasPartitionLiveCarrierContext(ctx context.Context) (bool, error) {
+	if coord == nil {
+		return false, nil
+	}
+	if err := tryRWMutexRLockWithContext(ctx, &coord.partitionLiveMu); err != nil {
+		return false, err
+	}
+	has := len(coord.partitionLiveCarriers) != 0
+	coord.partitionLiveMu.RUnlock()
+	return has, nil
 }
 
 func (coord *collectionSchemaCoordinator) registerPartitionLiveCarrier(carrier *columnGraphPartitionLiveCarrier) {

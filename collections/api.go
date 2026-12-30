@@ -4979,24 +4979,26 @@ func (m *CollectionManager) FlushAllContext(ctx context.Context) error {
 	var errs []error
 	for _, domain := range domains {
 		if err := domain.waitIndexedAsyncFlushContext(ctx); err != nil {
-			return err
+			errs = append(errs, err)
+			return errors.Join(errs...)
 		}
 		if err := flushCollectionWriteDomainContext(ctx, m.db, domain); err != nil {
-			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-				return err
-			}
 			errs = append(errs, err)
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return errors.Join(errs...)
+			}
 		}
 	}
 	for _, collection := range collections {
 		if err := ctx.Err(); err != nil {
-			return err
+			errs = append(errs, err)
+			return errors.Join(errs...)
 		}
 		if err := collection.persistDirtyNativeVectorIndexesContext(ctx); err != nil {
-			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-				return err
-			}
 			errs = append(errs, err)
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return errors.Join(errs...)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -5341,12 +5343,13 @@ func (c *Collection) scheduleIndexedAsyncFlush(domain *collectionWriteDomain) bo
 		return true
 	}
 	if !domain.beginIndexedAsyncFlush() {
-		if !c.db.CommandWALEnabled() && domain.indexedSyncDrainPending() {
+		if !c.db.CommandWALEnabled() {
 			domain.indexedAsyncFlushDeferred = true
-			// Recheck drain waiters after setting deferred=true while still
-			// holding domain.mu: if the last waiter just exited and scanned
-			// this domain before we recorded deferred=true, start now.
-			if !domain.indexedSyncDrainPending() && domain.beginIndexedAsyncFlush() {
+			// Recheck after setting deferred=true while still holding
+			// domain.mu: if the last sync drain waiter dropped OR the
+			// previously running worker just cleared indexedAsyncRun before we
+			// recorded deferred=true, start immediately instead of stranding.
+			if domain.beginIndexedAsyncFlush() {
 				domain.indexedAsyncFlushDeferred = false
 				goto startAsyncFlush
 			}
@@ -5363,6 +5366,12 @@ startAsyncFlush:
 			err = flushCollectionWriteDomainAsync(db, domain)
 		})
 		domain.finishIndexedAsyncFlush(err)
+		// If a sync drain release or scheduler raced worker exit while
+		// indexedAsyncRun was still true and left indexedAsyncFlushDeferred set,
+		// retry scheduling now that indexedAsyncRun has been cleared.
+		if err == nil && !db.CommandWALEnabled() && !db.IsClosing() && !domain.indexedSyncDrainPending() {
+			collectionForWriteDomainPublication(db, domain).startDeferredIndexedAsyncFlush()
+		}
 	}()
 	return true
 }
@@ -6074,6 +6083,17 @@ func (m *CollectionManager) unregisterCollectionHandle(collection *Collection) {
 	m.collectionsMu.Lock()
 	defer m.collectionsMu.Unlock()
 	delete(m.collections, collection)
+}
+
+func (m *CollectionManager) tryUnregisterCollectionHandleNonBlocking(collection *Collection) {
+	if m == nil || collection == nil {
+		return
+	}
+	if !m.collectionsMu.TryLock() {
+		return
+	}
+	delete(m.collections, collection)
+	m.collectionsMu.Unlock()
 }
 
 func (m *CollectionManager) openCollectionFromWriteDomainCache(name string) (*Collection, bool) {
@@ -8748,12 +8768,20 @@ func (c *Collection) flushBufferedWritesWithRawPublishStateAndCoverageContext(ct
 		if _, err := domain.waitIndexedPrepareFreezeLockedContext(ctx); err != nil {
 			return err
 		}
-		if domain.indexedAsyncFlushRunning() {
+		running, runErr := domain.indexedAsyncFlushRunningContext(ctx)
+		if runErr != nil {
+			domain.mu.Unlock()
+			return runErr
+		}
+		if running {
 			domain.mu.Unlock()
 			continue
 		}
 		if domain.catalog != nil {
-			c.catalogMu.Lock()
+			if err := tryRWMutexLockWithContext(ctx, &c.catalogMu); err != nil {
+				domain.mu.Unlock()
+				return err
+			}
 			if c.catalog == nil {
 				c.catalog = domain.catalog
 			}

@@ -402,6 +402,14 @@ type typedColumnL0BufferState struct {
 	batches       []bufferedColumnarBatch
 	bufferedRows  int
 	bufferedBytes int64
+	// retryBatches, retryRows, and retryBytes are guarded exclusively by
+	// flushMu so failed/canceled flushes preserve batches without ever
+	// acquiring state.mu.
+	retryBatches     []bufferedColumnarBatch
+	retryRows        int
+	retryBytes       int64
+	retryRowsAtomic  atomic.Int64
+	retryBytesAtomic atomic.Int64
 	// uncommittedRows is the single atomic count of all buffered and in-flight
 	// rows that have not yet been durably committed, permanently rejected, or
 	// discarded on collection drop. Keeping queued, in-flight, and requeued
@@ -464,10 +472,29 @@ func typedColumnL0BufferKeyFor(c *Collection) (typedColumnL0BufferKey, bool) {
 	return typedColumnL0BufferKey{db: c.db, name: name}, true
 }
 
-func getTypedColumnL0BufferState(c *Collection, create bool) *typedColumnL0BufferState {
+func lookupTypedColumnL0BufferState(c *Collection) *typedColumnL0BufferState {
 	key, ok := typedColumnL0BufferKeyFor(c)
 	if !ok {
 		return nil
+	}
+	existing, loaded := typedColumnL0Buffers.Load(key)
+	if !loaded {
+		return nil
+	}
+	state := existing.(*typedColumnL0BufferState)
+	state.ensureHooks()
+	return state
+}
+
+func getTypedColumnL0BufferState(c *Collection, create bool) *typedColumnL0BufferState {
+	state, _ := getTypedColumnL0BufferStateContext(context.Background(), c, create)
+	return state
+}
+
+func getTypedColumnL0BufferStateContext(ctx context.Context, c *Collection, create bool) (*typedColumnL0BufferState, error) {
+	key, ok := typedColumnL0BufferKeyFor(c)
+	if !ok {
+		return nil, nil
 	}
 	if existing, loaded := typedColumnL0Buffers.Load(key); loaded {
 		state := existing.(*typedColumnL0BufferState)
@@ -478,16 +505,18 @@ func getTypedColumnL0BufferState(c *Collection, create bool) *typedColumnL0Buffe
 		// Keep state.collection pointing at a live unrestricted handle if the
 		// previously recorded handle belongs to a closing manager.
 		if c != nil && !c.RLSEnabled() && (c.manager == nil || !c.manager.isClosing()) {
-			state.mu.Lock()
+			if err := tryMutexLockWithContext(ctx, &state.mu); err != nil {
+				return nil, err
+			}
 			if state.collection == nil || (state.collection.manager != nil && state.collection.manager.isClosing()) {
 				state.collection = c
 			}
 			state.mu.Unlock()
 		}
-		return state
+		return state, nil
 	}
 	if !create {
-		return nil
+		return nil, nil
 	}
 	created := &typedColumnL0BufferState{
 		db:         key.db,
@@ -497,7 +526,7 @@ func getTypedColumnL0BufferState(c *Collection, create bool) *typedColumnL0Buffe
 	actual, _ := typedColumnL0Buffers.LoadOrStore(key, created)
 	state := actual.(*typedColumnL0BufferState)
 	state.ensureHooks()
-	return state
+	return state, nil
 }
 
 func (s *typedColumnL0BufferState) hasUncommittedWork() bool {
@@ -538,7 +567,7 @@ func (s *typedColumnL0BufferState) ensureHooks() {
 					if col == nil {
 						return nil
 					}
-					_, err := col.flushColumnarBufferWithContext(ctx)
+					_, err := col.flushColumnarBufferStateWithContext(ctx, s)
 					return err
 				},
 			}
@@ -560,7 +589,7 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 	s.flushMu.Lock()
 	s.mu.Lock()
 	alreadyClosed := s.closed.Swap(true)
-	hasPending := s.bufferedRows > 0
+	hasPending := s.bufferedRows > 0 || s.retryRows > 0
 	col := s.collection
 	s.mu.Unlock()
 	if alreadyClosed && !hasPending {
@@ -655,6 +684,11 @@ func (m *CollectionManager) finishRetireColumnarBufferForDrop(name string, state
 		return
 	}
 	state.flushMu.Lock()
+	state.retryBatches = nil
+	state.retryRows = 0
+	state.retryBytes = 0
+	state.retryRowsAtomic.Store(0)
+	state.retryBytesAtomic.Store(0)
 	state.mu.Lock()
 	state.closed.Store(true)
 	state.batches = nil
@@ -878,9 +912,31 @@ func (c *Collection) flushColumnarBufferWithContext(ctx context.Context) (TypedC
 	if err := ctx.Err(); err != nil {
 		return TypedColumnL0BufferFlushStats{}, err
 	}
-	state := getTypedColumnL0BufferState(c, false)
+	state, err := getTypedColumnL0BufferStateContext(ctx, c, false)
+	if err != nil {
+		return TypedColumnL0BufferFlushStats{}, err
+	}
+	return c.flushColumnarBufferStateWithContext(ctx, state)
+}
+
+func (c *Collection) flushColumnarBufferStateWithContext(ctx context.Context, state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, error) {
+	if c == nil {
+		return TypedColumnL0BufferFlushStats{}, errCollectionNil
+	}
 	if state == nil || !state.hasUncommittedWork() {
 		return TypedColumnL0BufferFlushStats{}, nil
+	}
+	if ctx == nil || ctx.Done() == nil {
+		state.flushMu.Lock()
+		res, cleanup, err := c.flushColumnarBufferLocked(state)
+		state.flushMu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+		return res, err
+	}
+	if err := ctx.Err(); err != nil {
+		return TypedColumnL0BufferFlushStats{}, err
 	}
 	if !state.flushMu.TryLock() {
 		ticker := time.NewTicker(time.Millisecond)
@@ -910,24 +966,65 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 }
 
 func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, func(), error) {
-	if err := tryMutexLockWithContext(ctx, &state.mu); err != nil {
-		return TypedColumnL0BufferFlushStats{}, nil, err
+	var batches []bufferedColumnarBatch
+	var totalRows int
+	var totalBytes int64
+	if len(state.retryBatches) > 0 {
+		batches = state.retryBatches
+		totalRows = state.retryRows
+		totalBytes = state.retryBytes
+		state.retryBatches = nil
+		state.retryRows = 0
+		state.retryBytes = 0
+		state.retryRowsAtomic.Store(0)
+		state.retryBytesAtomic.Store(0)
 	}
-	if len(state.batches) == 0 {
+	var flusher *Collection
+	if len(batches) == 0 {
+		if err := tryMutexLockWithContext(ctx, &state.mu); err != nil {
+			return TypedColumnL0BufferFlushStats{}, nil, err
+		}
+		if len(state.batches) == 0 {
+			state.mu.Unlock()
+			return TypedColumnL0BufferFlushStats{}, nil, nil
+		}
+		batches = state.batches
+		totalRows = state.bufferedRows
+		totalBytes = state.bufferedBytes
+		flusher = state.collection
+		state.batches = nil
+		state.bufferedRows = 0
+		state.bufferedBytes = 0
 		state.mu.Unlock()
-		return TypedColumnL0BufferFlushStats{}, nil, nil
+	} else if ctx == nil || ctx.Done() == nil {
+		state.mu.Lock()
+		if len(state.batches) > 0 {
+			batches = append(batches, state.batches...)
+			totalRows += state.bufferedRows
+			totalBytes += state.bufferedBytes
+			state.batches = nil
+			state.bufferedRows = 0
+			state.bufferedBytes = 0
+		}
+		flusher = state.collection
+		state.mu.Unlock()
+	} else if state.mu.TryLock() {
+		if len(state.batches) > 0 {
+			batches = append(batches, state.batches...)
+			totalRows += state.bufferedRows
+			totalBytes += state.bufferedBytes
+			state.batches = nil
+			state.bufferedRows = 0
+			state.bufferedBytes = 0
+		}
+		flusher = state.collection
+		state.mu.Unlock()
+	} else {
+		flusher = c
 	}
-	batches := state.batches
-	totalRows := state.bufferedRows
-	totalBytes := state.bufferedBytes
-	flusher := state.collection
-	state.batches = nil
-	state.bufferedRows = 0
-	state.bufferedBytes = 0
 	// Keep all claimed rows accounted for in uncommittedRows across claim,
 	// in-flight InsertBatch, and any requeue on transient/canceled error;
 	// subtract only rows that durably commit or are permanently dropped.
-	state.mu.Unlock()
 	settledRows := 0
 	defer func() {
 		if settledRows > 0 {
@@ -1090,6 +1187,9 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 	}, closeTempMgr, errors.Join(batchErrs...)
 }
 
+// requeueColumnarBatches preserves failed or canceled batches under the
+// caller's already-held flushMu without acquiring state.mu so cancellation
+// never blocks behind a concurrent writer holding state.mu.
 func requeueColumnarBatches(state *typedColumnL0BufferState, retry []bufferedColumnarBatch) {
 	if state == nil || len(retry) == 0 {
 		return
@@ -1100,11 +1200,11 @@ func requeueColumnarBatches(state *typedColumnL0BufferState, retry []bufferedCol
 		rows += len(b.docs)
 		totalBytes += b.bytes
 	}
-	state.mu.Lock()
-	state.batches = append(retry, state.batches...)
-	state.bufferedRows += rows
-	state.bufferedBytes += totalBytes
-	state.mu.Unlock()
+	state.retryBatches = append(retry, state.retryBatches...)
+	state.retryRows += rows
+	state.retryBytes += totalBytes
+	state.retryRowsAtomic.Store(int64(state.retryRows))
+	state.retryBytesAtomic.Store(state.retryBytes)
 }
 
 func isPermanentColumnarBatchError(err error) bool {
@@ -1162,8 +1262,8 @@ func (c *Collection) ColumnarBufferStats() TypedColumnL0BufferStats {
 		return out
 	}
 	state.mu.Lock()
-	out.BufferedRows = state.bufferedRows
-	out.BufferedBytes = state.bufferedBytes
+	out.BufferedRows = state.bufferedRows + int(state.retryRowsAtomic.Load())
+	out.BufferedBytes = state.bufferedBytes + state.retryBytesAtomic.Load()
 	state.mu.Unlock()
 	out.TotalFlushes = state.totalFlushes.Load()
 	out.TotalRowsFlushed = state.totalRowsFlushed.Load()

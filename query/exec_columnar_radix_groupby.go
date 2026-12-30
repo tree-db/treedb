@@ -20601,6 +20601,18 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	return rows, used, enough, err
 }
 
+func radixPhase1NeedsScratch(plan *radixGroupByPlan, isSampled bool) bool {
+	if plan == nil {
+		return false
+	}
+	for i := 0; i < plan.numIntKeys; i++ {
+		if plan.intKeys[i].isComputed() {
+			return true
+		}
+	}
+	return (!isSampled && plan.supportsLocalPreAgg) || plan.dictPreAggStr || plan.hasStrKey
+}
+
 func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 	ctx context.Context,
 	plan *radixGroupByPlan,
@@ -20756,11 +20768,13 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 	}
 
 	// Reserve a bounded slice of the Phase-1 budget for worker pre-aggregation
-	// buffers (dictCounts, dictAggs, dictGen/Active/Hashes, localPreAgg) BEFORE
-	// fitting either zero-copy or compact staging so live pre-agg buffers and
-	// oversized admissions cannot together exceed maxMem.
+	// buffers (dictCounts, dictAggs, dictGen/Active/Hashes, localPreAgg,
+	// computed-key LUTs) BEFORE fitting either zero-copy or compact staging so
+	// live pre-agg buffers and oversized admissions cannot together exceed maxMem.
+	// Skip the reserve when the plan and pass have no consumers (e.g. a sampled
+	// plain-integer GROUP BY where local pre-aggregation is disabled).
 	var preAggMemCap int64
-	if maxMem > 0 && allowOptionalDictReserve {
+	if maxMem > 0 && allowOptionalDictReserve && radixPhase1NeedsScratch(plan, isSampled) {
 		preAggMemCap = maxMem / 8
 		remForPreAgg := maxMem - dictPinCap - selMemCap - lutMemCap
 		if remForPreAgg < 0 {

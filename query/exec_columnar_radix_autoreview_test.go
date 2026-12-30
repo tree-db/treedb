@@ -4889,3 +4889,35 @@ func TestRadixGrowthPeakAndSpillHysteresis(t *testing.T) {
 		t.Fatalf("computed LUT growth under 18KiB failed: hasExtLUT=%v lenVals=%d lenNull=%d", out.hasExtLUT[0], len(wLUT.extractVals[0]), len(wLUT.extractNull[0]))
 	}
 }
+
+func TestRadixPhase1SampledPlainIntSkipsUnusedPreAggReserve(t *testing.T) {
+	// Plain integer GROUP BY has supportsLocalPreAgg=true, hasStrKey=false,
+	// dictPreAggStr=false, and no computed-key LUTs. In a sampled pass
+	// (isSampled=true), local pre-aggregation is disabled, so Phase 1 must not
+	// deduct an unused maxMem/8 preAggMemCap from the staging/spill budget.
+	plainInt := &radixGroupByPlan{
+		numIntKeys:          1,
+		supportsLocalPreAgg: true,
+	}
+	if radixPhase1NeedsScratch(plainInt, true) {
+		t.Fatalf("sampled plain-integer plan should skip unused Phase-1 scratch reserve")
+	}
+	if !radixPhase1NeedsScratch(plainInt, false) {
+		t.Fatalf("unsampled plain-integer plan with local pre-agg should retain Phase-1 scratch reserve")
+	}
+	strPlan := &radixGroupByPlan{hasStrKey: true}
+	if !radixPhase1NeedsScratch(strPlan, true) {
+		t.Fatalf("sampled string-key plan must retain Phase-1 scratch reserve")
+	}
+	dictPreAgg := &radixGroupByPlan{dictPreAggStr: true}
+	if !radixPhase1NeedsScratch(dictPreAgg, true) {
+		t.Fatalf("sampled dictPreAggStr plan must retain Phase-1 scratch reserve")
+	}
+	computedInt := &radixGroupByPlan{
+		numIntKeys: 1,
+		intKeys:    [2]radixIntKeySource{{isExtract: true}},
+	}
+	if !radixPhase1NeedsScratch(computedInt, true) {
+		t.Fatalf("sampled computed-key LUT plan must retain Phase-1 scratch reserve")
+	}
+}

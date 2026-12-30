@@ -312,6 +312,7 @@ type columnPartLookaheadPrefetcher struct {
 	budget           columnLookaheadPrefetchBudget
 	projectedCols    []string
 	includeDict      bool
+	lightDictCols    map[string]struct{}
 	enableStage2     bool
 	cleanRootDir     string
 	allowHeaderCache bool
@@ -830,6 +831,7 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2ClaimedWithHeader(slot i
 		p.allowHeaderCache,
 		cachedSnap,
 		true,
+		p.lightDictCols,
 		rangesBuf[:0],
 	)
 	if len(ranges) == 0 {

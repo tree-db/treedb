@@ -3816,6 +3816,17 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				cleanRootDir,
 				allowHeaderMetaCache,
 			)
+			if scanPrefetcher != nil && len(dictLightReqs) > 0 && len(dictModes) > 0 {
+				light := make(map[string]struct{}, len(dictLightReqs))
+				for colName, req := range dictLightReqs {
+					if req == ProjectedDictLengthsOnly || req == ProjectedDictEmptyOnly {
+						light[colName] = struct{}{}
+					}
+				}
+				if len(light) > 0 {
+					scanPrefetcher.lightDictCols = light
+				}
+			}
 		}
 		for w := 0; w < workers; w++ {
 			var initialWS *projectedWorkerState

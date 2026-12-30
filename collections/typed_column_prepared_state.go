@@ -1012,11 +1012,13 @@ func buildTypedColumnPreparedColumnState(plan typedColumnPreparedColumnPlan, col
 	if offset != sectionEnd {
 		return nil, diag, fmt.Errorf("collections: typed-column prepared state column %q consumed=%d section=%d", plan.Definition.Name, offset-section.Offset, section.Length)
 	}
-	if partSel, hasPart, err := typedColumnBuildPartRowSelectionFromBlocks(state.BlockPlans); err != nil {
-		return nil, diag, err
-	} else if hasPart {
-		state.PartSelection = partSel
-		state.HasPartSelection = true
+	if plan.Definition.Type != "bool" {
+		if partSel, hasPart, err := typedColumnBuildPartRowSelectionFromBlocks(state.BlockPlans); err != nil {
+			return nil, diag, err
+		} else if hasPart {
+			state.PartSelection = partSel
+			state.HasPartSelection = true
+		}
 	}
 	return state, diag, nil
 }
@@ -1288,13 +1290,17 @@ func typedColumnApplyPreparedInt64Pruning(part *typedColumnPreparedPartState, re
 		oldNonEmpty := !block.CandidateSelection.IsEmpty()
 		var newSelection typedcolumn.RowSelection
 		if hasNextPartSel {
-			// ProjectBlock returns owned, non-aliasing slices so stored per-block
-			// selections never alias caller scratch across blocks.
-			projected, err := nextPartSel.ProjectBlock(block.Descriptor.FirstRow, block.Descriptor.RowCount)
-			if err != nil {
-				return err
+			if block.CandidateSelection.IsAll() {
+				newSelection = candidate.Selection
+			} else {
+				// ProjectBlock returns owned, non-aliasing slices so stored per-block
+				// selections never alias caller scratch across blocks.
+				projected, err := nextPartSel.ProjectBlock(block.Descriptor.FirstRow, block.Descriptor.RowCount)
+				if err != nil {
+					return err
+				}
+				newSelection = projected
 			}
-			newSelection = projected
 		} else {
 			newSelection = candidate.Selection
 			if oldNonEmpty && !block.CandidateSelection.IsAll() {

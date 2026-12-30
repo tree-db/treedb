@@ -916,17 +916,6 @@ func (s *TypedColumnInt64PredicateAggregateSession) scanPreparedAggregateColumnS
 		if preparedColumn.Int64PruningReady && !block.CandidateSelection.IsAll() {
 			recordTypedColumnInt64PruningBlock(&result.Diagnostics, block.CandidateSelection.Count())
 		}
-		if preparedColumn.HasPartSelection {
-			hasAny, err := preparedColumn.PartSelection.HasAnyInBlock(block.Descriptor.FirstRow, block.Descriptor.RowCount)
-			if err != nil {
-				return false, err
-			}
-			if !hasAny {
-				result.Diagnostics.BlocksPruned++
-				recordTypedColumnSelectionDiagnostics(&result.Diagnostics, block.CandidateSelection)
-				continue
-			}
-		}
 		if block.CandidateSelection.IsEmpty() {
 			result.Diagnostics.BlocksPruned++
 			recordTypedColumnSelectionDiagnostics(&result.Diagnostics, block.CandidateSelection)

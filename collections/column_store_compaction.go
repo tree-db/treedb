@@ -397,6 +397,49 @@ func canonicalCompactionTypedColumnCompression(raw ColumnStoreTypedColumnCompres
 	return canonicalColumnStoreTypedColumnCompression("typed_column_compression", raw)
 }
 
+func applyColumnStoreCompactionCompressionDefaults(cfg ColumnStoreConfig, opts *ColumnStoreCompactOptions) {
+	if opts == nil {
+		return
+	}
+	effectiveBalanceProfile := cfg.BalanceProfile
+	effectiveGoal := cfg.CompressionGoal
+	if opts.OverrideBalanceProfile || opts.BalanceProfile != CompressionBalanceAuto {
+		effectiveBalanceProfile = opts.BalanceProfile
+		effectiveGoal = CompressionGoalAuto
+	} else if opts.CompressionGoal != CompressionGoalAuto {
+		effectiveGoal = opts.CompressionGoal
+		effectiveBalanceProfile = CompressionBalanceAuto
+	} else if opts.AutoCodecProfile != "" {
+		effectiveBalanceProfile = CompressionBalanceAuto
+		effectiveGoal = CompressionGoalAuto
+	}
+	if opts.BalanceProfile == CompressionBalanceOff || opts.CompressionGoal == CompressionGoalOff {
+		opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+	} else if opts.TypedColumnCompression == "" {
+		if effectiveBalanceProfile == CompressionBalanceOff || effectiveGoal == CompressionGoalOff {
+			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+		} else if opts.OverrideBalanceProfile && opts.BalanceProfile == CompressionBalanceAuto {
+			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+		} else if opts.AutoCodecProfile != "" {
+			if cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
+				cfg.CompressionPolicy == TypedColumnTieredAutoCodec ||
+				cfg.BalanceProfile != CompressionBalanceAuto ||
+				cfg.CompressionGoal != CompressionGoalAuto {
+				opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+			}
+		} else if effectiveBalanceProfile != CompressionBalanceAuto || effectiveGoal != CompressionGoalAuto {
+			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+		} else {
+			switch cfg.CompressionPolicy {
+			case TypedColumnTieredCompression:
+				opts.TypedColumnCompression = TypedColumnCompressionZSTD
+			case TypedColumnTieredAutoCodec:
+				opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+			}
+		}
+	}
+}
+
 func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCompactOptions) (ColumnStoreCompactStats, error) {
 	return c.columnStoreCompactWithPublishLock(ctx, opts, 0)
 }
@@ -429,43 +472,7 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 	if opts.CompressionGoal != CompressionGoalAuto && opts.AutoCodecProfile != "" {
 		return stats, fmt.Errorf("collections: conflicting compaction overrides: compression_goal=%s and auto_codec_profile=%q cannot both be set", opts.CompressionGoal, opts.AutoCodecProfile)
 	}
-	effectiveBalanceProfile := state.cfg.BalanceProfile
-	effectiveGoal := state.cfg.CompressionGoal
-	if opts.OverrideBalanceProfile || opts.BalanceProfile != CompressionBalanceAuto {
-		effectiveBalanceProfile = opts.BalanceProfile
-		effectiveGoal = CompressionGoalAuto
-	} else if opts.CompressionGoal != CompressionGoalAuto {
-		effectiveGoal = opts.CompressionGoal
-		effectiveBalanceProfile = CompressionBalanceAuto
-	} else if opts.AutoCodecProfile != "" {
-		effectiveBalanceProfile = CompressionBalanceAuto
-		effectiveGoal = CompressionGoalAuto
-	}
-	if opts.BalanceProfile == CompressionBalanceOff || opts.CompressionGoal == CompressionGoalOff {
-		opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
-	} else if opts.TypedColumnCompression == "" {
-		if effectiveBalanceProfile == CompressionBalanceOff || effectiveGoal == CompressionGoalOff {
-			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
-		} else if opts.OverrideBalanceProfile && opts.BalanceProfile == CompressionBalanceAuto {
-			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
-		} else if opts.AutoCodecProfile != "" {
-			if state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
-				state.cfg.CompressionPolicy == TypedColumnTieredAutoCodec ||
-				state.cfg.BalanceProfile != CompressionBalanceAuto ||
-				state.cfg.CompressionGoal != CompressionGoalAuto {
-				opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
-			}
-		} else if effectiveBalanceProfile != CompressionBalanceAuto || effectiveGoal != CompressionGoalAuto {
-			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
-		} else {
-			switch state.cfg.CompressionPolicy {
-			case TypedColumnTieredCompression:
-				opts.TypedColumnCompression = TypedColumnCompressionZSTD
-			case TypedColumnTieredAutoCodec:
-				opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
-			}
-		}
-	}
+	applyColumnStoreCompactionCompressionDefaults(state.cfg, &opts)
 
 	var preEvolGens map[uint64]bool
 	hasPreEvolParts := false
@@ -491,14 +498,25 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 				return gsStats, err
 			}
 		}
-		windows, hasMutation, err := c.planInsertOnlyCompactionMergeWindowsForState(state, opts)
+		windows, blockedRecompress, hasMutation, err := c.planInsertOnlyCompactionMergeWindowsForStateWithBlocked(state, opts)
 		if err != nil {
 			return stats, err
 		}
 		if !hasMutation {
 			closeState()
 			closeState = nil
-			return c.columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx, windows, opts, stats, mutationLockTimeout)
+			mergeStats, mergeErr := c.columnStoreCompactInsertOnlyMergeWithLockTimeout(ctx, windows, opts, stats, mutationLockTimeout)
+			if mergeErr != nil {
+				return mergeStats, mergeErr
+			}
+			if len(blockedRecompress) > 0 {
+				maxMem := opts.WindowMemoryBudgetBytes
+				if maxMem <= 0 {
+					maxMem = resolveGlobalSortRawAutoTotalBudgetBytes()
+				}
+				return mergeStats, formatInsertOnlyBlockedRecompressError(blockedRecompress, maxMem)
+			}
+			return mergeStats, nil
 		}
 	}
 

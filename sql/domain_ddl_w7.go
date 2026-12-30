@@ -818,13 +818,20 @@ func evalVectorDomainCastValue(v query.Value, domainName string, dims int) (quer
 		if dims > 0 && len(v.Elems) != dims {
 			return query.Value{}, typeErr("22000", "domain %s requires %d vector dimensions (got %d)", domainName, dims, len(v.Elems))
 		}
-		for _, el := range v.Elems {
+		elems := make([]query.Value, len(v.Elems))
+		for i, el := range v.Elems {
 			f, ok := el.AsFloat64()
 			if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
 				return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "domain %s requires finite numeric vector elements", domainName)
 			}
+			f32 := float32(f)
+			f64 := float64(f32)
+			if math.IsNaN(f64) || math.IsInf(f64, 0) {
+				return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "domain %s requires finite float32 vector elements", domainName)
+			}
+			elems[i] = query.Float64Value(f64)
 		}
-		return v, nil
+		return query.ArrayValue(elems), nil
 	case query.KindString, query.KindBytes:
 		vec, err := parseFloat32VectorJSON(string(v.Bytes))
 		if err != nil {
@@ -1087,6 +1094,65 @@ func evalDomainDefaultAndValidate(ut *persistedUserType, sc collections.RowColum
 	return evalDomainDefaultAndValidateContext(context.Background(), ut, sc, mgr)
 }
 
+func evalExprToDomainRowValueContext(ctx context.Context, expr Expr, params []ParamValue, ut *persistedUserType, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
+	if ut != nil && ut.Kind == UserTypeDomain && sc.Type == collections.RowColFloat32Vector {
+		if pe, ok := expr.(*ParamExpr); ok {
+			if pe.Index < 0 || pe.Index >= len(params) {
+				return collections.RowValue{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, pe.Index+1)
+			}
+			if params[pe.Index].IsVec {
+				if params[pe.Index].Vec == nil {
+					rv := collections.RowNull()
+					if err := validateRowValueForDomainContext(ctx, ut, rv); err != nil {
+						return collections.RowValue{}, err
+					}
+					if !sc.Nullable {
+						return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", sc.Name)
+					}
+					return rv, nil
+				}
+				return coerceRowValueForDomainContext(ctx, ut, sc, collections.RowFloat32Vector(params[pe.Index].Vec))
+			}
+		}
+		v, err := evalDMLExprContext(ctx, expr, params, mgr)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		if v.IsNullOrMissing() {
+			rv := collections.RowNull()
+			if err := validateRowValueForDomainContext(ctx, ut, rv); err != nil {
+				return collections.RowValue{}, err
+			}
+			if !sc.Nullable {
+				return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", sc.Name)
+			}
+			return rv, nil
+		}
+		coerced, err := evalVectorDomainCastValue(v, ut.Name, ut.BaseVectorDims)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		vec := make([]float32, len(coerced.Elems))
+		for i, el := range coerced.Elems {
+			f, _ := el.AsFloat64()
+			vec[i] = float32(f)
+		}
+		rv := collections.RowFloat32Vector(vec)
+		if err := validateRowValueForDomainContext(ctx, ut, rv); err != nil {
+			return collections.RowValue{}, err
+		}
+		return rv, nil
+	}
+	rv, err := evalExprToRowValueContext(ctx, expr, params, sc, mgr)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	if ut != nil && ut.Kind == UserTypeDomain {
+		return coerceRowValueForDomainContext(ctx, ut, sc, rv)
+	}
+	return rv, nil
+}
+
 func evalDomainDefaultAndValidateContext(ctx context.Context, ut *persistedUserType, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	defSQL := effectiveDomainDefaultExpr(ut)
 	if defSQL == "" {
@@ -1100,15 +1166,7 @@ func evalDomainDefaultAndValidateContext(ctx context.Context, ut *persistedUserT
 	if err != nil {
 		return collections.RowValue{}, err
 	}
-	rv, err := evalExprToRowValueContext(ctx, expr, nil, sc, mgr)
-	if err != nil {
-		return collections.RowValue{}, err
-	}
-	rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
-	if err != nil {
-		return collections.RowValue{}, err
-	}
-	return rv, nil
+	return evalExprToDomainRowValueContext(ctx, expr, nil, ut, sc, mgr)
 }
 
 func coerceJSONDocUserTypeValue(ut *persistedUserType, val any, present bool, mgr *collections.CollectionManager) (any, bool, error) {

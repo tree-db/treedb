@@ -772,6 +772,7 @@ type mappedSQLColumnType struct {
 	colType       collections.ColumnStoreValueType
 	isJSON        bool
 	isVector      bool
+	vectorDims    int
 	arrayElemType string
 }
 
@@ -829,9 +830,10 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 		}, nil
 	case "VECTOR":
 		return mappedSQLColumnType{
-			rowType:  collections.RowColFloat32Vector,
-			colType:  collections.ColumnStoreValueFloat32Vector,
-			isVector: true,
+			rowType:    collections.RowColFloat32Vector,
+			colType:    collections.ColumnStoreValueFloat32Vector,
+			isVector:   true,
+			vectorDims: col.VectorDims,
 		}, nil
 	default:
 		return mappedSQLColumnType{}, fmt.Errorf("treedb/sql: unsupported column type %q for column %q", col.TypeName, col.Name)
@@ -1673,6 +1675,9 @@ func buildCreateTableMetaWithProfile(
 			}
 			if mc.isVector {
 				dim := col.VectorDims
+				if dim == 0 {
+					dim = mc.vectorDims
+				}
 				if hasVectorDim {
 					usedVectorDim = true
 				}

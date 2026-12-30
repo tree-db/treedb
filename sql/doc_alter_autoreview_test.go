@@ -2899,3 +2899,61 @@ func TestDocAlter_SameTxTemplateV1BackfillUniqueIndexOnConflictAndReturning(t *t
 		t.Fatalf("tx.Commit: %v", err)
 	}
 }
+
+func TestVectorDomain_Autoreview6557045534(t *testing.T) {
+	db, _ := openCachedLeafLogSQLDB(t)
+	ctx := context.Background()
+
+	// 1. Null element in JSON-text vector domain cast must be rejected.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN vec2_ar AS VECTOR(2)`); err != nil {
+		t.Fatalf("CREATE DOMAIN vec2_ar: %v", err)
+	}
+	var dummy any
+	if err := db.QueryRowContext(ctx, `SELECT CAST('[1,null]' AS vec2_ar)`).Scan(&dummy); err == nil {
+		t.Fatalf("CAST('[1,null]' AS vec2_ar) succeeded (%v), want error", dummy)
+	}
+
+	// 2. Float32 overflow (1e39) must be rejected for BOTH native array and JSON text.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN vec1_ar AS VECTOR(1)`); err != nil {
+		t.Fatalf("CREATE DOMAIN vec1_ar: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT CAST(ARRAY[1e39] AS vec1_ar)`).Scan(&dummy); err == nil {
+		t.Fatalf("CAST(ARRAY[1e39] AS vec1_ar) succeeded (%v), want error", dummy)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT CAST('[1e39]' AS vec1_ar)`).Scan(&dummy); err == nil {
+		t.Fatalf("CAST('[1e39]' AS vec1_ar) succeeded (%v), want error", dummy)
+	}
+
+	// 3. Typed column table inherits domain vector dimension and rejects conflicting vector_dim.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN vec3_ar AS VECTOR(3)`); err != nil {
+		t.Fatalf("CREATE DOMAIN vec3_ar: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t_vec3_col (id INT, v vec3_ar) ENGINE = column`); err != nil {
+		t.Fatalf("CREATE TABLE t_vec3_col without redundant vector_dim failed: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t_vec3_conflict (id INT, v vec3_ar) ENGINE = column WITH (vector_dim = 4)`); err == nil {
+		t.Fatalf("CREATE TABLE with conflicting vector_dim=4 on vec3_ar succeeded, want error")
+	}
+
+	// 4. Row-schema INSERT coerces JSON-text vector domain inputs for BOTH explicit
+	//    INSERT values and omitted-column JSON-text domain defaults.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN vec2_def_ar AS VECTOR(2) DEFAULT '[1,2]'`); err != nil {
+		t.Fatalf("CREATE DOMAIN vec2_def_ar: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t_vec2_ins (id INT PRIMARY KEY, v vec2_def_ar) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE t_vec2_ins: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_vec2_ins (id, v) VALUES (1, '[3,4]')`); err != nil {
+		t.Fatalf("INSERT explicit JSON-text vector domain value: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_vec2_ins (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT omitted-column JSON-text vector domain default: %v", err)
+	}
+	var cnt int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM t_vec2_ins`).Scan(&cnt); err != nil {
+		t.Fatalf("SELECT COUNT(*) FROM t_vec2_ins: %v", err)
+	}
+	if cnt != 2 {
+		t.Fatalf("t_vec2_ins count = %d, want 2", cnt)
+	}
+}

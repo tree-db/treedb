@@ -405,6 +405,7 @@ type NativeJSONTxn struct {
 	bumpLogicalInstallSeq             func(installed bool)
 	releaseLogicalInstallFence        func()
 	afterCommitNativeFallback         func(logicalInstalled bool)
+	fromMVCCManager                   *CollectionManager
 }
 
 const (
@@ -2130,6 +2131,34 @@ func (t *NativeJSONTxn) GetFrom(name string, id []byte) ([]byte, error) {
 	return t.GetFromInto(name, id, nil)
 }
 
+// TrackReadKeyDependency records a point-read txnhistory dependency for docID
+// in collection name without reading the document payload from storage. Callers
+// use this when an earlier conflict proof already verified that docID has not
+// changed up to this transaction's opening snapshot, so CommitNative still
+// validates the [begin .. commit] window atomically.
+func (t *NativeJSONTxn) TrackReadKeyDependency(name string, docID []byte) error {
+	if t == nil {
+		return backenddb.ErrClosed
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.core == nil {
+		return backenddb.ErrClosed
+	}
+	if t.failure != nil {
+		return t.failure
+	}
+	g := t.binding(name)
+	if g == nil {
+		return backenddb.ErrNativeSemanticUnsupported
+	}
+	if err := t.trackRead(g, docID); err != nil {
+		t.failure = err
+		return err
+	}
+	return nil
+}
+
 // GetFromInto reads one document from collection name into dst[:0], reusing dst
 // when possible while preserving immutability of staged rows. Missing documents
 // return (nil, tree.ErrKeyNotFound).
@@ -3241,6 +3270,37 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	st.committing = native
 	st.commitNativeAttempted = true
 	st.commitNativeLogicalInstalled = false
+	if t.db != nil {
+		if coord := collectionDBSchemaCoordinatorForDB(t.db); coord != nil {
+			if mgrsPtr := coord.nativeManagers.Load(); mgrsPtr != nil {
+				mgrs := *mgrsPtr
+				origin := t.fromMVCCManager
+				if len(mgrs) == 1 {
+					if only := mgrs[0]; only != origin {
+						only.beginNonTxnPrimaryWrite()
+						defer only.endNonTxnPrimaryWrite()
+					}
+				} else if len(mgrs) > 1 {
+					anyBumped := false
+					for _, cm := range mgrs {
+						if cm != origin {
+							cm.beginNonTxnPrimaryWrite()
+							anyBumped = true
+						}
+					}
+					if anyBumped {
+						defer func() {
+							for _, cm := range mgrs {
+								if cm != origin {
+									cm.endNonTxnPrimaryWrite()
+								}
+							}
+						}()
+					}
+				}
+			}
+		}
+	}
 	result, err := t.core.CommitNative(native, intent, sync)
 	if swapPlan != nil && swapPlan.pubResult != nil {
 		*swapPlan.pubResult = result
@@ -3886,6 +3946,7 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.bumpLogicalInstallSeq = nil
 	t.releaseLogicalInstallFence = nil
 	t.afterCommitNativeFallback = nil
+	t.fromMVCCManager = nil
 	t.precomputedPayloadCRC = 0
 	t.hasPrecomputedPayloadCRC = false
 	if cap(t.updatePayloadBuf) > 256<<10 {

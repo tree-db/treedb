@@ -579,6 +579,59 @@ type collectionDBSchemaCoordinators struct {
 	stagingReclaimCleanGen atomic.Uint64
 	sourceMu               sync.Mutex
 	sourceManager          *CollectionManager
+	nativeManagers         atomic.Pointer[[]*CollectionManager]
+}
+
+func (c *collectionDBSchemaCoordinators) registerNativeManager(m *CollectionManager) {
+	if c == nil || m == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var cur []*CollectionManager
+	if p := c.nativeManagers.Load(); p != nil {
+		cur = *p
+	}
+	for _, existing := range cur {
+		if existing == m {
+			return
+		}
+	}
+	next := make([]*CollectionManager, len(cur)+1)
+	copy(next, cur)
+	next[len(cur)] = m
+	c.nativeManagers.Store(&next)
+}
+
+func (c *collectionDBSchemaCoordinators) unregisterNativeManager(m *CollectionManager) {
+	if c == nil || m == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.nativeManagers.Load()
+	if p == nil {
+		return
+	}
+	cur := *p
+	idx := -1
+	for i, existing := range cur {
+		if existing == m {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	if len(cur) == 1 {
+		c.nativeManagers.Store(nil)
+		return
+	}
+	next := make([]*CollectionManager, 0, len(cur)-1)
+	next = append(next, cur[:idx]...)
+	next = append(next, cur[idx+1:]...)
+	c.nativeManagers.Store(&next)
 }
 
 var collectionSchemaCoordinators sync.Map
@@ -725,6 +778,7 @@ func collectionDBSchemaCoordinatorForDB(db *backenddb.DB) *collectionDBSchemaCoo
 			closeErr = errors.Join(closeErr, collection.typedGraphPhysical.closeForDB(db, db.ColumnAssetRootDir(), named.name))
 		}
 		unregisterRelocation()
+		coord.nativeManagers.Store(nil)
 		collectionSchemaCoordinators.Delete(db)
 		return closeErr
 	}); !ok {

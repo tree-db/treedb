@@ -747,18 +747,49 @@ func resolveGlobalSortAutoTargetDesiredParts(maxProcs int) int64 {
 	return desired
 }
 
+// resolveGlobalSortSplitThreshold returns the maximum row count a single
+// global-sort bucket may reach before Phase 3 splits it into targetRows-sized
+// parts.
+//
+// Preserving 1.5x quantile-sampling skew headroom above the automatic ceiling
+// (maxSplit = (maxRows * 3) / 2) is intentional and required: normal quantile
+// sampling variance across sort keys produces buckets moderately above
+// targetRows (e.g. +1..+25%). Clamping splitThreshold to maxRows itself
+// removes all skew headroom when targetRows == maxRows and chops every
+// slightly-heavy bucket into (targetRows, tiny remainder) fragment parts,
+// inflating part counts, multi-core scan waves, and disk size.
 func resolveGlobalSortSplitThreshold(targetRows int, autoTarget bool, cols []ColumnStoreColumn) int {
 	if targetRows <= 0 {
 		return 1
 	}
-	st := (int64(targetRows) * 3) / 2
-	if st < int64(targetRows)+1 {
-		st = int64(targetRows) + 1
+	var st int64
+	if int64(targetRows) > math.MaxInt64/3 {
+		st = math.MaxInt64
+	} else {
+		st = (int64(targetRows) * 3) / 2
+	}
+	if st <= int64(targetRows) {
+		if int64(targetRows) < math.MaxInt64 {
+			st = int64(targetRows) + 1
+		} else {
+			st = math.MaxInt64
+		}
 	}
 	if autoTarget {
 		maxRows := resolveGlobalSortAutoTargetMaxRows(cols)
-		if maxRows > 0 && st > maxRows {
-			st = maxRows
+		if maxRows > 0 {
+			var maxSplit int64
+			if maxRows > math.MaxInt64/3 {
+				maxSplit = math.MaxInt64
+			} else {
+				maxSplit = (maxRows * 3) / 2
+			}
+			if maxSplit <= maxRows && maxRows < math.MaxInt64 {
+				maxSplit = maxRows + 1
+			}
+			if st > maxSplit {
+				st = maxSplit
+			}
 		}
 	}
 	if st < int64(targetRows) {

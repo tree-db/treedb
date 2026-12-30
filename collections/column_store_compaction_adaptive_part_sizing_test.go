@@ -1379,32 +1379,72 @@ func TestResolveGlobalSortSplitThreshold_AutoCeilingClamp(t *testing.T) {
 	medCols := makeAdaptiveSizingTestSchema(10, globalSortAutoTargetMediumStringColsThreshold)
 	narrowCols := makeAdaptiveSizingTestSchema(6, 1)
 
-	// 1. Automatic wide-string target at ceiling clamps splitThreshold to
-	//    globalSortAutoTargetWideStringMaxRows (never 1.5x = 1,179,648).
+	// 1. Automatic wide-string target at ceiling preserves 1.5x quantile-skew
+	//    headroom ((wideTarget * 3) / 2 = 1,179,648) so a bucket slightly above
+	//    wideTarget is not chopped into (wideTarget, tiny tail).
 	wideTarget := int(globalSortAutoTargetWideStringMaxRows)
+	wantWideST := (wideTarget * 3) / 2
 	wideST := resolveGlobalSortSplitThreshold(wideTarget, true, wideCols)
-	if wideST != wideTarget {
-		t.Fatalf("auto wide splitThreshold=%d want %d", wideST, wideTarget)
+	if wideST != wantWideST {
+		t.Fatalf("auto wide splitThreshold=%d want %d", wideST, wantWideST)
 	}
-	if emit := compactSortBucketEmitRows(wideTarget+1, wideST, wideTarget); emit != wideTarget {
-		t.Fatalf("compactSortBucketEmitRows(wideTarget+1)=%d want %d (must split)", emit, wideTarget)
+	if emit := compactSortBucketEmitRows(wideTarget+1, wideST, wideTarget); emit != wideTarget+1 {
+		t.Fatalf("compactSortBucketEmitRows(wideTarget+1)=%d want %d (must not fragment into 1-row tail)", emit, wideTarget+1)
+	}
+	if emit := compactSortBucketEmitRows(wideST, wideST, wideTarget); emit != wideST {
+		t.Fatalf("compactSortBucketEmitRows(wideST)=%d want %d (within 1.5x skew headroom)", emit, wideST)
+	}
+	// 2. A bucket exceeding 1.5x headroom (wideST+1) must still split cleanly.
+	if emit := compactSortBucketEmitRows(wideST+1, wideST, wideTarget); emit != wideTarget {
+		t.Fatalf("compactSortBucketEmitRows(wideST+1)=%d want %d (must split above 1.5x ceiling)", emit, wideTarget)
 	}
 
-	// 2. Automatic medium-string target at ceiling clamps to medium ceiling.
+	// 3. Automatic medium-string target at ceiling preserves 1.5x skew headroom.
 	medTarget := int(globalSortAutoTargetMediumStringMaxRows)
-	if got := resolveGlobalSortSplitThreshold(medTarget, true, medCols); got != medTarget {
-		t.Fatalf("auto med splitThreshold=%d want %d", got, medTarget)
+	wantMedST := (medTarget * 3) / 2
+	medST := resolveGlobalSortSplitThreshold(medTarget, true, medCols)
+	if medST != wantMedST {
+		t.Fatalf("auto med splitThreshold=%d want %d", medST, wantMedST)
+	}
+	if emit := compactSortBucketEmitRows(medTarget+1, medST, medTarget); emit != medTarget+1 {
+		t.Fatalf("compactSortBucketEmitRows(medTarget+1)=%d want %d (must not fragment)", emit, medTarget+1)
+	}
+	if emit := compactSortBucketEmitRows(medST+1, medST, medTarget); emit != medTarget {
+		t.Fatalf("compactSortBucketEmitRows(medST+1)=%d want %d (must split above 1.5x ceiling)", emit, medTarget)
 	}
 
-	// 3. Explicit caller target preserves 1.5x skew headroom even on wide schemas.
-	wantExplicit := (wideTarget * 3) / 2
-	if got := resolveGlobalSortSplitThreshold(wideTarget, false, wideCols); got != wantExplicit {
-		t.Fatalf("explicit wide splitThreshold=%d want %d", got, wantExplicit)
+	// 4. Oversized automatic targets (targetRows > wideMaxRows) still clamp
+	//    splitThreshold down to max(targetRows, (wideMaxRows*3)/2).
+	overMid := wideTarget + 100_000
+	if got := resolveGlobalSortSplitThreshold(overMid, true, wideCols); got != wantWideST {
+		t.Fatalf("auto oversized-mid splitThreshold=%d want %d", got, wantWideST)
+	}
+	overLarge := wideTarget * 2
+	if got := resolveGlobalSortSplitThreshold(overLarge, true, wideCols); got != overLarge {
+		t.Fatalf("auto oversized-large splitThreshold=%d want %d", got, overLarge)
 	}
 
-	// 4. Automatic target well below ceiling preserves 1.5x skew headroom.
+	// 5. Explicit caller targets (autoTarget == false) preserve (targetRows*3)/2
+	//    uncapped even on wide schemas.
+	if got := resolveGlobalSortSplitThreshold(wideTarget, false, wideCols); got != wantWideST {
+		t.Fatalf("explicit wide splitThreshold=%d want %d", got, wantWideST)
+	}
+	wantExplicitLarge := (overLarge * 3) / 2
+	if got := resolveGlobalSortSplitThreshold(overLarge, false, wideCols); got != wantExplicitLarge {
+		t.Fatalf("explicit oversized wide splitThreshold=%d want %d", got, wantExplicitLarge)
+	}
+
+	// 6. Automatic target well below ceiling preserves 1.5x skew headroom.
 	const smallTarget = 256_000
 	if got := resolveGlobalSortSplitThreshold(smallTarget, true, narrowCols); got != (smallTarget*3)/2 {
 		t.Fatalf("auto small splitThreshold=%d want %d", got, (smallTarget*3)/2)
+	}
+
+	// 7. Edge cases: non-positive and tiny targets.
+	if got := resolveGlobalSortSplitThreshold(0, true, wideCols); got != 1 {
+		t.Fatalf("zero target splitThreshold=%d want 1", got)
+	}
+	if got := resolveGlobalSortSplitThreshold(1, true, wideCols); got != 2 {
+		t.Fatalf("tiny target=1 splitThreshold=%d want 2", got)
 	}
 }

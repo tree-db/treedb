@@ -632,6 +632,19 @@ func TestRadixLeadKeyIntervalSample_ColdPartAndGranulePruningAndLazyDictHashes(t
 		if totalGranules > 0 && st.granulesPruned*10 < totalGranules*9 {
 			t.Fatalf("Clustered: granulesPruned=%d/%d want >= 90%% (st=%+v)", st.granulesPruned, totalGranules, st)
 		}
+
+		// Generous MaxScanDocs (above 3*totalRows + probe cap) must preserve
+		// speculative value-set pruning rather than forcing a full input scan.
+		genOpts := qOpts
+		genOpts.MaxScanDocs = int64(parts*granulesPerPart*rowsPerGranule) * 5
+		resGen, telGen, stGen, sawGen := assertUnorderedLimitMatchesFullRef(t, "Clustered_GenerousMaxScan", col, mgr, q17Plan, genOpts, nil)
+		if !telGen.usedRadix || !telGen.sampledFastPath || telGen.sampledFallback || !sawGen || !stGen.usedValueSet {
+			t.Fatalf("Clustered_GenerousMaxScan: expected value-set sampled path, tel=%+v saw=%v st=%+v", telGen, sawGen, stGen)
+		}
+		if stGen.partsPruned < minPrunedParts || resGen.Stats.PartsPruned < minPrunedParts {
+			t.Fatalf("Clustered_GenerousMaxScan: partsPruned=%d (stats=%d) want >= %d of %d (st=%+v)",
+				stGen.partsPruned, resGen.Stats.PartsPruned, minPrunedParts, stGen.partsTotal, stGen)
+		}
 	})
 
 	// 2. Semi-clustered multi-part table (24 parts x 8 granules x 256 rows):
@@ -1424,6 +1437,85 @@ func TestRadixLeadKeySample_Uint32SkippedAndTightMaxScanDirectFull(t *testing.T)
 			t.Fatalf("RowsExamined=%d exceeds tight MaxScanDocs=%d", res.Stats.RowsExamined, totalRows)
 		}
 	})
+}
+
+func TestRadixBudgetPreflight_RLSMixedPartDoesNotScanRows(t *testing.T) {
+	col, mgr := w2MetaRLSOpenColOnly(t, "radix_preflight_rls_mixed")
+	const perTenant = 100
+	ids := make([][]byte, 0, perTenant*2)
+	docs := make([][]byte, 0, perTenant*2)
+	for i := 0; i < perTenant*2; i++ {
+		tenant := "t1"
+		if i%2 == 1 {
+			tenant = "t2"
+		}
+		ids = append(ids, []byte(fmt.Sprintf("doc-%04d", i)))
+		docs = append(docs, []byte(fmt.Sprintf(`{"tenant_id":%q,"category":"cat_%d","amount":%d}`, tenant, i%20, i)))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	plan := QueryPlan{
+		CollectionName: "radix_preflight_rls_mixed",
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "category", Expr: Field("category")}},
+			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+		},
+		Limit: 5,
+	}
+	cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxScanDocs: perTenant})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	ctxT1 := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t1"})
+
+	// 1. Bound single-tenant equality RLS on a mixed-tenant part must decline
+	//    via QueryColumnMetadataAggregatesForBoundRLSEq without scanning rows.
+	boundCP := *cp
+	boundCP.rlsOnlyFilter = true
+	boundCP.rlsOnlyTenantField = "tenant_id"
+	boundCP.rlsOnlyTenantVal = "t1"
+	if boundCP.radixBudgetTightForSpeculative(ctxT1, perTenant, nil, 3, true) {
+		t.Fatalf("expected mixed-tenant bound RLS preflight to decline (return false) without scanning")
+	}
+
+	// 2. Non-rlsOnlyFilter RLS plan must skip the generic metadata preflight entirely.
+	nonBoundCP := *cp
+	nonBoundCP.rlsOnlyFilter = false
+	if nonBoundCP.radixBudgetTightForSpeculative(ctxT1, perTenant, nil, 3, true) {
+		t.Fatalf("expected non-bound RLS preflight to return false without calling generic metadata aggregates")
+	}
+
+	// 3. End-to-end execution still enforces MaxScanDocs and returns exact tenant-scoped rows.
+	//    The mixed-tenant part has perTenant*2 rows, so MaxScanDocs=perTenant*2 fits
+	//    while MaxScanDocs=1 fails closed.
+	cpRun, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxScanDocs: perTenant * 2})
+	if err != nil {
+		t.Fatalf("Compile(run): %v", err)
+	}
+	res, err := cpRun.Execute(ctxT1)
+	if err != nil {
+		t.Fatalf("Execute(t1): %v", err)
+	}
+	if len(res.Rows) != 5 {
+		t.Fatalf("rows=%d want 5", len(res.Rows))
+	}
+	if res.Stats.RowsExamined > perTenant*2 {
+		t.Fatalf("RowsExamined=%d exceeds MaxScanDocs=%d", res.Stats.RowsExamined, perTenant*2)
+	}
+	// Too-tight MaxScanDocs fails closed.
+	cpTight, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxScanDocs: 1})
+	if err != nil {
+		t.Fatalf("Compile(tight): %v", err)
+	}
+	if _, err := cpTight.Execute(ctxT1); !errors.Is(err, ErrScanLimitExceeded) {
+		t.Fatalf("tight Execute(t1) err=%v want ErrScanLimitExceeded", err)
+	}
 }
 
 func BenchmarkRadixGroupBy_UnorderedLimit10_ValueSetVsHash(b *testing.B) {

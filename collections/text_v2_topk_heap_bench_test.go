@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
+	"treedb.dev/internal/memtable"
 )
 
 func seedBenchTextV2Collection(b *testing.B, docCount int) *Collection {
@@ -573,9 +574,19 @@ func TestTextV2BM25FSaturateOverflowAndNaNPruningGuard(t *testing.T) {
 	longID := bytes.Repeat([]byte("x"), 256)
 	res := &textV2TopCandidateResolver{catalog: &collectionCatalog{nativeText: cat}}
 	if _, err := topScratch.detachIncomingID(longID, res, &sb); err != nil {
-		t.Fatalf("detachIncomingID: %v", err)
+		t.Fatalf("detachIncomingID(256): %v", err)
 	}
-	if admitted >= 2*100*uint64(len(longID)) {
+	if got := cap(topScratch.incomingScratch); got != 256 || admitted < memtable.COWAllocationCharge(uint64(got)) {
+		t.Fatalf("detachIncomingID(256) cap=%d admitted=%d", got, admitted)
+	}
+	longerID := bytes.Repeat([]byte("y"), 300)
+	if _, err := topScratch.detachIncomingID(longerID, res, &sb); err != nil {
+		t.Fatalf("detachIncomingID(300): %v", err)
+	}
+	if got := cap(topScratch.incomingScratch); got != 512 || admitted < memtable.COWAllocationCharge(uint64(got)) {
+		t.Fatalf("detachIncomingID(300) cap=%d admitted=%d want cap=512 charged", got, admitted)
+	}
+	if admitted >= 2*100*uint64(len(longerID)) {
 		t.Fatalf("detachIncomingID over-charged %d bytes (expected single scratch buffer)", admitted)
 	}
 

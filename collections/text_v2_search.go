@@ -553,18 +553,28 @@ func (t *textV2SearchTopK) detachIncomingID(src []byte, r *textV2TopCandidateRes
 	if len(src) <= len(stackBuf) {
 		return append(stackBuf[:0], src...), nil
 	}
-	// Reserve only the single detached scratch buffer delta (not 2*TopK cohorts).
-	// Retained Top-K IDs are still charged via admitTopCandidateID when kept.
-	if r != nil && r.catalog != nil && r.catalog.nativeText != nil {
-		charge := memtable.COWAllocationCharge(uint64(len(src)))
-		if charge > t.incomingScratchCharged {
-			if err := r.catalog.nativeText.admit(charge - t.incomingScratchCharged); err != nil {
-				return nil, err
-			}
-			t.incomingScratchCharged = charge
+	// Grow with an explicit capacity and admit the capacity delta BEFORE
+	// allocating so retained scratch never exceeds the admitted COW charge.
+	if len(src) > cap(t.incomingScratch) {
+		newCap := len(src)
+		if doubled := cap(t.incomingScratch) * 2; doubled > newCap {
+			newCap = doubled
 		}
+		if r != nil && r.catalog != nil && r.catalog.nativeText != nil {
+			charge := memtable.COWAllocationCharge(uint64(newCap))
+			if charge > t.incomingScratchCharged {
+				if err := r.catalog.nativeText.admit(charge - t.incomingScratchCharged); err != nil {
+					return nil, err
+				}
+				t.incomingScratchCharged = charge
+			}
+		}
+		t.incomingScratch = make([]byte, len(src), newCap)
+		copy(t.incomingScratch, src)
+		return t.incomingScratch, nil
 	}
-	t.incomingScratch = append(t.incomingScratch[:0], src...)
+	t.incomingScratch = t.incomingScratch[:len(src)]
+	copy(t.incomingScratch, src)
 	return t.incomingScratch, nil
 }
 
@@ -4277,44 +4287,45 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 		if !directMapped {
 			reuse = cache.borrowNormBlock()
 		}
+		var beforeAlloc func() (textV2SearchNormBlock, error)
 		if useFlat && reuse.flat == nil && catalog.nativeText.servingStreaming {
-			if err := catalog.nativeText.admitNormBlockSlot(); err != nil {
+			beforeAlloc = func() (textV2SearchNormBlock, error) {
+				err := catalog.nativeText.admitNormBlockSlot()
+				if err == nil {
+					return textV2SearchNormBlock{}, nil
+				}
 				if errors.Is(err, memtable.ErrCOWCapacity) {
 					if directMapped && cache.flatNormSlots != nil {
 						for vi, victim := range cache.flatNormSlots {
 							if victim != nil {
+								delete(cache.normBlockMins, victim.blockStart)
 								if cache.lastNormBlockStart == victim.blockStart {
 									cache.lastNormBlockStart = 0
 									cache.lastNormBlock = textV2SearchNormBlock{}
 								}
 								cache.flatNormSlots[vi] = nil
-								reuse = textV2SearchNormBlock{flat: victim}
-								err = nil
-								break
+								return textV2SearchNormBlock{flat: victim}, nil
 							}
 						}
 					} else if !directMapped && len(cache.normBlocks) > 0 {
 						for k, victim := range cache.normBlocks {
 							delete(cache.normBlocks, k)
+							delete(cache.normBlockMins, k)
 							if cache.lastNormBlockStart == k {
 								cache.lastNormBlockStart = 0
 								cache.lastNormBlock = textV2SearchNormBlock{}
 							}
 							if victim.flat != nil {
-								reuse = textV2SearchNormBlock{flat: victim.flat}
-								err = nil
-								break
+								return textV2SearchNormBlock{flat: victim.flat}, nil
 							}
 						}
 					}
 				}
-				if err != nil {
-					return textV2SearchNormBlock{}, false, err
-				}
+				return textV2SearchNormBlock{}, err
 			}
 		}
 		if useFlat {
-			decoded, found, err = catalog.nativeText.normBlockFlatSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], uint32(len(ctx.fieldNames)), cache.allowed)
+			decoded, found, err = catalog.nativeText.normBlockFlatSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], uint32(len(ctx.fieldNames)), cache.allowed, beforeAlloc)
 		} else {
 			decoded, found, err = catalog.nativeText.normBlockSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], cache.allowed)
 		}

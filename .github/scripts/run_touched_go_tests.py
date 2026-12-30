@@ -394,7 +394,7 @@ def parse_go_test_functions(source: str) -> list[FuncSpan]:
 
 def parse_diff_hunks(diff_text: str) -> list[HunkSpan]:
     hunks: list[HunkSpan] = []
-    for line in diff_text.splitlines():
+    for line in diff_text.split("\n"):
         match = HUNK_RE.match(line)
         if not match:
             continue
@@ -424,6 +424,18 @@ def _run_git_bytes(repo_root: str, args: list[str], check: bool = True) -> subpr
         capture_output=True,
         check=check,
     )
+
+
+def _run_git_lf_text(repo_root: str, args: list[str], check: bool = True) -> str:
+    """Run git and decode stdout as UTF-8 without universal newline translation.
+
+    Preserves exact LF-based line numbers matching Git diff hunks even when a
+    Go comment or raw string contains standalone CR (`\\r`) bytes.
+    """
+    proc = _run_git_bytes(repo_root, args, check=check)
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", errors="replace")
 
 
 def _is_excluded_test_path(rel_posix: str) -> bool:
@@ -487,19 +499,20 @@ def _extract_build_constraint_lines(source: str) -> tuple[str, ...]:
     """Return effective leading Go build constraints before the `package` clause.
 
     Follows Go `go/build` rules:
-    - `//go:build` directives apply anywhere before `package` (no blank line required)
-      and supersede legacy `// +build` directives when present.
-    - Legacy `// +build` directives apply only when followed by at least one blank
-      line before the `package` clause.
-    - Lines inside `/* ... */` block comments are ignored.
+    - `//go:build` directives apply anywhere before `package` (no blank line required,
+      even after `/* ... */` block comments) and supersede legacy `// +build` directives.
+    - Legacy `// +build` directives are only recognized in the leading run of blank
+      lines and `//` line comments before any `/* ... */` block comment or code token,
+      and apply only when followed by at least one blank line before the boundary.
     """
     go_build: list[str] = []
     plus_pending: list[str] = []
     plus_effective: list[str] = []
+    allow_plus_build = True
     in_block_comment = False
 
     text = source.lstrip("\ufeff")
-    for raw_line in text.splitlines():
+    for raw_line in text.split("\n"):
         line = raw_line.strip()
         if in_block_comment:
             end_idx = line.find("*/")
@@ -511,26 +524,31 @@ def _extract_build_constraint_lines(source: str) -> tuple[str, ...]:
                 continue
 
         if not line:
-            if plus_pending:
+            if allow_plus_build and plus_pending:
                 plus_effective.extend(plus_pending)
                 plus_pending.clear()
             continue
 
-        # Strip any leading/inline `/* ... */` block comments on this header line.
-        while line.startswith("/*"):
-            end_idx = line.find("*/", 2)
-            if end_idx == -1:
-                in_block_comment = True
-                line = ""
-                break
-            line = line[end_idx + 2 :].strip()
-        if not line:
-            continue
+        # Any `/* ... */` block comment terminates the legacy `// +build` header
+        # boundary (un-separated pending `// +build` lines become doc comments),
+        # while `//go:build` scanning continues until the `package` clause.
+        if line.startswith("/*"):
+            allow_plus_build = False
+            plus_pending.clear()
+            while line.startswith("/*"):
+                end_idx = line.find("*/", 2)
+                if end_idx == -1:
+                    in_block_comment = True
+                    line = ""
+                    break
+                line = line[end_idx + 2 :].strip()
+            if not line:
+                continue
 
         if line.startswith("//"):
             if _GO_BUILD_LINE_RE.match(line):
                 go_build.append(" ".join(line.split()))
-            elif _PLUS_BUILD_LINE_RE.match(line):
+            elif allow_plus_build and _PLUS_BUILD_LINE_RE.match(line):
                 plus_pending.append(" ".join(line.split()))
             continue
 
@@ -560,31 +578,49 @@ def _go_filename_constraint_suffix(rel_posix: str) -> tuple[str, ...]:
     return ()
 
 
-def _parse_name_status_z(raw: bytes) -> list[tuple[str, str | None, str]]:
-    """Parse `git diff --name-status -M -z` into (status, old_path_or_none, new_path)."""
+_REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+
+
+@dataclasses.dataclass(frozen=True)
+class _DiffEntry:
+    old_mode: str
+    new_mode: str
+    old_oid: str
+    new_oid: str
+    status: str
+    old_path: str | None
+    new_path: str
+
+
+def _parse_raw_diff_z(raw: bytes) -> list[_DiffEntry]:
+    """Parse `git diff --raw --no-abbrev -M -z` records."""
     tokens = raw.split(b"\x00")
-    entries: list[tuple[str, str | None, str]] = []
+    entries: list[_DiffEntry] = []
     i = 0
     n = len(tokens)
     while i < n:
         if not tokens[i]:
             i += 1
             continue
-        status = os.fsdecode(tokens[i])
+        meta = os.fsdecode(tokens[i]).lstrip(":")
+        parts = meta.split()
         i += 1
+        if len(parts) < 5:
+            continue
+        old_mode, new_mode, old_oid, new_oid, status = parts[:5]
         if status.startswith(("R", "C")):
             if i + 1 >= n:
                 break
             old_p = os.fsdecode(tokens[i])
             new_p = os.fsdecode(tokens[i + 1])
             i += 2
-            entries.append((status, old_p, new_p))
+            entries.append(_DiffEntry(old_mode, new_mode, old_oid, new_oid, status, old_p, new_p))
         else:
             if i >= n:
                 break
             new_p = os.fsdecode(tokens[i])
             i += 1
-            entries.append((status, None, new_p))
+            entries.append(_DiffEntry(old_mode, new_mode, old_oid, new_oid, status, None, new_p))
     return entries
 
 
@@ -593,31 +629,35 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
     base_sha = _run_git(repo_root, ["rev-parse", "--verify", f"{base_ref}^{{commit}}"]).stdout.strip()
     merge_base = _run_git(repo_root, ["merge-base", base_sha, head_sha]).stdout.strip()
 
-    status_bytes = _run_git_bytes(
+    raw_bytes = _run_git_bytes(
         repo_root,
-        ["diff", "--name-status", "-M", "-z", "--diff-filter=AMR", f"{merge_base}..{head_sha}"],
+        ["diff", "--raw", "--no-abbrev", "-M", "-z", "--diff-filter=AMRT", f"{merge_base}..{head_sha}"],
     ).stdout
-    entries = _parse_name_status_z(status_bytes)
+    entries = _parse_raw_diff_z(raw_bytes)
 
     grouped: dict[tuple[str, str], tuple[list[str], dict[str, set[str]]]] = {}
-    for status, old_posix, rel_posix in sorted(entries, key=lambda e: e[2]):
+    for entry in sorted(entries, key=lambda e: e.new_path):
+        rel_posix = entry.new_path
         if _is_excluded_test_path(rel_posix):
             continue
-        src = _run_git(repo_root, ["show", f"{head_sha}:{rel_posix}"]).stdout
+        if entry.new_mode not in _REGULAR_FILE_MODES:
+            # Skip non-regular entries at HEAD (e.g. symlinks or gitlinks).
+            continue
+        src = _run_git_lf_text(repo_root, ["show", f"{head_sha}:{rel_posix}"])
         funcs = parse_go_test_functions(src)
 
-        if status.startswith("R") and old_posix is not None:
+        if entry.status.startswith("R") and entry.old_path is not None:
+            old_posix = entry.old_path
             same_pkg = pathlib.PurePosixPath(old_posix).parent == pathlib.PurePosixPath(rel_posix).parent
             same_suffix = _go_filename_constraint_suffix(old_posix) == _go_filename_constraint_suffix(rel_posix)
-            base_src = _run_git(repo_root, ["show", f"{merge_base}:{old_posix}"], check=False).stdout
-            same_tags = _extract_build_constraint_lines(base_src) == _extract_build_constraint_lines(src)
-            if same_pkg and same_suffix and same_tags and not _is_excluded_test_path(old_posix):
-                old_oid = _run_git(repo_root, ["rev-parse", f"{merge_base}:{old_posix}"], check=False).stdout.strip()
-                new_oid = _run_git(repo_root, ["rev-parse", f"{head_sha}:{rel_posix}"], check=False).stdout.strip()
-                if old_oid and old_oid == new_oid:
+            was_regular = entry.old_mode in _REGULAR_FILE_MODES
+            base_src = _run_git_lf_text(repo_root, ["show", f"{merge_base}:{old_posix}"], check=False) if was_regular else ""
+            same_tags = was_regular and (_extract_build_constraint_lines(base_src) == _extract_build_constraint_lines(src))
+            if was_regular and same_pkg and same_suffix and same_tags and not _is_excluded_test_path(old_posix):
+                if entry.old_oid and entry.old_oid == entry.new_oid:
                     matched: set[str] = set()
                 else:
-                    diff_out = _run_git(
+                    diff_out = _run_git_lf_text(
                         repo_root,
                         [
                             "diff",
@@ -630,22 +670,22 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
                             f":(literal){old_posix}",
                             f":(literal){rel_posix}",
                         ],
-                    ).stdout
+                    )
                     hunks = parse_diff_hunks(diff_out)
                     matched = {fn.name for fn in funcs if any(h.intersects(fn) for h in hunks)}
             else:
-                # Moved into a new package, renamed from non-test file, or filename/header
-                # build constraint changed -> run all runnable tests in file.
+                # Moved into a new package, renamed from non-test/non-regular file, or
+                # filename/header build constraint changed -> run all runnable tests in file.
                 matched = {fn.name for fn in funcs}
-        elif status == "A":
-            # Newly added *_test.go file: select all runnable tests directly (and
-            # always retain the file in the plan for compile coverage even if empty
-            # or malformed, e.g. containing a NUL byte).
+        elif entry.status in ("A", "T"):
+            # Newly added regular *_test.go file or typechange (e.g. symlink -> regular
+            # file): select all runnable tests directly and retain for compile coverage.
             matched = {fn.name for fn in funcs}
         else:
-            old_oid = _run_git(repo_root, ["rev-parse", f"{merge_base}:{rel_posix}"], check=False).stdout.strip()
-            new_oid = _run_git(repo_root, ["rev-parse", f"{head_sha}:{rel_posix}"], check=False).stdout.strip()
-            diff_out = _run_git(
+            if entry.old_oid and entry.old_oid == entry.new_oid:
+                # Pure metadata/mode-only change with identical blob content.
+                continue
+            diff_out = _run_git_lf_text(
                 repo_root,
                 [
                     "diff",
@@ -657,16 +697,14 @@ def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[
                     "--",
                     f":(literal){rel_posix}",
                 ],
-            ).stdout
+            )
             hunks = parse_diff_hunks(diff_out)
-            if not hunks and old_oid and old_oid == new_oid:
-                # Pure metadata/mode-only change with identical blob content.
-                continue
-            base_src = _run_git(repo_root, ["show", f"{merge_base}:{rel_posix}"], check=False).stdout
+            base_src = _run_git_lf_text(repo_root, ["show", f"{merge_base}:{rel_posix}"], check=False)
             tags_changed = _extract_build_constraint_lines(base_src) != _extract_build_constraint_lines(src)
             if tags_changed:
-                # A build-tag edit (e.g. `!race` -> `race`) can make existing tests
-                # newly eligible without touching any function body lines.
+                # A build-tag edit (e.g. `!race` -> `race` or block comment above
+                # legacy `// +build !race`) can make existing tests newly eligible
+                # without touching any function body lines.
                 matched = {fn.name for fn in funcs}
             else:
                 matched = {fn.name for fn in funcs if any(h.intersects(fn) for h in hunks)}

@@ -722,6 +722,92 @@ func TestMain(m *M) {
             self.assertIn("pkg/added_nul_test.go", plans[0].touched_files)
             self.assertEqual(plans[0].tests, ["TestAddedNul", "TestExisting"])
 
+    def test_typechange_symlink_to_regular_test_file_runs_all_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(tmp, "pkg/target.txt", "placeholder\n")
+            os.symlink("target.txt", os.path.join(tmp, "pkg/link_test.go"))
+            _write(
+                tmp,
+                "pkg/reg_to_link_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestOld(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init with symlink")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/typechange")
+            os.unlink(os.path.join(tmp, "pkg/link_test.go"))
+            _write(
+                tmp,
+                "pkg/link_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestFromTypechange(t *testing.T) {}\n',
+            )
+            os.unlink(os.path.join(tmp, "pkg/reg_to_link_test.go"))
+            os.symlink("target.txt", os.path.join(tmp, "pkg/reg_to_link_test.go"))
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "replace symlink with regular test file")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].touched_files, ["pkg/link_test.go"])
+            self.assertEqual(plans[0].tests, ["TestFromTypechange"])
+
+    def test_standalone_cr_preserves_git_lf_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            os.makedirs(os.path.join(tmp, "pkg"), exist_ok=True)
+            with open(os.path.join(tmp, "pkg/cr_test.go"), "wb") as fh:
+                fh.write(
+                    b'package pkg\n\nimport "testing"\n\n/* banner\rcontinued */\nfunc TestOneLine(t *testing.T) { t.Log("v1") }\n'
+                )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init with standalone cr")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/cr-edit")
+            with open(os.path.join(tmp, "pkg/cr_test.go"), "wb") as fh:
+                fh.write(
+                    b'package pkg\n\nimport "testing"\n\n/* banner\rcontinued */\nfunc TestOneLine(t *testing.T) { t.Log("v2") }\n'
+                )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "edit one-line test after standalone CR")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].tests, ["TestOneLine"])
+
+    def test_block_comment_above_legacy_plus_build_triggers_all_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(
+                tmp,
+                "pkg/legacy_test.go",
+                '// +build !race\n\npackage pkg\n\nimport "testing"\n\nfunc TestLegacy(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init legacy !race")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/block-comment-legacy")
+            _write(
+                tmp,
+                "pkg/legacy_test.go",
+                '/* license */\n// +build !race\n\npackage pkg\n\nimport "testing"\n\nfunc TestLegacy(t *testing.T) {}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "insert block comment above legacy +build")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].tests, ["TestLegacy"])
+
 
 if __name__ == "__main__":
     unittest.main()

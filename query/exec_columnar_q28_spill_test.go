@@ -1,0 +1,712 @@
+package query
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+
+	"treedb.dev"
+	"treedb.dev/collections"
+)
+
+func openQ28SpillTestCollection(
+	t testing.TB,
+	parts, rowsPerPart, numHosts int,
+	includeNullsAndEmpty bool,
+	compact bool,
+) (*collections.CollectionManager, *collections.Collection, func()) {
+	t.Helper()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "UrlText", "path": "UrlText", "value_type": "string", "nullable": true, "dictionary": true, "owner": "typed_column_part"},
+				{"name": "Bucket", "path": "Bucket", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		_ = d.Close()
+		cleanup()
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "web_events_spill", Options: colOpts}); err != nil {
+		_ = d.Close()
+		cleanup()
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("web_events_spill")
+	if err != nil {
+		_ = d.Close()
+		cleanup()
+		t.Fatalf("open col: %v", err)
+	}
+
+	var delIDs [][]byte
+	for p := 0; p < parts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			rowNum := p*rowsPerPart + i
+			id := []byte(fmt.Sprintf("ev-%04d-%05d", p, i))
+			ids[i] = id
+			bucket := rowNum % 7
+			if includeNullsAndEmpty && rowNum%29 == 0 {
+				docs[i] = []byte(fmt.Sprintf(`{"UrlText":null,"Bucket":%d}`, bucket))
+				continue
+			}
+			var u string
+			switch {
+			case includeNullsAndEmpty && rowNum%23 == 0:
+				u = ""
+			case includeNullsAndEmpty && rowNum%37 == 0:
+				u = fmt.Sprintf("plain-token-%04d", rowNum%19)
+			case rowNum%11 == 0:
+				// Multi-byte UTF-8 Cyrillic host & path (rune length != byte length).
+				h := (rowNum * 31) % max(numHosts/4, 1)
+				u = fmt.Sprintf("https://www.пример-%05d.рф/каталог/%d/страница-%d", h, (rowNum+p)%43, rowNum%101)
+			case rowNum%5 == 0:
+				// Hot hosts that easily pass HAVING COUNT(*) > N.
+				h := rowNum % min(numHosts, 60)
+				u = fmt.Sprintf("https://www.hot-%04d.example.org/p/%d/item-%d?k=v%d", h, (rowNum+p)%59, rowNum%89, rowNum%17)
+			default:
+				h := (rowNum * 131) % numHosts
+				u = fmt.Sprintf("http://www.site-%05d.example.net/dir/%d/page-%d/extra-segment-%d", h, (rowNum+p)%67, rowNum%97, rowNum%23)
+			}
+			docs[i] = []byte(fmt.Sprintf(`{"UrlText":%q,"Bucket":%d}`, u, bucket))
+			if includeNullsAndEmpty && rowNum%41 == 0 {
+				delIDs = append(delIDs, id)
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			_ = d.Close()
+			cleanup()
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+	for _, id := range delIDs {
+		if _, err := col.DeleteDocument(id); err != nil {
+			_ = d.Close()
+			cleanup()
+			t.Fatalf("DeleteDocument: %v", err)
+		}
+	}
+	if compact {
+		if _, err := col.ColumnStoreCompact(context.Background(), collections.ColumnStoreCompactOptions{}); err != nil {
+			_ = d.Close()
+			cleanup()
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+	}
+	return mgr, col, func() {
+		_ = d.Close()
+		cleanup()
+	}
+}
+
+func TestColumnarDictEvalQ28Spill_HighCardParityAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	// 16 parts x 2048 rows = 32,768 rows across 4,500 distinct hosts (with
+	// multi-byte UTF-8, NULLs, empty strings, and deletes), compacted so
+	// DLEN v1 and multi-part column assets are exercised.
+	mgr, col, cleanup := openQ28SpillTestCollection(t, 16, 2048, 4500, true, true)
+	defer cleanup()
+
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("UrlText"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
+	lenExpr := Call("LENGTH", Field("UrlText"))
+
+	plans := []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "Q28_OrderByCountDesc_Limit25_Offset10",
+			plan: QueryPlan{
+				Filter: Neq(Field("UrlText"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: hostKeyExpr}},
+					Aggs: []AggSpec{
+						{Name: "avg_l", Op: AggAvg, Expr: lenExpr},
+						{Name: "c", Op: AggCountStar},
+						{Name: "min_u", Op: AggMin, Expr: Field("UrlText")},
+					},
+				},
+				Having: Gt(Field("c"), Lit(Int64Value(10))),
+				OrderBy: []OrderBySpec{
+					{Field: "c", Desc: true},
+					{Field: "k", Desc: false},
+				},
+				Limit:  25,
+				Offset: 10,
+			},
+		},
+		{
+			name: "Q28_OrderByAvgLenDesc_Limit25",
+			plan: QueryPlan{
+				Filter: Neq(Field("UrlText"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: hostKeyExpr}},
+					Aggs: []AggSpec{
+						{Name: "avg_l", Op: AggAvg, Expr: lenExpr},
+						{Name: "c", Op: AggCountStar},
+						{Name: "min_u", Op: AggMin, Expr: Field("UrlText")},
+						{Name: "max_u", Op: AggMax, Expr: Field("UrlText")},
+					},
+				},
+				Having: Gt(Field("c"), Lit(Int64Value(5))),
+				OrderBy: []OrderBySpec{
+					{Field: "avg_l", Desc: true},
+					{Field: "k", Desc: false},
+				},
+				Limit: 25,
+			},
+		},
+	}
+
+	for _, tc := range plans {
+		t.Run(tc.name, func(t *testing.T) {
+			// Reference baseline from legacy per-worker arenaGroupTable path.
+			dictEvalPartForceDisable.Store(true)
+			refCP, err := Compile(col, mgr, tc.plan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        1,
+				MaxMemoryBytes: 64 << 20,
+			})
+			if err != nil {
+				dictEvalPartForceDisable.Store(false)
+				t.Fatalf("compile ref: %v", err)
+			}
+			wantRes, err := refCP.Execute(ctx)
+			dictEvalPartForceDisable.Store(false)
+			if err != nil {
+				t.Fatalf("exec ref: %v", err)
+			}
+			if len(wantRes.Rows) == 0 {
+				t.Fatalf("expected non-empty reference rows")
+			}
+
+			// 1. Generous 64 MiB budget: in-memory zero-spill fast path.
+			var dirMu sync.Mutex
+			var spillDirs []string
+			var lastTel dictEvalSpillTelemetry
+			dictEvalSpillHooks.Store(&dictEvalSpillTestHooks{
+				onSpillDir: func(dir string) {
+					dirMu.Lock()
+					spillDirs = append(spillDirs, dir)
+					dirMu.Unlock()
+				},
+				onComplete: func(tel dictEvalSpillTelemetry) {
+					lastTel = tel
+				},
+			})
+			defer dictEvalSpillHooks.Store(nil)
+
+			fastCP, err := Compile(col, mgr, tc.plan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        4,
+				MaxMemoryBytes: 64 << 20,
+			})
+			if err != nil {
+				t.Fatalf("compile fast: %v", err)
+			}
+			fastRes, err := fastCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec fast: %v", err)
+			}
+			compareResultRowsExact(t, tc.name+"_fast64M", fastRes.Rows, wantRes.Rows)
+			if lastTel.spilledBytes != 0 || len(spillDirs) != 0 {
+				t.Fatalf("expected zero spill at 64 MiB, got spilledBytes=%d dirs=%v", lastTel.spilledBytes, spillDirs)
+			}
+
+			// 2. Tight budgets forcing real external disk spill + recursive sub-split.
+			// Note: 32,768 rows x 4,500 distinct hosts easily exceeds 64 KiB..256 KiB
+			// in Phase 1 and Phase 2, exercising both Phase-1 spilling and Phase-2
+			// recursive hash sub-partitioning!
+			tightCases := []struct {
+				label   string
+				budget  int64
+				workers int
+			}{
+				{label: "tight_256KiB_w2", budget: 256 << 10, workers: 2},
+				{label: "tight_128KiB_w4", budget: 128 << 10, workers: 4},
+				{label: "tight_64KiB_w2", budget: 64 << 10, workers: 2},
+				{label: "tight_64KiB_w1", budget: 64 << 10, workers: 1},
+			}
+			anySpilled := false
+			for _, bc := range tightCases {
+				t.Run(bc.label, func(t *testing.T) {
+					dirMu.Lock()
+					spillDirs = nil
+					dirMu.Unlock()
+					lastTel = dictEvalSpillTelemetry{}
+
+					cp, err := Compile(col, mgr, tc.plan, QueryOptions{
+						NullSemantics:  NullSemanticsSQL,
+						Workers:        bc.workers,
+						MaxMemoryBytes: bc.budget,
+					})
+					if err != nil {
+						t.Fatalf("compile %s: %v", bc.label, err)
+					}
+					gotRes, err := cp.Execute(ctx)
+					if err != nil {
+						t.Fatalf("exec %s: %v", bc.label, err)
+					}
+					compareResultRowsExact(t, tc.name+"_"+bc.label, gotRes.Rows, wantRes.Rows)
+					if gotRes.Stats.GroupsCreated != wantRes.Stats.GroupsCreated {
+						t.Fatalf("%s: GroupsCreated=%d want=%d", bc.label, gotRes.Stats.GroupsCreated, wantRes.Stats.GroupsCreated)
+					}
+					if gotRes.Stats.MemoryBytesUsed > bc.budget {
+						t.Fatalf("%s: MemoryBytesUsed=%d exceeds budget=%d", bc.label, gotRes.Stats.MemoryBytesUsed, bc.budget)
+					}
+					if lastTel.spilledBytes > 0 {
+						anySpilled = true
+					}
+					if len(spillDirs) == 0 || lastTel.spilledBytes == 0 {
+						t.Fatalf("%s: expected real disk spill, got spilledBytes=%d dirs=%d", bc.label, lastTel.spilledBytes, len(spillDirs))
+					}
+					if bc.budget <= 64<<10 && lastTel.highDictBatches == 0 {
+						t.Fatalf("%s: expected high-dictLen bounded streaming activation on compacted high-card part", bc.label)
+					}
+					// Verify every temporary spill directory was completely removed.
+					for _, d := range spillDirs {
+						if _, statErr := os.Stat(d); !os.IsNotExist(statErr) {
+							t.Fatalf("%s: leaked spill dir %s (statErr=%v)", bc.label, d, statErr)
+						}
+					}
+				})
+			}
+			if !anySpilled {
+				t.Fatalf("expected at least one tight-budget case to spill to disk")
+			}
+		})
+	}
+}
+
+func TestColumnarDictEvalSpill_ComputedStringTransformsParity(t *testing.T) {
+	ctx := context.Background()
+	mgr, col, cleanup := openQ28SpillTestCollection(t, 8, 1024, 1200, true, false)
+	defer cleanup()
+
+	lenExpr := Call("LENGTH", Field("UrlText"))
+	cases := []struct {
+		name    string
+		keyExpr *Expr
+	}{
+		{name: "LOWER", keyExpr: Call("LOWER", Field("UrlText"))},
+		{name: "UPPER", keyExpr: Call("UPPER", Field("UrlText"))},
+		{name: "SUBSTRING_3arg", keyExpr: Call("SUBSTRING", Field("UrlText"), Lit(Int64Value(1)), Lit(Int64Value(26)))},
+		{name: "SUBSTRING_2arg", keyExpr: Call("SUBSTRING", Field("UrlText"), Lit(Int64Value(9)))},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := QueryPlan{
+				Filter: Neq(Field("UrlText"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: tc.keyExpr}},
+					Aggs: []AggSpec{
+						{Name: "avg_l", Op: AggAvg, Expr: lenExpr},
+						{Name: "c", Op: AggCountStar},
+						{Name: "min_u", Op: AggMin, Expr: Field("UrlText")},
+						{Name: "max_u", Op: AggMax, Expr: Field("UrlText")},
+					},
+				},
+				Having: Gt(Field("c"), Lit(Int64Value(2))),
+				OrderBy: []OrderBySpec{
+					{Field: "c", Desc: true},
+					{Field: "k", Desc: false},
+				},
+				Limit:  20,
+				Offset: 5,
+			}
+
+			dictEvalPartForceDisable.Store(true)
+			refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 20})
+			if err != nil {
+				dictEvalPartForceDisable.Store(false)
+				t.Fatalf("compile ref: %v", err)
+			}
+			wantRes, err := refCP.Execute(ctx)
+			dictEvalPartForceDisable.Store(false)
+			if err != nil {
+				t.Fatalf("exec ref: %v", err)
+			}
+
+			var dirMu sync.Mutex
+			var spillDirs []string
+			var lastTel dictEvalSpillTelemetry
+			dictEvalSpillHooks.Store(&dictEvalSpillTestHooks{
+				onSpillDir: func(dir string) {
+					dirMu.Lock()
+					spillDirs = append(spillDirs, dir)
+					dirMu.Unlock()
+				},
+				onComplete: func(tel dictEvalSpillTelemetry) {
+					lastTel = tel
+				},
+			})
+			defer dictEvalSpillHooks.Store(nil)
+
+			// Run both generous (in-memory) and tight (forced disk spill) budgets.
+			for _, budget := range []int64{64 << 20, 64 << 10} {
+				dirMu.Lock()
+				spillDirs = nil
+				dirMu.Unlock()
+				lastTel = dictEvalSpillTelemetry{}
+
+				hitsBefore := dictEvalPartExecHits.Load()
+				cp, err := Compile(col, mgr, plan, QueryOptions{
+					NullSemantics:  NullSemanticsSQL,
+					Workers:        4,
+					MaxMemoryBytes: budget,
+				})
+				if err != nil {
+					t.Fatalf("compile budget=%d: %v", budget, err)
+				}
+				gotRes, err := cp.Execute(ctx)
+				if err != nil {
+					t.Fatalf("exec budget=%d: %v", budget, err)
+				}
+				if dictEvalPartExecHits.Load() == hitsBefore {
+					t.Fatalf("%s budget=%d: expected tryExecColumnarDictEvalPartitioned hit", tc.name, budget)
+				}
+				compareResultRowsExact(t, fmt.Sprintf("%s_b%d", tc.name, budget), gotRes.Rows, wantRes.Rows)
+				if gotRes.Stats.MemoryBytesUsed > budget {
+					t.Fatalf("%s budget=%d: MemoryBytesUsed=%d exceeds budget", tc.name, budget, gotRes.Stats.MemoryBytesUsed)
+				}
+				if budget == 64<<10 && lastTel.spilledBytes == 0 {
+					t.Fatalf("%s budget=%d: expected disk spill", tc.name, budget)
+				}
+				for _, d := range spillDirs {
+					if _, statErr := os.Stat(d); !os.IsNotExist(statErr) {
+						t.Fatalf("%s: leaked spill dir %s", tc.name, d)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestColumnarDictEvalSpill_EdgeCases_CancelLimitsNullsUTF8AndUnwritableTMPDIR(t *testing.T) {
+	mgr, col, cleanup := openQ28SpillTestCollection(t, 12, 1024, 2400, true, false)
+	defer cleanup()
+
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("UrlText"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
+	lenExpr := Call("LENGTH", Field("UrlText"))
+	basePlan := QueryPlan{
+		Filter: Neq(Field("UrlText"), Lit(StringValue(""))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "k", Expr: hostKeyExpr}},
+			Aggs: []AggSpec{
+				{Name: "avg_l", Op: AggAvg, Expr: lenExpr},
+				{Name: "c", Op: AggCountStar},
+				{Name: "min_u", Op: AggMin, Expr: Field("UrlText")},
+			},
+		},
+		Having: Gt(Field("c"), Lit(Int64Value(2))),
+		OrderBy: []OrderBySpec{
+			{Field: "c", Desc: true},
+			{Field: "k", Desc: false},
+		},
+		Limit: 25,
+	}
+
+	// 1. Mid-spill context cancellation cleans up all temp spill dirs.
+	t.Run("CancelMidSpillCleanup", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var dirMu sync.Mutex
+		var spillDirs []string
+		dictEvalSpillHooks.Store(&dictEvalSpillTestHooks{
+			onSpillDir: func(dir string) {
+				dirMu.Lock()
+				spillDirs = append(spillDirs, dir)
+				dirMu.Unlock()
+				cancel()
+			},
+		})
+		defer dictEvalSpillHooks.Store(nil)
+
+		cp, err := Compile(col, mgr, basePlan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        4,
+			MaxMemoryBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		_, err = cp.Execute(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if len(spillDirs) == 0 {
+			t.Fatalf("expected spill dir creation before cancel")
+		}
+		for _, d := range spillDirs {
+			if _, statErr := os.Stat(d); !os.IsNotExist(statErr) {
+				t.Fatalf("leaked spill dir after cancel: %s", d)
+			}
+		}
+	})
+
+	// 2. MaxScanDocs enforcement under tight spill budget.
+	t.Run("MaxScanDocsTightBudget", func(t *testing.T) {
+		cp, err := Compile(col, mgr, basePlan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        4,
+			MaxMemoryBytes: 64 << 10,
+			MaxScanDocs:    500,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		if _, err := cp.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
+			t.Fatalf("got err=%v want ErrScanLimitExceeded", err)
+		}
+	})
+
+	// 3. Impossibly tiny MaxMemoryBytes fails closed with ErrMemoryLimitExceeded
+	//    and creates/leaks zero temp spill directories.
+	t.Run("ImpossibleBudgetFailClosed", func(t *testing.T) {
+		var dirMu sync.Mutex
+		var spillDirs []string
+		dictEvalSpillHooks.Store(&dictEvalSpillTestHooks{
+			onSpillDir: func(dir string) {
+				dirMu.Lock()
+				spillDirs = append(spillDirs, dir)
+				dirMu.Unlock()
+			},
+		})
+		defer dictEvalSpillHooks.Store(nil)
+
+		for _, tiny := range []int64{512, 2048} {
+			cp, err := Compile(col, mgr, basePlan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        2,
+				MaxMemoryBytes: tiny,
+			})
+			if err != nil {
+				t.Fatalf("compile tiny=%d: %v", tiny, err)
+			}
+			if _, err := cp.Execute(context.Background()); !errors.Is(err, ErrMemoryLimitExceeded) {
+				t.Fatalf("tiny=%d: got err=%v want ErrMemoryLimitExceeded", tiny, err)
+			}
+		}
+		for _, d := range spillDirs {
+			if _, statErr := os.Stat(d); !os.IsNotExist(statErr) {
+				t.Fatalf("leaked spill dir on impossible budget: %s", d)
+			}
+		}
+	})
+
+	// 4. Empty result set (both filter-empty and HAVING-empty) under tight budget.
+	t.Run("EmptyResultsTightBudget", func(t *testing.T) {
+		emptyPlans := []QueryPlan{
+			{
+				Filter: Eq(Field("UrlText"), Lit(StringValue("does-not-exist-anywhere"))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: hostKeyExpr}},
+					Aggs: []AggSpec{
+						{Name: "avg_l", Op: AggAvg, Expr: lenExpr},
+						{Name: "c", Op: AggCountStar},
+						{Name: "min_u", Op: AggMin, Expr: Field("UrlText")},
+					},
+				},
+			},
+			{
+				Filter: Neq(Field("UrlText"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: hostKeyExpr}},
+					Aggs: []AggSpec{
+						{Name: "avg_l", Op: AggAvg, Expr: lenExpr},
+						{Name: "c", Op: AggCountStar},
+						{Name: "min_u", Op: AggMin, Expr: Field("UrlText")},
+					},
+				},
+				Having: Gt(Field("c"), Lit(Int64Value(1_000_000_000))),
+				OrderBy: []OrderBySpec{
+					{Field: "c", Desc: true},
+				},
+				Limit: 25,
+			},
+		}
+		for i, ep := range emptyPlans {
+			cp, err := Compile(col, mgr, ep, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        2,
+				MaxMemoryBytes: 64 << 10,
+			})
+			if err != nil {
+				t.Fatalf("compile empty[%d]: %v", i, err)
+			}
+			res, err := cp.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("exec empty[%d]: %v", i, err)
+			}
+			if len(res.Rows) != 0 {
+				t.Fatalf("empty[%d]: got %d rows want 0", i, len(res.Rows))
+			}
+		}
+	})
+
+	// 5. Unfiltered query preserving NULL group + multi-byte UTF-8 rune lengths
+	//    under tight budget that forces BOTH high-dictLen streaming AND disk spill.
+	t.Run("NullGroupAndUTF8RuneLengthUnderSpill", func(t *testing.T) {
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "k", Expr: hostKeyExpr}},
+				Aggs: []AggSpec{
+					{Name: "avg_l", Op: AggAvg, Expr: lenExpr},
+					{Name: "sum_l", Op: AggSum, Expr: lenExpr},
+					{Name: "c", Op: AggCountStar},
+					{Name: "min_u", Op: AggMin, Expr: Field("UrlText")},
+				},
+			},
+			OrderBy: []OrderBySpec{
+				{Field: "c", Desc: true},
+				{Field: "k", Desc: false},
+			},
+			Limit: 30,
+		}
+		dictEvalPartForceDisable.Store(true)
+		refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 20})
+		if err != nil {
+			dictEvalPartForceDisable.Store(false)
+			t.Fatalf("compile ref: %v", err)
+		}
+		wantRes, err := refCP.Execute(context.Background())
+		dictEvalPartForceDisable.Store(false)
+		if err != nil {
+			t.Fatalf("exec ref: %v", err)
+		}
+
+		var lastTel dictEvalSpillTelemetry
+		dictEvalSpillHooks.Store(&dictEvalSpillTestHooks{
+			onComplete: func(tel dictEvalSpillTelemetry) {
+				lastTel = tel
+			},
+		})
+		defer dictEvalSpillHooks.Store(nil)
+
+		cp, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        2,
+			MaxMemoryBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatalf("compile tight: %v", err)
+		}
+		gotRes, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("exec tight: %v", err)
+		}
+		compareResultRowsExact(t, "null_utf8_64KiB", gotRes.Rows, wantRes.Rows)
+		if lastTel.spilledBytes == 0 {
+			t.Fatalf("expected spill at 64 KiB, got 0")
+		}
+	})
+
+	// 6. Unwritable spill directory returns a clean error (no panic).
+	t.Run("UnwritableSpillDirError", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("POSIX non-root read-only TMPDIR test")
+		}
+		roDir := filepath.Join(t.TempDir(), "ro-tmp")
+		if err := os.Mkdir(roDir, 0o555); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		defer func() { _ = os.Chmod(roDir, 0o755) }()
+		t.Setenv("TMPDIR", roDir)
+
+		cp, err := Compile(col, mgr, basePlan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        2,
+			MaxMemoryBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		_, err = cp.Execute(context.Background())
+		if err == nil {
+			t.Fatalf("expected error when TMPDIR is read-only during spill, got nil")
+		}
+	})
+}
+
+func BenchmarkColumnarDictEvalQ28_HotVsSpilled(b *testing.B) {
+	ctx := context.Background()
+	mgr, col, cleanup := openQ28SpillTestCollection(b, 32, 4096, 12000, false, false)
+	defer cleanup()
+
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("UrlText"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
+	lenExpr := Call("LENGTH", Field("UrlText"))
+	plan := QueryPlan{
+		Filter: Neq(Field("UrlText"), Lit(StringValue(""))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "k", Expr: hostKeyExpr}},
+			Aggs: []AggSpec{
+				{Name: "avg_l", Op: AggAvg, Expr: lenExpr},
+				{Name: "c", Op: AggCountStar},
+				{Name: "min_u", Op: AggMin, Expr: Field("UrlText")},
+			},
+		},
+		Having: Gt(Field("c"), Lit(Int64Value(5))),
+		OrderBy: []OrderBySpec{
+			{Field: "c", Desc: true},
+			{Field: "k", Desc: false},
+		},
+		Limit:  25,
+		Offset: 10,
+	}
+
+	for _, tc := range []struct {
+		name   string
+		budget int64
+	}{
+		{name: "HotInMemory_64MiB_w8", budget: 64 << 20},
+		{name: "TightSpilled_512KiB_w8", budget: 512 << 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			cp, err := Compile(col, mgr, plan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        8,
+				MaxMemoryBytes: tc.budget,
+			})
+			if err != nil {
+				b.Fatalf("compile: %v", err)
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil || len(res.Rows) == 0 {
+				b.Fatalf("warmup err=%v rows=%d", err, len(res.Rows))
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res, err := cp.Execute(ctx)
+				if err != nil {
+					b.Fatalf("exec iter %d err=%v", i, err)
+				}
+				if len(res.Rows) == 0 {
+					b.Fatalf("exec iter %d returned 0 rows", i)
+				}
+			}
+		})
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	internalcrc "treedb.dev/internal/crc"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/remotecolumn"
 )
@@ -165,9 +166,22 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReader(collection st
 	return c.openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccess(collection, cfg, def, graph, state, nil)
 }
 
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithCipherBound(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, cipher *crypto.FrameCipher, cipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {
+	return c.openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccessAndCipherBound(collection, cfg, def, graph, state, nil, cipher, cipherBound)
+}
+
 func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccess(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {
+	packCipher, packCipherBound := resolveHandleColumnAssetCipher(c.db)
+	return c.openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccessAndCipherBound(collection, cfg, def, graph, state, access, packCipher, packCipherBound)
+}
+
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccessAndCipherBound(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {
+	return c.openColumnHNSWSearchPackPreparedViewForReaderWithContextAndSourceAccessAndCipherBound(context.Background(), collection, cfg, def, graph, state, access, packCipher, packCipherBound)
+}
+
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithContextAndSourceAccessAndCipherBound(ctx context.Context, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {
 	start := time.Now()
-	view, status, err := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccess(collection, cfg, def, graph, state, access)
+	view, status, err := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(ctx, collection, cfg, def, graph, state, access, packCipher, packCipherBound)
 	elapsedNanos := time.Since(start).Nanoseconds()
 	if elapsedNanos < 0 {
 		elapsedNanos = 0
@@ -189,6 +203,23 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimer(collec
 }
 
 func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccess(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, error) {
+	packCipher, packCipherBound := resolveHandleColumnAssetCipher(c.db)
+	return c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccessAndCipherBound(collection, cfg, def, graph, state, access, packCipher, packCipherBound)
+}
+
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccessAndCipherBound(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, error) {
+	return c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(context.Background(), collection, cfg, def, graph, state, access, packCipher, packCipherBound)
+}
+
+var beforeHNSWPackDecodeForTest func(handle *mappedresource.Handle)
+
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(ctx context.Context, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
+	}
 	asset, found, err := findColumnHNSWSearchPackStateAsset(state)
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
@@ -219,15 +250,21 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 		AllowHeapCopy:  true,
 		ResourceRoot:   c.db.ColumnAssetRootDir(),
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
+	}
 	var handle *mappedresource.Handle
 	if access != nil {
-		handle, err = access.acquireRange(nil, c.db.ColumnAssetRootDir(), asset.Ref, manager, key, scope, opts)
+		handle, err = access.acquireRange(ctx, c.db.ColumnAssetRootDir(), asset.Ref, manager, key, scope, opts)
 	} else {
 		path, pathErr := columnAssetSegmentPath(c.db.ColumnAssetRootDir(), asset.Ref)
 		if pathErr != nil {
 			return nil, columnHNSWSearchPackPreparedStatusInvalid, pathErr
 		}
-		if prefErr := prefetchRemoteColumnAssetRange(context.Background(), path, asset.Ref.Offset, asset.Ref.Length); prefErr != nil {
+		if prefErr := prefetchRemoteColumnAssetRange(ctx, path, asset.Ref.Offset, asset.Ref.Length); prefErr != nil {
 			return nil, columnHNSWSearchPackPreparedStatusInvalid, prefErr
 		}
 		opts.ResourcePath = path
@@ -236,8 +273,13 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
 	}
-	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
-		DecryptRootDir: c.db.ColumnAssetRootDir(),
+	if beforeHNSWPackDecodeForTest != nil {
+		beforeHNSWPackDecodeForTest(handle)
+	}
+	view, err := newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx, manager, handle, columnHNSWSearchPackDecodeOptions{
+		DecryptRootDir:     c.db.ColumnAssetRootDir(),
+		DecryptCipher:      packCipher,
+		DecryptCipherBound: packCipherBound,
 		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
 			ManifestGeneration: graph.BaseManifestGeneration,
 			ManifestChecksum:   graph.BaseManifestChecksum,
@@ -312,7 +354,7 @@ func newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx context.Contex
 	decrypted := false
 	if hasColumnAssetEncryptedEnvelope(raw) {
 		key := handle.Key()
-		fc := columnAssetCipherForRoot(opts.DecryptRootDir)
+		fc := opts.decryptCipher()
 		plain, decErr := OpenColumnAssetBlock(fc, key.FileID, key.Offset, raw)
 		if decErr != nil {
 			return nil, decErr
@@ -382,7 +424,7 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 	decryptedRoot := false
 	if hasColumnAssetEncryptedEnvelope(raw) {
 		rk := root.Key()
-		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(opts.DecryptRootDir), rk.FileID, rk.Offset, raw)
+		plain, decErr := OpenColumnAssetBlock(opts.decryptCipher(), rk.FileID, rk.Offset, raw)
 		if decErr != nil {
 			return nil, decErr
 		}
@@ -432,7 +474,7 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 			decryptedChunk := false
 			if hasColumnAssetEncryptedEnvelope(bytes) {
 				hk := h.Key()
-				plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(opts.DecryptRootDir), hk.FileID, hk.Offset, bytes)
+				plain, decErr := OpenColumnAssetBlock(opts.decryptCipher(), hk.FileID, hk.Offset, bytes)
 				if decErr != nil {
 					return nil, decErr
 				}

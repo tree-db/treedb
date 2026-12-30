@@ -6876,11 +6876,14 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	var hasFastFilter bool
 	var useLazyDictLike bool
 	var useAdaptiveReorder bool
+	var dictReqs map[string]collections.ProjectedDictRequirement
 	if cp.filterExpr != nil {
 		fastFilter, hasFastFilter = compileColumnarFastFilter(cp.filterExpr)
 		if !hasFastFilter {
 			return nil, false, nil
 		}
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 		useLazyDictLike = !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
 		useAdaptiveReorder = useLazyDictLike && !adaptiveConjunctReorderDisable.Load()
 		if useLazyDictLike && len(zonePreds) > 0 {
@@ -7066,7 +7069,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		return ws, nil
 	}
 
-	populateHashes := plan.hasStrColKey
+	populateHashes := plan.hasStrColKey && len(dictReqs) == 0
 	if populateHashes && (preFilter != nil || useLazyDictLike) {
 		// PreFilterColumns carries filter-only dict columns (e.g. URL/Title for
 		// LIKE '%needle%'). PopulateDictHashes hashes every dict column decoded
@@ -7089,6 +7092,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictHashes:            wantPopulateDictHashes(populateHashes),
+		DictRequirements:              dictReqs,
 		ZeroCopyGranules:              useZeroCopyGranules,
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilter.preFilterColumns(),

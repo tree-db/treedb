@@ -334,6 +334,7 @@ func (c *Collection) prepareVectorPopulationProjectionV1(ctx context.Context, sn
 	if err != nil {
 		return nil, err
 	}
+	read.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	p.read = read
 	return p, nil
 }

@@ -36,7 +36,8 @@ func replayNativeVectorGraph(db *backenddb.DB, env commitlog.CommandEnvelope, in
 	if err != nil {
 		return err
 	}
-	capacity, err := nativeVectorGraphCapacity(meta, snap, root, db.ColumnAssetRootDir(), def, h, func(uint64) error { return nil })
+	capCipher, capCipherBound := resolveHandleColumnAssetCipher(db)
+	capacity, err := nativeVectorGraphCapacityWithCipherBound(meta, snap, root, db.ColumnAssetRootDir(), capCipher, capCipherBound, def, h, func(uint64) error { return nil })
 	if err != nil {
 		return err
 	}

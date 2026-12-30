@@ -1886,7 +1886,7 @@ func extractRowSchemaValuesFromTx(
 	schema := meta.Options.RowSchema
 	paths := make([]string, len(schema.Columns))
 	for i, sc := range schema.Columns {
-		paths[i] = sc.Name
+		paths[i] = escapeRowFieldProjectorPath(sc.Name)
 	}
 	docFmt := docFormatForTx(col, meta)
 	var proj *collections.RowFieldProjector

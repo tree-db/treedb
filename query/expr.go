@@ -258,6 +258,10 @@ const (
 	fnCond
 	fnCase
 	fnJSONExtract
+	fnJSONExtractRawBSON
+	fnJSONExtractKeys
+	fnJSONExtractKeysStrict
+	fnJSONExtractKeysBaseJSON
 	fnJSONText
 	fnMeta
 	fnMongoConcat
@@ -465,6 +469,14 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnCase, true
 	case "JSON_EXTRACT":
 		return fnJSONExtract, true
+	case "JSON_EXTRACT_RAW_BSON":
+		return fnJSONExtractRawBSON, true
+	case "JSON_EXTRACT_KEYS":
+		return fnJSONExtractKeys, true
+	case "JSON_EXTRACT_KEYS_STRICT":
+		return fnJSONExtractKeysStrict, true
+	case "JSON_EXTRACT_KEYS_BASE_JSON":
+		return fnJSONExtractKeysBaseJSON, true
 	case "JSON_TEXT":
 		return fnJSONText, true
 	case "META":
@@ -728,6 +740,8 @@ type CompiledExpr struct {
 	customFunc          CustomScalarFunc
 	args                []*CompiledExpr
 	jsonPath            []string                     // pre-split path for JSON_EXTRACT when constant
+	rawBSONExtractChain []*CompiledExpr              // pre-unwound innermost->outermost chain when rooted at raw BSON _doc or fnJSONExtractRawBSON
+	rawBSONExtractRoot  *CompiledExpr                // non-nil when rooted at fnJSONExtractRawBSON; nil with non-empty chain means specialSlotDoc
 	dateUnit            dateTruncUnit                // pre-parsed unit for DATE_TRUNC when constant
 	extractField        extractFieldKind             // pre-parsed field for EXTRACT when constant
 	replBytes           []byte                       // pre-translated replacement bytes for REGEXP_REPLACE when constant
@@ -745,10 +759,22 @@ type CompiledExpr struct {
 	mongoElemKeyTree    *elemMatchKeyNode            // referenced $elem path tree for doc-mode raw BSON MONGO_ELEM_MATCH (nil = all)
 }
 
+// PrimaryRawDocField is an internal metadata field reference that always binds
+// to the primary collection's raw document (specialSlotDoc), even when a JOIN
+// or UNNEST introduces a virtual alias named "_doc".
+const PrimaryRawDocField = "\x00_primary_doc"
+
+// PrimaryRawBSONDocField is an internal metadata field reference that returns
+// the primary collection's unencoded raw BSON document bytes (or NULL for
+// non-BSON collections), preserving BSON binary subtypes and Extended JSON
+// types across materialized plans.
+const PrimaryRawBSONDocField = "\x00_primary_raw_bson_doc"
+
 const (
-	specialSlotID    = -1
-	specialSlotScore = -2
-	specialSlotDoc   = -3
+	specialSlotID         = -1
+	specialSlotScore      = -2
+	specialSlotDoc        = -3
+	specialSlotRawBSONDoc = -4
 )
 
 // CompileExpr compiles an AST Expr into a CompiledExpr by resolving every
@@ -773,8 +799,11 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if e.Path == "_score" {
 			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotScore}, nil
 		}
-		if e.Path == "_doc" {
+		if e.Path == "_doc" || e.Path == PrimaryRawDocField {
 			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotDoc}, nil
+		}
+		if e.Path == PrimaryRawBSONDocField {
+			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotRawBSONDoc}, nil
 		}
 		if idx < 0 {
 			for i := len(e.Path) - 1; i > 0; i-- {
@@ -1007,9 +1036,40 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		}
 		ce := &CompiledExpr{kind: ExprFunc, fn: fid, args: args}
 		switch fid {
-		case fnJSONExtract:
+		case fnJSONExtract, fnJSONExtractRawBSON:
 			if len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
 				ce.jsonPath = parseJSONPathSegments(args[1].lit.AsString())
+			}
+			if fid == fnJSONExtract && len(args) == 2 {
+				child := args[0]
+				switch {
+				case child.kind == ExprFieldRef && child.slotIdx == specialSlotDoc:
+					ce.rawBSONExtractChain = []*CompiledExpr{ce}
+				case child.kind == ExprFunc && child.fn == fnJSONExtractRawBSON && len(child.args) == 2:
+					ce.rawBSONExtractChain = []*CompiledExpr{child, ce}
+					ce.rawBSONExtractRoot = child
+				case child.kind == ExprFunc && child.fn == fnJSONExtract && len(child.rawBSONExtractChain) > 0:
+					chain := make([]*CompiledExpr, len(child.rawBSONExtractChain)+1)
+					copy(chain, child.rawBSONExtractChain)
+					chain[len(child.rawBSONExtractChain)] = ce
+					ce.rawBSONExtractChain = chain
+					ce.rawBSONExtractRoot = child.rawBSONExtractRoot
+				}
+			}
+		case fnJSONExtractKeys, fnJSONExtractKeysStrict, fnJSONExtractKeysBaseJSON:
+			if len(args) >= 2 {
+				allLit := true
+				keys := make([]string, 0, len(args)-1)
+				for _, a := range args[1:] {
+					if a.kind != ExprLiteral || a.lit.Kind != KindString {
+						allLit = false
+						break
+					}
+					keys = append(keys, a.lit.AsString())
+				}
+				if allLit {
+					ce.jsonPath = keys
+				}
 			}
 		case fnMongoPath, fnMongoAggPath:
 			if len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
@@ -1176,16 +1236,38 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 				if err := rawDoc.Validate(); err != nil {
 					return Value{}, err
 				}
-				extJSON, err := bson.MarshalExtJSON(rawDoc, false, false)
+				docVal := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: meta.Document}
+				if arena != nil {
+					limit := arena.maxContiguousAlloc()
+					if limit < 0 {
+						limit = math.MaxInt64
+					}
+					if limit == 0 {
+						return Value{}, ErrMemoryLimitExceeded
+					}
+					exactLen, lErr := collections.BSONCoreValueRelaxedExtJSONLen(docVal, limit)
+					if lErr != nil {
+						if errors.Is(lErr, collections.ErrIndexedRawDocBudgetExceeded) {
+							return Value{}, ErrMemoryLimitExceeded
+						}
+						return Value{}, lErr
+					}
+					buf, aErr := arena.Alloc(int(exactLen))
+					if aErr != nil {
+						return Value{}, aErr
+					}
+					out, encErr := collections.AppendBSONCoreValueRelaxedExtJSON(buf[:0], docVal, exactLen)
+					if encErr != nil {
+						if errors.Is(encErr, collections.ErrIndexedRawDocBudgetExceeded) {
+							return Value{}, ErrMemoryLimitExceeded
+						}
+						return Value{}, encErr
+					}
+					return BytesValue(out), nil
+				}
+				extJSON, err := collections.AppendBSONCoreValueRelaxedExtJSON(nil, docVal, math.MaxInt64)
 				if err != nil {
 					return Value{}, err
-				}
-				if arena != nil {
-					cp, err := arena.CopyBytes(extJSON)
-					if err != nil {
-						return Value{}, err
-					}
-					return BytesValue(cp), nil
 				}
 				return BytesValue(extJSON), nil
 			case collections.DocumentFormatTemplateV1:
@@ -1214,6 +1296,13 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 			default:
 				return BytesValue(meta.Document), nil
 			}
+		case specialSlotRawBSONDoc:
+			if meta.DocFormat != collections.DocumentFormatBSON || len(meta.Document) == 0 {
+				return NullValue(), nil
+			}
+			// Borrow meta.Document for the current row evaluation (matching
+			// JSON specialSlotDoc); callers retaining values past the row clone.
+			return BytesValue(meta.Document), nil
 		default:
 			if ce.slotIdx < 0 || ce.slotIdx >= len(tuple) {
 				return MissingValue(), nil
@@ -1270,8 +1359,14 @@ func (ce *CompiledExpr) EvalBool(tuple []Value, meta RowMeta, arena *ByteArena, 
 // parseJSONPathSegments splits a JSON path such as "$[0]", "$.a.b", or
 // "$.a[1].b[2]" into jsonparser/traverseObjectPath segments ("a", "[1]", "b", "[2]").
 func parseJSONPathSegments(raw string) []string {
-	p := strings.TrimPrefix(raw, "$.")
-	p = strings.TrimPrefix(p, "$")
+	var p string
+	if strings.HasPrefix(raw, "$.") {
+		p = raw[2:]
+	} else if strings.HasPrefix(raw, "$") {
+		p = raw[1:]
+	} else {
+		p = raw
+	}
 	if p == "" {
 		return nil
 	}
@@ -1329,6 +1424,1026 @@ func traverseObjectPath(v Value, parts []string) Value {
 		}
 	}
 	return cur
+}
+
+func extractRawBSONJSONPathExtJSONFallback(rawDoc []byte, parts []string, arena *ByteArena) (Value, error) {
+	docVal := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: rawDoc}
+	var (
+		extJSON []byte
+		mErr    error
+	)
+	if arena != nil && (arena.maxBytes > 0 || arena.onReserve != nil) {
+		limit := arena.reclaimableRemainingBudgetBytes()
+		if limit < 0 {
+			limit = math.MaxInt64
+		}
+		if limit == 0 {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		exactLen, lErr := collections.BSONCoreValueRelaxedExtJSONLen(docVal, limit)
+		if lErr != nil {
+			if errors.Is(lErr, collections.ErrIndexedRawDocBudgetExceeded) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			return Value{}, lErr
+		}
+		if exactLen > 0 {
+			if !arena.reserveHeapBytes(exactLen) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			defer arena.releaseHeapBytes(exactLen)
+			extJSON = make([]byte, 0, int(exactLen))
+		}
+		extJSON, mErr = collections.AppendBSONCoreValueRelaxedExtJSON(extJSON, docVal, exactLen)
+		if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+	} else {
+		extJSON, mErr = collections.AppendBSONCoreValueRelaxedExtJSON(nil, docVal, math.MaxInt64)
+	}
+	if mErr != nil {
+		return Value{}, mErr
+	}
+	raw, dt, _, gErr := jsonparser.Get(extJSON, parts...)
+	if gErr != nil {
+		return NullValue(), nil
+	}
+	val, pErr := parseJSONParserValue(raw, dt, arena)
+	if pErr != nil {
+		return Value{}, pErr
+	}
+	return detachValueBytesFromExtJSON(val, arena)
+}
+
+func bsonCoreValueToRawExtractValue(v bsoncore.Value, arena *ByteArena, mongoMode bool) (Value, error) {
+	switch v.Type {
+	case bsoncore.TypeArray:
+		arr, ok := v.ArrayOK()
+		if !ok || len(arr) < 5 {
+			return NullValue(), fmt.Errorf("query: invalid BSON array")
+		}
+		// Count elements with zero allocations and charge the output []Value
+		// backing storage against the arena budget before allocating.
+		body := arr[4 : len(arr)-1]
+		var count int
+		for scan := body; len(scan) > 0; {
+			_, rest, ok := bsoncore.ReadElement(scan)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON array element")
+			}
+			scan = rest
+			count++
+		}
+		if count == 0 {
+			return ArrayValue(nil), nil
+		}
+		if arena != nil && !arena.reserveHeapBytes(int64(count)*valueElemSize) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		elems := make([]Value, 0, count)
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON array element")
+			}
+			body = rest
+			qv, err := bsonCoreValueToRawExtractValue(el.Value(), arena, mongoMode)
+			if err != nil {
+				return Value{}, err
+			}
+			elems = append(elems, qv)
+		}
+		return ArrayValue(elems), nil
+	case bsoncore.TypeEmbeddedDocument:
+		sub, ok := v.DocumentOK()
+		if !ok || len(sub) < 5 {
+			return NullValue(), fmt.Errorf("query: invalid BSON embedded document")
+		}
+		// Count elements and key bytes with zero allocations and charge the
+		// output []Value backing storage and keys before allocating.
+		body := sub[4 : len(sub)-1]
+		var count int
+		var keyBytes int64
+		for scan := body; len(scan) > 0; {
+			el, rest, ok := bsoncore.ReadElement(scan)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			scan = rest
+			count++
+			keyBytes += int64(len(el.Key()))
+		}
+		if count == 0 {
+			return ObjectValue(nil), nil
+		}
+		if arena != nil && !arena.reserveHeapBytes(int64(count)*2*valueElemSize+keyBytes) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		kv := make([]Value, 0, count*2)
+		for len(body) > 0 {
+			el, rest, ok := bsoncore.ReadElement(body)
+			if !ok {
+				return NullValue(), fmt.Errorf("query: invalid BSON document element")
+			}
+			body = rest
+			qv, err := bsonCoreValueToRawExtractValue(el.Value(), arena, mongoMode)
+			if err != nil {
+				return Value{}, err
+			}
+			kv = append(kv, StringValue(el.Key()), qv)
+		}
+		return ObjectValue(kv), nil
+	case bsoncore.TypeNull, bsoncore.TypeBoolean,
+		bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeString,
+		bsoncore.TypeBinary, bsoncore.TypeDecimal128:
+		qv, err := bsonCoreValueToQueryValueOpts(v, arena, mongoMode)
+		if err == nil {
+			return qv, nil
+		}
+		if !errors.Is(err, ErrUnsupportedPlan) {
+			return Value{}, err
+		}
+	case bsoncore.TypeDouble:
+		if f, ok := v.DoubleOK(); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return Float64Value(f), nil
+		}
+	}
+	// Leaf requires relaxed Extended JSON (e.g. fractional/out-of-range
+	// Decimal128, non-finite Double, DateTime, ObjectID, Undefined).
+	return marshalAndParseRawBSONScalarExtJSON(v, []string{"v"}, arena)
+}
+
+func extractRawBSONScalarExtJSON(v bsoncore.Value, suffix []string, arena *ByteArena) (Value, error) {
+	keys := make([]string, 1+len(suffix))
+	keys[0] = "v"
+	copy(keys[1:], suffix)
+	return marshalAndParseRawBSONScalarExtJSON(v, keys, arena)
+}
+
+func marshalAndParseRawBSONScalarExtJSON(v bsoncore.Value, keys []string, arena *ByteArena) (Value, error) {
+	// Strip the synthetic leading "v" key used by older wrapped-document callers;
+	// encode v directly via the zero-internal-buffer bsoncore ExtJSON streamer.
+	suffix := keys
+	if len(suffix) > 0 && suffix[0] == "v" {
+		suffix = suffix[1:]
+	}
+	var (
+		extJSON []byte
+		err     error
+	)
+	if arena != nil && (arena.maxBytes > 0 || arena.onReserve != nil) {
+		limit := arena.reclaimableRemainingBudgetBytes()
+		if limit < 0 {
+			limit = math.MaxInt64
+		}
+		if limit == 0 {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		exactLen, lErr := collections.BSONCoreValueRelaxedExtJSONLen(v, limit)
+		if lErr != nil {
+			if errors.Is(lErr, collections.ErrIndexedRawDocBudgetExceeded) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			return Value{}, lErr
+		}
+		if exactLen > 0 {
+			if !arena.reserveHeapBytes(exactLen) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			defer arena.releaseHeapBytes(exactLen)
+			extJSON = make([]byte, 0, int(exactLen))
+		}
+		extJSON, err = collections.AppendBSONCoreValueRelaxedExtJSON(extJSON, v, exactLen)
+		if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+	} else {
+		extJSON, err = collections.AppendBSONCoreValueRelaxedExtJSON(nil, v, math.MaxInt64)
+	}
+	if err != nil {
+		return Value{}, err
+	}
+	if len(extJSON) == 0 {
+		return NullValue(), nil
+	}
+	var (
+		raw []byte
+		dt  jsonparser.ValueType
+	)
+	if len(suffix) == 0 {
+		var gErr error
+		raw, dt, _, gErr = jsonparser.Get(extJSON)
+		if gErr != nil {
+			return NullValue(), nil
+		}
+	} else {
+		var gErr error
+		raw, dt, _, gErr = jsonparser.Get(extJSON, suffix...)
+		if gErr != nil {
+			return NullValue(), nil
+		}
+	}
+	// Copy selected bytes out of extJSON into arena/owned storage so the
+	// returned Value never pins the full encoder buffer.
+	if dt == jsonparser.String && bytes.IndexByte(raw, '\\') < 0 {
+		if arena != nil {
+			cp, aErr := arena.CopyBytes(raw)
+			if aErr != nil {
+				return Value{}, aErr
+			}
+			return StringBytesValue(cp), nil
+		}
+		return StringBytesValue(bytes.Clone(raw)), nil
+	}
+	out, pErr := parseJSONParserValue(raw, dt, arena)
+	if pErr != nil {
+		return Value{}, pErr
+	}
+	return detachValueBytesFromExtJSON(out, arena)
+}
+
+func detachValueBytesFromExtJSON(v Value, arena *ByteArena) (Value, error) {
+	switch v.Kind {
+	case KindString:
+		if len(v.Bytes) == 0 {
+			return v, nil
+		}
+		if arena != nil {
+			cp, err := arena.CopyBytes(v.Bytes)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		}
+		return StringBytesValue(bytes.Clone(v.Bytes)), nil
+	case KindBytes:
+		if len(v.Bytes) == 0 {
+			return v, nil
+		}
+		if arena != nil {
+			cp, err := arena.CopyBytes(v.Bytes)
+			if err != nil {
+				return Value{}, err
+			}
+			return BytesWithSubtypeValue(cp, byte(v.I64)), nil
+		}
+		return BytesWithSubtypeValue(bytes.Clone(v.Bytes), byte(v.I64)), nil
+	case KindArray, KindObject:
+		if len(v.Elems) == 0 {
+			return v, nil
+		}
+		// parseJSONParserValueOpts already reserved v.Elems backing storage
+		// against arena; detach elements in place without double-charging.
+		for i := range v.Elems {
+			detached, err := detachValueBytesFromExtJSON(v.Elems[i], arena)
+			if err != nil {
+				return Value{}, err
+			}
+			v.Elems[i] = detached
+		}
+		return v, nil
+	default:
+		return v, nil
+	}
+}
+
+func lookupRawBSONValueWithSuffix(start bsoncore.Value, parts []string) (cur bsoncore.Value, suffix []string, found bool) {
+	cur = start
+	for i, p := range parts {
+		switch cur.Type {
+		case bsoncore.TypeArray:
+			if len(p) < 3 || p[0] != '[' || p[len(p)-1] != ']' {
+				return bsoncore.Value{}, nil, false
+			}
+			idx, err := strconv.Atoi(p[1 : len(p)-1])
+			if err != nil || idx < 0 {
+				return bsoncore.Value{}, nil, false
+			}
+			el, err := bsoncore.Array(cur.Data).IndexErr(uint(idx))
+			if err != nil {
+				return bsoncore.Value{}, nil, false
+			}
+			cur = el
+		case bsoncore.TypeEmbeddedDocument:
+			rv, err := bsoncore.Document(cur.Data).LookupErr(p)
+			if err != nil {
+				return bsoncore.Value{}, nil, false
+			}
+			cur = rv
+		default:
+			return cur, parts[i:], true
+		}
+	}
+	return cur, nil, true
+}
+
+func lookupRawBSONPathWithSuffix(rawDoc []byte, parts []string) (cur bsoncore.Value, suffix []string, found bool) {
+	return lookupRawBSONValueWithSuffix(bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: rawDoc}, parts)
+}
+
+func convertResolvedRawBSONValue(cur bsoncore.Value, suffix []string, arena *ByteArena, mongoMode bool) (Value, error) {
+	if len(suffix) > 0 {
+		// Path continues past a resolved BSON scalar (e.g. "$.[0].$date" or
+		// "$.items[0].oid.$oid"): marshal only the already-resolved scalar so
+		// literal keys like "[0]" or escaped names are never re-parsed.
+		return extractRawBSONScalarExtJSON(cur, suffix, arena)
+	}
+	if cur.Type == bsoncore.TypeDateTime {
+		if dt, ok := cur.DateTimeOK(); ok {
+			if mongoMode {
+				return DateTimeValue(dt), nil
+			}
+			return Int64Value(dt), nil
+		}
+	}
+	if cur.Type == bsoncore.TypeObjectID {
+		if oid, ok := cur.ObjectIDOK(); ok {
+			if arena != nil {
+				buf, err := arena.Alloc(len(oid))
+				if err != nil {
+					return Value{}, err
+				}
+				copy(buf, oid[:])
+				return Value{Kind: KindObjectID, Bytes: buf}, nil
+			}
+			return ObjectIDValue(oid), nil
+		}
+	}
+	// Recursively convert selected values so native BSON leaves (Binary with
+	// subtype, exact int64/uint64 Decimal128, finite doubles, ints, strings,
+	// bools, null) stay native inside selected objects/arrays while leaves that
+	// require relaxed Extended JSON (fractional Decimal128, non-finite doubles,
+	// DateTime, ObjectID, Undefined) fall back leaf-by-leaf.
+	return bsonCoreValueToRawExtractValue(cur, arena, mongoMode)
+}
+
+func extractRawBSONLiteralKeys(rawDoc []byte, keys []string, arena *ByteArena, mongoMode bool) (Value, error) {
+	if len(rawDoc) == 0 {
+		return NullValue(), nil
+	}
+	if err := bson.Raw(rawDoc).Validate(); err != nil {
+		return Value{}, err
+	}
+	cur := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: rawDoc}
+	for _, k := range keys {
+		switch cur.Type {
+		case bsoncore.TypeEmbeddedDocument:
+			rv, err := bsoncore.Document(cur.Data).LookupErr(k)
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = rv
+		case bsoncore.TypeArray:
+			if len(k) < 3 || k[0] != '[' || k[len(k)-1] != ']' {
+				return NullValue(), nil
+			}
+			idx, err := strconv.Atoi(k[1 : len(k)-1])
+			if err != nil || idx < 0 {
+				return NullValue(), nil
+			}
+			el, err := bsoncore.Array(cur.Data).IndexErr(uint(idx))
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = el
+		default:
+			return NullValue(), nil
+		}
+	}
+	return convertResolvedRawBSONValue(cur, nil, arena, mongoMode)
+}
+
+func extractRawBSONJSONPath(rawDoc []byte, parts []string, arena *ByteArena, mongoMode bool) (Value, error) {
+	if len(rawDoc) == 0 {
+		return NullValue(), nil
+	}
+	if err := bson.Raw(rawDoc).Validate(); err != nil {
+		return Value{}, err
+	}
+	cur, suffix, found := lookupRawBSONPathWithSuffix(rawDoc, parts)
+	if !found {
+		return NullValue(), nil
+	}
+	return convertResolvedRawBSONValue(cur, suffix, arena, mongoMode)
+}
+
+func applyJSONExtractToValue(src Value, path []string, arena *ByteArena) (Value, error) {
+	if src.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	if len(path) == 0 {
+		if src.Kind == KindString || src.Kind == KindBytes {
+			raw, dt, _, err := jsonparser.Get(src.Bytes)
+			if err != nil {
+				return NullValue(), nil
+			}
+			return parseJSONParserValue(raw, dt, arena)
+		}
+		return src, nil
+	}
+	cur := src
+	for i, p := range path {
+		switch cur.Kind {
+		case KindString, KindBytes:
+			raw, dt, _, err := jsonparser.Get(cur.Bytes, path[i:]...)
+			if err != nil {
+				return NullValue(), nil
+			}
+			return parseJSONParserValue(raw, dt, arena)
+		case KindDateTime:
+			if strings.HasPrefix(p, "$") {
+				bv := bsoncore.Value{
+					Type: bsoncore.TypeDateTime,
+					Data: bsoncore.AppendDateTime(nil, cur.I64),
+				}
+				return extractRawBSONScalarExtJSON(bv, path[i:], arena)
+			}
+			return NullValue(), nil
+		case KindObjectID:
+			if len(cur.Bytes) == 12 && strings.HasPrefix(p, "$") {
+				bv := bsoncore.Value{
+					Type: bsoncore.TypeObjectID,
+					Data: cur.Bytes,
+				}
+				return extractRawBSONScalarExtJSON(bv, path[i:], arena)
+			}
+			return NullValue(), nil
+		case KindArray:
+			if len(p) < 3 || p[0] != '[' || p[len(p)-1] != ']' {
+				return NullValue(), nil
+			}
+			idx, err := strconv.Atoi(p[1 : len(p)-1])
+			if err != nil || idx < 0 || idx >= len(cur.Elems) {
+				return NullValue(), nil
+			}
+			cur = cur.Elems[idx]
+		case KindObject:
+			found := false
+			for j := 0; j+1 < len(cur.Elems); j += 2 {
+				if cur.Elems[j].Kind == KindString && string(cur.Elems[j].Bytes) == p {
+					cur = cur.Elems[j+1]
+					found = true
+					break
+				}
+			}
+			if !found {
+				return NullValue(), nil
+			}
+		default:
+			return NullValue(), nil
+		}
+	}
+	if cur.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	return cur, nil
+}
+
+func evalJSONExtractPathSegments(ce *CompiledExpr, tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) ([]string, bool, error) {
+	if len(ce.jsonPath) > 0 {
+		return ce.jsonPath, true, nil
+	}
+	pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return nil, false, err
+	}
+	if pv.IsNullOrMissing() {
+		return nil, false, nil
+	}
+	return parseJSONPathSegments(pv.AsString()), true, nil
+}
+
+// evalRawBSONDollarSuffix evaluates a `$`-prefixed JSONPath suffix against a
+// resolved raw BSON value while matching projected-slot SQL/Mongo semantics for
+// every BSON scalar type.
+func evalRawBSONDollarSuffix(cur bsoncore.Value, suffix []string, arena *ByteArena, mongoMode, fromContainer bool) (Value, bool, error) {
+	switch cur.Type {
+	case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
+		return Value{}, false, nil
+	case bsoncore.TypeDateTime:
+		// A DateTime extracted directly from _doc projects as SQL Int64
+		// (no $date wrapper), whereas a DateTime inside a previously
+		// selected container projects as an Extended JSON {"$date":...}
+		// wrapper in bsonCoreValueToRawExtractValue.
+		if mongoMode || fromContainer {
+			v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+			return v, true, err
+		}
+		return NullValue(), true, nil
+	case bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeBoolean:
+		// In SQL mode, an intermediate JSON_EXTRACT of an int/bool
+		// yields a native SQL scalar, not an Extended JSON wrapper object;
+		// match projected-slot evaluation by returning NULL.
+		if mongoMode {
+			v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+			return v, true, err
+		}
+		return NullValue(), true, nil
+	case bsoncore.TypeDouble:
+		// Finite doubles project as native SQL Float64 (no $numberDouble wrapper),
+		// whereas non-finite doubles (NaN/Inf) project as relaxed ExtJSON wrappers.
+		if !mongoMode {
+			if f, ok := cur.DoubleOK(); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return NullValue(), true, nil
+			}
+		}
+		v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+		return v, true, err
+	case bsoncore.TypeDecimal128:
+		// Exact int64/uint64 Decimal128 values project as native SQL integers
+		// (no $numberDecimal wrapper), whereas fractional or out-of-range
+		// Decimal128 values project as relaxed ExtJSON wrappers.
+		if !mongoMode {
+			if _, convErr := bsonCoreValueToQueryValueOpts(cur, nil, false); convErr == nil {
+				return NullValue(), true, nil
+			}
+		}
+		v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+		return v, true, err
+	case bsoncore.TypeBinary:
+		// Check whether the binary payload parses as JSON containing
+		// the leading literal `$`-prefixed key (including explicit JSON null
+		// or an object missing a deeper descendant) before falling back to the
+		// Extended JSON `$binary` wrapper.
+		_, binData, _ := cur.BinaryOK()
+		if len(suffix) > 0 {
+			if rawLead, dtLead, leadFound, lErr := resolveStructuredJSONPathRawBytes(binData, suffix[:1], true); lErr == nil && leadFound {
+				if len(suffix) == 1 {
+					v, err := parseJSONParserValue(rawLead, dtLead, arena)
+					return v, true, err
+				}
+				if rawJSON, dt, found, rErr := resolveStructuredJSONPathRawBytes(binData, suffix, true); rErr == nil && found {
+					v, err := parseJSONParserValue(rawJSON, dt, arena)
+					return v, true, err
+				}
+				return NullValue(), true, nil
+			}
+		}
+		v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+		return v, true, err
+	default:
+		v, err := extractRawBSONScalarExtJSON(cur, suffix, arena)
+		return v, true, err
+	}
+}
+
+// evalDirectOrNestedRawBSONJSONExtract evaluates pre-resolved direct or
+// arbitrary-depth nested JSON_EXTRACT(..., pathN) chains rooted at streaming
+// raw BSON _doc or fnJSONExtractRawBSON in a single evaluation pass:
+//   - Chain eligibility and root are precomputed at compile time (O(1) guard).
+//   - Each link is evaluated once innermost-to-outermost, with NULL/missing
+//     short-circuiting before evaluating any outer path expression.
+//   - Intermediate document/array links stay in raw BSON so arbitrary-depth
+//     "$..." wrapper lookups on resolved BSON scalars (e.g. DateTime -> $date,
+//     Binary -> $binary) traverse that scalar's Extended JSON wrapper before
+//     terminal conversion.
+//   - BSON strings and binary payloads use applyJSONExtractToValue for "$" and
+//     ordinary (non-"$") nested extraction, matching projected-slot semantics.
+func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	chain := ce.rawBSONExtractChain
+	mongoMode := semantics == NullSemanticsMongo
+	if len(chain) == 1 && ce.rawBSONExtractRoot == nil {
+		path, ok, err := evalJSONExtractPathSegments(ce, tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		return extractRawBSONJSONPath(meta.Document, path, arena, mongoMode)
+	}
+	var rawDoc []byte
+	if ce.rawBSONExtractRoot != nil {
+		src, err := ce.rawBSONExtractRoot.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if src.IsNullOrMissing() || src.Kind != KindBytes || len(src.Bytes) == 0 {
+			return NullValue(), nil
+		}
+		rawDoc = src.Bytes
+	} else {
+		rawDoc = meta.Document
+	}
+	innermost := chain[0]
+	innerPath, ok, err := evalJSONExtractPathSegments(innermost, tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if !ok {
+		return NullValue(), nil
+	}
+	if err := bson.Raw(rawDoc).Validate(); err != nil {
+		return Value{}, err
+	}
+	cur, suffix, found := lookupRawBSONPathWithSuffix(rawDoc, innerPath)
+	if !found || (len(suffix) == 0 && cur.Type == bsoncore.TypeNull) {
+		return NullValue(), nil
+	}
+	var (
+		val           Value
+		haveVal       bool
+		fromContainer bool
+	)
+	if len(suffix) > 0 {
+		val, err = extractRawBSONScalarExtJSON(cur, suffix, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if val.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		haveVal = true
+	}
+	for i := 1; i < len(chain); i++ {
+		if haveVal {
+			if val.IsNullOrMissing() {
+				return NullValue(), nil
+			}
+			stepPath, ok, err := evalJSONExtractPathSegments(chain[i], tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if !ok {
+				return NullValue(), nil
+			}
+			val, err = applyJSONExtractToValue(val, stepPath, arena)
+			if err != nil {
+				return Value{}, err
+			}
+			continue
+		}
+		stepPath, ok, err := evalJSONExtractPathSegments(chain[i], tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		if len(stepPath) == 0 {
+			if cur.Type == bsoncore.TypeString || cur.Type == bsoncore.TypeBinary {
+				rawVal, err := convertResolvedRawBSONValue(cur, nil, arena, mongoMode)
+				if err != nil {
+					return Value{}, err
+				}
+				val, err = applyJSONExtractToValue(rawVal, nil, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				haveVal = true
+			}
+			continue
+		}
+		if strings.HasPrefix(stepPath[0], "$") {
+			dollarVal, handled, dErr := evalRawBSONDollarSuffix(cur, stepPath, arena, mongoMode, fromContainer)
+			if dErr != nil {
+				return Value{}, dErr
+			}
+			if handled {
+				if dollarVal.Kind == KindNull {
+					return NullValue(), nil
+				}
+				val = dollarVal
+				haveVal = true
+				continue
+			}
+		}
+		if cur.Type == bsoncore.TypeEmbeddedDocument || cur.Type == bsoncore.TypeArray {
+			nextCur, nextSuffix, nextFound := lookupRawBSONValueWithSuffix(cur, stepPath)
+			if !nextFound || (len(nextSuffix) == 0 && nextCur.Type == bsoncore.TypeNull) {
+				return NullValue(), nil
+			}
+			if len(nextSuffix) == 0 {
+				fromContainer = true
+				cur = nextCur
+				continue
+			}
+			if strings.HasPrefix(nextSuffix[0], "$") {
+				dollarVal, handled, dErr := evalRawBSONDollarSuffix(nextCur, nextSuffix, arena, mongoMode, true)
+				if dErr != nil {
+					return Value{}, dErr
+				}
+				if handled {
+					if dollarVal.Kind == KindNull {
+						return NullValue(), nil
+					}
+					val = dollarVal
+					haveVal = true
+					continue
+				}
+			}
+			if nextCur.Type == bsoncore.TypeString || nextCur.Type == bsoncore.TypeBinary {
+				rawVal, err := convertResolvedRawBSONValue(nextCur, nil, arena, mongoMode)
+				if err != nil {
+					return Value{}, err
+				}
+				val, err = applyJSONExtractToValue(rawVal, nextSuffix, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				haveVal = true
+				continue
+			}
+			return NullValue(), nil
+		}
+		innerVal, err := convertResolvedRawBSONValue(cur, nil, arena, mongoMode)
+		if err != nil {
+			return Value{}, err
+		}
+		val, err = applyJSONExtractToValue(innerVal, stepPath, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		haveVal = true
+	}
+	if haveVal {
+		return val, nil
+	}
+	if fromContainer && (cur.Type == bsoncore.TypeDateTime || cur.Type == bsoncore.TypeObjectID) {
+		return bsonCoreValueToRawExtractValue(cur, arena, mongoMode)
+	}
+	return convertResolvedRawBSONValue(cur, nil, arena, mongoMode)
+}
+
+// splitCombinedBracketSegment splits a combined field+index arrow segment such
+// as "items[0]" or "grid[1][2]" into its leading field name and trailing
+// bracketed non-negative array indices (e.g. "items", [0]). Returns ok=false
+// for standalone "[0]" or malformed segments so literal keys are untouched.
+func splitCombinedBracketSegment(seg string) (field string, indices []int, ok bool) {
+	open := strings.IndexByte(seg, '[')
+	if open <= 0 || seg[len(seg)-1] != ']' {
+		return "", nil, false
+	}
+	field = seg[:open]
+	rest := seg[open:]
+	for len(rest) > 0 {
+		if rest[0] != '[' {
+			return "", nil, false
+		}
+		closeIdx := strings.IndexByte(rest, ']')
+		if closeIdx <= 1 {
+			return "", nil, false
+		}
+		idx, err := strconv.Atoi(rest[1:closeIdx])
+		if err != nil || idx < 0 {
+			return "", nil, false
+		}
+		indices = append(indices, idx)
+		rest = rest[closeIdx+1:]
+	}
+	return field, indices, len(indices) > 0
+}
+
+func traverseLiteralObjectKeysWithArena(v Value, keys []string, arena *ByteArena, reparseStrings bool) (Value, error) {
+	cur := v
+	for ki, k := range keys {
+		if cur.Kind == KindObjectID {
+			if reparseStrings && ki == len(keys)-1 && k == "$oid" {
+				n := hex.EncodedLen(len(cur.Bytes))
+				if arena != nil {
+					out, err := arena.Alloc(n)
+					if err != nil {
+						return Value{}, err
+					}
+					hex.Encode(out, cur.Bytes)
+					return StringBytesValue(out), nil
+				}
+				out := make([]byte, n)
+				hex.Encode(out, cur.Bytes)
+				return StringBytesValue(out), nil
+			}
+			return MissingValue(), nil
+		}
+		if cur.Kind == KindString || cur.Kind == KindBytes {
+			if !reparseStrings {
+				return MissingValue(), nil
+			}
+			return extractLiteralJSONKeys(cur.Bytes, keys[ki:], arena, true)
+		}
+		if cur.Kind == KindArray {
+			if len(k) >= 3 && k[0] == '[' && k[len(k)-1] == ']' {
+				idx, err := strconv.Atoi(k[1 : len(k)-1])
+				if err != nil || idx < 0 || idx >= len(cur.Elems) {
+					return MissingValue(), nil
+				}
+				cur = cur.Elems[idx]
+				continue
+			}
+			return MissingValue(), nil
+		}
+		if cur.Kind != KindObject {
+			return MissingValue(), nil
+		}
+		found := false
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].Kind == KindString && string(cur.Elems[i].Bytes) == k {
+				cur = cur.Elems[i+1]
+				found = true
+				break
+			}
+		}
+		if !found && reparseStrings {
+			if baseField, idxs, ok := splitCombinedBracketSegment(k); ok {
+				for i := 0; i+1 < len(cur.Elems); i += 2 {
+					if cur.Elems[i].Kind == KindString && string(cur.Elems[i].Bytes) == baseField {
+						next := cur.Elems[i+1]
+						matched := true
+						for ii, idx := range idxs {
+							if next.Kind == KindString || next.Kind == KindBytes {
+								subKeys := make([]string, 0, len(idxs)-ii+len(keys)-ki-1)
+								for _, remIdx := range idxs[ii:] {
+									subKeys = append(subKeys, "["+strconv.Itoa(remIdx)+"]")
+								}
+								subKeys = append(subKeys, keys[ki+1:]...)
+								return extractLiteralJSONKeys(next.Bytes, subKeys, arena, true)
+							}
+							if next.Kind != KindArray || idx < 0 || idx >= len(next.Elems) {
+								matched = false
+								break
+							}
+							next = next.Elems[idx]
+						}
+						if matched {
+							cur = next
+							found = true
+						}
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			return MissingValue(), nil
+		}
+	}
+	return cur, nil
+}
+
+func traverseLiteralObjectKeys(v Value, keys []string) Value {
+	res, err := traverseLiteralObjectKeysWithArena(v, keys, nil, true)
+	if err != nil {
+		return MissingValue()
+	}
+	return res
+}
+
+func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena, reparseStrings bool) (Value, error) {
+	if len(keys) == 0 {
+		return NullValue(), nil
+	}
+	cur := bytes.TrimLeft(doc, " \t\r\n")
+	if len(cur) == 0 {
+		return NullValue(), nil
+	}
+	var dt jsonparser.ValueType
+	switch cur[0] {
+	case '{':
+		dt = jsonparser.Object
+	case '[':
+		dt = jsonparser.Array
+	default:
+		return NullValue(), nil
+	}
+	for _, k := range keys {
+		if dt == jsonparser.String {
+			if !reparseStrings {
+				return NullValue(), nil
+			}
+			unescaped, err := jsonparser.Unescape(cur, nil)
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = bytes.TrimLeft(unescaped, " \t\r\n")
+			if len(cur) == 0 {
+				return NullValue(), nil
+			}
+			switch cur[0] {
+			case '{':
+				dt = jsonparser.Object
+			case '[':
+				dt = jsonparser.Array
+			default:
+				return NullValue(), nil
+			}
+		}
+		if dt == jsonparser.Array {
+			if len(k) < 3 || k[0] != '[' || k[len(k)-1] != ']' {
+				return NullValue(), nil
+			}
+			idx, err := strconv.Atoi(k[1 : len(k)-1])
+			if err != nil || idx < 0 {
+				return NullValue(), nil
+			}
+			nextRaw, nextType, _, err := jsonparser.Get(cur, k)
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = nextRaw
+			dt = nextType
+			continue
+		}
+		if dt != jsonparser.Object {
+			return NullValue(), nil
+		}
+		// jsonparser.Get interprets "[N]" as an array index rather than a literal
+		// object key, and compares raw JSON key bytes without unescaping
+		// backslashes/quotes. Walk the object directly in those cases.
+		var (
+			nextRaw  []byte
+			nextType jsonparser.ValueType
+			err      error
+		)
+		if (len(k) >= 2 && k[0] == '[' && k[len(k)-1] == ']') || strings.ContainsAny(k, `\"`) {
+			found := false
+			err = jsonparser.ObjectEach(cur, func(key []byte, value []byte, dataType jsonparser.ValueType, _ int) error {
+				if found {
+					return nil
+				}
+				// jsonparser.ObjectEach already unescapes keys before invoking
+				// the callback; do not unescape a second time.
+				if string(key) == k {
+					nextRaw = value
+					nextType = dataType
+					found = true
+				}
+				return nil
+			})
+			if err != nil {
+				return NullValue(), nil
+			}
+			if !found {
+				err = jsonparser.KeyPathNotFoundError
+			}
+		} else {
+			nextRaw, nextType, _, err = jsonparser.Get(cur, k)
+		}
+		if err != nil {
+			if reparseStrings {
+				if baseField, idxs, ok := splitCombinedBracketSegment(k); ok {
+					var bRaw []byte
+					var bType jsonparser.ValueType
+					var bErr error
+					if strings.ContainsAny(baseField, `\"`) || (len(baseField) >= 2 && baseField[0] == '[' && baseField[len(baseField)-1] == ']') {
+						bFound := false
+						bErr = jsonparser.ObjectEach(cur, func(key []byte, value []byte, dataType jsonparser.ValueType, _ int) error {
+							if bFound {
+								return nil
+							}
+							if string(key) == baseField {
+								bRaw = value
+								bType = dataType
+								bFound = true
+							}
+							return nil
+						})
+						if bErr == nil && !bFound {
+							bErr = jsonparser.KeyPathNotFoundError
+						}
+					} else {
+						bRaw, bType, _, bErr = jsonparser.Get(cur, baseField)
+					}
+					if bErr == nil {
+						cur = bRaw
+						dt = bType
+						idxOK := true
+						for _, idx := range idxs {
+							if dt == jsonparser.String {
+								unescaped, uErr := jsonparser.Unescape(cur, nil)
+								if uErr != nil {
+									idxOK = false
+									break
+								}
+								cur = bytes.TrimLeft(unescaped, " \t\r\n")
+								if len(cur) == 0 || cur[0] != '[' {
+									idxOK = false
+									break
+								}
+								dt = jsonparser.Array
+							}
+							if dt != jsonparser.Array {
+								idxOK = false
+								break
+							}
+							elRaw, elType, _, elErr := jsonparser.Get(cur, "["+strconv.Itoa(idx)+"]")
+							if elErr != nil {
+								idxOK = false
+								break
+							}
+							cur = elRaw
+							dt = elType
+						}
+						if idxOK {
+							continue
+						}
+					}
+				}
+			}
+			return NullValue(), nil
+		}
+		cur = nextRaw
+		dt = nextType
+	}
+	return parseJSONParserValue(cur, dt, arena)
 }
 
 func valueTruthy(v Value) bool {
@@ -2874,9 +3989,36 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		return NullValue(), nil
 
+	case fnJSONExtractRawBSON:
+		if len(ce.args) != 2 {
+			return NullValue(), nil
+		}
+		src, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if src.IsNullOrMissing() || src.Kind != KindBytes || len(src.Bytes) == 0 {
+			return NullValue(), nil
+		}
+		path := ce.jsonPath
+		if len(path) == 0 {
+			pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if pv.IsNullOrMissing() {
+				return NullValue(), nil
+			}
+			path = parseJSONPathSegments(pv.AsString())
+		}
+		return extractRawBSONJSONPath(src.Bytes, path, arena, semantics == NullSemanticsMongo)
+
 	case fnJSONExtract:
 		if len(ce.args) != 2 {
 			return NullValue(), nil
+		}
+		if len(ce.rawBSONExtractChain) > 0 && (ce.rawBSONExtractRoot != nil || (meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0)) {
+			return evalDirectOrNestedRawBSONJSONExtract(ce, tuple, meta, arena, semantics)
 		}
 		src, err := ce.args[0].Eval(tuple, meta, arena, semantics)
 		if err != nil {
@@ -2896,24 +4038,73 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 			path = parseJSONPathSegments(pv.AsString())
 		}
-		if src.Kind == KindObject || src.Kind == KindArray {
-			res := traverseObjectPath(src, path)
+		return applyJSONExtractToValue(src, path, arena)
+
+	case fnJSONExtractKeys, fnJSONExtractKeysStrict, fnJSONExtractKeysBaseJSON:
+		if len(ce.args) < 2 {
+			return NullValue(), nil
+		}
+		if ce.fn == fnJSONExtractKeysStrict && ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc &&
+			meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+			keys := ce.jsonPath
+			if len(keys) == 0 {
+				keys = make([]string, 0, len(ce.args)-1)
+				for _, a := range ce.args[1:] {
+					kv, err := a.Eval(tuple, meta, arena, semantics)
+					if err != nil {
+						return Value{}, err
+					}
+					if kv.IsNullOrMissing() {
+						return NullValue(), nil
+					}
+					keys = append(keys, kv.AsString())
+				}
+			}
+			return extractRawBSONLiteralKeys(meta.Document, keys, arena, semantics == NullSemanticsMongo)
+		}
+		src, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if src.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		keys := ce.jsonPath
+		if len(keys) == 0 {
+			keys = make([]string, 0, len(ce.args)-1)
+			for _, a := range ce.args[1:] {
+				kv, err := a.Eval(tuple, meta, arena, semantics)
+				if err != nil {
+					return Value{}, err
+				}
+				if kv.IsNullOrMissing() {
+					return NullValue(), nil
+				}
+				keys = append(keys, kv.AsString())
+			}
+		}
+		reparseStrings := ce.fn == fnJSONExtractKeys
+		parseBaseString := ce.fn == fnJSONExtractKeys || ce.fn == fnJSONExtractKeysBaseJSON
+		if src.Kind == KindObject || src.Kind == KindArray || src.Kind == KindObjectID {
+			res, err := traverseLiteralObjectKeysWithArena(src, keys, arena, reparseStrings)
+			if err != nil {
+				return Value{}, err
+			}
 			if res.Kind == KindMissing {
 				return NullValue(), nil
 			}
 			return res, nil
 		}
-		if len(path) == 0 && (src.Kind == KindInt64 || src.Kind == KindUint64 || src.Kind == KindFloat64 || src.Kind == KindBool) {
-			return src, nil
+		if !parseBaseString {
+			if src.Kind == KindBytes {
+				return extractLiteralJSONKeys(src.Bytes, keys, arena, false)
+			}
+			return NullValue(), nil
 		}
 		if src.Kind != KindString && src.Kind != KindBytes {
 			return NullValue(), nil
 		}
-		raw, dt, _, err := jsonparser.Get(src.Bytes, path...)
-		if err != nil {
-			return NullValue(), nil
-		}
-		return parseJSONParserValue(raw, dt, arena)
+		return extractLiteralJSONKeys(src.Bytes, keys, arena, reparseStrings)
 
 	case fnJSONText:
 		if len(ce.args) != 1 {
@@ -2968,6 +4159,19 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 				return Value{}, err
 			}
 			return StringBytesValue(cp), nil
+		case KindObjectID:
+			n := hex.EncodedLen(len(v.Bytes))
+			if arena == nil {
+				out := make([]byte, n)
+				hex.Encode(out, v.Bytes)
+				return StringBytesValue(out), nil
+			}
+			out, err := arena.Alloc(n)
+			if err != nil {
+				return Value{}, err
+			}
+			hex.Encode(out, v.Bytes)
+			return StringBytesValue(out), nil
 		case KindArray, KindObject:
 			b, err := json.Marshal(ValueToAny(v))
 			if err != nil {
@@ -5783,6 +6987,32 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 		return StringBytesValue(u), nil
 	case jsonparser.Array:
 		var elems []Value
+		if arena != nil {
+			var count int64
+			var countErr error
+			_, parseErr := jsonparser.ArrayEach(raw, func(_ []byte, _ jsonparser.ValueType, _ int, err error) {
+				if countErr != nil {
+					return
+				}
+				if err != nil {
+					countErr = err
+					return
+				}
+				count++
+			})
+			if countErr != nil {
+				return Value{}, countErr
+			}
+			if parseErr != nil {
+				return Value{}, parseErr
+			}
+			if count > 0 {
+				if !arena.reserveHeapBytes(count * valueElemSize) {
+					return Value{}, ErrMemoryLimitExceeded
+				}
+				elems = make([]Value, 0, count)
+			}
+		}
 		var recErr error
 		_, parseErr := jsonparser.ArrayEach(raw, func(val []byte, vdt jsonparser.ValueType, _ int, err error) {
 			if recErr != nil {
@@ -5808,12 +7038,37 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 		return ArrayValue(elems), nil
 	case jsonparser.Object:
 		var kv []Value
+		if arena != nil {
+			var pairCount int64
+			if err := jsonparser.ObjectEach(raw, func(_, _ []byte, _ jsonparser.ValueType, _ int) error {
+				pairCount++
+				return nil
+			}); err != nil {
+				return Value{}, err
+			}
+			if pairCount > 0 {
+				if !arena.reserveHeapBytes(pairCount * 2 * valueElemSize) {
+					return Value{}, ErrMemoryLimitExceeded
+				}
+				kv = make([]Value, 0, pairCount*2)
+			}
+		}
 		err := jsonparser.ObjectEach(raw, func(key, val []byte, vdt jsonparser.ValueType, _ int) error {
 			ev, perr := parseJSONParserValueOpts(val, vdt, arena, decodeExtJSON)
 			if perr != nil {
 				return perr
 			}
-			kv = append(kv, StringBytesValue(bytes.Clone(key)), ev)
+			var keyBytes []byte
+			if arena != nil {
+				var kErr error
+				keyBytes, kErr = arena.CopyBytes(key)
+				if kErr != nil {
+					return kErr
+				}
+			} else {
+				keyBytes = bytes.Clone(key)
+			}
+			kv = append(kv, StringBytesValue(keyBytes), ev)
 			return nil
 		})
 		if err != nil {

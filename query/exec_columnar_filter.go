@@ -661,7 +661,17 @@ func evalColumnarFastFilterMask(
 				return nil, false
 			}
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-			if !isDictStringColumn(col, n) {
+			if isLightDictEmptyPred(col, p) {
+				if !isDictColumnCodeReady(col, n) {
+					return nil, false
+				}
+				if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
+					return dstRows[:0], true
+				}
+				if p.kind == colPredDictNeq && col.DictEmptyCode < 0 && col.Valid == nil && col.Missing == nil {
+					continue
+				}
+			} else if !isDictStringColumn(col, n) {
 				return nil, false
 			}
 		}
@@ -689,28 +699,39 @@ func evalColumnarFastFilterMask(
 		score := 50
 		if isDictPredKind(p.kind) {
 			col := &batch.Columns[p.slotIdx]
-			dictLen := dictColumnLen(col)
-			var lut []uint8
-			if !usedScratch && lutScratch != nil {
-				if cap(*lutScratch) < dictLen {
-					*lutScratch = make([]uint8, dictLen)
+			if isLightDictEmptyPred(col, p) {
+				if p.kind == colPredDictEq {
+					score = 5
 				} else {
-					*lutScratch = (*lutScratch)[:dictLen]
+					score = 90
 				}
-				lut = *lutScratch
-				usedScratch = true
 			} else {
-				lut = make([]uint8, dictLen)
+				dictLen := dictColumnLen(col)
+				if dictLen == 0 {
+					return dstRows[:0], true
+				}
+				var lut []uint8
+				if !usedScratch && lutScratch != nil {
+					if cap(*lutScratch) < dictLen {
+						*lutScratch = make([]uint8, dictLen)
+					} else {
+						*lutScratch = (*lutScratch)[:dictLen]
+					}
+					lut = *lutScratch
+					usedScratch = true
+				} else {
+					lut = make([]uint8, dictLen)
+				}
+				hits := buildDictPredLUT(col, p, lut)
+				if hits == 0 {
+					// No dictionary code matches (and NULL/Missing cannot match under
+					// NullSemanticsSQL, guaranteed above when nullable), so the entire
+					// conjunction is impossible for this batch.
+					return dstRows[:0], true
+				}
+				luts[i] = lut
+				score = (hits * 100) / dictLen
 			}
-			hits := buildDictPredLUT(col, p, lut)
-			if hits == 0 {
-				// No dictionary code matches (and NULL/Missing cannot match under
-				// NullSemanticsSQL, guaranteed above when nullable), so the entire
-				// conjunction is impossible for this batch.
-				return dstRows[:0], true
-			}
-			luts[i] = lut
-			score = (hits * 100) / dictLen
 		} else {
 			switch p.kind {
 			case colPredIntEq:
@@ -912,7 +933,17 @@ func evalColumnarFastFilterMask(
 			}
 		}
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-		codes, lut := col0.DictCodes, luts[p0Idx]
+		lut := luts[p0Idx]
+		if lut == nil && isLightDictEmptyPred(col0, p0) {
+			isEq := p0.kind == colPredDictEq
+			if codesU32 := col0.DictCodesU32; len(codesU32) == n {
+				out = evalDictEmptyPredFirstRange(codesU32, col0, isEq, vis, nullable0, 0, n, out)
+			} else {
+				out = evalDictEmptyPredFirstRange(col0.DictCodes, col0, isEq, vis, nullable0, 0, n, out)
+			}
+			break
+		}
+		codes := col0.DictCodes
 		lutLen := int64(len(lut))
 		if !nullable0 && vis == nil {
 			for r, c := range codes {
@@ -1025,7 +1056,17 @@ func evalColumnarFastFilterMask(
 				}
 			}
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-			codes, lut := col.DictCodes, luts[pi]
+			lut := luts[pi]
+			if lut == nil && isLightDictEmptyPred(col, p) {
+				isEq := p.kind == colPredDictEq
+				if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
+					w = evalDictEmptyPredRefine(codesU32, col, isEq, nullable, out)
+				} else {
+					w = evalDictEmptyPredRefine(col.DictCodes, col, isEq, nullable, out)
+				}
+				break
+			}
+			codes := col.DictCodes
 			lutLen := int64(len(lut))
 			for _, r := range out {
 				if nullable && columnarRowIsNullOrMissing(col, r) {

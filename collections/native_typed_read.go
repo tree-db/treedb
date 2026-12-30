@@ -66,6 +66,10 @@ func nativeTypedReconstructionCharge(meta CollectionMeta, residual, typedJSON ui
 }
 
 func (r *NativeJSONRead) reconstructPendingTyped(row *columnDeclaredRow, residual []byte) (result []byte, resultErr error) {
+	return r.reconstructPendingTypedBounded(row, residual, 0)
+}
+
+func (r *NativeJSONRead) reconstructPendingTypedBounded(row *columnDeclaredRow, residual []byte, maxBytes int64) (result []byte, resultErr error) {
 	if row == nil {
 		return nil, tree.ErrKeyNotFound
 	}
@@ -73,10 +77,18 @@ func (r *NativeJSONRead) reconstructPendingTyped(row *columnDeclaredRow, residua
 		// The original delta already owns the complete document. Like the
 		// maintained physical Full reader, output never reconstructs declared
 		// fields or borrows their asset backing. This copy belongs to the caller.
+		if maxBytes > 0 && int64(len(residual)) > maxBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
 		return bytes.Clone(residual), nil
 	}
 	if len(row.Values) != len(r.meta.Options.ColumnStore.Columns) {
 		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	if maxBytes > 0 {
+		if err := columnDeclaredValuesMinJSONBytes(*r.meta.Options.ColumnStore, row.Values, maxBytes); err != nil {
+			return nil, err
+		}
 	}
 	var typedJSON uint64
 	for i, col := range r.meta.Options.ColumnStore.Columns {
@@ -97,7 +109,7 @@ func (r *NativeJSONRead) reconstructPendingTyped(row *columnDeclaredRow, residua
 		return nil, err
 	}
 	defer lease.Close()
-	return reconstructColumnJSONDocument(*r.meta.Options.ColumnStore, residual, row.Values)
+	return reconstructColumnJSONDocumentBounded(*r.meta.Options.ColumnStore, residual, row.Values, maxBytes)
 }
 
 // The original captured domains are the only physical root authority. Callers
@@ -156,7 +168,14 @@ func (r *NativeJSONRead) nativeTypedReadCollection() *Collection {
 // All decoder/vector/cache backing is operation-local and released after its
 // final aliases. The final independent JSON result belongs to the API caller.
 func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resultErr error) {
+	return r.reconstructTypedBounded(id, value, 0, 0)
+}
+
+func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxOutputBytes, maxBlockDecodeBytes int64) (result []byte, resultErr error) {
 	if !nativeTypedMeta(r.meta) {
+		if maxOutputBytes > 0 && int64(len(value)) > maxOutputBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
 		return value, nil
 	}
 	if r.database == nil || r.collection == nil {
@@ -196,7 +215,8 @@ func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resu
 	// Inspect compressed string dictionary lengths under this original read
 	// receipt before decoder/output allocation. Preflight owns no retained cache
 	// or file alias, and releases its scratch before semantic decoding starts.
-	extra, typedJSON, err := nativeTypedFamilyReadCapacity(r.meta, r.capture.Snapshot(), manifest.baseRoot, r.database.ColumnAssetRootDir(), nil, func(n uint64) error {
+	capCipher, capCipherBound := resolveHandleColumnAssetCipher(r.database)
+	extra, typedJSON, err := nativeTypedFamilyReadCapacityWithCipherBound(r.meta, r.capture.Snapshot(), manifest.baseRoot, r.database.ColumnAssetRootDir(), capCipher, capCipherBound, nil, func(n uint64) error {
 		if e := nativeTypedCheckedAdd(&n, charge); e != nil {
 			return e
 		}
@@ -266,6 +286,7 @@ func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resu
 			return nil, err
 		}
 	}
+	var residualObj map[string]any
 	if locator {
 		source, ok := r.collection.domains.Get("retained/semantic-stream-v1")
 		if !ok {
@@ -288,14 +309,31 @@ func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resu
 		}
 		block = entry.Value
 		if entry.Flags&node.FlagPointer != 0 {
-			block, err = r.readValue(entry.ValuePtr, func(n uint64) error {
-				var e error
-				outputLease, e = r.capture.NativeAllocator().AdmitNativeBytes(n)
-				return e
-			})
+			if maxBlockDecodeBytes > 0 {
+				block, err = r.readValueBounded(entry.ValuePtr, uint64(maxBlockDecodeBytes), func(n uint64) error {
+					if n > memtable.COWAllocationCharge(uint64(maxBlockDecodeBytes)) {
+						return ErrIndexedRawDocBudgetExceeded
+					}
+					var e error
+					outputLease, e = r.capture.NativeAllocator().AdmitNativeBytes(n)
+					return e
+				})
+				if errors.Is(err, valuelog.ErrCOWReadCapacity) {
+					err = ErrIndexedRawDocBudgetExceeded
+				}
+			} else {
+				block, err = r.readValue(entry.ValuePtr, func(n uint64) error {
+					var e error
+					outputLease, e = r.capture.NativeAllocator().AdmitNativeBytes(n)
+					return e
+				})
+			}
 			if err != nil {
 				return nil, err
 			}
+		}
+		if maxBlockDecodeBytes > 0 && int64(len(block)) > maxBlockDecodeBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
 		}
 		raw := uint64(len(block))
 		magic, compressed := columnRetainedSemanticStreamV1CompressedBlockMagic(block)
@@ -306,6 +344,9 @@ func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resu
 			}
 			if raw == 0 || raw > maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes {
 				return nil, backenddb.ErrNativeSemanticUnsupported
+			}
+			if maxBlockDecodeBytes > 0 && (raw > uint64(maxBlockDecodeBytes) || uint64(len(block))+raw > uint64(maxBlockDecodeBytes)) {
+				return nil, ErrIndexedRawDocBudgetExceeded
 			}
 		}
 		amount, err := nativeTypedJSONReadCharge(raw)
@@ -337,7 +378,7 @@ func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resu
 				return nil, err
 			}
 		}
-		residual, err = decodeColumnRetainedSemanticStreamV1BlockRowJSON(block, row)
+		residualObj, err = decodeColumnRetainedSemanticStreamV1BlockRowObject(block, row)
 		block = nil
 		entry = node.LeafEntry{}
 		domain = nativeDomainRead{}
@@ -355,9 +396,9 @@ func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resu
 	if err != nil {
 		return nil, err
 	}
-	// Resolver sees an already resolved residual JSON object, so it cannot
-	// allocate/decode the stream a second time through an unadmitted snapshot Get.
-	result, err = (&Collection{db: r.database, nativeOperationLocalReads: true}).reconstructColumnDocumentAtSnapshot(r.capture.Snapshot(), catalog, id, residual)
+	// Pass decoded semantic-stream retained object directly to the bounded
+	// reconstruction writer without allocating an intermediate JSON marshal.
+	result, err = (&Collection{db: r.database, nativeOperationLocalReads: true}).reconstructColumnDocumentAtSnapshotWithObjectBounded(r.capture.Snapshot(), catalog, id, residual, residualObj, maxOutputBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +487,8 @@ func (r *NativeJSONRead) typedRowEqual(id, retained []byte, wanted []columnDecla
 		catalog = nil
 		lease.Close()
 	}()
-	extra, _, err := nativeTypedFamilyReadCapacity(r.meta, r.capture.Snapshot(), manifest.baseRoot, r.database.ColumnAssetRootDir(), nil, func(n uint64) error {
+	capCipher, capCipherBound := resolveHandleColumnAssetCipher(r.database)
+	extra, _, err := nativeTypedFamilyReadCapacityWithCipherBound(r.meta, r.capture.Snapshot(), manifest.baseRoot, r.database.ColumnAssetRootDir(), capCipher, capCipherBound, nil, func(n uint64) error {
 		if e := nativeTypedCheckedAdd(&n, header); e != nil {
 			return e
 		}

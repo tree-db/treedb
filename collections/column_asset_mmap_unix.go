@@ -3,6 +3,8 @@
 package collections
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"syscall"
 
@@ -42,14 +44,23 @@ func mmapColumnPhysicalAssetFilePrefix(file *os.File, size int64) ([]byte, error
 	// Leave OS default MADV_NORMAL adaptive readahead enabled: Linux keeps
 	// small scattered header/metadata reads tight while ramping sequential
 	// multi-page section scans to 128-256 KiB instead of forcing 4 KiB
-	// single-page faults under blanket MADV_RANDOM.
+	// single-page faults under blanket MADV_RANDOM (which severely throttles
+	// IOPS-limited block storage such as gp2 EBS on cold scans).
 	return mapped, nil
 }
 
-const columnAssetMadviseWillNeedMinBytes int64 = 64 << 10
+const columnAssetMadviseWillNeedMinBytes int64 = 4 << 10
+const columnAssetMadvisePrefetchMinBytes int64 = 4 << 10
 
 func columnAssetMadviseWillNeedRange(mappedLen, off, length, pageSize int64) (start, alignedEnd int64, ok bool) {
-	if mappedLen <= 0 || length < columnAssetMadviseWillNeedMinBytes || off < 0 || off >= mappedLen {
+	return columnAssetMadviseWillNeedRangeWithMin(mappedLen, off, length, pageSize, columnAssetMadviseWillNeedMinBytes)
+}
+
+func columnAssetMadviseWillNeedRangeWithMin(mappedLen, off, length, pageSize, minBytes int64) (start, alignedEnd int64, ok bool) {
+	if minBytes < 1 {
+		minBytes = 1
+	}
+	if mappedLen <= 0 || length < minBytes || off < 0 || off >= mappedLen {
 		return 0, 0, false
 	}
 	end := off + length
@@ -75,7 +86,11 @@ func columnAssetMadviseWillNeedRange(mappedLen, off, length, pageSize int64) (st
 }
 
 func madviseColumnAssetWillNeed(mapped []byte, off, length int64) {
-	start, alignedEnd, ok := columnAssetMadviseWillNeedRange(int64(len(mapped)), off, length, int64(os.Getpagesize()))
+	madviseColumnAssetWillNeedMin(mapped, off, length, columnAssetMadviseWillNeedMinBytes)
+}
+
+func madviseColumnAssetWillNeedMin(mapped []byte, off, length, minBytes int64) {
+	start, alignedEnd, ok := columnAssetMadviseWillNeedRangeWithMin(int64(len(mapped)), off, length, int64(os.Getpagesize()), minBytes)
 	if !ok {
 		return
 	}
@@ -103,6 +118,68 @@ func columnAssetVerifiedChecksumFileIdentityFromFile(file *os.File) columnAssetV
 			return columnAssetVerifiedChecksumFileIdentity{}
 		}
 	}
+}
+
+func columnGenerationSummaryFileStampFromStat(stat *syscall.Stat_t) columnGenerationSummaryFileStamp {
+	if stat == nil {
+		return columnGenerationSummaryFileStamp{}
+	}
+	return columnGenerationSummaryFileStamp{
+		dev:            uint64(stat.Dev),
+		ino:            uint64(stat.Ino),
+		size:           stat.Size,
+		modTimeNano:    columnAssetStatModTimeUnixNano(stat),
+		changeTimeNano: columnAssetStatChangeTimeUnixNano(stat),
+		valid:          true,
+	}
+}
+
+func statColumnGenerationSummaryFile(path string) (columnGenerationSummaryFileStamp, bool, error) {
+	var stat syscall.Stat_t
+	for {
+		err := syscall.Stat(path, &stat)
+		if err == nil {
+			break
+		}
+		if err == syscall.EINTR {
+			continue
+		}
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, os.ErrNotExist) {
+			return columnGenerationSummaryFileStamp{}, false, nil
+		}
+		return columnGenerationSummaryFileStamp{}, false, err
+	}
+	if stat.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+		return columnGenerationSummaryFileStamp{}, false, fmt.Errorf("collections: corrupt column generation summary %q is a directory", path)
+	}
+	if stat.Size > columnGenerationSummaryMaxFileBytes {
+		return columnGenerationSummaryFileStamp{}, true, fmt.Errorf("collections: corrupt column generation summary %q: size=%d exceeds max %d", path, stat.Size, columnGenerationSummaryMaxFileBytes)
+	}
+	return columnGenerationSummaryFileStampFromStat(&stat), true, nil
+}
+
+func columnGenerationSummaryFileStampFromFile(path string, f *os.File) (columnGenerationSummaryFileStamp, error) {
+	if f == nil {
+		return columnGenerationSummaryFileStamp{}, os.ErrInvalid
+	}
+	fd := int(f.Fd())
+	var stat syscall.Stat_t
+	for {
+		err := syscall.Fstat(fd, &stat)
+		if err == nil {
+			break
+		}
+		if err != syscall.EINTR {
+			return columnGenerationSummaryFileStamp{}, err
+		}
+	}
+	if stat.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+		return columnGenerationSummaryFileStamp{}, fmt.Errorf("collections: corrupt column generation summary %q is a directory", path)
+	}
+	if stat.Size > columnGenerationSummaryMaxFileBytes {
+		return columnGenerationSummaryFileStamp{}, fmt.Errorf("collections: corrupt column generation summary %q: size=%d exceeds max %d", path, stat.Size, columnGenerationSummaryMaxFileBytes)
+	}
+	return columnGenerationSummaryFileStampFromStat(&stat), nil
 }
 
 func munmapColumnPhysicalAssetFile(data []byte) error {

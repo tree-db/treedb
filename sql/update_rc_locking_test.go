@@ -1701,11 +1701,13 @@ func TestMultiDMLPKJoinResidualPredicateReadCommitted(t *testing.T) {
 			if returning {
 				query += ` RETURNING pk_res_tbl.id`
 			}
+		} else if returning {
+			query = `UPDATE pk_res_tbl SET v = v + f.d FROM (VALUES (1, 100), (2, 200)) AS f(id, d) WHERE pk_res_tbl.id = f.id AND pk_res_tbl.status = 'open' RETURNING pk_res_tbl.id, pk_res_tbl.v`
 		} else {
-			query = `UPDATE pk_res_tbl SET v = v + f.d FROM (VALUES (1, 100), (2, 200)) AS f(id, d) WHERE pk_res_tbl.id = f.id AND pk_res_tbl.status = 'open'`
-			if returning {
-				query += ` RETURNING pk_res_tbl.id, pk_res_tbl.v`
-			}
+			// Non-delta relative expression ensures the pessimistic PK-join
+			// residual-predicate locking path is exercised (pure v + f.d without
+			// RETURNING now uses RC delta rebasing per #2046).
+			query = `UPDATE pk_res_tbl SET v = v * 2 + f.d FROM (VALUES (1, 100), (2, 200)) AS f(id, d) WHERE pk_res_tbl.id = f.id AND pk_res_tbl.status = 'open'`
 		}
 
 		beforeHits := multiDMLPointFastPathHits.Load()
@@ -1822,8 +1824,12 @@ func TestMultiDMLPKJoinResidualPredicateReadCommitted(t *testing.T) {
 				t.Fatalf("row 1 after DELETE: v=%d err=%v, want ErrNoRows", v1, err1)
 			}
 		} else {
-			if err1 != nil || v1 != 111 {
-				t.Fatalf("row 1 after UPDATE: v=%d err=%v, want 111, nil", v1, err1)
+			wantV1 := int64(111)
+			if !returning {
+				wantV1 = 122
+			}
+			if err1 != nil || v1 != wantV1 {
+				t.Fatalf("row 1 after UPDATE: v=%d err=%v, want %d, nil", v1, err1, wantV1)
 			}
 		}
 	}

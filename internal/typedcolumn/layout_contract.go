@@ -1,15 +1,25 @@
 package typedcolumn
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"sort"
 
 	"treedb.dev/internal/crc"
 )
 
 const (
-	legacyLayoutContractVersion     uint16 = 2
-	ColumnPartLayoutContractVersion uint16 = 3
+	legacyLayoutContractVersion       uint16 = 2
+	ColumnPartLayoutContractVersion   uint16 = 3
+	ColumnPartLayoutContractVersionV4 uint16 = 4
+
+	columnPartLayoutContractV2HeaderBytes  = 52
+	columnPartLayoutContractV3HeaderBytes  = 76
+	columnPartLayoutContractV4ExtraBytes   = 60 // ColumnStats(20) + DictLengths(20) + DictLengthsIndex(20)
+	columnPartLayoutContractSectionBytes   = 20
+	columnPartLayoutContractColScalarBytes = 76
+	columnPartLayoutContractBlockBytes     = 88
 )
 
 // ColumnPartLayoutEndian records the byte order guaranteed by the writer for a
@@ -49,6 +59,7 @@ type ColumnPartLayoutContractBlock struct {
 	LastGranule   int
 	Encoding      Encoding
 	Compression   Compression
+	PayloadCRC32  uint32 // v4+: CRC32C of stored on-disk block payload bytes (0 in v2/v3 or offsets-list)
 	RawBytes      int
 	StoredBytes   int
 	PayloadOffset int
@@ -106,7 +117,18 @@ type ColumnPartLayoutContract struct {
 	Descriptor            ColumnPartLayoutContractSection
 	DictionaryIndexHeader ColumnPartLayoutContractSection
 	AuxDictionaries       []ColumnPartLayoutContractAuxDictionary
+	ColumnStats           ColumnPartLayoutContractSection // v4+: stored column_stats section
+	DictLengths           ColumnPartLayoutContractSection // v4+: full part_dict_lengths section
+	DictLengthsIndex      ColumnPartLayoutContractSection // v4+: DLEN header+table prefix
 	Columns               []ColumnPartLayoutContractColumn
+}
+
+func (c ColumnPartLayoutContract) HasColumnStats() bool {
+	return c.ColumnStats != (ColumnPartLayoutContractSection{})
+}
+
+func (c ColumnPartLayoutContract) HasDictLengths() bool {
+	return c.DictLengths != (ColumnPartLayoutContractSection{})
 }
 
 func (c ColumnPartLayoutContract) AuxDictionary(name string) (ColumnPartLayoutContractAuxDictionary, bool) {
@@ -174,7 +196,7 @@ func DecodeColumnPartLayoutContract(data []byte) (ColumnPartLayoutContract, erro
 	if err != nil {
 		return ColumnPartLayoutContract{}, err
 	}
-	if version != legacyLayoutContractVersion && version != ColumnPartLayoutContractVersion {
+	if version != legacyLayoutContractVersion && version != ColumnPartLayoutContractVersion && version != ColumnPartLayoutContractVersionV4 {
 		return ColumnPartLayoutContract{}, fmt.Errorf("typedcolumn: unsupported layout contract version %d", version)
 	}
 	if reserved, err := dec.u16(); err != nil {
@@ -253,6 +275,33 @@ func DecodeColumnPartLayoutContract(data []byte) (ColumnPartLayoutContract, erro
 			}
 		}
 	}
+	var columnStats ColumnPartLayoutContractSection
+	var dictLengths ColumnPartLayoutContractSection
+	var dictLengthsIndex ColumnPartLayoutContractSection
+	if version >= ColumnPartLayoutContractVersionV4 {
+		columnStats, err = decodeColumnPartLayoutContractSection(&dec)
+		if err != nil {
+			return ColumnPartLayoutContract{}, err
+		}
+		dictLengths, err = decodeColumnPartLayoutContractSection(&dec)
+		if err != nil {
+			return ColumnPartLayoutContract{}, err
+		}
+		dictLengthsIndex, err = decodeColumnPartLayoutContractSection(&dec)
+		if err != nil {
+			return ColumnPartLayoutContract{}, err
+		}
+		hasDL := dictLengths != (ColumnPartLayoutContractSection{})
+		hasDLIdx := dictLengthsIndex != (ColumnPartLayoutContractSection{})
+		if hasDL != hasDLIdx {
+			return ColumnPartLayoutContract{}, fmt.Errorf("typedcolumn: layout contract v4 inconsistent dict_lengths=(%d,%d) dict_lengths_index=(%d,%d)", dictLengths.Offset, dictLengths.Length, dictLengthsIndex.Offset, dictLengthsIndex.Length)
+		}
+		if hasDL {
+			if dictLengthsIndex.Offset != dictLengths.Offset || dictLengthsIndex.Length < dictLengthsHeaderBytes || dictLengthsIndex.Length > dictLengths.Length {
+				return ColumnPartLayoutContract{}, fmt.Errorf("typedcolumn: layout contract v4 dict_lengths_index (%d,%d) invalid for dict_lengths (%d,%d)", dictLengthsIndex.Offset, dictLengthsIndex.Length, dictLengths.Offset, dictLengths.Length)
+			}
+		}
+	}
 	columnCount, err := dec.u32()
 	if err != nil {
 		return ColumnPartLayoutContract{}, err
@@ -270,11 +319,14 @@ func DecodeColumnPartLayoutContract(data []byte) (ColumnPartLayoutContract, erro
 		Descriptor:            descriptor,
 		DictionaryIndexHeader: dictIndexHeader,
 		AuxDictionaries:       auxDicts,
+		ColumnStats:           columnStats,
+		DictLengths:           dictLengths,
+		DictLengthsIndex:      dictLengthsIndex,
 		Columns:               make([]ColumnPartLayoutContractColumn, 0, columnsTotal),
 	}
 	seen := make(map[string]struct{}, columnsTotal)
 	for i := 0; i < columnsTotal; i++ {
-		column, err := decodeColumnPartLayoutContractColumn(&dec)
+		column, err := decodeColumnPartLayoutContractColumn(&dec, version)
 		if err != nil {
 			return ColumnPartLayoutContract{}, err
 		}
@@ -452,6 +504,60 @@ func certifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescr
 		dictRaw:         dictRaw,
 		dictIndexInfo:   dictIndexInfo,
 	}
+	if contract.Version >= ColumnPartLayoutContractVersionV4 {
+		statsSection, hasStatsSection, statsErr := image.ColumnStatsSection()
+		if statsErr != nil {
+			return cert, statsErr
+		}
+		if !hasStatsSection {
+			if contract.ColumnStats != (ColumnPartLayoutContractSection{}) {
+				return cert, fmt.Errorf("typedcolumn: layout contract column_stats present without column_stats section")
+			}
+		} else {
+			var statsRaw []byte
+			if statsSection.Offset >= 0 && statsSection.Length >= 0 && statsSection.Offset <= len(image.Bytes)-statsSection.Length {
+				statsRaw = image.sectionBytes(statsSection)
+			}
+			if err := certifyLayoutContractSection("column_stats", contract.ColumnStats, statsSection, statsRaw, verifyChecksums); err != nil {
+				return cert, err
+			}
+		}
+
+		dlenSection, hasDlenSection, dlenErr := image.DictLengthsSection()
+		if dlenErr != nil {
+			return cert, dlenErr
+		}
+		if !hasDlenSection {
+			if contract.DictLengths != (ColumnPartLayoutContractSection{}) || contract.DictLengthsIndex != (ColumnPartLayoutContractSection{}) {
+				return cert, fmt.Errorf("typedcolumn: layout contract dict_lengths present without part_dict_lengths section")
+			}
+		} else {
+			var dlenRaw []byte
+			if dlenSection.Offset >= 0 && dlenSection.Length >= 0 && dlenSection.Offset <= len(image.Bytes)-dlenSection.Length {
+				dlenRaw = image.sectionBytes(dlenSection)
+			}
+			if err := certifyLayoutContractSection("part_dict_lengths", contract.DictLengths, dlenSection, dlenRaw, verifyChecksums); err != nil {
+				return cert, err
+			}
+			if contract.DictLengthsIndex.Offset != dlenSection.Offset || contract.DictLengthsIndex.Length < dictLengthsHeaderBytes || contract.DictLengthsIndex.Length > dlenSection.Length {
+				return cert, fmt.Errorf("typedcolumn: layout contract dict_lengths_index offset/length=(%d,%d) invalid for part_dict_lengths section (%d,%d)", contract.DictLengthsIndex.Offset, contract.DictLengthsIndex.Length, dlenSection.Offset, dlenSection.Length)
+			}
+			if dlenRaw != nil {
+				dlenIdx, err := ParseDictLengthsIndexFull(dlenRaw)
+				if err != nil {
+					return cert, err
+				}
+				if contract.DictLengthsIndex.Length != int(dlenIdx.TableBytes) {
+					return cert, fmt.Errorf("typedcolumn: layout contract dict_lengths_index length=%d want table_bytes=%d", contract.DictLengthsIndex.Length, dlenIdx.TableBytes)
+				}
+				if verifyChecksums {
+					if got := crc.Checksum(dlenRaw[:dlenIdx.TableBytes]); got != contract.DictLengthsIndex.Checksum {
+						return cert, fmt.Errorf("typedcolumn: layout contract dict_lengths_index checksum=%08x want %08x", got, contract.DictLengthsIndex.Checksum)
+					}
+				}
+			}
+		}
+	}
 	if len(contract.Columns) != len(desc.Columns) {
 		return cert, fmt.Errorf("typedcolumn: layout contract columns=%d descriptor columns=%d", len(contract.Columns), len(desc.Columns))
 	}
@@ -567,12 +673,18 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 	sectionsByColumn := make(map[string]columnPartImageColumnSections, len(part.Descriptor.Columns))
 	var descriptorData columnPartImageSectionData
 	var dictionaryData columnPartImageSectionData
+	var columnStatsData columnPartImageSectionData
+	var dictLengthsData columnPartImageSectionData
 	for _, section := range sectionData {
 		switch section.section.Kind {
 		case ColumnPartImageSectionDescriptor:
 			descriptorData = section
 		case ColumnPartImageSectionDictionaries:
 			dictionaryData = section
+		case ColumnPartImageSectionColumnStats:
+			columnStatsData = section
+		case ColumnPartImageSectionDictLengths:
+			dictLengthsData = section
 		case ColumnPartImageSectionColumnData:
 			entry := sectionsByColumn[section.section.Column]
 			entry.data = section
@@ -590,13 +702,49 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 	if descriptorData.section.Kind != ColumnPartImageSectionDescriptor {
 		return nil, fmt.Errorf("typedcolumn: layout contract requires descriptor section")
 	}
+	version := ColumnPartLayoutContractVersionV4
+	if opts.DisableLayoutContractV4 {
+		version = ColumnPartLayoutContractVersion
+	}
 	var (
-		dictBytes        []byte
-		dictIndexInfo    layoutContractIndexedDictInfo
-		dictIndexHeader  ColumnPartLayoutContractSection
-		auxDicts         []ColumnPartLayoutContractAuxDictionary
-		dictFullChecksum uint32
+		dictBytes           []byte
+		dictIndexInfo       layoutContractIndexedDictInfo
+		dictIndexHeader     ColumnPartLayoutContractSection
+		auxDicts            []ColumnPartLayoutContractAuxDictionary
+		dictFullChecksum    uint32
+		columnStatsSection  ColumnPartLayoutContractSection
+		dictLengthsSection  ColumnPartLayoutContractSection
+		dictLengthsIndexSec ColumnPartLayoutContractSection
 	)
+	if version >= ColumnPartLayoutContractVersionV4 {
+		if columnStatsData.section.Kind == ColumnPartImageSectionColumnStats {
+			columnStatsSection = ColumnPartLayoutContractSection{
+				Offset:   columnStatsData.section.Offset,
+				Length:   columnStatsData.payloadLen(),
+				Checksum: columnStatsData.payloadChecksum(),
+			}
+		}
+		if dictLengthsData.section.Kind == ColumnPartImageSectionDictLengths {
+			dlenBytes := dictLengthsData.data
+			if len(dictLengthsData.chunks) > 0 {
+				dlenBytes = dictLengthsData.appendPayloadTo(nil)
+			}
+			dlenIdx, err := ParseDictLengthsIndexFull(dlenBytes)
+			if err != nil {
+				return nil, fmt.Errorf("typedcolumn: layout contract v4 dict_lengths index: %w", err)
+			}
+			dictLengthsSection = ColumnPartLayoutContractSection{
+				Offset:   dictLengthsData.section.Offset,
+				Length:   len(dlenBytes),
+				Checksum: crc.Checksum(dlenBytes),
+			}
+			dictLengthsIndexSec = ColumnPartLayoutContractSection{
+				Offset:   dictLengthsData.section.Offset,
+				Length:   int(dlenIdx.TableBytes),
+				Checksum: crc.Checksum(dlenBytes[:dlenIdx.TableBytes]),
+			}
+		}
+	}
 	if dictionaryData.section.Kind == ColumnPartImageSectionDictionaries {
 		dictBytes = dictionaryData.data
 		if len(dictionaryData.chunks) > 0 {
@@ -644,7 +792,7 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 		}
 	}
 	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
-	enc.u16(ColumnPartLayoutContractVersion)
+	enc.u16(version)
 	enc.u16(0)
 	enc.u64(part.Descriptor.PartID)
 	enc.i64(int64(part.Descriptor.RowCount))
@@ -658,6 +806,11 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 		enc.str(aux.Name)
 		encodeColumnPartLayoutContractSection(&enc, aux.Section)
 	}
+	if version >= ColumnPartLayoutContractVersionV4 {
+		encodeColumnPartLayoutContractSection(&enc, columnStatsSection)
+		encodeColumnPartLayoutContractSection(&enc, dictLengthsSection)
+		encodeColumnPartLayoutContractSection(&enc, dictLengthsIndexSec)
+	}
 	enc.u32(uint32(len(part.Descriptor.Columns)))
 	for _, columnDesc := range part.Descriptor.Columns {
 		column, ok := part.Columns[columnDesc.Name]
@@ -668,18 +821,18 @@ func encodeColumnPartLayoutContractWithCapacity(part *ColumnPart, opts ColumnPar
 		if !ok {
 			return nil, fmt.Errorf("typedcolumn: layout contract missing data section %s", columnDesc.Name)
 		}
-		contractColumn, err := buildColumnPartLayoutContractColumn(opts, columnDesc, column, sections, dictionaryData, dictBytes, dictIndexInfo, dictFullChecksum)
+		contractColumn, err := buildColumnPartLayoutContractColumn(opts, version, columnDesc, column, sections, dictionaryData, dictBytes, dictIndexInfo, dictFullChecksum)
 		if err != nil {
 			return nil, err
 		}
-		if err := encodeColumnPartLayoutContractColumn(&enc, contractColumn); err != nil {
+		if err := encodeColumnPartLayoutContractColumnWithVersion(&enc, contractColumn, version); err != nil {
 			return nil, err
 		}
 	}
 	return enc.bytes(), nil
 }
 
-func buildColumnPartLayoutContractColumn(opts ColumnPartImageOptions, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, sections columnPartImageColumnSections, dictionaryData columnPartImageSectionData, dictBytes []byte, dictIndexInfo layoutContractIndexedDictInfo, dictFullChecksum uint32) (ColumnPartLayoutContractColumn, error) {
+func buildColumnPartLayoutContractColumn(opts ColumnPartImageOptions, contractVersion uint16, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, sections columnPartImageColumnSections, dictionaryData columnPartImageSectionData, dictBytes []byte, dictIndexInfo layoutContractIndexedDictInfo, dictFullChecksum uint32) (ColumnPartLayoutContractColumn, error) {
 	logicalType := ""
 	if opts.LayoutLogicalTypes != nil {
 		logicalType = opts.LayoutLogicalTypes[columnDesc.Name]
@@ -794,8 +947,11 @@ func buildColumnPartLayoutContractColumn(opts ColumnPartImageOptions, columnDesc
 		contract.NullCount += block.Granule.NullCount
 		contract.DefaultCount += block.Granule.DefaultCount
 		payloadLength := block.Descriptor.StoredBytes
+		var payloadCRC32 uint32
 		if offsetsList {
 			payloadLength = 0
+		} else if contractVersion >= ColumnPartLayoutContractVersionV4 {
+			payloadCRC32 = crc.Checksum(block.Granule.Payload)
 		}
 		contract.Blocks = append(contract.Blocks, ColumnPartLayoutContractBlock{
 			FirstRow:      block.Descriptor.FirstRow,
@@ -804,6 +960,7 @@ func buildColumnPartLayoutContractColumn(opts ColumnPartImageOptions, columnDesc
 			LastGranule:   block.Descriptor.LastGranule,
 			Encoding:      block.Descriptor.Encoding,
 			Compression:   block.Descriptor.Compression,
+			PayloadCRC32:  payloadCRC32,
 			RawBytes:      block.Descriptor.RawBytes,
 			StoredBytes:   block.Descriptor.StoredBytes,
 			PayloadOffset: payloadOffset,
@@ -1168,7 +1325,7 @@ func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescripto
 	nullCount := 0
 	defaultCount := 0
 	for i, block := range column.Blocks {
-		if err := certifyLayoutContractBlock(columnDesc.Name, i, contract, block, contract.Blocks[i], payloadOffset); err != nil {
+		if err := certifyLayoutContractBlock(columnDesc.Name, i, dictCtx.contractVersion, contract, section, sectionRaw, block, contract.Blocks[i], payloadOffset, verifyChecksums); err != nil {
 			return ColumnPartLayoutContractColumn{}, err
 		}
 		payloadOffset += block.Descriptor.StoredBytes
@@ -1264,8 +1421,8 @@ func certifyLayoutContractOffsetsListColumn(image ColumnPartImage, desc ColumnPa
 		if certified.Encoding != want.Encoding || certified.Compression != want.Compression || certified.RawBytes != want.RawBytes || certified.StoredBytes != want.StoredBytes {
 			return fmt.Errorf("typedcolumn: layout contract column %s block %d encoding/compression/raw/stored=(%s,%s,%d,%d) want (%s,%s,%d,%d)", columnDesc.Name, i, certified.Encoding, certified.Compression, certified.RawBytes, certified.StoredBytes, want.Encoding, want.Compression, want.RawBytes, want.StoredBytes)
 		}
-		if certified.PayloadOffset != 0 || certified.PayloadLength != 0 {
-			return fmt.Errorf("typedcolumn: layout contract column %s block %d offsets-list payload offset/length=(%d,%d) want (0,0)", columnDesc.Name, i, certified.PayloadOffset, certified.PayloadLength)
+		if certified.PayloadOffset != 0 || certified.PayloadLength != 0 || certified.PayloadCRC32 != 0 {
+			return fmt.Errorf("typedcolumn: layout contract column %s block %d offsets-list payload offset/length/crc=(%d,%d,%08x) want (0,0,0)", columnDesc.Name, i, certified.PayloadOffset, certified.PayloadLength, certified.PayloadCRC32)
 		}
 		_, blockValuesBytes, err := RawUint32OffsetsListBlockPayloadBytes(block.Descriptor.RowCount, block.Descriptor.StoredBytes)
 		if err != nil {
@@ -1360,8 +1517,8 @@ func certifyLayoutContractBytesColumn(image ColumnPartImage, desc ColumnPartDesc
 		if certified.Encoding != want.Encoding || certified.Compression != want.Compression || certified.RawBytes != want.RawBytes || certified.StoredBytes != want.StoredBytes {
 			return fmt.Errorf("typedcolumn: layout contract column %s block %d encoding/compression/raw/stored=(%s,%s,%d,%d) want (%s,%s,%d,%d)", columnDesc.Name, i, certified.Encoding, certified.Compression, certified.RawBytes, certified.StoredBytes, want.Encoding, want.Compression, want.RawBytes, want.StoredBytes)
 		}
-		if certified.PayloadOffset != 0 || certified.PayloadLength != 0 {
-			return fmt.Errorf("typedcolumn: layout contract column %s block %d bytes payload offset/length=(%d,%d) want (0,0)", columnDesc.Name, i, certified.PayloadOffset, certified.PayloadLength)
+		if certified.PayloadOffset != 0 || certified.PayloadLength != 0 || certified.PayloadCRC32 != 0 {
+			return fmt.Errorf("typedcolumn: layout contract column %s block %d bytes payload offset/length/crc=(%d,%d,%08x) want (0,0,0)", columnDesc.Name, i, certified.PayloadOffset, certified.PayloadLength, certified.PayloadCRC32)
 		}
 		_, blockValuesBytes, err := RawBytesOffsetsBlockPayloadBytes(block.Descriptor.RowCount, block.Descriptor.StoredBytes)
 		if err != nil {
@@ -1394,7 +1551,7 @@ func certifyLayoutContractBytesColumn(image ColumnPartImage, desc ColumnPartDesc
 	return nil
 }
 
-func certifyLayoutContractBlock(column string, index int, contract ColumnPartLayoutContractColumn, block ColumnBlock, certified ColumnPartLayoutContractBlock, expectedPayloadOffset int) error {
+func certifyLayoutContractBlock(column string, index int, contractVersion uint16, contract ColumnPartLayoutContractColumn, section ColumnPartImageSection, sectionRaw []byte, block ColumnBlock, certified ColumnPartLayoutContractBlock, expectedPayloadOffset int, verifyChecksums bool) error {
 	want := block.Descriptor
 	if certified.FirstRow != want.FirstRow || certified.RowCount != want.RowCount || certified.FirstGranule != want.FirstGranule || certified.LastGranule != want.LastGranule {
 		return fmt.Errorf("typedcolumn: layout contract column %s block %d row span=(%d,%d,%d,%d) want (%d,%d,%d,%d)", column, index, certified.FirstRow, certified.RowCount, certified.FirstGranule, certified.LastGranule, want.FirstRow, want.RowCount, want.FirstGranule, want.LastGranule)
@@ -1407,6 +1564,15 @@ func certifyLayoutContractBlock(column string, index int, contract ColumnPartLay
 	}
 	if certified.PayloadOffset != expectedPayloadOffset || certified.PayloadLength != want.StoredBytes {
 		return fmt.Errorf("typedcolumn: layout contract column %s block %d payload offset/length=(%d,%d) want (%d,%d)", column, index, certified.PayloadOffset, certified.PayloadLength, expectedPayloadOffset, want.StoredBytes)
+	}
+	if contractVersion >= ColumnPartLayoutContractVersionV4 && verifyChecksums && sectionRaw != nil {
+		relOff := certified.PayloadOffset - section.Offset
+		if relOff < 0 || relOff > len(sectionRaw) || certified.PayloadLength > len(sectionRaw)-relOff {
+			return fmt.Errorf("typedcolumn: layout contract column %s block %d payload range [%d:%d] outside section len=%d", column, index, relOff, relOff+certified.PayloadLength, len(sectionRaw))
+		}
+		if got := crc.Checksum(sectionRaw[relOff : relOff+certified.PayloadLength]); got != certified.PayloadCRC32 {
+			return fmt.Errorf("typedcolumn: layout contract column %s block %d payload checksum=%08x want %08x", column, index, got, certified.PayloadCRC32)
+		}
 	}
 	if contract.DirectViewCertified {
 		if contract.Alignment <= 0 || certified.PayloadOffset%contract.Alignment != 0 || contract.Section.Offset%contract.Alignment != 0 {
@@ -1505,6 +1671,10 @@ const (
 )
 
 func encodeColumnPartLayoutContractColumn(enc *columnPartImageEncoder, column ColumnPartLayoutContractColumn) error {
+	return encodeColumnPartLayoutContractColumnWithVersion(enc, column, ColumnPartLayoutContractVersion)
+}
+
+func encodeColumnPartLayoutContractColumnWithVersion(enc *columnPartImageEncoder, column ColumnPartLayoutContractColumn, version uint16) error {
 	enc.str(column.Name)
 	enc.str(column.LogicalType)
 	columnTypeCode, err := columnTypeCode(column.Type)
@@ -1564,12 +1734,12 @@ func encodeColumnPartLayoutContractColumn(enc *columnPartImageEncoder, column Co
 	enc.str(column.DictionaryCollation)
 	enc.u32(uint32(len(column.Blocks)))
 	for _, block := range column.Blocks {
-		encodeColumnPartLayoutContractBlock(enc, block)
+		encodeColumnPartLayoutContractBlock(enc, block, version)
 	}
 	return nil
 }
 
-func decodeColumnPartLayoutContractColumn(dec *columnPartImageDecoder) (ColumnPartLayoutContractColumn, error) {
+func decodeColumnPartLayoutContractColumn(dec *columnPartImageDecoder, version uint16) (ColumnPartLayoutContractColumn, error) {
 	name, err := dec.str()
 	if err != nil {
 		return ColumnPartLayoutContractColumn{}, err
@@ -1738,24 +1908,32 @@ func decodeColumnPartLayoutContractColumn(dec *columnPartImageDecoder) (ColumnPa
 		DictionaryCollation: dictionaryCollation,
 		Blocks:              make([]ColumnPartLayoutContractBlock, 0, blocksTotal),
 	}
+	isOffsetsList := Encoding(encoding) == EncodingRawUint32OffsetsList || Encoding(encoding) == EncodingRawBytesOffsets
 	for i := 0; i < blocksTotal; i++ {
-		block, err := decodeColumnPartLayoutContractBlock(dec)
+		block, err := decodeColumnPartLayoutContractBlock(dec, version)
 		if err != nil {
 			return ColumnPartLayoutContractColumn{}, err
+		}
+		if isOffsetsList && block.PayloadCRC32 != 0 {
+			return ColumnPartLayoutContractColumn{}, fmt.Errorf("typedcolumn: layout contract column %s block %d offsets-list payload_crc32=%08x want 0", name, i, block.PayloadCRC32)
 		}
 		column.Blocks = append(column.Blocks, block)
 	}
 	return column, nil
 }
 
-func encodeColumnPartLayoutContractBlock(enc *columnPartImageEncoder, block ColumnPartLayoutContractBlock) {
+func encodeColumnPartLayoutContractBlock(enc *columnPartImageEncoder, block ColumnPartLayoutContractBlock, version uint16) {
 	enc.i64(int64(block.FirstRow))
 	enc.i64(int64(block.RowCount))
 	enc.i64(int64(block.FirstGranule))
 	enc.i64(int64(block.LastGranule))
 	enc.u16(uint16(block.Encoding))
 	enc.u16(uint16(block.Compression))
-	enc.u32(0)
+	if version >= ColumnPartLayoutContractVersionV4 {
+		enc.u32(block.PayloadCRC32)
+	} else {
+		enc.u32(0)
+	}
 	enc.i64(int64(block.RawBytes))
 	enc.i64(int64(block.StoredBytes))
 	enc.i64(int64(block.PayloadOffset))
@@ -1764,7 +1942,7 @@ func encodeColumnPartLayoutContractBlock(enc *columnPartImageEncoder, block Colu
 	enc.i64(int64(block.DefaultCount))
 }
 
-func decodeColumnPartLayoutContractBlock(dec *columnPartImageDecoder) (ColumnPartLayoutContractBlock, error) {
+func decodeColumnPartLayoutContractBlock(dec *columnPartImageDecoder, version uint16) (ColumnPartLayoutContractBlock, error) {
 	firstRow, err := decodeNonNegativeLayoutInt(dec, "layout contract block first row")
 	if err != nil {
 		return ColumnPartLayoutContractBlock{}, err
@@ -1789,7 +1967,13 @@ func decodeColumnPartLayoutContractBlock(dec *columnPartImageDecoder) (ColumnPar
 	if err != nil {
 		return ColumnPartLayoutContractBlock{}, err
 	}
-	if reserved, err := dec.u32(); err != nil {
+	var payloadCRC32 uint32
+	if version >= ColumnPartLayoutContractVersionV4 {
+		payloadCRC32, err = dec.u32()
+		if err != nil {
+			return ColumnPartLayoutContractBlock{}, err
+		}
+	} else if reserved, err := dec.u32(); err != nil {
 		return ColumnPartLayoutContractBlock{}, err
 	} else if reserved != 0 {
 		return ColumnPartLayoutContractBlock{}, fmt.Errorf("typedcolumn: layout contract block reserved=%d want 0", reserved)
@@ -1818,7 +2002,7 @@ func decodeColumnPartLayoutContractBlock(dec *columnPartImageDecoder) (ColumnPar
 	if err != nil {
 		return ColumnPartLayoutContractBlock{}, err
 	}
-	return ColumnPartLayoutContractBlock{FirstRow: firstRow, RowCount: rowCount, FirstGranule: firstGranule, LastGranule: lastGranule, Encoding: Encoding(encoding), Compression: Compression(compression), RawBytes: rawBytes, StoredBytes: storedBytes, PayloadOffset: payloadOffset, PayloadLength: payloadLength, NullCount: nullCount, DefaultCount: defaultCount}, nil
+	return ColumnPartLayoutContractBlock{FirstRow: firstRow, RowCount: rowCount, FirstGranule: firstGranule, LastGranule: lastGranule, Encoding: Encoding(encoding), Compression: Compression(compression), PayloadCRC32: payloadCRC32, RawBytes: rawBytes, StoredBytes: storedBytes, PayloadOffset: payloadOffset, PayloadLength: payloadLength, NullCount: nullCount, DefaultCount: defaultCount}, nil
 }
 
 func decodeNonNegativeLayoutInt(dec *columnPartImageDecoder, field string) (int, error) {
@@ -1827,4 +2011,419 @@ func decodeNonNegativeLayoutInt(dec *columnPartImageDecoder, field string) (int,
 		return 0, err
 	}
 	return nonNegativeInt64ToInt(value, field)
+}
+
+// ColumnPartLayoutContractBlockRange is the compact 16-byte per-block byte span
+// and CRC32C checksum decoded from a layout contract block entry (88 bytes on
+// disk). It enables selective per-block verification during cold PREWHERE scans
+// without allocating full ColumnPartLayoutContractBlock slices.
+type ColumnPartLayoutContractBlockRange struct {
+	Offset       uint64
+	Length       uint32
+	PayloadCRC32 uint32
+}
+
+// ColumnPartLayoutContractFastColumn holds section-scoped checksums and an
+// index slice into the parent ColumnPartLayoutContractFast's flat block array.
+type ColumnPartLayoutContractFastColumn struct {
+	Section          ColumnPartLayoutContractSection
+	Offsets          ColumnPartLayoutContractSection
+	Values           ColumnPartLayoutContractSection
+	Dictionary       ColumnPartLayoutContractSection
+	HasOffsetsValues bool
+	HasDictionary    bool
+	BlockCount       int
+	blockStart       int
+	hasBlockCRC32    bool
+}
+
+// HasBlockCRC32 reports whether this column's per-block PayloadCRC32 values
+// were populated by the writer (Layout Contract v4+ non-offsets-list columns).
+func (c ColumnPartLayoutContractFastColumn) HasBlockCRC32() bool {
+	return c.hasBlockCRC32
+}
+
+// ColumnPartLayoutContractFast is the compact parsed representation of a
+// writer-certified ColumnPartLayoutContract (v2, v3, or v4). It avoids
+// allocating full ColumnPartLayoutContractColumn/Block structs while exposing
+// O(1) section and per-block (Offset, Length, PayloadCRC32) lookups backed by
+// a single pointer-free flat slice.
+type ColumnPartLayoutContractFast struct {
+	Version               uint16
+	PartID                uint64
+	Rows                  int
+	ImageVersion          uint16
+	ManifestBytes         int
+	Descriptor            ColumnPartLayoutContractSection
+	DictionaryIndexHeader ColumnPartLayoutContractSection
+	HasDictIndexHeader    bool
+	AuxDictionaries       map[string]ColumnPartLayoutContractSection
+	ColumnStats           ColumnPartLayoutContractSection
+	HasColumnStats        bool
+	DictLengths           ColumnPartLayoutContractSection
+	DictLengthsIndex      ColumnPartLayoutContractSection
+	HasDictLengths        bool
+	Columns               map[string]ColumnPartLayoutContractFastColumn
+	blocks                []ColumnPartLayoutContractBlockRange
+}
+
+// ColumnBlocks returns the compact per-block (Offset, Length, PayloadCRC32)
+// slice for colName in O(1) with zero allocations.
+func (f *ColumnPartLayoutContractFast) ColumnBlocks(colName string) ([]ColumnPartLayoutContractBlockRange, bool) {
+	if f == nil {
+		return nil, false
+	}
+	col, ok := f.Columns[colName]
+	if !ok {
+		return nil, false
+	}
+	if col.BlockCount == 0 {
+		return nil, true
+	}
+	return f.blocks[col.blockStart : col.blockStart+col.BlockCount], true
+}
+
+// ColumnBlockRange returns the compact (Offset, Length, PayloadCRC32) entry for
+// block blockIdx of colName in O(1) with zero allocations.
+func (f *ColumnPartLayoutContractFast) ColumnBlockRange(colName string, blockIdx int) (ColumnPartLayoutContractBlockRange, bool) {
+	if f == nil || blockIdx < 0 {
+		return ColumnPartLayoutContractBlockRange{}, false
+	}
+	col, ok := f.Columns[colName]
+	if !ok || blockIdx >= col.BlockCount {
+		return ColumnPartLayoutContractBlockRange{}, false
+	}
+	return f.blocks[col.blockStart+blockIdx], true
+}
+
+func decodeLayoutContractSectionSlice(data []byte) (ColumnPartLayoutContractSection, error) {
+	if len(data) < columnPartLayoutContractSectionBytes {
+		return ColumnPartLayoutContractSection{}, fmt.Errorf("typedcolumn: truncated layout contract section")
+	}
+	off64 := int64(binary.LittleEndian.Uint64(data[0:8]))
+	len64 := int64(binary.LittleEndian.Uint64(data[8:16]))
+	crc32Val := binary.LittleEndian.Uint32(data[16:20])
+	if off64 < 0 || len64 < 0 || int64(int(off64)) != off64 || int64(int(len64)) != len64 {
+		return ColumnPartLayoutContractSection{}, fmt.Errorf("typedcolumn: invalid layout contract section offset=%d length=%d", off64, len64)
+	}
+	return ColumnPartLayoutContractSection{
+		Offset:   int(off64),
+		Length:   int(len64),
+		Checksum: crc32Val,
+	}, nil
+}
+
+const layoutContractValidFlagsMask uint32 = layoutContractFlagDirectView |
+	layoutContractFlagStreaming |
+	layoutContractFlagStats |
+	layoutContractFlagPruning |
+	layoutContractFlagDictionary |
+	layoutContractFlagDictionaryOrdered |
+	layoutContractFlagNullMask |
+	layoutContractFlagDefaultMask
+
+// ParseColumnPartLayoutContractFast parses a v2, v3, or v4
+// ColumnPartLayoutContract payload into a compact checksum + block-range index
+// without allocating full ColumnPartLayoutContractBlock structs.
+func ParseColumnPartLayoutContractFast(data []byte) (*ColumnPartLayoutContractFast, error) {
+	if len(data) < columnPartLayoutContractV2HeaderBytes+4 {
+		return nil, fmt.Errorf("typedcolumn: truncated layout contract header len=%d", len(data))
+	}
+	version := binary.LittleEndian.Uint16(data[0:2])
+	if version != legacyLayoutContractVersion && version != ColumnPartLayoutContractVersion && version != ColumnPartLayoutContractVersionV4 {
+		return nil, fmt.Errorf("typedcolumn: unsupported layout contract version %d", version)
+	}
+	if reserved := binary.LittleEndian.Uint16(data[2:4]); reserved != 0 {
+		return nil, fmt.Errorf("typedcolumn: layout contract reserved=%d want 0", reserved)
+	}
+	partID := binary.LittleEndian.Uint64(data[4:12])
+	rows64 := int64(binary.LittleEndian.Uint64(data[12:20]))
+	rows, err := nonNegativeInt64ToInt(rows64, "layout contract rows")
+	if err != nil {
+		return nil, err
+	}
+	imageVersion := binary.LittleEndian.Uint16(data[20:22])
+	if reserved := binary.LittleEndian.Uint16(data[22:24]); reserved != 0 {
+		return nil, fmt.Errorf("typedcolumn: layout contract image reserved=%d want 0", reserved)
+	}
+	manifestBytes64 := int64(binary.LittleEndian.Uint64(data[24:32]))
+	manifestBytes, err := nonNegativeInt64ToInt(manifestBytes64, "layout contract manifest bytes")
+	if err != nil {
+		return nil, err
+	}
+	descSec, err := decodeLayoutContractSectionSlice(data[32:52])
+	if err != nil {
+		return nil, err
+	}
+	off := 52
+
+	var dictIndexHeader ColumnPartLayoutContractSection
+	var hasDictIndexHeader bool
+	var auxDicts map[string]ColumnPartLayoutContractSection
+	if version >= ColumnPartLayoutContractVersion {
+		if len(data) < columnPartLayoutContractV3HeaderBytes+4 {
+			return nil, fmt.Errorf("typedcolumn: truncated v3 layout contract header len=%d", len(data))
+		}
+		dictIndexHeader, err = decodeLayoutContractSectionSlice(data[52:72])
+		if err != nil {
+			return nil, err
+		}
+		hasDictIndexHeader = dictIndexHeader != (ColumnPartLayoutContractSection{})
+		auxCount := binary.LittleEndian.Uint32(data[72:76])
+		if !hasDictIndexHeader && auxCount > 0 {
+			return nil, fmt.Errorf("typedcolumn: layout contract has %d aux dictionaries without dictionary index header", auxCount)
+		}
+		off = 76
+		if uint64(auxCount)*24 > uint64(len(data)-off) {
+			return nil, fmt.Errorf("typedcolumn: layout contract aux dictionary count=%d exceeds remaining bytes=%d", auxCount, len(data)-off)
+		}
+		if auxCount > 0 {
+			auxDicts = make(map[string]ColumnPartLayoutContractSection, int(auxCount))
+			for i := uint32(0); i < auxCount; i++ {
+				if len(data)-off < 4 {
+					return nil, fmt.Errorf("typedcolumn: truncated layout contract aux dictionary %d name len", i)
+				}
+				nameLen := binary.LittleEndian.Uint32(data[off : off+4])
+				off += 4
+				if nameLen > maxColumnPartImageStringBytes || uint64(nameLen) > uint64(len(data)-off) {
+					return nil, fmt.Errorf("typedcolumn: invalid layout contract aux dictionary %d name len=%d", i, nameLen)
+				}
+				auxName := string(data[off : off+int(nameLen)])
+				off += int(nameLen)
+				if _, dup := auxDicts[auxName]; dup {
+					return nil, fmt.Errorf("typedcolumn: duplicate layout contract aux dictionary %q", auxName)
+				}
+				if len(data)-off < columnPartLayoutContractSectionBytes {
+					return nil, fmt.Errorf("typedcolumn: truncated layout contract aux dictionary %q section", auxName)
+				}
+				auxSec, err := decodeLayoutContractSectionSlice(data[off : off+columnPartLayoutContractSectionBytes])
+				if err != nil {
+					return nil, err
+				}
+				off += columnPartLayoutContractSectionBytes
+				auxDicts[auxName] = auxSec
+			}
+		}
+	}
+
+	var columnStats ColumnPartLayoutContractSection
+	var hasColumnStats bool
+	var dictLengths ColumnPartLayoutContractSection
+	var dictLengthsIndex ColumnPartLayoutContractSection
+	var hasDictLengths bool
+	if version >= ColumnPartLayoutContractVersionV4 {
+		if len(data)-off < columnPartLayoutContractV4ExtraBytes+4 {
+			return nil, fmt.Errorf("typedcolumn: truncated v4 layout contract header remaining=%d", len(data)-off)
+		}
+		columnStats, err = decodeLayoutContractSectionSlice(data[off : off+20])
+		if err != nil {
+			return nil, err
+		}
+		off += 20
+		hasColumnStats = columnStats != (ColumnPartLayoutContractSection{})
+		dictLengths, err = decodeLayoutContractSectionSlice(data[off : off+20])
+		if err != nil {
+			return nil, err
+		}
+		off += 20
+		dictLengthsIndex, err = decodeLayoutContractSectionSlice(data[off : off+20])
+		if err != nil {
+			return nil, err
+		}
+		off += 20
+		hasDL := dictLengths != (ColumnPartLayoutContractSection{})
+		hasDLIdx := dictLengthsIndex != (ColumnPartLayoutContractSection{})
+		if hasDL != hasDLIdx {
+			return nil, fmt.Errorf("typedcolumn: layout contract v4 inconsistent dict_lengths=(%d,%d) dict_lengths_index=(%d,%d)", dictLengths.Offset, dictLengths.Length, dictLengthsIndex.Offset, dictLengthsIndex.Length)
+		}
+		if hasDL {
+			if dictLengthsIndex.Offset != dictLengths.Offset || dictLengthsIndex.Length < dictLengthsHeaderBytes || dictLengthsIndex.Length > dictLengths.Length {
+				return nil, fmt.Errorf("typedcolumn: layout contract v4 dict_lengths_index (%d,%d) invalid for dict_lengths (%d,%d)", dictLengthsIndex.Offset, dictLengthsIndex.Length, dictLengths.Offset, dictLengths.Length)
+			}
+			hasDictLengths = true
+		}
+	}
+
+	if len(data)-off < 4 {
+		return nil, fmt.Errorf("typedcolumn: truncated layout contract column count")
+	}
+	colCount := binary.LittleEndian.Uint32(data[off : off+4])
+	off += 4
+	if uint64(colCount)*96 > uint64(len(data)-off) {
+		return nil, fmt.Errorf("typedcolumn: layout contract column count=%d exceeds remaining bytes=%d", colCount, len(data)-off)
+	}
+
+	cols := make(map[string]ColumnPartLayoutContractFastColumn, int(colCount))
+	var blocks []ColumnPartLayoutContractBlockRange
+	for i := uint32(0); i < colCount; i++ {
+		if len(data)-off < 4 {
+			return nil, fmt.Errorf("typedcolumn: truncated layout contract column %d name len", i)
+		}
+		nameLen := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		if nameLen == 0 || nameLen > maxColumnPartImageStringBytes || uint64(nameLen) > uint64(len(data)-off) {
+			return nil, fmt.Errorf("typedcolumn: invalid layout contract column %d name len=%d", i, nameLen)
+		}
+		name := string(data[off : off+int(nameLen)])
+		off += int(nameLen)
+		if _, dup := cols[name]; dup {
+			return nil, fmt.Errorf("typedcolumn: duplicate layout contract column %q", name)
+		}
+
+		if len(data)-off < 4 {
+			return nil, fmt.Errorf("typedcolumn: truncated layout contract column %q logical type len", name)
+		}
+		ltLen := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		if ltLen > maxColumnPartImageStringBytes || uint64(ltLen) > uint64(len(data)-off) {
+			return nil, fmt.Errorf("typedcolumn: invalid layout contract column %q logical type len=%d", name, ltLen)
+		}
+		off += int(ltLen)
+
+		// columnType(2) + encoding(2) + compression(2) + reserved(2) + flags(4) + rows(8) = 20 bytes
+		if len(data)-off < 20+columnPartLayoutContractSectionBytes {
+			return nil, fmt.Errorf("typedcolumn: truncated layout contract column %q header", name)
+		}
+		encoding := Encoding(binary.LittleEndian.Uint16(data[off+2 : off+4]))
+		if reserved := binary.LittleEndian.Uint16(data[off+6 : off+8]); reserved != 0 {
+			return nil, fmt.Errorf("typedcolumn: layout contract column %q reserved=%d want 0", name, reserved)
+		}
+		flags := binary.LittleEndian.Uint32(data[off+8 : off+12])
+		if flags&^layoutContractValidFlagsMask != 0 {
+			return nil, fmt.Errorf("typedcolumn: layout contract column %q unsupported flags=0x%x", name, flags)
+		}
+		colRows64 := int64(binary.LittleEndian.Uint64(data[off+12 : off+20]))
+		if colRows64 < 0 {
+			return nil, fmt.Errorf("typedcolumn: layout contract column %q negative rows=%d", name, colRows64)
+		}
+		off += 20
+
+		sec, err := decodeLayoutContractSectionSlice(data[off : off+columnPartLayoutContractSectionBytes])
+		if err != nil {
+			return nil, err
+		}
+		off += columnPartLayoutContractSectionBytes
+
+		entry := ColumnPartLayoutContractFastColumn{Section: sec}
+		isOffsetsList := encoding == EncodingRawUint32OffsetsList || encoding == EncodingRawBytesOffsets
+		if isOffsetsList {
+			if len(data)-off < 2*columnPartLayoutContractSectionBytes+16 {
+				return nil, fmt.Errorf("typedcolumn: truncated layout contract column %q offsets/values", name)
+			}
+			offsetsSec, err := decodeLayoutContractSectionSlice(data[off : off+columnPartLayoutContractSectionBytes])
+			if err != nil {
+				return nil, err
+			}
+			off += columnPartLayoutContractSectionBytes
+			valuesSec, err := decodeLayoutContractSectionSlice(data[off : off+columnPartLayoutContractSectionBytes])
+			if err != nil {
+				return nil, err
+			}
+			off += columnPartLayoutContractSectionBytes
+			off += 16 // offsetsBytes(8) + valuesBytes(8)
+			entry.Offsets = offsetsSec
+			entry.Values = valuesSec
+			entry.HasOffsetsValues = true
+		}
+
+		if len(data)-off < columnPartLayoutContractColScalarBytes+columnPartLayoutContractSectionBytes+4 {
+			return nil, fmt.Errorf("typedcolumn: truncated layout contract column %q scalars", name)
+		}
+		endianCode := binary.LittleEndian.Uint16(data[off+48 : off+50])
+		if endianCode > uint16(ColumnPartLayoutEndianCodecDefined) {
+			return nil, fmt.Errorf("typedcolumn: layout contract column %q unsupported endian=%d", name, endianCode)
+		}
+		if endianRes := binary.LittleEndian.Uint16(data[off+50 : off+52]); endianRes != 0 {
+			return nil, fmt.Errorf("typedcolumn: layout contract column %q endian reserved=%d want 0", name, endianRes)
+		}
+		off += columnPartLayoutContractColScalarBytes
+
+		dictSec, err := decodeLayoutContractSectionSlice(data[off : off+columnPartLayoutContractSectionBytes])
+		if err != nil {
+			return nil, err
+		}
+		off += columnPartLayoutContractSectionBytes
+		if flags&layoutContractFlagDictionary != 0 && dictSec != (ColumnPartLayoutContractSection{}) {
+			entry.Dictionary = dictSec
+			entry.HasDictionary = true
+		}
+
+		if len(data)-off < 4 {
+			return nil, fmt.Errorf("typedcolumn: truncated layout contract column %q collation len", name)
+		}
+		collLen := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		if collLen > maxColumnPartImageStringBytes || uint64(collLen) > uint64(len(data)-off) {
+			return nil, fmt.Errorf("typedcolumn: invalid layout contract column %q collation len=%d", name, collLen)
+		}
+		off += int(collLen)
+
+		if len(data)-off < 4 {
+			return nil, fmt.Errorf("typedcolumn: truncated layout contract column %q block count", name)
+		}
+		blockCount := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		blockBytes := uint64(blockCount) * columnPartLayoutContractBlockBytes
+		if blockBytes > uint64(len(data)-off) {
+			return nil, fmt.Errorf("typedcolumn: layout contract column %q block count=%d exceeds remaining bytes=%d", name, blockCount, len(data)-off)
+		}
+
+		entry.BlockCount = int(blockCount)
+		entry.blockStart = len(blocks)
+		entry.hasBlockCRC32 = version >= ColumnPartLayoutContractVersionV4 && !isOffsetsList
+		if blockCount > 0 {
+			if cap(blocks)-len(blocks) < int(blockCount) {
+				// Grow cleanly bounded by remaining bytes / 88 to minimize reallocations.
+				estRemaining := (len(data) - off) / columnPartLayoutContractBlockBytes
+				newCap := len(blocks) + max(int(blockCount), estRemaining)
+				grown := make([]ColumnPartLayoutContractBlockRange, len(blocks), newCap)
+				copy(grown, blocks)
+				blocks = grown
+			}
+			for b := uint32(0); b < blockCount; b++ {
+				bOff := off + int(b)*columnPartLayoutContractBlockBytes
+				slot32 := binary.LittleEndian.Uint32(data[bOff+36 : bOff+40])
+				if version < ColumnPartLayoutContractVersionV4 {
+					if slot32 != 0 {
+						return nil, fmt.Errorf("typedcolumn: layout contract column %q block %d reserved=%d want 0", name, b, slot32)
+					}
+				} else if isOffsetsList && slot32 != 0 {
+					return nil, fmt.Errorf("typedcolumn: layout contract column %q block %d offsets-list payload_crc32=%08x want 0", name, b, slot32)
+				}
+				pOff := int64(binary.LittleEndian.Uint64(data[bOff+56 : bOff+64]))
+				pLen := int64(binary.LittleEndian.Uint64(data[bOff+64 : bOff+72]))
+				if pOff < 0 || pLen < 0 || uint64(pLen) > math.MaxUint32 {
+					return nil, fmt.Errorf("typedcolumn: layout contract column %q block %d invalid payload offset=%d length=%d", name, b, pOff, pLen)
+				}
+				blocks = append(blocks, ColumnPartLayoutContractBlockRange{
+					Offset:       uint64(pOff),
+					Length:       uint32(pLen),
+					PayloadCRC32: slot32,
+				})
+			}
+		}
+		off += int(blockBytes)
+		cols[name] = entry
+	}
+	if off != len(data) {
+		return nil, fmt.Errorf("typedcolumn: layout contract has %d trailing bytes", len(data)-off)
+	}
+	return &ColumnPartLayoutContractFast{
+		Version:               version,
+		PartID:                partID,
+		Rows:                  rows,
+		ImageVersion:          imageVersion,
+		ManifestBytes:         manifestBytes,
+		Descriptor:            descSec,
+		DictionaryIndexHeader: dictIndexHeader,
+		HasDictIndexHeader:    hasDictIndexHeader,
+		AuxDictionaries:       auxDicts,
+		ColumnStats:           columnStats,
+		HasColumnStats:        hasColumnStats,
+		DictLengths:           dictLengths,
+		DictLengthsIndex:      dictLengthsIndex,
+		HasDictLengths:        hasDictLengths,
+		Columns:               cols,
+		blocks:                blocks,
+	}, nil
 }

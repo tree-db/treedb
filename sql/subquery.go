@@ -30,6 +30,312 @@ type memBudget struct {
 	used           int64
 	limit          int64
 	maxResultBytes int64
+	needRawBSON    bool
+}
+
+func (b *memBudget) wantsRawBSON() bool {
+	return b != nil && b.needRawBSON
+}
+
+func exprContainsIdent(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		return true
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprContainsIdent(a) {
+				return true
+			}
+		}
+		for _, ob := range n.OrderBy {
+			if exprContainsIdent(ob.Expr) {
+				return true
+			}
+		}
+		for _, ob := range n.WithinGroup {
+			if exprContainsIdent(ob.Expr) {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return exprContainsIdent(n.Left) || exprContainsIdent(n.Right)
+	case *UnaryExpr:
+		return exprContainsIdent(n.Child)
+	case *CastExpr:
+		return exprContainsIdent(n.Expr)
+	case *arrayToStringCastExpr:
+		return exprContainsIdent(n.Expr)
+	case *CaseExpr:
+		if exprContainsIdent(n.Operand) || exprContainsIdent(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprContainsIdent(w.Cond) || exprContainsIdent(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *InExpr:
+		if exprContainsIdent(n.Child) {
+			return true
+		}
+		for _, v := range n.List {
+			if exprContainsIdent(v) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return exprContainsIdent(n.Child) || exprContainsIdent(n.Low) || exprContainsIdent(n.High)
+	case *LikeExpr:
+		return exprContainsIdent(n.Child) || exprContainsIdent(n.Pattern)
+	case *JSONPathExpr:
+		return exprContainsIdent(n.Target)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if exprContainsIdent(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprContainsIdent(n.Target) || exprContainsIdent(n.Index)
+	case *WindowExpr:
+		if exprContainsIdent(n.Func) {
+			return true
+		}
+		if n.Over != nil {
+			for _, p := range n.Over.PartitionBy {
+				if exprContainsIdent(p) {
+					return true
+				}
+			}
+			for _, ob := range n.Over.OrderBy {
+				if exprContainsIdent(ob.Expr) {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func exprNeedsRawBSON(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		if strings.EqualFold(n.Name, "JSON_EXTRACT") && len(n.Args) > 0 && exprContainsIdent(n.Args[0]) {
+			return true
+		}
+		for _, a := range n.Args {
+			if exprNeedsRawBSON(a) {
+				return true
+			}
+		}
+		for _, ob := range n.OrderBy {
+			if exprNeedsRawBSON(ob.Expr) {
+				return true
+			}
+		}
+		for _, ob := range n.WithinGroup {
+			if exprNeedsRawBSON(ob.Expr) {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return exprNeedsRawBSON(n.Left) || exprNeedsRawBSON(n.Right)
+	case *UnaryExpr:
+		return exprNeedsRawBSON(n.Child)
+	case *CastExpr:
+		return exprNeedsRawBSON(n.Expr)
+	case *arrayToStringCastExpr:
+		return exprNeedsRawBSON(n.Expr)
+	case *CaseExpr:
+		if exprNeedsRawBSON(n.Operand) || exprNeedsRawBSON(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprNeedsRawBSON(w.Cond) || exprNeedsRawBSON(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *InExpr:
+		if exprNeedsRawBSON(n.Child) {
+			return true
+		}
+		for _, v := range n.List {
+			if exprNeedsRawBSON(v) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return exprNeedsRawBSON(n.Child) || exprNeedsRawBSON(n.Low) || exprNeedsRawBSON(n.High)
+	case *LikeExpr:
+		return exprNeedsRawBSON(n.Child) || exprNeedsRawBSON(n.Pattern)
+	case *JSONPathExpr:
+		return exprNeedsRawBSON(n.Target)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if exprNeedsRawBSON(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprNeedsRawBSON(n.Target) || exprNeedsRawBSON(n.Index)
+	case *WindowExpr:
+		if exprNeedsRawBSON(n.Func) {
+			return true
+		}
+		if n.Over != nil {
+			for _, p := range n.Over.PartitionBy {
+				if exprNeedsRawBSON(p) {
+					return true
+				}
+			}
+			for _, ob := range n.Over.OrderBy {
+				if exprNeedsRawBSON(ob.Expr) {
+					return true
+				}
+			}
+		}
+		return false
+	case *SubqueryExpr:
+		return selectStmtNeedsRawBSON(n.Query)
+	case *ExistsExpr:
+		return selectStmtNeedsRawBSON(n.Query)
+	case *InSubqueryExpr:
+		return exprNeedsRawBSON(n.Child) || selectStmtNeedsRawBSON(n.Query)
+	default:
+		return false
+	}
+}
+
+func selectItemsNeedRawBSON(items []SelectItem) bool {
+	for _, it := range items {
+		if exprNeedsRawBSON(it.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func tableFuncNeedsRawBSON(tf *TableFunc) bool {
+	if tf == nil {
+		return false
+	}
+	for _, a := range tf.Args {
+		if exprNeedsRawBSON(a) {
+			return true
+		}
+	}
+	if jt := tf.JSONTable; jt != nil {
+		if exprNeedsRawBSON(jt.CtxExpr) || exprNeedsRawBSON(jt.PathExpr) {
+			return true
+		}
+		for _, ve := range jt.VarExprs {
+			if exprNeedsRawBSON(ve) {
+				return true
+			}
+		}
+		for _, col := range jt.Cols {
+			if exprNeedsRawBSON(col.EmpDefExpr) || exprNeedsRawBSON(col.ErrDefExpr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func tableRefNeedsRawBSON(ref *TableRef) bool {
+	if ref == nil {
+		return false
+	}
+	if selectStmtNeedsRawBSON(ref.Subquery) {
+		return true
+	}
+	return tableFuncNeedsRawBSON(ref.TableFunc)
+}
+
+func joinClauseNeedsRawBSON(j *JoinClause) bool {
+	if j == nil {
+		return false
+	}
+	if exprNeedsRawBSON(j.OnExpr) || selectStmtNeedsRawBSON(j.Subquery) {
+		return true
+	}
+	return tableFuncNeedsRawBSON(j.TableFunc)
+}
+
+func selectStmtNeedsRawBSON(s *SelectStmt) bool {
+	if s == nil {
+		return false
+	}
+	for _, cte := range s.With {
+		if selectStmtNeedsRawBSON(cte.Query) {
+			return true
+		}
+	}
+	if selectItemsNeedRawBSON(s.Select) || exprNeedsRawBSON(s.Where) || exprNeedsRawBSON(s.Having) {
+		return true
+	}
+	for _, g := range s.GroupBy {
+		if exprNeedsRawBSON(g) {
+			return true
+		}
+	}
+	for _, ob := range s.OrderBy {
+		if exprNeedsRawBSON(ob.Expr) {
+			return true
+		}
+	}
+	if tableRefNeedsRawBSON(&s.From) {
+		return true
+	}
+	if joinClauseNeedsRawBSON(s.Join) {
+		return true
+	}
+	for _, j := range s.ExtraJoins {
+		if joinClauseNeedsRawBSON(j) {
+			return true
+		}
+	}
+	for _, vr := range s.Values {
+		for _, e := range vr {
+			if exprNeedsRawBSON(e) {
+				return true
+			}
+		}
+	}
+	if s.recursive != nil && selectStmtNeedsRawBSON(s.recursive.term) {
+		return true
+	}
+	for _, br := range s.SetOpQueries() {
+		if selectStmtNeedsRawBSON(br) {
+			return true
+		}
+	}
+	return false
+}
+
+func dmlNeedsRawBSON(assignments []Assignment, where Expr, returning []SelectItem) bool {
+	for _, a := range assignments {
+		if exprNeedsRawBSON(a.Value) {
+			return true
+		}
+	}
+	return exprNeedsRawBSON(where) || selectItemsNeedRawBSON(returning)
 }
 
 // canPreallocValuesSlab reports whether eagerly allocating rows*cols query.Value
@@ -487,15 +793,25 @@ func putPooledIDChunks(chunks []*[]byte) {
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
-	columns         []string
-	populateCols    []bool               // fields with PostgreSQL identifier folding
-	recordSlots     map[recordColumn]int // source and field are distinct, even when either contains dots
-	hidden          []bool               // optional per-column flag; hidden columns are omitted from SELECT *
-	asPGArrayCols   []bool               // optional per-column flag; columns backed by SQL array types format in PG array text
-	asJSONBCols     []bool               // optional per-column flag; columns backed by JSONB expressions/columns
-	decodedJSONCols []bool               // optional per-column flag; columns carrying decoded JSON values (excludes CAST(... AS JSONB) text)
-	colIndex        map[string]int       // maps column names and alias.col names -> slot index
-	rootAliases     map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
+	columns               []string
+	populateCols          []bool               // fields with PostgreSQL identifier folding
+	recordSlots           map[recordColumn]int // source and field are distinct, even when either contains dots
+	hidden                []bool               // optional per-column flag; hidden columns are omitted from SELECT *
+	syntheticDocCols      []bool               // optional per-column flag; marks synthetic collection _doc slots independent of SELECT * visibility
+	syntheticDocSlots     map[string]int       // maps source prefix ("" / alias / tableName) -> synthetic raw-doc slot index, outside colIndex
+	syntheticBSONDocSlots map[string]int       // maps source prefix ("" / alias / tableName) -> hidden typed BSON object slot index, outside colIndex
+	docBackedCols         []bool               // optional per-column flag; marks columns originating from a physical document/collection scan (opaque strings)
+	asPGArrayCols         []bool               // optional per-column flag; columns backed by SQL array types format in PG array text
+	asJSONBCols           []bool               // optional per-column flag; columns backed by JSONB expressions/columns
+	decodedJSONCols       []bool               // optional per-column flag; columns carrying decoded JSON values (excludes CAST(... AS JSONB) text)
+	colIndex              map[string]int       // maps column names and alias.col names -> slot index
+	unnestAliasSlots      map[string]int       // explicit UNNEST output aliases that shadow earlier source columns
+	qualIndex             map[recordColumn]int // exact (source, field) -> slot index so x."a.b" and "x.a".b never collide
+	schemaQualSources     map[string]bool      // schema-qualified relation names (e.g. "s.t") distinct from quoted aliases like "l.payload"
+	rootAliases           map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
+	hasDeclaredDocCol     bool                 // true when a source collection declares a column literally named "doc"
+	docRootIsDeclaredCol  bool                 // true when a table that declares column "doc" is itself named/aliased "doc"
+	explicitDocRootAlias  bool                 // true when a joined/explicit `AS doc` alias belongs to a source without a declared "doc" column
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
 	scalarTypes       []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
 	dbTypes           []string // Exact canonical SQL type names (e.g. "UBIGINT") where scalarTypes is lossy.
@@ -754,7 +1070,339 @@ func joinRecordIndexes(left, right *memTable) map[recordColumn]int {
 	return idx
 }
 
+func (t *memTable) resolveIdentParts(id *IdentExpr) (int, []string, bool) {
+	if id == nil || len(id.Parts) == 0 {
+		return -1, nil, false
+	}
+	if len(t.populateCols) == 0 {
+		return t.resolveIdentPartsExact(id)
+	}
+	if slot, subParts, ok := t.resolveIdentPartsExact(id); ok && !t.isPopulateCol(slot) {
+		return slot, subParts, true
+	}
+	slot, subPath, ok := t.resolveIdent(id)
+	if !ok {
+		return -1, nil, false
+	}
+	if subPath == "" {
+		return slot, nil, true
+	}
+	return slot, strings.Split(subPath, "."), true
+}
+
+func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
+	if id == nil || len(id.Parts) == 0 {
+		return -1, nil, false
+	}
+	if len(id.Parts) == 1 {
+		name := id.Parts[0]
+		if slot, ok := t.unnestAliasSlots[name]; ok {
+			return slot, nil, true
+		}
+		colIdxSlot, hasColIdx := t.colIndex[name]
+		for i, c := range t.columns {
+			if c == name && !t.isSyntheticRawDocCol(i) {
+				if !hasColIdx || i < colIdxSlot {
+					return i, nil, true
+				}
+				break
+			}
+		}
+		if hasColIdx {
+			return colIdxSlot, nil, true
+		}
+		if strings.ContainsRune(name, '.') {
+			if docSlot, hasSyn := t.resolveSyntheticDocSlot(""); hasSyn {
+				if slot, subPath, ok := t.resolvePath(name); ok {
+					if subPath == "" {
+						return slot, nil, true
+					}
+					return slot, strings.Split(subPath, "."), true
+				}
+				return docSlot, strings.Split(name, "."), true
+			}
+		}
+		if t.rootAliases[name] {
+			if docSlot, ok := t.resolveSyntheticDocSlot(name); ok {
+				return docSlot, nil, true
+			}
+			if docSlot, ok := t.colIndex[name+"._doc"]; ok {
+				return docSlot, nil, true
+			}
+		}
+		return -1, nil, false
+	}
+	if len(t.qualIndex) > 0 {
+		if len(id.Parts) == 2 {
+			if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+				return slot, nil, true
+			}
+		} else {
+			if t.schemaQualSources[id.Parts[0]+"."+id.Parts[1]] {
+				if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0] + "." + id.Parts[1], field: id.Parts[2]}]; exists {
+					if len(id.Parts) == 3 {
+						return slot, nil, true
+					}
+					return slot, id.Parts[3:], true
+				}
+			}
+			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
+				if slot, subParts, ok := t.resolveIdentPartsExact(&IdentExpr{Parts: id.Parts[1:]}); ok {
+					return slot, subParts, true
+				}
+			}
+			if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+				return slot, id.Parts[2:], true
+			}
+		}
+	} else {
+		if slot, exists := t.colIndex[id.Path()]; exists {
+			return slot, nil, true
+		}
+		if len(id.Parts) > 2 {
+			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
+				if slot, subParts, ok := t.resolveIdentPartsExact(&IdentExpr{Parts: id.Parts[1:]}); ok {
+					return slot, subParts, true
+				}
+			}
+			if slot, exists := t.colIndex[id.Parts[0]+"."+id.Parts[1]]; exists {
+				return slot, id.Parts[2:], true
+			}
+		}
+	}
+	if len(id.Parts) >= 3 {
+		if src := id.Parts[0] + "." + id.Parts[1]; t.schemaQualSources[src] && t.rootAliases[src] {
+			parts := id.Parts[2:]
+			if len(parts) == 1 && strings.ContainsRune(parts[0], '.') {
+				segs := strings.Split(parts[0], ".")
+				if len(t.qualIndex) > 0 {
+					if slot, exists := t.qualIndex[recordColumn{source: src, field: segs[0]}]; exists {
+						return slot, segs[1:], true
+					}
+				} else if slot, exists := t.colIndex[src+"."+segs[0]]; exists {
+					return slot, segs[1:], true
+				}
+				parts = segs
+			}
+			if docSlot, ok := t.resolveSyntheticDocSlot(src); ok {
+				return docSlot, parts, true
+			}
+			if docSlot, exists := t.colIndex[src+"._doc"]; exists {
+				return docSlot, parts, true
+			}
+			return -1, nil, false
+		}
+	}
+	if t.rootAliases[id.Parts[0]] {
+		parts := id.Parts[1:]
+		if len(parts) == 1 && strings.ContainsRune(parts[0], '.') {
+			segs := strings.Split(parts[0], ".")
+			if len(t.qualIndex) > 0 {
+				if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: segs[0]}]; exists {
+					return slot, segs[1:], true
+				}
+			} else if slot, exists := t.colIndex[id.Parts[0]+"."+segs[0]]; exists {
+				return slot, segs[1:], true
+			}
+			parts = segs
+		}
+		if docSlot, ok := t.resolveSyntheticDocSlot(id.Parts[0]); ok {
+			return docSlot, parts, true
+		}
+		if docSlot, exists := t.colIndex[id.Parts[0]+"._doc"]; exists {
+			return docSlot, parts, true
+		}
+		return -1, nil, false
+	}
+	if slot, exists := t.colIndex[id.Parts[0]]; exists {
+		return slot, id.Parts[1:], true
+	}
+	if len(id.Parts) == 2 && strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] && t.rootAliases[id.Parts[1]] {
+		if docSlot, ok := t.resolveSyntheticDocSlot(id.Parts[1]); ok {
+			return docSlot, nil, true
+		}
+		if docSlot, ok := t.colIndex[id.Parts[1]+"._doc"]; ok {
+			return docSlot, nil, true
+		}
+	}
+	return -1, nil, false
+}
+
+func (t *memTable) hasVisibleSource(src string) bool {
+	if t == nil || src == "" {
+		return false
+	}
+	if t.rootAliases[src] {
+		return true
+	}
+	for rc := range t.qualIndex {
+		if rc.source == src {
+			return true
+		}
+	}
+	prefix := src + "."
+	for k, slot := range t.colIndex {
+		if strings.HasPrefix(k, prefix) && slot >= 0 && slot < len(t.columns) && t.columns[slot] != k {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveUnnestIdentParts binds an UNNEST identifier while strictly preserving
+// parser component boundaries (never splitting a quoted component like "a.b"
+// on '.' and never confusing a flattened qualified colIndex entry with a literal
+// column name).
+func (t *memTable) resolveUnnestIdentParts(id *IdentExpr) (int, []string, bool) {
+	if t == nil || id == nil || len(id.Parts) == 0 {
+		return -1, nil, false
+	}
+	if len(id.Parts) == 1 {
+		name := id.Parts[0]
+		if slot, ok := t.unnestAliasSlots[name]; ok {
+			return slot, nil, true
+		}
+		for i, c := range t.columns {
+			if c == name && !t.isSyntheticRawDocCol(i) {
+				return i, nil, true
+			}
+		}
+		if docSlot, ok := t.resolveSyntheticDocSlot(""); ok {
+			return docSlot, []string{name}, true
+		}
+		return -1, nil, false
+	}
+	if len(t.qualIndex) > 0 {
+		if len(id.Parts) == 2 {
+			if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+				return slot, nil, true
+			}
+		} else {
+			if t.schemaQualSources[id.Parts[0]+"."+id.Parts[1]] {
+				if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0] + "." + id.Parts[1], field: id.Parts[2]}]; exists {
+					if len(id.Parts) == 3 {
+						return slot, nil, true
+					}
+					return slot, id.Parts[3:], true
+				}
+			}
+			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] && t.hasVisibleSource(id.Parts[1]) {
+				if slot, subParts, ok := t.resolveUnnestIdentParts(&IdentExpr{Parts: id.Parts[1:]}); ok {
+					return slot, subParts, true
+				}
+			}
+			if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+				return slot, id.Parts[2:], true
+			}
+		}
+	} else {
+		if slot, exists := t.colIndex[id.Path()]; exists && slot >= 0 && slot < len(t.columns) && t.columns[slot] != id.Path() {
+			return slot, nil, true
+		}
+		if len(id.Parts) > 2 {
+			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] && t.hasVisibleSource(id.Parts[1]) {
+				if slot, subParts, ok := t.resolveUnnestIdentParts(&IdentExpr{Parts: id.Parts[1:]}); ok {
+					return slot, subParts, true
+				}
+			}
+			prefix2 := id.Parts[0] + "." + id.Parts[1]
+			if slot, exists := t.colIndex[prefix2]; exists && slot >= 0 && slot < len(t.columns) && t.columns[slot] != prefix2 {
+				return slot, id.Parts[2:], true
+			}
+		}
+	}
+	if len(id.Parts) >= 3 {
+		if src := id.Parts[0] + "." + id.Parts[1]; t.schemaQualSources[src] && t.rootAliases[src] {
+			if docSlot, ok := t.resolveSyntheticDocSlot(src); ok {
+				return docSlot, id.Parts[2:], true
+			}
+			if docSlot, exists := t.colIndex[src+"._doc"]; exists {
+				return docSlot, id.Parts[2:], true
+			}
+			return -1, nil, false
+		}
+	}
+	if t.rootAliases[id.Parts[0]] {
+		if docSlot, ok := t.resolveSyntheticDocSlot(id.Parts[0]); ok {
+			return docSlot, id.Parts[1:], true
+		}
+		if docSlot, exists := t.colIndex[id.Parts[0]+"._doc"]; exists {
+			return docSlot, id.Parts[1:], true
+		}
+		return -1, nil, false
+	}
+	if slot, ok := t.unnestAliasSlots[id.Parts[0]]; ok {
+		return slot, id.Parts[1:], true
+	}
+	for i, c := range t.columns {
+		if c == id.Parts[0] && !t.isSyntheticRawDocCol(i) {
+			return i, id.Parts[1:], true
+		}
+	}
+	if docSlot, ok := t.resolveSyntheticDocSlot(""); ok {
+		return docSlot, id.Parts, true
+	}
+	return -1, nil, false
+}
+
 func (t *memTable) resolveIdent(id *IdentExpr) (int, string, bool) {
+	if len(t.populateCols) == 0 {
+		if len(id.Parts) == 1 {
+			name := id.Parts[0]
+			if slot, ok := t.unnestAliasSlots[name]; ok {
+				return slot, "", true
+			}
+			colIdxSlot, hasColIdx := t.colIndex[name]
+			for i, c := range t.columns {
+				if c == name && !t.isSyntheticRawDocCol(i) {
+					if !hasColIdx || i < colIdxSlot {
+						return i, "", true
+					}
+					break
+				}
+			}
+		} else {
+			if len(t.qualIndex) > 0 {
+				if len(id.Parts) == 2 {
+					if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+						return slot, "", true
+					}
+				} else {
+					if t.schemaQualSources[id.Parts[0]+"."+id.Parts[1]] {
+						if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0] + "." + id.Parts[1], field: id.Parts[2]}]; exists {
+							if len(id.Parts) == 3 {
+								return slot, "", true
+							}
+							return slot, strings.Join(id.Parts[3:], "."), true
+						}
+					}
+					if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
+						if slot, subPath, ok := t.resolveIdent(&IdentExpr{Parts: id.Parts[1:]}); ok {
+							return slot, subPath, true
+						}
+					}
+					if slot, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+						return slot, strings.Join(id.Parts[2:], "."), true
+					}
+				}
+			}
+			if len(id.Parts) > 2 {
+				// Preserve exact-match and schema-qualified (`public.<table.col>`)
+				// precedence before taking the dotted-column nested-field shortcut.
+				if slot, exists := t.colIndex[id.Path()]; exists {
+					return slot, "", true
+				}
+				if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
+					if slot, subPath, ok := t.resolveIdent(&IdentExpr{Parts: id.Parts[1:]}); ok {
+						return slot, subPath, true
+					}
+				}
+				if slot, exists := t.colIndex[id.Parts[0]+"."+id.Parts[1]]; exists {
+					return slot, strings.Join(id.Parts[2:], "."), true
+				}
+			}
+		}
+	}
 	path := id.Path()
 	slot, subPath, ok := t.resolvePath(path)
 	if len(t.populateCols) == 0 || (ok && !t.isPopulateCol(slot)) {
@@ -803,6 +1451,7 @@ func (t *memTable) inheritColumnMetadata(src *memTable) {
 	t.asPGArrayCols = src.asPGArrayCols
 	t.asJSONBCols = src.asJSONBCols
 	t.decodedJSONCols = src.decodedJSONCols
+	t.docBackedCols = src.docBackedCols
 }
 
 // Both ordinary and lateral joins append the right slots after all left
@@ -955,20 +1604,29 @@ func newMemTable(cols []string) *memTable {
 	}
 }
 
-func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]int, map[string]bool) {
+func buildAliasedColIndexExcluding(cols []string, syntheticDocCols []bool, alias, tableName string) (map[string]int, map[string]bool) {
 	hasAlias := alias != ""
 	hasTable := tableName != "" && tableName != alias
 	keysPerCol := 1
 	totalQualLen := 0
+	isSyntheticRaw := func(i int, c string) bool {
+		return (i < len(syntheticDocCols) && syntheticDocCols[i] && c == memTableRawDocCol) || c == memTableRawBSONDocCol
+	}
 	if hasAlias {
 		keysPerCol++
-		for _, c := range cols {
+		for i, c := range cols {
+			if isSyntheticRaw(i, c) {
+				continue
+			}
 			totalQualLen += len(alias) + 1 + len(c)
 		}
 	}
 	if hasTable {
 		keysPerCol++
-		for _, c := range cols {
+		for i, c := range cols {
+			if isSyntheticRaw(i, c) {
+				continue
+			}
 			totalQualLen += len(tableName) + 1 + len(c)
 		}
 	}
@@ -976,7 +1634,10 @@ func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]in
 	if totalQualLen > 0 {
 		var sb strings.Builder
 		sb.Grow(totalQualLen)
-		for _, c := range cols {
+		for i, c := range cols {
+			if isSyntheticRaw(i, c) {
+				continue
+			}
 			if hasAlias {
 				sb.WriteString(alias)
 				sb.WriteByte('.')
@@ -994,6 +1655,9 @@ func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]in
 	idx := make(map[string]int, len(cols)*keysPerCol)
 	off := 0
 	for i, c := range cols {
+		if isSyntheticRaw(i, c) {
+			continue
+		}
 		if _, exists := idx[c]; !exists {
 			idx[c] = i
 		}
@@ -1031,6 +1695,10 @@ func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]in
 	return idx, roots
 }
 
+func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]int, map[string]bool) {
+	return buildAliasedColIndexExcluding(cols, nil, alias, tableName)
+}
+
 func newAliasedMemTable(cols []string, alias, tableName string) *memTable {
 	idx, roots := buildAliasedColIndex(cols, alias, tableName)
 	return &memTable{
@@ -1041,23 +1709,100 @@ func newAliasedMemTable(cols []string, alias, tableName string) *memTable {
 }
 
 func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
-	idx, roots := buildAliasedColIndex(t.columns, alias, tableName)
+	idx, roots := buildAliasedColIndexExcluding(t.columns, t.syntheticDocCols, alias, tableName)
+	var synSlots map[string]int
+	if len(t.syntheticDocSlots) > 0 || len(t.syntheticDocCols) > 0 {
+		synSlots = make(map[string]int, len(t.syntheticDocSlots)+3)
+		for k, v := range t.syntheticDocSlots {
+			synSlots[k] = v
+		}
+		if defaultSlot, ok := synSlots[""]; ok {
+			if alias != "" {
+				synSlots[alias] = defaultSlot
+			}
+			if tableName != "" {
+				synSlots[tableName] = defaultSlot
+			}
+		} else {
+			for i, isSyn := range t.syntheticDocCols {
+				if isSyn {
+					synSlots[""] = i
+					if alias != "" {
+						synSlots[alias] = i
+					}
+					if tableName != "" {
+						synSlots[tableName] = i
+					}
+					break
+				}
+			}
+		}
+	}
+	var synBSONSlots map[string]int
+	if len(t.syntheticBSONDocSlots) > 0 {
+		synBSONSlots = make(map[string]int, len(t.syntheticBSONDocSlots)+3)
+		for k, v := range t.syntheticBSONDocSlots {
+			synBSONSlots[k] = v
+		}
+		if defaultSlot, ok := synBSONSlots[""]; ok {
+			if alias != "" {
+				synBSONSlots[alias] = defaultSlot
+			}
+			if tableName != "" {
+				synBSONSlots[tableName] = defaultSlot
+			}
+		}
+	}
+	var qualIdx map[recordColumn]int
+	if alias != "" || tableName != "" {
+		qualIdx = make(map[recordColumn]int, len(t.columns)*2)
+		for i, c := range t.columns {
+			if t.isSyntheticRawDocCol(i) {
+				continue
+			}
+			if alias != "" {
+				if _, exists := qualIdx[recordColumn{source: alias, field: c}]; !exists {
+					qualIdx[recordColumn{source: alias, field: c}] = i
+				}
+			}
+			if tableName != "" && tableName != alias {
+				if _, exists := qualIdx[recordColumn{source: tableName, field: c}]; !exists {
+					qualIdx[recordColumn{source: tableName, field: c}] = i
+				}
+			}
+		}
+	}
+	var schemaQual map[string]bool
+	if strings.Contains(tableName, ".") && tableName != alias {
+		schemaQual = map[string]bool{tableName: true}
+	}
+	explicitForeignDoc := (alias == "doc" || (alias == "" && bareTableQualifier(tableName) == "doc")) && !t.isDeclaredDocColumn()
+	docRootDeclared := !explicitForeignDoc && (t.docRootIsDeclaredCol || t.isDeclaredDocColumn())
 	return &memTable{
-		columns:         t.columns,
-		populateCols:    t.populateCols,
-		recordSlots:     t.recordIndex(alias, tableName),
-		hidden:          t.hidden,
-		asPGArrayCols:   t.asPGArrayCols,
-		asJSONBCols:     t.asJSONBCols,
-		decodedJSONCols: t.decodedJSONCols,
-		scalarTypes:     t.scalarTypes,
-		dbTypes:         t.dbTypes,
-		colIndex:        idx,
-		rootAliases:     roots,
-		databaseName:    t.databaseName,
-		sessionLookup:   t.sessionLookup,
-		catalogCtx:      t.catalogCtx,
-		rows:            t.rows,
+		columns:               t.columns,
+		populateCols:          t.populateCols,
+		recordSlots:           t.recordIndex(alias, tableName),
+		hidden:                t.hidden,
+		syntheticDocCols:      t.syntheticDocCols,
+		syntheticDocSlots:     synSlots,
+		syntheticBSONDocSlots: synBSONSlots,
+		docBackedCols:         t.docBackedCols,
+		asPGArrayCols:         t.asPGArrayCols,
+		asJSONBCols:           t.asJSONBCols,
+		decodedJSONCols:       t.decodedJSONCols,
+		scalarTypes:           t.scalarTypes,
+		dbTypes:               t.dbTypes,
+		colIndex:              idx,
+		qualIndex:             qualIdx,
+		schemaQualSources:     schemaQual,
+		rootAliases:           roots,
+		hasDeclaredDocCol:     t.hasDeclaredDocCol,
+		docRootIsDeclaredCol:  docRootDeclared,
+		explicitDocRootAlias:  explicitForeignDoc,
+		databaseName:          t.databaseName,
+		sessionLookup:         t.sessionLookup,
+		catalogCtx:            t.catalogCtx,
+		rows:                  t.rows,
 	}
 }
 
@@ -1114,8 +1859,25 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	}
 	out := newMemTable(cols)
 	out.hidden = tbl.hidden
+	out.syntheticDocCols = tbl.syntheticDocCols
+	out.syntheticDocSlots = tbl.syntheticDocSlots
+	out.syntheticBSONDocSlots = tbl.syntheticBSONDocSlots
+	out.docBackedCols = tbl.docBackedCols
+	for i, isSyn := range out.syntheticDocCols {
+		if isSyn && i < len(out.columns) && out.columns[i] == memTableRawDocCol && out.colIndex[memTableRawDocCol] == i {
+			delete(out.colIndex, memTableRawDocCol)
+		}
+	}
+	for i, c := range out.columns {
+		if c == memTableRawBSONDocCol && out.colIndex[memTableRawBSONDocCol] == i {
+			delete(out.colIndex, memTableRawBSONDocCol)
+		}
+	}
 	out.inheritColumnMetadata(tbl)
 	out.rootAliases = tbl.rootAliases
+	out.hasDeclaredDocCol = tbl.hasDeclaredDocCol
+	out.docRootIsDeclaredCol = tbl.docRootIsDeclaredCol
+	out.explicitDocRootAlias = tbl.explicitDocRootAlias
 	out.rows = tbl.rows
 	return out
 }
@@ -1142,6 +1904,9 @@ func (t *memTable) resolvePath(path string) (slot int, subPath string, ok bool) 
 	// to that source (qualified colIndex entries checked above, or its _doc slot
 	// if present). Never fall back to an unqualified column from another source.
 	if t.rootAliases[parts[0]] {
+		if docSlot, ok := t.resolveSyntheticDocSlot(parts[0]); ok {
+			return docSlot, strings.Join(parts[1:], "."), true
+		}
 		if docSlot, exists := t.colIndex[parts[0]+"._doc"]; exists {
 			return docSlot, strings.Join(parts[1:], "."), true
 		}
@@ -1159,6 +1924,354 @@ func (t *memTable) resolveSlot(path string) int {
 		return slot
 	}
 	return -1
+}
+
+func (t *memTable) isDeclaredDocColumn() bool {
+	return t != nil && (t.hasDeclaredDocCol || t.resolveSlot("doc") >= 0)
+}
+
+// resolveMemJSONTarget classifies an unqualified identifier used as the target
+// of ->/->>/JSON_EXTRACT on a memTable. Registered source aliases are checked
+// first so a joined alias literally named "doc" is never shadowed by another
+// source's "doc" column; isDeclaredDocColumn only disambiguates the implicit
+// whole-document "doc" shorthand from a regular column named "doc".
+const (
+	memTableRawDocCol     = "\x00__raw_doc"
+	memTableRawBSONDocCol = "\x00__raw_bson_doc"
+)
+
+func (t *memTable) isSyntheticRawDocCol(idx int) bool {
+	if t == nil || idx < 0 || idx >= len(t.columns) {
+		return false
+	}
+	if t.columns[idx] == memTableRawBSONDocCol {
+		return true
+	}
+	return idx < len(t.syntheticDocCols) && t.syntheticDocCols[idx] && t.columns[idx] == memTableRawDocCol
+}
+
+func (t *memTable) markSyntheticBSONDocSlot(idx int) {
+	if t == nil || idx < 0 {
+		return
+	}
+	if t.syntheticBSONDocSlots == nil {
+		t.syntheticBSONDocSlots = make(map[string]int, 3)
+	}
+	t.syntheticBSONDocSlots[""] = idx
+	if idx < len(t.columns) && t.columns[idx] == memTableRawBSONDocCol && t.colIndex != nil {
+		if cur, ok := t.colIndex[memTableRawBSONDocCol]; ok && cur == idx {
+			delete(t.colIndex, memTableRawBSONDocCol)
+		}
+	}
+}
+
+func (t *memTable) resolveSyntheticBSONDocSlot(prefix string) (int, bool) {
+	if t == nil || len(t.syntheticBSONDocSlots) == 0 {
+		return -1, false
+	}
+	if slot, ok := t.syntheticBSONDocSlots[prefix]; ok && slot >= 0 && slot < len(t.columns) {
+		return slot, true
+	}
+	return -1, false
+}
+
+func (t *memTable) resolveQualifiedSyntheticDocSlot(id *IdentExpr) (int, bool) {
+	if t == nil || id == nil || len(id.Parts) < 2 || id.Parts[len(id.Parts)-1] != "_doc" || len(t.syntheticDocSlots) == 0 {
+		return -1, false
+	}
+	switch len(id.Parts) {
+	case 2:
+		return t.resolveSyntheticDocSlot(id.Parts[0])
+	case 3:
+		schemaQual := id.Parts[0] + "." + id.Parts[1]
+		if t.schemaQualSources[schemaQual] {
+			if slot, ok := t.resolveSyntheticDocSlot(schemaQual); ok {
+				return slot, true
+			}
+			return t.resolveSyntheticDocSlot(id.Parts[1])
+		}
+		if strings.EqualFold(id.Parts[0], "public") &&
+			!t.rootAliases[id.Parts[0]] &&
+			!t.rootAliases["public"] {
+			return t.resolveSyntheticDocSlot(id.Parts[1])
+		}
+		return -1, false
+	default:
+		return -1, false
+	}
+}
+
+func (t *memTable) resolveQualifiedSyntheticBSONDocSlot(id *IdentExpr) (int, bool) {
+	if t == nil || id == nil || len(id.Parts) < 2 || id.Parts[len(id.Parts)-1] != "_doc" || len(t.syntheticBSONDocSlots) == 0 {
+		return -1, false
+	}
+	switch len(id.Parts) {
+	case 2:
+		prefix := id.Parts[0]
+		if t.hasSyntheticDocSlot(prefix) {
+			return t.resolveSyntheticBSONDocSlot(prefix)
+		}
+		return -1, false
+	case 3:
+		schemaQual := id.Parts[0] + "." + id.Parts[1]
+		if t.schemaQualSources[schemaQual] {
+			if t.hasSyntheticDocSlot(schemaQual) {
+				if slot, ok := t.resolveSyntheticBSONDocSlot(schemaQual); ok {
+					return slot, true
+				}
+			}
+			if t.hasSyntheticDocSlot(id.Parts[1]) {
+				return t.resolveSyntheticBSONDocSlot(id.Parts[1])
+			}
+			return -1, false
+		}
+		if strings.EqualFold(id.Parts[0], "public") &&
+			!t.rootAliases[id.Parts[0]] &&
+			!t.rootAliases["public"] &&
+			!t.hasVisibleSource(id.Parts[0]) &&
+			t.hasVisibleSource(id.Parts[1]) {
+			if _, hasCol := t.colIndex[id.Parts[0]]; !hasCol && t.hasSyntheticDocSlot(id.Parts[1]) {
+				return t.resolveSyntheticBSONDocSlot(id.Parts[1])
+			}
+		}
+		return -1, false
+	default:
+		return -1, false
+	}
+}
+
+func (t *memTable) resolveSchemaQualifiedSyntheticBSONDocSlot(id *IdentExpr) (int, bool) {
+	if t == nil || id == nil || len(id.Parts) != 2 || id.Parts[1] == "_doc" || len(t.syntheticBSONDocSlots) == 0 {
+		return -1, false
+	}
+	if len(t.qualIndex) > 0 {
+		if _, exists := t.qualIndex[recordColumn{source: id.Parts[0], field: id.Parts[1]}]; exists {
+			return -1, false
+		}
+	}
+	schemaQual := id.Parts[0] + "." + id.Parts[1]
+	if _, exists := t.colIndex[schemaQual]; exists {
+		return -1, false
+	}
+	if t.schemaQualSources[schemaQual] {
+		if t.hasSyntheticDocSlot(schemaQual) {
+			if slot, ok := t.resolveSyntheticBSONDocSlot(schemaQual); ok {
+				return slot, true
+			}
+		}
+		if t.hasSyntheticDocSlot(id.Parts[1]) {
+			return t.resolveSyntheticBSONDocSlot(id.Parts[1])
+		}
+		return -1, false
+	}
+	if strings.EqualFold(id.Parts[0], "public") &&
+		!t.rootAliases[id.Parts[0]] &&
+		!t.rootAliases["public"] &&
+		!t.hasVisibleSource(id.Parts[0]) &&
+		t.hasVisibleSource(id.Parts[1]) {
+		if _, hasCol := t.colIndex[id.Parts[0]]; !hasCol && t.hasSyntheticDocSlot(id.Parts[1]) {
+			return t.resolveSyntheticBSONDocSlot(id.Parts[1])
+		}
+	}
+	return -1, false
+}
+
+func rawBSONDocBytesValue(raw []byte) query.Value {
+	if len(raw) == 0 {
+		return query.NullValue()
+	}
+	return query.BytesValue(append([]byte(nil), raw...))
+}
+
+func (t *memTable) isDocBackedCol(idx int) bool {
+	return t != nil && (t.isSyntheticRawDocCol(idx) || (idx >= 0 && idx < len(t.docBackedCols) && t.docBackedCols[idx]))
+}
+
+func (t *memTable) markSyntheticDocSlot(idx int) {
+	if t == nil || idx < 0 {
+		return
+	}
+	if len(t.syntheticDocCols) <= idx {
+		grown := make([]bool, max(len(t.columns), idx+1))
+		copy(grown, t.syntheticDocCols)
+		t.syntheticDocCols = grown
+	}
+	t.syntheticDocCols[idx] = true
+	if nCols := max(len(t.columns), idx+1); len(t.docBackedCols) < nCols {
+		grown := make([]bool, nCols)
+		copy(grown, t.docBackedCols)
+		t.docBackedCols = grown
+	}
+	for i := range t.docBackedCols {
+		t.docBackedCols[i] = true
+	}
+	if t.syntheticDocSlots == nil {
+		t.syntheticDocSlots = make(map[string]int, 3)
+	}
+	t.syntheticDocSlots[""] = idx
+	if idx < len(t.columns) && t.columns[idx] == memTableRawDocCol && t.colIndex != nil {
+		if cur, ok := t.colIndex[memTableRawDocCol]; ok && cur == idx {
+			delete(t.colIndex, memTableRawDocCol)
+		}
+	}
+}
+
+func joinSlotPrefixMap(leftMap, rightMap map[string]int, nLeft int, leftAlias, leftTable, rightAlias, rightTable string) map[string]int {
+	if len(leftMap) == 0 && len(rightMap) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(leftMap)+len(rightMap)+4)
+	if len(leftMap) > 0 {
+		for k, v := range leftMap {
+			out[k] = v
+		}
+		if def, ok := leftMap[""]; ok {
+			if leftAlias != "" {
+				out[leftAlias] = def
+			}
+			if leftTable != "" {
+				if _, exists := out[leftTable]; !exists {
+					out[leftTable] = def
+				}
+			}
+		}
+	}
+	if len(rightMap) > 0 {
+		for k, v := range rightMap {
+			if k == "" {
+				if _, exists := out[""]; !exists {
+					out[""] = nLeft + v
+				}
+				continue
+			}
+			if _, exists := out[k]; !exists {
+				out[k] = nLeft + v
+			}
+		}
+		if def, ok := rightMap[""]; ok {
+			if rightAlias != "" {
+				out[rightAlias] = nLeft + def
+			}
+			if rightTable != "" {
+				if _, exists := out[rightTable]; !exists {
+					out[rightTable] = nLeft + def
+				}
+			}
+		}
+	}
+	return out
+}
+
+func joinSyntheticDocSlots(left, right *memTable, leftAlias, leftTable, rightAlias, rightTable string) map[string]int {
+	if left == nil && right == nil {
+		return nil
+	}
+	nLeft := 0
+	var lm, rm map[string]int
+	if left != nil {
+		nLeft = len(left.columns)
+		lm = left.syntheticDocSlots
+	}
+	if right != nil {
+		rm = right.syntheticDocSlots
+	}
+	out := joinSlotPrefixMap(lm, rm, nLeft, leftAlias, leftTable, rightAlias, rightTable)
+	if out != nil && left != nil {
+		if _, leftHasDocSlot := lm[""]; !leftHasDocSlot {
+			if docSlot, leftHasDocCol := left.colIndex["_doc"]; leftHasDocCol && !left.isSyntheticRawDocCol(docSlot) {
+				delete(out, "")
+			}
+		}
+	}
+	return out
+}
+
+func joinSyntheticBSONDocSlots(left, right *memTable, leftAlias, leftTable, rightAlias, rightTable string) map[string]int {
+	if left == nil && right == nil {
+		return nil
+	}
+	nLeft := 0
+	var lm, rm map[string]int
+	if left != nil {
+		nLeft = len(left.columns)
+		lm = left.syntheticBSONDocSlots
+	}
+	if right != nil {
+		rm = right.syntheticBSONDocSlots
+	}
+	out := joinSlotPrefixMap(lm, rm, nLeft, leftAlias, leftTable, rightAlias, rightTable)
+	if len(out) == 0 {
+		return out
+	}
+	joinedDocs := joinSyntheticDocSlots(left, right, leftAlias, leftTable, rightAlias, rightTable)
+	for k, bsonSlot := range out {
+		bsonFromRight := bsonSlot >= nLeft
+		if k == "" && left != nil {
+			_, leftHasBSON := lm[""]
+			_, leftHasDocSlot := left.syntheticDocSlots[""]
+			_, leftHasDocCol := left.colIndex["_doc"]
+			if !leftHasBSON && (leftHasDocSlot || leftHasDocCol) {
+				delete(out, "")
+				continue
+			}
+		}
+		if docSlot, hasDoc := joinedDocs[k]; hasDoc {
+			if (docSlot >= nLeft) != bsonFromRight {
+				delete(out, k)
+				continue
+			}
+		} else if bsonFromRight && k != "" && left != nil {
+			if k == leftAlias || k == leftTable || left.rootAliases[k] {
+				delete(out, k)
+				continue
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (t *memTable) resolveSyntheticDocSlot(prefix string) (int, bool) {
+	if t == nil {
+		return -1, false
+	}
+	if slot, ok := t.syntheticDocSlots[prefix]; ok && slot >= 0 && slot < len(t.syntheticDocCols) && t.syntheticDocCols[slot] {
+		return slot, true
+	}
+	docKey := "_doc"
+	if prefix != "" {
+		docKey = prefix + "._doc"
+	}
+	if docSlot, ok := t.colIndex[docKey]; ok && docSlot >= 0 && docSlot < len(t.syntheticDocCols) && t.syntheticDocCols[docSlot] {
+		return docSlot, true
+	}
+	return -1, false
+}
+
+func (t *memTable) hasSyntheticDocSlot(prefix string) bool {
+	_, ok := t.resolveSyntheticDocSlot(prefix)
+	return ok
+}
+
+func (t *memTable) resolveMemJSONTarget(base string) (isRoot, isDoc bool) {
+	if t == nil {
+		return false, false
+	}
+	if _, isUnnest := t.unnestAliasSlots[base]; isUnnest {
+		return false, false
+	}
+	if base == "doc" && t.docRootIsDeclaredCol {
+		return false, false
+	}
+	if t.rootAliases[base] {
+		return true, false
+	}
+	if base == "_doc" || (base == "doc" && !t.isDeclaredDocColumn()) {
+		return false, true
+	}
+	return false, false
 }
 
 type memTableRows struct {
@@ -1407,7 +2520,35 @@ func execExtendedSelectWithLoader(
 }
 
 func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *SelectStmt, ctes map[string]*memTable) bool {
-	if sel == nil || sel.Join == nil || sel.Unnest == nil || !sel.Unnest.AfterJoin || sel.Unnest.Path == "" {
+	if sel == nil || sel.Join == nil || sel.Unnest == nil || !sel.Unnest.AfterJoin {
+		return false
+	}
+	if sel.Unnest.PathIdent != nil && len(sel.Unnest.PathIdent.Parts) > 0 {
+		id := sel.Unnest.PathIdent
+		if len(id.Parts) >= 2 {
+			if _, ok := splitPrimarySourceQualifier(id, sel.From.Alias, sel.From.Name, sel.Join.Alias, sel.Unnest.Alias); ok {
+				return false
+			}
+			if identMatchesSourceQualifier(id, sel.Join.Alias, sel.Join.Table) {
+				return true
+			}
+		}
+		root := id.Parts[0]
+		fromCols, fromKnown := collectTableRefColumns(sel.From, mgr, ctes)
+		if fromKnown && fromCols[root] {
+			return false
+		}
+		if len(id.Parts) >= 2 {
+			if _, ok := splitPrimarySourceQualifier(id, sel.Join.Alias, sel.Join.Table, sel.From.Alias, sel.Unnest.Alias); ok {
+				return true
+			}
+		}
+		// Only keep native pre-lookup UNNEST when an unqualified post-join path
+		// is known to bind to the primary source; otherwise evaluate against the
+		// joined row in the extended executor.
+		return true
+	}
+	if sel.Unnest.Path == "" {
 		return false
 	}
 	root := sel.Unnest.Path
@@ -1418,8 +2559,7 @@ func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *Selec
 		return false
 	}
 	fromCols, fromKnown := collectTableRefColumns(sel.From, mgr, ctes)
-	joinCols, joinKnown := collectTableRefColumns(TableRef{Name: sel.Join.Table, Alias: sel.Join.Alias}, mgr, ctes)
-	return (fromKnown && !fromCols[root]) && (!joinKnown || joinCols[root])
+	return !(fromKnown && fromCols[root])
 }
 
 func collectionDeclaredColumnNames(meta collections.CollectionMeta) []string {
@@ -1450,6 +2590,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScope, zeroRow bool) (*memTable, error) {
 	if err := ec.ctx.Err(); err != nil {
 		return nil, err
+	}
+	if ec.budget != nil && !ec.budget.needRawBSON && selectStmtNeedsRawBSON(stmt) {
+		ec.budget.needRawBSON = true
 	}
 	if stmt.recursive != nil {
 		return ec.evalRecursiveCTE(stmt, outer)
@@ -2144,7 +3287,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	var projExprs []*compiledMemExpr
 	var outItemExprs []Expr
 	var outAsPGArrayCols []bool
-	var outAsJSONBCols, outDecodedJSONCols, outPopulateCols []bool
+	var outAsJSONBCols, outDecodedJSONCols, outPopulateCols, outDocBackedCols []bool
 	var outScalarTypes []string
 	var outDBTypes []string
 	aliasToOutIdx := make(map[string]int, len(selItems))
@@ -2181,6 +3324,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 				}
 				if src.isDecodedJSON(cIdx) {
 					markAsPGArrayCol(&outDecodedJSONCols, outIdx)
+				}
+				if src.isDocBackedCol(cIdx) {
+					markAsPGArrayCol(&outDocBackedCols, outIdx)
 				}
 				if cIdx < len(src.scalarTypes) {
 					setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[cIdx])
@@ -2224,6 +3370,13 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if item.Alias == "" && ce.slotOnly && src.isPopulateCol(ce.slotIdx) {
 			markAsPGArrayCol(&outPopulateCols, outIdx)
 		}
+		if ce.slotOnly && src.isDocBackedCol(ce.slotIdx) {
+			markAsPGArrayCol(&outDocBackedCols, outIdx)
+		} else if id, ok := item.Expr.(*IdentExpr); ok {
+			if s, _, resolved := src.resolveIdentParts(id); resolved && src.isDocBackedCol(s) {
+				markAsPGArrayCol(&outDocBackedCols, outIdx)
+			}
+		}
 		if (ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
 				return src.isPGArray(slot)
@@ -2241,9 +3394,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			isDecJSON := (ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, src.isDecodedJSONIdent)
 			if isDecJSON {
 				if jp, ok := item.Expr.(*JSONPathExpr); ok && !jp.AsText && len(jp.Path) == 1 {
-					if id, ok := jp.Target.(*IdentExpr); ok && len(id.Parts) == 1 && src.rootAliases[id.Parts[0]] {
-						if slot, exists := src.colIndex[id.Parts[0]+"."+jp.Path[0]]; exists && !src.isDecodedJSON(slot) {
-							isDecJSON = false
+					if id, ok := jp.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
+						if isRoot, _ := src.resolveMemJSONTarget(id.Parts[0]); isRoot {
+							if slot, exists := src.colIndex[id.Parts[0]+"."+jp.Path[0]]; exists && !src.isDecodedJSON(slot) {
+								isDecJSON = false
+							}
 						}
 					}
 				}
@@ -2270,6 +3425,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		res.asPGArrayCols = outAsPGArrayCols
 		res.asJSONBCols = outAsJSONBCols
 		res.decodedJSONCols = outDecodedJSONCols
+		res.docBackedCols = outDocBackedCols
 		res.populateCols = outPopulateCols
 		res.scalarTypes = outScalarTypes
 		res.dbTypes = outDBTypes
@@ -2569,6 +3725,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	out.asPGArrayCols = outAsPGArrayCols
 	out.asJSONBCols = outAsJSONBCols
 	out.decodedJSONCols = outDecodedJSONCols
+	out.docBackedCols = outDocBackedCols
 	out.scalarTypes = outScalarTypes
 	out.dbTypes = outDBTypes
 	out.rows = projRows
@@ -2631,8 +3788,44 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 	tbl.asPGArrayCols = cs.AsPGArrayCols
 	tbl.asJSONBCols = cs.AsJSONBCols
 	tbl.decodedJSONCols = cs.DecodedJSONCols
+	if len(cs.DocBackedCols) > 0 {
+		tbl.docBackedCols = cs.DocBackedCols
+	} else {
+		tbl.markNativeProjectionDocBackedCols(stmt)
+	}
 	tbl.markNativeProjectionScalarTypes(stmt, schema)
 	return tbl, nil
+}
+
+func (t *memTable) markNativeProjectionDocBackedCols(stmt *SelectStmt) {
+	if t == nil || stmt == nil || len(t.columns) == 0 || len(stmt.Select) == 0 {
+		return
+	}
+	if len(stmt.Select) == len(t.columns) {
+		for i, item := range stmt.Select {
+			if item.Star {
+				markAsPGArrayCol(&t.docBackedCols, i)
+				continue
+			}
+			if _, isIdent := item.Expr.(*IdentExpr); isIdent {
+				markAsPGArrayCol(&t.docBackedCols, i)
+			}
+		}
+		return
+	}
+	allStars := true
+	for _, item := range stmt.Select {
+		if !item.Star {
+			allStars = false
+			break
+		}
+	}
+	if allStars {
+		t.docBackedCols = make([]bool, len(t.columns))
+		for i := range t.docBackedCols {
+			t.docBackedCols[i] = true
+		}
+	}
 }
 
 func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *collections.RowSchema) {
@@ -3111,7 +4304,20 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 	if alias == "" {
 		alias = u.Path
 	}
-	slot, subPath, ok := src.resolvePath(u.Path)
+	var (
+		slot     int
+		subParts []string
+		ok       bool
+	)
+	if u.PathIdent != nil && len(u.PathIdent.Parts) > 0 {
+		slot, subParts, ok = src.resolveUnnestIdentParts(u.PathIdent)
+	} else {
+		var subPath string
+		slot, subPath, ok = src.resolvePath(u.Path)
+		if subPath != "" {
+			subParts = strings.Split(subPath, ".")
+		}
+	}
 	outCols := make([]string, len(src.columns)+1)
 	copy(outCols, src.columns)
 	outCols[len(src.columns)] = alias
@@ -3127,8 +4333,24 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 			continue
 		}
 		val := row[slot]
-		if subPath != "" {
-			val = navigateNestedValue(val, subPath)
+		if len(subParts) > 0 {
+			if slot >= 0 && slot < len(src.syntheticDocCols) && src.syntheticDocCols[slot] {
+				var raw []byte
+				switch val.Kind {
+				case query.KindBytes:
+					raw = val.Bytes
+				case query.KindString:
+					raw = []byte(val.AsString())
+				}
+				if len(raw) > 0 {
+					dec := json.NewDecoder(bytes.NewReader(raw))
+					dec.UseNumber()
+					if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil {
+						val = decoded
+					}
+				}
+			}
+			val = navigateUnnestValueParts(val, subParts)
 		}
 		if val.Kind != query.KindArray {
 			continue
@@ -3172,25 +4394,115 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		outDecodedJSONCols = make([]bool, len(outCols))
 		copy(outDecodedJSONCols, src.decodedJSONCols)
 	}
+	var outSyntheticDocCols []bool
+	if len(src.syntheticDocCols) > 0 {
+		outSyntheticDocCols = make([]bool, len(outCols))
+		copy(outSyntheticDocCols, src.syntheticDocCols)
+	}
+	var outDocBackedCols []bool
+	if len(src.docBackedCols) > 0 {
+		outDocBackedCols = make([]bool, len(outCols))
+		copy(outDocBackedCols, src.docBackedCols)
+		if ok && src.isDocBackedCol(slot) {
+			outDocBackedCols[len(src.columns)] = true
+		}
+	}
+	outUnnestAliases := make(map[string]int, len(src.unnestAliasSlots)+1)
+	for k, v := range src.unnestAliasSlots {
+		outUnnestAliases[k] = v
+	}
+	outUnnestAliases[alias] = len(src.columns)
 	return &memTable{
-		columns:         outCols,
-		populateCols:    src.populateCols,
-		recordSlots:     src.recordSlots,
-		hidden:          outHidden,
-		asPGArrayCols:   outAsPGArrayCols,
-		asJSONBCols:     outAsJSONBCols,
-		decodedJSONCols: outDecodedJSONCols,
-		scalarTypes:     src.scalarTypes,
-		dbTypes:         src.dbTypes,
-		colIndex:        outIdx,
-		rootAliases:     outRoots,
-		rows:            outRows,
+		columns:               outCols,
+		populateCols:          src.populateCols,
+		recordSlots:           src.recordSlots,
+		hidden:                outHidden,
+		syntheticDocCols:      outSyntheticDocCols,
+		syntheticDocSlots:     src.syntheticDocSlots,
+		syntheticBSONDocSlots: src.syntheticBSONDocSlots,
+		docBackedCols:         outDocBackedCols,
+		asPGArrayCols:         outAsPGArrayCols,
+		asJSONBCols:           outAsJSONBCols,
+		decodedJSONCols:       outDecodedJSONCols,
+		scalarTypes:           src.scalarTypes,
+		dbTypes:               src.dbTypes,
+		colIndex:              outIdx,
+		unnestAliasSlots:      outUnnestAliases,
+		qualIndex:             src.qualIndex,
+		schemaQualSources:     src.schemaQualSources,
+		rootAliases:           outRoots,
+		hasDeclaredDocCol:     src.hasDeclaredDocCol,
+		docRootIsDeclaredCol:  src.docRootIsDeclaredCol,
+		explicitDocRootAlias:  src.explicitDocRootAlias,
+		rows:                  outRows,
 	}, nil
 }
 
 func navigateNestedValue(v query.Value, subPath string) query.Value {
+	return navigateNestedValueParts(v, strings.Split(subPath, "."))
+}
+
+func navigateUnnestValueParts(v query.Value, parts []string) query.Value {
 	cur := v
-	for _, part := range strings.Split(subPath, ".") {
+	for _, part := range parts {
+		if cur.Kind == query.KindArray {
+			var (
+				u   uint64
+				err error
+			)
+			if len(part) >= 3 && part[0] == '[' && part[len(part)-1] == ']' {
+				u, err = strconv.ParseUint(part[1:len(part)-1], 10, strconv.IntSize)
+			} else if len(part) > 0 {
+				u, err = strconv.ParseUint(part, 10, strconv.IntSize)
+				if err == nil && strconv.FormatUint(u, 10) != part {
+					err = strconv.ErrSyntax
+				}
+			} else {
+				err = strconv.ErrSyntax
+			}
+			if err != nil || u >= uint64(len(cur.Elems)) {
+				return query.NullValue()
+			}
+			cur = cur.Elems[int(u)]
+			continue
+		}
+		if cur.Kind != query.KindObject {
+			return query.NullValue()
+		}
+		found := false
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].AsString() == part {
+				cur = cur.Elems[i+1]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return query.NullValue()
+		}
+	}
+	return cur
+}
+
+func joinUnnestAliasSlots(left, right *memTable, nLeft int, colIdx map[string]int) map[string]int {
+	if len(left.unnestAliasSlots) == 0 && len(right.unnestAliasSlots) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(left.unnestAliasSlots)+len(right.unnestAliasSlots))
+	for name, slot := range left.unnestAliasSlots {
+		out[name] = slot
+		colIdx[name] = slot
+	}
+	for name, slot := range right.unnestAliasSlots {
+		out[name] = nLeft + slot
+		colIdx[name] = nLeft + slot
+	}
+	return out
+}
+
+func navigateNestedValueParts(v query.Value, parts []string) query.Value {
+	cur := v
+	for _, part := range parts {
 		if cur.Kind != query.KindObject {
 			return query.NullValue()
 		}
@@ -3300,6 +4612,12 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 				postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
 			}
 		}
+		bsonDocColIdx := -1
+		if ec.budget.wantsRawBSON() && col != nil && meta.Options.RowSchema == nil && col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON {
+			bsonDocColIdx = len(cols)
+			cols = append(cols, memTableRawBSONDocCol)
+			postProj = append(postProj, query.NamedExpr{Name: memTableRawBSONDocCol, Expr: query.Field(query.PrimaryRawBSONDocField)})
+		}
 		opts := ec.opts
 		opts.NullSemantics = query.NullSemanticsSQL
 		cp, err := query.Compile(col, ec.mgr, query.QueryPlan{
@@ -3314,11 +4632,17 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 			return nil, err
 		}
 		tbl := newMemTable(cols)
+		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
-		if docColIdx >= 0 || hideSyntheticID {
+		if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
 			if docColIdx >= 0 {
 				tbl.hidden[docColIdx] = true
+				tbl.markSyntheticDocSlot(docColIdx)
+			}
+			if bsonDocColIdx >= 0 {
+				tbl.hidden[bsonDocColIdx] = true
+				tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
 			}
 			if hideSyntheticID {
 				tbl.hidden[0] = true
@@ -3363,6 +4687,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 	var docFields []map[string]query.Value
 	var docIDs []string
 	var docPayloads []query.Value
+	var docBSONObjs []query.Value
+	wantRawBSON := ec.budget.wantsRawBSON() && docFmt == collections.DocumentFormatBSON
+	if wantRawBSON {
+		docBSONObjs = make([]query.Value, 0)
+	}
 
 	decodeJSONFields := func(raw []byte) map[string]query.Value {
 		if len(raw) == 0 {
@@ -3438,6 +4767,9 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 			}
 		}
 		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
+		if wantRawBSON {
+			docBytes += int64(len(raw)) + 24
+		}
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, exists := colSet[k]; !exists {
@@ -3447,6 +4779,13 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 		}
 		if err := ec.budget.addBytes(docBytes); err != nil {
 			return false, err
+		}
+		if wantRawBSON {
+			if len(raw) > 0 {
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
+			} else {
+				docBSONObjs = append(docBSONObjs, query.NullValue())
+			}
 		}
 		docIDs = append(docIDs, string(rec.ID))
 		docFields = append(docFields, fields)
@@ -3463,15 +4802,27 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 		sort.Strings(cols[1:])
 	}
 
-	docColIdx := -1
+	docColIdx := len(cols)
 	if _, hasDoc := colSet["_doc"]; !hasDoc {
-		docColIdx = len(cols)
 		cols = append(cols, "_doc")
+	} else {
+		// Preserve the stored "_doc" field as a visible column and carry the
+		// full raw document payload in a separate hidden synthetic slot.
+		cols = append(cols, memTableRawDocCol)
+	}
+	bsonDocColIdx := -1
+	if wantRawBSON {
+		bsonDocColIdx = len(cols)
+		cols = append(cols, memTableRawBSONDocCol)
 	}
 	tbl := newMemTable(cols)
-	if docColIdx >= 0 {
-		tbl.hidden = make([]bool, len(cols))
-		tbl.hidden[docColIdx] = true
+	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
+	tbl.hidden = make([]bool, len(cols))
+	tbl.hidden[docColIdx] = true
+	tbl.markSyntheticDocSlot(docColIdx)
+	if bsonDocColIdx >= 0 {
+		tbl.hidden[bsonDocColIdx] = true
+		tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
 	}
 	tbl.rows = make([][]query.Value, len(docFields))
 	rowOverhead := int64(24) + int64(len(cols))*int64(unsafe.Sizeof(query.Value{}))
@@ -3484,6 +4835,8 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 		for cIdx := 1; cIdx < len(cols); cIdx++ {
 			if cIdx == docColIdx {
 				row[cIdx] = docPayloads[i]
+			} else if cIdx == bsonDocColIdx {
+				row[cIdx] = docBSONObjs[i]
 			} else if val, ok := fields[cols[cIdx]]; ok {
 				row[cIdx] = val
 			} else {
@@ -3512,38 +4865,70 @@ func (ec *extendedExecCtx) execMemJoin(
 	outCols = append(outCols, right.columns...)
 
 	colIdx := make(map[string]int, len(left.colIndex)+(nLeft+nRight)*3)
+	qualIdx := make(map[recordColumn]int, len(left.qualIndex)+len(right.qualIndex)+(nLeft+nRight)*2)
 	// Preserve already-qualified left entries from prior joins (e.g. FROM a, b, c).
 	for k, idx := range left.colIndex {
 		if strings.Contains(k, ".") {
 			colIdx[k] = idx
 		}
 	}
-	// Register qualified names for current left/right sources so they never collide.
+	for k, idx := range left.qualIndex {
+		qualIdx[k] = idx
+	}
+	for k, idx := range right.qualIndex {
+		if _, exists := qualIdx[k]; !exists {
+			qualIdx[k] = nLeft + idx
+		}
+	}
+	// Register qualified names for current left/right sources so they never collide,
+	// preserving first-column precedence for duplicate column names within each source.
+	seenLeftCols := make(map[string]bool, len(left.columns))
 	for i, c := range left.columns {
+		if left.isSyntheticRawDocCol(i) || seenLeftCols[c] {
+			continue
+		}
+		seenLeftCols[c] = true
 		if leftAlias != "" {
 			colIdx[leftAlias+"."+c] = i
+			qualIdx[recordColumn{source: leftAlias, field: c}] = i
 		}
 		if leftTable != "" && leftTable != leftAlias {
 			colIdx[leftTable+"."+c] = i
+			qualIdx[recordColumn{source: leftTable, field: c}] = i
 		}
 	}
+	seenRightCols := make(map[string]bool, len(right.columns))
 	for i, c := range right.columns {
+		if right.isSyntheticRawDocCol(i) || seenRightCols[c] {
+			continue
+		}
+		seenRightCols[c] = true
 		if rightAlias != "" {
 			colIdx[rightAlias+"."+c] = nLeft + i
+			qualIdx[recordColumn{source: rightAlias, field: c}] = nLeft + i
 		}
 		if j.Table != "" && j.Table != rightAlias {
 			if _, exists := colIdx[j.Table+"."+c]; !exists {
 				colIdx[j.Table+"."+c] = nLeft + i
 			}
+			if _, exists := qualIdx[recordColumn{source: j.Table, field: c}]; !exists {
+				qualIdx[recordColumn{source: j.Table, field: c}] = nLeft + i
+			}
 		}
 	}
 	// Register unqualified names (left first, then right if not colliding).
 	for i, c := range left.columns {
+		if left.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = i
 		}
 	}
 	for i, c := range right.columns {
+		if right.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = nLeft + i
 		}
@@ -3567,21 +4952,53 @@ func (ec *extendedExecCtx) execMemJoin(
 			outRoots[rightAlias] = true
 		}
 		if j.Table != "" {
-			outRoots[j.Table] = true
+			if j.Table == rightAlias {
+				outRoots[j.Table] = true
+			} else if _, leftHasCol := left.colIndex[j.Table]; !leftHasCol {
+				outRoots[j.Table] = true
+			}
 		}
+		outSchemaQual := make(map[string]bool, len(left.schemaQualSources)+len(right.schemaQualSources)+2)
+		for k, v := range left.schemaQualSources {
+			outSchemaQual[k] = v
+		}
+		for k, v := range right.schemaQualSources {
+			outSchemaQual[k] = v
+		}
+		if strings.Contains(leftTable, ".") && leftTable != leftAlias {
+			outSchemaQual[leftTable] = true
+		}
+		if strings.Contains(j.Table, ".") && j.Table != rightAlias {
+			outSchemaQual[j.Table] = true
+		}
+		explicitForeignDoc := left.explicitDocRootAlias || right.explicitDocRootAlias ||
+			(leftAlias == "doc" && !left.isDeclaredDocColumn()) ||
+			rightAlias == "doc"
+		docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol || left.isDeclaredDocColumn() || right.isDeclaredDocColumn())
+		unnestSlots := joinUnnestAliasSlots(left, right, nLeft, colIdx)
 		return &memTable{
-			columns:         outCols,
-			populateCols:    joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
-			recordSlots:     joinRecordIndexes(left, right),
-			hidden:          joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
-			asPGArrayCols:   joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
-			asJSONBCols:     joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
-			decodedJSONCols: joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),
-			scalarTypes:     joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
-			dbTypes:         joinColumnMetadata(left.dbTypes, right.dbTypes, nLeft, nRight),
-			colIndex:        colIdx,
-			rootAliases:     outRoots,
-			rows:            outRows,
+			columns:               outCols,
+			populateCols:          joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+			recordSlots:           joinRecordIndexes(left, right),
+			hidden:                joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+			syntheticDocCols:      joinColumnMetadata(left.syntheticDocCols, right.syntheticDocCols, nLeft, nRight),
+			syntheticDocSlots:     joinSyntheticDocSlots(left, right, leftAlias, leftTable, rightAlias, j.Table),
+			syntheticBSONDocSlots: joinSyntheticBSONDocSlots(left, right, leftAlias, leftTable, rightAlias, j.Table),
+			docBackedCols:         joinColumnMetadata(left.docBackedCols, right.docBackedCols, nLeft, nRight),
+			unnestAliasSlots:      unnestSlots,
+			asPGArrayCols:         joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
+			asJSONBCols:           joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
+			decodedJSONCols:       joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),
+			scalarTypes:           joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
+			dbTypes:               joinColumnMetadata(left.dbTypes, right.dbTypes, nLeft, nRight),
+			colIndex:              colIdx,
+			qualIndex:             qualIdx,
+			schemaQualSources:     outSchemaQual,
+			rootAliases:           outRoots,
+			hasDeclaredDocCol:     left.hasDeclaredDocCol || right.hasDeclaredDocCol,
+			docRootIsDeclaredCol:  docRootDeclared,
+			explicitDocRootAlias:  explicitForeignDoc,
+			rows:                  outRows,
 		}
 	}
 
@@ -3606,45 +5023,58 @@ func (ec *extendedExecCtx) execMemJoin(
 		return buildJoinedMemTable(outRows), nil
 	}
 
-	// Resolve which ON operand belongs to left vs right.
-	matchesTablePref := func(path, alias, table string) bool {
+	// Resolve which ON operand belongs to left vs right using parsed identifier
+	// segments before flattening so unqualified quoted columns like "r.id" are
+	// never misclassified as belonging to table/alias r.
+	matchesIdentTablePref := func(id *IdentExpr, alias, table string) bool {
+		if id == nil || len(id.Parts) < 2 {
+			return false
+		}
 		if alias != "" {
-			if strings.HasPrefix(path, alias+".") {
+			if id.Parts[0] == alias {
 				return true
 			}
 			if alias == table || (strings.Contains(table, ".") && alias == bareTableQualifier(table)) {
-				if table != "" && strings.HasPrefix(path, table+".") {
-					return true
-				}
-				if table != "" && !strings.Contains(table, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
-					return strings.HasPrefix(path[7:], table+".")
+				if table != "" {
+					if id.Parts[0] == table {
+						return true
+					}
+					if strings.Contains(table, ".") && len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == table {
+						return true
+					}
+					if !strings.Contains(table, ".") && len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == table {
+						return true
+					}
 				}
 			}
 			return false
 		}
 		if table != "" {
-			if strings.HasPrefix(path, table+".") {
+			if id.Parts[0] == table {
 				return true
 			}
-			if !strings.Contains(table, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
-				return strings.HasPrefix(path[7:], table+".")
+			if strings.Contains(table, ".") && len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == table {
+				return true
+			}
+			if !strings.Contains(table, ".") && len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == table {
+				return true
 			}
 		}
 		return false
 	}
-	isLeftPref := func(path string) bool {
-		return matchesTablePref(path, leftAlias, leftTable)
+	isLeftPref := func(id *IdentExpr) bool {
+		return matchesIdentTablePref(id, leftAlias, leftTable)
 	}
-	isRightPref := func(path string) bool {
-		return matchesTablePref(path, rightAlias, j.Table)
+	isRightPref := func(id *IdentExpr) bool {
+		return matchesIdentTablePref(id, rightAlias, j.Table)
 	}
 	if j.OnExpr != nil {
 		return ec.execMemJoinOnExpr(left, right, j, buildJoinedMemTable, isLeftPref, isRightPref)
 	}
 
 	leftKey, rightKey := j.equalityKeys()
-	lIsLeft, lIsRight := isLeftPref(j.LeftField), isRightPref(j.LeftField)
-	rIsLeft, rIsRight := isLeftPref(j.RightField), isRightPref(j.RightField)
+	lIsLeft, lIsRight := isLeftPref(leftKey), isRightPref(leftKey)
+	rIsLeft, rIsRight := isLeftPref(rightKey), isRightPref(rightKey)
 	if (lIsLeft && rIsLeft) || (lIsRight && rIsRight) {
 		return nil, fmt.Errorf("%w: JOIN ON must reference one left and one right column", ErrUnsupportedSQL)
 	}
@@ -3953,6 +5383,23 @@ func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager
 				cols["_id"] = true
 				for _, c := range rs.Columns {
 					cols[c.Name] = true
+				}
+				return cols, true
+			}
+			if dc := meta.Options.DocumentConstraints; dc != nil && len(dc.Columns) > 0 {
+				names := documentDeclaredAndConstrainedColumns(meta)
+				cols := make(map[string]bool, len(names)+1)
+				cols["_id"] = true
+				for _, name := range names {
+					cols[name] = true
+				}
+				return cols, true
+			}
+			if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+				cols := make(map[string]bool, len(*meta.Options.DeclaredColumns)+1)
+				cols["_id"] = true
+				for _, name := range *meta.Options.DeclaredColumns {
+					cols[name] = true
 				}
 				return cols, true
 			}
@@ -4591,7 +6038,7 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 				}
 			}
 		}
-		if exprRefsOuter(&IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}, outer, uAliases, uCols, mgr, scopeCTEs) {
+		if exprRefsOuter(unnestPathIdent(sub.Unnest), outer, uAliases, uCols, mgr, scopeCTEs) {
 			return true
 		}
 	}
@@ -5607,8 +7054,8 @@ func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in JOIN ON", ErrUnsupportedSQL)
 		}
 	}
-	if sub.Unnest != nil && sub.Unnest.Path != "" {
-		unnestExpr := &IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}
+	if sub.Unnest != nil && (sub.Unnest.Path != "" || (sub.Unnest.PathIdent != nil && len(sub.Unnest.PathIdent.Parts) > 0)) {
+		unnestExpr := unnestPathIdent(sub.Unnest)
 		preAliases, preCols, err := ec.resolveInnerScopeWithUnnest(sub, outer, scopeCTEs, false, unnestExpr)
 		if err != nil {
 			return nil, err
@@ -6158,6 +7605,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		expr                 Expr
 		compiled             *compiledMemExpr
 		arrayToStringOperand bool
+		rawBSONSlot          int // >= 0 when group key is a BSON whole-document ref
 	}
 	grpKeys := make([]groupKey, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
@@ -6165,13 +7613,13 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	// Keep quote information until the group key has been bound. AMOUNT
 	// and "AMOUNT" can be different slots, including inside expressions.
 	normGroupIdent := func(id *IdentExpr) string {
-		if slot, subPath, ok := src.resolveIdent(id); ok {
-			if subPath == "" {
+		if slot, subParts, ok := src.resolveIdentParts(id); ok {
+			if len(subParts) == 0 {
 				return fmt.Sprintf("#slot:%d", slot)
 			}
-			return fmt.Sprintf("#slot:%d.%s", slot, subPath)
+			return fmt.Sprintf("#slot:%d:%s", slot, encodeCanonicalIdentSegments(subParts))
 		}
-		return id.Path()
+		return encodeCanonicalIdentSegments(id.Parts)
 	}
 	for i, ge := range groupBy {
 		origExpr := ge
@@ -6197,17 +7645,42 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 		}
 		kName := fmt.Sprintf("__grp_%d", i)
-		grpKeys[i] = groupKey{name: kName, expr: ge}
-		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
+		rawBSONSlot := -1
 		if id, ok := ge.(*IdentExpr); ok {
-			slot, subPath, resolved := src.resolveIdent(id)
-			if !resolved || !src.isPopulateCol(slot) {
-				grpCanon[id.Path()] = kName
-				if len(id.Parts) > 1 {
-					grpCanon[id.Parts[len(id.Parts)-1]] = kName
+			slot, subParts, resolved := src.resolveIdentParts(id)
+			if len(id.Parts) == 1 {
+				base := id.Parts[0]
+				if isRoot, isDoc := src.resolveMemJSONTarget(base); isRoot || isDoc {
+					isSyntheticKey := (!resolved && isRoot) || (resolved && len(subParts) == 0 && slot < len(src.syntheticDocCols) && src.syntheticDocCols[slot])
+					if isSyntheticKey {
+						prefix := ""
+						if isRoot {
+							prefix = base
+						}
+						if bs, ok := src.resolveSyntheticBSONDocSlot(prefix); ok {
+							rawBSONSlot = bs
+						}
+					}
+				}
+			} else if len(id.Parts) >= 2 && id.Parts[len(id.Parts)-1] == "_doc" {
+				if docSlot, hasDoc := src.resolveQualifiedSyntheticDocSlot(id); hasDoc && resolved && len(subParts) == 0 && slot == docSlot {
+					if bs, ok := src.resolveQualifiedSyntheticBSONDocSlot(id); ok {
+						rawBSONSlot = bs
+					}
 				}
 			}
-			if resolved && subPath == "" {
+		}
+		grpKeys[i] = groupKey{name: kName, expr: ge, rawBSONSlot: rawBSONSlot}
+		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
+		if id, ok := ge.(*IdentExpr); ok {
+			slot, subParts, resolved := src.resolveIdentParts(id)
+			if !resolved {
+				grpCanon[encodeCanonicalIdentSegments(id.Parts)] = kName
+				if len(id.Parts) > 1 {
+					grpCanon[encodeCanonicalIdentSegments(id.Parts[len(id.Parts)-1:])] = kName
+				}
+			}
+			if resolved && len(subParts) == 0 {
 				if _, exists := grpSlotToName[slot]; !exists {
 					grpSlotToName[slot] = kName
 				}
@@ -6215,7 +7688,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 		if origIdent, isIdent := origExpr.(*IdentExpr); isIdent && origExpr != ge {
 			grpCanon[exprCanonicalKeyWith(origExpr, normGroupIdent)] = kName
-			grpCanon[origIdent.Path()] = kName
+			grpCanon[encodeCanonicalIdentSegments(origIdent.Parts)] = kName
 		}
 	}
 
@@ -6233,15 +7706,18 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			return &IdentExpr{Parts: []string{kName}}, nil
 		}
 		if id, ok := e.(*IdentExpr); ok {
-			if kName, found := grpCanon[id.Path()]; found {
-				return &IdentExpr{Parts: []string{kName}}, nil
+			slot, subParts, resolved := src.resolveIdentParts(id)
+			if !resolved {
+				if kName, found := grpCanon[encodeCanonicalIdentSegments(id.Parts)]; found {
+					return &IdentExpr{Parts: []string{kName}}, nil
+				}
 			}
-			if slot, subPath, ok := src.resolveIdent(id); ok {
+			if resolved {
 				if kName, found := grpSlotToName[slot]; found {
-					if subPath == "" {
+					if len(subParts) == 0 {
 						return &IdentExpr{Parts: []string{kName}}, nil
 					}
-					return &IdentExpr{Parts: append([]string{kName}, strings.Split(subPath, ".")...)}, nil
+					return &IdentExpr{Parts: append([]string{kName}, subParts...)}, nil
 				}
 			}
 			if len(id.Parts) > 1 {
@@ -6670,9 +8146,16 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	// Build groups.
 	type groupState struct {
 		keys         []query.Value
+		rawBSON      []query.Value
 		accs         []windowAggAcc
 		extAccs      []*memExtAggState
 		distinctSets []map[uint64][]query.Value
+	}
+	var rawBSONKeyIdxs []int
+	for i, gk := range grpKeys {
+		if gk.rawBSONSlot >= 0 {
+			rawBSONKeyIdxs = append(rawBSONKeyIdxs, i)
+		}
 	}
 	distinctAggCount := 0
 	extAggCount := 0
@@ -6756,6 +8239,15 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				gs, err = newGroupState(kCopy)
 				if err != nil {
 					return nil, nil, nil, err
+				}
+				if len(rawBSONKeyIdxs) > 0 {
+					gs.rawBSON = make([]query.Value, len(rawBSONKeyIdxs))
+					for ri, ki := range rawBSONKeyIdxs {
+						slot := grpKeys[ki].rawBSONSlot
+						if slot >= 0 && slot < len(row) {
+							gs.rawBSON[ri] = row[slot]
+						}
+					}
 				}
 				groups = append(groups, gs)
 				buckets[h] = append(buckets[h], gs)
@@ -6930,14 +8422,28 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	}
 
 	// Build grouped memTable.
-	outCols := make([]string, 0, len(grpKeys)+len(aggs))
+	outCols := make([]string, 0, len(grpKeys)+len(aggs)+len(rawBSONKeyIdxs))
 	for _, key := range grpKeys {
 		outCols = append(outCols, key.name)
 	}
 	for _, a := range aggs {
 		outCols = append(outCols, a.name)
 	}
+	rawBSONOutBase := len(outCols)
+	for range rawBSONKeyIdxs {
+		outCols = append(outCols, memTableRawBSONDocCol)
+	}
 	grpTbl := newMemTable(outCols)
+	if len(rawBSONKeyIdxs) > 0 {
+		grpTbl.hidden = make([]bool, len(outCols))
+		grpTbl.syntheticBSONDocSlots = make(map[string]int, len(rawBSONKeyIdxs))
+		for ri, ki := range rawBSONKeyIdxs {
+			slot := rawBSONOutBase + ri
+			grpTbl.hidden[slot] = true
+			grpTbl.syntheticBSONDocSlots[grpKeys[ki].name] = slot
+		}
+		delete(grpTbl.colIndex, memTableRawBSONDocCol)
+	}
 	for i, key := range grpKeys {
 		if key.compiled != nil && key.compiled.slotOnly {
 			slot := key.compiled.slotIdx
@@ -6952,6 +8458,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 			if src.isDecodedJSON(slot) {
 				markAsPGArrayCol(&grpTbl.decodedJSONCols, i)
+			}
+			if src.isDocBackedCol(slot) {
+				markAsPGArrayCol(&grpTbl.docBackedCols, i)
 			}
 		} else {
 			setMemScalarType(&grpTbl.scalarTypes, i, sqlTypeToMemScalarString(InferExprType(key.expr, src.exprTypeScope())))
@@ -7030,6 +8539,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				row[len(grpKeys)+i] = val
 			} else {
 				row[len(grpKeys)+i] = gs.accs[i].result()
+			}
+		}
+		for ri := range rawBSONKeyIdxs {
+			if ri < len(gs.rawBSON) {
+				row[rawBSONOutBase+ri] = gs.rawBSON[ri]
 			}
 		}
 		if err := ec.budget.addValues(row); err != nil {
@@ -7228,16 +8742,17 @@ func compileMixedJSONNormalizedExpr(expr Expr, tbl *memTable, params []ParamValu
 
 func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExpr, error) {
 	if id, ok := e.(*IdentExpr); ok {
-		if slot, subPath, found := tbl.resolveIdent(id); found {
-			if subPath == "" {
+		if slot, subParts, found := tbl.resolveIdentParts(id); found {
+			if len(subParts) == 0 {
 				return &compiledMemExpr{slotOnly: true, slotIdx: slot}, nil
 			}
+			partsCopy := append([]string(nil), subParts...)
 			return &compiledMemExpr{
 				custom: func(row []query.Value) (query.Value, error) {
 					if slot < 0 || slot >= len(row) {
 						return query.NullValue(), nil
 					}
-					v := lookupOrderedJSONPathValue(row[slot], subPath)
+					v := lookupOrderedJSONPathParts(row[slot], partsCopy)
 					if v.IsNullOrMissing() {
 						return query.NullValue(), nil
 					}
@@ -7800,9 +9315,12 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		return query.Param(n.Index), nil
 	case *IdentExpr:
 		if tbl != nil {
-			if slot, subPath, ok := tbl.resolveIdent(n); ok {
-				if subPath != "" {
-					return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+subPath))), nil
+			if slot, subParts, ok := tbl.resolveIdentParts(n); ok {
+				if len(subParts) > 0 {
+					if tbl.isDocBackedCol(slot) {
+						return makeJSONExtractKeysStrictExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), subParts), nil
+					}
+					return makeJSONExtractKeysBaseJSONExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), subParts), nil
 				}
 				return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
 			}
@@ -7971,31 +9489,51 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		var out *query.Expr
 		if tbl != nil && len(n.Path) > 0 {
-			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
+			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) >= 2 && id.Parts[len(id.Parts)-1] == "_doc" {
+				if docSlot, ok := tbl.resolveQualifiedSyntheticDocSlot(id); ok {
+					out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", docSlot)), n.Path)
+				}
+			} else if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
 				base := id.Parts[0]
-				if tbl.rootAliases[base] {
-					if slot, exists := tbl.colIndex[base+"."+n.Path[0]]; exists {
-						if len(n.Path) == 1 {
-							out = query.Field(fmt.Sprintf("__slot_%d", slot))
-						} else {
-							out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(n.Path[1:], "."))))
+				isRoot, isDoc := tbl.resolveMemJSONTarget(base)
+				if isRoot {
+					if !isReservedJSONMetadataName(n.Path[0]) || !tbl.hasSyntheticDocSlot(base) {
+						if slot, exists := tbl.colIndex[base+"."+n.Path[0]]; exists {
+							if len(n.Path) == 1 {
+								out = query.Field(fmt.Sprintf("__slot_%d", slot))
+							} else {
+								out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), n.Path[1:])
+							}
 						}
-					} else if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
-						out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
-					} else {
-						out = query.Lit(query.NullValue())
 					}
-				} else if base == "_doc" || (base == "doc" && tbl.resolveSlot("doc") < 0) {
-					if slot, exists := tbl.colIndex[n.Path[0]]; exists {
-						if len(n.Path) == 1 {
-							out = query.Field(fmt.Sprintf("__slot_%d", slot))
+					if out == nil {
+						if docSlot, ok := tbl.resolveSyntheticDocSlot(base); ok {
+							out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", docSlot)), n.Path)
+						} else if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
+							out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", docSlot)), n.Path)
 						} else {
-							out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(n.Path[1:], "."))))
+							out = query.Lit(query.NullValue())
 						}
-					} else if docSlot, exists := tbl.colIndex["_doc"]; exists {
-						out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
-					} else {
-						out = query.Lit(query.NullValue())
+					}
+				} else if isDoc {
+					_, isUnnestAlias := tbl.unnestAliasSlots[n.Path[0]]
+					if !isUnnestAlias && (!isReservedJSONMetadataName(n.Path[0]) || !tbl.hasSyntheticDocSlot("")) {
+						if slot, exists := tbl.colIndex[n.Path[0]]; exists {
+							if len(n.Path) == 1 {
+								out = query.Field(fmt.Sprintf("__slot_%d", slot))
+							} else {
+								out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), n.Path[1:])
+							}
+						}
+					}
+					if out == nil {
+						if docSlot, ok := tbl.resolveSyntheticDocSlot(""); ok {
+							out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", docSlot)), n.Path)
+						} else if docSlot, exists := tbl.colIndex["_doc"]; exists {
+							out = makeJSONExtractKeysExpr(query.Field(fmt.Sprintf("__slot_%d", docSlot)), n.Path)
+						} else {
+							out = query.Lit(query.NullValue())
+						}
 					}
 				}
 			}
@@ -8005,7 +9543,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if err != nil {
 				return nil, err
 			}
-			out = query.Call("JSON_EXTRACT", target, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
+			out = makeJSONExtractKeysExpr(target, n.Path)
 		}
 		if n.AsText {
 			return query.Call("JSON_TEXT", out), nil
@@ -8153,33 +9691,98 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				return nil, fmt.Errorf("%w: JSON_EXTRACT requires 2 arguments", ErrSyntax)
 			}
 			if tbl != nil {
+				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) >= 2 && id.Parts[len(id.Parts)-1] == "_doc" {
+					if bsonSlot, ok := tbl.resolveQualifiedSyntheticBSONDocSlot(id); ok {
+						a1, err := lowerExprForMem(n.Args[1], tbl, params)
+						if err != nil {
+							return nil, err
+						}
+						return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
+					}
+					if docSlot, ok := tbl.resolveQualifiedSyntheticDocSlot(id); ok {
+						a1, err := lowerExprForMem(n.Args[1], tbl, params)
+						if err != nil {
+							return nil, err
+						}
+						return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
+					}
+				}
+				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 2 && id.Parts[1] != "_doc" {
+					if bsonSlot, ok := tbl.resolveSchemaQualifiedSyntheticBSONDocSlot(id); ok {
+						a1, err := lowerExprForMem(n.Args[1], tbl, params)
+						if err != nil {
+							return nil, err
+						}
+						return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
+					}
+				}
 				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 {
 					base := id.Parts[0]
-					isRoot := tbl.rootAliases[base]
-					isDoc := !isRoot && (base == "_doc" || (base == "doc" && tbl.resolveSlot("doc") < 0))
+					if strings.HasPrefix(base, "__grp_") {
+						if bsonSlot, ok := tbl.resolveSyntheticBSONDocSlot(base); ok {
+							a1, err := lowerExprForMem(n.Args[1], tbl, params)
+							if err != nil {
+								return nil, err
+							}
+							return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
+						}
+					}
+					isRoot, isDoc := tbl.resolveMemJSONTarget(base)
 					if isRoot || isDoc {
 						if pv, err := evalStaticParamExpr(n.Args[1], params); err == nil && pv.Kind == query.KindString {
-							p := strings.TrimPrefix(pv.AsString(), "$.")
-							p = strings.TrimPrefix(p, "$")
-							if p != "" && !strings.ContainsAny(p, "[]*") {
+							p := trimJSONRootPrefix(pv.AsString())
+							if p != "" && !strings.ContainsAny(p, "[]*") && !strings.HasPrefix(p, ".") && !strings.HasSuffix(p, ".") && !strings.Contains(p, "..") {
 								segs := strings.Split(p, ".")
 								if isRoot {
-									if slot, exists := tbl.colIndex[base+"."+segs[0]]; exists {
-										if len(segs) == 1 {
+									if bsonSlot, ok := tbl.resolveSyntheticBSONDocSlot(base); ok {
+										return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), query.Lit(pv)), nil
+									}
+									if len(segs) == 1 && (!isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot(base)) {
+										if slot, exists := tbl.colIndex[base+"."+segs[0]]; exists {
 											return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
 										}
-										return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(segs[1:], ".")))), nil
+									}
+									if len(segs) > 1 && (!isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot(base)) {
+										if slot, exists := tbl.colIndex[base+"."+segs[0]]; exists {
+											if tbl.isJSONB(slot) {
+												return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(segs[1:], ".")))), nil
+											}
+											if tbl.isDocBackedCol(slot) {
+												return makeJSONExtractKeysStrictExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), segs[1:]), nil
+											}
+											return makeJSONExtractKeysBaseJSONExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), segs[1:]), nil
+										}
+									}
+									if docSlot, ok := tbl.resolveSyntheticDocSlot(base); ok {
+										return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(pv)), nil
 									}
 									if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
 										return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(pv)), nil
 									}
 									return query.Lit(query.NullValue()), nil
 								}
-								if slot, exists := tbl.colIndex[segs[0]]; exists {
-									if len(segs) == 1 {
+								if bsonSlot, ok := tbl.resolveSyntheticBSONDocSlot(""); ok {
+									return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), query.Lit(pv)), nil
+								}
+								_, isUnnestAlias := tbl.unnestAliasSlots[segs[0]]
+								if !isUnnestAlias && len(segs) == 1 && (!isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot("")) {
+									if slot, exists := tbl.colIndex[segs[0]]; exists {
 										return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
 									}
-									return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(segs[1:], ".")))), nil
+								}
+								if !isUnnestAlias && len(segs) > 1 && (!isReservedJSONMetadataName(segs[0]) || !tbl.hasSyntheticDocSlot("")) {
+									if slot, exists := tbl.colIndex[segs[0]]; exists {
+										if tbl.isJSONB(slot) {
+											return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(segs[1:], ".")))), nil
+										}
+										if tbl.isDocBackedCol(slot) {
+											return makeJSONExtractKeysStrictExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), segs[1:]), nil
+										}
+										return makeJSONExtractKeysBaseJSONExpr(query.Field(fmt.Sprintf("__slot_%d", slot)), segs[1:]), nil
+									}
+								}
+								if docSlot, ok := tbl.resolveSyntheticDocSlot(""); ok {
+									return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(pv)), nil
 								}
 								if docSlot, exists := tbl.colIndex["_doc"]; exists {
 									return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(pv)), nil
@@ -8188,12 +9791,64 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 							}
 						}
 						if isRoot {
+							if bsonSlot, ok := tbl.resolveSyntheticBSONDocSlot(base); ok {
+								a1, err := lowerExprForMem(n.Args[1], tbl, params)
+								if err != nil {
+									return nil, err
+								}
+								return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
+							}
+							if docSlot, ok := tbl.resolveSyntheticDocSlot(base); ok {
+								a1, err := lowerExprForMem(n.Args[1], tbl, params)
+								if err != nil {
+									return nil, err
+								}
+								return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
+							}
 							if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
 								a1, err := lowerExprForMem(n.Args[1], tbl, params)
 								if err != nil {
 									return nil, err
 								}
 								return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
+							}
+							a1, err := lowerExprForMem(n.Args[1], tbl, params)
+							if err != nil {
+								return nil, err
+							}
+							if rowJSON, ok := memDerivedSourceJSONExpr(tbl, base); ok {
+								return query.Call("JSON_EXTRACT", rowJSON, a1), nil
+							}
+							return query.Call("JSON_EXTRACT", query.Lit(query.StringValue("{}")), a1), nil
+						}
+						if isDoc {
+							if bsonSlot, ok := tbl.resolveSyntheticBSONDocSlot(""); ok {
+								a1, err := lowerExprForMem(n.Args[1], tbl, params)
+								if err != nil {
+									return nil, err
+								}
+								return query.Call("JSON_EXTRACT_RAW_BSON", query.Field(fmt.Sprintf("__slot_%d", bsonSlot)), a1), nil
+							}
+							if docSlot, ok := tbl.resolveSyntheticDocSlot(""); ok {
+								a1, err := lowerExprForMem(n.Args[1], tbl, params)
+								if err != nil {
+									return nil, err
+								}
+								return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
+							}
+							if docSlot, exists := tbl.colIndex["_doc"]; exists {
+								a1, err := lowerExprForMem(n.Args[1], tbl, params)
+								if err != nil {
+									return nil, err
+								}
+								return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
+							}
+							if rowJSON, ok := memDerivedSourceJSONExpr(tbl, ""); ok {
+								a1, err := lowerExprForMem(n.Args[1], tbl, params)
+								if err != nil {
+									return nil, err
+								}
+								return query.Call("JSON_EXTRACT", rowJSON, a1), nil
 							}
 						}
 					}
@@ -8582,4 +10237,67 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 		rowsHandle = nil
 	}
 	return tbl, nil
+}
+
+func memDerivedSourceJSONExpr(tbl *memTable, source string) (*query.Expr, bool) {
+	if tbl == nil {
+		return nil, false
+	}
+	type colEntry struct {
+		name string
+		slot int
+	}
+	var entries []colEntry
+	if source != "" {
+		for rc, slot := range tbl.qualIndex {
+			if rc.source != source || slot < 0 || slot >= len(tbl.columns) {
+				continue
+			}
+			if tbl.isSyntheticRawDocCol(slot) {
+				continue
+			}
+			entries = append(entries, colEntry{name: rc.field, slot: slot})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].slot != entries[j].slot {
+				return entries[i].slot < entries[j].slot
+			}
+			return entries[i].name < entries[j].name
+		})
+	} else {
+		for i, name := range tbl.columns {
+			if tbl.isSyntheticRawDocCol(i) || (i < len(tbl.hidden) && tbl.hidden[i]) {
+				continue
+			}
+			entries = append(entries, colEntry{name: name, slot: i})
+		}
+	}
+	if len(entries) == 0 {
+		return nil, false
+	}
+	args := make([]*query.Expr, 0, len(entries)*2)
+	shapes := make([]jsonbBuildValShape, 0, len(entries))
+	for _, e := range entries {
+		args = append(args, query.Lit(query.StringValue(e.name)), query.Field(fmt.Sprintf("__slot_%d", e.slot)))
+		shape := jsonbBuildValShape{}
+		if tbl.isJSONB(e.slot) {
+			shape.typ = SQLType{Kind: SQLTypeJSONB}
+		} else if e.slot < len(tbl.asPGArrayCols) && tbl.asPGArrayCols[e.slot] {
+			shape.typ = SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeJSONB, ArrayDims: 1}
+		}
+		shapes = append(shapes, shape)
+	}
+	return query.CallCustom("__MEM_ROW_JSON", func(v []query.Value) (query.Value, error) {
+		return evalJSONBBuildObjectShaped(v, shapes, query.DefaultMaxMemoryBytes)
+	}, args...), true
+}
+
+func unnestPathIdent(u *UnnestClause) *IdentExpr {
+	if u == nil {
+		return nil
+	}
+	if u.PathIdent != nil && len(u.PathIdent.Parts) > 0 {
+		return u.PathIdent
+	}
+	return &IdentExpr{Parts: strings.Split(u.Path, ".")}
 }

@@ -32,6 +32,7 @@ type SequentialReader struct {
 	frameBuf     []byte
 	rawScratch   []byte
 	tmplScratch  []byte
+	headerBuf    [HeaderSize]byte
 }
 
 // NewSequentialReader constructs a caller-owned single-goroutine sequential
@@ -222,18 +223,17 @@ func (r *SequentialReader) loadGroupedFrame(f *File, ptr page.ValuePtr, start in
 		return r.decodeGroupedRecord(f, ptr, start, verifyCRC, header, payload)
 	}
 
-	var headerBuf [HeaderSize]byte
 	ra := r.win.bind(ptr.FileID, f.readerAt())
-	if _, err := ra.ReadAt(headerBuf[:], start); err != nil {
+	if _, err := ra.ReadAt(r.headerBuf[:], start); err != nil {
 		return false, err
 	}
-	if headerBuf[4] != Version {
+	if r.headerBuf[4] != Version {
 		return false, ErrCorrupt
 	}
-	if headerBuf[5]&recordFlagGrouped == 0 {
+	if r.headerBuf[5]&recordFlagGrouped == 0 {
 		return false, nil
 	}
-	valueLen := binary.LittleEndian.Uint32(headerBuf[16:20])
+	valueLen := binary.LittleEndian.Uint32(r.headerBuf[16:20])
 	if recordSizeExceedsMax(valueLen) {
 		return false, ErrRecordTooLarge
 	}
@@ -252,7 +252,7 @@ func (r *SequentialReader) loadGroupedFrame(f *File, ptr page.ValuePtr, start in
 	if _, err := ra.ReadAt(payload, start+HeaderSize); err != nil {
 		return false, err
 	}
-	return r.decodeGroupedRecord(f, ptr, start, verifyCRC, headerBuf[:], payload)
+	return r.decodeGroupedRecord(f, ptr, start, verifyCRC, r.headerBuf[:], payload)
 }
 
 func (r *SequentialReader) readRecordViaMmap(f *File, ptr page.ValuePtr, start int64) (header, payload []byte, ok bool, err error) {

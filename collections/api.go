@@ -598,6 +598,10 @@ type Collection struct {
 	catalog                              *collectionCatalog
 	catalogCache                         atomic.Pointer[cachedCollectionCatalog]
 	manifestRowBoundCache                atomic.Pointer[cachedColumnManifestRowBound]
+	pendingGenSummaryGen                 atomic.Uint64
+	pendingGenSummaryChecksum            atomic.Uint64
+	pendingGenSummaryReady               atomic.Bool
+	pendingGenSummaryDeferDepth          atomic.Int32
 	semanticStreamBlockIDFallback        semanticStreamBlockIDAllocatorState
 	insertStatsMu                        sync.RWMutex
 	lastInsertStats                      *CollectionInsertStats
@@ -620,15 +624,17 @@ type Collection struct {
 	vectorPreparedSearchWaits            uint64
 	vectorPreparedSearchBuilds           uint64
 
-	vectorBufferedSearchMu            sync.RWMutex
-	vectorBufferedSearch              map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry
-	vectorBufferedSearchHits          atomic.Uint64
-	vectorBufferedSearchMisses        uint64
-	vectorBufferedSearchWaits         uint64
-	vectorBufferedSearchBuilds        uint64
-	vectorBufferedSearchInvalidations uint64
-	vectorBufferedSearchCloses        uint64
-	vectorBufferedSearchErrors        uint64
+	vectorBufferedSearchMu              sync.RWMutex
+	vectorBufferedSearch                map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry
+	vectorBufferedCapturedBaseClosingMu sync.Mutex
+	vectorBufferedCapturedBaseClosing   []capturedBaseClosingEntry
+	vectorBufferedSearchHits            atomic.Uint64
+	vectorBufferedSearchMisses          uint64
+	vectorBufferedSearchWaits           uint64
+	vectorBufferedSearchBuilds          uint64
+	vectorBufferedSearchInvalidations   uint64
+	vectorBufferedSearchCloses          uint64
+	vectorBufferedSearchErrors          uint64
 
 	typedColumnOneShotMu            sync.Mutex
 	typedColumnOneShot              map[collectionTypedColumnOneShotCacheSlot]*collectionTypedColumnOneShotCacheEntry
@@ -849,10 +855,33 @@ func (r *nativeNoCacheJSONTemplateResolver) nextTemplateV1ID() (uint64, error) {
 }
 
 func materializeNativeTemplateV1JSONNoCache(nr *NativeJSONRead, dst, document []byte) ([]byte, error) {
+	return materializeNativeTemplateV1JSONNoCacheWithMaxBytes(nr, dst, document, 0)
+}
+
+func materializeNativeTemplateV1JSONNoCacheWithMaxBytes(nr *NativeJSONRead, dst, document []byte, maxBytes int64) ([]byte, error) {
 	nr.mu.Lock()
 	defer nr.mu.Unlock()
 	if nr.capture == nil || nr.closing || nr.failure != nil {
 		return nil, backenddb.ErrClosed
+	}
+	var exactLen int64
+	if maxBytes > 0 {
+		// Isolate measurement-time lookup admission from render-time admission
+		// so templates are not double-charged across the two passes.
+		var measureLease nativeResizableTempLease
+		if err := measureLease.acquire(nr.capture.NativeAllocator()); err != nil {
+			return nil, err
+		}
+		measureBase := nativeTemplateResolver{probe: nr, tempLease: &measureLease}
+		var err error
+		exactLen, err = templateV1StoredDocumentJSONLen(document, &measureBase, maxBytes)
+		measureLease.close()
+		if err != nil {
+			return nil, err
+		}
+		if exactLen > maxBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
 	}
 	var lease nativeResizableTempLease
 	if err := lease.acquire(nr.capture.NativeAllocator()); err != nil {
@@ -866,7 +895,13 @@ func materializeNativeTemplateV1JSONNoCache(nr *NativeJSONRead, dst, document []
 	if err := lease.admit(amount); err != nil {
 		return nil, err
 	}
-	if dst == nil {
+	if maxBytes > 0 {
+		if int64(cap(dst)-len(dst)) < exactLen {
+			grown := make([]byte, len(dst), len(dst)+int(exactLen))
+			copy(grown, dst)
+			dst = grown
+		}
+	} else if dst == nil {
 		dst = make([]byte, 0, len(document)*2+32)
 	}
 	base := nativeTemplateResolver{probe: nr, tempLease: &lease}
@@ -875,6 +910,28 @@ func materializeNativeTemplateV1JSONNoCache(nr *NativeJSONRead, dst, document []
 		admit: lease.admit,
 	}
 	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)
+}
+
+func materializeNativeTemplateV1JSONLenNoCache(nr *NativeJSONRead, document []byte, maxBytes int64) (int64, error) {
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	if nr.capture == nil || nr.closing || nr.failure != nil {
+		return 0, backenddb.ErrClosed
+	}
+	var measureLease nativeResizableTempLease
+	if err := measureLease.acquire(nr.capture.NativeAllocator()); err != nil {
+		return 0, err
+	}
+	defer measureLease.close()
+	measureBase := nativeTemplateResolver{probe: nr, tempLease: &measureLease}
+	exactLen, err := templateV1StoredDocumentJSONLen(document, &measureBase, maxBytes)
+	if err != nil {
+		return 0, err
+	}
+	if maxBytes > 0 && exactLen > maxBytes {
+		return 0, ErrIndexedRawDocBudgetExceeded
+	}
+	return exactLen, nil
 }
 
 func (r *materializerNativeTemplateResolver) lookupTemplateV1ByHashOnce(hash [32]byte) (*templateV1Template, error) {
@@ -1883,6 +1940,228 @@ func byteSlicesAlias(a, b []byte) bool {
 	bStart := uintptr(unsafe.Pointer(&b[0]))
 	bEnd := bStart + uintptr(len(b))
 	return aStart < bEnd && bStart < aEnd
+}
+
+// MaterializeJSONIntoWithMaxBytes materializes one stored collection document
+// as JSON bytes into dst[:0], computing exact template-v1 JSON length before
+// allocating when maxBytes > 0 and returning ErrIndexedRawDocBudgetExceeded
+// without allocating an oversized output buffer if the exact JSON exceeds
+// maxBytes. When maxBytes <= 0 it behaves identically to MaterializeJSONInto.
+// MaterializedJSONLen computes the exact materialized JSON byte length for
+// document without allocating an output buffer. When maxBytes > 0 and the
+// length exceeds maxBytes, ErrIndexedRawDocBudgetExceeded is returned.
+func (m *StoredDocumentJSONMaterializer) MaterializedJSONLen(document []byte, maxBytes int64) (int64, error) {
+	if m == nil {
+		return 0, errCollectionNil
+	}
+	switch m.documentFormat {
+	case DocumentFormatJSON:
+		n := int64(len(document))
+		if maxBytes > 0 && n > maxBytes {
+			return 0, ErrIndexedRawDocBudgetExceeded
+		}
+		return n, nil
+	case DocumentFormatBSON:
+		raw := bson.Raw(document)
+		if err := raw.Validate(); err != nil {
+			return 0, fmt.Errorf("collections: BSON stored document: %w", err)
+		}
+		limit := maxBytes
+		if limit <= 0 {
+			limit = math.MaxInt64
+		}
+		return bsonCoreDocExtJSONLenMode([]byte(raw), limit, true)
+	case DocumentFormatTemplateV1:
+		if len(document) > 0 && document[0] == '{' {
+			n := int64(len(document))
+			if maxBytes > 0 && n > maxBytes {
+				return 0, ErrIndexedRawDocBudgetExceeded
+			}
+			return n, nil
+		}
+		if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+			prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
+			if err != nil {
+				return 0, err
+			}
+			exactLen, err := templateV1StoredDocumentJSONLen(prepared[0], nextResolver, maxBytes)
+			if err != nil {
+				return 0, err
+			}
+			if maxBytes > 0 && exactLen > maxBytes {
+				return 0, ErrIndexedRawDocBudgetExceeded
+			}
+			return exactLen, nil
+		}
+		if m.columnReconstructed && !hasTemplateV1Magic(document, templateV1StoredMagic) {
+			n := int64(len(document))
+			if maxBytes > 0 && n > maxBytes {
+				return 0, ErrIndexedRawDocBudgetExceeded
+			}
+			return n, nil
+		}
+		m.mu.Lock()
+		if nr := m.nativeRead; nr != nil {
+			defer m.mu.Unlock()
+			exactLen, err := nr.templateJSONLenWithMaxBytes(document, maxBytes)
+			if err != nil && errors.Is(err, memtable.ErrCOWCapacity) {
+				if m.releaseRetainedMemoryLocked() {
+					return materializeNativeTemplateV1JSONLenNoCache(nr, document, maxBytes)
+				}
+			}
+			return exactLen, err
+		}
+		begin := m.beginForegroundRead
+		if begin == nil {
+			defer m.mu.Unlock()
+			exactLen, err := templateV1StoredDocumentJSONLen(document, m.templateResolver, maxBytes)
+			if err != nil {
+				return 0, err
+			}
+			if maxBytes > 0 && exactLen > maxBytes {
+				return 0, ErrIndexedRawDocBudgetExceeded
+			}
+			return exactLen, nil
+		}
+		m.mu.Unlock()
+		endRead := begin()
+		defer endRead()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.templateResolver == nil {
+			return 0, errTemplateV1MissingResolver
+		}
+		exactLen, err := templateV1StoredDocumentJSONLen(document, m.templateResolver, maxBytes)
+		if err != nil {
+			return 0, err
+		}
+		if maxBytes > 0 && exactLen > maxBytes {
+			return 0, ErrIndexedRawDocBudgetExceeded
+		}
+		return exactLen, nil
+	default:
+		return 0, fmt.Errorf("collections: unsupported document format %q", m.documentFormat)
+	}
+}
+
+func (m *StoredDocumentJSONMaterializer) MaterializeJSONIntoWithMaxBytes(dst, document []byte, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return m.MaterializeJSONInto(dst, document)
+	}
+	if byteSlicesAlias(dst, document) {
+		dst = nil
+	} else {
+		dst = dst[:0]
+	}
+	return m.appendMaterializedJSONWithMaxBytes(dst, document, maxBytes)
+}
+
+func (m *StoredDocumentJSONMaterializer) appendMaterializedJSONWithMaxBytes(dst, document []byte, maxBytes int64) ([]byte, error) {
+	if m == nil {
+		return nil, errCollectionNil
+	}
+	if byteSlicesAlias(dst[len(dst):cap(dst)], document) {
+		dst = slices.Clone(dst)
+	}
+	appendExact := func(src []byte) ([]byte, error) {
+		if int64(len(src)) > maxBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
+		if cap(dst)-len(dst) < len(src) {
+			grown := make([]byte, len(dst), len(dst)+len(src))
+			copy(grown, dst)
+			dst = grown
+		}
+		return append(dst, src...), nil
+	}
+	switch m.documentFormat {
+	case DocumentFormatJSON:
+		return appendExact(document)
+	case DocumentFormatBSON:
+		raw := bson.Raw(document)
+		if err := raw.Validate(); err != nil {
+			return nil, fmt.Errorf("collections: BSON stored document: %w", err)
+		}
+		return appendBSONExtJSONWithMaxBytes(dst, raw, maxBytes)
+	case DocumentFormatTemplateV1:
+		if len(document) > 0 && document[0] == '{' {
+			return appendExact(document)
+		}
+		if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+			prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
+			if err != nil {
+				return nil, err
+			}
+			exactLen, err := templateV1StoredDocumentJSONLen(prepared[0], nextResolver, maxBytes)
+			if err != nil {
+				return nil, err
+			}
+			if exactLen > maxBytes {
+				return nil, ErrIndexedRawDocBudgetExceeded
+			}
+			if int64(cap(dst)-len(dst)) < exactLen {
+				grown := make([]byte, len(dst), len(dst)+int(exactLen))
+				copy(grown, dst)
+				dst = grown
+			}
+			return appendTemplateV1StoredDocumentJSON(dst, prepared[0], nextResolver)
+		}
+		if m.columnReconstructed && !hasTemplateV1Magic(document, templateV1StoredMagic) {
+			return appendExact(document)
+		}
+		m.mu.Lock()
+		if nr := m.nativeRead; nr != nil {
+			defer m.mu.Unlock()
+			dstMark := len(dst)
+			out, err := nr.templateJSONAppendWithMaxBytes(dst, document, maxBytes)
+			if err != nil && errors.Is(err, memtable.ErrCOWCapacity) {
+				if m.releaseRetainedMemoryLocked() {
+					return materializeNativeTemplateV1JSONNoCacheWithMaxBytes(nr, dst[:dstMark], document, maxBytes)
+				}
+			}
+			return out, err
+		}
+		begin := m.beginForegroundRead
+		if begin == nil {
+			defer m.mu.Unlock()
+			exactLen, err := templateV1StoredDocumentJSONLen(document, m.templateResolver, maxBytes)
+			if err != nil {
+				return nil, err
+			}
+			if exactLen > maxBytes {
+				return nil, ErrIndexedRawDocBudgetExceeded
+			}
+			if int64(cap(dst)-len(dst)) < exactLen {
+				grown := make([]byte, len(dst), len(dst)+int(exactLen))
+				copy(grown, dst)
+				dst = grown
+			}
+			return appendTemplateV1StoredDocumentJSON(dst, document, m.templateResolver)
+		}
+		m.mu.Unlock()
+		endRead := begin()
+		defer endRead()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.templateResolver == nil {
+			return nil, errTemplateV1MissingResolver
+		}
+		exactLen, err := templateV1StoredDocumentJSONLen(document, m.templateResolver, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		if exactLen > maxBytes {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
+		if int64(cap(dst)-len(dst)) < exactLen {
+			grown := make([]byte, len(dst), len(dst)+int(exactLen))
+			copy(grown, dst)
+			dst = grown
+		}
+		return appendTemplateV1StoredDocumentJSON(dst, document, m.templateResolver)
+	default:
+		return nil, fmt.Errorf("collections: unsupported document format %q", m.documentFormat)
+	}
 }
 
 // MaterializeJSONInto materializes one stored collection document as JSON bytes
@@ -2984,11 +3263,13 @@ type collectionWriteDomain struct {
 	// mutationMu serializes root descriptor publishes for handles opened
 	// through the same manager so optimistic retries do not starve under
 	// sustained collection write contention.
-	mutationMu       sync.Mutex
-	mu               sync.RWMutex
-	indexedAsyncMu   sync.Mutex
-	indexedAsyncCond *sync.Cond
-	indexedAsyncRun  bool
+	mutationMu             sync.Mutex
+	mutationHeld           atomic.Bool
+	pendingGenSummaryOwner atomic.Pointer[Collection]
+	mu                     sync.RWMutex
+	indexedAsyncMu         sync.Mutex
+	indexedAsyncCond       *sync.Cond
+	indexedAsyncRun        bool
 	// Protected by indexedAsyncMu: uncoordinated no-WAL sync drains pause
 	// starts and ask the worker to yield after its prepared publication.
 	indexedSyncDrainWaiters int
@@ -5261,7 +5542,9 @@ func (c *Collection) lockMutation() collectionMutationUnlock {
 	if c == nil || c.writeDomain == nil {
 		return collectionMutationUnlock{}
 	}
-	return lockCollectionDomainMutation(c.writeDomain)
+	unlock := lockCollectionDomainMutation(c.writeDomain)
+	unlock.col = c
+	return unlock
 }
 
 func (c *Collection) lockMutationWithContext(ctx context.Context) (collectionMutationUnlock, error) {
@@ -5269,12 +5552,17 @@ func (c *Collection) lockMutationWithContext(ctx context.Context) (collectionMut
 		return collectionMutationUnlock{}, nil
 	}
 	if ctx == nil || ctx.Done() == nil {
-		return lockCollectionDomainMutation(c.writeDomain), nil
+		unlock := lockCollectionDomainMutation(c.writeDomain)
+		unlock.col = c
+		unlock.ctx = ctx
+		return unlock, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return collectionMutationUnlock{}, err
 	}
 	if unlock, ok := tryLockCollectionDomainMutation(c.writeDomain); ok {
+		unlock.col = c
+		unlock.ctx = ctx
 		return unlock, nil
 	}
 	delay := time.Millisecond
@@ -5286,6 +5574,8 @@ func (c *Collection) lockMutationWithContext(ctx context.Context) (collectionMut
 			return collectionMutationUnlock{}, ctx.Err()
 		case <-timer.C:
 			if unlock, ok := tryLockCollectionDomainMutation(c.writeDomain); ok {
+				unlock.col = c
+				unlock.ctx = ctx
 				return unlock, nil
 			}
 			if delay < 10*time.Millisecond {
@@ -5303,11 +5593,17 @@ func (c *Collection) tryLockMutation() (collectionMutationUnlock, bool) {
 	if c == nil || c.writeDomain == nil {
 		return collectionMutationUnlock{}, false
 	}
-	return tryLockCollectionDomainMutation(c.writeDomain)
+	unlock, ok := tryLockCollectionDomainMutation(c.writeDomain)
+	if ok {
+		unlock.col = c
+	}
+	return unlock, ok
 }
 
 type collectionMutationUnlock struct {
 	domain    *collectionWriteDomain
+	col       *Collection
+	ctx       context.Context
 	holdStart time.Time
 	wait      time.Duration
 }
@@ -5319,6 +5615,7 @@ func lockCollectionDomainMutation(domain *collectionWriteDomain) collectionMutat
 	domain.mutationWaiters.Add(1)
 	lockStart := time.Now()
 	domain.mutationMu.Lock()
+	domain.mutationHeld.Store(true)
 	domain.mutationWaiters.Add(-1)
 	holdStart := time.Now()
 	wait := holdStart.Sub(lockStart)
@@ -5332,6 +5629,7 @@ func tryLockCollectionDomainMutation(domain *collectionWriteDomain) (collectionM
 	if !domain.mutationMu.TryLock() {
 		return collectionMutationUnlock{}, false
 	}
+	domain.mutationHeld.Store(true)
 	return collectionMutationUnlock{domain: domain, holdStart: time.Now()}, true
 }
 
@@ -5340,8 +5638,21 @@ func (unlock collectionMutationUnlock) Unlock() {
 		return
 	}
 	hold := time.Since(unlock.holdStart)
+	unlock.domain.mutationHeld.Store(false)
 	unlock.domain.mutationMu.Unlock()
 	unlock.domain.observeMutationLock(unlock.wait, hold)
+	if unlock.col != nil && unlock.col.pendingGenSummaryDeferDepth.Load() == 0 && unlock.col.pendingGenSummaryReady.Load() {
+		unlock.domain.pendingGenSummaryOwner.CompareAndSwap(unlock.col, nil)
+		unlock.col.flushPendingColumnGenerationSummary(unlock.ctx)
+	}
+	if owner := unlock.domain.pendingGenSummaryOwner.Swap(nil); owner != nil && owner != unlock.col {
+		if owner.pendingGenSummaryDeferDepth.Load() == 0 && owner.pendingGenSummaryReady.Load() {
+			owner.flushPendingColumnGenerationSummary(unlock.ctx)
+		} else {
+			// Restore owner if it is still deferred so a subsequent unlock drains it.
+			unlock.domain.pendingGenSummaryOwner.CompareAndSwap(nil, owner)
+		}
+	}
 }
 
 // CreateCollection publishes a collection catalog entry.
@@ -28202,6 +28513,7 @@ func (c *Collection) rememberCatalogAtSystemRootWithCommitSeq(systemRoot, commit
 	c.catalogSystemRoot = systemRoot
 	c.catalog = catalog
 	c.catalogMu.Unlock()
+	c.scheduleOrRefreshPendingColumnGenerationSummary(catalog)
 }
 
 func (c *Collection) noteWriteDomainCatalog(systemRoot uint64, catalog *collectionCatalog) {
@@ -34197,7 +34509,8 @@ func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments in
 	}
 	reconstructDocuments := columnStoreCanReconstructDocument(catalog.meta)
 	if reconstructDocuments {
-		if len(afterID) == 0 {
+		rlsFiltered := rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled
+		if len(afterID) == 0 && !rlsFiltered {
 			certified, preflightDiag, preflightRan, err := c.preflightMonotonicColumnReconstruction(snap, catalog, effectiveMax)
 			if err != nil {
 				return false, err
@@ -34211,16 +34524,12 @@ func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments in
 			}
 			if certified {
 				scanStats.CertifiedMonotonicPath = true
-				trunc, scanErr := c.scanDocumentsFuncWithMonotonicColumnReconstruction(snap, catalog, effectiveMax, effectiveFn, &scanStats)
-				if rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled {
-					return rlsCtx.truncated, scanErr
-				}
-				return trunc, scanErr
+				return c.scanDocumentsFuncWithMonotonicColumnReconstruction(snap, catalog, effectiveMax, effectiveFn, &scanStats)
 			}
 		}
 		scanStats.GenericFallback = true
 		trunc, scanErr := c.scanDocumentsFuncWithColumnReconstruction(snap, catalog, it, effectiveMax, effectiveFn, &scanStats)
-		if rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled {
+		if rlsFiltered {
 			return rlsCtx.truncated, scanErr
 		}
 		return trunc, scanErr
@@ -34659,6 +34968,50 @@ func collectionGetAppendAtCatalogRoot(snap *backenddb.Snapshot, catalog *collect
 		return dst[:0], false, err
 	}
 	return out, true, nil
+}
+
+// collectionGetAppendAtCatalogRootBounded reads a value from rootName while
+// enforcing maxBytes (when > 0) before allocating or decompressing external
+// value-log pointers.
+func collectionGetAppendAtCatalogRootBounded(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, key, dst []byte, maxBytes int64) ([]byte, bool, error) {
+	return collectionGetAppendAtCatalogRootBoundedWithScratch(snap, catalog, rootName, key, dst, maxBytes, nil)
+}
+
+func collectionGetAppendAtCatalogRootBoundedWithScratch(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, key, dst []byte, maxBytes int64, admitScratch func(int64) error) ([]byte, bool, error) {
+	if maxBytes <= 0 && admitScratch == nil {
+		return collectionGetAppendAtCatalogRoot(snap, catalog, rootName, key, dst)
+	}
+	entry, _, err := collectionGetEntryAtCatalogRoot(snap, catalog, rootName, key)
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return dst[:0], false, nil
+	}
+	if err != nil {
+		return dst[:0], false, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return dst[:0], false, nil
+	}
+	if entry.Flags&node.FlagPointer != 0 {
+		if snap == nil {
+			return dst[:0], false, backenddb.ErrClosed
+		}
+		var groupedScratch func(int64) error
+		if page.ValuePtrIsGrouped(entry.ValuePtr) && admitScratch != nil {
+			groupedScratch = admitScratch
+		}
+		out, err := readLegacyValueLogPointerBoundedWithScratch(snap, entry.ValuePtr, dst[:0], maxBytes, groupedScratch)
+		if err != nil {
+			return dst[:0], false, err
+		}
+		if maxBytes > 0 && int64(len(out)) > maxBytes {
+			return dst[:0], false, ErrIndexedRawDocBudgetExceeded
+		}
+		return out, true, nil
+	}
+	if maxBytes > 0 && int64(len(entry.Value)) > maxBytes {
+		return dst[:0], false, ErrIndexedRawDocBudgetExceeded
+	}
+	return append(dst[:0], entry.Value...), true, nil
 }
 
 type collectionGetManyRootGuard struct {

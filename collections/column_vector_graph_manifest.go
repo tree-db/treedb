@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
 )
@@ -395,24 +397,53 @@ func (c *Collection) columnGraphVectorIndexStatus(name string) (VectorIndexStatu
 }
 
 func (c *Collection) columnGraphVectorIndexStatusAtSnapshot(name string, snap *backenddb.Snapshot) (VectorIndexStatus, error) {
-	status, _, _, _, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name, snap, false, false, 0)
+	status, _, _, _, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(context.Background(), name, snap, false, false, 0)
 	return status, err
 }
 
 func (c *Collection) openOnlineBaseHNSWSearchPackAtSnapshot(def VectorIndexDefinition, snap *backenddb.Snapshot) (*columnHNSWSearchPackPreparedView, uint64, bool) {
-	_, pack, _, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(def.Name, snap, true, false, 0)
-	if err != nil || pack == nil {
+	pack, gen, ok, err := c.openOnlineBaseHNSWSearchPackAtSnapshotWithContext(context.Background(), def, snap)
+	if err != nil || !ok || pack == nil {
 		return nil, 0, false
 	}
 	return pack, gen, true
 }
 
-func (c *Collection) openOnlineBaseQuantizedViewAtSnapshot(name string, snap *backenddb.Snapshot, wantGen uint64) (*onlineBaseQuantizedView, VectorIndexStatus, uint64, error) {
-	status, _, view, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name, snap, false, true, wantGen)
+func (c *Collection) openOnlineBaseHNSWSearchPackAtSnapshotWithContext(ctx context.Context, def VectorIndexDefinition, snap *backenddb.Snapshot) (*columnHNSWSearchPackPreparedView, uint64, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	_, pack, _, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(ctx, def.Name, snap, true, false, 0)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, 0, false, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, 0, false, ctxErr
+		}
+		return nil, 0, false, nil
+	}
+	if pack == nil {
+		return nil, 0, false, nil
+	}
+	return pack, gen, true, nil
+}
+
+func (c *Collection) openOnlineBaseQuantizedViewAtSnapshot(ctx context.Context, name string, snap *backenddb.Snapshot, wantGen uint64) (*onlineBaseQuantizedView, VectorIndexStatus, uint64, error) {
+	status, _, view, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(ctx, name, snap, false, true, wantGen)
 	return view, status, gen, err
 }
 
-func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name string, snap *backenddb.Snapshot, openPack, openQuantized bool, wantGen uint64) (VectorIndexStatus, *columnHNSWSearchPackPreparedView, *onlineBaseQuantizedView, uint64, error) {
+func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(ctx context.Context, name string, snap *backenddb.Snapshot, openPack, openQuantized bool, wantGen uint64) (VectorIndexStatus, *columnHNSWSearchPackPreparedView, *onlineBaseQuantizedView, uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return VectorIndexStatus{}, nil, nil, 0, err
+	}
 	if c == nil {
 		return VectorIndexStatus{}, nil, nil, 0, errCollectionNil
 	}
@@ -535,7 +566,10 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		baseChecksum = computed
 		baseChecksumOK = true
 	}
-	stOut, rErr := columnGraphVectorIndexStatusForRecords(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK)
+	// Capture one consistent handle cipher policy and stamp before validation
+	// so every opened asset and the resulting view share the exact same policy.
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	stOut, rErr := columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK, nil, cipher)
 	if rErr != nil {
 		if openQuantized && !errors.Is(rErr, ErrVectorIndexSearchUnavailable) {
 			return stOut, nil, nil, 0, fmt.Errorf("%w: %v", ErrVectorIndexSearchUnavailable, rErr)
@@ -544,6 +578,9 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 	}
 	if !openPack && !openQuantized {
 		return stOut, nil, nil, 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return stOut, nil, nil, 0, err
 	}
 	if isOnlineVectorFailClosedReason(stOut.Reason) || (!stOut.Loaded && stOut.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility) {
 		if openQuantized {
@@ -588,8 +625,14 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		return stOut, nil, nil, 0, nil
 	}
 	if openPack {
-		pack, _, pErr := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimer(catalog.meta.Name, *cfg, def, graph, state)
+		pack, _, pErr := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(ctx, catalog.meta.Name, *cfg, def, graph, state, nil, cipher, cipherBound)
 		if pErr != nil || pack == nil {
+			if errors.Is(pErr, context.Canceled) || errors.Is(pErr, context.DeadlineExceeded) {
+				return stOut, nil, nil, 0, pErr
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return stOut, nil, nil, 0, ctxErr
+			}
 			return stOut, nil, nil, 0, nil
 		}
 		if pack.Header.ExternalNormalizedVectors {
@@ -611,12 +654,15 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 	if err := validateColumnVectorIndexStateAssetsForStatus(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, state, graph); err != nil {
 		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state assets invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
 	}
-	if err := validateColumnVectorGraphInvNormStateAssetIfPresent(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state); err != nil {
+	if err := validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, cipher); err != nil {
 		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q inverse-norm state asset invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
 	}
 	openedGen := graph.BaseManifestGeneration
 	if wantGen != 0 && openedGen != wantGen {
 		return stOut, nil, nil, openedGen, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return stOut, nil, nil, openedGen, err
 	}
 	activeGen := cfg.ActiveManifest.Generation
 	ns := cfg.AssetManager.Namespace
@@ -658,12 +704,22 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		}
 	}()
 
-	pack, packStatus, packOpenNanos, packErr := c.openColumnHNSWSearchPackPreparedViewForReader(catalog.meta.Name, *cfg, def, graph, state)
+	pack, packStatus, packOpenNanos, packErr := c.openColumnHNSWSearchPackPreparedViewForReaderWithContextAndSourceAccessAndCipherBound(ctx, catalog.meta.Name, *cfg, def, graph, state, nil, cipher, cipherBound)
 	if packErr != nil || pack == nil || (packStatus != columnHNSWSearchPackPreparedStatusDirect && packStatus != columnHNSWSearchPackPreparedStatusHeap) {
 		if pack != nil {
 			_ = pack.Close()
 		}
+		if errors.Is(packErr, context.Canceled) || errors.Is(packErr, context.DeadlineExceeded) {
+			return stOut, nil, nil, openedGen, packErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return stOut, nil, nil, openedGen, ctxErr
+		}
 		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires healthy hnsw_search_pack_v1 state", ErrVectorIndexSearchUnavailable, def.Name)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = pack.Close()
+		return stOut, nil, nil, openedGen, ctxErr
 	}
 	rowRefSource := &columnVectorGraphRowRefStateSource{rows: state.RowCount, pack: pack}
 	var typedVectorSource *columnVectorGraphTypedColumnVectorSource
@@ -674,7 +730,7 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		}
 		if columnVectorGraphRowRefStatePresent(state) {
 			var rowRefErr error
-			rowRefSource, rowRefErr = c.openColumnVectorGraphRowRefStateSourceForReaderWithSourceAccess(catalog.meta.Name, *cfg, def, graph, state, baseRecords, pack, nil)
+			rowRefSource, rowRefErr = newColumnVectorGraphRowRefStateSourceFromRootWithPackAndSourceAccessAndCipherBound(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, baseRecords, pack, nil, cipher, cipherBound)
 			if rowRefErr != nil {
 				_ = pack.Close()
 				return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q row-ref state unavailable: %v", ErrVectorIndexSearchUnavailable, def.Name, rowRefErr)
@@ -686,6 +742,9 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 			catalog:                  catalog,
 			rowRefSource:             rowRefSource,
 			allowOlderBaseGeneration: true,
+			cipher:                   cipher,
+			cipherBound:              cipherBound,
+			cipherStamp:              cipherStamp,
 		}
 		var vecErr error
 		typedVectorSource, vecErr = c.newColumnVectorGraphTypedColumnVectorSource(catalog, *cfg, manifest, baseRecords, graph, tmpReader)
@@ -701,6 +760,14 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q bind topology-only hnsw pack vectors: %v", ErrVectorIndexSearchUnavailable, def.Name, bindErr)
 		}
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if typedVectorSource != nil {
+			_ = typedVectorSource.Close()
+		}
+		_ = rowRefSource.Close()
+		_ = pack.Close()
+		return stOut, nil, nil, openedGen, ctxErr
+	}
 	if liveErr := pack.validateLive(); liveErr != nil {
 		if typedVectorSource != nil {
 			_ = typedVectorSource.Close()
@@ -712,7 +779,7 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 	var invNormSource *columnVectorGraphInvNormStateSource
 	if def.Metric != VectorMetricCosine && state.RowCount > 0 {
 		var invErr error
-		invNormSource, _, invErr = c.openColumnVectorGraphInvNormStateSourceForReader(catalog.meta.Name, *cfg, def, graph, state)
+		invNormSource, _, invErr = newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccessAndCipherBound(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, nil, cipher, cipherBound)
 		if invErr != nil || invNormSource == nil {
 			if invNormSource != nil {
 				_ = invNormSource.Close()
@@ -725,7 +792,30 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires inv_norm state for metric %q: %v", ErrVectorIndexSearchUnavailable, def.Name, def.Metric, invErr)
 		}
 	}
-	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReader(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if invNormSource != nil {
+			_ = invNormSource.Close()
+		}
+		if typedVectorSource != nil {
+			_ = typedVectorSource.Close()
+		}
+		_ = rowRefSource.Close()
+		_ = pack.Close()
+		return stOut, nil, nil, openedGen, ctxErr
+	}
+	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReaderWithContextAndCipherBound(ctx, c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true, cipher, cipherBound)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = closeColumnVectorGraphQuantizedAssetLoadStatuses(quantizedStatus)
+		if invNormSource != nil {
+			_ = invNormSource.Close()
+		}
+		if typedVectorSource != nil {
+			_ = typedVectorSource.Close()
+		}
+		_ = rowRefSource.Close()
+		_ = pack.Close()
+		return stOut, nil, nil, openedGen, ctxErr
+	}
 	reader := &columnVectorGraphPhysicalRowReader{
 		def:                        def,
 		graph:                      graph,
@@ -740,12 +830,16 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		hnswSearchPack:             pack,
 		hnswSearchPackStatus:       packStatus,
 		hnswSearchPackOpenNanos:    packOpenNanos,
+		cipher:                     cipher,
+		cipherBound:                cipherBound,
+		cipherStamp:                cipherStamp,
 	}
 	routeStats := vectorIndexSearchRouteStatsForHNSWSearchPackRoute(pack.routeStats(packStatus, packOpenNanos))
 	closePinOnErr = false
 	view := &onlineBaseQuantizedView{
 		baseGraphGeneration: openedGen,
 		schemaGeneration:    def.SchemaGeneration,
+		cipherStamp:         cipherStamp,
 		reader:              reader,
 		lifecyclePin:        pin,
 		routeStats:          routeStats,
@@ -775,6 +869,10 @@ func columnGraphVectorIndexStatusForRecords(rootDir, collection string, cfg *Col
 }
 
 func columnGraphVectorIndexStatusForRecordsWithAdmission(rootDir, collection string, cfg *ColumnStoreConfig, def VectorIndexDefinition, records []columnManifestRecord, baseChecksum uint64, baseChecksumOK bool, beforeAssets func(columnVectorIndexStateSnapshot) error) (VectorIndexStatus, error) {
+	return columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(rootDir, collection, cfg, def, records, baseChecksum, baseChecksumOK, beforeAssets, nil)
+}
+
+func columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(rootDir, collection string, cfg *ColumnStoreConfig, def VectorIndexDefinition, records []columnManifestRecord, baseChecksum uint64, baseChecksumOK bool, beforeAssets func(columnVectorIndexStateSnapshot) error, cipher *crypto.FrameCipher) (VectorIndexStatus, error) {
 	status := VectorIndexStatus{Name: def.Name, Strategy: def.Strategy}
 	graphRecord, ok := findColumnVectorGraphManifestRecord(records, def.Name)
 	if !ok {
@@ -822,7 +920,7 @@ func columnGraphVectorIndexStatusForRecordsWithAdmission(rootDir, collection str
 				status.RebuildNeeded = true
 				return columnGraphVectorIndexStatusError(status, err)
 			}
-			if err := validateColumnVectorGraphInvNormStateAssetIfPresent(rootDir, collection, *cfg, def, graph, state); err != nil {
+			if err := validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(rootDir, collection, *cfg, def, graph, state, cipher); err != nil {
 				status.State = VectorIndexStateColumnGraphUnavailable
 				status.Reason = VectorIndexReasonColumnGraphCorrupt
 				status.RebuildNeeded = true

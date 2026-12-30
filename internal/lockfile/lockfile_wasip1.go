@@ -8,6 +8,8 @@ import (
 	"treedb.dev/internal/wasiport"
 )
 
+const platformReuseSharedLock = false
+
 // The native reactor host retains the real exclusive lock for the lifetime
 // of this capability root; processLocks handles collisions within the guest.
 func lockFile(*os.File) error {

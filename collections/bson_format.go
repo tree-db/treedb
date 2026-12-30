@@ -7,6 +7,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"unicode/utf8"
 
@@ -1272,4 +1273,259 @@ func bsonRawStringBytes(value bson.RawValue) ([]byte, bool) {
 		return nil, false
 	}
 	return value.Value[lengthPrefixBytes : lengthPrefixBytes+n-1], true
+}
+
+// AppendBSONExtJSONWithMaxBytes appends canonical Extended JSON for raw BSON
+// into dst while rejecting documents whose Extended JSON output exceeds
+// maxBytes (when > 0) before buffering output.
+func AppendBSONExtJSONWithMaxBytes(dst []byte, raw bson.Raw, maxBytes int64) ([]byte, error) {
+	return appendBSONExtJSONWithMaxBytesMode(dst, raw, maxBytes, true)
+}
+
+// AppendBSONRelaxedExtJSONWithMaxBytes appends relaxed Extended JSON for raw
+// BSON into dst while rejecting documents whose relaxed Extended JSON output
+// exceeds maxBytes before buffering output.
+func AppendBSONRelaxedExtJSONWithMaxBytes(dst []byte, raw bson.Raw, maxBytes int64) ([]byte, error) {
+	return appendBSONExtJSONWithMaxBytesMode(dst, raw, maxBytes, false)
+}
+
+func appendBSONExtJSONWithMaxBytes(dst []byte, raw bson.Raw, maxBytes int64) ([]byte, error) {
+	return appendBSONExtJSONWithMaxBytesMode(dst, raw, maxBytes, true)
+}
+
+func appendBSONExtJSONWithMaxBytesMode(dst []byte, raw bson.Raw, maxBytes int64, canonical bool) ([]byte, error) {
+	return appendBSONCoreDocExtJSONWithMaxBytesMode(dst, raw, maxBytes, canonical)
+}
+
+// bsonExtJSONMinLenExceeds reports whether canonical Extended JSON output for
+// a validated BSON document is guaranteed to exceed maxBytes, scanning raw BSON
+// bytes with zero heap allocations so oversized documents fail before
+// bson.MarshalExtJSON allocates the expanded buffer.
+func bsonExtJSONMinLenExceeds(raw bson.Raw, maxBytes int64) bool {
+	return bsonExtJSONMinLenExceedsMode(raw, maxBytes, true)
+}
+
+func bsonExtJSONMinLenExceedsMode(raw bson.Raw, maxBytes int64, canonical bool) bool {
+	if maxBytes < 0 {
+		return true
+	}
+	var total int64
+	return bsonExtJSONAccumDoc(raw, false, canonical, maxBytes, &total)
+}
+
+func bsonExtJSONAccumString(b []byte, maxBytes int64, total *int64) bool {
+	// Opening and closing quotes.
+	*total += 2
+	if *total > maxBytes {
+		return true
+	}
+	for _, c := range b {
+		switch {
+		case c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t':
+			*total += 2
+		case c < 0x20:
+			*total += 6 // \u00XX
+		default:
+			*total++
+		}
+		if *total > maxBytes {
+			return true
+		}
+	}
+	return false
+}
+
+func bsonExtJSONAccumDoc(raw []byte, isArray, canonical bool, maxBytes int64, total *int64) bool {
+	if len(raw) < 5 {
+		return false
+	}
+	// Opening and closing braces/brackets.
+	*total += 2
+	if *total > maxBytes {
+		return true
+	}
+	rem := raw[4 : len(raw)-1]
+	first := true
+	for len(rem) > 0 {
+		elem, rest, ok := bsoncore.ReadElement(rem)
+		if !ok {
+			return false
+		}
+		rem = rest
+		if !first {
+			*total++ // comma separator
+			if *total > maxBytes {
+				return true
+			}
+		}
+		first = false
+		if !isArray {
+			keyBytes := elem.KeyBytes()
+			if bsonExtJSONAccumString(keyBytes, maxBytes, total) {
+				return true
+			}
+			*total++ // ':'
+			if *total > maxBytes {
+				return true
+			}
+		}
+		val := elem.Value()
+		switch val.Type {
+		case bsoncore.TypeString:
+			if s, _, ok := bsoncore.ReadString(val.Data); ok {
+				if bsonExtJSONAccumString([]byte(s), maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeSymbol:
+			if s, _, ok := bsoncore.ReadSymbol(val.Data); ok {
+				*total += int64(len(`{"$symbol":}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(s), maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeJavaScript:
+			if s, _, ok := bsoncore.ReadJavaScript(val.Data); ok {
+				*total += int64(len(`{"$code":}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(s), maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeCodeWithScope:
+			if code, scope, _, ok := bsoncore.ReadCodeWithScope(val.Data); ok {
+				*total += int64(len(`{"$code":,"$scope":}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(code), maxBytes, total) || bsonExtJSONAccumDoc(scope, false, canonical, maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeBinary:
+			if _, binData, _, ok := bsoncore.ReadBinary(val.Data); ok {
+				b64Len := int64((len(binData)+2)/3) * 4
+				*total += int64(len(`{"$binary":{"base64":"","subType":"00"}}`)) + b64Len
+				if *total > maxBytes {
+					return true
+				}
+			}
+		case bsoncore.TypeRegex:
+			if pat, opts, _, ok := bsoncore.ReadRegex(val.Data); ok {
+				*total += int64(len(`{"$regularExpression":{"pattern":,"options":}}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(pat), maxBytes, total) || bsonExtJSONAccumString([]byte(opts), maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeEmbeddedDocument:
+			if doc, _, ok := bsoncore.ReadDocument(val.Data); ok {
+				if bsonExtJSONAccumDoc(doc, false, canonical, maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeArray:
+			if arr, _, ok := bsoncore.ReadArray(val.Data); ok {
+				if bsonExtJSONAccumDoc(arr, true, canonical, maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeInt32:
+			if v, _, ok := bsoncore.ReadInt32(val.Data); ok {
+				var numBuf [16]byte
+				n := len(strconv.AppendInt(numBuf[:0], int64(v), 10))
+				if canonical {
+					*total += int64(len(`{"$numberInt":""}`)) + int64(n)
+				} else {
+					*total += int64(n)
+				}
+			}
+		case bsoncore.TypeInt64:
+			if v, _, ok := bsoncore.ReadInt64(val.Data); ok {
+				var numBuf [24]byte
+				n := len(strconv.AppendInt(numBuf[:0], v, 10))
+				if canonical {
+					*total += int64(len(`{"$numberLong":""}`)) + int64(n)
+				} else {
+					*total += int64(n)
+				}
+			}
+		case bsoncore.TypeDouble:
+			if f, _, ok := bsoncore.ReadDouble(val.Data); ok {
+				var numLen int
+				nonFinite := false
+				switch {
+				case math.IsNaN(f):
+					numLen = len("NaN")
+					nonFinite = true
+				case math.IsInf(f, 1):
+					numLen = len("Infinity")
+					nonFinite = true
+				case math.IsInf(f, -1):
+					numLen = len("-Infinity")
+					nonFinite = true
+				default:
+					var numBuf [32]byte
+					b := strconv.AppendFloat(numBuf[:0], f, 'g', -1, 64)
+					numLen = len(b)
+					if !bytes.ContainsAny(b, ".eE") {
+						numLen += 2 // ExtJSON appends ".0" to integral doubles
+					}
+				}
+				if canonical || nonFinite {
+					*total += int64(len(`{"$numberDouble":""}`)) + int64(numLen)
+				} else {
+					*total += int64(numLen)
+				}
+			}
+		case bsoncore.TypeDecimal128:
+			if h, l, _, ok := bsoncore.ReadDecimal128(val.Data); ok {
+				d := bson.NewDecimal128(h, l)
+				*total += int64(len(`{"$numberDecimal":""}`)) + int64(len(d.String()))
+			}
+		case bsoncore.TypeDateTime:
+			if dt, _, ok := bsoncore.ReadDateTime(val.Data); ok {
+				if !canonical && dt >= 0 && dt <= 253402300799999 {
+					// Relaxed ISO-8601 date string length >= len(`{"$date":"1970-01-01T00:00:00Z"}`).
+					*total += int64(len(`{"$date":"1970-01-01T00:00:00Z"}`))
+				} else {
+					var numBuf [24]byte
+					n := len(strconv.AppendInt(numBuf[:0], dt, 10))
+					*total += int64(len(`{"$date":{"$numberLong":""}}`)) + int64(n)
+				}
+			}
+		case bsoncore.TypeTimestamp:
+			if tSec, iInc, _, ok := bsoncore.ReadTimestamp(val.Data); ok {
+				var numBuf [16]byte
+				nt := len(strconv.AppendUint(numBuf[:0], uint64(tSec), 10))
+				ni := len(strconv.AppendUint(numBuf[:0], uint64(iInc), 10))
+				*total += int64(len(`{"$timestamp":{"t":,"i":}}`)) + int64(nt) + int64(ni)
+			}
+		case bsoncore.TypeObjectID:
+			*total += int64(len(`{"$oid":"000000000000000000000000"}`))
+		case bsoncore.TypeBoolean:
+			if b, _, ok := bsoncore.ReadBoolean(val.Data); ok && !b {
+				*total += 5 // "false"
+			} else {
+				*total += 4 // "true"
+			}
+		case bsoncore.TypeNull:
+			*total += 4 // "null"
+		case bsoncore.TypeUndefined:
+			*total += int64(len(`{"$undefined":true}`))
+		case bsoncore.TypeMinKey:
+			*total += int64(len(`{"$minKey":1}`))
+		case bsoncore.TypeMaxKey:
+			*total += int64(len(`{"$maxKey":1}`))
+		case bsoncore.TypeDBPointer:
+			if ns, _, _, ok := bsoncore.ReadDBPointer(val.Data); ok {
+				*total += int64(len(`{"$dbPointer":{"$ref":,"$id":{"$oid":"000000000000000000000000"}}}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(ns), maxBytes, total) {
+					return true
+				}
+			}
+		default:
+			// Conservative lower bound for any remaining legacy type.
+			*total++
+		}
+		if *total > maxBytes {
+			return true
+		}
+	}
+	return false
 }

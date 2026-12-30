@@ -2488,10 +2488,10 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			logicalDecCostNs = rowsInSample * 3
 		case EncodingDeltaBitpack:
 			logicalEncCostNs = rowsInSample * 3
-			logicalDecCostNs = rowsInSample * 2
+			logicalDecCostNs = rowsInSample * 1
 		case EncodingUint32PFOR:
 			logicalEncCostNs = rowsInSample * 3
-			logicalDecCostNs = rowsInSample * 2
+			logicalDecCostNs = rowsInSample * 1
 		case EncodingPCO:
 			logicalEncCostNs = rowsInSample * 10
 			logicalDecCostNs = rowsInSample * 6
@@ -2600,6 +2600,47 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			alt, altLvl, altErr := b.applyAutoCodecToGranuleWithLevel(alt, def.Type)
 			if altErr != nil {
 				return EncodedGranule{}, 0, altErr
+			}
+			// When a late outlier past the sample window disqualifies
+			// EncodingFORBitpack (span > 56 bits), reconsider the remaining
+			// logical encodings on the full block before falling back to
+			// EncodingRawInt64.
+			if forDisqualified {
+				alt.Payload = append([]byte(nil), alt.Payload...)
+				for _, cand := range candidates {
+					if cand == EncodingFORBitpack || cand == EncodingRawInt64 || cand == targetEnc {
+						continue
+					}
+					if cand == EncodingPCO && alt.StoredBytes > 0 && rowsInBlock > 0 && rawBytes > 0 {
+						pcoCand := compresspolicy.CandidateID{CodecSlot: 1}
+						if skip, _ := compresspolicy.ShouldSkipExpensiveColumnarTrial(
+							intent.Goal,
+							compObj,
+							int64(rawBytes),
+							int64(alt.StoredBytes),
+							int64(rowsInBlock),
+							pcoCand,
+						); skip {
+							continue
+						}
+					}
+					candDef := def
+					candDef.Encoding = cand
+					candDef.Compression = CompressionNone
+					candG, candErr := b.buildColumnBlockGranule(batch, candDef, start, end)
+					if candErr != nil {
+						return EncodedGranule{}, 0, candErr
+					}
+					candG, candLvl, candErr := b.applyAutoCodecToGranuleWithLevel(candG, def.Type)
+					if candErr != nil {
+						return EncodedGranule{}, 0, candErr
+					}
+					if candG.StoredBytes < alt.StoredBytes {
+						candG.Payload = append([]byte(nil), candG.Payload...)
+						alt = candG
+						altLvl = candLvl
+					}
+				}
 			}
 			return alt, altLvl, nil
 		}

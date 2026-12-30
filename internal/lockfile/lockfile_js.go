@@ -10,7 +10,11 @@ import (
 )
 
 // The mount holds one exclusive origin/store Web Lock for this worker's entire
-// lifetime. processLocks still arbitrates logical paths inside this Go runtime.
+// lifetime. processLocks arbitrates logical paths inside this Go runtime, and
+// platformReuseSharedLock lets compatible AcquireShared holders share the single
+// per-inode browser lock after verifying os.SameFile identity.
+const platformReuseSharedLock = true
+
 func browserLockCall(f *os.File, operation string) error {
 	if !browserfs.Mounted() {
 		return ErrUnsupported

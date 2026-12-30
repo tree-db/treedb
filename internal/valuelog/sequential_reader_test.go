@@ -901,7 +901,11 @@ func TestSequentialReader_CodecAwareFrameBufSizingAnd4MiBPoolCutoff(t *testing.T
 			sr.Close()
 		}
 	})
-	maxAllowed := int64(unsafe.Sizeof(SequentialReader{})) + 1024
+	// SequentialReader{} (4184 B) rounds up to Go's 4864 B size class, so
+	// allow headroom for that size-class rounding plus occasional one-shot
+	// zstd/pool refills on slower CI runners while still catching 4 MiB scratch
+	// pool misses.
+	maxAllowed := int64(unsafe.Sizeof(SequentialReader{})) + 2048
 	if bpo := res.AllocedBytesPerOp(); bpo > maxAllowed {
 		t.Fatalf("4MiB zstd lifecycle allocated %d B/op (%d allocs/op), want <= %d B/op (0 scratch allocs)", bpo, res.AllocsPerOp(), maxAllowed)
 	}

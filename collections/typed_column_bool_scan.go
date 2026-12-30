@@ -255,7 +255,7 @@ func (c *Collection) prepareTypedColumnBoolPredicateAggregateSessionFromView(vie
 	}
 
 	mgr := mappedresource.NewManager()
-	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(view.ColumnAssetRootDir, view.AssetNamespace, req.ColumnAssetReadIntegrity)
+	readCache, err := newColumnPhysicalAssetReadCacheForView(view, req.ColumnAssetReadIntegrity)
 	if err != nil {
 		return nil, diag, err
 	}

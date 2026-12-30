@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/typedcolumn"
 )
@@ -110,23 +111,28 @@ func (c *Collection) acquireNativeColumnGraphPreparedSearchAtRead(opts VectorInd
 		}
 	}()
 	slot := collectionVectorIndexPreparedSearchCacheSlotForOptions(opts, mode)
-	prepared, response, stats, err := c.acquireCollectionVectorIndexPreparedSearchAtIdentity(opts, slot, func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+	prepared, response, stats, err := c.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(opts, slot, func(cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
 		var p *collectionVectorIndexPreparedSearch
 		var out VectorIndexSearchResponse
 		e := WithVectorPartitionStorageBarrierWithContextV1(opts.Context, read.database.Dir(), func() error {
 			var buildErr error
-			p, out, buildErr = c.openNativeColumnGraphPreparedSearch(opts, read, identity, lease, control)
+			p, out, buildErr = c.openNativeColumnGraphPreparedSearchWithCipher(opts, read, identity, lease, control, cipher, cipherBound, cipherStamp)
 			return buildErr
 		})
 		if e == nil {
 			transferred = true
 		}
 		return p, out, e
-	}, read.database, 0, 0, identity)
+	}, read.database, 0, 0, identity, false)
 	return prepared, response, stats, err
 }
 
 func (c *Collection) openNativeColumnGraphPreparedSearch(opts VectorIndexSearchOptions, read *NativeJSONRead, identity nativeColumnGraphPreparedIdentity, retained *memtable.COWExternalLease, retainedCharge uint64) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(read.database)
+	return c.openNativeColumnGraphPreparedSearchWithCipher(opts, read, identity, retained, retainedCharge, cipher, cipherBound, cipherStamp)
+}
+
+func (c *Collection) openNativeColumnGraphPreparedSearchWithCipher(opts VectorIndexSearchOptions, read *NativeJSONRead, identity nativeColumnGraphPreparedIdentity, retained *memtable.COWExternalLease, retainedCharge uint64, assetCipher *crypto.FrameCipher, assetCipherBound bool, assetCipherStamp columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
 	var response VectorIndexSearchResponse
 	charge, err := read.nativeTypedReadViewCharge()
 	if err != nil {
@@ -196,7 +202,7 @@ func (c *Collection) openNativeColumnGraphPreparedSearch(opts VectorIndexSearchO
 		if asset.Role != columnVectorIndexStateAssetRoleDocumentIDs {
 			continue
 		}
-		n, e := nativeColumnGraphAssetReadCapacity(read.database.ColumnAssetRootDir(), asset, func(n uint64) error {
+		n, e := nativeColumnGraphAssetReadCapacityWithCipherBound(read.database.ColumnAssetRootDir(), assetCipher, assetCipherBound, asset, func(n uint64) error {
 			if e := nativeTypedCheckedAdd(&n, charge); e != nil {
 				return e
 			}
@@ -235,7 +241,7 @@ func (c *Collection) openNativeColumnGraphPreparedSearch(opts VectorIndexSearchO
 	if err = operation.Resize(charge); err != nil {
 		return nil, response, fmt.Errorf("native prepared search norm setup admission bytes=%d: %w", charge, err)
 	}
-	def, graph, view, err := local.columnVectorGraphPhysicalRowReaderViewFromRecords(def, local.catalog, records, nil)
+	def, graph, view, err := local.columnVectorGraphPhysicalRowReaderViewFromRecordsWithCipher(def, local.catalog, records, nil, assetCipher, assetCipherBound, assetCipherStamp)
 	if err != nil {
 		return nil, response, err
 	}
@@ -390,6 +396,14 @@ func nativeColumnGraphFlatPackRetainedCharge(p *collectionVectorIndexPreparedSea
 // when selected data is raw. Keep the original full compressed-section envelope
 // and malformed dictionary census; entirely raw images need no decoder.
 func nativeColumnGraphAssetReadCapacity(root string, asset columnVectorIndexStateAssetSnapshot, admit func(uint64) error) (uint64, error) {
+	return nativeColumnGraphAssetReadCapacityWithCipherBound(root, nil, false, asset, admit)
+}
+
+func nativeColumnGraphAssetReadCapacityWithCipher(root string, cipher *crypto.FrameCipher, asset columnVectorIndexStateAssetSnapshot, admit func(uint64) error) (uint64, error) {
+	return nativeColumnGraphAssetReadCapacityWithCipherBound(root, cipher, true, asset, admit)
+}
+
+func nativeColumnGraphAssetReadCapacityWithCipherBound(root string, cipher *crypto.FrameCipher, cipherBound bool, asset columnVectorIndexStateAssetSnapshot, admit func(uint64) error) (uint64, error) {
 	if asset.Ref.Length <= 0 {
 		return 0, ErrVectorIndexSearchUnavailable
 	}
@@ -400,7 +414,7 @@ func nativeColumnGraphAssetReadCapacity(root string, asset columnVectorIndexStat
 	if err = admit(total); err != nil {
 		return 0, err
 	}
-	raw, err := readColumnPhysicalAssetFromManager(root, asset.Ref)
+	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(root, asset.Ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 	if err != nil {
 		return 0, err
 	}

@@ -177,46 +177,88 @@ func TestPreFilter_ReclaimsOversizedLUTBuffersAcrossSwappedParts(t *testing.T) {
 	}
 }
 
-// Regression test (#1904 / #1886): verify two-pass scatter does not allocate
-// w.l1Rec4Stage when the 64-row sample finds no consecutive duplicates.
+// Regression test (#1904 / #1886): verify two-pass scatter with no consecutive
+// duplicates uses a single lazy L1 stage buffer (4U64 packed-int32 stage for
+// int32-range payloads, 5U64 wide stage when sampled payloads exceed int32) with
+// exact oversizeMem accounting and zero duplicate staging allocations.
 func TestRadixTwoPassScatter_LazyL1Rec4StageNoConsecutiveDup(t *testing.T) {
 	ctx := context.Background()
 	const rows = 512
-	k0s := make([]int64, rows)
-	k1s := make([]int64, rows)
-	v0s := make([]int64, rows)
-	v1s := make([]int64, rows)
-	for i := 0; i < rows; i++ {
-		k0s[i] = int64(i * 7)
-		k1s[i] = int64(i * 13)
-		v0s[i] = 1
-		v1s[i] = 2
-	}
 	const numParts = 256
-	store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
-	defer store.Close()
 
-	var oversizeMem atomic.Int64
-	staging := acquireRadixPhase1Staging(numParts, 4096)
-	w := &radixPhase1Worker{
-		staging:     staging,
-		bufs:        staging.bufs,
-		counts:      staging.counts,
-		oversizeMem: &oversizeMem,
-		oversizeCap: 400 << 10,
-	}
-	defer w.release()
+	t.Run("int32_range_uses_compact_4u64_stage", func(t *testing.T) {
+		k0s := make([]int64, rows)
+		k1s := make([]int64, rows)
+		v0s := make([]int64, rows)
+		v1s := make([]int64, rows)
+		for i := 0; i < rows; i++ {
+			k0s[i] = int64(i * 7)
+			k1s[i] = int64(i * 13)
+			v0s[i] = 1
+			v1s[i] = 2
+		}
+		store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+		defer store.Close()
 
-	err := w.scatterDenseInt64Pair5U64RLE(ctx, k0s, k1s, v0s, v1s, 0, rows, 56, numParts, byte(0x80), store)
-	if err != nil {
-		t.Fatalf("scatterDenseInt64Pair5U64RLE: %v", err)
-	}
-	if len(w.l1StageWords) != 8192*5 {
-		t.Fatalf("expected l1StageWords to be used for 5U64 pair stage (%d words), got len=%d", 8192*5, len(w.l1StageWords))
-	}
-	if got := oversizeMem.Load(); got != 8192*5*8 {
-		t.Fatalf("expected exact 320KiB direct L1 pair stage charge, got %d", got)
-	}
+		var oversizeMem atomic.Int64
+		staging := acquireRadixPhase1Staging(numParts, 4096)
+		w := &radixPhase1Worker{
+			staging:     staging,
+			bufs:        staging.bufs,
+			counts:      staging.counts,
+			oversizeMem: &oversizeMem,
+			oversizeCap: 400 << 10,
+		}
+		defer w.release()
+
+		err := w.scatterDenseInt64Pair5U64RLE(ctx, k0s, k1s, v0s, v1s, 0, rows, 56, numParts, byte(0x80), store)
+		if err != nil {
+			t.Fatalf("scatterDenseInt64Pair5U64RLE: %v", err)
+		}
+		if len(w.l1StageWords) != 8192*4 {
+			t.Fatalf("expected l1StageWords to be used for packed 4U64 stage (%d words), got len=%d", 8192*4, len(w.l1StageWords))
+		}
+		if got := oversizeMem.Load(); got != 8192*4*8 {
+			t.Fatalf("expected exact 256KiB direct L1 rec4 stage charge, got %d", got)
+		}
+	})
+
+	t.Run("wide_int64_uses_5u64_stage", func(t *testing.T) {
+		k0s := make([]int64, rows)
+		k1s := make([]int64, rows)
+		v0s := make([]int64, rows)
+		v1s := make([]int64, rows)
+		for i := 0; i < rows; i++ {
+			k0s[i] = int64(i * 7)
+			k1s[i] = int64(i * 13)
+			v0s[i] = int64(math.MaxInt32) + int64(i+1)
+			v1s[i] = int64(math.MinInt32) - int64(i+1)
+		}
+		store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+		defer store.Close()
+
+		var oversizeMem atomic.Int64
+		staging := acquireRadixPhase1Staging(numParts, 4096)
+		w := &radixPhase1Worker{
+			staging:     staging,
+			bufs:        staging.bufs,
+			counts:      staging.counts,
+			oversizeMem: &oversizeMem,
+			oversizeCap: 400 << 10,
+		}
+		defer w.release()
+
+		err := w.scatterDenseInt64Pair5U64RLE(ctx, k0s, k1s, v0s, v1s, 0, rows, 56, numParts, byte(0x80), store)
+		if err != nil {
+			t.Fatalf("scatterDenseInt64Pair5U64RLE: %v", err)
+		}
+		if len(w.l1StageWords) != 8192*5 {
+			t.Fatalf("expected l1StageWords to be used for 5U64 pair stage (%d words), got len=%d", 8192*5, len(w.l1StageWords))
+		}
+		if got := oversizeMem.Load(); got != 8192*5*8 {
+			t.Fatalf("expected exact 320KiB direct L1 pair stage charge, got %d", got)
+		}
+	})
 }
 
 // Regression test (#1904 / #1886): verify mixed 36-byte inline NULL records and

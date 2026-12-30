@@ -542,6 +542,7 @@ func buildEmptyPartitionParentMemTable(meta collections.CollectionMeta, name, al
 	if docColIdx >= 0 {
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
+		tbl.markSyntheticDocSlot(docColIdx)
 	}
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	return tbl.cloneWithAlias(alias, name)
@@ -819,6 +820,7 @@ func execPartitionedInsertReturning(
 	qOpts query.QueryOptions,
 ) (driver.Rows, error) {
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 	_, parentMeta, ids, rowValues, batches, err := planPartitionedInsert(ctx, mgr, partMeta, stmt, selectColCount, params)
 	if err != nil {
 		return nil, err
@@ -988,6 +990,7 @@ func (c *sqlConn) execPartitionedInsertReturningInTx(
 	params []ParamValue,
 ) (driver.Rows, error) {
 	budget := newMemBudget(c.connector.cfg.queryOpts)
+	budget.needRawBSON = selectItemsNeedRawBSON(stmt.Returning)
 	_, parentMeta, ids, rowValues, batches, err := planPartitionedInsert(ctx, c.connector.mgr, partMeta, stmt, selectColCount, params)
 	if err != nil {
 		return nil, err
@@ -1283,6 +1286,7 @@ func preflightPartitionedUpdateNoMove(
 		captured = make([]preflightedPartitionChild, 0)
 	}
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(stmt.Assignments, stmt.Where, stmt.Returning)
 	for _, child := range children {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1857,6 +1861,7 @@ func captureChildUpdateForBeforeTriggers(
 	schema := meta.Options.RowSchema
 	childCol := openCollectionOptionalInTx(mgr, tx, childStmt.Table)
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(childStmt.Assignments, childStmt.Where, childStmt.Returning)
 	if childStmt.From != nil {
 		joinRes, err := evalMultiDMLJoin(ctx, mgr, childStmt.Table, childStmt.Alias, childStmt.From, childStmt.FromJoins, childStmt.Where, params, qOpts, budget, txLoadTable)
 		if err != nil {
@@ -2003,6 +2008,7 @@ func capturePartitionedUpdateForParentBeforeTriggers(
 		return pfMap, totalMatched, nil
 	}
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = dmlNeedsRawBSON(rewritten.Assignments, rewritten.Where, rewritten.Returning)
 	for _, child := range children {
 		childStmt := rewriteChildUpdateStmt(rewritten, child.Name)
 		meta, err := tx.Meta(child.Name)
@@ -2560,6 +2566,7 @@ func emptyPartitionReturningRows(
 	qOpts query.QueryOptions,
 ) (driver.Rows, error) {
 	budget := newMemBudget(qOpts)
+	budget.needRawBSON = selectItemsNeedRawBSON(returning)
 	src := buildEmptyReturningMemTable(parentMeta, table, DatabaseNameFromContext(ctx))
 	registerReturningTableAlias(src, alias)
 	src.sessionLookup = SessionParamLookupFromContext(ctx)

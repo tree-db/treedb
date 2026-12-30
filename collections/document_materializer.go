@@ -13,8 +13,13 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/workstats"
 )
 
@@ -46,6 +51,9 @@ type DocumentFetchOptions struct {
 	// to locate or point-fetch the visible row for a document. Typed-column part
 	// reconstruction uses the prepared read-view cache with verified reads.
 	ColumnAssetReadIntegrity ColumnAssetReadIntegrity
+	// maxReconstructBytes is an internal cap bounding JSON reconstruction output
+	// before allocation without bypassing the row-locator fast path.
+	maxReconstructBytes int64
 }
 
 // DocumentRowRef identifies a document row in a snapshot-bound typed-storage
@@ -193,7 +201,9 @@ type CollectionReadView struct {
 	assetClosedCounters             documentMaterializerAssetCounters
 	rowAssetReadCache               *columnPhysicalAssetReadCache
 	rowAssetReadIntegrity           ColumnAssetReadIntegrity
+	rowAssetCipherStamp             columnAssetCipherStamp
 	typedColumnAssetReadCache       *columnPhysicalAssetReadCache
+	typedColumnAssetCipherStamp     columnAssetCipherStamp
 	typedColumnReconstructionCache  *typedColumnPartReconstructionCache
 	columnSnapshotView              *columnPhysicalScanSnapshotView
 	preparedMaterializer            *columnPhysicalScanSnapshotView // immutable, fully validated publication metadata
@@ -261,7 +271,85 @@ func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([
 	return append(dst[:0], out...), format, true, nil
 }
 
+// GetIntoWithFormatBounded reads one document by primary ID into dst from this
+// view's pinned snapshot while enforcing RLS and bounding external value-log
+// decodes, inline/reconstructed reads, and TemplateV1 RLS materialization to
+// the caller's remaining live headroom.
+func (v *CollectionReadView) GetIntoWithFormatBounded(
+	documentID []byte,
+	dst []byte,
+	maxExternalDecodeBytes int64,
+	remainingLiveBytes func() (int64, error),
+) ([]byte, DocumentFormat, bool, error) {
+	if maxExternalDecodeBytes <= 0 && remainingLiveBytes == nil {
+		return v.GetIntoWithFormat(documentID, dst)
+	}
+	if v == nil || v.collection == nil {
+		return v.getIntoWithFormatUncheckedBounded(documentID, dst, maxExternalDecodeBytes, remainingLiveBytes, remainingLiveBytes, 0, nil)
+	}
+	policy := v.collection.RLSPolicy()
+	if !policy.Enabled || v.rlsBypass {
+		return v.getIntoWithFormatUncheckedBounded(documentID, dst, maxExternalDecodeBytes, remainingLiveBytes, remainingLiveBytes, 0, nil)
+	}
+	if !v.rlsEnforce {
+		return dst[:0], "", false, ErrRLSMissingPrincipal
+	}
+	out, format, found, err := v.getIntoWithFormatUncheckedBounded(documentID, nil, maxExternalDecodeBytes, remainingLiveBytes, remainingLiveBytes, 0, nil)
+	if err != nil || !found {
+		return dst[:0], format, found, err
+	}
+	var rlsMatCap int64
+	if remainingLiveBytes != nil && (hasTemplateV1Magic(out, templateV1StoredMagic) || hasTemplateV1Magic(out, templateV1InputMagic)) {
+		rem, remErr := remainingLiveBytes()
+		if remErr != nil {
+			return dst[:0], "", false, remErr
+		}
+		avail := rem - int64(len(out))
+		if avail <= 0 {
+			return dst[:0], "", false, ErrIndexedRawDocBudgetExceeded
+		}
+		rlsMatCap = avail
+	}
+	allowed, rlsErr := v.collection.CheckRLSReadBounded(v.rlsCtx, v.rlsPrincipal, policy, out, rlsMatCap)
+	if rlsErr != nil {
+		return dst[:0], format, false, rlsErr
+	}
+	if !allowed {
+		return dst[:0], format, false, nil
+	}
+	if cap(dst) >= len(out) {
+		return append(dst[:0], out...), format, true, nil
+	}
+	return out, format, true, nil
+}
+
 func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	return v.getIntoWithFormatUncheckedBounded(documentID, dst, 0, nil, nil, 0, nil)
+}
+
+func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(
+	documentID []byte,
+	dst []byte,
+	maxExternalDecodeBytes int64,
+	remainingExternalDecodeBytes func() (int64, error),
+	remainingInlineLiveBytes func() (int64, error),
+	maxReconstructBytes int64,
+	chargeLive func(int64) error,
+) ([]byte, DocumentFormat, bool, error) {
+	return v.getIntoWithFormatUncheckedBoundedWithInlineAdmit(documentID, dst, maxExternalDecodeBytes, remainingExternalDecodeBytes, remainingInlineLiveBytes, maxReconstructBytes, chargeLive, nil, nil)
+}
+
+func (v *CollectionReadView) getIntoWithFormatUncheckedBoundedWithInlineAdmit(
+	documentID []byte,
+	dst []byte,
+	maxExternalDecodeBytes int64,
+	remainingExternalDecodeBytes func() (int64, error),
+	remainingInlineLiveBytes func() (int64, error),
+	maxReconstructBytes int64,
+	chargeLive func(int64) error,
+	admitInlineLive func(int64) error,
+	admitValueLogScratch func(int64) error,
+) ([]byte, DocumentFormat, bool, error) {
 	if len(documentID) == 0 {
 		return dst[:0], "", false, errors.New("collections: document id cannot be empty")
 	}
@@ -272,7 +360,7 @@ func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst [
 		if columnStoreOmitPrimaryKeyIndex(v.nativeRead.meta) {
 			return dst[:0], "", false, ErrPrimaryKeyIndexOmitted
 		}
-		return v.nativeRead.getIntoWithFormat(documentID, dst)
+		return v.nativeRead.getIntoWithFormatBoundedWithInlineAdmit(documentID, dst, maxExternalDecodeBytes, remainingExternalDecodeBytes, remainingInlineLiveBytes, maxReconstructBytes, chargeLive, admitInlineLive)
 	}
 	if err := v.validateOpen(); err != nil {
 		return dst[:0], "", false, err
@@ -283,23 +371,168 @@ func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst [
 	endForegroundRead := v.beginForegroundRead()
 	defer endForegroundRead()
 	format := v.catalog.meta.Options.DocumentFormat
-	value, found, err := collectionGetAppendAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID, dst[:0])
-	if err != nil || !found {
-		return value, format, found, err
+	reconstruct := columnStoreCanReconstructDocument(v.catalog.meta)
+	var (
+		value              []byte
+		found              bool
+		err                error
+		preChargedRetained int64
+	)
+	if chargeLive != nil {
+		defer func() {
+			if preChargedRetained != 0 {
+				_ = chargeLive(-preChargedRetained)
+				preChargedRetained = 0
+			}
+		}()
 	}
-	if !columnStoreCanReconstructDocument(v.catalog.meta) {
+	if maxExternalDecodeBytes > 0 || remainingExternalDecodeBytes != nil || remainingInlineLiveBytes != nil || admitInlineLive != nil || admitValueLogScratch != nil || (reconstruct && chargeLive != nil) {
+		entry, _, eErr := collectionGetEntryAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID)
+		if eErr != nil {
+			if errors.Is(eErr, tree.ErrKeyNotFound) {
+				return dst[:0], format, false, nil
+			}
+			return dst[:0], format, false, eErr
+		}
+		if entry.Flags&node.FlagTombstone != 0 {
+			return dst[:0], format, false, nil
+		}
+		if entry.Flags&node.FlagPointer != 0 {
+			extCap := maxExternalDecodeBytes
+			if remainingExternalDecodeBytes != nil {
+				rem, remErr := remainingExternalDecodeBytes()
+				if remErr != nil {
+					return dst[:0], format, false, remErr
+				}
+				if rem <= 0 {
+					return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+				}
+				if extCap <= 0 || rem < extCap {
+					extCap = rem
+				}
+			}
+			ptr := entry.ValuePtr
+			var admitScratch func(int64) error
+			if page.ValuePtrIsGrouped(ptr) && admitValueLogScratch != nil {
+				admitScratch = admitValueLogScratch
+			}
+			if extCap > 0 || admitScratch != nil {
+				value, err = readLegacyValueLogPointerBoundedWithScratch(v.snapshot, ptr, dst[:0], extCap, admitScratch)
+			} else {
+				value, err = v.collection.db.ReadValueLogRecordAppend(ptr, dst[:0])
+			}
+			if err != nil {
+				return dst[:0], format, false, err
+			}
+			found = true
+		} else {
+			inlineLen := int64(len(entry.Value))
+			if remainingInlineLiveBytes != nil {
+				rem, remErr := remainingInlineLiveBytes()
+				if remErr != nil {
+					return dst[:0], format, false, remErr
+				}
+				if inlineLen > rem {
+					return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+				}
+			}
+			if !reconstruct && admitInlineLive != nil && inlineLen > 0 {
+				if aErr := admitInlineLive(inlineLen); aErr != nil {
+					return dst[:0], format, false, aErr
+				}
+			} else if reconstruct && chargeLive != nil && inlineLen > 0 {
+				if cErr := chargeLive(inlineLen); cErr != nil {
+					return dst[:0], format, false, cErr
+				}
+				preChargedRetained = inlineLen
+			}
+			value = append(dst[:0], entry.Value...)
+			found = true
+		}
+	} else {
+		value, found, err = collectionGetAppendAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID, dst[:0])
+		if err != nil || !found {
+			return value, format, found, err
+		}
+	}
+	if !reconstruct {
 		return value, format, true, nil
+	}
+	// Account for retained payload bytes while both retained and reconstructed
+	// buffers are live, keeping maxReconstructBytes (e.g. MaxRawDocBytes) separate.
+	retLen := int64(len(value))
+	retCharged := preChargedRetained
+	if chargeLive != nil && retCharged == 0 && retLen > 0 {
+		if cErr := chargeLive(retLen); cErr != nil {
+			return dst[:0], format, false, cErr
+		}
+		preChargedRetained = retLen
+		retCharged = retLen
+	}
+	maxOutputBytes := maxReconstructBytes
+	maxBlockDecodeBytes := maxExternalDecodeBytes
+	reconRemFn := remainingExternalDecodeBytes
+	if reconRemFn == nil {
+		reconRemFn = remainingInlineLiveBytes
+	}
+	if reconRemFn != nil {
+		rem, remErr := reconRemFn()
+		if remErr != nil {
+			return dst[:0], format, false, remErr
+		}
+		avail := rem
+		if retCharged == 0 {
+			avail -= retLen
+		}
+		if avail <= 0 {
+			return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+		}
+		if maxOutputBytes <= 0 || avail < maxOutputBytes {
+			maxOutputBytes = avail
+		}
+		// Only live-memory/decode headroom (remainingExternalDecodeBytes)
+		// bounds shared semantic-stream storage blocks; keep returned-row
+		// output caps (maxReconstructBytes / remainingInlineLiveBytes) separate.
+		if remainingExternalDecodeBytes != nil && (maxBlockDecodeBytes <= 0 || avail < maxBlockDecodeBytes) {
+			maxBlockDecodeBytes = avail
+		}
 	}
 	var reconstructed []byte
 	if v.catalog.rootID(collectionColumnRowLocatorRootName(v.catalog.meta.Name)) != 0 && !nativeSourceImportMetaV2(v.catalog.meta) {
-		reconstructed, err = v.materializeRetainedTypedDocument(documentID, value)
+		reconstructed, err = v.materializeRetainedTypedDocumentBoundedWithScratch(documentID, value, maxOutputBytes, maxBlockDecodeBytes, admitValueLogScratch)
 	} else {
-		reconstructed, err = v.collection.reconstructColumnDocumentAtSnapshot(v.snapshot, v.catalog, documentID, value)
+		reconstructed, err = v.collection.reconstructColumnDocumentAtSnapshotBoundedWithScratch(v.snapshot, v.catalog, documentID, value, maxOutputBytes, maxBlockDecodeBytes, admitValueLogScratch)
 	}
 	if err != nil {
 		return dst[:0], format, false, err
 	}
-	return append(dst[:0], reconstructed...), format, true, nil
+	// Both reconstruction helpers already return owned bytes; reuse dst only
+	// when its existing capacity fits without allocating a second full copy.
+	if cap(dst) >= len(reconstructed) {
+		return append(dst[:0], reconstructed...), format, true, nil
+	}
+	return reconstructed, format, true, nil
+}
+
+// readLegacyValueLogPointerBounded resolves ptr from the pinned snapshot segment
+// while enforcing maxDecodeBytes BEFORE decompressing or expanding templates.
+func readLegacyValueLogPointerBounded(snap *backenddb.Snapshot, ptr page.ValuePtr, dst []byte, maxDecodeBytes int64) ([]byte, error) {
+	return readLegacyValueLogPointerBoundedWithScratch(snap, ptr, dst, maxDecodeBytes, nil)
+}
+
+func readLegacyValueLogPointerBoundedWithScratch(snap *backenddb.Snapshot, ptr page.ValuePtr, dst []byte, maxDecodeBytes int64, admitScratch func(int64) error) ([]byte, error) {
+	f, _, pinErr := snap.PinnedValueLogSegment(ptr.FileID)
+	if pinErr != nil {
+		return nil, pinErr
+	}
+	if f == nil {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	val, err := f.ReadAppendBoundedWithScratchAdmit(ptr, true, dst, maxDecodeBytes, admitScratch)
+	if errors.Is(err, valuelog.ErrCOWReadCapacity) {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	return val, err
 }
 
 // VisitIndexValueIDs visits every ID equal to value in the captured scalar
@@ -790,7 +1023,24 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 	if err != nil {
 		return err
 	}
-	if v.rowAssetReadCache != nil && v.rowAssetReadIntegrity == rowIntegrity && v.rowAssetReadCache.namespace == namespace {
+	var (
+		handleCipher      *crypto.FrameCipher
+		handleCipherBound bool
+		cipherStamp       columnAssetCipherStamp
+	)
+	if v.typedGraphOwner != nil &&
+		v.typedGraphOwner.overlay != nil &&
+		v.typedGraphOwner.overlay.base != nil &&
+		v.typedGraphOwner.overlay.base.reader != nil &&
+		v.typedGraphOwner.overlay.base.reader.cipherBound {
+		reader := v.typedGraphOwner.overlay.base.reader
+		handleCipher = reader.cipher
+		handleCipherBound = reader.cipherBound
+		cipherStamp = reader.cipherStamp
+	} else {
+		handleCipher, handleCipherBound, cipherStamp = resolveHandleColumnAssetCipherWithStamp(v.collection.db)
+	}
+	if v.rowAssetReadCache != nil && v.rowAssetReadIntegrity == rowIntegrity && v.rowAssetReadCache.namespace == namespace && v.rowAssetCipherStamp == cipherStamp {
 		if err := v.rowAssetReadCache.useServingSourceAccess(servingAccess); err != nil {
 			return err
 		}
@@ -807,6 +1057,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		if err != nil {
 			return err
 		}
+		readCache.setCipherBound(handleCipher, handleCipherBound)
 		readCache.operationLocal = v.collection.nativeOperationLocalReads
 		readCache.returnViews = true
 		readCache.forceReadAtFallback = v.forceAssetReadAtFallbackForTest
@@ -821,8 +1072,9 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		}
 		v.rowAssetReadCache = &readCache
 		v.rowAssetReadIntegrity = rowIntegrity
+		v.rowAssetCipherStamp = cipherStamp
 	}
-	if v.typedColumnAssetReadCache != nil && v.typedColumnAssetReadCache.namespace == namespace {
+	if v.typedColumnAssetReadCache != nil && v.typedColumnAssetReadCache.namespace == namespace && v.typedColumnAssetCipherStamp == cipherStamp {
 		if err := v.typedColumnAssetReadCache.useServingSourceAccess(servingAccess); err != nil {
 			return err
 		}
@@ -839,6 +1091,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 		if err != nil {
 			return err
 		}
+		readCache.setCipherBound(handleCipher, handleCipherBound)
 		readCache.operationLocal = v.collection.nativeOperationLocalReads
 		readCache.returnViews = true
 		readCache.forceReadAtFallback = v.forceAssetReadAtFallbackForTest
@@ -852,6 +1105,7 @@ func (v *CollectionReadView) ensureAssetReadCaches(cfg ColumnStoreConfig, rowInt
 			return err
 		}
 		v.typedColumnAssetReadCache = &readCache
+		v.typedColumnAssetCipherStamp = cipherStamp
 	}
 	return nil
 }
@@ -2200,9 +2454,14 @@ func (v *CollectionReadView) fetchColumnStoreDocumentsByRowRef(response Document
 		}
 		var document []byte
 		if v.singleRowRetainedObj != nil && len(out.Results) == 1 && cfg.Reconstruction == ColumnReconstructionRetainedPayloadAndColumns {
-			documentArena, document, err = reconstructColumnJSONDocumentFromObjectProjectedInto(documentArena, len(documentArena), cfg, v.singleRowRetainedObj, fullValues, projection, &out.Stats)
+			if opts.maxReconstructBytes > 0 && !projection.active() {
+				if err := columnDeclaredValuesMinJSONBytes(cfg, fullValues, opts.maxReconstructBytes); err != nil {
+					return out, err
+				}
+			}
+			documentArena, document, err = reconstructColumnJSONDocumentFromObjectProjectedIntoBounded(documentArena, len(documentArena), cfg, v.singleRowRetainedObj, fullValues, projection, &out.Stats, opts.maxReconstructBytes)
 		} else {
-			documentArena, document, err = reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolver(documentArena, cfg, retained[i], row, fullValues, projection, &out.Stats, retainedTemplateResolver)
+			documentArena, document, err = reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolverBounded(documentArena, cfg, retained[i], row, fullValues, projection, &out.Stats, retainedTemplateResolver, opts.maxReconstructBytes)
 		}
 		if err != nil {
 			return out, err
@@ -2257,6 +2516,14 @@ func (v *CollectionReadView) fetchColumnStoreDocumentsByID(response DocumentFetc
 // when the caller has already read the primary payload on the same snapshot.
 // The result owns its bytes; the input ID and payload are borrowed for this call.
 func (v *CollectionReadView) materializeRetainedTypedDocument(id, retained []byte) (document []byte, err error) {
+	return v.materializeRetainedTypedDocumentBounded(id, retained, 0, 0)
+}
+
+func (v *CollectionReadView) materializeRetainedTypedDocumentBounded(id, retained []byte, maxOutputBytes, maxBlockDecodeBytes int64) (document []byte, err error) {
+	return v.materializeRetainedTypedDocumentBoundedWithScratch(id, retained, maxOutputBytes, maxBlockDecodeBytes, nil)
+}
+
+func (v *CollectionReadView) materializeRetainedTypedDocumentBoundedWithScratch(id, retained []byte, maxOutputBytes, maxBlockDecodeBytes int64, admitScratch func(int64) error) (document []byte, err error) {
 	workstats.Output.Materialization.Attempts.Add(1)
 	var response DocumentFetchResponse
 	defer func() {
@@ -2270,7 +2537,7 @@ func (v *CollectionReadView) materializeRetainedTypedDocument(id, retained []byt
 	}
 	if v.catalog.rootID(collectionColumnRowLocatorRootName(v.catalog.meta.Name)) == 0 || v.catalog.meta.Options.ColumnStore.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
 		var diag columnDocumentReconstructionDiagnostics
-		document, diag, err = v.collection.reconstructColumnDocumentAtSnapshotWithDiagnostics(v.snapshot, v.catalog, id, retained)
+		document, diag, err = v.collection.reconstructColumnDocumentAtSnapshotWithDiagnosticsBoundedWithScratch(v.snapshot, v.catalog, id, retained, nil, maxOutputBytes, maxBlockDecodeBytes, admitScratch)
 		response.Stats.DocumentsRequested = 1
 		response.Stats.VisibilityRows = uint64(diag.VisibilityRows)
 		response.Stats.VisibilityPhysicalBytes = diag.PhysicalBytesScanned
@@ -2289,7 +2556,7 @@ func (v *CollectionReadView) materializeRetainedTypedDocument(id, retained []byt
 	if columnStoreRetainedPayloadUsesSemanticStreamV1(v.catalog.meta.Options.ColumnStore) {
 		cfg := *v.catalog.meta.Options.ColumnStore
 		if cfg.Reconstruction == ColumnReconstructionRetainedPayloadAndColumns {
-			retainedObj, ok, err := resolveColumnRetainedPayloadObjectAtSnapshot(v.snapshot, v.catalog, cfg, retained)
+			retainedObj, ok, err := resolveColumnRetainedPayloadObjectAtSnapshotBoundedWithScratch(v.snapshot, v.catalog, cfg, retained, maxBlockDecodeBytes, admitScratch)
 			if err != nil {
 				return nil, err
 			}
@@ -2301,10 +2568,15 @@ func (v *CollectionReadView) materializeRetainedTypedDocument(id, retained []byt
 				}()
 			}
 		} else {
-			retained, err = resolveColumnRetainedPayloadAtSnapshot(v.snapshot, v.catalog, cfg, retained)
+			retained, err = resolveColumnRetainedPayloadAtSnapshotBoundedWithScratch(v.snapshot, v.catalog, cfg, retained, maxBlockDecodeBytes, admitScratch)
 			if err != nil {
 				return nil, err
 			}
+		}
+	}
+	if maxOutputBytes > 0 && hasTemplateV1Magic(retained, templateV1StoredMagic) {
+		if _, err := templateV1StoredDocumentJSONLen(retained, columnRetainedPayloadTemplateResolver(v.snapshot, v.catalog), maxOutputBytes); err != nil {
+			return nil, err
 		}
 	}
 	results := [1]DocumentFetchResult{{ID: id, Found: true}}
@@ -2312,7 +2584,7 @@ func (v *CollectionReadView) materializeRetainedTypedDocument(id, retained []byt
 	payloads := [1][]byte{retained}
 	response.Results = results[:]
 	response.Stats.DocumentsRequested = 1
-	response, err = v.fetchColumnStoreDocumentsByID(response, ids[:], payloads[:], nil, DocumentFetchOptions{}, nil)
+	response, err = v.fetchColumnStoreDocumentsByID(response, ids[:], payloads[:], nil, DocumentFetchOptions{maxReconstructBytes: maxOutputBytes}, nil)
 	if err != nil {
 		return nil, err
 	}

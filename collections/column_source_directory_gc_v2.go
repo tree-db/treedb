@@ -94,7 +94,7 @@ func (c *Collection) prepareColumnSourceDirectoryReachabilityAtSnapshotV2(ctx co
 	if !ok {
 		return view, backenddb.ErrClosed
 	}
-	view = columnPhysicalScanSnapshotView{CollectionName: catalog.meta.Name, Catalog: catalog, Config: columnStoreRowAssetConfig(cfg), FullConfig: cfg, ColumnStoreEnabled: true, CommitSeq: state.CommitSeq, SystemRoot: state.SystemRootPageID, ColumnAssetRootDir: c.db.ColumnAssetRootDir(), AssetNamespace: cfg.AssetManager.Namespace, snapshot: snap}
+	view = columnPhysicalScanSnapshotView{CollectionName: catalog.meta.Name, Catalog: catalog, Config: columnStoreRowAssetConfig(cfg), FullConfig: cfg, ColumnStoreEnabled: true, CommitSeq: state.CommitSeq, SystemRoot: state.SystemRootPageID, ColumnAssetRootDir: c.db.ColumnAssetRootDir(), AssetNamespace: cfg.AssetManager.Namespace, cipher: handleColumnAssetCipher(c.db), cipherBound: true, snapshot: snap}
 	view.Diagnostics = columnPhysicalScanDiagnostics{ManifestRoot: root, ManifestRootName: collectionColumnManifestRootName(catalog.meta.Name), ManifestGeneration: header.Generation, ActiveManifestChecksum: cfg.ActiveManifest.Checksum, RecoveryManifestGeneration: header.Generation, RecoveryManifestChecksum: cfg.RecoveryAuthoritativeManifest.Checksum, AppliedCommandLSN: header.AppliedCommandLSN}
 	records, size := 1, int64(len(columnSourceDirectoryHeaderKeyV2)+len(entry.Value))
 	if size > maxBytes {

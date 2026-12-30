@@ -221,7 +221,7 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		stats.BytesReclaimable += reclaimable
 	}
 	stats.RefsEligible = len(refs)
-	encryptedRoot := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
+	encryptedRoot := handleColumnAssetCipher(c.db) != nil
 	var bytesToCopy int64
 	for _, ref := range refs {
 		bytesToCopy += ref.Length
@@ -339,8 +339,7 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 	}
 
 	baseRecords := slices.Clone(state.records)
-	encrypted := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
-	patchedRecords, patched, err := patchColumnAssetRewriteManifestRecordsWithMode(state.records, remap.byOldRef, state.cfg.AssetManager.Namespace, true, encrypted)
+	patchedRecords, patched, err := patchColumnAssetRewriteManifestRecordsWithMode(state.records, remap.byOldRef, state.cfg.AssetManager.Namespace, true, remap.wroteEncrypted)
 	if err != nil {
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		return stats, err
@@ -455,6 +454,7 @@ type columnAssetRewriteCopyResult struct {
 	newRefs              []ColumnAssetRef
 	byOldRef             map[ColumnAssetRef]ColumnAssetRef
 	segmentFileID        uint32
+	wroteEncrypted       bool
 	stableResources      *rootpublication.StableResourceSet
 	stableSegments       uint64
 	stableDescriptors    uint64
@@ -537,10 +537,12 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 	if err := validateColumnAssetRewriteRefKinds(refs); err != nil {
 		return columnAssetRewriteCopyResult{}, err
 	}
+	readCipher, writeCipher, cipherBound, _ := resolveHandleColumnAssetPolicyWithStamp(c.db)
 	readCache, err := newColumnPhysicalAssetReadCache(c.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace)
 	if err != nil {
 		return columnAssetRewriteCopyResult{}, err
 	}
+	readCache.setCipherBound(readCipher, cipherBound)
 	defer func() { _ = readCache.close() }()
 	appender, err := newNextColumnPhysicalAssetSegmentAppenderWithStableResources(
 		c.db.ColumnAssetRootDir(), cfg, c.db.StableResourceIdentityPinRegistry(),
@@ -548,6 +550,7 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 	if err != nil {
 		return columnAssetRewriteCopyResult{}, err
 	}
+	appender.setCipherBound(writeCipher, cipherBound)
 	closed := false
 	defer func() {
 		if closed {
@@ -555,13 +558,14 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 		}
 		retErr = errors.Join(retErr, cleanupColumnAssetRewriteOpenAppender(appender))
 	}()
+	wroteEncrypted := writeCipher != nil
 	out = columnAssetRewriteCopyResult{
-		oldRefs:       make([]ColumnAssetRef, 0, len(refs)),
-		newRefs:       make([]ColumnAssetRef, 0, len(refs)),
-		byOldRef:      make(map[ColumnAssetRef]ColumnAssetRef, len(refs)),
-		segmentFileID: appender.fileID,
+		oldRefs:        make([]ColumnAssetRef, 0, len(refs)),
+		newRefs:        make([]ColumnAssetRef, 0, len(refs)),
+		byOldRef:       make(map[ColumnAssetRef]ColumnAssetRef, len(refs)),
+		segmentFileID:  appender.fileID,
+		wroteEncrypted: wroteEncrypted,
 	}
-	encrypted := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
 	var rawScratch []byte
 	for _, oldRef := range refs {
 		if err := ctx.Err(); err != nil {
@@ -585,13 +589,15 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 		if err != nil {
 			return columnAssetRewriteCopyResult{}, err
 		}
-		if !columnAssetRewriteSameLogicalRefWithMode(oldRef, newRef, encrypted) {
+		if !columnAssetRewriteSameLogicalRefWithMode(oldRef, newRef, wroteEncrypted) {
 			return columnAssetRewriteCopyResult{}, fmt.Errorf("collections: column asset rewrite copied ref %+v to non-equivalent ref %+v", oldRef, newRef)
 		}
-		if encrypted {
+		if wroteEncrypted {
 			if !columnAssetMatchesDecryptedRefLen(int64(len(raw)), oldRef) || int64(len(raw))+columnAssetEncryptedOverhead != newRef.Length {
 				return columnAssetRewriteCopyResult{}, fmt.Errorf("collections: column asset rewrite copied encrypted ref %+v (plain_len=%d) to length-mismatched ref %+v", oldRef, len(raw), newRef)
 			}
+		} else if int64(len(raw)) != newRef.Length {
+			return columnAssetRewriteCopyResult{}, fmt.Errorf("collections: column asset rewrite copied plaintext ref %+v (plain_len=%d) to length-mismatched ref %+v", oldRef, len(raw), newRef)
 		}
 		out.oldRefs = append(out.oldRefs, oldRef)
 		out.newRefs = append(out.newRefs, newRef)
@@ -1097,6 +1103,14 @@ func (c *Collection) columnAssetRewriteRootDescriptorPreflight(state columnAsset
 }
 
 func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMeta(baseMeta, updatedMeta CollectionMeta, expectedCommitSeq, expectedSystemRoot uint64, rootNames []string, baseRootIDs map[string]uint64, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+	return c.buildColumnAssetRewriteSystemDeltaIteratorForMetaWithSummaryRefresh(baseMeta, updatedMeta, expectedCommitSeq, expectedSystemRoot, rootNames, baseRootIDs, rootIDs, true)
+}
+
+func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMetaNoSummaryRefresh(baseMeta, updatedMeta CollectionMeta, expectedCommitSeq, expectedSystemRoot uint64, rootNames []string, baseRootIDs map[string]uint64, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+	return c.buildColumnAssetRewriteSystemDeltaIteratorForMetaWithSummaryRefresh(baseMeta, updatedMeta, expectedCommitSeq, expectedSystemRoot, rootNames, baseRootIDs, rootIDs, false)
+}
+
+func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMetaWithSummaryRefresh(baseMeta, updatedMeta CollectionMeta, expectedCommitSeq, expectedSystemRoot uint64, rootNames []string, baseRootIDs map[string]uint64, rootIDs []uint64, refreshGenSummary bool) (iterator.UnsafeIterator, error) {
 	if len(rootIDs) != len(rootNames) {
 		return nil, unexpectedOrderedRootCountError(baseMeta.Name, len(rootNames), len(rootIDs))
 	}
@@ -1114,6 +1128,12 @@ func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMeta(baseMeta,
 			return nil, fmt.Errorf("collections: ordered root publish returned zero root for %q", rootName)
 		}
 		updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
+	}
+	if refreshGenSummary {
+		if cs := updatedMeta.Options.ColumnStore; cs != nil && cs.Enabled && cs.PhysicalMutationParts == 0 && cs.ActiveManifest != nil && cs.ActiveManifest.Generation != 0 && cs.ActiveManifest.Checksum != 0 {
+			c.pendingGenSummaryGen.Store(cs.ActiveManifest.Generation)
+			c.pendingGenSummaryChecksum.Store(cs.ActiveManifest.Checksum)
+		}
 	}
 	return buildSystemDeltaIterator(updates)
 }

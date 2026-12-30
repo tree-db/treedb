@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
 )
@@ -1724,6 +1726,113 @@ func TestTieredCompactSinglePassReclaimsSupersededL0Segments(t *testing.T) {
 		if getErr != nil || len(doc) == 0 {
 			t.Fatalf("Get(%s) after reopen: len=%d err=%v", id, len(doc), getErr)
 		}
+	}
+}
+
+func TestInspectTypedColumnPartMetadataNativeTypedCollection(t *testing.T) {
+	if !ordinaryColumnStableAuthorityEnabled() {
+		t.Skip("stable relative namespace unavailable")
+	}
+	opts := nativeTypedGroupOptions(t.TempDir())
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() {
+		if closeErr := owner.Close(); closeErr != nil {
+			t.Errorf("owner.Close: %v", closeErr)
+		}
+	}()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() {
+		if closeErr := mgr.Close(); closeErr != nil {
+			t.Errorf("mgr.Close: %v", closeErr)
+		}
+	}()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "native_meta_docs",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadFull,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+				Columns: []ColumnStoreColumn{
+					{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("native_meta_docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if col.nativeJSON == nil || col.db != nil {
+		t.Fatalf("expected native typed collection with nativeJSON!=nil and db==nil, got nativeJSON=%v db=%v", col.nativeJSON != nil, col.db != nil)
+	}
+	ids := [][]byte{[]byte("d1"), []byte("d2"), []byte("d3"), []byte("d4")}
+	docs := [][]byte{
+		[]byte(`{"ts":10}`),
+		[]byte(`{"ts":20}`),
+		[]byte(`{"ts":30}`),
+		[]byte(`{"ts":40}`),
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	ids2 := [][]byte{[]byte("d5"), []byte("d6")}
+	docs2 := [][]byte{[]byte(`{"ts":50}`), []byte(`{"ts":60}`)}
+	if _, err := col.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("InsertBatch(2): %v", err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(2): %v", err)
+	}
+	captureBudget := func() memtable.COWStats {
+		t.Helper()
+		r, capErr := col.nativeJSON.Capture(col.name)
+		if capErr != nil {
+			t.Fatalf("Capture: %v", capErr)
+		}
+		stats := r.capture.NativeAllocator().(interface{ Stats() memtable.COWStats }).Stats()
+		_ = r.Close()
+		return stats
+	}
+	beforeStats := captureBudget()
+	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(native): %v", err)
+	}
+	if len(parts) < 2 {
+		t.Fatalf("expected at least two typed-column part metadata summaries, got %d (%+v)", len(parts), parts)
+	}
+	var totalRows int
+	for _, part := range parts {
+		totalRows += part.Rows
+	}
+	if totalRows != len(ids)+len(ids2) {
+		t.Fatalf("total rows=%d want %d (parts=%+v)", totalRows, len(ids)+len(ids2), parts)
+	}
+	if afterStats := captureBudget(); afterStats.ExternalLeases != beforeStats.ExternalLeases || afterStats.ReservedBytes != beforeStats.ReservedBytes {
+		t.Fatalf("expected native allocator leases/reserved restored after InspectTypedColumnPartMetadata: before=%+v after=%+v", beforeStats, afterStats)
+	}
+	// Verify close() clears active single-slot reader state so FileID switches
+	// do not leave stale fileID or open segment handles behind.
+	rc := columnPhysicalAssetReadCache{fileID: 42}
+	if err := rc.close(); err != nil {
+		t.Fatalf("readCache.close: %v", err)
+	}
+	if rc.fileID != 0 || rc.file != nil || len(rc.files) != 0 {
+		t.Fatalf("expected close() to clear fileID/file/files, got fileID=%d file=%v files=%d", rc.fileID, rc.file, len(rc.files))
 	}
 }
 

@@ -289,6 +289,7 @@ const (
 	ColumnPartImageSectionAggregateMetadata ColumnPartImageSectionKind = "aggregate_metadata"
 	ColumnPartImageSectionColumnStats       ColumnPartImageSectionKind = "column_stats"
 	ColumnPartImageSectionPruningMetadata   ColumnPartImageSectionKind = "pruning_metadata"
+	ColumnPartImageSectionDictLengths       ColumnPartImageSectionKind = "part_dict_lengths"
 	ColumnPartImageSectionDictionaries      ColumnPartImageSectionKind = "dictionaries"
 	ColumnPartImageSectionLayoutContract    ColumnPartImageSectionKind = "layout_contract"
 	ColumnPartImageSectionColumnData        ColumnPartImageSectionKind = "column_data"
@@ -358,7 +359,13 @@ type ColumnPartImageOptions struct {
 	// AllowFSSTDictionaries enables emitting DICT v2 per-column dictionary
 	// blocks using dictionaryIndexedFlagFSST (1 << 2). Defaults to false in
 	// CP8 until all direct DICT v2 parsers (CP9b) support the flag.
-	AllowFSSTDictionaries                bool
+	AllowFSSTDictionaries bool
+	// DisableLayoutContractV4 forces emitting legacy ColumnPartLayoutContract
+	// format v3 instead of the default format v4 (which adds ColumnStats +
+	// DictLengths/DictLengthsIndex section descriptors and per-block
+	// PayloadCRC32 in the existing 88-byte block slot). Intended only for
+	// backward-compatibility tests.
+	DisableLayoutContractV4              bool
 	PruningMetadataSectionCompression    Compression
 	PruningMetadataSectionCompressionSet bool
 	// EncodeWorkers bounds intra-part parallel dictionary/section encoding
@@ -995,6 +1002,9 @@ func (b *columnPartImageBuilder) encodeSectionsForPrepare() error {
 	if err := b.addPruningMetadataSectionRecordingOffsets(); err != nil {
 		return err
 	}
+	if err := b.addDictLengthsSection(); err != nil {
+		return err
+	}
 	if err := b.addDictionarySection(); err != nil {
 		return err
 	}
@@ -1051,6 +1061,9 @@ func (b *columnPartImageBuilder) encodeSections() error {
 		return err
 	}
 	if err := b.addPruningMetadataSection(); err != nil {
+		return err
+	}
+	if err := b.addDictLengthsSection(); err != nil {
 		return err
 	}
 	if err := b.addDictionarySection(); err != nil {
@@ -2007,6 +2020,7 @@ type dictCandidateSpec struct {
 	codec     Compression
 	zstdLevel compresspolicy.ZSTDLevelHint
 	storedLen int
+	rawLen    int
 }
 
 const (
@@ -2137,6 +2151,8 @@ func competeDictCandidateSubset(
 	dataClass := compresspolicy.ColumnarDataClassForBlock(compresspolicy.ColumnarBlockDictionary, denseRawLen)
 	isLargeDict := dataClass == compresspolicy.ColumnarClassLargeDictionary &&
 		denseRawLen >= compresspolicy.DefaultColumnarBalancedLargeBlockBytes
+	balProfile, _ := compresspolicy.ResolveBalanceObjective(intent, compresspolicy.SectionRoleFullDictionary)
+	liftOverMinLZCapReadAmp := false
 	var obsBuf [8]compresspolicy.CandidateObservation
 	obsList := obsBuf[:0]
 	var mapBuf [8]int
@@ -2158,6 +2174,13 @@ func competeDictCandidateSubset(
 			SampleCount:        1,
 		}
 		if isLargeDict && c.codec == CompressionZSTD {
+			candRawLen := c.rawLen
+			if candRawLen <= 0 {
+				candRawLen = denseRawLen
+			}
+			if allowOverMinLZCapDictZSTDReadAmp(candRawLen, intent, balProfile, lim) {
+				liftOverMinLZCapReadAmp = true
+			}
 			obs.ReadAmpFactor = compresspolicy.DefaultLargeDictReadAmpFactor
 		}
 		obsList = append(obsList, obs)
@@ -2165,6 +2188,9 @@ func competeDictCandidateSubset(
 	}
 	if len(obsList) == 0 {
 		return -1, false
+	}
+	if liftOverMinLZCapReadAmp && lim.MaxReadAmpFactor < compresspolicy.DefaultMaxColdReadAmpFactor {
+		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
 	}
 	res, _, err := competeColumnarWithProfile(intent, compresspolicy.SectionRoleFullDictionary, denseRawLen, dataClass, lim, obsList)
 	if err != nil || res.WinnerIndex < 0 {
@@ -2511,6 +2537,7 @@ func (b *columnPartImageBuilder) encodeOneIndexedDictionaryColumn(
 				codec:     denseSelected.section.Compression,
 				zstdLevel: effectiveDictZSTDLevel(useAuto, denseSelected.section.Compression, denseZSTDLevel, denseRawSize, b.opts),
 				storedLen: len(denseSelected.data),
+				rawLen:    denseRawSize,
 			})
 			repSels = append(repSels, denseSelected)
 			repRawLens = append(repRawLens, uint64(denseRawSize))
@@ -2528,6 +2555,7 @@ func (b *columnPartImageBuilder) encodeOneIndexedDictionaryColumn(
 					codec:     frontSelected.section.Compression,
 					zstdLevel: effectiveDictZSTDLevel(useAuto, frontSelected.section.Compression, frontZSTDLevel, denseRawSize, b.opts),
 					storedLen: len(frontSelected.data),
+					rawLen:    len(scratch.frontScratch),
 				})
 				repSels = append(repSels, frontSelected)
 				repRawLens = append(repRawLens, uint64(len(scratch.frontScratch)))
@@ -2546,6 +2574,7 @@ func (b *columnPartImageBuilder) encodeOneIndexedDictionaryColumn(
 					codec:     fsstSelected.section.Compression,
 					zstdLevel: effectiveDictZSTDLevel(useAuto, fsstSelected.section.Compression, fsstZSTDLevel, denseRawSize, b.opts),
 					storedLen: len(fsstSelected.data),
+					rawLen:    len(scratch.fsstScratch),
 				})
 				repSels = append(repSels, fsstSelected)
 				repRawLens = append(repRawLens, uint64(len(scratch.fsstScratch)))
@@ -2922,7 +2951,7 @@ func (b *columnPartImageBuilder) addLayoutContractSection() error {
 	}
 	insert := len(b.sections)
 	for i, existing := range b.sections {
-		if existing.section.Kind == ColumnPartImageSectionDictionaries || existing.section.Kind == ColumnPartImageSectionColumnData {
+		if existing.section.Kind == ColumnPartImageSectionDictLengths || existing.section.Kind == ColumnPartImageSectionDictionaries || existing.section.Kind == ColumnPartImageSectionColumnData {
 			insert = i
 			break
 		}
@@ -3555,6 +3584,7 @@ var columnPartImageSectionCodes = []columnPartImageSectionCode{
 	{kind: ColumnPartImageSectionPruningMetadata, kindCode: 11, category: ColumnPartImageCategoryPruningMetadata, categoryCode: 11},
 	{kind: ColumnPartImageSectionColumnOffsets, kindCode: 12, category: ColumnPartImageCategoryDeclaredColumnOffsets, categoryCode: 12},
 	{kind: ColumnPartImageSectionColumnValues, kindCode: 13, category: ColumnPartImageCategoryDeclaredColumnValues, categoryCode: 13},
+	{kind: ColumnPartImageSectionDictLengths, kindCode: 14, category: ColumnPartImageCategoryDictionaries, categoryCode: 6},
 }
 
 func columnPartImageSectionKindCode(kind ColumnPartImageSectionKind) (uint16, error) {

@@ -1,13 +1,18 @@
 package query
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"math/bits"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -60,11 +65,712 @@ const (
 	dictEvalChunkPfxValid    = uint32(1 << 31)      // high bit in Phase-2 strChunk: m.pfx has been lazily loaded
 	dictEvalLocalPfxValid    = int32(1 << 30)       // bit 30 in Phase-1 local strCodes: strPrefix has been lazily loaded
 	dictEvalLocalCodeMask    = int32((1 << 30) - 1) // low 30 bits of Phase-1 local strCodes: dict code index
-	dictEvalPartCompactMin   = 8192
-	dictEvalPartCompactBytes = 1 << 20
-	maxPooledDictEvalWorkerB = 8 << 20 // max retained primary-slab bytes per pooled workerParts
-	dictEvalTopKMaxKeep      = 65536
+	dictEvalPartCompactMin      = 8192
+	dictEvalPartCompactBytes    = 1 << 20
+	maxPooledDictEvalWorkerB    = 8 << 20 // max retained primary-slab bytes per pooled workerParts
+	dictEvalTopKMaxKeep         = 65536
+	dictEvalMinSpillBudgetBytes = 8 << 10 // budgets below 8 KiB cannot fit even a minimal Phase-2 table + chunk frame
+	dictEvalMaxRecursiveDepth   = 4
+	dictEvalSpillIOBufBytes     = 64 << 10
+	dictEvalMaxOpenSpillWriters = 64
+	dictEvalSubSplitParts       = 16
+	dictEvalSubSplitTightParts  = 8
 )
+
+// dictEvalSpillTestHooks provides optional test-only instrumentation for
+// verifying disk spill activation, recursive sub-partitioning, and temp-dir cleanup.
+type dictEvalSpillTestHooks struct {
+	onSpillDir func(dir string)
+	onComplete func(stats dictEvalSpillTelemetry)
+}
+
+type dictEvalSpillTelemetry struct {
+	spilledBytes    int64
+	spilledChunks   int64
+	recursiveSplits int64
+	highDictBatches int64
+}
+
+var dictEvalSpillHooks atomic.Pointer[dictEvalSpillTestHooks]
+
+func mixDictEvalHash(h uint64, depth int) uint64 {
+	x := h ^ (uint64(depth) * 0x9e3779b97f4a7c15)
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+func dictEvalRecordByteSize(rec []byte, stride, numStr int) (int, error) {
+	strLenOff := 12 + stride*8
+	hdrSize := strLenOff + numStr*4
+	if len(rec) < hdrSize {
+		return 0, fmt.Errorf("query: corrupt dict-eval spill record header (%d < %d)", len(rec), hdrSize)
+	}
+	kl := uint64(binary.LittleEndian.Uint32(rec[8:12]))
+	total := uint64(hdrSize) + kl
+	for si := 0; si < numStr; si++ {
+		sl := binary.LittleEndian.Uint32(rec[strLenOff+si*4 : strLenOff+si*4+4])
+		if sl != dictEvalStrUnset {
+			total += uint64(sl)
+		}
+	}
+	if total > uint64(len(rec)) {
+		return 0, fmt.Errorf("query: truncated dict-eval spill record (%d > %d)", total, len(rec))
+	}
+	return int(total), nil
+}
+
+type dictEvalSpillPart struct {
+	busy          bool
+	spilled       bool
+	path          string
+	file          *os.File
+	bw            *bufio.Writer
+	bufBytes      int64
+	recs          int64
+	diskBytes     int64
+	maxChunkBytes int64
+}
+
+// dictEvalSpillStore manages external hash-partitioned disk spill files for
+// tryExecColumnarDictEvalPartitioned. Each spilled chunk is framed on disk as
+// [uint32 LE byteLen][uint32 LE recCount][packedRecords...]. All writer/reader
+// buffers and read scratch allocations are strictly accounted in curMem/peakMem
+// against maxMem, and the number of simultaneously open spill writers is capped
+// at maxOpenWriters with LRU flush/close eviction and O_APPEND reopen.
+type dictEvalSpillStore struct {
+	numParts        int
+	maxOpenWriters  int
+	parts           []dictEvalSpillPart
+	parentDir       string
+	dirMu           sync.Mutex
+	dir             string
+	writerMu        sync.Mutex
+	writerCond      *sync.Cond
+	openQueue       []int // LRU order of open spill partition indices (front=oldest, back=MRU)
+	openWriters     int
+	peakOpenWriters int
+	writerBufSize   int
+	readerBufSize   int
+	curMem          *atomic.Int64
+	peakMem         *atomic.Int64
+	maxMem          int64
+	spilledBytes    atomic.Int64
+	spilledChunks   atomic.Int64
+	closed          atomic.Bool
+}
+
+func newDictEvalSpillStore(numParts int, maxMem int64, curMem, peakMem *atomic.Int64, parentDir string) *dictEvalSpillStore {
+	return newDictEvalSpillStoreWithMaxOpen(numParts, dictEvalMaxOpenSpillWriters, maxMem, curMem, peakMem, parentDir)
+}
+
+func newDictEvalSpillStoreWithMaxOpen(numParts, maxOpenWriters int, maxMem int64, curMem, peakMem *atomic.Int64, parentDir string) *dictEvalSpillStore {
+	if numParts < 1 {
+		numParts = 1
+	}
+	if maxOpenWriters < 1 {
+		maxOpenWriters = 1
+	}
+	if maxOpenWriters > numParts {
+		maxOpenWriters = numParts
+	}
+	writerBuf := dictEvalSpillIOBufBytes
+	readerBuf := dictEvalSpillIOBufBytes
+	if maxMem > 0 {
+		perPartWriter := int(maxMem / int64(maxOpenWriters*8))
+		if perPartWriter < writerBuf {
+			writerBuf = perPartWriter
+		}
+		if writerBuf < 1024 {
+			writerBuf = 0
+		}
+		rCap := int(maxMem / 16)
+		if rCap < readerBuf {
+			readerBuf = rCap
+		}
+		if readerBuf < 1024 {
+			readerBuf = 0
+		}
+	}
+	s := &dictEvalSpillStore{
+		numParts:       numParts,
+		maxOpenWriters: maxOpenWriters,
+		parts:          make([]dictEvalSpillPart, numParts),
+		parentDir:      parentDir,
+		openQueue:      make([]int, 0, maxOpenWriters),
+		writerBufSize:  writerBuf,
+		readerBufSize:  readerBuf,
+		curMem:         curMem,
+		peakMem:        peakMem,
+		maxMem:         maxMem,
+	}
+	s.writerCond = sync.NewCond(&s.writerMu)
+	return s
+}
+
+func (s *dictEvalSpillStore) OpenWriterCount() int {
+	if s == nil {
+		return 0
+	}
+	s.writerMu.Lock()
+	n := s.openWriters
+	s.writerMu.Unlock()
+	return n
+}
+
+func (s *dictEvalSpillStore) PeakOpenWriterCount() int {
+	if s == nil {
+		return 0
+	}
+	s.writerMu.Lock()
+	n := s.peakOpenWriters
+	s.writerMu.Unlock()
+	return n
+}
+
+func (s *dictEvalSpillStore) removeFromOpenQueueLocked(partIdx int) {
+	for i, idx := range s.openQueue {
+		if idx == partIdx {
+			copy(s.openQueue[i:], s.openQueue[i+1:])
+			s.openQueue = s.openQueue[:len(s.openQueue)-1]
+			return
+		}
+	}
+}
+
+func (s *dictEvalSpillStore) touchOpenQueueLocked(partIdx int) {
+	for i, idx := range s.openQueue {
+		if idx == partIdx {
+			if i != len(s.openQueue)-1 {
+				copy(s.openQueue[i:], s.openQueue[i+1:])
+				s.openQueue[len(s.openQueue)-1] = partIdx
+			}
+			return
+		}
+	}
+	s.openQueue = append(s.openQueue, partIdx)
+}
+
+func (s *dictEvalSpillStore) Dir() string {
+	if s == nil {
+		return ""
+	}
+	s.dirMu.Lock()
+	d := s.dir
+	s.dirMu.Unlock()
+	return d
+}
+
+func (s *dictEvalSpillStore) ensureDir() (string, error) {
+	if s.closed.Load() {
+		return "", errors.New("query: dict-eval spill store closed")
+	}
+	s.dirMu.Lock()
+	defer s.dirMu.Unlock()
+	if s.closed.Load() {
+		return "", errors.New("query: dict-eval spill store closed")
+	}
+	if s.dir != "" {
+		return s.dir, nil
+	}
+	var (
+		dir string
+		err error
+	)
+	if s.parentDir != "" {
+		dir, err = os.MkdirTemp(s.parentDir, "sub-*")
+	} else {
+		dir, err = os.MkdirTemp("", "treedb-dicteval-spill-*")
+	}
+	if err != nil {
+		return "", fmt.Errorf("query: create dict-eval spill dir: %w", err)
+	}
+	s.dir = dir
+	if hooks := dictEvalSpillHooks.Load(); hooks != nil && hooks.onSpillDir != nil {
+		hooks.onSpillDir(dir)
+	}
+	return dir, nil
+}
+
+func (s *dictEvalSpillStore) AppendChunk(partIdx int, data []byte, recs int) error {
+	if len(data) == 0 || recs <= 0 {
+		return nil
+	}
+	if s.closed.Load() {
+		return errors.New("query: dict-eval spill store closed")
+	}
+	if uint64(len(data)) > math.MaxUint32 || uint64(recs) > math.MaxUint32 {
+		return ErrMemoryLimitExceeded
+	}
+	dir, err := s.ensureDir()
+	if err != nil {
+		return err
+	}
+	p := &s.parts[partIdx]
+
+	// Acquire exclusive write ownership of partition partIdx while capping
+	// simultaneously open file descriptors at s.maxOpenWriters. All disk I/O
+	// (open, write, eviction flush/close) executes outside s.writerMu.
+	openedNew := false
+	s.writerMu.Lock()
+	for {
+		if s.closed.Load() {
+			s.writerMu.Unlock()
+			return errors.New("query: dict-eval spill store closed")
+		}
+		if p.busy {
+			s.writerCond.Wait()
+			continue
+		}
+		if p.file != nil {
+			p.busy = true
+			s.writerMu.Unlock()
+			break
+		}
+		if s.openWriters < s.maxOpenWriters {
+			s.openWriters++
+			if s.openWriters > s.peakOpenWriters {
+				s.peakOpenWriters = s.openWriters
+			}
+			p.busy = true
+			openedNew = true
+			s.writerMu.Unlock()
+			break
+		}
+		// At open-writer cap: find the oldest idle open writer to evict.
+		victimIdx := -1
+		for _, idx := range s.openQueue {
+			if !s.parts[idx].busy && s.parts[idx].file != nil {
+				victimIdx = idx
+				break
+			}
+		}
+		if victimIdx < 0 {
+			// All open writers are currently mid-I/O; wait for any to finish.
+			s.writerCond.Wait()
+			continue
+		}
+		v := &s.parts[victimIdx]
+		s.removeFromOpenQueueLocked(victimIdx)
+		v.busy = true
+		vf := v.file
+		vbw := v.bw
+		vBufBytes := v.bufBytes
+		v.file = nil
+		v.bw = nil
+		v.bufBytes = 0
+		s.writerMu.Unlock()
+
+		var evictErr error
+		if vbw != nil {
+			if err := vbw.Flush(); err != nil {
+				evictErr = fmt.Errorf("query: flush evicted dict-eval spill partition %d: %w", victimIdx, err)
+			}
+		}
+		if vf != nil {
+			if err := vf.Close(); err != nil && evictErr == nil {
+				evictErr = fmt.Errorf("query: close evicted dict-eval spill partition %d: %w", victimIdx, err)
+			}
+		}
+		if vBufBytes > 0 && s.curMem != nil {
+			s.curMem.Add(-vBufBytes)
+		}
+
+		s.writerMu.Lock()
+		s.openWriters--
+		v.busy = false
+		s.writerCond.Broadcast()
+		if evictErr != nil {
+			s.writerMu.Unlock()
+			return evictErr
+		}
+	}
+
+	if openedNew {
+		if !p.spilled {
+			path := filepath.Join(dir, fmt.Sprintf("part_%04d.bin", partIdx))
+			f, cErr := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			if cErr != nil {
+				s.writerMu.Lock()
+				s.openWriters--
+				p.busy = false
+				s.writerCond.Broadcast()
+				s.writerMu.Unlock()
+				return fmt.Errorf("query: create dict-eval spill partition %d: %w", partIdx, cErr)
+			}
+			p.path = path
+			p.file = f
+			p.spilled = true
+		} else {
+			f, oErr := os.OpenFile(p.path, os.O_WRONLY|os.O_APPEND, 0o600)
+			if oErr != nil {
+				s.writerMu.Lock()
+				s.openWriters--
+				p.busy = false
+				s.writerCond.Broadcast()
+				s.writerMu.Unlock()
+				return fmt.Errorf("query: reopen dict-eval spill partition %d: %w", partIdx, oErr)
+			}
+			p.file = f
+		}
+	}
+	if p.bw == nil && s.writerBufSize > 0 {
+		if tryReserveAtomicMem(s.curMem, s.peakMem, int64(s.writerBufSize), s.maxMem) {
+			p.bw = bufio.NewWriterSize(p.file, s.writerBufSize)
+			p.bufBytes = int64(s.writerBufSize)
+		}
+	}
+	var hdr [8]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(data)))
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(recs))
+	var wErr error
+	if p.bw != nil {
+		if _, wErr = p.bw.Write(hdr[:]); wErr == nil {
+			_, wErr = p.bw.Write(data)
+		}
+	} else {
+		if _, wErr = p.file.Write(hdr[:]); wErr == nil {
+			_, wErr = p.file.Write(data)
+		}
+	}
+	if wErr == nil {
+		n := int64(len(data))
+		p.recs += int64(recs)
+		p.diskBytes += n
+		if n > p.maxChunkBytes {
+			p.maxChunkBytes = n
+		}
+		s.spilledBytes.Add(n)
+		s.spilledChunks.Add(1)
+	}
+
+	s.writerMu.Lock()
+	if p.file != nil {
+		s.touchOpenQueueLocked(partIdx)
+	}
+	p.busy = false
+	s.writerCond.Broadcast()
+	s.writerMu.Unlock()
+
+	if wErr != nil {
+		return fmt.Errorf("query: write dict-eval spill partition %d: %w", partIdx, wErr)
+	}
+	return nil
+}
+
+// DropWriterBuffers flushes and frees buffered spill writers without closing
+// underlying files so Phase-1 workers can reclaim writer-buffer RAM under tight budgets.
+func (s *dictEvalSpillStore) DropWriterBuffers() error {
+	if s == nil {
+		return nil
+	}
+	s.writerMu.Lock()
+	for i := range s.parts {
+		p := &s.parts[i]
+		for p.busy {
+			s.writerCond.Wait()
+		}
+		if s.closed.Load() {
+			s.writerMu.Unlock()
+			return nil
+		}
+		if p.bw == nil {
+			continue
+		}
+		p.busy = true
+		bw := p.bw
+		freed := p.bufBytes
+		p.bw = nil
+		p.bufBytes = 0
+		s.writerMu.Unlock()
+
+		err := bw.Flush()
+		if freed > 0 && s.curMem != nil {
+			s.curMem.Add(-freed)
+		}
+
+		s.writerMu.Lock()
+		p.busy = false
+		s.writerCond.Broadcast()
+		if err != nil {
+			s.writerMu.Unlock()
+			return fmt.Errorf("query: flush dict-eval spill partition %d: %w", i, err)
+		}
+	}
+	s.writerMu.Unlock()
+	return nil
+}
+
+func (s *dictEvalSpillStore) SealForRead() error {
+	if s == nil {
+		return nil
+	}
+	s.writerMu.Lock()
+	for i := range s.parts {
+		p := &s.parts[i]
+		for p.busy {
+			s.writerCond.Wait()
+		}
+		if s.closed.Load() {
+			s.writerMu.Unlock()
+			return errors.New("query: dict-eval spill store closed")
+		}
+		if p.bw == nil && p.file == nil {
+			continue
+		}
+		p.busy = true
+		bw := p.bw
+		freed := p.bufBytes
+		f := p.file
+		p.bw = nil
+		p.bufBytes = 0
+		p.file = nil
+		if f != nil {
+			s.removeFromOpenQueueLocked(i)
+		}
+		s.writerMu.Unlock()
+
+		var flushErr, closeErr error
+		if bw != nil {
+			flushErr = bw.Flush()
+		}
+		if f != nil {
+			closeErr = f.Close()
+		}
+		if freed > 0 && s.curMem != nil {
+			s.curMem.Add(-freed)
+		}
+
+		s.writerMu.Lock()
+		if f != nil {
+			s.openWriters--
+		}
+		p.busy = false
+		s.writerCond.Broadcast()
+		if flushErr != nil {
+			s.writerMu.Unlock()
+			return fmt.Errorf("query: flush dict-eval spill partition %d: %w", i, flushErr)
+		}
+		if closeErr != nil {
+			s.writerMu.Unlock()
+			return fmt.Errorf("query: close dict-eval spill partition %d: %w", i, closeErr)
+		}
+	}
+	s.writerMu.Unlock()
+	return nil
+}
+
+func (s *dictEvalSpillStore) HasSpilled(partIdx int) bool {
+	if s == nil || partIdx < 0 || partIdx >= len(s.parts) {
+		return false
+	}
+	return s.parts[partIdx].spilled
+}
+
+func (s *dictEvalSpillStore) PartitionRecCount(partIdx int) int64 {
+	if s == nil || partIdx < 0 || partIdx >= len(s.parts) {
+		return 0
+	}
+	return s.parts[partIdx].recs
+}
+
+func (s *dictEvalSpillStore) PartitionDiskBytes(partIdx int) int64 {
+	if s == nil || partIdx < 0 || partIdx >= len(s.parts) {
+		return 0
+	}
+	return s.parts[partIdx].diskBytes
+}
+
+func (s *dictEvalSpillStore) ForEachChunk(
+	ctx context.Context,
+	partIdx int,
+	scratch *[]byte,
+	fn func(chunk []byte, recs int) error,
+) error {
+	p := &s.parts[partIdx]
+	if !p.spilled || p.recs == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Drop any prior uncharged scratch before reserving exact transient read memory.
+	*scratch = nil
+	readerBufBytes := s.readerBufSize
+	maxFrame := p.maxChunkBytes
+	var reserved int64
+	if s.maxMem > 0 && s.curMem != nil {
+		candidates := [...]int{readerBufBytes, 4096, 1024, 0}
+		acquired := false
+		lastTried := -1
+		for _, cand := range candidates {
+			if cand > readerBufBytes || cand == lastTried {
+				continue
+			}
+			lastTried = cand
+			need := int64(cand) + maxFrame
+			if tryReserveAtomicMem(s.curMem, s.peakMem, need, s.maxMem) {
+				readerBufBytes = cand
+				reserved = need
+				acquired = true
+				break
+			}
+		}
+		if !acquired {
+			return ErrMemoryLimitExceeded
+		}
+		defer func() {
+			*scratch = nil
+			if reserved > 0 {
+				s.curMem.Add(-reserved)
+			}
+		}()
+	} else {
+		defer func() {
+			*scratch = nil
+		}()
+	}
+
+	f, err := os.Open(p.path)
+	if err != nil {
+		return fmt.Errorf("query: open dict-eval spill partition %d: %w", partIdx, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	var r io.Reader = f
+	if readerBufBytes > 0 {
+		r = bufio.NewReaderSize(f, readerBufBytes)
+	}
+	var (
+		hdr         [8]byte
+		readPayload int64
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := io.ReadFull(r, hdr[:])
+		if errors.Is(err, io.EOF) {
+			if readPayload != p.diskBytes {
+				return fmt.Errorf("query: truncated dict-eval spill partition %d: read %d bytes, want %d: %w", partIdx, readPayload, p.diskBytes, io.ErrUnexpectedEOF)
+			}
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("query: read dict-eval spill header: %w", err)
+		}
+		rawLen := binary.LittleEndian.Uint32(hdr[0:4])
+		rawRecs := binary.LittleEndian.Uint32(hdr[4:8])
+		if uint64(rawLen) > uint64(math.MaxInt) || int64(rawLen) > maxFrame || p.diskBytes-readPayload < int64(rawLen) {
+			return fmt.Errorf("query: corrupt dict-eval spill chunk length %d (max %d, rem %d)", rawLen, maxFrame, p.diskBytes-readPayload)
+		}
+		n := int(rawLen)
+		if n == 0 {
+			continue
+		}
+		buf := *scratch
+		if cap(buf) < n {
+			*scratch = nil
+			buf = make([]byte, n)
+			*scratch = buf
+		} else {
+			buf = buf[:n]
+			*scratch = buf
+		}
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return fmt.Errorf("query: read dict-eval spill chunk body: %w", err)
+		}
+		readPayload += int64(n)
+		if err := fn(buf, int(rawRecs)); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *dictEvalSpillStore) ReleasePartition(partIdx int) {
+	if s == nil || partIdx < 0 || partIdx >= len(s.parts) {
+		return
+	}
+	p := &s.parts[partIdx]
+	s.writerMu.Lock()
+	for p.busy {
+		s.writerCond.Wait()
+	}
+	freed := p.bufBytes
+	p.bufBytes = 0
+	p.bw = nil
+	f := p.file
+	p.file = nil
+	if f != nil {
+		s.removeFromOpenQueueLocked(partIdx)
+		s.openWriters--
+	}
+	path := p.path
+	p.path = ""
+	p.spilled = false
+	p.recs = 0
+	p.diskBytes = 0
+	p.maxChunkBytes = 0
+	s.writerCond.Broadcast()
+	s.writerMu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+	if freed > 0 && s.curMem != nil {
+		s.curMem.Add(-freed)
+	}
+	if path != "" {
+		_ = os.Remove(path)
+	}
+}
+
+func (s *dictEvalSpillStore) Close() {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
+		return
+	}
+	var (
+		totalFreed   int64
+		filesToClose []*os.File
+	)
+	s.writerMu.Lock()
+	s.writerCond.Broadcast()
+	for i := range s.parts {
+		p := &s.parts[i]
+		for p.busy {
+			s.writerCond.Wait()
+		}
+		totalFreed += p.bufBytes
+		p.bufBytes = 0
+		p.bw = nil
+		if p.file != nil {
+			filesToClose = append(filesToClose, p.file)
+			p.file = nil
+		}
+		p.path = ""
+		p.spilled = false
+	}
+	s.openQueue = nil
+	s.openWriters = 0
+	s.writerCond.Broadcast()
+	s.writerMu.Unlock()
+	for _, f := range filesToClose {
+		_ = f.Close()
+	}
+	if totalFreed > 0 && s.curMem != nil {
+		s.curMem.Add(-totalFreed)
+	}
+	s.dirMu.Lock()
+	dir := s.dir
+	s.dir = ""
+	s.dirMu.Unlock()
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
 
 // partTierIndex returns the power-of-2 pool tier index in [0, maxPhase2PartTiers)
 // for a valid partition count in [1, 1024], or -1 otherwise.
@@ -205,13 +911,21 @@ func chooseDictSlabBounds(workers, numParts int, maxMem int64) (minCap, maxCap i
 	if streams < 1 {
 		streams = 1
 	}
-	if maxMem >= streams*dictSlabTier0Size*4 {
-		return dictSlabTier0Size, dictSlabTier2Size
+	switch {
+	case maxMem >= streams*dictSlabTier0Size*4:
+		minCap, maxCap = dictSlabTier0Size, dictSlabTier2Size
+	case maxMem >= streams*1024*2:
+		minCap, maxCap = 1024, dictSlabTier1Size
+	default:
+		minCap, maxCap = 256, dictSlabTier0Size
 	}
-	if maxMem >= streams*1024*2 {
-		return 1024, dictSlabTier1Size
+	if capLimit := int(maxMem / 16); capLimit < maxCap {
+		maxCap = max(capLimit, 256)
+		if minCap > maxCap {
+			minCap = maxCap
+		}
 	}
-	return 256, dictSlabTier0Size
+	return minCap, maxCap
 }
 
 // chooseNextDictSlabCap selects the next slab capacity for a partition buffer
@@ -650,6 +1364,7 @@ type dictEvalLocalTable struct {
 	scalarStride int
 	numStrExt    int
 	limit        int
+	localBudget  int64
 	accounted    int64
 }
 
@@ -661,6 +1376,7 @@ func acquireDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget i
 		if maxBudget <= 0 || t.approxBytes() <= maxBudget {
 			t.scalarStride = scalarStride
 			t.numStrExt = numStrExt
+			t.localBudget = maxBudget
 			t.accounted = 0
 			t.reset()
 			return t
@@ -699,6 +1415,7 @@ func newDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget int64
 		scalarStride: scalarStride,
 		numStrExt:    numStrExt,
 		limit:        limit,
+		localBudget:  maxBudget,
 	}
 	entryCap := limit
 	if maxBudget > 0 {
@@ -886,10 +1603,20 @@ func (t *dictEvalLocalTable) insertSlow(
 		(t.scalarStride > 0 && len(t.scalars)+t.scalarStride > cap(t.scalars)) ||
 		(t.numStrExt > 0 && (len(t.strCodes)+t.numStrExt > cap(t.strCodes) || len(t.strPrefix)+t.numStrExt > cap(t.strPrefix)))
 
-	if willGrow && maxMem > 0 && curMem != nil {
+	var preReserved int64
+	if willGrow {
 		proj := t.projectedBytesAfterInsert(len(b))
-		if proj > t.accounted && curMem.Load()+(proj-t.accounted) > maxMem {
-			return -1, false, true, ErrMemoryLimitExceeded
+		if t.localBudget > 0 && proj > t.localBudget {
+			return -1, false, false, nil
+		}
+		if maxMem > 0 && curMem != nil && proj > t.accounted {
+			delta := proj - t.accounted
+			if !tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
+				// Local table is a best-effort Phase-1 pre-aggregator; return
+				// fits=false so the caller scatters directly (and spills if needed).
+				return -1, false, false, nil
+			}
+			preReserved = delta
 		}
 	}
 
@@ -943,11 +1670,18 @@ func (t *dictEvalLocalTable) insertSlow(
 	}
 
 	if willGrow && curMem != nil {
+		actualAccounted := t.accounted + preReserved
 		curBytes := t.approxBytes()
-		if curBytes > t.accounted {
-			if !tryReserveAtomicMem(curMem, peakMem, curBytes-t.accounted, maxMem) {
-				return -1, false, true, ErrMemoryLimitExceeded
+		if curBytes > actualAccounted {
+			if tryReserveAtomicMem(curMem, peakMem, curBytes-actualAccounted, maxMem) {
+				t.accounted = curBytes
+			} else {
+				t.accounted = actualAccounted
 			}
+		} else if curBytes < actualAccounted {
+			curMem.Add(curBytes - actualAccounted)
+			t.accounted = curBytes
+		} else {
 			t.accounted = curBytes
 		}
 	}
@@ -1501,6 +2235,7 @@ type dictEvalPhase2Table struct {
 	strMeta        []dictEvalStrMeta
 	strChunk       []uint32 // chunk index into zeroCopyChunks for each strMeta slot
 	strArena       []byte
+	strArenaDead   int64
 	zeroCopyChunks [][]byte // immutable Phase-1 slabs alive for current partition/compaction
 	scalarStride   int
 	numStrExt      int
@@ -1538,6 +2273,7 @@ func releaseDictEvalPhase2Table(t *dictEvalPhase2Table) {
 	t.strMeta = t.strMeta[:0]
 	t.strChunk = t.strChunk[:0]
 	t.strArena = t.strArena[:0]
+	t.strArenaDead = 0
 	t.accounted = 0
 	dictEvalPhase2TablePool.Put(t)
 }
@@ -1577,6 +2313,7 @@ func (t *dictEvalPhase2Table) reset() {
 	t.strMeta = t.strMeta[:0]
 	t.strChunk = t.strChunk[:0]
 	t.strArena = t.strArena[:0]
+	t.strArenaDead = 0
 }
 
 func (t *dictEvalPhase2Table) keyBytesAt(gi int, km sameDictKeyMeta) []byte {
@@ -2025,6 +2762,256 @@ func (t *dictEvalPhase2Table) consumeChunkZeroCopy(
 	return nil
 }
 
+func (t *dictEvalPhase2Table) tryCompactStrArena(maxMem int64, curMem, peakMem *atomic.Int64) {
+	if len(t.strArena) == 0 || t.numStrExt == 0 {
+		t.strArenaDead = 0
+		return
+	}
+	var liveBytes int64
+	for i := range t.strMeta {
+		if l := t.strMeta[i].len; l != dictEvalStrUnset {
+			liveBytes += int64(l)
+		}
+	}
+	if liveBytes == 0 {
+		for i := range t.strMeta {
+			if t.strMeta[i].len == 0 {
+				t.strMeta[i].off = 0
+			}
+		}
+		t.strArena = t.strArena[:0]
+		t.strArenaDead = 0
+		return
+	}
+	if liveBytes >= int64(len(t.strArena)) {
+		t.strArenaDead = 0
+		return
+	}
+	if curMem != nil && maxMem > 0 && !tryReserveAtomicMem(curMem, peakMem, liveBytes, maxMem) {
+		return
+	}
+	compacted := make([]byte, 0, int(liveBytes))
+	for i := range t.strMeta {
+		m := &t.strMeta[i]
+		if m.len == dictEvalStrUnset {
+			continue
+		}
+		if m.len == 0 {
+			m.off = 0
+			continue
+		}
+		newOff := uint32(len(compacted))
+		compacted = append(compacted, t.strArena[m.off:m.off+m.len]...)
+		m.off = newOff
+	}
+	t.strArena = compacted
+	t.strArenaDead = 0
+	if curMem != nil {
+		if maxMem > 0 {
+			curMem.Add(-liveBytes)
+		}
+		curBytes := t.approxBytes()
+		if curBytes < t.accounted {
+			curMem.Add(curBytes - t.accounted)
+			t.accounted = curBytes
+		} else if curBytes > t.accounted {
+			if tryReserveAtomicMem(curMem, peakMem, curBytes-t.accounted, maxMem) {
+				t.accounted = curBytes
+			}
+		}
+	}
+}
+
+func (t *dictEvalPhase2Table) ensureStrArenaCap(addLen int, maxMem int64, curMem, peakMem *atomic.Int64) error {
+	if len(t.strArena)+addLen <= cap(t.strArena) {
+		if uint64(len(t.strArena))+uint64(addLen) > math.MaxUint32 {
+			return ErrMemoryLimitExceeded
+		}
+		return nil
+	}
+	if t.strArenaDead > int64(len(t.strArena))/2 {
+		t.tryCompactStrArena(maxMem, curMem, peakMem)
+		if len(t.strArena)+addLen <= cap(t.strArena) && uint64(len(t.strArena))+uint64(addLen) <= math.MaxUint32 {
+			return nil
+		}
+	}
+	need := len(t.strArena) + addLen
+	if uint64(need) > math.MaxUint32 {
+		return ErrMemoryLimitExceeded
+	}
+	oldCap := cap(t.strArena)
+	newCap := max(oldCap*2, need)
+	if newCap < 256 {
+		newCap = max(256, need)
+	}
+	var preReserved int64
+	if maxMem > 0 && curMem != nil {
+		// Reserve the full replacement buffer capacity while both the old
+		// arena (already charged in t.accounted) and grown slice coexist
+		// during copy; oldCap is refunded immediately after swapping below.
+		if curMem.Load()+int64(newCap) > maxMem {
+			newCap = need
+		}
+		if !tryReserveAtomicMem(curMem, peakMem, int64(newCap), maxMem) {
+			return ErrMemoryLimitExceeded
+		}
+		preReserved = int64(newCap)
+	}
+	grown := make([]byte, len(t.strArena), newCap)
+	copy(grown, t.strArena)
+	t.strArena = grown
+	if curMem != nil {
+		actualAccounted := t.accounted + preReserved
+		curBytes := t.approxBytes()
+		if curBytes > actualAccounted {
+			if tryReserveAtomicMem(curMem, peakMem, curBytes-actualAccounted, maxMem) {
+				t.accounted = curBytes
+			} else {
+				t.accounted = actualAccounted
+			}
+		} else if curBytes < actualAccounted {
+			curMem.Add(curBytes - actualAccounted)
+			t.accounted = curBytes
+		} else {
+			t.accounted = curBytes
+		}
+	}
+	return nil
+}
+
+func (t *dictEvalPhase2Table) updateStrExtCopied(
+	gi, si int,
+	isMax bool,
+	val []byte,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	slot := gi*t.numStrExt + si
+	m := &t.strMeta[slot]
+	pfx := bePrefix8(val)
+	if m.len == dictEvalStrUnset {
+		if len(val) == 0 {
+			m.off = 0
+			m.len = 0
+			m.pfx = 0
+			return nil
+		}
+		if err := t.ensureStrArenaCap(len(val), maxMem, curMem, peakMem); err != nil {
+			return err
+		}
+		off := uint32(len(t.strArena))
+		t.strArena = append(t.strArena, val...)
+		m.off = off
+		m.len = uint32(len(val))
+		m.pfx = pfx
+		return nil
+	}
+
+	var better bool
+	if !isMax {
+		if pfx < m.pfx {
+			better = true
+		} else if pfx == m.pfx {
+			better = compareBytesAfterPrefix8(val, t.strArena[m.off:m.off+m.len]) < 0
+		}
+	} else {
+		if pfx > m.pfx {
+			better = true
+		} else if pfx == m.pfx {
+			better = compareBytesAfterPrefix8(val, t.strArena[m.off:m.off+m.len]) > 0
+		}
+	}
+	if !better {
+		return nil
+	}
+	if uint32(len(val)) <= m.len {
+		if len(val) > 0 {
+			copy(t.strArena[m.off:], val)
+		} else {
+			m.off = 0
+		}
+		t.strArenaDead += int64(m.len) - int64(len(val))
+		m.len = uint32(len(val))
+		m.pfx = pfx
+		return nil
+	}
+	t.strArenaDead += int64(m.len)
+	if err := t.ensureStrArenaCap(len(val), maxMem, curMem, peakMem); err != nil {
+		return err
+	}
+	off := uint32(len(t.strArena))
+	t.strArena = append(t.strArena, val...)
+	m.off = off
+	m.len = uint32(len(val))
+	m.pfx = pfx
+	return nil
+}
+
+// consumeChunkCopied streams packed records from a transient (spilled) chunk
+// into t without retaining buf after returning. Winning MIN/MAX strings are
+// copied into t.strArena (with in-place overwrite when shorter) so memory stays
+// strictly O(unique groups) rather than O(input spilled bytes).
+func (t *dictEvalPhase2Table) consumeChunkCopied(
+	buf []byte,
+	count int,
+	layout *dictEvalAggLayout,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	stride := layout.scalarStride
+	numStr := layout.numStrExt
+	scalarBytes := stride * 8
+	strLenOff := 12 + scalarBytes
+	hdrSize := strLenOff + numStr*4
+	pos := 0
+	for i := 0; i < count; i++ {
+		if len(buf)-pos < hdrSize {
+			return fmt.Errorf("query: truncated dict-eval spilled chunk header at rec %d/%d", i, count)
+		}
+		h := binary.LittleEndian.Uint64(buf[pos : pos+8])
+		kl := int(binary.LittleEndian.Uint32(buf[pos+8 : pos+12]))
+		scSlice := buf[pos+12 : pos+strLenOff]
+		slSlice := buf[pos+strLenOff : pos+hdrSize]
+		kStart := pos + hdrSize
+		if kl < 0 || len(buf)-kStart < kl {
+			return fmt.Errorf("query: truncated dict-eval spilled chunk key at rec %d/%d", i, count)
+		}
+		kb := buf[kStart : kStart+kl]
+		sPos := kStart + kl
+
+		gi, isNew, err := t.findOrInsertZeroCopy(0, kb, 0, h, maxMem, curMem, peakMem)
+		if err != nil {
+			return err
+		}
+		if stride > 0 {
+			dstSc := t.scalars[gi*stride : (gi+1)*stride]
+			if isNew {
+				decodeDictEvalScalarsBytes(dstSc, scSlice, stride)
+			} else {
+				mergeDictEvalScalarsBytes(dstSc, scSlice, layout)
+			}
+		}
+		if numStr > 0 {
+			for si, se := range layout.strExts {
+				sl := binary.LittleEndian.Uint32(slSlice[si*4 : si*4+4])
+				if sl == dictEvalStrUnset {
+					continue
+				}
+				if uint64(sl) > uint64(len(buf)-sPos) {
+					return fmt.Errorf("query: truncated dict-eval spilled chunk string at rec %d/%d", i, count)
+				}
+				sb := buf[sPos : sPos+int(sl)]
+				if err := t.updateStrExtCopied(gi, si, se.isMax, sb, maxMem, curMem, peakMem); err != nil {
+					return err
+				}
+				sPos += int(sl)
+			}
+		}
+		pos = sPos
+	}
+	return nil
+}
+
 func (t *dictEvalPhase2Table) fillTupleBorrowed(
 	gi int,
 	layout *dictEvalAggLayout,
@@ -2077,7 +3064,7 @@ type dictEvalTopKItem struct {
 }
 
 func tupleOwnedApproxBytes(tup []Value) int64 {
-	b := int64(len(tup)) * valueElemSize
+	var b int64
 	for i := range tup {
 		b += ValueApproxBytes(tup[i])
 	}
@@ -2112,7 +3099,12 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	if !ok || !plan.sameColOnly {
 		return nil, false, nil
 	}
-	if plan.keyKind != dictEvalKeyRegexpReplace && plan.keyKind != dictEvalKeyField {
+	for _, a := range plan.aggs {
+		if a.kind == dictEvalAggLength && a.lenMode != dictEvalLenRunes {
+			return nil, false, nil
+		}
+	}
+	if plan.keyKind != dictEvalKeyRegexpReplace && plan.keyKind != dictEvalKeyStringExpr && plan.keyKind != dictEvalKeyField {
 		return nil, false, nil
 	}
 	if plan.keySlot < 0 || plan.keySlot >= len(cp.columnarFields) {
@@ -2151,6 +3143,8 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 	numParts, partShift := chooseDictEvalParts(workers, maxMem)
 	isRegexp := plan.keyKind == dictEvalKeyRegexpReplace
+	isStringExpr := plan.keyKind == dictEvalKeyStringExpr
+	isTransformedKey := isRegexp || isStringExpr
 	var fastCapture *anchoredPrefixCaptureRegexp
 	if isRegexp && plan.keyExpr != nil {
 		fastCapture = plan.keyExpr.fastAnchoredCapture
@@ -2160,11 +3154,12 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	numStr := layout.numStrExt
 	hdrSize := 12 + stride*8 + numStr*4
 
-	// Memory pressure watermark: only run compaction/shrinking when memory
-	// approaches maxMem (75% watermark) or under tiny budgets (< 1 MiB), so
-	// steady-state pooled slabs stay warm with zero growth memmove.
+	// Memory pressure watermark: only run compaction/shrinking/spilling when
+	// memory approaches maxMem (75% watermark) or under tiny budgets (< 1 MiB),
+	// so steady-state pooled slabs stay warm with zero growth memmove.
 	pressureWatermark := (maxMem * 3) / 4
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
+	allowSpill := maxMem >= dictEvalMinSpillBudgetBytes
 	minSlabCap, maxSlabCap := chooseDictSlabBounds(phase1Workers, numParts, maxMem)
 
 	var (
@@ -2173,6 +3168,17 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		peakMem                   atomic.Int64
 		totalNullRows             atomic.Int64
 		fallbackNeeded            atomic.Bool
+		spillRequested            atomic.Bool
+		activeCallbacks           atomic.Int32
+		waitingWorkers            atomic.Int32
+		recursiveSplits           atomic.Int64
+		highDictBatches           atomic.Int64
+		spillStoreMu              sync.Mutex
+		spillStorePtr             atomic.Pointer[dictEvalSpillStore]
+		spillWaitMu               sync.Mutex
+		spillWaitCond             = sync.NewCond(&spillWaitMu)
+		workerStateMu             = make([]sync.Mutex, phase1Workers)
+		workerInBatch             = make([]bool, phase1Workers)
 		workerParts               = make([]*dictEvalWorkerParts, phase1Workers)
 		workerCompTbls            = make([]*dictEvalPhase2Table, phase1Workers)
 		workerLocals              = make([]*dictEvalLocalTable, phase1Workers)
@@ -2183,7 +3189,29 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		workerSelRows             = make([][]int, phase1Workers)
 		workerPartLUTs            = make([]columnarPartLUTCache, phase1Workers)
 		workerRowArenas           = make([]ByteArena, phase1Workers)
+		workerEvalTuples          = make([][]Value, phase1Workers)
 	)
+
+	getOrCreateSpillStore := func() *dictEvalSpillStore {
+		if s := spillStorePtr.Load(); s != nil {
+			return s
+		}
+		spillStoreMu.Lock()
+		defer spillStoreMu.Unlock()
+		if s := spillStorePtr.Load(); s != nil {
+			return s
+		}
+		s := newDictEvalSpillStore(numParts, maxMem, &curMem, &peakMem, "")
+		spillStorePtr.Store(s)
+		return s
+	}
+	broadcastSpillWait := func() {
+		spillWaitMu.Lock()
+		spillWaitCond.Broadcast()
+		spillWaitMu.Unlock()
+	}
+	stopCancelWake := context.AfterFunc(ctx, broadcastSpillWait)
+	defer stopCancelWake()
 
 	maxWarmSlabCap := dictSlabTier2Size
 	if minSlabCap < dictSlabTier0Size {
@@ -2216,6 +3244,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		return wp
 	}
 	defer func() {
+		if s := spillStorePtr.Load(); s != nil {
+			s.Close()
+		}
 		for w := range workerLocals {
 			if workerLocals[w] != nil {
 				workerLocals[w].releaseMem(&curMem)
@@ -2252,6 +3283,273 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			workerRowArenas[w].Release()
 		}
 	}()
+
+	notifySpillTelemetry := func() {
+		if hooks := dictEvalSpillHooks.Load(); hooks != nil && hooks.onComplete != nil {
+			var sb, sc int64
+			if s := spillStorePtr.Load(); s != nil {
+				sb = s.spilledBytes.Load()
+				sc = s.spilledChunks.Load()
+			}
+			hooks.onComplete(dictEvalSpillTelemetry{
+				spilledBytes:    sb,
+				spilledChunks:   sc,
+				recursiveSplits: recursiveSplits.Load(),
+				highDictBatches: highDictBatches.Load(),
+			})
+		}
+	}
+
+	// spillWorkerPartBuf flushes all chunks + active buf of pb into spillStore
+	// and immediately releases all slab RAM back to curMem.
+	spillWorkerPartBuf := func(partIdx int, pb *dictEvalPartBuf) error {
+		if pb.count == 0 {
+			if pb.accounted > 0 || cap(pb.buf) > 0 || len(pb.chunks) > 0 {
+				pb.releaseAll(&curMem)
+			}
+			return nil
+		}
+		store := getOrCreateSpillStore()
+		for i := range pb.chunks {
+			ch := &pb.chunks[i]
+			if ch.recs > 0 && len(ch.data) > 0 {
+				if err := store.AppendChunk(partIdx, ch.data, ch.recs); err != nil {
+					return err
+				}
+			}
+		}
+		if pb.curRecs > 0 && len(pb.buf) > 0 {
+			if err := store.AppendChunk(partIdx, pb.buf, pb.curRecs); err != nil {
+				return err
+			}
+		}
+		pb.releaseAll(&curMem)
+		return nil
+	}
+
+	// spillWorkerParts spills partitions of wp (largest first, or all if
+	// targetMem <= 0) to spillStore until curMem <= targetMem or wp is empty.
+	spillWorkerParts := func(wp *dictEvalWorkerParts, targetMem int64) (int64, error) {
+		if wp == nil {
+			return 0, nil
+		}
+		var freedTotal int64
+		if targetMem <= 0 {
+			for pi := range wp.parts {
+				pb := &wp.parts[pi]
+				before := pb.accounted
+				if pb.count == 0 && before == 0 && cap(pb.buf) == 0 && len(pb.chunks) == 0 {
+					continue
+				}
+				if err := spillWorkerPartBuf(pi, pb); err != nil {
+					return freedTotal, err
+				}
+				freedTotal += before
+			}
+			if freedTotal > 0 {
+				broadcastSpillWait()
+			}
+			return freedTotal, nil
+		}
+		for curMem.Load() > targetMem {
+			bestIdx := -1
+			var bestBytes int64
+			for pi := range wp.parts {
+				if b := wp.parts[pi].accounted; b > bestBytes {
+					bestBytes = b
+					bestIdx = pi
+				}
+			}
+			if bestIdx < 0 || bestBytes == 0 {
+				break
+			}
+			if err := spillWorkerPartBuf(bestIdx, &wp.parts[bestIdx]); err != nil {
+				return freedTotal, err
+			}
+			freedTotal += bestBytes
+		}
+		if freedTotal > 0 {
+			broadcastSpillWait()
+		}
+		return freedTotal, nil
+	}
+
+	// evictIdleWorkers non-blockingly tries to spill buffered slabs (and release
+	// idle local/compactor tables) held by workers currently between batches.
+	evictIdleWorkers := func(selfWorkerID int) (int64, error) {
+		var freed int64
+		for w := 0; w < phase1Workers; w++ {
+			if w == selfWorkerID {
+				continue
+			}
+			if !workerStateMu[w].TryLock() {
+				continue
+			}
+			var wErr error
+			if !workerInBatch[w] {
+				if workerLocals[w] != nil {
+					freed += workerLocals[w].accounted
+					workerLocals[w].releaseMem(&curMem)
+					releaseDictEvalLocalTable(workerLocals[w])
+					workerLocals[w] = nil
+				}
+				if t := workerCompTbls[w]; t != nil {
+					freed += t.accounted
+					if t.accounted > 0 {
+						curMem.Add(-t.accounted)
+						t.accounted = 0
+					}
+					releaseDictEvalPhase2Table(t)
+					workerCompTbls[w] = nil
+				}
+				workerPartLUTs[w].release()
+				if wp := workerParts[w]; wp != nil {
+					f, sErr := spillWorkerParts(wp, 0)
+					freed += f
+					wErr = sErr
+				}
+			}
+			workerStateMu[w].Unlock()
+			if wErr != nil {
+				return freed, wErr
+			}
+		}
+		if freed > 0 {
+			broadcastSpillWait()
+		}
+		return freed, nil
+	}
+
+	// spillDirectRecord serializes a single record and appends it directly to
+	// spillStore without allocating a partition slab. Strictly accounts recSize
+	// against curMem/maxMem and cooperates with concurrent Phase-1 workers when
+	// transient RAM is temporarily held by peer workers.
+	spillDirectRecord := func(
+		workerID int,
+		wp *dictEvalWorkerParts,
+		partIdx int,
+		h uint64,
+		keyBytes []byte,
+		recScalars []int64,
+		recStrs [][]byte,
+		recSize int,
+	) error {
+		if !allowSpill {
+			return ErrMemoryLimitExceeded
+		}
+		if maxMem > 0 && int64(recSize) > maxMem {
+			return ErrMemoryLimitExceeded
+		}
+		need := int64(recSize)
+		reserved := tryReserveAtomicMem(&curMem, &peakMem, need, maxMem)
+		for !reserved {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			spillRequested.Store(true)
+			if t := workerCompTbls[workerID]; t != nil {
+				if t.accounted > 0 {
+					curMem.Add(-t.accounted)
+					t.accounted = 0
+				}
+				releaseDictEvalPhase2Table(t)
+				workerCompTbls[workerID] = nil
+			}
+			if _, err := spillWorkerParts(wp, 0); err != nil {
+				return err
+			}
+			if _, err := evictIdleWorkers(workerID); err != nil {
+				return err
+			}
+			if s := spillStorePtr.Load(); s != nil {
+				if err := s.DropWriterBuffers(); err != nil {
+					return err
+				}
+			}
+			if tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
+				reserved = true
+				break
+			}
+			// Wait for another active worker to honor spillRequested and release RAM.
+			// Unlock workerStateMu[workerID] while waiting (our own wp is empty and
+			// workerInBatch[workerID] remains true so peers will not touch workerLocals).
+			workerStateMu[workerID].Unlock()
+			spillWaitMu.Lock()
+			if err := ctx.Err(); err != nil {
+				spillWaitMu.Unlock()
+				workerStateMu[workerID].Lock()
+				return err
+			}
+			w := waitingWorkers.Add(1)
+			if tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
+				waitingWorkers.Add(-1)
+				spillWaitMu.Unlock()
+				workerStateMu[workerID].Lock()
+				reserved = true
+				break
+			}
+			if w >= activeCallbacks.Load() {
+				// Dekker re-check: a peer may have just finished its batch and
+				// unlocked workerStateMu before seeing spillRequested. Re-lock
+				// and run one final idle-eviction pass before failing closed.
+				waitingWorkers.Add(-1)
+				spillWaitCond.Broadcast()
+				spillWaitMu.Unlock()
+				workerStateMu[workerID].Lock()
+				freedIdle, evErr := evictIdleWorkers(workerID)
+				if evErr != nil {
+					return evErr
+				}
+				if s := spillStorePtr.Load(); s != nil {
+					if dErr := s.DropWriterBuffers(); dErr != nil {
+						return dErr
+					}
+				}
+				if tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
+					reserved = true
+					break
+				}
+				if freedIdle > 0 {
+					continue
+				}
+				return ErrMemoryLimitExceeded
+			}
+			spillWaitCond.Wait()
+			waitingWorkers.Add(-1)
+			spillWaitMu.Unlock()
+			workerStateMu[workerID].Lock()
+			reserved = tryReserveAtomicMem(&curMem, &peakMem, need, maxMem)
+		}
+		defer func() {
+			curMem.Add(-need)
+			broadcastSpillWait()
+		}()
+
+		dst := make([]byte, recSize)
+		_ = dst[recSize-1]
+		binary.LittleEndian.PutUint64(dst[0:8], h)
+		binary.LittleEndian.PutUint32(dst[8:12], uint32(len(keyBytes)))
+		off := 12
+		for i := 0; i < stride; i++ {
+			binary.LittleEndian.PutUint64(dst[off:off+8], uint64(recScalars[i]))
+			off += 8
+		}
+		for si := 0; si < numStr; si++ {
+			if recStrs[si] == nil {
+				binary.LittleEndian.PutUint32(dst[off:off+4], dictEvalStrUnset)
+			} else {
+				binary.LittleEndian.PutUint32(dst[off:off+4], uint32(len(recStrs[si])))
+			}
+			off += 4
+		}
+		off += copyShortNonOverlapping(dst[off:], keyBytes)
+		for si := 0; si < numStr; si++ {
+			if sb := recStrs[si]; len(sb) > 0 {
+				off += copy(dst[off:], sb)
+			}
+		}
+		return getOrCreateSpillStore().AppendChunk(partIdx, dst, 1)
+	}
 
 	getCompTbl := func(workerID int) (*dictEvalPhase2Table, error) {
 		if t := workerCompTbls[workerID]; t != nil {
@@ -2403,13 +3701,20 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		if maxMem > 0 {
 			curVal = curMem.Load()
 		}
+		if allowSpill && (spillRequested.Load() || curVal >= pressureWatermark) {
+			if _, sErr := spillWorkerParts(wp, pressureWatermark/2); sErr != nil {
+				return sErr
+			}
+			curVal = curMem.Load()
+		}
 		wantCap := chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
 
 		if maxMem > 0 {
 			proj := pb.projectedBytesAfterAppend(recSize, wantCap)
 			if proj > pb.accounted && curVal+(proj-pb.accounted) > maxMem {
-				if err := compactAllWorkerParts(workerID, wp, partIdx); err != nil {
-					return err
+				compErr := compactAllWorkerParts(workerID, wp, partIdx)
+				if compErr != nil && !allowSpill {
+					return compErr
 				}
 				if len(pb.buf)+recSize <= cap(pb.buf) {
 					pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, numStr, recSize, 0)
@@ -2419,28 +3724,83 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				wantCap = chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
 				proj = pb.projectedBytesAfterAppend(recSize, wantCap)
 				if proj > pb.accounted && curVal+(proj-pb.accounted) > maxMem {
-					return ErrMemoryLimitExceeded
+					if !allowSpill {
+						return ErrMemoryLimitExceeded
+					}
+					spillRequested.Store(true)
+					if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+						return sErr
+					}
+					if _, sErr := evictIdleWorkers(workerID); sErr != nil {
+						return sErr
+					}
+					curVal = curMem.Load()
+					wantCap = chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+					proj = pb.projectedBytesAfterAppend(recSize, wantCap)
+					if proj > pb.accounted && curVal+(proj-pb.accounted) > maxMem {
+						return spillDirectRecord(workerID, wp, partIdx, h, keyBytes, recScalars, recStrs, recSize)
+					}
 				}
 			}
 		}
 
+		// Reserve slab growth BEFORE allocating when maxMem > 0 so concurrent
+		// workers never overshoot maxMem, falling back cleanly to disk spill.
+		if maxMem > 0 {
+			proj := pb.projectedBytesAfterAppend(recSize, wantCap)
+			if proj > pb.accounted {
+				need := proj - pb.accounted
+				if !tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
+					if !allowSpill {
+						if err := compactAllWorkerParts(workerID, wp, partIdx); err != nil {
+							return err
+						}
+						if len(pb.buf)+recSize <= cap(pb.buf) {
+							pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, numStr, recSize, 0)
+							return nil
+						}
+						return ErrMemoryLimitExceeded
+					}
+					spillRequested.Store(true)
+					if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+						return sErr
+					}
+					if _, sErr := evictIdleWorkers(workerID); sErr != nil {
+						return sErr
+					}
+					return spillDirectRecord(workerID, wp, partIdx, h, keyBytes, recScalars, recStrs, recSize)
+				}
+				pb.accounted += need
+			}
+		}
 		pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, numStr, recSize, wantCap)
 		curBytes := pb.approxBytes()
 		if curBytes > pb.accounted {
 			delta := curBytes - pb.accounted
-			if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+			if tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+				pb.accounted = curBytes
+			} else if allowSpill {
+				// Reconcile any rare size-class overshoot immediately by spilling pb.
+				if sErr := spillWorkerPartBuf(partIdx, pb); sErr != nil {
+					return sErr
+				}
+			} else {
 				if err := compactAllWorkerParts(workerID, wp, partIdx); err != nil {
 					return err
 				}
-				return nil
 			}
+		} else if curBytes < pb.accounted {
+			curMem.Add(curBytes - pb.accounted)
 			pb.accounted = curBytes
 		}
 		return nil
 	}
 
 	// Phase 1: lock-free parallel columnar scan, local collapse & 64-way scatter.
+	var dictReqs map[string]collections.ProjectedDictRequirement
 	if hasFastFilter {
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 	var filterOnlyCols []bool
@@ -2485,14 +3845,15 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          plan.hasLenAgg,
-		PopulateDictHashes:            wantPopulateDictHashes(dictEvalPartWantPopulateDictHashes(isRegexp, plan.keySlot, fastFilter)),
+		PopulateDictHashes:            wantPopulateDictHashes(dictEvalPartWantPopulateDictHashes(isTransformedKey, plan.keySlot, fastFilter) && len(dictReqs) == 0),
+		DictRequirements:              dictReqs,
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
 	if preFilter != nil {
 		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
 	}
-	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) (cbErr error) {
 		if fallbackNeeded.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
 		}
@@ -2500,6 +3861,20 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			fallbackNeeded.Store(true)
 			return collections.ErrColumnQueryPlanUnsupported
 		}
+		workerStateMu[workerID].Lock()
+		workerInBatch[workerID] = true
+		activeCallbacks.Add(1)
+		defer func() {
+			if cbErr == nil && allowSpill && workerParts[workerID] != nil && (spillRequested.Load() || curMem.Load() > pressureWatermark) {
+				if _, sErr := spillWorkerParts(workerParts[workerID], 0); sErr != nil {
+					cbErr = sErr
+				}
+			}
+			workerInBatch[workerID] = false
+			activeCallbacks.Add(-1)
+			workerStateMu[workerID].Unlock()
+			broadcastSpillWait()
+		}()
 		if preFilter == nil {
 			visCount := columnarBatchVisibleRows(batch)
 			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
@@ -2530,9 +3905,266 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 			return nil
 		}
-		if maxMem > 0 && int64(dictLen)*8 > maxMem/2 {
-			fallbackNeeded.Store(true)
-			return collections.ErrColumnQueryPlanUnsupported
+
+		// High-dictionary-cardinality streaming fallback under tight MaxMemoryBytes:
+		// avoids allocating [dictLen]int64 codeCounts (and same-col [dictLen]uint8 LUT)
+		// without falling back to the unspillable legacy arenaGroupTable path.
+		if maxMem > 0 && int64(dictLen)*8 > maxMem/4 {
+			if !allowSpill {
+				fallbackNeeded.Store(true)
+				return collections.ErrColumnQueryPlanUnsupported
+			}
+			var (
+				hdFiltered bool
+				hdMatched  []int
+			)
+			needDirectKeyPred := false
+			if hasFastFilter && !allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
+				if sameColDictFilterOnly {
+					if (keyCol.Valid != nil || keyCol.Missing != nil) && cp.opts.NullSemantics != NullSemanticsSQL {
+						fallbackNeeded.Store(true)
+						return collections.ErrColumnQueryPlanUnsupported
+					}
+					if dictLen == 0 {
+						return nil
+					}
+					needDirectKeyPred = true
+				} else {
+					selIn := workerSelRows[workerID][:0]
+					if !preFilterIsSubset {
+						if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+							hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+							goto hdHaveMatched
+						}
+					}
+					{
+						luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+						if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
+							return budgetErr
+						}
+						if !ok {
+							fallbackNeeded.Store(true)
+							return collections.ErrColumnQueryPlanUnsupported
+						}
+						if impossible {
+							return nil
+						}
+						if allTrue || len(order) == 0 {
+							goto hdDoneFilter
+						}
+						hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+					}
+				hdHaveMatched:
+					workerSelRows[workerID] = hdMatched[:0]
+					if len(hdMatched) == 0 {
+						return nil
+					}
+					hdFiltered = true
+				hdDoneFilter:
+				}
+			}
+			highDictBatches.Add(1)
+			wp := getWorkerParts(workerID)
+			dictBytes := keyCol.DictBytes
+			dictOffsets := keyCol.DictOffsets
+			dictArena := keyCol.DictArena
+			hasFlat := len(dictOffsets) > 1
+			if hasFlat && len(dictOffsets) >= dictLen+1 {
+				dictOffsets = dictOffsets[:dictLen+1]
+			}
+			dictRuneLens := keyCol.DictRuneLens
+			hasRuneLens := plan.hasLenAgg && len(dictRuneLens) >= dictLen
+			if hasRuneLens {
+				dictRuneLens = dictRuneLens[:dictLen]
+			}
+			allASCII := plan.hasLenAgg && !hasRuneLens && keyCol.DictAllASCII
+			validUTF8 := plan.hasLenAgg && !hasRuneLens && !allASCII && keyCol.DictValidUTF8
+			dictNoNewline := false
+			if isFastCapture {
+				if fastCapture.dotMatchesNL {
+					dictNoNewline = true
+				} else if hasFlat && len(dictArena) > 0 && (!hdFiltered || len(hdMatched) >= batch.Rows/4) {
+					dictNoNewline = keyCol.DictHasNoNewline()
+				}
+			}
+			var strScratchBuf [4][]byte
+			var recStrs [][]byte
+			if numStr <= len(strScratchBuf) {
+				recStrs = strScratchBuf[:numStr]
+			} else {
+				recStrs = make([][]byte, numStr)
+			}
+			var scalarScratchBuf [8]int64
+			var recScalars []int64
+			if stride <= len(scalarScratchBuf) {
+				recScalars = scalarScratchBuf[:stride]
+			} else {
+				recScalars = make([]int64, stride)
+			}
+			rowArena := &workerRowArenas[workerID]
+			var evalTuple []Value
+			if isStringExpr {
+				evalTuple = workerEvalTuples[workerID]
+				if len(evalTuple) <= plan.keySlot {
+					evalTuple = make([]Value, plan.keySlot+1)
+					workerEvalTuples[workerID] = evalTuple
+				}
+			}
+			uDict := uint64(dictLen)
+			keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+			vis := batch.Visible
+			codesU32 := keyCol.DictCodesU32
+			useU32 := len(codesU32) == batch.Rows
+			codesI64 := keyCol.DictCodes
+			var hdNullRows int64
+			emitHighDictRow := func(r int) error {
+				if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+					if !needDirectKeyPred {
+						hdNullRows++
+					}
+					return nil
+				}
+				var ci int
+				if useU32 {
+					c := codesU32[r]
+					if uint64(c) >= uDict {
+						if !needDirectKeyPred {
+							hdNullRows++
+						}
+						return nil
+					}
+					ci = int(c)
+				} else {
+					c := codesI64[r]
+					if uint64(c) >= uDict {
+						if !needDirectKeyPred {
+							hdNullRows++
+						}
+						return nil
+					}
+					ci = int(c)
+				}
+				var rawBytes []byte
+				if hasFlat {
+					rawBytes = dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
+				} else if dictBytes != nil {
+					rawBytes = dictBytes[ci]
+				} else {
+					rawBytes = stringAsReadOnlyBytes(keyCol.Dict[ci])
+				}
+				if needDirectKeyPred {
+					for pi := range fastFilter {
+						if !evalDictPredBytes(rawBytes, &fastFilter[pi]) {
+							return nil
+						}
+					}
+				}
+				var keyBytes []byte
+				if !isTransformedKey {
+					keyBytes = rawBytes
+				} else if isFastCapture {
+					var capBytes []byte
+					var ok bool
+					if dictNoNewline {
+						capBytes, ok = fastCapture.ExtractNoNewline(rawBytes)
+					} else {
+						capBytes, ok = fastCapture.Extract(rawBytes)
+					}
+					if ok {
+						keyBytes = capBytes
+					} else {
+						keyBytes = rawBytes
+					}
+				} else if isRegexp {
+					out, rErr := replaceAllRegexpBounded(plan.keyExpr.re, plan.keyExpr.reMode, rawBytes, plan.keyExpr.replBytes, rowArena)
+					if rErr != nil {
+						rowArena.Reset()
+						return rErr
+					}
+					keyBytes = out
+				} else {
+					evalTuple[plan.keySlot] = StringBytesValue(rawBytes)
+					v, eErr := plan.keyExpr.Eval(evalTuple, RowMeta{}, rowArena, cp.opts.NullSemantics)
+					if eErr != nil {
+						rowArena.Reset()
+						return eErr
+					}
+					if v.IsNullOrMissing() {
+						rowArena.Reset()
+						hdNullRows++
+						return nil
+					}
+					keyBytes = v.Bytes
+				}
+				var runeLen int64
+				if plan.hasLenAgg {
+					if hasRuneLens {
+						runeLen = int64(dictRuneLens[ci])
+					} else if allASCII {
+						runeLen = int64(len(rawBytes))
+					} else if validUTF8 {
+						runeLen = int64(dictRuneCountValidUTF8Bytes(rawBytes))
+					} else {
+						runeLen = int64(dictRuneCountBytes(rawBytes))
+					}
+				}
+				if stride > 0 {
+					addDictEvalScalars(recScalars, &layout, 1, runeLen, true)
+				}
+				for si := 0; si < numStr; si++ {
+					if len(rawBytes) == 0 {
+						recStrs[si] = emptyNonNilBytes
+					} else {
+						recStrs[si] = rawBytes
+					}
+				}
+				kh := xxh3.Hash(keyBytes)
+				sErr := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs)
+				if isTransformedKey && !isFastCapture {
+					rowArena.Reset()
+				}
+				return sErr
+			}
+			if hdFiltered {
+				for idx, r := range hdMatched {
+					if idx&255 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						if spillRequested.Load() {
+							if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+								return sErr
+							}
+						}
+					}
+					if err := emitHighDictRow(r); err != nil {
+						return err
+					}
+				}
+			} else {
+				for r := 0; r < batch.Rows; r++ {
+					if r&255 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						if spillRequested.Load() {
+							if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+								return sErr
+							}
+						}
+					}
+					if vis != nil && !vis[r] {
+						continue
+					}
+					if err := emitHighDictRow(r); err != nil {
+						return err
+					}
+				}
+			}
+			if hdNullRows > 0 {
+				totalNullRows.Add(hdNullRows)
+			}
+			return nil
 		}
 
 		var (
@@ -2550,6 +4182,22 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					return nil
 				}
 				lut, lutErr := workerPartLUTs[workerID].ensureLUTBuf(0, dictLen)
+				if lutErr != nil && allowSpill && errors.Is(lutErr, ErrMemoryLimitExceeded) {
+					spillRequested.Store(true)
+					releaseCompTbl(workerID)
+					if _, sErr := spillWorkerParts(workerParts[workerID], 0); sErr != nil {
+						return sErr
+					}
+					if _, sErr := evictIdleWorkers(workerID); sErr != nil {
+						return sErr
+					}
+					if s := spillStorePtr.Load(); s != nil {
+						if dErr := s.DropWriterBuffers(); dErr != nil {
+							return dErr
+						}
+					}
+					lut, lutErr = workerPartLUTs[workerID].ensureLUTBuf(0, dictLen)
+				}
 				if lutErr != nil {
 					return lutErr
 				}
@@ -2558,6 +4206,22 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 				if len(fastFilter) > 1 {
 					tmp, tmpErr := workerPartLUTs[workerID].ensureLUTBuf(1, dictLen)
+					if tmpErr != nil && allowSpill && errors.Is(tmpErr, ErrMemoryLimitExceeded) {
+						spillRequested.Store(true)
+						releaseCompTbl(workerID)
+						if _, sErr := spillWorkerParts(workerParts[workerID], 0); sErr != nil {
+							return sErr
+						}
+						if _, sErr := evictIdleWorkers(workerID); sErr != nil {
+							return sErr
+						}
+						if s := spillStorePtr.Load(); s != nil {
+							if dErr := s.DropWriterBuffers(); dErr != nil {
+								return dErr
+							}
+						}
+						tmp, tmpErr = workerPartLUTs[workerID].ensureLUTBuf(1, dictLen)
+					}
 					if tmpErr != nil {
 						return tmpErr
 					}
@@ -2701,7 +4365,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			recScalars = make([]int64, stride)
 		}
 
-		if !isRegexp {
+		if !isTransformedKey {
 			preHashes := keyCol.DictHashes
 			hasPreHashes := len(preHashes) >= dictLen
 			if hasPreHashes {
@@ -2754,9 +4418,14 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					ci := int(ac)
 					cnt := codeCounts[ci]
 					codeCounts[ci] = 0
-					if idx&1023 == 0 {
+					if idx&255 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
+						}
+						if allowSpill && spillRequested.Load() {
+							if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+								return sErr
+							}
 						}
 					}
 					if err := emitDirectCode(ci, cnt); err != nil {
@@ -2769,9 +4438,14 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					if cnt == 0 {
 						continue
 					}
-					if ci&1023 == 0 {
+					if ci&255 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
+						}
+						if allowSpill && spillRequested.Load() {
+							if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+								return sErr
+							}
 						}
 					}
 					if err := emitDirectCode(ci, cnt); err != nil {
@@ -2782,15 +4456,19 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			return nil
 		}
 
-		// Transformed dict key (REGEXP_REPLACE): collapse per-part dict entries
-		// in the worker's pooled 4-byte-bucket local table, then scatter unique
-		// output keys + winning MIN/MAX strings into the 64 flat byte streams.
+		// Transformed dict key (REGEXP_REPLACE / LOWER / UPPER / SUBSTRING):
+		// collapse per-part dict entries in the worker's pooled 4-byte-bucket
+		// local table, then scatter unique output keys + winning MIN/MAX strings
+		// into the flat partition streams.
 		local := workerLocals[workerID]
 		if local == nil {
 			initCap := min(dictLen, 16384)
 			var localBudget int64
 			if maxMem > 0 {
-				localBudget = max(maxMem/int64(phase1Workers*2), 1)
+				localBudget = max(maxMem/int64(phase1Workers*4), 4096)
+				if localBudget > maxMem/2 {
+					localBudget = max(maxMem/2, 1)
+				}
 			}
 			if tinyBudget {
 				local = newDictEvalLocalTable(initCap, stride, numStr, localBudget)
@@ -2800,14 +4478,29 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			initBytes := local.approxBytes()
 			if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
 				releaseDictEvalLocalTable(local)
+				if allowSpill {
+					if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+						return sErr
+					}
+					if _, sErr := evictIdleWorkers(workerID); sErr != nil {
+						return sErr
+					}
+				}
 				local = newDictEvalLocalTable(64, stride, numStr, localBudget)
 				initBytes = local.approxBytes()
 				if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
-					return ErrMemoryLimitExceeded
+					if !allowSpill {
+						return ErrMemoryLimitExceeded
+					}
+					// Bypass local pre-aggregation under extreme transient pressure;
+					// entries scatter directly into spillable partition streams.
+					local = nil
 				}
 			}
-			local.accounted = initBytes
-			workerLocals[workerID] = local
+			if local != nil {
+				local.accounted = initBytes
+				workerLocals[workerID] = local
+			}
 		} else {
 			local.reset()
 		}
@@ -2825,6 +4518,14 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 
 		rowArena := &workerRowArenas[workerID]
+		var evalTuple []Value
+		if isStringExpr {
+			evalTuple = workerEvalTuples[workerID]
+			if len(evalTuple) <= plan.keySlot {
+				evalTuple = make([]Value, plan.keySlot+1)
+				workerEvalTuples[workerID] = evalTuple
+			}
+		}
 		processRegexpCode := func(ci int, cnt int64) error {
 			if cnt == 0 || (keyFilterLUT != nil && keyFilterLUT[ci] == 0) {
 				return nil
@@ -2852,13 +4553,26 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				} else {
 					keyBytes = rawBytes
 				}
-			} else {
+			} else if isRegexp {
 				out, err := replaceAllRegexpBounded(plan.keyExpr.re, plan.keyExpr.reMode, rawBytes, plan.keyExpr.replBytes, rowArena)
 				if err != nil {
 					rowArena.Reset()
 					return err
 				}
 				keyBytes = out
+			} else {
+				evalTuple[plan.keySlot] = StringBytesValue(rawBytes)
+				v, err := plan.keyExpr.Eval(evalTuple, RowMeta{}, rowArena, cp.opts.NullSemantics)
+				if err != nil {
+					rowArena.Reset()
+					return err
+				}
+				if v.IsNullOrMissing() {
+					rowArena.Reset()
+					totalNullRows.Add(cnt)
+					return nil
+				}
+				keyBytes = v.Bytes
 			}
 
 			var runeLen int64
@@ -2875,12 +4589,20 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 
 			kh := xxh3.Hash(keyBytes)
-			gi, isNew, fits, err := local.findOrInsert(keyBytes, kh, maxMem, &curMem, &peakMem)
-			if err != nil {
-				if !isFastCapture {
-					rowArena.Reset()
+			var (
+				gi    int
+				isNew bool
+				fits  bool
+				err   error
+			)
+			if local != nil {
+				gi, isNew, fits, err = local.findOrInsert(keyBytes, kh, maxMem, &curMem, &peakMem)
+				if err != nil {
+					if !isFastCapture {
+						rowArena.Reset()
+					}
+					return err
 				}
-				return err
 			}
 			if !fits {
 				if stride > 0 {
@@ -3012,9 +4734,14 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				ci := int(ac)
 				cnt := codeCounts[ci]
 				codeCounts[ci] = 0
-				if idx&1023 == 0 {
+				if idx&255 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
+					}
+					if allowSpill && spillRequested.Load() {
+						if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+							return sErr
+						}
 					}
 				}
 				if err := processRegexpCode(ci, cnt); err != nil {
@@ -3022,7 +4749,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			workerCodeCountsDirtyLen[workerID] = 0
-		} else if isFastCapture && hasFlat && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens || allASCII) {
+		} else if local != nil && isFastCapture && hasFlat && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens || allASCII) {
 			// Hoisted anchored-capture hot loop (both clean and newline-bearing
 			// parts, and both rune-length-cached non-ASCII and byte-length-exact
 			// ASCII dicts): eliminates per-code closure dispatch and adds a
@@ -3043,6 +4770,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if ci&1023 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
+					}
+					if allowSpill && spillRequested.Load() {
+						if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+							return sErr
+						}
 					}
 				}
 				rawBytes := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
@@ -3158,9 +4890,14 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if cnt == 0 {
 					continue
 				}
-				if ci&1023 == 0 {
+				if ci&255 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
+					}
+					if allowSpill && spillRequested.Load() {
+						if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+							return sErr
+						}
 					}
 				}
 				if err := processRegexpCode(ci, cnt); err != nil {
@@ -3169,15 +4906,24 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 		}
 
-		// Scatter collapsed unique per-part keys into the worker's 64 flat streams.
+		if local == nil {
+			return nil
+		}
+
+		// Scatter collapsed unique per-part keys into the worker's flat streams.
 		lKeys := local.keys
 		lArena := local.keyArena
 		lScalars := local.scalars
 		lStrCodes := local.strCodes
 		for gi := range lKeys {
-			if gi&1023 == 0 {
+			if gi&255 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if allowSpill && spillRequested.Load() {
+					if _, sErr := spillWorkerParts(wp, 0); sErr != nil {
+						return sErr
+					}
 				}
 			}
 			km := lKeys[gi]
@@ -3270,6 +5016,63 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 	}
 
+	// Ensure Phase 2 starts with clean partition storage and adequate RAM headroom:
+	//  1. Any partition that already spilled during Phase 1 flushes its remaining
+	//     in-memory slabs into spillStore so every partition is 100% in-memory OR
+	//     100% on-disk (never mixed).
+	//  2. If live RAM still exceeds maxMem/2 (and spilling is allowed), spill the
+	//     largest partitions across all workers until curMem <= maxMem/4.
+	//  3. Seal spillStore (flushing writer buffers and closing writer FDs).
+	if s := spillStorePtr.Load(); s != nil {
+		for p := 0; p < numParts; p++ {
+			if !s.HasSpilled(p) {
+				continue
+			}
+			for w := 0; w < phase1Workers; w++ {
+				if wp := workerParts[w]; wp != nil {
+					if sErr := spillWorkerPartBuf(p, &wp.parts[p]); sErr != nil {
+						return nil, true, sErr
+					}
+				}
+			}
+		}
+	}
+	if allowSpill && curMem.Load() > maxMem/2 {
+		target := maxMem / 4
+		for curMem.Load() > target {
+			bestPart := -1
+			var bestBytes int64
+			for p := 0; p < numParts; p++ {
+				var pBytes int64
+				for w := 0; w < phase1Workers; w++ {
+					if wp := workerParts[w]; wp != nil {
+						pBytes += wp.parts[p].accounted
+					}
+				}
+				if pBytes > bestBytes {
+					bestBytes = pBytes
+					bestPart = p
+				}
+			}
+			if bestPart < 0 || bestBytes == 0 {
+				break
+			}
+			for w := 0; w < phase1Workers; w++ {
+				if wp := workerParts[w]; wp != nil {
+					if sErr := spillWorkerPartBuf(bestPart, &wp.parts[bestPart]); sErr != nil {
+						return nil, true, sErr
+					}
+				}
+			}
+		}
+	}
+	spillStore := spillStorePtr.Load()
+	if spillStore != nil {
+		if sErr := spillStore.SealForRead(); sErr != nil {
+			return nil, true, sErr
+		}
+	}
+
 	var initWorkers int64
 	for w := 0; w < phase1Workers; w++ {
 		if workerParts[w] != nil {
@@ -3281,29 +5084,43 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	// avoid stragglers across worker cores.
 	var (
 		nonEmptyStack  [dictEvalDefaultParts]int
-		itemCntStack   [dictEvalDefaultParts]int
-		byteSizeStack  [dictEvalDefaultParts]int
+		itemCntStack   [dictEvalDefaultParts]int64
+		byteSizeStack  [dictEvalDefaultParts]int64
+		spilledStack   [dictEvalDefaultParts]bool
 		nonEmptyParts  = nonEmptyStack[:]
 		partItemCounts = itemCntStack[:]
 		partByteSizes  = byteSizeStack[:]
+		partIsSpilled  = spilledStack[:]
 	)
 	if numParts > dictEvalDefaultParts {
-		buf := make([]int, numParts*3)
-		nonEmptyParts = buf[:numParts]
-		partItemCounts = buf[numParts : numParts*2]
-		partByteSizes = buf[numParts*2 : numParts*3]
+		nonEmptyParts = make([]int, numParts)
+		partItemCounts = make([]int64, numParts)
+		partByteSizes = make([]int64, numParts)
+		partIsSpilled = make([]bool, numParts)
 	}
 	nonEmptyCount := 0
 	for p := 0; p < numParts; p++ {
-		cnt, bs := 0, 0
+		if spillStore != nil && spillStore.HasSpilled(p) {
+			cnt := spillStore.PartitionRecCount(p)
+			bs := spillStore.PartitionDiskBytes(p)
+			if cnt > 0 {
+				nonEmptyParts[nonEmptyCount] = p
+				partItemCounts[p] = cnt
+				partByteSizes[p] = bs
+				partIsSpilled[p] = true
+				nonEmptyCount++
+			}
+			continue
+		}
+		var cnt, bs int64
 		for w := 0; w < phase1Workers; w++ {
 			wp := workerParts[w]
 			if wp == nil {
 				continue
 			}
 			pb := &wp.parts[p]
-			cnt += pb.count
-			bs += pb.totalBytes
+			cnt += int64(pb.count)
+			bs += int64(pb.totalBytes)
 		}
 		if cnt > 0 {
 			nonEmptyParts[nonEmptyCount] = p
@@ -3389,6 +5206,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		notifyColumnarPreFilterStatsHook(scanStats)
 		stats.GroupsCreated = 0
 		stats.MemoryBytesUsed = peakMem.Load()
+		notifySpillTelemetry()
 		return nil, true, nil
 	}
 
@@ -3427,13 +5245,51 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 	}
 
+	// On tight budgets with bounded Top-K, cap parallel Phase-2 workers so
+	// per-worker Top-K heaps do not duplicate keep tuples across workers and
+	// exhaust MaxMemoryBytes before hash tables can run.
+	var estTopKHeapBytes int64
+	if useTopK {
+		perItem := int64(1+layout.numAggs+len(cp.orderBy))*valueElemSize + int64(1+numStr)*96
+		estTopKHeapBytes = int64(keep) * perItem
+		if maxMem > 0 && phase2Workers > 1 && int64(phase2Workers)*estTopKHeapBytes > maxMem/4 {
+			allowed := int((maxMem / 4) / max(estTopKHeapBytes, 1))
+			if allowed < 1 {
+				allowed = 1
+			}
+			if allowed < phase2Workers {
+				phase2Workers = allowed
+			}
+		}
+	}
+
+	// Reserve headroom for Top-K heap materialization across all active Phase-2
+	// workers when spilling is enabled so tbl growth triggers deferral/recursive
+	// sub-split before harvest mutates heapItems.
+	tblMaxMem := maxMem
+	if allowSpill && useTopK && maxMem > 0 {
+		wantReserve := max(int64(phase2Workers)*estTopKHeapBytes, int64(16<<10))
+		if wantReserve > 512<<10 {
+			wantReserve = 512 << 10
+		}
+		if capReserve := maxMem / 2; wantReserve > capReserve {
+			wantReserve = capReserve
+		}
+		if maxMem-wantReserve >= dictEvalMinSpillBudgetBytes/2 {
+			tblMaxMem = maxMem - wantReserve
+		}
+	}
+
 	var (
 		nextIdx       atomic.Int64
 		totalGroups   atomic.Int64
 		cancelPhase2  atomic.Bool
 		phase2ErrOnce sync.Once
 		phase2Err     error
+		deferredMu    sync.Mutex
+		deferredParts []int
 		workerResults = make([][][]Value, phase2Workers)
+		workerHeaps   = make([][]dictEvalTopKItem, phase2Workers)
 	)
 	setPhase2Err := func(e error) {
 		if e != nil {
@@ -3443,30 +5299,41 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			})
 		}
 	}
+	deferPart := func(p int) {
+		deferredMu.Lock()
+		deferredParts = append(deferredParts, p)
+		deferredMu.Unlock()
+	}
 
 	runPhase2Worker := func(pw int) {
 		var (
-			tbl        *dictEvalPhase2Table
-			tupScratch = make([]Value, 1+layout.numAggs)
-			keyScratch []Value
-			rowArena   ByteArena
-			heapItems  []dictEvalTopKItem
-			outTuples  [][]Value
-			seqCounter int
+			tbl          *dictEvalPhase2Table
+			tupScratch   = make([]Value, 1+layout.numAggs)
+			keyScratch   []Value
+			rowArena     ByteArena
+			heapItems    []dictEvalTopKItem
+			outTuples    [][]Value
+			outTuplesMem int64
+			readScratch  []byte
+			seqCounter   int
 		)
 		if useTopK {
 			keyScratch = make([]Value, len(cp.orderBy))
 			heapItems = make([]dictEvalTopKItem, 0, min(keep, 1024))
 		}
-		defer func() {
-			rowArena.Release()
+		releaseTbl := func() {
 			if tbl != nil {
 				if tbl.accounted > 0 {
 					curMem.Add(-tbl.accounted)
 					tbl.accounted = 0
 				}
 				releaseDictEvalPhase2Table(tbl)
+				tbl = nil
 			}
+		}
+		defer func() {
+			rowArena.Release()
+			releaseTbl()
 		}()
 
 		worse := func(i, j int) bool {
@@ -3514,27 +5381,37 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				return
 			}
 			p := nonEmptyParts[idx]
-			items := partItemCounts[p]
+			items64 := partItemCounts[p]
+			items := int(min(items64, int64(math.MaxInt32)))
+			isSpilled := partIsSpilled[p]
 
 			if tbl == nil {
-				if tinyBudget {
+				if tinyBudget || isSpilled {
 					tbl = newDictEvalPhase2Table(64, stride, numStr)
 				} else {
 					tbl = acquireDictEvalPhase2Table(64, stride, numStr, p2PoolBudget)
 				}
 				initBytes := tbl.approxBytes()
-				if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
+				if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, tblMaxMem) {
 					if initBytes > 256 {
 						releaseDictEvalPhase2Table(tbl)
 						tbl = newDictEvalPhase2Table(64, stride, numStr)
 						initBytes = tbl.approxBytes()
-						if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
+						if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, tblMaxMem) {
 							tbl = nil
+							if allowSpill {
+								deferPart(p)
+								continue
+							}
 							setPhase2Err(ErrMemoryLimitExceeded)
 							return
 						}
 					} else {
 						tbl = nil
+						if allowSpill {
+							deferPart(p)
+							continue
+						}
 						setPhase2Err(ErrMemoryLimitExceeded)
 						return
 					}
@@ -3569,13 +5446,13 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				projB := int64(newBucketsLen)*4 + int64(newKeysCap)*16 + int64(cap(tbl.keyChunk))*4 +
 					int64(newKeyArenaCap) + int64(newScCap)*8 + int64(newSmCap)*16 + int64(newStcCap)*4 + int64(cap(tbl.strArena))
 				extra := projB - oldB
-				if extra <= 0 || maxMem == 0 || (curMem.Load()+extra <= pressureWatermark && tryReserveAtomicMem(&curMem, &peakMem, extra, maxMem)) {
+				if extra <= 0 || tblMaxMem == 0 || (curMem.Load()+extra <= pressureWatermark && tryReserveAtomicMem(&curMem, &peakMem, extra, tblMaxMem)) {
 					if wantCap > len(tbl.buckets) {
 						tbl.ensureEmptyCap(wantCap)
 					}
 					tbl.ensureEmptyEntryCap(wantEntries)
 					newBytes := tbl.approxBytes()
-					if maxMem == 0 {
+					if tblMaxMem == 0 {
 						if newBytes > tbl.accounted {
 							tryReserveAtomicMem(&curMem, &peakMem, newBytes-tbl.accounted, 0)
 							tbl.accounted = newBytes
@@ -3586,7 +5463,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 							actual += extra
 						}
 						if newBytes > actual {
-							if tryReserveAtomicMem(&curMem, &peakMem, newBytes-actual, maxMem) {
+							if tryReserveAtomicMem(&curMem, &peakMem, newBytes-actual, tblMaxMem) {
 								tbl.accounted = newBytes
 							} else {
 								tbl.accounted = actual
@@ -3601,41 +5478,58 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 
-			// Stream every worker's chunked slabs for partition p zero-copy into tbl.
-			for w := 0; w < phase1Workers; w++ {
-				wp := workerParts[w]
-				if wp == nil {
-					continue
-				}
-				pb := &wp.parts[p]
-				if pb.count == 0 {
-					continue
-				}
-				for ci := range pb.chunks {
-					ch := &pb.chunks[ci]
-					if ch.recs == 0 {
+			var buildErr error
+			if isSpilled {
+				buildErr = spillStore.ForEachChunk(ctx, p, &readScratch, func(chunk []byte, recs int) error {
+					return tbl.consumeChunkCopied(chunk, recs, &layout, tblMaxMem, &curMem, &peakMem)
+				})
+			} else {
+				// Stream every worker's chunked slabs for partition p zero-copy into tbl.
+				for w := 0; w < phase1Workers && buildErr == nil; w++ {
+					wp := workerParts[w]
+					if wp == nil {
 						continue
 					}
-					cIdx := uint32(len(tbl.zeroCopyChunks))
-					tbl.zeroCopyChunks = append(tbl.zeroCopyChunks, ch.data)
-					if err := tbl.consumeChunkZeroCopy(cIdx, ch.data, ch.recs, &layout, maxMem, &curMem, &peakMem); err != nil {
-						setPhase2Err(err)
-						return
+					pb := &wp.parts[p]
+					if pb.count == 0 {
+						continue
+					}
+					for ci := range pb.chunks {
+						ch := &pb.chunks[ci]
+						if ch.recs == 0 {
+							continue
+						}
+						cIdx := uint32(len(tbl.zeroCopyChunks))
+						tbl.zeroCopyChunks = append(tbl.zeroCopyChunks, ch.data)
+						if err := tbl.consumeChunkZeroCopy(cIdx, ch.data, ch.recs, &layout, tblMaxMem, &curMem, &peakMem); err != nil {
+							buildErr = err
+							break
+						}
+					}
+					if buildErr == nil && pb.curRecs > 0 {
+						cIdx := uint32(len(tbl.zeroCopyChunks))
+						tbl.zeroCopyChunks = append(tbl.zeroCopyChunks, pb.buf)
+						if err := tbl.consumeChunkZeroCopy(cIdx, pb.buf, pb.curRecs, &layout, tblMaxMem, &curMem, &peakMem); err != nil {
+							buildErr = err
+						}
 					}
 				}
-				if pb.curRecs > 0 {
-					cIdx := uint32(len(tbl.zeroCopyChunks))
-					tbl.zeroCopyChunks = append(tbl.zeroCopyChunks, pb.buf)
-					if err := tbl.consumeChunkZeroCopy(cIdx, pb.buf, pb.curRecs, &layout, maxMem, &curMem, &peakMem); err != nil {
-						setPhase2Err(err)
-						return
-					}
+			}
+			if buildErr != nil {
+				if allowSpill && errors.Is(buildErr, ErrMemoryLimitExceeded) {
+					releaseTbl()
+					deferPart(p)
+					continue
 				}
+				setPhase2Err(buildErr)
+				return
 			}
 
 			// Harvest groups from this L2 partition immediately while zero-copy chunks are live.
 			nGroups := len(tbl.keys)
-			totalGroups.Add(int64(nGroups))
+			prevOutLen := len(outTuples)
+			prevOutMem := outTuplesMem
+			deferredHarvest := false
 			for gi := 0; gi < nGroups; gi++ {
 				if gi&1023 == 0 {
 					if err := ctx.Err(); err != nil {
@@ -3731,33 +5625,57 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if maxMem > 0 {
 					entryBytes := tupleOwnedApproxBytes(ownedTup)
 					if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
+						if allowSpill {
+							clear(outTuples[prevOutLen:])
+							outTuples = outTuples[:prevOutLen]
+							if refund := outTuplesMem - prevOutMem; refund > 0 {
+								curMem.Add(-refund)
+							}
+							outTuplesMem = prevOutMem
+							releaseTbl()
+							deferPart(p)
+							deferredHarvest = true
+							break
+						}
 						setPhase2Err(ErrMemoryLimitExceeded)
 						return
 					}
+					outTuplesMem += entryBytes
 				}
 				outTuples = append(outTuples, ownedTup)
 			}
+			if deferredHarvest {
+				continue
+			}
+			totalGroups.Add(int64(nGroups))
 
-			// Release overflow Phase-1 slabs back to the pool; retain warm primary
-			// slabs unless under memory pressure.
+			// Release partition data immediately.
 			clear(tbl.zeroCopyChunks)
 			tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
-			underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
-			for w := 0; w < phase1Workers; w++ {
-				wp := workerParts[w]
-				if wp == nil {
-					continue
+			if isSpilled {
+				spillStore.ReleasePartition(p)
+				if maxMem > 0 && curMem.Load() > pressureWatermark {
+					releaseTbl()
 				}
-				pb := &wp.parts[p]
-				if underPressure {
-					pb.releaseAll(&curMem)
-				} else if len(pb.chunks) > 0 || cap(pb.buf) > dictSlabTier2Size {
-					pb.releaseOverflow(&curMem)
+			} else {
+				underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
+				for w := 0; w < phase1Workers; w++ {
+					wp := workerParts[w]
+					if wp == nil {
+						continue
+					}
+					pb := &wp.parts[p]
+					if underPressure {
+						pb.releaseAll(&curMem)
+					} else if len(pb.chunks) > 0 || cap(pb.buf) > dictSlabTier2Size {
+						pb.releaseOverflow(&curMem)
+					}
 				}
 			}
 		}
 
 		if useTopK {
+			workerHeaps[pw] = heapItems
 			res := make([][]Value, len(heapItems))
 			for i := range heapItems {
 				res[i] = heapItems[i].tuple
@@ -3787,7 +5705,492 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		return nil, true, phase2Err
 	}
 
-	totalOut := 0
+	// Serial recursive spill post-pass for any partitions that exceeded memory
+	// during parallel Phase 2. All parallel Phase-2 tables are now freed, and we
+	// flush any remaining in-memory slabs to disk first so the full budget is
+	// available for each partition (or recursive hash sub-partitions).
+	var serialResults [][]Value
+	if len(deferredParts) > 0 {
+		for _, p := range deferredParts {
+			if partIsSpilled[p] {
+				continue
+			}
+			for w := 0; w < phase1Workers; w++ {
+				if wp := workerParts[w]; wp != nil {
+					if sErr := spillWorkerPartBuf(p, &wp.parts[p]); sErr != nil {
+						return nil, true, sErr
+					}
+				}
+			}
+			partIsSpilled[p] = true
+		}
+		for w := 0; w < phase1Workers; w++ {
+			if wp := workerParts[w]; wp != nil {
+				releaseDictEvalWorkerParts(wp, &curMem)
+				workerParts[w] = nil
+			}
+		}
+		spillStore = spillStorePtr.Load()
+		if spillStore != nil {
+			if sErr := spillStore.SealForRead(); sErr != nil {
+				return nil, true, sErr
+			}
+		}
+
+		var (
+			tupScratch   = make([]Value, 1+layout.numAggs)
+			keyScratch   []Value
+			rowArena     ByteArena
+			heapItems    []dictEvalTopKItem
+			heapMem      int64
+			outTuples    [][]Value
+			outTuplesMem int64
+			readScratch  []byte
+			seqCounter   int
+		)
+		if useTopK {
+			keyScratch = make([]Value, len(cp.orderBy))
+			heapItems = make([]dictEvalTopKItem, 0, min(keep, 1024))
+		}
+		defer rowArena.Release()
+
+		worse := func(i, j int) bool {
+			return cp.compareTopKGroup(heapItems[i].keys, heapItems[i].seq, heapItems[j].keys, heapItems[j].seq) > 0
+		}
+		siftUp := func(i int) {
+			for i > 0 {
+				parent := (i - 1) / 2
+				if !worse(i, parent) {
+					break
+				}
+				heapItems[i], heapItems[parent] = heapItems[parent], heapItems[i]
+				i = parent
+			}
+		}
+		siftDown := func(i int) {
+			hn := len(heapItems)
+			for {
+				l := 2*i + 1
+				if l >= hn {
+					break
+				}
+				best := l
+				if r := l + 1; r < hn && worse(r, l) {
+					best = r
+				}
+				if !worse(best, i) {
+					break
+				}
+				heapItems[i], heapItems[best] = heapItems[best], heapItems[i]
+				i = best
+			}
+		}
+
+		// When useTopK is active, consolidate all parallel workers' heaps into
+		// the single serial heapItems right away and refund evicted tuples back
+		// to curMem so recursive spill passes never hold duplicate Top-K heaps.
+		if useTopK {
+			for pw := range workerHeaps {
+				wh := workerHeaps[pw]
+				workerHeaps[pw] = nil
+				workerResults[pw] = nil
+				for _, item := range wh {
+					seqCounter++
+					item.seq = seqCounter
+					itemBytes := tupleOwnedApproxBytes(item.keys) + tupleOwnedApproxBytes(item.tuple)
+					if len(heapItems) < keep {
+						heapItems = append(heapItems, item)
+						heapMem += itemBytes
+						siftUp(len(heapItems) - 1)
+					} else if cp.compareTopKGroup(item.keys, item.seq, heapItems[0].keys, heapItems[0].seq) < 0 {
+						evictedBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
+						heapItems[0] = item
+						heapMem += itemBytes - evictedBytes
+						siftDown(0)
+						if evictedBytes > 0 {
+							curMem.Add(-evictedBytes)
+						}
+					} else {
+						if itemBytes > 0 {
+							curMem.Add(-itemBytes)
+						}
+					}
+				}
+			}
+		}
+
+		harvestTableSerial := func(tbl *dictEvalPhase2Table) error {
+			nGroups := len(tbl.keys)
+			prevOutLen := len(outTuples)
+			prevOutMem := outTuplesMem
+			var (
+				prevHeap    []dictEvalTopKItem
+				prevHeapMem = heapMem
+				prevSeq     = seqCounter
+			)
+			if useTopK && maxMem > 0 && len(heapItems) > 0 {
+				prevHeap = append([]dictEvalTopKItem(nil), heapItems...)
+			}
+			rollbackSerialHarvest := func() {
+				if useTopK {
+					if maxMem > 0 {
+						if len(prevHeap) > 0 {
+							heapItems = prevHeap
+						} else {
+							clear(heapItems)
+							heapItems = heapItems[:0]
+						}
+						if diff := prevHeapMem - heapMem; diff != 0 {
+							curMem.Add(diff)
+						}
+						heapMem = prevHeapMem
+						seqCounter = prevSeq
+					}
+					return
+				}
+				clear(outTuples[prevOutLen:])
+				outTuples = outTuples[:prevOutLen]
+				if refund := outTuplesMem - prevOutMem; refund > 0 {
+					curMem.Add(-refund)
+				}
+				outTuplesMem = prevOutMem
+			}
+			for gi := 0; gi < nGroups; gi++ {
+				if gi&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						rollbackSerialHarvest()
+						return err
+					}
+				}
+				if hasFastHavingCount {
+					cnt := tbl.scalars[gi*stride+fastHavingWordOff]
+					var pass bool
+					switch fastHavingOp {
+					case OpGt:
+						pass = cnt > fastHavingVal
+					case OpGte:
+						pass = cnt >= fastHavingVal
+					case OpLt:
+						pass = cnt < fastHavingVal
+					case OpLte:
+						pass = cnt <= fastHavingVal
+					case OpEq:
+						pass = cnt == fastHavingVal
+					case OpNeq:
+						pass = cnt != fastHavingVal
+					}
+					if !pass {
+						continue
+					}
+				}
+				tbl.fillTupleBorrowed(gi, &layout, cp.opts.NullSemantics, cp.opts.ExactIntSumString, tupScratch)
+				if cp.havingExpr != nil && !hasFastHavingCount {
+					ok, err := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &rowArena, cp.opts.NullSemantics)
+					if err != nil {
+						rollbackSerialHarvest()
+						return err
+					}
+					rowArena.Reset()
+					if !ok {
+						continue
+					}
+				}
+				if useTopK {
+					for oi, ob := range cp.orderBy {
+						v, err := ob.expr.Eval(tupScratch, RowMeta{}, &rowArena, cp.opts.NullSemantics)
+						if err != nil {
+							rollbackSerialHarvest()
+							return err
+						}
+						keyScratch[oi] = v
+					}
+					seqCounter++
+					if len(heapItems) < keep {
+						ownedKeys := cloneTupleOwned(keyScratch)
+						ownedTup := cloneTupleOwned(tupScratch)
+						rowArena.Reset()
+						entryBytes := tupleOwnedApproxBytes(ownedKeys) + tupleOwnedApproxBytes(ownedTup)
+						if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
+							rollbackSerialHarvest()
+							return ErrMemoryLimitExceeded
+						}
+						heapItems = append(heapItems, dictEvalTopKItem{
+							seq:   seqCounter,
+							keys:  ownedKeys,
+							tuple: ownedTup,
+						})
+						heapMem += entryBytes
+						siftUp(len(heapItems) - 1)
+					} else if cp.compareTopKGroup(keyScratch, seqCounter, heapItems[0].keys, heapItems[0].seq) < 0 {
+						oldBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
+						ownedKeys := cloneTupleOwned(keyScratch)
+						ownedTup := cloneTupleOwned(tupScratch)
+						rowArena.Reset()
+						newBytes := tupleOwnedApproxBytes(ownedKeys) + tupleOwnedApproxBytes(ownedTup)
+						delta := newBytes - oldBytes
+						if delta > 0 {
+							if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+								rollbackSerialHarvest()
+								return ErrMemoryLimitExceeded
+							}
+						} else if delta < 0 {
+							curMem.Add(delta)
+						}
+						heapMem += delta
+						heapItems[0] = dictEvalTopKItem{
+							seq:   seqCounter,
+							keys:  ownedKeys,
+							tuple: ownedTup,
+						}
+						siftDown(0)
+					} else {
+						rowArena.Reset()
+					}
+					continue
+				}
+				ownedTup := cloneTupleOwned(tupScratch)
+				if maxMem > 0 {
+					entryBytes := tupleOwnedApproxBytes(ownedTup)
+					if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
+						rollbackSerialHarvest()
+						return ErrMemoryLimitExceeded
+					}
+					outTuplesMem += entryBytes
+				}
+				outTuples = append(outTuples, ownedTup)
+			}
+			totalGroups.Add(int64(nGroups))
+			return nil
+		}
+
+		var processSpilledPartitionRecursive func(store *dictEvalSpillStore, partIdx int, depth int) error
+		processSpilledPartitionRecursive = func(store *dictEvalSpillStore, partIdx int, depth int) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !store.HasSpilled(partIdx) || store.PartitionRecCount(partIdx) == 0 {
+				return nil
+			}
+			partRecs := store.PartitionRecCount(partIdx)
+
+			tbl := newDictEvalPhase2Table(64, stride, numStr)
+			initBytes := tbl.approxBytes()
+			releaseLocalTbl := func() {
+				if tbl != nil {
+					if tbl.accounted > 0 {
+						curMem.Add(-tbl.accounted)
+						tbl.accounted = 0
+					}
+					releaseDictEvalPhase2Table(tbl)
+					tbl = nil
+				}
+			}
+			var buildErr error
+			partTblMaxMem := tblMaxMem
+			if useTopK && maxMem > 0 {
+				remSlots := keep - len(heapItems)
+				perItem := int64(1+layout.numAggs+len(cp.orderBy))*valueElemSize + int64(1+numStr)*128
+				remReserve := max(int64(remSlots)*perItem, 2048)
+				if remReserve > maxMem/2 {
+					remReserve = maxMem / 2
+				}
+				if dyn := maxMem - remReserve; dyn > partTblMaxMem {
+					partTblMaxMem = dyn
+				}
+			}
+			if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, partTblMaxMem) {
+				releaseDictEvalPhase2Table(tbl)
+				tbl = nil
+				buildErr = ErrMemoryLimitExceeded
+			} else {
+				tbl.accounted = initBytes
+				buildErr = store.ForEachChunk(ctx, partIdx, &readScratch, func(chunk []byte, recs int) error {
+					return tbl.consumeChunkCopied(chunk, recs, &layout, partTblMaxMem, &curMem, &peakMem)
+				})
+			}
+
+			if buildErr == nil {
+				hErr := harvestTableSerial(tbl)
+				releaseLocalTbl()
+				if hErr == nil {
+					store.ReleasePartition(partIdx)
+					return nil
+				}
+				buildErr = hErr
+			} else {
+				releaseLocalTbl()
+			}
+			if !errors.Is(buildErr, ErrMemoryLimitExceeded) {
+				return buildErr
+			}
+			if depth >= dictEvalMaxRecursiveDepth || partRecs <= 1 {
+				return ErrMemoryLimitExceeded
+			}
+
+			// Recursively re-hash partition partIdx into subParts child spill files
+			// using SplitMix64 on the stored 64-bit key hash (zero key re-hashing).
+			subParts := dictEvalSubSplitParts
+			if maxMem > 0 && maxMem < 64<<10 {
+				subParts = dictEvalSubSplitTightParts
+			}
+			subShift := uint(64 - bits.TrailingZeros(uint(subParts)))
+			subStore := newDictEvalSpillStore(subParts, maxMem, &curMem, &peakMem, store.Dir())
+			defer subStore.Close()
+
+			// Opportunistically stage records in tiny per-subPart buffers when RAM
+			// permits so we coalesce frames instead of writing 1 frame per record.
+			subBufCap := 0
+			var subStageReserved int64
+			if maxMem == 0 {
+				subBufCap = 4096
+			} else {
+				readReserve := store.parts[partIdx].maxChunkBytes + int64(store.readerBufSize)
+				avail := maxMem - curMem.Load() - readReserve
+				if avail >= int64(subParts)*512 {
+					cand := int(min(avail/int64(subParts*4), 4096))
+					if cand >= 256 && tryReserveAtomicMem(&curMem, &peakMem, int64(subParts)*int64(cand), maxMem) {
+						subBufCap = cand
+						subStageReserved = int64(subParts) * int64(cand)
+					}
+				}
+			}
+			var subBufs [][]byte
+			var subRecs []int
+			if subBufCap > 0 {
+				subBufs = make([][]byte, subParts)
+				subRecs = make([]int, subParts)
+				for sp := 0; sp < subParts; sp++ {
+					subBufs[sp] = make([]byte, 0, subBufCap)
+				}
+			}
+			releaseSubStage := func() {
+				if subStageReserved > 0 {
+					curMem.Add(-subStageReserved)
+					subStageReserved = 0
+				}
+				subBufs = nil
+				subRecs = nil
+			}
+			defer releaseSubStage()
+
+			var (
+				firstHash   uint64
+				haveHash    bool
+				allSameHash = true
+			)
+			splitErr := store.ForEachChunk(ctx, partIdx, &readScratch, func(chunk []byte, recs int) error {
+				pos := 0
+				for i := 0; i < recs; i++ {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					recSize, rErr := dictEvalRecordByteSize(chunk[pos:], stride, numStr)
+					if rErr != nil {
+						return rErr
+					}
+					rec := chunk[pos : pos+recSize]
+					h := binary.LittleEndian.Uint64(rec[0:8])
+					if !haveHash {
+						firstHash = h
+						haveHash = true
+					} else if h != firstHash {
+						allSameHash = false
+					}
+					sp := int(mixDictEvalHash(h, depth+1) >> subShift)
+					if subBufCap > 0 && recSize <= subBufCap {
+						if len(subBufs[sp])+recSize > subBufCap {
+							if err := subStore.AppendChunk(sp, subBufs[sp], subRecs[sp]); err != nil {
+								return err
+							}
+							subBufs[sp] = subBufs[sp][:0]
+							subRecs[sp] = 0
+						}
+						subBufs[sp] = append(subBufs[sp], rec...)
+						subRecs[sp]++
+					} else {
+						if subBufCap > 0 && subRecs[sp] > 0 {
+							if err := subStore.AppendChunk(sp, subBufs[sp], subRecs[sp]); err != nil {
+								return err
+							}
+							subBufs[sp] = subBufs[sp][:0]
+							subRecs[sp] = 0
+						}
+						if err := subStore.AppendChunk(sp, rec, 1); err != nil {
+							return err
+						}
+					}
+					pos += recSize
+				}
+				return nil
+			})
+			if splitErr == nil && subBufCap > 0 {
+				for sp := 0; sp < subParts; sp++ {
+					if subRecs[sp] > 0 {
+						if err := subStore.AppendChunk(sp, subBufs[sp], subRecs[sp]); err != nil {
+							splitErr = err
+							break
+						}
+					}
+				}
+			}
+			releaseSubStage()
+			if splitErr != nil {
+				return splitErr
+			}
+			if err := subStore.SealForRead(); err != nil {
+				return err
+			}
+			// Reclaim parent partition's spill file before recursing into children.
+			store.ReleasePartition(partIdx)
+
+			nonEmptySub := 0
+			var maxSubRecs int64
+			for sp := 0; sp < subParts; sp++ {
+				if rc := subStore.PartitionRecCount(sp); rc > 0 {
+					nonEmptySub++
+					if rc > maxSubRecs {
+						maxSubRecs = rc
+					}
+				}
+			}
+			// Fail closed immediately only when every record shares the exact
+			// same 64-bit group hash (so further hash-mixing depths cannot split
+			// them). Distinct hashes that collided in one sub-bucket at this
+			// depth are allowed to retry up to dictEvalMaxRecursiveDepth.
+			if nonEmptySub <= 1 && maxSubRecs >= partRecs && allSameHash {
+				return ErrMemoryLimitExceeded
+			}
+			recursiveSplits.Add(1)
+
+			for sp := 0; sp < subParts; sp++ {
+				if subStore.PartitionRecCount(sp) == 0 {
+					continue
+				}
+				if err := processSpilledPartitionRecursive(subStore, sp, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		for _, p := range deferredParts {
+			if err := processSpilledPartitionRecursive(spillStore, p, 0); err != nil {
+				return nil, true, err
+			}
+		}
+		if useTopK {
+			serialResults = make([][]Value, len(heapItems))
+			for i := range heapItems {
+				serialResults[i] = heapItems[i].tuple
+			}
+		} else {
+			serialResults = outTuples
+		}
+	}
+
+	totalOut := len(serialResults)
 	for pw := range workerResults {
 		totalOut += len(workerResults[pw])
 	}
@@ -3798,6 +6201,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	for pw := range workerResults {
 		combined = append(combined, workerResults[pw]...)
 	}
+	combined = append(combined, serialResults...)
 
 	if nullCount > 0 {
 		totalGroups.Add(1)
@@ -3834,6 +6238,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	notifyColumnarPreFilterStatsHook(scanStats)
 	stats.GroupsCreated = totalGroups.Load()
 	stats.MemoryBytesUsed = peakMem.Load()
+	notifySpillTelemetry()
 	if len(combined) == 0 {
 		return nil, true, nil
 	}
@@ -3847,11 +6252,12 @@ var emptyNonNilBytes = []byte{}
 // should be populated for tryExecColumnarDictEvalPartitioned.
 // ColumnarBatchScanOptions.PopulateDictHashes hashes every decoded dict column
 // (including non-key LIKE/NOT LIKE filter columns such as URL/Title), so we
-// disable it when keys are regexp-transformed, when any dict substring filter
-// (LIKE / NOT LIKE) is present, or when any dict predicate targets a non-key
-// column. Surviving key codes are hashed on demand via xxh3.Hash.
-func dictEvalPartWantPopulateDictHashes(isRegexp bool, keySlot int, fastFilter []columnarFastPred) bool {
-	if isRegexp {
+// disable it when keys are transformed (REGEXP_REPLACE / LOWER / UPPER /
+// SUBSTRING), when any dict substring filter (LIKE / NOT LIKE) is present, or
+// when any dict predicate targets a non-key column. Surviving key codes are
+// hashed on demand via xxh3.Hash.
+func dictEvalPartWantPopulateDictHashes(isTransformedKey bool, keySlot int, fastFilter []columnarFastPred) bool {
+	if isTransformedKey {
 		return false
 	}
 	for i := range fastFilter {

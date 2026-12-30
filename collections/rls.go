@@ -1121,7 +1121,13 @@ func (c *Collection) rlsDocFormat() DocumentFormat {
 
 // CheckRLSRead evaluates the RLS read policy against doc for principal p.
 func (c *Collection) CheckRLSRead(ctx context.Context, p Principal, policy RLSPolicy, doc []byte) (bool, error) {
-	return c.checkRLSReadWithMaterializer(ctx, p, policy, c.rlsDocFormat(), doc, nil, nil)
+	return c.checkRLSReadWithMaterializerBounded(ctx, p, policy, c.rlsDocFormat(), doc, nil, nil, 0)
+}
+
+// CheckRLSReadBounded evaluates the RLS read policy against doc while capping
+// TemplateV1 JSON materialization to maxMaterializeBytes when > 0.
+func (c *Collection) CheckRLSReadBounded(ctx context.Context, p Principal, policy RLSPolicy, doc []byte, maxMaterializeBytes int64) (bool, error) {
+	return c.checkRLSReadWithMaterializerBounded(ctx, p, policy, c.rlsDocFormat(), doc, nil, nil, maxMaterializeBytes)
 }
 
 func (c *Collection) checkRLSReadWithMaterializer(
@@ -1133,10 +1139,23 @@ func (c *Collection) checkRLSReadWithMaterializer(
 	mat *StoredDocumentJSONMaterializer,
 	jsonScratch *[]byte,
 ) (bool, error) {
+	return c.checkRLSReadWithMaterializerBounded(ctx, p, policy, format, doc, mat, jsonScratch, 0)
+}
+
+func (c *Collection) checkRLSReadWithMaterializerBounded(
+	ctx context.Context,
+	p Principal,
+	policy RLSPolicy,
+	format DocumentFormat,
+	doc []byte,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+	maxMaterializeBytes int64,
+) (bool, error) {
 	if !policy.Enabled || p.AllowBypass {
 		return true, nil
 	}
-	evalDoc, evalFormat, err := c.materializeRLSDoc(doc, format, mat, jsonScratch)
+	evalDoc, evalFormat, err := c.materializeRLSDocBounded(doc, format, mat, jsonScratch, maxMaterializeBytes)
 	if err != nil {
 		return false, err
 	}
@@ -1530,13 +1549,30 @@ func (c *Collection) materializeRLSDoc(
 	mat *StoredDocumentJSONMaterializer,
 	jsonScratch *[]byte,
 ) ([]byte, DocumentFormat, error) {
+	return c.materializeRLSDocBounded(doc, format, mat, jsonScratch, 0)
+}
+
+func (c *Collection) materializeRLSDocBounded(
+	doc []byte,
+	format DocumentFormat,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+	maxMaterializeBytes int64,
+) ([]byte, DocumentFormat, error) {
 	if len(doc) == 0 {
 		return doc, format, nil
 	}
 	if hasTemplateV1Magic(doc, templateV1InputMagic) {
-		jsonDoc, err := materializeTemplateV1InputEnvelopeJSON(doc)
+		var dst []byte
+		if jsonScratch != nil {
+			dst = (*jsonScratch)[:0]
+		}
+		jsonDoc, err := materializeTemplateV1InputEnvelopeJSONBounded(doc, dst, maxMaterializeBytes)
 		if err != nil {
 			return nil, "", err
+		}
+		if jsonScratch != nil {
+			*jsonScratch = jsonDoc
 		}
 		return jsonDoc, DocumentFormatJSON, nil
 	}
@@ -1549,7 +1585,15 @@ func (c *Collection) materializeRLSDoc(
 			if jsonScratch != nil {
 				dst = (*jsonScratch)[:0]
 			}
-			raw, err := mat.MaterializeJSONInto(dst, doc)
+			var (
+				raw []byte
+				err error
+			)
+			if maxMaterializeBytes > 0 {
+				raw, err = mat.MaterializeJSONIntoWithMaxBytes(dst, doc, maxMaterializeBytes)
+			} else {
+				raw, err = mat.MaterializeJSONInto(dst, doc)
+			}
 			if err != nil {
 				return nil, "", err
 			}
@@ -1566,7 +1610,12 @@ func (c *Collection) materializeRLSDoc(
 			return nil, "", err
 		}
 		defer func() { _ = oneShot.Close() }()
-		raw, err := oneShot.MaterializeJSONInto(nil, doc)
+		var raw []byte
+		if maxMaterializeBytes > 0 {
+			raw, err = oneShot.MaterializeJSONIntoWithMaxBytes(nil, doc, maxMaterializeBytes)
+		} else {
+			raw, err = oneShot.MaterializeJSONInto(nil, doc)
+		}
 		if err != nil {
 			return nil, "", err
 		}
@@ -1576,6 +1625,10 @@ func (c *Collection) materializeRLSDoc(
 }
 
 func materializeTemplateV1InputEnvelopeJSON(doc []byte) ([]byte, error) {
+	return materializeTemplateV1InputEnvelopeJSONBounded(doc, nil, 0)
+}
+
+func materializeTemplateV1InputEnvelopeJSONBounded(doc []byte, dst []byte, maxMaterializeBytes int64) ([]byte, error) {
 	parsed, err := parseTemplateV1InsertEnvelope(doc)
 	if err != nil {
 		return nil, err
@@ -1601,7 +1654,12 @@ func materializeTemplateV1InputEnvelopeJSON(doc []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return appendTemplateV1StoredDocumentJSON(nil, stored, mem)
+	if maxMaterializeBytes > 0 {
+		if _, err := templateV1StoredDocumentJSONLen(stored, mem, maxMaterializeBytes); err != nil {
+			return nil, err
+		}
+	}
+	return appendTemplateV1StoredDocumentJSON(dst, stored, mem)
 }
 
 func looksLikeBSONDoc(doc []byte) bool {
@@ -2064,6 +2122,82 @@ func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []
 			return dst[:0], "", false, nil
 		}
 		val = append(dst[:0], val...)
+	}
+	return val, fmtID, true, nil
+}
+
+// GetIntoWithFormatBoundedContext reads one document by primary ID into dst
+// while enforcing Row-Level Security and bounding external value-log decodes,
+// inline/reconstructed document reads, and TemplateV1 RLS materialization to
+// the caller's remaining live headroom.
+func (c *Collection) GetIntoWithFormatBoundedContext(
+	ctx context.Context,
+	documentID []byte,
+	dst []byte,
+	maxExternalDecodeBytes int64,
+	remainingLiveBytes func() (int64, error),
+) ([]byte, DocumentFormat, bool, error) {
+	if maxExternalDecodeBytes <= 0 && remainingLiveBytes == nil {
+		return c.GetIntoWithFormatContext(ctx, documentID, dst)
+	}
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
+	if c.RLSEnabled() {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return dst[:0], "", false, err
+		}
+	} else {
+		bypass = true
+	}
+	view, err := c.openCollectionReadViewUncheckedContext(ctx)
+	if err != nil {
+		return dst[:0], "", false, err
+	}
+	defer func() {
+		_ = view.Close()
+	}()
+	// Read into a private buffer for non-bypass callers so unauthorized document
+	// bytes are never written into caller-owned dst backing arrays.
+	readDst := dst
+	if !bypass {
+		readDst = nil
+	}
+	val, fmtID, found, err := view.getIntoWithFormatUncheckedBounded(documentID, readDst, maxExternalDecodeBytes, remainingLiveBytes, remainingLiveBytes, 0, nil)
+	if err != nil || !found {
+		if !bypass {
+			return dst[:0], fmtID, found, err
+		}
+		return val, fmtID, found, err
+	}
+	if !bypass {
+		var rlsMatCap int64
+		if remainingLiveBytes != nil && (hasTemplateV1Magic(val, templateV1StoredMagic) || hasTemplateV1Magic(val, templateV1InputMagic)) {
+			rem, remErr := remainingLiveBytes()
+			if remErr != nil {
+				return dst[:0], "", false, remErr
+			}
+			// Account for val still being live while TemplateV1 RLS materializes JSON.
+			avail := rem - int64(len(val))
+			if avail <= 0 {
+				return dst[:0], "", false, ErrIndexedRawDocBudgetExceeded
+			}
+			rlsMatCap = avail
+		}
+		allowed, checkErr := c.checkRLSReadWithMaterializerBounded(ctx, p, policy, normalizedDocumentFormat(fmtID), val, nil, nil, rlsMatCap)
+		if checkErr != nil {
+			return dst[:0], "", false, checkErr
+		}
+		if !allowed {
+			return dst[:0], "", false, nil
+		}
+		if cap(dst) >= len(val) {
+			val = append(dst[:0], val...)
+		}
 	}
 	return val, fmtID, true, nil
 }

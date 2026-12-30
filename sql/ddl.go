@@ -4093,6 +4093,7 @@ func inferCTASProjectionSchema(
 	var sources []ctasSourceSchema
 	var sourceNames [][2]string // {alias, tableName} per source, for qualified stars
 	sourceTypes := make(map[string]string)
+	sourceQualTypes := make(map[recordColumn]string)
 	addSource := func(alias, tableName string, sc ctasSourceSchema) {
 		sources = append(sources, sc)
 		sourceNames = append(sourceNames, [2]string{alias, tableName})
@@ -4107,14 +4108,20 @@ func inferCTASProjectionSchema(
 			if _, exists := sourceTypes[col]; !exists {
 				sourceTypes[col] = t
 			}
+			if _, exists := sourceQualTypes[recordColumn{source: "", field: col}]; !exists {
+				sourceQualTypes[recordColumn{source: "", field: col}] = t
+			}
 			if alias != "" {
 				sourceTypes[alias+"."+col] = t
+				sourceQualTypes[recordColumn{source: alias, field: col}] = t
 			}
 			if tableName != "" && tableName != alias {
 				sourceTypes[tableName+"."+col] = t
+				sourceQualTypes[recordColumn{source: tableName, field: col}] = t
 			}
 			if tableName != "" && !strings.Contains(tableName, ".") {
 				sourceTypes["public."+tableName+"."+col] = t
+				sourceQualTypes[recordColumn{source: "public." + tableName, field: col}] = t
 			}
 		}
 		if alias != "" {
@@ -4414,6 +4421,36 @@ func inferCTASProjectionSchema(
 		uType := ctasTypeMixed
 		if sourceTypes[ctasBSONSourceKey] != "" {
 			uType = ctasTypeByteaArray
+		} else if sel.Unnest.PathIdent != nil && len(sel.Unnest.PathIdent.Parts) > 0 {
+			parts := sel.Unnest.PathIdent.Parts
+			if len(parts) == 1 {
+				if pt, ok := sourceQualTypes[recordColumn{source: "", field: parts[0]}]; ok && pt == ctasTypeByteaArray {
+					uType = ctasTypeByteaArray
+				}
+			} else {
+				matched := false
+				if len(parts) >= 3 {
+					if pt, ok := sourceQualTypes[recordColumn{source: parts[0] + "." + parts[1], field: parts[2]}]; ok {
+						matched = true
+						if pt == ctasTypeByteaArray {
+							uType = ctasTypeByteaArray
+						}
+					}
+				}
+				if !matched {
+					if pt, ok := sourceQualTypes[recordColumn{source: parts[0], field: parts[1]}]; ok {
+						matched = true
+						if pt == ctasTypeByteaArray {
+							uType = ctasTypeByteaArray
+						}
+					}
+				}
+				if !matched {
+					if pt, ok := sourceQualTypes[recordColumn{source: "", field: parts[0]}]; ok && pt == ctasTypeByteaArray {
+						uType = ctasTypeByteaArray
+					}
+				}
+			}
 		} else if pt, ok := lookupCTASSourceType(sourceTypes, sel.Unnest.Path); ok && pt == ctasTypeByteaArray {
 			uType = ctasTypeByteaArray
 		} else if sel.Unnest.Path != "" {

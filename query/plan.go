@@ -141,6 +141,7 @@ type HybridSearchSpec struct {
 // UnnestSpec describes a streaming array unnest stage ($unwind / UNNEST).
 type UnnestSpec struct {
 	Path          string
+	PathParts     []string
 	Alias         string
 	IndexAlias    string
 	PreserveEmpty bool
@@ -168,6 +169,20 @@ type LookupSpec struct {
 	// ForeignFields optionally restricts which fields are projected from matched
 	// foreign documents. Empty projects the full foreign document as an object.
 	ForeignFields []string
+	// RawDocAs optionally names an additional virtual slot populated with the
+	// literal foreign document members (without injecting a synthetic storage
+	// "_id" key) so JSON arrow/extract operations on reserved metadata names
+	// read only real document keys while ordinary alias._id stays intact.
+	RawDocAs string
+	// RawDocFields optionally restricts RawDocAs to only the listed literal
+	// top-level document paths (without injecting synthetic _id/_score metadata).
+	// When empty and RawDocAs is set, the full raw document is decoded.
+	RawDocFields []string
+	// RawBSONDocAs optionally names an additional virtual slot populated with
+	// raw BSON document bytes for BSON foreign collections (or NULL for
+	// non-BSON / unmatched LEFT JOIN rows) so JSON_EXTRACT_RAW_BSON preserves
+	// Extended JSON wrapper traversal and native binary leaves with parity.
+	RawBSONDocAs string
 }
 
 // NamedExpr pairs an output alias with an expression.

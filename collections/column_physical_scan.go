@@ -10,6 +10,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
@@ -239,6 +240,9 @@ type columnPhysicalScanSnapshotView struct {
 	ColumnAssetRootDir    string
 	AssetNamespace        string
 	ManifestCatalogBytes  int64
+	cipher                *crypto.FrameCipher
+	cipherBound           bool
+	cipherStamp           columnAssetCipherStamp
 	snapshot              *backenddb.Snapshot
 	nativePhysical        *nativeColumnPhysicalQuery
 	rlsEnforced           bool
@@ -474,6 +478,7 @@ func (c *Collection) prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars
 		RecoveryManifestChecksum:   cfg.RecoveryAuthoritativeManifest.Checksum,
 		AppliedCommandLSN:          cfg.RecoveryAuthoritativeAppliedCommandLSN,
 	}
+	handleCipher, handleCipherBound, handleCipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
 	rowAssetConfig := columnStoreRowAssetConfig(cfg)
 	view := columnPhysicalScanSnapshotView{
 		CollectionName:     collectionName,
@@ -486,6 +491,9 @@ func (c *Collection) prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars
 		Diagnostics:        diag,
 		ColumnAssetRootDir: c.db.ColumnAssetRootDir(),
 		AssetNamespace:     cfg.AssetManager.Namespace,
+		cipher:             handleCipher,
+		cipherBound:        handleCipherBound,
+		cipherStamp:        handleCipherStamp,
 	}
 
 	if err := validateColumnManifestIdentityAtRoot(snap, rootID, *cfg.ActiveManifest); err != nil {

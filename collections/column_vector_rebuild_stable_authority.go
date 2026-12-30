@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -16,6 +17,9 @@ type columnVectorGraphStableResourceAccumulator struct {
 	candidateAdmission *typedGraphFoldAssetAdmission
 	registry           *rootpublication.IdentityPinRegistry
 	builder            *rootpublication.StableResourceSetBuilder
+	cipher             *crypto.FrameCipher
+	cipherBound        bool
+	cipherOnly         bool
 	segments           uint64
 	contentSyncs       uint64
 	namespaceSyncs     uint64
@@ -49,6 +53,9 @@ func (authority *columnVectorGraphStableResourceAccumulator) newAppender(rootDir
 	}
 	appender.stableVectorGraphAuthority = true
 	appender.candidateAdmission = authority.candidateAdmission
+	if authority.cipherBound {
+		appender.setCipherBound(authority.cipher, true)
+	}
 	return appender, nil
 }
 
@@ -140,11 +147,21 @@ func newColumnVectorGraphAssetAppender(rootDir string, cfg ColumnStoreConfig, au
 	if authority == nil {
 		return newNextColumnPhysicalAssetSegmentAppender(rootDir, cfg)
 	}
+	if authority.cipherOnly {
+		appender, err := newNextColumnPhysicalAssetSegmentAppender(rootDir, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if authority.cipherBound {
+			appender.setCipherBound(authority.cipher, true)
+		}
+		return appender, nil
+	}
 	return authority.newAppender(rootDir, cfg)
 }
 
 func closeColumnVectorGraphAssetAppender(appender *columnPhysicalAssetSegmentAppender, authority *columnVectorGraphStableResourceAccumulator) error {
-	if authority == nil {
+	if authority == nil || authority.cipherOnly {
 		return appender.close()
 	}
 	return authority.closeAppender(appender)

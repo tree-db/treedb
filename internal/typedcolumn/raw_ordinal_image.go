@@ -219,16 +219,29 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 	bound.add(&meta, 16, pn, uint64(len(SortKeyAsc)))             // sort key
 	bound.add(&meta, 4, bound.product(uint64(g), 60+2*pn))        // marks
 	bound.add(&meta, rowLocatorContiguousPayloadBytes+4)          // locators, including empty representation
-	bound.add(&meta, 80+2*152, pn, vn, uint64(len(imageOpts.LayoutLogicalTypes[p.Name])), uint64(len(imageOpts.LayoutLogicalTypes[v.Name])), uint64(len(imageOpts.DictionaryCollation[p.Name])), uint64(len(imageOpts.DictionaryCollation[v.Name])), bound.product(uint64(g), 2*88))
+	lcHeaderBytes := uint64(80)
+	if !imageOpts.DisableLayoutContractV4 {
+		lcHeaderBytes += 60 // ColumnStats + DictLengths + DictLengthsIndex (3 x 20B)
+	}
+	bound.add(&meta, lcHeaderBytes+2*152, pn, vn, uint64(len(imageOpts.LayoutLogicalTypes[p.Name])), uint64(len(imageOpts.LayoutLogicalTypes[v.Name])), uint64(len(imageOpts.DictionaryCollation[p.Name])), uint64(len(imageOpts.DictionaryCollation[v.Name])), bound.product(uint64(g), 2*88))
 	if list {
 		bound.add(&meta, 56)
 	}
-	// At most eleven sections: four structural, two stats/pruning, dictionary,
-	// layout, primary data and two value sections. Each directory entry has 64
-	// fixed/framing bytes; names and column strings are accounted separately.
-	bound.add(&meta, 32+11*64, uint64(len("part_descriptor")+len("sort_key")+len("sort_key_marks")+len("primary_id_locators")+len("column_stats")+len("column_pruning")+len("part_dictionaries")+len("writer_layout_contract")), pn, 2*vn)
+	// At most twelve sections: four structural, two stats/pruning, dict lengths,
+	// dictionary, layout, primary data and two value sections. Each directory entry
+	// has 64 fixed/framing bytes; names and column strings are accounted separately.
+	bound.add(&meta, 32+12*64, uint64(len("part_descriptor")+len("sort_key")+len("sort_key_marks")+len("primary_id_locators")+len("column_stats")+len("column_pruning")+len("part_dict_lengths")+len("part_dictionaries")+len("writer_layout_contract")), pn, 2*vn)
 	if uint64(len(imageOpts.Dictionaries)) > math.MaxUint32 {
 		return plan, ErrRawOrdinalImageUnsupported
+	}
+	if len(imageOpts.Dictionaries) > 0 {
+		dlenBound, err := EstimateDictLengthsSectionBytes(imageOpts.Dictionaries)
+		if err != nil {
+			return plan, errRawOrdinalImageCapacity
+		}
+		if dlenBound > 0 {
+			bound.add(&meta, uint64(dlenBound))
+		}
 	}
 	for name, entries := range imageOpts.Dictionaries {
 		if uint64(len(entries)) > math.MaxUint32 {
@@ -258,7 +271,8 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 		for _, shape := range []ColumnStatsSelectionShape{ColumnStatsSelectionFullBlock, ColumnStatsSelectionAllRows} {
 			bound.add(&envelope, 4+uint64(len(shape)))
 		}
-		bound.add(&meta, 28, envelope, 76, bound.product(uint64(g), 84))
+		// v1 payload (74+g*84) + v2 Sum128 (17+g*17) + v3 ZeroCount (9+g*5) = 100+g*106; add slight headroom.
+		bound.add(&meta, 28, envelope, 104, bound.product(uint64(g), 108))
 		pruningPayload = 36
 		bound.add(&pruningPayload, bound.product(uint64(g), uint64(int64PruningBlockEncodedBytes)), bound.product(uint64(rows), 16))
 		pruningEnvelope := uint64(80) + vn + uint64(len(ColumnPruningPayloadInt64ValueRowsV1))
@@ -268,7 +282,7 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 		bound.add(&meta, 28, pruningEnvelope, pruningPayload)
 	}
 	imageBound := meta
-	bound.add(&imageBound, primary, value, offsets, 11*uint64(align-1))
+	bound.add(&imageBound, primary, value, offsets, 12*uint64(align-1))
 	if bound.failed || imageBound > uint64(int(^uint(0)>>1)) || meta > uint64(int(^uint(0)>>1)) {
 		return plan, errRawOrdinalImageCapacity
 	}
@@ -315,8 +329,8 @@ func PlanRawOrdinalColumnPartImageShape(opts Options, shape RawOrdinalColumnShap
 	}
 	add(pruningPayload)
 	add(rowLocatorContiguousPayloadBytes + 4)
-	array(11, unsafe.Sizeof(columnPartImageSectionData{}))
-	array(11, unsafe.Sizeof(ColumnPartImageSection{}))
+	array(12, unsafe.Sizeof(columnPartImageSectionData{}))
+	array(12, unsafe.Sizeof(ColumnPartImageSection{}))
 	add(imageBound)
 	// Encoder dictionary/name sorting and stats/pruning envelope conversion.
 	array(uint64(len(imageOpts.Dictionaries)), unsafe.Sizeof(string("")))
@@ -589,6 +603,9 @@ func BuildRawOrdinalColumnPartImage(partID uint64, opts Options, values RawOrdin
 		return RawOrdinalColumnPartImageResult{}, err
 	}
 	if err = b.addPruningMetadataSection(); err != nil {
+		return RawOrdinalColumnPartImageResult{}, err
+	}
+	if err = b.addDictLengthsSection(); err != nil {
 		return RawOrdinalColumnPartImageResult{}, err
 	}
 	if err = b.addDictionarySection(); err != nil {

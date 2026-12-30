@@ -928,17 +928,20 @@ func TestW16CEndToEndBalancedDictGatingAndParity(t *testing.T) {
 		frontBalLen[name] = len(fout)
 		frontBalCodec[name] = fc
 	}
-	// Under the shared #668 4.0 balanced read-amp ceiling applied uniformly
-	// across <=8 MiB and >8 MiB blocks, dense >8 MiB cliff_10m excludes ZSTD
-	// (stays raw) so front-coded MinLZ is strictly smaller instead of hitting a cliff.
-	if frontBalCodec["cliff_10m"] != CompressionMinLZ || frontBalLen["cliff_10m"] >= denseBalLen["cliff_10m"] {
-		t.Fatalf("cliff_10m expected front-coded MinLZ < dense raw under uniform 4.0 read-amp ceiling: front=(%s,%d) dense=%d",
+	// Under SectionRoleFullDictionary -> BalanceReadHeavyFullSection (8.0 >= 4.5),
+	// dense >8 MiB cliff_10m compresses with ZSTD (~4.6 MiB) while front-coded
+	// cliff_10m (7.85 MiB <= 8 MiB) compresses with MinLZ (~5.0 MiB), exercising
+	// the MinLZ cliff guard so BuildColumnPartImage must keep Dense+ZSTD rather
+	// than regressing size to Front+MinLZ.
+	if frontBalCodec["cliff_10m"] != CompressionMinLZ || frontBalLen["cliff_10m"] <= denseBalLen["cliff_10m"] {
+		t.Fatalf("cliff_10m expected front-coded MinLZ > dense ZSTD under BalanceReadHeavyFullSection: front=(%s,%d) dense=%d",
 			frontBalCodec["cliff_10m"], frontBalLen["cliff_10m"], denseBalLen["cliff_10m"])
 	}
 
 	// 1. AutoCodecBalanced: must NEVER exceed dense compressed size, must keep
-	// marginal ZSTD columns Dense (eliminating front-coded unpack CPU), and must
-	// select FrontCoded+MinLZ on prefix-heavy url_10m.
+	// cliff_10m Dense+ZSTD (avoiding MinLZ cliff regression), must compress
+	// >8 MiB jsonparams_10m with ZSTD instead of raw fallback, and must select
+	// FrontCoded+MinLZ on prefix-heavy url_10m/weburl_10m.
 	balOpts := ColumnPartImageOptions{
 		Dictionaries:              dicts,
 		SectionAutoCodec:          true,
@@ -982,16 +985,13 @@ func TestW16CEndToEndBalancedDictGatingAndParity(t *testing.T) {
 	if byNameBal["weburl_10m"].flags != dictionaryIndexedFlagFrontCoded || byNameBal["weburl_10m"].codec != CompressionMinLZ {
 		t.Fatalf("weburl_10m got flags=0x%x codec=%s want front-coded+minlz (strictly smaller and 1.9x faster decode)", byNameBal["weburl_10m"].flags, byNameBal["weburl_10m"].codec)
 	}
-	for _, wantMinLZ4M := range []string{"nattitle_4m", "cyrtitle_4m"} {
-		if byNameBal[wantMinLZ4M].codec != CompressionMinLZ {
-			t.Fatalf("balanced %s got flags=0x%x codec=%s want minlz (large dict ~16-22%% ZSTD delta < 30%% bar)",
-				wantMinLZ4M, byNameBal[wantMinLZ4M].flags, byNameBal[wantMinLZ4M].codec)
-		}
+	if byNameBal["cliff_10m"].flags != dictionaryIndexedFlagDense || byNameBal["cliff_10m"].codec != CompressionZSTD {
+		t.Fatalf("cliff_10m got flags=0x%x codec=%s want dense+zstd (must avoid MinLZ cliff regression)", byNameBal["cliff_10m"].flags, byNameBal["cliff_10m"].codec)
 	}
-	for _, wantNoZSTD := range []string{"cliff_10m", "nattitle_10m", "cyrtitle_10m", "jsonparams_10m"} {
-		if byNameBal[wantNoZSTD].codec == CompressionZSTD {
-			t.Fatalf("balanced %s got flags=0x%x codec=%s, expected ZSTD excluded under uniform 4.0 read-amp ceiling",
-				wantNoZSTD, byNameBal[wantNoZSTD].flags, byNameBal[wantNoZSTD].codec)
+	for _, wantZSTD := range []string{"nattitle_4m", "cyrtitle_4m", "nattitle_10m", "cyrtitle_10m", "jsonparams_10m"} {
+		if byNameBal[wantZSTD].codec != CompressionZSTD {
+			t.Fatalf("balanced %s got flags=0x%x codec=%s want zstd under BalanceReadHeavyFullSection",
+				wantZSTD, byNameBal[wantZSTD].flags, byNameBal[wantZSTD].codec)
 		}
 	}
 

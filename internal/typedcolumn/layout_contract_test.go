@@ -569,9 +569,14 @@ func encodeLayoutContractForTest(t *testing.T, contract ColumnPartLayoutContract
 			encodeColumnPartLayoutContractSection(&enc, aux.Section)
 		}
 	}
+	if contract.Version >= ColumnPartLayoutContractVersionV4 {
+		encodeColumnPartLayoutContractSection(&enc, contract.ColumnStats)
+		encodeColumnPartLayoutContractSection(&enc, contract.DictLengths)
+		encodeColumnPartLayoutContractSection(&enc, contract.DictLengthsIndex)
+	}
 	enc.u32(uint32(len(contract.Columns)))
 	for _, column := range contract.Columns {
-		if err := encodeColumnPartLayoutContractColumn(&enc, column); err != nil {
+		if err := encodeColumnPartLayoutContractColumnWithVersion(&enc, column, contract.Version); err != nil {
 			t.Fatalf("encode layout contract column: %v", err)
 		}
 	}
@@ -652,6 +657,17 @@ func mustLayoutContractBlockStoredBytesOffset(t *testing.T, contractRaw []byte, 
 			mustValidationSkipI64(t, &dec) // aux length
 			mustValidationReadU32(t, &dec) // aux checksum
 		}
+	}
+	if version >= ColumnPartLayoutContractVersionV4 {
+		mustValidationSkipI64(t, &dec) // column stats offset
+		mustValidationSkipI64(t, &dec) // column stats length
+		mustValidationReadU32(t, &dec) // column stats checksum
+		mustValidationSkipI64(t, &dec) // dict lengths offset
+		mustValidationSkipI64(t, &dec) // dict lengths length
+		mustValidationReadU32(t, &dec) // dict lengths checksum
+		mustValidationSkipI64(t, &dec) // dict lengths index offset
+		mustValidationSkipI64(t, &dec) // dict lengths index length
+		mustValidationReadU32(t, &dec) // dict lengths index checksum
 	}
 	columnCount := mustValidationReadU32(t, &dec)
 	for columnIndex := 0; columnIndex < int(columnCount); columnIndex++ {
@@ -919,8 +935,8 @@ func TestColumnPartLayoutContractLegacyV2MixedScalarInt64StreamingNormalized(t *
 			image := mustLayoutContractMixedInt64Image(t, tc.specs)
 			legacy := cloneColumnPartImageBytes(image)
 			contract := mustLayoutContractFromImage(t, legacy)
-			if contract.Version != ColumnPartLayoutContractVersion {
-				t.Fatalf("contract version=%d want %d", contract.Version, ColumnPartLayoutContractVersion)
+			if contract.Version != ColumnPartLayoutContractVersionV4 {
+				t.Fatalf("contract version=%d want %d", contract.Version, ColumnPartLayoutContractVersionV4)
 			}
 			col := mustLayoutContractColumnPtr(t, &contract, "v")
 			if col.DirectViewCertified || !col.StreamingCertified {
@@ -939,6 +955,9 @@ func TestColumnPartLayoutContractLegacyV2MixedScalarInt64StreamingNormalized(t *
 			contract.Version = legacyLayoutContractVersion
 			contract.DictionaryIndexHeader = ColumnPartLayoutContractSection{}
 			contract.AuxDictionaries = nil
+			contract.ColumnStats = ColumnPartLayoutContractSection{}
+			contract.DictLengths = ColumnPartLayoutContractSection{}
+			contract.DictLengthsIndex = ColumnPartLayoutContractSection{}
 			col.StreamingCertified = false
 			dictContractV3RewriteLayoutContractInImage(t, &legacy, contract)
 
@@ -1150,8 +1169,8 @@ func TestLayoutContractV3PerColumnDictionaryBlocksEncodeDecodeAndCertify(t *test
 		t.Fatalf("CertifyColumnPartLayoutContractFromImage: %v", err)
 	}
 	contract := cert.Contract
-	if contract.Version != ColumnPartLayoutContractVersion {
-		t.Fatalf("contract version=%d want %d", contract.Version, ColumnPartLayoutContractVersion)
+	if contract.Version != ColumnPartLayoutContractVersionV4 {
+		t.Fatalf("contract version=%d want %d", contract.Version, ColumnPartLayoutContractVersionV4)
 	}
 	dictSec, err := image.singleSection(ColumnPartImageSectionDictionaries)
 	if err != nil {
@@ -1304,8 +1323,8 @@ func TestLayoutContractV3MonolithicV1DictionaryAndLegacyV2Compat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CertifyColumnPartLayoutContractFromImage(v1 dict): %v", err)
 		}
-		if cert.Contract.Version != ColumnPartLayoutContractVersion {
-			t.Fatalf("version=%d want %d", cert.Contract.Version, ColumnPartLayoutContractVersion)
+		if cert.Contract.Version != ColumnPartLayoutContractVersionV4 {
+			t.Fatalf("version=%d want %d", cert.Contract.Version, ColumnPartLayoutContractVersionV4)
 		}
 		if cert.Contract.DictionaryIndexHeader != (ColumnPartLayoutContractSection{}) {
 			t.Fatalf("expected zero DictionaryIndexHeader for v1 monolithic dict, got %+v", cert.Contract.DictionaryIndexHeader)
@@ -1346,6 +1365,9 @@ func TestLayoutContractV3MonolithicV1DictionaryAndLegacyV2Compat(t *testing.T) {
 		c.Version = legacyLayoutContractVersion
 		c.DictionaryIndexHeader = ColumnPartLayoutContractSection{}
 		c.AuxDictionaries = nil
+		c.ColumnStats = ColumnPartLayoutContractSection{}
+		c.DictLengths = ColumnPartLayoutContractSection{}
+		c.DictLengthsIndex = ColumnPartLayoutContractSection{}
 		for i := range c.Columns {
 			if c.Columns[i].Dictionary {
 				c.Columns[i].DictionarySection = fullDictContract

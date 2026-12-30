@@ -112,6 +112,23 @@ func (a *ByteArena) remainingBudgetBytes() int64 {
 	return rem
 }
 
+// reclaimableRemainingBudgetBytes returns the maximum temporary heap
+// reservation that reserveHeapBytes can satisfy, including a sole empty
+// retained chunk left behind by Reset() that reserveHeapBytes can reclaim.
+func (a *ByteArena) reclaimableRemainingBudgetBytes() int64 {
+	if a == nil || a.maxBytes <= 0 {
+		return -1
+	}
+	if a.hasEmptyRetainedChunk() {
+		rem := a.maxBytes - a.heapReservedBytes
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
+	return a.remainingBudgetBytes()
+}
+
 // reserveHeapBytes reserves need bytes for a Go-heap allocation (such as
 // ARRAY_FILL) against both the arena's local maxBytes cap and any installed
 // shared budget hooks (onReserve/onRelease). If Reset() left behind a sole
@@ -143,6 +160,19 @@ func (a *ByteArena) reserveHeapBytes(need int64) bool {
 	}
 	a.heapReservedBytes += need
 	return true
+}
+
+func (a *ByteArena) releaseHeapBytes(n int64) {
+	if a == nil || n <= 0 {
+		return
+	}
+	if n > a.heapReservedBytes {
+		n = a.heapReservedBytes
+	}
+	a.heapReservedBytes -= n
+	if a.onRelease != nil && n > 0 {
+		a.onRelease(n)
+	}
 }
 
 // maxContiguousAlloc returns the largest single Alloc(n) that can currently

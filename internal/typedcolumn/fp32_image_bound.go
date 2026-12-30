@@ -76,6 +76,10 @@ func FP32ImageEncodedUpperBound(opts Options, rows int, imageOpts ColumnPartImag
 		}
 		// Account for a potential v3 layout-contract auxiliary dictionary entry (name len + name + 20-byte section).
 		n.add(4 + int64(len(name)) + 20)
+		// Account for the accompanying part_dict_lengths (DLEN v1) section: manifest
+		// descriptor + alignment + 16-byte header + 46-byte fixed entry + name (1
+		// dictionary entry is constant length -> 0 payload bytes).
+		n.add(64 + int64(align-1) + int64(len("part_dict_lengths")) + int64(dictLengthsHeaderBytes+dictLengthsEntryFixedSize) + int64(len(name)))
 		for value := range entries {
 			if uint64(len(value)) > math.MaxUint32 {
 				return 0, errFP32ImageBoundLayout
@@ -100,7 +104,11 @@ func FP32ImageEncodedUpperBound(opts Options, rows int, imageOpts ColumnPartImag
 	// Layout contract: fixed v3 header (80 bytes incl. DictionaryIndexHeader + auxDictCount); scalar/vector column metadata (no offset
 	// list extensions/dictionaries); 88 bytes per block. Logical strings owned
 	// by image options are included rather than assuming their spelling.
-	n.add(80 + 2*152 + pn + vn + int64(len(imageOpts.LayoutLogicalTypes[p.Name])) + int64(len(imageOpts.LayoutLogicalTypes[v.Name])))
+	lcHeaderBytes := int64(80)
+	if !imageOpts.DisableLayoutContractV4 {
+		lcHeaderBytes += 60 // ColumnStats + DictLengths + DictLengthsIndex (3 x 20B)
+	}
+	n.add(lcHeaderBytes + 2*152 + pn + vn + int64(len(imageOpts.LayoutLogicalTypes[p.Name])) + int64(len(imageOpts.LayoutLogicalTypes[v.Name])))
 	n.product(g, 2*88)
 	n.product(int64(rows), binary.MaxVarintLen64)
 	n.product(int64(rows), 4*int64(v.FixedWidthElements))

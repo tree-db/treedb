@@ -3586,6 +3586,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		return nil
 	}
 
+	var dictReqs map[string]collections.ProjectedDictRequirement
+	if hasFastFilter {
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
+	}
 	// Prefer zero-copy granule decoding: PreFilterGranule when preFilter is
 	// active (skipping high-cardinality distinct-target columns on filtered-out
 	// granules), ZeroCopyGranules when unfiltered or all columns are filter cols.
@@ -3595,7 +3600,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	// dict predicate is active, since it hashes every decoded dict column
 	// (including non-key filter columns such as Title/URL in Q22). Surviving key
 	// codes are hashed on demand via sc.ensureCodeHash / xxh3.Hash.
-	populateDictHashes := wantPopulateDictHashes(dictDistinctPartWantPopulateDictHashes(hasFastFilter, p.keySlots, fastFilter))
+	populateDictHashes := wantPopulateDictHashes(dictDistinctPartWantPopulateDictHashes(hasFastFilter, p.keySlots, fastFilter) && len(dictReqs) == 0)
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
 		Workers:                       phase1Workers,
@@ -3604,6 +3609,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictHashes:            populateDictHashes,
+		DictRequirements:              dictReqs,
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),

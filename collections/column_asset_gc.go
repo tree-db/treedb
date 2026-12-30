@@ -10,6 +10,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
 )
@@ -1222,6 +1223,7 @@ func (c *Collection) pinRecoverableColumnAssetSegmentsWithMaxEnds(ctx context.Co
 			visibleReplayBases[i].minimumGeneration = minimumGeneration
 		}
 	}
+	replayCipher, replayCipherBound := resolveHandleColumnAssetCipher(c.db)
 	replayRefs, err := recoverableColumnAssetReplayRefs(
 		candidateRefs,
 		visibleReplayBases,
@@ -1230,8 +1232,8 @@ func (c *Collection) pinRecoverableColumnAssetSegmentsWithMaxEnds(ctx context.Co
 			if opts.maxReplayAssetBytes > 0 && (ref.Length < 0 || ref.Length > opts.maxReplayAssetBytes) {
 				return false, errTypedGraphOverlayFoldNeeded
 			}
-			return recoverableColumnAssetReplayCandidate(
-				c.db.ColumnAssetRootDir(), ref, basis.collection, basis.config, basis.appliedCommandLSN,
+			return recoverableColumnAssetReplayCandidateWithCipherBound(
+				c.db.ColumnAssetRootDir(), ref, basis.collection, basis.config, basis.appliedCommandLSN, replayCipher, replayCipherBound,
 			)
 		},
 	)
@@ -1263,10 +1265,14 @@ func recoverableColumnAssetReplayFloorCompatible(managedCommandWAL bool, first, 
 }
 
 func recoverableColumnAssetReplayCandidate(rootDir string, ref ColumnAssetRef, collection string, cfg ColumnStoreConfig, visibleRecoveryLSN uint64) (bool, error) {
+	return recoverableColumnAssetReplayCandidateWithCipherBound(rootDir, ref, collection, cfg, visibleRecoveryLSN, nil, false)
+}
+
+func recoverableColumnAssetReplayCandidateWithCipherBound(rootDir string, ref ColumnAssetRef, collection string, cfg ColumnStoreConfig, visibleRecoveryLSN uint64, cipher *crypto.FrameCipher, cipherBound bool) (bool, error) {
 	if visibleRecoveryLSN == 0 {
 		return false, nil
 	}
-	raw, err := readColumnPhysicalAssetFromManager(rootDir, ref)
+	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 	if err != nil {
 		// An unreadable candidate is ambiguous until exact namespace/identity
 		// validation immediately before deletion. Fail closed so a transient I/O

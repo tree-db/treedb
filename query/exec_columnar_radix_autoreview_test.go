@@ -4586,19 +4586,23 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 			t.Fatalf("after w3.release() extraMem=%d, want 0", got)
 		}
 
-		// Under a 280 KiB cap: 256 KiB (l1Rec4Stage) fits, growing to 320 KiB
-		// (l1PairStage) is denied, and the existing 256 KiB buffer remains intact.
+		// Under a 400 KiB cap: 256 KiB (l1Rec4Stage) fits, growing to 320 KiB
+		// (l1PairStage) requires 256 + 320 = 576 KiB transient peak so it MUST
+		// be denied while preserving the existing 256 KiB buffer intact.
 		wMid := &radixPhase1Worker{
 			oversizeMem: &extraMem,
-			oversizeCap: 280 << 10,
+			oversizeCap: 400 << 10,
 		}
 		s4Mid, ok := wMid.tryAcquireL1Rec4Stage(8192, nil)
 		if !ok || len(s4Mid) != 8192 {
-			t.Fatalf("expected l1Rec4Stage(8192) to fit in 280 KiB cap")
+			t.Fatalf("expected l1Rec4Stage(8192) to fit in 400 KiB cap")
 		}
 		midPtr := unsafe.Pointer(unsafe.SliceData(s4Mid))
 		if _, ok := wMid.tryAcquireL1PairStage(8192, nil); ok {
-			t.Fatalf("expected l1PairStage(8192) rejected under 280 KiB cap")
+			t.Fatalf("expected l1PairStage(8192) growth rejected under 400 KiB cap (256+320=576 KiB transient peak)")
+		}
+		if got := extraMem.Load(); got != 256<<10 {
+			t.Fatalf("after denied growth extraMem=%d, want %d", got, 256<<10)
 		}
 		if s4Again, ok := wMid.tryAcquireL1Rec4Stage(8192, nil); !ok || unsafe.Pointer(unsafe.SliceData(s4Again)) != midPtr {
 			t.Fatalf("expected existing 256 KiB l1Rec4Stage buffer preserved after wider growth denial")
@@ -4606,6 +4610,26 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		wMid.release()
 		if got := extraMem.Load(); got != 0 {
 			t.Fatalf("after wMid.release() extraMem=%d, want 0", got)
+		}
+
+		// Under a 600 KiB cap: 256 + 320 = 576 KiB fits during growth, and
+		// after swapping the old 256 KiB charge is refunded leaving 320 KiB.
+		wGrow := &radixPhase1Worker{
+			oversizeMem: &extraMem,
+			oversizeCap: 600 << 10,
+		}
+		if _, ok := wGrow.tryAcquireL1Rec4Stage(8192, nil); !ok {
+			t.Fatalf("expected l1Rec4Stage(8192) to fit in 600 KiB cap")
+		}
+		if _, ok := wGrow.tryAcquireL1PairStage(8192, nil); !ok {
+			t.Fatalf("expected l1PairStage(8192) growth to succeed under 600 KiB cap")
+		}
+		if got := extraMem.Load(); got != 320<<10 {
+			t.Fatalf("after growth swap extraMem=%d, want %d", got, 320<<10)
+		}
+		wGrow.release()
+		if got := extraMem.Load(); got != 0 {
+			t.Fatalf("after wGrow.release() extraMem=%d, want 0", got)
 		}
 
 		// Tight 128 KiB cap must reject both 2-pass buffers cleanly.

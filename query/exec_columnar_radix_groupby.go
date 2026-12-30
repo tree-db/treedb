@@ -3142,14 +3142,13 @@ func (w *radixPhase1Worker) releaseL1StageScratch() {
 	}
 }
 
-func (w *radixPhase1Worker) tryReserveL1StageBytes(wantBytes int64, store *radixSpillStore) bool {
-	if wantBytes <= w.l1StageMem {
+func (w *radixPhase1Worker) tryReserveL1StageDelta(delta int64, store *radixSpillStore) bool {
+	if delta <= 0 {
 		return true
 	}
 	if w.oversizeMem == nil || w.oversizeCap <= 0 {
 		return true
 	}
-	delta := wantBytes - w.l1StageMem
 	if store != nil && store.phase1ExtraMem == w.oversizeMem && store.phase1Cap > 0 {
 		if !store.tryReserveScratchMem(delta) {
 			return false
@@ -3179,16 +3178,40 @@ func (w *radixPhase1Worker) tryReserveL1StageBytes(wantBytes int64, store *radix
 	}
 }
 
+func (w *radixPhase1Worker) releaseL1StageDelta(n int64) {
+	if n <= 0 {
+		return
+	}
+	if n > w.l1StageMem {
+		n = w.l1StageMem
+	}
+	w.l1StageMem -= n
+	if w.oversizeMem != nil {
+		if w.phase1Store != nil && w.phase1Store.phase1ExtraMem == w.oversizeMem {
+			w.phase1Store.releaseScratchMem(n)
+		} else {
+			w.oversizeMem.Add(-n)
+		}
+	}
+}
+
 func (w *radixPhase1Worker) tryEnsureL1StageWords(needWords int, store *radixSpillStore) bool {
 	if cap(w.l1StageWords) >= needWords {
 		w.l1StageWords = w.l1StageWords[:needWords]
 		return true
 	}
 	wantBytes := int64(needWords) * 8
-	if !w.tryReserveL1StageBytes(wantBytes, store) {
+	oldMem := w.l1StageMem
+	// Reserve the full replacement size while the old backing array is still
+	// live so peak memory stays within budget, then release the old charge
+	// after swapping the slice.
+	if !w.tryReserveL1StageDelta(wantBytes, store) {
 		return false
 	}
 	w.l1StageWords = make([]uint64, needWords)
+	if oldMem > 0 {
+		w.releaseL1StageDelta(oldMem)
+	}
 	return true
 }
 

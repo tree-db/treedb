@@ -5430,18 +5430,31 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		if trackReads {
 			st.reads[key] = struct{}{}
 		}
-		if captureBaseline {
-			st.staged.captureBaselineBytes(ownedID, txnSnapBaseline{
-				existed: false,
-				baseSeq: tx.startSeq,
-			})
+		if len(st.rebases) > 0 {
+			if _, had := st.rebases[key]; had {
+				if len(st.rebases) > txnCollectionStatePoolMaxMapLen {
+					st.oversizedMaps |= txnStateOversizedRebases
+				}
+				delete(st.rebases, key)
+				tx.rebaseSetSeq++
+			}
 		}
-		tx.stageWriteWithKeyLocked(st, key, txnStagedWrite{
+		if prev, hadPrev := st.staged.setWriteAndBaselineBytes(ownedID, txnStagedWrite{
 			op:       txnOpPut,
 			changeOp: txnChangeOpInsert,
 			docID:    ownedID,
 			document: ownedDoc,
-		})
+		}, txnSnapBaseline{
+			existed: false,
+			baseSeq: tx.startSeq,
+		}, captureBaseline); hadPrev && prev.rebaseBatch != nil {
+			st.indexedRebaseCount--
+			tx.rebaseSetSeq++
+		}
+		st.hasWrites = true
+		if len(st.lockedReadCache) > 0 {
+			tx.deleteLockedReadCacheLocked(st, key)
+		}
 	}
 	if len(st.reads) > txnCollectionStatePoolMaxMapLen {
 		st.oversizedMaps |= txnStateOversizedReads
@@ -8205,7 +8218,11 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 				if keys == nil {
 					keys = globalTxnKeyIDSlicePool.get(tx.estimateRebaseKeyCountLocked())
 				}
-				k.docID = tx.internRowLockKeyIfInDocCloneInlineLocked(docKey)
+				if st.staged.keyInArena(docKey) {
+					k.docID = strings.Clone(docKey)
+				} else {
+					k.docID = tx.internRowLockKeyIfInDocCloneInlineLocked(docKey)
+				}
 				keys = append(keys, k)
 			}
 			if st.indexedRebaseCount > 0 {
@@ -8220,7 +8237,11 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 					if keys == nil {
 						keys = globalTxnKeyIDSlicePool.get(tx.estimateRebaseKeyCountLocked())
 					}
-					k.docID = tx.internRowLockKeyIfInDocCloneInlineLocked(docKey)
+					if st.staged.keyInArena(docKey) {
+						k.docID = strings.Clone(docKey)
+					} else {
+						k.docID = tx.internRowLockKeyIfInDocCloneInlineLocked(docKey)
+					}
 					keys = append(keys, k)
 					return true
 				})
@@ -10090,7 +10111,7 @@ type txnNativeCommitPrep struct {
 	boundCols           map[string]struct{} // nil when len(boundColNames) <= txnNativeCommitPrepLinearBoundLimit
 	pooledBoundCols     map[string]struct{}
 	batches             []txnNativeColBatch
-	sortedIdx           []uint32
+	sortedItems         []txnStagedSortItem
 	lastSortComparisons int
 
 	// Transient per-attempt commitNativeLocked hook/cleanup state. Always reset
@@ -10395,11 +10416,11 @@ func releaseNativeCommitPrep(prep *txnNativeCommitPrep) {
 	prep.resetHookState()
 	prep.writeColNames = resetPooledStrings(prep.writeColNames, txnNativeCommitPrepPoolMaxCols)
 	prep.boundColNames = resetPooledStrings(prep.boundColNames, txnNativeCommitPrepPoolMaxCols)
-	if prep.sortedIdx != nil {
-		if cap(prep.sortedIdx) > txnNativeCommitPrepPoolMaxCap {
-			prep.sortedIdx = nil
+	if prep.sortedItems != nil {
+		if cap(prep.sortedItems) > txnNativeCommitPrepPoolMaxCap {
+			prep.sortedItems = nil
 		} else {
-			prep.sortedIdx = prep.sortedIdx[:0]
+			prep.sortedItems = prep.sortedItems[:0]
 		}
 	}
 	prep.lastSortComparisons = 0
@@ -10492,11 +10513,12 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 		hasClosureRebases := len(st.rebases) > 0
 		isSorted := st.staged.strictlySorted()
 		if !isSorted {
-			prep.sortedIdx = prep.sortedIdx[:0]
+			prep.sortedItems = prep.sortedItems[:0]
 			var comps int
-			prep.sortedIdx, comps = st.staged.appendSortedWriteIndices(prep.sortedIdx)
+			prep.sortedItems, comps = st.staged.appendSortedWriteItems(prep.sortedItems)
 			prep.lastSortComparisons += comps
-			for _, ei := range prep.sortedIdx {
+			for _, it := range prep.sortedItems {
+				ei := int(it.idx)
 				e := &st.staged.entries[ei]
 				w := e.write
 				switch w.op {
@@ -10504,7 +10526,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 					if w.rebaseBatch != nil {
 						nRebases++
 					} else if hasClosureRebases {
-						if _, isRebase := st.rebases[st.staged.keyString(int(ei))]; isRebase {
+						if _, isRebase := st.rebases[st.staged.keyString(ei)]; isRebase {
 							nRebases++
 						} else if !e.baseline.existed {
 							nInserts++
@@ -10646,12 +10668,12 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 				}
 			}
 		} else {
-			for _, ei := range prep.sortedIdx {
-				partitionEntry(int(ei))
+			for _, it := range prep.sortedItems {
+				partitionEntry(int(it.idx))
 			}
 		}
 	}
-	prep.sortedIdx = prep.sortedIdx[:0]
+	prep.sortedItems = prep.sortedItems[:0]
 	return prep
 }
 
@@ -11665,15 +11687,16 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			return err
 		}
 
-		sortedIdx, _ := st.staged.appendSortedWriteIndices(nil)
+		sortedItems, _ := st.staged.appendSortedWriteItems(nil)
 
-		changed := make([]preparedBatchUpdate, 0, len(sortedIdx))
-		replacedIDs := make(map[string]struct{}, len(sortedIdx))
+		changed := make([]preparedBatchUpdate, 0, len(sortedItems))
+		replacedIDs := make(map[string]struct{}, len(sortedItems))
 		var docCountDelta int64
 
-		for idx, ei := range sortedIdx {
+		for idx, it := range sortedItems {
+			ei := int(it.idx)
 			e := &st.staged.entries[ei]
-			k := st.staged.keyString(int(ei))
+			k := st.staged.keyString(ei)
 			w := e.write
 			b := e.baseline
 			snapExists := b.existed
@@ -12155,14 +12178,15 @@ func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]
 	var drafts []changeEventDraft
 	for _, colName := range colNames {
 		st := tx.lookupColLocked(colName)
-		sortedIdx, _ := st.staged.appendSortedWriteIndices(nil)
+		sortedItems, _ := st.staged.appendSortedWriteItems(nil)
 		format := st.meta.Options.DocumentFormat
 		if format == "" {
 			format = DocumentFormatJSON
 		}
-		for _, ei := range sortedIdx {
+		for _, it := range sortedItems {
+			ei := int(it.idx)
 			e := &st.staged.entries[ei]
-			k := st.staged.keyString(int(ei))
+			k := st.staged.keyString(ei)
 			w := e.write
 			existed := e.baseline.existed
 			if out, hasOutcome := rebaseOutcomes[txnKeyID{collection: colName, docID: k}]; hasOutcome {
@@ -12455,11 +12479,11 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 		return err
 	}
 	initWritesCap := len(docs) + len(snapIDs)
-	st.staged.clearKeepCap()
+	st.staged.clearAllWrites()
 	st.ensureStagedTable(initWritesCap)
-	if initWritesCap > txnCollectionStatePoolMaxMapLen {
+	if initWritesCap > txnCollectionStatePoolMaxMapLen || st.staged.oversized || cap(st.staged.entries) > txnCollectionStatePoolMaxMapLen {
 		st.oversizedMaps |= txnStateOversizedStaged
-	} else if !st.staged.oversized && cap(st.staged.entries) <= txnCollectionStatePoolMaxMapLen {
+	} else {
 		st.oversizedMaps &^= txnStateOversizedStaged
 	}
 	if st.hasAnyRebases() {

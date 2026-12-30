@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/binary"
 	"hash/maphash"
 	"math"
 	"math/bits"
@@ -13,9 +14,37 @@ const (
 	txnStagedLinearThreshold  = 4
 	txnStagedMinBucketCap     = 16
 	txnStagedBucketEmpty      = uint32(0)
-	txnStagedBucketTomb       = ^uint32(0)
+	txnStagedBucketIdxMask    = uint32(0x00FF_FFFF)
+	txnStagedBucketTomb       = txnStagedBucketIdxMask
+	txnStagedTagShift         = 24
 	txnStagedMaxPooledBuckets = txnCollectionStatePoolMaxMapLen * 4 // 32768 uint32 = 128 KiB for <= 0.5 load at 8192 entries
 )
+
+// txnStagedSortItem packs an 8-byte big-endian key prefix (at the first
+// discriminating 8-byte offset shared across the batch) alongside the entry
+// index so sorting avoids random keyArena cache misses on almost all comparisons.
+type txnStagedSortItem struct {
+	prefix uint64
+	idx    uint32
+}
+
+func txnStagedKeyPrefix8(key []byte) uint64 {
+	if len(key) >= 8 {
+		return binary.BigEndian.Uint64(key[:8])
+	}
+	var buf [8]byte
+	copy(buf[:], key)
+	return binary.BigEndian.Uint64(buf[:])
+}
+
+func txnStagedHashKey(key []byte) uint64 {
+	return maphash.String(txnStagedHashSeed, unsafeStringFromBytes(key))
+}
+
+func txnStagedPackBucket(h uint64, idx int) uint32 {
+	tag := uint32(h>>56) << txnStagedTagShift
+	return tag | uint32(idx+1)
+}
 
 var txnStagedHashSeed = maphash.MakeSeed()
 
@@ -91,6 +120,16 @@ func (t *txnStagedTable) keyBytes(idx int) []byte {
 	return t.keyArena[off : off+int(e.keyLen)]
 }
 
+func (t *txnStagedTable) keyInArena(s string) bool {
+	if len(s) == 0 || cap(t.keyArena) == 0 {
+		return false
+	}
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(t.keyArena)))
+	end := base + uintptr(cap(t.keyArena))
+	p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	return p >= base && p < end
+}
+
 func (t *txnStagedTable) keyString(idx int) string {
 	e := &t.entries[idx]
 	if e.hasWrite && len(e.write.docID) > 0 {
@@ -134,7 +173,7 @@ func (t *txnStagedTable) ensure(
 		}
 		if initCap > txnStagedLinearThreshold {
 			needBuckets := nextTxnStagedPow2(initCap * 2)
-			if pooledBuckets != nil && len(pooledBuckets) >= needBuckets && cap(pooledBuckets) <= txnStagedMaxPooledBuckets {
+			if pooledBuckets != nil && cap(pooledBuckets) >= needBuckets && cap(pooledBuckets) <= txnStagedMaxPooledBuckets {
 				t.buckets = pooledBuckets[:needBuckets]
 				usedPooledBuckets = true
 			} else if needBuckets <= txnStagedMaxPooledBuckets {
@@ -143,6 +182,11 @@ func (t *txnStagedTable) ensure(
 				t.buckets = make([]uint32, needBuckets)
 				t.oversized = true
 			}
+		} else if pooledBuckets != nil && cap(pooledBuckets) <= txnStagedMaxPooledBuckets {
+			// Retain pooled capacity with len == 0 so linear mode avoids hashing
+			// while promoting later reuses the backing slice without allocation.
+			t.buckets = pooledBuckets[:0]
+			usedPooledBuckets = true
 		}
 	} else {
 		t.entries = make([]txnStagedEntry, 0, initCap)
@@ -195,32 +239,38 @@ func (t *txnStagedTable) rehash(newCap int) {
 	if newCap > txnStagedMaxPooledBuckets {
 		t.oversized = true
 	}
-	buckets := make([]uint32, newCap)
+	var buckets []uint32
+	if t.buckets != nil && cap(t.buckets) >= newCap && cap(t.buckets) <= txnStagedMaxPooledBuckets {
+		buckets = t.buckets[:newCap]
+		clear(buckets)
+	} else {
+		buckets = make([]uint32, newCap)
+	}
 	mask := uint64(newCap - 1)
 	for i := range t.entries {
 		e := &t.entries[i]
 		if !e.hasWrite && !e.hasBaseline {
 			continue
 		}
-		h := maphash.String(txnStagedHashSeed, unsafeStringFromBytes(t.keyArena[int(e.keyOff):int(e.keyOff)+int(e.keyLen)]))
+		h := txnStagedHashKey(t.keyArena[int(e.keyOff) : int(e.keyOff)+int(e.keyLen)])
 		slot := int(h & mask)
 		for buckets[slot] != txnStagedBucketEmpty {
 			slot = (slot + 1) & int(mask)
 		}
-		buckets[slot] = uint32(i + 1)
+		buckets[slot] = txnStagedPackBucket(h, i)
 	}
 	t.buckets = buckets
 	t.tombCount = 0
 }
 
-func (t *txnStagedTable) ensureBucketForInsert() {
+func (t *txnStagedTable) ensureBucketForInsert() (rehashed bool) {
 	live := t.len()
 	if len(t.buckets) == 0 {
 		if live+1 <= txnStagedLinearThreshold {
-			return
+			return false
 		}
 		t.rehash((live + 1) * 2)
-		return
+		return true
 	}
 	if (live+t.tombCount+1)*2 > len(t.buckets) {
 		if t.deadCount > 0 && t.deadCount >= len(t.entries)/2 {
@@ -228,19 +278,21 @@ func (t *txnStagedTable) ensureBucketForInsert() {
 			if len(t.buckets) == 0 && t.len()+1 > txnStagedLinearThreshold {
 				t.rehash((t.len() + 1) * 2)
 			}
-			return
+			return true
 		}
 		newCap := len(t.buckets)
 		if (live+1)*2 > newCap {
 			newCap *= 2
 		}
 		t.rehash(newCap)
+		return true
 	}
+	return false
 }
 
-func (t *txnStagedTable) findBucketSlot(key []byte) (bucketSlot int, entryIdx int, found bool) {
+func (t *txnStagedTable) findBucketSlotHash(key []byte, h uint64) (bucketSlot int, entryIdx int, found bool) {
 	mask := len(t.buckets) - 1
-	h := maphash.String(txnStagedHashSeed, unsafeStringFromBytes(key))
+	tag := uint32(h >> 56)
 	slot := int(h) & mask
 	firstTomb := -1
 	for {
@@ -255,14 +307,18 @@ func (t *txnStagedTable) findBucketSlot(key []byte) (bucketSlot int, entryIdx in
 			if firstTomb < 0 {
 				firstTomb = slot
 			}
-		} else {
-			idx := int(v - 1)
+		} else if v>>txnStagedTagShift == tag {
+			idx := int((v & txnStagedBucketIdxMask) - 1)
 			if bytes.Equal(t.keyBytes(idx), key) {
 				return slot, idx, true
 			}
 		}
 		slot = (slot + 1) & mask
 	}
+}
+
+func (t *txnStagedTable) findBucketSlot(key []byte) (bucketSlot int, entryIdx int, found bool) {
+	return t.findBucketSlotHash(key, txnStagedHashKey(key))
 }
 
 func (t *txnStagedTable) lookupBytes(key []byte) (int, bool) {
@@ -334,11 +390,22 @@ func (t *txnStagedTable) hasBaselineString(key string) bool {
 // upsertEntryBytes returns the index of the live entry matching key, or
 // appends a new empty entry (updating isStrictlySorted and hash buckets).
 func (t *txnStagedTable) upsertEntryBytes(key []byte) (idx int, isNew bool) {
+	var (
+		h          uint64
+		hashed     bool
+		insertSlot int
+		rehashed   bool
+	)
 	if len(t.buckets) > 0 {
-		if _, existingIdx, ok := t.findBucketSlot(key); ok {
+		h = txnStagedHashKey(key)
+		hashed = true
+		var existingIdx int
+		var ok bool
+		insertSlot, existingIdx, ok = t.findBucketSlotHash(key, h)
+		if ok {
 			return existingIdx, false
 		}
-		t.ensureBucketForInsert()
+		rehashed = t.ensureBucketForInsert()
 	} else {
 		for i := range t.entries {
 			e := &t.entries[i]
@@ -349,9 +416,12 @@ func (t *txnStagedTable) upsertEntryBytes(key []byte) (idx int, isNew bool) {
 				return i, false
 			}
 		}
-		t.ensureBucketForInsert()
+		rehashed = t.ensureBucketForInsert()
 	}
 
+	if len(t.entries) >= int(txnStagedBucketIdxMask)-1 {
+		panic("collections: txnStagedTable entry count overflow")
+	}
 	off, length := t.appendKey(key)
 	newIdx := len(t.entries)
 	if newIdx == 0 {
@@ -374,13 +444,37 @@ func (t *txnStagedTable) upsertEntryBytes(key []byte) (idx int, isNew bool) {
 		t.oversized = true
 	}
 	if len(t.buckets) > 0 {
-		slot, _, _ := t.findBucketSlot(key)
-		if t.buckets[slot] == txnStagedBucketTomb {
+		if !hashed {
+			h = txnStagedHashKey(key)
+		}
+		if rehashed || !hashed {
+			insertSlot, _, _ = t.findBucketSlotHash(key, h)
+		}
+		if t.buckets[insertSlot] == txnStagedBucketTomb {
 			t.tombCount--
 		}
-		t.buckets[slot] = uint32(newIdx + 1)
+		t.buckets[insertSlot] = txnStagedPackBucket(h, newIdx)
 	}
 	return newIdx, true
+}
+
+func (t *txnStagedTable) setWriteAndBaselineBytes(key []byte, w txnStagedWrite, b txnSnapBaseline, captureBaseline bool) (prev txnStagedWrite, hadPrev bool) {
+	idx, _ := t.upsertEntryBytes(key)
+	e := &t.entries[idx]
+	if captureBaseline && !e.hasBaseline {
+		e.baseline = b
+		e.hasBaseline = true
+		t.baselineCount++
+	}
+	if e.hasWrite {
+		prev = e.write
+		hadPrev = true
+	} else {
+		e.hasWrite = true
+		t.writeCount++
+	}
+	e.write = w
+	return prev, hadPrev
 }
 
 func (t *txnStagedTable) upsertEntryString(key string) (int, bool) {
@@ -454,7 +548,7 @@ func (t *txnStagedTable) removeDeadEntry(idx int, key []byte) {
 		t.keyArena = t.keyArena[:0]
 		if len(t.buckets) > 0 {
 			clear(t.buckets)
-			t.buckets = nil
+			t.buckets = t.buckets[:0]
 		}
 		t.deadCount = 0
 		t.tombCount = 0
@@ -551,7 +645,7 @@ func (t *txnStagedTable) compact() {
 		t.isStrictlySorted = true
 		if len(t.buckets) > 0 {
 			clear(t.buckets)
-			t.buckets = nil
+			t.buckets = t.buckets[:0]
 		}
 		return
 	}
@@ -585,7 +679,7 @@ func (t *txnStagedTable) compact() {
 	if dst <= txnStagedLinearThreshold {
 		if len(t.buckets) > 0 {
 			clear(t.buckets)
-			t.buckets = nil
+			t.buckets = t.buckets[:0]
 		}
 		return
 	}
@@ -649,31 +743,84 @@ func (t *txnStagedTable) forEachBaseline(fn func(key string, b txnSnapBaseline) 
 	}
 }
 
-// appendSortedWriteIndices appends indices of live entries with hasWrite==true
-// in strictly ascending key order. When isStrictlySorted is true it performs a
-// single linear scan with 0 key comparisons.
-func (t *txnStagedTable) appendSortedWriteIndices(dst []uint32) ([]uint32, int) {
+// appendSortedWriteItems appends indices of live entries with hasWrite==true
+// paired with their discriminating 8-byte big-endian key prefix in strictly
+// ascending key order. When isStrictlySorted is true it performs a single
+// linear scan with 0 key comparisons.
+func (t *txnStagedTable) appendSortedWriteItems(dst []txnStagedSortItem) ([]txnStagedSortItem, int) {
 	if t.writeCount == 0 {
 		return dst, 0
 	}
 	start := len(dst)
 	if cap(dst)-start < t.writeCount {
-		next := make([]uint32, start, start+t.writeCount)
+		next := make([]txnStagedSortItem, start, start+t.writeCount)
 		copy(next, dst)
 		dst = next
 	}
+	sorted := t.strictlySorted()
+	var (
+		firstPrefix uint64
+		allSame     = true
+		minLen      = math.MaxInt
+		seenFirst   bool
+	)
 	for i := range t.entries {
-		if t.entries[i].hasWrite {
-			dst = append(dst, uint32(i))
+		e := &t.entries[i]
+		if !e.hasWrite {
+			continue
 		}
+		if sorted {
+			dst = append(dst, txnStagedSortItem{idx: uint32(i)})
+			continue
+		}
+		kLen := int(e.keyLen)
+		kOff := int(e.keyOff)
+		key := t.keyArena[kOff : kOff+kLen]
+		p := txnStagedKeyPrefix8(key)
+		if !seenFirst {
+			firstPrefix = p
+			seenFirst = true
+		} else if p != firstPrefix {
+			allSame = false
+		}
+		if kLen < minLen {
+			minLen = kLen
+		}
+		dst = append(dst, txnStagedSortItem{prefix: p, idx: uint32(i)})
 	}
-	if t.strictlySorted() || len(dst)-start <= 1 {
+	if sorted || len(dst)-start <= 1 {
 		return dst, 0
 	}
+	// If every key shares the same leading 8-byte chunk(s) (e.g. "doc-0000XXXX"),
+	// advance cmpOff by 8-byte steps until prefixes discriminate.
+	cmpOff := 0
+	items := dst[start:]
+	for allSame && minLen >= cmpOff+8 {
+		nextOff := cmpOff + 8
+		k0 := t.keyBytes(int(items[0].idx))
+		firstPrefix = txnStagedKeyPrefix8(k0[nextOff:])
+		items[0].prefix = firstPrefix
+		allSame = true
+		for j := 1; j < len(items); j++ {
+			kj := t.keyBytes(int(items[j].idx))
+			p := txnStagedKeyPrefix8(kj[nextOff:])
+			items[j].prefix = p
+			if p != firstPrefix {
+				allSame = false
+			}
+		}
+		cmpOff = nextOff
+	}
 	comps := 0
-	slices.SortFunc(dst[start:], func(a, b uint32) int {
+	slices.SortFunc(items, func(a, b txnStagedSortItem) int {
 		comps++
-		return bytes.Compare(t.keyBytes(int(a)), t.keyBytes(int(b)))
+		if a.prefix != b.prefix {
+			if a.prefix < b.prefix {
+				return -1
+			}
+			return 1
+		}
+		return bytes.Compare(t.keyBytes(int(a.idx))[cmpOff:], t.keyBytes(int(b.idx))[cmpOff:])
 	})
 	return dst, comps
 }
@@ -757,7 +904,7 @@ func (t *txnStagedTable) restoreFromSavepoint(saved *txnStagedTable, keepBaselin
 		t.keyArena = t.keyArena[:0]
 		if len(t.buckets) > 0 {
 			clear(t.buckets)
-			t.buckets = nil
+			t.buckets = t.buckets[:0]
 		}
 		t.writeCount = 0
 		t.baselineCount = 0
@@ -887,7 +1034,7 @@ func (t *txnStagedTable) resetForPool(
 		if t.buckets != nil {
 			if cap(t.buckets) <= txnStagedMaxPooledBuckets {
 				clear(t.buckets)
-				pooledBuckets = t.buckets
+				pooledBuckets = t.buckets[:0]
 			} else {
 				pooledBuckets = nil
 			}

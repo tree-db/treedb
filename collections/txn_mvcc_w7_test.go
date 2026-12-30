@@ -593,7 +593,7 @@ func TestW7_1383_TxnCollectionStatePool_IsolationAndOversizedDrop(t *testing.T) 
 		t.Fatalf("expected all active fields reset after putTxnCollectionState, got %+v", st)
 	}
 	if st.pooledStagedEntries == nil || len(st.pooledStagedEntries) != 0 ||
-		st.pooledStagedBuckets == nil || len(st.pooledStagedBuckets) == 0 ||
+		st.pooledStagedBuckets == nil || len(st.pooledStagedBuckets) != 0 || cap(st.pooledStagedBuckets) == 0 ||
 		st.pooledStagedKeyArena == nil || len(st.pooledStagedKeyArena) != 0 ||
 		st.pooledRebases == nil || len(st.pooledRebases) != 0 ||
 		st.pooledReads == nil || len(st.pooledReads) != 0 ||

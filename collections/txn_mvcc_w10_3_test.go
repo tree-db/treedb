@@ -1356,7 +1356,7 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 
 	// 3. Oversized slices (> 4096) are dropped on release.
 	bigPrep := getNativeCommitPrep()
-	bigPrep.sortedIdx = make([]uint32, 5000)
+	bigPrep.sortedItems = make([]txnStagedSortItem, 5000)
 	bigPrep.batches = []txnNativeColBatch{
 		{
 			colName:    "big",
@@ -1365,8 +1365,8 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 		},
 	}
 	releaseNativeCommitPrep(bigPrep)
-	if bigPrep.sortedIdx != nil {
-		t.Fatalf("expected oversized sortedIdx to be dropped on release, got cap=%d", cap(bigPrep.sortedIdx))
+	if bigPrep.sortedItems != nil {
+		t.Fatalf("expected oversized sortedItems to be dropped on release, got cap=%d", cap(bigPrep.sortedItems))
 	}
 	if cap(bigPrep.batches) > 0 {
 		b0 := bigPrep.batches[:1][0]
@@ -1376,8 +1376,8 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 	}
 
 	// 3b. Multi-collection descending write counts (col1=64 keys, col2=4 keys):
-	//     verify prep.sortedIdx is reset cleanly (and strictly sorted fast-path
-	//     avoids even allocating sortedIdx with 0 sort comparisons).
+	//     verify prep.sortedItems is reset cleanly (and strictly sorted fast-path
+	//     avoids even allocating sortedItems with 0 sort comparisons).
 	{
 		largeSt := &txnCollectionState{name: "a_large", hasWrites: true}
 		for i := 0; i < 64; i++ {
@@ -1407,8 +1407,8 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 			t.Fatalf("expected 0 sort comparisons for strictly sorted keys, got %d", prepDesc.lastSortComparisons)
 		}
 		releaseNativeCommitPrep(prepDesc)
-		if len(prepDesc.sortedIdx) != 0 {
-			t.Fatalf("expected sortedIdx len 0 after releaseNativeCommitPrep, got %d", len(prepDesc.sortedIdx))
+		if len(prepDesc.sortedItems) != 0 {
+			t.Fatalf("expected sortedItems len 0 after releaseNativeCommitPrep, got %d", len(prepDesc.sortedItems))
 		}
 	}
 

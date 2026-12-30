@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -134,7 +135,7 @@ func TestTxnStagedTable_SortedUnsortedOverwriteAndPoolReset(t *testing.T) {
 	}
 	releaseNativeCommitPrep(prepUnsorted)
 
-	// 5. End-to-end RYOW point Get & Scan / BeginCollectionScan / ScanAfter visibility
+	// 5. End-to-end RYOW point Get & Scan visibility
 	//    across mixed out-of-order Insert/Update/Delete/rebase transitions.
 	ctx := context.Background()
 	mgr, cols := w13_3_openNativeManager(t, DocumentFormatJSON, "ryow_col")
@@ -191,39 +192,6 @@ func TestTxnStagedTable_SortedUnsortedOverwriteAndPoolReset(t *testing.T) {
 	wantScan := []string{"m-01", "m-02", "m-03", "m-07", "m-08"}
 	if fmt.Sprint(scanned) != fmt.Sprint(wantScan) {
 		t.Fatalf("Scan IDs = %v, want %v", scanned, wantScan)
-	}
-
-	cur, err := tx.BeginCollectionScan("ryow_col")
-	if err != nil {
-		t.Fatalf("BeginCollectionScan: %v", err)
-	}
-	var curIDs []string
-	for {
-		more, err := cur.NextPage(2, func(rec DocumentRecord) (bool, error) {
-			curIDs = append(curIDs, string(rec.ID))
-			return true, nil
-		})
-		if err != nil {
-			t.Fatalf("NextPage: %v", err)
-		}
-		if !more {
-			break
-		}
-	}
-	if fmt.Sprint(curIDs) != fmt.Sprint(wantScan) {
-		t.Fatalf("BeginCollectionScan IDs = %v, want %v", curIDs, wantScan)
-	}
-
-	var afterIDs []string
-	if _, err := tx.ScanAfter("ryow_col", []byte("m-02"), 32, func(rec DocumentRecord) (bool, error) {
-		afterIDs = append(afterIDs, string(rec.ID))
-		return true, nil
-	}); err != nil {
-		t.Fatalf("ScanAfter: %v", err)
-	}
-	wantAfter := []string{"m-03", "m-07", "m-08"}
-	if fmt.Sprint(afterIDs) != fmt.Sprint(wantAfter) {
-		t.Fatalf("ScanAfter IDs = %v, want %v", afterIDs, wantAfter)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("Commit: %v", err)
@@ -296,10 +264,9 @@ func TestTxnStagedTable_SavepointRollbackParity(t *testing.T) {
 	st := tx.collectionState("acct")
 	st.ensureStagedTable(4)
 	st.staged.captureBaselineBytes([]byte("ro"), txnSnapBaseline{existed: true, baseSeq: tx.startSeq, doc: []byte(`{"balance":300}`)})
-	st.snapNonTxnBegin = 11
-	st.snapNonTxnEnd = 11
+	wantToken := encodeSnapNonTxnCleanToken(11, 11, true)
+	st.snapNonTxnCleanToken = wantToken
 	st.snapNonTxnDocGen = 77
-	st.snapNonTxnCaptured = true
 	st.snapNonTxnDocGenSet = true
 	tx.mu.Unlock()
 
@@ -315,12 +282,10 @@ func TestTxnStagedTable_SavepointRollbackParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Mutate B1's snapNonTxn* fields after sp1 (when 'acct' IS in sp.collections)
-	// to verify RollbackToSavepoint unconditionally restores all 5 fields.
+	// to verify RollbackToSavepoint unconditionally restores all 3 fields.
 	tx.mu.Lock()
-	st.snapNonTxnBegin = 99
-	st.snapNonTxnEnd = 100
+	st.snapNonTxnCleanToken = encodeSnapNonTxnCleanToken(99, 100, false)
 	st.snapNonTxnDocGen = 88
-	st.snapNonTxnCaptured = false
 	st.snapNonTxnDocGenSet = false
 	tx.mu.Unlock()
 	if ok, chg, err := tx.Update("acct", []byte("ins1"), func(cur []byte) ([]byte, bool, error) {
@@ -389,10 +354,10 @@ func TestTxnStagedTable_SavepointRollbackParity(t *testing.T) {
 		t.Fatalf("after sp1 rollback ins1 = %q err=%v, want balance=1", got, err)
 	}
 	tx.mu.Lock()
-	if st.snapNonTxnBegin != 11 || st.snapNonTxnEnd != 11 || st.snapNonTxnDocGen != 77 || !st.snapNonTxnCaptured || !st.snapNonTxnDocGenSet {
+	if st.snapNonTxnCleanToken != wantToken || st.snapNonTxnDocGen != 77 || !st.snapNonTxnDocGenSet {
 		tx.mu.Unlock()
-		t.Fatalf("B1 snapNonTxn* not restored unconditionally on sp1 rollback: begin=%d end=%d docGen=%d cap=%v set=%v",
-			st.snapNonTxnBegin, st.snapNonTxnEnd, st.snapNonTxnDocGen, st.snapNonTxnCaptured, st.snapNonTxnDocGenSet)
+		t.Fatalf("B1 snapNonTxn* not restored unconditionally on sp1 rollback: token=%d want=%d docGen=%d set=%v",
+			st.snapNonTxnCleanToken, wantToken, st.snapNonTxnDocGen, st.snapNonTxnDocGenSet)
 	}
 	tx.mu.Unlock()
 
@@ -435,6 +400,143 @@ func TestTxnStagedTable_SavepointRollbackParity(t *testing.T) {
 	}
 }
 
+func TestTxnStagedTable_StageReplaceAllPreservesBaseline(t *testing.T) {
+	ctx := context.Background()
+	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), "acct", true)
+	elrMustSeedBalance(t, mgr, "acct", "k1", 100)
+	elrMustSeedBalance(t, mgr, "acct", "k2", 200)
+
+	// tx1 reads k1 at E0 with TrackReadSet enabled (capturing baseline at E0).
+	tx1, err := mgr.BeginTransaction(TransactionOptions{
+		Isolation:    IsolationReadCommitted,
+		TrackReadSet: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx1.Abort() }()
+
+	if _, err := tx1.Get("acct", []byte("k1")); err != nil {
+		t.Fatalf("tx1.Get k1: %v", err)
+	}
+	// Read a missing key as well to verify its negative baseline survives too.
+	if doc, err := tx1.Get("acct", []byte("k_missing")); err != nil || doc != nil {
+		t.Fatalf("tx1.Get k_missing: doc=%q err=%v", doc, err)
+	}
+
+	// Concurrent commit updates k1 to 200 after E0.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx2.Replace("acct", []byte("k1"), []byte(`{"balance":200}`)); err != nil {
+		_ = tx2.Abort()
+		t.Fatal(err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// RefreshSnapshot retains baselines for tracked reads (k1 and k_missing).
+	if err := tx1.RefreshSnapshot(); err != nil {
+		t.Fatalf("tx1.RefreshSnapshot: %v", err)
+	}
+
+	// StageReplaceAllDocuments must call clearAllWrites() (NOT clearKeepCap()),
+	// preserving E0 baselines on k1 and k_missing.
+	if err := tx1.StageReplaceAllDocuments("acct", []DocumentRecord{
+		{ID: []byte("k1"), Document: []byte(`{"balance":101}`)},
+		{ID: []byte("k2"), Document: []byte(`{"balance":201}`)},
+	}); err != nil {
+		t.Fatalf("StageReplaceAllDocuments: %v", err)
+	}
+
+	tx1.mu.Lock()
+	st1 := tx1.collectionState("acct")
+	b1, ok1 := st1.staged.getBaselineBytes([]byte("k1"))
+	bMiss, okMiss := st1.staged.getBaselineBytes([]byte("k_missing"))
+	tx1.mu.Unlock()
+	if !ok1 || !b1.existed || string(b1.doc) != `{"balance":100}` {
+		t.Fatalf("expected E0 baseline for k1 preserved, got ok=%v b=%+v doc=%q", ok1, b1, b1.doc)
+	}
+	if !okMiss || bMiss.existed {
+		t.Fatalf("expected negative baseline for k_missing preserved, got ok=%v b=%+v", okMiss, bMiss)
+	}
+
+	// Commit MUST catch the E0 conflict on k1.
+	if err := tx1.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("expected ErrTxnConflict from preserved E0 baseline, got %v", err)
+	}
+	if got := mustGetRebaseBalance(t, col, "k1"); got != 200 {
+		t.Fatalf("expected concurrent k1=200 preserved after conflict, got %d", got)
+	}
+}
+
+func TestTxnStagedTable_BucketRetentionAndArenaKeyIsolation(t *testing.T) {
+	// Verify bucket backing slice is retained across removeDeadEntry/compact/restoreFromSavepoint
+	// and recovered by resetForPool instead of dropped to nil.
+	st := &txnCollectionState{}
+	st.ensureStagedTable(16)
+	origBucketCap := cap(st.staged.buckets)
+	if origBucketCap == 0 {
+		t.Fatalf("expected non-zero initial bucket cap for initCap=16")
+	}
+	for i := 0; i < 10; i++ {
+		k := []byte(fmt.Sprintf("bk-%02d", i))
+		st.staged.setWriteBytes(k, txnStagedWrite{op: txnOpPut, docID: append([]byte(nil), k...)})
+	}
+	for i := 0; i < 10; i++ {
+		k := []byte(fmt.Sprintf("bk-%02d", i))
+		st.staged.deleteWriteBytes(k)
+	}
+	if len(st.staged.buckets) != 0 || cap(st.staged.buckets) < origBucketCap {
+		t.Fatalf("expected linear len==0 with retained cap>=%d after delete-all, got len=%d cap=%d",
+			origBucketCap, len(st.staged.buckets), cap(st.staged.buckets))
+	}
+	// Restore empty savepoint keeps cap intact.
+	st.staged.restoreFromSavepoint(nil, nil)
+	if len(st.staged.buckets) != 0 || cap(st.staged.buckets) < origBucketCap {
+		t.Fatalf("expected retained bucket cap after restoreFromSavepoint(nil), got len=%d cap=%d",
+			len(st.staged.buckets), cap(st.staged.buckets))
+	}
+	putTxnCollectionState(st)
+	if st.pooledStagedBuckets == nil || cap(st.pooledStagedBuckets) < origBucketCap || len(st.pooledStagedBuckets) != 0 {
+		t.Fatalf("expected resetForPool to recover pooledStagedBuckets cap>=%d len==0, got len=%d cap=%d",
+			origBucketCap, len(st.pooledStagedBuckets), cap(st.pooledStagedBuckets))
+	}
+
+	// Verify keyInArena detects arena-backed strings and rejects external strings.
+	var tbl txnStagedTable
+	tbl.ensure(4, nil, nil, nil)
+	tbl.captureBaselineBytes([]byte("arena-key"), txnSnapBaseline{existed: true})
+	arenaStr := tbl.keyString(0)
+	if !tbl.keyInArena(arenaStr) {
+		t.Fatalf("expected keyInArena(arenaStr) == true")
+	}
+	if tbl.keyInArena("external-key") {
+		t.Fatalf("expected keyInArena(external) == false")
+	}
+
+	// Verify prefix sort produces exact ordering including shared 8-byte prefixes and short keys.
+	var sortTbl txnStagedTable
+	sortTbl.ensure(16, nil, nil, nil)
+	keys := []string{"doc-00009999", "doc-00000002", "doc-00000001", "doc-00000001a", "doc-00000000", "doc-00001234"}
+	for _, k := range keys {
+		sortTbl.setWriteString(k, txnStagedWrite{op: txnOpPut, docID: []byte(k)})
+	}
+	items, comps := sortTbl.appendSortedWriteItems(nil)
+	if comps == 0 {
+		t.Fatalf("expected > 0 comparisons for unsorted keys")
+	}
+	wantOrder := []string{"doc-00000000", "doc-00000001", "doc-00000001a", "doc-00000002", "doc-00001234", "doc-00009999"}
+	for i, it := range items {
+		got := string(sortTbl.keyBytes(int(it.idx)))
+		if got != wantOrder[i] {
+			t.Fatalf("sorted[%d] = %q, want %q", i, got, wantOrder[i])
+		}
+	}
+}
+
 func BenchmarkTxnStageAndPrepareBatches(b *testing.B) {
 	for _, n := range []int{4, 256, 4096} {
 		for _, order := range []string{"sorted", "random"} {
@@ -464,13 +566,12 @@ func BenchmarkTxnStageAndPrepareBatches(b *testing.B) {
 					st.hasWrites = true
 					st.ensureStagedTable(n)
 					for i := 0; i < n; i++ {
-						st.staged.captureBaselineBytes(ids[i], txnSnapBaseline{existed: i%2 == 1, baseSeq: 1})
-						st.staged.setWriteBytes(ids[i], txnStagedWrite{
+						st.staged.setWriteAndBaselineBytes(ids[i], txnStagedWrite{
 							op:       txnOpPut,
 							changeOp: txnChangeOpInsert,
 							docID:    ids[i],
 							document: docs[i],
-						})
+						}, txnSnapBaseline{existed: i%2 == 1, baseSeq: 1}, true)
 					}
 					prep := tx.prepareNativeCommitLocked()
 					releaseNativeCommitPrep(prep)

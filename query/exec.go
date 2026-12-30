@@ -1117,11 +1117,24 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		keyBuf := make([]Value, len(cp.lateMatOrderBy))
 		rowIdx := 0
 		var extraPrimaryReads int64
+		var topNRemDecode func() (int64, error)
+		if maxMem > 0 {
+			topNRemDecode = func() (int64, error) {
+				rem := maxMem - heapMem.Load()
+				if rem <= 0 {
+					return 0, ErrMemoryLimitExceeded
+				}
+				return rem, nil
+			}
+		}
 		diag, err := cp.col.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
-			Predicates:    cp.indexPreds,
-			Combinator:    cp.indexCombinator,
-			ProjectFields: cp.lateMatScanFields,
-			MaxScanDocs:   cp.opts.MaxScanDocs,
+			Predicates:                cp.indexPreds,
+			Combinator:                cp.indexCombinator,
+			ProjectFields:             cp.lateMatScanFields,
+			IncludeRawDocOnStructured: true,
+			MaxScanDocs:               cp.opts.MaxScanDocs,
+			MaxDecodeBytes:            maxMem,
+			RemainingDecodeBytes:      topNRemDecode,
 		}, func(r collections.IndexedRowResult) (bool, error) {
 			if rowIdx&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -1132,18 +1145,29 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			clear(scratch.Tuple)
 			var docLoaded, docFound bool
 			var rowFmt collections.DocumentFormat
+			var rawDoc []byte
+			if len(r.RawDoc) > 0 {
+				rawDoc = r.RawDoc
+				rowFmt = r.DocFormat
+				docLoaded = true
+				docFound = true
+			}
 			for pi := 0; pi < len(r.Values) && pi < len(cp.lateMatScanFields); pi++ {
 				if r.Values[pi].Kind == collections.ProjectedScalarOther {
 					if !docLoaded {
+						if cp.opts.MaxScanDocs > 0 && int64(rowIdx)+extraPrimaryReads >= cp.opts.MaxScanDocs {
+							return false, ErrScanLimitExceeded
+						}
 						var gErr error
 						scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormatContext(ctx, r.ID, scratch.DocBuf[:0])
 						if gErr != nil {
 							return false, gErr
 						}
+						rawDoc = scratch.DocBuf
 						extraPrimaryReads++
 						docLoaded = true
 					}
-					if docFound && len(scratch.DocBuf) > 0 {
+					if docFound && len(rawDoc) > 0 {
 						if rowFmt == collections.DocumentFormatTemplateV1 && mat == nil {
 							var mErr error
 							mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
@@ -1151,7 +1175,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 								return false, mErr
 							}
 						}
-						v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+						v, sErr := extractStructuredFieldValue(rowFmt, rawDoc, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if sErr != nil {
 							return false, sErr
 						}
@@ -1424,6 +1448,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 	for _, wid := range winnerIDs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
+			return nil, ErrScanLimitExceeded
 		}
 		var found bool
 		var rowFmt collections.DocumentFormat
@@ -2267,13 +2294,16 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 	// or a scan-doc cap is active so we never materialize an unbounded buffered
 	// projection slice ahead of executor accounting.
 	useVisitor := cp.scanNeedsRawDoc || maxMem > 0 || cp.opts.MaxScanDocs > 0
-	pushOffsetLimit := !residual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID && cp.plan.Limit > 0
+	// VisitRowsWithIndexes rejects nonzero Offset on pinned read views; keep
+	// OFFSET (and LIMIT when paired with OFFSET) in the executor on the visitor path.
+	pushOffsetLimit := (!useVisitor || cp.plan.Offset == 0) && !residual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID && cp.plan.Limit > 0
 	req := collections.IndexedRowQueryRequest{
-		Predicates:    preds,
-		Combinator:    combinator,
-		ProjectFields: cp.projectedFields,
-		IncludeRawDoc: cp.scanNeedsRawDoc,
-		MaxScanDocs:   cp.opts.MaxScanDocs,
+		Predicates:                preds,
+		Combinator:                combinator,
+		ProjectFields:             cp.projectedFields,
+		IncludeRawDoc:             cp.scanNeedsRawDoc,
+		IncludeRawDocOnStructured: useVisitor,
+		MaxScanDocs:               cp.opts.MaxScanDocs,
 	}
 	if pushOffsetLimit {
 		req.Offset = cp.plan.Offset
@@ -2334,10 +2364,8 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		stats.IndexCandidates = res.Diagnostics.IndexCandidates
 		stats.PrimaryDocsRead = res.Diagnostics.RowsFetched
 		stats.RowsExamined = res.Diagnostics.RowsFetched
-	} else if cp.scanNeedsRawDoc && maxMem > 0 {
-		req.MaxRawDocBytes = maxMem
+	} else if maxMem > 0 {
 		req.MaxDecodeBytes = maxMem
-		req.ChargeLiveRawBytes = chargeShared
 		req.RemainingDecodeBytes = func() (int64, error) {
 			rem := maxMem - sharedMem.Load()
 			if rem <= 0 && reclaimIdleRowArena != nil && reclaimIdleRowArena() {
@@ -2348,8 +2376,13 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			}
 			return rem, nil
 		}
+		if cp.scanNeedsRawDoc {
+			req.MaxRawDocBytes = maxMem
+			req.ChargeLiveRawBytes = chargeShared
+		}
 	}
 
+	var extraPrimaryReads int64
 	forEachRow := func(fn func(i int, r collections.IndexedRowResult) (bool, error)) error {
 		if resLoaded {
 			for i, r := range res.Rows {
@@ -2380,7 +2413,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			return fn(idx, r)
 		})
 		stats.IndexCandidates = diag.IndexCandidates
-		stats.PrimaryDocsRead = diag.RowsFetched
+		stats.PrimaryDocsRead = diag.RowsFetched + extraPrimaryReads
 		stats.RowsExamined = diag.RowsFetched
 		if err != nil {
 			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
@@ -2505,17 +2538,27 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		for pi := 0; pi < len(r.Values) && pi < len(cp.projectedFields); pi++ {
 			if r.Values[pi].Kind == collections.ProjectedScalarOther {
 				if !docLoaded {
-					if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
-						return RowMeta{}, ErrScanLimitExceeded
+					if len(r.RawDoc) > 0 {
+						rawDoc = r.RawDoc
+						rowFmt = r.DocFormat
+						docLoaded = true
+						docFound = true
+					} else {
+						if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead+extraPrimaryReads >= cp.opts.MaxScanDocs {
+							return RowMeta{}, ErrScanLimitExceeded
+						}
+						var gErr error
+						scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormatContext(ctx, r.ID, scratch.DocBuf[:0])
+						if gErr != nil {
+							return RowMeta{}, gErr
+						}
+						rawDoc = scratch.DocBuf
+						extraPrimaryReads++
+						if resLoaded {
+							stats.PrimaryDocsRead++
+						}
+						docLoaded = true
 					}
-					var gErr error
-					scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormatContext(ctx, r.ID, scratch.DocBuf[:0])
-					if gErr != nil {
-						return RowMeta{}, gErr
-					}
-					rawDoc = scratch.DocBuf
-					stats.PrimaryDocsRead++
-					docLoaded = true
 				}
 				if docFound && len(rawDoc) > 0 {
 					if rowFmt == collections.DocumentFormatTemplateV1 && mat == nil {

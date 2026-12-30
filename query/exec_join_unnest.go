@@ -1065,10 +1065,12 @@ func (cp *CompiledPlan) applyLookup(
 				}
 			}
 			var remScanDocs int64
+			var enforceScanDocs bool
 			if cp.opts.MaxScanDocs > 0 {
+				enforceScanDocs = true
 				remScanDocs = cp.opts.MaxScanDocs - stats.PrimaryDocsRead
-				if remScanDocs <= 0 {
-					return nil, ErrScanLimitExceeded
+				if remScanDocs < 0 {
+					remScanDocs = 0
 				}
 			}
 			diag, err := foreignView.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
@@ -1079,13 +1081,15 @@ func (cp *CompiledPlan) applyLookup(
 						Values:    batchVals,
 					},
 				},
-				ProjectFields:        reqFields,
-				IncludeRawDoc:        includeRawDoc,
-				MaxRawDocBytes:       maxSingleRawBytes,
-				MaxDecodeBytes:       maxSingleRawBytes,
-				RemainingDecodeBytes: remDecodeBytes,
-				MaxScanDocs:          remScanDocs,
-				ChargeLiveRawBytes:   chargeLiveRaw,
+				ProjectFields:             reqFields,
+				IncludeRawDoc:             includeRawDoc,
+				IncludeRawDocOnStructured: true,
+				MaxRawDocBytes:            maxSingleRawBytes,
+				MaxDecodeBytes:            maxSingleRawBytes,
+				RemainingDecodeBytes:      remDecodeBytes,
+				MaxScanDocs:               remScanDocs,
+				EnforceMaxScanDocs:        enforceScanDocs,
+				ChargeLiveRawBytes:        chargeLiveRaw,
 			}, func(r collections.IndexedRowResult) (bool, error) {
 				stats.PrimaryDocsRead++
 				if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {

@@ -168,7 +168,12 @@ type IndexedRowQueryRequest struct {
 	Offset         int
 	Limit          int // 0 = unlimited
 	IncludeRawDoc  bool
-	MaxRawDocBytes int64 // 0 = unlimited; caps retained/visited RawDoc bytes when IncludeRawDoc is true
+	// IncludeRawDocOnStructured, when true in visitor mode, borrows the already-
+	// decoded pinned-snapshot raw document on IndexedRowResult.RawDoc only for
+	// rows where at least one projected field is ProjectedScalarOther, avoiding
+	// live-collection rereads and double scan counting.
+	IncludeRawDocOnStructured bool
+	MaxRawDocBytes            int64 // 0 = unlimited; caps retained/visited RawDoc bytes when IncludeRawDoc is true
 	// MaxDecodeBytes, when > 0, enforces an upper bound on single external
 	// value-log pointer decodes BEFORE decompression and buffer allocation
 	// (including candidate 0), returning ErrIndexedRawDocBudgetExceeded if a
@@ -180,10 +185,12 @@ type IndexedRowQueryRequest struct {
 	// row at a time) to tighten the pre-decode cap to the caller's live
 	// remaining memory headroom. Returning <= 0 or an error aborts before decode.
 	RemainingDecodeBytes func() (int64, error)
-	// MaxScanDocs, when > 0, caps the number of live primary document
-	// candidates inspected before pointer decode and row-level filtering,
-	// returning ErrIndexedScanLimitExceeded if exceeded.
-	MaxScanDocs int64
+	// MaxScanDocs, when > 0 (or when EnforceMaxScanDocs is true, including 0),
+	// caps the number of live primary document candidates inspected before
+	// pointer decode and row-level filtering, returning
+	// ErrIndexedScanLimitExceeded if exceeded.
+	MaxScanDocs        int64
+	EnforceMaxScanDocs bool
 	// ChargeLiveRawBytes, when non-nil, is called outside collection and engine
 	// read locks with positive byte deltas for one live document at a time
 	// before invoking the visitor and with matching negative deltas as soon as
@@ -376,7 +383,7 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes limit cannot be negative")
 	}
 	if len(req.OrderBy) > 0 || req.Offset > 0 {
-		if req.ResidualFilter == nil && rlsCheck == nil && !req.IncludeRawDoc && req.MaxDecodeBytes <= 0 && req.RemainingDecodeBytes == nil && req.MaxScanDocs <= 0 {
+		if req.ResidualFilter == nil && rlsCheck == nil && !req.IncludeRawDoc && req.MaxDecodeBytes <= 0 && req.RemainingDecodeBytes == nil && req.MaxScanDocs <= 0 && !req.EnforceMaxScanDocs {
 			return c.queryRowsWithIndexesLateMaterialized(ctx, req)
 		}
 		return c.queryRowsWithIndexesResidualOrdered(ctx, req, rlsCheck)
@@ -897,7 +904,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					return res, nil, err
 				} else if handled {
 					if val != nil {
-						if req.MaxScanDocs > 0 && int64(totalResolved) >= req.MaxScanDocs {
+						if (req.EnforceMaxScanDocs || req.MaxScanDocs > 0) && int64(totalResolved) >= req.MaxScanDocs {
 							if len(docs) > 0 {
 								break
 							}
@@ -932,7 +939,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 				idx++
 				continue
 			}
-			if req.MaxScanDocs > 0 && int64(totalResolved) >= req.MaxScanDocs {
+			if (req.EnforceMaxScanDocs || req.MaxScanDocs > 0) && int64(totalResolved) >= req.MaxScanDocs {
 				if len(docs) > 0 {
 					break
 				}
@@ -1400,7 +1407,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 				idx++
 				continue
 			}
-			if req.MaxScanDocs > 0 && int64(totalResolved) >= req.MaxScanDocs {
+			if (req.EnforceMaxScanDocs || req.MaxScanDocs > 0) && int64(totalResolved) >= req.MaxScanDocs {
 				if len(docs) > 0 {
 					break
 				}
@@ -1714,7 +1721,16 @@ func projectResolvedPrimaryDocsChunk(
 				ID:     docs[i].id,
 				Values: rowVals,
 			}
-			if req.IncludeRawDoc {
+			includeStructuredRaw := false
+			if !req.IncludeRawDoc && req.IncludeRawDocOnStructured {
+				for _, sv := range rowVals {
+					if sv.Kind == ProjectedScalarOther {
+						includeStructuredRaw = true
+						break
+					}
+				}
+			}
+			if req.IncludeRawDoc || includeStructuredRaw {
 				row.RawDoc = rawDoc
 				row.DocFormat = docFmt
 			}
@@ -2012,11 +2028,34 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 			if err := ctx.Err(); err != nil {
 				return IndexedRowQueryResult{}, err
 			}
+			decodeCap := req.MaxDecodeBytes
+			if req.RemainingDecodeBytes != nil {
+				rem, remErr := req.RemainingDecodeBytes()
+				if remErr != nil {
+					return IndexedRowQueryResult{}, remErr
+				}
+				if rem <= 0 {
+					return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
+				}
+				if decodeCap <= 0 || rem < decodeCap {
+					decodeCap = rem
+				}
+			}
+			if req.MaxRawDocBytes > 0 {
+				pageRem := req.MaxRawDocBytes - pageRawBytes
+				if pageRem <= 0 {
+					return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
+				}
+				if decodeCap <= 0 || pageRem < decodeCap {
+					decodeCap = pageRem
+				}
+			}
 			// Pass 1 already authorized every candidate row on this exact pinned
 			// snapshot using the query-scoped rlsCheck. Read from the same pinned
-			// view without re-consulting mutable live RLS state, and omit any
+			// view without re-consulting mutable live RLS state, enforcing
+			// combined decode headroom before decompression, and omit any
 			// missing row rather than returning a partial row with empty RawDoc.
-			raw, fmtDoc, found, gErr := view.getIntoWithFormatUnchecked(candidate.ID, nil)
+			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, decodeCap)
 			if gErr != nil {
 				return IndexedRowQueryResult{}, gErr
 			}

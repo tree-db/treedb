@@ -2221,5 +2221,139 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 			t.Fatalf("ordered IncludeRawDoc canceled during refetch err = %v, want context.Canceled", err)
 		}
 		cancel()
+
+		// (t) PRRT_kwDOWSOVKs7KbnjZ & PRRT_kwDOWSOVKs7KbqoE: indexed scan with
+		//     LIMIT + positive OFFSET under default QueryOptions (visitor path)
+		//     must succeed and return the exact paginated slice.
+		pagePlan := query.QueryPlan{
+			CollectionName: "ar_ptr_budget",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+			PostProject:    []query.NamedExpr{{Name: "id", Expr: query.Field("id")}},
+			Offset:         1,
+			Limit:          2,
+		}
+		cpPage, err := query.Compile(col, mgr, pagePlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+		})
+		if err != nil {
+			t.Fatalf("Compile pagePlan: %v", err)
+		}
+		resPage, err := cpPage.Execute(ctx)
+		if err != nil {
+			t.Fatalf("indexed LIMIT+OFFSET under default options err = %v", err)
+		}
+		if len(resPage.Rows) != 2 || resPage.Rows[0].Values[0].I64 != 2 || resPage.Rows[1].Values[0].I64 != 3 {
+			t.Fatalf("indexed LIMIT 2 OFFSET 1 rows = %+v, want ids [2, 3]", resPage.Rows)
+		}
+
+		// (u) PRRT_kwDOWSOVKs7Kbnji: empty indexed lookup when MaxScanDocs is
+		//     already exhausted by the primary row must succeed with 0 foreign reads.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_empty_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_empty_lk_left: %v", err)
+		}
+		emptyLkLeft, _ := mgr.OpenCollection("ar_empty_lk_left")
+		if _, err := emptyLkLeft.Insert([]byte("el1"), []byte(`{"fk":"no_such_key"}`)); err != nil {
+			t.Fatalf("Insert emptyLkLeft: %v", err)
+		}
+		emptyLkPlan := query.QueryPlan{
+			CollectionName: "ar_empty_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				JoinKind:          query.JoinLeft,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "fk", Expr: query.Field("fk")},
+				{Name: "r", Expr: query.Field("r")},
+			},
+		}
+		cpEmptyLk, err := query.Compile(emptyLkLeft, mgr, emptyLkPlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			MaxScanDocs:   1,
+		})
+		if err != nil {
+			t.Fatalf("Compile emptyLkPlan: %v", err)
+		}
+		resEmptyLk, err := cpEmptyLk.Execute(collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true}))
+		if err != nil || len(resEmptyLk.Rows) != 1 || resEmptyLk.Rows[0].Values[1].Kind != query.KindNull {
+			t.Fatalf("empty LEFT JOIN with MaxScanDocs=1 got (rows=%+v, err=%v), want 1 null-extended row", resEmptyLk, err)
+		}
+
+		// (v) PRRT_kwDOWSOVKs7KbqoK & Cross-file #1: structured field projection
+		//     reuses pinned-snapshot RawDoc without live rereads or double MaxScanDocs.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_struct_proj",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_struct_proj: %v", err)
+		}
+		spCol, _ := mgr.OpenCollection("ar_struct_proj")
+		if _, err := spCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp"}); err != nil {
+			t.Fatalf("CreateIndex spCol: %v", err)
+		}
+		_, _ = spCol.Insert([]byte("s1"), []byte(`{"grp":"g","id":1,"tags":["a","b"]}`))
+		_, _ = spCol.Insert([]byte("s2"), []byte(`{"grp":"g","id":2,"tags":["c"]}`))
+		spPlan := query.QueryPlan{
+			CollectionName: "ar_struct_proj",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+				{Name: "tags", Expr: query.Field("tags")},
+			},
+		}
+		cpSP, err := query.Compile(spCol, mgr, spPlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			MaxScanDocs:   2,
+		})
+		if err != nil {
+			t.Fatalf("Compile spPlan: %v", err)
+		}
+		resSP, err := cpSP.Execute(ctx)
+		if err != nil || len(resSP.Rows) != 2 || resSP.Stats.PrimaryDocsRead != 2 {
+			t.Fatalf("structured indexed projection with MaxScanDocs=2 got (rows=%d, primaryReads=%d, err=%v), want (2, 2, nil)", len(resSP.Rows), resSP.Stats.PrimaryDocsRead, err)
+		}
+
+		// (w) PRRT_kwDOWSOVKs7KbqoU: projection-only indexed scan bounds primary
+		//     document decode against MaxMemoryBytes even when !scanNeedsRawDoc.
+		projOnlyBoundPlan := query.QueryPlan{
+			CollectionName: "ar_ptr_budget",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+			PostProject:    []query.NamedExpr{{Name: "id", Expr: query.Field("id")}},
+		}
+		cpProjBound, err := query.Compile(col, mgr, projOnlyBoundPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: docLen - 1,
+		})
+		if err != nil {
+			t.Fatalf("Compile projOnlyBoundPlan: %v", err)
+		}
+		if _, err := cpProjBound.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("projection-only indexed scan on %dB pointer doc under %dB err = %v, want ErrMemoryLimitExceeded", docLen, docLen-1, err)
+		}
+
+		// (x) PRRT_kwDOWSOVKs7KbqoO: ordered IncludeRawDoc page refetch enforces
+		//     RemainingDecodeBytes before decoding winning documents.
+		var ordRemCalls int
+		if _, err := col.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			OrderBy:       []collections.SortSpec{{Field: "id", Desc: false}},
+			IncludeRawDoc: true,
+			RemainingDecodeBytes: func() (int64, error) {
+				ordRemCalls++
+				// Pass 1 decodes 4 docs; shrink headroom before pass 2 page refetch.
+				if ordRemCalls <= 4 {
+					return docLen, nil
+				}
+				return docLen - 1, nil
+			},
+		}); !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("ordered IncludeRawDoc with shrunk RemainingDecodeBytes err = %v, want ErrIndexedRawDocBudgetExceeded", err)
+		}
 	})
 }

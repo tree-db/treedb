@@ -773,6 +773,10 @@ func (r *NativeJSONRead) Get(id []byte) ([]byte, error) {
 // getIntoWithFormat reads one document into dst using this pinned native read
 // snapshot without acquiring a new capture.
 func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	return r.getIntoWithFormatBounded(id, dst, 0)
+}
+
+func (r *NativeJSONRead) getIntoWithFormatBounded(id, dst []byte, maxDecodeBytes int64) ([]byte, DocumentFormat, bool, error) {
 	if r == nil {
 		return dst[:0], "", false, backenddb.ErrClosed
 	}
@@ -792,6 +796,9 @@ func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentForm
 		}
 		if value == nil {
 			return dst[:0], format, false, nil
+		}
+		if maxDecodeBytes > 0 && int64(len(value)) > maxDecodeBytes {
+			return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
 		}
 		return append(dst[:0], value...), format, true, nil
 	}
@@ -828,7 +835,34 @@ func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentForm
 	}
 	var out []byte
 	if entry.Flags&node.FlagPointer != 0 {
-		if physical, ok := r.capture.(nativePhysicalValueIntoReader); ok {
+		if maxDecodeBytes > 0 {
+			admit := func(n uint64) error {
+				if n > memtable.COWAllocationCharge(uint64(maxDecodeBytes)) {
+					return ErrIndexedRawDocBudgetExceeded
+				}
+				return nil
+			}
+			if valBounded, ok := r.capture.(nativePhysicalValueBoundedReader); ok {
+				var val []byte
+				val, err = valBounded.NativeValueAtPointerBounded(entry.ValuePtr, uint64(maxDecodeBytes), admit)
+				if errors.Is(err, valuelog.ErrCOWReadCapacity) {
+					err = ErrIndexedRawDocBudgetExceeded
+				}
+				if err == nil {
+					if dst != nil {
+						out = append(dst[:0], val...)
+					} else {
+						out = val
+					}
+				}
+			} else {
+				var val []byte
+				val, err = r.readValue(entry.ValuePtr, admit)
+				if err == nil {
+					out = append(dst[:0], val...)
+				}
+			}
+		} else if physical, ok := r.capture.(nativePhysicalValueIntoReader); ok {
 			out, err = physical.NativeValueAtPointerInto(entry.ValuePtr, dst[:0], nil)
 		} else {
 			var val []byte
@@ -850,10 +884,16 @@ func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentForm
 	} else {
 		out = append(dst[:0], entry.Value...)
 	}
+	if maxDecodeBytes > 0 && int64(len(out)) > maxDecodeBytes {
+		return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
+	}
 	if reconstruct {
 		reconstructed, rerr := r.reconstructColumnDocument(id, out)
 		if rerr != nil {
 			return dst[:0], format, false, rerr
+		}
+		if maxDecodeBytes > 0 && int64(len(reconstructed)) > maxDecodeBytes {
+			return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
 		}
 		out = append(dst[:0], reconstructed...)
 	}

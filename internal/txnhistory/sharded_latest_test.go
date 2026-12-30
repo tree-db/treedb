@@ -305,6 +305,123 @@ func TestShardedLatestValidateDependenciesParallelEdgeCases(t *testing.T) {
 	}
 }
 
+func TestShardedLatestValidateDependenciesParallelNilHistory(t *testing.T) {
+	var h *History
+	ns := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 1}
+
+	// Single valid dependency.
+	if ch, err := h.ValidateDependenciesParallel(0, []Dependency{
+		{Namespace: ns, Kind: PointEffect, Key: []byte("a")},
+	}, testParallelRunner); ch || err != nil {
+		t.Fatalf("nil History single valid dep: (%v, %v) want (false, nil)", ch, err)
+	}
+
+	// Multiple valid dependencies (exercises the path that previously panicked on h.numShards).
+	deps := []Dependency{
+		{Namespace: ns, Kind: PointEffect, Key: []byte("a")},
+		{Namespace: ns, Kind: RangeEffect, Key: []byte("b"), End: []byte("c")},
+		{Namespace: ns, Kind: BarrierEffect},
+		{Namespace: ns, Kind: CapacityBarrierEffect},
+	}
+	if ch, err := h.ValidateDependenciesParallel(0, deps, testParallelRunner); ch || err != nil {
+		t.Fatalf("nil History multi valid deps: (%v, %v) want (false, nil)", ch, err)
+	}
+
+	// Invalid effect kind must return ErrInvalidEffect, matching DependenciesChanged.
+	invalid := append(deps, Dependency{Namespace: ns, Kind: 0})
+	if ch, err := h.ValidateDependenciesParallel(0, invalid, testParallelRunner); ch || !errors.Is(err, ErrInvalidEffect) {
+		t.Fatalf("nil History invalid dep: (%v, %v) want (false, ErrInvalidEffect)", ch, err)
+	}
+
+	// Empty dependencies.
+	if ch, err := h.ValidateDependenciesParallel(0, nil, testParallelRunner); ch || err != nil {
+		t.Fatalf("nil History empty deps: (%v, %v) want (false, nil)", ch, err)
+	}
+}
+
+func TestShardedLatestIndexPreparedParallelNoSpeculativeEviction(t *testing.T) {
+	const ringSize = 512
+	h, err := New(ringSize, 8<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	ns := Namespace{Kind: CollectionNamespace, Collection: 2, Domain: 0, Interpretation: 1}
+	indexMask := uint32(len(h.index) - 1)
+	shardMask := h.shardMask // 63 (64-slot shard, max occupancy 63 leaving 1 sentinel)
+
+	// Collect 64 distinct keys hashing to shard 0.
+	keys := make([][]byte, 0, 64)
+	for i := 0; len(keys) < 64 && i < 200000; i++ {
+		k := []byte(fmt.Sprintf("nospec-s0-%d", i))
+		fullHash := h.hashKey(ns, string(k))
+		if (uint32(fullHash)&indexMask)>>h.shardShift == 0 {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) < 64 {
+		t.Fatalf("found only %d keys for shard 0, want 64", len(keys))
+	}
+
+	// Fill shard 0 to shardMask-2 = 61 entries.
+	seq := uint64(0)
+	for i := 0; i < int(shardMask)-2; i++ {
+		seq++
+		p, err := h.PrepareEffects(nil, nil, false, []Effect{{Namespace: ns, Kind: PointEffect, Key: keys[i]}})
+		if err != nil || !h.Install(p, seq) {
+			t.Fatalf("prefill %d failed: %v", i, err)
+		}
+	}
+	if _, _, floor := h.State(); floor != 0 {
+		t.Fatalf("prefill floor=%d want 0", floor)
+	}
+
+	// Two overwrites on a 61/63 shard (count+shardNeeded == 63 == shardMask) must NOT evict.
+	seq++
+	overwrites := []Effect{
+		{Namespace: ns, Kind: PointEffect, Key: keys[0]},
+		{Namespace: ns, Kind: PointEffect, Key: keys[1]},
+	}
+	p, err := h.PrepareEffects(nil, nil, false, overwrites)
+	if err != nil || !h.IndexPreparedParallel(p, seq, testParallelRunner) {
+		t.Fatalf("overwrite batch failed: %v", err)
+	}
+	if _, _, floor := h.State(); floor != 0 {
+		t.Fatalf("speculative eviction on overwrites: floor=%d want 0", floor)
+	}
+
+	// Two brand-new inserts bringing shard 0 to exact max occupancy 63 == shardMask must NOT evict.
+	seq++
+	exactFit := []Effect{
+		{Namespace: ns, Kind: PointEffect, Key: keys[shardMask-2]},
+		{Namespace: ns, Kind: PointEffect, Key: keys[shardMask-1]},
+	}
+	p, err = h.PrepareEffects(nil, nil, false, exactFit)
+	if err != nil || !h.IndexPreparedParallel(p, seq, testParallelRunner) {
+		t.Fatalf("exact-fit batch failed: %v", err)
+	}
+	if _, _, floor := h.State(); floor != 0 {
+		t.Fatalf("speculative eviction on exact-fit (63/64): floor=%d want 0", floor)
+	}
+	if h.shards[0].count != shardMask {
+		t.Fatalf("shard 0 count=%d want %d", h.shards[0].count, shardMask)
+	}
+
+	// Two overwrites while shard 0 is ALREADY at exact max occupancy 63 must fall
+	// back to Install cleanly without advancing floor.
+	seq++
+	p, err = h.PrepareEffects(nil, nil, false, overwrites)
+	if err != nil || !h.IndexPreparedParallel(p, seq, testParallelRunner) {
+		t.Fatalf("full-shard overwrite batch failed: %v", err)
+	}
+	if _, _, floor := h.State(); floor != 0 {
+		t.Fatalf("speculative eviction on full-shard overwrites: floor=%d want 0", floor)
+	}
+
+	verifyHistoryInvariants(t, h)
+}
+
 func TestShardedLatestIndexPreparedParallelLargeDirect(t *testing.T) {
 	// Test shard-parallel insertion directly on 256..4096 points by disabling
 	// bulkChunks on a 16-shard ring (white-box check for W3 non-bulk paths).

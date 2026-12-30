@@ -82,7 +82,7 @@ func (j *History) ValidateDependenciesParallel(start uint64, dependencies []Depe
 	if n == 0 {
 		return false, nil
 	}
-	if run == nil || j.numShards <= 1 || n == 1 {
+	if j == nil || run == nil || j.numShards <= 1 || n == 1 {
 		return j.DependenciesChanged(start, dependencies)
 	}
 
@@ -261,25 +261,14 @@ func (j *History) IndexPreparedParallel(p Prepared, seq uint64, run ParallelRunn
 		}
 	}
 
-	// If one single batch would saturate any shard, fall back to serial Install
-	// before mutating pending or committing records.
+	// Never speculatively evict based on the conservative count+shardCounts
+	// upper bound (which treats overwrites as inserts). When any shard could
+	// exceed its max occupancy (shardMask, leaving 1 empty sentinel slot), fall
+	// back to serial Install whose probe distinguishes overwrites from inserts
+	// and only evicts when actually necessary.
 	for s := 0; s < latestShardCount; s++ {
-		if shardCounts[s] >= shardMask {
+		if shardCounts[s] > 0 && shardCounts[s] > shardMask-j.shards[s].count {
 			return j.Install(p, seq)
-		}
-	}
-
-	// Ensure every targeted shard has room for all additions plus 1 empty sentinel.
-	for s := 0; s < latestShardCount; s++ {
-		if shardCounts[s] == 0 {
-			continue
-		}
-		for j.shards[s].count+shardCounts[s] >= shardMask && j.count > 0 {
-			if headSlot := j.records[j.head].indexSlot; headSlot == bulkIndexSlot || headSlot == bulkExternalSlot {
-				j.evictBulkPointsHead()
-			} else {
-				j.Evict()
-			}
 		}
 	}
 

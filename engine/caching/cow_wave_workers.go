@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -11,9 +12,12 @@ const (
 	defaultCOWWaveWorkerThreshold = 64
 )
 
+var errCOWWaveGoexit = errors.New("treedb: cow wave task exited via runtime.Goexit")
+
 type cowWaveWorkerState struct {
 	wake chan struct{}
-	_    [56]byte
+	dead atomic.Bool
+	_    [55]byte
 }
 
 // cowWaveWorkerPool executes indexed intra-wave tasks across a bounded set of
@@ -128,6 +132,15 @@ func (p *cowWaveWorkerPool) runParallel(numTasks int, fn func(taskIdx int)) {
 		go p.workerLoop(idx)
 	}
 
+	for i := 0; i < wantHelpers; i++ {
+		if p.workers[i].dead.Load() {
+			p.workers[i].dead.Store(false)
+			p.workers[i].wake = make(chan struct{}, 1)
+			p.wg.Add(1)
+			go p.workerLoop(i)
+		}
+	}
+
 	p.fn = fn
 	p.numTasks = int64(numTasks)
 	p.nextTask.Store(0)
@@ -139,6 +152,21 @@ func (p *cowWaveWorkerPool) runParallel(numTasks int, fn func(taskIdx int)) {
 		p.workers[i].wake <- struct{}{}
 	}
 
+	leaderFinished := false
+	defer func() {
+		if !leaderFinished {
+			// Leader is unwinding via runtime.Goexit(); wait for all active
+			// helpers before clearing wave state and releasing runMu so no
+			// helper outlives the wave or deadlocks subsequent Run/Close calls.
+			if p.remaining.Add(-1) != 0 {
+				<-p.doneCh
+			}
+			p.fn = nil
+			p.panicValue = nil
+			p.runMu.Unlock()
+		}
+	}()
+
 	p.runWaveTasks()
 	if p.remaining.Add(-1) != 0 {
 		<-p.doneCh
@@ -148,6 +176,7 @@ func (p *cowWaveWorkerPool) runParallel(numTasks int, fn func(taskIdx int)) {
 	pv := p.panicValue
 	p.fn = nil
 	p.panicValue = nil
+	leaderFinished = true
 	p.runMu.Unlock()
 
 	if panicked {
@@ -162,11 +191,20 @@ func (p *cowWaveWorkerPool) recordPanic(r any) {
 }
 
 func (p *cowWaveWorkerPool) runWaveTasks() {
+	normalReturn := false
 	defer func() {
 		if r := recover(); r != nil {
 			p.recordPanic(r)
 			// Stop unstarted tasks from being claimed while letting siblings
 			// finish their currently executing fn(j) before the barrier opens.
+			p.nextTask.Store(p.numTasks)
+			normalReturn = true
+			return
+		}
+		if !normalReturn {
+			// runtime.Goexit() bypasses recover(); halt unstarted claims and
+			// flag the wave so the leader never returns silently.
+			p.recordPanic(errCOWWaveGoexit)
 			p.nextTask.Store(p.numTasks)
 		}
 	}()
@@ -175,10 +213,27 @@ func (p *cowWaveWorkerPool) runWaveTasks() {
 	for {
 		idx := p.nextTask.Add(1) - 1
 		if idx >= n {
+			normalReturn = true
 			return
 		}
 		fn(int(idx))
 	}
+}
+
+func (p *cowWaveWorkerPool) runWaveWithBarrier(idx int) {
+	completed := false
+	defer func() {
+		if !completed {
+			// Worker is unwinding via runtime.Goexit(); mark its slot dead so
+			// the next wave respawns it before sending on wake.
+			p.workers[idx].dead.Store(true)
+		}
+		if p.remaining.Add(-1) == 0 {
+			p.doneCh <- struct{}{}
+		}
+	}()
+	p.runWaveTasks()
+	completed = true
 }
 
 func (p *cowWaveWorkerPool) workerLoop(idx int) {
@@ -188,10 +243,7 @@ func (p *cowWaveWorkerPool) workerLoop(idx int) {
 	for {
 		select {
 		case <-wake:
-			p.runWaveTasks()
-			if p.remaining.Add(-1) == 0 {
-				p.doneCh <- struct{}{}
-			}
+			p.runWaveWithBarrier(idx)
 		case <-stop:
 			return
 		}

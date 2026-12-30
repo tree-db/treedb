@@ -293,6 +293,127 @@ func TestCOWWaveWorkerPoolAdaptiveWorkerGrowth(t *testing.T) {
 	}
 }
 
+func TestCOWWaveWorkerPoolGoexitRecovery(t *testing.T) {
+	t.Run("HelperGoexitDeterministic", func(t *testing.T) {
+		base := runtime.NumGoroutine()
+		pool := newCOWWaveWorkerPool(4, 64)
+		// Warm pool so helper 0 exists.
+		pool.Run(2, 128, func(int) {})
+
+		pool.runMu.Lock()
+		pool.fn = func(int) { runtime.Goexit() }
+		pool.numTasks = 1
+		pool.nextTask.Store(0)
+		pool.hasPanic.Store(false)
+		pool.panicValue = nil
+		pool.remaining.Store(1)
+		pool.workers[0].wake <- struct{}{}
+		<-pool.doneCh
+		if !pool.workers[0].dead.Load() {
+			pool.runMu.Unlock()
+			t.Fatal("expected exited helper slot 0 to be marked dead")
+		}
+		if !pool.hasPanic.Load() || pool.panicValue != errCOWWaveGoexit {
+			pv := pool.panicValue
+			pool.runMu.Unlock()
+			t.Fatalf("expected errCOWWaveGoexit captured, got %v", pv)
+		}
+		pool.fn = nil
+		pool.panicValue = nil
+		pool.runMu.Unlock()
+
+		// Next wave must respawn dead slot 0 and complete all tasks cleanly.
+		var sum atomic.Int64
+		pool.Run(8, 128, func(idx int) { sum.Add(int64(idx + 1)) })
+		if sum.Load() != 36 {
+			t.Fatalf("post-helper-Goexit sum=%d want 36", sum.Load())
+		}
+
+		pool.Close()
+		if got := waitForGoroutinesAtMost(t, base, 500*time.Millisecond); got > base {
+			t.Fatalf("post-helper-Goexit Close leaked goroutines: got=%d base=%d", got, base)
+		}
+	})
+
+	t.Run("WaveTaskGoexitNoDeadlockNoSilentReturn", func(t *testing.T) {
+		base := runtime.NumGoroutine()
+		pool := newCOWWaveWorkerPool(4, 64)
+		defer pool.Close()
+
+		// Warm pool with 3 helpers.
+		pool.Run(4, 128, func(int) {})
+
+		for iter := 0; iter < 10; iter++ {
+			done := make(chan struct{})
+			var normalReturn atomic.Bool
+			var recoveredPanic any
+			var didPanic atomic.Bool
+			siblingEntered := make(chan struct{})
+			releaseSibling := make(chan struct{})
+			var siblingFinished atomic.Bool
+
+			go func() {
+				defer close(done)
+				defer func() {
+					if r := recover(); r != nil {
+						didPanic.Store(true)
+						recoveredPanic = r
+					}
+				}()
+				pool.Run(4, 128, func(idx int) {
+					if idx == 1 {
+						close(siblingEntered)
+						<-releaseSibling
+						siblingFinished.Store(true)
+						return
+					}
+					if idx == 0 {
+						if runtime.GOMAXPROCS(0) >= 2 {
+							<-siblingEntered
+							go func() {
+								time.Sleep(5 * time.Millisecond)
+								close(releaseSibling)
+							}()
+						} else {
+							close(releaseSibling)
+						}
+						runtime.Goexit()
+					}
+				})
+				normalReturn.Store(true)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("iter %d: deadlocked on runtime.Goexit inside wave task", iter)
+			}
+
+			if normalReturn.Load() {
+				t.Fatalf("iter %d: Run returned silently after task called runtime.Goexit()", iter)
+			}
+			if didPanic.Load() && recoveredPanic != errCOWWaveGoexit {
+				t.Fatalf("iter %d: unexpected recovered panic: %v", iter, recoveredPanic)
+			}
+			if runtime.GOMAXPROCS(0) >= 2 && !siblingFinished.Load() {
+				t.Fatalf("iter %d: wave unwound before active sibling completed", iter)
+			}
+
+			// Subsequent Run must work without deadlocking.
+			var sum atomic.Int64
+			pool.Run(8, 128, func(idx int) { sum.Add(int64(idx + 1)) })
+			if sum.Load() != 36 {
+				t.Fatalf("iter %d: post-Goexit Run sum=%d want 36", iter, sum.Load())
+			}
+		}
+
+		pool.Close()
+		if got := waitForGoroutinesAtMost(t, base, 500*time.Millisecond); got > base {
+			t.Fatalf("Close after Goexit waves leaked goroutines: got=%d base=%d", got, base)
+		}
+	})
+}
+
 func BenchmarkCOWWaveWorkerPool(b *testing.B) {
 	fn := func(int) {}
 

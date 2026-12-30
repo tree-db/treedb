@@ -2418,18 +2418,13 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			c.updateTxnStats()
 		}
 		if pendingState != nil {
-			record := pendingState.Release()
-			pendingState = nil
-			if record != nil {
-				if comp, ferr := record.Finish(); ferr == nil {
-					comp.Complete()
-				} else {
-					prepErr = ferr
-					cancelNewlyReserved()
-					failPreLSNFallback()
-					return
-				}
-			}
+			// Hand non-nil failed state to the guarded semanticCleanupLoop (via
+			// the function defer) instead of calling Finish() inline under
+			// writerMu, and skip serial retry while its reservation is awaiting
+			// cleanup.
+			cancelNewlyReserved()
+			failPreLSNFallback()
+			return
 		}
 		c.waveWorkers.ReleaseIdle()
 		combinedPub, prepErr = scratch.plans[0].PrepareCombinedNativePrimaryBatch(latest, exact, scratch.plans)

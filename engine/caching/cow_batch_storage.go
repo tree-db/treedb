@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"errors"
 	"math"
 	"time"
 	"unsafe"
@@ -244,6 +245,9 @@ func (db *DB) newCOWBatch(hint int) *Batch {
 		}
 	}
 	lease, err := db.cow.budget.AcquireExternal(charge)
+	if errors.Is(err, memtable.ErrCOWCapacity) && db.cow.waveWorkers.ReleaseIdle() {
+		lease, err = db.cow.budget.AcquireExternal(charge)
+	}
 	if err != nil {
 		return &cowDeniedBatch
 	}
@@ -286,6 +290,9 @@ func (db *DB) newCOWBatchAdaptive() *Batch {
 		}
 	}
 	lease, err := db.cow.budget.AcquireExternal(charge)
+	if errors.Is(err, memtable.ErrCOWCapacity) && db.cow.waveWorkers.ReleaseIdle() {
+		lease, err = db.cow.budget.AcquireExternal(charge)
+	}
 	if err != nil {
 		return &cowDeniedBatch
 	}
@@ -317,6 +324,9 @@ func (db *DB) newCOWBatchDeferred() *Batch {
 	guardReserved := db.externalCommandWAL && db.cow.txnOwner != nil
 	charge := cowBatchBaseBytes(guardReserved)
 	lease, err := db.cow.budget.AcquireExternal(charge)
+	if errors.Is(err, memtable.ErrCOWCapacity) && db.cow.waveWorkers.ReleaseIdle() {
+		lease, err = db.cow.budget.AcquireExternal(charge)
+	}
 	if err != nil {
 		return &cowDeniedBatch
 	}
@@ -339,6 +349,9 @@ func (db *DB) initCOWBatchDeferredInto(owner *cowBatchOwner) *Batch {
 	guardReserved := db.externalCommandWAL && db.cow.txnOwner != nil
 	charge := cowBatchBaseBytes(guardReserved)
 	lease, err := db.cow.budget.AcquireExternalResizableValue(charge)
+	if errors.Is(err, memtable.ErrCOWCapacity) && db.cow.waveWorkers.ReleaseIdle() {
+		lease, err = db.cow.budget.AcquireExternalResizableValue(charge)
+	}
 	if err != nil {
 		return &cowDeniedBatch
 	}
@@ -371,7 +384,12 @@ func (b *Batch) cowAdmitStorage(bytes uint64) error {
 		return memtable.ErrCOWCapacity
 	}
 	if err := b.cowState.lease.Resize(baseBytes + storageBytes); err != nil {
-		return err
+		if !errors.Is(err, memtable.ErrCOWCapacity) || b.db == nil || b.db.cow == nil || !b.db.cow.waveWorkers.ReleaseIdle() {
+			return err
+		}
+		if retryErr := b.cowState.lease.Resize(baseBytes + storageBytes); retryErr != nil {
+			return retryErr
+		}
 	}
 	b.cowState.storageBytes = storageBytes
 	return nil

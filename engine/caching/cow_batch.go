@@ -177,8 +177,8 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			}
 			if plan.PrebuiltEffects != nil && len(b.entries) == 0 {
 				mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
-				if errors.Is(err, memtable.ErrCOWCapacity) {
-					c.waveWorkers.ReleaseIdle()
+				if errors.Is(err, memtable.ErrCOWCapacity) && c.waveWorkers.ReleaseIdle() {
+					mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
 				}
 			} else {
 				mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)

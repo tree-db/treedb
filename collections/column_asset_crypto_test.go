@@ -4774,7 +4774,7 @@ func TestOnlineBaseQuantizedViewRetirementTrackingAcrossEvictMarkUnhydratedAndCo
 				for j := 0; j < 25; j++ {
 					v := &onlineBaseQuantizedView{}
 					v.mu.RLock()
-					finish := cs.registerBaseQuantizedViewRetirement()
+					finish := cs.registerBaseQuantizedViewRetirement(nil)
 					retireBaseQuantizedViewAsync(v, finish)
 					time.Sleep(time.Microsecond * 100)
 					v.mu.RUnlock()
@@ -5755,5 +5755,180 @@ func TestHasPreparedQueryReadyColumnGenerationRespectsCipherStamp(t *testing.T) 
 	UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
 	if !col.HasPreparedQueryReadyColumnGeneration() {
 		t.Fatal("expected HasPreparedQueryReadyColumnGeneration() == true after restoring matching cipher policy")
+	}
+}
+
+func TestOnlineBaseQuantizedViewInFlightOpenFencedByCacheInvalidation(t *testing.T) {
+	rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, false)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	cs := col.getOnlineVectorCollectionState()
+	st := cs.getOrCreate(onlineSnap.def)
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	var hookMu sync.Mutex
+	hooked := false
+	origHook := onlineBaseQuantizedBeforePublishHookForTest
+	onlineBaseQuantizedBeforePublishHookForTest = func() {
+		hookMu.Lock()
+		first := !hooked
+		hooked = true
+		hookMu.Unlock()
+		if first {
+			close(paused)
+			<-resume
+		}
+	}
+	t.Cleanup(func() { onlineBaseQuantizedBeforePublishHookForTest = origHook })
+
+	type res struct {
+		v   *onlineBaseQuantizedView
+		rel func()
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		v, rel, _, _, e := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+		done <- res{v: v, rel: rel, err: e}
+	}()
+
+	<-paused
+
+	// Invalidate prepared search cache while the in-flight open is paused
+	// right before publication.
+	if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+		close(resume)
+		t.Fatalf("CloseVectorIndexPreparedSearchCache: %v", err)
+	}
+
+	close(resume)
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("acquireOnlineBaseQuantizedView: %v", got.err)
+	}
+	if got.v == nil || got.rel == nil {
+		t.Fatalf("expected non-nil view and release callback, got v=%v relNil=%t", got.v, got.rel == nil)
+	}
+
+	// The fenced open MUST NOT have repopulated st.baseQuantized.
+	st.baseQuantizedMu.Lock()
+	cached := st.baseQuantized
+	st.baseQuantizedMu.Unlock()
+	if cached != nil {
+		got.rel()
+		t.Fatalf("expected st.baseQuantized to remain nil after cache invalidation, got %v", cached)
+	}
+
+	// View remains usable until the caller invokes release, and closes immediately on release.
+	got.v.mu.RLock()
+	closedBefore := got.v.closed
+	got.v.mu.RUnlock()
+	if closedBefore {
+		t.Fatal("expected uncached view to stay open until caller releases it")
+	}
+	got.rel()
+
+	got.v.mu.RLock()
+	closedAfter := got.v.closed
+	got.v.mu.RUnlock()
+	if !closedAfter {
+		t.Fatal("expected uncached fenced view to close on release")
+	}
+}
+
+func TestOnlineBaseQuantizedViewRetirementCapBoundsAsyncRetirementsAndHonorsContext(t *testing.T) {
+	rw, mgr, col, _, _ := setupOnlineQuantizedTestCollection(t, false)
+	defer func() {
+		_ = mgr.Close()
+		_ = rw.Close()
+	}()
+
+	origCap := maxPendingOnlineBaseQuantizedRetirements
+	maxPendingOnlineBaseQuantizedRetirements = 1
+	t.Cleanup(func() { maxPendingOnlineBaseQuantizedRetirements = origCap })
+
+	onlineSnap, _, err := col.onlineVectorSnapshot("embedding_graph")
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	cs := col.getOnlineVectorCollectionState()
+	st := cs.getOrCreate(onlineSnap.def)
+
+	fcA := testTCAFrameCipher(t, 224, 0xd4)
+	fcB := testTCAFrameCipher(t, 225, 0xd5)
+	fcC := testTCAFrameCipher(t, 226, 0xd6)
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fcA)
+	defer UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+
+	// 1. Warm v1 under fcA and keep its reader RLock pinned so async retirement blocks.
+	v1, rel1, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("acquire v1 (fcA): %v", err)
+	}
+	rel1Released := false
+	release1 := func() {
+		if !rel1Released {
+			rel1Released = true
+			rel1()
+		}
+	}
+	defer release1()
+
+	// 2. Switch to fcB and acquire v2: v1 enters async retirement (1/1 cap used).
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fcB)
+	v2, rel2, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("acquire v2 (fcB): %v", err)
+	}
+	defer rel2()
+	if v2 == v1 {
+		t.Fatal("expected distinct v2 after cipher switch A->B")
+	}
+
+	cs.baseQuantizedRetireMu.Lock()
+	pendingAfterB := len(st.baseQuantizedRetiring)
+	cs.baseQuantizedRetireMu.Unlock()
+	if pendingAfterB != 1 {
+		t.Fatalf("expected 1 pending retirement for v1 while pinned, got %d", pendingAfterB)
+	}
+
+	// 3. Switch to fcC while v1's retirement is still pinned at cap=1:
+	// acquireOnlineBaseQuantizedView with a short deadline MUST wait on the cap,
+	// keep pending retirements <= 1, NOT reuse stale v2, and return DeadlineExceeded.
+	RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fcC)
+	stampC := resolveHandleColumnAssetCipherStamp(rw)
+	ctxShort, cancelShort := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelShort()
+	if vTimeout, relTimeout, _, _, err := col.acquireOnlineBaseQuantizedView(ctxShort, onlineSnap); !errors.Is(err, context.DeadlineExceeded) {
+		if relTimeout != nil {
+			relTimeout()
+		}
+		t.Fatalf("expected context.DeadlineExceeded at retirement cap, got v=%v err=%v", vTimeout, err)
+	}
+
+	cs.baseQuantizedRetireMu.Lock()
+	pendingAtCap := len(st.baseQuantizedRetiring)
+	cs.baseQuantizedRetireMu.Unlock()
+	if pendingAtCap > 1 {
+		t.Fatalf("pending retirements exceeded cap=1: got %d", pendingAtCap)
+	}
+
+	// 4. Release v1's RLock so its async retirement completes; acquiring under fcC now succeeds!
+	release1()
+	v3, rel3, _, _, err := col.acquireOnlineBaseQuantizedView(context.Background(), onlineSnap)
+	if err != nil {
+		t.Fatalf("acquire v3 (fcC) after releasing v1 pin: %v", err)
+	}
+	defer rel3()
+	if v3 == v2 || v3.cipherStamp != stampC {
+		t.Fatalf("expected fresh v3 with stampC=%+v, got v3=%v stamp=%+v", stampC, v3, v3.cipherStamp)
 	}
 }

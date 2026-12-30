@@ -822,6 +822,10 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 	}
 
 	fastPreds, residualPreds := compileColumnarFastFilterSplit(phase1Filter)
+	if columnarMixedFilterHasFallibleResidual(fastPreds, residualPreds) {
+		fastPreds = nil
+		residualPreds = []*CompiledExpr{phase1Filter}
+	}
 	hasFast := len(fastPreds) > 0 && len(residualPreds) == 0
 
 	spec := &columnarLateTopNSpec{

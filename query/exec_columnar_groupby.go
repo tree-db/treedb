@@ -3432,17 +3432,23 @@ func resolveSameColDictFilter(
 		return cache.filterMode, cache.filterCode, cache.filterHits, cache.sameColLUT, nil
 	}
 
+	borrowedFromPreFilter := false
 	if cachedLuts, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 		if len(cachedOrder) == 1 {
-			lut := cachedLuts[cachedOrder[0]]
-			hits := 0
-			for _, b := range lut {
-				if b != 0 {
-					hits++
+			predIdx := cachedOrder[0]
+			lut := cachedLuts[predIdx]
+			hits, ok := preFilter.cachedLUTHits(workerID, predIdx)
+			if !ok {
+				hits = 0
+				for _, b := range lut {
+					if b != 0 {
+						hits++
+					}
 				}
 			}
 			filterLUT = lut
 			filterHits = hits
+			borrowedFromPreFilter = true
 		} else {
 			if err := cache.ensureScratch(1, lutScratch, dictLen); err != nil {
 				return dictFilterEmpty, 0, 0, nil, err
@@ -3515,7 +3521,17 @@ func resolveSameColDictFilter(
 	} else {
 		filterMode, filterCode = classifyDictFilterLUT(filterLUT, filterHits, dictLen)
 	}
+	// Never retain a borrowed PREWHERE LUT slice across callbacks: a subsequent
+	// PREWHERE budget retry drops and refunds worker LUT buffers before the next
+	// scan callback runs. Scalar modes (empty/all/single) do not need the slice.
+	if borrowedFromPreFilter && filterMode == dictFilterLUTMode {
+		canCache = false
+	}
 	if canCache {
+		cachedLUT := filterLUT
+		if borrowedFromPreFilter {
+			cachedLUT = nil
+		}
 		curMem := cache.curMem
 		maxMem := cache.maxMem
 		acc1 := cache.scratch1Acc
@@ -3531,7 +3547,7 @@ func resolveSameColDictFilter(
 			filterMode:     filterMode,
 			filterCode:     filterCode,
 			filterHits:     filterHits,
-			sameColLUT:     filterLUT,
+			sameColLUT:     cachedLUT,
 			curMem:         curMem,
 			maxMem:         maxMem,
 			scratch1Acc:    acc1,
@@ -3539,6 +3555,7 @@ func resolveSameColDictFilter(
 		}
 	} else if cache != nil {
 		cache.valid = false
+		cache.sameColLUT = nil
 	}
 	return filterMode, filterCode, filterHits, filterLUT, nil
 }

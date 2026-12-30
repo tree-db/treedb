@@ -727,6 +727,14 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 				}
 				p.mu.Unlock()
 				target := capBytes - extra - int64(slabCap)
+				if s.spillTrigger > 0 && s.liveMemBytes.Load()+int64(slabCap) > s.spillTrigger {
+					if lowTarget := s.spillEvictTarget() - int64(slabCap); lowTarget < target {
+						target = lowTarget
+					}
+				}
+				if target < 0 {
+					target = 0
+				}
 				if err := s.evictToTarget(target); err != nil {
 					return err
 				}
@@ -874,6 +882,14 @@ func (s *radixSpillStore) AppendOwnedChunkTransfer(partIdx int, chunk []byte, ro
 			}
 			p.mu.Unlock()
 			target := capBytes - postExtra - addedMem
+			if s.spillTrigger > 0 && s.liveMemBytes.Load()+addedMem > s.spillTrigger {
+				if lowTarget := s.spillEvictTarget() - addedMem; lowTarget < target {
+					target = lowTarget
+				}
+			}
+			if target < 0 {
+				target = 0
+			}
 			if err := s.evictToTarget(target); err != nil {
 				releaseExtraIfAny()
 				releaseRadixSpillChunk(chunk)

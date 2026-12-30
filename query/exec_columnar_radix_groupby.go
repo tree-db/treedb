@@ -3250,7 +3250,14 @@ func (w *radixPhase1Worker) prepareDictHashes(dictLen int, budget int64) (hashes
 		}
 		projHashCap := max(cap(w.dictHashes), dictLen)
 		projGenCap := max(cap(w.dictGen), dictLen)
-		if int64(projHashCap)*8+int64(projGenCap)*4 > budget {
+		peakBytes := int64(cap(w.dictHashes))*8 + int64(cap(w.dictGen))*4
+		if cap(w.dictHashes) < dictLen {
+			peakBytes += int64(dictLen) * 8
+		}
+		if cap(w.dictGen) < dictLen {
+			peakBytes += int64(dictLen) * 4
+		}
+		if int64(projHashCap)*8+int64(projGenCap)*4 > budget || peakBytes > budget {
 			w.dictHashes = nil
 			w.dictGen = nil
 			w.dictCurGen = 0
@@ -17189,30 +17196,52 @@ func prepareRadixBatchComputedLUTsWithBudget(
 			i8Cap = wantI8
 		}
 		projected := otherBytes + int64(i64Cap)*8 + int64(nullCap) + int64(i8Cap)
-		if projected <= budgetBytes {
-			return true
-		}
-		if dictHashBytes > 0 {
+		if projected > budgetBytes && dictHashBytes > 0 {
 			w.releaseDictHashScratch()
 			otherBytes -= dictHashBytes
 			projected -= dictHashBytes
-			if projected <= budgetBytes {
-				return true
+		}
+		if projected > budgetBytes {
+			if wantI64 == 0 {
+				w.extractVals[slot] = nil
+				i64Cap = 0
+			}
+			if wantNull == 0 {
+				w.extractNull[slot] = nil
+				nullCap = 0
+			}
+			if wantI8 == 0 {
+				w.extractValsI8[slot] = nil
+				i8Cap = 0
+			}
+			projected = otherBytes + int64(i64Cap)*8 + int64(nullCap) + int64(i8Cap)
+			if projected > budgetBytes {
+				return false
 			}
 		}
-		if wantI64 == 0 {
-			w.extractVals[slot] = nil
-			i64Cap = 0
+		// Avoid peak overlap exceeding budgetBytes when a populated LUT slot
+		// must allocate larger replacement slices before overwriting old fields.
+		peak := otherBytes + int64(cap(w.extractVals[slot]))*8 + int64(cap(w.extractNull[slot])) + int64(cap(w.extractValsI8[slot]))
+		if wantI64 > cap(w.extractVals[slot]) {
+			peak += int64(wantI64) * 8
 		}
-		if wantNull == 0 {
-			w.extractNull[slot] = nil
-			nullCap = 0
+		if wantNull > cap(w.extractNull[slot]) {
+			peak += int64(wantNull)
 		}
-		if wantI8 == 0 {
-			w.extractValsI8[slot] = nil
-			i8Cap = 0
+		if wantI8 > cap(w.extractValsI8[slot]) {
+			peak += int64(wantI8)
 		}
-		return otherBytes+int64(i64Cap)*8+int64(nullCap)+int64(i8Cap) <= budgetBytes
+		if peak > budgetBytes {
+			if wantI64 > cap(w.extractVals[slot]) || wantNull > cap(w.extractNull[slot]) {
+				// Keep value and null slices paired when clearing before growth.
+				w.extractVals[slot] = nil
+				w.extractNull[slot] = nil
+			}
+			if wantI8 > cap(w.extractValsI8[slot]) {
+				w.extractValsI8[slot] = nil
+			}
+		}
+		return true
 	}
 	for i := 0; i < plan.numIntKeys; i++ {
 		w.extractValsI8[i] = w.extractValsI8[i][:0]

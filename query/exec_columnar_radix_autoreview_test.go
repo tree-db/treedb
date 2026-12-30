@@ -4810,3 +4810,82 @@ func TestRadixSelectionBudget_TinyBudgetPrunedQueryFallsBack(t *testing.T) {
 		t.Fatalf("got %d rows, want 0", len(res.Rows))
 	}
 }
+
+func TestRadixGrowthPeakAndSpillHysteresis(t *testing.T) {
+	// 1. prepareDictHashes growing 1024 -> 2048 under exact final-capacity budget
+	//    (2048 * 12 = 24 KiB) must release prior slices and reset dictCurGen
+	//    instead of overlapping old + new buffers (32 KiB).
+	w := &radixPhase1Worker{}
+	h1, g1, cg1, ok := w.prepareDictHashes(1024, 24<<10)
+	if !ok || len(h1) != 1024 || len(g1) != 1024 || cg1 != 1 {
+		t.Fatalf("initial prepareDictHashes(1024): ok=%v lenH=%d lenG=%d cg=%d", ok, len(h1), len(g1), cg1)
+	}
+	h2, g2, cg2, ok := w.prepareDictHashes(2048, 24<<10)
+	if !ok || len(h2) != 2048 || len(g2) != 2048 || cg2 != 1 {
+		t.Fatalf("growth prepareDictHashes(2048) under 24KiB: ok=%v lenH=%d lenG=%d cg=%d", ok, len(h2), len(g2), cg2)
+	}
+	if int64(cap(w.dictHashes))*8+int64(cap(w.dictGen))*4 > 24<<10 {
+		t.Fatalf("retained dict hash scratch exceeded 24KiB: %d", int64(cap(w.dictHashes))*8+int64(cap(w.dictGen))*4)
+	}
+
+	// 2. AppendChunk preserves spill hysteresis when incoming resident slab
+	//    crosses spillTrigger (evicts toward spillEvictTarget, not just fit-only).
+	store := newRadixSpillStore(8, 32<<10, t.TempDir())
+	defer store.Close()
+	store.spillTrigger = 16 << 10
+	payload := make([]byte, 4096)
+	for i := range payload {
+		payload[i] = 'A'
+	}
+	for p := 0; p < 8; p++ {
+		if err := store.AppendChunk(p, payload, 1); err != nil {
+			t.Fatalf("AppendChunk(%d): %v", p, err)
+		}
+	}
+	if store.spilledBytes.Load() == 0 {
+		t.Fatalf("expected spill to occur across 8 x 4KiB chunks under 16KiB trigger")
+	}
+	if live := store.liveMemBytes.Load(); live > store.spillTrigger {
+		t.Fatalf("liveMemBytes=%d exceeded spillTrigger=%d", live, store.spillTrigger)
+	}
+
+	// 3. Computed LUT growth from 1024 -> 2048 under tight 18 KiB budget keeps
+	//    extractVals and extractNull paired and fits without overlap.
+	wLUT := &radixPhase1Worker{}
+	wLUT.extractVals[0] = make([]int64, 1024)
+	wLUT.extractNull[0] = make([]uint8, 1024)
+	plan := &radixGroupByPlan{
+		numIntKeys: 1,
+		intKeys: [2]radixIntKeySource{{
+			colSlot:      0,
+			isExtract:    true,
+			isStrExtract: true,
+			extractField: extractFieldHour,
+		}},
+	}
+	dict := make([]string, 2048)
+	var arena []byte
+	offsets := make([]uint32, len(dict)+1)
+	for i := range dict {
+		s := fmt.Sprintf("2026-01-01 %02d:00:00", i%24)
+		offsets[i] = uint32(len(arena))
+		arena = append(arena, s...)
+	}
+	offsets[len(dict)] = uint32(len(arena))
+	batch := &collections.ProjectedColumnBatch{
+		Rows: 1,
+		Columns: []collections.ProjectedColumnSlice{{
+			Kind:        collections.ProjectedColumnString,
+			DictArena:   arena,
+			DictOffsets: offsets,
+			DictCodes:   []int64{0},
+		}},
+	}
+	out, err := prepareRadixBatchComputedLUTsWithBudget(plan, batch, wLUT, false, 18<<10)
+	if err != nil {
+		t.Fatalf("prepareRadixBatchComputedLUTsWithBudget: %v", err)
+	}
+	if !out.hasExtLUT[0] || len(wLUT.extractVals[0]) != 2048 || len(wLUT.extractNull[0]) != 2048 {
+		t.Fatalf("computed LUT growth under 18KiB failed: hasExtLUT=%v lenVals=%d lenNull=%d", out.hasExtLUT[0], len(wLUT.extractVals[0]), len(wLUT.extractNull[0]))
+	}
+}

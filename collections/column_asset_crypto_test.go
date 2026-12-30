@@ -7117,6 +7117,13 @@ func TestInspectTypedColumnPartMetadataSupportsSourceDirectoryV2(t *testing.T) {
 		_, d, c := openTypedMinimaCollection(t)
 		defer func() { _ = d.Close() }()
 
+		// Open a separate reader handle BEFORE the first V2 import so its
+		// cached c.currentMeta() is stale and has no V2 ActiveManifest.
+		staleReader, err := c.manager.OpenCollection(c.Meta().Name)
+		if err != nil {
+			t.Fatalf("OpenCollection(staleReader): %v", err)
+		}
+
 		ownership, input := sourceImportFixtureV2(t, c, 2)
 		input.DocumentRevisions = []uint64{1, 2}
 		ids, retained, columns := sourceImportRowsV2("v2-a", "v2-b")
@@ -7138,6 +7145,22 @@ func TestInspectTypedColumnPartMetadataSupportsSourceDirectoryV2(t *testing.T) {
 		}
 		if totalRows != 2 || codecCount == 0 {
 			t.Fatalf("expected rows=2 and non-empty codecs from non-native V2 parts, got rows=%d codecs=%d (%+v)", totalRows, codecCount, parts)
+		}
+
+		// The stale handle opened before the V2 import must dispatch from the
+		// snapshot catalog rather than its cached meta.
+		staleParts, err := staleReader.InspectTypedColumnPartMetadata(context.Background())
+		if err != nil {
+			t.Fatalf("staleReader.InspectTypedColumnPartMetadata(non-native V2): %v", err)
+		}
+		staleRows := 0
+		staleCodecs := 0
+		for _, p := range staleParts {
+			staleRows += p.Rows
+			staleCodecs += len(p.ColumnCodecs)
+		}
+		if staleRows != 2 || staleCodecs == 0 {
+			t.Fatalf("expected rows=2 and non-empty codecs from stale handle V2 inspection, got rows=%d codecs=%d (%+v)", staleRows, staleCodecs, staleParts)
 		}
 	})
 }
@@ -7180,7 +7203,9 @@ func TestInspectTypedColumnPartMetadataV2ReservesIndexWorkspaceBeforeBuilding(t 
 		t.Fatalf("expected native typed collection, got nativeJSON=%v db=%v", col.nativeJSON != nil, col.db != nil)
 	}
 
-	const chunks = 8
+	// Use 9 chunks (18 part records) so records slice capacity doubles from 16
+	// to 32 during loadTypedColumnPartMetadataRecordsV2.
+	const chunks = 9
 	ownership, baseInput := sourceImportFixtureV2(t, col, chunks*2)
 	for i := range chunks {
 		chunkInput := baseInput
@@ -7225,7 +7250,11 @@ func TestInspectTypedColumnPartMetadataV2ReservesIndexWorkspaceBeforeBuilding(t 
 		t.Fatal("missing column/manifest root")
 	}
 	cfg := read.meta.Options.ColumnStore.copy()
-	var v2ManifestCharge uint64
+	var (
+		v2ManifestCharge uint64
+		v2ManifestPeak   uint64
+		releaseCalls     int
+	)
 	records, maxPartBytes, err := loadTypedColumnPartMetadataRecordsV2(
 		context.Background(),
 		read.capture.Snapshot(),
@@ -7233,12 +7262,30 @@ func TestInspectTypedColumnPartMetadataV2ReservesIndexWorkspaceBeforeBuilding(t 
 		read.meta.Name,
 		cfg,
 		func(n uint64) error {
-			return nativeTypedCheckedAdd(&v2ManifestCharge, n)
+			if err := nativeTypedCheckedAdd(&v2ManifestCharge, n); err != nil {
+				return err
+			}
+			if v2ManifestCharge > v2ManifestPeak {
+				v2ManifestPeak = v2ManifestCharge
+			}
+			return nil
+		},
+		func(n uint64) {
+			releaseCalls++
+			if n >= v2ManifestCharge {
+				v2ManifestCharge = 0
+			} else {
+				v2ManifestCharge -= n
+			}
 		},
 	)
 	if err != nil {
 		_ = read.Close()
 		t.Fatalf("loadTypedColumnPartMetadataRecordsV2: %v", err)
+	}
+	if releaseCalls == 0 || v2ManifestPeak <= v2ManifestCharge {
+		_ = read.Close()
+		t.Fatalf("expected V2 records slice doubling to admit peak > steady-state and release old cap: releases=%d peak=%d steady=%d", releaseCalls, v2ManifestPeak, v2ManifestCharge)
 	}
 	indexWorkspace, err := typedColumnPartMetadataIndexWorkspaceBytes(records, cfg)
 	if err != nil {
@@ -7272,10 +7319,35 @@ func TestInspectTypedColumnPartMetadataV2ReservesIndexWorkspaceBeforeBuilding(t 
 
 	available := limitBytes - baseStats.ReservedBytes
 	partScratch := maxPartBytes * 16
-	// Size exact headroom between (v2Manifest + partScratch) and
-	// (v2Manifest + partScratch + indexWorkspace) so V2 manifest and part
-	// reserves succeed while index workspace reserve fails closed before
-	// building generation maps/slices.
+
+	// 1. Verify peak records-slice growth (old + new backing arrays) is
+	// enforced: give headroom strictly between v2ManifestCharge and
+	// v2ManifestPeak so doubling from cap 16 -> 32 fails closed before
+	// allocating the grown slice.
+	growthHeadroom := captureOverhead + leaseOverhead + v2ManifestCharge + (v2ManifestPeak-v2ManifestCharge)/2
+	if available <= growthHeadroom+leaseOverhead {
+		t.Fatalf("insufficient budget headroom for V2 growth test: available=%d desired=%d leaseOverhead=%d", available, growthHeadroom, leaseOverhead)
+	}
+	growthHold, err := budget.AcquireExternal(available - growthHeadroom - leaseOverhead)
+	if err != nil {
+		t.Fatalf("AcquireExternal(growth): %v", err)
+	}
+	_, err = col.InspectTypedColumnPartMetadata(context.Background())
+	growthHold.Close()
+	if err == nil {
+		t.Fatalf("expected InspectTypedColumnPartMetadata(V2) to fail closed on records slice doubling peak (%d B > %d B)", v2ManifestPeak, growthHeadroom-captureOverhead-leaseOverhead)
+	}
+	if !strings.Contains(err.Error(), "native typed-column metadata V2 manifest reserve") {
+		t.Fatalf("expected V2 manifest reserve budget error during slice doubling, got: %v", err)
+	}
+	if st := budget.Stats(); st.ExternalLeases != baseStats.ExternalLeases || st.ReservedBytes != baseStats.ReservedBytes {
+		t.Fatalf("expected zero leaked leases after V2 growth reserve failure: before=%+v after=%+v", baseStats, st)
+	}
+
+	// 2. Size exact headroom between (v2Manifest + partScratch) and
+	// (v2Manifest + partScratch + indexWorkspace) so V2 manifest (including
+	// slice doubling) and part reserves succeed while index workspace reserve
+	// fails closed before building generation maps/slices.
 	desiredHeadroom := v2ManifestCharge + partScratch + captureOverhead + leaseOverhead + indexWorkspace/2
 	if available <= desiredHeadroom+leaseOverhead {
 		t.Fatalf("insufficient budget headroom for V2 index workspace test: available=%d desired=%d leaseOverhead=%d", available, desiredHeadroom, leaseOverhead)

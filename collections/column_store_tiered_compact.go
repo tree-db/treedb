@@ -122,45 +122,38 @@ func (c *Collection) InspectTypedColumnPartMetadata(ctx context.Context) ([]Comp
 	if _, err := c.FlushColumnarBuffer(); err != nil {
 		return nil, err
 	}
-	if meta := c.currentMeta(); meta.Options.ColumnStore != nil &&
-		meta.Options.ColumnStore.ActiveManifest != nil &&
-		meta.Options.ColumnStore.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
-		snap := c.db.AcquireSnapshot()
-		if snap == nil {
-			return nil, backenddb.ErrClosed
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return nil, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil {
+		return nil, err
+	}
+	if catalog == nil {
+		return nil, errCollectionNotFound
+	}
+	if catalog.meta.Options.ColumnStore == nil || !catalog.meta.Options.ColumnStore.Enabled {
+		return nil, errors.New("collections: column store compaction requires enabled column_store")
+	}
+	cfg := catalog.meta.Options.ColumnStore.copy()
+	if cfg.ActiveManifest != nil && cfg.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
+		rootName := collectionColumnManifestRootName(catalog.meta.Name)
+		if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
+			rootName = cfg.ManifestRoot.Name
 		}
-		defer func() { _ = snap.Close() }()
-		catalog, err := loadCollectionCatalog(snap, meta.Name)
+		baseRoot := catalog.rootID(rootName)
+		if baseRoot == 0 {
+			return nil, fmt.Errorf("collections: typed-column metadata inspection missing manifest root %q", rootName)
+		}
+		records, _, err := loadTypedColumnPartMetadataRecordsV2(ctx, snap, baseRoot, catalog.meta.Name, cfg, nil, nil)
 		if err != nil {
 			return nil, err
 		}
-		if catalog == nil {
-			return nil, errCollectionNotFound
-		}
-		if catalog.meta.Options.ColumnStore == nil || !catalog.meta.Options.ColumnStore.Enabled {
-			return nil, errors.New("collections: column store compaction requires enabled column_store")
-		}
-		cfg := catalog.meta.Options.ColumnStore.copy()
-		if cfg.ActiveManifest != nil && cfg.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
-			rootName := collectionColumnManifestRootName(catalog.meta.Name)
-			if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
-				rootName = cfg.ManifestRoot.Name
-			}
-			baseRoot := catalog.rootID(rootName)
-			if baseRoot == 0 {
-				return nil, fmt.Errorf("collections: typed-column metadata inspection missing manifest root %q", rootName)
-			}
-			records, _, err := loadTypedColumnPartMetadataRecordsV2(ctx, snap, baseRoot, catalog.meta.Name, cfg, nil)
-			if err != nil {
-				return nil, err
-			}
-			return inspectTypedColumnPartMetadataFromRecords(ctx, c.db, cfg, records, c.nativeOperationLocalReads)
-		}
+		return inspectTypedColumnPartMetadataFromRecords(ctx, c.db, cfg, records, c.nativeOperationLocalReads)
 	}
-	state, closeState, err := c.loadColumnStoreCompactionState(ctx)
-	if closeState != nil {
-		defer closeState()
-	}
+	state, err := c.loadColumnStoreCompactionStateFromSnapshot(ctx, snap, catalog, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +221,15 @@ func (c *Collection) inspectNativeTypedColumnPartMetadata(ctx context.Context) (
 			}
 			return nil
 		}
-		records, maxPartBytes, err = loadTypedColumnPartMetadataRecordsV2(ctx, snap, manifest.baseRoot, read.meta.Name, cfg, admitV2Bytes)
+		releaseV2Bytes := func(n uint64) {
+			if n >= totalCharge {
+				totalCharge = 0
+			} else {
+				totalCharge -= n
+			}
+			_ = lease.Resize(totalCharge)
+		}
+		records, maxPartBytes, err = loadTypedColumnPartMetadataRecordsV2(ctx, snap, manifest.baseRoot, read.meta.Name, cfg, admitV2Bytes, releaseV2Bytes)
 		if err != nil {
 			return nil, err
 		}
@@ -320,6 +321,7 @@ func loadTypedColumnPartMetadataRecordsV2(
 	collectionName string,
 	cfg ColumnStoreConfig,
 	admitBytes func(uint64) error,
+	releaseBytes func(uint64),
 ) ([]columnManifestRecord, uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -364,6 +366,7 @@ func loadTypedColumnPartMetadataRecordsV2(
 	const hardBytes = 64 << 20
 	var (
 		records      []columnManifestRecord
+		capCharge    uint64
 		maxPartBytes uint64
 		rows         uint64
 		seenRecords  = 1
@@ -430,15 +433,37 @@ func loadTypedColumnPartMetadataRecordsV2(
 					return errors.New("collections: source directory V2 unsupported asset kind")
 				}
 			}
+			if len(records) == cap(records) {
+				newCap := cap(records) * 2
+				if newCap == 0 {
+					newCap = 16
+				}
+				if newCap > hardRecords {
+					newCap = hardRecords
+				}
+				newCapBytes, mulErr := nativeTypedCheckedMul(uint64(newCap), uint64(unsafe.Sizeof(columnManifestRecord{})))
+				if mulErr != nil {
+					return mulErr
+				}
+				if admitBytes != nil {
+					if err := admitBytes(newCapBytes); err != nil {
+						return err
+					}
+				}
+				grown := make([]columnManifestRecord, len(records), newCap)
+				copy(grown, records)
+				records = grown
+				if releaseBytes != nil && capCharge > 0 {
+					releaseBytes(capCharge)
+				}
+				capCharge = newCapBytes
+			}
 			if admitBytes != nil {
-				recCharge := 2 * uint64(unsafe.Sizeof(columnManifestRecord{}))
-				if addErr := nativeTypedCheckedAdd(&recCharge, uint64(len(key))); addErr != nil {
+				kvBytes := uint64(len(key))
+				if addErr := nativeTypedCheckedAdd(&kvBytes, uint64(len(value))); addErr != nil {
 					return addErr
 				}
-				if addErr := nativeTypedCheckedAdd(&recCharge, uint64(len(value))); addErr != nil {
-					return addErr
-				}
-				if err := admitBytes(recCharge); err != nil {
+				if err := admitBytes(kvBytes); err != nil {
 					return err
 				}
 			}
@@ -497,8 +522,8 @@ func typedColumnPartMetadataIndexWorkspaceBytes(records []columnManifestRecord, 
 	return total, nil
 }
 
-func compactedPartMetadataSummaryRetainedBytes(summary CompactedPartMetadataSummary) (uint64, error) {
-	total := uint64(unsafe.Sizeof(summary))
+func compactedPartMetadataSummaryPayloadRetainedBytes(summary CompactedPartMetadataSummary) (uint64, error) {
+	var total uint64
 	if summary.ColumnCodecs != nil {
 		// Account for Go map header + per-entry map bucket/string overhead +
 		// section column name and codec string backing bytes.
@@ -526,6 +551,18 @@ func compactedPartMetadataSummaryRetainedBytes(summary CompactedPartMetadataSumm
 		if err := nativeTypedCheckedAdd(&total, entryBytes); err != nil {
 			return 0, err
 		}
+	}
+	return total, nil
+}
+
+func compactedPartMetadataSummaryRetainedBytes(summary CompactedPartMetadataSummary) (uint64, error) {
+	payload, err := compactedPartMetadataSummaryPayloadRetainedBytes(summary)
+	if err != nil {
+		return 0, err
+	}
+	total := uint64(unsafe.Sizeof(summary))
+	if err := nativeTypedCheckedAdd(&total, payload); err != nil {
+		return 0, err
 	}
 	return total, nil
 }
@@ -598,10 +635,16 @@ func inspectTypedColumnPartMetadataFromRecordsWithCharge(
 	readCache.operationLocal = operationLocal
 	defer func() { _ = readCache.close() }()
 
-	var summaries []CompactedPartMetadataSummary
-	if chargeSummary == nil {
-		summaries = make([]CompactedPartMetadataSummary, 0, len(gens))
+	if chargeSummary != nil && len(gens) > 0 {
+		sliceBytes, mulErr := nativeTypedCheckedMul(uint64(len(gens)), uint64(unsafe.Sizeof(CompactedPartMetadataSummary{})))
+		if mulErr != nil {
+			return nil, mulErr
+		}
+		if err := chargeSummary(sliceBytes); err != nil {
+			return nil, err
+		}
 	}
+	summaries := make([]CompactedPartMetadataSummary, 0, len(gens))
 	var rawScratch []byte
 	var activeFileID uint32
 	for _, gen := range gens {
@@ -675,7 +718,7 @@ func inspectTypedColumnPartMetadataFromRecordsWithCharge(
 			}
 		}
 		if chargeSummary != nil {
-			summaryBytes, sizeErr := compactedPartMetadataSummaryRetainedBytes(summary)
+			summaryBytes, sizeErr := compactedPartMetadataSummaryPayloadRetainedBytes(summary)
 			if sizeErr != nil {
 				return nil, sizeErr
 			}

@@ -23866,6 +23866,9 @@ func prepareRadixBatchComputedLUTsWithBudget(
 							}
 							if didBuild {
 								builtAny = true
+								if hooks := radixTestHooks.Load(); hooks != nil && hooks.onComputedLUTCacheBuild != nil {
+									hooks.onComputedLUTCacheBuild(true, true)
+								}
 							}
 							if cachedOK {
 								if ent.hasLUT {
@@ -23891,6 +23894,9 @@ func prepareRadixBatchComputedLUTsWithBudget(
 					if !cachedI8Rejected && fitsSlot(i, 0, 0, dLen) {
 						w.detachSharedLUTI8(i)
 						builtAny = true
+						if hooks := radixTestHooks.Load(); hooks != nil && hooks.onComputedLUTCacheBuild != nil {
+							hooks.onComputedLUTCacheBuild(true, false)
+						}
 						okI8, hn := prepareExtractLUTI8(c1, src.extractField, &w.extractValsI8[i])
 						if okI8 && !hn {
 							w.extractI8HasNull[i] = false
@@ -23931,6 +23937,9 @@ func prepareRadixBatchComputedLUTsWithBudget(
 					}
 					if didBuild {
 						builtAny = true
+						if hooks := radixTestHooks.Load(); hooks != nil && hooks.onComputedLUTCacheBuild != nil {
+							hooks.onComputedLUTCacheBuild(false, true)
+						}
 					}
 					if cachedOK {
 						w.extractVals[i] = ent.vals
@@ -23948,6 +23957,9 @@ func prepareRadixBatchComputedLUTsWithBudget(
 			}
 			w.detachSharedLUTI64(i)
 			builtAny = true
+			if hooks := radixTestHooks.Load(); hooks != nil && hooks.onComputedLUTCacheBuild != nil {
+				hooks.onComputedLUTCacheBuild(false, false)
+			}
 			out.hasExtLUT[i] = prepareExtractLUT(
 				cSrc,
 				src.extractField,

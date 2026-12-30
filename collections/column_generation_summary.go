@@ -481,10 +481,51 @@ func (p *columnPartLookaheadPrefetcher) onTaskStart(taskIdx int, rc *columnPhysi
 		if stage2Target >= len(p.partRefs) {
 			stage2Target = len(p.partRefs) - 1
 		}
-		if slot, ok := p.claimReadyStage2Slot(curSlot+1, stage2Target); ok {
-			p.advisePartStage2Claimed(slot, rc)
+		if slot, cachedSnap, ok := p.claimReadyCachedStage2Slot(curSlot+1, stage2Target); ok {
+			p.advisePartStage2ClaimedWithHeader(slot, rc, cachedSnap)
 		}
 	}
+}
+
+func (p *columnPartLookaheadPrefetcher) claimReadyCachedStage2Slot(minSlot, maxSlot int) (int, *columnPartHeaderCacheSnapshot, bool) {
+	if minSlot > maxSlot || !p.allowHeaderCache || p.cleanRootDir == "" {
+		return 0, nil, false
+	}
+	start := int(p.stage2Frontier.Load())
+	if start < minSlot {
+		start = minSlot
+	}
+	for s := start; s <= maxSlot; s++ {
+		if p.isPartReleased(s) || p.stage2Done[s].Load() {
+			p.advanceFrontierMonotonic(&p.stage2Frontier, int64(s+1))
+			continue
+		}
+		if !p.stage1Ready[s].Load() {
+			continue
+		}
+		ref := p.partRefs[s]
+		if ref.Length <= 0 {
+			continue
+		}
+		hk, ok := columnPartHeaderCacheKeyForCleanRoot(p.cleanRootDir, ref)
+		if !ok {
+			continue
+		}
+		snap, hit := globalColumnPartHeaderCache.get(hk)
+		if !hit {
+			// Header is still cold: skip without consuming stage2Done or
+			// advancing stage2Frontier so a later warm candidate can be advised
+			// and this slot stays eligible once its header is cached.
+			continue
+		}
+		if p.stage2Done[s].CompareAndSwap(false, true) {
+			if s == start {
+				p.advanceFrontierMonotonic(&p.stage2Frontier, int64(s+1))
+			}
+			return s, &snap, true
+		}
+	}
+	return 0, nil, false
 }
 
 func (p *columnPartLookaheadPrefetcher) claimReadyStage2Slot(minSlot, maxSlot int) (int, bool) {
@@ -682,6 +723,17 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *co
 	if !hit {
 		return
 	}
+	p.advisePartStage2ClaimedWithHeader(slot, rc, &cachedSnap)
+}
+
+func (p *columnPartLookaheadPrefetcher) advisePartStage2ClaimedWithHeader(slot int, rc *columnPhysicalAssetReadCache, cachedSnap *columnPartHeaderCacheSnapshot) {
+	if slot < 0 || slot >= len(p.partRefs) || p.isPartReleased(slot) || cachedSnap == nil {
+		return
+	}
+	ref := p.partRefs[slot]
+	if ref.Length <= 0 {
+		return
+	}
 	pview, specRC, releaseView, ok := borrowSpeculativeMappedView(rc, ref, true)
 	if !ok || !pview.sectionScoped {
 		if releaseView != nil {
@@ -704,7 +756,7 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2Claimed(slot int, rc *co
 		p.budget.perPartCapBytes,
 		p.cleanRootDir,
 		p.allowHeaderCache,
-		&cachedSnap,
+		cachedSnap,
 		true,
 		rangesBuf[:0],
 	)
@@ -2115,21 +2167,27 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 		}
 	}
 
-	// Track decoded-memory budget incrementally during extraction so oversized
-	// summaries abort before extracting every part or packing/indexing.
+	// Pre-charge the fixed summary header + per-part overhead before allocating
+	// staging slices or opening any segment readers, then track variable stats
+	// and newly seen column names incrementally during extraction.
 	maxDecodedBytes := columnGenerationSummaryMaxDecodedBytesLimit()
 	perPartOverhead := int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48
 	perStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationInt64ColumnStats{}))
+	baseBytes := int64(unsafe.Sizeof(ColumnGenerationSummary{}))
+	partCount := int64(len(view.TypedColumnPartRefs))
+	if maxDecodedBytes < baseBytes || partCount > (maxDecodedBytes-baseBytes)/perPartOverhead {
+		return false, nil
+	}
 	var (
 		budgetMu       sync.Mutex
-		budgetBytes    = int64(unsafe.Sizeof(ColumnGenerationSummary{}))
+		budgetBytes    = baseBytes + partCount*perPartOverhead
 		budgetColSeen  = make(map[string]struct{}, 64)
 		budgetExceeded atomic.Bool
 	)
 	chargeExtractedPart := func(ep *extractedColumnGenPart) bool {
 		budgetMu.Lock()
 		defer budgetMu.Unlock()
-		budgetBytes += perPartOverhead + int64(len(ep.intStats))*perStatBytes
+		budgetBytes += int64(len(ep.intStats)) * perStatBytes
 		for colName := range ep.intStats {
 			if _, seen := budgetColSeen[colName]; !seen {
 				budgetColSeen[colName] = struct{}{}

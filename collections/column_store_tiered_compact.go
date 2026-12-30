@@ -2597,6 +2597,19 @@ func (c *Collection) ReclaimSupersededColumnAssets(ctx context.Context, candidat
 	return gcStats, nil
 }
 
+const (
+	// columnAssetEagerGCMaxStalePlanRetries bounds fresh-plan GC retries inside
+	// reclaimSupersededColumnAssetsEager when a concurrent checkpoint or root
+	// publication advances mid-delete loop (for example during post-COPY
+	// compaction reclamation).
+	columnAssetEagerGCMaxStalePlanRetries = 4
+	// columnAssetEagerFallbackAdvanceAttempts bounds retries of
+	// AdvanceColumnAssetDurableFallback on transient non-fatal errors so a
+	// concurrent maintenance/checkpoint tick does not leave the durable fallback
+	// root pinned at the pre-compaction manifest.
+	columnAssetEagerFallbackAdvanceAttempts = 3
+)
+
 func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, candidates []ColumnAssetRef) (ColumnAssetGCStats, []ColumnAssetRef, error) {
 	if len(candidates) == 0 {
 		return ColumnAssetGCStats{}, nil, nil
@@ -2629,9 +2642,18 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 		if c.db.CommandWALEnabled() {
 			_ = c.db.CheckpointAndConvergeCommandWAL()
 		}
-		if err := c.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		for attempt := 0; attempt < columnAssetEagerFallbackAdvanceAttempts; attempt++ {
+			err := c.AdvanceColumnAssetDurableFallback(ctx)
+			if err == nil {
+				break
+			}
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed) {
 				return ColumnAssetGCStats{}, allCandidates, err
+			}
+			if attempt+1 < columnAssetEagerFallbackAdvanceAttempts {
+				if waitErr := waitColumnAssetGCStaleRetryBackoff(ctx, attempt); waitErr != nil {
+					return ColumnAssetGCStats{}, allCandidates, waitErr
+				}
 			}
 		}
 	}
@@ -2648,8 +2670,9 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 	}
 
 	gcStats, err := c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
-		SegmentDetails: true,
-		CandidateRefs:  allCandidates,
+		SegmentDetails:      true,
+		CandidateRefs:       allCandidates,
+		MaxStalePlanRetries: columnAssetEagerGCMaxStalePlanRetries,
 	})
 	if errors.Is(err, ErrColumnAssetReachabilityIncomplete) && len(allCandidates) > 0 &&
 		gcStats.Plan.Sources.PinnedRefs == 0 &&
@@ -2658,9 +2681,13 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 		// compacted manifest, unreferenced whole segments (including evacuated
 		// shared segments with untracked dead prefixes) are reclaimable without
 		// injecting partial CandidateRefs ranges.
-		gcStats, err = c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
-			SegmentDetails: true,
+		prevStats := gcStats
+		fallbackStats, fallbackErr := c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			SegmentDetails:      true,
+			MaxStalePlanRetries: columnAssetEagerGCMaxStalePlanRetries,
 		})
+		gcStats = mergeColumnAssetGCPassStats(prevStats, prevStats.SegmentsDeleted, prevStats.BytesDeleted, fallbackStats)
+		err = fallbackErr
 	}
 	if err != nil {
 		if errors.Is(err, ErrColumnAssetGCPlanStale) || errors.Is(err, backenddb.ErrRecoverableRootSetStale) {

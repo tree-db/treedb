@@ -1828,3 +1828,103 @@ func TestReclaimSupersededColumnAssets_Exported(t *testing.T) {
 		}
 	}
 }
+
+func TestReclaimSupersededColumnAssets_RetriesOnMidLoopRootAdvance(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("stable relative namespace unsupported on this platform")
+	}
+
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "reclaim_retry_events", tieredCompactTypedStorageConfig(nil))
+	otherCol := tieredCompactCreateCollection(t, mgr, "reclaim_retry_peer", tieredCompactTypedStorageConfig(nil))
+
+	// Create 4 distinct superseded L0 segments across separate checkpoints.
+	const batchCount = 4
+	const batchRows = 80
+	const totalRows = batchCount * batchRows
+	for b := 0; b < batchCount; b++ {
+		ids, docs := tieredCompactMakeBatch(b*batchRows+1, batchRows)
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", b, err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint(%d): %v", b, err)
+		}
+	}
+
+	ctx := context.Background()
+	compactStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		GlobalSortMerge:      true,
+		TargetMergedPartRows: totalRows,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact: %v", err)
+	}
+	if !compactStats.Compacted || len(compactStats.SupersededRefs) == 0 {
+		t.Fatalf("expected compaction with superseded refs, got %+v", compactStats)
+	}
+
+	// Combine the compacted superseded refs with two additional distinct
+	// reclaimable segments so the GC delete loop spans >= 3 segment files and
+	// deterministically triggers two mid-loop root publication advances.
+	candidates := append([]ColumnAssetRef(nil), compactStats.SupersededRefs...)
+	extra1 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), col, 901, []byte("eager-reclaim-retry-seg-1"))
+	extra2 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), col, 902, []byte("eager-reclaim-retry-seg-2"))
+	candidates = append(candidates, extra1, extra2)
+
+	supersededPaths := make(map[string]struct{})
+	for _, ref := range candidates {
+		segPath, pathErr := columnAssetSegmentPath(d.ColumnAssetRootDir(), ref)
+		if pathErr != nil {
+			t.Fatalf("columnAssetSegmentPath(%+v): %v", ref, pathErr)
+		}
+		supersededPaths[segPath] = struct{}{}
+	}
+	if len(supersededPaths) < 3 {
+		t.Fatalf("expected at least 3 distinct superseded segments to exercise mid-loop retries, got %d", len(supersededPaths))
+	}
+
+	var advances int
+	restoreHooks := setColumnAssetGCTestHooks(func(path string) error {
+		removeErr := os.Remove(path)
+		if removeErr == nil && advances < 2 {
+			if _, isSuperseded := supersededPaths[path]; isSuperseded {
+				advances++
+				ids, docs := tieredCompactMakeBatch(10000+advances, 1)
+				if _, insErr := otherCol.Insert(ids[0], docs[0]); insErr != nil {
+					t.Errorf("concurrent peer Insert(%d): %v", advances, insErr)
+				} else if cpErr := d.Checkpoint(); cpErr != nil {
+					t.Errorf("concurrent peer Checkpoint(%d): %v", advances, cpErr)
+				}
+			}
+		}
+		return removeErr
+	}, nil)
+	defer restoreHooks()
+
+	gcStats, remaining, err := col.reclaimSupersededColumnAssetsEager(ctx, candidates)
+	if err != nil {
+		t.Fatalf("reclaimSupersededColumnAssetsEager: %v", err)
+	}
+	if advances != 2 {
+		t.Fatalf("expected 2 injected mid-loop root advances, got %d", advances)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining candidates after stale-plan retry convergence, got %d (%+v)", len(remaining), remaining)
+	}
+	if gcStats.SegmentsDeleted < len(supersededPaths) {
+		t.Fatalf("expected at least %d deleted segments, got %+v", len(supersededPaths), gcStats)
+	}
+	for segPath := range supersededPaths {
+		if _, statErr := os.Stat(segPath); !os.IsNotExist(statErr) {
+			t.Fatalf("superseded segment %s still exists after retry-enabled eager reclaim (statErr=%v)", segPath, statErr)
+		}
+	}
+}

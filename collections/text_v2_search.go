@@ -618,6 +618,15 @@ func (t *textV2SearchTopK) addCandidateHeap(
 	if t == nil || t.limit <= 0 || math.IsNaN(candidate.score) || math.IsInf(candidate.score, 0) {
 		return -1, false, false, nil
 	}
+	// Detach recyclable incoming docmap bytes before any heap comparison can
+	// resolve a sibling/grandchild and overwrite the shared arena.
+	var incomingBuf [64]byte
+	var detachedR textV2TopCandidateResolver
+	if r != nil && r.hasIncoming && r.incomingDocMap.known == "" && len(r.incomingDocMap.inverse) > 0 {
+		detachedR = *r
+		detachedR.incomingDocMap.inverse = append(incomingBuf[:0], r.incomingDocMap.inverse...)
+		r = &detachedR
+	}
 	beforeThreshold, beforeReady := t.threshold()
 	if len(t.candidates) < t.limit {
 		pos := len(t.candidates)
@@ -794,11 +803,11 @@ type textV2TopCandidateResolver struct {
 }
 
 func (r *textV2TopCandidateResolver) resolve(c *textV2SearchTopCandidate) error {
-	if r.custom != nil {
-		return r.custom(c)
-	}
 	if r.hasIncoming && c.ordinal == r.incomingOrdinal {
 		return resolveTopCandidateFromDocMap(r.catalog, c, r.incomingDocMap)
+	}
+	if r.custom != nil {
+		return r.custom(c)
 	}
 	loaded, ok, err := r.cache.identityEntry(r.snap, r.catalog, r.ctx, c.ordinal)
 	if err != nil {

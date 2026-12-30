@@ -586,4 +586,54 @@ func TestTextV2HeapSiftDownResolvesIncomingBeforeTiedChild(t *testing.T) {
 	if string(gotOrd3) != "doc-b" {
 		t.Fatalf("ordinal 3 documentID=%q, want %q (arena was clobbered before resolve)", gotOrd3, "doc-b")
 	}
+
+	// Multilevel heap [1, 2, 2, 3] + incoming 3: sibling comparison resolves
+	// children before incoming descends to tie grandchild.
+	arena2 := []byte("doc-in")
+	top2 := textV2SearchTopK{
+		limit:   4,
+		useHeap: true,
+		candidates: []textV2SearchTopCandidate{
+			{ordinal: 10, score: 1.0, documentID: []byte("doc-z"), docIDResolved: true},
+			{ordinal: 11, score: 2.0},
+			{ordinal: 12, score: 2.0},
+			{ordinal: 13, score: 3.0},
+		},
+	}
+	r2 := &textV2TopCandidateResolver{
+		incomingOrdinal: 14,
+		incomingDocMap:  textV2SearchIdentity{inverse: arena2},
+		hasIncoming:     true,
+		custom: func(c *textV2SearchTopCandidate) error {
+			switch c.ordinal {
+			case 11:
+				copy(arena2, "CLOBB!")
+				c.documentID = []byte("doc-99")
+				c.docIDResolved = true
+			case 12:
+				copy(arena2, "CLOBB!")
+				c.documentID = []byte("doc-12")
+				c.docIDResolved = true
+			case 13:
+				c.documentID = []byte("doc-zz")
+				c.docIDResolved = true
+			case 14:
+				c.documentID = append([]byte(nil), arena2...)
+				c.docIDResolved = true
+			}
+			return nil
+		},
+	}
+	if _, admitted, _, err := top2.addCandidateHeap(textV2SearchTopCandidate{ordinal: 14, score: 3.0}, r2.incomingDocMap, true, r2); err != nil || !admitted {
+		t.Fatalf("multilevel addCandidateHeap: admitted=%v err=%v", admitted, err)
+	}
+	var gotOrd14 []byte
+	for _, c := range top2.candidates {
+		if c.ordinal == 14 {
+			gotOrd14 = c.documentID
+		}
+	}
+	if string(gotOrd14) != "doc-in" {
+		t.Fatalf("ordinal 14 documentID=%q, want %q (sibling resolution clobbered arena)", gotOrd14, "doc-in")
+	}
 }

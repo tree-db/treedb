@@ -3627,11 +3627,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	// Build and project RETURNING rows BEFORE staging any tx mutations so
 	// memory-budget, partition-bounds, or runtime expression errors leave zero
 	// partial writes.
-	retFmt := format
-	if format == collections.DocumentFormatTemplateV1 && col == nil {
-		retFmt = collections.DocumentFormatJSON
-	}
-	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, retFmt, budget)
+	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
 	if err != nil {
 		return nil, err
 	}

@@ -783,6 +783,47 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 	return driver.RowsAffected(0), nil
 }
 
+func isStagedTemplateV1Envelope(doc []byte) bool {
+	return len(doc) >= 4 && ((doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'I') ||
+		(doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'H'))
+}
+
+func materializeTemplateV1DocJSON(
+	doc []byte,
+	stagedRawJSON []byte,
+	hasStagedRaw bool,
+	mat *collections.StoredDocumentJSONMaterializer,
+	col *collections.Collection,
+	matBuf *[]byte,
+) ([]byte, error) {
+	if hasStagedRaw && len(stagedRawJSON) > 0 {
+		return stagedRawJSON, nil
+	}
+	if len(doc) == 0 || doc[0] == '{' {
+		return doc, nil
+	}
+	if isStagedTemplateV1Envelope(doc) {
+		return collections.MaterializeStagedTemplateV1JSON(doc)
+	}
+	if mat != nil {
+		if matBuf != nil {
+			var err error
+			*matBuf, err = mat.MaterializeJSONInto((*matBuf)[:0], doc)
+			return *matBuf, err
+		}
+		return mat.MaterializeJSONInto(nil, doc)
+	}
+	if col != nil {
+		m, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = m.Close() }()
+		return m.MaterializeJSONInto(nil, doc)
+	}
+	return doc, nil
+}
+
 func validateUniqueIndexInTx(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -812,15 +853,11 @@ func validateUniqueIndexInTx(
 		}
 		var rawJSON []byte
 		if docFmt == collections.DocumentFormatTemplateV1 {
-			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID); ok {
-				rawJSON = stagedRaw
-			} else if len(rec.Document) > 0 && rec.Document[0] != '{' && mat != nil {
-				var mErr error
-				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], rec.Document)
-				if mErr != nil {
-					return false, mErr
-				}
-				rawJSON = matBuf
+			stagedRaw, hasStaged := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID)
+			var mErr error
+			rawJSON, mErr = materializeTemplateV1DocJSON(rec.Document, stagedRaw, hasStaged, mat, nil, &matBuf)
+			if mErr != nil {
+				return false, mErr
 			}
 		}
 		perIdxKeys, kErr := collections.ExtractIndexKeysForDocument(meta, indexNames, rec.Document, rawJSON)

@@ -2000,18 +2000,24 @@ func execInsertOnConflictInTxWithTargetInner(
 		if len(target.uniqueIndexNames) > 0 {
 			oldRaw := stagedRaw
 			newRaw := replRawJSON
-			if format == collections.DocumentFormatTemplateV1 && col != nil && (len(oldRaw) == 0 || len(newRaw) == 0) {
-				if mat, mErr := col.NewStoredDocumentJSONMaterializer(); mErr == nil {
-					if len(oldRaw) == 0 {
-						if b, bErr := mat.MaterializeJSONInto(nil, existingDoc); bErr == nil {
-							oldRaw = b
-						}
+			if format == collections.DocumentFormatTemplateV1 && (len(oldRaw) == 0 || len(newRaw) == 0) {
+				var mat *collections.StoredDocumentJSONMaterializer
+				if col != nil {
+					if m, mErr := col.NewStoredDocumentJSONMaterializer(); mErr == nil {
+						mat = m
 					}
-					if len(newRaw) == 0 {
-						if b, bErr := mat.MaterializeJSONInto(nil, replDoc); bErr == nil {
-							newRaw = b
-						}
+				}
+				if len(oldRaw) == 0 {
+					if b, bErr := materializeTemplateV1DocJSON(existingDoc, nil, false, mat, nil, nil); bErr == nil {
+						oldRaw = b
 					}
+				}
+				if len(newRaw) == 0 {
+					if b, bErr := materializeTemplateV1DocJSON(replDoc, nil, false, mat, nil, nil); bErr == nil {
+						newRaw = b
+					}
+				}
+				if mat != nil {
 					_ = mat.Close()
 				}
 			}
@@ -2150,20 +2156,10 @@ func decodeDocToFieldMap(
 		}
 		return fields, nil
 	case collections.DocumentFormatTemplateV1:
-		if hasStagedRaw && len(stagedRawJSON) > 0 {
-			rawJSON = stagedRawJSON
-		} else if col != nil {
-			mat, err := col.NewStoredDocumentJSONMaterializer()
-			if err != nil {
-				return nil, err
-			}
-			defer func() { _ = mat.Close() }()
-			rawJSON, err = mat.MaterializeJSONInto(nil, doc)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			rawJSON = doc
+		var err error
+		rawJSON, err = materializeTemplateV1DocJSON(doc, stagedRawJSON, hasStagedRaw, nil, col, nil)
+		if err != nil {
+			return nil, err
 		}
 	default:
 		rawJSON = doc
@@ -2225,14 +2221,16 @@ func findUniqueIndexConflictInTx(
 		matBuf []byte
 		err    error
 	)
-	if format == collections.DocumentFormatTemplateV1 && col != nil {
-		mat, err = col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return nil, nil, false, err
+	if format == collections.DocumentFormatTemplateV1 {
+		if col != nil {
+			mat, err = col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, nil, false, err
+			}
+			defer func() { _ = mat.Close() }()
 		}
-		defer func() { _ = mat.Close() }()
 		if len(proposedRawJSON) == 0 {
-			proposedRawJSON, err = mat.MaterializeJSONInto(nil, proposedDoc)
+			proposedRawJSON, err = materializeTemplateV1DocJSON(proposedDoc, nil, false, mat, nil, nil)
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -2267,15 +2265,11 @@ func findUniqueIndexConflictInTx(
 	_, err = tx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		var existingRawJSON []byte
 		if format == collections.DocumentFormatTemplateV1 {
-			if stagedRaw, hasStaged := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID); hasStaged && len(stagedRaw) > 0 {
-				existingRawJSON = stagedRaw
-			} else if mat != nil {
-				var mErr error
-				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], rec.Document)
-				if mErr != nil {
-					return false, mErr
-				}
-				existingRawJSON = matBuf
+			stagedRaw, hasStaged := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID)
+			var mErr error
+			existingRawJSON, mErr = materializeTemplateV1DocJSON(rec.Document, stagedRaw, hasStaged, mat, nil, &matBuf)
+			if mErr != nil {
+				return false, mErr
 			}
 		}
 		existingKeys, kErr := collections.ExtractIndexKeysForDocument(meta, uniqueIndexNames, rec.Document, existingRawJSON)

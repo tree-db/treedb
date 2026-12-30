@@ -2815,3 +2815,87 @@ func TestDocAlter_AutocommitAndTxDomainDefaultNotNullParity(t *testing.T) {
 		}
 	})
 }
+
+func TestDocAlter_SameTxTemplateV1BackfillUniqueIndexOnConflictAndReturning(t *testing.T) {
+	_, db, cleanup := openDocAlterTestDB(t, false)
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. CREATE UNIQUE INDEX (success & duplicate rejection), ON CONFLICT DO NOTHING / DO UPDATE
+	//    (both secondary unique index and PK with direct JSONB copy), and UPDATE/DELETE RETURNING
+	//    all operate cleanly on backfilled template-v1 rows staged in the same transaction.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN tv1_bf_tag_dom AS TEXT DEFAULT 'bf'`); err != nil {
+		t.Fatalf("CREATE DOMAIN tv1_bf_tag_dom: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE tv1_bf (id INT PRIMARY KEY, code TEXT, payload JSONB, payload_copy JSONB) ENGINE = document WITH (document_format = 'template-v1')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CREATE tv1_bf: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tv1_bf (id, code, payload) VALUES (1, 'c1', '{"k":1}'), (2, 'c2', '{"k":2}')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT tv1_bf: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE tv1_bf ADD COLUMN tag tv1_bf_tag_dom`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ALTER tv1_bf ADD COLUMN tag: %v", err)
+	}
+
+	// 1a. CREATE UNIQUE INDEX succeeds on distinct backfilled rows.
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX idx_tv1_bf_code ON tv1_bf (code)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CREATE UNIQUE INDEX on backfilled tv1_bf: %v", err)
+	}
+	// 1b. CREATE UNIQUE INDEX rejects duplicate column values on backfilled rows.
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX idx_tv1_bf_tag_dup ON tv1_bf (tag)`); err == nil {
+		_ = tx.Rollback()
+		t.Fatalf("expected CREATE UNIQUE INDEX on duplicate backfilled tag column to fail")
+	}
+
+	// 1c. ON CONFLICT DO NOTHING against secondary unique index.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tv1_bf (id, code, payload, tag) VALUES (99, 'c1', '{"k":99}', 'dup') ON CONFLICT (code) DO NOTHING`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ON CONFLICT (code) DO NOTHING: %v", err)
+	}
+	// 1d. ON CONFLICT (code) DO UPDATE against secondary unique index.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tv1_bf (id, code, payload, tag) VALUES (98, 'c2', '{"k":98}', 'up2') ON CONFLICT (code) DO UPDATE SET tag = EXCLUDED.tag`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ON CONFLICT (code) DO UPDATE: %v", err)
+	}
+	// 1e. ON CONFLICT (id) DO UPDATE with direct copy from existing JSONB column.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tv1_bf (id, code, payload, tag) VALUES (1, 'c1', '{"k":100}', 'up1') ON CONFLICT (id) DO UPDATE SET payload_copy = tv1_bf.payload, tag = EXCLUDED.tag`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ON CONFLICT (id) DO UPDATE with direct JSONB copy: %v", err)
+	}
+
+	// 1f. UPDATE ... RETURNING declared cols and _doc on backfilled row before commit.
+	var updID int
+	var updTag, updCopy, updDoc string
+	if err := tx.QueryRowContext(ctx, `UPDATE tv1_bf SET tag = 'upd_ret' WHERE id = 1 RETURNING id, tag, payload_copy, _doc`).Scan(&updID, &updTag, &updCopy, &updDoc); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE RETURNING on backfilled tv1_bf: %v", err)
+	}
+	if updID != 1 || updTag != "upd_ret" || !strings.Contains(updCopy, `"k":1`) || !strings.Contains(updDoc, `"upd_ret"`) {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE RETURNING got id=%d tag=%q copy=%q doc=%q", updID, updTag, updCopy, updDoc)
+	}
+
+	// 1g. DELETE ... RETURNING declared cols and _doc on backfilled row before commit.
+	var delID int
+	var delCode, delTag, delDoc string
+	if err := tx.QueryRowContext(ctx, `DELETE FROM tv1_bf WHERE id = 2 RETURNING id, code, tag, _doc`).Scan(&delID, &delCode, &delTag, &delDoc); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("DELETE RETURNING on backfilled tv1_bf: %v", err)
+	}
+	if delID != 2 || delCode != "c2" || delTag != "up2" || !strings.Contains(delDoc, `"c2"`) {
+		_ = tx.Rollback()
+		t.Fatalf("DELETE RETURNING got id=%d code=%q tag=%q doc=%q", delID, delCode, delTag, delDoc)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit: %v", err)
+	}
+}

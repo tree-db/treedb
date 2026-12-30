@@ -1766,10 +1766,9 @@ func (cp *CompiledPlan) applyLookupWithMem(
 		}
 
 	case foreignIdxName != "":
-		// Strategy 2: chunked IndexedPredicateIn (512 keys/batch) via QueryRowsWithIndexes.
-		// When foreign RLS is declarative (!RowCheckRequired), always verify every
-		// foreignRLSRes.Predicates conjunct on every fetched row (never trust the
-		// join-key index match alone).
+		// Strategy 2: chunked IndexedPredicateIn (512 keys/batch) via VisitRowsWithIndexes.
+		// Both indexed visitor backends check RLS on the pinned raw document
+		// before invoking the callback, so trust their raw-document decision.
 		projFields := spec.ForeignFields
 		needFullObj := len(projFields) == 0
 		var reqFields []string
@@ -1777,23 +1776,6 @@ func (cp *CompiledPlan) applyLookupWithMem(
 			reqFields = append([]string{spec.ForeignField}, projFields...)
 		} else {
 			reqFields = []string{spec.ForeignField}
-		}
-		var rlsFieldSlots []int
-		if foreignRLSEnforced && !needFullObj {
-			rlsFieldSlots = make([]int, len(foreignRLSRes.Predicates))
-			fieldToSlot := make(map[string]int, len(reqFields)+len(foreignRLSRes.Predicates))
-			for i, fn := range reqFields {
-				fieldToSlot[fn] = i
-			}
-			for ri, rp := range foreignRLSRes.Predicates {
-				slot, exists := fieldToSlot[rp.Field]
-				if !exists {
-					slot = len(reqFields)
-					reqFields = append(reqFields, rp.Field)
-					fieldToSlot[rp.Field] = slot
-				}
-				rlsFieldSlots[ri] = slot
-			}
 		}
 
 		scratch := AcquireExecutorScratch(maxMem)
@@ -1956,51 +1938,6 @@ func (cp *CompiledPlan) applyLookupWithMem(
 						docBytes = scratch.JSONBuf
 						rowFmt = collections.DocumentFormatJSON
 						return nil
-					}
-					if foreignRLSEnforced {
-						allowed := true
-						needFullRLSCheck := false
-						for ri, rp := range foreignRLSRes.Predicates {
-							ok, needDoc := projectedScalarMatchesRLSPredicate(r.Values[rlsFieldSlots[ri]], rp)
-							if needDoc {
-								needFullRLSCheck = true
-								break
-							}
-							if !ok {
-								allowed = false
-								break
-							}
-						}
-						if needFullRLSCheck {
-							if !docLoaded {
-								if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead+batchVisited+batchExtraReads >= cp.opts.MaxScanDocs {
-									return false, ErrScanLimitExceeded
-								}
-								scratch.DocBuf, rowFmt, docFound, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
-								if err != nil {
-									return false, err
-								}
-								batchExtraReads++
-								docBytes = scratch.DocBuf
-								docLoaded = true
-							}
-							if !docFound {
-								allowed = false
-							} else {
-								if err := ensureBoundedTemplateJSON(); err != nil {
-									return false, err
-								}
-								var rlsErr error
-								allowed, rlsErr = foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, docBytes)
-								if rlsErr != nil {
-									return false, rlsErr
-								}
-							}
-						}
-						if !allowed {
-							scratch.RowArena.Reset()
-							return true, nil
-						}
 					}
 					var rowBudget *lookupMemBudget
 					var rowCharged int64

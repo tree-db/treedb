@@ -4229,6 +4229,7 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		}
 		rawDoc, err := bson.Marshal(bson.D{
 			{Key: "oid", Value: wantOID},
+			{Key: "wrap", Value: bson.D{{Key: "oid", Value: wantOID}}},
 			{Key: "lit_oid", Value: bson.D{{Key: "$oid", Value: wantOID.Hex()}}},
 			{Key: "big_arr", Value: bigArr},
 			{Key: "big_obj", Value: bigObj},
@@ -4240,15 +4241,21 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 			t.Fatalf("Insert: %v", err)
 		}
 
-		// 1. PRRT_kwDOWSOVKs7Kkf28: direct JSON_EXTRACT(_doc, '$.oid') returns
-		//    native KindObjectID, literal {"$oid":...} returns KindObject, and
-		//    nested $.$oid wrapper traversal still returns the 24-char hex string.
+		// 1. PRRT_kwDOWSOVKs7Kkf28 + Codex PRRT_kwDOWSOVKs7Kk9uG & PRRT_kwDOWSOVKs7Kk9uP:
+		//    - direct JSON_EXTRACT(_doc, '$.oid') returns native KindObjectID
+		//    - JSON_TEXT(JSON_EXTRACT(_doc, '$.oid')) returns 24-char hex string
+		//    - fused JSON_EXTRACT(JSON_EXTRACT(_doc, '$.wrap'), '$.oid') preserves
+		//      container {"$oid":...} semantics matching materialized extraction
+		//    - literal {"$oid":...} returns KindObject
+		//    - nested $.$oid wrapper traversal still returns the 24-char hex string.
 		oidPlan := query.QueryPlan{
 			CollectionName: "ar65644_bson",
 			PostProject: []query.NamedExpr{
 				{Name: "oid", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.oid")))},
 				{Name: "lit_oid", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.lit_oid")))},
 				{Name: "oid_hex", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.oid"))), query.Lit(query.StringValue("$.$oid")))},
+				{Name: "oid_text", Expr: query.Call("JSON_TEXT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.oid"))))},
+				{Name: "wrap_oid", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.wrap"))), query.Lit(query.StringValue("$.oid")))},
 			},
 		}
 		cpOID, err := query.Compile(col, mgr, oidPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
@@ -4270,6 +4277,14 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		vHex := resOID.Rows[0].Values[2]
 		if vHex.Kind != query.KindString || vHex.AsString() != wantOID.Hex() {
 			t.Fatalf("JSON_EXTRACT(JSON_EXTRACT(_doc, '$.oid'), '$.$oid') = %+v, want %q", vHex, wantOID.Hex())
+		}
+		vText := resOID.Rows[0].Values[3]
+		if vText.Kind != query.KindString || vText.AsString() != wantOID.Hex() {
+			t.Fatalf("JSON_TEXT(JSON_EXTRACT(_doc, '$.oid')) = %+v, want %q", vText, wantOID.Hex())
+		}
+		vWrapOID := resOID.Rows[0].Values[4]
+		if vWrapOID.Kind != query.KindObject {
+			t.Fatalf("fused JSON_EXTRACT(JSON_EXTRACT(_doc, '$.wrap'), '$.oid') = %+v, want KindObject({$oid:...})", vWrapOID)
 		}
 
 		// 2. PRRT_kwDOWSOVKs7Kkf3B: raw BSON array and embedded document of
@@ -4297,6 +4312,135 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 			if _, err := cpTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 				t.Fatalf("%s under tight 8 KiB budget err = %v, want ErrMemoryLimitExceeded", tc.name, err)
 			}
+		}
+
+		// 3. PRRT_kwDOWSOVKs7KlKsw: raw BSON Extended JSON fallback bounds
+		//    wrapper + Extended JSON allocations under tight arena budget and
+		//    detaches extracted strings from the encoder buffer.
+		bigBinData := []byte(strings.Repeat("\xab", 16<<10))
+		bigBinDoc, err := bson.Marshal(bson.D{
+			{Key: "big_bin", Value: bson.Binary{Subtype: 0x80, Data: bigBinData}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal bigBinDoc: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65647_bigbin",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar65647_bigbin: %v", err)
+		}
+		bbCol, _ := mgr.OpenCollection("ar65647_bigbin")
+		if _, err := bbCol.Insert([]byte("b1"), bigBinDoc); err != nil {
+			t.Fatalf("Insert bigBinDoc: %v", err)
+		}
+		bbPlan := query.QueryPlan{
+			CollectionName: "ar65647_bigbin",
+			PostProject: []query.NamedExpr{
+				{Name: "sub", Expr: query.Call("JSON_EXTRACT", query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.big_bin"))), query.Lit(query.StringValue("$.$binary.subType")))},
+			},
+		}
+		cpBBTight, err := query.Compile(bbCol, mgr, bbPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 4096,
+		})
+		if err != nil {
+			t.Fatalf("Compile bbTight: %v", err)
+		}
+		if _, err := cpBBTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("raw BSON ExtJSON fallback under tight 4 KiB budget err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		cpBBOK, err := query.Compile(bbCol, mgr, bbPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 128 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile bbOK: %v", err)
+		}
+		resBB, err := cpBBOK.Execute(ctx)
+		if err != nil || len(resBB.Rows) != 1 || resBB.Rows[0].Values[0].AsString() != "80" {
+			t.Fatalf("raw BSON ExtJSON fallback 128 KiB = (rows=%+v, err=%v), want [80]", resBB.Rows, err)
+		}
+
+		// 4. Autoreview 6564799302 cross-file: indexed lookup trusts the visitor's
+		//    raw-document RLS decision and agrees with scan lookup on duplicate
+		//    nested BSON keys.
+		for _, spec := range []struct {
+			name    string
+			indexed bool
+		}{
+			{name: "ar65647_rls_idx", indexed: true},
+			{name: "ar65647_rls_scan", indexed: false},
+		} {
+			meta := &collections.CollectionMeta{
+				Name:    spec.name,
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			}
+			if spec.indexed {
+				meta.Indexes = []collections.IndexDefinition{{Name: "idx_fk", Field: "fk"}}
+			}
+			if _, err := mgr.CreateCollection(meta); err != nil {
+				t.Fatalf("CreateCollection %s: %v", spec.name, err)
+			}
+			mgr.SetCollectionRLSPolicy(spec.name, collections.RLSPolicy{Enabled: true, TenantField: "tenant.id"})
+			fCol, err := mgr.OpenCollection(spec.name)
+			if err != nil {
+				t.Fatalf("OpenCollection %s: %v", spec.name, err)
+			}
+			dupDoc, err := bson.Marshal(bson.D{
+				{Key: "fk", Value: "k1"},
+				{Key: "val", Value: "visible_row"},
+				{Key: "tenant", Value: bson.D{{Key: "id", Value: "t1"}}},
+				{Key: "tenant", Value: bson.D{{Key: "id", Value: "t2"}}},
+			})
+			if err != nil {
+				t.Fatalf("bson.Marshal dupDoc: %v", err)
+			}
+			bypassCtx := collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
+			if _, err := fCol.InsertContext(bypassCtx, []byte("r1"), dupDoc); err != nil {
+				t.Fatalf("Insert dupDoc into %s: %v", spec.name, err)
+			}
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar65647_rls_lhs",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection lhs: %v", err)
+		}
+		lhsCol, _ := mgr.OpenCollection("ar65647_rls_lhs")
+		if _, err := lhsCol.Insert([]byte("l1"), []byte(`{"fk":"k1"}`)); err != nil {
+			t.Fatalf("Insert lhs: %v", err)
+		}
+		t1Ctx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "t1"})
+		runLookup := func(foreignName string) int {
+			plan := query.QueryPlan{
+				CollectionName: "ar65647_rls_lhs",
+				Lookup: &query.LookupSpec{
+					ForeignCollection: foreignName,
+					LocalField:        "fk",
+					ForeignField:      "fk",
+					As:                "r",
+					ForeignFields:     []string{"val"},
+					JoinKind:          query.JoinInner,
+				},
+				PostProject: []query.NamedExpr{
+					{Name: "v", Expr: query.Field("r.val")},
+				},
+			}
+			cp, err := query.Compile(lhsCol, mgr, plan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+			if err != nil {
+				t.Fatalf("Compile lookup %s: %v", foreignName, err)
+			}
+			res, err := cp.Execute(t1Ctx)
+			if err != nil {
+				t.Fatalf("Execute lookup %s: %v", foreignName, err)
+			}
+			return len(res.Rows)
+		}
+		gotIdx := runLookup("ar65647_rls_idx")
+		gotScan := runLookup("ar65647_rls_scan")
+		if gotIdx != gotScan || gotIdx != 1 {
+			t.Fatalf("duplicate nested BSON RLS lookup mismatch: indexed=%d, scan=%d, want both 1", gotIdx, gotScan)
 		}
 	})
 }

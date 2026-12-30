@@ -1509,32 +1509,122 @@ func bsonCoreValueToRawExtractValue(v bsoncore.Value, arena *ByteArena, mongoMod
 	}
 	// Leaf requires relaxed Extended JSON (e.g. fractional/out-of-range
 	// Decimal128, non-finite Double, DateTime, ObjectID, Undefined).
-	wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", v))
-	extJSON, err := bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
-	if err != nil {
-		return NullValue(), nil
-	}
-	raw, dt, _, gErr := jsonparser.Get(extJSON, "v")
-	if gErr != nil {
-		return NullValue(), nil
-	}
-	return parseJSONParserValue(raw, dt, arena)
+	return marshalAndParseRawBSONScalarExtJSON(v, []string{"v"}, arena)
 }
 
 func extractRawBSONScalarExtJSON(v bsoncore.Value, suffix []string, arena *ByteArena) (Value, error) {
-	wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", v))
-	extJSON, err := bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
-	if err != nil {
-		return NullValue(), nil
-	}
 	keys := make([]string, 1+len(suffix))
 	keys[0] = "v"
 	copy(keys[1:], suffix)
+	return marshalAndParseRawBSONScalarExtJSON(v, keys, arena)
+}
+
+func marshalAndParseRawBSONScalarExtJSON(v bsoncore.Value, keys []string, arena *ByteArena) (Value, error) {
+	var (
+		extJSON []byte
+		err     error
+	)
+	if arena != nil && (arena.maxBytes > 0 || arena.onReserve != nil) {
+		wrapEst := int64(len(v.Data)) + 16
+		if !arena.reserveHeapBytes(wrapEst) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", v))
+		rem := arena.remainingBudgetBytes()
+		if rem >= 0 {
+			if rem == 0 {
+				arena.releaseHeapBytes(wrapEst)
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			extJSON, err = collections.AppendBSONRelaxedExtJSONWithMaxBytes(nil, bson.Raw(wrapped), rem)
+			if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+				arena.releaseHeapBytes(wrapEst)
+				return Value{}, ErrMemoryLimitExceeded
+			}
+		} else {
+			extJSON, err = bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
+		}
+		arena.releaseHeapBytes(wrapEst)
+		if err == nil && rem < 0 && len(extJSON) > 0 {
+			if !arena.reserveHeapBytes(int64(len(extJSON))) {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			defer arena.releaseHeapBytes(int64(len(extJSON)))
+		}
+	} else {
+		wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", v))
+		extJSON, err = bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
+	}
+	if err != nil {
+		return NullValue(), nil
+	}
 	raw, dt, _, gErr := jsonparser.Get(extJSON, keys...)
 	if gErr != nil {
 		return NullValue(), nil
 	}
-	return parseJSONParserValue(raw, dt, arena)
+	// Copy selected bytes out of extJSON into arena/owned storage so the
+	// returned Value never pins the full encoder buffer.
+	if dt == jsonparser.String && bytes.IndexByte(raw, '\\') < 0 {
+		if arena != nil {
+			cp, aErr := arena.CopyBytes(raw)
+			if aErr != nil {
+				return Value{}, aErr
+			}
+			return StringBytesValue(cp), nil
+		}
+		return StringBytesValue(bytes.Clone(raw)), nil
+	}
+	out, pErr := parseJSONParserValue(raw, dt, arena)
+	if pErr != nil {
+		return Value{}, pErr
+	}
+	return detachValueBytesFromExtJSON(out, arena)
+}
+
+func detachValueBytesFromExtJSON(v Value, arena *ByteArena) (Value, error) {
+	switch v.Kind {
+	case KindString:
+		if len(v.Bytes) == 0 {
+			return v, nil
+		}
+		if arena != nil {
+			cp, err := arena.CopyBytes(v.Bytes)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		}
+		return StringBytesValue(bytes.Clone(v.Bytes)), nil
+	case KindBytes:
+		if len(v.Bytes) == 0 {
+			return v, nil
+		}
+		if arena != nil {
+			cp, err := arena.CopyBytes(v.Bytes)
+			if err != nil {
+				return Value{}, err
+			}
+			return BytesWithSubtypeValue(cp, byte(v.I64)), nil
+		}
+		return BytesWithSubtypeValue(bytes.Clone(v.Bytes), byte(v.I64)), nil
+	case KindArray, KindObject:
+		if len(v.Elems) == 0 {
+			return v, nil
+		}
+		if arena != nil && !arena.reserveHeapBytes(int64(len(v.Elems))*valueElemSize) {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		for i := range v.Elems {
+			detached, err := detachValueBytesFromExtJSON(v.Elems[i], arena)
+			if err != nil {
+				return Value{}, err
+			}
+			v.Elems[i] = detached
+		}
+		return v, nil
+	default:
+		return v, nil
+	}
 }
 
 func lookupRawBSONValueWithSuffix(start bsoncore.Value, parts []string) (cur bsoncore.Value, suffix []string, found bool) {
@@ -1979,7 +2069,7 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 	if haveVal {
 		return val, nil
 	}
-	if fromContainer && cur.Type == bsoncore.TypeDateTime {
+	if fromContainer && (cur.Type == bsoncore.TypeDateTime || cur.Type == bsoncore.TypeObjectID) {
 		return bsonCoreValueToRawExtractValue(cur, arena, mongoMode)
 	}
 	return convertResolvedRawBSONValue(cur, nil, arena, mongoMode)
@@ -3839,6 +3929,19 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 				return Value{}, err
 			}
 			return StringBytesValue(cp), nil
+		case KindObjectID:
+			n := hex.EncodedLen(len(v.Bytes))
+			if arena == nil {
+				out := make([]byte, n)
+				hex.Encode(out, v.Bytes)
+				return StringBytesValue(out), nil
+			}
+			out, err := arena.Alloc(n)
+			if err != nil {
+				return Value{}, err
+			}
+			hex.Encode(out, v.Bytes)
+			return StringBytesValue(out), nil
 		case KindArray, KindObject:
 			b, err := json.Marshal(ValueToAny(v))
 			if err != nil {

@@ -145,6 +145,19 @@ func (a *ByteArena) reserveHeapBytes(need int64) bool {
 	return true
 }
 
+func (a *ByteArena) releaseHeapBytes(n int64) {
+	if a == nil || n <= 0 {
+		return
+	}
+	if n > a.heapReservedBytes {
+		n = a.heapReservedBytes
+	}
+	a.heapReservedBytes -= n
+	if a.onRelease != nil && n > 0 {
+		a.onRelease(n)
+	}
+}
+
 // maxContiguousAlloc returns the largest single Alloc(n) that can currently
 // succeed within the arena's maxBytes budget (-1 if unlimited).
 func (a *ByteArena) maxContiguousAlloc() int64 {

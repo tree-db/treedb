@@ -575,4 +575,58 @@ func TestLookupSpec_BSONRawDocFieldsOrderAndSignedDecimal128(t *testing.T) {
 			}
 		})
 	}
+
+	// 2. Unrelated fractional Decimal128 member in the foreign BSON document
+	//    must NOT abort full-RawDocAs JSON_EXTRACT on another field (e.g. items[0]).
+	t.Run("unrelated_fractional_decimal128_does_not_abort_full_raw_doc_extract", func(t *testing.T) {
+		fracDec, err := bson.ParseDecimal128("12.34")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(12.34): %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ord_right_frac_bson",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ord_right_frac_bson: %v", err)
+		}
+		rfb, _ := mgr.OpenCollection("ord_right_frac_bson")
+		fracDoc, err := bson.Marshal(bson.D{
+			{Key: "k", Value: int64(1)},
+			{Key: "items", Value: bson.A{"alpha", "beta"}},
+			{Key: "price", Value: fracDec},
+		})
+		if err != nil {
+			t.Fatalf("marshal fracDoc: %v", err)
+		}
+		if _, err := rfb.Insert([]byte("rf1"), fracDoc); err != nil {
+			t.Fatalf("insert fracDoc: %v", err)
+		}
+		plan := query.QueryPlan{
+			CollectionName: "ord_left_bson",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ord_right_frac_bson",
+				LocalField:        "k",
+				ForeignField:      "k",
+				As:                "r",
+				RawDocAs:          "raw",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "item0", Expr: query.Call("JSON_EXTRACT", query.Field("raw"), query.Lit(query.StringValue("$.items[0]")))},
+			},
+		}
+		cp, err := query.Compile(lb, mgr, plan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute full RawDocAs with unrelated fractional Decimal128: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindString || res.Rows[0].Values[0].AsString() != "alpha" {
+			t.Fatalf("got %+v, want [alpha]", res.Rows)
+		}
+	})
 }

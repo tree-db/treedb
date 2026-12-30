@@ -446,6 +446,26 @@ func decodeDocumentAsObject(
 	return decodeDocumentAsObjectOpts(format, id, doc, mat, scratch, decodeExtJSON, true)
 }
 
+func bsonCoreValueToLookupRawDocValue(rv bsoncore.Value, decodeExtJSON bool) (Value, error) {
+	qv, err := bsonCoreValueToQueryValueOpts(rv, nil, decodeExtJSON)
+	if err == nil || decodeExtJSON || !errors.Is(err, ErrUnsupportedPlan) {
+		return qv, err
+	}
+	// Preserve unsupported BSON member types (e.g. fractional Decimal128) as
+	// relaxed Extended JSON in SQL raw-doc slots so unrelated BSON members do
+	// not abort lookup JSON_EXTRACT queries on other fields.
+	wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", rv))
+	extJSON, mErr := bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
+	if mErr != nil {
+		return Value{}, err
+	}
+	raw, dt, _, gErr := jsonparser.Get(extJSON, "v")
+	if gErr != nil {
+		return NullValue(), nil
+	}
+	return parseJSONParserValue(raw, dt, nil)
+}
+
 func decodeDocumentAsObjectOpts(
 	format collections.DocumentFormat,
 	id []byte,
@@ -468,7 +488,7 @@ func decodeDocumentAsObjectOpts(
 			if k == "_id" {
 				hasID = true
 			}
-			qv, err := bsonCoreValueToQueryValueOpts(el.Value(), nil, decodeExtJSON)
+			qv, err := bsonCoreValueToLookupRawDocValue(el.Value(), decodeExtJSON)
 			if err != nil {
 				return Value{}, err
 			}
@@ -1867,7 +1887,7 @@ func decodeLookupRawDoc(
 			if _, ok := want[k]; !ok {
 				continue
 			}
-			qv, err := bsonCoreValueToQueryValueOpts(el.Value(), nil, decodeExtJSON)
+			qv, err := bsonCoreValueToLookupRawDocValue(el.Value(), decodeExtJSON)
 			if err != nil {
 				return Value{}, err
 			}

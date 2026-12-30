@@ -749,7 +749,7 @@ func loadReturningMemTableByIDs(
 				}
 			}
 			if len(raw) > 0 {
-				docBSONObjs = append(docBSONObjs, bsonDocObjectValue(doc))
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
 					docVal = query.BytesValue(extJSON)
 				} else {
@@ -1082,7 +1082,7 @@ func buildReturningMemTableFromDocs(
 				}
 			}
 			if len(raw) > 0 {
-				docBSONObjs = append(docBSONObjs, bsonDocObjectValue(doc))
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
 					docVal = query.BytesValue(extJSON)
 				} else {

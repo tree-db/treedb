@@ -7643,7 +7643,7 @@ func loadCollectionToMemTableInTx(
 				}
 			}
 			if len(raw) > 0 {
-				docBSONObjs = append(docBSONObjs, bsonDocObjectValue(doc))
+				docBSONObjs = append(docBSONObjs, rawBSONDocBytesValue(raw))
 			} else {
 				docBSONObjs = append(docBSONObjs, query.NullValue())
 			}

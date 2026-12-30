@@ -4350,13 +4350,22 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		wantBin := []byte{0xde, 0xad, 0xbe, 0xef}
 		wantArrBin := []byte{0xca, 0xfe, 0xba, 0xbe}
+		oid, err := bson.ObjectIDFromHex("65f1a2b3c4d5e6f708192a3b")
+		if err != nil {
+			t.Fatalf("ObjectIDFromHex: %v", err)
+		}
+		whenDT := bson.DateTime(1710000000000)
 		rawDoc, err := bson.Marshal(bson.D{
 			{Key: "id", Value: int64(1)},
 			{Key: "payload", Value: bson.D{
 				{Key: "bin", Value: bson.Binary{Subtype: 0x05, Data: wantBin}},
 			}},
 			{Key: "items", Value: bson.A{
-				bson.D{{Key: "bin", Value: bson.Binary{Subtype: 0x04, Data: wantArrBin}}},
+				bson.D{
+					{Key: "bin", Value: bson.Binary{Subtype: 0x04, Data: wantArrBin}},
+					{Key: "oid", Value: oid},
+					{Key: "when", Value: whenDT},
+				},
 			}},
 			{Key: "_score", Value: bson.Binary{Subtype: 0x05, Data: []byte{0x01, 0x02}}},
 		})
@@ -4374,24 +4383,39 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			}
 		}
 
-		// 1. Streaming path (simple nested, array path, literal reserved _score).
+		// 1. Streaming path (simple nested, array path, literal reserved _score,
+		//    ObjectID wrapper path $.items[0].oid.$oid, and DateTime leaf/container parity).
 		var sBin, sArrBin, sScore []byte
-		if err := db.QueryRow(`SELECT JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score') FROM ar_bson_je t`).Scan(&sBin, &sArrBin, &sScore); err != nil {
+		var sOidHex, sWhen, sItem0 string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when'), JSON_EXTRACT(_doc, '$.items[0]') FROM ar_bson_je t`).Scan(&sBin, &sArrBin, &sScore, &sOidHex, &sWhen, &sItem0); err != nil {
 			t.Fatalf("streaming BSON JSON_EXTRACT: %v", err)
 		}
 		checkBytes("streaming payload.bin", sBin, wantBin)
 		checkBytes("streaming items[0].bin", sArrBin, wantArrBin)
 		checkBytes("streaming _score", sScore, []byte{0x01, 0x02})
+		if sOidHex != "65f1a2b3c4d5e6f708192a3b" {
+			t.Fatalf("streaming items[0].oid.$oid = %q, want 65f1a2b3c4d5e6f708192a3b", sOidHex)
+		}
+		if !strings.Contains(sWhen, `"$date"`) {
+			t.Fatalf("streaming items[0].when = %q, want relaxed ExtJSON $date object", sWhen)
+		}
+		if !strings.Contains(sItem0, `"$date"`) || !strings.Contains(sItem0, `"$oid"`) {
+			t.Fatalf("streaming items[0] container = %q, want relaxed ExtJSON $date and $oid wrappers", sItem0)
+		}
 
-		// 2. In-memory path (window forces memTable loader).
+		// 2. In-memory path (window forces memTable loader) must match streaming parity.
 		var mBin, mArrBin, mScore []byte
+		var mOidHex, mWhen, mItem0 string
 		var rn int64
-		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score') FROM ar_bson_je t`).Scan(&rn, &mBin, &mArrBin, &mScore); err != nil {
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when'), JSON_EXTRACT(_doc, '$.items[0]') FROM ar_bson_je t`).Scan(&rn, &mBin, &mArrBin, &mScore, &mOidHex, &mWhen, &mItem0); err != nil {
 			t.Fatalf("in-memory BSON JSON_EXTRACT: %v", err)
 		}
 		checkBytes("in-memory payload.bin", mBin, wantBin)
 		checkBytes("in-memory items[0].bin", mArrBin, wantArrBin)
 		checkBytes("in-memory _score", mScore, []byte{0x01, 0x02})
+		if mOidHex != sOidHex || mWhen != sWhen || mItem0 != sItem0 {
+			t.Fatalf("in-memory vs streaming parity mismatch: oid=(%q,%q) when=(%q,%q) item0=(%q,%q)", mOidHex, sOidHex, mWhen, sWhen, mItem0, sItem0)
+		}
 
 		// 3. Transaction in-memory path.
 		tx, err := db.Begin()
@@ -4400,23 +4424,31 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		defer func() { _ = tx.Rollback() }()
 		var tBin, tArrBin, tScore []byte
-		if err := tx.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score') FROM ar_bson_je t`).Scan(&rn, &tBin, &tArrBin, &tScore); err != nil {
+		var tOidHex, tWhen string
+		if err := tx.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when') FROM ar_bson_je t`).Scan(&rn, &tBin, &tArrBin, &tScore, &tOidHex, &tWhen); err != nil {
 			t.Fatalf("txn in-memory BSON JSON_EXTRACT: %v", err)
 		}
 		checkBytes("txn payload.bin", tBin, wantBin)
 		checkBytes("txn items[0].bin", tArrBin, wantArrBin)
 		checkBytes("txn _score", tScore, []byte{0x01, 0x02})
+		if tOidHex != sOidHex || tWhen != sWhen {
+			t.Fatalf("txn vs streaming parity mismatch: oid=(%q,%q) when=(%q,%q)", tOidHex, sOidHex, tWhen, sWhen)
+		}
 		if err := tx.Rollback(); err != nil {
 			t.Fatalf("Rollback: %v", err)
 		}
 
 		// 4. RETURNING path.
 		var rBin, rArrBin, rScore []byte
-		if err := db.QueryRow(`UPDATE ar_bson_je SET id = 1 WHERE id = 1 RETURNING JSON_EXTRACT(_doc, '$.payload.bin'), JSON_EXTRACT(_doc, '$.items[0].bin'), JSON_EXTRACT(_doc, '$._score')`).Scan(&rBin, &rArrBin, &rScore); err != nil {
+		var rOidHex, rWhen string
+		if err := db.QueryRow(`UPDATE ar_bson_je SET id = 1 WHERE id = 1 RETURNING JSON_EXTRACT(_doc, '$.payload.bin'), JSON_EXTRACT(_doc, '$.items[0].bin'), JSON_EXTRACT(_doc, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when')`).Scan(&rBin, &rArrBin, &rScore, &rOidHex, &rWhen); err != nil {
 			t.Fatalf("RETURNING BSON JSON_EXTRACT: %v", err)
 		}
 		checkBytes("RETURNING payload.bin", rBin, wantBin)
 		checkBytes("RETURNING items[0].bin", rArrBin, wantArrBin)
 		checkBytes("RETURNING _score", rScore, []byte{0x01, 0x02})
+		if rOidHex != sOidHex || rWhen != sWhen {
+			t.Fatalf("RETURNING vs streaming parity mismatch: oid=(%q,%q) when=(%q,%q)", rOidHex, sOidHex, rWhen, sWhen)
+		}
 	})
 }

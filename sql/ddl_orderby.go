@@ -316,6 +316,7 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 		return "INTEGER", true
 	case "INTEGER", "INT", "SMALLINT", "BIGINT",
 		"REAL", "FLOAT4", "DOUBLE PRECISION",
+		"NUMERIC", "DECIMAL",
 		"BOOLEAN", "TEXT", "VARCHAR", "CHAR",
 		"JSON", "JSONB", "DATE", "UUID",
 		"TIMESTAMP", "TIMESTAMPTZ",
@@ -343,6 +344,36 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 		}
 	}
 	if strings.HasSuffix(d, ")") {
+		for _, prefix := range []string{"NUMERIC(", "DECIMAL("} {
+			if strings.HasPrefix(d, prefix) {
+				inner := strings.TrimSpace(d[len(prefix) : len(d)-1])
+				parts := strings.Split(inner, ",")
+				if len(parts) == 1 || len(parts) == 2 {
+					valid := true
+					var normParts []string
+					for _, part := range parts {
+						p := strings.TrimSpace(part)
+						if p == "" {
+							valid = false
+							break
+						}
+						for i := 0; i < len(p); i++ {
+							if p[i] < '0' || p[i] > '9' {
+								valid = false
+								break
+							}
+						}
+						if !valid {
+							break
+						}
+						normParts = append(normParts, p)
+					}
+					if valid {
+						return prefix + strings.Join(normParts, ",") + ")", true
+					}
+				}
+			}
+		}
 		for _, prefix := range []string{"VARCHAR(", "CHAR(", "TIMESTAMP(", "TIMESTAMPTZ("} {
 			if strings.HasPrefix(d, prefix) {
 				inner := strings.TrimSpace(d[len(prefix) : len(d)-1])

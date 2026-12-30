@@ -3204,3 +3204,92 @@ func TestDocAlter_RejectsCommitWhenBackfillDomainReplacedConcurrently(t *testing
 		})
 	}
 }
+
+func TestDocAlter_CoercedDomainValueStoredAndNumericShowCreateRoundTrip(t *testing.T) {
+	// 1. PRRT_kwDOWSOVKs7KYxof: when ALTER TABLE ADD COLUMN binds a NUMERIC(4,1) domain
+	//    with CHECK (VALUE = 1.2) to an existing document field 1.24, BOTH autocommit and
+	//    transactional ALTER must store the coerced value (1.2) that satisfied the CHECK.
+	for _, inTx := range []bool{false, true} {
+		mode := "autocommit"
+		if inTx {
+			mode = "transactional"
+		}
+		t.Run("coerced_domain_value_"+mode, func(t *testing.T) {
+			mgr, db, cleanup := openDocAlterTestDB(t, false)
+			defer cleanup()
+			ctx := context.Background()
+
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN num41_eq12 AS NUMERIC(4,1) CHECK (VALUE = 1.2)`); err != nil {
+				t.Fatalf("CREATE DOMAIN num41_eq12: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE t_dom_coerce (id INT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+				t.Fatalf("CREATE TABLE t_dom_coerce: %v", err)
+			}
+			col, err := mgr.OpenCollection("t_dom_coerce")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			if _, err := col.Insert([]byte("r1"), []byte(`{"id":1,"amt":1.24}`)); err != nil {
+				t.Fatalf("Insert raw doc with amt=1.24: %v", err)
+			}
+
+			if inTx {
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `ALTER TABLE t_dom_coerce ADD COLUMN amt num41_eq12`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("tx ALTER ADD COLUMN amt: %v", err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatalf("tx Commit: %v", err)
+				}
+			} else {
+				if _, err := db.ExecContext(ctx, `ALTER TABLE t_dom_coerce ADD COLUMN amt num41_eq12`); err != nil {
+					t.Fatalf("autocommit ALTER ADD COLUMN amt: %v", err)
+				}
+			}
+
+			var got float64
+			if err := db.QueryRowContext(ctx, `SELECT amt FROM t_dom_coerce WHERE id = 1`).Scan(&got); err != nil {
+				t.Fatalf("SELECT amt: %v", err)
+			}
+			if got != 1.2 {
+				t.Fatalf("stored amt after %s ALTER = %v, want coerced 1.2", mode, got)
+			}
+		})
+	}
+
+	// 2. PRRT_kwDOWSOVKs7KYxoj: preserve NUMERIC(p,s) and DECIMAL(p,s) precision/scale
+	//    across CREATE TABLE -> SHOW CREATE TABLE -> replay on ENGINE = document.
+	t.Run("show_create_numeric_and_decimal_roundtrip", func(t *testing.T) {
+		_, db, cleanup := openDocAlterTestDB(t, false)
+		defer cleanup()
+		ctx := context.Background()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE t_num_rt (id INT PRIMARY KEY, n NUMERIC(8,2), d DECIMAL(6,1)) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE t_num_rt: %v", err)
+		}
+		var tblName, showDDL string
+		if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE t_num_rt`).Scan(&tblName, &showDDL); err != nil {
+			t.Fatalf("SHOW CREATE TABLE t_num_rt: %v", err)
+		}
+		if !strings.Contains(showDDL, "NUMERIC(8,2)") || !strings.Contains(showDDL, "DECIMAL(6,1)") {
+			t.Fatalf("SHOW CREATE TABLE lost NUMERIC/DECIMAL modifiers: %s", showDDL)
+		}
+		if _, err := db.ExecContext(ctx, `DROP TABLE t_num_rt`); err != nil {
+			t.Fatalf("DROP TABLE t_num_rt: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, showDDL); err != nil {
+			t.Fatalf("replay SHOW CREATE TABLE DDL (%s): %v", showDDL, err)
+		}
+		var tblName2, showDDL2 string
+		if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE t_num_rt`).Scan(&tblName2, &showDDL2); err != nil {
+			t.Fatalf("second SHOW CREATE TABLE t_num_rt: %v", err)
+		}
+		if showDDL2 != showDDL {
+			t.Fatalf("SHOW CREATE round-trip mismatch:\n first: %s\nsecond: %s", showDDL, showDDL2)
+		}
+	})
+}

@@ -6555,7 +6555,80 @@ func extractExistingDocFieldForAlter(
 	return out[0], true, envDoc, nil
 }
 
+func alterDomainValuesIdentical(a, b query.Value) bool {
+	if a.IsNullOrMissing() && b.IsNullOrMissing() {
+		return true
+	}
+	if a.IsNullOrMissing() || b.IsNullOrMissing() {
+		return false
+	}
+	if a.Kind != b.Kind {
+		// Compare exact numeric equivalence across Int64/Uint64/Float64 without lossy coercion.
+		if (a.Kind == query.KindInt64 || a.Kind == query.KindUint64 || a.Kind == query.KindFloat64) &&
+			(b.Kind == query.KindInt64 || b.Kind == query.KindUint64 || b.Kind == query.KindFloat64) {
+			return query.ValuesEqualForGroup(a, b, query.NullSemanticsSQL)
+		}
+		return false
+	}
+	switch a.Kind {
+	case query.KindBool:
+		return a.Bool == b.Bool
+	case query.KindInt64, query.KindDateTime:
+		return a.I64 == b.I64
+	case query.KindUint64:
+		return a.U64 == b.U64
+	case query.KindFloat64:
+		return a.F64 == b.F64
+	case query.KindString, query.KindBytes, query.KindObjectID:
+		return bytes.Equal(a.Bytes, b.Bytes)
+	case query.KindArray:
+		if len(a.Elems) != len(b.Elems) {
+			return false
+		}
+		for i := range a.Elems {
+			if !alterDomainValuesIdentical(a.Elems[i], b.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	case query.KindObject:
+		if len(a.Elems) != len(b.Elems) {
+			return false
+		}
+		for i := range a.Elems {
+			if !alterDomainValuesIdentical(a.Elems[i], b.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	default:
+		return query.ValuesEqualForGroup(a, b, query.NullSemanticsSQL)
+	}
+}
+
 func validateExistingAlterDocFieldValue(
+	ctx context.Context,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
+	val query.Value,
+) (query.Value, bool, error) {
+	if err := validateExistingAlterDocFieldValueBase(ctx, colDef, mc, colUT, val); err != nil {
+		return query.Value{}, false, err
+	}
+	if !val.IsNullOrMissing() && colUT != nil && colUT.Kind == UserTypeDomain {
+		castVal, err := evalUserTypeCastValueContext(ctx, val, colUT)
+		if err != nil {
+			return query.Value{}, false, err
+		}
+		if !alterDomainValuesIdentical(val, castVal) {
+			return castVal, true, nil
+		}
+	}
+	return query.Value{}, false, nil
+}
+
+func validateExistingAlterDocFieldValueBase(
 	ctx context.Context,
 	colDef ColumnDef,
 	mc mappedSQLColumnType,
@@ -6686,11 +6759,6 @@ func validateExistingAlterDocFieldValue(
 			if rv.IsNull {
 				return fmt.Errorf("treedb/sql: column %q incompatible existing value of kind %s", rowCol.Name, val.Kind)
 			}
-		}
-	}
-	if colUT != nil && colUT.Kind == UserTypeDomain {
-		if _, err := evalUserTypeCastValueContext(ctx, val, colUT); err != nil {
-			return err
 		}
 	}
 	return nil
@@ -6931,8 +6999,14 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 			existingFound = exists
 			envDoc = env
 			if exists {
-				if err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal); err != nil {
+				coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
+				if err != nil {
 					return err
+				}
+				if needsWrite {
+					rowHasDefault = true
+					rowDefaultVal = coercedVal
+					existingFound = false
 				}
 			} else if evalDefault != nil {
 				dv, evalErr := evalDefault()

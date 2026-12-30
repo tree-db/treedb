@@ -3327,8 +3327,17 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 			return false, exErr
 		}
 		if exists {
-			if err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal); err != nil {
+			coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
+			if err != nil {
 				return false, err
+			}
+			if needsWrite {
+				patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, coercedVal, baseDoc, envDoc)
+				if pErr != nil {
+					return false, pErr
+				}
+				changedRecs = append(changedRecs, collections.DocumentRecord{ID: rec.ID, Document: patched})
+				return true, nil
 			}
 			// Preserve existing field verbatim without retaining a copy or
 			// evaluating/applying default.

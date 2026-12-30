@@ -430,6 +430,7 @@ type changeEventDraft struct {
 	documentFormat DocumentFormat
 	privateStaging bool
 	verifiedPublic bool
+	requiresRLS    bool
 }
 
 func (c *Collection) isPrivateStagingHandle() bool {
@@ -956,7 +957,9 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 	}
 
 	rlsPrincipal, rlsHasPrinc := PrincipalFromContext(ctx)
-	if m.rlsEnabledForScope(opts.Collection, opts.CollectionPrefix) {
+	if m.rlsEnabledForScope(opts.Collection, opts.CollectionPrefix) ||
+		hasDBSwapBackupRLSForScopeExcluding(m.rawBackendDB(), opts.Collection, opts.CollectionPrefix, nil) ||
+		m.hasPersistedRequiresRLSForScope(opts.Collection, opts.CollectionPrefix) {
 		if !rlsHasPrinc || (!rlsPrincipal.AllowBypass && len(rlsPrincipal.EffectiveTenantIDs()) == 0) {
 			return nil, ErrRLSMissingPrincipal
 		}
@@ -1769,24 +1772,29 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 			priorCopy = bytes.Clone(d.priorDocument)
 		}
 		var capturedRLS *RLSPolicy
+		var capturedUnrestorable bool
 		if m.hasAnyRLSEnabled() {
 			if p := m.CollectionRLSPolicy(d.collection); p.Enabled {
 				pCopy := p
 				capturedRLS = &pCopy
 			}
 		}
+		if capturedRLS == nil && (d.requiresRLS || hasDBSwapBackupRLSForScopeExcluding(m.rawBackendDB(), d.collection, "", nil)) {
+			capturedUnrestorable = true
+		}
 		ev := ChangeEvent{
-			Token:             tok,
-			OperationType:     d.op,
-			Collection:        d.collection,
-			ToCollection:      d.toCollection,
-			DocumentID:        idCopy,
-			FullDocument:      docCopy,
-			PriorDocument:     priorCopy,
-			DocumentFormat:    d.documentFormat,
-			ClusterTime:       now,
-			CommittedLSN:      lsn,
-			capturedRLSPolicy: capturedRLS,
+			Token:                   tok,
+			OperationType:           d.op,
+			Collection:              d.collection,
+			ToCollection:            d.toCollection,
+			DocumentID:              idCopy,
+			FullDocument:            docCopy,
+			PriorDocument:           priorCopy,
+			DocumentFormat:          d.documentFormat,
+			ClusterTime:             now,
+			CommittedLSN:            lsn,
+			capturedRLSPolicy:       capturedRLS,
+			capturedRLSUnrestorable: capturedUnrestorable,
 		}
 		emitted[i] = ev
 		hub.lastToken = tok
@@ -2089,6 +2097,11 @@ func (c *Collection) emitChangeEvents(drafts []changeEventDraft) {
 	if c == nil || c.isPrivateStagingHandle() || !c.manager.changeStreamEnabled() || len(drafts) == 0 {
 		return
 	}
+	if c.currentMeta().RequiresRLS {
+		for i := range drafts {
+			drafts[i].requiresRLS = true
+		}
+	}
 	c.manager.emitChangeEvents(drafts)
 }
 
@@ -2104,7 +2117,17 @@ func (c *Collection) emitChangeEventWithPrior(op ChangeOperationType, docID, pri
 	if c.isPrivateStagingHandle() {
 		return
 	}
-	c.manager.emitChangeEventWithPrior(op, c.name, docID, priorDoc, fullDoc, format)
+	var single [1]changeEventDraft
+	single[0] = changeEventDraft{
+		op:             op,
+		collection:     c.name,
+		docID:          docID,
+		fullDocument:   fullDoc,
+		priorDocument:  priorDoc,
+		documentFormat: format,
+		requiresRLS:    c.currentMeta().RequiresRLS,
+	}
+	c.manager.emitChangeEvents(single[:])
 }
 
 func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents [][]byte) {
@@ -2122,6 +2145,7 @@ func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents 
 		ids = inputIDs
 	}
 	format := c.currentDocumentFormat()
+	reqRLS := c.currentMeta().RequiresRLS
 	drafts := make([]changeEventDraft, len(documents))
 	for i := range documents {
 		var id []byte
@@ -2134,6 +2158,7 @@ func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents 
 			docID:          id,
 			fullDocument:   documents[i],
 			documentFormat: format,
+			requiresRLS:    reqRLS,
 		}
 	}
 	c.manager.emitChangeEvents(drafts)
@@ -2148,6 +2173,7 @@ func (c *Collection) emitDeleteBatchChangeEventsWithPriors(ids [][]byte, priors 
 		return
 	}
 	format := c.currentDocumentFormat()
+	reqRLS := c.currentMeta().RequiresRLS
 	drafts := make([]changeEventDraft, len(ids))
 	for i, id := range ids {
 		var prior []byte
@@ -2160,6 +2186,7 @@ func (c *Collection) emitDeleteBatchChangeEventsWithPriors(ids [][]byte, priors 
 			docID:          id,
 			priorDocument:  prior,
 			documentFormat: format,
+			requiresRLS:    reqRLS,
 		}
 	}
 	c.manager.emitChangeEvents(drafts)

@@ -7500,6 +7500,44 @@ func TestAutoreview6563692057_BackupRLSExplicitDisableAndLeaseRebind(t *testing.
 		t.Fatalf("sibling m2 lost shared backup RLS policy after m1 explicit disable")
 	}
 
+	// Codex P1 PRRT_kwDOWSOVKs7KjSv4: Explicitly disabling rls_bak on m1 must
+	// STILL fail closed on Watch (unauthenticated returns ErrRLSMissingPrincipal)
+	// and mark bypass-written events as capturedRLSUnrestorable so non-bypass
+	// watchers never see the payload while bypass watchers still receive it.
+	if _, wErr := m1.Watch(context.Background(), WatchOptions{Collection: "rls_bak", BufferSize: 8}); !errors.Is(wErr, ErrRLSMissingPrincipal) {
+		t.Fatalf("unauthenticated Watch on explicitly disabled RequiresRLS backup err = %v, want ErrRLSMissingPrincipal", wErr)
+	}
+	tenantCtx := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	bypassCtx := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+	bakColFromM2, err := m2.OpenCollection("rls_bak")
+	if err != nil {
+		t.Fatalf("m2.OpenCollection(rls_bak): %v", err)
+	}
+	wTenant, err := m1.Watch(tenantCtx, WatchOptions{Collection: "rls_bak", BufferSize: 8})
+	if err != nil {
+		t.Fatalf("m1.Watch(tenantCtx): %v", err)
+	}
+	defer func() { _ = wTenant.Close() }()
+	wBypass, err := m1.Watch(bypassCtx, WatchOptions{Collection: "rls_bak", BufferSize: 8})
+	if err != nil {
+		t.Fatalf("m1.Watch(bypassCtx): %v", err)
+	}
+	defer func() { _ = wBypass.Close() }()
+	// Perform a bypass write through a previously opened handle on m1's DB.
+	bakColOnM1 := &Collection{db: db, manager: m1, name: "rls_bak"}
+	bakColOnM1.setMetaPtr(bakColFromM2.meta.Load())
+	bakColOnM1.emitChangeEventWithPrior(ChangeOpInsert, []byte("secret1"), nil, []byte(`{"tenant":"t1","secret":"classified"}`), DocumentFormatJSON)
+	ev, ok, tErr := wBypass.TryNext()
+	if tErr != nil || !ok {
+		t.Fatalf("bypass watcher TryNext = (ok=%v, err=%v), want (true, nil)", ok, tErr)
+	}
+	if !ev.capturedRLSUnrestorable {
+		t.Fatalf("bypass watcher event missing capturedRLSUnrestorable=true")
+	}
+	if leaked, hasLeaked, tErr := wTenant.TryNext(); tErr != nil || hasLeaked {
+		t.Fatalf("non-bypass watcher unexpectedly received RequiresRLS event: (has=%v, err=%v, ev=%+v)", hasLeaked, tErr, leaked)
+	}
+
 	// 2. PRRT_kwDOWSOVKs7KjD9G: Rebinding a staging lease to a disabled policy
 	//    after an enabled one must clear BOTH local and backend entries while
 	//    preserving restoration state on lease release.

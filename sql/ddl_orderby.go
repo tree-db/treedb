@@ -429,16 +429,18 @@ func formatShowCreateRowColumnDefWithOptionsAndUserType(col collections.RowColum
 		if dim := vectorDimsByCol[col.Name]; dim > 0 {
 			typeStr = fmt.Sprintf("VECTOR(%d)", dim)
 		}
-	} else if preserveDeclaredType && col.ArrayElementType == "" && col.DeclaredType != "" {
+	} else if col.ArrayElementType == "" && col.DeclaredType != "" {
 		if preserved, ok := formatPreservedShowCreateDeclaredType(col.DeclaredType); ok {
-			typeStr = preserved
-		}
-	} else if col.Type == collections.RowColString && col.ArrayElementType == "" && col.DeclaredType != "" {
-		d := strings.ToUpper(strings.TrimSpace(col.DeclaredType))
-		if d == "DATE" || d == "UUID" ||
-			d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
-			d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(") {
-			typeStr = d
+			if preserveDeclaredType {
+				typeStr = preserved
+			} else if col.Type == collections.RowColString && (preserved == "DATE" || preserved == "UUID" ||
+				preserved == "TIMESTAMP" || strings.HasPrefix(preserved, "TIMESTAMP(") ||
+				preserved == "TIMESTAMPTZ" || strings.HasPrefix(preserved, "TIMESTAMPTZ(")) {
+				typeStr = preserved
+			} else if preserved == "NUMERIC" || preserved == "DECIMAL" ||
+				strings.HasPrefix(preserved, "NUMERIC(") || strings.HasPrefix(preserved, "DECIMAL(") {
+				typeStr = preserved
+			}
 		}
 	}
 	def := quoteShowCreateIdent(col.Name) + " " + typeStr
@@ -572,11 +574,14 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 			if ut := colUserTypes[field.Name]; ut != "" {
 				typeStr = formatShowCreateUserTypeName(ut)
 			} else if rawDecl := declaredByCol[field.Name]; rawDecl != "" {
-				d := strings.ToUpper(strings.TrimSpace(rawDecl))
-				if d == "DATE" || d == "UUID" ||
-					d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
-					d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(") {
-					typeStr = d
+				if preserved, ok := formatPreservedShowCreateDeclaredType(rawDecl); ok {
+					if preserved == "DATE" || preserved == "UUID" ||
+						preserved == "TIMESTAMP" || strings.HasPrefix(preserved, "TIMESTAMP(") ||
+						preserved == "TIMESTAMPTZ" || strings.HasPrefix(preserved, "TIMESTAMPTZ(") ||
+						preserved == "NUMERIC" || preserved == "DECIMAL" ||
+						strings.HasPrefix(preserved, "NUMERIC(") || strings.HasPrefix(preserved, "DECIMAL(") {
+						typeStr = preserved
+					}
 				}
 			}
 			def := quoteShowCreateIdent(field.Name) + " " + typeStr

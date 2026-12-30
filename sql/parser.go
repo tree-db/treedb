@@ -6473,6 +6473,21 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 	return p.parseSQLColumnTypeWithDeclaration(nil)
 }
 
+func isBuiltinSQLColumnTypeName(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "VECTOR", "INT", "INT2", "INT4", "INT8", "INTEGER", "SMALLINT", "BIGINT",
+		"SERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "SMALLSERIAL", "BIGSERIAL",
+		"FLOAT", "FLOAT4", "FLOAT8", "FLOAT32", "FLOAT64", "REAL", "DOUBLE",
+		"NUMERIC", "DECIMAL", "BOOL", "BOOLEAN",
+		"TEXT", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "BIT", "VARBIT",
+		"BYTEA", "BLOB", "BYTES", "BINARY",
+		"JSON", "JSONB", "DATE", "UUID", "TIME", "TIMETZ", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL":
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string, int, error) {
 	rawType, err := p.expectIdent()
 	if err != nil {
@@ -6484,7 +6499,8 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		if err != nil {
 			return "", 0, err
 		}
-		if strings.EqualFold(rawType, "pg_catalog") {
+		if strings.EqualFold(rawType, "pg_catalog") ||
+			(strings.EqualFold(rawType, "public") && isBuiltinSQLColumnTypeName(second)) {
 			rawType = second
 		} else {
 			rawType = rawType + "." + second

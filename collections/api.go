@@ -6171,6 +6171,59 @@ func (m *CollectionManager) listPrivateStagingCatalogEntries() ([]privateStaging
 	return out, nil
 }
 
+func (m *CollectionManager) hasPersistedRequiresRLSForScope(exact, scopePrefix string) bool {
+	if m == nil || m.initializationError != nil || m.isClosing() {
+		return false
+	}
+	if m.nativeJSON != nil {
+		return m.nativeJSON.hasPersistedRequiresRLSForScope(exact, scopePrefix)
+	}
+	if m.db == nil {
+		return false
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return false
+	}
+	snap.MarkForegroundRead()
+	defer func() { _ = snap.Close() }()
+	state, ok := snap.StateToken()
+	if !ok || state.SystemRootPageID == 0 {
+		return false
+	}
+	if exact != "" {
+		raw, err := snap.GetAppendAtRoot(state.SystemRootPageID, []byte(systemCollectionMetaPrefix+exact), nil)
+		if err != nil || len(raw) == 0 {
+			return false
+		}
+		meta, decErr := decodeCollectionMeta(raw)
+		return decErr == nil && meta.RequiresRLS
+	}
+	prefix := []byte(systemCollectionMetaPrefix)
+	it, err := snap.IteratorAtRootWithOptions(state.SystemRootPageID, prefix, prefixEnd(prefix), backenddb.IteratorOptions{IncludeTombstones: true})
+	if err != nil {
+		return false
+	}
+	defer func() { _ = it.Close() }()
+	var valBuf []byte
+	for it.Valid() {
+		key := it.UnsafeKey()
+		if !bytes.HasPrefix(key, prefix) {
+			break
+		}
+		if !it.IsDeleted() {
+			valBuf = it.ValueCopy(valBuf[:0])
+			if meta, decErr := decodeCollectionMeta(valBuf); decErr == nil && meta.RequiresRLS && !meta.PrivateStaging {
+				if scopePrefix == "" || strings.HasPrefix(meta.Name, scopePrefix) {
+					return true
+				}
+			}
+		}
+		it.Next()
+	}
+	return false
+}
+
 // reclaimAbandonedPrivateStagingCollections drops persisted PrivateStaging
 // collections (unconsumed ALTER replacements or SQL-owned ALTER backups) that
 // have no live in-memory lease on this database. Each drop is incarnation- and

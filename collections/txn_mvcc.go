@@ -13398,6 +13398,7 @@ func (tx *Transaction) buildChangeStreamDraftsLocked(colName string, rebaseOutco
 	if format == "" {
 		format = DocumentFormatJSON
 	}
+	reqRLS := st.meta.RequiresRLS || (st.col != nil && st.col.currentMeta().RequiresRLS)
 	drafts := make([]changeEventDraft, 0, len(keys))
 	for _, k := range keys {
 		w := st.writes[k]
@@ -13433,6 +13434,7 @@ func (tx *Transaction) buildChangeStreamDraftsLocked(colName string, rebaseOutco
 				fullDocument:   w.document,
 				priorDocument:  priorDoc,
 				documentFormat: format,
+				requiresRLS:    reqRLS,
 			})
 		case txnOpDelete:
 			if existed {
@@ -13441,6 +13443,7 @@ func (tx *Transaction) buildChangeStreamDraftsLocked(colName string, rebaseOutco
 					collection:     colName,
 					docID:          w.docID,
 					documentFormat: format,
+					requiresRLS:    reqRLS,
 				})
 			}
 		}

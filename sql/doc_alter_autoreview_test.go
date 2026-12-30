@@ -4201,3 +4201,67 @@ func TestAutoreview6562586012_BSONExactJSONDefaultsStreamingAlterAndJSONNullDoma
 		_ = txFail.Rollback()
 	})
 }
+
+func TestAutoreview6563887100_PublicBuiltinTypesAndShowCreateNumericReplay(t *testing.T) {
+	ctx := context.Background()
+	db, _ := openCachedLeafLogSQLDB(t)
+
+	// 1. PRRT_kwDOWSOVKs7Kjbpy: public-qualified built-in types like public.vector(3)
+	//    and public.numeric(10,2) parse with their modifiers cleanly.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar_pub_vec (id INT, emb public.vector(3), amt public.numeric(10,2)) ENGINE = column`); err != nil {
+		t.Fatalf("CREATE TABLE with public.vector(3) and public.numeric(10,2): %v", err)
+	}
+
+	// 2. Cross-file 1 & 2: SHOW CREATE TABLE preserves NUMERIC / DECIMAL (bare and
+	//    precision/scale) on BOTH row tables AND ENGINE = column tables, and
+	//    replaying the emitted DDL preserves the logical numeric type.
+	for _, tc := range []struct {
+		name      string
+		ddl       string
+		replayTbl string
+		wantSubs  []string
+	}{
+		{
+			name:      "row_table_numeric_decimal",
+			ddl:       `CREATE TABLE ar_sc_row_num (id BIGINT PRIMARY KEY, a NUMERIC, b DECIMAL(12,4)) ENGINE = row`,
+			replayTbl: "ar_sc_row_num_replay",
+			wantSubs:  []string{"NUMERIC", "DECIMAL(12,4)"},
+		},
+		{
+			name:      "column_table_numeric_decimal",
+			ddl:       `CREATE TABLE ar_sc_col_num (id BIGINT, a NUMERIC, b DECIMAL(12,4)) ENGINE = column`,
+			replayTbl: "ar_sc_col_num_replay",
+			wantSubs:  []string{"NUMERIC", "DECIMAL(12,4)"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, tc.ddl); err != nil {
+				t.Fatalf("create %s: %v", tc.name, err)
+			}
+			var tbl, createSQL string
+			srcTbl := strings.TrimSuffix(tc.replayTbl, "_replay")
+			if err := db.QueryRowContext(ctx, "SHOW CREATE TABLE "+srcTbl).Scan(&tbl, &createSQL); err != nil {
+				t.Fatalf("SHOW CREATE TABLE %s: %v", srcTbl, err)
+			}
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(createSQL, sub) {
+					t.Fatalf("SHOW CREATE TABLE %s = %q, missing %q", srcTbl, createSQL, sub)
+				}
+			}
+			// Replay emitted DDL under a new table name and verify SHOW CREATE matches.
+			replayDDL := strings.Replace(createSQL, srcTbl, tc.replayTbl, 1)
+			if _, err := db.ExecContext(ctx, replayDDL); err != nil {
+				t.Fatalf("replay DDL (%s): %v", replayDDL, err)
+			}
+			var rTbl, rSQL string
+			if err := db.QueryRowContext(ctx, "SHOW CREATE TABLE "+tc.replayTbl).Scan(&rTbl, &rSQL); err != nil {
+				t.Fatalf("SHOW CREATE TABLE %s: %v", tc.replayTbl, err)
+			}
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(rSQL, sub) {
+					t.Fatalf("replayed SHOW CREATE TABLE %s = %q, missing %q", tc.replayTbl, rSQL, sub)
+				}
+			}
+		})
+	}
+}

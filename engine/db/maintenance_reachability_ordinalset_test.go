@@ -120,3 +120,64 @@ func BenchmarkMaintenanceReachabilityMultiRootUnion(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkMaintenanceReachabilityPerRootMapBuild(b *testing.B) {
+	const (
+		numRoots       = 64
+		segsPerRoot    = 512
+		leafLaneBitU32 = uint32(1) << 31
+	)
+	streams := make([][]uint32, numRoots)
+	for r := 0; r < numRoots; r++ {
+		ids := make([]uint32, segsPerRoot*2)
+		for s := 0; s < segsPerRoot; s++ {
+			id := uint32((r*13 + s) & 0x3fff)
+			if s&1 == 1 {
+				id |= leafLaneBitU32
+			}
+			// Include duplicate arrivals to mirror real leaf/vlog page walks.
+			ids[s*2] = id
+			ids[s*2+1] = id
+		}
+		streams[r] = ids
+	}
+
+	b.Run("DirectMapAccumulator", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			out := make([]map[uint32]struct{}, numRoots)
+			for r := 0; r < numRoots; r++ {
+				m := make(map[uint32]struct{})
+				for _, id := range streams[r] {
+					m[id] = struct{}{}
+				}
+				out[r] = m
+			}
+			if len(out[0]) == 0 {
+				b.Fatal("empty")
+			}
+		}
+	})
+
+	b.Run("OrdinalSetAddToMapReset", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			out := make([]map[uint32]struct{}, numRoots)
+			var rs u32SegmentSet
+			for r := 0; r < numRoots; r++ {
+				for _, id := range streams[r] {
+					rs.add(id)
+				}
+				m, err := rs.toMap()
+				if err != nil {
+					b.Fatal(err)
+				}
+				rs.reset()
+				out[r] = m
+			}
+			if len(out[0]) == 0 {
+				b.Fatal("empty")
+			}
+		}
+	})
+}

@@ -225,6 +225,11 @@ func TestPhase2PartitionScaling_AllExecutors(t *testing.T) {
 		if np8, _ := chooseMKParts(192, mem8MiB); np8 != 16 {
 			t.Fatalf("tight 8MiB chooseMKParts(w=192) = %d, want 16 (first-slab footprint 3 MiB <= 4 MiB)", np8)
 		}
+		// 16 workers at 192 KiB has slabBudget = 96 KiB -> 24 first slabs -> must
+		// shrink all the way to 1 partition (16 * 4 KiB = 64 KiB <= 96 KiB).
+		if npTight16, shTight16 := chooseMKParts(16, 192<<10); npTight16 != 1 || shTight16 != 64 {
+			t.Fatalf("tight 192KiB chooseMKParts(w=16) = (%d, %d), want (1, 64)", npTight16, shTight16)
+		}
 
 		for _, w := range []int{1, 4, 8, 16, 64, 128, 192} {
 			np, sh := chooseMKParts(w, mem8MiB)
@@ -823,7 +828,9 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 	t.Run("MultiKey_TightBudget_SerialFlushFallbackParity", func(t *testing.T) {
 		// Multi-part collection under tight MaxMemoryBytes exercises chooseMKParts
 		// first-slab budget sizing + the serial post-Phase-1 flush guard (when
-		// headroom < 2*totalLocalMem) without losing accuracy or failing under -race.
+		// headroom < worst-case concurrent destination slab reservations) on real
+		// populated fixture keys (Host, Src) and verifies the multikey fast path
+		// completed via serial flush with pending local state.
 		mgrMK, colMK, cleanupMK := openPhase2PartitionTestCollection(t, "p2_mk_tight", 6, 400)
 		defer cleanupMK()
 
@@ -832,14 +839,14 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 			GroupBy: &GroupBySpec{
 				Keys: []NamedExpr{
 					{Name: "h", Expr: Field("Host")},
-					{Name: "r", Expr: Field("Region")},
+					{Name: "src", Expr: Field("Src")},
 				},
 				Aggs: []AggSpec{
 					{Name: "c", Op: AggCountStar},
 					{Name: "s", Op: AggSum, Expr: Field("Metric")},
 				},
 			},
-			OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "h", Desc: false}, {Field: "r", Desc: false}},
+			OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "h", Desc: false}, {Field: "src", Desc: false}},
 			Limit:   40,
 		}
 		refCP, err := Compile(colMK, mgrMK, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 30})
@@ -851,16 +858,27 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 			t.Fatalf("exec ref: %v", err)
 		}
 
-		for _, mem := range []int64{4 << 20, 1 << 20} {
-			cpTight, err := Compile(colMK, mgrMK, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 16, MaxMemoryBytes: mem})
-			if err != nil {
-				t.Fatalf("compile tight (%d): %v", mem, err)
-			}
-			gotRes, err := cpTight.Execute(ctx)
-			if err != nil {
-				t.Fatalf("exec tight (%d): %v", mem, err)
-			}
-			assertRowsExactMatch(t, fmt.Sprintf("MultiKey_Tight_%d", mem), gotRes.Rows, refRes.Rows, true)
+		// With 16 workers and 2 MiB budget, chooseMKParts picks 16 parts (16*16*4KiB = 1 MiB)
+		// and headroom < worstDestBytes across 6 active workers with pending local state,
+		// so the serial post-Phase-1 flush branch runs while staying on the multikey fast path.
+		cpTight, err := Compile(colMK, mgrMK, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 16, MaxMemoryBytes: 2 << 20})
+		if err != nil {
+			t.Fatalf("compile tight: %v", err)
 		}
+		beforeHits := mkGroupByFastExecHits.Load()
+		gotRes, err := cpTight.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec tight: %v", err)
+		}
+		if mkGroupByFastExecHits.Load() <= beforeHits {
+			t.Fatalf("expected tryExecColumnarMultiKeyGroupBy fast path to complete under 2 MiB budget")
+		}
+		if !mkGroupByLastFlushHadPending.Load() {
+			t.Fatalf("expected workers to reach post-Phase-1 flush with pending local state")
+		}
+		if mkGroupByLastFlushWasParallel.Load() {
+			t.Fatalf("expected tight 2 MiB budget to take serial post-Phase-1 flush branch")
+		}
+		assertRowsExactMatch(t, "MultiKey_Tight_2MiB", gotRes.Rows, refRes.Rows, true)
 	})
 }

@@ -66,6 +66,12 @@ const (
 	mkWordSlabLargeWords  = 8192 // 64 KiB
 )
 
+var (
+	mkGroupByFastExecHits          atomic.Int64
+	mkGroupByLastFlushWasParallel  atomic.Bool
+	mkGroupByLastFlushHadPending   atomic.Bool
+)
+
 func chooseMKParts(workers int, maxMem int64) (numParts int, partShift uint) {
 	if workers < 1 {
 		workers = 1
@@ -73,20 +79,13 @@ func chooseMKParts(workers int, maxMem int64) (numParts int, partShift uint) {
 	p1Workers := phase1ScatterWorkers(workers)
 	numParts = phase2TargetParts(workers, mkDefaultParts, mkMaxParts)
 	if maxMem > 0 {
-		// Account for first-slab occupancy (mkSlabSmallCap = 4 KiB per active
-		// worker-partition slot) within maxMem/2 so well-distributed workloads
-		// that touch every slot stay on the fast path without exhausting maxMem.
-		// On tight budgets (< 4 KiB * p1Workers * 16), shrink down to 16 or 1.
+		// Account for actual first-slab occupancy (mkSlabSmallCap = 4 KiB per
+		// active worker-partition slot) within maxMem/2 so well-distributed
+		// workloads stay on the fast path without exhausting maxMem; keep halving
+		// all the way down to 1 under tight budgets (e.g. 16 workers at 192 KiB).
 		slabBudget := maxMem / 2
-		for numParts > 16 && int64(p1Workers)*int64(numParts) > slabBudget/mkSlabSmallCap {
+		for numParts > 1 && int64(p1Workers)*int64(numParts) > slabBudget/mkSlabSmallCap {
 			numParts >>= 1
-		}
-		if int64(p1Workers)*int64(numParts) > slabBudget/mkSlabSmallCap {
-			if int64(p1Workers)*16 > slabBudget/256 {
-				numParts = 1
-			} else {
-				numParts = 16
-			}
 		}
 	}
 	partShift = uint(64 - bits.TrailingZeros(uint(numParts)))
@@ -7661,25 +7660,61 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 	}
 	// Parallelize post-Phase-1 flush when memory is unbounded or headroom
-	// comfortably covers concurrent destination-slab reservations before source
-	// local tables are released; under tight finite budgets, flush serially so
-	// each worker releases its local table before the next worker allocates slabs.
+	// conservatively covers worst-case concurrent destination-slab reservations
+	// (including local-table payloads, word-to-byte drains, and untouched
+	// partition first slabs) before source local tables are released; under
+	// tighter finite budgets, flush serially so each worker releases its local
+	// table before the next worker allocates destination slabs.
 	canParallelFlush := len(activeWorkers) > 1
-	if canParallelFlush && maxMem > 0 {
-		var totalLocalMem int64
-		for _, ws := range activeWorkers {
-			if ws.wordLocal != nil {
-				totalLocalMem += ws.wordLocal.accounted
-			}
-			if ws.local != nil {
-				totalLocalMem += ws.local.accounted
+	hadPendingLocal := false
+	var worstDestBytes int64
+	for _, ws := range activeWorkers {
+		workerHasWork := false
+		if ws.wordLocal != nil && ws.wordLocal.accounted > 0 {
+			worstDestBytes += ws.wordLocal.accounted * 2
+			workerHasWork = true
+			hadPendingLocal = true
+		}
+		if ws.local != nil && ws.local.accounted > 0 {
+			worstDestBytes += ws.local.accounted * 2
+			workerHasWork = true
+			hadPendingLocal = true
+		}
+		if !wordModePhase2 && planWordCapable {
+			for p := 0; p < numParts; p++ {
+				if ws.wordParts[p].accounted > 0 {
+					worstDestBytes += ws.wordParts[p].accounted * 2
+					workerHasWork = true
+				}
 			}
 		}
+		if workerHasWork && maxMem > 0 {
+			if wordModePhase2 {
+				for p := 0; p < numParts; p++ {
+					if ws.wordParts[p].cur == nil {
+						worstDestBytes += mkWordSlabSmallWords * 8
+					}
+					if ws.wordParts[p].curSingle == nil {
+						worstDestBytes += mkWordSlabSmallWords * 8
+					}
+				}
+			} else {
+				for p := 0; p < numParts; p++ {
+					if ws.parts[p].cur == nil {
+						worstDestBytes += mkSlabSmallCap
+					}
+				}
+			}
+		}
+	}
+	if canParallelFlush && maxMem > 0 {
 		headroom := maxMem - curMem.Load()
-		if headroom <= 0 || headroom < totalLocalMem*2 {
+		if headroom <= 0 || headroom < worstDestBytes {
 			canParallelFlush = false
 		}
 	}
+	mkGroupByLastFlushHadPending.Store(hadPendingLocal)
+	mkGroupByLastFlushWasParallel.Store(canParallelFlush)
 	if !canParallelFlush {
 		for _, ws := range activeWorkers {
 			flushWorker(ws)
@@ -7703,6 +7738,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	if flushFallback.Load() {
 		return nil, false, nil
 	}
+	mkGroupByFastExecHits.Add(1)
 	if wordModePhase2 {
 		for _, ws := range activeWorkers {
 			for p := 0; p < numParts; p++ {

@@ -317,7 +317,7 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 	case "INTEGER", "INT", "SMALLINT", "BIGINT",
 		"REAL", "FLOAT4", "DOUBLE PRECISION",
 		"NUMERIC", "DECIMAL",
-		"BOOLEAN", "TEXT", "VARCHAR", "CHAR",
+		"BOOLEAN", "TEXT", "VARCHAR", "CHAR", "BIT", "VARBIT",
 		"JSON", "JSONB", "DATE", "UUID",
 		"TIMESTAMP", "TIMESTAMPTZ",
 		"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE":
@@ -374,7 +374,7 @@ func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
 				}
 			}
 		}
-		for _, prefix := range []string{"VARCHAR(", "CHAR(", "TIMESTAMP(", "TIMESTAMPTZ("} {
+		for _, prefix := range []string{"VARCHAR(", "CHAR(", "BIT(", "VARBIT(", "TIMESTAMP(", "TIMESTAMPTZ("} {
 			if strings.HasPrefix(d, prefix) {
 				inner := strings.TrimSpace(d[len(prefix) : len(d)-1])
 				if inner != "" {
@@ -563,6 +563,24 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 			colDefs = append(colDefs, fb.String())
 		}
 		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
+	} else if meta.Options.RowSchema == nil && collections.InferCollectionEngine(meta) == collections.EngineDocument &&
+		len(documentDeclaredAndConstrainedColumns(meta)) > 0 {
+		orderedCols := documentDeclaredAndConstrainedColumns(meta)
+		var dcByName map[string]collections.DocumentColumnConstraint
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			dcByName = make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				dcByName[cc.Name] = cc
+			}
+		}
+		for _, colName := range orderedCols {
+			if cc, ok := dcByName[colName]; ok {
+				colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptionsAndUserType(cc.ToRowColumnDef(), vectorDimsByCol, true, colUserTypes[colName]))
+			} else if ut := colUserTypes[colName]; ut != "" {
+				colDefs = append(colDefs, quoteShowCreateIdent(colName)+" "+formatShowCreateUserTypeName(ut))
+			}
+		}
+		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
 	} else if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
 		for _, cc := range meta.Options.DocumentConstraints.Columns {
 			colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptionsAndUserType(cc.ToRowColumnDef(), vectorDimsByCol, true, colUserTypes[cc.Name]))
@@ -663,15 +681,35 @@ func execShowCreateTableInTx(ctx context.Context, mgr *collections.CollectionMan
 	return execShowCreateTableInTxWithDefault(ctx, mgr, tx, table, collections.CompressionBalanceAuto)
 }
 
-func validateShowCreateTableSupported(meta collections.CollectionMeta) error {
-	if meta.Options.RowSchema == nil &&
-		(meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0) &&
-		collections.InferCollectionEngine(meta) == collections.EngineDocument {
-		for _, idx := range meta.Indexes {
-			if idx.Constraint && idx.Unique {
-				return &SQLStateError{
-					Code:    "0A000",
-					Message: fmt.Sprintf("SHOW CREATE TABLE does not yet support ENGINE = document table %q with UNIQUE constraints (column SQL types are not persisted)", meta.Name),
+func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTypes map[string]string) error {
+	if meta.Options.RowSchema == nil && collections.InferCollectionEngine(meta) == collections.EngineDocument {
+		orderedCols := documentDeclaredAndConstrainedColumns(meta)
+		var dcByName map[string]struct{}
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			dcByName = make(map[string]struct{}, len(meta.Options.DocumentConstraints.Columns))
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				dcByName[cc.Name] = struct{}{}
+			}
+		}
+		for _, colName := range orderedCols {
+			if _, ok := dcByName[colName]; ok {
+				continue
+			}
+			if colUserTypes != nil && colUserTypes[colName] != "" {
+				continue
+			}
+			return &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("SHOW CREATE TABLE does not support ENGINE = document table %q: column %q has no persisted SQL type metadata", meta.Name, colName),
+			}
+		}
+		if len(dcByName) == 0 {
+			for _, idx := range meta.Indexes {
+				if idx.Constraint && idx.Unique {
+					return &SQLStateError{
+						Code:    "0A000",
+						Message: fmt.Sprintf("SHOW CREATE TABLE does not yet support ENGINE = document table %q with UNIQUE constraints (column SQL types are not persisted)", meta.Name),
+					}
 				}
 			}
 		}
@@ -719,10 +757,10 @@ func execShowCreateTableInTxWithDefaultAndTypes(ctx context.Context, mgr *collec
 			if st.StagedDropped {
 				return nil, fmt.Errorf("treedb/sql: table %q does not exist", table)
 			}
-			if err := validateShowCreateTableSupported(st.Meta); err != nil {
+			colUserTypes := resolveShowCreateColumnUserTypes(mgr, txTypeBindings, st.Meta.Name)
+			if err := validateShowCreateTableSupported(st.Meta, colUserTypes); err != nil {
 				return nil, err
 			}
-			colUserTypes := resolveShowCreateColumnUserTypes(mgr, txTypeBindings, st.Meta.Name)
 			return &showCreateTableRows{
 				table:     st.Meta.Name,
 				createDDL: formatShowCreateTableWithProfileAndDefaultAndTypes(st.Meta, lookupEffectiveTableCompressionProfile(mgr, st.Meta), defaultProfile, colUserTypes),
@@ -748,10 +786,10 @@ func execShowCreateTableWithDefault(ctx context.Context, mgr *collections.Collec
 		return nil, fmt.Errorf("treedb/sql: table %q does not exist: %w", table, err)
 	}
 	meta := col.Meta()
-	if err := validateShowCreateTableSupported(meta); err != nil {
+	colUserTypes := resolveShowCreateColumnUserTypes(mgr, nil, meta.Name)
+	if err := validateShowCreateTableSupported(meta, colUserTypes); err != nil {
 		return nil, err
 	}
-	colUserTypes := resolveShowCreateColumnUserTypes(mgr, nil, meta.Name)
 	return &showCreateTableRows{
 		table:     meta.Name,
 		createDDL: formatShowCreateTableWithProfileAndDefaultAndTypes(meta, lookupEffectiveTableCompressionProfile(mgr, meta), defaultProfile, colUserTypes),

@@ -2849,7 +2849,7 @@ func declaredRowColumnType(typeName, declaredType string) string {
 		return "REAL"
 	case "JSON":
 		return "JSON"
-	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "UUID", "NUMERIC", "DECIMAL":
+	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "UUID", "NUMERIC", "DECIMAL", "BIT", "VARBIT":
 		return t
 	}
 	return ""
@@ -6470,16 +6470,6 @@ func appendDocumentConstraintForAlter(
 			OrderedPrimaryKeyIDs: meta.Options.DocumentConstraints.OrderedPrimaryKeyIDs,
 		}
 	} else if !colDef.Nullable || colDef.AutoIncrement {
-		if len(existingDeclared) > 0 {
-			return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL or SERIAL column %q to legacy ENGINE = document table without document_constraints metadata", colDef.Name)
-		}
-		nextDC = &collections.DocumentConstraints{
-			Columns: []collections.DocumentColumnConstraint{newCol},
-		}
-	} else if len(existingDeclared) == 0 && !isArray {
-		// Initialize DocumentConstraints on the first column added to an
-		// empty zero-column ENGINE = document table so SHOW CREATE and
-		// subsequent ALTERs preserve column type/domain metadata.
 		nextDC = &collections.DocumentConstraints{
 			Columns: []collections.DocumentColumnConstraint{newCol},
 		}

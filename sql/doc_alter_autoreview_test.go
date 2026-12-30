@@ -4473,3 +4473,161 @@ func TestAutoreview6564414176_EmptyDocShowCreateAndTxBindingLookupErrors(t *test
 		t.Fatalf("ar_err_row lost existing ar_err_dom1 binding")
 	}
 }
+
+func TestAutoreview6564706390_DocArrayParityNotNullDomainBackfillBitVarbitAndShowCreateUnion(t *testing.T) {
+	ctx := context.Background()
+	_, db, cleanup := openDocAlterTestDB(t, false)
+	defer cleanup()
+
+	// 1. PRRT_kwDOWSOVKs7Kk-6P: CREATE TABLE t () + ADD COLUMN a INT + ADD COLUMN b INT[]
+	//    matches CREATE TABLE t (a INT, b INT[]) ENGINE = document (no spurious 0A000).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_direct (a INT, b INT[]) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE direct (a INT, b INT[]): %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_alter () ENGINE = document`); err != nil {
+		t.Fatalf("CREATE empty doc: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_alter ADD COLUMN a INT`); err != nil {
+		t.Fatalf("ADD COLUMN a INT: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_alter ADD COLUMN b INT[]`); err != nil {
+		t.Fatalf("ADD COLUMN b INT[] after nullable scalar: %v", err)
+	}
+	// Also verify inside a transaction!
+	txArr, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx txArr: %v", err)
+	}
+	if _, err := txArr.ExecContext(ctx, `CREATE TABLE ar65647_tx_alter () ENGINE = document`); err != nil {
+		_ = txArr.Rollback()
+		t.Fatalf("tx CREATE empty doc: %v", err)
+	}
+	if _, err := txArr.ExecContext(ctx, `ALTER TABLE ar65647_tx_alter ADD COLUMN a INT`); err != nil {
+		_ = txArr.Rollback()
+		t.Fatalf("tx ADD COLUMN a INT: %v", err)
+	}
+	if _, err := txArr.ExecContext(ctx, `ALTER TABLE ar65647_tx_alter ADD COLUMN b INT[]`); err != nil {
+		_ = txArr.Rollback()
+		t.Fatalf("tx ADD COLUMN b INT[] after nullable scalar: %v", err)
+	}
+	if err := txArr.Commit(); err != nil {
+		t.Fatalf("Commit txArr: %v", err)
+	}
+
+	// 2. Cross-file 1: NOT NULL domain-default backfill on metadata-free document tables
+	//    works in both autocommit and transactional paths AND enforces NOT NULL on future writes.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar65647_nn_def AS INT DEFAULT 42`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar65647_nn_def: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		inTx bool
+	}{
+		{name: "autocommit", inTx: false},
+		{name: "transactional", inTx: true},
+	} {
+		tbl := "ar65647_nndef_" + tc.name
+		if _, err := db.ExecContext(ctx, `CREATE TABLE `+tbl+` (a INT) ENGINE = document`); err != nil {
+			t.Fatalf("CREATE %s: %v", tbl, err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO `+tbl+` (a) VALUES (1)`); err != nil {
+			t.Fatalf("INSERT %s: %v", tbl, err)
+		}
+		if tc.inTx {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx %s: %v", tbl, err)
+			}
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE `+tbl+` ADD COLUMN b ar65647_nn_def NOT NULL`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("tx ADD COLUMN b NOT NULL on %s: %v", tbl, err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("Commit %s: %v", tbl, err)
+			}
+		} else {
+			if _, err := db.ExecContext(ctx, `ALTER TABLE `+tbl+` ADD COLUMN b ar65647_nn_def NOT NULL`); err != nil {
+				t.Fatalf("autocommit ADD COLUMN b NOT NULL on %s: %v", tbl, err)
+			}
+		}
+		var gotB int
+		if err := db.QueryRowContext(ctx, `SELECT b FROM `+tbl+` WHERE a = 1`).Scan(&gotB); err != nil || gotB != 42 {
+			t.Fatalf("%s backfilled b = (%d, %v), want (42, nil)", tbl, gotB, err)
+		}
+		// Future write with explicit NULL must be rejected by persisted DocumentConstraints!
+		if _, err := db.ExecContext(ctx, `INSERT INTO `+tbl+` (a, b) VALUES (2, NULL)`); err == nil {
+			t.Fatalf("%s accepted explicit NULL for NOT NULL column b after ALTER", tbl)
+		}
+		// Positional INSERT still sees ordered union (a, b)!
+		if _, err := db.ExecContext(ctx, `INSERT INTO `+tbl+` VALUES (3, 99)`); err != nil {
+			t.Fatalf("%s positional INSERT (3, 99): %v", tbl, err)
+		}
+	}
+
+	// 3. Cross-file 2: BIT, BIT(n), VARBIT, VARBIT(n), BIT VARYING(n) round-trip in SHOW CREATE.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_bits (
+		id INT PRIMARY KEY,
+		b1 BIT,
+		b2 BIT(4),
+		v1 VARBIT,
+		v2 VARBIT(8),
+		v3 BIT VARYING(6)
+	) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_bits: %v", err)
+	}
+	var showTbl, bitDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_bits`).Scan(&showTbl, &bitDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_bits: %v", err)
+	}
+	for _, want := range []string{"b1 BIT", "b2 BIT(4)", "v1 VARBIT", "v2 VARBIT(8)", "v3 VARBIT(6)"} {
+		if !strings.Contains(bitDDL, want) {
+			t.Fatalf("SHOW CREATE TABLE ar65647_bits = %q, missing %q", bitDDL, want)
+		}
+	}
+	replayBitDDL := strings.Replace(bitDDL, "ar65647_bits", "ar65647_bits_replay", 1)
+	if _, err := db.ExecContext(ctx, replayBitDDL); err != nil {
+		t.Fatalf("replay bit DDL (%s): %v", replayBitDDL, err)
+	}
+	var replayBitShow string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_bits_replay`).Scan(&showTbl, &replayBitShow); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_bits_replay: %v", err)
+	}
+	for _, want := range []string{"b1 BIT", "b2 BIT(4)", "v1 VARBIT", "v2 VARBIT(8)", "v3 VARBIT(6)"} {
+		if !strings.Contains(replayBitShow, want) {
+			t.Fatalf("replayed SHOW CREATE TABLE ar65647_bits_replay = %q, missing %q", replayBitShow, want)
+		}
+	}
+
+	// 4. Cross-file 3: SHOW CREATE TABLE renders the ordered union of declared + constrained
+	//    columns when all types are recoverable (including domain-bound declared columns), and
+	//    returns explicit SQLSTATE 0A000 when a declared document column has no persisted type.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN ar65647_union_dom AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar65647_union_dom: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_union_ok (d ar65647_union_dom) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_union_ok: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE ar65647_union_ok ADD COLUMN req INT NOT NULL`); err != nil {
+		t.Fatalf("ALTER ar65647_union_ok ADD COLUMN req INT NOT NULL: %v", err)
+	}
+	var unionDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_union_ok`).Scan(&showTbl, &unionDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_union_ok: %v", err)
+	}
+	if !strings.Contains(unionDDL, "ar65647_union_dom") || !strings.Contains(unionDDL, "req INTEGER NOT NULL") {
+		t.Fatalf("SHOW CREATE TABLE ar65647_union_ok = %q, want both domain d and req INTEGER NOT NULL", unionDDL)
+	}
+	// Table with an unrecoverable plain nullable column returns explicit 0A000 instead of omitting it.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ar65647_unrec (plain INT) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE ar65647_unrec: %v", err)
+	}
+	var tmpDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE ar65647_unrec`).Scan(&showTbl, &tmpDDL); err == nil {
+		t.Fatalf("SHOW CREATE TABLE ar65647_unrec unexpectedly succeeded with %q, want SQLSTATE 0A000", tmpDDL)
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "0A000" {
+			t.Fatalf("SHOW CREATE TABLE ar65647_unrec err = %v, want SQLSTATE 0A000", err)
+		}
+	}
+}

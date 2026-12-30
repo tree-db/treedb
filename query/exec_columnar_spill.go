@@ -1167,6 +1167,7 @@ func (s *radixSpillStore) evictToTarget(targetBytes int64) error {
 					p.mu.Unlock()
 					if freedBuf > 0 {
 						s.liveMemBytes.Add(-freedBuf)
+						s.refundSharedLive(freedBuf)
 					}
 					if err != nil {
 						return fmt.Errorf("query: flush spill partition %d writer buffer: %w", i, err)

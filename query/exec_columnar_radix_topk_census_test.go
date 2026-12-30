@@ -6222,4 +6222,44 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			t.Fatalf("expected idle retained chunk released, AllocatedBytes=%d", arena.AllocatedBytes())
 		}
 	})
+
+	t.Run("evictToTarget_writer_only_refunds_shared_live_including_on_flush_error", func(t *testing.T) {
+		col := &radixPhase2Collector{maxMem: 64 << 10}
+		store := newRadixSpillStore(1, 64<<10, t.TempDir())
+		defer store.Close()
+		store.spillWriterBufBytes = 4 << 10
+		store.sharedLiveBudget = col
+
+		f, err := os.CreateTemp(t.TempDir(), "writer-evict-*")
+		if err != nil {
+			t.Fatalf("CreateTemp: %v", err)
+		}
+		p := &store.parts[0]
+		p.mu.Lock()
+		p.spillFile = f
+		p.spillPath = f.Name()
+		store.maybeRestoreSpillWriterBufLocked(p)
+		p.mu.Unlock()
+		if col.activeHTMem.Load() != 4<<10 || store.liveMemBytes.Load() != 4<<10 {
+			t.Fatalf("after restore: shared=%d live=%d, want 4096/4096", col.activeHTMem.Load(), store.liveMemBytes.Load())
+		}
+		if err := store.evictToTarget(0); err != nil {
+			t.Fatalf("writer-only evictToTarget(0): %v", err)
+		}
+		if col.activeHTMem.Load() != 0 || store.liveMemBytes.Load() != 0 {
+			t.Fatalf("after writer-only evict: shared=%d live=%d, want 0/0", col.activeHTMem.Load(), store.liveMemBytes.Load())
+		}
+		// Also verify refund on flush error: restore buffer, queue unflushed byte, close underlying spillFile.
+		p.mu.Lock()
+		store.maybeRestoreSpillWriterBufLocked(p)
+		_, _ = p.spillBuf.Write([]byte("x"))
+		_ = p.spillFile.Close()
+		p.mu.Unlock()
+		if err := store.evictToTarget(0); err == nil {
+			t.Fatalf("expected flush error on closed spillFile")
+		}
+		if col.activeHTMem.Load() != 0 || store.liveMemBytes.Load() != 0 {
+			t.Fatalf("after flush-error evict: shared=%d live=%d, want 0/0", col.activeHTMem.Load(), store.liveMemBytes.Load())
+		}
+	})
 }

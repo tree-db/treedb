@@ -378,6 +378,10 @@ func acquireStageDirLockInRoot(stagingRoot *os.Root, stageBase string, candRoot 
 		cleanupFail()
 		return "", nil, nil, nil, err
 	}
+	if err := f.Sync(); err != nil {
+		cleanupFail()
+		return "", nil, nil, nil, err
+	}
 	var once sync.Once
 	return nonce, dirInfo, lockInfo, func() {
 		once.Do(func() {
@@ -1798,4 +1802,216 @@ func sweepQuarantineDirInRootUnix(stagingRootHandle *os.Root, stagingRootPath, r
 	})
 	release()
 	return res.removed, rmErr
+}
+
+// publishPendingStageDirInRoot atomically renames an allocated pending stage
+// directory to its final published treedb-snap-* name inside stagingRoot
+// without replacing any existing destination entry.
+func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase string, expectedInfo os.FileInfo) error {
+	if stagingRoot == nil {
+		return errors.New("objstore: nil staging root handle")
+	}
+	for _, name := range []string{pendingBase, finalBase} {
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+			return fmt.Errorf("objstore: invalid stage directory name %q", name)
+		}
+	}
+	parentFile, err := stagingRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	defer parentFile.Close()
+	parentFD := int(parentFile.Fd())
+
+	var st unix.Stat_t
+	if err := unix.Fstatat(parentFD, pendingBase, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || (expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo)) {
+		return fmt.Errorf("objstore: pending stage directory %q changed before publication", pendingBase)
+	}
+	if err := renameatNoReplace(parentFD, pendingBase, parentFD, finalBase); err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			var dstSt unix.Stat_t
+			if dstErr := unix.Fstatat(parentFD, finalBase, &dstSt, unix.AT_SYMLINK_NOFOLLOW); dstErr == nil {
+				return os.ErrExist
+			} else if !errors.Is(dstErr, unix.ENOENT) {
+				return dstErr
+			}
+			if renErr := unix.Renameat(parentFD, pendingBase, parentFD, finalBase); renErr != nil {
+				return renErr
+			}
+		} else {
+			if errors.Is(err, unix.EEXIST) {
+				return &os.PathError{Op: "rename", Path: finalBase, Err: os.ErrExist}
+			}
+			return err
+		}
+	}
+	if err := parentFile.Sync(); err != nil &&
+		!errors.Is(err, syscall.EINVAL) &&
+		!errors.Is(err, syscall.EROFS) &&
+		!errors.Is(err, syscall.ENOTSUP) &&
+		!errors.Is(err, syscall.EOPNOTSUPP) &&
+		!errors.Is(err, syscall.EBADF) {
+		return err
+	}
+	return nil
+}
+
+// removePendingStageDirInRoot removes an abandoned treedb-snap-pending-*
+// directory strictly inside stagingRoot while the caller holds LOCK_EX on the
+// staging root lock.
+func removePendingStageDirInRoot(stagingRoot *os.Root, pendingBase string, expectedInfo os.FileInfo) (bool, error) {
+	if stagingRoot == nil {
+		return false, errors.New("objstore: nil staging root handle")
+	}
+	if pendingBase == "" || pendingBase == "." || pendingBase == ".." || strings.ContainsAny(pendingBase, "/\\") {
+		return false, fmt.Errorf("objstore: invalid pending stage directory name %q", pendingBase)
+	}
+	parentFile, err := stagingRoot.Open(".")
+	if err != nil {
+		return false, err
+	}
+	defer parentFile.Close()
+	parentFD := int(parentFile.Fd())
+
+	dirFD, err := openDirAtNoFollow(parentFD, pendingBase)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return false, nil
+		}
+		return false, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(dirFD, &st); err != nil {
+		_ = unix.Close(dirFD)
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, err
+	}
+	if expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo) {
+		_ = unix.Close(dirFD)
+		return false, nil
+	}
+	entries, err := readDirNamesFromFD(dirFD)
+	if err != nil {
+		_ = unix.Close(dirFD)
+		return false, err
+	}
+	for _, child := range entries {
+		if err := removeEntryTreeAt(dirFD, child); err != nil {
+			_ = unix.Close(dirFD)
+			return false, err
+		}
+	}
+	_ = unix.Close(dirFD)
+
+	var curSt unix.Stat_t
+	if err := unix.Fstatat(parentFD, pendingBase, &curSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, err
+	}
+	if curSt.Mode&unix.S_IFMT != unix.S_IFDIR || curSt.Dev != st.Dev || curSt.Ino != st.Ino || (expectedInfo != nil && !sameStatFileInfo(&curSt, expectedInfo)) {
+		return false, nil
+	}
+	if err := unix.Unlinkat(parentFD, pendingBase, unix.AT_REMOVEDIR); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func readQuarantineStageBaseInRootUnix(stagingRoot *os.Root, reapBase string) (string, bool) {
+	if stagingRoot == nil || reapBase == "" || strings.HasSuffix(reapBase, stageReapOwnerSuffix) {
+		return "", false
+	}
+	parentFile, err := stagingRoot.Open(".")
+	if err != nil {
+		return "", false
+	}
+	defer parentFile.Close()
+	rawOwner, exists, err := readOptionalRegularFileAt(int(parentFile.Fd()), reapBase+stageReapOwnerSuffix, reapBase+stageReapOwnerSuffix, maxStageOwnerRecordBytes)
+	if err != nil || !exists {
+		return "", false
+	}
+	rec, ok := parseStageReapOwnerRecord(string(rawOwner))
+	if !ok || rec.stageBase == "" {
+		return "", false
+	}
+	return rec.stageBase, true
+}
+
+// sweepOrphanedStageOwnerLockInRootUnix removes an unlocked orphaned
+// treedb-snap-*.lock file (including empty or partially written markers left by
+// a crash before pending stage publication) when its corresponding stage
+// directory does not exist and no retained quarantine wrapper references it.
+// Unrelated non-marker regular files and symlinks are never deleted.
+func sweepOrphanedStageOwnerLockInRootUnix(stagingRoot *os.Root, lockPath, lockBase string) (bool, error) {
+	if stagingRoot == nil {
+		return false, errors.New("objstore: nil staging root handle")
+	}
+	if !strings.HasSuffix(lockBase, ".lock") || strings.ContainsAny(lockBase, "/\\") {
+		return false, nil
+	}
+	stageBase := strings.TrimSuffix(lockBase, ".lock")
+	if stageBase == "" || stageBase == "." || stageBase == ".." {
+		return false, nil
+	}
+	if _, statErr := stagingRoot.Lstat(stageBase); !errors.Is(statErr, os.ErrNotExist) {
+		return false, nil
+	}
+	f, err := openFileInRootNoFollow(stagingRoot, lockBase, unix.O_RDWR, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EISDIR) {
+			return false, nil
+		}
+		return false, err
+	}
+	unlockAndClose := func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}
+	defer unlockAndClose()
+
+	if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return false, nil
+		}
+		return false, err
+	}
+	fdInfo, fdErr := f.Stat()
+	pathInfo, pathErr := stagingRoot.Lstat(lockBase)
+	if fdErr != nil || pathErr != nil || !fdInfo.Mode().IsRegular() || !pathInfo.Mode().IsRegular() || !os.SameFile(fdInfo, pathInfo) {
+		if pathErr != nil && errors.Is(pathErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, maxStageOwnerRecordBytes+1))
+	if err != nil {
+		return false, err
+	}
+	if len(buf) > maxStageOwnerRecordBytes {
+		return false, nil
+	}
+	raw := string(buf)
+	isStageMarkerOrPartial := len(raw) == 0 ||
+		strings.HasPrefix(stageOwnerMarkerPrefix, raw) ||
+		strings.HasPrefix(raw, stageOwnerMarkerPrefix)
+	if !isStageMarkerOrPartial {
+		return false, nil
+	}
+	if err := removeStageOwnerLockInRootFunc(stagingRoot, lockPath, lockBase, fdInfo); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
 }

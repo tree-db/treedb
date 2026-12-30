@@ -55,10 +55,11 @@ var (
 )
 
 const (
-	maxLiveSnapshotStageAttempts = 5
-	maxStageDirAllocAttempts     = 16
-	snapshotStageDirPrefix       = "treedb-snap-"
-	snapshotStageLockFileName    = "LOCK"
+	maxLiveSnapshotStageAttempts  = 5
+	maxStageDirAllocAttempts      = 16
+	snapshotStageDirPrefix        = "treedb-snap-"
+	snapshotStagePendingDirPrefix = "treedb-snap-pending-"
+	snapshotStageLockFileName     = "LOCK"
 )
 
 // CheckpointDB is a live database handle bound to the source directory being
@@ -256,6 +257,8 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	}
 	removed := 0
 	var errs []error
+	var retainedReapStageBases map[string]struct{}
+	var orphanLockCandidates []string
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".treedb-reap-") {
@@ -265,14 +268,46 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			swept, qErr := sweepQuarantineDirInRootUnix(stagingRootHandle, stagingRoot, name)
 			if qErr != nil {
 				errs = append(errs, fmt.Errorf("objstore: sweep quarantine dir %q: %w", filepath.Join(stagingRoot, name), qErr))
+			} else if swept {
+				removed++
+			}
+			// If this quarantine wrapper remains present (e.g. lock busy or
+			// transient error), preserve its referenced sibling .lock file.
+			if _, statErr := stagingRootHandle.Lstat(name); statErr == nil {
+				if stageBase, ok := readQuarantineStageBaseInRootUnix(stagingRootHandle, name); ok {
+					if retainedReapStageBases == nil {
+						retainedReapStageBases = make(map[string]struct{})
+					}
+					retainedReapStageBases[stageBase] = struct{}{}
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(name, snapshotStagePendingDirPrefix) {
+			if !entry.Type().IsDir() {
 				continue
 			}
-			if swept {
+			preInfo, statErr := stagingRootHandle.Lstat(name)
+			if statErr != nil || !preInfo.IsDir() || preInfo.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			removedPending, rmErr := removePendingStageDirInRoot(stagingRootHandle, name, preInfo)
+			if rmErr != nil {
+				errs = append(errs, fmt.Errorf("objstore: remove pending stage dir %q: %w", filepath.Join(stagingRoot, name), rmErr))
+				continue
+			}
+			if removedPending {
 				removed++
 			}
 			continue
 		}
-		if !strings.HasPrefix(name, snapshotStageDirPrefix) || strings.HasSuffix(name, ".lock") {
+		if strings.HasPrefix(name, snapshotStageDirPrefix) && strings.HasSuffix(name, ".lock") {
+			if !entry.Type().IsDir() {
+				orphanLockCandidates = append(orphanLockCandidates, name)
+			}
+			continue
+		}
+		if !strings.HasPrefix(name, snapshotStageDirPrefix) {
 			continue
 		}
 		// Only remove real direct subdirectories; skip regular files and symlinks.
@@ -307,11 +342,25 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 		// concurrent sweeper can grab the directory mid-removal.
 		release()
 		if rmErr != nil {
+			if retainedReapStageBases == nil {
+				retainedReapStageBases = make(map[string]struct{})
+			}
+			retainedReapStageBases[name] = struct{}{}
 			errs = append(errs, fmt.Errorf("objstore: remove stale stage dir %q: %w", p, rmErr))
 			continue
 		}
 		if removedDir {
 			removed++
+		}
+	}
+	for _, lockBase := range orphanLockCandidates {
+		stageBase := strings.TrimSuffix(lockBase, ".lock")
+		if _, retained := retainedReapStageBases[stageBase]; retained {
+			continue
+		}
+		lockPath := filepath.Join(stagingRoot, lockBase)
+		if _, rmErr := sweepOrphanedStageOwnerLockInRootUnix(stagingRootHandle, lockPath, lockBase); rmErr != nil {
+			errs = append(errs, fmt.Errorf("objstore: remove orphaned stage lock %q: %w", lockPath, rmErr))
 		}
 	}
 	return removed, errors.Join(errs...)
@@ -560,15 +609,15 @@ func removeEmptyStageDirInRoot(stagingRoot *os.Root, stageBase string, expectedI
 	return nil
 }
 
-func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stageBase string, candRoot *os.Root, expectedInfo os.FileInfo, lockInfo os.FileInfo) {
+func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stageBase, lockBase string, candRoot *os.Root, expectedInfo os.FileInfo, lockInfo os.FileInfo) {
 	if candRoot != nil {
 		_ = clearRootContents(candRoot)
 		_ = candRoot.Close()
 	}
 	if stagingRoot != nil && stageBase != "" {
 		_ = removeEmptyStageDirInRoot(stagingRoot, stageBase, expectedInfo)
-		if lockInfo != nil {
-			_ = removeStageOwnerLockInRoot(stagingRoot, stageBase+".lock", lockInfo)
+		if lockInfo != nil && lockBase != "" {
+			_ = removeStageOwnerLockInRoot(stagingRoot, lockBase, lockInfo)
 		}
 	}
 }
@@ -1233,13 +1282,13 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		unlockStage       = func() {}
 	)
 	for allocAttempt := 0; allocAttempt < maxStageDirAllocAttempts; allocAttempt++ {
-		candBase, candRoot, candRootInfo, mkErr := allocStageDirInRoot(stagingRootHandle, snapshotStageDirPrefix)
-		if mkErr != nil {
-			releaseRoot()
-			return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", mkErr)
-		}
-		candRootDir := filepath.Join(mktempRoot, candBase)
 		if !hasSiblingLock {
+			candBase, candRoot, candRootInfo, mkErr := allocStageDirInRoot(stagingRootHandle, snapshotStageDirPrefix)
+			if mkErr != nil {
+				releaseRoot()
+				return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", mkErr)
+			}
+			candRootDir := filepath.Join(mktempRoot, candBase)
 			stageRootBase = candBase
 			allocatedRootInfo = candRootInfo
 			stageRootDir = candRootDir
@@ -1247,9 +1296,26 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			stageDirRoot = candRoot
 			break
 		}
-		nonce, dirInfo, lockInfo, unlock, lockErr := acquireStageDirLockInRootFunc(stagingRootHandle, candBase, candRoot, candRootDir)
+		pendingBase, candRoot, candRootInfo, mkErr := allocStageDirInRoot(stagingRootHandle, snapshotStagePendingDirPrefix)
+		if mkErr != nil {
+			releaseRoot()
+			return "", nil, fmt.Errorf("objstore: create pending snapshot stage dir: %w", mkErr)
+		}
+		finalBase := snapshotStageDirPrefix + strings.TrimPrefix(pendingBase, snapshotStagePendingDirPrefix)
+		lockBase := finalBase + ".lock"
+		pendingRootDir := filepath.Join(mktempRoot, pendingBase)
+		candRootDir := filepath.Join(mktempRoot, finalBase)
+		if _, existsErr := stagingRootHandle.Lstat(finalBase); existsErr == nil {
+			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, nil)
+			continue
+		} else if !errors.Is(existsErr, os.ErrNotExist) {
+			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, nil)
+			releaseRoot()
+			return "", nil, fmt.Errorf("objstore: stat snapshot stage dir %q: %w", candRootDir, existsErr)
+		}
+		nonce, dirInfo, lockInfo, unlock, lockErr := acquireStageDirLockInRootFunc(stagingRootHandle, finalBase, candRoot, pendingRootDir)
 		if lockErr != nil {
-			rollbackAllocatedStageInRoot(stagingRootHandle, candBase, candRoot, candRootInfo, nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, "", candRoot, candRootInfo, nil)
 			if errors.Is(lockErr, os.ErrExist) {
 				// Existing sibling owner file collided; leave it untouched and allocate a new name.
 				continue
@@ -1257,25 +1323,36 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			releaseRoot()
 			return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", candRootDir, lockErr)
 		}
-		rollbackCand := func() {
-			rollbackAllocatedStageInRoot(stagingRootHandle, candBase, candRoot, candRootInfo, lockInfo)
-			releaseRoot()
+		rollbackCand := func(releaseRootLock bool) {
+			rollbackAllocatedStageInRoot(stagingRootHandle, pendingBase, lockBase, candRoot, candRootInfo, lockInfo)
+			if releaseRootLock {
+				releaseRoot()
+			}
 			unlock()
 		}
 		if dirInfo == nil || !sameFileFunc(dirInfo, candRootInfo) {
-			rollbackCand()
+			rollbackCand(true)
 			return "", nil, fmt.Errorf("objstore: snapshot stage dir %q changed while acquiring owner lock", candRootDir)
 		}
 		if mkDataErr := candRoot.Mkdir("data", 0o700); mkDataErr != nil {
-			rollbackCand()
+			rollbackCand(true)
 			return "", nil, fmt.Errorf("objstore: create snapshot stage data dir %q: %w", filepath.Join(candRootDir, "data"), mkDataErr)
 		}
 		dataRoot, openDataErr := candRoot.OpenRoot("data")
 		if openDataErr != nil {
-			rollbackCand()
+			rollbackCand(true)
 			return "", nil, fmt.Errorf("objstore: open snapshot stage data dir %q: %w", filepath.Join(candRootDir, "data"), openDataErr)
 		}
-		stageRootBase = candBase
+		if pubErr := publishPendingStageDirInRoot(stagingRootHandle, pendingBase, finalBase, candRootInfo); pubErr != nil {
+			_ = dataRoot.Close()
+			if errors.Is(pubErr, os.ErrExist) {
+				rollbackCand(false)
+				continue
+			}
+			rollbackCand(true)
+			return "", nil, fmt.Errorf("objstore: publish snapshot stage dir %q: %w", candRootDir, pubErr)
+		}
+		stageRootBase = finalBase
 		stageRootDir = candRootDir
 		stageDir = filepath.Join(candRootDir, "data")
 		stageNonce = nonce
@@ -1306,10 +1383,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		// Close open *os.Root handles before removing directories (required on Windows).
 		if stageWrapperRoot != nil {
 			closeStageDirRoot()
-			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, stageWrapperRoot, allocatedRootInfo, stageLockInf)
+			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, stageRootBase+".lock", stageWrapperRoot, allocatedRootInfo, stageLockInf)
 			stageWrapperRoot = nil
 		} else {
-			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, stageDirRoot, allocatedRootInfo, nil)
+			rollbackAllocatedStageInRoot(stagingRootHandle, stageRootBase, "", stageDirRoot, allocatedRootInfo, nil)
 			stageDirRoot = nil
 		}
 		releaseRoot()

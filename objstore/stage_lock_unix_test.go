@@ -3203,3 +3203,176 @@ func TestSweepStaleSnapshotStageDirs_StaysBoundToLockedStagingRootOnPathSwap(t *
 		}
 	}
 }
+
+func TestSweepStaleSnapshotStageDirs_ReclaimsInterruptedPendingAllocations(t *testing.T) {
+	t.Run("interrupted_before_sibling_lock_creation", func(t *testing.T) {
+		stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate crash right after creating treedb-snap-pending-<id> (and
+		// optionally writing its nonce) before sibling .lock creation.
+		pendingDir := filepath.Join(stagingRoot, snapshotStagePendingDirPrefix+"ab12cd34")
+		if err := os.MkdirAll(filepath.Join(pendingDir, "data"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pendingDir, stageNonceFileName), []byte("0123456789abcdef0123456789abcdef\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Unmarked final treedb-snap-* directory without .lock must still be preserved.
+		unmarkedFinal := filepath.Join(stagingRoot, snapshotStageDirPrefix+"unmarked")
+		if err := os.MkdirAll(unmarkedFinal, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Symlink with pending prefix must never be followed or removed.
+		outsideDir := t.TempDir()
+		pendingSymlink := filepath.Join(stagingRoot, snapshotStagePendingDirPrefix+"symlink")
+		if err := os.Symlink(outsideDir, pendingSymlink); err != nil {
+			t.Fatal(err)
+		}
+
+		removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+		if err != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+		}
+		if removed != 1 {
+			t.Fatalf("expected 1 interrupted pending dir removed, got %d", removed)
+		}
+		if _, statErr := os.Lstat(pendingDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected pending dir %q reclaimed, statErr=%v", pendingDir, statErr)
+		}
+		if _, statErr := os.Lstat(unmarkedFinal); statErr != nil {
+			t.Fatalf("expected unmarked final dir preserved, statErr=%v", statErr)
+		}
+		if _, statErr := os.Lstat(pendingSymlink); statErr != nil {
+			t.Fatalf("expected pending symlink preserved, statErr=%v", statErr)
+		}
+		if _, statErr := os.Lstat(outsideDir); statErr != nil {
+			t.Fatalf("expected outside symlink target untouched, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("interrupted_before_marker_write_completes_or_publish", func(t *testing.T) {
+		stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			id          string
+			lockContent string
+		}{
+			{id: "empty-lock", lockContent: ""},
+			{id: "partial-prefix", lockContent: stageOwnerMarkerPrefix[:8]},
+			{id: "partial-marker", lockContent: stageOwnerMarkerPrefix + "dir=1:2\nnon"},
+			{id: "complete-unpub", lockContent: stageOwnerMarkerPrefix + "dir=1:2\nnonce=0123456789abcdef0123456789abcdef\n"},
+		}
+		var shouldBeGone []string
+		for _, tc := range cases {
+			pDir := filepath.Join(stagingRoot, snapshotStagePendingDirPrefix+tc.id)
+			if err := os.MkdirAll(pDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			lPath := filepath.Join(stagingRoot, snapshotStageDirPrefix+tc.id+".lock")
+			if err := os.WriteFile(lPath, []byte(tc.lockContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			shouldBeGone = append(shouldBeGone, pDir, lPath)
+		}
+		// Unrelated user file with .lock suffix must NOT be deleted.
+		unrelatedLock := filepath.Join(stagingRoot, snapshotStageDirPrefix+"custom.lock")
+		if err := os.WriteFile(unrelatedLock, []byte("unrelated-user-file\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Actively flock'd orphaned .lock must NOT be deleted while locked.
+		busyLock := filepath.Join(stagingRoot, snapshotStageDirPrefix+"busy.lock")
+		busyF, err := os.OpenFile(busyLock, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(busyF.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			_ = busyF.Close()
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = syscall.Flock(int(busyF.Fd()), syscall.LOCK_UN)
+			_ = busyF.Close()
+		}()
+
+		removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+		if err != nil {
+			t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+		}
+		if removed != len(cases) {
+			t.Fatalf("expected %d pending dirs reclaimed, got %d", len(cases), removed)
+		}
+		for _, gone := range shouldBeGone {
+			if _, statErr := os.Lstat(gone); !os.IsNotExist(statErr) {
+				t.Fatalf("expected interrupted allocation artifact %q reclaimed, statErr=%v", gone, statErr)
+			}
+		}
+		if _, statErr := os.Lstat(unrelatedLock); statErr != nil {
+			t.Fatalf("expected unrelated user .lock file preserved, statErr=%v", statErr)
+		}
+		if _, statErr := os.Lstat(busyLock); statErr != nil {
+			t.Fatalf("expected actively flocked .lock file preserved, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("normal_stage_publishes_final_with_complete_metadata_and_no_pending", func(t *testing.T) {
+		base := t.TempDir()
+		dbDir := filepath.Join(base, "db")
+		d := openStagingTestDB(t, dbDir)
+		defer func() { _ = d.Close() }()
+
+		stagingRoot := filepath.Join(base, "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB:      d,
+		})
+		if err != nil {
+			t.Fatalf("StageSnapshotDir: %v", err)
+		}
+		defer cleanup()
+
+		stageRootDir := filepath.Dir(staged)
+		stageBase := filepath.Base(stageRootDir)
+		if !strings.HasPrefix(stageBase, snapshotStageDirPrefix) || strings.HasPrefix(stageBase, snapshotStagePendingDirPrefix) {
+			t.Fatalf("expected published final stage name, got %q", stageBase)
+		}
+		// Zero pending entries left in stagingRoot.
+		entries, err := os.ReadDir(stagingRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), snapshotStagePendingDirPrefix) {
+				t.Fatalf("unexpected pending stage artifact %q left after publish", e.Name())
+			}
+		}
+		// Ownership metadata in sibling .lock must bind published stageRootDir's dev:ino and nonce.
+		stageInfo, err := os.Lstat(stageRootDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonceBytes, err := os.ReadFile(filepath.Join(stageRootDir, stageNonceFileName))
+		if err != nil {
+			t.Fatalf("read stage nonce: %v", err)
+		}
+		nonce := strings.TrimSpace(string(nonceBytes))
+		wantMarker, ok := formatStageOwnerMarker(stageInfo, nonce)
+		if !ok {
+			t.Fatal("formatStageOwnerMarker failed")
+		}
+		gotMarker, err := os.ReadFile(stageOwnerLockPath(stageRootDir))
+		if err != nil {
+			t.Fatalf("read stage owner lock: %v", err)
+		}
+		if string(gotMarker) != wantMarker {
+			t.Fatalf("published owner lock mismatch: got=%q want=%q", string(gotMarker), wantMarker)
+		}
+	})
+}

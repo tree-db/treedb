@@ -367,6 +367,37 @@ func removeStageDirContentsThenDirInRoot(_ *os.Root, stageDir, _ string, expecte
 	return removeStageDirContentsThenDir(stageDir, expectedInfo, expectedNonce, removeOwnerLock)
 }
 
+func publishPendingStageDirInRoot(stagingRoot *os.Root, pendingBase, finalBase string, expectedInfo os.FileInfo) error {
+	if stagingRoot == nil {
+		return errors.New("objstore: nil staging root handle")
+	}
+	curInfo, err := stagingRoot.Lstat(pendingBase)
+	if err != nil {
+		return err
+	}
+	if !curInfo.IsDir() || (expectedInfo != nil && !sameFileFunc(curInfo, expectedInfo)) {
+		return fmt.Errorf("objstore: pending stage directory %q changed before publication", pendingBase)
+	}
+	if _, dstErr := stagingRoot.Lstat(finalBase); dstErr == nil {
+		return os.ErrExist
+	} else if !errors.Is(dstErr, os.ErrNotExist) {
+		return dstErr
+	}
+	return stagingRoot.Rename(pendingBase, finalBase)
+}
+
+func removePendingStageDirInRoot(*os.Root, string, os.FileInfo) (bool, error) {
+	return false, nil
+}
+
+func readQuarantineStageBaseInRootUnix(*os.Root, string) (string, bool) {
+	return "", false
+}
+
+func sweepOrphanedStageOwnerLockInRootUnix(*os.Root, string, string) (bool, error) {
+	return false, nil
+}
+
 func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInfo, expectedNonce, existingReapDir, existingReapEntry string, existingReapDirInfo os.FileInfo, removeOwnerLock func() error) (stageCleanupResult, error) {
 	targetDir := stageDir
 	reapDir := existingReapDir

@@ -9419,3 +9419,288 @@ func TestCachedRangeReaderAt_DirectWeakETagConcurrentFullSpanSerialized(t *testi
 		t.Fatalf("expected exactly 1 full-object download, got calls=%d bytes=%d", rangeCalls.Load(), bytesServed.Load())
 	}
 }
+
+type routedDeclinesDirectSelfVerifyingBackend struct {
+	inner       *MemoryBackend
+	routedCalls atomic.Int64
+	directCalls atomic.Int64
+}
+
+func (b *routedDeclinesDirectSelfVerifyingBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *routedDeclinesDirectSelfVerifyingBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *routedDeclinesDirectSelfVerifyingBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *routedDeclinesDirectSelfVerifyingBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *routedDeclinesDirectSelfVerifyingBackend) SelfVerifiesRange() bool { return true }
+func (b *routedDeclinesDirectSelfVerifyingBackend) GetRangeVerifiedRouted(context.Context, string, int64, int64, int64, string) (RangeResponse, error) {
+	b.routedCalls.Add(1)
+	return RangeResponse{}, errors.ErrUnsupported
+}
+func (b *routedDeclinesDirectSelfVerifyingBackend) GetRangeVerified(ctx context.Context, key string, off, n, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.directCalls.Add(1)
+	return b.inner.GetRangeVerified(ctx, key, off, n, expectedSize, expectedETag)
+}
+
+func TestCachedRangeReaderAt_RoutedUnsupportedFallsThroughToSafeDirectVerifier(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*19 + 7) & 0xff)
+	}
+	mem := NewMemoryBackend()
+	if err := mem.Put(ctx, "seg.log", want, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	meta, err := mem.Stat(ctx, "seg.log")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	b := &routedDeclinesDirectSelfVerifyingBackend{inner: mem}
+	r, err := NewCachedRangeReaderAt(b, "seg.log", sha256HexBytes(want), int64(len(want)), RangeReaderOptions{
+		BlockSize:        blockSize,
+		ETag:             meta.ETag,
+		DisableDataCache: true,
+		Context:          ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	for blk := 0; blk < 2; blk++ {
+		off := int64(blk) * blockSize
+		got := make([]byte, 32)
+		if _, err := r.ReadAt(got, off); err != nil {
+			t.Fatalf("ReadAt block %d: %v", blk, err)
+		}
+		if !bytes.Equal(got, want[off:off+32]) {
+			t.Fatalf("block %d mismatch", blk)
+		}
+	}
+	if b.routedCalls.Load() != 2 || b.directCalls.Load() != 2 {
+		t.Fatalf("calls: routed=%d direct=%d, want (2, 2)", b.routedCalls.Load(), b.directCalls.Load())
+	}
+}
+
+func TestFailoverBackend_HTTPPrimaryRangeIgnoredRoutesToVerifiedMirror(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*23 + 3) & 0xff)
+	}
+	sha := sha256HexBytes(want)
+
+	// Primary HTTP server ignores Range header and returns HTTP 200 (ErrRangeIgnored).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"primary-200-etag"`)
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(want)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(want)
+	}))
+	defer srv.Close()
+
+	primary := NewHTTPBackend(srv.URL, srv.Client(), nil)
+	mirror := NewMemoryBackend()
+	if err := mirror.Put(ctx, "seg.log", want, "application/octet-stream"); err != nil {
+		t.Fatalf("Put mirror: %v", err)
+	}
+
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+		FallbackOnNotFound: true,
+		FailureThreshold:   1,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+
+	// CachedRangeReaderAt: primary returns ErrRangeIgnored -> falls back to verified mirror without tripping circuit.
+	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize: blockSize,
+		ETag:      `"primary-200-etag"`,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	got := make([]byte, 32)
+	if _, err := r.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt with Range-ignoring primary: %v", err)
+	}
+	if !bytes.Equal(got, want[:32]) {
+		t.Fatalf("payload mismatch")
+	}
+	if st := fb.Stats(); st.CircuitOpen || st.PrimaryErrors != 0 || st.FallbackReads == 0 {
+		t.Fatalf("unexpected failover stats: %+v", st)
+	}
+
+	// Direct FailoverBackend.GetRangeVerified also routes to verified mirror when FallbackOnNotFound is true.
+	resp, err := fb.GetRangeVerified(ctx, "seg.log", 0, 32, int64(len(want)), `"primary-200-etag"`)
+	if err != nil {
+		t.Fatalf("GetRangeVerified: %v", err)
+	}
+	if !bytes.Equal(resp.Data, want[:32]) {
+		t.Fatalf("GetRangeVerified payload mismatch")
+	}
+
+	// primaryOnlyReads must still fail with ErrRangeIgnored without touching mirror.
+	prevFallback := fb.Stats().FallbackReads
+	if _, err := fb.GetRangeVerified(withPrimaryOnlyReads(ctx), "seg.log", 0, 32, int64(len(want)), `"primary-200-etag"`); !errors.Is(err, rangehttp.ErrRangeIgnored) {
+		t.Fatalf("primaryOnly GetRangeVerified err=%v, want ErrRangeIgnored", err)
+	}
+	rPrimaryOnly, err := NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		BlockSize: blockSize,
+		ETag:      `"primary-200-etag"`,
+		Context:   withPrimaryOnlyReads(ctx),
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt primaryOnly: %v", err)
+	}
+	defer func() { _ = rPrimaryOnly.Close() }()
+	if _, err := rPrimaryOnly.ReadAt(make([]byte, 32), 0); !errors.Is(err, rangehttp.ErrRangeIgnored) {
+		t.Fatalf("primaryOnly ReadAt err=%v, want ErrRangeIgnored", err)
+	}
+	if fb.Stats().FallbackReads != prevFallback {
+		t.Fatalf("primaryOnly touched mirror: before=%d after=%d", prevFallback, fb.Stats().FallbackReads)
+	}
+}
+
+func TestCachedRangeReaderAt_DirectUnpinnedMissingETagVerifiesSHA256(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	dataV1 := make([]byte, 2*blockSize)
+	for i := range dataV1 {
+		dataV1[i] = byte((i*31 + 11) & 0xff)
+	}
+	dataCorrupt := make([]byte, len(dataV1))
+	copy(dataCorrupt, dataV1)
+	dataCorrupt[blockSize+7] ^= 0xff // same size, corrupted byte in block 1
+	shaV1 := sha256HexBytes(dataV1)
+
+	newNoETagServer := func(payload []byte) (*httptest.Server, *atomic.Int64) {
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			// Intentionally omit ETag header on HTTP 206 responses.
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				var start, end int64
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && start < int64(len(payload)) {
+					if end >= int64(len(payload)) {
+						end = int64(len(payload)) - 1
+					}
+					slice := payload[start : end+1]
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(slice)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		return srv, &calls
+	}
+
+	t.Run("full_object_valid_and_corrupt", func(t *testing.T) {
+		srvOK, _ := newNoETagServer(dataV1)
+		defer srvOK.Close()
+		rOK, err := NewCachedRangeReaderAt(NewHTTPBackend(srvOK.URL, srvOK.Client(), nil), "seg.log", shaV1, int64(len(dataV1)), RangeReaderOptions{
+			BlockSize:        blockSize,
+			DisableDataCache: true,
+			Context:          ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt OK: %v", err)
+		}
+		defer func() { _ = rOK.Close() }()
+		got := make([]byte, len(dataV1))
+		if _, err := rOK.ReadAt(got, 0); err != nil {
+			t.Fatalf("full ReadAt OK: %v", err)
+		}
+		if !bytes.Equal(got, dataV1) {
+			t.Fatalf("full ReadAt OK mismatch")
+		}
+
+		srvBad, _ := newNoETagServer(dataCorrupt)
+		defer srvBad.Close()
+		ramCache := NewSharedRangeBlockCache(4 << 20)
+		rBad, err := NewCachedRangeReaderAt(NewHTTPBackend(srvBad.URL, srvBad.Client(), nil), "seg.log", shaV1, int64(len(dataV1)), RangeReaderOptions{
+			BlockSize: blockSize,
+			RAMCache:  ramCache,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt bad: %v", err)
+		}
+		defer func() { _ = rBad.Close() }()
+		if _, err := rBad.ReadAt(make([]byte, len(dataV1)), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("full ReadAt corrupt err=%v, want ErrRemoteSnapshotStale", err)
+		}
+		if ramCache.Len() != 0 {
+			t.Fatalf("corrupt bytes must not be cached: ramLen=%d", ramCache.Len())
+		}
+	})
+
+	t.Run("partial_valid_retains_and_corrupt_rejected_before_caching", func(t *testing.T) {
+		srvOK, callsOK := newNoETagServer(dataV1)
+		defer srvOK.Close()
+		ramCache := NewSharedRangeBlockCache(4 << 20)
+		rOK, err := NewCachedRangeReaderAt(NewHTTPBackend(srvOK.URL, srvOK.Client(), nil), "seg.log", shaV1, int64(len(dataV1)), RangeReaderOptions{
+			BlockSize: blockSize,
+			RAMCache:  ramCache,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt partial OK: %v", err)
+		}
+		defer func() { _ = rOK.Close() }()
+		got0 := make([]byte, 32)
+		if _, err := rOK.ReadAt(got0, 0); err != nil {
+			t.Fatalf("partial ReadAt block 0: %v", err)
+		}
+		if !bytes.Equal(got0, dataV1[:32]) {
+			t.Fatalf("partial block 0 mismatch")
+		}
+		callsAfterFirst := callsOK.Load()
+		got1 := make([]byte, 32)
+		if _, err := rOK.ReadAt(got1, blockSize); err != nil {
+			t.Fatalf("partial ReadAt block 1: %v", err)
+		}
+		if !bytes.Equal(got1, dataV1[blockSize:blockSize+32]) {
+			t.Fatalf("partial block 1 mismatch")
+		}
+		if callsOK.Load() != callsAfterFirst {
+			t.Fatalf("block 1 should be served from verified cache: before=%d after=%d", callsAfterFirst, callsOK.Load())
+		}
+
+		srvBad, _ := newNoETagServer(dataCorrupt)
+		defer srvBad.Close()
+		badCache := NewSharedRangeBlockCache(4 << 20)
+		rBad, err := NewCachedRangeReaderAt(NewHTTPBackend(srvBad.URL, srvBad.Client(), nil), "seg.log", shaV1, int64(len(dataV1)), RangeReaderOptions{
+			BlockSize: blockSize,
+			RAMCache:  badCache,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt partial bad: %v", err)
+		}
+		defer func() { _ = rBad.Close() }()
+		// Reading block 0 (even though corruption is in block 1!) must fail with ErrRemoteSnapshotStale and cache nothing!
+		if _, err := rBad.ReadAt(make([]byte, 32), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("partial ReadAt corrupt err=%v, want ErrRemoteSnapshotStale", err)
+		}
+		if badCache.Len() != 0 {
+			t.Fatalf("corrupt bytes must not be cached: ramLen=%d", badCache.Len())
+		}
+	})
+}

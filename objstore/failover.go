@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"treedb.dev/internal/rangehttp"
 )
 
 const (
@@ -572,7 +574,7 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 		}
 	}()
 	resp, err := readRangeVerifiedBackend(pctx, f.primary, key, offset, length, expectedSize, expectedETag)
-	if errors.Is(err, errors.ErrUnsupported) {
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, rangehttp.ErrRangeIgnored) {
 		f.releaseProbe(isProbe)
 		probeHandled = true
 		return RangeResponse{}, f.fallbackOnNotFound, err
@@ -1178,8 +1180,9 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 		}()
 		primaryAttempted = attempted
 		if !errors.Is(err, errFailoverTryMirror) {
+			isCapabilityUnsupported := errors.Is(err, errors.ErrUnsupported) || errors.Is(err, rangehttp.ErrRangeIgnored)
 			allowMirrorOnUnsupported := errors.Is(err, errRepeatedFullVerifyUnsupported) ||
-				(errors.Is(err, errors.ErrUnsupported) && (f.fallbackOnNotFound || req.verifiedModeLatched))
+				(isCapabilityUnsupported && (f.fallbackOnNotFound || req.verifiedModeLatched))
 			if !(allowMirrorOnUnsupported && f.fallback != nil) {
 				if err == nil && attempted {
 					f.primaryReads.Add(1)

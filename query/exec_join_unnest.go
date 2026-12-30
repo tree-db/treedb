@@ -357,8 +357,14 @@ func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMod
 	case bsoncore.TypeDecimal128:
 		if h, l, ok := rv.Decimal128OK(); ok {
 			d := bson.NewDecimal128(h, l)
-			if u, err := strconv.ParseUint(d.String(), 10, 64); err == nil && u > math.MaxInt64 {
+			ds := d.String()
+			if u, err := strconv.ParseUint(ds, 10, 64); err == nil && u > math.MaxInt64 {
 				return Uint64Value(u), nil
+			}
+			if r, rok := new(big.Rat).SetString(ds); rok && r.IsInt() {
+				if num := r.Num(); num.IsInt64() {
+					return Int64Value(num.Int64()), nil
+				}
 			}
 		}
 		return Value{}, fmt.Errorf("%w: unsupported BSON type %s", ErrUnsupportedPlan, rv.Type)
@@ -1847,23 +1853,25 @@ func decodeLookupRawDoc(
 	}
 	switch format {
 	case collections.DocumentFormatBSON:
-		seen := make(map[string]struct{}, len(fields))
-		kv := make([]Value, 0, len(fields)*2)
-		doc := bsoncore.Document(rawDoc)
+		want := make(map[string]struct{}, len(fields))
 		for _, fn := range fields {
-			if _, dup := seen[fn]; dup {
+			want[fn] = struct{}{}
+		}
+		elems, err := bsoncore.Document(rawDoc).Elements()
+		if err != nil {
+			return NullValue(), err
+		}
+		kv := make([]Value, 0, len(want)*2)
+		for _, el := range elems {
+			k := el.Key()
+			if _, ok := want[k]; !ok {
 				continue
 			}
-			seen[fn] = struct{}{}
-			rv, err := doc.LookupErr(fn)
-			if err != nil {
-				continue
-			}
-			qv, err := bsonCoreValueToQueryValueOpts(rv, nil, decodeExtJSON)
+			qv, err := bsonCoreValueToQueryValueOpts(el.Value(), nil, decodeExtJSON)
 			if err != nil {
 				return Value{}, err
 			}
-			kv = append(kv, StringValue(fn), qv)
+			kv = append(kv, StringValue(k), qv)
 		}
 		return ObjectValue(kv), nil
 	case collections.DocumentFormatTemplateV1:

@@ -7594,6 +7594,10 @@ func loadCollectionToMemTableInTx(
 	var docFields []map[string]query.Value
 	var docIDs []string
 	var docPayloads []query.Value
+	var docBSONObjs []query.Value
+	if docFmt == collections.DocumentFormatBSON {
+		docBSONObjs = make([]query.Value, 0)
+	}
 
 	decodeJSONFields := func(raw []byte) map[string]query.Value {
 		if len(raw) == 0 {
@@ -7638,6 +7642,11 @@ func loadCollectionToMemTableInTx(
 					}
 				}
 			}
+			if len(raw) > 0 {
+				docBSONObjs = append(docBSONObjs, bsonDocObjectValue(doc))
+			} else {
+				docBSONObjs = append(docBSONObjs, query.NullValue())
+			}
 		default:
 			fields = decodeJSONFields(raw)
 		}
@@ -7675,11 +7684,20 @@ func loadCollectionToMemTableInTx(
 		// full raw document payload in a separate hidden synthetic slot.
 		cols = append(cols, memTableRawDocCol)
 	}
+	bsonDocColIdx := -1
+	if docFmt == collections.DocumentFormatBSON {
+		bsonDocColIdx = len(cols)
+		cols = append(cols, memTableRawBSONDocCol)
+	}
 	tbl := newMemTable(cols)
 	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 	tbl.hidden = make([]bool, len(cols))
 	tbl.hidden[docColIdx] = true
 	tbl.markSyntheticDocSlot(docColIdx)
+	if bsonDocColIdx >= 0 {
+		tbl.hidden[bsonDocColIdx] = true
+		tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
+	}
 	tbl.rows = make([][]query.Value, len(docFields))
 	rowOverhead := int64(24) + int64(len(cols))*int64(unsafe.Sizeof(query.Value{}))
 	for i, fields := range docFields {
@@ -7691,6 +7709,8 @@ func loadCollectionToMemTableInTx(
 		for cIdx := 1; cIdx < len(cols); cIdx++ {
 			if cIdx == docColIdx {
 				row[cIdx] = docPayloads[i]
+			} else if cIdx == bsonDocColIdx {
+				row[cIdx] = docBSONObjs[i]
 			} else if val, ok := fields[cols[cIdx]]; ok {
 				row[cIdx] = val
 			} else {

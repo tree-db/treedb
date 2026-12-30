@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"encoding/json"
@@ -4331,5 +4332,91 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if ctasLitSum != 33 {
 			t.Fatalf("ar6553_ctas_lit_unnest sum = %d, want 33", ctasLitSum)
 		}
+	})
+
+	t.Run("bson_whole_document_json_extract_preserves_binary_array_and_reserved", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar_bson_je",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_je: %v", err)
+		}
+		col, err := mgr.OpenCollection("ar_bson_je")
+		if err != nil {
+			t.Fatalf("OpenCollection ar_bson_je: %v", err)
+		}
+		wantBin := []byte{0xde, 0xad, 0xbe, 0xef}
+		wantArrBin := []byte{0xca, 0xfe, 0xba, 0xbe}
+		rawDoc, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "payload", Value: bson.D{
+				{Key: "bin", Value: bson.Binary{Subtype: 0x05, Data: wantBin}},
+			}},
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "bin", Value: bson.Binary{Subtype: 0x04, Data: wantArrBin}}},
+			}},
+			{Key: "_score", Value: bson.Binary{Subtype: 0x05, Data: []byte{0x01, 0x02}}},
+		})
+		if err != nil {
+			t.Fatalf("marshal bson: %v", err)
+		}
+		if _, err := col.Insert([]byte("b1"), rawDoc); err != nil {
+			t.Fatalf("insert bson: %v", err)
+		}
+
+		checkBytes := func(label string, got, want []byte) {
+			t.Helper()
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%s = %x (%q), want %x", label, got, string(got), want)
+			}
+		}
+
+		// 1. Streaming path (simple nested, array path, literal reserved _score).
+		var sBin, sArrBin, sScore []byte
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score') FROM ar_bson_je t`).Scan(&sBin, &sArrBin, &sScore); err != nil {
+			t.Fatalf("streaming BSON JSON_EXTRACT: %v", err)
+		}
+		checkBytes("streaming payload.bin", sBin, wantBin)
+		checkBytes("streaming items[0].bin", sArrBin, wantArrBin)
+		checkBytes("streaming _score", sScore, []byte{0x01, 0x02})
+
+		// 2. In-memory path (window forces memTable loader).
+		var mBin, mArrBin, mScore []byte
+		var rn int64
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score') FROM ar_bson_je t`).Scan(&rn, &mBin, &mArrBin, &mScore); err != nil {
+			t.Fatalf("in-memory BSON JSON_EXTRACT: %v", err)
+		}
+		checkBytes("in-memory payload.bin", mBin, wantBin)
+		checkBytes("in-memory items[0].bin", mArrBin, wantArrBin)
+		checkBytes("in-memory _score", mScore, []byte{0x01, 0x02})
+
+		// 3. Transaction in-memory path.
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		var tBin, tArrBin, tScore []byte
+		if err := tx.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score') FROM ar_bson_je t`).Scan(&rn, &tBin, &tArrBin, &tScore); err != nil {
+			t.Fatalf("txn in-memory BSON JSON_EXTRACT: %v", err)
+		}
+		checkBytes("txn payload.bin", tBin, wantBin)
+		checkBytes("txn items[0].bin", tArrBin, wantArrBin)
+		checkBytes("txn _score", tScore, []byte{0x01, 0x02})
+		if err := tx.Rollback(); err != nil {
+			t.Fatalf("Rollback: %v", err)
+		}
+
+		// 4. RETURNING path.
+		var rBin, rArrBin, rScore []byte
+		if err := db.QueryRow(`UPDATE ar_bson_je SET id = 1 WHERE id = 1 RETURNING JSON_EXTRACT(_doc, '$.payload.bin'), JSON_EXTRACT(_doc, '$.items[0].bin'), JSON_EXTRACT(_doc, '$._score')`).Scan(&rBin, &rArrBin, &rScore); err != nil {
+			t.Fatalf("RETURNING BSON JSON_EXTRACT: %v", err)
+		}
+		checkBytes("RETURNING payload.bin", rBin, wantBin)
+		checkBytes("RETURNING items[0].bin", rArrBin, wantArrBin)
+		checkBytes("RETURNING _score", rScore, []byte{0x01, 0x02})
 	})
 }

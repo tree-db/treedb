@@ -7050,6 +7050,7 @@ func evalMultiDMLJoin(
 	}
 
 	joinedSynDocSlots := joinSyntheticDocSlots(targetTbl, fromTbl, targetAlias, targetTable, "", "")
+	joinedSynBSONDocSlots := joinSyntheticBSONDocSlots(targetTbl, fromTbl, targetAlias, targetTable, "", "")
 	if targetAlias == "" && bareTarget != "" && bareTarget != targetTable {
 		if def, ok := targetTbl.syntheticDocSlots[""]; ok {
 			if joinedSynDocSlots == nil {
@@ -7057,6 +7058,14 @@ func evalMultiDMLJoin(
 			}
 			if _, exists := joinedSynDocSlots[bareTarget]; !exists {
 				joinedSynDocSlots[bareTarget] = def
+			}
+		}
+		if def, ok := targetTbl.syntheticBSONDocSlots[""]; ok {
+			if joinedSynBSONDocSlots == nil {
+				joinedSynBSONDocSlots = make(map[string]int, 2)
+			}
+			if _, exists := joinedSynBSONDocSlots[bareTarget]; !exists {
+				joinedSynBSONDocSlots[bareTarget] = def
 			}
 		}
 	}
@@ -7067,21 +7076,22 @@ func evalMultiDMLJoin(
 	docRootDeclared := !explicitForeignDoc && (targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol)
 
 	joinedTbl := &memTable{
-		columns:              outCols,
-		scalarTypes:          joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
-		dbTypes:              joinColumnMetadata(targetTbl.dbTypes, fromTbl.dbTypes, nTarget, nFrom),
-		decodedJSONCols:      joinColumnMetadata(targetTbl.decodedJSONCols, fromTbl.decodedJSONCols, nTarget, nFrom),
-		hidden:               outHidden,
-		syntheticDocCols:     joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
-		syntheticDocSlots:    joinedSynDocSlots,
-		colIndex:             colIdx,
-		rootAliases:          outRoots,
-		hasDeclaredDocCol:    targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
-		docRootIsDeclaredCol: docRootDeclared,
-		explicitDocRootAlias: explicitForeignDoc,
-		databaseName:         DatabaseNameFromContext(ctx),
-		sessionLookup:        SessionParamLookupFromContext(ctx),
-		catalogCtx:           ctx,
+		columns:               outCols,
+		scalarTypes:           joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
+		dbTypes:               joinColumnMetadata(targetTbl.dbTypes, fromTbl.dbTypes, nTarget, nFrom),
+		decodedJSONCols:       joinColumnMetadata(targetTbl.decodedJSONCols, fromTbl.decodedJSONCols, nTarget, nFrom),
+		hidden:                outHidden,
+		syntheticDocCols:      joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
+		syntheticDocSlots:     joinedSynDocSlots,
+		syntheticBSONDocSlots: joinedSynBSONDocSlots,
+		colIndex:              colIdx,
+		rootAliases:           outRoots,
+		hasDeclaredDocCol:     targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
+		docRootIsDeclaredCol:  docRootDeclared,
+		explicitDocRootAlias:  explicitForeignDoc,
+		databaseName:          DatabaseNameFromContext(ctx),
+		sessionLookup:         SessionParamLookupFromContext(ctx),
+		catalogCtx:            ctx,
 	}
 
 	var (

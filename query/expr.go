@@ -1356,6 +1356,54 @@ func traverseObjectPath(v Value, parts []string) Value {
 	return cur
 }
 
+func extractRawBSONJSONPath(rawDoc []byte, parts []string, arena *ByteArena, mongoMode bool) (Value, error) {
+	if len(rawDoc) == 0 {
+		return NullValue(), nil
+	}
+	if err := bson.Raw(rawDoc).Validate(); err != nil {
+		return Value{}, err
+	}
+	cur := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: rawDoc}
+	for _, p := range parts {
+		switch cur.Type {
+		case bsoncore.TypeArray:
+			if len(p) < 3 || p[0] != '[' || p[len(p)-1] != ']' {
+				return NullValue(), nil
+			}
+			idx, err := strconv.Atoi(p[1 : len(p)-1])
+			if err != nil || idx < 0 {
+				return NullValue(), nil
+			}
+			el, err := bsoncore.Array(cur.Data).IndexErr(uint(idx))
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = el
+		case bsoncore.TypeEmbeddedDocument:
+			rv, err := bsoncore.Document(cur.Data).LookupErr(p)
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = rv
+		default:
+			return NullValue(), nil
+		}
+	}
+	v, err := bsonCoreValueToQueryValueOpts(cur, arena, mongoMode)
+	if err != nil && errors.Is(err, ErrUnsupportedPlan) {
+		extJSON, mErr := bson.MarshalExtJSON(bson.Raw(rawDoc), false, false)
+		if mErr != nil {
+			return Value{}, mErr
+		}
+		raw, dt, _, gErr := jsonparser.Get(extJSON, parts...)
+		if gErr != nil {
+			return NullValue(), nil
+		}
+		return parseJSONParserValue(raw, dt, arena)
+	}
+	return v, err
+}
+
 func traverseLiteralObjectKeysWithArena(v Value, keys []string, arena *ByteArena, reparseStrings bool) (Value, error) {
 	cur := v
 	for ki, k := range keys {
@@ -3012,6 +3060,20 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 	case fnJSONExtract:
 		if len(ce.args) != 2 {
 			return NullValue(), nil
+		}
+		if ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+			path := ce.jsonPath
+			if len(path) == 0 {
+				pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+				if err != nil {
+					return Value{}, err
+				}
+				if pv.IsNullOrMissing() {
+					return NullValue(), nil
+				}
+				path = parseJSONPathSegments(pv.AsString())
+			}
+			return extractRawBSONJSONPath(meta.Document, path, arena, semantics == NullSemanticsMongo)
 		}
 		src, err := ce.args[0].Eval(tuple, meta, arena, semantics)
 		if err != nil {

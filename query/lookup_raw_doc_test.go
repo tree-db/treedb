@@ -454,3 +454,125 @@ func TestLookupSpec_RawDocFieldsLiteralKeysDecimal128AndEscapedForeignFields(t *
 		t.Fatalf("expected withRawPlan to succeed with sufficient memory, got %v", err)
 	}
 }
+
+func TestLookupSpec_BSONRawDocFieldsOrderAndSignedDecimal128(t *testing.T) {
+	ctx := context.Background()
+	db, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenBackend: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	for _, name := range []string{"ord_left_bson", "ord_right_bson"} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: name,
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+	}
+	lb, _ := mgr.OpenCollection("ord_left_bson")
+	rb, _ := mgr.OpenCollection("ord_right_bson")
+
+	leftDoc, err := bson.Marshal(bson.D{{Key: "k", Value: int64(1)}})
+	if err != nil {
+		t.Fatalf("marshal left: %v", err)
+	}
+	dec42, err := bson.ParseDecimal128("42")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(42): %v", err)
+	}
+	decNeg, err := bson.ParseDecimal128("-17")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(-17): %v", err)
+	}
+	// Stored BSON key order is explicitly b -> a -> dpos -> dneg (differs from
+	// requested RawDocFields order ["a", "b", "dpos", "dneg"]).
+	rightDoc, err := bson.Marshal(bson.D{
+		{Key: "k", Value: int64(1)},
+		{Key: "b", Value: int64(2)},
+		{Key: "a", Value: int64(1)},
+		{Key: "dpos", Value: dec42},
+		{Key: "dneg", Value: decNeg},
+	})
+	if err != nil {
+		t.Fatalf("marshal right: %v", err)
+	}
+	if _, err := lb.Insert([]byte("l1"), leftDoc); err != nil {
+		t.Fatalf("insert left: %v", err)
+	}
+	if _, err := rb.Insert([]byte("r1"), rightDoc); err != nil {
+		t.Fatalf("insert right: %v", err)
+	}
+
+	// 1. Filtered RawDocFields must preserve stored BSON order (b before a) AND
+	//    accept exact signed Decimal128 values inside int64 range.
+	for _, tc := range []struct {
+		name      string
+		fields    []string
+		wantOrder []string
+	}{
+		{name: "full", fields: nil, wantOrder: []string{"k", "b", "a", "dpos", "dneg"}},
+		{name: "filtered_reversed_request", fields: []string{"a", "b", "dpos", "dneg"}, wantOrder: []string{"b", "a", "dpos", "dneg"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := query.QueryPlan{
+				CollectionName: "ord_left_bson",
+				Lookup: &query.LookupSpec{
+					ForeignCollection: "ord_right_bson",
+					LocalField:        "k",
+					ForeignField:      "k",
+					As:                "r",
+					RawDocAs:          "raw",
+					RawDocFields:      tc.fields,
+					JoinKind:          query.JoinInner,
+				},
+				PostProject: []query.NamedExpr{
+					{Name: "raw", Expr: query.Field("raw")},
+					{Name: "dpos", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("raw"), query.Lit(query.StringValue("dpos")))},
+					{Name: "dneg", Expr: query.Call("JSON_EXTRACT_KEYS", query.Field("raw"), query.Lit(query.StringValue("dneg")))},
+				},
+			}
+			cp, err := query.Compile(lb, mgr, plan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) != 1 {
+				t.Fatalf("rows=%d, want 1", len(res.Rows))
+			}
+			rawObj := res.Rows[0].Values[0]
+			if rawObj.Kind != query.KindObject {
+				t.Fatalf("raw kind=%v, want KindObject", rawObj.Kind)
+			}
+			var gotKeys []string
+			for i := 0; i+1 < len(rawObj.Elems); i += 2 {
+				gotKeys = append(gotKeys, rawObj.Elems[i].AsString())
+			}
+			if len(gotKeys) != len(tc.wantOrder) {
+				t.Fatalf("keys=%v, want %v", gotKeys, tc.wantOrder)
+			}
+			for i := range tc.wantOrder {
+				if gotKeys[i] != tc.wantOrder[i] {
+					t.Fatalf("keys[%d]=%q, want %q (full=%v)", i, gotKeys[i], tc.wantOrder[i], gotKeys)
+				}
+			}
+			if v := res.Rows[0].Values[1]; v.Kind != query.KindInt64 || v.I64 != 42 {
+				t.Fatalf("dpos=%v (kind=%v), want int64(42)", v, v.Kind)
+			}
+			if v := res.Rows[0].Values[2]; v.Kind != query.KindInt64 || v.I64 != -17 {
+				t.Fatalf("dneg=%v (kind=%v), want int64(-17)", v, v.Kind)
+			}
+		})
+	}
+}

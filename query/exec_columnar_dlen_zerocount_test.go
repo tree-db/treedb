@@ -1299,6 +1299,151 @@ func TestColumnarDictLengthsOnly_ResidualFilterAndMixedAggsRegression(t *testing
 		t.Fatalf("grouped mixed SUM(LENGTH(url)), MIN(other_str) with MaxScanDocs=%d err=%v", totalRows, err)
 	}
 	assertRowsEqualStrict(t, "mixed_grouped_budgeted", gotGroupedBudgeted.Rows, wantMixedGrouped.Rows)
+
+	// 3. Mixed SameDictField + other-column LENGTH (e.g. SELECT other_str, MIN(other_str),
+	// SUM(LENGTH(url)) GROUP BY other_str, and SELECT grp, MIN(grp), SUM(LENGTH(url)) GROUP BY grp)
+	// must decline LengthsOnly upfront so budgeted scans never restart.
+	for _, tc := range []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "mixed_same_dict_field_and_other_length",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "other_str", Expr: Field("other_str")}},
+					Aggs: []AggSpec{
+						{Name: "min_s", Op: AggMin, Expr: Field("other_str")},
+						{Name: "sum_len", Op: AggSum, Expr: Call("LENGTH", Field("url"))},
+					},
+				},
+				OrderBy: []OrderBySpec{{Field: "other_str"}},
+			},
+		},
+		{
+			name: "mixed_same_int_field_and_other_length",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+					Aggs: []AggSpec{
+						{Name: "min_g", Op: AggMin, Expr: Field("grp")},
+						{Name: "sum_len", Op: AggSum, Expr: Call("LENGTH", Field("url"))},
+					},
+				},
+				OrderBy: []OrderBySpec{{Field: "grp"}},
+			},
+		},
+	} {
+		want := runDualParity(t, col, refCol, tc.name, tc.plan)
+		mgr.PurgeReadCaches()
+		got, err := execPlanForTest(t, col, tc.plan, QueryOptions{
+			NullSemantics:            NullSemanticsSQL,
+			Workers:                  1,
+			MaxScanDocs:              totalRows,
+			OmitRowID:                true,
+			SkipOrderByDocIDTieBreak: true,
+		})
+		if err != nil {
+			t.Fatalf("%s with MaxScanDocs=%d must not restart/exceed budget, got err=%v", tc.name, totalRows, err)
+		}
+		assertRowsEqualStrict(t, tc.name+"_budgeted", got.Rows, want.Rows)
+	}
+
+	// 4. Large key dictionary + few matching groups + tight MaxMemoryBytes +
+	// one-pass MaxScanDocs must NOT bail out on key-dict scratch budget and
+	// restart after charging the scan.
+	bigKeyPlan := QueryPlan{
+		Filter: Eq(Field("grp"), Lit(Int64Value(0))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "other_str", Expr: Field("other_str")}},
+			Aggs: []AggSpec{
+				{Name: "sum_len", Op: AggSum, Expr: Call("OCTET_LENGTH", Field("url"))},
+			},
+		},
+		OrderBy: []OrderBySpec{{Field: "other_str"}},
+	}
+	// Verify dictEvalPlanSupportsLengthsOnly still rejects SameDictField when !sameColOnly
+	// even on unbudgeted scans (maxScan == 0).
+	cpSameDictMixed, err := Compile(col, nil, QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "other_str", Expr: Field("other_str")}},
+			Aggs: []AggSpec{
+				{Name: "min_s", Op: AggMin, Expr: Field("other_str")},
+				{Name: "sum_len", Op: AggSum, Expr: Call("LENGTH", Field("url"))},
+			},
+		},
+	}, QueryOptions{NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile mixed SameDictField: %v", err)
+	}
+	if dp, ok := cpSameDictMixed.compileColumnarDictEvalPlan(); ok && cpSameDictMixed.dictEvalPlanSupportsLengthsOnly(dp) {
+		t.Fatalf("dictEvalPlanSupportsLengthsOnly must reject !sameColOnly plan containing SameDictField")
+	}
+
+	// Build a second collection with a wide key dictionary (10000 distinct keys)
+	// where only 2 keys match grp == 0, and run with tight MaxMemoryBytes (512 KiB)
+	// where keyDictLen*(1*32+1) = 330,000 > MaxMemoryBytes/2 = 262,144 alongside
+	// one-pass MaxScanDocs == 10000.
+	wideDir := t.TempDir()
+	dWide, cleanupWide, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: wideDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("open wide db: %v", err)
+	}
+	mgrWide := collections.NewCollectionManager(dWide)
+	defer func() {
+		mgrWide.PurgeReadCaches()
+		_ = mgrWide.Close()
+		_ = cleanupWide()
+	}()
+	if _, err := mgrWide.CreateCollection(&collections.CollectionMeta{Name: "wide_len", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection wide_len: %v", err)
+	}
+	wideCol, err := mgrWide.OpenCollection("wide_len")
+	if err != nil {
+		t.Fatalf("OpenCollection wide_len: %v", err)
+	}
+	const wideRows = 10000
+	wIDs := make([][]byte, wideRows)
+	wDocs := make([][]byte, wideRows)
+	for i := 0; i < wideRows; i++ {
+		wIDs[i] = []byte(fmt.Sprintf("w%05d", i))
+		g := int64(1 + (i % 5))
+		k := fmt.Sprintf("wide-key-%05d", i)
+		if i < 2 {
+			g = 0
+		}
+		uJSON, _ := json.Marshal(urls[i%len(urls)])
+		kJSON, _ := json.Marshal(k)
+		wDocs[i] = []byte(fmt.Sprintf(`{"grp":%d,"url":%s,"other_str":%s}`, g, uJSON, kJSON))
+	}
+	if _, err := wideCol.InsertBatch(wIDs, wDocs); err != nil {
+		t.Fatalf("InsertBatch wide_len: %v", err)
+	}
+	wantWide, err := execPlanForTest(t, wideCol, bigKeyPlan, QueryOptions{
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  1,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	})
+	if err != nil {
+		t.Fatalf("wide baseline Execute: %v", err)
+	}
+	mgrWide.PurgeReadCaches()
+	// 10000 * (32 + 1) = 330,000 bytes > (512 KiB)/2 = 262,144 bytes, triggering
+	// the key-dict scratch bailout in accumulateDictKeyDictLenPart while 2
+	// matching groups easily fit in 512 KiB row aggregation in a single scan.
+	gotWide, err := execPlanForTest(t, wideCol, bigKeyPlan, QueryOptions{
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  1,
+		MaxMemoryBytes:           512 * 1024,
+		MaxScanDocs:              wideRows,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	})
+	if err != nil {
+		t.Fatalf("wide key dict with tight MaxMemoryBytes and one-pass MaxScanDocs=%d failed: %v", wideRows, err)
+	}
+	assertRowsEqualStrict(t, "wide_key_tight_mem_budgeted", gotWide.Rows, wantWide.Rows)
 }
 
 // TestColumnarDictNullPredicates_ColdDLENParity verifies that IS NULL and

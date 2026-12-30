@@ -309,7 +309,15 @@ func (cp *CompiledPlan) dictEvalPlanSupportsLengthsOnly(plan columnarDictEvalPla
 	for _, a := range plan.aggs {
 		switch a.kind {
 		case dictEvalAggCountStar:
-		case dictEvalAggLength, dictEvalAggSameDictField:
+		case dictEvalAggLength:
+			f, ok := resolveSlot(a.colSlot)
+			if !ok || f.ValueType != collections.ColumnStoreValueString || !f.Dictionary {
+				return false
+			}
+		case dictEvalAggSameDictField:
+			if !plan.sameColOnly {
+				return false
+			}
 			f, ok := resolveSlot(a.colSlot)
 			if !ok || f.ValueType != collections.ColumnStoreValueString || !f.Dictionary {
 				return false

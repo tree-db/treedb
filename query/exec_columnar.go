@@ -2518,7 +2518,8 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 	fastKeySlot, fastAggs, hasFastSingleKey := cp.compileFastSingleKeyGroupBy()
 	dictEvalPlan, hasDictEvalPlan := cp.compileColumnarDictEvalPlan()
-	allowLenAggs := hasDictEvalPlan &&
+	allowLenAggs := maxScan <= 0 &&
+		hasDictEvalPlan &&
 		(cp.filterExpr == nil || hasFastFilter) &&
 		cp.dictEvalPlanSupportsLengthsOnly(dictEvalPlan)
 	dictReqs := cp.computeGroupByDictRequirements(fastFilter, residualFilter, allowLenAggs)

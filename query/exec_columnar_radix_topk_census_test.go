@@ -6264,6 +6264,38 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 		if sharedUsed != 0 || sharedArena.AllocatedBytes() != 0 {
 			t.Fatalf("expected Reset to refund sharedUsed=0 allocated=0, got %d/%d", sharedUsed, sharedArena.AllocatedBytes())
 		}
+
+		// Budget-boundary test for repeated string values: buildFilledArray
+		// shares the original string payload across leaves and allocates only
+		// totalSlots * sizeof(Value), so a 10-element fill of a 4 KiB string
+		// must fit in an exact totalSlots*sizeof(Value) budget (not 10*4 KiB).
+		const fillN = 10
+		exactBacking := int64(fillN) * int64(unsafe.Sizeof(Value{}))
+		strFillExpr := &CompiledExpr{
+			kind: ExprFunc,
+			fn:   fnArrayFill,
+			args: []*CompiledExpr{
+				{kind: ExprLiteral, lit: StringValue(strings.Repeat("s", 4<<10))},
+				{kind: ExprLiteral, lit: ArrayValue([]Value{Int64Value(fillN)})},
+			},
+		}
+		exactArena := NewByteArena(exactBacking)
+		defer exactArena.Release()
+		filled, err := strFillExpr.Eval(nil, RowMeta{}, exactArena, NullSemanticsSQL)
+		if err != nil {
+			t.Fatalf("array_fill repeated string at exact backing budget (%dB) failed: %v", exactBacking, err)
+		}
+		if filled.Kind != KindArray || len(filled.Elems) != fillN {
+			t.Fatalf("unexpected filled array: kind=%v len=%d", filled.Kind, len(filled.Elems))
+		}
+		if exactArena.AllocatedBytes() != exactBacking {
+			t.Fatalf("AllocatedBytes=%d, want exact backing %d", exactArena.AllocatedBytes(), exactBacking)
+		}
+		tooTightArena := NewByteArena(exactBacking - 1)
+		defer tooTightArena.Release()
+		if _, err := strFillExpr.Eval(nil, RowMeta{}, tooTightArena, NullSemanticsSQL); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("array_fill repeated string below backing budget err = %v, want ErrMemoryLimitExceeded", err)
+		}
 	})
 
 	t.Run("evictToTarget_writer_only_refunds_shared_live_including_on_flush_error", func(t *testing.T) {

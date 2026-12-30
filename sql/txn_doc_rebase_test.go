@@ -1174,15 +1174,18 @@ func TestDeltaRebase_WhereGuardMultiRowRefreshBothUpdated(t *testing.T) {
 		execDone <- nil
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	// UPDATE ... FROM (VALUES ...) restricts rebasing strictly to the initial
+	// qualifying set (matching normal RC UPDATE ... FROM semantics), so rows
+	// that failed the guard on txDebit's initial snapshot are neither locked
+	// nor admitted when txFund commits concurrently.
 	if err := txFund.Commit(); err != nil {
 		t.Fatalf("txFund Commit: %v", err)
 	}
 	if err := <-execDone; err != nil {
 		t.Fatalf("txDebit Exec: %v", err)
 	}
-	if affected.Load() != 2 {
-		t.Fatalf("txDebit RowsAffected = %d, want 2", affected.Load())
+	if affected.Load() != 0 {
+		t.Fatalf("txDebit RowsAffected = %d, want 0 (initial qualifying set)", affected.Load())
 	}
 
 	// Both rows must remain unlocked while txDebit is still open.
@@ -1194,7 +1197,7 @@ func TestDeltaRebase_WhereGuardMultiRowRefreshBothUpdated(t *testing.T) {
 	for _, id := range []int{1, 2} {
 		var probeID int64
 		if err := txProbe.QueryRowContext(ctx, fmt.Sprintf(`SELECT id FROM accounts WHERE id = %d FOR UPDATE NOWAIT`, id)).Scan(&probeID); err != nil {
-			t.Fatalf("FOR UPDATE NOWAIT row %d failed (txDebit retained temp refresh lock!): %v", id, err)
+			t.Fatalf("FOR UPDATE NOWAIT row %d failed (txDebit held lock!): %v", id, err)
 		}
 	}
 	_ = txProbe.Rollback()
@@ -1208,8 +1211,8 @@ func TestDeltaRebase_WhereGuardMultiRowRefreshBothUpdated(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 2`).Scan(&b2); err != nil {
 		t.Fatalf("SELECT final 2: %v", err)
 	}
-	if b1 != 40 || b2 != 40 {
-		t.Fatalf("final balances = (%d, %d), want (40, 40)", b1, b2)
+	if b1 != 50 || b2 != 50 {
+		t.Fatalf("final balances = (%d, %d), want (50, 50)", b1, b2)
 	}
 }
 
@@ -1644,6 +1647,68 @@ func TestDeltaRebase_GuardedValuesLargeInListBudgetFallback(t *testing.T) {
 	}
 	if affected != nRows {
 		t.Fatalf("affected = %d, want %d", affected, nRows)
+	}
+}
+
+func TestDeltaRebase_EmptyPointIDValidatesGuard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uuid_empty (_id TEXT PRIMARY KEY, token UUID, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE uuid_empty SET balance = balance + 1 WHERE _id = '' AND token = 'not-a-uuid'`)
+	_ = tx.Rollback()
+	if err == nil {
+		t.Fatal("expected invalid UUID compile error for empty _id with guard, got nil")
+	}
+}
+
+func TestDeltaRebase_GuardedValuesInAndLikeFromFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, _, cleanup := openDocRebaseTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE str_acc (id INT PRIMARY KEY, status TEXT, balance BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO str_acc (id, status, balance) VALUES (1, 'open', 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{"in_list_from_col", `UPDATE str_acc SET balance = balance - v.amt FROM (VALUES (1, 10, 'open')) AS v(id, amt, st) WHERE str_acc.id = v.id AND str_acc.status IN (v.st)`},
+		{"like_pattern_from_col", `UPDATE str_acc SET balance = balance - v.amt FROM (VALUES (1, 10, 'op%')) AS v(id, amt, pat) WHERE str_acc.id = v.id AND str_acc.status LIKE v.pat`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := sqlReadCommittedDeltaRebaseHits.Load()
+			tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			res, err := tx.ExecContext(ctx, tc.sql)
+			if !errors.Is(err, ErrUnsupportedSQL) {
+				_ = tx.Rollback()
+				t.Fatalf("%s: got res=%v err=%v, want ErrUnsupportedSQL via fallback", tc.name, res, err)
+			}
+			_ = tx.Rollback()
+			if delta := sqlReadCommittedDeltaRebaseHits.Load() - before; delta != 0 {
+				t.Fatalf("%s delta rebase hits = %d, want 0", tc.name, delta)
+			}
+		})
 	}
 }
 

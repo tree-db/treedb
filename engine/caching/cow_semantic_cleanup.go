@@ -167,8 +167,10 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 	head := popSemanticBatchLocked(c, semanticCleanupDrainBatch)
 	c.semanticMu.Unlock()
 	for {
-		_, entered = db.finishSemanticCleanupBatch(guard, workerGID, entered, head)
+		var pendingCompleted uint64
+		pendingCompleted, entered = db.finishSemanticCleanupBatch(guard, workerGID, entered, head)
 		c.semanticMu.Lock()
+		c.semanticCompleted += pendingCompleted
 		if c.semanticHead == nil {
 			if claimedRunning {
 				// Release the cleanup guard lane strictly BEFORE clearing
@@ -186,6 +188,9 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 			}
 			c.semanticMu.Unlock()
 			return
+		}
+		if pendingCompleted != 0 && c.semanticWaiters > 0 {
+			c.semanticCond.Broadcast()
 		}
 		head = popSemanticBatchLocked(c, semanticCleanupDrainBatch)
 		c.semanticMu.Unlock()
@@ -211,7 +216,7 @@ func popSemanticBatchLocked(c *cowCache, max int) *rootpublication.SemanticClean
 	return head
 }
 
-func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuard, workerGID uint64, entered bool, head *rootpublication.SemanticCleanup) (succeeded uint64, enteredOut bool) {
+func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuard, workerGID uint64, entered bool, head *rootpublication.SemanticCleanup) (pendingCompleted uint64, enteredOut bool) {
 	c := db.cow
 	for record := head; record != nil; {
 		next := record.Next
@@ -259,25 +264,28 @@ func (db *DB) finishSemanticCleanupBatch(guard *backenddb.OwnedCallbackCloseGuar
 			record.Next = c.semanticFailed
 			c.semanticFailed = record
 			c.semanticMu.Unlock()
-		} else {
-			succeeded++
 		}
 		// The record can be embedded in the refunded EngineVersion. No record
 		// or Work access may follow completion of the independent receipt.
 		record = nil
 		completion.Complete()
-		// Publish FIFO progress right after each record completes so waiters
-		// targeting an earlier frontier do not stall behind later slow records
-		// in the same popped batch.
-		c.semanticMu.Lock()
-		c.semanticCompleted++
-		if c.semanticWaiters > 0 {
-			c.semanticCond.Broadcast()
+		if next != nil {
+			// Publish FIFO progress right after each non-final record completes
+			// so waiters targeting an earlier frontier do not stall behind later
+			// slow records in the same popped batch. The final record's
+			// completion is flushed under the caller's batch-boundary lock.
+			c.semanticMu.Lock()
+			c.semanticCompleted++
+			if c.semanticWaiters > 0 {
+				c.semanticCond.Broadcast()
+			}
+			c.semanticMu.Unlock()
+		} else {
+			pendingCompleted = 1
 		}
-		c.semanticMu.Unlock()
 		record = next
 	}
-	return succeeded, entered
+	return pendingCompleted, entered
 }
 
 // Join only work already transferred after the producer's checkpoint. The

@@ -2588,8 +2588,7 @@ func (c *Collection) ReclaimSupersededColumnAssets(ctx context.Context, candidat
 	gcStats, _, err := c.reclaimSupersededColumnAssetsEager(ctx, candidates)
 	if err != nil {
 		if errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) ||
-			errors.Is(err, ErrColumnAssetGCPlanStale) ||
-			errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+			isColumnAssetGCStalePlanError(err) {
 			return gcStats, nil
 		}
 		return gcStats, err
@@ -2604,11 +2603,63 @@ const (
 	// compaction reclamation).
 	columnAssetEagerGCMaxStalePlanRetries = 4
 	// columnAssetEagerFallbackAdvanceAttempts bounds retries of
-	// AdvanceColumnAssetDurableFallback on transient non-fatal errors so a
-	// concurrent maintenance/checkpoint tick does not leave the durable fallback
-	// root pinned at the pre-compaction manifest.
+	// AdvanceColumnAssetDurableFallback on explicitly transient contention errors
+	// so a concurrent maintenance/checkpoint tick does not leave the durable
+	// fallback root pinned at the pre-compaction manifest.
 	columnAssetEagerFallbackAdvanceAttempts = 3
 )
+
+func isTransientDurableFallbackAdvanceErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, backenddb.ErrClosed) ||
+		errors.Is(err, backenddb.ErrReadOnly) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrCommandWALContextMissingFrame) ||
+		errors.Is(err, ErrRecoveryRequired) {
+		return false
+	}
+	return isTransientDurableFallbackAdvanceTree(err, errors.Is(err, backenddb.ErrRecoverableRootSetStale))
+}
+
+func isTransientDurableFallbackAdvanceTree(err error, allowInvalidCandidate bool) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isTransientDurableFallbackAdvanceTree(sub, allowInvalidCandidate) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isTransientDurableFallbackAdvanceTree(wrapped, allowInvalidCandidate)
+	}
+	if errors.Is(err, ErrColumnAssetGCPlanStale) ||
+		errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+		errors.Is(err, ErrConcurrentMutation) ||
+		errors.Is(err, backenddb.ErrDurableWALCleanupProofStale) {
+		return true
+	}
+	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
+		return true
+	}
+	return false
+}
 
 func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, candidates []ColumnAssetRef) (ColumnAssetGCStats, []ColumnAssetRef, error) {
 	if len(candidates) == 0 {
@@ -2650,6 +2701,9 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed) {
 				return ColumnAssetGCStats{}, allCandidates, err
 			}
+			if !isTransientDurableFallbackAdvanceErr(err) {
+				break
+			}
 			if attempt+1 < columnAssetEagerFallbackAdvanceAttempts {
 				if waitErr := waitColumnAssetGCStaleRetryBackoff(ctx, attempt); waitErr != nil {
 					return ColumnAssetGCStats{}, allCandidates, waitErr
@@ -2690,7 +2744,7 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 		err = fallbackErr
 	}
 	if err != nil {
-		if errors.Is(err, ErrColumnAssetGCPlanStale) || errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+		if isColumnAssetGCStalePlanError(err) {
 			// Concurrent writer or reader changed the frontier; retry next cycle.
 			return gcStats, allCandidates, nil
 		}

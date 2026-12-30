@@ -437,7 +437,48 @@ type columnAssetGCPassMeta struct {
 }
 
 func isColumnAssetGCStalePlanError(err error) bool {
-	return errors.Is(err, ErrColumnAssetGCPlanStale) || errors.Is(err, backenddb.ErrRecoverableRootSetStale)
+	if err == nil {
+		return false
+	}
+	hasStale := errors.Is(err, ErrColumnAssetGCPlanStale) || errors.Is(err, backenddb.ErrRecoverableRootSetStale)
+	if !hasStale {
+		return false
+	}
+	allowInvalidCandidate := errors.Is(err, backenddb.ErrRecoverableRootSetStale)
+	return isColumnAssetGCStalePlanTree(err, allowInvalidCandidate)
+}
+
+func isColumnAssetGCStalePlanTree(err error, allowInvalidCandidate bool) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isColumnAssetGCStalePlanTree(sub, allowInvalidCandidate) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isColumnAssetGCStalePlanTree(wrapped, allowInvalidCandidate)
+	}
+	if errors.Is(err, ErrColumnAssetGCPlanStale) || errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+		return true
+	}
+	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
+		return true
+	}
+	return false
 }
 
 func mergeColumnAssetGCPassStats(prior ColumnAssetGCStats, priorDeletedSegments int, priorDeletedBytes int64, pass ColumnAssetGCStats) ColumnAssetGCStats {

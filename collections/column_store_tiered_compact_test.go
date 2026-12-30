@@ -1928,3 +1928,52 @@ func TestReclaimSupersededColumnAssets_RetriesOnMidLoopRootAdvance(t *testing.T)
 		}
 	}
 }
+
+func TestEagerGCStaleAndFallbackErrorClassifiers(t *testing.T) {
+	syncErr := errors.New("dir fsync failed")
+
+	// Pure stale causes (including ErrInvalidCandidate joined with recoverable-root staleness)
+	// are classified as benign stale.
+	if !isColumnAssetGCStalePlanError(ErrColumnAssetGCPlanStale) {
+		t.Fatal("expected ErrColumnAssetGCPlanStale to classify as stale")
+	}
+	if !isColumnAssetGCStalePlanError(backenddb.ErrRecoverableRootSetStale) {
+		t.Fatal("expected ErrRecoverableRootSetStale to classify as stale")
+	}
+	if !isColumnAssetGCStalePlanError(errors.Join(ErrColumnAssetGCPlanStale, backenddb.ErrRecoverableRootSetStale, rootpublication.ErrInvalidCandidate)) {
+		t.Fatal("expected stale + ErrInvalidCandidate join to classify as stale")
+	}
+	// Joined hard failures (sync error, terminal publication error, standalone ErrInvalidCandidate)
+	// must NOT be hidden behind staleness.
+	if isColumnAssetGCStalePlanError(errors.Join(ErrColumnAssetGCPlanStale, syncErr)) {
+		t.Fatal("expected stale joined with sync error NOT to classify as pure stale")
+	}
+	if isColumnAssetGCStalePlanError(errors.Join(ErrColumnAssetGCPlanStale, rootpublication.ErrRecoveryRequired)) {
+		t.Fatal("expected stale joined with ErrRecoveryRequired NOT to classify as pure stale")
+	}
+	if isColumnAssetGCStalePlanError(errors.Join(ErrColumnAssetGCPlanStale, rootpublication.ErrInvalidCandidate)) {
+		t.Fatal("expected ErrInvalidCandidate without ErrRecoverableRootSetStale NOT to classify as pure stale")
+	}
+
+	// Durable fallback advance retries only explicitly transient errors, never deterministic ones.
+	if !isTransientDurableFallbackAdvanceErr(backenddb.ErrRecoverableRootSetStale) {
+		t.Fatal("expected ErrRecoverableRootSetStale to be retryable for fallback advance")
+	}
+	if !isTransientDurableFallbackAdvanceErr(backenddb.ErrDurableWALCleanupProofStale) {
+		t.Fatal("expected ErrDurableWALCleanupProofStale to be retryable for fallback advance")
+	}
+	for _, deterministic := range []error{
+		backenddb.ErrCommandWALContextMissingFrame,
+		backenddb.ErrReadOnly,
+		backenddb.ErrRecoveryRequired,
+		ErrRecoveryRequired,
+		backenddb.ErrClosed,
+		context.Canceled,
+		context.DeadlineExceeded,
+		errors.Join(backenddb.ErrRecoverableRootSetStale, syncErr),
+	} {
+		if isTransientDurableFallbackAdvanceErr(deterministic) {
+			t.Fatalf("expected %v NOT to be retryable for fallback advance", deterministic)
+		}
+	}
+}

@@ -1861,6 +1861,9 @@ func (m *StoredDocumentJSONMaterializer) appendMaterializedJSONWithMaxBytes(dst,
 		if err := raw.Validate(); err != nil {
 			return nil, fmt.Errorf("collections: BSON stored document: %w", err)
 		}
+		if bsonExtJSONMinLenExceeds(raw, maxBytes) {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
 		ext, err := bson.MarshalExtJSON(raw, true, false)
 		if err != nil {
 			return nil, err

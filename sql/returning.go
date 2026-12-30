@@ -1484,6 +1484,8 @@ func preflightUpdateReturningBudget(
 	// root) before applying update ops and compiling the preflight projection.
 	addedCols := 0
 	var addedColNames []string
+	var existingAssignedColNames []string
+	seenExistingAssigned := make(map[string]struct{})
 	for _, op := range ops {
 		rootCol := op.Path
 		if dot := strings.IndexByte(rootCol, '.'); dot > 0 {
@@ -1493,6 +1495,12 @@ func preflightUpdateReturningBudget(
 			continue
 		}
 		if _, ok := pre.colIndex[rootCol]; ok {
+			if op.Kind != updateOpUnset {
+				if _, seen := seenExistingAssigned[rootCol]; !seen {
+					seenExistingAssigned[rootCol] = struct{}{}
+					existingAssignedColNames = append(existingAssignedColNames, rootCol)
+				}
+			}
 			continue
 		}
 		slot := len(pre.columns)
@@ -1542,6 +1550,35 @@ func preflightUpdateReturningBudget(
 		rowGrowthMult = 2
 	}
 	for _, row := range pre.rows {
+		if isSchemaless && len(existingAssignedColNames) > 0 {
+			var missingMetaBytes int64
+			for _, cn := range existingAssignedColNames {
+				slot, ok := pre.colIndex[cn]
+				if !ok || slot < 0 || slot >= len(row) {
+					continue
+				}
+				if row[slot].Kind != query.KindNull && row[slot].Kind != query.KindMissing {
+					continue
+				}
+				present := false
+				if hasBSONDoc && bsonDocSlot >= 0 && bsonDocSlot < len(row) && row[bsonDocSlot].Kind == query.KindBytes && len(row[bsonDocSlot].Bytes) > 0 {
+					present = bson.Raw(row[bsonDocSlot].Bytes).Lookup(cn).Type != 0
+				} else if hasDoc && docSlot >= 0 && docSlot < len(row) && (row[docSlot].Kind == query.KindBytes || row[docSlot].Kind == query.KindString) && len(row[docSlot].Bytes) > 0 && row[docSlot].Bytes[0] == '{' {
+					present = returningJSONObjectHasTopLevelKey(row[docSlot].Bytes, cn)
+				}
+				if !present {
+					// Reserve the per-document field-map entry and collection-side
+					// query.Value header that loadReturningMemTableByIDs will
+					// charge once this row gains the already-global column.
+					missingMetaBytes += 48 + int64(len(cn)) + int64(unsafe.Sizeof(query.Value{}))
+				}
+			}
+			if missingMetaBytes > 0 {
+				if err := preflightBudget.addBytes(missingMetaBytes); err != nil {
+					return nil, err
+				}
+			}
+		}
 		var beforeRowBytes, beforeBSONLen int64
 		for ci, v := range row {
 			if hasBSONDoc && ci == bsonDocSlot {
@@ -2600,4 +2637,34 @@ func execDeleteReturning(
 	}
 
 	return rows, nil
+}
+
+func returningJSONObjectHasTopLevelKey(raw []byte, target string) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return false
+	}
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return false
+		}
+		if key == target {
+			return true
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return false
+		}
+	}
+	return false
 }

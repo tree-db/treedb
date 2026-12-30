@@ -2256,22 +2256,37 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 			t.Fatalf("indexed LIMIT 2 OFFSET 1 rows = %+v, want ids [2, 3]", resPage.Rows)
 		}
 
-		// (u) PRRT_kwDOWSOVKs7Kbnji: empty indexed lookup when MaxScanDocs is
-		//     already exhausted by the primary row must succeed with 0 foreign reads.
+		// (u) PRRT_kwDOWSOVKs7Kbnji & CodeRabbit 5097820001: empty indexed lookup
+		//     when MaxScanDocs is already exhausted by the primary row must succeed
+		//     with 0 foreign reads (using a subtest-local indexed foreign fixture).
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 			Name:    "ar_empty_lk_left",
 			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
 		}); err != nil {
 			t.Fatalf("CreateCollection ar_empty_lk_left: %v", err)
 		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_empty_lk_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_empty_lk_right: %v", err)
+		}
 		emptyLkLeft, _ := mgr.OpenCollection("ar_empty_lk_left")
+		emptyLkRight, _ := mgr.OpenCollection("ar_empty_lk_right")
+		if _, err := emptyLkRight.CreateIndex(collections.IndexDefinition{
+			Name:      "idx_fk",
+			Field:     "fk",
+			ValueType: collections.IndexValueBSONOrderedV2,
+		}); err != nil {
+			t.Fatalf("CreateIndex ar_empty_lk_right: %v", err)
+		}
 		if _, err := emptyLkLeft.Insert([]byte("el1"), []byte(`{"fk":"no_such_key"}`)); err != nil {
 			t.Fatalf("Insert emptyLkLeft: %v", err)
 		}
 		emptyLkPlan := query.QueryPlan{
 			CollectionName: "ar_empty_lk_left",
 			Lookup: &query.LookupSpec{
-				ForeignCollection: "ar_lk_right",
+				ForeignCollection: "ar_empty_lk_right",
 				LocalField:        "fk",
 				ForeignField:      "fk",
 				As:                "r",
@@ -2578,6 +2593,227 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 		if _, err := cpRL.Execute(collections.WithPrincipal(ctx, collections.Principal{TenantID: "ta"})); !errors.Is(err, query.ErrScanLimitExceeded) {
 			t.Fatalf("lookup with pre-RLS denied foreign reads under MaxScanDocs=4 err = %v, want ErrScanLimitExceeded", err)
+		}
+
+		// (ac) PRRT_kwDOWSOVKs7Kcio5: indexed Top-N charges live candidate raw
+		//      payload against the same heap counter so candidate + heap winner
+		//      combined cannot exceed MaxMemoryBytes.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_topn_live_charge",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_topn_live_charge: %v", err)
+		}
+		tnLiveCol, _ := mgr.OpenCollection("ar_topn_live_charge")
+		if _, err := tnLiveCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueString}); err != nil {
+			t.Fatalf("CreateIndex tnLiveCol: %v", err)
+		}
+		bigSortKey := strings.Repeat("A", 3200)
+		if _, err := tnLiveCol.Insert([]byte("tl1"), []byte(fmt.Sprintf(`{"grp":"g","k":%q,"id":1}`, bigSortKey))); err != nil {
+			t.Fatalf("Insert tl1: %v", err)
+		}
+		tnLivePlan := query.QueryPlan{
+			CollectionName: "ar_topn_live_charge",
+			Filter:         query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+			OrderBy:        []query.OrderBySpec{{Field: "k", Desc: false}},
+			Limit:          1,
+			PostProject:    []query.NamedExpr{{Name: "id", Expr: query.Field("id")}},
+		}
+		// Budget fits the raw doc (~3.25 KiB) alone and the cloned sort key (~3.2 KiB)
+		// alone, yet cannot hold both live simultaneously (~6.5 KiB).
+		cpTNLive, err := query.Compile(tnLiveCol, mgr, tnLivePlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 5 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile tnLivePlan: %v", err)
+		}
+		if _, err := cpTNLive.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("indexed Top-N live candidate + heap key under 5KiB err = %v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// (ad) Cross-file 6560104217: TemplateV1 structured indexed projection
+		//      (!scanNeedsRawDoc) and indexed Top-N bound TemplateV1 JSON expansion
+		//      before residual filtering.
+		tplStructScanPlan := query.QueryPlan{
+			CollectionName: "ar_tpl_struct_lk_right",
+			Filter:         query.Eq(query.Field("fk"), query.Lit(query.StringValue("k2"))),
+			PostProject: []query.NamedExpr{
+				{Name: "fk", Expr: query.Field("fk")},
+				{Name: "meta", Expr: query.Field("meta")},
+			},
+		}
+		cpTplStructScan, err := query.Compile(tlRight, mgr, tplStructScanPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: tplLkBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile tplStructScanPlan: %v", err)
+		}
+		if _, err := cpTplStructScan.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("TemplateV1 structured indexed scan under %dB err = %v, want ErrMemoryLimitExceeded", tplLkBudget, err)
+		}
+		tplTopNPlan := query.QueryPlan{
+			CollectionName: "ar_tpl_struct_lk_right",
+			Filter: query.And(
+				query.Eq(query.Field("fk"), query.Lit(query.StringValue("k2"))),
+				query.IsNotNull(query.Field("meta")),
+			),
+			OrderBy:     []query.OrderBySpec{{Field: "fk", Desc: false}},
+			Limit:       1,
+			PostProject: []query.NamedExpr{{Name: "fk", Expr: query.Field("fk")}},
+		}
+		cpTplTopN, err := query.Compile(tlRight, mgr, tplTopNPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: tplLkBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile tplTopNPlan: %v", err)
+		}
+		if _, err := cpTplTopN.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("TemplateV1 indexed Top-N structured expansion under %dB err = %v, want ErrMemoryLimitExceeded", tplLkBudget, err)
+		}
+
+		// (ae) PRRT_kwDOWSOVKs7KcipA: public VisitRowsWithIndexes preserves
+		//      pre-RLS DocsScanned on ErrIndexedScanLimitExceeded.
+		msCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "ta"})
+		msView, err := msCol.OpenCollectionReadViewContext(msCtx)
+		if err != nil {
+			t.Fatalf("OpenCollectionReadViewContext msCol: %v", err)
+		}
+		defer func() { _ = msView.Close() }()
+		errDiag, errScan := msView.VisitRowsWithIndexes(
+			msCtx,
+			collections.IndexedRowQueryRequest{
+				Predicates:         []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+				ProjectFields:      []string{"id"},
+				MaxScanDocs:        2,
+				EnforceMaxScanDocs: true,
+			},
+			func(r collections.IndexedRowResult) (bool, error) {
+				return true, nil
+			},
+		)
+		if !errors.Is(errScan, collections.ErrIndexedScanLimitExceeded) || errDiag.DocsScanned != 2 {
+			t.Fatalf("VisitRowsWithIndexes on RLS-denied ErrIndexedScanLimitExceeded got (DocsScanned=%d, err=%v), want (2, ErrIndexedScanLimitExceeded)", errDiag.DocsScanned, errScan)
+		}
+
+		// (af) CodeRabbit 5097819990: MaterializeJSONIntoWithMaxBytes on BSON
+		//      with repeated 0x01 control bytes rejects before allocating megabytes.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_ctrl_cap",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_ctrl_cap: %v", err)
+		}
+		bcCol, _ := mgr.OpenCollection("ar_bson_ctrl_cap")
+		bcMat, err := bcCol.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			t.Fatalf("NewStoredDocumentJSONMaterializer bcCol: %v", err)
+		}
+		defer func() { _ = bcMat.Close() }()
+		ctrlBSON, err := bson.Marshal(bson.D{{Key: "s", Value: strings.Repeat("\x01", 64<<10)}})
+		if err != nil {
+			t.Fatalf("marshal ctrlBSON: %v", err)
+		}
+		if _, mErr := bcMat.MaterializeJSONIntoWithMaxBytes(nil, ctrlBSON, 64); !errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("MaterializeJSONIntoWithMaxBytes(64) on ctrlBSON err = %v, want ErrIndexedRawDocBudgetExceeded", mErr)
+		}
+
+		// (ag) CodeRabbit 5097819997: shared foreign lookup payload across 100
+		//      same-key local rows is charged once (not 100x).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_shared_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_shared_lk_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_shared_lk_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_shared_lk_right: %v", err)
+		}
+		shLeft, _ := mgr.OpenCollection("ar_shared_lk_left")
+		shRight, _ := mgr.OpenCollection("ar_shared_lk_right")
+		if _, err := shRight.CreateIndex(collections.IndexDefinition{Name: "idx_fk", Field: "fk", ValueType: collections.IndexValueString}); err != nil {
+			t.Fatalf("CreateIndex shRight: %v", err)
+		}
+		for i := 0; i < 100; i++ {
+			if _, err := shLeft.Insert([]byte(fmt.Sprintf("l%03d", i)), []byte(fmt.Sprintf(`{"id":%d,"fk":"same"}`, i))); err != nil {
+				t.Fatalf("Insert shLeft %d: %v", i, err)
+			}
+		}
+		if _, err := shRight.Insert([]byte("r0"), []byte(fmt.Sprintf(`{"fk":"same","big":"%s"}`, strings.Repeat("B", 1<<20)))); err != nil {
+			t.Fatalf("Insert shRight: %v", err)
+		}
+		shPlan := query.QueryPlan{
+			CollectionName: "ar_shared_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_shared_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("id")}},
+		}
+		// 100 rows sharing one 1 MiB foreign doc must pass easily under 8 MiB
+		// (would have demanded >100 MiB if charged per joined row).
+		cpSh, err := query.Compile(shLeft, mgr, shPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 8 << 20,
+		})
+		if err != nil {
+			t.Fatalf("Compile shPlan: %v", err)
+		}
+		resSh, err := cpSh.Execute(ctx)
+		if err != nil || len(resSh.Rows) != 100 {
+			t.Fatalf("shared foreign payload lookup (100 rows x 1MiB) under 8MiB got (rows=%d, err=%v), want (100, nil)", len(resSh.Rows), err)
+		}
+
+		// (ah) PRRT_kwDOWSOVKs7KcipF: reverse physical pointer order with two
+		//      >1.2 MiB docs rewinds the suffix so oversized-first-row stays singleton.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_rev_ptr_chunk",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_rev_ptr_chunk: %v", err)
+		}
+		rpCol, _ := mgr.OpenCollection("ar_rev_ptr_chunk")
+		if _, err := rpCol.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp", ValueType: collections.IndexValueString}); err != nil {
+			t.Fatalf("CreateIndex rpCol: %v", err)
+		}
+		bigPayload := strings.Repeat("Q", 1300<<10)
+		// Insert id_b first, checkpoint, then id_a so physical offset(id_b) < offset(id_a).
+		if _, err := rpCol.Insert([]byte("id_b"), []byte(fmt.Sprintf(`{"grp":"g","id":2,"pad":%q}`, bigPayload))); err != nil {
+			t.Fatalf("Insert id_b: %v", err)
+		}
+		if err := mgr.FlushAll(); err != nil {
+			t.Fatalf("FlushAll 1: %v", err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint 1: %v", err)
+		}
+		if _, err := rpCol.Insert([]byte("id_a"), []byte(fmt.Sprintf(`{"grp":"g","id":1,"pad":%q}`, bigPayload))); err != nil {
+			t.Fatalf("Insert id_a: %v", err)
+		}
+		if err := mgr.FlushAll(); err != nil {
+			t.Fatalf("FlushAll 2: %v", err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint 2: %v", err)
+		}
+		var rpIDs []string
+		if _, err := rpCol.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			IncludeRawDoc: true,
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			rpIDs = append(rpIDs, string(r.ID))
+			return true, nil
+		}); err != nil || len(rpIDs) != 2 || rpIDs[0] != "id_a" || rpIDs[1] != "id_b" {
+			t.Fatalf("reverse-pointer singleton chunk VisitRowsWithIndexes got (ids=%v, err=%v), want ([id_a id_b], nil)", rpIDs, err)
 		}
 	})
 }

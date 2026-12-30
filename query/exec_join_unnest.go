@@ -651,12 +651,21 @@ func (cp *CompiledPlan) applyLookup(
 	rows []stagedRow,
 	stats *ExecutionStats,
 ) ([]stagedRow, error) {
+	out, _, err := cp.applyLookupWithMem(ctx, rows, stats)
+	return out, err
+}
+
+func (cp *CompiledPlan) applyLookupWithMem(
+	ctx context.Context,
+	rows []stagedRow,
+	stats *ExecutionStats,
+) ([]stagedRow, int64, error) {
 	spec := cp.plan.Lookup
 	if spec == nil || len(rows) == 0 {
-		return rows, nil
+		return rows, 0, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	foreignCol, err := cp.resolver.OpenCollection(spec.ForeignCollection)
 	if err != nil {
@@ -670,12 +679,12 @@ func (cp *CompiledPlan) applyLookup(
 					rows[i].tuple[cp.lookupRawBSONDocIdx] = NullValue()
 				}
 			}
-			return rows, nil
+			return rows, 0, nil
 		}
-		return nil, fmt.Errorf("%w: open foreign collection %q: %v", ErrUnsupportedPlan, spec.ForeignCollection, err)
+		return nil, 0, fmt.Errorf("%w: open foreign collection %q: %v", ErrUnsupportedPlan, spec.ForeignCollection, err)
 	}
 	if foreignCol == nil {
-		return nil, fmt.Errorf("%w: foreign collection %q is nil", ErrUnsupportedPlan, spec.ForeignCollection)
+		return nil, 0, fmt.Errorf("%w: foreign collection %q is nil", ErrUnsupportedPlan, spec.ForeignCollection)
 	}
 
 	var (
@@ -685,7 +694,7 @@ func (cp *CompiledPlan) applyLookup(
 	if foreignCol.RLSEnabled() {
 		rlsRes, rlsErr := foreignCol.ResolveRLSRead(ctx)
 		if rlsErr != nil {
-			return nil, rlsErr
+			return nil, 0, rlsErr
 		}
 		if !rlsRes.Bypass {
 			foreignRLSEnforced = true
@@ -696,12 +705,12 @@ func (cp *CompiledPlan) applyLookup(
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
 	foreignView, err := foreignCol.OpenCollectionReadViewContext(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = foreignView.Close() }()
 	foreignMeta, err := foreignView.Meta()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	foreignFmt := foreignMeta.Options.DocumentFormat
 
@@ -763,7 +772,9 @@ func (cp *CompiledPlan) applyLookup(
 	for i := range rows {
 		memUsed += int64(len(rows[i].id)) + int64(len(rows[i].doc)) + int64(len(rows[i].tuple))*valueElemSize
 		for _, tv := range rows[i].tuple {
-			memUsed += ValueApproxBytes(tv)
+			if extra := ValueApproxBytes(tv) - valueElemSize; extra > 0 {
+				memUsed += extra
+			}
 		}
 	}
 
@@ -866,7 +877,7 @@ func (cp *CompiledPlan) applyLookup(
 		if foreignFmt == collections.DocumentFormatTemplateV1 {
 			mat, err = foreignCol.NewStoredDocumentJSONMaterializer()
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			defer mat.Close()
 		}
@@ -874,7 +885,7 @@ func (cp *CompiledPlan) applyLookup(
 		if len(spec.ForeignFields) > 0 {
 			proj, err = foreignCol.NewRowFieldProjector(spec.ForeignFields, collections.RowFieldProjectorOptions{})
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			defer proj.Close()
 			scratch.EnsureTuple(len(spec.ForeignFields))
@@ -882,7 +893,7 @@ func (cp *CompiledPlan) applyLookup(
 		for i, k := range uniqueKeys {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			// Foreign document IDs on JSON/TemplateV1 collections are KindString;
@@ -895,11 +906,11 @@ func (cp *CompiledPlan) applyLookup(
 			var docFmt collections.DocumentFormat
 			scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormat(keyBytes, scratch.DocBuf[:0])
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			stats.PrimaryDocsRead++
 			if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
-				return nil, ErrScanLimitExceeded
+				return nil, 0, ErrScanLimitExceeded
 			}
 			if !found {
 				scratch.RowArena.Reset()
@@ -911,12 +922,12 @@ func (cp *CompiledPlan) applyLookup(
 					var matErr error
 					checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
 					if matErr != nil {
-						return nil, matErr
+						return nil, 0, matErr
 					}
 				}
 				allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSRes.Principal, foreignRLSRes.Policy, checkDoc)
 				if rlsErr != nil {
-					return nil, rlsErr
+					return nil, 0, rlsErr
 				}
 				if !allowed {
 					scratch.RowArena.Reset()
@@ -928,7 +939,7 @@ func (cp *CompiledPlan) applyLookup(
 			if proj != nil {
 				_, err = proj.Extract(scratch.DocBuf, scratch.Projected)
 				if err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 				fVals := make([]Value, len(spec.ForeignFields))
 				for fi, fn := range spec.ForeignFields {
@@ -936,7 +947,7 @@ func (cp *CompiledPlan) applyLookup(
 					if scratch.Projected[fi].Kind == collections.ProjectedScalarOther {
 						fv, err = extractLookupStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
-							return nil, err
+							return nil, 0, err
 						}
 					} else {
 						fv = ValueFromProjectedScalar(scratch.Projected[fi])
@@ -947,7 +958,7 @@ func (cp *CompiledPlan) applyLookup(
 			} else {
 				obj, err = decodeDocumentAsObject(docFmt, keyBytes, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 				if err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			if needRawDoc {
@@ -955,12 +966,12 @@ func (cp *CompiledPlan) applyLookup(
 				if maxMem > 0 {
 					rem = maxMem - memUsed
 					if rem <= 0 {
-						return nil, ErrMemoryLimitExceeded
+						return nil, 0, ErrMemoryLimitExceeded
 					}
 				}
 				rawObj, err = decodeLookupRawDoc(docFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, rem)
 				if err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			rawBSONVal := NullValue()
@@ -969,7 +980,7 @@ func (cp *CompiledPlan) applyLookup(
 			}
 			stats.FullDocsMaterialized++
 			if err := addForeignMatch(CloneValueOwned(k), obj, rawObj, rawBSONVal); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			scratch.RowArena.Reset()
 		}
@@ -1011,14 +1022,14 @@ func (cp *CompiledPlan) applyLookup(
 		if foreignFmt == collections.DocumentFormatTemplateV1 {
 			mat, err = foreignCol.NewStoredDocumentJSONMaterializer()
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			defer mat.Close()
 		}
 
 		for start := 0; start < len(uniqueKeys); start += lookupIndexBatchSize {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			end := start + lookupIndexBatchSize
 			if end > len(uniqueKeys) {
@@ -1036,7 +1047,7 @@ func (cp *CompiledPlan) applyLookup(
 			if maxMem > 0 {
 				rem := maxMem - memUsed
 				if rem <= 0 {
-					return nil, ErrMemoryLimitExceeded
+					return nil, 0, ErrMemoryLimitExceeded
 				}
 				maxDecodeBytes = rem
 				if includeRawDoc {
@@ -1382,12 +1393,12 @@ func (cp *CompiledPlan) applyLookup(
 			stats.PrimaryDocsRead += batchScanned + batchExtraReads
 			if err != nil {
 				if errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
-					return nil, ErrMemoryLimitExceeded
+					return nil, 0, ErrMemoryLimitExceeded
 				}
 				if errors.Is(err, collections.ErrIndexedScanLimitExceeded) {
-					return nil, ErrScanLimitExceeded
+					return nil, 0, ErrScanLimitExceeded
 				}
-				return nil, err
+				return nil, 0, err
 			}
 		}
 
@@ -1417,7 +1428,7 @@ func (cp *CompiledPlan) applyLookup(
 			ctx, foreignCol, foreignMeta, spec, uniqueKeys, checkKeyNeeded,
 			foreignRLSEnforced, foreignRLSRes, workers, memUsed, maxMem, stats,
 		); colErr != nil {
-			return nil, colErr
+			return nil, 0, colErr
 		} else if handled {
 			usedColumnar = true
 			sort.Slice(colMatches, func(i, j int) bool {
@@ -1428,7 +1439,7 @@ func (cp *CompiledPlan) applyLookup(
 			})
 			for _, m := range colMatches {
 				if err := addForeignMatch(m.key, m.obj, Value{}, Value{}); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 		}
@@ -1646,7 +1657,7 @@ func (cp *CompiledPlan) applyLookup(
 				return nil
 			})
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			stats.PrimaryDocsRead += totalDocs.Load()
 			stats.FullDocsMaterialized += totalFullMats.Load()
@@ -1657,7 +1668,7 @@ func (cp *CompiledPlan) applyLookup(
 				})
 				for _, m := range mergedRawMatches {
 					if err := addForeignMatch(m.key, m.obj, m.raw, m.rawBSON); err != nil {
-						return nil, err
+						return nil, 0, err
 					}
 				}
 			} else {
@@ -1666,7 +1677,7 @@ func (cp *CompiledPlan) applyLookup(
 				})
 				for _, m := range mergedMatches {
 					if err := addForeignMatch(m.key, m.obj, Value{}, Value{}); err != nil {
-						return nil, err
+						return nil, 0, err
 					}
 				}
 			}
@@ -1686,7 +1697,7 @@ func (cp *CompiledPlan) applyLookup(
 	for i := range rows {
 		if i&1023 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 		r := rows[i]
@@ -1801,7 +1812,7 @@ func (cp *CompiledPlan) applyLookup(
 			if len(matchScratch) > 0 {
 				outMem += int64(len(matchScratch)) * valueElemSize
 				if maxMem > 0 && outMem > maxMem {
-					return nil, ErrMemoryLimitExceeded
+					return nil, 0, ErrMemoryLimitExceeded
 				}
 			}
 			arr := make([]Value, len(matchScratch))
@@ -1819,12 +1830,12 @@ func (cp *CompiledPlan) applyLookup(
 			for mi, obj := range matchScratch {
 				if mi&1023 == 0 {
 					if err := ctx.Err(); err != nil {
-						return nil, err
+						return nil, 0, err
 					}
 				}
 				outMem += int64(len(r.tuple))*valueElemSize + int64(len(r.id)) + 64
 				if maxMem > 0 && outMem > maxMem {
-					return nil, ErrMemoryLimitExceeded
+					return nil, 0, ErrMemoryLimitExceeded
 				}
 				tup := make([]Value, len(r.tuple))
 				copy(tup, r.tuple)
@@ -1860,12 +1871,12 @@ func (cp *CompiledPlan) applyLookup(
 				for mi, obj := range matchScratch {
 					if mi&1023 == 0 {
 						if err := ctx.Err(); err != nil {
-							return nil, err
+							return nil, 0, err
 						}
 					}
 					outMem += int64(len(r.tuple))*valueElemSize + int64(len(r.id)) + 64
 					if maxMem > 0 && outMem > maxMem {
-						return nil, ErrMemoryLimitExceeded
+						return nil, 0, ErrMemoryLimitExceeded
 					}
 					tup := make([]Value, len(r.tuple))
 					copy(tup, r.tuple)
@@ -1892,7 +1903,7 @@ func (cp *CompiledPlan) applyLookup(
 	if outMem > stats.MemoryBytesUsed {
 		stats.MemoryBytesUsed = outMem
 	}
-	return out, nil
+	return out, outMem, nil
 }
 
 type columnarLookupMatch struct {

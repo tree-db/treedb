@@ -1117,8 +1117,28 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		keyBuf := make([]Value, len(cp.lateMatOrderBy))
 		rowIdx := 0
 		var extraPrimaryReads int64
+		var topNDocBufCharged int64
+		var topNChargeLive func(int64) error
 		var topNRemDecode func() (int64, error)
 		if maxMem > 0 {
+			topNChargeLive = func(delta int64) error {
+				if delta == 0 {
+					return nil
+				}
+				if delta > 0 {
+					next := heapMem.Add(delta)
+					if next > maxMem {
+						heapMem.Add(-delta)
+						return ErrMemoryLimitExceeded
+					}
+					if next > stats.MemoryBytesUsed {
+						stats.MemoryBytesUsed = next
+					}
+					return nil
+				}
+				heapMem.Add(delta)
+				return nil
+			}
 			topNRemDecode = func() (int64, error) {
 				rem := maxMem - heapMem.Load()
 				if rem <= 0 {
@@ -1127,6 +1147,15 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				return rem, nil
 			}
 		}
+		defer func() {
+			if topNDocBufCharged > 0 {
+				if topNChargeLive != nil {
+					_ = topNChargeLive(-topNDocBufCharged)
+				}
+				topNDocBufCharged = 0
+			}
+			scratch.DocBuf = nil
+		}()
 		diag, err := cp.col.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
 			Predicates:                cp.indexPreds,
 			Combinator:                cp.indexCombinator,
@@ -1135,6 +1164,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			MaxScanDocs:               cp.opts.MaxScanDocs,
 			MaxDecodeBytes:            maxMem,
 			RemainingDecodeBytes:      topNRemDecode,
+			ChargeLiveRawBytes:        topNChargeLive,
 		}, func(r collections.IndexedRowResult) (bool, error) {
 			if rowIdx&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -1168,12 +1198,46 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 						docLoaded = true
 					}
 					if docFound && len(rawDoc) > 0 {
-						if rowFmt == collections.DocumentFormatTemplateV1 && mat == nil {
+						if rowFmt == collections.DocumentFormatTemplateV1 && rawDoc[0] != '{' {
+							if mat == nil {
+								var mErr error
+								mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+								if mErr != nil {
+									return false, mErr
+								}
+							}
 							var mErr error
-							mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+							if maxMem > 0 {
+								rem := maxMem - heapMem.Load() + topNDocBufCharged
+								if rem <= 0 {
+									return false, ErrMemoryLimitExceeded
+								}
+								scratch.DocBuf, mErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.DocBuf[:0], rawDoc, rem)
+								if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+									return false, ErrMemoryLimitExceeded
+								}
+							} else {
+								scratch.DocBuf, mErr = mat.MaterializeJSONInto(scratch.DocBuf[:0], rawDoc)
+							}
 							if mErr != nil {
 								return false, mErr
 							}
+							if topNChargeLive != nil {
+								newCap := int64(cap(scratch.DocBuf))
+								if delta := newCap - topNDocBufCharged; delta != 0 {
+									if cErr := topNChargeLive(delta); cErr != nil {
+										scratch.DocBuf = nil
+										if topNDocBufCharged > 0 {
+											_ = topNChargeLive(-topNDocBufCharged)
+											topNDocBufCharged = 0
+										}
+										return false, ErrMemoryLimitExceeded
+									}
+									topNDocBufCharged = newCap
+								}
+							}
+							rawDoc = scratch.DocBuf
+							rowFmt = collections.DocumentFormatJSON
 						}
 						v, sErr := extractStructuredFieldValue(rowFmt, rawDoc, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if sErr != nil {
@@ -2483,65 +2547,74 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		var docFound bool
 		var rowFmt collections.DocumentFormat
 		var rawDoc []byte
+		ensureBoundedTemplateJSON := func() error {
+			if !docFound || len(rawDoc) == 0 || rowFmt != collections.DocumentFormatTemplateV1 || rawDoc[0] == '{' {
+				return nil
+			}
+			if mat == nil {
+				var mErr error
+				mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+				if mErr != nil {
+					return mErr
+				}
+			}
+			var mErr error
+			if useVisitor && maxMem > 0 {
+				rem := maxMem - sharedMem.Load() + docBufCharged
+				if rem <= 0 {
+					if reclaimIdleRowArena != nil && reclaimIdleRowArena() {
+						rem = maxMem - sharedMem.Load() + docBufCharged
+					}
+					if rem <= 0 {
+						return ErrMemoryLimitExceeded
+					}
+				}
+				scratch.DocBuf, mErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.DocBuf[:0], rawDoc, rem)
+				if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+					return ErrMemoryLimitExceeded
+				}
+			} else if maxMem > 0 {
+				scratch.DocBuf, mErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.DocBuf[:0], rawDoc, maxMem)
+				if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+					return ErrMemoryLimitExceeded
+				}
+			} else {
+				scratch.DocBuf, mErr = mat.MaterializeJSONInto(scratch.DocBuf[:0], rawDoc)
+			}
+			if mErr != nil {
+				return mErr
+			}
+			if useVisitor && maxMem > 0 {
+				newCap := int64(cap(scratch.DocBuf))
+				if delta := newCap - docBufCharged; delta != 0 {
+					if err := chargeShared(delta); err != nil {
+						scratch.DocBuf = nil
+						if docBufCharged > 0 {
+							_ = chargeShared(-docBufCharged)
+							docBufCharged = 0
+						}
+						return ErrMemoryLimitExceeded
+					}
+					docBufCharged = newCap
+				}
+			}
+			// Reuse expanded JSON for any structured projected fields on
+			// this row so extractStructuredFieldValue does not materialize
+			// a second copy into scratch.JSONBuf.
+			rawDoc = scratch.DocBuf
+			rowFmt = collections.DocumentFormatJSON
+			return nil
+		}
 		if cp.scanNeedsRawDoc && len(r.RawDoc) > 0 {
 			rawDoc = r.RawDoc
 			rowFmt = r.DocFormat
 			docLoaded = true
 			docFound = true
-			if rowFmt == collections.DocumentFormatTemplateV1 && rawDoc[0] != '{' {
-				if mat == nil {
-					var mErr error
-					mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
-					if mErr != nil {
-						return RowMeta{}, mErr
-					}
-				}
-				var mErr error
-				if useVisitor && maxMem > 0 {
-					rem := maxMem - sharedMem.Load() + docBufCharged
-					if rem <= 0 {
-						if reclaimIdleRowArena != nil && reclaimIdleRowArena() {
-							rem = maxMem - sharedMem.Load() + docBufCharged
-						}
-						if rem <= 0 {
-							return RowMeta{}, ErrMemoryLimitExceeded
-						}
-					}
-					scratch.DocBuf, mErr = mat.MaterializeJSONIntoWithMaxBytes(scratch.DocBuf[:0], rawDoc, rem)
-					if errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
-						return RowMeta{}, ErrMemoryLimitExceeded
-					}
-				} else {
-					scratch.DocBuf, mErr = mat.MaterializeJSONInto(scratch.DocBuf[:0], rawDoc)
-				}
-				if mErr != nil {
-					return RowMeta{}, mErr
-				}
-				if useVisitor && maxMem > 0 {
-					newCap := int64(cap(scratch.DocBuf))
-					if delta := newCap - docBufCharged; delta != 0 {
-						if err := chargeShared(delta); err != nil {
-							scratch.DocBuf = nil
-							if docBufCharged > 0 {
-								_ = chargeShared(-docBufCharged)
-								docBufCharged = 0
-							}
-							return RowMeta{}, ErrMemoryLimitExceeded
-						}
-						docBufCharged = newCap
-					}
-				}
-				// Reuse expanded JSON for any structured projected fields on
-				// this row so extractStructuredFieldValue does not materialize
-				// a second copy into scratch.JSONBuf.
-				rawDoc = scratch.DocBuf
-				rowFmt = collections.DocumentFormatJSON
-				meta.Document = scratch.DocBuf
-				meta.DocFormat = collections.DocumentFormatJSON
-			} else {
-				meta.Document = rawDoc
-				meta.DocFormat = rowFmt
+			if err := ensureBoundedTemplateJSON(); err != nil {
+				return RowMeta{}, err
 			}
+			meta.Document = rawDoc
+			meta.DocFormat = rowFmt
 		}
 		for pi := 0; pi < len(r.Values) && pi < len(cp.projectedFields); pi++ {
 			if r.Values[pi].Kind == collections.ProjectedScalarOther {
@@ -2569,12 +2642,8 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 					}
 				}
 				if docFound && len(rawDoc) > 0 {
-					if rowFmt == collections.DocumentFormatTemplateV1 && mat == nil {
-						var mErr error
-						mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
-						if mErr != nil {
-							return RowMeta{}, mErr
-						}
+					if err := ensureBoundedTemplateJSON(); err != nil {
+						return RowMeta{}, err
 					}
 					v, sErr := extractStructuredFieldValue(rowFmt, rawDoc, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if sErr != nil {
@@ -3558,16 +3627,9 @@ func (cp *CompiledPlan) finishStagedPipelineWithBaseMem(ctx context.Context, sta
 	}
 	if cp.plan.Lookup != nil {
 		var err error
-		staged, err = cp.applyLookup(ctx, staged, stats)
+		staged, baseMem, err = cp.applyLookupWithMem(ctx, staged, stats)
 		if err != nil {
 			return nil, err
-		}
-		baseMem = 0
-		for i := range staged {
-			baseMem += int64(len(staged[i].id)) + int64(len(staged[i].doc)) + int64(len(staged[i].tuple))*valueElemSize
-			for _, tv := range staged[i].tuple {
-				baseMem += ValueApproxBytes(tv)
-			}
 		}
 	}
 

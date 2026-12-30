@@ -2677,16 +2677,16 @@ func TestDocLiteralPath_AutoreviewRound3Regressions(t *testing.T) {
 		if _, err := nrCol.Insert([]byte("n1"), []byte(`{"id":1,"k":10,"items":["from_r"],"a.b":["rhs_arr"]}`)); err != nil {
 			t.Fatalf("Insert j_nest_rhs: %v", err)
 		}
-		var matchedK int64
+		var matchedLeftID, matchedK int64
 		if err := db.QueryRow(`
-			SELECT r.k
+			SELECT l.id, r.k
 			FROM j_nest_lhs AS l
 			RIGHT JOIN j_nest_rhs AS r ON l.payload."a.b" = r.k
-		`).Scan(&matchedK); err != nil {
+		`).Scan(&matchedLeftID, &matchedK); err != nil {
 			t.Fatalf("RIGHT JOIN ON l.payload.\"a.b\" = r.k: %v", err)
 		}
-		if matchedK != 10 {
-			t.Fatalf("RIGHT JOIN ON l.payload.\"a.b\" = r.k got %d, want 10", matchedK)
+		if matchedLeftID != 1 || matchedK != 10 {
+			t.Fatalf("RIGHT JOIN ON l.payload.\"a.b\" = r.k got (l.id=%d, r.k=%d), want (1, 10)", matchedLeftID, matchedK)
 		}
 		if err := db.QueryRow(`
 			SELECT r.k

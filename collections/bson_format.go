@@ -1273,3 +1273,144 @@ func bsonRawStringBytes(value bson.RawValue) ([]byte, bool) {
 	}
 	return value.Value[lengthPrefixBytes : lengthPrefixBytes+n-1], true
 }
+
+// bsonExtJSONMinLenExceeds reports whether canonical Extended JSON output for
+// a validated BSON document is guaranteed to exceed maxBytes, scanning raw BSON
+// bytes with zero heap allocations so oversized documents fail before
+// bson.MarshalExtJSON allocates the expanded buffer.
+func bsonExtJSONMinLenExceeds(raw bson.Raw, maxBytes int64) bool {
+	if maxBytes < 0 {
+		return true
+	}
+	var total int64
+	return bsonExtJSONAccumDoc(raw, false, maxBytes, &total)
+}
+
+func bsonExtJSONAccumString(b []byte, maxBytes int64, total *int64) bool {
+	// Opening and closing quotes.
+	*total += 2
+	if *total > maxBytes {
+		return true
+	}
+	for _, c := range b {
+		switch {
+		case c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t':
+			*total += 2
+		case c < 0x20:
+			*total += 6 // \u00XX
+		default:
+			*total++
+		}
+		if *total > maxBytes {
+			return true
+		}
+	}
+	return false
+}
+
+func bsonExtJSONAccumDoc(raw []byte, isArray bool, maxBytes int64, total *int64) bool {
+	if len(raw) < 5 {
+		return false
+	}
+	// Opening and closing braces/brackets.
+	*total += 2
+	if *total > maxBytes {
+		return true
+	}
+	rem := raw[4 : len(raw)-1]
+	first := true
+	for len(rem) > 0 {
+		elem, rest, ok := bsoncore.ReadElement(rem)
+		if !ok {
+			return false
+		}
+		rem = rest
+		if !first {
+			*total++ // comma separator
+			if *total > maxBytes {
+				return true
+			}
+		}
+		first = false
+		if !isArray {
+			keyBytes := elem.KeyBytes()
+			if bsonExtJSONAccumString(keyBytes, maxBytes, total) {
+				return true
+			}
+			*total++ // ':'
+			if *total > maxBytes {
+				return true
+			}
+		}
+		val := elem.Value()
+		switch val.Type {
+		case bsoncore.TypeString:
+			if s, _, ok := bsoncore.ReadString(val.Data); ok {
+				if bsonExtJSONAccumString([]byte(s), maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeSymbol:
+			if s, _, ok := bsoncore.ReadSymbol(val.Data); ok {
+				*total += int64(len(`{"$symbol":}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(s), maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeJavaScript:
+			if s, _, ok := bsoncore.ReadJavaScript(val.Data); ok {
+				*total += int64(len(`{"$code":}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(s), maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeCodeWithScope:
+			if code, scope, _, ok := bsoncore.ReadCodeWithScope(val.Data); ok {
+				*total += int64(len(`{"$code":,"$scope":}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(code), maxBytes, total) || bsonExtJSONAccumDoc(scope, false, maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeBinary:
+			if _, binData, _, ok := bsoncore.ReadBinary(val.Data); ok {
+				b64Len := int64((len(binData)+2)/3) * 4
+				*total += int64(len(`{"$binary":{"base64":"","subType":"00"}}`)) + b64Len
+				if *total > maxBytes {
+					return true
+				}
+			}
+		case bsoncore.TypeRegex:
+			if pat, opts, _, ok := bsoncore.ReadRegex(val.Data); ok {
+				*total += int64(len(`{"$regularExpression":{"pattern":,"options":}}`))
+				if *total > maxBytes || bsonExtJSONAccumString([]byte(pat), maxBytes, total) || bsonExtJSONAccumString([]byte(opts), maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeEmbeddedDocument:
+			if doc, _, ok := bsoncore.ReadDocument(val.Data); ok {
+				if bsonExtJSONAccumDoc(doc, false, maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeArray:
+			if arr, _, ok := bsoncore.ReadArray(val.Data); ok {
+				if bsonExtJSONAccumDoc(arr, true, maxBytes, total) {
+					return true
+				}
+			}
+		case bsoncore.TypeObjectID:
+			*total += int64(len(`{"$oid":"000000000000000000000000"}`))
+		case bsoncore.TypeBoolean:
+			*total += 4 // "true" (minimum)
+		case bsoncore.TypeNull:
+			*total += 4 // "null"
+		default:
+			// Conservative lower bound (canonical ExtJSON wrappers are always >= 1 byte).
+			*total++
+		}
+		if *total > maxBytes {
+			return true
+		}
+	}
+	return false
+}

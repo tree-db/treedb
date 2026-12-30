@@ -858,6 +858,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		return nil
 	}
 	defer func() {
+		res.Diagnostics.DocsScanned = int64(totalResolved)
 		unlockRead()
 		if req.ChargeLiveRawBytes != nil && liveChargedBytes != 0 {
 			_ = req.ChargeLiveRawBytes(-liveChargedBytes)
@@ -1062,6 +1063,16 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						cut = di
 					}
 					continue
+				}
+				if di == 0 && decodedChunkBytes+actual > chunkByteCap && cut > 1 {
+					// Keep the oversized-first-row exception strictly to a
+					// singleton chunk by dropping/rewinding any later buffered
+					// suffix rows decoded earlier in physical pointer order.
+					for j := 1; j < cut; j++ {
+						docs[j].rawDoc = nil
+					}
+					cut = 1
+					decodedChunkBytes = 0
 				}
 				docs[di].rawDoc = val
 				decodedChunkBytes += actual
@@ -1359,6 +1370,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		return nil
 	}
 	defer func() {
+		res.Diagnostics.DocsScanned = int64(totalResolved)
 		if req.ChargeLiveRawBytes != nil && liveChargedBytes != 0 {
 			_ = req.ChargeLiveRawBytes(-liveChargedBytes)
 			liveChargedBytes = 0
@@ -1525,6 +1537,16 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 						cut = di
 					}
 					continue
+				}
+				if di == 0 && decodedChunkBytes+actual > chunkByteCap && cut > 1 {
+					// Keep the oversized-first-row exception strictly to a
+					// singleton chunk by dropping/rewinding any later buffered
+					// suffix rows decoded earlier in physical pointer order.
+					for j := 1; j < cut; j++ {
+						docs[j].rawDoc = nil
+					}
+					cut = 1
+					decodedChunkBytes = 0
 				}
 				docs[di].rawDoc = val
 				decodedChunkBytes += actual

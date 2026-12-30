@@ -518,20 +518,65 @@ func TestTextV2FlatNormBlockPromoteLen32PreservesCurrentEntry(t *testing.T) {
 
 func TestTextV2BM25FSaturateOverflowAndNaNPruningGuard(t *testing.T) {
 	var idf float64 = 1.5
-	wantMax := math.Nextafter(idf*(textSearchBM25K1+1), math.Inf(1))
+	wantMax := idf * (textSearchBM25K1 + 1)
 	if got := textV2BM25FSaturate(idf, math.MaxFloat64); got != wantMax || math.IsNaN(got) || math.IsInf(got, 0) {
 		t.Fatalf("saturate(MaxFloat64) = %v, want %v", got, wantMax)
 	}
 	if got := textV2BM25FSaturate(idf, math.Inf(1)); got != wantMax || math.IsNaN(got) {
 		t.Fatalf("saturate(+Inf) = %v, want %v", got, wantMax)
 	}
-	// Overflow upper bound must stay >= a lower finite TF score that rounds 1 ULP high.
-	lowTF := math.Ldexp(1.875+13*0x1p-52, 1021)
-	if lo, hi := textV2BM25FSaturate(1, lowTF), textV2BM25FSaturate(1, 4*lowTF); hi < lo {
-		t.Fatalf("overflow bound %v < finite score %v", hi, lo)
+	if got := textV2BM25FUpperBoundSaturate(idf, math.MaxFloat64); !math.IsInf(got, 1) {
+		t.Fatalf("upperBoundSaturate(MaxFloat64) = %v, want +Inf", got)
+	}
+	// Overflow upper bound must stay >= a lower finite TF score even at IDF=log(2)
+	// where finite multiply-then-divide rounds 2 ULPs above idf*(k1+1).
+	lowTF := 0x1.d800000000001p+1021
+	for _, testIDF := range []float64{1, math.Log(2), 1.5} {
+		lo := textV2BM25FSaturate(testIDF, lowTF)
+		hi := textV2BM25FUpperBoundSaturate(testIDF, math.MaxFloat64)
+		if !math.IsInf(hi, 1) || hi < lo {
+			t.Fatalf("idf=%v overflow bound %v < finite score %v", testIDF, hi, lo)
+		}
 	}
 	if got := textV2BM25FSaturate(idf, math.NaN()); got != 0 {
 		t.Fatalf("saturate(NaN) = %v, want 0", got)
+	}
+
+	// Single-buffer incoming scratch must not charge 2*TopK cohorts, and
+	// lazy norm-slot admission must charge 1 slot per call rather than 32 up front.
+	var admitted uint64
+	cat := &nativeTextCatalog{
+		servingStreaming: true,
+		servingTopK:      100,
+		singleTermFields: 128,
+		admit: func(n uint64) error {
+			admitted += n
+			return nil
+		},
+	}
+	if err := cat.admitServingRecordClassified(textV2RootFamilyNormBlocks, false, 64); err != nil {
+		t.Fatalf("admitServingRecordClassified(norm): %v", err)
+	}
+	if admitted != 0 {
+		t.Fatalf("expected norm block lookup not to pre-charge 32 slots, got %d", admitted)
+	}
+	if err := cat.admitNormBlockSlot(); err != nil {
+		t.Fatalf("admitNormBlockSlot: %v", err)
+	}
+	oneSlotCharge, _ := nativeTextStreamingNormRecordCharge(128)
+	if admitted != oneSlotCharge || cat.servingNormSlotsCharged != 1 {
+		t.Fatalf("admitted=%d slots=%d want %d/1", admitted, cat.servingNormSlotsCharged, oneSlotCharge)
+	}
+	admitted = 0
+	var topScratch textV2SearchTopK
+	var sb [64]byte
+	longID := bytes.Repeat([]byte("x"), 256)
+	res := &textV2TopCandidateResolver{catalog: &collectionCatalog{nativeText: cat}}
+	if _, err := topScratch.detachIncomingID(longID, res, &sb); err != nil {
+		t.Fatalf("detachIncomingID: %v", err)
+	}
+	if admitted >= 2*100*uint64(len(longID)) {
+		t.Fatalf("detachIncomingID over-charged %d bytes (expected single scratch buffer)", admitted)
 	}
 
 	top := textV2SearchTopK{limit: 1, useHeap: true}

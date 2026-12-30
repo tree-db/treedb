@@ -37,14 +37,15 @@ type nativeTextCatalog struct {
 	// Streaming Block-Max V2 queries bound live decoded records to O(terms)
 	// posting/position iterators + maxBlocks(4) norm/docmap cache slots via
 	// per-family high-water-mark delta admission. Cleared on exact fallback.
-	servingStreaming       bool
-	servingTerms           uint64
-	servingMaxNormBlocks   uint64
-	servingTopK            uint64
-	servingSourceHighWater [8]uint64
-	servingRecordHighWater [8]uint64
-	servingCopyHighWater   [8]uint64
-	servingTopIDHighWater  uint64
+	servingStreaming        bool
+	servingTerms            uint64
+	servingMaxNormBlocks    uint64
+	servingTopK             uint64
+	servingSourceHighWater  [8]uint64
+	servingRecordHighWater  [8]uint64
+	servingCopyHighWater    [8]uint64
+	servingTopIDHighWater   uint64
+	servingNormSlotsCharged uint64
 	// Only buildNativeTextPhase uses per-codec mutation allocation admission.
 	mutationCodecs bool
 }

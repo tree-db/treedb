@@ -15,6 +15,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/tree"
 )
 
@@ -541,9 +542,30 @@ func (c textV2SearchTopCandidate) documentIDBytes() []byte {
 }
 
 type textV2SearchTopK struct {
-	limit      int
-	useHeap    bool
-	candidates []textV2SearchTopCandidate
+	limit                  int
+	useHeap                bool
+	candidates             []textV2SearchTopCandidate
+	incomingScratch        []byte
+	incomingScratchCharged uint64
+}
+
+func (t *textV2SearchTopK) detachIncomingID(src []byte, r *textV2TopCandidateResolver, stackBuf *[64]byte) ([]byte, error) {
+	if len(src) <= len(stackBuf) {
+		return append(stackBuf[:0], src...), nil
+	}
+	// Reserve only the single detached scratch buffer delta (not 2*TopK cohorts).
+	// Retained Top-K IDs are still charged via admitTopCandidateID when kept.
+	if r != nil && r.catalog != nil && r.catalog.nativeText != nil {
+		charge := memtable.COWAllocationCharge(uint64(len(src)))
+		if charge > t.incomingScratchCharged {
+			if err := r.catalog.nativeText.admit(charge - t.incomingScratchCharged); err != nil {
+				return nil, err
+			}
+			t.incomingScratchCharged = charge
+		}
+	}
+	t.incomingScratch = append(t.incomingScratch[:0], src...)
+	return t.incomingScratch, nil
 }
 
 func (t *textV2SearchTopK) threshold() (float64, bool) {
@@ -618,18 +640,22 @@ func (t *textV2SearchTopK) addCandidateHeap(
 	if t == nil || t.limit <= 0 || math.IsNaN(candidate.score) || math.IsInf(candidate.score, 0) {
 		return -1, false, false, nil
 	}
+	if len(t.candidates) >= t.limit && candidate.score < t.candidates[0].score {
+		return -1, false, false, nil
+	}
 	// Detach recyclable incoming docmap bytes before any heap comparison can
 	// resolve a sibling/grandchild and overwrite the shared arena.
 	var incomingBuf [64]byte
+	var detachedIncoming []byte
 	var detachedR textV2TopCandidateResolver
 	if r != nil && r.hasIncoming && r.incomingDocMap.known == "" && len(r.incomingDocMap.inverse) > 0 {
-		if len(r.incomingDocMap.inverse) > len(incomingBuf) && r.catalog != nil && r.catalog.nativeText != nil {
-			if err := r.catalog.nativeText.admitTopCandidateID(uint64(len(r.incomingDocMap.inverse))); err != nil {
-				return -1, false, false, err
-			}
+		copied, err := t.detachIncomingID(r.incomingDocMap.inverse, r, &incomingBuf)
+		if err != nil {
+			return -1, false, false, err
 		}
+		detachedIncoming = copied
 		detachedR = *r
-		detachedR.incomingDocMap.inverse = append(incomingBuf[:0], r.incomingDocMap.inverse...)
+		detachedR.incomingDocMap.inverse = copied
 		r = &detachedR
 	}
 	beforeThreshold, beforeReady := t.threshold()
@@ -649,15 +675,16 @@ func (t *textV2SearchTopK) addCandidateHeap(
 	}
 	if candidate.score == worst.score {
 		if hasIncomingDocMap && incomingDocMap.known == "" && len(incomingDocMap.inverse) > 0 && r != nil && !worst.hasID() {
-			// Copy out of the recyclable 4-slot docmap arena before r.resolve(worst)
-			// can evict that block and overwrite its backing bytes.
-			if len(incomingDocMap.inverse) > 64 && r.catalog != nil && r.catalog.nativeText != nil {
-				if err := r.catalog.nativeText.admitTopCandidateID(uint64(len(incomingDocMap.inverse))); err != nil {
+			if len(detachedIncoming) == len(incomingDocMap.inverse) && len(detachedIncoming) > 0 {
+				incomingDocMap.inverse = detachedIncoming
+			} else {
+				var tieBuf [64]byte
+				copied, err := t.detachIncomingID(incomingDocMap.inverse, r, &tieBuf)
+				if err != nil {
 					return -1, false, false, err
 				}
+				incomingDocMap.inverse = copied
 			}
-			var incomingBuf [64]byte
-			incomingDocMap.inverse = append(incomingBuf[:0], incomingDocMap.inverse...)
 		}
 		if r != nil && !worst.hasID() {
 			if err := r.resolve(worst); err != nil {
@@ -3487,7 +3514,7 @@ func textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(idf float64, summa
 	if combinedTFUpper <= 0 {
 		return 0, nil
 	}
-	return textV2BM25FSaturate(idf, combinedTFUpper), nil
+	return textV2BM25FUpperBoundSaturate(idf, combinedTFUpper), nil
 }
 
 func textV2BM25FSaturate(idf, combinedTF float64) float64 {
@@ -3497,10 +3524,21 @@ func textV2BM25FSaturate(idf, combinedTF float64) float64 {
 	num := combinedTF * (textSearchBM25K1 + 1)
 	den := combinedTF + textSearchBM25K1
 	if math.IsInf(num, 1) || math.IsInf(den, 1) {
-		// Return one ULP above the theoretical limit so an overflowing upper
-		// bound is strictly conservative relative to a finite multiply-then-divide
-		// score that rounds up by one ULP.
-		return math.Nextafter(idf*(textSearchBM25K1+1), math.Inf(1))
+		return idf * (textSearchBM25K1 + 1)
+	}
+	return idf * (num / den)
+}
+
+func textV2BM25FUpperBoundSaturate(idf, combinedTF float64) float64 {
+	if combinedTF <= 0 || idf == 0 || math.IsNaN(combinedTF) || math.IsNaN(idf) {
+		return 0
+	}
+	num := combinedTF * (textSearchBM25K1 + 1)
+	den := combinedTF + textSearchBM25K1
+	if math.IsInf(num, 1) || math.IsInf(den, 1) {
+		// Return +Inf when the bound calculation overflows so block-max pruning
+		// never skips a finite document score that rounds above idf*(k1+1).
+		return math.Inf(1)
 	}
 	return idf * (num / den)
 }
@@ -4238,6 +4276,42 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 		reuse := directReuse
 		if !directMapped {
 			reuse = cache.borrowNormBlock()
+		}
+		if useFlat && reuse.flat == nil && catalog.nativeText.servingStreaming {
+			if err := catalog.nativeText.admitNormBlockSlot(); err != nil {
+				if errors.Is(err, memtable.ErrCOWCapacity) {
+					if directMapped && cache.flatNormSlots != nil {
+						for vi, victim := range cache.flatNormSlots {
+							if victim != nil {
+								if cache.lastNormBlockStart == victim.blockStart {
+									cache.lastNormBlockStart = 0
+									cache.lastNormBlock = textV2SearchNormBlock{}
+								}
+								cache.flatNormSlots[vi] = nil
+								reuse = textV2SearchNormBlock{flat: victim}
+								err = nil
+								break
+							}
+						}
+					} else if !directMapped && len(cache.normBlocks) > 0 {
+						for k, victim := range cache.normBlocks {
+							delete(cache.normBlocks, k)
+							if cache.lastNormBlockStart == k {
+								cache.lastNormBlockStart = 0
+								cache.lastNormBlock = textV2SearchNormBlock{}
+							}
+							if victim.flat != nil {
+								reuse = textV2SearchNormBlock{flat: victim.flat}
+								err = nil
+								break
+							}
+						}
+					}
+				}
+				if err != nil {
+					return textV2SearchNormBlock{}, false, err
+				}
+			}
 		}
 		if useFlat {
 			decoded, found, err = catalog.nativeText.normBlockFlatSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], uint32(len(ctx.fieldNames)), cache.allowed)

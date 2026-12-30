@@ -78,6 +78,24 @@ func (n *nativeTextCatalog) admitV2Serving(def TextIndexDefinition, opts TextSea
 	n.servingRecordHighWater = [8]uint64{}
 	n.servingCopyHighWater = [8]uint64{}
 	n.servingTopIDHighWater = 0
+	n.servingNormSlotsCharged = 0
+	return nil
+}
+
+// admitNormBlockSlot charges one flat norm-cache slot lazily on first
+// population instead of reserving all 32 slots up front.
+func (n *nativeTextCatalog) admitNormBlockSlot() error {
+	if n == nil || !n.servingStreaming {
+		return nil
+	}
+	charge, err := nativeTextStreamingNormRecordCharge(n.singleTermFields)
+	if err != nil {
+		return err
+	}
+	if err := n.admit(charge); err != nil {
+		return err
+	}
+	n.servingNormSlotsCharged++
 	return nil
 }
 
@@ -292,6 +310,11 @@ func (n *nativeTextCatalog) admitServingRecordClassified(family textV2RootFamily
 	}
 	if err != nil {
 		return err
+	}
+	if n.servingStreaming && !isFormat && family == textV2RootFamilyNormBlocks {
+		// Flat norm-cache slots are admitted lazily per populated slot via
+		// admitNormBlockSlot so sparse queries do not pre-charge all 32 slots.
+		return nil
 	}
 	if n.servingStreaming && !isFormat && int(family) < len(n.servingRecordHighWater) {
 		slots := n.servingHighWaterSlots(family)

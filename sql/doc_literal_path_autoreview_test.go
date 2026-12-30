@@ -6035,15 +6035,22 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if shortCircuit.Valid {
 			t.Fatalf("shortCircuit = %q, want NULL", shortCircuit.String)
 		}
-		var inlineObjWhen, projObjWhen string
-		if err := db.QueryRow(`SELECT JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj'), '$.when') FROM ar_bson_nest`).Scan(&inlineObjWhen); err != nil {
-			t.Fatalf("inline obj.when: %v", err)
+		var directObjWhen, inlineObjWhen int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.obj.when'), JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj'), '$.when') FROM ar_bson_nest`).Scan(&directObjWhen, &inlineObjWhen); err != nil {
+			t.Fatalf("direct vs inline obj.when: %v", err)
 		}
-		if err := db.QueryRow(`SELECT JSON_EXTRACT(sub.o, '$.when') FROM (SELECT JSON_EXTRACT(_doc, '$.obj') AS o FROM ar_bson_nest) AS sub`).Scan(&projObjWhen); err != nil {
-			t.Fatalf("projected obj.when: %v", err)
+		if directObjWhen != dtMs || inlineObjWhen != dtMs {
+			t.Fatalf("direct vs inline obj.when = (%d, %d), want (%d, %d)", directObjWhen, inlineObjWhen, dtMs, dtMs)
 		}
-		if inlineObjWhen != projObjWhen {
-			t.Fatalf("inline vs projected obj.when mismatch: inline=%q projected=%q", inlineObjWhen, projObjWhen)
+		var inlineObjWhenDate, projObjWhenDate string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(JSON_EXTRACT(_doc, '$.obj'), '$.when.$date') FROM ar_bson_nest`).Scan(&inlineObjWhenDate); err != nil {
+			t.Fatalf("inline obj.when.$date: %v", err)
+		}
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(sub.o, '$.when.$date') FROM (SELECT JSON_EXTRACT(_doc, '$.obj') AS o FROM ar_bson_nest) AS sub`).Scan(&projObjWhenDate); err != nil {
+			t.Fatalf("projected obj.when.$date: %v", err)
+		}
+		if inlineObjWhenDate != projObjWhenDate || !strings.HasPrefix(inlineObjWhenDate, "2024-03-09T") {
+			t.Fatalf("inline vs projected obj.when.$date mismatch: inline=%q projected=%q", inlineObjWhenDate, projObjWhenDate)
 		}
 		var jtDefault int64
 		if err := db.QueryRow(`

@@ -3,7 +3,9 @@ package query_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -909,6 +911,345 @@ func TestLookupSpec_BSONRawDocFieldsOrderAndSignedDecimal128(t *testing.T) {
 		if bsonSlotRes.Stats.PrimaryDocsRead != baseRes.Stats.PrimaryDocsRead {
 			t.Fatalf("PrimaryDocsRead with RawBSONDocAs on JSON = %d, want %d (same as without RawBSONDocAs)",
 				bsonSlotRes.Stats.PrimaryDocsRead, baseRes.Stats.PrimaryDocsRead)
+		}
+	})
+}
+
+func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	// 1. Nested BSON JSON_EXTRACT preserves leaf type (DateTime -> SQL epoch ms)
+	//    and resolves ordinary nested paths directly without converting unrelated siblings.
+	t.Run("nested_bson_leaf_type_and_sibling_skip", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_nested_bson",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, _ := mgr.OpenCollection("ar_nested_bson")
+		ts := bson.DateTime(1700000000000)
+		rawDoc, err := bson.Marshal(bson.D{
+			{Key: "a", Value: bson.D{
+				{Key: "ts", Value: ts},
+				{Key: "status", Value: "ready"},
+				{Key: "nested_json", Value: `{"k":"from_json_str"}`},
+				{Key: "huge_sibling", Value: strings.Repeat("S", 8192)},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), rawDoc); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		innerA := query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.a")))
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "ar_nested_bson",
+			PostProject: []query.NamedExpr{
+				{Name: "direct_ts", Expr: query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.a.ts")))},
+				{Name: "nested_ts", Expr: query.Call("JSON_EXTRACT", innerA, query.Lit(query.StringValue("$.ts")))},
+				{Name: "nested_ts_ext", Expr: query.Call("JSON_EXTRACT", innerA, query.Lit(query.StringValue("$.ts.$date")))},
+				{Name: "nested_status", Expr: query.Call("JSON_EXTRACT", innerA, query.Lit(query.StringValue("$.status")))},
+				{Name: "nested_missing", Expr: query.Call("JSON_EXTRACT", innerA, query.Lit(query.StringValue("$.missing")))},
+				{Name: "nested_str_json", Expr: query.Call("JSON_EXTRACT", innerA, query.Lit(query.StringValue("$.nested_json.k")))},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 1 {
+			t.Fatalf("rows=%d want 1", len(res.Rows))
+		}
+		vals := res.Rows[0].Values
+		if vals[0].Kind != query.KindInt64 || vals[0].I64 != int64(ts) {
+			t.Fatalf("direct_ts = %v (kind=%v), want int64(%d)", vals[0], vals[0].Kind, ts)
+		}
+		if vals[1].Kind != query.KindInt64 || vals[1].I64 != int64(ts) {
+			t.Fatalf("nested_ts = %v (kind=%v), want int64(%d) matching direct_ts", vals[1], vals[1].Kind, ts)
+		}
+		if vals[2].Kind != query.KindString || !strings.HasPrefix(vals[2].AsString(), "2023-11-14T") {
+			t.Fatalf("nested_ts_ext = %v (kind=%v), want ISO date string", vals[2], vals[2].Kind)
+		}
+		if vals[3].Kind != query.KindString || vals[3].AsString() != "ready" {
+			t.Fatalf("nested_status = %v, want ready", vals[3])
+		}
+		if !vals[4].IsNullOrMissing() {
+			t.Fatalf("nested_missing = %v, want NULL", vals[4])
+		}
+		if vals[5].Kind != query.KindString || vals[5].AsString() != "from_json_str" {
+			t.Fatalf("nested_str_json = %v, want from_json_str", vals[5])
+		}
+	})
+
+	// 2. Raw-doc residual query with MaxScanDocs=1 and LIMIT 1 enforces MaxScanDocs
+	//    incrementally instead of fetching all index candidates upfront.
+	t.Run("raw_doc_residual_max_scan_docs_incremental", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_max_scan_raw",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, _ := mgr.OpenCollection("ar_max_scan_raw")
+		if _, err := col.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp"}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		for i := 0; i < 6; i++ {
+			rawDoc, err := bson.Marshal(bson.D{
+				{Key: "grp", Value: "g"},
+				{Key: "ts", Value: bson.DateTime(1700000000000 + int64(i)*1000)},
+				{Key: "tag", Value: fmt.Sprintf("t%d", i)},
+			})
+			if err != nil {
+				t.Fatalf("marshal %d: %v", i, err)
+			}
+			if _, err := col.Insert([]byte(fmt.Sprintf("k%02d", i)), rawDoc); err != nil {
+				t.Fatalf("insert %d: %v", i, err)
+			}
+		}
+
+		// First doc passes residual -> succeeds with PrimaryDocsRead <= 1.
+		planMatchFirst := query.QueryPlan{
+			CollectionName: "ar_max_scan_raw",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.IsNotNull(query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.ts.$date")))),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "tag", Expr: query.Field("tag")},
+			},
+			Limit: 1,
+		}
+		cp1, err := query.Compile(col, mgr, planMatchFirst, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			MaxScanDocs:   1,
+			Workers:       1,
+		})
+		if err != nil {
+			t.Fatalf("Compile planMatchFirst: %v", err)
+		}
+		res1, err := cp1.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute planMatchFirst: %v", err)
+		}
+		if len(res1.Rows) != 1 || res1.Stats.PrimaryDocsRead > 1 {
+			t.Fatalf("planMatchFirst got rows=%d PrimaryDocsRead=%d, want 1 row and <=1 primary doc read", len(res1.Rows), res1.Stats.PrimaryDocsRead)
+		}
+
+		// Residual never matches -> must fail with ErrScanLimitExceeded after 1 doc.
+		planNoMatch := query.QueryPlan{
+			CollectionName: "ar_max_scan_raw",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.Eq(query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.ts.$date"))), query.Lit(query.StringValue("1999-01-01T00:00:00Z"))),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "tag", Expr: query.Field("tag")},
+			},
+			Limit: 1,
+		}
+		cp2, err := query.Compile(col, mgr, planNoMatch, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			MaxScanDocs:   1,
+			Workers:       1,
+		})
+		if err != nil {
+			t.Fatalf("Compile planNoMatch: %v", err)
+		}
+		if _, err := cp2.Execute(ctx); !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("Execute planNoMatch err = %v, want ErrScanLimitExceeded", err)
+		}
+	})
+
+	// 3. Staged indexed scan counts retained RawDoc bytes and staged tuples together.
+	t.Run("staged_indexed_scan_combined_raw_and_staged_budget", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_staged_budget",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, _ := mgr.OpenCollection("ar_staged_budget")
+		if _, err := col.CreateIndex(collections.IndexDefinition{Name: "idx_grp", Field: "grp"}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		var totalRawBytes int64
+		for i := 0; i < 4; i++ {
+			keep := i < 2
+			rawDoc, err := bson.Marshal(bson.D{
+				{Key: "grp", Value: "g"},
+				{Key: "ord", Value: int64(4 - i)},
+				{Key: "keep", Value: keep},
+				{Key: "ts", Value: bson.DateTime(1700000000000)},
+				{Key: "pad", Value: strings.Repeat("P", 2048)},
+			})
+			if err != nil {
+				t.Fatalf("marshal %d: %v", i, err)
+			}
+			totalRawBytes += int64(len(rawDoc))
+			if _, err := col.Insert([]byte(fmt.Sprintf("s%02d", i)), rawDoc); err != nil {
+				t.Fatalf("insert %d: %v", i, err)
+			}
+		}
+
+		// Project pad twice via PreProject so staged rows 0..1 exceed their own RawDocs
+		// while rows 2..3 (filtered out) still retain their RawDocs during row 1 staging.
+		plan := query.QueryPlan{
+			CollectionName: "ar_staged_budget",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.And(
+					query.Eq(query.Field("keep"), query.Lit(query.BoolValue(true))),
+					query.IsNotNull(query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.ts.$date")))),
+				),
+			),
+			PreProject: []query.NamedExpr{
+				{Name: "p1", Expr: query.Field("pad")},
+				{Name: "p2", Expr: query.Field("pad")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "ord", Desc: false}},
+			PostProject: []query.NamedExpr{
+				{Name: "ord", Expr: query.Field("ord")},
+				{Name: "p1", Expr: query.Field("p1")},
+				{Name: "p2", Expr: query.Field("p2")},
+			},
+		}
+		cpUnbounded, err := query.Compile(col, mgr, plan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile unbounded: %v", err)
+		}
+		if cpUnbounded.Explain().Route != query.RouteIndexedRowScan {
+			t.Fatalf("expected RouteIndexedRowScan, got %s", cpUnbounded.Explain().Route)
+		}
+		resUnbounded, err := cpUnbounded.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute unbounded: %v", err)
+		}
+		if len(resUnbounded.Rows) != 2 {
+			t.Fatalf("unbounded rows = %d, want 2", len(resUnbounded.Rows))
+		}
+		// Combined peak must exceed totalRawBytes alone (because rows 0..1 staged tuples
+		// coexist with unread RawDocs for rows 2..3).
+		if resUnbounded.Stats.MemoryBytesUsed <= totalRawBytes {
+			t.Fatalf("MemoryBytesUsed = %d, want > totalRawBytes (%d)", resUnbounded.Stats.MemoryBytesUsed, totalRawBytes)
+		}
+		// Budget strictly above totalRawBytes alone (so collection scan passes) yet below
+		// combined peak must fail with ErrMemoryLimitExceeded.
+		midBudget := totalRawBytes + 512
+		if midBudget >= resUnbounded.Stats.MemoryBytesUsed {
+			t.Fatalf("unexpectedly small combined overhead: totalRaw=%d peak=%d", totalRawBytes, resUnbounded.Stats.MemoryBytesUsed)
+		}
+		cpTight, err := query.Compile(col, mgr, plan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: midBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile tight: %v", err)
+		}
+		if _, err := cpTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("Execute tight (budget=%d, totalRaw=%d, peak=%d) err = %v, want ErrMemoryLimitExceeded",
+				midBudget, totalRawBytes, resUnbounded.Stats.MemoryBytesUsed, err)
+		}
+	})
+
+	// 4. Indexed lookup Strategy 2 charges unread batch RawDocs and retained matches together.
+	t.Run("indexed_lookup_combined_raw_and_matches_budget", func(t *testing.T) {
+		for _, name := range []string{"ar_lk_left", "ar_lk_right"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    name,
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection %s: %v", name, err)
+			}
+		}
+		leftCol, _ := mgr.OpenCollection("ar_lk_left")
+		rightCol, _ := mgr.OpenCollection("ar_lk_right")
+		if _, err := rightCol.CreateIndex(collections.IndexDefinition{Name: "idx_fk", Field: "fk"}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		lDoc, err := bson.Marshal(bson.D{{Key: "fk", Value: int64(1)}})
+		if err != nil {
+			t.Fatalf("marshal left: %v", err)
+		}
+		if _, err := leftCol.Insert([]byte("l1"), lDoc); err != nil {
+			t.Fatalf("insert left: %v", err)
+		}
+		var totalForeignRaw int64
+		for i := 0; i < 4; i++ {
+			rDoc, err := bson.Marshal(bson.D{
+				{Key: "fk", Value: int64(1)},
+				{Key: "pad", Value: strings.Repeat("R", 2048)},
+			})
+			if err != nil {
+				t.Fatalf("marshal right %d: %v", i, err)
+			}
+			totalForeignRaw += int64(len(rDoc))
+			if _, err := rightCol.Insert([]byte(fmt.Sprintf("r%02d", i)), rDoc); err != nil {
+				t.Fatalf("insert right %d: %v", i, err)
+			}
+		}
+
+		// Requesting RawDocAs + RawBSONDocAs + full object makes each decoded match
+		// exceed its own RawDoc size, so mid-batch (matches 0..i + unread RawDocs i+1..3)
+		// exceeds totalForeignRaw alone even when totalForeignRaw fits.
+		plan := query.QueryPlan{
+			CollectionName: "ar_lk_left",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "ar_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				RawDocAs:          "raw",
+				RawBSONDocAs:      "raw_bson",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "fk", Expr: query.Field("fk")},
+			},
+		}
+		cpUnbounded, err := query.Compile(leftCol, mgr, plan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile unbounded lookup: %v", err)
+		}
+		resUnbounded, err := cpUnbounded.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute unbounded lookup: %v", err)
+		}
+		if len(resUnbounded.Rows) != 4 {
+			t.Fatalf("unbounded lookup rows = %d, want 4", len(resUnbounded.Rows))
+		}
+		// Budget strictly above totalForeignRaw + small left row, yet below combined peak.
+		midBudget := totalForeignRaw + 2048
+		if midBudget >= resUnbounded.Stats.MemoryBytesUsed {
+			t.Fatalf("unexpected lookup budget relationship: totalForeignRaw=%d midBudget=%d peak=%d",
+				totalForeignRaw, midBudget, resUnbounded.Stats.MemoryBytesUsed)
+		}
+		cpTight, err := query.Compile(leftCol, mgr, plan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: midBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile tight lookup: %v", err)
+		}
+		if _, err := cpTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("Execute tight lookup (budget=%d, totalForeignRaw=%d, peak=%d) err = %v, want ErrMemoryLimitExceeded",
+				midBudget, totalForeignRaw, resUnbounded.Stats.MemoryBytesUsed, err)
 		}
 	})
 }

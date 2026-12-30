@@ -2276,6 +2276,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 		for i := range res.Rows {
 			retainedRawBytes += int64(len(res.Rows[i].RawDoc))
 		}
+		if retainedRawBytes > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = retainedRawBytes
+		}
 	}
 	releaseRowRawDoc := func(i int) {
 		if req.IncludeRawDoc && len(res.Rows[i].RawDoc) > 0 {
@@ -2619,6 +2622,9 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			}
 			releaseRowRawDoc(i)
 			outMem += rowBytes
+			if cur := outMem + retainedRawBytes; cur > stats.MemoryBytesUsed {
+				stats.MemoryBytesUsed = cur
+			}
 			if maxMem > 0 && outMem+retainedRawBytes > maxMem {
 				return nil, ErrMemoryLimitExceeded
 			}
@@ -2664,6 +2670,7 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 				return nil, err
 			}
 			if !ok {
+				releaseRowRawDoc(i)
 				scratch.RowArena.Reset()
 				continue
 			}
@@ -2681,8 +2688,12 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 			tup[ti] = CloneValueOwned(scratch.Tuple[ti])
 			rowBytes += ValueApproxBytes(tup[ti])
 		}
+		releaseRowRawDoc(i)
 		stagedMem += rowBytes
-		if maxMem > 0 && stagedMem > maxMem {
+		if cur := stagedMem + retainedRawBytes; cur > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = cur
+		}
+		if maxMem > 0 && stagedMem+retainedRawBytes > maxMem {
 			return nil, ErrMemoryLimitExceeded
 		}
 		staged = append(staged, stagedRow{id: bytes.Clone(r.ID), tuple: tup})

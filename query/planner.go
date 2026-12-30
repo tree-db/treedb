@@ -869,7 +869,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	}
 
 	// 7. Indexed Row Scan.
-	if len(cp.indexPreds) > 0 && plan.Unnest == nil && !cp.needsFullDoc && cp.rlsReadCheck == nil {
+	if len(cp.indexPreds) > 0 && plan.Unnest == nil && !cp.needsFullDoc && cp.rlsReadCheck == nil && !(cp.indexResidual && cp.scanNeedsRawDoc && cp.opts.MaxScanDocs > 0) {
 		cp.explain.Route = RouteIndexedRowScan
 		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.QueryRowsWithIndexes")
 		return nil

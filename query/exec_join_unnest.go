@@ -751,20 +751,30 @@ func (cp *CompiledPlan) applyLookup(
 		}
 	}
 
+	var batchRawBytes int64
+	checkForeignMem := func() error {
+		if cur := memUsed + batchRawBytes; cur > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = cur
+		}
+		if maxMem > 0 && memUsed+batchRawBytes > maxMem {
+			return ErrMemoryLimitExceeded
+		}
+		return nil
+	}
 	addForeignMatch := func(k, obj, raw, rawBSON Value) error {
 		nextForeignSeq++
 		seq := nextForeignSeq
 		if needRawDoc {
 			memUsed += ValueApproxBytes(raw) + valueElemSize
-			if maxMem > 0 && memUsed > maxMem {
-				return ErrMemoryLimitExceeded
+			if err := checkForeignMem(); err != nil {
+				return err
 			}
 			foreignRawDocs = append(foreignRawDocs, raw)
 		}
 		if needRawBSONDoc {
 			memUsed += ValueApproxBytes(rawBSON) + valueElemSize
-			if maxMem > 0 && memUsed > maxMem {
-				return ErrMemoryLimitExceeded
+			if err := checkForeignMem(); err != nil {
+				return err
 			}
 			foreignRawBSONDocs = append(foreignRawBSONDocs, rawBSON)
 		}
@@ -798,15 +808,15 @@ func (cp *CompiledPlan) applyLookup(
 					continue
 				}
 				memUsed += ValueApproxBytes(elem) + 32
-				if maxMem > 0 && memUsed > maxMem {
-					return ErrMemoryLimitExceeded
+				if err := checkForeignMem(); err != nil {
+					return err
 				}
 				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj})
 			}
 		}
 		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + 32
-		if maxMem > 0 && memUsed > maxMem {
-			return ErrMemoryLimitExceeded
+		if err := checkForeignMem(); err != nil {
+			return err
 		}
 		h := HashValue(k)
 		foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: k, obj: obj})
@@ -1028,6 +1038,21 @@ func (cp *CompiledPlan) applyLookup(
 			if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
 				return nil, ErrScanLimitExceeded
 			}
+			batchRawBytes = 0
+			if includeRawDoc {
+				for i := range res.Rows {
+					batchRawBytes += int64(len(res.Rows[i].RawDoc))
+				}
+				if err := checkForeignMem(); err != nil {
+					return nil, err
+				}
+			}
+			releaseBatchRawDoc := func(idx int) {
+				if includeRawDoc && len(res.Rows[idx].RawDoc) > 0 {
+					batchRawBytes -= int64(len(res.Rows[idx].RawDoc))
+					res.Rows[idx].RawDoc = nil
+				}
+			}
 			for ri, r := range res.Rows {
 				fk := CloneValueOwned(ValueFromProjectedScalar(r.Values[0]))
 				var obj Value
@@ -1088,7 +1113,7 @@ func (cp *CompiledPlan) applyLookup(
 							}
 						}
 						if !allowed {
-							res.Rows[ri].RawDoc = nil
+							releaseBatchRawDoc(ri)
 							scratch.RowArena.Reset()
 							continue
 						}
@@ -1138,7 +1163,7 @@ func (cp *CompiledPlan) applyLookup(
 							docLoaded = true
 						}
 						if !docFound {
-							res.Rows[ri].RawDoc = nil
+							releaseBatchRawDoc(ri)
 							scratch.RowArena.Reset()
 							continue
 						}
@@ -1155,7 +1180,7 @@ func (cp *CompiledPlan) applyLookup(
 							rawBSONVal = BytesValue(bytes.Clone(docBytes))
 						}
 					}
-					res.Rows[ri].RawDoc = nil
+					releaseBatchRawDoc(ri)
 					if err := addForeignMatch(fk, obj, rawObj, rawBSONVal); err != nil {
 						return nil, err
 					}
@@ -1183,7 +1208,7 @@ func (cp *CompiledPlan) applyLookup(
 						docBytes = scratch.DocBuf
 					}
 					if !found {
-						res.Rows[ri].RawDoc = nil
+						releaseBatchRawDoc(ri)
 						continue
 					}
 					if foreignRLSEnforced {
@@ -1200,7 +1225,7 @@ func (cp *CompiledPlan) applyLookup(
 							return nil, rlsErr
 						}
 						if !allowed {
-							res.Rows[ri].RawDoc = nil
+							releaseBatchRawDoc(ri)
 							scratch.RowArena.Reset()
 							continue
 						}
@@ -1219,7 +1244,7 @@ func (cp *CompiledPlan) applyLookup(
 					if needRawBSONDoc && docFmt == collections.DocumentFormatBSON && len(docBytes) > 0 {
 						rawBSONVal = BytesValue(bytes.Clone(docBytes))
 					}
-					res.Rows[ri].RawDoc = nil
+					releaseBatchRawDoc(ri)
 					stats.FullDocsMaterialized++
 					if err := addForeignMatch(fk, obj, rawObj, rawBSONVal); err != nil {
 						return nil, err
@@ -1227,6 +1252,7 @@ func (cp *CompiledPlan) applyLookup(
 					scratch.RowArena.Reset()
 				}
 			}
+			batchRawBytes = 0
 		}
 
 	default:

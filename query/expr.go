@@ -1717,14 +1717,31 @@ func evalDirectOrNestedRawBSONJSONExtract(ce *CompiledExpr, tuple []Value, meta 
 		}
 	}
 	if len(outerPath) > 0 && (cur.Type == bsoncore.TypeEmbeddedDocument || cur.Type == bsoncore.TypeArray) {
-		if outerCur, outerSuffix, outerFound := lookupRawBSONValueWithSuffix(cur, outerPath); outerFound && len(outerSuffix) > 0 && strings.HasPrefix(outerSuffix[0], "$") {
-			switch outerCur.Type {
-			case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
-			default:
-				v, err := extractRawBSONScalarExtJSON(outerCur, outerSuffix, arena)
+		outerCur, outerSuffix, outerFound := lookupRawBSONValueWithSuffix(cur, outerPath)
+		if !outerFound {
+			return NullValue(), true, nil
+		}
+		if len(outerSuffix) > 0 {
+			if strings.HasPrefix(outerSuffix[0], "$") {
+				switch outerCur.Type {
+				case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray, bsoncore.TypeString, bsoncore.TypeNull:
+				default:
+					v, err := extractRawBSONScalarExtJSON(outerCur, outerSuffix, arena)
+					return v, true, err
+				}
+			}
+			if outerCur.Type == bsoncore.TypeString {
+				strVal, err := convertResolvedRawBSONValue(outerCur, nil, arena, mongoMode)
+				if err != nil {
+					return Value{}, true, err
+				}
+				v, err := applyJSONExtractToValue(strVal, outerSuffix, arena)
 				return v, true, err
 			}
+			return NullValue(), true, nil
 		}
+		v, err := convertResolvedRawBSONValue(outerCur, nil, arena, mongoMode)
+		return v, true, err
 	}
 	innerVal, err := convertResolvedRawBSONValue(cur, nil, arena, mongoMode)
 	if err != nil {

@@ -6517,8 +6517,18 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 			wantArena = radixMaxPreSizeArenaBytes
 		}
 		if hasCap {
-			if avail := maxExtra + int64(cap(t.strArena)); wantArena > avail {
-				wantArena = avail
+			avail := maxExtra + int64(cap(t.strArena))
+			if wantArena > avail {
+				if exactPreSize {
+					wantArena = avail
+				} else {
+					// Under a tight budget where the estimated string payload
+					// already exceeds the half-budget pre-size cap, skip eager
+					// half-sized pre-allocation so small leading strings do not
+					// hold a large arena that must be copied when a wide string
+					// arrives.
+					wantArena = 0
+				}
 			}
 		}
 		if wantArena >= 4096 && int(wantArena) > cap(t.strArena) {
@@ -7528,25 +7538,15 @@ func (t *radixPartTable) ensureEntryBudget(strAdd int) error {
 	// reserving the FULL replacement backing array alongside the still-live
 	// old array, then drop the old array and reconcile sharedBudget down to
 	// the retained capacity. Subsequent appends are guaranteed zero-realloc.
-	if strAdd > 0 && len(t.strArena)+strAdd > cap(t.strArena) {
-		newCap := cap(t.strArena) * 2
-		if newCap < len(t.strArena)+strAdd {
-			newCap = len(t.strArena) + strAdd
-		}
-		if newCap < 4096 {
-			newCap = 4096
-		}
-		if len(t.strArena) == 0 && cap(t.strArena) > 0 {
-			t.strArena = nil
-			t.shrinkSharedBudget(t.memBytes())
-		}
-		if err := t.checkBudget(int64(newCap)); err != nil {
-			return err
-		}
-		next := make([]byte, len(t.strArena), newCap)
-		copy(next, t.strArena)
-		t.strArena = next
-		t.shrinkSharedBudget(t.memBytes())
+	//
+	// Grow fixed-width agg and entry slices BEFORE strArena so a doubled
+	// strArena capacity cannot starve sibling slice allocations needed for the
+	// same entry under tight budgets. For strArena, when a doubled capacity
+	// exceeds the budget, retry with the exact minimum capacity needed before
+	// failing.
+	minStrCap := 4096
+	if t.budgetBytes > 0 && t.budgetBytes <= 64<<10 {
+		minStrCap = 256
 	}
 	if t.plan.countStarOnly {
 		if len(t.counts)+1 > cap(t.counts) {
@@ -7656,6 +7656,35 @@ func (t *radixPartTable) ensureEntryBudget(strAdd int) error {
 			t.entI64I64Str = next
 			t.shrinkSharedBudget(t.memBytes())
 		}
+	}
+	if strAdd > 0 && len(t.strArena)+strAdd > cap(t.strArena) {
+		minCap := len(t.strArena) + strAdd
+		if len(t.strArena) == 0 && cap(t.strArena) > 0 {
+			t.strArena = nil
+			t.shrinkSharedBudget(t.memBytes())
+		}
+		newCap := cap(t.strArena) * 2
+		if newCap < minCap {
+			newCap = minCap
+		}
+		if newCap < minStrCap {
+			newCap = minStrCap
+		}
+		if err := t.checkBudget(int64(newCap)); err != nil {
+			if newCap > minCap {
+				if err2 := t.checkBudget(int64(minCap)); err2 == nil {
+					newCap = minCap
+				} else {
+					return err
+				}
+			} else {
+				return err
+			}
+		}
+		next := make([]byte, len(t.strArena), newCap)
+		copy(next, t.strArena)
+		t.strArena = next
+		t.shrinkSharedBudget(t.memBytes())
 	}
 	return nil
 }
@@ -19232,6 +19261,36 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 		if c.maxMem > 0 {
 			maxSlabRows = 16
 		}
+		deferredArenaIdx := -1
+		entryDominatesStrArena := func(entryIdx int) bool {
+			if c.maxMem <= 0 || tbl.zeroCopyChunks || !tbl.plan.hasStrKey || len(tbl.strArena) == 0 ||
+				tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey || tbl.exactSumStr ||
+				tbl.sharedBudget != c || tbl.sharedReserved <= int64(cap(tbl.strArena)) {
+				return false
+			}
+			var isNull, isDictRef uint8
+			var length uint32
+			switch tbl.plan.shape {
+			case radixShapeString:
+				e := &tbl.entStr[entryIdx]
+				isNull, isDictRef, length = e.isNull, e.isDictRef, e.length
+			case radixShapeInt64String:
+				e := &tbl.entI64Str[entryIdx]
+				if e.nullMask&2 != 0 {
+					isNull = 1
+				}
+				isDictRef, length = e.isDictRef, e.length
+			case radixShapeInt64Int64String:
+				e := &tbl.entI64I64Str[entryIdx]
+				if e.nullMask&4 != 0 {
+					isNull = 1
+				}
+				isDictRef, length = e.isDictRef, e.length
+			default:
+				return false
+			}
+			return isNull == 0 && isDictRef == 0 && int(length)*2 > cap(tbl.strArena)
+		}
 		for i := 0; i < scanEnd; i++ {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -19312,6 +19371,15 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					if ctx != nil && ctx.Err() != nil {
 						return ctx.Err()
 					}
+					// If this single wide string dominates tbl.strArena (>50% of cap),
+					// defer it until all other entries have been copied out, then
+					// transfer ownership of tbl.strArena directly to this row without
+					// holding two copies simultaneously.
+					if deferredArenaIdx < 0 && entryDominatesStrArena(i) {
+						deferredArenaIdx = i
+						emitted++
+						continue
+					}
 					return ErrMemoryLimitExceeded
 				}
 			}
@@ -19353,6 +19421,45 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			} else {
 				localMem += actualRowBytes
 			}
+			if !appendBudgetedRow(&local, n, row, reserveLocal, refundLocal, &localMem) {
+				if ctx != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return ErrMemoryLimitExceeded
+			}
+		}
+		if deferredArenaIdx >= 0 {
+			needNewSlab := slabPos+numCols > len(valSlab)
+			var slabBytes int64
+			if needNewSlab {
+				slabBytes = rowSlotBytes
+				if !reserveLocal(slabBytes) {
+					if ctx != nil && ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return ErrMemoryLimitExceeded
+				}
+				valSlab = make([]Value, numCols)
+				slabPos = 0
+				localMem += slabBytes
+			}
+			row := valSlab[slabPos : slabPos+numCols : slabPos+numCols]
+			slabPos += numCols
+			arenaCap := int64(cap(tbl.strArena))
+			if err := tbl.fillTuple(deferredArenaIdx, row, false, &scratch.RowArena); err != nil {
+				scratch.RowArena.Reset()
+				if slabBytes > 0 {
+					refundLocal(slabBytes)
+				}
+				return err
+			}
+			// Detach tbl.strArena and atomically transfer its reservation into
+			// localReserved/localMem so the retained backing array stays fully
+			// accounted without allocating a second copy of the wide string.
+			tbl.strArena = nil
+			tbl.sharedReserved -= arenaCap
+			localReserved += arenaCap
+			localMem += arenaCap
 			if !appendBudgetedRow(&local, n, row, reserveLocal, refundLocal, &localMem) {
 				if ctx != nil && ctx.Err() != nil {
 					return ctx.Err()
@@ -27881,6 +27988,11 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 		effBudget := budget
 		if collector.maxMem > 0 && budget > 0 {
 			rem := collector.persistentHeadroomBytes()
+			if depth == 0 && mode != radixOutTopK {
+				if livePerWorker := rem / int64(max(p2Workers, 1)); livePerWorker > effBudget {
+					effBudget = livePerWorker
+				}
+			}
 			if rem < effBudget {
 				effBudget = rem
 			}

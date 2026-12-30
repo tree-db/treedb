@@ -1236,6 +1236,11 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 				if err := rawDoc.Validate(); err != nil {
 					return Value{}, err
 				}
+				if arena != nil {
+					if max := arena.maxContiguousAlloc(); max >= 0 && int64(len(meta.Document)) > max {
+						return Value{}, ErrMemoryLimitExceeded
+					}
+				}
 				extJSON, err := bson.MarshalExtJSON(rawDoc, false, false)
 				if err != nil {
 					return Value{}, err
@@ -1271,14 +1276,9 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 			if meta.DocFormat != collections.DocumentFormatBSON || len(meta.Document) == 0 {
 				return NullValue(), nil
 			}
-			if arena != nil {
-				cp, err := arena.CopyBytes(meta.Document)
-				if err != nil {
-					return Value{}, err
-				}
-				return BytesValue(cp), nil
-			}
-			return BytesValue(bytes.Clone(meta.Document)), nil
+			// Borrow meta.Document for the current row evaluation (matching
+			// JSON specialSlotDoc); callers retaining values past the row clone.
+			return BytesValue(meta.Document), nil
 		default:
 			if ce.slotIdx < 0 || ce.slotIdx >= len(tuple) {
 				return MissingValue(), nil

@@ -44,6 +44,8 @@ type ByteArena struct {
 	cur            []byte
 	allocatedBytes int64
 	maxBytes       int64
+	chargeMem      func(int64) error
+	chargedBytes   int64
 }
 
 // NewByteArena creates a ByteArena with an optional hard memory cap (<= 0 means unlimited).
@@ -54,6 +56,21 @@ func NewByteArena(maxBytes int64) *ByteArena {
 // SetMaxBytes updates the hard memory cap (<= 0 means unlimited).
 func (a *ByteArena) SetMaxBytes(maxBytes int64) {
 	a.maxBytes = maxBytes
+}
+
+// SetChargeMem binds chunk allocations and releases to an external shared
+// memory budget callback. Any previously retained chunks are released first so
+// all subsequent allocations are charged accurately against fn.
+func (a *ByteArena) SetChargeMem(fn func(int64) error) {
+	a.Release()
+	a.chargeMem = fn
+}
+
+// ClearChargeMem releases any externally charged chunks and detaches the
+// shared memory budget callback.
+func (a *ByteArena) ClearChargeMem() {
+	a.Release()
+	a.chargeMem = nil
 }
 
 // AllocatedBytes returns the total backing bytes currently held by the arena.
@@ -85,6 +102,35 @@ func (a *ByteArena) maxContiguousAlloc() int64 {
 }
 
 func (a *ByteArena) ensureChunk(minCap int) error {
+	if a.chargeMem != nil {
+		chunkCap := defaultByteArenaChunkSize
+		if minCap > chunkCap {
+			chunkCap = minCap
+		}
+		if a.maxBytes > 0 && a.allocatedBytes+int64(chunkCap) > a.maxBytes {
+			if a.allocatedBytes+int64(minCap) <= a.maxBytes {
+				chunkCap = minCap
+			} else {
+				return ErrMemoryLimitExceeded
+			}
+		}
+		if err := a.chargeMem(int64(chunkCap)); err != nil {
+			if minCap < chunkCap {
+				if err2 := a.chargeMem(int64(minCap)); err2 != nil {
+					return err2
+				}
+				chunkCap = minCap
+			} else {
+				return err
+			}
+		}
+		buf := make([]byte, 0, chunkCap)
+		a.chunks = append(a.chunks, buf)
+		a.cur = buf
+		a.allocatedBytes += int64(cap(buf))
+		a.chargedBytes += int64(chunkCap)
+		return nil
+	}
 	if len(a.chunks) == 0 && minCap <= defaultByteArenaChunkSize {
 		if a.maxBytes > 0 && int64(defaultByteArenaChunkSize) > a.maxBytes {
 			// Allocate an exact smaller chunk if the configured cap is < 64 KiB.
@@ -173,6 +219,20 @@ func (a *ByteArena) CopyString(s string) ([]byte, error) {
 // Reset clears the arena for reuse while retaining only the first chunk if its
 // capacity is within maxPooledArenaChunkBytes (<= 1 MiB).
 func (a *ByteArena) Reset() {
+	if a.chargeMem != nil {
+		for i := range a.chunks {
+			a.chunks[i] = nil
+		}
+		a.chunks = a.chunks[:0]
+		a.cur = nil
+		a.allocatedBytes = 0
+		a.pooledFirst = nil
+		if a.chargedBytes != 0 {
+			_ = a.chargeMem(-a.chargedBytes)
+			a.chargedBytes = 0
+		}
+		return
+	}
 	if len(a.chunks) == 0 {
 		a.cur = nil
 		a.allocatedBytes = 0
@@ -213,6 +273,10 @@ func (a *ByteArena) Release() {
 	a.chunks = a.chunks[:0]
 	a.cur = nil
 	a.allocatedBytes = 0
+	if a.chargeMem != nil && a.chargedBytes != 0 {
+		_ = a.chargeMem(-a.chargedBytes)
+		a.chargedBytes = 0
+	}
 }
 
 const valueElemSize = int64(unsafe.Sizeof(Value{}))

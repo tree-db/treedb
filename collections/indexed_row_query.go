@@ -826,13 +826,6 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		liveChargedBytes += delta
 		return nil
 	}
-	releaseDocAt := func(i int) {
-		if docs[i].chargedBytes != 0 {
-			_ = chargeLive(-docs[i].chargedBytes)
-			docs[i].chargedBytes = 0
-		}
-		docs[i].rawDoc = nil
-	}
 	defer func() {
 		unlockRead()
 		if req.ChargeLiveRawBytes != nil && liveChargedBytes != 0 {
@@ -1069,24 +1062,6 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		if len(docs) == 0 {
 			continue
 		}
-		if req.ChargeLiveRawBytes != nil {
-			// Charge live payloads outside collection/engine read locks. Because
-			// chunkCap is 1 whenever ChargeLiveRawBytes is set, len(docs) == 1
-			// and no speculative suffix competes with this row or the visitor.
-			for i := range docs {
-				sz := int64(len(docs[i].rawDoc))
-				if err := chargeLive(sz); err != nil {
-					for j := 0; j < i; j++ {
-						releaseDocAt(j)
-					}
-					for j := i; j < len(docs); j++ {
-						docs[j].rawDoc = nil
-					}
-					return res, nil, err
-				}
-				docs[i].chargedBytes = sz
-			}
-		}
 		stop, err := projectResolvedPrimaryDocsChunk(
 			docs, req, docFmt, compiledResidual, projector, outSlots, slots, fieldToSlot,
 			orderProjector, orderSlots, len(orderFields), rlsCheck, visit,
@@ -1318,13 +1293,6 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		liveChargedBytes += delta
 		return nil
 	}
-	releaseDocAt := func(i int) {
-		if docs[i].chargedBytes != 0 {
-			_ = chargeLive(-docs[i].chargedBytes)
-			docs[i].chargedBytes = 0
-		}
-		docs[i].rawDoc = nil
-	}
 	defer func() {
 		if req.ChargeLiveRawBytes != nil && liveChargedBytes != 0 {
 			_ = req.ChargeLiveRawBytes(-liveChargedBytes)
@@ -1499,21 +1467,6 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		if len(docs) == 0 {
 			continue
 		}
-		if req.ChargeLiveRawBytes != nil {
-			for i := range docs {
-				sz := int64(len(docs[i].rawDoc))
-				if err := chargeLive(sz); err != nil {
-					for j := 0; j < i; j++ {
-						releaseDocAt(j)
-					}
-					for j := i; j < len(docs); j++ {
-						docs[j].rawDoc = nil
-					}
-					return res, nil, err
-				}
-				docs[i].chargedBytes = sz
-			}
-		}
 		stop, err := projectResolvedPrimaryDocsChunk(
 			docs, req, docFmt, compiledResidual, projector, outSlots, slots, fieldToSlot,
 			orderProjector, orderSlots, len(orderFields), rlsCheck, visit,
@@ -1638,6 +1591,14 @@ func projectResolvedPrimaryDocsChunk(
 			if req.IncludeRawDoc && req.MaxRawDocBytes > 0 && int64(len(rawDoc)) > req.MaxRawDocBytes {
 				releaseDoc(i)
 				return false, ErrIndexedRawDocBudgetExceeded
+			}
+			if req.ChargeLiveRawBytes != nil {
+				sz := int64(len(rawDoc))
+				if err := chargeLive(sz); err != nil {
+					releaseDoc(i)
+					return false, err
+				}
+				docs[i].chargedBytes = sz
 			}
 			row := IndexedRowResult{
 				ID:     docs[i].id,

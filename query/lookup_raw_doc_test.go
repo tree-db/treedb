@@ -1676,5 +1676,147 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		if _, err := cpSort.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("staged+sort under combined budget %d (4*docLen=%d) err = %v, want ErrMemoryLimitExceeded", sortBudget, 4*docLen, err)
 		}
+
+		// (f) PRRT_kwDOWSOVKs7KaLa3: ChargeLiveRawBytes also runs AFTER ResidualFilter/RLS
+		//     so oversized filtered-out rows never charge or abort qualifying smaller rows.
+		var liveMem int64
+		var pfChargedVisited []int64
+		if _, err := pfCol.VisitRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			ResidualFilter: &collections.IndexPartialFilter{
+				Conditions: []collections.IndexPartialCondition{{Field: "id", Op: collections.IndexPartialOpEq, Value: int64(2)}},
+			},
+			IncludeRawDoc: true,
+			ChargeLiveRawBytes: func(delta int64) error {
+				if delta > 0 && liveMem+delta > 2048 {
+					return query.ErrMemoryLimitExceeded
+				}
+				liveMem += delta
+				return nil
+			},
+		}, func(r collections.IndexedRowResult) (bool, error) {
+			pfChargedVisited = append(pfChargedVisited, r.Values[0].Int64)
+			return true, nil
+		}); err != nil || len(pfChargedVisited) != 1 || pfChargedVisited[0] != 2 || liveMem != 0 {
+			t.Fatalf("post-filter ChargeLiveRawBytes got (visited=%v, liveMem=%d, err=%v), want ([2], 0, nil)", pfChargedVisited, liveMem, err)
+		}
+
+		// (g) PRRT_kwDOWSOVKs7KaLa9: BSON _doc Extended JSON marshaling in RowArena
+		//     shares the indexed scan budget with the live BSON document.
+		extJSONPlan := query.QueryPlan{
+			CollectionName: "ar_ptr_budget",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.Gt(query.Call("LENGTH", query.Field(query.PrimaryRawDocField)), query.Lit(query.Int64Value(0))),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+			},
+		}
+		// docLen + 1024 fits the live ~5KB raw BSON doc alone, but NOT live BSON + >5KB ExtJSON in RowArena.
+		cpExtJSON, err := query.Compile(col, mgr, extJSONPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: docLen + 1024,
+		})
+		if err != nil {
+			t.Fatalf("Compile extJSONPlan: %v", err)
+		}
+		if _, err := cpExtJSON.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("BSON _doc ExtJSON scratch + live doc under %d err = %v, want ErrMemoryLimitExceeded", docLen+1024, err)
+		}
+
+		// (h) Cross-file borrowed payload DISTINCT: without PostProject, finalization
+		//     borrows staged tuple payloads and does NOT double-charge them.
+		distinctPlan := query.QueryPlan{
+			CollectionName: "ar_ptr_budget",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.Gt(query.Call("JSON_EXTRACT", query.Field(query.PrimaryRawDocField), query.Lit(query.StringValue("$.id"))), query.Lit(query.Int64Value(0))),
+			),
+			PreProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+				{Name: "pad", Expr: query.Field("pad")},
+			},
+			Distinct: true,
+		}
+		// Fits 4 staged ~5KB rows + 1 live doc + output slice headers/distinct table,
+		// but strictly smaller than double-charging the 4 ~5KB payloads (~40KB).
+		distinctBudget := 5*docLen + 4096
+		if distinctBudget >= 8*docLen {
+			t.Fatalf("unexpected docLen=%d", docLen)
+		}
+		cpDistinct, err := query.Compile(col, mgr, distinctPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: distinctBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile distinctPlan: %v", err)
+		}
+		resDistinct, err := cpDistinct.Execute(ctx)
+		if err != nil || len(resDistinct.Rows) != 4 {
+			t.Fatalf("borrowed-payload DISTINCT under %d (docLen=%d) got (rows=%d, err=%v), want (4, nil)", distinctBudget, docLen, len(resDistinct.Rows), err)
+		}
+
+		// (i) PRRT_kwDOWSOVKs7KaLa6: template-v1 expanded JSON is charged against
+		//     the shared indexed scan budget alongside stored template bytes.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_tpl_expand_budget",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_tpl_expand_budget: %v", err)
+		}
+		tplCol, _ := mgr.OpenCollection("ar_tpl_expand_budget")
+		if _, err := tplCol.CreateIndex(collections.IndexDefinition{
+			Name:  "idx_grp",
+			Field: "grp",
+		}); err != nil {
+			t.Fatalf("CreateIndex tpl: %v", err)
+		}
+		// Build JSON with many long repeated keys so stored template-v1 is tiny while
+		// expanded JSON is ~8 KiB.
+		var sb strings.Builder
+		sb.WriteString(`{"grp":"g","id":1`)
+		for fi := 0; fi < 40; fi++ {
+			fmt.Fprintf(&sb, `,"very_long_template_field_name_%02d_%s":%d`, fi, strings.Repeat("k", 160), fi)
+		}
+		sb.WriteByte('}')
+		expandedJSON := []byte(sb.String())
+		tplEnv, err := collections.EncodeTemplateV1DocumentJSON(expandedJSON)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+		}
+		if _, err := tplCol.Insert([]byte("t1"), tplEnv); err != nil {
+			t.Fatalf("Insert tpl t1: %v", err)
+		}
+		if _, err := tplCol.Insert([]byte("t2"), tplEnv); err != nil {
+			t.Fatalf("Insert tpl t2: %v", err)
+		}
+		storedTpl, _, _ := tplCol.GetInto([]byte("t2"), nil)
+		// Budget larger than stored template bytes, strictly smaller than expanded JSON.
+		tplTightBudget := int64(len(storedTpl)) + 1024
+		if tplTightBudget >= int64(len(expandedJSON)) {
+			t.Fatalf("expected template compression: stored=%d expanded=%d", len(storedTpl), len(expandedJSON))
+		}
+		tplPlan := query.QueryPlan{
+			CollectionName: "ar_tpl_expand_budget",
+			Filter: query.And(
+				query.Eq(query.Field("grp"), query.Lit(query.StringValue("g"))),
+				query.Gt(query.Call("LENGTH", query.Field(query.PrimaryRawDocField)), query.Lit(query.Int64Value(0))),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("id")},
+			},
+		}
+		cpTpl, err := query.Compile(tplCol, mgr, tplPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: tplTightBudget,
+		})
+		if err != nil {
+			t.Fatalf("Compile tplPlan: %v", err)
+		}
+		if _, err := cpTpl.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("template-v1 expanded JSON (%dB, stored=%dB) under budget %d err = %v, want ErrMemoryLimitExceeded", len(expandedJSON), len(storedTpl), tplTightBudget, err)
+		}
 	})
 }

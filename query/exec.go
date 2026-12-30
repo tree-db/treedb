@@ -2358,6 +2358,17 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 
 	scratch := AcquireExecutorScratch(maxMem)
 	defer scratch.Release()
+	var docBufCharged int64
+	if useVisitor && maxMem > 0 {
+		scratch.RowArena.SetChargeMem(chargeShared)
+		defer func() {
+			scratch.RowArena.ClearChargeMem()
+			if docBufCharged > 0 {
+				_ = chargeShared(-docBufCharged)
+				docBufCharged = 0
+			}
+		}()
+	}
 	scratch.EnsureTuple(cp.totalRowSlots)
 
 	var mat *collections.StoredDocumentJSONMaterializer
@@ -2385,11 +2396,64 @@ func (cp *CompiledPlan) execIndexedRowScanCoreWithPreds(
 						return RowMeta{}, mErr
 					}
 				}
+				if useVisitor && maxMem > 0 {
+					rem := maxMem - sharedMem.Load() + docBufCharged
+					if rem <= 0 {
+						return RowMeta{}, ErrMemoryLimitExceeded
+					}
+					if est, ok := mat.EstimateMaterializedJSONBytes(rawDoc); ok {
+						if est > rem {
+							return RowMeta{}, ErrMemoryLimitExceeded
+						}
+						if est > int64(cap(scratch.DocBuf)) {
+							delta := est - docBufCharged
+							if delta > 0 {
+								if err := chargeShared(delta); err != nil {
+									return RowMeta{}, err
+								}
+								docBufCharged += delta
+							}
+							scratch.DocBuf = make([]byte, 0, est)
+						}
+					}
+				}
 				var mErr error
 				scratch.DocBuf, mErr = mat.MaterializeJSONInto(scratch.DocBuf[:0], rawDoc)
 				if mErr != nil {
 					return RowMeta{}, mErr
 				}
+				if useVisitor && maxMem > 0 {
+					newCap := int64(cap(scratch.DocBuf))
+					if delta := newCap - docBufCharged; delta != 0 {
+						if err := chargeShared(delta); err != nil {
+							exactLen := int64(len(scratch.DocBuf))
+							if exactLen < newCap {
+								exact := make([]byte, exactLen)
+								copy(exact, scratch.DocBuf)
+								scratch.DocBuf = exact
+								newCap = int64(cap(scratch.DocBuf))
+								delta = newCap - docBufCharged
+								if delta == 0 || chargeShared(delta) == nil {
+									docBufCharged = newCap
+									goto docBufAdmitted
+								}
+							}
+							scratch.DocBuf = nil
+							if docBufCharged > 0 {
+								_ = chargeShared(-docBufCharged)
+								docBufCharged = 0
+							}
+							return RowMeta{}, ErrMemoryLimitExceeded
+						}
+						docBufCharged = newCap
+					}
+				}
+			docBufAdmitted:
+				// Reuse expanded JSON for any structured projected fields on
+				// this row so extractStructuredFieldValue does not materialize
+				// a second copy into scratch.JSONBuf.
+				rawDoc = scratch.DocBuf
+				rowFmt = collections.DocumentFormatJSON
 				meta.Document = scratch.DocBuf
 				meta.DocFormat = collections.DocumentFormatJSON
 			} else {
@@ -3880,7 +3944,9 @@ func (cp *CompiledPlan) finalizeStagedRowsSkipOrderWithBaseMem(ctx context.Conte
 			for ci, colName := range cp.outputCols {
 				if idx, ok := cp.slotIndex[colName]; ok && idx < len(r.tuple) {
 					vals[ci] = r.tuple[idx]
-					rowBytes += ValueApproxBytes(vals[ci])
+					if baseMem == 0 {
+						rowBytes += ValueApproxBytes(vals[ci])
+					}
 				}
 			}
 		}

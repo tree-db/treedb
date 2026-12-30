@@ -1801,6 +1801,41 @@ func byteSlicesAlias(a, b []byte) bool {
 	return aStart < bEnd && bStart < aEnd
 }
 
+// EstimateMaterializedJSONBytes returns a fast lower-bound estimate of the
+// JSON byte length produced by MaterializeJSONInto for document, allowing
+// callers to check remaining memory budgets before expanding template-v1 bytes.
+func (m *StoredDocumentJSONMaterializer) EstimateMaterializedJSONBytes(document []byte) (int64, bool) {
+	if m == nil || len(document) == 0 {
+		return 0, false
+	}
+	switch m.documentFormat {
+	case DocumentFormatJSON:
+		return int64(len(document)), true
+	case DocumentFormatTemplateV1:
+		if document[0] == '{' {
+			return int64(len(document)), true
+		}
+		if hasTemplateV1Magic(document, templateV1StoredMagic) {
+			if root, err := parseTemplateV1StoredDocument(document); err == nil {
+				est := int64(len(document))
+				m.mu.Lock()
+				if nr := m.nativeRead; nr != nil {
+					nr.mu.Lock()
+					if tpl, ok := nr.lookupCachedTemplateLocked(root.templateID); ok {
+						est += int64(tpl.jsonNameBytes)
+					}
+					nr.mu.Unlock()
+				}
+				m.mu.Unlock()
+				return est, true
+			}
+		}
+		return int64(len(document)), true
+	default:
+		return int64(len(document)), true
+	}
+}
+
 // MaterializeJSONInto materializes one stored collection document as JSON bytes
 // into dst[:0], reusing dst's backing capacity when sufficient and non-aliasing
 // with document.

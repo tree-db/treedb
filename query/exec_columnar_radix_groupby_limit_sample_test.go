@@ -3,9 +3,13 @@ package query
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -217,7 +221,10 @@ func assertUnorderedLimitMatchesFullRef(
 	fullPlan := limitPlan
 	fullPlan.Limit = 0
 	fullPlan.Offset = 0
-	wantAll, _, _ := runPlanWithRadixToggle(t, col, mgr, fullPlan, qOpts, true)
+	refOpts := qOpts
+	refOpts.MaxScanDocs = 0
+	refOpts.MaxMemoryBytes = 0
+	wantAll, _, _ := runPlanWithRadixToggle(t, col, mgr, fullPlan, refOpts, true)
 
 	wantCount := len(wantAll) - limitPlan.Offset
 	if wantCount < 0 {
@@ -482,7 +489,7 @@ func TestRadixLeadKeyIntervalSample_ExactParityAndEdgeCases(t *testing.T) {
 	//  - When composite groups >= keep: fast path succeeds on 1 value!
 	//  - When composite groups < keep: clean fallback returns all exact groups!
 	t.Run("ConstantLeadingKey_FastPathAndFallback", func(t *testing.T) {
-		constCol, constMgr, constCleanup := buildRadixLimitSampleCollection(t, 4, 2, 256, func(p, g, r, globalRow int) map[string]any {
+		constCol, constMgr, constCleanup := buildRadixLimitSampleCollection(t, 4, 1, 2500, func(p, g, r, globalRow int) map[string]any {
 			return map[string]any{
 				"UserID":       int64(777),
 				"ClientIP":     int64(r % 5),
@@ -521,7 +528,7 @@ func TestRadixLeadKeyIntervalSample_ExactParityAndEdgeCases(t *testing.T) {
 
 	// Dataset C: All-NULL leading key -> probe finds 0 non-null values, cleanly falls back.
 	t.Run("AllNullLeadingKey_FallbackExact", func(t *testing.T) {
-		nullCol, nullMgr, nullCleanup := buildRadixLimitSampleCollection(t, 2, 2, 128, func(p, g, r, globalRow int) map[string]any {
+		nullCol, nullMgr, nullCleanup := buildRadixLimitSampleCollection(t, 4, 2, 128, func(p, g, r, globalRow int) map[string]any {
 			return map[string]any{
 				"UserID":       nil,
 				"ClientIP":     int64(r % 4),
@@ -721,6 +728,343 @@ func TestRadixLeadKeyIntervalSample_ColdPartAndGranulePruningAndLazyDictHashes(t
 				stVS.granulesPruned, stHash.granulesPruned)
 		}
 	})
+}
+
+func TestRadixLeadKeyIntervalSample_ProbeChargesSharedScanCountAndMaxScanDocs(t *testing.T) {
+	qOpts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2}
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "UserID", Expr: Field("UserID")},
+				{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+			},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+			},
+		},
+		Limit: 10,
+	}
+
+	// 1. Usable value-set probe: 4 disjoint clustered parts x 4,096 rows each.
+	//    Probe scans Part 0 (4,096 rows); value-set pass prunes Parts 1..3 and
+	//    scans Part 0 (4,096 rows) -> combined 8,192 rows examined!
+	t.Run("UsableValueSet_EnforcesCombinedMaxScanAndAccountsRowsExamined", func(t *testing.T) {
+		const rowsPerPart = 4096
+		col, mgr, cleanup := buildRadixLimitSampleCollection(t, 4, 1, rowsPerPart, func(p, g, r, globalRow int) map[string]any {
+			return map[string]any{
+				"UserID":       int64(p*10000 + r),
+				"ClientIP":     int64(r % 16),
+				"CounterID":    int64(62),
+				"IsRefresh":    int64(r & 1),
+				"Metric":       float64(r),
+				"SearchPhrase": fmt.Sprintf("scan_p%d_r%04d", p, r%64),
+			}
+		})
+		defer cleanup()
+
+		// MaxScanDocs=6000 > single pass (4096) but < combined probe+agg (8192):
+		// must fail with ErrScanLimitExceeded!
+		limitedOpts := qOpts
+		limitedOpts.MaxScanDocs = 6000
+		cpLim, err := Compile(col, mgr, plan, limitedOpts)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if _, err := cpLim.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
+			t.Fatalf("MaxScanDocs=6000 got err=%v want ErrScanLimitExceeded", err)
+		}
+
+		// MaxScanDocs=10000 >= combined (8192): must succeed and report exact 8192 RowsExamined.
+		okOpts := qOpts
+		okOpts.MaxScanDocs = 10000
+		res, tel, st, saw := assertUnorderedLimitMatchesFullRef(t, "CombinedScanBudgetOK", col, mgr, plan, okOpts, nil)
+		if !tel.usedRadix || !tel.sampledFastPath || tel.sampledFallback || !saw || !st.usedValueSet {
+			t.Fatalf("unexpected tel=%+v saw=%v st=%+v", tel, saw, st)
+		}
+		if res.Stats.RowsExamined != 2*rowsPerPart {
+			t.Fatalf("RowsExamined=%d want %d (probe %d + agg %d)", res.Stats.RowsExamined, 2*rowsPerPart, rowsPerPart, rowsPerPart)
+		}
+	})
+
+	// 2. Unusable probe (all-NULL leading keys across 4 parts x 2,500 rows = 10,000 rows,
+	//    20 distinct SearchPhrase values, LIMIT 5): probe yields no usable value set
+	//    but MUST still charge its 10,000 rows to shared scanCount!
+	t.Run("UnusableProbe_StillChargesSharedScanCount", func(t *testing.T) {
+		const (
+			parts       = 4
+			rowsPerPart = 2500
+			totalRows   = parts * rowsPerPart
+		)
+		col, mgr, cleanup := buildRadixLimitSampleCollection(t, parts, 1, rowsPerPart, func(p, g, r, globalRow int) map[string]any {
+			return map[string]any{
+				"UserID":       nil,
+				"ClientIP":     int64(r % 8),
+				"CounterID":    int64(62),
+				"IsRefresh":    int64(r & 1),
+				"Metric":       float64(r),
+				"SearchPhrase": fmt.Sprintf("allnull_sp_%02d", r%20),
+			}
+		})
+		defer cleanup()
+
+		nullPlan := plan
+		nullPlan.Limit = 5
+
+		// Combined probe (10,000) + main pass (10,000) = 20,000 > MaxScanDocs=15,000.
+		limitedOpts := qOpts
+		limitedOpts.MaxScanDocs = 15000
+		cpLim, err := Compile(col, mgr, nullPlan, limitedOpts)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if _, err := cpLim.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
+			t.Fatalf("all-NULL MaxScanDocs=15000 got err=%v want ErrScanLimitExceeded", err)
+		}
+
+		// With sufficient budget, RowsExamined must include probe + main pass (>= 2*totalRows).
+		// (If NULL happens to hash outside sampled partitions on pass 1, pass 2 full scan runs.)
+		cpOK, err := Compile(col, mgr, nullPlan, qOpts)
+		if err != nil {
+			t.Fatalf("Compile OK: %v", err)
+		}
+		var gotTel radixExecTelemetry
+		radixTestHooks.Store(&radixSpillTestHooks{
+			onComplete: func(s radixExecTelemetry) { gotTel = s },
+		})
+		res, err := cpOK.Execute(context.Background())
+		radixTestHooks.Store(nil)
+		if err != nil {
+			t.Fatalf("Execute OK: %v", err)
+		}
+		if len(res.Rows) != 5 {
+			t.Fatalf("rows=%d want 5", len(res.Rows))
+		}
+		if gotTel.sampledFastPath && res.Stats.RowsExamined != 2*totalRows {
+			t.Fatalf("RowsExamined=%d want %d (probe %d + agg %d)", res.Stats.RowsExamined, 2*totalRows, totalRows, totalRows)
+		}
+	})
+}
+
+func TestRadixLeadKeyIntervalSample_SkewedPrefixRetriesHashSamplingBeforeFullPass(t *testing.T) {
+	// 8 parts x 10,000 rows = 80,000 rows:
+	//   Parts 0..6 (70,000 rows > maxProbeRows=65,536): all rows have (UserID=1, SearchPhrase="skew_only") -> 1 group.
+	//   Part 7 (10,000 rows): 2,500 distinct (UserID, SearchPhrase) groups.
+	// Probe hits maxProbeRows with picked=[1]. Value-set pass yields 1 < 10 groups,
+	// so execRadixGroupByPass retries with leading-key hash sampling (original zonePreds,
+	// shared scanCount) and succeeds on sampledFastPath without falling back to a full scan!
+	const (
+		parts       = 8
+		rowsPerPart = 10000
+	)
+	col, mgr, cleanup := buildRadixLimitSampleCollection(t, parts, 1, rowsPerPart, func(p, g, r, globalRow int) map[string]any {
+		if p < 7 {
+			return map[string]any{
+				"UserID":       int64(1),
+				"ClientIP":     int64(1),
+				"CounterID":    int64(62),
+				"IsRefresh":    int64(1),
+				"Metric":       float64(1),
+				"SearchPhrase": "skew_only",
+			}
+		}
+		uid := int64(1000 + (r % 2500))
+		return map[string]any{
+			"UserID":       uid,
+			"ClientIP":     int64(r % 16),
+			"CounterID":    int64(62),
+			"IsRefresh":    int64(r & 1),
+			"Metric":       float64(r),
+			"SearchPhrase": fmt.Sprintf("diverse_%04d", r%2500),
+		}
+	})
+	defer cleanup()
+
+	qOpts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4}
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "UserID", Expr: Field("UserID")},
+				{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+			},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+			},
+		},
+		Limit: 10,
+	}
+
+	var mu sync.Mutex
+	var attempts []radixLeadSampleTestStats
+	var gotTel radixExecTelemetry
+	radixTestHooks.Store(&radixSpillTestHooks{
+		onComplete: func(s radixExecTelemetry) { gotTel = s },
+	})
+	sampleHook := func(st radixLeadSampleTestStats) {
+		mu.Lock()
+		attempts = append(attempts, st)
+		mu.Unlock()
+	}
+	radixLeadSampleStatsHook.Store(&sampleHook)
+
+	cp, err := Compile(col, mgr, plan, qOpts)
+	if err != nil {
+		radixTestHooks.Store(nil)
+		radixLeadSampleStatsHook.Store(nil)
+		t.Fatalf("Compile: %v", err)
+	}
+	res, err := cp.Execute(context.Background())
+	radixTestHooks.Store(nil)
+	radixLeadSampleStatsHook.Store(nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	if !gotTel.usedRadix || !gotTel.sampledFastPath || gotTel.sampledFallback {
+		t.Fatalf("expected hash-sampling retry to succeed on sampledFastPath without full fallback; tel=%+v", gotTel)
+	}
+	if len(attempts) != 2 {
+		t.Fatalf("expected 2 sampled attempts (value-set then hash retry), got %d: %+v", len(attempts), attempts)
+	}
+	if !attempts[0].usedValueSet || attempts[0].sampleSize != 1 {
+		t.Fatalf("attempt 0: expected usedValueSet=true sampleSize=1, got %+v", attempts[0])
+	}
+	if attempts[1].usedValueSet || attempts[1].populateDictHashes {
+		t.Fatalf("attempt 1: expected hash retry (usedValueSet=false, populateDictHashes=false), got %+v", attempts[1])
+	}
+	// Cumulative RowsExamined must include probe (70k) + value-set (70k) + hash-retry (80k) > 80k!
+	if res.Stats.RowsExamined <= int64(parts*rowsPerPart) {
+		t.Fatalf("expected cumulative RowsExamined > %d across probe + value-set + hash retry, got %d",
+			parts*rowsPerPart, res.Stats.RowsExamined)
+	}
+
+	// Verify exact aggregate parity against full non-radix reference.
+	fullPlan := plan
+	fullPlan.Limit = 0
+	wantAll, _, _ := runPlanWithRadixToggle(t, col, mgr, fullPlan, qOpts, true)
+	if len(res.Rows) != 10 {
+		t.Fatalf("got %d rows, want 10", len(res.Rows))
+	}
+	wantSet := make(map[string]int, len(wantAll))
+	for _, r := range wantAll {
+		wantSet[canonicalRowsKey(r)]++
+	}
+	seen := make(map[string]bool, len(res.Rows))
+	for i, r := range res.Rows {
+		k := canonicalRowsKey(r)
+		if wantSet[k] == 0 {
+			t.Fatalf("row %d (%s) missing or aggregate mismatch vs full reference", i, k)
+		}
+		if seen[k] {
+			t.Fatalf("duplicate group returned: %s", k)
+		}
+		seen[k] = true
+	}
+
+	// Verify MaxScanDocs enforces cumulative probe + value-set + hash retry!
+	limOpts := qOpts
+	limOpts.MaxScanDocs = int64(parts*rowsPerPart) + 10000 // enough for 1 full pass, not probe+vs+hash
+	cpLim, err := Compile(col, mgr, plan, limOpts)
+	if err != nil {
+		t.Fatalf("Compile limited: %v", err)
+	}
+	if _, err := cpLim.Execute(context.Background()); !errors.Is(err, ErrScanLimitExceeded) {
+		t.Fatalf("skewed retry MaxScanDocs got err=%v want ErrScanLimitExceeded", err)
+	}
+}
+
+func TestRadixLeadKeyIntervalSample_BlockCacheDisabledBoundedProbeSelection(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRadixLeadKeyIntervalSample_BlockCacheDisabledSubprocess$")
+	cmd.Env = append(os.Environ(), "TREEDB_COLUMN_BLOCK_CACHE_MB=0", "TREEDB_LEAD_SAMPLE_BLOCK_CACHE_OFF=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("block-cache-disabled subprocess failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestRadixLeadKeyIntervalSample_BlockCacheDisabledSubprocess(t *testing.T) {
+	if os.Getenv("TREEDB_LEAD_SAMPLE_BLOCK_CACHE_OFF") != "1" {
+		t.Skip("helper subprocess test invoked by TestRadixLeadKeyIntervalSample_BlockCacheDisabledBoundedProbeSelection")
+	}
+
+	// 1 large part of 40,000 rows (> 16,384 so shouldProbeRadixLeadingKey is true)
+	// with a mostly-matching non-dict filter (CounterID != 0 matches ~95% = 38,000 rows).
+	// With TREEDB_COLUMN_BLOCK_CACHE_MB=0, ScanProjectedColumnsParallel delivers the
+	// entire 40,000-row part to the probe callback; the probe must use a bounded
+	// chunked selection buffer (<= 1024 and <= selChunkCap) rather than allocating
+	// an unbounded 38,000-row selection slice.
+	const totalRows = 40000
+	col, mgr, cleanup := buildRadixLimitSampleCollection(t, 1, 1, totalRows, func(p, g, r, globalRow int) map[string]any {
+		cid := int64(62)
+		if r%20 == 0 {
+			cid = 0 // 5% rejected, 95% match -> prevents always-true bypass!
+		}
+		return map[string]any{
+			"UserID":       int64(100000 + (r % 5000)),
+			"ClientIP":     int64(r % 32),
+			"CounterID":    cid,
+			"IsRefresh":    int64(r & 1),
+			"Metric":       float64(r),
+			"SearchPhrase": fmt.Sprintf("uncached_sp_%04d", r%500),
+		}
+	})
+	defer cleanup()
+
+	plan := QueryPlan{
+		Filter: Bin(OpNeq, Field("CounterID"), Lit(Int64Value(0))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "UserID", Expr: Field("UserID")},
+				{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+			},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+			},
+		},
+		Limit: 10,
+	}
+
+	// Case 1: Unbounded MaxMemoryBytes -> probe still bounds selection chunk to <= 1024.
+	_, telUnb, stUnb, sawUnb := assertUnorderedLimitMatchesFullRef(t, "Uncached_Unbounded", col, mgr, plan, QueryOptions{
+		NullSemantics: NullSemanticsSQL,
+		Workers:       2,
+	}, nil)
+	if !telUnb.usedRadix || !telUnb.sampledFastPath || !sawUnb || !stUnb.usedValueSet || stUnb.populateDictHashes {
+		t.Fatalf("Uncached_Unbounded: tel=%+v saw=%v st=%+v", telUnb, sawUnb, stUnb)
+	}
+	if stUnb.probeMaxBatchRows < totalRows {
+		t.Fatalf("expected whole-part batch (%d rows) with block cache disabled, got probeMaxBatchRows=%d",
+			totalRows, stUnb.probeMaxBatchRows)
+	}
+	if stUnb.probeChunkCap <= 0 || stUnb.probeChunkCap > 1024 {
+		t.Fatalf("Uncached_Unbounded: probeChunkCap=%d want in (0, 1024]", stUnb.probeChunkCap)
+	}
+	if stUnb.probeMaxChunkLen <= 0 || stUnb.probeMaxChunkLen > stUnb.probeChunkCap {
+		t.Fatalf("Uncached_Unbounded: probeMaxChunkLen=%d want in (0, %d]", stUnb.probeMaxChunkLen, stUnb.probeChunkCap)
+	}
+
+	// Case 2: Tight MaxMemoryBytes -> probe chunk cap must stay <= radix selection budget selChunkCap.
+	const tightMem = int64(512 * 1024)
+	_, wantSelCap, _, bErr := planRadixSelectionBudget(tightMem, 2, true)
+	if bErr != nil || wantSelCap <= 0 {
+		t.Fatalf("planRadixSelectionBudget(%d): cap=%d err=%v", tightMem, wantSelCap, bErr)
+	}
+	_, telTight, stTight, sawTight := assertUnorderedLimitMatchesFullRef(t, "Uncached_TightMem", col, mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        2,
+		MaxMemoryBytes: tightMem,
+	}, nil)
+	if !telTight.usedRadix || !telTight.sampledFastPath || !sawTight || !stTight.usedValueSet {
+		t.Fatalf("Uncached_TightMem: tel=%+v saw=%v st=%+v", telTight, sawTight, stTight)
+	}
+	if stTight.probeChunkCap <= 0 || stTight.probeChunkCap > wantSelCap || stTight.probeChunkCap > 1024 {
+		t.Fatalf("Uncached_TightMem: probeChunkCap=%d want <= min(%d, 1024)", stTight.probeChunkCap, wantSelCap)
+	}
+	if stTight.probeMaxChunkLen <= 0 || stTight.probeMaxChunkLen > stTight.probeChunkCap {
+		t.Fatalf("Uncached_TightMem: probeMaxChunkLen=%d want in (0, %d]", stTight.probeMaxChunkLen, stTight.probeChunkCap)
+	}
 }
 
 func BenchmarkRadixGroupBy_UnorderedLimit10_ValueSetVsHash(b *testing.B) {

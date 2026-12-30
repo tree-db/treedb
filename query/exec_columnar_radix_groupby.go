@@ -3100,8 +3100,22 @@ func (w *radixPhase1Worker) prepareDictHashes(dictLen int, budget int64) (hashes
 	if dictLen <= 0 || dictLen > 1<<18 {
 		return nil, nil, 0, false
 	}
-	if budget >= 0 && int64(dictLen)*12 > budget {
-		return nil, nil, 0, false
+	if budget >= 0 {
+		if int64(dictLen)*12 > budget {
+			if int64(cap(w.dictHashes))*8+int64(cap(w.dictGen))*4 > budget {
+				w.dictHashes = nil
+				w.dictGen = nil
+				w.dictCurGen = 0
+			}
+			return nil, nil, 0, false
+		}
+		projHashCap := max(cap(w.dictHashes), dictLen)
+		projGenCap := max(cap(w.dictGen), dictLen)
+		if int64(projHashCap)*8+int64(projGenCap)*4 > budget {
+			w.dictHashes = nil
+			w.dictGen = nil
+			w.dictCurGen = 0
+		}
 	}
 	curGen = w.nextDictGen(dictLen)
 	if cap(w.dictHashes) < dictLen {
@@ -4849,6 +4863,51 @@ func chooseRadixLocalPreAggSize(plan *radixGroupByPlan, budget int64) (buckets, 
 	return buckets, maxEntries, true
 }
 
+func (lp *radixLocalPreAgg) projectedCapBytesFor(plan *radixGroupByPlan, buckets, maxEntries int) int64 {
+	if lp == nil {
+		return 0
+	}
+	if plan.useFlatI64Table() {
+		return int64(max(cap(lp.flatI64), buckets)) * 16
+	}
+	slotMetaCap := cap(lp.slotMeta)
+	slotsCap := cap(lp.slots)
+	if slotMetaCap < buckets || slotsCap < buckets {
+		slotMetaCap = buckets
+		slotsCap = buckets
+	}
+	entI64Cap := cap(lp.entI64)
+	entPairCap := cap(lp.entPair)
+	entI64DictCap := cap(lp.entI64Dict)
+	entI64I64DictCap := cap(lp.entI64I64Dict)
+	switch plan.shape {
+	case radixShapeInt64:
+		entI64Cap = max(entI64Cap, maxEntries)
+	case radixShapeInt64Pair:
+		entPairCap = max(entPairCap, maxEntries)
+	case radixShapeInt64String:
+		entI64DictCap = max(entI64DictCap, maxEntries)
+	case radixShapeInt64Int64String:
+		entI64I64DictCap = max(entI64I64DictCap, maxEntries)
+	}
+	countsCap := cap(lp.counts)
+	aggsCap := cap(lp.aggs)
+	if plan.countStarOnly {
+		countsCap = max(countsCap, maxEntries)
+	} else if len(plan.aggs) > 0 {
+		aggsCap = max(aggsCap, maxEntries*len(plan.aggs))
+	}
+	return int64(slotMetaCap)*2 +
+		int64(slotsCap)*2 +
+		int64(cap(lp.flatI64))*16 +
+		int64(entI64Cap)*int64(unsafe.Sizeof(radixEntryI64{})) +
+		int64(entPairCap)*int64(unsafe.Sizeof(radixEntryI64Pair{})) +
+		int64(entI64DictCap)*int64(unsafe.Sizeof(radixLocalEntryI64Dict{})) +
+		int64(entI64I64DictCap)*int64(unsafe.Sizeof(radixLocalEntryI64I64Dict{})) +
+		int64(countsCap)*8 +
+		int64(aggsCap)*radixAggStateBytes
+}
+
 func acquireRadixLocalPreAgg(plan *radixGroupByPlan, sem NullSemantics, budget int64) *radixLocalPreAgg {
 	buckets, maxEntries, ok := chooseRadixLocalPreAggSize(plan, budget)
 	if !ok {
@@ -4859,7 +4918,7 @@ func acquireRadixLocalPreAgg(plan *radixGroupByPlan, sem NullSemantics, budget i
 	if useFlat {
 		if v := radixLocalPreAggFlatI64Pool.Get(); v != nil {
 			cand := v.(*radixLocalPreAgg)
-			if budget >= 0 && cand.retainedCapBytes() > budget {
+			if budget >= 0 && cand.projectedCapBytesFor(plan, buckets, maxEntries) > budget {
 				radixLocalPreAggFlatI64Pool.Put(cand)
 			} else {
 				lp = cand
@@ -4871,7 +4930,7 @@ func acquireRadixLocalPreAgg(plan *radixGroupByPlan, sem NullSemantics, budget i
 	} else {
 		if v := radixLocalPreAggPool.Get(); v != nil {
 			cand := v.(*radixLocalPreAgg)
-			if budget >= 0 && cand.retainedCapBytes() > budget {
+			if budget >= 0 && cand.projectedCapBytesFor(plan, buckets, maxEntries) > budget {
 				radixLocalPreAggPool.Put(cand)
 			} else {
 				lp = cand
@@ -18026,7 +18085,16 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		sc := &batch.Columns[plan.strKeySlot]
 		if c0.Valid == nil && c0.Missing == nil && sc.Valid == nil && sc.Missing == nil && (sc.DictBytes != nil || len(sc.DictOffsets) > 1) {
-			return scatterDenseI64Str(ctx, w, store, shift, partLimit, perWorkerPreAggBudget, byte(plan.preAggBit), c0.Int64s, sc, startRow, batch.Rows, filtered, matched)
+			denseHashBudget := perWorkerPreAggBudget
+			if denseHashBudget >= 0 {
+				used := w.computedLUTRetainedBytes() + w.localPreAgg.retainedCapBytes()
+				if used >= denseHashBudget {
+					denseHashBudget = 0
+				} else {
+					denseHashBudget -= used
+				}
+			}
+			return scatterDenseI64Str(ctx, w, store, shift, partLimit, denseHashBudget, byte(plan.preAggBit), c0.Int64s, sc, startRow, batch.Rows, filtered, matched)
 		}
 	}
 
@@ -18038,7 +18106,16 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 		sc := &batch.Columns[plan.strKeySlot]
 		if c0.Valid == nil && c0.Missing == nil && c1.Valid == nil && c1.Missing == nil &&
 			sc.Valid == nil && sc.Missing == nil && (sc.DictBytes != nil || len(sc.DictOffsets) > 1) {
-			return scatterDenseI64I64Str(ctx, w, store, shift, partLimit, perWorkerPreAggBudget, c0.Int64s, c1, plan.intKeys[1].isComputed(), sc, startRow, batch.Rows, filtered, matched)
+			denseHashBudget := perWorkerPreAggBudget
+			if denseHashBudget >= 0 {
+				used := w.computedLUTRetainedBytes() + w.localPreAgg.retainedCapBytes()
+				if used >= denseHashBudget {
+					denseHashBudget = 0
+				} else {
+					denseHashBudget -= used
+				}
+			}
+			return scatterDenseI64I64Str(ctx, w, store, shift, partLimit, denseHashBudget, c0.Int64s, c1, plan.intKeys[1].isComputed(), sc, startRow, batch.Rows, filtered, matched)
 		}
 	}
 
@@ -20935,7 +21012,15 @@ func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
 					}
 					if isCompositeDictPreAgg && batchComputedLUTs.deferDictFlush && ws.localPreAgg != nil &&
 						(ws.localPreAgg.count > 0 || ws.localPreAgg.windowRows > 0) {
-						return ws.finishLocalPreAggDictBatch(ctx, &batch.Columns[plan.strKeySlot], store, scatterShift, perWorkerPreAggBudget)
+						flushBudget := perWorkerPreAggBudget
+						if flushBudget >= 0 {
+							if used := ws.computedLUTRetainedBytes(); used >= flushBudget {
+								flushBudget = 0
+							} else {
+								flushBudget -= used
+							}
+						}
+						return ws.finishLocalPreAggDictBatch(ctx, &batch.Columns[plan.strKeySlot], store, scatterShift, flushBudget)
 					}
 					return nil
 				}

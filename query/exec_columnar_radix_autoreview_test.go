@@ -4192,4 +4192,197 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 			t.Fatalf("smallLP.retainedCapBytes()=%d exceeded %d B (oversized pooled buffer leaked)", got, minFlatBytes)
 		}
 	})
+
+	t.Run("NonFlatPooledPreAggPostResizeWithinBudget", func(t *testing.T) {
+		countPlan := &radixGroupByPlan{
+			shape:               radixShapeInt64Pair,
+			numIntKeys:          2,
+			countStarOnly:       true,
+			supportsLocalPreAgg: true,
+		}
+		sumPlan := &radixGroupByPlan{
+			shape:               radixShapeInt64Pair,
+			numIntKeys:          2,
+			countStarOnly:       false,
+			aggs:                []radixAggSpec{{op: AggSum}},
+			supportsLocalPreAgg: true,
+		}
+		minMaxEntries := radixLocalPreAggMaxEntries / (radixLocalPreAggBuckets / radixLocalPreAggMinBuckets)
+		minSumBytes := sumPlan.localPreAggBytes(radixLocalPreAggMinBuckets, minMaxEntries)
+		// Warm the non-flat pool with a COUNT(*) candidate whose existing arrays
+		// fit within minSumBytes on their own, but would exceed minSumBytes once
+		// sumPlan allocates its aggs slice while retaining the old counts slice.
+		countCand := acquireRadixLocalPreAgg(countPlan, NullSemanticsSQL, minSumBytes)
+		if countCand.disabled {
+			t.Fatalf("expected COUNT(*) localPreAgg to fit in %d B", minSumBytes)
+		}
+		if countCand.retainedCapBytes() > minSumBytes {
+			t.Fatalf("countCand retained=%d > %d", countCand.retainedCapBytes(), minSumBytes)
+		}
+		if countCand.projectedCapBytesFor(sumPlan, radixLocalPreAggMinBuckets, minMaxEntries) <= minSumBytes {
+			t.Fatalf("test setup invariant: expected COUNT(*) candidate projected for SUM to exceed %d B", minSumBytes)
+		}
+		releaseRadixLocalPreAgg(countCand)
+
+		sumLP := acquireRadixLocalPreAgg(sumPlan, NullSemanticsSQL, minSumBytes)
+		defer releaseRadixLocalPreAgg(sumLP)
+		if sumLP.disabled {
+			t.Fatalf("expected minimum SUM localPreAgg to fit in %d B", minSumBytes)
+		}
+		if got := sumLP.retainedCapBytes(); got > minSumBytes {
+			t.Fatalf("sumLP.retainedCapBytes()=%d exceeded budget=%d after resizing pooled COUNT(*) candidate", got, minSumBytes)
+		}
+	})
+
+	t.Run("PrepareDictHashesDropsOrResizesOversizedScratch", func(t *testing.T) {
+		var w radixPhase1Worker
+		if _, _, _, ok := w.prepareDictHashes(1024, -1); !ok {
+			t.Fatalf("expected unbounded prepareDictHashes(1024) to succeed")
+		}
+		if got := int64(cap(w.dictHashes))*8 + int64(cap(w.dictGen))*4; got < 1024*12 {
+			t.Fatalf("expected warmed dict hash scratch >= %d B, got %d", 1024*12, got)
+		}
+
+		// Request a smaller dictionary under a tighter budget that fits the
+		// smaller dictionary (128*12 = 1536 B <= 2048 B) but NOT the warmed
+		// 12 KiB backing arrays.
+		if _, _, _, ok := w.prepareDictHashes(128, 2048); !ok {
+			t.Fatalf("expected bounded prepareDictHashes(128, 2048) to succeed")
+		}
+		if got := int64(cap(w.dictHashes))*8 + int64(cap(w.dictGen))*4; got > 2048 {
+			t.Fatalf("retained dict hash scratch=%d B exceeded budget=2048 B", got)
+		}
+
+		// Rejecting admission under an even tighter budget must also release
+		// oversized retained scratch rather than leaving it attached to w.
+		if _, _, _, ok := w.prepareDictHashes(512, 1024); ok {
+			t.Fatalf("expected bounded prepareDictHashes(512, 1024) to fail")
+		}
+		if got := int64(cap(w.dictHashes))*8 + int64(cap(w.dictGen))*4; got > 1024 {
+			t.Fatalf("rejected prepareDictHashes left oversized scratch=%d B > budget=1024 B", got)
+		}
+	})
+
+	t.Run("DenseScatterFallbackAndDeferredFlushDeductLUTBudget", func(t *testing.T) {
+		// Construct (Int64, EXTRACT(DAY FROM str_ts), FlatDict String) + COUNT(*)
+		// with NO precomputed string DictHashes.
+		// - Computed LUT for 512 timestamps: 512*8 + 512 = 4608 B.
+		// - String dict hash scratch for 512 strings: 512*12 = 6144 B.
+		// - Budget = 8192 B: fits EITHER the LUT (4608 B) OR dict hashes (6144 B)
+		//   alone, and prevents localPreAgg (min > 8192 B), so dense scatter runs
+		//   with the live LUT retained and MUST NOT also allocate 6144 B dict hashes.
+		const workerBudget = int64(8192)
+		plan := &radixGroupByPlan{
+			shape:               radixShapeInt64Int64String,
+			numIntKeys:          2,
+			hasStrKey:           true,
+			strKeySlot:          2,
+			countStarOnly:       true,
+			packHashMask:        true,
+			keyOffset:           8,
+			fixedBytes:          28,
+			preAggBit:           1,
+			preAggFixedBytes:    36,
+			supportsLocalPreAgg: true,
+			intKeys: [2]radixIntKeySource{
+				{colSlot: 0},
+				{
+					colSlot:      1,
+					isExtract:    true,
+					isStrExtract: true,
+					extractField: extractFieldDay,
+				},
+			},
+		}
+		tsDict := make([]string, 512)
+		for i := range tsDict {
+			tsDict[i] = fmt.Sprintf("2024-01-%02d 00:00:00", (i%28)+1)
+		}
+		strArena := make([]byte, 0, 512*8)
+		strOffsets := make([]uint32, 513)
+		for i := 0; i < 512; i++ {
+			strOffsets[i] = uint32(len(strArena))
+			strArena = append(strArena, fmt.Sprintf("s%04d", i)...)
+		}
+		strOffsets[512] = uint32(len(strArena))
+
+		const nRows = 64
+		c0 := make([]int64, nRows)
+		c1Codes := make([]uint32, nRows)
+		c2Codes := make([]uint32, nRows)
+		for i := 0; i < nRows; i++ {
+			c0[i] = int64(i % 7)
+			c1Codes[i] = uint32(i % 28)
+			c2Codes[i] = uint32(i % 16)
+		}
+		batch := &collections.ProjectedColumnBatch{
+			Rows: nRows,
+			Columns: []collections.ProjectedColumnSlice{
+				{Kind: collections.ProjectedColumnInt64, Int64s: c0},
+				{Kind: collections.ProjectedColumnString, Dict: tsDict, DictCodesU32: c1Codes},
+				{Kind: collections.ProjectedColumnString, DictArena: strArena, DictOffsets: strOffsets, DictCodesU32: c2Codes},
+			},
+		}
+
+		cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+		store := newRadixSpillStore(8, 64<<20, t.TempDir())
+		defer store.Close()
+		st := acquireRadixPhase1StagingBounded(8, 1024)
+		w := &radixPhase1Worker{
+			ctx:         context.Background(),
+			staging:     st,
+			bufs:        st.bufs,
+			counts:      st.counts,
+			oversizeCap: 1,
+		}
+		defer w.release()
+
+		if err := cp.partitionBatchRadixWithLUTs(context.Background(), plan, batch, w, store, 61, 8, false, workerBudget, false, nil, nil, nil); err != nil {
+			t.Fatalf("partitionBatchRadixWithLUTs dense scatter: %v", err)
+		}
+		dictHashRetained := int64(cap(w.dictHashes))*8 + int64(cap(w.dictGen))*4
+		totalRetained := w.computedLUTRetainedBytes() + w.localPreAgg.retainedCapBytes() + dictHashRetained
+		if totalRetained > workerBudget {
+			t.Fatalf("dense scatter retained LUT(%d)+localPreAgg(%d)+dictHash(%d)=%d exceeded workerBudget=%d",
+				w.computedLUTRetainedBytes(), w.localPreAgg.retainedCapBytes(), dictHashRetained, totalRetained, workerBudget)
+		}
+
+		// Now verify deferred composite-dictionary flush also deducts live LUT
+		// bytes from the worker budget when DictHashes are absent.
+		minMaxEntries := radixLocalPreAggMaxEntries / (radixLocalPreAggBuckets / radixLocalPreAggMinBuckets)
+		minLP := plan.localPreAggBytes(radixLocalPreAggMinBuckets, minMaxEntries)
+		flushWorkerBudget := minLP + w.computedLUTRetainedBytes() + 2048 // enough for LUT + localPreAgg, NOT + 6144 B dictHashes
+		w2St := acquireRadixPhase1StagingBounded(8, 1024)
+		w2 := &radixPhase1Worker{
+			ctx:         context.Background(),
+			staging:     w2St,
+			bufs:        w2St.bufs,
+			counts:      w2St.counts,
+			oversizeCap: 1,
+		}
+		defer w2.release()
+		lutState := radixBatchComputedLUTs{deferDictFlush: true, deferRawI64Sync: true}
+		chunk := make([]int, nRows)
+		for i := range chunk {
+			chunk[i] = i
+		}
+		if err := cp.partitionBatchRadixWithLUTs(context.Background(), plan, batch, w2, store, 61, 8, false, flushWorkerBudget, true, chunk, nil, &lutState); err != nil {
+			t.Fatalf("partitionBatchRadixWithLUTs chunked pre-agg: %v", err)
+		}
+		flushBudget := flushWorkerBudget
+		if used := w2.computedLUTRetainedBytes(); used >= flushBudget {
+			flushBudget = 0
+		} else {
+			flushBudget -= used
+		}
+		if err := w2.finishLocalPreAggDictBatch(context.Background(), &batch.Columns[2], store, 61, flushBudget); err != nil {
+			t.Fatalf("finishLocalPreAggDictBatch: %v", err)
+		}
+		dictHashRetained2 := int64(cap(w2.dictHashes))*8 + int64(cap(w2.dictGen))*4
+		totalRetained2 := w2.computedLUTRetainedBytes() + w2.localPreAgg.retainedCapBytes() + dictHashRetained2
+		if totalRetained2 > flushWorkerBudget {
+			t.Fatalf("deferred dict flush retained LUT(%d)+localPreAgg(%d)+dictHash(%d)=%d exceeded flushWorkerBudget=%d",
+				w2.computedLUTRetainedBytes(), w2.localPreAgg.retainedCapBytes(), dictHashRetained2, totalRetained2, flushWorkerBudget)
+		}
+	})
 }

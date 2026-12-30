@@ -783,46 +783,136 @@ func BenchmarkCOWSortedBatchLookup(b *testing.B) {
 	}
 }
 
-// BenchmarkCOWSortedBatchLookup_16OverlappingRuns mirrors the heavy multi-run
-// server profile (16 overlapping bulk runs with Bloom filters + base cowbtree).
+// BenchmarkCOWSortedBatchLookup_16OverlappingRuns measures sorted batch lookup
+// across 16 overlapping Bloom-enabled bulk runs (no base cowbtree), split into
+// newest-run hits (HitLatest), oldest-run hits (HitOldest), and in-range misses
+// (MissAll).
 func BenchmarkCOWSortedBatchLookup_16OverlappingRuns(b *testing.B) {
-	bulk, hitLatest, _, _ := makeBench16OverlappingRuns(true)
-	sort.Slice(hitLatest, func(i, j int) bool {
-		return string(hitLatest[i]) < string(hitLatest[j])
-	})
-	root := &COWRoot{bulk: bulk}
-	for _, n := range []int{64, 256, 1024, 4096} {
-		queries := make([][]byte, n)
-		for i := 0; i < n; i++ {
-			queries[i] = hitLatest[(i*len(hitLatest))/n]
-		}
-		b.Run(fmt.Sprintf("StatelessGet/N=%d", n), func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
-			hits := 0
-			for iter := 0; iter < b.N; iter++ {
-				for _, q := range queries {
-					if _, ok := root.Get(q); ok {
-						hits++
-					}
-				}
-			}
-			cowSortedBatchBenchSink = hits
-		})
-		b.Run(fmt.Sprintf("SortedBatchCursor/N=%d", n), func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
-			hits := 0
-			for iter := 0; iter < b.N; iter++ {
-				var cur COWSortedBatchCursor
-				cur.Init(root)
-				for _, q := range queries {
-					if _, ok := cur.LookupRaw(q); ok {
-						hits++
-					}
-				}
-			}
-			cowSortedBatchBenchSink = hits
+	bulk, hitLatest, hitOldest, missAll := makeBench16OverlappingRuns(true)
+	sortKeys := func(s [][]byte) {
+		sort.Slice(s, func(i, j int) bool {
+			return string(s[i]) < string(s[j])
 		})
 	}
+	sortKeys(hitLatest)
+	sortKeys(hitOldest)
+	sortKeys(missAll)
+
+	root := &COWRoot{bulk: bulk}
+	cases := []struct {
+		name string
+		pool [][]byte
+	}{
+		{"HitLatest", hitLatest},
+		{"HitOldest", hitOldest},
+		{"MissAll", missAll},
+	}
+	for _, tc := range cases {
+		for _, n := range []int{64, 256, 1024, 4096} {
+			queries := make([][]byte, n)
+			for i := 0; i < n; i++ {
+				queries[i] = tc.pool[(i*len(tc.pool))/n]
+			}
+			b.Run(fmt.Sprintf("%s/StatelessGet/N=%d", tc.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				hits := 0
+				for iter := 0; iter < b.N; iter++ {
+					for _, q := range queries {
+						if _, ok := root.Get(q); ok {
+							hits++
+						}
+					}
+				}
+				cowSortedBatchBenchSink = hits
+			})
+			b.Run(fmt.Sprintf("%s/SortedBatchCursor/N=%d", tc.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				hits := 0
+				for iter := 0; iter < b.N; iter++ {
+					var cur COWSortedBatchCursor
+					cur.Init(root)
+					for _, q := range queries {
+						if _, ok := cur.LookupRaw(q); ok {
+							hits++
+						}
+					}
+				}
+				cowSortedBatchBenchSink = hits
+			})
+		}
+	}
+}
+
+func TestCOWSortedBatchCursorL1LongSharedPrefixBacktrack(t *testing.T) {
+	longPfx := strings.Repeat("L", 80) + "/"
+	makeLong := func(n int) string { return fmt.Sprintf("%s%04d", longPfx, n) }
+
+	// 64 entries across 4 L1 chunks (16 entries/chunk), all sharing an 81-byte prefix.
+	entries := make([]cowDeltaEntry, cowDeltaChunkMax*4)
+	for i := range entries {
+		k := makeLong(i * 2)
+		entries[i] = cowDeltaEntry{
+			key:   k,
+			value: cowEncodeValue(COWMutation{Value: []byte(fmt.Sprintf("l1-%d", i*2)), Flags: node.FlagInline}),
+		}
+	}
+	var chunks []cowDeltaChunk
+	for i := 0; i < len(entries); i += cowDeltaChunkMax {
+		end := i + cowDeltaChunkMax
+		if end > len(entries) {
+			end = len(entries)
+		}
+		slice := entries[i:end]
+		chunks = append(chunks, cowDeltaChunk{minKey: slice[0].key, entries: slice})
+	}
+	l1 := &cowDeltaL1{
+		chunks: chunks,
+		count:  len(entries),
+		maxKey: entries[len(entries)-1].key,
+	}
+	l1.setSharedPrefix(cowSharedPrefixU16(chunks[0].minKey, l1.maxKey))
+
+	root := &COWRoot{l1: l1}
+	var cur COWSortedBatchCursor
+	cur.Init(root)
+
+	check := func(label string, key string) {
+		t.Helper()
+		kb := []byte(key)
+		want, wantOK := root.Get(kb)
+		got, gotOK := cur.LookupRaw(kb)
+		if gotOK != wantOK || got != want {
+			t.Fatalf("%s (%q): got (%+v, %v), want (%+v, %v)", label, key, got, gotOK, want, wantOK)
+		}
+	}
+
+	// 1. Advance within chunk 0, then backtrack within chunk 0.
+	check("chunk0-fwd-mid", makeLong(20))
+	check("chunk0-back-start", makeLong(0))
+	check("chunk0-back-miss", makeLong(1))
+
+	// 2. Advance across chunks into chunk 2, then backtrack to chunk 1 and chunk 0.
+	check("chunk2-fwd", makeLong(80))
+	if cur.l1Chunk != 2 {
+		t.Fatalf("expected l1Chunk=2, got %d", cur.l1Chunk)
+	}
+	check("back-to-chunk1", makeLong(44))
+	check("back-to-chunk0", makeLong(4))
+	check("back-to-chunk0-miss", makeLong(5))
+
+	// 3. Exhaust L1 past maxKey, then backtrack to chunk 0 and chunk 3.
+	check("exhaust-l1", makeLong(9999))
+	if !cur.l1Exhausted {
+		t.Fatal("expected l1Exhausted=true after probing past l1.maxKey")
+	}
+	check("after-exhaust-back-chunk0", makeLong(2))
+	if cur.l1Exhausted {
+		t.Fatal("expected l1Exhausted cleared after backtracking into L1")
+	}
+	check("after-exhaust-chunk3", makeLong(126))
+	check("exhaust-again", makeLong(9999))
+	check("shorter-prefix-miss", longPfx[:64])
+	check("after-prefix-miss-chunk1", makeLong(36))
 }

@@ -534,7 +534,14 @@ var testConvergeFallbackWriteHook func(fallback uint64) error
 // teardownMu.RLock. Obeys global lock order:
 // teardownMu.RLock -> commandWALRawPublishMu -> writeMu -> durablePublishMu -> runtime.mu.
 func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPublishHeld bool) error {
+	return db.convergeDurableRootFallbackIfHighRetiredDebtContext(context.Background(), writeLocked, rawPublishHeld)
+}
+
+func (db *DB) convergeDurableRootFallbackIfHighRetiredDebtContext(ctx context.Context, writeLocked, rawPublishHeld bool) error {
 	if db == nil || db.closing.Load() || db.readOnly || db.publicationPoisoned.Load() || db.privateCOWOwner != nil || db.nativeSemanticActive.Load() {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
 	if !rawPublishHeld && !writeLocked && db.commandWAL {
@@ -544,7 +551,13 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPubli
 		defer db.commandWALRawPublishMu.Unlock()
 	}
 	if !writeLocked {
-		db.writeMu.Lock()
+		if ctx != nil && ctx.Done() != nil {
+			if !db.writeMu.TryLock() {
+				return nil
+			}
+		} else {
+			db.writeMu.Lock()
+		}
 		defer db.writeMu.Unlock()
 	}
 	if db.vacuumCutoverInProgress.Load() {
@@ -573,7 +586,13 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPubli
 	runtime := db.rootPublication
 	db.mu.RUnlock()
 
-	db.durablePublishMu.Lock()
+	if ctx != nil && ctx.Done() != nil {
+		if !db.durablePublishMu.TryLock() {
+			return nil
+		}
+	} else {
+		db.durablePublishMu.Lock()
+	}
 	if db.durableRoot.pending != nil || len(db.durableRoot.ambiguous) != 0 || db.durableRoot.primary != nil || db.durableRoot.slot > 1 || db.activeSealPin.Load() != nil {
 		db.durablePublishMu.Unlock()
 		return nil
@@ -625,6 +644,10 @@ func (db *DB) convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPubli
 			unlockAll()
 			return err
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		unlockAll()
+		return nil
 	}
 	writeFallback := func() error {
 		if testConvergeFallbackWriteHook != nil {

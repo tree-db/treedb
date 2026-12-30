@@ -86,3 +86,25 @@ func TestRunWithBackendMaintenanceOptionsCancelsWhileActive(t *testing.T) {
 		t.Fatal("runWithBackendMaintenanceOptions blocked after context deadline")
 	}
 }
+
+func TestRefreshCOWNoWALCheckpointFallbackContextCancelsWhileMaintenanceActive(t *testing.T) {
+	db := &DB{cow: &cowCache{}}
+	db.maintenanceActive.Store(true)
+	defer db.maintenanceActive.Store(false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.RefreshCOWNoWALCheckpointFallbackContext(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded while maintenanceActive is true, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RefreshCOWNoWALCheckpointFallbackContext blocked after context deadline")
+	}
+}

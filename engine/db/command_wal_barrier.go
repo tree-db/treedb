@@ -148,9 +148,22 @@ func (db *DB) runCommandWALRawPublishBarriers() error {
 // a public raw KV sync publication. Internal physical/ordered-root publishers
 // bypass it so draining a collection cannot recursively drain itself.
 func (db *DB) drainNoWALSyncPublishBarriers() error {
+	return db.drainNoWALSyncPublishBarriersContext(context.Background())
+}
+
+func (db *DB) drainNoWALSyncPublishBarriersContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// No-WAL hooks inspect collection-owned locks. Do not hold teardown:
 	// their owner may need a backend lease while Close is queued.
 	checkReady := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if db.closing.Load() {
 			return ErrClosed
 		}
@@ -177,7 +190,7 @@ func (db *DB) drainNoWALSyncPublishBarriers() error {
 			}
 			continue
 		}
-		if err := drain.Drain(); err != nil {
+		if err := drain.Run(ctx); err != nil {
 			return err
 		}
 	}

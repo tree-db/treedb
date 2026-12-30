@@ -4824,11 +4824,21 @@ func (m *CollectionManager) existingWriteDomainForCollection(name string) *colle
 // root. The backend DB also calls this as a close hook while
 // write APIs are still available.
 func (m *CollectionManager) FlushAll() error {
+	return m.FlushAllContext(context.Background())
+}
+
+func (m *CollectionManager) FlushAllContext(ctx context.Context) error {
 	if m != nil && m.nativeJSON != nil {
 		return nil
 	}
 	if m == nil || m.db == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	m.domainMu.RLock()
 	domains := make([]*collectionWriteDomain, 0, len(m.domains))
@@ -4852,12 +4862,21 @@ func (m *CollectionManager) FlushAll() error {
 	}
 	var errs []error
 	for _, domain := range domains {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		domain.waitIndexedAsyncFlush()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := flushCollectionWriteDomain(m.db, domain); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	for _, collection := range collections {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := collection.persistDirtyNativeVectorIndexes(); err != nil {
 			errs = append(errs, err)
 		}

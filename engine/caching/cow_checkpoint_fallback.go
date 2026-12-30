@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/compresspolicy"
@@ -236,12 +237,25 @@ func (db *DB) cowHasNoUnflushedWritesLocked() bool {
 // invoking fn so unprotected value-log GC can never delete segments referenced
 // only by unflushed COW memtables.
 func (db *DB) RunBackendMaintenanceIfCOWIdle(fn func() error) (ran bool, err error) {
+	return db.RunBackendMaintenanceIfCOWIdleContext(context.Background(), fn)
+}
+
+func (db *DB) RunBackendMaintenanceIfCOWIdleContext(ctx context.Context, fn func() error) (ran bool, err error) {
 	if db == nil || db.cow == nil {
 		return false, ErrCOWUnsupported
 	}
-	err = db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{skipCheckpoint: true, completeAdmittedCOW: true}, func() error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	err = db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{ctx: ctx, skipCheckpoint: true, completeAdmittedCOW: true}, func() error {
 		if db.closing.Load() {
 			return backenddb.ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if !db.cowHasNoUnflushedWritesLocked() {
 			return nil
@@ -259,15 +273,43 @@ func (db *DB) RunBackendMaintenanceIfCOWIdle(fn func() error) (ran bool, err err
 // for NoWAL private-COW stores under the maintenance fence so older durable
 // slots no longer retain unreferenced value-log segments after maintenance.
 func (db *DB) RefreshCOWNoWALCheckpointFallback() (converged bool, err error) {
+	return db.RefreshCOWNoWALCheckpointFallbackContext(context.Background())
+}
+
+func (db *DB) RefreshCOWNoWALCheckpointFallbackContext(ctx context.Context) (converged bool, err error) {
 	if db == nil || db.cow == nil {
 		return false, ErrCOWUnsupported
 	}
-	if db.externalCommandWAL {
-		return true, db.RefreshCOWCommandWALCheckpointFallback()
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	db.checkpointMu.Lock()
-	for db.checkpointing.Load() || db.maintenanceActive.Load() {
-		db.checkpointCond.Wait()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if db.externalCommandWAL {
+		return true, db.RefreshCOWCommandWALCheckpointFallbackContext(ctx)
+	}
+	if ctx.Done() == nil {
+		db.checkpointMu.Lock()
+		for db.checkpointing.Load() || db.maintenanceActive.Load() {
+			db.checkpointCond.Wait()
+		}
+	} else {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if db.checkpointMu.TryLock() {
+				if !db.checkpointing.Load() && !db.maintenanceActive.Load() {
+					break
+				}
+				db.checkpointMu.Unlock()
+			}
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-ticker.C:
+			}
+		}
 	}
 	if db.closing.Load() {
 		db.checkpointMu.Unlock()
@@ -284,12 +326,16 @@ func (db *DB) RefreshCOWNoWALCheckpointFallback() (converged bool, err error) {
 		db.checkpointMu.Unlock()
 	}()
 
-	db.flushMu.Lock()
+	if err := lockCheckpointMutexContext(ctx, &db.flushMu); err != nil {
+		return false, err
+	}
 	defer db.flushMu.Unlock()
 	if db.closing.Load() {
 		return false, backenddb.ErrClosed
 	}
-	db.writeMu.Lock()
+	if err := lockCheckpointWriteMutexContext(ctx, &db.writeMu); err != nil {
+		return false, err
+	}
 	db.writeMu.Unlock()
 	if err := db.completeCOWHandoff(); err != nil {
 		return false, err
@@ -305,7 +351,7 @@ func (db *DB) RefreshCOWNoWALCheckpointFallback() (converged bool, err error) {
 	if err := db.cow.releaseCut(cut); err != nil {
 		return false, err
 	}
-	return db.refreshNoWALPrivateCOWLeafPackFallback(context.Background(), through, true)
+	return db.refreshNoWALPrivateCOWLeafPackFallback(ctx, through, true)
 }
 
 // RotateActiveValueLogLanesIfCOWIdle seals any active data value-log lane whose
@@ -313,10 +359,20 @@ func (db *DB) RefreshCOWNoWALCheckpointFallback() (converged bool, err error) {
 // writer fence, and only when the COW memtables are completely empty so no
 // unflushed pointers can reference any newly sealed segment.
 func (db *DB) RotateActiveValueLogLanesIfCOWIdle(minActiveBytes int64) (rotated int, clean bool, err error) {
+	return db.RotateActiveValueLogLanesIfCOWIdleContext(context.Background(), minActiveBytes)
+}
+
+func (db *DB) RotateActiveValueLogLanesIfCOWIdleContext(ctx context.Context, minActiveBytes int64) (rotated int, clean bool, err error) {
 	if db == nil || db.cow == nil {
 		return 0, false, nil
 	}
-	err = db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{skipCheckpoint: true, completeAdmittedCOW: true}, func() error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	err = db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{ctx: ctx, skipCheckpoint: true, completeAdmittedCOW: true}, func() error {
 		if db.closing.Load() {
 			return backenddb.ErrClosed
 		}

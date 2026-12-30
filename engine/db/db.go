@@ -6600,7 +6600,7 @@ func (db *DB) checkpointWithCommandWALCleanupModeContext(ctx context.Context, ma
 		return err
 	}
 	if db.stagedSystemOpsCount.Load() > 0 && db.privateCOWOwner == nil {
-		if err := db.flushStagedSystemOpsDirect(true); err != nil {
+		if err := db.flushStagedSystemOpsDirectContext(ctx, true); err != nil {
 			return err
 		}
 	}
@@ -6609,7 +6609,7 @@ func (db *DB) checkpointWithCommandWALCleanupModeContext(ctx context.Context, ma
 			return err
 		}
 		if !db.commandWAL {
-			if err := db.drainNoWALSyncPublishBarriers(); err != nil {
+			if err := db.drainNoWALSyncPublishBarriersContext(ctx); err != nil {
 				return err
 			}
 		}
@@ -6625,7 +6625,7 @@ func (db *DB) checkpointWithCommandWALCleanupModeContext(ctx context.Context, ma
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := drain.Drain(); err != nil {
+		if err := drain.Run(ctx); err != nil {
 			return err
 		}
 	}
@@ -6747,7 +6747,7 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 		if maintenanceAlreadyHeld {
 			return nil
 		}
-		return db.convergeDurableRootFallbackIfHighRetiredDebt(false, rawPublishHeld)
+		return db.convergeDurableRootFallbackIfHighRetiredDebtContext(ctx, false, rawPublishHeld)
 	}
 	writeLocked := true
 	defer func() {
@@ -6830,7 +6830,7 @@ func (db *DB) checkpointTeardownPinnedContext(ctx context.Context, maintenanceAl
 	if maintenanceAlreadyHeld {
 		return nil
 	}
-	return db.convergeDurableRootFallbackIfHighRetiredDebt(writeLocked, rawPublishHeld)
+	return db.convergeDurableRootFallbackIfHighRetiredDebtContext(ctx, writeLocked, rawPublishHeld)
 }
 
 // closeCommandWALCheckpointPrefix establishes the dependency-closed physical

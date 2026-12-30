@@ -522,6 +522,16 @@ func (s *typedColumnL0BufferState) ensureHooks() {
 					_, err := col.FlushColumnarBuffer()
 					return err
 				},
+				DrainContext: func(ctx context.Context) error {
+					s.mu.Lock()
+					col := s.collection
+					s.mu.Unlock()
+					if col == nil {
+						return nil
+					}
+					_, err := col.flushColumnarBufferWithContext(ctx)
+					return err
+				},
 			}
 		})
 		s.unregisterClose = db.RegisterCloseHookBefore(func() error {

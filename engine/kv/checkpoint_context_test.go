@@ -51,3 +51,18 @@ func TestCheckpointContextCancelsWhileLifecycleLocked(t *testing.T) {
 
 	d.lifecycleMu.Unlock()
 }
+
+func TestMaybeReclaimPrivateCOWValueLogAtCheckpointContextHonorsCanceledCtx(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := d.maybeReclaimPrivateCOWValueLogAtCheckpointContext(canceled); err != nil {
+		t.Fatalf("expected nil from canceled optional post-checkpoint reclamation, got %v", err)
+	}
+}

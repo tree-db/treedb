@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -250,16 +251,42 @@ func (domain *collectionWriteDomain) finishCommandWALStageReservation() {
 }
 
 func (coord *collectionCommandWALCoordinator) waitForCommandWALStageReservationLocked(owner *collectionWriteDomain) {
+	_ = coord.waitForCommandWALStageReservationLockedContext(context.Background(), owner)
+}
+
+func (coord *collectionCommandWALCoordinator) waitForCommandWALStageReservationLockedContext(ctx context.Context, owner *collectionWriteDomain) error {
 	if coord == nil || owner == nil {
-		return
+		return nil
 	}
 	cond := coord.condLocked()
 	if cond == nil {
-		return
+		return nil
+	}
+	if ctx != nil && ctx.Done() != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stop := context.AfterFunc(ctx, func() {
+			coord.mu.Lock()
+			cond.Broadcast()
+			coord.mu.Unlock()
+		})
+		defer stop()
 	}
 	for coord.owner == owner && collectionCommandWALDomainStageReserved(owner) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		cond.Wait()
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil && coord.owner == owner && collectionCommandWALDomainStageReserved(owner) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Collection) lockCommandWALPublishCoordinator() (func(), error) {
@@ -357,8 +384,19 @@ func (m *CollectionManager) lockCommandWALPublishCoordinatorWithHeldRawPublishLo
 }
 
 func (m *CollectionManager) lockCommandWALPublishCoordinatorWithRawPublishState(rawPublishLocked bool) (func(), error) {
+	return m.lockCommandWALPublishCoordinatorWithRawPublishStateContext(context.Background(), rawPublishLocked)
+}
+
+func (m *CollectionManager) lockCommandWALPublishCoordinatorContext(ctx context.Context) (func(), error) {
+	return m.lockCommandWALPublishCoordinatorWithRawPublishStateContext(ctx, false)
+}
+
+func (m *CollectionManager) lockCommandWALPublishCoordinatorWithRawPublishStateContext(ctx context.Context, rawPublishLocked bool) (func(), error) {
 	if m == nil || m.db == nil || !m.db.CommandWALEnabled() {
 		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	coord := m.commandWALCoordinator
 	if coord == nil {
@@ -368,6 +406,9 @@ func (m *CollectionManager) lockCommandWALPublishCoordinatorWithRawPublishState(
 		return func() {}, nil
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		coord.mu.Lock()
 		owner := coord.owner
 		if owner == nil {
@@ -381,11 +422,17 @@ func (m *CollectionManager) lockCommandWALPublishCoordinatorWithRawPublishState(
 			return nil, collectionCommandWALPendingDomainDrain(m.db, owner)
 		}
 		if collectionCommandWALDomainStageReserved(owner) {
-			coord.waitForCommandWALStageReservationLocked(owner)
+			waitErr := coord.waitForCommandWALStageReservationLockedContext(ctx, owner)
 			coord.mu.Unlock()
+			if waitErr != nil {
+				return nil, waitErr
+			}
 			continue
 		}
 		coord.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		err := flushCollectionWriteDomain(m.db, owner)
 		if err != nil {
 			return nil, err
@@ -410,7 +457,10 @@ func (m *CollectionManager) flushPendingCommandWALBeforeRawPublish() error {
 		if m.hasPendingCheckpointWrites() {
 			// No-WAL checkpoint/sync invokes hooks without teardown. Collection
 			// publication does not run raw barriers, so FlushAll cannot recurse.
-			return &commandwalbarrier.PendingDrain{Drain: m.FlushAll}
+			return &commandwalbarrier.PendingDrain{
+				Drain:        m.FlushAll,
+				DrainContext: m.FlushAllContext,
+			}
 		}
 		return nil
 	}
@@ -431,14 +481,24 @@ func (m *CollectionManager) flushPendingCommandWALBeforeRawPublish() error {
 	// foreground publisher waiting for raw publication. Do not wait for any of
 	// them here. The boundary owner releases all its leases before this drain,
 	// then reruns barriers before assigning a new command or capturing a root.
-	return &commandwalbarrier.PendingDrain{Drain: func() error {
-		unlock, err := m.lockCommandWALPublishCoordinator()
-		if err != nil {
-			return err
-		}
-		unlock()
-		return nil
-	}}
+	return &commandwalbarrier.PendingDrain{
+		Drain: func() error {
+			unlock, err := m.lockCommandWALPublishCoordinator()
+			if err != nil {
+				return err
+			}
+			unlock()
+			return nil
+		},
+		DrainContext: func(ctx context.Context) error {
+			unlock, err := m.lockCommandWALPublishCoordinatorContext(ctx)
+			if err != nil {
+				return err
+			}
+			unlock()
+			return nil
+		},
+	}
 }
 
 // hasPendingCheckpointWrites observes local state outside backend teardown

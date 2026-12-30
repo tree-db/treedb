@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -500,4 +501,103 @@ func TestCheckpointContextCancelsDuringVacuumCutoverWriteAdmission(t *testing.T)
 		t.Fatal("writeMu remained locked after CheckpointContext vacuum cutover cancellation")
 	}
 	d.writeMu.Unlock()
+}
+
+func TestCheckpointContextCancelsDuringStagedSystemOpsFlushAndPreservesOps(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	key := []byte("test/staged/sysop/k")
+	wantVal := []byte("staged-value-1")
+	var durable atomic.Bool
+	if err := d.StageSystemOps([]SystemKVOp{{Key: key, Value: wantVal}}, func() {
+		durable.Store(true)
+	}); err != nil {
+		t.Fatalf("StageSystemOps: %v", err)
+	}
+	if d.stagedSystemOpsCount.Load() == 0 {
+		t.Fatal("expected staged system op pending before CheckpointContext")
+	}
+
+	// Hold writeMu so staged system-op flush cancels cleanly before acceptance.
+	d.writeMu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.CheckpointContext(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			d.writeMu.Unlock()
+			t.Fatalf("expected DeadlineExceeded while writeMu held during staged system-op flush, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		d.writeMu.Unlock()
+		t.Fatal("CheckpointContext blocked in flushStagedSystemOpsDirectContext after deadline")
+	}
+	d.writeMu.Unlock()
+
+	// Staged op MUST have been requeued intact (never dropped).
+	if d.stagedSystemOpsCount.Load() == 0 {
+		t.Fatal("staged system op was dropped instead of requeued on cancellation")
+	}
+	if durable.Load() {
+		t.Fatal("staged system op activation callback fired despite cancellation")
+	}
+
+	// Subsequent Checkpoint flushes the preserved staged op cleanly.
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after writeMu release: %v", err)
+	}
+	if d.stagedSystemOpsCount.Load() != 0 {
+		t.Fatalf("expected staged system ops drained after Checkpoint, got count=%d", d.stagedSystemOpsCount.Load())
+	}
+	if !durable.Load() {
+		t.Fatal("expected staged system op activation callback after Checkpoint")
+	}
+}
+
+func TestCheckpointContextSkipsOptionalFallbackConvergenceWhenWriteMuContended(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.Set([]byte("k"), []byte("v")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	// Hold writeMu exclusively and verify optional post-durability convergence
+	// skips immediately without blocking when ctx carries a deadline.
+	d.writeMu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- d.convergeDurableRootFallbackIfHighRetiredDebtContext(ctx, false, false)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			d.writeMu.Unlock()
+			t.Fatalf("expected nil from skipped optional fallback convergence, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		d.writeMu.Unlock()
+		t.Fatal("convergeDurableRootFallbackIfHighRetiredDebtContext blocked on contended writeMu")
+	}
+	d.writeMu.Unlock()
+
+	// Also verify already-expired context skips optional convergence immediately.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := d.convergeDurableRootFallbackIfHighRetiredDebtContext(canceledCtx, false, false); err != nil {
+		t.Fatalf("expected nil for already-canceled optional convergence, got %v", err)
+	}
 }

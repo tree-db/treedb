@@ -1373,3 +1373,38 @@ func TestInsertOnlyAutoTarget_ConsolidatesOver128KRows(t *testing.T) {
 		t.Fatalf("unexpected post-compaction aggregates: %+v", metaRes.Values)
 	}
 }
+
+func TestResolveGlobalSortSplitThreshold_AutoCeilingClamp(t *testing.T) {
+	wideCols := makeAdaptiveSizingTestSchema(30, globalSortAutoTargetWideStringColsThreshold)
+	medCols := makeAdaptiveSizingTestSchema(10, globalSortAutoTargetMediumStringColsThreshold)
+	narrowCols := makeAdaptiveSizingTestSchema(6, 1)
+
+	// 1. Automatic wide-string target at ceiling clamps splitThreshold to
+	//    globalSortAutoTargetWideStringMaxRows (never 1.5x = 1,179,648).
+	wideTarget := int(globalSortAutoTargetWideStringMaxRows)
+	wideST := resolveGlobalSortSplitThreshold(wideTarget, true, wideCols)
+	if wideST != wideTarget {
+		t.Fatalf("auto wide splitThreshold=%d want %d", wideST, wideTarget)
+	}
+	if emit := compactSortBucketEmitRows(wideTarget+1, wideST, wideTarget); emit != wideTarget {
+		t.Fatalf("compactSortBucketEmitRows(wideTarget+1)=%d want %d (must split)", emit, wideTarget)
+	}
+
+	// 2. Automatic medium-string target at ceiling clamps to medium ceiling.
+	medTarget := int(globalSortAutoTargetMediumStringMaxRows)
+	if got := resolveGlobalSortSplitThreshold(medTarget, true, medCols); got != medTarget {
+		t.Fatalf("auto med splitThreshold=%d want %d", got, medTarget)
+	}
+
+	// 3. Explicit caller target preserves 1.5x skew headroom even on wide schemas.
+	wantExplicit := (wideTarget * 3) / 2
+	if got := resolveGlobalSortSplitThreshold(wideTarget, false, wideCols); got != wantExplicit {
+		t.Fatalf("explicit wide splitThreshold=%d want %d", got, wantExplicit)
+	}
+
+	// 4. Automatic target well below ceiling preserves 1.5x skew headroom.
+	const smallTarget = 256_000
+	if got := resolveGlobalSortSplitThreshold(smallTarget, true, narrowCols); got != (smallTarget*3)/2 {
+		t.Fatalf("auto small splitThreshold=%d want %d", got, (smallTarget*3)/2)
+	}
+}

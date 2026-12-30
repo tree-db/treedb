@@ -747,6 +747,29 @@ func resolveGlobalSortAutoTargetDesiredParts(maxProcs int) int64 {
 	return desired
 }
 
+func resolveGlobalSortSplitThreshold(targetRows int, autoTarget bool, cols []ColumnStoreColumn) int {
+	if targetRows <= 0 {
+		return 1
+	}
+	st := (int64(targetRows) * 3) / 2
+	if st < int64(targetRows)+1 {
+		st = int64(targetRows) + 1
+	}
+	if autoTarget {
+		maxRows := resolveGlobalSortAutoTargetMaxRows(cols)
+		if maxRows > 0 && st > maxRows {
+			st = maxRows
+		}
+	}
+	if st < int64(targetRows) {
+		st = int64(targetRows)
+	}
+	if st > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(st)
+}
+
 func resolveGlobalSortAutoTargetMaxRows(cols []ColumnStoreColumn) int64 {
 	stringCols := countGlobalSortAutoTargetStringCols(cols)
 	switch {
@@ -8928,10 +8951,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	//      two parts), OR
 	//  (b) numBuckets == 1 (all rows fit into one target bucket),
 	// and expectedRowCols == 0 with estimated per-group memory within budget.
-	splitThreshold := (targetRows * 3) / 2
-	if splitThreshold < targetRows+1 {
-		splitThreshold = targetRows + 1
-	}
+	splitThreshold := resolveGlobalSortSplitThreshold(targetRows, autoTarget, state.cfg.Columns)
 
 	var (
 		directGroups  [][]int

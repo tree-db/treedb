@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"runtime"
@@ -339,80 +340,95 @@ func TestCOWWaveWorkerPoolGoexitRecovery(t *testing.T) {
 	})
 
 	t.Run("WaveTaskGoexitNoDeadlockNoSilentReturn", func(t *testing.T) {
-		base := runtime.NumGoroutine()
-		pool := newCOWWaveWorkerPool(4, 64)
-		defer pool.Close()
+		if os.Getenv("TREEDB_WAVE_WORKER_GOEXIT_CHILD") == "1" {
+			base := runtime.NumGoroutine()
+			pool := newCOWWaveWorkerPool(4, 64)
+			defer pool.Close()
 
-		// Warm pool with 3 helpers.
-		pool.Run(4, 128, func(int) {})
+			// Warm pool with 3 helpers.
+			pool.Run(4, 128, func(int) {})
 
-		for iter := 0; iter < 10; iter++ {
-			done := make(chan struct{})
-			var normalReturn atomic.Bool
-			var recoveredPanic any
-			var didPanic atomic.Bool
-			siblingEntered := make(chan struct{})
-			releaseSibling := make(chan struct{})
-			var siblingFinished atomic.Bool
+			for iter := 0; iter < 10; iter++ {
+				done := make(chan struct{})
+				var normalReturn atomic.Bool
+				var recoveredPanic any
+				var didPanic atomic.Bool
+				siblingEntered := make(chan struct{})
+				releaseSibling := make(chan struct{})
+				var siblingFinished atomic.Bool
 
-			go func() {
-				defer close(done)
-				defer func() {
-					if r := recover(); r != nil {
-						didPanic.Store(true)
-						recoveredPanic = r
-					}
-				}()
-				pool.Run(4, 128, func(idx int) {
-					if idx == 1 {
-						close(siblingEntered)
-						<-releaseSibling
-						siblingFinished.Store(true)
-						return
-					}
-					if idx == 0 {
-						if runtime.GOMAXPROCS(0) >= 2 {
-							<-siblingEntered
-							go func() {
-								time.Sleep(5 * time.Millisecond)
-								close(releaseSibling)
-							}()
-						} else {
-							close(releaseSibling)
+				go func() {
+					defer close(done)
+					defer func() {
+						if r := recover(); r != nil {
+							didPanic.Store(true)
+							recoveredPanic = r
 						}
-						runtime.Goexit()
-					}
-				})
-				normalReturn.Store(true)
-			}()
+					}()
+					pool.Run(4, 128, func(idx int) {
+						if idx == 1 {
+							close(siblingEntered)
+							<-releaseSibling
+							siblingFinished.Store(true)
+							return
+						}
+						if idx == 0 {
+							if runtime.GOMAXPROCS(0) >= 2 {
+								<-siblingEntered
+								go func() {
+									time.Sleep(5 * time.Millisecond)
+									close(releaseSibling)
+								}()
+							} else {
+								close(releaseSibling)
+							}
+							runtime.Goexit()
+						}
+					})
+					normalReturn.Store(true)
+				}()
 
-			select {
-			case <-done:
-			case <-time.After(3 * time.Second):
-				t.Fatalf("iter %d: deadlocked on runtime.Goexit inside wave task", iter)
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("iter %d: deadlocked on runtime.Goexit inside wave task", iter)
+				}
+
+				if normalReturn.Load() {
+					t.Fatalf("iter %d: Run returned silently after task called runtime.Goexit()", iter)
+				}
+				if didPanic.Load() && recoveredPanic != errCOWWaveGoexit {
+					t.Fatalf("iter %d: unexpected recovered panic: %v", iter, recoveredPanic)
+				}
+				if runtime.GOMAXPROCS(0) >= 2 && !siblingFinished.Load() {
+					t.Fatalf("iter %d: wave unwound before active sibling completed", iter)
+				}
+
+				// Subsequent Run must work without deadlocking.
+				var sum atomic.Int64
+				pool.Run(8, 128, func(idx int) { sum.Add(int64(idx + 1)) })
+				if sum.Load() != 36 {
+					t.Fatalf("iter %d: post-Goexit Run sum=%d want 36", iter, sum.Load())
+				}
 			}
 
-			if normalReturn.Load() {
-				t.Fatalf("iter %d: Run returned silently after task called runtime.Goexit()", iter)
+			pool.Close()
+			if got := waitForGoroutinesAtMost(t, base, 500*time.Millisecond); got > base {
+				t.Fatalf("Close after Goexit waves leaked goroutines: got=%d base=%d", got, base)
 			}
-			if didPanic.Load() && recoveredPanic != errCOWWaveGoexit {
-				t.Fatalf("iter %d: unexpected recovered panic: %v", iter, recoveredPanic)
-			}
-			if runtime.GOMAXPROCS(0) >= 2 && !siblingFinished.Load() {
-				t.Fatalf("iter %d: wave unwound before active sibling completed", iter)
-			}
-
-			// Subsequent Run must work without deadlocking.
-			var sum atomic.Int64
-			pool.Run(8, 128, func(idx int) { sum.Add(int64(idx + 1)) })
-			if sum.Load() != 36 {
-				t.Fatalf("iter %d: post-Goexit Run sum=%d want 36", iter, sum.Load())
-			}
+			return
 		}
 
-		pool.Close()
-		if got := waitForGoroutinesAtMost(t, base, 500*time.Millisecond); got > base {
-			t.Fatalf("Close after Goexit waves leaked goroutines: got=%d base=%d", got, base)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCOWWaveWorkerPoolGoexitRecovery/WaveTaskGoexitNoDeadlockNoSilentReturn$")
+		cmd.Env = append(os.Environ(), "TREEDB_WAVE_WORKER_GOEXIT_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			t.Fatalf("Goexit subprocess timed out (possible deadlock): %v\noutput:\n%s", ctx.Err(), strings.TrimSpace(string(out)))
+		}
+		if err != nil {
+			t.Fatalf("Goexit subprocess failed: %v\noutput:\n%s", err, strings.TrimSpace(string(out)))
 		}
 	})
 }
@@ -426,6 +442,7 @@ func TestCOWWaveWorkerPoolPanicNilUnderPanicNilDebug(t *testing.T) {
 		pool.Run(4, 128, func(int) {})
 
 		var didUnwind atomic.Bool
+		var returned atomic.Bool
 		var recovered any = "sentinel-not-overwritten"
 		func() {
 			defer func() {
@@ -437,7 +454,11 @@ func TestCOWWaveWorkerPoolPanicNilUnderPanicNilDebug(t *testing.T) {
 					panic(nil)
 				}
 			})
+			returned.Store(true)
 		}()
+		if returned.Load() {
+			t.Fatal("expected panic(nil), but Run returned normally")
+		}
 		if !didUnwind.Load() {
 			t.Fatal("expected panic(nil) wave to unwind leader")
 		}
@@ -454,9 +475,14 @@ func TestCOWWaveWorkerPoolPanicNilUnderPanicNilDebug(t *testing.T) {
 		return
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestCOWWaveWorkerPoolPanicNilUnderPanicNilDebug$")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCOWWaveWorkerPoolPanicNilUnderPanicNilDebug$")
 	cmd.Env = append(os.Environ(), "TREEDB_WAVE_WORKER_PANICNIL_CHILD=1", "GODEBUG=panicnil=1")
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("panicnil subprocess timed out: %v\noutput:\n%s", ctx.Err(), strings.TrimSpace(string(out)))
+	}
 	if err != nil {
 		t.Fatalf("panicnil subprocess failed: %v\noutput:\n%s", err, strings.TrimSpace(string(out)))
 	}

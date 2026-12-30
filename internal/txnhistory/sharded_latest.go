@@ -4,7 +4,6 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
-	"sync"
 	"sync/atomic"
 )
 
@@ -14,8 +13,7 @@ const (
 )
 
 // latestShard holds cache-line-isolated metadata for one contiguous partition
-// of History.index. Keeping each count on its own 64B line eliminates false
-// sharing during shard-parallel indexing.
+// of History.index.
 type latestShard struct {
 	count uint32
 	_     [60]byte
@@ -24,23 +22,6 @@ type latestShard struct {
 // ParallelRunner executes fn(0..numTasks-1), optionally fanning out across
 // worker goroutines. Its signature matches caching.cowWaveWorkerPool.Run.
 type ParallelRunner func(numTasks, totalWork int, fn func(taskIdx int))
-
-type latestParallelItem struct {
-	tagHomeNS uint64
-	recSlot   int32
-	_         int32
-}
-
-type latestParallelScratch struct {
-	items  []latestParallelItem
-	sorted []latestParallelItem
-}
-
-var latestParallelScratchPool = sync.Pool{
-	New: func() any {
-		return &latestParallelScratch{}
-	},
-}
 
 func (j *History) initLatestShards(n int) {
 	indexLen := 2 * n
@@ -60,6 +41,10 @@ func (j *History) initLatestShards(n int) {
 // table over the existing j.index backing slice in place (zero allocations, zero
 // FIFO evictions). Called only on the rare adversarial skew event where one
 // shard reaches shardMask live entries while the global ring still has room.
+//
+// Pass 1 temporarily stores a 1-based next-slot jump pointer in latest.seq for
+// path-compressed probing (O(N α(N)) worst case even when all keys collide at
+// the same home slot), and Pass 2 restores each entry's real sequence number.
 func (j *History) convertToSingleShard() {
 	if j.numShards <= 1 {
 		return
@@ -92,17 +77,34 @@ func (j *History) convertToSingleShard() {
 		fullHash := maphash.String(j.seed, rec.key) ^ cachedNSHash
 		home := uint32(fullHash) & indexMask
 		wantTagHomeNS := packLatestTagHomeNS(home, fullHash, cachedNSID)
-		i := home
-		for index[i].seq != 0 {
-			i = (i + 1) & indexMask
+		p := home
+		for index[p].seq != 0 {
+			p = uint32(index[p].seq - 1)
 		}
-		index[i] = latest{
+		empty := p
+		// 1-based jump pointer keeps seq non-zero even when meta == 0
+		// (home == 0, tag == 0, nsID == 0, slot == 0) or next wraps to 0.
+		next := uint64((empty+1)&indexMask) + 1
+		index[empty] = latest{
 			key:  rec.key,
-			seq:  rec.seq,
+			seq:  next,
 			meta: packLatestMeta(wantTagHomeNS, int32(slot)),
 		}
-		rec.indexSlot = int32(i)
+		for q := home; q != empty; {
+			nxt := uint32(index[q].seq - 1)
+			index[q].seq = next
+			q = nxt
+		}
+		rec.indexSlot = int32(empty)
 		count++
+	}
+	for k := 0; k < j.count; k++ {
+		slot := (j.head + k) & recordMask
+		rec := &j.records[slot]
+		if rec.rangeEffect || rec.barrier || rec.indexSlot < 0 {
+			continue
+		}
+		index[rec.indexSlot].seq = rec.seq
 	}
 	j.shards[0].count = count
 	j.points = int(count)
@@ -111,7 +113,7 @@ func (j *History) convertToSingleShard() {
 // ValidateDependenciesParallel validates dependencies against the History using
 // run to fan out read-only checks across disjoint dependency slices. Its result
 // and error semantics match DependenciesChanged(start, dependencies) identically,
-// including ErrTooOld precedence and first-change-before-invalid ordering.
+// including nil-History handling, ErrTooOld precedence, and first-change-before-invalid ordering.
 func (j *History) ValidateDependenciesParallel(start uint64, dependencies []Dependency, run ParallelRunner) (bool, error) {
 	if err := j.Check(start); err != nil {
 		return false, err
@@ -189,237 +191,4 @@ func (j *History) ValidateDependenciesParallel(start uint64, dependencies []Depe
 		return false, ErrInvalidEffect
 	}
 	return true, nil
-}
-
-// IndexPreparedParallel consumes prepared once (like Install) and inserts
-// non-bulk point effects into disjoint shards of History.index in parallel via
-// run, while preserving a single FIFO mutation ring, namespace table, and
-// atomic Install semantics. Bulk, inline, single-shard, and nil-runner cases
-// delegate directly to Install.
-func (j *History) IndexPreparedParallel(p Prepared, seq uint64, run ParallelRunner) bool {
-	if p.history != j || !p.Valid() {
-		return false
-	}
-	if run == nil || j.numShards <= 1 || j.pending.inline {
-		return j.Install(p, seq)
-	}
-
-	var pointCount int
-	totalEffects := len(j.pending.effects)
-	if j.pending.prebuilt != nil {
-		pointCount = j.pending.prebuilt.pointCount
-		totalEffects = j.pending.prebuilt.effectCount()
-	} else if j.pending.allPoints {
-		pointCount = totalEffects
-	} else {
-		pointCount = totalEffects
-		for pointCount > 0 && (j.pending.effects[pointCount-1].rangeEffect || j.pending.effects[pointCount-1].barrier) {
-			pointCount--
-		}
-	}
-
-	needBulkSlot := pointCount >= bulkPointChunkThreshold && len(j.bulkChunks) > 0
-	if needBulkSlot || pointCount < 2 {
-		return j.Install(p, seq)
-	}
-
-	pb := j.pending.prebuilt
-	compact := pb != nil && pb.compactPoints != nil
-
-	// Acquire pointer-free scratch (stack for small batches, pooled for larger).
-	var stackItems [64]latestParallelItem
-	var stackSorted [64]latestParallelItem
-	var items, sorted []latestParallelItem
-	if pointCount <= len(stackItems) {
-		items = stackItems[:pointCount]
-		sorted = stackSorted[:pointCount]
-	} else {
-		sc := latestParallelScratchPool.Get().(*latestParallelScratch)
-		if cap(sc.items) < pointCount {
-			sc.items = make([]latestParallelItem, pointCount)
-		} else {
-			sc.items = sc.items[:pointCount]
-		}
-		if cap(sc.sorted) < pointCount {
-			sc.sorted = make([]latestParallelItem, pointCount)
-		} else {
-			sc.sorted = sc.sorted[:pointCount]
-		}
-		items = sc.items
-		sorted = sc.sorted
-		defer latestParallelScratchPool.Put(sc)
-	}
-
-	indexMask := uint32(len(j.index) - 1)
-	shardMask := j.shardMask
-	shardShift := j.shardShift
-	shardCap := int(shardMask) + 1
-	var shardCounts [latestShardCount]uint32
-
-	// Read-only namespace pre-pass before any eviction: if any point introduces
-	// an uninterned namespace, fall back directly to serial Install so
-	// namespace compaction and FIFO eviction execute in exact serial order.
-	var cachedNS Namespace
-	var cachedNSID uint16
-	var cachedNSHash uint64
-	hasCachedNS := false
-	for idx := 0; idx < pointCount; idx++ {
-		var e effect
-		if compact {
-			e = pb.effectAt(idx)
-		} else {
-			e = j.pending.effects[idx]
-		}
-		if !hasCachedNS || e.namespace != cachedNS {
-			var ok bool
-			cachedNS = e.namespace
-			cachedNSID, cachedNSHash, ok = j.lookupNamespace(e.namespace)
-			if !ok {
-				return j.Install(p, seq)
-			}
-			hasCachedNS = true
-		}
-		fullHash := maphash.String(j.seed, e.key) ^ cachedNSHash
-		globalHome := uint32(fullHash) & indexMask
-		shardIdx := globalHome >> shardShift
-		shardCounts[shardIdx]++
-		items[idx] = latestParallelItem{
-			tagHomeNS: packLatestTagHomeNS(globalHome, fullHash, cachedNSID),
-		}
-	}
-
-	if j.count > 0 && (j.logicalCount+totalEffects > len(j.records) || j.count+totalEffects > len(j.records) || j.bytes > j.maxBytes-j.pending.bytes) {
-		j.evictForInstall(totalEffects, totalEffects, j.pending.bytes, false)
-	}
-
-	// Never speculatively evict based on the conservative count+shardCounts
-	// upper bound (which treats overwrites as inserts). When any shard could
-	// exceed its max occupancy (shardMask, leaving 1 empty sentinel slot), fall
-	// back to serial Install whose probe distinguishes overwrites from inserts
-	// and only evicts when actually necessary.
-	for s := 0; s < latestShardCount; s++ {
-		if shardCounts[s] > 0 && shardCounts[s] > shardMask-j.shards[s].count {
-			return j.Install(p, seq)
-		}
-	}
-
-	if compact {
-		pb.arenaLeaked.Store(true)
-	}
-
-	recordMask := len(j.records) - 1
-	end := (j.head + j.count + totalEffects - 1) & recordMask
-	j.bytes += j.pending.bytes
-
-	for idx := 0; idx < pointCount; idx++ {
-		var e effect
-		if compact {
-			e = pb.effectAt(idx)
-		} else {
-			e = j.pending.effects[idx]
-		}
-		slot := (j.head + j.count) & recordMask
-		j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
-		j.count++
-		j.logicalCount++
-		items[idx].recSlot = int32(slot)
-	}
-	for idx := pointCount; idx < totalEffects; idx++ {
-		var e effect
-		if compact {
-			e = pb.effectAt(idx)
-		} else {
-			e = j.pending.effects[idx]
-		}
-		slot := (j.head + j.count) & recordMask
-		j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
-		j.count++
-		j.logicalCount++
-		if e.barrier {
-			if e.namespace == (Namespace{}) {
-				j.barrierSeq = seq
-			}
-			j.rangeSeq = seq
-			switch e.barrierReason {
-			case barrierEffectCapacity:
-				j.barriers.EffectCapacity++
-			case barrierByteCapacity:
-				j.barriers.ByteCapacity++
-			case barrierLogicalReplacement:
-				j.barriers.LogicalReplacement++
-			}
-		} else if e.rangeEffect {
-			j.ranges++
-			j.rangeSeq = seq
-		}
-	}
-
-	j.records[end].releaseBytes = j.pending.bytes
-	j.records[end].lease = j.pending.lease
-	j.clearPending(false)
-
-	// Build CSR shard offsets preserving ascending batch order inside each shard.
-	var shardStarts [latestShardCount]uint32
-	var shardWrite [latestShardCount]uint32
-	var activeShards [latestShardCount]uint32
-	activeCount := 0
-	var cursor uint32
-	for s := 0; s < latestShardCount; s++ {
-		shardStarts[s] = cursor
-		shardWrite[s] = cursor
-		if shardCounts[s] > 0 {
-			activeShards[activeCount] = uint32(s)
-			activeCount++
-			cursor += shardCounts[s]
-		}
-	}
-	for idx := 0; idx < pointCount; idx++ {
-		it := items[idx]
-		s := uint32(it.tagHomeNS&latestHomeMask) >> shardShift
-		pos := shardWrite[s]
-		sorted[pos] = it
-		shardWrite[s] = pos + 1
-	}
-
-	var shardAdded [latestShardCount]int
-	run(activeCount, pointCount, func(taskIdx int) {
-		s := activeShards[taskIdx]
-		base := int(s) << shardShift
-		slots := j.index[base : base+shardCap]
-		lo := shardStarts[s]
-		hi := lo + shardCounts[s]
-		added := 0
-		for pIdx := lo; pIdx < hi; pIdx++ {
-			it := sorted[pIdx]
-			recSlot := it.recSlot
-			key := j.records[recSlot].key
-			wantTagHomeNS := it.tagHomeNS
-			i := uint32(wantTagHomeNS) & shardMask
-			for {
-				ent := &slots[i]
-				if ent.seq == 0 {
-					added++
-					j.shards[s].count++
-					break
-				}
-				if ent.meta&latestTagHomeNSMask == wantTagHomeNS && ent.key == key {
-					j.records[ent.recordSlot()].indexSlot = -1
-					break
-				}
-				i = (i + 1) & shardMask
-			}
-			slots[i] = latest{
-				key:  key,
-				seq:  seq,
-				meta: packLatestMeta(wantTagHomeNS, recSlot),
-			}
-			j.records[recSlot].indexSlot = int32(base + int(i))
-		}
-		shardAdded[s] = added
-	})
-
-	for i := 0; i < activeCount; i++ {
-		j.points += shardAdded[activeShards[i]]
-	}
-	return true
 }

@@ -773,6 +773,338 @@ func TestGlobalSortMerge_LargerPartsReducePartCountAndDictBytes(t *testing.T) {
 	}
 }
 
+func makeSyntheticManifestRecordsForAutoWindowTest(t *testing.T, numGens, rowsPerGen int, physBytesPerGen, typedBytesPerGen int64) []columnManifestRecord {
+	t.Helper()
+	recs := make([]columnManifestRecord, 0, numGens*2)
+	for g := 1; g <= numGens; g++ {
+		physVal, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+			PartRole: ColumnManifestPartRoleBase,
+			Rows:     rowsPerGen,
+			Bytes:    physBytesPerGen,
+			Reason:   string(ColumnPublishOperationInsert),
+			Ref: ColumnAssetRef{
+				Namespace:  "test",
+				Kind:       ColumnAssetKindTCS1PartImage,
+				Generation: uint64(g),
+				PartID:     1,
+				FileID:     1,
+				Length:     physBytesPerGen,
+				Checksum:   uint32(g),
+			},
+		})
+		if err != nil {
+			t.Fatalf("encode phys part gen=%d: %v", g, err)
+		}
+		recs = append(recs, columnManifestRecord{
+			key:   append(append([]byte(nil), columnManifestPartRecordPrefixBytes...), []byte(fmt.Sprintf("%08d-1", g))...),
+			value: physVal,
+		})
+		if typedBytesPerGen > 0 {
+			typedVal, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+				PartRole: ColumnManifestPartRoleBase,
+				Rows:     rowsPerGen,
+				Bytes:    typedBytesPerGen,
+				Reason:   string(ColumnPublishOperationInsert),
+				Ref: ColumnAssetRef{
+					Namespace:  "test",
+					Kind:       ColumnAssetKindTCS1TypedColumnPart,
+					Generation: uint64(g),
+					PartID:     2,
+					FileID:     1,
+					Length:     typedBytesPerGen,
+					Checksum:   uint32(g + 10000),
+				},
+			})
+			if err != nil {
+				t.Fatalf("encode typed part gen=%d: %v", g, err)
+			}
+			recs = append(recs, columnManifestRecord{
+				key:   append(append([]byte(nil), columnManifestPartRecordPrefixBytes...), []byte(fmt.Sprintf("%08d-2", g))...),
+				value: typedVal,
+			})
+		}
+	}
+	return recs
+}
+
+func TestInsertOnlyAutoWindowPlan_MaterializerAndMemoryBudgetBounds(t *testing.T) {
+	// 1. Fallback materializer (!useCompactBucketMerge): 16-column int64 table
+	// on a 2 GiB host (rawAuto = 512 MiB) MUST retain conservative
+	// DefaultTargetMergedPartRows instead of enlarging to 512K rows, and MUST
+	// bound each automatic window by estimateInsertOnlyDeclaredWindowMemoryBytes.
+	cols16 := makeAdaptiveSizingTestSchema(16, 0)
+	const rawAuto2GiB = 512 << 20
+	targetFB, maxMemFB, estFB := resolveInsertOnlyAutoWindowPlanParamsWithInputs(100_000_000, cols16, false, 0, rawAuto2GiB)
+	if targetFB != DefaultTargetMergedPartRows {
+		t.Fatalf("fallback 16-col 2GiB targetRows=%d want %d", targetFB, DefaultTargetMergedPartRows)
+	}
+	if maxMemFB != rawAuto2GiB {
+		t.Fatalf("fallback 16-col 2GiB maxWindowMemBytes=%d want %d", maxMemFB, rawAuto2GiB)
+	}
+	// On a 2 GiB host (512 MiB budget), even 128K rows of 16-col declared values
+	// exceeds 512 MiB (~586 MiB), so automatic window grouping must stop adding
+	// generations before exceeding maxMemFB.
+	recs16 := makeSyntheticManifestRecordsForAutoWindowTest(t, 10, 20_000, 256<<10, 512<<10)
+	wins16, hasMut, err := planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(recs16, targetFB, false, nil, maxMemFB, estFB)
+	if err != nil || hasMut {
+		t.Fatalf("plan 16-col fallback windows: err=%v hasMut=%v", err, hasMut)
+	}
+	if len(wins16) < 2 {
+		t.Fatalf("expected 16-col fallback 10x20K parts under 512MiB budget to split across >=2 windows, got %v", wins16)
+	}
+	for wi, win := range wins16 {
+		winRows := len(win) * 20_000
+		winInputBytes := int64(len(win)) * (768 << 10)
+		if winEst := estFB(winRows, winInputBytes); winEst > maxMemFB {
+			t.Fatalf("16-col fallback window %d (%d gens, %d rows) est=%d MiB exceeds budget=%d MiB",
+				wi, len(win), winRows, winEst>>20, maxMemFB>>20)
+		}
+	}
+
+	// Wide 105-column fallback table under a 2 GiB host (512 MiB auto budget):
+	// (a) 20K-row parts already exceed 512 MiB each in columnDeclaredValue slabs,
+	//     so the planner must refuse to merge them into an OOM window.
+	// (b) 5K-row parts (~150 MiB each) must split cleanly into bounded windows
+	//     each <= 512 MiB instead of merging up to 128K rows.
+	wide105 := makeAdaptiveSizingTestSchema(105, 20)
+	targetWideFB, maxMemWideFB, estWideFB := resolveInsertOnlyAutoWindowPlanParamsWithInputs(200_000, wide105, false, 0, rawAuto2GiB)
+	if targetWideFB != DefaultTargetMergedPartRows {
+		t.Fatalf("fallback wide105 targetRows=%d want %d", targetWideFB, DefaultTargetMergedPartRows)
+	}
+	oversizedWideRecs := makeSyntheticManifestRecordsForAutoWindowTest(t, 4, 20_000, 1<<20, 4<<20)
+	oversizedWideWins, hasMut, err := planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(oversizedWideRecs, targetWideFB, false, nil, maxMemWideFB, estWideFB)
+	if err != nil || hasMut {
+		t.Fatalf("plan oversized wide fallback windows: err=%v hasMut=%v", err, hasMut)
+	}
+	if len(oversizedWideWins) != 0 {
+		t.Fatalf("expected oversized wide fallback parts (>512MiB each) not to merge, got %v", oversizedWideWins)
+	}
+
+	wideRecs := makeSyntheticManifestRecordsForAutoWindowTest(t, 10, 5_000, 256<<10, 1<<20)
+	wideWindows, hasMut, err := planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(wideRecs, targetWideFB, false, nil, maxMemWideFB, estWideFB)
+	if err != nil || hasMut {
+		t.Fatalf("plan wide fallback windows: err=%v hasMut=%v", err, hasMut)
+	}
+	if len(wideWindows) < 2 {
+		t.Fatalf("expected wide fallback 10x5K parts under 512MiB budget to split across >=2 windows, got %v", wideWindows)
+	}
+	for wi, win := range wideWindows {
+		winRows := len(win) * 5_000
+		winInputBytes := int64(len(win)) * ((256 << 10) + (1 << 20))
+		winEst := estWideFB(winRows, winInputBytes)
+		if winEst > maxMemWideFB {
+			t.Fatalf("fallback window %d (%d gens, %d rows) est=%d MiB exceeds budget=%d MiB",
+				wi, len(win), winRows, winEst>>20, maxMemWideFB>>20)
+		}
+	}
+
+	// 2. Compact-bucket materializer (useCompactBucketMerge=true): enlarges
+	// targetRows on high-RAM hosts, AND stops adding generations before
+	// exceeding explicit WindowMemoryBudgetBytes when input assets are large.
+	const tightExplicitBudget int64 = 128 << 20
+	targetCB, maxMemCB, estCB := resolveInsertOnlyAutoWindowPlanParamsWithInputs(10_000_000, cols16, true, tightExplicitBudget, 96<<30)
+	if maxMemCB != tightExplicitBudget {
+		t.Fatalf("compact-bucket explicit maxMem=%d want %d", maxMemCB, tightExplicitBudget)
+	}
+	// Each 16K-row part has 12 MiB of input assets -> 3x asset expansion alone is
+	// 36 MiB/part, so 4 parts (>144 MiB) would exceed 128 MiB even though 4*16K=64K <= targetCB.
+	largeAssetRecs := makeSyntheticManifestRecordsForAutoWindowTest(t, 8, 16_000, 2<<20, 10<<20)
+	cbWindows, hasMut, err := planInsertOnlyCompactionMergeWindowsWithRecompressAndBudget(largeAssetRecs, targetCB, false, nil, maxMemCB, estCB)
+	if err != nil || hasMut {
+		t.Fatalf("plan compact-bucket windows: err=%v hasMut=%v", err, hasMut)
+	}
+	if len(cbWindows) < 2 {
+		t.Fatalf("expected compact-bucket auto windows with large assets under 128MiB budget to split across >=2 windows, got %v", cbWindows)
+	}
+	for wi, win := range cbWindows {
+		winRows := len(win) * 16_000
+		winInputBytes := int64(len(win)) * (12 << 20)
+		winEst := estCB(winRows, winInputBytes)
+		if winEst > maxMemCB {
+			t.Fatalf("compact-bucket window %d (%d gens, %d rows) est=%d MiB exceeds budget=%d MiB",
+				wi, len(win), winRows, winEst>>20, maxMemCB>>20)
+		}
+	}
+
+	// 3. End-to-end collection with a row-owned column (!useCompactBucketMerge)
+	// and tight WindowMemoryBudgetBytes: verifies automatic planning stays within
+	// the budget and preserves exact row parity.
+	ctx := context.Background()
+	dir := t.TempDir()
+	d := openGlobalSortCompactTestDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "fallback_row_owned_auto_budget",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Columns: []ColumnStoreColumn{
+					{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "v", Path: "v", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerRowAsset},
+					{Name: "tag", Path: "tag", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const (
+		numBatches    = 8
+		rowsPerBatch  = 500
+		totalFallback = numBatches * rowsPerBatch
+	)
+	var wantSum int64
+	seq := 0
+	for b := 0; b < numBatches; b++ {
+		ids := make([][]byte, rowsPerBatch)
+		docs := make([][]byte, rowsPerBatch)
+		for i := 0; i < rowsPerBatch; i++ {
+			seq++
+			wantSum += int64(seq)
+			ids[i] = []byte(fmt.Sprintf("fb-%06d", seq))
+			docs[i] = []byte(fmt.Sprintf(`{"k":%d,"v":%d,"tag":"t-%02d"}`, seq, seq*2, seq%25))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", b, err)
+		}
+	}
+
+	// Budget sized so ~2 batches (~1000 rows) fit per window in columnDeclaredValue
+	// slabs, forcing multiple bounded windows instead of collapsing all 8 batches.
+	perTwoBatchEst := estimateInsertOnlyDeclaredWindowMemoryBytes(rowsPerBatch*2, 3, 64<<10)
+	tightFallbackBudget := perTwoBatchEst + (perTwoBatchEst / 4)
+
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	plannedWins, hasMut, err := col.planInsertOnlyCompactionMergeWindowsForState(state, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:    true,
+		TargetMergedPartRows:    0,
+		WindowMemoryBudgetBytes: tightFallbackBudget,
+	})
+	closeState()
+	if err != nil || hasMut {
+		t.Fatalf("planInsertOnlyCompactionMergeWindowsForState: err=%v hasMut=%v", err, hasMut)
+	}
+	if len(plannedWins) < 2 {
+		t.Fatalf("expected tight fallback budget (%d B) to split 8 batches across >=2 windows, got %v", tightFallbackBudget, plannedWins)
+	}
+
+	stats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:    true,
+		TargetMergedPartRows:    0,
+		WindowMemoryBudgetBytes: tightFallbackBudget,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(fallback tight budget): %v", err)
+	}
+	if !stats.Compacted || stats.RowsCompacted != totalFallback {
+		t.Fatalf("unexpected fallback compact stats: %+v", stats)
+	}
+	var gotSum int64
+	var gotRows int
+	var sumMu sync.Mutex
+	_, err = col.ScanProjectedColumnsParallel(ctx, []string{"k"}, ColumnarBatchScanOptions{Workers: 2}, func(_ int, batch *ProjectedColumnBatch) error {
+		var local int64
+		for _, v := range batch.Columns[0].Int64s {
+			local += v
+		}
+		sumMu.Lock()
+		gotSum += local
+		gotRows += batch.Rows
+		sumMu.Unlock()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scan fallback: %v", err)
+	}
+	if gotRows != totalFallback || gotSum != wantSum {
+		t.Fatalf("fallback parity mismatch: rows=%d want %d, sum=%d want %d", gotRows, totalFallback, gotSum, wantSum)
+	}
+}
+
+func TestResolveGlobalSortDiskPhase3Workers_ExplicitBudgetAutoTarget(t *testing.T) {
+	// 32 int64 columns under an explicit 2 GiB budget with automatic targetRows
+	// (~512K rows): disk-backed Phase-3 concurrency must be capped using the
+	// schema-and-target estimate instead of giving 32 workers 64 MiB each.
+	cols32 := make([]ColumnStoreColumn, 32)
+	for i := range cols32 {
+		cols32[i] = ColumnStoreColumn{
+			Name:      fmt.Sprintf("i%02d", i),
+			Path:      fmt.Sprintf("i%02d", i),
+			ValueType: ColumnStoreValueInt64,
+			Owner:     TypedStorageOwnerColumnPart,
+		}
+	}
+	const budget2GiB int64 = 2 << 30
+	target32 := resolveAutoTargetMergedPartRowsWithInputs(100_000_000, cols32, budget2GiB, 0)
+	if target32 < 256_000 || target32 > globalSortAutoTargetLowRAMMaxRows {
+		t.Fatalf("target32=%d want in [256K, %d]", target32, globalSortAutoTargetLowRAMMaxRows)
+	}
+	perWorkerNeed := estimateGlobalSortExplicitAutoBucketWorkerTargetBytes(cols32, target32)
+	wAuto, perWAuto := resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchemaWithInputs(
+		budget2GiB, 64, 64, 0, 96<<30, cols32, target32, true,
+	)
+	if wAuto >= 16 {
+		t.Fatalf("expected disk-backed explicit-budget auto-target workers (%d) < 16 (avoiding 32x64MiB thrashing)", wAuto)
+	}
+	if perWAuto < perWorkerNeed {
+		t.Fatalf("perWorkerBudget=%d MiB < perWorkerNeed=%d MiB (workers=%d)", perWAuto>>20, perWorkerNeed>>20, wAuto)
+	}
+	if int64(wAuto)*perWAuto > budget2GiB {
+		t.Fatalf("aggregate budget exceeded: %d * %d > %d", wAuto, perWAuto, budget2GiB)
+	}
+
+	// Wide 105-column table with explicit 16 GiB budget + automatic targetRows.
+	wide105 := makeAdaptiveSizingTestSchema(105, 20)
+	const budget16GiB int64 = 16 << 30
+	target105 := resolveAutoTargetMergedPartRowsWithInputs(100_000_000, wide105, budget16GiB, 0)
+	need105 := estimateGlobalSortExplicitAutoBucketWorkerTargetBytes(wide105, target105)
+	w105, perW105 := resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchemaWithInputs(
+		budget16GiB, 32, 192, 0, 96<<30, wide105, target105, true,
+	)
+	if w105 < 1 || w105 > 8 {
+		t.Fatalf("wide105 explicit 16GiB auto workers=%d want in [1, 8]", w105)
+	}
+	if perW105 < need105 {
+		t.Fatalf("wide105 explicit 16GiB perWorker=%d MiB < need=%d MiB", perW105>>20, need105>>20)
+	}
+	if int64(w105)*perW105 > budget16GiB {
+		t.Fatalf("wide105 aggregate budget exceeded: %d * %d > %d", w105, perW105, budget16GiB)
+	}
+
+	// Explicit TargetMergedPartRows (autoTarget=false) preserves legacy explicit
+	// budget concurrency behavior verbatim.
+	wExp, perWExp := resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchemaWithInputs(
+		256<<20, 200, 192, 0, 96<<30, wide105, 256_000, false,
+	)
+	if wExp != 4 || perWExp != 64<<20 {
+		t.Fatalf("explicit targetRows (autoTarget=false) got (workers=%d, perWorker=%d), want (4, 64MiB)", wExp, perWExp)
+	}
+
+	// Explicit workersOverride > 0 is always honored verbatim even with autoTarget=true.
+	wOv, perWOv := resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchemaWithInputs(
+		budget2GiB, 64, 64, 16, 96<<30, cols32, target32, true,
+	)
+	if wOv != 16 || perWOv != budget2GiB/16 {
+		t.Fatalf("workersOverride=16 got (workers=%d, perWorker=%d), want (16, %d)", wOv, perWOv, budget2GiB/16)
+	}
+}
+
 func BenchmarkGlobalSortCompactPartSizingComparison(b *testing.B) {
 	ctx := context.Background()
 	const (

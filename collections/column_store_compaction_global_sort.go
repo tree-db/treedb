@@ -1009,6 +1009,113 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 	return workers, perWorkerBudget
 }
 
+func estimateGlobalSortExplicitAutoBucketWorkerTargetBytes(cols []ColumnStoreColumn, targetRows int) int64 {
+	if len(cols) == 0 || targetRows <= 0 {
+		return globalSortMergeMinPerWorkerBudgetBytes
+	}
+	var fixedRowBytes int64 = 16
+	for i := range cols {
+		switch cols[i].ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+			fixedRowBytes += 8
+		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32, ColumnStoreValueString:
+			fixedRowBytes += 4
+		case ColumnStoreValueInt16, ColumnStoreValueUint16:
+			fixedRowBytes += 2
+		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+			fixedRowBytes += 1
+		default:
+			fixedRowBytes += 64
+		}
+	}
+	rowBytes := saturatingMulInt64(int64(targetRows), fixedRowBytes*2)
+	colBytes := saturatingMulInt64(int64(len(cols)), 4<<20)
+	est := saturatingAddInt64(rowBytes, colBytes)
+	workingEst := saturatingMulInt64(int64(targetRows), estimateGlobalSortAutoTargetRowWorkingBytes(cols))
+	if workingEst > est {
+		est = workingEst
+	}
+	if est < globalSortMergeMinPerWorkerBudgetBytes {
+		return globalSortMergeMinPerWorkerBudgetBytes
+	}
+	return est
+}
+
+func resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchema(
+	explicitMemBudget int64,
+	nonEmptyBuckets int,
+	cols []ColumnStoreColumn,
+	targetRows int,
+	autoTarget bool,
+) (int, int64) {
+	var rawAutoTotalBudget int64
+	if explicitMemBudget <= 0 {
+		rawAutoTotalBudget = resolveGlobalSortRawAutoTotalBudgetBytes()
+	}
+	return resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchemaWithInputs(
+		explicitMemBudget,
+		nonEmptyBuckets,
+		runtime.GOMAXPROCS(0),
+		globalSortMergeBucketWorkersOverride,
+		rawAutoTotalBudget,
+		cols,
+		targetRows,
+		autoTarget,
+	)
+}
+
+func resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchemaWithInputs(
+	explicitMemBudget int64,
+	nonEmptyBuckets int,
+	maxProcs int,
+	workersOverride int,
+	rawAutoTotalBudget int64,
+	cols []ColumnStoreColumn,
+	targetRows int,
+	autoTarget bool,
+) (int, int64) {
+	if explicitMemBudget <= 0 || !autoTarget || workersOverride > 0 {
+		return resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+			explicitMemBudget,
+			nonEmptyBuckets,
+			maxProcs,
+			workersOverride,
+			rawAutoTotalBudget,
+			cols,
+			targetRows,
+		)
+	}
+	if nonEmptyBuckets <= 0 {
+		return 1, defaultGlobalSortMergeMemoryBudgetBytes
+	}
+	if maxProcs < 1 {
+		maxProcs = 1
+	}
+	workers := maxProcs
+	if workers > globalSortMergeMaxBucketWorkers {
+		workers = globalSortMergeMaxBucketWorkers
+	}
+	if workers > nonEmptyBuckets {
+		workers = nonEmptyBuckets
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	perWorkerTarget := estimateGlobalSortExplicitAutoBucketWorkerTargetBytes(cols, targetRows)
+	maxByMem := explicitMemBudget / perWorkerTarget
+	if maxByMem < 1 {
+		maxByMem = 1
+	}
+	if maxByMem < int64(workers) {
+		workers = int(maxByMem)
+	}
+	perWorkerBudget := explicitMemBudget / int64(workers)
+	if perWorkerBudget < 1 {
+		perWorkerBudget = 1
+	}
+	return workers, perWorkerBudget
+}
+
 // globalSortMergeIntermediatePasses counts intermediate merge passes executed
 // by mergeExternalRunBatchToRunFile (observed in unit tests).
 var globalSortMergeIntermediatePasses atomic.Int64
@@ -8639,8 +8746,9 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		return stats, true, nil
 	}
 
+	autoTarget := opts.TargetMergedPartRows <= 0
 	targetRows := opts.TargetMergedPartRows
-	if targetRows <= 0 {
+	if autoTarget {
 		targetRows = resolveAutoTargetMergedPartRows(totalRows, state.cfg.Columns, opts.GlobalSortMergeMemoryBudgetBytes)
 	}
 	numBuckets := (totalRows + targetRows - 1) / targetRows
@@ -9094,12 +9202,20 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		return stats, true, nil
 	}
 
-	bucketWorkers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows)
+	var (
+		bucketWorkers   int
+		perWorkerBudget int64
+	)
 	if len(directGroups) > 0 && directWorkers > 0 {
 		bucketWorkers = directWorkers
 		perWorkerBudget = directBudget
-	} else if len(inMemBuckets) > 0 && inMemSortWorkers > 0 && inMemSortWorkers < bucketWorkers {
-		bucketWorkers = inMemSortWorkers
+	} else if len(inMemBuckets) > 0 {
+		bucketWorkers, perWorkerBudget = resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows)
+		if inMemSortWorkers > 0 && inMemSortWorkers < bucketWorkers {
+			bucketWorkers = inMemSortWorkers
+		}
+	} else {
+		bucketWorkers, perWorkerBudget = resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows, autoTarget)
 	}
 	externalMergeMaxFanIn, externalMergeMaxConcurrency := resolveGlobalSortMergeExternalFanInAndConcurrencyWithInputs(
 		bucketWorkers,

@@ -1353,6 +1353,26 @@ func TestDocAlter_AutoreviewExistingValidationAndTemplateV1Compound(t *testing.T
 		_ = tx2.Rollback()
 		t.Fatalf("tx2 ALTER ADD COLUMN domain default: %v", err)
 	}
+	// Verify _doc projection and COUNT(_doc) materialize the self-contained
+	// staged template-v1 envelope immediately after backfill in the creating tx.
+	var backfilledDoc stdsql.NullString
+	if err := tx2.QueryRow(`SELECT _doc FROM doc_tpl_backfill_upd WHERE id = 1`).Scan(&backfilledDoc); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 SELECT _doc after backfill: %v", err)
+	}
+	if !backfilledDoc.Valid || !strings.Contains(backfilledDoc.String, `"score":10`) {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 SELECT _doc after backfill = %+v, want JSON containing \"score\":10", backfilledDoc)
+	}
+	var docCount int
+	if err := tx2.QueryRow(`SELECT COUNT(_doc) FROM doc_tpl_backfill_upd`).Scan(&docCount); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 SELECT COUNT(_doc) after backfill: %v", err)
+	}
+	if docCount != 1 {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 SELECT COUNT(_doc) after backfill = %d, want 1", docCount)
+	}
 	if _, err := tx2.Exec(`UPDATE doc_tpl_backfill_upd SET name = 'bob', score = score + 5 WHERE id = 1`); err != nil {
 		_ = tx2.Rollback()
 		t.Fatalf("tx2 UPDATE after domain-default backfill: %v", err)
@@ -1533,5 +1553,61 @@ func TestDocAlter_AutoreviewExistingValidationAndTemplateV1Compound(t *testing.T
 			}
 			_ = atx.Rollback()
 		})
+	}
+
+	// 6. Autocommit ALTER captures source metadata and freshness from the exact
+	//    same catalog snapshot: a concurrent Collection.CreateIndex cannot be
+	//    silently dropped at publication.
+	if _, err := db.Exec(`CREATE TABLE ar_alter_conc_idx (id INT PRIMARY KEY, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE ar_alter_conc_idx: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ar_alter_conc_idx (id, name) VALUES (1, 'a')`); err != nil {
+		t.Fatalf("INSERT ar_alter_conc_idx: %v", err)
+	}
+	idxCol, err := mgr.OpenCollection("ar_alter_conc_idx")
+	if err != nil {
+		t.Fatalf("OpenCollection ar_alter_conc_idx: %v", err)
+	}
+	tokBefore, metaBefore, err := mgr.CaptureCollectionFreshnessWithMeta("ar_alter_conc_idx")
+	if err != nil {
+		t.Fatalf("CaptureCollectionFreshnessWithMeta before CreateIndex: %v", err)
+	}
+	if len(metaBefore.Indexes) != 0 {
+		t.Fatalf("expected 0 indexes before CreateIndex, got %d", len(metaBefore.Indexes))
+	}
+	if _, err := idxCol.CreateIndex(collections.IndexDefinition{Name: "idx_name", Field: "name"}); err != nil {
+		t.Fatalf("CreateIndex idx_name: %v", err)
+	}
+	_, metaAfter, err := mgr.CaptureCollectionFreshnessWithMeta("ar_alter_conc_idx")
+	if err != nil {
+		t.Fatalf("CaptureCollectionFreshnessWithMeta after CreateIndex: %v", err)
+	}
+	if len(metaAfter.Indexes) != 1 || metaAfter.Indexes[0].Name != "idx_name" {
+		t.Fatalf("CaptureCollectionFreshnessWithMeta missed concurrent index: %+v", metaAfter.Indexes)
+	}
+	// Using the pre-index freshness token after CreateIndex must fail with ErrTxnConflict.
+	stageMeta := metaBefore
+	stageMeta.Name = "ar_alter_conc_idx_stage"
+	_, stageInc, _, stageLease, err := mgr.CreatePrivateStagingCollection(stageMeta)
+	if err != nil {
+		t.Fatalf("CreatePrivateStagingCollection: %v", err)
+	}
+	defer func() {
+		_, _ = stageLease.Drop()
+		stageLease.Release()
+	}()
+	swapTx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction swapTx: %v", err)
+	}
+	defer func() { _ = swapTx.Abort() }()
+	if _, err := swapTx.CommitWithCollectionSwaps(ctx, []collections.CollectionSwapSpec{{
+		Target:                         "ar_alter_conc_idx",
+		Replacement:                    "ar_alter_conc_idx_stage",
+		ExpectedTargetFreshness:        &tokBefore,
+		ExpectedReplacementIncarnation: stageInc,
+		ReplacementLease:               stageLease,
+	}}); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("CommitWithCollectionSwaps with stale pre-index freshness = %v, want ErrTxnConflict", err)
 	}
 }

@@ -6021,13 +6021,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if err != nil {
 		return err
 	}
-	meta := col.Meta()
-	engine := collections.InferCollectionEngine(meta)
 
-	// Authorize RLS bypass BEFORE opening the snapshot transaction so
-	// unauthorized callers receive ErrRLSMissingPrincipal / ErrRLSDenied
-	// immediately and authorized AllowBypass callers get full MVCC snapshot
-	// isolation and atomic publication on RLS-enabled tables.
+	// Authorize RLS bypass BEFORE capturing freshness / opening the snapshot
+	// transaction so unauthorized callers receive ErrRLSMissingPrincipal /
+	// ErrRLSDenied immediately and authorized AllowBypass callers get full MVCC
+	// snapshot isolation and atomic publication on RLS-enabled tables.
 	if col.RLSEnabled() {
 		p, ok := collections.PrincipalFromContext(ctx)
 		if !ok {
@@ -6038,13 +6036,15 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}
 
-	// Capture a target freshness token BEFORE opening/reading source rows so
-	// even legacy template-v1 collections that reject MVCC Get/Scan validate
-	// target freshness atomically at publication.
-	targetFreshness, err := mgr.CaptureCollectionFreshness(stmt.Table)
+	// Capture BOTH the target freshness token and source metadata from the exact
+	// same catalog snapshot BEFORE opening/reading source rows so a concurrent
+	// Collection.CreateIndex cannot commit between the metadata read and
+	// freshness capture and be silently dropped at publication.
+	targetFreshness, meta, err := mgr.CaptureCollectionFreshnessWithMeta(stmt.Table)
 	if err != nil {
 		return err
 	}
+	engine := collections.InferCollectionEngine(meta)
 
 	// Open a snapshot transaction BEFORE reading source metadata/rows so the
 	// autocommit swap validates freshness against the exact baseline copied and
@@ -6493,11 +6493,11 @@ func execAlterDocumentTableAddColumn(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	col *collections.Collection,
-	meta collections.CollectionMeta,
+	_ collections.CollectionMeta,
 	table string,
 	colName string,
 ) error {
-	targetFreshness, err := mgr.CaptureCollectionFreshness(table)
+	targetFreshness, meta, err := mgr.CaptureCollectionFreshnessWithMeta(table)
 	if err != nil {
 		return err
 	}

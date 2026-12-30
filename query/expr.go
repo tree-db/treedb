@@ -1186,10 +1186,17 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 				}
 				return BytesValue(extJSON), nil
 			case collections.DocumentFormatTemplateV1:
-				if meta.Mat == nil {
+				var (
+					matBytes []byte
+					err      error
+				)
+				if meta.Mat != nil {
+					matBytes, err = meta.Mat.MaterializeJSONInto(nil, meta.Document)
+				} else if collections.IsStagedTemplateV1Envelope(meta.Document) {
+					matBytes, err = collections.MaterializeStagedTemplateV1JSON(meta.Document)
+				} else {
 					return NullValue(), nil
 				}
-				matBytes, err := meta.Mat.MaterializeJSONInto(nil, meta.Document)
 				if err != nil {
 					return Value{}, err
 				}

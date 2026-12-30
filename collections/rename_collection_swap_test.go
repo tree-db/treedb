@@ -4774,6 +4774,54 @@ func TestCheckCollectionUnchanged_LegacyTargetWithoutIncarnation(t *testing.T) {
 	if err := tx.CheckCollectionUnchanged("legacy_unchanged_noinc"); !errors.Is(err, ErrTxnConflict) {
 		t.Fatalf("CheckCollectionUnchanged after live incarnation assignment = %v, want ErrTxnConflict", err)
 	}
+
+	// Pre-incarnation legacy template-v1 collection must also succeed through
+	// StageDropCollection's ErrTxnUnsupportedSchema fallback when unchanged,
+	// and conflict once a live incarnation is assigned.
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "legacy_tpl_noinc",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection legacy_tpl_noinc: %v", err)
+	}
+	if _, _, err := mgr.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+		return &systemTargetIterator{
+			entries: []systemTargetEntry{{
+				key:   []byte(nativeCatalogIncarnationPrefix + "legacy_tpl_noinc"),
+				flags: node.FlagTombstone,
+			}},
+		}, nil
+	}); err != nil {
+		t.Fatalf("clear template-v1 incarnation: %v", err)
+	}
+	txDrop, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+	if err != nil {
+		t.Fatalf("BeginTransaction txDrop: %v", err)
+	}
+	defer func() { _ = txDrop.Abort() }()
+	if err := txDrop.StageDropCollection("legacy_tpl_noinc"); err != nil {
+		t.Fatalf("StageDropCollection on pre-incarnation legacy template-v1 failed: %v", err)
+	}
+	if err := txDrop.CheckCollectionUnchanged("legacy_tpl_noinc"); err != nil {
+		t.Fatalf("CheckCollectionUnchanged on staged-drop legacy template-v1 failed: %v", err)
+	}
+	tplIncRec, err := nativeCatalogIdentityRecord(101, false)
+	if err != nil {
+		t.Fatalf("nativeCatalogIdentityRecord(101): %v", err)
+	}
+	if _, _, err := mgr.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+		return &systemTargetIterator{
+			entries: []systemTargetEntry{{
+				key:   []byte(nativeCatalogIncarnationPrefix + "legacy_tpl_noinc"),
+				value: tplIncRec[:],
+			}},
+		}, nil
+	}); err != nil {
+		t.Fatalf("assign live template-v1 incarnation: %v", err)
+	}
+	if err := txDrop.CheckCollectionUnchanged("legacy_tpl_noinc"); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("CheckCollectionUnchanged after template-v1 incarnation assignment = %v, want ErrTxnConflict", err)
+	}
 }
 
 func TestTransaction_StagePatchDocumentsPreservesUntouchedRebases(t *testing.T) {

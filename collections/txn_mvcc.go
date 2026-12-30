@@ -13224,9 +13224,6 @@ func (tx *Transaction) StageDropCollection(name string) error {
 				if incErr != nil {
 					return incErr
 				}
-				if snapLegacyInc == 0 {
-					return ErrTxnConflict
-				}
 				legacyPrimaryRoot = cat.rootID(cat.primaryRootName)
 				var fpErr error
 				legacyCatalogHash, fpErr = legacyCatalogFingerprint(cat)

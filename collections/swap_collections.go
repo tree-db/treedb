@@ -120,42 +120,56 @@ type CollectionSwapSpec struct {
 // CaptureCollectionFreshness returns a point-in-time freshness token for name
 // capturing its incarnation, committed document state, and schema fingerprint.
 func (m *CollectionManager) CaptureCollectionFreshness(name string) (CollectionFreshnessToken, error) {
-	return m.captureCollectionFreshnessWithPrivacy(name, nil)
+	tok, _, err := m.captureCollectionFreshnessAndMetaWithPrivacy(name, nil)
+	return tok, err
+}
+
+// CaptureCollectionFreshnessWithMeta captures both a target freshness token
+// and an owned copy of the collection's metadata from the exact same catalog
+// snapshot so DDL builders cannot pair stale metadata with a newer freshness token.
+func (m *CollectionManager) CaptureCollectionFreshnessWithMeta(name string) (CollectionFreshnessToken, CollectionMeta, error) {
+	return m.captureCollectionFreshnessAndMetaWithPrivacy(name, nil)
 }
 
 func (m *CollectionManager) captureCollectionFreshnessWithPrivacy(name string, lease *PrivateStagingLease) (CollectionFreshnessToken, error) {
+	tok, _, err := m.captureCollectionFreshnessAndMetaWithPrivacy(name, lease)
+	return tok, err
+}
+
+func (m *CollectionManager) captureCollectionFreshnessAndMetaWithPrivacy(name string, lease *PrivateStagingLease) (CollectionFreshnessToken, CollectionMeta, error) {
 	if m == nil {
-		return CollectionFreshnessToken{}, errCollectionManagerNil
+		return CollectionFreshnessToken{}, CollectionMeta{}, errCollectionManagerNil
 	}
 	if m.isClosing() {
-		return CollectionFreshnessToken{}, backenddb.ErrClosed
+		return CollectionFreshnessToken{}, CollectionMeta{}, backenddb.ErrClosed
 	}
 	if strings.TrimSpace(name) == "" {
-		return CollectionFreshnessToken{}, ErrCollectionNotFound
+		return CollectionFreshnessToken{}, CollectionMeta{}, ErrCollectionNotFound
 	}
 	if lease == nil && m.isPrivateStagingCollection(name) {
-		return CollectionFreshnessToken{}, ErrCollectionNotFound
+		return CollectionFreshnessToken{}, CollectionMeta{}, ErrCollectionNotFound
 	}
 	if m.nativeJSON != nil {
 		if err := m.nativeJSON.db.SyncNativeSemanticPrefix(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
-			return CollectionFreshnessToken{}, err
+			return CollectionFreshnessToken{}, CollectionMeta{}, err
 		}
 		read, err := m.nativeJSON.captureWithPrivateLease(name, lease)
 		if err != nil {
 			if errors.Is(err, tree.ErrKeyNotFound) {
-				return CollectionFreshnessToken{}, ErrCollectionNotFound
+				return CollectionFreshnessToken{}, CollectionMeta{}, ErrCollectionNotFound
 			}
-			return CollectionFreshnessToken{}, err
+			return CollectionFreshnessToken{}, CollectionMeta{}, err
 		}
 		defer func() { _ = read.Close() }()
 		c := read.collection
-		if c == nil || c.incarnation == 0 || c.schema == nil {
-			return CollectionFreshnessToken{}, ErrCollectionNotFound
+		if c == nil || c.incarnation == 0 || c.schema == nil || c.schema.meta == nil {
+			return CollectionFreshnessToken{}, CollectionMeta{}, ErrCollectionNotFound
 		}
 		schemaHash, err := c.schema.schemaFingerprint()
 		if err != nil {
-			return CollectionFreshnessToken{}, err
+			return CollectionFreshnessToken{}, CollectionMeta{}, err
 		}
+		metaCopy := *c.schema.meta.copy()
 		return CollectionFreshnessToken{
 			active:           true,
 			native:           true,
@@ -163,46 +177,47 @@ func (m *CollectionManager) captureCollectionFreshnessWithPrivacy(name string, l
 			incarnation:      c.incarnation,
 			nativeDocGen:     c.documentGeneration,
 			nativeSchemaHash: schemaHash,
-		}, nil
+		}, metaCopy, nil
 	}
 	if m.db == nil {
-		return CollectionFreshnessToken{}, errCollectionDBNil
+		return CollectionFreshnessToken{}, CollectionMeta{}, errCollectionDBNil
 	}
 	coord := collectionSchemaCoordinatorForDBCollection(m.db, name)
 	for _, domain := range collectRetiringDomainsForCollection(m, coord, name) {
 		domain.waitIndexedAsyncFlush()
 		if err := flushCollectionWriteDomain(m.db, domain); err != nil {
-			return CollectionFreshnessToken{}, err
+			return CollectionFreshnessToken{}, CollectionMeta{}, err
 		}
 	}
 	snap := m.db.AcquireSnapshot()
 	if snap == nil {
-		return CollectionFreshnessToken{}, backenddb.ErrClosed
+		return CollectionFreshnessToken{}, CollectionMeta{}, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
 	cat, err := loadCollectionCatalog(snap, name)
 	if err != nil {
-		return CollectionFreshnessToken{}, err
+		return CollectionFreshnessToken{}, CollectionMeta{}, err
 	}
 	if cat == nil {
-		return CollectionFreshnessToken{}, ErrCollectionNotFound
+		return CollectionFreshnessToken{}, CollectionMeta{}, ErrCollectionNotFound
 	}
 	inc, err := loadLegacyCatalogIncarnation(snap, name)
 	if err != nil {
-		return CollectionFreshnessToken{}, err
+		return CollectionFreshnessToken{}, CollectionMeta{}, err
 	}
 	if inc == 0 {
 		inc = 1
 	}
 	if cat.meta.PrivateStaging || m.isPrivateStagingCollection(name) {
 		if lease == nil || !lease.matchesDB(m.db, name, inc) {
-			return CollectionFreshnessToken{}, ErrCollectionNotFound
+			return CollectionFreshnessToken{}, CollectionMeta{}, ErrCollectionNotFound
 		}
 	}
 	catHash, err := legacyCatalogFingerprint(cat)
 	if err != nil {
-		return CollectionFreshnessToken{}, err
+		return CollectionFreshnessToken{}, CollectionMeta{}, err
 	}
+	metaCopy := *cat.meta.copy()
 	return CollectionFreshnessToken{
 		active:            true,
 		native:            false,
@@ -210,7 +225,7 @@ func (m *CollectionManager) captureCollectionFreshnessWithPrivacy(name string, l
 		incarnation:       inc,
 		legacyPrimaryRoot: cat.rootID(cat.primaryRootName),
 		legacyCatalogHash: catHash,
-	}, nil
+	}, metaCopy, nil
 }
 
 // CollectionIncarnation returns the persisted catalog incarnation for name,

@@ -1148,8 +1148,8 @@ var checkDurableRootSnapshotRebindSupported = db.CheckDurableRootSnapshotRebindS
 // physical snapshot directory (copying metadata files, .log segments, and .tca
 // column assets bounded to their captured size) so uploads never read a
 // mutating live DB directory. When opts.StagingRoot is non-empty and distinct
-// from os.TempDir() on platforms with staging directory locks (unix other than
-// aix/solaris), temp wrapper directories are created inside it with a sibling
+// from os.TempDir() on platforms with staging directory locks (linux and
+// darwin), temp wrapper directories are created inside it with a sibling
 // owner lock and per-stage nonce, and the pure "<stageRoot>/data" subdirectory
 // is returned as dir. On platforms without staging directory locks or when the
 // resolved root is os.TempDir(), no wrapper lock or nonce is created and the

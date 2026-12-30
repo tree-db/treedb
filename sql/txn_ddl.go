@@ -16,7 +16,6 @@ import (
 	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
@@ -3269,97 +3268,12 @@ func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
 		if defaultVal.IsNullOrMissing() {
 			return true, nil
 		}
-		idCopy := append([]byte(nil), rec.ID...)
-		switch format {
-		case collections.DocumentFormatBSON:
-			goDefault := queryValueToGo(defaultVal)
-			defDocBytes, bErr := bson.Marshal(bson.D{{Key: colName, Value: goDefault}})
-			if bErr != nil {
-				return false, bErr
-			}
-			defElems, bErr := bson.Raw(defDocBytes).Elements()
-			if bErr != nil || len(defElems) != 1 {
-				if bErr == nil {
-					bErr = fmt.Errorf("treedb/sql: failed to encode BSON default for column %q", colName)
-				}
-				return false, bErr
-			}
-			dv := defElems[0].Value()
-			defCoreVal := bsoncore.Value{Type: bsoncore.Type(dv.Type), Data: dv.Value}
-			raw := bson.Raw(rec.Document)
-			if err := raw.Validate(); err != nil {
-				return false, err
-			}
-			elems, err := raw.Elements()
-			if err != nil {
-				return false, err
-			}
-			idx, out := bsoncore.AppendDocumentStart(make([]byte, 0, len(rec.Document)+len(colName)+len(defCoreVal.Data)+16))
-			for _, el := range elems {
-				k := el.Key()
-				if k == colName {
-					continue
-				}
-				rv := el.Value()
-				out = bsoncore.AppendValueElement(out, k, bsoncore.Value{Type: bsoncore.Type(rv.Type), Data: rv.Value})
-			}
-			out = bsoncore.AppendValueElement(out, colName, defCoreVal)
-			out, err = bsoncore.AppendDocumentEnd(out, idx)
-			if err != nil {
-				return false, err
-			}
-			changedRecs = append(changedRecs, collections.DocumentRecord{ID: idCopy, Document: out})
-		case collections.DocumentFormatTemplateV1:
-			if mat != nil {
-				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
-					Kind: updateOpSet,
-					Path: colName,
-					Val:  defaultVal,
-				}})
-				if pErr != nil {
-					return false, pErr
-				}
-				patched, changed, pErr := mat.PatchTemplateV1DocumentInto(nil, rec.Document, tplPatches)
-				if pErr != nil {
-					return false, pErr
-				}
-				if !changed {
-					if len(envDoc) > 0 {
-						patched = envDoc
-					} else {
-						patched, pErr = mat.StoredDocumentTemplateV1IngestEnvelope(rec.Document)
-						if pErr != nil {
-							return false, pErr
-						}
-					}
-				}
-				changedRecs = append(changedRecs, collections.DocumentRecord{ID: idCopy, Document: patched})
-			} else {
-				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
-					Kind: updateOpSet,
-					Path: colName,
-					Val:  defaultVal,
-				}})
-				if pErr != nil {
-					return false, pErr
-				}
-				patched, _, pErr := collections.PatchStagedTemplateV1Document(baseDoc, tplPatches)
-				if pErr != nil {
-					return false, pErr
-				}
-				changedRecs = append(changedRecs, collections.DocumentRecord{ID: idCopy, Document: patched})
-			}
-		default:
-			encodedJSONDefault, err := marshalJSONValueRaw(queryValueToGo(defaultVal))
-			if err != nil {
-				return false, err
-			}
-			newJSON, err := patchJSONDocumentSetField(rec.Document, colName, encodedJSONDefault)
-			if err != nil {
-				return false, err
-			}
-			changedRecs = append(changedRecs, collections.DocumentRecord{ID: idCopy, Document: newJSON})
+		// Transaction.Scan already clones rec.ID and rec.Document.
+		patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, defaultVal, baseDoc, envDoc)
+		if pErr != nil {
+			return false, pErr
 		}
+		changedRecs = append(changedRecs, collections.DocumentRecord{ID: rec.ID, Document: patched})
 		return true, nil
 	})
 	if err != nil {

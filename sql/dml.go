@@ -4376,6 +4376,15 @@ func prepareInsertDocsWithMgr(
 					if v, err = evalUserTypeCastValueContext(ctx, v, ut); err != nil {
 						return nil, nil, err
 					}
+					if isJSONDomainUserType(ut) && !v.IsNullOrMissing() {
+						_, goVal, _, cErr := convertDocJSONValue(colName, !ut.NotNull, v)
+						if cErr != nil {
+							return nil, nil, cErr
+						}
+						setNestedMap(docMap, colName, goVal)
+						providedCols[colName] = true
+						continue
+					}
 				}
 				setNestedMap(docMap, colName, queryValueToGo(v))
 				providedCols[colName] = true
@@ -4389,7 +4398,15 @@ func prepareInsertDocsWithMgr(
 					return nil, nil, err
 				}
 				if !v.IsNullOrMissing() {
-					setNestedMap(docMap, colName, queryValueToGo(v))
+					if isJSONDomainUserType(ut) {
+						_, goVal, _, cErr := convertDocJSONValue(colName, !ut.NotNull, v)
+						if cErr != nil {
+							return nil, nil, cErr
+						}
+						setNestedMap(docMap, colName, goVal)
+					} else {
+						setNestedMap(docMap, colName, queryValueToGo(v))
+					}
 				}
 			}
 			if format == collections.DocumentFormatBSON && len(ids[ri]) > 0 {

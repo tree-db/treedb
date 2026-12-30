@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -4708,5 +4709,199 @@ func TestCommitWithCollectionSwaps_LegacyTargetWithoutIncarnation(t *testing.T) 
 	got, err := col.Get([]byte("k1"))
 	if err != nil || string(got) != `{"v":2}` {
 		t.Fatalf("post-swap legacy_noinc k1 = (%q, %v), want {\"v\":2}", string(got), err)
+	}
+}
+
+func TestCheckCollectionUnchanged_LegacyTargetWithoutIncarnation(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, true)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "legacy_unchanged_noinc",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("legacy_unchanged_noinc")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	// Remove persisted incarnation to simulate a pre-incarnation legacy collection.
+	if _, _, err := mgr.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+		return &systemTargetIterator{
+			entries: []systemTargetEntry{{
+				key:   []byte(nativeCatalogIncarnationPrefix + "legacy_unchanged_noinc"),
+				flags: node.FlagTombstone,
+			}},
+		}, nil
+	}); err != nil {
+		t.Fatalf("clear incarnation: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationRepeatableRead})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	if _, err := tx.Get("legacy_unchanged_noinc", []byte("k1")); err != nil {
+		t.Fatalf("tx.Get: %v", err)
+	}
+	// Unchanged legacy collection without incarnation must pass CheckCollectionUnchanged.
+	if err := tx.CheckCollectionUnchanged("legacy_unchanged_noinc"); err != nil {
+		t.Fatalf("CheckCollectionUnchanged on unchanged legacy collection failed: %v", err)
+	}
+
+	// Assigning a new live incarnation (e.g. concurrent swap/recreate) must conflict.
+	incRec, err := nativeCatalogIdentityRecord(99, false)
+	if err != nil {
+		t.Fatalf("nativeCatalogIdentityRecord: %v", err)
+	}
+	if _, _, err := mgr.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+		return &systemTargetIterator{
+			entries: []systemTargetEntry{{
+				key:   []byte(nativeCatalogIncarnationPrefix + "legacy_unchanged_noinc"),
+				value: incRec[:],
+			}},
+		}, nil
+	}); err != nil {
+		t.Fatalf("assign live incarnation: %v", err)
+	}
+	if err := tx.CheckCollectionUnchanged("legacy_unchanged_noinc"); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("CheckCollectionUnchanged after live incarnation assignment = %v, want ErrTxnConflict", err)
+	}
+}
+
+func TestTransaction_StagePatchDocumentsPreservesUntouchedRebases(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "patch_rebase",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("patch_rebase")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for _, id := range []string{"k1", "k2", "k3"} {
+		if _, err := col.Insert([]byte(id), []byte(`{"n":1}`)); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	incDoc := func(delta int) func([]byte) ([]byte, bool, error) {
+		return func(cur []byte) ([]byte, bool, error) {
+			var m map[string]int
+			if err := json.Unmarshal(cur, &m); err != nil {
+				return nil, false, err
+			}
+			m["n"] += delta
+			out, err := json.Marshal(m)
+			return out, true, err
+		}
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	// Stage an indexed rebase batch touching k1 and k2 with a commit cleanup hook.
+	cleanupCount := 0
+	idxFn := func(i int, cur []byte) ([]byte, bool, error) {
+		return incDoc(10)(cur)
+	}
+	if matched, err := tx.StageReadCommittedRebaseBatchIndexed(
+		"patch_rebase",
+		[][]byte{[]byte("k1"), []byte("k2")},
+		idxFn,
+		idxFn,
+		func() { cleanupCount++ },
+	); err != nil || matched != 2 {
+		t.Fatalf("StageReadCommittedRebaseBatchIndexed: matched=%d err=%v", matched, err)
+	}
+
+	// Stage a closure-backed rebase touching k3.
+	if matched, err := tx.StageReadCommittedRebaseBatchReadOnly(
+		"patch_rebase",
+		[][]byte{[]byte("k3")},
+		func(_ int, cur []byte) ([]byte, bool, error) {
+			return incDoc(100)(cur)
+		},
+		func(_ int) TxnReadCommittedRebaseFunc {
+			return incDoc(100)
+		},
+	); err != nil || matched != 1 {
+		t.Fatalf("StageReadCommittedRebaseBatchReadOnly: matched=%d err=%v", matched, err)
+	}
+
+	// Patch ONLY k1 via StagePatchDocuments; k2 (indexed rebase) and k3 (closure rebase)
+	// must keep their staged rebases and batch cleanup registration intact.
+	if err := tx.StagePatchDocuments("patch_rebase", []DocumentRecord{
+		{ID: []byte("k1"), Document: []byte(`{"n":500}`)},
+	}); err != nil {
+		t.Fatalf("StagePatchDocuments: %v", err)
+	}
+
+	tx.mu.Lock()
+	st := tx.lookupColLocked("patch_rebase")
+	if st == nil || st.indexedRebaseCount != 1 {
+		cnt := 0
+		if st != nil {
+			cnt = st.indexedRebaseCount
+		}
+		tx.mu.Unlock()
+		t.Fatalf("indexedRebaseCount after partial patch = %d, want 1", cnt)
+	}
+	tx.mu.Unlock()
+
+	// Concurrently update untouched k2 and k3 before tx commits so both rebases must run.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx2: %v", err)
+	}
+	if _, _, err := tx2.Update("patch_rebase", []byte("k2"), func([]byte) ([]byte, bool, error) {
+		return []byte(`{"n":5}`), true, nil
+	}); err != nil {
+		_ = tx2.Abort()
+		t.Fatalf("tx2 Update k2: %v", err)
+	}
+	if _, _, err := tx2.Update("patch_rebase", []byte("k3"), func([]byte) ([]byte, bool, error) {
+		return []byte(`{"n":7}`), true, nil
+	}); err != nil {
+		_ = tx2.Abort()
+		t.Fatalf("tx2 Update k3: %v", err)
+	}
+	if err := tx2.Commit(context.Background()); err != nil {
+		t.Fatalf("tx2 Commit: %v", err)
+	}
+
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatalf("tx Commit with preserved rebases failed: %v", err)
+	}
+	if cleanupCount != 1 {
+		t.Fatalf("indexed rebase batch cleanupCount = %d, want 1", cleanupCount)
+	}
+
+	for id, want := range map[string]int{"k1": 500, "k2": 15, "k3": 107} {
+		raw, err := col.Get([]byte(id))
+		if err != nil {
+			t.Fatalf("col.Get %s: %v", id, err)
+		}
+		var m map[string]int
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal %s (%q): %v", id, string(raw), err)
+		}
+		if m["n"] != want {
+			t.Fatalf("%s n = %d, want %d (raw=%q)", id, m["n"], want, string(raw))
+		}
 	}
 }

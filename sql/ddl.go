@@ -6571,16 +6571,22 @@ func validateExistingAlterDocFieldValue(
 		}
 		return nil
 	}
-	if colUT != nil {
+	if colUT != nil && colUT.Kind != UserTypeDomain {
 		if _, err := evalUserTypeCastValueContext(ctx, val, colUT); err != nil {
 			return err
 		}
 	}
-	if mc.rowType != "" && (colUT == nil || colUT.Kind != UserTypeDomain) {
+	if mc.rowType != "" {
+		declaredType := declaredRowColumnType(colDef.TypeName, colDef.declaredType)
+		if colUT != nil && colUT.Kind == UserTypeDomain {
+			if colUT.StorageType != "" || colUT.BaseType != "" {
+				declaredType = declaredRowColumnType(colUT.StorageType, colUT.BaseType)
+			}
+		}
 		rowCol := collections.RowColumnDef{
 			Name:             colDef.Name,
 			Type:             mc.rowType,
-			DeclaredType:     declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+			DeclaredType:     declaredType,
 			FoldName:         colDef.foldName,
 			Nullable:         colDef.Nullable,
 			AutoIncrement:    colDef.AutoIncrement,
@@ -6677,7 +6683,141 @@ func validateExistingAlterDocFieldValue(
 			}
 		}
 	}
+	if colUT != nil && colUT.Kind == UserTypeDomain {
+		if _, err := evalUserTypeCastValueContext(ctx, val, colUT); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// patchAlterDocWithDefaultValue encodes a non-SQL-NULL defaultVal into rawDoc
+// for ALTER TABLE ADD COLUMN backfill across JSON, BSON, and template-v1.
+func patchAlterDocWithDefaultValue(
+	format collections.DocumentFormat,
+	mat *collections.StoredDocumentJSONMaterializer,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
+	defaultVal query.Value,
+	rawDoc []byte,
+	envDoc []byte,
+) ([]byte, error) {
+	colName := colDef.Name
+	isDocJSON := (mc.rowType == collections.RowColJSON && mc.arrayElemType == "") || isJSONDomainUserType(colUT)
+	nullable := colDef.Nullable && (colUT == nil || !colUT.NotNull)
+	switch format {
+	case collections.DocumentFormatBSON:
+		var goDefault any
+		if isDocJSON {
+			_, gv, isJSONNull, cErr := convertDocJSONValue(colName, nullable, defaultVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			if !isJSONNull {
+				conv, cErr := convertJSONNumbersForBSON(sanitizeForBSON(gv))
+				if cErr != nil {
+					return nil, cErr
+				}
+				goDefault = conv
+			}
+		} else {
+			conv, cErr := convertJSONNumbersForBSON(sanitizeForBSON(queryValueToGo(defaultVal)))
+			if cErr != nil {
+				return nil, cErr
+			}
+			goDefault = conv
+		}
+		defDocBytes, bErr := bson.Marshal(bson.D{{Key: colName, Value: goDefault}})
+		if bErr != nil {
+			return nil, bErr
+		}
+		defElems, bErr := bson.Raw(defDocBytes).Elements()
+		if bErr != nil || len(defElems) != 1 {
+			if bErr == nil {
+				bErr = fmt.Errorf("treedb/sql: failed to encode BSON default for column %q", colName)
+			}
+			return nil, bErr
+		}
+		dv := defElems[0].Value()
+		defCoreVal := bsoncore.Value{Type: bsoncore.Type(dv.Type), Data: dv.Value}
+		raw := bson.Raw(rawDoc)
+		if vErr := raw.Validate(); vErr != nil {
+			return nil, vErr
+		}
+		elems, eErr := raw.Elements()
+		if eErr != nil {
+			return nil, eErr
+		}
+		idx, out := bsoncore.AppendDocumentStart(make([]byte, 0, len(rawDoc)+len(colName)+len(defCoreVal.Data)+16))
+		for _, el := range elems {
+			k := el.Key()
+			if k == colName {
+				continue
+			}
+			rv := el.Value()
+			out = bsoncore.AppendValueElement(out, k, bsoncore.Value{Type: bsoncore.Type(rv.Type), Data: rv.Value})
+		}
+		out = bsoncore.AppendValueElement(out, colName, defCoreVal)
+		return bsoncore.AppendDocumentEnd(out, idx)
+	case collections.DocumentFormatTemplateV1:
+		var tplPatches []collections.TemplateV1FieldPatch
+		if isDocJSON {
+			rawJSON, _, isJSONNull, cErr := convertDocJSONValue(colName, nullable, defaultVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			if isJSONNull {
+				tplPatches = []collections.TemplateV1FieldPatch{collections.PatchSetNull(colName)}
+			} else {
+				tplPatches = []collections.TemplateV1FieldPatch{collections.PatchSetRawJSON(colName, rawJSON)}
+			}
+		} else {
+			var pErr error
+			tplPatches, pErr = buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
+				Kind: updateOpSet,
+				Path: colName,
+				Val:  defaultVal,
+			}})
+			if pErr != nil {
+				return nil, pErr
+			}
+		}
+		if mat != nil {
+			patched, changed, pErr := mat.PatchTemplateV1DocumentInto(nil, rawDoc, tplPatches)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if !changed {
+				if len(envDoc) > 0 {
+					return envDoc, nil
+				}
+				return mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+			}
+			return patched, nil
+		}
+		patched, _, pErr := collections.PatchStagedTemplateV1Document(rawDoc, tplPatches)
+		if pErr != nil {
+			return nil, pErr
+		}
+		return patched, nil
+	default:
+		var encodedJSONDefault []byte
+		if isDocJSON {
+			rawJSON, _, _, cErr := convertDocJSONValue(colName, nullable, defaultVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			encodedJSONDefault = rawJSON
+		} else {
+			var jErr error
+			encodedJSONDefault, jErr = marshalJSONValueRaw(queryValueToGo(defaultVal))
+			if jErr != nil {
+				return nil, jErr
+			}
+		}
+		return patchJSONDocumentSetField(rawDoc, colName, encodedJSONDefault)
+	}
 }
 
 func execAlterDocumentTableAddColumnWithDefaultAndUserType(
@@ -6724,10 +6864,8 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			srcRecs = append(srcRecs, collections.DocumentRecord{
-				ID:       append([]byte(nil), rec.ID...),
-				Document: append([]byte(nil), rec.Document...),
-			})
+			// Transaction.Scan already clones rec.ID and rec.Document.
+			srcRecs = append(srcRecs, rec)
 			return true, nil
 		}); sErr != nil {
 			return sErr
@@ -6814,90 +6952,22 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 				}
 			}
 		}
-		if mat != nil {
-			if rowHasDefault && !existingFound {
-				tplPatches, pErr := buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
-					Kind: updateOpSet,
-					Path: colName,
-					Val:  rowDefaultVal,
-				}})
-				if pErr != nil {
-					return pErr
-				}
-				patched, changed, pErr := mat.PatchTemplateV1DocumentInto(nil, rawDoc, tplPatches)
-				if pErr != nil {
-					return pErr
-				}
-				if !changed {
-					if len(envDoc) > 0 {
-						patched = envDoc
-					} else {
-						var envErr error
-						patched, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-						if envErr != nil {
-							return envErr
-						}
-					}
-				}
-				rawDoc = patched
-			} else {
-				if len(envDoc) > 0 {
-					rawDoc = envDoc
-				} else {
-					var envErr error
-					rawDoc, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-					if envErr != nil {
-						return envErr
-					}
-				}
-			}
-		} else if rowHasDefault && !existingFound && format == collections.DocumentFormatJSON {
-			encodedJSONDefault, jErr := marshalJSONValueRaw(queryValueToGo(rowDefaultVal))
-			if jErr != nil {
-				return jErr
-			}
-			patched, pErr := patchJSONDocumentSetField(rawDoc, colName, encodedJSONDefault)
+		if rowHasDefault && !existingFound {
+			patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, rowDefaultVal, rawDoc, envDoc)
 			if pErr != nil {
 				return pErr
 			}
 			rawDoc = patched
-		} else if rowHasDefault && !existingFound && format == collections.DocumentFormatBSON {
-			defDocBytes, bErr := bson.Marshal(bson.D{{Key: colName, Value: queryValueToGo(rowDefaultVal)}})
-			if bErr != nil {
-				return bErr
-			}
-			defElems, bErr := bson.Raw(defDocBytes).Elements()
-			if bErr != nil || len(defElems) != 1 {
-				if bErr == nil {
-					bErr = fmt.Errorf("treedb/sql: failed to encode BSON default for column %q", colName)
+		} else if mat != nil {
+			if len(envDoc) > 0 {
+				rawDoc = envDoc
+			} else {
+				var envErr error
+				rawDoc, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+				if envErr != nil {
+					return envErr
 				}
-				return bErr
 			}
-			dv := defElems[0].Value()
-			defCoreVal := bsoncore.Value{Type: bsoncore.Type(dv.Type), Data: dv.Value}
-			raw := bson.Raw(rawDoc)
-			if vErr := raw.Validate(); vErr != nil {
-				return vErr
-			}
-			elems, eErr := raw.Elements()
-			if eErr != nil {
-				return eErr
-			}
-			idx, out := bsoncore.AppendDocumentStart(make([]byte, 0, len(rawDoc)+len(colName)+len(defCoreVal.Data)+16))
-			for _, el := range elems {
-				k := el.Key()
-				if k == colName {
-					continue
-				}
-				rv := el.Value()
-				out = bsoncore.AppendValueElement(out, k, bsoncore.Value{Type: bsoncore.Type(rv.Type), Data: rv.Value})
-			}
-			out = bsoncore.AppendValueElement(out, colName, defCoreVal)
-			out, bErr = bsoncore.AppendDocumentEnd(out, idx)
-			if bErr != nil {
-				return bErr
-			}
-			rawDoc = out
 		}
 		savedIDs[i] = idBytes
 		savedDocs[i] = rawDoc

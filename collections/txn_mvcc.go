@@ -13426,11 +13426,6 @@ func (tx *Transaction) StagePatchDocuments(collectionName string, docs []Documen
 	if len(docs) == 0 {
 		return nil
 	}
-	var cleanupBuf [4]func()
-	cleanups := cleanupBuf[:0]
-	defer func() {
-		runAndClearCleanups(&cleanups)
-	}()
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -13442,13 +13437,6 @@ func (tx *Transaction) StagePatchDocuments(collectionName string, docs []Documen
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
 		return err
-	}
-	tx.clearLockedReadCacheLocked(st)
-	if st.hasAnyRebases() {
-		tx.rebaseSetSeq++
-		st.rebases = nil
-		cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
-		st.oversizedMaps &^= txnStateOversizedRebases
 	}
 	tx.forceFullRefresh = true
 	for _, rec := range docs {
@@ -13724,7 +13712,7 @@ func (tx *Transaction) CheckCollectionUnchanged(name string) error {
 		}
 		return nil
 	}
-	if st.legacyDomain == nil || st.snapLegacyIncarnation == 0 || st.legacyDomain.dropped.Load() || tx.manager.existingWriteDomainForCollection(name) != st.legacyDomain {
+	if st.legacyDomain == nil || (st.snapLegacyIncarnation == 0 && !st.legacyCatalogHashValid) || st.legacyDomain.dropped.Load() || tx.manager.existingWriteDomainForCollection(name) != st.legacyDomain {
 		return ErrTxnConflict
 	}
 	liveSnap := tx.manager.db.AcquireSnapshot()
@@ -13735,6 +13723,12 @@ func (tx *Transaction) CheckCollectionUnchanged(name string) error {
 	liveInc, err := loadLegacyCatalogIncarnation(liveSnap, name)
 	if err != nil {
 		return err
+	}
+	if st.snapLegacyIncarnation == 0 {
+		if !st.legacyCatalogHashValid || liveInc != 0 {
+			return ErrTxnConflict
+		}
+		return nil
 	}
 	if liveInc == 0 || liveInc != st.snapLegacyIncarnation {
 		return ErrTxnConflict

@@ -1,11 +1,14 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -639,12 +642,55 @@ func evalDomainCastValueContext(ctx context.Context, v query.Value, ut *persiste
 		}
 	} else if !v.IsNullOrMissing() {
 		upperBase := strings.ToUpper(strings.TrimSpace(ut.BaseType))
-		if (upperBase == "JSON" || upperBase == "JSONB") && (v.Kind == query.KindObject || v.Kind == query.KindArray) {
+		switch {
+		case (upperBase == "JSON" || upperBase == "JSONB") && (v.Kind == query.KindObject || v.Kind == query.KindArray):
 			// Already a structured JSON object/array; preserve it rather than stringifying via TEXT cast.
-		} else {
-			targetType := ut.BaseType
-			if norm, nErr := normalizeCastTargetType(ut.BaseType); nErr == nil {
-				targetType = norm
+		case upperBase == "UBIGINT" || upperBase == "UINT64":
+			var err error
+			v, err = evalUint64DomainCastValue(v, ut.Name, math.MaxUint64)
+			if err != nil {
+				return query.Value{}, err
+			}
+		case upperBase == "UINT" || upperBase == "UINT32":
+			var err error
+			v, err = evalUint64DomainCastValue(v, ut.Name, math.MaxUint32)
+			if err != nil {
+				return query.Value{}, err
+			}
+		case upperBase == "BYTES" || upperBase == "BLOB" || upperBase == "BINARY" || upperBase == "VARBINARY":
+			var err error
+			v, err = evalSQLCastValue(v, "BYTEA")
+			if err != nil {
+				return query.Value{}, err
+			}
+		case upperBase == "SERIAL2":
+			var err error
+			v, err = evalSQLCastValue(v, "INT2")
+			if err != nil {
+				return query.Value{}, err
+			}
+		case upperBase == "SERIAL4":
+			var err error
+			v, err = evalSQLCastValue(v, "INT4")
+			if err != nil {
+				return query.Value{}, err
+			}
+		case upperBase == "SERIAL8":
+			var err error
+			v, err = evalSQLCastValue(v, "INT64")
+			if err != nil {
+				return query.Value{}, err
+			}
+		case upperBase == "VECTOR" || strings.HasPrefix(upperBase, "VECTOR("):
+			var err error
+			v, err = evalVectorDomainCastValue(v, ut.Name, ut.BaseVectorDims)
+			if err != nil {
+				return query.Value{}, err
+			}
+		default:
+			targetType, nErr := normalizeCastTargetType(ut.BaseType)
+			if nErr != nil {
+				return query.Value{}, nErr
 			}
 			var err error
 			v, err = evalSQLCastValue(v, targetType)
@@ -709,6 +755,147 @@ func evalUserTypeCastValueRecContext(ctx context.Context, v query.Value, ut *per
 		return evalSQLCastValue(v, "TEXT")
 	default:
 		return query.Value{}, fmt.Errorf("%w: unsupported cast target type %q", ErrUnsupportedSQL, ut.Name)
+	}
+}
+
+func evalUint64DomainCastValue(v query.Value, domainName string, maxVal uint64) (query.Value, error) {
+	switch v.Kind {
+	case query.KindUint64:
+		if v.U64 > maxVal {
+			return query.Value{}, typeErr("22003", "value %d is out of range for domain %s", v.U64, domainName)
+		}
+		return v, nil
+	case query.KindInt64:
+		if v.I64 < 0 || uint64(v.I64) > maxVal {
+			return query.Value{}, typeErr("22003", "value %d is out of range for domain %s", v.I64, domainName)
+		}
+		return query.Uint64Value(uint64(v.I64)), nil
+	case query.KindFloat64:
+		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) || v.F64 < 0 || v.F64 >= 18446744073709551616.0 {
+			return query.Value{}, typeErr("22003", "value %v is out of range for domain %s", v.F64, domainName)
+		}
+		r := math.RoundToEven(v.F64)
+		if r < 0 || r >= 18446744073709551616.0 {
+			return query.Value{}, typeErr("22003", "value %v is out of range for domain %s", v.F64, domainName)
+		}
+		u := uint64(r)
+		if u > maxVal {
+			return query.Value{}, typeErr("22003", "value %v is out of range for domain %s", v.F64, domainName)
+		}
+		return query.Uint64Value(u), nil
+	case query.KindString:
+		s := strings.TrimSpace(v.AsString())
+		u, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return query.Value{}, typeErr("22003", "value %q is out of range for domain %s", s, domainName)
+			}
+			if _, iErr := strconv.ParseInt(s, 10, 64); iErr == nil || errors.Is(iErr, strconv.ErrRange) {
+				return query.Value{}, typeErr("22003", "value %q is out of range for domain %s", s, domainName)
+			}
+			return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input syntax for domain %s: %q", domainName, s)
+		}
+		if u > maxVal {
+			return query.Value{}, typeErr("22003", "value %q is out of range for domain %s", s, domainName)
+		}
+		return query.Uint64Value(u), nil
+	case query.KindBool:
+		if v.Bool {
+			return query.Uint64Value(1), nil
+		}
+		return query.Uint64Value(0), nil
+	default:
+		return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input syntax for domain %s", domainName)
+	}
+}
+
+func evalVectorDomainCastValue(v query.Value, domainName string, dims int) (query.Value, error) {
+	switch v.Kind {
+	case query.KindArray:
+		if len(v.Elems) == 0 {
+			return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "domain %s vector cannot be empty", domainName)
+		}
+		if dims > 0 && len(v.Elems) != dims {
+			return query.Value{}, typeErr("22000", "domain %s requires %d vector dimensions (got %d)", domainName, dims, len(v.Elems))
+		}
+		for _, el := range v.Elems {
+			f, ok := el.AsFloat64()
+			if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+				return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "domain %s requires finite numeric vector elements", domainName)
+			}
+		}
+		return v, nil
+	case query.KindString, query.KindBytes:
+		vec, err := parseFloat32VectorJSON(string(v.Bytes))
+		if err != nil {
+			return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input syntax for domain %s: %v", domainName, err)
+		}
+		if len(vec) == 0 {
+			return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "domain %s vector cannot be empty", domainName)
+		}
+		if dims > 0 && len(vec) != dims {
+			return query.Value{}, typeErr("22000", "domain %s requires %d vector dimensions (got %d)", domainName, dims, len(vec))
+		}
+		elems := make([]query.Value, len(vec))
+		for i, elem := range vec {
+			f := float64(elem)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "domain %s requires finite numeric vector elements", domainName)
+			}
+			elems[i] = query.Float64Value(f)
+		}
+		return query.ArrayValue(elems), nil
+	default:
+		return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input syntax for domain %s", domainName)
+	}
+}
+
+func isJSONDomainUserType(ut *persistedUserType) bool {
+	if ut == nil || ut.Kind != UserTypeDomain {
+		return false
+	}
+	sc := domainStorageColumnDef(ut)
+	return sc.Type == collections.RowColJSON && sc.ArrayElementType == ""
+}
+
+// convertDocJSONValue converts a non-SQL-NULL query.Value destined for a JSON/JSONB
+// document column or JSON/JSONB domain into validated raw JSON bytes and a decoded
+// Go value (preserving structured values, validating JSON text, and distinguishing
+// SQL NULL from JSON null).
+func convertDocJSONValue(colName string, nullable bool, v query.Value) (rawJSON []byte, goVal any, isJSONNull bool, err error) {
+	switch v.Kind {
+	case query.KindString, query.KindBytes:
+		trimmed := bytes.TrimSpace(v.Bytes)
+		if len(trimmed) == 0 || !json.Valid(trimmed) {
+			return nil, nil, false, &SQLStateError{
+				Code:    typeSQLStateInvalidTextRepresentation,
+				Message: fmt.Sprintf("treedb/sql: column %q requires valid JSON", colName),
+			}
+		}
+		if bytes.Equal(trimmed, []byte("null")) {
+			if !nullable {
+				return nil, nil, true, errDocNotNullViolation(colName)
+			}
+			return []byte("null"), nil, true, nil
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var parsed any
+		if dErr := dec.Decode(&parsed); dErr != nil {
+			return nil, nil, false, &SQLStateError{
+				Code:    typeSQLStateInvalidTextRepresentation,
+				Message: fmt.Sprintf("treedb/sql: column %q requires valid JSON: %v", colName, dErr),
+			}
+		}
+		return append([]byte(nil), trimmed...), parsed, false, nil
+	default:
+		gv := queryValueToGo(v)
+		sanitized, _ := sanitizeForJSON(gv)
+		raw, mErr := marshalJSONValueRaw(sanitized)
+		if mErr != nil {
+			return nil, nil, false, mErr
+		}
+		return raw, gv, false, nil
 	}
 }
 
@@ -950,6 +1137,13 @@ func coerceJSONDocUserTypeValueContext(ctx context.Context, ut *persistedUserTyp
 			}
 			if v.IsNullOrMissing() {
 				return nil, false, nil
+			}
+			if isJSONDomainUserType(ut) {
+				_, goVal, _, cErr := convertDocJSONValue(ut.Name, !ut.NotNull, v)
+				if cErr != nil {
+					return nil, false, cErr
+				}
+				return goVal, true, nil
 			}
 			return queryValueToGo(v), true, nil
 		}

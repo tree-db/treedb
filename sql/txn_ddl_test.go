@@ -5,6 +5,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -1419,5 +1420,118 @@ func TestDocAlter_AutoreviewExistingValidationAndTemplateV1Compound(t *testing.T
 	}
 	if _, err := conn2.ExecContext(ctx, `INSERT INTO public.show_dom_replay (id, v) VALUES (2, -5)`); err == nil {
 		t.Fatalf("expected CHECK (VALUE > 0) violation on public.show_dom_q")
+	}
+
+	// 5. JSON/JSONB domain defaults store structured JSON values (not strings)
+	//    across autocommit ALTER, transactional ALTER, and schemaless INSERT,
+	//    distinguishing JSON 'null' from SQL NULL; UBIGINT domain defaults
+	//    backfill properly; adopting an existing field as a domain column
+	//    rejects stored representation mismatches (e.g. string "7" for INT domain).
+	if _, err := db.Exec(`CREATE DOMAIN ar_json_obj_dom AS JSONB DEFAULT '{"a":1}'`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_json_obj_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE DOMAIN ar_json_null_dom AS JSONB DEFAULT 'null'`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_json_null_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE DOMAIN ar_json_sqlnull_dom AS JSONB DEFAULT NULL`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_json_sqlnull_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE DOMAIN ar_ubig_dom AS UBIGINT DEFAULT 7`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_ubig_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE DOMAIN ar_pos_int_dom AS INTEGER CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN ar_pos_int_dom: %v", err)
+	}
+
+	for _, fmtName := range []string{"json", "bson", "template_v1"} {
+		t.Run("domain_backfill_and_adopt_"+fmtName, func(t *testing.T) {
+			autoTbl := "ar_dom_auto_" + fmtName
+			if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE %s (id INT) ENGINE = document WITH (document_format = '%s')`, autoTbl, fmtName)); err != nil {
+				t.Fatalf("CREATE %s: %v", autoTbl, err)
+			}
+			if _, err := db.Exec(fmt.Sprintf(`INSERT INTO %s (id) VALUES (1)`, autoTbl)); err != nil {
+				t.Fatalf("INSERT %s: %v", autoTbl, err)
+			}
+			if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN j ar_json_obj_dom`, autoTbl)); err != nil {
+				t.Fatalf("autocommit ALTER ADD j: %v", err)
+			}
+			if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN jn ar_json_null_dom`, autoTbl)); err != nil {
+				t.Fatalf("autocommit ALTER ADD jn: %v", err)
+			}
+			if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN jsql ar_json_sqlnull_dom`, autoTbl)); err != nil {
+				t.Fatalf("autocommit ALTER ADD jsql: %v", err)
+			}
+			if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN u ar_ubig_dom`, autoTbl)); err != nil {
+				t.Fatalf("autocommit ALTER ADD u: %v", err)
+			}
+			// Insert a new schemaless row so schemaless INSERT domain defaults match ALTER backfill.
+			if _, err := db.Exec(fmt.Sprintf(`INSERT INTO %s (id) VALUES (2)`, autoTbl)); err != nil {
+				t.Fatalf("INSERT row 2 %s: %v", autoTbl, err)
+			}
+			for _, id := range []int{1, 2} {
+				var gotA int
+				var gotU uint64
+				if err := db.QueryRow(fmt.Sprintf(`SELECT (j->>'a')::INT, u FROM %s WHERE id = %d`, autoTbl, id)).Scan(&gotA, &gotU); err != nil {
+					t.Fatalf("SELECT autocommit %s id=%d: %v", autoTbl, id, err)
+				}
+				if gotA != 1 || gotU != 7 {
+					t.Fatalf("%s id=%d got (j->>'a'=%d, u=%d), want (1, 7)", autoTbl, id, gotA, gotU)
+				}
+			}
+
+			// Transactional ALTER path (constrained document table with NOT NULL UBIGINT domain).
+			txTbl := "ar_dom_tx_" + fmtName
+			if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE %s (id INT PRIMARY KEY) ENGINE = document WITH (document_format = '%s')`, txTbl, fmtName)); err != nil {
+				t.Fatalf("CREATE %s: %v", txTbl, err)
+			}
+			if _, err := db.Exec(fmt.Sprintf(`INSERT INTO %s (id) VALUES (1)`, txTbl)); err != nil {
+				t.Fatalf("INSERT %s: %v", txTbl, err)
+			}
+			dtx, err := db.Begin()
+			if err != nil {
+				t.Fatalf("Begin tx ALTER %s: %v", txTbl, err)
+			}
+			if _, err := dtx.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN j ar_json_obj_dom`, txTbl)); err != nil {
+				_ = dtx.Rollback()
+				t.Fatalf("tx ALTER ADD j: %v", err)
+			}
+			if _, err := dtx.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN u ar_ubig_dom NOT NULL`, txTbl)); err != nil {
+				_ = dtx.Rollback()
+				t.Fatalf("tx ALTER ADD u: %v", err)
+			}
+			if err := dtx.Commit(); err != nil {
+				t.Fatalf("Commit tx ALTER %s: %v", txTbl, err)
+			}
+			var txA int
+			var txU uint64
+			if err := db.QueryRow(fmt.Sprintf(`SELECT (j->>'a')::INT, u FROM %s WHERE id = 1`, txTbl)).Scan(&txA, &txU); err != nil {
+				t.Fatalf("SELECT tx %s: %v", txTbl, err)
+			}
+			if txA != 1 || txU != 7 {
+				t.Fatalf("%s got (j->>'a'=%d, u=%d), want (1, 7)", txTbl, txA, txU)
+			}
+
+			// Adopting an existing string "7" as an INTEGER domain column must fail
+			// in both autocommit and transactional ALTER.
+			adoptTbl := "ar_dom_adopt_" + fmtName
+			if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE %s (id INT) ENGINE = document WITH (document_format = '%s')`, adoptTbl, fmtName)); err != nil {
+				t.Fatalf("CREATE %s: %v", adoptTbl, err)
+			}
+			if _, err := db.Exec(fmt.Sprintf(`INSERT INTO %s (id, v) VALUES (1, '7')`, adoptTbl)); err != nil {
+				t.Fatalf("INSERT string '7' into %s: %v", adoptTbl, err)
+			}
+			if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN v ar_pos_int_dom`, adoptTbl)); err == nil {
+				t.Fatalf("autocommit ALTER adopted string '7' as INTEGER domain on %s", adoptTbl)
+			}
+			atx, err := db.Begin()
+			if err != nil {
+				t.Fatalf("Begin adopt tx %s: %v", adoptTbl, err)
+			}
+			if _, err := atx.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN v ar_pos_int_dom`, adoptTbl)); err == nil {
+				_ = atx.Rollback()
+				t.Fatalf("tx ALTER adopted string '7' as INTEGER domain on %s", adoptTbl)
+			}
+			_ = atx.Rollback()
+		})
 	}
 }

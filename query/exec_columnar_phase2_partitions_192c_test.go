@@ -868,7 +868,7 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open collection: %v", err)
 		}
-		for part := 0; part < 6; part++ {
+		for part := 0; part < 8; part++ {
 			ids := make([][]byte, 500)
 			docs := make([][]byte, 500)
 			for j := 0; j < 500; j++ {
@@ -905,27 +905,32 @@ func TestPhase2PartitionLazyWorkerInit_192WorkersSinglePart(t *testing.T) {
 			t.Fatalf("exec ref: %v", err)
 		}
 
-		// With 16 workers and 2 MiB budget, chooseMKParts picks 16 parts and
-		// headroom < worstDestBytes across active workers with pending local state,
-		// so the serial post-Phase-1 flush branch runs while staying on the fast path.
-		cpTight, err := Compile(colMK, mgrMK, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 16, MaxMemoryBytes: 2 << 20})
+		// With 8 parts, 8 workers, and a 1 MiB budget, chooseMKParts picks 16
+		// parts and the conservative flush bound exceeds remaining headroom even
+		// with 2 active workers, forcing serial flush while staying on the
+		// multikey fast path through full completion (multiKeyFastExecHits).
+		var obs mkFlushTestObserver
+		mkFlushObserver.Store(&obs)
+		defer mkFlushObserver.Store(nil)
+
+		cpTight, err := Compile(colMK, mgrMK, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8, MaxMemoryBytes: 1 << 20})
 		if err != nil {
 			t.Fatalf("compile tight: %v", err)
 		}
-		beforeHits := mkGroupByFastExecHits.Load()
+		beforeHits := multiKeyFastExecHits.Load()
 		gotRes, err := cpTight.Execute(ctx)
 		if err != nil {
 			t.Fatalf("exec tight: %v", err)
 		}
-		if mkGroupByFastExecHits.Load() <= beforeHits {
-			t.Fatalf("expected tryExecColumnarMultiKeyGroupBy fast path to complete under 2 MiB budget")
+		if multiKeyFastExecHits.Load() <= beforeHits {
+			t.Fatalf("expected tryExecColumnarMultiKeyGroupBy fast path to complete under 1 MiB budget")
 		}
-		if !mkGroupByLastFlushHadPending.Load() {
+		if !obs.hadPendingLocal.Load() {
 			t.Fatalf("expected workers to reach post-Phase-1 flush with pending local state")
 		}
-		if mkGroupByLastFlushWasParallel.Load() {
-			t.Fatalf("expected tight 2 MiB budget to take serial post-Phase-1 flush branch")
+		if obs.activeWorkers.Load() > 1 && !obs.serialByBudgetGuard.Load() {
+			t.Fatalf("expected tight 1 MiB budget with %d active workers to trigger serial flush guard", obs.activeWorkers.Load())
 		}
-		assertRowsExactMatch(t, "MultiKey_Tight_2MiB", gotRes.Rows, refRes.Rows, true)
+		assertRowsExactMatch(t, "MultiKey_Tight_1MiB", gotRes.Rows, refRes.Rows, true)
 	})
 }

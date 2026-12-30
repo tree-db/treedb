@@ -677,6 +677,10 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 		}
 	}
 	if useVectored {
+		if guardErr := sharedGuard.ValidateDBV1(tdb.backend); guardErr != nil {
+			returned = true
+			return 0, unlockFn, guardErr
+		}
 		var stackIntents [32]*backenddb.CommandWALIntent
 		var intents []*backenddb.CommandWALIntent
 		if len(members) <= len(stackIntents) {
@@ -687,7 +691,11 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 		for i := range members {
 			intents[i] = members[i].Intent
 		}
-		lsnRange, waveAssigned, waveErr := sharedGuard.AppendNativeWaveParticipants(intents, anyDurable, false)
+		// registerPublicCommandWALNativeWave executes on the public DB bridge, so
+		// hasBridge is always true (matching cow_native_semantic.go:1097); passing
+		// anyDurable here would falsely force ErrCommandWaveFallback on every
+		// all-relaxed wave.
+		lsnRange, waveAssigned, waveErr := sharedGuard.AppendNativeWaveParticipants(intents, true, false)
 		if errors.Is(waveErr, commitlog.ErrCommandWaveFallback) && waveAssigned == 0 {
 			// Pre-LSN fallback (cipher, segment boundary, compression, external
 			// deps, mixed hooks, or pool): drop into the sequential AppendFrame
@@ -697,9 +705,15 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 				lastAssigned := lsnRange.First + uint64(waveAssigned) - 1
 				tdb.recordPublicCommandWALPendingLSNRange(lsnRange.First, lastAssigned)
 				for i := 0; i < waveAssigned && i < len(members); i++ {
+					lsn := lsnRange.First + uint64(i)
 					mc := comps[i]
 					mc.registered = true
-					mc.registration.assignedLSN = lsnRange.First + uint64(i)
+					mc.registration.assignedLSN = lsn
+					if fn := members[i].RecordAssigned; fn != nil {
+						if rerr := fn(backenddb.CommandWALLSNRange{First: lsn, Last: lsn}, waveErr); rerr != nil {
+							waveErr = errors.Join(waveErr, rerr)
+						}
+					}
 				}
 				for i := range comps {
 					comps[i].withdrawIntent()
@@ -715,9 +729,15 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 				lastAssigned := lsnRange.First + uint64(waveAssigned) - 1
 				tdb.recordPublicCommandWALPendingLSNRange(lsnRange.First, lastAssigned)
 				for i := 0; i < waveAssigned && i < len(members); i++ {
+					lsn := lsnRange.First + uint64(i)
 					mc := comps[i]
 					mc.registered = true
-					mc.registration.assignedLSN = lsnRange.First + uint64(i)
+					mc.registration.assignedLSN = lsn
+					if fn := members[i].RecordAssigned; fn != nil {
+						if rerr := fn(backenddb.CommandWALLSNRange{First: lsn, Last: lsn}, failErr); rerr != nil {
+							failErr = errors.Join(failErr, rerr)
+						}
+					}
 				}
 				for i := range comps {
 					comps[i].withdrawIntent()
@@ -729,6 +749,27 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 			return waveAssigned, unlockFn, failErr
 		} else {
 			tdb.recordPublicCommandWALPendingLSNRange(lsnRange.First, lsnRange.Last)
+			var recordErr error
+			for i := range members {
+				if fn := members[i].RecordAssigned; fn != nil {
+					lsn := lsnRange.First + uint64(i)
+					if rerr := fn(backenddb.CommandWALLSNRange{First: lsn, Last: lsn}, nil); rerr != nil {
+						recordErr = errors.Join(recordErr, rerr)
+					}
+				}
+			}
+			if recordErr != nil {
+				for i := range members {
+					mc := comps[i]
+					mc.registered = true
+					mc.registration.assignedLSN = lsnRange.First + uint64(i)
+					mc.withdrawIntent()
+				}
+				poisonGroup(recordErr)
+				recordErr = errors.Join(recordErr, cancelRemainingSpares())
+				returned = true
+				return len(members), unlockFn, recordErr
+			}
 			var waveBarrier rootpublication.AcceptedTicket
 			if needsBarrier {
 				if barrierMemberIdx >= 0 {

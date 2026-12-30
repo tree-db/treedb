@@ -334,6 +334,52 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		if !errors.Is(err, ErrCommandWaveFallback) || res.AssignedCount != 0 {
 			t.Fatalf("expected cipher fallback: res=%+v err=%v", res, err)
 		}
+
+		// Empty segment where cumulative wave bytes exceed SegmentTargetBytes must
+		// return ErrCommandWaveFallback pre-LSN (only frame 0 may exceed target).
+		emptyDir := t.TempDir()
+		jEmpty, err := OpenCommandJournal(emptyDir, CommandJournalOptions{
+			PreferExt4Stream:   true,
+			SegmentTargetBytes: 1024,
+		})
+		if err != nil {
+			t.Fatalf("open empty journal: %v", err)
+		}
+		defer func() { _ = jEmpty.Close() }()
+		crossItems := makeWaveTestItems(t, 2, 600, CommandDurabilityRelaxed)
+		res, err = jEmpty.AppendCommandWaveV2(crossItems, false, nil)
+		if !errors.Is(err, ErrCommandWaveFallback) || res.AssignedCount != 0 {
+			t.Fatalf("expected empty-segment crossing fallback: res=%+v err=%v", res, err)
+		}
+		if got := jEmpty.owner.nextLSNValue(false); got != 1 {
+			t.Fatalf("empty-segment nextLSN = %d, want 1", got)
+		}
+
+		// Non-empty pendingStableRotations must fall back pre-LSN without
+		// consuming LSNs or invoking the wave hook.
+		rotDir := t.TempDir()
+		jRot, err := OpenCommandJournal(rotDir, CommandJournalOptions{
+			PreferExt4Stream:       true,
+			CaptureStableResources: true,
+		})
+		if err != nil {
+			t.Fatalf("open rot journal: %v", err)
+		}
+		defer func() { _ = jRot.Close() }()
+		jRot.pendingStableRotations = append(jRot.pendingStableRotations, &CommandJournalStableRotation{})
+		rotItems := makeWaveTestItems(t, 2, 64, CommandDurabilityRelaxed)
+		hookCalled := false
+		res, err = jRot.AppendCommandWaveV2(rotItems, false, func(uint64, uint64, []*CommandJournalStableRotation) error {
+			hookCalled = true
+			return nil
+		})
+		jRot.pendingStableRotations = nil
+		if !errors.Is(err, ErrCommandWaveFallback) || res.AssignedCount != 0 || hookCalled {
+			t.Fatalf("expected pendingStableRotations fallback: res=%+v err=%v hookCalled=%v", res, err, hookCalled)
+		}
+		if got := jRot.owner.nextLSNValue(false); got != 1 {
+			t.Fatalf("rot journal nextLSN = %d, want 1", got)
+		}
 	})
 
 	t.Run("fixed_wal_wave_round_trip_and_capacity_fallback", func(t *testing.T) {

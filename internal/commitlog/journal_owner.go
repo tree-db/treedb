@@ -2025,6 +2025,9 @@ func (j *CommandJournal) AppendCommandWaveV2(
 	if err := j.stableRotationFailStopErrorLocked(); err != nil {
 		return CommandJournalWaveResult{}, err
 	}
+	if len(j.pendingStableRotations) != 0 {
+		return CommandJournalWaveResult{}, ErrCommandWaveFallback
+	}
 	if err := j.writer.commandBufferError(); err != nil {
 		return CommandJournalWaveResult{}, err
 	}
@@ -2037,8 +2040,17 @@ func (j *CommandJournal) AppendCommandWaveV2(
 		}
 	}
 	activeBytes := j.writer.ActiveBytes()
-	if j.segmentTargetBytes > 0 && activeBytes > 0 && (activeBytes >= j.segmentTargetBytes || totalWaveBytes > j.segmentTargetBytes-activeBytes) {
-		return CommandJournalWaveResult{}, ErrCommandWaveFallback
+	if j.segmentTargetBytes > 0 {
+		if activeBytes > 0 {
+			if activeBytes >= j.segmentTargetBytes || totalWaveBytes > j.segmentTargetBytes-activeBytes {
+				return CommandJournalWaveResult{}, ErrCommandWaveFallback
+			}
+		} else if len(frameSizes) >= 2 && totalWaveBytes > j.segmentTargetBytes {
+			// On an empty segment, only frame 0 may exceed SegmentTargetBytes; any
+			// subsequent frame whose cumulative bytes cross the target must fall
+			// back pre-LSN so rotation happens at the exact frame boundary.
+			return CommandJournalWaveResult{}, ErrCommandWaveFallback
+		}
 	}
 	if j.writer.fixed != nil {
 		if !j.writer.fixedFitsWave(frameSizes) {

@@ -32,12 +32,19 @@ type NativeCommandWALSpareCompletion interface {
 // when every member in a wave (len >= 2) shares the same non-nil Guard and
 // supplies an eligible non-nil Intent. Callers that leave Guard or Intent nil
 // transparently retain the sequential AppendFrame(false) path.
+//
+// RecordAssigned is optionally invoked on the vectored path once per assigned
+// member right after AppendNativeWaveParticipants returns assigned LSNs (with
+// the append error, if any) so callers can record accepted-prefix and receipt
+// state without re-entering AppendFrame. It is not called on the sequential
+// AppendFrame fallback path (where AppendFrame already owns receipt recording).
 type NativeCommandWALWaveMember struct {
-	Completion  NativeCommandWALCompletion
-	AppendFrame func(bool) (uint64, error)
-	Spare       rootpublication.AcceptedTicket
-	Guard       *CommandWALStagingGuardV1
-	Intent      *CommandWALIntent
+	Completion     NativeCommandWALCompletion
+	AppendFrame    func(bool) (uint64, error)
+	Spare          rootpublication.AcceptedTicket
+	Guard          *CommandWALStagingGuardV1
+	Intent         *CommandWALIntent
+	RecordAssigned func(CommandWALLSNRange, error) error
 }
 
 // NativeCommandWALWaveCompletion is an optional extension implemented by the

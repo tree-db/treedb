@@ -121,6 +121,9 @@ func TestAppendNativeWaveParticipants_PreLSNRejectAndRecoveryParity(t *testing.T
 	}
 
 	// 2. Valid m=16 wave appends contiguously under one guard hold and survives flush+scan.
+	beforeAppendCount := d.commandWALAppendCount.Load()
+	beforePayloadCount := d.commandWALAppendPayloadCount.Load()
+	beforeLiveAccepted := d.commandWALLiveAccepted.Load()
 	const m = 16
 	intents := make([]*CommandWALIntent, m)
 	for i := range intents {
@@ -132,6 +135,25 @@ func TestAppendNativeWaveParticipants_PreLSNRejectAndRecoveryParity(t *testing.T
 	}
 	if assigned != m || rng.First == 0 || rng.Last != rng.First+m-1 {
 		t.Fatalf("unexpected range/assigned: rng=%+v assigned=%d", rng, assigned)
+	}
+	if got := d.commandWALAppendCount.Load() - beforeAppendCount; got != m {
+		t.Fatalf("commandWALAppendCount delta = %d, want %d", got, m)
+	}
+	if got := d.commandWALAppendPayloadCount.Load() - beforePayloadCount; got != m {
+		t.Fatalf("commandWALAppendPayloadCount delta = %d, want %d", got, m)
+	}
+	if got := d.commandWALLiveAccepted.Load() - beforeLiveAccepted; got != m {
+		t.Fatalf("commandWALLiveAccepted delta = %d, want %d", got, m)
+	}
+	if got := d.commandWALLiveAcceptedMax.Load(); got != rng.Last {
+		t.Fatalf("commandWALLiveAcceptedMax = %d, want %d", got, rng.Last)
+	}
+	st := d.Stats()
+	if got := st["treedb.command_wal.live_accepted_frames"]; got != fmt.Sprintf("%d", beforeLiveAccepted+m) {
+		t.Fatalf("live_accepted_frames = %q, want %q", got, fmt.Sprintf("%d", beforeLiveAccepted+m))
+	}
+	if got := st["treedb.command_wal.live_accepted_max_lsn"]; got != fmt.Sprintf("%d", rng.Last) {
+		t.Fatalf("live_accepted_max_lsn = %q, want %q", got, fmt.Sprintf("%d", rng.Last))
 	}
 	for i, it := range intents {
 		wantLSN := rng.First + uint64(i)

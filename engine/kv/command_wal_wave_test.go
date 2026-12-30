@@ -2,6 +2,7 @@ package kv
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -182,6 +183,7 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		const m = 16
 		comps := make([]backenddb.NativeCommandWALCompletion, m)
 		members := make([]backenddb.NativeCommandWALWaveMember, m)
+		recorded := make([]backenddb.CommandWALLSNRange, m)
 		for i := 0; i < m; i++ {
 			c, err := database.PrepareNativeCommandWAL(256, true)
 			if err != nil {
@@ -192,12 +194,20 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 				t.Fatalf("ReserveAccepted[%d]: %v", i, err)
 			}
 			intent := makeKVWaveIntent(t, backend, fmt.Sprintf("ok-%02d", i), 256)
+			idx := i
 			comps[i] = c
 			members[i] = backenddb.NativeCommandWALWaveMember{
 				Completion: c,
 				Guard:      guard,
 				Intent:     intent,
 				Spare:      sp,
+				RecordAssigned: func(r backenddb.CommandWALLSNRange, rerr error) error {
+					if rerr != nil {
+						return fmt.Errorf("unexpected append err for member %d: %w", idx, rerr)
+					}
+					recorded[idx] = r
+					return nil
+				},
 				AppendFrame: func(bool) (uint64, error) {
 					t.Fatalf("AppendFrame fallback must not execute for eligible vectored wave")
 					return 0, nil
@@ -214,6 +224,12 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 			t.Fatalf("RegisterNativeCommandWALWave(m=%d): %v", m, err)
 		}
 		firstLSN := comps[0].(*nativePublicCommandWALCompletion).registration.assignedLSN
+		for i := 0; i < m; i++ {
+			want := backenddb.CommandWALLSNRange{First: firstLSN + uint64(i), Last: firstLSN + uint64(i)}
+			if recorded[i] != want {
+				t.Fatalf("RecordAssigned[%d] = %+v, want %+v", i, recorded[i], want)
+			}
+		}
 		recordTestAcceptedRange(t, prefix, firstLSN, firstLSN+uint64(m)-1)
 		releaseGuard()
 		unlock()
@@ -310,6 +326,289 @@ func TestRegisterPublicCommandWALNativeWave_VectoredBatchAndSparePreservation(t 
 		}
 		if _, err := fbComp2.CompleteNativeCommandWAL(nil); err != nil {
 			t.Fatalf("complete fbComp2: %v", err)
+		}
+	})
+
+	t.Run("all_relaxed_vectored_wave_uses_has_bridge_true", func(t *testing.T) {
+		opts := OptionsFor(ProfileCommandWALDurable, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 64 << 20
+		opts.ValueLog.PointerThreshold = 1 << 30
+		database, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := database.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}()
+
+		backend, err := database.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		guard, err := backend.LockPrivateCOWStagingGuard(database.txnOwner)
+		if err != nil {
+			t.Fatalf("LockPrivateCOWStagingGuard: %v", err)
+		}
+		guardReleased := false
+		releaseGuard := func() {
+			if !guardReleased {
+				guardReleased = true
+				guard.Release()
+			}
+		}
+		defer releaseGuard()
+
+		prefix, _, err := backend.PrivateCOWAcceptedPrefix(database.txnOwner)
+		if err != nil {
+			t.Fatalf("PrivateCOWAcceptedPrefix: %v", err)
+		}
+
+		const m = 8
+		comps := make([]backenddb.NativeCommandWALCompletion, m)
+		members := make([]backenddb.NativeCommandWALWaveMember, m)
+		recorded := make([]backenddb.CommandWALLSNRange, m)
+		for i := 0; i < m; i++ {
+			c, err := database.PrepareNativeCommandWAL(256, false)
+			if err != nil {
+				t.Fatalf("PrepareNativeCommandWAL[%d]: %v", i, err)
+			}
+			intent := makeKVWaveIntent(t, backend, fmt.Sprintf("rel-%02d", i), 128)
+			idx := i
+			comps[i] = c
+			members[i] = backenddb.NativeCommandWALWaveMember{
+				Completion: c,
+				Guard:      guard,
+				Intent:     intent,
+				RecordAssigned: func(r backenddb.CommandWALLSNRange, rerr error) error {
+					if rerr != nil {
+						return rerr
+					}
+					recorded[idx] = r
+					return nil
+				},
+				AppendFrame: func(bool) (uint64, error) {
+					t.Fatalf("all-relaxed wave must NOT fall back to AppendFrame")
+					return 0, nil
+				},
+			}
+		}
+		waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
+		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
+		if err != nil {
+			releaseGuard()
+			if unlock != nil {
+				unlock()
+			}
+			t.Fatalf("RegisterNativeCommandWALWave(relaxed m=%d): %v", m, err)
+		}
+		firstLSN := comps[0].(*nativePublicCommandWALCompletion).registration.assignedLSN
+		recordTestAcceptedRange(t, prefix, firstLSN, firstLSN+uint64(m)-1)
+		releaseGuard()
+		unlock()
+		if assigned != m {
+			t.Fatalf("assigned = %d, want %d", assigned, m)
+		}
+		for i := 0; i < m; i++ {
+			want := backenddb.CommandWALLSNRange{First: firstLSN + uint64(i), Last: firstLSN + uint64(i)}
+			if recorded[i] != want {
+				t.Fatalf("RecordAssigned[%d] = %+v, want %+v", i, recorded[i], want)
+			}
+			if _, cerr := comps[i].CompleteNativeCommandWAL(nil); cerr != nil {
+				t.Fatalf("CompleteNativeCommandWAL[%d]: %v", i, cerr)
+			}
+		}
+	})
+
+	t.Run("record_assigned_error_poisons_group_and_cancels_spares", func(t *testing.T) {
+		opts := OptionsFor(ProfileCommandWALDurable, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 64 << 20
+		opts.ValueLog.PointerThreshold = 1 << 30
+		database, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = database.Close() }()
+
+		backend, err := database.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		guard, err := backend.LockPrivateCOWStagingGuard(database.txnOwner)
+		if err != nil {
+			t.Fatalf("LockPrivateCOWStagingGuard: %v", err)
+		}
+		guardReleased := false
+		releaseGuard := func() {
+			if !guardReleased {
+				guardReleased = true
+				guard.Release()
+			}
+		}
+		defer releaseGuard()
+
+		prefix, _, err := backend.PrivateCOWAcceptedPrefix(database.txnOwner)
+		if err != nil {
+			t.Fatalf("PrivateCOWAcceptedPrefix: %v", err)
+		}
+
+		const m = 4
+		injected := errors.New("injected RecordAssigned failure")
+		comps := make([]backenddb.NativeCommandWALCompletion, m)
+		members := make([]backenddb.NativeCommandWALWaveMember, m)
+		calls := 0
+		for i := 0; i < m; i++ {
+			c, err := database.PrepareNativeCommandWAL(256, true)
+			if err != nil {
+				t.Fatalf("PrepareNativeCommandWAL[%d]: %v", i, err)
+			}
+			defer c.ReleaseNativeCommandWAL()
+			sp, err := prefix.ReserveAccepted(false)
+			if err != nil {
+				t.Fatalf("ReserveAccepted[%d]: %v", i, err)
+			}
+			intent := makeKVWaveIntent(t, backend, fmt.Sprintf("rec-err-%d", i), 64)
+			idx := i
+			comps[i] = c
+			members[i] = backenddb.NativeCommandWALWaveMember{
+				Completion: c,
+				Guard:      guard,
+				Intent:     intent,
+				Spare:      sp,
+				RecordAssigned: func(backenddb.CommandWALLSNRange, error) error {
+					calls++
+					if idx == 2 {
+						return injected
+					}
+					return nil
+				},
+				AppendFrame: func(bool) (uint64, error) {
+					t.Fatalf("AppendFrame must not run")
+					return 0, nil
+				},
+			}
+		}
+		waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
+		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
+		releaseGuard()
+		if unlock != nil {
+			unlock()
+		}
+		if !errors.Is(err, injected) || assigned != m {
+			t.Fatalf("expected injected RecordAssigned error with assigned=%d: assigned=%d err=%v", m, assigned, err)
+		}
+		if calls != m {
+			t.Fatalf("RecordAssigned calls = %d, want %d (must record every assigned member)", calls, m)
+		}
+		for i := range members {
+			if members[i].Spare.Valid() {
+				t.Fatalf("members[%d].Spare still valid after post-assign RecordAssigned error", i)
+			}
+		}
+		database.commandWALGroupCommit.mu.Lock()
+		termErr := database.commandWALGroupCommit.terminalErr
+		database.commandWALGroupCommit.mu.Unlock()
+		if !errors.Is(termErr, injected) {
+			t.Fatalf("group.terminalErr = %v, want %v", termErr, injected)
+		}
+		for i, c := range comps {
+			res, cerr := c.CompleteNativeCommandWAL(nil)
+			if cerr == nil || res.PhysicalCompleted {
+				t.Fatalf("member %d expected fail-closed error, got res=%+v err=%v", i, res, cerr)
+			}
+		}
+	})
+
+	t.Run("cross_db_guard_rejected_fail_closed", func(t *testing.T) {
+		opts1 := OptionsFor(ProfileCommandWALDurable, t.TempDir())
+		opts1.MemtableMode = "cow_btree"
+		opts1.FlushThreshold = 64 << 20
+		opts1.ValueLog.PointerThreshold = 1 << 30
+		db1, err := Open(opts1)
+		if err != nil {
+			t.Fatalf("Open db1: %v", err)
+		}
+		defer func() { _ = db1.Close() }()
+
+		opts2 := OptionsFor(ProfileCommandWALDurable, t.TempDir())
+		opts2.MemtableMode = "cow_btree"
+		opts2.FlushThreshold = 64 << 20
+		opts2.ValueLog.PointerThreshold = 1 << 30
+		db2, err := Open(opts2)
+		if err != nil {
+			t.Fatalf("Open db2: %v", err)
+		}
+		defer func() { _ = db2.Close() }()
+
+		b1, err := db1.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("db1 NativeSemanticBackend: %v", err)
+		}
+		b2, err := db2.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("db2 NativeSemanticBackend: %v", err)
+		}
+		guard2, err := b2.LockPrivateCOWStagingGuard(db2.txnOwner)
+		if err != nil {
+			t.Fatalf("db2 LockPrivateCOWStagingGuard: %v", err)
+		}
+		defer guard2.Release()
+
+		prefix1, _, err := b1.PrivateCOWAcceptedPrefix(db1.txnOwner)
+		if err != nil {
+			t.Fatalf("db1 PrivateCOWAcceptedPrefix: %v", err)
+		}
+		next1Before := b1.CommandWALNextLSN()
+		next2Before := b2.CommandWALNextLSN()
+
+		const m = 2
+		comps := make([]backenddb.NativeCommandWALCompletion, m)
+		members := make([]backenddb.NativeCommandWALWaveMember, m)
+		for i := 0; i < m; i++ {
+			c, err := db1.PrepareNativeCommandWAL(256, true)
+			if err != nil {
+				t.Fatalf("PrepareNativeCommandWAL[%d]: %v", i, err)
+			}
+			defer c.ReleaseNativeCommandWAL()
+			sp, err := prefix1.ReserveAccepted(false)
+			if err != nil {
+				t.Fatalf("ReserveAccepted[%d]: %v", i, err)
+			}
+			intent := makeKVWaveIntent(t, b1, fmt.Sprintf("xdb-%d", i), 64)
+			comps[i] = c
+			members[i] = backenddb.NativeCommandWALWaveMember{
+				Completion: c,
+				Guard:      guard2,
+				Intent:     intent,
+				Spare:      sp,
+				AppendFrame: func(bool) (uint64, error) {
+					t.Fatalf("AppendFrame must not run on cross-DB guard mismatch")
+					return 0, nil
+				},
+			}
+		}
+
+		waveComp := comps[0].(backenddb.NativeCommandWALWaveCompletion)
+		assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members)
+		if unlock != nil {
+			unlock()
+		}
+		if !errors.Is(err, backenddb.ErrCommandWALRejected) || assigned != 0 {
+			t.Fatalf("cross-DB guard expected ErrCommandWALRejected with assigned=0: assigned=%d err=%v", assigned, err)
+		}
+		if b1.CommandWALNextLSN() != next1Before || b2.CommandWALNextLSN() != next2Before {
+			t.Fatalf("cross-DB guard advanced LSNs: db1 %d->%d db2 %d->%d", next1Before, b1.CommandWALNextLSN(), next2Before, b2.CommandWALNextLSN())
+		}
+		for i := range members {
+			if !members[i].Spare.Valid() {
+				t.Fatalf("members[%d].Spare unexpectedly consumed on cross-DB guard reject", i)
+			}
+			if cerr := members[i].Spare.CancelAccepted(); cerr != nil {
+				t.Fatalf("cancel spare[%d]: %v", i, cerr)
+			}
 		}
 	})
 }

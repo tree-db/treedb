@@ -197,6 +197,7 @@ func (guard *CommandWALStagingGuardV1) AppendNativeWaveParticipants(
 				intents[i].inner.staged = true
 			}
 		}
+		db.observeCommandWALAppendWave(intents, res.AssignedCount)
 	}
 	if err != nil {
 		if res.AssignedCount > 0 {
@@ -204,12 +205,53 @@ func (guard *CommandWALStagingGuardV1) AppendNativeWaveParticipants(
 		}
 		return CommandWALLSNRange{First: res.FirstLSN, Last: res.LastLSN}, res.AssignedCount, err
 	}
-	db.observeCommandWALAppend(commandWALAppendStatsIntent, 0)
 	if hasBridge && syncOrCapturedDurable {
 		commandWALStoreMax(&db.commandWALDurableMarkerLSN, res.LastLSN)
 	}
-	if !hasBridge {
-		db.observeCommandWALAccepted(res.LastLSN)
+	if res.AssignedCount > 0 && res.LastLSN != 0 {
+		db.commandWALLiveAccepted.Add(uint64(res.AssignedCount))
+		commandWALStoreMax(&db.commandWALLiveAcceptedMax, res.LastLSN)
 	}
 	return CommandWALLSNRange{First: res.FirstLSN, Last: res.LastLSN}, res.AssignedCount, nil
+}
+
+// observeCommandWALAppendWave accounts per-frame append counts once per bucket,
+// matching single-frame appendCommandWALIntentWithTiming path classification.
+func (db *DB) observeCommandWALAppendWave(intents []*CommandWALIntent, count int) {
+	if db == nil || count <= 0 {
+		return
+	}
+	var pointCnt, payloadCnt, entryScanCnt, intentCnt uint64
+	for i := 0; i < count && i < len(intents); i++ {
+		in := &intents[i].inner
+		path := commandWALAppendStatsIntent
+		if in.statsPathSet {
+			path = in.statsPath
+		} else if in.trustedPayload {
+			path = commandWALAppendStatsPayload
+		}
+		switch path {
+		case commandWALAppendStatsPoint:
+			pointCnt++
+		case commandWALAppendStatsPayload:
+			payloadCnt++
+		case commandWALAppendStatsEntryScan:
+			entryScanCnt++
+		case commandWALAppendStatsIntent:
+			intentCnt++
+		}
+	}
+	db.commandWALAppendCount.Add(uint64(count))
+	if pointCnt > 0 {
+		db.commandWALAppendPointCount.Add(pointCnt)
+	}
+	if payloadCnt > 0 {
+		db.commandWALAppendPayloadCount.Add(payloadCnt)
+	}
+	if entryScanCnt > 0 {
+		db.commandWALAppendEntryScanCount.Add(entryScanCnt)
+	}
+	if intentCnt > 0 {
+		db.commandWALAppendIntentCount.Add(intentCnt)
+	}
 }

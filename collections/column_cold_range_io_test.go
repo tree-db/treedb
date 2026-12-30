@@ -618,9 +618,9 @@ func TestColdProjectedScanCorruptionFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LayoutContractSection: %v", err)
 		}
-		contract, err := typedcolumn.DecodeColumnPartLayoutContract(img.Bytes[contractSec.Offset : contractSec.Offset+contractSec.Length])
+		contract, err := typedcolumn.DecodeColumnPartLayoutContractImageSection(contractSec, img.Bytes[contractSec.Offset:contractSec.Offset+contractSec.Length])
 		if err != nil {
-			t.Fatalf("DecodeColumnPartLayoutContract: %v", err)
+			t.Fatalf("DecodeColumnPartLayoutContractImageSection: %v", err)
 		}
 		smallTagContract, ok := contract.Column("small_tag")
 		if !ok || smallTagContract.DictionarySection.Length == 0 {
@@ -1113,9 +1113,9 @@ func dictContractV3InspectFirstPart(t *testing.T, col *Collection, d *backenddb.
 	if err != nil {
 		t.Fatalf("LayoutContractSection: %v", err)
 	}
-	contract, err := typedcolumn.DecodeColumnPartLayoutContract(raw[contractSec.Offset : contractSec.Offset+contractSec.Length])
+	contract, err := typedcolumn.DecodeColumnPartLayoutContractImageSection(contractSec, raw[contractSec.Offset:contractSec.Offset+contractSec.Length])
 	if err != nil {
-		t.Fatalf("DecodeColumnPartLayoutContract: %v", err)
+		t.Fatalf("DecodeColumnPartLayoutContractImageSection: %v", err)
 	}
 	return ref, img, contract
 }
@@ -1350,7 +1350,11 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LayoutContractSection: %v", err)
 		}
-		baseLC, err := parseColumnPartLayoutChecksumsFast(img.Bytes[contractSec.Offset : contractSec.Offset+contractSec.Length])
+		contractBytes, err := typedcolumn.DecompressColumnPartLayoutContractSection(contractSec, img.Bytes[contractSec.Offset:contractSec.Offset+contractSec.Length])
+		if err != nil {
+			t.Fatalf("DecompressColumnPartLayoutContractSection: %v", err)
+		}
+		baseLC, err := parseColumnPartLayoutChecksumsFast(contractBytes)
 		if err != nil {
 			t.Fatalf("parseColumnPartLayoutChecksumsFast: %v", err)
 		}
@@ -1521,7 +1525,11 @@ func TestColdPerColumnDictContractV3ReductionAndFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LayoutContractSection: %v", err)
 		}
-		lc, err := parseColumnPartLayoutChecksumsFast(img.Bytes[contractSec.Offset : contractSec.Offset+contractSec.Length])
+		contractBytes, err := typedcolumn.DecompressColumnPartLayoutContractSection(contractSec, img.Bytes[contractSec.Offset:contractSec.Offset+contractSec.Length])
+		if err != nil {
+			t.Fatalf("DecompressColumnPartLayoutContractSection: %v", err)
+		}
+		lc, err := parseColumnPartLayoutChecksumsFast(contractBytes)
 		if err != nil {
 			t.Fatalf("parseColumnPartLayoutChecksumsFast: %v", err)
 		}

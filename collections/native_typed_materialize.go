@@ -1628,10 +1628,10 @@ func nativeTypedReadCapacity(meta CollectionMeta, snapshot *backenddb.Snapshot, 
 type nativeTypedFamilyReadShape struct {
 	decodedBytes    uint64
 	dictionarySlots uint64
-	// The graph projection uses scan-only typed decoding: metadata sections are
-	// validated as stored bytes but never decompressed. A data section can still
-	// require the original fixed ZSTD decoder; other read callers ignore this flag.
+	// Reserve the original fixed ZSTD decoder whenever a captured column-data
+	// section or a metadata section decoded by projection/certification uses ZSTD.
 	columnDataZSTD bool
+	metadataZSTD   bool
 }
 
 func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snapshot, root uint64, rootDir string, shape *nativeTypedFamilyReadShape, admit func(uint64) error, selected ...columnManifestRecord) (extra, typedJSON uint64, err error) {
@@ -1762,8 +1762,18 @@ func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snap
 					return e
 				}
 				if shape != nil {
-					if section.Kind == typedcolumn.ColumnPartImageSectionColumnData && section.Compression == typedcolumn.CompressionZSTD {
-						shape.columnDataZSTD = true
+					if section.Compression == typedcolumn.CompressionZSTD {
+						switch section.Kind {
+						case typedcolumn.ColumnPartImageSectionColumnData:
+							shape.columnDataZSTD = true
+						case typedcolumn.ColumnPartImageSectionDescriptor,
+							typedcolumn.ColumnPartImageSectionSortKeyMarks,
+							typedcolumn.ColumnPartImageSectionColumnStats,
+							typedcolumn.ColumnPartImageSectionLayoutContract,
+							typedcolumn.ColumnPartImageSectionRowLocators,
+							typedcolumn.ColumnPartImageSectionPruningMetadata:
+							shape.metadataZSTD = true
+						}
 					}
 					if e = nativeTypedCheckedAdd(&shape.decodedBytes, n); e != nil {
 						return e

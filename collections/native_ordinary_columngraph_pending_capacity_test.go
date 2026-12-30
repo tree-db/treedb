@@ -156,17 +156,19 @@ func TestNativeOrdinaryColumnGraphImmediateRebuildDefaultCapacity(t *testing.T) 
 }
 
 // Exercise the maintained producer and its actual emitted image, rather than
-// asserting a hand-written codec table alone. Metadata-only ZSTD is skipped by
-// the graph projection; column-data codecs come from the actual definitions.
+// asserting a hand-written codec table alone. Dictionary-only ZSTD is skipped
+// by the graph projection, while section-level ZSTD can compress descriptor,
+// sort-key-mark, stats, and layout-contract metadata sections consumed by
+// projection/certification.
 func TestNativeOrdinaryColumnGraphPendingSourceCodecConcreteImage(t *testing.T) {
 	for _, tc := range []struct {
 		name, section, dictionary string
-		wantDecoder               bool
+		wantDecoder, wantDataZSTD bool
 	}{
 		{name: "default"},
 		{name: "raw_metadata_zstd_dictionary", section: "none", dictionary: "zstd"},
 		{name: "lz4_metadata", section: "lz4"},
-		{name: "zstd_metadata", section: "zstd"},
+		{name: "zstd_metadata", section: "zstd", wantDecoder: true, wantDataZSTD: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearNativeOrdinaryPendingGraphCodecEnv(t)
@@ -214,8 +216,8 @@ func TestNativeOrdinaryColumnGraphPendingSourceCodecConcreteImage(t *testing.T) 
 				dataZSTD = dataZSTD || section.Kind == typedcolumn.ColumnPartImageSectionColumnData && section.Compression == typedcolumn.CompressionZSTD
 				metadataZSTD = metadataZSTD || section.Kind == typedcolumn.ColumnPartImageSectionDictionaries && section.Compression == typedcolumn.CompressionZSTD && section.Length < section.RawBytes
 			}
-			if dataZSTD != tc.wantDecoder {
-				t.Fatalf("maintained output ZSTD data=%t want=%t", dataZSTD, tc.wantDecoder)
+			if dataZSTD != tc.wantDataZSTD {
+				t.Fatalf("maintained output ZSTD data=%t want=%t", dataZSTD, tc.wantDataZSTD)
 			}
 			if tc.dictionary == "zstd" && !metadataZSTD {
 				t.Fatal("fixture did not emit the required compressed dictionary witness")

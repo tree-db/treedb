@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from typing import Iterable
 
 
@@ -62,7 +63,7 @@ class PackagePlan:
 
 
 def _is_go_test_name(name: str) -> bool:
-    """Follow Go testing rules: TestXxx where char after 'Test' is not Unicode lowercase.
+    """Follow Go testing rules: TestXxx where char after 'Test' is not Unicode category Ll (`unicode.IsLower`).
 
     Note: `TestMain(m *testing.M)` is excluded by `_is_single_testing_t_param`,
     whereas `TestMain(t *testing.T)` is a normal runnable test in `go test`.
@@ -72,7 +73,7 @@ def _is_go_test_name(name: str) -> bool:
     if len(name) == 4:
         return True
     ch = name[4]
-    return not ch.islower()
+    return unicodedata.category(ch) != "Ll"
 
 
 def tokenize_go(source: str) -> list[tuple[str, str, int, int]]:

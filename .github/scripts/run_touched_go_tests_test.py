@@ -811,18 +811,21 @@ func TestMain(m *M) {
             self.assertEqual(plans[0].tests, ["TestLegacy"])
 
     def test_unicode_lowercase_empty_result_list_and_invalid_import_not_skipped(self) -> None:
-        # Unicode lowercase after `Test` is NOT a runnable test in Go (`unicode.IsLower`).
+        # Unicode category Ll (`unicode.IsLower`) after `Test` is NOT a runnable test
+        # in Go (e.g. `Testé`), whereas non-Ll letters like `Testª` (U+00AA, Lo) ARE
+        # runnable even though Python `str.islower()` returns True.
         # An empty result list `()` before `{` IS a runnable test in Go.
         src = '''package sample
 
 import "testing"
 
 func Testé(t *testing.T) {}
+func Testª(t *testing.T) {}
 func TestEmptyResults(t *testing.T) () { t.Fatal("must run and fail") }
 '''
         self.assertEqual(
             [s.name for s in run_touched_go_tests.parse_go_test_functions(src)],
-            ["TestEmptyResults"],
+            ["Testª", "TestEmptyResults"],
         )
         # Verify empty-result-list test is actually executed (not compile-only) and
         # runs to its t.Fatal failure (keep Testé out of the executed Go package so

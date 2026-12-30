@@ -631,7 +631,7 @@ func parseUint32PFORHeaderCardinality(raw []byte, rows int) (uint32, error) {
 	if len(raw) < uint32PFORHeaderBytes {
 		return 0, errUint32PFORTruncatedHeader()
 	}
-	if raw[0] != uint32PFORVersion {
+	if !isValidUint32PFORVersion(raw[0]) {
 		return 0, errUint32PFORInvalidVersion(raw[0])
 	}
 	cardinality := binary.LittleEndian.Uint32(raw[1:5])
@@ -645,6 +645,12 @@ func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
 	cardinality, err := parseUint32PFORHeaderCardinality(raw, rows)
 	if err != nil {
 		return 0, err
+	}
+	if raw[0] == uint32PFORVersionV2 {
+		if err := validateUint32PFORV2Chunks(raw, uint32PFORHeaderBytes, rows, cardinality); err != nil {
+			return 0, err
+		}
+		return cardinality, nil
 	}
 	var chunkScratch [pforChunkSize]uint32
 	pos := uint32PFORHeaderBytes

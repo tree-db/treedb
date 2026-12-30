@@ -235,7 +235,7 @@ func TestInt64RLEFailClosedCorruptInputs(t *testing.T) {
 		{name: "empty_payload_nonzero_rows", raw: nil, rows: 1},
 		{name: "empty_payload_zero_rows", raw: nil, rows: 0},
 		{name: "bad_version_0", raw: []byte{0, 0}, rows: 0},
-		{name: "bad_version_2", raw: append([]byte{2}, valid[1:]...), rows: 6},
+		{name: "bad_version_3", raw: append([]byte{3}, valid[1:]...), rows: 6},
 		{name: "truncated_run_count", raw: []byte{1, 0x80}, rows: 1},
 		{name: "overflow_run_count", raw: []byte{1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02}, rows: 1},
 		{name: "run_count_zero_with_rows_gt_0", raw: []byte{1, 0}, rows: 4},

@@ -2289,7 +2289,7 @@ func parseLowCardinalityHeaderCardinality(encoding Encoding, raw []byte, rows in
 		if len(raw) < uint32PFORHeaderBytes {
 			return 0, errUint32PFORTruncatedHeader()
 		}
-		if raw[0] != uint32PFORVersion {
+		if !isValidUint32PFORVersion(raw[0]) {
 			return 0, errUint32PFORInvalidVersion(raw[0])
 		}
 		cardinality := binary.LittleEndian.Uint32(raw[1:5])

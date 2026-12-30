@@ -2041,7 +2041,10 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 		return err
 	}
 	if len(metaFiles) == 0 {
-		return errors.New("objstore: snapshot source has no metadata files")
+		if swapErr := checkNoUnfinishedIndexSwap(srcDir); swapErr != nil {
+			return swapErr
+		}
+		return fmt.Errorf("%w: snapshot source has no metadata files", errSnapshotSourceChanged)
 	}
 	hasIndex := false
 	for _, rel := range metaFiles {
@@ -2051,7 +2054,10 @@ func populateSnapshotStageOnceInRootWithHookAndSharedBudget(ctx context.Context,
 		}
 	}
 	if !hasIndex {
-		return errors.New("objstore: snapshot source is missing index.db")
+		if swapErr := checkNoUnfinishedIndexSwap(srcDir); swapErr != nil {
+			return swapErr
+		}
+		return fmt.Errorf("%w: snapshot source is missing index.db", errSnapshotSourceChanged)
 	}
 
 	if budget != nil && budget.max > 0 {

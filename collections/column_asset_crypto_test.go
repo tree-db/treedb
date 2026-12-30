@@ -5632,3 +5632,92 @@ func TestQueryReadyAutoDeltaChainUsesCapturedWritePolicyAcrossLiveChange(t *test
 		t.Fatalf("expected delta written under captured encrypted policy to decrypt with fc, got len=%d encrypted=%t err=%v", len(plain), encWithKey, err)
 	}
 }
+
+func TestColumnAssetRewriteUsesCapturedWriteModeAcrossPostCopyPolicyChange(t *testing.T) {
+	t.Run("plaintext_to_encrypted_survives_cipher_unregister_before_remap", func(t *testing.T) {
+		rw, mgr, col := setupPlaintextQueryReadyTestCollection(t)
+		defer func() {
+			_ = mgr.Close()
+			_ = rw.Close()
+		}()
+
+		fc := testTCAFrameCipher(t, 221, 0xd1)
+		RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+		regActive := true
+		defer func() {
+			if regActive {
+				UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+			}
+		}()
+
+		// Rewrite plaintext refs into encrypted refs, then unregister the
+		// explicit cipher AFTER copy completes and BEFORE manifest remapping.
+		// Manifest patching must still use captured wroteEncrypted=true.
+		stats, err := col.columnAssetRewriteWithOptions(context.Background(), columnAssetRewriteOptions{
+			ColumnAssetRewriteOptions: ColumnAssetRewriteOptions{ForceRewriteAll: true},
+			afterPrePublishHookForTest: func() error {
+				UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+				regActive = false
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("columnAssetRewriteWithOptions(plaintext->encrypted with post-copy unregister): %v", err)
+		}
+		if stats.RefsRemapped == 0 || len(stats.RemappedRefs) == 0 {
+			t.Fatalf("expected remapped refs, got %+v", stats)
+		}
+		for i, newRef := range stats.RemappedRefs {
+			oldRef := stats.SupersededRefs[i]
+			if newRef.Length != oldRef.Length+columnAssetEncryptedOverhead {
+				t.Fatalf("ref[%d] expected encrypted length %d, got %d", i, oldRef.Length+columnAssetEncryptedOverhead, newRef.Length)
+			}
+			if !columnAssetIsEncryptedOnDisk(rw.ColumnAssetRootDir(), newRef) {
+				t.Fatalf("ref[%d] expected encrypted asset on disk: %+v", i, newRef)
+			}
+		}
+	})
+
+	t.Run("plaintext_to_plaintext_survives_cipher_register_before_remap", func(t *testing.T) {
+		rw, mgr, col := setupPlaintextQueryReadyTestCollection(t)
+		defer func() {
+			_ = mgr.Close()
+			_ = rw.Close()
+		}()
+
+		fc := testTCAFrameCipher(t, 222, 0xd2)
+		regActive := false
+		defer func() {
+			if regActive {
+				UnregisterColumnAssetCipher(rw.ColumnAssetRootDir())
+			}
+		}()
+
+		// Rewrite plaintext refs into plaintext refs, then register an explicit
+		// cipher AFTER copy completes and BEFORE manifest remapping. Manifest
+		// patching must still use captured wroteEncrypted=false.
+		stats, err := col.columnAssetRewriteWithOptions(context.Background(), columnAssetRewriteOptions{
+			ColumnAssetRewriteOptions: ColumnAssetRewriteOptions{ForceRewriteAll: true},
+			afterPrePublishHookForTest: func() error {
+				RegisterColumnAssetCipher(rw.ColumnAssetRootDir(), fc)
+				regActive = true
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("columnAssetRewriteWithOptions(plaintext->plaintext with post-copy register): %v", err)
+		}
+		if stats.RefsRemapped == 0 || len(stats.RemappedRefs) == 0 {
+			t.Fatalf("expected remapped refs, got %+v", stats)
+		}
+		for i, newRef := range stats.RemappedRefs {
+			oldRef := stats.SupersededRefs[i]
+			if newRef.Length != oldRef.Length {
+				t.Fatalf("ref[%d] expected plaintext length %d, got %d", i, oldRef.Length, newRef.Length)
+			}
+			if columnAssetIsEncryptedOnDisk(rw.ColumnAssetRootDir(), newRef) {
+				t.Fatalf("ref[%d] expected plaintext asset on disk: %+v", i, newRef)
+			}
+		}
+	})
+}

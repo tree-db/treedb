@@ -2177,3 +2177,63 @@ func TestStageSnapshot_PermanentCopyWriteErrorNotRetriedOrMaskedByBudget(t *test
 		t.Fatalf("permanent ENOSPC error was masked by ErrStagingBudgetExceeded: %v", err)
 	}
 }
+
+func TestStageSnapshot_RetriesWhenIndexDBMomentarilyMissingDuringOnlineSwap(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	indexPath := filepath.Join(dbDir, "index.db")
+	savedIndex := filepath.Join(base, "index.db.hidden")
+	attempts := 0
+	hidden := false
+	origAttemptHook := liveSnapshotStageAttemptHook
+	liveSnapshotStageAttemptHook = func(attempt int) func() {
+		attempts++
+		if attempt == 0 && !hidden {
+			if err := os.Rename(indexPath, savedIndex); err != nil {
+				t.Errorf("hide index.db on attempt 0: %v", err)
+			} else {
+				hidden = true
+			}
+		} else if attempt == 1 && hidden {
+			if err := os.Rename(savedIndex, indexPath); err != nil {
+				t.Errorf("restore index.db on attempt 1: %v", err)
+			} else {
+				hidden = false
+			}
+		}
+		return nil
+	}
+	t.Cleanup(func() {
+		liveSnapshotStageAttemptHook = origAttemptHook
+		if hidden {
+			_ = os.Rename(savedIndex, indexPath)
+		}
+	})
+
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB:      d,
+	})
+	if err != nil {
+		t.Fatalf("expected live StageSnapshotDir to retry after momentary missing index.db, got %v", err)
+	}
+	defer cleanup()
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (miss then retry success), got %d", attempts)
+	}
+	if _, statErr := os.Stat(filepath.Join(staged, "index.db")); statErr != nil {
+		t.Fatalf("expected staged index.db present after retry, stat err=%v", statErr)
+	}
+}

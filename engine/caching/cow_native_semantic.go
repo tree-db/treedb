@@ -555,6 +555,28 @@ func (b *Batch) releaseNativePublication() error {
 	return closeErr
 }
 
+// releaseInstalledStandaloneOpening detaches and releases the standalone
+// transaction's opening snapshot cut (and any lingering native publication
+// owner) strictly after logical cut installation has succeeded and MVCC
+// BeforeDurableWait callbacks have returned, so physical WAL fdatasync waits
+// and exact-seal waits do not pin superseded semanticRootSet cuts.
+// Callers MUST invoke this only when b.COWReceipt().LogicalInstalled is true.
+func (b *Batch) releaseInstalledStandaloneOpening() error {
+	if b == nil || b.cowState == nil {
+		return nil
+	}
+	var err error
+	if b.cowState.native != nil {
+		err = b.releaseNativePublication()
+	}
+	if txn := b.cowState.txn; txn != nil && txn.snap != nil && (txn.cow == nil || txn.cow.iterators == nil) {
+		snap := txn.snap
+		txn.snap = nil
+		err = joinCOWCleanupError(err, snap.Close())
+	}
+	return err
+}
+
 // parkAssignedNative transfers the SAME original adapter to its prebound FIFO
 // entry. Original raw rollback drains after gates end while opening still holds
 // the physical basis. Only actual failed rollback retains that original owner;
@@ -782,10 +804,15 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		receipt := b.COWReceipt()
 		result.LogicalInstalled, result.LogicalSequence = receipt.LogicalInstalled, receipt.LogicalSeq
 		result.OnlyPointConflict = receipt.OnlyPointConflict
+		var openingReleaseErr error
+		if receipt.LogicalInstalled && sealed == nil {
+			openingReleaseErr = b.releaseInstalledStandaloneOpening()
+		}
 		if err == nil && sealed != nil {
 			result.Seal = sealed.Receipt()
 			err = result.Seal.Wait(context.Background())
 		}
+		err = joinCOWCleanupError(err, openingReleaseErr)
 		return result, err
 	}
 	if !db.externalCommandWAL {
@@ -897,6 +924,16 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		native.BeforeDurableWait = nil
 		fn()
 	}
+	// Exact-seal commits join the semantic cleanup frontier via
+	// checkpointCOWPressure below; releasing opening beforehand would enqueue
+	// tx.snap's destructor into that same frontier and self-deadlock if its
+	// NotifyError waits for the exact-seal commit to return. Non-exact-seal
+	// commits (normal durable OLTP) release opening before fdatasync wait.
+	exactSeal := intent.RequestsExactSeal()
+	var openingReleaseErr error
+	if !exactSeal && b.COWReceipt().LogicalInstalled {
+		openingReleaseErr = b.releaseInstalledStandaloneOpening()
+	}
 	if r.completion != nil {
 		r.result, err = r.completion.CompleteNativeCommandWAL(err)
 		r.completion = nil
@@ -911,13 +948,15 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 	if err == nil {
 		backend.ObserveNativeInstalledForTest(intent, result)
 	}
-	if err == nil && intent.RequestsExactSeal() {
+	if err == nil && exactSeal {
 		err = db.checkpointCOWPressure(context.Background(), nil) // all producer/raw/teardown progress gates have ended
 		if err == nil {
+			openingReleaseErr = b.releaseInstalledStandaloneOpening()
 			result.Seal = intent.ExactSealedReceipt()
 			err = result.Seal.Wait(context.Background())
 		}
 	}
+	err = joinCOWCleanupError(err, openingReleaseErr)
 	return result, err
 }
 

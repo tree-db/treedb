@@ -532,8 +532,10 @@ type cowCache struct {
 	handoff                                                                                        *cowFlushHandoff // serialized by the existing flush coordinator
 	semanticMu                                                                                     sync.Mutex
 	semanticCond                                                                                   sync.Cond
-	semanticEnqueued, semanticCompleted                                                            uint64
+	semanticEnqueued                                                                               uint64
+	semanticCompleted                                                                              atomic.Uint64
 	semanticWaiters                                                                                int
+	semanticWaitersAtomic                                                                          atomic.Int32
 	nativePressureMu                                                                               sync.Mutex // only before a native producer captures its opening
 	nativePressureState                                                                            cowNativePressureState
 	nativeProjectedRefusals                                                                        atomic.Uint64
@@ -541,6 +543,7 @@ type cowCache struct {
 	reservationDrainFloor                                                                          atomic.Uint64
 	nativePressureRemembered                                                                       bool
 	semanticHead, semanticTail, semanticFailed                                                     *rootpublication.SemanticCleanup
+	semanticTerminalErr                                                                            error
 	semanticRunning, semanticStopped, closeCleanupDone                                             bool
 	semanticWakePending                                                                            atomic.Bool
 	flushWake                                                                                      chan struct{}

@@ -1297,6 +1297,47 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 			t.Fatalf("expected 1 recovered frame (LSN=1), got %d frames", len(frames))
 		}
 	})
+
+	t.Run("pending_record_ends_retired_across_auto_flushes_and_direct_flush", func(t *testing.T) {
+		if !NativeWritevSupported() {
+			return
+		}
+		dir := t.TempDir()
+		j := openStreamCommandJournalForTest(t, dir, CommandJournalOptions{BufferSize: 4096})
+		defer func() { _ = j.Close() }()
+
+		const totalAppends = 64
+		item := makeWaveTestItems(t, 1, 256, CommandDurabilityRelaxed)[0]
+		for i := 0; i < totalAppends; i++ {
+			env := item.Env
+			env.LSN = uint64(i + 1)
+			if err := j.writer.AppendCommandV2(env); err != nil {
+				t.Fatalf("AppendCommandV2[%d]: %v", i, err)
+			}
+		}
+		if got := len(j.writer.pendingRecordEnds); got >= totalAppends/2 {
+			t.Fatalf("pendingRecordEnds grew unbounded across auto-flushes: len=%d totalAppends=%d", got, totalAppends)
+		}
+		if j.writer.lastCompleteRecordEnd == 0 {
+			t.Fatal("expected lastCompleteRecordEnd to advance across auto-flushes")
+		}
+		// Trigger a direct write path flush and confirm pendingRecordEnds clears.
+		bigPayload := makeWaveTestPayload(t, totalAppends+1, directCommandPayloadMinLen+64)
+		if err := j.writer.AppendCommandV2(CommandEnvelope{
+			Version:         CommandFrameVersionV2,
+			DurabilityClass: CommandDurabilityRelaxed,
+			LSN:             totalAppends + 1,
+			Kind:            CommandKindRawKVBatch,
+			Scope:           CommandScopeRawKV,
+			PayloadFormat:   PayloadFormatRawKVBatchV1,
+			Payload:         bigPayload,
+		}); err != nil {
+			t.Fatalf("AppendCommandV2(direct): %v", err)
+		}
+		if got := len(j.writer.pendingRecordEnds); got != 0 {
+			t.Fatalf("expected pendingRecordEnds cleared after direct flush, got len=%d", got)
+		}
+	})
 }
 
 type failOnWriteFileSink struct {

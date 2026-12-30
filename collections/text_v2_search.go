@@ -623,6 +623,11 @@ func (t *textV2SearchTopK) addCandidateHeap(
 	var incomingBuf [64]byte
 	var detachedR textV2TopCandidateResolver
 	if r != nil && r.hasIncoming && r.incomingDocMap.known == "" && len(r.incomingDocMap.inverse) > 0 {
+		if len(r.incomingDocMap.inverse) > len(incomingBuf) && r.catalog != nil && r.catalog.nativeText != nil {
+			if err := r.catalog.nativeText.admitTopCandidateID(uint64(len(r.incomingDocMap.inverse))); err != nil {
+				return -1, false, false, err
+			}
+		}
 		detachedR = *r
 		detachedR.incomingDocMap.inverse = append(incomingBuf[:0], r.incomingDocMap.inverse...)
 		r = &detachedR
@@ -646,6 +651,11 @@ func (t *textV2SearchTopK) addCandidateHeap(
 		if hasIncomingDocMap && incomingDocMap.known == "" && len(incomingDocMap.inverse) > 0 && r != nil && !worst.hasID() {
 			// Copy out of the recyclable 4-slot docmap arena before r.resolve(worst)
 			// can evict that block and overwrite its backing bytes.
+			if len(incomingDocMap.inverse) > 64 && r.catalog != nil && r.catalog.nativeText != nil {
+				if err := r.catalog.nativeText.admitTopCandidateID(uint64(len(incomingDocMap.inverse))); err != nil {
+					return -1, false, false, err
+				}
+			}
 			var incomingBuf [64]byte
 			incomingDocMap.inverse = append(incomingBuf[:0], incomingDocMap.inverse...)
 		}
@@ -3487,7 +3497,10 @@ func textV2BM25FSaturate(idf, combinedTF float64) float64 {
 	num := combinedTF * (textSearchBM25K1 + 1)
 	den := combinedTF + textSearchBM25K1
 	if math.IsInf(num, 1) || math.IsInf(den, 1) {
-		return idf * (textSearchBM25K1 + 1)
+		// Return one ULP above the theoretical limit so an overflowing upper
+		// bound is strictly conservative relative to a finite multiply-then-divide
+		// score that rounds up by one ULP.
+		return math.Nextafter(idf*(textSearchBM25K1+1), math.Inf(1))
 	}
 	return idf * (num / den)
 }

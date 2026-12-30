@@ -518,12 +518,17 @@ func TestTextV2FlatNormBlockPromoteLen32PreservesCurrentEntry(t *testing.T) {
 
 func TestTextV2BM25FSaturateOverflowAndNaNPruningGuard(t *testing.T) {
 	var idf float64 = 1.5
-	wantMax := idf * (textSearchBM25K1 + 1)
+	wantMax := math.Nextafter(idf*(textSearchBM25K1+1), math.Inf(1))
 	if got := textV2BM25FSaturate(idf, math.MaxFloat64); got != wantMax || math.IsNaN(got) || math.IsInf(got, 0) {
 		t.Fatalf("saturate(MaxFloat64) = %v, want %v", got, wantMax)
 	}
 	if got := textV2BM25FSaturate(idf, math.Inf(1)); got != wantMax || math.IsNaN(got) {
 		t.Fatalf("saturate(+Inf) = %v, want %v", got, wantMax)
+	}
+	// Overflow upper bound must stay >= a lower finite TF score that rounds 1 ULP high.
+	lowTF := math.Ldexp(1.875+13*0x1p-52, 1021)
+	if lo, hi := textV2BM25FSaturate(1, lowTF), textV2BM25FSaturate(1, 4*lowTF); hi < lo {
+		t.Fatalf("overflow bound %v < finite score %v", hi, lo)
 	}
 	if got := textV2BM25FSaturate(idf, math.NaN()); got != 0 {
 		t.Fatalf("saturate(NaN) = %v, want 0", got)

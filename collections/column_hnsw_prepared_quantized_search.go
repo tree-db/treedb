@@ -120,6 +120,37 @@ func collectionScalarU8PreparedTraversalPackForReader(reader *columnVectorGraphP
 	}
 }
 
+func resolveQuantizedPreparedAllowedOrdinals(opts columnVectorGraphNativeSearchOptions, rowCount int) (allowedBitmap []uint64, hasAllowed bool, empty bool, err error) {
+	allowedBitmap = opts.AllowedOrdinals
+	hasAllowed = opts.HasAllowedOrdinals
+	if !opts.HasCandidateRows {
+		return allowedBitmap, hasAllowed, false, nil
+	}
+	candidateRows, hasCandidateRows, err := columnVectorGraphSearchCandidateRows(opts, rowCount)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if !hasCandidateRows {
+		return allowedBitmap, hasAllowed, false, nil
+	}
+	if candidateRows.IsEmpty() {
+		return nil, false, true, nil
+	}
+	words := (rowCount + 63) >> 6
+	candBitmap := make([]uint64, words)
+	var hits int
+	for row := 0; row < rowCount; row++ {
+		if candidateRows.Contains(row) && (!hasAllowed || onlineBitsetContains(allowedBitmap, row)) {
+			candBitmap[row>>6] |= uint64(1) << (uint(row) & 63)
+			hits++
+		}
+	}
+	if hits == 0 {
+		return nil, false, true, nil
+	}
+	return candBitmap, true, false, nil
+}
+
 func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTraversal(pack *columnHNSWSearchPackPreparedView, query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 	var setupStats columnVectorGraphNativeSearchStats
 	if opts.Context != nil {
@@ -145,9 +176,6 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	r.populateQuantizedAssetSearchStats(opts.QuantizedIndexName, &setupStats)
 	if err := r.validateQuantizedNativeSearchOptions(queryMode, opts); err != nil {
 		return nil, setupStats, err
-	}
-	if opts.HasCandidateRows {
-		return nil, setupStats, errColumnHNSWSearchPackSearchCandidateRows
 	}
 	traversalMode, wavefrontWidth, err := columnVectorGraphNativeSearchTraversalOptions(opts)
 	if err != nil {
@@ -231,11 +259,18 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	if r.preparedSearch != nil && r.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
 	}
-	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+	if opts.HasCandidateRows || opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		allowedBitmap, hasAllowed, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
+		if err != nil {
+			return nil, setupStats, err
+		}
+		if empty {
+			return nil, setupStats, nil
+		}
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
-		scratch.allowedOrdinals = opts.AllowedOrdinals
-		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
+		scratch.allowedOrdinals = allowedBitmap
+		scratch.hasAllowedOrdinals = hasAllowed
 		if len(opts.TombstonedDocIDs) > 0 {
 			scratch.tombstoneDocIDFn = pack.documentIDForOrdinal
 		} else {
@@ -669,9 +704,6 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineHalfPrecisionPreparedTr
 	if err := r.validateQuantizedNativeSearchOptions(queryMode, opts); err != nil {
 		return nil, setupStats, err
 	}
-	if opts.HasCandidateRows {
-		return nil, setupStats, errColumnHNSWSearchPackSearchCandidateRows
-	}
 	traversalMode, wavefrontWidth, err := columnVectorGraphNativeSearchTraversalOptions(opts)
 	if err != nil {
 		return nil, setupStats, fmt.Errorf("collections: column_graph %q hnsw prepared quantized traversal: %w", r.def.Name, err)
@@ -754,11 +786,18 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineHalfPrecisionPreparedTr
 	if r.preparedSearch != nil && r.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
 	}
-	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+	if opts.HasCandidateRows || opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		allowedBitmap, hasAllowed, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
+		if err != nil {
+			return nil, setupStats, err
+		}
+		if empty {
+			return nil, setupStats, nil
+		}
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
-		scratch.allowedOrdinals = opts.AllowedOrdinals
-		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
+		scratch.allowedOrdinals = allowedBitmap
+		scratch.hasAllowedOrdinals = hasAllowed
 		if len(opts.TombstonedDocIDs) > 0 {
 			scratch.tombstoneDocIDFn = pack.documentIDForOrdinal
 		} else {
@@ -915,9 +954,6 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineFP8E4M3PreparedTraversa
 	if err := r.validateQuantizedNativeSearchOptions(queryMode, opts); err != nil {
 		return nil, setupStats, err
 	}
-	if opts.HasCandidateRows {
-		return nil, setupStats, errColumnHNSWSearchPackSearchCandidateRows
-	}
 	traversalMode, wavefrontWidth, err := columnVectorGraphNativeSearchTraversalOptions(opts)
 	if err != nil {
 		return nil, setupStats, fmt.Errorf("collections: column_graph %q hnsw prepared quantized traversal: %w", r.def.Name, err)
@@ -1000,11 +1036,18 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineFP8E4M3PreparedTraversa
 	if r.preparedSearch != nil && r.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
 	}
-	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+	if opts.HasCandidateRows || opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		allowedBitmap, hasAllowed, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
+		if err != nil {
+			return nil, setupStats, err
+		}
+		if empty {
+			return nil, setupStats, nil
+		}
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
-		scratch.allowedOrdinals = opts.AllowedOrdinals
-		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
+		scratch.allowedOrdinals = allowedBitmap
+		scratch.hasAllowedOrdinals = hasAllowed
 		if len(opts.TombstonedDocIDs) > 0 {
 			scratch.tombstoneDocIDFn = pack.documentIDForOrdinal
 		} else {
@@ -1171,9 +1214,6 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineSQ4PreparedTraversal(pa
 	if err := r.validateQuantizedNativeSearchOptions(queryMode, opts); err != nil {
 		return nil, setupStats, err
 	}
-	if opts.HasCandidateRows {
-		return nil, setupStats, errColumnHNSWSearchPackSearchCandidateRows
-	}
 	traversalMode, wavefrontWidth, err := columnVectorGraphNativeSearchTraversalOptions(opts)
 	if err != nil {
 		return nil, setupStats, fmt.Errorf("collections: column_graph %q hnsw prepared quantized traversal: %w", r.def.Name, err)
@@ -1256,11 +1296,18 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineSQ4PreparedTraversal(pa
 	if r.preparedSearch != nil && r.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
 	}
-	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+	if opts.HasCandidateRows || opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		allowedBitmap, hasAllowed, empty, err := resolveQuantizedPreparedAllowedOrdinals(opts, rowCount)
+		if err != nil {
+			return nil, setupStats, err
+		}
+		if empty {
+			return nil, setupStats, nil
+		}
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
-		scratch.allowedOrdinals = opts.AllowedOrdinals
-		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
+		scratch.allowedOrdinals = allowedBitmap
+		scratch.hasAllowedOrdinals = hasAllowed
 		if len(opts.TombstonedDocIDs) > 0 {
 			scratch.tombstoneDocIDFn = pack.documentIDForOrdinal
 		} else {

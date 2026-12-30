@@ -589,7 +589,7 @@ func runW11bParitySuite(t *testing.T, col *collections.Collection, mgr *collecti
 		GroupBy: &GroupBySpec{
 			Keys: []NamedExpr{{
 				Name: "host",
-				Expr: Call("regexp_replace", Field("URL"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`))),
+				Expr: Call("regexp_replace", Field("URL"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`))),
 			}},
 			Aggs: []AggSpec{
 				{Name: "avg_len", Op: AggAvg, Expr: Call("length", Field("URL"))},
@@ -743,7 +743,7 @@ func TestW11b_PopulateDictHashesSelectiveActivation(t *testing.T) {
 		GroupBy: &GroupBySpec{
 			Keys: []NamedExpr{{
 				Name: "host",
-				Expr: Call("regexp_replace", Field("URL"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`))),
+				Expr: Call("regexp_replace", Field("URL"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`))),
 			}},
 			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
 		},

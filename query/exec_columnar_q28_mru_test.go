@@ -13,13 +13,13 @@ import (
 )
 
 func TestExtractURLHostBytes_ShortAndLongNewlineTailBoundaries(t *testing.T) {
-	re := regexp.MustCompile(clickBenchURLHostPattern)
+	re := regexp.MustCompile(testURLHostPattern)
 	repl := []byte("${1}")
 
 	for _, tailLen := range []int{0, 1, 7, 8, 9, 15, 16, 31, 32, 33, 40, 64, 128} {
 		// Clean tail of exact length tailLen.
 		clean := []byte("https://www.example.com:8080/" + string(bytes.Repeat([]byte("a"), tailLen)))
-		got, ok := extractURLHostBytes(clean)
+		got, ok := testURLHostCapture.Extract(clean)
 		want := re.ReplaceAll(clean, repl)
 		if !ok || !bytes.Equal(got, want) {
 			t.Fatalf("clean tailLen=%d: got=%q ok=%v want=%q", tailLen, got, ok, want)
@@ -32,7 +32,7 @@ func TestExtractURLHostBytes_ShortAndLongNewlineTailBoundaries(t *testing.T) {
 			}
 			withNL := append([]byte(nil), clean...)
 			withNL[len("https://www.example.com:8080/")+nlOff] = '\n'
-			gotNL, okNL := extractURLHostBytes(withNL)
+			gotNL, okNL := testURLHostCapture.Extract(withNL)
 			wantNL := re.ReplaceAll(withNL, repl)
 			actual := withNL
 			if okNL {
@@ -86,7 +86,7 @@ func TestQ28_CachedDictNoNewlineAndMRUHostParity(t *testing.T) {
 	wantCount := make(map[string]int64)
 	wantSum := make(map[string]int64)
 	wantMax := make(map[string]string)
-	re := regexp.MustCompile(clickBenchURLHostPattern)
+	re := regexp.MustCompile(testURLHostPattern)
 
 	insertPart := func(prefix string, includeNL bool, includeNonASCII bool) {
 		var ids [][]byte
@@ -134,7 +134,7 @@ func TestQ28_CachedDictNoNewlineAndMRUHostParity(t *testing.T) {
 		),
 		GroupBy: &GroupBySpec{
 			Keys: []NamedExpr{
-				{Name: "k", Expr: Call("regexp_replace", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))},
+				{Name: "k", Expr: Call("regexp_replace", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))},
 			},
 			Aggs: []AggSpec{
 				{Name: "c", Op: AggCountStar},

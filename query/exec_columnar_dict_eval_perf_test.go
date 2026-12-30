@@ -400,7 +400,7 @@ func BenchmarkAccumulateSameDictColPart(b *testing.B) {
 			plan := columnarDictEvalPlan{
 				keyKind:     dictEvalKeyRegexpReplace,
 				keySlot:     0,
-				keyExpr:     &CompiledExpr{fastURLHostExtract: true},
+				keyExpr:     &CompiledExpr{fastAnchoredCapture: testURLHostCapture},
 				sameColOnly: true,
 				hasLenAgg:   true,
 				aggs: []dictEvalAggSpec{
@@ -545,7 +545,7 @@ func TestAccumulateDictEval_RaceParity(t *testing.T) {
 	plan := columnarDictEvalPlan{
 		keyKind:     dictEvalKeyRegexpReplace,
 		keySlot:     0,
-		keyExpr:     &CompiledExpr{fastURLHostExtract: true},
+		keyExpr:     &CompiledExpr{fastAnchoredCapture: testURLHostCapture},
 		sameColOnly: true,
 		hasLenAgg:   true,
 		aggs: []dictEvalAggSpec{

@@ -199,7 +199,7 @@ func TestW16B_DictCodesU32_EndToEndParity(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			mgr, rowCol, colCol := openW16BDictCodesFixture(t, 1200, withMutations)
 
-			q27KeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+			q27KeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(testURLHostPattern)), Lit(StringValue(`\1`)))
 
 			cases := []struct {
 				name string

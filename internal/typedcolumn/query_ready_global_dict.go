@@ -1896,6 +1896,9 @@ func materializePersistedQueryReadyDomain(view queryReadyPersistedGlobalDictView
 			}
 		}
 		var scratch []byte
+		var retained int64
+		dictScratchBudget := queryReadyDictScratchBudget{maxTotal: zstdDecoderRingMaxMemory}
+		defer func() { dictScratchBudget.release(retained) }()
 		for di, img := range deltaImages {
 			var entries []dictCodeValue
 			var err error
@@ -1903,6 +1906,7 @@ func materializePersistedQueryReadyDomain(view queryReadyPersistedGlobalDictView
 			if err != nil {
 				return queryReadyExecutionDomain{}, err
 			}
+			scratch, retained = dictScratchBudget.cap(scratch, retained)
 			maxCode := int64(-1)
 			for _, e := range entries {
 				if e.code > maxCode {

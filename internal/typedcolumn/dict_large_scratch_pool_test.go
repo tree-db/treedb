@@ -614,3 +614,149 @@ func TestGranuleReader_ZSTDAlternatingSizesPreservesScratchCap(t *testing.T) {
 		t.Fatalf("alternating ZSTD granule decode allocated %d B/op >= %d (raw buffer reallocated)", res.AllocedBytesPerOp(), gLarge.RawBytes)
 	}
 }
+
+func TestDictionaryEntriesForColumnInto_OuterZSTDNoAliasing(t *testing.T) {
+	vals := []string{
+		"alpha-entry-0001", "beta-entry-0002", "gamma-entry-0003", "delta-entry-0004",
+		"epsilon-entry-0005", "zeta-entry-0006", "eta-entry-0007", "theta-entry-0008",
+		"iota-entry-0009", "kappa-entry-0010", "lambda-entry-0011", "mu-entry-0012",
+		"nu-entry-0013", "xi-entry-0014", "omicron-entry-0015", "pi-entry-0016",
+	}
+	// Make the inner block large enough to trigger ZSTD/MinLZ compression and
+	// verify outer ZSTD-wrapped DICT v2 does not alias inner decode scratch.
+	longVals := make([]string, 256)
+	for i := range longVals {
+		longVals[i] = fmt.Sprintf("https://example.org/outer-zstd/item-%04d/%s", i, vals[i%len(vals)])
+	}
+	rawDense := makeDenseDictBlock(longVals)
+	for _, innerCodec := range []Compression{CompressionZSTD, CompressionMinLZ} {
+		t.Run(innerCodec.String(), func(t *testing.T) {
+			innerSection := buildTestIndexedDictSection(t, []struct {
+				name       string
+				entryCount int
+				flags      uint16
+				codec      Compression
+				rawBlock   []byte
+			}{
+				{name: "other_col", entryCount: len(vals), flags: dictionaryIndexedFlagDense, codec: CompressionZSTD, rawBlock: makeDenseDictBlock(vals)},
+				{name: "target_col", entryCount: len(longVals), flags: dictionaryIndexedFlagDense, codec: innerCodec, rawBlock: rawDense},
+			})
+			zEnc, err := getAutoCodecZstdEncoder(false)
+			if err != nil {
+				t.Fatalf("getAutoCodecZstdEncoder: %v", err)
+			}
+			outerPayload := zEnc.EncodeAll(innerSection, nil)
+			putAutoCodecZstdEncoder(false, zEnc)
+
+			imgBytes := make([]byte, ColumnPartImageManifestHeaderBytes+len(outerPayload))
+			copy(imgBytes[ColumnPartImageManifestHeaderBytes:], outerPayload)
+			img := ColumnPartImage{
+				Version:       columnPartImageVersion,
+				ManifestBytes: ColumnPartImageManifestHeaderBytes,
+				Bytes:         imgBytes,
+				Sections: []ColumnPartImageSection{
+					{
+						Kind:        ColumnPartImageSectionDictionaries,
+						Category:    ColumnPartImageCategoryDictionaries,
+						Encoding:    EncodingDictionaryDense,
+						Compression: CompressionZSTD,
+						Offset:      ColumnPartImageManifestHeaderBytes,
+						Length:      len(outerPayload),
+						RawBytes:    len(innerSection),
+					},
+				},
+			}
+
+			// Pre-size scratch so outer ZSTD decode writes directly into it and
+			// dictionaryBytes aliases nextScratch.
+			outerScratch := make([]byte, 0, len(innerSection)+zstdDecodeFastSlack+4096)
+			got, nextScratch, found, err := img.DictionaryEntriesForColumnInto("target_col", outerScratch)
+			if err != nil || !found {
+				t.Fatalf("DictionaryEntriesForColumnInto(target_col): found=%v err=%v", found, err)
+			}
+			if len(got) != len(longVals) {
+				t.Fatalf("len(got)=%d want %d", len(got), len(longVals))
+			}
+			for i, want := range longVals {
+				if got[i].code != int64(i) || got[i].value != want {
+					t.Fatalf("idx=%d got={%d %q} want={%d %q}", i, got[i].code, got[i].value, i, want)
+				}
+			}
+			// Second lookup on the same outer section using returned nextScratch
+			// proves outer bytes and scratch remain uncorrupted and reusable.
+			gotOther, _, foundOther, err := img.DictionaryEntriesForColumnInto("other_col", nextScratch)
+			if err != nil || !foundOther {
+				t.Fatalf("DictionaryEntriesForColumnInto(other_col): found=%v err=%v", foundOther, err)
+			}
+			if len(gotOther) != len(vals) {
+				t.Fatalf("len(gotOther)=%d want %d", len(gotOther), len(vals))
+			}
+			for i, want := range vals {
+				if gotOther[i].code != int64(i) || gotOther[i].value != want {
+					t.Fatalf("other idx=%d got={%d %q} want={%d %q}", i, gotOther[i].code, gotOther[i].value, i, want)
+				}
+			}
+		})
+	}
+}
+
+func TestDictBlockLargeScratchFreelist_ByteBudgetAndBestFit(t *testing.T) {
+	f := &dictBlockLargeScratchFreelist{maxBytes: 24 << 20}
+	b10a := make([]byte, 0, 10<<20)
+	b10b := make([]byte, 0, 10<<20)
+	b12 := make([]byte, 0, 12<<20)
+	bOver := make([]byte, 0, dictBlockLargeScratchMaxCap+1)
+
+	if !f.Put(&b10a) {
+		t.Fatalf("expected 10 MiB #1 to fit within 24 MiB budget")
+	}
+	if !f.Put(&b12) {
+		t.Fatalf("expected 12 MiB to fit within 24 MiB budget (22/24 MiB)")
+	}
+	if f.Put(&b10b) {
+		t.Fatalf("expected 10 MiB #2 to be dropped (would exceed 24 MiB budget)")
+	}
+	if f.Put(&bOver) {
+		t.Fatalf("expected oversized buffer > dictBlockLargeScratchMaxCap to be rejected")
+	}
+	if got := f.totalBytes(); got != 22<<20 {
+		t.Fatalf("totalBytes=%d want %d", got, 22<<20)
+	}
+	// Best-fit: requesting 9 MiB picks 10 MiB rather than 12 MiB.
+	picked, ok := f.GetFor(9 << 20).(*[]byte)
+	if !ok || picked == nil || cap(*picked) != 10<<20 {
+		t.Fatalf("GetFor(9MiB) got cap=%d want 10MiB", func() int {
+			if picked == nil {
+				return -1
+			}
+			return cap(*picked)
+		}())
+	}
+	if got := f.totalBytes(); got != 12<<20 {
+		t.Fatalf("totalBytes after GetFor=%d want %d", got, 12<<20)
+	}
+	if picked2, ok := f.GetFor(1 << 20).(*[]byte); !ok || picked2 == nil || cap(*picked2) != 12<<20 {
+		t.Fatalf("expected remaining 12 MiB buffer")
+	}
+	if got := f.totalBytes(); got != 0 {
+		t.Fatalf("totalBytes after drain=%d want 0", got)
+	}
+}
+
+func TestQueryReadyDictScratchBudget_CapsTotalAndReleases(t *testing.T) {
+	b := &queryReadyDictScratchBudget{maxTotal: 20 << 20}
+	s1, r1 := b.cap(make([]byte, 0, 12<<20), 0)
+	if s1 == nil || r1 != 12<<20 || b.inUse.Load() != 12<<20 {
+		t.Fatalf("worker1 unexpected s1=%v r1=%d inUse=%d", s1 != nil, r1, b.inUse.Load())
+	}
+	// Second worker asking for 10 MiB would exceed 20 MiB total -> dropped.
+	s2, r2 := b.cap(make([]byte, 0, 10<<20), 0)
+	if s2 != nil || r2 != 0 || b.inUse.Load() != 12<<20 {
+		t.Fatalf("worker2 should drop over budget: s2=%v r2=%d inUse=%d", s2 != nil, r2, b.inUse.Load())
+	}
+	// Oversized buffer (> dictBlockLargeScratchMaxCap) releases previous hold and drops.
+	s1, r1 = b.cap(make([]byte, 0, dictBlockLargeScratchMaxCap+1), r1)
+	if s1 != nil || r1 != 0 || b.inUse.Load() != 0 {
+		t.Fatalf("oversized should drop and release: s1=%v r1=%d inUse=%d", s1 != nil, r1, b.inUse.Load())
+	}
+}

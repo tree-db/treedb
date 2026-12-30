@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/buger/jsonparser"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -6758,6 +6759,32 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 		return StringBytesValue(u), nil
 	case jsonparser.Array:
 		var elems []Value
+		if arena != nil {
+			var count int64
+			var countErr error
+			_, parseErr := jsonparser.ArrayEach(raw, func(_ []byte, _ jsonparser.ValueType, _ int, err error) {
+				if countErr != nil {
+					return
+				}
+				if err != nil {
+					countErr = err
+					return
+				}
+				count++
+			})
+			if countErr != nil {
+				return Value{}, countErr
+			}
+			if parseErr != nil {
+				return Value{}, parseErr
+			}
+			if count > 0 {
+				if !arena.reserveHeapBytes(count * int64(unsafe.Sizeof(Value{}))) {
+					return Value{}, ErrMemoryLimitExceeded
+				}
+				elems = make([]Value, 0, count)
+			}
+		}
 		var recErr error
 		_, parseErr := jsonparser.ArrayEach(raw, func(val []byte, vdt jsonparser.ValueType, _ int, err error) {
 			if recErr != nil {
@@ -6783,12 +6810,37 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 		return ArrayValue(elems), nil
 	case jsonparser.Object:
 		var kv []Value
+		if arena != nil {
+			var pairCount int64
+			if err := jsonparser.ObjectEach(raw, func(_, _ []byte, _ jsonparser.ValueType, _ int) error {
+				pairCount++
+				return nil
+			}); err != nil {
+				return Value{}, err
+			}
+			if pairCount > 0 {
+				if !arena.reserveHeapBytes(pairCount * 2 * int64(unsafe.Sizeof(Value{}))) {
+					return Value{}, ErrMemoryLimitExceeded
+				}
+				kv = make([]Value, 0, pairCount*2)
+			}
+		}
 		err := jsonparser.ObjectEach(raw, func(key, val []byte, vdt jsonparser.ValueType, _ int) error {
 			ev, perr := parseJSONParserValueOpts(val, vdt, arena, decodeExtJSON)
 			if perr != nil {
 				return perr
 			}
-			kv = append(kv, StringBytesValue(bytes.Clone(key)), ev)
+			var keyBytes []byte
+			if arena != nil {
+				var kErr error
+				keyBytes, kErr = arena.CopyBytes(key)
+				if kErr != nil {
+					return kErr
+				}
+			} else {
+				keyBytes = bytes.Clone(key)
+			}
+			kv = append(kv, StringBytesValue(keyBytes), ev)
 			return nil
 		})
 		if err != nil {

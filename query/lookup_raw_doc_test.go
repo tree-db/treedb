@@ -4505,5 +4505,72 @@ func TestAutoreview6563834218_BSONBinaryDollarKeyMongoDateTimeTopNTemplateAndExa
 		if _, err := cpRLSLim.Execute(t1Ctx); !errors.Is(err, query.ErrScanLimitExceeded) {
 			t.Fatalf("parallel opaque RLS lookup with MaxScanDocs=3 err = %v, want ErrScanLimitExceeded", err)
 		}
+
+		// 3. Codex P2 PRRT_kwDOWSOVKs7KmcqM: Binary JSON container under a
+		//    $-prefixed key charges decoded []Value backing storage against
+		//    MaxMemoryBytes BEFORE allocating the container.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar656547_bin_json_container",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection bin_json_container: %v", err)
+		}
+		binCol, err := mgr.OpenCollection("ar656547_bin_json_container")
+		if err != nil {
+			t.Fatalf("OpenCollection bin_json_container: %v", err)
+		}
+		// 200-element JSON array (~400 bytes encoded, ~12800+ bytes as []Value).
+		bigJSON := `{"$tag":[` + strings.Repeat("0,", 199) + `0]}`
+		binDoc, err := bson.Marshal(bson.D{
+			{Key: "_id", Value: "b1"},
+			{Key: "bin", Value: bson.Binary{Subtype: 0, Data: []byte(bigJSON)}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal binDoc: %v", err)
+		}
+		if _, err := binCol.Insert([]byte("b1"), binDoc); err != nil {
+			t.Fatalf("Insert binDoc: %v", err)
+		}
+		binPlan := query.QueryPlan{
+			CollectionName: "ar656547_bin_json_container",
+			PostProject: []query.NamedExpr{
+				{
+					Name: "n",
+					Expr: query.Call("ARRAY_LENGTH",
+						query.Call("JSON_EXTRACT",
+							query.Call("JSON_EXTRACT", query.Field("_doc"), query.Lit(query.StringValue("$.bin"))),
+							query.Lit(query.StringValue("$.$tag")),
+						),
+					),
+				},
+			},
+		}
+		// Tight MaxMemoryBytes fits the ~430B BSON doc + scalar output,
+		// but MUST reject the ~200-element []Value container allocation.
+		cpBinTight, err := query.Compile(binCol, mgr, binPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 4096,
+		})
+		if err != nil {
+			t.Fatalf("Compile binPlan tight: %v", err)
+		}
+		if _, err := cpBinTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("Binary JSON $-key container with MaxMemoryBytes=4096 err = %v, want ErrMemoryLimitExceeded", err)
+		}
+		// Sufficient MaxMemoryBytes succeeds and returns 200.
+		cpBinOK, err := query.Compile(binCol, mgr, binPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatalf("Compile binPlan ok: %v", err)
+		}
+		resBin, err := cpBinOK.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute binPlan ok: %v", err)
+		}
+		if len(resBin.Rows) != 1 || resBin.Rows[0].Values[0].I64 != 200 {
+			t.Fatalf("Execute binPlan ok rows = %+v, want 1 row with n=200", resBin.Rows)
+		}
 	})
 }

@@ -1492,25 +1492,38 @@ func TestAutoreview6565142304_BoundedBSONPackedVectorAndSemanticStream(t *testin
 			t.Fatalf("Checkpoint: %v", err)
 		}
 
-		// Native typed read path: tight maxBytes (larger than 1 row ~180B,
-		// smaller than the multi-row semantic-stream block) must fail with
-		// ErrIndexedRawDocBudgetExceeded before decompressing/decoding the block.
+		// Native typed read path:
+		// (a) An output-only cap (maxReconstructBytes=512, no decode/live cap)
+		//     must ACCEPT the ~180B row even though the shared semantic-stream
+		//     block is much larger than 512 bytes.
+		// (b) A decode/live cap (maxExternalDecodeBytes=512 or
+		//     remainingExternalDecodeBytes=512) must REJECT before decompressing
+		//     the shared semantic-stream block.
 		view, err := col.OpenCollectionReadView()
 		if err != nil {
 			t.Fatalf("OpenCollectionReadView (native): %v", err)
 		}
-		if _, _, _, err := view.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 512, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		gotNativeOutputOnly, _, found, err := view.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 512, nil)
+		if err != nil || !found || !bytes.Contains(gotNativeOutputOnly, []byte("semantic-payload-")) {
 			_ = view.Close()
-			t.Fatalf("native semantic-stream bounded(512) err=%v want ErrIndexedRawDocBudgetExceeded", err)
+			t.Fatalf("native semantic-stream output-only cap(512) found=%v len=%d err=%v, want row accepted", found, len(gotNativeOutputOnly), err)
 		}
-		gotNative, _, found, err := view.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 1<<20, nil)
+		if _, _, _, err := view.getIntoWithFormatUncheckedBounded(ids[0], nil, 512, nil, nil, 1<<20, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			_ = view.Close()
+			t.Fatalf("native semantic-stream decode cap(512) err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		if _, _, _, err := view.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, func() (int64, error) { return 512, nil }, nil, 1<<20, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			_ = view.Close()
+			t.Fatalf("native semantic-stream live headroom(512) err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		gotNative, _, found, err := view.getIntoWithFormatUncheckedBounded(ids[0], nil, 1<<20, nil, nil, 1<<20, nil)
 		_ = view.Close()
-		if err != nil || !found || !bytes.Contains(gotNative, []byte("semantic-payload-")) {
+		if err != nil || !found || !bytes.Equal(gotNative, gotNativeOutputOnly) {
 			t.Fatalf("native semantic-stream bounded(1MiB) found=%v len=%d err=%v", found, len(gotNative), err)
 		}
 
-		// Legacy snapshot path (non-native backend): same tight maxBytes must
-		// fail with ErrIndexedRawDocBudgetExceeded before block decode.
+		// Legacy snapshot path (non-native backend): same separation between
+		// output-only cap (accepts ~180B row) and decode/live cap (rejects block).
 		legacyOpts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
 		legacyOpts.DisableBackgroundPrune = true
 		legacyOpts.IndexOuterLeavesInValueLog = true
@@ -1537,12 +1550,159 @@ func TestAutoreview6565142304_BoundedBSONPackedVectorAndSemanticStream(t *testin
 			t.Fatalf("OpenCollectionReadView (legacy): %v", err)
 		}
 		defer func() { _ = legacyView.Close() }()
-		if _, _, _, err := legacyView.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 512, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
-			t.Fatalf("legacy semantic-stream bounded(512) err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		gotLegacyOutputOnly, _, found, err := legacyView.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 512, nil)
+		if err != nil || !found || !bytes.Equal(gotLegacyOutputOnly, gotNative) {
+			t.Fatalf("legacy semantic-stream output-only cap(512) found=%v len=%d err=%v, want row accepted", found, len(gotLegacyOutputOnly), err)
 		}
-		gotLegacy, _, found, err := legacyView.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, nil, nil, 1<<20, nil)
+		if _, _, _, err := legacyView.getIntoWithFormatUncheckedBounded(ids[0], nil, 512, nil, nil, 1<<20, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("legacy semantic-stream decode cap(512) err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		if _, _, _, err := legacyView.getIntoWithFormatUncheckedBounded(ids[0], nil, 0, func() (int64, error) { return 512, nil }, nil, 1<<20, nil); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("legacy semantic-stream live headroom(512) err=%v want ErrIndexedRawDocBudgetExceeded", err)
+		}
+		gotLegacy, _, found, err := legacyView.getIntoWithFormatUncheckedBounded(ids[0], nil, 1<<20, nil, nil, 1<<20, nil)
 		if err != nil || !found || !bytes.Equal(gotLegacy, gotNative) {
 			t.Fatalf("legacy semantic-stream bounded(1MiB) found=%v len=%d err=%v", found, len(gotLegacy), err)
+		}
+	})
+
+	t.Run("non_visitor_and_ordered_inline_live_accounting", func(t *testing.T) {
+		for _, useNative := range []bool{false, true} {
+			mode := "legacy"
+			if useNative {
+				mode = "native"
+			}
+			t.Run(mode, func(t *testing.T) {
+				var (
+					col     *Collection
+					cleanup func()
+				)
+				if useNative {
+					t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+					opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+					opts.MemtableMode = "cow_btree"
+					opts.ValueLog.PointerThreshold = 64 << 10
+					owner, err := treedb.Open(opts)
+					if err != nil {
+						t.Fatalf("treedb.Open: %v", err)
+					}
+					backend, err := owner.NativeSemanticBackend()
+					if err != nil {
+						_ = owner.Close()
+						t.Fatalf("NativeSemanticBackend: %v", err)
+					}
+					mgr := NewCollectionManager(backend)
+					meta := &CollectionMeta{
+						Name:    "ar656547_live_acct",
+						Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+						Indexes: []IndexDefinition{{Name: "grp", Field: "grp", ValueType: IndexValueString}},
+					}
+					if _, err := mgr.CreateCollection(meta); err != nil {
+						_ = mgr.Close()
+						_ = owner.Close()
+						t.Fatalf("CreateCollection: %v", err)
+					}
+					col, err = mgr.OpenCollection(meta.Name)
+					if err != nil {
+						_ = mgr.Close()
+						_ = owner.Close()
+						t.Fatalf("OpenCollection: %v", err)
+					}
+					cleanup = func() {
+						_ = mgr.Close()
+						_ = owner.Close()
+					}
+				} else {
+					opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+					opts.ValueLog.PointerThreshold = 64 << 10
+					d, cFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+					if err != nil {
+						t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+					}
+					mgr := NewCollectionManager(d)
+					meta := &CollectionMeta{
+						Name:    "ar656547_live_acct",
+						Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+						Indexes: []IndexDefinition{{Name: "grp", Field: "grp", ValueType: IndexValueString}},
+					}
+					if _, err := mgr.CreateCollection(meta); err != nil {
+						_ = mgr.Close()
+						_ = cFn()
+						t.Fatalf("CreateCollection: %v", err)
+					}
+					col, err = mgr.OpenCollection(meta.Name)
+					if err != nil {
+						_ = mgr.Close()
+						_ = cFn()
+						t.Fatalf("OpenCollection: %v", err)
+					}
+					cleanup = func() {
+						_ = mgr.Close()
+						_ = cFn()
+					}
+				}
+				defer cleanup()
+
+				payload := strings.Repeat("Z", 400)
+				doc1 := []byte(`{"grp":"g1","ord":1,"pad":"` + payload + `"}`)
+				doc2 := []byte(`{"grp":"g1","ord":2,"pad":"` + payload + `"}`)
+				if _, err := col.InsertBatch([][]byte{[]byte("d1"), []byte("d2")}, [][]byte{doc1, doc2}); err != nil {
+					t.Fatalf("InsertBatch: %v", err)
+				}
+
+				// 1. PRRT_kwDOWSOVKs7KmeQJ: Non-visitor QueryRowsWithIndexes keeps
+				//    accumulated res.Rows raw documents charged across rows, rejecting
+				//    when 2 rows exceed the live budget (each row ~430B, cap=600B).
+				const capBytes int64 = 600
+				var live, peak int64
+				_, err := col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+					Predicates:    []IndexedScalarPredicate{{IndexName: "grp", Op: IndexedPredicateEq, Value: "g1"}},
+					IncludeRawDoc: true,
+					ChargeLiveRawBytes: func(delta int64) error {
+						if live+delta > capBytes {
+							return ErrIndexedRawDocBudgetExceeded
+						}
+						live += delta
+						if live > peak {
+							peak = live
+						}
+						return nil
+					},
+				})
+				if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+					t.Fatalf("%s non-visitor QueryRowsWithIndexes err=%v want ErrIndexedRawDocBudgetExceeded", mode, err)
+				}
+				if live != 0 {
+					t.Fatalf("%s non-visitor live bytes leaked after error: %d", mode, live)
+				}
+
+				// 2. PRRT_kwDOWSOVKs7KmeQN: Ordered QueryRowsWithIndexes admits
+				//    inline winners against live headroom BEFORE copying raw bytes
+				//    in pass 2, rejecting row 2 when capBytes=600 without leaking charges.
+				live, peak = 0, 0
+				_, err = col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+					Predicates:    []IndexedScalarPredicate{{IndexName: "grp", Op: IndexedPredicateEq, Value: "g1"}},
+					OrderBy:       []SortSpec{{Field: "ord", Desc: false}},
+					Limit:         2,
+					IncludeRawDoc: true,
+					ChargeLiveRawBytes: func(delta int64) error {
+						if live+delta > capBytes {
+							return ErrIndexedRawDocBudgetExceeded
+						}
+						live += delta
+						if live > peak {
+							peak = live
+						}
+						return nil
+					},
+				})
+				if !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+					t.Fatalf("%s ordered inline QueryRowsWithIndexes err=%v want ErrIndexedRawDocBudgetExceeded", mode, err)
+				}
+				if live != 0 {
+					t.Fatalf("%s ordered inline live bytes leaked after error: %d", mode, live)
+				}
+			})
 		}
 	})
 }

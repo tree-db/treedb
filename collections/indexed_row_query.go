@@ -857,6 +857,16 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		liveChargedBytes += delta
 		return nil
 	}
+	remainingQueryHeadroom := func() (int64, error) {
+		rem, remErr := req.RemainingDecodeBytes()
+		if remErr != nil {
+			return 0, remErr
+		}
+		if req.ChargeLiveRawBytes == nil {
+			rem -= retainedRawBytes
+		}
+		return rem, nil
+	}
 	defer func() {
 		res.Diagnostics.DocsScanned = int64(totalResolved)
 		unlockRead()
@@ -906,9 +916,12 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					var pendingCap int64
 					if req.RemainingDecodeBytes != nil {
 						unlockRead()
-						rem, remErr := req.RemainingDecodeBytes()
+						rem, remErr := remainingQueryHeadroom()
 						if remErr != nil {
 							return res, nil, remErr
+						}
+						if req.ChargeLiveRawBytes == nil {
+							rem -= chunkRawBytes
 						}
 						if rem <= 0 {
 							return res, nil, ErrIndexedRawDocBudgetExceeded
@@ -1075,7 +1088,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			effectiveDecodeCap := req.MaxDecodeBytes
 			if req.RemainingDecodeBytes != nil {
 				unlockRead()
-				rem, remErr := req.RemainingDecodeBytes()
+				rem, remErr := remainingQueryHeadroom()
 				if remErr != nil {
 					return res, nil, remErr
 				}
@@ -1225,7 +1238,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 					// ChargeLiveRawBytes is absent.
 					var reconCap int64
 					if req.RemainingDecodeBytes != nil {
-						rem, remErr := req.RemainingDecodeBytes()
+						rem, remErr := remainingQueryHeadroom()
 						if remErr != nil {
 							return res, nil, remErr
 						}
@@ -1241,10 +1254,14 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						}
 						reconCap = avail
 					}
+					blockDecodeCap := req.MaxDecodeBytes
+					if reconCap > 0 && (blockDecodeCap <= 0 || reconCap < blockDecodeCap) {
+						blockDecodeCap = reconCap
+					}
 					if lErr := lockRead(); lErr != nil {
 						return res, nil, lErr
 					}
-					reconstructed, err := r.reconstructColumnDocumentBounded(docs[i].id, docs[i].rawDoc, reconCap)
+					reconstructed, err := r.reconstructColumnDocumentBounded(docs[i].id, docs[i].rawDoc, reconCap, blockDecodeCap)
 					unlockRead()
 					if err != nil {
 						return res, nil, err
@@ -1294,7 +1311,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						reconBytes += int64(len(docs[i].rawDoc))
 						continue
 					}
-					reconstructed, err := r.reconstructColumnDocumentBounded(docs[i].id, docs[i].rawDoc, 0)
+					reconstructed, err := r.reconstructColumnDocumentBounded(docs[i].id, docs[i].rawDoc, 0, req.MaxDecodeBytes)
 					if err != nil {
 						return res, nil, err
 					}
@@ -1562,6 +1579,16 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		liveChargedBytes += delta
 		return nil
 	}
+	remainingQueryHeadroom := func() (int64, error) {
+		rem, remErr := req.RemainingDecodeBytes()
+		if remErr != nil {
+			return 0, remErr
+		}
+		if req.ChargeLiveRawBytes == nil {
+			rem -= retainedRawBytes
+		}
+		return rem, nil
+	}
 	defer func() {
 		res.Diagnostics.DocsScanned = int64(totalResolved)
 		if req.ChargeLiveRawBytes != nil && liveChargedBytes != 0 {
@@ -1660,7 +1687,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		if len(ptrIndices) > 0 {
 			effectiveDecodeCap := req.MaxDecodeBytes
 			if req.RemainingDecodeBytes != nil {
-				rem, remErr := req.RemainingDecodeBytes()
+				rem, remErr := remainingQueryHeadroom()
 				if remErr != nil {
 					return res, nil, remErr
 				}
@@ -1787,7 +1814,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 				// ChargeLiveRawBytes is absent.
 				var reconCap int64
 				if req.RemainingDecodeBytes != nil {
-					rem, remErr := req.RemainingDecodeBytes()
+					rem, remErr := remainingQueryHeadroom()
 					if remErr != nil {
 						return res, nil, remErr
 					}
@@ -1803,7 +1830,11 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					}
 					reconCap = avail
 				}
-				reconstructed, err := c.reconstructColumnDocumentAtSnapshotBounded(snap, catalog, docs[i].id, docs[i].rawDoc, reconCap)
+				blockDecodeCap := req.MaxDecodeBytes
+				if reconCap > 0 && (blockDecodeCap <= 0 || reconCap < blockDecodeCap) {
+					blockDecodeCap = reconCap
+				}
+				reconstructed, err := c.reconstructColumnDocumentAtSnapshotBounded(snap, catalog, docs[i].id, docs[i].rawDoc, reconCap, blockDecodeCap)
 				if err != nil {
 					return res, nil, err
 				}
@@ -2053,6 +2084,19 @@ func projectResolvedPrimaryDocsChunk(
 			if req.MaxRawDocBytes > 0 && *retainedRawBytes+sz > req.MaxRawDocBytes {
 				releaseDoc(i)
 				return false, ErrIndexedRawDocBudgetExceeded
+			}
+			if req.ChargeLiveRawBytes != nil {
+				delta := sz - docs[i].chargedBytes
+				if delta != 0 {
+					if cErr := chargeLive(delta); cErr != nil {
+						releaseDoc(i)
+						return false, cErr
+					}
+				}
+				// Transfer live charge ownership to res.Rows; liveChargedBytes
+				// retains the charge until the query's deferred cleanup.
+				docs[i].chargedBytes = 0
+				docs[i].rawDoc = nil
 			}
 			*retainedRawBytes += sz
 			// Transfer already-owned payload directly into row without cloning.
@@ -2346,7 +2390,7 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 			}
 			maxExtDecodeCap := req.MaxDecodeBytes
 			var maxReconstructCap int64
-			var remInlinePageCap func() (int64, error)
+			var inlinePageCap int64
 			if req.MaxRawDocBytes > 0 {
 				pageRem := req.MaxRawDocBytes - pageRawBytes
 				if pageRem <= 0 {
@@ -2362,12 +2406,7 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 					if maxExtDecodeCap <= 0 || pageRem < maxExtDecodeCap {
 						maxExtDecodeCap = pageRem
 					}
-					// Enforce remaining page budget on inline winners BEFORE
-					// copying without invoking req.RemainingDecodeBytes.
-					inlineCap := pageRem
-					remInlinePageCap = func() (int64, error) {
-						return inlineCap, nil
-					}
+					inlinePageCap = pageRem
 				}
 			}
 			var remLiveHeadroom func() (int64, error)
@@ -2386,23 +2425,57 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 					return rem, nil
 				}
 			}
+			var remInlineCap func() (int64, error)
+			if !reconstructedJSON && (inlinePageCap > 0 || remLiveHeadroom != nil) {
+				remInlineCap = func() (int64, error) {
+					capBytes := inlinePageCap
+					if remLiveHeadroom != nil {
+						rem, remErr := remLiveHeadroom()
+						if remErr != nil {
+							return 0, remErr
+						}
+						if capBytes <= 0 || rem < capBytes {
+							capBytes = rem
+						}
+					}
+					return capBytes, nil
+				}
+			}
+			var preChargedInline int64
+			var admitInline func(int64) error
+			if !reconstructedJSON && orderedChargeLive != nil {
+				admitInline = func(n int64) error {
+					if cErr := orderedChargeLive(n); cErr != nil {
+						return cErr
+					}
+					preChargedInline = n
+					return nil
+				}
+			}
 			// Pass 1 already authorized every candidate row on this exact pinned
 			// snapshot using rlsCheck; do not re-run stateful RLS predicates after
 			// OFFSET/LIMIT. Keep external decode caps, live overlapping-buffer
-			// headroom, and returned-page MaxRawDocBytes separate; pass
-			// remInlinePageCap so plain inline rows respect remaining page bytes
-			// without invoking req.RemainingDecodeBytes.
-			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, maxExtDecodeCap, remLiveHeadroom, remInlinePageCap, maxReconstructCap, orderedChargeLive)
+			// headroom, and returned-page MaxRawDocBytes separate; admit inline
+			// winners strictly before copying their raw bytes outside read locks.
+			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBoundedWithInlineAdmit(candidate.ID, nil, maxExtDecodeCap, remLiveHeadroom, remInlineCap, maxReconstructCap, orderedChargeLive, admitInline)
 			if gErr != nil {
+				if preChargedInline != 0 {
+					_ = orderedChargeLive(-preChargedInline)
+				}
 				return IndexedRowQueryResult{}, gErr
 			}
 			if !found {
+				if preChargedInline != 0 {
+					_ = orderedChargeLive(-preChargedInline)
+				}
 				continue
 			}
 			rowLen := int64(len(raw))
-			if orderedChargeLive != nil && rowLen > 0 {
-				if cErr := orderedChargeLive(rowLen); cErr != nil {
-					return IndexedRowQueryResult{}, cErr
+			if orderedChargeLive != nil {
+				if delta := rowLen - preChargedInline; delta != 0 {
+					if cErr := orderedChargeLive(delta); cErr != nil {
+						return IndexedRowQueryResult{}, cErr
+					}
 				}
 			}
 			pageRawBytes += rowLen

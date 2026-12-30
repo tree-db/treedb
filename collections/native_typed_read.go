@@ -168,12 +168,12 @@ func (r *NativeJSONRead) nativeTypedReadCollection() *Collection {
 // All decoder/vector/cache backing is operation-local and released after its
 // final aliases. The final independent JSON result belongs to the API caller.
 func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resultErr error) {
-	return r.reconstructTypedBounded(id, value, 0)
+	return r.reconstructTypedBounded(id, value, 0, 0)
 }
 
-func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int64) (result []byte, resultErr error) {
+func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxOutputBytes, maxBlockDecodeBytes int64) (result []byte, resultErr error) {
 	if !nativeTypedMeta(r.meta) {
-		if maxBytes > 0 && int64(len(value)) > maxBytes {
+		if maxOutputBytes > 0 && int64(len(value)) > maxOutputBytes {
 			return nil, ErrIndexedRawDocBudgetExceeded
 		}
 		return value, nil
@@ -308,9 +308,9 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int6
 		}
 		block = entry.Value
 		if entry.Flags&node.FlagPointer != 0 {
-			if maxBytes > 0 {
-				block, err = r.readValueBounded(entry.ValuePtr, uint64(maxBytes), func(n uint64) error {
-					if n > memtable.COWAllocationCharge(uint64(maxBytes)) {
+			if maxBlockDecodeBytes > 0 {
+				block, err = r.readValueBounded(entry.ValuePtr, uint64(maxBlockDecodeBytes), func(n uint64) error {
+					if n > memtable.COWAllocationCharge(uint64(maxBlockDecodeBytes)) {
 						return ErrIndexedRawDocBudgetExceeded
 					}
 					var e error
@@ -331,7 +331,7 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int6
 				return nil, err
 			}
 		}
-		if maxBytes > 0 && int64(len(block)) > maxBytes {
+		if maxBlockDecodeBytes > 0 && int64(len(block)) > maxBlockDecodeBytes {
 			return nil, ErrIndexedRawDocBudgetExceeded
 		}
 		raw := uint64(len(block))
@@ -344,7 +344,7 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int6
 			if raw == 0 || raw > maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes {
 				return nil, backenddb.ErrNativeSemanticUnsupported
 			}
-			if maxBytes > 0 && (raw > uint64(maxBytes) || uint64(len(block))+raw > uint64(maxBytes)) {
+			if maxBlockDecodeBytes > 0 && (raw > uint64(maxBlockDecodeBytes) || uint64(len(block))+raw > uint64(maxBlockDecodeBytes)) {
 				return nil, ErrIndexedRawDocBudgetExceeded
 			}
 		}
@@ -397,7 +397,7 @@ func (r *NativeJSONRead) reconstructTypedBounded(id, value []byte, maxBytes int6
 	}
 	// Pass decoded semantic-stream retained object directly to the bounded
 	// reconstruction writer without allocating an intermediate JSON marshal.
-	result, err = (&Collection{db: r.database, nativeOperationLocalReads: true}).reconstructColumnDocumentAtSnapshotWithObjectBounded(r.capture.Snapshot(), catalog, id, residual, residualObj, maxBytes)
+	result, err = (&Collection{db: r.database, nativeOperationLocalReads: true}).reconstructColumnDocumentAtSnapshotWithObjectBounded(r.capture.Snapshot(), catalog, id, residual, residualObj, maxOutputBytes)
 	if err != nil {
 		return nil, err
 	}

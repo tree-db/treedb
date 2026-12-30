@@ -138,6 +138,32 @@ func TestPartRowSelectionCompositionAndNonAliasingProjectBlock(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("ProjectBlockInto bitmap allocs=%v want 0", allocs)
 	}
+
+	// Prefix implicit ordinalset.All(50) inside a larger part domain [0,100)
+	// must NOT treat rows [50,100) as selected!
+	prefixSel, err := NewPartRowSelectionFromSet(100, ordinalset.All(50))
+	if err != nil {
+		t.Fatalf("NewPartRowSelectionFromSet prefix: %v", err)
+	}
+	defer prefixSel.Release()
+	if prefixSel.IsAll() {
+		t.Fatal("prefix ordinalset.All(50) in rows=100 must not report IsAll()")
+	}
+	if any, err := prefixSel.HasAnyInBlock(50, 50); err != nil || any {
+		t.Fatalf("prefix [50,100) HasAny=(%v,%v) want (false,nil)", any, err)
+	}
+	if all, err := prefixSel.IsAllInBlock(50, 50); err != nil || all {
+		t.Fatalf("prefix [50,100) IsAll=(%v,%v) want (false,nil)", all, err)
+	}
+	if all, err := prefixSel.IsAllInBlock(25, 50); err != nil || all {
+		t.Fatalf("prefix straddling [25,75) IsAll=(%v,%v) want (false,nil)", all, err)
+	}
+	if proj, err := prefixSel.ProjectBlock(50, 50); err != nil || proj.Kind() != RowSelectionEmpty {
+		t.Fatalf("prefix [50,100) ProjectBlock=(%v,%v) want Empty", proj.Kind(), err)
+	}
+	if proj, err := prefixSel.ProjectBlock(25, 50); err != nil || proj.Kind() != RowSelectionRange || proj.Count() != 25 {
+		t.Fatalf("prefix straddling [25,75) ProjectBlock=(%v,count=%d,%v) want (Range,25,nil)", proj.Kind(), proj.Count(), err)
+	}
 }
 
 func TestPartRowSelectionGranuleBoundaryFuzz(t *testing.T) {

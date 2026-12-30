@@ -953,7 +953,10 @@ func validateRowRange(rows int, r rowRange) error {
 }
 
 func rowSelectionBitmapWords(rows int) int {
-	return (rows + 63) / 64
+	if rows <= 0 {
+		return 0
+	}
+	return 1 + (rows-1)/64
 }
 
 func contiguousBitmapRange(rows int, bitmap []uint64) (int, int, bool) {
@@ -1172,7 +1175,7 @@ func (p PartRowSelection) HasAnyInBlock(blockStart, blockRows int) (bool, error)
 	if blockRows == 0 || p.set == nil || p.set.IsEmpty() {
 		return false, nil
 	}
-	if p.set.IsAll() {
+	if p.IsAll() {
 		return true, nil
 	}
 	return p.set.IntersectsRange(uint64(blockStart), uint64(blockStart+blockRows-1)), nil
@@ -1190,7 +1193,7 @@ func (p PartRowSelection) IsAllInBlock(blockStart, blockRows int) (bool, error) 
 	if p.set == nil || p.set.IsEmpty() {
 		return false, nil
 	}
-	if p.set.IsAll() {
+	if p.IsAll() {
 		return true, nil
 	}
 	return p.set.RangeCount(uint64(blockStart), uint64(blockStart+blockRows-1)) == uint64(blockRows), nil
@@ -1217,7 +1220,7 @@ func (p PartRowSelection) projectBlock(blockStart, blockRows int, scratch *RowSe
 	if blockRows == 0 || p.set == nil || p.set.IsEmpty() {
 		return makeEmptyRowSelection(blockRows)
 	}
-	if p.set.IsAll() {
+	if p.IsAll() {
 		return makeAllRowSelection(blockRows)
 	}
 	lo := uint64(blockStart)
@@ -1230,7 +1233,7 @@ func (p PartRowSelection) projectBlock(blockStart, blockRows int, scratch *RowSe
 		return makeAllRowSelection(blockRows)
 	}
 	count := int(count64)
-	if count*64 < blockRows {
+	if count <= (blockRows-1)/64 {
 		var sparse []int
 		if scratch != nil {
 			if cap(scratch.sparse) < count {

@@ -15069,49 +15069,28 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		return nil
 	}
 	pass1Heap = pass1Heap[:keepSpill]
-	sort.Slice(pass1Heap, func(i, j int) bool {
-		return pass1Heap[i].itemIdx < pass1Heap[j].itemIdx
-	})
 
-	// Pass 2: seek to start and decode ONLY the selected winners' payloads,
-	// reusing Pass 1's incremental key comparison against the pinned live
-	// global cutoff so stale Pass-1 winners with wide trailing keys are
-	// skipped before reserving trailing keys or row payloads.
-	if _, err := rf.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if br != nil {
-		br.Reset(rf)
-	}
-	selPos := 0
-	for itemIdx := 0; selPos < len(pass1Heap); itemIdx++ {
+	// Pass 2: replay the selected winners in best-first ranking order by
+	// seeking directly to each selected record's header offset. Replaying
+	// best-first lets smaller higher-ranked winners evict worse entries from
+	// the global heap before wide lower-ranked winners are materialized, so
+	// tight budgets succeed whenever the final Top-K fits.
+	for _, cand := range pass1Heap {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		hdr, hdrErr := readRadixTopKItemHeader(reader)
-		if errors.Is(hdrErr, io.EOF) {
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			return nil
+		if _, err := rf.Seek(cand.keysOffset-60, io.SeekStart); err != nil {
+			return err
 		}
+		if br != nil {
+			br.Reset(rf)
+		}
+		hdr, hdrErr := readRadixTopKItemHeader(reader)
 		if hdrErr != nil {
 			return hdrErr
 		}
-		if itemIdx != pass1Heap[selPos].itemIdx {
-			if skipBytes := hdr.keyEncodedBytes + hdr.rowEncodedBytes; skipBytes > 0 {
-				if skipErr := skipSpillBytesCtx(skipBytes); skipErr != nil {
-					return skipErr
-				}
-			}
-			continue
-		}
-		cand := pass1Heap[selPos]
-		selPos++
 		reclaimedRoot := false
 		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(false)
 		orderKeys, keyHeld, itemHolders, _, lost, _, keyErr := decodeKeysIncremental(

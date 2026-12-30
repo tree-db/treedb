@@ -4674,4 +4674,76 @@ func TestRadixTopK_Autoreview6553913777_PinIndexHeapGrowEvictAndTieRestart(t *te
 			}
 		}
 	})
+
+	t.Run("replay_best_first_order_fits_wide_winner_under_tight_budget", func(t *testing.T) {
+		ascCP := &CompiledPlan{
+			orderBy: []compiledOrderBy{{desc: false}},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		mkItem := func(k int64, rowPayload string, partSeq int64) radixTopKItem {
+			it := radixTopKItem{
+				orderKeys: []Value{Int64Value(k)},
+				row:       []Value{Int64Value(k), StringValue(rowPayload)},
+				partSeq:   partSeq,
+				entryIdx:  0,
+			}
+			it.memBytes = tupleOwnedBytes(it.orderKeys) + tupleOwnedBytes(it.row)
+			return it
+		}
+		wide50 := mkItem(50, strings.Repeat("A", 16<<10), 1)
+		small100 := mkItem(100, "small-100", 2)
+		wide1 := mkItem(1, strings.Repeat("B", 16<<10), 3)
+		small0 := mkItem(0, "small-0", 4)
+
+		spillPath := filepath.Join(t.TempDir(), "best_first.spill")
+		f, err := os.Create(spillPath)
+		if err != nil {
+			t.Fatalf("create spill: %v", err)
+		}
+		// File order intentionally places wide1 BEFORE small0: replaying in
+		// file order would only reclaim small100 while wide50 is still live
+		// (> 24 KiB budget), whereas best-first replays small0 first (evicting
+		// small100) and then wide1 (evicting wide50).
+		if err := encodeRadixTopKItem(f, wide1); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode wide1: %v", err)
+		}
+		if err := encodeRadixTopKItem(f, small0); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode small0: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close spill: %v", err)
+		}
+
+		// Heap root [0] is worst (100), child [1] is wide50.
+		initHeap := []radixTopKItem{small100, wide50}
+		initCapMem := int64(cap(initHeap)) * radixTopKItemStructBytes
+		initMem := small100.memBytes + wide50.memBytes + initCapMem
+		c := &radixPhase2Collector{
+			cp:             ascCP,
+			mode:           radixOutTopK,
+			keep:           2,
+			topKHeap:       initHeap,
+			topKHeapCapMem: initCapMem,
+			topKMem:        initMem,
+			maxMem:         24 << 10,
+		}
+		c.topKMemAtomic.Store(initMem)
+
+		if err := c.replaySpilledTopKWinners(context.Background(), spillPath, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners best-first: %v", err)
+		}
+		if len(c.topKHeap) != 2 {
+			t.Fatalf("heap len=%d, want 2", len(c.topKHeap))
+		}
+		gotKeys := []int64{c.topKHeap[0].orderKeys[0].I64, c.topKHeap[1].orderKeys[0].I64}
+		sort.Slice(gotKeys, func(i, j int) bool { return gotKeys[i] < gotKeys[j] })
+		if gotKeys[0] != 0 || gotKeys[1] != 1 {
+			t.Fatalf("final Top-K keys=%v, want [0 1]", gotKeys)
+		}
+		if peak := c.peakMem.Load(); peak > c.maxMem {
+			t.Fatalf("peakMem=%d exceeded maxMem=%d", peak, c.maxMem)
+		}
+	})
 }

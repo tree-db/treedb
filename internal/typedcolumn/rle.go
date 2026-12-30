@@ -666,6 +666,10 @@ func addCountSumInt64Run(sum *int64, value int64, runLen uint64) error {
 // countSumInt64RLE computes (rows, sum) directly over runs without materializing
 // per-row values, enforcing exact int64 overflow semantics and full validation.
 func countSumInt64RLE(raw []byte, rows int) (int, int64, error) {
+	return countSumInt64RLEWithScratch(nil, raw, rows)
+}
+
+func countSumInt64RLEWithScratch(scratch *[]int64, raw []byte, rows int) (int, int64, error) {
 	hdr, err := parseInt64RLEHeader(raw, rows)
 	if err != nil {
 		return 0, 0, err
@@ -676,10 +680,19 @@ func countSumInt64RLE(raw []byte, rows int) (int, int64, error) {
 	var sum int64
 	var totalRows uint64
 	if hdr.version == int64RLEVersionV2 {
-		var stackVals [1024]int64
-		runVals, err := decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
-		if err != nil {
-			return 0, 0, err
+		var runVals []int64
+		if scratch != nil && (hdr.runCount > 1024 || cap(*scratch) >= hdr.runCount) {
+			runVals, err = decodeInt64RLEv2Values((*scratch)[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+			if err != nil {
+				return 0, 0, err
+			}
+			*scratch = runVals
+		} else {
+			var stackVals [1024]int64
+			runVals, err = decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+			if err != nil {
+				return 0, 0, err
+			}
 		}
 		lenPos := hdr.lengthsOffset
 		for i := 0; i < hdr.runCount; i++ {
@@ -744,6 +757,10 @@ func countSumInt64RLE(raw []byte, rows int) (int, int64, error) {
 
 // countRangeInt64RLE counts rows with value in [lo, hi] directly at run granularity.
 func countRangeInt64RLE(raw []byte, rows int, lo, hi int64) (int, error) {
+	return countRangeInt64RLEWithScratch(nil, raw, rows, lo, hi)
+}
+
+func countRangeInt64RLEWithScratch(scratch *[]int64, raw []byte, rows int, lo, hi int64) (int, error) {
 	hdr, err := parseInt64RLEHeader(raw, rows)
 	if err != nil {
 		return 0, err
@@ -755,10 +772,19 @@ func countRangeInt64RLE(raw []byte, rows int, lo, hi int64) (int, error) {
 	var totalRows uint64
 	var count int
 	if hdr.version == int64RLEVersionV2 {
-		var stackVals [1024]int64
-		runVals, err := decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
-		if err != nil {
-			return 0, err
+		var runVals []int64
+		if scratch != nil && (hdr.runCount > 1024 || cap(*scratch) >= hdr.runCount) {
+			runVals, err = decodeInt64RLEv2Values((*scratch)[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+			if err != nil {
+				return 0, err
+			}
+			*scratch = runVals
+		} else {
+			var stackVals [1024]int64
+			runVals, err = decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+			if err != nil {
+				return 0, err
+			}
 		}
 		lenPos := hdr.lengthsOffset
 		for i := 0; i < hdr.runCount; i++ {
@@ -831,6 +857,10 @@ func countRangeInt64RLE(raw []byte, rows int, lo, hi int64) (int, error) {
 // LSB-first selection bitmask into dst (sized (rows+7)/8 bytes), guaranteeing
 // that unused tail bits in the final byte are zero. Returns (dst, matchCount, err).
 func filterRangeInt64RLE(dst []byte, raw []byte, rows int, lo, hi int64) ([]byte, int, error) {
+	return filterRangeInt64RLEWithScratch(dst, nil, raw, rows, lo, hi)
+}
+
+func filterRangeInt64RLEWithScratch(dst []byte, scratch *[]int64, raw []byte, rows int, lo, hi int64) ([]byte, int, error) {
 	hdr, err := parseInt64RLEHeader(raw, rows)
 	if err != nil {
 		return nil, 0, err
@@ -849,10 +879,19 @@ func filterRangeInt64RLE(dst []byte, raw []byte, rows int, lo, hi int64) ([]byte
 	var totalRows uint64
 	matchCount := 0
 	if hdr.version == int64RLEVersionV2 {
-		var stackVals [1024]int64
-		runVals, err := decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
-		if err != nil {
-			return nil, 0, err
+		var runVals []int64
+		if scratch != nil && (hdr.runCount > 1024 || cap(*scratch) >= hdr.runCount) {
+			runVals, err = decodeInt64RLEv2Values((*scratch)[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+			if err != nil {
+				return nil, 0, err
+			}
+			*scratch = runVals
+		} else {
+			var stackVals [1024]int64
+			runVals, err = decodeInt64RLEv2Values(stackVals[:0], hdr.valMode, raw[hdr.valuesOffset:hdr.valuesEnd], hdr.runCount)
+			if err != nil {
+				return nil, 0, err
+			}
 		}
 		lenPos := hdr.lengthsOffset
 		for i := 0; i < hdr.runCount; i++ {

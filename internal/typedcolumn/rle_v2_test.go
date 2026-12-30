@@ -384,3 +384,72 @@ func TestInt64RLEv2FailClosedCorruptInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestInt64RLEv2ScratchReuseOver1024Runs(t *testing.T) {
+	// 1,200 runs (> 1,024 stack buffer) x 2 rows = 2,400 rows.
+	const runs = 1200
+	vals := make([]int64, 0, runs*2)
+	for i := 0; i < runs; i++ {
+		v := int64(1000 + i*3)
+		vals = append(vals, v, v)
+	}
+	raw := encodeInt64RLE(nil, vals)
+	hdr, err := parseInt64RLEHeader(raw, len(vals))
+	if err != nil || hdr.version != int64RLEVersionV2 || hdr.runCount != runs {
+		t.Fatalf("expected v2 with %d runs, got hdr=%+v err=%v", runs, hdr, err)
+	}
+	g := EncodedGranule{
+		Rows:        len(vals),
+		Encoding:    EncodingInt64RLE,
+		Compression: CompressionNone,
+		RawBytes:    len(raw),
+		StoredBytes: len(raw),
+		PayloadRef:  PayloadRef{Kind: PayloadRefInline, Length: len(raw)},
+		Payload:     raw,
+	}
+	var reader GranuleReader
+	// Warm up scratch once.
+	if _, _, err := reader.CountSumInt64(g); err != nil {
+		t.Fatalf("CountSumInt64 warmup: %v", err)
+	}
+	if _, err := reader.RangeScanCountInt64(g, 1500, 3000); err != nil {
+		t.Fatalf("RangeScanCountInt64 warmup: %v", err)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		if _, _, err := reader.CountSumInt64(g); err != nil {
+			t.Fatalf("CountSumInt64: %v", err)
+		}
+		if _, err := reader.RangeScanCountInt64(g, 1500, 3000); err != nil {
+			t.Fatalf("RangeScanCountInt64: %v", err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs/run reusing >1024-run RLE v2 scratch, got %v", allocs)
+	}
+}
+
+func BenchmarkInt64RLEv2CountSumOver1024Runs(b *testing.B) {
+	const runs = 1200
+	vals := make([]int64, 0, runs*2)
+	for i := 0; i < runs; i++ {
+		v := int64(1000 + i*3)
+		vals = append(vals, v, v)
+	}
+	raw := encodeInt64RLE(nil, vals)
+	g := EncodedGranule{
+		Rows:        len(vals),
+		Encoding:    EncodingInt64RLE,
+		Compression: CompressionNone,
+		RawBytes:    len(raw),
+		StoredBytes: len(raw),
+		PayloadRef:  PayloadRef{Kind: PayloadRefInline, Length: len(raw)},
+		Payload:     raw,
+	}
+	var reader GranuleReader
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := reader.CountSumInt64(g); err != nil {
+			b.Fatalf("CountSumInt64: %v", err)
+		}
+	}
+}

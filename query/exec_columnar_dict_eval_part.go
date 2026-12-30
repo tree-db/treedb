@@ -16,6 +16,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/zeebo/xxh3"
 	"treedb.dev/collections"
@@ -56,15 +57,19 @@ import (
 //          zero bytes, then hands surviving owned tuples to finalizeGroupedTuples.
 
 const (
-	dictEvalDefaultParts     = 64                   // default L2-resident partitions for <= 32 workers (64 L1d write streams)
-	dictEvalMaxParts         = 1024                 // upper partition cap for 256+ core hosts
-	phase1ScatterMaxWorkers  = 48                   // cap Phase-1 scatter concurrency so p1Workers*numParts stays L3-resident while Phase 2 uses all cores
-	maxPhase2PartTiers       = 11                   // power-of-2 pool tiers covering 1..1024 partitions
-	dictEvalMaxGroupsPerTbl  = 1 << 24              // 24-bit group index in 4-byte packed bucket
-	dictEvalStrUnset         = math.MaxUint32       // sentinel for NULL/unset string MIN/MAX
-	dictEvalChunkPfxValid    = uint32(1 << 31)      // high bit in Phase-2 strChunk: m.pfx has been lazily loaded
-	dictEvalLocalPfxValid    = int32(1 << 30)       // bit 30 in Phase-1 local strCodes: strPrefix has been lazily loaded
-	dictEvalLocalCodeMask    = int32((1 << 30) - 1) // low 30 bits of Phase-1 local strCodes: dict code index
+	dictEvalDefaultParts        = 64                // default L2-resident partitions for <= 32 workers (64 L1d write streams)
+	dictEvalMaxParts            = 1024              // upper partition cap for 256+ core hosts
+	phase1ScatterMaxWorkers     = 48                // cap Phase-1 scatter concurrency so p1Workers*numParts stays L3-resident while Phase 2 uses all cores
+	maxPhase2PartTiers          = 11                // power-of-2 pool tiers covering 1..1024 partitions
+	dictEvalMaxGroupsPerTbl     = 1 << 24           // 24-bit group index in 4-byte packed bucket
+	dictEvalStrUnset            = math.MaxUint32    // sentinel for NULL/unset string MIN/MAX
+	dictEvalStrDictRefBit       = uint32(1 << 31)   // high bit of wire strLen: low 30 bits = dictRefID (1..2^30-1), payload = 4-byte uint32 LE dictCode
+	dictEvalStrMaxInline        = uint32(1<<31) - 1 // max inline string length (< dictEvalStrDictRefBit)
+	dictEvalChunkPfxValid       = uint32(1 << 31)   // high bit in Phase-2 strChunk: m.pfx has been lazily loaded
+	dictEvalChunkDictRef        = uint32(1 << 30)   // bit 30 in Phase-2 strChunk: entry is a dictRef (low 30 bits = refID, m.off = code)
+	dictEvalChunkIdxMask        = uint32((1 << 30) - 1)
+	dictEvalLocalPfxValid       = int32(1 << 30)       // bit 30 in Phase-1 local strCodes: strPrefix has been lazily loaded
+	dictEvalLocalCodeMask       = int32((1 << 30) - 1) // low 30 bits of Phase-1 local strCodes: dict code index
 	dictEvalPartCompactMin      = 8192
 	dictEvalPartCompactBytes    = 1 << 20
 	maxPooledDictEvalWorkerB    = 8 << 20 // max retained primary-slab bytes per pooled workerParts
@@ -113,7 +118,12 @@ func dictEvalRecordByteSize(rec []byte, stride, numStr int) (int, error) {
 	total := uint64(hdrSize) + kl
 	for si := 0; si < numStr; si++ {
 		sl := binary.LittleEndian.Uint32(rec[strLenOff+si*4 : strLenOff+si*4+4])
-		if sl != dictEvalStrUnset {
+		if sl == dictEvalStrUnset {
+			continue
+		}
+		if (sl & dictEvalStrDictRefBit) != 0 {
+			total += 4
+		} else {
 			total += uint64(sl)
 		}
 	}
@@ -977,14 +987,36 @@ func chooseNextDictSlabCap(numSealed, curCap, recSize, minCap, maxCap int, maxMe
 }
 
 // copyShortNonOverlapping copies src into non-overlapping dst, inlining
-// common 8..16 byte key copies to avoid runtime.memmove call overhead while
-// staying small enough for the Go compiler to inline at call sites.
+// common 0..32 byte key copies to avoid runtime.memmove call overhead while
+// staying compact at call sites.
 func copyShortNonOverlapping(dst, src []byte) int {
 	n := len(src)
-	if n >= 8 && n <= 16 {
-		_ = dst[n-1]
-		binary.LittleEndian.PutUint64(dst[0:8], binary.LittleEndian.Uint64(src[0:8]))
-		binary.LittleEndian.PutUint64(dst[n-8:n], binary.LittleEndian.Uint64(src[n-8:n]))
+	if n <= 32 {
+		if n >= 8 {
+			_ = dst[n-1]
+			if n <= 16 {
+				binary.LittleEndian.PutUint64(dst[0:8], binary.LittleEndian.Uint64(src[0:8]))
+				binary.LittleEndian.PutUint64(dst[n-8:n], binary.LittleEndian.Uint64(src[n-8:n]))
+				return n
+			}
+			binary.LittleEndian.PutUint64(dst[0:8], binary.LittleEndian.Uint64(src[0:8]))
+			binary.LittleEndian.PutUint64(dst[8:16], binary.LittleEndian.Uint64(src[8:16]))
+			binary.LittleEndian.PutUint64(dst[n-16:n-8], binary.LittleEndian.Uint64(src[n-16:n-8]))
+			binary.LittleEndian.PutUint64(dst[n-8:n], binary.LittleEndian.Uint64(src[n-8:n]))
+			return n
+		}
+		if n >= 4 {
+			_ = dst[n-1]
+			binary.LittleEndian.PutUint32(dst[0:4], binary.LittleEndian.Uint32(src[0:4]))
+			binary.LittleEndian.PutUint32(dst[n-4:n], binary.LittleEndian.Uint32(src[n-4:n]))
+			return n
+		}
+		if n > 0 {
+			_ = dst[n-1]
+			dst[0] = src[0]
+			dst[n>>1] = src[n>>1]
+			dst[n-1] = src[n-1]
+		}
 		return n
 	}
 	return copy(dst, src)
@@ -1370,7 +1402,7 @@ type dictEvalLocalTable struct {
 
 var dictEvalLocalTablePool sync.Pool // *dictEvalLocalTable
 
-func acquireDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget int64) *dictEvalLocalTable {
+func acquireDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget int64, externalKeyArena bool) *dictEvalLocalTable {
 	if p := dictEvalLocalTablePool.Get(); p != nil {
 		t := p.(*dictEvalLocalTable)
 		if maxBudget <= 0 || t.approxBytes() <= maxBudget {
@@ -1383,7 +1415,7 @@ func acquireDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget i
 		}
 		dictEvalLocalTablePool.Put(t)
 	}
-	return newDictEvalLocalTable(initCap, scalarStride, numStrExt, maxBudget)
+	return newDictEvalLocalTableWithArenaOpt(initCap, scalarStride, numStrExt, maxBudget, externalKeyArena)
 }
 
 func releaseDictEvalLocalTable(t *dictEvalLocalTable) {
@@ -1400,6 +1432,10 @@ func releaseDictEvalLocalTable(t *dictEvalLocalTable) {
 }
 
 func newDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget int64) *dictEvalLocalTable {
+	return newDictEvalLocalTableWithArenaOpt(initCap, scalarStride, numStrExt, maxBudget, false)
+}
+
+func newDictEvalLocalTableWithArenaOpt(initCap, scalarStride, numStrExt int, maxBudget int64, externalKeyArena bool) *dictEvalLocalTable {
 	c := 64
 	for c < initCap {
 		c <<= 1
@@ -1419,7 +1455,10 @@ func newDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget int64
 	}
 	entryCap := limit
 	if maxBudget > 0 {
-		perEntry := int64(16 + scalarStride*8 + numStrExt*12 + 16)
+		perEntry := int64(16 + scalarStride*8 + numStrExt*12)
+		if !externalKeyArena {
+			perEntry += 16
+		}
 		rem := maxBudget - int64(c)*4
 		if rem <= 0 {
 			entryCap = 0
@@ -1429,7 +1468,9 @@ func newDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget int64
 	}
 	if entryCap > 0 {
 		t.keys = make([]sameDictKeyMeta, 0, entryCap)
-		t.keyArena = make([]byte, 0, min(entryCap*16, 256<<10))
+		if !externalKeyArena {
+			t.keyArena = make([]byte, 0, min(entryCap*16, 256<<10))
+		}
 		if scalarStride > 0 {
 			t.scalars = make([]int64, 0, entryCap*scalarStride)
 		}
@@ -1688,6 +1729,165 @@ func (t *dictEvalLocalTable) insertSlow(
 	return idx, true, true, nil
 }
 
+// findOrInsertInArena probes and inserts a key slice arena[off : off+blen]
+// directly against an immutable caller-owned flat dictionary arena without
+// copying key bytes into t.keyArena (zero memmove and zero keyArena growth).
+// Callers must use either findOrInsertInArena or findOrInsert consistently for
+// a given reset cycle.
+func (t *dictEvalLocalTable) findOrInsertInArena(
+	arena []byte,
+	off, blen uint32,
+	h uint64,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) (int, bool, bool, error) {
+	tagHi := uint32(h>>56) << 24
+	if tagHi == 0 {
+		tagHi = 1 << 24
+	}
+	buckets := t.buckets
+	keys := t.keys
+	b := arena[off : off+blen]
+	mask := uint64(len(buckets) - 1)
+	pos := h & mask
+	for {
+		e := buckets[pos]
+		if e == 0 {
+			break
+		}
+		if d := e ^ tagHi; d < (1 << 24) {
+			idx := int(d)
+			km := keys[idx]
+			if km.hash == h && km.length == blen {
+				if dictEvalBytesEqualSameLen(arena[km.off:km.off+blen], b) {
+					return idx, false, true, nil
+				}
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+
+	idx := len(keys)
+	if idx < t.limit &&
+		idx < cap(keys) &&
+		(t.scalarStride == 0 || len(t.scalars)+t.scalarStride <= cap(t.scalars)) &&
+		(t.numStrExt == 0 || (len(t.strCodes)+t.numStrExt <= cap(t.strCodes) && len(t.strPrefix)+t.numStrExt <= cap(t.strPrefix))) &&
+		idx < dictEvalMaxGroupsPerTbl {
+		buckets[pos] = tagHi | uint32(idx)
+		t.keys = append(keys, sameDictKeyMeta{hash: h, off: off, length: blen})
+		if t.scalarStride > 0 {
+			t.scalars = t.scalars[:len(t.scalars)+t.scalarStride]
+		}
+		if t.numStrExt > 0 {
+			t.strCodes = t.strCodes[:len(t.strCodes)+t.numStrExt]
+			t.strPrefix = t.strPrefix[:len(t.strPrefix)+t.numStrExt]
+		}
+		return idx, true, true, nil
+	}
+
+	return t.insertInArenaSlow(off, blen, h, tagHi, pos, maxMem, curMem, peakMem)
+}
+
+//go:noinline
+func (t *dictEvalLocalTable) insertInArenaSlow(
+	off, blen uint32,
+	h uint64,
+	tagHi uint32,
+	pos uint64,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) (int, bool, bool, error) {
+	keys := t.keys
+	if len(keys) >= dictEvalMaxGroupsPerTbl {
+		return -1, false, false, nil
+	}
+
+	willGrow := len(keys) >= t.limit ||
+		len(keys) >= cap(keys) ||
+		(t.scalarStride > 0 && len(t.scalars)+t.scalarStride > cap(t.scalars)) ||
+		(t.numStrExt > 0 && (len(t.strCodes)+t.numStrExt > cap(t.strCodes) || len(t.strPrefix)+t.numStrExt > cap(t.strPrefix)))
+
+	var preReserved int64
+	if willGrow {
+		proj := t.projectedBytesAfterInsert(0)
+		if t.localBudget > 0 && proj > t.localBudget {
+			return -1, false, false, nil
+		}
+		if maxMem > 0 && curMem != nil && proj > t.accounted {
+			delta := proj - t.accounted
+			if !tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
+				return -1, false, false, nil
+			}
+			preReserved = delta
+		}
+	}
+
+	buckets := t.buckets
+	if len(t.keys) >= t.limit {
+		t.grow()
+		buckets = t.buckets
+		mask := uint64(len(buckets) - 1)
+		pos = h & mask
+		for buckets[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+	}
+
+	idx := len(t.keys)
+	buckets[pos] = tagHi | uint32(idx)
+	t.keys = append(t.keys, sameDictKeyMeta{hash: h, off: off, length: blen})
+	if t.scalarStride > 0 {
+		oldLen := len(t.scalars)
+		need := oldLen + t.scalarStride
+		if cap(t.scalars) >= need {
+			t.scalars = t.scalars[:need]
+		} else {
+			newCap := max(cap(t.scalars)*2, need)
+			grown := make([]int64, need, newCap)
+			copy(grown, t.scalars)
+			t.scalars = grown
+		}
+	}
+	if t.numStrExt > 0 {
+		oldLen := len(t.strCodes)
+		need := oldLen + t.numStrExt
+		if cap(t.strCodes) >= need {
+			t.strCodes = t.strCodes[:need]
+		} else {
+			newCap := max(cap(t.strCodes)*2, need)
+			grown := make([]int32, need, newCap)
+			copy(grown, t.strCodes)
+			t.strCodes = grown
+		}
+		if cap(t.strPrefix) >= need {
+			t.strPrefix = t.strPrefix[:need]
+		} else {
+			newCap := max(cap(t.strPrefix)*2, need)
+			grown := make([]uint64, need, newCap)
+			copy(grown, t.strPrefix)
+			t.strPrefix = grown
+		}
+	}
+
+	if willGrow && curMem != nil {
+		actualAccounted := t.accounted + preReserved
+		curBytes := t.approxBytes()
+		if curBytes > actualAccounted {
+			if tryReserveAtomicMem(curMem, peakMem, curBytes-actualAccounted, maxMem) {
+				t.accounted = curBytes
+			} else {
+				t.accounted = actualAccounted
+			}
+		} else if curBytes < actualAccounted {
+			curMem.Add(curBytes - actualAccounted)
+			t.accounted = curBytes
+		} else {
+			t.accounted = curBytes
+		}
+	}
+	return idx, true, true, nil
+}
+
 // ============================================================================
 // Phase-1 Chunked Pooled Slab Partition Staging Buffers (Zero Growth Memmove)
 // ============================================================================
@@ -1892,12 +2092,73 @@ func (pb *dictEvalPartBuf) appendRecord1StrInline(
 	pb.totalBytes += recSize
 }
 
+// appendRecord1StrDictRefInline writes a single-string-ext record whose string
+// extreme is encoded as an 8-byte zero-copy dictionary reference (dictRefID in
+// the existing 4-byte header strLen field + 4-byte uint32 LE dictCode payload)
+// directly into pb.buf when the caller has verified len(pb.buf)+recSize <= cap(pb.buf).
+func (pb *dictEvalPartBuf) appendRecord1StrDictRefInline(
+	h uint64,
+	keyBytes []byte,
+	recScalars []int64,
+	stride int,
+	refID, code uint32,
+	recSize int,
+) {
+	oldLen := len(pb.buf)
+	need := oldLen + recSize
+	pb.buf = pb.buf[:need]
+	dst := pb.buf[oldLen:need]
+	_ = dst[recSize-1]
+	binary.LittleEndian.PutUint64(dst[0:8], h)
+	binary.LittleEndian.PutUint32(dst[8:12], uint32(len(keyBytes)))
+	off := 12
+	switch stride {
+	case 0:
+	case 1:
+		binary.LittleEndian.PutUint64(dst[12:20], uint64(recScalars[0]))
+		off = 20
+	case 4:
+		_ = recScalars[3]
+		binary.LittleEndian.PutUint64(dst[12:20], uint64(recScalars[0]))
+		binary.LittleEndian.PutUint64(dst[20:28], uint64(recScalars[1]))
+		binary.LittleEndian.PutUint64(dst[28:36], uint64(recScalars[2]))
+		binary.LittleEndian.PutUint64(dst[36:44], uint64(recScalars[3]))
+		off = 44
+	default:
+		for i := 0; i < stride; i++ {
+			binary.LittleEndian.PutUint64(dst[off:off+8], uint64(recScalars[i]))
+			off += 8
+		}
+	}
+	binary.LittleEndian.PutUint32(dst[off:off+4], dictEvalStrDictRefBit|refID)
+	off += 4
+	off += copyShortNonOverlapping(dst[off:], keyBytes)
+	binary.LittleEndian.PutUint32(dst[off:off+4], code)
+	pb.curRecs++
+	pb.count++
+	pb.totalBytes += recSize
+}
+
 func (pb *dictEvalPartBuf) appendRecordFast(
 	h uint64,
 	keyBytes []byte,
 	recScalars []int64,
 	stride int,
 	recStrs [][]byte,
+	numStr int,
+	recSize int,
+	wantCap int,
+) {
+	pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, nil, numStr, recSize, wantCap)
+}
+
+func (pb *dictEvalPartBuf) appendRecordWithRefs(
+	h uint64,
+	keyBytes []byte,
+	recScalars []int64,
+	stride int,
+	recStrs [][]byte,
+	recStrRefs []uint64,
 	numStr int,
 	recSize int,
 	wantCap int,
@@ -1939,22 +2200,32 @@ func (pb *dictEvalPartBuf) appendRecordFast(
 	if numStr == 0 {
 		copyShortNonOverlapping(dst[off:], keyBytes)
 	} else if numStr == 1 {
-		sb := recStrs[0]
-		if sb == nil {
-			binary.LittleEndian.PutUint32(dst[off:off+4], dictEvalStrUnset)
-			off += 4
-			copyShortNonOverlapping(dst[off:], keyBytes)
-		} else {
-			binary.LittleEndian.PutUint32(dst[off:off+4], uint32(len(sb)))
+		if len(recStrRefs) > 0 && recStrRefs[0] != 0 {
+			rc := recStrRefs[0]
+			binary.LittleEndian.PutUint32(dst[off:off+4], dictEvalStrDictRefBit|uint32(rc>>32))
 			off += 4
 			off += copyShortNonOverlapping(dst[off:], keyBytes)
-			if len(sb) > 0 {
-				copy(dst[off:], sb)
+			binary.LittleEndian.PutUint32(dst[off:off+4], uint32(rc))
+		} else {
+			sb := recStrs[0]
+			if sb == nil {
+				binary.LittleEndian.PutUint32(dst[off:off+4], dictEvalStrUnset)
+				off += 4
+				copyShortNonOverlapping(dst[off:], keyBytes)
+			} else {
+				binary.LittleEndian.PutUint32(dst[off:off+4], uint32(len(sb)))
+				off += 4
+				off += copyShortNonOverlapping(dst[off:], keyBytes)
+				if len(sb) > 0 {
+					copy(dst[off:], sb)
+				}
 			}
 		}
 	} else {
 		for si := 0; si < numStr; si++ {
-			if recStrs[si] == nil {
+			if len(recStrRefs) > si && recStrRefs[si] != 0 {
+				binary.LittleEndian.PutUint32(dst[off:off+4], dictEvalStrDictRefBit|uint32(recStrRefs[si]>>32))
+			} else if recStrs[si] == nil {
 				binary.LittleEndian.PutUint32(dst[off:off+4], dictEvalStrUnset)
 			} else {
 				binary.LittleEndian.PutUint32(dst[off:off+4], uint32(len(recStrs[si])))
@@ -1963,7 +2234,10 @@ func (pb *dictEvalPartBuf) appendRecordFast(
 		}
 		off += copyShortNonOverlapping(dst[off:], keyBytes)
 		for si := 0; si < numStr; si++ {
-			if sb := recStrs[si]; len(sb) > 0 {
+			if len(recStrRefs) > si && recStrRefs[si] != 0 {
+				binary.LittleEndian.PutUint32(dst[off:off+4], uint32(recStrRefs[si]))
+				off += 4
+			} else if sb := recStrs[si]; len(sb) > 0 {
 				off += copy(dst[off:], sb)
 			}
 		}
@@ -2036,11 +2310,15 @@ func (pb *dictEvalPartBuf) compactInPlace(
 	hdrSize := 12 + stride*8 + numStr*4
 
 	var strScratchBuf [4][]byte
+	var strRefScratchBuf [4]uint64
 	var recStrs [][]byte
+	var recStrRefs []uint64
 	if numStr <= len(strScratchBuf) {
 		recStrs = strScratchBuf[:numStr]
+		recStrRefs = strRefScratchBuf[:numStr]
 	} else {
 		recStrs = make([][]byte, numStr)
+		recStrRefs = make([]uint64, numStr)
 	}
 	for gi := range compTbl.keys {
 		km := compTbl.keys[gi]
@@ -2052,10 +2330,18 @@ func (pb *dictEvalPartBuf) compactInPlace(
 				m := compTbl.strMeta[base+si]
 				if m.len == dictEvalStrUnset {
 					recStrs[si] = nil
+					recStrRefs[si] = 0
+				} else if rawChunk := compTbl.strChunk[base+si]; (rawChunk & dictEvalChunkDictRef) != 0 {
+					refID := rawChunk & dictEvalChunkIdxMask
+					recStrRefs[si] = (uint64(refID) << 32) | uint64(m.off)
+					recStrs[si] = nil
+					recSize += 4
 				} else if m.len == 0 {
 					recStrs[si] = emptyNonNilBytes
+					recStrRefs[si] = 0
 				} else {
 					recStrs[si] = compTbl.strBytesAt(base+si, m)
+					recStrRefs[si] = 0
 					recSize += int(m.len)
 				}
 			}
@@ -2079,7 +2365,7 @@ func (pb *dictEvalPartBuf) compactInPlace(
 				freshReserved += int64(wantCap)
 			}
 		}
-		fresh.appendRecordFast(km.hash, kb, sc, stride, recStrs, numStr, recSize, wantCap)
+		fresh.appendRecordWithRefs(km.hash, kb, sc, stride, recStrs, recStrRefs, numStr, recSize, wantCap)
 		if curMem != nil && fresh.capBytes != freshReserved {
 			diff := fresh.capBytes - freshReserved
 			if diff > 0 {
@@ -2233,10 +2519,12 @@ type dictEvalPhase2Table struct {
 	keyArena       []byte
 	scalars        []int64
 	strMeta        []dictEvalStrMeta
-	strChunk       []uint32 // chunk index into zeroCopyChunks for each strMeta slot
+	strChunk       []uint32 // chunk index into zeroCopyChunks (or dictEvalChunkDictRef|refID) for each strMeta slot
 	strArena       []byte
 	strArenaDead   int64
-	zeroCopyChunks [][]byte // immutable Phase-1 slabs alive for current partition/compaction
+	zeroCopyChunks [][]byte              // immutable Phase-1 slabs alive for current partition/compaction
+	dictReg        *radixDictRefRegistry // non-nil only during Phase-1 compactInPlace (never pooled)
+	dictRefs       []radixDictRef        // immutable lock-free Phase-2 snapshot (never pooled)
 	scalarStride   int
 	numStrExt      int
 	limit          int
@@ -2252,6 +2540,8 @@ func acquireDictEvalPhase2Table(initCap, scalarStride, numStrExt int, maxBudget 
 			t.scalarStride = scalarStride
 			t.numStrExt = numStrExt
 			t.accounted = 0
+			t.dictReg = nil
+			t.dictRefs = nil
 			t.reset()
 			return t
 		}
@@ -2261,7 +2551,12 @@ func acquireDictEvalPhase2Table(initCap, scalarStride, numStrExt int, maxBudget 
 }
 
 func releaseDictEvalPhase2Table(t *dictEvalPhase2Table) {
-	if t == nil || t.approxBytes() > maxPooledColumnarSlabBytes {
+	if t == nil {
+		return
+	}
+	t.dictReg = nil
+	t.dictRefs = nil
+	if t.approxBytes() > maxPooledColumnarSlabBytes {
 		return
 	}
 	clear(t.zeroCopyChunks)
@@ -2320,9 +2615,31 @@ func (t *dictEvalPhase2Table) keyBytesAt(gi int, km sameDictKeyMeta) []byte {
 	return t.keyArena[km.off : km.off+km.length]
 }
 
+func (t *dictEvalPhase2Table) resolveDictRefBytes(refID, code uint32) []byte {
+	var d radixDictRef
+	if len(t.dictRefs) > 0 {
+		d = t.dictRefs[refID]
+	} else {
+		t.dictReg.mu.Lock()
+		d = t.dictReg.refs[refID]
+		t.dictReg.mu.Unlock()
+	}
+	s := d.offsets[code]
+	e := d.offsets[code+1]
+	if s == e {
+		return emptyNonNilBytes
+	}
+	return d.arena[s:e]
+}
+
 func (t *dictEvalPhase2Table) strBytesAt(idx int, m dictEvalStrMeta) []byte {
+	if idx < len(t.strChunk) {
+		if rawChunk := t.strChunk[idx]; (rawChunk & dictEvalChunkDictRef) != 0 {
+			return t.resolveDictRefBytes(rawChunk&dictEvalChunkIdxMask, m.off)
+		}
+	}
 	if len(t.zeroCopyChunks) > 0 {
-		cIdx := t.strChunk[idx] &^ dictEvalChunkPfxValid
+		cIdx := t.strChunk[idx] & dictEvalChunkIdxMask
 		return t.zeroCopyChunks[cIdx][m.off : m.off+m.len]
 	}
 	return t.strArena[m.off : m.off+m.len]
@@ -2462,7 +2779,9 @@ func (t *dictEvalPhase2Table) findOrInsertZeroCopy(
 		uint64(len(keyArena))+uint64(len(kb)) <= math.MaxUint32 {
 		buckets[pos] = tagHi | uint32(idx)
 		off := uint32(len(keyArena))
-		t.keyArena = append(keyArena, kb...)
+		newArena := keyArena[:len(keyArena)+len(kb)]
+		copyShortNonOverlapping(newArena[off:], kb)
+		t.keyArena = newArena
 		t.keys = append(keys, sameDictKeyMeta{hash: h, off: off, length: blen})
 		if t.scalarStride > 0 {
 			t.scalars = t.scalars[:len(t.scalars)+t.scalarStride]
@@ -2474,6 +2793,7 @@ func (t *dictEvalPhase2Table) findOrInsertZeroCopy(
 			t.strChunk = t.strChunk[:need]
 			for i := oldLen; i < need; i++ {
 				t.strMeta[i].len = dictEvalStrUnset
+				t.strChunk[i] = 0
 			}
 		}
 		return idx, true, nil
@@ -2559,6 +2879,7 @@ func (t *dictEvalPhase2Table) insertZeroCopySlow(
 		}
 		for i := oldLen; i < need; i++ {
 			t.strMeta[i].len = dictEvalStrUnset
+			t.strChunk[i] = 0
 		}
 	}
 	if willGrow && curMem != nil {
@@ -2587,15 +2908,22 @@ func (t *dictEvalPhase2Table) updateStrExtZeroCopy(
 		// payload bytes; prefix is loaded only if a second record hits this group.
 		m.off = valOff
 		m.len = uint32(len(val))
-		t.strChunk[slot] = chunkIdx // dictEvalChunkPfxValid clear
+		t.strChunk[slot] = chunkIdx // dictEvalChunkPfxValid & dictEvalChunkDictRef clear
 		return
 	}
 
 	rawChunk := t.strChunk[slot]
-	cIdx := rawChunk &^ dictEvalChunkPfxValid
+	cIdx := rawChunk & dictEvalChunkIdxMask
+	isPrevRef := (rawChunk & dictEvalChunkDictRef) != 0
+	var prevBytes []byte
 	if (rawChunk & dictEvalChunkPfxValid) == 0 {
-		m.pfx = bePrefix8(t.zeroCopyChunks[cIdx][m.off : m.off+m.len])
-		t.strChunk[slot] = cIdx | dictEvalChunkPfxValid
+		if isPrevRef {
+			prevBytes = t.resolveDictRefBytes(cIdx, m.off)
+		} else {
+			prevBytes = t.zeroCopyChunks[cIdx][m.off : m.off+m.len]
+		}
+		m.pfx = bePrefix8(prevBytes)
+		t.strChunk[slot] = rawChunk | dictEvalChunkPfxValid
 	}
 	pfx := bePrefix8(val)
 
@@ -2604,13 +2932,27 @@ func (t *dictEvalPhase2Table) updateStrExtZeroCopy(
 		if pfx < m.pfx {
 			better = true
 		} else if pfx == m.pfx {
-			better = compareBytesAfterPrefix8(val, t.zeroCopyChunks[cIdx][m.off:m.off+m.len]) < 0
+			if prevBytes == nil {
+				if isPrevRef {
+					prevBytes = t.resolveDictRefBytes(cIdx, m.off)
+				} else {
+					prevBytes = t.zeroCopyChunks[cIdx][m.off : m.off+m.len]
+				}
+			}
+			better = compareBytesAfterPrefix8(val, prevBytes) < 0
 		}
 	} else {
 		if pfx > m.pfx {
 			better = true
 		} else if pfx == m.pfx {
-			better = compareBytesAfterPrefix8(val, t.zeroCopyChunks[cIdx][m.off:m.off+m.len]) > 0
+			if prevBytes == nil {
+				if isPrevRef {
+					prevBytes = t.resolveDictRefBytes(cIdx, m.off)
+				} else {
+					prevBytes = t.zeroCopyChunks[cIdx][m.off : m.off+m.len]
+				}
+			}
+			better = compareBytesAfterPrefix8(val, prevBytes) > 0
 		}
 	}
 	if better {
@@ -2618,6 +2960,76 @@ func (t *dictEvalPhase2Table) updateStrExtZeroCopy(
 		m.len = uint32(len(val))
 		m.pfx = pfx
 		t.strChunk[slot] = chunkIdx | dictEvalChunkPfxValid
+	}
+}
+
+func (t *dictEvalPhase2Table) updateStrExtDictRef(
+	gi, si int,
+	isMax bool,
+	refID, code uint32,
+) {
+	slot := gi*t.numStrExt + si
+	m := &t.strMeta[slot]
+	if m.len == dictEvalStrUnset {
+		// Lazy MIN/MAX: store (refID, code) without touching dictionary bytes.
+		m.off = code
+		m.len = 0
+		t.strChunk[slot] = dictEvalChunkDictRef | refID
+		return
+	}
+
+	rawChunk := t.strChunk[slot]
+	cIdx := rawChunk & dictEvalChunkIdxMask
+	isPrevRef := (rawChunk & dictEvalChunkDictRef) != 0
+	if isPrevRef && cIdx == refID && m.off == code {
+		return
+	}
+	var prevBytes []byte
+	if (rawChunk & dictEvalChunkPfxValid) == 0 {
+		if isPrevRef {
+			prevBytes = t.resolveDictRefBytes(cIdx, m.off)
+		} else {
+			prevBytes = t.zeroCopyChunks[cIdx][m.off : m.off+m.len]
+		}
+		m.pfx = bePrefix8(prevBytes)
+		t.strChunk[slot] = rawChunk | dictEvalChunkPfxValid
+	}
+	val := t.resolveDictRefBytes(refID, code)
+	pfx := bePrefix8(val)
+
+	var better bool
+	if !isMax {
+		if pfx < m.pfx {
+			better = true
+		} else if pfx == m.pfx {
+			if prevBytes == nil {
+				if isPrevRef {
+					prevBytes = t.resolveDictRefBytes(cIdx, m.off)
+				} else {
+					prevBytes = t.zeroCopyChunks[cIdx][m.off : m.off+m.len]
+				}
+			}
+			better = compareBytesAfterPrefix8(val, prevBytes) < 0
+		}
+	} else {
+		if pfx > m.pfx {
+			better = true
+		} else if pfx == m.pfx {
+			if prevBytes == nil {
+				if isPrevRef {
+					prevBytes = t.resolveDictRefBytes(cIdx, m.off)
+				} else {
+					prevBytes = t.zeroCopyChunks[cIdx][m.off : m.off+m.len]
+				}
+			}
+			better = compareBytesAfterPrefix8(val, prevBytes) > 0
+		}
+	}
+	if better {
+		m.off = code
+		m.len = 0
+		m.pfx = pfx
+		t.strChunk[slot] = dictEvalChunkDictRef | dictEvalChunkPfxValid | refID
 	}
 }
 
@@ -2680,16 +3092,30 @@ func (t *dictEvalPhase2Table) consumeChunkZeroCopy(
 				dst[cntOff] += int64(binary.LittleEndian.Uint64(rec[cntByteOff : cntByteOff+8]))
 			}
 			if sl != dictEvalStrUnset {
-				if isNew {
-					m := &t.strMeta[gi]
-					m.off = uint32(sPos)
-					m.len = sl
-					t.strChunk[gi] = chunkIdx
+				if (sl & dictEvalStrDictRefBit) != 0 {
+					refID := sl & dictEvalChunkIdxMask
+					code := binary.LittleEndian.Uint32(buf[sPos : sPos+4])
+					if isNew {
+						m := &t.strMeta[gi]
+						m.off = code
+						m.len = 0
+						t.strChunk[gi] = dictEvalChunkDictRef | refID
+					} else {
+						t.updateStrExtDictRef(gi, 0, isMax, refID, code)
+					}
+					sPos += 4
 				} else {
-					sb := buf[sPos : sPos+int(sl)]
-					t.updateStrExtZeroCopy(gi, 0, isMax, chunkIdx, uint32(sPos), sb)
+					if isNew {
+						m := &t.strMeta[gi]
+						m.off = uint32(sPos)
+						m.len = sl
+						t.strChunk[gi] = chunkIdx
+					} else {
+						sb := buf[sPos : sPos+int(sl)]
+						t.updateStrExtZeroCopy(gi, 0, isMax, chunkIdx, uint32(sPos), sb)
+					}
+					sPos += int(sl)
 				}
-				sPos += int(sl)
 			}
 			pos = sPos
 		}
@@ -2752,9 +3178,16 @@ func (t *dictEvalPhase2Table) consumeChunkZeroCopy(
 				if sl == dictEvalStrUnset {
 					continue
 				}
-				sb := buf[sPos : sPos+int(sl)]
-				t.updateStrExtZeroCopy(gi, si, se.isMax, chunkIdx, uint32(sPos), sb)
-				sPos += int(sl)
+				if (sl & dictEvalStrDictRefBit) != 0 {
+					refID := sl & dictEvalChunkIdxMask
+					code := binary.LittleEndian.Uint32(buf[sPos : sPos+4])
+					t.updateStrExtDictRef(gi, si, se.isMax, refID, code)
+					sPos += 4
+				} else {
+					sb := buf[sPos : sPos+int(sl)]
+					t.updateStrExtZeroCopy(gi, si, se.isMax, chunkIdx, uint32(sPos), sb)
+					sPos += int(sl)
+				}
 			}
 		}
 		pos = sPos
@@ -2997,14 +3430,32 @@ func (t *dictEvalPhase2Table) consumeChunkCopied(
 				if sl == dictEvalStrUnset {
 					continue
 				}
-				if uint64(sl) > uint64(len(buf)-sPos) {
-					return fmt.Errorf("query: truncated dict-eval spilled chunk string at rec %d/%d", i, count)
+				var sb []byte
+				if (sl & dictEvalStrDictRefBit) != 0 {
+					if len(buf)-sPos < 4 {
+						return fmt.Errorf("query: truncated dict-eval spilled chunk dict-ref at rec %d/%d", i, count)
+					}
+					refID := sl & dictEvalChunkIdxMask
+					code := binary.LittleEndian.Uint32(buf[sPos : sPos+4])
+					sPos += 4
+					if refID == 0 || int(refID) >= len(t.dictRefs) {
+						return fmt.Errorf("query: invalid dict-eval spilled dict-ref %d at rec %d/%d", refID, i, count)
+					}
+					d := t.dictRefs[refID]
+					if int(code)+1 >= len(d.offsets) {
+						return fmt.Errorf("query: out-of-range dict-eval spilled dict-code %d at rec %d/%d", code, i, count)
+					}
+					sb = d.arena[d.offsets[code]:d.offsets[code+1]]
+				} else {
+					if uint64(sl) > uint64(len(buf)-sPos) {
+						return fmt.Errorf("query: truncated dict-eval spilled chunk string at rec %d/%d", i, count)
+					}
+					sb = buf[sPos : sPos+int(sl)]
+					sPos += int(sl)
 				}
-				sb := buf[sPos : sPos+int(sl)]
 				if err := t.updateStrExtCopied(gi, si, se.isMax, sb, maxMem, curMem, peakMem); err != nil {
 					return err
 				}
-				sPos += int(sl)
 			}
 		}
 		pos = sPos
@@ -3162,6 +3613,16 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	allowSpill := maxMem >= dictEvalMinSpillBudgetBytes
 	minSlabCap, maxSlabCap := chooseDictSlabBounds(phase1Workers, numParts, maxMem)
 
+	var dictReg *radixDictRefRegistry
+	if numStr > 0 && !tinyBudget && !radixDictRefForceDisable.Load() {
+		if maxMem == 0 {
+			dictReg = newRadixDictRefRegistry(0)
+		} else if maxMem >= 4<<20 {
+			dictReg = newRadixDictRefRegistry(maxMem / 4)
+		}
+	}
+	var dictRefs []radixDictRef
+
 	var (
 		scanCount                 atomic.Int64
 		curMem                    atomic.Int64
@@ -3190,6 +3651,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		workerPartLUTs            = make([]columnarPartLUTCache, phase1Workers)
 		workerRowArenas           = make([]ByteArena, phase1Workers)
 		workerEvalTuples          = make([][]Value, phase1Workers)
+		workerLastDictRefID       = make([]uint32, phase1Workers)
+		workerLastDictOffPtr      = make([]unsafe.Pointer, phase1Workers)
+		workerLastDictOffLen      = make([]int, phase1Workers)
+		workerLastDictArenaPtr    = make([]unsafe.Pointer, phase1Workers)
+		workerLastDictArenaLen    = make([]int, phase1Workers)
 	)
 
 	getOrCreateSpillStore := func() *dictEvalSpillStore {
@@ -3281,6 +3747,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 		for w := range workerRowArenas {
 			workerRowArenas[w].Release()
+		}
+		if dictReg != nil {
+			if pinned := dictReg.pinnedBytes(); pinned > 0 {
+				curMem.Add(-pinned)
+			}
 		}
 	}()
 
@@ -3432,6 +3903,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		keyBytes []byte,
 		recScalars []int64,
 		recStrs [][]byte,
+		recStrRefs []uint64,
 		recSize int,
 	) error {
 		if !allowSpill {
@@ -3535,7 +4007,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			off += 8
 		}
 		for si := 0; si < numStr; si++ {
-			if recStrs[si] == nil {
+			if len(recStrRefs) > si && recStrRefs[si] != 0 {
+				binary.LittleEndian.PutUint32(dst[off:off+4], dictEvalStrDictRefBit|uint32(recStrRefs[si]>>32))
+			} else if recStrs[si] == nil {
 				binary.LittleEndian.PutUint32(dst[off:off+4], dictEvalStrUnset)
 			} else {
 				binary.LittleEndian.PutUint32(dst[off:off+4], uint32(len(recStrs[si])))
@@ -3544,7 +4018,10 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 		off += copyShortNonOverlapping(dst[off:], keyBytes)
 		for si := 0; si < numStr; si++ {
-			if sb := recStrs[si]; len(sb) > 0 {
+			if len(recStrRefs) > si && recStrRefs[si] != 0 {
+				binary.LittleEndian.PutUint32(dst[off:off+4], uint32(recStrRefs[si]))
+				off += 4
+			} else if sb := recStrs[si]; len(sb) > 0 {
 				off += copy(dst[off:], sb)
 			}
 		}
@@ -3553,6 +4030,8 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 	getCompTbl := func(workerID int) (*dictEvalPhase2Table, error) {
 		if t := workerCompTbls[workerID]; t != nil {
+			t.dictReg = dictReg
+			t.dictRefs = dictRefs
 			return t, nil
 		}
 		var capBudget int64
@@ -3574,6 +4053,8 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 		}
 		t.accounted = initBytes
+		t.dictReg = dictReg
+		t.dictRefs = dictRefs
 		workerCompTbls[workerID] = t
 		return t, nil
 	}
@@ -3656,14 +4137,17 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		keyBytes []byte,
 		recScalars []int64,
 		recStrs [][]byte,
+		recStrRefs []uint64,
 	) error {
 		if uint64(len(keyBytes)) > math.MaxUint32 {
 			return ErrMemoryLimitExceeded
 		}
 		recSize := hdrSize + len(keyBytes)
 		for si := 0; si < numStr; si++ {
-			if sb := recStrs[si]; sb != nil {
-				if uint64(len(sb)) >= dictEvalStrUnset {
+			if len(recStrRefs) > si && recStrRefs[si] != 0 {
+				recSize += 4
+			} else if sb := recStrs[si]; sb != nil {
+				if uint64(len(sb)) > uint64(dictEvalStrMaxInline) {
 					return ErrMemoryLimitExceeded
 				}
 				recSize += len(sb)
@@ -3674,7 +4158,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 		// Zero-alloc, zero-atomic fast path when active slab already has room.
 		if len(pb.buf)+recSize <= cap(pb.buf) {
-			pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, numStr, recSize, 0)
+			pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
 			return nil
 		}
 
@@ -3692,7 +4176,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			if len(pb.buf)+recSize <= cap(pb.buf) {
-				pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, numStr, recSize, 0)
+				pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
 				return nil
 			}
 		}
@@ -3717,7 +4201,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					return compErr
 				}
 				if len(pb.buf)+recSize <= cap(pb.buf) {
-					pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, numStr, recSize, 0)
+					pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
 					return nil
 				}
 				curVal = curMem.Load()
@@ -3738,7 +4222,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					wantCap = chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
 					proj = pb.projectedBytesAfterAppend(recSize, wantCap)
 					if proj > pb.accounted && curVal+(proj-pb.accounted) > maxMem {
-						return spillDirectRecord(workerID, wp, partIdx, h, keyBytes, recScalars, recStrs, recSize)
+						return spillDirectRecord(workerID, wp, partIdx, h, keyBytes, recScalars, recStrs, recStrRefs, recSize)
 					}
 				}
 			}
@@ -3756,7 +4240,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 							return err
 						}
 						if len(pb.buf)+recSize <= cap(pb.buf) {
-							pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, numStr, recSize, 0)
+							pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
 							return nil
 						}
 						return ErrMemoryLimitExceeded
@@ -3768,12 +4252,12 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					if _, sErr := evictIdleWorkers(workerID); sErr != nil {
 						return sErr
 					}
-					return spillDirectRecord(workerID, wp, partIdx, h, keyBytes, recScalars, recStrs, recSize)
+					return spillDirectRecord(workerID, wp, partIdx, h, keyBytes, recScalars, recStrs, recStrRefs, recSize)
 				}
 				pb.accounted += need
 			}
 		}
-		pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, numStr, recSize, wantCap)
+		pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, wantCap)
 		curBytes := pb.approxBytes()
 		if curBytes > pb.accounted {
 			delta := curBytes - pb.accounted
@@ -4119,7 +4603,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					}
 				}
 				kh := xxh3.Hash(keyBytes)
-				sErr := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs)
+				sErr := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs, nil)
 				if isTransformedKey && !isFastCapture {
 					rowArena.Reset()
 				}
@@ -4351,11 +4835,15 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 		wp := getWorkerParts(workerID)
 		var strScratchBuf [4][]byte
+		var strRefScratchBuf [4]uint64
 		var recStrs [][]byte
+		var recStrRefs []uint64
 		if numStr <= len(strScratchBuf) {
 			recStrs = strScratchBuf[:numStr]
+			recStrRefs = strRefScratchBuf[:numStr]
 		} else {
 			recStrs = make([][]byte, numStr)
+			recStrRefs = make([]uint64, numStr)
 		}
 		var scalarScratchBuf [8]int64
 		var recScalars []int64
@@ -4411,7 +4899,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				} else {
 					kh = xxh3.Hash(rawBytes)
 				}
-				return scatterRecord(workerID, wp, kh, rawBytes, recScalars, recStrs)
+				return scatterRecord(workerID, wp, kh, rawBytes, recScalars, recStrs, nil)
 			}
 			if useSparse {
 				for idx, ac := range activeCodes {
@@ -4438,6 +4926,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					if cnt == 0 {
 						continue
 					}
+					codeCounts[ci] = 0
 					if ci&255 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
@@ -4452,9 +4941,40 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						return err
 					}
 				}
+				workerCodeCountsDirtyLen[workerID] = 0
 			}
 			return nil
 		}
+
+		// Register immutable flat dictionary once per part so MIN/MAX string
+		// extremes can be scattered as 4-byte dict-code references instead of
+		// copying full string payloads (~80-150 B) into Phase-1 partition slabs.
+		var batchDictRefID uint32
+		useBatchDictRef := false
+		if numStr > 0 && dictReg != nil && hasFlat && keyCol.DictImmutable && len(dictOffsets) == dictLen+1 {
+			offPtr := unsafe.Pointer(unsafe.SliceData(dictOffsets))
+			arenaPtr := unsafe.Pointer(unsafe.SliceData(dictArena))
+			if prevID := workerLastDictRefID[workerID]; prevID != 0 &&
+				workerLastDictOffPtr[workerID] == offPtr && workerLastDictOffLen[workerID] == len(dictOffsets) &&
+				workerLastDictArenaPtr[workerID] == arenaPtr && workerLastDictArenaLen[workerID] == len(dictArena) {
+				batchDictRefID = prevID
+				useBatchDictRef = true
+			} else if refID, ok := registerDictRefCharged(dictReg, dictArena, dictOffsets, maxMem, &curMem, &peakMem); ok && refID > 0 && refID < (1<<30) {
+				workerLastDictRefID[workerID] = refID
+				workerLastDictOffPtr[workerID] = offPtr
+				workerLastDictOffLen[workerID] = len(dictOffsets)
+				workerLastDictArenaPtr[workerID] = arenaPtr
+				workerLastDictArenaLen[workerID] = len(dictArena)
+				batchDictRefID = refID
+				useBatchDictRef = true
+			}
+		}
+
+		// When anchored-capture extracts a subslice of a flat dictionary arena,
+		// dictEvalLocalTable indexes (off, len) directly into dictArena with
+		// zero keyArena memmove and zero keyArena allocations.
+		useLocalExternalArena := isFastCapture && hasFlat
+		dictSorted := keyCol.DictSorted
 
 		// Transformed dict key (REGEXP_REPLACE / LOWER / UPPER / SUBSTRING):
 		// collapse per-part dict entries in the worker's pooled 4-byte-bucket
@@ -4471,9 +4991,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			if tinyBudget {
-				local = newDictEvalLocalTable(initCap, stride, numStr, localBudget)
+				local = newDictEvalLocalTableWithArenaOpt(initCap, stride, numStr, localBudget, useLocalExternalArena)
 			} else {
-				local = acquireDictEvalLocalTable(initCap, stride, numStr, localBudget)
+				local = acquireDictEvalLocalTable(initCap, stride, numStr, localBudget, useLocalExternalArena)
 			}
 			initBytes := local.approxBytes()
 			if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
@@ -4486,7 +5006,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						return sErr
 					}
 				}
-				local = newDictEvalLocalTable(64, stride, numStr, localBudget)
+				local = newDictEvalLocalTableWithArenaOpt(64, stride, numStr, localBudget, useLocalExternalArena)
 				initBytes = local.approxBytes()
 				if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
 					if !allowSpill {
@@ -4507,7 +5027,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 		// Single vectorized '\n' check across the part's flat dictionary arena:
 		// when (?s) is active or no entry contains '\n', ExtractNoNewline skips
-		// per-string tail scanning entirely.
+		// per-string tail scanning entirely. Even when a dictionary contains
+		// sparse '\n' bytes, a monotonic arena cursor (nlValidFrom, nextNL)
+		// proves '\n'-freedom per entry in O(1) without per-string IndexByte.
 		dictNoNewline := false
 		if isFastCapture {
 			if fastCapture.dotMatchesNL {
@@ -4515,6 +5037,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			} else if hasFlat && len(dictArena) > 0 && (!filtered || len(matched) >= batch.Rows/4) {
 				dictNoNewline = keyCol.DictHasNoNewline()
 			}
+		}
+		nlValidFrom := 0
+		nextNL := -1
+		if dictNoNewline {
+			nextNL = len(dictArena)
 		}
 
 		rowArena := &workerRowArenas[workerID]
@@ -4526,32 +5053,73 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				workerEvalTuples[workerID] = evalTuple
 			}
 		}
-		processRegexpCode := func(ci int, cnt int64) error {
+		processRegexpCode := func(ci int, cnt int64, ascending bool) error {
 			if cnt == 0 || (keyFilterLUT != nil && keyFilterLUT[ci] == 0) {
 				return nil
 			}
-			var rawBytes []byte
+			var (
+				rawBytes []byte
+				rawStart uint32
+				rawEnd   uint32
+			)
 			if hasFlat {
-				rawBytes = dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
+				rawStart = dictOffsets[ci]
+				rawEnd = dictOffsets[ci+1]
+				rawBytes = dictArena[rawStart:rawEnd]
 			} else if dictBytes != nil {
 				rawBytes = dictBytes[ci]
 			} else {
 				rawBytes = stringAsReadOnlyBytes(keyCol.Dict[ci])
 			}
 
-			var keyBytes []byte
+			var (
+				keyBytes []byte
+				keyOff   uint32
+				keyLen   uint32
+			)
 			if isFastCapture {
-				var capBytes []byte
-				var ok bool
-				if dictNoNewline {
-					capBytes, ok = fastCapture.ExtractNoNewline(rawBytes)
+				entryHasNL := !dictNoNewline
+				if hasFlat && ascending && !dictNoNewline {
+					s := int(rawStart)
+					e := int(rawEnd)
+					if s < nlValidFrom {
+						entryHasNL = true
+					} else if e <= nextNL {
+						entryHasNL = false
+					} else if s > nextNL {
+						nlValidFrom = s
+						if rel := bytes.IndexByte(dictArena[s:], '\n'); rel >= 0 {
+							nextNL = s + rel
+						} else {
+							nextNL = len(dictArena)
+						}
+						entryHasNL = nextNL < e
+					} else {
+						entryHasNL = true
+					}
+				}
+				var (
+					capStart int
+					capEnd   int
+					ok       bool
+				)
+				if !entryHasNL {
+					capStart, capEnd, ok = fastCapture.ExtractNoNewlineRange(rawBytes)
 				} else {
-					capBytes, ok = fastCapture.Extract(rawBytes)
+					capStart, capEnd, ok = fastCapture.ExtractRange(rawBytes)
 				}
 				if ok {
-					keyBytes = capBytes
+					keyBytes = rawBytes[capStart:capEnd]
+					if useLocalExternalArena {
+						keyOff = rawStart + uint32(capStart)
+						keyLen = uint32(capEnd - capStart)
+					}
 				} else {
 					keyBytes = rawBytes
+					if useLocalExternalArena {
+						keyOff = rawStart
+						keyLen = rawEnd - rawStart
+					}
 				}
 			} else if isRegexp {
 				out, err := replaceAllRegexpBounded(plan.keyExpr.re, plan.keyExpr.reMode, rawBytes, plan.keyExpr.replBytes, rowArena)
@@ -4596,7 +5164,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				err   error
 			)
 			if local != nil {
-				gi, isNew, fits, err = local.findOrInsert(keyBytes, kh, maxMem, &curMem, &peakMem)
+				if useLocalExternalArena {
+					gi, isNew, fits, err = local.findOrInsertInArena(dictArena, keyOff, keyLen, kh, maxMem, &curMem, &peakMem)
+				} else {
+					gi, isNew, fits, err = local.findOrInsert(keyBytes, kh, maxMem, &curMem, &peakMem)
+				}
 				if err != nil {
 					if !isFastCapture {
 						rowArena.Reset()
@@ -4608,14 +5180,24 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if stride > 0 {
 					addDictEvalScalars(recScalars, &layout, cnt, runeLen, true)
 				}
-				for si := 0; si < numStr; si++ {
-					if len(rawBytes) == 0 {
-						recStrs[si] = emptyNonNilBytes
-					} else {
-						recStrs[si] = rawBytes
+				var passRefs []uint64
+				if useBatchDictRef {
+					rc := (uint64(batchDictRefID) << 32) | uint64(ci)
+					for si := 0; si < numStr; si++ {
+						recStrRefs[si] = rc
+						recStrs[si] = nil
+					}
+					passRefs = recStrRefs
+				} else {
+					for si := 0; si < numStr; si++ {
+						if len(rawBytes) == 0 {
+							recStrs[si] = emptyNonNilBytes
+						} else {
+							recStrs[si] = rawBytes
+						}
 					}
 				}
-				if err := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs); err != nil {
+				if err := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs, passRefs); err != nil {
 					if !isFastCapture {
 						rowArena.Reset()
 					}
@@ -4662,6 +5244,15 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					// and defer bePrefix8 until a second code collides on this group.
 					for si := 0; si < numStr; si++ {
 						local.strCodes[sBase+si] = int32(ci)
+					}
+				} else if ascending && dictSorted {
+					// Monotone dictionary fast path: entries are non-decreasing
+					// and ci increases strictly, so the first hit is exact MIN
+					// (zero work) and the latest hit is exact MAX (single store).
+					for si, se := range layout.strExts {
+						if se.isMax {
+							local.strCodes[sBase+si] = int32(ci)
+						}
 					}
 				} else {
 					rawPfx := bePrefix8(rawBytes)
@@ -4744,27 +5335,35 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						}
 					}
 				}
-				if err := processRegexpCode(ci, cnt); err != nil {
+				if err := processRegexpCode(ci, cnt, false); err != nil {
 					return err
 				}
 			}
 			workerCodeCountsDirtyLen[workerID] = 0
 		} else if local != nil && isFastCapture && hasFlat && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens || allASCII) {
-			// Hoisted anchored-capture hot loop (both clean and newline-bearing
-			// parts, and both rune-length-cached non-ASCII and byte-length-exact
-			// ASCII dicts): eliminates per-code closure dispatch and adds a
-			// 1-entry MRU key cache on sorted dictionaries, bypassing xxh3.Hash
-			// and local hash-table probes on consecutive runs of one key.
+			// Hoisted anchored-capture hot loop (both clean and sparse-newline
+			// parts, sorted and unsorted dicts, rune-length-cached non-ASCII
+			// and byte-length-exact ASCII dicts):
+			//  - Zero-copy dictArena keys in local table (zero keyArena memmove)
+			//  - Sparse-newline arena cursor (eliminates per-entry IndexByte)
+			//  - DictSorted monotone MIN/MAX (zero string compares on hits)
+			//  - 1-entry MRU key cache (skips xxh3 + local hash probe on runs)
+			//  - Hot L1 clearing of codeCounts[ci] (eliminates next-part clear)
 			sOff := layout.fastSumOff
 			cOff := layout.fastCntOff
 			isMax := layout.fastStrIsMax
 			hasLen := plan.hasLenAgg
 			hasLUT := keyFilterLUT != nil
 			noNL := dictNoNewline
+			sorted := dictSorted
 			var lastKey []byte
 			lastGI := -1
 			for ci, cnt := range codeCounts {
-				if cnt == 0 || (hasLUT && keyFilterLUT[ci] == 0) {
+				if cnt == 0 {
+					continue
+				}
+				codeCounts[ci] = 0
+				if hasLUT && keyFilterLUT[ci] == 0 {
 					continue
 				}
 				if ci&1023 == 0 {
@@ -4777,14 +5376,52 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						}
 					}
 				}
-				rawBytes := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
-				keyBytes := rawBytes
-				if noNL {
-					if capBytes, ok := fastCapture.ExtractNoNewline(rawBytes); ok {
-						keyBytes = capBytes
+				rawStart := dictOffsets[ci]
+				rawEnd := dictOffsets[ci+1]
+				rawBytes := dictArena[rawStart:rawEnd]
+				entryHasNL := false
+				if !noNL {
+					s := int(rawStart)
+					e := int(rawEnd)
+					if s < nlValidFrom {
+						entryHasNL = true
+					} else if e > nextNL {
+						if s > nextNL {
+							nlValidFrom = s
+							if rel := bytes.IndexByte(dictArena[s:], '\n'); rel >= 0 {
+								nextNL = s + rel
+							} else {
+								nextNL = len(dictArena)
+							}
+							entryHasNL = nextNL < e
+						} else {
+							entryHasNL = true
+						}
 					}
-				} else if capBytes, ok := fastCapture.Extract(rawBytes); ok {
-					keyBytes = capBytes
+				}
+				var (
+					capStart int
+					capEnd   int
+					ok       bool
+				)
+				if !entryHasNL {
+					capStart, capEnd, ok = fastCapture.ExtractNoNewlineRange(rawBytes)
+				} else {
+					capStart, capEnd, ok = fastCapture.ExtractRange(rawBytes)
+				}
+				var (
+					keyOff   uint32
+					keyLen   uint32
+					keyBytes []byte
+				)
+				if ok {
+					keyOff = rawStart + uint32(capStart)
+					keyLen = uint32(capEnd - capStart)
+					keyBytes = rawBytes[capStart:capEnd]
+				} else {
+					keyOff = rawStart
+					keyLen = rawEnd - rawStart
+					keyBytes = rawBytes
 				}
 				var runeLen int64
 				if hasLen {
@@ -4804,18 +5441,23 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					kh := xxh3.Hash(keyBytes)
 					var fits bool
 					var err error
-					gi, isNew, fits, err = local.findOrInsert(keyBytes, kh, maxMem, &curMem, &peakMem)
+					gi, isNew, fits, err = local.findOrInsertInArena(dictArena, keyOff, keyLen, kh, maxMem, &curMem, &peakMem)
 					if err != nil {
 						return err
 					}
 					if !fits {
 						addDictEvalScalars(recScalars, &layout, cnt, runeLen, true)
-						if len(rawBytes) == 0 {
+						var passRefs []uint64
+						if useBatchDictRef {
+							recStrRefs[0] = (uint64(batchDictRefID) << 32) | uint64(ci)
+							recStrs[0] = nil
+							passRefs = recStrRefs
+						} else if len(rawBytes) == 0 {
 							recStrs[0] = emptyNonNilBytes
 						} else {
 							recStrs[0] = rawBytes
 						}
-						if err := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs); err != nil {
+						if err := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs, passRefs); err != nil {
 							return err
 						}
 						lastGI = -1
@@ -4845,51 +5487,59 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					dstSc[sOff+2] = sumHi
 					dstSc[cOff] += cnt
 
-					rawPfx := bePrefix8(rawBytes)
-					bestRaw := local.strCodes[gi]
-					best := bestRaw & dictEvalLocalCodeMask
-					var bestPfx uint64
-					var bestBytes []byte
-					if (bestRaw & dictEvalLocalPfxValid) == 0 {
-						bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
-						bestPfx = bePrefix8(bestBytes)
-						local.strPrefix[gi] = bestPfx
-						local.strCodes[gi] = best | dictEvalLocalPfxValid
-					} else {
-						bestPfx = local.strPrefix[gi]
-					}
-					if !isMax {
-						if rawPfx < bestPfx {
-							local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
-							local.strPrefix[gi] = rawPfx
-						} else if rawPfx == bestPfx {
-							if bestBytes == nil {
-								bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
-							}
-							if compareBytesAfterPrefix8(rawBytes, bestBytes) < 0 {
-								local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
-							}
+					if sorted {
+						if isMax {
+							local.strCodes[gi] = int32(ci)
 						}
 					} else {
-						if rawPfx > bestPfx {
-							local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
-							local.strPrefix[gi] = rawPfx
-						} else if rawPfx == bestPfx {
-							if bestBytes == nil {
-								bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
-							}
-							if compareBytesAfterPrefix8(rawBytes, bestBytes) > 0 {
+						rawPfx := bePrefix8(rawBytes)
+						bestRaw := local.strCodes[gi]
+						best := bestRaw & dictEvalLocalCodeMask
+						var bestPfx uint64
+						var bestBytes []byte
+						if (bestRaw & dictEvalLocalPfxValid) == 0 {
+							bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+							bestPfx = bePrefix8(bestBytes)
+							local.strPrefix[gi] = bestPfx
+							local.strCodes[gi] = best | dictEvalLocalPfxValid
+						} else {
+							bestPfx = local.strPrefix[gi]
+						}
+						if !isMax {
+							if rawPfx < bestPfx {
 								local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
+								local.strPrefix[gi] = rawPfx
+							} else if rawPfx == bestPfx {
+								if bestBytes == nil {
+									bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+								}
+								if compareBytesAfterPrefix8(rawBytes, bestBytes) < 0 {
+									local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
+								}
+							}
+						} else {
+							if rawPfx > bestPfx {
+								local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
+								local.strPrefix[gi] = rawPfx
+							} else if rawPfx == bestPfx {
+								if bestBytes == nil {
+									bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+								}
+								if compareBytesAfterPrefix8(rawBytes, bestBytes) > 0 {
+									local.strCodes[gi] = int32(ci) | dictEvalLocalPfxValid
+								}
 							}
 						}
 					}
 				}
 			}
+			workerCodeCountsDirtyLen[workerID] = 0
 		} else {
 			for ci, cnt := range codeCounts {
 				if cnt == 0 {
 					continue
 				}
+				codeCounts[ci] = 0
 				if ci&255 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -4900,10 +5550,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						}
 					}
 				}
-				if err := processRegexpCode(ci, cnt); err != nil {
+				if err := processRegexpCode(ci, cnt, true); err != nil {
 					return err
 				}
 			}
+			workerCodeCountsDirtyLen[workerID] = 0
 		}
 
 		if local == nil {
@@ -4913,6 +5564,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		// Scatter collapsed unique per-part keys into the worker's flat streams.
 		lKeys := local.keys
 		lArena := local.keyArena
+		if useLocalExternalArena {
+			lArena = dictArena
+		}
 		lScalars := local.scalars
 		lStrCodes := local.strCodes
 		for gi := range lKeys {
@@ -4932,59 +5586,94 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			if stride > 0 {
 				sc = lScalars[gi*stride : (gi+1)*stride]
 			}
+			var passRefs []uint64
 			if numStr == 1 {
 				bestRaw := lStrCodes[gi]
-				var sb []byte
-				if bestRaw >= 0 {
-					best := bestRaw & dictEvalLocalCodeMask
-					if hasFlat {
-						sb = dictArena[dictOffsets[best]:dictOffsets[best+1]]
-					} else if dictBytes != nil {
-						sb = dictBytes[best]
-					} else {
-						sb = stringAsReadOnlyBytes(keyCol.Dict[best])
-					}
-					if len(sb) == 0 {
-						sb = emptyNonNilBytes
-					}
-				}
-				recSize := hdrSize + len(kb) + len(sb)
-				pb := &wp.parts[km.hash>>partShift]
-				if len(pb.buf)+recSize <= cap(pb.buf) && uint64(len(kb)) <= math.MaxUint32 && uint64(len(sb)) < dictEvalStrUnset {
-					pb.appendRecord1StrInline(km.hash, kb, sc, stride, sb, recSize)
-					continue
-				}
-				recStrs[0] = sb
-			} else if numStr > 0 {
-				sBase := gi * numStr
-				for si := 0; si < numStr; si++ {
-					bestRaw := lStrCodes[sBase+si]
-					if bestRaw < 0 {
-						recStrs[si] = nil
+				if useBatchDictRef && bestRaw >= 0 {
+					bestCode := uint32(bestRaw & dictEvalLocalCodeMask)
+					recSize := hdrSize + len(kb) + 4
+					pb := &wp.parts[km.hash>>partShift]
+					if len(pb.buf)+recSize <= cap(pb.buf) && uint64(len(kb)) <= math.MaxUint32 {
+						pb.appendRecord1StrDictRefInline(km.hash, kb, sc, stride, batchDictRefID, bestCode, recSize)
 						continue
 					}
-					best := bestRaw & dictEvalLocalCodeMask
-					var raw []byte
-					if hasFlat {
-						raw = dictArena[dictOffsets[best]:dictOffsets[best+1]]
-					} else if dictBytes != nil {
-						raw = dictBytes[best]
-					} else {
-						raw = stringAsReadOnlyBytes(keyCol.Dict[best])
+					recStrRefs[0] = (uint64(batchDictRefID) << 32) | uint64(bestCode)
+					recStrs[0] = nil
+					passRefs = recStrRefs
+				} else {
+					var sb []byte
+					if bestRaw >= 0 {
+						best := bestRaw & dictEvalLocalCodeMask
+						if hasFlat {
+							sb = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+						} else if dictBytes != nil {
+							sb = dictBytes[best]
+						} else {
+							sb = stringAsReadOnlyBytes(keyCol.Dict[best])
+						}
+						if len(sb) == 0 {
+							sb = emptyNonNilBytes
+						}
 					}
-					if len(raw) == 0 {
-						recStrs[si] = emptyNonNilBytes
-					} else {
-						recStrs[si] = raw
+					recSize := hdrSize + len(kb) + len(sb)
+					pb := &wp.parts[km.hash>>partShift]
+					if len(pb.buf)+recSize <= cap(pb.buf) && uint64(len(kb)) <= math.MaxUint32 && uint64(len(sb)) <= uint64(dictEvalStrMaxInline) {
+						pb.appendRecord1StrInline(km.hash, kb, sc, stride, sb, recSize)
+						continue
+					}
+					recStrs[0] = sb
+				}
+			} else if numStr > 0 {
+				sBase := gi * numStr
+				if useBatchDictRef {
+					hasRef := false
+					for si := 0; si < numStr; si++ {
+						bestRaw := lStrCodes[sBase+si]
+						if bestRaw < 0 {
+							recStrs[si] = nil
+							recStrRefs[si] = 0
+							continue
+						}
+						recStrRefs[si] = (uint64(batchDictRefID) << 32) | uint64(bestRaw&dictEvalLocalCodeMask)
+						recStrs[si] = nil
+						hasRef = true
+					}
+					if hasRef {
+						passRefs = recStrRefs
+					}
+				} else {
+					for si := 0; si < numStr; si++ {
+						bestRaw := lStrCodes[sBase+si]
+						if bestRaw < 0 {
+							recStrs[si] = nil
+							continue
+						}
+						best := bestRaw & dictEvalLocalCodeMask
+						var raw []byte
+						if hasFlat {
+							raw = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+						} else if dictBytes != nil {
+							raw = dictBytes[best]
+						} else {
+							raw = stringAsReadOnlyBytes(keyCol.Dict[best])
+						}
+						if len(raw) == 0 {
+							recStrs[si] = emptyNonNilBytes
+						} else {
+							recStrs[si] = raw
+						}
 					}
 				}
 			}
-			if err := scatterRecord(workerID, wp, km.hash, kb, sc, recStrs); err != nil {
+			if err := scatterRecord(workerID, wp, km.hash, kb, sc, recStrs, passRefs); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+	if dictReg != nil {
+		dictRefs = dictReg.snapshot()
+	}
 	preFilter.release()
 	for w := range workerPartLUTs {
 		workerPartLUTs[w].release()
@@ -5417,8 +6106,10 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					}
 				}
 				tbl.accounted = initBytes
+				tbl.dictRefs = dictRefs
 			} else {
 				tbl.reset()
+				tbl.dictRefs = dictRefs
 			}
 
 			// Opportunistically pre-size buckets and entry slices for this partition
@@ -6004,6 +6695,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				buildErr = ErrMemoryLimitExceeded
 			} else {
 				tbl.accounted = initBytes
+				tbl.dictRefs = dictRefs
 				buildErr = store.ForEachChunk(ctx, partIdx, &readScratch, func(chunk []byte, recs int) error {
 					return tbl.consumeChunkCopied(chunk, recs, &layout, partTblMaxMem, &curMem, &peakMem)
 				})
@@ -6345,8 +7037,34 @@ func countDictKeyPartCodes[C ~int64 | ~uint32](
 				}
 			}
 		} else if !keyNullable && vis == nil {
-			for _, c := range codes {
-				if uint64(c) < uDict {
+			n := len(codes)
+			i := 0
+			for ; i+3 < n; i += 4 {
+				c0 := uint64(codes[i])
+				c1 := uint64(codes[i+1])
+				c2 := uint64(codes[i+2])
+				c3 := uint64(codes[i+3])
+				if c0 == c1 && c0 == c2 && c0 == c3 {
+					if c0 < uDict {
+						codeCounts[c0] += 4
+					}
+					continue
+				}
+				if c0 < uDict {
+					codeCounts[c0]++
+				}
+				if c1 < uDict {
+					codeCounts[c1]++
+				}
+				if c2 < uDict {
+					codeCounts[c2]++
+				}
+				if c3 < uDict {
+					codeCounts[c3]++
+				}
+			}
+			for ; i < n; i++ {
+				if c := uint64(codes[i]); c < uDict {
 					codeCounts[c]++
 				}
 			}
@@ -6388,8 +7106,44 @@ func countDictKeyPartCodes[C ~int64 | ~uint32](
 				}
 			}
 		} else if !keyNullable && vis == nil {
-			for _, c := range codes {
-				if uint64(c) < uDict {
+			n := len(codes)
+			i := 0
+			for ; i+3 < n; i += 4 {
+				c0 := uint64(codes[i])
+				c1 := uint64(codes[i+1])
+				c2 := uint64(codes[i+2])
+				c3 := uint64(codes[i+3])
+				if c0 == c1 && c0 == c2 && c0 == c3 {
+					if c0 < uDict {
+						codeCounts[c0] += 4
+					} else {
+						nullRows += 4
+					}
+					continue
+				}
+				if c0 < uDict {
+					codeCounts[c0]++
+				} else {
+					nullRows++
+				}
+				if c1 < uDict {
+					codeCounts[c1]++
+				} else {
+					nullRows++
+				}
+				if c2 < uDict {
+					codeCounts[c2]++
+				} else {
+					nullRows++
+				}
+				if c3 < uDict {
+					codeCounts[c3]++
+				} else {
+					nullRows++
+				}
+			}
+			for ; i < n; i++ {
+				if c := uint64(codes[i]); c < uDict {
 					codeCounts[c]++
 				} else {
 					nullRows++

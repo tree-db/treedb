@@ -1,0 +1,1442 @@
+package sql
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"unsafe"
+
+	"treedb.dev/collections"
+	"treedb.dev/internal/ordinalset"
+	"treedb.dev/query"
+)
+
+// scalarAggEntry stores one grouped correlation key tuple and its aggregate value.
+type scalarAggEntry struct {
+	key []query.Value
+	val query.Value
+}
+
+// resolvedScalarAggSubqueryExpr is an internal resolved AST node representing a
+// decorrelated correlated scalar aggregate subquery evaluated via a single
+// hash-grouped inner pass.
+type resolvedScalarAggSubqueryExpr struct {
+	OuterExprs []Expr
+	Int64Map   map[int64]query.Value
+	ValMap     map[uint64][]scalarAggEntry
+	EmptyVal   query.Value
+}
+
+func (*resolvedScalarAggSubqueryExpr) exprNode() {}
+
+// lookupInt64ProbeKey converts an outer probe value to an int64 lookup key
+// matching query.CompareValues(..., query.NullSemanticsSQL) against KindInt64.
+func lookupInt64ProbeKey(v query.Value) (int64, bool) {
+	switch v.Kind {
+	case query.KindInt64, query.KindDateTime:
+		return v.I64, true
+	case query.KindUint64:
+		if v.U64 <= math.MaxInt64 {
+			return int64(v.U64), true
+		}
+		return 0, false
+	case query.KindFloat64:
+		f := v.F64
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= float64(math.MinInt64) && f < 0x1p63 {
+			return int64(f), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+// canUseNativeDecorrelatedInner reports whether an inner decorrelated GROUP BY
+// SELECT is eligible to try TreeDB's native columnar fast path.
+func (ec *extendedExecCtx) canUseNativeDecorrelatedInner(stmt *SelectStmt) bool {
+	if stmt == nil || ec.loadTable != nil {
+		return false
+	}
+	if len(stmt.With) > 0 || stmt.setOp != nil || stmt.recursive != nil || stmt.Values != nil {
+		return false
+	}
+	if stmt.From.Name == "" || stmt.From.Subquery != nil || stmt.From.TableFunc != nil {
+		return false
+	}
+	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil {
+		return false
+	}
+	if _, isCTE := ec.ctes[stmt.From.Name]; isCTE {
+		return false
+	}
+	if selectExprsNeedExtended(stmt) {
+		return false
+	}
+	alias := stmt.From.Alias
+	if alias == "" {
+		alias = stmt.From.Name
+	}
+	for _, item := range stmt.Select {
+		if !item.Star && exprHasRootJSONExtract(item.Expr, alias, stmt.From.Name) {
+			return false
+		}
+	}
+	if exprHasRootJSONExtract(stmt.Where, alias, stmt.From.Name) {
+		return false
+	}
+	return true
+}
+
+// evalDecorrelatedInner executes a decorrelated inner GROUP BY query, using
+// TreeDB's native columnar engine when eligible and falling back cleanly to the
+// extended executor if native compilation returns ErrUnsupportedSQL.
+func (ec *extendedExecCtx) evalDecorrelatedInner(innerCopy *SelectStmt) (*memTable, error) {
+	if err := ec.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ec.canUseNativeDecorrelatedInner(innerCopy) {
+		nativeCopy := *innerCopy
+		nativeCopy.HasExtended = false
+		tbl, err := ec.evalSelect(&nativeCopy, nil)
+		if err == nil {
+			return tbl, nil
+		}
+		if !errors.Is(err, ErrUnsupportedSQL) {
+			return nil, err
+		}
+	}
+	extCopy := *innerCopy
+	extCopy.HasExtended = true
+	return ec.evalSelect(&extCopy, nil)
+}
+
+func exprHasRootJSONExtract(e Expr, alias, tableName string) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *JSONPathExpr:
+		if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
+			if id.Parts[0] == alias || id.Parts[0] == tableName {
+				return true
+			}
+		}
+		return exprHasRootJSONExtract(n.Target, alias, tableName)
+	case *FuncExpr:
+		if n.Name == "JSON_EXTRACT" && len(n.Args) > 0 {
+			if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 {
+				if id.Parts[0] == alias || id.Parts[0] == tableName {
+					return true
+				}
+			}
+		}
+		for _, a := range n.Args {
+			if exprHasRootJSONExtract(a, alias, tableName) {
+				return true
+			}
+		}
+	case *BinaryExpr:
+		return exprHasRootJSONExtract(n.Left, alias, tableName) || exprHasRootJSONExtract(n.Right, alias, tableName)
+	case *UnaryExpr:
+		return exprHasRootJSONExtract(n.Child, alias, tableName)
+	case *CastExpr:
+		return exprHasRootJSONExtract(n.Expr, alias, tableName)
+	case *BetweenExpr:
+		return exprHasRootJSONExtract(n.Child, alias, tableName) || exprHasRootJSONExtract(n.Low, alias, tableName) || exprHasRootJSONExtract(n.High, alias, tableName)
+	case *InExpr:
+		if exprHasRootJSONExtract(n.Child, alias, tableName) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprHasRootJSONExtract(item, alias, tableName) {
+				return true
+			}
+		}
+	case *LikeExpr:
+		return exprHasRootJSONExtract(n.Child, alias, tableName) || exprHasRootJSONExtract(n.Pattern, alias, tableName)
+	case *CaseExpr:
+		if exprHasRootJSONExtract(n.Operand, alias, tableName) || exprHasRootJSONExtract(n.Else, alias, tableName) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprHasRootJSONExtract(w.Cond, alias, tableName) || exprHasRootJSONExtract(w.Result, alias, tableName) {
+				return true
+			}
+		}
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if exprHasRootJSONExtract(el, alias, tableName) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return exprHasRootJSONExtract(n.Target, alias, tableName) || exprHasRootJSONExtract(n.Index, alias, tableName)
+	}
+	return false
+}
+
+func isVolatileDecorrelateFuncName(name string) bool {
+	upper := strings.ToUpper(name)
+	switch upper {
+	case "RANDOM", "GEN_RANDOM_UUID", "UUID_GENERATE_V4",
+		"NOW", "CURRENT_TIMESTAMP", "CLOCK_TIMESTAMP", "STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP",
+		"TIMEOFDAY", "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL":
+		return true
+	}
+	return strings.HasPrefix(upper, "PG_ADVISORY") || strings.HasPrefix(upper, "PG_TRY_ADVISORY")
+}
+
+// exprIsVolatileForDecorrelate reports whether e contains a volatile function
+// or subquery such that duplicating e into an additional IS NOT NULL predicate
+// could observe different values or side effects.
+func exprIsVolatileForDecorrelate(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		if isVolatileDecorrelateFuncName(n.Name) {
+			return true
+		}
+		for _, a := range n.Args {
+			if exprIsVolatileForDecorrelate(a) {
+				return true
+			}
+		}
+		return false
+	case *SubqueryExpr, *ExistsExpr, *InSubqueryExpr:
+		return true
+	case *BinaryExpr:
+		return exprIsVolatileForDecorrelate(n.Left) || exprIsVolatileForDecorrelate(n.Right)
+	case *UnaryExpr:
+		return exprIsVolatileForDecorrelate(n.Child)
+	case *CastExpr:
+		return exprIsVolatileForDecorrelate(n.Expr)
+	case *BetweenExpr:
+		return exprIsVolatileForDecorrelate(n.Child) || exprIsVolatileForDecorrelate(n.Low) || exprIsVolatileForDecorrelate(n.High)
+	case *InExpr:
+		if exprIsVolatileForDecorrelate(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprIsVolatileForDecorrelate(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return exprIsVolatileForDecorrelate(n.Child) || exprIsVolatileForDecorrelate(n.Pattern)
+	case *CaseExpr:
+		if exprIsVolatileForDecorrelate(n.Operand) || exprIsVolatileForDecorrelate(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprIsVolatileForDecorrelate(w.Cond) || exprIsVolatileForDecorrelate(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if exprIsVolatileForDecorrelate(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprIsVolatileForDecorrelate(n.Target) || exprIsVolatileForDecorrelate(n.Index)
+	case *JSONPathExpr:
+		return exprIsVolatileForDecorrelate(n.Target)
+	default:
+		return false
+	}
+}
+
+// selectHasVolatileDecorrelate reports whether sub contains any volatile
+// expression in its FROM/JOIN/CTE/WHERE/SELECT clauses whose result cannot
+// safely be evaluated once and shared across outer rows.
+func selectHasVolatileDecorrelate(sub *SelectStmt) bool {
+	if sub == nil {
+		return false
+	}
+	for _, cte := range sub.With {
+		if selectHasVolatileDecorrelate(cte.Query) {
+			return true
+		}
+	}
+	if sub.From.Subquery != nil && selectHasVolatileDecorrelate(sub.From.Subquery) {
+		return true
+	}
+	if sub.From.TableFunc != nil {
+		if isVolatileDecorrelateFuncName(sub.From.TableFunc.Name) {
+			return true
+		}
+		for _, arg := range sub.From.TableFunc.Args {
+			if exprIsVolatileForDecorrelate(arg) {
+				return true
+			}
+		}
+	}
+	checkJoin := func(j *JoinClause) bool {
+		if j == nil {
+			return false
+		}
+		if j.Subquery != nil && selectHasVolatileDecorrelate(j.Subquery) {
+			return true
+		}
+		if j.TableFunc != nil {
+			if isVolatileDecorrelateFuncName(j.TableFunc.Name) {
+				return true
+			}
+			for _, arg := range j.TableFunc.Args {
+				if exprIsVolatileForDecorrelate(arg) {
+					return true
+				}
+			}
+		}
+		return exprIsVolatileForDecorrelate(j.OnExpr)
+	}
+	if checkJoin(sub.Join) {
+		return true
+	}
+	for _, ej := range sub.ExtraJoins {
+		if checkJoin(ej) {
+			return true
+		}
+	}
+	if exprIsVolatileForDecorrelate(sub.Where) {
+		return true
+	}
+	for _, item := range sub.Select {
+		if !item.Star && exprIsVolatileForDecorrelate(item.Expr) {
+			return true
+		}
+	}
+	if exprIsVolatileForDecorrelate(sub.Having) {
+		return true
+	}
+	return false
+}
+
+// isNativePushdownOuterExpr reports whether outerExpr can safely be duplicated
+// into `outerExpr IS NOT NULL AND outerExpr IN (...)` / `outerExpr IS NULL OR
+// outerExpr NOT IN (...)` for native columnar execution.
+func isNativePushdownOuterExpr(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr, *LiteralExpr, *ParamExpr:
+		return true
+	case *BinaryExpr:
+		return isNativePushdownOuterExpr(n.Left) && isNativePushdownOuterExpr(n.Right)
+	case *UnaryExpr:
+		return isNativePushdownOuterExpr(n.Child)
+	case *CastExpr:
+		return isNativePushdownOuterExpr(n.Expr)
+	case *CaseExpr:
+		if n.Operand != nil && !isNativePushdownOuterExpr(n.Operand) {
+			return false
+		}
+		if n.Else != nil && !isNativePushdownOuterExpr(n.Else) {
+			return false
+		}
+		for _, w := range n.Whens {
+			if !isNativePushdownOuterExpr(w.Cond) || !isNativePushdownOuterExpr(w.Result) {
+				return false
+			}
+		}
+		return true
+	case *FuncExpr:
+		if strings.EqualFold(n.Name, "JSON_EXTRACT") || isVolatileDecorrelateFuncName(n.Name) {
+			return false
+		}
+		for _, a := range n.Args {
+			if !isNativePushdownOuterExpr(a) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func isNativeInListScalarValue(v query.Value) bool {
+	switch v.Kind {
+	case query.KindInt64, query.KindUint64, query.KindFloat64, query.KindString, query.KindBool, query.KindDateTime:
+		return true
+	default:
+		return false
+	}
+}
+
+// buildDecorrelatedExistsExpr evaluates a correlated equi-predicate EXISTS /
+// NOT EXISTS subquery once using grouped distinct key extraction (pushing down
+// onto TreeDB's columnar GROUP BY when eligible) and builds either a native
+// IN / NOT IN predicate (with exact SQL NULL guards) or an O(1) resolvedExistsExpr.
+func (ec *extendedExecCtx) buildDecorrelatedExistsExpr(
+	sub *SelectStmt,
+	innerOnly []Expr,
+	innerCorrExprs []Expr,
+	outerCorrExprs []Expr,
+	negated bool,
+	allowNativeInRewrite bool,
+	outerUUIDCol func(*IdentExpr) bool,
+) (Expr, error) {
+	if err := ec.ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Do not share volatile inner results across outer rows (each outer row must
+	// draw independently rather than reusing one materialized key set).
+	if selectHasVolatileDecorrelate(sub) {
+		return nil, fmt.Errorf("%w: correlated EXISTS with volatile inner expressions is not supported", ErrUnsupportedSQL)
+	}
+	for _, e := range innerOnly {
+		if exprIsVolatileForDecorrelate(e) {
+			return nil, fmt.Errorf("%w: correlated EXISTS with volatile inner expressions is not supported", ErrUnsupportedSQL)
+		}
+	}
+	for _, ie := range innerCorrExprs {
+		if exprIsVolatileForDecorrelate(ie) {
+			return nil, fmt.Errorf("%w: correlated EXISTS with volatile inner expressions is not supported", ErrUnsupportedSQL)
+		}
+	}
+
+	// Project inner correlation keys and push IS NOT NULL + positional GROUP BY
+	// so NULL keys are discarded early and duplicates are collapsed inside the
+	// inner columnar GROUP BY engine.
+	k := len(innerCorrExprs)
+	innerProj := make([]SelectItem, k)
+	innerGroupBy := make([]Expr, k)
+	whereConj := make([]Expr, 0, len(innerOnly)+k)
+	whereConj = append(whereConj, innerOnly...)
+	for i, ie := range innerCorrExprs {
+		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
+		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
+		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
+	}
+
+	innerCopy := *sub
+	innerCopy.Select = innerProj
+	innerCopy.Where = combineAndConjuncts(whereConj)
+	innerCopy.GroupBy = innerGroupBy
+	innerCopy.Having = nil
+	innerCopy.OrderBy = nil
+
+	innerTbl, err := ec.evalDecorrelatedInner(&innerCopy)
+	if err != nil {
+		return nil, err
+	}
+
+	// Fast path when inner returns 0 non-null keys:
+	// EXISTS is always FALSE, NOT EXISTS is always TRUE (including for NULL outer keys).
+	if len(innerTbl.rows) == 0 {
+		return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+	}
+
+	// Single-key native pushdown rewrite:
+	//   EXISTS     -> outerExpr IS NOT NULL AND outerExpr IN (v1, v2, ...)
+	//   NOT EXISTS -> outerExpr IS NULL OR outerExpr NOT IN (v1, v2, ...)
+	// Because the value list is non-empty and contains zero NULLs, both forms
+	// preserve exact 2-valued SQL EXISTS / NOT EXISTS semantics under all
+	// contexts (WHERE, AND, OR, NOT, NULL outer keys) while enabling TreeDB's
+	// native columnar scan & colPredIntIn / colPredDictIn pushdown.
+	// Skip when outerExpr has UUID type (IN literal compilation enforces strict
+	// UUID syntax on inner TEXT values instead of returning non-match).
+	if allowNativeInRewrite && k == 1 && isNativePushdownOuterExpr(outerCorrExprs[0]) && !isUUIDExpr(outerUUIDCol, outerCorrExprs[0]) {
+		uniq, allScalar, uErr := ec.collectUniqueSingleKeyValues(innerTbl.rows)
+		if uErr != nil {
+			return nil, uErr
+		}
+		if allScalar {
+			if len(uniq) == 0 {
+				return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+			}
+			var extraBytes int64
+			for _, v := range uniq {
+				if v.Kind == query.KindString {
+					extraBytes += int64(len(v.Bytes))
+				}
+			}
+			const perLitBytes = 96
+			if err := ec.budget.addBytes(int64(len(uniq))*perLitBytes + extraBytes + 64); err != nil {
+				return nil, err
+			}
+			litList := make([]Expr, len(uniq))
+			for i, v := range uniq {
+				litList[i] = &LiteralExpr{Val: v}
+			}
+			outerExpr := outerCorrExprs[0]
+			if negated {
+				return &BinaryExpr{
+					Op:    query.OpOr,
+					Left:  &UnaryExpr{Op: query.OpIsNull, Child: outerExpr},
+					Right: &InExpr{Child: outerExpr, List: litList, Negated: true},
+				}, nil
+			}
+			return &BinaryExpr{
+				Op:    query.OpAnd,
+				Left:  &UnaryExpr{Op: query.OpIsNotNull, Child: outerExpr},
+				Right: &InExpr{Child: outerExpr, List: litList, Negated: false},
+			}, nil
+		}
+	}
+
+	// Single-key int64 Int64DomainSet fast path for extended memTable probes.
+	if k == 1 && len(innerTbl.rows) > 64 {
+		allInt64 := true
+		intKeys := make([]int64, 0, len(innerTbl.rows))
+		for i, r := range innerTbl.rows {
+			if i&4095 == 0 {
+				if err := ec.ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if len(r) == 0 || r[0].IsNullOrMissing() {
+				continue
+			}
+			if r[0].Kind != query.KindInt64 {
+				allInt64 = false
+				break
+			}
+			intKeys = append(intKeys, r[0].I64)
+		}
+		if allInt64 {
+			if len(intKeys) == 0 {
+				return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+			}
+			if ds, ok := ordinalset.NewInt64DomainSetWithNull(intKeys, false); ok {
+				if err := ec.budget.addBytes(int64(ds.MemBytes()) + 64); err != nil {
+					ds.Release()
+					return nil, err
+				}
+				return &resolvedExistsExpr{
+					OuterExprs:  outerCorrExprs,
+					Int64Domain: ds,
+					Negated:     negated,
+				}, nil
+			}
+		}
+	}
+
+	// General deduplicated hash-set build (single or multi-key, any value kinds).
+	keySet := make(map[uint64][][]query.Value, len(innerTbl.rows))
+	var uniqueCount int64
+	for i, r := range innerTbl.rows {
+		if i&4095 == 0 {
+			if err := ec.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if len(r) < k {
+			continue
+		}
+		hasNull := false
+		for j := 0; j < k; j++ {
+			if r[j].IsNullOrMissing() {
+				hasNull = true
+				break
+			}
+		}
+		if hasNull {
+			continue
+		}
+		tup := r[:k:k]
+		h := query.HashValueTuple(tup)
+		dup := false
+		for _, existing := range keySet[h] {
+			if valueTuplesEqual(existing, tup) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		keySet[h] = append(keySet[h], tup)
+		uniqueCount++
+	}
+	if uniqueCount == 0 {
+		return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+	}
+	if err := ec.budget.addBytes(uniqueCount*56 + 64); err != nil {
+		return nil, err
+	}
+
+	return &resolvedExistsExpr{
+		OuterExprs: outerCorrExprs,
+		KeySet:     keySet,
+		Negated:    negated,
+	}, nil
+}
+
+func (ec *extendedExecCtx) collectUniqueSingleKeyValues(rows [][]query.Value) ([]query.Value, bool, error) {
+	seen := make(map[uint64][]query.Value, len(rows))
+	uniq := make([]query.Value, 0, len(rows))
+	for i, r := range rows {
+		if i&4095 == 0 {
+			if err := ec.ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
+		if len(r) == 0 || r[0].IsNullOrMissing() {
+			continue
+		}
+		v := r[0]
+		if !isNativeInListScalarValue(v) {
+			return nil, false, nil
+		}
+		h := query.HashValue(v)
+		dup := false
+		for _, existing := range seen[h] {
+			if cmp, ok := query.CompareValues(existing, v, query.NullSemanticsSQL); ok && cmp == 0 {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seen[h] = append(seen[h], v)
+		uniq = append(uniq, v)
+	}
+	return uniq, true, nil
+}
+
+// exprHasOnlyExistsSubqueries reports whether e contains at least one
+// ExistsExpr and contains no SubqueryExpr, InSubqueryExpr, or WindowExpr.
+func exprHasOnlyExistsSubqueries(e Expr) (hasExists bool, ok bool) {
+	ok = true
+	var walk func(cur Expr)
+	walk = func(cur Expr) {
+		if cur == nil || !ok {
+			return
+		}
+		switch n := cur.(type) {
+		case *ExistsExpr:
+			hasExists = true
+		case *SubqueryExpr, *InSubqueryExpr, *WindowExpr:
+			ok = false
+		case *BinaryExpr:
+			walk(n.Left)
+			walk(n.Right)
+		case *UnaryExpr:
+			walk(n.Child)
+		case *BetweenExpr:
+			walk(n.Child)
+			walk(n.Low)
+			walk(n.High)
+		case *InExpr:
+			walk(n.Child)
+			for _, item := range n.List {
+				walk(item)
+			}
+		case *LikeExpr:
+			walk(n.Child)
+			walk(n.Pattern)
+		case *FuncExpr:
+			for _, a := range n.Args {
+				walk(a)
+			}
+		case *CastExpr:
+			walk(n.Expr)
+		case *ArrayExpr:
+			for _, el := range n.Elements {
+				walk(el)
+			}
+		case *SubscriptExpr:
+			walk(n.Target)
+			walk(n.Index)
+		case *CaseExpr:
+			walk(n.Operand)
+			walk(n.Else)
+			for _, w := range n.Whens {
+				walk(w.Cond)
+				walk(w.Result)
+			}
+		case *JSONPathExpr:
+			walk(n.Target)
+		}
+	}
+	walk(e)
+	return hasExists, ok
+}
+
+// resolveExistsInWhereForNative replaces ExistsExpr nodes inside e using native
+// IN/NOT IN rewrites when eligible.
+func (ec *extendedExecCtx) resolveExistsInWhereForNative(e Expr, outer *outerScope, outerUUIDCol func(*IdentExpr) bool) (Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	switch n := e.(type) {
+	case *ExistsExpr:
+		return ec.resolveExistsSubqueryWithMode(n, outer, true, outerUUIDCol)
+	case *BinaryExpr:
+		l, err := ec.resolveExistsInWhereForNative(n.Left, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		r, err := ec.resolveExistsInWhereForNative(n.Right, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		if l == n.Left && r == n.Right {
+			return n, nil
+		}
+		return &BinaryExpr{Op: n.Op, Left: l, Right: r}, nil
+	case *UnaryExpr:
+		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		if ch == n.Child {
+			return n, nil
+		}
+		return &UnaryExpr{Op: n.Op, Child: ch}, nil
+	case *CaseExpr:
+		op, err := ec.resolveExistsInWhereForNative(n.Operand, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		el, err := ec.resolveExistsInWhereForNative(n.Else, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		whens := make([]CaseWhen, len(n.Whens))
+		changed := op != n.Operand || el != n.Else
+		for i, w := range n.Whens {
+			c, err := ec.resolveExistsInWhereForNative(w.Cond, outer, outerUUIDCol)
+			if err != nil {
+				return nil, err
+			}
+			r, err := ec.resolveExistsInWhereForNative(w.Result, outer, outerUUIDCol)
+			if err != nil {
+				return nil, err
+			}
+			if c != w.Cond || r != w.Result {
+				changed = true
+			}
+			whens[i] = CaseWhen{Cond: c, Result: r}
+		}
+		if !changed {
+			return n, nil
+		}
+		return &CaseExpr{Operand: op, Whens: whens, Else: el}, nil
+	case *BetweenExpr:
+		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		lo, err := ec.resolveExistsInWhereForNative(n.Low, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		hi, err := ec.resolveExistsInWhereForNative(n.High, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		if ch == n.Child && lo == n.Low && hi == n.High {
+			return n, nil
+		}
+		return &BetweenExpr{Child: ch, Low: lo, High: hi, Negated: n.Negated}, nil
+	case *InExpr:
+		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		changed := ch != n.Child
+		list := make([]Expr, len(n.List))
+		for i, item := range n.List {
+			ri, err := ec.resolveExistsInWhereForNative(item, outer, outerUUIDCol)
+			if err != nil {
+				return nil, err
+			}
+			if ri != item {
+				changed = true
+			}
+			list[i] = ri
+		}
+		if !changed {
+			return n, nil
+		}
+		return &InExpr{Child: ch, List: list, Negated: n.Negated}, nil
+	case *LikeExpr:
+		ch, err := ec.resolveExistsInWhereForNative(n.Child, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		pat, err := ec.resolveExistsInWhereForNative(n.Pattern, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		if ch == n.Child && pat == n.Pattern {
+			return n, nil
+		}
+		return &LikeExpr{Child: ch, Pattern: pat, CaseInsensitive: n.CaseInsensitive, Negated: n.Negated}, nil
+	case *FuncExpr:
+		changed := false
+		args := make([]Expr, len(n.Args))
+		for i, a := range n.Args {
+			ra, err := ec.resolveExistsInWhereForNative(a, outer, outerUUIDCol)
+			if err != nil {
+				return nil, err
+			}
+			if ra != a {
+				changed = true
+			}
+			args[i] = ra
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Args = args
+		return &cp, nil
+	case *CastExpr:
+		ch, err := ec.resolveExistsInWhereForNative(n.Expr, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		if ch == n.Expr {
+			return n, nil
+		}
+		return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
+	case *ArrayExpr:
+		changed := false
+		elems := make([]Expr, len(n.Elements))
+		for i, el := range n.Elements {
+			re, err := ec.resolveExistsInWhereForNative(el, outer, outerUUIDCol)
+			if err != nil {
+				return nil, err
+			}
+			if re != el {
+				changed = true
+			}
+			elems[i] = re
+		}
+		if !changed {
+			return n, nil
+		}
+		return &ArrayExpr{Elements: elems}, nil
+	case *SubscriptExpr:
+		t, err := ec.resolveExistsInWhereForNative(n.Target, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := ec.resolveExistsInWhereForNative(n.Index, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		if t == n.Target && idx == n.Index {
+			return n, nil
+		}
+		return &SubscriptExpr{Target: t, Index: idx}, nil
+	case *JSONPathExpr:
+		t, err := ec.resolveExistsInWhereForNative(n.Target, outer, outerUUIDCol)
+		if err != nil {
+			return nil, err
+		}
+		if t == n.Target {
+			return n, nil
+		}
+		return &JSONPathExpr{Target: t, Path: n.Path, AsText: n.AsText}, nil
+	default:
+		return e, nil
+	}
+}
+
+// tryExecNativeDecorrelatedWhere attempts to decorrelate EXISTS / NOT EXISTS in
+// stmt.Where and execute the outer query directly through TreeDB's native
+// columnar engine (evalNativeSelect), avoiding materializing a large outer
+// table into an in-memory memTable.
+//
+// If native execution is unavailable (e.g., multi-key EXISTS or an expression
+// rejected with ErrUnsupportedSQL), it returns the already-resolved WHERE in
+// preResolvedWhere so evalSelectWithMode does not re-evaluate inner subqueries.
+func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, outer *outerScope) (*memTable, Expr, bool, error) {
+	if outer != nil || stmt == nil || stmt.Where == nil || ec.loadTable != nil {
+		return nil, nil, false, nil
+	}
+	if stmt.From.Name == "" || stmt.From.Subquery != nil || stmt.From.TableFunc != nil {
+		return nil, nil, false, nil
+	}
+	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil {
+		return nil, nil, false, nil
+	}
+	if _, isCTE := ec.ctes[stmt.From.Name]; isCTE {
+		return nil, nil, false, nil
+	}
+	hasExists, onlyExists := exprHasOnlyExistsSubqueries(stmt.Where)
+	if !hasExists || !onlyExists {
+		return nil, nil, false, nil
+	}
+
+	// Ensure all non-WHERE clauses are native-compatible (no qualified star,
+	// no SELECT * on RowSchema, no subqueries/windows/extended aggs).
+	for _, item := range stmt.Select {
+		if item.Star {
+			return nil, nil, false, nil
+		}
+		if exprNeedsExtended(item.Expr) {
+			return nil, nil, false, nil
+		}
+	}
+	if exprNeedsExtended(stmt.Having) {
+		return nil, nil, false, nil
+	}
+	for _, ge := range stmt.GroupBy {
+		if exprNeedsExtended(ge) {
+			return nil, nil, false, nil
+		}
+	}
+	for _, ob := range stmt.OrderBy {
+		if exprNeedsExtended(ob.Expr) {
+			return nil, nil, false, nil
+		}
+	}
+
+	selIsPart, pErr := selectInvolvesPartitionedParent(ec.mgr, stmt)
+	if pErr != nil {
+		return nil, nil, false, pErr
+	}
+	if selIsPart {
+		return nil, nil, false, nil
+	}
+
+	col, err := ec.mgr.OpenCollection(stmt.From.Name)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, nil, false, nil
+		}
+		return nil, nil, false, err
+	}
+	meta := col.Meta()
+	schemaCols := collectionDeclaredColumnNames(meta)
+	// Require declared schema columns so outerScope is exact without scanning.
+	if len(schemaCols) == 0 {
+		return nil, nil, false, nil
+	}
+	if selectHasMixedJSONWithLookup(stmt, meta, nil) {
+		return nil, nil, false, nil
+	}
+
+	primaryAlias := stmt.From.Alias
+	if primaryAlias == "" {
+		primaryAlias = stmt.From.Name
+	}
+	// Avoid native path if outer SELECT/WHERE references the table alias as a
+	// root JSON document (handled specially via memTable.rootAliases).
+	for _, item := range stmt.Select {
+		if exprHasRootJSONExtract(item.Expr, primaryAlias, stmt.From.Name) {
+			return nil, nil, false, nil
+		}
+	}
+	if exprHasRootJSONExtract(stmt.Where, primaryAlias, stmt.From.Name) {
+		return nil, nil, false, nil
+	}
+
+	curScope := &outerScope{
+		aliases: make(map[string]bool, 4),
+		columns: make(map[string]bool, len(schemaCols)+2),
+	}
+	registerScopeSourceAlias(curScope.aliases, stmt.From.Name, primaryAlias)
+	curScope.columns["_id"] = true
+	curScope.columns["_doc"] = true
+	for _, cn := range schemaCols {
+		curScope.columns[cn] = true
+	}
+
+	var outerUUIDCol func(*IdentExpr) bool
+	if schema := meta.Options.RowSchema; schema != nil {
+		bareFrom := bareTableQualifier(stmt.From.Name)
+		outerUUIDCol = func(id *IdentExpr) bool {
+			if id == nil || len(id.Parts) == 0 {
+				return false
+			}
+			if len(id.Parts) == 2 {
+				q := id.Parts[0]
+				if q != primaryAlias && q != stmt.From.Name && q != bareFrom {
+					return false
+				}
+			} else if len(id.Parts) > 2 {
+				return false
+			}
+			colDef, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
+			return ok && colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+		}
+	}
+
+	resolvedWhere, err := ec.resolveExistsInWhereForNative(stmt.Where, curScope, outerUUIDCol)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if exprHasCustomNode(resolvedWhere) || exprNeedsExtended(resolvedWhere) {
+		return nil, resolvedWhere, false, nil
+	}
+
+	rewritten := *stmt
+	rewritten.Where = resolvedWhere
+	rewritten.With = nil // CTEs were already materialized in step 1 and consumed by inner subqueries.
+	rewritten.HasExtended = false
+
+	tbl, err := ec.evalNativeSelect(col, &rewritten, meta.Options.RowSchema)
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedSQL) {
+			return nil, resolvedWhere, false, nil
+		}
+		return nil, nil, false, err
+	}
+	return tbl, nil, true, nil
+}
+
+// classifyDecorrelatableScalarAgg verifies that e is a single supported scalar
+// aggregate function (COUNT(*), COUNT(x), COUNT(DISTINCT x), SUM(x), MIN(x),
+// MAX(x), AVG(x)) and returns its empty-group value (0 for COUNT, NULL for
+// SUM/MIN/MAX/AVG).
+func classifyDecorrelatableScalarAgg(e Expr) (*FuncExpr, query.Value, bool) {
+	fn, ok := e.(*FuncExpr)
+	if !ok || fn == nil {
+		return nil, query.Value{}, false
+	}
+	if len(fn.OrderBy) > 0 || len(fn.WithinGroup) > 0 {
+		return nil, query.Value{}, false
+	}
+	switch fn.Name {
+	case "COUNT":
+		if fn.Star {
+			if fn.Distinct || len(fn.Args) != 0 {
+				return nil, query.Value{}, false
+			}
+			return fn, query.Int64Value(0), true
+		}
+		if len(fn.Args) != 1 {
+			return nil, query.Value{}, false
+		}
+		if containsNonWindowAggregate(fn.Args[0]) || exprContainsWindow(fn.Args[0]) {
+			return nil, query.Value{}, false
+		}
+		return fn, query.Int64Value(0), true
+	case "SUM", "MIN", "MAX", "AVG":
+		if fn.Star || len(fn.Args) != 1 {
+			return nil, query.Value{}, false
+		}
+		if containsNonWindowAggregate(fn.Args[0]) || exprContainsWindow(fn.Args[0]) {
+			return nil, query.Value{}, false
+		}
+		return fn, query.NullValue(), true
+	default:
+		return nil, query.Value{}, false
+	}
+}
+
+// decorrelateScalarAggSubquery attempts to decorrelate a correlated scalar
+// aggregate subquery via a single hash-grouped inner pass:
+//
+//	SELECT <innerCorrExprs>, <aggExpr>
+//	FROM <innerFrom>
+//	WHERE <innerOnly> AND <innerCorrExprs IS NOT NULL>
+//	GROUP BY 1..k
+//
+// Any shape outside the safe equi-correlated single-aggregate subset fails
+// closed with ErrUnsupportedSQL.
+func (ec *extendedExecCtx) decorrelateScalarAggSubquery(n *SubqueryExpr, outer *outerScope) (Expr, error) {
+	unsupported := func() (Expr, error) {
+		return nil, fmt.Errorf("%w: correlated scalar subqueries are not supported", ErrUnsupportedSQL)
+	}
+	if n == nil || n.Query == nil {
+		return unsupported()
+	}
+	sub := n.Query
+	if sub.setOp != nil || sub.recursive != nil || sub.Values != nil {
+		return unsupported()
+	}
+	if len(sub.GroupBy) > 0 || sub.Having != nil || sub.Limit != nil || sub.Offset != nil || sub.Distinct {
+		return unsupported()
+	}
+	if sub.From.Name == "" && sub.From.Subquery == nil && sub.From.TableFunc == nil {
+		return unsupported()
+	}
+	if len(sub.Select) != 1 || sub.Select[0].Star || sub.Select[0].Expr == nil {
+		return unsupported()
+	}
+	aggFn, emptyVal, ok := classifyDecorrelatableScalarAgg(sub.Select[0].Expr)
+	if !ok {
+		return unsupported()
+	}
+	if sub.Where == nil {
+		return unsupported()
+	}
+
+	// Build local CTE scope and validate no outer references outside WHERE.
+	scopeCTEs := ec.ctes
+	if len(sub.With) > 0 {
+		scopeCTEs = make(map[string]*memTable, len(ec.ctes)+len(sub.With))
+		for k, v := range ec.ctes {
+			scopeCTEs[k] = v
+		}
+		for _, cte := range sub.With {
+			if cte.Query != nil {
+				cAliases, cCols := collectInnerScope(cte.Query, ec.mgr, scopeCTEs)
+				if selectRefsOuter(cte.Query, outer, cAliases, cCols, ec.mgr, scopeCTEs) {
+					return unsupported()
+				}
+			}
+			advanceLocalCTESchema(scopeCTEs, cte, ec.mgr)
+		}
+	}
+	innerAliases, innerCols, err := ec.resolveInnerScope(sub, outer, scopeCTEs)
+	if err != nil {
+		return nil, err
+	}
+
+	if sub.From.Subquery != nil {
+		dAliases, dCols := collectInnerScope(sub.From.Subquery, ec.mgr, scopeCTEs)
+		if selectRefsOuter(sub.From.Subquery, outer, dAliases, dCols, ec.mgr, scopeCTEs) {
+			return unsupported()
+		}
+	}
+	if sub.From.TableFunc != nil {
+		for _, arg := range sub.From.TableFunc.Args {
+			if exprRefsOuter(arg, outer, nil, nil, ec.mgr, scopeCTEs) {
+				return unsupported()
+			}
+		}
+	}
+	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+		return unsupported()
+	}
+	for _, ej := range sub.ExtraJoins {
+		if joinRefsOuter(ej, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+			return unsupported()
+		}
+	}
+	if sub.Unnest != nil && sub.Unnest.Path != "" {
+		unnestExpr := &IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}
+		preAliases, preCols, err := ec.resolveInnerScopeWithUnnest(sub, outer, scopeCTEs, false, unnestExpr)
+		if err != nil {
+			return nil, err
+		}
+		if exprRefsOuter(unnestExpr, outer, preAliases, preCols, ec.mgr, scopeCTEs) {
+			return unsupported()
+		}
+	}
+	if exprRefsOuter(aggFn, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+		return unsupported()
+	}
+	allAliases, unambigAliases, hasAgg := collectSelectAliases(sub)
+	for _, ob := range sub.OrderBy {
+		if orderByExprRefsOuter(ob.Expr, outer, innerAliases, innerCols, allAliases, unambigAliases, hasAgg, ec.mgr, scopeCTEs) {
+			return unsupported()
+		}
+	}
+
+	// Split WHERE into purely-inner predicates and equi-correlation predicates
+	// of the form innerExpr = outerExpr.
+	conjs := splitAndConjuncts(sub.Where)
+	var innerOnly []Expr
+	var innerCorrExprs []Expr
+	var outerCorrExprs []Expr
+	for _, conj := range conjs {
+		if !exprRefsOuter(conj, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+			innerOnly = append(innerOnly, conj)
+			continue
+		}
+		bin, ok := conj.(*BinaryExpr)
+		if !ok || bin.Op != query.OpEq {
+			return unsupported()
+		}
+		lOuter := exprRefsOuter(bin.Left, outer, innerAliases, innerCols, ec.mgr, scopeCTEs)
+		rOuter := exprRefsOuter(bin.Right, outer, innerAliases, innerCols, ec.mgr, scopeCTEs)
+		lInner := exprRefsInner(bin.Left, innerAliases, innerCols, outer)
+		rInner := exprRefsInner(bin.Right, innerAliases, innerCols, outer)
+		if lOuter && !lInner && !rOuter {
+			outerCorrExprs = append(outerCorrExprs, bin.Left)
+			innerCorrExprs = append(innerCorrExprs, bin.Right)
+		} else if rOuter && !rInner && !lOuter {
+			outerCorrExprs = append(outerCorrExprs, bin.Right)
+			innerCorrExprs = append(innerCorrExprs, bin.Left)
+		} else {
+			return unsupported()
+		}
+	}
+	if len(innerCorrExprs) == 0 {
+		return unsupported()
+	}
+	for _, ie := range innerCorrExprs {
+		if containsNonWindowAggregate(ie) || exprContainsWindow(ie) || exprIsVolatileForDecorrelate(ie) {
+			return unsupported()
+		}
+	}
+	// Do not share volatile inner results across outer rows.
+	if selectHasVolatileDecorrelate(sub) || exprIsVolatileForDecorrelate(aggFn) {
+		return unsupported()
+	}
+	for _, e := range innerOnly {
+		if exprIsVolatileForDecorrelate(e) {
+			return unsupported()
+		}
+	}
+
+	// Evaluate inner grouped aggregate ONCE:
+	//   SELECT <innerCorr_0>, ..., <innerCorr_{k-1}>, <aggFn>
+	//   FROM <innerFrom>
+	//   WHERE <innerOnly> AND <innerCorr_0 IS NOT NULL> ...
+	//   GROUP BY 1, ..., k
+	k := len(innerCorrExprs)
+	innerProj := make([]SelectItem, k+1)
+	innerGroupBy := make([]Expr, k)
+	whereConj := make([]Expr, 0, len(innerOnly)+k)
+	whereConj = append(whereConj, innerOnly...)
+	for i, ie := range innerCorrExprs {
+		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
+		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
+		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
+	}
+	innerProj[k] = SelectItem{Expr: aggFn, Alias: "__agg_val"}
+
+	innerCopy := *sub
+	innerCopy.Select = innerProj
+	innerCopy.Where = combineAndConjuncts(whereConj)
+	innerCopy.GroupBy = innerGroupBy
+	innerCopy.Having = nil
+	innerCopy.OrderBy = nil
+
+	innerTbl, err := ec.evalDecorrelatedInner(&innerCopy)
+	if err != nil {
+		return nil, err
+	}
+
+	isUUID := len(innerTbl.scalarTypes) > k && isUUIDDeclaredType(innerTbl.scalarTypes[k])
+
+	res := &resolvedScalarAggSubqueryExpr{
+		OuterExprs: outerCorrExprs,
+		EmptyVal:   emptyVal,
+	}
+
+	if len(innerTbl.rows) > 0 {
+		valSize := int64(unsafe.Sizeof(query.Value{}))
+		// Fast path: single int64 correlation key -> direct map[int64]query.Value.
+		builtInt64 := false
+		if k == 1 {
+			allInt64 := true
+			for i, r := range innerTbl.rows {
+				if i&4095 == 0 {
+					if err := ec.ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				if len(r) <= k || r[0].IsNullOrMissing() {
+					continue
+				}
+				if r[0].Kind != query.KindInt64 {
+					allInt64 = false
+					break
+				}
+			}
+			if allInt64 {
+				perEntry := 8 + valSize + 24
+				if err := ec.budget.addBytes(int64(len(innerTbl.rows))*perEntry + 64); err != nil {
+					return nil, err
+				}
+				m := make(map[int64]query.Value, len(innerTbl.rows))
+				for i, r := range innerTbl.rows {
+					if i&4095 == 0 {
+						if err := ec.ctx.Err(); err != nil {
+							return nil, err
+						}
+					}
+					if len(r) <= k || r[0].IsNullOrMissing() {
+						continue
+					}
+					v := r[k]
+					if extra := estimateValueBytes(v) - valSize; extra > 0 {
+						if err := ec.budget.addBytes(extra); err != nil {
+							return nil, err
+						}
+					}
+					m[r[0].I64] = v
+				}
+				res.Int64Map = m
+				builtInt64 = true
+			}
+		}
+
+		if !builtInt64 {
+			perEntry := 64 + valSize
+			if err := ec.budget.addBytes(int64(len(innerTbl.rows))*perEntry + 64); err != nil {
+				return nil, err
+			}
+			vm := make(map[uint64][]scalarAggEntry, len(innerTbl.rows))
+			for i, r := range innerTbl.rows {
+				if i&4095 == 0 {
+					if err := ec.ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				if len(r) <= k {
+					continue
+				}
+				hasNull := false
+				for j := 0; j < k; j++ {
+					if r[j].IsNullOrMissing() {
+						hasNull = true
+						break
+					}
+				}
+				if hasNull {
+					continue
+				}
+				key := r[:k:k]
+				val := r[k]
+				if extra := estimateValueBytes(val) - valSize; extra > 0 {
+					if err := ec.budget.addBytes(extra); err != nil {
+						return nil, err
+					}
+				}
+				h := query.HashValueTuple(key)
+				vm[h] = append(vm[h], scalarAggEntry{key: key, val: val})
+			}
+			res.ValMap = vm
+		}
+	}
+
+	if isUUID {
+		return &CastExpr{Expr: res, TargetType: "UUID"}, nil
+	}
+	return res, nil
+}
+
+// compileResolvedExistsMemExpr compiles a resolvedExistsExpr into a race-free
+// row evaluator supporting Int64DomainSet and general hash-set probes with
+// exact SQL NULL semantics.
+func compileResolvedExistsMemExpr(n *resolvedExistsExpr, tbl *memTable, params []ParamValue) (func(row []query.Value) (query.Value, error), error) {
+	outerCEs := make([]*compiledMemExpr, len(n.OuterExprs))
+	for i, oe := range n.OuterExprs {
+		ce, err := compileMemExpr(oe, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		outerCEs[i] = ce
+	}
+	if n.Int64Domain != nil && len(outerCEs) == 1 {
+		ds := n.Int64Domain
+		ce0 := outerCEs[0]
+		negated := n.Negated
+		return func(row []query.Value) (query.Value, error) {
+			v, err := ce0.eval(row)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if v.IsNullOrMissing() {
+				return query.BoolValue(negated), nil
+			}
+			found := false
+			if k, ok := lookupInt64ProbeKey(v); ok {
+				found = ds.ContainsInt64(k)
+			}
+			if negated {
+				found = !found
+			}
+			return query.BoolValue(found), nil
+		}, nil
+	}
+	keySet := n.KeySet
+	negated := n.Negated
+	return func(row []query.Value) (query.Value, error) {
+		var stackBuf [4]query.Value
+		var tuple []query.Value
+		if len(outerCEs) <= len(stackBuf) {
+			tuple = stackBuf[:len(outerCEs)]
+		} else {
+			tuple = make([]query.Value, len(outerCEs))
+		}
+		for i, ce := range outerCEs {
+			v, err := ce.eval(row)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if v.IsNullOrMissing() {
+				return query.BoolValue(negated), nil
+			}
+			tuple[i] = v
+		}
+		h := query.HashValueTuple(tuple)
+		found := false
+		for _, cand := range keySet[h] {
+			if valueTuplesEqual(cand, tuple) {
+				found = true
+				break
+			}
+		}
+		if negated {
+			found = !found
+		}
+		return query.BoolValue(found), nil
+	}, nil
+}
+
+// compileResolvedScalarAggMemExpr compiles a resolvedScalarAggSubqueryExpr into
+// an O(1) race-free row evaluator with exact empty-group and NULL-key semantics.
+func compileResolvedScalarAggMemExpr(n *resolvedScalarAggSubqueryExpr, tbl *memTable, params []ParamValue) (func(row []query.Value) (query.Value, error), error) {
+	outerCEs := make([]*compiledMemExpr, len(n.OuterExprs))
+	for i, oe := range n.OuterExprs {
+		ce, err := compileMemExpr(oe, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		outerCEs[i] = ce
+	}
+	emptyVal := n.EmptyVal
+	if n.Int64Map != nil && len(outerCEs) == 1 {
+		m := n.Int64Map
+		ce0 := outerCEs[0]
+		return func(row []query.Value) (query.Value, error) {
+			v, err := ce0.eval(row)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if v.IsNullOrMissing() {
+				return emptyVal, nil
+			}
+			if k, ok := lookupInt64ProbeKey(v); ok {
+				if agg, found := m[k]; found {
+					return agg, nil
+				}
+			}
+			return emptyVal, nil
+		}, nil
+	}
+	vm := n.ValMap
+	return func(row []query.Value) (query.Value, error) {
+		var stackBuf [4]query.Value
+		var tuple []query.Value
+		if len(outerCEs) <= len(stackBuf) {
+			tuple = stackBuf[:len(outerCEs)]
+		} else {
+			tuple = make([]query.Value, len(outerCEs))
+		}
+		for i, ce := range outerCEs {
+			v, err := ce.eval(row)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if v.IsNullOrMissing() {
+				return emptyVal, nil
+			}
+			tuple[i] = v
+		}
+		if len(vm) == 0 {
+			return emptyVal, nil
+		}
+		h := query.HashValueTuple(tuple)
+		for _, entry := range vm[h] {
+			if valueTuplesEqual(entry.key, tuple) {
+				return entry.val, nil
+			}
+		}
+		return emptyVal, nil
+	}, nil
+}

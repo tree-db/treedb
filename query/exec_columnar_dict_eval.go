@@ -6527,7 +6527,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			return nil, false, nil
 		}
 		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
-		zonePreds = stripLightDictZonePreds(cp.extractColumnarZonePredicates(), dictReqs)
+		zonePreds, dictReqs = stripLightDictZonePreds(cp.extractColumnarZonePredicates(), dictReqs, maxScan)
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 

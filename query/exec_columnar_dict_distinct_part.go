@@ -3589,6 +3589,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	var dictReqs map[string]collections.ProjectedDictRequirement
 	if hasFastFilter {
 		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 	}
 	// Prefer zero-copy granule decoding: PreFilterGranule when preFilter is
 	// active (skipping high-cardinality distinct-target columns on filtered-out

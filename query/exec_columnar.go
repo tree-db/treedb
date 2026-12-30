@@ -2518,7 +2518,11 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 	fastKeySlot, fastAggs, hasFastSingleKey := cp.compileFastSingleKeyGroupBy()
 	dictEvalPlan, hasDictEvalPlan := cp.compileColumnarDictEvalPlan()
-	dictReqs := cp.computeGroupByDictRequirements(fastFilter, residualFilter, hasDictEvalPlan)
+	allowLenAggs := hasDictEvalPlan &&
+		(cp.filterExpr == nil || hasFastFilter) &&
+		cp.dictEvalPlanSupportsLengthsOnly(dictEvalPlan)
+	dictReqs := cp.computeGroupByDictRequirements(fastFilter, residualFilter, allowLenAggs)
+	zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 	hasLightDictLengths := false
 	for _, req := range dictReqs {
 		if req == collections.ProjectedDictLengthsOnly {
@@ -2526,7 +2530,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			break
 		}
 	}
-	zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
 	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
@@ -3030,7 +3033,7 @@ func (cp *CompiledPlan) execColumnarRows(
 	var dictReqs map[string]collections.ProjectedDictRequirement
 	if hasPushedFilter && (maxScan <= 0 || !canEarlyStop) {
 		dictReqs = cp.computeRowScanDictRequirements(cp.projectedFields, cp.columnarFields, cp.filterExpr, fastFilter, residualFilter, cp.orderBy, true)
-		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 	}
 	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)

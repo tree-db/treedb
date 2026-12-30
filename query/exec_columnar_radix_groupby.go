@@ -28142,7 +28142,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 	hasResidualFilter := len(residualFilter) > 0
 	hasFastFilter := hasPushedFilter && !hasResidualFilter
 	dictReqs := cp.computeGroupByDictRequirements(fastFilter, residualFilter, false)
-	zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
+	zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}

@@ -2448,7 +2448,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	var dictReqs map[string]collections.ProjectedDictRequirement
 	if hasFastFilter {
 		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
-		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 	var filterOnlyCols []bool

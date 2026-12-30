@@ -699,7 +699,7 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 	var dictReqs map[string]collections.ProjectedDictRequirement
 	if hasFastFilter && maxScan <= 0 {
 		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
-		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 	singleKeySlot := -1

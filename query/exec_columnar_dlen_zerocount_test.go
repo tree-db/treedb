@@ -223,7 +223,9 @@ func TestDictRequirementLatticeAndZeroFilterUnit(t *testing.T) {
 		t.Fatalf("merge(Full, EmptyOnly)=%v want Full", got)
 	}
 
-	// Verify stripLightDictZonePreds drops only empty-string Eq/Neq on light cols.
+	// Verify stripLightDictZonePreds drops only empty-string Eq/Neq on light cols
+	// when maxScan <= 0, and preserves them (while promoting those columns out of
+	// dictReqs) when maxScan > 0.
 	zps := []collections.ColumnZonePredicate{
 		{Column: "phrase", Op: collections.ColumnZoneOpNeq, IsString: true, StrVal: ""},
 		{Column: "url", Op: collections.ColumnZoneOpEq, IsString: true, StrVal: ""},
@@ -235,12 +237,32 @@ func TestDictRequirementLatticeAndZeroFilterUnit(t *testing.T) {
 		"phrase": collections.ProjectedDictEmptyOnly,
 		"url":    collections.ProjectedDictLengthsOnly,
 	}
-	stripped := stripLightDictZonePreds(zps, reqs)
+	stripped, reqsUnbudgeted := stripLightDictZonePreds(zps, reqs, 0)
 	if len(stripped) != 3 {
 		t.Fatalf("stripped len=%d want 3: %+v", len(stripped), stripped)
 	}
 	if stripped[0].Column != "title" || stripped[1].StrVal != "abc" || stripped[2].Column != "counter" {
 		t.Fatalf("unexpected stripped predicates: %+v", stripped)
+	}
+	if len(reqsUnbudgeted) != 2 {
+		t.Fatalf("unbudgeted dictReqs len=%d want 2: %+v", len(reqsUnbudgeted), reqsUnbudgeted)
+	}
+	preserved, reqsBudgeted := stripLightDictZonePreds(zps, reqs, 100)
+	if len(preserved) != len(zps) {
+		t.Fatalf("budgeted zonePreds len=%d want %d", len(preserved), len(zps))
+	}
+	if len(reqsBudgeted) != 0 {
+		t.Fatalf("budgeted dictReqs=%+v want empty/nil", reqsBudgeted)
+	}
+
+	// Verify IS NULL / IS NOT NULL promote string slots to dictReqFull.
+	nullLevels := make([]dictReqLevel, 2)
+	collectFastFilterDictReq([]columnarFastPred{
+		{kind: colPredIsNull, slotIdx: 0},
+		{kind: colPredIsNotNull, slotIdx: 1},
+	}, nullLevels)
+	if nullLevels[0] != dictReqFull || nullLevels[1] != dictReqFull {
+		t.Fatalf("IS NULL / IS NOT NULL levels=%v want [Full Full]", nullLevels)
 	}
 
 	// Verify extractSimpleIntZeroFilter across valid and rejected forms.
@@ -1117,4 +1139,509 @@ func TestColumnarDictEmptyOnly_ParityRadixMultiKeyTopNAndColdDLENBypass(t *testi
 	runDualParity(t, col, refCol, "q30_nullable_neq", q30NullableNeq)
 	runDualParity(t, col, refCol, "q30_nullable_eq", q30NullableEq)
 	runDualParity(t, col, refCol, "restored_promoted_groupby_phrase", promotedGroupByPlan)
+}
+
+// TestColumnarDictLengthsOnly_ResidualFilterAndMixedAggsRegression verifies:
+//  1. Pushed + infallible residual filter with SUM(LENGTH(s)) / COUNT(LENGTH(s))
+//     retains full dictionaries so row aggregation produces exact non-NULL results.
+//  2. Mixed aggregates like SUM(LENGTH(s)), MIN(other_str) validate input column
+//     types upfront and keep full dictionaries without restarting after charging
+//     MaxScanDocs.
+func TestColumnarDictLengthsOnly_ResidualFilterAndMixedAggsRegression(t *testing.T) {
+	dbDir := t.TempDir()
+	refDir := t.TempDir()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "grp", "path": "grp", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "url", "path": "url", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "other_str", "path": "other_str", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+
+	dRef, cleanupRef, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: refDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("open ref db: %v", err)
+	}
+	mgrRef := collections.NewCollectionManager(dRef)
+	defer func() {
+		_ = mgrRef.Close()
+		_ = cleanupRef()
+	}()
+	if _, err := mgrRef.CreateCollection(&collections.CollectionMeta{Name: "len_reg_ref"}); err != nil {
+		t.Fatalf("CreateCollection ref: %v", err)
+	}
+	refCol, err := mgrRef.OpenCollection("len_reg_ref")
+	if err != nil {
+		t.Fatalf("OpenCollection ref: %v", err)
+	}
+
+	d0, cleanup0, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dbDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr0 := collections.NewCollectionManager(d0)
+	if _, err := mgr0.CreateCollection(&collections.CollectionMeta{Name: "len_reg", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col0, err := mgr0.OpenCollection("len_reg")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const totalRows = 120
+	urls := []string{"alpha", "привет", "日本語", "rocket🚀", "https://example.org/p"}
+	others := []string{"zeta", "beta", "alpha", "omega", "gamma"}
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		ids[i] = []byte(fmt.Sprintf("r%04d", i))
+		uJSON, _ := json.Marshal(urls[i%len(urls)])
+		oJSON, _ := json.Marshal(others[i%len(others)])
+		docs[i] = []byte(fmt.Sprintf(`{"grp":%d,"url":%s,"other_str":%s}`, i%6, uJSON, oJSON))
+	}
+	if _, err := col0.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch col: %v", err)
+	}
+	if _, err := refCol.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch ref: %v", err)
+	}
+	mgr0.PurgeReadCaches()
+	_ = mgr0.Close()
+	_ = cleanup0()
+
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dbDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		mgr.PurgeReadCaches()
+		_ = mgr.Close()
+		_ = cleanup()
+	}()
+	col, err := mgr.OpenCollection("len_reg")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// 1. Pushed predicate + infallible residual + SUM(LENGTH(url)) / COUNT(LENGTH(url)).
+	residualPlan := QueryPlan{
+		Filter: And(
+			Gte(Field("grp"), Lit(Int64Value(0))),
+			Gt(&Expr{Kind: ExprBinary, BinOp: OpAdd, Left: Field("grp"), Right: Lit(Int64Value(1))}, Lit(Int64Value(2))),
+		),
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{
+				{Name: "sum_len", Op: AggSum, Expr: Call("LENGTH", Field("url"))},
+				{Name: "cnt_len", Op: AggCount, Expr: Call("LENGTH", Field("url"))},
+			},
+		},
+	}
+	resResidual := runDualParity(t, col, refCol, "pushed_plus_residual_length_agg", residualPlan)
+	if len(resResidual.Rows) != 1 || resResidual.Rows[0].Values[0].Kind != KindInt64 || resResidual.Rows[0].Values[0].I64 <= 0 || resResidual.Rows[0].Values[1].I64 != 80 {
+		t.Fatalf("unexpected pushed_plus_residual_length_agg result: %+v", resResidual.Rows)
+	}
+
+	// 2. Mixed SUM(LENGTH(url)), MIN(other_str) (global + grouped) with tight MaxScanDocs == totalRows.
+	mixedGlobalPlan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{
+				{Name: "sum_len", Op: AggSum, Expr: Call("LENGTH", Field("url"))},
+				{Name: "min_other", Op: AggMin, Expr: Field("other_str")},
+			},
+		},
+	}
+	wantMixedGlobal := runDualParity(t, col, refCol, "mixed_length_and_min_string_global", mixedGlobalPlan)
+	mgr.PurgeReadCaches()
+	gotBudgeted, err := execPlanForTest(t, col, mixedGlobalPlan, QueryOptions{
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  1,
+		MaxScanDocs:              totalRows,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	})
+	if err != nil {
+		t.Fatalf("mixed SUM(LENGTH(url)), MIN(other_str) with MaxScanDocs=%d must not restart/exceed budget, got err=%v", totalRows, err)
+	}
+	assertRowsEqualStrict(t, "mixed_length_min_string_budgeted", gotBudgeted.Rows, wantMixedGlobal.Rows)
+
+	mixedGroupedPlan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			Aggs: []AggSpec{
+				{Name: "sum_len", Op: AggSum, Expr: Call("LENGTH", Field("url"))},
+				{Name: "min_other", Op: AggMin, Expr: Field("other_str")},
+			},
+		},
+		OrderBy: []OrderBySpec{{Field: "grp"}},
+	}
+	wantMixedGrouped := runDualParity(t, col, refCol, "mixed_length_and_min_string_grouped", mixedGroupedPlan)
+	mgr.PurgeReadCaches()
+	gotGroupedBudgeted, err := execPlanForTest(t, col, mixedGroupedPlan, QueryOptions{
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  1,
+		MaxScanDocs:              totalRows,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	})
+	if err != nil {
+		t.Fatalf("grouped mixed SUM(LENGTH(url)), MIN(other_str) with MaxScanDocs=%d err=%v", totalRows, err)
+	}
+	assertRowsEqualStrict(t, "mixed_grouped_budgeted", gotGroupedBudgeted.Rows, wantMixedGrouped.Rows)
+}
+
+// TestColumnarDictNullPredicates_ColdDLENParity verifies that IS NULL and
+// IS NOT NULL on nullable and non-nullable dictionary string columns preserve
+// exact SQL semantics on cold v4 DLEN parts.
+func TestColumnarDictNullPredicates_ColdDLENParity(t *testing.T) {
+	dbDir := t.TempDir()
+	refDir := t.TempDir()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "grp", "path": "grp", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "opt_str", "path": "opt_str", "value_type": "string", "nullable": true, "dictionary": true, "owner": "typed_column_part"},
+				{"name": "req_str", "path": "req_str", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+
+	dRef, cleanupRef, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: refDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("open ref db: %v", err)
+	}
+	mgrRef := collections.NewCollectionManager(dRef)
+	defer func() {
+		_ = mgrRef.Close()
+		_ = cleanupRef()
+	}()
+	if _, err := mgrRef.CreateCollection(&collections.CollectionMeta{Name: "nulls_ref"}); err != nil {
+		t.Fatalf("CreateCollection ref: %v", err)
+	}
+	refCol, err := mgrRef.OpenCollection("nulls_ref")
+	if err != nil {
+		t.Fatalf("OpenCollection ref: %v", err)
+	}
+
+	d0, cleanup0, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dbDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr0 := collections.NewCollectionManager(d0)
+	if _, err := mgr0.CreateCollection(&collections.CollectionMeta{Name: "nulls", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col0, err := mgr0.OpenCollection("nulls")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const n = 160
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("r%04d", i))
+		var optFrag string
+		switch i % 4 {
+		case 0:
+			optFrag = "null"
+		case 1:
+			optFrag = `""`
+		default:
+			raw, _ := json.Marshal(fmt.Sprintf("val-%02d", i%11))
+			optFrag = string(raw)
+		}
+		reqJSON, _ := json.Marshal(fmt.Sprintf("req-%02d", i%7))
+		docs[i] = []byte(fmt.Sprintf(`{"grp":%d,"opt_str":%s,"req_str":%s}`, i%5, optFrag, reqJSON))
+	}
+	if _, err := col0.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch col: %v", err)
+	}
+	if _, err := refCol.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch ref: %v", err)
+	}
+	mgr0.PurgeReadCaches()
+	_ = mgr0.Close()
+	_ = cleanup0()
+
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dbDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		mgr.PurgeReadCaches()
+		_ = mgr.Close()
+		_ = cleanup()
+	}()
+	col, err := mgr.OpenCollection("nulls")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		plan QueryPlan
+		want int64
+	}{
+		{
+			name: "opt_str_is_null",
+			plan: QueryPlan{
+				Filter:  IsNull(Field("opt_str")),
+				GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+			},
+			want: 40,
+		},
+		{
+			name: "opt_str_is_not_null",
+			plan: QueryPlan{
+				Filter:  IsNotNull(Field("opt_str")),
+				GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+			},
+			want: 120,
+		},
+		{
+			name: "req_str_is_not_null",
+			plan: QueryPlan{
+				Filter:  IsNotNull(Field("req_str")),
+				GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+			},
+			want: 160,
+		},
+		{
+			name: "opt_str_is_not_null_and_neq_empty",
+			plan: QueryPlan{
+				Filter:  And(IsNotNull(Field("opt_str")), Neq(Field("opt_str"), Lit(StringValue("")))),
+				GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+			},
+			want: 80,
+		},
+	}
+	for _, tc := range cases {
+		mgr.PurgeReadCaches()
+		res := runDualParity(t, col, refCol, tc.name, tc.plan)
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != tc.want {
+			t.Fatalf("%s got %+v want [%d]", tc.name, res.Rows, tc.want)
+		}
+	}
+
+	mgr.PurgeReadCaches()
+	runDualParity(t, col, refCol, "opt_str_is_not_null_sum_length", QueryPlan{
+		Filter: IsNotNull(Field("opt_str")),
+		GroupBy: &GroupBySpec{Aggs: []AggSpec{
+			{Name: "s", Op: AggSum, Expr: Call("LENGTH", Field("opt_str"))},
+			{Name: "c", Op: AggCountStar},
+		}},
+	})
+}
+
+// TestColumnarBudgetedScan_ZeroCountAndEmptyStringZonePruning verifies that
+// MaxScanDocs > 0 preserves part-level zone pruning for both filtered ZeroCount
+// queries (WHERE n = 0) and empty-string predicates (WHERE s = ”) across scalar
+// aggregates, grouped scans, global string COUNT(DISTINCT), and partitioned dict
+// aggregation.
+func TestColumnarBudgetedScan_ZeroCountAndEmptyStringZonePruning(t *testing.T) {
+	dbDir := t.TempDir()
+	refDir := t.TempDir()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "grp", "path": "grp", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "n", "path": "n", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "s", "path": "s", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "tag", "path": "tag", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+
+	dRef, cleanupRef, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: refDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("open ref db: %v", err)
+	}
+	mgrRef := collections.NewCollectionManager(dRef)
+	defer func() {
+		_ = mgrRef.Close()
+		_ = cleanupRef()
+	}()
+	if _, err := mgrRef.CreateCollection(&collections.CollectionMeta{Name: "budget_ref"}); err != nil {
+		t.Fatalf("CreateCollection ref: %v", err)
+	}
+	refCol, err := mgrRef.OpenCollection("budget_ref")
+	if err != nil {
+		t.Fatalf("OpenCollection ref: %v", err)
+	}
+
+	d0, cleanup0, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dbDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr0 := collections.NewCollectionManager(d0)
+	if _, err := mgr0.CreateCollection(&collections.CollectionMeta{Name: "budget", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col0, err := mgr0.OpenCollection("budget")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Part 0: 120 rows where n in [10..129] (never 0) and s is non-empty (never "").
+	const part0Rows = 120
+	ids0 := make([][]byte, part0Rows)
+	docs0 := make([][]byte, part0Rows)
+	for i := 0; i < part0Rows; i++ {
+		ids0[i] = []byte(fmt.Sprintf("p0-r%04d", i))
+		docs0[i] = []byte(fmt.Sprintf(`{"grp":%d,"n":%d,"s":"nonempty-%03d","tag":"p0-t%d"}`, i%4, i+10, i, i%9))
+	}
+	if _, err := col0.InsertBatch(ids0, docs0); err != nil {
+		t.Fatalf("InsertBatch col part0: %v", err)
+	}
+	if _, err := refCol.InsertBatch(ids0, docs0); err != nil {
+		t.Fatalf("InsertBatch ref part0: %v", err)
+	}
+
+	// Part 1: 20 rows where n == 0 and s == "".
+	const part1Rows = 20
+	ids1 := make([][]byte, part1Rows)
+	docs1 := make([][]byte, part1Rows)
+	for i := 0; i < part1Rows; i++ {
+		ids1[i] = []byte(fmt.Sprintf("p1-r%04d", i))
+		docs1[i] = []byte(fmt.Sprintf(`{"grp":%d,"n":0,"s":"","tag":"p1-t%d"}`, i%4, i%5))
+	}
+	if _, err := col0.InsertBatch(ids1, docs1); err != nil {
+		t.Fatalf("InsertBatch col part1: %v", err)
+	}
+	if _, err := refCol.InsertBatch(ids1, docs1); err != nil {
+		t.Fatalf("InsertBatch ref part1: %v", err)
+	}
+
+	mgr0.PurgeReadCaches()
+	_ = mgr0.Close()
+	_ = cleanup0()
+
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dbDir, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		mgr.PurgeReadCaches()
+		_ = mgr.Close()
+		_ = cleanup()
+	}()
+	col, err := mgr.OpenCollection("budget")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// MaxScanDocs=50 is strictly smaller than Part 0 (120 rows) and larger than
+	// Part 1 (20 rows), so every budgeted query MUST zone-prune Part 0.
+	budgetOpts := QueryOptions{
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  2,
+		MaxScanDocs:              50,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	}
+	refOpts := QueryOptions{
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  1,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	}
+
+	budgetCases := []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "zero_count_eq0_budgeted_zone_prune",
+			plan: QueryPlan{
+				Filter:  Eq(Field("n"), Lit(Int64Value(0))),
+				GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+			},
+		},
+		{
+			name: "empty_string_scalar_count_budgeted_zone_prune",
+			plan: QueryPlan{
+				Filter:  Eq(Field("s"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+			},
+		},
+		{
+			name: "empty_string_groupby_int_budgeted_zone_prune",
+			plan: QueryPlan{
+				Filter: Eq(Field("s"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{{Field: "grp"}},
+			},
+		},
+		{
+			name: "empty_string_global_count_distinct_budgeted_zone_prune",
+			plan: QueryPlan{
+				Filter: Eq(Field("s"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Aggs: []AggSpec{{Name: "d", Op: AggCountDistinct, Expr: Field("tag")}},
+				},
+			},
+		},
+		{
+			name: "empty_string_groupby_dict_budgeted_zone_prune",
+			plan: QueryPlan{
+				Filter: Eq(Field("s"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "tag", Expr: Field("tag")}},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{{Field: "tag"}},
+			},
+		},
+	}
+
+	for _, tc := range budgetCases {
+		mgr.PurgeReadCaches()
+		got, err := execPlanForTest(t, col, tc.plan, budgetOpts)
+		if err != nil {
+			t.Fatalf("%s budgeted Execute failed (Part 0 not zone-pruned?): %v", tc.name, err)
+		}
+		want, err := execPlanForTest(t, refCol, tc.plan, refOpts)
+		if err != nil {
+			t.Fatalf("%s reference Execute: %v", tc.name, err)
+		}
+		assertRowsEqualStrict(t, tc.name, got.Rows, want.Rows)
+		if got.Stats.RowsExamined > budgetOpts.MaxScanDocs {
+			t.Fatalf("%s RowsExamined=%d exceeded MaxScanDocs=%d", tc.name, got.Stats.RowsExamined, budgetOpts.MaxScanDocs)
+		}
+	}
 }

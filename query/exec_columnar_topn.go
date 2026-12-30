@@ -1311,7 +1311,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	var dictReqs map[string]collections.ProjectedDictRequirement
 	if len(phase1FastFilter) > 0 && !useOrderFirstPF {
 		dictReqs = cp.computeRowScanDictRequirements(phase1Fields, spec.phase1Cols, spec.phase1Filter, phase1FastFilter, spec.phase1ResidualFilter, spec.phase1OrderBy, false)
-		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 	}
 	if len(phase1FastFilter) > 0 {
 		bindColumnarFastPredsToZone(phase1FastFilter, spec.phase1Cols, zonePreds)

@@ -86,9 +86,9 @@ func collectFastFilterDictReq(preds []columnarFastPred, levels []dictReqLevel) {
 		if p.slotIdx < 0 || p.slotIdx >= len(levels) {
 			continue
 		}
-		if isDictEmptyFilterPred(p) || isNullPredKind(p.kind) {
+		if isDictEmptyFilterPred(p) {
 			levels[p.slotIdx] = mergeDictReq(levels[p.slotIdx], dictReqEmptyOnly)
-		} else if isDictPredKind(p.kind) {
+		} else if isDictPredKind(p.kind) || isNullPredKind(p.kind) {
 			levels[p.slotIdx] = mergeDictReq(levels[p.slotIdx], dictReqFull)
 		}
 	}
@@ -249,18 +249,127 @@ func (cp *CompiledPlan) computeRowScanDictRequirements(
 	return buildColumnarDictRequirements(cp.col.MetaView(), scanFields, scanCols, levels, cp.opts.NullSemantics)
 }
 
-// stripLightDictZonePreds removes string `col = ”` and `col <> ”` zone
+// dictEvalPlanSupportsLengthsOnly reports whether accumulateColumnarDictEvalPart
+// is schema-guaranteed to handle every group key and aggregate in plan using
+// dictionary/int64 typed slices (so requesting ProjectedDictLengthsOnly will
+// never fall back to row materialization after scanning a batch).
+func (cp *CompiledPlan) dictEvalPlanSupportsLengthsOnly(plan columnarDictEvalPlan) bool {
+	if !plan.hasLenAgg || cp.opts.NullSemantics != NullSemanticsSQL {
+		return false
+	}
+	layout, err := collections.ResolveTypedStorageLayout(cp.col.MetaView())
+	if err != nil || !layout.Enabled {
+		return false
+	}
+	fieldByName := make(map[string]collections.TypedStorageField, len(layout.Fields)*2)
+	for _, f := range layout.Fields {
+		if f.Name != "" {
+			fieldByName[f.Name] = f
+		}
+		if f.Path != "" {
+			fieldByName[f.Path] = f
+		}
+	}
+	resolveSlot := func(slot int) (collections.TypedStorageField, bool) {
+		if slot < 0 || slot >= len(cp.columnarFields) {
+			return collections.TypedStorageField{}, false
+		}
+		if f, ok := fieldByName[cp.columnarFields[slot]]; ok {
+			return f, true
+		}
+		if slot < len(cp.projectedFields) {
+			if f, ok := fieldByName[cp.projectedFields[slot]]; ok {
+				return f, true
+			}
+		}
+		return collections.TypedStorageField{}, false
+	}
+	switch plan.keyKind {
+	case dictEvalKeyGlobal:
+	case dictEvalKeyRegexpReplace:
+		if !plan.sameColOnly {
+			return false
+		}
+		f, ok := resolveSlot(plan.keySlot)
+		if !ok || f.ValueType != collections.ColumnStoreValueString || !f.Dictionary {
+			return false
+		}
+	case dictEvalKeyField:
+		f, ok := resolveSlot(plan.keySlot)
+		if !ok {
+			return false
+		}
+		isDictStr := f.ValueType == collections.ColumnStoreValueString && f.Dictionary
+		if !isDictStr && !isColumnarIntZoneType(f.ValueType) {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, a := range plan.aggs {
+		switch a.kind {
+		case dictEvalAggCountStar:
+		case dictEvalAggLength, dictEvalAggSameDictField:
+			f, ok := resolveSlot(a.colSlot)
+			if !ok || f.ValueType != collections.ColumnStoreValueString || !f.Dictionary {
+				return false
+			}
+		case dictEvalAggInt64Field:
+			f, ok := resolveSlot(a.colSlot)
+			if !ok || !isColumnarIntZoneType(f.ValueType) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// stripLightDictZonePreds removes string col = "" and col <> "" zone
 // predicates on columns that have a light DictRequirement (EmptyOnly or
-// LengthsOnly). Leaving string zone predicates on those columns would force
-// ScanProjectedColumnsParallel to promote them to ProjectedDictFull and decode
-// part_dictionaries; instead, DLEN v1 DictEmptyCode handles empty-string
-// filtering with zero part_dictionaries I/O.
+// LengthsOnly) when maxScan <= 0. Leaving string zone predicates on those
+// columns would force ScanProjectedColumnsParallel to promote them to
+// ProjectedDictFull and decode part_dictionaries; instead, DLEN v1
+// DictEmptyCode handles empty-string filtering with zero part_dictionaries I/O.
+//
+// When maxScan > 0 (budgeted scan), empty-string zone predicates are preserved
+// so part-level zone pruning can skip non-matching parts before charging
+// MaxScanDocs, and any column whose empty-string zone predicate was preserved
+// is promoted out of dictReqs so query-side flags remain consistent with
+// collections' automatic promotion to ProjectedDictFull.
 func stripLightDictZonePreds(
 	zonePreds []collections.ColumnZonePredicate,
 	dictReqs map[string]collections.ProjectedDictRequirement,
-) []collections.ColumnZonePredicate {
+	maxScan int64,
+) ([]collections.ColumnZonePredicate, map[string]collections.ProjectedDictRequirement) {
 	if len(zonePreds) == 0 || len(dictReqs) == 0 {
-		return zonePreds
+		return zonePreds, dictReqs
+	}
+	if maxScan > 0 {
+		var trimmed map[string]collections.ProjectedDictRequirement
+		for _, zp := range zonePreds {
+			if zp.IsString && zp.StrVal == "" &&
+				(zp.Op == collections.ColumnZoneOpEq || zp.Op == collections.ColumnZoneOpNeq) {
+				if req, ok := dictReqs[zp.Column]; ok &&
+					(req == collections.ProjectedDictEmptyOnly || req == collections.ProjectedDictLengthsOnly) {
+					if trimmed == nil {
+						trimmed = make(map[string]collections.ProjectedDictRequirement, len(dictReqs))
+						for k, v := range dictReqs {
+							trimmed[k] = v
+						}
+					}
+					delete(trimmed, zp.Column)
+				}
+			}
+		}
+		if trimmed != nil {
+			if len(trimmed) == 0 {
+				return zonePreds, nil
+			}
+			return zonePreds, trimmed
+		}
+		return zonePreds, dictReqs
 	}
 	var out []collections.ColumnZonePredicate
 	for i, zp := range zonePreds {
@@ -280,9 +389,9 @@ func stripLightDictZonePreds(
 		}
 	}
 	if out != nil {
-		return out
+		return out, dictReqs
 	}
-	return zonePreds
+	return zonePreds, dictReqs
 }
 
 // dictEvalNeedsPopulateRuneLens reports whether any length(col) aggregate in

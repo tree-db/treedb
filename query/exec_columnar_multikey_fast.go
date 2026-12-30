@@ -6883,7 +6883,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			return nil, false, nil
 		}
 		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
-		zonePreds = stripLightDictZonePreds(zonePreds, dictReqs)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 		useLazyDictLike = !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
 		useAdaptiveReorder = useLazyDictLike && !adaptiveConjunctReorderDisable.Load()
 		if useLazyDictLike && len(zonePreds) > 0 {

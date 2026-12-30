@@ -83,7 +83,7 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 	}
 	specs := make([]collections.ColumnMetadataAggSpec, len(cp.groupAggs))
 	if cp.filterExpr != nil && !cp.rlsOnlyFilter {
-		if cp.opts.NullSemantics != NullSemanticsSQL {
+		if cp.opts.NullSemantics != NullSemanticsSQL || maxScan > 0 {
 			return nil, false, nil
 		}
 		filterSlot, wantNonZero, ok := extractSimpleIntZeroFilter(cp.filterExpr)

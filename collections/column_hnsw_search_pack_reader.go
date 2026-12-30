@@ -211,6 +211,8 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 	return c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(context.Background(), collection, cfg, def, graph, state, access, packCipher, packCipherBound)
 }
 
+var beforeHNSWPackDecodeForTest func(handle *mappedresource.Handle)
+
 func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(ctx context.Context, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -248,9 +250,15 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithCon
 		AllowHeapCopy:  true,
 		ResourceRoot:   c.db.ColumnAssetRootDir(),
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
+	}
 	var handle *mappedresource.Handle
 	if access != nil {
-		handle, err = access.acquireRange(nil, c.db.ColumnAssetRootDir(), asset.Ref, manager, key, scope, opts)
+		handle, err = access.acquireRange(ctx, c.db.ColumnAssetRootDir(), asset.Ref, manager, key, scope, opts)
 	} else {
 		path, pathErr := columnAssetSegmentPath(c.db.ColumnAssetRootDir(), asset.Ref)
 		if pathErr != nil {
@@ -265,7 +273,10 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithCon
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
 	}
-	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
+	if beforeHNSWPackDecodeForTest != nil {
+		beforeHNSWPackDecodeForTest(handle)
+	}
+	view, err := newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx, manager, handle, columnHNSWSearchPackDecodeOptions{
 		DecryptRootDir:     c.db.ColumnAssetRootDir(),
 		DecryptCipher:      packCipher,
 		DecryptCipherBound: packCipherBound,

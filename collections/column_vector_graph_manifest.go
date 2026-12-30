@@ -402,11 +402,34 @@ func (c *Collection) columnGraphVectorIndexStatusAtSnapshot(name string, snap *b
 }
 
 func (c *Collection) openOnlineBaseHNSWSearchPackAtSnapshot(def VectorIndexDefinition, snap *backenddb.Snapshot) (*columnHNSWSearchPackPreparedView, uint64, bool) {
-	_, pack, _, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(context.Background(), def.Name, snap, true, false, 0)
-	if err != nil || pack == nil {
+	pack, gen, ok, err := c.openOnlineBaseHNSWSearchPackAtSnapshotWithContext(context.Background(), def, snap)
+	if err != nil || !ok || pack == nil {
 		return nil, 0, false
 	}
 	return pack, gen, true
+}
+
+func (c *Collection) openOnlineBaseHNSWSearchPackAtSnapshotWithContext(ctx context.Context, def VectorIndexDefinition, snap *backenddb.Snapshot) (*columnHNSWSearchPackPreparedView, uint64, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	_, pack, _, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(ctx, def.Name, snap, true, false, 0)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, 0, false, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, 0, false, ctxErr
+		}
+		return nil, 0, false, nil
+	}
+	if pack == nil {
+		return nil, 0, false, nil
+	}
+	return pack, gen, true, nil
 }
 
 func (c *Collection) openOnlineBaseQuantizedViewAtSnapshot(ctx context.Context, name string, snap *backenddb.Snapshot, wantGen uint64) (*onlineBaseQuantizedView, VectorIndexStatus, uint64, error) {
@@ -604,6 +627,12 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(ctx c
 	if openPack {
 		pack, _, pErr := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithContextAndSourceAccessAndCipherBound(ctx, catalog.meta.Name, *cfg, def, graph, state, nil, cipher, cipherBound)
 		if pErr != nil || pack == nil {
+			if errors.Is(pErr, context.Canceled) || errors.Is(pErr, context.DeadlineExceeded) {
+				return stOut, nil, nil, 0, pErr
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return stOut, nil, nil, 0, ctxErr
+			}
 			return stOut, nil, nil, 0, nil
 		}
 		if pack.Header.ExternalNormalizedVectors {

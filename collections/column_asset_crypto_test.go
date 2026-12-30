@@ -7784,3 +7784,120 @@ func TestCollectionColumnAssetCipherPolicyStampNativeHandle(t *testing.T) {
 		t.Fatalf("expected re-registration stamp to differ from s1 and s2: s1=%+v s2=%+v s3=%+v", s1, s2, s3)
 	}
 }
+
+func TestOnlineBaseHNSWSearchPackOpenPreservesContextCancellation(t *testing.T) {
+	const dims = 8
+	col, cleanup := openOnlineDeltaStatusTestCollection(t, dims, 64)
+	defer cleanup()
+
+	baseIDs := [][]byte{[]byte("base-000"), []byte("base-001"), []byte("base-002"), []byte("base-003")}
+	baseDocs := make([][]byte, len(baseIDs))
+	for i, id := range baseIDs {
+		baseDocs[i] = makeVectorStatusTestDoc(string(id), i, vectorBenchmarkEmbedding(i, dims))
+	}
+	if _, err := col.InsertBatch(baseIDs, baseDocs); err != nil {
+		t.Fatalf("InsertBatch base: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	// Insert an online delta doc so online hybrid HNSW is active alongside the
+	// non-quantized base hnsw_search_pack.
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("delta-000")},
+		[][]byte{makeVectorStatusTestDoc("delta-000", 100, vectorBenchmarkEmbedding(10, dims))},
+	); err != nil {
+		t.Fatalf("InsertBatch delta: %v", err)
+	}
+
+	def := col.Meta().VectorIndexes[0]
+	query := vectorBenchmarkEmbedding(0, dims)
+	allowSet := NewSortedDocIDSet([][]byte{[]byte("base-000"), []byte("base-001"), []byte("delta-000")})
+
+	// Sanity check: uncanceled open, online hybrid search, and filtered search succeed.
+	snap := col.db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	pack, _, ok, err := col.openOnlineBaseHNSWSearchPackAtSnapshotWithContext(context.Background(), def, snap)
+	if err != nil || !ok || pack == nil {
+		t.Fatalf("openOnlineBaseHNSWSearchPackAtSnapshotWithContext baseline: ok=%v pack=%v err=%v", ok, pack != nil, err)
+	}
+	_ = pack.Close()
+	if _, err := col.SearchVectorIndex(VectorIndexSearchOptions{IndexName: "embedding", Query: query, TopK: 2}); err != nil {
+		t.Fatalf("SearchVectorIndex baseline: %v", err)
+	}
+	if _, err := col.SearchVectorIndexFiltered(context.Background(), VectorIndexSearchOptions{IndexName: "embedding", Query: query, TopK: 2}, allowSet); err != nil {
+		t.Fatalf("SearchVectorIndexFiltered baseline: %v", err)
+	}
+
+	origHook := beforeHNSWPackDecodeForTest
+	t.Cleanup(func() { beforeHNSWPackDecodeForTest = origHook })
+
+	// 1. Pre-canceled context returns context.Canceled immediately.
+	preCanceled, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if p, _, pOK, pErr := col.openOnlineBaseHNSWSearchPackAtSnapshotWithContext(preCanceled, def, snap); !errors.Is(pErr, context.Canceled) || pOK || p != nil {
+		t.Fatalf("pre-canceled openOnlineBaseHNSWSearchPackAtSnapshotWithContext = (%v, %v, %v), want (nil, false, context.Canceled)", p != nil, pOK, pErr)
+	}
+
+	// 2. Mid-open cancellation right after mapped handle acquisition returns
+	// context.Canceled (not nil/false) and releases the handle cleanly.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var handle1 *mappedresource.Handle
+	beforeHNSWPackDecodeForTest = func(h *mappedresource.Handle) {
+		handle1 = h
+		cancel1()
+	}
+	if p, _, pOK, pErr := col.openOnlineBaseHNSWSearchPackAtSnapshotWithContext(ctx1, def, snap); !errors.Is(pErr, context.Canceled) || pOK || p != nil {
+		t.Fatalf("mid-open canceled openOnlineBaseHNSWSearchPackAtSnapshotWithContext = (%v, %v, %v), want (nil, false, context.Canceled)", p != nil, pOK, pErr)
+	}
+	if handle1 == nil || !handle1.Released() {
+		t.Fatalf("expected acquired mapped handle to be released on decode cancellation, handle=%v released=%v", handle1 != nil, handle1 != nil && handle1.Released())
+	}
+
+	// 3. Non-quantized online hybrid search propagates context.Canceled rather
+	// than falling into RebuildNeeded / ErrVectorIndexSearchUnavailable.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	var handle2 *mappedresource.Handle
+	beforeHNSWPackDecodeForTest = func(h *mappedresource.Handle) {
+		handle2 = h
+		cancel2()
+	}
+	respOnline, errOnline := col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:   ctx2,
+		IndexName: "embedding",
+		Query:     query,
+		TopK:      2,
+	})
+	if !errors.Is(errOnline, context.Canceled) {
+		t.Fatalf("SearchVectorIndex mid-open cancel err = %v, want context.Canceled (status=%+v)", errOnline, respOnline.Status)
+	}
+	if respOnline.Status.State == VectorIndexStateColumnGraphRebuildNeeded {
+		t.Fatalf("expected canceled SearchVectorIndex not to report RebuildNeeded, got status=%+v", respOnline.Status)
+	}
+	if handle2 == nil || !handle2.Released() {
+		t.Fatalf("expected SearchVectorIndex mapped handle released on cancel, handle=%v released=%v", handle2 != nil, handle2 != nil && handle2.Released())
+	}
+
+	// 4. Non-quantized filtered vector search propagates context.Canceled
+	// rather than ErrVectorIndexSearchUnavailable.
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	var handle3 *mappedresource.Handle
+	beforeHNSWPackDecodeForTest = func(h *mappedresource.Handle) {
+		handle3 = h
+		cancel3()
+	}
+	_, errFiltered := col.SearchVectorIndexFiltered(ctx3, VectorIndexSearchOptions{
+		IndexName: "embedding",
+		Query:     query,
+		TopK:      2,
+	}, allowSet)
+	if !errors.Is(errFiltered, context.Canceled) {
+		t.Fatalf("SearchVectorIndexFiltered mid-open cancel err = %v, want context.Canceled", errFiltered)
+	}
+	if handle3 == nil || !handle3.Released() {
+		t.Fatalf("expected SearchVectorIndexFiltered mapped handle released on cancel, handle=%v released=%v", handle3 != nil, handle3 != nil && handle3.Released())
+	}
+}

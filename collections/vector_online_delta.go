@@ -3094,12 +3094,22 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 			}
 			releaseView()
 		} else if onlineSnap.baseRowCount > onlineSnap.tombstoneCount && baseTopK > 0 {
+			searchCtx := opts.Context
+			if searchCtx == nil {
+				searchCtx = context.Background()
+			}
+			if err := searchCtx.Err(); err != nil {
+				return baseResp, err
+			}
 			snap := c.db.AcquireSnapshot()
 			if snap == nil {
 				return baseResp, backenddb.ErrClosed
 			}
-			pack, openedGen, ok := c.openOnlineBaseHNSWSearchPackAtSnapshot(onlineSnap.def, snap)
+			pack, openedGen, ok, packErr := c.openOnlineBaseHNSWSearchPackAtSnapshotWithContext(searchCtx, onlineSnap.def, snap)
 			_ = snap.Close()
+			if packErr != nil {
+				return baseResp, packErr
+			}
 			if !ok || pack == nil {
 				baseResp.Path = ""
 				baseResp.Status = VectorIndexStatus{
@@ -3125,10 +3135,6 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 				}
 				onlineSnap = refreshed
 				continue
-			}
-			searchCtx := opts.Context
-			if searchCtx == nil {
-				searchCtx = context.Background()
 			}
 			rawBase, searchStats, searchErr := pack.searchCosineWithContext(searchCtx, opts.Query, columnVectorGraphNativeSearchOptions{
 				TopK:                      baseTopK,

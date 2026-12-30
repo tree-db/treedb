@@ -3528,7 +3528,7 @@ func (c *Collection) openVectorPartitionLocalSearcherForPreparedAssetsWithSource
 	decodeOpts := columnHNSWSearchPackDecodeOptions{DecryptRootDir: c.db.ColumnAssetRootDir(), DecryptCipher: packCipher, DecryptCipherBound: packCipherBound, ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{ManifestGeneration: sourceGeneration, ManifestChecksum: sourceChecksum, SchemaHash: sourceSchemaHash}, ExpectedMembershipDigest: expectedMembershipDigest}
 	var view *columnHNSWSearchPackPreparedView
 	if len(assetGroup) == 1 {
-		view, err = newColumnHNSWSearchPackPreparedViewFromHandle(manager, h, decodeOpts)
+		view, err = newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx, manager, h, decodeOpts)
 	} else {
 		rootRaw := h.Bytes()
 		if hasColumnAssetEncryptedEnvelope(rootRaw) {

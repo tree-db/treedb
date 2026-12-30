@@ -780,11 +780,17 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 				}
 				ownsSnap = true
 			}
-			var openedGen uint64
-			var packOK bool
-			pack, openedGen, packOK = c.openOnlineBaseHNSWSearchPackAtSnapshot(def, snap)
+			var (
+				openedGen uint64
+				packOK    bool
+				packErr   error
+			)
+			pack, openedGen, packOK, packErr = c.openOnlineBaseHNSWSearchPackAtSnapshotWithContext(ctx, def, snap)
 			if ownsSnap {
 				_ = snap.Close()
+			}
+			if packErr != nil {
+				return resp, packErr
 			}
 			if !packOK || pack == nil {
 				return resp, ErrVectorIndexSearchUnavailable

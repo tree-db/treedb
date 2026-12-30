@@ -3856,12 +3856,15 @@ func TestRemovePendingStageDirViaQuarantine_PreservesReplacedEntry(t *testing.T)
 	}
 	defer rootHandle.Close()
 
-	removed, rmErr := removePendingStageDirInRoot(rootHandle, stagingRoot, pendingBase, pendingInfo)
+	removed, retainedBase, rmErr := removePendingStageDirInRoot(rootHandle, stagingRoot, pendingBase, pendingInfo)
 	if rmErr == nil {
 		t.Fatal("expected error when pendingBase was replaced before quarantine move")
 	}
 	if removed {
 		t.Fatal("expected removed=false when pendingBase was replaced")
+	}
+	if retainedBase != finalBase {
+		t.Fatalf("retainedBase=%q, want %q", retainedBase, finalBase)
 	}
 	got, readErr := os.ReadFile(filepath.Join(pendingPath, sentinelName))
 	if readErr != nil {
@@ -4010,5 +4013,236 @@ func TestStageSnapshot_RejectsFIFOWALWithoutBlockingInPrivateClosedAndSharedLock
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("shared-lock StageSnapshotDir blocked on FIFO wal")
+	}
+}
+
+func TestSweepPendingStageIncompleteQuarantinePreservesOwnerLock(t *testing.T) {
+	stagingRoot := t.TempDir()
+	nonce, err := newStageNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "pendingincomp1"
+	pendingBase := snapshotStagePendingDirPrefix + id
+	finalBase := snapshotStageDirPrefix + id
+	pendingPath := filepath.Join(stagingRoot, pendingBase)
+	lockPath := filepath.Join(stagingRoot, finalBase+".lock")
+	if err := os.Mkdir(pendingPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pendingPath, stageNonceFileName), []byte(nonce+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pendingInfo, err := os.Lstat(pendingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, ok := formatStageOwnerMarker(pendingInfo, nonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(lockPath, []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject a transient rmdir failure on the quarantined "stage" directory.
+	origRemoveStage := removeStageDirAtFunc
+	failRmdir := true
+	removeStageDirAtFunc = func(parentFD int, base string) error {
+		if failRmdir && base == "stage" {
+			return syscall.EBUSY
+		}
+		return origRemoveStage(parentFD, base)
+	}
+	t.Cleanup(func() { removeStageDirAtFunc = origRemoveStage })
+
+	// Sweep 1: fails final removal after moving into quarantine; MUST preserve
+	// both the quarantine wrapper + .owner AND treedb-snap-<id>.lock (not reaped
+	// by the orphan-lock pass in the same sweep).
+	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err == nil {
+		t.Fatal("expected sweep 1 to report transient rmdir error")
+	}
+	if _, statErr := os.Lstat(lockPath); statErr != nil {
+		t.Fatalf("expected owner lock %q preserved after incomplete pending quarantine cleanup: %v", lockPath, statErr)
+	}
+	reapDir := filepath.Join(stagingRoot, stageReapDirPrefix+nonce+"-0")
+	if _, statErr := os.Lstat(reapDir); statErr != nil {
+		t.Fatalf("expected quarantine wrapper %q preserved after incomplete cleanup: %v", reapDir, statErr)
+	}
+	if _, statErr := os.Lstat(stageReapOwnerPath(reapDir)); statErr != nil {
+		t.Fatalf("expected quarantine .owner preserved after incomplete cleanup: %v", statErr)
+	}
+
+	// Sweep 2 (fault cleared): finishes removing quarantine wrapper, .owner, and lock.
+	failRmdir = false
+	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil {
+		t.Fatalf("sweep 2: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("sweep 2 removed=%d, want 1", removed)
+	}
+	for _, gone := range []string{pendingPath, reapDir, stageReapOwnerPath(reapDir), lockPath} {
+		if _, statErr := os.Lstat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q removed after sweep 2, statErr=%v", gone, statErr)
+		}
+	}
+}
+
+func TestSweepUnreadableQuarantineOwnerSkipsOrphanLockSweep(t *testing.T) {
+	stagingRoot := t.TempDir()
+	nonce, err := newStageNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalBase := snapshotStageDirPrefix + "unreadowner1"
+	lockPath := filepath.Join(stagingRoot, finalBase+".lock")
+	reapDir := filepath.Join(stagingRoot, stageReapDirPrefix+nonce+"-0")
+	stageDir := filepath.Join(reapDir, "stage")
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, stageNonceFileName), []byte(nonce+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reapInfo, err := os.Lstat(reapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageInfo, err := os.Lstat(stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, ok := formatStageOwnerMarker(stageInfo, nonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(lockPath, []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reapSt := reapInfo.Sys().(*syscall.Stat_t)
+	stageSt := stageInfo.Sys().(*syscall.Stat_t)
+	rec := stageReapOwnerRecord{
+		reapDev:      uint64(reapSt.Dev),
+		reapIno:      uint64(reapSt.Ino),
+		stageDev:     uint64(stageSt.Dev),
+		stageIno:     uint64(stageSt.Ino),
+		stageBase:    finalBase,
+		nonce:        nonce,
+		nonRecursive: true,
+	}
+	ownerPath := stageReapOwnerPath(reapDir)
+	if err := os.WriteFile(ownerPath, []byte(formatStageReapOwnerRecord(rec)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject a deterministic EACCES error reading .owner (works even if tests run as root).
+	origReadOwner := readQuarantineOwnerAtFunc
+	failOwnerRead := true
+	readQuarantineOwnerAtFunc = func(parentFD int, name, displayPath string, maxBytes int64) ([]byte, bool, error) {
+		if failOwnerRead && name == filepath.Base(ownerPath) {
+			return nil, false, syscall.EACCES
+		}
+		return origReadOwner(parentFD, name, displayPath, maxBytes)
+	}
+	t.Cleanup(func() { readQuarantineOwnerAtFunc = origReadOwner })
+
+	// Sweep 1: MUST report the .owner read error AND skip orphan-lock sweeping
+	// so treedb-snap-<id>.lock is preserved.
+	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err == nil || !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("expected sweep 1 to report EACCES reading .owner, got %v", err)
+	}
+	for _, kept := range []string{stageDir, reapDir, ownerPath, lockPath} {
+		if _, statErr := os.Lstat(kept); statErr != nil {
+			t.Fatalf("expected %q preserved when .owner is unreadable: %v", kept, statErr)
+		}
+	}
+
+	// Sweep 2 (readable again): removes quarantined stage, wrapper, .owner, and lock.
+	failOwnerRead = false
+	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil {
+		t.Fatalf("sweep 2: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("sweep 2 removed=%d, want 1", removed)
+	}
+	for _, gone := range []string{stageDir, reapDir, ownerPath, lockPath} {
+		if _, statErr := os.Lstat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q removed after sweep 2, statErr=%v", gone, statErr)
+		}
+	}
+}
+
+func TestSweepPendingStageSyncFailurePreservesNonceAndLockUntilRetry(t *testing.T) {
+	stagingRoot := t.TempDir()
+	nonce, err := newStageNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "pendingsync1"
+	pendingBase := snapshotStagePendingDirPrefix + id
+	finalBase := snapshotStageDirPrefix + id
+	pendingPath := filepath.Join(stagingRoot, pendingBase)
+	lockPath := filepath.Join(stagingRoot, finalBase+".lock")
+	if err := os.Mkdir(pendingPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pendingPath, stageNonceFileName), []byte(nonce+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pendingInfo, err := os.Lstat(pendingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, ok := formatStageOwnerMarker(pendingInfo, nonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(lockPath, []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origSync := syncDirFDFunc
+	failSync := true
+	syncCalls := 0
+	syncDirFDFunc = func(fd int) error {
+		syncCalls++
+		if failSync {
+			return syscall.EIO
+		}
+		return origSync(fd)
+	}
+	t.Cleanup(func() { syncDirFDFunc = origSync })
+
+	// Sweep 1: sync fails after moving pendingBase -> .treedb-reap-*/stage;
+	// MUST NOT unlink .treedb-stage-nonce or finalBase.lock.
+	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err == nil || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("expected sweep 1 to report EIO on directory sync, got %v", err)
+	}
+	if syncCalls == 0 {
+		t.Fatal("expected syncDirFDFunc to be invoked after quarantine rename")
+	}
+	reapDir := filepath.Join(stagingRoot, stageReapDirPrefix+nonce+"-0")
+	quarantinedNonce := filepath.Join(reapDir, "stage", stageNonceFileName)
+	for _, kept := range []string{reapDir, stageReapOwnerPath(reapDir), quarantinedNonce, lockPath} {
+		if _, statErr := os.Lstat(kept); statErr != nil {
+			t.Fatalf("expected %q intact after sync failure: %v", kept, statErr)
+		}
+	}
+
+	// Sweep 2 (sync restored): finishes removing quarantined stage, wrapper, .owner, and lock.
+	failSync = false
+	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil {
+		t.Fatalf("sweep 2: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("sweep 2 removed=%d, want 1", removed)
+	}
+	for _, gone := range []string{pendingPath, reapDir, stageReapOwnerPath(reapDir), lockPath} {
+		if _, statErr := os.Lstat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q removed after sweep 2, statErr=%v", gone, statErr)
+		}
 	}
 }

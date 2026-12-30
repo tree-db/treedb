@@ -487,16 +487,16 @@ func publishPendingStageDirInRoot(*os.Root, string, string, os.FileInfo) (bool, 
 	return false, errors.ErrUnsupported
 }
 
-func removePendingStageDirInRoot(*os.Root, string, string, os.FileInfo) (bool, error) {
-	return false, nil
+func removePendingStageDirInRoot(*os.Root, string, string, os.FileInfo) (bool, string, error) {
+	return false, "", nil
 }
 
-func removePendingStageDirViaQuarantineInRoot(*os.Root, string, string, string, os.FileInfo, string, os.FileInfo) (bool, error) {
-	return false, nil
+func removePendingStageDirViaQuarantineInRoot(*os.Root, string, string, string, os.FileInfo, string, os.FileInfo) (bool, string, error) {
+	return false, "", nil
 }
 
-func readQuarantineStageBaseInRootUnix(*os.Root, string) (string, bool) {
-	return "", false
+func readQuarantineStageBaseInRootUnix(*os.Root, string) (string, bool, error) {
+	return "", false, nil
 }
 
 func sweepOrphanedStageOwnerLockInRootUnix(*os.Root, string, string) (bool, error) {

@@ -32,11 +32,36 @@ var (
 	removeQuarantineWrapperAtFunc = func(parentFD int, base string) error {
 		return unix.Unlinkat(parentFD, base, unix.AT_REMOVEDIR)
 	}
-	renameatNoReplaceFunc = renameatNoReplace
-	beforeFinalReapMove   func(parentFD int, base string)
-	afterFinalReapMove    func(parentFD int, base string)
-	beforePendingReapMove func(parentFD int, pendingBase string)
+	renameatNoReplaceFunc     = renameatNoReplace
+	syncDirFDFunc             = syncDirFD
+	readQuarantineOwnerAtFunc = readOptionalRegularFileAt
+	beforeFinalReapMove       func(parentFD int, base string)
+	afterFinalReapMove        func(parentFD int, base string)
+	beforePendingReapMove     func(parentFD int, pendingBase string)
+	errOptionalFileNotRegular = errors.New("objstore: file is not a regular file")
+	errOptionalFileOversized  = errors.New("objstore: file exceeds maximum size")
 )
+
+func syncDirFD(fd int) error {
+	err := unix.Fsync(fd)
+	if err != nil &&
+		!errors.Is(err, syscall.EINVAL) &&
+		!errors.Is(err, syscall.EROFS) &&
+		!errors.Is(err, syscall.ENOTSUP) &&
+		!errors.Is(err, syscall.EOPNOTSUPP) &&
+		!errors.Is(err, syscall.EBADF) {
+		return err
+	}
+	return nil
+}
+
+func isUnownedQuarantineOwnerError(err error) bool {
+	return errors.Is(err, errOptionalFileNotRegular) ||
+		errors.Is(err, errOptionalFileOversized) ||
+		errors.Is(err, unix.ELOOP) ||
+		errors.Is(err, unix.EISDIR) ||
+		errors.Is(err, unix.ENOTDIR)
+}
 
 const (
 	stageDirLockSupported    = true
@@ -997,18 +1022,18 @@ func readOptionalRegularFileAt(parentFD int, name, displayPath string, maxBytes 
 		return nil, false, err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, false, fmt.Errorf("objstore: %q is not a regular file", displayPath)
+		return nil, false, fmt.Errorf("%w: %q is not a regular file", errOptionalFileNotRegular, displayPath)
 	}
 	if maxBytes > 0 {
 		if st.Size > maxBytes {
-			return nil, false, fmt.Errorf("objstore: %q exceeds maximum size %d bytes", displayPath, maxBytes)
+			return nil, false, fmt.Errorf("%w: %q exceeds maximum size %d bytes", errOptionalFileOversized, displayPath, maxBytes)
 		}
 		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 		if err != nil {
 			return nil, false, err
 		}
 		if int64(len(data)) > maxBytes {
-			return nil, false, fmt.Errorf("objstore: %q exceeds maximum size %d bytes", displayPath, maxBytes)
+			return nil, false, fmt.Errorf("%w: %q exceeds maximum size %d bytes", errOptionalFileOversized, displayPath, maxBytes)
 		}
 		return data, true, nil
 	}
@@ -1857,8 +1882,14 @@ func sweepQuarantineDirInRootUnix(stagingRootHandle *os.Root, stagingRootPath, r
 
 	reapDirPath := filepath.Join(stagingRootPath, reapBase)
 	ownerPath := stageReapOwnerPath(reapDirPath)
-	rawOwner, exists, err := readOptionalRegularFileAt(parentFD, reapBase+stageReapOwnerSuffix, ownerPath, maxStageOwnerRecordBytes)
-	if err != nil || !exists {
+	rawOwner, exists, err := readQuarantineOwnerAtFunc(parentFD, reapBase+stageReapOwnerSuffix, ownerPath, maxStageOwnerRecordBytes)
+	if err != nil {
+		if isUnownedQuarantineOwnerError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !exists {
 		return false, nil
 	}
 	rec, ok := parseStageReapOwnerRecord(string(rawOwner))
@@ -2258,22 +2289,27 @@ func finishQuarantinedPendingStageRemovalAtFD(parentFD int, reapDir, reapBase, r
 // durably synced mode=pending .owner record BEFORE removing any scaffold
 // entries or unlinking .treedb-stage-nonce. The caller must already hold the
 // exclusive owner lock on finalBase+".lock" (matching lockInfo).
-func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootPath, pendingBase, finalBase string, expectedInfo os.FileInfo, nonce string, lockInfo os.FileInfo) (bool, error) {
+//
+// Whenever a quarantine wrapper or unresolved ownership state remains after
+// this call (on error or non-destructive bailout), retainedStageBase is
+// returned as finalBase so callers preserve finalBase+".lock" during the same
+// sweep.
+func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootPath, pendingBase, finalBase string, expectedInfo os.FileInfo, nonce string, lockInfo os.FileInfo) (bool, string, error) {
 	if stagingRoot == nil {
-		return false, errors.New("objstore: nil staging root handle")
+		return false, "", errors.New("objstore: nil staging root handle")
 	}
 	if pendingBase == "" || finalBase == "" || strings.ContainsAny(pendingBase, "/\\") || strings.ContainsAny(finalBase, "/\\") {
-		return false, fmt.Errorf("objstore: invalid pending stage directory name %q", pendingBase)
+		return false, "", fmt.Errorf("objstore: invalid pending stage directory name %q", pendingBase)
 	}
 	if !isValidStageNonce(nonce) || lockInfo == nil {
-		return false, nil
+		return false, "", nil
 	}
 	lockBase := finalBase + ".lock"
 	lockPath := filepath.Join(stagingRootPath, lockBase)
 
 	parentFile, err := stagingRoot.Open(".")
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	defer parentFile.Close()
 	parentFD := int(parentFile.Fd())
@@ -2281,44 +2317,44 @@ func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootP
 	dirFD, err := openDirAtNoFollow(parentFD, pendingBase)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-			return false, nil
+			return false, "", nil
 		}
-		return false, err
+		return false, "", err
 	}
 
 	var st unix.Stat_t
 	if err := unix.Fstat(dirFD, &st); err != nil {
 		_ = unix.Close(dirFD)
 		if errors.Is(err, unix.ENOENT) {
-			return false, nil
+			return false, "", nil
 		}
-		return false, err
+		return false, "", err
 	}
 	if expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo) {
 		_ = unix.Close(dirFD)
-		return false, nil
+		return false, "", nil
 	}
 	stageInfo, infoErr := fstatFileInfo(dirFD, filepath.Join(stagingRootPath, pendingBase))
 	if infoErr != nil {
 		_ = unix.Close(dirFD)
-		return false, infoErr
+		return false, "", infoErr
 	}
 	nonceStatus, nonceErr := verifyStageDirNonceFD(dirFD, nonce)
 	if nonceErr != nil {
 		_ = unix.Close(dirFD)
-		return false, nonceErr
+		return false, "", nonceErr
 	}
 	if nonceStatus != stageNonceMatch {
 		_ = unix.Close(dirFD)
-		return false, nil
+		return false, "", nil
 	}
 	_, _, scaffoldOK, scaffoldErr := verifyPendingStageScaffoldFD(dirFD, true)
 	_ = unix.Close(dirFD)
 	if scaffoldErr != nil {
-		return false, scaffoldErr
+		return false, "", scaffoldErr
 	}
 	if !scaffoldOK {
-		return false, nil
+		return false, "", nil
 	}
 
 	var (
@@ -2333,23 +2369,23 @@ func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootP
 			if errors.Is(mkErr, unix.EEXIST) {
 				continue
 			}
-			return false, mkErr
+			return false, "", mkErr
 		}
 		fd, openErr := openDirAtNoFollow(parentFD, cand)
 		if openErr != nil {
 			_ = unix.Unlinkat(parentFD, cand, unix.AT_REMOVEDIR)
-			return false, openErr
+			return false, "", openErr
 		}
 		if fErr := unix.Fstat(fd, &reapSt); fErr != nil {
 			_ = unix.Close(fd)
 			_ = unix.Unlinkat(parentFD, cand, unix.AT_REMOVEDIR)
-			return false, fErr
+			return false, "", fErr
 		}
 		info, infoErr := fstatFileInfo(fd, filepath.Join(stagingRootPath, cand))
 		if infoErr != nil {
 			_ = unix.Close(fd)
 			_ = unix.Unlinkat(parentFD, cand, unix.AT_REMOVEDIR)
-			return false, infoErr
+			return false, "", infoErr
 		}
 		reapDirName = cand
 		reapFD = fd
@@ -2357,7 +2393,7 @@ func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootP
 		break
 	}
 	if reapFD < 0 {
-		return false, errors.New("objstore: failed to allocate pending quarantine cleanup directory")
+		return false, "", errors.New("objstore: failed to allocate pending quarantine cleanup directory")
 	}
 	cleanupReapDir := func(unlinkOwner bool) error {
 		if reapFD >= 0 {
@@ -2379,23 +2415,27 @@ func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootP
 	}
 	if err := writeStageReapOwnerAt(parentFD, reapDirName, rec); err != nil {
 		_ = cleanupReapDir(false)
-		return false, err
+		return false, "", err
 	}
 	if beforePendingReapMove != nil {
 		beforePendingReapMove(parentFD, pendingBase)
 	}
 	if err := renameatNoReplaceFunc(parentFD, pendingBase, reapFD, "stage"); err != nil {
 		rmWrapErr := cleanupReapDir(true)
-		if errors.Is(err, unix.ENOENT) {
-			return false, rmWrapErr
+		retained := ""
+		if rmWrapErr != nil {
+			retained = finalBase
 		}
-		return false, errors.Join(err, rmWrapErr)
+		if errors.Is(err, unix.ENOENT) {
+			return false, retained, rmWrapErr
+		}
+		return false, retained, errors.Join(err, rmWrapErr)
 	}
 
 	var movedSt unix.Stat_t
 	if err := unix.Fstatat(reapFD, "stage", &movedSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		_ = unix.Close(reapFD)
-		return false, err
+		return false, finalBase, err
 	}
 	if movedSt.Mode&unix.S_IFMT != unix.S_IFDIR || movedSt.Dev != st.Dev || movedSt.Ino != st.Ino || (expectedInfo != nil && !sameStatFileInfo(&movedSt, expectedInfo)) {
 		// External process replaced pendingBase before quarantine move. Never
@@ -2403,10 +2443,23 @@ func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootP
 		restoreErr := renameatNoReplaceFunc(reapFD, "stage", parentFD, pendingBase)
 		if restoreErr == nil {
 			_ = cleanupReapDir(true)
-			return false, fmt.Errorf("objstore: pending stage directory %q changed before removal (restored unrelated entry)", pendingBase)
+			return false, finalBase, fmt.Errorf("objstore: pending stage directory %q changed before removal (restored unrelated entry)", pendingBase)
 		}
 		_ = unix.Close(reapFD)
-		return false, fmt.Errorf("objstore: pending stage directory %q changed before removal (preserved at %q; restore failed: %v)", pendingBase, filepath.Join(reapDirPath, "stage"), restoreErr)
+		return false, finalBase, fmt.Errorf("objstore: pending stage directory %q changed before removal (preserved at %q; restore failed: %v)", pendingBase, filepath.Join(reapDirPath, "stage"), restoreErr)
+	}
+
+	// Durably persist both the staging root (for .owner and the rename out of
+	// pendingBase) and the quarantine directory (for the "stage" entry) BEFORE
+	// unlinking .treedb-stage-nonce, so a crash after nonce unlink always
+	// recovers via .treedb-reap-*.owner.
+	if err := syncDirFDFunc(parentFD); err != nil {
+		_ = unix.Close(reapFD)
+		return false, finalBase, err
+	}
+	if err := syncDirFDFunc(reapFD); err != nil {
+		_ = unix.Close(reapFD)
+		return false, finalBase, err
 	}
 	_ = unix.Close(reapFD)
 	reapFD = -1
@@ -2414,7 +2467,10 @@ func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootP
 	res, rmErr := finishQuarantinedPendingStageRemovalAtFD(parentFD, reapDirPath, reapDirName, "stage", reapDirInfo, stageInfo, nonce, true, func() error {
 		return removeStageOwnerLockInRootFunc(stagingRoot, lockPath, lockBase, lockInfo)
 	})
-	return res.removed, rmErr
+	if rmErr != nil || !res.removed || !res.lockRemoved || res.reapDir != "" {
+		return res.removed, finalBase, rmErr
+	}
+	return true, "", nil
 }
 
 // removePendingStageDirInRoot removes an abandoned treedb-snap-pending-*
@@ -2425,22 +2481,22 @@ func removePendingStageDirViaQuarantineInRoot(stagingRoot *os.Root, stagingRootP
 // mode=pending quarantine wrapper before removing the known pending scaffold
 // non-recursively. Unmarked, actively locked, or unexpectedly populated
 // directories are left untouched.
-func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingBase string, expectedInfo os.FileInfo) (bool, error) {
+func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingBase string, expectedInfo os.FileInfo) (bool, string, error) {
 	if stagingRoot == nil {
-		return false, errors.New("objstore: nil staging root handle")
+		return false, "", errors.New("objstore: nil staging root handle")
 	}
 	if !strings.HasPrefix(pendingBase, snapshotStagePendingDirPrefix) || strings.ContainsAny(pendingBase, "/\\") {
-		return false, fmt.Errorf("objstore: invalid pending stage directory name %q", pendingBase)
+		return false, "", fmt.Errorf("objstore: invalid pending stage directory name %q", pendingBase)
 	}
 	id := strings.TrimPrefix(pendingBase, snapshotStagePendingDirPrefix)
 	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
-		return false, nil
+		return false, "", nil
 	}
 	finalBase := snapshotStageDirPrefix + id
 
 	parentFile, err := stagingRoot.Open(".")
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	defer parentFile.Close()
 	parentFD := int(parentFile.Fd())
@@ -2448,22 +2504,22 @@ func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingB
 	dirFD, err := openDirAtNoFollow(parentFD, pendingBase)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-			return false, nil
+			return false, "", nil
 		}
-		return false, err
+		return false, "", err
 	}
 
 	var st unix.Stat_t
 	if err := unix.Fstat(dirFD, &st); err != nil {
 		_ = unix.Close(dirFD)
 		if errors.Is(err, unix.ENOENT) {
-			return false, nil
+			return false, "", nil
 		}
-		return false, err
+		return false, "", err
 	}
 	if expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo) {
 		_ = unix.Close(dirFD)
-		return false, nil
+		return false, "", nil
 	}
 
 	// Require durable two-way ownership evidence: unlocked sibling .lock bound
@@ -2471,44 +2527,50 @@ func removePendingStageDirInRoot(stagingRoot *os.Root, stagingRootPath, pendingB
 	lockNonce, lockInfo, release, locked, _, lockErr := tryLockExistingStageDirForSweepWithIDInRoot(stagingRoot, finalBase, uint64(st.Dev), uint64(st.Ino))
 	if lockErr != nil {
 		_ = unix.Close(dirFD)
-		return false, lockErr
+		return false, "", lockErr
 	}
 	if !locked {
 		_ = unix.Close(dirFD)
-		return false, nil
+		return false, "", nil
 	}
 	defer release()
 
 	nonceStatus, nonceErr := verifyStageDirNonceFD(dirFD, lockNonce)
 	_ = unix.Close(dirFD)
 	if nonceErr != nil {
-		return false, nonceErr
+		return false, "", nonceErr
 	}
 	if nonceStatus != stageNonceMatch {
-		return false, nil
+		return false, "", nil
 	}
 
 	return removePendingStageDirViaQuarantineInRoot(stagingRoot, stagingRootPath, pendingBase, finalBase, expectedInfo, lockNonce, lockInfo)
 }
 
-func readQuarantineStageBaseInRootUnix(stagingRoot *os.Root, reapBase string) (string, bool) {
+func readQuarantineStageBaseInRootUnix(stagingRoot *os.Root, reapBase string) (string, bool, error) {
 	if stagingRoot == nil || reapBase == "" || strings.HasSuffix(reapBase, stageReapOwnerSuffix) {
-		return "", false
+		return "", false, nil
 	}
 	parentFile, err := stagingRoot.Open(".")
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
 	defer parentFile.Close()
-	rawOwner, exists, err := readOptionalRegularFileAt(int(parentFile.Fd()), reapBase+stageReapOwnerSuffix, reapBase+stageReapOwnerSuffix, maxStageOwnerRecordBytes)
-	if err != nil || !exists {
-		return "", false
+	rawOwner, exists, err := readQuarantineOwnerAtFunc(int(parentFile.Fd()), reapBase+stageReapOwnerSuffix, reapBase+stageReapOwnerSuffix, maxStageOwnerRecordBytes)
+	if err != nil {
+		if isUnownedQuarantineOwnerError(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if !exists {
+		return "", false, nil
 	}
 	rec, ok := parseStageReapOwnerRecord(string(rawOwner))
 	if !ok || rec.stageBase == "" {
-		return "", false
+		return "", false, nil
 	}
-	return rec.stageBase, true
+	return rec.stageBase, true, nil
 }
 
 // sweepOrphanedStageOwnerLockInRootUnix removes an unlocked orphaned

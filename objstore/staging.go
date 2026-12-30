@@ -266,6 +266,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	var errs []error
 	var retainedReapStageBases map[string]struct{}
 	var orphanLockCandidates []string
+	skipOrphanLockSweep := false
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".treedb-reap-") {
@@ -279,14 +280,24 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 				removed++
 			}
 			// If this quarantine wrapper remains present (e.g. lock busy or
-			// transient error), preserve its referenced sibling .lock file.
+			// transient error), preserve its referenced sibling .lock file. If
+			// stat or reading its .owner record fails with a real I/O/permission
+			// error, skip orphan lock sweeping altogether so we never unlink a
+			// lock referenced by an unreadable quarantine record.
 			if _, statErr := stagingRootHandle.Lstat(name); statErr == nil {
-				if stageBase, ok := readQuarantineStageBaseInRootUnix(stagingRootHandle, name); ok {
+				stageBase, ok, ownerReadErr := readQuarantineStageBaseInRootUnix(stagingRootHandle, name)
+				if ownerReadErr != nil {
+					skipOrphanLockSweep = true
+					errs = append(errs, fmt.Errorf("objstore: read quarantine owner for %q: %w", filepath.Join(stagingRoot, name), ownerReadErr))
+				} else if ok {
 					if retainedReapStageBases == nil {
 						retainedReapStageBases = make(map[string]struct{})
 					}
 					retainedReapStageBases[stageBase] = struct{}{}
 				}
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				skipOrphanLockSweep = true
+				errs = append(errs, fmt.Errorf("objstore: stat quarantine dir %q: %w", filepath.Join(stagingRoot, name), statErr))
 			}
 			continue
 		}
@@ -298,7 +309,13 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			if statErr != nil || !preInfo.IsDir() || preInfo.Mode()&os.ModeSymlink != 0 {
 				continue
 			}
-			removedPending, rmErr := removePendingStageDirInRoot(stagingRootHandle, stagingRoot, name, preInfo)
+			removedPending, retainedStageBase, rmErr := removePendingStageDirInRoot(stagingRootHandle, stagingRoot, name, preInfo)
+			if retainedStageBase != "" {
+				if retainedReapStageBases == nil {
+					retainedReapStageBases = make(map[string]struct{})
+				}
+				retainedReapStageBases[retainedStageBase] = struct{}{}
+			}
 			if rmErr != nil {
 				errs = append(errs, fmt.Errorf("objstore: remove pending stage dir %q: %w", filepath.Join(stagingRoot, name), rmErr))
 				continue
@@ -360,14 +377,16 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			removed++
 		}
 	}
-	for _, lockBase := range orphanLockCandidates {
-		stageBase := strings.TrimSuffix(lockBase, ".lock")
-		if _, retained := retainedReapStageBases[stageBase]; retained {
-			continue
-		}
-		lockPath := filepath.Join(stagingRoot, lockBase)
-		if _, rmErr := sweepOrphanedStageOwnerLockInRootUnix(stagingRootHandle, lockPath, lockBase); rmErr != nil {
-			errs = append(errs, fmt.Errorf("objstore: remove orphaned stage lock %q: %w", lockPath, rmErr))
+	if !skipOrphanLockSweep {
+		for _, lockBase := range orphanLockCandidates {
+			stageBase := strings.TrimSuffix(lockBase, ".lock")
+			if _, retained := retainedReapStageBases[stageBase]; retained {
+				continue
+			}
+			lockPath := filepath.Join(stagingRoot, lockBase)
+			if _, rmErr := sweepOrphanedStageOwnerLockInRootUnix(stagingRootHandle, lockPath, lockBase); rmErr != nil {
+				errs = append(errs, fmt.Errorf("objstore: remove orphaned stage lock %q: %w", lockPath, rmErr))
+			}
 		}
 	}
 	return removed, errors.Join(errs...)
@@ -745,7 +764,7 @@ func rollbackAllocatedStageInRoot(stagingRoot *os.Root, stagingRootPath, stageBa
 			_ = candRoot.Close()
 		}
 		finalBase := strings.TrimSuffix(lockBase, ".lock")
-		_, _ = removePendingStageDirViaQuarantineInRoot(stagingRoot, stagingRootPath, stageBase, finalBase, expectedInfo, nonce, lockInfo)
+		_, _, _ = removePendingStageDirViaQuarantineInRoot(stagingRoot, stagingRootPath, stageBase, finalBase, expectedInfo, nonce, lockInfo)
 		return
 	}
 	if candRoot != nil {

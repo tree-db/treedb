@@ -2,9 +2,12 @@ package backup
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -208,6 +211,7 @@ type Manager struct {
 
 	lifeMu          sync.Mutex
 	started         bool
+	stopping        bool
 	stopped         bool
 	swept           bool
 	loopGen         uint64
@@ -215,6 +219,7 @@ type Manager struct {
 	loopDone        chan struct{}
 	activeRunCancel context.CancelFunc
 	activeRunDone   chan struct{}
+	stopDone        chan struct{}
 
 	mu           sync.Mutex
 	running      bool
@@ -287,9 +292,10 @@ func (m *Manager) lockPrefix(fullPrefix string) func() {
 
 // Start performs a best-effort stale staging directory sweep (when StagingRoot
 // is configured) and launches the single bounded background backup goroutine.
-// Calling Start multiple times while active is a no-op. If Options.Interval <= 0,
-// no ticker goroutine is started (manual RunOnce calls remain enabled). The
-// first periodic run waits one full Interval so startup is never blocked.
+// Calling Start while active, stopping, or after Stop is a no-op. If
+// Options.Interval <= 0, no ticker goroutine is started (manual RunOnce calls
+// remain enabled). The first periodic run waits one full Interval so startup
+// is never blocked.
 func (m *Manager) Start(ctx context.Context) {
 	if m == nil {
 		return
@@ -299,7 +305,7 @@ func (m *Manager) Start(ctx context.Context) {
 	}
 
 	m.lifeMu.Lock()
-	if m.started {
+	if m.started || m.stopping || m.stopped {
 		m.lifeMu.Unlock()
 		return
 	}
@@ -307,7 +313,6 @@ func (m *Manager) Start(ctx context.Context) {
 	if shouldSweep {
 		m.swept = true
 	}
-	m.stopped = false
 	if m.opts.Interval <= 0 {
 		m.lifeMu.Unlock()
 		if shouldSweep {
@@ -346,22 +351,37 @@ func (m *Manager) sweepStaleStagingDirs() {
 	}
 }
 
-// Stop cancels the active scheduler generation and any in-flight RunOnce cycle,
-// then waits for both to exit cleanly. Stop is idempotent and concurrent Stop
-// callers all wait until the active scheduler goroutine and run have exited.
+// Stop terminally cancels the active scheduler generation and any in-flight
+// RunOnce cycle, then waits for both to exit cleanly. Stop is idempotent and
+// concurrent Stop callers all wait on the same shutdown signal until exit.
 func (m *Manager) Stop() {
 	if m == nil {
 		return
 	}
 	m.lifeMu.Lock()
-	cancel := m.cancel
-	loopDone := m.loopDone
+	if m.stopped && !m.stopping {
+		m.lifeMu.Unlock()
+		return
+	}
+	if m.stopping {
+		sd := m.stopDone
+		m.lifeMu.Unlock()
+		if sd != nil {
+			<-sd
+		}
+		return
+	}
+	m.stopping = true
 	m.stopped = true
 	m.started = false
 	m.swept = false
-	m.cancel = nil
+	cancel := m.cancel
+	loopDone := m.loopDone
 	runCancel := m.activeRunCancel
 	runDone := m.activeRunDone
+	m.cancel = nil
+	sd := make(chan struct{})
+	m.stopDone = sd
 	m.lifeMu.Unlock()
 
 	if cancel != nil {
@@ -376,6 +396,12 @@ func (m *Manager) Stop() {
 	if runDone != nil {
 		<-runDone
 	}
+
+	m.lifeMu.Lock()
+	m.stopping = false
+	m.stopDone = nil
+	close(sd)
+	m.lifeMu.Unlock()
 }
 
 func (m *Manager) runLoop(ctx context.Context, done chan struct{}, gen uint64) {
@@ -434,7 +460,7 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 		return RunSummary{}, err
 	}
 	m.lifeMu.Lock()
-	if m.stopped {
+	if m.stopping || m.stopped {
 		m.lifeMu.Unlock()
 		return RunSummary{}, ErrManagerStopped
 	}
@@ -480,6 +506,7 @@ func (m *Manager) RunOnce(ctx context.Context, onlyTarget string) (summary RunSu
 	if err := validateTargetInventory(m.basePrefix, allTargets); err != nil {
 		return summary, err
 	}
+	m.reconcileTargetStates(allTargets)
 
 	targets := m.selectTargets(allTargets, onlyTarget)
 	if filter := strings.TrimSpace(onlyTarget); filter != "" && len(targets) == 0 {
@@ -560,7 +587,7 @@ func prefixInManagedNamespace(parent, child string) (string, bool) {
 	if parent == child {
 		return "", false
 	}
-	for _, ns := range []string{"snapshots", "objects"} {
+	for _, ns := range []string{"snapshots", "objects", objstore.DefaultManifestFileName} {
 		managed := ns
 		if parent != "" {
 			managed = parent + "/" + ns
@@ -570,6 +597,45 @@ func prefixInManagedNamespace(parent, child string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func (m *Manager) reconcileTargetStates(allTargets []Target) {
+	type resolvedTarget struct {
+		fullPrefix string
+		localDir   string
+	}
+	active := make(map[string]resolvedTarget, len(allTargets))
+	for _, t := range allTargets {
+		name := strings.TrimSpace(t.Name)
+		normPrefix, err := validateAndNormalizePrefix(t.Prefix)
+		if err != nil {
+			continue
+		}
+		cleanDir := ""
+		if d := strings.TrimSpace(t.LocalDir); d != "" {
+			cleanDir = filepath.Clean(d)
+		}
+		active[name] = resolvedTarget{
+			fullPrefix: joinPrefix(m.basePrefix, normPrefix),
+			localDir:   cleanDir,
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for name, ts := range m.targets {
+		cur, ok := active[name]
+		if !ok {
+			delete(m.targets, name)
+			continue
+		}
+		if ts.fullPrefix != cur.fullPrefix || ts.localDir != cur.localDir {
+			m.targets[name] = &targetState{
+				fullPrefix: cur.fullPrefix,
+				localDir:   cur.localDir,
+			}
+		}
+	}
 }
 
 func (m *Manager) selectTargets(all []Target, onlyTarget string) []Target {
@@ -693,15 +759,16 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	}
 	fullPrefix := joinPrefix(m.basePrefix, normPrefix)
 	st.Prefix = fullPrefix
+	cleanLocalDir := filepath.Clean(strings.TrimSpace(target.LocalDir))
 
 	// Reset cached prevManifest if the target moved to a different prefix or DB directory.
 	m.mu.Lock()
 	resetTS := m.ensureTargetStateLocked(name)
-	if resetTS.fullPrefix != fullPrefix || resetTS.localDir != target.LocalDir {
+	if resetTS.fullPrefix != fullPrefix || resetTS.localDir != cleanLocalDir {
 		prevManifest = nil
 		resetTS.prevManifest = nil
 		resetTS.fullPrefix = fullPrefix
-		resetTS.localDir = target.LocalDir
+		resetTS.localDir = cleanLocalDir
 	}
 	m.mu.Unlock()
 
@@ -750,7 +817,12 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 		}
 	}
 
+	snapID, err := newUniqueSnapshotID(time.Now().UTC())
+	if err != nil {
+		return fail(fmt.Errorf("publish snapshot: %w", err))
+	}
 	pubOpts := objstore.PublishOptions{
+		SnapshotID:         snapID,
 		VerifyPriorObjects: m.opts.VerifyPriorObjects,
 		Concurrency:        m.opts.UploadConcurrency,
 		TempDir:            m.opts.TempDir,
@@ -781,7 +853,7 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	ts := m.ensureTargetStateLocked(name)
 	ts.prevManifest = manifest
 	ts.fullPrefix = fullPrefix
-	ts.localDir = target.LocalDir
+	ts.localDir = cleanLocalDir
 	ts.status = st
 	m.mu.Unlock()
 
@@ -902,14 +974,34 @@ func supportsGC(b objstore.Backend) bool {
 	return objstore.SupportsFencedGC(b)
 }
 
+func newUniqueSnapshotID(now time.Time) (string, error) {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", fmt.Errorf("backup: generate snapshot id: %w", err)
+	}
+	return fmt.Sprintf("%s-%s", now.UTC().Format("20060102T150405Z"), hex.EncodeToString(rnd[:])), nil
+}
+
 func (m *Manager) checkRemoteGCLease(ctx context.Context, fullPrefix string) error {
-	if !objstore.SupportsConditional(m.opts.Backend) || !objstore.SupportsAuthoritativeETagReads(m.opts.Backend) {
+	_, okCond := m.opts.Backend.(objstore.ConditionalBackend)
+	authCond := objstore.SupportsConditional(m.opts.Backend)
+	authETag := objstore.SupportsAuthoritativeETagReads(m.opts.Backend)
+	if !okCond {
+		if objstore.SupportsFencedGC(m.opts.Backend) || (authCond && authETag) {
+			return fmt.Errorf("backup: backend wraps a conditional/fenced-GC primary without exposing objstore.ConditionalBackend (refusing unconditional pointer write): %w", errors.ErrUnsupported)
+		}
+		return nil
+	}
+	if !authCond || !authETag {
+		if objstore.SupportsFencedGC(m.opts.Backend) {
+			return fmt.Errorf("backup: backend supports fenced GC but cannot perform authoritative CAS publication: %w", errors.ErrUnsupported)
+		}
 		return nil
 	}
 	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
 	raw, _, err := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey)
 	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) || errors.Is(err, errors.ErrUnsupported) {
+		if errors.Is(err, objstore.ErrNotFound) {
 			return nil
 		}
 		return fmt.Errorf("read current manifest %q: %w", pointerKey, err)
@@ -957,7 +1049,18 @@ func checkActiveRemoteGCLease(raw []byte, now time.Time) error {
 func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
 	pointerKey := joinPrefix(fullPrefix, objstore.DefaultManifestFileName)
 	cb, okCond := m.opts.Backend.(objstore.ConditionalBackend)
-	if !okCond || !objstore.SupportsConditional(m.opts.Backend) || !objstore.SupportsAuthoritativeETagReads(m.opts.Backend) {
+	authCond := objstore.SupportsConditional(m.opts.Backend)
+	authETag := objstore.SupportsAuthoritativeETagReads(m.opts.Backend)
+	if !okCond {
+		if objstore.SupportsFencedGC(m.opts.Backend) || (authCond && authETag) {
+			return nil, fmt.Errorf("backup: backend wraps a conditional/fenced-GC primary without exposing objstore.ConditionalBackend (refusing unconditional pointer write): %w", errors.ErrUnsupported)
+		}
+		return m.publishUnconditional(ctx, localDir, fullPrefix, pointerKey, prev, opts)
+	}
+	if !authCond || !authETag {
+		if objstore.SupportsFencedGC(m.opts.Backend) {
+			return nil, fmt.Errorf("backup: backend supports fenced GC but cannot perform authoritative CAS publication: %w", errors.ErrUnsupported)
+		}
 		return m.publishUnconditional(ctx, localDir, fullPrefix, pointerKey, prev, opts)
 	}
 
@@ -975,9 +1078,6 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 		}
 
 		raw, etag, getErr := objstore.ReadAuthoritativeWithETag(ctx, m.opts.Backend, pointerKey)
-		if errors.Is(getErr, errors.ErrUnsupported) {
-			return m.publishUnconditional(ctx, localDir, fullPrefix, pointerKey, prev, opts)
-		}
 		if getErr == nil {
 			if leaseErr := checkActiveRemoteGCLease(raw, time.Now().UTC()); leaseErr != nil {
 				return nil, leaseErr
@@ -992,6 +1092,9 @@ func (m *Manager) publishSnapshot(ctx context.Context, localDir, fullPrefix stri
 			// Remote pointer does not exist; never trust cached prevManifest.
 			attemptPrev = nil
 		} else {
+			// Fail closed on any non-ErrNotFound error (including
+			// errors.ErrUnsupported) rather than downgrading a CAS publish to
+			// an unconditional pointer Put.
 			return nil, fmt.Errorf("read current manifest etag %q: %w", pointerKey, getErr)
 		}
 

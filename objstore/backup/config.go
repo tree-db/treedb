@@ -373,6 +373,10 @@ func (c *Config) ResolveCredentials() (accessKeyID, secretAccessKey, sessionToke
 // OpenBackend validates Config, resolves credentials from the configured
 // environment variable names, and constructs a capability-exact metered
 // objstore.Backend via meter.NewProviderMeteredBackend.
+//
+// Note: Config.Prefix populates meter metadata labels only and does not scope
+// backend object keys. Key prefixing is applied by Manager via
+// Options.BasePrefix (or automatically via Config.NewManager).
 func (c *Config) OpenBackend(ctx context.Context) (objstore.Backend, *meter.MeteredBackend, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -405,6 +409,69 @@ func (c *Config) OpenBackend(ctx context.Context) (objstore.Backend, *meter.Mete
 		UsePathStyle:    c.UsePathStyle,
 		Prefix:          prefix,
 	})
+}
+
+// NewManager validates Config, opens a metered backend via OpenBackend when
+// opts.Backend is nil, applies Config settings (including Config.Prefix as
+// Options.BasePrefix) to unset fields in opts, and constructs a Manager.
+func (c *Config) NewManager(ctx context.Context, opts Options) (*Manager, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if c == nil || !c.Enabled {
+		return nil, errors.New("backup: config is disabled")
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	interval, err := c.EffectiveBackupInterval()
+	if err != nil {
+		return nil, fmt.Errorf("backup.backup_interval: %w", err)
+	}
+	minAge, err := c.EffectiveMinObjectAge()
+	if err != nil {
+		return nil, fmt.Errorf("backup.min_object_age: %w", err)
+	}
+	if opts.Backend == nil {
+		backend, mb, err := c.OpenBackend(ctx)
+		if err != nil {
+			return nil, err
+		}
+		opts.Backend = backend
+		if opts.Meter == nil {
+			opts.Meter = mb
+		}
+	}
+	if strings.TrimSpace(opts.BasePrefix) == "" {
+		opts.BasePrefix = c.EffectivePrefix()
+	}
+	if opts.Interval == 0 {
+		opts.Interval = interval
+	}
+	if opts.KeepRecentSnapshots == 0 {
+		opts.KeepRecentSnapshots = c.EffectiveKeepRecentSnapshots()
+	}
+	if opts.MinObjectAge == 0 {
+		opts.MinObjectAge = minAge
+	}
+	if !opts.VerifyPriorObjects {
+		opts.VerifyPriorObjects = c.EffectiveVerifyPriorObjects()
+	}
+	if opts.MaxTargetsPerRun == 0 {
+		opts.MaxTargetsPerRun = c.EffectiveMaxTargetsPerRun()
+	}
+	if opts.UploadConcurrency == 0 {
+		opts.UploadConcurrency = c.EffectiveUploadConcurrency()
+	}
+	if strings.TrimSpace(opts.StagingRoot) == "" {
+		opts.StagingRoot = c.EffectiveStagingDir()
+	}
+	if opts.StagingMaxBytes == 0 {
+		opts.StagingMaxBytes = c.EffectiveStagingMaxBytes()
+	}
+	return NewManager(opts)
 }
 
 func validateEndpointURL(raw, field string) error {

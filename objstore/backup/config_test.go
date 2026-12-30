@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"treedb.dev/objstore"
 )
 
 func TestParseExtendedDuration(t *testing.T) {
@@ -323,5 +325,91 @@ func TestConfig_OpenBackend(t *testing.T) {
 				t.Fatalf("Snapshot=%+v, want provider=%q bucket=%q region=%q", snap, tc.cfg.Provider, tc.cfg.Bucket, tc.wantRegion)
 			}
 		})
+	}
+}
+
+func TestConfig_NewManagerScopesKeysUnderPrefix(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("cfg-newmgr-idx"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), []byte("cfg-newmgr-seg"), 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	cfg := &Config{
+		Enabled:             true,
+		Provider:            ProviderS3,
+		Bucket:              "bkt-newmgr",
+		Prefix:              "tenant-a/prod",
+		BackupInterval:      "30m",
+		KeepRecentSnapshots: 2,
+		MinObjectAge:        "2d",
+		UploadConcurrency:   2,
+	}
+	mgr, err := cfg.NewManager(ctx, Options{
+		Backend: mem,
+		TargetsFn: func() []Target {
+			return []Target{{Name: "db1", Prefix: "db1", LocalDir: localDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("cfg.NewManager: %v", err)
+	}
+	sum, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum.TargetsOK != 1 {
+		t.Fatalf("RunOnce via cfg.NewManager: sum=%+v err=%v", sum, err)
+	}
+
+	// Pointer manifest and all staged snapshot/object keys must live under cfg.Prefix.
+	wantPtr := "tenant-a/prod/db1/" + objstore.DefaultManifestFileName
+	if _, err := mem.Stat(ctx, wantPtr); err != nil {
+		t.Fatalf("expected pointer manifest at %q: %v", wantPtr, err)
+	}
+	page, err := mem.List(ctx, "tenant-a/prod/db1/", "", 100)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var sawSnap, sawObj bool
+	for _, entry := range page.Objects {
+		if strings.HasPrefix(entry.Key, "tenant-a/prod/db1/snapshots/") {
+			sawSnap = true
+		}
+		if strings.HasPrefix(entry.Key, "tenant-a/prod/db1/objects/") {
+			sawObj = true
+		}
+	}
+	if !sawSnap || !sawObj {
+		t.Fatalf("expected both snapshot and object keys under tenant-a/prod/db1/, got %+v", page.Objects)
+	}
+	// Verify no keys leaked to unscoped "db1/".
+	unscoped, err := mem.List(ctx, "db1/", "", 10)
+	if err != nil {
+		t.Fatalf("List unscoped: %v", err)
+	}
+	if len(unscoped.Objects) != 0 {
+		t.Fatalf("unexpected unscoped keys under db1/: %+v", unscoped.Objects)
+	}
+
+	// Also verify cfg.NewManager opens a metered backend when opts.Backend is nil.
+	const akEnv = "TEST_CFG_NEWMGR_AK"
+	const skEnv = "TEST_CFG_NEWMGR_SK"
+	t.Setenv(akEnv, "AKIA_TEST")
+	t.Setenv(skEnv, "SECRET_TEST")
+	cfg.AccessKeyIDEnv = akEnv
+	cfg.SecretAccessKeyEnv = skEnv
+	mgrAuto, err := cfg.NewManager(ctx, Options{})
+	if err != nil {
+		t.Fatalf("cfg.NewManager(auto backend): %v", err)
+	}
+	st := mgrAuto.Status()
+	if st.BasePrefix != "tenant-a/prod" || st.Meter == nil || st.IntervalSec != (30*time.Minute).Seconds() || st.KeepRecentSnapshots != 2 {
+		t.Fatalf("unexpected auto Manager status: %+v", st)
 	}
 }

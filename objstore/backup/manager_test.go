@@ -296,6 +296,20 @@ func TestManager_TargetValidation(t *testing.T) {
 				{Name: "child", Prefix: "team/objects/ab/ab" + strings.Repeat("0", 62), LocalDir: t.TempDir()},
 			},
 		},
+		{
+			name: "overlapping_manifest_exact",
+			targets: []Target{
+				{Name: "parent", Prefix: "team", LocalDir: t.TempDir()},
+				{Name: "child", Prefix: "team/" + objstore.DefaultManifestFileName, LocalDir: t.TempDir()},
+			},
+		},
+		{
+			name: "overlapping_manifest_descendant",
+			targets: []Target{
+				{Name: "parent", Prefix: "team", LocalDir: t.TempDir()},
+				{Name: "child", Prefix: "team/" + objstore.DefaultManifestFileName + "/child", LocalDir: t.TempDir()},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1048,5 +1062,324 @@ func TestManager_ConcurrentStopWaitsForShutdown(t *testing.T) {
 	<-stop2Done
 	if !exited.Load() {
 		t.Fatalf("expected run to have exited before Stop callers returned")
+	}
+}
+
+type routedETagRuntimeUnsupportedBackend struct {
+	inner    *objstore.MemoryBackend
+	putCalls atomic.Int64
+}
+
+var (
+	_ objstore.Backend                  = (*routedETagRuntimeUnsupportedBackend)(nil)
+	_ objstore.ConditionalBackend       = (*routedETagRuntimeUnsupportedBackend)(nil)
+	_ objstore.RoutedGetWithETagBackend = (*routedETagRuntimeUnsupportedBackend)(nil)
+)
+
+func (b *routedETagRuntimeUnsupportedBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	b.putCalls.Add(1)
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *routedETagRuntimeUnsupportedBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *routedETagRuntimeUnsupportedBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *routedETagRuntimeUnsupportedBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *routedETagRuntimeUnsupportedBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, ct)
+}
+func (b *routedETagRuntimeUnsupportedBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+func (b *routedETagRuntimeUnsupportedBackend) GetWithETagRouted(context.Context, string) ([]byte, string, error) {
+	return nil, "", errors.ErrUnsupported
+}
+
+func TestManager_RoutedETagUnsupportedFailsClosedWithoutUnconditionalPut(t *testing.T) {
+	ctx := context.Background()
+	_, dbDir := openTestDB(t)
+	b := &routedETagRuntimeUnsupportedBackend{inner: objstore.NewMemoryBackend()}
+
+	mgr, err := NewManager(Options{
+		Backend:    b,
+		BasePrefix: "failclosed",
+		TargetsFn: func() []Target {
+			return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sum, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("RunOnce returned unexpected run-level error: %v", err)
+	}
+	if sum.TargetsFailed != 1 {
+		t.Fatalf("expected target failure when RoutedGetWithETag returns ErrUnsupported, got %+v", sum)
+	}
+	if b.putCalls.Load() != 0 {
+		t.Fatalf("expected 0 unconditional Put calls, got %d", b.putCalls.Load())
+	}
+}
+
+type transparentHideConditionalWrapper struct {
+	inner    objstore.Backend
+	putCalls atomic.Int64
+}
+
+func (w *transparentHideConditionalWrapper) UnwrapTransparentBackend() objstore.Backend {
+	return w.inner
+}
+func (w *transparentHideConditionalWrapper) Put(ctx context.Context, key string, data []byte, ct string) error {
+	w.putCalls.Add(1)
+	return w.inner.Put(ctx, key, data, ct)
+}
+func (w *transparentHideConditionalWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w *transparentHideConditionalWrapper) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, off, n)
+}
+func (w *transparentHideConditionalWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.inner.Stat(ctx, key)
+}
+
+func TestManager_TransparentWrapperHidingConditionalFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	_, dbDir := openTestDB(t)
+	mem := objstore.NewMemoryBackend()
+	fb, err := objstore.NewFailoverBackend(mem, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	w := &transparentHideConditionalWrapper{inner: fb}
+
+	if !objstore.SupportsFencedGC(w) {
+		t.Fatalf("expected transparent wrapper over FailoverBackend(MemoryBackend) to report SupportsFencedGC == true")
+	}
+	mgr, err := NewManager(Options{
+		Backend:    w,
+		BasePrefix: "fenced",
+		TargetsFn: func() []Target {
+			return []Target{{Name: "db", Prefix: "db", LocalDir: dbDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sum, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("RunOnce run-level err: %v", err)
+	}
+	if sum.TargetsFailed != 1 || !strings.Contains(sum.Results[0].LastError, "ConditionalBackend") {
+		t.Fatalf("expected fail-closed ConditionalBackend error, got %+v", sum)
+	}
+	if w.putCalls.Load() != 0 {
+		t.Fatalf("expected 0 unconditional Put calls, got %d", w.putCalls.Load())
+	}
+	if _, err := mem.Stat(ctx, "fenced/db/"+objstore.DefaultManifestFileName); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("pointer manifest unexpectedly created: err=%v", err)
+	}
+}
+
+func TestManager_ConcurrentStartDuringStopCannotReopenAdmission(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	_, dbDir := openTestDB(t)
+
+	inRun := make(chan struct{})
+	exitGate := make(chan struct{})
+
+	mgr, err := NewManager(Options{
+		Backend:  mem,
+		Interval: 5 * time.Millisecond,
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "slow",
+				Prefix:   "slow",
+				LocalDir: dbDir,
+				StageDir: func(sctx context.Context) (string, func(), error) {
+					select {
+					case <-inRun:
+					default:
+						close(inRun)
+					}
+					<-sctx.Done()
+					<-exitGate
+					return "", nil, sctx.Err()
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.Start(ctx)
+	<-inRun
+
+	stop1Done := make(chan struct{})
+	stop2Done := make(chan struct{})
+	go func() {
+		mgr.Stop()
+		close(stop1Done)
+	}()
+	go func() {
+		mgr.Stop()
+		close(stop2Done)
+	}()
+
+	// Repeatedly call Start and RunOnce while Stop is in progress.
+	time.Sleep(15 * time.Millisecond)
+	mgr.Start(ctx)
+	if _, err := mgr.RunOnce(ctx, ""); !errors.Is(err, ErrManagerStopped) {
+		t.Fatalf("RunOnce during Stop err=%v, want ErrManagerStopped", err)
+	}
+
+	close(exitGate)
+	<-stop1Done
+	<-stop2Done
+
+	// Start after Stop must remain a terminal no-op and never reopen RunOnce.
+	mgr.Start(ctx)
+	if _, err := mgr.RunOnce(ctx, ""); !errors.Is(err, ErrManagerStopped) {
+		t.Fatalf("RunOnce after Stop+Start err=%v, want ErrManagerStopped", err)
+	}
+}
+
+func TestManager_TargetReconciliationPrunesRemovedAndResetsReplaced(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	d1, dir1 := openTestDB(t)
+	writeWaveAndCheckpoint(t, d1, "rec1", 5)
+	d2, dir2 := openTestDB(t)
+	writeWaveAndCheckpoint(t, d2, "rec2", 5)
+	d3, dir3 := openTestDB(t)
+	writeWaveAndCheckpoint(t, d3, "rec3", 5)
+
+	var (
+		mu      sync.Mutex
+		targets = []Target{
+			{Name: "t1", Prefix: "t1", LocalDir: dir1},
+			{Name: "t2", Prefix: "t2", LocalDir: dir2},
+		}
+	)
+	mgr, err := NewManager(Options{
+		Backend:    mem,
+		BasePrefix: "reconcile",
+		TargetsFn: func() []Target {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]Target, len(targets))
+			copy(out, targets)
+			return out
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	if sum, err := mgr.RunOnce(ctx, ""); err != nil || sum.TargetsOK != 2 {
+		t.Fatalf("initial RunOnce: sum=%+v err=%v", sum, err)
+	}
+	st1 := mgr.Status()
+	if len(st1.Targets) != 2 {
+		t.Fatalf("want 2 targets in Status, got %d", len(st1.Targets))
+	}
+	totalBoth := st1.TotalStoredBytes
+
+	// Remove t2 and replace t1 with dir3: t2 must be pruned from Status and
+	// TotalStoredBytes, and t1 must reset its telemetry counters.
+	mu.Lock()
+	targets = []Target{
+		{Name: "t1", Prefix: "t1-v2", LocalDir: dir3},
+	}
+	mu.Unlock()
+
+	sum2, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum2.TargetsOK != 1 {
+		t.Fatalf("reconciled RunOnce: sum=%+v err=%v", sum2, err)
+	}
+	st2 := mgr.Status()
+	if len(st2.Targets) != 1 || st2.Targets[0].Name != "t1" {
+		t.Fatalf("expected only t1 after pruning t2, got %+v", st2.Targets)
+	}
+	if st2.Targets[0].RunsOK != 1 {
+		t.Fatalf("expected replaced target t1 RunsOK to reset to 1, got %d", st2.Targets[0].RunsOK)
+	}
+	if st2.TotalStoredBytes >= totalBoth {
+		t.Fatalf("expected TotalStoredBytes to drop after removing t2: before=%d after=%d", totalBoth, st2.TotalStoredBytes)
+	}
+}
+
+func TestManager_SameSecondIdenticalMetaDifferentSegments(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+
+	// Create two snapshot dirs with byte-identical index.db (same meta.tar.zst
+	// digest) and different segment payloads, then publish both back-to-back in
+	// the same UTC second.
+	makeCut := func(segPayload []byte) string {
+		dir := t.TempDir()
+		vlog := filepath.Join(dir, "value_vlog")
+		if err := os.MkdirAll(vlog, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "index.db"), []byte("identical-index-meta"), 0o644); err != nil {
+			t.Fatalf("WriteFile index.db: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(vlog, "value-l255-000001.log"), segPayload, 0o644); err != nil {
+			t.Fatalf("WriteFile seg: %v", err)
+		}
+		return dir
+	}
+	dir1 := makeCut([]byte("segment-payload-version-one"))
+	dir2 := makeCut([]byte("segment-payload-version-two"))
+
+	curDir := dir1
+	mgr, err := NewManager(Options{
+		Backend:    mem,
+		BasePrefix: "samesec",
+		TargetsFn: func() []Target {
+			return []Target{{Name: "db", Prefix: "db", LocalDir: curDir}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	sum1, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum1.TargetsOK != 1 {
+		t.Fatalf("first same-second RunOnce: sum=%+v err=%v", sum1, err)
+	}
+	curDir = dir2
+	sum2, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum2.TargetsOK != 1 {
+		t.Fatalf("second same-second RunOnce: sum=%+v err=%v", sum2, err)
+	}
+	if sum1.Results[0].LastSnapshotID == sum2.Results[0].LastSnapshotID {
+		t.Fatalf("expected distinct SnapshotIDs in same UTC second, both were %q", sum1.Results[0].LastSnapshotID)
+	}
+
+	ptrRaw, _, err := mem.GetWithETag(ctx, "samesec/db/"+objstore.DefaultManifestFileName)
+	if err != nil {
+		t.Fatalf("GetWithETag pointer: %v", err)
+	}
+	var ptrManifest objstore.SnapshotManifest
+	if err := json.Unmarshal(ptrRaw, &ptrManifest); err != nil {
+		t.Fatalf("Unmarshal pointer manifest: %v", err)
+	}
+	if ptrManifest.SnapshotID != sum2.Results[0].LastSnapshotID || len(ptrManifest.RemoteSegments) != 1 {
+		t.Fatalf("unexpected pointer manifest: %+v", ptrManifest)
+	}
+	gotSeg, err := mem.Get(ctx, "samesec/db/"+ptrManifest.RemoteSegments[0].ObjectKey)
+	if err != nil {
+		t.Fatalf("Get published segment: %v", err)
+	}
+	if string(gotSeg) != "segment-payload-version-two" {
+		t.Fatalf("published segment = %q, want %q", gotSeg, "segment-payload-version-two")
 	}
 }

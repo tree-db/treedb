@@ -1492,46 +1492,28 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 					return res, nil, err
 				}
 				ptr := docs[di].entry.ValuePtr
+				var val []byte
 				if effectiveDecodeCap > 0 {
-					if f, _, pinErr := snap.PinnedValueLogSegment(ptr.FileID); pinErr == nil && f != nil {
-						maxInt := uint64(^uint(0) >> 1)
-						valLimit := uint64(effectiveDecodeCap)
-						limits := valuelog.COWReadLimits{
-							MaxRecordBytes: maxInt,
-							MaxRawBytes:    maxInt,
-							MaxValueBytes:  valLimit,
-						}
-						if !page.ValuePtrIsGrouped(ptr) {
-							limits.MaxRawBytes = valLimit
-							if valLimit <= maxInt-valuelog.HeaderSize {
-								limits.MaxRecordBytes = valLimit + valuelog.HeaderSize
+					val, err = readLegacyValueLogPointerBounded(snap, ptr, nil, effectiveDecodeCap)
+					if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+						if di > 0 {
+							if di < cut {
+								cut = di
 							}
+							continue
 						}
-						if _, inspectErr := f.InspectCOWRecord(ptr, limits); errors.Is(inspectErr, valuelog.ErrCOWReadCapacity) {
-							if di > 0 {
-								if di < cut {
-									cut = di
-								}
-								continue
-							}
-							return res, nil, ErrIndexedRawDocBudgetExceeded
-						}
+						return res, nil, ErrIndexedRawDocBudgetExceeded
 					}
-				}
-				val, err := c.db.ReadValueLogRecordAppend(ptr, nil)
-				if err != nil {
-					return res, nil, err
+					if err != nil {
+						return res, nil, err
+					}
+				} else {
+					val, err = c.db.ReadValueLogRecordAppend(ptr, nil)
+					if err != nil {
+						return res, nil, err
+					}
 				}
 				actual := int64(len(val))
-				if effectiveDecodeCap > 0 && actual > effectiveDecodeCap {
-					if di > 0 {
-						if di < cut {
-							cut = di
-						}
-						continue
-					}
-					return res, nil, ErrIndexedRawDocBudgetExceeded
-				}
 				if di > 0 && decodedChunkBytes+actual > chunkByteCap {
 					if di < cut {
 						cut = di
@@ -2059,6 +2041,9 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 				if remErr != nil {
 					return IndexedRowQueryResult{}, remErr
 				}
+				// Earlier winners remain live in page; subtract their retained bytes
+				// from the live decode headroom before admitting the next read.
+				rem -= pageRawBytes
 				if rem <= 0 {
 					return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
 				}
@@ -2071,30 +2056,23 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 				if pageRem <= 0 {
 					return IndexedRowQueryResult{}, ErrIndexedRawDocBudgetExceeded
 				}
-				if decodeCap <= 0 || pageRem < decodeCap {
+				// Keep stored-value decode admission separate from the returned-page
+				// budget when column reconstruction is enabled (a stored semantic-stream
+				// locator can be larger than the reconstructed JSON returned in RawDoc).
+				if !reconstructedJSON && (decodeCap <= 0 || pageRem < decodeCap) {
 					decodeCap = pageRem
 				}
 			}
 			// Pass 1 already authorized every candidate row on this exact pinned
-			// snapshot using the query-scoped rlsCheck. Read from the same pinned
-			// view without re-consulting mutable live RLS state, enforcing
-			// combined decode headroom before decompression, and omit any
-			// missing row rather than returning a partial row with empty RawDoc.
+			// snapshot using rlsCheck; do not re-run stateful RLS predicates after
+			// OFFSET/LIMIT. Read directly from the same pinned view while enforcing
+			// combined decode headroom before decompression.
 			raw, fmtDoc, found, gErr := view.getIntoWithFormatUncheckedBounded(candidate.ID, nil, decodeCap)
 			if gErr != nil {
 				return IndexedRowQueryResult{}, gErr
 			}
 			if !found {
 				continue
-			}
-			if rlsCheck != nil {
-				allowed, rlsErr := rlsCheck(raw)
-				if rlsErr != nil {
-					return IndexedRowQueryResult{}, rlsErr
-				}
-				if !allowed {
-					continue
-				}
 			}
 			pageRawBytes += int64(len(raw))
 			if req.MaxRawDocBytes > 0 && pageRawBytes > req.MaxRawDocBytes {

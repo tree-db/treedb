@@ -2095,18 +2095,17 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 				t.Fatalf("Insert ord %d: %v", i, err)
 			}
 		}
-		// Dynamic ReadPredicate that allows pass 1 and denies on a second check
-		// for id=3 to verify fail-closed omission (never returning empty RawDoc).
+		// Pass 1 authorizes every candidate on the pinned view; Pass 2 must NOT
+		// re-run stateful RLS predicates after OFFSET/LIMIT, so both authorized
+		// rows (id=1 and id=3) are returned with exactly 1 predicate call per
+		// candidate (3 total for 3 rows, never 5).
 		var checks int
 		mgr.SetCollectionRLSPolicy("ar_ordered_refetch_rls", collections.RLSPolicy{
 			Enabled:     true,
 			TenantField: "tenant",
 			ReadPredicate: func(_ context.Context, p collections.Principal, doc []byte) (bool, error) {
-				if !strings.Contains(string(doc), `"tenant":"`+p.TenantID+`"`) {
-					return false, nil
-				}
 				checks++
-				if strings.Contains(string(doc), `"id":3`) && checks > 3 {
+				if !strings.Contains(string(doc), `"tenant":"`+p.TenantID+`"`) {
 					return false, nil
 				}
 				return true, nil
@@ -2124,14 +2123,14 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		}
 		for _, r := range ordRes.Rows {
 			if len(r.RawDoc) == 0 {
-				t.Fatalf("ordered QueryRowsWithIndexes returned row %q with empty RawDoc after denial", string(r.ID))
+				t.Fatalf("ordered QueryRowsWithIndexes returned row %q with empty RawDoc", string(r.ID))
 			}
 			if r.DocFormat != collections.DocumentFormatTemplateV1 {
 				t.Fatalf("ordered QueryRowsWithIndexes DocFormat = %q, want %q", r.DocFormat, collections.DocumentFormatTemplateV1)
 			}
 		}
-		if len(ordRes.Rows) != 1 || ordRes.Rows[0].Values[0].Int64 != 1 {
-			t.Fatalf("ordered QueryRowsWithIndexes denied-on-refetch rows = %+v, want only id=1", ordRes.Rows)
+		if len(ordRes.Rows) != 2 || ordRes.Rows[0].Values[0].Int64 != 1 || ordRes.Rows[1].Values[0].Int64 != 3 || checks != 3 {
+			t.Fatalf("ordered QueryRowsWithIndexes single-pass RLS got (rows=%+v, checks=%d), want ([id=1, id=3], checks=3)", ordRes.Rows, checks)
 		}
 
 		// (p) Cross-file: Offset/OrderBy with MaxDecodeBytes > 0 routes through
@@ -2206,27 +2205,21 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 		// (s) PRRT_kwDOWSOVKs7KbbEq: context cancellation during ordered IncludeRawDoc
 		//     refetch aborts with context.Canceled instead of returning success.
 		cancelCtx, cancel := context.WithCancel(collections.WithPrincipal(ctx, collections.Principal{TenantID: "ta"}))
-		var cancelChecks int
-		mgr.SetCollectionRLSPolicy("ar_ordered_refetch_rls", collections.RLSPolicy{
-			Enabled:     true,
-			TenantField: "tenant",
-			ReadPredicate: func(_ context.Context, p collections.Principal, doc []byte) (bool, error) {
-				if !strings.Contains(string(doc), `"tenant":"`+p.TenantID+`"`) {
-					return false, nil
-				}
-				cancelChecks++
-				// Cancel during pass 2 refetch on the first row.
-				if cancelChecks == 3 {
-					cancel()
-				}
-				return true, nil
-			},
-		})
+		var cancelRemCalls int
 		if _, err := ordCol.QueryRowsWithIndexes(cancelCtx, collections.IndexedRowQueryRequest{
 			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
 			ProjectFields: []string{"id"},
 			OrderBy:       []collections.SortSpec{{Field: "id", Desc: false}},
 			IncludeRawDoc: true,
+			RemainingDecodeBytes: func() (int64, error) {
+				cancelRemCalls++
+				// Pass 1 evaluates 3 candidates; cancel during pass 2 page refetch.
+				if cancelRemCalls == 4 {
+					cancel()
+					return 1 << 20, nil
+				}
+				return 1 << 20, nil
+			},
 		}); !errors.Is(err, context.Canceled) {
 			t.Fatalf("ordered IncludeRawDoc canceled during refetch err = %v, want context.Canceled", err)
 		}
@@ -2814,6 +2807,135 @@ func TestAutoreview6557440029_NestedBSONLeafAndMemoryScanBudgets(t *testing.T) {
 			return true, nil
 		}); err != nil || len(rpIDs) != 2 || rpIDs[0] != "id_a" || rpIDs[1] != "id_b" {
 			t.Fatalf("reverse-pointer singleton chunk VisitRowsWithIndexes got (ids=%v, err=%v), want ([id_a id_b], nil)", rpIDs, err)
+		}
+
+		// (ai) PRRT_kwDOWSOVKs7Kc23i: ordered IncludeRawDoc subtracts already-retained
+		//      pageRawBytes from RemainingDecodeBytes headroom so two winners that fit
+		//      individually cannot together exceed reported live headroom.
+		if _, err := col.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    []collections.IndexedScalarPredicate{{IndexName: "idx_grp", Op: collections.IndexedPredicateEq, Value: "g"}},
+			ProjectFields: []string{"id"},
+			OrderBy:       []collections.SortSpec{{Field: "id", Desc: false}},
+			Limit:         2,
+			IncludeRawDoc: true,
+			RemainingDecodeBytes: func() (int64, error) {
+				return docLen + 64, nil
+			},
+		}); !errors.Is(err, collections.ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("ordered IncludeRawDoc 2x %dB winners under %dB RemainingDecodeBytes err = %v, want ErrIndexedRawDocBudgetExceeded", docLen, docLen+64, err)
+		}
+
+		// (aj) PRRT_kwDOWSOVKs7Kc23W: canonical ExtJSON of many BSON int32 fields
+		//      ($numberInt wrappers) is rejected before growing output past maxBytes.
+		intDoc := make(bson.D, 0, 200)
+		for i := 0; i < 200; i++ {
+			intDoc = append(intDoc, bson.E{Key: fmt.Sprintf("k%d", i), Value: int32(i)})
+		}
+		manyIntsBSON, err := bson.Marshal(intDoc)
+		if err != nil {
+			t.Fatalf("marshal manyIntsBSON: %v", err)
+		}
+		if _, mErr := bcMat.MaterializeJSONIntoWithMaxBytes(nil, manyIntsBSON, 1024); !errors.Is(mErr, collections.ErrIndexedRawDocBudgetExceeded) {
+			t.Fatalf("MaterializeJSONIntoWithMaxBytes(1024) on 200-int32 BSON err = %v, want ErrIndexedRawDocBudgetExceeded", mErr)
+		}
+
+		// (ak) PRRT_kwDOWSOVKs7Kc230: lookup BSON decode enforces remaining query
+		//      memory budget during recursive nested-array conversion for both
+		//      whole-document and selected-field lookups.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_arr_lk_left",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_arr_lk_left: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_bson_arr_lk_right",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_bson_arr_lk_right: %v", err)
+		}
+		baLeft, _ := mgr.OpenCollection("ar_bson_arr_lk_left")
+		baRight, _ := mgr.OpenCollection("ar_bson_arr_lk_right")
+		if _, err := baRight.CreateIndex(collections.IndexDefinition{Name: "idx_fk", Field: "fk", ValueType: collections.IndexValueBSONOrderedV2}); err != nil {
+			t.Fatalf("CreateIndex baRight: %v", err)
+		}
+		baLDoc, _ := bson.Marshal(bson.D{{Key: "fk", Value: "k1"}})
+		_, _ = baLeft.Insert([]byte("l1"), baLDoc)
+		// Compact BSON array (~2.2 KiB raw) expands to >300 Value slots (>19 KiB).
+		arr := make(bson.A, 300)
+		for i := range arr {
+			arr[i] = int32(i)
+		}
+		baRDoc, _ := bson.Marshal(bson.D{{Key: "fk", Value: "k1"}, {Key: "arr", Value: arr}})
+		_, _ = baRight.Insert([]byte("r1"), baRDoc)
+		for _, selected := range []bool{false, true} {
+			lkSpec := &query.LookupSpec{
+				ForeignCollection: "ar_bson_arr_lk_right",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "r",
+				RawDocAs:          "raw",
+				JoinKind:          query.JoinInner,
+			}
+			if selected {
+				lkSpec.ForeignFields = []string{"fk"}
+				lkSpec.RawDocFields = []string{"arr"}
+			}
+			baPlan := query.QueryPlan{
+				CollectionName: "ar_bson_arr_lk_left",
+				Lookup:         lkSpec,
+				PostProject:    []query.NamedExpr{{Name: "fk", Expr: query.Field("fk")}},
+			}
+			cpBA, err := query.Compile(baLeft, mgr, baPlan, query.QueryOptions{
+				NullSemantics:  query.NullSemanticsSQL,
+				MaxMemoryBytes: 8 << 10,
+			})
+			if err != nil {
+				t.Fatalf("Compile baPlan(selected=%v): %v", selected, err)
+			}
+			if _, err := cpBA.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+				t.Fatalf("BSON nested-array lookup(selected=%v) under 8KiB err = %v, want ErrMemoryLimitExceeded", selected, err)
+			}
+		}
+
+		// (al) Codex PRRT_kwDOWSOVKs7Kc46T: JoinLeftArray against missing foreign
+		//      collection returns retained input memory so subsequent GROUP BY
+		//      cannot double-spend MaxMemoryBytes.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_missing_lk_gb",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_missing_lk_gb: %v", err)
+		}
+		mgCol, _ := mgr.OpenCollection("ar_missing_lk_gb")
+		if _, err := mgCol.Insert([]byte("m1"), []byte(fmt.Sprintf(`{"fk":"x","gk":%q}`, strings.Repeat("G", 3500)))); err != nil {
+			t.Fatalf("Insert mgCol: %v", err)
+		}
+		mgPlan := query.QueryPlan{
+			CollectionName: "ar_missing_lk_gb",
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "does_not_exist_foreign_col",
+				LocalField:        "fk",
+				ForeignField:      "fk",
+				As:                "arr",
+				JoinKind:          query.JoinLeftArray,
+			},
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{{Name: "gk", Expr: query.Field("gk")}},
+				Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+			},
+		}
+		// Budget fits the 3.5 KiB staged row alone (~3.8 KiB) and the GROUP BY key
+		// alone (~3.6 KiB), yet cannot hold both live together (~7.4 KiB > 5 KiB).
+		cpMG, err := query.Compile(mgCol, mgr, mgPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 5 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile mgPlan: %v", err)
+		}
+		if _, err := cpMG.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("JoinLeftArray missing foreign + GROUP BY under 5KiB err = %v, want ErrMemoryLimitExceeded", err)
 		}
 	})
 }

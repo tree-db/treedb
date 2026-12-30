@@ -2866,6 +2866,89 @@ func (f *File) ReadUnsafeAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) (
 	return f.ReadAppend(ptr, verifyCRC, dst)
 }
 
+// ReadAppendBounded reads ptr into dst while enforcing maxDecodedBytes BEFORE
+// decompressing non-template records or expanding template-encoded payloads.
+// Returns ErrCOWReadCapacity whenever the stored record or expanded value
+// exceeds maxDecodedBytes.
+func (f *File) ReadAppendBounded(ptr page.ValuePtr, verifyCRC bool, dst []byte, maxDecodedBytes int64) ([]byte, error) {
+	if maxDecodedBytes <= 0 {
+		return f.ReadAppend(ptr, verifyCRC, dst)
+	}
+	if f == nil || f.readerAt() == nil {
+		return nil, errors.New("valuelog: nil file")
+	}
+	if err := f.ensureCurrentWritableReadableFor(ptr); err != nil {
+		return nil, err
+	}
+	maxInt := uint64(^uint(0) >> 1)
+	valLimit := uint64(maxDecodedBytes)
+	limits := COWReadLimits{
+		MaxRecordBytes: maxInt,
+		MaxRawBytes:    maxInt,
+		MaxValueBytes:  valLimit,
+	}
+	if !page.ValuePtrIsGrouped(ptr) {
+		limits.MaxRawBytes = valLimit
+		if valLimit <= maxInt-HeaderSize {
+			limits.MaxRecordBytes = valLimit + HeaderSize
+		}
+	}
+	oldLen := len(dst)
+	_, inspectErr := f.InspectCOWRecord(ptr, limits)
+	if inspectErr != nil {
+		if errors.Is(inspectErr, ErrCOWReadCapacity) {
+			return nil, ErrCOWReadCapacity
+		}
+		if !errors.Is(inspectErr, ErrCOWReadUnsupported) {
+			return nil, inspectErr
+		}
+		// Template-encoded or unsupported COW shape: enforce maxDecodedBytes on
+		// template expansion via tightened DecodeOptions BEFORE allocating output.
+		if verifyCRC {
+			f.noteRecordCRCCheckAt(ptr.Offset)
+		}
+		opts := f.templateDecodeOpts
+		limitInt := int(maxDecodedBytes)
+		if maxDecodedBytes > int64(maxInt) {
+			limitInt = int(maxInt)
+		}
+		if opts.MaxDecodedBytes <= 0 || limitInt < opts.MaxDecodedBytes {
+			opts.MaxDecodedBytes = limitInt
+		}
+		var tail []byte
+		if oldLen <= cap(dst) {
+			tail = dst[oldLen:cap(dst)]
+		}
+		val, usedDst, err := readAtWithDictCipherToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, opts, f.cipher, tail[:0], f.takeDecodeScratch, f.releaseDecodeScratch)
+		if err != nil {
+			if errors.Is(err, templ.ErrDecodedTooLarge) {
+				return nil, ErrCOWReadCapacity
+			}
+			return nil, err
+		}
+		if int64(len(val)) > maxDecodedBytes {
+			return nil, ErrCOWReadCapacity
+		}
+		if usedDst {
+			return dst[:oldLen+len(val)], nil
+		}
+		if oldLen == 0 {
+			return val, nil
+		}
+		dst = grow(dst, len(val))
+		copy(dst[oldLen:], val)
+		return dst, nil
+	}
+	out, err := f.ReadAppend(ptr, verifyCRC, dst)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)-oldLen) > maxDecodedBytes {
+		return nil, ErrCOWReadCapacity
+	}
+	return out, nil
+}
+
 // ReadRIDUnverified reads only the record id metadata for a same-process
 // command-WAL reference. It intentionally skips payload verification.
 func (f *File) ReadRIDUnverified(ptr page.ValuePtr) (uint64, error) {

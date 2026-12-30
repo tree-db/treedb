@@ -585,11 +585,29 @@ func loadReturningMemTableByIDs(
 			hidden = append(hidden, true)
 			postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
 		}
+		wantRawBSON := budget.wantsRawBSON() && col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON
+		rawBSONSlot := -1
+		if wantRawBSON {
+			rawBSONSlot = len(cols)
+			cols = append(cols, memTableRawBSONDocCol)
+			hidden = append(hidden, true)
+			postProj = append(postProj, query.NamedExpr{
+				Name: memTableRawBSONDocCol,
+				Expr: query.Field(query.PrimaryRawBSONDocField),
+			})
+		}
 
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
 		if !hasDoc {
-			tbl.markSyntheticDocSlot(len(cols) - 1)
+			docSlotIdx := len(cols) - 1
+			if rawBSONSlot >= 0 {
+				docSlotIdx = rawBSONSlot - 1
+			}
+			tbl.markSyntheticDocSlot(docSlotIdx)
+		}
+		if rawBSONSlot >= 0 {
+			tbl.markSyntheticBSONDocSlot(rawBSONSlot)
 		}
 		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)

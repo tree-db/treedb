@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -1272,6 +1273,54 @@ func bsonRawStringBytes(value bson.RawValue) ([]byte, bool) {
 		return nil, false
 	}
 	return value.Value[lengthPrefixBytes : lengthPrefixBytes+n-1], true
+}
+
+// boundedBSONExtJSONWriter streams canonical Extended JSON bytes into dst while
+// enforcing limit BEFORE growing the buffer beyond limit+1 (allowing the single
+// trailing newline emitted by bson.NewExtJSONValueWriter).
+type boundedBSONExtJSONWriter struct {
+	buf   []byte
+	start int
+	limit int64
+}
+
+func (w *boundedBSONExtJSONWriter) Write(p []byte) (int, error) {
+	written := int64(len(w.buf) - w.start)
+	if int64(len(p)) > w.limit+1-written {
+		return 0, ErrIndexedRawDocBudgetExceeded
+	}
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}
+
+func appendBSONExtJSONWithMaxBytes(dst []byte, raw bson.Raw, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	if bsonExtJSONMinLenExceeds(raw, maxBytes) {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	w := boundedBSONExtJSONWriter{
+		buf:   dst,
+		start: len(dst),
+		limit: maxBytes,
+	}
+	jw := bson.NewExtJSONValueWriter(&w, true, false)
+	if err := bson.NewEncoder(jw).Encode(raw); err != nil {
+		if errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+			return nil, ErrIndexedRawDocBudgetExceeded
+		}
+		return nil, err
+	}
+	out := w.buf[w.start:]
+	if len(out) > 0 && out[len(out)-1] == '\n' {
+		w.buf = w.buf[:len(w.buf)-1]
+		out = w.buf[w.start:]
+	}
+	if int64(len(out)) > maxBytes {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	return w.buf, nil
 }
 
 // bsonExtJSONMinLenExceeds reports whether canonical Extended JSON output for

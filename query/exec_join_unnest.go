@@ -464,6 +464,88 @@ func bsonCoreValueToLookupRawDocValue(rv bsoncore.Value, decodeExtJSON bool) (Va
 	return bsonCoreValueToLookupRawDocValueWithArena(rv, nil, decodeExtJSON)
 }
 
+func bsonCoreValueToLookupRawDocValueBounded(rv bsoncore.Value, arena *ByteArena, decodeExtJSON bool, rem *int64) (Value, error) {
+	charge := func(n int64) error {
+		if rem == nil || n <= 0 {
+			return nil
+		}
+		*rem -= n
+		if *rem < 0 {
+			return ErrMemoryLimitExceeded
+		}
+		return nil
+	}
+	switch rv.Type {
+	case bsoncore.TypeArray:
+		arr, _ := rv.ArrayOK()
+		vals, err := arr.Values()
+		if err != nil {
+			return NullValue(), err
+		}
+		if err := charge(int64(len(vals)) * valueElemSize); err != nil {
+			return Value{}, err
+		}
+		elems := make([]Value, len(vals))
+		for i, ev := range vals {
+			qv, err := bsonCoreValueToLookupRawDocValueBounded(ev, arena, decodeExtJSON, rem)
+			if err != nil {
+				return Value{}, err
+			}
+			elems[i] = qv
+		}
+		return ArrayValue(elems), nil
+	case bsoncore.TypeEmbeddedDocument:
+		sub, _ := rv.DocumentOK()
+		elems, err := sub.Elements()
+		if err != nil {
+			return NullValue(), err
+		}
+		if err := charge(int64(len(elems)) * 2 * valueElemSize); err != nil {
+			return Value{}, err
+		}
+		kv := make([]Value, 0, len(elems)*2)
+		for _, el := range elems {
+			k := el.Key()
+			if err := charge(int64(len(k))); err != nil {
+				return Value{}, err
+			}
+			qv, err := bsonCoreValueToLookupRawDocValueBounded(el.Value(), arena, decodeExtJSON, rem)
+			if err != nil {
+				return Value{}, err
+			}
+			kv = append(kv, StringValue(k), qv)
+		}
+		return ObjectValue(kv), nil
+	}
+	if err := charge(int64(len(rv.Data))); err != nil {
+		return Value{}, err
+	}
+	qv, err := bsonCoreValueToQueryValueOpts(rv, arena, decodeExtJSON)
+	if err == nil || decodeExtJSON || !errors.Is(err, ErrUnsupportedPlan) {
+		if err == nil {
+			if extra := ValueApproxBytes(qv) - valueElemSize - int64(len(rv.Data)); extra > 0 {
+				if cErr := charge(extra); cErr != nil {
+					return Value{}, cErr
+				}
+			}
+		}
+		return qv, err
+	}
+	wrapped := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", rv))
+	extJSON, mErr := bson.MarshalExtJSON(bson.Raw(wrapped), false, false)
+	if mErr != nil {
+		return Value{}, err
+	}
+	if err := charge(int64(len(extJSON))); err != nil {
+		return Value{}, err
+	}
+	raw, dt, _, gErr := jsonparser.Get(extJSON, "v")
+	if gErr != nil {
+		return NullValue(), nil
+	}
+	return parseJSONParserValue(raw, dt, arena)
+}
+
 func bsonCoreValueToLookupRawDocValueWithArena(rv bsoncore.Value, arena *ByteArena, decodeExtJSON bool) (Value, error) {
 	switch rv.Type {
 	case bsoncore.TypeArray:
@@ -560,6 +642,14 @@ func decodeDocumentAsObjectOpts(
 		if err != nil {
 			return NullValue(), err
 		}
+		var remBudget *int64
+		if maxBytes > 0 {
+			rem := maxBytes - int64(len(elems)+1)*2*valueElemSize
+			if rem < 0 {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			remBudget = &rem
+		}
 		kv := make([]Value, 0, (len(elems)+1)*2)
 		hasID := false
 		for _, el := range elems {
@@ -567,7 +657,13 @@ func decodeDocumentAsObjectOpts(
 			if k == "_id" {
 				hasID = true
 			}
-			qv, err := bsonCoreValueToLookupRawDocValue(el.Value(), decodeExtJSON)
+			if remBudget != nil {
+				*remBudget -= int64(len(k))
+				if *remBudget < 0 {
+					return Value{}, ErrMemoryLimitExceeded
+				}
+			}
+			qv, err := bsonCoreValueToLookupRawDocValueBounded(el.Value(), nil, decodeExtJSON, remBudget)
 			if err != nil {
 				return Value{}, err
 			}
@@ -655,6 +751,19 @@ func (cp *CompiledPlan) applyLookup(
 	return out, err
 }
 
+func calcStagedRowsMem(rows []stagedRow) int64 {
+	var total int64
+	for i := range rows {
+		total += int64(len(rows[i].id)) + int64(len(rows[i].doc)) + int64(len(rows[i].tuple))*valueElemSize
+		for _, tv := range rows[i].tuple {
+			if extra := ValueApproxBytes(tv) - valueElemSize; extra > 0 {
+				total += extra
+			}
+		}
+	}
+	return total
+}
+
 func (cp *CompiledPlan) applyLookupWithMem(
 	ctx context.Context,
 	rows []stagedRow,
@@ -662,7 +771,7 @@ func (cp *CompiledPlan) applyLookupWithMem(
 ) ([]stagedRow, int64, error) {
 	spec := cp.plan.Lookup
 	if spec == nil || len(rows) == 0 {
-		return rows, 0, nil
+		return rows, calcStagedRowsMem(rows), nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
@@ -679,7 +788,7 @@ func (cp *CompiledPlan) applyLookupWithMem(
 					rows[i].tuple[cp.lookupRawBSONDocIdx] = NullValue()
 				}
 			}
-			return rows, 0, nil
+			return rows, calcStagedRowsMem(rows), nil
 		}
 		return nil, 0, fmt.Errorf("%w: open foreign collection %q: %v", ErrUnsupportedPlan, spec.ForeignCollection, err)
 	}
@@ -2297,13 +2406,27 @@ func decodeLookupRawDoc(
 		if err != nil {
 			return NullValue(), err
 		}
+		var remBudget *int64
+		if maxBytes > 0 {
+			rem := maxBytes - int64(len(want))*2*valueElemSize
+			if rem < 0 {
+				return Value{}, ErrMemoryLimitExceeded
+			}
+			remBudget = &rem
+		}
 		kv := make([]Value, 0, len(want)*2)
 		for _, el := range elems {
 			k := el.Key()
 			if _, ok := want[k]; !ok {
 				continue
 			}
-			qv, err := bsonCoreValueToLookupRawDocValue(el.Value(), decodeExtJSON)
+			if remBudget != nil {
+				*remBudget -= int64(len(k))
+				if *remBudget < 0 {
+					return Value{}, ErrMemoryLimitExceeded
+				}
+			}
+			qv, err := bsonCoreValueToLookupRawDocValueBounded(el.Value(), nil, decodeExtJSON, remBudget)
 			if err != nil {
 				return Value{}, err
 			}

@@ -309,25 +309,7 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte
 		}
 		if entry.Flags&node.FlagPointer != 0 {
 			ptr := entry.ValuePtr
-			if f, _, pinErr := v.snapshot.PinnedValueLogSegment(ptr.FileID); pinErr == nil && f != nil {
-				maxInt := uint64(^uint(0) >> 1)
-				valLimit := uint64(maxDecodeBytes)
-				limits := valuelog.COWReadLimits{
-					MaxRecordBytes: maxInt,
-					MaxRawBytes:    maxInt,
-					MaxValueBytes:  valLimit,
-				}
-				if !page.ValuePtrIsGrouped(ptr) {
-					limits.MaxRawBytes = valLimit
-					if valLimit <= maxInt-valuelog.HeaderSize {
-						limits.MaxRecordBytes = valLimit + valuelog.HeaderSize
-					}
-				}
-				if _, inspectErr := f.InspectCOWRecord(ptr, limits); errors.Is(inspectErr, valuelog.ErrCOWReadCapacity) {
-					return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
-				}
-			}
-			value, err = v.collection.db.ReadValueLogRecordAppend(ptr, dst[:0])
+			value, err = readLegacyValueLogPointerBounded(v.snapshot, ptr, dst[:0], maxDecodeBytes)
 			if err != nil {
 				return dst[:0], format, false, err
 			}
@@ -361,6 +343,23 @@ func (v *CollectionReadView) getIntoWithFormatUncheckedBounded(documentID []byte
 		return dst[:0], format, false, ErrIndexedRawDocBudgetExceeded
 	}
 	return append(dst[:0], reconstructed...), format, true, nil
+}
+
+// readLegacyValueLogPointerBounded resolves ptr from the pinned snapshot segment
+// while enforcing maxDecodeBytes BEFORE decompressing or expanding templates.
+func readLegacyValueLogPointerBounded(snap *backenddb.Snapshot, ptr page.ValuePtr, dst []byte, maxDecodeBytes int64) ([]byte, error) {
+	f, _, pinErr := snap.PinnedValueLogSegment(ptr.FileID)
+	if pinErr != nil {
+		return nil, pinErr
+	}
+	if f == nil {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	val, err := f.ReadAppendBounded(ptr, true, dst, maxDecodeBytes)
+	if errors.Is(err, valuelog.ErrCOWReadCapacity) {
+		return nil, ErrIndexedRawDocBudgetExceeded
+	}
+	return val, err
 }
 
 // VisitIndexValueIDs visits every ID equal to value in the captured scalar

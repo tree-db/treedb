@@ -290,6 +290,7 @@ func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy
 	}
 	m.rlsAnyEnabled.Store(anyEnabled)
 	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
 }
 
 // CollectionRLSPolicy returns the effective RLS policy for a named collection.
@@ -793,7 +794,7 @@ func rlsInt64SliceSubset(sub, sup []int64) bool {
 }
 
 func columnZonePredicatesEqual(a, b ColumnZonePredicate) bool {
-	if a.Column != b.Column || a.Op != b.Op || a.IsString != b.IsString || a.Negated != b.Negated || a.CaseInsensitive != b.CaseInsensitive {
+	if a.Column != b.Column || a.Op != b.Op || a.IsString != b.IsString || a.Negated != b.Negated || a.CaseInsensitive != b.CaseInsensitive || a.RequireNoNullsToPrune != b.RequireNoNullsToPrune {
 		return false
 	}
 	if a.IsString {

@@ -2203,6 +2203,7 @@ func appendPointerFreePartToCompactBucket(
 	if rowCount == 0 {
 		return nil
 	}
+	bucket.declaredStrCopyBytesValid = false
 	baseRows := bucket.rows
 	if partIDs.isDenseRange {
 		need := rowCount * 8

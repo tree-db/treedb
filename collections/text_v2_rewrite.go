@@ -301,9 +301,35 @@ type textV2RewritePooledNormSlice struct {
 }
 
 func findTextV2RewriteValidityEntry(entries []textV2RewriteValidityEntry, ordinal uint64) (textV2RewriteValidityEntry, bool) {
-	i := sort.Search(len(entries), func(i int) bool { return entries[i].Ordinal >= ordinal })
-	if i < len(entries) && entries[i].Ordinal == ordinal {
-		return entries[i], true
+	n := len(entries)
+	if n == 0 {
+		return textV2RewriteValidityEntry{}, false
+	}
+	first := entries[0].Ordinal
+	last := entries[n-1].Ordinal
+	if ordinal < first || ordinal > last {
+		return textV2RewriteValidityEntry{}, false
+	}
+	// Contiguous block fast path (O(1) with zero closure allocation).
+	if uint64(n) == last-first+1 {
+		e := entries[ordinal-first]
+		if e.Ordinal == ordinal {
+			return e, true
+		}
+		return textV2RewriteValidityEntry{}, false
+	}
+	// Sparse post-rewrite block fallback: inline binary search (no closure).
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if entries[mid].Ordinal < ordinal {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < n && entries[lo].Ordinal == ordinal {
+		return entries[lo], true
 	}
 	return textV2RewriteValidityEntry{}, false
 }

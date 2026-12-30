@@ -49,6 +49,12 @@ type Config struct {
 	// opened by the server. Values <= 0 use the engine default (64 MiB).
 	MaxMemoryBytes int64
 
+	// MaxConcurrentQueries limits the number of concurrently executing heavy
+	// queries via a FIFO admission semaphore. Values <= 0 disable the cap
+	// (unlimited concurrency). Lightweight healthcheck, session, and
+	// transaction-control statements always bypass the gate.
+	MaxConcurrentQueries int
+
 	// SQLOptions are forwarded to tdbsql.OpenDB when DB is nil.
 	SQLOptions []tdbsql.Option
 
@@ -78,6 +84,7 @@ type Server struct {
 	db        *stdsql.DB
 	ownsDB    bool
 	cfg       Config
+	admission *queryAdmissionGate
 	nextPID   atomic.Int32
 	baseCtx   context.Context
 	cancelFn  context.CancelFunc
@@ -134,6 +141,7 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 		db:        db,
 		ownsDB:    ownsDB,
 		cfg:       cfg,
+		admission: newQueryAdmissionGate(cfg.MaxConcurrentQueries),
 		baseCtx:   ctx,
 		cancelFn:  cancel,
 		conns:     make(map[net.Conn]struct{}),
@@ -777,7 +785,26 @@ type connHandler struct {
 	activeIsBatch  bool
 	connCancelSlot reusableCancelSlot
 	connBatchSlot  reusableCancelSlot
+
+	disconnectMu           sync.Mutex
+	disconnectTimer        *time.Timer
+	disconnectGen          uint64
+	disconnectCompletedGen uint64
+	disconnectActive       bool
+	disconnectArmed        bool
+	disconnectInterval     time.Duration
+	disconnectStopCh       chan struct{}
+	disconnectDoneCh       chan struct{}
 }
+
+var (
+	// disconnectPollGrace is the delay before starting peer-disconnect polling
+	// for an active query so fast queries incur zero goroutine/syscall overhead.
+	disconnectPollGrace = 250 * time.Millisecond
+	// disconnectPollInterval is the cadence for checking connDisconnected once
+	// an active query runs past disconnectPollGrace.
+	disconnectPollInterval = 250 * time.Millisecond
+)
 
 func (c *connHandler) databaseName() string {
 	if c != nil {
@@ -896,7 +923,127 @@ func (c *connHandler) beginActiveCtxForBatch(implicitBatch bool) (context.Contex
 	c.activeCtx = ctx
 	c.activeCtxDB = c.dbCtxName
 	c.activeCtxImplicit = implicitBatch
+	c.startDisconnectWatchdog()
 	return ctx, noopActiveCancel
+}
+
+func (c *connHandler) startDisconnectWatchdog() {
+	if c == nil || c.nc == nil {
+		return
+	}
+	if _, ok := c.nc.(syscall.Conn); !ok {
+		return
+	}
+	if c.disconnectArmed {
+		c.stopDisconnectWatchdog()
+	}
+	grace := disconnectPollGrace
+	if grace <= 0 {
+		grace = time.Millisecond
+	}
+	interval := disconnectPollInterval
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	c.disconnectMu.Lock()
+	c.disconnectGen++
+	c.disconnectActive = true
+	c.disconnectInterval = interval
+	c.disconnectStopCh = nil
+	c.disconnectDoneCh = nil
+	c.disconnectMu.Unlock()
+
+	c.disconnectArmed = true
+	if c.disconnectTimer == nil {
+		c.disconnectTimer = time.AfterFunc(grace, c.onDisconnectTimer)
+	} else {
+		c.disconnectTimer.Reset(grace)
+	}
+}
+
+func (c *connHandler) stopDisconnectWatchdog() {
+	if c == nil || !c.disconnectArmed {
+		return
+	}
+	c.disconnectArmed = false
+	if c.disconnectTimer != nil && c.disconnectTimer.Stop() {
+		c.disconnectMu.Lock()
+		c.disconnectActive = false
+		c.disconnectMu.Unlock()
+		return
+	}
+
+	c.disconnectMu.Lock()
+	c.disconnectActive = false
+	if c.disconnectStopCh != nil {
+		close(c.disconnectStopCh)
+		c.disconnectStopCh = nil
+	}
+	if c.disconnectCompletedGen == c.disconnectGen {
+		c.disconnectMu.Unlock()
+		return
+	}
+	if c.disconnectDoneCh == nil {
+		c.disconnectDoneCh = make(chan struct{})
+	}
+	doneCh := c.disconnectDoneCh
+	c.disconnectMu.Unlock()
+	<-doneCh
+}
+
+func (c *connHandler) onDisconnectTimer() {
+	c.disconnectMu.Lock()
+	gen := c.disconnectGen
+	if !c.disconnectActive {
+		c.disconnectCompletedGen = gen
+		if c.disconnectDoneCh != nil {
+			close(c.disconnectDoneCh)
+			c.disconnectDoneCh = nil
+		}
+		c.disconnectMu.Unlock()
+		return
+	}
+	interval := c.disconnectInterval
+	stopCh := make(chan struct{})
+	c.disconnectStopCh = stopCh
+	c.disconnectMu.Unlock()
+
+	c.pollDisconnectUntilStopped(stopCh, interval)
+
+	c.disconnectMu.Lock()
+	c.disconnectCompletedGen = gen
+	c.disconnectStopCh = nil
+	if c.disconnectDoneCh != nil {
+		close(c.disconnectDoneCh)
+		c.disconnectDoneCh = nil
+	}
+	c.disconnectMu.Unlock()
+}
+
+func (c *connHandler) pollDisconnectUntilStopped(stopCh <-chan struct{}, interval time.Duration) {
+	if connDisconnected(c.nc) {
+		c.cancelActiveQuery()
+		return
+	}
+	var baseDone <-chan struct{}
+	if c.srv != nil && c.srv.baseCtx != nil {
+		baseDone = c.srv.baseCtx.Done()
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-baseDone:
+			return
+		case <-ticker.C:
+			if connDisconnected(c.nc) {
+				c.cancelActiveQuery()
+				return
+			}
+		}
+	}
 }
 
 func (c *connHandler) endActiveCtx(cancel context.CancelFunc) {
@@ -915,6 +1062,7 @@ func (c *connHandler) endActiveCtx(cancel context.CancelFunc) {
 		*slot = reusableCancelSlot{}
 	}
 	c.activeMu.Unlock()
+	c.stopDisconnectWatchdog()
 	if canceledCancel != nil {
 		canceledCancel()
 	}
@@ -1094,6 +1242,10 @@ type sessionAdvisoryLockReleaser interface {
 	ReleaseSessionAdvisoryLocks()
 }
 
+type sessionAdvisoryLockInspector interface {
+	HasSessionAdvisoryLocks() bool
+}
+
 type xactAdvisoryLockReleaser interface {
 	ReleaseXactAdvisoryLocks()
 	RollbackXactAdvisoryLocksToTopSavepoint()
@@ -1111,6 +1263,27 @@ func (c *connHandler) hasXactAdvisoryLocks() bool {
 	_ = c.sqlConn.Raw(func(driverConn any) error {
 		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok {
 			has = r.HasXactAdvisoryLocks()
+		}
+		return nil
+	})
+	return has
+}
+
+func (c *connHandler) hasAnyAdvisoryLocks() bool {
+	if c.directSess != nil {
+		return c.directSess.HasXactAdvisoryLocks() || c.directSess.HasSessionAdvisoryLocks()
+	}
+	if c.sqlConn == nil {
+		return false
+	}
+	has := false
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok && r.HasXactAdvisoryLocks() {
+			has = true
+			return nil
+		}
+		if r, ok := driverConn.(sessionAdvisoryLockInspector); ok && r.HasSessionAdvisoryLocks() {
+			has = true
 		}
 		return nil
 	})
@@ -1191,6 +1364,8 @@ func (c *connHandler) releaseSessionAdvisoryLocks() {
 
 func (c *connHandler) cleanup() {
 	c.cancelActiveQuery()
+	c.stopDisconnectWatchdog()
+	c.disconnectTimer = nil
 	c.resetReusableCancelSlots()
 	c.closeAllPortals()
 	for _, ps := range c.stmts {
@@ -1490,6 +1665,49 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	return c.flushIfPipelineDrained()
 }
 
+func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (release func(), sqlErr error, wireErr error) {
+	// Active explicit or implicit transactions (and sessions holding
+	// transaction- or session-scoped advisory locks) may already hold locks
+	// that another admitted query is waiting on; bypass the admission queue to
+	// avoid lock-vs-permit deadlocks.
+	if c.srv.admission == nil || c.hasAnyTx() || c.hasAnyAdvisoryLocks() || c.txState == 'T' {
+		return nil, nil, nil
+	}
+	if isLightweightAdmissionBypassSQL(sql) {
+		return nil, nil, nil
+	}
+	var (
+		rel func()
+		err error
+		ok  bool
+	)
+	if rel, err, ok = c.srv.admission.tryAcquire(ctx); !ok && err == nil {
+		if wErr := c.flushBufferedReplies(); wErr != nil {
+			return nil, nil, wErr
+		}
+		rel, err = c.srv.admission.acquireBlocking(ctx)
+	}
+	if err != nil || rel == nil {
+		return rel, err, nil
+	}
+	if cap(c.srv.admission.sem) <= 2 {
+		// On memory-constrained hosts (1-2 heavy query slots), proactively shed
+		// cold block-cache entries between heavy queries when runtime memory
+		// exceeds 65% of GOMEMLIMIT so stale dictionaries do not stack with the
+		// active query's working set.
+		collections.TrimGlobalColumnBlockCacheForPressure()
+		origRel := rel
+		var released atomic.Bool
+		rel = func() {
+			if released.CompareAndSwap(false, true) {
+				collections.TrimGlobalColumnBlockCacheForPressure()
+				origRel()
+			}
+		}
+	}
+	return rel, nil, nil
+}
+
 func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sqlErr error, wireErr error) {
 	// Transaction control statements are handled first (including in 'E' state).
 	if handled, err := c.tryHandleTxnControl(ctx, stmt); handled {
@@ -1499,6 +1717,19 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	// Reject all non-ROLLBACK/COMMIT commands while in failed transaction ('E').
 	if c.txState == 'E' {
 		return ErrInFailedTxn, nil
+	}
+
+	if c.srv.admission != nil {
+		release, aErr, wErr := c.acquireQueryAdmission(ctx, stmt)
+		if wErr != nil {
+			return nil, wErr
+		}
+		if aErr != nil {
+			return aErr, nil
+		}
+		if release != nil {
+			defer release()
+		}
 	}
 
 	c.ensureImplicitAdvScope()
@@ -2135,6 +2366,18 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			return c.wc.flush()
 		}
+		if c.srv.admission != nil {
+			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			if wErr != nil {
+				return wErr
+			}
+			if aErr != nil {
+				return c.failExtended(aErr)
+			}
+			if release != nil {
+				defer release()
+			}
+		}
 		if c.hasExplicitTx() {
 			c.txHasExecutedQuery = true
 		}
@@ -2179,6 +2422,18 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				return c.wc.writeCommandCompleteCount(ps.tag, 0)
 			}
 			return c.wc.writeCommandComplete(ps.tag)
+		}
+		if c.srv.admission != nil {
+			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			if wErr != nil {
+				return wErr
+			}
+			if aErr != nil {
+				return c.failExtended(aErr)
+			}
+			if release != nil {
+				defer release()
+			}
 		}
 		c.ensureImplicitAdvScope()
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
@@ -2373,6 +2628,18 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				return c.wc.writeCommandCompleteCount(ps.tag, 0)
 			}
 			return c.wc.writeCommandComplete(ps.tag)
+		}
+		if c.srv.admission != nil {
+			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			if wErr != nil {
+				return wErr
+			}
+			if aErr != nil {
+				return c.failExtended(aErr)
+			}
+			if release != nil {
+				defer release()
+			}
 		}
 		c.ensureImplicitAdvScope()
 		startedImplicit, err := c.ensureImplicitDMLTx(c.sqlPreparedTarget(ps.ast))

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"testing"
 	"unsafe"
@@ -916,4 +918,214 @@ func BenchmarkRadixPhase2_ConsumeChunk_Int64Pair_98k(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestRadixSpillReadBudgetDeniedMatchesOOMAndSharedBudgetCountsCollectedMem(t *testing.T) {
+	// 1. ForEachChunkWithHeld returns errRadixSpillReadBudgetDenied (matching
+	// both errRadixSpillReadBudgetDenied and ErrMemoryLimitExceeded) when the
+	// spill-read buffer cannot fit alongside already-held memory.
+	store := newRadixSpillStore(2, 4096, t.TempDir())
+	defer store.Close()
+	payload := make([]byte, 128<<10)
+	if err := store.AppendChunk(0, payload, 1); err != nil {
+		t.Fatalf("AppendChunk: %v", err)
+	}
+	if !store.parts[0].spilled {
+		t.Fatalf("expected partition 0 to spill to disk")
+	}
+	collector := &radixPhase2Collector{
+		maxMem: 4096,
+		store:  store,
+	}
+	store.readBudget = collector
+	var scratch []byte
+	err := store.ForEachChunkWithHeld(context.Background(), 0, &scratch, 1, 4096, func([]byte) error {
+		t.Fatalf("callback should not run when spill-read reservation is denied")
+		return nil
+	})
+	if !errors.Is(err, errRadixSpillReadBudgetDenied) || !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("ForEachChunkWithHeld err = %v, want errRadixSpillReadBudgetDenied wrapping ErrMemoryLimitExceeded", err)
+	}
+
+	// 2. Non-Top-K retained collectedMem is counted against subsequent shared
+	// memory reservations (tryReserveActiveMem and acquireActiveMemWait).
+	c2 := &radixPhase2Collector{maxMem: 1024}
+	if !c2.tryReserveActiveMemHeld(600) {
+		t.Fatalf("expected initial 600B reservation to succeed")
+	}
+	c2.commitCollectedMem(600, true, 600)
+	if got := c2.collectedMemAtomic.Load(); got != 600 {
+		t.Fatalf("collectedMemAtomic = %d, want 600", got)
+	}
+	if c2.tryReserveActiveMem(500) {
+		t.Fatalf("expected 500B reservation to fail with 600B collectedMem against 1024B maxMem")
+	}
+	if !c2.tryReserveActiveMem(400) {
+		t.Fatalf("expected 400B reservation to fit alongside 600B collectedMem against 1024B maxMem")
+	}
+	c2.releaseActiveMem(400)
+}
+
+func TestRadixDecodeChunkWords_ChargesScratchBudgetOnUnalignedInput(t *testing.T) {
+	// Construct a misaligned 8 KiB chunk (offset by 1 byte) and an aligned chunk.
+	raw := make([]byte, 8192+16)
+	for i := 0; i < len(raw); i++ {
+		raw[i] = byte(i)
+	}
+	unaligned := raw[1 : 1+8192]
+	if uintptr(unsafe.Pointer(unsafe.SliceData(unaligned)))&7 == 0 {
+		unaligned = raw[2 : 2+8192]
+	}
+
+	// 1. radixL2SubSplitter charges unaligned decode scratch and rejects when over budget.
+	splitter := &radixL2SubSplitter{budgetMax: 4096}
+	if _, err := splitter.decodeChunkWords(unaligned); !errors.Is(err, errRadixL2BudgetExceeded) {
+		t.Fatalf("L2 decodeChunkWords over budget err = %v, want errRadixL2BudgetExceeded", err)
+	}
+	if splitter.chargedBytes != 0 || cap(splitter.wordsSc) != 0 {
+		t.Fatalf("L2 splitter leaked state on denied scratch: charged=%d cap=%d", splitter.chargedBytes, cap(splitter.wordsSc))
+	}
+	splitter.budgetMax = 16384
+	words, err := splitter.decodeChunkWords(unaligned)
+	if err != nil || len(words) != 1024 {
+		t.Fatalf("L2 decodeChunkWords within budget = (len=%d, err=%v), want (1024, nil)", len(words), err)
+	}
+	if splitter.totalCapBytes() < 8192 || splitter.chargedBytes < 8192 {
+		t.Fatalf("L2 decodeChunkWords did not charge scratch: totalCap=%d charged=%d", splitter.totalCapBytes(), splitter.chargedBytes)
+	}
+	// Aligned LE chunk remains zero-copy without growing scratch.
+	if radixNativeLE {
+		alignedSplitter := &radixL2SubSplitter{budgetMax: 16}
+		aligned := raw[:8192]
+		if uintptr(unsafe.Pointer(unsafe.SliceData(aligned)))&7 == 0 {
+			w, err := alignedSplitter.decodeChunkWords(aligned)
+			if err != nil || len(w) != 1024 || cap(alignedSplitter.wordsSc) != 0 {
+				t.Fatalf("aligned L2 decodeChunkWords not zero-copy: len=%d cap=%d err=%v", len(w), cap(alignedSplitter.wordsSc), err)
+			}
+		}
+	}
+
+	// 2. radixPartTable charges unaligned decode scratch in memBytes() and rejects when over budget.
+	plan := &radixGroupByPlan{shape: radixShapeInt64, countStarOnly: true}
+	tbl, err := newRadixPartTable(plan, 0, 16, 4096, NullSemanticsSQL, false)
+	if err != nil {
+		t.Fatalf("newRadixPartTable: %v", err)
+	}
+	baseMem := tbl.memBytes()
+	if _, err := tbl.decodeChunkWords(unaligned); !errors.Is(err, errRadixPartitionTooLarge) {
+		t.Fatalf("radixPartTable decodeChunkWords over budget err = %v, want errRadixPartitionTooLarge", err)
+	}
+	tbl.budgetBytes = baseMem + 16384
+	words, err = tbl.decodeChunkWords(unaligned)
+	if err != nil || len(words) != 1024 {
+		t.Fatalf("radixPartTable decodeChunkWords within budget = (len=%d, err=%v), want (1024, nil)", len(words), err)
+	}
+	if tbl.memBytes() < baseMem+8192 {
+		t.Fatalf("radixPartTable.memBytes() did not include wordsScratch: got=%d want>=%d", tbl.memBytes(), baseMem+8192)
+	}
+}
+
+func TestRadixTopK_ContendedLocalHeapSpillsAndReplaysWithoutAbort(t *testing.T) {
+	ctx := context.Background()
+	store := newRadixSpillStore(2, 64<<20, t.TempDir())
+	defer store.Close()
+
+	plan := &radixGroupByPlan{
+		shape:         radixShapeInt64,
+		countStarOnly: true,
+		numIntKeys:    1,
+		origKeyRole:   []uint8{radixKeyRoleInt0},
+		aggs:          []radixAggSpec{{op: AggCountStar}},
+	}
+	cp := &CompiledPlan{
+		opts: QueryOptions{NullSemantics: NullSemanticsSQL},
+		groupKeys: []compiledNamedExpr{
+			{name: "k", expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}},
+		},
+		groupAggs: []compiledAggSpec{{op: AggCountStar, name: "c"}},
+		orderBy: []compiledOrderBy{
+			{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 1}, desc: true},
+		},
+	}
+
+	makeTbl := func(baseKey int64, n int) *radixPartTable {
+		tbl, err := newRadixPartTable(plan, 0, int64(n), 0, NullSemanticsSQL, false)
+		if err != nil {
+			t.Fatalf("newRadixPartTable: %v", err)
+		}
+		tbl.entI64 = make([]radixEntryI64, n)
+		tbl.counts = make([]int64, n)
+		tbl.count = n
+		for i := 0; i < n; i++ {
+			tbl.entI64[i] = radixEntryI64{key: baseKey + int64(i)}
+			tbl.counts[i] = baseKey + int64(i) + 1
+		}
+		return tbl
+	}
+
+	tbl0 := makeTbl(100, 32)
+	tbl1 := makeTbl(200, 32)
+
+	// Set maxMem tight enough that BOTH tables held concurrently leave room for
+	// neither worker to grow its local heap without spilling, while releasing one
+	// table via onTableDone frees ample headroom for both workers to complete!
+	const perTblReserve = int64(4096)
+	collector := &radixPhase2Collector{
+		cp:     cp,
+		mode:   radixOutTopK,
+		keep:   8,
+		maxMem: perTblReserve*2 + 64, // 2 tables fit, but localTopK slice growth (8*48=384B) contends!
+		store:  store,
+	}
+	if !collector.tryReserveActiveMemHeld(perTblReserve) || !collector.tryReserveActiveMemHeld(perTblReserve) {
+		t.Fatalf("failed to pre-reserve two simulated concurrent partition tables")
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	tbls := []*radixPartTable{tbl0, tbl1}
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			scr := AcquireExecutorScratch(0)
+			defer scr.Release()
+			released := false
+			onDone := func() (int32, int64) {
+				if !released {
+					released = true
+					collector.releaseActiveMemHolder(perTblReserve)
+				}
+				return 0, 0
+			}
+			errs[idx] = collector.harvestTableWithRelease(ctx, tbls[idx], int64(idx), scr, onDone, 1, perTblReserve)
+			if !released {
+				onDone()
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d aborted under local-heap contention: %v", i, err)
+		}
+	}
+	if len(collector.topKHeap) != 8 {
+		t.Fatalf("topKHeap len = %d, want 8", len(collector.topKHeap))
+	}
+	// Top 8 key/count pairs across [101..132] and [201..232] must be keys 224..231 with counts 225..232.
+	type kcPair struct{ key, cnt int64 }
+	gotPairs := make([]kcPair, len(collector.topKHeap))
+	for i, item := range collector.topKHeap {
+		gotPairs[i] = kcPair{key: item.row[0].I64, cnt: item.row[1].I64}
+	}
+	sort.Slice(gotPairs, func(i, j int) bool { return gotPairs[i].key < gotPairs[j].key })
+	for i := 0; i < 8; i++ {
+		wantKey := int64(224 + i)
+		wantCnt := int64(225 + i)
+		if gotPairs[i].key != wantKey || gotPairs[i].cnt != wantCnt {
+			t.Fatalf("top-8 pair[%d] = %+v, want {key:%d cnt:%d} (all=%+v)", i, gotPairs[i], wantKey, wantCnt, gotPairs)
+		}
+	}
 }

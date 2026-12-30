@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -66,6 +67,13 @@ const (
 	dictDistinctPartCompactBytes     = 1 << 20
 	maxPooledDictDistinctWorkerBytes = 8 << 20
 	dictDistinctTopKMaxKeep          = 65536
+
+	// Phase-2 skew sub-sharding thresholds (for numSib == 0 pure COUNT(DISTINCT)
+	// queries such as ClickBench Q10 where a handful of hot keys dominate).
+	dictDistinctSkewMinPartBytes     = 256 << 10
+	dictDistinctSkewMinBytesPerShard = 128 << 10
+	dictDistinctSkewMinVals          = 1024
+	dictDistinctSkewMaxShards        = 64
 )
 
 var dictDistinctPairSetPool sync.Pool // *pairFlatSet
@@ -108,10 +116,17 @@ func releaseDictDistinctPairSet(s *pairFlatSet, usedMem *atomic.Int64, heldBytes
 // benchmarks and parity tests to compare the 2-phase L2-partitioned dict-key
 // executor against the legacy per-worker bytesKeyTypedGroupTable path.
 var (
-	dictDistinctPartForceDisable    atomic.Bool
-	dictDistinctPartExecHits        atomic.Int64
-	dictDistinctPartLastNumParts    atomic.Int64
-	dictDistinctPartLastInitWorkers atomic.Int64
+	dictDistinctPartForceDisable           atomic.Bool
+	dictDistinctPartExecHits               atomic.Int64
+	dictDistinctPartLastNumParts           atomic.Int64
+	dictDistinctPartLastInitWorkers        atomic.Int64
+	dictDistinctPhase2SkewForceDisable     atomic.Bool
+	dictDistinctPhase2SkewMinBytesOverride atomic.Int64
+	dictDistinctPhase2SkewLastShardedParts atomic.Int64
+	dictDistinctPhase2SkewLastMaxShards    atomic.Int64
+	dictDistinctPhase2SkewOOMFallbacks     atomic.Int64
+	dictDistinctPhase2SkewInjectShardOOM   atomic.Bool
+	dictDistinctPhase2SkewOnMerge          atomic.Pointer[func(partIdx, shard int)]
 )
 
 func hasSingleKeyEqConstPred(fastFilter []columnarFastPred, keySlot int) bool {
@@ -2208,6 +2223,645 @@ func (t *dictDistinctPhase2Table) consumeChunkZeroCopy(
 	return true, nil
 }
 
+type dictDistinctPhase2Task struct {
+	partIdx int
+	hotIdx  int32 // -1 for normal S=1 partition; >= 0 index into hotParts
+	shard   int32 // 0..S-1 when hotIdx >= 0
+}
+
+type dictDistinctHotPartState struct {
+	partIdx   int
+	numShards int
+	remaining atomic.Int32
+	oom       atomic.Bool
+	shardTbls []*dictDistinctPhase2Table
+}
+
+// dictDistinctSkewParallelism caps the worker count used by the Phase-2 skew
+// gate and shard planner to available CPU parallelism (min(workers, gomaxprocs))
+// unless a test override is active, preventing explicit Workers > GOMAXPROCS
+// (e.g. Workers=64 on GOMAXPROCS=1) from splitting hot partitions into
+// pointless single-core rescans.
+func dictDistinctSkewParallelism(workers, gomaxprocs int, hasOverride bool) int {
+	if workers <= 1 {
+		return workers
+	}
+	if !hasOverride && gomaxprocs > 0 && gomaxprocs < workers {
+		return gomaxprocs
+	}
+	return workers
+}
+
+// chooseDictDistinctPhase2Shards selects power-of-2 value-hash sub-shard counts
+// for skewed hot partitions when numSib == 0 and workers > 1, bounded by
+// available memory headroom under maxMem.
+func chooseDictDistinctPhase2Shards(
+	nonEmptyParts []int,
+	partRecCounts, partValCounts, partByteSizes []int,
+	totalBytes int64,
+	workers int,
+	maxMem, curMemBytes int64,
+	minSkewBytes int64,
+	hasOverride bool,
+) (partShards []int, totalTasks int, shardedParts int, maxShards int) {
+	nonEmptyCount := len(nonEmptyParts)
+	partShards = make([]int, nonEmptyCount)
+	for i := range partShards {
+		partShards[i] = 1
+	}
+	totalTasks = nonEmptyCount
+	maxShards = 1
+	if nonEmptyCount == 0 || workers <= 1 || totalBytes <= 0 {
+		return partShards, totalTasks, 0, 1
+	}
+
+	maxCap := workers
+	if maxCap > dictDistinctSkewMaxShards {
+		maxCap = dictDistinctSkewMaxShards
+	}
+	if maxCap < 2 {
+		return partShards, totalTasks, 0, 1
+	}
+
+	minBytesPerShard := int64(dictDistinctSkewMinBytesPerShard)
+	if hasOverride && minSkewBytes < minBytesPerShard {
+		minBytesPerShard = minSkewBytes
+	}
+	if minBytesPerShard < 1 {
+		minBytesPerShard = 1
+	}
+
+	var remMem int64
+	var remMemAvail int64
+	var skewBudget int64
+	if maxMem > 0 {
+		remMem = maxMem - curMemBytes
+		if remMem < 512<<10 {
+			return partShards, totalTasks, 0, 1
+		}
+		remMemAvail = remMem
+		skewBudget = remMem / 4
+	}
+
+	for idx, pi := range nonEmptyParts {
+		pBytes := int64(partByteSizes[pi])
+		if pBytes < minSkewBytes {
+			// nonEmptyParts is sorted descending by partByteSizes.
+			break
+		}
+		vals := partValCounts[pi]
+		if !hasOverride && vals < dictDistinctSkewMinVals {
+			continue
+		}
+		isHot := nonEmptyCount < workers || pBytes*int64(workers) > totalBytes*2
+		if !isHot {
+			continue
+		}
+
+		// Target proportional worker share for this partition.
+		target := int((pBytes*int64(workers) + totalBytes - 1) / totalBytes)
+		if target < 2 {
+			if hasOverride && nonEmptyCount < workers {
+				target = 2
+			} else {
+				continue
+			}
+		}
+		if target > maxCap {
+			target = maxCap
+		}
+
+		// Bound by minimum bytes per shard so small partitions do not over-shard.
+		maxByBytes := int(pBytes / minBytesPerShard)
+		if maxByBytes < 2 {
+			if hasOverride {
+				maxByBytes = 2
+			} else {
+				continue
+			}
+		}
+		if target > maxByBytes {
+			target = maxByBytes
+		}
+
+		// Choose nearest power of 2 within [2, min(maxCap, maxByBytes)].
+		s := 1
+		for s*2 <= target {
+			s <<= 1
+		}
+		if s*2 <= maxCap && s*2 <= maxByBytes && target*4 >= s*6 {
+			s <<= 1
+		}
+		if s < 2 {
+			continue
+		}
+
+		if maxMem > 0 {
+			// Account conservatively for concurrent peak shard memory:
+			//   1. All S shard tables stay live until the finalizer merges them,
+			//      and any key in the partition can appear in every shard (do not
+			//      cap estKeys at 4,096).
+			//   2. Up to min(S, workers) workers concurrently hold growing
+			//      pairFlatSets for their shard's values.
+			estKeys := partRecCounts[pi]
+			if estKeys < 64 {
+				estKeys = 64
+			}
+			if estKeys > dictDistinctMaxGroupsPerTbl {
+				estKeys = dictDistinctMaxGroupsPerTbl
+			}
+			estTblPerShard := int64(pairHashCapForItems(estKeys))*4 + int64(estKeys)*36
+			if estTblPerShard < 32<<10 {
+				estTblPerShard = 32 << 10
+			}
+			baseSet := int64(pairHashCapForItems(max(vals, 64))) * 17
+			var chosenExtra int64
+			for s > 1 {
+				conc := s
+				if conc > workers {
+					conc = workers
+				}
+				perShardVals := max((vals+s-1)/s, 64)
+				shardSet := int64(pairHashCapForItems(perShardVals)) * 17
+				concSetMem := int64(conc) * shardSet
+				peakPartMem := int64(s)*estTblPerShard + concSetMem
+				extraSetMem := concSetMem - baseSet
+				if extraSetMem < 0 {
+					extraSetMem = 0
+				}
+				extraMem := int64(s-1)*estTblPerShard + extraSetMem
+				if peakPartMem <= (remMemAvail*3)/4 && extraMem <= skewBudget {
+					chosenExtra = extraMem
+					break
+				}
+				s >>= 1
+			}
+			if s < 2 {
+				continue
+			}
+			skewBudget -= chosenExtra
+			remMemAvail -= chosenExtra
+			if remMemAvail < 0 {
+				remMemAvail = 0
+			}
+		}
+
+		partShards[idx] = s
+		totalTasks += s - 1
+		shardedParts++
+		if s > maxShards {
+			maxShards = s
+		}
+	}
+
+	return partShards, totalTasks, shardedParts, maxShards
+}
+
+// consumeChunkZeroCopySharded streams packed Phase-1 records (numSib == 0)
+// from zeroCopyChunks[chunkIdx] into t, inserting only distinct int64 values
+// whose fmix64(uint64(v)) & shardMask == shardU64.
+//
+// Invariant for NULL/0-distinct correctness:
+//   - shard == 0 ALWAYS registers every group key in the chunk (even when
+//     numVals == 0 or no values match shard 0), so groups with only NULL
+//     distinct values are preserved with distinctCount == 0.
+//   - shard > 0 lazily registers a group key only upon seeing its first value
+//     matching shardU64.
+func (t *dictDistinctPhase2Table) consumeChunkZeroCopySharded(
+	ctx context.Context,
+	cancelPhase2 *atomic.Bool,
+	chunkIdx uint32,
+	buf []byte,
+	recCount int,
+	shardU64 uint64,
+	shardMask uint64,
+	set *pairFlatSet,
+	setReady *bool,
+	setInitCap int,
+	setHeld *int64,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	pos := 0
+	if shardU64 == 0 {
+		for i := 0; i < recCount; i++ {
+			if i&1023 == 0 {
+				if cancelPhase2.Load() {
+					return nil
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			h := binary.LittleEndian.Uint64(buf[pos : pos+8])
+			kl := binary.LittleEndian.Uint32(buf[pos+8 : pos+12])
+			numVals := int(binary.LittleEndian.Uint32(buf[pos+12 : pos+16]))
+			pos += 16
+
+			var (
+				gi  int
+				err error
+			)
+			if kl == dictDistinctNullKeyLen {
+				gi, _, err = t.findOrInsertNull(maxMem, curMem, peakMem)
+			} else if kl&dictDistinctDictRefKeyFlag != 0 {
+				refCode := binary.LittleEndian.Uint64(buf[pos : pos+8])
+				pos += 8
+				gi, _, err = t.findOrInsertDictRef(refCode, kl&^dictDistinctDictRefKeyFlag, h, maxMem, curMem, peakMem)
+			} else {
+				kStart := pos
+				kb := buf[kStart : kStart+int(kl)]
+				pos = kStart + int(kl)
+				gi, _, err = t.findOrInsertZeroCopy(chunkIdx, kb, uint32(kStart), h, maxMem, curMem, peakMem)
+			}
+			if err != nil {
+				return err
+			}
+			if numVals == 0 {
+				continue
+			}
+
+			valEnd := pos + numVals*8
+			valBuf := buf[pos:valEnd]
+			pos = valEnd
+
+			dc := t.distinctCounts[gi]
+			fv := t.firstVals[gi]
+			gid64 := int64(gi)
+			vi := 0
+			for len(valBuf) >= 8 {
+				if vi&4095 == 4095 {
+					if cancelPhase2.Load() {
+						return nil
+					}
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				v := int64(binary.LittleEndian.Uint64(valBuf))
+				valBuf = valBuf[8:]
+				vi++
+				if (fmix64(uint64(v)) & shardMask) != 0 {
+					continue
+				}
+				if dc == 0 {
+					fv = v
+					dc = 1
+					continue
+				}
+				if v == fv {
+					continue
+				}
+				if dc == 1 {
+					if !*setReady {
+						if err := set.resetFor(setInitCap, maxMem, curMem, peakMem, setHeld); err != nil {
+							return err
+						}
+						*setReady = true
+					}
+					if _, err := set.insert(gid64, fv, maxMem, curMem, peakMem, setHeld); err != nil {
+						return err
+					}
+					if _, err := set.insert(gid64, v, maxMem, curMem, peakMem, setHeld); err != nil {
+						return err
+					}
+					dc = 2
+					continue
+				}
+				inserted, err := set.insert(gid64, v, maxMem, curMem, peakMem, setHeld)
+				if err != nil {
+					return err
+				}
+				if inserted {
+					dc++
+				}
+			}
+			t.distinctCounts[gi] = dc
+			t.firstVals[gi] = fv
+		}
+		return nil
+	}
+
+	// shardU64 > 0: lazily look up/insert the group key only if at least one
+	// value in the record hashes to this sub-shard.
+	for i := 0; i < recCount; i++ {
+		if i&1023 == 0 {
+			if cancelPhase2.Load() {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		h := binary.LittleEndian.Uint64(buf[pos : pos+8])
+		kl := binary.LittleEndian.Uint32(buf[pos+8 : pos+12])
+		numVals := int(binary.LittleEndian.Uint32(buf[pos+12 : pos+16]))
+		pos += 16
+
+		keyStart := pos
+		if kl == dictDistinctNullKeyLen {
+			// 0-byte key payload
+		} else if kl&dictDistinctDictRefKeyFlag != 0 {
+			pos += 8
+		} else {
+			pos += int(kl)
+		}
+		if numVals == 0 {
+			continue
+		}
+
+		valEnd := pos + numVals*8
+		valBuf := buf[pos:valEnd]
+		pos = valEnd
+
+		var firstMatch int64
+		found := false
+		vi := 0
+		for len(valBuf) >= 8 {
+			if vi&4095 == 4095 {
+				if cancelPhase2.Load() {
+					return nil
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			v := int64(binary.LittleEndian.Uint64(valBuf))
+			valBuf = valBuf[8:]
+			vi++
+			if (fmix64(uint64(v)) & shardMask) == shardU64 {
+				firstMatch = v
+				found = true
+				break
+			}
+		}
+		if !found {
+			continue
+		}
+
+		var (
+			gi  int
+			err error
+		)
+		if kl == dictDistinctNullKeyLen {
+			gi, _, err = t.findOrInsertNull(maxMem, curMem, peakMem)
+		} else if kl&dictDistinctDictRefKeyFlag != 0 {
+			refCode := binary.LittleEndian.Uint64(buf[keyStart : keyStart+8])
+			gi, _, err = t.findOrInsertDictRef(refCode, kl&^dictDistinctDictRefKeyFlag, h, maxMem, curMem, peakMem)
+		} else {
+			kb := buf[keyStart : keyStart+int(kl)]
+			gi, _, err = t.findOrInsertZeroCopy(chunkIdx, kb, uint32(keyStart), h, maxMem, curMem, peakMem)
+		}
+		if err != nil {
+			return err
+		}
+
+		dc := t.distinctCounts[gi]
+		fv := t.firstVals[gi]
+		gid64 := int64(gi)
+
+		if dc == 0 {
+			fv = firstMatch
+			dc = 1
+		} else if firstMatch != fv {
+			if dc == 1 {
+				if !*setReady {
+					if err := set.resetFor(setInitCap, maxMem, curMem, peakMem, setHeld); err != nil {
+						return err
+					}
+					*setReady = true
+				}
+				if _, err := set.insert(gid64, fv, maxMem, curMem, peakMem, setHeld); err != nil {
+					return err
+				}
+				if _, err := set.insert(gid64, firstMatch, maxMem, curMem, peakMem, setHeld); err != nil {
+					return err
+				}
+				dc = 2
+			} else {
+				inserted, err := set.insert(gid64, firstMatch, maxMem, curMem, peakMem, setHeld)
+				if err != nil {
+					return err
+				}
+				if inserted {
+					dc++
+				}
+			}
+		}
+
+		for len(valBuf) >= 8 {
+			if vi&4095 == 4095 {
+				if cancelPhase2.Load() {
+					return nil
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			v := int64(binary.LittleEndian.Uint64(valBuf))
+			valBuf = valBuf[8:]
+			vi++
+			if (fmix64(uint64(v)) & shardMask) != shardU64 {
+				continue
+			}
+			if v == fv {
+				continue
+			}
+			if dc == 1 {
+				if !*setReady {
+					if err := set.resetFor(setInitCap, maxMem, curMem, peakMem, setHeld); err != nil {
+						return err
+					}
+					*setReady = true
+				}
+				if _, err := set.insert(gid64, fv, maxMem, curMem, peakMem, setHeld); err != nil {
+					return err
+				}
+				if _, err := set.insert(gid64, v, maxMem, curMem, peakMem, setHeld); err != nil {
+					return err
+				}
+				dc = 2
+				continue
+			}
+			inserted, err := set.insert(gid64, v, maxMem, curMem, peakMem, setHeld)
+			if err != nil {
+				return err
+			}
+			if inserted {
+				dc++
+			}
+		}
+		t.distinctCounts[gi] = dc
+		t.firstVals[gi] = fv
+	}
+	return nil
+}
+
+// mergeShardedDistinctCounts sums exact partial distinct counts from src
+// (sub-shard s > 0) into t (sub-shard 0). Because shard 0 registers every
+// group key in the partition, every key in src already exists in t; a
+// defensive insert fallback prevents any miss.
+func (t *dictDistinctPhase2Table) mergeShardedDistinctCounts(
+	ctx context.Context,
+	cancelPhase2 *atomic.Bool,
+	src *dictDistinctPhase2Table,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	if src == nil || len(src.keys) == 0 {
+		return nil
+	}
+	if cancelPhase2 != nil && cancelPhase2.Load() {
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	buckets := t.buckets
+	keys := t.keys
+	keyChunk := t.keyChunk
+	mask := uint64(len(buckets) - 1)
+
+	for si := range src.keys {
+		if si&1023 == 0 {
+			if cancelPhase2 != nil && cancelPhase2.Load() {
+				return nil
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		}
+		addDC := src.distinctCounts[si]
+		if addDC == 0 {
+			continue
+		}
+		skm := src.keys[si]
+		h := skm.hash
+		tagHi := uint32((h>>46)&0xFF) << 24
+		if tagHi == 0 {
+			tagHi = 1 << 24
+		}
+		pos := h & mask
+		dstIdx := -1
+
+		if skm.length == dictDistinctNullKeyLen {
+			for {
+				e := buckets[pos]
+				if e == 0 {
+					break
+				}
+				if d := e ^ tagHi; d < (1 << 24) {
+					idx := int(d)
+					if keys[idx].length == dictDistinctNullKeyLen {
+						dstIdx = idx
+						break
+					}
+				}
+				pos = (pos + 1) & mask
+			}
+			if dstIdx < 0 {
+				var err error
+				dstIdx, _, err = t.findOrInsertNull(maxMem, curMem, peakMem)
+				if err != nil {
+					return err
+				}
+				buckets = t.buckets
+				keys = t.keys
+				keyChunk = t.keyChunk
+				mask = uint64(len(buckets) - 1)
+			}
+		} else if skm.length&dictDistinctDictRefKeyFlag != 0 {
+			refLo := skm.off
+			refHi := src.keyChunk[si]
+			refCode := (uint64(refHi) << 32) | uint64(refLo)
+			strLen := skm.length &^ dictDistinctDictRefKeyFlag
+			wantLenField := skm.length
+			var resolved []byte
+			resolvedReady := false
+			for {
+				e := buckets[pos]
+				if e == 0 {
+					break
+				}
+				if d := e ^ tagHi; d < (1 << 24) {
+					idx := int(d)
+					dkm := keys[idx]
+					if dkm.hash == h && dkm.length != dictDistinctNullKeyLen {
+						if dkm.length == wantLenField && dkm.off == refLo && keyChunk[idx] == refHi {
+							dstIdx = idx
+							break
+						}
+						if (dkm.length &^ dictDistinctDictRefKeyFlag) == strLen {
+							if strLen == 0 {
+								dstIdx = idx
+								break
+							}
+							if !resolvedReady {
+								resolved = src.resolveRef(refCode)
+								resolvedReady = true
+							}
+							if dictEvalBytesEqualSameLen(t.keyBytesAt(idx, dkm), resolved) {
+								dstIdx = idx
+								break
+							}
+						}
+					}
+				}
+				pos = (pos + 1) & mask
+			}
+			if dstIdx < 0 {
+				var err error
+				dstIdx, _, err = t.findOrInsertDictRef(refCode, strLen, h, maxMem, curMem, peakMem)
+				if err != nil {
+					return err
+				}
+				buckets = t.buckets
+				keys = t.keys
+				keyChunk = t.keyChunk
+				mask = uint64(len(buckets) - 1)
+			}
+		} else {
+			blen := skm.length
+			kb := src.keyBytesAt(si, skm)
+			for {
+				e := buckets[pos]
+				if e == 0 {
+					break
+				}
+				if d := e ^ tagHi; d < (1 << 24) {
+					idx := int(d)
+					dkm := keys[idx]
+					if dkm.hash == h && dkm.length != dictDistinctNullKeyLen && (dkm.length&^dictDistinctDictRefKeyFlag) == blen {
+						if blen == 0 || dictEvalBytesEqualSameLen(t.keyBytesAt(idx, dkm), kb) {
+							dstIdx = idx
+							break
+						}
+					}
+				}
+				pos = (pos + 1) & mask
+			}
+			if dstIdx < 0 {
+				var err error
+				dstIdx, _, err = t.findOrInsert(kb, h, maxMem, curMem, peakMem)
+				if err != nil {
+					return err
+				}
+				buckets = t.buckets
+				keys = t.keys
+				keyChunk = t.keyChunk
+				mask = uint64(len(buckets) - 1)
+			}
+		}
+
+		t.distinctCounts[dstIdx] += addDC
+	}
+	return nil
+}
+
 // compactInPlace deduplicates repeated keys, merges sibling aggregates, and
 // deduplicates distinct (key, val) pairs inside pb using worker-private
 // compTbl and compSet, writing compact records back into pb.
@@ -4161,6 +4815,8 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		dictDistinctPartExecHits.Add(1)
 		dictDistinctPartLastNumParts.Store(int64(numParts))
 		dictDistinctPartLastInitWorkers.Store(0)
+		dictDistinctPhase2SkewLastShardedParts.Store(0)
+		dictDistinctPhase2SkewLastMaxShards.Store(0)
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
@@ -4214,6 +4870,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		partValCounts = buf[numParts*2 : numParts*3]
 		partByteSizes = buf[numParts*3 : numParts*4]
 	}
+	var totalBytes int64
 	for pi := 0; pi < numParts; pi++ {
 		recs, vals, bytesSum := 0, 0, 0
 		for w := 0; w < phase1Workers; w++ {
@@ -4231,6 +4888,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			partRecCounts[pi] = recs
 			partValCounts[pi] = vals
 			partByteSizes[pi] = bytesSum
+			totalBytes += int64(bytesSum)
 			nonEmptyCount++
 		}
 	}
@@ -4238,6 +4896,8 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		dictDistinctPartExecHits.Add(1)
 		dictDistinctPartLastNumParts.Store(int64(numParts))
 		dictDistinctPartLastInitWorkers.Store(initWorkers)
+		dictDistinctPhase2SkewLastShardedParts.Store(0)
+		dictDistinctPhase2SkewLastMaxShards.Store(0)
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
@@ -4267,24 +4927,6 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	// =========================================================================
 	// Phase 2: Lock-Free Parallel L2-Resident Per-Partition Aggregation + Top-K
 	// =========================================================================
-	phase2Workers := workers
-	if nonEmptyCount < phase2Workers {
-		phase2Workers = nonEmptyCount
-	}
-	if phase2Workers < 1 {
-		phase2Workers = 1
-	}
-
-	p2PoolBudget := int64(0)
-	if maxMem > 0 {
-		rem := maxMem - curMem.Load()
-		if rem > 0 {
-			p2PoolBudget = max(rem/int64(phase2Workers*2), 1)
-		} else {
-			p2PoolBudget = 1
-		}
-	}
-
 	useTopK := false
 	useUnorderedLimit := false
 	keep := 0
@@ -4303,6 +4945,89 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					useUnorderedLimit = true
 				}
 			}
+		}
+	}
+
+	// Detect skewed hot partitions for pure COUNT(DISTINCT) (numSib == 0) and
+	// fan out their read-only Phase-1 chunks across power-of-2 value-hash
+	// sub-shards so idle workers collaborate on hot keys instead of stalling
+	// behind a single partition straggler.
+	var (
+		phase2Tasks  []dictDistinctPhase2Task
+		hotParts     []dictDistinctHotPartState
+		shardedParts int
+		maxShards    = 1
+		totalTasks   = nonEmptyCount
+	)
+	if numSib == 0 && workers > 1 && !useUnorderedLimit && !tinyBudget && !dictDistinctPhase2SkewForceDisable.Load() {
+		minSkewBytes := int64(dictDistinctSkewMinPartBytes)
+		hasOverride := false
+		if ov := dictDistinctPhase2SkewMinBytesOverride.Load(); ov > 0 {
+			minSkewBytes = ov
+			hasOverride = true
+		}
+		// Cap skew admission and shard count by available CPU parallelism
+		// (min(workers, GOMAXPROCS)) unless a test override is active, without
+		// altering the worker count used by other phases.
+		skewWorkers := dictDistinctSkewParallelism(workers, runtime.GOMAXPROCS(0), hasOverride)
+		// O(1) fast check against the largest partition (nonEmptyParts[0]) to
+		// guarantee zero allocation on uniform high-cardinality workloads.
+		pBytes0 := int64(partByteSizes[nonEmptyParts[0]])
+		if skewWorkers > 1 && pBytes0 >= minSkewBytes && (nonEmptyCount < skewWorkers || pBytes0*int64(skewWorkers) > totalBytes*2) {
+			var partShards []int
+			partShards, totalTasks, shardedParts, maxShards = chooseDictDistinctPhase2Shards(
+				nonEmptyParts[:nonEmptyCount],
+				partRecCounts, partValCounts, partByteSizes,
+				totalBytes, skewWorkers, maxMem, curMem.Load(),
+				minSkewBytes, hasOverride,
+			)
+			if shardedParts > 0 {
+				phase2Tasks = make([]dictDistinctPhase2Task, 0, totalTasks)
+				hotParts = make([]dictDistinctHotPartState, 0, shardedParts)
+				for idx := 0; idx < nonEmptyCount; idx++ {
+					pi := nonEmptyParts[idx]
+					s := partShards[idx]
+					if s <= 1 {
+						phase2Tasks = append(phase2Tasks, dictDistinctPhase2Task{
+							partIdx: pi,
+							hotIdx:  -1,
+						})
+						continue
+					}
+					hIdx := int32(len(hotParts))
+					hotParts = append(hotParts, dictDistinctHotPartState{
+						partIdx:   pi,
+						numShards: s,
+						shardTbls: make([]*dictDistinctPhase2Table, s),
+					})
+					hotParts[hIdx].remaining.Store(int32(s))
+					for sh := 0; sh < s; sh++ {
+						phase2Tasks = append(phase2Tasks, dictDistinctPhase2Task{
+							partIdx: pi,
+							hotIdx:  hIdx,
+							shard:   int32(sh),
+						})
+					}
+				}
+			}
+		}
+	}
+
+	phase2Workers := workers
+	if totalTasks < phase2Workers {
+		phase2Workers = totalTasks
+	}
+	if phase2Workers < 1 {
+		phase2Workers = 1
+	}
+
+	p2PoolBudget := int64(0)
+	if maxMem > 0 {
+		rem := maxMem - curMem.Load()
+		if rem > 0 {
+			p2PoolBudget = max(rem/int64(phase2Workers*2), 1)
+		} else {
+			p2PoolBudget = 1
 		}
 	}
 
@@ -4355,6 +5080,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		phase2ErrOnce  sync.Once
 		phase2Err      error
 		workerResults  = make([][][]Value, phase2Workers)
+		workerHeaps    = make([][]dictEvalTopKItem, phase2Workers)
+		retryMu        sync.Mutex
+		retryParts     []int
 	)
 	setPhase2Err := func(e error) {
 		if e != nil {
@@ -4364,12 +5092,32 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			})
 		}
 	}
+	queueRetryPart := func(pi int) {
+		retryMu.Lock()
+		retryParts = append(retryParts, pi)
+		retryMu.Unlock()
+	}
 
-	runPhase2Worker := func(pw int) {
+	hasShardedTasks := len(phase2Tasks) > 0
+	shardTblPoolBudget := int64(32 << 10)
+	if p2PoolBudget > 0 && p2PoolBudget < shardTblPoolBudget {
+		shardTblPoolBudget = p2PoolBudget
+	}
+
+	runPhase2Worker := func(pw int, retryList []int, initialHeap []dictEvalTopKItem) {
+		workerPoolBudget := p2PoolBudget
+		if retryList != nil && maxMem > 0 {
+			rem := maxMem - curMem.Load()
+			if rem > 0 {
+				workerPoolBudget = max(rem/2, 1)
+			} else {
+				workerPoolBudget = 1
+			}
+		}
 		var (
 			tbl        *dictDistinctPhase2Table
 			setHeld    int64
-			set        = acquireDictDistinctPairSet(p2PoolBudget, maxMem, &curMem, &peakMem, &setHeld)
+			set        = acquireDictDistinctPairSet(workerPoolBudget, maxMem, &curMem, &peakMem, &setHeld)
 			tupScratch = make([]Value, tupleCols)
 			keyScratch []Value
 			rowArena   ByteArena
@@ -4379,7 +5127,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		)
 		if useTopK {
 			keyScratch = make([]Value, len(cp.orderBy))
-			heapItems = make([]dictEvalTopKItem, 0, min(keep, 1024))
+			if initialHeap != nil {
+				heapItems = initialHeap
+			} else {
+				heapItems = make([]dictEvalTopKItem, 0, min(keep, 1024))
+			}
 		}
 		defer func() {
 			rowArena.Release()
@@ -4392,6 +5144,13 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				releaseDictDistinctPhase2Table(tbl)
 			}
 		}()
+
+		releaseWorkerSet := func() {
+			if setHeld > 0 {
+				releaseDictDistinctPairSet(set, &curMem, &setHeld)
+				set = &pairFlatSet{}
+			}
+		}
 
 		worse := func(i, j int) bool {
 			return cp.compareTopKGroup(heapItems[i].keys, heapItems[i].seq, heapItems[j].keys, heapItems[j].seq) > 0
@@ -4425,19 +5184,293 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}
 		}
 
-		for {
-			if cancelPhase2.Load() {
-				return
+		releasePartitionSlabs := func(pi int, forceAll bool) {
+			underPressure := forceAll || (maxMem > 0 && curMem.Load() > pressureWatermark)
+			for w := 0; w < phase1Workers; w++ {
+				wp := workerParts[w]
+				if wp == nil {
+					continue
+				}
+				pb := &wp.parts[pi]
+				if underPressure {
+					pb.releaseAll(&curMem)
+				} else if len(pb.chunks) > 0 || cap(pb.buf) > dictSlabTier2Size {
+					pb.releaseOverflow(&curMem)
+				}
 			}
-			idx := int(nextIdx.Add(1) - 1)
-			if idx >= nonEmptyCount {
-				break
+		}
+
+		harvestPartitionTable := func(srcTbl *dictDistinctPhase2Table, deferOOM bool) (ok bool, skippedUnordered bool, oomDeferred bool) {
+			nGroups := len(srcTbl.keys)
+			totalGroups.Add(int64(nGroups))
+			if useUnorderedLimit && len(outTuples) >= keep {
+				return true, true, false
 			}
-			if err := ctx.Err(); err != nil {
-				setPhase2Err(err)
-				return
+
+			var (
+				prevOutLen  int
+				addedOutMem int64
+				partHeap    []dictEvalTopKItem
+				partHeapMem int64
+			)
+			if deferOOM {
+				if useTopK {
+					partHeap = make([]dictEvalTopKItem, 0, min(keep, 64))
+				} else {
+					prevOutLen = len(outTuples)
+				}
 			}
-			pi := nonEmptyParts[idx]
+			partWorse := func(i, j int) bool {
+				return cp.compareTopKGroup(partHeap[i].keys, partHeap[i].seq, partHeap[j].keys, partHeap[j].seq) > 0
+			}
+			partSiftUp := func(i int) {
+				for i > 0 {
+					parent := (i - 1) / 2
+					if !partWorse(i, parent) {
+						break
+					}
+					partHeap[i], partHeap[parent] = partHeap[parent], partHeap[i]
+					i = parent
+				}
+			}
+			partSiftDown := func(i int) {
+				hn := len(partHeap)
+				for {
+					l := 2*i + 1
+					if l >= hn {
+						break
+					}
+					best := l
+					if r := l + 1; r < hn && partWorse(r, l) {
+						best = r
+					}
+					if !partWorse(best, i) {
+						break
+					}
+					partHeap[i], partHeap[best] = partHeap[best], partHeap[i]
+					i = best
+				}
+			}
+			rollbackDeferOOM := func() {
+				if useTopK {
+					if partHeapMem > 0 {
+						curMem.Add(-partHeapMem)
+					}
+				} else {
+					clear(outTuples[prevOutLen:])
+					outTuples = outTuples[:prevOutLen]
+					if addedOutMem > 0 {
+						curMem.Add(-addedOutMem)
+					}
+				}
+				totalGroups.Add(-int64(nGroups))
+			}
+			reserveHarvestMem := func(bytes int64) bool {
+				if tryReserveAtomicMem(&curMem, &peakMem, bytes, maxMem) {
+					return true
+				}
+				if setHeld > 0 {
+					releaseWorkerSet()
+					return tryReserveAtomicMem(&curMem, &peakMem, bytes, maxMem)
+				}
+				return false
+			}
+
+			for gi := 0; gi < nGroups; gi++ {
+				if gi&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						if deferOOM {
+							rollbackDeferOOM()
+						}
+						setPhase2Err(err)
+						return false, false, false
+					}
+					if cancelPhase2.Load() {
+						if deferOOM {
+							rollbackDeferOOM()
+						}
+						return false, false, false
+					}
+				}
+				if topKFastKind != topKFastNone {
+					var cand int64
+					if topKFastKind == topKFastDistinct {
+						cand = srcTbl.distinctCounts[gi]
+					} else {
+						cand = srcTbl.aggs[gi*numSib+topKFastSibIdx].count
+					}
+					if len(heapItems) == keep {
+						worst := heapItems[0].keys[0].I64
+						if topKFastDesc {
+							if cand < worst {
+								continue
+							}
+						} else if cand > worst {
+							continue
+						}
+					}
+					if deferOOM && len(partHeap) == keep {
+						worst := partHeap[0].keys[0].I64
+						if topKFastDesc {
+							if cand < worst {
+								continue
+							}
+						} else if cand > worst {
+							continue
+						}
+					}
+				}
+				srcTbl.fillTupleBorrowed(gi, p, lockedSibKinds, sem, cp.opts.ExactIntSumString, tupScratch)
+				if cp.havingExpr != nil {
+					pass, herr := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &rowArena, sem)
+					if herr != nil {
+						if deferOOM {
+							rollbackDeferOOM()
+						}
+						setPhase2Err(herr)
+						return false, false, false
+					}
+					rowArena.Reset()
+					if !pass {
+						continue
+					}
+				}
+
+				if useTopK {
+					for oi, ob := range cp.orderBy {
+						v, oerr := ob.expr.Eval(tupScratch, RowMeta{}, &rowArena, sem)
+						if oerr != nil {
+							if deferOOM {
+								rollbackDeferOOM()
+							}
+							setPhase2Err(oerr)
+							return false, false, false
+						}
+						keyScratch[oi] = v
+					}
+					seqCounter++
+					if deferOOM {
+						if len(heapItems) == keep && cp.compareTopKGroup(keyScratch, seqCounter, heapItems[0].keys, heapItems[0].seq) >= 0 {
+							rowArena.Reset()
+							continue
+						}
+						if len(partHeap) < keep {
+							ownedKeys := cloneTupleOwned(keyScratch)
+							ownedTup := cloneTupleOwned(tupScratch)
+							rowArena.Reset()
+							entryBytes := tupleOwnedApproxBytes(ownedKeys) + tupleOwnedApproxBytes(ownedTup)
+							if !reserveHarvestMem(entryBytes) {
+								rollbackDeferOOM()
+								return false, false, true
+							}
+							partHeapMem += entryBytes
+							partHeap = append(partHeap, dictEvalTopKItem{
+								seq:   seqCounter,
+								keys:  ownedKeys,
+								tuple: ownedTup,
+							})
+							partSiftUp(len(partHeap) - 1)
+						} else if cp.compareTopKGroup(keyScratch, seqCounter, partHeap[0].keys, partHeap[0].seq) < 0 {
+							oldBytes := tupleOwnedApproxBytes(partHeap[0].keys) + tupleOwnedApproxBytes(partHeap[0].tuple)
+							cloneTupleOwnedInto(partHeap[0].keys, keyScratch)
+							cloneTupleOwnedInto(partHeap[0].tuple, tupScratch)
+							rowArena.Reset()
+							newBytes := tupleOwnedApproxBytes(partHeap[0].keys) + tupleOwnedApproxBytes(partHeap[0].tuple)
+							if delta := newBytes - oldBytes; delta > 0 {
+								if !reserveHarvestMem(delta) {
+									rollbackDeferOOM()
+									return false, false, true
+								}
+								partHeapMem += delta
+							} else if delta < 0 {
+								curMem.Add(delta)
+								partHeapMem += delta
+							}
+							partHeap[0].seq = seqCounter
+							partSiftDown(0)
+						} else {
+							rowArena.Reset()
+						}
+						continue
+					}
+					if len(heapItems) < keep {
+						ownedKeys := cloneTupleOwned(keyScratch)
+						ownedTup := cloneTupleOwned(tupScratch)
+						rowArena.Reset()
+						entryBytes := tupleOwnedApproxBytes(ownedKeys) + tupleOwnedApproxBytes(ownedTup)
+						if !reserveHarvestMem(entryBytes) {
+							setPhase2Err(ErrMemoryLimitExceeded)
+							return false, false, false
+						}
+						heapItems = append(heapItems, dictEvalTopKItem{
+							seq:   seqCounter,
+							keys:  ownedKeys,
+							tuple: ownedTup,
+						})
+						siftUp(len(heapItems) - 1)
+					} else if cp.compareTopKGroup(keyScratch, seqCounter, heapItems[0].keys, heapItems[0].seq) < 0 {
+						oldBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
+						cloneTupleOwnedInto(heapItems[0].keys, keyScratch)
+						cloneTupleOwnedInto(heapItems[0].tuple, tupScratch)
+						rowArena.Reset()
+						newBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
+						if delta := newBytes - oldBytes; delta > 0 {
+							if !reserveHarvestMem(delta) {
+								setPhase2Err(ErrMemoryLimitExceeded)
+								return false, false, false
+							}
+						} else if delta < 0 {
+							curMem.Add(delta)
+						}
+						heapItems[0].seq = seqCounter
+						siftDown(0)
+					} else {
+						rowArena.Reset()
+					}
+					continue
+				}
+
+				if useUnorderedLimit && len(outTuples) >= keep {
+					break
+				}
+				ownedTup := cloneTupleOwned(tupScratch)
+				if maxMem > 0 {
+					entryBytes := tupleOwnedApproxBytes(ownedTup)
+					if !reserveHarvestMem(entryBytes) {
+						if deferOOM {
+							rollbackDeferOOM()
+							return false, false, true
+						}
+						setPhase2Err(ErrMemoryLimitExceeded)
+						return false, false, false
+					}
+					addedOutMem += entryBytes
+				}
+				outTuples = append(outTuples, ownedTup)
+			}
+
+			if deferOOM && useTopK && len(partHeap) > 0 {
+				// Merge already-accounted partHeap items into heapItems without
+				// increasing curMem (displaced or rejected items release memory).
+				for _, item := range partHeap {
+					itemBytes := tupleOwnedApproxBytes(item.keys) + tupleOwnedApproxBytes(item.tuple)
+					if len(heapItems) < keep {
+						heapItems = append(heapItems, item)
+						siftUp(len(heapItems) - 1)
+					} else if cp.compareTopKGroup(item.keys, item.seq, heapItems[0].keys, heapItems[0].seq) < 0 {
+						oldBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
+						heapItems[0] = item
+						siftDown(0)
+						curMem.Add(-oldBytes)
+					} else {
+						curMem.Add(-itemBytes)
+					}
+				}
+			}
+			return true, false, false
+		}
+
+		runSinglePartition := func(pi int, deferOOM bool) bool {
 			recs := partRecCounts[pi]
 			vals := partValCounts[pi]
 
@@ -4445,7 +5478,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				if tinyBudget {
 					tbl = newDictDistinctPhase2Table(64, numSib)
 				} else {
-					tbl = acquireDictDistinctPhase2Table(64, numSib, p2PoolBudget)
+					tbl = acquireDictDistinctPhase2Table(64, numSib, workerPoolBudget)
 				}
 				initBytes := tbl.approxBytes()
 				if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
@@ -4455,13 +5488,24 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						initBytes = tbl.approxBytes()
 						if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
 							tbl = nil
+							if deferOOM {
+								releaseWorkerSet()
+								queueRetryPart(pi)
+								return true
+							}
 							setPhase2Err(ErrMemoryLimitExceeded)
-							return
+							return false
 						}
 					} else {
+						releaseDictDistinctPhase2Table(tbl)
 						tbl = nil
+						if deferOOM {
+							releaseWorkerSet()
+							queueRetryPart(pi)
+							return true
+						}
 						setPhase2Err(ErrMemoryLimitExceeded)
-						return
+						return false
 					}
 				}
 				tbl.accounted = initBytes
@@ -4564,13 +5608,21 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						maxMem, &curMem, &peakMem,
 					)
 					if cerr != nil {
+						if deferOOM && errors.Is(cerr, ErrMemoryLimitExceeded) {
+							clear(tbl.zeroCopyChunks)
+							tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
+							tbl.reset()
+							releaseWorkerSet()
+							queueRetryPart(pi)
+							return true
+						}
 						setPhase2Err(cerr)
-						return
+						return false
 					}
 					if !safe {
 						phase2Fallback.Store(true)
 						cancelPhase2.Store(true)
-						return
+						return false
 					}
 				}
 				if pb.curRecs > 0 {
@@ -4582,173 +5634,465 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						maxMem, &curMem, &peakMem,
 					)
 					if cerr != nil {
+						if deferOOM && errors.Is(cerr, ErrMemoryLimitExceeded) {
+							clear(tbl.zeroCopyChunks)
+							tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
+							tbl.reset()
+							releaseWorkerSet()
+							queueRetryPart(pi)
+							return true
+						}
 						setPhase2Err(cerr)
-						return
+						return false
 					}
 					if !safe {
 						phase2Fallback.Store(true)
 						cancelPhase2.Store(true)
-						return
+						return false
 					}
 				}
 			}
 
-			// Harvest groups from this L2 partition immediately while hot in L2.
-			nGroups := len(tbl.keys)
-			totalGroups.Add(int64(nGroups))
-			if useUnorderedLimit && len(outTuples) >= keep {
+			ok, skippedUnordered, oomDeferred := harvestPartitionTable(tbl, deferOOM)
+			if oomDeferred {
 				clear(tbl.zeroCopyChunks)
 				tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
-				for w := 0; w < phase1Workers; w++ {
-					if wp := workerParts[w]; wp != nil {
-						wp.parts[pi].releaseAll(&curMem)
-					}
-				}
-				continue
+				tbl.reset()
+				releaseWorkerSet()
+				queueRetryPart(pi)
+				return true
 			}
-			for gi := 0; gi < nGroups; gi++ {
-				if gi&1023 == 0 {
-					if err := ctx.Err(); err != nil {
-						setPhase2Err(err)
-						return
-					}
-					if cancelPhase2.Load() {
-						return
-					}
-				}
-				if topKFastKind != topKFastNone && len(heapItems) == keep {
-					var cand int64
-					if topKFastKind == topKFastDistinct {
-						cand = tbl.distinctCounts[gi]
-					} else {
-						cand = tbl.aggs[gi*numSib+topKFastSibIdx].count
-					}
-					worst := heapItems[0].keys[0].I64
-					if topKFastDesc {
-						if cand < worst {
-							continue
-						}
-					} else if cand > worst {
-						continue
-					}
-				}
-				tbl.fillTupleBorrowed(gi, p, lockedSibKinds, sem, cp.opts.ExactIntSumString, tupScratch)
-				if cp.havingExpr != nil {
-					ok, herr := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &rowArena, sem)
-					if herr != nil {
-						setPhase2Err(herr)
-						return
-					}
-					rowArena.Reset()
-					if !ok {
-						continue
-					}
-				}
-
-				if useTopK {
-					for oi, ob := range cp.orderBy {
-						v, oerr := ob.expr.Eval(tupScratch, RowMeta{}, &rowArena, sem)
-						if oerr != nil {
-							setPhase2Err(oerr)
-							return
-						}
-						keyScratch[oi] = v
-					}
-					seqCounter++
-					if len(heapItems) < keep {
-						ownedKeys := cloneTupleOwned(keyScratch)
-						ownedTup := cloneTupleOwned(tupScratch)
-						rowArena.Reset()
-						entryBytes := tupleOwnedApproxBytes(ownedKeys) + tupleOwnedApproxBytes(ownedTup)
-						if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
-							setPhase2Err(ErrMemoryLimitExceeded)
-							return
-						}
-						heapItems = append(heapItems, dictEvalTopKItem{
-							seq:   seqCounter,
-							keys:  ownedKeys,
-							tuple: ownedTup,
-						})
-						siftUp(len(heapItems) - 1)
-					} else if cp.compareTopKGroup(keyScratch, seqCounter, heapItems[0].keys, heapItems[0].seq) < 0 {
-						oldBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
-						cloneTupleOwnedInto(heapItems[0].keys, keyScratch)
-						cloneTupleOwnedInto(heapItems[0].tuple, tupScratch)
-						rowArena.Reset()
-						newBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
-						if delta := newBytes - oldBytes; delta > 0 {
-							if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
-								setPhase2Err(ErrMemoryLimitExceeded)
-								return
-							}
-						} else if delta < 0 {
-							curMem.Add(delta)
-						}
-						heapItems[0].seq = seqCounter
-						siftDown(0)
-					} else {
-						rowArena.Reset()
-					}
-					continue
-				}
-
-				if useUnorderedLimit && len(outTuples) >= keep {
-					break
-				}
-				ownedTup := cloneTupleOwned(tupScratch)
-				if maxMem > 0 {
-					entryBytes := tupleOwnedApproxBytes(ownedTup)
-					if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
-						setPhase2Err(ErrMemoryLimitExceeded)
-						return
-					}
-				}
-				outTuples = append(outTuples, ownedTup)
+			if !ok {
+				return false
 			}
-
-			// Release overflow Phase-1 slabs back to the pool; retain warm primary
-			// slabs unless under memory pressure.
 			clear(tbl.zeroCopyChunks)
 			tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
-			underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
+			releasePartitionSlabs(pi, skippedUnordered)
+			return true
+		}
+
+		releaseStbl := func(t *dictDistinctPhase2Table) {
+			if t == nil {
+				return
+			}
+			if t.accounted > 0 {
+				curMem.Add(-t.accounted)
+				t.accounted = 0
+			}
+			releaseDictDistinctPhase2Table(t)
+		}
+		releaseHotShardTbls := func(hot *dictDistinctHotPartState) {
+			for si, st := range hot.shardTbls {
+				if st != nil {
+					releaseStbl(st)
+					hot.shardTbls[si] = nil
+				}
+			}
+		}
+		abortHotShardOOM := func(hot *dictDistinctHotPartState, localTbl *dictDistinctPhase2Table) {
+			releaseStbl(localTbl)
+			releaseWorkerSet()
+			hot.oom.Store(true)
+			if hot.remaining.Add(-1) == 0 {
+				releaseHotShardTbls(hot)
+				queueRetryPart(hot.partIdx)
+			}
+		}
+
+		runHotShardTask := func(task dictDistinctPhase2Task) bool {
+			hot := &hotParts[task.hotIdx]
+			pi := hot.partIdx
+			S := hot.numShards
+			shardU64 := uint64(task.shard)
+			shardMask := uint64(S - 1)
+
+			if maxMem > 0 && hot.oom.Load() {
+				abortHotShardOOM(hot, nil)
+				return true
+			}
+
+			stbl := acquireDictDistinctPhase2Table(64, 0, shardTblPoolBudget)
+			initBytes := stbl.approxBytes()
+			if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
+				if initBytes > 256 {
+					releaseDictDistinctPhase2Table(stbl)
+					stbl = newDictDistinctPhase2Table(64, 0)
+					initBytes = stbl.approxBytes()
+					if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
+						if maxMem > 0 {
+							abortHotShardOOM(hot, nil)
+							return true
+						}
+						setPhase2Err(ErrMemoryLimitExceeded)
+						return false
+					}
+				} else {
+					releaseDictDistinctPhase2Table(stbl)
+					if maxMem > 0 {
+						abortHotShardOOM(hot, nil)
+						return true
+					}
+					setPhase2Err(ErrMemoryLimitExceeded)
+					return false
+				}
+			}
+			stbl.accounted = initBytes
+			stbl.dictRefs = phase2DictRefs
+
+			vals := partValCounts[pi]
+			shardVals := vals / S
+			if shardVals < 64 {
+				shardVals = 64
+			}
+			setReady := false
+			setInitCap := pairHashCapForItems(min(shardVals, pairL2MaxInitTable))
+			if maxMem > 0 {
+				avail := maxMem - curMem.Load() + setHeld
+				if avail < 64*17 {
+					setInitCap = 64
+				} else if int64(setInitCap)*17 > avail/2 {
+					c := 64
+					for c*2 <= setInitCap && int64(c*2)*17 <= avail/2 {
+						c <<= 1
+					}
+					setInitCap = c
+				}
+			}
+
 			for w := 0; w < phase1Workers; w++ {
+				if cancelPhase2.Load() {
+					releaseStbl(stbl)
+					return false
+				}
+				if maxMem > 0 && hot.oom.Load() {
+					abortHotShardOOM(hot, stbl)
+					return true
+				}
 				wp := workerParts[w]
 				if wp == nil {
 					continue
 				}
 				pb := &wp.parts[pi]
-				if underPressure {
-					pb.releaseAll(&curMem)
-				} else if len(pb.chunks) > 0 || cap(pb.buf) > dictSlabTier2Size {
-					pb.releaseOverflow(&curMem)
+				if pb.recCount == 0 {
+					continue
+				}
+				for ci := range pb.chunks {
+					ch := &pb.chunks[ci]
+					if ch.recs == 0 {
+						continue
+					}
+					if maxMem > 0 && hot.oom.Load() {
+						abortHotShardOOM(hot, stbl)
+						return true
+					}
+					cIdx := uint32(len(stbl.zeroCopyChunks))
+					stbl.zeroCopyChunks = append(stbl.zeroCopyChunks, ch.data)
+					if cerr := stbl.consumeChunkZeroCopySharded(
+						ctx, &cancelPhase2,
+						cIdx, ch.data, ch.recs, shardU64, shardMask,
+						set, &setReady, setInitCap, &setHeld,
+						maxMem, &curMem, &peakMem,
+					); cerr != nil {
+						if maxMem > 0 && errors.Is(cerr, ErrMemoryLimitExceeded) {
+							abortHotShardOOM(hot, stbl)
+							return true
+						}
+						releaseStbl(stbl)
+						setPhase2Err(cerr)
+						return false
+					}
+					if cancelPhase2.Load() {
+						releaseStbl(stbl)
+						return false
+					}
+				}
+				if pb.curRecs > 0 {
+					if maxMem > 0 && hot.oom.Load() {
+						abortHotShardOOM(hot, stbl)
+						return true
+					}
+					cIdx := uint32(len(stbl.zeroCopyChunks))
+					stbl.zeroCopyChunks = append(stbl.zeroCopyChunks, pb.buf)
+					if cerr := stbl.consumeChunkZeroCopySharded(
+						ctx, &cancelPhase2,
+						cIdx, pb.buf, pb.curRecs, shardU64, shardMask,
+						set, &setReady, setInitCap, &setHeld,
+						maxMem, &curMem, &peakMem,
+					); cerr != nil {
+						if maxMem > 0 && errors.Is(cerr, ErrMemoryLimitExceeded) {
+							abortHotShardOOM(hot, stbl)
+							return true
+						}
+						releaseStbl(stbl)
+						setPhase2Err(cerr)
+						return false
+					}
+					if cancelPhase2.Load() {
+						releaseStbl(stbl)
+						return false
+					}
+				}
+			}
+
+			if cancelPhase2.Load() {
+				releaseStbl(stbl)
+				return false
+			}
+			if maxMem > 0 && (hot.oom.Load() || (task.shard == 1 && dictDistinctPhase2SkewInjectShardOOM.Load() && dictDistinctPhase2SkewInjectShardOOM.Swap(false))) {
+				abortHotShardOOM(hot, stbl)
+				return true
+			}
+
+			// Publish completed sub-shard table; atomic decrement of remaining
+			// synchronizes-with the finalizer worker when remaining hits 0.
+			hot.shardTbls[task.shard] = stbl
+			if hot.remaining.Add(-1) != 0 {
+				return true
+			}
+			if maxMem > 0 && hot.oom.Load() {
+				releaseHotShardTbls(hot)
+				releaseWorkerSet()
+				queueRetryPart(pi)
+				return true
+			}
+			if cancelPhase2.Load() {
+				return false
+			}
+			if err := ctx.Err(); err != nil {
+				setPhase2Err(err)
+				return false
+			}
+
+			// Finalizer: merge shards 1..S-1 into shard 0, releasing each
+			// shard table promptly after merging, then harvest combined groups.
+			dst := hot.shardTbls[0]
+			for si := 1; si < S; si++ {
+				if cancelPhase2.Load() {
+					return false
+				}
+				if err := ctx.Err(); err != nil {
+					setPhase2Err(err)
+					return false
+				}
+				src := hot.shardTbls[si]
+				if src != nil {
+					if fn := dictDistinctPhase2SkewOnMerge.Load(); fn != nil {
+						(*fn)(pi, si)
+					}
+					if merr := dst.mergeShardedDistinctCounts(ctx, &cancelPhase2, src, maxMem, &curMem, &peakMem); merr != nil {
+						if maxMem > 0 && errors.Is(merr, ErrMemoryLimitExceeded) {
+							hot.oom.Store(true)
+							releaseHotShardTbls(hot)
+							releaseWorkerSet()
+							queueRetryPart(pi)
+							return true
+						}
+						setPhase2Err(merr)
+						return false
+					}
+					if cancelPhase2.Load() {
+						return false
+					}
+					releaseStbl(src)
+					hot.shardTbls[si] = nil
+				}
+			}
+			if cancelPhase2.Load() {
+				return false
+			}
+			if err := ctx.Err(); err != nil {
+				setPhase2Err(err)
+				return false
+			}
+
+			ok, skippedUnordered, oomDeferred := harvestPartitionTable(dst, maxMem > 0)
+			if oomDeferred {
+				hot.oom.Store(true)
+				releaseHotShardTbls(hot)
+				releaseWorkerSet()
+				queueRetryPart(pi)
+				return true
+			}
+			if !ok {
+				return false
+			}
+			releaseStbl(dst)
+			hot.shardTbls[0] = nil
+			releasePartitionSlabs(pi, skippedUnordered)
+			return true
+		}
+
+		if retryList != nil {
+			for _, pi := range retryList {
+				if cancelPhase2.Load() {
+					return
+				}
+				if err := ctx.Err(); err != nil {
+					setPhase2Err(err)
+					return
+				}
+				if !runSinglePartition(pi, false) {
+					return
+				}
+			}
+		} else {
+			deferOOM := hasShardedTasks && maxMem > 0
+			for {
+				if cancelPhase2.Load() {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if !hasShardedTasks {
+					if idx >= nonEmptyCount {
+						break
+					}
+					if err := ctx.Err(); err != nil {
+						setPhase2Err(err)
+						return
+					}
+					if !runSinglePartition(nonEmptyParts[idx], false) {
+						return
+					}
+					continue
+				}
+				if idx >= len(phase2Tasks) {
+					break
+				}
+				if err := ctx.Err(); err != nil {
+					setPhase2Err(err)
+					return
+				}
+				task := phase2Tasks[idx]
+				if task.hotIdx < 0 {
+					if !runSinglePartition(task.partIdx, deferOOM) {
+						return
+					}
+				} else if !runHotShardTask(task) {
+					return
 				}
 			}
 		}
 
 		if useTopK {
-			res := make([][]Value, len(heapItems))
-			for i := range heapItems {
-				res[i] = heapItems[i].tuple
+			if pw < len(workerHeaps) {
+				workerHeaps[pw] = heapItems
+			} else {
+				res := make([][]Value, len(heapItems))
+				for i := range heapItems {
+					res[i] = heapItems[i].tuple
+				}
+				workerResults[pw] = res
 			}
-			workerResults[pw] = res
 		} else {
 			workerResults[pw] = outTuples
 		}
 	}
 
 	if phase2Workers == 1 {
-		runPhase2Worker(0)
+		runPhase2Worker(0, nil, nil)
 	} else {
 		var wg sync.WaitGroup
 		wg.Add(phase2Workers - 1)
 		for pw := 1; pw < phase2Workers; pw++ {
 			go func(id int) {
 				defer wg.Done()
-				runPhase2Worker(id)
+				runPhase2Worker(id, nil, nil)
 			}(pw)
 		}
-		runPhase2Worker(0)
+		runPhase2Worker(0, nil, nil)
 		wg.Wait()
+	}
+
+	// Clean up any partial hot-partition shard tables left behind by early
+	// cancellation or error after all Phase-2 workers have exited.
+	for hi := range hotParts {
+		hp := &hotParts[hi]
+		for si, st := range hp.shardTbls {
+			if st != nil {
+				if st.accounted > 0 {
+					curMem.Add(-st.accounted)
+					st.accounted = 0
+				}
+				releaseDictDistinctPhase2Table(st)
+				hp.shardTbls[si] = nil
+			}
+		}
+	}
+
+	if phase2Err == nil && !phase2Fallback.Load() && len(retryParts) > 0 {
+		// All sharded Phase-2 workers have exited and released their shard tables
+		// and pair sets. Merge completed workers' Top-K heaps into one global
+		// cutoff heap (releasing discarded entry charges) before running the
+		// OOM-deferred partitions sequentially unsharded (S=1).
+		var mergedHeap []dictEvalTopKItem
+		if useTopK {
+			mergedHeap = make([]dictEvalTopKItem, 0, min(keep, 1024))
+			mWorse := func(i, j int) bool {
+				return cp.compareTopKGroup(mergedHeap[i].keys, mergedHeap[i].seq, mergedHeap[j].keys, mergedHeap[j].seq) > 0
+			}
+			mSiftUp := func(i int) {
+				for i > 0 {
+					parent := (i - 1) / 2
+					if !mWorse(i, parent) {
+						break
+					}
+					mergedHeap[i], mergedHeap[parent] = mergedHeap[parent], mergedHeap[i]
+					i = parent
+				}
+			}
+			mSiftDown := func(i int) {
+				hn := len(mergedHeap)
+				for {
+					l := 2*i + 1
+					if l >= hn {
+						break
+					}
+					best := l
+					if r := l + 1; r < hn && mWorse(r, l) {
+						best = r
+					}
+					if !mWorse(best, i) {
+						break
+					}
+					mergedHeap[i], mergedHeap[best] = mergedHeap[best], mergedHeap[i]
+					i = best
+				}
+			}
+			for pw := range workerHeaps {
+				for _, item := range workerHeaps[pw] {
+					itemBytes := tupleOwnedApproxBytes(item.keys) + tupleOwnedApproxBytes(item.tuple)
+					if len(mergedHeap) < keep {
+						mergedHeap = append(mergedHeap, item)
+						mSiftUp(len(mergedHeap) - 1)
+					} else if cp.compareTopKGroup(item.keys, item.seq, mergedHeap[0].keys, mergedHeap[0].seq) < 0 {
+						oldBytes := tupleOwnedApproxBytes(mergedHeap[0].keys) + tupleOwnedApproxBytes(mergedHeap[0].tuple)
+						mergedHeap[0] = item
+						mSiftDown(0)
+						curMem.Add(-oldBytes)
+					} else {
+						curMem.Add(-itemBytes)
+					}
+				}
+				workerHeaps[pw] = nil
+			}
+		}
+		dictDistinctPhase2SkewOOMFallbacks.Add(int64(len(retryParts)))
+		retryWorkerID := len(workerResults)
+		workerResults = append(workerResults, nil)
+		runPhase2Worker(retryWorkerID, retryParts, mergedHeap)
+	} else if useTopK {
+		for pw := range workerHeaps {
+			hi := workerHeaps[pw]
+			if len(hi) == 0 {
+				continue
+			}
+			res := make([][]Value, len(hi))
+			for i := range hi {
+				res[i] = hi[i].tuple
+			}
+			workerResults[pw] = res
+			workerHeaps[pw] = nil
+		}
 	}
 
 	if phase2Err != nil {
@@ -4756,6 +6100,21 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 	if phase2Fallback.Load() {
 		return nil, false, nil
+	}
+
+	effectiveShardedParts := shardedParts
+	effectiveMaxShards := maxShards
+	if len(hotParts) > 0 {
+		effectiveShardedParts = 0
+		effectiveMaxShards = 1
+		for hi := range hotParts {
+			if !hotParts[hi].oom.Load() {
+				effectiveShardedParts++
+				if hotParts[hi].numShards > effectiveMaxShards {
+					effectiveMaxShards = hotParts[hi].numShards
+				}
+			}
+		}
 	}
 
 	totalOut := 0
@@ -4770,6 +6129,8 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	dictDistinctPartExecHits.Add(1)
 	dictDistinctPartLastNumParts.Store(int64(numParts))
 	dictDistinctPartLastInitWorkers.Store(initWorkers)
+	dictDistinctPhase2SkewLastShardedParts.Store(int64(effectiveShardedParts))
+	dictDistinctPhase2SkewLastMaxShards.Store(int64(effectiveMaxShards))
 	stats.RowsExamined = totalScanned
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0

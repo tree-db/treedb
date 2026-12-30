@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2492,3 +2495,2924 @@ func (e *errReadCloser) Read(p []byte) (int, error) {
 }
 
 func (e *errReadCloser) Close() error { return nil }
+
+type keyRewriteMeterStub struct {
+	*objstore.MemoryBackend
+	prefix string
+}
+
+func (w keyRewriteMeterStub) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.MemoryBackend.PutIfAbsent(ctx, w.prefix+key, data, contentType)
+}
+func (w keyRewriteMeterStub) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.MemoryBackend.Stat(ctx, w.prefix+key)
+}
+func (w keyRewriteMeterStub) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.MemoryBackend.Get(ctx, w.prefix+key)
+}
+
+func TestStageIncrementalSnapshot_MeteredMemoryRetrySameID(t *testing.T) {
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-metered-retry"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	wrapped, mb := WrapBackend(objstore.NewMemoryBackend(), Meta{Provider: "custom"})
+	ctx := context.Background()
+	opts := objstore.PublishOptions{SnapshotID: "snap-metered-retry", Concurrency: 1}
+	m1, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("first StageIncrementalSnapshot: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("retry StageIncrementalSnapshot: %v", err)
+	}
+	if m1.MetaSHA256 != m2.MetaSHA256 {
+		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
+	}
+	if st := mb.Snapshot().Ops[OpGetWithETag]; st.Calls == 0 {
+		t.Fatalf("expected metered OpGetWithETag call during retry verification, got %+v", st)
+	}
+
+	// Inventory-backed deduplication of an existing segment through
+	// meter.WrapBackend must succeed and meter OpGetWithETag.
+	segData := []byte("metered-inventory-dedup-segment")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-retry")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	mem2 := objstore.NewMemoryBackend()
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	wantSegETag, err := mem2.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed segment: %v", err)
+	}
+	wrapped2, mb2 := WrapBackend(mem2, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	mInv, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped2, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-inv",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot(inventory): %v", err)
+	}
+	if len(mInv.RemoteSegments) != 1 || mInv.RemoteSegments[0].ETag != wantSegETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q", mInv.RemoteSegments, wantSegETag)
+	}
+	if st := mb2.Snapshot().Ops[OpGetWithETag]; st.Calls == 0 {
+		t.Fatalf("expected metered OpGetWithETag during inventory dedup, got %+v", st)
+	}
+
+	// Custom key-rewriting wrapper inheriting GetWithETag must NOT be promoted
+	// to RoutedGetWithETagBackend through WrapBackend.
+	inner := objstore.NewMemoryBackend()
+	kw := keyRewriteMeterStub{MemoryBackend: inner, prefix: "ns/"}
+	kwWrapped, _ := WrapBackend(kw, Meta{Provider: "custom"})
+	if _, _, err := kwWrapped.(objstore.RoutedGetWithETagBackend).GetWithETagRouted(ctx, "k"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("GetWithETagRouted on unopted wrapper err=%v, want errors.ErrUnsupported", err)
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredOver16MiBSigV4SHA256(t *testing.T) {
+	const segSize = (16 << 20) + 4096
+	segData := bytes.Repeat([]byte("M"), segSize)
+	wantSum := sha256.Sum256(segData)
+	wantSHA := hex.EncodeToString(wantSum[:])
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-16m"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	var (
+		mu         sync.Mutex
+		sawSegPut  bool
+		gotPayload string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			payloadHash := r.Header.Get("X-Amz-Content-Sha256")
+			if strings.Contains(r.URL.Path, "value-l255-000001.log") {
+				if payloadHash == "UNSIGNED-PAYLOAD" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				sum := sha256.Sum256(body)
+				if hex.EncodeToString(sum[:]) != payloadHash {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				sawSegPut = true
+				gotPayload = payloadHash
+				mu.Unlock()
+			} else {
+				_, _ = io.Copy(io.Discard, r.Body)
+			}
+			w.Header().Set("ETag", `"etag-ok"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	wrapped, _, err := NewProviderMeteredBackend(ProviderOptions{
+		Provider:        "custom",
+		Bucket:          "b",
+		Region:          "us-west-2",
+		EndpointURL:     srv.URL,
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewProviderMeteredBackend: %v", err)
+	}
+	var nested objstore.Backend = wrapped
+	for range 3 {
+		nested, _ = WrapBackend(nested, Meta{})
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, nested, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-16m",
+		Concurrency: 1,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawSegPut || gotPayload != wantSHA {
+		t.Fatalf("sawSegPut=%v gotPayload=%q wantSHA=%q", sawSegPut, gotPayload, wantSHA)
+	}
+}
+
+type vrOnlyRoutedGWE struct {
+	inner *objstore.MemoryBackend
+	calls int
+}
+
+func (b *vrOnlyRoutedGWE) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *vrOnlyRoutedGWE) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *vrOnlyRoutedGWE) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *vrOnlyRoutedGWE) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return objstore.RangeResponse{}, errors.ErrUnsupported
+}
+func (b *vrOnlyRoutedGWE) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *vrOnlyRoutedGWE) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	b.calls++
+	return b.inner.GetWithETag(ctx, key)
+}
+
+type vrOnlyRoutedStreamGWE struct {
+	inner *objstore.MemoryBackend
+	calls int
+}
+
+func (b *vrOnlyRoutedStreamGWE) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *vrOnlyRoutedStreamGWE) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *vrOnlyRoutedStreamGWE) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *vrOnlyRoutedStreamGWE) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (b *vrOnlyRoutedStreamGWE) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *vrOnlyRoutedStreamGWE) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	b.calls++
+	data, etag, err := b.inner.GetWithETag(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return io.NopCloser(bytes.NewReader(data)), etag, nil
+}
+
+func TestMeteredHTTP_BoundedStreamVerify(t *testing.T) {
+	segData := bytes.Repeat([]byte("S"), 64<<10)
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-http-stream")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		objects = map[string][]byte{segKey: segData}
+		overGET bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		mu.Lock()
+		b, ok := objects[key]
+		isOver := overGET
+		mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"etag-seg"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			objects[key] = body
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag-put"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", `"etag-seg"`)
+			if isOver && key == segKey {
+				// Return an oversized body without Content-Length so bounded streaming caps reads at expectedSize+1.
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(bytes.Repeat([]byte("X"), len(b)+32768))
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	wrapped, mb := WrapBackend(objstore.NewHTTPBackend(srv.URL, srv.Client(), nil), Meta{Provider: "custom"})
+	ctx := context.Background()
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-http-bounded",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"etag-seg"` {
+		t.Fatalf(`RemoteSegments=%+v, want ETag "etag-seg"`, m.RemoteSegments)
+	}
+	st := mb.Snapshot().Ops[OpGetWithETag]
+	if st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetWithETag = %+v, want Calls=1 BytesOut=%d", st, len(segData))
+	}
+
+	// Oversized streaming body must stop at expectedSize+1 and fail with ErrPreconditionFailed.
+	mu.Lock()
+	overGET = true
+	mu.Unlock()
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-http-bounded-over",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("oversized StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+	stOver := mb.Snapshot().Ops[OpGetWithETag]
+	if delta := stOver.BytesOut - st.BytesOut; delta != uint64(len(segData)+1) {
+		t.Fatalf("oversized streaming read metered %d bytes, want %d (expectedSize+1)", delta, len(segData)+1)
+	}
+}
+
+func TestMeteredCustomVR_IndependentRoutedETagInterfaces(t *testing.T) {
+	segData := []byte("independent-routed-etag-seg")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-independent")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	ctx := context.Background()
+
+	// (a) Inner implements only RoutedGetWithETagBackend (no GetWithETagBackend
+	// or streaming/range verifier): inventory-backed staging must reject
+	// buffered-only verification with ErrUnsupported without calling
+	// GetWithETagRouted, while meter still independently forwards
+	// RoutedGetWithETagBackend for non-inventory callers.
+	innerGWE := &vrOnlyRoutedGWE{inner: objstore.NewMemoryBackend()}
+	wantETag, err := innerGWE.inner.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed innerGWE: %v", err)
+	}
+	wGWE, mbGWE := WrapBackend(innerGWE, Meta{Provider: "custom"})
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wGWE, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-routed-gwe-only",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot(vrOnlyRoutedGWE) err=%v, want ErrUnsupported", err)
+	}
+	if innerGWE.calls != 0 {
+		t.Fatalf("vrOnlyRoutedGWE buffered calls=%d during inventory verify, want 0", innerGWE.calls)
+	}
+	rgwe, ok := wGWE.(objstore.RoutedGetWithETagBackend)
+	if !ok {
+		t.Fatalf("wrapped vrOnlyRoutedGWE does not expose RoutedGetWithETagBackend")
+	}
+	gotData, gotETag, err := rgwe.GetWithETagRouted(ctx, segKey)
+	if err != nil || !bytes.Equal(gotData, segData) || gotETag != wantETag {
+		t.Fatalf("GetWithETagRouted got=(len=%d, %q, %v), want (len=%d, %q, nil)", len(gotData), gotETag, err, len(segData), wantETag)
+	}
+	if innerGWE.calls != 1 {
+		t.Fatalf("vrOnlyRoutedGWE calls=%d, want 1", innerGWE.calls)
+	}
+	if st := mbGWE.Snapshot().Ops[OpGetWithETag]; st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
+		t.Fatalf("vrOnlyRoutedGWE OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
+	}
+
+	// (b) Inner implements only RoutedStreamGetWithETagBackend (no GetWithETagBackend).
+	innerStream := &vrOnlyRoutedStreamGWE{inner: objstore.NewMemoryBackend()}
+	wantStreamETag, err := innerStream.inner.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed innerStream: %v", err)
+	}
+	wStream, mbStream := WrapBackend(innerStream, Meta{Provider: "custom"})
+	mStream, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wStream, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-routed-stream-only",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot(vrOnlyRoutedStreamGWE): %v", err)
+	}
+	if innerStream.calls != 1 || len(mStream.RemoteSegments) != 1 || mStream.RemoteSegments[0].ETag != wantStreamETag {
+		t.Fatalf("vrOnlyRoutedStreamGWE calls=%d segs=%+v wantETag=%q", innerStream.calls, mStream.RemoteSegments, wantStreamETag)
+	}
+	if st := mbStream.Snapshot().Ops[OpGetWithETag]; st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
+		t.Fatalf("vrOnlyRoutedStreamGWE OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
+	}
+}
+
+func TestMeteredFS_BoundedStreamVerify(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrKea: metered *FSBackend streams verification via
+	// FSBackend.OpenGetWithETag without buffering the full file in memory.
+	segData := bytes.Repeat([]byte("F"), 64<<10)
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-fs-stream")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	wantETag, err := fsb.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed fsb: %v", err)
+	}
+	wrapped, mb := WrapBackend(fsb, Meta{Provider: "fs"})
+	var fsStreamCalls atomic.Int64
+	testOpenFSStreamHook = func() { fsStreamCalls.Add(1) }
+	defer func() { testOpenFSStreamHook = nil }()
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fs-bounded",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q", m.RemoteSegments, wantETag)
+	}
+	if got := fsStreamCalls.Load(); got != 1 {
+		t.Fatalf("expected FSBackend.OpenGetWithETag streaming path to execute once, got %d", got)
+	}
+	st := mb.Snapshot().Ops[OpGetWithETag]
+	if st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
+	}
+	if statSt := mb.Snapshot().Ops[OpStat]; statSt.Calls != 0 {
+		t.Fatalf("expected 0 redundant OpStat calls for FS single-pass verify, got %+v", statSt)
+	}
+
+	// Verify OpenGetWithETagRouted returns a stream that reports ErrPreconditionFailed
+	// on content mismatch without buffering past expectedSize.
+	badData := bytes.Repeat([]byte("B"), len(segData))
+	if err := fsb.Put(ctx, segKey, badData, "application/octet-stream"); err != nil {
+		t.Fatalf("overwrite fsb: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fs-bounded-bad",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("mismatch StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+	if got := fsStreamCalls.Load(); got != 2 {
+		t.Fatalf("expected FSBackend single-pass verify path on mismatch verify, got %d calls", got)
+	}
+
+	// Oversized file must fail before reading a single byte (BytesOut delta == 0).
+	beforeOver := mb.Snapshot().Ops[OpGetWithETag].BytesOut
+	if err := fsb.Put(ctx, segKey, bytes.Repeat([]byte("X"), len(segData)+4096), "application/octet-stream"); err != nil {
+		t.Fatalf("overwrite oversized fsb: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fs-bounded-over",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("oversized StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+	if delta := mb.Snapshot().Ops[OpGetWithETag].BytesOut - beforeOver; delta != 0 {
+		t.Fatalf("oversized FS verify read %d bytes, want 0", delta)
+	}
+}
+
+type opaqueFailoverNonVR struct {
+	*objstore.FailoverBackend
+}
+
+type nonVRMeterPrimary struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *nonVRMeterPrimary) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *nonVRMeterPrimary) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *nonVRMeterPrimary) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (b *nonVRMeterPrimary) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *nonVRMeterPrimary) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *nonVRMeterPrimary) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestMeteredOpaqueEmbeddedFailoverNonVRPrimary(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JsVfF: meter.WrapBackend around an opaque wrapper
+	// embedding *FailoverBackend over a non-VerifiedRangeBackend primary must
+	// still detect PrimarySupportsVerifiedRange()==false and return ErrUnsupported.
+	segData := []byte("metered-opaque-fb-non-vr")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-opaque-fb")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	fb, err := objstore.NewFailoverBackend(&nonVRMeterPrimary{inner: objstore.NewMemoryBackend()}, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, _ := WrapBackend(opaqueFailoverNonVR{FailoverBackend: fb}, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-opaque-fb",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want errors.ErrUnsupported", err)
+	}
+}
+
+type keyRewriteFSMeterWrapper struct {
+	*objstore.FSBackend
+	prefix string
+}
+
+func (w keyRewriteFSMeterWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.FSBackend.PutIfAbsent(ctx, w.prefix+key, data, contentType)
+}
+func (w keyRewriteFSMeterWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.FSBackend.Stat(ctx, w.prefix+key)
+}
+func (w keyRewriteFSMeterWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.FSBackend.Get(ctx, w.prefix+key)
+}
+func (w keyRewriteFSMeterWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.FSBackend.GetWithETag(ctx, w.prefix+key)
+}
+func (w keyRewriteFSMeterWrapper) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.FSBackend.OpenGetWithETag(ctx, w.prefix+key)
+}
+
+func TestMeteredKeyRewriteFSWrapper_DoesNotPromoteSinglePass(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JsdsL: meter.WrapBackend around a wrapper embedding
+	// *FSBackend must NOT promote VerifyObjectSHA256 to bypass key translation.
+	segData := []byte("metered-fs-key-rewrite-segment")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-fs-key-rewrite")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	wantETag, err := fsb.PutIfAbsent(ctx, "ns/"+segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed translated key: %v", err)
+	}
+	if err := fsb.Put(ctx, segKey, bytes.Repeat([]byte("X"), len(segData)), "application/octet-stream"); err != nil {
+		t.Fatalf("seed decoy: %v", err)
+	}
+	wrapped, _ := WrapBackend(keyRewriteFSMeterWrapper{FSBackend: fsb, prefix: "ns/"}, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-fs-key-rewrite",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q", m.RemoteSegments, wantETag)
+	}
+}
+
+func TestMeteredFS_OpenGetWithETag_ImmutableAfterSourceMutation(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	orig := []byte("metered-orig-immutable-bytes")
+	mutated := []byte("metered-mutated-other--bytes")
+	wantETag, err := fsb.PutIfAbsent(ctx, "seg.log", orig, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("PutIfAbsent: %v", err)
+	}
+	wrapped, _ := WrapBackend(fsb, Meta{Provider: "fs"})
+	rc, gotETag, err := wrapped.(objstore.RoutedStreamGetWithETagBackend).OpenGetWithETagRouted(ctx, "seg.log")
+	if err != nil {
+		t.Fatalf("OpenGetWithETagRouted: %v", err)
+	}
+	if gotETag != wantETag {
+		_ = rc.Close()
+		t.Fatalf("gotETag=%q, want %q", gotETag, wantETag)
+	}
+	if err := fsb.Put(ctx, "seg.log", mutated, "application/octet-stream"); err != nil {
+		_ = rc.Close()
+		t.Fatalf("overwrite source: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, orig) {
+		t.Fatalf("got=%q, want original %q", got, orig)
+	}
+}
+
+func TestMeteredHTTP_MetaZstdEncodingAllowedSegmentRejected(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JwrEr: metered *HTTPBackend also allows raw
+	// Content-Encoding: zstd for meta.tar.zst retries while rejecting it on
+	// range-backed segments.
+	segData := []byte("metered-seg-reject-zstd")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("metered-idx-meta-zstd")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		objects = make(map[string][]byte)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			sum := sha256.Sum256(b)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			sum := sha256.Sum256(b)
+			objects[key] = b
+			w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			sum := sha256.Sum256(b)
+			w.Header().Set("Content-Encoding", "zstd")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	wrapped, _ := WrapBackend(objstore.NewHTTPBackend(srv.URL, srv.Client(), nil), Meta{Provider: "custom"})
+	ctx := context.Background()
+	metaOpts := objstore.PublishOptions{SnapshotID: "snap-metered-meta-zstd", Concurrency: 1}
+	m1, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, metaOpts)
+	if err != nil {
+		t.Fatalf("first metered meta StageIncrementalSnapshot: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, metaOpts)
+	if err != nil {
+		t.Fatalf("retry metered meta StageIncrementalSnapshot (raw zstd): %v", err)
+	}
+	if m1.MetaSHA256 != m2.MetaSHA256 {
+		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
+	}
+
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	objects[segKey] = segData
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-seg-zstd-reject",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("metered StageIncrementalSnapshot(segment zstd) err=%v, want ErrRemoteSnapshotStale", err)
+	}
+}
+
+type condNoStreamRoutedStub struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *condNoStreamRoutedStub) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *condNoStreamRoutedStub) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *condNoStreamRoutedStub) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (b *condNoStreamRoutedStub) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *condNoStreamRoutedStub) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *condNoStreamRoutedStub) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *condNoStreamRoutedStub) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.inner.GetWithETag(ctx, key)
+}
+
+func TestDoubleWrappedMeter_UnsupportedStreamDoesNotRecordError(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrlUn: double-wrapped WrapBackend around a non-streaming
+	// backend must NOT record ErrUnsupported from the inner OpenGetWithETagRouted
+	// probe as a failed OpGetWithETag.
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-double-wrap"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	innerWrapped, innerMB := WrapBackend(&condNoStreamRoutedStub{inner: objstore.NewMemoryBackend()}, Meta{Provider: "custom"})
+	outerWrapped, outerMB := WrapBackend(innerWrapped, Meta{Provider: "custom"})
+	ctx := context.Background()
+	opts := objstore.PublishOptions{SnapshotID: "snap-double-wrap", Concurrency: 1}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, outerWrapped, "pfx", nil, opts); err != nil {
+		t.Fatalf("first StageIncrementalSnapshot: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, outerWrapped, "pfx", nil, opts); err != nil {
+		t.Fatalf("retry StageIncrementalSnapshot: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		st   OpStats
+	}{
+		{"inner", innerMB.Snapshot().Ops[OpGetWithETag]},
+		{"outer", outerMB.Snapshot().Ops[OpGetWithETag]},
+	} {
+		if tc.st.Calls != 1 || tc.st.Errors != 0 {
+			t.Fatalf("%s OpGetWithETag = %+v, want Calls=1 Errors=0", tc.name, tc.st)
+		}
+	}
+}
+
+func TestMeteredMemory_BoundedStreamVerify(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrurU: metered *MemoryBackend streams verification via
+	// MemoryBackend.OpenGetWithETag without cloning the stored byte slice.
+	segData := bytes.Repeat([]byte("M"), 64<<10)
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-mem-stream")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	mem := objstore.NewMemoryBackend()
+	ctx := context.Background()
+	wantETag, err := mem.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed mem: %v", err)
+	}
+	wrapped, mb := WrapBackend(mem, Meta{Provider: "mem"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-mem-bounded",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q", m.RemoteSegments, wantETag)
+	}
+	st := mb.Snapshot().Ops[OpGetWithETag]
+	if st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredHTTPFullGETOmitsETagUsesRoutedRange(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jy-_5: metered *HTTPBackend must retry with bounded
+	// verified ranges via RoutedVerifiedRangeBackend when full GET omits its
+	// ETag, pinning the 206 strong ETag and metering OpGetRangeVerified.
+	segData := []byte("metered-http-range-etag-fallback")
+	sum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(sum[:])
+	idxData := []byte("idx-metered-http-range-fb")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	segKey := "/pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	var (
+		mu         sync.Mutex
+		objects    = map[string][]byte{segKey: segData}
+		rangeCalls int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			data, ok := objects[r.URL.Path]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+			w.Header().Set("ETag", `"head-must-not-be-used"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			objects[r.URL.Path] = body
+			w.Header().Set("ETag", `"meta-ok"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			data, ok := objects[r.URL.Path]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				rangeCalls++
+				w.Header().Set("ETag", `"strong-metered"`)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(data)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	wrapped, mb := WrapBackend(hb, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-http-range-fb",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-metered"` {
+		t.Fatalf("RemoteSegments=%+v, want ETag \"strong-metered\"", m.RemoteSegments)
+	}
+	if rangeCalls != 1 {
+		t.Fatalf("rangeCalls=%d, want 1", rangeCalls)
+	}
+	if got := mb.Snapshot().Ops[OpGetRangeVerified]; got.Calls != 1 || got.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetRangeVerified=%+v, want Calls=1 BytesOut=%d", got, len(segData))
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredFailoverNonVRPrimaryRejected(t *testing.T) {
+	// Cross-file check: meter.WrapBackend over a *FailoverBackend whose primary
+	// lacks VerifiedRangeBackend must still be rejected by inventory-backed
+	// staging because capVerifiedRange.ForwardsVerifiedRange() reports true.
+	segData := []byte("metered-fb-non-vr-segment")
+	sum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(sum[:])
+	idxData := []byte("idx-metered-fb-non-vr")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	primary := &nonVRMeterPrimary{inner: objstore.NewMemoryBackend()}
+	fb, err := objstore.NewFailoverBackend(primary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, _ := WrapBackend(fb, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-fb-nonvr",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want errors.ErrUnsupported", err)
+	}
+}
+
+type selfVerifyingWeakFullMeterInner struct {
+	inner      *objstore.MemoryBackend
+	rangeCalls int
+}
+
+func (b *selfVerifyingWeakFullMeterInner) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *selfVerifyingWeakFullMeterInner) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *selfVerifyingWeakFullMeterInner) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *selfVerifyingWeakFullMeterInner) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	meta, err := b.inner.Stat(ctx, key)
+	meta.ETag = ""
+	return meta, err
+}
+func (b *selfVerifyingWeakFullMeterInner) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	data, _, err := b.inner.GetWithETag(ctx, key)
+	return data, `W/"weak"`, err
+}
+func (b *selfVerifyingWeakFullMeterInner) SelfVerifiesRange() bool { return true }
+func (b *selfVerifyingWeakFullMeterInner) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	b.rangeCalls++
+	rr, err := b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	if err == nil {
+		rr.ETag = `"strong-metered-sv"`
+	}
+	return rr, err
+}
+
+func TestStageIncrementalSnapshot_MeteredSelfVerifyingWeakFullUsesRange(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J07Xq: meter.WrapBackend over a SelfVerifyingRangeBackend
+	// whose routed full read returns a weak ETag must forward
+	// getRangeVerifiedRouted to GetRangeVerified and match unmetered staging.
+	ctx := context.Background()
+	segData := []byte("metered-self-verifying-weak-full")
+	sum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(sum[:])
+	idxData := []byte("idx-metered-sv-weak")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inner := &selfVerifyingWeakFullMeterInner{inner: objstore.NewMemoryBackend()}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	if err := inner.Put(ctx, segKey, segData, ""); err != nil {
+		t.Fatalf("seed seg: %v", err)
+	}
+	wrapped, mb := WrapBackend(inner, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-sv-weak",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-metered-sv"` || inner.rangeCalls != 1 {
+		t.Fatalf("RemoteSegments=%+v rangeCalls=%d, want ETag \"strong-metered-sv\" and rangeCalls=1", m.RemoteSegments, inner.rangeCalls)
+	}
+	if got := mb.Snapshot().Ops[OpGetRangeVerified]; got.Calls != 1 || got.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetRangeVerified=%+v, want Calls=1 BytesOut=%d", got, len(segData))
+	}
+}
+
+type routedUnsupSVFallbackInner struct {
+	selfVerifyingWeakFullMeterInner
+}
+
+func (b *routedUnsupSVFallbackInner) GetRangeVerifiedRouted(context.Context, string, int64, int64, int64, string) (objstore.RangeResponse, error) {
+	return objstore.RangeResponse{}, errors.ErrUnsupported
+}
+
+func TestStageIncrementalSnapshot_MeteredRoutedRangeUnsupFallsBackToSV(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J2w3G: when GetRangeVerifiedRouted returns ErrUnsupported,
+	// MeteredBackend.getRangeVerifiedRouted falls through to
+	// SelfVerifyingRangeBackend.GetRangeVerified.
+	ctx := context.Background()
+	segData := []byte("metered-routed-unsup-sv-fallback")
+	sum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(sum[:])
+	idxData := []byte("idx-metered-routed-unsup-sv")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inner := &routedUnsupSVFallbackInner{
+		selfVerifyingWeakFullMeterInner: selfVerifyingWeakFullMeterInner{inner: objstore.NewMemoryBackend()},
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	if err := inner.Put(ctx, segKey, segData, ""); err != nil {
+		t.Fatalf("seed seg: %v", err)
+	}
+	wrapped, mb := WrapBackend(inner, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-routed-unsup-sv",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-metered-sv"` || inner.rangeCalls != 1 {
+		t.Fatalf("RemoteSegments=%+v rangeCalls=%d, want ETag \"strong-metered-sv\" and rangeCalls=1", m.RemoteSegments, inner.rangeCalls)
+	}
+	if got := mb.Snapshot().Ops[OpGetRangeVerified]; got.Calls != 1 || got.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetRangeVerified=%+v, want Calls=1 BytesOut=%d", got, len(segData))
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredHTTPStaleHeadUsesStreamGET(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J3PSl: metered HTTP backend recovers when HEAD returns a
+	// stale size while streaming GET serves the exact committed object.
+	ctx := context.Background()
+	segData := []byte("metered-http-stale-head-payload")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-http-stale-head")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	var headCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			if strings.HasSuffix(r.URL.Path, segKey) && r.Header.Get("If-None-Match") == "*" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			w.Header().Set("ETag", `"put-ok"`)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodHead:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				n := headCalls.Add(1)
+				if n == 1 {
+					// Pre-upload existence check misses so PutIfAbsent runs and hits 412.
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				// Any HEAD during post-conflict verify returns a stale mismatched size.
+				w.Header().Set("Content-Length", strconv.Itoa(len(segData)+123))
+				w.Header().Set("ETag", `"stale-head"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(segData)))
+				w.Header().Set("ETag", `"strong-stream-ok"`)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(segData)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	wrapped, _ := WrapBackend(hb, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-stale-head",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-stream-ok"` {
+		t.Fatalf("RemoteSegments=%+v, want ETag \"strong-stream-ok\"", m.RemoteSegments)
+	}
+	if headCalls.Load() != 0 {
+		t.Fatalf("expected metered HTTP single-pass GET verification with zero HEAD calls, got headCalls=%d", headCalls.Load())
+	}
+}
+
+func TestPublishManifestConditional_MeteredFailoverHTTPMissingETagRecovers(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J4q7m: meter.WrapBackend(&FailoverBackend{Primary: hb})
+	// passes resolved authBackend into recoverCommittedPointerETag so a primary
+	// HTTP conditional PUT committing without an ETag recovers cleanly.
+	ctx := context.Background()
+	var mu sync.Mutex
+	objs := map[string][]byte{}
+	etags := map[string]string{}
+	seq := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objs[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			if want := r.Header.Get("If-Match"); want != "" {
+				if cur, exists := etags[key]; !exists || cur != want {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			seq++
+			objs[key] = body
+			etags[key] = fmt.Sprintf(`"strong-http-%d"`, seq)
+			// Deliberately omit ETag on successful conditional PUT.
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			mu.Lock()
+			data, exists := objs[key]
+			etag := etags[key]
+			mu.Unlock()
+			if !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	fb, err := objstore.NewFailoverBackend(hb, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, _ := WrapBackend(fb, Meta{Provider: "custom"})
+	cond, ok := wrapped.(objstore.ConditionalBackend)
+	if !ok {
+		t.Fatalf("wrapped metered failover does not implement ConditionalBackend")
+	}
+	sum1 := sha256.Sum256([]byte("mf-meta-1"))
+	m1 := &objstore.SnapshotManifest{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-mf-http-1",
+		MetaFile:      "snapshots/snap-mf-http-1/meta.tar.zst",
+		MetaSHA256:    hex.EncodeToString(sum1[:]),
+		MetaBytes:     int64(len("mf-meta-1")),
+	}
+	etag1, err := objstore.PublishManifestConditional(ctx, cond, "pfx", m1, "")
+	if err != nil || etag1 == "" || strings.HasPrefix(etag1, "W/") {
+		t.Fatalf("initial PublishManifestConditional got=(%q, %v), want strong ETag", etag1, err)
+	}
+	sum2 := sha256.Sum256([]byte("mf-meta-2"))
+	m2 := &objstore.SnapshotManifest{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-mf-http-2",
+		MetaFile:      "snapshots/snap-mf-http-2/meta.tar.zst",
+		MetaSHA256:    hex.EncodeToString(sum2[:]),
+		MetaBytes:     int64(len("mf-meta-2")),
+	}
+	etag2, err := objstore.PublishManifestConditional(ctx, cond, "pfx", m2, etag1)
+	if err != nil || etag2 == "" || strings.HasPrefix(etag2, "W/") {
+		t.Fatalf("fenced PublishManifestConditional got=(%q, %v), want strong ETag", etag2, err)
+	}
+}
+
+type countGetBodyTransport struct {
+	base      http.RoundTripper
+	getBodies atomic.Int64
+	getReads  atomic.Int64
+	getBytes  atomic.Int64
+}
+
+func (t *countGetBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || req.Method != http.MethodGet || resp.Body == nil {
+		return resp, err
+	}
+	t.getBodies.Add(1)
+	resp.Body = &trackingCountBody{rc: resp.Body, reads: &t.getReads, bytes: &t.getBytes}
+	return resp, nil
+}
+
+type trackingCountBody struct {
+	rc    io.ReadCloser
+	reads *atomic.Int64
+	bytes *atomic.Int64
+}
+
+func (b *trackingCountBody) Read(p []byte) (int, error) {
+	b.reads.Add(1)
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.bytes.Add(int64(n))
+	}
+	return n, err
+}
+
+func (b *trackingCountBody) Close() error { return b.rc.Close() }
+
+func TestStageIncrementalSnapshot_MeteredHTTPContentLengthMismatchSkipsBodyRead(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J_IyD: metered *HTTPBackend rejects a Content-Length
+	// mismatch from the GET headers without reading the response body, and
+	// reports 0 body bytes read to the meter.
+	ctx := context.Background()
+	segData := []byte("metered-http-cl-mismatch")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-http-cl-mismatch")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	body := bytes.Repeat([]byte("X"), len(segData)+4096)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			if strings.HasSuffix(r.URL.Path, segKey) && r.Header.Get("If-None-Match") == "*" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			w.Header().Set("ETag", `"put-ok"`)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				w.Header().Set("ETag", `"wrong-size"`)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(body)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	tr := &countGetBodyTransport{base: srv.Client().Transport}
+	if tr.base == nil {
+		tr.base = http.DefaultTransport
+	}
+	client := &http.Client{Transport: tr}
+	hb := objstore.NewHTTPBackend(srv.URL, client, nil)
+	wrapped, mb := WrapBackend(hb, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	_, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-cl-mismatch",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+	if tr.getBodies.Load() != 1 || tr.getReads.Load() != 0 || tr.getBytes.Load() != 0 {
+		t.Fatalf("GET body tracking bodies=%d reads=%d bytes=%d, want (1, 0, 0)", tr.getBodies.Load(), tr.getReads.Load(), tr.getBytes.Load())
+	}
+	if got := mb.Snapshot().Ops[OpGetWithETag]; got.Calls != 1 || got.BytesOut != 0 || got.Errors != 1 {
+		t.Fatalf("OpGetWithETag=%+v, want Calls=1 BytesOut=0 Errors=1", got)
+	}
+}
+
+func TestMeter_ConditionalPutMissingETagCountsUploadedBytes(t *testing.T) {
+	// Cross-file meter.go:946/957/1256: PutIfAbsent, PutIfMatch, and
+	// PutReaderIfAbsent count uploaded bytes when HTTP conditional PUT commits
+	// without a strong ETag (ErrConditionalPutMissingETag), while still
+	// preserving the error metric and counting 0 bytes on 412 rejections.
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasSuffix(r.URL.Path, "/reject") {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/weak") {
+			w.Header().Set("ETag", `W/"weak"`)
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	wrapped, mb := WrapBackend(hb, Meta{Provider: "custom"})
+	cond := wrapped.(objstore.ConditionalBackend)
+	csp := wrapped.(objstore.ConditionalStreamingPutBackend)
+
+	p1 := []byte("put-if-absent-missing")
+	p2 := []byte("put-if-match-weak")
+	p3 := []byte("put-reader-if-absent-missing")
+	pRej := []byte("rejected-412")
+
+	if _, err := cond.PutIfAbsent(ctx, "a", p1, "application/octet-stream"); !errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+		t.Fatalf("PutIfAbsent err=%v, want ErrConditionalPutMissingETag", err)
+	}
+	if _, err := cond.PutIfAbsent(ctx, "reject", pRej, "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutIfAbsent reject err=%v, want ErrPreconditionFailed", err)
+	}
+	if _, err := cond.PutIfMatch(ctx, "weak", p2, "application/octet-stream", `"prev"`); !errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+		t.Fatalf("PutIfMatch err=%v, want ErrConditionalPutMissingETag", err)
+	}
+	if _, err := cond.PutIfMatch(ctx, "reject", pRej, "application/octet-stream", `"prev"`); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutIfMatch reject err=%v, want ErrPreconditionFailed", err)
+	}
+	if _, err := csp.PutReaderIfAbsent(ctx, "c", bytes.NewReader(p3), int64(len(p3)), "application/octet-stream"); !errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+		t.Fatalf("PutReaderIfAbsent err=%v, want ErrConditionalPutMissingETag", err)
+	}
+	if _, err := csp.PutReaderIfAbsent(ctx, "reject", bytes.NewReader(pRej), int64(len(pRej)), "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutReaderIfAbsent reject err=%v, want ErrPreconditionFailed", err)
+	}
+
+	snap := mb.Snapshot()
+	if got := snap.Ops[OpPutIfAbsent]; got.Calls != 2 || got.Errors != 2 || got.BytesIn != uint64(len(p1)) {
+		t.Fatalf("OpPutIfAbsent=%+v, want Calls=2 Errors=2 BytesIn=%d", got, len(p1))
+	}
+	if got := snap.Ops[OpPutIfMatch]; got.Calls != 2 || got.Errors != 2 || got.BytesIn != uint64(len(p2)) {
+		t.Fatalf("OpPutIfMatch=%+v, want Calls=2 Errors=2 BytesIn=%d", got, len(p2))
+	}
+	if got := snap.Ops[OpPutReaderIfAbsent]; got.Calls != 2 || got.Errors != 2 || got.BytesIn != uint64(len(p3)) {
+		t.Fatalf("OpPutReaderIfAbsent=%+v, want Calls=2 Errors=2 BytesIn=%d", got, len(p3))
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredHTTPGet403Head404UploadsConditionally(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KAs8D: when metered HTTP GET returns 403 (non-404 request
+	// error, not mismatch or cancellation), StageIncrementalSnapshot falls back
+	// to HEAD; if HEAD returns 404, conditional PUT proceeds and succeeds.
+	ctx := context.Background()
+	segData := []byte("metered-http-get403-head404")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-http-get403-head404")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	var headCalls, putCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodHead:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				headCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				putCalls.Add(1)
+				w.Header().Set("ETag", `"created-after-head404"`)
+			} else {
+				w.Header().Set("ETag", `"meta-created"`)
+			}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	wrapped, _ := WrapBackend(hb, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-get403-head404",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if headCalls.Load() != 1 || putCalls.Load() != 1 {
+		t.Fatalf("headCalls=%d putCalls=%d, want (1, 1)", headCalls.Load(), putCalls.Load())
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"created-after-head404"` {
+		t.Fatalf("RemoteSegments=%+v, want ETag \"created-after-head404\"", m.RemoteSegments)
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredMemoryBackendExistingEmptyObject(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KEvIW: verify metered *MemoryBackend also deduplicates
+	// an existing zero-byte object cleanly via OpenGetWithETagRouted.
+	ctx := context.Background()
+	idxData := []byte("idx-empty-seg-metered-mem")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	emptySum := sha256.Sum256(nil)
+	emptySHA := hex.EncodeToString(emptySum[:])
+	segKey := "pfx/objects/" + emptySHA[:2] + "/" + emptySHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), nil, 0o644); err != nil {
+		t.Fatalf("WriteFile empty seg: %v", err)
+	}
+
+	mem := objstore.NewMemoryBackend()
+	wantETag, err := mem.PutIfAbsent(ctx, segKey, nil, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed empty object: %v", err)
+	}
+	wrapped, _ := WrapBackend(mem, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: 0, SHA256: emptySHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-empty-metered-mem",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].Bytes != 0 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want 0-byte segment with ETag %q", m.RemoteSegments, wantETag)
+	}
+}
+
+type countingGETBody struct {
+	rc   io.ReadCloser
+	read *atomic.Int64
+}
+
+func (c *countingGETBody) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.read.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingGETBody) Close() error { return c.rc.Close() }
+
+type countingGETTransport struct {
+	base     http.RoundTripper
+	getBytes atomic.Int64
+}
+
+func (t *countingGETTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || req.Method != http.MethodGet || resp.StatusCode != http.StatusOK {
+		return resp, err
+	}
+	if strings.HasSuffix(req.URL.Path, "/manifest.json") && !strings.Contains(req.URL.Path, "/snapshots/") {
+		resp.Body = &countingGETBody{rc: resp.Body, read: &t.getBytes}
+	}
+	return resp, nil
+}
+
+func TestPublishManifestConditional_MeteredHTTPMissingETagUsesBoundedStream(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu       sync.Mutex
+		stored   = map[string][]byte{}
+		oversize atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			stored[key] = body
+			mu.Unlock()
+			// Commit 201 without ETag header to trigger pointer ETag recovery.
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			mu.Lock()
+			raw, ok := stored[key]
+			data := append([]byte(nil), raw...)
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if oversize.Load() && strings.HasSuffix(key, "/manifest.json") && !strings.Contains(key, "/snapshots/") {
+				data = append(data, bytes.Repeat([]byte("x"), 1<<20)...)
+			}
+			w.Header().Set("ETag", `"recovered-strong"`)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	rt := &countingGETTransport{base: srv.Client().Transport}
+	client := &http.Client{Transport: rt}
+	hb := objstore.NewHTTPBackend(srv.URL, client, nil)
+	wrapped, mb := WrapBackend(hb, Meta{Provider: "custom"})
+
+	sum := sha256.Sum256([]byte("meta"))
+	m := &objstore.SnapshotManifest{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-bounded-recover",
+		CreatedAtUTC:  time.Now().UTC().Format(time.RFC3339),
+		MetaFile:      "snapshots/snap-bounded-recover/meta.tar.zst",
+		MetaSHA256:    hex.EncodeToString(sum[:]),
+		MetaBytes:     int64(len("meta")),
+	}
+	cb := wrapped.(objstore.ConditionalBackend)
+	gotETag, err := objstore.PublishManifestConditional(ctx, cb, "pfx", m, "")
+	if err != nil {
+		t.Fatalf("PublishManifestConditional exact match: %v", err)
+	}
+	if gotETag != `"recovered-strong"` {
+		t.Fatalf("gotETag=%q, want \"recovered-strong\"", gotETag)
+	}
+	mu.Lock()
+	exactLen := int64(len(stored["pfx/"+objstore.DefaultManifestFileName]))
+	mu.Unlock()
+	if got := rt.getBytes.Load(); got != exactLen {
+		t.Fatalf("exact GET bytes read=%d, want %d", got, exactLen)
+	}
+
+	// Oversized GET response must stop at exactLen+1 bytes via OpenGetWithETagRouted
+	// instead of buffering the full 1 MiB body via GetWithETagRouted.
+	oversize.Store(true)
+	rt.getBytes.Store(0)
+	beforeOut := mb.Snapshot().Ops[OpGetWithETag].BytesOut
+	if _, err := objstore.PublishManifestConditional(ctx, cb, "pfx2", m, ""); err == nil {
+		t.Fatalf("expected oversized recovery response to fail")
+	}
+	if got := rt.getBytes.Load(); got > exactLen+1 {
+		t.Fatalf("oversized GET read %d bytes, want <= %d (bounded stream)", got, exactLen+1)
+	}
+	if delta := mb.Snapshot().Ops[OpGetWithETag].BytesOut - beforeOut; delta > uint64(exactLen+1) {
+		t.Fatalf("metered BytesOut delta=%d, want <= %d", delta, exactLen+1)
+	}
+}
+
+type casOnlyNoGWEBackend struct {
+	*minimalStubBackend
+}
+
+func (b *casOnlyNoGWEBackend) Delete(_ context.Context, key string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.data, key)
+	return nil
+}
+
+func (b *casOnlyNoGWEBackend) List(_ context.Context, prefix, _ string, _ int) (objstore.ListPage, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var objs []objstore.ObjectEntry
+	for k, v := range b.data {
+		if strings.HasPrefix(k, prefix) {
+			objs = append(objs, objstore.ObjectEntry{Key: k, Size: int64(len(v))})
+		}
+	}
+	return objstore.ListPage{Objects: objs}, nil
+}
+
+func (b *casOnlyNoGWEBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	if err := b.Put(ctx, key, data, contentType); err != nil {
+		return "", err
+	}
+	return `"etag-1"`, nil
+}
+
+func (b *casOnlyNoGWEBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, _ string) (string, error) {
+	if err := b.Put(ctx, key, data, contentType); err != nil {
+		return "", err
+	}
+	return `"etag-2"`, nil
+}
+
+func TestGarbageCollectRemote_MeteredCASOnlyAllowUnfenced(t *testing.T) {
+	ctx := context.Background()
+	raw := &casOnlyNoGWEBackend{minimalStubBackend: &minimalStubBackend{data: map[string][]byte{}}}
+	sum := sha256.Sum256([]byte("live-meta"))
+	live := &objstore.SnapshotManifest{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-live",
+		CreatedAtUTC:  time.Now().UTC().Format(time.RFC3339),
+		MetaFile:      "snapshots/snap-live/meta.tar.zst",
+		MetaSHA256:    hex.EncodeToString(sum[:]),
+		MetaBytes:     int64(len("live-meta")),
+	}
+	liveJSON, err := json.Marshal(live)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	raw.data["pfx/"+objstore.DefaultManifestFileName] = liveJSON
+
+	wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+	if _, err := objstore.GarbageCollectRemote(ctx, wrapped, "pfx", objstore.GCOptions{
+		DryRun:        false,
+		AllowUnfenced: false,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("AllowUnfenced=false err=%v, want ErrUnsupported", err)
+	}
+	if _, err := objstore.GarbageCollectRemote(ctx, wrapped, "pfx", objstore.GCOptions{
+		DryRun:        false,
+		AllowUnfenced: true,
+	}); err != nil {
+		t.Fatalf("AllowUnfenced=true err=%v, want nil", err)
+	}
+}
+
+type routedOnlyCSPBackend struct {
+	mu               sync.Mutex
+	data             map[string][]byte
+	routedStreamHits atomic.Int64
+	putIfAbsentHits  atomic.Int64
+}
+
+func (b *routedOnlyCSPBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data[key] = append([]byte(nil), data...)
+	return nil
+}
+
+func (b *routedOnlyCSPBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (b *routedOnlyCSPBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), v[offset:offset+length]...), nil
+}
+
+func (b *routedOnlyCSPBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	sum := sha256.Sum256(v)
+	return objstore.ObjectMeta{Size: int64(len(v)), ETag: `"` + hex.EncodeToString(sum[:]) + `"`}, nil
+}
+
+func (b *routedOnlyCSPBackend) PutIfAbsent(_ context.Context, key string, data []byte, _ string) (string, error) {
+	b.putIfAbsentHits.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+
+func (b *routedOnlyCSPBackend) PutIfMatch(_ context.Context, key string, data []byte, _, expectedETag string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur, exists := b.data[key]
+	if !exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	curSum := sha256.Sum256(cur)
+	if `"`+hex.EncodeToString(curSum[:])+`"` != expectedETag {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+
+func (b *routedOnlyCSPBackend) PutReaderIfAbsentRouted(_ context.Context, key string, r io.Reader, _ int64, _ string) (string, error) {
+	b.routedStreamHits.Add(1)
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = raw
+	sum := sha256.Sum256(raw)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+
+func TestStageIncrementalSnapshot_MeteredRoutedOnlyConditionalStreamingPut(t *testing.T) {
+	ctx := context.Background()
+	raw := &routedOnlyCSPBackend{data: map[string][]byte{}}
+	wrapped, mb := WrapBackend(raw, Meta{Provider: "custom"})
+
+	segData := []byte("routed-only-conditional-streaming-put-payload")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-rcsp"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-rcsp",
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].Bytes != int64(len(segData)) {
+		t.Fatalf("unexpected RemoteSegments=%+v", m.RemoteSegments)
+	}
+	if raw.routedStreamHits.Load() != 1 {
+		t.Fatalf("routedStreamHits=%d, want 1", raw.routedStreamHits.Load())
+	}
+	st := mb.Snapshot().Ops[OpPutReaderIfAbsent]
+	if st.Calls != 1 || st.BytesIn != uint64(len(segData)) || st.Errors != 0 {
+		t.Fatalf("OpPutReaderIfAbsent=%+v, want Calls=1 BytesIn=%d Errors=0", st, len(segData))
+	}
+}
+
+type routedOnlyVRStageBackend struct {
+	mu           sync.Mutex
+	data         map[string][]byte
+	statETag     string
+	rangeETag    string
+	putETag      string
+	routedVRCnt  atomic.Int64
+	allowMissing bool
+}
+
+func (b *routedOnlyVRStageBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data[key] = append([]byte(nil), data...)
+	return nil
+}
+
+func (b *routedOnlyVRStageBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (b *routedOnlyVRStageBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), v[offset:offset+length]...), nil
+}
+
+func (b *routedOnlyVRStageBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	return objstore.ObjectMeta{Size: int64(len(v)), ETag: b.statETag}, nil
+}
+
+func (b *routedOnlyVRStageBackend) PutIfAbsent(_ context.Context, key string, data []byte, _ string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	if b.allowMissing {
+		return "", objstore.ErrConditionalPutMissingETag
+	}
+	return b.putETag, nil
+}
+
+func (b *routedOnlyVRStageBackend) PutIfMatch(context.Context, string, []byte, string, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+
+func (b *routedOnlyVRStageBackend) GetRangeVerifiedRouted(_ context.Context, key string, offset, length, expectedSize int64, _ string) (objstore.RangeResponse, error) {
+	b.routedVRCnt.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.RangeResponse{}, objstore.ErrNotFound
+	}
+	return objstore.RangeResponse{
+		Data:      append([]byte(nil), v[offset:offset+length]...),
+		TotalSize: expectedSize,
+		ETag:      b.rangeETag,
+	}, nil
+}
+
+func (b *routedOnlyVRStageBackend) GetWithETagRouted(_ context.Context, key string) ([]byte, string, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, "", err
+	}
+	return v, b.rangeETag, nil
+}
+
+type plainNoVRStageBackend struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
+
+func (b *plainNoVRStageBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data[key] = append([]byte(nil), data...)
+	return nil
+}
+func (b *plainNoVRStageBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+func (b *plainNoVRStageBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, err
+	}
+	if offset < 0 || length <= 0 || offset >= int64(len(v)) {
+		return nil, objstore.ErrRemoteSnapshotStale
+	}
+	end := min(offset+length, int64(len(v)))
+	return append([]byte(nil), v[offset:end]...), nil
+}
+func (b *plainNoVRStageBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	return objstore.ObjectMeta{Size: int64(len(v))}, nil
+}
+func (b *plainNoVRStageBackend) PutIfAbsent(_ context.Context, key string, data []byte, _ string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	return "", objstore.ErrConditionalPutMissingETag
+}
+func (b *plainNoVRStageBackend) PutIfMatch(context.Context, string, []byte, string, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+func (b *plainNoVRStageBackend) OpenGetWithETagRouted(_ context.Context, key string) (io.ReadCloser, string, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, "", err
+	}
+	return io.NopCloser(bytes.NewReader(v)), "", nil
+}
+
+func TestStageIncrementalSnapshot_RoutedOnlyVerifiedRangePinsETag(t *testing.T) {
+	ctx := context.Background()
+	idxData := []byte("idx-rvr-pin")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segData := []byte("routed-only-vr-pin-etag-segment")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+
+	t.Run("direct_routed_only_pins_strong_etag", func(t *testing.T) {
+		raw := &routedOnlyVRStageBackend{
+			data:         map[string][]byte{segKey: segData},
+			statETag:     `W/"weak-stat"`,
+			rangeETag:    `"strong-from-range"`,
+			allowMissing: true,
+		}
+		m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, raw, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-rvr-direct",
+			Inventory:   inv,
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-from-range"` {
+			t.Fatalf("RemoteSegments=%+v, want ETag \"strong-from-range\"", m.RemoteSegments)
+		}
+		if raw.routedVRCnt.Load() == 0 {
+			t.Fatalf("expected GetRangeVerifiedRouted to be invoked")
+		}
+	})
+
+	t.Run("metered_routed_only_rejects_weak_etag", func(t *testing.T) {
+		raw := &routedOnlyVRStageBackend{
+			data:         map[string][]byte{segKey: segData},
+			statETag:     `W/"weak-stat"`,
+			rangeETag:    `W/"still-weak"`,
+			allowMissing: true,
+		}
+		wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+		if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-rvr-metered-weak",
+			Inventory:   inv,
+			Concurrency: 1,
+		}); err == nil {
+			t.Fatalf("expected weak ETag to be rejected on metered routed-only VR backend")
+		}
+	})
+
+	t.Run("metered_no_vr_allows_missing_etag", func(t *testing.T) {
+		raw := &plainNoVRStageBackend{data: map[string][]byte{}}
+		wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+		m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-novr-metered",
+			Inventory:   inv,
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot on metered non-VR backend: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != "" {
+			t.Fatalf("RemoteSegments=%+v, want empty ETag allowed", m.RemoteSegments)
+		}
+	})
+}
+
+type statETagPlainBackend struct {
+	*plainNoVRStageBackend
+	etag          string
+	getRangeCalls atomic.Int64
+}
+
+func (b *statETagPlainBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	return objstore.ObjectMeta{Size: int64(len(v)), ETag: b.etag}, nil
+}
+
+func (b *statETagPlainBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	b.getRangeCalls.Add(1)
+	return b.plainNoVRStageBackend.GetRange(ctx, key, offset, length)
+}
+
+func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
+	ctx := context.Background()
+	data := []byte("base-only-failover-cached-reader-data")
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+
+	primary := &statETagPlainBackend{plainNoVRStageBackend: &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}, etag: `"manifest-etag"`}
+	mirror := &statETagPlainBackend{plainNoVRStageBackend: &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}, etag: `"manifest-etag"`}
+	fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	// Direct GetRangeVerified on a base-only FailoverBackend remains fail-closed.
+	if _, err := fb.GetRangeVerified(ctx, "seg.log", 0, int64(len(data)), int64(len(data)), `"manifest-etag"`); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("direct GetRangeVerified err=%v, want ErrUnsupported", err)
+	}
+
+	wrapped, mb := WrapBackend(fb, Meta{Provider: "custom"})
+	for _, tc := range []struct {
+		name string
+		b    objstore.Backend
+	}{
+		{"direct", fb},
+		{"metered", wrapped},
+	} {
+		t.Run(tc.name+"_unpinned_uses_getrange", func(t *testing.T) {
+			before := mb.Snapshot().Ops[OpGetRange]
+			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+				Context: ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			got := make([]byte, len(data))
+			if _, err := r.ReadAt(got, 0); err != nil {
+				t.Fatalf("ReadAt unpinned: %v", err)
+			}
+			if !bytes.Equal(got, data) {
+				t.Fatalf("got=%q, want %q", got, data)
+			}
+			if tc.name == "metered" {
+				after := mb.Snapshot().Ops[OpGetRange]
+				if after.Calls-before.Calls != 1 || after.BytesOut-before.BytesOut != uint64(len(data)) || after.Errors != before.Errors {
+					t.Fatalf("metered OpGetRange delta: before=%+v after=%+v, want Calls+1 BytesOut+%d Errors+0", before, after, len(data))
+				}
+			}
+		})
+		t.Run(tc.name+"_pinned_matching_stat_etag_succeeds", func(t *testing.T) {
+			primary.etag = `"manifest-etag"`
+			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+				ETag:    `"manifest-etag"`,
+				Context: ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			got := make([]byte, len(data))
+			if _, err := r.ReadAt(got, 0); err != nil {
+				t.Fatalf("ReadAt pinned matching ETag: %v", err)
+			}
+			if !bytes.Equal(got, data) {
+				t.Fatalf("got=%q, want %q", got, data)
+			}
+		})
+		t.Run(tc.name+"_pinned_mismatched_stat_etag_rejected", func(t *testing.T) {
+			primary.etag = `"different-etag"`
+			beforeCalls := primary.getRangeCalls.Load()
+			beforeErrs := mb.Snapshot().Ops[OpGetRange].Errors
+			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+				ETag:    `"manifest-etag"`,
+				Context: ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			if _, err := r.ReadAt(make([]byte, len(data)), 0); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+				t.Fatalf("ReadAt pinned mismatched ETag err=%v, want ErrRemoteSnapshotStale", err)
+			}
+			if primary.getRangeCalls.Load() != beforeCalls {
+				t.Fatalf("GetRange called despite Stat ETag mismatch")
+			}
+			if tc.name == "metered" {
+				if afterErrs := mb.Snapshot().Ops[OpGetRange].Errors; afterErrs-beforeErrs != 1 {
+					t.Fatalf("metered OpGetRange error delta=%d, want 1", afterErrs-beforeErrs)
+				}
+			}
+		})
+	}
+}
+
+func TestCachedRangeReaderAt_BaseOnlyPrimaryDefaultNoFallbackUsesPrimary(t *testing.T) {
+	ctx := context.Background()
+	data := []byte("healthy-base-only-primary-default-policy")
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+
+	primary := &statETagPlainBackend{plainNoVRStageBackend: &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}}
+	mirror := objstore.NewMemoryBackend()
+	if err := mirror.Put(ctx, "seg.log", bytes.Repeat([]byte("M"), len(data)), "application/octet-stream"); err != nil {
+		t.Fatalf("seed mirror: %v", err)
+	}
+	fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{FallbackOnNotFound: false})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	r, err := objstore.NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	got := make([]byte, len(data))
+	if _, err := r.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt unpinned default no-fallback: %v", err)
+	}
+	if !bytes.Equal(got, data) || primary.getRangeCalls.Load() == 0 {
+		t.Fatalf("got=%q primaryCalls=%d, want primary bytes with >0 calls", got, primary.getRangeCalls.Load())
+	}
+}
+
+type multiChunkBaseMeterBackend struct {
+	data         []byte
+	etag         string
+	failAfterOff int64
+	failErr      error
+}
+
+func (b *multiChunkBaseMeterBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *multiChunkBaseMeterBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *multiChunkBaseMeterBackend) Stat(context.Context, string) (objstore.ObjectMeta, error) {
+	return objstore.ObjectMeta{Size: int64(len(b.data)), ETag: b.etag}, nil
+}
+func (b *multiChunkBaseMeterBackend) GetRange(_ context.Context, _ string, offset, length int64) ([]byte, error) {
+	if b.failErr != nil && offset >= b.failAfterOff {
+		return nil, b.failErr
+	}
+	end := min(offset+length, int64(len(b.data)))
+	return append([]byte(nil), b.data[offset:end]...), nil
+}
+
+func TestMeteredFailover_VerificationIOCostAccounting(t *testing.T) {
+	ctx := context.Background()
+	const chunkSize = 1 << 20
+	const blockSize = 64 << 10
+	const objSize = chunkSize + (512 << 10) // 1.5 MiB -> 2 verification chunks
+	data := make([]byte, objSize)
+	for i := range data {
+		data[i] = byte((i*19 + 3) & 0xff)
+	}
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+
+	t.Run("non_wire_multi_chunk_success_counts_verification_io_without_double_counting", func(t *testing.T) {
+		primary := &multiChunkBaseMeterBackend{data: data, etag: `"base-1"`}
+		mirror := &multiChunkBaseMeterBackend{data: data, etag: `"mirror-1"`}
+		fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wrapped, mb := WrapBackend(fb, Meta{Provider: "custom"})
+		r, err := objstore.NewCachedRangeReaderAt(wrapped, "big.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+			BlockSize: blockSize,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, blockSize)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt: %v", err)
+		}
+		snap := mb.Snapshot()
+		if snap.Ops[OpGetRange].Calls != 1 || snap.Ops[OpGetRange].BytesOut != blockSize {
+			t.Fatalf("logical OpGetRange = %+v, want Calls=1 BytesOut=%d", snap.Ops[OpGetRange], blockSize)
+		}
+		if snap.VerificationStatCalls != 1 || snap.VerificationRangeCalls != 2 || snap.VerificationBytesDown != objSize {
+			t.Fatalf("verification counters = (stat=%d range=%d bytes=%d), want (1, 2, %d)",
+				snap.VerificationStatCalls, snap.VerificationRangeCalls, snap.VerificationBytesDown, objSize)
+		}
+		if snap.VerificationCreditedCalls != 1 || snap.VerificationCreditedBytesDown != blockSize {
+			t.Fatalf("verification credited = (calls=%d bytes=%d), want (1, %d)",
+				snap.VerificationCreditedCalls, snap.VerificationCreditedBytesDown, blockSize)
+		}
+		cost := EstimateCostUSD(snap, 0)
+		wantReqUSD := (3.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		wantEgressUSD := (float64(objSize) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if math.Abs(cost.GetHeadRequestsUSD-wantReqUSD) > 1e-12 || math.Abs(cost.EgressUSD-wantEgressUSD) > 1e-12 {
+			t.Fatalf("cost=%+v, want GetHead=%g Egress=%g", cost, wantReqUSD, wantEgressUSD)
+		}
+	})
+
+	t.Run("non_wire_mid_stream_failure_counts_completed_verification_io", func(t *testing.T) {
+		primary := &multiChunkBaseMeterBackend{
+			data:         data,
+			etag:         `"base-fail"`,
+			failAfterOff: chunkSize,
+			failErr:      errors.New("transient mid-stream error"),
+		}
+		mirror := &multiChunkBaseMeterBackend{
+			data:         data,
+			etag:         `"mirror-fail"`,
+			failAfterOff: chunkSize,
+			failErr:      errors.New("mirror mid-stream error"),
+		}
+		fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wrapped, mb := WrapBackend(fb, Meta{Provider: "custom"})
+		r, err := objstore.NewCachedRangeReaderAt(wrapped, "big.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+			BlockSize: blockSize,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		if _, err := r.ReadAt(make([]byte, blockSize), 0); err == nil {
+			t.Fatal("expected mid-stream verification error")
+		}
+		snap := mb.Snapshot()
+		if snap.Ops[OpGetRange].Calls != 1 || snap.Ops[OpGetRange].Errors != 1 || snap.Ops[OpGetRange].BytesOut != 0 {
+			t.Fatalf("logical OpGetRange = %+v, want Calls=1 Errors=1 BytesOut=0", snap.Ops[OpGetRange])
+		}
+		// Primary did 1 Stat + 2 GetRange (chunk 0 = 1 MiB, chunk 1 failed),
+		// then fallback did 1 Stat + 2 GetRange (chunk 0 = 1 MiB, chunk 1 failed).
+		if snap.VerificationStatCalls != 2 || snap.VerificationRangeCalls != 4 || snap.VerificationBytesDown != 2*chunkSize {
+			t.Fatalf("mid-stream verification counters = (stat=%d range=%d bytes=%d), want (2, 4, %d)",
+				snap.VerificationStatCalls, snap.VerificationRangeCalls, snap.VerificationBytesDown, 2*chunkSize)
+		}
+		cost := EstimateCostUSD(snap, 0)
+		wantReqUSD := (6.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		wantEgressUSD := (float64(2*chunkSize) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if math.Abs(cost.GetHeadRequestsUSD-wantReqUSD) > 1e-12 || math.Abs(cost.EgressUSD-wantEgressUSD) > 1e-12 {
+			t.Fatalf("mid-stream failure cost=%+v, want GetHead=%g Egress=%g", cost, wantReqUSD, wantEgressUSD)
+		}
+	})
+
+	t.Run("wire_metered_cost_uses_http_counters_without_double_counting", func(t *testing.T) {
+		snap := Snapshot{
+			WireMetered:                   true,
+			HTTPGetHeadBillable:           3,
+			HTTPBytesOut:                  objSize,
+			TotalCalls:                    1,
+			TotalBytesDown:                blockSize,
+			Ops:                           map[string]OpStats{OpGetRange: {Calls: 1, BytesOut: blockSize}},
+			VerificationStatCalls:         1,
+			VerificationRangeCalls:        2,
+			VerificationBytesDown:         objSize,
+			VerificationCreditedCalls:     1,
+			VerificationCreditedBytesDown: blockSize,
+		}
+		cost := EstimateCostUSD(snap, 0)
+		wantReqUSD := (3.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		wantEgressUSD := (float64(objSize) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if math.Abs(cost.GetHeadRequestsUSD-wantReqUSD) > 1e-12 || math.Abs(cost.EgressUSD-wantEgressUSD) > 1e-12 {
+			t.Fatalf("wire-metered cost=%+v, want exact HTTP GetHead=%g Egress=%g", cost, wantReqUSD, wantEgressUSD)
+		}
+	})
+
+	t.Run("pinned_primary_failure_followed_by_mirror_digest_scan_counts_both", func(t *testing.T) {
+		primary := &failingVerifiedMeterBackend{err: errors.New("primary 503")}
+		mirror := objstore.NewMemoryBackend()
+		if err := mirror.Put(ctx, "big.log", data, "application/octet-stream"); err != nil {
+			t.Fatalf("seed mirror: %v", err)
+		}
+		fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wrapped, mb := WrapBackend(fb, Meta{Provider: "custom"})
+		r, err := objstore.NewCachedRangeReaderAt(wrapped, "big.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+			BlockSize: blockSize,
+			ETag:      `"primary-pinned-etag"`,
+			Context:   ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+
+		got := make([]byte, blockSize)
+		if _, err := r.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt pinned primary failure -> mirror scan: %v", err)
+		}
+		snap := mb.Snapshot()
+		if snap.Ops[OpGetRangeVerified].Calls != 1 || snap.Ops[OpGetRangeVerified].BytesOut != blockSize {
+			t.Fatalf("logical OpGetRangeVerified = %+v, want Calls=1 BytesOut=%d", snap.Ops[OpGetRangeVerified], blockSize)
+		}
+		// 1 failed pinned primary attempt + 2 verified mirror chunks = 3 range calls, 1.5 MiB downloaded.
+		if snap.VerificationStatCalls != 0 || snap.VerificationRangeCalls != 3 || snap.VerificationBytesDown != objSize {
+			t.Fatalf("verification counters = (stat=%d range=%d bytes=%d), want (0, 3, %d)",
+				snap.VerificationStatCalls, snap.VerificationRangeCalls, snap.VerificationBytesDown, objSize)
+		}
+		cost := EstimateCostUSD(snap, 0)
+		wantReqUSD := (3.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		wantEgressUSD := (float64(objSize) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if math.Abs(cost.GetHeadRequestsUSD-wantReqUSD) > 1e-12 || math.Abs(cost.EgressUSD-wantEgressUSD) > 1e-12 {
+			t.Fatalf("pinned failure + mirror scan cost=%+v, want GetHead=%g Egress=%g", cost, wantReqUSD, wantEgressUSD)
+		}
+	})
+}
+
+type failingVerifiedMeterBackend struct {
+	err error
+}
+
+func (b *failingVerifiedMeterBackend) Put(context.Context, string, []byte, string) error {
+	return b.err
+}
+func (b *failingVerifiedMeterBackend) Get(context.Context, string) ([]byte, error) {
+	return nil, b.err
+}
+func (b *failingVerifiedMeterBackend) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, b.err
+}
+func (b *failingVerifiedMeterBackend) Stat(context.Context, string) (objstore.ObjectMeta, error) {
+	return objstore.ObjectMeta{}, b.err
+}
+func (b *failingVerifiedMeterBackend) GetRangeVerified(context.Context, string, int64, int64, int64, string) (objstore.RangeResponse, error) {
+	return objstore.RangeResponse{}, b.err
+}
+
+type selfVerifyingUnsupportedVR struct {
+	*minimalStubBackend
+}
+
+func (b *selfVerifyingUnsupportedVR) SelfVerifiesRange() bool { return true }
+
+func (b *selfVerifyingUnsupportedVR) GetRangeVerified(context.Context, string, int64, int64, int64, string) (objstore.RangeResponse, error) {
+	return objstore.RangeResponse{}, errors.ErrUnsupported
+}
+
+func TestMeteredSelfVerifyingRange_ErrUnsupportedNotCounted(t *testing.T) {
+	raw := &selfVerifyingUnsupportedVR{minimalStubBackend: &minimalStubBackend{data: map[string][]byte{}}}
+	wrapped, mb := WrapBackend(raw, Meta{Provider: "custom"})
+	_, err := wrapped.(objstore.RoutedVerifiedRangeBackend).GetRangeVerifiedRouted(context.Background(), "k", 0, 4, 4, "")
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("err=%v, want ErrUnsupported", err)
+	}
+	st := mb.Snapshot().Ops[OpGetRangeVerified]
+	if st.Calls != 0 || st.Errors != 0 {
+		t.Fatalf("OpGetRangeVerified=%+v, want Calls=0 Errors=0", st)
+	}
+}
+
+type byteOnlyCondStageBackend struct {
+	mu              sync.Mutex
+	data            map[string][]byte
+	putIfAbsentHits atomic.Int64
+}
+
+func (b *byteOnlyCondStageBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data[key] = append([]byte(nil), data...)
+	return nil
+}
+func (b *byteOnlyCondStageBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+func (b *byteOnlyCondStageBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), v[offset:offset+length]...), nil
+}
+func (b *byteOnlyCondStageBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	sum := sha256.Sum256(v)
+	return objstore.ObjectMeta{Size: int64(len(v)), ETag: `"` + hex.EncodeToString(sum[:]) + `"`}, nil
+}
+func (b *byteOnlyCondStageBackend) PutIfAbsent(_ context.Context, key string, data []byte, _ string) (string, error) {
+	b.putIfAbsentHits.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+func (b *byteOnlyCondStageBackend) PutIfMatch(context.Context, string, []byte, string, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+
+func TestStageIncrementalSnapshot_MeteredByteOnlyCondNoSpool(t *testing.T) {
+	ctx := context.Background()
+	raw := &byteOnlyCondStageBackend{data: map[string][]byte{}}
+	wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+
+	segData := []byte("byte-only-metered-no-spool-segment")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-no-spool"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	// Point TempDir to a regular file so any spool temp file creation fails
+	// deterministically (even when running as root).
+	badTempDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(badTempDir, []byte("blocker"), 0o644); err != nil {
+		t.Fatalf("WriteFile badTempDir: %v", err)
+	}
+
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-no-spool",
+		TempDir:     badTempDir,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].Bytes != int64(len(segData)) {
+		t.Fatalf("unexpected RemoteSegments=%+v", m.RemoteSegments)
+	}
+	// Both the segment and meta.tar.zst upload via buffered PutIfAbsent without
+	// ever touching the unusable TempDir for streaming spool files.
+	if raw.putIfAbsentHits.Load() != 2 {
+		t.Fatalf("putIfAbsentHits=%d, want 2", raw.putIfAbsentHits.Load())
+	}
+}
+
+type failingPinnedPrimaryBackend struct {
+	data       []byte
+	etag       string
+	rangeErr   error
+	rangeCalls atomic.Int64
+}
+
+func (b *failingPinnedPrimaryBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *failingPinnedPrimaryBackend) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (b *failingPinnedPrimaryBackend) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (b *failingPinnedPrimaryBackend) Stat(context.Context, string) (objstore.ObjectMeta, error) {
+	return objstore.ObjectMeta{Size: int64(len(b.data)), ETag: b.etag}, nil
+}
+func (b *failingPinnedPrimaryBackend) GetRangeVerified(_ context.Context, _ string, _, _, _ int64, _ string) (objstore.RangeResponse, error) {
+	b.rangeCalls.Add(1)
+	return objstore.RangeResponse{}, b.rangeErr
+}
+
+type baseOnlySpoolMirrorBackend struct {
+	data []byte
+}
+
+func (b *baseOnlySpoolMirrorBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *baseOnlySpoolMirrorBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *baseOnlySpoolMirrorBackend) GetRange(_ context.Context, _ string, off, n int64) ([]byte, error) {
+	end := min(off+n, int64(len(b.data)))
+	return append([]byte(nil), b.data[off:end]...), nil
+}
+func (b *baseOnlySpoolMirrorBackend) Stat(context.Context, string) (objstore.ObjectMeta, error) {
+	return objstore.ObjectMeta{Size: int64(len(b.data))}, nil
+}
+
+func TestMeteredFailover_FailedPrimaryFollowedBySpoolHitDoesNotChargeEgress(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	want := make([]byte, 2*blockSize)
+	for i := range want {
+		want[i] = byte((i*19 + 3) & 0xff)
+	}
+	sum := sha256.Sum256(want)
+	sha := hex.EncodeToString(sum[:])
+
+	var clockMu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	primary := &failingPinnedPrimaryBackend{
+		data:     want,
+		etag:     `"pinned-primary-v1"`,
+		rangeErr: context.DeadlineExceeded,
+	}
+	mirror := &baseOnlySpoolMirrorBackend{data: want}
+	fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{
+		FailureThreshold: 1,
+		Cooldown:         5 * time.Second,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, mb := WrapBackend(fb, Meta{Provider: "s3"})
+
+	// No RAMCache so read 0 populates reader-owned verifiedSpool via mirror,
+	// and read 1 misses remotereader's cache and enters rangeSource.read!
+	r, err := objstore.NewCachedRangeReaderAt(wrapped, "seg.log", sha, int64(len(want)), objstore.RangeReaderOptions{
+		BlockSize: blockSize,
+		ETag:      `"pinned-primary-v1"`,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Read 0: primary fails (1 range call, 0 bytes), mirror downloads full 128 KiB and retains spool.
+	got0 := make([]byte, 32)
+	if _, err := r.ReadAt(got0, 0); err != nil {
+		t.Fatalf("ReadAt block 0: %v", err)
+	}
+	if !bytes.Equal(got0, want[:32]) {
+		t.Fatalf("block 0 mismatch")
+	}
+
+	// Snapshot baseline after read 0, then advance past cooldown so read 1 probes
+	// pinned primary (fails with 1 range call, 0 bytes) and falls back to local spool!
+	snapBefore := mb.Snapshot()
+	bytesBefore := snapBefore.TotalBytesDown + snapBefore.VerificationBytesDown
+	advance(10 * time.Second)
+
+	got1 := make([]byte, 32)
+	if _, err := r.ReadAt(got1, blockSize); err != nil {
+		t.Fatalf("ReadAt block 1 (failed primary -> spool hit): %v", err)
+	}
+	if !bytes.Equal(got1, want[blockSize:blockSize+32]) {
+		t.Fatalf("block 1 mismatch")
+	}
+	if primary.rangeCalls.Load() != 2 {
+		t.Fatalf("expected primary to be probed on read 1, got rangeCalls=%d", primary.rangeCalls.Load())
+	}
+
+	snapAfter := mb.Snapshot()
+	bytesAfter := snapAfter.TotalBytesDown + snapAfter.VerificationBytesDown
+	if bytesAfter != bytesBefore {
+		t.Fatalf("spool hit charged egress: before=%d after=%d (TotalBytesDown %d->%d, VerificationBytesDown %d->%d)",
+			bytesBefore, bytesAfter, snapBefore.TotalBytesDown, snapAfter.TotalBytesDown, snapBefore.VerificationBytesDown, snapAfter.VerificationBytesDown)
+	}
+	// The failed primary range request itself MUST still be counted as 1 request!
+	deltaCalls := (snapAfter.Ops[OpGetRange].Calls + snapAfter.Ops[OpGetRangeVerified].Calls) -
+		(snapBefore.Ops[OpGetRange].Calls + snapBefore.Ops[OpGetRangeVerified].Calls)
+	deltaVerRange := snapAfter.VerificationRangeCalls - snapBefore.VerificationRangeCalls
+	deltaVerCredited := snapAfter.VerificationCreditedCalls - snapBefore.VerificationCreditedCalls
+	effectiveReqs := deltaCalls + deltaVerRange - deltaVerCredited
+	if effectiveReqs != 1 {
+		t.Fatalf("expected 1 effective range request counted for failed primary probe, got %d (deltaCalls=%d deltaVerRange=%d deltaVerCredited=%d)",
+			effectiveReqs, deltaCalls, deltaVerRange, deltaVerCredited)
+	}
+}
+
+type bufferedOnlyNoVerifyMeterBackend struct {
+	inner    *objstore.MemoryBackend
+	putCalls atomic.Int64
+}
+
+func (b *bufferedOnlyNoVerifyMeterBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	b.putCalls.Add(1)
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *bufferedOnlyNoVerifyMeterBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *bufferedOnlyNoVerifyMeterBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *bufferedOnlyNoVerifyMeterBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestStageIncrementalSnapshot_MeteredBufferedOnlyInventoryRejectsBeforeUploads(t *testing.T) {
+	ctx := context.Background()
+	idxData := []byte("idx-metered-buf-only")
+	segData := []byte("seg-metered-buf-only-payload")
+	idxSum := sha256.Sum256(idxData)
+	segSum := sha256.Sum256(segData)
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: hex.EncodeToString(idxSum[:])},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: hex.EncodeToString(segSum[:])},
+		},
+	}
+
+	raw := &bufferedOnlyNoVerifyMeterBackend{inner: objstore.NewMemoryBackend()}
+	wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-buf-only-inv",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot metered buffered-only err=%v, want ErrUnsupported", err)
+	}
+	if raw.putCalls.Load() != 0 {
+		t.Fatalf("expected 0 Put calls before upfront rejection, got %d", raw.putCalls.Load())
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/mappedresource"
+	"treedb.dev/internal/ordinalset"
 )
 
 type filteredVectorSearchPooledScratch struct {
@@ -925,8 +926,10 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 	// Resolve allowSet to eligible base ordinals in O(|allowSet|) via the pack's
 	// lazily-cached pointer-free docID hash index (or reuse a generation-matched
 	// PreparedVectorOrdinalFilter snapshot with zero per-query hashing).
+	var compiledFilter *VectorIndexOrdinalFilter
 	var eligibleBaseOrdinals []uint32
 	var allowBitmap []uint64
+	eligibleBaseCount := 0
 	excludedDocIDs := onlineSnap.baseExcludedDocIDs()
 	totalLive := onlineSnap.TotalLiveCount()
 	if pack != nil && len(allowSet.IDs) > 0 {
@@ -935,14 +938,33 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 		}
 		if preparedFilter != nil {
 			compiled := preparedFilter.resolveForPack(pack, onlineSnap)
-			eligibleBaseOrdinals = compiled.filter.ordinals
-			allowBitmap = compiled.filter.bitmap
+			compiledFilter = &compiled.filter
+			eligibleBaseCount = compiledFilter.EligibleCount()
 		} else {
 			eligibleBaseOrdinals, allowBitmap = pack.resolveDocIDsInto(allowSet.IDs, onlineSnap.TombstoneBitset(), excludedDocIDs, nil, nil)
+			eligibleBaseCount = len(eligibleBaseOrdinals)
 		}
 	}
+	getEligibleBaseOrdinals := func() []uint32 {
+		if compiledFilter != nil && eligibleBaseOrdinals == nil {
+			eligibleBaseOrdinals = compiledFilter.materializeOrdinals(nil)
+		}
+		return eligibleBaseOrdinals
+	}
+	getAllowBitmap := func() []uint64 {
+		if compiledFilter != nil && allowBitmap == nil {
+			allowBitmap = compiledFilter.materializeBitmap(nil)
+		}
+		return allowBitmap
+	}
+	allowsBaseOrdinal := func(ord int) bool {
+		if compiledFilter != nil {
+			return compiledFilter.containsOrdinal(ord)
+		}
+		return onlineBitsetContains(allowBitmap, ord)
+	}
 
-	M := len(eligibleBaseOrdinals) + eligibleDeltaCount
+	M := eligibleBaseCount + eligibleDeltaCount
 	resp.Stats.FilteredEligibleDocs = uint64(M)
 	resp.Stats.FilteredTotalLiveVectors = uint64(totalLive)
 	if M == 0 || opts.TopK == 0 {
@@ -951,7 +973,7 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 	}
 
 	// Delta-only path when no base graph exists or no eligible base ordinals exist.
-	if pack == nil || len(eligibleBaseOrdinals) == 0 {
+	if pack == nil || eligibleBaseCount == 0 {
 		deltaResults, err := onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, allowDocFn)
 		if err != nil {
 			return resp, err
@@ -1067,20 +1089,21 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 	var topUp uint64
 
 	runExactBitmap := func() ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+		ords := getEligibleBaseOrdinals()
 		if queryMode.quantized() && qView != nil {
 			rerankLim := searchOpts.QuantizedRerankCandidates
 			if rerankLim == 0 {
 				rerankLim = max(searchOpts.EfSearch, opts.TopK)
 			}
-			if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(eligibleBaseOrdinals) > rerankLim {
+			if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(ords) > rerankLim {
 				if qPack, ok := collectionQuantizedPreparedTraversalPackForReader(qView.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
 					usedOnlinePreparedQuantizedPack = true
-					return qView.reader.scoreAllowedOrdinalsQuantized(ctx, qPack, opts.Query, eligibleBaseOrdinals, searchOpts, &scratch)
+					return qView.reader.scoreAllowedOrdinalsQuantized(ctx, qPack, opts.Query, ords, searchOpts, &scratch)
 				}
-				return qView.reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, eligibleBaseOrdinals, searchOpts, &scratch)
+				return qView.reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, ords, searchOpts, &scratch)
 			}
 		}
-		return pack.scoreAllowedOrdinalsExact(ctx, opts.Query, eligibleBaseOrdinals, opts.TopK, opts.scoreBatchMode, statsMode, &scratch)
+		return pack.scoreAllowedOrdinalsExact(ctx, opts.Query, ords, opts.TopK, opts.scoreBatchMode, statsMode, &scratch)
 	}
 
 	switch plan.route {
@@ -1092,14 +1115,14 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 		}
 	case FilteredVectorRouteBitmapGatedHNSW:
 		searchOpts.EfSearch = plan.effectiveEfSearch
-		searchOpts.AllowedOrdinals = allowBitmap
+		searchOpts.AllowedOrdinals = getAllowBitmap()
 		searchOpts.HasAllowedOrdinals = true
 		rawBase, searchStats, err = runGraphSearch(searchOpts)
 		if err != nil {
 			evictQViewIfUnavailable(err)
 			return resp, err
 		}
-		targetBase := min(opts.TopK, len(eligibleBaseOrdinals))
+		targetBase := min(opts.TopK, eligibleBaseCount)
 		if len(rawBase)+eligibleDeltaCount < min(opts.TopK, M) && len(rawBase) < targetBase {
 			topUpRes, topUpSt, topUpErr := runExactBitmap()
 			if topUpErr != nil {
@@ -1134,7 +1157,7 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 		searchStats = st
 		rawBase = rawCandidates[:0]
 		for _, item := range rawCandidates {
-			if onlineBitsetContains(allowBitmap, item.Ordinal) {
+			if allowsBaseOrdinal(item.Ordinal) {
 				rawBase = append(rawBase, item)
 				if len(rawBase) >= opts.TopK {
 					break
@@ -1153,7 +1176,7 @@ func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.
 			gatedOpts := searchOpts
 			gatedOpts.TopK = opts.TopK
 			gatedOpts.EfSearch = gatedEf
-			gatedOpts.AllowedOrdinals = allowBitmap
+			gatedOpts.AllowedOrdinals = getAllowBitmap()
 			gatedOpts.HasAllowedOrdinals = true
 			gatedRes, gatedSt, gatedErr := runGraphSearch(gatedOpts)
 			if gatedErr != nil {
@@ -1421,8 +1444,10 @@ type VectorIndexOrdinalFilter struct {
 	baseManifestGen      uint64
 	baseManifestChecksum uint64
 	membershipDigest     [sha256.Size]byte
-	ordinals             []uint32
-	bitmap               []uint64
+	set                  *ordinalset.Set
+	// Optional stack-local one-shot buffers (never retained on PreparedVectorOrdinalFilter).
+	ephemeralOrdinals []uint32
+	ephemeralBitmap   []uint64
 }
 
 // EligibleCount returns the number of base-pack ordinals admitted by the filter.
@@ -1430,7 +1455,83 @@ func (f *VectorIndexOrdinalFilter) EligibleCount() int {
 	if f == nil {
 		return 0
 	}
-	return len(f.ordinals)
+	if f.ephemeralOrdinals != nil {
+		return len(f.ephemeralOrdinals)
+	}
+	if f.set == nil {
+		return 0
+	}
+	return int(f.set.Count())
+}
+
+// MemBytes returns the approximate retained byte footprint of the ordinal set.
+func (f *VectorIndexOrdinalFilter) MemBytes() uint64 {
+	if f == nil || f.set == nil {
+		return 0
+	}
+	return f.set.MemBytes()
+}
+
+func (f *VectorIndexOrdinalFilter) containsOrdinal(ord int) bool {
+	if f == nil || ord < 0 || ord >= f.rowCount {
+		return false
+	}
+	if f.ephemeralBitmap != nil {
+		return onlineBitsetContains(f.ephemeralBitmap, ord)
+	}
+	if f.set == nil {
+		return false
+	}
+	return f.set.ContainsU32(uint32(ord))
+}
+
+func (f *VectorIndexOrdinalFilter) materializeOrdinals(dst []uint32) []uint32 {
+	if f == nil {
+		return dst[:0]
+	}
+	if f.ephemeralOrdinals != nil {
+		return f.ephemeralOrdinals
+	}
+	if f.set == nil || f.set.IsEmpty() {
+		return dst[:0]
+	}
+	n := int(f.set.Count())
+	if cap(dst) < n {
+		dst = make([]uint32, 0, n)
+	} else {
+		dst = dst[:0]
+	}
+	f.set.ForEach(func(ord uint64) bool {
+		dst = append(dst, uint32(ord))
+		return true
+	})
+	return dst
+}
+
+func (f *VectorIndexOrdinalFilter) materializeBitmap(dst []uint64) []uint64 {
+	if f == nil || f.rowCount <= 0 {
+		return nil
+	}
+	if f.ephemeralBitmap != nil {
+		return f.ephemeralBitmap
+	}
+	if f.set == nil || f.set.IsEmpty() {
+		return nil
+	}
+	words := (f.rowCount + 63) >> 6
+	if cap(dst) < words {
+		dst = make([]uint64, words)
+	} else {
+		dst = dst[:words]
+		clear(dst)
+	}
+	f.set.ForEach(func(ord uint64) bool {
+		if ord < uint64(f.rowCount) {
+			dst[ord>>6] |= uint64(1) << (ord & 63)
+		}
+		return true
+	})
+	return dst
 }
 
 // CompileOrdinalFilter compiles allowSet into an immutable ordinal list and
@@ -1469,14 +1570,17 @@ func compileOrdinalFilterForPack(pack *columnHNSWSearchPackPreparedView, allowSe
 			membershipDigest:     pack.Header.MembershipDigest,
 		}, nil
 	}
-	ordinals, bitmap := pack.resolveDocIDsInto(allowSet.IDs, nil, nil, nil, nil)
+	ordinals, _ := pack.resolveDocIDsInto(allowSet.IDs, nil, nil, nil, nil)
+	set, err := buildOrdinalSetFromUnsortedU32(ordinals)
+	if err != nil {
+		return nil, err
+	}
 	return &VectorIndexOrdinalFilter{
 		rowCount:             rowCount,
 		baseManifestGen:      pack.Header.BaseManifestGeneration,
 		baseManifestChecksum: pack.Header.BaseManifestChecksum,
 		membershipDigest:     pack.Header.MembershipDigest,
-		ordinals:             ordinals,
-		bitmap:               bitmap,
+		set:                  set,
 	}, nil
 }
 
@@ -1579,8 +1683,8 @@ func (p *collectionVectorIndexPreparedSearch) searchFiltered(ctx context.Context
 				pooled.bitmap = pooled.bitmap[:words]
 			}
 			pooled.ordinals, pooled.bitmap = pack.resolveDocIDsInto(allowSet.IDs, nil, nil, pooled.ordinals[:0], pooled.bitmap)
-			ephemeralFilter.ordinals = pooled.ordinals
-			ephemeralFilter.bitmap = pooled.bitmap
+			ephemeralFilter.ephemeralOrdinals = pooled.ordinals
+			ephemeralFilter.ephemeralBitmap = pooled.bitmap
 		}
 		filterPtr = &ephemeralFilter
 	}
@@ -1716,8 +1820,10 @@ func (p *collectionVectorIndexPreparedSearch) searchFilteredExactPackLocked(
 	var allowBitmap []uint64
 	if preparedFilter != nil {
 		compiled := preparedFilter.resolveForPack(pack, nil)
-		eligibleOrdinals = compiled.filter.ordinals
-		allowBitmap = compiled.filter.bitmap
+		pooled.ordinals = compiled.filter.materializeOrdinals(pooled.ordinals[:0])
+		pooled.bitmap = compiled.filter.materializeBitmap(pooled.bitmap)
+		eligibleOrdinals = pooled.ordinals
+		allowBitmap = pooled.bitmap
 	} else if len(allowSet.IDs) > 0 && rowCount > 0 {
 		words := (rowCount + 63) >> 6
 		if cap(pooled.bitmap) < words {
@@ -1920,7 +2026,7 @@ func executeFilteredVectorSearchWithReader(
 	endForegroundRead := col.db.BeginForegroundRead()
 	defer endForegroundRead()
 
-	M := len(filter.ordinals)
+	M := filter.EligibleCount()
 	rowCount := pack.Header.Rows
 	resp.Stats.FilteredEligibleDocs = uint64(M)
 	resp.Stats.FilteredTotalLiveVectors = uint64(rowCount)
@@ -1993,20 +2099,24 @@ func executeFilteredVectorSearchWithReader(
 	var topUp uint64
 
 	runExactBitmap := func() ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+		var filterOrdinals []uint32
+		if filter != nil {
+			filterOrdinals = filter.materializeOrdinals(nil)
+		}
 		if queryMode.quantized() {
 			rerankLim := searchOpts.QuantizedRerankCandidates
 			if rerankLim == 0 {
 				rerankLim = max(searchOpts.EfSearch, opts.TopK)
 			}
-			if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(filter.ordinals) > rerankLim {
+			if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(filterOrdinals) > rerankLim {
 				if qPack, ok := collectionQuantizedPreparedTraversalPackForReader(reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
 					usedPreparedQuantizedPack = true
-					return reader.scoreAllowedOrdinalsQuantized(ctx, qPack, opts.Query, filter.ordinals, searchOpts, scratch)
+					return reader.scoreAllowedOrdinalsQuantized(ctx, qPack, opts.Query, filterOrdinals, searchOpts, scratch)
 				}
-				return reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, filter.ordinals, searchOpts, scratch)
+				return reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, filterOrdinals, searchOpts, scratch)
 			}
 		}
-		return pack.scoreAllowedOrdinalsExact(ctx, opts.Query, filter.ordinals, opts.TopK, opts.scoreBatchMode, statsMode, scratch)
+		return pack.scoreAllowedOrdinalsExact(ctx, opts.Query, filterOrdinals, opts.TopK, opts.scoreBatchMode, statsMode, scratch)
 	}
 
 	switch plan.route {
@@ -2017,7 +2127,7 @@ func executeFilteredVectorSearchWithReader(
 		}
 	case FilteredVectorRouteBitmapGatedHNSW:
 		searchOpts.EfSearch = plan.effectiveEfSearch
-		searchOpts.AllowedOrdinals = filter.bitmap
+		searchOpts.AllowedOrdinals = filter.materializeBitmap(nil)
 		searchOpts.HasAllowedOrdinals = true
 		rawBase, searchStats, err = runGraphSearch(searchOpts)
 		if err != nil {
@@ -2057,7 +2167,7 @@ func executeFilteredVectorSearchWithReader(
 		searchStats = st
 		rawBase = rawCandidates[:0]
 		for _, item := range rawCandidates {
-			if onlineBitsetContains(filter.bitmap, item.Ordinal) {
+			if filter.containsOrdinal(item.Ordinal) {
 				rawBase = append(rawBase, item)
 				if len(rawBase) >= opts.TopK {
 					break
@@ -2076,7 +2186,7 @@ func executeFilteredVectorSearchWithReader(
 			gatedOpts := searchOpts
 			gatedOpts.TopK = opts.TopK
 			gatedOpts.EfSearch = gatedEf
-			gatedOpts.AllowedOrdinals = filter.bitmap
+			gatedOpts.AllowedOrdinals = filter.materializeBitmap(nil)
 			gatedOpts.HasAllowedOrdinals = true
 			gatedRes, gatedSt, gatedErr := runGraphSearch(gatedOpts)
 			if gatedErr != nil {

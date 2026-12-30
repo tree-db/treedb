@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"sort"
 	"time"
 	"unsafe"
 
 	"treedb.dev/internal/columnlayout"
 	"treedb.dev/internal/columnsemantics"
+	"treedb.dev/internal/ordinalset"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typedkernel"
 )
@@ -256,6 +258,8 @@ type typedColumnPreparedColumnState struct {
 	Column                 typedcolumn.ColumnPartColumn
 	Section                typedcolumn.ColumnPartImageSection
 	BlockPlans             []typedColumnPreparedBlockPlan
+	PartSelection          typedcolumn.PartRowSelection
+	HasPartSelection       bool
 	Certification          typedcolumn.ColumnPartLayoutContractColumn
 	AggregateReducer       typedkernel.PreparedReducer
 	AggregateReducerReady  bool
@@ -339,6 +343,10 @@ func (c *typedColumnPreparedColumnState) close() {
 	c.Column = typedcolumn.ColumnPartColumn{}
 	c.Section = typedcolumn.ColumnPartImageSection{}
 	c.BlockPlans = nil
+	if c.HasPartSelection {
+		c.PartSelection.Release()
+		c.HasPartSelection = false
+	}
 	c.Certification = typedcolumn.ColumnPartLayoutContractColumn{}
 	c.AggregateReducer = typedkernel.PreparedReducer{}
 	c.AggregateReducerReady = false
@@ -1004,6 +1012,14 @@ func buildTypedColumnPreparedColumnState(plan typedColumnPreparedColumnPlan, col
 	if offset != sectionEnd {
 		return nil, diag, fmt.Errorf("collections: typed-column prepared state column %q consumed=%d section=%d", plan.Definition.Name, offset-section.Offset, section.Length)
 	}
+	if plan.Definition.Type != "bool" {
+		if partSel, hasPart, err := typedColumnBuildPartRowSelectionFromBlocks(state.BlockPlans); err != nil {
+			return nil, diag, err
+		} else if hasPart {
+			state.PartSelection = partSel
+			state.HasPartSelection = true
+		}
+	}
 	return state, diag, nil
 }
 
@@ -1214,7 +1230,10 @@ func typedColumnApplyPreparedInt64Pruning(part *typedColumnPreparedPartState, re
 	for _, candidate := range plan.Blocks {
 		candidates[candidate.BlockIndex] = candidate
 	}
-	var scratch typedcolumn.RowSelectionScratch
+	partRows := part.Descriptor.RowCount
+	anyNarrowed := column.HasPartSelection
+	var pruningBuilder ordinalset.Builder
+	canBuildPartSel := partRows >= 0
 	for i := range column.BlockPlans {
 		block := &column.BlockPlans[i]
 		candidate, ok := candidates[block.Index]
@@ -1224,24 +1243,86 @@ func typedColumnApplyPreparedInt64Pruning(part *typedColumnPreparedPartState, re
 		if candidate.FirstRow != block.Descriptor.FirstRow || candidate.RowCount != block.Descriptor.RowCount {
 			return fmt.Errorf("collections: typed-column prepared pruning column %q block %d identity mismatch", adapterColumn.Definition.Name, block.Index)
 		}
-		oldNonEmpty := !block.CandidateSelection.IsEmpty()
-		newSelection := candidate.Selection
-		if oldNonEmpty && !block.CandidateSelection.IsAll() {
-			composed, err := typedcolumn.ComposeRowSelectionsInto(block.Descriptor.RowCount, typedcolumn.RowSelectionComponents{Predicate: &newSelection, Visibility: &block.CandidateSelection}, &scratch)
-			if err != nil {
-				return err
-			}
-			newSelection, err = typedColumnPreparedCloneRowSelection(composed)
-			if err != nil {
+		if candidate.FirstRow < 0 || candidate.RowCount < 0 || candidate.FirstRow > partRows-candidate.RowCount {
+			canBuildPartSel = false
+		} else {
+			if err := typedColumnAppendRowSelectionToBuilder(&pruningBuilder, candidate.FirstRow, candidate.Selection); err != nil {
 				return err
 			}
 		}
-		if !oldNonEmpty {
-			empty, err := typedcolumn.NewEmptyRowSelection(block.Descriptor.RowCount)
+		if !candidate.Selection.IsAll() || !block.CandidateSelection.IsAll() {
+			anyNarrowed = true
+		}
+	}
+	var nextPartSel typedcolumn.PartRowSelection
+	hasNextPartSel := false
+	if anyNarrowed && canBuildPartSel {
+		pruningSet, err := pruningBuilder.Build()
+		if err != nil {
+			return err
+		}
+		pruningPartSel, err := typedcolumn.NewPartRowSelectionFromSet(partRows, pruningSet)
+		ordinalset.ReleaseSet(pruningSet)
+		if err != nil {
+			return err
+		}
+		if column.HasPartSelection {
+			composedPartSel, err := typedcolumn.AndPartRowSelections(column.PartSelection, pruningPartSel)
+			pruningPartSel.Release()
 			if err != nil {
 				return err
 			}
-			newSelection = empty
+			nextPartSel = composedPartSel
+		} else {
+			nextPartSel = pruningPartSel
+		}
+		hasNextPartSel = true
+	}
+	defer func() {
+		if hasNextPartSel {
+			nextPartSel.Release()
+		}
+	}()
+	var scratch typedcolumn.RowSelectionScratch
+	for i := range column.BlockPlans {
+		block := &column.BlockPlans[i]
+		candidate := candidates[block.Index]
+		oldNonEmpty := !block.CandidateSelection.IsEmpty()
+		var newSelection typedcolumn.RowSelection
+		if hasNextPartSel {
+			// Reuse compact candidates directly; project dense sparse candidates
+			// through nextPartSel so fragmented matches exceeding the bitmap
+			// crossover stay stored as a compact bitmap.
+			if block.CandidateSelection.IsAll() && (candidate.Selection.Kind() != typedcolumn.RowSelectionSparse || candidate.Selection.Count() <= (block.Descriptor.RowCount-1)/64) {
+				newSelection = candidate.Selection
+			} else {
+				// ProjectBlock returns owned, non-aliasing slices so stored per-block
+				// selections never alias caller scratch across blocks.
+				projected, err := nextPartSel.ProjectBlock(block.Descriptor.FirstRow, block.Descriptor.RowCount)
+				if err != nil {
+					return err
+				}
+				newSelection = projected
+			}
+		} else {
+			newSelection = candidate.Selection
+			if oldNonEmpty && !block.CandidateSelection.IsAll() {
+				composed, err := typedcolumn.ComposeRowSelectionsInto(block.Descriptor.RowCount, typedcolumn.RowSelectionComponents{Predicate: &newSelection, Visibility: &block.CandidateSelection}, &scratch)
+				if err != nil {
+					return err
+				}
+				newSelection, err = typedColumnPreparedCloneRowSelection(composed)
+				if err != nil {
+					return err
+				}
+			}
+			if !oldNonEmpty {
+				empty, err := typedcolumn.NewEmptyRowSelection(block.Descriptor.RowCount)
+				if err != nil {
+					return err
+				}
+				newSelection = empty
+			}
 		}
 		block.CandidateSelection = newSelection
 		if request.Int64PruningPredicate.Kind != typedcolumn.Int64PruningPredicateAll && !newSelection.IsAll() {
@@ -1255,9 +1336,113 @@ func typedColumnApplyPreparedInt64Pruning(part *typedColumnPreparedPartState, re
 		block.PruningExactCount = candidate.ExactCount
 		block.PruningExactSum = candidate.ExactSum
 	}
+	if hasNextPartSel {
+		if column.HasPartSelection {
+			column.PartSelection.Release()
+		}
+		column.PartSelection = nextPartSel
+		column.HasPartSelection = true
+		hasNextPartSel = false
+	}
 	column.PruningFallbackReason = ""
 	column.Int64PruningReady = true
 	return nil
+}
+
+func typedColumnBuildPartRowSelectionFromBlocks(blocks []typedColumnPreparedBlockPlan) (typedcolumn.PartRowSelection, bool, error) {
+	if len(blocks) == 0 {
+		return typedcolumn.PartRowSelection{}, false, nil
+	}
+	anyNarrowed := false
+	partRows := 0
+	for i := range blocks {
+		b := &blocks[i]
+		if b.Descriptor.FirstRow != partRows || b.Descriptor.RowCount < 0 {
+			return typedcolumn.PartRowSelection{}, false, nil
+		}
+		if partRows > maxCollectionInt-b.Descriptor.RowCount {
+			return typedcolumn.PartRowSelection{}, false, nil
+		}
+		partRows += b.Descriptor.RowCount
+		if !b.CandidateSelection.IsAll() {
+			anyNarrowed = true
+		}
+	}
+	if !anyNarrowed {
+		return typedcolumn.PartRowSelection{}, false, nil
+	}
+	var builder ordinalset.Builder
+	for i := range blocks {
+		b := &blocks[i]
+		if err := typedColumnAppendRowSelectionToBuilder(&builder, b.Descriptor.FirstRow, b.CandidateSelection); err != nil {
+			return typedcolumn.PartRowSelection{}, false, err
+		}
+	}
+	set, err := builder.Build()
+	if err != nil {
+		return typedcolumn.PartRowSelection{}, false, err
+	}
+	partSel, err := typedcolumn.NewPartRowSelectionFromSet(partRows, set)
+	ordinalset.ReleaseSet(set)
+	if err != nil {
+		return typedcolumn.PartRowSelection{}, false, err
+	}
+	return partSel, true, nil
+}
+
+func typedColumnAppendRowSelectionToBuilder(b *ordinalset.Builder, firstRow int, sel typedcolumn.RowSelection) error {
+	base := uint64(firstRow)
+	switch sel.Kind() {
+	case typedcolumn.RowSelectionEmpty:
+		return nil
+	case typedcolumn.RowSelectionAll:
+		if sel.Rows() > 0 {
+			b.AddRange(base, base+uint64(sel.Rows()))
+		}
+		return nil
+	case typedcolumn.RowSelectionRange:
+		start, end, ok := sel.SingleRange()
+		if !ok || start < 0 || end < start || end > sel.Rows() {
+			return fmt.Errorf("collections: typed-column prepared invalid range selection [%d,%d) rows=%d", start, end, sel.Rows())
+		}
+		if end > start {
+			b.AddRange(base+uint64(start), base+uint64(end))
+		}
+		return nil
+	case typedcolumn.RowSelectionRanges:
+		for _, r := range sel.Ranges() {
+			if r.Start < 0 || r.End < r.Start || r.End > sel.Rows() {
+				return fmt.Errorf("collections: typed-column prepared invalid ranges selection [%d,%d) rows=%d", r.Start, r.End, sel.Rows())
+			}
+			if r.End > r.Start {
+				b.AddRange(base+uint64(r.Start), base+uint64(r.End))
+			}
+		}
+		return nil
+	case typedcolumn.RowSelectionSparse:
+		for _, row := range sel.SparseRows() {
+			if row < 0 || row >= sel.Rows() {
+				return fmt.Errorf("collections: typed-column prepared invalid sparse row=%d rows=%d", row, sel.Rows())
+			}
+			b.Add(base + uint64(row))
+		}
+		return nil
+	case typedcolumn.RowSelectionBitmap:
+		rows := sel.Rows()
+		for wi, word := range sel.BitmapWords() {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				row := wi*64 + bit
+				if row < rows {
+					b.Add(base + uint64(row))
+				}
+				word &^= uint64(1) << uint(bit)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("collections: typed-column prepared unsupported row selection shape %s", sel.Shape().Kind)
+	}
 }
 
 func typedColumnPreparedCloneRowSelection(selection typedcolumn.RowSelection) (typedcolumn.RowSelection, error) {

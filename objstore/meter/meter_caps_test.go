@@ -919,6 +919,21 @@ func TestWrapBackend_All128SubsetsExactParity(t *testing.T) {
 		if _, ok := any(mb).(transparentUnwrapper); ok {
 			t.Fatalf("mask=%d: *MeteredBackend must not implement UnwrapTransparentBackend", mask)
 		}
+		if _, ok := any(mb).(objstore.RoutedGetWithETagBackend); ok {
+			t.Fatalf("mask=%d: *MeteredBackend must not implement RoutedGetWithETagBackend", mask)
+		}
+		if _, ok := any(mb).(objstore.RoutedStreamGetWithETagBackend); ok {
+			t.Fatalf("mask=%d: *MeteredBackend must not implement RoutedStreamGetWithETagBackend", mask)
+		}
+		if _, ok := any(mb).(objstore.RoutedSinglePassVerifier); ok {
+			t.Fatalf("mask=%d: *MeteredBackend must not implement RoutedSinglePassVerifier", mask)
+		}
+		if _, ok := any(mb).(objstore.RoutedVerifiedRangeBackend); ok {
+			t.Fatalf("mask=%d: *MeteredBackend must not implement RoutedVerifiedRangeBackend", mask)
+		}
+		if _, ok := any(mb).(objstore.RoutedConditionalStreamingPutBackend); ok {
+			t.Fatalf("mask=%d: *MeteredBackend must not implement RoutedConditionalStreamingPutBackend", mask)
+		}
 		uw, ok := wrapped.(transparentUnwrapper)
 		if !ok || uw.UnwrapTransparentBackend() != inner {
 			t.Fatalf("mask=%d: wrapped (%T) must implement UnwrapTransparentBackend returning inner", mask, wrapped)

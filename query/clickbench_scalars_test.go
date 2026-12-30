@@ -516,3 +516,171 @@ func BenchmarkExprClickBenchScalars(b *testing.B) {
 		}
 	})
 }
+
+func TestTrimScalars(t *testing.T) {
+	slots := map[string]int{"s": 0, "cut": 1}
+
+	oneArgCases := []struct {
+		name string
+		fn   string
+		in   string
+		want string
+	}{
+		{"trim_spaces", "TRIM", "   hello world   ", "hello world"},
+		{"trim_lowercase_name", "trim", "  abc  ", "abc"},
+		{"btrim_spaces", "BTRIM", "  hello  ", "hello"},
+		{"ltrim_spaces", "LTRIM", "  hello  ", "hello  "},
+		{"rtrim_spaces", "RTRIM", "  hello  ", "  hello"},
+		{"trim_all_spaces", "TRIM", "     ", ""},
+		{"ltrim_all_spaces", "LTRIM", "   ", ""},
+		{"rtrim_all_spaces", "RTRIM", "   ", ""},
+		{"trim_empty", "TRIM", "", ""},
+		{"btrim_empty", "BTRIM", "", ""},
+		{"ltrim_empty", "LTRIM", "", ""},
+		{"rtrim_empty", "RTRIM", "", ""},
+		{"trim_no_spaces", "TRIM", "clickbench", "clickbench"},
+		// PostgreSQL 1-arg trim removes only ASCII space (' '), preserving tabs/newlines.
+		{"trim_preserves_tab_newline", "TRIM", " \t hello \n ", "\t hello \n"},
+		{"ltrim_preserves_tab", "LTRIM", " \thello ", "\thello "},
+		{"rtrim_preserves_newline", "RTRIM", " hello\n ", " hello\n"},
+		{"trim_utf8_preserved", "TRIM", "  Éclair 日本語  ", "Éclair 日本語"},
+	}
+
+	for _, tc := range oneArgCases {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := query.Call(tc.fn, query.Field("s"))
+			got, err := evalTestExpr(t, expr, slots, []query.Value{query.StringValue(tc.in)})
+			if err != nil {
+				t.Fatalf("eval %s(%q) failed: %v", tc.fn, tc.in, err)
+			}
+			if got.Kind != query.KindString || got.AsString() != tc.want {
+				t.Fatalf("%s(%q) = (%v, %q), want (string, %q)", tc.fn, tc.in, got.Kind, got.AsString(), tc.want)
+			}
+		})
+	}
+
+	twoArgCases := []struct {
+		name string
+		fn   string
+		in   string
+		cut  string
+		want string
+	}{
+		{"trim_custom", "TRIM", "xyxtrimyyx", "xyz", "trim"},
+		{"btrim_custom", "BTRIM", "xyxtrimyyx", "xyz", "trim"},
+		{"ltrim_custom", "LTRIM", "zzzytest", "xyz", "test"},
+		{"rtrim_custom", "RTRIM", "testxxzx", "xyz", "test"},
+		{"trim_empty_cutset", "TRIM", "  hello  ", "", "  hello  "},
+		{"ltrim_empty_cutset", "LTRIM", "  hello  ", "", "  hello  "},
+		{"rtrim_empty_cutset", "RTRIM", "  hello  ", "", "  hello  "},
+		{"trim_explicit_space_cutset", "TRIM", "  hello  ", " ", "hello"},
+		{"trim_explicit_ws_cutset", "TRIM", " \t\nhello\r\n ", " \t\r\n", "hello"},
+		{"trim_all_cut_chars", "TRIM", "xyzyx", "xyz", ""},
+		{"trim_utf8_cutset", "TRIM", "«»Éclair»«", "«»", "Éclair"},
+		{"ltrim_utf8_cutset", "LTRIM", "日本語テスト日本語", "日本", "語テスト日本語"},
+		{"rtrim_utf8_cutset", "RTRIM", "日本語テスト日本語", "本語", "日本語テスト日"},
+		{"btrim_utf8_cutset", "BTRIM", "ééhélloéé", "é", "héllo"},
+	}
+
+	for _, tc := range twoArgCases {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := query.Call(tc.fn, query.Field("s"), query.Field("cut"))
+			got, err := evalTestExpr(t, expr, slots, []query.Value{
+				query.StringValue(tc.in),
+				query.StringValue(tc.cut),
+			})
+			if err != nil {
+				t.Fatalf("eval %s(%q, %q) failed: %v", tc.fn, tc.in, tc.cut, err)
+			}
+			if got.Kind != query.KindString || got.AsString() != tc.want {
+				t.Fatalf("%s(%q, %q) = (%v, %q), want (string, %q)", tc.fn, tc.in, tc.cut, got.Kind, got.AsString(), tc.want)
+			}
+		})
+	}
+
+	t.Run("null_propagation", func(t *testing.T) {
+		for _, fn := range []string{"TRIM", "BTRIM", "LTRIM", "RTRIM"} {
+			for _, expr := range []*query.Expr{
+				query.Call(fn, query.Lit(query.NullValue())),
+				query.Call(fn, query.Lit(query.MissingValue())),
+				query.Call(fn, query.Lit(query.NullValue()), query.Lit(query.StringValue("x"))),
+				query.Call(fn, query.Lit(query.StringValue("xxabcxx")), query.Lit(query.NullValue())),
+				query.Call(fn, query.Lit(query.StringValue("xxabcxx")), query.Lit(query.MissingValue())),
+			} {
+				got, err := evalTestExpr(t, expr, slots, nil)
+				if err != nil {
+					t.Fatalf("%s null eval err: %v", fn, err)
+				}
+				if !got.IsNullOrMissing() {
+					t.Fatalf("%s expected NULL, got %v", fn, got)
+				}
+			}
+		}
+	})
+
+	t.Run("lower_trim_composition_and_non_string", func(t *testing.T) {
+		expr := query.Call("LOWER", query.Call("TRIM", query.Field("s")))
+		got, err := evalTestExpr(t, expr, slots, []query.Value{query.StringValue("  Yandex.Direct  ")})
+		if err != nil {
+			t.Fatalf("LOWER(TRIM(...)) err: %v", err)
+		}
+		if got.Kind != query.KindString || got.AsString() != "yandex.direct" {
+			t.Fatalf("LOWER(TRIM(...)) = (%v, %q), want (string, %q)", got.Kind, got.AsString(), "yandex.direct")
+		}
+
+		// Non-string scalar coercion (int64 formatted via arena, then trimmed).
+		intExpr := query.Call("TRIM", query.Field("s"), query.Lit(query.StringValue("0")))
+		gotInt, err := evalTestExpr(t, intExpr, slots, []query.Value{query.Int64Value(10500)})
+		if err != nil {
+			t.Fatalf("TRIM(int64, '0') err: %v", err)
+		}
+		if gotInt.Kind != query.KindString || gotInt.AsString() != "105" {
+			t.Fatalf("TRIM(10500, '0') = (%v, %q), want (string, \"105\")", gotInt.Kind, gotInt.AsString())
+		}
+	})
+
+	t.Run("arity_and_arena_budget", func(t *testing.T) {
+		for _, fn := range []string{"TRIM", "BTRIM", "LTRIM", "RTRIM"} {
+			if _, err := evalTestExpr(t, query.Call(fn), slots, nil); err == nil {
+				t.Fatalf("%s() with 0 args should fail", fn)
+			}
+			if _, err := evalTestExpr(t, query.Call(fn, query.Lit(query.StringValue("a")), query.Lit(query.StringValue("b")), query.Lit(query.StringValue("c"))), slots, nil); err == nil {
+				t.Fatalf("%s() with 3 args should fail", fn)
+			}
+		}
+
+		ce, err := query.CompileExpr(query.Call("TRIM", query.Field("s")), func(path string) int { return slots[path] }, nil)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		tinyArena := query.NewByteArena(16)
+		_, err = ce.Eval([]query.Value{query.StringValue("  " + strings.Repeat("a", 32) + "  ")}, query.RowMeta{}, tinyArena, query.NullSemanticsSQL)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded for tiny arena, got %v", err)
+		}
+	})
+
+	t.Run("concurrent_eval_race", func(t *testing.T) {
+		ce, err := query.CompileExpr(query.Call("LOWER", query.Call("TRIM", query.Field("s"))), func(path string) int { return slots[path] }, nil)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				arena := query.NewByteArena(512)
+				for i := 0; i < 50; i++ {
+					arena.Reset()
+					got, err := ce.Eval([]query.Value{query.StringValue("  OpenStat.Ru  ")}, query.RowMeta{}, arena, query.NullSemanticsSQL)
+					if err != nil || got.AsString() != "openstat.ru" {
+						t.Errorf("concurrent eval = (%q, %v), want (\"openstat.ru\", nil)", got.AsString(), err)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	})
+}

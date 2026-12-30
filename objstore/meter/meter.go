@@ -161,9 +161,14 @@ type Snapshot struct {
 	// HTTPBytesOutIncomplete counts responses whose wire egress could not be
 	// measured completely (e.g. resp.Uncompressed == true, body read error, or
 	// closed before EOF such as ignored Range responses).
-	HTTPBytesOutIncomplete   uint64  `json:"http_bytes_out_incomplete,omitempty"`
-	EgressEstimateIncomplete bool    `json:"egress_estimate_incomplete,omitempty"`
-	EstimatedCostUSD         float64 `json:"estimated_cost_usd"`
+	HTTPBytesOutIncomplete        uint64  `json:"http_bytes_out_incomplete,omitempty"`
+	EgressEstimateIncomplete      bool    `json:"egress_estimate_incomplete,omitempty"`
+	VerificationStatCalls         uint64  `json:"verification_stat_calls,omitempty"`
+	VerificationRangeCalls        uint64  `json:"verification_range_calls,omitempty"`
+	VerificationBytesDown         uint64  `json:"verification_bytes_down,omitempty"`
+	VerificationCreditedCalls     uint64  `json:"verification_credited_calls,omitempty"`
+	VerificationCreditedBytesDown uint64  `json:"verification_credited_bytes_down,omitempty"`
+	EstimatedCostUSD              float64 `json:"estimated_cost_usd"`
 }
 
 type opCounters struct {
@@ -184,6 +189,14 @@ type httpCounters struct {
 	bytesOutIncomplete uint64
 }
 
+type verifyCounters struct {
+	statCalls     uint64
+	rangeCalls    uint64
+	bytesDown     uint64
+	creditedCalls uint64
+	creditedBytes uint64
+}
+
 // Meter tracks per-operation coherent request, byte, error, throttle, and
 // latency metrics for an objstore.Backend.
 type Meter struct {
@@ -193,6 +206,8 @@ type Meter struct {
 	ops         [opCount]opCounters
 	httpMu      sync.Mutex
 	http        httpCounters
+	verifyMu    sync.Mutex
+	verify      verifyCounters
 }
 
 // NewMeter constructs a new Meter with the given non-secret metadata.
@@ -306,6 +321,14 @@ func (m *Meter) Snapshot() Snapshot {
 	snap.HTTPUnmeteredBodyBytesRead = hc.unmeteredBodyBytes
 	snap.HTTPBytesOutIncomplete = hc.bytesOutIncomplete
 	snap.EgressEstimateIncomplete = snap.HTTPBytesOutIncomplete > 0 || snap.HTTPUnmeteredBodyBytesRead > 0
+	m.verifyMu.Lock()
+	vc := m.verify
+	m.verifyMu.Unlock()
+	snap.VerificationStatCalls = vc.statCalls
+	snap.VerificationRangeCalls = vc.rangeCalls
+	snap.VerificationBytesDown = vc.bytesDown
+	snap.VerificationCreditedCalls = vc.creditedCalls
+	snap.VerificationCreditedBytesDown = vc.creditedBytes
 	snap.EstimatedCostUSD = EstimateCostUSD(snap, 0).TotalEstimatedUSD
 	return snap
 }
@@ -368,6 +391,11 @@ func (m *Meter) Delta(prev Snapshot) Snapshot {
 	delta.HTTPUnmeteredBodyBytesRead = subU64(cur.HTTPUnmeteredBodyBytesRead, prev.HTTPUnmeteredBodyBytesRead)
 	delta.HTTPBytesOutIncomplete = subU64(cur.HTTPBytesOutIncomplete, prev.HTTPBytesOutIncomplete)
 	delta.EgressEstimateIncomplete = delta.HTTPBytesOutIncomplete > 0 || delta.HTTPUnmeteredBodyBytesRead > 0
+	delta.VerificationStatCalls = subU64(cur.VerificationStatCalls, prev.VerificationStatCalls)
+	delta.VerificationRangeCalls = subU64(cur.VerificationRangeCalls, prev.VerificationRangeCalls)
+	delta.VerificationBytesDown = subU64(cur.VerificationBytesDown, prev.VerificationBytesDown)
+	delta.VerificationCreditedCalls = subU64(cur.VerificationCreditedCalls, prev.VerificationCreditedCalls)
+	delta.VerificationCreditedBytesDown = subU64(cur.VerificationCreditedBytesDown, prev.VerificationCreditedBytesDown)
 	delta.EstimatedCostUSD = EstimateCostUSD(delta, 0).TotalEstimatedUSD
 	return delta
 }
@@ -384,7 +412,8 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 
 	var putListCalls uint64
 	var getHeadCalls uint64
-	if snap.WireMetered || snap.HTTPPutListBillable > 0 || snap.HTTPGetHeadBillable > 0 {
+	wireActive := snap.WireMetered || snap.HTTPPutListBillable > 0 || snap.HTTPGetHeadBillable > 0
+	if wireActive {
 		putListCalls = snap.HTTPPutListBillable
 		getHeadCalls = snap.HTTPGetHeadBillable
 	} else {
@@ -398,6 +427,10 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 				// DELETE requests are free on S3.
 			}
 		}
+		verifyCalls := snap.VerificationStatCalls + snap.VerificationRangeCalls
+		if verifyCalls > snap.VerificationCreditedCalls {
+			getHeadCalls += verifyCalls - snap.VerificationCreditedCalls
+		}
 	}
 
 	putListUSD := (float64(putListCalls) / 1000.0) * S3StandardPutListUSDPer1000
@@ -405,6 +438,8 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 	egressBytes := snap.TotalBytesDown
 	if snap.WireMetered {
 		egressBytes = snap.HTTPBytesOut
+	} else if snap.VerificationBytesDown > snap.VerificationCreditedBytesDown {
+		egressBytes += snap.VerificationBytesDown - snap.VerificationCreditedBytesDown
 	}
 	egressUSD := (float64(egressBytes) / bytesPerGiB) * S3StandardEgressUSDPerGiB
 
@@ -710,6 +745,217 @@ func (c capGetWithETag) GetWithETag(ctx context.Context, key string) ([]byte, st
 	return data, etag, err
 }
 
+type meteredGetReadCloser struct {
+	rc    io.ReadCloser
+	meter *Meter
+	start time.Time
+	n     atomic.Int64
+	mu    sync.Mutex
+	err   error
+	once  sync.Once
+}
+
+func (r *meteredGetReadCloser) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if n > 0 {
+		r.n.Add(int64(n))
+	}
+	if err != nil && err != io.EOF {
+		r.mu.Lock()
+		if r.err == nil {
+			r.err = err
+		}
+		r.mu.Unlock()
+	}
+	return n, err
+}
+
+func (r *meteredGetReadCloser) Close() error {
+	closeErr := r.rc.Close()
+	r.once.Do(func() {
+		r.mu.Lock()
+		recErr := r.err
+		r.mu.Unlock()
+		if recErr == nil {
+			recErr = closeErr
+		}
+		var out uint64
+		if n := r.n.Load(); n > 0 {
+			out = uint64(n)
+		}
+		r.meter.record(opGetWithETag, 0, out, time.Since(r.start), recErr)
+	})
+	return closeErr
+}
+
+var testOpenFSStreamHook func()
+
+// verifyObjectSHA256Routed is invoked only by the unexported wrapper structs
+// returned by WrapBackend (never promoted when a caller embeds
+// *MeteredBackend). It forwards objstore.RoutedSinglePassVerifier or concrete
+// *objstore.HTTPBackend or concrete *objstore.FSBackend (never promoted
+// FSBackend.VerifyObjectSHA256 on custom key-rewriting wrappers) so
+// verification runs in one bounded pass with zero pre-hash TOCTOU and meters
+// exact bytes read (0 on Content-Length/size mismatch).
+func (b *MeteredBackend) verifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	if rspv, ok := b.inner.(objstore.RoutedSinglePassVerifier); ok {
+		start := time.Now()
+		etag, n, err := rspv.VerifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			var out uint64
+			if n > 0 {
+				out = uint64(n)
+			}
+			b.meter.record(opGetWithETag, 0, out, time.Since(start), err)
+		}
+		return etag, n, err
+	}
+	if hb, ok := b.inner.(*objstore.HTTPBackend); ok {
+		start := time.Now()
+		etag, n, err := hb.VerifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			var out uint64
+			if n > 0 {
+				out = uint64(n)
+			}
+			b.meter.record(opGetWithETag, 0, out, time.Since(start), err)
+		}
+		return etag, n, err
+	}
+	if fsb, ok := b.inner.(*objstore.FSBackend); ok {
+		if testOpenFSStreamHook != nil {
+			testOpenFSStreamHook()
+		}
+		start := time.Now()
+		etag, n, err := fsb.VerifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			var out uint64
+			if n > 0 {
+				out = uint64(n)
+			}
+			b.meter.record(opGetWithETag, 0, out, time.Since(start), err)
+		}
+		return etag, n, err
+	}
+	return "", 0, errors.ErrUnsupported
+}
+
+// getWithETagRouted is invoked only by the unexported wrapper structs returned
+// by WrapBackend (never promoted when a caller embeds *MeteredBackend). It
+// independently checks RoutedGetWithETagBackend even when inner does not
+// implement GetWithETagBackend, and falls back to built-in GetWithETag.
+func (b *MeteredBackend) getWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	if rgwe, ok := b.inner.(objstore.RoutedGetWithETagBackend); ok {
+		start := time.Now()
+		data, etag, err := rgwe.GetWithETagRouted(ctx, key)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			b.meter.record(opGetWithETag, 0, uint64(len(data)), time.Since(start), err)
+		}
+		return data, etag, err
+	}
+	switch v := b.inner.(type) {
+	case *objstore.HTTPBackend, *objstore.FSBackend, *objstore.MemoryBackend:
+		gwe := v.(objstore.GetWithETagBackend)
+		start := time.Now()
+		data, etag, err := gwe.GetWithETag(ctx, key)
+		b.meter.record(opGetWithETag, 0, uint64(len(data)), time.Since(start), err)
+		return data, etag, err
+	default:
+		return nil, "", errors.ErrUnsupported
+	}
+}
+
+// getRangeVerifiedRouted is invoked only by the unexported wrapper structs
+// returned by WrapBackend (never promoted when a caller embeds
+// *MeteredBackend). It forwards objstore.RoutedVerifiedRangeBackend or
+// built-in *HTTPBackend/*FSBackend/*MemoryBackend verified range reads so
+// staging can pin a strong ETag from 206 responses when a full GET omits one.
+func (b *MeteredBackend) getRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	if rvr, ok := b.inner.(objstore.RoutedVerifiedRangeBackend); ok {
+		start := time.Now()
+		rr, err := rvr.GetRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			b.meter.record(opGetRangeVerified, 0, uint64(len(rr.Data)), time.Since(start), err)
+			return rr, err
+		}
+	}
+	if sv, ok := b.inner.(objstore.SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		if vr, hasVR := b.inner.(objstore.VerifiedRangeBackend); hasVR {
+			start := time.Now()
+			rr, err := vr.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+			if !errors.Is(err, errors.ErrUnsupported) {
+				b.meter.record(opGetRangeVerified, 0, uint64(len(rr.Data)), time.Since(start), err)
+			}
+			return rr, err
+		}
+	}
+	switch v := b.inner.(type) {
+	case *objstore.HTTPBackend, *objstore.FSBackend, *objstore.MemoryBackend:
+		vr := v.(objstore.VerifiedRangeBackend)
+		start := time.Now()
+		rr, err := vr.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+		b.meter.record(opGetRangeVerified, 0, uint64(len(rr.Data)), time.Since(start), err)
+		return rr, err
+	default:
+		return objstore.RangeResponse{}, errors.ErrUnsupported
+	}
+}
+
+// openGetWithETagRouted is invoked only by the unexported wrapper structs
+// returned by WrapBackend (never promoted when a caller embeds
+// *MeteredBackend). It independently checks RoutedStreamGetWithETagBackend and
+// streams concrete *objstore.HTTPBackend, *objstore.FSBackend, and
+// *objstore.MemoryBackend via OpenGetWithETag without buffering or draining on
+// early close.
+func (b *MeteredBackend) openGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if rs, ok := b.inner.(objstore.RoutedStreamGetWithETagBackend); ok {
+		start := time.Now()
+		rc, etag, err := rs.OpenGetWithETagRouted(ctx, key)
+		if err != nil {
+			if !errors.Is(err, errors.ErrUnsupported) {
+				b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			}
+			return nil, "", err
+		}
+		if rc == nil {
+			err := errors.New("objstore/meter: streaming verification reader is nil")
+			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			return nil, "", err
+		}
+		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
+	}
+	switch v := b.inner.(type) {
+	case *objstore.HTTPBackend:
+		start := time.Now()
+		rc, etag, err := v.OpenGetWithETag(ctx, key)
+		if err != nil {
+			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			return nil, "", err
+		}
+		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
+	case *objstore.FSBackend:
+		if testOpenFSStreamHook != nil {
+			testOpenFSStreamHook()
+		}
+		start := time.Now()
+		rc, etag, err := v.OpenGetWithETag(ctx, key)
+		if err != nil {
+			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			return nil, "", err
+		}
+		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
+	case *objstore.MemoryBackend:
+		start := time.Now()
+		rc, etag, err := v.OpenGetWithETag(ctx, key)
+		if err != nil {
+			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			return nil, "", err
+		}
+		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
+	}
+	return nil, "", errors.ErrUnsupported
+}
+
 type capList struct {
 	lst      objstore.ListBackend
 	lstMeter *Meter
@@ -743,7 +989,7 @@ func (c capConditional) PutIfAbsent(ctx context.Context, key string, data []byte
 	start := time.Now()
 	etag, err := c.cond.PutIfAbsent(ctx, key, data, contentType)
 	var bytesIn uint64
-	if err == nil {
+	if err == nil || errors.Is(err, objstore.ErrConditionalPutMissingETag) {
 		bytesIn = uint64(len(data))
 	}
 	c.condMeter.record(opPutIfAbsent, bytesIn, 0, time.Since(start), err)
@@ -754,7 +1000,7 @@ func (c capConditional) PutIfMatch(ctx context.Context, key string, data []byte,
 	start := time.Now()
 	etag, err := c.cond.PutIfMatch(ctx, key, data, contentType, expectedETag)
 	var bytesIn uint64
-	if err == nil {
+	if err == nil || errors.Is(err, objstore.ErrConditionalPutMissingETag) {
 		bytesIn = uint64(len(data))
 	}
 	c.condMeter.record(opPutIfMatch, bytesIn, 0, time.Since(start), err)
@@ -976,6 +1222,13 @@ func (c *countingReadAtSeeker) bytesRead() uint64 {
 	return c.sc.bytesRead()
 }
 
+// UnwrapBytePreservingReader exposes the wrapped reader so objstore can match
+// precomputed SHA-256 hints bound to the original *os.File without falling back
+// to UNSIGNED-PAYLOAD on metered >16 MiB uploads.
+func (c *countingReadAtSeeker) UnwrapBytePreservingReader() (io.Reader, bool) {
+	return c.r, true
+}
+
 func wrapPutReader(r io.Reader) (io.Reader, byteCounter) {
 	ra, hasRA := r.(io.ReaderAt)
 	s, hasSeek := r.(io.Seeker)
@@ -1046,7 +1299,7 @@ func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key s
 		etag, err = c.csp.PutReaderIfAbsent(ctx, key, nil, size, contentType)
 	}
 	var bytesIn uint64
-	if err == nil {
+	if err == nil || errors.Is(err, objstore.ErrConditionalPutMissingETag) {
 		if size >= 0 {
 			bytesIn = uint64(size)
 		} else if bc != nil {
@@ -1055,6 +1308,92 @@ func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key s
 	}
 	c.cspMeter.record(opPutReaderIfAbsent, bytesIn, 0, time.Since(start), err)
 	return etag, err
+}
+
+// putReaderIfAbsentRouted is invoked only by the unexported wrapper structs
+// returned by WrapBackend (never promoted when a caller embeds
+// *MeteredBackend). It forwards objstore.RoutedConditionalStreamingPutBackend
+// independently of ConditionalStreamingPutBackend, as well as built-in
+// *objstore.HTTPBackend, *objstore.FSBackend, and *objstore.MemoryBackend
+// conditional streaming creates.
+func (b *MeteredBackend) putReaderIfAbsentRouted(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	var fn func(context.Context, string, io.Reader, int64, string) (string, error)
+	if rcsp, ok := b.inner.(objstore.RoutedConditionalStreamingPutBackend); ok {
+		fn = rcsp.PutReaderIfAbsentRouted
+	} else {
+		switch v := b.inner.(type) {
+		case *objstore.HTTPBackend, *objstore.FSBackend, *objstore.MemoryBackend:
+			if csp, ok := v.(objstore.ConditionalStreamingPutBackend); ok {
+				fn = csp.PutReaderIfAbsent
+			}
+		}
+	}
+	if fn == nil {
+		return "", errors.ErrUnsupported
+	}
+	start := time.Now()
+	var (
+		etag string
+		err  error
+		bc   byteCounter
+	)
+	if r != nil {
+		var wrapped io.Reader
+		wrapped, bc = wrapPutReader(r)
+		etag, err = fn(ctx, key, wrapped, size, contentType)
+	} else {
+		etag, err = fn(ctx, key, nil, size, contentType)
+	}
+	if !errors.Is(err, errors.ErrUnsupported) {
+		var bytesIn uint64
+		if err == nil || errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+			if size >= 0 {
+				bytesIn = uint64(size)
+			} else if bc != nil {
+				bytesIn = bc.bytesRead()
+			}
+		}
+		b.meter.record(opPutReaderIfAbsent, bytesIn, 0, time.Since(start), err)
+	}
+	return etag, err
+}
+
+// RecordTransparentRangeRead implements objstore.TransparentRangeMeter so
+// CachedRangeReaderAt preserves outer metering when dispatching directly
+// through an inner *objstore.FailoverBackend.
+func (b *MeteredBackend) RecordTransparentRangeRead(verified bool, bytesOut uint64, elapsed time.Duration, err error) {
+	op := opGetRange
+	if verified {
+		op = opGetRangeVerified
+	}
+	b.meter.record(op, 0, bytesOut, elapsed, err)
+}
+
+// RecordTransparentVerificationIO implements objstore.TransparentRangeMeter so
+// non-wire cost estimates account for verification Stat/chunk calls and bytes
+// downloaded (including partial work before failure) without double-counting
+// logical range calls or overriding wire HTTP counters.
+func (b *MeteredBackend) RecordTransparentVerificationIO(statCalls, rangeCalls, bytesDown, creditedCalls, creditedBytes int64) {
+	if b == nil || b.meter == nil {
+		return
+	}
+	b.meter.verifyMu.Lock()
+	if statCalls > 0 {
+		b.meter.verify.statCalls += uint64(statCalls)
+	}
+	if rangeCalls > 0 {
+		b.meter.verify.rangeCalls += uint64(rangeCalls)
+	}
+	if bytesDown > 0 {
+		b.meter.verify.bytesDown += uint64(bytesDown)
+	}
+	if creditedCalls > 0 {
+		b.meter.verify.creditedCalls += uint64(creditedCalls)
+	}
+	if creditedBytes > 0 {
+		b.meter.verify.creditedBytes += uint64(creditedBytes)
+	}
+	b.meter.verifyMu.Unlock()
 }
 
 type countingReadCloser struct {

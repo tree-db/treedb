@@ -20,6 +20,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
+	"treedb.dev/internal/ordinalset"
 	"treedb.dev/query"
 )
 
@@ -1222,18 +1223,20 @@ func (r *memTableRows) Next(dest []driver.Value) error {
 // --- Internal resolved subquery AST nodes (never produced by parser) ---
 
 type resolvedInSubqueryExpr struct {
-	Child   Expr
-	Values  []query.Value
-	HasNull bool
-	Negated bool
+	Child       Expr
+	Values      []query.Value
+	Int64Domain *ordinalset.Int64DomainSet
+	HasNull     bool
+	Negated     bool
 }
 
 func (*resolvedInSubqueryExpr) exprNode() {}
 
 type resolvedExistsExpr struct {
-	OuterExprs []Expr
-	KeySet     map[uint64][][]query.Value
-	Negated    bool
+	OuterExprs  []Expr
+	Int64Domain *ordinalset.Int64DomainSet
+	KeySet      map[uint64][][]query.Value
+	Negated     bool
 }
 
 func (*resolvedExistsExpr) exprNode() {}
@@ -1508,6 +1511,21 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			}
 			ec.ctes[cte.Name] = mat
 		}
+	}
+
+	// Pre-load decorrelation fast path: rewrite single-table WHERE EXISTS / NOT EXISTS,
+	// uncorrelated IN / NOT IN, and uncorrelated scalar subqueries into native
+	// columnar predicates so large tables skip memTable materialization.
+	var preResolvedWhere Expr
+	if !zeroRowMode && ec.loadTable == nil && stmt.HasExtended {
+		tbl, resolvedWhere, handled, dErr := ec.tryExecNativeDecorrelatedWhere(stmt, outer)
+		if dErr != nil {
+			return nil, dErr
+		}
+		if handled {
+			return tbl, nil
+		}
+		preResolvedWhere = resolvedWhere
 	}
 
 	// Fast path: if this sub-SELECT has no extended features, no CTE reference,
@@ -1787,9 +1805,13 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 				return nil, err
 			}
 		} else {
-			resolvedWhere, err := ec.resolveSubqueriesInExpr(stmt.Where, curScope, src)
-			if err != nil {
-				return nil, err
+			resolvedWhere := preResolvedWhere
+			if resolvedWhere == nil {
+				var err error
+				resolvedWhere, err = ec.resolveSubqueriesInExpr(stmt.Where, curScope, src)
+				if err != nil {
+					return nil, err
+				}
 			}
 			ce, err := compileMemExpr(resolvedWhere, src, ec.params)
 			if err != nil {
@@ -5184,7 +5206,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 			return nil, err
 		}
 		if selectRefsOuter(n.Query, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
-			return nil, fmt.Errorf("%w: correlated scalar subqueries are not supported", ErrUnsupportedSQL)
+			return ec.decorrelateScalarAggSubquery(n, outer)
 		}
 		tbl, err := ec.evalSelect(n.Query, nil)
 		if err != nil {
@@ -5242,6 +5264,36 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		isUUIDIn := subIsUUID || lhsIsUUID
 		if isUUIDIn && !lhsIsUUID {
 			ch = &CastExpr{Expr: ch, TargetType: "UUID"}
+		}
+		if !isUUIDIn && len(tbl.rows) > 64 {
+			allInt64 := true
+			hasNull := false
+			intKeys := make([]int64, 0, len(tbl.rows))
+			for _, r := range tbl.rows {
+				if r[0].IsNullOrMissing() {
+					hasNull = true
+					continue
+				}
+				if r[0].Kind != query.KindInt64 {
+					allInt64 = false
+					break
+				}
+				intKeys = append(intKeys, r[0].I64)
+			}
+			if allInt64 && len(intKeys) > 0 {
+				if ds, ok := ordinalset.NewInt64DomainSetWithNull(intKeys, hasNull); ok {
+					if err := ec.budget.addBytes(int64(ds.MemBytes()) + 64); err != nil {
+						ds.Release()
+						return nil, err
+					}
+					return &resolvedInSubqueryExpr{
+						Child:       ch,
+						Int64Domain: ds,
+						HasNull:     hasNull,
+						Negated:     n.Negated,
+					}, nil
+				}
+			}
 		}
 		valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
 		if nRows := int64(len(tbl.rows)); nRows > 0 {
@@ -5507,6 +5559,10 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 }
 
 func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerScope) (Expr, error) {
+	return ec.resolveExistsSubqueryWithMode(ex, outer, false, nil)
+}
+
+func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *outerScope, allowNativeInRewrite bool, outerUUIDCol func(*IdentExpr) bool) (Expr, error) {
 	sub := ex.Query
 	scopeCTEs := ec.ctes
 	if len(sub.With) > 0 {
@@ -5731,48 +5787,7 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 		return &LiteralExpr{Val: query.BoolValue(!ex.Negated)}, nil
 	}
 
-	// Execute inner query once projecting the inner correlation keys.
-	innerProj := make([]SelectItem, len(innerCorrExprs))
-	for i, ie := range innerCorrExprs {
-		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
-	}
-	innerCopy := *sub
-	innerCopy.Select = innerProj
-	innerCopy.Where = combineAndConjuncts(innerOnly)
-	innerCopy.OrderBy = nil
-	innerCopy.HasExtended = true
-
-	innerTbl, err := ec.evalSelect(&innerCopy, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	if nRows := int64(len(innerTbl.rows)); nRows > 0 {
-		if err := ec.budget.addBytes(nRows*56 + 64); err != nil {
-			return nil, err
-		}
-	}
-	keySet := make(map[uint64][][]query.Value, len(innerTbl.rows))
-	for _, r := range innerTbl.rows {
-		hasNull := false
-		for _, v := range r {
-			if v.IsNullOrMissing() {
-				hasNull = true
-				break
-			}
-		}
-		if hasNull {
-			continue
-		}
-		h := query.HashValueTuple(r)
-		keySet[h] = append(keySet[h], r)
-	}
-
-	return &resolvedExistsExpr{
-		OuterExprs: outerCorrExprs,
-		KeySet:     keySet,
-		Negated:    ex.Negated,
-	}, nil
+	return ec.buildDecorrelatedExistsExpr(sub, innerOnly, innerCorrExprs, outerCorrExprs, ex.Negated, allowNativeInRewrite, outerUUIDCol)
 }
 
 // --- In-memory GROUP BY & Aggregates ---
@@ -5863,6 +5878,12 @@ func containsNonWindowAggregate(e Expr) bool {
 	case *resolvedInSubqueryExpr:
 		return containsNonWindowAggregate(n.Child)
 	case *resolvedExistsExpr:
+		for _, oe := range n.OuterExprs {
+			if containsNonWindowAggregate(oe) {
+				return true
+			}
+		}
+	case *resolvedScalarAggSubqueryExpr:
 		for _, oe := range n.OuterExprs {
 			if containsNonWindowAggregate(oe) {
 				return true
@@ -6548,11 +6569,22 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				}
 				outerExprs[i] = re
 			}
-			return &resolvedExistsExpr{
-				OuterExprs: outerExprs,
-				KeySet:     n.KeySet,
-				Negated:    n.Negated,
-			}, nil
+			cp := *n
+			cp.OuterExprs = outerExprs
+			return &cp, nil
+
+		case *resolvedScalarAggSubqueryExpr:
+			outerExprs := make([]Expr, len(n.OuterExprs))
+			for i, oe := range n.OuterExprs {
+				re, err := rewriteAggExpr(oe, resolveAliases)
+				if err != nil {
+					return nil, err
+				}
+				outerExprs[i] = re
+			}
+			cp := *n
+			cp.OuterExprs = outerExprs
+			return &cp, nil
 
 		case *resolvedInSubqueryExpr:
 			ch, err := rewriteAggExpr(n.Child, resolveAliases)
@@ -6560,10 +6592,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				return nil, err
 			}
 			return &resolvedInSubqueryExpr{
-				Child:   ch,
-				Values:  n.Values,
-				HasNull: n.HasNull,
-				Negated: n.Negated,
+				Child:       ch,
+				Values:      n.Values,
+				Int64Domain: n.Int64Domain,
+				HasNull:     n.HasNull,
+				Negated:     n.Negated,
 			}, nil
 
 		default:
@@ -7093,7 +7126,7 @@ func exprHasCustomNode(e Expr) bool {
 		return false
 	}
 	switch n := e.(type) {
-	case *resolvedInSubqueryExpr, *resolvedExistsExpr:
+	case *resolvedInSubqueryExpr, *resolvedExistsExpr, *resolvedScalarAggSubqueryExpr:
 		return true
 	case *BinaryExpr:
 		return exprHasCustomNode(n.Left) || exprHasCustomNode(n.Right)
@@ -7261,6 +7294,48 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 		if err != nil {
 			return nil, err
 		}
+		if n.Int64Domain != nil {
+			ds := n.Int64Domain
+			hasNull := n.HasNull
+			negated := n.Negated
+			totalLen := ds.Len()
+			if hasNull {
+				totalLen++
+			}
+			return func(row []query.Value) (query.Value, error) {
+				lhs, err := chCE.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if totalLen == 0 {
+					return query.BoolValue(negated), nil
+				}
+				if lhs.IsNullOrMissing() {
+					return query.NullValue(), nil
+				}
+				matched := false
+				switch lhs.Kind {
+				case query.KindInt64, query.KindDateTime:
+					matched = ds.ContainsInt64(lhs.I64)
+				case query.KindUint64:
+					if lhs.U64 <= math.MaxInt64 {
+						matched = ds.ContainsInt64(int64(lhs.U64))
+					}
+				case query.KindFloat64:
+					f := lhs.F64
+					if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= float64(math.MinInt64) && f < 0x1p63 {
+						matched = ds.ContainsInt64(int64(f))
+					}
+				}
+				if matched {
+					return query.BoolValue(!negated), nil
+				}
+				if hasNull {
+					return query.NullValue(), nil
+				}
+				return query.BoolValue(negated), nil
+			}, nil
+		}
 		// Pre-index non-null values in a hash map for O(1) lookup.
 		valBuckets := make(map[uint64][]query.Value, len(n.Values))
 		for _, v := range n.Values {
@@ -7301,39 +7376,10 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 		}, nil
 
 	case *resolvedExistsExpr:
-		outerCEs := make([]*compiledMemExpr, len(n.OuterExprs))
-		for i, oe := range n.OuterExprs {
-			ce, err := compileMemExpr(oe, tbl, params)
-			if err != nil {
-				return nil, err
-			}
-			outerCEs[i] = ce
-		}
-		return func(row []query.Value) (query.Value, error) {
-			tuple := make([]query.Value, len(outerCEs))
-			for i, ce := range outerCEs {
-				v, err := ce.eval(row)
-				if err != nil {
-					return query.Value{}, err
-				}
-				if v.IsNullOrMissing() {
-					return query.BoolValue(n.Negated), nil
-				}
-				tuple[i] = v
-			}
-			h := query.HashValueTuple(tuple)
-			found := false
-			for _, cand := range n.KeySet[h] {
-				if valueTuplesEqual(cand, tuple) {
-					found = true
-					break
-				}
-			}
-			if n.Negated {
-				found = !found
-			}
-			return query.BoolValue(found), nil
-		}, nil
+		return compileResolvedExistsMemExpr(n, tbl, params)
+
+	case *resolvedScalarAggSubqueryExpr:
+		return compileResolvedScalarAggMemExpr(n, tbl, params)
 
 	case *BinaryExpr:
 		lCE, err := compileMemExpr(n.Left, tbl, params)
@@ -7524,7 +7570,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 			return nil, nil
 		}
 		switch x := node.(type) {
-		case *resolvedInSubqueryExpr, *resolvedExistsExpr:
+		case *resolvedInSubqueryExpr, *resolvedExistsExpr, *resolvedScalarAggSubqueryExpr:
 			fn, err := compileCustomMemExpr(x, tbl, params)
 			if err != nil {
 				return nil, err

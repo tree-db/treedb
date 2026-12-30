@@ -1335,6 +1335,10 @@ type customListGetBackend struct {
 	deleteCalls  int
 }
 
+func (b *customListGetBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
+}
+
 func (b *customListGetBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
 	page, err := b.MemoryBackend.List(ctx, prefix, cursor, maxKeys)
 	if err != nil {
@@ -1508,6 +1512,10 @@ type hookBackend struct {
 	listHookFired   bool
 	deleteHookFired bool
 	deleteCalls     int
+}
+
+func (b *hookBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
 }
 
 func (b *hookBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
@@ -2017,6 +2025,10 @@ func (b *conditionalWithoutGetWithETagBackend) PutIfMatch(ctx context.Context, k
 type cursorCycleBackend struct {
 	*objstore.MemoryBackend
 	deleteCalls int
+}
+
+func (b *cursorCycleBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
 }
 
 func (b *cursorCycleBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
@@ -2920,6 +2932,10 @@ type rollbackMutatingListBackend struct {
 	onListPrefix string
 	once         sync.Once
 	hook         func()
+}
+
+func (b *rollbackMutatingListBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
 }
 
 func (b *rollbackMutatingListBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {

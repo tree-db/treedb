@@ -1103,3 +1103,100 @@ func TestStageIncrementalSnapshotRejectsReplacedDBDirAtSamePath(t *testing.T) {
 		t.Fatalf("expected 0 uploaded objects on rejected DB directory mismatch, got %v", page.Objects)
 	}
 }
+
+type restoreOpaqueMemWrapper struct {
+	*objstore.MemoryBackend
+	prefix string
+}
+
+func (w *restoreOpaqueMemWrapper) k(key string) string { return w.prefix + key }
+
+func (w *restoreOpaqueMemWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.MemoryBackend.Get(ctx, w.k(key))
+}
+
+func (w *restoreOpaqueMemWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.MemoryBackend.Stat(ctx, w.k(key))
+}
+
+func (w *restoreOpaqueMemWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.MemoryBackend.Put(ctx, w.k(key), data, contentType)
+}
+
+func (w *restoreOpaqueMemWrapper) Delete(ctx context.Context, key string) error {
+	return w.MemoryBackend.Delete(ctx, w.k(key))
+}
+
+func (w *restoreOpaqueMemWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.MemoryBackend.PutIfAbsent(ctx, w.k(key), data, contentType)
+}
+
+func (w *restoreOpaqueMemWrapper) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return w.MemoryBackend.PutIfMatch(ctx, w.k(key), data, contentType, expectedETag)
+}
+
+type restoreRoutedMemWrapper struct {
+	*restoreOpaqueMemWrapper
+	routedHits int
+}
+
+func (w *restoreRoutedMemWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	w.routedHits++
+	return w.MemoryBackend.GetWithETag(ctx, w.k(key))
+}
+
+func TestRestoreSnapshotWithOptions_RoutedManifestRead(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	srcDB, err := treedb.Open(treedb.Options{Dir: srcDir})
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	if err := srcDB.Set([]byte("k"), []byte("v")); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("Set: %v", err)
+	}
+	mem := objstore.NewMemoryBackend()
+	if _, err := objstore.PublishSnapshot(ctx, srcDB, srcDir, mem, "pfx", objstore.PublishOptions{
+		SnapshotID: "snap-untranslated",
+	}); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("PublishSnapshot untranslated: %v", err)
+	}
+	if _, err := objstore.PublishSnapshot(ctx, srcDB, srcDir, mem, "ns/pfx", objstore.PublishOptions{
+		SnapshotID: "snap-translated",
+	}); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("PublishSnapshot translated: %v", err)
+	}
+	_ = srcDB.Close()
+
+	_, wantETag, err := mem.GetWithETag(ctx, "ns/pfx/"+objstore.DefaultManifestFileName)
+	if err != nil {
+		t.Fatalf("GetWithETag translated manifest: %v", err)
+	}
+
+	// Opaque wrapper embedding *MemoryBackend without routed ETag read must fail closed.
+	opaque := &restoreOpaqueMemWrapper{MemoryBackend: mem, prefix: "ns/"}
+	dstOpaque := filepath.Join(t.TempDir(), "dst-opaque")
+	if _, _, err := objstore.RestoreSnapshotWithOptions(ctx, opaque, "pfx", dstOpaque, objstore.RestoreOptions{}); err == nil || !strings.Contains(err.Error(), "GetWithETagBackend") {
+		t.Fatalf("opaque RestoreSnapshotWithOptions err=%v, want GetWithETagBackend fail-closed error", err)
+	}
+
+	// Wrapper opting into GetWithETagRouted must read the translated manifest and ETag.
+	routed := &restoreRoutedMemWrapper{restoreOpaqueMemWrapper: opaque}
+	dstRouted := filepath.Join(t.TempDir(), "dst-routed")
+	gotManifest, gotETag, err := objstore.RestoreSnapshotWithOptions(ctx, routed, "pfx", dstRouted, objstore.RestoreOptions{})
+	if err != nil {
+		t.Fatalf("routed RestoreSnapshotWithOptions: %v", err)
+	}
+	if routed.routedHits != 1 {
+		t.Fatalf("routedHits=%d, want 1", routed.routedHits)
+	}
+	if gotManifest.SnapshotID != "snap-translated" {
+		t.Fatalf("SnapshotID=%q, want snap-translated", gotManifest.SnapshotID)
+	}
+	if gotETag != wantETag {
+		t.Fatalf("ETag=%q, want %q", gotETag, wantETag)
+	}
+}

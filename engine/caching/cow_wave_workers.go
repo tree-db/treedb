@@ -1,0 +1,275 @@
+package caching
+
+import (
+	"errors"
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
+
+const (
+	defaultCOWWaveWorkerMax       = 16
+	defaultCOWWaveWorkerThreshold = 64
+)
+
+var errCOWWaveGoexit = errors.New("treedb: cow wave task exited via runtime.Goexit")
+
+type cowWaveWorkerState struct {
+	wake chan struct{}
+	dead atomic.Bool
+	_    [55]byte
+}
+
+// cowWaveWorkerPool executes indexed intra-wave tasks across a bounded set of
+// lazily spawned persistent worker goroutines. Small waves bypass inline on the
+// caller goroutine with zero allocations and zero wakeups.
+type cowWaveWorkerPool struct {
+	maxWorkers int
+	threshold  int
+
+	closedAtomic  atomic.Bool
+	spawnedAtomic atomic.Int32
+
+	// runMu serializes active waves and coordinates lazy startup with Close.
+	runMu   sync.Mutex
+	closed  bool
+	spawned int
+	stopCh  chan struct{}
+	doneCh  chan struct{}
+	wg      sync.WaitGroup
+	workers []cowWaveWorkerState
+
+	// Active wave descriptor: immutable between leader publish (before sending
+	// on workers[i].wake) and leader completion (after remaining reaches 0).
+	fn       func(taskIdx int)
+	numTasks int64
+
+	// Hot shared task-stealing cursor isolated on its own cache line.
+	_        [56]byte
+	nextTask atomic.Int64
+
+	// Completion barrier counter isolated on its own cache line.
+	_         [56]byte
+	remaining atomic.Int64
+
+	// First-panic capture: written only by the winning CAS inside runWaveTasks
+	// and read by the leader strictly after remaining reaches 0.
+	hasPanic   atomic.Bool
+	panicValue any
+}
+
+func newCOWWaveWorkerPool(maxWorkers, threshold int) *cowWaveWorkerPool {
+	if maxWorkers <= 0 {
+		maxWorkers = runtime.GOMAXPROCS(0)
+	}
+	if maxWorkers < 1 {
+		maxWorkers = 1
+	} else if maxWorkers > defaultCOWWaveWorkerMax {
+		maxWorkers = defaultCOWWaveWorkerMax
+	}
+	if threshold <= 0 {
+		threshold = defaultCOWWaveWorkerThreshold
+	}
+	return &cowWaveWorkerPool{
+		maxWorkers: maxWorkers,
+		threshold:  threshold,
+	}
+}
+
+func (p *cowWaveWorkerPool) spawnedCount() int {
+	if p == nil {
+		return 0
+	}
+	return int(p.spawnedAtomic.Load())
+}
+
+// Run executes fn(0..numTasks-1). When p is nil, closed, single-worker,
+// numTasks <= 1, or totalWork < threshold, all tasks run synchronously on the
+// caller goroutine with zero synchronization overhead.
+//
+// If any task panics, Run waits for all participating workers in the current
+// wave to finish their active task before re-panicking the first captured value
+// on the caller goroutine.
+func (p *cowWaveWorkerPool) Run(numTasks, totalWork int, fn func(taskIdx int)) {
+	if numTasks <= 0 || fn == nil {
+		return
+	}
+	if p == nil || numTasks == 1 || totalWork < p.threshold || p.maxWorkers <= 1 || p.closedAtomic.Load() {
+		for i := 0; i < numTasks; i++ {
+			fn(i)
+		}
+		return
+	}
+	p.runParallel(numTasks, fn)
+}
+
+//go:noinline
+func (p *cowWaveWorkerPool) runParallel(numTasks int, fn func(taskIdx int)) {
+	p.runMu.Lock()
+	if p.closed {
+		p.runMu.Unlock()
+		for i := 0; i < numTasks; i++ {
+			fn(i)
+		}
+		return
+	}
+
+	wantHelpers := numTasks - 1
+	if limit := p.maxWorkers - 1; wantHelpers > limit {
+		wantHelpers = limit
+	}
+	if p.stopCh == nil {
+		p.stopCh = make(chan struct{})
+		p.doneCh = make(chan struct{}, 1)
+		p.workers = make([]cowWaveWorkerState, p.maxWorkers-1)
+	}
+	for p.spawned < wantHelpers {
+		idx := p.spawned
+		p.workers[idx].wake = make(chan struct{}, 1)
+		p.spawned++
+		p.spawnedAtomic.Store(int32(p.spawned))
+		p.wg.Add(1)
+		go p.workerLoop(idx)
+	}
+
+	for i := 0; i < wantHelpers; i++ {
+		if p.workers[i].dead.Load() {
+			p.workers[i].dead.Store(false)
+			p.workers[i].wake = make(chan struct{}, 1)
+			p.wg.Add(1)
+			go p.workerLoop(i)
+		}
+	}
+
+	p.fn = fn
+	p.numTasks = int64(numTasks)
+	p.nextTask.Store(0)
+	p.hasPanic.Store(false)
+	p.panicValue = nil
+	p.remaining.Store(int64(wantHelpers + 1))
+
+	for i := 0; i < wantHelpers; i++ {
+		p.workers[i].wake <- struct{}{}
+	}
+
+	leaderFinished := false
+	defer func() {
+		if !leaderFinished {
+			// Leader is unwinding via runtime.Goexit(); wait for all active
+			// helpers before clearing wave state and releasing runMu so no
+			// helper outlives the wave or deadlocks subsequent Run/Close calls.
+			if p.remaining.Add(-1) != 0 {
+				<-p.doneCh
+			}
+			p.fn = nil
+			p.panicValue = nil
+			p.runMu.Unlock()
+		}
+	}()
+
+	p.runWaveTasks()
+	if p.remaining.Add(-1) != 0 {
+		<-p.doneCh
+	}
+
+	panicked := p.hasPanic.Load()
+	pv := p.panicValue
+	p.fn = nil
+	p.panicValue = nil
+	leaderFinished = true
+	p.runMu.Unlock()
+
+	if panicked {
+		panic(pv)
+	}
+}
+
+func (p *cowWaveWorkerPool) recordPanic(r any) {
+	if p.hasPanic.CompareAndSwap(false, true) {
+		p.panicValue = r
+	}
+}
+
+func (p *cowWaveWorkerPool) runWaveTasks() {
+	normalReturn := false
+	innerFinished := false
+	var panicVal any
+	defer func() {
+		if !innerFinished {
+			// runtime.Goexit() bypasses recover() and skips code after the inner func().
+			p.recordPanic(errCOWWaveGoexit)
+			p.nextTask.Store(p.numTasks)
+		}
+	}()
+	func() {
+		defer func() {
+			if !normalReturn {
+				panicVal = recover()
+			}
+		}()
+		fn := p.fn
+		n := p.numTasks
+		for {
+			idx := p.nextTask.Add(1) - 1
+			if idx >= n {
+				normalReturn = true
+				return
+			}
+			fn(int(idx))
+		}
+	}()
+	innerFinished = true
+	if !normalReturn {
+		// Real panic (including panic(nil) under GODEBUG=panicnil=1).
+		p.recordPanic(panicVal)
+		p.nextTask.Store(p.numTasks)
+	}
+}
+
+func (p *cowWaveWorkerPool) runWaveWithBarrier(idx int) {
+	completed := false
+	defer func() {
+		if !completed {
+			// Worker is unwinding via runtime.Goexit(); mark its slot dead so
+			// the next wave respawns it before sending on wake.
+			p.workers[idx].dead.Store(true)
+		}
+		if p.remaining.Add(-1) == 0 {
+			p.doneCh <- struct{}{}
+		}
+	}()
+	p.runWaveTasks()
+	completed = true
+}
+
+func (p *cowWaveWorkerPool) workerLoop(idx int) {
+	defer p.wg.Done()
+	wake := p.workers[idx].wake
+	stop := p.stopCh
+	for {
+		select {
+		case <-wake:
+			p.runWaveWithBarrier(idx)
+		case <-stop:
+			return
+		}
+	}
+}
+
+// Close idempotently stops and joins all spawned worker goroutines. Any
+// subsequent Run calls execute synchronously on the caller goroutine.
+func (p *cowWaveWorkerPool) Close() {
+	if p == nil {
+		return
+	}
+	p.runMu.Lock()
+	if !p.closed {
+		p.closed = true
+		p.closedAtomic.Store(true)
+		if p.stopCh != nil {
+			close(p.stopCh)
+		}
+	}
+	p.runMu.Unlock()
+	p.wg.Wait()
+}

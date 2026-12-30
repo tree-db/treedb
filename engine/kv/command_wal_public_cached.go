@@ -285,6 +285,23 @@ func (tdb *DB) recordPublicCommandWALPendingLSN(lsn uint64) {
 	}
 }
 
+func (tdb *DB) recordPublicCommandWALPendingLSNRange(firstLSN, lastLSN uint64) {
+	if tdb == nil || firstLSN == 0 || lastLSN < firstLSN {
+		return
+	}
+	count := lastLSN - firstLSN + 1
+	tdb.commandWALPendingMu.Lock()
+	defer tdb.commandWALPendingMu.Unlock()
+	tdb.commandWALLiveFrames.Add(count)
+	first := tdb.commandWALFirst.Load()
+	if first == 0 || firstLSN < first {
+		tdb.commandWALFirst.Store(firstLSN)
+	}
+	if last := tdb.commandWALLast.Load(); lastLSN > last {
+		tdb.commandWALLast.Store(lastLSN)
+	}
+}
+
 func (tdb *DB) publicCommandWALLiveStatsInto(stats map[string]string) {
 	if tdb == nil || stats == nil || !tdb.commandWALCached {
 		return
@@ -2011,9 +2028,19 @@ func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWithSpare(app
 	return err
 }
 
-var _ db.NativeCommandWALWaveCompletion = (*nativePublicCommandWALCompletion)(nil)
+var (
+	_ db.NativeCommandWALWaveCompletion         = (*nativePublicCommandWALCompletion)(nil)
+	_ db.NativeCommandWALVectoredWaveCompletion = (*nativePublicCommandWALCompletion)(nil)
+)
 
 func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWave(members []db.NativeCommandWALWaveMember) (int, func(), error) {
+	return c.RegisterNativeCommandWALWaveWithGuard(members, nil)
+}
+
+func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWaveWithGuard(
+	members []db.NativeCommandWALWaveMember,
+	acquireGuard func() (*db.CommandWALStagingGuardV1, error),
+) (int, func(), error) {
 	if c == nil || c.db == nil || !c.db.commandWALCached || c.db.backend == nil || len(members) == 0 {
 		return 0, nil, ErrClosed
 	}
@@ -2037,7 +2064,7 @@ func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWave(members 
 		}
 		comps[i] = mc
 	}
-	return tdb.registerPublicCommandWALNativeWave(comps, members)
+	return tdb.registerPublicCommandWALNativeWave(comps, members, acquireGuard)
 }
 func (c *nativePublicCommandWALCompletion) NativeCommandWALTicket() uint64 {
 	if c == nil {
@@ -2082,6 +2109,11 @@ func (c *nativePublicCommandWALCompletion) CompleteNativeCommandWAL(installErr e
 	publication := registration.publicCommandWALPublication
 	result.AssignedLSN = registration.assignedLSN
 	err = installErr
+	if err == nil && !registration.awaiting && registration.assignedLSN != 0 && tdb.commandWALGroupCommit.hasTerminalErr.Load() {
+		tdb.commandWALGroupCommit.mu.Lock()
+		err = tdb.commandWALGroupCommit.terminalErr
+		tdb.commandWALGroupCommit.mu.Unlock()
+	}
 	if err == nil {
 		result.WaitAttempted = registration.awaiting && registration.durable && registration.assignedLSN != 0
 		var wait time.Duration

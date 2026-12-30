@@ -159,8 +159,8 @@ func nativeTextForwardIdentityCharge(ids hybridScalarIDs, paths uint64) (uint64,
 	for path := uint64(0); path < paths; path++ {
 		charge.array(1, uint64(unsafe.Sizeof(textV2SearchOrdinalAllowSet{})))
 		charge.array(count, uint64(unsafe.Sizeof(string(""))))
+		charge.array(count, uint64(unsafe.Sizeof(textV2SearchForwardIdentityEntry{})))
 		charge.array(count, uint64(unsafe.Sizeof(uint64(0))))
-		charge.mapEntries(count, uint64(unsafe.Sizeof(uint64(0)))+uint64(unsafe.Sizeof(textV2SearchForwardIdentity{})))
 		for id := range ids.all {
 			length := uint64(len(id))
 			if length > ^uint64(0)-2 {

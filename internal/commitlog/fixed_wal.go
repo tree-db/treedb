@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -2391,6 +2392,144 @@ func (w *Writer) fixedFitsAppend(frameBytes int64) bool {
 	}
 	unaccounted := buffered - pendingLogical
 	return unaccounted <= (w.fixed.capacity-end)/4
+}
+
+// fixedFitsWave reports whether appending all frames whose encoded lengths
+// (including segmentHeaderSize) are listed in frameSizes fits inside the
+// active fixed container without rotating, accounting for exact per-frame
+// extent alignment and witness overhead.
+func (w *Writer) fixedFitsWave(frameSizes []int64) bool {
+	if w.fixed == nil {
+		return true
+	}
+	buffered := w.ActiveBytes() - w.fixed.logical
+	if buffered < 0 {
+		return false
+	}
+	pendingLogical := w.fixed.pendingLogical
+	pendingPhysical := w.fixed.pendingPhysical
+	if pendingLogical != int64(len(w.fixed.pending)) || pendingLogical > buffered || pendingPhysical < pendingLogical {
+		pendingLogical = 0
+		pendingPhysical = 0
+	}
+	cur := w.fixed.physical + pendingPhysical
+	if cur > w.fixed.capacity {
+		return false
+	}
+	for _, frameBytes := range frameSizes {
+		end, err := fixedWALExtentEnd(cur, frameBytes)
+		if err != nil || end > w.fixed.capacity {
+			return false
+		}
+		cur = end
+	}
+	unaccounted := buffered - pendingLogical
+	return unaccounted <= (w.fixed.capacity-cur)/4
+}
+
+// appendFixedCommandV2Wave validates and encodes a contiguous batch of V2
+// frames into w.fixed.pending with a single slice growth and precomputed CRC
+// combine. Callers must verify w.cipher == nil, no extension sections, and
+// w.fixedFitsWave before reserving LSNs.
+func (w *Writer) appendFixedCommandV2Wave(plans []commandFrameV2Encoding) error {
+	if len(plans) == 0 {
+		return nil
+	}
+	if w.pendingBatchRecs != 0 {
+		if err := w.flushPendingBatch(); err != nil {
+			return err
+		}
+	}
+	if err := w.flushBufferedCommandFrames(); err != nil {
+		return err
+	}
+	if err := w.bw.Flush(); err != nil {
+		return err
+	}
+	var totalBytes int
+	for i := range plans {
+		if plans[i].total > int(^uint(0)>>1)-segmentHeaderSize {
+			return ErrRecordTooLarge
+		}
+		frameSize := segmentHeaderSize + plans[i].total
+		if totalBytes > int(^uint(0)>>1)-frameSize {
+			return ErrRecordTooLarge
+		}
+		totalBytes += frameSize
+	}
+	before := len(w.fixed.pending)
+	if before > int(^uint(0)>>1)-totalBytes {
+		return ErrRecordTooLarge
+	}
+	var pending []byte
+	if before == 0 && cap(w.fixed.pending) < totalBytes {
+		pending = acquireFixedWALPendingBuf(totalBytes)
+	}
+	if pending == nil {
+		pending = slices.Grow(w.fixed.pending, totalBytes)[:before+totalBytes]
+	}
+	off := before
+	for i := range plans {
+		plan := &plans[i]
+		frameSize := segmentHeaderSize + plan.total
+		header := pending[off : off+segmentHeaderSize]
+		frame := plan.encodeTo(pending[off+segmentHeaderSize : off+segmentHeaderSize])
+		binary.LittleEndian.PutUint32(header[:4], uint32(len(frame)))
+		var frameCRC uint32
+		if plan.hasPayloadCRC {
+			frameCRC = crc32IEEECombine(crc.Checksum(frame[:commandFrameHeaderSize]), plan.payloadCRC, len(plan.env.Payload))
+		} else {
+			frameCRC = crc.Checksum(frame)
+		}
+		binary.LittleEndian.PutUint32(header[4:8], frameCRC)
+		off += frameSize
+	}
+	w.cleanEmptySynced = false
+	if before == 0 {
+		w.fixed.pendingTrustedEnd = 0
+		w.fixed.pendingTrustedLastLSN = w.fixed.lastLSN
+	}
+	off = before
+	for i := range plans {
+		plan := &plans[i]
+		frameSize := segmentHeaderSize + plan.total
+		if w.fixed.pendingTrustedEnd == off && plan.env.LSN > w.fixed.pendingTrustedLastLSN {
+			w.fixed.pendingTrustedEnd = off + frameSize
+			w.fixed.pendingTrustedLastLSN = plan.env.LSN
+		}
+		if int64(plan.total) > w.fixed.maxIncoming {
+			w.fixed.maxIncoming = int64(plan.total)
+		}
+		off += frameSize
+	}
+	w.fixed.pending = pending
+	// Update pendingLogical/pendingPhysical across all m frames sequentially
+	// (recordPendingFrame expects len(pending) to grow one frame at a time).
+	if int64(before) == w.fixed.pendingLogical && w.fixed.pendingPhysical >= w.fixed.pendingLogical {
+		curPhysical := w.fixed.physical + w.fixed.pendingPhysical
+		ok := true
+		for i := range plans {
+			frameSize := int64(segmentHeaderSize + plans[i].total)
+			end, err := fixedWALExtentEnd(curPhysical, frameSize)
+			if err != nil {
+				ok = false
+				break
+			}
+			curPhysical = end
+		}
+		if ok {
+			w.fixed.pendingLogical += int64(totalBytes)
+			w.fixed.pendingPhysical = curPhysical - w.fixed.physical
+		} else {
+			w.fixed.pendingLogical = 0
+			w.fixed.pendingPhysical = 0
+		}
+	} else {
+		w.fixed.pendingLogical = 0
+		w.fixed.pendingPhysical = 0
+	}
+	w.size += int64(totalBytes)
+	return nil
 }
 
 // StableBytes is a physical immutable extent boundary; Size is logical stream

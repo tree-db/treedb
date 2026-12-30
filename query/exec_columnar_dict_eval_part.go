@@ -97,6 +97,7 @@ type dictEvalSpillTelemetry struct {
 }
 
 var dictEvalSpillHooks atomic.Pointer[dictEvalSpillTestHooks]
+var dictEvalSpillDictRefConsumed atomic.Int64
 
 func mixDictEvalHash(h uint64, depth int) uint64 {
 	x := h ^ (uint64(depth) * 0x9e3779b97f4a7c15)
@@ -2615,6 +2616,17 @@ func (t *dictEvalPhase2Table) keyBytesAt(gi int, km sameDictKeyMeta) []byte {
 	return t.keyArena[km.off : km.off+km.length]
 }
 
+// dictRefMaxMem reserves at least 50% of maxMem unpinned for Phase-1 slabs and
+// Phase-2 merge/result tables so dictionary pins under tight bounded budgets
+// (>= 4 MiB) never crowd out Phase 2 and trigger ErrMemoryLimitExceeded where
+// forced-inline extrema would fit.
+func dictRefMaxMem(maxMem int64) int64 {
+	if maxMem <= 0 {
+		return 0
+	}
+	return maxMem / 2
+}
+
 func (t *dictEvalPhase2Table) resolveDictRefBytes(refID, code uint32) []byte {
 	var d radixDictRef
 	if len(t.dictRefs) > 0 {
@@ -3446,6 +3458,7 @@ func (t *dictEvalPhase2Table) consumeChunkCopied(
 						return fmt.Errorf("query: out-of-range dict-eval spilled dict-code %d at rec %d/%d", code, i, count)
 					}
 					sb = d.arena[d.offsets[code]:d.offsets[code+1]]
+					dictEvalSpillDictRefConsumed.Add(1)
 				} else {
 					if uint64(sl) > uint64(len(buf)-sPos) {
 						return fmt.Errorf("query: truncated dict-eval spilled chunk string at rec %d/%d", i, count)
@@ -4959,7 +4972,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				workerLastDictArenaPtr[workerID] == arenaPtr && workerLastDictArenaLen[workerID] == len(dictArena) {
 				batchDictRefID = prevID
 				useBatchDictRef = true
-			} else if refID, ok := registerDictRefCharged(dictReg, dictArena, dictOffsets, maxMem, &curMem, &peakMem); ok && refID > 0 && refID < (1<<30) {
+			} else if refID, ok := registerDictRefCharged(dictReg, dictArena, dictOffsets, dictRefMaxMem(maxMem), &curMem, &peakMem); ok && refID > 0 && refID < (1<<30) {
 				workerLastDictRefID[workerID] = refID
 				workerLastDictOffPtr[workerID] = offPtr
 				workerLastDictOffLen[workerID] = len(dictOffsets)

@@ -698,6 +698,157 @@ func TestDictEvalOpt_EndToEndParity_SparseNL_Sorted_DictRef_Spill(t *testing.T) 
 	}
 }
 
+func TestDictEvalOpt_DictRefHeadroomAndSpillReader(t *testing.T) {
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "Referer", "path": "Referer", "value_type": "string", "nullable": false, "dictionary": true, "owner": "typed_column_part"},
+				{"name": "Flag", "path": "Flag", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "dict_eval_2155", Options: colOpts}); err != nil {
+		t.Fatalf("create col: %v", err)
+	}
+	col, err := mgr.OpenCollection("dict_eval_2155")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	ctx := context.Background()
+	const (
+		numParts    = 8
+		rowsPerPart = 3000
+	)
+	pad := string(bytes.Repeat([]byte("x"), 72))
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			ids[i] = []byte(fmt.Sprintf("r-%02d-%05d", p, i))
+			// High cardinality transformed key + ~120B URL so each part dict is ~360 KiB
+			// (first parts fit inside maxPinBytes = 1 MiB at 4 MiB budget) while total
+			// Phase-1 output (> 6 MiB) forces disk spill past pressureWatermark = 3 MiB.
+			ref := fmt.Sprintf("https://h-%02d-%05d.example.com/%s/p%d", p, i, pad, p)
+			docs[i] = []byte(fmt.Sprintf(`{"Referer":%q,"Flag":%d}`, ref, i&1))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("insert part %d: %v", p, err)
+		}
+	}
+	if _, err := col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
+		TargetMergedPartRows: rowsPerPart,
+	}); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	refKey := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(`^https?://(?:www\.)?([^/]+)/.*$`)), Lit(StringValue(`\1`)))
+	plan := QueryPlan{
+		Filter: Neq(Field("Referer"), Lit(StringValue(""))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "k", Expr: refKey}},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "mn", Op: AggMin, Expr: Field("Referer")},
+				{Name: "mx", Op: AggMax, Expr: Field("Referer")},
+			},
+		},
+		OrderBy: []OrderBySpec{{Field: "k", Desc: false}},
+		Limit:   50,
+	}
+
+	// Verify headroom helper directly: at 4 MiB, reserves 2 MiB for Phase 1/2 working set.
+	if got := dictRefMaxMem(4 << 20); got != 2<<20 {
+		t.Fatalf("dictRefMaxMem(4MiB)=%d want %d", got, 2<<20)
+	}
+	if got := dictRefMaxMem(0); got != 0 {
+		t.Fatalf("dictRefMaxMem(0)=%d want 0", got)
+	}
+
+	const budget = 4 << 20
+
+	// 1. Forced-inline baseline under the exact same 4 MiB tight budget.
+	radixDictRefForceDisable.Store(true)
+	inlineCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: budget})
+	if err != nil {
+		radixDictRefForceDisable.Store(false)
+		t.Fatalf("compile inline: %v", err)
+	}
+	inlineRes, err := inlineCP.Execute(ctx)
+	radixDictRefForceDisable.Store(false)
+	if err != nil {
+		t.Fatalf("exec inline (budget=%d): %v", budget, err)
+	}
+	if len(inlineRes.Rows) != 50 {
+		t.Fatalf("inline rows=%d want 50", len(inlineRes.Rows))
+	}
+
+	// 2. dictRef-enabled execution under the same 4 MiB budget: must not hit
+	// ErrMemoryLimitExceeded, must spill to disk, and spill reader must consume
+	// at least one dictRef record with exact parity vs forced-inline.
+	var lastStats dictEvalSpillTelemetry
+	var gotStats atomic.Bool
+	prevHooks := dictEvalSpillHooks.Swap(&dictEvalSpillTestHooks{
+		onComplete: func(stats dictEvalSpillTelemetry) {
+			lastStats = stats
+			gotStats.Store(true)
+		},
+	})
+	defer dictEvalSpillHooks.Store(prevHooks)
+
+	beforeRefReads := dictEvalSpillDictRefConsumed.Load()
+	refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: budget})
+	if err != nil {
+		t.Fatalf("compile dictRef: %v", err)
+	}
+	refRes, err := refCP.Execute(ctx)
+	if err != nil {
+		t.Fatalf("exec dictRef (budget=%d): %v", budget, err)
+	}
+	refReadsDelta := dictEvalSpillDictRefConsumed.Load() - beforeRefReads
+	if !gotStats.Load() || lastStats.spilledChunks <= 0 {
+		t.Fatalf("expected disk spill under 4 MiB budget, gotStats=%v spilledChunks=%d spilledBytes=%d",
+			gotStats.Load(), lastStats.spilledChunks, lastStats.spilledBytes)
+	}
+	if refReadsDelta <= 0 {
+		t.Fatalf("expected spill reader to consume >=1 dictRef record, got delta=%d", refReadsDelta)
+	}
+	if len(refRes.Rows) != len(inlineRes.Rows) {
+		t.Fatalf("row count mismatch dictRef=%d inline=%d", len(refRes.Rows), len(inlineRes.Rows))
+	}
+	for i := range inlineRes.Rows {
+		for j := range inlineRes.Rows[i].Values {
+			gv, wv := refRes.Rows[i].Values[j], inlineRes.Rows[i].Values[j]
+			if gv.Kind != wv.Kind {
+				t.Fatalf("row %d col %d kind %v != %v", i, j, gv.Kind, wv.Kind)
+			}
+			if gv.Kind == KindInt64 && gv.I64 != wv.I64 {
+				t.Fatalf("row %d col %d int %d != %d", i, j, gv.I64, wv.I64)
+			}
+			if gv.Kind == KindString && !bytes.Equal(gv.Bytes, wv.Bytes) {
+				t.Fatalf("row %d col %d str %q != %q", i, j, string(gv.Bytes), string(wv.Bytes))
+			}
+		}
+	}
+}
+
 func BenchmarkQ28DictEval_Extract(b *testing.B) {
 	m := compileAnchoredPrefixCaptureRegexp(`^https?://(?:www\.)?([^/]+)/.*$`, []byte("${1}"))
 	if m == nil {

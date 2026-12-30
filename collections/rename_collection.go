@@ -282,6 +282,23 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(f
 		_ = snap.Close()
 		return err
 	}
+	var fromIncVal uint64
+	if hasFromIncarnation {
+		if v, incErr := nativeCatalogIdentityValue(fromIncarnation, false); incErr == nil {
+			fromIncVal = v
+		}
+	}
+	var oldToIncVal uint64
+	if toCatalog != nil {
+		if toIncRaw, hasToInc, toIncErr := getSystemValue(snap, nativeCatalogIncarnationPrefix+to); toIncErr != nil {
+			_ = snap.Close()
+			return toIncErr
+		} else if hasToInc {
+			if v, incErr := nativeCatalogIdentityValue(toIncRaw, false); incErr == nil {
+				oldToIncVal = v
+			}
+		}
+	}
 	var fromVecVers map[string][]byte
 	if len(fromCatalog.meta.VectorIndexes) > 0 {
 		fromVecVers = make(map[string][]byte, len(fromCatalog.meta.VectorIndexes))
@@ -445,6 +462,12 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(f
 		return publishErr
 	}
 	invalidateCounts()
+	if oldToIncVal != 0 {
+		restoreSwapBackupRLSPolicyForDBIncarnation(m.db, to, oldToIncVal)
+	}
+	if fromIncVal != 0 {
+		moveSwapBackupRLSPolicyForDBIncarnation(m.db, from, fromIncVal, to, fromIncVal)
+	}
 	if toCoord != nil {
 		toCoord.secondaryIndexCount.Store(int32(len(toMeta.Indexes)))
 	}
@@ -801,6 +824,12 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 	}
 	m.openCache.Delete(from)
 	m.openCache.Delete(to)
+	if target != nil && target.incarnation != 0 {
+		restoreSwapBackupRLSPolicyForDBIncarnation(m.db, to, target.incarnation)
+	}
+	if existing.incarnation != 0 {
+		moveSwapBackupRLSPolicyForDBIncarnation(m.db, from, existing.incarnation, to, existing.incarnation)
+	}
 	detachedFromWorker, detachedToWorker = detachRenameBackgroundCompactionWithSchemaFence(m.db, from, to)
 	if c := collectionSchemaCoordinatorForDBCollection(m.db, to); c != nil {
 		c.secondaryIndexCount.Store(int32(len(toMeta.Indexes)))

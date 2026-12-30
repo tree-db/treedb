@@ -116,6 +116,7 @@ type CollectionSwapSpec struct {
 	PreserveTargetRLSOnBackup      bool
 	ClearReplacementRLSIncarnation uint64
 	allocateBackupIncarnation      bool
+	requireBackupRLS               bool
 }
 
 // CaptureCollectionFreshness returns a point-in-time freshness token for name
@@ -568,13 +569,16 @@ func swapSpecsToCommandWALEntries(swaps []CollectionSwapSpec) []commitlog.Catalo
 func swapSpecsToCommandWALEntriesWithPolicies(swaps []CollectionSwapSpec, capturedPolicies []RLSPolicy) []commitlog.CatalogSwapCollectionEntry {
 	entries := make([]commitlog.CatalogSwapCollectionEntry, len(swaps))
 	for i, spec := range swaps {
-		allocBackupInc := spec.Backup != "" && (spec.FenceBackupPrivateStaging || spec.allocateBackupIncarnation || (i < len(capturedPolicies) && capturedPolicies[i].Enabled))
+		bakPolicyEnabled := i < len(capturedPolicies) && capturedPolicies[i].Enabled
+		reqBackupRLS := spec.Backup != "" && (spec.requireBackupRLS || bakPolicyEnabled)
+		allocBackupInc := spec.Backup != "" && (spec.FenceBackupPrivateStaging || spec.allocateBackupIncarnation || reqBackupRLS)
 		entries[i] = commitlog.CatalogSwapCollectionEntry{
 			Target:                    spec.Target,
 			Replacement:               spec.Replacement,
 			Backup:                    spec.Backup,
 			FenceBackupPrivateStaging: spec.FenceBackupPrivateStaging,
 			AllocateBackupIncarnation: allocBackupInc,
+			RequireBackupRLS:          reqBackupRLS,
 		}
 	}
 	return entries
@@ -1588,6 +1592,7 @@ func loadAndBuildLegacySwapEntries(
 		targetMetaCopy := *item.replCat.meta.copy()
 		targetMetaCopy.Name = spec.Target
 		targetMetaCopy.PrivateStaging = false
+		targetMetaCopy.RequiresRLS = false
 		targetMeta, err := normalizeCollectionMeta(targetMetaCopy)
 		if err != nil {
 			return nil, nil, nil, false, err
@@ -1612,6 +1617,9 @@ func loadAndBuildLegacySwapEntries(
 			backupMetaCopy.Name = spec.Backup
 			if spec.FenceBackupPrivateStaging {
 				backupMetaCopy.PrivateStaging = true
+			}
+			if spec.requireBackupRLS || (i < len(capturedBackupPolicies) && capturedBackupPolicies[i].Enabled) {
+				backupMetaCopy.RequiresRLS = true
 			}
 			backupMeta, err := normalizeCollectionMeta(backupMetaCopy)
 			if err != nil {
@@ -1973,7 +1981,8 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 		if vr, ok := capture.(backenddb.NativePhysicalValueReader); ok {
 			valReader = vr
 		}
-		inputs, effects, installedStates, needRetry, err = prepareNativeSwapInputsAndEffects(m.db, base, capture.Snapshot(), valReader, swaps, expectations, replExpectations, readExpectations, true)
+		capturedBackupPolicies := captureSwapBackupRLSPolicies(owner, swaps)
+		inputs, effects, installedStates, needRetry, err = prepareNativeSwapInputsAndEffects(m.db, base, capture.Snapshot(), valReader, swaps, expectations, replExpectations, readExpectations, capturedBackupPolicies, true)
 		if err != nil {
 			retry = needRetry
 			resultErr = err
@@ -1995,7 +2004,6 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 			StartSequence: capture.LogicalSequence(),
 			Effects:       swapCatalogHistoryEffects(swaps),
 		}
-		capturedBackupPolicies := captureSwapBackupRLSPolicies(owner, swaps)
 		payload, err := commitlog.EncodeCatalogSwapCollectionsPayload(swapSpecsToCommandWALEntriesWithPolicies(swaps, capturedBackupPolicies))
 		if err != nil {
 			resultErr = errors.Join(err, cancelPrivateNativePublication(native))
@@ -2123,6 +2131,7 @@ func prepareNativeSwapInputsAndEffects(
 	expectations []txnCollectionFreshnessExpectation,
 	replExpectations []txnCollectionFreshnessExpectation,
 	readExpectations []txnCollectionFreshnessExpectation,
+	capturedBackupPolicies []RLSPolicy,
 	validateLeases bool,
 ) ([]nativeCatalogSwapInput, []memtable.COWMutation, []CollectionSwapInstalledState, bool, error) {
 	for _, re := range readExpectations {
@@ -2221,6 +2230,7 @@ func prepareNativeSwapInputsAndEffects(
 		targetMetaCopy := *repl.schema.meta.copy()
 		targetMetaCopy.Name = spec.Target
 		targetMetaCopy.PrivateStaging = false
+		targetMetaCopy.RequiresRLS = false
 		newTargetMeta, err := normalizeCollectionMeta(targetMetaCopy)
 		if err != nil {
 			return nil, nil, nil, false, err
@@ -2242,6 +2252,9 @@ func prepareNativeSwapInputsAndEffects(
 			backupMetaCopy.Name = spec.Backup
 			if spec.FenceBackupPrivateStaging {
 				backupMetaCopy.PrivateStaging = true
+			}
+			if spec.requireBackupRLS || (i < len(capturedBackupPolicies) && capturedBackupPolicies[i].Enabled) {
+				backupMetaCopy.RequiresRLS = true
 			}
 			newBackupMeta, err := normalizeCollectionMeta(backupMetaCopy)
 			if err != nil {
@@ -2656,6 +2669,7 @@ func replayCatalogSwapCollectionsCommandWAL(db *backenddb.DB, env commitlog.Comm
 			Backup:                    s.Backup,
 			FenceBackupPrivateStaging: s.FenceBackupPrivateStaging,
 			allocateBackupIncarnation: s.AllocateBackupIncarnation,
+			requireBackupRLS:          s.RequireBackupRLS,
 		}
 	}
 	if len(p.TxnBatches) == 0 {

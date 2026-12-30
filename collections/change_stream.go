@@ -131,20 +131,78 @@ func ParseChangeResumeTokenHex(s string) (ChangeResumeToken, error) {
 
 // ChangeEvent represents one committed mutation on a collection.
 type ChangeEvent struct {
-	Token                  ChangeResumeToken   `json:"token"`
-	OperationType          ChangeOperationType `json:"operationType"`
-	Collection             string              `json:"collection"`
-	ToCollection           string              `json:"toCollection,omitempty"`
-	DocumentID             []byte              `json:"documentId,omitempty"`
-	FullDocument           []byte              `json:"fullDocument,omitempty"`
-	PriorDocument          []byte              `json:"priorDocument,omitempty"`
-	UpdatedDocument        []byte              `json:"-"`
-	FullDocumentNull       bool                `json:"-"`
-	SnapshotDocumentFormat DocumentFormat      `json:"-"`
-	DocumentFormat         DocumentFormat      `json:"documentFormat,omitempty"`
-	ClusterTime            time.Time           `json:"clusterTime"`
-	CommittedLSN           uint64              `json:"committedLsn"`
-	capturedRLSPolicy      *RLSPolicy
+	Token                   ChangeResumeToken   `json:"token"`
+	OperationType           ChangeOperationType `json:"operationType"`
+	Collection              string              `json:"collection"`
+	ToCollection            string              `json:"toCollection,omitempty"`
+	DocumentID              []byte              `json:"documentId,omitempty"`
+	FullDocument            []byte              `json:"fullDocument,omitempty"`
+	PriorDocument           []byte              `json:"priorDocument,omitempty"`
+	UpdatedDocument         []byte              `json:"-"`
+	FullDocumentNull        bool                `json:"-"`
+	SnapshotDocumentFormat  DocumentFormat      `json:"-"`
+	DocumentFormat          DocumentFormat      `json:"documentFormat,omitempty"`
+	ClusterTime             time.Time           `json:"clusterTime"`
+	CommittedLSN            uint64              `json:"committedLsn"`
+	capturedRLSPolicy       *RLSPolicy
+	capturedRLSUnrestorable bool
+}
+
+type persistedChangeStreamRLSPolicy struct {
+	Version      int    `json:"v"`
+	TenantField  string `json:"tenantField,omitempty"`
+	Unrestorable bool   `json:"unrestorable,omitempty"`
+}
+
+type persistedChangeEvent struct {
+	ChangeEvent
+	PersistedRLS *persistedChangeStreamRLSPolicy `json:"_rls,omitempty"`
+}
+
+func encodePersistedChangeEvent(ev ChangeEvent) ([]byte, error) {
+	var rlsMeta *persistedChangeStreamRLSPolicy
+	if ev.capturedRLSUnrestorable {
+		rlsMeta = &persistedChangeStreamRLSPolicy{
+			Version:      1,
+			Unrestorable: true,
+		}
+	} else if ev.capturedRLSPolicy != nil && ev.capturedRLSPolicy.Enabled {
+		if ev.capturedRLSPolicy.ReadFilter != nil || ev.capturedRLSPolicy.ReadPredicate != nil {
+			rlsMeta = &persistedChangeStreamRLSPolicy{
+				Version:      1,
+				Unrestorable: true,
+			}
+		} else {
+			rlsMeta = &persistedChangeStreamRLSPolicy{
+				Version:     1,
+				TenantField: ev.capturedRLSPolicy.EffectiveTenantField(),
+			}
+		}
+	}
+	return json.Marshal(persistedChangeEvent{
+		ChangeEvent:  ev,
+		PersistedRLS: rlsMeta,
+	})
+}
+
+func decodePersistedChangeEvent(raw []byte) (ChangeEvent, error) {
+	var rec persistedChangeEvent
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return ChangeEvent{}, err
+	}
+	ev := rec.ChangeEvent
+	if rec.PersistedRLS != nil {
+		if rec.PersistedRLS.Version != 1 || rec.PersistedRLS.Unrestorable {
+			ev.capturedRLSUnrestorable = true
+		} else {
+			pol := normalizeRLSPolicy(RLSPolicy{
+				Enabled:     true,
+				TenantField: rec.PersistedRLS.TenantField,
+			})
+			ev.capturedRLSPolicy = &pol
+		}
+	}
+	return ev, nil
 }
 
 // WatchOptions configures a CollectionManager.Watch stream.
@@ -648,8 +706,8 @@ func (h *changeStreamHub) loadPersistedLocked(m *CollectionManager) error {
 					}
 					if !it.IsDeleted() {
 						val := it.ValueCopy(nil)
-						var ev ChangeEvent
-						if err := json.Unmarshal(val, &ev); err != nil {
+						ev, err := decodePersistedChangeEvent(val)
+						if err != nil {
 							return fmt.Errorf("collections: corrupt change stream event %q: %w", string(it.UnsafeKey()), err)
 						}
 						loaded = append(loaded, ev)
@@ -985,6 +1043,11 @@ func (cs *ChangeStream) filterRLSEvent(ev ChangeEvent) (ChangeEvent, bool) {
 	if cs == nil || cs.manager == nil {
 		return ev, true
 	}
+	if ev.capturedRLSUnrestorable {
+		if !cs.rlsHasPrinc || !cs.rlsPrincipal.AllowBypass {
+			return ChangeEvent{}, false
+		}
+	}
 	if ev.capturedRLSPolicy != nil && ev.capturedRLSPolicy.Enabled {
 		var ok bool
 		ev, ok = cs.filterRLSEventWithPolicy(ev, *ev.capturedRLSPolicy)
@@ -992,7 +1055,7 @@ func (cs *ChangeStream) filterRLSEvent(ev ChangeEvent) (ChangeEvent, bool) {
 			return ChangeEvent{}, false
 		}
 	}
-	if !cs.manager.rlsAnyEnabled.Load() {
+	if !cs.manager.hasAnyRLSEnabled() {
 		return ev, true
 	}
 	policy := cs.manager.CollectionRLSPolicy(ev.Collection)
@@ -1210,7 +1273,7 @@ func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {
 			doc []byte
 			err error
 		)
-		if cs.manager.rlsAnyEnabled.Load() {
+		if cs.manager.hasAnyRLSEnabled() {
 			doc, err = col.GetContext(cs.rlsCtx, ev.DocumentID)
 		} else {
 			doc, err = col.Get(ev.DocumentID)
@@ -1373,7 +1436,7 @@ func (m *CollectionManager) invalidatePersistedChangeStreamHistoryForCollection(
 	lastMatch := -1
 	for i := 0; i < hub.historyLen(); i++ {
 		ev := hub.historyAt(i)
-		if ev.Collection == collection && ev.capturedRLSPolicy != nil && ev.capturedRLSPolicy.Enabled {
+		if ev.Collection == collection && (ev.capturedRLSUnrestorable || (ev.capturedRLSPolicy != nil && ev.capturedRLSPolicy.Enabled)) {
 			lastMatch = i
 		}
 	}
@@ -1401,7 +1464,11 @@ func (m *CollectionManager) invalidatePersistedChangeStreamHistoryForCollection(
 	for i := range kept {
 		_, _ = hub.historyAppend(kept[i])
 	}
-	if err := hub.persistDeltaLocked(m, nil, evicted); err != nil {
+	// Do NOT advance LastCommandWALLSN during cleanup-only history eviction:
+	// a swap or drop may have already published its WAL record before its
+	// change-stream events are emitted, so advancing the replay watermark here
+	// would hide committed events across a crash in that window.
+	if err := hub.persistDeltaWithWALAdvanceLocked(m, nil, evicted, false); err != nil {
 		if hub.lastToken.Compare(hub.trimmedThrough) > 0 {
 			hub.trimmedThrough = hub.lastToken
 		}
@@ -1699,7 +1766,7 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 			priorCopy = bytes.Clone(d.priorDocument)
 		}
 		var capturedRLS *RLSPolicy
-		if m.rlsAnyEnabled.Load() {
+		if m.hasAnyRLSEnabled() {
 			if p := m.CollectionRLSPolicy(d.collection); p.Enabled {
 				pCopy := p
 				capturedRLS = &pCopy
@@ -1791,6 +1858,10 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 }
 
 func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicted []ChangeEvent) error {
+	return h.persistDeltaWithWALAdvanceLocked(m, added, evicted, true)
+}
+
+func (h *changeStreamHub) persistDeltaWithWALAdvanceLocked(m *CollectionManager, added, evicted []ChangeEvent, advanceCommandWALLSN bool) error {
 	db := m.backendDBForChangeStream()
 	if db == nil && h.shared != nil {
 		db = h.shared.db
@@ -1806,7 +1877,7 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 		})
 	}
 	for i := range added {
-		raw, err := json.Marshal(added[i])
+		raw, err := encodePersistedChangeEvent(added[i])
 		if err != nil {
 			return fmt.Errorf("collections: marshal change stream event %s: %w", added[i].Token.EncodeHex(), err)
 		}
@@ -1816,8 +1887,10 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 		})
 	}
 	lastCommandWALLSN := h.lastCommandWALLSN
-	if walLSN := currentCommandWALLSN(db); walLSN > lastCommandWALLSN {
-		lastCommandWALLSN = walLSN
+	if advanceCommandWALLSN {
+		if walLSN := currentCommandWALLSN(db); walLSN > lastCommandWALLSN {
+			lastCommandWALLSN = walLSN
+		}
 	}
 	meta := changeStreamPersistedMeta{
 		HistoryPersist:    h.historyPersist,

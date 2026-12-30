@@ -2723,6 +2723,7 @@ type CollectionMeta struct {
 	VectorIndexes  []VectorIndexDefinition `json:"vector_indexes,omitempty"`
 	TextIndexes    []TextIndexDefinition   `json:"text_indexes,omitempty"`
 	PrivateStaging bool                    `json:"private_staging,omitempty"`
+	RequiresRLS    bool                    `json:"requires_rls,omitempty"`
 }
 
 type collectionMetaDisk struct {
@@ -2733,6 +2734,7 @@ type collectionMetaDisk struct {
 	VectorIndexes  []VectorIndexDefinition `json:"vector_indexes,omitempty"`
 	TextIndexes    []TextIndexDefinition   `json:"text_indexes,omitempty"`
 	PrivateStaging bool                    `json:"private_staging,omitempty"`
+	RequiresRLS    bool                    `json:"requires_rls,omitempty"`
 }
 
 type collectionCatalog struct {
@@ -6316,7 +6318,7 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 		// before CreatePrivateStagingCollection installed the fence — or opened
 		// a persisted PrivateStaging collection after crash recovery — cannot
 		// return a handle to a private staging incarnation.
-		if !allowPrivateStaging && (m.isPrivateStagingCollection(name) || col.currentMeta().PrivateStaging) {
+		if !allowPrivateStaging && (m.isPrivateStagingCollection(name) || col.currentMeta().PrivateStaging || m.collectionRequiresUnavailableRLS(col.currentMeta())) {
 			return nil, ErrCollectionNotFound
 		}
 		return col, nil
@@ -6341,7 +6343,7 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 		if m.db.IsClosing() {
 			return nil, backenddb.ErrClosed
 		}
-		if !allowPrivateStaging && commandWALIntent == nil && (m.isPrivateStagingCollection(name) || collection.currentMeta().PrivateStaging) {
+		if !allowPrivateStaging && commandWALIntent == nil && (m.isPrivateStagingCollection(name) || collection.currentMeta().PrivateStaging || m.collectionRequiresUnavailableRLS(collection.currentMeta())) {
 			return nil, ErrCollectionNotFound
 		}
 		if !coveredCommandWALIntent {
@@ -6384,7 +6386,7 @@ func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name st
 	if catalog == nil {
 		return nil, errCollectionNotFound
 	}
-	if !allowPrivateStaging && commandWALIntent == nil && (m.isPrivateStagingCollection(name) || catalog.meta.PrivateStaging) {
+	if !allowPrivateStaging && commandWALIntent == nil && (m.isPrivateStagingCollection(name) || catalog.meta.PrivateStaging || m.collectionRequiresUnavailableRLS(catalog.meta)) {
 		return nil, ErrCollectionNotFound
 	}
 	if !coveredCommandWALIntent {
@@ -7699,6 +7701,7 @@ func (c *Collection) DropVectorIndex(name string) (*CollectionMeta, error) {
 	newMeta, err := normalizeCollectionMeta(CollectionMeta{
 		Name:           baseMeta.Name,
 		PrivateStaging: baseMeta.PrivateStaging,
+		RequiresRLS:    baseMeta.RequiresRLS,
 		Options:        baseMeta.Options,
 		Indexes:        baseMeta.Indexes,
 		VectorIndexes:  nextIndexes,
@@ -7869,6 +7872,7 @@ func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, a
 	newMeta, err := normalizeCollectionMeta(CollectionMeta{
 		Name:           baseMeta.Name,
 		PrivateStaging: baseMeta.PrivateStaging,
+		RequiresRLS:    baseMeta.RequiresRLS,
 		Options:        baseMeta.Options,
 		Indexes:        nextIndexes,
 		VectorIndexes:  baseMeta.VectorIndexes,
@@ -34777,6 +34781,7 @@ func encodeNormalizedCollectionMeta(meta CollectionMeta) ([]byte, error) {
 		VectorIndexes:  meta.VectorIndexes,
 		TextIndexes:    meta.TextIndexes,
 		PrivateStaging: meta.PrivateStaging,
+		RequiresRLS:    meta.RequiresRLS,
 	})
 	if err != nil {
 		return nil, err
@@ -34825,6 +34830,7 @@ func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scal
 		VectorIndexes:  disk.VectorIndexes,
 		TextIndexes:    disk.TextIndexes,
 		PrivateStaging: disk.PrivateStaging,
+		RequiresRLS:    disk.RequiresRLS,
 	}
 	omittedSlots := preserveLegacyScalarU8CalibrationOnMeta(&meta)
 	for _, def := range meta.TextIndexes {
@@ -35417,6 +35423,7 @@ func (m CollectionMeta) copyValue() CollectionMeta {
 		VectorIndexes:  copyVectorIndexDefinitions(m.VectorIndexes),
 		TextIndexes:    copyTextIndexDefinitions(m.TextIndexes),
 		PrivateStaging: m.PrivateStaging,
+		RequiresRLS:    m.RequiresRLS,
 	}
 }
 
@@ -35537,6 +35544,7 @@ func normalizedCollectionMetaDiff(expected, actual CollectionMeta) string {
 func collectionMetaValuesEqual(a, b CollectionMeta) bool {
 	if a.Name != b.Name ||
 		a.PrivateStaging != b.PrivateStaging ||
+		a.RequiresRLS != b.RequiresRLS ||
 		!collectionOptionsEqual(a.Options, b.Options) ||
 		len(a.Indexes) != len(b.Indexes) ||
 		len(a.VectorIndexes) != len(b.VectorIndexes) ||
@@ -35637,6 +35645,7 @@ func addVectorIndexToCollectionMeta(meta CollectionMeta, def VectorIndexDefiniti
 	candidate := CollectionMeta{
 		Name:           meta.Name,
 		PrivateStaging: meta.PrivateStaging,
+		RequiresRLS:    meta.RequiresRLS,
 		Options:        meta.Options,
 		Indexes:        copyIndexDefinitions(meta.Indexes),
 		VectorIndexes:  append(append([]VectorIndexDefinition(nil), meta.VectorIndexes...), def),
@@ -35669,6 +35678,7 @@ func addIndexToCollectionMeta(meta CollectionMeta, def IndexDefinition) (Collect
 	candidate := CollectionMeta{
 		Name:           meta.Name,
 		PrivateStaging: meta.PrivateStaging,
+		RequiresRLS:    meta.RequiresRLS,
 		Options:        meta.Options,
 		Indexes:        append(copyIndexDefinitions(meta.Indexes), def),
 		VectorIndexes:  append([]VectorIndexDefinition(nil), meta.VectorIndexes...),

@@ -6265,4 +6265,377 @@ func TestPrivateStagingChangeStreamSuppressionAndRLSTTLDeletePriors(t *testing.T
 			}
 		})
 	}
+
+	// 7. Autoreview 6559133540 regressions (PR #1918):
+	//    - Cross-manager unfenced backup RLS enforcement via DB-scoped binding.
+	//    - RenameCollection moves temporary backup RLS onto the new name without
+	//      leaving a stale policy on the vacated old name.
+	//    - Persisted RequiresRLS keeps unfenced protected swap backups closed
+	//      across DB close/reopen AND Command-WAL replay until an enabled RLS
+	//      policy is configured on the opening manager.
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run("cross_manager_rename_and_reopen_backup_rls_"+mode, func(t *testing.T) {
+			dir := t.TempDir()
+			openMgr := func() (*backenddb.DB, *CollectionManager, func()) {
+				if legacy {
+					d, err := backenddb.Open(backenddb.Options{
+						Dir:                    dir,
+						Durability:             backenddb.DurabilityDurable,
+						DisableBackgroundPrune: true,
+					})
+					if err != nil {
+						t.Fatalf("backenddb.Open: %v", err)
+					}
+					m := NewCollectionManager(d)
+					return d, m, func() {
+						_ = m.Close()
+						_ = d.Close()
+					}
+				}
+				td, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALRelaxed, dir))
+				if err != nil {
+					t.Fatalf("treedb.Open: %v", err)
+				}
+				backend, err := td.NativeSemanticBackend()
+				if err != nil {
+					_ = td.Close()
+					t.Fatalf("NativeSemanticBackend: %v", err)
+				}
+				m := NewCollectionManager(backend)
+				return backend, m, func() {
+					_ = m.Close()
+					_ = td.Close()
+				}
+			}
+
+			d, mgr1, closeFirst := openMgr()
+			mgr2 := NewCollectionManager(d)
+
+			for _, name := range []string{"cm_target", "cm_repl"} {
+				if _, err := mgr1.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			mgr1.SetCollectionRLSPolicy("cm_target", RLSPolicy{Enabled: true, TenantField: "tenant"})
+			ctxA := WithPrincipal(context.Background(), Principal{TenantID: "ta"})
+			ctxB := WithPrincipal(context.Background(), Principal{TenantID: "tb"})
+
+			tCol, _ := mgr1.OpenCollection("cm_target")
+			if _, err := tCol.InsertContext(ctxA, []byte("a1"), []byte(`{"tenant":"ta","v":"secret_a"}`)); err != nil {
+				t.Fatalf("Insert a1: %v", err)
+			}
+			if _, err := tCol.InsertContext(ctxB, []byte("b1"), []byte(`{"tenant":"tb","v":"secret_b"}`)); err != nil {
+				t.Fatalf("Insert b1: %v", err)
+			}
+
+			// Swap with unfenced public backup: mgr2 (second manager on SAME open DB)
+			// must enforce the inherited RLS policy on cm_bak immediately!
+			res, err := mgr1.SwapCollections([]CollectionSwapSpec{{
+				Target:      "cm_target",
+				Replacement: "cm_repl",
+				Backup:      "cm_bak",
+			}})
+			if err != nil || !res.Published {
+				t.Fatalf("SwapCollections = (%+v, %v)", res, err)
+			}
+			bakOnMgr2, err := mgr2.OpenCollection("cm_bak")
+			if err != nil {
+				t.Fatalf("mgr2.OpenCollection(cm_bak): %v", err)
+			}
+			if _, err := bakOnMgr2.Get([]byte("a1")); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("mgr2 unauthenticated Get(a1) on backup err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if _, err := bakOnMgr2.GetContext(ctxB, []byte("a1")); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("mgr2 cross-tenant GetContext(tb, a1) err = %v, want ErrNotFound", err)
+			}
+			if got, err := bakOnMgr2.GetContext(ctxA, []byte("a1")); err != nil || !bytes.Contains(got, []byte("secret_a")) {
+				t.Fatalf("mgr2 authorized GetContext(ta, a1) = (%q, %v), want secret_a", got, err)
+			}
+
+			// Rename cm_bak -> cm_bak_moved: BOTH mgr1 and mgr2 must carry RLS
+			// onto cm_bak_moved, and recreating cm_bak must NOT inherit the stale policy.
+			if err := mgr1.RenameCollection("cm_bak", "cm_bak_moved", false); err != nil {
+				t.Fatalf("RenameCollection cm_bak -> cm_bak_moved: %v", err)
+			}
+			for _, pair := range []struct {
+				label string
+				m     *CollectionManager
+			}{{"mgr1", mgr1}, {"mgr2", mgr2}} {
+				movedCol, err := pair.m.OpenCollection("cm_bak_moved")
+				if err != nil {
+					t.Fatalf("%s OpenCollection(cm_bak_moved): %v", pair.label, err)
+				}
+				if _, err := movedCol.Get([]byte("a1")); !errors.Is(err, ErrRLSMissingPrincipal) {
+					t.Fatalf("%s unauthenticated Get on renamed backup err = %v, want ErrRLSMissingPrincipal", pair.label, err)
+				}
+				if _, err := movedCol.GetContext(ctxB, []byte("a1")); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("%s cross-tenant Get on renamed backup err = %v, want ErrNotFound", pair.label, err)
+				}
+				if got, err := movedCol.GetContext(ctxA, []byte("a1")); err != nil || !bytes.Contains(got, []byte("secret_a")) {
+					t.Fatalf("%s authorized Get on renamed backup = (%q, %v), want secret_a", pair.label, got, err)
+				}
+			}
+			// Reusing vacated name cm_bak must NOT inherit stale backup RLS.
+			if mgr1.CollectionRLSPolicy("cm_bak").Enabled || mgr2.CollectionRLSPolicy("cm_bak").Enabled {
+				t.Fatalf("vacated cm_bak retained stale RLS policy: mgr1=%+v mgr2=%+v", mgr1.CollectionRLSPolicy("cm_bak"), mgr2.CollectionRLSPolicy("cm_bak"))
+			}
+			if _, err := mgr1.CreateCollection(&CollectionMeta{
+				Name:    "cm_bak",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("recreate cm_bak: %v", err)
+			}
+			freshBak, err := mgr1.OpenCollection("cm_bak")
+			if err != nil {
+				t.Fatalf("OpenCollection fresh cm_bak: %v", err)
+			}
+			if _, err := freshBak.Insert([]byte("pub1"), []byte(`{"v":1}`)); err != nil {
+				t.Fatalf("Insert into fresh reused cm_bak failed (stale RLS?): %v", err)
+			}
+
+			_ = mgr2.Close()
+			closeFirst()
+
+			// Reopen fresh DB with ZERO in-memory RLS policies configured:
+			// cm_bak_moved has persisted RequiresRLS=true and MUST stay closed
+			// until the opening manager installs an enabled RLS policy.
+			d2, mgrReopen, closeReopen := openMgr()
+			defer closeReopen()
+			if _, err := mgrReopen.OpenCollection("cm_bak_moved"); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("reopened mgr OpenCollection(cm_bak_moved) without policy err = %v, want ErrCollectionNotFound", err)
+			}
+			// Installing an enabled RLS policy unlocks access under that policy.
+			mgrReopen.SetCollectionRLSPolicy("cm_bak_moved", RLSPolicy{Enabled: true, TenantField: "tenant"})
+			reopenCol, err := mgrReopen.OpenCollection("cm_bak_moved")
+			if err != nil {
+				t.Fatalf("reopened mgr OpenCollection(cm_bak_moved) after SetCollectionRLSPolicy: %v", err)
+			}
+			if _, err := reopenCol.GetContext(ctxB, []byte("a1")); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("reopened cross-tenant GetContext(tb, a1) err = %v, want ErrNotFound", err)
+			}
+			if got, err := reopenCol.GetContext(ctxA, []byte("a1")); err != nil || !bytes.Contains(got, []byte("secret_a")) {
+				t.Fatalf("reopened authorized GetContext(ta, a1) = (%q, %v), want secret_a", got, err)
+			}
+
+			// Verify WAL payload round-trip + replay preserves RequireBackupRLS.
+			walPayload, err := commitlog.EncodeCatalogSwapCollectionsPayload([]commitlog.CatalogSwapCollectionEntry{{
+				Target:           "cm_target",
+				Replacement:      "cm_repl",
+				Backup:           "cm_wal_bak",
+				RequireBackupRLS: true,
+			}})
+			if err != nil {
+				t.Fatalf("EncodeCatalogSwapCollectionsPayload(RequireBackupRLS): %v", err)
+			}
+			decWAL, err := commitlog.DecodeCatalogSwapCollectionsPayload(walPayload)
+			if err != nil || len(decWAL.Swaps) != 1 || !decWAL.Swaps[0].RequireBackupRLS {
+				t.Fatalf("DecodeCatalogSwapCollectionsPayload = (%+v, %v), want RequireBackupRLS=true", decWAL, err)
+			}
+			if _, err := mgrReopen.CreateCollection(&CollectionMeta{
+				Name:    "cm_repl2",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection cm_repl2: %v", err)
+			}
+			replayEnvPayload, err := commitlog.EncodeCatalogSwapCollectionsPayload([]commitlog.CatalogSwapCollectionEntry{{
+				Target:                    "cm_target",
+				Replacement:               "cm_repl2",
+				Backup:                    "cm_wal_replayed_bak",
+				AllocateBackupIncarnation: true,
+				RequireBackupRLS:          true,
+			}})
+			if err != nil {
+				t.Fatalf("encode replay swap: %v", err)
+			}
+			if err := replayCatalogSwapCollectionsCommandWAL(d2, commitlog.CommandEnvelope{
+				Kind:          commitlog.CommandKindCatalogSwapCollections,
+				Scope:         commitlog.CommandScopeCatalog,
+				PayloadFormat: commitlog.PayloadFormatCatalogSwapCollectionsV1,
+				Payload:       replayEnvPayload,
+			}); err != nil {
+				t.Fatalf("replayCatalogSwapCollectionsCommandWAL: %v", err)
+			}
+			if _, err := mgrReopen.OpenCollection("cm_wal_replayed_bak"); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("WAL-replayed protected backup OpenCollection without RLS err = %v, want ErrCollectionNotFound", err)
+			}
+		})
+	}
+
+	// 8. Autoreview 6559133540 durable change-stream history regressions:
+	//    - Persisted RLS events preserve protection across clean close + reopen
+	//      (zero WAL gap) even when the reopened manager has NO RLS policy set,
+	//      and callback-backed ReadPredicate events fail closed on reopen.
+	//    - Backup-policy history cleanup does NOT advance persisted LastCommandWALLSN.
+	t.Run("durable_change_stream_rls_reopen_and_cleanup_watermark", func(t *testing.T) {
+		dir := t.TempDir()
+		openDB := func() (*backenddb.DB, *CollectionManager, func()) {
+			td, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALRelaxed, dir))
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			backend, err := td.NativeSemanticBackend()
+			if err != nil {
+				_ = td.Close()
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			m := NewCollectionManager(backend)
+			return backend, m, func() {
+				_ = m.Close()
+				_ = td.Close()
+			}
+		}
+
+		d1, mgr1, closeDB1 := openDB()
+		if err := mgr1.EnableChangeStreamHistory(256); err != nil {
+			t.Fatalf("EnableChangeStreamHistory: %v", err)
+		}
+		for _, name := range []string{"cs_decl", "cs_cb", "cs_anchor"} {
+			if _, err := mgr1.CreateCollection(&CollectionMeta{
+				Name:    name,
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection %s: %v", name, err)
+			}
+		}
+		mgr1.SetCollectionRLSPolicy("cs_decl", RLSPolicy{Enabled: true, TenantField: "tenant"})
+		mgr1.SetCollectionRLSPolicy("cs_cb", RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant",
+			ReadPredicate: func(_ context.Context, p Principal, doc []byte) (bool, error) {
+				return bytes.Contains(doc, []byte(`"tenant":"`+p.TenantID+`"`)), nil
+			},
+		})
+		ctxA := WithPrincipal(context.Background(), Principal{TenantID: "ta"})
+		ctxB := WithPrincipal(context.Background(), Principal{TenantID: "tb"})
+		ctxBypass := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+
+		// Capture resume anchor before the RLS-protected writes.
+		ancCol, _ := mgr1.OpenCollection("cs_anchor")
+		ancWatchCtx, cancelAnc := context.WithCancel(context.Background())
+		ancCS, err := mgr1.Watch(ancWatchCtx, WatchOptions{Collection: "cs_anchor", BufferSize: 16})
+		if err != nil {
+			t.Fatalf("Watch anchor: %v", err)
+		}
+		if _, err := ancCol.Insert([]byte("k0"), []byte(`{"v":0}`)); err != nil {
+			t.Fatalf("Insert anchor: %v", err)
+		}
+		evCtx, cancelEv := context.WithTimeout(context.Background(), 2*time.Second)
+		ancEv, err := ancCS.Next(evCtx)
+		cancelEv()
+		ancCS.Close()
+		cancelAnc()
+		if err != nil {
+			t.Fatalf("anchor Next: %v", err)
+		}
+		resumeTok := ancEv.Token
+
+		declCol, _ := mgr1.OpenCollection("cs_decl")
+		if _, err := declCol.InsertContext(ctxA, []byte("d1"), []byte(`{"tenant":"ta","secret":"decl_secret"}`)); err != nil {
+			t.Fatalf("Insert cs_decl: %v", err)
+		}
+		cbCol, _ := mgr1.OpenCollection("cs_cb")
+		if _, err := cbCol.InsertContext(ctxA, []byte("c1"), []byte(`{"tenant":"ta","secret":"cb_secret"}`)); err != nil {
+			t.Fatalf("Insert cs_cb: %v", err)
+		}
+
+		// Verify cleanup-only history eviction does NOT advance LastCommandWALLSN
+		// past an uncommitted/unemitted higher WAL LSN.
+		hub := mgr1.getChangeStreamHub()
+		hub.mu.Lock()
+		savedLSN := hub.lastCommandWALLSN
+		if savedLSN > 0 {
+			hub.lastCommandWALLSN = savedLSN - 1
+		}
+		wantUnadvancedLSN := hub.lastCommandWALLSN
+		hub.mu.Unlock()
+		mgr1.invalidatePersistedChangeStreamHistoryForCollection("cs_decl")
+		rawMeta, err := d1.GetSystem([]byte(systemChangeStreamMetaKey))
+		if err != nil {
+			t.Fatalf("GetSystem change stream meta: %v", err)
+		}
+		var persistedMeta changeStreamPersistedMeta
+		if err := json.Unmarshal(rawMeta, &persistedMeta); err != nil {
+			t.Fatalf("unmarshal change stream meta: %v", err)
+		}
+		if persistedMeta.LastCommandWALLSN != wantUnadvancedLSN {
+			t.Fatalf("cleanup-only trim advanced LastCommandWALLSN from %d to %d", wantUnadvancedLSN, persistedMeta.LastCommandWALLSN)
+		}
+		// Restore lastCommandWALLSN and re-emit a fresh declarative + callback event
+		// before clean close so reopen has zero WAL gap.
+		hub.mu.Lock()
+		hub.lastCommandWALLSN = savedLSN
+		hub.mu.Unlock()
+		if _, err := ancCol.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+			t.Fatalf("Insert anchor k1: %v", err)
+		}
+		hub.mu.Lock()
+		if lastEv, ok := hub.historyLast(); ok {
+			resumeTok = lastEv.Token
+		}
+		hub.mu.Unlock()
+		if _, err := declCol.InsertContext(ctxA, []byte("d2"), []byte(`{"tenant":"ta","secret":"decl_secret_2"}`)); err != nil {
+			t.Fatalf("Insert cs_decl d2: %v", err)
+		}
+		if _, err := cbCol.InsertContext(ctxA, []byte("c2"), []byte(`{"tenant":"ta","secret":"cb_secret_2"}`)); err != nil {
+			t.Fatalf("Insert cs_cb c2: %v", err)
+		}
+
+		// Clean close (persists history and exact WAL LSN -> zero WAL gap on reopen).
+		closeDB1()
+
+		// Reopen with ZERO RLS policies configured on cs_decl or cs_cb.
+		_, mgr2, closeDB2 := openDB()
+		defer closeDB2()
+		drainWatch := func(wCtx context.Context, colName string) []ChangeEvent {
+			cCtx, cancel := context.WithCancel(wCtx)
+			defer cancel()
+			cs, err := mgr2.Watch(cCtx, WatchOptions{Collection: colName, ResumeAfter: &resumeTok, BufferSize: 32})
+			if err != nil {
+				t.Fatalf("Watch(%s): %v", colName, err)
+			}
+			defer cs.Close()
+			var evs []ChangeEvent
+			for {
+				ev, ok, err := cs.TryNext()
+				if err != nil {
+					t.Fatalf("TryNext(%s): %v", colName, err)
+				}
+				if !ok {
+					break
+				}
+				evs = append(evs, ev)
+			}
+			return evs
+		}
+
+		// Declarative RLS event: unauthenticated and tenant B must NOT see d2; tenant A MUST see d2.
+		if evs := drainWatch(context.Background(), "cs_decl"); len(evs) != 0 {
+			t.Fatalf("reopened unauthenticated watcher saw declarative RLS event: %+v", evs)
+		}
+		if evs := drainWatch(ctxB, "cs_decl"); len(evs) != 0 {
+			t.Fatalf("reopened tenant B watcher saw tenant A declarative RLS event: %+v", evs)
+		}
+		if evs := drainWatch(ctxA, "cs_decl"); len(evs) != 1 || string(evs[0].DocumentID) != "d2" {
+			t.Fatalf("reopened tenant A watcher on cs_decl = %+v, want 1 event d2", evs)
+		}
+
+		// Callback-backed ReadPredicate RLS event: fails closed for ALL non-bypass callers (even tenant A),
+		// while AllowBypass may observe it.
+		if evs := drainWatch(context.Background(), "cs_cb"); len(evs) != 0 {
+			t.Fatalf("reopened unauthenticated watcher saw callback RLS event: %+v", evs)
+		}
+		if evs := drainWatch(ctxA, "cs_cb"); len(evs) != 0 {
+			t.Fatalf("reopened non-bypass tenant A watcher saw unrestorable callback RLS event: %+v", evs)
+		}
+		if evs := drainWatch(ctxBypass, "cs_cb"); len(evs) != 1 || string(evs[0].DocumentID) != "c2" {
+			t.Fatalf("reopened AllowBypass watcher on cs_cb = %+v, want 1 event c2", evs)
+		}
+	})
 }

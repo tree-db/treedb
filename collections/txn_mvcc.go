@@ -9883,6 +9883,10 @@ func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool)
 				return nil, rErr
 			}
 			view = v
+			if view != nil && view.nativeRead != nil && tx.manager.collectionRequiresUnavailableRLS(view.nativeRead.meta) {
+				_ = view.releasePooled()
+				return nil, ErrCollectionNotFound
+			}
 		} else {
 			view, err = col.openNativeReadViewFromCapturePooled(tx.nativeCapture)
 			if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
@@ -9947,7 +9951,7 @@ func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool)
 		if err != nil {
 			return nil, err
 		}
-		if catalog.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(tx.manager.backingDB(), name, snapLegacyIncarnation) {
+		if catalog.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(tx.manager.backingDB(), name, snapLegacyIncarnation) || tx.manager.collectionRequiresUnavailableRLS(catalog.meta) {
 			return nil, ErrCollectionNotFound
 		}
 		existedInSnap = true

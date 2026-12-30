@@ -2371,6 +2371,7 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 			p.swapPlan.expectations,
 			nil,
 			p.swapPlan.readExpectations,
+			p.swapPlan.backupRLSPolicies,
 			true,
 		)
 		if err != nil {

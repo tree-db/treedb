@@ -14,7 +14,8 @@ const (
 	catalogSwapCollectionEntryHeaderSizeV3  = 4 + 4 + 4 + 1
 	catalogSwapEntryFlagFenceBackup         = uint8(1 << 0)
 	catalogSwapEntryFlagAllocateBackupInc   = uint8(1 << 1)
-	catalogSwapEntryFlagMask                = catalogSwapEntryFlagFenceBackup | catalogSwapEntryFlagAllocateBackupInc
+	catalogSwapEntryFlagRequireBackupRLS    = uint8(1 << 2)
+	catalogSwapEntryFlagMask                = catalogSwapEntryFlagFenceBackup | catalogSwapEntryFlagAllocateBackupInc | catalogSwapEntryFlagRequireBackupRLS
 )
 
 // CatalogSwapCollectionEntry describes one atomic replacement within
@@ -27,6 +28,7 @@ type CatalogSwapCollectionEntry struct {
 	Backup                    string
 	FenceBackupPrivateStaging bool
 	AllocateBackupIncarnation bool
+	RequireBackupRLS          bool
 }
 
 // CatalogSwapCollectionsPayload is the deterministic payload for
@@ -63,7 +65,7 @@ func validateCatalogSwapEntries(swaps []CatalogSwapCollectionEntry) error {
 			if !addName(s.Backup) {
 				return ErrCorrupt
 			}
-		} else if s.FenceBackupPrivateStaging || s.AllocateBackupIncarnation {
+		} else if s.FenceBackupPrivateStaging || s.AllocateBackupIncarnation || s.RequireBackupRLS {
 			return ErrCorrupt
 		}
 	}
@@ -113,7 +115,7 @@ func EncodeCatalogSwapCollectionsWithTxnPayload(swaps []CatalogSwapCollectionEnt
 	}
 	hasFlags := false
 	for _, s := range swaps {
-		if s.FenceBackupPrivateStaging || s.AllocateBackupIncarnation {
+		if s.FenceBackupPrivateStaging || s.AllocateBackupIncarnation || s.RequireBackupRLS {
 			hasFlags = true
 			break
 		}
@@ -182,6 +184,9 @@ func EncodeCatalogSwapCollectionsWithTxnPayload(swaps []CatalogSwapCollectionEnt
 			}
 			if s.AllocateBackupIncarnation {
 				flags |= catalogSwapEntryFlagAllocateBackupInc
+			}
+			if s.RequireBackupRLS {
+				flags |= catalogSwapEntryFlagRequireBackupRLS
 			}
 			out[off] = flags
 			off++
@@ -261,6 +266,7 @@ func DecodeCatalogSwapCollectionsPayload(payload []byte) (CatalogSwapCollections
 			Backup:                    backup,
 			FenceBackupPrivateStaging: flags&catalogSwapEntryFlagFenceBackup != 0,
 			AllocateBackupIncarnation: flags&catalogSwapEntryFlagAllocateBackupInc != 0,
+			RequireBackupRLS:          flags&catalogSwapEntryFlagRequireBackupRLS != 0,
 		})
 	}
 	if err := validateCatalogSwapEntries(swaps); err != nil {

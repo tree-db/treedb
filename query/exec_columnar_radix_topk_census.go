@@ -1792,15 +1792,15 @@ const (
 // into a compact L2-resident radixCensusL2SubTable pre-sized from seen2Bits.
 // If seen2Bits == 0 after Pass 1, Pass 2 is skipped completely.
 type radixCensusBitFilter struct {
-	seen1        []uint64
-	seen2        []uint64
-	bitMask      uint64
-	seen2Bits    int64
-	seen2Dirty   bool
-	singletonCnt int64
-	totalRows    int64
-	wordsScratch []uint64
-	reserved     int64
+	seen1         []uint64
+	seen2         []uint64
+	bitMask       uint64
+	seen2Bits     int64
+	seen2DirtyLen int
+	singletonCnt  int64
+	totalRows     int64
+	wordsScratch  []uint64
+	reserved      int64
 }
 
 var radixCensusBitFilterPool = sync.Pool{
@@ -1829,7 +1829,9 @@ func releaseRadixCensusBitFilter(bf *radixCensusBitFilter, mem *radixCensusMemTr
 	}
 	if cap(bf.seen2) > maxPoolWords {
 		bf.seen2 = nil
-		bf.seen2Dirty = false
+		bf.seen2DirtyLen = 0
+	} else if bf.seen2Bits > 0 && len(bf.seen2) > bf.seen2DirtyLen {
+		bf.seen2DirtyLen = len(bf.seen2)
 	}
 	if cap(bf.wordsScratch) > 1<<18 {
 		bf.wordsScratch = nil
@@ -1846,7 +1848,7 @@ func (bf *radixCensusBitFilter) release(mem *radixCensusMemTracker) {
 	bf.seen1 = nil
 	bf.seen2 = nil
 	bf.wordsScratch = nil
-	bf.seen2Dirty = false
+	bf.seen2DirtyLen = 0
 	if bf.reserved > 0 && mem != nil {
 		mem.release(bf.reserved)
 	}
@@ -1888,7 +1890,7 @@ func (bf *radixCensusBitFilter) prepare(rc int64, budget int64, mem *radixCensus
 	} else {
 		bf.seen1 = nil
 		bf.seen2 = nil
-		bf.seen2Dirty = false
+		bf.seen2DirtyLen = 0
 		pairNeedBytes = wantPairBytes
 	}
 	totalNeed := pairNeedBytes + wordsBytes
@@ -1898,7 +1900,7 @@ func (bf *radixCensusBitFilter) prepare(rc int64, budget int64, mem *radixCensus
 		if reuse && pairNeedBytes+(256<<10) > budget {
 			bf.seen1 = nil
 			bf.seen2 = nil
-			bf.seen2Dirty = false
+			bf.seen2DirtyLen = 0
 			reuse = false
 			pairNeedBytes = wantPairBytes
 		}
@@ -1922,18 +1924,20 @@ func (bf *radixCensusBitFilter) prepare(rc int64, budget int64, mem *radixCensus
 	}
 	if reuse {
 		bf.seen1 = bf.seen1[:numWords]
+		if bf.seen2DirtyLen > 0 {
+			dirty := min(bf.seen2DirtyLen, cap(bf.seen2))
+			clear(bf.seen2[:dirty])
+			bf.seen2DirtyLen = 0
+		}
 		bf.seen2 = bf.seen2[:numWords]
 		clear(bf.seen1)
-		if bf.seen2Dirty {
-			clear(bf.seen2)
-		}
 	} else {
 		bf.seen1 = make([]uint64, numWords)
 		bf.seen2 = make([]uint64, numWords)
+		bf.seen2DirtyLen = 0
 	}
 	bf.bitMask = numBits - 1
 	bf.seen2Bits = 0
-	bf.seen2Dirty = false
 	bf.singletonCnt = 0
 	bf.totalRows = 0
 	return true
@@ -1992,6 +1996,9 @@ func (bf *radixCensusBitFilter) markChunkInt64Pair(
 				if rowIter&4095 == 0 {
 					if err := ctx.Err(); err != nil {
 						bf.seen2Bits = seen2Bits
+						if seen2Bits > 0 && len(seen2) > bf.seen2DirtyLen {
+							bf.seen2DirtyLen = len(seen2)
+						}
 						bf.totalRows = totalRows
 						*samples = samp
 						return err
@@ -2035,7 +2042,9 @@ func (bf *radixCensusBitFilter) markChunkInt64Pair(
 				}
 				if seen2Bits > radixCensusBitFilterMaxSeen2Bits {
 					bf.seen2Bits = seen2Bits
-					bf.seen2Dirty = true
+					if len(seen2) > bf.seen2DirtyLen {
+						bf.seen2DirtyLen = len(seen2)
+					}
 					bf.totalRows = totalRows
 					*samples = samp
 					return errCensusBitFilterDense
@@ -2048,6 +2057,9 @@ func (bf *radixCensusBitFilter) markChunkInt64Pair(
 				if rowIter&4095 == 0 {
 					if err := ctx.Err(); err != nil {
 						bf.seen2Bits = seen2Bits
+						if seen2Bits > 0 && len(seen2) > bf.seen2DirtyLen {
+							bf.seen2DirtyLen = len(seen2)
+						}
 						bf.totalRows = totalRows
 						*samples = samp
 						return err
@@ -2088,7 +2100,9 @@ func (bf *radixCensusBitFilter) markChunkInt64Pair(
 				}
 				if seen2Bits > radixCensusBitFilterMaxSeen2Bits {
 					bf.seen2Bits = seen2Bits
-					bf.seen2Dirty = true
+					if len(seen2) > bf.seen2DirtyLen {
+						bf.seen2DirtyLen = len(seen2)
+					}
 					bf.totalRows = totalRows
 					*samples = samp
 					return errCensusBitFilterDense
@@ -2102,6 +2116,9 @@ func (bf *radixCensusBitFilter) markChunkInt64Pair(
 		if rowIter&4095 == 0 {
 			if err := ctx.Err(); err != nil {
 				bf.seen2Bits = seen2Bits
+				if seen2Bits > 0 && len(seen2) > bf.seen2DirtyLen {
+					bf.seen2DirtyLen = len(seen2)
+				}
 				bf.totalRows = totalRows
 				*samples = samp
 				return err
@@ -2131,7 +2148,9 @@ func (bf *radixCensusBitFilter) markChunkInt64Pair(
 					seen2Bits++
 					if seen2Bits > radixCensusBitFilterMaxSeen2Bits {
 						bf.seen2Bits = seen2Bits
-						bf.seen2Dirty = true
+						if len(seen2) > bf.seen2DirtyLen {
+							bf.seen2DirtyLen = len(seen2)
+						}
 						bf.totalRows = totalRows
 						*samples = samp
 						return errCensusBitFilterDense
@@ -2181,15 +2200,17 @@ func (bf *radixCensusBitFilter) markChunkInt64Pair(
 		}
 		if seen2Bits > radixCensusBitFilterMaxSeen2Bits {
 			bf.seen2Bits = seen2Bits
-			bf.seen2Dirty = true
+			if len(seen2) > bf.seen2DirtyLen {
+				bf.seen2DirtyLen = len(seen2)
+			}
 			bf.totalRows = totalRows
 			*samples = samp
 			return errCensusBitFilterDense
 		}
 	}
 	bf.seen2Bits = seen2Bits
-	if seen2Bits > 0 {
-		bf.seen2Dirty = true
+	if seen2Bits > 0 && len(seen2) > bf.seen2DirtyLen {
+		bf.seen2DirtyLen = len(seen2)
 	}
 	bf.totalRows = totalRows
 	*samples = samp
@@ -2497,6 +2518,7 @@ func (l *radixCensusL2Scratch) prepare(subK int, rc int64, budget int64, mem *ra
 	wantRawBytes := int64(wantRawElems) * 8
 	// Require sub-bucket buffers + ~192 KiB L2 sub-table to fit within budget.
 	if budget > 0 && wantRawBytes+(256<<10) > budget {
+		l.release(mem)
 		return false
 	}
 	l.hasPre = false

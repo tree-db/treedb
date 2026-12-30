@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 
 	"treedb.dev/internal/colsimd"
+	"treedb.dev/internal/ordinalset"
 )
 
 // RowSelectionKind names the concrete representation used for a block-local
@@ -81,6 +83,7 @@ type RowSelectionScratch struct {
 	rightRanges []RowRange
 	outRanges   []RowRange
 	bitmap      []uint64
+	sparse      []int
 }
 
 func makeEmptyRowSelection(rows int) (rowSelection, error) {
@@ -950,7 +953,10 @@ func validateRowRange(rows int, r rowRange) error {
 }
 
 func rowSelectionBitmapWords(rows int) int {
-	return (rows + 63) / 64
+	if rows <= 0 {
+		return 0
+	}
+	return 1 + (rows-1)/64
 }
 
 func contiguousBitmapRange(rows int, bitmap []uint64) (int, int, bool) {
@@ -1014,4 +1020,274 @@ func sortRowRanges(ranges []rowRange) {
 			return 0
 		}
 	})
+}
+
+// PartRowSelection is a 65,536-row-granule-aligned *ordinalset.Set selection
+// over a part's [0, Rows()) domain. It supports O(1) empty-granule skipping,
+// SIMD boolean composition across predicates, and both owned (ProjectBlock)
+// and zero-alloc streaming (ProjectBlockInto) block projections.
+type PartRowSelection struct {
+	rows int
+	set  *ordinalset.Set
+}
+
+// NewEmptyPartRowSelection returns an empty selection over rows.
+func NewEmptyPartRowSelection(rows int) (PartRowSelection, error) {
+	if rows < 0 {
+		return PartRowSelection{}, fmt.Errorf("typedcolumn: negative part row selection rows %d", rows)
+	}
+	return PartRowSelection{rows: rows, set: ordinalset.Empty()}, nil
+}
+
+// NewAllPartRowSelection returns a full selection over [0, rows).
+func NewAllPartRowSelection(rows int) (PartRowSelection, error) {
+	if rows < 0 {
+		return PartRowSelection{}, fmt.Errorf("typedcolumn: negative part row selection rows %d", rows)
+	}
+	if rows == 0 {
+		return PartRowSelection{rows: 0, set: ordinalset.Empty()}, nil
+	}
+	return PartRowSelection{rows: rows, set: ordinalset.All(uint64(rows))}, nil
+}
+
+// NewPartRowSelectionFromSet wraps a cloned copy of set after validating that
+// every ordinal lies in [0, rows).
+func NewPartRowSelectionFromSet(rows int, set *ordinalset.Set) (PartRowSelection, error) {
+	if rows < 0 {
+		return PartRowSelection{}, fmt.Errorf("typedcolumn: negative part row selection rows %d", rows)
+	}
+	if set == nil || set.IsEmpty() || rows == 0 {
+		if set != nil && !set.IsEmpty() && rows == 0 {
+			return PartRowSelection{}, errors.New("typedcolumn: non-empty ordinalset outside empty part domain")
+		}
+		return PartRowSelection{rows: rows, set: ordinalset.Empty()}, nil
+	}
+	if maxOrd, ok := set.Max(); ok && maxOrd >= uint64(rows) {
+		return PartRowSelection{}, fmt.Errorf("typedcolumn: ordinal %d outside [0,%d)", maxOrd, rows)
+	}
+	return PartRowSelection{rows: rows, set: set.Clone()}, nil
+}
+
+// Rows returns the part row-domain size.
+func (p PartRowSelection) Rows() int { return p.rows }
+
+// Count returns the selected row count without materializing row IDs.
+func (p PartRowSelection) Count() uint64 {
+	if p.set == nil {
+		return 0
+	}
+	return p.set.Count()
+}
+
+// IsEmpty reports whether no rows are selected.
+func (p PartRowSelection) IsEmpty() bool {
+	return p.set == nil || p.set.IsEmpty()
+}
+
+// IsAll reports whether every row in [0, Rows()) is selected.
+func (p PartRowSelection) IsAll() bool {
+	if p.rows == 0 {
+		return true
+	}
+	return p.set != nil && p.set.Count() == uint64(p.rows)
+}
+
+// Set returns the underlying read-only *ordinalset.Set (may be nil for zero value).
+func (p PartRowSelection) Set() *ordinalset.Set { return p.set }
+
+// Release returns any pooled bitmap resources owned by p.
+func (p *PartRowSelection) Release() {
+	if p == nil || p.set == nil {
+		return
+	}
+	ordinalset.ReleaseSet(p.set)
+	p.set = nil
+}
+
+func validatePartRowSelectionPair(a, b PartRowSelection) error {
+	if a.rows < 0 || b.rows < 0 {
+		return fmt.Errorf("typedcolumn: negative part row selection rows (%d, %d)", a.rows, b.rows)
+	}
+	if a.rows != b.rows {
+		return fmt.Errorf("typedcolumn: part row selection rows mismatch %d != %d", a.rows, b.rows)
+	}
+	return nil
+}
+
+// AndPartRowSelections returns the intersection of a and b over matching rows domains.
+func AndPartRowSelections(a, b PartRowSelection) (PartRowSelection, error) {
+	if err := validatePartRowSelectionPair(a, b); err != nil {
+		return PartRowSelection{}, err
+	}
+	if a.IsEmpty() || b.IsEmpty() {
+		return PartRowSelection{rows: a.rows, set: ordinalset.Empty()}, nil
+	}
+	return PartRowSelection{rows: a.rows, set: ordinalset.And(nil, a.set, b.set)}, nil
+}
+
+// OrPartRowSelections returns the union of a and b over matching rows domains.
+func OrPartRowSelections(a, b PartRowSelection) (PartRowSelection, error) {
+	if err := validatePartRowSelectionPair(a, b); err != nil {
+		return PartRowSelection{}, err
+	}
+	if a.IsEmpty() {
+		return NewPartRowSelectionFromSet(b.rows, b.set)
+	}
+	if b.IsEmpty() {
+		return NewPartRowSelectionFromSet(a.rows, a.set)
+	}
+	return PartRowSelection{rows: a.rows, set: ordinalset.Or(nil, a.set, b.set)}, nil
+}
+
+// AndNotPartRowSelections returns a minus b over matching rows domains.
+func AndNotPartRowSelections(a, b PartRowSelection) (PartRowSelection, error) {
+	if err := validatePartRowSelectionPair(a, b); err != nil {
+		return PartRowSelection{}, err
+	}
+	if a.IsEmpty() {
+		return PartRowSelection{rows: a.rows, set: ordinalset.Empty()}, nil
+	}
+	if b.IsEmpty() {
+		return NewPartRowSelectionFromSet(a.rows, a.set)
+	}
+	return PartRowSelection{rows: a.rows, set: ordinalset.AndNot(nil, a.set, b.set)}, nil
+}
+
+func (p PartRowSelection) validateBlock(blockStart, blockRows int) error {
+	if p.rows < 0 {
+		return fmt.Errorf("typedcolumn: negative part row selection rows %d", p.rows)
+	}
+	if blockStart < 0 || blockRows < 0 || blockStart > p.rows-blockRows {
+		return fmt.Errorf("typedcolumn: block [%d,+%d) outside [0,%d)", blockStart, blockRows, p.rows)
+	}
+	if uint64(p.rows) > uint64(math.MaxInt) {
+		return fmt.Errorf("typedcolumn: part rows %d exceeds platform int max", p.rows)
+	}
+	return nil
+}
+
+// HasAnyInBlock reports whether at least one row in [blockStart, blockStart+blockRows)
+// is selected without materializing any block slice.
+func (p PartRowSelection) HasAnyInBlock(blockStart, blockRows int) (bool, error) {
+	if err := p.validateBlock(blockStart, blockRows); err != nil {
+		return false, err
+	}
+	if blockRows == 0 || p.set == nil || p.set.IsEmpty() {
+		return false, nil
+	}
+	if p.IsAll() {
+		return true, nil
+	}
+	return p.set.IntersectsRange(uint64(blockStart), uint64(blockStart+blockRows-1)), nil
+}
+
+// IsAllInBlock reports whether every row in [blockStart, blockStart+blockRows)
+// is selected without materializing any block slice.
+func (p PartRowSelection) IsAllInBlock(blockStart, blockRows int) (bool, error) {
+	if err := p.validateBlock(blockStart, blockRows); err != nil {
+		return false, err
+	}
+	if blockRows == 0 {
+		return true, nil
+	}
+	if p.set == nil || p.set.IsEmpty() {
+		return false, nil
+	}
+	if p.IsAll() {
+		return true, nil
+	}
+	return p.set.RangeCount(uint64(blockStart), uint64(blockStart+blockRows-1)) == uint64(blockRows), nil
+}
+
+// ProjectBlock projects [blockStart, blockStart+blockRows) into an owned,
+// non-aliasing block-local RowSelection. Always use ProjectBlock when storing
+// per-block selections across multiple blocks.
+func (p PartRowSelection) ProjectBlock(blockStart, blockRows int) (RowSelection, error) {
+	return p.projectBlock(blockStart, blockRows, nil)
+}
+
+// ProjectBlockInto projects [blockStart, blockStart+blockRows) into a
+// block-local RowSelection reusing scratch.sparse or scratch.bitmap. The
+// returned selection may alias scratch until the next call using scratch.
+func (p PartRowSelection) ProjectBlockInto(blockStart, blockRows int, scratch *RowSelectionScratch) (RowSelection, error) {
+	return p.projectBlock(blockStart, blockRows, scratch)
+}
+
+func (p PartRowSelection) projectBlock(blockStart, blockRows int, scratch *RowSelectionScratch) (RowSelection, error) {
+	if err := p.validateBlock(blockStart, blockRows); err != nil {
+		return RowSelection{}, err
+	}
+	if blockRows == 0 || p.set == nil || p.set.IsEmpty() {
+		return makeEmptyRowSelection(blockRows)
+	}
+	if p.IsAll() {
+		return makeAllRowSelection(blockRows)
+	}
+	lo := uint64(blockStart)
+	hi := uint64(blockStart + blockRows - 1)
+	count64 := p.set.RangeCount(lo, hi)
+	if count64 == 0 {
+		return makeEmptyRowSelection(blockRows)
+	}
+	if count64 == uint64(blockRows) {
+		return makeAllRowSelection(blockRows)
+	}
+	count := int(count64)
+	if count <= (blockRows-1)/64 {
+		var sparse []int
+		if scratch != nil {
+			if cap(scratch.sparse) < count {
+				scratch.sparse = make([]int, 0, count)
+			} else {
+				scratch.sparse = scratch.sparse[:0]
+			}
+			sparse = scratch.sparse
+		} else {
+			sparse = make([]int, 0, count)
+		}
+		p.set.ForEachInRange(lo, hi, func(ord uint64) bool {
+			sparse = append(sparse, int(ord-lo))
+			return true
+		})
+		if scratch != nil {
+			scratch.sparse = sparse
+		}
+		if len(sparse) == 0 {
+			return makeEmptyRowSelection(blockRows)
+		}
+		if sparse[len(sparse)-1]-sparse[0]+1 == len(sparse) {
+			return makeRangeRowSelection(blockRows, sparse[0], sparse[len(sparse)-1]+1)
+		}
+		return RowSelection{rows: blockRows, kind: rowSelectionSparse, sparse: sparse, count: len(sparse)}, nil
+	}
+	words := rowSelectionBitmapWords(blockRows)
+	var bitmap []uint64
+	if scratch != nil {
+		if cap(scratch.bitmap) < words {
+			scratch.bitmap = make([]uint64, words)
+		} else {
+			scratch.bitmap = scratch.bitmap[:words]
+			clear(scratch.bitmap)
+		}
+		bitmap = scratch.bitmap
+	} else {
+		bitmap = make([]uint64, words)
+	}
+	first, last := -1, -1
+	p.set.ForEachInRange(lo, hi, func(ord uint64) bool {
+		rel := int(ord - lo)
+		if first < 0 {
+			first = rel
+		}
+		last = rel
+		bitmap[rel>>6] |= uint64(1) << uint(rel&63)
+		return true
+	})
+	if first < 0 {
+		return makeEmptyRowSelection(blockRows)
+	}
+	if last-first+1 == count {
+		return makeRangeRowSelection(blockRows, first, last+1)
+	}
+	return RowSelection{rows: blockRows, kind: rowSelectionBitmap, bitmap: bitmap, count: count}, nil
 }

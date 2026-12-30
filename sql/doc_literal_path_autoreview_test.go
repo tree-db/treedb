@@ -4389,8 +4389,9 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		// 1. Streaming path (simple nested, array path, literal reserved _score,
 		//    ObjectID wrapper path $.items[0].oid.$oid, and DateTime leaf/container parity).
 		var sBin, sArrBin, sScore []byte
-		var sOidHex, sWhen, sItem0 string
-		if err := db.QueryRow(`SELECT JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when'), JSON_EXTRACT(_doc, '$.items[0]') FROM ar_bson_je t`).Scan(&sBin, &sArrBin, &sScore, &sOidHex, &sWhen, &sItem0); err != nil {
+		var sOidHex, sWhenDate, sItem0 string
+		var sWhen int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when'), JSON_EXTRACT(_doc, '$.items[0].when.$date'), JSON_EXTRACT(_doc, '$.items[0]') FROM ar_bson_je t`).Scan(&sBin, &sArrBin, &sScore, &sOidHex, &sWhen, &sWhenDate, &sItem0); err != nil {
 			t.Fatalf("streaming BSON JSON_EXTRACT: %v", err)
 		}
 		checkBytes("streaming payload.bin", sBin, wantBin)
@@ -4399,8 +4400,11 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if sOidHex != "65f1a2b3c4d5e6f708192a3b" {
 			t.Fatalf("streaming items[0].oid.$oid = %q, want 65f1a2b3c4d5e6f708192a3b", sOidHex)
 		}
-		if !strings.Contains(sWhen, `"$date"`) {
-			t.Fatalf("streaming items[0].when = %q, want relaxed ExtJSON $date object", sWhen)
+		if sWhen != 1710000000000 {
+			t.Fatalf("streaming items[0].when = %d, want 1710000000000", sWhen)
+		}
+		if !strings.Contains(sWhenDate, "2024-03-09") {
+			t.Fatalf("streaming items[0].when.$date = %q, want ISO-8601 date string", sWhenDate)
 		}
 		if !strings.Contains(sItem0, `"$date"`) || !strings.Contains(sItem0, `"$oid"`) {
 			t.Fatalf("streaming items[0] container = %q, want relaxed ExtJSON $date and $oid wrappers", sItem0)
@@ -4408,16 +4412,16 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 
 		// 2. In-memory path (window forces memTable loader) must match streaming parity.
 		var mBin, mArrBin, mScore []byte
-		var mOidHex, mWhen, mItem0 string
-		var rn int64
-		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when'), JSON_EXTRACT(_doc, '$.items[0]') FROM ar_bson_je t`).Scan(&rn, &mBin, &mArrBin, &mScore, &mOidHex, &mWhen, &mItem0); err != nil {
+		var mOidHex, mWhenDate, mItem0 string
+		var rn, mWhen int64
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when'), JSON_EXTRACT(_doc, '$.items[0].when.$date'), JSON_EXTRACT(_doc, '$.items[0]') FROM ar_bson_je t`).Scan(&rn, &mBin, &mArrBin, &mScore, &mOidHex, &mWhen, &mWhenDate, &mItem0); err != nil {
 			t.Fatalf("in-memory BSON JSON_EXTRACT: %v", err)
 		}
 		checkBytes("in-memory payload.bin", mBin, wantBin)
 		checkBytes("in-memory items[0].bin", mArrBin, wantArrBin)
 		checkBytes("in-memory _score", mScore, []byte{0x01, 0x02})
-		if mOidHex != sOidHex || mWhen != sWhen || mItem0 != sItem0 {
-			t.Fatalf("in-memory vs streaming parity mismatch: oid=(%q,%q) when=(%q,%q) item0=(%q,%q)", mOidHex, sOidHex, mWhen, sWhen, mItem0, sItem0)
+		if mOidHex != sOidHex || mWhen != sWhen || mWhenDate != sWhenDate || mItem0 != sItem0 {
+			t.Fatalf("in-memory vs streaming parity mismatch: oid=(%q,%q) when=(%d,%d) $date=(%q,%q) item0=(%q,%q)", mOidHex, sOidHex, mWhen, sWhen, mWhenDate, sWhenDate, mItem0, sItem0)
 		}
 
 		// 3. Transaction in-memory path.
@@ -4427,7 +4431,8 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		defer func() { _ = tx.Rollback() }()
 		var tBin, tArrBin, tScore []byte
-		var tOidHex, tWhen string
+		var tOidHex string
+		var tWhen int64
 		if err := tx.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(t, '$.payload.bin'), JSON_EXTRACT(t, '$.items[0].bin'), JSON_EXTRACT(t, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when') FROM ar_bson_je t`).Scan(&rn, &tBin, &tArrBin, &tScore, &tOidHex, &tWhen); err != nil {
 			t.Fatalf("txn in-memory BSON JSON_EXTRACT: %v", err)
 		}
@@ -4435,7 +4440,7 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		checkBytes("txn items[0].bin", tArrBin, wantArrBin)
 		checkBytes("txn _score", tScore, []byte{0x01, 0x02})
 		if tOidHex != sOidHex || tWhen != sWhen {
-			t.Fatalf("txn vs streaming parity mismatch: oid=(%q,%q) when=(%q,%q)", tOidHex, sOidHex, tWhen, sWhen)
+			t.Fatalf("txn vs streaming parity mismatch: oid=(%q,%q) when=(%d,%d)", tOidHex, sOidHex, tWhen, sWhen)
 		}
 		if err := tx.Rollback(); err != nil {
 			t.Fatalf("Rollback: %v", err)
@@ -4443,7 +4448,8 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 
 		// 4. RETURNING path.
 		var rBin, rArrBin, rScore []byte
-		var rOidHex, rWhen string
+		var rOidHex string
+		var rWhen int64
 		if err := db.QueryRow(`UPDATE ar_bson_je SET id = 1 WHERE id = 1 RETURNING JSON_EXTRACT(_doc, '$.payload.bin'), JSON_EXTRACT(_doc, '$.items[0].bin'), JSON_EXTRACT(_doc, '$._score'), JSON_EXTRACT(_doc, '$.items[0].oid.$oid'), JSON_EXTRACT(_doc, '$.items[0].when')`).Scan(&rBin, &rArrBin, &rScore, &rOidHex, &rWhen); err != nil {
 			t.Fatalf("RETURNING BSON JSON_EXTRACT: %v", err)
 		}
@@ -4451,7 +4457,7 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		checkBytes("RETURNING items[0].bin", rArrBin, wantArrBin)
 		checkBytes("RETURNING _score", rScore, []byte{0x01, 0x02})
 		if rOidHex != sOidHex || rWhen != sWhen {
-			t.Fatalf("RETURNING vs streaming parity mismatch: oid=(%q,%q) when=(%q,%q)", rOidHex, sOidHex, rWhen, sWhen)
+			t.Fatalf("RETURNING vs streaming parity mismatch: oid=(%q,%q) when=(%d,%d)", rOidHex, sOidHex, rWhen, sWhen)
 		}
 
 		// 5. UPDATE RETURNING preflight must refresh the typed BSON slot so
@@ -4502,6 +4508,7 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			{Key: "infv", Value: math.Inf(1)},
 			{Key: "nested", Value: bson.D{
 				{Key: "u", Value: bson.Undefined{}},
+				{Key: "when", Value: whenDT},
 				{Key: "arr", Value: bson.A{math.NaN(), math.Inf(-1)}},
 			}},
 			{Key: "items", Value: bson.A{
@@ -4518,12 +4525,16 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("insert ar_bson_ext: %v", err)
 		}
 
-		var sWhen, sUndef, sNaN, sInf, sNested string
-		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.when'), JSON_EXTRACT(_doc, '$.undef'), JSON_EXTRACT(_doc, '$.nanv'), JSON_EXTRACT(_doc, '$.infv'), JSON_EXTRACT(_doc, '$.nested') FROM ar_bson_ext`).Scan(&sWhen, &sUndef, &sNaN, &sInf, &sNested); err != nil {
+		var sWhen, sWhenPlus1 int64
+		var sWhenDate, sUndef, sNaN, sInf, sNested string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.when'), JSON_EXTRACT(_doc, '$.when') + 1, JSON_EXTRACT(_doc, '$.when.$date'), JSON_EXTRACT(_doc, '$.undef'), JSON_EXTRACT(_doc, '$.nanv'), JSON_EXTRACT(_doc, '$.infv'), JSON_EXTRACT(_doc, '$.nested') FROM ar_bson_ext`).Scan(&sWhen, &sWhenPlus1, &sWhenDate, &sUndef, &sNaN, &sInf, &sNested); err != nil {
 			t.Fatalf("streaming ar_bson_ext: %v", err)
 		}
-		if !strings.Contains(sWhen, `"$date"`) {
-			t.Fatalf("streaming $.when = %q, want relaxed ExtJSON $date", sWhen)
+		if sWhen != int64(whenDT) || sWhenPlus1 != int64(whenDT)+1 {
+			t.Fatalf("streaming $.when = (%d, +1=%d), want (%d, %d)", sWhen, sWhenPlus1, int64(whenDT), int64(whenDT)+1)
+		}
+		if !strings.Contains(sWhenDate, "2025-04-05T06:07:08") {
+			t.Fatalf("streaming $.when.$date = %q, want ISO-8601 date string", sWhenDate)
 		}
 		if !strings.Contains(sUndef, `"$undefined"`) {
 			t.Fatalf("streaming $.undef = %q, want relaxed ExtJSON $undefined", sUndef)
@@ -4534,18 +4545,18 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if !strings.Contains(sInf, `"$numberDouble"`) || !strings.Contains(sInf, `Infinity`) {
 			t.Fatalf("streaming $.infv = %q, want relaxed ExtJSON $numberDouble Infinity", sInf)
 		}
-		if !strings.Contains(sNested, `"$undefined"`) || !strings.Contains(sNested, `"-Infinity"`) {
-			t.Fatalf("streaming $.nested = %q, want nested $undefined and -Infinity wrappers", sNested)
+		if !strings.Contains(sNested, `"$undefined"`) || !strings.Contains(sNested, `"$date"`) || !strings.Contains(sNested, `"-Infinity"`) {
+			t.Fatalf("streaming $.nested = %q, want nested $undefined, $date, and -Infinity wrappers", sNested)
 		}
 
-		var mRN int64
-		var mWhen, mUndef, mNaN, mInf, mNested string
-		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(_doc, '$.when'), JSON_EXTRACT(_doc, '$.undef'), JSON_EXTRACT(_doc, '$.nanv'), JSON_EXTRACT(_doc, '$.infv'), JSON_EXTRACT(_doc, '$.nested') FROM ar_bson_ext`).Scan(&mRN, &mWhen, &mUndef, &mNaN, &mInf, &mNested); err != nil {
+		var mRN, mWhen, mWhenPlus1 int64
+		var mWhenDate, mUndef, mNaN, mInf, mNested string
+		if err := db.QueryRow(`SELECT ROW_NUMBER() OVER (ORDER BY id), JSON_EXTRACT(_doc, '$.when'), JSON_EXTRACT(_doc, '$.when') + 1, JSON_EXTRACT(_doc, '$.when.$date'), JSON_EXTRACT(_doc, '$.undef'), JSON_EXTRACT(_doc, '$.nanv'), JSON_EXTRACT(_doc, '$.infv'), JSON_EXTRACT(_doc, '$.nested') FROM ar_bson_ext`).Scan(&mRN, &mWhen, &mWhenPlus1, &mWhenDate, &mUndef, &mNaN, &mInf, &mNested); err != nil {
 			t.Fatalf("materialized ar_bson_ext: %v", err)
 		}
-		if mWhen != sWhen || mUndef != sUndef || mNaN != sNaN || mInf != sInf || mNested != sNested {
-			t.Fatalf("streaming vs materialized BSON mismatch: when=(%q,%q) undef=(%q,%q) nan=(%q,%q) inf=(%q,%q) nested=(%q,%q)",
-				sWhen, mWhen, sUndef, mUndef, sNaN, mNaN, sInf, mInf, sNested, mNested)
+		if mWhen != sWhen || mWhenPlus1 != sWhenPlus1 || mWhenDate != sWhenDate || mUndef != sUndef || mNaN != sNaN || mInf != sInf || mNested != sNested {
+			t.Fatalf("streaming vs materialized BSON mismatch: when=(%d,%d) +1=(%d,%d) $date=(%q,%q) undef=(%q,%q) nan=(%q,%q) inf=(%q,%q) nested=(%q,%q)",
+				sWhen, mWhen, sWhenPlus1, mWhenPlus1, sWhenDate, mWhenDate, sUndef, mUndef, sNaN, mNaN, sInf, mInf, sNested, mNested)
 		}
 
 		// 2. Mixed-format join (JSON left + BSON right):
@@ -5646,6 +5657,56 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		if retID != 2 {
 			t.Fatalf("tight-budget BSON INSERT RETURNING id = %d, want 2", retID)
+		}
+
+		// 7. Transactional DML joins (UPDATE ... FROM / DELETE ... USING) must
+		//    preserve raw BSON demand when JSON_EXTRACT appears only in SET or
+		//    RETURNING (not in WHERE).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "ar_tx_dml_bson_join",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar_tx_dml_bson_join: %v", err)
+		}
+		txJoinCol, _ := mgr.OpenCollection("ar_tx_dml_bson_join")
+		wantTxBin := []byte{0xde, 0xad, 0xbe, 0xef}
+		txJoinRaw, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "tag", Value: "init"},
+			{Key: "bin", Value: bson.Binary{Subtype: 0x00, Data: wantTxBin}},
+		})
+		if err != nil {
+			t.Fatalf("marshal txJoinRaw: %v", err)
+		}
+		if _, err := txJoinCol.Insert([]byte("j1"), txJoinRaw); err != nil {
+			t.Fatalf("insert j1: %v", err)
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatalf("db.Begin: %v", err)
+		}
+		var updBin any
+		if err := tx.QueryRow(`UPDATE ar_tx_dml_bson_join AS t SET tag = 'upd' FROM (SELECT 1 AS k) AS s WHERE t.id = s.k RETURNING JSON_EXTRACT(t._doc, '$.bin')`).Scan(&updBin); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("tx UPDATE FROM RETURNING JSON_EXTRACT(t._doc, '$.bin'): %v", err)
+		}
+		updBytes, ok := updBin.([]byte)
+		if !ok || !bytes.Equal(updBytes, wantTxBin) {
+			_ = tx.Rollback()
+			t.Fatalf("tx UPDATE FROM RETURNING $.bin = (%T %v), want []byte(%x)", updBin, updBin, wantTxBin)
+		}
+		var delBin any
+		if err := tx.QueryRow(`DELETE FROM ar_tx_dml_bson_join AS t USING (SELECT 1 AS k) AS s WHERE t.id = s.k RETURNING JSON_EXTRACT(t._doc, '$.bin')`).Scan(&delBin); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("tx DELETE USING RETURNING JSON_EXTRACT(t._doc, '$.bin'): %v", err)
+		}
+		delBytes, ok := delBin.([]byte)
+		if !ok || !bytes.Equal(delBytes, wantTxBin) {
+			_ = tx.Rollback()
+			t.Fatalf("tx DELETE USING RETURNING $.bin = (%T %v), want []byte(%x)", delBin, delBin, wantTxBin)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("tx.Commit: %v", err)
 		}
 	})
 }

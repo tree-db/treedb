@@ -1487,6 +1487,14 @@ func extractRawBSONJSONPath(rawDoc []byte, parts []string, arena *ByteArena, mon
 			return extractRawBSONJSONPathExtJSONFallback(rawDoc, parts, arena)
 		}
 	}
+	if cur.Type == bsoncore.TypeDateTime {
+		if dt, ok := cur.DateTimeOK(); ok {
+			if mongoMode {
+				return DateTimeValue(dt), nil
+			}
+			return Int64Value(dt), nil
+		}
+	}
 	// Recursively convert selected values so native BSON leaves (Binary with
 	// subtype, exact int64/uint64 Decimal128, finite doubles, ints, strings,
 	// bools, null) stay native inside selected objects/arrays while leaves that

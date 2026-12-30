@@ -3532,7 +3532,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			// and recompute SET ops and RETURNING FROM-row alignment from the
 			// refreshed rows.
 			var err error
-			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw(), dmlNeedsRawBSON(stmt.Assignments, stmt.Where, stmt.Returning))
 			if err != nil {
 				return nil, err
 			}
@@ -3905,7 +3905,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	)
 	if stmt.Using != nil {
 		var err error
-		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw(), dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning))
 		if err != nil {
 			return nil, err
 		}
@@ -5254,7 +5254,7 @@ func execUpdateInTx(
 				schemaColNames := collectionDeclaredColumnNames(meta)
 				if isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, meta.Options.RowSchema, meta) &&
 					isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil) {
-					joinRes, _, usedPKFast, jErr := evalMultiDMLJoinWithRCLock(withMultiDMLSkipRCLock(joinCtx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, false, nil)
+					joinRes, _, usedPKFast, jErr := evalMultiDMLJoinWithRCLock(withMultiDMLSkipRCLock(joinCtx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, false, nil, dmlNeedsRawBSON(stmt.Assignments, stmt.Where, nil))
 					if jErr != nil {
 						return 0, jErr
 					}
@@ -5360,7 +5360,7 @@ func execUpdateInTx(
 			defer releasePooledStmtRowLockTracker(lockTracker)
 		}
 		var err error
-		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw(), dmlNeedsRawBSON(stmt.Assignments, stmt.Where, nil))
 		if err != nil {
 			return 0, err
 		}
@@ -6158,7 +6158,7 @@ func execDeleteInTx(
 	var ids [][]byte
 	if stmt.Using != nil {
 		var err error
-		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw(), dmlNeedsRawBSON(nil, stmt.Where, nil))
 		if err != nil {
 			return 0, err
 		}
@@ -6391,6 +6391,7 @@ func evalMultiDMLJoinWithRCLock(
 	qOpts query.QueryOptions,
 	rcLock bool,
 	lockTracker *stmtRowLockTracker,
+	needRawBSON bool,
 ) (*multiDMLJoinResult, *memBudget, bool, error) {
 	txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
 		return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, qOpts, b)
@@ -6432,7 +6433,7 @@ func evalMultiDMLJoinWithRCLock(
 			evalCtx = withMultiDMLSkipRCLock(ctx)
 		}
 		budget := newMemBudget(qOpts)
-		budget.needRawBSON = exprNeedsRawBSON(where)
+		budget.needRawBSON = needRawBSON || exprNeedsRawBSON(where)
 		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(evalCtx, pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
 		if err != nil {
 			if len(retainedIDChunks) > 0 && lockTracker != nil && lockTracker.len() > 0 {

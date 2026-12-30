@@ -384,6 +384,19 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 				t.Fatalf(">8MiB noisy-prefix %v dict decode failed: err=%v", prof, decErr)
 			}
 		}
+		// Even above minlz.MaxBlockSize (8 MiB), implicit hot L0 keeps its 4.0
+		// read-amp ceiling and skips ZSTD trials.
+		for _, goal := range []compresspolicy.CompressionGoal{compresspolicy.GoalBalanced, compresspolicy.GoalAuto} {
+			var l0Over8Stats autoCodecEncodeStats
+			l0Opts := AutoCodecOptions{HasGoal: true, Goal: goal, Tier: compresspolicy.TierGen0ColumnL0}
+			l0Over8Codec, _, l0Over8Dec, l0Over8Err := encodeAutoBlockWithClassAndDecision(nil, noisyPrefix, l0Opts, compresspolicy.ColumnarBlockDictionary, &l0Over8Stats)
+			if l0Over8Err != nil {
+				t.Fatalf("L0 %v >8MiB dict encode: %v", goal, l0Over8Err)
+			}
+			if l0Over8Codec == CompressionZSTD || l0Over8Stats.zstdTrials != 0 || l0Over8Stats.zstdProbes != 0 {
+				t.Fatalf("L0 %v >8MiB dict must skip ZSTD under hot 4.0 ceiling, got codec=%v dec=%+v stats=%+v", goal, l0Over8Codec, l0Over8Dec, l0Over8Stats)
+			}
+		}
 	}
 
 	// TierGen0ColumnL0 with GoalBalanced/GoalAuto (and no explicit BalanceProfile

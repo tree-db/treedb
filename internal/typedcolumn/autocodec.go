@@ -726,6 +726,14 @@ func allowOverMinLZCapDictZSTDReadAmp(
 	if isValidPositiveFloat(lim.MaxReadAmpFactor) && lim.MaxReadAmpFactor < compresspolicy.DefaultLargeDictReadAmpFactor {
 		return false
 	}
+	// Preserve hot L0 ingest's 4.0 read-amp ceiling for ephemeral L0 >8 MiB
+	// dictionaries unless the caller explicitly pinned a BalanceProfile or
+	// MaxReadAmpFactor.
+	if intent.Tier == compresspolicy.TierGen0ColumnL0 &&
+		intent.BalanceProfile == compresspolicy.BalanceAuto &&
+		(intent.Goal == compresspolicy.GoalBalanced || intent.Goal == compresspolicy.GoalAuto) {
+		return false
+	}
 	switch balProfile {
 	case compresspolicy.BalanceAuto,
 		compresspolicy.BalanceBalanced,

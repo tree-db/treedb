@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/zeebo/xxh3"
 	"treedb.dev"
 	"treedb.dev/collections"
 )
@@ -646,6 +649,140 @@ func TestColumnarDictEvalSpill_EdgeCases_CancelLimitsNullsUTF8AndUnwritableTMPDI
 		_, err = cp.Execute(context.Background())
 		if err == nil {
 			t.Fatalf("expected error when TMPDIR is read-only during spill, got nil")
+		}
+	})
+}
+
+func TestDictEvalPhase2Table_EmptyStringReplacementAndArenaCompaction(t *testing.T) {
+	layout := dictEvalAggLayout{
+		numAggs:      2,
+		scalarStride: 1,
+		numStrExt:    1,
+		scalars: []dictEvalScalarSpec{
+			{aggIdx: 0, op: dictEvalScalarCount, wordOff: 0, isStar: true},
+		},
+		strExts: []dictEvalStrExtSpec{
+			{aggIdx: 1, strIdx: 0, isMax: false},
+		},
+	}
+
+	// Case 1: Mixed live + empty + unset entries where nonempty -> empty MIN
+	// replacement happens at a non-zero strArena offset, then arena compaction
+	// shrinks len(strArena) below the old offset. Harvesting via strBytesAt /
+	// fillTupleBorrowed must not panic and must preserve "" vs NULL.
+	t.Run("MixedLiveEmptyAndUnsetCompaction", func(t *testing.T) {
+		var curMem, peakMem atomic.Int64
+		tbl := newDictEvalPhase2Table(64, layout.scalarStride, layout.numStrExt)
+		tbl.accounted = tbl.approxBytes()
+		curMem.Store(tbl.accounted)
+		peakMem.Store(tbl.accounted)
+
+		gLive, _, err := tbl.findOrInsertZeroCopy(0, []byte("k_live"), 0, xxh3.Hash([]byte("k_live")), 0, &curMem, &peakMem)
+		if err != nil {
+			t.Fatalf("insert k_live: %v", err)
+		}
+		gEmpty, _, err := tbl.findOrInsertZeroCopy(0, []byte("k_empty"), 0, xxh3.Hash([]byte("k_empty")), 0, &curMem, &peakMem)
+		if err != nil {
+			t.Fatalf("insert k_empty: %v", err)
+		}
+		gUnset, _, err := tbl.findOrInsertZeroCopy(0, []byte("k_unset"), 0, xxh3.Hash([]byte("k_unset")), 0, &curMem, &peakMem)
+		if err != nil {
+			t.Fatalf("insert k_unset: %v", err)
+		}
+		tbl.scalars[gLive] = 1
+		tbl.scalars[gEmpty] = 2
+		tbl.scalars[gUnset] = 1
+
+		// Put a small live string at offset 0, then a large nonempty string at a
+		// non-zero offset for gEmpty, then replace gEmpty's MIN with "".
+		if err := tbl.updateStrExtCopied(gLive, 0, false, []byte("abc"), 0, &curMem, &peakMem); err != nil {
+			t.Fatalf("update k_live: %v", err)
+		}
+		bigStr := []byte(strings.Repeat("z", 512))
+		if err := tbl.updateStrExtCopied(gEmpty, 0, false, bigStr, 0, &curMem, &peakMem); err != nil {
+			t.Fatalf("update k_empty big: %v", err)
+		}
+		if tbl.strMeta[gEmpty].off == 0 {
+			t.Fatalf("expected non-zero initial offset for k_empty, got 0")
+		}
+		if err := tbl.updateStrExtCopied(gEmpty, 0, false, []byte(""), 0, &curMem, &peakMem); err != nil {
+			t.Fatalf("update k_empty empty: %v", err)
+		}
+		if tbl.strMeta[gEmpty].off != 0 || tbl.strMeta[gEmpty].len != 0 {
+			t.Fatalf("expected k_empty meta=(off=0,len=0) after empty replacement, got off=%d len=%d",
+				tbl.strMeta[gEmpty].off, tbl.strMeta[gEmpty].len)
+		}
+
+		// Also verify defensive normalization inside tryCompactStrArena even if
+		// an empty entry somehow carried a stale non-zero offset before compaction.
+		tbl.strMeta[gEmpty].off = 400
+		tbl.tryCompactStrArena(0, &curMem, &peakMem)
+		if len(tbl.strArena) != 3 {
+			t.Fatalf("expected compacted strArena len=3, got %d", len(tbl.strArena))
+		}
+		if tbl.strMeta[gEmpty].off != 0 || tbl.strMeta[gEmpty].len != 0 {
+			t.Fatalf("expected compacted k_empty meta=(off=0,len=0), got off=%d len=%d",
+				tbl.strMeta[gEmpty].off, tbl.strMeta[gEmpty].len)
+		}
+		if tbl.strMeta[gUnset].len != dictEvalStrUnset {
+			t.Fatalf("expected k_unset to remain unset, got len=%d", tbl.strMeta[gUnset].len)
+		}
+
+		tup := make([]Value, 1+layout.numAggs)
+		tbl.fillTupleBorrowed(gLive, &layout, NullSemanticsSQL, false, tup)
+		if tup[2].Kind != KindString || string(tup[2].Bytes) != "abc" {
+			t.Fatalf("k_live harvested=%+v want \"abc\"", tup[2])
+		}
+		tbl.fillTupleBorrowed(gEmpty, &layout, NullSemanticsSQL, false, tup)
+		if tup[2].Kind != KindString || len(tup[2].Bytes) != 0 {
+			t.Fatalf("k_empty harvested=%+v want empty string", tup[2])
+		}
+		tbl.fillTupleBorrowed(gUnset, &layout, NullSemanticsSQL, false, tup)
+		if !tup[2].IsNullOrMissing() {
+			t.Fatalf("k_unset harvested=%+v want NULL", tup[2])
+		}
+	})
+
+	// Case 2: All copied string entries become empty (liveBytes == 0 compaction).
+	t.Run("AllEmptyLiveBytesZeroCompaction", func(t *testing.T) {
+		var curMem, peakMem atomic.Int64
+		tbl := newDictEvalPhase2Table(64, layout.scalarStride, layout.numStrExt)
+		tbl.accounted = tbl.approxBytes()
+		curMem.Store(tbl.accounted)
+		peakMem.Store(tbl.accounted)
+
+		g0, _, err := tbl.findOrInsertZeroCopy(0, []byte("k0"), 0, xxh3.Hash([]byte("k0")), 0, &curMem, &peakMem)
+		if err != nil {
+			t.Fatalf("insert k0: %v", err)
+		}
+		g1, _, err := tbl.findOrInsertZeroCopy(0, []byte("k1"), 0, xxh3.Hash([]byte("k1")), 0, &curMem, &peakMem)
+		if err != nil {
+			t.Fatalf("insert k1: %v", err)
+		}
+		if err := tbl.updateStrExtCopied(g0, 0, false, []byte("alpha"), 0, &curMem, &peakMem); err != nil {
+			t.Fatalf("update g0: %v", err)
+		}
+		if err := tbl.updateStrExtCopied(g1, 0, false, []byte("beta"), 0, &curMem, &peakMem); err != nil {
+			t.Fatalf("update g1: %v", err)
+		}
+		if err := tbl.updateStrExtCopied(g0, 0, false, []byte(""), 0, &curMem, &peakMem); err != nil {
+			t.Fatalf("replace g0 empty: %v", err)
+		}
+		if err := tbl.updateStrExtCopied(g1, 0, false, []byte(""), 0, &curMem, &peakMem); err != nil {
+			t.Fatalf("replace g1 empty: %v", err)
+		}
+		// Force stale non-zero offset to prove liveBytes == 0 path normalizes it too.
+		tbl.strMeta[g1].off = 5
+		tbl.tryCompactStrArena(0, &curMem, &peakMem)
+		if len(tbl.strArena) != 0 {
+			t.Fatalf("expected strArena len=0, got %d", len(tbl.strArena))
+		}
+		tup := make([]Value, 1+layout.numAggs)
+		for _, gi := range []int{g0, g1} {
+			tbl.fillTupleBorrowed(gi, &layout, NullSemanticsSQL, false, tup)
+			if tup[2].Kind != KindString || len(tup[2].Bytes) != 0 {
+				t.Fatalf("group %d harvested=%+v want empty string", gi, tup[2])
+			}
 		}
 	})
 }

@@ -2555,6 +2555,11 @@ func (t *dictEvalPhase2Table) tryCompactStrArena(maxMem int64, curMem, peakMem *
 		}
 	}
 	if liveBytes == 0 {
+		for i := range t.strMeta {
+			if t.strMeta[i].len == 0 {
+				t.strMeta[i].off = 0
+			}
+		}
 		t.strArena = t.strArena[:0]
 		t.strArenaDead = 0
 		return
@@ -2569,7 +2574,11 @@ func (t *dictEvalPhase2Table) tryCompactStrArena(maxMem int64, curMem, peakMem *
 	compacted := make([]byte, 0, int(liveBytes))
 	for i := range t.strMeta {
 		m := &t.strMeta[i]
-		if m.len == dictEvalStrUnset || m.len == 0 {
+		if m.len == dictEvalStrUnset {
+			continue
+		}
+		if m.len == 0 {
+			m.off = 0
 			continue
 		}
 		newOff := uint32(len(compacted))
@@ -2699,6 +2708,8 @@ func (t *dictEvalPhase2Table) updateStrExtCopied(
 	if uint32(len(val)) <= m.len {
 		if len(val) > 0 {
 			copy(t.strArena[m.off:], val)
+		} else {
+			m.off = 0
 		}
 		t.strArenaDead += int64(m.len) - int64(len(val))
 		m.len = uint32(len(val))
@@ -2960,7 +2971,6 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		workerPartLUTs            = make([]columnarPartLUTCache, phase1Workers)
 		workerRowArenas           = make([]ByteArena, phase1Workers)
 		workerEvalTuples          = make([][]Value, phase1Workers)
-		workerDirectRecBufs       = make([][]byte, phase1Workers)
 	)
 
 	getOrCreateSpillStore := func() *dictEvalSpillStore {
@@ -3296,20 +3306,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			broadcastSpillWait()
 		}()
 
-		buf := workerDirectRecBufs[workerID]
-		if cap(buf) < recSize {
-			buf = make([]byte, recSize)
-		} else {
-			buf = buf[:recSize]
-		}
-		// Keep tiny reusable scratch slice (up to 4 KiB) or drop oversized ones.
-		if cap(buf) <= 4096 {
-			workerDirectRecBufs[workerID] = buf[:0]
-		} else {
-			workerDirectRecBufs[workerID] = nil
-		}
-
-		dst := buf[:recSize]
+		dst := make([]byte, recSize)
 		_ = dst[recSize-1]
 		binary.LittleEndian.PutUint64(dst[0:8], h)
 		binary.LittleEndian.PutUint32(dst[8:12], uint32(len(keyBytes)))
@@ -5410,6 +5407,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					entryBytes := tupleOwnedApproxBytes(ownedTup)
 					if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
 						if allowSpill {
+							clear(outTuples[prevOutLen:])
 							outTuples = outTuples[:prevOutLen]
 							if refund := outTuplesMem - prevOutMem; refund > 0 {
 								curMem.Add(-refund)
@@ -5521,13 +5519,15 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 
 		var (
-			tupScratch  = make([]Value, 1+layout.numAggs)
-			keyScratch  []Value
-			rowArena    ByteArena
-			heapItems   []dictEvalTopKItem
-			outTuples   [][]Value
-			readScratch []byte
-			seqCounter  int
+			tupScratch   = make([]Value, 1+layout.numAggs)
+			keyScratch   []Value
+			rowArena     ByteArena
+			heapItems    []dictEvalTopKItem
+			heapMem      int64
+			outTuples    [][]Value
+			outTuplesMem int64
+			readScratch  []byte
+			seqCounter   int
 		)
 		if useTopK {
 			keyScratch = make([]Value, len(cp.orderBy))
@@ -5578,20 +5578,22 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				for _, item := range wh {
 					seqCounter++
 					item.seq = seqCounter
+					itemBytes := tupleOwnedApproxBytes(item.keys) + tupleOwnedApproxBytes(item.tuple)
 					if len(heapItems) < keep {
 						heapItems = append(heapItems, item)
+						heapMem += itemBytes
 						siftUp(len(heapItems) - 1)
 					} else if cp.compareTopKGroup(item.keys, item.seq, heapItems[0].keys, heapItems[0].seq) < 0 {
 						evictedBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
 						heapItems[0] = item
+						heapMem += itemBytes - evictedBytes
 						siftDown(0)
 						if evictedBytes > 0 {
 							curMem.Add(-evictedBytes)
 						}
 					} else {
-						droppedBytes := tupleOwnedApproxBytes(item.keys) + tupleOwnedApproxBytes(item.tuple)
-						if droppedBytes > 0 {
-							curMem.Add(-droppedBytes)
+						if itemBytes > 0 {
+							curMem.Add(-itemBytes)
 						}
 					}
 				}
@@ -5600,10 +5602,44 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 		harvestTableSerial := func(tbl *dictEvalPhase2Table) error {
 			nGroups := len(tbl.keys)
-			totalGroups.Add(int64(nGroups))
+			prevOutLen := len(outTuples)
+			prevOutMem := outTuplesMem
+			var (
+				prevHeap    []dictEvalTopKItem
+				prevHeapMem = heapMem
+				prevSeq     = seqCounter
+			)
+			if useTopK && maxMem > 0 && len(heapItems) > 0 {
+				prevHeap = append([]dictEvalTopKItem(nil), heapItems...)
+			}
+			rollbackSerialHarvest := func() {
+				if useTopK {
+					if maxMem > 0 {
+						if len(prevHeap) > 0 {
+							heapItems = prevHeap
+						} else {
+							clear(heapItems)
+							heapItems = heapItems[:0]
+						}
+						if diff := prevHeapMem - heapMem; diff != 0 {
+							curMem.Add(diff)
+						}
+						heapMem = prevHeapMem
+						seqCounter = prevSeq
+					}
+					return
+				}
+				clear(outTuples[prevOutLen:])
+				outTuples = outTuples[:prevOutLen]
+				if refund := outTuplesMem - prevOutMem; refund > 0 {
+					curMem.Add(-refund)
+				}
+				outTuplesMem = prevOutMem
+			}
 			for gi := 0; gi < nGroups; gi++ {
 				if gi&1023 == 0 {
 					if err := ctx.Err(); err != nil {
+						rollbackSerialHarvest()
 						return err
 					}
 				}
@@ -5632,6 +5668,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if cp.havingExpr != nil && !hasFastHavingCount {
 					ok, err := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &rowArena, cp.opts.NullSemantics)
 					if err != nil {
+						rollbackSerialHarvest()
 						return err
 					}
 					rowArena.Reset()
@@ -5643,6 +5680,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					for oi, ob := range cp.orderBy {
 						v, err := ob.expr.Eval(tupScratch, RowMeta{}, &rowArena, cp.opts.NullSemantics)
 						if err != nil {
+							rollbackSerialHarvest()
 							return err
 						}
 						keyScratch[oi] = v
@@ -5654,6 +5692,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						rowArena.Reset()
 						entryBytes := tupleOwnedApproxBytes(ownedKeys) + tupleOwnedApproxBytes(ownedTup)
 						if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
+							rollbackSerialHarvest()
 							return ErrMemoryLimitExceeded
 						}
 						heapItems = append(heapItems, dictEvalTopKItem{
@@ -5661,21 +5700,29 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 							keys:  ownedKeys,
 							tuple: ownedTup,
 						})
+						heapMem += entryBytes
 						siftUp(len(heapItems) - 1)
 					} else if cp.compareTopKGroup(keyScratch, seqCounter, heapItems[0].keys, heapItems[0].seq) < 0 {
 						oldBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
-						cloneTupleOwnedInto(heapItems[0].keys, keyScratch)
-						cloneTupleOwnedInto(heapItems[0].tuple, tupScratch)
+						ownedKeys := cloneTupleOwned(keyScratch)
+						ownedTup := cloneTupleOwned(tupScratch)
 						rowArena.Reset()
-						newBytes := tupleOwnedApproxBytes(heapItems[0].keys) + tupleOwnedApproxBytes(heapItems[0].tuple)
-						if delta := newBytes - oldBytes; delta > 0 {
+						newBytes := tupleOwnedApproxBytes(ownedKeys) + tupleOwnedApproxBytes(ownedTup)
+						delta := newBytes - oldBytes
+						if delta > 0 {
 							if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+								rollbackSerialHarvest()
 								return ErrMemoryLimitExceeded
 							}
 						} else if delta < 0 {
 							curMem.Add(delta)
 						}
-						heapItems[0].seq = seqCounter
+						heapMem += delta
+						heapItems[0] = dictEvalTopKItem{
+							seq:   seqCounter,
+							keys:  ownedKeys,
+							tuple: ownedTup,
+						}
 						siftDown(0)
 					} else {
 						rowArena.Reset()
@@ -5686,11 +5733,14 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if maxMem > 0 {
 					entryBytes := tupleOwnedApproxBytes(ownedTup)
 					if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
+						rollbackSerialHarvest()
 						return ErrMemoryLimitExceeded
 					}
+					outTuplesMem += entryBytes
 				}
 				outTuples = append(outTuples, ownedTup)
 			}
+			totalGroups.Add(int64(nGroups))
 			return nil
 		}
 
@@ -5743,10 +5793,14 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			if buildErr == nil {
 				hErr := harvestTableSerial(tbl)
 				releaseLocalTbl()
-				store.ReleasePartition(partIdx)
-				return hErr
+				if hErr == nil {
+					store.ReleasePartition(partIdx)
+					return nil
+				}
+				buildErr = hErr
+			} else {
+				releaseLocalTbl()
 			}
-			releaseLocalTbl()
 			if !errors.Is(buildErr, ErrMemoryLimitExceeded) {
 				return buildErr
 			}
@@ -5800,6 +5854,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 			defer releaseSubStage()
 
+			var (
+				firstHash   uint64
+				haveHash    bool
+				allSameHash = true
+			)
 			splitErr := store.ForEachChunk(ctx, partIdx, &readScratch, func(chunk []byte, recs int) error {
 				pos := 0
 				for i := 0; i < recs; i++ {
@@ -5814,6 +5873,12 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					}
 					rec := chunk[pos : pos+recSize]
 					h := binary.LittleEndian.Uint64(rec[0:8])
+					if !haveHash {
+						firstHash = h
+						haveHash = true
+					} else if h != firstHash {
+						allSameHash = false
+					}
 					sp := int(mixDictEvalHash(h, depth+1) >> subShift)
 					if subBufCap > 0 && recSize <= subBufCap {
 						if len(subBufs[sp])+recSize > subBufCap {
@@ -5871,9 +5936,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					}
 				}
 			}
-			// Fail closed if re-hashing made zero split progress (e.g., all records
-			// share the exact same key hash and still cannot fit in maxMem).
-			if nonEmptySub <= 1 && maxSubRecs >= partRecs {
+			// Fail closed immediately only when every record shares the exact
+			// same 64-bit group hash (so further hash-mixing depths cannot split
+			// them). Distinct hashes that collided in one sub-bucket at this
+			// depth are allowed to retry up to dictEvalMaxRecursiveDepth.
+			if nonEmptySub <= 1 && maxSubRecs >= partRecs && allSameHash {
 				return ErrMemoryLimitExceeded
 			}
 			recursiveSplits.Add(1)

@@ -136,7 +136,7 @@ func TestDictEvalOpt_LocalTableExternalArenaAndCopyShort(t *testing.T) {
 		{0, 11},  // "example.com" again
 	}
 	var curMem, peakMem atomic.Int64
-	tbl := newDictEvalLocalTable(64, 4, 1, 0, true)
+	tbl := newDictEvalLocalTableWithArenaOpt(64, 4, 1, 0, true)
 	if cap(tbl.keyArena) != 0 {
 		t.Fatalf("expected externalKeyArena table to skip keyArena prealloc, got cap=%d", cap(tbl.keyArena))
 	}
@@ -230,7 +230,7 @@ func TestDictEvalOpt_MixedDictRefAndInlinePhase2MergeAndCompaction(t *testing.T)
 			if len(pb.buf)+recSize <= cap(pb.buf) {
 				pb.appendRecord1StrDictRefInline(h, kb, sc, 4, refID, code, recSize)
 			} else {
-				pb.appendRecordFast(h, kb, sc, 4, [][]byte{nil}, []uint64{(uint64(refID) << 32) | uint64(code)}, 1, recSize, 4096)
+				pb.appendRecordWithRefs(h, kb, sc, 4, [][]byte{nil}, []uint64{(uint64(refID) << 32) | uint64(code)}, 1, recSize, 4096)
 			}
 		}
 		appendInline := func(k string, cnt, sumLen int64, sb []byte) {
@@ -238,7 +238,7 @@ func TestDictEvalOpt_MixedDictRefAndInlinePhase2MergeAndCompaction(t *testing.T)
 			h := xxh3.Hash(kb)
 			sc := []int64{cnt, sumLen, 0, cnt}
 			recSize := hdrSize + len(kb) + len(sb)
-			pb.appendRecordFast(h, kb, sc, 4, [][]byte{sb}, nil, 1, recSize, 4096)
+			pb.appendRecordFast(h, kb, sc, 4, [][]byte{sb}, 1, recSize, 4096)
 		}
 
 		// Mix dictRef + inline + unset + empty string across same keys.
@@ -341,7 +341,7 @@ func TestDictEvalOpt_MixedDictRefAndInlinePhase2MergeAndCompaction(t *testing.T)
 		defer inlineBuf.releaseAll(nil)
 		kb := []byte("fresh")
 		sb := []byte("http://fresh.example/ok")
-		inlineBuf.appendRecordFast(xxh3.Hash(kb), kb, []int64{1, 23, 0, 1}, 4, [][]byte{sb}, nil, 1, hdrSize+len(kb)+len(sb), 4096)
+		inlineBuf.appendRecordFast(xxh3.Hash(kb), kb, []int64{1, 23, 0, 1}, 4, [][]byte{sb}, 1, hdrSize+len(kb)+len(sb), 4096)
 		if err := p2.consumeChunkCopied(inlineBuf.buf, 1, &layout, 0, nil, nil); err != nil {
 			t.Fatalf("reused consumeChunkCopied: %v", err)
 		}
@@ -505,11 +505,11 @@ func openDictEvalOptTestCollection(t testing.TB, parts, rowsPerPart int) (*colle
 			cleanup()
 			t.Fatalf("insert part %d: %v", p, err)
 		}
-		if err := col.FlushColumnStore(); err != nil {
-			_ = d.Close()
-			cleanup()
-			t.Fatalf("flush part %d: %v", p, err)
-		}
+	}
+	if _, err := col.ColumnStoreCompact(context.Background(), collections.ColumnStoreCompactOptions{}); err != nil {
+		_ = d.Close()
+		cleanup()
+		t.Fatalf("compact: %v", err)
 	}
 
 	return mgr, col, func() {
@@ -523,83 +523,84 @@ func TestDictEvalOpt_EndToEndParity_SparseNL_Sorted_DictRef_Spill(t *testing.T) 
 	defer cleanup()
 
 	ctx := context.Background()
-	refKey := Func("regexp_replace", Field("Referer"), Lit(`^https?://(?:www\.)?([^/]+)/.*$`), Lit(`\1`))
+	refKey := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(`^https?://(?:www\.)?([^/]+)/.*$`)), Lit(StringValue(`\1`)))
+	lenExpr := Call("LENGTH", Field("Referer"))
 
 	plans := []struct {
 		name string
-		plan Plan
+		plan QueryPlan
 	}{
 		{
 			name: "Q28_MIN_AVG_COUNT_HAVING_TOPK",
-			plan: Plan{
-				Filter: Neq(Field("Referer"), Lit("")),
-				GroupBy: []GroupKey{
-					{Alias: "k", Expr: refKey},
+			plan: QueryPlan{
+				Filter: Neq(Field("Referer"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: refKey}},
+					Aggs: []AggSpec{
+						{Name: "l", Op: AggAvg, Expr: lenExpr},
+						{Name: "c", Op: AggCountStar},
+						{Name: "m", Op: AggMin, Expr: Field("Referer")},
+					},
 				},
-				Aggregates: []Aggregate{
-					{Alias: "l", Op: AggAvg, Expr: Func("length", Field("Referer"))},
-					{Alias: "c", Op: AggCount},
-					{Alias: "m", Op: AggMin, Expr: Field("Referer")},
-				},
-				Having: Gt(Field("c"), Lit(int64(5))),
-				OrderBy: []SortField{
-					{Expr: Field("l"), Desc: true},
-					{Expr: Field("k"), Desc: false},
+				Having: Gt(Field("c"), Lit(Int64Value(5))),
+				OrderBy: []OrderBySpec{
+					{Field: "l", Desc: true},
+					{Field: "k", Desc: false},
 				},
 				Limit: 25,
 			},
 		},
 		{
 			name: "Q28_MAX_AVG_COUNT_TOPK",
-			plan: Plan{
-				Filter: Neq(Field("Referer"), Lit("")),
-				GroupBy: []GroupKey{
-					{Alias: "k", Expr: refKey},
+			plan: QueryPlan{
+				Filter: Neq(Field("Referer"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: refKey}},
+					Aggs: []AggSpec{
+						{Name: "l", Op: AggAvg, Expr: lenExpr},
+						{Name: "c", Op: AggCountStar},
+						{Name: "mx", Op: AggMax, Expr: Field("Referer")},
+					},
 				},
-				Aggregates: []Aggregate{
-					{Alias: "l", Op: AggAvg, Expr: Func("length", Field("Referer"))},
-					{Alias: "c", Op: AggCount},
-					{Alias: "mx", Op: AggMax, Expr: Field("Referer")},
-				},
-				OrderBy: []SortField{
-					{Expr: Field("k"), Desc: false},
+				OrderBy: []OrderBySpec{
+					{Field: "k", Desc: false},
 				},
 				Limit: 50,
 			},
 		},
 		{
 			name: "Q28_MIN_AND_MAX_BOTH_2STR",
-			plan: Plan{
-				Filter: Neq(Field("Referer"), Lit("")),
-				GroupBy: []GroupKey{
-					{Alias: "k", Expr: refKey},
+			plan: QueryPlan{
+				Filter: Neq(Field("Referer"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: refKey}},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "mn", Op: AggMin, Expr: Field("Referer")},
+						{Name: "mx", Op: AggMax, Expr: Field("Referer")},
+						{Name: "s", Op: AggSum, Expr: lenExpr},
+					},
 				},
-				Aggregates: []Aggregate{
-					{Alias: "c", Op: AggCount},
-					{Alias: "mn", Op: AggMin, Expr: Field("Referer")},
-					{Alias: "mx", Op: AggMax, Expr: Field("Referer")},
-					{Alias: "s", Op: AggSum, Expr: Func("length", Field("Referer"))},
-				},
-				OrderBy: []SortField{
-					{Expr: Field("k"), Desc: false},
+				OrderBy: []OrderBySpec{
+					{Field: "k", Desc: false},
 				},
 			},
 		},
 		{
 			name: "Q28_SparseSelectiveFilter",
-			plan: Plan{
-				Filter: And(Eq(Field("Flag"), Lit(int64(1))), Neq(Field("Referer"), Lit(""))),
-				GroupBy: []GroupKey{
-					{Alias: "k", Expr: refKey},
+			plan: QueryPlan{
+				Filter: And(Eq(Field("Flag"), Lit(Int64Value(1))), Neq(Field("Referer"), Lit(StringValue("")))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: refKey}},
+					Aggs: []AggSpec{
+						{Name: "l", Op: AggAvg, Expr: lenExpr},
+						{Name: "c", Op: AggCountStar},
+						{Name: "m", Op: AggMin, Expr: Field("Referer")},
+						{Name: "mx", Op: AggMax, Expr: Field("Referer")},
+					},
 				},
-				Aggregates: []Aggregate{
-					{Alias: "l", Op: AggAvg, Expr: Func("length", Field("Referer"))},
-					{Alias: "c", Op: AggCount},
-					{Alias: "m", Op: AggMin, Expr: Field("Referer")},
-					{Alias: "mx", Op: AggMax, Expr: Field("Referer")},
-				},
-				OrderBy: []SortField{
-					{Expr: Field("k"), Desc: false},
+				OrderBy: []OrderBySpec{
+					{Field: "k", Desc: false},
 				},
 			},
 		},
@@ -780,17 +781,20 @@ func BenchmarkQ28DictEval_EndToEnd(b *testing.B) {
 	mgr, col, cleanup := openDictEvalOptTestCollection(b, 8, 8192)
 	defer cleanup()
 	ctx := context.Background()
-	refKey := Func("regexp_replace", Field("Referer"), Lit(`^https?://(?:www\.)?([^/]+)/.*$`), Lit(`\1`))
-	plan := Plan{
-		Filter:  Neq(Field("Referer"), Lit("")),
-		GroupBy: []GroupKey{{Alias: "k", Expr: refKey}},
-		Aggregates: []Aggregate{
-			{Alias: "l", Op: AggAvg, Expr: Func("length", Field("Referer"))},
-			{Alias: "c", Op: AggCount},
-			{Alias: "m", Op: AggMin, Expr: Field("Referer")},
+	refKey := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(`^https?://(?:www\.)?([^/]+)/.*$`)), Lit(StringValue(`\1`)))
+	lenExpr := Call("LENGTH", Field("Referer"))
+	plan := QueryPlan{
+		Filter: Neq(Field("Referer"), Lit(StringValue(""))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "k", Expr: refKey}},
+			Aggs: []AggSpec{
+				{Name: "l", Op: AggAvg, Expr: lenExpr},
+				{Name: "c", Op: AggCountStar},
+				{Name: "m", Op: AggMin, Expr: Field("Referer")},
+			},
 		},
-		Having:  Gt(Field("c"), Lit(int64(10))),
-		OrderBy: []SortField{{Expr: Field("l"), Desc: true}, {Expr: Field("k"), Desc: false}},
+		Having:  Gt(Field("c"), Lit(Int64Value(10))),
+		OrderBy: []OrderBySpec{{Field: "l", Desc: true}, {Field: "k", Desc: false}},
 		Limit:   25,
 	}
 	cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4})

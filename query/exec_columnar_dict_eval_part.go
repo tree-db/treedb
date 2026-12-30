@@ -1415,7 +1415,7 @@ func acquireDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget i
 		}
 		dictEvalLocalTablePool.Put(t)
 	}
-	return newDictEvalLocalTable(initCap, scalarStride, numStrExt, maxBudget, externalKeyArena)
+	return newDictEvalLocalTableWithArenaOpt(initCap, scalarStride, numStrExt, maxBudget, externalKeyArena)
 }
 
 func releaseDictEvalLocalTable(t *dictEvalLocalTable) {
@@ -1431,7 +1431,11 @@ func releaseDictEvalLocalTable(t *dictEvalLocalTable) {
 	dictEvalLocalTablePool.Put(t)
 }
 
-func newDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget int64, externalKeyArena bool) *dictEvalLocalTable {
+func newDictEvalLocalTable(initCap, scalarStride, numStrExt int, maxBudget int64) *dictEvalLocalTable {
+	return newDictEvalLocalTableWithArenaOpt(initCap, scalarStride, numStrExt, maxBudget, false)
+}
+
+func newDictEvalLocalTableWithArenaOpt(initCap, scalarStride, numStrExt int, maxBudget int64, externalKeyArena bool) *dictEvalLocalTable {
 	c := 64
 	for c < initCap {
 		c <<= 1
@@ -2141,6 +2145,19 @@ func (pb *dictEvalPartBuf) appendRecordFast(
 	recScalars []int64,
 	stride int,
 	recStrs [][]byte,
+	numStr int,
+	recSize int,
+	wantCap int,
+) {
+	pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, nil, numStr, recSize, wantCap)
+}
+
+func (pb *dictEvalPartBuf) appendRecordWithRefs(
+	h uint64,
+	keyBytes []byte,
+	recScalars []int64,
+	stride int,
+	recStrs [][]byte,
 	recStrRefs []uint64,
 	numStr int,
 	recSize int,
@@ -2348,7 +2365,7 @@ func (pb *dictEvalPartBuf) compactInPlace(
 				freshReserved += int64(wantCap)
 			}
 		}
-		fresh.appendRecordFast(km.hash, kb, sc, stride, recStrs, recStrRefs, numStr, recSize, wantCap)
+		fresh.appendRecordWithRefs(km.hash, kb, sc, stride, recStrs, recStrRefs, numStr, recSize, wantCap)
 		if curMem != nil && fresh.capBytes != freshReserved {
 			diff := fresh.capBytes - freshReserved
 			if diff > 0 {
@@ -4141,7 +4158,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 
 		// Zero-alloc, zero-atomic fast path when active slab already has room.
 		if len(pb.buf)+recSize <= cap(pb.buf) {
-			pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
+			pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
 			return nil
 		}
 
@@ -4159,7 +4176,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			if len(pb.buf)+recSize <= cap(pb.buf) {
-				pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
+				pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
 				return nil
 			}
 		}
@@ -4184,7 +4201,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					return compErr
 				}
 				if len(pb.buf)+recSize <= cap(pb.buf) {
-					pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
+					pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
 					return nil
 				}
 				curVal = curMem.Load()
@@ -4223,7 +4240,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 							return err
 						}
 						if len(pb.buf)+recSize <= cap(pb.buf) {
-							pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
+							pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, 0)
 							return nil
 						}
 						return ErrMemoryLimitExceeded
@@ -4240,7 +4257,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				pb.accounted += need
 			}
 		}
-		pb.appendRecordFast(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, wantCap)
+		pb.appendRecordWithRefs(h, keyBytes, recScalars, stride, recStrs, recStrRefs, numStr, recSize, wantCap)
 		curBytes := pb.approxBytes()
 		if curBytes > pb.accounted {
 			delta := curBytes - pb.accounted
@@ -4974,7 +4991,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			if tinyBudget {
-				local = newDictEvalLocalTable(initCap, stride, numStr, localBudget, useLocalExternalArena)
+				local = newDictEvalLocalTableWithArenaOpt(initCap, stride, numStr, localBudget, useLocalExternalArena)
 			} else {
 				local = acquireDictEvalLocalTable(initCap, stride, numStr, localBudget, useLocalExternalArena)
 			}
@@ -4989,7 +5006,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						return sErr
 					}
 				}
-				local = newDictEvalLocalTable(64, stride, numStr, localBudget, useLocalExternalArena)
+				local = newDictEvalLocalTableWithArenaOpt(64, stride, numStr, localBudget, useLocalExternalArena)
 				initBytes = local.approxBytes()
 				if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
 					if !allowSpill {

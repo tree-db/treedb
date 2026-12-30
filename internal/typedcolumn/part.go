@@ -2324,6 +2324,21 @@ type autoCodecRegimeMemo struct {
 	holdoffRemaining     int
 }
 
+func columnLogicalRefBytes(def ColumnDefinition, rows, fallbackRawBytes int) int {
+	switch def.Type {
+	case ColumnTypeFloat32Vector:
+		return rows * def.FixedWidthElements * 4
+	case ColumnTypeInt64, ColumnTypeUint64, ColumnTypeFloat64:
+		return rows * 8
+	case ColumnTypeInt32, ColumnTypeUint32, ColumnTypeFloat32:
+		return rows * 4
+	case ColumnTypeLowCardinalityCode:
+		return rows * lowCardinalityCodeByteWidth(def.Cardinality)
+	default:
+		return fallbackRawBytes
+	}
+}
+
 func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDefinition, start, end int, norm normalizedAutoCodecOptions, intent compresspolicy.Intent, colClass compresspolicy.ColumnarBlockClass) (EncodedGranule, compresspolicy.ZSTDLevelHint, error) {
 	if !b.isLogicalEncodingAutoEligible(def) {
 		probeDef := def
@@ -2354,27 +2369,79 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 		cal = nil
 	}
 	sampleRows := sampleEnd - start
-	sampleRefBytes := 0
-	if def.Type == ColumnTypeFloat32Vector {
-		sampleRefBytes = sampleRows * def.FixedWidthElements * 4
-	} else if def.Type == ColumnTypeInt64 || def.Type == ColumnTypeUint64 || def.Type == ColumnTypeFloat64 {
-		sampleRefBytes = sampleRows * 8
-	} else if def.Type == ColumnTypeInt32 || def.Type == ColumnTypeUint32 || def.Type == ColumnTypeFloat32 {
-		sampleRefBytes = sampleRows * 4
-	} else if def.Type == ColumnTypeLowCardinalityCode {
-		sampleRefBytes = sampleRows * lowCardinalityCodeByteWidth(def.Cardinality)
-	}
+	sampleRefBytes := columnLogicalRefBytes(def, sampleRows, 0)
 	dataClass := compresspolicy.ColumnarDataClassForBlock(colClass, sampleRows*8)
 
+	// Score joint (LogicalEncoding x PhysicalCodec) candidate via CP1
+	// objective weights using deterministic calibrated physical codec costs
+	// plus per-element logical transform costs (never noisy single-shot
+	// wall-clock jitter).
+	scoreCandidate := func(enc Encoding, comp Compression, zLevel compresspolicy.ZSTDLevelHint, rawLen, storedLen, rows int) float64 {
+		id := autoCodecCandidateID(comp, zLevel)
+		encRate, decRate := cal.EffectiveCosts(id, int64(rawLen))
+		if encRate <= 0 {
+			encRate = 15
+		}
+		if decRate <= 0 {
+			decRate = 15
+		}
+		var logicalEncCostNs, logicalDecCostNs int64
+		rows64 := int64(rows)
+		switch enc {
+		case EncodingInt64RLE:
+			logicalEncCostNs = rows64 * 2
+			logicalDecCostNs = rows64 * 1
+		case EncodingFORBitpack:
+			logicalEncCostNs = rows64 * 2
+			logicalDecCostNs = rows64 * 1
+		case EncodingDeltaVarint:
+			logicalEncCostNs = rows64 * 3
+			logicalDecCostNs = rows64 * 2
+		case EncodingDoubleDeltaVarint:
+			logicalEncCostNs = rows64 * 4
+			logicalDecCostNs = rows64 * 3
+		case EncodingDeltaBitpack:
+			logicalEncCostNs = rows64 * 3
+			logicalDecCostNs = rows64 * 1
+		case EncodingUint32PFOR:
+			logicalEncCostNs = rows64 * 3
+			logicalDecCostNs = rows64 * 1
+		case EncodingPCO:
+			logicalEncCostNs = rows64 * 10
+			logicalDecCostNs = rows64 * 6
+		case EncodingByteSplitFloat32Vector:
+			logicalEncCostNs = int64(rawLen) / 8
+			logicalDecCostNs = int64(rawLen) / 8
+		}
+		refBytes := columnLogicalRefBytes(def, rows, rawLen)
+		if refBytes <= 0 {
+			refBytes = 1
+		}
+		ratio := float64(storedLen) / float64(refBytes)
+		physScale := float64(rawLen) / float64(refBytes)
+		encNsPerB := (encRate/1024.0)*physScale + float64(logicalEncCostNs)/float64(refBytes)
+		decNsPerB := (decRate/1024.0)*physScale + float64(logicalDecCostNs)/float64(refBytes)
+		const cpuRefNsPerByte = 100.0
+		cost := objSpec.SavedBytesWeight*ratio +
+			objSpec.EncodeTimeWeight*(encNsPerB/cpuRefNsPerByte) +
+			objSpec.DecodeTimeWeight*objSpec.ExpectedDecodeMultiplier*(decNsPerB/cpuRefNsPerByte)
+		// Tie-break slightly in favor of simpler raw/uncompressed when savings are negligible.
+		if enc == candidates[0] && comp == CompressionNone {
+			cost -= 1e-6
+		}
+		return cost
+	}
+
 	var (
-		bestScore       float64
-		hasBest         bool
-		bestStoredBytes int
-		bestEnc         Encoding
-		bestComp        Compression
-		bestZLevel      compresspolicy.ZSTDLevelHint
-		bestSample      EncodedGranule
-		fullIsSample    = (sampleEnd == end)
+		bestScore             float64
+		hasBest               bool
+		bestStoredBytes       int
+		bestSampleStoredBytes int
+		bestEnc               Encoding
+		bestComp              Compression
+		bestZLevel            compresspolicy.ZSTDLevelHint
+		bestSample            EncodedGranule
+		fullIsSample          = (sampleEnd == end)
 	)
 	for _, enc := range candidates {
 		if enc == EncodingPCO && hasBest && bestStoredBytes > 0 && sampleRows > 0 && sampleRefBytes > 0 {
@@ -2457,78 +2524,15 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			bestStoredBytes = storedLen
 		}
 
-		// Score joint (LogicalEncoding x PhysicalCodec) candidate via CP1
-		// objective weights using deterministic calibrated physical codec costs
-		// plus per-element logical transform costs (never noisy single-shot
-		// wall-clock jitter).
 		_ = logicalEncNs
 		_ = physEncNs
-		id := autoCodecCandidateID(comp, zLevel)
-		encRate, decRate := cal.EffectiveCosts(id, int64(rawLen))
-		if encRate <= 0 {
-			encRate = 15
-		}
-		if decRate <= 0 {
-			decRate = 15
-		}
-		var logicalEncCostNs, logicalDecCostNs int64
-		rowsInSample := int64(sampleRows)
-		switch enc {
-		case EncodingInt64RLE:
-			logicalEncCostNs = rowsInSample * 2
-			logicalDecCostNs = rowsInSample * 1
-		case EncodingFORBitpack:
-			logicalEncCostNs = rowsInSample * 2
-			logicalDecCostNs = rowsInSample * 1
-		case EncodingDeltaVarint:
-			logicalEncCostNs = rowsInSample * 3
-			logicalDecCostNs = rowsInSample * 2
-		case EncodingDoubleDeltaVarint:
-			logicalEncCostNs = rowsInSample * 4
-			logicalDecCostNs = rowsInSample * 3
-		case EncodingDeltaBitpack:
-			logicalEncCostNs = rowsInSample * 3
-			logicalDecCostNs = rowsInSample * 1
-		case EncodingUint32PFOR:
-			logicalEncCostNs = rowsInSample * 3
-			logicalDecCostNs = rowsInSample * 1
-		case EncodingPCO:
-			logicalEncCostNs = rowsInSample * 10
-			logicalDecCostNs = rowsInSample * 6
-		case EncodingByteSplitFloat32Vector:
-			logicalEncCostNs = int64(rawLen) / 8
-			logicalDecCostNs = int64(rawLen) / 8
-		}
-		refBytes := rawLen
-		if def.Type == ColumnTypeFloat32Vector {
-			refBytes = (sampleEnd - start) * def.FixedWidthElements * 4
-		} else if def.Type == ColumnTypeInt64 || def.Type == ColumnTypeUint64 || def.Type == ColumnTypeFloat64 {
-			refBytes = (sampleEnd - start) * 8
-		} else if def.Type == ColumnTypeInt32 || def.Type == ColumnTypeUint32 || def.Type == ColumnTypeFloat32 {
-			refBytes = (sampleEnd - start) * 4
-		} else if def.Type == ColumnTypeLowCardinalityCode {
-			refBytes = sampleRows * lowCardinalityCodeByteWidth(def.Cardinality)
-		}
-		if refBytes <= 0 {
-			refBytes = 1
-		}
-		ratio := float64(storedLen) / float64(refBytes)
-		physScale := float64(rawLen) / float64(refBytes)
-		encNsPerB := (encRate/1024.0)*physScale + float64(logicalEncCostNs)/float64(refBytes)
-		decNsPerB := (decRate/1024.0)*physScale + float64(logicalDecCostNs)/float64(refBytes)
-		const cpuRefNsPerByte = 100.0
-		cost := objSpec.SavedBytesWeight*ratio +
-			objSpec.EncodeTimeWeight*(encNsPerB/cpuRefNsPerByte) +
-			objSpec.DecodeTimeWeight*objSpec.ExpectedDecodeMultiplier*(decNsPerB/cpuRefNsPerByte)
-		// Tie-break slightly in favor of simpler raw/uncompressed when savings are negligible.
-		if enc == candidates[0] && comp == CompressionNone {
-			cost -= 1e-6
-		}
+		cost := scoreCandidate(enc, comp, zLevel, rawLen, storedLen, sampleRows)
 		_ = intent
 		_ = dataClass
 		if !hasBest || cost < bestScore {
 			hasBest = true
 			bestScore = cost
+			bestSampleStoredBytes = storedLen
 			bestEnc = enc
 			bestComp = comp
 			bestZLevel = zLevel
@@ -2573,22 +2577,103 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			outLevel = bestZLevel
 		}
 	}
+
+	rowsInBlock := end - start
+	fullRefBytes := columnLogicalRefBytes(def, rowsInBlock, out.RawBytes)
+	isInt64Auto := def.Type == ColumnTypeInt64 && def.Encoding != EncodingNullableInt64
+	forEligible := isInt64Auto && out.HasMinMax && forBitpackBeneficial(out.Min, out.Max, rowsInBlock)
+	forDisqualified := isInt64Auto && out.Encoding == EncodingFORBitpack && !forEligible
+
+	// Guard against sample-to-full-block explosions past autoCodecJointSampleMaxRows:
+	// e.g. a compact logical encoding such as PCO can win on the 2,048-row
+	// sample while distinct values fit within its bin cap, then explode 2x-8x
+	// across the full block once distinct cardinality exceeds that limit. When
+	// the full-block ratio degrades by > 15 percentage points and per-row bytes
+	// grow > 1.5x (or approach near-raw >= 75%), re-evaluate the remaining
+	// logical candidates on the full block using the same CP1 cost objective.
+	if !forDisqualified &&
+		isCompactLogicalEncoding(out.Encoding) &&
+		sampleRows > 0 && rowsInBlock > sampleRows &&
+		sampleRefBytes > 0 && fullRefBytes > 0 &&
+		bestSampleStoredBytes > 0 {
+		sampleRatio := float64(bestSampleStoredBytes) / float64(sampleRefBytes)
+		fullRatio := float64(out.StoredBytes) / float64(fullRefBytes)
+		perRowExploded := int64(out.StoredBytes)*int64(sampleRows)*2 > int64(bestSampleStoredBytes)*int64(rowsInBlock)*3
+		nearRawDegraded := int64(out.StoredBytes)*4 >= int64(fullRefBytes)*3
+		if fullRatio > sampleRatio+autoCodecRegimeShiftDegradeRatio && (perRowExploded || nearRawDegraded) {
+			bestFull := out
+			bestFull.Payload = append([]byte(nil), out.Payload...)
+			bestFullLvl := outLevel
+			bestFullScore := scoreCandidate(bestFull.Encoding, bestFull.Compression, bestFullLvl, bestFull.RawBytes, bestFull.StoredBytes, rowsInBlock)
+			bestFullStoredBytes := bestFull.StoredBytes
+			explodedEnc := out.Encoding
+
+			for _, cand := range candidates {
+				if cand == explodedEnc {
+					continue
+				}
+				if cand == EncodingFORBitpack && isInt64Auto && !forEligible {
+					continue
+				}
+				if cand == EncodingPCO && bestFullStoredBytes > 0 && rowsInBlock > 0 && fullRefBytes > 0 {
+					pcoCand := compresspolicy.CandidateID{CodecSlot: 1}
+					if skip, _ := compresspolicy.ShouldSkipExpensiveColumnarTrial(
+						intent.Goal,
+						compObj,
+						int64(fullRefBytes),
+						int64(bestFullStoredBytes),
+						int64(rowsInBlock),
+						pcoCand,
+					); skip {
+						continue
+					}
+				}
+				candDef := def
+				candDef.Encoding = cand
+				candDef.Compression = CompressionNone
+				candG, candErr := b.buildColumnBlockGranule(batch, candDef, start, end)
+				if candErr != nil {
+					continue
+				}
+				if cand == EncodingFORBitpack && candG.HasMinMax && !forBitpackBeneficial(candG.Min, candG.Max, rowsInBlock) {
+					continue
+				}
+				var candLvl compresspolicy.ZSTDLevelHint
+				if cand != EncodingRawFloat32Vector {
+					candG, candLvl, candErr = b.applyAutoCodecToGranuleWithLevel(candG, def.Type)
+					if candErr != nil {
+						return EncodedGranule{}, 0, candErr
+					}
+				}
+				if candG.StoredBytes > 0 && (bestFullStoredBytes == 0 || candG.StoredBytes < bestFullStoredBytes) {
+					bestFullStoredBytes = candG.StoredBytes
+				}
+				candScore := scoreCandidate(cand, candG.Compression, candLvl, candG.RawBytes, candG.StoredBytes, rowsInBlock)
+				if candScore < bestFullScore {
+					candG.Payload = append([]byte(nil), candG.Payload...)
+					bestFull = candG
+					bestFullLvl = candLvl
+					bestFullScore = candScore
+				}
+			}
+			out = bestFull
+			outLevel = bestFullLvl
+		}
+	}
+
 	// Guard against mid-block regime shifts past autoCodecJointSampleMaxRows:
 	// (a) if FOR won the sample but the full block widened past
 	//     forBitpackMaxAutoBitWidth (56 bits), drop back to RawInt64;
 	// (b) if any other encoding expanded past min(rawBytes, forBytes), fall
 	//     back to FOR-bitpack (if eligible) or RawInt64.
-	if def.Type == ColumnTypeInt64 && def.Encoding != EncodingNullableInt64 {
-		rowsInBlock := end - start
+	if isInt64Auto {
 		rawBytes := rowsInBlock * 8
-		forEligible := out.HasMinMax && forBitpackBeneficial(out.Min, out.Max, rowsInBlock)
 		targetEnc := EncodingRawInt64
 		targetBound := rawBytes
 		if forEligible {
 			targetEnc = EncodingFORBitpack
 			targetBound = forBitpackEncodedBytes(out.Min, out.Max, rowsInBlock)
 		}
-		forDisqualified := out.Encoding == EncodingFORBitpack && !forEligible
 		if forDisqualified || (out.StoredBytes >= targetBound && targetEnc != out.Encoding) {
 			fbDef := def
 			fbDef.Encoding = targetEnc
@@ -2917,6 +3002,8 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 				// - a reused RawInt64 holdoff block became narrow enough for eligible FOR.
 				rowsInBlock := end - start
 				forEligible := g.HasMinMax && forBitpackBeneficial(g.Min, g.Max, rowsInBlock)
+				fullRefBytes := columnLogicalRefBytes(def, rowsInBlock, 0)
+				pcoNearRaw := memo.encoding == EncodingPCO && fullRefBytes > 0 && g.StoredBytes >= (fullRefBytes*3)/4
 				int64NeedsReprobe := false
 				if def.Type == ColumnTypeInt64 && autoLogicalEligible {
 					if memo.encoding == EncodingRawInt64 {
@@ -2927,7 +3014,7 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 							(forEligible && g.StoredBytes > forBitpackEncodedBytes(g.Min, g.Max, rowsInBlock))
 					}
 				}
-				if int64NeedsReprobe || (memo.rawBytes > 0 && float64(g.RawBytes) >= float64(memo.rawBytes)*(1.0+autoCodecRegimeShiftDegradeRatio)) {
+				if int64NeedsReprobe || pcoNearRaw || (memo.rawBytes > 0 && float64(g.RawBytes) >= float64(memo.rawBytes)*(1.0+autoCodecRegimeShiftDegradeRatio)) {
 					var winLevel compresspolicy.ZSTDLevelHint
 					g, winLevel, err = b.probeJointEncodingAndCodec(batch, def, start, end, norm, intent, colClass)
 					if err != nil {
@@ -2959,6 +3046,8 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 				}
 				rowsInBlock := end - start
 				forEligible := g.HasMinMax && forBitpackBeneficial(g.Min, g.Max, rowsInBlock)
+				fullRefBytes := columnLogicalRefBytes(def, rowsInBlock, 0)
+				pcoNearRaw := memo.encoding == EncodingPCO && fullRefBytes > 0 && g.StoredBytes >= (fullRefBytes*3)/4
 				int64NeedsReprobe := false
 				if def.Type == ColumnTypeInt64 && autoLogicalEligible {
 					if memo.encoding == EncodingRawInt64 {
@@ -2969,7 +3058,9 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 							(forEligible && g.StoredBytes > forBitpackEncodedBytes(g.Min, g.Max, rowsInBlock))
 					}
 				}
-				regimeShifted := !kept || int64NeedsReprobe || (memo.ratio > 0 && curRatio >= memo.ratio*(1.0+autoCodecRegimeShiftDegradeRatio))
+				logicalRawRegimeShifted := isCompactLogicalEncoding(memo.encoding) && memo.rawBytes > 0 &&
+					float64(g.RawBytes) >= float64(memo.rawBytes)*(1.0+autoCodecRegimeShiftDegradeRatio)
+				regimeShifted := !kept || int64NeedsReprobe || pcoNearRaw || logicalRawRegimeShifted || (memo.ratio > 0 && curRatio >= memo.ratio*(1.0+autoCodecRegimeShiftDegradeRatio))
 				if regimeShifted {
 					var winLevel compresspolicy.ZSTDLevelHint
 					g, winLevel, err = b.probeJointEncodingAndCodec(batch, def, start, end, norm, intent, colClass)

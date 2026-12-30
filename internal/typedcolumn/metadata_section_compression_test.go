@@ -1,7 +1,10 @@
 package typedcolumn
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -237,4 +240,72 @@ func sumMetadataSectionBytes(img ColumnPartImage) int {
 		}
 	}
 	return total
+}
+
+func TestQueryReadyStreamingEmitCompressedMetadataAndBudget(t *testing.T) {
+	part, dicts := buildWideMetadataTestPart(t, 64, 4096, 128)
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		Dictionaries:       dicts,
+		SectionCompression: CompressionZSTD,
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage(zstd): %v", err)
+	}
+	descSec := mustValidationSection(t, img, ColumnPartImageSectionDescriptor)
+	if descSec.Compression != CompressionZSTD {
+		t.Fatalf("expected compressed descriptor, got %s", descSec.Compression)
+	}
+	metaDecomp, err := EstimateColumnPartMetadataDecompressionBytes(img)
+	if err != nil {
+		t.Fatalf("EstimateColumnPartMetadataDecompressionBytes: %v", err)
+	}
+	if metaDecomp < int64(descSec.RawBytes) {
+		t.Fatalf("EstimateColumnPartMetadataDecompressionBytes=%d want >= descriptor RawBytes=%d", metaDecomp, descSec.RawBytes)
+	}
+
+	input := QueryReadyBasePartInput{SourceGeneration: 1, Image: img}
+	id := QueryReadyBaseIdentity{Generation: 1, SchemaHash: sha256.Sum256([]byte("compressed-meta-streaming"))}
+	planner, err := NewQueryReadyBaseStreamingPlanner(id, 1)
+	if err != nil {
+		t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+	}
+	if err := planner.Add(input); err != nil {
+		t.Fatalf("planner.Add: %v", err)
+	}
+	plan, err := planner.Finish()
+	if err != nil {
+		t.Fatalf("planner.Finish: %v", err)
+	}
+
+	peak, err := plan.EstimatedStreamingFilePeakBytes()
+	if err != nil {
+		t.Fatalf("EstimatedStreamingFilePeakBytes: %v", err)
+	}
+	if peak < metaDecomp {
+		t.Fatalf("EstimatedStreamingFilePeakBytes=%d must include metadata decompression bound=%d", peak, metaDecomp)
+	}
+
+	tmpPath := filepath.Join(t.TempDir(), "compressed_meta.qrbg")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("open temp file: %v", err)
+	}
+	load := func(i int) (QueryReadyBasePartInput, error) { return input, nil }
+	if _, err := plan.EmitToReadWriterAt(f, load); err != nil {
+		_ = f.Close()
+		t.Fatalf("EmitToReadWriterAt with compressed descriptor: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close temp file: %v", err)
+	}
+	if QueryReadyGenerationFileOpenSupported() {
+		opened, err := OpenQueryReadyBaseGenerationFile(tmpPath, id)
+		if err != nil {
+			t.Fatalf("OpenQueryReadyBaseGenerationFile: %v", err)
+		}
+		defer func() { _ = opened.Close() }()
+		if len(opened.Parts) != 1 || opened.Parts[0].Image.Rows != part.Descriptor.RowCount {
+			t.Fatalf("reopened parts=%d rows=%d want 1/%d", len(opened.Parts), opened.Parts[0].Image.Rows, part.Descriptor.RowCount)
+		}
+	}
 }

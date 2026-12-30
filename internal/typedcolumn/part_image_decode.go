@@ -6201,6 +6201,35 @@ func DecodeColumnPartLayoutContractImageSection(section ColumnPartImageSection, 
 	return DecodeColumnPartLayoutContract(data)
 }
 
+// EstimateColumnPartMetadataDecompressionBytes returns a checked upper bound on
+// transient heap bytes required to decompress compressed metadata sections
+// (descriptor, sort-key marks, column stats, layout contract, pruning metadata)
+// during inspection or streaming emission.
+func EstimateColumnPartMetadataDecompressionBytes(image ColumnPartImage) (int64, error) {
+	var total int64
+	for _, sec := range image.Sections {
+		if sec.Compression == CompressionNone {
+			continue
+		}
+		switch sec.Kind {
+		case ColumnPartImageSectionDescriptor,
+			ColumnPartImageSectionSortKeyMarks,
+			ColumnPartImageSectionColumnStats,
+			ColumnPartImageSectionLayoutContract,
+			ColumnPartImageSectionPruningMetadata:
+			if sec.RawBytes < 0 || sec.RawBytes > maxCompressedImageSectionRawBytes {
+				return 0, fmt.Errorf("typedcolumn: section %s raw bytes=%d out of range", sec.Kind, sec.RawBytes)
+			}
+			raw64 := int64(sec.RawBytes)
+			if raw64 > math.MaxInt64-total {
+				return 0, fmt.Errorf("typedcolumn: metadata decompression estimate overflow")
+			}
+			total += raw64
+		}
+	}
+	return total, nil
+}
+
 func (i ColumnPartImage) pruningMetadataSectionBytes(section ColumnPartImageSection) ([]byte, error) {
 	rawBytes := section.RawBytes
 	if rawBytes == 0 && section.Compression == CompressionNone {

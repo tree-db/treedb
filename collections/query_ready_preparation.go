@@ -528,10 +528,18 @@ func prepareQueryReadyBaseAssetFromRefs(
 		if err != nil {
 			return pass1Item{err: fmt.Errorf("collections: estimate query-ready source[%d] execution: %w", index, err)}
 		}
+		metaDecomp, err := typedcolumn.EstimateColumnPartMetadataDecompressionBytes(image)
+		if err != nil {
+			return pass1Item{err: fmt.Errorf("collections: estimate query-ready source[%d] metadata decompression: %w", index, err)}
+		}
 		if executionUpper < 0 || executionUpper > math.MaxInt64/2 || int64(len(raw)) > math.MaxInt64-executionUpper*2 {
 			return pass1Item{err: &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}}
 		}
 		livePassOne := int64(len(raw)) + executionUpper*2
+		if metaDecomp < 0 || metaDecomp > math.MaxInt64-livePassOne {
+			return pass1Item{err: &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}}
+		}
+		livePassOne += metaDecomp
 		metadataBytes := int64(64 << 10)
 		index64 := int64(index)
 		if index64 > (math.MaxInt64-metadataBytes)/(1024+64)-1 {

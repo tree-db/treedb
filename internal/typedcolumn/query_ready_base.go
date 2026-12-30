@@ -377,7 +377,8 @@ type queryReadyBaseStreamingPart struct {
 	executionColumns  int
 	imageOffset       int
 	executionOffset   int
-	dictUpperBytes    int64
+	dictUpperBytes      int64
+	metadataDecompBytes int64
 }
 
 // QueryReadyBaseStreamingPlan is a completed two-pass QRBG layout. Its
@@ -424,12 +425,16 @@ func (p *QueryReadyBaseStreamingPlanner) InspectPart(input QueryReadyBasePartInp
 	if err != nil {
 		return QueryReadyBaseInspectedPart{}, err
 	}
+	metaDecomp, err := EstimateColumnPartMetadataDecompressionBytes(parsed)
+	if err != nil {
+		return QueryReadyBaseInspectedPart{}, err
+	}
 	return QueryReadyBaseInspectedPart{
 		part: queryReadyBaseStreamingPart{
 			sourceGeneration: input.SourceGeneration, primaryIDMode: input.PrimaryIDMode, primaryIDBase: input.PrimaryIDBase,
 			partID: parsed.PartID, rows: parsed.Rows, imageBytes: len(input.Image.Bytes), imageChecksum: queryReadyBasePartChecksum(input.Image.Bytes),
 			executionBytes: len(execution), executionUpper: executionUpper, executionChecksum: queryReadyBasePartChecksum(execution), executionColumns: executionColumns,
-			dictUpperBytes: EstimateQueryReadyGlobalDictUpperBound(parsed),
+			dictUpperBytes: EstimateQueryReadyGlobalDictUpperBound(parsed), metadataDecompBytes: metaDecomp,
 		},
 		validationTime: dur,
 	}, nil
@@ -496,6 +501,10 @@ func (p *QueryReadyBaseStreamingPlanner) Finish() (*QueryReadyBaseStreamingPlan,
 			return nil, errors.New("typedcolumn: query-ready streaming live size overflow")
 		}
 		live := int64(parts[i].imageBytes) + parts[i].executionUpper*2
+		if parts[i].metadataDecompBytes < 0 || parts[i].metadataDecompBytes > math.MaxInt64-live {
+			return nil, errors.New("typedcolumn: query-ready streaming live metadata decompression overflow")
+		}
+		live += parts[i].metadataDecompBytes
 		if live > maxLive {
 			maxLive = live
 		}

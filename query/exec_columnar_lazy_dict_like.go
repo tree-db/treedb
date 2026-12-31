@@ -289,13 +289,16 @@ func sampleMatchedDistinctDictCodes(col *collections.ProjectedColumnSlice, match
 
 // isSIMDEagerDictLikePred reports whether eager buildDictPredLUTWithBudget
 // uses contiguous-arena SIMD scanning (evalDictContainsContiguous or
-// evalDictMultiLikeContiguous) for (col, p).
+// vectorized evalDictMultiLikeContiguous) for (col, p).
 func isSIMDEagerDictLikePred(col *collections.ProjectedColumnSlice, p *columnarFastPred, dLen int) bool {
 	if len(col.DictOffsets) != dLen+1 {
 		return false
 	}
 	if p.kind == colPredDictMultiLike {
-		return true
+		// evalDictMultiLikeContiguous uses scalar Aho-Corasick when ac != nil
+		// and len(acNeedles) >= 16; keep that branch on the non-SIMD path so
+		// lazy verdicts are preserved via in-place promotion.
+		return len(p.acNeedles) < 16 || p.ac == nil
 	}
 	if p.kind == colPredDictLike && !p.caseInsensitive {
 		return p.likeFast == likeFastContains || dictLikeBytePrefilterSound(col, p)
@@ -488,6 +491,9 @@ func (c *columnarLazyDictLikeCache) reclaimSlotLUTPadding(exclude *lazyDictPredS
 		if s.accounted <= exact {
 			continue
 		}
+		if c.maxMem > 0 && !tryReserveAtomicMem(c.curMem, c.peakMem, exact, c.maxMem) {
+			continue
+		}
 		old := s.lut
 		oldBuf := s.lutBuf
 		trimmed := make([]uint8, len(old))
@@ -499,11 +505,15 @@ func (c *columnarLazyDictLikeCache) reclaimSlotLUTPadding(exclude *lazyDictPredS
 				}
 			}
 		}
+		oldAccounted := s.accounted
 		s.lut = trimmed
 		s.lutBuf = nil
 		releaseLazyDictLUTBuf(oldBuf)
-		refund := s.accounted - exact
-		c.curMem.Add(-refund)
+		if c.maxMem > 0 {
+			c.curMem.Add(-oldAccounted)
+		} else {
+			c.curMem.Add(-(oldAccounted - exact))
+		}
 		s.accounted = exact
 	}
 }

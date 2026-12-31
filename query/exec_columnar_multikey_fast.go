@@ -568,10 +568,11 @@ type mkPlan struct {
 	numStrAggs       int         // len(strAggs)
 	countStarOnly    bool
 	countStarAggIdx  int
-	hasStrColKey     bool  // true when any group key reads a string column (direct or CASE)
-	numStrKeys       int   // count of keys with valKind == mkValString
-	strKeyIdx        []int // per-key dense index 0..numStrKeys-1 for string keys, else -1
-	dictRefBytes     int   // (numStrKeys + 7) / 8 when hasStrColKey && numStrKeys > 0, else 0
+	hasStrColKey     bool   // true when any group key reads a string column (direct or CASE)
+	numStrKeys       int    // count of keys with valKind == mkValString
+	strKeyIdx        []int  // per-key dense index 0..numStrKeys-1 for string keys, else -1
+	dictRefBytes     int    // (numStrKeys + 7) / 8 when hasStrColKey && numStrKeys > 0, else 0
+	dictRefSlots     []bool // indexed by slot: true for string keys and string MIN/MAX aggs
 	referencedSlots  []int
 	referencedSlotMk []mkValKind // indexed by slot (len == numCols)
 }
@@ -1284,6 +1285,7 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 	hasStrColKey := false
 	numStrKeys := 0
 	strKeyIdx := make([]int, len(keys))
+	dictRefSlots := make([]bool, numCols)
 	for i := range keys {
 		if keys[i].valKind == mkValString {
 			strKeyIdx[i] = numStrKeys
@@ -1294,16 +1296,22 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 		switch keys[i].kind {
 		case mkKeyDirectString:
 			hasStrColKey = true
+			dictRefSlots[keys[i].slot] = true
 		case mkKeyCase:
 			if keys[i].elseVal.kind == mkCaseValColString {
 				hasStrColKey = true
+				dictRefSlots[keys[i].elseVal.slot] = true
 			}
 			for j := range keys[i].branches {
 				if keys[i].branches[j].thenVal.kind == mkCaseValColString {
 					hasStrColKey = true
+					dictRefSlots[keys[i].branches[j].thenVal.slot] = true
 				}
 			}
 		}
+	}
+	for i := range strAggs {
+		dictRefSlots[strAggs[i].slot] = true
 	}
 	dictRefBytes := 0
 	if hasStrColKey && numStrKeys > 0 {
@@ -1323,6 +1331,7 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 		numStrKeys:       numStrKeys,
 		strKeyIdx:        strKeyIdx,
 		dictRefBytes:     dictRefBytes,
+		dictRefSlots:     dictRefSlots,
 		referencedSlots:  refSlots,
 		referencedSlotMk: refSlotMk,
 	}, true
@@ -7562,7 +7571,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		for _, slot := range plan.referencedSlots {
 			if cols[slot].Kind == collections.ProjectedColumnString {
 				sc := prepareMKBatchStrCol(&cols[slot])
-				if dictReg != nil && sc.repr == mkStrReprFlatDict && cols[slot].DictImmutable {
+				if dictReg != nil && plan.dictRefSlots[slot] && sc.repr == mkStrReprFlatDict && cols[slot].DictImmutable {
 					if refID, regOK := ws.tryRegisterImmutableDict(slot, &cols[slot]); regOK {
 						sc.dictRefID = refID
 						if len(sc.dictOffsets) >= 2 && sc.dictOffsets[0] == sc.dictOffsets[1] {
@@ -9065,6 +9074,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		} else if useTopK {
 			res := make([][]Value, len(heapItems))
 			for i := range heapItems {
+				clear(heapItems[i].keys)
 				res[i] = heapItems[i].tuple
 			}
 			workerResults[pw] = res

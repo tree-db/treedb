@@ -276,38 +276,46 @@ func canonicalizeStagingRoot(root string) (string, error) {
 // <dir>/.treedb-stage-nonce; lock-less, unmarked, nonce-less, or mismatched
 // directories, regular files, and symlinks are never deleted.
 func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
+	removed, _, err := SweepStaleSnapshotStageDirsStatus(stagingRoot)
+	return removed, err
+}
+
+// SweepStaleSnapshotStageDirsStatus behaves like SweepStaleSnapshotStageDirs
+// and additionally reports busy=true when the sweep skipped scanning because
+// another holder currently owns the staging-root lock.
+func SweepStaleSnapshotStageDirsStatus(stagingRoot string) (removed int, busy bool, err error) {
 	if !stageDirLockSupported {
-		return 0, nil
+		return 0, false, nil
 	}
 	stagingRoot = strings.TrimSpace(stagingRoot)
 	if stagingRoot == "" {
-		return 0, nil
+		return 0, false, nil
 	}
 	resolvedRoot, err := canonicalizeStagingRoot(stagingRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+			return 0, false, nil
 		}
-		return 0, err
+		return 0, false, err
 	}
 	stagingRoot = resolvedRoot
 	stagingRootHandle, stagingRootInfo, err := openValidatedStagingRootDir(context.Background(), stagingRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+			return 0, false, nil
 		}
-		return 0, err
+		return 0, false, err
 	}
 	defer stagingRootHandle.Close()
 	if sameAsTmp, err := isSameAsOSTempDirInfo(stagingRootInfo); err != nil || sameAsTmp {
-		return 0, nil
+		return 0, false, nil
 	}
 	releaseRoot, rootAcquired, rootErr := acquireStagingRootLockInRoot(context.Background(), stagingRootHandle, true)
 	if rootErr != nil {
-		return 0, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
+		return 0, false, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
 	}
 	if !rootAcquired {
-		return 0, nil
+		return 0, true, nil
 	}
 	defer releaseRoot()
 	if afterSweepAcquireRootLockHook != nil {
@@ -316,9 +324,8 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 
 	entries, err := readRootDirEntries(stagingRootHandle)
 	if err != nil {
-		return 0, fmt.Errorf("objstore: read snapshot staging root %q: %w", stagingRoot, err)
+		return 0, false, fmt.Errorf("objstore: read snapshot staging root %q: %w", stagingRoot, err)
 	}
-	removed := 0
 	var errs []error
 	var retainedReapStageBases map[string]struct{}
 	var orphanQuarantineOwnerCandidates []string
@@ -457,7 +464,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			}
 		}
 	}
-	return removed, errors.Join(errs...)
+	return removed, false, errors.Join(errs...)
 }
 
 func isSameAsOSTempDirInfo(dirInfo os.FileInfo) (bool, error) {
@@ -2338,7 +2345,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			_, prepErr = db.PrepareSnapshot(ctx, resolvedDir, db.SnapshotPolicy{
 				VerifyOnly:        true,
 				ReadOnlySource:    true,
-				EncryptionKeyRing: sourceKeyRing,
+				EncryptionKeyRing: wrapStagingKeyRing(sourceKeyRing),
 				Stage: func(stageCtx context.Context, _ db.SnapshotPreparation) error {
 					if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
 						return err
@@ -2360,6 +2367,11 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				reportSourceIdentities()
 				handedOff = true
 				return stageDir, stageCleanup, nil
+			}
+			var krErr *stagingKeyRingError
+			if errors.As(prepErr, &krErr) {
+				relSrcLock()
+				return "", nil, prepErr
 			}
 			if opts.LiveDB != nil && isMissingCanonicalIndexErr(prepErr) {
 				// Classify the missing index.db with a single swap-artifact check

@@ -444,6 +444,7 @@ func (c *Config) NewManager(ctx context.Context, opts Options) (*Manager, error)
 	if err != nil {
 		return nil, fmt.Errorf("backup.min_object_age: %w", err)
 	}
+	openedByConfig := false
 	if opts.Backend == nil {
 		backend, mb, err := c.OpenBackend(ctx)
 		if err != nil {
@@ -453,6 +454,7 @@ func (c *Config) NewManager(ctx context.Context, opts Options) (*Manager, error)
 		if opts.Meter == nil {
 			opts.Meter = mb
 		}
+		openedByConfig = true
 	}
 	if strings.TrimSpace(opts.BasePrefix) == "" {
 		opts.BasePrefix = c.EffectivePrefix()
@@ -476,7 +478,11 @@ func (c *Config) NewManager(ctx context.Context, opts Options) (*Manager, error)
 		opts.MaxTargetsPerRun = c.EffectiveMaxTargetsPerRun()
 	}
 	if opts.UploadConcurrency == 0 {
-		opts.UploadConcurrency = c.EffectiveUploadConcurrency()
+		if c.UploadConcurrency > 0 {
+			opts.UploadConcurrency = c.UploadConcurrency
+		} else if openedByConfig {
+			opts.UploadConcurrency = c.EffectiveUploadConcurrency()
+		}
 	}
 	if strings.TrimSpace(opts.StagingRoot) == "" {
 		opts.StagingRoot = c.EffectiveStagingDir()

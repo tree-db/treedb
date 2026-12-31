@@ -848,13 +848,20 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	totalParts := len(tasks)
 
 	// Wave B1b: When a verified compact generation-level zone & stats summary
-	// exists (insert-only, non-Verify integrity), prune non-matching integer
-	// zone parts BEFORE opening, statting, or mmapping any pruned .tca file!
-	hasNonStringZonePredEarly := false
+	// exists (insert-only, non-Verify integrity), prune non-matching integer and
+	// bounded dictionary-string zone parts BEFORE opening, statting, or mmapping
+	// any pruned .tca file!
+	hasEarlyZonePred := false
 	for _, zp := range opts.ZonePredicates {
 		if !zp.IsString {
-			hasNonStringZonePredEarly = true
+			hasEarlyZonePred = true
 			break
+		}
+		if !zp.CaseInsensitive && zp.Op != ColumnZoneOpLike && zp.Op != ColumnZoneOpContainsAny {
+			if f, ok := fieldByName[zp.Column]; ok && columnMetadataAggSupportsStringStats(f) {
+				hasEarlyZonePred = true
+				break
+			}
 		}
 	}
 	wantGenSummaryForZoneOrder := false
@@ -864,7 +871,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			zCol = opts.TopKBound.Column
 		}
 		if zCol != "" {
-			if f, ok := fieldByName[zCol]; ok && ColumnarZoneOrderSupportsField(f) && !columnMetadataAggSupportsStringStats(f) {
+			if f, ok := fieldByName[zCol]; ok && ColumnarZoneOrderSupportsField(f) {
 				wantGenSummaryForZoneOrder = true
 			}
 		}
@@ -877,7 +884,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	if visState == nil &&
 		readIntegrity != ColumnAssetReadIntegrityVerify &&
 		!hasAlwaysEmptyZonePred &&
-		(hasNonStringZonePredEarly || wantGenSummaryForZoneOrder) {
+		(hasEarlyZonePred || wantGenSummaryForZoneOrder) {
 		gs, hasGS, gsErr := loadColumnGenerationSummaryForView(view)
 		if gsErr != nil {
 			return ColumnarBatchScanStats{PartsTotal: int64(totalParts)}, gsErr
@@ -887,7 +894,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 		if hasGS {
 			genSummary = gs
-			if hasNonStringZonePredEarly {
+			if hasEarlyZonePred {
 				surviving := tasks[:0]
 				for _, task := range tasks {
 					if err := ctx.Err(); err != nil {
@@ -898,7 +905,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						}, err
 					}
 					partSum, ok := genSummary.partByRef(task.typedRef.Ref)
-					if ok && partSum.HasIntStats && !columnGenerationPartSummaryMatchesNonStringZone(genSummary, partSum, fieldByName, opts.ZonePredicates) {
+					if ok && (partSum.HasIntStats || partSum.HasStrStats) && !columnGenerationPartSummaryMatchesZone(genSummary, partSum, fieldByName, opts.ZonePredicates) {
 						genSummaryPrunedParts++
 						genSummaryPrunedGran += int64(partSum.Granules)
 						continue
@@ -1880,7 +1887,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				headerCacheKey, hasHeaderCacheKey = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
 			}
 			for si, zp := range stringZonePreds {
-				if !metaCacheable || zp.Op == ColumnZoneOpContainsAny {
+				if zp.Op == ColumnZoneOpContainsAny || (!metaCacheable && genSummary == nil) {
 					allStrTrue = false
 					continue
 				}
@@ -1898,25 +1905,39 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					minStr   string
 					maxStr   string
 				)
-				if nullable {
-					if hasHeaderCacheKey {
-						if s, ok := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: headerCacheKey, colName: colName}); ok && s.isString {
+				if genSummary != nil && !zp.CaseInsensitive && zp.Op != ColumnZoneOpLike {
+					if partSum, ok := genSummary.partByRef(task.typedRef.Ref); ok {
+						if st, okSt := genSummary.strColumn(partSum, colName); okSt {
 							hit = true
-							allNull = s.allNull
-							hasNull = s.hasNull
-							hasRange = s.hasRange
-							minStr = s.minStr
-							maxStr = s.maxStr
+							allNull = st.AllNull
+							hasNull = st.HasNull
+							hasRange = st.HasMinMax
+							minStr = st.Min
+							maxStr = st.Max
 						}
 					}
-				} else if sk, ok := columnMetaStringMinMaxCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref, colName); ok {
-					if cv, ok := globalColumnMetaStringMinMaxCache.get(sk); ok && cv.found {
-						hit = true
-						allNull = cv.rows == 0 || !cv.hasValue
-						hasNull = false
-						hasRange = cv.rows > 0 && cv.hasValue
-						minStr = cv.minStr
-						maxStr = cv.maxStr
+				}
+				if !hit && metaCacheable {
+					if nullable {
+						if hasHeaderCacheKey {
+							if s, ok := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: headerCacheKey, colName: colName}); ok && s.isString {
+								hit = true
+								allNull = s.allNull
+								hasNull = s.hasNull
+								hasRange = s.hasRange
+								minStr = s.minStr
+								maxStr = s.maxStr
+							}
+						}
+					} else if sk, ok := columnMetaStringMinMaxCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref, colName); ok {
+						if cv, ok := globalColumnMetaStringMinMaxCache.get(sk); ok && cv.found {
+							hit = true
+							allNull = cv.rows == 0 || !cv.hasValue
+							hasNull = false
+							hasRange = cv.rows > 0 && cv.hasValue
+							minStr = cv.minStr
+							maxStr = cv.maxStr
+						}
 					}
 				}
 				if !hit {
@@ -4918,8 +4939,8 @@ func populateAndOrderProjectedPartTasksByZone(
 	)
 	var coldIndices []int
 	for i := range tasks {
-		if !isString && genSummary != nil {
-			if partSum, ok := genSummary.partByRef(tasks[i].typedRef.Ref); ok && applyPartTaskZoneSummaryFromGenSummary(&tasks[i], genSummary, partSum, colName) {
+		if genSummary != nil {
+			if partSum, ok := genSummary.partByRef(tasks[i].typedRef.Ref); ok && applyPartTaskZoneSummaryFromGenSummary(&tasks[i], genSummary, partSum, colName, isString) {
 				continue
 			}
 		}

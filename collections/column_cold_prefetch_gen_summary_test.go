@@ -1986,7 +1986,7 @@ func TestColumnGenerationSummary_HardeningRegressions(t *testing.T) {
 		}
 		closeView()
 
-		if _, err := evaluateMetadataAggregatesFromGenerationSummary(canceledCtx, summary, refs, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountStar}}, []string{""}); !errors.Is(err, context.Canceled) {
+		if _, _, err := evaluateMetadataAggregatesFromGenerationSummary(canceledCtx, summary, refs, []ColumnMetadataAggSpec{{Op: ColumnMetadataAggCountStar}}, []string{""}, []bool{false}, []bool{false}); !errors.Is(err, context.Canceled) {
 			t.Fatalf("evaluateMetadataAggregatesFromGenerationSummary with canceled ctx = %v, want context.Canceled", err)
 		}
 

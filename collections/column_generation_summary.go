@@ -868,17 +868,19 @@ func (p *columnPartLookaheadPrefetcher) advisePartStage2ClaimedWithHeader(slot i
 }
 
 // ============================================================================
-// Wave B1b: Compact Generation-Level Zone & Stats Summary Sidecar (TCGS v1)
+// Wave B1b: Compact Generation-Level Zone & Stats Summary Sidecar (TCGS v1/v2)
 // ============================================================================
 
 const (
 	columnGenerationSummaryFileName        = "gen_summary_v1.tcs"
 	columnGenerationSummaryMagic           = uint32(0x53474354) // "TCGS" little-endian
-	columnGenerationSummaryVersion         = uint16(1)
+	columnGenerationSummaryVersionV1       = uint16(1)
+	columnGenerationSummaryVersion         = uint16(2)
 	columnGenerationSummaryHeaderBytes     = 64
 	columnGenerationSummaryFlagZSTD        = uint16(1 << 0)
 	columnGenerationSummaryMaxParts        = 1 << 20
 	columnGenerationSummaryMaxColumns      = 65536
+	columnGenerationSummaryMaxStringBytes  = 64
 	columnGenerationSummaryMaxRawBytes     = 32 << 20
 	columnGenerationSummaryMaxStoredBytes  = 16 << 20
 	columnGenerationSummaryMaxDecodedBytes = 64 << 20
@@ -887,11 +889,15 @@ const (
 
 	// Minimum encoded wire bytes for pre-allocation bounds validation:
 	//   - column name: 1-byte uvarint length
-	//   - part record: 7 uvarints (gen, partID, fileID, off, len, rows, granules) + uint32 crc + flags byte + intColCount uvarint = 13 bytes
+	//   - part record (v1): 7 uvarints (gen, partID, fileID, off, len, rows, granules) + uint32 crc + flags byte + intColCount uvarint = 13 bytes
+	//   - part record (v2): v1 + strColCount uvarint = 14 bytes
 	//   - int64 stat:  colIdx uvarint + flags byte + valCount uvarint = 3 bytes
+	//   - string stat: colIdx uvarint + flags byte = 2 bytes
 	columnGenerationSummaryMinColNameBytes = 1
-	columnGenerationSummaryMinPartBytes    = 13
+	columnGenerationSummaryMinPartBytesV1  = 13
+	columnGenerationSummaryMinPartBytes    = 14
 	columnGenerationSummaryMinStatBytes    = 3
+	columnGenerationSummaryMinStrStatBytes = 2
 
 	columnGenerationSummaryEncryptedHeaderLen = 5
 	columnGenerationSummaryEncryptedVersion   = byte(1)
@@ -901,13 +907,31 @@ const (
 
 	colGenPartFlagHasIntStats      uint8 = 1 << 0
 	colGenPartFlagHasSortKeyBounds uint8 = 1 << 1
+	colGenPartFlagHasStrStats      uint8 = 1 << 2
 
 	colGenColFlagHasMinMax        uint8 = 1 << 0
 	colGenColFlagSumValid         uint8 = 1 << 1
 	colGenColFlagHasSum128        uint8 = 1 << 2
 	colGenColFlagHasZeroCount     uint8 = 1 << 3
 	colGenColFlagHasNullOrDefault uint8 = 1 << 4
+
+	colGenStrFlagHasMinMax uint8 = 1 << 0
+	colGenStrFlagAllNull   uint8 = 1 << 1
+	colGenStrFlagHasNull   uint8 = 1 << 2
 )
+
+// ColumnGenerationStringColumnStats holds compact per-part dictionary string
+// column stats sufficient for exact metadata MIN/MAX, part-level string zone
+// pruning, and string ORDER BY / Top-K part ordering. Columns whose Min or Max
+// exceeds columnGenerationSummaryMaxStringBytes are omitted from the sidecar so
+// wide string columns (e.g. URLs/params) never bloat the summary.
+type ColumnGenerationStringColumnStats struct {
+	HasMinMax bool
+	AllNull   bool
+	HasNull   bool
+	Min       string
+	Max       string
+}
 
 // ColumnGenerationInt64ColumnStats holds compact per-part integer column stats
 // sufficient for exact metadata aggregates and part-level integer zone pruning.
@@ -949,23 +973,28 @@ func columnGenerationPartRefKeyFromRef(ref ColumnAssetRef) columnGenerationPartR
 }
 
 // ColumnGenerationPartSummary holds compact per-part row, granule, sort-key,
-// and integer column statistics for one immutable typed_column_part.
+// integer, and bounded dictionary-string column statistics for one immutable
+// typed_column_part.
 type ColumnGenerationPartSummary struct {
 	Ref              ColumnAssetRef
 	Rows             int
 	Granules         int
 	HasIntStats      bool
+	HasStrStats      bool
 	HasSortKeyBounds bool
 	SortKeyMin       int64
 	SortKeyMax       int64
 	// Sorted by colIdx ascending for zero-allocation O(log K) lookup.
 	intColIndices []uint32
 	intColStats   []ColumnGenerationInt64ColumnStats
+	strColIndices []uint32
+	strColStats   []ColumnGenerationStringColumnStats
 }
 
 // ColumnGenerationSummary is the verified generation-level zone & stats
 // summary for an insert-only typed column generation.
 type ColumnGenerationSummary struct {
+	Version                uint16
 	ManifestGeneration     uint64
 	ActiveManifestChecksum uint64
 	SchemaHash             uint64
@@ -1042,6 +1071,36 @@ func (s *ColumnGenerationSummary) int64Column(part *ColumnGenerationPartSummary,
 	return part.int64ColumnByIdx(idx)
 }
 
+func (p *ColumnGenerationPartSummary) strColumnByIdx(colIdx uint32) (ColumnGenerationStringColumnStats, bool) {
+	if p == nil || len(p.strColIndices) == 0 {
+		return ColumnGenerationStringColumnStats{}, false
+	}
+	lo, hi := 0, len(p.strColIndices)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.strColIndices[mid] < colIdx {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(p.strColIndices) && p.strColIndices[lo] == colIdx {
+		return p.strColStats[lo], true
+	}
+	return ColumnGenerationStringColumnStats{}, false
+}
+
+func (s *ColumnGenerationSummary) strColumn(part *ColumnGenerationPartSummary, colName string) (ColumnGenerationStringColumnStats, bool) {
+	if s == nil || part == nil || !part.HasStrStats {
+		return ColumnGenerationStringColumnStats{}, false
+	}
+	idx, ok := s.columnIdx(colName)
+	if !ok {
+		return ColumnGenerationStringColumnStats{}, false
+	}
+	return part.strColumnByIdx(idx)
+}
+
 // columnGenerationSummaryPartsDigest computes a deterministic xxHash64 over the
 // exact ordered sequence of live typed_column_part refs so any part addition,
 // removal, reorder, rewrite, or checksum change invalidates stale summaries.
@@ -1111,8 +1170,13 @@ func columnGenerationSummaryDecodedBytes(s *ColumnGenerationSummary) int64 {
 	}
 	total += int64(len(s.Parts)) * (int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48)
 	perStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationInt64ColumnStats{}))
+	perStrStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationStringColumnStats{}))
 	for i := range s.Parts {
 		total += int64(len(s.Parts[i].intColStats)) * perStatBytes
+		total += int64(len(s.Parts[i].strColStats)) * perStrStatBytes
+		for j := range s.Parts[i].strColStats {
+			total += int64(len(s.Parts[i].strColStats[j].Min)) + int64(len(s.Parts[i].strColStats[j].Max))
+		}
 	}
 	return total
 }
@@ -1155,6 +1219,12 @@ func encodeColumnGenerationSummary(s *ColumnGenerationSummary) ([]byte, error) {
 		if len(p.intColIndices) != len(p.intColStats) {
 			return nil, fmt.Errorf("collections: mismatched int col indices/stats in generation summary part[%d]", i)
 		}
+		if len(p.strColIndices) != len(p.strColStats) {
+			return nil, fmt.Errorf("collections: mismatched string col indices/stats in generation summary part[%d]", i)
+		}
+		if len(p.strColIndices) > 0 && !p.HasStrStats {
+			return nil, fmt.Errorf("collections: generation summary part[%d] has string stats without HasStrStats flag", i)
+		}
 		writeUvarint(p.Ref.Generation)
 		writeUvarint(p.Ref.PartID)
 		writeUvarint(uint64(p.Ref.FileID))
@@ -1171,6 +1241,9 @@ func encodeColumnGenerationSummary(s *ColumnGenerationSummary) ([]byte, error) {
 		}
 		if p.HasSortKeyBounds {
 			pflags |= colGenPartFlagHasSortKeyBounds
+		}
+		if p.HasStrStats {
+			pflags |= colGenPartFlagHasStrStats
 		}
 		payload.WriteByte(pflags)
 		if p.HasSortKeyBounds {
@@ -1224,6 +1297,47 @@ func encodeColumnGenerationSummary(s *ColumnGenerationSummary) ([]byte, error) {
 			}
 			if st.HasZeroCount {
 				writeUvarint(st.ZeroCount)
+			}
+		}
+		writeUvarint(uint64(len(p.strColIndices)))
+		var prevStrColIdx uint32
+		for j, colIdx := range p.strColIndices {
+			if int(colIdx) >= len(s.ColNames) {
+				return nil, fmt.Errorf("collections: generation summary part[%d] str_col_idx=%d out of bounds", i, colIdx)
+			}
+			if j > 0 && colIdx <= prevStrColIdx {
+				return nil, fmt.Errorf("collections: generation summary part[%d] unsorted or duplicate str_col_idx=%d", i, colIdx)
+			}
+			prevStrColIdx = colIdx
+			st := p.strColStats[j]
+			if st.HasMinMax == st.AllNull {
+				return nil, fmt.Errorf("collections: generation summary part[%d] invalid string stat state has_min_max=%v all_null=%v", i, st.HasMinMax, st.AllNull)
+			}
+			if st.HasMinMax {
+				if len(st.Min) > columnGenerationSummaryMaxStringBytes || len(st.Max) > columnGenerationSummaryMaxStringBytes {
+					return nil, fmt.Errorf("collections: generation summary part[%d] string stat exceeds max %d bytes", i, columnGenerationSummaryMaxStringBytes)
+				}
+				if st.Min > st.Max {
+					return nil, fmt.Errorf("collections: generation summary part[%d] string min > max", i)
+				}
+			}
+			writeUvarint(uint64(colIdx))
+			var sflags uint8
+			if st.HasMinMax {
+				sflags |= colGenStrFlagHasMinMax
+			}
+			if st.AllNull {
+				sflags |= colGenStrFlagAllNull
+			}
+			if st.HasNull {
+				sflags |= colGenStrFlagHasNull
+			}
+			payload.WriteByte(sflags)
+			if st.HasMinMax {
+				writeUvarint(uint64(len(st.Min)))
+				payload.WriteString(st.Min)
+				writeUvarint(uint64(len(st.Max)))
+				payload.WriteString(st.Max)
 			}
 		}
 	}
@@ -1281,7 +1395,7 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 		return nil, fmt.Errorf("collections: corrupt column generation summary: bad magic=0x%08x", magic)
 	}
 	version := binary.LittleEndian.Uint16(raw[4:6])
-	if version != columnGenerationSummaryVersion {
+	if version != columnGenerationSummaryVersionV1 && version != columnGenerationSummaryVersion {
 		return nil, fmt.Errorf("collections: corrupt column generation summary: unsupported version=%d", version)
 	}
 	flags := binary.LittleEndian.Uint16(raw[6:8])
@@ -1415,7 +1529,13 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 		pos += int(nLen)
 	}
 
-	if int64(partCount)*columnGenerationSummaryMinPartBytes > int64(len(payload)-pos) {
+	minPartBytes := int64(columnGenerationSummaryMinPartBytes)
+	allowedPartFlags := colGenPartFlagHasIntStats | colGenPartFlagHasSortKeyBounds | colGenPartFlagHasStrStats
+	if version == columnGenerationSummaryVersionV1 {
+		minPartBytes = columnGenerationSummaryMinPartBytesV1
+		allowedPartFlags = colGenPartFlagHasIntStats | colGenPartFlagHasSortKeyBounds
+	}
+	if int64(partCount)*minPartBytes > int64(len(payload)-pos) {
 		return nil, fmt.Errorf("collections: corrupt column generation summary: part_count=%d cannot fit in remaining %d bytes", partCount, len(payload)-pos)
 	}
 	partAllocBytes := int64(partCount) * (int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48)
@@ -1471,7 +1591,7 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 		if err != nil {
 			return nil, err
 		}
-		if pflags&^(colGenPartFlagHasIntStats|colGenPartFlagHasSortKeyBounds) != 0 {
+		if pflags&^allowedPartFlags != 0 {
 			return nil, fmt.Errorf("collections: corrupt column generation summary: unknown part flags=0x%02x", pflags)
 		}
 		part := ColumnGenerationPartSummary{
@@ -1486,6 +1606,7 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 			Rows:             int(rows64),
 			Granules:         int(granules64),
 			HasIntStats:      pflags&colGenPartFlagHasIntStats != 0,
+			HasStrStats:      pflags&colGenPartFlagHasStrStats != 0,
 			HasSortKeyBounds: pflags&colGenPartFlagHasSortKeyBounds != 0,
 		}
 		if part.HasSortKeyBounds {
@@ -1625,6 +1746,98 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 				part.intColStats[j] = st
 			}
 		}
+		if version >= columnGenerationSummaryVersion {
+			strColCount64, err := readUvarint()
+			if err != nil {
+				return nil, err
+			}
+			if strColCount64 > uint64(colCount) {
+				return nil, errors.New("collections: corrupt column generation summary: str_col_count exceeds column_count")
+			}
+			if strColCount64 > 0 {
+				if !part.HasStrStats {
+					return nil, errors.New("collections: corrupt column generation summary: str_col_count > 0 without HasStrStats flag")
+				}
+				if int64(strColCount64)*columnGenerationSummaryMinStrStatBytes > int64(len(payload)-pos) {
+					return nil, fmt.Errorf("collections: corrupt column generation summary: str_col_count=%d cannot fit in remaining %d bytes", strColCount64, len(payload)-pos)
+				}
+				strStatAllocBytes := int64(strColCount64) * (int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationStringColumnStats{})))
+				if decodedBytes+strStatAllocBytes > maxDecodedBytes {
+					return nil, errors.New("collections: corrupt column generation summary: decoded string stats exceed memory budget")
+				}
+				decodedBytes += strStatAllocBytes
+				part.strColIndices = make([]uint32, strColCount64)
+				part.strColStats = make([]ColumnGenerationStringColumnStats, strColCount64)
+				var prevStrIdx uint32
+				for j := uint64(0); j < strColCount64; j++ {
+					cIdx64, err := readUvarint()
+					if err != nil {
+						return nil, err
+					}
+					if cIdx64 >= uint64(colCount) {
+						return nil, errors.New("collections: corrupt column generation summary: string column index out of bounds")
+					}
+					cIdx := uint32(cIdx64)
+					if j > 0 && cIdx <= prevStrIdx {
+						return nil, errors.New("collections: corrupt column generation summary: unsorted or duplicate string column index")
+					}
+					prevStrIdx = cIdx
+					sflags, err := readByte()
+					if err != nil {
+						return nil, err
+					}
+					if sflags&^(colGenStrFlagHasMinMax|colGenStrFlagAllNull|colGenStrFlagHasNull) != 0 {
+						return nil, fmt.Errorf("collections: corrupt column generation summary: unknown string col flags=0x%02x", sflags)
+					}
+					hasMinMax := sflags&colGenStrFlagHasMinMax != 0
+					allNull := sflags&colGenStrFlagAllNull != 0
+					hasNull := sflags&colGenStrFlagHasNull != 0
+					if hasMinMax == allNull {
+						return nil, fmt.Errorf("collections: corrupt column generation summary: invalid string stat flags=0x%02x", sflags)
+					}
+					st := ColumnGenerationStringColumnStats{
+						HasMinMax: hasMinMax,
+						AllNull:   allNull,
+						HasNull:   hasNull,
+					}
+					if hasMinMax {
+						minLen, err := readUvarint()
+						if err != nil {
+							return nil, err
+						}
+						if minLen > columnGenerationSummaryMaxStringBytes || minLen > uint64(len(payload)-pos) {
+							return nil, errors.New("collections: corrupt column generation summary: string min length out of bounds")
+						}
+						decodedBytes += int64(minLen)
+						if decodedBytes > maxDecodedBytes {
+							return nil, errors.New("collections: corrupt column generation summary: decoded string stats exceed memory budget")
+						}
+						st.Min = string(payload[pos : pos+int(minLen)])
+						pos += int(minLen)
+
+						maxLen, err := readUvarint()
+						if err != nil {
+							return nil, err
+						}
+						if maxLen > columnGenerationSummaryMaxStringBytes || maxLen > uint64(len(payload)-pos) {
+							return nil, errors.New("collections: corrupt column generation summary: string max length out of bounds")
+						}
+						decodedBytes += int64(maxLen)
+						if decodedBytes > maxDecodedBytes {
+							return nil, errors.New("collections: corrupt column generation summary: decoded string stats exceed memory budget")
+						}
+						st.Max = string(payload[pos : pos+int(maxLen)])
+						pos += int(maxLen)
+
+						if st.Min > st.Max {
+							return nil, errors.New("collections: corrupt column generation summary: string min > max")
+						}
+					}
+					part.strColIndices[j] = cIdx
+					part.strColStats[j] = st
+				}
+			}
+		}
 		parts[i] = part
 	}
 	if pos != len(payload) {
@@ -1636,6 +1849,7 @@ func decodeColumnGenerationSummary(raw []byte) (*ColumnGenerationSummary, error)
 	}
 
 	out := &ColumnGenerationSummary{
+		Version:                version,
 		ManifestGeneration:     manifestGen,
 		ActiveManifestChecksum: manifestChecksum,
 		SchemaHash:             schemaHash,
@@ -2232,13 +2446,16 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 		cipher:       fc,
 	}
 
-	// Fast no-op if a matching verified (and properly encrypted when fc != nil)
-	// summary is already on disk.
+	// Fast no-op if a matching verified current-version (and properly encrypted
+	// when fc != nil) summary is already on disk. Older-version summaries (e.g.
+	// v1 without compact string stats) are upgraded cleanly to v2.
 	var prevSummary *ColumnGenerationSummary
 	if existing, stamp, ok := globalColumnGenerationSummaryCache.get(cacheKey); ok {
 		prevSummary = existing
-		if curStamp, exists, statErr := statColumnGenerationSummaryFile(summaryPath); statErr == nil && exists && curStamp.valid && curStamp == stamp && columnGenerationSummaryMatchesView(existing, view, expectedDigest) {
-			return true, nil
+		if existing.Version >= columnGenerationSummaryVersion {
+			if curStamp, exists, statErr := statColumnGenerationSummaryFile(summaryPath); statErr == nil && exists && curStamp.valid && curStamp == stamp && columnGenerationSummaryMatchesView(existing, view, expectedDigest) {
+				return true, nil
+			}
 		}
 	} else if raw, readStamp, rErr := readColumnGenerationSummaryFileBoundedWithStamp(summaryPath); rErr == nil {
 		if plain, wasEncrypted, oErr := openColumnGenerationSummary(fc, view.AssetNamespace, raw); oErr == nil {
@@ -2246,7 +2463,7 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				if fc == nil || wasEncrypted {
 					prevSummary = decoded
 					globalColumnGenerationSummaryCache.put(cacheKey, readStamp, decoded)
-					if columnGenerationSummaryMatchesView(decoded, view, expectedDigest) {
+					if decoded.Version >= columnGenerationSummaryVersion && columnGenerationSummaryMatchesView(decoded, view, expectedDigest) {
 						return true, nil
 					}
 				}
@@ -2254,11 +2471,13 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 		}
 	}
 
-	// Determine optional lead sort-key int64 column name.
+	// Determine optional lead sort-key int64 column name and eligible dictionary
+	// string columns for compact bounded min/max stats.
+	fields := columnStoreTypedColumnPartFields(view.FullConfig)
 	sortKeyIntCol := ""
 	if len(view.FullConfig.SortKey) > 0 {
 		leadCol := view.FullConfig.SortKey[0].Column
-		for _, f := range columnStoreTypedColumnPartFields(view.FullConfig) {
+		for _, f := range fields {
 			if (f.Name == leadCol || f.Path == leadCol) && columnMetadataAggSupportsIntStats(f.ValueType) {
 				sortKeyIntCol = f.Name
 				if sortKeyIntCol == "" {
@@ -2268,13 +2487,40 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 			}
 		}
 	}
+	strFields := make([]columnGenStringFieldSpec, 0, len(fields))
+	strColNames := make([]string, 0, len(fields))
+	strWantIdx := make(map[string]int, len(fields))
+	hasNullableStrField := false
+	for _, f := range fields {
+		if !columnMetadataAggSupportsStringStats(f) {
+			continue
+		}
+		name := f.Name
+		if name == "" {
+			name = f.Path
+		}
+		if name == "" {
+			continue
+		}
+		if _, seen := strWantIdx[name]; seen {
+			continue
+		}
+		strWantIdx[name] = len(strFields)
+		strFields = append(strFields, columnGenStringFieldSpec{name: name, nullable: f.Nullable})
+		strColNames = append(strColNames, name)
+		if f.Nullable {
+			hasNullableStrField = true
+		}
+	}
 
 	// Pre-charge the fixed summary header + per-part overhead before allocating
-	// staging slices or opening any segment readers, then track variable stats
-	// and newly seen column names incrementally during extraction.
+	// staging slices or opening any segment readers, then track integer stats
+	// and optional string stats separately so optional string stats never crowd
+	// out an integer-only generation summary.
 	maxDecodedBytes := columnGenerationSummaryMaxDecodedBytesLimit()
 	perPartOverhead := int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48
 	perStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationInt64ColumnStats{}))
+	perStrStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationStringColumnStats{}))
 	baseBytes := int64(unsafe.Sizeof(ColumnGenerationSummary{}))
 	partCount := int64(len(view.TypedColumnPartRefs))
 	if maxDecodedBytes < baseBytes || partCount > (maxDecodedBytes-baseBytes)/perPartOverhead {
@@ -2282,23 +2528,61 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	}
 	var (
 		budgetMu       sync.Mutex
-		budgetBytes    = baseBytes + partCount*perPartOverhead
-		budgetColSeen  = make(map[string]struct{}, 64)
+		intBudgetBytes = baseBytes + partCount*perPartOverhead
+		strBudgetBytes int64
+		intColSeen     = make(map[string]struct{}, 64)
+		strOnlyColSeen = make(map[string]struct{}, 64)
 		budgetExceeded atomic.Bool
+		dropStrStats   atomic.Bool
 	)
 	chargeExtractedPart := func(ep *extractedColumnGenPart) bool {
 		budgetMu.Lock()
 		defer budgetMu.Unlock()
-		budgetBytes += int64(len(ep.intStats)) * perStatBytes
+		intBudgetBytes += int64(len(ep.intStats)) * perStatBytes
 		for colName := range ep.intStats {
-			if _, seen := budgetColSeen[colName]; !seen {
-				budgetColSeen[colName] = struct{}{}
-				budgetBytes += int64(unsafe.Sizeof("")) + 48 + int64(len(colName))
+			if _, seen := intColSeen[colName]; !seen {
+				intColSeen[colName] = struct{}{}
+				colCost := int64(unsafe.Sizeof("")) + 48 + int64(len(colName))
+				intBudgetBytes += colCost
+				if _, wasStrOnly := strOnlyColSeen[colName]; wasStrOnly {
+					delete(strOnlyColSeen, colName)
+					strBudgetBytes -= colCost
+				}
 			}
 		}
-		if budgetBytes > maxDecodedBytes {
+		if intBudgetBytes > maxDecodedBytes {
 			budgetExceeded.Store(true)
 			return false
+		}
+		if dropStrStats.Load() {
+			ep.strStats = nil
+			ep.hasStrStats = false
+			return true
+		}
+		if len(ep.strStats) > 0 {
+			addStrBytes := int64(len(ep.strStats)) * perStrStatBytes
+			var newStrOnlyCols []string
+			for colName, st := range ep.strStats {
+				addStrBytes += int64(len(st.Min)) + int64(len(st.Max))
+				if _, inInt := intColSeen[colName]; !inInt {
+					if _, inStr := strOnlyColSeen[colName]; !inStr {
+						addStrBytes += int64(unsafe.Sizeof("")) + 48 + int64(len(colName))
+						newStrOnlyCols = append(newStrOnlyCols, colName)
+					}
+				}
+			}
+			if intBudgetBytes+strBudgetBytes+addStrBytes > maxDecodedBytes {
+				dropStrStats.Store(true)
+				strBudgetBytes = 0
+				clear(strOnlyColSeen)
+				ep.strStats = nil
+				ep.hasStrStats = false
+				return true
+			}
+			strBudgetBytes += addStrBytes
+			for _, colName := range newStrOnlyCols {
+				strOnlyColSeen[colName] = struct{}{}
+			}
 		}
 		return true
 	}
@@ -2306,23 +2590,35 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	extracted := make([]extractedColumnGenPart, len(view.TypedColumnPartRefs))
 	missingIndices := make([]int, 0, len(view.TypedColumnPartRefs))
 
+	canReusePrev := prevSummary != nil &&
+		prevSummary.Version >= columnGenerationSummaryVersion &&
+		prevSummary.SchemaHash == view.FullConfig.SchemaHash
 	for i := range view.TypedColumnPartRefs {
 		ref := view.TypedColumnPartRefs[i].Ref
-		if prevSummary != nil {
-			if reused, ok := prevSummary.partByRef(ref); ok {
+		if canReusePrev {
+			if reused, ok := prevSummary.partByRef(ref); ok && (len(strFields) == 0 || reused.HasStrStats) {
 				m := make(map[string]ColumnGenerationInt64ColumnStats, len(reused.intColIndices))
 				for j, cIdx := range reused.intColIndices {
 					m[prevSummary.ColNames[cIdx]] = reused.intColStats[j]
+				}
+				var sm map[string]ColumnGenerationStringColumnStats
+				if len(reused.strColIndices) > 0 {
+					sm = make(map[string]ColumnGenerationStringColumnStats, len(reused.strColIndices))
+					for j, cIdx := range reused.strColIndices {
+						sm[prevSummary.ColNames[cIdx]] = reused.strColStats[j]
+					}
 				}
 				ep := extractedColumnGenPart{
 					ref:              ref,
 					rows:             reused.Rows,
 					granules:         reused.Granules,
 					hasIntStats:      reused.HasIntStats,
+					hasStrStats:      reused.HasStrStats,
 					hasSortKeyBounds: reused.HasSortKeyBounds,
 					sortKeyMin:       reused.SortKeyMin,
 					sortKeyMax:       reused.SortKeyMax,
 					intStats:         m,
+					strStats:         sm,
 				}
 				if !chargeExtractedPart(&ep) {
 					return false, nil
@@ -2407,6 +2703,8 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 			// ReadAt fallbacks can alias rc.scratch, which rc.close returns to
 			// the shared pool.
 			var rawScratch []byte
+			var metaWS columnMetaWorkerScratch
+			defer metaWS.close()
 			for mi := grp.start; mi < grp.end; mi++ {
 				if cancelFlag.Load() || ctx.Err() != nil {
 					if ctx.Err() != nil {
@@ -2416,7 +2714,28 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				}
 				partIdx := missingIndices[mi]
 				ref := view.TypedColumnPartRefs[partIdx].Ref
-				ep, nextScratch, extractErr := extractColumnGenerationPartSummary(&rc, view, ref, sortKeyIntCol, rawScratch)
+				var partStrFields []columnGenStringFieldSpec
+				var partStrWantIdx map[string]int
+				var partStrColNames []string
+				var partHasNullableStr bool
+				if !dropStrStats.Load() {
+					partStrFields = strFields
+					partStrWantIdx = strWantIdx
+					partStrColNames = strColNames
+					partHasNullableStr = hasNullableStrField
+				}
+				ep, nextScratch, extractErr := extractColumnGenerationPartSummary(
+					&rc,
+					view,
+					ref,
+					sortKeyIntCol,
+					partStrFields,
+					partStrWantIdx,
+					partStrColNames,
+					partHasNullableStr,
+					&metaWS,
+					rawScratch,
+				)
 				if extractErr != nil {
 					setErr(extractErr)
 					return false
@@ -2468,72 +2787,109 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 		}
 	}
 
-	// Build sorted shared column dictionary across all parts.
-	colSet := make(map[string]struct{}, 64)
-	for i := range extracted {
-		for colName := range extracted[i].intStats {
-			colSet[colName] = struct{}{}
+	buildSummary := func(includeStrStats bool) *ColumnGenerationSummary {
+		colSet := make(map[string]struct{}, 64)
+		for i := range extracted {
+			for colName := range extracted[i].intStats {
+				colSet[colName] = struct{}{}
+			}
+			if includeStrStats {
+				for colName := range extracted[i].strStats {
+					colSet[colName] = struct{}{}
+				}
+			}
 		}
-	}
-	colNames := make([]string, 0, len(colSet))
-	for colName := range colSet {
-		colNames = append(colNames, colName)
-	}
-	sort.Strings(colNames)
-	colIdxMap := make(map[string]int, len(colNames))
-	for i, name := range colNames {
-		colIdxMap[name] = i
-	}
+		colNames := make([]string, 0, len(colSet))
+		for colName := range colSet {
+			colNames = append(colNames, colName)
+		}
+		sort.Strings(colNames)
+		colIdxMap := make(map[string]int, len(colNames))
+		for i, name := range colNames {
+			colIdxMap[name] = i
+		}
 
-	parts := make([]ColumnGenerationPartSummary, len(extracted))
-	for i := range extracted {
-		ep := &extracted[i]
-		p := ColumnGenerationPartSummary{
-			Ref:              ep.ref,
-			Rows:             ep.rows,
-			Granules:         ep.granules,
-			HasIntStats:      ep.hasIntStats,
-			HasSortKeyBounds: ep.hasSortKeyBounds,
-			SortKeyMin:       ep.sortKeyMin,
-			SortKeyMax:       ep.sortKeyMax,
+		parts := make([]ColumnGenerationPartSummary, len(extracted))
+		for i := range extracted {
+			ep := &extracted[i]
+			p := ColumnGenerationPartSummary{
+				Ref:              ep.ref,
+				Rows:             ep.rows,
+				Granules:         ep.granules,
+				HasIntStats:      ep.hasIntStats,
+				HasStrStats:      includeStrStats && ep.hasStrStats,
+				HasSortKeyBounds: ep.hasSortKeyBounds,
+				SortKeyMin:       ep.sortKeyMin,
+				SortKeyMax:       ep.sortKeyMax,
+			}
+			if len(ep.intStats) > 0 {
+				type colEntry struct {
+					idx uint32
+					st  ColumnGenerationInt64ColumnStats
+				}
+				entries := make([]colEntry, 0, len(ep.intStats))
+				for name, st := range ep.intStats {
+					entries = append(entries, colEntry{idx: uint32(colIdxMap[name]), st: st})
+				}
+				sort.Slice(entries, func(a, b int) bool { return entries[a].idx < entries[b].idx })
+				p.intColIndices = make([]uint32, len(entries))
+				p.intColStats = make([]ColumnGenerationInt64ColumnStats, len(entries))
+				for j, e := range entries {
+					p.intColIndices[j] = e.idx
+					p.intColStats[j] = e.st
+				}
+			}
+			if includeStrStats && len(ep.strStats) > 0 {
+				type strColEntry struct {
+					idx uint32
+					st  ColumnGenerationStringColumnStats
+				}
+				entries := make([]strColEntry, 0, len(ep.strStats))
+				for name, st := range ep.strStats {
+					entries = append(entries, strColEntry{idx: uint32(colIdxMap[name]), st: st})
+				}
+				sort.Slice(entries, func(a, b int) bool { return entries[a].idx < entries[b].idx })
+				p.strColIndices = make([]uint32, len(entries))
+				p.strColStats = make([]ColumnGenerationStringColumnStats, len(entries))
+				for j, e := range entries {
+					p.strColIndices[j] = e.idx
+					p.strColStats[j] = e.st
+				}
+			}
+			parts[i] = p
 		}
-		if len(ep.intStats) > 0 {
-			type colEntry struct {
-				idx uint32
-				st  ColumnGenerationInt64ColumnStats
-			}
-			entries := make([]colEntry, 0, len(ep.intStats))
-			for name, st := range ep.intStats {
-				entries = append(entries, colEntry{idx: uint32(colIdxMap[name]), st: st})
-			}
-			sort.Slice(entries, func(a, b int) bool { return entries[a].idx < entries[b].idx })
-			p.intColIndices = make([]uint32, len(entries))
-			p.intColStats = make([]ColumnGenerationInt64ColumnStats, len(entries))
-			for j, e := range entries {
-				p.intColIndices[j] = e.idx
-				p.intColStats[j] = e.st
-			}
-		}
-		parts[i] = p
-	}
 
-	summary := &ColumnGenerationSummary{
-		ManifestGeneration:     view.Diagnostics.ManifestGeneration,
-		ActiveManifestChecksum: view.Diagnostics.ActiveManifestChecksum,
-		SchemaHash:             view.FullConfig.SchemaHash,
-		PartsDigest:            expectedDigest,
-		ColNames:               colNames,
-		Parts:                  parts,
+		s := &ColumnGenerationSummary{
+			Version:                columnGenerationSummaryVersion,
+			ManifestGeneration:     view.Diagnostics.ManifestGeneration,
+			ActiveManifestChecksum: view.Diagnostics.ActiveManifestChecksum,
+			SchemaHash:             view.FullConfig.SchemaHash,
+			PartsDigest:            expectedDigest,
+			ColNames:               colNames,
+			Parts:                  parts,
+		}
+		s.buildIndexes()
+		return s
 	}
-	summary.buildIndexes()
 
 	// Do not publish a summary that would exceed the reader's decoded-memory or
-	// wire limits; skip cleanly so readers fall back to the valid .tca assets
-	// instead of failing closed on an unreadable sidecar.
-	if columnGenerationSummaryDecodedBytes(summary) > columnGenerationSummaryMaxDecodedBytesLimit() {
-		return false, nil
+	// wire limits. If optional string stats push the combined summary over
+	// budget, retry once with integer stats only so integer fast paths are
+	// never crowded out.
+	includeStrStats := !dropStrStats.Load()
+	summary := buildSummary(includeStrStats)
+	var encoded []byte
+	if columnGenerationSummaryDecodedBytes(summary) > maxDecodedBytes {
+		err = errColumnGenerationSummaryExceedsBudget
+	} else {
+		encoded, err = encodeColumnGenerationSummary(summary)
 	}
-	encoded, err := encodeColumnGenerationSummary(summary)
+	if errors.Is(err, errColumnGenerationSummaryExceedsBudget) && includeStrStats {
+		summary = buildSummary(false)
+		if columnGenerationSummaryDecodedBytes(summary) <= maxDecodedBytes {
+			encoded, err = encodeColumnGenerationSummary(summary)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errColumnGenerationSummaryExceedsBudget) {
 			return false, nil
@@ -2624,26 +2980,33 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	return true, nil
 }
 
+type columnGenStringFieldSpec struct {
+	name     string
+	nullable bool
+}
+
 type extractedColumnGenPart struct {
 	ref              ColumnAssetRef
 	rows             int
 	granules         int
 	hasIntStats      bool
+	hasStrStats      bool
 	hasSortKeyBounds bool
 	sortKeyMin       int64
 	sortKeyMax       int64
 	intStats         map[string]ColumnGenerationInt64ColumnStats
+	strStats         map[string]ColumnGenerationStringColumnStats
 }
 
 // ============================================================================
-// Reader Fast Paths: Metadata Aggregates + Pre-Open Integer Zone Pruning
+// Reader Fast Paths: Metadata Aggregates + Pre-Open Int/String Zone Pruning
 // ============================================================================
 
-// columnGenerationPartSummaryMatchesNonStringZone evaluates non-string integer
-// ZonePredicates against one part's generation-summary int64 stats BEFORE
-// opening, statting, or mmapping the part's .tca file. Conservatively returns
-// true when stats are absent for any referenced column.
-func columnGenerationPartSummaryMatchesNonStringZone(
+// columnGenerationPartSummaryMatchesZone evaluates both integer and dictionary
+// string ZonePredicates against one part's verified generation-summary stats
+// BEFORE opening, statting, or mmapping the part's .tca file. Conservatively
+// returns true when stats are absent for any referenced column.
+func columnGenerationPartSummaryMatchesZone(
 	summary *ColumnGenerationSummary,
 	part *ColumnGenerationPartSummary,
 	fieldByName map[string]TypedStorageField,
@@ -2657,6 +3020,27 @@ func columnGenerationPartSummaryMatchesNonStringZone(
 	}
 	for _, pred := range preds {
 		if pred.IsString {
+			if pred.CaseInsensitive || pred.Op == ColumnZoneOpLike || pred.Op == ColumnZoneOpContainsAny {
+				continue
+			}
+			if !pred.Negated && pred.Op == ColumnZoneOpIn && len(pred.StrSet) == 0 {
+				return false
+			}
+			f, ok := fieldByName[pred.Column]
+			if !ok || !columnMetadataAggSupportsStringStats(f) {
+				continue
+			}
+			physName := f.Name
+			if physName == "" {
+				physName = f.Path
+			}
+			st, ok := summary.strColumn(part, physName)
+			if !ok {
+				continue
+			}
+			if !evalStringZoneMatchesMinMax(pred, f.Nullable, st.AllNull, st.HasNull, st.HasMinMax, st.Min, st.Max) {
+				return false
+			}
 			continue
 		}
 		if !pred.Negated && pred.Op == ColumnZoneOpIn && len(pred.IntSet) == 0 {
@@ -2689,16 +3073,38 @@ func columnGenerationPartSummaryMatchesNonStringZone(
 	return true
 }
 
-// applyPartTaskZoneSummaryFromGenSummary populates integer ORDER BY / Top-K
-// zone bounds directly from the verified generation summary without opening
-// the part's .tca file.
+// applyPartTaskZoneSummaryFromGenSummary populates integer or dictionary-string
+// ORDER BY / Top-K zone bounds directly from the verified generation summary
+// without opening the part's .tca file.
 func applyPartTaskZoneSummaryFromGenSummary(
 	task *projectedScanPartTask,
 	summary *ColumnGenerationSummary,
 	part *ColumnGenerationPartSummary,
 	colName string,
+	isString bool,
 ) bool {
-	if task == nil || summary == nil || part == nil || !part.HasIntStats {
+	if task == nil || summary == nil || part == nil {
+		return false
+	}
+	if isString {
+		if !part.HasStrStats {
+			return false
+		}
+		st, ok := summary.strColumn(part, colName)
+		if !ok {
+			return false
+		}
+		task.hasZoneStats = true
+		task.zoneIsString = true
+		task.zoneHasRange = st.HasMinMax
+		task.zoneAllNull = st.AllNull
+		task.zoneHasNull = st.HasNull
+		task.zoneMinStr = st.Min
+		task.zoneMaxStr = st.Max
+		task.zoneGranules = part.Granules
+		return true
+	}
+	if !part.HasIntStats {
 		return false
 	}
 	st, ok := summary.int64Column(part, colName)
@@ -2720,21 +3126,26 @@ func applyPartTaskZoneSummaryFromGenSummary(
 	return true
 }
 
-// evaluateMetadataAggregatesFromGenerationSummary answers global COUNT(*) and
-// int64-stats-backed metadata aggregates directly from the single verified
-// generation summary (0 .tca part opens or reads), preserving bit-for-bit
-// parity (including exact overflow / missing-stats ErrColumnQueryPlanUnsupported
-// semantics) with the per-part path in queryColumnMetadataAggregates.
+// evaluateMetadataAggregatesFromGenerationSummary answers global COUNT(*),
+// int64-stats-backed, and compact dictionary-string MIN/MAX metadata aggregates
+// directly from the single verified generation summary (0 .tca part opens or
+// reads), preserving bit-for-bit parity (including exact overflow / missing-stats
+// ErrColumnQueryPlanUnsupported semantics) with the per-part path in
+// queryColumnMetadataAggregates. Returns (res, false, nil) when any live part
+// lacks compact string stats for a requested string column (e.g. wide strings
+// > 64B or a legacy v1 sidecar) so the caller falls back cleanly to per-part reads.
 func evaluateMetadataAggregatesFromGenerationSummary(
 	ctx context.Context,
 	summary *ColumnGenerationSummary,
 	refs []ColumnAssetRef,
 	specs []ColumnMetadataAggSpec,
 	resolvedCols []string,
-) (ColumnMetadataAggResult, error) {
+	resolvedIsString []bool,
+	resolvedNullable []bool,
+) (ColumnMetadataAggResult, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return ColumnMetadataAggResult{}, err
+			return ColumnMetadataAggResult{}, false, err
 		}
 	}
 	type sumAcc struct {
@@ -2742,8 +3153,10 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 		sumBig *big.Int
 		hasMin bool
 		minVal int64
+		minStr string
 		hasMax bool
 		maxVal int64
+		maxStr string
 	}
 	accs := make([]sumAcc, len(specs))
 	specColIdx := make([]uint32, len(specs))
@@ -2766,12 +3179,12 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 	for _, ref := range refs {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return ColumnMetadataAggResult{}, err
+				return ColumnMetadataAggResult{}, false, err
 			}
 		}
 		part, ok := summary.partByRef(ref)
 		if !ok {
-			return ColumnMetadataAggResult{}, fmt.Errorf("%w: generation summary missing part gen=%d part_id=%d", ErrColumnQueryPlanUnsupported, ref.Generation, ref.PartID)
+			return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: generation summary missing part gen=%d part_id=%d", ErrColumnQueryPlanUnsupported, ref.Generation, ref.PartID)
 		}
 		totalRows += int64(part.Rows)
 		partsScanned++
@@ -2780,42 +3193,74 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 				accs[i].count += int64(part.Rows)
 				continue
 			}
+			isStr := i < len(resolvedIsString) && resolvedIsString[i]
+			if isStr {
+				if part.Rows == 0 {
+					continue
+				}
+				if !part.HasStrStats || !specHasColIdx[i] {
+					return ColumnMetadataAggResult{}, false, nil
+				}
+				st, ok := part.strColumnByIdx(specColIdx[i])
+				if !ok {
+					return ColumnMetadataAggResult{}, false, nil
+				}
+				if !st.HasMinMax {
+					isNullable := i < len(resolvedNullable) && resolvedNullable[i]
+					if !isNullable {
+						return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: missing string dictionary values for non-null column %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+					}
+					continue
+				}
+				if sp.Op == ColumnMetadataAggMin {
+					if !accs[i].hasMin || st.Min < accs[i].minStr {
+						accs[i].minStr = st.Min
+						accs[i].hasMin = true
+					}
+				} else {
+					if !accs[i].hasMax || st.Max > accs[i].maxStr {
+						accs[i].maxStr = st.Max
+						accs[i].hasMax = true
+					}
+				}
+				continue
+			}
 			if !part.HasIntStats {
-				return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing column stats section", ErrColumnQueryPlanUnsupported)
+				return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: missing column stats section", ErrColumnQueryPlanUnsupported)
 			}
 			if !specHasColIdx[i] {
-				return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing int64 column stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+				return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: missing int64 column stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 			}
 			st, ok := part.int64ColumnByIdx(specColIdx[i])
 			if !ok {
-				return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing int64 column stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+				return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: missing int64 column stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 			}
 			switch sp.Op {
 			case ColumnMetadataAggCount:
 				accs[i].count += int64(st.ValueCount)
 			case ColumnMetadataAggCountNonZero:
 				if !st.HasZeroCount {
-					return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing zero_count stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+					return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: missing zero_count stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 				}
 				if st.ValueCount < 0 || st.ZeroCount > uint64(st.ValueCount) {
-					return ColumnMetadataAggResult{}, fmt.Errorf("%w: invalid zero_count=%d value_count=%d for %q", ErrColumnQueryPlanUnsupported, st.ZeroCount, st.ValueCount, resolvedCols[i])
+					return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: invalid zero_count=%d value_count=%d for %q", ErrColumnQueryPlanUnsupported, st.ZeroCount, st.ValueCount, resolvedCols[i])
 				}
 				accs[i].count += int64(uint64(st.ValueCount) - st.ZeroCount)
 			case ColumnMetadataAggCountZero:
 				if !st.HasZeroCount {
-					return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing zero_count stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+					return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: missing zero_count stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 				}
 				if st.ValueCount < 0 || st.ZeroCount > uint64(st.ValueCount) {
-					return ColumnMetadataAggResult{}, fmt.Errorf("%w: invalid zero_count=%d value_count=%d for %q", ErrColumnQueryPlanUnsupported, st.ZeroCount, st.ValueCount, resolvedCols[i])
+					return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: invalid zero_count=%d value_count=%d for %q", ErrColumnQueryPlanUnsupported, st.ZeroCount, st.ValueCount, resolvedCols[i])
 				}
 				accs[i].count += int64(st.ZeroCount)
 			case ColumnMetadataAggSum, ColumnMetadataAggSumAddConst, ColumnMetadataAggSumSubConst, ColumnMetadataAggSumMulConst, ColumnMetadataAggAvg:
 				if !st.SumValid && !st.HasSum128 {
-					return ColumnMetadataAggResult{}, fmt.Errorf("%w: part int64 sum overflow for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+					return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: part int64 sum overflow for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 				}
 				if st.ValueCount > 0 && (sp.Op == ColumnMetadataAggSumAddConst || sp.Op == ColumnMetadataAggSumSubConst || sp.Op == ColumnMetadataAggSumMulConst) {
 					if !st.HasMinMax {
-						return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing min/max stats for affine sum on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+						return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: missing min/max stats for affine sum on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 					}
 					var overflows bool
 					switch sp.Op {
@@ -2827,7 +3272,7 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 						overflows = mulInt64Overflows(st.Min, sp.Const) || mulInt64Overflows(st.Max, sp.Const)
 					}
 					if overflows {
-						return ColumnMetadataAggResult{}, fmt.Errorf("%w: per-row affine overflow possible on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+						return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: per-row affine overflow possible on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 					}
 				}
 				accs[i].count += int64(st.ValueCount)
@@ -2839,7 +3284,7 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 			case ColumnMetadataAggMin:
 				if st.ValueCount > 0 {
 					if !st.HasMinMax {
-						return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing min/max stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+						return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: missing min/max stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 					}
 					if !accs[i].hasMin || st.Min < accs[i].minVal {
 						accs[i].minVal = st.Min
@@ -2849,7 +3294,7 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 			case ColumnMetadataAggMax:
 				if st.ValueCount > 0 {
 					if !st.HasMinMax {
-						return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing min/max stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+						return ColumnMetadataAggResult{}, false, fmt.Errorf("%w: missing min/max stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 					}
 					if !accs[i].hasMax || st.Max > accs[i].maxVal {
 						accs[i].maxVal = st.Max
@@ -2863,6 +3308,7 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 	out := make([]ColumnMetadataAggValue, len(specs))
 	for i, sp := range specs {
 		a := accs[i]
+		isStr := i < len(resolvedIsString) && resolvedIsString[i]
 		switch sp.Op {
 		case ColumnMetadataAggCountStar, ColumnMetadataAggCount, ColumnMetadataAggCountNonZero, ColumnMetadataAggCountZero:
 			out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.count}
@@ -2902,23 +3348,31 @@ func evaluateMetadataAggregatesFromGenerationSummary(
 			out[i] = ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: avg}
 		case ColumnMetadataAggMin:
 			if a.hasMin {
-				out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.minVal}
+				if isStr {
+					out[i] = ColumnMetadataAggValue{HasValue: true, IsString: true, String: a.minStr}
+				} else {
+					out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.minVal}
+				}
 			}
 		case ColumnMetadataAggMax:
 			if a.hasMax {
-				out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.maxVal}
+				if isStr {
+					out[i] = ColumnMetadataAggValue{HasValue: true, IsString: true, String: a.maxStr}
+				} else {
+					out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.maxVal}
+				}
 			}
 		}
 	}
 
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return ColumnMetadataAggResult{}, err
+			return ColumnMetadataAggResult{}, false, err
 		}
 	}
 	return ColumnMetadataAggResult{
 		Values:       out,
 		RowsExamined: totalRows,
 		PartsScanned: partsScanned,
-	}, nil
+	}, true, nil
 }

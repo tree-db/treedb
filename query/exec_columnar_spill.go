@@ -168,14 +168,11 @@ func releaseRadixSpillChunkBatchShell(b *radixSpillChunkBatch) {
 }
 
 type radixSpillChunkShard struct {
-	count         atomic.Int32
 	approxBatches atomic.Int32
-	_             [120]byte // isolate hot atomic counters on their own 128B cache line
-	mu            sync.Mutex
-	cur           *radixSpillChunkBatch
-	_             [64]byte // isolate mu/cur from batchPool & next shard
-	batchPool     sync.Pool
-	_             [64]byte
+	pubGen        atomic.Uint64
+	_             [112]byte // isolate hot atomic counters on their own 128B cache line
+	batchPool     sync.Pool // *radixSpillChunkBatch (100% GC-reclaimable; 0 strongly retained global bytes)
+	_             [64]byte  // isolate sync.Pool from next shard
 }
 
 type radixSpillChunkPool struct {
@@ -194,128 +191,72 @@ func (p *radixSpillChunkPool) markNonEmpty(sh uint) {
 }
 
 func (p *radixSpillChunkPool) maybeClearEmpty(sh uint, s *radixSpillChunkShard) {
-	if s.count.Load() == 0 && s.approxBatches.Load() <= 0 {
+	if s.approxBatches.Load() <= 0 {
 		bit := uint64(1) << sh
 		if p.nonEmptyMask.Load()&bit != 0 {
 			p.nonEmptyMask.And(^bit)
+			// Dekker recheck: if a concurrent producer published a batch before
+			// our clear landed, restore the bit so stealers never miss it.
+			if s.approxBatches.Load() > 0 {
+				p.nonEmptyMask.Or(bit)
+			}
 		}
 	}
 }
 
-// tryPopFromShard pops one chunk from shard sh (refilling from its GC-reclaimable
-// batchPool if needed). Never holds s.mu across sync.Pool operations.
-// When installOn != nil and a batch is pulled from batchPool, the remaining
-// chunks of that batch are installed on installOn so future acquires on the
-// caller's own shard hit locally with zero stealing.
-func (p *radixSpillChunkPool) tryPopFromShard(sh uint, installSh uint) ([]byte, bool) {
+func (p *radixSpillChunkPool) publishBatch(sh uint, b *radixSpillChunkBatch) {
 	s := &p.shards[sh]
-	if s.count.Load() > 0 {
-		s.mu.Lock()
-		if b := s.cur; b != nil && b.n > 0 {
-			b.n--
-			ch := b.items[b.n]
-			b.items[b.n] = nil
-			rem := b.n
-			if rem == 0 {
-				s.cur = nil
-				s.count.Store(0)
-				s.mu.Unlock()
-				releaseRadixSpillChunkBatchShell(b)
-				p.maybeClearEmpty(sh, s)
-				return ch[:0:p.slabCap], true
-			}
-			if sh != installSh {
-				// Stealing from another shard: migrate the entire remaining tail
-				// batch onto installSh so the next rem acquires stay shard-local.
-				s.cur = nil
-				s.count.Store(0)
-				s.mu.Unlock()
-				p.maybeClearEmpty(sh, s)
-				dst := &p.shards[installSh]
-				dst.mu.Lock()
-				if dst.cur == nil || dst.cur.n == 0 {
-					old := dst.cur
-					dst.cur = b
-					dst.count.Store(int32(b.n))
-					dst.mu.Unlock()
-					if old != nil {
-						releaseRadixSpillChunkBatchShell(old)
-					}
-					p.markNonEmpty(installSh)
-				} else {
-					dst.mu.Unlock()
-					dst.batchPool.Put(b)
-					dst.approxBatches.Add(1)
-					p.markNonEmpty(installSh)
-				}
-				return ch[:0:p.slabCap], true
-			}
-			s.count.Store(int32(rem))
-			s.mu.Unlock()
-			return ch[:0:p.slabCap], true
-		}
-		s.mu.Unlock()
+	s.batchPool.Put(b)
+	s.pubGen.Add(1)
+	s.approxBatches.Add(1)
+	p.markNonEmpty(sh)
+}
+
+func (p *radixSpillChunkPool) tryPopBatchFromShard(sh uint) *radixSpillChunkBatch {
+	s := &p.shards[sh]
+	if s.approxBatches.Load() <= 0 {
+		p.maybeClearEmpty(sh, s)
+		return nil
 	}
-	if s.approxBatches.Load() > 0 {
-		if s.approxBatches.Add(-1) >= 0 {
-			if v := s.batchPool.Get(); v != nil {
-				b := v.(*radixSpillChunkBatch)
-				if b.n > 0 {
-					b.n--
-					ch := b.items[b.n]
-					b.items[b.n] = nil
-					if b.n > 0 {
-						dst := &p.shards[installSh]
-						dst.mu.Lock()
-						if dst.cur == nil || dst.cur.n == 0 {
-							old := dst.cur
-							dst.cur = b
-							dst.count.Store(int32(b.n))
-							dst.mu.Unlock()
-							if old != nil {
-								releaseRadixSpillChunkBatchShell(old)
-							}
-							p.markNonEmpty(installSh)
-						} else {
-							dst.mu.Unlock()
-							dst.batchPool.Put(b)
-							dst.approxBatches.Add(1)
-							p.markNonEmpty(installSh)
-						}
-					} else {
-						releaseRadixSpillChunkBatchShell(b)
-					}
-					p.maybeClearEmpty(sh, s)
-					return ch[:0:p.slabCap], true
-				}
-				releaseRadixSpillChunkBatchShell(b)
-			} else {
-				// GC cleared batchPool (or concurrent miss): reset approxBatches
-				// so subsequent callers skip sync.Pool.getSlow() until new Puts.
-				s.approxBatches.Store(0)
+	gen := s.pubGen.Load()
+	if s.approxBatches.Add(-1) < 0 {
+		// Undo failed decrement without clobbering concurrent producer increments.
+		s.approxBatches.Add(1)
+		p.maybeClearEmpty(sh, s)
+		return nil
+	}
+	v := s.batchPool.Get()
+	if v == nil {
+		// GC cleared batchPool: only reset approxBatches to 0 if pubGen is
+		// unchanged so a concurrent producer's publication is never erased.
+		for cur := s.approxBatches.Load(); cur > 0 && s.pubGen.Load() == gen; cur = s.approxBatches.Load() {
+			if s.approxBatches.CompareAndSwap(cur, 0) {
+				break
 			}
-		} else {
-			s.approxBatches.Store(0)
 		}
 		p.maybeClearEmpty(sh, s)
+		return nil
 	}
-	return nil, false
+	p.maybeClearEmpty(sh, s)
+	b := v.(*radixSpillChunkBatch)
+	if b.n <= 0 {
+		releaseRadixSpillChunkBatchShell(b)
+		return nil
+	}
+	return b
 }
 
-func (p *radixSpillChunkPool) get(shardID int) []byte {
+func (p *radixSpillChunkPool) getBatch(shardID int) *radixSpillChunkBatch {
 	sh := uint(shardID) & radixSpillChunkPoolShardMask
-	if ch, ok := p.tryPopFromShard(sh, sh); ok {
-		return ch
+	if b := p.tryPopBatchFromShard(sh); b != nil {
+		return b
 	}
 	// Fast empty path: 1 uncontended atomic load (~1 ns), zero lock and zero
-	// 192-P sync.Pool.getSlow() scan when no shard has warm chunks.
+	// 192-P sync.Pool.getSlow() scan when no shard has warm batches.
 	mask := p.nonEmptyMask.Load()
 	if mask == 0 {
-		return make([]byte, 0, p.slabCap)
+		return nil
 	}
-	// Probe up to 8 non-empty neighbor shards (e.g., when Phase 2 released
-	// across 64 shards but Phase 1 has fewer than 64 workers) and migrate a
-	// whole batch onto our own shard sh on hit.
 	rot := bits.RotateLeft64(mask, -int(sh))
 	for tries := 0; tries < 8 && rot != 0; tries++ {
 		tz := uint(bits.TrailingZeros64(rot))
@@ -324,49 +265,54 @@ func (p *radixSpillChunkPool) get(shardID int) []byte {
 		if other == sh {
 			continue
 		}
-		if ch, ok := p.tryPopFromShard(other, sh); ok {
-			return ch
+		if b := p.tryPopBatchFromShard(other); b != nil {
+			return b
 		}
 	}
-	return make([]byte, 0, p.slabCap)
+	return nil
+}
+
+func (p *radixSpillChunkPool) get(shardID int) []byte {
+	b := p.getBatch(shardID)
+	if b == nil {
+		return make([]byte, 0, p.slabCap)
+	}
+	b.n--
+	ch := b.items[b.n]
+	b.items[b.n] = nil
+	if b.n > 0 {
+		p.publishBatch(uint(shardID)&radixSpillChunkPoolShardMask, b)
+	} else {
+		releaseRadixSpillChunkBatchShell(b)
+	}
+	return ch[:0:p.slabCap]
 }
 
 func (p *radixSpillChunkPool) put(ch []byte, shardID int) {
 	sh := uint(shardID) & radixSpillChunkPoolShardMask
-	s := &p.shards[sh]
-	ch = ch[:0:p.slabCap]
-	var full *radixSpillChunkBatch
-	s.mu.Lock()
-	b := s.cur
+	b := acquireRadixSpillChunkBatchShell()
+	b.items[0] = ch[:0:p.slabCap]
+	b.n = 1
+	p.publishBatch(sh, b)
+}
+
+func (p *radixSpillChunkPool) putBatchStruct(b *radixSpillChunkBatch, shardID int) {
 	if b == nil {
-		b = acquireRadixSpillChunkBatchShell()
-		s.cur = b
+		return
 	}
-	b.items[b.n] = ch
-	b.n++
-	if b.n >= p.batchLen {
-		full = b
-		s.cur = nil
-		s.count.Store(0)
-	} else {
-		s.count.Store(int32(b.n))
+	if b.n <= 0 {
+		releaseRadixSpillChunkBatchShell(b)
+		return
 	}
-	s.mu.Unlock()
-	if full != nil {
-		s.batchPool.Put(full)
-		s.approxBatches.Add(1)
-	}
-	p.markNonEmpty(sh)
+	p.publishBatch(uint(shardID)&radixSpillChunkPoolShardMask, b)
 }
 
 func (p *radixSpillChunkPool) putBatch(chunks [][]byte, shardID int) {
 	sh := uint(shardID) & radixSpillChunkPoolShardMask
-	s := &p.shards[sh]
 	batchLen := p.batchLen
-	// Assemble full batches lock-free and push directly to s.batchPool, taking
-	// s.mu at most once for the < batchLen remainder.
+	// Assemble full batches AND final remainder lock-free and publish straight
+	// to GC-reclaimable sync.Pool (zero mutexes, zero strongly retained tails).
 	var cur *radixSpillChunkBatch
-	pushedAny := false
 	for _, ch := range chunks {
 		if cap(ch) != p.slabCap {
 			continue
@@ -377,51 +323,16 @@ func (p *radixSpillChunkPool) putBatch(chunks [][]byte, shardID int) {
 		cur.items[cur.n] = ch[:0:p.slabCap]
 		cur.n++
 		if cur.n >= batchLen {
-			s.batchPool.Put(cur)
-			s.approxBatches.Add(1)
-			pushedAny = true
+			p.publishBatch(sh, cur)
 			cur = nil
 		}
 	}
-	if cur != nil && cur.n > 0 {
-		var full *radixSpillChunkBatch
-		s.mu.Lock()
-		b := s.cur
-		if b == nil {
-			s.cur = cur
-			s.count.Store(int32(cur.n))
-			cur = nil
+	if cur != nil {
+		if cur.n > 0 {
+			p.publishBatch(sh, cur)
 		} else {
-			for i := 0; i < cur.n; i++ {
-				b.items[b.n] = cur.items[i]
-				cur.items[i] = nil
-				b.n++
-				if b.n >= batchLen {
-					full = b
-					b = acquireRadixSpillChunkBatchShell()
-					s.cur = b
-				}
-			}
-			if b.n == 0 {
-				s.cur = nil
-				s.count.Store(0)
-				releaseRadixSpillChunkBatchShell(b)
-			} else {
-				s.count.Store(int32(b.n))
-			}
-		}
-		s.mu.Unlock()
-		if cur != nil {
 			releaseRadixSpillChunkBatchShell(cur)
 		}
-		if full != nil {
-			s.batchPool.Put(full)
-			s.approxBatches.Add(1)
-		}
-		pushedAny = true
-	}
-	if pushedAny {
-		p.markNonEmpty(sh)
 	}
 }
 
@@ -431,6 +342,39 @@ var (
 	radixSpillChunk16KPool = radixSpillChunkPool{slabCap: radixMemSlabMedBytes, batchLen: radixSpillChunk16KBatchLen}
 	radixSpillChunk64KPool = radixSpillChunkPool{slabCap: radixMemSlabBytes, batchLen: radixSpillChunk64KBatchLen}
 )
+
+func acquireRadixSpillChunkBatchShard(slabCap, shardID int) *radixSpillChunkBatch {
+	switch slabCap {
+	case radixMemSlabTinyBytes:
+		return radixSpillChunk4KPool.getBatch(shardID)
+	case radixMemSlabSmallBytes:
+		return radixSpillChunk8KPool.getBatch(shardID)
+	case radixMemSlabMedBytes:
+		return radixSpillChunk16KPool.getBatch(shardID)
+	case radixMemSlabBytes:
+		return radixSpillChunk64KPool.getBatch(shardID)
+	}
+	return nil
+}
+
+func releaseRadixSpillChunkBatchShard(slabCap int, b *radixSpillChunkBatch, shardID int) {
+	if b == nil {
+		return
+	}
+	switch slabCap {
+	case radixMemSlabTinyBytes:
+		radixSpillChunk4KPool.putBatchStruct(b, shardID)
+	case radixMemSlabSmallBytes:
+		radixSpillChunk8KPool.putBatchStruct(b, shardID)
+	case radixMemSlabMedBytes:
+		radixSpillChunk16KPool.putBatchStruct(b, shardID)
+	case radixMemSlabBytes:
+		radixSpillChunk64KPool.putBatchStruct(b, shardID)
+	default:
+		clear(b.items[:b.n])
+		releaseRadixSpillChunkBatchShell(b)
+	}
+}
 
 func acquireRadixSpillChunk(slabCap int) []byte {
 	return acquireRadixSpillChunkShard(slabCap, 0)
@@ -533,6 +477,11 @@ type radixPartition struct {
 
 const radixPhase1FastBudgetMinCap = 32 << 20 // 32 MiB minimum effective cap to enable lock-free headroom fast path
 
+type radixPhase1CreditSlot struct {
+	credit atomic.Int64
+	_      [120]byte // 128B cache-line padded: zero false sharing across workers
+}
+
 // radixSpillStore manages P hash-disjoint partitions of packed binary tuples
 // with bounded in-memory buffering and automatic disk spilling under os.TempDir().
 //
@@ -549,6 +498,7 @@ type radixSpillStore struct {
 	phase1Cap           int64
 	phase1ExtraMem      *atomic.Int64
 	phase1StrictMode    atomic.Bool
+	phase1Credits       []radixPhase1CreditSlot
 
 	_            [64]byte // isolate hot liveMemBytes atomic from read-mostly fields & phase1BudgetMu
 	liveMemBytes atomic.Int64
@@ -1414,18 +1364,63 @@ func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64
 	return s.AppendOwnedChunkTransfer(partIdx, chunk, rows, 0)
 }
 
-// releasePhase1MemCredit refunds any unused pre-reserved worker memory credit
-// back to liveMemBytes and wakes Phase-1 budget waiters.
-func (s *radixSpillStore) releasePhase1MemCredit(credit *int64) {
-	if s == nil || credit == nil || *credit <= 0 {
+// initPhase1Credits pre-allocates cache-line-padded reclaimable credit slots
+// for up to numWorkers Phase-1 workers so idle/finished worker credits can be
+// reclaimed synchronously under eviction or oversized-record admission pressure.
+func (s *radixSpillStore) initPhase1Credits(numWorkers int) {
+	if s == nil || numWorkers <= 0 {
 		return
 	}
-	rem := *credit
-	*credit = 0
+	s.phase1Credits = make([]radixPhase1CreditSlot, numWorkers)
+}
+
+func (s *radixSpillStore) phase1CreditSlot(workerID int) *radixPhase1CreditSlot {
+	if s == nil || workerID < 0 || workerID >= len(s.phase1Credits) {
+		return nil
+	}
+	return &s.phase1Credits[workerID]
+}
+
+// releasePhase1MemCreditSlot refunds any unused pre-reserved credit from slot
+// back to liveMemBytes and wakes Phase-1 budget waiters.
+func (s *radixSpillStore) releasePhase1MemCreditSlot(slot *radixPhase1CreditSlot) int64 {
+	if s == nil || slot == nil {
+		return 0
+	}
+	rem := slot.credit.Swap(0)
+	if rem <= 0 {
+		return 0
+	}
 	s.liveMemBytes.Add(-rem)
 	if s.phase1Cap > 0 {
 		s.broadcastPhase1Budget()
 	}
+	return rem
+}
+
+// reclaimPhase1Credits latches phase1StrictMode and reclaims all unused
+// pre-reserved worker credits back to liveMemBytes. Dekker ordering between
+// (phase1StrictMode.Store(true) -> slot.credit.Swap(0)) here and
+// (slot.credit.Add(rem) -> phase1StrictMode.Load()) in refill guarantees no
+// idle credit can survive reclaim under oversized-record or eviction pressure.
+func (s *radixSpillStore) reclaimPhase1Credits() int64 {
+	if s == nil || len(s.phase1Credits) == 0 {
+		return 0
+	}
+	s.phase1StrictMode.Store(true)
+	var total int64
+	for i := range s.phase1Credits {
+		if r := s.phase1Credits[i].credit.Swap(0); r > 0 {
+			total += r
+		}
+	}
+	if total > 0 {
+		s.liveMemBytes.Add(-total)
+		if s.phase1Cap > 0 {
+			s.broadcastPhase1Budget()
+		}
+	}
+	return total
 }
 
 // AppendOwnedChunkTransfer behaves like AppendOwnedChunk while atomically
@@ -1437,17 +1432,17 @@ func (s *radixSpillStore) AppendOwnedChunkTransfer(partIdx int, chunk []byte, ro
 }
 
 // AppendOwnedChunkTransferWithCredit behaves like AppendOwnedChunkTransfer while
-// optionally consuming/refilling a worker-local pre-reserved memory credit
-// (credit, refilled in creditQuantum batches via tryReservePhase1MemFast) so
+// optionally consuming/refilling a worker-local reclaimable credit slot
+// (creditSlot, refilled in creditQuantum batches via tryReservePhase1MemFast) so
 // high-core Phase-1 scatters avoid hammering s.liveMemBytes on every chunk.
-// Invariant: every byte in *credit is already reserved in s.liveMemBytes, so
-// live resident chunks never exceed phase1Cap - phase1ExtraMem.
+// Invariant: every byte in creditSlot.credit is already reserved in s.liveMemBytes
+// and synchronously reclaimable via reclaimPhase1Credits().
 func (s *radixSpillStore) AppendOwnedChunkTransferWithCredit(
 	partIdx int,
 	chunk []byte,
 	rows int64,
 	releaseExtra int64,
-	credit *int64,
+	creditSlot *radixPhase1CreditSlot,
 	creditQuantum int64,
 	pendingLive *int64,
 ) error {
@@ -1504,38 +1499,54 @@ func (s *radixSpillStore) AppendOwnedChunkTransferWithCredit(
 	addedMem := int64(cap(chunk))
 	if s.phase1Cap > 0 {
 		// Fast worker-local credit path: when releaseExtra == 0 and strict mode
-		// is not active, consume from already-reserved *credit (0 atomics!) or
-		// refill in a single creditQuantum batch.
+		// is not active, consume from already-reserved creditSlot (unshared 128B
+		// cache line!) or refill in a single creditQuantum batch.
 		needBroadcastCredit := false
-		if releaseExtra <= 0 && credit != nil {
+		if releaseExtra <= 0 && creditSlot != nil {
 			if !s.phase1StrictMode.Load() {
-				if *credit >= addedMem {
-					*credit -= addedMem
-					p.appendChunkLocked(chunk)
-					p.memBytes += addedMem
-					p.memBytesAtomic.Store(p.memBytes)
-					p.mu.Unlock()
-					return nil
+				for cur := creditSlot.credit.Load(); cur >= addedMem; cur = creditSlot.credit.Load() {
+					if creditSlot.credit.CompareAndSwap(cur, cur-addedMem) {
+						p.appendChunkLocked(chunk)
+						p.memBytes += addedMem
+						p.memBytesAtomic.Store(p.memBytes)
+						p.mu.Unlock()
+						return nil
+					}
 				}
 				if creditQuantum >= addedMem {
-					needRefill := creditQuantum - *credit
+					curCredit := creditSlot.credit.Load()
+					needRefill := creditQuantum - curCredit
 					if needRefill < addedMem {
 						needRefill = addedMem
 					}
 					if ok, live, handled := s.tryReservePhase1MemFast(needRefill); handled && ok {
 						if s.spillTrigger <= 0 || live <= s.spillTrigger {
-							*credit += needRefill - addedMem
+							rem := needRefill - addedMem
+							if rem > 0 {
+								creditSlot.credit.Add(rem)
+								// Dekker recheck against concurrent reclaimPhase1Credits():
+								// if strict mode latched before or after Add(rem),
+								// immediately refund our slot so zero idle credit survives.
+								if s.phase1StrictMode.Load() {
+									if r := creditSlot.credit.Swap(0); r > 0 {
+										s.liveMemBytes.Add(-r)
+										needBroadcastCredit = true
+									}
+								}
+							}
 							p.appendChunkLocked(chunk)
 							p.memBytes += addedMem
 							p.memBytesAtomic.Store(p.memBytes)
 							p.mu.Unlock()
+							if needBroadcastCredit {
+								s.broadcastPhase1Budget()
+							}
 							return nil
 						}
 						// Crossed spillTrigger on refill: keep only addedMem
 						// charged for this chunk and refund remaining credit
 						// immediately before evicting.
-						refund := *credit + needRefill - addedMem
-						*credit = 0
+						refund := creditSlot.credit.Swap(0) + (needRefill - addedMem)
 						if refund > 0 {
 							live = s.liveMemBytes.Add(-refund)
 							needBroadcastCredit = true
@@ -1558,17 +1569,15 @@ func (s *radixSpillStore) AppendOwnedChunkTransferWithCredit(
 			}
 			// Approaching cap or strict mode latched: refund any leftover worker
 			// credit before falling through to exact admission / eviction.
-			if *credit > 0 {
-				rem := *credit
-				*credit = 0
+			if rem := creditSlot.credit.Swap(0); rem > 0 {
 				s.liveMemBytes.Add(-rem)
 				needBroadcastCredit = true
 			}
-		} else if credit != nil && *credit > 0 {
-			rem := *credit
-			*credit = 0
-			s.liveMemBytes.Add(-rem)
-			needBroadcastCredit = true
+		} else if creditSlot != nil {
+			if rem := creditSlot.credit.Swap(0); rem > 0 {
+				s.liveMemBytes.Add(-rem)
+				needBroadcastCredit = true
+			}
 		}
 
 		reserved, live := s.tryTransferExtraToPhase1MemLive(releaseExtra, addedMem)
@@ -1714,11 +1723,19 @@ func (s *radixSpillStore) evictToTarget(targetBytes int64) error {
 			}
 		}
 		if bestIdx < 0 || bestBytes == 0 {
+			// Reclaim any idle pre-reserved worker credits first (free RAM,
+			// no disk I/O) before flushing open spill-writer buffers.
+			reclaimedAny := false
+			if s.reclaimPhase1Credits() > 0 {
+				if s.liveMemBytes.Load() <= targetBytes {
+					return nil
+				}
+				reclaimedAny = true
+			}
 			// No in-memory partition chunks remain, but liveMemBytes may still
 			// hold open spill-writer bufio buffers. Flush and drop writer
 			// buffers (keeping spillFile open for unbuffered appends) until
 			// liveMemBytes <= targetBytes or no writer buffers remain.
-			reclaimedAny := false
 			for i := range s.parts {
 				if s.liveMemBytes.Load() <= targetBytes {
 					return nil
@@ -1893,6 +1910,7 @@ func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string, targetBy
 // workers can read each spilled partition independently without holding FDs
 // open across all P partitions simultaneously.
 func (s *radixSpillStore) SealForRead() error {
+	s.reclaimPhase1Credits()
 	for i := range s.parts {
 		p := &s.parts[i]
 		p.mu.Lock()

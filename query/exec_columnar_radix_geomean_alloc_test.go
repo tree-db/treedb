@@ -870,8 +870,8 @@ func TestRadixQ33_ShardedSpillChunkPoolBoundsAndConcurrency(t *testing.T) {
 				t.Fatalf("releaseRadixSpillChunksShard did not nil element %d", i)
 			}
 		}
-		if got := tc.pool.shards[releaseShard].count.Load(); got >= tc.batchLen {
-			t.Fatalf("slabCap=%d local shard tail=%d must stay < batchLen=%d", tc.slabCap, got, tc.batchLen)
+		if got := tc.pool.shards[releaseShard].approxBatches.Load(); got <= 0 {
+			t.Fatalf("slabCap=%d expected published batches > 0 on shard %d, got %d", tc.slabCap, releaseShard, got)
 		}
 		// Acquiring from a different shard must succeed cleanly via nonEmptyMask stealing.
 		got := acquireRadixSpillChunkShard(tc.slabCap, acquireShard)
@@ -916,6 +916,7 @@ func TestRadixQ33_Phase1MemCreditZeroOvershootAndRefund(t *testing.T) {
 		store.setPhase1SharedBudget(&extraMem, phase1Cap)
 
 		const workers = 16
+		store.initPhase1Credits(workers)
 		var wg sync.WaitGroup
 		var maxObserved atomic.Int64
 		var errOnce sync.Once
@@ -927,15 +928,16 @@ func TestRadixQ33_Phase1MemCreditZeroOvershootAndRefund(t *testing.T) {
 				w := &radixPhase1Worker{
 					workerID:            id,
 					creditStore:         store,
+					creditSlot:          store.phase1CreditSlot(id),
 					phase1CreditQuantum: quantum,
 				}
 				defer w.release()
 				for i := 0; i < 120; i++ {
 					partIdx := (id*17 + i) & (numParts - 1)
-					ch := acquireRadixSpillChunkShard(radixMemSlabBytes, id)
+					ch := w.acquireChunk(radixMemSlabBytes)
 					ch = ch[:radixMemSlabBytes]
 					ch[0] = byte(id)
-					if err := store.AppendOwnedChunkTransferWithCredit(partIdx, ch, 1, 0, &w.phase1MemCredit, w.phase1CreditQuantum, &w.phase1PendingLive); err != nil {
+					if err := store.AppendOwnedChunkTransferWithCredit(partIdx, ch, 1, 0, w.creditSlot, w.phase1CreditQuantum, &w.phase1PendingLive); err != nil {
 						errOnce.Do(func() { firstErr = err })
 						return
 					}
@@ -953,10 +955,11 @@ func TestRadixQ33_Phase1MemCreditZeroOvershootAndRefund(t *testing.T) {
 						return
 					}
 				}
+				w.releaseFreeChunkBatch()
 				w.flushPhase1MemAccounting()
-				if w.phase1MemCredit != 0 || w.phase1PendingLive != 0 {
+				if w.creditSlot.credit.Load() != 0 || w.phase1PendingLive != 0 {
 					errOnce.Do(func() {
-						firstErr = fmt.Errorf("worker %d leftover credit=%d pending=%d", id, w.phase1MemCredit, w.phase1PendingLive)
+						firstErr = fmt.Errorf("worker %d leftover credit=%d pending=%d", id, w.creditSlot.credit.Load(), w.phase1PendingLive)
 					})
 				}
 			}(wi)
@@ -977,6 +980,64 @@ func TestRadixQ33_Phase1MemCreditZeroOvershootAndRefund(t *testing.T) {
 		}
 	})
 
+	t.Run("IdlePeerCreditReclaimedByReserveOversizeBufWithoutStall", func(t *testing.T) {
+		// Regression test for P1: Worker 0 finishes scanning while still holding
+		// idle pre-reserved credit (cannot flush/release until ScanParallel
+		// finishes). Worker 1 needs an oversized-record reservation that only
+		// fits after reclaiming Worker 0's idle credit. Must succeed cleanly
+		// without spinning or stalling.
+		const phase1Cap = int64(64 << 20)
+		const quantum = int64(2 << 20)
+		store := newRadixSpillStore(8, 128<<20, t.TempDir())
+		defer store.Close()
+		var extraMem atomic.Int64
+		store.setPhase1SharedBudget(&extraMem, phase1Cap)
+		store.initPhase1Credits(2)
+
+		w0 := &radixPhase1Worker{
+			workerID:            0,
+			creditStore:         store,
+			creditSlot:          store.phase1CreditSlot(0),
+			phase1CreditQuantum: quantum,
+		}
+		defer w0.release()
+		// Worker 0 appends one 8 KiB chunk, pre-reserving ~2 MiB idle credit,
+		// then stops scanning without calling flushPhase1MemAccounting().
+		ch := w0.acquireChunk(radixMemSlabSmallBytes)
+		ch = ch[:radixMemSlabSmallBytes]
+		if err := store.AppendOwnedChunkTransferWithCredit(0, ch, 1, 0, w0.creditSlot, w0.phase1CreditQuantum, &w0.phase1PendingLive); err != nil {
+			t.Fatalf("w0 append: %v", err)
+		}
+		if got := w0.creditSlot.credit.Load(); got <= 0 {
+			t.Fatalf("expected w0 to hold idle pre-reserved credit > 0, got %d", got)
+		}
+
+		// Worker 1 requests 63.5 MiB oversized buffer (> phase1Cap - 2 MiB idle credit).
+		w1 := &radixPhase1Worker{
+			workerID:            1,
+			creditStore:         store,
+			creditSlot:          store.phase1CreditSlot(1),
+			phase1CreditQuantum: quantum,
+			ctx:                 context.Background(),
+			bufs:                make([][]byte, 8),
+			counts:              make([]int64, 8),
+			oversizeMem:         &extraMem,
+			oversizeCap:         phase1Cap,
+		}
+		defer w1.release()
+		const need = (63 << 20) + (512 << 10)
+		if err := w1.reserveOversizeBuf(1, need, store); err != nil {
+			t.Fatalf("w1.reserveOversizeBuf failed despite reclaimable idle peer credit: %v", err)
+		}
+		if rem := w0.creditSlot.credit.Load(); rem != 0 {
+			t.Fatalf("expected w0 idle credit reclaimed to 0, got %d", rem)
+		}
+		if !store.phase1StrictMode.Load() {
+			t.Fatalf("expected phase1StrictMode latched after reclaim")
+		}
+		w1.releaseOversizePart(1)
+	})
+
 	t.Run("UnboundedPendingLiveAndReleaseRefundOnCancel", func(t *testing.T) {
 		store := newRadixSpillStore(8, 0, t.TempDir())
 		defer store.Close()
@@ -986,9 +1047,9 @@ func TestRadixQ33_Phase1MemCreditZeroOvershootAndRefund(t *testing.T) {
 			phase1CreditQuantum: 2 << 20,
 		}
 		for i := 0; i < 5; i++ {
-			ch := acquireRadixSpillChunkShard(radixMemSlabSmallBytes, 3)
+			ch := w.acquireChunk(radixMemSlabSmallBytes)
 			ch = ch[:radixMemSlabSmallBytes]
-			if err := store.AppendOwnedChunkTransferWithCredit(i, ch, 1, 0, &w.phase1MemCredit, w.phase1CreditQuantum, &w.phase1PendingLive); err != nil {
+			if err := store.AppendOwnedChunkTransferWithCredit(i, ch, 1, 0, w.creditSlot, w.phase1CreditQuantum, &w.phase1PendingLive); err != nil {
 				t.Fatalf("append %d: %v", i, err)
 			}
 		}
@@ -1090,19 +1151,27 @@ func BenchmarkRadixQ33_192cContention_AB(b *testing.B) {
 			store := newRadixSpillStore(numParts, 1<<30, "")
 			var extraMem atomic.Int64
 			store.setPhase1SharedBudget(&extraMem, phase1Cap)
+			store.initPhase1Credits(goroutines)
 			var wg sync.WaitGroup
 			for g := 0; g < goroutines; g++ {
 				wg.Add(1)
 				go func(id int) {
 					defer wg.Done()
-					var credit int64
-					var pending int64
-					defer store.releasePhase1MemCredit(&credit)
+					w := radixPhase1Worker{
+						workerID:            id,
+						creditStore:         store,
+						creditSlot:          store.phase1CreditSlot(id),
+						phase1CreditQuantum: 2 << 20,
+					}
+					defer func() {
+						w.releaseFreeChunkBatch()
+						w.flushPhase1MemAccounting()
+					}()
 					for c := 0; c < chunksPerWorker; c++ {
 						partIdx := (id*31 + c*7) & (numParts - 1)
-						ch := acquireRadixSpillChunkShard(radixMemSlabSmallBytes, id)
+						ch := w.acquireChunk(radixMemSlabSmallBytes)
 						ch = ch[:radixMemSlabSmallBytes]
-						if err := store.AppendOwnedChunkTransferWithCredit(partIdx, ch, 200, 0, &credit, 2<<20, &pending); err != nil {
+						if err := store.AppendOwnedChunkTransferWithCredit(partIdx, ch, 200, 0, w.creditSlot, w.phase1CreditQuantum, &w.phase1PendingLive); err != nil {
 							b.Errorf("append: %v", err)
 							return
 						}

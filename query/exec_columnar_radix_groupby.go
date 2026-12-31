@@ -3096,9 +3096,11 @@ type radixPhase1Worker struct {
 
 	workerID            int
 	creditStore         *radixSpillStore
-	phase1MemCredit     int64 // pre-reserved bytes already counted in creditStore.liveMemBytes (worker-local)
-	phase1PendingLive   int64 // batched liveMemBytes delta for unbounded (phase1Cap==0 && spillTrigger==0) stores
-	phase1CreditQuantum int64 // batch refill quantum (0 = disabled)
+	creditSlot          *radixPhase1CreditSlot // reclaimable pre-reserved credit slot in creditStore.phase1Credits
+	phase1PendingLive   int64                  // batched liveMemBytes delta for unbounded (phase1Cap==0 && spillTrigger==0) stores
+	phase1CreditQuantum int64                  // batch refill quantum (0 = disabled)
+	freeChunkBatch      *radixSpillChunkBatch  // query-scoped single active chunk batch (returned to GC-reclaimable sync.Pool on flush/release)
+	freeChunkBatchCap   int
 
 	ctx            context.Context
 	phase1Store    *radixSpillStore
@@ -3108,12 +3110,60 @@ type radixPhase1Worker struct {
 	onBudgetWait   func() // optional test hook invoked under store.phase1BudgetMu right before Cond.Wait
 }
 
+func (w *radixPhase1Worker) acquireChunk(slabCap int) []byte {
+	if w.phase1CreditQuantum <= 0 {
+		return acquireRadixSpillChunkShard(slabCap, w.workerID)
+	}
+	if b := w.freeChunkBatch; b != nil && w.freeChunkBatchCap == slabCap && b.n > 0 {
+		b.n--
+		ch := b.items[b.n]
+		b.items[b.n] = nil
+		if b.n == 0 {
+			w.freeChunkBatch = nil
+			w.freeChunkBatchCap = 0
+			releaseRadixSpillChunkBatchShell(b)
+		}
+		return ch[:0:slabCap]
+	}
+	if w.freeChunkBatch != nil {
+		w.releaseFreeChunkBatch()
+	}
+	b := acquireRadixSpillChunkBatchShard(slabCap, w.workerID)
+	if b == nil || b.n <= 0 {
+		if b != nil {
+			releaseRadixSpillChunkBatchShell(b)
+		}
+		return make([]byte, 0, slabCap)
+	}
+	b.n--
+	ch := b.items[b.n]
+	b.items[b.n] = nil
+	if b.n > 0 {
+		w.freeChunkBatch = b
+		w.freeChunkBatchCap = slabCap
+	} else {
+		releaseRadixSpillChunkBatchShell(b)
+	}
+	return ch[:0:slabCap]
+}
+
+func (w *radixPhase1Worker) releaseFreeChunkBatch() {
+	if w == nil || w.freeChunkBatch == nil {
+		return
+	}
+	b := w.freeChunkBatch
+	capBytes := w.freeChunkBatchCap
+	w.freeChunkBatch = nil
+	w.freeChunkBatchCap = 0
+	releaseRadixSpillChunkBatchShard(capBytes, b, w.workerID)
+}
+
 func (w *radixPhase1Worker) flushPhase1MemAccounting() {
 	if w == nil || w.creditStore == nil {
 		return
 	}
-	if w.phase1MemCredit > 0 {
-		w.creditStore.releasePhase1MemCredit(&w.phase1MemCredit)
+	if w.creditSlot != nil {
+		w.creditStore.releasePhase1MemCreditSlot(w.creditSlot)
 	}
 	if w.phase1PendingLive > 0 {
 		w.creditStore.liveMemBytes.Add(w.phase1PendingLive)
@@ -3209,12 +3259,21 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 	}
 	if store != nil && store.phase1Cap > 0 {
 		w.phase1Store = store
-		if w.phase1MemCredit > 0 {
+		w.releaseFreeChunkBatch()
+		if w.creditSlot != nil {
 			w.flushPhase1MemAccounting()
 		}
 		if store.tryReserveExtraMem(delta) {
 			recordCharge()
 			return nil
+		}
+		// Latch strict mode and reclaim any idle pre-reserved peer credits
+		// immediately so finished scan workers cannot stall oversize admission.
+		if store.reclaimPhase1Credits() > 0 {
+			if store.tryReserveExtraMem(delta) {
+				recordCharge()
+				return nil
+			}
 		}
 		// Flush any completed oversized records staged for other partitions on
 		// this worker first so we never wait while holding a reservation a peer
@@ -3247,13 +3306,25 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 					return nil
 				}
 			}
-			if store.liveMemBytes.Load() > 0 {
+			liveBeforeEvict := store.liveMemBytes.Load()
+			evictMadeProgress := false
+			if liveBeforeEvict > 0 {
+				if store.reclaimPhase1Credits() > 0 {
+					evictMadeProgress = true
+					if store.tryReserveExtraMem(delta) {
+						recordCharge()
+						return nil
+					}
+				}
 				target := store.phase1Cap - w.oversizeMem.Load() - delta
 				if target < 0 {
 					target = 0
 				}
 				if err := store.evictToTarget(target); err != nil {
 					return err
+				}
+				if store.liveMemBytes.Load() < liveBeforeEvict {
+					evictMadeProgress = true
 				}
 				if store.tryReserveExtraMem(delta) {
 					recordCharge()
@@ -3283,7 +3354,12 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 			// transient peer oversized-record reservations can actually drain.
 			peerExtra := curExtra - store.phase1ScratchMem.Load() - selfHeld
 			if peerExtra <= 0 {
-				needEvict := liveNow > 0
+				// Only retry eviction if the previous eviction/reclaim pass
+				// reduced liveMemBytes (or new live bytes appeared while
+				// unlocked); otherwise no reclaimable bytes remain and we must
+				// fail closed with errRadixOversizeAdmission so the caller can
+				// retry cleanly with fewer workers instead of spinning forever.
+				needEvict := liveNow > 0 && (evictMadeProgress || liveNow > liveBeforeEvict)
 				store.phase1BudgetMu.Unlock()
 				if needEvict {
 					continue
@@ -4196,14 +4272,15 @@ func (w *radixPhase1Worker) flushPart(partIdx int, store *radixSpillStore) error
 			w.flushes[partIdx]++
 		}
 		extra := w.takeOversizePart(partIdx, store)
-		var creditPtr, pendingPtr *int64
+		var creditSlot *radixPhase1CreditSlot
+		var pendingPtr *int64
 		var creditQuantum int64
 		if w.creditStore == store && w.phase1CreditQuantum > 0 {
-			creditPtr = &w.phase1MemCredit
+			creditSlot = w.creditSlot
 			pendingPtr = &w.phase1PendingLive
 			creditQuantum = w.phase1CreditQuantum
 		}
-		err := store.AppendOwnedChunkTransferWithCredit(partIdx, ch, cnt, extra, creditPtr, creditQuantum, pendingPtr)
+		err := store.AppendOwnedChunkTransferWithCredit(partIdx, ch, cnt, extra, creditSlot, creditQuantum, pendingPtr)
 		w.releaseOversizePart(partIdx)
 		return err
 	}
@@ -4246,7 +4323,7 @@ func (w *radixPhase1Worker) reserveBufSlow(partIdx, need int, store *radixSpillS
 		slabCap := w.nextSlabCap(partIdx)
 		var ch []byte
 		if need <= slabCap {
-			ch = acquireRadixSpillChunkShard(slabCap, w.workerID)
+			ch = w.acquireChunk(slabCap)
 		} else {
 			if err := w.reserveOversizeBuf(partIdx, need, store); err != nil {
 				return nil, 0, err
@@ -4297,7 +4374,7 @@ func (w *radixPhase1Worker) refillRec5Cursor(partIdx int, c *radixRec5Cursor, st
 		slabCap := w.nextSlabCap(partIdx)
 		var ch []byte
 		if 40 <= slabCap {
-			ch = acquireRadixSpillChunkShard(slabCap, w.workerID)
+			ch = w.acquireChunk(slabCap)
 		} else {
 			ch = make([]byte, 0, 40)
 		}
@@ -4438,7 +4515,7 @@ func (w *radixPhase1Worker) refillRawI64Cursor(partIdx int, c *radixRec5Cursor, 
 		slabCap := w.nextSlabCap(partIdx)
 		var ch []byte
 		if 16 <= slabCap {
-			ch = acquireRadixSpillChunkShard(slabCap, w.workerID)
+			ch = w.acquireChunk(slabCap)
 		} else {
 			ch = make([]byte, 0, 16)
 		}
@@ -4738,7 +4815,7 @@ func (w *radixPhase1Worker) refillVarCursor(partIdx int, c *radixVarCursor, need
 		slabCap := w.nextSlabCap(partIdx)
 		var ch []byte
 		if need <= slabCap {
-			ch = acquireRadixSpillChunkShard(slabCap, w.workerID)
+			ch = w.acquireChunk(slabCap)
 		} else {
 			if err := w.reserveOversizeBuf(partIdx, need, store); err != nil {
 				c.base = nil
@@ -5786,10 +5863,14 @@ func (w *radixPhase1Worker) flushAllFrom(ctx context.Context, store *radixSpillS
 		startPart = 0
 	}
 	// Reconcile any pre-reserved worker memory credit / batched live bytes
-	// before tail compaction and again on return so SealForRead always sees
-	// exact resident liveMemBytes.
+	// and return any cached free chunk batch before tail compaction and again
+	// on return so SealForRead always sees exact resident liveMemBytes.
+	w.releaseFreeChunkBatch()
 	w.flushPhase1MemAccounting()
-	defer w.flushPhase1MemAccounting()
+	defer func() {
+		w.releaseFreeChunkBatch()
+		w.flushPhase1MemAccounting()
+	}()
 	if w.zeroCopy {
 		for i := 0; i < n; i++ {
 			if ctx != nil && i&15 == 0 {
@@ -5826,14 +5907,15 @@ func (w *radixPhase1Worker) flushAllFrom(ctx context.Context, store *radixSpillS
 				continue
 			}
 			extra := w.takeOversizePart(p, store)
-			var creditPtr, pendingPtr *int64
+			var creditSlot *radixPhase1CreditSlot
+			var pendingPtr *int64
 			var creditQuantum int64
 			if w.creditStore == store && w.phase1CreditQuantum > 0 {
-				creditPtr = &w.phase1MemCredit
+				creditSlot = w.creditSlot
 				pendingPtr = &w.phase1PendingLive
 				creditQuantum = w.phase1CreditQuantum
 			}
-			err := store.AppendOwnedChunkTransferWithCredit(p, ch, cnt, extra, creditPtr, creditQuantum, pendingPtr)
+			err := store.AppendOwnedChunkTransferWithCredit(p, ch, cnt, extra, creditSlot, creditQuantum, pendingPtr)
 			w.releaseOversizePart(p)
 			if err != nil {
 				return err
@@ -5859,8 +5941,10 @@ func (w *radixPhase1Worker) flushAllFrom(ctx context.Context, store *radixSpillS
 }
 
 func (w *radixPhase1Worker) release() {
+	w.releaseFreeChunkBatch()
 	w.flushPhase1MemAccounting()
 	w.creditStore = nil
+	w.creditSlot = nil
 	w.clearPartDictPreAgg()
 	w.releaseL1StageScratch()
 	w.releaseDictHashScratch()
@@ -30092,6 +30176,10 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		}
 	}
 
+	if maxMem > 0 && phase1CreditQuantum > 0 {
+		store.initPhase1Credits(phase1Workers)
+	}
+
 	getWorker := func(workerID int) (*radixPhase1Worker, error) {
 		if workerID < 0 || workerID >= len(wStates) {
 			return nil, collections.ErrColumnQueryPlanUnsupported
@@ -30105,6 +30193,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 			ws = &radixPhase1Worker{
 				workerID:            workerID,
 				creditStore:         store,
+				creditSlot:          store.phase1CreditSlot(workerID),
 				phase1CreditQuantum: phase1CreditQuantum,
 				ctx:                 ctx,
 				zcMeta:              zc,
@@ -30126,6 +30215,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 			ws = &radixPhase1Worker{
 				workerID:            workerID,
 				creditStore:         store,
+				creditSlot:          store.phase1CreditSlot(workerID),
 				phase1CreditQuantum: phase1CreditQuantum,
 				ctx:                 ctx,
 				staging:             st,

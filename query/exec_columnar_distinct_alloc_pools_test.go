@@ -375,7 +375,7 @@ func openDistinctAllocPoolTestCollection(t testing.TB, name string, numParts, ro
 			docs[j] = []byte(fmt.Sprintf(
 				`{"RegionID":%d,"UserID":%d,"Metric":%d,"Tag":%d,"SearchPhrase":%q,"Referer":%q}`,
 				(row%64)+1,
-				int64((row*2654435761)%4096),
+				(int64(row)*2654435761)%4096,
 				(row%100)+1,
 				row%20,
 				phrase,

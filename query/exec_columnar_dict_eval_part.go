@@ -4488,28 +4488,43 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					}
 					needDirectKeyPred = true
 				} else {
-					if workerSelRows[workerID] == nil && !tinyBudget {
-						if s := acquireSelRowsSlab(selRowsBudget); s != nil {
-							sb := int64(cap(s)) * intElemBytes
-							if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
-								workerSelRows[workerID] = s
-								workerSelRowsAcc[workerID] = sb
-							} else {
-								releaseSelRowsSlab(s)
-							}
-						}
-					}
-					selIn := workerSelRows[workerID][:0]
 					if !preFilterIsSubset {
 						if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-							hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+							if workerSelRows[workerID] == nil && !tinyBudget {
+								if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+									sb := int64(cap(s)) * intElemBytes
+									if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+										workerSelRows[workerID] = s
+										workerSelRowsAcc[workerID] = sb
+									} else {
+										releaseSelRowsSlab(s)
+									}
+								}
+							}
+							hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 							goto hdHaveMatched
 						}
 					}
 					{
 						luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 						if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
-							return budgetErr
+							// Reclaim optional retained selection scratch and retry LUT evaluation once
+							// so warm runs never fail where a cold run fits.
+							if workerSelRowsAcc[workerID] > 0 || workerSelRows[workerID] != nil {
+								if workerSelRowsAcc[workerID] > 0 {
+									curMem.Add(-workerSelRowsAcc[workerID])
+									workerSelRowsAcc[workerID] = 0
+								}
+								if workerSelRows[workerID] != nil {
+									releaseSelRowsSlab(workerSelRows[workerID])
+									workerSelRows[workerID] = nil
+								}
+								luts, order, allTrue, impossible, ok = workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+								budgetErr = workerPartLUTs[workerID].takeBudgetErr()
+							}
+							if budgetErr != nil {
+								return budgetErr
+							}
 						}
 						if !ok {
 							fallbackNeeded.Store(true)
@@ -4521,7 +4536,18 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 						if allTrue || len(order) == 0 {
 							goto hdDoneFilter
 						}
-						hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+						if workerSelRows[workerID] == nil && !tinyBudget {
+							if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+								sb := int64(cap(s)) * intElemBytes
+								if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+									workerSelRows[workerID] = s
+									workerSelRowsAcc[workerID] = sb
+								} else {
+									releaseSelRowsSlab(s)
+								}
+							}
+						}
+						hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 					}
 				hdHaveMatched:
 					workerSelRows[workerID] = hdMatched[:0]
@@ -4826,28 +4852,41 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				}
 				keyFilterLUT = lut
 			} else {
-				if workerSelRows[workerID] == nil && !tinyBudget {
-					if s := acquireSelRowsSlab(selRowsBudget); s != nil {
-						sb := int64(cap(s)) * intElemBytes
-						if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
-							workerSelRows[workerID] = s
-							workerSelRowsAcc[workerID] = sb
-						} else {
-							releaseSelRowsSlab(s)
-						}
-					}
-				}
-				selIn := workerSelRows[workerID][:0]
 				if !preFilterIsSubset {
 					if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+						if workerSelRows[workerID] == nil && !tinyBudget {
+							if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+								sb := int64(cap(s)) * intElemBytes
+								if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+									workerSelRows[workerID] = s
+									workerSelRowsAcc[workerID] = sb
+								} else {
+									releaseSelRowsSlab(s)
+								}
+							}
+						}
+						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 						goto haveMatched
 					}
 				}
 				{
 					luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 					if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
-						return budgetErr
+						if workerSelRowsAcc[workerID] > 0 || workerSelRows[workerID] != nil {
+							if workerSelRowsAcc[workerID] > 0 {
+								curMem.Add(-workerSelRowsAcc[workerID])
+								workerSelRowsAcc[workerID] = 0
+							}
+							if workerSelRows[workerID] != nil {
+								releaseSelRowsSlab(workerSelRows[workerID])
+								workerSelRows[workerID] = nil
+							}
+							luts, order, allTrue, impossible, ok = workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+							budgetErr = workerPartLUTs[workerID].takeBudgetErr()
+						}
+						if budgetErr != nil {
+							return budgetErr
+						}
 					}
 					if !ok {
 						fallbackNeeded.Store(true)
@@ -4859,7 +4898,18 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					if allTrue || len(order) == 0 {
 						goto doneFilter
 					}
-					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+					if workerSelRows[workerID] == nil && !tinyBudget {
+						if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+							sb := int64(cap(s)) * intElemBytes
+							if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+								workerSelRows[workerID] = s
+								workerSelRowsAcc[workerID] = sb
+							} else {
+								releaseSelRowsSlab(s)
+							}
+						}
+					}
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 				}
 			haveMatched:
 				workerSelRows[workerID] = matched[:0]

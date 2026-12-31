@@ -6633,26 +6633,37 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			estGlobalKeys = 1 << 20
 		}
 		var globalBudget int64
-		if maxMem > 0 {
-			// Bound pooled reuse by the fresh table's initial footprint plus
-			// expected key/agg capacity (capped to 1/4 of remaining headroom)
-			// so warm pooled tables never crowd out string sibling arena merges
-			// under tight budgets.
-			c := 64
-			for c < estGlobalKeys {
-				c <<= 1
-			}
-			freshWant := int64(c)*5 + int64(estGlobalKeys)*int64(8+numSib*40)
-			avail := maxMem - usedMem.Load()
-			if avail < 1 {
-				avail = 1
-			}
-			globalBudget = min(freshWant, max(avail/4, 1))
-			if globalBudget < 1 {
-				globalBudget = 1
+		hasStringSib := false
+		for si := range p.siblingAggs {
+			if lockedSibKinds[si] == sibKindString {
+				hasStringSib = true
+				break
 			}
 		}
-		globalTable := acquireInt64TypedGroupTable(estGlobalKeys, numSib, globalBudget)
+		var globalTable *int64TypedGroupTable
+		if maxMem > 0 && hasStringSib {
+			// For budgeted string sibling merges, start from a fresh table so
+			// extra retained key/agg capacity never crowds out destination
+			// strArena growth before source worker tables are refunded.
+			globalTable = newInt64TypedGroupTable(estGlobalKeys, numSib)
+		} else {
+			if maxMem > 0 {
+				c := 64
+				for c < estGlobalKeys {
+					c <<= 1
+				}
+				freshWant := int64(c)*5 + int64(estGlobalKeys)*int64(8+numSib*40)
+				avail := maxMem - usedMem.Load()
+				if avail < 1 {
+					avail = 1
+				}
+				globalBudget = min(freshWant, max(avail/4, 1))
+				if globalBudget < 1 {
+					globalBudget = 1
+				}
+			}
+			globalTable = acquireInt64TypedGroupTable(estGlobalKeys, numSib, globalBudget)
+		}
 		globalTableBytes := globalTable.approxBytes()
 		if err := addMem(globalTableBytes); err != nil {
 			releaseInt64TypedGroupTable(globalTable)

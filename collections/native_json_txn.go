@@ -427,7 +427,7 @@ const (
 	nativeJSONTxnBatchStrongMinCap              = 128
 	nativeJSONTxnBatchStrongMaxBytes            = 32 << 20 // 32 MiB global total across all 4 batch slice strong pools
 	nativeJSONTxnBatchStrongPerTypeMaxBytes     = 8 << 20  // 8 MiB per batch slice strong pool
-	nativeJSONTxnDepsStrongMinCap               = 32       // 32 minimum dependency slice cap for strong freelist (covers 16->32->64->128 growth)
+	nativeJSONTxnDepsStrongMinCap               = 16       // 16 minimum dependency slice cap for strong freelist (covers 8->16->32->64->128 growth)
 	nativeJSONTxnDepsStrongMaxBytes             = 8 << 20  // 8 MiB global/per-type cap for pooledDeps strong pool
 	nativeJSONTxnByteChunkStrongMinCap          = 4096     // 4 KiB minimum byte chunk size for strong freelist
 	nativeJSONTxnByteChunkStrongMaxCap          = 2 << 20  // 2 MiB maximum byte chunk size for strong freelist
@@ -1613,7 +1613,7 @@ func (t *NativeJSONTxn) trackDependency(namespace txnhistory.Namespace, kind txn
 			}
 		} else if useSlab || useNewSlab {
 			if useNewSlab {
-				t.depKeySlab = make([]byte, 0, nativeDepKeySlabSize)
+				t.depKeySlab = t.allocDepKeyChunk(nativeDepKeySlabSize)[:0]
 			}
 			if len(id) > 0 {
 				start := len(t.depKeySlab)
@@ -2400,16 +2400,17 @@ type nativeWaveRebaseEntry struct {
 const nativeWaveRebaseMaxGroupEntries = 4096
 
 type nativeJSONWaveRebasePlan struct {
-	entries        []nativeWaveRebaseEntry
-	entryIndex     [nativeMultiPrimaryFastMax]map[string]int // fallback when binding entry count > 8 and not contiguous sorted
-	sortedSpan     [nativeMultiPrimaryFastMax][2]int         // [start, end) contiguous strictly-ascending slice in entries
-	hasSortedSpan  [nativeMultiPrimaryFastMax]bool
-	bindings       []nativeWaveRebaseBindingMeta // captured BEFORE probe is cleared (backed by bindingsBuf)
-	bindingsBuf    [nativeMultiPrimaryFastMax]nativeWaveRebaseBindingMeta
-	effectFlags    []bool
-	depFlags       []bool
-	origMembers    []commitlog.CompositeMutationMember // backed by origMembersBuf
-	origMembersBuf [nativeMultiPrimaryFastMax]commitlog.CompositeMutationMember
+	entries           []nativeWaveRebaseEntry
+	entryIndex        [nativeMultiPrimaryFastMax]map[string]int // fallback when binding entry count > 8 and not contiguous sorted
+	sortedSpan        [nativeMultiPrimaryFastMax][2]int         // [start, end) contiguous strictly-ascending slice in entries
+	hasSortedSpan     [nativeMultiPrimaryFastMax]bool
+	bindings          []nativeWaveRebaseBindingMeta // captured BEFORE probe is cleared (backed by bindingsBuf)
+	bindingsBuf       [nativeMultiPrimaryFastMax]nativeWaveRebaseBindingMeta
+	effectFlags       []bool
+	depFlags          []bool
+	origMembers       []commitlog.CompositeMutationMember // backed by origMembersBuf
+	origMembersBuf    [nativeMultiPrimaryFastMax]commitlog.CompositeMutationMember
+	canConcurrentJSON bool
 }
 
 type nativeJSONLogicalGroup struct {
@@ -2507,31 +2508,35 @@ func findWaveRebaseEntrySorted(entries []nativeWaveRebaseEntry, start, end int, 
 	return -1
 }
 
-func (p *nativeJSONLogicalGroup) findWaveRebaseEntryInBinding(bi int, incarnation uint64, key []byte) *nativeWaveRebaseEntry {
+func (p *nativeJSONLogicalGroup) findWaveRebaseEntryIdxInBinding(bi int, incarnation uint64, key []byte) int {
 	if p == nil || p.rebase == nil {
-		return nil
+		return -1
 	}
 	rp := p.rebase
 	if bi >= 0 && bi < len(rp.bindings) {
 		if rp.hasSortedSpan[bi] {
 			sp := rp.sortedSpan[bi]
-			if i := findWaveRebaseEntrySorted(rp.entries, sp[0], sp[1], key); i >= 0 {
-				return &rp.entries[i]
-			}
-			return nil
+			return findWaveRebaseEntrySorted(rp.entries, sp[0], sp[1], key)
 		}
 		if idx := rp.entryIndex[bi]; idx != nil {
 			if i, ok := idx[string(key)]; ok {
-				return &rp.entries[i]
+				return i
 			}
-			return nil
+			return -1
 		}
 	}
 	entries := rp.entries
 	for i := range entries {
 		if entries[i].incarnation == incarnation && bytes.Equal(entries[i].key, key) {
-			return &entries[i]
+			return i
 		}
+	}
+	return -1
+}
+
+func (p *nativeJSONLogicalGroup) findWaveRebaseEntryInBinding(bi int, incarnation uint64, key []byte) *nativeWaveRebaseEntry {
+	if i := p.findWaveRebaseEntryIdxInBinding(bi, incarnation, key); i >= 0 {
+		return &p.rebase.entries[i]
 	}
 	return nil
 }
@@ -2619,7 +2624,15 @@ func (p *nativeJSONLogicalGroup) IsRebasableDependency(depIdx int) bool {
 	return p.rebase.depFlags[depIdx]
 }
 
+var _ backenddb.NativeIndexedPointRebaseCombinable = (*nativeJSONLogicalGroup)(nil)
+
 func (p *nativeJSONLogicalGroup) InspectNativePointRebase(latest backenddb.NativeSemanticState, visit func(incarnation uint64, key, stagedDoc []byte, rebasable bool) bool) bool {
+	return p.InspectNativePointRebaseIndexed(latest, func(incarnation uint64, key, stagedDoc []byte, entryIdx int32) bool {
+		return visit(incarnation, key, stagedDoc, entryIdx >= 0)
+	})
+}
+
+func (p *nativeJSONLogicalGroup) InspectNativePointRebaseIndexed(latest backenddb.NativeSemanticState, visit func(incarnation uint64, key, stagedDoc []byte, entryIdx int32) bool) bool {
 	if !p.HasRebasablePoints() {
 		return false
 	}
@@ -2633,9 +2646,11 @@ func (p *nativeJSONLogicalGroup) InspectNativePointRebase(latest backenddb.Nativ
 	if !ok || base == nil || base.inventory != nil {
 		return false
 	}
+	rp := p.rebase
+	entries := rp.entries
 	for i := 0; i < p.count; i++ {
 		g := &p.bindings[i]
-		bm := &p.rebase.bindings[i]
+		bm := &rp.bindings[i]
 		c, cok := base.collections.Get(g.incarnation)
 		named, nok := base.names.Get(g.name)
 		if !cok || !nok || named.incarnation != g.incarnation || c == nil {
@@ -2645,12 +2660,48 @@ func (p *nativeJSONLogicalGroup) InspectNativePointRebase(latest backenddb.Nativ
 			if !isAllowedPrimaryOnlyRebaseDomains(c) || !isPrimaryOnlyRebaseMeta(c.schema.meta) {
 				return false
 			}
+			useTwoPtr := i < len(rp.hasSortedSpan) && rp.hasSortedSpan[i]
+			var (
+				sp         [2]int
+				ep         int
+				prevMutKey []byte
+			)
+			if useTwoPtr {
+				sp = rp.sortedSpan[i]
+				ep = sp[0]
+			}
 			for j := range g.plan.mutations {
 				mut := &g.plan.mutations[j]
 				if mut.Flags != node.FlagInline || mut.Remove {
 					return false
 				}
-				entry := p.findWaveRebaseEntryInBinding(i, g.incarnation, mut.Key)
+				entryIdx := -1
+				if useTwoPtr {
+					if j > 0 && bytes.Compare(prevMutKey, mut.Key) >= 0 {
+						useTwoPtr = false
+						entryIdx = p.findWaveRebaseEntryIdxInBinding(i, g.incarnation, mut.Key)
+					} else {
+						prevMutKey = mut.Key
+						for ep < sp[1] {
+							cmp := bytes.Compare(entries[ep].key, mut.Key)
+							if cmp < 0 {
+								ep++
+								continue
+							}
+							if cmp == 0 {
+								entryIdx = ep
+								ep++
+							}
+							break
+						}
+					}
+				} else {
+					entryIdx = p.findWaveRebaseEntryIdxInBinding(i, g.incarnation, mut.Key)
+				}
+				var entry *nativeWaveRebaseEntry
+				if entryIdx >= 0 {
+					entry = &entries[entryIdx]
+				}
 				p.lastInspectInc = g.incarnation
 				p.lastInspectKey = mut.Key
 				p.lastInspectEntry = entry
@@ -2659,14 +2710,14 @@ func (p *nativeJSONLogicalGroup) InspectNativePointRebase(latest backenddb.Nativ
 				} else {
 					p.lastInspectMeta = nil
 				}
-				if !visit(g.incarnation, mut.Key, mut.Value, entry != nil) {
+				if !visit(g.incarnation, mut.Key, mut.Value, int32(entryIdx)) {
 					return false
 				}
 			}
 		} else {
 			for j := range g.plan.mutations {
 				mut := &g.plan.mutations[j]
-				if !visit(g.incarnation, mut.Key, mut.Value, false) {
+				if !visit(g.incarnation, mut.Key, mut.Value, -1) {
 					return false
 				}
 			}
@@ -2840,14 +2891,8 @@ func (p *nativeJSONLogicalGroup) RebaseWavePoint(incarnation uint64, key, workin
 var _ backenddb.NativeConcurrentPointRebaseCombinable = (*nativeJSONLogicalGroup)(nil)
 
 func (p *nativeJSONLogicalGroup) CanConcurrentRebaseWavePoint() bool {
-	if p == nil || p.rebase == nil || len(p.rebase.entries) == 0 {
+	if p == nil || p.rebase == nil || len(p.rebase.entries) == 0 || !p.rebase.canConcurrentJSON {
 		return false
-	}
-	for i := range p.rebase.bindings {
-		bm := &p.rebase.bindings[i]
-		if bm.hasRebase && normalizedDocumentFormat(bm.docFormat) != DocumentFormatJSON {
-			return false
-		}
 	}
 	for i := range p.rebase.entries {
 		e := &p.rebase.entries[i]
@@ -2862,6 +2907,40 @@ var _ backenddb.NativeConcurrentPointRebaseIntoCombinable = (*nativeJSONLogicalG
 
 func (p *nativeJSONLogicalGroup) RebaseWavePointConcurrent(incarnation uint64, key, workingDoc []byte) ([]byte, bool, error) {
 	return p.RebaseWavePointConcurrentInto(nil, incarnation, key, workingDoc)
+}
+
+func (p *nativeJSONLogicalGroup) RebaseWavePointByIndexInto(dst []byte, entryIdx int32, workingDoc []byte) ([]byte, bool, error) {
+	if p == nil || p.rebase == nil || !p.rebase.canConcurrentJSON || entryIdx < 0 || int(entryIdx) >= len(p.rebase.entries) {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	e := &p.rebase.entries[entryIdx]
+	if e.batch == nil || (e.batch.concurrentCommitIntoFn == nil && e.batch.concurrentCommitFn == nil) {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	var (
+		newDoc  []byte
+		changed bool
+		handled bool
+		err     error
+	)
+	if e.batch.concurrentCommitIntoFn != nil {
+		newDoc, changed, handled, err = e.batch.concurrentCommitIntoFn(int(e.batchIdx), workingDoc, dst)
+	} else {
+		newDoc, changed, handled, err = e.batch.concurrentCommitFn(int(e.batchIdx), workingDoc)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !handled {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	if !changed || len(newDoc) == 0 {
+		return nil, false, nil
+	}
+	if byteSlicesAlias(newDoc, workingDoc) {
+		newDoc = cloneTxnDocumentBytes(newDoc)
+	}
+	return newDoc, true, nil
 }
 
 func (p *nativeJSONLogicalGroup) RebaseWavePointConcurrentInto(dst []byte, incarnation uint64, key, workingDoc []byte) ([]byte, bool, error) {
@@ -3369,6 +3448,12 @@ func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, m
 	if matchedCount != len(entries) {
 		return nil
 	}
+	var cursor [nativeMultiPrimaryFastMax]int
+	resetCursors := func() {
+		for bi := 0; bi < t.count; bi++ {
+			cursor[bi] = sortedSpan[bi][0]
+		}
+	}
 	isRebPoint := func(ns txnhistory.Namespace, key []byte) bool {
 		for bi := 0; bi < t.count; bi++ {
 			g := &t.bindings[bi]
@@ -3378,31 +3463,111 @@ func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, m
 			if countPerBinding[bi] == 0 {
 				return false
 			}
+			if hasSortedSpan[bi] {
+				sp := sortedSpan[bi]
+				ep := cursor[bi]
+				if ep < sp[1] {
+					cmp := bytes.Compare(entries[ep].key, key)
+					if cmp == 0 {
+						cursor[bi] = ep + 1
+						return true
+					}
+					if cmp < 0 {
+						limit := ep + 4
+						if limit > sp[1] {
+							limit = sp[1]
+						}
+						ep++
+						for ep < limit {
+							cmp = bytes.Compare(entries[ep].key, key)
+							if cmp >= 0 {
+								cursor[bi] = ep
+								if cmp == 0 {
+									cursor[bi] = ep + 1
+									return true
+								}
+								return false
+							}
+							ep++
+						}
+						if ep >= sp[1] {
+							cursor[bi] = sp[1]
+							return false
+						}
+						lo, hi := ep, sp[1]
+						for lo < hi {
+							mid := int(uint(lo+hi) >> 1)
+							mc := bytes.Compare(entries[mid].key, key)
+							if mc == 0 {
+								cursor[bi] = mid + 1
+								return true
+							}
+							if mc < 0 {
+								lo = mid + 1
+							} else {
+								hi = mid
+							}
+						}
+						cursor[bi] = lo
+						return false
+					}
+				}
+				hi := ep
+				if hi > sp[1] {
+					hi = sp[1]
+				}
+				lo := sp[0]
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					mc := bytes.Compare(entries[mid].key, key)
+					if mc == 0 {
+						cursor[bi] = mid + 1
+						return true
+					}
+					if mc < 0 {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				cursor[bi] = lo
+				return false
+			}
 			_, ok := findEntryIdx(bi, g.incarnation, key)
 			return ok
 		}
 		return false
 	}
+	resetCursors()
 	effectFlags := make([]bool, len(effects))
 	for i := range effects {
 		if effects[i].Kind == txnhistory.PointEffect && isRebPoint(effects[i].Namespace, effects[i].Key) {
 			effectFlags[i] = true
 		}
 	}
+	resetCursors()
 	depFlags := make([]bool, len(t.dependencies))
 	for i := range t.dependencies {
 		if t.dependencies[i].Kind == txnhistory.PointEffect && isRebPoint(t.dependencies[i].Namespace, t.dependencies[i].Key) {
 			depFlags[i] = true
 		}
 	}
+	canConcurrentJSON := true
+	for i := 0; i < t.count; i++ {
+		if bindingMetas[i].hasRebase && normalizedDocumentFormat(bindingMetas[i].docFormat) != DocumentFormatJSON {
+			canConcurrentJSON = false
+			break
+		}
+	}
 	plan := &nativeJSONWaveRebasePlan{
-		entries:       entries,
-		entryIndex:    entryIndex,
-		sortedSpan:    sortedSpan,
-		hasSortedSpan: hasSortedSpan,
-		bindingsBuf:   bindingMetas,
-		effectFlags:   effectFlags,
-		depFlags:      depFlags,
+		entries:           entries,
+		entryIndex:        entryIndex,
+		sortedSpan:        sortedSpan,
+		hasSortedSpan:     hasSortedSpan,
+		bindingsBuf:       bindingMetas,
+		effectFlags:       effectFlags,
+		depFlags:          depFlags,
+		canConcurrentJSON: canConcurrentJSON,
 	}
 	plan.bindings = plan.bindingsBuf[:t.count]
 	copy(plan.origMembersBuf[:t.count], members)
@@ -4695,6 +4860,7 @@ func (t *NativeJSONTxn) allocSmallDocChunk(n int) []byte {
 
 func (t *NativeJSONTxn) clearAndPromoteDepKeyChunkSlabLocked() {
 	t.depKeyChunks.reset(t.pooled)
+	t.depKeySlab = nil
 }
 
 func (t *NativeJSONTxn) clearAndPromoteSmallDocSlabLocked() {

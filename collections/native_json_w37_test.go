@@ -184,8 +184,8 @@ func TestW37_4_DisjointRunsSortAndCompact(t *testing.T) {
 }
 
 func TestW37_4_OverflowStrongPoolReuse(t *testing.T) {
-	if nativeJSONTxnDepsStrongMinCap != 32 {
-		t.Fatalf("nativeJSONTxnDepsStrongMinCap=%d want 32", nativeJSONTxnDepsStrongMinCap)
+	if nativeJSONTxnDepsStrongMinCap != 16 {
+		t.Fatalf("nativeJSONTxnDepsStrongMinCap=%d want 16", nativeJSONTxnDepsStrongMinCap)
 	}
 	var globalBytes atomic.Int64
 	pool := nativeBatchSliceStrongPool[int]{
@@ -269,6 +269,7 @@ func TestW37_4_RebaseWavePointConcurrentInto(t *testing.T) {
 					batch:       handle,
 					batchIdx:    0,
 				}},
+				canConcurrentJSON: docFormat == DocumentFormatJSON,
 			},
 		}
 		p.rebase.bindings = p.rebase.bindingsBuf[:1]

@@ -458,7 +458,7 @@ func TestFilterGuardedCandidates_JoinedFastPathAndSlabRelease(t *testing.T) {
 		return aff, nil
 	}
 
-	// 1. All-pass hits fast path.
+	// 1. All-pass pure-PK VALUES hits W40-1 direct-values fast path (bypassing filterGuardedCandidates).
 	before := sqlFilterGuardedJoinedFastPathHits.Load()
 	aff, err := execRC("UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, -10, -10), (4, -10, -10)) AS v(id, delta, min_dip) WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0")
 	if err != nil {
@@ -467,11 +467,24 @@ func TestFilterGuardedCandidates_JoinedFastPathAndSlabRelease(t *testing.T) {
 	if aff != 2 {
 		t.Fatalf("all-pass affected=%d, want 2", aff)
 	}
-	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 1 {
-		t.Fatalf("all-pass joined fast-path hits delta=%d, want 1", got)
+	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 0 {
+		t.Fatalf("all-pass direct-values update joined fast-path hits delta=%d, want 0", got)
 	}
 
-	// 2. Partial-reject (id=1 passes, id=2 rejects) hits fast path.
+	// 1b. Non-direct VALUES on doc_json (dotted unused alias fails closed off W40-1) still hits joined fast path.
+	before = sqlFilterGuardedJoinedFastPathHits.Load()
+	aff, err = execRC(`UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, 0, -1, 0), (4, 0, -1, 0)) AS v(id, delta, min_dip, "x.unused") WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0`)
+	if err != nil {
+		t.Fatalf("non-direct all-pass update: %v", err)
+	}
+	if aff != 2 {
+		t.Fatalf("non-direct all-pass affected=%d, want 2", aff)
+	}
+	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 1 {
+		t.Fatalf("non-direct all-pass joined fast-path hits delta=%d, want 1", got)
+	}
+
+	// 2. Partial-reject (id=1 passes, id=2 rejects) via direct-values fast path.
 	before = sqlFilterGuardedJoinedFastPathHits.Load()
 	aff, err = execRC("UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, -20, -20), (2, -20, -20)) AS v(id, delta, min_dip) WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0")
 	if err != nil {
@@ -480,11 +493,11 @@ func TestFilterGuardedCandidates_JoinedFastPathAndSlabRelease(t *testing.T) {
 	if aff != 1 {
 		t.Fatalf("partial-reject affected=%d, want 1", aff)
 	}
-	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 1 {
-		t.Fatalf("partial-reject joined fast-path hits delta=%d, want 1", got)
+	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 0 {
+		t.Fatalf("partial-reject direct-values update joined fast-path hits delta=%d, want 0", got)
 	}
 
-	// 3. All-reject hits fast path.
+	// 3. All-reject via direct-values fast path.
 	before = sqlFilterGuardedJoinedFastPathHits.Load()
 	aff, err = execRC("UPDATE accounts SET balance = balance + v.delta FROM (VALUES (2, -50, -50)) AS v(id, delta, min_dip) WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0")
 	if err != nil {
@@ -493,11 +506,11 @@ func TestFilterGuardedCandidates_JoinedFastPathAndSlabRelease(t *testing.T) {
 	if aff != 0 {
 		t.Fatalf("all-reject affected=%d, want 0", aff)
 	}
-	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 1 {
-		t.Fatalf("all-reject joined fast-path hits delta=%d, want 1", got)
+	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 0 {
+		t.Fatalf("all-reject direct-values update joined fast-path hits delta=%d, want 0", got)
 	}
 
-	// 4. NULL balance (on nullable row table) does not pass guard and stays on joined fast path.
+	// 4. NULL balance (on nullable row table) does not pass guard via direct-values fast path.
 	before = sqlFilterGuardedJoinedFastPathHits.Load()
 	aff, err = execRC("UPDATE accounts_null SET balance = balance + v.delta FROM (VALUES (3, -5, -5)) AS v(id, delta, min_dip) WHERE accounts_null.id = v.id AND accounts_null.balance + v.min_dip >= 0")
 	if err != nil {
@@ -506,12 +519,12 @@ func TestFilterGuardedCandidates_JoinedFastPathAndSlabRelease(t *testing.T) {
 	if aff != 0 {
 		t.Fatalf("null balance affected=%d, want 0", aff)
 	}
-	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 1 {
-		t.Fatalf("null balance joined fast-path hits delta=%d, want 1", got)
+	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 0 {
+		t.Fatalf("null balance direct-values update joined fast-path hits delta=%d, want 0", got)
 	}
 
 	// 5. RYOW staged delta write inside same RC transaction (no exclusive lock)
-	// is seen by joined fast path.
+	// is seen accurately (and bypasses joined fast path on direct-values update).
 	tx, err := sqlDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 	if err != nil {
 		t.Fatalf("begin ryow: %v", err)
@@ -530,9 +543,9 @@ func TestFilterGuardedCandidates_JoinedFastPathAndSlabRelease(t *testing.T) {
 		_ = tx.Rollback()
 		t.Fatalf("ryow affected=%d, want 0 (staged balance=5 < 10)", aff)
 	}
-	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 1 {
+	if got := sqlFilterGuardedJoinedFastPathHits.Load() - before; got != 0 {
 		_ = tx.Rollback()
-		t.Fatalf("ryow joined fast-path hits delta=%d, want 1", got)
+		t.Fatalf("ryow direct-values update joined fast-path hits delta=%d, want 0", got)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("ryow rollback: %v", err)

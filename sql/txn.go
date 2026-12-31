@@ -7850,6 +7850,20 @@ func execUpdateInTx(
 					!isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil)
 				if needsCustomValuesRebase &&
 					isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, effSchema, meta) {
+					if len((*stagedTemplateJSON)[stmt.Table]) == 0 {
+						if directAff, directHandled, directErr := tryExecDirectValuesIntDeltaRebaseUpdate(
+							ctx, conn, mgr, tx, col, meta, format, effSchema, pkCol, schemaColNames,
+							stmt, params, qOpts, stageDeltaRebasesWithDocs,
+						); directHandled {
+							if directErr == nil {
+								lockTracker.commit()
+								return directAff, nil
+							}
+							if !isCheckViolation(directErr) && !isNumericOverflow(directErr) {
+								return 0, directErr
+							}
+						}
+					}
 					pkJoinWhere, guardConjuncts, okSplit := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil)
 					knownUniqueValuesJoin := false
 					if okSplit && len(guardConjuncts) > 0 {

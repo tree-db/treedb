@@ -6,10 +6,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"treedb.dev/engine/page"
@@ -476,5 +478,130 @@ func TestInitValueLogRefTrackerDefersScanWithRemoteSegments(t *testing.T) {
 	got2, err := reopened2.Get([]byte("a063"))
 	if err != nil || !bytes.HasPrefix(got2, []byte("val-063-")) {
 		t.Fatalf("Get(a063) after hybrid reopen: err=%v got=%q", err, got2)
+	}
+}
+
+type countingRemoteSegmentReader struct {
+	r     io.ReaderAt
+	reads atomic.Int64
+}
+
+func (c *countingRemoteSegmentReader) ReadAt(p []byte, off int64) (int, error) {
+	c.reads.Add(1)
+	return c.r.ReadAt(p, off)
+}
+
+func TestInitValueLogRefTrackerEagerlyInitializesPagerBackedRemoteValueLog(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                        dir,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: false,
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	ptrs := appendPointersInNewSegment(t, dir, 0, 1, 1000, 8, func(i int) []byte {
+		return []byte(fmt.Sprintf("pager-hybrid-remote-payload-%03d-%s", i, bytes.Repeat([]byte("v"), 96)))
+	})
+	batch := d.NewBatch().(*Batch)
+	for i, ptr := range ptrs {
+		if err := batch.SetPointer([]byte(fmt.Sprintf("k%03d", i)), ptr); err != nil {
+			t.Fatalf("SetPointer(%d): %v", i, err)
+		}
+	}
+	if err := errors.Join(batch.WriteSync(), batch.Close()); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Move every value_vlog segment to immutable remote backing; there are no
+	// leaf_vlog segments because leaves live in local index.db pager pages.
+	vlogDir := filepath.Join(dir, "value_vlog")
+	entries, err := os.ReadDir(vlogDir)
+	if err != nil {
+		t.Fatalf("ReadDir(value_vlog): %v", err)
+	}
+	var remoteSegs []RemoteValueLogSegment
+	var counters []*countingRemoteSegmentReader
+	remotePaths := make(map[string]struct{})
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".log" {
+			continue
+		}
+		fullPath := filepath.Join(vlogDir, entry.Name())
+		raw, err := os.ReadFile(fullPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", fullPath, err)
+		}
+		if err := os.Remove(fullPath); err != nil {
+			t.Fatalf("Remove(%s): %v", fullPath, err)
+		}
+		relPath := "value_vlog/" + entry.Name()
+		remotePaths[relPath] = struct{}{}
+		cr := &countingRemoteSegmentReader{r: bytes.NewReader(raw)}
+		counters = append(counters, cr)
+		remoteSegs = append(remoteSegs, RemoteValueLogSegment{
+			Path:   relPath,
+			Size:   int64(len(raw)),
+			Reader: cr,
+		})
+	}
+	if len(remoteSegs) == 0 {
+		t.Fatal("expected at least one remote value_vlog segment")
+	}
+	metaPath := filepath.Join(dir, valueLogRefCountsFileName)
+	if err := os.Remove(metaPath); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove %s: %v", valueLogRefCountsFileName, err)
+	}
+	if err := RebindDurableRootSnapshotLayoutWithRemotePathsV1(context.Background(), dir, "", remotePaths); err != nil {
+		t.Fatalf("RebindDurableRootSnapshotLayoutWithRemotePathsV1: %v", err)
+	}
+
+	reopenOpts := opts
+	reopenOpts.ValueLog.RemoteSegments = remoteSegs
+	reopenOpts.ValueLog.AllowHybridRemoteReadWrite = true
+	var scans int
+	restoreScanHook := registerScanValueLogRefCountsHook(func() { scans++ })
+	reopened, err := Open(reopenOpts)
+	restoreScanHook()
+	if err != nil {
+		t.Fatalf("hybrid Open (pager-backed): %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	if scans != 1 {
+		t.Fatalf("pager-backed hybrid Open ran %d ref-count scans, want 1", scans)
+	}
+	for i, c := range counters {
+		if got := c.reads.Load(); got != 0 {
+			t.Fatalf("remote value_vlog reader[%d] saw %d reads during pager-backed hybrid Open, want 0", i, got)
+		}
+	}
+	reopened.valueLogRefTracker.mu.RLock()
+	valid := reopened.valueLogRefTracker.valid
+	seq := reopened.valueLogRefTracker.commitSeq
+	reopened.valueLogRefTracker.mu.RUnlock()
+	if !valid || seq != reopened.currentCommitSeq() {
+		t.Fatalf("expected initialized valueLogRefTracker at seq=%d, got valid=%v seq=%d", reopened.currentCommitSeq(), valid, seq)
+	}
+
+	// Verify incremental tracking stays active across a local write and cold read works.
+	if err := reopened.Set([]byte("local-inline"), []byte("ok")); err != nil {
+		t.Fatalf("Set(local-inline): %v", err)
+	}
+	reopened.valueLogRefTracker.mu.RLock()
+	validAfterWrite := reopened.valueLogRefTracker.valid
+	seqAfterWrite := reopened.valueLogRefTracker.commitSeq
+	reopened.valueLogRefTracker.mu.RUnlock()
+	if !validAfterWrite || seqAfterWrite != reopened.currentCommitSeq() {
+		t.Fatalf("expected incremental tracker advance to seq=%d, got valid=%v seq=%d", reopened.currentCommitSeq(), validAfterWrite, seqAfterWrite)
+	}
+	got, err := reopened.Get([]byte("k000"))
+	if err != nil || !bytes.HasPrefix(got, []byte("pager-hybrid-remote-payload-000-")) {
+		t.Fatalf("Get(k000) from remote value_vlog: err=%v got=%q", err, got)
 	}
 }

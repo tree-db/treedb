@@ -386,7 +386,20 @@ func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *te
 				return err
 			}
 			pinsDuringPrepare = registry.ActivePins()
-			return d.VacuumIndexOnline(context.Background())
+			snapBefore := d.AcquireSnapshot()
+			catBefore, _ := loadCollectionCatalog(snapBefore, "hits")
+			_ = snapBefore.Close()
+			vStats, vErr := d.VacuumIndexOnlineWithStats(context.Background())
+			if vErr != nil {
+				return vErr
+			}
+			snapAfter := d.AcquireSnapshot()
+			catAfter, _ := loadCollectionCatalog(snapAfter, "hits")
+			_ = snapAfter.Close()
+			if runtime.GOOS != "windows" && catBefore != nil && catAfter != nil && maps.Equal(catBefore.roots, catAfter.roots) {
+				return fmt.Errorf("expected VacuumIndexOnline to relocate hits roots: before=%v after=%v stats=%+v", catBefore.roots, catAfter.roots, vStats)
+			}
+			return nil
 		})
 		defer restoreHook()
 

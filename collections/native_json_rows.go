@@ -2673,6 +2673,24 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	} else {
 		docsHolder, docs = nativeStageDocsPool.getLen(len(ids))
 	}
+	allAbsentAboveTail := false
+	if len(ids) >= 2 && len(g.rows.rows) == 0 && g.probe.domain.domain != nil {
+		if !g.probe.domain.hasBase {
+			foundEntry, foundGE := g.probe.domain.domain.seekMemoryGE(trackedIDs[0], nil)
+			allAbsentAboveTail = !foundGE || bytes.Compare(foundEntry.Key, trackedIDs[len(trackedIDs)-1]) > 0
+		} else {
+			hadScratch := g.probe.scratch != nil
+			if scratch, sErr := g.probe.physicalScratch(); sErr == nil {
+				foundEntry, foundGE, seekErr := g.probe.domain.seekGE(trackedIDs[0], nil, scratch, g.probe.readLeaf)
+				allAbsentAboveTail = seekErr == nil && (!foundGE || bytes.Compare(foundEntry.Key, trackedIDs[len(trackedIDs)-1]) > 0)
+				if !hadScratch {
+					if lease := g.probe.detachScratch(); lease != nil {
+						lease.Close()
+					}
+				}
+			}
+		}
+	}
 	for i := range ids {
 		origIdx := orderedItemIndex(order, i)
 		doc := normalized[origIdx]
@@ -2680,7 +2698,12 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		if err != nil {
 			return err
 		}
-		row, err := t.touchNativeInsertRowTracked(g, trackedIDs[i])
+		var row *nativeJSONRow
+		if allAbsentAboveTail {
+			row, err = g.rows.insertTouchedOwnedWithTxn(t, g, trackedIDs[i], nil, true, false)
+		} else {
+			row, err = t.touchNativeInsertRowTracked(g, trackedIDs[i])
+		}
 		if err != nil {
 			return err
 		}
@@ -3351,15 +3374,29 @@ func (t *NativeJSONTxn) prepareTemplateDocumentsWithTxnScratch(g *nativeJSONTxnB
 }
 
 func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) ([]UpdateBatchResult, error) {
-	return t.replaceBatchIntoCore(name, ids, documents, true)
+	return t.replaceBatchIntoCore(name, ids, documents, true, false)
 }
 
 func (t *NativeJSONTxn) replaceBatchIntoNoResult(name string, ids, documents [][]byte) error {
-	_, err := t.replaceBatchIntoCore(name, ids, documents, false)
+	_, err := t.replaceBatchIntoCore(name, ids, documents, false, false)
 	return err
 }
 
-func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byte, needResult bool) (result []UpdateBatchResult, resultErr error) {
+func (t *NativeJSONTxn) replaceExistingPrimaryBatchNoResult(name string, ids, documents [][]byte) error {
+	_, err := t.replaceBatchIntoCore(name, ids, documents, false, true)
+	return err
+}
+
+func nativeIDsStrictlyAscending(ids [][]byte) bool {
+	for i := 1; i < len(ids); i++ {
+		if bytes.Compare(ids[i-1], ids[i]) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byte, needResult, assumeExistingPrimary bool) (result []UpdateBatchResult, resultErr error) {
 	if t == nil {
 		return nil, backenddb.ErrClosed
 	}
@@ -3498,9 +3535,15 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 			changedHolder, changedIndices = nativeStageIntPool.getCap(len(ids))
 		}
 	}
+	skipPrefetchExisting := assumeExistingPrimary && !needResult && !templateBatch && len(ids) > 1 &&
+		len(runtimes) == 0 && len(g.rows.rows) == 0 &&
+		isPrimaryOnlyRebaseMeta(&g.probe.meta) &&
+		g.probe.meta.Options.ColumnSidecars == nil &&
+		normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatJSON &&
+		nativeIDsStrictlyAscending(ids)
 	var prefetched, directRowOrder bool
 	var prefetchedUnsortedIDs [][]byte
-	if len(ids) > 1 {
+	if len(ids) > 1 && !skipPrefetchExisting {
 		prefetched, directRowOrder, prefetchedUnsortedIDs, err = t.prefetchNativeBatchRowsWithOwnedIDs(g, len(ids), func(i int) []byte { return ids[i] }, true)
 		if err != nil {
 			return nil, err
@@ -3517,6 +3560,35 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 		if err = t.trackPointDependenciesSliceInto(g.namespace(), txnhistory.PointEffect, ids, trackedIDs); err != nil {
 			return nil, err
 		}
+	}
+	if skipPrefetchExisting {
+		if cap(g.rows.rows) == 0 && len(ids) <= len(g.rows.inlineRows) {
+			g.rows.rows = g.rows.inlineRows[:len(ids)]
+		} else if cap(g.rows.rows) < len(ids) {
+			rowSize := uint64(unsafe.Sizeof(nativeJSONRow{}))
+			if uint64(len(ids)) > ^uint64(0)/rowSize {
+				return nil, memtable.ErrCOWCapacity
+			}
+			if err = t.admitStage(g, memtable.COWAllocationCharge(uint64(len(ids))*rowSize)); err != nil {
+				return nil, err
+			}
+			if t.pooled {
+				g.rows.rows = t.allocBatchRows(len(ids))
+			} else {
+				g.rows.rows = make([]nativeJSONRow, len(ids))
+			}
+		} else {
+			g.rows.rows = g.rows.rows[:len(ids)]
+		}
+		for i := range ids {
+			g.rows.rows[i] = nativeJSONRow{
+				id:      trackedIDs[i],
+				opening: nonNilEmptyOpeningSentinel,
+				current: nonNilEmptyOpeningSentinel,
+			}
+		}
+		prefetched = true
+		directRowOrder = true
 	}
 	var (
 		singleRow         *nativeJSONRow

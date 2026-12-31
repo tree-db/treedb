@@ -13,6 +13,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
@@ -997,6 +998,34 @@ func TestW13_4_NativeWaveScratchClearedOnRelease(t *testing.T) {
 	s.pointFlags[nativeWavePointKey{key: "r"}] = nativeWavePointRead
 	s.primaryState[nativeWavePrimaryKey{incarnation: 1, key: "p"}] = nativeWavePrimaryState{doc: []byte("d"), hasDoc: true, nonRebase: true}
 	s.trialPrimary = append(s.trialPrimary, nativeWavePrimaryKey{incarnation: 1, key: "p"})
+	s.pendingReencodeDocs = append(s.pendingReencodeDocs, backenddb.NativeWaveRebasedDoc{Incarnation: 1, Key: []byte("k"), Doc: []byte("d")})
+	s.pendingReencodes = append(s.pendingReencodes, nativeWavePendingReencode{req: &cowCombinerReq{}, startIdx: 0, endIdx: 1})
+	s.effectRanges[0] = nativeWaveEffectRangeNS{
+		ns:     txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 2, Domain: 1, Interpretation: 1},
+		active: true,
+		used:   true,
+		spans:  []nativeWaveEffectSpan{{minKey: "a", maxKey: "z", effs: []txnhistory.Effect{{Key: []byte("a")}}}},
+	}
+	s.numEffectRanges = 1
+	s.primaryRanges[0] = nativeWavePrimaryRangeInc{
+		incarnation: 2,
+		active:      true,
+		used:        true,
+		spans:       []nativeWavePrimarySpan{{minKey: "a", maxKey: "z", start: 0, end: 1}},
+		keys:        []string{"a"},
+	}
+	s.numPrimaryRanges = 1
+	s.trialPrimaryRanges[0] = nativeWaveTrialPrimaryRange{
+		incarnation: 2,
+		slotIdx:     0,
+		active:      true,
+		firstKey:    "b",
+		lastKey:     "b",
+		keyStart:    1,
+		hasKeys:     true,
+		keys:        []string{"b"},
+	}
+	s.numTrialPrimaryRanges = 1
 	s.plans = append(s.plans, nil)
 
 	releaseNativeWaveScratch(s)
@@ -1014,6 +1043,27 @@ func TestW13_4_NativeWaveScratchClearedOnRelease(t *testing.T) {
 		len(s.pointFlags) != 0 ||
 		len(s.primaryState) != 0 ||
 		len(s.trialPrimary) != 0 ||
+		len(s.pendingReencodeDocs) != 0 ||
+		len(s.pendingReencodes) != 0 ||
+		s.numEffectRanges != 0 ||
+		s.effectRanges[0].active ||
+		s.effectRanges[0].used ||
+		s.effectRanges[0].ns != (txnhistory.Namespace{}) ||
+		len(s.effectRanges[0].spans) != 0 ||
+		s.numPrimaryRanges != 0 ||
+		s.primaryRanges[0].active ||
+		s.primaryRanges[0].used ||
+		s.primaryRanges[0].incarnation != 0 ||
+		len(s.primaryRanges[0].spans) != 0 ||
+		len(s.primaryRanges[0].keys) != 0 ||
+		s.numTrialPrimaryRanges != 0 ||
+		s.trialPrimaryRanges[0].active ||
+		s.trialPrimaryRanges[0].hasKeys ||
+		s.trialPrimaryRanges[0].incarnation != 0 ||
+		s.trialPrimaryRanges[0].firstKey != "" ||
+		s.trialPrimaryRanges[0].lastKey != "" ||
+		s.trialPrimaryRanges[0].keyStart != 0 ||
+		len(s.trialPrimaryRanges[0].keys) != 0 ||
 		len(s.plans) != 0 ||
 		s.inspectFn == nil {
 		t.Fatalf("releaseNativeWaveScratch did not clear all hosted fields cleanly")
@@ -1021,24 +1071,56 @@ func TestW13_4_NativeWaveScratchClearedOnRelease(t *testing.T) {
 
 	// Oversized discard path must also clear every hosted field plus inspectFn.
 	oversized := &nativeWaveScratch{
-		pointFlags:      make(map[nativeWavePointKey]uint8, 1),
-		primaryState:    make(map[nativeWavePrimaryKey]nativeWavePrimaryState, 1),
-		trialPrimary:    make([]nativeWavePrimaryKey, 0, cowNativeFlatCombinerMaxRetainCap+1),
-		combinedEffects: make([]txnhistory.Effect, 0, 1),
-		plans:           make([]backenddb.NativePrimaryBatchCombinable, 0, 1),
+		pointFlags:          make(map[nativeWavePointKey]uint8, 1),
+		primaryState:        make(map[nativeWavePrimaryKey]nativeWavePrimaryState, 1),
+		trialPrimary:        make([]nativeWavePrimaryKey, 0, cowNativeFlatCombinerMaxRetainCap+1),
+		pendingReencodeDocs: make([]backenddb.NativeWaveRebasedDoc, 0, 1),
+		pendingReencodes:    make([]nativeWavePendingReencode, 0, 1),
+		combinedEffects:     make([]txnhistory.Effect, 0, 1),
+		plans:               make([]backenddb.NativePrimaryBatchCombinable, 0, 1),
 	}
 	oversized.inspectFn = oversized.inspectPrimaryKey
 	oversized.seqFenceUnlocks[0] = func() {}
 	oversized.detachedOpenings[0] = &cowReadCut{}
 	oversized.accepted[0] = &cowCombinerReq{}
 	oversized.combinedCutStorage = cowPreparedCut{consumed: true}
+	oversized.effectRanges[0] = nativeWaveEffectRangeNS{active: true, used: true, spans: make([]nativeWaveEffectSpan, 1)}
+	oversized.numEffectRanges = 1
+	oversized.primaryRanges[0] = nativeWavePrimaryRangeInc{incarnation: 3, active: true, used: true, spans: make([]nativeWavePrimarySpan, 1), keys: make([]string, 1)}
+	oversized.numPrimaryRanges = 1
+	oversized.trialPrimaryRanges[0] = nativeWaveTrialPrimaryRange{incarnation: 3, active: true, hasKeys: true, keys: make([]string, 1)}
+	oversized.numTrialPrimaryRanges = 1
 	releaseNativeWaveScratch(oversized)
 	if oversized.seqFenceUnlocks[0] != nil ||
 		oversized.detachedOpenings[0] != nil ||
 		oversized.accepted[0] != nil ||
 		oversized.combinedCutStorage.consumed ||
+		oversized.pendingReencodeDocs != nil ||
+		oversized.pendingReencodes != nil ||
+		oversized.numEffectRanges != 0 ||
+		oversized.effectRanges[0].active ||
+		oversized.effectRanges[0].spans != nil ||
+		oversized.numPrimaryRanges != 0 ||
+		oversized.primaryRanges[0].active ||
+		oversized.primaryRanges[0].spans != nil ||
+		oversized.primaryRanges[0].keys != nil ||
+		oversized.numTrialPrimaryRanges != 0 ||
+		oversized.trialPrimaryRanges[0].active ||
+		oversized.trialPrimaryRanges[0].keys != nil ||
 		oversized.inspectFn != nil {
 		t.Fatalf("oversized releaseNativeWaveScratch did not clear hosted fields")
+	}
+
+	// Oversized pendingReencodes cap alone must trigger discard.
+	oversizedRe := &nativeWaveScratch{
+		pointFlags:       make(map[nativeWavePointKey]uint8, 1),
+		primaryState:     make(map[nativeWavePrimaryKey]nativeWavePrimaryState, 1),
+		pendingReencodes: make([]nativeWavePendingReencode, 0, cowFlatCombinerMaxGroup+1),
+	}
+	oversizedRe.inspectFn = oversizedRe.inspectPrimaryKey
+	releaseNativeWaveScratch(oversizedRe)
+	if oversizedRe.inspectFn != nil || oversizedRe.pendingReencodes != nil {
+		t.Fatalf("oversized pendingReencodes did not discard scratch")
 	}
 }
 
@@ -1099,7 +1181,7 @@ func (p *stubWaveRebasePlan) PrepareCombinedNativePrimaryRebaseBatch(
 	return backenddb.NativeFinalizedPublication{}, errors.New("stub stop after step A")
 }
 
-func testAppendJournalEffects(t *testing.T, j *txnhistory.History, seq uint64, effects []txnhistory.Effect) {
+func testAppendJournalEffects(t testing.TB, j *txnhistory.History, seq uint64, effects []txnhistory.Effect) {
 	t.Helper()
 	prep, err := j.PrepareEffects(nil, nil, false, effects)
 	if err != nil {
@@ -1433,4 +1515,759 @@ func TestNativeWaveFlatCombiner_NamespaceGuardAndMergedConflictFlags(t *testing.
 			t.Fatalf("conflicting non-rebase member should be rejected before inspect, got lookup=%d rebase=%d", stubs[1].lookupCalls.Load(), stubs[1].rebaseCalls.Load())
 		}
 	})
+}
+
+type w30StubWaveKey struct {
+	inc       uint64
+	key       []byte
+	stagedDoc []byte
+	liveDoc   []byte
+	rebased   []byte
+	rebasable bool
+}
+
+type w30StubWavePlan struct {
+	keys           []w30StubWaveKey
+	rebasableEff   map[int]bool
+	rebasableDep   map[int]bool
+	hasRebase      bool
+	inspectCalls   atomic.Int64
+	lookupCalls    atomic.Int64
+	rebaseCalls    atomic.Int64
+	stageCalls     atomic.Int64
+	prepareCalls   atomic.Int64
+	onStage        func(intent *backenddb.CommandWALIntent, docs []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error)
+	onCombine      func(plans []backenddb.NativePrimaryBatchCombinable, finalDoc func(uint64, []byte) ([]byte, bool))
+	lastBaseDocMap map[string][]byte
+}
+
+func (p *w30StubWavePlan) PrepareNativePublication(backenddb.NativeSemanticState, *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
+	return backenddb.NativeFinalizedPublication{}, errors.New("w30 stub")
+}
+func (p *w30StubWavePlan) CanCombineNativePrimaryBatch() bool { return true }
+func (p *w30StubWavePlan) InspectNativePrimaryBatch(_ backenddb.NativeSemanticState, visit func(uint64, []byte) bool) bool {
+	p.inspectCalls.Add(1)
+	for _, k := range p.keys {
+		if !visit(k.inc, k.key) {
+			return false
+		}
+	}
+	return true
+}
+func (p *w30StubWavePlan) PrepareCombinedNativePrimaryBatch(_ backenddb.NativeSemanticState, _ *backenddb.Snapshot, plans []backenddb.NativePrimaryBatchCombinable) (backenddb.NativeFinalizedPublication, error) {
+	p.prepareCalls.Add(1)
+	if p.onCombine != nil {
+		p.onCombine(plans, nil)
+	}
+	return backenddb.NativeFinalizedPublication{}, errors.New("w30 stub stop after step A")
+}
+func (p *w30StubWavePlan) HasRebasablePoints() bool { return p.hasRebase }
+func (p *w30StubWavePlan) IsRebasableEffect(i int) bool {
+	return p.rebasableEff != nil && p.rebasableEff[i]
+}
+func (p *w30StubWavePlan) IsRebasableDependency(i int) bool {
+	return p.rebasableDep != nil && p.rebasableDep[i]
+}
+func (p *w30StubWavePlan) InspectNativePointRebase(_ backenddb.NativeSemanticState, visit func(uint64, []byte, []byte, bool) bool) bool {
+	p.inspectCalls.Add(1)
+	for _, k := range p.keys {
+		if !visit(k.inc, k.key, k.stagedDoc, k.rebasable) {
+			return false
+		}
+	}
+	return true
+}
+func (p *w30StubWavePlan) LookupPrimaryDoc(_ backenddb.NativeSemanticState, _ *backenddb.Snapshot, _ uint64, key, dst []byte) ([]byte, bool, error) {
+	p.lookupCalls.Add(1)
+	for _, k := range p.keys {
+		if bytes.Equal(k.key, key) {
+			return append(dst[:0], k.liveDoc...), true, nil
+		}
+	}
+	return nil, false, nil
+}
+func (p *w30StubWavePlan) RebaseWavePoint(_ uint64, key, workingDoc []byte) ([]byte, bool, error) {
+	p.rebaseCalls.Add(1)
+	if p.lastBaseDocMap == nil {
+		p.lastBaseDocMap = make(map[string][]byte)
+	}
+	p.lastBaseDocMap[string(key)] = append([]byte(nil), workingDoc...)
+	for _, k := range p.keys {
+		if bytes.Equal(k.key, key) {
+			return k.rebased, true, nil
+		}
+	}
+	return nil, false, nil
+}
+func (p *w30StubWavePlan) StageWaveRebasedIntent(intent *backenddb.CommandWALIntent, docs []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+	p.stageCalls.Add(1)
+	if p.onStage != nil {
+		return p.onStage(intent, docs)
+	}
+	return backenddb.CommandWALPayloadBackup{}, false, nil
+}
+func (p *w30StubWavePlan) PrepareCombinedNativePrimaryRebaseBatch(
+	_ backenddb.NativeSemanticState,
+	_ *backenddb.Snapshot,
+	plans []backenddb.NativePrimaryBatchCombinable,
+	finalDoc func(uint64, []byte) ([]byte, bool),
+	_ func(int, int, func(int)),
+) (backenddb.NativeFinalizedPublication, error) {
+	p.prepareCalls.Add(1)
+	if p.onCombine != nil {
+		p.onCombine(plans, finalDoc)
+	}
+	return backenddb.NativeFinalizedPublication{}, errors.New("w30 stub stop after step A")
+}
+
+func w30NewTrustedIntent(tb testing.TB, backend *backenddb.DB, size int) *backenddb.CommandWALIntent {
+	tb.Helper()
+	payload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload("w30", []commitlog.CollectionDocument{
+		{ID: []byte("id"), Document: bytes.Repeat([]byte("a"), size)},
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	intent, err := backend.NewTrustedCommandWALIntent(
+		commitlog.CommandKindCollectionUpdateBatchByID,
+		commitlog.CommandScopeCollection,
+		commitlog.PayloadFormatCollectionUpdateBatchByIDV1,
+		payload,
+	)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return intent
+}
+
+func w30OpenWaveFixture(t testing.TB) (*DB, *backenddb.DB, *transactionowner.Owner, func()) {
+	t.Helper()
+	db, backend, owner := openCOWCombinerFixture(t, "", true, backenddb.DurabilityWALOnRelaxed, 4, 0)
+	c := db.cow
+	if err := c.ensureTxnJournal(); err != nil {
+		_ = db.Close()
+		_ = backend.Close()
+		t.Fatal(err)
+	}
+	c.waveWorkersEnabled = true
+	cleanup := func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}
+	return db, backend, owner, cleanup
+}
+
+func w30MakeReq(
+	tb testing.TB,
+	db *DB,
+	owner *transactionowner.Owner,
+	startSeq uint64,
+	deps []txnhistory.Dependency,
+	effs []txnhistory.Effect,
+	stub *w30StubWavePlan,
+	intent *backenddb.CommandWALIntent,
+) *cowCombinerReq {
+	tb.Helper()
+	b := db.NewBatch()
+	tb.Cleanup(func() { _ = b.Close() })
+	if err := b.AuthorizeCOWAppend(owner); err != nil {
+		tb.Fatal(err)
+	}
+	b.cowState.native = &cowNativeOwner{
+		plan: &backenddb.NativePreparedPublication{
+			StartSequence: startSeq,
+			Dependencies:  deps,
+			Effects:       effs,
+			Reprepare:     stub,
+		},
+	}
+	return &cowCombinerReq{
+		isNative:  true,
+		b:         b,
+		nativeReq: &cowNativeCommandWALRequest{intent: intent},
+		done:      make(chan struct{}, 1),
+	}
+}
+
+func TestNativeWaveFlatCombiner_ParallelReencodeAndErrorRestore(t *testing.T) {
+	primaryNS := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 7, Domain: 1, Interpretation: 1}
+	makeRebasedMember := func(tb testing.TB, db *DB, backend *backenddb.DB, owner *transactionowner.Owner, key []byte, staged, live, rebased []byte, origSize int, onStage func(*backenddb.CommandWALIntent, []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error)) (*cowCombinerReq, *w30StubWavePlan, *backenddb.CommandWALIntent) {
+		eff := txnhistory.Effect{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: key}
+		stub := &w30StubWavePlan{
+			keys:         []w30StubWaveKey{{inc: 7, key: key, stagedDoc: staged, liveDoc: live, rebased: rebased, rebasable: true}},
+			rebasableEff: map[int]bool{0: true},
+			rebasableDep: map[int]bool{0: true},
+			hasRebase:    true,
+			onStage:      onStage,
+		}
+		intent := w30NewTrustedIntent(tb, backend, origSize)
+		req := w30MakeReq(tb, db, owner, 1, []txnhistory.Dependency{eff}, []txnhistory.Effect{eff}, stub, intent)
+		return req, stub, intent
+	}
+
+	t.Run("parallel StageWaveRebasedIntent across wave workers", func(t *testing.T) {
+		if runtime.GOMAXPROCS(0) < 2 {
+			t.Skip("requires GOMAXPROCS >= 2 to verify parallel StageWaveRebasedIntent")
+		}
+		db, backend, owner, cleanup := w30OpenWaveFixture(t)
+		defer cleanup()
+		c := db.cow
+		testAppendJournalEffects(t, c.journal, 2, []txnhistory.Effect{
+			{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: []byte("hot-par")},
+		})
+
+		var entered atomic.Int64
+		var maxInFlight atomic.Int64
+		var inFlight atomic.Int64
+		bothArrived := make(chan struct{})
+		barrierStage := func(intent *backenddb.CommandWALIntent, _ []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if entered.Add(1) == 2 {
+				close(bothArrived)
+			}
+			select {
+			case <-bothArrived:
+			case <-time.After(2 * time.Second):
+				return backenddb.CommandWALPayloadBackup{}, false, errors.New("StageWaveRebasedIntent did not run in parallel")
+			}
+			bk, err := intent.ReplaceTrustedPayloadAndPrecomputeCRC(bytes.Repeat([]byte("r"), 128))
+			if err != nil {
+				return backenddb.CommandWALPayloadBackup{}, false, err
+			}
+			return bk, true, nil
+		}
+
+		r0, s0, i0 := makeRebasedMember(t, db, backend, owner, []byte("hot-par"), []byte("s0"), []byte("l0"), []byte("r0"), 32, barrierStage)
+		r1, s1, i1 := makeRebasedMember(t, db, backend, owner, []byte("hot-par"), []byte("s1"), []byte("l1"), []byte("r1"), 40, barrierStage)
+		want0, want1 := i0.PayloadBytes(), i1.PayloadBytes()
+
+		c.writerMu.Lock()
+		c.cut.logicalSeq = 2
+		oldSem := c.cut.semanticRootSet
+		c.cut.semanticRootSet = newTestSemanticState(nil)
+		defer func() {
+			c.writerMu.Lock()
+			c.cut.semanticRootSet = oldSem
+			c.writerMu.Unlock()
+		}()
+		db.executeNativeCOWFlatCombinerGroup([]*cowCombinerReq{r0, r1})
+
+		if s0.stageCalls.Load() != 1 || s1.stageCalls.Load() != 1 {
+			t.Fatalf("expected both members to call StageWaveRebasedIntent once, got [%d,%d]", s0.stageCalls.Load(), s1.stageCalls.Load())
+		}
+		if maxInFlight.Load() < 2 {
+			t.Fatalf("expected concurrent StageWaveRebasedIntent execution (maxInFlight>=2), got %d", maxInFlight.Load())
+		}
+		// Stub stops at Step B -> restoreRebasedBackups must restore original payloads.
+		if i0.PayloadBytes() != want0 || i1.PayloadBytes() != want1 {
+			t.Fatalf("expected payloads restored to [%d,%d], got [%d,%d]", want0, want1, i0.PayloadBytes(), i1.PayloadBytes())
+		}
+	})
+
+	t.Run("member 1 error restores member 0 and member 2 backups with exact nativeFallbacks count", func(t *testing.T) {
+		db, backend, owner, cleanup := w30OpenWaveFixture(t)
+		defer cleanup()
+		c := db.cow
+		testAppendJournalEffects(t, c.journal, 2, []txnhistory.Effect{
+			{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: []byte("hot-err")},
+		})
+
+		const orig0, orig1, orig2 = 33, 44, 55
+		okStage := func(newSize int) func(*backenddb.CommandWALIntent, []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+			return func(intent *backenddb.CommandWALIntent, _ []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+				bk, err := intent.ReplaceTrustedPayloadAndPrecomputeCRC(bytes.Repeat([]byte("z"), newSize))
+				if err != nil {
+					return backenddb.CommandWALPayloadBackup{}, false, err
+				}
+				return bk, true, nil
+			}
+		}
+		errStage := func(*backenddb.CommandWALIntent, []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+			return backenddb.CommandWALPayloadBackup{}, false, errors.New("injected re-encode failure")
+		}
+
+		r0, s0, i0 := makeRebasedMember(t, db, backend, owner, []byte("hot-err"), []byte("s0"), []byte("l0"), []byte("r0"), orig0, okStage(111))
+		r1, s1, i1 := makeRebasedMember(t, db, backend, owner, []byte("hot-err"), []byte("s1"), []byte("l1"), []byte("r1"), orig1, errStage)
+		r2, s2, i2 := makeRebasedMember(t, db, backend, owner, []byte("hot-err"), []byte("s2"), []byte("l2"), []byte("r2"), orig2, okStage(222))
+		want0, want1, want2 := i0.PayloadBytes(), i1.PayloadBytes(), i2.PayloadBytes()
+
+		// Include one skipped member (invalid nil plan) to verify no double-counting.
+		badBatch := db.NewBatch()
+		defer badBatch.Close()
+		if err := badBatch.AuthorizeCOWAppend(owner); err != nil {
+			t.Fatal(err)
+		}
+		rSkip := &cowCombinerReq{isNative: true, b: badBatch, done: make(chan struct{}, 1)}
+
+		c.writerMu.Lock()
+		c.cut.logicalSeq = 2
+		oldSem := c.cut.semanticRootSet
+		c.cut.semanticRootSet = newTestSemanticState(nil)
+		defer func() {
+			c.writerMu.Lock()
+			c.cut.semanticRootSet = oldSem
+			c.writerMu.Unlock()
+		}()
+		beforeFB := db.cowCombiner.nativeFallbacks.Load()
+		group := []*cowCombinerReq{r0, rSkip, r1, r2}
+		db.executeNativeCOWFlatCombinerGroup(group)
+		afterFB := db.cowCombiner.nativeFallbacks.Load()
+
+		if s0.stageCalls.Load() != 1 || s1.stageCalls.Load() != 1 || s2.stageCalls.Load() != 1 {
+			t.Fatalf("expected all 3 accepted members to run StageWaveRebasedIntent, got [%d,%d,%d]", s0.stageCalls.Load(), s1.stageCalls.Load(), s2.stageCalls.Load())
+		}
+		if s0.prepareCalls.Load() != 0 || s1.prepareCalls.Load() != 0 || s2.prepareCalls.Load() != 0 {
+			t.Fatalf("expected pre-LSN fallback before Step B prepare, got [%d,%d,%d]", s0.prepareCalls.Load(), s1.prepareCalls.Load(), s2.prepareCalls.Load())
+		}
+		if i0.PayloadBytes() != want0 || i1.PayloadBytes() != want1 || i2.PayloadBytes() != want2 {
+			t.Fatalf("expected all intents restored to [%d,%d,%d], got [%d,%d,%d]", want0, want1, want2, i0.PayloadBytes(), i1.PayloadBytes(), i2.PayloadBytes())
+		}
+		if i0.AssignedLSN() != 0 || i1.AssignedLSN() != 0 || i2.AssignedLSN() != 0 {
+			t.Fatalf("expected zero assigned LSNs on pre-LSN fallback")
+		}
+		for idx, r := range group {
+			if !r.fallbackStandalone {
+				t.Fatalf("group[%d].fallbackStandalone = false, want true", idx)
+			}
+		}
+		if gotDelta := afterFB - beforeFB; gotDelta != uint64(len(group)) {
+			t.Fatalf("nativeFallbacks delta = %d, want exactly %d (no double-count)", gotDelta, len(group))
+		}
+	})
+
+	t.Run("acceptedCount < 2 runs zero re-encodes and leaves intent untouched", func(t *testing.T) {
+		db, backend, owner, cleanup := w30OpenWaveFixture(t)
+		defer cleanup()
+		c := db.cow
+		testAppendJournalEffects(t, c.journal, 2, []txnhistory.Effect{
+			{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: []byte("hot-one")},
+		})
+
+		r0, s0, i0 := makeRebasedMember(t, db, backend, owner, []byte("hot-one"), []byte("s0"), []byte("l0"), []byte("r0"), 37, func(intent *backenddb.CommandWALIntent, _ []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+			t.Errorf("StageWaveRebasedIntent must not be called when acceptedCount < 2")
+			bk, err := intent.ReplaceTrustedPayloadAndPrecomputeCRC(bytes.Repeat([]byte("x"), 99))
+			return bk, err == nil, err
+		})
+		want0 := i0.PayloadBytes()
+
+		c.writerMu.Lock()
+		c.cut.logicalSeq = 2
+		oldSem := c.cut.semanticRootSet
+		c.cut.semanticRootSet = newTestSemanticState(nil)
+		defer func() {
+			c.writerMu.Lock()
+			c.cut.semanticRootSet = oldSem
+			c.writerMu.Unlock()
+		}()
+		beforeFB := db.cowCombiner.nativeFallbacks.Load()
+		db.executeNativeCOWFlatCombinerGroup([]*cowCombinerReq{r0})
+		afterFB := db.cowCombiner.nativeFallbacks.Load()
+
+		if s0.stageCalls.Load() != 0 {
+			t.Fatalf("expected 0 StageWaveRebasedIntent calls, got %d", s0.stageCalls.Load())
+		}
+		if i0.PayloadBytes() != want0 {
+			t.Fatalf("expected intent payload unchanged (%d), got %d", want0, i0.PayloadBytes())
+		}
+		if got := afterFB - beforeFB; got != 1 {
+			t.Fatalf("nativeFallbacks delta = %d, want 1", got)
+		}
+	})
+}
+
+func TestNativeWaveFlatCombiner_DisjointRangeFastPathAndMaterialization(t *testing.T) {
+	acctNS := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}
+	xferNS := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 2, Domain: 1, Interpretation: 1}
+
+	makeRangeEffects := func(ns txnhistory.Namespace, start, count int) []txnhistory.Effect {
+		effs := make([]txnhistory.Effect, count)
+		for i := 0; i < count; i++ {
+			effs[i] = txnhistory.Effect{
+				Namespace: ns,
+				Kind:      txnhistory.PointEffect,
+				Key:       []byte(fmt.Sprintf("k%06d", start+i)),
+			}
+		}
+		return effs
+	}
+	makeRangeKeys := func(inc uint64, start, count int) []w30StubWaveKey {
+		keys := make([]w30StubWaveKey, count)
+		for i := 0; i < count; i++ {
+			keys[i] = w30StubWaveKey{
+				inc:       inc,
+				key:       []byte(fmt.Sprintf("k%06d", start+i)),
+				stagedDoc: []byte("v"),
+				rebasable: false,
+			}
+		}
+		return keys
+	}
+
+	runGroup := func(t *testing.T, seq uint64, reqs []*cowCombinerReq) {
+		t.Helper()
+		db := reqs[0].b.db
+		c := db.cow
+		c.writerMu.Lock()
+		c.cut.logicalSeq = seq
+		oldSem := c.cut.semanticRootSet
+		c.cut.semanticRootSet = newTestSemanticState(nil)
+		defer func() {
+			c.writerMu.Lock()
+			c.cut.semanticRootSet = oldSem
+			c.writerMu.Unlock()
+		}()
+		db.executeNativeCOWFlatCombinerGroup(reqs)
+	}
+
+	t.Run("4 disjoint sorted non-rebasable members pass Step A and emit all effects once", func(t *testing.T) {
+		db, backend, owner, cleanup := w30OpenWaveFixture(t)
+		defer cleanup()
+
+		// Prime a clean scratch instance in pool to inspect post-release hygiene indirectly
+		// and verify end-to-end acceptance of all 4 members.
+		var combinedCount int
+		reqs := make([]*cowCombinerReq, 4)
+		stubs := make([]*w30StubWavePlan, 4)
+		for i := 0; i < 4; i++ {
+			effs := makeRangeEffects(xferNS, i*16, 16)
+			stub := &w30StubWavePlan{
+				keys: makeRangeKeys(xferNS.Collection, i*16, 16),
+				onCombine: func(plans []backenddb.NativePrimaryBatchCombinable, _ func(uint64, []byte) ([]byte, bool)) {
+					combinedCount = len(plans)
+				},
+			}
+			stubs[i] = stub
+			reqs[i] = w30MakeReq(t, db, owner, 1, nil, effs, stub, w30NewTrustedIntent(t, backend, 16))
+		}
+		runGroup(t, 1, reqs)
+		if combinedCount != 4 {
+			t.Fatalf("expected all 4 disjoint members combined, got %d", combinedCount)
+		}
+		for i, s := range stubs {
+			if s.inspectCalls.Load() != 1 {
+				t.Fatalf("member %d inspectCalls = %d, want 1", i, s.inspectCalls.Load())
+			}
+		}
+	})
+
+	t.Run("overlapping range materializes and detects exact conflict", func(t *testing.T) {
+		db, backend, owner, cleanup := w30OpenWaveFixture(t)
+		defer cleanup()
+		s0 := &w30StubWavePlan{keys: makeRangeKeys(xferNS.Collection, 0, 16)}
+		s1 := &w30StubWavePlan{keys: makeRangeKeys(xferNS.Collection, 15, 16)} // overlaps k000015
+		r0 := w30MakeReq(t, db, owner, 1, nil, makeRangeEffects(xferNS, 0, 16), s0, w30NewTrustedIntent(t, backend, 16))
+		r1 := w30MakeReq(t, db, owner, 1, nil, makeRangeEffects(xferNS, 15, 16), s1, w30NewTrustedIntent(t, backend, 16))
+		runGroup(t, 1, []*cowCombinerReq{r0, r1})
+		if s0.inspectCalls.Load() != 1 || s1.inspectCalls.Load() != 0 {
+			t.Fatalf("expected overlap rejected at pointFlags check, got inspect=[%d,%d]", s0.inspectCalls.Load(), s1.inspectCalls.Load())
+		}
+		if s0.prepareCalls.Load() != 0 || s1.prepareCalls.Load() != 0 {
+			t.Fatalf("expected acceptedCount < 2 fallback before Step B")
+		}
+	})
+
+	t.Run("later member read dep materializes and detects conflict", func(t *testing.T) {
+		db, backend, owner, cleanup := w30OpenWaveFixture(t)
+		defer cleanup()
+		s0 := &w30StubWavePlan{keys: makeRangeKeys(xferNS.Collection, 0, 16)}
+		s1 := &w30StubWavePlan{keys: makeRangeKeys(xferNS.Collection, 100, 4)}
+		dep1 := []txnhistory.Dependency{{Namespace: xferNS, Kind: txnhistory.PointEffect, Key: []byte("k000005")}}
+		r0 := w30MakeReq(t, db, owner, 1, nil, makeRangeEffects(xferNS, 0, 16), s0, w30NewTrustedIntent(t, backend, 16))
+		r1 := w30MakeReq(t, db, owner, 1, dep1, makeRangeEffects(xferNS, 100, 4), s1, w30NewTrustedIntent(t, backend, 16))
+		runGroup(t, 1, []*cowCombinerReq{r0, r1})
+		if s0.inspectCalls.Load() != 1 || s1.inspectCalls.Load() != 0 {
+			t.Fatalf("expected read-dep conflict rejected at pointFlags check, got inspect=[%d,%d]", s0.inspectCalls.Load(), s1.inspectCalls.Load())
+		}
+	})
+
+	t.Run("intra-member duplicate or unsorted keys fail closed to map path", func(t *testing.T) {
+		db, backend, owner, cleanup := w30OpenWaveFixture(t)
+		defer cleanup()
+		dupEffs := []txnhistory.Effect{
+			{Namespace: xferNS, Kind: txnhistory.PointEffect, Key: []byte("k000001")},
+			{Namespace: xferNS, Kind: txnhistory.PointEffect, Key: []byte("k000001")},
+		}
+		dupKeys := []w30StubWaveKey{
+			{inc: xferNS.Collection, key: []byte("k000001"), stagedDoc: []byte("v")},
+			{inc: xferNS.Collection, key: []byte("k000001"), stagedDoc: []byte("v")},
+		}
+		unsortedEffs := []txnhistory.Effect{
+			{Namespace: xferNS, Kind: txnhistory.PointEffect, Key: []byte("k000005")},
+			{Namespace: xferNS, Kind: txnhistory.PointEffect, Key: []byte("k000003")},
+		}
+		unsortedKeys := []w30StubWaveKey{
+			{inc: xferNS.Collection, key: []byte("k000005"), stagedDoc: []byte("v")},
+			{inc: xferNS.Collection, key: []byte("k000003"), stagedDoc: []byte("v")},
+		}
+		s0 := &w30StubWavePlan{keys: dupKeys}
+		s1 := &w30StubWavePlan{keys: []w30StubWaveKey{{inc: xferNS.Collection, key: []byte("k000001"), stagedDoc: []byte("v")}}}
+		r0 := w30MakeReq(t, db, owner, 1, nil, dupEffs, s0, w30NewTrustedIntent(t, backend, 16))
+		r1 := w30MakeReq(t, db, owner, 1, nil, makeRangeEffects(xferNS, 1, 1), s1, w30NewTrustedIntent(t, backend, 16))
+		runGroup(t, 1, []*cowCombinerReq{r0, r1})
+		if s0.inspectCalls.Load() != 1 || s1.inspectCalls.Load() != 0 {
+			t.Fatalf("dup member should conflict with member 1 on k000001, got inspect=[%d,%d]", s0.inspectCalls.Load(), s1.inspectCalls.Load())
+		}
+
+		s2 := &w30StubWavePlan{keys: unsortedKeys}
+		s3 := &w30StubWavePlan{keys: []w30StubWaveKey{{inc: xferNS.Collection, key: []byte("k000003"), stagedDoc: []byte("v")}}}
+		r2 := w30MakeReq(t, db, owner, 1, nil, unsortedEffs, s2, w30NewTrustedIntent(t, backend, 16))
+		r3 := w30MakeReq(t, db, owner, 1, nil, makeRangeEffects(xferNS, 3, 1), s3, w30NewTrustedIntent(t, backend, 16))
+		runGroup(t, 1, []*cowCombinerReq{r2, r3})
+		if s2.inspectCalls.Load() != 1 || s3.inspectCalls.Load() != 0 {
+			t.Fatalf("unsorted member should conflict with member 1 on k000003, got inspect=[%d,%d]", s2.inspectCalls.Load(), s3.inspectCalls.Load())
+		}
+	})
+
+	t.Run("divergent primary key outside plan.Effects still conflicts via primaryRanges", func(t *testing.T) {
+		db, backend, owner, cleanup := w30OpenWaveFixture(t)
+		defer cleanup()
+		// plan.Effects are strictly disjoint, but InspectNativePrimaryBatch emits overlapping "shared-pk".
+		s0 := &w30StubWavePlan{keys: []w30StubWaveKey{
+			{inc: xferNS.Collection, key: []byte("e00"), stagedDoc: []byte("v")},
+			{inc: xferNS.Collection, key: []byte("shared-pk"), stagedDoc: []byte("v")},
+		}}
+		s1 := &w30StubWavePlan{keys: []w30StubWaveKey{
+			{inc: xferNS.Collection, key: []byte("e10"), stagedDoc: []byte("v")},
+			{inc: xferNS.Collection, key: []byte("shared-pk"), stagedDoc: []byte("v")},
+		}}
+		var combined int
+		s0.onCombine = func(plans []backenddb.NativePrimaryBatchCombinable, _ func(uint64, []byte) ([]byte, bool)) {
+			combined = len(plans)
+		}
+		r0 := w30MakeReq(t, db, owner, 1, nil, makeRangeEffects(xferNS, 0, 4), s0, w30NewTrustedIntent(t, backend, 16))
+		r1 := w30MakeReq(t, db, owner, 1, nil, makeRangeEffects(xferNS, 10, 4), s1, w30NewTrustedIntent(t, backend, 16))
+		runGroup(t, 1, []*cowCombinerReq{r0, r1})
+		if combined != 0 {
+			t.Fatalf("expected divergent overlapping primary key to prevent combine, got combined=%d", combined)
+		}
+		if s0.inspectCalls.Load() != 1 || s1.inspectCalls.Load() != 1 {
+			t.Fatalf("expected both members to reach inspect before primary conflict rejection, got [%d,%d]", s0.inspectCalls.Load(), s1.inspectCalls.Load())
+		}
+	})
+
+	t.Run("mixed rebasable hot keys plus disjoint non-rebasable appends succeeds", func(t *testing.T) {
+		db, backend, owner, cleanup := w30OpenWaveFixture(t)
+		defer cleanup()
+		c := db.cow
+		testAppendJournalEffects(t, c.journal, 2, []txnhistory.Effect{
+			{Namespace: acctNS, Kind: txnhistory.PointEffect, Key: []byte("acct-hot")},
+		})
+
+		var combined int
+		var finalHot []byte
+		reqs := make([]*cowCombinerReq, 4)
+		for i := 0; i < 4; i++ {
+			hotKey := []byte("acct-hot")
+			hotEff := txnhistory.Effect{Namespace: acctNS, Kind: txnhistory.PointEffect, Key: hotKey}
+			xferEffs := makeRangeEffects(xferNS, i*32, 32)
+			effs := append([]txnhistory.Effect{hotEff}, xferEffs...)
+			keys := append(
+				[]w30StubWaveKey{{
+					inc:       acctNS.Collection,
+					key:       hotKey,
+					stagedDoc: []byte(fmt.Sprintf("s%d", i)),
+					liveDoc:   []byte("live"),
+					rebased:   []byte(fmt.Sprintf("reb%d", i)),
+					rebasable: true,
+				}},
+				makeRangeKeys(xferNS.Collection, i*32, 32)...,
+			)
+			stub := &w30StubWavePlan{
+				keys:         keys,
+				rebasableEff: map[int]bool{0: true},
+				rebasableDep: map[int]bool{0: true},
+				hasRebase:    true,
+				onStage: func(intent *backenddb.CommandWALIntent, _ []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+					bk, err := intent.ReplaceTrustedPayloadAndPrecomputeCRC(bytes.Repeat([]byte("m"), 96))
+					return bk, err == nil, err
+				},
+				onCombine: func(plans []backenddb.NativePrimaryBatchCombinable, finalDoc func(uint64, []byte) ([]byte, bool)) {
+					combined = len(plans)
+					if doc, ok := finalDoc(acctNS.Collection, hotKey); ok {
+						finalHot = append([]byte(nil), doc...)
+					}
+				},
+			}
+			reqs[i] = w30MakeReq(t, db, owner, 1, []txnhistory.Dependency{hotEff}, effs, stub, w30NewTrustedIntent(t, backend, 48))
+		}
+		runGroup(t, 2, reqs)
+		if combined != 4 {
+			t.Fatalf("expected all 4 mixed members combined, got %d", combined)
+		}
+		if !bytes.Equal(finalHot, []byte("reb3")) {
+			t.Fatalf("finalDoc(acct-hot) = %q, want %q", finalHot, "reb3")
+		}
+	})
+
+	t.Run("scratch trackers leave pointFlags and primaryState empty until materialization", func(t *testing.T) {
+		s := acquireNativeWaveScratch()
+		defer releaseNativeWaveScratch(s)
+		// Member 0: strictly ascending non-rebasable primary keys.
+		for i := 0; i < 4; i++ {
+			if !s.inspectPrimaryKey(xferNS.Collection, []byte(fmt.Sprintf("k%02d", i))) {
+				t.Fatalf("member 0 key %d unexpectedly rejected", i)
+			}
+		}
+		if len(s.trialPrimary) != 0 || len(s.primaryState) != 0 {
+			t.Fatalf("expected disjoint member 0 to bypass trialPrimary/primaryState, got trial=%d map=%d", len(s.trialPrimary), len(s.primaryState))
+		}
+		s.commitTrialPrimaryRanges()
+		if s.numPrimaryRanges != 1 || !s.primaryRanges[0].active || len(s.primaryState) != 0 {
+			t.Fatalf("expected active primaryRanges[0] with empty primaryState, got num=%d active=%v map=%d", s.numPrimaryRanges, s.primaryRanges[0].active, len(s.primaryState))
+		}
+		// Member 1: disjoint range stays in primaryRanges.
+		s.memberMuts = 0
+		for i := 10; i < 14; i++ {
+			if !s.inspectPrimaryKey(xferNS.Collection, []byte(fmt.Sprintf("k%02d", i))) {
+				t.Fatalf("member 1 key %d unexpectedly rejected", i)
+			}
+		}
+		s.commitTrialPrimaryRanges()
+		if !s.primaryRanges[0].active || len(s.primaryState) != 0 || len(s.primaryRanges[0].spans) != 2 {
+			t.Fatalf("expected 2 active primary spans and empty primaryState, got active=%v spans=%d map=%d", s.primaryRanges[0].active, len(s.primaryRanges[0].spans), len(s.primaryState))
+		}
+		// Member 2: overlapping key materializes primaryRanges[0] and rejects conflict.
+		s.memberMuts = 0
+		if s.inspectPrimaryKey(xferNS.Collection, []byte("k02")) {
+			t.Fatal("expected overlapping key k02 to be rejected")
+		}
+		s.rollbackTrialPrimaryRanges()
+		if s.primaryRanges[0].active || len(s.primaryState) != 8 {
+			t.Fatalf("expected materialized primaryState with 8 keys, got active=%v map=%d", s.primaryRanges[0].active, len(s.primaryState))
+		}
+		// Effect range materialization populates pointFlags with Write|NonRebaseWrite.
+		effs := makeRangeEffects(xferNS, 0, 4)
+		s.effectRanges[0] = nativeWaveEffectRangeNS{
+			ns:     xferNS,
+			active: true,
+			used:   true,
+			spans:  []nativeWaveEffectSpan{{minKey: "k000000", maxKey: "k000003", effs: effs}},
+		}
+		s.numEffectRanges = 1
+		s.materializeEffectRangeNS(0)
+		if s.effectRanges[0].active || len(s.pointFlags) != 4 {
+			t.Fatalf("expected materialized pointFlags with 4 keys, got active=%v map=%d", s.effectRanges[0].active, len(s.pointFlags))
+		}
+		for _, eff := range effs {
+			k := nativeWavePointKey{ns: xferNS, key: string(eff.Key)}
+			want := nativeWavePointWrite | nativeWavePointNonRebaseWrite
+			if s.pointFlags[k] != want {
+				t.Fatalf("pointFlags[%q] = %#x, want %#x", eff.Key, s.pointFlags[k], want)
+			}
+		}
+	})
+}
+
+func BenchmarkNativeWaveFlatCombiner_MixedRebaseAndAppend(b *testing.B) {
+	acctNS := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}
+	xferNS := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 2, Domain: 1, Interpretation: 1}
+	const (
+		numMembers    = 8
+		appendsPerMem = 256
+	)
+
+	db, backend, owner := openCOWCombinerFixture(b, "", true, backenddb.DurabilityWALOnRelaxed, 4, 0)
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+	c := db.cow
+	if err := c.ensureTxnJournal(); err != nil {
+		b.Fatal(err)
+	}
+	c.waveWorkersEnabled = true
+	testAppendJournalEffects(b, c.journal, 2, []txnhistory.Effect{
+		{Namespace: acctNS, Kind: txnhistory.PointEffect, Key: []byte("acct-0")},
+		{Namespace: acctNS, Kind: txnhistory.PointEffect, Key: []byte("acct-1")},
+	})
+	oldSem := c.cut.semanticRootSet
+	c.cut.semanticRootSet = newTestSemanticState(nil)
+	c.cut.logicalSeq = 2
+	defer func() {
+		c.writerMu.Lock()
+		c.cut.semanticRootSet = oldSem
+		c.writerMu.Unlock()
+	}()
+
+	// Precompute a realistic re-encoded payload once outside the loop so the
+	// benchmark measures leader dispatch + CRC/backup + Step A/B overhead cleanly.
+	hotKeys := [][]byte{[]byte("acct-0"), []byte("acct-1")}
+	rebasedPayload := bytes.Repeat([]byte("R"), 512)
+	origPayload := bytes.Repeat([]byte("O"), 512)
+
+	group := make([]*cowCombinerReq, numMembers)
+	intents := make([]*backenddb.CommandWALIntent, numMembers)
+	for m := 0; m < numMembers; m++ {
+		effs := make([]txnhistory.Effect, 0, len(hotKeys)+appendsPerMem)
+		deps := make([]txnhistory.Dependency, 0, len(hotKeys))
+		keys := make([]w30StubWaveKey, 0, len(hotKeys)+appendsPerMem)
+		rebEff := make(map[int]bool, len(hotKeys))
+		rebDep := make(map[int]bool, len(hotKeys))
+		for hi, hk := range hotKeys {
+			eff := txnhistory.Effect{Namespace: acctNS, Kind: txnhistory.PointEffect, Key: hk}
+			deps = append(deps, eff)
+			effs = append(effs, eff)
+			rebEff[hi] = true
+			rebDep[hi] = true
+			keys = append(keys, w30StubWaveKey{
+				inc:       acctNS.Collection,
+				key:       hk,
+				stagedDoc: origPayload[:64],
+				liveDoc:   origPayload[:64],
+				rebased:   rebasedPayload[:64],
+				rebasable: true,
+			})
+		}
+		base := m * appendsPerMem
+		for j := 0; j < appendsPerMem; j++ {
+			k := []byte(fmt.Sprintf("xfer-%08d", base+j))
+			effs = append(effs, txnhistory.Effect{Namespace: xferNS, Kind: txnhistory.PointEffect, Key: k})
+			keys = append(keys, w30StubWaveKey{
+				inc:       xferNS.Collection,
+				key:       k,
+				stagedDoc: origPayload[:64],
+				rebasable: false,
+			})
+		}
+		stub := &w30StubWavePlan{
+			keys:         keys,
+			rebasableEff: rebEff,
+			rebasableDep: rebDep,
+			hasRebase:    true,
+			onStage: func(intent *backenddb.CommandWALIntent, _ []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+				// Simulate ~30us WAL payload re-encode + CRC work per rebased member.
+				var acc uint64
+				for i := 0; i < 4000; i++ {
+					acc += uint64(i) * 2654435761
+				}
+				_ = acc
+				bk, err := intent.ReplaceTrustedPayloadAndPrecomputeCRC(rebasedPayload)
+				return bk, err == nil, err
+			},
+		}
+		intents[m] = w30NewTrustedIntent(b, backend, len(origPayload))
+		group[m] = w30MakeReq(b, db, owner, 1, deps, effs, stub, intents[m])
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for m := 0; m < numMembers; m++ {
+			select {
+			case <-group[m].done:
+			default:
+			}
+			group[m].fallbackStandalone = false
+			group[m].err = nil
+		}
+		c.writerMu.Lock()
+		db.executeNativeCOWFlatCombinerGroup(group)
+	}
 }

@@ -7051,6 +7051,20 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 			dst = patchSlab.reserveDst(len(docBytes) + 32)
 		}
 	}
+	if s.format == collections.DocumentFormatJSON && !s.hasChecks && !s.hasNarrowIntInc && !s.hasDomainInc && !rowSchemaHasGeneratedCols(s.schema) && len(rowOps) == 1 {
+		if repl, chg, handled, fErr := tryFastFlatJSONGuardAndSingleIntIncIntoCore(dst, docBytes, "", false, sqlSimpleIntGuard{}, rowOps[0], true); handled {
+			if fErr != nil {
+				return nil, false, fErr
+			}
+			if !chg {
+				return nil, false, nil
+			}
+			if dst != nil {
+				repl = patchSlab.finish(dst, repl)
+			}
+			return repl, true, nil
+		}
+	}
 	var (
 		repl               []byte
 		patchedJSON        []byte
@@ -7183,7 +7197,7 @@ func (s *sqlRCRebaseBatchState) tryApplyCommitRebaseStatelessInto(idx int, docBy
 	if len(rowOps) != 1 {
 		return nil, false, false, nil
 	}
-	return tryFastFlatJSONGuardAndSingleIntIncInto(dst, docBytes, guardCol, hasGuard, guard, rowOps[0])
+	return tryFastFlatJSONGuardAndSingleIntIncIntoCore(dst, docBytes, guardCol, hasGuard, guard, rowOps[0], true)
 }
 
 func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]byte, bool, error) {

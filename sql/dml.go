@@ -2293,6 +2293,18 @@ func tryFastFlatJSONGuardAndSingleIntIncInto(
 	guard sqlSimpleIntGuard,
 	op compiledUpdateOp,
 ) ([]byte, bool, bool, error) {
+	return tryFastFlatJSONGuardAndSingleIntIncIntoCore(dst, current, guardCol, hasGuard, guard, op, false)
+}
+
+func tryFastFlatJSONGuardAndSingleIntIncIntoCore(
+	dst []byte,
+	current []byte,
+	guardCol string,
+	hasGuard bool,
+	guard sqlSimpleIntGuard,
+	op compiledUpdateOp,
+	skipNarrowCheck bool,
+) ([]byte, bool, bool, error) {
 	if op.Kind != updateOpInc || op.IsFloat || op.IsUint || op.DefaultCol != nil || op.RowCol == nil {
 		return nil, false, false, nil
 	}
@@ -2375,7 +2387,7 @@ func tryFastFlatJSONGuardAndSingleIntIncInto(
 	if err != nil {
 		return nil, false, true, schemaErr("22003", "%s", err.Error())
 	}
-	if !checkDocSignedIncInt64OK(op, next) {
+	if !skipNarrowCheck && !checkDocSignedIncInt64OK(op, next) {
 		return nil, false, false, nil
 	}
 	var numBuf [24]byte

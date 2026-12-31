@@ -11645,3 +11645,252 @@ func TestStageIncrementalSnapshot_NonInventoryETagLessDedupAfterSHA256(t *testin
 		}
 	})
 }
+
+type tracingRangeFSBackend struct {
+	*FSBackend
+	mu           sync.Mutex
+	rangeCalls   int
+	rangeBytes   int64
+	uniqueStacks map[string]int
+}
+
+func (b *tracingRangeFSBackend) recordRange(op, key string, off, length int64) {
+	var buf [8192]byte
+	n := runtime.Stack(buf[:], false)
+	stack := string(buf[:n])
+	b.mu.Lock()
+	b.rangeCalls++
+	b.rangeBytes += length
+	if b.uniqueStacks == nil {
+		b.uniqueStacks = make(map[string]int)
+	}
+	b.uniqueStacks[op+" "+key+"\n"+stack]++
+	b.mu.Unlock()
+}
+
+func (b *tracingRangeFSBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	b.recordRange("GetRange", key, offset, length)
+	return b.FSBackend.GetRange(ctx, key, offset, length)
+}
+
+func (b *tracingRangeFSBackend) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.recordRange("GetRangeVerifiedRouted", key, offset, length)
+	return b.FSBackend.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+func TestOpenHybridSnapshot_ColdOpenAvoidsRemoteSegmentScans(t *testing.T) {
+	ctx := context.Background()
+	val := bytes.Repeat([]byte("hybrid-cold-open-payload-0123456789-"), 8)
+
+	runCase := func(t *testing.T, liveStage bool) {
+		srcDir := t.TempDir()
+		opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, srcDir)
+		opts.ValueLog.PointerThreshold = 64
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open(src): %v", err)
+		}
+		closedSrc := false
+		defer func() {
+			if !closedSrc {
+				_ = d.Close()
+			}
+		}()
+		for i := 0; i < 600; i++ {
+			k := fmt.Sprintf("key/%06d", i)
+			if err := d.Set([]byte(k), val); err != nil {
+				t.Fatalf("Set(%d): %v", i, err)
+			}
+			if i%150 == 149 {
+				if err := d.Checkpoint(); err != nil {
+					t.Fatalf("Checkpoint: %v", err)
+				}
+			}
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("final Checkpoint: %v", err)
+		}
+
+		fsb, err := NewFSBackend(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		var manifest *SnapshotManifest
+		if liveStage {
+			stageDir, cleanup, err := StageSnapshotDir(ctx, srcDir, StageDirOptions{
+				LiveDB:      d,
+				StagingRoot: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("StageSnapshotDir(live): %v", err)
+			}
+			defer cleanup()
+			manifest, err = PublishIncrementalSnapshot(ctx, nil, stageDir, fsb, "hybrid-cold", nil, PublishOptions{
+				SnapshotID: "snap-hybrid-cold-live-1",
+			})
+			if err != nil {
+				t.Fatalf("PublishIncrementalSnapshot(live): %v", err)
+			}
+		} else {
+			if err := d.Close(); err != nil {
+				t.Fatalf("Close(src): %v", err)
+			}
+			closedSrc = true
+			manifest, err = PublishIncrementalSnapshot(ctx, nil, srcDir, fsb, "hybrid-cold", nil, PublishOptions{
+				SnapshotID: "snap-hybrid-cold-closed-1",
+			})
+			if err != nil {
+				t.Fatalf("PublishIncrementalSnapshot(closed): %v", err)
+			}
+		}
+		t.Logf("published snapshot (live=%v): segments=%d metaBytes=%d", liveStage, len(manifest.RemoteSegments), manifest.MetaBytes)
+		if len(manifest.RemoteSegments) < 2 {
+			t.Fatalf("expected multi-segment snapshot, got %d segments", len(manifest.RemoteSegments))
+		}
+
+		traced := &tracingRangeFSBackend{FSBackend: fsb}
+
+		// Control: OpenRemoteSnapshot (ReadOnly=true) does 0 range calls.
+		roDir := t.TempDir()
+		roHandle, err := OpenRemoteSnapshot(ctx, roDir, traced, "hybrid-cold", OpenOptions{})
+		if err != nil {
+			t.Fatalf("OpenRemoteSnapshot: %v", err)
+		}
+		_ = roHandle.Close()
+		traced.mu.Lock()
+		roCalls := traced.rangeCalls
+		traced.rangeCalls = 0
+		traced.rangeBytes = 0
+		traced.uniqueStacks = nil
+		traced.mu.Unlock()
+		if roCalls != 0 {
+			t.Fatalf("OpenRemoteSnapshot issued %d range calls, want 0", roCalls)
+		}
+
+		// Cold OpenHybridSnapshot must issue 0 remote segment range calls.
+		hybridDir := t.TempDir()
+		h, err := OpenHybridSnapshot(ctx, hybridDir, traced, "hybrid-cold", OpenOptions{})
+		if err != nil {
+			t.Fatalf("OpenHybridSnapshot(cold): %v", err)
+		}
+
+		traced.mu.Lock()
+		coldCalls := traced.rangeCalls
+		coldBytes := traced.rangeBytes
+		stacks := traced.uniqueStacks
+		traced.mu.Unlock()
+
+		t.Logf("OpenHybridSnapshot(cold, live=%v) rangeCalls=%d rangeBytes=%d", liveStage, coldCalls, coldBytes)
+		if coldCalls > 0 {
+			_ = h.Close()
+			printed := 0
+			for st, cnt := range stacks {
+				if printed < 5 {
+					t.Logf("=== STACK (count=%d) ===\n%s", cnt, st)
+					printed++
+				}
+			}
+			t.Fatalf("cold OpenHybridSnapshot issued %d remote range calls (%d bytes), want 0", coldCalls, coldBytes)
+		}
+
+		// Verify cold read of a published key works.
+		got, err := h.DB.Get([]byte("key/000042"))
+		if err != nil || !bytes.Equal(got, val) {
+			_ = h.Close()
+			t.Fatalf("cold Get(key/000042): err=%v match=%v", err, bytes.Equal(got, val))
+		}
+
+		// Perform hot local writes: insert, overwrite cold key, delete cold key, Checkpoint.
+		hotVal := bytes.Repeat([]byte("hot-local-write-payload-"), 8)
+		overwrittenVal := bytes.Repeat([]byte("overwritten-cold-payload-"), 8)
+		if err := h.DB.Set([]byte("hot/000001"), hotVal); err != nil {
+			_ = h.Close()
+			t.Fatalf("Set(hot/000001): %v", err)
+		}
+		if err := h.DB.Set([]byte("key/000010"), overwrittenVal); err != nil {
+			_ = h.Close()
+			t.Fatalf("Set(key/000010): %v", err)
+		}
+		if err := h.DB.Delete([]byte("key/000020")); err != nil {
+			_ = h.Close()
+			t.Fatalf("Delete(key/000020): %v", err)
+		}
+		if err := h.DB.Checkpoint(); err != nil {
+			_ = h.Close()
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatalf("Close(hybrid #1): %v", err)
+		}
+
+		// Reopen the same hybridDir; reopen must also issue 0 remote range calls.
+		traced.mu.Lock()
+		traced.rangeCalls = 0
+		traced.rangeBytes = 0
+		traced.uniqueStacks = nil
+		traced.mu.Unlock()
+
+		h2, err := OpenHybridSnapshot(ctx, hybridDir, traced, "hybrid-cold", OpenOptions{})
+		if err != nil {
+			t.Fatalf("OpenHybridSnapshot(reopen): %v", err)
+		}
+		defer func() { _ = h2.Close() }()
+
+		traced.mu.Lock()
+		reopenCalls, reopenBytes := traced.rangeCalls, traced.rangeBytes
+		traced.mu.Unlock()
+		if reopenCalls != 0 {
+			t.Fatalf("reopen OpenHybridSnapshot issued %d remote range calls (%d bytes), want 0", reopenCalls, reopenBytes)
+		}
+
+		// Verify hot insert, overwritten cold key, deleted cold key, and unmodified cold key.
+		if got, err := h2.DB.Get([]byte("hot/000001")); err != nil || !bytes.Equal(got, hotVal) {
+			t.Fatalf("reopen Get(hot/000001): err=%v match=%v", err, bytes.Equal(got, hotVal))
+		}
+		if got, err := h2.DB.Get([]byte("key/000010")); err != nil || !bytes.Equal(got, overwrittenVal) {
+			t.Fatalf("reopen Get(key/000010): err=%v match=%v", err, bytes.Equal(got, overwrittenVal))
+		}
+		if got, err := h2.DB.Get([]byte("key/000020")); err != nil || got != nil {
+			t.Fatalf("reopen Get(key/000020): err=%v got=%q, want nil", err, got)
+		}
+		if got, err := h2.DB.Get([]byte("key/000599")); err != nil || !bytes.Equal(got, val) {
+			t.Fatalf("reopen Get(key/000599): err=%v match=%v", err, bytes.Equal(got, val))
+		}
+
+		// Run ValueLogGC on hybrid DB and verify data + subsequent reopen remain clean.
+		if _, err := h2.DB.ValueLogGC(ctx, treedb.ValueLogGCOptions{}); err != nil {
+			t.Fatalf("ValueLogGC(hybrid): %v", err)
+		}
+		if err := h2.Close(); err != nil {
+			t.Fatalf("Close(hybrid #2): %v", err)
+		}
+
+		traced.mu.Lock()
+		traced.rangeCalls = 0
+		traced.rangeBytes = 0
+		traced.uniqueStacks = nil
+		traced.mu.Unlock()
+
+		h3, err := OpenHybridSnapshot(ctx, hybridDir, traced, "hybrid-cold", OpenOptions{})
+		if err != nil {
+			t.Fatalf("OpenHybridSnapshot(post-GC reopen): %v", err)
+		}
+		defer func() { _ = h3.Close() }()
+
+		traced.mu.Lock()
+		postGCCalls := traced.rangeCalls
+		traced.mu.Unlock()
+		if postGCCalls != 0 {
+			t.Fatalf("post-GC reopen OpenHybridSnapshot issued %d remote range calls, want 0", postGCCalls)
+		}
+		if got, err := h3.DB.Get([]byte("key/000042")); err != nil || !bytes.Equal(got, val) {
+			t.Fatalf("post-GC Get(key/000042): err=%v match=%v", err, bytes.Equal(got, val))
+		}
+		if got, err := h3.DB.Get([]byte("hot/000001")); err != nil || !bytes.Equal(got, hotVal) {
+			t.Fatalf("post-GC Get(hot/000001): err=%v match=%v", err, bytes.Equal(got, hotVal))
+		}
+	}
+
+	t.Run("ClosedSnapshot", func(t *testing.T) { runCase(t, false) })
+	t.Run("LiveStagedSnapshot", func(t *testing.T) { runCase(t, true) })
+}

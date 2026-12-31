@@ -297,6 +297,9 @@ func (cp *CompiledPlan) canonicalTypedColumnarSlots() map[int]bool {
 	out := make(map[int]bool, n)
 	for slot := 0; slot < n; slot++ {
 		f, ok := cachedLayout.FieldByPath(cp.projectedFields[slot])
+		if !ok {
+			f, ok = cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
+		}
 		if !ok || f.Owner != collections.TypedStorageOwnerColumnPart {
 			continue
 		}

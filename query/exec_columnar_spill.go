@@ -102,16 +102,20 @@ func (radixSpillReadBudgetDeniedError) Unwrap() error { return ErrMemoryLimitExc
 var errRadixSpillReadBudgetDenied error = radixSpillReadBudgetDeniedError{}
 
 type radixSpillTestHooks struct {
-	forcePartitions         int // if > 0 and power-of-two, override partition count
-	forceSampleParts        int // if > 0, override sampled-partition count M for unordered LIMIT
-	forceL2SubParts         int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
-	forceDisable            bool
-	onSpillDir              func(dir string)
-	onComplete              func(stats radixExecTelemetry)
-	onCombinedLUTFallback   func()
-	onComputedLUTBuild      func()
-	onComputedLUTCacheBuild func(isI8, cached bool)
-	onSelectionChunk        func()
+	forcePartitions          int // if > 0 and power-of-two, override partition count
+	forceSampleParts         int // if > 0, override sampled-partition count M for unordered LIMIT
+	forceL2SubParts          int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
+	forceDisable             bool
+	forceDisableAggDiffPrune bool
+	forceDisablePartAggSplit bool
+	onSpillDir               func(dir string)
+	onComplete               func(stats radixExecTelemetry)
+	onCombinedLUTFallback    func()
+	onComputedLUTBuild       func()
+	onComputedLUTCacheBuild  func(isI8, cached bool)
+	onSelectionChunk         func()
+	onTopKPruneDiff          func(used bool, pruned int64)
+	onPartDictGranule        func(partID uint64, workerID int)
 }
 
 type radixExecTelemetry struct {

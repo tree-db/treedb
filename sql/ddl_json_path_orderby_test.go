@@ -487,25 +487,14 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 		t.Fatalf("replay SHOW CREATE TABLE hybrid_json (%q): %v", hybridShow, err)
 	}
 
-	// ENUM validation on UPDATE of a PATH column + JOIN on PATH columns (including alias-collision guard).
-	if _, err := db.ExecContext(ctx, `CREATE TYPE hybrid_op_enum AS ENUM ('create', 'update', 'delete')`); err != nil {
-		t.Fatalf("CREATE TYPE hybrid_op_enum: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE enum_path_tbl (id TEXT NOT NULL, op hybrid_op_enum PATH 'commit.operation') ENGINE = hybrid WITH (document_format = 'json')`); err != nil {
-		t.Fatalf("CREATE TABLE enum_path_tbl: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO enum_path_tbl (id, op) VALUES ('e1', 'create')`); err != nil {
-		t.Fatalf("INSERT enum_path_tbl: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE enum_path_tbl SET op = 'not_in_enum' WHERE id = 'e1'`); err == nil {
-		t.Fatalf("expected ENUM validation failure on UPDATE of PATH column, got nil")
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE enum_path_tbl SET op = 'delete' WHERE id = 'e1'`); err != nil {
-		t.Fatalf("valid ENUM UPDATE on PATH column: %v", err)
-	}
-
 	// JOIN where both local and foreign tables use PATH columns AND joined alias is "commit"
 	// (testing primary PATH alias-shadowing protection + foreign PATH projection & JOIN ON).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE join_lhs_path (id TEXT NOT NULL, op TEXT PATH 'commit.operation') ENGINE = hybrid WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE join_lhs_path: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO join_lhs_path (id, op) VALUES ('e1', 'delete')`); err != nil {
+		t.Fatalf("INSERT join_lhs_path: %v", err)
+	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE join_rhs_path (op_key TEXT PATH 'rhs.operation', label TEXT PATH 'rhs.label') ENGINE = hybrid WITH (document_format = 'json')`); err != nil {
 		t.Fatalf("CREATE TABLE join_rhs_path: %v", err)
 	}
@@ -516,7 +505,7 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 		t.Fatalf("INSERT join_rhs_path: %v", err)
 	}
 	var jLocalOp, jForeignLabel string
-	if err := db.QueryRowContext(ctx, `SELECT l.op, "commit".label FROM enum_path_tbl AS l JOIN join_rhs_path AS "commit" ON l.op = "commit".op_key`).Scan(&jLocalOp, &jForeignLabel); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT l.op, "commit".label FROM join_lhs_path AS l JOIN join_rhs_path AS "commit" ON l.op = "commit".op_key`).Scan(&jLocalOp, &jForeignLabel); err != nil {
 		t.Fatalf("SELECT JOIN on PATH columns with colliding alias: %v", err)
 	}
 	if jLocalOp != "delete" || jForeignLabel != "DeletedOp" {
@@ -526,14 +515,14 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 	// Extended-SQL CTE / subquery / UNION ALL materialization resolves PATH columns
 	// (and multi-document transactions fail closed on typed-storage collections).
 	var cteOp string
-	if err := db.QueryRowContext(ctx, `WITH cte AS (SELECT id, op FROM enum_path_tbl) SELECT op FROM cte WHERE id = 'e1'`).Scan(&cteOp); err != nil {
+	if err := db.QueryRowContext(ctx, `WITH cte AS (SELECT id, op FROM join_lhs_path) SELECT op FROM cte WHERE id = 'e1'`).Scan(&cteOp); err != nil {
 		t.Fatalf("CTE SELECT on PATH column: %v", err)
 	}
 	if cteOp != "delete" {
 		t.Fatalf("CTE SELECT on PATH column got %q, want \"delete\"", cteOp)
 	}
 	var subOp string
-	if err := db.QueryRowContext(ctx, `SELECT op FROM (SELECT id, op FROM enum_path_tbl UNION ALL SELECT 'z', 'none') AS sub WHERE id = 'e1'`).Scan(&subOp); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT op FROM (SELECT id, op FROM join_lhs_path UNION ALL SELECT 'z', 'none') AS sub WHERE id = 'e1'`).Scan(&subOp); err != nil {
 		t.Fatalf("subquery UNION ALL SELECT on PATH column: %v", err)
 	}
 	if subOp != "delete" {
@@ -544,7 +533,7 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 		t.Fatalf("BeginTx(txRead): %v", err)
 	}
 	var txCteOp string
-	if err := txRead.QueryRowContext(ctx, `WITH cte AS (SELECT id, op FROM enum_path_tbl) SELECT op FROM cte WHERE id = 'e1'`).Scan(&txCteOp); err == nil {
+	if err := txRead.QueryRowContext(ctx, `WITH cte AS (SELECT id, op FROM join_lhs_path) SELECT op FROM cte WHERE id = 'e1'`).Scan(&txCteOp); err == nil {
 		_ = txRead.Rollback()
 		t.Fatalf("expected legacy multi-doc tx SELECT on typed-storage table to fail closed, got %q", txCteOp)
 	}
@@ -592,7 +581,8 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 		}
 	}
 
-	// Transactional ALTER TABLE ADD COLUMN ... PATH, ON CONFLICT, RETURNING, and DOMAIN numeric increment fail closed.
+	// Transactional ALTER TABLE ADD COLUMN ... PATH, user-defined ENUM/DOMAIN + PATH,
+	// raw _doc INSERT, direct physical/overlapping write targets, ON CONFLICT, and RETURNING fail closed.
 	txAlt, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatalf("BeginTx(txAlt): %v", err)
@@ -607,28 +597,28 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 	}
 	_ = txAlt.Rollback()
 
-	for _, unsupportedDML := range []string{
-		`INSERT INTO enum_path_tbl (id, op) VALUES ('e2', 'create') RETURNING op`,
-		`UPDATE enum_path_tbl SET op = 'create' WHERE id = 'e1' RETURNING op`,
-		`DELETE FROM enum_path_tbl WHERE id = 'e1' RETURNING op`,
-		`INSERT INTO hybrid_json (kind, op, cnt) VALUES ('commit', 'create', 99) ON CONFLICT (op) DO NOTHING`,
-	} {
-		if _, err := db.ExecContext(ctx, unsupportedDML); err == nil {
-			t.Fatalf("expected %q to fail closed on custom PATH table, got nil", unsupportedDML)
-		}
+	if _, err := db.ExecContext(ctx, `CREATE TYPE hybrid_op_enum AS ENUM ('create', 'update', 'delete')`); err != nil {
+		t.Fatalf("CREATE TYPE hybrid_op_enum: %v", err)
 	}
-
 	if _, err := db.ExecContext(ctx, `CREATE DOMAIN pos_cnt_dom AS BIGINT CHECK (VALUE >= 0)`); err != nil {
 		t.Fatalf("CREATE DOMAIN pos_cnt_dom: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE dom_path_tbl (id TEXT NOT NULL, cnt pos_cnt_dom PATH 'commit.cnt') ENGINE = hybrid WITH (document_format = 'json')`); err != nil {
-		t.Fatalf("CREATE TABLE dom_path_tbl: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO dom_path_tbl (id, cnt) VALUES ('d1', 5)`); err != nil {
-		t.Fatalf("INSERT dom_path_tbl: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE dom_path_tbl SET cnt = cnt - 10 WHERE id = 'd1'`); err == nil {
-		t.Fatalf("expected numeric increment on DOMAIN column with custom PATH to fail closed, got nil")
+	for _, unsupportedStmt := range []string{
+		`CREATE TABLE enum_path_bad (id TEXT NOT NULL, op hybrid_op_enum PATH 'commit.operation') ENGINE = hybrid WITH (document_format = 'json')`,
+		`CREATE TABLE dom_path_bad (id TEXT NOT NULL, cnt pos_cnt_dom PATH 'commit.cnt') ENGINE = hybrid WITH (document_format = 'json')`,
+		`INSERT INTO join_lhs_path (_doc) VALUES ('{"id":"e2","commit":{"operation":"create"}}')`,
+		`INSERT INTO join_lhs_path (id, "commit.operation") VALUES ('e2', 'create')`,
+		`INSERT INTO join_lhs_path (id, op, commit) VALUES ('e2', 'create', 'bad')`,
+		`UPDATE join_lhs_path SET "commit.operation" = 'create' WHERE id = 'e1'`,
+		`UPDATE join_lhs_path SET commit = 'bad' WHERE id = 'e1'`,
+		`INSERT INTO join_lhs_path (id, op) VALUES ('e2', 'create') RETURNING op`,
+		`UPDATE join_lhs_path SET op = 'create' WHERE id = 'e1' RETURNING op`,
+		`DELETE FROM join_lhs_path WHERE id = 'e1' RETURNING op`,
+		`INSERT INTO hybrid_json (kind, op, cnt) VALUES ('commit', 'create', 99) ON CONFLICT (op) DO NOTHING`,
+	} {
+		if _, err := db.ExecContext(ctx, unsupportedStmt); err == nil {
+			t.Fatalf("expected %q to fail closed, got nil", unsupportedStmt)
+		}
 	}
 
 	// 3. Invalid PATH syntax and unsupported engines fail closed with clear errors.

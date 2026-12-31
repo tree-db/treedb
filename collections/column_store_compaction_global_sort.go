@@ -1517,6 +1517,14 @@ func (d *compactStringDictArena) stringAt(code uint32) string {
 	return string(d.bytesAt(code))
 }
 
+func (d *compactStringDictArena) stringViewAt(code uint32) string {
+	raw := d.bytesAt(code)
+	if len(raw) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(raw), len(raw))
+}
+
 func (d *compactStringDictArena) estimatedBytes() int64 {
 	total := int64(len(d.arena)) + int64(len(d.offsets))*4 + int64(len(d.hashes))*8
 	if d.tableLive {
@@ -2038,6 +2046,14 @@ func (col *compactBucketColumn) valueAt(rowIdx int) columnDeclaredValue {
 }
 
 func (col *compactBucketColumn) sortAtomAt(rowIdx int) (globalSortKeyAtom, error) {
+	return col.sortAtomWithStringMode(rowIdx, false)
+}
+
+func (col *compactBucketColumn) sortAtomViewAt(rowIdx int) (globalSortKeyAtom, error) {
+	return col.sortAtomWithStringMode(rowIdx, true)
+}
+
+func (col *compactBucketColumn) sortAtomWithStringMode(rowIdx int, borrowArena bool) (globalSortKeyAtom, error) {
 	if col.flags != nil && col.flags[rowIdx] != compactFlagPresent {
 		return globalSortKeyAtom{isNull: true}, nil
 	}
@@ -2069,6 +2085,9 @@ func (col *compactBucketColumn) sortAtomAt(rowIdx int) (globalSortKeyAtom, error
 		}
 		return globalSortKeyAtom{i64: b}, nil
 	case ColumnStoreValueString:
+		if borrowArena {
+			return globalSortKeyAtom{isString: true, str: col.strDict.stringViewAt(col.codes[rowIdx])}, nil
+		}
 		return globalSortKeyAtom{isString: true, str: col.strDict.stringAt(col.codes[rowIdx])}, nil
 	default:
 		return globalSortAtomFromDeclaredValue(col.valueAt(rowIdx))
@@ -6146,7 +6165,7 @@ func sortCompactBucketOrderWithScratch(
 	for i := 0; i < n; i++ {
 		off := i * numKeys
 		for si, cIdx := range sortColIdxInAll {
-			atom, err := bucket.cols[cIdx].sortAtomAt(i)
+			atom, err := bucket.cols[cIdx].sortAtomViewAt(i)
 			if err != nil {
 				return nil, err
 			}

@@ -871,8 +871,17 @@ func compileUpdateOpsWithMetaInto(dst []compiledUpdateOp, ctx context.Context, a
 		if err := normalizeUpdateOpUUIDValue(&ops[i]); err != nil {
 			return nil, err
 		}
-		if schema == nil {
-			if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, ops[i].Path); ok {
+	}
+	if schema == nil {
+		hasCustomPath := metaHasCustomColumnJSONPath(meta)
+		var effPaths []string
+		if hasCustomPath {
+			effPaths = make([]string, 0, len(ops))
+		}
+		for i := range ops {
+			logicalTarget := ops[i].Path
+			effPath := logicalTarget
+			if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, logicalTarget); ok {
 				if ops[i].Kind == updateOpInc && mgr != nil && table != "" {
 					if !enumColsLoaded {
 						loaded, lErr := loadTableEnumColumnsCtx(ctx, mgr, table)
@@ -882,12 +891,23 @@ func compileUpdateOpsWithMetaInto(dst []compiledUpdateOp, ctx context.Context, a
 						enumCols = loaded
 						enumColsLoaded = true
 					}
-					if ut, hasUT := enumCols[ops[i].Path]; hasUT && ut.Kind == UserTypeDomain {
-						return nil, fmt.Errorf("%w: numeric increment on DOMAIN column %q with custom PATH is not supported", ErrUnsupportedSQL, ops[i].Path)
+					if ut, hasUT := enumCols[logicalTarget]; hasUT && ut.Kind == UserTypeDomain {
+						return nil, fmt.Errorf("%w: numeric increment on DOMAIN column %q with custom PATH is not supported", ErrUnsupportedSQL, logicalTarget)
 					}
 				}
-				ops[i].Path = mappedPath
+				effPath = mappedPath
+			} else if hasCustomPath {
+				if err := checkUndeclaredWriteTargetAgainstCustomJSONPaths(meta, logicalTarget); err != nil {
+					return nil, err
+				}
 			}
+			if hasCustomPath {
+				if err := checkOverlappingResolvedWritePath(effPaths, effPath); err != nil {
+					return nil, err
+				}
+				effPaths = append(effPaths, effPath)
+			}
+			ops[i].Path = effPath
 		}
 	}
 	for _, op := range ops {
@@ -4531,9 +4551,17 @@ func prepareInsertDocsWithMgrAndMeta(
 	if err != nil {
 		return nil, nil, err
 	}
+	hasCustomPath := metaHasCustomColumnJSONPath(meta)
+	if docColIdx >= 0 && hasCustomPath {
+		return nil, nil, fmt.Errorf("%w: raw doc INSERT is not supported on tables with custom column PATH mappings", ErrUnsupportedSQL)
+	}
 	resolvedCols := make([]string, len(stmt.Columns))
 	if docColIdx < 0 {
 		seenCols := make(map[string]struct{}, len(stmt.Columns))
+		var effPaths []string
+		if hasCustomPath {
+			effPaths = make([]string, 0, len(stmt.Columns))
+		}
 		for ci, rawCol := range stmt.Columns {
 			if ci == idColIdx {
 				resolvedCols[ci] = rawCol
@@ -4545,6 +4573,18 @@ func prepareInsertDocsWithMgrAndMeta(
 				return nil, nil, schemaErr("42701", "treedb/sql: column %q specified more than once in INSERT", colName)
 			}
 			seenCols[colName] = struct{}{}
+			if hasCustomPath {
+				effPath := colName
+				if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, colName); ok {
+					effPath = mappedPath
+				} else if err := checkUndeclaredWriteTargetAgainstCustomJSONPaths(meta, colName); err != nil {
+					return nil, nil, err
+				}
+				if err := checkOverlappingResolvedWritePath(effPaths, effPath); err != nil {
+					return nil, nil, err
+				}
+				effPaths = append(effPaths, effPath)
+			}
 			resolvedCols[ci] = colName
 		}
 	} else {
@@ -8839,15 +8879,61 @@ func evalMultiUpdateOpsWithMetaCore(
 				return nil, lease, err
 			}
 		}
+		hasCustomPath := metaHasCustomColumnJSONPath(meta)
 		for ri := range allOps {
+			var effPaths []string
+			if hasCustomPath {
+				effPaths = make([]string, 0, len(allOps[ri]))
+			}
 			for oi := range allOps[ri] {
-				if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, allOps[ri][oi].Path); ok {
-					allOps[ri][oi].Path = mappedPath
+				logicalTarget := allOps[ri][oi].Path
+				effPath := logicalTarget
+				if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, logicalTarget); ok {
+					effPath = mappedPath
+				} else if hasCustomPath {
+					if err := checkUndeclaredWriteTargetAgainstCustomJSONPaths(meta, logicalTarget); err != nil {
+						return nil, lease, err
+					}
 				}
+				if hasCustomPath {
+					if err := checkOverlappingResolvedWritePath(effPaths, effPath); err != nil {
+						return nil, lease, err
+					}
+					effPaths = append(effPaths, effPath)
+				}
+				allOps[ri][oi].Path = effPath
 			}
 		}
 	}
 	return allOps, lease, nil
+}
+
+func jsonPathsEqualOrAncestorDescendant(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+".") || strings.HasPrefix(b, a+".")
+}
+
+func checkUndeclaredWriteTargetAgainstCustomJSONPaths(meta collections.CollectionMeta, target string) error {
+	if meta.Options.ColumnStore == nil || target == "" {
+		return nil
+	}
+	for _, col := range meta.Options.ColumnStore.Columns {
+		if col.Path == "" || col.Name == "" || col.Path == col.Name {
+			continue
+		}
+		if jsonPathsEqualOrAncestorDescendant(target, col.Path) {
+			return fmt.Errorf("treedb/sql: write target %q conflicts with declared column %q PATH %q", target, col.Name, col.Path)
+		}
+	}
+	return nil
+}
+
+func checkOverlappingResolvedWritePath(existing []string, candidate string) error {
+	for _, prev := range existing {
+		if jsonPathsEqualOrAncestorDescendant(prev, candidate) {
+			return schemaErr("42701", "treedb/sql: conflicting write target JSON paths %q and %q", prev, candidate)
+		}
+	}
+	return nil
 }
 
 func indexFieldCoversColumn(field, colName string) bool {

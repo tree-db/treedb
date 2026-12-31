@@ -1636,9 +1636,12 @@ func buildCreateTableMetaWithProfile(
 				}
 			}
 			colIdxByName[col.Name] = i
-			mc, err := mapSQLColumnTypeWithMgr(mgr, col)
+			mc, _, isUserType, err := resolveSQLColumnTypeWithMgr(mgr, col)
 			if err != nil {
 				return err
+			}
+			if col.JSONPath != "" && isUserType {
+				return fmt.Errorf("treedb/sql: column %q with user-defined type %q cannot specify PATH %q", col.Name, col.TypeName, col.JSONPath)
 			}
 			if col.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
 				return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", col.Name, col.TypeName)

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
@@ -784,8 +785,9 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesAllowlistGuard(t *test
 	}
 	defer closeNoErr(t, snap)
 
-	if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.outerFiles) == 0 || len(d.recoveredRemoteDurableClosure.outerLeaves) == 0 {
-		t.Fatalf("expected valid recoveredRemoteDurableClosure on pure-remote hybrid DB, got %+v", d.recoveredRemoteDurableClosure)
+	initFilter := d.recoveredRemoteDurableClosure.filter.Load()
+	if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.outerFiles) == 0 || initFilter == nil || len(initFilter.outerLeaves) == 0 {
+		t.Fatalf("expected valid recoveredRemoteDurableClosure on pure-remote hybrid DB, got valid=%v filter=%+v", d.recoveredRemoteDurableClosure.valid, initFilter)
 	}
 	skipFilter, _, ok := d.verifiedRemoteOuterLeafClosureForScan(snap)
 	if !ok || skipFilter == nil {
@@ -906,12 +908,9 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesFailClosedOnMissingAnd
 		t.Fatalf("Open(hybrid): %v", err)
 	}
 	defer closeNoErr(t, d)
-	if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.outerLeaves) == 0 {
-		t.Fatalf("expected non-empty verified remote leaf closure, got %+v", d.recoveredRemoteDurableClosure)
-	}
-	skipFilter := &verifiedRemoteOuterLeafFilter{
-		outerFiles:  d.recoveredRemoteDurableClosure.outerFiles,
-		outerLeaves: d.recoveredRemoteDurableClosure.outerLeaves,
+	skipFilter := d.recoveredRemoteDurableClosure.filter.Load()
+	if !d.recoveredRemoteDurableClosure.valid || skipFilter == nil || len(skipFilter.outerLeaves) == 0 {
+		t.Fatalf("expected non-empty verified remote leaf closure, got valid=%v filter=%+v", d.recoveredRemoteDurableClosure.valid, skipFilter)
 	}
 
 	runSub := func(t *testing.T, disableStreamDirect bool) {
@@ -1267,7 +1266,7 @@ func TestScanCandidateExternalReferences_HybridMixedPlacementRemoteLeafLocalValu
 	// Because the recovered durable root contains a LOCAL ResourceValueLog,
 	// recoveredRemoteDurableClosure MUST stay invalid (fail-closed).
 	if d.recoveredRemoteDurableClosure.valid {
-		t.Fatalf("expected recoveredRemoteDurableClosure.valid=false under mixed placement, got %+v", d.recoveredRemoteDurableClosure)
+		t.Fatalf("expected recoveredRemoteDurableClosure.valid=false under mixed placement, got valid=%v valueLogIDs=%v", d.recoveredRemoteDurableClosure.valid, d.recoveredRemoteDurableClosure.valueLogIDs)
 	}
 
 	snap := d.AcquireSnapshot()
@@ -1367,7 +1366,7 @@ func TestScanCandidateExternalReferences_HybridMissingOrZombieNestedValueLogFail
 		defer closeNoErr(t, d)
 
 		if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.valueLogIDs) == 0 {
-			t.Fatalf("expected valid closure with remote value_vlog IDs, got %+v", d.recoveredRemoteDurableClosure)
+			t.Fatalf("expected valid closure with remote value_vlog IDs, got valid=%v valueLogIDs=%v", d.recoveredRemoteDurableClosure.valid, d.recoveredRemoteDurableClosure.valueLogIDs)
 		}
 
 		// Swap in a ValueLogManager containing ONLY the remote leaf_vlog
@@ -1451,7 +1450,7 @@ func TestScanCandidateExternalReferences_HybridMissingOrZombieNestedValueLogFail
 		defer closeNoErr(t, d)
 
 		if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.valueLogIDs) == 0 {
-			t.Fatalf("expected valid closure with remote value_vlog IDs, got %+v", d.recoveredRemoteDurableClosure)
+			t.Fatalf("expected valid closure with remote value_vlog IDs, got valid=%v valueLogIDs=%v", d.recoveredRemoteDurableClosure.valid, d.recoveredRemoteDurableClosure.valueLogIDs)
 		}
 		nestedValueID := d.recoveredRemoteDurableClosure.valueLogIDs[0]
 		set := d.valueLogManager.CurrentSetNoRefresh()
@@ -1714,8 +1713,9 @@ func TestScanCandidateExternalReferences_HybridNoSkippableRemoteLeavesPreservesC
 	}
 	defer closeNoErr(t, d)
 
-	if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.outerLeaves) == 0 {
-		t.Fatalf("expected valid recovered closure on hybrid open, got %+v", d.recoveredRemoteDurableClosure)
+	initFilter := d.recoveredRemoteDurableClosure.filter.Load()
+	if !d.recoveredRemoteDurableClosure.valid || initFilter == nil || len(initFilter.outerLeaves) == 0 {
+		t.Fatalf("expected valid recovered closure on hybrid open, got valid=%v filter=%+v", d.recoveredRemoteDurableClosure.valid, initFilter)
 	}
 
 	leafLog, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{
@@ -1783,5 +1783,362 @@ func TestScanCandidateExternalReferences_HybridNoSkippableRemoteLeavesPreservesC
 	}
 	if got := scanned.counts.get(localValueFileID); got != uint64(len(localPtrs)) {
 		t.Fatalf("scanned count for local value_vlog %d = %d, want %d", localValueFileID, got, len(localPtrs))
+	}
+}
+
+func TestScanCandidateExternalReferences_HybridCollectionsFreshSystemLeafVlogLazyCompletion(t *testing.T) {
+	// Build a collections-style DB with FreshSystemPagerLeaves == false (so
+	// SystemRootPageID stores its leaves in leaf_vlog, matching
+	// ProfileCommandWALDurable on real collections databases).
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                        dir,
+		ChunkSize:                  64 * 1024,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		FreshSystemPagerLeaves:     false,
+		FlushAdmissionPolicy:       FlushAdmissionPolicyExplicit,
+		FlushApplyConcurrency:      4,
+		FlushApplyMinEntries:       1,
+		FlushApplyMinSpans:         1,
+		FlushApplyMinBytes:         1,
+		FlushApplySpanNative:       true,
+		ValueLog: ValueLogOptions{
+			Compression: ValueLogCompressionOff,
+		},
+	}
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(seed): %v", err)
+	}
+	leafLog, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{
+		MaxSegmentBytes: 64 << 10,
+		Compression:     ValueLogCompressionOff,
+	})
+	if err != nil {
+		_ = database.Close()
+		t.Fatalf("NewStandaloneLeafPageLog(seed): %v", err)
+	}
+	database.SetLeafPageLog(leafLog)
+
+	// 1. Write user keys (creates user outer leaves in leaf_vlog seg 1).
+	coldPtrs := appendPointersInNewSegment(t, dir, 0, 1, 860_000, 16, func(i int) []byte {
+		return []byte(fmt.Sprintf("cold-col-vlog-%03d-%s", i, bytes.Repeat([]byte("k"), 128)))
+	})
+	if err := database.RefreshValueLogSet(); err != nil {
+		closeLeafLogLaneGCTestDB(t, database, leafLog)
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := database.NewBatch().(*Batch)
+	for i := 0; i < 64; i++ {
+		if i < len(coldPtrs) {
+			if err := b.SetPointer([]byte(fmt.Sprintf("user/%04d", i)), coldPtrs[i]); err != nil {
+				t.Fatalf("SetPointer: %v", err)
+			}
+		} else {
+			if err := b.Set([]byte(fmt.Sprintf("user/%04d", i)), bytes.Repeat([]byte("u"), 64)); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+	}
+	if err := errors.Join(b.WriteSync(), b.Close()); err != nil {
+		closeLeafLogLaneGCTestDB(t, database, leafLog)
+		t.Fatalf("WriteSync(user): %v", err)
+	}
+	closeLeafLogLaneGCTestDB(t, database, leafLog)
+
+	// 2. Reopen to rotate into a SEPARATE leaf_vlog segment for collection roots,
+	// then publish two collection B+Trees whose outer leaves live exclusively in
+	// that dedicated leaf_vlog segment.
+	database2, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(col seed): %v", err)
+	}
+	leafLog2, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{
+		MaxSegmentBytes: 64 << 10,
+		Compression:     ValueLogCompressionOff,
+		MinLeafSeq:      1,
+	})
+	if err != nil {
+		_ = database2.Close()
+		t.Fatalf("NewStandaloneLeafPageLog(col seed): %v", err)
+	}
+	database2.SetLeafPageLog(leafLog2)
+	var colRootIDs []uint64
+	colSysOps := make([]SystemKVOp, 0, 2)
+	for c := 0; c < 2; c++ {
+		colRoot, err := database2.PublishOrderedRootIterator(0, mustFrozenSystemMemtable(t, systemRangeKVs(128, nil)...).NewIterator(nil, nil))
+		if err != nil {
+			closeLeafLogLaneGCTestDB(t, database2, leafLog2)
+			t.Fatalf("PublishOrderedRootIterator(%d): %v", c, err)
+		}
+		colRootIDs = append(colRootIDs, colRoot)
+		colSysOps = append(colSysOps, SystemKVOp{
+			Key:   []byte(fmt.Sprintf("%scol_remote_%02d", collectionRootDescriptorPrefix, c)),
+			Value: encodeMaintenanceRootID(colRoot),
+		})
+	}
+	if err := database2.ApplySystemOps(colSysOps, true); err != nil {
+		closeLeafLogLaneGCTestDB(t, database2, leafLog2)
+		t.Fatalf("ApplySystemOps(col seed): %v", err)
+	}
+	closeLeafLogLaneGCTestDB(t, database2, leafLog2)
+
+	// 3. Reopen once more to rotate into a third leaf_vlog segment for
+	// SystemRootPageID descriptors so system leaves live in their own segment,
+	// completely disjoint from the collection leaves segment!
+	database3, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(sys seed): %v", err)
+	}
+	leafLog3, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{
+		MaxSegmentBytes: 64 << 10,
+		Compression:     ValueLogCompressionOff,
+		MinLeafSeq:      2,
+	})
+	if err != nil {
+		_ = database3.Close()
+		t.Fatalf("NewStandaloneLeafPageLog(sys seed): %v", err)
+	}
+	database3.SetLeafPageLog(leafLog3)
+	// Rewrite SystemRootPageID descriptors into segment 3 so SystemRootPageID's
+	// leaves live strictly in segment 3 while collection leaves stay in segment 2.
+	if err := database3.ApplySystemOps(colSysOps, true); err != nil {
+		closeLeafLogLaneGCTestDB(t, database3, leafLog3)
+		t.Fatalf("ApplySystemOps(sys rotate): %v", err)
+	}
+	// Collect exact leaf_vlog FileIDs owned by the collection roots before closing.
+	colLeafFileIDs := make(map[uint32]struct{})
+	colSamplePtrs := make([]page.LeafLogPtr, 0, 4)
+	if err := leafrefscan.WalkRoots(context.Background(), colRootIDs, database3.idx.Load().pager.Get, nil, func(ptr page.LeafLogPtr) error {
+		if ptr.FileID != 0 {
+			colLeafFileIDs[ptr.ValueLogFileID()] = struct{}{}
+			if len(colSamplePtrs) < 4 {
+				colSamplePtrs = append(colSamplePtrs, ptr)
+			}
+		}
+		return nil
+	}); err != nil {
+		closeLeafLogLaneGCTestDB(t, database3, leafLog3)
+		t.Fatalf("WalkRoots(col): %v", err)
+	}
+	if len(colLeafFileIDs) == 0 || len(colSamplePtrs) == 0 {
+		closeLeafLogLaneGCTestDB(t, database3, leafLog3)
+		t.Fatal("expected collection roots to have outer leaves in leaf_vlog")
+	}
+	sysLeafFileIDs := make(map[uint32]struct{})
+	if err := leafrefscan.WalkRoots(context.Background(), []uint64{database3.meta.SystemRootPageID}, database3.idx.Load().pager.Get, nil, func(ptr page.LeafLogPtr) error {
+		if ptr.FileID != 0 {
+			sysLeafFileIDs[ptr.ValueLogFileID()] = struct{}{}
+		}
+		return nil
+	}); err != nil {
+		closeLeafLogLaneGCTestDB(t, database3, leafLog3)
+		t.Fatalf("WalkRoots(sys): %v", err)
+	}
+	if len(sysLeafFileIDs) == 0 {
+		closeLeafLogLaneGCTestDB(t, database3, leafLog3)
+		t.Fatal("expected SystemRootPageID to have outer leaves in leaf_vlog under FreshSystemPagerLeaves=false")
+	}
+	closeLeafLogLaneGCTestDB(t, database3, leafLog3)
+
+	// Move every leaf_vlog and value_vlog segment to remote backing with
+	// per-fileID read counters.
+	var remoteSegs []RemoteValueLogSegment
+	countersByFileID := make(map[uint32]*countingRemoteSegmentReader)
+	remotePaths := make(map[string]struct{})
+	for _, sub := range []string{"leaf_vlog", "value_vlog"} {
+		subDir := filepath.Join(dir, sub)
+		entries, err := os.ReadDir(subDir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			t.Fatalf("ReadDir(%s): %v", subDir, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".log" {
+				continue
+			}
+			fullPath := filepath.Join(subDir, entry.Name())
+			raw, err := os.ReadFile(fullPath)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", fullPath, err)
+			}
+			if err := os.Remove(fullPath); err != nil {
+				t.Fatalf("Remove(%s): %v", fullPath, err)
+			}
+			relPath := sub + "/" + entry.Name()
+			remotePaths[relPath] = struct{}{}
+			cr := &countingRemoteSegmentReader{r: bytes.NewReader(raw)}
+			if fid, ok := valuelog.ParseSegmentFileID(relPath); ok {
+				countersByFileID[fid] = cr
+			}
+			remoteSegs = append(remoteSegs, RemoteValueLogSegment{
+				Path:   relPath,
+				Size:   int64(len(raw)),
+				Reader: cr,
+			})
+		}
+	}
+	metaPath := filepath.Join(dir, valueLogRefCountsFileName)
+	if err := os.Remove(metaPath); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove %s: %v", valueLogRefCountsFileName, err)
+	}
+	if err := RebindDurableRootSnapshotLayoutWithRemotePathsV1(context.Background(), dir, "", remotePaths); err != nil {
+		t.Fatalf("RebindDurableRootSnapshotLayoutWithRemotePathsV1: %v", err)
+	}
+
+	// 4. Cold hybrid Open must issue ZERO reads to user or collection remote
+	// segments (SystemRootPageID itself may be probed once by hasSystemTemplateDefs
+	// under FreshSystemPagerLeaves=false), and must mark collectionRootsPending=true.
+	openOpts := opts
+	openOpts.ValueLog.RemoteSegments = remoteSegs
+	openOpts.ValueLog.AllowHybridRemoteReadWrite = true
+	d, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open(hybrid collections): %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	for fid, cr := range countersByFileID {
+		if _, isSys := sysLeafFileIDs[fid]; isSys {
+			continue
+		}
+		if got := cr.reads.Load(); got != 0 {
+			t.Fatalf("cold hybrid Open read non-system remote segment %d %d times, want 0", fid, got)
+		}
+	}
+	if !d.recoveredRemoteDurableClosure.valid {
+		t.Fatal("expected recoveredRemoteDurableClosure.valid=true on collections hybrid DB")
+	}
+	if !d.recoveredRemoteDurableClosure.collectionRootsPending.Load() {
+		t.Fatal("expected collectionRootsPending=true after Open when SystemRootPageID uses remote leaf_vlog")
+	}
+
+	// 5. Attach local leaf log, write a hot local key with a local value_vlog
+	// pointer (triggers live durable-root capture + lazy collection completion).
+	hotLeafLog, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{
+		MaxSegmentBytes: 64 << 10,
+		Compression:     ValueLogCompressionOff,
+		MinLeafSeq:      d.RemoteValueLogMaxSeqByLane()[valuelog.ReservedLeafLogLaneID],
+	})
+	if err != nil {
+		t.Fatalf("NewStandaloneLeafPageLog(hot): %v", err)
+	}
+	defer func() {
+		if err := hotLeafLog.Close(); err != nil {
+			t.Errorf("close hotLeafLog: %v", err)
+		}
+	}()
+	d.SetLeafPageLog(hotLeafLog)
+
+	localPtrs := appendPointersInNewSegment(t, dir, 0, 70, 970_000, 2, func(i int) []byte {
+		return []byte(fmt.Sprintf("hot-col-local-vlog-%03d-%s", i, bytes.Repeat([]byte("h"), 128)))
+	})
+	localValueFileID := localPtrs[0].FileID
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet(hot): %v", err)
+	}
+	for _, cr := range countersByFileID {
+		cr.reads.Store(0)
+	}
+	hb := d.NewBatch().(*Batch)
+	if err := hb.SetPointer([]byte("zzz-hot/0001"), localPtrs[0]); err != nil {
+		t.Fatalf("SetPointer(hot): %v", err)
+	}
+	if err := errors.Join(hb.WriteSync(), hb.Close()); err != nil {
+		t.Fatalf("WriteSync(hot): %v", err)
+	}
+	// Verify untouched collection remote leaf_vlog segments had 0 reads during
+	// the live durable-root write!
+	for colFID := range colLeafFileIDs {
+		if _, alsoSys := sysLeafFileIDs[colFID]; alsoSys {
+			continue
+		}
+		if cr := countersByFileID[colFID]; cr != nil && cr.reads.Load() != 0 {
+			t.Fatalf("live hot WriteSync read untouched collection remote leaf_vlog %d %d times, want 0", colFID, cr.reads.Load())
+		}
+	}
+
+	// 6. Exercise BOTH scanCandidateExternalReferencesWithCountsAndLimitsV1 and
+	// scanCandidateExternalReferencesWithPreflightV1 directly.
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer closeNoErr(t, snap)
+
+	for _, cr := range countersByFileID {
+		cr.reads.Store(0)
+	}
+	var scanned candidateValueLogRefCountsV1
+	refs, err := d.scanCandidateExternalReferencesWithCountsAndLimitsV1(snap, &scanned, nil)
+	if err != nil {
+		t.Fatalf("WithCountsAndLimits(collections): %v", err)
+	}
+	if d.recoveredRemoteDurableClosure.collectionRootsPending.Load() {
+		t.Fatal("expected collectionRootsPending=false after candidate scan")
+	}
+	for colFID := range colLeafFileIDs {
+		if _, alsoSys := sysLeafFileIDs[colFID]; alsoSys {
+			continue
+		}
+		if cr := countersByFileID[colFID]; cr != nil && cr.reads.Load() != 0 {
+			t.Fatalf("WithCountsAndLimits read untouched collection remote leaf_vlog %d %d times, want 0", colFID, cr.reads.Load())
+		}
+	}
+	if _, ok := refs[localValueFileID]; !ok {
+		t.Fatalf("WithCountsAndLimits(collections): missing local value_vlog %d in refs %v", localValueFileID, refs)
+	}
+	for _, vid := range d.recoveredRemoteDurableClosure.valueLogIDs {
+		if _, ok := refs[vid]; !ok {
+			t.Fatalf("WithCountsAndLimits(collections): missing verified remote value_vlog %d in refs %v", vid, refs)
+		}
+	}
+
+	for _, cr := range countersByFileID {
+		cr.reads.Store(0)
+	}
+	preflight, err := d.scanCandidateOuterLeafReferencesOnlyV1(context.Background(), snap)
+	if err != nil {
+		t.Fatalf("scanCandidateOuterLeafReferencesOnlyV1(collections): %v", err)
+	}
+	preflightRefs, err := d.scanCandidateExternalReferencesWithPreflightV1(context.Background(), snap, preflight)
+	if err != nil {
+		t.Fatalf("WithPreflight(collections): %v", err)
+	}
+	for colFID := range colLeafFileIDs {
+		if _, alsoSys := sysLeafFileIDs[colFID]; alsoSys {
+			continue
+		}
+		if cr := countersByFileID[colFID]; cr != nil && cr.reads.Load() != 0 {
+			t.Fatalf("WithPreflight read untouched collection remote leaf_vlog %d %d times, want 0", colFID, cr.reads.Load())
+		}
+	}
+	if _, ok := preflightRefs[localValueFileID]; !ok {
+		t.Fatalf("WithPreflight(collections): missing local value_vlog %d in refs %v", localValueFileID, preflightRefs)
+	}
+
+	// 7. Verify exact collection LeafLogPtr matches filter, while mutated
+	// offset/subindex on the collection pointer fails closed (does NOT match).
+	completedFilter := d.recoveredRemoteDurableClosure.filter.Load()
+	if completedFilter == nil {
+		t.Fatal("expected non-nil completed filter")
+	}
+	colPtr := colSamplePtrs[0]
+	if !completedFilter.matches(snap.state.ValueLogSet, colPtr) {
+		t.Fatalf("expected verified collection ptr %+v to match completed filter", colPtr)
+	}
+	badOffset := colPtr
+	badOffset.Offset += 16
+	if completedFilter.matches(snap.state.ValueLogSet, badOffset) {
+		t.Fatalf("mutated collection ptr offset %+v matched filter, want false", badOffset)
+	}
+	badSub := colPtr
+	badSub.SubIndex++
+	if completedFilter.matches(snap.state.ValueLogSet, badSub) {
+		t.Fatalf("mutated collection ptr subindex %+v matched filter, want false", badSub)
 	}
 }

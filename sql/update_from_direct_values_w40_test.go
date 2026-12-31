@@ -298,6 +298,7 @@ func TestW40_1_FailClosedEdgeCasesAndSavepointLifecycle(t *testing.T) {
 }
 
 func TestW40_1_ParallelBatchAndConcurrentRCRebaseRace(t *testing.T) {
+	requireMultiCPUForParallelTest(t)
 	ctx := context.Background()
 	_, _, _, db := w10_4_openNativeCOWDB(t)
 

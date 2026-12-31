@@ -875,21 +875,38 @@ func (c *Collection) materializeColumnStoreCompactionRowsWithPreEvolGens(ctx con
 	if state.cfg.AssetManager == nil {
 		return nil, columnPhysicalScanDiagnostics{}, errors.New("collections: physical column scan requires column asset manager metadata")
 	}
+	cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+	visible, err := func() (res columnPhysicalVisibilityResult, retErr error) {
+		scanReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+		if err != nil {
+			return columnPhysicalVisibilityResult{}, err
+		}
+		scanReadCache.operationLocal = c.nativeOperationLocalReads
+		scanReadCache.returnViews = !c.nativeOperationLocalReads
+		scanReadCache.setCipherBound(cipher, cipherBound)
+		defer func() {
+			if closeErr := scanReadCache.close(); closeErr != nil {
+				retErr = errors.Join(retErr, closeErr)
+			}
+		}()
+		return c.scanColumnPhysicalVisibleRowsAtSnapshotForTargetsWithReadCache(state.snap, state.catalog, state.meta.Name, state.baseRoot, state.cfg, true, nil, nil, readIntegrity, ctx, &scanReadCache, len(state.cfg.Columns))
+	}()
+	if err != nil {
+		return nil, visible.Diagnostics, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, visible.Diagnostics, err
+		}
+	}
 	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
 	if err != nil {
-		return nil, columnPhysicalScanDiagnostics{}, err
+		return nil, visible.Diagnostics, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
 	readCache.returnViews = !c.nativeOperationLocalReads
-	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
+	readCache.setCipherBound(cipher, cipherBound)
 	defer func() { _ = readCache.close() }()
-	visible, err := c.scanColumnPhysicalVisibleRowsAtSnapshotForTargetsWithReadCache(state.snap, state.catalog, state.meta.Name, state.baseRoot, state.cfg, true, nil, nil, readIntegrity, ctx, &readCache, len(state.cfg.Columns))
-	if err != nil {
-		return nil, visible.Diagnostics, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, visible.Diagnostics, err
-	}
 	if !preEvolGensResolved && state.cfg.SchemaEvolved && state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
 		preEvolGens, err = c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
 		if err != nil {

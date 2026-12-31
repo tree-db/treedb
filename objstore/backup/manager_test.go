@@ -1686,8 +1686,8 @@ func TestManager_ReservedNamespaceComponentsRejectedIndependently(t *testing.T) 
 }
 
 func TestManager_StopCalledFromStartupSweepLogfDoesNotDeadlock(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("SweepStaleSnapshotStageDirs is a no-op on windows")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("SweepStaleSnapshotStageDirs is only supported on linux and darwin")
 	}
 	ctx := context.Background()
 	mem := objstore.NewMemoryBackend()
@@ -2933,8 +2933,8 @@ func TestManager_StopDrainsPendingCleanupsAfterRequestStopAlreadyExited(t *testi
 }
 
 func TestManager_StartStartupSweepRunsAsyncAndStopWaits(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("SweepStaleSnapshotStageDirs is a no-op on windows")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("SweepStaleSnapshotStageDirs is only supported on linux and darwin")
 	}
 	ctx := context.Background()
 	mem := objstore.NewMemoryBackend()
@@ -3077,5 +3077,52 @@ func TestManager_LocklessCleanupBacklogFullDefersWithoutEvicting(t *testing.T) {
 	}
 	if !oldestReclaimed.Load() || reclaimedCount.Load() != maxPendingLocklessCleanups {
 		t.Fatalf("oldestReclaimed=%v reclaimedCount=%d, want true and %d", oldestReclaimed.Load(), reclaimedCount.Load(), maxPendingLocklessCleanups)
+	}
+}
+
+func TestManager_SafeLogfSerializedAcrossStartupSweepAndRunOnce(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("SweepStaleSnapshotStageDirs is only supported on linux and darwin")
+	}
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+
+	// Point StagingRoot at a regular file so the background startup sweep logs
+	// an error while RunOnce concurrently logs a target failure into the same
+	// unsynchronized bytes.Buffer logger.
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("file"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var buf bytes.Buffer // intentionally unsynchronized to prove Manager serializes Logf
+	mgr, err := NewManager(Options{
+		Backend:     mem,
+		StagingRoot: notADir,
+		Logf: func(format string, args ...any) {
+			fmt.Fprintf(&buf, format+"\n", args...)
+		},
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "missing",
+				Prefix:   "missing",
+				LocalDir: filepath.Join(t.TempDir(), "does-not-exist"),
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	mgr.Start(ctx)
+	_, _ = mgr.RunOnce(ctx, "")
+	mgr.Stop()
+
+	out := buf.String()
+	if !strings.Contains(out, "stale staging sweep") {
+		t.Fatalf("expected startup sweep log in output, got:\n%s", out)
+	}
+	if !strings.Contains(out, "backup failed") {
+		t.Fatalf("expected RunOnce target failure log in output, got:\n%s", out)
 	}
 }

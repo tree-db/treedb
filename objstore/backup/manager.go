@@ -252,6 +252,8 @@ type Manager struct {
 	needsSweep              bool
 	pendingCleanups         []func() bool
 	pendingCleanupsReserved int
+
+	logMu sync.Mutex
 }
 
 const maxPendingLocklessCleanups = 16
@@ -1089,6 +1091,8 @@ func (m *Manager) safeLogf(format string, args ...any) {
 	if m.opts.Logf == nil {
 		return
 	}
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
 	defer func() { _ = recover() }()
 	m.opts.Logf(format, args...)
 }

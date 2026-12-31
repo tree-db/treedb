@@ -1020,7 +1020,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			}
 		}
 		walkAncestry(&liveManifest)
-		if rollbackManifest != nil {
+		if hasRollbackParent {
 			walkAncestry(rollbackManifest)
 		}
 

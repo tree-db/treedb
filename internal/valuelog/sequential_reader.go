@@ -42,11 +42,13 @@ func (s *Set) NewSequentialReader() *SequentialReader {
 }
 
 // Close releases all private buffers retained by the reader, returning its
-// decode scratch buffers to the bounded decode scratch pool.
+// decode scratch buffers to the bounded decode scratch pool and clearing its
+// bound Set reference so pooled readers never retain a snapshot Set.
 func (r *SequentialReader) Close() {
 	if r == nil {
 		return
 	}
+	r.set = nil
 	r.hasFrame = false
 	r.frameFileID = 0
 	r.frameStart = 0
@@ -60,6 +62,17 @@ func (r *SequentialReader) Close() {
 	r.tmplScratch = nil
 	buf := r.win.ReleaseBacking()
 	putReadAheadSlotBuf(buf)
+}
+
+// Reset releases any previously cached frame/buffers and rebinds r to s so a
+// pooled or embedded SequentialReader can be reused across waves and snapshots
+// without heap-allocating a new SequentialReader struct.
+func (r *SequentialReader) Reset(s *Set) {
+	if r == nil {
+		return
+	}
+	r.Close()
+	r.set = s
 }
 
 // ReadAppend resolves ptr and appends the decoded value onto dst. The returned

@@ -910,3 +910,114 @@ func TestSequentialReader_CodecAwareFrameBufSizingAnd4MiBPoolCutoff(t *testing.T
 		t.Fatalf("4MiB zstd lifecycle allocated %d B/op (%d allocs/op), want <= %d B/op (0 scratch allocs)", bpo, res.AllocsPerOp(), maxAllowed)
 	}
 }
+
+func TestSequentialReader_ResetClearsSetAndPreventsStaleHits(t *testing.T) {
+	// Write two independent value-log managers with the EXACT same fileID and
+	// identical grouped frame layout (same start offset & record length) so a
+	// stale cached frame across Reset would return wrong bytes.
+	buildSet := func(tag byte) (*Manager, *Set, []page.ValuePtr, [][]byte) {
+		dir := t.TempDir()
+		fileID, err := EncodeFileID(0, 1)
+		if err != nil {
+			t.Fatalf("EncodeFileID: %v", err)
+		}
+		path := filepath.Join(dir, "value-l0-000001.log")
+		w, err := NewWriter(path, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		w.SetBlockCompression(BlockCodecSnappy, true)
+		batch := make([]Record, 4)
+		wants := make([][]byte, 4)
+		for i := range batch {
+			val := bytes.Repeat([]byte{tag, byte('0' + i)}, 128)
+			batch[i] = Record{RID: uint64(i + 1), Value: val}
+			wants[i] = val
+		}
+		ptrs, err := w.AppendFrame(0, nil, batch)
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendFrame: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close writer: %v", err)
+		}
+		mgr, err := NewManager(dir)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		set := mgr.CurrentSet()
+		return mgr, set, ptrs, wants
+	}
+
+	mgr1, set1, ptrs1, wants1 := buildSet('A')
+	defer func() {
+		mgr1.Release(set1)
+		_ = mgr1.Close()
+	}()
+	mgr2, set2, ptrs2, wants2 := buildSet('B')
+	defer func() {
+		mgr2.Release(set2)
+		_ = mgr2.Close()
+	}()
+	if ptrs1[0].FileID != ptrs2[0].FileID || ptrs1[0].Offset != ptrs2[0].Offset {
+		t.Fatalf("expected identical (FileID, Offset) across sets: %+v vs %+v", ptrs1[0], ptrs2[0])
+	}
+
+	// Nil receiver must be safe.
+	var nilSR *SequentialReader
+	nilSR.Reset(set1)
+	nilSR.Close()
+
+	// Embedded value (zero heap alloc for the SequentialReader struct itself).
+	var sr SequentialReader
+	sr.Reset(set1)
+	got1, err := sr.ReadAppend(ptrs1[0], nil)
+	if err != nil {
+		t.Fatalf("ReadAppend(set1): %v", err)
+	}
+	if !bytes.Equal(got1, wants1[0]) {
+		t.Fatalf("set1 payload mismatch")
+	}
+	if !sr.hasFrame || sr.set != set1 {
+		t.Fatalf("expected active frame and set1 bound, got hasFrame=%v set=%p", sr.hasFrame, sr.set)
+	}
+
+	// Close must clear r.set, hasFrame, and release all scratch buffers so
+	// pooled readers never retain a *Set pointer and reject post-Close reads.
+	sr.Close()
+	if sr.set != nil || sr.hasFrame || sr.frameBuf != nil || sr.rawScratch != nil || sr.tmplScratch != nil {
+		t.Fatalf("Close did not clear state: set=%p hasFrame=%v frameBuf=%v rawScratch=%v tmplScratch=%v",
+			sr.set, sr.hasFrame, sr.frameBuf != nil, sr.rawScratch != nil, sr.tmplScratch != nil)
+	}
+	if _, err := sr.ReadAppend(ptrs1[0], nil); err == nil {
+		t.Fatal("expected error reading from closed SequentialReader")
+	}
+
+	// Reset onto set2 (even directly from an active set1 frame) must clear
+	// hasFrame and serve set2's bytes rather than stale set1 frame bytes.
+	sr.Reset(set1)
+	if _, err := sr.ReadAppend(ptrs1[1], nil); err != nil {
+		t.Fatalf("re-read set1: %v", err)
+	}
+	if !sr.hasFrame {
+		t.Fatal("expected hasFrame=true before Reset(set2)")
+	}
+	sr.Reset(set2)
+	if sr.hasFrame || sr.set != set2 || sr.frameBuf != nil || sr.rawScratch != nil || sr.tmplScratch != nil {
+		t.Fatalf("Reset(set2) did not clear prior frame/buffers: hasFrame=%v set=%p", sr.hasFrame, sr.set)
+	}
+	for i := range ptrs2 {
+		got2, err := sr.ReadAppend(ptrs2[i], nil)
+		if err != nil {
+			t.Fatalf("ReadAppend(set2[%d]): %v", i, err)
+		}
+		if !bytes.Equal(got2, wants2[i]) {
+			t.Fatalf("set2[%d] payload mismatch (stale frame hit?)", i)
+		}
+	}
+	sr.Close()
+	if sr.set != nil {
+		t.Fatal("final Close did not clear sr.set")
+	}
+}

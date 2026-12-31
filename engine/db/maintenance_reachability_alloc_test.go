@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -432,4 +434,313 @@ func TestReachabilityOuterLeafWorkerScratch_ReuseClearAndCapEviction(t *testing.
 			})
 		}
 	})
+}
+
+func appendGroupedFramePointersInNewSegment(tb testing.TB, dir string, lane, seq uint32, ridBase uint64, numFrames, k int, valueAt func(frame, sub int) []byte) []page.ValuePtr {
+	tb.Helper()
+	walDir := ValueLogDirPath(dir)
+	if err := os.MkdirAll(walDir, 0o755); err != nil {
+		tb.Fatalf("mkdir value_vlog: %v", err)
+	}
+	fileID, err := valuelog.EncodeFileID(lane, seq)
+	if err != nil {
+		tb.Fatalf("encode file id lane=%d seq=%d: %v", lane, seq, err)
+	}
+	path := filepath.Join(walDir, fmt.Sprintf("value-l%d-%06d.log", lane, seq))
+	w, err := valuelog.NewWriter(path, fileID)
+	if err != nil {
+		tb.Fatalf("new writer: %v", err)
+	}
+	w.SetBlockCompression(valuelog.BlockCodecSnappy, true)
+	ptrs := make([]page.ValuePtr, 0, numFrames*k)
+	rid := ridBase
+	for f := 0; f < numFrames; f++ {
+		batch := make([]valuelog.Record, k)
+		for sub := 0; sub < k; sub++ {
+			batch[sub] = valuelog.Record{RID: rid, Value: valueAt(f, sub)}
+			rid++
+		}
+		framePtrs, err := w.AppendFrame(0, nil, batch)
+		if err != nil {
+			_ = w.Close()
+			tb.Fatalf("AppendFrame(%d): %v", f, err)
+		}
+		ptrs = append(ptrs, framePtrs...)
+	}
+	if err := w.Close(); err != nil {
+		tb.Fatalf("close writer: %v", err)
+	}
+	registerTestValueLogProducer(tb, dir, path, fileID)
+	return ptrs
+}
+
+func buildReachabilityGroupedFrameDB(tb testing.TB, outerLeaves bool, numSegs, framesPerSeg, k int) (*DB, func()) {
+	tb.Helper()
+	dir := tb.TempDir()
+	d, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: outerLeaves,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		LeafPageReadCacheEntries:   -1,
+	})
+	if err != nil {
+		tb.Fatalf("Open: %v", err)
+	}
+	var leafLog *rewriteWriter
+	if outerLeaves {
+		leafLog = newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+		d.SetLeafPageLog(leafLog)
+	}
+	closeAll := func() {
+		if leafLog != nil {
+			_ = leafLog.Close()
+		}
+		_ = d.Close()
+	}
+
+	// Interleave keys by subindex so scan order visits subindex 0 of every frame
+	// before subindexes 1..k-1. Forcing overflow at maxDirectGroupedFrames=2
+	// spills frames 0..1 and revisits those exact frames after overflow.
+	segPtrs := make([][]page.ValuePtr, numSegs)
+	valPrefix := bytes.Repeat([]byte("reach-grouped-val-"), 8)
+	for s := 0; s < numSegs; s++ {
+		segPtrs[s] = appendGroupedFramePointersInNewSegment(tb, dir, 0, uint32(s+1), uint64(s+1)*1_000_000, framesPerSeg, k, func(frame, sub int) []byte {
+			return fmt.Appendf(nil, "%s-s%d-f%04d-i%d", valPrefix, s, frame, sub)
+		})
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		closeAll()
+		tb.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	mt, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+	if err != nil {
+		closeAll()
+		tb.Fatalf("new memtable: %v", err)
+	}
+	keyIdx := 0
+	for sub := 0; sub < k; sub++ {
+		for f := 0; f < framesPerSeg; f++ {
+			for s := 0; s < numSegs; s++ {
+				ptr := segPtrs[s][f*k+sub]
+				if !page.ValuePtrIsGrouped(ptr) {
+					closeAll()
+					tb.Fatalf("expected grouped ValuePtr, got %+v", ptr)
+				}
+				key := []byte(fmt.Sprintf("k/%02d/%08d", sub, keyIdx))
+				mt.SetEntry(key, nil, ptr, node.FlagPointer)
+				keyIdx++
+			}
+		}
+	}
+	mt.Freeze()
+
+	policy := OrderedRootStoragePagerLeaves
+	if outerLeaves {
+		policy = OrderedRootStorageValueLogLeaves
+	}
+	_, rootIDs, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{{
+		BaseRoot:      0,
+		Iter:          mt.NewIterator(nil, nil),
+		StoragePolicy: policy,
+	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		sysMT, sysErr := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+		if sysErr != nil {
+			return nil, sysErr
+		}
+		sysMT.Set([]byte("collections/root/reach_grouped/primary"), encodeMaintenanceRootID(rootIDs[0]))
+		sysMT.Freeze()
+		return sysMT.NewIterator(nil, nil), nil
+	})
+	if err != nil || len(rootIDs) != 1 || rootIDs[0] == 0 {
+		closeAll()
+		tb.Fatalf("PublishOrderedRootGroupWithSystemBuilder rootIDs=%v err=%v", rootIDs, err)
+	}
+	return d, closeAll
+}
+
+func TestMaintenanceReachabilityScan_DirectGroupedFrameDedupeAndOverflowParity(t *testing.T) {
+	const (
+		numSegs      = 2
+		framesPerSeg = 6
+		k            = 4
+		totalKeys    = numSegs * framesPerSeg * k
+		totalFrames  = numSegs * framesPerSeg
+	)
+	for _, tc := range []struct {
+		name        string
+		outerLeaves bool
+	}{
+		{name: "PagerLeaves_ScanLeafValues", outerLeaves: false},
+		{name: "OuterLeaves_WorkerMergeAndSeqReader", outerLeaves: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, cleanup := buildReachabilityGroupedFrameDB(t, tc.outerLeaves, numSegs, framesPerSeg, k)
+			defer cleanup()
+
+			snap := d.AcquireSnapshot()
+			if snap == nil {
+				t.Fatal("AcquireSnapshot returned nil")
+			}
+			defer func() { _ = snap.Close() }()
+
+			ctx := context.Background()
+			collectors := maintenanceReachabilityValueLogRefCounts | maintenanceReachabilityValueLogLiveBytes
+
+			// (a) Normal CollectGroupedFrameCounts=true (single directGroupedFrames map).
+			resGrouped, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+				Collectors:                collectors,
+				CollectGroupedFrameCounts: true,
+			})
+			if err != nil {
+				t.Fatalf("CollectGroupedFrameCounts=true scan: %v", err)
+			}
+			if !resGrouped.valueLogGroupedFramesComplete || len(resGrouped.valueLogGroupedFrames) != numSegs {
+				t.Fatalf("grouped frames complete=%v segs=%d want true, %d",
+					resGrouped.valueLogGroupedFramesComplete, len(resGrouped.valueLogGroupedFrames), numSegs)
+			}
+			trackedFrames := 0
+			for fid, seg := range resGrouped.valueLogGroupedFrames {
+				for off, fr := range seg {
+					trackedFrames++
+					if fr.liveRefs != k || fr.recordLen == 0 {
+						t.Fatalf("fid=%d off=%d fr=%+v want liveRefs=%d recordLen>0", fid, off, fr, k)
+					}
+				}
+			}
+			if trackedFrames != totalFrames {
+				t.Fatalf("trackedFrames=%d want %d", trackedFrames, totalFrames)
+			}
+			wantDedupeHits := uint64(totalKeys - totalFrames)
+			if resGrouped.counters.GroupedRecordDedupeHits != wantDedupeHits {
+				t.Fatalf("GroupedRecordDedupeHits=%d want %d", resGrouped.counters.GroupedRecordDedupeHits, wantDedupeHits)
+			}
+
+			// (b) CollectGroupedFrameCounts=false (directGroupedRecordStarts map).
+			resNoGrouped, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+				Collectors:                collectors,
+				CollectGroupedFrameCounts: false,
+			})
+			if err != nil {
+				t.Fatalf("CollectGroupedFrameCounts=false scan: %v", err)
+			}
+			if resNoGrouped.valueLogGroupedFramesComplete || resNoGrouped.valueLogGroupedFrames != nil {
+				t.Fatalf("CollectGroupedFrameCounts=false unexpectedly populated grouped frames: complete=%v len=%d",
+					resNoGrouped.valueLogGroupedFramesComplete, len(resNoGrouped.valueLogGroupedFrames))
+			}
+
+			// (c) Forced overflow mid-scan (maxDirectGroupedFrames=2): frames 0..1
+			// are recorded in directGroupedFrames, frame 2 spills them to
+			// directGroupedRecordStarts, and frames 0..1 are revisited after overflow.
+			resOverflow, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+				Collectors:                collectors,
+				CollectGroupedFrameCounts: true,
+				maxDirectGroupedFrames:    2,
+			})
+			if err != nil {
+				t.Fatalf("forced overflow scan: %v", err)
+			}
+			if resOverflow.valueLogGroupedFramesComplete || resOverflow.valueLogGroupedFrames != nil {
+				t.Fatalf("forced overflow should clear grouped frames: complete=%v len=%d",
+					resOverflow.valueLogGroupedFramesComplete, len(resOverflow.valueLogGroupedFrames))
+			}
+
+			// (d) Memoized baseline parity.
+			resMemo, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+				Collectors:          collectors,
+				disableStreamDirect: true,
+			})
+			if err != nil {
+				t.Fatalf("memo scan: %v", err)
+			}
+
+			for _, cmp := range []struct {
+				label string
+				res   maintenanceReachabilityResult
+			}{
+				{label: "CollectGroupedFrameCounts=false", res: resNoGrouped},
+				{label: "ForcedOverflow(max=2)", res: resOverflow},
+			} {
+				if !reflect.DeepEqual(cmp.res.valueLogLiveBytesBySegment, resGrouped.valueLogLiveBytesBySegment) {
+					t.Fatalf("%s liveBytes=%v want %v", cmp.label, cmp.res.valueLogLiveBytesBySegment, resGrouped.valueLogLiveBytesBySegment)
+				}
+				if !reflect.DeepEqual(cmp.res.valueLogLiveRecordsBySegment, resGrouped.valueLogLiveRecordsBySegment) {
+					t.Fatalf("%s liveRecords=%v want %v", cmp.label, cmp.res.valueLogLiveRecordsBySegment, resGrouped.valueLogLiveRecordsBySegment)
+				}
+				if !reflect.DeepEqual(cmp.res.valueLogRefCounts, resGrouped.valueLogRefCounts) {
+					t.Fatalf("%s refCounts=%v want %v", cmp.label, cmp.res.valueLogRefCounts, resGrouped.valueLogRefCounts)
+				}
+				if cmp.res.counters.GroupedRecordDedupeHits != resGrouped.counters.GroupedRecordDedupeHits {
+					t.Fatalf("%s GroupedRecordDedupeHits=%d want %d", cmp.label, cmp.res.counters.GroupedRecordDedupeHits, resGrouped.counters.GroupedRecordDedupeHits)
+				}
+				if cmp.res.recordLengthLookups != resGrouped.recordLengthLookups {
+					t.Fatalf("%s recordLengthLookups=%d want %d", cmp.label, cmp.res.recordLengthLookups, resGrouped.recordLengthLookups)
+				}
+			}
+			if !reflect.DeepEqual(resGrouped.valueLogLiveBytesBySegment, resMemo.valueLogLiveBytesBySegment) {
+				t.Fatalf("grouped liveBytes=%v memo=%v", resGrouped.valueLogLiveBytesBySegment, resMemo.valueLogLiveBytesBySegment)
+			}
+			if !reflect.DeepEqual(resGrouped.valueLogLiveRecordsBySegment, resMemo.valueLogLiveRecordsBySegment) {
+				t.Fatalf("grouped liveRecords=%v memo=%v", resGrouped.valueLogLiveRecordsBySegment, resMemo.valueLogLiveRecordsBySegment)
+			}
+			if !reflect.DeepEqual(resGrouped.valueLogRefCounts, resMemo.valueLogRefCounts) {
+				t.Fatalf("grouped refCounts=%v memo=%v", resGrouped.valueLogRefCounts, resMemo.valueLogRefCounts)
+			}
+		})
+	}
+}
+
+func BenchmarkMaintenanceReachabilityScan_GroupedFrameCountsAndSeqReader(b *testing.B) {
+	// 16,384 pointer-backed keys across 4,096 grouped value-log frames (4 segs x
+	// 1,024 frames x k=4) stored in uncached outer leaves so every scan exercises
+	// BOTH embedded SequentialReader.Reset reuse AND single-map directGroupedFrames
+	// deduplication (eliminating directGroupedRecordStarts).
+	const (
+		numSegs      = 4
+		framesPerSeg = 1024
+		k            = 4
+		totalKeys    = numSegs * framesPerSeg * k
+		totalFrames  = numSegs * framesPerSeg
+	)
+	d, cleanup := buildReachabilityGroupedFrameDB(b, true, numSegs, framesPerSeg, k)
+	defer cleanup()
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		b.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+
+	ctx := context.Background()
+	opts := maintenanceReachabilityScanOptions{
+		Collectors:                maintenanceReachabilityValueLogRefCounts | maintenanceReachabilityValueLogLiveBytes,
+		CollectGroupedFrameCounts: true,
+	}
+	warm, err := d.maintenanceReachabilityScan(ctx, snap, opts)
+	if err != nil {
+		b.Fatalf("warmup scan: %v", err)
+	}
+	if warm.nestedValuePointers != totalKeys || !warm.valueLogGroupedFramesComplete {
+		b.Fatalf("warmup nested=%d complete=%v want %d true", warm.nestedValuePointers, warm.valueLogGroupedFramesComplete, totalKeys)
+	}
+	if warm.counters.GroupedRecordDedupeHits != uint64(totalKeys-totalFrames) {
+		b.Fatalf("warmup GroupedRecordDedupeHits=%d want %d", warm.counters.GroupedRecordDedupeHits, totalKeys-totalFrames)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := d.maintenanceReachabilityScan(ctx, snap, opts)
+		if err != nil {
+			b.Fatalf("maintenanceReachabilityScan: %v", err)
+		}
+		if res.nestedValuePointers != totalKeys || !res.valueLogGroupedFramesComplete {
+			b.Fatalf("nested=%d complete=%v", res.nestedValuePointers, res.valueLogGroupedFramesComplete)
+		}
+	}
 }

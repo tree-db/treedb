@@ -1605,8 +1605,8 @@ func TestTxnKeyVerPeakEntriesResetAndCloseClearsRefsW6C4(t *testing.T) {
 	cs.markShardDirty(0)
 	cs.totalKeyVer.Store(1)
 	cs.reset()
-	if s.keyVerByCol != nil || s.hotMap != nil || s.entryCount != 0 {
-		t.Fatalf("expected oversized-peak shard map to be replaced with nil on reset")
+	if s.keyVersTbl.slots != nil || s.keyVersTbl.count != 0 || s.entryCount != 0 {
+		t.Fatalf("expected oversized-peak shard table to be replaced with nil on reset")
 	}
 	if s.peakEntries != 0 || cs.totalKeyVer.Load() != 0 {
 		t.Fatalf("expected peakEntries=0 totalKeyVer=0 after reset, got peak=%d total=%d", s.peakEntries, cs.totalKeyVer.Load())
@@ -1706,12 +1706,15 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		for docID := range s.keyVerByCol["slab_pin"].m {
+		for _, sl := range s.keyVersTbl.slots {
+			if sl.tag == 0 || s.keyVersTbl.slotColName(sl) != "slab_pin" {
+				continue
+			}
 			seen++
-			ptr := uintptr(unsafe.Pointer(unsafe.StringData(docID)))
+			ptr := uintptr(unsafe.Pointer(unsafe.StringData(sl.docKey)))
 			if ptr >= slabStart && ptr < slabEnd {
 				s.mu.Unlock()
-				t.Fatalf("retained keyVer docID %q points inside InsertBatch idSlab [%#x, %#x): ptr=%#x", docID, slabStart, slabEnd, ptr)
+				t.Fatalf("retained keyVer docID %q points inside InsertBatch idSlab [%#x, %#x): ptr=%#x", sl.docKey, slabStart, slabEnd, ptr)
 			}
 		}
 		s.mu.Unlock()
@@ -1768,12 +1771,15 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		for docID := range s.keyVerByCol["slab_pin"].m {
+		for _, sl := range s.keyVersTbl.slots {
+			if sl.tag == 0 || s.keyVersTbl.slotColName(sl) != "slab_pin" {
+				continue
+			}
 			seen2++
-			ptr := uintptr(unsafe.Pointer(unsafe.StringData(docID)))
+			ptr := uintptr(unsafe.Pointer(unsafe.StringData(sl.docKey)))
 			if (ptr >= slabStart && ptr < slabEnd) || (ptr >= slab2Start && ptr < slab2End) {
 				s.mu.Unlock()
-				t.Fatalf("existing-key update replaced keyVer docID %q with slab pointer %#x", docID, ptr)
+				t.Fatalf("existing-key update replaced keyVer docID %q with slab pointer %#x", sl.docKey, ptr)
 			}
 		}
 		s.mu.Unlock()
@@ -2061,7 +2067,7 @@ func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
 	}
 
 	cs.shards[3].mu.Lock()
-	kv3Nil := cs.shards[3].keyVerByCol == nil && cs.shards[3].hotMap == nil && cs.shards[3].entryCount == 0
+	kv3Nil := cs.shards[3].keyVersTbl.count == 0 && cs.shards[3].entryCount == 0
 	if3Nil := cs.shards[3].inFlight.slots == nil
 	ev3 := cs.shards[3].evictedSeq
 	peak3 := cs.shards[3].peakEntries

@@ -75,16 +75,9 @@ func w29InjectKeyVer(m *CollectionManager, colName, docKey string, ver uint64) {
 	idx := txnKeyShardIndex(colName, docKey)
 	s := &cs.shards[idx]
 	s.mu.Lock()
-	kv := s.ensureKeyVerMapLocked(colName)
-	if slot, ok := kv[docKey]; ok {
-		if ver > s.keyVers[slot] {
-			s.keyVers[slot] = ver
-		}
-	} else {
-		slot := uint32(len(s.keyVers))
-		s.keyVers = append(s.keyVers, ver)
-		kv[docKey] = slot
-		s.entryCount++
+	prevCount := s.entryCount
+	s.setKeyVerLocked(txnKeyID{collection: colName, docID: docKey}, ver)
+	if s.entryCount > prevCount {
 		if ver > 0 && (s.minVer == 0 || ver < s.minVer) {
 			s.setMinVerLocked(ver)
 		}

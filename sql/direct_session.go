@@ -206,6 +206,22 @@ func (s *DirectSession) ExecDirectParams(ctx context.Context, queryStr string, p
 	return s.execDirectCore(ctx, queryStr, preParsed, params, true, nil)
 }
 
+func startsWithInsertKeyword(s string) bool {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	if len(s)-i < 7 {
+		return false
+	}
+	if (s[i]|0x20) != 'i' || (s[i+1]|0x20) != 'n' || (s[i+2]|0x20) != 's' ||
+		(s[i+3]|0x20) != 'e' || (s[i+4]|0x20) != 'r' || (s[i+5]|0x20) != 't' {
+		return false
+	}
+	c := s[i+6]
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
 func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, preParsed Stmt, params []ParamValue, useParams bool, args []driver.NamedValue) (int64, error) {
 	if s == nil || s.closed || s.conn == nil {
 		return 0, driver.ErrBadConn
@@ -314,21 +330,56 @@ func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, pre
 	if cached, ok := cache.Get(queryStr); ok {
 		stmt = cached
 	} else if len(queryStr) > maxAutoParamSQLLen || (autoParamTooManyLiterals && len(queryStr) >= ephemeralLargeLiteralSQLMinLen) {
-		cloned := strings.Clone(queryStr)
-		arena := acquireParserLitArena()
-		stmt, err = parseSQLWithLitArena(cloned, true, arena)
-		if err != nil {
-			arena.release()
-			return 0, err
-		}
-		switch stmt.(type) {
-		case *InsertStmt, *UpdateStmt, *DeleteStmt:
-			// Single-use DML ASTs never escape execDMLAST / execDMLASTParams
-			// or enter ParseCache; release on both success and error paths.
-			defer arena.release()
-		default:
-			// Non-DML statements (e.g. PREPARE, CREATE VIEW) may retain AST
-			// nodes beyond this call, so leave the arena unpooled for GC.
+		if startsWithInsertKeyword(queryStr) {
+			arena := acquireParserLitArena()
+			stmt, err = parseSQLWithLitArena(queryStr, true, arena)
+			if err != nil {
+				arena.release()
+				return 0, err
+			}
+			if st, ok := stmt.(*InsertStmt); ok && st.OnConflict == nil && len(st.Returning) == 0 && st.Select == nil {
+				// Plain INSERT ... VALUES (...) encodes all row values into owned
+				// document bytes before execDirectCore returns and never retains
+				// AST or literal slices into queryStr across statements.
+				st.Table = strings.Clone(st.Table)
+				for i := range st.Columns {
+					st.Columns[i] = strings.Clone(st.Columns[i])
+				}
+				defer arena.release()
+			} else {
+				arena.release()
+				cloned := strings.Clone(queryStr)
+				arena2 := acquireParserLitArena()
+				stmt, err = parseSQLWithLitArena(cloned, true, arena2)
+				if err != nil {
+					arena2.release()
+					return 0, err
+				}
+				switch stmt.(type) {
+				case *InsertStmt, *UpdateStmt, *DeleteStmt:
+					defer arena2.release()
+				default:
+					// Non-DML statements (e.g. PREPARE, CREATE VIEW) may retain AST
+					// nodes beyond this call, so leave the arena unpooled for GC.
+				}
+			}
+		} else {
+			cloned := strings.Clone(queryStr)
+			arena := acquireParserLitArena()
+			stmt, err = parseSQLWithLitArena(cloned, true, arena)
+			if err != nil {
+				arena.release()
+				return 0, err
+			}
+			switch stmt.(type) {
+			case *InsertStmt, *UpdateStmt, *DeleteStmt:
+				// Single-use DML ASTs never escape execDMLAST / execDMLASTParams
+				// or enter ParseCache; release on both success and error paths.
+				defer arena.release()
+			default:
+				// Non-DML statements (e.g. PREPARE, CREATE VIEW) may retain AST
+				// nodes beyond this call, so leave the arena unpooled for GC.
+			}
 		}
 	} else {
 		cloned := strings.Clone(queryStr)

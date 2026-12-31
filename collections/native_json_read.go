@@ -796,6 +796,55 @@ func (r *NativeJSONRead) lookupEntry(id []byte, copyValue bool) (node.LeafEntry,
 	return entry, false, err
 }
 
+// rangeAbsent reports whether the closed byte range [minID, maxID] is
+// guaranteed to contain no entries (including tombstones) in this pinned cut.
+// It fails closed (returning false) on nil/closed/failing reads, typed storage,
+// invalid bounds, or scratch/seek errors.
+func (r *NativeJSONRead) rangeAbsent(minID, maxID []byte) bool {
+	if r == nil {
+		return false
+	}
+	var (
+		detachLease  *memtable.COWExternalLease
+		leaseCopy    memtable.COWExternalLease
+		hasLeaseCopy bool
+	)
+	defer func() {
+		if hasLeaseCopy {
+			leaseCopy.Close()
+		} else if detachLease != nil {
+			detachLease.Close()
+		}
+	}()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.failure != nil || r.closing || nativeTypedMeta(r.meta) || r.domain.domain == nil || r.domain.domain.typed != nil || len(minID) == 0 || bytes.Compare(minID, maxID) > 0 {
+		return false
+	}
+	if !r.domain.hasBase {
+		foundEntry, foundGE := r.domain.domain.seekMemoryGE(minID, nil)
+		return !foundGE || bytes.Compare(foundEntry.Key, maxID) > 0
+	}
+	hadScratch := r.scratch != nil
+	scratch, sErr := r.physicalScratch()
+	if sErr != nil {
+		return false
+	}
+	foundEntry, foundGE, seekErr := r.domain.seekGE(minID, nil, scratch, r.readLeaf)
+	absent := seekErr == nil && (!foundGE || bytes.Compare(foundEntry.Key, maxID) > 0)
+	if !hadScratch {
+		lease := r.detachScratch()
+		if lease == &r.scratchLeaseVal {
+			leaseCopy = r.scratchLeaseVal
+			r.scratchLeaseVal = memtable.COWExternalLease{}
+			hasLeaseCopy = true
+		} else {
+			detachLease = lease
+		}
+	}
+	return absent
+}
+
 // detachScratch ends every scope alias before the independent receipt refunds.
 // It never closes a borrowed capture, including the original P1 txn core.
 func (r *NativeJSONRead) detachScratch() *memtable.COWExternalLease {

@@ -371,9 +371,12 @@ func TestScanProjectedColumnsParallel_NullableIntGranulePruningAndPreDictSkip(t 
 	if stats.PartsPruned != 1 || stats.PartsScanned != 1 || stats.GranulesScanned != 1 || stats.GranulesPruned != 5 {
 		t.Fatalf("expected 1 part pruned (gap part) and 5/6 granules pruned, got %+v", stats)
 	}
-	// Only Part 1 should have decoded dictionaries (1 call, NOT 2)!
-	if got := dictDecodesAfter - dictDecodesBefore; got != 1 {
-		t.Fatalf("expected 1 dictionary section decode (gap part skipped pre-dict), got %d", got)
+	// Only Part 1 should have decoded dictionaries: with canDeferEarlyDicts,
+	// Part 1 decodes EventDate early for string zone pruning and URL lazily
+	// after surviving (2 per-column calls total; decoding the pruned gap part
+	// would produce >= 3 calls).
+	if got := dictDecodesAfter - dictDecodesBefore; got != 2 {
+		t.Fatalf("expected 2 per-column dictionary decodes on the 1 scanned part (gap part skipped pre-dict), got %d", got)
 	}
 
 	// Verify nullable NEQ / negated predicates stay conservative (never drop NULL granules!).

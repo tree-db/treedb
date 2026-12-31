@@ -98,27 +98,55 @@ func collectFastFilterDictReq(preds []columnarFastPred, levels []dictReqLevel) {
 // ScanProjectedColumnsParallel DictRequirements map containing only dictionary-
 // encoded string columns whose tightest requirement is EmptyOnly or LengthsOnly.
 func buildColumnarDictRequirements(
+	meta collections.CollectionMeta,
+	scanFields []string,
+	scanCols []string,
+	levels []dictReqLevel,
+	semantics NullSemantics,
+) map[string]collections.ProjectedDictRequirement {
+	if semantics != NullSemanticsSQL || len(scanCols) == 0 || len(levels) != len(scanCols) || !hasLightDictReqLevel(levels) {
+		return nil
+	}
+	layout, err := collections.ResolveTypedStorageLayout(meta)
+	if err != nil || !layout.Enabled {
+		return nil
+	}
+	return buildColumnarDictRequirementsFromLayout(collections.NewCachedTypedStorageLayoutForRead(layout), scanFields, scanCols, levels)
+}
+
+func buildColumnarDictRequirementsForCollection(
 	col *collections.Collection,
 	scanFields []string,
 	scanCols []string,
 	levels []dictReqLevel,
 	semantics NullSemantics,
 ) map[string]collections.ProjectedDictRequirement {
-	if col == nil || semantics != NullSemanticsSQL || len(scanCols) == 0 || len(levels) != len(scanCols) {
-		return nil
-	}
-	hasLight := false
-	for _, lvl := range levels {
-		if lvl == dictReqEmptyOnly || lvl == dictReqLengthsOnly {
-			hasLight = true
-			break
-		}
-	}
-	if !hasLight {
+	if col == nil || semantics != NullSemanticsSQL || len(scanCols) == 0 || len(levels) != len(scanCols) || !hasLightDictReqLevel(levels) {
 		return nil
 	}
 	cachedLayout, err := col.CachedTypedStorageLayout()
 	if err != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled {
+		return nil
+	}
+	return buildColumnarDictRequirementsFromLayout(cachedLayout, scanFields, scanCols, levels)
+}
+
+func hasLightDictReqLevel(levels []dictReqLevel) bool {
+	for _, lvl := range levels {
+		if lvl == dictReqEmptyOnly || lvl == dictReqLengthsOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func buildColumnarDictRequirementsFromLayout(
+	cachedLayout *collections.CachedTypedStorageLayout,
+	scanFields []string,
+	scanCols []string,
+	levels []dictReqLevel,
+) map[string]collections.ProjectedDictRequirement {
+	if cachedLayout == nil || !cachedLayout.Layout.Enabled {
 		return nil
 	}
 	mergedByCanon := make(map[string]dictReqLevel, len(scanCols))
@@ -194,7 +222,7 @@ func (cp *CompiledPlan) computeGroupByDictRequirements(
 		allowLen := allowLenAggs && (a.op == AggCount || a.op == AggSum || a.op == AggAvg || a.op == AggMin || a.op == AggMax)
 		collectExprDictReq(a.expr, levels, allowLen)
 	}
-	return buildColumnarDictRequirements(cp.col, cp.projectedFields, cp.columnarFields, levels, cp.opts.NullSemantics)
+	return buildColumnarDictRequirementsForCollection(cp.col, cp.projectedFields, cp.columnarFields, levels, cp.opts.NullSemantics)
 }
 
 // computeRowScanDictRequirements derives tight DictRequirements for row-scan
@@ -237,7 +265,7 @@ func (cp *CompiledPlan) computeRowScanDictRequirements(
 	for _, ob := range orderBy {
 		collectExprDictReq(ob.expr, levels, false)
 	}
-	return buildColumnarDictRequirements(cp.col, scanFields, scanCols, levels, cp.opts.NullSemantics)
+	return buildColumnarDictRequirementsForCollection(cp.col, scanFields, scanCols, levels, cp.opts.NullSemantics)
 }
 
 // dictEvalPlanSupportsLengthsOnly reports whether accumulateColumnarDictEvalPart

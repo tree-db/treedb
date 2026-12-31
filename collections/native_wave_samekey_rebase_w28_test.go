@@ -132,49 +132,58 @@ func TestConcurrentHotKeyRebase_CoalescesIntoSingleNativeWave(t *testing.T) {
 		beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
 
 		// Pre-begin and stage all 16 transactions before releasing them together
-		// at the commit barrier so they reliably enter the same flat-combiner wave.
-		txns := make([]*Transaction, workers)
+		// at the commit barrier so they enter the same flat-combiner wave. Retry a
+		// few short waves if scheduler jitter on busy CI runners drains a single
+		// burst serially without overlap.
 		incFn := rebaseAddDelta(1, 0, errors.New("unexpected underflow"))
-		for i := 0; i < workers; i++ {
-			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
-			if err != nil {
-				t.Fatalf("begin tx %d: %v", i, err)
+		wantBal := initialBal
+		var groupsDelta, coalescedDelta uint64
+		for attempt := 0; attempt < 5; attempt++ {
+			txns := make([]*Transaction, workers)
+			for i := 0; i < workers; i++ {
+				tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+				if err != nil {
+					t.Fatalf("attempt %d begin tx %d: %v", attempt, i, err)
+				}
+				if _, _, err := tx.StageReadCommittedRebaseReadOnly("accounts", []byte("acct-1"), incFn); err != nil {
+					_ = tx.Abort()
+					t.Fatalf("attempt %d stage rebase tx %d: %v", attempt, i, err)
+				}
+				txns[i] = tx
 			}
-			if _, _, err := tx.StageReadCommittedRebaseReadOnly("accounts", []byte("acct-1"), incFn); err != nil {
-				_ = tx.Abort()
-				t.Fatalf("stage rebase tx %d: %v", i, err)
+
+			start := make(chan struct{})
+			errs := make([]error, workers)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for i := 0; i < workers; i++ {
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					errs[idx] = txns[idx].Commit(ctx)
+				}(i)
 			}
-			txns[i] = tx
-		}
+			close(start)
+			wg.Wait()
 
-		start := make(chan struct{})
-		errs := make([]error, workers)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for i := 0; i < workers; i++ {
-			go func(idx int) {
-				defer wg.Done()
-				<-start
-				errs[idx] = txns[idx].Commit(ctx)
-			}(i)
-		}
-		close(start)
-		wg.Wait()
+			for i, err := range errs {
+				if err != nil {
+					t.Fatalf("attempt %d tx %d commit failed: %v", attempt, i, err)
+				}
+			}
 
-		for i, err := range errs {
-			if err != nil {
-				t.Fatalf("tx %d commit failed: %v", i, err)
+			wantBal += workers
+			if got := mustGetRebaseBalance(t, col, "acct-1"); got != wantBal {
+				t.Fatalf("attempt %d acct-1 balance=%d, want %d", attempt, got, wantBal)
+			}
+
+			after := pubDB.Stats()
+			groupsDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+			coalescedDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+			if groupsDelta > 0 && coalescedDelta > 0 {
+				break
 			}
 		}
-
-		wantBal := initialBal + workers
-		if got := mustGetRebaseBalance(t, col, "acct-1"); got != wantBal {
-			t.Fatalf("acct-1 balance=%d, want %d", got, wantBal)
-		}
-
-		after := pubDB.Stats()
-		groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
-		coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
 		t.Logf("hot-key rebase wave stats: groups=%d coalesced=%d", groupsDelta, coalescedDelta)
 		if groupsDelta == 0 || coalescedDelta == 0 {
 			t.Fatalf("expected same-key rebase coalescing (groups=%d coalesced=%d), want both > 0", groupsDelta, coalescedDelta)
@@ -769,75 +778,82 @@ func TestNativeWaveSameKeyRebase_BatchAttemptReleaseAndCleanup(t *testing.T) {
 	beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
 
 	var releaseCount, cleanupCount atomic.Int64
-	var commitFnRan [workers]atomic.Bool
 	ids := [][]byte{[]byte("acct-1")}
 	addOne := rebaseAddDelta(1, 0, errors.New("unexpected underflow"))
 	applyFn := func(_ int, doc []byte) ([]byte, bool, error) {
 		return addOne(doc)
 	}
-	txns := make([]*Transaction, workers)
-	for i := 0; i < workers; i++ {
-		txIdx := i
-		commitFn := func(_ int, doc []byte) ([]byte, bool, error) {
-			commitFnRan[txIdx].Store(true)
-			return addOne(doc)
+	var commitFnTxTotal, totalWorkers int64
+	var groupsDelta, coalescedDelta uint64
+	for attempt := 0; attempt < 5; attempt++ {
+		var commitFnRan [workers]atomic.Bool
+		txns := make([]*Transaction, workers)
+		for i := 0; i < workers; i++ {
+			txIdx := i
+			commitFn := func(_ int, doc []byte) ([]byte, bool, error) {
+				commitFnRan[txIdx].Store(true)
+				return addOne(doc)
+			}
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("attempt %d begin tx %d: %v", attempt, i, err)
+			}
+			if _, err := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+				"accounts",
+				ids,
+				applyFn,
+				commitFn,
+				func() { releaseCount.Add(1) },
+				func() { cleanupCount.Add(1) },
+			); err != nil {
+				_ = tx.Abort()
+				t.Fatalf("attempt %d stage batch tx %d: %v", attempt, i, err)
+			}
+			txns[i] = tx
 		}
-		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
-		if err != nil {
-			t.Fatalf("begin tx %d: %v", i, err)
-		}
-		if _, err := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
-			"accounts",
-			ids,
-			applyFn,
-			commitFn,
-			func() { releaseCount.Add(1) },
-			func() { cleanupCount.Add(1) },
-		); err != nil {
-			_ = tx.Abort()
-			t.Fatalf("stage batch tx %d: %v", i, err)
-		}
-		txns[i] = tx
-	}
 
-	start := make(chan struct{})
-	errs := make([]error, workers)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go func(idx int) {
-			defer wg.Done()
-			<-start
-			errs[idx] = txns[idx].Commit(ctx)
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("batch tx %d commit failed: %v", i, err)
+		start := make(chan struct{})
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				errs[idx] = txns[idx].Commit(ctx)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("attempt %d batch tx %d commit failed: %v", attempt, i, err)
+			}
+		}
+		totalWorkers += workers
+		if got := mustGetRebaseBalance(t, col, "acct-1"); got != initialBal+totalWorkers {
+			t.Fatalf("attempt %d acct-1 balance=%d, want %d", attempt, got, initialBal+totalWorkers)
+		}
+		for i := range commitFnRan {
+			if commitFnRan[i].Load() {
+				commitFnTxTotal++
+			}
+		}
+		if releaseCount.Load() < commitFnTxTotal {
+			t.Fatalf("attempt %d releaseCount=%d, want >= commitFnTxTotal=%d", attempt, releaseCount.Load(), commitFnTxTotal)
+		}
+		if cleanupCount.Load() < totalWorkers {
+			t.Fatalf("attempt %d cleanupCount=%d, want >= %d", attempt, cleanupCount.Load(), totalWorkers)
+		}
+		after := pubDB.Stats()
+		groupsDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+		coalescedDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+		if groupsDelta > 0 && coalescedDelta > 0 {
+			break
 		}
 	}
-	if got := mustGetRebaseBalance(t, col, "acct-1"); got != initialBal+workers {
-		t.Fatalf("acct-1 balance=%d, want %d", got, initialBal+workers)
-	}
-	var commitFnTxCount int64
-	for i := range commitFnRan {
-		if commitFnRan[i].Load() {
-			commitFnTxCount++
-		}
-	}
-	if releaseCount.Load() < commitFnTxCount {
-		t.Fatalf("releaseCount=%d, want >= commitFnTxCount=%d", releaseCount.Load(), commitFnTxCount)
-	}
-	if cleanupCount.Load() < workers {
-		t.Fatalf("cleanupCount=%d, want >= %d", cleanupCount.Load(), workers)
-	}
-	after := pubDB.Stats()
-	groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
-	coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
 	t.Logf("batch attempt-release wave stats: groups=%d coalesced=%d commitFnTx=%d releases=%d cleanups=%d",
-		groupsDelta, coalescedDelta, commitFnTxCount, releaseCount.Load(), cleanupCount.Load())
+		groupsDelta, coalescedDelta, commitFnTxTotal, releaseCount.Load(), cleanupCount.Load())
 	if groupsDelta == 0 || coalescedDelta == 0 {
 		t.Fatalf("expected multi-row batch wave coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)
 	}

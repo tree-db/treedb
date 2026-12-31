@@ -224,6 +224,7 @@ func TestStreamLeafVLog_AutoKeepsFastCodecAcrossLeafGenerationPackAndLegacyAutoF
 		_, headers := runLeafPackWithOptions(t, dir, Options{
 			ValueLog: ValueLogOptions{
 				CompressionGoal:    CompressionGoalAuto,
+				AutoPolicy:         ValueLogAutoSize,
 				AllowOuterLeafZSTD: true,
 			},
 		})

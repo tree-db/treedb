@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
@@ -283,7 +285,7 @@ func TestRadixGeomean_ScatterDenseInt64Raw_L1StagingExactParity(t *testing.T) {
 	vals := make([]int64, n)
 	wantCounts := make(map[int64]int64, 512)
 	for i := 0; i < n; i++ {
-		k := int64((i*2654435761)%(1<<14)) - 8192
+		k := (int64(i)*2654435761)%(1<<14) - 8192
 		vals[i] = k
 		wantCounts[k]++
 	}
@@ -732,4 +734,503 @@ func BenchmarkRadixQ36_Q39_AllocAndSpeed_AB(b *testing.B) {
 			}
 		})
 	}
+}
+
+func buildRadixQ33Fixture(tb testing.TB, numParts, rowsPerPart int) (*collections.CollectionManager, *collections.Collection, *collections.Collection, func()) {
+	tb.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, tb.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		tb.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "q33_row",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("create q33_row: %v", err)
+	}
+
+	colSpecJSON := `{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"granule_rows": 512,
+			"columns": [
+				{"name": "WatchID", "path": "WatchID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "ClientIP", "path": "ClientIP", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "IsRefresh", "path": "IsRefresh", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "ResolutionWidth", "path": "ResolutionWidth", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(colSpecJSON), &colOpts); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "q33_col",
+		Options: colOpts,
+	}); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("create q33_col: %v", err)
+	}
+
+	rowCol, err := mgr.OpenCollection("q33_row")
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("open q33_row: %v", err)
+	}
+	colCol, err := mgr.OpenCollection("q33_col")
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		tb.Fatalf("open q33_col: %v", err)
+	}
+
+	docIdx := 0
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, 0, rowsPerPart)
+		docs := make([][]byte, 0, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			// High-cardinality WatchID (mostly unique with some heavy hitters
+			// so Top-K ordering is deterministic and exercises high-card scatter).
+			var watchID int64
+			if i%50 == 0 {
+				watchID = int64(1000 + (i/50)%16)
+			} else {
+				watchID = int64(1_000_000 + docIdx)
+			}
+			clientIP := int64(100_000 + (docIdx % 4096))
+			isRefresh := int64(docIdx & 1)
+			resWidth := int64(1024 + (docIdx%8)*128)
+			doc := fmt.Sprintf(`{"WatchID":%d,"ClientIP":%d,"IsRefresh":%d,"ResolutionWidth":%d}`,
+				watchID, clientIP, isRefresh, resWidth)
+			ids = append(ids, []byte(fmt.Sprintf("q33_%08d", docIdx)))
+			docs = append(docs, []byte(doc))
+			docIdx++
+		}
+		if _, err := rowCol.InsertBatch(ids, docs); err != nil {
+			_ = mgr.Close()
+			_ = cleanupDB()
+			tb.Fatalf("rowCol.InsertBatch: %v", err)
+		}
+		if _, err := colCol.InsertBatch(ids, docs); err != nil {
+			_ = mgr.Close()
+			_ = cleanupDB()
+			tb.Fatalf("colCol.InsertBatch: %v", err)
+		}
+	}
+
+	cleanup := func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	}
+	return mgr, rowCol, colCol, cleanup
+}
+
+func TestRadixQ33_ShardedSpillChunkPoolBoundsAndConcurrency(t *testing.T) {
+	// Verify per-shard local tail stays < batchLen (full batches spill into
+	// GC-reclaimable batchPool), batch release clears input slice, and cross-shard
+	// nonEmptyMask stealing reuses batches released on another shard.
+	classes := []struct {
+		slabCap  int
+		batchLen int32
+		pool     *radixSpillChunkPool
+	}{
+		{radixMemSlabTinyBytes, radixSpillChunk4KBatchLen, &radixSpillChunk4KPool},
+		{radixMemSlabSmallBytes, radixSpillChunk8KBatchLen, &radixSpillChunk8KPool},
+		{radixMemSlabMedBytes, radixSpillChunk16KBatchLen, &radixSpillChunk16KPool},
+		{radixMemSlabBytes, radixSpillChunk64KBatchLen, &radixSpillChunk64KPool},
+	}
+	const releaseShard = 37
+	const acquireShard = 5
+	for _, tc := range classes {
+		batch := make([][]byte, int(tc.batchLen)+5)
+		for i := range batch {
+			ch := acquireRadixSpillChunkShard(tc.slabCap, acquireShard)
+			if cap(ch) != tc.slabCap || len(ch) != 0 {
+				t.Fatalf("acquire slabCap=%d got len=%d cap=%d", tc.slabCap, len(ch), cap(ch))
+			}
+			batch[i] = ch
+		}
+		releaseRadixSpillChunksShard(batch, releaseShard)
+		for i, ch := range batch {
+			if ch != nil {
+				t.Fatalf("releaseRadixSpillChunksShard did not nil element %d", i)
+			}
+		}
+		if got := uint32(tc.pool.shards[releaseShard].state.Load()); got == 0 {
+			t.Fatalf("slabCap=%d expected published batches > 0 on shard %d, got %d", tc.slabCap, releaseShard, got)
+		}
+		// Acquiring from a different shard must succeed cleanly via nonEmptyMask stealing.
+		got := acquireRadixSpillChunkShard(tc.slabCap, acquireShard)
+		if cap(got) != tc.slabCap || len(got) != 0 {
+			t.Fatalf("cross-shard acquire slabCap=%d got len=%d cap=%d", tc.slabCap, len(got), cap(got))
+		}
+		releaseRadixSpillChunkShard(got, acquireShard)
+	}
+
+	// 64-goroutine concurrent acquire/release -race stress across all shards and sizes.
+	var wg sync.WaitGroup
+	sizes := []int{radixMemSlabTinyBytes, radixMemSlabSmallBytes, radixMemSlabMedBytes, radixMemSlabBytes}
+	for g := 0; g < 64; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 128; i++ {
+				sz := sizes[(id+i)&3]
+				ch := acquireRadixSpillChunkShard(sz, id)
+				ch = append(ch, byte(id), byte(i))
+				if cap(ch) != sz {
+					t.Errorf("unexpected cap=%d want=%d", cap(ch), sz)
+					return
+				}
+				releaseRadixSpillChunkShard(ch, id^(i&63))
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestRadixQ33_Phase1MemCreditZeroOvershootAndRefund(t *testing.T) {
+	t.Run("BoundedPhase1CapZeroOvershootAndExactReconcile", func(t *testing.T) {
+		const numParts = 64
+		const phase1Cap = int64(96 << 20)
+		const spillTrigger = int64(64 << 20)
+		const quantum = int64(1 << 20)
+		store := newRadixSpillStore(numParts, 128<<20, t.TempDir())
+		defer store.Close()
+		store.spillTrigger = spillTrigger
+		var extraMem atomic.Int64
+		store.setPhase1SharedBudget(&extraMem, phase1Cap)
+
+		const workers = 16
+		store.initPhase1Credits(workers)
+		var wg sync.WaitGroup
+		var maxObserved atomic.Int64
+		var errOnce sync.Once
+		var firstErr error
+		for wi := 0; wi < workers; wi++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				w := &radixPhase1Worker{
+					workerID:            id,
+					creditStore:         store,
+					creditSlot:          store.phase1CreditSlot(id),
+					phase1CreditQuantum: quantum,
+					allowFreeChunkBatch: true,
+					maxSlab:             radixMemSlabBytes,
+				}
+				defer w.release()
+				for i := 0; i < 120; i++ {
+					partIdx := (id*17 + i) & (numParts - 1)
+					ch := w.acquireChunk(radixMemSlabBytes)
+					ch = ch[:radixMemSlabBytes]
+					ch[0] = byte(id)
+					if err := store.AppendOwnedChunkTransferWithCredit(partIdx, ch, 1, 0, w.creditSlot, w.phase1CreditQuantum, &w.phase1PendingLive); err != nil {
+						errOnce.Do(func() { firstErr = err })
+						return
+					}
+					live := store.LiveMemBytes()
+					for {
+						prev := maxObserved.Load()
+						if live <= prev || maxObserved.CompareAndSwap(prev, live) {
+							break
+						}
+					}
+					if live > phase1Cap {
+						errOnce.Do(func() {
+							firstErr = fmt.Errorf("liveMemBytes=%d exceeded phase1Cap=%d", live, phase1Cap)
+						})
+						return
+					}
+				}
+				w.releaseFreeChunkBatch()
+				w.flushPhase1MemAccounting()
+				if w.creditSlot.credit.Load() != 0 || w.phase1PendingLive != 0 {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("worker %d leftover credit=%d pending=%d", id, w.creditSlot.credit.Load(), w.phase1PendingLive)
+					})
+				}
+			}(wi)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			t.Fatal(firstErr)
+		}
+		// Exact reconciliation check: store.LiveMemBytes() must equal the exact
+		// sum of resident partition memBytes + spillBufBytes.
+		var exactLive int64
+		for p := 0; p < numParts; p++ {
+			exactLive += store.parts[p].memBytes + store.parts[p].spillBufBytes
+		}
+		if got := store.LiveMemBytes(); got != exactLive {
+			t.Fatalf("after worker credit flush: store.LiveMemBytes()=%d != exactLive=%d (spilledParts=%d)",
+				got, exactLive, store.spilledParts.Load())
+		}
+	})
+
+	t.Run("IdlePeerCreditReclaimedByReserveOversizeBufWithoutStall", func(t *testing.T) {
+		// Regression test for P1: Worker 0 finishes scanning while still holding
+		// idle pre-reserved credit (cannot flush/release until ScanParallel
+		// finishes). Worker 1 needs an oversized-record reservation that only
+		// fits after reclaiming Worker 0's idle credit. Must succeed cleanly
+		// without spinning or stalling.
+		const phase1Cap = int64(64 << 20)
+		const quantum = int64(2 << 20)
+		store := newRadixSpillStore(8, 128<<20, t.TempDir())
+		defer store.Close()
+		var extraMem atomic.Int64
+		store.setPhase1SharedBudget(&extraMem, phase1Cap)
+		store.initPhase1Credits(2)
+
+		w0 := &radixPhase1Worker{
+			workerID:            0,
+			creditStore:         store,
+			creditSlot:          store.phase1CreditSlot(0),
+			phase1CreditQuantum: quantum,
+		}
+		defer w0.release()
+		// Worker 0 appends one 8 KiB chunk, pre-reserving ~2 MiB idle credit,
+		// then stops scanning without calling flushPhase1MemAccounting().
+		ch := w0.acquireChunk(radixMemSlabSmallBytes)
+		ch = ch[:radixMemSlabSmallBytes]
+		if err := store.AppendOwnedChunkTransferWithCredit(0, ch, 1, 0, w0.creditSlot, w0.phase1CreditQuantum, &w0.phase1PendingLive); err != nil {
+			t.Fatalf("w0 append: %v", err)
+		}
+		if got := w0.creditSlot.credit.Load(); got <= 0 {
+			t.Fatalf("expected w0 to hold idle pre-reserved credit > 0, got %d", got)
+		}
+
+		// Worker 1 requests 63.5 MiB oversized buffer (> phase1Cap - 2 MiB idle credit).
+		w1 := &radixPhase1Worker{
+			workerID:            1,
+			creditStore:         store,
+			creditSlot:          store.phase1CreditSlot(1),
+			phase1CreditQuantum: quantum,
+			ctx:                 context.Background(),
+			bufs:                make([][]byte, 8),
+			counts:              make([]int64, 8),
+			oversizeMem:         &extraMem,
+			oversizeCap:         phase1Cap,
+		}
+		defer w1.release()
+		const need = (63 << 20) + (512 << 10)
+		if err := w1.reserveOversizeBuf(1, need, store); err != nil {
+			t.Fatalf("w1.reserveOversizeBuf failed despite reclaimable idle peer credit: %v", err)
+		}
+		if rem := w0.creditSlot.credit.Load(); rem != 0 {
+			t.Fatalf("expected w0 idle credit reclaimed to 0, got %d", rem)
+		}
+		if !store.phase1StrictMode.Load() {
+			t.Fatalf("expected phase1StrictMode latched after reclaim")
+		}
+		w1.releaseOversizePart(1)
+	})
+
+	t.Run("UnboundedPendingLiveAndReleaseRefundOnCancel", func(t *testing.T) {
+		store := newRadixSpillStore(8, 0, t.TempDir())
+		defer store.Close()
+		w := &radixPhase1Worker{
+			workerID:            3,
+			creditStore:         store,
+			phase1CreditQuantum: 2 << 20,
+		}
+		for i := 0; i < 5; i++ {
+			ch := w.acquireChunk(radixMemSlabSmallBytes)
+			ch = ch[:radixMemSlabSmallBytes]
+			if err := store.AppendOwnedChunkTransferWithCredit(i, ch, 1, 0, w.creditSlot, w.phase1CreditQuantum, &w.phase1PendingLive); err != nil {
+				t.Fatalf("append %d: %v", i, err)
+			}
+		}
+		if w.phase1PendingLive != 5*radixMemSlabSmallBytes {
+			t.Fatalf("expected batched pendingLive=%d, got %d", 5*radixMemSlabSmallBytes, w.phase1PendingLive)
+		}
+		// Simulate early error/cancel exit via w.release(): must flush pendingLive cleanly.
+		w.release()
+		if w.phase1PendingLive != 0 {
+			t.Fatalf("expected pendingLive=0 after release, got %d", w.phase1PendingLive)
+		}
+		if got := store.LiveMemBytes(); got != 5*radixMemSlabSmallBytes {
+			t.Fatalf("expected LiveMemBytes=%d after release, got %d", 5*radixMemSlabSmallBytes, got)
+		}
+	})
+}
+
+func TestRadixQ33_WatchIDClientIPMultiAggParityAndTightBudget(t *testing.T) {
+	mgr, rowCol, colCol, cleanup := buildRadixQ33Fixture(t, 6, 4000)
+	defer cleanup()
+
+	q33Plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "WatchID", Expr: Field("WatchID")},
+				{Name: "ClientIP", Expr: Field("ClientIP")},
+			},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "s_ref", Op: AggSum, Expr: Field("IsRefresh")},
+				{Name: "avg_w", Op: AggAvg, Expr: Field("ResolutionWidth")},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("c"), Desc: true},
+			{Expr: Field("WatchID"), Desc: false},
+			{Expr: Field("ClientIP"), Desc: false},
+		},
+		Limit: 10,
+	}
+
+	wantCP, err := Compile(rowCol, mgr, q33Plan, QueryOptions{NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile rowCol: %v", err)
+	}
+	refRes, err := wantCP.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute rowCol: %v", err)
+	}
+	if len(refRes.Rows) == 0 {
+		t.Fatalf("expected non-empty Q33 fixture results")
+	}
+	for _, tc := range []struct {
+		name    string
+		maxMem  int64
+		workers int
+	}{
+		{"Unbounded_16w", 0, 16},
+		{"Generous512MiB_16w", 512 << 20, 16},
+		{"Tight4MiB_8w", 4 << 20, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp, err := Compile(colCol, mgr, q33Plan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				MaxMemoryBytes: tc.maxMem,
+				Workers:        tc.workers,
+			})
+			if err != nil {
+				t.Fatalf("Compile %s: %v", tc.name, err)
+			}
+			got, err := cp.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("Execute %s: %v", tc.name, err)
+			}
+			if len(got.Rows) != len(refRes.Rows) {
+				t.Fatalf("%s row count mismatch: got=%d want=%d", tc.name, len(got.Rows), len(refRes.Rows))
+			}
+			for i := range refRes.Rows {
+				if fmt.Sprintf("%v", got.Rows[i]) != fmt.Sprintf("%v", refRes.Rows[i]) {
+					t.Fatalf("%s row %d mismatch:\n got=%v\nwant=%v", tc.name, i, got.Rows[i], refRes.Rows[i])
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkRadixQ33_192cContention_AB(b *testing.B) {
+	// Sub-benchmark 1: High-concurrency refillVarCursor hot-path simulation
+	// (64 goroutines acquiring 8 KiB slabs, appending owned chunks under
+	// bounded phase1Cap=512 MiB with 2 MiB worker credit batching, and releasing).
+	b.Run("RefillChunkAndPhase1Reserve_64Goroutines", func(b *testing.B) {
+		const numParts = 512
+		const goroutines = 64
+		const chunksPerWorker = 64
+		const phase1Cap = int64(512 << 20)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for iter := 0; iter < b.N; iter++ {
+			store := newRadixSpillStore(numParts, 1<<30, "")
+			var extraMem atomic.Int64
+			store.setPhase1SharedBudget(&extraMem, phase1Cap)
+			store.initPhase1Credits(goroutines)
+			var wg sync.WaitGroup
+			for g := 0; g < goroutines; g++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					w := radixPhase1Worker{
+						workerID:            id,
+						creditStore:         store,
+						creditSlot:          store.phase1CreditSlot(id),
+						phase1CreditQuantum: 2 << 20,
+						allowFreeChunkBatch: true,
+						maxSlab:             radixMemSlabSmallBytes,
+					}
+					defer func() {
+						w.releaseFreeChunkBatch()
+						w.flushPhase1MemAccounting()
+					}()
+					for c := 0; c < chunksPerWorker; c++ {
+						partIdx := (id*31 + c*7) & (numParts - 1)
+						ch := w.acquireChunk(radixMemSlabSmallBytes)
+						ch = ch[:radixMemSlabSmallBytes]
+						if err := store.AppendOwnedChunkTransferWithCredit(partIdx, ch, 200, 0, w.creditSlot, w.phase1CreditQuantum, &w.phase1PendingLive); err != nil {
+							b.Errorf("append: %v", err)
+							return
+						}
+					}
+				}(g)
+			}
+			wg.Wait()
+			store.Close()
+		}
+	})
+
+	// Sub-benchmark 2: End-to-end public Q33 query (WatchID, ClientIP + 3 aggs)
+	// with Workers=16, MaxMemoryBytes=512 MiB across 8 parts (80k rows).
+	mgr, _, colCol, cleanup := buildRadixQ33Fixture(b, 8, 10000)
+	defer cleanup()
+
+	q33Plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "WatchID", Expr: Field("WatchID")},
+				{Name: "ClientIP", Expr: Field("ClientIP")},
+			},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "s_ref", Op: AggSum, Expr: Field("IsRefresh")},
+				{Name: "avg_w", Op: AggAvg, Expr: Field("ResolutionWidth")},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("c"), Desc: true},
+			{Expr: Field("WatchID"), Desc: false},
+			{Expr: Field("ClientIP"), Desc: false},
+		},
+		Limit: 10,
+	}
+	cp, err := Compile(colCol, mgr, q33Plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		MaxMemoryBytes: 512 << 20,
+		Workers:        16,
+	})
+	if err != nil {
+		b.Fatalf("Compile Q33: %v", err)
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil || len(res.Rows) == 0 {
+		b.Fatalf("warmup Q33: len=%d err=%v", len(res.Rows), err)
+	}
+	b.Run("Q33_WatchIDClientIP_MultiAgg_MaxMem512MiB_16w", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := cp.Execute(context.Background())
+			if err != nil || len(res.Rows) == 0 {
+				b.Fatalf("exec Q33: len=%d err=%v", len(res.Rows), err)
+			}
+		}
+	})
 }

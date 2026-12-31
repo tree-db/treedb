@@ -2209,6 +2209,87 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 			changes[k].entries = out
 			return nil
 		}
+		// Fast path for pairwise-disjoint sorted runs (e.g., concurrent
+		// SERIAL/append-only inserts where each tx allocates a disjoint key
+		// range): sort the <=64 run headers by minKey and verify strict
+		// pairwise disjointness plus internal strict order in one pass,
+		// skipping the K-way binary heap (~12 compares/key -> 1 compare/key).
+		if len(runs) <= 64 {
+			type disjointRunRange struct {
+				runIdx int
+				minKey []byte
+				maxKey []byte
+			}
+			var orderBuf [64]disjointRunRange
+			order := orderBuf[:0]
+			for rIdx, r := range runs {
+				if len(r) == 0 {
+					continue
+				}
+				order = append(order, disjointRunRange{runIdx: rIdx, minKey: r[0].Key, maxKey: r[len(r)-1].Key})
+			}
+			if len(order) == 0 {
+				changes[k].entries = changes[k].entries[:0]
+				return nil
+			}
+			for i := 1; i < len(order); i++ {
+				cur := order[i]
+				j := i - 1
+				for j >= 0 && bytes.Compare(order[j].minKey, cur.minKey) > 0 {
+					order[j+1] = order[j]
+					j--
+				}
+				order[j+1] = cur
+			}
+			disjoint := true
+			for i := 1; i < len(order); i++ {
+				if bytes.Compare(order[i-1].maxKey, order[i].minKey) >= 0 {
+					disjoint = false
+					break
+				}
+			}
+			if disjoint {
+				out := changes[k].entries[:0]
+				orderedOK := true
+				for _, rr := range order {
+					r := runs[rr.runIdx]
+					for j := 0; j < len(r); j++ {
+						if j > 0 {
+							cmp := bytes.Compare(r[j-1].Key, r[j].Key)
+							if cmp > 0 {
+								orderedOK = false
+								break
+							}
+							if cmp == 0 {
+								if !allowRebaseDup {
+									return backenddb.ErrConcurrentModification
+								}
+								orderedOK = false
+								break
+							}
+						}
+						m := r[j]
+						if allowRebaseDup {
+							if doc, hasFinal := finalDoc(inc, m.Key); hasFinal {
+								if len(doc) == 0 || m.Flags != node.FlagInline || m.Remove {
+									return backenddb.ErrConcurrentModification
+								}
+								m.Value = doc
+							}
+						}
+						out = append(out, m)
+					}
+					if !orderedOK {
+						break
+					}
+				}
+				if orderedOK {
+					changes[k].entries = out
+					return nil
+				}
+				return sortAndCompactFallback(k, runs)
+			}
+		}
 		kwayLess := func(a, b kwayRunNode) bool {
 			if c := bytes.Compare(a.key, b.key); c != 0 {
 				return c < 0

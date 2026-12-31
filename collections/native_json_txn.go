@@ -427,7 +427,7 @@ const (
 	nativeJSONTxnBatchStrongMinCap              = 128
 	nativeJSONTxnBatchStrongMaxBytes            = 32 << 20 // 32 MiB global total across all 4 batch slice strong pools
 	nativeJSONTxnBatchStrongPerTypeMaxBytes     = 8 << 20  // 8 MiB per batch slice strong pool
-	nativeJSONTxnDepsStrongMinCap               = 128      // 128 minimum dependency slice cap for strong freelist
+	nativeJSONTxnDepsStrongMinCap               = 32       // 32 minimum dependency slice cap for strong freelist (covers 16->32->64->128 growth)
 	nativeJSONTxnDepsStrongMaxBytes             = 8 << 20  // 8 MiB global/per-type cap for pooledDeps strong pool
 	nativeJSONTxnByteChunkStrongMinCap          = 4096     // 4 KiB minimum byte chunk size for strong freelist
 	nativeJSONTxnByteChunkStrongMaxCap          = 2 << 20  // 2 MiB maximum byte chunk size for strong freelist
@@ -2849,16 +2849,32 @@ func (p *nativeJSONLogicalGroup) CanConcurrentRebaseWavePoint() bool {
 	return true
 }
 
+var _ backenddb.NativeConcurrentPointRebaseIntoCombinable = (*nativeJSONLogicalGroup)(nil)
+
 func (p *nativeJSONLogicalGroup) RebaseWavePointConcurrent(incarnation uint64, key, workingDoc []byte) ([]byte, bool, error) {
+	return p.RebaseWavePointConcurrentInto(nil, incarnation, key, workingDoc)
+}
+
+func (p *nativeJSONLogicalGroup) RebaseWavePointConcurrentInto(dst []byte, incarnation uint64, key, workingDoc []byte) ([]byte, bool, error) {
 	e := p.findWaveRebaseEntry(incarnation, key)
-	if e == nil || e.batch == nil || e.batch.concurrentCommitFn == nil {
+	if e == nil || e.batch == nil || (e.batch.concurrentCommitIntoFn == nil && e.batch.concurrentCommitFn == nil) {
 		return nil, false, backenddb.ErrNativeSemanticUnsupported
 	}
 	bm := p.findWaveRebaseBindingMeta(incarnation)
 	if bm == nil || normalizedDocumentFormat(bm.docFormat) != DocumentFormatJSON {
 		return nil, false, backenddb.ErrNativeSemanticUnsupported
 	}
-	newDoc, changed, handled, err := e.batch.concurrentCommitFn(int(e.batchIdx), workingDoc)
+	var (
+		newDoc  []byte
+		changed bool
+		handled bool
+		err     error
+	)
+	if e.batch.concurrentCommitIntoFn != nil {
+		newDoc, changed, handled, err = e.batch.concurrentCommitIntoFn(int(e.batchIdx), workingDoc, dst)
+	} else {
+		newDoc, changed, handled, err = e.batch.concurrentCommitFn(int(e.batchIdx), workingDoc)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -4773,6 +4789,9 @@ func allocPooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[]
 				next = make([]T, n, allocCap)
 			} else {
 				next = next[:n]
+				if zeroReused {
+					clear(next)
+				}
 			}
 			old := *buf
 			*buf = next
@@ -4819,12 +4838,29 @@ func allocPooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[]
 			backingCap = total + n
 		}
 	}
-	backing := make([]T, n, backingCap)
+	var backing []T
+	if strongPool != nil && backingCap >= nativeJSONTxnBatchStrongMinCap && backingCap <= maxCap {
+		allocCap := nativeStrongPoolAllocCap(backingCap, nativeJSONTxnBatchStrongMinCap, maxCap)
+		if got := strongPool.get(allocCap); got != nil {
+			backing = got[:n]
+			if zeroReused {
+				clear(backing)
+			}
+		} else {
+			backing = make([]T, n, allocCap)
+		}
+	} else {
+		backing = make([]T, n, backingCap)
+	}
 	*overflow = append(*overflow, backing)
 	return backing[:n:n]
 }
 
 func clearAndPromotePooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[][]T, maxCap int) {
+	clearAndPromotePooledBatchSliceWithPool(pooled, buf, used, overflow, nil, maxCap)
+}
+
+func clearAndPromotePooledBatchSliceWithPool[T any](pooled bool, buf *[]T, used *int, overflow *[][]T, strongPool *nativeBatchSliceStrongPool[T], maxCap int) {
 	if *used > 0 {
 		clear((*buf)[:*used])
 		*buf = (*buf)[:0]
@@ -4836,23 +4872,32 @@ func clearAndPromotePooledBatchSlice[T any](pooled bool, buf *[]T, used *int, ov
 		for i, ov := range *overflow {
 			clear(ov)
 			if pooled && cap(ov) > bestCap && cap(ov) <= maxCap {
+				if promoted != nil && strongPool != nil && cap(promoted) >= nativeJSONTxnBatchStrongMinCap && cap(promoted) <= maxCap {
+					_ = strongPool.put(promoted[:0])
+				}
 				promoted = ov
 				bestCap = cap(ov)
+			} else if pooled && strongPool != nil && cap(ov) >= nativeJSONTxnBatchStrongMinCap && cap(ov) <= maxCap {
+				_ = strongPool.put(ov[:0])
 			}
 			(*overflow)[i] = nil
 		}
 		*overflow = nil
 		if promoted != nil {
+			old := *buf
 			*buf = promoted[:0]
+			if old != nil && strongPool != nil && cap(old) >= nativeJSONTxnBatchStrongMinCap && cap(old) <= maxCap {
+				_ = strongPool.put(old[:0])
+			}
 		}
 	}
 }
 
 func (t *NativeJSONTxn) clearAndPromoteBatchBuffersLocked() {
-	clearAndPromotePooledBatchSlice(t.pooled, &t.batchRows, &t.batchRowsUsed, &t.batchRowsOverflow, nativeJSONTxnBatchRowsPoolMaxCap)
-	clearAndPromotePooledBatchSlice(t.pooled, &t.batchChanged, &t.batchChangedUsed, &t.batchChangedOverflow, nativeJSONTxnBatchChangedPoolMaxCap)
-	clearAndPromotePooledBatchSlice(t.pooled, &t.batchMutations, &t.batchMutationsUsed, &t.batchMutationsOverflow, nativeJSONTxnBatchMutPoolMaxCap)
-	clearAndPromotePooledBatchSlice(t.pooled, &t.batchEffects, &t.batchEffectsUsed, &t.batchEffectsOverflow, nativeJSONTxnBatchEffPoolMaxCap)
+	clearAndPromotePooledBatchSliceWithPool(t.pooled, &t.batchRows, &t.batchRowsUsed, &t.batchRowsOverflow, &nativeJSONTxnBatchRowsStrongPool, nativeJSONTxnBatchRowsPoolMaxCap)
+	clearAndPromotePooledBatchSliceWithPool(t.pooled, &t.batchChanged, &t.batchChangedUsed, &t.batchChangedOverflow, &nativeJSONTxnBatchChangedStrongPool, nativeJSONTxnBatchChangedPoolMaxCap)
+	clearAndPromotePooledBatchSliceWithPool(t.pooled, &t.batchMutations, &t.batchMutationsUsed, &t.batchMutationsOverflow, &nativeJSONTxnBatchMutStrongPool, nativeJSONTxnBatchMutPoolMaxCap)
+	clearAndPromotePooledBatchSliceWithPool(t.pooled, &t.batchEffects, &t.batchEffectsUsed, &t.batchEffectsOverflow, &nativeJSONTxnBatchEffStrongPool, nativeJSONTxnBatchEffPoolMaxCap)
 }
 
 func (t *NativeJSONTxn) allocBatchMutations(n int) []memtable.COWMutation {

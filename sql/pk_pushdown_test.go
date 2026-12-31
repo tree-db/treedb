@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -573,4 +574,232 @@ func TestSQLPrimaryKeyPushdown_ReopenPersistenceAndNativeContract(t *testing.T) 
 			t.Fatalf("post-ALTER PK seek route=%s read=%d rows=%d want primary_key_range/1/1", cs.Plan.Explain().Route, res.Stats.PrimaryDocsRead, len(res.Rows))
 		}
 	})
+}
+
+func TestSQLAutocommitPKInPushdownAndMaxScanDocs(t *testing.T) {
+	ctx := context.Background()
+	for _, ddl := range []struct {
+		name string
+		sql  string
+	}{
+		{"doc_json", `CREATE TABLE accounts (id BIGINT NOT NULL PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = document WITH (document_format = 'json')`},
+		{"row", `CREATE TABLE accounts (id BIGINT NOT NULL PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = row`},
+	} {
+		t.Run(ddl.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mgr, cleanup := openNonWALBackendTestManager(t, dir)
+			defer cleanup()
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			if _, err := db.Exec(ddl.sql); err != nil {
+				t.Fatalf("CREATE TABLE: %v", err)
+			}
+			for i := 1; i <= 1000; i++ {
+				if _, err := db.Exec(`INSERT INTO accounts (id, balance) VALUES ($1, $2)`, int64(i), int64(i*10)); err != nil {
+					t.Fatalf("INSERT(%d): %v", i, err)
+				}
+			}
+			col, err := mgr.OpenCollection("accounts")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			// 1. Literal IN with dup + missing key + MaxScanDocs=20 (< 1000 rows).
+			stmt, err := tdbsql.Parse(`SELECT id, balance FROM accounts WHERE id IN (5, 2, 900, 2, 999999) ORDER BY id`)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			cs, err := tdbsql.CompileSelect(col, mgr, stmt.(*tdbsql.SelectStmt), nil, query.QueryOptions{MaxScanDocs: 20})
+			if err != nil {
+				t.Fatalf("CompileSelect: %v", err)
+			}
+			if cs.Plan.Explain().Route != query.RoutePrimaryKeyIn {
+				t.Fatalf("route=%s, want %s", cs.Plan.Explain().Route, query.RoutePrimaryKeyIn)
+			}
+			res, err := cs.Plan.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if res.Stats.PrimaryDocsRead != 3 || res.Stats.RowsExamined != 3 {
+				t.Fatalf("stats=%+v, want PrimaryDocsRead=3 RowsExamined=3", res.Stats)
+			}
+			if len(res.Rows) != 3 || res.Rows[0].Values[0].I64 != 2 || res.Rows[1].Values[0].I64 != 5 || res.Rows[2].Values[0].I64 != 900 {
+				t.Fatalf("unexpected rows: %+v", res.Rows)
+			}
+
+			// 2. DESC + LIMIT 2.
+			stmtDesc, err := tdbsql.Parse(`SELECT id, balance FROM accounts WHERE id IN (5, 2, 900, 50) ORDER BY id DESC LIMIT 2`)
+			if err != nil {
+				t.Fatalf("Parse desc: %v", err)
+			}
+			csDesc, err := tdbsql.CompileSelect(col, mgr, stmtDesc.(*tdbsql.SelectStmt), nil, query.QueryOptions{MaxScanDocs: 20})
+			if err != nil {
+				t.Fatalf("CompileSelect desc: %v", err)
+			}
+			resDesc, err := csDesc.Plan.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute desc: %v", err)
+			}
+			if len(resDesc.Rows) != 2 || resDesc.Rows[0].Values[0].I64 != 900 || resDesc.Rows[1].Values[0].I64 != 50 {
+				t.Fatalf("unexpected desc rows: %+v", resDesc.Rows)
+			}
+
+			// 3. Empty intersection scalar COUNT(*).
+			stmtEmpty, err := tdbsql.Parse(`SELECT COUNT(*) FROM accounts WHERE id IN (1, 2) AND id IN (3, 4)`)
+			if err != nil {
+				t.Fatalf("Parse empty: %v", err)
+			}
+			csEmpty, err := tdbsql.CompileSelect(col, mgr, stmtEmpty.(*tdbsql.SelectStmt), nil, query.QueryOptions{MaxScanDocs: 1})
+			if err != nil {
+				t.Fatalf("CompileSelect empty: %v", err)
+			}
+			resEmpty, err := csEmpty.Plan.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute empty: %v", err)
+			}
+			if len(resEmpty.Rows) != 1 || resEmpty.Rows[0].Values[0].I64 != 0 || resEmpty.Stats.PrimaryDocsRead != 0 {
+				t.Fatalf("unexpected empty count rows=%+v stats=%+v", resEmpty.Rows, resEmpty.Stats)
+			}
+
+			// 4. Parameterized $1..$3.
+			stmtParam, err := tdbsql.Parse(`SELECT id FROM accounts WHERE id IN ($1, $2, $3) ORDER BY id`)
+			if err != nil {
+				t.Fatalf("Parse param: %v", err)
+			}
+			params := []tdbsql.ParamValue{
+				{Val: query.Int64Value(777)},
+				{Val: query.Int64Value(3)},
+				{Val: query.Int64Value(42)},
+			}
+			csParam, err := tdbsql.CompileSelect(col, mgr, stmtParam.(*tdbsql.SelectStmt), params, query.QueryOptions{MaxScanDocs: 5})
+			if err != nil {
+				t.Fatalf("CompileSelect param: %v", err)
+			}
+			if csParam.Plan.Explain().Route != query.RoutePrimaryKeyIn {
+				t.Fatalf("param route=%s, want %s", csParam.Plan.Explain().Route, query.RoutePrimaryKeyIn)
+			}
+			resParam, err := csParam.Plan.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute param: %v", err)
+			}
+			if len(resParam.Rows) != 3 || resParam.Rows[0].Values[0].I64 != 3 || resParam.Rows[1].Values[0].I64 != 42 || resParam.Rows[2].Values[0].I64 != 777 {
+				t.Fatalf("unexpected param rows: %+v", resParam.Rows)
+			}
+
+			// 5. Residual predicate.
+			stmtRes, err := tdbsql.Parse(`SELECT id FROM accounts WHERE id IN (1, 5, 10, 20) AND balance > 50 ORDER BY id`)
+			if err != nil {
+				t.Fatalf("Parse residual: %v", err)
+			}
+			csRes, err := tdbsql.CompileSelect(col, mgr, stmtRes.(*tdbsql.SelectStmt), nil, query.QueryOptions{MaxScanDocs: 10})
+			if err != nil {
+				t.Fatalf("CompileSelect residual: %v", err)
+			}
+			resRes, err := csRes.Plan.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute residual: %v", err)
+			}
+			if len(resRes.Rows) != 2 || resRes.Rows[0].Values[0].I64 != 10 || resRes.Rows[1].Values[0].I64 != 20 {
+				t.Fatalf("unexpected residual rows: %+v", resRes.Rows)
+			}
+
+			// 6. NULL in IN list fails closed cleanly (SQL 3-valued semantics preserved).
+			stmtNull, err := tdbsql.Parse(`SELECT id FROM accounts WHERE id IN (1, NULL, 3) ORDER BY id`)
+			if err != nil {
+				t.Fatalf("Parse null: %v", err)
+			}
+			csNull, err := tdbsql.CompileSelect(col, mgr, stmtNull.(*tdbsql.SelectStmt), nil, query.QueryOptions{})
+			if err != nil {
+				t.Fatalf("CompileSelect null: %v", err)
+			}
+			if csNull.Plan.Explain().Route == query.RoutePrimaryKeyIn {
+				t.Fatalf("IN list with NULL must fail closed off RoutePrimaryKeyIn")
+			}
+			resNull, err := csNull.Plan.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute null: %v", err)
+			}
+			if len(resNull.Rows) != 2 || resNull.Rows[0].Values[0].I64 != 1 || resNull.Rows[1].Values[0].I64 != 3 {
+				t.Fatalf("unexpected null-IN rows: %+v", resNull.Rows)
+			}
+
+			// 7. NOT IN fails closed.
+			stmtNot, err := tdbsql.Parse(`SELECT COUNT(*) FROM accounts WHERE id NOT IN (1, 2)`)
+			if err != nil {
+				t.Fatalf("Parse not in: %v", err)
+			}
+			csNot, err := tdbsql.CompileSelect(col, mgr, stmtNot.(*tdbsql.SelectStmt), nil, query.QueryOptions{})
+			if err != nil {
+				t.Fatalf("CompileSelect not in: %v", err)
+			}
+			if csNot.Plan.Explain().Route == query.RoutePrimaryKeyIn {
+				t.Fatalf("NOT IN must fail closed off RoutePrimaryKeyIn")
+			}
+		})
+	}
+}
+
+func BenchmarkAutocommitSelectPKIn_100K(b *testing.B) {
+	ctx := context.Background()
+	dir := b.TempDir()
+	mgr, cleanup := openNonWALBackendTestManager(b, dir)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE bench_accts (id BIGINT NOT NULL PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		b.Fatalf("CREATE TABLE: %v", err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		b.Fatalf("Begin: %v", err)
+	}
+	for i := 1; i <= 100000; i++ {
+		if _, err := tx.Exec(`INSERT INTO bench_accts (id, balance) VALUES ($1, $2)`, int64(i), int64(1000000)); err != nil {
+			_ = tx.Rollback()
+			b.Fatalf("INSERT: %v", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		b.Fatalf("Commit: %v", err)
+	}
+	col, err := mgr.OpenCollection("bench_accts")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+	var sb strings.Builder
+	sb.WriteString(`SELECT id, balance FROM bench_accts WHERE id IN (`)
+	for i := 0; i < 256; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, "%d", (i*389)%100000+1)
+	}
+	sb.WriteString(`) ORDER BY id`)
+	parsed, err := tdbsql.Parse(sb.String())
+	if err != nil {
+		b.Fatalf("Parse: %v", err)
+	}
+	sel := parsed.(*tdbsql.SelectStmt)
+	cs, err := tdbsql.CompileSelect(col, mgr, sel, nil, query.QueryOptions{})
+	if err != nil {
+		b.Fatalf("CompileSelect: %v", err)
+	}
+	route := cs.Plan.Explain().Route
+	var lastRead int64
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := cs.Plan.Execute(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(res.Rows) != 256 {
+			b.Fatalf("got %d rows, want 256", len(res.Rows))
+		}
+		lastRead = res.Stats.PrimaryDocsRead
+	}
+	b.StopTimer()
+	b.Logf("route=%s primary_docs_read=%d", route, lastRead)
 }

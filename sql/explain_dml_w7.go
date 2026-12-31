@@ -399,7 +399,7 @@ func (c *sqlConn) planExplainDMLScan(
 			switch exp.Route {
 			case query.RouteTextBM25F, query.RouteVectorFilteredANN, query.RouteHybridRRF:
 				return "", "", "", fmt.Errorf("%w: ranked search predicates (MATCH/VECTOR_DISTANCE) are not supported in UPDATE/DELETE WHERE", ErrUnsupportedSQL)
-			case query.RoutePrimaryKeyRange:
+			case query.RoutePrimaryKeyRange, query.RoutePrimaryKeyIn:
 				nodeType = "Primary Key Scan"
 			case query.RouteIndexedRowScan, query.RouteCoveringIndex:
 				nodeType = "Index Scan"

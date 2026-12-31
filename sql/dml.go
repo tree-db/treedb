@@ -1793,6 +1793,10 @@ func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	return patchJSONDocumentWithDomainChecks(context.Background(), current, ops, nil)
 }
 
+func patchJSONDocumentVerified(current []byte, ops []compiledUpdateOp) ([]byte, bool, bool, error) {
+	return patchJSONDocumentWithDomainChecksVerified(context.Background(), current, ops, nil)
+}
+
 type flatJSONField struct {
 	ks, ke int
 	vs, ve int
@@ -2151,8 +2155,13 @@ func encodeFlatJSONInc(dst []byte, valBytes []byte, op compiledUpdateOp) ([]byte
 // the output buffer once, so late fallbacks allocate zero bytes and
 // shrinking/growing string replacements never over-allocate or reallocate.
 func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool) {
+	out, changed, _, handled := trySpliceFlatJSONFieldsVerified(current, fields, ops)
+	return out, changed, handled
+}
+
+func trySpliceFlatJSONFieldsVerified(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool, bool) {
 	if !canSpliceFlatJSONOps(ops) || len(fields) > 32 {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	var (
 		matchedMask uint32
@@ -2161,17 +2170,18 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		numBuf      [32][20]byte
 		numLen      [32]uint8
 	)
+	notNullIncVerified := true
 	outLen := 2 // '{' + '}'
 	for fi, f := range fields {
 		keyBytes := current[f.ks:f.ke]
 		if fi > 0 {
 			if bytes.Compare(prevKey, keyBytes) >= 0 {
-				return nil, false, false
+				return nil, false, false, false
 			}
 			outLen++ // ','
 		}
 		if needsJSONMarshalEscape(keyBytes) {
-			return nil, false, false
+			return nil, false, false, false
 		}
 		prevKey = keyBytes
 		outLen += len(keyBytes) + 3 // '"' + key + '":'
@@ -2186,7 +2196,7 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		if opIdx < 0 {
 			if f.kind == 's' {
 				if needsJSONMarshalEscape(current[f.vs:f.ve]) {
-					return nil, false, false
+					return nil, false, false, false
 				}
 				outLen += (f.ve - f.vs) + 2
 			} else {
@@ -2199,7 +2209,7 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		if op.Kind == updateOpSet {
 			if op.Val.IsNullOrMissing() {
 				if op.RowCol != nil && !op.RowCol.Nullable {
-					return nil, false, false
+					return nil, false, false, false
 				}
 				outLen += 4 // "null"
 				continue
@@ -2222,29 +2232,40 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 			case query.KindString:
 				outLen += len(op.Val.Bytes) + 2
 			default:
-				return nil, false, false
+				return nil, false, false, false
 			}
 			continue
 		}
 		// updateOpInc
 		if f.kind == 'z' {
+			if op.RowCol != nil && !op.RowCol.Nullable {
+				notNullIncVerified = false
+			}
 			outLen += 4 // "null"
 			continue
 		}
 		if f.kind != 'n' {
-			return nil, false, false
+			return nil, false, false, false
+		}
+		if op.RowCol != nil && !op.RowCol.Nullable && op.Path != op.RowCol.Name {
+			notNullIncVerified = false
 		}
 		enc, ok := encodeFlatJSONInc(numBuf[fi][:0], current[f.vs:f.ve], op)
 		if !ok {
-			return nil, false, false
+			return nil, false, false, false
 		}
 		numLen[fi] = uint8(len(enc))
 		outLen += len(enc)
 	}
 	for oi := range ops {
-		if matchedMask&(1<<uint(oi)) == 0 && ops[oi].Kind == updateOpSet {
-			// Fall back to map + json.Marshal so inserted keys stay canonically sorted.
-			return nil, false, false
+		if matchedMask&(1<<uint(oi)) == 0 {
+			if ops[oi].Kind == updateOpSet {
+				// Fall back to map + json.Marshal so inserted keys stay canonically sorted.
+				return nil, false, false, false
+			}
+			if ops[oi].Kind == updateOpInc && ops[oi].RowCol != nil && !ops[oi].RowCol.Nullable {
+				notNullIncVerified = false
+			}
 		}
 	}
 	out := make([]byte, 0, outLen)
@@ -2288,7 +2309,7 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		}
 	}
 	out = append(out, '}')
-	return out, !bytes.Equal(current, out), true
+	return out, !bytes.Equal(current, out), notNullIncVerified, true
 }
 
 func buildFlatJSONMap(current []byte, fields []flatJSONField) map[string]any {
@@ -2313,50 +2334,55 @@ func buildFlatJSONMap(current []byte, fields []flatJSONField) map[string]any {
 }
 
 func patchJSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, error) {
+	out, changed, _, err := patchJSONDocumentWithDomainChecksVerified(ctx, current, ops, domChecks)
+	return out, changed, err
+}
+
+func patchJSONDocumentWithDomainChecksVerified(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, bool, error) {
 	var fieldBuf [32]flatJSONField
 	if fields, ok := scanFlatJSONFields(current, fieldBuf[:]); ok {
 		if len(domChecks) == 0 {
-			if out, changed, handled := trySpliceFlatJSONFields(current, fields, ops); handled {
-				return out, changed, nil
+			if out, changed, notNullIncVerified, handled := trySpliceFlatJSONFieldsVerified(current, fields, ops); handled {
+				return out, changed, notNullIncVerified, nil
 			}
 		}
 		m := buildFlatJSONMap(current, fields)
 		if err := applyOpsToMap(m, ops); err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 		if len(domChecks) > 0 {
 			if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
-				return nil, false, err
+				return nil, false, false, err
 			}
 		}
 		out, err := json.Marshal(m)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
-		return out, !bytes.Equal(current, out), nil
+		return out, !bytes.Equal(current, out), false, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(current))
 	dec.UseNumber()
 	var m map[string]any
 	if err := dec.Decode(&m); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if m == nil {
 		m = make(map[string]any)
 	}
 	if err := applyOpsToMap(m, ops); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if len(domChecks) > 0 {
 		if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 	}
 	out, err := json.Marshal(m)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
-	return out, !bytes.Equal(current, out), nil
+	return out, !bytes.Equal(current, out), false, nil
 }
 
 func unmarshalBSONToMap(raw []byte) (map[string]any, error) {
@@ -8977,7 +9003,7 @@ func tryCompileMultiUpdateIntDeltaOps(
 	params []ParamValue,
 	schema *collections.RowSchema,
 ) ([][]compiledUpdateOp, bool, error) {
-	ops, _, ok, err := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, assignments, params, schema, false)
+	ops, _, ok, err := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, assignments, params, schema, false, false)
 	return ops, ok, err
 }
 
@@ -8987,6 +9013,7 @@ func tryCompileMultiUpdateIntDeltaOpsCore(
 	params []ParamValue,
 	schema *collections.RowSchema,
 	usePool bool,
+	keepJoinedSlab bool,
 ) (retOps [][]compiledUpdateOp, lease updateOpsLease, retOK bool, retErr error) {
 	defer func() {
 		if retErr != nil || !retOK {
@@ -9181,9 +9208,12 @@ func tryCompileMultiUpdateIntDeltaOpsCore(
 		allOps[ri] = rowOps
 	}
 	// Delta ops extracted pure int64 values and never reference joinRes.joinedTbl.
-	// Release the pooled joined backing slab only on success so callers falling
-	// back to evalMultiUpdateOps on deltaOK==false still see intact joined rows.
-	joinRes.releaseJoinedSlab()
+	// Release the pooled joined backing slab only on success (unless caller asks
+	// to retain it across filterGuardedCandidates) so callers falling back to
+	// evalMultiUpdateOps on deltaOK==false still see intact joined rows.
+	if !keepJoinedSlab {
+		joinRes.releaseJoinedSlab()
+	}
 	return allOps, lease, true, nil
 }
 

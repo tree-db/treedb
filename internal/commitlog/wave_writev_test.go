@@ -715,7 +715,7 @@ func TestCommitLog_WaveWritevRoundTripAndPartialFailure(t *testing.T) {
 		if err := fw.Close(); err != nil {
 			t.Fatalf("close initial fixed writer: %v", err)
 		}
-		j, err := OpenCommandJournal(dir, CommandJournalOptions{})
+		j, err := OpenCommandJournal(dir, CommandJournalOptions{AllowFixedOnAPFS: true})
 		if err != nil {
 			t.Fatalf("OpenCommandJournal: %v", err)
 		}

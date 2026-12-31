@@ -24,7 +24,7 @@ import (
 
 const (
 	cowFlatCombinerMaxGroup                     = 32
-	cowFlatCombinerMaxGroupEntries              = 4096
+	cowFlatCombinerMaxGroupEntries              = 20480
 	cowNativeFlatCombinerMaxDistinctCollections = 4
 	cowNativeWaveParallelMinMutations           = 64
 	cowNativeWaveDepParallelMinCount            = 512
@@ -316,7 +316,12 @@ func (fc *cowFlatCombiner) popCompatibleLocked(leaderHasCommandWAL bool, leaderE
 	return dst
 }
 
-func (fc *cowFlatCombiner) popCompatibleNativeLocked(leaderHasBridge, leaderDurable bool, dst []*cowCombinerReq) []*cowCombinerReq {
+func (fc *cowFlatCombiner) popCompatibleNativeLocked(leaderHasBridge, leaderDurable bool, leaderDeps, leaderEffects int, dst []*cowCombinerReq) []*cowCombinerReq {
+	if leaderDeps > cowNativeFlatCombinerMaxGroupDeps || leaderEffects > cowNativeFlatCombinerMaxGroupEffects {
+		return dst
+	}
+	totalDeps := leaderDeps
+	totalEffects := leaderEffects
 	for len(dst) < cowFlatCombinerMaxGroup && fc.head != nil {
 		next := fc.head
 		if !next.isNative || next.nativeHasBridge != leaderHasBridge || next.syncWrite != leaderDurable {
@@ -325,6 +330,15 @@ func (fc *cowFlatCombiner) popCompatibleNativeLocked(leaderHasBridge, leaderDura
 		if next.b == nil || next.b.cowState == nil || next.b.cowState.err != nil || next.b.cowState.native == nil || next.nativeReq == nil {
 			break
 		}
+		var nextDeps, nextEffects int
+		if plan := next.b.cowState.native.plan; plan != nil {
+			nextDeps = len(plan.Dependencies)
+			nextEffects = len(plan.Effects)
+			if nextDeps > cowNativeFlatCombinerMaxGroupDeps-totalDeps ||
+				nextEffects > cowNativeFlatCombinerMaxGroupEffects-totalEffects {
+				break
+			}
+		}
 		fc.head = next.next
 		if fc.head == nil {
 			fc.tail = nil
@@ -332,6 +346,8 @@ func (fc *cowFlatCombiner) popCompatibleNativeLocked(leaderHasBridge, leaderDura
 		next.next = nil
 		fc.queued.Add(-1)
 		dst = append(dst, next)
+		totalDeps += nextDeps
+		totalEffects += nextEffects
 	}
 	return dst
 }
@@ -2033,7 +2049,7 @@ func acquireNativeWaveScratch() *nativeWaveScratch {
 const (
 	cowNativeFlatCombinerMaxGroupDeps    = cowFlatCombinerMaxGroupEntries
 	cowNativeFlatCombinerMaxGroupEffects = cowFlatCombinerMaxGroupEntries
-	cowNativeFlatCombinerMaxRetainCap    = 4096
+	cowNativeFlatCombinerMaxRetainCap    = 20480
 	// Conservative upper bound >= unsafe.Sizeof(txnhistory.effect{}) (72B on 64-bit).
 	cowNativeFlatCombinerEffectRecBytes = 128
 )
@@ -2312,8 +2328,13 @@ func (b *Batch) runCOWFlatCombinerNativeLeader(
 		nativeHasBridge: nativeReq.bridge != nil,
 	}
 	group := append(stackGroup[:0], &leaderReq)
+	leaderDeps, leaderEffects := 0, 0
+	if b.cowState != nil && b.cowState.native != nil && b.cowState.native.plan != nil {
+		leaderDeps = len(b.cowState.native.plan.Dependencies)
+		leaderEffects = len(b.cowState.native.plan.Effects)
+	}
 	fc.mu.Lock()
-	group = fc.popCompatibleNativeLocked(leaderReq.nativeHasBridge, leaderReq.syncWrite, group)
+	group = fc.popCompatibleNativeLocked(leaderReq.nativeHasBridge, leaderReq.syncWrite, leaderDeps, leaderEffects, group)
 	fc.mu.Unlock()
 	if len(group) == 1 {
 		return false, true, true, 0, nil

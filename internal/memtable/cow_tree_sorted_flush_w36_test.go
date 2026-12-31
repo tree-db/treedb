@@ -527,6 +527,179 @@ func w36BuildBenchFixture(baseKeys, runKeys int, rawInline bool) (*btree.Map[str
 	return base, run
 }
 
+func TestW36COWSortedFlushOverlappingRunsWithinNodeBound(t *testing.T) {
+	runScenario := func(t *testing.T, label string, keyFor func(runIdx, i int) int) {
+		t.Helper()
+		b, err := NewCOWBudget(DefaultCOWLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		w, err := NewCOWWriter(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			ret := w.Close()
+			ret.Drain()
+		}()
+
+		// Seed 2047 even keys -> 64 balanced leaves × 31 items + 63 separators.
+		const seedCount = 2047
+		seedRoot, seedWant := w36SeedTree(t, w, seedCount)
+		defer func() {
+			ret := seedRoot.Release()
+			ret.Drain()
+		}()
+
+		want := make(map[string]COWRecord, seedCount+600)
+		for k, v := range seedWant {
+			want[k] = v
+		}
+		addedKeys := make(map[string]struct{})
+		track := func(e cowDeltaEntry) {
+			if _, inSeed := seedWant[e.key]; !inSeed {
+				addedKeys[e.key] = struct{}{}
+			}
+			want[e.key] = e.value.record(e.key)
+		}
+
+		// 7 overlapping tier-0 bulk runs × 64 keys hitting leaves across the tree.
+		runs := make([]cowBulkRun, 7)
+		var bulkMin, bulkMax string
+		totalBulk := 0
+		for r := 0; r < len(runs); r++ {
+			entries := make([]cowDeltaEntry, 64)
+			for i := 0; i < 64; i++ {
+				k := w36MakeKey(keyFor(r, i))
+				entries[i] = cowDeltaEntry{
+					key:   k,
+					value: w36EncodeInline(fmt.Sprintf("r%d-%03d", r, i)),
+				}
+				track(entries[i])
+			}
+			sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+			runs[r] = cowBulkRun{
+				minKey:  entries[0].key,
+				maxKey:  entries[len(entries)-1].key,
+				entries: entries,
+			}
+			if r == 0 || entries[0].key < bulkMin {
+				bulkMin = entries[0].key
+			}
+			if r == 0 || entries[len(entries)-1].key > bulkMax {
+				bulkMax = entries[len(entries)-1].key
+			}
+			totalBulk += len(entries)
+		}
+		bulk := &cowBulkRuns{
+			runs:   runs,
+			count:  totalBulk,
+			minKey: bulkMin,
+			maxKey: bulkMax,
+		}
+		bulk.refs.Store(1)
+
+		// 4 L1 chunks × 16 keys (64 more overlapping keys across leaves).
+		chunks := make([]cowDeltaChunk, 4)
+		var l1Max string
+		for c := 0; c < len(chunks); c++ {
+			entries := make([]cowDeltaEntry, 16)
+			for i := 0; i < 16; i++ {
+				k := w36MakeKey(keyFor(7+c, c*16+i))
+				entries[i] = cowDeltaEntry{
+					key:   k,
+					value: w36EncodeInline(fmt.Sprintf("l1-%d-%02d", c, i)),
+				}
+				track(entries[i])
+			}
+			sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+			chunks[c] = cowDeltaChunk{minKey: entries[0].key, entries: entries}
+			if c == 0 || entries[len(entries)-1].key > l1Max {
+				l1Max = entries[len(entries)-1].key
+			}
+		}
+		l1 := &cowDeltaL1{
+			chunks: chunks,
+			count:  64,
+			maxKey: l1Max,
+		}
+		l1.refs.Store(1)
+
+		// 16 delta keys.
+		delta := make([]cowDeltaEntry, 16)
+		for i := 0; i < 16; i++ {
+			k := w36MakeKey(keyFor(11, i*4))
+			delta[i] = cowDeltaEntry{
+				key:   k,
+				value: w36EncodeInline(fmt.Sprintf("d-%02d", i)),
+			}
+			track(delta[i])
+		}
+		sort.Slice(delta, func(i, j int) bool { return delta[i].key < delta[j].key })
+
+		w.mu.Lock()
+		w.bulk = bulk
+		w.l1 = l1
+		w.delta = delta
+		w.deltaAdded = len(addedKeys)
+		if n := w.private.Len() + w.deltaAdded; n > w.maxEntries {
+			w.maxEntries = n
+		}
+		w.mu.Unlock()
+
+		// 2-key unsorted flush triggers non-bulk, non-delta front-layer flush into p.private.
+		kHi := w36MakeKey(seedCount*2 + 9001)
+		kLo := w36MakeKey(seedCount*2 + 9000)
+		flushMuts := []COWMutation{
+			{Key: []byte(kHi), Value: []byte("flush-hi"), Flags: node.FlagInline},
+			{Key: []byte(kLo), Value: []byte("flush-lo"), Flags: node.FlagInline},
+		}
+		prep, err := w.Prepare(flushMuts, COWPrepareOptions{})
+		if err != nil {
+			t.Fatalf("%s: flush Prepare failed (must fit cowNonDeleteNodeBound): %v", label, err)
+		}
+		flushed := prep.Publish()
+		defer func() {
+			ret := flushed.Release()
+			ret.Drain()
+		}()
+		if flushed.bulk != nil || flushed.l1 != nil || len(flushed.delta) != 0 {
+			t.Fatalf("%s: expected all front layers flushed", label)
+		}
+		want[kHi] = COWRecord{Key: kHi, Value: "flush-hi", Flags: node.FlagInline}
+		want[kLo] = COWRecord{Key: kLo, Value: "flush-lo", Flags: node.FlagInline}
+
+		probes := []string{kLo, kHi, w36MakeKey(0), w36MakeKey(seedCount*2 - 2)}
+		for _, de := range delta {
+			probes = append(probes, de.key)
+		}
+		w36VerifyRootParity(t, label, flushed, want, probes)
+	}
+
+	// Scenario B: 7 overlapping tier-0 runs + 4 L1 chunks + 16 delta keys across all 64 leaves.
+	// With distinct odd keys in each run, every touched leaf grows repeatedly (+1 per run).
+	t.Run("overlapping_all_64_leaves", func(t *testing.T) {
+		runScenario(t, "overlapping_all_64_leaves", func(runIdx, i int) int {
+			// Seed keys are even [0, 4092]. Place 1 unique key per leaf per run.
+			// Use odd offsets spaced by 64 plus run-dependent offset in [1..31] odd -> stay inside same leaf?
+			// Note: seed leaf size ~31 even keys spans ~62 integer IDs.
+			base := (i % 64) * 62
+			off := 1 + runIdx*2
+			return base + off
+		})
+	})
+
+	// Scenario C: repeated right-edge appends past max seed key (exercises leaf right-edge
+	// fast path and internal right-edge child-split growth).
+	t.Run("right_edge_and_internal_growth", func(t *testing.T) {
+		runScenario(t, "right_edge_and_internal_growth", func(runIdx, i int) int {
+			return 5000 + runIdx*200 + i*2
+		})
+	})
+}
+
 func TestW36COWSortedFlushAllocs(t *testing.T) {
 	for _, rawInline := range []bool{false, true} {
 		name := "encoded"

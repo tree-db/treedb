@@ -758,8 +758,24 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 	return cp, nil
 }
 
+func (cp *CompiledPlan) cachedLayoutForMeta(meta collections.CollectionMeta) (*collections.CachedTypedStorageLayout, error) {
+	if cp != nil && cp.col != nil {
+		if cached, err := cp.col.CachedTypedStorageLayout(); err == nil && cached != nil {
+			return cached, nil
+		}
+	}
+	layout, err := collections.ResolveTypedStorageLayout(meta)
+	if err != nil {
+		return nil, err
+	}
+	return collections.NewCachedTypedStorageLayoutForRead(layout), nil
+}
+
 func (cp *CompiledPlan) selectRoute() error {
-	meta := cp.col.Meta()
+	var meta collections.CollectionMeta
+	if mp := cp.col.CachedMeta(); mp != nil {
+		meta = *mp
+	}
 	cp.explain.Engine = collections.InferCollectionEngine(meta)
 	plan := cp.plan
 
@@ -940,25 +956,13 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 	if len(pushed) == 0 {
 		return false
 	}
-	layout, err := collections.ResolveTypedStorageLayout(meta)
-	if err != nil || !layout.Enabled {
+	cachedLayout, err := cp.cachedLayoutForMeta(meta)
+	if err != nil || !cachedLayout.Layout.Enabled {
 		return false
-	}
-	colByField := make(map[string]collections.TypedStorageField, len(layout.Fields))
-	for _, f := range layout.Fields {
-		if f.Owner != collections.TypedStorageOwnerColumnPart {
-			continue
-		}
-		if f.Path != "" {
-			colByField[f.Path] = f
-		}
-		if f.Name != "" {
-			colByField[f.Name] = f
-		}
 	}
 
 	hasMatchingDictStringPred := func(field string, op collections.IndexedPredicateOp, wantVal any, wantVals []any) bool {
-		col, ok := colByField[field]
+		col, ok := cachedLayout.ColumnPartFieldByPathOrName(field)
 		if !ok || col.ValueType != collections.ColumnStoreValueString || !col.Dictionary {
 			return false
 		}
@@ -1556,21 +1560,11 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 	if cp.opts.MaxScanDocs > 0 {
 		return false
 	}
-	layout, err := collections.ResolveTypedStorageLayout(meta)
-	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
+	cachedLayout, err := cp.cachedLayoutForMeta(meta)
+	if err != nil || !cachedLayout.Layout.Enabled || len(cachedLayout.Layout.Fields) == 0 {
 		return false
 	}
-
-	// Build map of declared typed fields by path and name.
-	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
-	for _, f := range layout.Fields {
-		if f.Path != "" {
-			fieldByPath[f.Path] = f
-		}
-		if f.Name != "" {
-			fieldByPath[f.Name] = f
-		}
-	}
+	layout := cachedLayout.Layout
 
 	// Check predicates: nil, or AND of string equality / IN on declared dictionary string columns
 	// (plus optional `groupCol != ''` which maps to SkipEmptyGroupKey).
@@ -1585,7 +1579,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 		}
 		seenCol := make(map[string]struct{}, len(constraints))
 		for _, c := range constraints {
-			f, ok := fieldByPath[c.field]
+			f, ok := cachedLayout.FieldByPathOrName(c.field)
 			if !ok || !f.Dictionary || f.ValueType != "string" {
 				return false
 			}
@@ -1677,7 +1671,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 		if !ok || isMetadataField(colPath) {
 			return false
 		}
-		vf, ok := fieldByPath[colPath]
+		vf, ok := cachedLayout.FieldByPathOrName(colPath)
 		if !ok || vf.ValueType != "int64" || vf.Nullable {
 			return false
 		}
@@ -1694,7 +1688,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 		if !ok || isMetadataField(gkPath) {
 			return false
 		}
-		gkField, ok := fieldByPath[gkPath]
+		gkField, ok := cachedLayout.FieldByPathOrName(gkPath)
 		if !ok || !gkField.Dictionary || gkField.ValueType != "string" {
 			return false
 		}
@@ -1730,7 +1724,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 				if !ok || isMetadataField(dPath) {
 					return false
 				}
-				df, ok := fieldByPath[dPath]
+				df, ok := cachedLayout.FieldByPathOrName(dPath)
 				if !ok || !df.Dictionary || df.ValueType != "string" {
 					return false
 				}
@@ -1761,7 +1755,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 				if !ok || isMetadataField(vPath) {
 					return false
 				}
-				vf, ok := fieldByPath[vPath]
+				vf, ok := cachedLayout.FieldByPathOrName(vPath)
 				if !ok || vf.ValueType != "int64" || vf.Nullable {
 					return false
 				}
@@ -1803,7 +1797,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 				if !ok || isMetadataField(dPath) {
 					return false
 				}
-				df, ok := fieldByPath[dPath]
+				df, ok := cachedLayout.FieldByPathOrName(dPath)
 				if !ok || !df.Dictionary || df.ValueType != "string" {
 					return false
 				}
@@ -1833,7 +1827,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 				if !okMin || !okMax || minPath != maxPath || isMetadataField(minPath) {
 					return false
 				}
-				vf, ok := fieldByPath[minPath]
+				vf, ok := cachedLayout.FieldByPathOrName(minPath)
 				if !ok || vf.ValueType != "int64" || vf.Nullable {
 					return false
 				}
@@ -1904,7 +1898,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 		if strIdx < 0 || hourIdx < 0 {
 			return false
 		}
-		gkField, ok := fieldByPath[gkPath]
+		gkField, ok := cachedLayout.FieldByPathOrName(gkPath)
 		if !ok || !gkField.Dictionary || gkField.ValueType != "string" {
 			return false
 		}
@@ -1924,7 +1918,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 			}
 			req.SkipEmptyGroupKey = true
 		}
-		vf, ok := fieldByPath[hourPath]
+		vf, ok := cachedLayout.FieldByPathOrName(hourPath)
 		if !ok || vf.ValueType != "int64" || vf.Nullable {
 			return false
 		}
@@ -2377,49 +2371,25 @@ func (cp *CompiledPlan) resolveColumnarFields(meta collections.CollectionMeta) (
 	if cp.needsFullDoc || plan.Unnest != nil || plan.Lookup != nil {
 		return nil, false
 	}
-	layout, err := collections.ResolveTypedStorageLayout(meta)
-	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
+	cachedLayout, err := cp.cachedLayoutForMeta(meta)
+	if err != nil || !cachedLayout.Layout.Enabled || len(cachedLayout.Layout.Fields) == 0 {
 		return nil, false
-	}
-	fieldIdxByPath := make(map[string]int, len(layout.Fields))
-	ambiguousPath := make(map[string]bool)
-	for fi, f := range layout.Fields {
-		key := f.Path
-		if key == "" {
-			key = f.Name
-		}
-		if key != "" {
-			if _, exists := fieldIdxByPath[key]; exists {
-				ambiguousPath[key] = true
-			} else {
-				fieldIdxByPath[key] = fi
-			}
-		}
 	}
 	colFields := make([]string, len(cp.projectedFields))
 	for i, path := range cp.projectedFields {
-		if isMetadataField(path) || ambiguousPath[path] {
+		if isMetadataField(path) {
 			return nil, false
 		}
-		fi, ok := fieldIdxByPath[path]
+		f, ok := cachedLayout.FieldByPathUnique(path)
 		if !ok {
 			return nil, false
 		}
-		f := layout.Fields[fi]
 		if f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
 			return nil, false
 		}
 		name := f.Name
 		if name == "" {
 			name = f.Path
-		}
-		for oi, other := range layout.Fields {
-			if oi == fi {
-				continue
-			}
-			if other.Name == path || other.Path == path || other.Name == name || other.Path == name {
-				return nil, false
-			}
 		}
 		colFields[i] = name
 	}
@@ -2917,9 +2887,9 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			if field == "" || cp.col == nil {
 				return coveringNumericUnknown
 			}
-			meta := cp.col.Meta()
-			if rs := meta.Options.RowSchema; rs != nil {
-				for _, c := range rs.Columns {
+			metaPtr := cp.col.CachedMeta()
+			if metaPtr != nil && metaPtr.Options.RowSchema != nil {
+				for _, c := range metaPtr.Options.RowSchema.Columns {
 					if c.Name == field {
 						switch c.Type {
 						case collections.RowColUint64:
@@ -3402,21 +3372,11 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionM
 	cp.lateMatFilter = filterExpr
 	cp.lateMatOrderBy = compiledOrders
 	if len(cp.indexPreds) == 0 && len(scanFields) > 0 && !cp.scanNeedsRawDoc && !exprReferencesMetadata(plan.Filter) {
-		if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
-			fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
-			for _, f := range layout.Fields {
-				key := f.Path
-				if key == "" {
-					key = f.Name
-				}
-				if key != "" {
-					fieldByPath[key] = f
-				}
-			}
+		if cachedLayout, err := cp.cachedLayoutForMeta(meta); err == nil && cachedLayout.Layout.Enabled && len(cachedLayout.Layout.Fields) > 0 {
 			colCols := make([]string, len(scanFields))
 			allCovered := true
 			for i, path := range scanFields {
-				f, ok := fieldByPath[path]
+				f, ok := cachedLayout.FieldByPath(path)
 				if !ok || f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
 					allCovered = false
 					break

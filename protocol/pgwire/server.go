@@ -5277,11 +5277,10 @@ func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 	if c.srv.mgr == nil || table == "" {
 		return nil, false
 	}
-	col, err := c.srv.mgr.OpenCollection(table)
-	if err != nil {
+	meta, ok := c.srv.mgr.CachedMeta(table)
+	if !ok || meta == nil {
 		return nil, false
 	}
-	meta := col.Meta()
 	if rs := meta.Options.RowSchema; rs != nil && len(rs.Columns) > 0 {
 		hasID := false
 		for _, sc := range rs.Columns {
@@ -5303,22 +5302,23 @@ func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 		}
 		return out, true
 	}
-	if dcCols := docConstraintsCols(&meta); len(dcCols) > 0 {
+	if dcCols := docConstraintsCols(meta); len(dcCols) > 0 {
 		return dcCols, true
 	}
-	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
+	if cached, ok := c.srv.mgr.CachedTypedStorageLayout(table); ok && cached != nil && cached.Layout.Enabled && len(cached.Layout.Fields) > 0 {
+		fields := cached.Layout.Fields
 		hasID := false
-		for _, f := range layout.Fields {
+		for _, f := range fields {
 			if f.Name == "_id" {
 				hasID = true
 				break
 			}
 		}
-		out := make([]colDesc, 0, len(layout.Fields)+1)
+		out := make([]colDesc, 0, len(fields)+1)
 		if !hasID {
 			out = append(out, colDesc{Name: "_id", OID: OIDText})
 		}
-		for _, f := range layout.Fields {
+		for _, f := range fields {
 			out = append(out, colDesc{Name: f.Name, OID: OIDText})
 		}
 		return out, true
@@ -5700,15 +5700,11 @@ func (c *connHandler) lookupTypedStorageLayout(table string) (collections.TypedS
 	if c.srv == nil || c.srv.mgr == nil || table == "" {
 		return collections.TypedStorageLayout{}, false
 	}
-	col, err := c.srv.mgr.OpenCollection(table)
-	if err != nil {
+	cached, ok := c.srv.mgr.CachedTypedStorageLayout(table)
+	if !ok || cached == nil || !cached.Layout.Enabled || len(cached.Layout.Fields) == 0 {
 		return collections.TypedStorageLayout{}, false
 	}
-	layout, err := collections.ResolveTypedStorageLayout(col.Meta())
-	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
-		return collections.TypedStorageLayout{}, false
-	}
-	return layout, true
+	return cached.Layout, true
 }
 
 func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectItem, paramOIDs []uint32) []colDesc {

@@ -5207,14 +5207,15 @@ func clearAndPromotePooledBatchSliceWithPool[T any](pooled bool, buf *[]T, used 
 		var promoted []T
 		bestCap := cap(*buf)
 		for i, ov := range *overflow {
-			clear(ov)
 			if pooled && cap(ov) > bestCap && cap(ov) <= maxCap {
+				clear(ov)
 				if promoted != nil && strongPool != nil && cap(promoted) >= nativeJSONTxnBatchStrongMinCap && cap(promoted) <= maxCap {
 					_ = strongPool.put(promoted[:0])
 				}
 				promoted = ov
 				bestCap = cap(ov)
 			} else if pooled && strongPool != nil && cap(ov) >= nativeJSONTxnBatchStrongMinCap && cap(ov) <= maxCap {
+				clear(ov)
 				_ = strongPool.put(ov[:0])
 			}
 			(*overflow)[i] = nil

@@ -489,12 +489,15 @@ func TestW37_StaggerStep1FalseOnRebaseWaitChRetry(t *testing.T) {
 		callNum := len(seen)
 		mu.Unlock()
 		if callNum == 1 {
-			// Release the blocker asynchronously so Step 1 sees it, returns
-			// rebaseWaitCh != nil, and retries via attempt--; continue.
+			// Wait until Step 1 observes the blocker and registers its wait
+			// channel before removing and closing it, eliminating timing flakes.
 			blockerWG.Add(1)
 			go func() {
 				defer blockerWG.Done()
-				time.Sleep(20 * time.Millisecond)
+				deadline := time.Now().Add(2 * time.Second)
+				for !blocker.hasWaitCh() && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
 				s.mu.Lock()
 				s.inFlight.del(colName, string(key))
 				s.mu.Unlock()
@@ -606,5 +609,90 @@ func TestW37_SetLastReadCommittedRebaseBatchConcurrentCommitIntoFn(t *testing.T)
 	tx.mu.Unlock()
 	if afterRollback != nil {
 		t.Fatalf("expected lastRebaseBatch == nil after RollbackToSavepoint, got %p", afterRollback)
+	}
+}
+
+func TestW37_CloseReleasesFastRebaseEntryBeforePoolingArena(t *testing.T) {
+	mgr, col := w22_3_openNativeManager(t, "accounts")
+	key := []byte("w37-close-arena-key")
+	if _, err := col.Insert(key, []byte(`{"balance":10}`)); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, _, err := tx.StageReadCommittedRebase("accounts", key, func(live []byte) ([]byte, bool, error) {
+		return []byte(`{"balance":11}`), true, nil
+	}); err != nil {
+		t.Fatalf("stage rebase: %v", err)
+	}
+	// Simulate fast-rebase entry held when Abort/close runs.
+	tx.mu.Lock()
+	tbl := tx.getRowLockTable()
+	stripe := uint8(txnActiveShardIndex(tx))
+	st := tx.lookupColLocked("accounts")
+	var borrowedKey string
+	st.staged.forEachWrite(func(k string, _ txnStagedWrite) bool {
+		borrowedKey = k
+		return false
+	})
+	if !tbl.tryEnterFastRebaseCommitOwned(stripe, tx, []txnKeyID{{collection: "accounts", docID: borrowedKey}}, nil) {
+		tx.mu.Unlock()
+		t.Fatal("expected tryEnterFastRebaseCommitOwned to succeed")
+	}
+	tx.fastRebaseCommitLock = true
+	tx.fastRebaseCommitStripe = stripe
+	if _, err := tx.closeLockedWithCleanups(false, nil); err != nil {
+		tx.mu.Unlock()
+		t.Fatalf("closeLockedWithCleanups: %v", err)
+	}
+	stillHeld := tx.fastRebaseCommitLock
+	tx.mu.Unlock()
+	if stillHeld {
+		t.Fatal("expected closeLockedWithCleanups to release fastRebaseCommitLock")
+	}
+	// Verify no entry remains registered under the stripe mutex.
+	if tbl.hasFastRebaseKeyConflict(txnKeyID{collection: "accounts", docID: borrowedKey}) {
+		t.Fatal("expected fast-rebase commit entry to be removed before collection state pooling")
+	}
+}
+
+func TestW37_OrdinaryWriteUsesCanonicalStep1Order(t *testing.T) {
+	ctx := context.Background()
+	mgr, col := w22_3_openNativeManager(t, "accounts")
+	k1 := []byte("w37-ord-k1")
+	k2 := []byte("w37-ord-k2")
+	for _, k := range [][]byte{k1, k2} {
+		if _, err := col.Insert(k, []byte(`{"n":0}`)); err != nil {
+			t.Fatalf("insert %s: %v", k, err)
+		}
+	}
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Abort()
+	if matched, changed, err := tx.Update("accounts", k1, func([]byte) ([]byte, bool, error) {
+		return []byte(`{"n":1}`), true, nil
+	}); err != nil || !matched || !changed {
+		t.Fatalf("update k1: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+	if matched, changed, err := tx.Update("accounts", k2, func([]byte) ([]byte, bool, error) {
+		return []byte(`{"n":2}`), true, nil
+	}); err != nil || !matched || !changed {
+		t.Fatalf("update k2: matched=%v changed=%v err=%v", matched, changed, err)
+	}
+	var seen []bool
+	tx.mu.Lock()
+	tx.ensureColdLocked().testOnStep1Stagger = func(stagger bool) {
+		seen = append(seen, stagger)
+	}
+	tx.mu.Unlock()
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if len(seen) != 1 || seen[0] {
+		t.Fatalf("ordinary write Step 1 stagger = %v, want [false]", seen)
 	}
 }

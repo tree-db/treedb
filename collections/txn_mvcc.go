@@ -11379,6 +11379,10 @@ func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []fun
 		tx.cold.closeCh = nil
 	}
 	var closeErr error
+	// Release any fast-rebase commit entry BEFORE clearColsAndDrainLocked
+	// returns collection states and their reusable key arenas to pools, since
+	// fast-rebase entries may borrow staged-key arena bytes directly.
+	tx.releaseFastRebaseCommitLockLocked()
 	// Drain and clear ALL collection states (inline + map), savepoints,
 	// borrowed materializers, and row locks BEFORE zeroing and returning
 	// tx.hotScratch to txnHotScratchPool.
@@ -13723,7 +13727,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			off += shardCounts[idx]
 			prep.hookShardEnd[idx] = off
 		}
+		allWritesShareable := true
 		for i := range rawOps {
+			if rawOps[i].isWrite && !rawOps[i].allowRebaseShare {
+				allWritesShareable = false
+			}
 			idx := rawOps[i].shardIdx
 			pos := cursors[idx]
 			prep.hookShardOps[pos] = rawOps[i]
@@ -13740,18 +13748,19 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			cs.inFlightCount.Add(1)
 		}
 
-		// Lock 1 shard at a time: on the initial attempt (staggerStep1), fan out
-		// across all 64 shards by transaction shard index to avoid 32-session
-		// lockstep convoys behind shard 0; on any retry (staggerStep1=false),
-		// traverse in strict ascending order (0..63) to guarantee livelock
-		// freedom for mixed ordinary-write/rebase mutual-wait pairs.
+		// Lock 1 shard at a time: on the initial attempt (staggerStep1) for
+		// shareable write sets, fan out across all 64 shards by transaction
+		// shard index to avoid 32-session lockstep convoys behind shard 0;
+		// for non-shareable ordinary writes or any retry (staggerStep1=false),
+		// traverse in strict ascending order (0..63) to avoid mutual
+		// ErrTxnConflict rejections and guarantee livelock freedom.
 		var (
 			waitFlag     bool
 			conflictErr  error
 			reservedMask uint64
 		)
 		startShard := 0
-		stagger := guards != nil && guards.staggerStep1
+		stagger := guards != nil && guards.staggerStep1 && allWritesShareable
 		if tx.cold != nil && tx.cold.testOnStep1Stagger != nil {
 			tx.cold.testOnStep1Stagger(stagger)
 		}

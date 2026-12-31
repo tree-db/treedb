@@ -4417,6 +4417,116 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(
 // deterministic across CPU speeds. Always nil in production.
 var testCommandWALEncodeElapsed func(codec valuelog.BlockCodec, measured int64) int64
 
+const (
+	commandWALCachedNone  uint64 = 0
+	commandWALCachedMinLZ uint64 = 1
+	commandWALCachedZSTD  uint64 = 2
+	commandWALCachedRaw   uint64 = 3
+
+	commandWALCodecCacheSlots    = 64
+	commandWALCodecReprobeStride = 128
+
+	commandWALCodecMask  = uint64(0x3)
+	commandWALCountShift = 2
+	commandWALCountMask  = uint64(0xff)
+	commandWALTagShift   = 10
+	commandWALTagMask    = (uint64(1) << 54) - 1
+)
+
+// commandWALCodecSlot packs (tag:54 bits | count:8 bits | codec:2 bits) into a
+// single atomic word for lock-free steady-state codec winner caching.
+type commandWALCodecSlot struct {
+	state atomic.Uint64
+}
+
+var commandWALCodecCache [commandWALCodecCacheSlots]commandWALCodecSlot
+
+func resetCommandWALCodecCacheForTest() {
+	for i := range commandWALCodecCache {
+		commandWALCodecCache[i].state.Store(0)
+	}
+}
+
+func canUseCommandWALCodecCache(intent compresspolicy.Intent) bool {
+	return testCommandWALEncodeElapsed == nil &&
+		intent.Goal == compresspolicy.GoalAuto &&
+		(intent.BalanceProfile == compresspolicy.BalanceAuto || !intent.BalanceProfile.Valid()) &&
+		!intent.Override.HasMode &&
+		intent.Calibrator == nil &&
+		intent.Registry == nil &&
+		intent.CalibrationMode == 0 &&
+		intent.ObjectiveOverrides == (compresspolicy.BalanceObjectiveOverrides{}) &&
+		intent.Durability == compresspolicy.DurabilityStrictFsync
+}
+
+func commandWALCodecCacheSlot(collection string, total int) (*commandWALCodecSlot, uint64) {
+	const (
+		offset64 uint64 = 14695981039346656037
+		prime64  uint64 = 1099511628211
+	)
+	h := offset64
+	for i := 0; i < len(collection); i++ {
+		h ^= uint64(collection[i])
+		h *= prime64
+	}
+	var bucket uint64 = 4
+	switch {
+	case total < 4<<10:
+		bucket = 1
+	case total < 16<<10:
+		bucket = 2
+	case total < 64<<10:
+		bucket = 3
+	}
+	h ^= 0xff
+	h *= prime64
+	h ^= bucket
+	h *= prime64
+	slot := &commandWALCodecCache[h&(commandWALCodecCacheSlots-1)]
+	tag := (h >> commandWALTagShift) & commandWALTagMask
+	if tag == 0 {
+		tag = 1
+	}
+	return slot, tag
+}
+
+func (s *commandWALCodecSlot) lookup(tag uint64) (codec uint64, shouldProbe bool) {
+	cur := s.state.Load()
+	if cur == 0 {
+		return commandWALCachedNone, true
+	}
+	curTag := (cur >> commandWALTagShift) & commandWALTagMask
+	curCodec := cur & commandWALCodecMask
+	if curTag != tag || curCodec == commandWALCachedNone {
+		return commandWALCachedNone, true
+	}
+	curCount := (cur >> commandWALCountShift) & commandWALCountMask
+	nextCount := curCount + 1
+	if nextCount >= commandWALCodecReprobeStride {
+		next := (tag << commandWALTagShift) | curCodec
+		s.state.CompareAndSwap(cur, next)
+		return commandWALCachedNone, true
+	}
+	next := (tag << commandWALTagShift) | (nextCount << commandWALCountShift) | curCodec
+	s.state.CompareAndSwap(cur, next)
+	return curCodec, false
+}
+
+func (s *commandWALCodecSlot) store(tag, codec uint64) {
+	if codec == commandWALCachedNone {
+		for {
+			cur := s.state.Load()
+			if cur == 0 || ((cur>>commandWALTagShift)&commandWALTagMask) != tag {
+				return
+			}
+			if s.state.CompareAndSwap(cur, 0) {
+				return
+			}
+		}
+	}
+	s.state.Store((tag << commandWALTagShift) | (codec & commandWALCodecMask))
+}
+
 func commandWALEncodeElapsed(codec valuelog.BlockCodec, measured int64) int64 {
 	if measured <= 0 {
 		measured = 1
@@ -4514,6 +4624,50 @@ func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
 	raw := encodeCollectionInsertBatchRawTo((*rawBuf)[:0], collection, ordered, total)
 	*rawBuf = raw
 
+	minSave := commandWALMinSavingsRatio(intent, dec)
+	maxSavedLen := commandWALMaxSavedLen(total, minSave)
+	allowZSTD := commandWALAllowsZSTD(intent, dec)
+	useMinLZ := total <= minlz.MaxBlockSize
+
+	var (
+		cacheSlot *commandWALCodecSlot
+		cacheTag  uint64
+		useCache  bool
+	)
+	if allowZSTD && useMinLZ && canUseCommandWALCodecCache(intent) {
+		cacheSlot, cacheTag = commandWALCodecCacheSlot(collection, total)
+		useCache = true
+		if cachedCodec, shouldProbe := cacheSlot.lookup(cacheTag); !shouldProbe {
+			dec.Counters.EffectiveIntent = "wal:balanced"
+			switch cachedCodec {
+			case commandWALCachedMinLZ:
+				if out, _, ok := tryEncodeCollectionInsertBatchMinLZWithLimitTo(dst, raw, total, commitLogMinLZEncodeLevel(total), maxSavedLen); ok {
+					dec.Counters.WinnerCodec = "minlz"
+					dec.Counters.SkipReason = "none"
+					return out, dec.Counters, nil
+				}
+				cacheSlot.store(cacheTag, commandWALCachedNone)
+				dec.Counters.WinnerCodec = "raw"
+				dec.Counters.SkipReason = "no_beneficial_candidate"
+				return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
+			case commandWALCachedZSTD:
+				if out, _, ok := tryEncodeCollectionInsertBatchZstdWithLimitTo(dst, raw, total, maxSavedLen); ok {
+					dec.Counters.WinnerCodec = "zstd"
+					dec.Counters.SkipReason = "none"
+					return out, dec.Counters, nil
+				}
+				cacheSlot.store(cacheTag, commandWALCachedNone)
+				dec.Counters.WinnerCodec = "raw"
+				dec.Counters.SkipReason = "no_beneficial_candidate"
+				return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
+			case commandWALCachedRaw:
+				dec.Counters.WinnerCodec = "raw"
+				dec.Counters.SkipReason = "no_beneficial_candidate"
+				return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
+			}
+		}
+	}
+
 	if len(raw) >= rawKVBatchCompressProbeMinBytes {
 		var (
 			probeBuf     *[]byte
@@ -4530,15 +4684,17 @@ func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
 		if probeRatio > 0 {
 			dec = resolveCommandWALDecisionForIntent(intent, total, probeRatio)
 			if dec.Mode == compresspolicy.CommandWALModeRaw {
+				if useCache {
+					cacheSlot.store(cacheTag, commandWALCachedRaw)
+				}
 				return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
 			}
+			minSave = commandWALMinSavingsRatio(intent, dec)
+			maxSavedLen = commandWALMaxSavedLen(total, minSave)
+			allowZSTD = commandWALAllowsZSTD(intent, dec)
+			useMinLZ = total <= minlz.MaxBlockSize
 		}
 	}
-
-	minSave := commandWALMinSavingsRatio(intent, dec)
-	maxSavedLen := commandWALMaxSavedLen(total, minSave)
-	allowZSTD := commandWALAllowsZSTD(intent, dec)
-	useMinLZ := total <= minlz.MaxBlockSize
 
 	if !allowZSTD {
 		if useMinLZ {
@@ -4637,6 +4793,9 @@ func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
 	}
 
 	if fastIdx < 0 && zstdIdx < 0 {
+		if useCache {
+			cacheSlot.store(cacheTag, commandWALCachedRaw)
+		}
 		dec.Counters.WinnerCodec = "raw"
 		dec.Counters.SkipReason = "no_beneficial_candidate"
 		return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
@@ -4667,14 +4826,23 @@ func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
 	}
 	switch compRes.WinnerIndex {
 	case fastIdx:
+		if useCache {
+			cacheSlot.store(cacheTag, commandWALCachedMinLZ)
+		}
 		compRes.Counters.WinnerCodec = "minlz"
 		compRes.Counters.SkipReason = "none"
 		return copyOut(fastOut), compRes.Counters, nil
 	case zstdIdx:
+		if useCache {
+			cacheSlot.store(cacheTag, commandWALCachedZSTD)
+		}
 		compRes.Counters.WinnerCodec = "zstd"
 		compRes.Counters.SkipReason = "none"
 		return copyOut(zstdOut), compRes.Counters, nil
 	default:
+		if useCache {
+			cacheSlot.store(cacheTag, commandWALCachedRaw)
+		}
 		compRes.Counters.WinnerCodec = "raw"
 		if compRes.Counters.SkipReason == "" || compRes.Counters.SkipReason == "none" {
 			compRes.Counters.SkipReason = "no_beneficial_candidate"

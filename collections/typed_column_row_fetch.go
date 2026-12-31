@@ -293,6 +293,7 @@ func (r *rowFetchDictResolver) initForPart(
 		r.cachedDicts = make([]*columnBlockCachedDict, len(resolvedNames))
 	}
 	anyMiss := false
+	anyCachedHit := false
 	if r.cacheable {
 		blockCache.pruneMu.RLock()
 		r.compactPart = blockCache.internPartKey(partKey)
@@ -315,6 +316,7 @@ func (r *rowFetchDictResolver) initForPart(
 			colID := blockCache.internCol(col.Definition.Name)
 			if cd, hit := blockCache.getDictCompact(r.compactPart, colID, columnBlockDictModeValuesByCode); hit && cd != nil && cd.count() > 0 {
 				r.cachedDicts[i] = cd
+				anyCachedHit = true
 			} else {
 				anyMiss = true
 			}
@@ -322,6 +324,17 @@ func (r *rowFetchDictResolver) initForPart(
 		blockCache.pruneMu.RUnlock()
 	} else {
 		anyMiss = true
+	}
+
+	// Verify warm cached dictionaries against the current file identity on
+	// section-scoped reads. When the backing file is unchanged, every lookup
+	// hits the verified-section cache in O(1) with zero allocations or hashing;
+	// if the backing file changed without clearing blockCache, ensureDictVerified
+	// re-hashes the dictionary range and fails closed on corruption.
+	if anyCachedHit && r.sectionScoped && r.lc != nil {
+		if err := r.verifyWarmCachedDictionaries(part, resolvedNames); err != nil {
+			return err
+		}
 	}
 
 	if !anyMiss {
@@ -336,6 +349,188 @@ func (r *rowFetchDictResolver) initForPart(
 			return err
 		}
 		r.lowCardinality = lowCard
+	}
+
+	// For outer-compressed monolithic v1 dictionary sections, batch all missing
+	// requested dictionary columns + adapter metadata into a single decode pass
+	// per part so colWorkers never redundantly decompress the monolithic section.
+	if r.hasDictSec && r.dictSec.Compression != typedcolumn.CompressionNone {
+		return r.decodeCompressedMonolithicDictsOnce(part, resolvedNames, resolvedFields)
+	}
+	return nil
+}
+
+func (r *rowFetchDictResolver) verifyWarmCachedDictionaries(
+	part *typedColumnAdapterPart,
+	resolvedNames []string,
+) error {
+	if r.lc.HasDictIndexHeader {
+		hdr := r.lc.DictionaryIndexHeader
+		hdrOK := columnAssetVerifiedSectionCacheContains(r.rc.rootDir, r.ref, r.pview.fileIdentity, hdr.Offset, hdr.Length, hdr.Checksum)
+		metaOK := true
+		if metaSec, okMeta := r.lc.AuxDictionaries[typedColumnAdapterMetadataDictionary]; okMeta {
+			metaOK = columnAssetVerifiedSectionCacheContains(r.rc.rootDir, r.ref, r.pview.fileIdentity, metaSec.Offset, metaSec.Length, metaSec.Checksum)
+		} else {
+			metaOK = false
+		}
+		for i, cd := range r.cachedDicts {
+			if cd == nil {
+				continue
+			}
+			col, ok := part.columnByName(resolvedNames[i])
+			if !ok {
+				continue
+			}
+			physName := col.Definition.Name
+			colLC, hasColLC := r.lc.Columns[physName]
+			colOK := hdrOK && metaOK && hasColLC && colLC.HasDictionary &&
+				columnAssetVerifiedSectionCacheContains(r.rc.rootDir, r.ref, r.pview.fileIdentity, colLC.Dictionary.Offset, colLC.Dictionary.Length, colLC.Dictionary.Checksum)
+			if !colOK {
+				if err := r.ensureDictVerified(physName, true); err != nil {
+					return err
+				}
+				hdrOK = true
+				metaOK = true
+			}
+		}
+		return nil
+	}
+	for i, cd := range r.cachedDicts {
+		if cd == nil {
+			continue
+		}
+		col, ok := part.columnByName(resolvedNames[i])
+		if !ok {
+			continue
+		}
+		physName := col.Definition.Name
+		colLC, hasColLC := r.lc.Columns[physName]
+		if !hasColLC || !colLC.HasDictionary ||
+			!columnAssetVerifiedSectionCacheContains(r.rc.rootDir, r.ref, r.pview.fileIdentity, colLC.Dictionary.Offset, colLC.Dictionary.Length, colLC.Dictionary.Checksum) {
+			if err := r.ensureDictVerified(physName, true); err != nil {
+				return err
+			}
+		}
+		// Monolithic v1 dictionary sections cover all columns in one checksummed range.
+		return nil
+	}
+	return nil
+}
+
+func (r *rowFetchDictResolver) decodeCompressedMonolithicDictsOnce(
+	part *typedColumnAdapterPart,
+	resolvedNames []string,
+	resolvedFields []TypedStorageField,
+) error {
+	var (
+		modes      map[string]typedcolumn.DictionaryDecodeMode
+		missIdxs   []int
+		missCols   []typedColumnAdapterColumn
+		missPartCs []typedcolumn.ColumnPartColumn
+	)
+	for i, name := range resolvedNames {
+		if r.cachedDicts[i] != nil || resolvedFields[i].ValueType != ColumnStoreValueString {
+			continue
+		}
+		col, ok := part.columnByName(name)
+		if !ok || !typedColumnAdapterIsDictionaryColumnType(col.Definition.Type) {
+			continue
+		}
+		partCol, ok := part.Part.Columns[col.Definition.Name]
+		if !ok {
+			continue
+		}
+		if partCol.Definition.Cardinality == 0 && typedColumnAdapterAllowsEmptyDictionary(col) {
+			continue
+		}
+		if modes == nil {
+			modes = make(map[string]typedcolumn.DictionaryDecodeMode, 16)
+			modes[typedColumnAdapterMetadataDictionary] = typedcolumn.DictionaryDecodeMode{Forward: true}
+		}
+		modes[col.Definition.Name] = typedcolumn.DictionaryDecodeMode{
+			FlatValuesByCode:   true,
+			SkipUTF8Validation: true,
+		}
+		missIdxs = append(missIdxs, i)
+		missCols = append(missCols, col)
+		missPartCs = append(missPartCs, partCol)
+	}
+	if len(missIdxs) == 0 {
+		return nil
+	}
+	if err := r.ensureDictVerified(missCols[0].Definition.Name, true); err != nil {
+		return err
+	}
+	typedColumnAdapterDictSectionDecodeCalls.Add(1)
+	decoded, err := r.image.DictionariesForModesWithCardinalities(modes, r.lowCardinality)
+	if err != nil {
+		return err
+	}
+	if err := validateTypedColumnAdapterMetadataForPart(decoded.Forward, r.part.Columns, r.part.Part); err != nil {
+		return err
+	}
+	r.metaValidated.Store(true)
+
+	var toPublish []*columnBlockCachedDict
+	var toPublishNames []string
+	if r.cacheable && r.blockCache != nil {
+		toPublish = make([]*columnBlockCachedDict, 0, len(missIdxs))
+		toPublishNames = make([]string, 0, len(missIdxs))
+	}
+	for m, idx := range missIdxs {
+		col := missCols[m]
+		partCol := missPartCs[m]
+		physName := col.Definition.Name
+		var (
+			flat         typedcolumn.FlatDictionary
+			valuesByCode []string
+			knownSorted  bool
+		)
+		if f, ok := decoded.FlatValuesByCode[physName]; ok {
+			flat = f
+			if flat.Len() == 0 && !(typedColumnAdapterAllowsEmptyDictionary(col) && partCol.Definition.Cardinality == 0) {
+				return fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", physName)
+			}
+			if err := validateTypedColumnAdapterStringDictionaryFlat(col, partCol.Definition.Cardinality, flat); err != nil {
+				return err
+			}
+			knownSorted = true
+		} else {
+			valuesByCode = decoded.ValuesByCode[physName]
+			if len(valuesByCode) == 0 && !(typedColumnAdapterAllowsEmptyDictionary(col) && partCol.Definition.Cardinality == 0) {
+				return fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", physName)
+			}
+			if err := validateTypedColumnAdapterStringDictionaryValuesByCode(col, partCol.Definition.Cardinality, valuesByCode); err != nil {
+				return err
+			}
+		}
+		utf8State := columnBlockDictUTF8Unknown
+		if flat.AllASCII {
+			utf8State = columnBlockDictUTF8Valid
+		} else if flat.ValidUTF8Known {
+			if flat.ValidUTF8 {
+				utf8State = columnBlockDictUTF8Valid
+			} else {
+				utf8State = columnBlockDictUTF8Invalid
+			}
+		}
+		cached := newColumnBlockCachedDictFromFlatWithState(flat.Arena, flat.Offsets, flat.AllASCII, utf8State, knownSorted, valuesByCode, nil, nil)
+		r.cachedDicts[idx] = cached
+		if r.cacheable && r.blockCache != nil {
+			toPublish = append(toPublish, cached)
+			toPublishNames = append(toPublishNames, physName)
+		}
+	}
+	if len(toPublish) > 0 {
+		r.blockCache.pruneMu.RLock()
+		compactPart := r.blockCache.internPartKey(r.partKey)
+		for i, cached := range toPublish {
+			colID := r.blockCache.internCol(toPublishNames[i])
+			if !r.blockCache.putDictCompact(compactPart, colID, columnBlockDictModeValuesByCode, cached) {
+				cached.cacheRejected.Store(true)
+			}
+		}
+		r.blockCache.pruneMu.RUnlock()
 	}
 	return nil
 }
@@ -793,8 +988,9 @@ func (r *rowFetchDictResolver) decodeAndCacheSingleColumnDict(
 	cached := newColumnBlockCachedDictFromFlatWithState(flat.Arena, flat.Offsets, flat.AllASCII, utf8State, knownSorted, valuesByCode, nil, nil)
 	if r.cacheable && r.blockCache != nil {
 		r.blockCache.pruneMu.RLock()
+		compactPart := r.blockCache.internPartKey(r.partKey)
 		colID := r.blockCache.internCol(physName)
-		if !r.blockCache.putDictCompact(r.compactPart, colID, columnBlockDictModeValuesByCode, cached) {
+		if !r.blockCache.putDictCompact(compactPart, colID, columnBlockDictModeValuesByCode, cached) {
 			cached.cacheRejected.Store(true)
 		}
 		r.blockCache.pruneMu.RUnlock()

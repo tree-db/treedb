@@ -785,12 +785,51 @@ func TestFetchProjectedColumnRows_ColdSectionScopedMmapAndPointDictAndCorruption
 	}
 	corruptAndExpectError("data_block_int_c000", dataSec.Offset+dataSec.Length/2)
 
-	// Corrupt dictionary section (last byte of url dictionary payload).
+	// Corrupt dictionary section (last byte of dictionary payload) on cold read.
 	dictSec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries)
 	if !ok || dictSec.Length <= 0 {
 		t.Fatalf("missing dictionary section")
 	}
-	corruptAndExpectError("dict_section_payload", dictSec.Offset+dictSec.Length-1)
+	corruptAndExpectError("dict_section_payload_cold", dictSec.Offset+dictSec.Length-1)
+
+	// Warm-cache dictionary corruption test: warm blockCache, replace backing
+	// segment file with a corrupted dictionary byte (new inode / fileIdentity)
+	// WITHOUT clearing activeColumnBlockCache(), and verify section-scoped
+	// CachedVerify still fails closed instead of serving stale cached strings.
+	if _, _, err := col.FetchProjectedColumnRows(ctx, colNames, reqs[:1], ColumnarRowFetchOptions{
+		ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		Workers:       4,
+	}); err != nil {
+		t.Fatalf("warm before dict file replace: %v", err)
+	}
+	corrupt := append([]byte(nil), origBytes...)
+	corrupt[int(firstRef.Offset)+dictSec.Offset+dictSec.Length-1] ^= 0xff
+	tmpSeg := segPath + ".corrupt.tmp"
+	if err := os.WriteFile(tmpSeg, corrupt, 0o644); err != nil {
+		t.Fatalf("WriteFile(tmpSeg): %v", err)
+	}
+	_ = globalColumnAssetMmapPool.InvalidateSegment(segPath)
+	if err := os.Rename(tmpSeg, segPath); err != nil {
+		t.Fatalf("Rename(tmpSeg, segPath): %v", err)
+	}
+	defer func() {
+		_ = globalColumnAssetMmapPool.InvalidateSegment(segPath)
+		_ = os.WriteFile(segPath, origBytes, 0o644)
+		resetAllColdColumnCachesForRoot(rootDir)
+		if bc := activeColumnBlockCache(); bc != nil {
+			bc.Clear()
+		}
+	}()
+	_, _, ferr := col.FetchProjectedColumnRows(ctx, colNames, reqs[:1], ColumnarRowFetchOptions{
+		ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		Workers:       4,
+	})
+	if ferr == nil {
+		t.Fatalf("expected fail-closed corruption error on warm cached dictionary after backing file replacement, got nil")
+	}
+	if !strings.Contains(strings.ToLower(ferr.Error()), "checksum") && !strings.Contains(strings.ToLower(ferr.Error()), "corrupt") {
+		t.Fatalf("expected checksum/corrupt error on warm dict replace, got %v", ferr)
+	}
 }
 
 func BenchmarkFetchProjectedColumnRows_Q24WidePCO_AB(b *testing.B) {

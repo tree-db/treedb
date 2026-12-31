@@ -2027,24 +2027,65 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		if w.bulk != nil {
 			for i := range w.bulk.runs {
 				rawInline := w.bulk.runs[i].rawInline
-				for _, de := range w.bulk.runs[i].entries {
-					if rawInline {
-						p.private.Set(de.key, cowEncodeRawInlineValue(de.value))
-					} else {
-						p.private.Set(de.key, de.value)
+				runEntries := w.bulk.runs[i].entries
+				if len(runEntries) >= 2 {
+					btree.SetSortedBytes(
+						p.private,
+						len(runEntries),
+						func(k int) []byte { return stringToBytesNoCopy(runEntries[k].key) },
+						func(k int) cowValue {
+							if rawInline {
+								return cowEncodeRawInlineValue(runEntries[k].value)
+							}
+							return runEntries[k].value
+						},
+						func(k int) string { return runEntries[k].key },
+						nil,
+					)
+				} else {
+					for _, de := range runEntries {
+						if rawInline {
+							p.private.Set(de.key, cowEncodeRawInlineValue(de.value))
+						} else {
+							p.private.Set(de.key, de.value)
+						}
 					}
 				}
 			}
 		}
 		if w.l1 != nil {
 			for _, ch := range w.l1.chunks {
-				for _, de := range ch.entries {
-					p.private.Set(de.key, de.value)
+				chEntries := ch.entries
+				if len(chEntries) >= 2 {
+					btree.SetSortedBytes(
+						p.private,
+						len(chEntries),
+						func(k int) []byte { return stringToBytesNoCopy(chEntries[k].key) },
+						func(k int) cowValue { return chEntries[k].value },
+						func(k int) string { return chEntries[k].key },
+						nil,
+					)
+				} else {
+					for _, de := range chEntries {
+						p.private.Set(de.key, de.value)
+					}
 				}
 			}
 		}
-		for _, de := range w.delta {
-			p.private.Set(de.key, de.value)
+		if len(w.delta) >= 2 {
+			delta := w.delta
+			btree.SetSortedBytes(
+				p.private,
+				len(delta),
+				func(k int) []byte { return stringToBytesNoCopy(delta[k].key) },
+				func(k int) cowValue { return delta[k].value },
+				func(k int) string { return delta[k].key },
+				nil,
+			)
+		} else {
+			for _, de := range w.delta {
+				p.private.Set(de.key, de.value)
+			}
 		}
 		if w.ordered != nil {
 			p.ordered = w.ordered.fork()

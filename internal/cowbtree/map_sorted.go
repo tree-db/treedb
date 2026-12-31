@@ -256,7 +256,8 @@ func leafSetSortedBytes[V any](
 				leaf.items = oldItems[:total]
 			} else if n.isoid == tr.isoid {
 				leaf = n
-				grown := tr.allocItems(total, total)
+				newCap := mapGrowthCapacity(oldLen, cap(oldItems), inCount, tr.max)
+				grown := tr.allocItems(total, newCap)
 				copy(grown, oldItems)
 				leaf.items = grown
 			} else {
@@ -368,7 +369,23 @@ func leafSetSortedBytes[V any](
 		}
 		if n.isoid == tr.isoid {
 			leaf = n
-			dst = tr.allocItems(finalLen, finalLen)
+			if cap(oldItems) >= finalLen {
+				var mergedStack [256]mapPair[string, V]
+				var merged []mapPair[string, V]
+				if finalLen <= len(mergedStack) {
+					merged = mergedStack[:finalLen]
+				} else {
+					merged = make([]mapPair[string, V], finalLen)
+				}
+				mergeLeafPairsInto(merged, oldItems, lo, hi, keyAt, valAt, ownKey, onReplace)
+				dst = oldItems[:finalLen]
+				copy(dst, merged)
+				leaf.items = dst
+				leaf.count = finalLen
+				return leaf, nil, nil, added
+			}
+			newCap := mapGrowthCapacity(oldLen, cap(oldItems), added, tr.max)
+			dst = tr.allocItems(finalLen, newCap)
 		} else {
 			leaf = tr.newNode(true)
 			dst = tr.allocItems(finalLen, finalLen)
@@ -478,13 +495,25 @@ func internalSetSortedBytes[V any](
 			var node *mapNode[string, V]
 			if n.isoid == tr.isoid {
 				node = n
-				items := tr.allocItems(newItemCount, newItemCount)
-				copy(items, oldItems)
+				var items []mapPair[string, V]
+				if cap(oldItems) >= newItemCount {
+					items = oldItems[:newItemCount]
+				} else {
+					newCap := mapGrowthCapacity(k, cap(oldItems), len(childSeps), tr.max)
+					items = tr.allocItems(newItemCount, newCap)
+					copy(items, oldItems)
+				}
 				copy(items[k:], childSeps)
 				node.items = items
-				children := make([]*mapNode[string, V], newItemCount+1)
-				tr.recordAllocation(uint64(cap(children)) * uint64(unsafe.Sizeof((*mapNode[string, V])(nil))))
-				copy(children, oldChildren[:k])
+				var children []*mapNode[string, V]
+				if cap(oldChildren) >= newItemCount+1 {
+					children = oldChildren[:newItemCount+1]
+				} else {
+					newChildCap := mapGrowthCapacity(k+1, cap(oldChildren), len(childSeps), tr.max+1)
+					children = make([]*mapNode[string, V], newItemCount+1, newChildCap)
+					tr.recordAllocation(uint64(cap(children)) * uint64(unsafe.Sizeof((*mapNode[string, V])(nil))))
+					copy(children, oldChildren[:k])
+				}
 				copy(children[k:], childNodes)
 				*node.children = children
 			} else {
@@ -637,9 +666,52 @@ func internalSetSortedBytes[V any](
 		var node *mapNode[string, V]
 		if n.isoid == tr.isoid {
 			node = n
-		} else {
-			node = tr.newNode(false)
+			reuseItems := cap(oldItems) >= newItemCount
+			reuseChildren := cap(oldChildren) >= newItemCount+1
+			var finalItems []mapPair[string, V]
+			var dstItems []mapPair[string, V]
+			if reuseItems {
+				var tmpItemsStack [64]mapPair[string, V]
+				if newItemCount <= len(tmpItemsStack) {
+					dstItems = tmpItemsStack[:newItemCount]
+				} else {
+					dstItems = make([]mapPair[string, V], newItemCount)
+				}
+				finalItems = oldItems[:newItemCount]
+			} else {
+				newCap := mapGrowthCapacity(k, cap(oldItems), extraSeps, tr.max)
+				finalItems = tr.allocItems(newItemCount, newCap)
+				dstItems = finalItems
+			}
+			var finalChildren []*mapNode[string, V]
+			var dstChildren []*mapNode[string, V]
+			if reuseChildren {
+				var tmpChildrenStack [65]*mapNode[string, V]
+				if newItemCount+1 <= len(tmpChildrenStack) {
+					dstChildren = tmpChildrenStack[:newItemCount+1]
+				} else {
+					dstChildren = make([]*mapNode[string, V], newItemCount+1)
+				}
+				finalChildren = oldChildren[:newItemCount+1]
+			} else {
+				newChildCap := mapGrowthCapacity(k+1, cap(oldChildren), extraSeps, tr.max+1)
+				finalChildren = make([]*mapNode[string, V], newItemCount+1, newChildCap)
+				tr.recordAllocation(uint64(cap(finalChildren)) * uint64(unsafe.Sizeof((*mapNode[string, V])(nil))))
+				dstChildren = finalChildren
+			}
+			buildMerged(dstItems, dstChildren)
+			if reuseItems {
+				copy(finalItems, dstItems)
+			}
+			if reuseChildren {
+				copy(finalChildren, dstChildren)
+			}
+			node.items = finalItems
+			*node.children = finalChildren
+			node.count = n.count + totalAdded
+			return node, nil, nil, totalAdded
 		}
+		node = tr.newNode(false)
 		node.items = tr.allocItems(newItemCount, newItemCount)
 		children := make([]*mapNode[string, V], newItemCount+1)
 		tr.recordAllocation(uint64(cap(children)) * uint64(unsafe.Sizeof((*mapNode[string, V])(nil))))

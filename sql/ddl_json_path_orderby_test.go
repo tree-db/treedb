@@ -14,6 +14,7 @@ import (
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -383,7 +384,7 @@ func TestJSONBenchBlueskyDDL_PathOrderByCopyCompactAndQueries(t *testing.T) {
 
 func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 	dir := t.TempDir()
-	_, db, closeFn := orderbyOpenDB(t, dir, true)
+	mgr, db, closeFn := orderbyOpenDB(t, dir, true)
 	defer closeFn()
 
 	ctx := context.Background()
@@ -520,6 +521,114 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 	}
 	if jLocalOp != "delete" || jForeignLabel != "DeletedOp" {
 		t.Fatalf("JOIN on PATH columns got (%q, %q), want (\"delete\", \"DeletedOp\")", jLocalOp, jForeignLabel)
+	}
+
+	// Extended-SQL CTE / subquery / UNION ALL materialization resolves PATH columns
+	// (and multi-document transactions fail closed on typed-storage collections).
+	var cteOp string
+	if err := db.QueryRowContext(ctx, `WITH cte AS (SELECT id, op FROM enum_path_tbl) SELECT op FROM cte WHERE id = 'e1'`).Scan(&cteOp); err != nil {
+		t.Fatalf("CTE SELECT on PATH column: %v", err)
+	}
+	if cteOp != "delete" {
+		t.Fatalf("CTE SELECT on PATH column got %q, want \"delete\"", cteOp)
+	}
+	var subOp string
+	if err := db.QueryRowContext(ctx, `SELECT op FROM (SELECT id, op FROM enum_path_tbl UNION ALL SELECT 'z', 'none') AS sub WHERE id = 'e1'`).Scan(&subOp); err != nil {
+		t.Fatalf("subquery UNION ALL SELECT on PATH column: %v", err)
+	}
+	if subOp != "delete" {
+		t.Fatalf("subquery UNION ALL SELECT on PATH column got %q, want \"delete\"", subOp)
+	}
+	txRead, err := db.BeginTx(ctx, &stdsql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTx(txRead): %v", err)
+	}
+	var txCteOp string
+	if err := txRead.QueryRowContext(ctx, `WITH cte AS (SELECT id, op FROM enum_path_tbl) SELECT op FROM cte WHERE id = 'e1'`).Scan(&txCteOp); err == nil {
+		_ = txRead.Rollback()
+		t.Fatalf("expected legacy multi-doc tx SELECT on typed-storage table to fail closed, got %q", txCteOp)
+	}
+	_ = txRead.Rollback()
+
+	// TEXT and VECTOR index lookup by declared SQL alias on PATH columns in CompileSelect.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "search_path_tbl",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineHybrid,
+			DocumentFormat: collections.DocumentFormatJSON,
+			PrimaryLayout:  collections.PrimaryLayoutRow,
+			ColumnStore: &collections.ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: collections.ColumnRetainedPayloadFull,
+				Columns: []collections.ColumnStoreColumn{
+					{Name: "label", Path: "rhs.label", ValueType: collections.ColumnStoreValueString, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+					{Name: "emb", Path: "rhs.emb", ValueType: collections.ColumnStoreValueFloat32Vector, VectorDims: 2, Owner: collections.TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+		TextIndexes: []collections.TextIndexDefinition{
+			{Name: "idx_txt_path", Fields: []collections.TextIndexField{{Field: "rhs.label", Weight: 1.0}}},
+		},
+		VectorIndexes: []collections.VectorIndexDefinition{
+			{Name: "idx_vec_path", Field: "rhs.emb", Dimensions: 2, Metric: collections.VectorMetricCosine},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(search_path_tbl): %v", err)
+	}
+	searchCol, err := mgr.OpenCollection("search_path_tbl")
+	if err != nil {
+		t.Fatalf("OpenCollection(search_path_tbl): %v", err)
+	}
+	for _, qStr := range []string{
+		`SELECT label FROM search_path_tbl WHERE MATCH(label, 'hello')`,
+		`SELECT label FROM search_path_tbl ORDER BY VECTOR_DISTANCE(emb, '[1.0, 0.0]') LIMIT 1`,
+	} {
+		parsed, pErr := tdbsql.Parse(qStr)
+		if pErr != nil {
+			t.Fatalf("Parse(%q): %v", qStr, pErr)
+		}
+		if _, cErr := tdbsql.CompileSelect(searchCol, mgr, parsed.(*tdbsql.SelectStmt), nil, query.QueryOptions{}); cErr != nil {
+			t.Fatalf("CompileSelect(%q): %v", qStr, cErr)
+		}
+	}
+
+	// Transactional ALTER TABLE ADD COLUMN ... PATH, ON CONFLICT, RETURNING, and DOMAIN numeric increment fail closed.
+	txAlt, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx(txAlt): %v", err)
+	}
+	if _, err := txAlt.ExecContext(ctx, `CREATE TABLE tx_doc_tbl (id BIGINT PRIMARY KEY, v TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		_ = txAlt.Rollback()
+		t.Fatalf("tx CREATE TABLE tx_doc_tbl: %v", err)
+	}
+	if _, err := txAlt.ExecContext(ctx, `ALTER TABLE tx_doc_tbl ADD COLUMN extra TEXT PATH 'a.b'`); err == nil {
+		_ = txAlt.Rollback()
+		t.Fatalf("expected transactional ALTER TABLE ADD COLUMN ... PATH to fail closed, got nil")
+	}
+	_ = txAlt.Rollback()
+
+	for _, unsupportedDML := range []string{
+		`INSERT INTO enum_path_tbl (id, op) VALUES ('e2', 'create') RETURNING op`,
+		`UPDATE enum_path_tbl SET op = 'create' WHERE id = 'e1' RETURNING op`,
+		`DELETE FROM enum_path_tbl WHERE id = 'e1' RETURNING op`,
+		`INSERT INTO hybrid_json (kind, op, cnt) VALUES ('commit', 'create', 99) ON CONFLICT (op) DO NOTHING`,
+	} {
+		if _, err := db.ExecContext(ctx, unsupportedDML); err == nil {
+			t.Fatalf("expected %q to fail closed on custom PATH table, got nil", unsupportedDML)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN pos_cnt_dom AS BIGINT CHECK (VALUE >= 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN pos_cnt_dom: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dom_path_tbl (id TEXT NOT NULL, cnt pos_cnt_dom PATH 'commit.cnt') ENGINE = hybrid WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE dom_path_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO dom_path_tbl (id, cnt) VALUES ('d1', 5)`); err != nil {
+		t.Fatalf("INSERT dom_path_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE dom_path_tbl SET cnt = cnt - 10 WHERE id = 'd1'`); err == nil {
+		t.Fatalf("expected numeric increment on DOMAIN column with custom PATH to fail closed, got nil")
 	}
 
 	// 3. Invalid PATH syntax and unsupported engines fail closed with clear errors.

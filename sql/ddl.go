@@ -9882,6 +9882,18 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 		if valueType == collections.IndexValueBSONOrderedV2 || len(components) > 1 || components[0].Direction == collections.IndexDirectionDescending {
 			def.Components = components
 		}
+		if stmt.Where != nil {
+			pf, err := compileSQLPartialIndexFilter(stmt.Where, stmt.Table, meta.Options.RowSchema, nil)
+			if err != nil {
+				return meta, false, fmt.Errorf("treedb/sql: CREATE INDEX WHERE predicate: %w", err)
+			}
+			if pf != nil && meta.Options.RowSchema == nil {
+				for i := range pf.Conditions {
+					pf.Conditions[i].Field = resolveIndexFieldForMeta(meta, pf.Conditions[i].Field)
+				}
+			}
+			def.PartialFilter = pf
+		}
 		if metaHasIndexName(meta, stmt.Name) {
 			if stmt.IfNotExists {
 				return meta, true, nil

@@ -56,6 +56,9 @@ func prevalidateReturningProjectionWithAlias(
 	items []SelectItem,
 	params []ParamValue,
 ) error {
+	if metaHasCustomColumnJSONPath(meta) {
+		return fmt.Errorf("%w: RETURNING is not yet supported on tables with custom column PATH mappings", ErrUnsupportedSQL)
+	}
 	if err := validateReturningItems(items); err != nil {
 		return err
 	}
@@ -2164,6 +2167,9 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 	meta := col.Meta()
+	if metaHasCustomColumnJSONPath(meta) {
+		return nil, stats, fmt.Errorf("%w: RETURNING is not yet supported on tables with custom column PATH mappings", ErrUnsupportedSQL)
+	}
 	schema := meta.Options.RowSchema
 	dc := meta.Options.DocumentConstraints
 	if updateAssignmentsTouchPrimaryKey(schema, dc, stmt.Assignments) {
@@ -2523,6 +2529,9 @@ func execDeleteReturning(
 		return nil, err
 	}
 	meta := col.Meta()
+	if metaHasCustomColumnJSONPath(meta) {
+		return nil, fmt.Errorf("%w: RETURNING is not yet supported on tables with custom column PATH mappings", ErrUnsupportedSQL)
+	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
 	budget.needRawBSON = dmlNeedsRawBSON(nil, stmt.Where, stmt.Returning)

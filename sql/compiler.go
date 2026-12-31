@@ -1352,6 +1352,18 @@ func (c *selectCompiler) registerVectorSearch(fn *FuncExpr) (*query.Expr, error)
 	return query.Bin(query.OpSub, query.Lit(query.Float64Value(1.0)), query.Field("_score")), nil
 }
 
+func metaHasCustomColumnJSONPath(meta collections.CollectionMeta) bool {
+	if meta.Options.RowSchema != nil || meta.Options.ColumnStore == nil {
+		return false
+	}
+	for _, col := range meta.Options.ColumnStore.Columns {
+		if col.Path != "" && col.Name != "" && col.Path != col.Name {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *selectCompiler) resolveTextIndex(target string) (string, error) {
 	target = c.stripPrimaryPrefix(target)
 	for _, idx := range c.meta.TextIndexes {
@@ -1359,9 +1371,13 @@ func (c *selectCompiler) resolveTextIndex(target string) (string, error) {
 			return idx.Name, nil
 		}
 	}
+	fieldTarget := target
+	if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(c.meta, target); ok {
+		fieldTarget = mappedPath
+	}
 	for _, idx := range c.meta.TextIndexes {
 		for _, f := range idx.Fields {
-			if f.Field == target {
+			if f.Field == fieldTarget || f.Field == target {
 				return idx.Name, nil
 			}
 		}
@@ -1379,8 +1395,12 @@ func (c *selectCompiler) resolveVectorIndex(target string) (collections.VectorIn
 			return idx, nil
 		}
 	}
+	fieldTarget := target
+	if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(c.meta, target); ok {
+		fieldTarget = mappedPath
+	}
 	for _, idx := range c.meta.VectorIndexes {
-		if idx.Field == target {
+		if idx.Field == fieldTarget || idx.Field == target {
 			return idx, nil
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 )
@@ -911,6 +912,33 @@ func TestIngestFiles_OnErrorIgnore_RowLevelDeclaredCoercionFiltering(t *testing.
 				t.Fatalf("res3 = %+v, want RowsInserted=1 RowsSkipped=2", res3)
 			}
 		})
+	}
+}
+
+func TestEstimateCompactSortBucketSortScratchBytes_ReservesAtomSlabForNonCompactKeys(t *testing.T) {
+	const rows = 1000
+	var b compactSortBucket
+	b.rows = rows
+	b.cols = []compactBucketColumn{
+		{
+			spec:  ColumnStoreColumn{Name: "a", ValueType: ColumnStoreValueInt64, Nullable: true},
+			i64:   make([]int64, rows),
+			flags: make([]uint8, rows),
+		},
+		{
+			spec: ColumnStoreColumn{Name: "b", ValueType: ColumnStoreValueInt64, Nullable: false},
+			i64:  make([]int64, rows),
+		},
+	}
+	estNonCompact := estimateCompactSortBucketSortScratchBytes(&b, []int{0, 1})
+	wantMin := int64(rows) * (68 + 2*int64(unsafe.Sizeof(globalSortKeyAtom{})))
+	if estNonCompact < wantMin {
+		t.Fatalf("estimateCompactSortBucketSortScratchBytes(nullable int64) = %d, want >= %d", estNonCompact, wantMin)
+	}
+	b.cols[0].flags = nil
+	estCompact := estimateCompactSortBucketSortScratchBytes(&b, []int{0, 1})
+	if estCompact >= estNonCompact {
+		t.Fatalf("expected compact int64 scratch estimate (%d) < nullable non-compact estimate (%d)", estCompact, estNonCompact)
 	}
 }
 

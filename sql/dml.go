@@ -137,10 +137,13 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 	if err != nil {
 		return 0, err
 	}
+	meta := col.Meta()
 	if stmt.OnConflict != nil {
+		if metaHasCustomColumnJSONPath(meta) {
+			return 0, fmt.Errorf("%w: ON CONFLICT is not yet supported on tables with custom column PATH mappings", ErrUnsupportedSQL)
+		}
 		return execInsertOnConflictAutocommit(ctx, mgr, stmt, params, selectColCount)
 	}
-	meta := col.Meta()
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
 	effectiveStmt := stmt
@@ -870,6 +873,19 @@ func compileUpdateOpsWithMetaInto(dst []compiledUpdateOp, ctx context.Context, a
 		}
 		if schema == nil {
 			if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, ops[i].Path); ok {
+				if ops[i].Kind == updateOpInc && mgr != nil && table != "" {
+					if !enumColsLoaded {
+						loaded, lErr := loadTableEnumColumnsCtx(ctx, mgr, table)
+						if lErr != nil {
+							return nil, lErr
+						}
+						enumCols = loaded
+						enumColsLoaded = true
+					}
+					if ut, hasUT := enumCols[ops[i].Path]; hasUT && ut.Kind == UserTypeDomain {
+						return nil, fmt.Errorf("%w: numeric increment on DOMAIN column %q with custom PATH is not supported", ErrUnsupportedSQL, ops[i].Path)
+					}
+				}
 				ops[i].Path = mappedPath
 			}
 		}

@@ -3686,15 +3686,47 @@ func compactSortBucketEmitRows(bucketRows, splitThreshold, targetRows int) int {
 	return bucketRows
 }
 
+func compactSortBucketAllCompact(b *compactSortBucket, sortColIdxInAll []int) bool {
+	if b == nil {
+		return true
+	}
+	for _, cIdx := range sortColIdxInAll {
+		if cIdx < 0 || cIdx >= len(b.cols) {
+			return false
+		}
+		col := &b.cols[cIdx]
+		switch col.spec.ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64:
+			if col.flags != nil {
+				return false
+			}
+		case ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8,
+			ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8,
+			ColumnStoreValueBool, ColumnStoreValueString:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func estimateCompactSortBucketSortScratchBytes(b *compactSortBucket, sortColIdxInAll []int) int64 {
 	if b == nil || b.rows <= 1 {
 		return 0
 	}
-	// order ([]uint32) + conservative sort-entry/temp scratch per row.
-	est := saturatingMulInt64(int64(b.rows), 68)
+	// order ([]uint32) + conservative sort-entry/temp scratch per row;
+	// when falling back to keySlab ([]globalSortKeyAtom), also reserve
+	// len(sortColIdxInAll) * sizeof(globalSortKeyAtom) bytes per row.
+	perRow := int64(68)
+	if !compactSortBucketAllCompact(b, sortColIdxInAll) {
+		atomSlabPerRow := saturatingMulInt64(int64(len(sortColIdxInAll)), int64(unsafe.Sizeof(globalSortKeyAtom{})))
+		perRow = saturatingAddInt64(perRow, atomSlabPerRow)
+	}
+	est := saturatingMulInt64(int64(b.rows), perRow)
+	dictEntryScratchBytes := int64(8) + int64(unsafe.Sizeof(compactDictSortEntry{}))
 	for _, cIdx := range sortColIdxInAll {
 		if cIdx >= 0 && cIdx < len(b.cols) && b.cols[cIdx].spec.ValueType == ColumnStoreValueString {
-			est = saturatingAddInt64(est, saturatingMulInt64(int64(b.cols[cIdx].strDict.count()), 8))
+			est = saturatingAddInt64(est, saturatingMulInt64(int64(b.cols[cIdx].strDict.count()), dictEntryScratchBytes))
 		}
 	}
 	return est
@@ -5856,7 +5888,7 @@ func sortCompactBucketOrderWithScratch(
 	if scratch != nil && len(scratch.dictRank) < len(sortColIdxInAll) {
 		scratch.dictRank = make([][]uint32, len(sortColIdxInAll))
 	}
-	allCompact := true
+	allCompact := compactSortBucketAllCompact(bucket, sortColIdxInAll)
 	for si, cIdx := range sortColIdxInAll {
 		col := &bucket.cols[cIdx]
 		plan := compactSortColPlan{

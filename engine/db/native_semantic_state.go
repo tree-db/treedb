@@ -456,6 +456,22 @@ type NativeConcurrentPointRebaseCombinable interface {
 	RebaseWavePointConcurrent(incarnation uint64, key, workingDoc []byte) (newDoc []byte, changed bool, err error)
 }
 
+// NativeConcurrentPointRebaseIntoCombinable extends
+// NativeConcurrentPointRebaseCombinable with a caller-supplied destination
+// buffer so key-sharded wave workers can pack rebased documents into a
+// per-shard slab without per-row heap allocations.
+//
+// Implementations must obey the dst contract:
+//   - dst may be nil (e.g. for oversized documents).
+//   - dst must not be retained or relied upon when changed == false or err != nil.
+//   - When reusing dst, implementations must write starting at dst[:0] and
+//     return the resulting subslice; otherwise return a distinct slice.
+//   - Returned documents must not alias or mutate workingDoc.
+type NativeConcurrentPointRebaseIntoCombinable interface {
+	NativeConcurrentPointRebaseCombinable
+	RebaseWavePointConcurrentInto(dst []byte, incarnation uint64, key, workingDoc []byte) (newDoc []byte, changed bool, err error)
+}
+
 // NativeConditionalTxn borrows the opening cut of the existing P1 transaction.
 // CommitNative and Close end that original transaction and its opening lifetime.
 type NativeConditionalTxn interface {

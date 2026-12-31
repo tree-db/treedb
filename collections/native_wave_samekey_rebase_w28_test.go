@@ -1287,7 +1287,7 @@ func TestWaveRebasePlanIndex_LimitsDuplicatesAndLargeLookup(t *testing.T) {
 		t.Fatalf("expected nil wave rebase plan on duplicate (incarnation, key)")
 	}
 
-	// 3. Large eligible batch (>8 keys) -> builds O(1) entryIndex and resolves flags/lookups accurately.
+	// 3. Large eligible sorted batch (>8 keys) -> uses zero-map sortedSpan and resolves flags/lookups accurately.
 	ntxOK := &NativeJSONTxn{
 		bindings:          newBindings(),
 		count:             1,
@@ -1298,8 +1298,26 @@ func TestWaveRebasePlanIndex_LimitsDuplicatesAndLargeLookup(t *testing.T) {
 	if plan == nil {
 		t.Fatalf("expected non-nil wave rebase plan for %d eligible keys", n)
 	}
-	if plan.entryIndex[0] == nil || len(plan.entryIndex[0]) != n {
-		t.Fatalf("entryIndex[0] len=%d, want %d", len(plan.entryIndex[0]), n)
+	if !plan.hasSortedSpan[0] || plan.sortedSpan[0] != [2]int{0, n} || plan.entryIndex[0] != nil {
+		t.Fatalf("sorted >8 batch expected sortedSpan=[0 %d] nil map, got hasSorted=%v span=%v mapLen=%d", n, plan.hasSortedSpan[0], plan.sortedSpan[0], len(plan.entryIndex[0]))
+	}
+	// 3b. Unsorted >8 batch falls back to O(1) entryIndex map.
+	unsortedEntries := append(entries[:0:0], entries...)
+	unsortedEntries[0], unsortedEntries[n-1] = unsortedEntries[n-1], unsortedEntries[0]
+	ntxUnsorted := &NativeJSONTxn{
+		bindings:          newBindings(),
+		count:             1,
+		waveRebaseEntries: unsortedEntries,
+		dependencies:      deps,
+	}
+	planUnsorted := ntxUnsorted.buildWaveRebasePlanLocked(effects, members)
+	if planUnsorted == nil || planUnsorted.entryIndex[0] == nil || len(planUnsorted.entryIndex[0]) != n {
+		t.Fatalf("unsorted >8 batch expected entryIndex[0] len=%d, got plan=%v len=%d", n, planUnsorted != nil, func() int {
+			if planUnsorted == nil {
+				return 0
+			}
+			return len(planUnsorted.entryIndex[0])
+		}())
 	}
 	for i := 0; i < n; i++ {
 		if !plan.effectFlags[i] || !plan.depFlags[i] {

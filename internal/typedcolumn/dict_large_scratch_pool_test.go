@@ -420,15 +420,25 @@ func TestDecodeIndexedDictionarySectionForModes_LargeScratchReuseAndNoAliasing(t
 	assertFlatMatches(t, "denseA.dense_url", outDenseA.FlatValuesByCode["dense_url"], denseValsA)
 	assertFlatMatches(t, "denseB.dense_url", outDenseB.FlatValuesByCode["dense_url"], denseValsB)
 
+	// Functional check: selecting only big_url exercises skipping small_tag in a
+	// multi-column section, so keep it enabled under -race as well.
+	modesBigOnly := map[string]DictionaryDecodeMode{
+		"big_url": {FlatValuesByCode: true, SkipUTF8Validation: true},
+	}
+	outBigOnly, err := decodeTestIndexedDictSection(secMixedA, modesBigOnly)
+	if err != nil {
+		t.Fatalf("decode big_url only: %v", err)
+	}
+	if outBigOnly.FlatValuesByCode["big_url"].Len() != len(fcLargeValsA) {
+		t.Fatalf("big_url only len=%d want %d", outBigOnly.FlatValuesByCode["big_url"].Len(), len(fcLargeValsA))
+	}
+
 	// Verify steady-state large scratch reuse on repeated >8 MiB front-coded decodes:
 	// after warming dictBlockLargeScratchPool, decoding big_url must NOT allocate
 	// the >8 MiB ZSTD decompression buffer again. Skip the byte-rate assertion
 	// under -race because Go's race detector intentionally discards ~25% of
 	// sync.Pool.Put calls and 10.6 MiB/op outputs trigger frequent GC sweeps.
 	if !queryReadyTestRaceEnabled {
-		modesBigOnly := map[string]DictionaryDecodeMode{
-			"big_url": {FlatValuesByCode: true, SkipUTF8Validation: true},
-		}
 		if _, err := decodeTestIndexedDictSection(secMixedA, modesBigOnly); err != nil {
 			t.Fatalf("warm big_url: %v", err)
 		}

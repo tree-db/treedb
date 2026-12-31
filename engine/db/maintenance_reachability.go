@@ -77,6 +77,9 @@ type maintenanceReachabilityScanOptions struct {
 	// valueLogSegmentLedger can track grouped retirements without losing
 	// liveBytesValid.
 	CollectGroupedFrameCounts bool
+	// maxDirectGroupedFrames, when > 0, overrides
+	// valueLogSegmentLedgerMaxGroupedFrames for deterministic overflow tests.
+	maxDirectGroupedFrames int
 	// SkipVerifiedRemoteOuterLeaves skips queuing/reading outer leaves whose
 	// exact LeafLogPtr (fileID, offset, recordLengthHint, subIndex) and
 	// immutable *valuelog.File identity match the recovered durable root's
@@ -525,11 +528,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 	var directGroupedRecordStarts map[uint32]map[uint64]struct{}
 	var groupedRecordLengths map[uint32]map[uint64]int64
-	if collectLive {
-		directGroupedRecordStarts = make(map[uint32]map[uint64]struct{})
-		if !directValueLogProjection {
-			groupedRecordLengths = make(map[uint32]map[uint64]int64)
-		}
+	if collectLive && !directValueLogProjection {
+		groupedRecordLengths = make(map[uint32]map[uint64]int64)
 	}
 	verifyAlways := snap.idx.pager.VerifyOnRead()
 	// Only enable the bounded per-page subtree cache path when the index fits
@@ -633,44 +633,135 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		activeRootSet.add(fileID)
 	}
 	collectDirectGroupedFrames := directValueLogProjection && collectLive && opts.CollectGroupedFrameCounts
+	maxDirectGroupedFrames := opts.maxDirectGroupedFrames
+	if maxDirectGroupedFrames <= 0 {
+		maxDirectGroupedFrames = valueLogSegmentLedgerMaxGroupedFrames
+	}
 	var directGroupedFrames map[uint32]map[uint64]valueLogGroupedFrameLive
 	var directGroupedFramesTotal int
 	directGroupedFramesOverflow := false
-	recordDirectGroupedFrameNew := func(fileID uint32, offset uint64, recordLen uint32) {
-		if !collectDirectGroupedFrames || directGroupedFramesOverflow || !isOrdinaryValueLogFileID(fileID) {
-			return
+	spillDirectGroupedFramesToStarts := func() {
+		if !directGroupedFramesOverflow {
+			for fid, seg := range directGroupedFrames {
+				if len(seg) == 0 {
+					continue
+				}
+				if directGroupedRecordStarts == nil {
+					directGroupedRecordStarts = make(map[uint32]map[uint64]struct{}, len(directGroupedFrames))
+				}
+				starts := directGroupedRecordStarts[fid]
+				if starts == nil {
+					starts = make(map[uint64]struct{}, len(seg))
+					directGroupedRecordStarts[fid] = starts
+				}
+				for off := range seg {
+					if off >= 4 {
+						starts[off-4] = struct{}{}
+					}
+				}
+			}
 		}
-		if directGroupedFramesTotal >= valueLogSegmentLedgerMaxGroupedFrames {
-			directGroupedFramesOverflow = true
-			directGroupedFrames = nil
-			directGroupedFramesTotal = 0
-			return
-		}
-		if directGroupedFrames == nil {
-			directGroupedFrames = make(map[uint32]map[uint64]valueLogGroupedFrameLive, 4)
-		}
-		seg := directGroupedFrames[fileID]
-		if seg == nil {
-			seg = make(map[uint64]valueLogGroupedFrameLive, 16)
-			directGroupedFrames[fileID] = seg
-		}
-		seg[offset] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: recordLen}
-		directGroupedFramesTotal++
+		directGroupedFramesOverflow = true
+		directGroupedFrames = nil
+		directGroupedFramesTotal = 0
 	}
-	incDirectGroupedFrame := func(fileID uint32, offset uint64) {
-		if !collectDirectGroupedFrames || directGroupedFramesOverflow || !isOrdinaryValueLogFileID(fileID) {
-			return
+	recordDirectValueLogPtr := func(ptr page.ValuePtr) error {
+		recordActiveRootSegment(ptr.FileID)
+		result.counters.PointerProjections++
+		if err := addCount(ptr.FileID, 1); err != nil {
+			return err
 		}
-		seg := directGroupedFrames[fileID]
-		fr, ok := seg[offset]
-		if !ok || fr.liveRefs == math.MaxUint32 {
-			directGroupedFramesOverflow = true
-			directGroupedFrames = nil
-			directGroupedFramesTotal = 0
-			return
+		if !collectLive {
+			return nil
 		}
-		fr.liveRefs++
-		seg[offset] = fr
+		tally := segmentTallies[ptr.FileID]
+		if ptr.Offset > tally.maxGroupedOffset {
+			tally.maxGroupedOffset = ptr.Offset
+		}
+		isGrouped := page.ValuePtrIsGrouped(ptr)
+		useGroupedFramesMap := false
+		if isGrouped {
+			tally.hasGrouped = true
+			if ptr.Offset < 4 {
+				return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
+			}
+			if collectDirectGroupedFrames && !directGroupedFramesOverflow && isOrdinaryValueLogFileID(ptr.FileID) {
+				useGroupedFramesMap = true
+				if seg := directGroupedFrames[ptr.FileID]; seg != nil {
+					if fr, ok := seg[ptr.Offset]; ok {
+						result.counters.GroupedRecordDedupeHits++
+						if fr.liveRefs == math.MaxUint32 {
+							spillDirectGroupedFramesToStarts()
+						} else {
+							fr.liveRefs++
+							seg[ptr.Offset] = fr
+						}
+						segmentTallies[ptr.FileID] = tally
+						return nil
+					}
+				}
+			} else {
+				start := ptr.Offset - 4
+				if starts := directGroupedRecordStarts[ptr.FileID]; starts != nil {
+					if _, ok := starts[start]; ok {
+						result.counters.GroupedRecordDedupeHits++
+						segmentTallies[ptr.FileID] = tally
+						return nil
+					}
+				}
+			}
+		}
+		result.recordLengthLookups++
+		hint := page.ValuePtrRecordLength(ptr)
+		recordLen, err := db.valueLogRecordLengthForRewriteInSet(ptr, snap.state.ValueLogSet)
+		if err != nil {
+			return err
+		}
+		if hint == 0 {
+			result.counters.PhysicalBytesRead += valuelog.HeaderSize
+		}
+		if isGrouped {
+			if useGroupedFramesMap {
+				if directGroupedFramesTotal >= maxDirectGroupedFrames {
+					spillDirectGroupedFramesToStarts()
+					if directGroupedRecordStarts == nil {
+						directGroupedRecordStarts = make(map[uint32]map[uint64]struct{}, 4)
+					}
+					starts := directGroupedRecordStarts[ptr.FileID]
+					if starts == nil {
+						starts = make(map[uint64]struct{}, 16)
+						directGroupedRecordStarts[ptr.FileID] = starts
+					}
+					starts[ptr.Offset-4] = struct{}{}
+				} else {
+					if directGroupedFrames == nil {
+						directGroupedFrames = make(map[uint32]map[uint64]valueLogGroupedFrameLive, 4)
+					}
+					seg := directGroupedFrames[ptr.FileID]
+					if seg == nil {
+						seg = make(map[uint64]valueLogGroupedFrameLive, 16)
+						directGroupedFrames[ptr.FileID] = seg
+					}
+					seg[ptr.Offset] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: recordLen}
+					directGroupedFramesTotal++
+				}
+			} else {
+				if directGroupedRecordStarts == nil {
+					directGroupedRecordStarts = make(map[uint32]map[uint64]struct{}, 4)
+				}
+				starts := directGroupedRecordStarts[ptr.FileID]
+				if starts == nil {
+					starts = make(map[uint64]struct{}, 16)
+					directGroupedRecordStarts[ptr.FileID] = starts
+				}
+				starts[ptr.Offset-4] = struct{}{}
+			}
+		}
+		// Pointer lengths begin after the CRC; file sizes include it.
+		tally.liveBytes += int64(recordLen) + 4
+		tally.liveRecords++
+		segmentTallies[ptr.FileID] = tally
+		return nil
 	}
 
 	scanLeafValues := func(n node.Node, entry *memoEntry, isOuterLeaf bool) error {
@@ -685,56 +776,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				result.nestedValuePointers++
 			}
 			if directValueLogProjection {
-				recordActiveRootSegment(ptr.FileID)
-				result.counters.PointerProjections++
-				tally := segmentTallies[ptr.FileID]
-				if err := addCount(ptr.FileID, 1); err != nil {
-					return err
-				}
-				if collectLive {
-					if ptr.Offset > tally.maxGroupedOffset {
-						tally.maxGroupedOffset = ptr.Offset
-					}
-					if page.ValuePtrIsGrouped(ptr) {
-						tally.hasGrouped = true
-						if ptr.Offset < 4 {
-							return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
-						}
-						starts := directGroupedRecordStarts[ptr.FileID]
-						if starts == nil {
-							starts = make(map[uint64]struct{})
-							directGroupedRecordStarts[ptr.FileID] = starts
-						}
-						start := ptr.Offset - 4
-						if _, ok := starts[start]; ok {
-							tally.hasGrouped = true
-							result.counters.GroupedRecordDedupeHits++
-							incDirectGroupedFrame(ptr.FileID, ptr.Offset)
-							segmentTallies[ptr.FileID] = tally
-							return nil
-						}
-						starts[start] = struct{}{}
-					}
-					result.recordLengthLookups++
-					hint := page.ValuePtrRecordLength(ptr)
-					recordLen, err := db.valueLogRecordLengthForRewriteInSet(ptr, snap.state.ValueLogSet)
-					if err != nil {
-						return err
-					}
-					if hint == 0 {
-						result.counters.PhysicalBytesRead += valuelog.HeaderSize
-					}
-					if page.ValuePtrIsGrouped(ptr) {
-						recordDirectGroupedFrameNew(ptr.FileID, ptr.Offset, recordLen)
-					}
-					// Pointer lengths begin after the CRC; file sizes include it.
-					tally.liveBytes += int64(recordLen) + 4
-					tally.liveRecords++
-				}
-				if collectLive {
-					segmentTallies[ptr.FileID] = tally
-				}
-				return nil
+				return recordDirectValueLogPtr(ptr)
 			}
 
 			if entry.valueLogTallies == nil {
@@ -1398,7 +1440,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				if !seqReaderInit {
 					seqReaderInit = true
 					if summaryVSet != nil {
-						seqReader = summaryVSet.NewSequentialReader()
+						ws.seqReader.Reset(summaryVSet)
+						seqReader = &ws.seqReader
 					}
 				}
 				return seqReader
@@ -1988,51 +2031,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					result.valuePointerRecords++
 					result.nestedValuePointers++
 					if directValueLogProjection {
-						recordActiveRootSegment(ptr.FileID)
-						result.counters.PointerProjections++
-						tally := segmentTallies[ptr.FileID]
-						if err := addCount(ptr.FileID, 1); err != nil {
+						if err := recordDirectValueLogPtr(ptr); err != nil {
 							return err
-						}
-						if collectLive {
-							if ptr.Offset > tally.maxGroupedOffset {
-								tally.maxGroupedOffset = ptr.Offset
-							}
-							if page.ValuePtrIsGrouped(ptr) {
-								tally.hasGrouped = true
-								if ptr.Offset < 4 {
-									return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
-								}
-								starts := directGroupedRecordStarts[ptr.FileID]
-								if starts == nil {
-									starts = make(map[uint64]struct{})
-									directGroupedRecordStarts[ptr.FileID] = starts
-								}
-								start := ptr.Offset - 4
-								if _, ok := starts[start]; ok {
-									tally.hasGrouped = true
-									result.counters.GroupedRecordDedupeHits++
-									incDirectGroupedFrame(ptr.FileID, ptr.Offset)
-									segmentTallies[ptr.FileID] = tally
-									continue
-								}
-								starts[start] = struct{}{}
-							}
-							result.recordLengthLookups++
-							hint := page.ValuePtrRecordLength(ptr)
-							recordLen, err := db.valueLogRecordLengthForRewriteInSet(ptr, snap.state.ValueLogSet)
-							if err != nil {
-								return err
-							}
-							if hint == 0 {
-								result.counters.PhysicalBytesRead += valuelog.HeaderSize
-							}
-							if page.ValuePtrIsGrouped(ptr) {
-								recordDirectGroupedFrameNew(ptr.FileID, ptr.Offset, recordLen)
-							}
-							tally.liveBytes += int64(recordLen) + 4
-							tally.liveRecords++
-							segmentTallies[ptr.FileID] = tally
 						}
 						continue
 					}
@@ -2441,6 +2441,7 @@ const (
 )
 
 type reachabilityOuterLeafWorkerScratch struct {
+	seqReader       valuelog.SequentialReader
 	frameSummary    valuelog.LeafFrameValuePtrSummary
 	scratch         []byte
 	headerPrefixBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
@@ -2470,6 +2471,7 @@ func (s *reachabilityOuterLeafWorkerScratch) observeFrameSummary() {
 }
 
 func (s *reachabilityOuterLeafWorkerScratch) resetForPool() {
+	s.seqReader.Close()
 	if cap(s.scratch) > maxPooledReachabilityWorkerScratchBytes {
 		s.scratch = nil
 	} else if s.scratch != nil {

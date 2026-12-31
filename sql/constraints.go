@@ -1650,11 +1650,28 @@ func autocommitOptions(ctx context.Context) (opts collections.TransactionOptions
 	return opts
 }
 
+// autocommitUpdateFromOptions returns IsolationReadCommitted for standalone
+// autocommit UPDATE ... FROM statements when default_transaction_isolation is
+// not explicitly configured, so concurrent writers use MVCC row locks and
+// READ COMMITTED delta rebases instead of stale snapshot overwrites.
+func autocommitUpdateFromOptions(ctx context.Context) collections.TransactionOptions {
+	if lookup := SessionParamLookupFromContext(ctx); lookup != nil {
+		if _, ok := lookup("default_transaction_isolation"); ok {
+			return autocommitOptions(ctx)
+		}
+	}
+	return collections.TransactionOptions{Isolation: collections.IsolationReadCommitted}
+}
+
 // execAutocommitInConstraintTx wraps a single autocommit DML statement in an
 // internal MVCC transaction so CHECK/FK validation and CASCADE/SET NULL actions
 // are 100% atomic.
 func (c *sqlConn) execAutocommitInConstraintTx(ctx context.Context, fn func() (driver.Result, error)) (driver.Result, error) {
-	tx, err := c.connector.mgr.BeginTransaction(autocommitOptions(ctx))
+	return c.execAutocommitInConstraintTxWithOptions(ctx, autocommitOptions(ctx), fn)
+}
+
+func (c *sqlConn) execAutocommitInConstraintTxWithOptions(ctx context.Context, opts collections.TransactionOptions, fn func() (driver.Result, error)) (driver.Result, error) {
+	tx, err := c.connector.mgr.BeginTransaction(opts)
 	if err != nil {
 		return nil, err
 	}

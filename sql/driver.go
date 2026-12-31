@@ -2646,6 +2646,14 @@ func (c *sqlConn) execDMLASTCore(ctx context.Context, stmt Stmt, params []ParamV
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})
 		}
+		if s.From != nil && len(s.Returning) == 0 && c.connector.mgr.UsesNativeCommandWALApply() {
+			return c.execAutocommitInConstraintTxWithOptions(ctx, autocommitUpdateFromOptions(ctx), func() (driver.Result, error) {
+				if useParams {
+					return c.execDMLASTInTxParams(ctx, stmt, params)
+				}
+				return c.execDMLASTInTx(ctx, stmt, args)
+			})
+		}
 		if len(s.Returning) > 0 {
 			rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 			c.connector.recordUpdateStats(st)

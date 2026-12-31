@@ -354,6 +354,15 @@ func (db *DB) prepareNativeProducerObservation(projected *backenddb.NativeProjec
 			db.signalNativeReservationFlush(observed, limits)
 			return observed.observation(limits), nil
 		}
+		if db.nativePressureDrainEnabled() &&
+			observed.semantic.GenerationUnderPressure &&
+			observed.semantic.ConstructionBytes == 0 {
+			remaining := observed
+			remaining.semantic.GenerationUnderPressure = false
+			if !remaining.nonReservationPressure(limits) && !remaining.hardBytesPressure(limits) && c.genRolloverInFlight.Load() {
+				return observed.observation(limits), nil
+			}
+		}
 	}
 	// A cleanup/Finish callback cannot join its own original worker frontier.
 	if err := db.ownedCloseGuard.CheckClose(); err != nil {
@@ -381,6 +390,15 @@ func (db *DB) prepareNativeProducerObservation(projected *backenddb.NativeProjec
 			!observed.nonReservationPressure(limits) && !observed.hardBytesPressure(limits) {
 			db.signalNativeReservationFlush(observed, limits)
 			return observed.observation(limits), nil
+		}
+		if db.nativePressureDrainEnabled() &&
+			observed.semantic.GenerationUnderPressure &&
+			observed.semantic.ConstructionBytes == 0 {
+			remaining := observed
+			remaining.semantic.GenerationUnderPressure = false
+			if !remaining.nonReservationPressure(limits) && !remaining.hardBytesPressure(limits) && c.genRolloverInFlight.Load() {
+				return observed.observation(limits), nil
+			}
 		}
 	}
 	// No consumer gate or opening is held while waiting for the original drain.
@@ -428,7 +446,11 @@ func (db *DB) prepareNativeProducerObservation(projected *backenddb.NativeProjec
 			remaining.semantic.GenerationUnderPressure = false
 			canDeferReservation := !remaining.nonReservationPressure(limits) && !remaining.hardBytesPressure(limits)
 			if !remaining.underPressure(limits) || canDeferReservation {
-				rolled, rolloverErr := db.rolloverCOWForFlushProjected(projected)
+				rolled, rolloverErr := func() (bool, error) {
+					c.genRolloverInFlight.Store(true)
+					defer c.genRolloverInFlight.Store(false)
+					return db.rolloverCOWForFlushProjected(projected)
+				}()
 				if rolloverErr == nil {
 					if projected != nil {
 						if !rolled {

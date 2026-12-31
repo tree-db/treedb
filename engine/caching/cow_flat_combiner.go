@@ -2,6 +2,7 @@ package caching
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -2101,7 +2102,34 @@ var nativeWaveScratchPool = sync.Pool{
 }
 
 func acquireNativeWaveScratch() *nativeWaveScratch {
+	return acquireNativeWaveScratchForCache(nil)
+}
+
+func acquireNativeWaveScratchForCache(c *cowCache) *nativeWaveScratch {
+	if c != nil {
+		if s := c.nativeWaveScratch.Swap(nil); s != nil {
+			return s
+		}
+	}
 	return nativeWaveScratchPool.Get().(*nativeWaveScratch)
+}
+
+func compareNativeWaveEffect(a, b txnhistory.Effect) int {
+	if a.Namespace != b.Namespace {
+		if c := cmp.Compare(a.Namespace.Kind, b.Namespace.Kind); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Namespace.Collection, b.Namespace.Collection); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Namespace.Domain, b.Namespace.Domain); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Namespace.Interpretation, b.Namespace.Interpretation); c != 0 {
+			return c
+		}
+	}
+	return bytes.Compare(a.Key, b.Key)
 }
 
 const (
@@ -2113,6 +2141,10 @@ const (
 )
 
 func releaseNativeWaveScratch(s *nativeWaveScratch) {
+	releaseNativeWaveScratchForCache(nil, s)
+}
+
+func releaseNativeWaveScratchForCache(c *cowCache, s *nativeWaveScratch) {
 	if s == nil {
 		return
 	}
@@ -2236,49 +2268,51 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 	for sh := 0; sh < cowNativeStepAShards; sh++ {
 		clear(s.shardedPointFlags[sh])
 		clear(s.shardedPrimaryState[sh])
-		if ue := s.shardedUniqueEffects[sh]; cap(ue) > 0 {
-			clear(ue[:cap(ue)])
+		if ue := s.shardedUniqueEffects[sh]; len(ue) > 0 {
+			clear(ue)
 			s.shardedUniqueEffects[sh] = ue[:0]
 		}
-		if rd := s.shardedRebasedDocs[sh]; cap(rd) > 0 {
-			clear(rd[:cap(rd)])
+		if rd := s.shardedRebasedDocs[sh]; len(rd) > 0 {
+			clear(rd)
 			s.shardedRebasedDocs[sh] = rd[:0]
 		}
 	}
+	// trialPrimary, trialWorkingDocs, and memberRebasedDocs are resliced to [:0]
+	// per member in the serial Step A loop without clearing; clear full cap on
+	// release so elements beyond the last member's len are never pinned across waves.
 	clear(s.trialPrimary[:cap(s.trialPrimary)])
 	s.trialPrimary = s.trialPrimary[:0]
-	clear(s.trialPrimaryRebasable[:cap(s.trialPrimaryRebasable)])
 	s.trialPrimaryRebasable = s.trialPrimaryRebasable[:0]
 	clear(s.trialWorkingDocs[:cap(s.trialWorkingDocs)])
 	s.trialWorkingDocs = s.trialWorkingDocs[:0]
-	clear(s.rebasedBackups[:cap(s.rebasedBackups)])
+	clear(s.rebasedBackups)
 	s.rebasedBackups = s.rebasedBackups[:0]
 	clear(s.memberRebasedDocs[:cap(s.memberRebasedDocs)])
 	s.memberRebasedDocs = s.memberRebasedDocs[:0]
-	clear(s.pendingReencodeDocs[:cap(s.pendingReencodeDocs)])
+	clear(s.pendingReencodeDocs)
 	s.pendingReencodeDocs = s.pendingReencodeDocs[:0]
-	clear(s.pendingReencodes[:cap(s.pendingReencodes)])
+	clear(s.pendingReencodes)
 	s.pendingReencodes = s.pendingReencodes[:0]
 	for i := range s.effectRanges {
 		sp := s.effectRanges[i].spans
-		clear(sp[:cap(sp)])
+		clear(sp)
 		s.effectRanges[i] = nativeWaveEffectRangeNS{spans: sp[:0]}
 	}
 	for i := range s.primaryRanges {
 		sp := s.primaryRanges[i].spans
 		ks := s.primaryRanges[i].keys
-		clear(sp[:cap(sp)])
-		clear(ks[:cap(ks)])
+		clear(sp)
+		clear(ks)
 		s.primaryRanges[i] = nativeWavePrimaryRangeInc{spans: sp[:0], keys: ks[:0]}
 	}
 	for i := range s.trialPrimaryRanges {
 		ks := s.trialPrimaryRanges[i].keys
-		clear(ks[:cap(ks)])
+		clear(ks)
 		s.trialPrimaryRanges[i] = nativeWaveTrialPrimaryRange{keys: ks[:0]}
 	}
 	for i := range s.preMembers {
 		pm := &s.preMembers[i]
-		clear(pm.keys[:cap(pm.keys)])
+		clear(pm.keys)
 		var depB, effB, keyB [cowNativeStepAShards][]int32
 		for sh := 0; sh < cowNativeStepAShards; sh++ {
 			depB[sh] = pm.depBuckets[sh][:0]
@@ -2295,10 +2329,19 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 		s.preMembers[i].concRebase = nil
 	}
 	s.lookupBuf = s.lookupBuf[:0]
-	clear(s.combinedEffects[:cap(s.combinedEffects)])
+	clear(s.combinedEffects)
 	s.combinedEffects = s.combinedEffects[:0]
-	clear(s.plans[:cap(s.plans)])
+	clear(s.plans)
 	s.plans = s.plans[:0]
+	if c != nil && !c.readClosed.Load() && c.nativeWaveScratch.CompareAndSwap(nil, s) {
+		if !c.readClosed.Load() {
+			return
+		}
+		if c.nativeWaveScratch.CompareAndSwap(s, nil) {
+			nativeWaveScratchPool.Put(s)
+		}
+		return
+	}
 	nativeWaveScratchPool.Put(s)
 }
 
@@ -2826,7 +2869,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		if !waveCompleted && assignedCount == 0 && scratch != nil {
 			scratch.restoreRebasedBackups()
 		}
-		releaseNativeWaveScratch(scratch)
+		releaseNativeWaveScratchForCache(c, scratch)
 		scratch = nil
 		if failedCleanupSeq != 0 {
 			// Pass the exact failed-wave cleanup seq to each fallback member so
@@ -2866,7 +2909,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	exact := c.cut.basis.snapshot
 	curVisibleSeq := c.cut.logicalSeq
 
-	scratch = acquireNativeWaveScratch()
+	scratch = acquireNativeWaveScratchForCache(c)
 	scratch.stepBCache = c
 	var distinctIncs [cowNativeFlatCombinerMaxDistinctCollections]uint64
 	numIncs := 0
@@ -3355,6 +3398,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 						pf[k] = fl | addFl
 					}
 				}
+				if len(ue) > 1 {
+					slices.SortFunc(ue, compareNativeWaveEffect)
+				}
 			})
 			anyFailed := false
 			for sh := 0; sh < cowNativeStepAShards; sh++ {
@@ -3367,12 +3413,12 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				for sh := 0; sh < cowNativeStepAShards; sh++ {
 					clear(scratch.shardedPointFlags[sh])
 					clear(scratch.shardedPrimaryState[sh])
-					if ue := scratch.shardedUniqueEffects[sh]; cap(ue) > 0 {
-						clear(ue[:cap(ue)])
+					if ue := scratch.shardedUniqueEffects[sh]; len(ue) > 0 {
+						clear(ue)
 						scratch.shardedUniqueEffects[sh] = ue[:0]
 					}
-					if rd := scratch.shardedRebasedDocs[sh]; cap(rd) > 0 {
-						clear(rd[:cap(rd)])
+					if rd := scratch.shardedRebasedDocs[sh]; len(rd) > 0 {
+						clear(rd)
 						scratch.shardedRebasedDocs[sh] = rd[:0]
 					}
 				}
@@ -4703,7 +4749,7 @@ afterStepA:
 		bi.db.noteWrite()
 		bi.cowResetAfterWrite()
 	}
-	releaseNativeWaveScratch(scratch)
+	releaseNativeWaveScratchForCache(c, scratch)
 	scratch = nil
 	wakeFollowers()
 }

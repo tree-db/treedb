@@ -435,7 +435,7 @@ func buildTopKOrderFirstPreFilter(
 	if workers < 1 {
 		workers = 1
 	}
-	return &topKOrderFirstPreFilter{
+	pf := &topKOrderFirstPreFilter{
 		preCols:     preCols,
 		preIntPreds: preIntPreds,
 		topKBound:   topKBound,
@@ -443,8 +443,13 @@ func buildTopKOrderFirstPreFilter(
 		nullsLast:   nullsLast,
 		isString:    isString,
 		semantics:   semantics,
-		lazyWorkers: make([]*topKOrderFirstWorkerState, workers),
 	}
+	if lateTopNWave2Disable.Load() {
+		pf.workers = make([]topKOrderFirstWorkerState, workers)
+	} else {
+		pf.lazyWorkers = make([]*topKOrderFirstWorkerState, workers)
+	}
+	return pf
 }
 
 func (pf *topKOrderFirstPreFilter) preFilterColumns() []string {
@@ -1691,7 +1696,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		updateStrCutoff := func(c string, alreadyOwned bool) {
 			if !hasStrCutoff || (sortColDesc && c > strCutoff) || (!sortColDesc && c < strCutoff) {
 				hasStrCutoff = true
-				if alreadyOwned {
+				if alreadyOwned || !wave2Enabled {
 					strCutoff = c
 				} else {
 					strCutoff = strings.Clone(c)
@@ -1796,24 +1801,29 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 
 			if wave2Enabled && heapFull && len(localHeap.entries[0].keys) == len(keyBuf) {
 				// Compute incoming entry byte cost before mutating entries[0] so a
-				// memory-limit error leaves the existing heap entry untouched.
+				// memory-limit error leaves the existing heap entry untouched. Use
+				// the exact same reuse predicate as the copy below so retained
+				// buffer capacity is always charged to totalMem.
+				dst := &localHeap.entries[0]
 				entryBytes := int64(64) + int64(len(keyBuf))*valueElemSize
 				for oi := range keyBuf {
-					entryBytes += ValueApproxBytes(keyBuf[oi])
+					entryBytes += cloneValueOwnedReuseApproxBytes(dst.keys[oi], keyBuf[oi])
 				}
-				if len(idSlice) > 0 {
+				reuseID := len(idSlice) > 0 && canReuseByteBuf(dst.id, len(idSlice))
+				if reuseID {
+					entryBytes += int64(cap(dst.id))
+				} else if len(idSlice) > 0 {
 					entryBytes += int64(len(idSlice))
 				}
-				deltaBytes := entryBytes - localHeap.entries[0].bytes
+				deltaBytes := entryBytes - dst.bytes
 				if maxMem > 0 && totalMem.Add(deltaBytes) > maxMem {
 					totalMem.Add(-deltaBytes)
 					return recordFatal(ErrMemoryLimitExceeded)
 				}
-				dst := &localHeap.entries[0]
 				dst.coord = coord
 				dst.bytes = entryBytes
 				if len(idSlice) > 0 {
-					if cap(dst.id) >= len(idSlice) && cap(dst.id) <= max(256, len(idSlice)*4) {
+					if reuseID {
 						dst.id = append(dst.id[:0], idSlice...)
 					} else {
 						dst.id = append([]byte(nil), idSlice...)
@@ -4997,6 +5007,26 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 	return rows, true, nil
 }
 
+func canReuseByteBuf(prev []byte, need int) bool {
+	return need > 0 && cap(prev) >= need && cap(prev) <= max(256, need*4)
+}
+
+func cloneValueOwnedReuseApproxBytes(prev, src Value) int64 {
+	switch src.Kind {
+	case KindString, KindBytes, KindObjectID:
+		if len(src.Bytes) == 0 {
+			return valueElemSize
+		}
+		if (prev.Kind == KindString || prev.Kind == KindBytes || prev.Kind == KindObjectID) &&
+			canReuseByteBuf(prev.Bytes, len(src.Bytes)) {
+			return valueElemSize + int64(cap(prev.Bytes))
+		}
+		return valueElemSize + int64(len(src.Bytes))
+	default:
+		return ValueApproxBytes(src)
+	}
+}
+
 func cloneValueOwnedReuse(prev, src Value) Value {
 	switch src.Kind {
 	case KindString, KindBytes, KindObjectID:
@@ -5004,7 +5034,7 @@ func cloneValueOwnedReuse(prev, src Value) Value {
 			return Value{Kind: src.Kind, I64: src.I64}
 		}
 		if (prev.Kind == KindString || prev.Kind == KindBytes || prev.Kind == KindObjectID) &&
-			cap(prev.Bytes) >= len(src.Bytes) && cap(prev.Bytes) <= max(256, len(src.Bytes)*4) {
+			canReuseByteBuf(prev.Bytes, len(src.Bytes)) {
 			buf := prev.Bytes[:len(src.Bytes)]
 			copy(buf, src.Bytes)
 			return Value{Kind: src.Kind, I64: src.I64, Bytes: buf}

@@ -423,8 +423,9 @@ func TestWave2_Q25_EmptyOnlyTwoPhasePlanAndParity(t *testing.T) {
 
 			// For the 2-column Q25 queries without secondary `seq` tie-breaker,
 			// tied event_time values may order arbitrarily across engines; verify
-			// row counts and that the exact same multiset of rows matches when
-			// `seq` is absent, and strict ordered equality otherwise.
+			// row counts, predicate satisfaction, AND exact page membership
+			// against the row-store reference (strictly verifying every non-tied
+			// row and allowing swaps only within the boundary tie group).
 			hasSeq := len(tc.plan.OrderBy) > 1
 			if hasSeq {
 				w14AssertRowsEqualSem(t, tc.name+"/wave2_vs_row", gotWave2.Rows, want.Rows, tc.opts.NullSemantics, true, false)
@@ -433,15 +434,75 @@ func TestWave2_Q25_EmptyOnlyTwoPhasePlanAndParity(t *testing.T) {
 				if len(gotWave2.Rows) != len(want.Rows) || len(gotWave2.Rows) != len(gotBase.Rows) {
 					t.Fatalf("%s: row counts wave2=%d base=%d row=%d", tc.name, len(gotWave2.Rows), len(gotBase.Rows), len(want.Rows))
 				}
-				// Verify every returned search_phrase obeys the predicate.
-				isEq := tc.plan.Filter.BinOp == OpEq
-				for i, r := range gotWave2.Rows {
-					s := r.Values[0].AsStringUnsafe()
-					if isEq && s != "" {
-						t.Fatalf("%s row %d: expected empty string, got %q", tc.name, i, s)
+				// Execute an auxiliary reference query on rowCol with (event_time, search_phrase)
+				// and the same filter/order/offset/limit (plus boundary window) to verify that
+				// every winning search_phrase in gotWave2 comes from the exact winning event_time
+				// slice (so wrong sort direction or ignored OFFSET always fails).
+				refPlan := tc.plan
+				refPlan.PostProject = w14Proj("search_phrase", "event_time")
+				refPlan.Offset = 0
+				refPlan.Limit = 0 // full sorted qualifying set on rowCol
+				refCP, err := Compile(rowCol, mgr, refPlan, tc.opts)
+				if err != nil {
+					t.Fatalf("%s: compile ref: %v", tc.name, err)
+				}
+				refRes, err := refCP.Execute(ctx)
+				if err != nil {
+					t.Fatalf("%s: execute ref: %v", tc.name, err)
+				}
+				off := tc.plan.Offset
+				lim := tc.plan.Limit
+				end := min(off+lim, len(refRes.Rows))
+				wantSlice := refRes.Rows[min(off, len(refRes.Rows)):end]
+				if len(gotWave2.Rows) != len(wantSlice) {
+					t.Fatalf("%s: got %d rows want %d", tc.name, len(gotWave2.Rows), len(wantSlice))
+				}
+				if len(wantSlice) > 0 {
+					// Determine the inclusive timestamp range [firstTS, lastTS] of the winning
+					// page and build the multiset of all qualifying search_phrase values whose
+					// event_time falls inside that page's timestamp range (exact for interior
+					// timestamps and tie-safe at page boundaries).
+					firstTS := wantSlice[0].Values[1].AsStringUnsafe()
+					lastTS := wantSlice[len(wantSlice)-1].Values[1].AsStringUnsafe()
+					desc := tc.plan.OrderBy[0].Desc
+					tsInWindow := func(ts string) bool {
+						if desc {
+							return ts <= firstTS && ts >= lastTS
+						}
+						return ts >= firstTS && ts <= lastTS
 					}
-					if !isEq && s == "" {
-						t.Fatalf("%s row %d: expected non-empty string, got empty", tc.name, i)
+					strictlyInterior := func(ts string) bool {
+						if desc {
+							return ts < firstTS && ts > lastTS
+						}
+						return ts > firstTS && ts < lastTS
+					}
+					allowed := make(map[string]int, len(wantSlice)*2)
+					requiredInterior := make(map[string]int, len(wantSlice))
+					for _, rr := range refRes.Rows {
+						ts := rr.Values[1].AsStringUnsafe()
+						sp := rr.Values[0].AsStringUnsafe()
+						if tsInWindow(ts) {
+							allowed[sp]++
+						}
+						if strictlyInterior(ts) {
+							requiredInterior[sp]++
+						}
+					}
+					gotCounts := make(map[string]int, len(gotWave2.Rows))
+					for i, r := range gotWave2.Rows {
+						sp := r.Values[0].AsStringUnsafe()
+						gotCounts[sp]++
+						if gotCounts[sp] > allowed[sp] {
+							t.Fatalf("%s row %d: search_phrase %q (count=%d) exceeds allowed count=%d in winning event_time page [%q..%q]",
+								tc.name, i, sp, gotCounts[sp], allowed[sp], firstTS, lastTS)
+						}
+					}
+					for sp, req := range requiredInterior {
+						if gotCounts[sp] < req {
+							t.Fatalf("%s: missing strictly-interior winning search_phrase %q: got=%d want>=%d",
+								tc.name, sp, gotCounts[sp], req)
+						}
 					}
 				}
 			}
@@ -645,6 +706,14 @@ func TestWave2_HeapReuseAndMemoPoolSafety(t *testing.T) {
 	tiny := cloneValueOwnedReuse(huge, StringValue("abc"))
 	if tiny.AsStringUnsafe() != "abc" || cap(tiny.Bytes) > 256 {
 		t.Fatalf("expected oversized buffer release, got str=%q cap=%d", tiny.AsStringUnsafe(), cap(tiny.Bytes))
+	}
+	// Accounting must charge full retained capacity whenever reuse occurs.
+	reusedPrev := CloneValueOwned(StringValue(string(make([]byte, 200))))
+	if got := cloneValueOwnedReuseApproxBytes(reusedPrev, StringValue("x")); got != valueElemSize+int64(cap(reusedPrev.Bytes)) {
+		t.Fatalf("expected reused capacity accounting=%d, got %d", valueElemSize+int64(cap(reusedPrev.Bytes)), got)
+	}
+	if got := cloneValueOwnedReuseApproxBytes(huge, StringValue("abc")); got != valueElemSize+3 {
+		t.Fatalf("expected non-reused exact length accounting=%d, got %d", valueElemSize+3, got)
 	}
 	// Empty replacement returns empty Value without stale bytes.
 	emp := cloneValueOwnedReuse(next, StringValue(""))

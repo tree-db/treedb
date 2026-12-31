@@ -838,6 +838,7 @@ type memTable struct {
 	rawDocs           [][]byte          // optional raw document bytes aligned 1:1 with rows (backed by pooledIDChunks; NOT freed by releaseOwnedSlab())
 	pooledSlab        *pooledValuesSlab // non-nil only when this memTable exclusively owns a pooled []query.Value backing slab
 	pooledRows        *[][]query.Value  // non-nil only when this memTable exclusively owns a pooled [][]query.Value row slice
+	pooledRawDocs     *[][]byte         // non-nil only when this memTable exclusively owns a pooled [][]byte rawDocs slice
 	pooledIDChunks    []*[]byte         // non-nil only when this memTable owns pooled id/value byte chunks; NOT released by releaseOwnedSlab()
 }
 
@@ -866,6 +867,12 @@ func (t *memTable) releaseOwnedSlab() {
 		t.pooledRows = nil
 		putPooledMemTableRows(r)
 		hadOwned = true
+	}
+	if t.pooledRawDocs != nil {
+		rd := t.pooledRawDocs
+		t.pooledRawDocs = nil
+		t.rawDocs = nil
+		putPooledMatchedIDs(rd)
 	}
 	if hadOwned {
 		t.rows = nil

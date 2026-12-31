@@ -1870,7 +1870,11 @@ func loadCollectionRowsByIDsWithOptions(
 		tbl.rows = make([][]query.Value, 0, len(sortedIDs))
 	}
 	if captureRawDocs && perm == nil {
-		tbl.rawDocs = make([][]byte, 0, len(sortedIDs))
+		if omitDoc {
+			tbl.rawDocs, tbl.pooledRawDocs = getPooledMatchedIDs(len(sortedIDs))
+		} else {
+			tbl.rawDocs = make([][]byte, 0, len(sortedIDs))
+		}
 	}
 
 	handleRow := func(i int, id, raw []byte, found bool) error {

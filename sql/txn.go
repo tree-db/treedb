@@ -1020,15 +1020,62 @@ func (a *txDeltaRebaseArena) release() {
 	txDeltaRebaseArenaPool.Put(a)
 }
 
+const maxPooledSimpleIntGuardsCap = 4096
+
+var simpleIntGuardSlicePool = sync.Pool{
+	New: func() any {
+		s := make([]sqlSimpleIntGuard, 0, 256)
+		return &s
+	},
+}
+
+func getPooledSimpleIntGuards(n int) ([]sqlSimpleIntGuard, *[]sqlSimpleIntGuard) {
+	if n <= 0 || n > maxPooledSimpleIntGuardsCap {
+		return make([]sqlSimpleIntGuard, n), nil
+	}
+	h := simpleIntGuardSlicePool.Get().(*[]sqlSimpleIntGuard)
+	s := *h
+	if cap(s) < n {
+		c := 256
+		for c < n {
+			c *= 2
+		}
+		if c > maxPooledSimpleIntGuardsCap {
+			c = maxPooledSimpleIntGuardsCap
+		}
+		s = make([]sqlSimpleIntGuard, n, c)
+		*h = s
+		return s, h
+	}
+	s = s[:n]
+	*h = s
+	return s, h
+}
+
+func putPooledSimpleIntGuards(h *[]sqlSimpleIntGuard) {
+	if h == nil {
+		return
+	}
+	s := *h
+	if cap(s) > maxPooledSimpleIntGuardsCap {
+		return
+	}
+	clear(s)
+	*h = s[:0]
+	simpleIntGuardSlicePool.Put(h)
+}
+
 type txUpdateOpsEntry struct {
-	leases               []updateOpsLease
-	arena                *txDeltaRebaseArena
-	stagePatchSlabChunk0 *[]byte
-	stagePatchSlabChunks []*[]byte
-	pooledMatchedIDs0    *[][]byte
-	pooledMatchedIDsMore []*[][]byte
-	pooledIDChunk0       *[]byte
-	pooledIDChunksMore   []*[]byte
+	leases                    []updateOpsLease
+	arena                     *txDeltaRebaseArena
+	stagePatchSlabChunk0      *[]byte
+	stagePatchSlabChunks      []*[]byte
+	pooledMatchedIDs0         *[][]byte
+	pooledMatchedIDsMore      []*[][]byte
+	pooledIDChunk0            *[]byte
+	pooledIDChunksMore        []*[]byte
+	pooledSimpleIntGuards0    *[]sqlSimpleIntGuard
+	pooledSimpleIntGuardsMore []*[]sqlSimpleIntGuard
 }
 
 type txUpdateOpsRegistryShard struct {
@@ -1122,19 +1169,41 @@ func attachTxStagePatchSlabChunks(tx *collections.Transaction, s *sqlPatchDocSla
 	sh.mu.Unlock()
 }
 
-// attachTxJoinResultBuffers transfers ownership of joinRes's pooledMatchedIDs
-// and pooledIDChunks to the transaction's post-commit/post-abort cleanup list
-// so they stay valid through commit-time RC delta-rebase execution and are
-// returned to their pools strictly after tx.Commit() / tx.Abort() completes.
+func attachTxSimpleIntGuards(tx *collections.Transaction, h *[]sqlSimpleIntGuard) {
+	if tx == nil || h == nil {
+		return
+	}
+	sh := &txUpdateOpsRegistry[txRegistryShardIdx(tx)]
+	sh.mu.Lock()
+	if sh.entries == nil {
+		sh.entries = make(map[*collections.Transaction]txUpdateOpsEntry)
+	}
+	entry := sh.entries[tx]
+	if entry.pooledSimpleIntGuards0 == nil {
+		entry.pooledSimpleIntGuards0 = h
+	} else {
+		entry.pooledSimpleIntGuardsMore = append(entry.pooledSimpleIntGuardsMore, h)
+	}
+	sh.entries[tx] = entry
+	sh.mu.Unlock()
+}
+
+// attachTxJoinResultBuffers transfers ownership of joinRes's pooledMatchedIDs,
+// pooledMatchedRawDocs, and pooledIDChunks to the transaction's
+// post-commit/post-abort cleanup list so they stay valid through commit-time
+// RC delta-rebase execution and are returned to their pools strictly after
+// tx.Commit() / tx.Abort() completes.
 func attachTxJoinResultBuffers(tx *collections.Transaction, joinRes *multiDMLJoinResult) {
 	if joinRes == nil {
 		return
 	}
 	matchedH := joinRes.pooledMatchedIDs
+	rawDocsH := joinRes.pooledMatchedRawDocs
 	idChunks := joinRes.pooledIDChunks
 	joinRes.pooledMatchedIDs = nil
+	joinRes.pooledMatchedRawDocs = nil
 	joinRes.pooledIDChunks = nil
-	if tx == nil || (matchedH == nil && len(idChunks) == 0) {
+	if tx == nil || (matchedH == nil && rawDocsH == nil && len(idChunks) == 0) {
 		return
 	}
 	sh := &txUpdateOpsRegistry[txRegistryShardIdx(tx)]
@@ -1148,6 +1217,13 @@ func attachTxJoinResultBuffers(tx *collections.Transaction, joinRes *multiDMLJoi
 			entry.pooledMatchedIDs0 = matchedH
 		} else {
 			entry.pooledMatchedIDsMore = append(entry.pooledMatchedIDsMore, matchedH)
+		}
+	}
+	if rawDocsH != nil {
+		if entry.pooledMatchedIDs0 == nil {
+			entry.pooledMatchedIDs0 = rawDocsH
+		} else {
+			entry.pooledMatchedIDsMore = append(entry.pooledMatchedIDsMore, rawDocsH)
 		}
 	}
 	for _, c := range idChunks {
@@ -1207,6 +1283,15 @@ func releaseTxUpdateOpsLeases(tx *collections.Transaction) {
 	}
 	if len(entry.pooledIDChunksMore) > 0 {
 		putPooledIDChunks(entry.pooledIDChunksMore)
+	}
+	if entry.pooledSimpleIntGuards0 != nil {
+		putPooledSimpleIntGuards(entry.pooledSimpleIntGuards0)
+	}
+	for i, h := range entry.pooledSimpleIntGuardsMore {
+		if h != nil {
+			putPooledSimpleIntGuards(h)
+			entry.pooledSimpleIntGuardsMore[i] = nil
+		}
 	}
 }
 
@@ -6340,24 +6425,40 @@ func compileSimpleIntGuardsDirect(
 	maxMem int64,
 	joinUsedBytes int64,
 ) (string, string, []sqlSimpleIntGuard, bool) {
+	p, c, g, _, ok := compileSimpleIntGuardsDirectCore(rawGuard, targetQuals, targetColSet, joinedTbl, nTarget, meta, params, maxMem, joinUsedBytes, false)
+	return p, c, g, ok
+}
+
+func compileSimpleIntGuardsDirectCore(
+	rawGuard Expr,
+	targetQuals map[string]struct{},
+	targetColSet map[string]struct{},
+	joinedTbl *memTable,
+	nTarget int,
+	meta collections.CollectionMeta,
+	params []ParamValue,
+	maxMem int64,
+	joinUsedBytes int64,
+	usePool bool,
+) (string, string, []sqlSimpleIntGuard, *[]sqlSimpleIntGuard, bool) {
 	if rawGuard == nil || joinedTbl == nil || len(joinedTbl.rows) == 0 {
-		return "", "", nil, false
+		return "", "", nil, nil, false
 	}
 	effSchema := meta.Options.RowSchema
 	if effSchema == nil && meta.Options.DocumentConstraints != nil {
 		effSchema = docConstraintsEffectiveRowSchema(meta.Options.DocumentConstraints)
 	}
 	if effSchema == nil {
-		return "", "", nil, false
+		return "", "", nil, nil, false
 	}
 	be, isBin := rawGuard.(*BinaryExpr)
 	if !isBin || be == nil {
-		return "", "", nil, false
+		return "", "", nil, nil, false
 	}
 	switch be.Op {
 	case query.OpGte, query.OpGt, query.OpLte, query.OpLt, query.OpEq, query.OpNeq:
 	default:
-		return "", "", nil, false
+		return "", "", nil, nil, false
 	}
 
 	var rhsConst int64
@@ -6367,7 +6468,7 @@ func compileSimpleIntGuardsDirect(
 	} else if s, ok := resolveGuardFromIntSlot(be.Right, targetQuals, targetColSet, joinedTbl, nTarget); ok {
 		rhsSlot = s
 	} else {
-		return "", "", nil, false
+		return "", "", nil, nil, false
 	}
 
 	var colName string
@@ -6380,14 +6481,14 @@ func compileSimpleIntGuardsDirect(
 	} else {
 		lhsBin, lIsBin := be.Left.(*BinaryExpr)
 		if !lIsBin || lhsBin == nil || (lhsBin.Op != query.OpAdd && lhsBin.Op != query.OpSub) {
-			return "", "", nil, false
+			return "", "", nil, nil, false
 		}
 		if name, cok := matchSimpleIntGuardTargetCol(lhsBin.Left, targetQuals, targetColSet, effSchema); cok {
 			colName = name
 			if c, ok := extractSimpleIntGuardConst(lhsBin.Right, params); ok {
 				if lhsBin.Op == query.OpSub {
 					if c == math.MinInt64 {
-						return "", "", nil, false
+						return "", "", nil, nil, false
 					}
 					c = -c
 				}
@@ -6396,7 +6497,7 @@ func compileSimpleIntGuardsDirect(
 				addSlot = s
 				subAddend = lhsBin.Op == query.OpSub
 			} else {
-				return "", "", nil, false
+				return "", "", nil, nil, false
 			}
 		} else if lhsBin.Op == query.OpAdd {
 			if name, cok := matchSimpleIntGuardTargetCol(lhsBin.Right, targetQuals, targetColSet, effSchema); cok {
@@ -6406,13 +6507,13 @@ func compileSimpleIntGuardsDirect(
 				} else if s, ok := resolveGuardFromIntSlot(lhsBin.Left, targetQuals, targetColSet, joinedTbl, nTarget); ok {
 					addSlot = s
 				} else {
-					return "", "", nil, false
+					return "", "", nil, nil, false
 				}
 			} else {
-				return "", "", nil, false
+				return "", "", nil, nil, false
 			}
 		} else {
-			return "", "", nil, false
+			return "", "", nil, nil, false
 		}
 	}
 
@@ -6424,31 +6525,42 @@ func compileSimpleIntGuardsDirect(
 		joinUsedBytes = 0
 	}
 	if joinUsedBytes >= limit {
-		return "", "", nil, false
+		return "", "", nil, nil, false
 	}
 	const simpleIntGuardBytes int64 = 24
 	if int64(len(joinedTbl.rows)) > (limit-joinUsedBytes)/simpleIntGuardBytes {
-		return "", "", nil, false
+		return "", "", nil, nil, false
 	}
 
-	out := make([]sqlSimpleIntGuard, len(joinedTbl.rows))
+	var (
+		out      []sqlSimpleIntGuard
+		outPoolH *[]sqlSimpleIntGuard
+	)
+	if usePool {
+		out, outPoolH = getPooledSimpleIntGuards(len(joinedTbl.rows))
+	} else {
+		out = make([]sqlSimpleIntGuard, len(joinedTbl.rows))
+	}
 	for ri, row := range joinedTbl.rows {
 		rhs := rhsConst
 		if rhsSlot >= 0 {
 			if rhsSlot >= len(row) || row[rhsSlot].Kind != query.KindInt64 {
-				return "", "", nil, false
+				putPooledSimpleIntGuards(outPoolH)
+				return "", "", nil, nil, false
 			}
 			rhs = row[rhsSlot].I64
 		}
 		add := addConst
 		if addSlot >= 0 {
 			if addSlot >= len(row) || row[addSlot].Kind != query.KindInt64 {
-				return "", "", nil, false
+				putPooledSimpleIntGuards(outPoolH)
+				return "", "", nil, nil, false
 			}
 			v := row[addSlot].I64
 			if subAddend {
 				if v == math.MinInt64 {
-					return "", "", nil, false
+					putPooledSimpleIntGuards(outPoolH)
+					return "", "", nil, nil, false
 				}
 				v = -v
 			}
@@ -6456,7 +6568,7 @@ func compileSimpleIntGuardsDirect(
 		}
 		out[ri] = sqlSimpleIntGuard{op: be.Op, addend: add, rhs: rhs}
 	}
-	return escapeRowFieldProjectorPath(colName), colName, out, true
+	return escapeRowFieldProjectorPath(colName), colName, out, outPoolH, true
 }
 
 func compileSimpleIntGuardsForRows(perRow []Expr, targetQuals, targetColSet map[string]struct{}, meta collections.CollectionMeta, params []ParamValue) (string, string, []sqlSimpleIntGuard) {
@@ -6932,8 +7044,12 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 	propagateMatNotFound bool,
 ) ([]byte, bool, error) {
 	var dst []byte
-	if patchSlab != nil && s.format == collections.DocumentFormatTemplateV1 && s.col != nil {
-		dst = patchSlab.reserveDst(len(docBytes))
+	if patchSlab != nil {
+		if s.format == collections.DocumentFormatTemplateV1 && s.col != nil {
+			dst = patchSlab.reserveDst(len(docBytes))
+		} else if s.format == collections.DocumentFormatJSON {
+			dst = patchSlab.reserveDst(len(docBytes) + 32)
+		}
 	}
 	var (
 		repl               []byte
@@ -7037,6 +7153,10 @@ func (s *sqlRCRebaseBatchState) canConcurrentFlatJSONRebase() bool {
 }
 
 func (s *sqlRCRebaseBatchState) tryApplyCommitRebaseStateless(idx int, docBytes []byte) ([]byte, bool, bool, error) {
+	return s.tryApplyCommitRebaseStatelessInto(idx, docBytes, nil)
+}
+
+func (s *sqlRCRebaseBatchState) tryApplyCommitRebaseStatelessInto(idx int, docBytes, dst []byte) ([]byte, bool, bool, error) {
 	if s == nil || s.format != collections.DocumentFormatJSON || s.hasChecks || s.hasNarrowIntInc || s.hasDomainInc || rowSchemaHasGeneratedCols(s.schema) {
 		return nil, false, false, nil
 	}
@@ -7063,7 +7183,7 @@ func (s *sqlRCRebaseBatchState) tryApplyCommitRebaseStateless(idx int, docBytes 
 	if len(rowOps) != 1 {
 		return nil, false, false, nil
 	}
-	return tryFastFlatJSONGuardAndSingleIntInc(docBytes, guardCol, hasGuard, guard, rowOps[0])
+	return tryFastFlatJSONGuardAndSingleIntIncInto(dst, docBytes, guardCol, hasGuard, guard, rowOps[0])
 }
 
 func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]byte, bool, error) {
@@ -7525,6 +7645,7 @@ func execUpdateInTx(
 				}
 				if matched > 0 && batchState.canConcurrentFlatJSONRebase() {
 					tx.SetLastReadCommittedRebaseBatchConcurrentCommitFn(stmt.Table, batchState.tryApplyCommitRebaseStateless)
+					tx.SetLastReadCommittedRebaseBatchConcurrentCommitIntoFn(stmt.Table, batchState.tryApplyCommitRebaseStatelessInto)
 				}
 				affected = int64(matched)
 				sqlReadCommittedDeltaRebaseBatchHits.Add(1)
@@ -7769,7 +7890,16 @@ func execUpdateInTx(
 								fromCols[k] = struct{}{}
 							}
 							if _, guardConjuncts, okWithFrom := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, fromCols); okWithFrom && (knownUniqueValuesJoin || !hasDuplicateTargetIDs(joinRes.matchedIDs) || len(guardConjuncts) == 0) && (len(guardConjuncts) == 0 || len(joinRes.matchedIDs) > 0) {
-								var guardSpec *sqlRCGuardSpec
+								var (
+									guardSpec           *sqlRCGuardSpec
+									pooledSimpleGuardsH *[]sqlSimpleIntGuard
+									keepSimpleGuardsH   bool
+								)
+								defer func() {
+									if !keepSimpleGuardsH && pooledSimpleGuardsH != nil {
+										putPooledSimpleIntGuards(pooledSimpleGuardsH)
+									}
+								}()
 								guardOK := true
 								if len(guardConjuncts) > 0 && len(joinRes.matchedIDs) > 0 {
 									targetQuals := buildDMLTargetQuals(stmt.Table, stmt.Alias)
@@ -7806,10 +7936,11 @@ func execUpdateInTx(
 										// short-circuit/cast/div/mod evaluation order on FROM-bound guards.
 										guardOK = false
 									} else if joinRes.joinedTbl != nil && len(joinRes.joinedTbl.rows) == len(joinRes.matchedIDs) {
-										if sCol, sColName, sGuards, directOK := compileSimpleIntGuardsDirect(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, meta, guardSpec.params, qOpts.MaxMemoryBytes, joinUsedBytes); directOK {
+										if sCol, sColName, sGuards, sGuardsH, directOK := compileSimpleIntGuardsDirectCore(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, meta, guardSpec.params, qOpts.MaxMemoryBytes, joinUsedBytes, canAttachTxUpdateOpsLease(conn, tx)); directOK {
 											guardSpec.simpleIntCol = sCol
 											guardSpec.simpleIntColName = sColName
 											guardSpec.simpleIntGuards = sGuards
+											pooledSimpleGuardsH = sGuardsH
 										} else {
 											ownedBase, okBase := cloneGuardExprOwned(rawGuard)
 											if okBase && !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) && len(joinRes.matchedRawDocs) > 0 {
@@ -7936,10 +8067,16 @@ func execUpdateInTx(
 													attachTxUpdateOpsLease(tx, deltaLease)
 													keepDeltaLease = true
 												}
+												if pooledSimpleGuardsH != nil {
+													attachTxSimpleIntGuards(tx, pooledSimpleGuardsH)
+													keepSimpleGuardsH = true
+												}
 												attachTxJoinResultBuffers(tx, joinRes)
 											} else {
 												joinRes.pooledMatchedIDs = nil
+												joinRes.pooledMatchedRawDocs = nil
 												joinRes.pooledIDChunks = nil
+												keepSimpleGuardsH = true
 											}
 											affected, err := stageDeltaRebasesWithDocs(stageIDs, stageRawDocs, nil, stageOps, guardSpec)
 											if err == nil {
@@ -8038,6 +8175,7 @@ func execUpdateInTx(
 										// pool so the local defer never frees buffers owned by
 										// batchState.targetIDs / rebaseFn.
 										joinRes.pooledMatchedIDs = nil
+										joinRes.pooledMatchedRawDocs = nil
 										joinRes.pooledIDChunks = nil
 									}
 									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps, nil)
@@ -8905,7 +9043,7 @@ func patchDocBytesForTxWithMatProjIntoCore(
 		}
 		return reencoded, nil, true, allIncVerified, nil
 	default:
-		b, chg, notNullIncVerified, err := patchJSONDocumentVerified(current, ops)
+		b, chg, notNullIncVerified, err := patchJSONDocumentVerifiedInto(dst, current, ops)
 		return b, nil, chg, notNullIncVerified, err
 	}
 }

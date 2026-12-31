@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
@@ -1838,6 +1839,21 @@ func patchJSONDocumentVerified(current []byte, ops []compiledUpdateOp) ([]byte, 
 	return patchJSONDocumentWithDomainChecksVerified(context.Background(), current, ops, nil)
 }
 
+func byteSlicesOverlap(a, b []byte) bool {
+	if cap(a) == 0 || cap(b) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(unsafe.SliceData(a)))
+	bStart := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	aEnd := aStart + uintptr(cap(a))
+	bEnd := bStart + uintptr(cap(b))
+	return aStart < bEnd && bStart < aEnd
+}
+
+func patchJSONDocumentVerifiedInto(dst, current []byte, ops []compiledUpdateOp) ([]byte, bool, bool, error) {
+	return patchJSONDocumentWithDomainChecksVerifiedInto(dst, context.Background(), current, ops, nil)
+}
+
 type flatJSONField struct {
 	ks, ke int
 	vs, ve int
@@ -2255,6 +2271,17 @@ func tryFastFlatJSONGuardAndSingleIntInc(
 	guard sqlSimpleIntGuard,
 	op compiledUpdateOp,
 ) ([]byte, bool, bool, error) {
+	return tryFastFlatJSONGuardAndSingleIntIncInto(nil, current, guardCol, hasGuard, guard, op)
+}
+
+func tryFastFlatJSONGuardAndSingleIntIncInto(
+	dst []byte,
+	current []byte,
+	guardCol string,
+	hasGuard bool,
+	guard sqlSimpleIntGuard,
+	op compiledUpdateOp,
+) ([]byte, bool, bool, error) {
 	if op.Kind != updateOpInc || op.IsFloat || op.IsUint || op.DefaultCol != nil || op.RowCol == nil {
 		return nil, false, false, nil
 	}
@@ -2342,7 +2369,13 @@ func tryFastFlatJSONGuardAndSingleIntInc(
 	}
 	var numBuf [24]byte
 	enc := strconv.AppendInt(numBuf[:0], next, 10)
-	out := make([]byte, len(current)-(opVe-opVs)+len(enc))
+	outLen := len(current) - (opVe - opVs) + len(enc)
+	var out []byte
+	if cap(dst) >= outLen && !byteSlicesOverlap(dst[:outLen], current) {
+		out = dst[:outLen:outLen]
+	} else {
+		out = make([]byte, outLen)
+	}
 	n := copy(out, current[:opVs])
 	n += copy(out[n:], enc)
 	copy(out[n:], current[opVe:])
@@ -2350,6 +2383,10 @@ func tryFastFlatJSONGuardAndSingleIntInc(
 }
 
 func trySpliceFlatJSONFieldsVerified(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool, bool) {
+	return trySpliceFlatJSONFieldsVerifiedInto(nil, current, fields, ops)
+}
+
+func trySpliceFlatJSONFieldsVerifiedInto(dst, current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool, bool) {
 	if !canSpliceFlatJSONOps(ops) || len(fields) > 32 {
 		return nil, false, false, false
 	}
@@ -2458,7 +2495,12 @@ func trySpliceFlatJSONFieldsVerified(current []byte, fields []flatJSONField, ops
 			}
 		}
 	}
-	out := make([]byte, 0, outLen)
+	var out []byte
+	if cap(dst) >= outLen && !byteSlicesOverlap(dst[:outLen], current) {
+		out = dst[:0:outLen]
+	} else {
+		out = make([]byte, 0, outLen)
+	}
 	out = append(out, '{')
 	for fi, f := range fields {
 		if fi > 0 {
@@ -2499,7 +2541,7 @@ func trySpliceFlatJSONFieldsVerified(current []byte, fields []flatJSONField, ops
 		}
 	}
 	out = append(out, '}')
-	return out, !bytes.Equal(current, out), notNullIncVerified, true
+	return out[:len(out):len(out)], !bytes.Equal(current, out), notNullIncVerified, true
 }
 
 func buildFlatJSONMap(current []byte, fields []flatJSONField) map[string]any {
@@ -2529,10 +2571,14 @@ func patchJSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops 
 }
 
 func patchJSONDocumentWithDomainChecksVerified(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, bool, error) {
+	return patchJSONDocumentWithDomainChecksVerifiedInto(nil, ctx, current, ops, domChecks)
+}
+
+func patchJSONDocumentWithDomainChecksVerifiedInto(dst []byte, ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, bool, error) {
 	var fieldBuf [32]flatJSONField
 	if fields, ok := scanFlatJSONFields(current, fieldBuf[:]); ok {
 		if len(domChecks) == 0 {
-			if out, changed, notNullIncVerified, handled := trySpliceFlatJSONFieldsVerified(current, fields, ops); handled {
+			if out, changed, notNullIncVerified, handled := trySpliceFlatJSONFieldsVerifiedInto(dst, current, fields, ops); handled {
 				return out, changed, notNullIncVerified, nil
 			}
 		}
@@ -7305,17 +7351,18 @@ func putPooledMatchedIDs(h *[][]byte) {
 }
 
 type multiDMLJoinResult struct {
-	ec               *extendedExecCtx
-	curScope         *outerScope
-	joinedTbl        *memTable
-	fromTbl          *memTable
-	targetTable      string
-	nTarget          int
-	matchedIDs       [][]byte
-	matchedRawDocs   [][]byte
-	pooledMatchedIDs *[][]byte
-	pooledIDChunks   []*[]byte
-	usedPKFastPath   bool
+	ec                   *extendedExecCtx
+	curScope             *outerScope
+	joinedTbl            *memTable
+	fromTbl              *memTable
+	targetTable          string
+	nTarget              int
+	matchedIDs           [][]byte
+	matchedRawDocs       [][]byte
+	pooledMatchedIDs     *[][]byte
+	pooledMatchedRawDocs *[][]byte
+	pooledIDChunks       []*[]byte
+	usedPKFastPath       bool
 }
 
 func (r *multiDMLJoinResult) releaseJoinedSlab() {
@@ -7325,17 +7372,26 @@ func (r *multiDMLJoinResult) releaseJoinedSlab() {
 	r.joinedTbl.releaseOwnedSlab()
 }
 
-// releaseMatchedIDs clears and returns any pooled matchedIDs slice owned by
-// this join result. Callers MUST invoke this only after all references to
-// r.matchedIDs are unreachable (NEVER inside evalMultiUpdateOpsCore).
+// releaseMatchedIDs clears and returns any pooled matchedIDs and matchedRawDocs
+// slices owned by this join result. Callers MUST invoke this only after all
+// references to r.matchedIDs / r.matchedRawDocs are unreachable (NEVER inside
+// evalMultiUpdateOpsCore).
 func (r *multiDMLJoinResult) releaseMatchedIDs() {
-	if r == nil || r.pooledMatchedIDs == nil {
+	if r == nil {
 		return
 	}
-	h := r.pooledMatchedIDs
-	r.pooledMatchedIDs = nil
-	r.matchedIDs = nil
-	putPooledMatchedIDs(h)
+	if r.pooledMatchedIDs != nil {
+		h := r.pooledMatchedIDs
+		r.pooledMatchedIDs = nil
+		r.matchedIDs = nil
+		putPooledMatchedIDs(h)
+	}
+	if r.pooledMatchedRawDocs != nil {
+		h := r.pooledMatchedRawDocs
+		r.pooledMatchedRawDocs = nil
+		r.matchedRawDocs = nil
+		putPooledMatchedIDs(h)
+	}
 }
 
 // releaseIDChunks returns any pooled byte chunks transferred from targetTbl.
@@ -7852,16 +7908,24 @@ func evalMultiDMLJoin(
 	omitDoc := multiDMLOmitDocFromCtx(ctx)
 	captureRawDocs := targetTbl != nil && len(targetTbl.rawDocs) == len(targetTbl.rows) && len(targetTbl.rows) > 0
 	var (
-		matchedIDs       [][]byte
-		matchedRawDocs   [][]byte
-		pooledMatchedIDs *[][]byte
+		matchedIDs           [][]byte
+		matchedRawDocs       [][]byte
+		pooledMatchedIDs     *[][]byte
+		pooledMatchedRawDocs *[][]byte
 	)
 	if captureRawDocs {
-		matchedRawDocs = make([][]byte, 0, len(targetTbl.rows))
+		if omitDoc {
+			matchedRawDocs, pooledMatchedRawDocs = getPooledMatchedIDs(len(targetTbl.rows))
+		} else {
+			matchedRawDocs = make([][]byte, 0, len(targetTbl.rows))
+		}
 	}
 	defer func() {
 		if pooledMatchedIDs != nil {
 			putPooledMatchedIDs(pooledMatchedIDs)
+		}
+		if pooledMatchedRawDocs != nil {
+			putPooledMatchedIDs(pooledMatchedRawDocs)
 		}
 	}()
 	if whereCE == nil && len(targetTbl.rows) > 0 {
@@ -8198,22 +8262,27 @@ func evalMultiDMLJoin(
 		matchedIDs = nil
 	}
 
+	var resPooledMatchedRawDocs *[][]byte
 	if len(matchedIDs) == 0 || len(matchedRawDocs) != len(matchedIDs) {
 		matchedRawDocs = nil
+	} else {
+		resPooledMatchedRawDocs = pooledMatchedRawDocs
+		pooledMatchedRawDocs = nil
 	}
 
 	return &multiDMLJoinResult{
-		ec:               ec,
-		curScope:         curScope,
-		joinedTbl:        joinedTbl,
-		fromTbl:          fromTbl,
-		targetTable:      targetTable,
-		nTarget:          nTarget,
-		matchedIDs:       matchedIDs,
-		matchedRawDocs:   matchedRawDocs,
-		pooledMatchedIDs: resPooledMatchedIDs,
-		pooledIDChunks:   transferredIDChunks,
-		usedPKFastPath:   usePKFast,
+		ec:                   ec,
+		curScope:             curScope,
+		joinedTbl:            joinedTbl,
+		fromTbl:              fromTbl,
+		targetTable:          targetTable,
+		nTarget:              nTarget,
+		matchedIDs:           matchedIDs,
+		matchedRawDocs:       matchedRawDocs,
+		pooledMatchedIDs:     resPooledMatchedIDs,
+		pooledMatchedRawDocs: resPooledMatchedRawDocs,
+		pooledIDChunks:       transferredIDChunks,
+		usedPKFastPath:       usePKFast,
 	}, nil
 }
 

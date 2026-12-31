@@ -9,8 +9,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-
-	"treedb.dev/internal/typedcolumn"
 )
 
 // ColumnStringDictScanOptions controls ScanColumnStringDictionariesParallel.
@@ -353,7 +351,6 @@ func (c *Collection) ScanColumnStringDictionariesParallel(
 					if pview.sectionScoped {
 						var hk columnPartHeaderCacheKey
 						var hasHK bool
-						var hdrImg typedcolumn.ColumnPartImage
 						if metaCacheable {
 							hk, hasHK = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
 							if hasHK && columnAssetVerifiedSectionCacheContains(rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
@@ -363,8 +360,7 @@ func (c *Collection) ScanColumnStringDictionariesParallel(
 							}
 						}
 						if lc == nil {
-							var parseErr error
-							hdrImg, parseErr = typedcolumn.ParseColumnPartImage(raw)
+							hdrImg, _, parseErr := lookupOrParseColumnPartImageInCache(nil, "", task.typedRef.Ref, raw)
 							if parseErr != nil {
 								setErr(fmt.Errorf("collections: dict-only scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, parseErr))
 								return false
@@ -432,7 +428,7 @@ func (c *Collection) ScanColumnStringDictionariesParallel(
 					return false
 				}
 				col := part.columnByIndex(colIdx)
-				if col.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+				if !typedColumnAdapterFusedStringDictionaryColumn(*col) {
 					setErr(fmt.Errorf("%w: part generation=%d column %q physical type=%s is not dictionary-encoded", ErrColumnQueryPlanUnsupported, task.typedRef.Ref.Generation, resolvedName, col.Definition.Type))
 					return false
 				}

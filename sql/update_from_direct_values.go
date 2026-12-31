@@ -165,7 +165,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 	fromCols := make(map[string]struct{}, nFromCols*2)
 	fromColSlot := make(map[string]int, nFromCols*2)
 	for i, cn := range stmt.From.ColumnAliases {
-		if cn == "" {
+		if cn == "" || strings.IndexByte(cn, '.') >= 0 {
 			return 0, false, nil
 		}
 		// Reject duplicate aliases (including case-insensitive duplicates).

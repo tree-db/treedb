@@ -380,3 +380,64 @@ func TestW40_1_ParallelBatchAndConcurrentRCRebaseRace(t *testing.T) {
 		t.Fatalf("parallel verify got (count=%d, sum=%d), want (%d, %d)", cnt, sum, nRows, nRows*workers)
 	}
 }
+
+func TestW40_1_DottedValuesAliasFailsClosed(t *testing.T) {
+	// Directly verify the fast path fails closed on dotted VALUES column aliases.
+	for _, alias := range []string{"x.y", "v.a"} {
+		_, handled, err := tryExecDirectValuesIntDeltaRebaseUpdate(
+			context.Background(),
+			nil,
+			nil,
+			&collections.Transaction{},
+			&collections.Collection{},
+			collections.CollectionMeta{},
+			collections.DocumentFormatJSON,
+			&collections.RowSchema{},
+			collections.RowColumnDef{Name: "id", Type: collections.RowColInt64},
+			[]string{"id", "b"},
+			&UpdateStmt{
+				Table:       "w40_dot",
+				Assignments: []Assignment{{Column: "b"}},
+				From: &TableRef{
+					Alias:         "v",
+					ColumnAliases: []string{"id", alias},
+					Subquery:      &SelectStmt{Values: [][]Expr{{&LiteralExpr{}, &LiteralExpr{}}}},
+				},
+			},
+			nil,
+			query.QueryOptions{},
+			nil,
+		)
+		if err != nil || handled {
+			t.Fatalf("alias %q: got (handled=%v, err=%v), want (false, nil)", alias, handled, err)
+		}
+	}
+
+	ctx := context.Background()
+	_, _, _, db := w10_4_openNativeCOWDB(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w40_dot (id BIGINT PRIMARY KEY, b BIGINT NOT NULL)`); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w40_dot (id, b) VALUES (1, 10), (2, 20)`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	// Dotted alias "v.a" must NOT overwrite qualified ref v.a (slot 1).
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE w40_dot SET b = b + v.a FROM (VALUES (1, 5, 99)) AS v(id, a, "v.a") WHERE w40_dot.id = v.id`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("update with dotted second alias: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	var got int64
+	if err := db.QueryRowContext(ctx, `SELECT b FROM w40_dot WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("select: %v", err)
+	}
+	if got != 15 {
+		t.Fatalf("got b=%d, want 15 (v.a must bind slot 1, not dotted alias \"v.a\" slot 2)", got)
+	}
+}

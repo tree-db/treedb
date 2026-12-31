@@ -28,10 +28,6 @@ const (
 	// large outlier blocks are never pinned indefinitely in sync.Pool.
 	rowFetchScratchMaxIntCap = 1 << 16 // 64K elements (~512 KiB int64)
 
-	// rowFetchRawScratchMaxCap bounds pooled raw part read scratch buffers when
-	// falling back to non-mmap reads (e.g. Verify or encrypted/remote parts).
-	rowFetchRawScratchMaxCap = 4 << 20 // 4 MiB
-
 	// rowFetchSchemaCacheMaxEntries bounds the read-only cache of precomputed
 	// projected schema contexts and field lookup maps for FetchProjectedColumnRows.
 	rowFetchSchemaCacheMaxEntries = 32
@@ -208,29 +204,6 @@ func releaseRowFetchDecodeScratch(s *rowFetchDecodeScratch) {
 	s.batch.zcPartColEntries = nil
 	s.batch.zcAlwaysTrueBuf = nil
 	rowFetchDecodeScratchPool.Put(s)
-}
-
-var rowFetchRawScratchPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0)
-		return &buf
-	},
-}
-
-func acquireRowFetchRawScratch() *[]byte {
-	return rowFetchRawScratchPool.Get().(*[]byte)
-}
-
-func releaseRowFetchRawScratch(bp *[]byte) {
-	if bp == nil {
-		return
-	}
-	if cap(*bp) > rowFetchRawScratchMaxCap {
-		*bp = nil
-	} else {
-		*bp = (*bp)[:0]
-	}
-	rowFetchRawScratchPool.Put(bp)
 }
 
 // rowFetchDictResolver provides thread-safe, per-part dictionary resolution
@@ -535,7 +508,7 @@ func (r *rowFetchDictResolver) resolveColumnCodesToStrings(
 	}
 	if cd != nil || len(col.DictionaryValuesByCode) > 0 {
 		lookup := func(code int64) (string, bool) {
-			if code < 0 {
+			if code < 0 || code > math.MaxInt {
 				return "", false
 			}
 			if cd != nil {
@@ -720,7 +693,7 @@ func (r *rowFetchDictResolver) resolveColumnCodesToStrings(
 			continue
 		}
 		code := codes[k]
-		if code >= 0 {
+		if code >= 0 && code <= math.MaxInt {
 			if s, ok := decodedDict.valueAt(int(code)); ok {
 				if err := chargeMem(int64(len(s))); err != nil {
 					return nil, nil, false, err
@@ -1075,7 +1048,7 @@ func (c *Collection) FetchProjectedColumnRows(
 		return nil
 	}
 
-	processRequest := func(reqIdx int, rc *columnPhysicalAssetReadCache, rawScratch *[]byte, reusePart *typedColumnAdapterPart) bool {
+	processRequest := func(reqIdx int, rc *columnPhysicalAssetReadCache, reusePart *typedColumnAdapterPart) bool {
 		if cancelFlag.Load() || ctx.Err() != nil {
 			if ctx.Err() != nil {
 				setErr(ctx.Err())
@@ -1159,12 +1132,11 @@ func (c *Collection) FetchProjectedColumnRows(
 			}
 		} else {
 			var err error
-			raw, err = rc.read(typedRef.Ref, *rawScratch)
+			raw, err = rc.read(typedRef.Ref, nil)
 			if err != nil {
 				setErr(fmt.Errorf("collections: targeted row fetch read generation=%d part_id=%d: %w", req.Generation, req.PartID, err))
 				return false
 			}
-			*rawScratch = raw
 		}
 
 		parsed, err := typedColumnAdapterParseProjectedPartMetadataCachedWithSchema(
@@ -1339,11 +1311,9 @@ func (c *Collection) FetchProjectedColumnRows(
 		}
 		rc.returnViews = true
 		defer func() { _ = rc.close() }()
-		rawScratchPtr := acquireRowFetchRawScratch()
-		defer releaseRowFetchRawScratch(rawScratchPtr)
 		var reusePart typedColumnAdapterPart
 		for reqIdx := range requests {
-			if !processRequest(reqIdx, &rc, rawScratchPtr, &reusePart) {
+			if !processRequest(reqIdx, &rc, &reusePart) {
 				break
 			}
 		}
@@ -1361,8 +1331,6 @@ func (c *Collection) FetchProjectedColumnRows(
 				}
 				rc.returnViews = true
 				defer func() { _ = rc.close() }()
-				rawScratchPtr := acquireRowFetchRawScratch()
-				defer releaseRowFetchRawScratch(rawScratchPtr)
 				var reusePart typedColumnAdapterPart
 				for {
 					if cancelFlag.Load() || ctx.Err() != nil {
@@ -1375,7 +1343,7 @@ func (c *Collection) FetchProjectedColumnRows(
 					if reqIdx >= len(requests) {
 						return
 					}
-					if !processRequest(reqIdx, &rc, rawScratchPtr, &reusePart) {
+					if !processRequest(reqIdx, &rc, &reusePart) {
 						return
 					}
 				}

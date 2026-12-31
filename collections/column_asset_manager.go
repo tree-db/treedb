@@ -3707,7 +3707,7 @@ type columnPhysicalAssetReadCache struct {
 	cipherBound            bool
 	fileID                 uint32
 	file                   *columnPhysicalAssetSegmentReader
-	inlineFiles            [columnPhysicalAssetInlineReaderSlots]columnPhysicalAssetInlineReader
+	inlineFiles            *[columnPhysicalAssetInlineReaderSlots]columnPhysicalAssetInlineReader
 	files                  map[uint32]*columnPhysicalAssetSegmentReader
 	filesPeakLen           int
 	scratch                []byte
@@ -3981,20 +3981,22 @@ func (c *columnPhysicalAssetReadCache) close() error {
 		}
 		c.scratch = nil
 	}
-	for i := range c.inlineFiles {
-		if !c.inlineFiles[i].used {
-			continue
+	if c.inlineFiles != nil {
+		for i := range c.inlineFiles {
+			if !c.inlineFiles[i].used {
+				continue
+			}
+			if c.file == &c.inlineFiles[i].r {
+				c.file = nil
+			}
+			hadFile := c.inlineFiles[i].r.file != nil || c.inlineFiles[i].r.poolLease != nil
+			if err := c.inlineFiles[i].r.close(); err != nil && closeErr == nil {
+				closeErr = err
+			} else if err == nil && hadFile {
+				c.fileCloses++
+			}
+			c.inlineFiles[i] = columnPhysicalAssetInlineReader{}
 		}
-		if c.file == &c.inlineFiles[i].r {
-			c.file = nil
-		}
-		hadFile := c.inlineFiles[i].r.file != nil || c.inlineFiles[i].r.poolLease != nil
-		if err := c.inlineFiles[i].r.close(); err != nil && closeErr == nil {
-			closeErr = err
-		} else if err == nil && hadFile {
-			c.fileCloses++
-		}
-		c.inlineFiles[i] = columnPhysicalAssetInlineReader{}
 	}
 	if c.file != nil {
 		hadFile := c.file.file != nil || c.file.poolLease != nil
@@ -4672,12 +4674,14 @@ func (c *columnPhysicalAssetReadCache) isRemoteRef(ref ColumnAssetRef) bool {
 	if c.file != nil && c.fileID == ref.FileID {
 		return c.file.remoteLease != nil && len(c.file.mmap) == 0
 	}
-	for i := range c.inlineFiles {
-		if !c.inlineFiles[i].used {
-			break
-		}
-		if c.inlineFiles[i].id == ref.FileID {
-			return c.inlineFiles[i].r.remoteLease != nil && len(c.inlineFiles[i].r.mmap) == 0
+	if c.inlineFiles != nil {
+		for i := range c.inlineFiles {
+			if !c.inlineFiles[i].used {
+				break
+			}
+			if c.inlineFiles[i].id == ref.FileID {
+				return c.inlineFiles[i].r.remoteLease != nil && len(c.inlineFiles[i].r.mmap) == 0
+			}
 		}
 	}
 	if c.files != nil {
@@ -4710,16 +4714,18 @@ func (c *columnPhysicalAssetReadCache) fileForRef(ref ColumnAssetRef) (*columnPh
 		}
 		return c.file, nil
 	}
-	for i := range c.inlineFiles {
-		if !c.inlineFiles[i].used {
-			break
-		}
-		if c.inlineFiles[i].id == ref.FileID {
-			c.hits++
-			if c.resourceManager != nil {
-				c.resourceManager.RecordHit()
+	if c.inlineFiles != nil {
+		for i := range c.inlineFiles {
+			if !c.inlineFiles[i].used {
+				break
 			}
-			return &c.inlineFiles[i].r, nil
+			if c.inlineFiles[i].id == ref.FileID {
+				c.hits++
+				if c.resourceManager != nil {
+					c.resourceManager.RecordHit()
+				}
+				return &c.inlineFiles[i].r, nil
+			}
 		}
 	}
 	if c.files != nil {
@@ -4778,6 +4784,9 @@ func (c *columnPhysicalAssetReadCache) fileForRef(ref ColumnAssetRef) (*columnPh
 				}
 			}
 		}
+	}
+	if c.inlineFiles == nil {
+		c.inlineFiles = new([columnPhysicalAssetInlineReaderSlots]columnPhysicalAssetInlineReader)
 	}
 	for i := range c.inlineFiles {
 		if !c.inlineFiles[i].used {

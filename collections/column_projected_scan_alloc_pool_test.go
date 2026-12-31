@@ -233,6 +233,65 @@ func TestProjectedScanSchemaBundleCache_ReuseSchemaEvolutionDDLAndCollisionSafet
 		}
 	}
 
+	// Byte-budget eviction and oversized-schema non-retention:
+	// 1) A single oversized schema (> maxProjectedScanSchemaShardRetainedBytes) must be
+	//    returned to the caller without poisoning shard.entries or shard.latest.
+	// 2) Multiple wide schemas in the same shard must keep shard.retainedBytes <= budget.
+	wideCols := make([]ColumnStoreColumn, 2400)
+	for i := range wideCols {
+		n := fmt.Sprintf("oversized_schema_col_%04d", i)
+		wideCols[i] = ColumnStoreColumn{Name: n, Path: n, ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart}
+	}
+	oversizedCfg := ColumnStoreConfig{
+		Enabled:    true,
+		Columns:    wideCols,
+		SchemaHash: 0x1234_0000,
+	}
+	oversizedBundle := lookupOrBuildProjectedScanSchemaBundle(&oversizedCfg)
+	if oversizedBundle.estimatedBytes <= maxProjectedScanSchemaShardRetainedBytes {
+		t.Fatalf("expected oversized bundle (%d B) > %d B", oversizedBundle.estimatedBytes, maxProjectedScanSchemaShardRetainedBytes)
+	}
+	oversizedShardIdx := (oversizedCfg.SchemaHash ^ (oversizedCfg.SchemaHash >> 32) ^ uint64(len(oversizedCfg.Columns))) & (projectedScanSchemaCacheShardCount - 1)
+	oversizedShard := &globalProjectedScanSchemaCache.shards[oversizedShardIdx]
+	if oversizedShard.latest.Load() == oversizedBundle {
+		t.Fatalf("oversized schema bundle must not be retained in shard.latest")
+	}
+	oversizedShard.mu.RLock()
+	_, inShardMap := oversizedShard.entries[oversizedBundle.key]
+	oversizedShard.mu.RUnlock()
+	if inShardMap {
+		t.Fatalf("oversized schema bundle must not be retained in shard.entries")
+	}
+
+	medColsBase := make([]ColumnStoreColumn, 450)
+	for i := range medColsBase {
+		n := fmt.Sprintf("med_col_%04d", i)
+		medColsBase[i] = ColumnStoreColumn{Name: n, Path: n, ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart}
+	}
+	for k := 0; k < 8; k++ {
+		colsCopy := make([]ColumnStoreColumn, len(medColsBase))
+		copy(colsCopy, medColsBase)
+		colsCopy[0].Name = fmt.Sprintf("med_head_%d", k)
+		colsCopy[0].Path = colsCopy[0].Name
+		mc := ColumnStoreConfig{
+			Enabled:    true,
+			Columns:    colsCopy,
+			SchemaHash: uint64(len(colsCopy)) + uint64(k*projectedScanSchemaCacheShardCount),
+		}
+		mb := lookupOrBuildProjectedScanSchemaBundle(&mc)
+		if _, ok := mb.fieldByName[colsCopy[0].Name]; !ok {
+			t.Fatalf("medium budget test k=%d missing head col", k)
+		}
+		sIdx := (mc.SchemaHash ^ (mc.SchemaHash >> 32) ^ uint64(len(mc.Columns))) & (projectedScanSchemaCacheShardCount - 1)
+		sh := &globalProjectedScanSchemaCache.shards[sIdx]
+		sh.mu.RLock()
+		rb := sh.retainedBytes
+		sh.mu.RUnlock()
+		if rb < 0 || rb > maxProjectedScanSchemaShardRetainedBytes {
+			t.Fatalf("shard %d retainedBytes=%d out of bounds [0, %d]", sIdx, rb, maxProjectedScanSchemaShardRetainedBytes)
+		}
+	}
+
 	// End-to-end live schema evolution via ReconcileColumnSidecars: pre-evolution
 	// scan warms cache, DDL adds evolved columns, post-DDL scan immediately
 	// resolves newly added columns across both pre-evolution and post-evolution parts!
@@ -476,6 +535,55 @@ func TestColumnPhysicalAssetReadCache_InlineSlotsAndMultiSegmentOverflow(t *test
 		retainedLarge := retainProjectedWorkerReadCache(&remoteRC)
 		if retainedLarge.files != nil || retainedLarge.filesPeakLen != 0 {
 			t.Fatalf("expected oversized remote overflow map (peak=%d) to be dropped, got files=%v peak=%d", wantOverflow, retainedLarge.files != nil, retainedLarge.filesPeakLen)
+		}
+	})
+
+	// Regression test for value-copying a populated columnPhysicalAssetReadCache
+	// (e.g., prepareColumnPhysicalQueryInView transferring readCache by value into
+	// ColumnPhysicalQueryRunner): reader pointer identity must remain intact on the
+	// copy and closing the copy must close each *os.File / mmap poolLease once with nil error.
+	t.Run("ValueCopiedPopulatedReadCachePreservesIdentityAndClosesCleanly", func(t *testing.T) {
+		for _, forceReadAt := range []bool{false, true} {
+			origRC, err := newColumnPhysicalAssetReadCacheForView(view, ColumnAssetReadIntegrityCachedVerify)
+			if err != nil {
+				t.Fatalf("newColumnPhysicalAssetReadCacheForView(forceReadAt=%v): %v", forceReadAt, err)
+			}
+			origRC.returnViews = !forceReadAt
+			origRC.forceReadAtFallback = forceReadAt
+			origRC.mmapPool = isolatedPool
+
+			for i := 0; i < 3; i++ {
+				if _, err := origRC.fileForRef(view.TypedColumnPartRefs[i].Ref); err != nil {
+					t.Fatalf("origRC.fileForRef(%d, forceReadAt=%v): %v", i, forceReadAt, err)
+				}
+			}
+			// Copy populated readCache by value (mirrors ColumnPhysicalQueryRunner{readCache: readCache}).
+			copiedRC := origRC
+			if copiedRC.inlineFiles == nil || copiedRC.file != &copiedRC.inlineFiles[0].r {
+				t.Fatalf("forceReadAt=%v: copiedRC.file %p != &copiedRC.inlineFiles[0].r %p", forceReadAt, copiedRC.file, &copiedRC.inlineFiles[0].r)
+			}
+			if err := copiedRC.close(); err != nil {
+				t.Fatalf("forceReadAt=%v: copiedRC.close() returned unexpected double-close error: %v", forceReadAt, err)
+			}
+			if copiedRC.file != nil || copiedRC.fileCloses != 3 {
+				t.Fatalf("forceReadAt=%v: after close file=%v fileCloses=%d want nil and 3", forceReadAt, copiedRC.file, copiedRC.fileCloses)
+			}
+		}
+
+		// Also exercise end-to-end PrepareColumnPhysicalQuery -> Close() on the multi-segment collection.
+		runner, err := col.PrepareColumnPhysicalQuery(ColumnPhysicalQueryRequest{
+			Kind:        ColumnPhysicalQueryGroupCount,
+			GroupColumn: "url",
+		})
+		if err != nil {
+			t.Fatalf("PrepareColumnPhysicalQuery: %v", err)
+		}
+		if _, err := runner.Run(); err != nil {
+			_ = runner.Close()
+			t.Fatalf("runner.Run: %v", err)
+		}
+		if err := runner.Close(); err != nil {
+			t.Fatalf("runner.Close: %v", err)
 		}
 	})
 

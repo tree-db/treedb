@@ -3934,6 +3934,7 @@ const (
 
 type projectedWorkerState struct {
 	rc                            columnPhysicalAssetReadCache
+	rcInlineFiles                 [columnPhysicalAssetInlineReaderSlots]columnPhysicalAssetInlineReader
 	rawScratch                    []byte
 	physScratch                   []byte
 	docIDArena                    []byte
@@ -4105,7 +4106,11 @@ func acquireProjectedWorkerState(
 	ws := projectedWorkerStatePool.Get().(*projectedWorkerState)
 	prevFiles := ws.rc.files
 	prevFilesPeak := ws.rc.filesPeakLen
+	clear(ws.rcInlineFiles[:])
 	ws.rc = rc
+	if ws.rc.inlineFiles == nil {
+		ws.rc.inlineFiles = &ws.rcInlineFiles
+	}
 	if len(prevFiles) == 0 && rc.files == nil {
 		ws.rc.files = prevFiles
 		ws.rc.filesPeakLen = prevFilesPeak
@@ -4178,6 +4183,7 @@ func releaseProjectedWorkerState(ws *projectedWorkerState) {
 		return
 	}
 	ws.rc = retainProjectedWorkerReadCache(&ws.rc)
+	clear(ws.rcInlineFiles[:])
 	ws.blockVerifier.resetForPool()
 	ws.payloadPrefetch.resetForPool()
 	// Never retain mmap views or scratch from read cache across queries.
@@ -6857,8 +6863,11 @@ func (p *projectedPayloadAdaptivePrefetcher) resetForPool() {
 }
 
 const (
-	projectedScanSchemaCacheShardCount    = 16
-	maxProjectedScanSchemaEntriesPerShard = 16
+	projectedScanSchemaCacheShardCount       = 16
+	maxProjectedScanSchemaEntriesPerShard    = 16
+	maxProjectedScanSchemaShardRetainedBytes = 2 << 20 // 2 MiB/shard (32 MiB max process-wide)
+	projectedScanSchemaBundleBaseBytes       = 512
+	projectedScanSchemaBundlePerColBytes     = 1024
 )
 
 type projectedScanSchemaCacheKey struct {
@@ -6872,10 +6881,11 @@ type projectedScanSchemaCacheKey struct {
 // a ColumnStoreConfig. Callers MUST NEVER mutate fields, fieldByName,
 // fieldByPath, ambiguousPath, or schemaCtx.
 type projectedScanSchemaBundle struct {
-	key           projectedScanSchemaCacheKey
-	sourceColumns []ColumnStoreColumn
-	fields        []TypedStorageField
-	fieldByName   map[string]TypedStorageField
+	key            projectedScanSchemaCacheKey
+	estimatedBytes int64
+	sourceColumns  []ColumnStoreColumn
+	fields         []TypedStorageField
+	fieldByName    map[string]TypedStorageField
 
 	schemaCtxOnce sync.Once
 	schemaCtx     *typedColumnAdapterProjectedSchemaContext
@@ -6887,9 +6897,10 @@ type projectedScanSchemaBundle struct {
 }
 
 type projectedScanSchemaCacheShard struct {
-	latest  atomic.Pointer[projectedScanSchemaBundle]
-	mu      sync.RWMutex
-	entries map[projectedScanSchemaCacheKey]*projectedScanSchemaBundle
+	latest        atomic.Pointer[projectedScanSchemaBundle]
+	mu            sync.RWMutex
+	entries       map[projectedScanSchemaCacheKey]*projectedScanSchemaBundle
+	retainedBytes int64
 }
 
 var globalProjectedScanSchemaCache struct {
@@ -6944,6 +6955,20 @@ func (b *projectedScanSchemaBundle) rlsFieldsByPath() (map[string]TypedStorageFi
 	return b.fieldByPath, b.ambiguousPath
 }
 
+func estimateProjectedScanSchemaBundleBytes(cols []ColumnStoreColumn, fields []TypedStorageField) int64 {
+	// Conservatively budget eager sourceColumns + fields + fieldByName AND lazy
+	// typedColumnAdapterProjectedSchemaContext + RLS fieldByPath/ambiguousPath maps.
+	n := max(len(cols), len(fields))
+	total := int64(projectedScanSchemaBundleBaseBytes) + int64(n)*projectedScanSchemaBundlePerColBytes
+	for i := range cols {
+		total += int64(len(cols[i].Name)+len(cols[i].Path)) * 3
+	}
+	for i := range fields {
+		total += int64(len(fields[i].Name)+len(fields[i].Path)) * 3
+	}
+	return total
+}
+
 func newProjectedScanSchemaBundle(cfg *ColumnStoreConfig, allowSchemaEvolution bool) *projectedScanSchemaBundle {
 	fields := columnStoreTypedColumnPartFields(*cfg)
 	fieldByName := make(map[string]TypedStorageField, len(fields)*2)
@@ -6963,9 +6988,10 @@ func newProjectedScanSchemaBundle(cfg *ColumnStoreConfig, allowSchemaEvolution b
 			colCount:             len(cfg.Columns),
 			allowSchemaEvolution: allowSchemaEvolution,
 		},
-		sourceColumns: sourceCols,
-		fields:        fields,
-		fieldByName:   fieldByName,
+		estimatedBytes: estimateProjectedScanSchemaBundleBytes(sourceCols, fields),
+		sourceColumns:  sourceCols,
+		fields:         fields,
+		fieldByName:    fieldByName,
 	}
 }
 
@@ -7005,12 +7031,28 @@ func lookupOrBuildProjectedScanSchemaBundle(cfg *ColumnStoreConfig) *projectedSc
 		return b
 	}
 	b := newProjectedScanSchemaBundle(cfg, allowSchemaEvolution)
-	if len(shard.entries) >= maxProjectedScanSchemaEntriesPerShard {
-		if _, exists := shard.entries[key]; !exists {
-			clear(shard.entries)
+	if b.estimatedBytes > maxProjectedScanSchemaShardRetainedBytes {
+		shard.mu.Unlock()
+		return b
+	}
+	if old, exists := shard.entries[key]; exists {
+		if old != nil {
+			shard.retainedBytes -= old.estimatedBytes
+		}
+		delete(shard.entries, key)
+	}
+	for len(shard.entries) >= maxProjectedScanSchemaEntriesPerShard ||
+		(len(shard.entries) > 0 && shard.retainedBytes+b.estimatedBytes > maxProjectedScanSchemaShardRetainedBytes) {
+		for victimKey, victim := range shard.entries {
+			if victim != nil {
+				shard.retainedBytes -= victim.estimatedBytes
+			}
+			delete(shard.entries, victimKey)
+			break
 		}
 	}
 	shard.entries[key] = b
+	shard.retainedBytes += b.estimatedBytes
 	shard.latest.Store(b)
 	shard.mu.Unlock()
 	return b

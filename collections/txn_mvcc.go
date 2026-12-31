@@ -12967,8 +12967,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		if len(replaceIDs) > 0 {
 			anyPhysicalMutation = true
-			if err := ntx.replaceBatchIntoNoResult(b.colName, replaceIDs, replaceDocs); err != nil {
-				return false, err
+			var replaceErr error
+			if swapState == nil && !forceKeepOldDoc && !validateOnly && !m.changeStreamEnabled() {
+				replaceErr = ntx.replaceExistingPrimaryBatchNoResult(b.colName, replaceIDs, replaceDocs)
+			} else {
+				replaceErr = ntx.replaceBatchIntoNoResult(b.colName, replaceIDs, replaceDocs)
+			}
+			if replaceErr != nil {
+				return false, replaceErr
 			}
 		}
 		if len(b.deleteIDs) > 0 {

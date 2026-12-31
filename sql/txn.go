@@ -5027,6 +5027,33 @@ func valuesHasDuplicateJoinKeys(
 	if used > limit {
 		return false, false
 	}
+	if pkCol.Type == collections.RowColInt64 {
+		seenI64 := make(map[int64]struct{}, len(fromRef.Subquery.Values))
+		allI64 := true
+		for _, row := range fromRef.Subquery.Values {
+			if colIdx >= len(row) || row[colIdx] == nil {
+				return false, false
+			}
+			v, err := evalDMLExpr(row[colIdx], params)
+			if err != nil {
+				return false, false
+			}
+			if v.IsNullOrMissing() {
+				continue
+			}
+			if v.Kind != query.KindInt64 {
+				allI64 = false
+				break
+			}
+			if _, dup := seenI64[v.I64]; dup {
+				return true, true
+			}
+			seenI64[v.I64] = struct{}{}
+		}
+		if allI64 {
+			return false, true
+		}
+	}
 	seen := make(map[string]struct{}, len(fromRef.Subquery.Values))
 	var pkBuf [16]byte
 	for _, row := range fromRef.Subquery.Values {
@@ -6192,6 +6219,169 @@ func extractSimpleIntGuardExpr(e Expr, targetQuals, targetColSet map[string]stru
 	return "", sqlSimpleIntGuard{}, false
 }
 
+func resolveGuardFromIntSlot(
+	e Expr,
+	targetQuals map[string]struct{},
+	targetColSet map[string]struct{},
+	joinedTbl *memTable,
+	nTarget int,
+) (int, bool) {
+	id, ok := e.(*IdentExpr)
+	if !ok || id == nil || joinedTbl == nil {
+		return -1, false
+	}
+	var key string
+	switch len(id.Parts) {
+	case 1:
+		if _, isT := targetColSet[id.Parts[0]]; isT {
+			return -1, false
+		}
+		key = id.Parts[0]
+	case 2:
+		if _, isT := targetQuals[id.Parts[0]]; isT {
+			return -1, false
+		}
+		key = id.Parts[0] + "." + id.Parts[1]
+	default:
+		return -1, false
+	}
+	idx, ok := joinedTbl.colIndex[key]
+	if !ok || idx < nTarget {
+		return -1, false
+	}
+	return idx, true
+}
+
+func compileSimpleIntGuardsDirect(
+	rawGuard Expr,
+	targetQuals map[string]struct{},
+	targetColSet map[string]struct{},
+	joinedTbl *memTable,
+	nTarget int,
+	meta collections.CollectionMeta,
+	params []ParamValue,
+	maxMem int64,
+	joinUsedBytes int64,
+) (string, string, []sqlSimpleIntGuard, bool) {
+	if rawGuard == nil || joinedTbl == nil || len(joinedTbl.rows) == 0 {
+		return "", "", nil, false
+	}
+	effSchema := meta.Options.RowSchema
+	if effSchema == nil && meta.Options.DocumentConstraints != nil {
+		effSchema = docConstraintsEffectiveRowSchema(meta.Options.DocumentConstraints)
+	}
+	if effSchema == nil {
+		return "", "", nil, false
+	}
+	be, isBin := rawGuard.(*BinaryExpr)
+	if !isBin || be == nil {
+		return "", "", nil, false
+	}
+	switch be.Op {
+	case query.OpGte, query.OpGt, query.OpLte, query.OpLt, query.OpEq, query.OpNeq:
+	default:
+		return "", "", nil, false
+	}
+
+	var rhsConst int64
+	rhsSlot := -1
+	if c, ok := extractSimpleIntGuardConst(be.Right, params); ok {
+		rhsConst = c
+	} else if s, ok := resolveGuardFromIntSlot(be.Right, targetQuals, targetColSet, joinedTbl, nTarget); ok {
+		rhsSlot = s
+	} else {
+		return "", "", nil, false
+	}
+
+	var colName string
+	addSlot := -1
+	var addConst int64
+	subAddend := false
+
+	if name, cok := matchSimpleIntGuardTargetCol(be.Left, targetQuals, targetColSet, effSchema); cok {
+		colName = name
+	} else {
+		lhsBin, lIsBin := be.Left.(*BinaryExpr)
+		if !lIsBin || lhsBin == nil || (lhsBin.Op != query.OpAdd && lhsBin.Op != query.OpSub) {
+			return "", "", nil, false
+		}
+		if name, cok := matchSimpleIntGuardTargetCol(lhsBin.Left, targetQuals, targetColSet, effSchema); cok {
+			colName = name
+			if c, ok := extractSimpleIntGuardConst(lhsBin.Right, params); ok {
+				if lhsBin.Op == query.OpSub {
+					if c == math.MinInt64 {
+						return "", "", nil, false
+					}
+					c = -c
+				}
+				addConst = c
+			} else if s, ok := resolveGuardFromIntSlot(lhsBin.Right, targetQuals, targetColSet, joinedTbl, nTarget); ok {
+				addSlot = s
+				subAddend = lhsBin.Op == query.OpSub
+			} else {
+				return "", "", nil, false
+			}
+		} else if lhsBin.Op == query.OpAdd {
+			if name, cok := matchSimpleIntGuardTargetCol(lhsBin.Right, targetQuals, targetColSet, effSchema); cok {
+				colName = name
+				if c, ok := extractSimpleIntGuardConst(lhsBin.Left, params); ok {
+					addConst = c
+				} else if s, ok := resolveGuardFromIntSlot(lhsBin.Left, targetQuals, targetColSet, joinedTbl, nTarget); ok {
+					addSlot = s
+				} else {
+					return "", "", nil, false
+				}
+			} else {
+				return "", "", nil, false
+			}
+		} else {
+			return "", "", nil, false
+		}
+	}
+
+	limit := maxMem
+	if limit <= 0 {
+		limit = query.DefaultMaxMemoryBytes
+	}
+	if joinUsedBytes < 0 {
+		joinUsedBytes = 0
+	}
+	if joinUsedBytes >= limit {
+		return "", "", nil, false
+	}
+	const simpleIntGuardBytes int64 = 24
+	if int64(len(joinedTbl.rows)) > (limit-joinUsedBytes)/simpleIntGuardBytes {
+		return "", "", nil, false
+	}
+
+	out := make([]sqlSimpleIntGuard, len(joinedTbl.rows))
+	for ri, row := range joinedTbl.rows {
+		rhs := rhsConst
+		if rhsSlot >= 0 {
+			if rhsSlot >= len(row) || row[rhsSlot].Kind != query.KindInt64 {
+				return "", "", nil, false
+			}
+			rhs = row[rhsSlot].I64
+		}
+		add := addConst
+		if addSlot >= 0 {
+			if addSlot >= len(row) || row[addSlot].Kind != query.KindInt64 {
+				return "", "", nil, false
+			}
+			v := row[addSlot].I64
+			if subAddend {
+				if v == math.MinInt64 {
+					return "", "", nil, false
+				}
+				v = -v
+			}
+			add = v
+		}
+		out[ri] = sqlSimpleIntGuard{op: be.Op, addend: add, rhs: rhs}
+	}
+	return escapeRowFieldProjectorPath(colName), colName, out, true
+}
+
 func compileSimpleIntGuardsForRows(perRow []Expr, targetQuals, targetColSet map[string]struct{}, meta collections.CollectionMeta, params []ParamValue) (string, string, []sqlSimpleIntGuard) {
 	if len(perRow) == 0 {
 		return "", "", nil
@@ -6243,6 +6433,20 @@ func (g *sqlRCGuardSpec) guardForRow(idx int) Expr {
 	}
 	if idx >= 0 && idx < len(g.perRowGuards) {
 		return g.perRowGuards[idx]
+	}
+	if idx >= 0 && idx < len(g.simpleIntGuards) && g.simpleIntColName != "" {
+		sg := g.simpleIntGuards[idx]
+		targetAlias := dmlTargetAlias(g.tableName, g.alias)
+		var lhs Expr
+		if targetAlias != "" {
+			lhs = &IdentExpr{Parts: []string{targetAlias, g.simpleIntColName}}
+		} else {
+			lhs = &IdentExpr{Parts: []string{g.simpleIntColName}}
+		}
+		if sg.addend != 0 {
+			lhs = &BinaryExpr{Op: query.OpAdd, Left: lhs, Right: &LiteralExpr{Val: query.Int64Value(sg.addend)}}
+		}
+		return &BinaryExpr{Op: sg.op, Left: lhs, Right: &LiteralExpr{Val: query.Int64Value(sg.rhs)}}
 	}
 	return nil
 }
@@ -6988,11 +7192,28 @@ func execUpdateInTx(
 		hasNarrowIntInc := false
 		if single != nil {
 			hasNarrowIntInc = opsHaveNarrowSignedIntInc(single)
-		} else {
-			for _, rOps := range perRow {
-				if opsHaveNarrowSignedIntInc(rOps) {
-					hasNarrowIntInc = true
-					break
+		} else if len(perRow) > 0 {
+			firstOps := perRow[0]
+			if opsHaveNarrowSignedIntInc(firstOps) {
+				hasNarrowIntInc = true
+			} else {
+				for _, rOps := range perRow[1:] {
+					sameShape := len(rOps) == len(firstOps)
+					if sameShape {
+						for j := range firstOps {
+							if rOps[j].Kind != firstOps[j].Kind ||
+								rOps[j].IsFloat != firstOps[j].IsFloat ||
+								rOps[j].IsUint != firstOps[j].IsUint ||
+								rOps[j].RowCol != firstOps[j].RowCol {
+								sameShape = false
+								break
+							}
+						}
+					}
+					if !sameShape && opsHaveNarrowSignedIntInc(rOps) {
+						hasNarrowIntInc = true
+						break
+					}
 				}
 			}
 		}
@@ -7368,10 +7589,13 @@ func execUpdateInTx(
 				if needsCustomValuesRebase &&
 					isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, effSchema, meta) {
 					pkJoinWhere, guardConjuncts, okSplit := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil)
+					knownUniqueValuesJoin := false
 					if okSplit && len(guardConjuncts) > 0 {
 						hasDup, dupOK := valuesHasDuplicateJoinKeys(stmt.From, pkJoinWhere, stmt.Table, stmt.Alias, pkCol, schemaColNames, params, qOpts.MaxMemoryBytes)
 						if !dupOK || hasDup {
 							okSplit = false
+						} else {
+							knownUniqueValuesJoin = true
 						}
 					}
 					if okSplit {
@@ -7403,7 +7627,7 @@ func execUpdateInTx(
 							for k := range joinRes.fromTbl.colIndex {
 								fromCols[k] = struct{}{}
 							}
-							if _, guardConjuncts, okWithFrom := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, fromCols); okWithFrom && (!hasDuplicateTargetIDs(joinRes.matchedIDs) || len(guardConjuncts) == 0) && (len(guardConjuncts) == 0 || len(joinRes.matchedIDs) > 0) {
+							if _, guardConjuncts, okWithFrom := splitPureTargetPKJoinAndGuard(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, fromCols); okWithFrom && (knownUniqueValuesJoin || !hasDuplicateTargetIDs(joinRes.matchedIDs) || len(guardConjuncts) == 0) && (len(guardConjuncts) == 0 || len(joinRes.matchedIDs) > 0) {
 								var guardSpec *sqlRCGuardSpec
 								guardOK := true
 								if len(guardConjuncts) > 0 && len(joinRes.matchedIDs) > 0 {
@@ -7441,34 +7665,40 @@ func execUpdateInTx(
 										// short-circuit/cast/div/mod evaluation order on FROM-bound guards.
 										guardOK = false
 									} else if joinRes.joinedTbl != nil && len(joinRes.joinedTbl.rows) == len(joinRes.matchedIDs) {
-										ownedBase, okBase := cloneGuardExprOwned(rawGuard)
-										if okBase && !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) && len(joinRes.matchedRawDocs) > 0 {
-											if retryRes, retryFast, retryUsed, rErr := evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts); rErr == nil && retryFast && retryRes.fromTbl != nil && retryRes.joinedTbl != nil && len(retryRes.joinedTbl.rows) == len(retryRes.matchedIDs) && perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, retryRes.joinedTbl, retryRes.nTarget, retryRes.joinedTbl.rows, qOpts.MaxMemoryBytes, retryUsed) {
-												joinRes.releaseJoinedSlab()
-												joinRes.releaseMatchedIDs()
-												joinRes.releaseIDChunks()
-												joinRes, usedPKFast, joinUsedBytes = retryRes, retryFast, retryUsed
-											} else if retryRes != nil {
-												retryRes.releaseJoinedSlab()
-												retryRes.releaseMatchedIDs()
-												retryRes.releaseIDChunks()
-											}
-										}
-										if !okBase || !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) {
-											guardOK = false
+										if sCol, sColName, sGuards, directOK := compileSimpleIntGuardsDirect(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, meta, guardSpec.params, qOpts.MaxMemoryBytes, joinUsedBytes); directOK {
+											guardSpec.simpleIntCol = sCol
+											guardSpec.simpleIntColName = sColName
+											guardSpec.simpleIntGuards = sGuards
 										} else {
-											perRow := make([]Expr, len(joinRes.matchedIDs))
-											for ri, row := range joinRes.joinedTbl.rows {
-												sub, sOK := substFromColsWithRowLiterals(ownedBase, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, row)
-												if !sOK {
-													guardOK = false
-													break
+											ownedBase, okBase := cloneGuardExprOwned(rawGuard)
+											if okBase && !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) && len(joinRes.matchedRawDocs) > 0 {
+												if retryRes, retryFast, retryUsed, rErr := evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts); rErr == nil && retryFast && retryRes.fromTbl != nil && retryRes.joinedTbl != nil && len(retryRes.joinedTbl.rows) == len(retryRes.matchedIDs) && perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, retryRes.joinedTbl, retryRes.nTarget, retryRes.joinedTbl.rows, qOpts.MaxMemoryBytes, retryUsed) {
+													joinRes.releaseJoinedSlab()
+													joinRes.releaseMatchedIDs()
+													joinRes.releaseIDChunks()
+													joinRes, usedPKFast, joinUsedBytes = retryRes, retryFast, retryUsed
+												} else if retryRes != nil {
+													retryRes.releaseJoinedSlab()
+													retryRes.releaseMatchedIDs()
+													retryRes.releaseIDChunks()
 												}
-												perRow[ri] = sub
 											}
-											if guardOK {
-												guardSpec.perRowGuards = perRow
-												guardSpec.simpleIntCol, guardSpec.simpleIntColName, guardSpec.simpleIntGuards = compileSimpleIntGuardsForRows(perRow, targetQuals, targetColSet, meta, guardSpec.params)
+											if !okBase || !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) {
+												guardOK = false
+											} else {
+												perRow := make([]Expr, len(joinRes.matchedIDs))
+												for ri, row := range joinRes.joinedTbl.rows {
+													sub, sOK := substFromColsWithRowLiterals(ownedBase, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, row)
+													if !sOK {
+														guardOK = false
+														break
+													}
+													perRow[ri] = sub
+												}
+												if guardOK {
+													guardSpec.perRowGuards = perRow
+													guardSpec.simpleIntCol, guardSpec.simpleIntColName, guardSpec.simpleIntGuards = compileSimpleIntGuardsForRows(perRow, targetQuals, targetColSet, meta, guardSpec.params)
+												}
 											}
 										}
 									} else {
@@ -7491,10 +7721,31 @@ func execUpdateInTx(
 									}()
 									if deltaOK {
 										allCommutative := true
-										for _, rOps := range deltaOps {
-											if !isDeltaRebaseOpsEligible(rOps, len(stmt.Assignments), meta) {
+										if len(deltaOps) > 0 {
+											firstOps := deltaOps[0]
+											if !isDeltaRebaseOpsEligible(firstOps, len(stmt.Assignments), meta) {
 												allCommutative = false
-												break
+											} else {
+												for _, rOps := range deltaOps[1:] {
+													sameShape := len(rOps) == len(firstOps)
+													if sameShape {
+														for j := range firstOps {
+															if rOps[j].Kind != firstOps[j].Kind ||
+																rOps[j].RowCol != firstOps[j].RowCol ||
+																rOps[j].Path != firstOps[j].Path ||
+																rOps[j].IsFloat != firstOps[j].IsFloat ||
+																rOps[j].IsUint != firstOps[j].IsUint ||
+																rOps[j].DefaultCol != firstOps[j].DefaultCol {
+																sameShape = false
+																break
+															}
+														}
+													}
+													if !sameShape && !isDeltaRebaseOpsEligible(rOps, len(stmt.Assignments), meta) {
+														allCommutative = false
+														break
+													}
+												}
 											}
 										}
 										anyExclLocked := false

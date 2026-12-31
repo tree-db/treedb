@@ -208,6 +208,11 @@ type dictDistinctBatchScratch struct {
 	lastDictPartID    uint64
 	lastDictPartIdx   int
 	lastDictLen       int
+	hasCodeHashPart   bool
+	codeHashPartGen   uint64
+	codeHashPartID    uint64
+	codeHashPartIdx   int
+	codeHashPartLen   int
 	selRows           []int
 	lutScratch        []uint8
 	lutScratch2       []uint8
@@ -226,12 +231,17 @@ func dictDistinctSlabAllocCap(dictLen int) int {
 	}
 	// Above 65,536 entries, avoid 2x power-of-2 over-allocation (e.g. 262,145 ->
 	// 524,288) that silently blew past pool caps. Grow by +12.5% rounded up to
-	// a 4,096-entry boundary instead.
+	// a 4,096-entry boundary, clamped to the next power of 2 so exact or near
+	// power-of-2 dictionaries (e.g. 131,072) never grow larger than before.
+	pow2Cap := 1 << bits.Len(uint(dictLen-1))
 	allocCap := dictLen + dictLen/8
 	const roundMask = 4096 - 1
 	allocCap = (allocCap + roundMask) &^ roundMask
 	if allocCap < dictLen {
 		allocCap = dictLen
+	}
+	if pow2Cap >= dictLen && allocCap > pow2Cap {
+		allocCap = pow2Cap
 	}
 	return allocCap
 }
@@ -248,6 +258,7 @@ func acquireDictDistinctScratch(maxBudget int64) *dictDistinctBatchScratch {
 				s.selRows = s.selRows[:0]
 				s.nullActiveIdx = -1
 				s.hasLastDictPart = false
+				s.hasCodeHashPart = false
 				s.accounted = 0
 				return s
 			}
@@ -317,6 +328,7 @@ func releaseDictDistinctScratch(s *dictDistinctBatchScratch) {
 	}
 	s.nullActiveIdx = -1
 	s.hasLastDictPart = false
+	s.hasCodeHashPart = false
 	s.accounted = 0
 	if s.approxBytes() > 0 || cap(s.selRows) > 0 || cap(s.lutScratch) > 0 || cap(s.lutScratch2) > 0 {
 		dictDistinctScratchPool.Put(s)
@@ -370,11 +382,17 @@ func (s *dictDistinctBatchScratch) nextCodeMap(dictLen int, maxMem int64, curMem
 	return true
 }
 
-func (s *dictDistinctBatchScratch) ensureCodeHash(dictLen int, samePart bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+func (s *dictDistinctBatchScratch) ensureCodeHash(dictLen int, gen, partID uint64, partIdx int, maxMem int64, curMem, peakMem *atomic.Int64) bool {
 	if dictLen <= 0 {
 		return false
 	}
-	if samePart && len(s.codeHash) == dictLen && s.codeHashGen != 0 {
+	sameHashPart := s.hasCodeHashPart &&
+		(gen != 0 || partID != 0) &&
+		s.codeHashPartGen == gen &&
+		s.codeHashPartID == partID &&
+		s.codeHashPartIdx == partIdx &&
+		s.codeHashPartLen == dictLen
+	if sameHashPart && len(s.codeHash) == dictLen && s.codeHashGen != 0 {
 		return true
 	}
 	if cap(s.codeHash) >= dictLen {
@@ -384,6 +402,11 @@ func (s *dictDistinctBatchScratch) ensureCodeHash(dictLen int, samePart bool, ma
 			clear(s.codeHash[:cap(s.codeHash)])
 			s.codeHashGen = 1
 		}
+		s.hasCodeHashPart = true
+		s.codeHashPartGen = gen
+		s.codeHashPartID = partID
+		s.codeHashPartIdx = partIdx
+		s.codeHashPartLen = dictLen
 		return true
 	}
 	allocCap := dictDistinctSlabAllocCap(dictLen)
@@ -404,6 +427,11 @@ func (s *dictDistinctBatchScratch) ensureCodeHash(dictLen int, samePart bool, ma
 	}
 	s.codeHash = make([]dictDistinctHashSlot, dictLen, allocCap)
 	s.codeHashGen = 1
+	s.hasCodeHashPart = true
+	s.codeHashPartGen = gen
+	s.codeHashPartID = partID
+	s.codeHashPartIdx = partIdx
+	s.codeHashPartLen = dictLen
 	return true
 }
 
@@ -4600,7 +4628,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			var codeHash []dictDistinctHashSlot
 			var codeHashGen uint32
 			if !hasPreHashes && (useZeroCopyGranules || usePreFilterGranule) && batch.Granules == 1 && (batch.Generation != 0 || batch.PartID != 0) {
-				if sc.ensureCodeHash(dictLen, sameDictPart, maxMem, &curMem, &peakMem) {
+				if sc.ensureCodeHash(dictLen, batch.Generation, batch.PartID, batch.PartIdx, maxMem, &curMem, &peakMem) {
 					useCodeHash = true
 					codeHash = sc.codeHash
 					codeHashGen = sc.codeHashGen

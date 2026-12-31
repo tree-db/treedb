@@ -6641,10 +6641,11 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 		}
 		var globalTable *int64TypedGroupTable
+		var globalTableBytes int64
 		if maxMem > 0 && hasStringSib {
-			// For budgeted string sibling merges, start from a fresh table so
-			// extra retained key/agg capacity never crowds out destination
-			// strArena growth before source worker tables are refunded.
+			// For budgeted string sibling merges, start from a fresh table and
+			// preserve the original post-source-refund charge ordering so
+			// destination strArena growth never sees an extra upfront charge.
 			globalTable = newInt64TypedGroupTable(estGlobalKeys, numSib)
 		} else {
 			if maxMem > 0 {
@@ -6663,20 +6664,18 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				}
 			}
 			globalTable = acquireInt64TypedGroupTable(estGlobalKeys, numSib, globalBudget)
-		}
-		globalTableBytes := globalTable.approxBytes()
-		if err := addMem(globalTableBytes); err != nil {
-			releaseInt64TypedGroupTable(globalTable)
-			if globalBudget > 0 {
-				// Fall back to a minimal fresh table if a pooled table's retained
-				// capacity still exceeded tight remaining budget.
-				globalTable = newInt64TypedGroupTable(estGlobalKeys, numSib)
-				globalTableBytes = globalTable.approxBytes()
-				if err2 := addMem(globalTableBytes); err2 != nil {
-					return nil, true, err2
+			globalTableBytes = globalTable.approxBytes()
+			if err := addMem(globalTableBytes); err != nil {
+				releaseInt64TypedGroupTable(globalTable)
+				if globalBudget > 0 {
+					globalTable = newInt64TypedGroupTable(estGlobalKeys, numSib)
+					globalTableBytes = globalTable.approxBytes()
+					if err2 := addMem(globalTableBytes); err2 != nil {
+						return nil, true, err2
+					}
+				} else {
+					return nil, true, err
 				}
-			} else {
-				return nil, true, err
 			}
 		}
 		defer func() {

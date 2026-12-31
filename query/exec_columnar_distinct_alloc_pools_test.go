@@ -30,17 +30,20 @@ func TestDictDistinctSlabAllocCap_TightAbove64K(t *testing.T) {
 		}
 	}
 
-	// Above 65,536: +12.5% rounded up to 4096 instead of 2x power-of-2.
+	// Above 65,536: +12.5% rounded up to 4096, clamped to next power-of-2 so
+	// exact or near power-of-2 dictionaries never grow larger than before.
 	tightCases := []struct {
 		in   int
 		want int
 	}{
 		{65537, 77824},   // 65537 + 8192 = 73729 -> 77824 (vs 131072)
-		{262145, 294912}, // 262145 + 32768 = 294913 -> wait: let's verify exact formula
+		{131072, 131072}, // exact power of 2 clamped to 131072
+		{130000, 131072}, // near power of 2 clamped to 131072
+		{262145, 299008}, // 262145 + 32768 = 294913 -> 299008 (vs 524288)
 		{300000, 339968}, // 300000 + 37500 = 337500 -> 339968 (vs 524288)
+		{524288, 524288}, // exact power of 2 clamped to 524288
 		{524289, 593920}, // 524289 + 65536 = 589825 -> 593920 (vs 1048576)
 	}
-	tightCases[1].want = 299008 // 262145 + 32768 = 294913 -> round up 4096 = 299008
 	for _, tc := range tightCases {
 		got := dictDistinctSlabAllocCap(tc.in)
 		if got != tc.want {
@@ -61,7 +64,7 @@ func TestDictDistinctSlabAllocCap_TightAbove64K(t *testing.T) {
 	if !s.nextCodeMap(300_000, 0, &curMem, &peakMem) {
 		t.Fatalf("nextCodeMap(300000) failed")
 	}
-	if !s.ensureCodeHash(300_000, false, 0, &curMem, &peakMem) {
+	if !s.ensureCodeHash(300_000, 1, 10, 0, 0, &curMem, &peakMem) {
 		t.Fatalf("ensureCodeHash(300000) failed")
 	}
 	if cap(s.codeMap) != 339968 || cap(s.codeHash) != 339968 {
@@ -75,8 +78,37 @@ func TestDictDistinctSlabAllocCap_TightAbove64K(t *testing.T) {
 	if !s.nextCodeMap(500_000, 0, &curMem, &peakMem) {
 		t.Fatalf("nextCodeMap(500000) failed")
 	}
-	if !s.ensureCodeHash(500_000, false, 0, &curMem, &peakMem) {
+	if !s.ensureCodeHash(500_000, 1, 10, 0, 0, &curMem, &peakMem) {
 		t.Fatalf("ensureCodeHash(500000) failed")
+	}
+	// Regression check: codeHash must track the part that populated it even when
+	// a new equal-length part had an earlier batch that never called ensureCodeHash.
+	s.codeHash[0] = dictDistinctHashSlot{gen: s.codeHashGen, hash: 0xdeadbeef}
+	prevHashGen := s.codeHashGen
+	// Simulate an empty-activeCodes batch from part (gen=1, partID=11, partIdx=1)
+	// that updated lastDictPart* without calling ensureCodeHash, followed by a
+	// second batch from part 11 calling ensureCodeHash with identical dictLen.
+	s.hasLastDictPart = true
+	s.lastDictPartGen = 1
+	s.lastDictPartID = 11
+	s.lastDictPartIdx = 1
+	s.lastDictLen = 500_000
+	if !s.ensureCodeHash(500_000, 1, 11, 1, 0, &curMem, &peakMem) {
+		t.Fatalf("ensureCodeHash(part 11) failed")
+	}
+	if s.codeHashGen == prevHashGen {
+		t.Fatalf("expected codeHashGen to advance across equal-length part switch (part 10 -> part 11), stayed %d", s.codeHashGen)
+	}
+	if s.codeHash[0].gen == s.codeHashGen {
+		t.Fatalf("stale part 10 hash slot erroneously matched part 11 generation %d", s.codeHashGen)
+	}
+	// A subsequent batch from the same part 11 must reuse codeHashGen.
+	part11Gen := s.codeHashGen
+	if !s.ensureCodeHash(500_000, 1, 11, 1, 0, &curMem, &peakMem) {
+		t.Fatalf("ensureCodeHash(part 11 second batch) failed")
+	}
+	if s.codeHashGen != part11Gen {
+		t.Fatalf("expected same-part batch to reuse codeHashGen=%d, got %d", part11Gen, s.codeHashGen)
 	}
 	codeMapBytes := int64(cap(s.codeMap)) * 8
 	codeHashBytes := int64(cap(s.codeHash)) * 16
@@ -578,7 +610,7 @@ func BenchmarkDictDistinct_PairHash_DictEval_AllocReduction_AB(b *testing.B) {
 		// Warm once (steady-state query loop).
 		w := acquireDictDistinctScratch(0)
 		_ = w.nextCodeMap(dictLen, 0, nil, nil)
-		_ = w.ensureCodeHash(dictLen, false, 0, nil, nil)
+		_ = w.ensureCodeHash(dictLen, 1, 1, 0, 0, nil, nil)
 		releaseDictDistinctScratch(w)
 
 		b.ReportAllocs()
@@ -588,7 +620,7 @@ func BenchmarkDictDistinct_PairHash_DictEval_AllocReduction_AB(b *testing.B) {
 			if !s.nextCodeMap(dictLen, 0, nil, nil) {
 				b.Fatal("nextCodeMap failed")
 			}
-			if !s.ensureCodeHash(dictLen, false, 0, nil, nil) {
+			if !s.ensureCodeHash(dictLen, 1, uint64(i+1), 0, 0, nil, nil) {
 				b.Fatal("ensureCodeHash failed")
 			}
 			s.codeMap[0].gen = s.codeMapGen

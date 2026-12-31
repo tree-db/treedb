@@ -3948,6 +3948,24 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					workerCompTbls[w] = nil
 				}
 				workerPartLUTs[w].release()
+				if workerActiveCodesAcc[w] > 0 {
+					freed += workerActiveCodesAcc[w]
+					curMem.Add(-workerActiveCodesAcc[w])
+					workerActiveCodesAcc[w] = 0
+				}
+				if workerActiveCodes[w] != nil {
+					releaseActiveCodesSlab(workerActiveCodes[w])
+					workerActiveCodes[w] = nil
+				}
+				if workerSelRowsAcc[w] > 0 {
+					freed += workerSelRowsAcc[w]
+					curMem.Add(-workerSelRowsAcc[w])
+					workerSelRowsAcc[w] = 0
+				}
+				if workerSelRows[w] != nil {
+					releaseSelRowsSlab(workerSelRows[w])
+					workerSelRows[w] = nil
+				}
 				if wp := workerParts[w]; wp != nil {
 					f, sErr := spillWorkerParts(wp, 0)
 					freed += f
@@ -4464,6 +4482,33 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 			return nil
 		}
 
+		reclaimWorkerOptionalScratch := func(w int) bool {
+			reclaimed := false
+			if workerSelRowsAcc[w] > 0 || workerSelRows[w] != nil {
+				if workerSelRowsAcc[w] > 0 {
+					curMem.Add(-workerSelRowsAcc[w])
+					workerSelRowsAcc[w] = 0
+				}
+				if workerSelRows[w] != nil {
+					releaseSelRowsSlab(workerSelRows[w])
+					workerSelRows[w] = nil
+				}
+				reclaimed = true
+			}
+			if workerActiveCodesAcc[w] > 0 || workerActiveCodes[w] != nil {
+				if workerActiveCodesAcc[w] > 0 {
+					curMem.Add(-workerActiveCodesAcc[w])
+					workerActiveCodesAcc[w] = 0
+				}
+				if workerActiveCodes[w] != nil {
+					releaseActiveCodesSlab(workerActiveCodes[w])
+					workerActiveCodes[w] = nil
+				}
+				reclaimed = true
+			}
+			return reclaimed
+		}
+
 		// High-dictionary-cardinality streaming fallback under tight MaxMemoryBytes:
 		// avoids allocating [dictLen]int64 codeCounts (and same-col [dictLen]uint8 LUT)
 		// without falling back to the unspillable legacy arenaGroupTable path.
@@ -4508,17 +4553,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					{
 						luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 						if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
-							// Reclaim optional retained selection scratch and retry LUT evaluation once
-							// so warm runs never fail where a cold run fits.
-							if workerSelRowsAcc[workerID] > 0 || workerSelRows[workerID] != nil {
-								if workerSelRowsAcc[workerID] > 0 {
-									curMem.Add(-workerSelRowsAcc[workerID])
-									workerSelRowsAcc[workerID] = 0
-								}
-								if workerSelRows[workerID] != nil {
-									releaseSelRowsSlab(workerSelRows[workerID])
-									workerSelRows[workerID] = nil
-								}
+							// Reclaim optional retained scratch (selection rows & active codes)
+							// and retry LUT evaluation once so warm runs never fail where cold runs fit.
+							if reclaimWorkerOptionalScratch(workerID) {
 								luts, order, allTrue, impossible, ok = workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 								budgetErr = workerPartLUTs[workerID].takeBudgetErr()
 							}
@@ -4790,6 +4827,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					return nil
 				}
 				lut, lutErr := workerPartLUTs[workerID].ensureLUTBuf(0, dictLen)
+				if lutErr != nil && errors.Is(lutErr, ErrMemoryLimitExceeded) && reclaimWorkerOptionalScratch(workerID) {
+					lut, lutErr = workerPartLUTs[workerID].ensureLUTBuf(0, dictLen)
+				}
 				if lutErr != nil && allowSpill && errors.Is(lutErr, ErrMemoryLimitExceeded) {
 					spillRequested.Store(true)
 					releaseCompTbl(workerID)
@@ -4814,6 +4854,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				}
 				if len(fastFilter) > 1 {
 					tmp, tmpErr := workerPartLUTs[workerID].ensureLUTBuf(1, dictLen)
+					if tmpErr != nil && errors.Is(tmpErr, ErrMemoryLimitExceeded) && reclaimWorkerOptionalScratch(workerID) {
+						tmp, tmpErr = workerPartLUTs[workerID].ensureLUTBuf(1, dictLen)
+					}
 					if tmpErr != nil && allowSpill && errors.Is(tmpErr, ErrMemoryLimitExceeded) {
 						spillRequested.Store(true)
 						releaseCompTbl(workerID)
@@ -4872,15 +4915,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				{
 					luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 					if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
-						if workerSelRowsAcc[workerID] > 0 || workerSelRows[workerID] != nil {
-							if workerSelRowsAcc[workerID] > 0 {
-								curMem.Add(-workerSelRowsAcc[workerID])
-								workerSelRowsAcc[workerID] = 0
-							}
-							if workerSelRows[workerID] != nil {
-								releaseSelRowsSlab(workerSelRows[workerID])
-								workerSelRows[workerID] = nil
-							}
+						if reclaimWorkerOptionalScratch(workerID) {
 							luts, order, allTrue, impossible, ok = workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 							budgetErr = workerPartLUTs[workerID].takeBudgetErr()
 						}

@@ -1061,7 +1061,7 @@ func prepareNativeMultiPrimaryUpdatesParallel(
 	runParallel func(tasks, work int, fn func(int)),
 	deferWarmRoots bool,
 ) (*nativeEngineVersion, error) {
-	return prepareNativeMultiPrimaryUpdatesParallelAllocator(base, changes, reportProjection, sortAndCheck, runParallel, deferWarmRoots, nil)
+	return prepareNativeMultiPrimaryUpdatesParallelWithSort(base, changes, reportProjection, sortAndCheck, nil, runParallel, deferWarmRoots, nil)
 }
 
 func prepareNativeMultiPrimaryUpdatesParallelAllocator(
@@ -1069,6 +1069,19 @@ func prepareNativeMultiPrimaryUpdatesParallelAllocator(
 	changes []nativeJSONPrimaryChange,
 	reportProjection bool,
 	sortAndCheck bool,
+	runParallel func(tasks, work int, fn func(int)),
+	deferWarmRoots bool,
+	overrideAlloc backenddb.NativeSemanticAllocator,
+) (*nativeEngineVersion, error) {
+	return prepareNativeMultiPrimaryUpdatesParallelWithSort(base, changes, reportProjection, sortAndCheck, nil, runParallel, deferWarmRoots, overrideAlloc)
+}
+
+func prepareNativeMultiPrimaryUpdatesParallelWithSort(
+	base *nativeEngineVersion,
+	changes []nativeJSONPrimaryChange,
+	reportProjection bool,
+	sortAndCheck bool,
+	sortCompact func(int) error,
 	runParallel func(tasks, work int, fn func(int)),
 	deferWarmRoots bool,
 	overrideAlloc backenddb.NativeSemanticAllocator,
@@ -1239,19 +1252,37 @@ func prepareNativeMultiPrimaryUpdatesParallelAllocator(
 			}
 		}
 	}
+	var sortedDone [nativeMultiPrimaryFastMax]bool
+	runSortAndCheck := func(i int) error {
+		if sortedDone[i] {
+			return nil
+		}
+		if sortCompact != nil {
+			if serr := sortCompact(i); serr != nil {
+				return serr
+			}
+			sortedDone[i] = true
+			return nil
+		}
+		entries := changes[i].entries
+		slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+			return bytes.Compare(a.Key, b.Key)
+		})
+		for j := 1; j < len(entries); j++ {
+			if bytes.Equal(entries[j-1].Key, entries[j].Key) {
+				return backenddb.ErrConcurrentModification
+			}
+		}
+		sortedDone[i] = true
+		return nil
+	}
 	runSerialStage := func(doSort bool) error {
 		for i := 0; i < count; i++ {
 			change := &changes[i]
 			c := change.collection
 			if doSort {
-				entries := change.entries
-				slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
-					return bytes.Compare(a.Key, b.Key)
-				})
-				for j := 1; j < len(entries); j++ {
-					if bytes.Equal(entries[j-1].Key, entries[j].Key) {
-						return backenddb.ErrConcurrentModification
-					}
+				if serr := runSortAndCheck(i); serr != nil {
+					return serr
 				}
 			}
 			old := oldDomains[i]
@@ -1309,16 +1340,7 @@ func prepareNativeMultiPrimaryUpdatesParallelAllocator(
 		if sortAndCheck {
 			var sortErrs [nativeMultiPrimaryFastMax]error
 			runParallel(count, totalEntries, func(i int) {
-				entries := changes[i].entries
-				slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
-					return bytes.Compare(a.Key, b.Key)
-				})
-				for j := 1; j < len(entries); j++ {
-					if bytes.Equal(entries[j-1].Key, entries[j].Key) {
-						sortErrs[i] = backenddb.ErrConcurrentModification
-						return
-					}
-				}
+				sortErrs[i] = runSortAndCheck(i)
 			})
 			for i := 0; i < count; i++ {
 				if sortErrs[i] != nil {
@@ -1376,15 +1398,9 @@ func prepareNativeMultiPrimaryUpdatesParallelAllocator(
 		runParallel(count, totalEntries, func(i int) {
 			change := &changes[i]
 			if sortAndCheck {
-				entries := change.entries
-				slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
-					return bytes.Compare(a.Key, b.Key)
-				})
-				for j := 1; j < len(entries); j++ {
-					if bytes.Equal(entries[j-1].Key, entries[j].Key) {
-						taskErrs[i] = backenddb.ErrConcurrentModification
-						return
-					}
+				if serr := runSortAndCheck(i); serr != nil {
+					taskErrs[i] = serr
+					return
 				}
 			}
 			old := oldDomains[i]
@@ -1419,6 +1435,67 @@ func prepareNativeMultiPrimaryUpdatesParallelAllocator(
 			if errors.Is(firstErr, memtable.ErrCOWCapacity) {
 				// Concurrent parallel reservations may exceed MaxInFlightBytes
 				// even when serial staging fits after moveReservedToStaged().
+				clearPreparedSlots()
+				if serr := runSerialStage(sortAndCheck); serr != nil {
+					return nil, serr
+				}
+			} else {
+				if refusal, ok := firstErr.(*memtable.COWProjectedGenerationRefusal); ok {
+					c := changes[firstIdx].collection
+					firstErr = &nativeInsertProjectedRefusal{
+						pressure: backenddb.NativeProjectedGenerationPressure{Collection: c.incarnation, Domain: "primary", Refusal: refusal},
+						schema:   weak.Make(c.schema),
+					}
+				}
+				return nil, firstErr
+			}
+		}
+	} else if runParallel == nil && count >= 2 && totalEntries >= 512 {
+		var taskErrs [nativeMultiPrimaryFastMax]error
+		var wg sync.WaitGroup
+		runTask := func(i int) {
+			change := &changes[i]
+			if sortAndCheck {
+				if serr := runSortAndCheck(i); serr != nil {
+					taskErrs[i] = serr
+					return
+				}
+			}
+			old := oldDomains[i]
+			var rerr error
+			if old != nil && old.pending != nil {
+				slot := warmSlotIdx[i]
+				prepareOpts := memtable.COWPrepareOptions{
+					KnownBrandNewKeys: change.knownBrandNewKeys,
+					PrebuiltBulk:      change.prebuiltPrimary,
+				}
+				rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
+			} else {
+				coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootIDs[i], interpretations[i], policies[i], change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
+			}
+			taskErrs[i] = rerr
+		}
+		for i := 1; i < count; i++ {
+			idx := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runTask(idx)
+			}()
+		}
+		runTask(0)
+		wg.Wait()
+		var firstErr error
+		firstIdx := -1
+		for i := 0; i < count; i++ {
+			if taskErrs[i] != nil {
+				firstErr = taskErrs[i]
+				firstIdx = i
+				break
+			}
+		}
+		if firstErr != nil {
+			if errors.Is(firstErr, memtable.ErrCOWCapacity) {
 				clearPreparedSlots()
 				if serr := runSerialStage(sortAndCheck); serr != nil {
 					return nil, serr
@@ -1910,6 +1987,8 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 	var (
 		changes          [nativeMultiPrimaryFastMax]nativeJSONPrimaryChange
 		bucketCounts     [nativeMultiPrimaryFastMax]int
+		colHasRebase     [nativeMultiPrimaryFastMax]bool
+		anyRebasePlan    bool
 		numCols          int
 		totalMuts        int
 		reportProjection bool
@@ -1958,6 +2037,10 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 				memberTouched |= uint8(1) << uint(idx)
 				changes[idx].generationDelta++
 			}
+			if gPlan.rebase != nil && bi < len(gPlan.rebase.bindings) && gPlan.rebase.bindings[bi].hasRebase {
+				anyRebasePlan = true
+				colHasRebase[idx] = true
+			}
 			bucketCounts[idx] += len(b.plan.mutations)
 			totalMuts += len(b.plan.mutations)
 		}
@@ -2002,7 +2085,7 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 		slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
 			return bytes.Compare(a.Key, b.Key)
 		})
-		if finalDoc == nil {
+		if finalDoc == nil || (anyRebasePlan && !colHasRebase[k]) {
 			for j := 1; j < len(entries); j++ {
 				if bytes.Equal(entries[j-1].Key, entries[j].Key) {
 					return backenddb.ErrConcurrentModification
@@ -2064,12 +2147,19 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 			)
 		}
 	} else if finalDoc != nil {
-		for k := 0; k < numCols; k++ {
-			if err = sortAndCompact(k); err != nil {
-				return backenddb.NativeFinalizedPublication{}, err
+		if runParallel != nil {
+			// Defer per-collection sortAndCompact into the parallel barrier so
+			// multi-table sorting overlaps across cores alongside journal prep;
+			// sortedDone[i] guards against ErrCOWCapacity double-compaction.
+			next, err = prepareNativeMultiPrimaryUpdatesParallelWithSort(base, changes[:numCols], reportProjection, true, sortAndCompact, runParallel, true, nil)
+		} else {
+			for k := 0; k < numCols; k++ {
+				if err = sortAndCompact(k); err != nil {
+					return backenddb.NativeFinalizedPublication{}, err
+				}
 			}
+			next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil, true)
 		}
-		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, runParallel, true)
 	} else if runParallel != nil {
 		// Defer per-collection sort + dup-key check into the parallel barrier
 		// so sorting, root preparation, and caller-supplied sibling work

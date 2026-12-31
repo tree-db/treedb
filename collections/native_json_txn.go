@@ -2369,6 +2369,10 @@ type nativeJSONLogicalGroup struct {
 	reportProjectedGeneration bool
 	participants              []*backenddb.CommandWALIntent
 	rebase                    *nativeJSONWaveRebasePlan
+	lastInspectInc            uint64
+	lastInspectKey            []byte
+	lastInspectEntry          *nativeWaveRebaseEntry
+	lastInspectMeta           *nativeWaveRebaseBindingMeta
 }
 
 var _ backenddb.NativePrimaryBatchCombinable = (*nativeJSONLogicalGroup)(nil)
@@ -2535,6 +2539,12 @@ func (p *nativeJSONLogicalGroup) InspectNativePointRebase(latest backenddb.Nativ
 	if !p.HasRebasablePoints() {
 		return false
 	}
+	defer func() {
+		p.lastInspectInc = 0
+		p.lastInspectKey = nil
+		p.lastInspectEntry = nil
+		p.lastInspectMeta = nil
+	}()
 	base, ok := latest.(*nativeEngineVersion)
 	if !ok || base == nil || base.inventory != nil {
 		return false
@@ -2556,8 +2566,16 @@ func (p *nativeJSONLogicalGroup) InspectNativePointRebase(latest backenddb.Nativ
 				if mut.Flags != node.FlagInline || mut.Remove {
 					return false
 				}
-				rebasable := p.findWaveRebaseEntryInBinding(i, g.incarnation, mut.Key) != nil
-				if !visit(g.incarnation, mut.Key, mut.Value, rebasable) {
+				entry := p.findWaveRebaseEntryInBinding(i, g.incarnation, mut.Key)
+				p.lastInspectInc = g.incarnation
+				p.lastInspectKey = mut.Key
+				p.lastInspectEntry = entry
+				if bm.incarnation == g.incarnation {
+					p.lastInspectMeta = bm
+				} else {
+					p.lastInspectMeta = nil
+				}
+				if !visit(g.incarnation, mut.Key, mut.Value, entry != nil) {
 					return false
 				}
 			}
@@ -2639,11 +2657,23 @@ func (p *nativeJSONLogicalGroup) LookupPrimaryDoc(latest backenddb.NativeSemanti
 }
 
 func (p *nativeJSONLogicalGroup) RebaseWavePoint(incarnation uint64, key, workingDoc []byte) ([]byte, bool, error) {
-	e := p.findWaveRebaseEntry(incarnation, key)
+	var (
+		e  *nativeWaveRebaseEntry
+		bm *nativeWaveRebaseBindingMeta
+	)
+	if p.lastInspectEntry != nil && p.lastInspectInc == incarnation && bytes.Equal(p.lastInspectKey, key) {
+		e = p.lastInspectEntry
+		bm = p.lastInspectMeta
+		if bm == nil {
+			bm = p.findWaveRebaseBindingMeta(incarnation)
+		}
+	} else {
+		e = p.findWaveRebaseEntry(incarnation, key)
+		bm = p.findWaveRebaseBindingMeta(incarnation)
+	}
 	if e == nil {
 		return nil, false, backenddb.ErrNativeSemanticUnsupported
 	}
-	bm := p.findWaveRebaseBindingMeta(incarnation)
 	if bm == nil {
 		return nil, false, backenddb.ErrNativeSemanticUnsupported
 	}

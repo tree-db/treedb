@@ -7179,8 +7179,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 
 	// Phase 1A: Zero-row-code dictionary-only fast path for completely
 	// unfiltered COUNT(DISTINCT <non-nullable dict string>) on insert-only
-	// non-RLS collections. Skips reading, decompressing, and scanning all
-	// row-level DictCodes blocks completely.
+	// non-RLS collections. Skips decompressing and scanning all row-level
+	// DictCodes blocks completely, and on section-scoped mapped parts with a
+	// layout contract avoids all row-code I/O and whole-part checksums.
 	var (
 		scanStats    collections.ColumnarBatchScanStats
 		usedDictOnly bool

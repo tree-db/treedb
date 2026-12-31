@@ -63,18 +63,56 @@ type ColumnStringDictionaryPart struct {
 
 // ScanColumnStringDictionariesParallel streams ONLY the per-part string
 // dictionary of colName across all typed_column_part assets in parallel,
-// performing zero row-code reads and zero row-code decompression.
+// performing zero row-code decompression and zero row-code scanning.
+//
+// On local plaintext mmap-backed parts with a writer-certified layout contract
+// (the default CachedVerify mode), reads and CRC32C verification are strictly
+// section-scoped to the part header, layout contract, descriptor, and target
+// column dictionary (zero row-code I/O and zero whole-part checksums). When
+// section-scoped mapped views are unavailable (explicit Verify mode, encrypted
+// or remote refs, readAt fallback, or legacy parts without a layout contract),
+// it falls back to full-part read/checksum verification while still skipping
+// all row-code decoding.
 //
 // It fails closed with ErrColumnQueryPlanUnsupported whenever:
-//   - RLS is enabled and not bypassed by the caller context,
+//   - RLS is enabled and not bypassed by the caller context (checked both
+//     before flushing and on the acquired snapshot view),
 //   - the collection does not use typed storage / active column manifest,
 //   - view.MutationParts != 0 or any part is not an insert-only base part,
 //   - colName is not a declared non-nullable dictionary-encoded string column
 //     owned by typed_column_part, or
 //   - any pre-evolution part physically lacks colName.
 //
-// Corrupted metadata or dictionary CRCs fail closed with an error identical to
-// ScanProjectedColumnsParallel.
+// Corrupted metadata or dictionary CRCs, or manifest-to-image row/partID
+// mismatches, fail closed with an error identical in policy to
+// ScanProjectedColumnsParallel and decodeTypedColumnPhysicalQueryPart.
+var scanColumnStringDictsBeforeSnapshotHook atomic.Pointer[func()]
+
+func validateColumnStringDictScanSnapshotView(view columnPhysicalScanSnapshotView) error {
+	if view.rlsEnforced {
+		return fmt.Errorf("%w: dictionary-only scan is disabled when RLS is enforced", ErrColumnQueryPlanUnsupported)
+	}
+	if !view.ColumnStoreEnabled {
+		return fmt.Errorf("%w: typed storage not enabled", ErrColumnQueryPlanUnsupported)
+	}
+	if view.MutationParts != 0 {
+		return fmt.Errorf("%w: dictionary-only scan requires insert-only collection (mutation_parts=%d)", ErrColumnQueryPlanUnsupported, view.MutationParts)
+	}
+	return nil
+}
+
+func validateColumnStringDictPartManifestMatch(typedRef, physical columnManifestAssetRefForScan, imagePartID uint64, imageRows, decodedRowCount int) error {
+	if imagePartID != typedRef.Ref.PartID || imageRows != decodedRowCount || decodedRowCount != typedRef.Rows {
+		return fmt.Errorf("collections: dict-only scan typed_column_part image/ref mismatch generation=%d image_part=%d ref_part=%d image_rows=%d decoded_rows=%d manifest_rows=%d",
+			typedRef.Ref.Generation, imagePartID, typedRef.Ref.PartID, imageRows, decodedRowCount, typedRef.Rows)
+	}
+	if physical.Rows != 0 && decodedRowCount != physical.Rows {
+		return fmt.Errorf("collections: dict-only scan typed_column_part generation=%d part_id=%d image_rows=%d do not match physical_rows=%d",
+			typedRef.Ref.Generation, typedRef.Ref.PartID, decodedRowCount, physical.Rows)
+	}
+	return nil
+}
+
 func (c *Collection) ScanColumnStringDictionariesParallel(
 	ctx context.Context,
 	colName string,
@@ -108,6 +146,10 @@ func (c *Collection) ScanColumnStringDictionariesParallel(
 		return ColumnarBatchScanStats{}, err
 	}
 
+	if hook := scanColumnStringDictsBeforeSnapshotHook.Load(); hook != nil {
+		(*hook)()
+	}
+
 	view, closeView, err := c.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
 	if closeView != nil {
 		defer closeView()
@@ -118,11 +160,8 @@ func (c *Collection) ScanColumnStringDictionariesParallel(
 		}
 		return ColumnarBatchScanStats{}, err
 	}
-	if !view.ColumnStoreEnabled {
-		return ColumnarBatchScanStats{}, fmt.Errorf("%w: typed storage not enabled", ErrColumnQueryPlanUnsupported)
-	}
-	if view.MutationParts != 0 {
-		return ColumnarBatchScanStats{}, fmt.Errorf("%w: dictionary-only scan requires insert-only collection (mutation_parts=%d)", ErrColumnQueryPlanUnsupported, view.MutationParts)
+	if err := validateColumnStringDictScanSnapshotView(view); err != nil {
+		return ColumnarBatchScanStats{}, err
 	}
 	if len(view.AssetRefs) == 0 {
 		return ColumnarBatchScanStats{}, nil
@@ -418,6 +457,10 @@ func (c *Collection) ScanColumnStringDictionariesParallel(
 					return false
 				}
 				part, rowCount := parsed.part, parsed.rowCount
+				if err := validateColumnStringDictPartManifestMatch(task.typedRef, task.physical, parsed.image.PartID, parsed.image.Rows, rowCount); err != nil {
+					setErr(err)
+					return false
+				}
 				if part.isPreEvolution() && !part.hasPhysicalColumn(resolvedName) {
 					setErr(fmt.Errorf("%w: pre-evolution part generation=%d lacks column %q", ErrColumnQueryPlanUnsupported, task.typedRef.Ref.Generation, resolvedName))
 					return false

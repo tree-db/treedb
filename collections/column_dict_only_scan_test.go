@@ -336,6 +336,83 @@ func TestScanColumnStringDictionariesParallel_UnsupportedFailClosed(t *testing.T
 			t.Fatalf("RLS bypass strings=%v want [a b]", got)
 		}
 	})
+	t.Run("rls_activated_before_snapshot_rejected_fail_closed", func(t *testing.T) {
+		// Direct snapshot-view guard check (mirrors TestRLS_ColumnAggregateMetadataGuard).
+		if err := validateColumnStringDictScanSnapshotView(columnPhysicalScanSnapshotView{
+			ColumnStoreEnabled: true,
+			rlsEnforced:        true,
+		}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+			t.Fatalf("rlsEnforced snapshot view err=%v want ErrColumnQueryPlanUnsupported", err)
+		}
+
+		// End-to-end concurrent-activation simulation: RLS is disabled at the
+		// initial c.RLSEnabled() check, then enabled before snapshot preparation.
+		_, _, col, cleanup := openDictOnlyTestCollection(t, "dict_only_rls_snapshot_race", []ColumnStoreColumn{
+			{Name: "tenant", Path: "tenant", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+			{Name: "s", Path: "s", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+		}, ColumnRetainedPayloadNonColumn, nil)
+		defer cleanup()
+
+		if _, err := col.InsertBatch([][]byte{[]byte("1"), []byte("2")}, [][]byte{
+			[]byte(`{"tenant":"t1","s":"a"}`),
+			[]byte(`{"tenant":"t2","s":"b"}`),
+		}); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+
+		enableRLS := func() {
+			col.SetRLSPolicy(RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant",
+			})
+		}
+		scanColumnStringDictsBeforeSnapshotHook.Store(&enableRLS)
+		defer scanColumnStringDictsBeforeSnapshotHook.Store(nil)
+
+		callbacks := 0
+		t1Ctx := WithPrincipal(ctx, Principal{TenantID: "t1"})
+		_, err := col.ScanColumnStringDictionariesParallel(t1Ctx, "s", ColumnStringDictScanOptions{}, func(_ int, _ *ColumnStringDictionaryPart) error {
+			callbacks++
+			return nil
+		})
+		if !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+			t.Fatalf("snapshot RLS activation err=%v want ErrColumnQueryPlanUnsupported", err)
+		}
+		if callbacks != 0 {
+			t.Fatalf("expected 0 callbacks when snapshot view has rlsEnforced=true, got %d", callbacks)
+		}
+	})
+
+	t.Run("manifest_row_count_and_part_id_mismatch_fail_closed", func(t *testing.T) {
+		typedRef := columnManifestAssetRefForScan{
+			Ref:  ColumnAssetRef{Generation: 3, PartID: 42},
+			Rows: 100,
+		}
+		physical := columnManifestAssetRefForScan{
+			Ref:  ColumnAssetRef{Generation: 3, PartID: 42},
+			Rows: 100,
+		}
+		if err := validateColumnStringDictPartManifestMatch(typedRef, physical, 42, 100, 100); err != nil {
+			t.Fatalf("matching manifest/image failed: %v", err)
+		}
+		if err := validateColumnStringDictPartManifestMatch(typedRef, physical, 99, 100, 100); err == nil {
+			t.Fatal("expected error for mismatched image PartID")
+		}
+		if err := validateColumnStringDictPartManifestMatch(typedRef, physical, 42, 100, 0); err == nil {
+			t.Fatal("expected error for decoded zero-row image vs non-zero manifest")
+		}
+		if err := validateColumnStringDictPartManifestMatch(typedRef, physical, 42, 99, 99); err == nil {
+			t.Fatal("expected error for image/decoded rows != manifest rows")
+		}
+		if err := validateColumnStringDictPartManifestMatch(typedRef, physical, 42, 101, 100); err == nil {
+			t.Fatal("expected error for image header rows != decoded descriptor rows")
+		}
+		physicalMismatch := physical
+		physicalMismatch.Rows = 101
+		if err := validateColumnStringDictPartManifestMatch(typedRef, physicalMismatch, 42, 100, 100); err == nil {
+			t.Fatal("expected error for decoded rows != physical rows")
+		}
+	})
 }
 
 func TestScanColumnStringDictionariesParallel_ZeroRowCodeIOAndCorruptDictFailClosed(t *testing.T) {
@@ -346,12 +423,17 @@ func TestScanColumnStringDictionariesParallel_ZeroRowCodeIOAndCorruptDictFailClo
 	}, ColumnRetainedPayloadNonColumn, nil)
 	defer cleanup()
 
-	const nRows = 16384
+	// Use 65,536 rows with high-entropy dictionary code assignments so s_a's
+	// compressed row-code section is substantially larger than the 64 KiB Stage-1
+	// header prefix and larger than descriptor+dictionary checksum bytes.
+	const nRows = 65536
 	ids := make([][]byte, nRows)
 	docs := make([][]byte, nRows)
 	for r := 0; r < nRows; r++ {
-		sA := fmt.Sprintf("alpha-key-%04d", r%512)
-		sB := fmt.Sprintf("beta-key-%04d-%016x", r%2048, uint64(r)*0x9e3779b97f4a7c15)
+		codeA := ((uint64(r) * 2654435761) >> 8) & 511
+		codeB := ((uint64(r) * 11400714819323198485) >> 12) & 2047
+		sA := fmt.Sprintf("alpha-key-%04d", codeA)
+		sB := fmt.Sprintf("beta-key-%04d-%016x", codeB, codeB*0x9e3779b97f4a7c15)
 		raw, err := json.Marshal(map[string]any{"s_a": sA, "s_b": sB})
 		if err != nil {
 			t.Fatalf("json.Marshal: %v", err)
@@ -382,12 +464,17 @@ func TestScanColumnStringDictionariesParallel_ZeroRowCodeIOAndCorruptDictFailClo
 		t.Fatalf("expected s_a column data section, got ok=%v len=%d", okCol, sAColSec.Length)
 	}
 
-	// 1. Corrupt s_a's ROW-CODE column data section — dict-only scan must NEVER
-	//    touch or verify row-code bytes, so scanning s_a's dictionary succeeds
-	//    and returns exact 512 distinct strings, AND MADV_WILLNEED never advises
-	//    the row-code data range!
+	// 1. Corrupt s_a's ROW-CODE column data section — dict-only scan on a
+	//    section-scoped mmap view must NEVER read, checksum, or advise s_a's
+	//    row-code bytes, so scanning s_a's dictionary succeeds with exact 512
+	//    distinct strings and 0 whole-part checksum bytes!
 	if i2MmapPoolPlatformSupportsMmap() {
+		corruptColDataRelOff := int64(sAColSec.Offset + sAColSec.Length - 1)
+		corruptPartFileByteAt(t, rootDir, ref, corruptColDataRelOff)
 		resetAllColdColumnCachesForRoot(rootDir)
+
+		fullBefore := columnAssetFullChecksumBytes.Load()
+		secBefore := columnAssetSectionChecksumBytes.Load()
 		var (
 			mu      sync.Mutex
 			advised []columnAssetByteRange
@@ -407,21 +494,38 @@ func TestScanColumnStringDictionariesParallel_ZeroRowCodeIOAndCorruptDictFailClo
 			return nil
 		})
 		columnAssetMadviseWillNeedHook.Store(nil)
+		fullDelta := columnAssetFullChecksumBytes.Load() - fullBefore
+		secDelta := columnAssetSectionChecksumBytes.Load() - secBefore
+
+		// Restore s_a's row-code byte immediately so subsequent Verify tests
+		// validate only dictionary corruption.
+		corruptPartFileByteAt(t, rootDir, ref, corruptColDataRelOff)
+
 		if scanErr != nil {
-			t.Fatalf("dict-only scan s_a: %v", scanErr)
+			t.Fatalf("dict-only scan s_a with corrupt row-code byte failed: %v", scanErr)
 		}
 		if gotCount != 512 || stats.GranulesScanned != 0 {
 			t.Fatalf("gotCount=%d granules=%d want 512, 0", gotCount, stats.GranulesScanned)
 		}
+		if fullDelta != 0 {
+			t.Fatalf("dict-only cold CachedVerify scan triggered whole-part checksum bytes=%d, want 0", fullDelta)
+		}
+		if secDelta <= 0 || secDelta >= int64(sAColSec.Length) {
+			t.Fatalf("dict-only cold CachedVerify section checksum bytes=%d, want in (0, s_a row-code len=%d)", secDelta, sAColSec.Length)
+		}
 		colDataStart := ref.Offset + int64(sAColSec.Offset)
 		colDataEnd := colDataStart + int64(sAColSec.Length)
 		for _, ev := range advised {
-			// Stage-1 64 KiB header prefix (off == ref.Offset) is allowed to overlap
-			// early file bytes in tiny parts, but no range starting inside colData may be advised.
-			if ev.off > ref.Offset && ev.off < colDataEnd && ev.off+ev.length > colDataStart {
-				t.Fatalf("dict-only scan unexpectedly advised row-code section [%d:%d] via range [%d:%d]",
-					colDataStart, colDataEnd, ev.off, ev.off+ev.length)
+			overlaps := ev.off < colDataEnd && ev.off+ev.length > colDataStart
+			if !overlaps {
+				continue
 			}
+			// Only the bounded Stage-1 header prefix at ref.Offset is exempt.
+			if ev.off == ref.Offset && ev.length <= columnLookaheadMetaPrefixBytes {
+				continue
+			}
+			t.Fatalf("dict-only scan unexpectedly advised row-code section [%d:%d] via range [%d:%d]",
+				colDataStart, colDataEnd, ev.off, ev.off+ev.length)
 		}
 	}
 

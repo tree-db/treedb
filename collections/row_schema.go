@@ -196,6 +196,18 @@ func equalEncodedRowPrimaryKeyID(id []byte, col RowColumnDef, v RowValue) (bool,
 	}
 }
 
+// AppendRowPrimaryKeyID appends the canonical encoded primary key for (col, v)
+// onto dst and returns the extended slice plus the newly appended sub-slice
+// (cap-clamped so callers cannot overwrite adjacent entries in a shared slab).
+func AppendRowPrimaryKeyID(dst []byte, col RowColumnDef, v RowValue) ([]byte, []byte, error) {
+	start := len(dst)
+	next, err := appendEncodedRowPrimaryKeyID(dst, col, v)
+	if err != nil {
+		return next, nil, err
+	}
+	return next, next[start:len(next):len(next)], nil
+}
+
 // EncodeRowPrimaryKeyID encodes a non-null RowSchema primary key (or declared
 // _id) value into canonical, UTF-8-safe, byte-order-preserving _id bytes.
 //

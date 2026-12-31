@@ -176,15 +176,19 @@ func TestQuantizedOnlyConcurrentScaling(t *testing.T) {
 				t.Fatalf("codec=%s quantizedReaders=%d after mixed 8T burst; want 1", q.Name, readerCountAfterMixed)
 			}
 
-			// Verify 0 allocs/op on steady-state quantized_only buffered search.
-			allocs := testing.AllocsPerRun(20, func() {
-				resp, sErr := col.SearchVectorIndexWithBuffer(warmOpts, &warmBuf)
-				if sErr != nil || len(resp.Results) != topK {
-					t.Fatalf("alloc check %s: err=%v len=%d", q.Name, sErr, len(resp.Results))
+			// Verify 0 allocs/op on steady-state quantized_only buffered search in an
+			// isolated subprocess so unrelated package background work cannot skew
+			// process-global testing.AllocsPerRun counters.
+			if !collectionsRaceEnabled && enterIsolatedVectorAllocationGate(t, "quantized-only-concurrent-scaling-"+q.Name) {
+				allocs := testing.AllocsPerRun(20, func() {
+					resp, sErr := col.SearchVectorIndexWithBuffer(warmOpts, &warmBuf)
+					if sErr != nil || len(resp.Results) != topK {
+						panic(fmt.Sprintf("alloc check %s: err=%v len=%d", q.Name, sErr, len(resp.Results)))
+					}
+				})
+				if allocs != 0 {
+					t.Fatalf("codec=%s quantized_only SearchVectorIndexWithBuffer allocs/op=%.1f want 0", q.Name, allocs)
 				}
-			})
-			if allocs != 0 {
-				t.Fatalf("codec=%s quantized_only SearchVectorIndexWithBuffer allocs/op=%.1f want 0", q.Name, allocs)
 			}
 		})
 	}

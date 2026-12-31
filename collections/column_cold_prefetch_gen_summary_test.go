@@ -1117,6 +1117,9 @@ func TestColumnGenerationSummary_EncryptedRootProtectsSidecar(t *testing.T) {
 	if _, err := col.QueryColumnMetadataAggregates(ctx, specs); err == nil {
 		t.Fatalf("wrong key must fail closed")
 	}
+	// Pop wrongFC before re-registering fc so the single deferred unregister leaves
+	// explicitColumnAssetCiphers empty after this test finishes.
+	UnregisterColumnAssetCipher(rootDir)
 
 	// Correct key with tampered ciphertext (even byte 0 of envelope!) -> MUST fail closed!
 	RegisterColumnAssetCipher(rootDir, fc)

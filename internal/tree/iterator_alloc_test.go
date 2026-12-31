@@ -443,6 +443,7 @@ type batchCallRecord struct {
 type recordingBatchReader struct {
 	vals           map[page.ValuePtr][]byte
 	returnView     bool
+	skipRecord     bool
 	batches        []batchCallRecord
 	lastDstSlices  [][]byte
 	captureLastDst bool
@@ -465,6 +466,20 @@ func (r *recordingBatchReader) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [
 		dst = make([][]byte, len(ptrs))
 	} else {
 		dst = dst[:len(ptrs)]
+	}
+	if r.skipRecord {
+		for i, ptr := range ptrs {
+			v, ok := r.vals[ptr]
+			if !ok {
+				return nil, fmt.Errorf("missing ptr %v", ptr)
+			}
+			if r.returnView {
+				dst[i] = v
+			} else {
+				dst[i] = append(dst[i][:0], v...)
+			}
+		}
+		return dst, nil
 	}
 	rec := batchCallRecord{
 		dstCaps: make([]int, len(ptrs)),
@@ -1106,6 +1121,68 @@ func BenchmarkIteratorKeysOnlyClose_InheritedLargeArena(b *testing.B) {
 		for it.Valid() {
 			sink += len(it.UnsafeKey())
 			it.Next()
+		}
+		if err := it.Close(); err != nil {
+			b.Fatalf("Close: %v", err)
+		}
+	}
+	if sink == 0 {
+		b.Fatal("zero sink")
+	}
+}
+
+func BenchmarkIteratorPrefetchOverflow_MixedSizeAndReopen(b *testing.B) {
+	// Representative mixed-size scan + reopen workload matching live host185:
+	// - Large 32x16 KiB groups expand prefetchOverflowBufs to 512 KiB (32 bufs)
+	// - 2 consecutive small 32x256 B groups trigger dropPrefetchOverflowBufs
+	// - Subsequent large 32x16 KiB groups reacquire 32x16 KiB overflow bufs
+	// - Close() trims 512 KiB -> 256 KiB per-iterator pool budget, releasing
+	//   the remaining 16x16 KiB overflow bufs into the bounded freelist.
+	reader := &recordingBatchReader{vals: make(map[page.ValuePtr][]byte), skipRecord: true}
+	tr, _, expected, cleanup := buildMultiGroupMockTree(b, [][]int{
+		makeUniformGroup(32, 16<<10),
+		makeUniformGroup(32, 16<<10),
+		makeUniformGroup(32, 256),
+		makeUniformGroup(32, 256),
+		makeUniformGroup(32, 16<<10),
+		makeUniformGroup(32, 16<<10),
+	}, reader)
+	defer cleanup()
+
+	// Warm once so steady-state pool + freelist reuse is measured cleanly.
+	warm := tr.Iterator(nil, nil)
+	warmCount := 0
+	for warm.Valid() {
+		if len(warm.UnsafeValue()) != len(expected[warmCount]) {
+			_ = warm.Close()
+			b.Fatalf("warmup len mismatch at %d", warmCount)
+		}
+		warmCount++
+		warm.Next()
+	}
+	if err := warm.Error(); err != nil {
+		_ = warm.Close()
+		b.Fatalf("warmup err: %v", err)
+	}
+	if err := warm.Close(); err != nil {
+		b.Fatalf("warmup Close: %v", err)
+	}
+	if warmCount != len(expected) {
+		b.Fatalf("warmup count=%d want %d", warmCount, len(expected))
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink int
+	for i := 0; i < b.N; i++ {
+		it := tr.Iterator(nil, nil)
+		for it.Valid() {
+			sink += len(it.UnsafeValue())
+			it.Next()
+		}
+		if err := it.Error(); err != nil {
+			_ = it.Close()
+			b.Fatalf("iter err: %v", err)
 		}
 		if err := it.Close(); err != nil {
 			b.Fatalf("Close: %v", err)

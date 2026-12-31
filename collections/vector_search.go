@@ -159,7 +159,7 @@ func (c *Collection) searchVectorsExactWithRead(query []float32, opts VectorSear
 	var scratch func(uint64) error
 	if c.nativeJSON != nil {
 		if read == nil {
-			read, err = c.nativeJSON.Capture(c.name)
+			read, err = c.captureNativeRead()
 			if err != nil {
 				return nil, err
 			}
@@ -226,9 +226,34 @@ func (c *Collection) searchVectorsExactWithRead(query []float32, opts VectorSear
 	}
 
 	if opts.IndexRangeFilter != nil {
-		ids, _, err := c.vectorSearchIndexRangeDocumentIDs(opts.IndexRangeFilter, 0)
-		if err != nil {
-			return nil, err
+		var (
+			ids [][]byte
+			err error
+		)
+		if read != nil {
+			if err := ValidateIndexName(opts.IndexRangeFilter.IndexName); err != nil {
+				return nil, err
+			}
+			rangeOpts := opts.IndexRangeFilter.Range
+			rangeOpts.Limit = 0
+			if rangeOpts.Desc {
+				return nil, errors.New("collections: descending index range scans are not supported")
+			}
+			_, indexFound, scanErr := read.scanIndexRangeWithBorrow(opts.IndexRangeFilter.IndexName, rangeOpts, false, false, func(id, _ []byte) (bool, error) {
+				ids = append(ids, bytes.Clone(id))
+				return true, nil
+			})
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			if !indexFound {
+				return nil, fmt.Errorf("collections: index %q not found", opts.IndexRangeFilter.IndexName)
+			}
+		} else {
+			ids, _, err = c.vectorSearchIndexRangeDocumentIDs(opts.IndexRangeFilter, 0)
+			if err != nil {
+				return nil, err
+			}
 		}
 		for _, id := range ids {
 			var document []byte

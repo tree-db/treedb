@@ -516,17 +516,31 @@ func TestSQLDocumentTableAlterWithRLSEnabledNonEmpty(t *testing.T) {
 					t.Fatalf("OpenCollection rls_doc: %v", oErr)
 				}
 				colBypass.SetRLSPolicy(policy)
-				// collections.Transaction.ensureCollectionLocked unconditionally rejects
-				// RLS-enabled collections until Transaction carries a Principal context.
+				// Explicit SQL transaction with AllowBypass principal authorizes
+				// DDL on the RLS-enabled table, while an ordinary direct
+				// collections.Transaction without DDL bypass authorization still
+				// rejects with ErrRLSMissingPrincipal.
+				rawTx, rErr := mgr.BeginTransaction()
+				if rErr != nil {
+					t.Fatalf("BeginTransaction rawTx: %v", rErr)
+				}
+				if _, gErr := rawTx.Get("rls_doc", []byte("r1")); !errors.Is(gErr, collections.ErrRLSMissingPrincipal) {
+					_ = rawTx.Abort()
+					t.Fatalf("expected ErrRLSMissingPrincipal from ordinary Transaction on RLS-enabled table, got %v", gErr)
+				}
+				_ = rawTx.Abort()
+
 				txBypass, err := db.BeginTx(bypassCtx, nil)
 				if err != nil {
 					t.Fatalf("BeginTx txBypass: %v", err)
 				}
-				if _, err := txBypass.ExecContext(bypassCtx, `ALTER TABLE rls_doc ADD COLUMN tx_note TEXT`); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+				if _, err := txBypass.ExecContext(bypassCtx, `ALTER TABLE rls_doc ADD COLUMN tx_note TEXT`); err != nil {
 					_ = txBypass.Rollback()
-					t.Fatalf("expected ErrRLSMissingPrincipal from Transaction on RLS-enabled table, got %v", err)
+					t.Fatalf("expected tx ALTER TABLE with AllowBypass to succeed, got %v", err)
 				}
-				_ = txBypass.Rollback()
+				if err := txBypass.Rollback(); err != nil {
+					t.Fatalf("Rollback txBypass: %v", err)
+				}
 			}
 
 			colAfter, err := mgr.OpenCollection("rls_doc")

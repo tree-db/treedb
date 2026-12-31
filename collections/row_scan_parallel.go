@@ -977,7 +977,7 @@ func (c *Collection) nativeScanBorrowedDocumentsParallel(
 	if c.manager.isClosing() {
 		return backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return err
 	}
@@ -1450,7 +1450,7 @@ func (c *Collection) nativeScanBorrowedDocumentsParallelPartitions(
 	if c.manager.isClosing() {
 		return backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return err
 	}

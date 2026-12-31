@@ -844,6 +844,7 @@ type sqlSavepoint struct {
 	txStagedCreateRefs      map[string]struct{}
 	txStagedSerial          map[string]map[string]int64
 	txTypeBindings          map[string]map[string]string
+	txTypeSnapshots         map[string]map[string][]byte
 	txCompressionProfilesTx *collections.Transaction
 	txCompressionProfiles   map[string]collections.CompressionBalanceProfile
 	txConstraintMode        map[string]bool
@@ -875,6 +876,7 @@ type sqlConn struct {
 	txStagedCreateRefs          map[string]struct{}
 	txStagedSerial              map[string]map[string]int64
 	txTypeBindings              map[string]map[string]string
+	txTypeSnapshots             map[string]map[string][]byte
 	txCompressionProfilesTx     *collections.Transaction
 	txCompressionProfiles       map[string]collections.CompressionBalanceProfile
 	txConstraintMode            map[string]bool

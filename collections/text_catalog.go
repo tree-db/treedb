@@ -80,14 +80,10 @@ func (c *Collection) createTextIndexOnce(def TextIndexDefinition) (*CollectionMe
 	if snap == nil {
 		return nil, emptyStats, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, false)
 	if err != nil {
 		_ = snap.Close()
 		return nil, emptyStats, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, emptyStats, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -298,14 +294,10 @@ func (c *Collection) dropTextIndexOnce(name string) (*CollectionMeta, error) {
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, false)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -328,11 +320,13 @@ func (c *Collection) dropTextIndexOnce(name string) (*CollectionMeta, error) {
 		return nil, ErrIndexNotFound
 	}
 	newMeta, err := normalizeCollectionMeta(CollectionMeta{
-		Name:          baseMeta.Name,
-		Options:       baseMeta.Options,
-		Indexes:       baseMeta.Indexes,
-		VectorIndexes: baseMeta.VectorIndexes,
-		TextIndexes:   nextTextIndexes,
+		Name:           baseMeta.Name,
+		PrivateStaging: baseMeta.PrivateStaging,
+		RequiresRLS:    baseMeta.RequiresRLS,
+		Options:        baseMeta.Options,
+		Indexes:        baseMeta.Indexes,
+		VectorIndexes:  baseMeta.VectorIndexes,
+		TextIndexes:    nextTextIndexes,
 	})
 	if err != nil {
 		return nil, err
@@ -403,12 +397,9 @@ func (c *Collection) loadCurrentCatalogForAcceptedTextIndexMutation() (*collecti
 		return nil, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, false)
 	if err != nil {
 		return nil, err
-	}
-	if catalog == nil {
-		return nil, errCollectionNotFound
 	}
 	c.setMeta(catalog.meta)
 	c.rememberCatalog(snap, catalog)
@@ -488,11 +479,13 @@ func addTextIndexToCollectionMeta(meta CollectionMeta, def TextIndexDefinition) 
 		return CollectionMeta{}, TextIndexDefinition{}, fmt.Errorf("collections: duplicate index %q", def.Name)
 	}
 	candidate := CollectionMeta{
-		Name:          meta.Name,
-		Options:       meta.Options,
-		Indexes:       append([]IndexDefinition(nil), meta.Indexes...),
-		VectorIndexes: copyVectorIndexDefinitions(meta.VectorIndexes),
-		TextIndexes:   append(copyTextIndexDefinitions(meta.TextIndexes), def),
+		Name:           meta.Name,
+		PrivateStaging: meta.PrivateStaging,
+		RequiresRLS:    meta.RequiresRLS,
+		Options:        meta.Options,
+		Indexes:        append([]IndexDefinition(nil), meta.Indexes...),
+		VectorIndexes:  copyVectorIndexDefinitions(meta.VectorIndexes),
+		TextIndexes:    append(copyTextIndexDefinitions(meta.TextIndexes), def),
 	}
 	normalized, err := normalizeCollectionMeta(candidate)
 	if err != nil {

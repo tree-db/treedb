@@ -3,6 +3,8 @@ package sql
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -303,21 +305,169 @@ func formatShowCreateTableWithProfile(meta collections.CollectionMeta, profile c
 	return formatShowCreateTableWithProfileAndDefault(meta, profile, collections.CompressionBalanceAuto)
 }
 
+func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
+	d := strings.ToUpper(strings.Join(strings.Fields(raw), " "))
+	if d == "" {
+		return "", false
+	}
+	switch d {
+	case "INT2":
+		return "SMALLINT", true
+	case "INT4":
+		return "INTEGER", true
+	case "INTEGER", "INT", "SMALLINT", "BIGINT", "OID",
+		"REAL", "FLOAT4", "DOUBLE PRECISION",
+		"NUMERIC", "DECIMAL",
+		"BOOLEAN", "TEXT", "VARCHAR", "CHAR", "NAME",
+		"BIT", "VARBIT", "BIT VARYING",
+		"JSON", "JSONB", "DATE", "UUID",
+		"TIMESTAMP", "TIMESTAMPTZ",
+		"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE",
+		"TIMETZ", "INTERVAL",
+		"INET", "CIDR", "MACADDR", "MACADDR8", "MONEY",
+		"REGCLASS", "REGTYPE", "REGPROC", "JSONPATH",
+		"TSVECTOR", "TSQUERY", "REGCONFIG",
+		"BYTEA", "BINARY", "VARBINARY", "BLOB":
+		return d, true
+	}
+	for _, tzSuffix := range []string{" WITH TIME ZONE", " WITHOUT TIME ZONE"} {
+		if strings.HasSuffix(d, tzSuffix) {
+			base := strings.TrimSpace(strings.TrimSuffix(d, tzSuffix))
+			if strings.HasPrefix(base, "TIMESTAMP(") && strings.HasSuffix(base, ")") {
+				inner := strings.TrimSpace(base[len("TIMESTAMP(") : len(base)-1])
+				if inner != "" {
+					allDigits := true
+					for i := 0; i < len(inner); i++ {
+						if inner[i] < '0' || inner[i] > '9' {
+							allDigits = false
+							break
+						}
+					}
+					if allDigits {
+						return "TIMESTAMP(" + inner + ")" + tzSuffix, true
+					}
+				}
+			}
+		}
+	}
+	if strings.HasSuffix(d, ")") {
+		for _, prefix := range []string{"NUMERIC(", "DECIMAL("} {
+			if strings.HasPrefix(d, prefix) {
+				inner := strings.TrimSpace(d[len(prefix) : len(d)-1])
+				parts := strings.Split(inner, ",")
+				if len(parts) == 1 || len(parts) == 2 {
+					valid := true
+					var normParts []string
+					for _, part := range parts {
+						p := strings.TrimSpace(part)
+						if p == "" {
+							valid = false
+							break
+						}
+						for i := 0; i < len(p); i++ {
+							if p[i] < '0' || p[i] > '9' {
+								valid = false
+								break
+							}
+						}
+						if !valid {
+							break
+						}
+						normParts = append(normParts, p)
+					}
+					if valid {
+						return prefix + strings.Join(normParts, ",") + ")", true
+					}
+				}
+			}
+		}
+		for _, prefix := range []string{"VARCHAR(", "CHAR(", "BIT(", "VARBIT(", "BIT VARYING(", "TIMESTAMP(", "TIMESTAMPTZ(", "TIMETZ(", "VECTOR("} {
+			if strings.HasPrefix(d, prefix) {
+				inner := strings.TrimSpace(d[len(prefix) : len(d)-1])
+				if inner != "" {
+					allDigits := true
+					for i := 0; i < len(inner); i++ {
+						if inner[i] < '0' || inner[i] > '9' {
+							allDigits = false
+							break
+						}
+					}
+					if allDigits {
+						return prefix + inner + ")", true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
 func formatShowCreateRowColumnDef(col collections.RowColumnDef, vectorDimsByCol map[string]int) string {
+	return formatShowCreateRowColumnDefWithOptions(col, vectorDimsByCol, false)
+}
+
+func formatShowCreateRowColumnDefWithOptions(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool) string {
+	return formatShowCreateRowColumnDefWithOptionsAndUserType(col, vectorDimsByCol, preserveDeclaredType, "")
+}
+
+func formatShowCreateUserTypeName(raw string) string {
+	schema, name, hasSchema := strings.Cut(raw, ".")
+	if !hasSchema {
+		return quoteShowCreateIdent("public") + "." + quoteShowCreateIdent(raw)
+	}
+	return quoteShowCreateIdent(schema) + "." + quoteShowCreateIdent(name)
+}
+
+func isPreservedBitOrVarbitDeclaredType(preserved string) bool {
+	return preserved == "BIT" || preserved == "VARBIT" || preserved == "BIT VARYING" ||
+		strings.HasPrefix(preserved, "BIT(") || strings.HasPrefix(preserved, "VARBIT(") ||
+		strings.HasPrefix(preserved, "BIT VARYING(")
+}
+
+func formatShowCreateRowColumnType(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool) string {
 	typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
 	if col.AutoIncrement && col.Type == collections.RowColInt64 {
 		typeStr = "BIGSERIAL"
+		if preserveDeclaredType && col.ArrayElementType == "" && col.DeclaredType != "" {
+			switch strings.ToUpper(strings.TrimSpace(col.DeclaredType)) {
+			case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
+				typeStr = "SMALLSERIAL"
+			case "INTEGER", "INT", "INT4", "SERIAL", "SERIAL4":
+				typeStr = "SERIAL"
+			}
+		}
 	} else if col.Type == collections.RowColFloat32Vector {
 		if dim := vectorDimsByCol[col.Name]; dim > 0 {
 			typeStr = fmt.Sprintf("VECTOR(%d)", dim)
+		} else if col.DeclaredType != "" {
+			if preserved, ok := formatPreservedShowCreateDeclaredType(col.DeclaredType); ok && strings.HasPrefix(preserved, "VECTOR(") {
+				typeStr = preserved
+			}
 		}
-	} else if col.Type == collections.RowColString && col.ArrayElementType == "" && col.DeclaredType != "" {
-		d := strings.ToUpper(strings.TrimSpace(col.DeclaredType))
-		if d == "DATE" || d == "UUID" ||
-			d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
-			d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(") {
-			typeStr = d
+	} else if col.ArrayElementType == "" && col.DeclaredType != "" {
+		if preserved, ok := formatPreservedShowCreateDeclaredType(col.DeclaredType); ok {
+			if preserveDeclaredType {
+				typeStr = preserved
+			} else if col.Type == collections.RowColInt64 && preserved == "OID" {
+				typeStr = preserved
+			} else if col.Type == collections.RowColString && (preserved == "DATE" || preserved == "UUID" ||
+				isPreservedBitOrVarbitDeclaredType(preserved) ||
+				preserved == "TIMESTAMP" || strings.HasPrefix(preserved, "TIMESTAMP(") ||
+				preserved == "TIMESTAMPTZ" || strings.HasPrefix(preserved, "TIMESTAMPTZ(")) {
+				typeStr = preserved
+			} else if preserved == "NUMERIC" || preserved == "DECIMAL" ||
+				strings.HasPrefix(preserved, "NUMERIC(") || strings.HasPrefix(preserved, "DECIMAL(") {
+				typeStr = preserved
+			}
 		}
+	}
+	return typeStr
+}
+
+func formatShowCreateRowColumnDefWithOptionsAndUserType(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool, userTypeName string) string {
+	typeStr := formatShowCreateRowColumnType(col, vectorDimsByCol, preserveDeclaredType)
+	if userTypeName != "" {
+		typeStr = formatShowCreateUserTypeName(userTypeName)
 	}
 	def := quoteShowCreateIdent(col.Name) + " " + typeStr
 	if !col.Nullable && !col.AutoIncrement {
@@ -361,6 +511,10 @@ func formatShowCreateUniqueConstraints(indexes []collections.IndexDefinition) []
 }
 
 func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta, profile, defaultProfile collections.CompressionBalanceProfile) string {
+	return formatShowCreateTableWithProfileAndDefaultAndTypes(meta, profile, defaultProfile, nil)
+}
+
+func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.CollectionMeta, profile, defaultProfile collections.CompressionBalanceProfile, colUserTypes map[string]string) string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE ")
 	b.WriteString(quoteShowCreateTableName(meta.Name))
@@ -382,7 +536,7 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 	var colDefs []string
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		for _, col := range meta.Options.RowSchema.Columns {
-			colDefs = append(colDefs, formatShowCreateRowColumnDef(col, vectorDimsByCol))
+			colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptionsAndUserType(col, vectorDimsByCol, false, colUserTypes[col.Name]))
 		}
 		for _, cc := range meta.Options.RowSchema.CheckConstraints {
 			var cb strings.Builder
@@ -435,20 +589,46 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 			colDefs = append(colDefs, fb.String())
 		}
 		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
+	} else if meta.Options.RowSchema == nil && collections.InferCollectionEngine(meta) == collections.EngineDocument &&
+		len(documentDeclaredAndConstrainedColumns(meta)) > 0 {
+		orderedCols := documentDeclaredAndConstrainedColumns(meta)
+		var dcByName map[string]collections.DocumentColumnConstraint
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			dcByName = make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				dcByName[cc.Name] = cc
+			}
+		}
+		for _, colName := range orderedCols {
+			if cc, ok := dcByName[colName]; ok {
+				colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptionsAndUserType(cc.ToRowColumnDef(), vectorDimsByCol, true, colUserTypes[colName]))
+			} else if ut := colUserTypes[colName]; ut != "" {
+				colDefs = append(colDefs, quoteShowCreateIdent(colName)+" "+formatShowCreateUserTypeName(ut))
+			} else if declType := lookupDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName); declType != "" {
+				colDefs = append(colDefs, quoteShowCreateIdent(colName)+" "+declType)
+			}
+		}
+		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
 	} else if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
 		for _, cc := range meta.Options.DocumentConstraints.Columns {
-			colDefs = append(colDefs, formatShowCreateRowColumnDef(cc.ToRowColumnDef(), vectorDimsByCol))
+			colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptionsAndUserType(cc.ToRowColumnDef(), vectorDimsByCol, true, colUserTypes[cc.Name]))
 		}
 		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
 	} else if layoutErr == nil && len(layout.Fields) > 0 {
 		for _, field := range layout.Fields {
 			typeStr := formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)
-			if rawDecl := declaredByCol[field.Name]; rawDecl != "" {
-				d := strings.ToUpper(strings.TrimSpace(rawDecl))
-				if d == "DATE" || d == "UUID" ||
-					d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
-					d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(") {
-					typeStr = d
+			if ut := colUserTypes[field.Name]; ut != "" {
+				typeStr = formatShowCreateUserTypeName(ut)
+			} else if rawDecl := declaredByCol[field.Name]; rawDecl != "" {
+				if preserved, ok := formatPreservedShowCreateDeclaredType(rawDecl); ok {
+					if preserved == "OID" || preserved == "DATE" || preserved == "UUID" ||
+						isPreservedBitOrVarbitDeclaredType(preserved) ||
+						preserved == "TIMESTAMP" || strings.HasPrefix(preserved, "TIMESTAMP(") ||
+						preserved == "TIMESTAMPTZ" || strings.HasPrefix(preserved, "TIMESTAMPTZ(") ||
+						preserved == "NUMERIC" || preserved == "DECIMAL" ||
+						strings.HasPrefix(preserved, "NUMERIC(") || strings.HasPrefix(preserved, "DECIMAL(") {
+						typeStr = preserved
+					}
 				}
 			}
 			def := quoteShowCreateIdent(field.Name) + " " + typeStr
@@ -462,6 +642,8 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 		b.WriteString(" (")
 		b.WriteString(strings.Join(colDefs, ", "))
 		b.WriteString(")")
+	} else if isExplicitZeroColumnTable(meta) {
+		b.WriteString(" ()")
 	}
 
 	eng := collections.InferCollectionEngine(meta)
@@ -488,6 +670,28 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 			withOpts = append(withOpts, "document_format = 'json'")
 		case collections.DocumentFormatBSON:
 			withOpts = append(withOpts, "document_format = 'bson'")
+		}
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			orderedCols := documentDeclaredAndConstrainedColumns(meta)
+			dcCols := meta.Options.DocumentConstraints.Columns
+			if len(dcCols) < len(orderedCols) {
+				quoted := make([]string, len(dcCols))
+				for i, cc := range dcCols {
+					quoted[i] = quoteShowCreateIdent(cc.Name)
+				}
+				withOpts = append(withOpts, "document_constraints = ("+strings.Join(quoted, ", ")+")")
+			} else {
+				needsExplicitDocConstraints := true
+				for _, cc := range dcCols {
+					if cc.PrimaryKey || cc.NotNull || cc.AutoIncrement || cc.DefaultExpr != "" {
+						needsExplicitDocConstraints = false
+						break
+					}
+				}
+				if needsExplicitDocConstraints {
+					withOpts = append(withOpts, "document_constraints = 'strict'")
+				}
+			}
 		}
 	}
 	if profile.Valid() && (profile != collections.CompressionBalanceAuto || defaultProfile != collections.CompressionBalanceAuto) {
@@ -530,15 +734,56 @@ func execShowCreateTableInTx(ctx context.Context, mgr *collections.CollectionMan
 	return execShowCreateTableInTxWithDefault(ctx, mgr, tx, table, collections.CompressionBalanceAuto)
 }
 
-func validateShowCreateTableSupported(meta collections.CollectionMeta) error {
-	if meta.Options.RowSchema == nil &&
-		(meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0) &&
-		collections.InferCollectionEngine(meta) == collections.EngineDocument {
+func validateShowCreateTableSupported(meta collections.CollectionMeta, colUserTypes map[string]string) error {
+	if meta.Options.RowSchema == nil && collections.InferCollectionEngine(meta) == collections.EngineDocument {
+		orderedCols := documentDeclaredAndConstrainedColumns(meta)
+		var dcByName map[string]struct{}
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			dcByName = make(map[string]struct{}, len(meta.Options.DocumentConstraints.Columns))
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				dcByName[cc.Name] = struct{}{}
+			}
+		}
+		hasColumnType := func(colName string) bool {
+			if _, ok := dcByName[colName]; ok {
+				return true
+			}
+			if lookupDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName) != "" {
+				return true
+			}
+			return colUserTypes != nil && colUserTypes[colName] != ""
+		}
+		// Reject older ENGINE = document catalogs whose declared column types
+		// were not persisted rather than emitting DDL that drops or rewrites
+		// the declared column list.
+		for _, colName := range orderedCols {
+			if hasColumnType(colName) {
+				continue
+			}
+			return &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("SHOW CREATE TABLE does not support ENGINE = document table %q: column %q has no persisted SQL type metadata", meta.Name, colName),
+			}
+		}
 		for _, idx := range meta.Indexes {
-			if idx.Constraint && idx.Unique {
-				return &SQLStateError{
-					Code:    "0A000",
-					Message: fmt.Sprintf("SHOW CREATE TABLE does not yet support ENGINE = document table %q with UNIQUE constraints (column SQL types are not persisted)", meta.Name),
+			if !idx.Constraint || !idx.Unique {
+				continue
+			}
+			var keyCols []string
+			if len(idx.Components) > 0 {
+				keyCols = make([]string, len(idx.Components))
+				for i, comp := range idx.Components {
+					keyCols[i] = comp.Field
+				}
+			} else if idx.Field != "" {
+				keyCols = []string{idx.Field}
+			}
+			for _, kc := range keyCols {
+				if !hasColumnType(kc) {
+					return &SQLStateError{
+						Code:    "0A000",
+						Message: fmt.Sprintf("SHOW CREATE TABLE does not yet support ENGINE = document table %q with UNIQUE constraints (column SQL types are not persisted)", meta.Name),
+					}
 				}
 			}
 		}
@@ -546,7 +791,44 @@ func validateShowCreateTableSupported(meta collections.CollectionMeta) error {
 	return nil
 }
 
+func resolveShowCreateColumnUserTypes(mgr *collections.CollectionManager, txTypeBindings map[string]map[string]string, table string) (map[string]string, error) {
+	if txTypeBindings != nil {
+		if cols, ok := txTypeBindings[table]; ok {
+			return cols, nil
+		}
+	}
+	if mgr == nil {
+		return nil, nil
+	}
+	typesCol, err := mgr.OpenCollection(reservedTypesCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if typesCol == nil {
+		return nil, nil
+	}
+	raw, err := typesCol.Get([]byte("col:" + table))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var rec persistedTableTypeBindings
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil, fmt.Errorf("treedb/sql: decode type bindings for table %q: %w", table, err)
+	}
+	return rec.Columns, nil
+}
+
 func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string, defaultProfile collections.CompressionBalanceProfile) (driver.Rows, error) {
+	return execShowCreateTableInTxWithDefaultAndTypes(ctx, mgr, tx, table, defaultProfile, nil)
+}
+
+func execShowCreateTableInTxWithDefaultAndTypes(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string, defaultProfile collections.CompressionBalanceProfile, txTypeBindings map[string]map[string]string) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -558,12 +840,16 @@ func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.Co
 			if st.StagedDropped {
 				return nil, fmt.Errorf("treedb/sql: table %q does not exist", table)
 			}
-			if err := validateShowCreateTableSupported(st.Meta); err != nil {
+			colUserTypes, err := resolveShowCreateColumnUserTypes(mgr, txTypeBindings, st.Meta.Name)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateShowCreateTableSupported(st.Meta, colUserTypes); err != nil {
 				return nil, err
 			}
 			return &showCreateTableRows{
 				table:     st.Meta.Name,
-				createDDL: formatShowCreateTableWithProfileAndDefault(st.Meta, lookupEffectiveTableCompressionProfile(mgr, st.Meta), defaultProfile),
+				createDDL: formatShowCreateTableWithProfileAndDefaultAndTypes(st.Meta, lookupEffectiveTableCompressionProfile(mgr, st.Meta), defaultProfile, colUserTypes),
 			}, nil
 		}
 	}
@@ -586,11 +872,15 @@ func execShowCreateTableWithDefault(ctx context.Context, mgr *collections.Collec
 		return nil, fmt.Errorf("treedb/sql: table %q does not exist: %w", table, err)
 	}
 	meta := col.Meta()
-	if err := validateShowCreateTableSupported(meta); err != nil {
+	colUserTypes, err := resolveShowCreateColumnUserTypes(mgr, nil, meta.Name)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateShowCreateTableSupported(meta, colUserTypes); err != nil {
 		return nil, err
 	}
 	return &showCreateTableRows{
 		table:     meta.Name,
-		createDDL: formatShowCreateTableWithProfileAndDefault(meta, lookupEffectiveTableCompressionProfile(mgr, meta), defaultProfile),
+		createDDL: formatShowCreateTableWithProfileAndDefaultAndTypes(meta, lookupEffectiveTableCompressionProfile(mgr, meta), defaultProfile, colUserTypes),
 	}, nil
 }

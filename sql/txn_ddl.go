@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"encoding/json"
@@ -9,10 +10,14 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
 )
 
@@ -216,6 +221,39 @@ func extractDocFieldsWithoutColForTx(
 			v, err := lookupBSONPathValue(docD, path)
 			if err != nil {
 				return err
+			}
+			out[i] = v
+		}
+		return nil
+	}
+	if docFmt == collections.DocumentFormatTemplateV1 && collections.IsStagedTemplateV1Envelope(doc) {
+		scalars := make([]collections.ProjectedScalar, len(paths))
+		if _, err := collections.ExtractStagedTemplateV1Fields(doc, paths, scalars); err != nil {
+			return err
+		}
+		var matJSON []byte
+		for i, sc := range scalars {
+			if sc.Kind == collections.ProjectedScalarOther {
+				if matJSON == nil {
+					var mErr error
+					matJSON, mErr = collections.MaterializeStagedTemplateV1JSON(doc)
+					if mErr != nil {
+						return mErr
+					}
+				}
+				var single [1]query.Value
+				if err := extractJSONFieldsForTx(matJSON, paths[i:i+1], rowSchema, single[:]); err != nil {
+					return err
+				}
+				out[i] = single[0]
+				continue
+			}
+			v := query.ValueFromProjectedScalar(sc)
+			if v.Kind != query.KindMissing {
+				v = query.CloneValueOwned(v)
+			}
+			if rowSchema != nil && i < len(paths) {
+				v = coerceRowSchemaQueryValue(rowSchema, paths[i], v)
 			}
 			out[i] = v
 		}
@@ -644,6 +682,9 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 		if stmt.IfExists {
 			return driver.RowsAffected(0), nil
 		}
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Name); lErr == nil && existsLive {
+			return nil, collections.ErrTxnConflict
+		}
 		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Name)
 	}
 	if err := checkNoIncomingForeignKeysInTx(c.connector.mgr, c.activeTx, stmt.Name, "drop"); err != nil {
@@ -673,6 +714,9 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 		c.txTypeBindings = make(map[string]map[string]string)
 	}
 	c.txTypeBindings[stmt.Name] = nil
+	if c.txTypeSnapshots != nil {
+		delete(c.txTypeSnapshots, stmt.Name)
+	}
 	return driver.RowsAffected(0), nil
 }
 
@@ -689,6 +733,21 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 	if stmt.Concurrently {
 		return nil, fmt.Errorf("%w: CREATE INDEX CONCURRENTLY cannot run inside a transaction block", ErrUnsupportedSQL)
 	}
+	if existsInTx, exErr := c.activeTx.CollectionExistsInTx(stmt.Table); exErr != nil {
+		return nil, exErr
+	} else if !existsInTx {
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Table); lErr == nil && existsLive {
+			return nil, collections.ErrTxnConflict
+		}
+		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
+	}
+
+	releaseBypass, err := c.activeTx.AuthorizeScopedRLSBypassForCollection(ctx, stmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseBypass()
+
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		return nil, err
@@ -721,12 +780,54 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 	if err := c.activeTx.StageIndexMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
+	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	c.txDDLOps = append(c.txDDLOps, txDDLOp{
 		kind:      txDDLOpCreateIndex,
 		table:     stmt.Table,
 		createIdx: stmt,
 	})
 	return driver.RowsAffected(0), nil
+}
+
+func isStagedTemplateV1Envelope(doc []byte) bool {
+	return len(doc) >= 4 && ((doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'I') ||
+		(doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'H'))
+}
+
+func materializeTemplateV1DocJSON(
+	doc []byte,
+	stagedRawJSON []byte,
+	hasStagedRaw bool,
+	mat *collections.StoredDocumentJSONMaterializer,
+	col *collections.Collection,
+	matBuf *[]byte,
+) ([]byte, error) {
+	if hasStagedRaw && len(stagedRawJSON) > 0 {
+		return stagedRawJSON, nil
+	}
+	if len(doc) == 0 || doc[0] == '{' {
+		return doc, nil
+	}
+	if isStagedTemplateV1Envelope(doc) {
+		return collections.MaterializeStagedTemplateV1JSON(doc)
+	}
+	if mat != nil {
+		if matBuf != nil {
+			var err error
+			*matBuf, err = mat.MaterializeJSONInto((*matBuf)[:0], doc)
+			return *matBuf, err
+		}
+		return mat.MaterializeJSONInto(nil, doc)
+	}
+	if col != nil {
+		m, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = m.Close() }()
+		return m.MaterializeJSONInto(nil, doc)
+	}
+	return doc, nil
 }
 
 func validateUniqueIndexInTx(
@@ -758,15 +859,11 @@ func validateUniqueIndexInTx(
 		}
 		var rawJSON []byte
 		if docFmt == collections.DocumentFormatTemplateV1 {
-			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID); ok {
-				rawJSON = stagedRaw
-			} else if len(rec.Document) > 0 && rec.Document[0] != '{' && mat != nil {
-				var mErr error
-				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], rec.Document)
-				if mErr != nil {
-					return false, mErr
-				}
-				rawJSON = matBuf
+			stagedRaw, hasStaged := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID)
+			var mErr error
+			rawJSON, mErr = materializeTemplateV1DocJSON(rec.Document, stagedRaw, hasStaged, mat, nil, &matBuf)
+			if mErr != nil {
+				return false, mErr
 			}
 		}
 		perIdxKeys, kErr := collections.ExtractIndexKeysForDocument(meta, indexNames, rec.Document, rawJSON)
@@ -800,6 +897,21 @@ func (c *sqlConn) execDropIndexInTx(ctx context.Context, stmt *DropIndexStmt) (d
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot drop index on reserved collection %q", stmt.Table)
 	}
+	if existsInTx, exErr := c.activeTx.CollectionExistsInTx(stmt.Table); exErr != nil {
+		return nil, exErr
+	} else if !existsInTx {
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Table); lErr == nil && existsLive {
+			if stmt.IfExists {
+				return driver.RowsAffected(0), nil
+			}
+			return nil, collections.ErrTxnConflict
+		}
+		if stmt.IfExists {
+			return driver.RowsAffected(0), nil
+		}
+		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
+	}
+
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		if stmt.IfExists && errors.Is(err, collections.ErrCollectionNotFound) {
@@ -817,6 +929,7 @@ func (c *sqlConn) execDropIndexInTx(ctx context.Context, stmt *DropIndexStmt) (d
 	if err := c.activeTx.StageIndexMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
+	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	c.txDDLOps = append(c.txDDLOps, txDDLOp{
 		kind:    txDDLOpDropIndex,
 		table:   stmt.Table,
@@ -848,13 +961,17 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	if strings.ContainsAny(colDef.Name, ".\\\x00") {
 		return nil, fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", colDef.Name)
 	}
-	mc, err := mapSQLColumnTypeWithMgr(c.connector.mgr, colDef)
+	mc, colUT, isUserType, err := resolveSQLColumnTypeWithMgr(c.connector.mgr, colDef)
 	if err != nil {
 		return nil, err
 	}
-	colUT, isUserType, uErr := lookupUserTypeForColumnDef(c.connector.mgr, colDef)
-	if uErr != nil {
-		return nil, uErr
+	var colUTFingerprint []byte
+	if isUserType && colUT != nil {
+		var fpErr error
+		colUTFingerprint, fpErr = userTypeDefinitionFingerprint(colUT)
+		if fpErr != nil {
+			return nil, fpErr
+		}
 	}
 	if colDef.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
 		return nil, fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
@@ -869,6 +986,21 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
 		}
 	}
+
+	if existsInTx, exErr := c.activeTx.CollectionExistsInTx(stmt.Table); exErr != nil {
+		return nil, exErr
+	} else if !existsInTx {
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Table); lErr == nil && existsLive {
+			return nil, collections.ErrTxnConflict
+		}
+		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
+	}
+
+	releaseBypass, err := c.activeTx.AuthorizeScopedRLSBypassForCollection(ctx, stmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseBypass()
 
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
@@ -908,7 +1040,18 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				return nil, fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
 			existingDeclared := documentDeclaredAndConstrainedColumns(meta)
-			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, colDef, mc)
+			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+			var existingBindings map[string]string
+			if c.txTypeBindings != nil && c.txTypeBindings[stmt.Table] != nil {
+				existingBindings = c.txTypeBindings[stmt.Table]
+			} else if isUserType || (meta.Options.DocumentConstraints == nil && (!colDef.Nullable || colDef.AutoIncrement) && len(existingDeclared) > 0) {
+				var bErr error
+				existingBindings, bErr = loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
+				if bErr != nil {
+					return nil, bErr
+				}
+			}
+			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, existingBindings, colDef, mc, hasDomainDefaultExpr)
 			if dcErr != nil {
 				return nil, dcErr
 			}
@@ -927,26 +1070,31 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				docNonEmptyChecked = true
 				return docNonEmpty, nil
 			}
-			if !colDef.Nullable {
-				nonEmpty, nErr := checkDocNonEmpty()
-				if nErr != nil {
-					return nil, nErr
-				}
-				if nonEmpty {
-					if colDef.AutoIncrement {
-						return nil, fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
+			var evalRowDefault func() (query.Value, error)
+			if hasDomainDefaultExpr {
+				evalRowDefault = func() (query.Value, error) {
+					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr)
+					if dErr != nil {
+						return query.Value{}, dErr
 					}
-					return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+					if !colDef.Nullable && dv.IsNullOrMissing() {
+						return query.Value{}, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+					}
+					return dv, nil
 				}
 			}
-			if isUserType && colUT.Kind == UserTypeDomain {
+			var utPtr *persistedUserType
+			if isUserType {
+				utPtr = colUT
+			}
+			if hasDomainDefaultExpr || utPtr != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil || mc.rowType != "" {
 				nonEmpty, nErr := checkDocNonEmpty()
 				if nErr != nil {
 					return nil, nErr
 				}
 				if nonEmpty {
-					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
-						return nil, dErr
+					if err := c.stageDocumentColumnDefaultBackfillInTx(ctx, stmt.Table, meta, colDef, mc, utPtr, evalRowDefault); err != nil {
+						return nil, err
 					}
 				}
 			}
@@ -955,16 +1103,19 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			extended[len(existingDeclared)] = colDef.Name
 			newMeta := meta
 			newMeta.Options.DeclaredColumns = &extended
+			if colDef.TypeName != "" || mc.rowType != "" {
+				newMeta.Options.DeclaredColumnTypes = cloneAndSetDeclaredColumnType(meta.Options.DeclaredColumnTypes, colDef.Name, canonicalDeclaredDocumentColumnSQLType(colDef, mc))
+			}
 			newMeta.Options.DocumentConstraints = nextDC
 			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 				return nil, err
 			}
+			c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 			if isUserType {
 				if c.txTypeBindings == nil {
 					c.txTypeBindings = make(map[string]map[string]string)
 				}
 				if c.txTypeBindings[stmt.Table] == nil {
-					existingBindings, _ := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
 					cp := make(map[string]string, len(existingBindings)+1)
 					for k, v := range existingBindings {
 						cp[k] = v
@@ -972,11 +1123,28 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 					c.txTypeBindings[stmt.Table] = cp
 				}
 				c.txTypeBindings[stmt.Table][colDef.Name] = colUT.Name
+				if len(colUTFingerprint) > 0 {
+					if c.txTypeSnapshots == nil {
+						c.txTypeSnapshots = make(map[string]map[string][]byte)
+					}
+					if c.txTypeSnapshots[stmt.Table] == nil {
+						c.txTypeSnapshots[stmt.Table] = make(map[string][]byte)
+					}
+					c.txTypeSnapshots[stmt.Table][colDef.Name] = bytes.Clone(colUTFingerprint)
+				}
 			}
 			return driver.RowsAffected(0), nil
 		}
 	}
 
+	var existingRowBindings map[string]string
+	if isUserType && (c.txTypeBindings == nil || c.txTypeBindings[stmt.Table] == nil) {
+		var bErr error
+		existingRowBindings, bErr = loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
+		if bErr != nil {
+			return nil, bErr
+		}
+	}
 	if engine == collections.EngineRow && mc.isVector && colDef.VectorDims > 0 {
 		return nil, fmt.Errorf("%w: fixed-dimension VECTOR(%d) on column %q is not supported by ENGINE = row", ErrUnsupportedSQL, colDef.VectorDims, colDef.Name)
 	}
@@ -999,7 +1167,8 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	}); err != nil {
 		return nil, err
 	}
-	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty {
+	hasDomainDefaultExpr := colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty && !hasDomainDefaultExpr {
 		return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
@@ -1037,20 +1206,15 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		newMeta.Options.DeclaredColumns = &extended
 	}
 
-	var domainBackfillRV collections.RowValue
-	hasDomainBackfill := false
-	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain {
-		rv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], c.connector.mgr)
-		if dErr != nil {
+	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain && !hasDomainDefaultExpr {
+		if _, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], c.connector.mgr); dErr != nil {
 			return nil, dErr
 		}
-		domainBackfillRV = rv
-		hasDomainBackfill = true
 	}
 
 	// If non-empty and the new column has a computed value (_id, SERIAL, generated, or domain default),
 	// materialize the updated rows into the tx write-set so RYOW sees them immediately.
-	if nonEmpty && (colDef.Name == "_id" || colDef.AutoIncrement || colDef.GeneratedExpr != "" || (hasDomainBackfill && !domainBackfillRV.IsNull)) {
+	if nonEmpty && (colDef.Name == "_id" || colDef.AutoIncrement || colDef.GeneratedExpr != "" || hasDomainDefaultExpr) {
 		col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 		format := docFormatForTx(col, meta)
 		ids, oldRows, err := extractRowSchemaValuesFromTx(ctx, col, c.activeTx, c.stagedTemplateJSON, stmt.Table, meta)
@@ -1102,7 +1266,14 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				}
 				rv[len(oldCols)] = gv
 			} else {
-				rv[len(oldCols)] = domainBackfillRV
+				dv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], c.connector.mgr)
+				if dErr != nil {
+					return nil, dErr
+				}
+				if !colDef.Nullable && dv.IsNull {
+					return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+				}
+				rv[len(oldCols)] = dv
 			}
 			newRows[rIdx] = rv
 		}
@@ -1129,19 +1300,28 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
+	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	if isUserType {
 		if c.txTypeBindings == nil {
 			c.txTypeBindings = make(map[string]map[string]string)
 		}
 		if c.txTypeBindings[stmt.Table] == nil {
-			existingBindings, _ := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
-			cp := make(map[string]string, len(existingBindings)+1)
-			for k, v := range existingBindings {
+			cp := make(map[string]string, len(existingRowBindings)+1)
+			for k, v := range existingRowBindings {
 				cp[k] = v
 			}
 			c.txTypeBindings[stmt.Table] = cp
 		}
 		c.txTypeBindings[stmt.Table][colDef.Name] = colUT.Name
+		if len(colUTFingerprint) > 0 {
+			if c.txTypeSnapshots == nil {
+				c.txTypeSnapshots = make(map[string]map[string][]byte)
+			}
+			if c.txTypeSnapshots[stmt.Table] == nil {
+				c.txTypeSnapshots[stmt.Table] = make(map[string][]byte)
+			}
+			c.txTypeSnapshots[stmt.Table][colDef.Name] = bytes.Clone(colUTFingerprint)
+		}
 	}
 	return driver.RowsAffected(0), nil
 }
@@ -1168,6 +1348,21 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	if err := rejectAlterOnPartitionedTable(c.connector.mgr, stmt.Table); err != nil {
 		return nil, err
 	}
+	if existsInTx, exErr := c.activeTx.CollectionExistsInTx(stmt.Table); exErr != nil {
+		return nil, exErr
+	} else if !existsInTx {
+		if existsLive, lErr := tableExists(c.connector.mgr, stmt.Table); lErr == nil && existsLive {
+			return nil, collections.ErrTxnConflict
+		}
+		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Table)
+	}
+
+	releaseBypass, err := c.activeTx.AuthorizeScopedRLSBypassForCollection(ctx, stmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseBypass()
+
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		if errors.Is(err, collections.ErrTxnUnsupportedSchema) {
@@ -1612,6 +1807,46 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		}
 	}
 
+	// Load persisted user-type bindings before staging any schema/data rewrite
+	// so catalog read failures abort the ALTER cleanly instead of leaving stale
+	// bindings behind after commit.
+	var (
+		updateBindings bool
+		nextBindings   map[string]string
+	)
+	if len(typeChangedCols) > 0 || len(newCols) < len(oldCols) {
+		curBindings, staged := c.txTypeBindings[stmt.Table]
+		if !staged {
+			persisted, bErr := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
+			if bErr != nil {
+				return nil, bErr
+			}
+			if len(persisted) > 0 {
+				updateBindings = true
+				nextBindings = make(map[string]string, len(persisted))
+				for k, v := range persisted {
+					nextBindings[k] = v
+				}
+			}
+		} else {
+			updateBindings = true
+			nextBindings = make(map[string]string, len(curBindings))
+			for k, v := range curBindings {
+				nextBindings[k] = v
+			}
+		}
+		if updateBindings {
+			for colName := range typeChangedCols {
+				delete(nextBindings, colName)
+			}
+			for colName := range nextBindings {
+				if _, stillExists := newColByName[colName]; !stillExists {
+					delete(nextBindings, colName)
+				}
+			}
+		}
+	}
+
 	if err := c.activeTx.StageReplaceAllDocuments(stmt.Table, recs); err != nil {
 		return nil, err
 	}
@@ -1626,6 +1861,15 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
+	// Clear obsolete domain/user-type bindings for any retyped or dropped columns
+	// so SHOW CREATE (in-tx and post-commit) reflects the new SQL column type.
+	if updateBindings {
+		if c.txTypeBindings == nil {
+			c.txTypeBindings = make(map[string]map[string]string)
+		}
+		c.txTypeBindings[stmt.Table] = nextBindings
+	}
+	c.activeTx.RetainDDLCommitRLSBypassForCollection(ctx, stmt.Table)
 	return driver.RowsAffected(0), nil
 }
 
@@ -1740,6 +1984,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	stagedCreateRefs := c.detachTxStagedCreateRefs(tx)
 	stagedSerial := c.txStagedSerial
 	typeBindings := c.txTypeBindings
+	typeSnapshots := c.txTypeSnapshots
 	var compressionProfiles map[string]collections.CompressionBalanceProfile
 	if c.txCompressionProfilesTx == tx {
 		compressionProfiles = c.txCompressionProfiles
@@ -1784,8 +2029,8 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	// Release shared DDL read lock before acquiring exclusive DDL barrier lock
 	// so concurrent transactions can never deadlock on lock upgrade.
 	releaseTxDDLUnlock(unlockRead)
-	err := c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, stagedSerial, typeBindings, compressionProfiles, stagedTemplateJSON)
-	c.applySessionUndoSlice(sessionUndo, err == nil)
+	err := c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, stagedSerial, typeBindings, typeSnapshots, compressionProfiles, stagedTemplateJSON)
+	c.applySessionUndoSlice(sessionUndo, err == nil || backenddb.CommitPublicationAccepted(err))
 	return err
 }
 
@@ -1797,9 +2042,10 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	stagedCreateRefs map[string]struct{},
 	stagedSerial map[string]map[string]int64,
 	typeBindings map[string]map[string]string,
+	typeSnapshots map[string]map[string][]byte,
 	compressionProfiles map[string]collections.CompressionBalanceProfile,
 	stagedTemplateJSON map[string]map[string][]byte,
-) error {
+) (retErr error) {
 	mgr := c.connector.mgr
 	releasedStagedRefs := false
 	releaseStagedRefs := func() {
@@ -1832,6 +2078,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 	}
 	defer releaseBarrier()
+	releaseCommitBypass := tx.EnterAuthorizedDDLCommitRLSBypass()
+	defer releaseCommitBypass()
 
 	stagedList := tx.StagedDDLCollections()
 	releaseNames, err := lockRelationCreates(ctx, mgr, stagedList, ddlOps)
@@ -1869,11 +2117,17 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				return schemaErr("42P07", "relation %q already exists", st.Name)
 			}
 		} else if st.ExistedInSnap {
-			if err := tx.CheckCollectionUnchanged(st.Name); err != nil {
+			var chkErr error
+			if st.SchemaAltered && !st.StagedDropped {
+				chkErr = tx.CheckCollectionSnapshotFresh(st.Name)
+			} else {
+				chkErr = tx.CheckCollectionUnchanged(st.Name)
+			}
+			if chkErr != nil {
 				releaseStagedRefs()
 				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
-				return err
+				return chkErr
 			}
 		}
 	}
@@ -1891,6 +2145,12 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	}
 
 	if err := validateReferencedUserTypesExist(mgr, typeBindings, droppedSet); err != nil {
+		releaseStagedRefs()
+		cleanupRolledBackSerialSequencesLocked(mgr, tx)
+		_ = tx.Abort()
+		return err
+	}
+	if err := validateReferencedUserTypeSnapshotsMatch(mgr, typeBindings, typeSnapshots, droppedSet); err != nil {
 		releaseStagedRefs()
 		cleanupRolledBackSerialSequencesLocked(mgr, tx)
 		_ = tx.Abort()
@@ -2179,16 +2439,24 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 	}
 
-	var undoFns []func()
-	var cleanupBackups []string
+	var undoFns []func() error
+	var cleanupBackups []struct {
+		name        string
+		incarnation uint64
+		lease       *collections.PrivateStagingLease
+		hasPolicy   bool
+	}
 	var newTempOwners []struct {
 		name  string
 		token uint64
 	}
-	runUndo := func() {
+	runUndo := func() error {
 		releaseStagedRefs()
+		var undoErr error
 		for i := len(undoFns) - 1; i >= 0; i-- {
-			undoFns[i]()
+			if err := undoFns[i](); err != nil {
+				undoErr = errors.Join(undoErr, err)
+			}
 		}
 		for _, st := range stagedList {
 			if st.StagedCreated && !st.ExistedInSnap {
@@ -2196,6 +2464,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 		}
 		_ = tx.Abort()
+		return undoErr
 	}
 
 	// Track tables whose final schema+indexes were already published in Phases 1-3
@@ -2210,19 +2479,18 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		_, existed, cErr := createTableCollectionWithStatus(mgr, st.Meta)
 		if cErr != nil {
-			runUndo()
-			return cErr
+			return errors.Join(cErr, runUndo())
 		}
 		if existed && st.Name != reservedViewsCollection {
-			runUndo()
-			return schemaErr("42P07", "relation %q already exists", st.Name)
+			return errors.Join(schemaErr("42P07", "relation %q already exists", st.Name), runUndo())
 		}
 		tblName := st.Name
 		// A second transaction can adopt this shared container immediately.
 		// Rollback discards only our staged view rows, never another writer's.
 		if tblName != reservedViewsCollection {
-			undoFns = append(undoFns, func() {
+			undoFns = append(undoFns, func() error {
 				_, _ = mgr.DropCollection(tblName)
+				return nil
 			})
 		}
 		if tempTables[tblName] {
@@ -2235,58 +2503,25 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				name  string
 				token uint64
 			}{name: tblName, token: token})
-			undoFns = append(undoFns, func() {
+			undoFns = append(undoFns, func() error {
 				tempTableOwnerMu.Lock()
 				if tempTableOwners[key] == token {
 					delete(tempTableOwners, key)
 				}
 				tempTableOwnerMu.Unlock()
+				return nil
 			})
 		}
 		if bErr := tx.BindCreatedCollection(tblName); bErr != nil {
-			runUndo()
-			return bErr
+			return errors.Join(bErr, runUndo())
 		}
 		publishedInEarlyPhase[tblName] = true
 	}
 
-	// Phase 2 & 3: Handle dropped-and-recreated tables (StagedCreated && ExistedInSnap)
-	// and schema-altered existing tables (SchemaAltered && ExistedInSnap && !StagedDropped).
-	// Stage final schema+rows into a temporary collection, move original to a backup
-	// name for atomic undo, and rename the replacement into place.
-	for _, st := range stagedList {
-		if st.StagedDropped {
-			continue
-		}
-		isRecreate := st.StagedCreated && st.ExistedInSnap
-		isSchemaAlter := st.SchemaAltered && st.ExistedInSnap && !st.StagedCreated
-		if !isRecreate && !isSchemaAlter {
-			continue
-		}
-		tblName := st.Name
-		var origCol *collections.Collection
-		var policy collections.RLSPolicy
-		if !isRecreate {
-			origCol = openCollectionOptionalInTx(mgr, tx, tblName)
-			if origCol != nil {
-				policy = origCol.RLSPolicy()
-			}
-		}
-		backupName, swapErr := stageAndSwapTxTable(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
-		if swapErr != nil {
-			runUndo()
-			return swapErr
-		}
-		cleanupBackups = append(cleanupBackups, backupName)
-		undoFns = append(undoFns, func() {
-			_ = mgr.RenameCollection(backupName, tblName, true)
-		})
-		tx.ClearCollectionForCommit(tblName)
-		publishedInEarlyPhase[tblName] = true
-	}
-
-	// Stage _treedb_sql_compression_profiles sidecar puts/deletes inside tx so
-	// they commit atomically with Phase 4 (tx.Commit) instead of post-commit.
+	// Stage _treedb_sql_compression_profiles sidecar puts/deletes inside tx
+	// BEFORE Phase 2/3 so that when DDL swaps run, sidecar updates are swept
+	// into the SAME atomic SwapCollectionsIfTxFresh publication instead of
+	// straddling two commits.
 	profilePuts := make(map[string]collections.CompressionBalanceProfile)
 	var profileDeletes []string
 	for _, st := range stagedList {
@@ -2318,14 +2553,12 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	if len(profilePuts) > 0 || len(profileDeletes) > 0 {
 		unlockProf, profLockErr := acquireTableWriteLock(ctx, mgr, reservedCompressionProfilesCollection)
 		if profLockErr != nil {
-			runUndo()
-			return profLockErr
+			return errors.Join(profLockErr, runUndo())
 		}
 		profExists, profExistsErr := tableExists(mgr, reservedCompressionProfilesCollection)
 		if profExistsErr != nil {
 			unlockProf()
-			runUndo()
-			return profExistsErr
+			return errors.Join(profExistsErr, runUndo())
 		}
 		stagedInTx := false
 		if !profExists {
@@ -2336,25 +2569,21 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				}
 				if sErr := tx.StageCreateCollection(profMeta); sErr != nil {
 					unlockProf()
-					runUndo()
-					return sErr
+					return errors.Join(sErr, runUndo())
 				}
 				if _, _, cErr := mgr.CreateCollectionWithStatus(profMeta); cErr != nil {
 					unlockProf()
-					runUndo()
-					return cErr
+					return errors.Join(cErr, runUndo())
 				}
 				if bErr := tx.BindCreatedCollection(reservedCompressionProfilesCollection); bErr != nil {
 					unlockProf()
-					runUndo()
-					return bErr
+					return errors.Join(bErr, runUndo())
 				}
 				stagedInTx = true
 			}
 		} else if txExists, teErr := tx.CollectionExistsInTx(reservedCompressionProfilesCollection); teErr != nil {
 			unlockProf()
-			runUndo()
-			return teErr
+			return errors.Join(teErr, runUndo())
 		} else if txExists {
 			stagedInTx = true
 		} else {
@@ -2379,21 +2608,18 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				})
 				if mErr != nil {
 					unlockProf()
-					runUndo()
-					return mErr
+					return errors.Join(mErr, runUndo())
 				}
 				existing, gErr := tx.Get(reservedCompressionProfilesCollection, id)
 				if gErr != nil {
 					unlockProf()
-					runUndo()
-					return gErr
+					return errors.Join(gErr, runUndo())
 				}
 				if len(existing) > 0 {
 					matched, rErr := tx.Replace(reservedCompressionProfilesCollection, id, payload)
 					if rErr != nil {
 						unlockProf()
-						runUndo()
-						return rErr
+						return errors.Join(rErr, runUndo())
 					}
 					if matched {
 						continue
@@ -2405,8 +2631,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			if len(insertIDs) > 0 {
 				if iErr := tx.InsertBatch(reservedCompressionProfilesCollection, insertIDs, insertDocs); iErr != nil {
 					unlockProf()
-					runUndo()
-					return iErr
+					return errors.Join(iErr, runUndo())
 				}
 			}
 			slices.Sort(profileDeletes)
@@ -2415,14 +2640,12 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				existing, gErr := tx.Get(reservedCompressionProfilesCollection, id)
 				if gErr != nil {
 					unlockProf()
-					runUndo()
-					return gErr
+					return errors.Join(gErr, runUndo())
 				}
 				if len(existing) > 0 {
 					if _, dErr := tx.Delete(reservedCompressionProfilesCollection, id); dErr != nil {
 						unlockProf()
-						runUndo()
-						return dErr
+						return errors.Join(dErr, runUndo())
 					}
 				}
 			}
@@ -2430,22 +2653,328 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		unlockProf()
 	}
 
-	// Phase 4: Commit all remaining DML writes (newly created tables + untouched
-	// existing tables + index-only-altered tables + compression profile sidecar)
-	// via standard MVCC tx.Commit.
-	if err := tx.Commit(ctx); err != nil {
-		runUndo()
-		return err
+	// Phase 2 & 3+4: Stage replacements privately ONLY for dropped-and-recreated
+	// tables (StagedCreated && ExistedInSnap) and schema-altered existing tables
+	// (SchemaAltered && ExistedInSnap && !StagedDropped). All DML-only tables
+	// (including newly created tables, RLS-protected tables, row-schema tables,
+	// and non-swappable tables) stay on the normal MVCC write path and are
+	// published atomically alongside the DDL swaps inside ONE storage commit and
+	// ONE CommandWAL frame via tx.CommitWithCollectionSwaps.
+	var stagedSwaps []stagedTxTableSwap
+	cleanupStagedTemps := func() error {
+		var dropErr error
+		for i := range stagedSwaps {
+			s := &stagedSwaps[i]
+			if s.tempLease != nil {
+				if _, err := s.tempLease.Drop(); err != nil {
+					s.tempLease.Release()
+					if !errors.Is(err, collections.ErrTxnConflict) {
+						dropErr = errors.Join(dropErr, err)
+					}
+				}
+			} else if s.tempName != "" && s.tempIncarnation != 0 {
+				if _, err := mgr.DropCollectionIfIncarnation(s.tempName, s.tempIncarnation); err != nil {
+					dropErr = errors.Join(dropErr, err)
+				}
+			}
+		}
+		return dropErr
+	}
+	for _, st := range stagedList {
+		if st.StagedDropped {
+			continue
+		}
+		isRecreate := st.StagedCreated && st.ExistedInSnap
+		isSchemaAlter := st.SchemaAltered && st.ExistedInSnap && !st.StagedCreated
+		if !isRecreate && !isSchemaAlter {
+			continue
+		}
+		tblName := st.Name
+		var origCol *collections.Collection
+		var policy collections.RLSPolicy
+		if !isRecreate {
+			origCol = openCollectionOptionalInTx(mgr, tx, tblName)
+			if origCol != nil {
+				policy = origCol.RLSPolicy()
+			}
+		}
+		tempName, tempInc, tempFresh, tempLease, stageErr := stageTxTableReplacement(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
+		if stageErr != nil {
+			cleanErr := cleanupStagedTemps()
+			return errors.Join(stageErr, cleanErr, runUndo())
+		}
+		backupName := fmt.Sprintf("__treedb_sql_alter_bak_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
+		stagedSwaps = append(stagedSwaps, stagedTxTableSwap{
+			table:                tblName,
+			tempName:             tempName,
+			tempIncarnation:      tempInc,
+			tempFreshness:        tempFresh,
+			tempLease:            tempLease,
+			backupName:           backupName,
+			policy:               policy,
+			requireSnapshotFresh: isSchemaAlter,
+		})
+	}
+	atomicSwappedTypeBindings := make(map[string]bool)
+	finalizePossiblyPublishedMeta := func(includeBindings bool) error {
+		for _, nt := range newTempOwners {
+			c.trackTempTable(nt.name, nt.token)
+		}
+		if !includeBindings {
+			return nil
+		}
+		var metaErr error
+		for tbl, cols := range typeBindings {
+			if droppedSet[tbl] || atomicSwappedTypeBindings[tbl] {
+				continue
+			}
+			if err := persistTableColumnBindingsMap(ctx, mgr, tbl, cols); err != nil {
+				metaErr = errors.Join(metaErr, err)
+			}
+		}
+		for _, st := range stagedList {
+			if st.StagedDropped || (!st.StagedCreated && !st.SchemaAltered) {
+				continue
+			}
+			if err := recordTableDefaultUserTypes(ctx, mgr, st.Name, defaultUserTypeSchemaFromMeta(st.Meta)); err != nil {
+				metaErr = errors.Join(metaErr, err)
+			}
+		}
+		for tbl, prof := range deferredProfilePuts {
+			if err := recordTableCompressionProfile(ctx, mgr, tbl, prof); err != nil {
+				metaErr = errors.Join(metaErr, err)
+			}
+		}
+		return metaErr
+	}
+	var phase4FinalizationErr error
+	if len(stagedSwaps) > 0 {
+		swapSpecs := make([]collections.CollectionSwapSpec, len(stagedSwaps))
+		for i := range stagedSwaps {
+			runStageAndSwapBeforeBackupRenameHook(stagedSwaps[i].table)
+			freshCopy := stagedSwaps[i].tempFreshness
+			swapSpecs[i] = collections.CollectionSwapSpec{
+				Target:                         stagedSwaps[i].table,
+				Replacement:                    stagedSwaps[i].tempName,
+				Backup:                         stagedSwaps[i].backupName,
+				AllowTargetIdentityOnly:        !stagedSwaps[i].requireSnapshotFresh,
+				TargetWritesIncorporated:       true,
+				ExpectedReplacementIncarnation: stagedSwaps[i].tempIncarnation,
+				ExpectedReplacementFreshness:   &freshCopy,
+				ReplacementLease:               stagedSwaps[i].tempLease,
+				FenceBackupPrivateStaging:      true,
+				PreserveTargetRLSOnBackup:      true,
+				ClearReplacementRLSIncarnation: stagedSwaps[i].tempIncarnation,
+			}
+		}
+		swappedTargetNames := make(map[string]bool, len(stagedSwaps))
+		for _, s := range stagedSwaps {
+			swappedTargetNames[s.table] = true
+		}
+		// Stage domain/user-type column bindings for swapped tables directly into
+		// tx BEFORE computing hasOtherCommittedWork so they publish atomically in
+		// the same storage transaction as the collection swaps, staging failures
+		// abort before publication, and ambiguous publication errors cannot
+		// selectively reverse only the catalog swaps while leaving published
+		// domain bindings intact.
+		stagedTypeBindingMutation := false
+		for tbl, cols := range typeBindings {
+			if droppedSet[tbl] || !swappedTargetNames[tbl] {
+				continue
+			}
+			key := []byte("col:" + tbl)
+			if len(cols) == 0 {
+				deleted, dErr := tx.Delete(reservedTypesCollection, key)
+				if dErr != nil {
+					if errors.Is(dErr, collections.ErrCollectionNotFound) {
+						// Confirmed absent type catalog -> successful no-op.
+						atomicSwappedTypeBindings[tbl] = true
+						continue
+					}
+					return errors.Join(dErr, cleanupStagedTemps(), runUndo())
+				}
+				if deleted {
+					stagedTypeBindingMutation = true
+				}
+				atomicSwappedTypeBindings[tbl] = true
+				continue
+			}
+			payload, mErr := json.Marshal(persistedTableTypeBindings{Table: tbl, Columns: cols})
+			if mErr != nil {
+				return errors.Join(mErr, cleanupStagedTemps(), runUndo())
+			}
+			replaced, rErr := tx.Replace(reservedTypesCollection, key, payload)
+			if rErr != nil {
+				return errors.Join(rErr, cleanupStagedTemps(), runUndo())
+			}
+			if !replaced {
+				if _, iErr := tx.Insert(reservedTypesCollection, key, payload); iErr != nil {
+					return errors.Join(iErr, cleanupStagedTemps(), runUndo())
+				}
+			}
+			stagedTypeBindingMutation = true
+			atomicSwappedTypeBindings[tbl] = true
+		}
+		// Track whether this combined commit also includes co-committed DML on
+		// other collections (including staged domain/type bindings) or newly
+		// created tables in Phase 1. If a combined commit returns a
+		// published/ambiguous error without CommitPublicationAccepted, we must
+		// NOT reverse only the catalog swaps or drop newly created tables (which
+		// would leave other tables' DML or domain metadata half-committed).
+		hasOtherCommittedWork := len(undoFns) > 0 || stagedTypeBindingMutation
+		if !hasOtherCommittedWork {
+			for _, tblName := range tx.PendingWriteCollections() {
+				if !droppedSet[tblName] && !swappedTargetNames[tblName] {
+					hasOtherCommittedWork = true
+					break
+				}
+			}
+		}
+		swapRes, swapErr := tx.CommitWithCollectionSwaps(ctx, swapSpecs)
+		if swapErr == nil {
+			if hookRes, hookErr, fired := runSwapCollectionsAfterPublishErrHook(swapSpecs); fired && hookErr != nil {
+				hookRes.Installed = swapRes.Installed
+				swapRes = hookRes
+				swapErr = hookErr
+			}
+		}
+		if stagedTypeBindingMutation && (swapErr == nil || swapRes.Published || swapRes.Ambiguous || backenddb.CommitPublicationAccepted(swapErr) || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
+			// Invalidate cached type-catalog bindings immediately upon publication
+			// or ambiguous outcome so no early return in post-commit steps can
+			// leave stale cached bindings visible.
+			invalidateTypesCatalogCache()
+		}
+		if swapErr != nil {
+			if backenddb.CommitPublicationAccepted(swapErr) || (hasOtherCommittedWork && swapRes.Published) {
+				// Storage publication is confirmed: preserve committed DDL/DML
+				// and run the full post-commit finalization (incarnation-guarded
+				// backup cleanup, staged SERIAL merges, temp-table ownership,
+				// and sidecar persistence) while surfacing the original error.
+				phase4FinalizationErr = swapErr
+			} else if hasOtherCommittedWork && (swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
+				// Combined swap + DML/CREATE commit outcome is still ambiguous:
+				// preserve potentially published work without running
+				// destructive undo and without persisting unconfirmed sidecars.
+				// If catalog inspection confirms the swap did not publish,
+				// restore temporary backup-name RLS policies by token before
+				// releasing staging leases; otherwise keep backup RLS intact
+				// while relinquishing in-memory staging leases so guarded
+				// startup reclamation is not blocked while leaving
+				// PrivateStaging intact.
+				_, _ = mgr.ReconcileAmbiguousSwapNoInstall(swapRes.Installed)
+				for _, s := range stagedSwaps {
+					if s.tempLease != nil {
+						s.tempLease.Release()
+					}
+				}
+				for _, inst := range swapRes.Installed {
+					if l := inst.BackupLease(); l != nil {
+						l.Release()
+					}
+				}
+				return errors.Join(swapErr, finalizePossiblyPublishedMeta(false))
+			} else {
+				var recErr error
+				ambiguousSwap := swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)
+				if ambiguousSwap {
+					recErr = reconcileAbortedTxSwaps(mgr, stagedSwaps, swapRes.Installed, swapRes.Published)
+				}
+				var cleanErr error
+				// Only drop staged replacements when publication never happened
+				// or reverse-swap reconciliation succeeded cleanly; leave
+				// unresolved replacements fenced for reconciliation while
+				// releasing in-memory staging leases so guarded reclamation is
+				// not blocked.
+				if !ambiguousSwap || recErr == nil {
+					cleanErr = cleanupStagedTemps()
+				} else {
+					for _, s := range stagedSwaps {
+						if s.tempLease != nil {
+							s.tempLease.Release()
+						}
+					}
+					for _, inst := range swapRes.Installed {
+						if l := inst.BackupLease(); l != nil {
+							l.Release()
+						}
+					}
+				}
+				undoErr := runUndo()
+				if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
+					return errors.Join(fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr), recErr, cleanErr, undoErr)
+				}
+				return errors.Join(swapErr, recErr, cleanErr, undoErr)
+			}
+		}
+		for i, s := range stagedSwaps {
+			var bakInc uint64
+			var bakLease *collections.PrivateStagingLease
+			if i < len(swapRes.Installed) {
+				bakInc = swapRes.Installed[i].BackupIncarnation()
+				bakLease = swapRes.Installed[i].BackupLease()
+			}
+			cleanupBackups = append(cleanupBackups, struct {
+				name        string
+				incarnation uint64
+				lease       *collections.PrivateStagingLease
+				hasPolicy   bool
+			}{name: s.backupName, incarnation: bakInc, lease: bakLease})
+			publishedInEarlyPhase[s.table] = true
+		}
+	} else {
+		// Phase 4 (no catalog swaps): Commit all staged DML writes via standard
+		// MVCC tx.Commit.
+		phase4Err, phase4HookFired := runPhase4CommitHook(ctx, tx)
+		if !phase4HookFired {
+			phase4Err = tx.Commit(ctx)
+		}
+		if phase4Err != nil {
+			if backenddb.CommitPublicationAccepted(phase4Err) {
+				// Storage publication already succeeded; preserve committed DDL/DML
+				// and continue post-commit cleanup rather than running destructive
+				// undo, while still surfacing the post-publication durability error.
+				phase4FinalizationErr = phase4Err
+			} else if errors.Is(phase4Err, collections.ErrCommitAmbiguous) {
+				// Commit outcome is ambiguous after submission; register
+				// Phase-1 temp-table ownership and do not run destructive undo
+				// against potentially published DDL/DML state.
+				return errors.Join(phase4Err, finalizePossiblyPublishedMeta(false))
+			} else {
+				return errors.Join(phase4Err, runUndo())
+			}
+		}
 	}
 
-	// Phase 4 succeeded: always clean up backup collections and register
-	// committed temp table ownership even if sequence persistence or Phase 5/6 fails.
+	// Phase 4 succeeded (or publication was accepted): always clean up backup
+	// collections safely by incarnation and register committed temp table
+	// ownership even if sequence persistence or Phase 5/6 fails.
 	defer func() {
-		for _, bName := range cleanupBackups {
-			_, _ = mgr.DropCollection(bName)
+		for _, bak := range cleanupBackups {
+			// Owned fenced backup leases drop atomically by incarnation (clearing
+			// backup RLS under namespace locks) and release the fence only once
+			// deletion is confirmed.
+			var dropErr error
+			if bak.lease != nil {
+				_, dropErr = bak.lease.Drop()
+				if dropErr != nil {
+					// Hand off the persisted PrivateStaging backup incarnation to
+					// the abandoned-staging reclaimer so retries (e.g. on another
+					// manager open) can drop it with full incarnation and privacy
+					// checks instead of leaving an unreachable live reservation.
+					bak.lease.Release()
+				}
+			} else {
+				_, dropErr = mgr.DropCollectionIfIncarnation(bak.name, bak.incarnation)
+			}
+			if dropErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("sql: cleanup backup %q: %w", bak.name, dropErr))
+			}
 		}
 		for _, nt := range newTempOwners {
 			c.trackTempTable(nt.name, nt.token)
+		}
+		if phase4FinalizationErr != nil {
+			retErr = errors.Join(retErr, phase4FinalizationErr)
 		}
 	}()
 
@@ -2512,6 +3041,9 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	}
 
 	for tbl, cols := range typeBindings {
+		if atomicSwappedTypeBindings[tbl] {
+			continue
+		}
 		if droppedSet[tbl] || len(cols) == 0 {
 			_ = deleteTableColumnUserTypes(ctx, mgr, tbl)
 			continue
@@ -2553,11 +3085,87 @@ func cloneCompressionProfiles(src map[string]collections.CompressionBalanceProfi
 	return out
 }
 
-// stageAndSwapTxTable stages the final schema + RYOW rows of table into a
-// temporary collection, moves the live table to a backup name, and renames the
-// temporary collection into place. Returns the backup collection name so the
-// caller can restore it on undo or drop it on final commit.
-func stageAndSwapTxTable(
+var stageAndSwapBeforeBackupRenameHook struct {
+	mu sync.RWMutex
+	fn func(table string)
+}
+
+func runStageAndSwapBeforeBackupRenameHook(table string) {
+	stageAndSwapBeforeBackupRenameHook.mu.RLock()
+	fn := stageAndSwapBeforeBackupRenameHook.fn
+	stageAndSwapBeforeBackupRenameHook.mu.RUnlock()
+	if fn != nil {
+		fn(table)
+	}
+}
+
+var swapCollectionsAfterPublishErrHook struct {
+	mu sync.RWMutex
+	fn func(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error)
+}
+
+func runSwapCollectionsAfterPublishErrHook(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error, bool) {
+	swapCollectionsAfterPublishErrHook.mu.RLock()
+	fn := swapCollectionsAfterPublishErrHook.fn
+	swapCollectionsAfterPublishErrHook.mu.RUnlock()
+	if fn == nil {
+		return collections.SwapCollectionsResult{}, nil, false
+	}
+	res, err := fn(swaps)
+	return res, err, true
+}
+
+var phase4CommitHook struct {
+	mu sync.RWMutex
+	fn func(ctx context.Context, tx *collections.Transaction) error
+}
+
+func runPhase4CommitHook(ctx context.Context, tx *collections.Transaction) (error, bool) {
+	phase4CommitHook.mu.RLock()
+	fn := phase4CommitHook.fn
+	phase4CommitHook.mu.RUnlock()
+	if fn == nil {
+		return nil, false
+	}
+	return fn(ctx, tx), true
+}
+
+type stagedTxTableSwap struct {
+	table                string
+	tempName             string
+	tempIncarnation      uint64
+	tempFreshness        collections.CollectionFreshnessToken
+	tempLease            *collections.PrivateStagingLease
+	backupName           string
+	policy               collections.RLSPolicy
+	requireSnapshotFresh bool
+}
+
+func reconcileAbortedTxSwaps(mgr *collections.CollectionManager, swaps []stagedTxTableSwap, installed []collections.CollectionSwapInstalledState, forwardPublished bool) error {
+	if mgr == nil || len(swaps) == 0 {
+		return nil
+	}
+	rbRes, err := mgr.RollbackSwappedCollections(installed, forwardPublished)
+	if err != nil {
+		if rbRes.Published {
+			// The reverse swap became logically visible (and cleared the
+			// consumed backup RLS policy under the swap namespace lock) even
+			// though post-publish durability returned an error.
+			return fmt.Errorf("sql: rollback of published DDL swap published with durability error: %w", err)
+		}
+		// Preserve backups (still protected under their original RLS policies)
+		// and never fall back to unconditional overwrite so concurrent
+		// acknowledged direct writes on swapped targets are never discarded.
+		return fmt.Errorf("sql: incomplete rollback of published DDL swap (backups retained): %w", err)
+	}
+	return nil
+}
+
+// stageTxTableReplacement stages the final schema + RYOW rows of table into a
+// private temporary collection without touching the public table name. The
+// caller is responsible for either publishing the returned temporary collection
+// via SwapCollectionsIfTxFresh or dropping it on failure.
+func stageTxTableReplacement(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
@@ -2566,61 +3174,82 @@ func stageAndSwapTxTable(
 	table string,
 	finalMeta collections.CollectionMeta,
 	policy collections.RLSPolicy,
-) (string, error) {
-	var tempName string
+) (retName string, retInc uint64, retFresh collections.CollectionFreshnessToken, retLease *collections.PrivateStagingLease, retErr error) {
+	var (
+		tempName  string
+		tempCol   *collections.Collection
+		tempInc   uint64
+		privLease *collections.PrivateStagingLease
+	)
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		tempMeta := finalMeta
 		tempMeta.Name = cand
-		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		col, inc, existed, lease, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
 		if cErr != nil {
-			return "", cErr
+			return "", 0, collections.CollectionFreshnessToken{}, nil, cErr
 		}
 		if !existed {
 			tempName = cand
+			tempCol = col
+			tempInc = inc
+			privLease = lease
 			break
 		}
 	}
-	if tempName == "" {
-		return "", fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
+	if tempName == "" || tempCol == nil || privLease == nil {
+		return "", 0, collections.CollectionFreshnessToken{}, nil, fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
 	}
-	swapped := false
+	stagedOK := false
 	defer func() {
-		if !swapped {
-			_, _ = mgr.DropCollection(tempName)
+		if !stagedOK {
+			// If cleanup drop fails before publication, hand the persisted
+			// PrivateStaging incarnation off to the abandoned-staging reclaimer
+			// via Release() while preserving the error.
+			if _, dropErr := privLease.Drop(); dropErr != nil {
+				privLease.Release()
+				retErr = errors.Join(retErr, fmt.Errorf("sql: cleanup staged replacement %q: %w", tempName, dropErr))
+			}
 		}
 	}()
 
-	tempCol, err := mgr.OpenCollection(tempName)
-	if err != nil {
-		return "", err
-	}
+	// Attach the original RLS policy as a temporary incarnation-bound binding
+	// on the private staging collection prior to staging writes so it is
+	// protected before publication and automatically restored when the swap
+	// consumes tempInc or cleanup drops it.
 	if policy.Enabled {
-		tempCol.SetRLSPolicy(policy)
+		privLease.BindTemporaryRLSPolicy(policy)
+	}
+	stageCtx := ctx
+	if policy.Enabled || finalMeta.RequiresRLS {
+		// Transactional DDL already authorized AllowBypass when the statement
+		// executed; driver.Tx.Commit() runs without a caller principal context.
+		stageCtx = collections.WithPrincipal(ctx, collections.Principal{AllowBypass: true})
 	}
 
 	if finalMeta.Options.RowSchema != nil {
 		ids, rows, err := extractRowSchemaValuesFromTx(ctx, origCol, tx, stagedTemplateJSON, table, finalMeta)
 		if err != nil {
-			return "", err
+			return "", 0, collections.CollectionFreshnessToken{}, nil, err
 		}
 		const chunkSize = 1024
 		for start := 0; start < len(ids); start += chunkSize {
 			if err := ctx.Err(); err != nil {
-				return "", err
+				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 			end := min(start+chunkSize, len(ids))
-			if _, err := tempCol.InsertRowBatchContext(ctx, ids[start:end], rows[start:end]); err != nil {
-				return "", err
+			if _, err := tempCol.InsertRowBatchContext(stageCtx, ids[start:end], rows[start:end]); err != nil {
+				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 		}
 	} else {
 		format := docFormatForTx(origCol, finalMeta)
 		var mat *collections.StoredDocumentJSONMaterializer
 		if format == collections.DocumentFormatTemplateV1 && origCol != nil {
-			mat, err = origCol.NewStoredDocumentJSONMaterializer()
-			if err != nil {
-				return "", err
+			var matErr error
+			mat, matErr = origCol.NewStoredDocumentJSONMaterializer()
+			if matErr != nil {
+				return "", 0, collections.CollectionFreshnessToken{}, nil, matErr
 			}
 			defer func() { _ = mat.Close() }()
 		}
@@ -2652,41 +3281,34 @@ func stageAndSwapTxTable(
 			return true, nil
 		})
 		if err != nil {
-			return "", err
+			return "", 0, collections.CollectionFreshnessToken{}, nil, err
 		}
 		const chunkSize = 1024
 		for start := 0; start < len(savedIDs); start += chunkSize {
 			if err := ctx.Err(); err != nil {
-				return "", err
+				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 			end := min(start+chunkSize, len(savedIDs))
-			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
-				return "", err
+			if _, err := tempCol.InsertBatchContext(stageCtx, savedIDs[start:end], savedDocs[start:end]); err != nil {
+				return "", 0, collections.CollectionFreshnessToken{}, nil, err
 			}
 		}
 	}
 
-	backupName := fmt.Sprintf("__treedb_sql_alter_bak_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
-	if err := mgr.RenameCollection(table, backupName, false); err != nil {
-		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-			return "", fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
-		}
-		return "", err
+	// Flush any buffered replacement writes while the private staging lease is
+	// held so CaptureFreshness observes the exact committed primary root rather
+	// than conflicting against a deferred flush during commit.
+	if err := tempCol.Flush(); err != nil {
+		return "", 0, collections.CollectionFreshnessToken{}, nil, err
 	}
-	if err := mgr.RenameCollection(tempName, table, true); err != nil {
-		_ = mgr.RenameCollection(backupName, table, true)
-		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-			return "", fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
-		}
-		return "", err
+
+	tempFresh, fErr := privLease.CaptureFreshness()
+	if fErr != nil {
+		return "", 0, collections.CollectionFreshnessToken{}, nil, fErr
 	}
-	swapped = true
-	if policy.Enabled {
-		if newCol, oErr := mgr.OpenCollection(table); oErr == nil {
-			newCol.SetRLSPolicy(policy)
-		}
-	}
-	return backupName, nil
+
+	stagedOK = true
+	return tempName, tempInc, tempFresh, privLease, nil
 }
 
 // A view is a document, a table is a collection. Their normal MVCC checks
@@ -2716,6 +3338,8 @@ func lockRelationCreates(ctx context.Context, mgr *collections.CollectionManager
 			tables[st.Name] = false
 		} else if st.StagedCreated {
 			tables[st.Name] = true
+			names = append(names, st.Name)
+		} else if st.SchemaAltered && st.ExistedInSnap {
 			names = append(names, st.Name)
 		}
 	}
@@ -2748,11 +3372,13 @@ func lockRelationCreates(ctx context.Context, mgr *collections.CollectionManager
 			if !staged {
 				taken, err = tableExists(mgr, name)
 			}
-		} else if _, dropped := views[name]; !dropped {
-			var rec []byte
-			// Do not consult the transaction snapshot for the competing name.
-			rec, err = readViewRecord(nil, mgr, name)
-			taken = len(rec) > 0
+		} else if tables[name] {
+			if _, dropped := views[name]; !dropped {
+				var rec []byte
+				// Do not consult the transaction snapshot for the competing name.
+				rec, err = readViewRecord(nil, mgr, name)
+				taken = len(rec) > 0
+			}
 		}
 		if err != nil {
 			release()
@@ -2764,4 +3390,688 @@ func lockRelationCreates(ctx context.Context, mgr *collections.CollectionManager
 		}
 	}
 	return release, nil
+}
+
+// stageDocumentColumnDefaultBackfillInTx backfills colName with defaultVal on
+// every snapshot+RYOW-visible document in table and stages the rewritten
+// documents into c.activeTx (and c.stagedTemplateJSON for template-v1) so both
+// in-tx reads before commit and commit-time stageAndSwapTxTable observe the
+// default while ROLLBACK leaves committed rows untouched.
+func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
+	ctx context.Context,
+	table string,
+	meta collections.CollectionMeta,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
+	evalDefault func() (query.Value, error),
+) error {
+	colName := colDef.Name
+	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, table)
+	format := docFormatForTx(col, meta)
+
+	var mat *collections.StoredDocumentJSONMaterializer
+	if format == collections.DocumentFormatTemplateV1 && col != nil {
+		var err error
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+
+	// Process bounded pages via a cursor that snapshots preexisting staged
+	// writes once up front so subsequent StagePatchDocuments batches never
+	// force re-copying or re-sorting accumulated backfill writes. Release tx.mu
+	// after each page BEFORE evaluating defaults or CHECK expressions (which
+	// may call catalog functions like to_regclass that re-acquire tx.mu). Take
+	// an internal savepoint lazily before staging the first modified batch so
+	// any later validation error rolls back all staged writes atomically.
+	const alterDocPageSize = 1024
+	scanCursor, err := c.activeTx.BeginCollectionScan(table)
+	if err != nil {
+		return err
+	}
+	type scannedAlterDoc struct {
+		id      []byte
+		baseDoc []byte
+	}
+	pageDocs := make([]scannedAlterDoc, 0, alterDocPageSize)
+	batchChanged := make([]collections.DocumentRecord, 0, alterDocPageSize)
+	var (
+		savepointName      string
+		savedStagedTplJSON map[string][]byte
+	)
+	rollbackStaged := func() {
+		if savepointName != "" {
+			_ = c.activeTx.RollbackToSavepoint(savepointName)
+			_ = c.activeTx.ReleaseSavepoint(savepointName)
+			savepointName = ""
+		}
+		if len(savedStagedTplJSON) > 0 {
+			if c.stagedTemplateJSON == nil {
+				c.stagedTemplateJSON = make(map[string]map[string][]byte)
+			}
+			tblMap := c.stagedTemplateJSON[table]
+			if tblMap == nil {
+				tblMap = make(map[string][]byte, len(savedStagedTplJSON))
+				c.stagedTemplateJSON[table] = tblMap
+			}
+			for k, v := range savedStagedTplJSON {
+				tblMap[k] = v
+			}
+		}
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			rollbackStaged()
+			return err
+		}
+		pageDocs = pageDocs[:0]
+		truncated, err := scanCursor.NextPage(alterDocPageSize, func(rec collections.DocumentRecord) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			baseDoc := rec.Document
+			if format == collections.DocumentFormatTemplateV1 && mat == nil && !collections.IsStagedTemplateV1Envelope(baseDoc) {
+				if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
+					baseDoc = stagedRaw
+				}
+			}
+			pageDocs = append(pageDocs, scannedAlterDoc{id: rec.ID, baseDoc: baseDoc})
+			return true, nil
+		})
+		if err != nil {
+			rollbackStaged()
+			return err
+		}
+		if len(pageDocs) == 0 {
+			break
+		}
+
+		batchChanged = batchChanged[:0]
+		for _, item := range pageDocs {
+			if err := ctx.Err(); err != nil {
+				rollbackStaged()
+				return err
+			}
+			exVal, exists, envDoc, exErr := extractExistingDocFieldForAlter(format, mat, item.baseDoc, colName, isJSONDomainUserType(colUT))
+			if exErr != nil {
+				rollbackStaged()
+				return exErr
+			}
+			if exists {
+				coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
+				if err != nil {
+					rollbackStaged()
+					return err
+				}
+				if needsWrite {
+					patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, coercedVal, item.baseDoc, envDoc)
+					if pErr != nil {
+						rollbackStaged()
+						return pErr
+					}
+					batchChanged = append(batchChanged, collections.DocumentRecord{ID: item.id, Document: patched})
+				}
+				// Preserve existing field verbatim without retaining a copy or
+				// evaluating/applying default.
+				continue
+			}
+			if evalDefault == nil {
+				if colUT != nil && colUT.Kind == UserTypeDomain {
+					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
+						rollbackStaged()
+						return dErr
+					}
+				}
+				if !colDef.Nullable {
+					rollbackStaged()
+					if colDef.AutoIncrement {
+						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
+					}
+					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
+				}
+				continue
+			}
+			defaultVal, evalErr := evalDefault()
+			if evalErr != nil {
+				rollbackStaged()
+				return evalErr
+			}
+			if defaultVal.IsNullOrMissing() {
+				continue
+			}
+			// TransactionCollectionScan.NextPage already clones rec.ID and rec.Document.
+			patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, defaultVal, item.baseDoc, envDoc)
+			if pErr != nil {
+				rollbackStaged()
+				return pErr
+			}
+			batchChanged = append(batchChanged, collections.DocumentRecord{ID: item.id, Document: patched})
+		}
+		if len(batchChanged) > 0 {
+			if savepointName == "" {
+				sp := fmt.Sprintf("__treedb_sql_alter_backfill_%d", alterTempSeq.Add(1))
+				if spErr := c.activeTx.Savepoint(sp); spErr != nil {
+					return spErr
+				}
+				savepointName = sp
+			}
+			if err := c.activeTx.StagePatchDocuments(table, batchChanged); err != nil {
+				rollbackStaged()
+				return err
+			}
+			if format == collections.DocumentFormatTemplateV1 && c.stagedTemplateJSON != nil {
+				for _, rec := range batchChanged {
+					if prev, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
+						if savedStagedTplJSON == nil {
+							savedStagedTplJSON = make(map[string][]byte)
+						}
+						savedStagedTplJSON[string(rec.ID)] = prev
+						deleteStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID)
+					}
+				}
+			}
+		}
+		clear(pageDocs)
+		clear(batchChanged)
+		if !truncated {
+			break
+		}
+	}
+	if savepointName != "" {
+		if err := c.activeTx.ReleaseSavepoint(savepointName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func marshalJSONValueRaw(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	out := buf.Bytes()
+	if len(out) > 0 && out[len(out)-1] == '\n' {
+		out = out[:len(out)-1]
+	}
+	return append([]byte(nil), out...), nil
+}
+
+// patchJSONDocumentSetField patches only the target member (or dot-separated
+// nested path) in a JSON object document while copying all untouched members'
+// raw bytes verbatim (preserving duplicate keys, unpaired Unicode escapes, and
+// exact numeric representations).
+func patchJSONDocumentSetField(raw []byte, path string, encodedVal []byte) ([]byte, error) {
+	parts := strings.Split(path, ".")
+	trimmed := trimJSONWhitespace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return buildJSONNestedObject(parts, encodedVal)
+	}
+	return patchJSONObjectPath(trimmed, parts, encodedVal, 0)
+}
+
+func buildJSONNestedObject(parts []string, encodedVal []byte) ([]byte, error) {
+	val := encodedVal
+	for i := len(parts) - 1; i >= 0; i-- {
+		kBytes, err := marshalJSONValueRaw(parts[i])
+		if err != nil {
+			return nil, err
+		}
+		next := make([]byte, 0, len(kBytes)+len(val)+3)
+		next = append(next, '{')
+		next = append(next, kBytes...)
+		next = append(next, ':')
+		next = append(next, val...)
+		next = append(next, '}')
+		val = next
+	}
+	return val, nil
+}
+
+type rawJSONMemberSpan struct {
+	start    int
+	end      int
+	valStart int
+	valEnd   int
+	matches  bool
+}
+
+const maxJSONPatchDepth = 1024
+
+func patchJSONObjectPath(raw []byte, parts []string, encodedVal []byte, depth int) ([]byte, error) {
+	if depth > maxJSONPatchDepth {
+		return nil, fmt.Errorf("treedb/sql: JSON nesting depth exceeded")
+	}
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil, fmt.Errorf("treedb/sql: expected JSON object document")
+	}
+	pos := skipJSONWhitespace(raw, 1)
+	var members []rawJSONMemberSpan
+	lastMatch := -1
+	if pos < len(raw) && raw[pos] == '}' {
+		pos++
+	} else {
+		for {
+			if pos >= len(raw) || raw[pos] != '"' {
+				return nil, fmt.Errorf("treedb/sql: invalid JSON object key")
+			}
+			mStart := pos
+			kEnd, err := scanJSONStringEnd(raw, pos)
+			if err != nil {
+				return nil, err
+			}
+			keyMatches := jsonQuotedKeyMatches(raw[pos:kEnd], parts[0])
+			pos = skipJSONWhitespace(raw, kEnd)
+			if pos >= len(raw) || raw[pos] != ':' {
+				return nil, fmt.Errorf("treedb/sql: expected ':' after JSON object key")
+			}
+			pos = skipJSONWhitespace(raw, pos+1)
+			vStart := pos
+			vEnd, err := scanJSONValueEnd(raw, pos, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			if keyMatches {
+				lastMatch = len(members)
+			}
+			members = append(members, rawJSONMemberSpan{
+				start:    mStart,
+				end:      vEnd,
+				valStart: vStart,
+				valEnd:   vEnd,
+				matches:  keyMatches,
+			})
+			pos = skipJSONWhitespace(raw, vEnd)
+			if pos >= len(raw) {
+				return nil, fmt.Errorf("treedb/sql: unterminated JSON object")
+			}
+			if raw[pos] == ',' {
+				pos = skipJSONWhitespace(raw, pos+1)
+				continue
+			}
+			if raw[pos] == '}' {
+				pos++
+				break
+			}
+			return nil, fmt.Errorf("treedb/sql: expected ',' or '}' in JSON object")
+		}
+	}
+	if skipJSONWhitespace(raw, pos) != len(raw) {
+		return nil, fmt.Errorf("treedb/sql: unexpected trailing JSON data")
+	}
+
+	var replacementVal []byte
+	var err error
+	if len(parts) == 1 {
+		replacementVal = encodedVal
+	} else if lastMatch >= 0 {
+		existingVal := trimJSONWhitespace(raw[members[lastMatch].valStart:members[lastMatch].valEnd])
+		if len(existingVal) > 0 && existingVal[0] == '{' {
+			replacementVal, err = patchJSONObjectPath(existingVal, parts[1:], encodedVal, depth+1)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			replacementVal, err = buildJSONNestedObject(parts[1:], encodedVal)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		replacementVal, err = buildJSONNestedObject(parts[1:], encodedVal)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]byte, 0, len(raw)+len(parts[0])+len(replacementVal)+8)
+	out = append(out, '{')
+	emitted := false
+	for i, m := range members {
+		if m.matches && i != lastMatch {
+			continue
+		}
+		if emitted {
+			out = append(out, ',')
+		}
+		if i == lastMatch {
+			out = append(out, raw[m.start:m.valStart]...)
+			out = append(out, replacementVal...)
+		} else {
+			out = append(out, raw[m.start:m.end]...)
+		}
+		emitted = true
+	}
+	if lastMatch < 0 {
+		kBytes, err := marshalJSONValueRaw(parts[0])
+		if err != nil {
+			return nil, err
+		}
+		if emitted {
+			out = append(out, ',')
+		}
+		out = append(out, kBytes...)
+		out = append(out, ':')
+		out = append(out, replacementVal...)
+	}
+	out = append(out, '}')
+	return out, nil
+}
+
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func skipJSONWhitespace(b []byte, pos int) int {
+	for pos < len(b) && isJSONWhitespace(b[pos]) {
+		pos++
+	}
+	return pos
+}
+
+func trimJSONWhitespace(b []byte) []byte {
+	start := skipJSONWhitespace(b, 0)
+	end := len(b)
+	for end > start && isJSONWhitespace(b[end-1]) {
+		end--
+	}
+	return b[start:end]
+}
+
+func scanJSONStringEnd(b []byte, start int) (int, error) {
+	if start >= len(b) || b[start] != '"' {
+		return 0, fmt.Errorf("treedb/sql: expected JSON string")
+	}
+	i := start + 1
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return i + 1, nil
+		}
+		if c < 0x20 {
+			return 0, fmt.Errorf("treedb/sql: unescaped control character in JSON string")
+		}
+		if c == '\\' {
+			i++
+			if i >= len(b) {
+				return 0, fmt.Errorf("treedb/sql: unterminated JSON escape")
+			}
+			switch b[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+4 >= len(b) {
+					return 0, fmt.Errorf("treedb/sql: truncated \\u escape in JSON string")
+				}
+				for j := 1; j <= 4; j++ {
+					if _, ok := hexNibble(b[i+j]); !ok {
+						return 0, fmt.Errorf("treedb/sql: invalid hex digit in \\u escape")
+					}
+				}
+				i += 5
+			default:
+				return 0, fmt.Errorf("treedb/sql: invalid JSON escape \\%c", b[i])
+			}
+			continue
+		}
+		i++
+	}
+	return 0, fmt.Errorf("treedb/sql: unterminated JSON string")
+}
+
+func scanJSONValueEnd(b []byte, start int, _ int) (int, error) {
+	const (
+		jsonContainerObj byte = '{'
+		jsonContainerArr byte = '['
+	)
+	var stack []byte
+	pos := start
+	for {
+		if pos >= len(b) {
+			return 0, fmt.Errorf("treedb/sql: unexpected end of JSON value")
+		}
+		var err error
+		switch b[pos] {
+		case '"':
+			pos, err = scanJSONStringEnd(b, pos)
+			if err != nil {
+				return 0, err
+			}
+		case '{':
+			pos = skipJSONWhitespace(b, pos+1)
+			if pos < len(b) && b[pos] == '}' {
+				pos++
+				break
+			}
+			stack = append(stack, jsonContainerObj)
+			kEnd, kErr := scanJSONStringEnd(b, pos)
+			if kErr != nil {
+				return 0, kErr
+			}
+			pos = skipJSONWhitespace(b, kEnd)
+			if pos >= len(b) || b[pos] != ':' {
+				return 0, fmt.Errorf("treedb/sql: expected ':' in JSON object")
+			}
+			pos = skipJSONWhitespace(b, pos+1)
+			continue
+		case '[':
+			pos = skipJSONWhitespace(b, pos+1)
+			if pos < len(b) && b[pos] == ']' {
+				pos++
+				break
+			}
+			stack = append(stack, jsonContainerArr)
+			continue
+		case 't':
+			if pos+4 <= len(b) && bytes.Equal(b[pos:pos+4], []byte("true")) {
+				pos += 4
+			} else {
+				return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
+			}
+		case 'f':
+			if pos+5 <= len(b) && bytes.Equal(b[pos:pos+5], []byte("false")) {
+				pos += 5
+			} else {
+				return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
+			}
+		case 'n':
+			if pos+4 <= len(b) && bytes.Equal(b[pos:pos+4], []byte("null")) {
+				pos += 4
+			} else {
+				return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
+			}
+		default:
+			pos, err = scanJSONNumberEnd(b, pos)
+			if err != nil {
+				return 0, err
+			}
+		}
+
+		for len(stack) > 0 {
+			pos = skipJSONWhitespace(b, pos)
+			top := stack[len(stack)-1]
+			if top == jsonContainerObj {
+				if pos >= len(b) {
+					return 0, fmt.Errorf("treedb/sql: unterminated JSON object")
+				}
+				if b[pos] == '}' {
+					pos++
+					stack = stack[:len(stack)-1]
+					continue
+				}
+				if b[pos] == ',' {
+					pos = skipJSONWhitespace(b, pos+1)
+					kEnd, kErr := scanJSONStringEnd(b, pos)
+					if kErr != nil {
+						return 0, kErr
+					}
+					pos = skipJSONWhitespace(b, kEnd)
+					if pos >= len(b) || b[pos] != ':' {
+						return 0, fmt.Errorf("treedb/sql: expected ':' in JSON object")
+					}
+					pos = skipJSONWhitespace(b, pos+1)
+					break
+				}
+				return 0, fmt.Errorf("treedb/sql: invalid token in JSON object")
+			}
+			if pos >= len(b) {
+				return 0, fmt.Errorf("treedb/sql: unterminated JSON array")
+			}
+			if b[pos] == ']' {
+				pos++
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if b[pos] == ',' {
+				pos = skipJSONWhitespace(b, pos+1)
+				break
+			}
+			return 0, fmt.Errorf("treedb/sql: invalid token in JSON array")
+		}
+		if len(stack) == 0 {
+			return pos, nil
+		}
+	}
+}
+
+func scanJSONNumberEnd(b []byte, start int) (int, error) {
+	i := start
+	if i < len(b) && b[i] == '-' {
+		i++
+	}
+	if i >= len(b) {
+		return 0, fmt.Errorf("treedb/sql: invalid JSON number")
+	}
+	if b[i] == '0' {
+		i++
+	} else if b[i] >= '1' && b[i] <= '9' {
+		i++
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, fmt.Errorf("treedb/sql: invalid JSON number")
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return 0, fmt.Errorf("treedb/sql: invalid JSON fraction")
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return 0, fmt.Errorf("treedb/sql: invalid JSON exponent")
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	return i, nil
+}
+
+func hexNibble(c byte) (uint16, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return uint16(c - '0'), true
+	case c >= 'a' && c <= 'f':
+		return uint16(c-'a') + 10, true
+	case c >= 'A' && c <= 'F':
+		return uint16(c-'A') + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	n0, ok0 := hexNibble(b[0])
+	n1, ok1 := hexNibble(b[1])
+	n2, ok2 := hexNibble(b[2])
+	n3, ok3 := hexNibble(b[3])
+	if !ok0 || !ok1 || !ok2 || !ok3 {
+		return 0, false
+	}
+	return (n0 << 12) | (n1 << 8) | (n2 << 4) | n3, true
+}
+
+func jsonQuotedKeyMatches(rawQuoted []byte, target string) bool {
+	if len(rawQuoted) < 2 || rawQuoted[0] != '"' || rawQuoted[len(rawQuoted)-1] != '"' {
+		return false
+	}
+	inner := rawQuoted[1 : len(rawQuoted)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return string(inner) == target
+	}
+	var sb strings.Builder
+	sb.Grow(len(inner))
+	for i := 0; i < len(inner); {
+		if inner[i] != '\\' {
+			sb.WriteByte(inner[i])
+			i++
+			continue
+		}
+		i++
+		if i >= len(inner) {
+			return false
+		}
+		switch inner[i] {
+		case '"', '\\', '/':
+			sb.WriteByte(inner[i])
+			i++
+		case 'b':
+			sb.WriteByte('\b')
+			i++
+		case 'f':
+			sb.WriteByte('\f')
+			i++
+		case 'n':
+			sb.WriteByte('\n')
+			i++
+		case 'r':
+			sb.WriteByte('\r')
+			i++
+		case 't':
+			sb.WriteByte('\t')
+			i++
+		case 'u':
+			u, ok := parseHex4(inner[i+1:])
+			if !ok {
+				return false
+			}
+			i += 5
+			if utf16.IsSurrogate(rune(u)) {
+				if u >= 0xD800 && u <= 0xDBFF && i+6 <= len(inner) && inner[i] == '\\' && inner[i+1] == 'u' {
+					u2, ok2 := parseHex4(inner[i+2:])
+					if ok2 && u2 >= 0xDC00 && u2 <= 0xDFFF {
+						sb.WriteRune(utf16.DecodeRune(rune(u), rune(u2)))
+						i += 6
+						continue
+					}
+				}
+				// Unpaired surrogate escape: never match a valid UTF-8 target key.
+				return false
+			}
+			var tmp [utf8.UTFMax]byte
+			n := utf8.EncodeRune(tmp[:], rune(u))
+			sb.Write(tmp[:n])
+		default:
+			return false
+		}
+	}
+	return sb.String() == target
 }

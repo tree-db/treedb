@@ -6577,8 +6577,8 @@ func writeCompactBucketSpillFrames(
 }
 
 const (
-	globalSortMinCursorFrameBytes        int64 = 64 << 10
-	globalSortPerCursorFrameMultiplier   int64 = 3 // raw frame + compressed buffer + decoded bucket/scratch
+	globalSortMinCursorFrameBytes      int64 = 64 << 10
+	globalSortPerCursorFrameMultiplier int64 = 3 // raw frame + compressed buffer + decoded bucket/scratch
 )
 
 func resolveGlobalSortMergeMemoryAwareFanIn(fdMaxFanIn int, memBudget int64) int {

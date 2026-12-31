@@ -482,16 +482,49 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				}
 			}
 
-			// SHOW CREATE TABLE rejects ENGINE = document tables with UNIQUE constraints
-			// rather than emitting DDL that drops the constraint.
+			// SHOW CREATE TABLE on SQL-created ENGINE = document with UNIQUE preserves
+			// persisted column types and replays with duplicate-key enforcement; legacy
+			// untyped catalogs without DeclaredColumnTypes still reject with 0A000.
 			alterMustExec(t, docDB2, `CREATE TABLE doc_show_u (email TEXT UNIQUE) ENGINE = document`+tc.withOpt)
-			if rows, err := docDB2.Query(`SHOW CREATE TABLE doc_show_u`); err == nil {
+			var showTblU, showDDLU string
+			if err := docDB2.QueryRow(`SHOW CREATE TABLE doc_show_u`).Scan(&showTblU, &showDDLU); err != nil {
+				t.Fatalf("SHOW CREATE TABLE doc_show_u: %v", err)
+			}
+			if !strings.Contains(showDDLU, "email TEXT") || !strings.Contains(showDDLU, "UNIQUE") {
+				t.Fatalf("SHOW CREATE TABLE doc_show_u = %q, want email TEXT and UNIQUE", showDDLU)
+			}
+			replayShowU := strings.ReplaceAll(showDDLU, "doc_show_u", "doc_show_u_rt")
+			alterMustExec(t, docDB2, replayShowU)
+			alterMustExec(t, docDB2, `INSERT INTO doc_show_u_rt (email) VALUES ('dup@example.com')`)
+			if _, err := docDB2.Exec(`INSERT INTO doc_show_u_rt (email) VALUES ('dup@example.com')`); err == nil {
+				t.Fatalf("replayed doc_show_u_rt accepted duplicate email")
+			}
+
+			legacyUniqCols := []string{"email"}
+			if _, err := docMgr2.CreateCollection(&collections.CollectionMeta{
+				Name: "doc_show_u_legacy",
+				Options: collections.CollectionOptions{
+					Engine:          collections.EngineDocument,
+					DocumentFormat:  collections.DocumentFormatJSON,
+					DeclaredColumns: &legacyUniqCols,
+				},
+				Indexes: []collections.IndexDefinition{{
+					Name:       "doc_show_u_legacy_email_key",
+					Field:      "email",
+					ValueType:  collections.IndexValueString,
+					Unique:     true,
+					Constraint: true,
+				}},
+			}); err != nil {
+				t.Fatalf("CreateCollection doc_show_u_legacy: %v", err)
+			}
+			if rows, err := docDB2.Query(`SHOW CREATE TABLE doc_show_u_legacy`); err == nil {
 				_ = rows.Close()
-				t.Fatalf("expected SQLSTATE 0A000 for SHOW CREATE TABLE on ENGINE = document with UNIQUE")
+				t.Fatalf("expected SQLSTATE 0A000 for SHOW CREATE TABLE on legacy untyped ENGINE = document with UNIQUE")
 			} else {
 				var se *tdbsql.SQLStateError
 				if !errors.As(err, &se) || se.Code != "0A000" {
-					t.Fatalf("SHOW CREATE TABLE doc_show_u: got %v, want SQLSTATE 0A000", err)
+					t.Fatalf("SHOW CREATE TABLE doc_show_u_legacy: got %v, want SQLSTATE 0A000", err)
 				}
 			}
 

@@ -215,7 +215,7 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 	}
 	defer unlockVector()
 
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLeaseAndRLS(c.privateStagingLease, c.name, true)
 	if err != nil {
 		return 0, false, err
 	}
@@ -263,6 +263,18 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 	if len(stillExpired) == 0 {
 		return 0, false, nil
 	}
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
+	capturePrior := csCaptured && c.RLSEnabled()
+	var priorDocs map[string][]byte
+	if capturePrior {
+		priorDocs = make(map[string][]byte, len(stillExpired))
+		for _, id := range stillExpired {
+			if doc, getErr := tx.Get(id); getErr == nil {
+				priorDocs[string(id)] = bytes.Clone(doc)
+			}
+		}
+	}
 	count, err = tx.DeleteBatch(stillExpired)
 	if err != nil {
 		return 0, false, err
@@ -270,8 +282,6 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 	if len(tx.members) == 0 {
 		return 0, false, nil
 	}
-	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-	defer c.manager.exitChangeStreamCommit(csExclusive)
 	var deletedIDs [][]byte
 	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
 		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
@@ -280,7 +290,15 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 	}
 	err = tx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && len(deletedIDs) > 0 {
-		c.emitDeleteBatchChangeEvents(deletedIDs)
+		if capturePrior {
+			priors := make([][]byte, len(deletedIDs))
+			for i, id := range deletedIDs {
+				priors[i] = priorDocs[string(id)]
+			}
+			c.emitDeleteBatchChangeEventsWithPriors(deletedIDs, priors)
+		} else {
+			c.emitDeleteBatchChangeEvents(deletedIDs)
+		}
 	}
 	if err != nil {
 		if errors.Is(err, rootpublication.ErrResourceConflict) {

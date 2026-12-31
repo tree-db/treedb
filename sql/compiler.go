@@ -3684,12 +3684,23 @@ func (c *selectCompiler) evalVectorArg(e Expr) ([]float32, error) {
 }
 
 func parseFloat32VectorJSON(s string) ([]float32, error) {
-	var vec []float32
-	if err := json.Unmarshal([]byte(s), &vec); err != nil {
+	var raw []*float32
+	if err := json.Unmarshal([]byte(s), &raw); err != nil {
 		return nil, fmt.Errorf("%w: invalid vector JSON: %v", ErrSyntax, err)
 	}
-	if len(vec) == 0 {
+	if len(raw) == 0 {
 		return nil, fmt.Errorf("%w: query vector must be non-empty", ErrSyntax)
+	}
+	vec := make([]float32, len(raw))
+	for i, elem := range raw {
+		if elem == nil {
+			return nil, fmt.Errorf("%w: invalid vector JSON: null element at index %d", ErrSyntax, i)
+		}
+		f := float64(*elem)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("%w: invalid vector JSON: non-finite element at index %d", ErrSyntax, i)
+		}
+		vec[i] = *elem
 	}
 	return vec, nil
 }

@@ -94,20 +94,10 @@ func extractRawJSONFieldBytes(
 		}
 		return buf.Bytes(), true, nil
 	case collections.DocumentFormatTemplateV1:
-		if hasStagedRaw && len(stagedRawJSON) > 0 {
-			rawJSON = stagedRawJSON
-		} else if col != nil {
-			mat, err := col.NewStoredDocumentJSONMaterializer()
-			if err != nil {
-				return nil, false, err
-			}
-			defer func() { _ = mat.Close() }()
-			rawJSON, err = mat.MaterializeJSONInto(nil, doc)
-			if err != nil {
-				return nil, false, err
-			}
-		} else {
-			rawJSON = doc
+		var err error
+		rawJSON, err = materializeTemplateV1DocJSON(doc, stagedRawJSON, hasStagedRaw, nil, col, nil)
+		if err != nil {
+			return nil, false, err
 		}
 	default:
 		rawJSON = doc

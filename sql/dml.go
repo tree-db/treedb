@@ -3807,6 +3807,17 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				}
 			}
 		}
+		if !extracted && collections.IsStagedTemplateV1Envelope(raw) {
+			if len(incPaths) <= len(valsBuf) {
+				vals = valsBuf[:len(incPaths)]
+			} else {
+				vals = make([]collections.ProjectedScalar, len(incPaths))
+			}
+			if _, err := collections.ExtractStagedTemplateV1Fields(raw, incPaths, vals); err != nil {
+				return nil, err
+			}
+			extracted = true
+		}
 		if !extracted {
 			localProj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
 			if err != nil {
@@ -4359,13 +4370,36 @@ func prepareInsertDocsWithMgr(
 						continue
 					}
 				}
-				v, err := evalDMLExprContext(ctx, row[ci], params, mgr)
+				var (
+					v   query.Value
+					err error
+				)
+				if ut, isEnum := enumCols[colName]; isEnum && isJSONDomainUserType(ut) {
+					v, err = evalDMLExprForDocJSON(ctx, row[ci], params, mgr)
+				} else {
+					v, err = evalDMLExprContext(ctx, row[ci], params, mgr)
+				}
 				if err != nil {
 					return nil, nil, err
 				}
 				if ut, isEnum := enumCols[colName]; isEnum {
 					if v, err = evalUserTypeCastValueContext(ctx, v, ut); err != nil {
 						return nil, nil, err
+					}
+					if isJSONDomainUserType(ut) && !v.IsNullOrMissing() {
+						_, goVal, _, cErr := convertDocJSONValue(colName, !ut.NotNull, v)
+						if cErr != nil {
+							return nil, nil, cErr
+						}
+						if format == collections.DocumentFormatBSON {
+							goVal, cErr = convertJSONNumbersForBSONExact(sanitizeForBSON(goVal))
+							if cErr != nil {
+								return nil, nil, cErr
+							}
+						}
+						setNestedMap(docMap, colName, goVal)
+						providedCols[colName] = true
+						continue
 					}
 				}
 				setNestedMap(docMap, colName, queryValueToGo(v))
@@ -4380,7 +4414,21 @@ func prepareInsertDocsWithMgr(
 					return nil, nil, err
 				}
 				if !v.IsNullOrMissing() {
-					setNestedMap(docMap, colName, queryValueToGo(v))
+					if isJSONDomainUserType(ut) {
+						_, goVal, _, cErr := convertDocJSONValue(colName, !ut.NotNull, v)
+						if cErr != nil {
+							return nil, nil, cErr
+						}
+						if format == collections.DocumentFormatBSON {
+							goVal, cErr = convertJSONNumbersForBSONExact(sanitizeForBSON(goVal))
+							if cErr != nil {
+								return nil, nil, cErr
+							}
+						}
+						setNestedMap(docMap, colName, goVal)
+					} else {
+						setNestedMap(docMap, colName, queryValueToGo(v))
+					}
 				}
 			}
 			if format == collections.DocumentFormatBSON && len(ids[ri]) > 0 {
@@ -5481,21 +5529,37 @@ func prepareInsertRowSchemaCore(
 	}
 	evalInsertDefault := func(sc collections.RowColumnDef) (collections.RowValue, error) {
 		evalCol := sc
-		if ut, isEnum := enumCols[sc.Name]; isEnum {
+		ut, isEnum := enumCols[sc.Name]
+		if isEnum {
 			evalCol = resolveColumnDefaultDomainType(evalCol, ut)
 		}
-		rv, err := evalColumnDefaultRowValue(getStmtCtx(), evalCol, mgr)
-		if err != nil {
-			return collections.RowValue{}, err
-		}
-		if ut, isEnum := enumCols[sc.Name]; isEnum {
-			if ut.Kind == UserTypeDomain {
-				rv, err = coerceRowValueForDomainContext(ctx, ut, evalCol, rv)
-				if err != nil {
+		var (
+			rv  collections.RowValue
+			err error
+		)
+		if isEnum && ut.Kind == UserTypeDomain && evalCol.Type == collections.RowColFloat32Vector {
+			defExpr, pErr := parseCheckExprCached(evalCol.DefaultExpr)
+			if pErr != nil {
+				return collections.RowValue{}, pErr
+			}
+			rv, err = evalExprToDomainRowValueContext(getStmtCtx(), defExpr, nil, ut, evalCol, mgr)
+			if err != nil {
+				return collections.RowValue{}, err
+			}
+		} else {
+			rv, err = evalColumnDefaultRowValue(getStmtCtx(), evalCol, mgr)
+			if err != nil {
+				return collections.RowValue{}, err
+			}
+			if isEnum {
+				if ut.Kind == UserTypeDomain {
+					rv, err = coerceRowValueForDomainContext(ctx, ut, evalCol, rv)
+					if err != nil {
+						return collections.RowValue{}, err
+					}
+				} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 					return collections.RowValue{}, err
 				}
-			} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
-				return collections.RowValue{}, err
 			}
 		}
 		if rv.IsNull && !sc.Nullable {
@@ -5660,6 +5724,7 @@ func prepareInsertRowSchemaCore(
 				continue
 			}
 			var rv collections.RowValue
+			ut, isEnum := enumCols[sc.Name]
 			if sc.DeclaredType == "TIMESTAMP" && sc.Type == collections.RowColString && isInsertCurrentTimestamp(expr) {
 				if statementTimestamp == "" {
 					statementTimestamp, err = formatInsertCurrentTimestamp(getStmtCtx())
@@ -5668,6 +5733,16 @@ func prepareInsertRowSchemaCore(
 					}
 				}
 				rv = collections.RowString(statementTimestamp)
+				if isEnum {
+					if ut.Kind == UserTypeDomain {
+						rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
+						if err != nil {
+							return nil, nil, lease, err
+						}
+					} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
+						return nil, nil, lease, err
+					}
+				}
 			} else {
 				evalCtx := ctx
 				switch expr.(type) {
@@ -5675,19 +5750,21 @@ func prepareInsertRowSchemaCore(
 				default:
 					evalCtx = getStmtCtx()
 				}
-				rv, err = evalExprToRowValueContext(evalCtx, expr, params, sc, mgr)
-				if err != nil {
-					return nil, nil, lease, err
-				}
-			}
-			if ut, isEnum := enumCols[sc.Name]; isEnum {
-				if ut.Kind == UserTypeDomain {
-					rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
+				if isEnum && ut.Kind == UserTypeDomain {
+					rv, err = evalExprToDomainRowValueContext(evalCtx, expr, params, ut, sc, mgr)
 					if err != nil {
 						return nil, nil, lease, err
 					}
-				} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
-					return nil, nil, lease, err
+				} else {
+					rv, err = evalExprToRowValueContext(evalCtx, expr, params, sc, mgr)
+					if err != nil {
+						return nil, nil, lease, err
+					}
+					if isEnum {
+						if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
+							return nil, nil, lease, err
+						}
+					}
 				}
 			}
 			cells[si] = rv

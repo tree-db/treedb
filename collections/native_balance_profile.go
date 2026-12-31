@@ -200,7 +200,7 @@ func (c *Collection) nativeSetBalanceProfile(ctx context.Context, profile Compre
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	read, err := m.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return err
 	}

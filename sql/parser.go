@@ -6474,6 +6474,29 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 	return p.parseSQLColumnTypeWithDeclaration(nil)
 }
 
+func isBuiltinSQLColumnTypeName(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "VECTOR",
+		"INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "SMALLINT", "BIGINT",
+		"UBIGINT", "UINT64", "UINT", "UINT32",
+		"SERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "SMALLSERIAL", "BIGSERIAL",
+		"OID",
+		"FLOAT", "FLOAT4", "FLOAT8", "FLOAT32", "FLOAT64", "REAL", "DOUBLE",
+		"NUMERIC", "DECIMAL",
+		"BOOL", "BOOLEAN",
+		"TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "NAME",
+		"BIT", "VARBIT",
+		"BYTEA", "BLOB", "BYTES", "BINARY", "VARBINARY",
+		"JSON", "JSONB",
+		"DATE", "UUID", "TIME", "TIMETZ", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
+		"INET", "CIDR", "MACADDR", "MACADDR8", "MONEY",
+		"REGCLASS", "REGTYPE", "REGPROC", "JSONPATH", "TSVECTOR", "TSQUERY", "REGCONFIG":
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string, int, error) {
 	rawType, err := p.expectIdent()
 	if err != nil {
@@ -6485,7 +6508,8 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		if err != nil {
 			return "", 0, err
 		}
-		if strings.EqualFold(rawType, "public") || strings.EqualFold(rawType, "pg_catalog") {
+		if strings.EqualFold(rawType, "pg_catalog") ||
+			(strings.EqualFold(rawType, "public") && isBuiltinSQLColumnTypeName(second)) {
 			rawType = second
 		} else {
 			rawType = rawType + "." + second
@@ -6652,7 +6676,7 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		return arrayType(dimCount), 0, nil
 	}
 
-	if declaredType != nil && (charLength > 0 || ((upper == "TIMESTAMP" || upper == "TIMESTAMPTZ") && typeModifiers != "")) {
+	if declaredType != nil && (charLength > 0 || ((upper == "TIMESTAMP" || upper == "TIMESTAMPTZ" || upper == "NUMERIC" || upper == "DECIMAL" || upper == "BIT" || upper == "VARBIT") && typeModifiers != "")) {
 		*declaredType = upper + typeModifiers
 	}
 	return upper, vecDims, nil

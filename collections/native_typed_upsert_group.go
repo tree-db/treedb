@@ -73,7 +73,7 @@ func (c *Collection) nativeTryUpsertTypedBatchGroup(ids, retained [][]byte, colu
 	if err := c.nativeJSON.db.PrepareNativeProducer(); err != nil {
 		return 0, true, stats, err
 	}
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return 0, true, stats, err
 	}
@@ -179,7 +179,7 @@ func (group *typedUpsertGroup) executeNative(requests []*typedUpsertGroupRequest
 	if c.manager.isClosing() {
 		return typedUpsertGroupErrorResults(requests, backenddb.ErrClosed)
 	}
-	tx, err := c.nativeJSON.beginPrepared(c.name)
+	tx, err := c.nativeJSON.beginPreparedWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return typedUpsertGroupErrorResults(requests, err)
 	}

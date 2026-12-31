@@ -97,7 +97,7 @@ func (c *Collection) nativeRewriteTextIndex(ctx context.Context, indexName strin
 	}
 	unlock := c.lockVectorIndexMutation()
 	defer unlock()
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return stats, before, "", err
 	}

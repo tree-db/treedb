@@ -213,7 +213,7 @@ var coveringCountScratchPool = sync.Pool{
 }
 
 func (c *Collection) runNativeCoveringIndexQuery(ctx context.Context, req CoveringIndexQueryRequest) (res CoveringIndexQueryResult, resultErr error) {
-	r, err := c.nativeJSON.Capture(c.name)
+	r, err := c.captureNativeRead()
 	if err != nil {
 		return res, err
 	}
@@ -714,7 +714,7 @@ func (c *Collection) visitNativeSecondaryIndexRange(
 	desc bool,
 	visit func(key []byte) (bool, error),
 ) (resultErr error) {
-	r, err := c.nativeJSON.Capture(c.name)
+	r, err := c.captureNativeRead()
 	if err != nil {
 		return err
 	}

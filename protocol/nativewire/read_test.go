@@ -599,7 +599,7 @@ func TestIndexRangeByteOnlyLimitTruncatesIDs(t *testing.T) {
 }
 
 func TestGetManyResponseRespectsFrameLimit(t *testing.T) {
-	client, mgr, _ := serveCollectionPipeWithOptions(t, ServerOptions{Limits: iwire.Limits{MaxFrameSize: 256}})
+	client, mgr, _ := serveCollectionPipeWithOptions(t, ServerOptions{Limits: iwire.Limits{MaxFrameSize: 320}})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := client.Hello(ctx); err != nil {

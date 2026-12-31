@@ -270,7 +270,7 @@ func (c *Collection) evaluateIndexPredicateUnchecked(ctx context.Context, pred I
 }
 
 func (c *Collection) evaluateNativeIndexPredicate(ctx context.Context, pred IndexedScalarPredicate) (out SortedDocIDSet, resultErr error) {
-	r, err := c.nativeJSON.Capture(c.name)
+	r, err := c.captureNativeRead()
 	if err != nil {
 		return SortedDocIDSet{}, err
 	}
@@ -665,7 +665,7 @@ func (c *Collection) queryNativeRowsWithIndexes(
 	orderFields []string,
 	rlsCheck func([]byte, int64) (bool, error),
 ) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
-	r, err := c.nativeJSON.Capture(c.name)
+	r, err := c.captureNativeRead()
 	if err != nil {
 		return res, nil, err
 	}

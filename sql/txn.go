@@ -1384,6 +1384,7 @@ func (c *sqlConn) clearActiveTxState(tx *collections.Transaction) {
 		c.txStagedCreateRefs = nil
 		c.txStagedSerial = nil
 		c.txTypeBindings = nil
+		c.txTypeSnapshots = nil
 		c.txCompressionProfilesTx = nil
 		c.txCompressionProfiles = nil
 		c.txConstraintMode = nil
@@ -1612,6 +1613,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			txStagedCreateRefs:      cloneStringSet(c.txStagedCreateRefs),
 			txStagedSerial:          cloneStagedSerialMap(c.txStagedSerial),
 			txTypeBindings:          cloneTxTypeBindings(c.txTypeBindings),
+			txTypeSnapshots:         cloneTxTypeSnapshots(c.txTypeSnapshots),
 			txCompressionProfilesTx: c.txCompressionProfilesTx,
 			txCompressionProfiles:   cloneCompressionProfiles(c.txCompressionProfiles),
 			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
@@ -1664,6 +1666,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				c.txStagedCreateRefs = restoredRefs
 				c.txStagedSerial = cloneStagedSerialMap(c.savepoints[i].txStagedSerial)
 				c.txTypeBindings = cloneTxTypeBindings(c.savepoints[i].txTypeBindings)
+				c.txTypeSnapshots = cloneTxTypeSnapshots(c.savepoints[i].txTypeSnapshots)
 				c.txCompressionProfilesTx = c.savepoints[i].txCompressionProfilesTx
 				c.txCompressionProfiles = cloneCompressionProfiles(c.savepoints[i].txCompressionProfiles)
 				c.txConstraintMode = cloneStringBoolMap(c.savepoints[i].txConstraintMode)
@@ -2561,14 +2564,10 @@ func fillTupleFromScalarsForTx(
 	var rawJSON []byte
 	switch docFmt {
 	case collections.DocumentFormatTemplateV1:
-		mat, err := col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = mat.Close() }()
-		rawJSON, err = mat.MaterializeJSONInto(nil, doc)
-		if err != nil {
-			return err
+		var mErr error
+		rawJSON, mErr = materializeTemplateV1DocJSON(doc, nil, false, nil, col, nil)
+		if mErr != nil {
+			return mErr
 		}
 	case collections.DocumentFormatBSON:
 		var docD bson.D
@@ -3698,11 +3697,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	// Build and project RETURNING rows BEFORE staging any tx mutations so
 	// memory-budget, partition-bounds, or runtime expression errors leave zero
 	// partial writes.
-	retFmt := format
-	if format == collections.DocumentFormatTemplateV1 && col == nil {
-		retFmt = collections.DocumentFormatJSON
-	}
-	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, retFmt, budget)
+	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -8270,6 +8265,13 @@ func patchDocBytesForTxWithMatProjIntoCore(
 				templateV1PatchSlicePool.Put(sp)
 			}
 		}()
+		if mat == nil && col == nil && collections.IsStagedTemplateV1Envelope(current) {
+			reencoded, changed, err := collections.PatchStagedTemplateV1Document(current, patches)
+			if err != nil || !changed {
+				return nil, nil, false, err
+			}
+			return reencoded, nil, true, nil
+		}
 		callerProvidedMat := mat != nil
 		if mat == nil && lazyCommitMat != nil && col != nil {
 			mat, err = lazyCommitMat.acquireCommitMat()
@@ -9197,7 +9199,7 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 		if argCount != 0 {
 			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, argCount)
 		}
-		return execShowCreateTableInTxWithDefault(ctx, c.connector.mgr, c.activeTx, s.Table, c.connector.cfg.defaultCompressionProfile)
+		return execShowCreateTableInTxWithDefaultAndTypes(ctx, c.connector.mgr, c.activeTx, s.Table, c.connector.cfg.defaultCompressionProfile, c.txTypeBindings)
 	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
 		if argCount != 0 {
@@ -9640,13 +9642,12 @@ func loadCollectionToMemTableInTx(
 			if skipDocVal {
 				return raw, query.NullValue(), false, nil
 			}
-			if len(raw) > 0 && raw[0] != '{' && mat != nil {
+			if len(raw) > 0 && raw[0] != '{' {
 				var mErr error
-				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
+				raw, mErr = materializeTemplateV1DocJSON(raw, nil, false, mat, nil, &matBuf)
 				if mErr != nil {
 					return nil, query.Value{}, false, mErr
 				}
-				raw = matBuf
 			}
 			if len(raw) > 0 {
 				return raw, query.BytesValue(append([]byte(nil), raw...)), false, nil

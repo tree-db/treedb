@@ -73,35 +73,44 @@ func (m *NativeJSONManager) CreateCollection(meta CollectionMeta) (*CollectionMe
 // CreateCollectionWithStatus uses the ordinary native create planner and reports
 // a compatible existing schema without assigning or publishing a command.
 func (m *NativeJSONManager) CreateCollectionWithStatus(meta CollectionMeta) (*CollectionMeta, bool, error) {
-	return m.createCollectionWithStatus(meta, nil)
+	if meta.PrivateStaging {
+		return nil, false, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
+	created, _, existed, err := m.createCollectionWithStatusAndIncarnation(meta, nil, false, nil)
+	return created, existed, err
+}
+
+func (m *NativeJSONManager) createPrivateStagingCollection(meta CollectionMeta, onInstalled func(incarnation uint64)) (*CollectionMeta, uint64, bool, error) {
+	meta.PrivateStaging = true
+	return m.createCollectionWithStatusAndIncarnation(meta, nil, true, onInstalled)
 }
 
 func (m *NativeJSONManager) createCollection(meta CollectionMeta, apply *nativeCommandWALApplyCommit) (*CollectionMeta, error) {
-	created, _, err := m.createCollectionWithStatus(meta, apply)
+	created, _, _, err := m.createCollectionWithStatusAndIncarnation(meta, apply, meta.PrivateStaging, nil)
 	return created, err
 }
 
-func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, apply *nativeCommandWALApplyCommit) (created *CollectionMeta, alreadyExisted bool, resultErr error) {
+func (m *NativeJSONManager) createCollectionWithStatusAndIncarnation(meta CollectionMeta, apply *nativeCommandWALApplyCommit, privateStaging bool, onInstalled func(incarnation uint64)) (created *CollectionMeta, installedInc uint64, alreadyExisted bool, resultErr error) {
 	if m == nil || m.db == nil {
-		return nil, false, backenddb.ErrClosed
+		return nil, 0, false, backenddb.ErrClosed
 	}
 	normalized, err := nativeJSONMeta(meta)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	// Syntax precedes profile capability rejection. Keep the original request
 	// for the profile check (normalization can erase a disabled ColumnStore)
 	// and also validate the normalized metadata (normalization can convert
 	// ColumnSidecars into an enabled ColumnStore before publication).
 	if err := nativeTypedProfile(m.db, meta); err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	if err := nativeTypedProfilePtr(m.db, &normalized); err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	if apply == nil {
 		if err := m.db.PrepareNativeProducer(); err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 	}
 	// Independent managers share one cold create owner. Avoid retaining a
@@ -109,7 +118,7 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 	// Catalog OCC still validates this create against other logical writers.
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
-		return nil, false, backenddb.ErrClosed
+		return nil, 0, false, backenddb.ErrClosed
 	}
 	coord.nativeCreateMu.Lock()
 	defer coord.nativeCreateMu.Unlock()
@@ -117,13 +126,13 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 	defer m.mu.Unlock()
 	capture, err := m.db.CaptureNativeSemanticState()
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	defer func() { resultErr = joinErrors(resultErr, capture.Close()) }()
 	basis := capture.State()
 	base, ok := basis.(*nativeEngineVersion)
 	if basis != nil && !ok {
-		return nil, false, backenddb.ErrNativeSemanticUnsupported
+		return nil, 0, false, backenddb.ErrNativeSemanticUnsupported
 	}
 	if base == nil {
 		base, err = importNativeJSONCatalog(capture)
@@ -135,23 +144,32 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 			}()
 		}
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 	}
 
 	var native *backenddb.NativePreparedPublication
+	var plannedInc uint64
 	if existing, found := base.names.Get(normalized.Name); found {
+		if privateStaging && apply == nil {
+			// A colliding private staging create must report existence without
+			// touching the existing collection or installing any visibility fence.
+			return nil, 0, true, nil
+		}
+		if !privateStaging && existing.schema.meta.PrivateStaging && apply == nil {
+			return nil, 0, false, ErrTxnConflict
+		}
 		if !sameCollectionMeta(*existing.schema.meta, normalized) {
-			return nil, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible: %w", ErrCollectionSchemaIncompatible, normalized.Name, backenddb.ErrNativeSemanticUnsupported)
+			return nil, 0, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible: %w", ErrCollectionSchemaIncompatible, normalized.Name, backenddb.ErrNativeSemanticUnsupported)
 		}
 		alreadyExisted = true
 		if apply == nil {
-			return existing.schema.meta.copy(), true, nil
+			return existing.schema.meta.copy(), existing.incarnation, true, nil
 		}
 		apply.alreadyApplied = true
 		next, prepErr := prepareNativeCommandWALNoop(base)
 		if prepErr != nil {
-			return nil, false, prepErr
+			return nil, 0, false, prepErr
 		}
 		native = &backenddb.NativePreparedPublication{State: next}
 	} else if apply != nil {
@@ -161,6 +179,9 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 		native, err = prepareNativeJSONCreatePlan(base, normalized)
 		if native != nil {
 			plan := native.Reprepare.(*nativeJSONCreatePlan)
+			if plan.collection != nil {
+				plannedInc = plan.collection.incarnation
+			}
 			plan.bootstrap, plan.opening = base, capture
 			// The original capture/import outlive this synchronous write. Clear
 			// borrowed aliases and finish any exact-cut import off publisher gates.
@@ -168,25 +189,25 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 		}
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	native.Basis, native.StartSequence = basis, capture.LogicalSequence()
 	payload, err := EncodeCatalogCreateCollectionCommandWALPayload(normalized)
 	if err != nil {
 		cleanupErr := cancelPrivateNativePublication(native)
-		return nil, false, joinErrors(err, cleanupErr)
+		return nil, 0, false, joinErrors(err, cleanupErr)
 	}
 	intent, err := m.db.NewTrustedCommandWALIntent(commitlog.CommandKindCatalogCreateCollection, commitlog.CommandScopeCatalog, commitlog.PayloadFormatCatalogCreateCollectionV1, payload)
 	if err != nil {
 		cleanupErr := cancelPrivateNativePublication(native)
-		return nil, false, joinErrors(err, cleanupErr)
+		return nil, 0, false, joinErrors(err, cleanupErr)
 	}
 	sync := false
 	if apply != nil {
 		sync = apply.sync
 		native.ObserveAssigned = apply.observe
 		if err = intent.PrepareSealedReceiptWithAdmission(capture.NativeAllocator()); err != nil {
-			return nil, false, joinErrors(err, cancelPrivateNativePublication(native))
+			return nil, 0, false, joinErrors(err, cancelPrivateNativePublication(native))
 		}
 		defer intent.ReleaseNativeSealedReceipt()
 	}
@@ -220,9 +241,9 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 			if coord := collectionSchemaCoordinatorForDBCollection(m.db, normalized.Name); coord != nil {
 				coord.secondaryIndexCount.Store(int32(len(normalized.Indexes)))
 			}
-			return normalized.copy(), alreadyExisted, err
+			return normalized.copy(), plannedInc, alreadyExisted, err
 		}
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	if colCoord := collectionSchemaCoordinatorForDBCollection(m.db, normalized.Name); colCoord != nil {
 		colCoord.secondaryIndexCount.Store(int32(len(normalized.Indexes)))
@@ -234,7 +255,12 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 	} else if preCountCoord != nil {
 		preCountCoord.liveDocCount.abortCreateEmpty(preCountActive)
 	}
-	return normalized.copy(), alreadyExisted, nil
+	if !alreadyExisted && onInstalled != nil && plannedInc != 0 {
+		// Register private staging lease while still holding nativeCreateMu + m.mu
+		// so concurrent startup reclamation cannot reclaim and rebind the name.
+		onInstalled(plannedInc)
+	}
+	return normalized.copy(), plannedInc, alreadyExisted, nil
 }
 
 func nativeCreateIdentityUpdates(name string, next uint64) (map[string][]byte, error) {

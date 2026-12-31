@@ -698,7 +698,7 @@ func (c *Collection) acquireProjectorTemplateState(externalNativeRead *NativeJSO
 			}
 		}
 		if ownsRead {
-			read, err = c.nativeJSON.Capture(c.name)
+			read, err = c.captureNativeRead()
 			if err != nil {
 				return "", nil, err
 			}

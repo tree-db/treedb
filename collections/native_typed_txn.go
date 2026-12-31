@@ -380,7 +380,7 @@ func (c *Collection) nativeInsertTypedBatch(ids, retained [][]byte, columns []Ty
 		return nil, stats, backenddb.ErrClosed
 	}
 	stats.Documents = len(ids)
-	tx, err := c.nativeJSON.Begin(c.name)
+	tx, err := c.nativeJSON.beginWithPrivateLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return nil, stats, err
 	}
@@ -414,7 +414,7 @@ func (c *Collection) nativeReplaceTypedBatch(ids, retained [][]byte, columns []T
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
-	tx, err := c.nativeJSON.Begin(c.name)
+	tx, err := c.nativeJSON.beginWithPrivateLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return nil, err
 	}
@@ -442,7 +442,7 @@ func (c *Collection) nativeReplaceTypedSource(deleted, ids, retained [][]byte, c
 	if c.manager.isClosing() {
 		return 0, backenddb.ErrClosed
 	}
-	tx, err := c.nativeJSON.Begin(c.name)
+	tx, err := c.nativeJSON.beginWithPrivateLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return 0, err
 	}
@@ -465,7 +465,7 @@ func (c *Collection) nativeReplaceTypedSource(deleted, ids, retained [][]byte, c
 		err = tx.Commit()
 		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if accepted && len(drafts) > 0 {
-			c.manager.emitChangeEvents(drafts)
+			c.emitChangeEvents(drafts)
 		}
 	}
 	return matched, err

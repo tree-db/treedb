@@ -41,6 +41,7 @@ func RegisterCommandWALReplayHandlers() {
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCatalogCreateCollection, replayCatalogCreateCollectionCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONCreateCommand})
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCatalogDropCollection, replayCatalogDropCollectionCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONTxnPlanMarker})
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCatalogRenameCollection, replayCatalogRenameCollectionCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONTxnPlanMarker})
+		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCatalogSwapCollections, replayCatalogSwapCollectionsCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONTxnPlanMarker})
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCatalogCollectionIndexMutation, replayCatalogCollectionIndexMutationCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true})
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCatalogCollectionBalanceProfile, replayCatalogCollectionBalanceProfileCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONTxnPlanMarker})
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCatalogCollectionColumnSidecars, applyCatalogCollectionColumnSidecarsCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true})
@@ -429,13 +430,19 @@ func DecodeCatalogCreateCollectionCommandWALPayload(raw []byte, create bool) (Co
 	if err := dec.Decode(&extra); err != io.EOF {
 		return CollectionMeta{}, errors.New("collections: catalog create wire metadata has trailing JSON")
 	}
-	if disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 {
+	if disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 && disk.Version != collectionMetaVersionV9 {
 		return CollectionMeta{}, fmt.Errorf("collections: unsupported wire catalog metadata version %d", disk.Version)
+	}
+	if disk.Version == collectionMetaVersionV9 && !disk.PrivateStaging && !disk.RequiresRLS {
+		return CollectionMeta{}, errors.New("collections: wire catalog metadata version 9 requires private_staging or requires_rls")
+	}
+	if disk.Version < collectionMetaVersionV9 && (disk.PrivateStaging || disk.RequiresRLS) {
+		return CollectionMeta{}, fmt.Errorf("collections: wire catalog metadata version %d cannot define private_staging or requires_rls", disk.Version)
 	}
 	if disk.Version == collectionMetaVersionV8 && disk.Options.DocumentConstraints == nil {
 		return CollectionMeta{}, errors.New("collections: wire catalog metadata version 8 requires document_constraints")
 	}
-	if disk.Version != collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
+	if disk.Version < collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
 		return CollectionMeta{}, fmt.Errorf("collections: wire catalog metadata version %d cannot define document_constraints", disk.Version)
 	}
 	if disk.Name != payload.Collection {
@@ -444,14 +451,29 @@ func DecodeCatalogCreateCollectionCommandWALPayload(raw []byte, create bool) (Co
 	if len(disk.Indexes) > 1<<16 || len(disk.VectorIndexes) > 1<<16 || len(disk.TextIndexes) > 1<<16 {
 		return CollectionMeta{}, errors.New("collections: catalog create wire index count exceeds limit")
 	}
-	if !create {
+	if create {
+		if disk.RequiresRLS {
+			return CollectionMeta{}, errors.New("collections: wire create cannot set server-owned requires_rls")
+		}
+		if disk.PrivateStaging {
+			return CollectionMeta{}, errors.New("collections: wire create cannot set server-owned private_staging")
+		}
+	} else {
 		for _, def := range disk.VectorIndexes {
 			if def.Strategy != VectorIndexStrategyColumnGraph {
 				return CollectionMeta{}, fmt.Errorf("%w: stored vector index %q has retired or ambiguous strategy %q", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Strategy)
 			}
 		}
 	}
-	rawMeta := CollectionMeta{Name: disk.Name, Options: disk.Options, Indexes: disk.Indexes, VectorIndexes: disk.VectorIndexes, TextIndexes: disk.TextIndexes}
+	rawMeta := CollectionMeta{
+		Name:           disk.Name,
+		Options:        disk.Options,
+		Indexes:        disk.Indexes,
+		VectorIndexes:  disk.VectorIndexes,
+		TextIndexes:    disk.TextIndexes,
+		PrivateStaging: disk.PrivateStaging,
+		RequiresRLS:    disk.RequiresRLS,
+	}
 	omittedSlots := preserveLegacyScalarU8CalibrationOnMeta(&rawMeta)
 	meta, err := normalizeCollectionMeta(rawMeta)
 	if err != nil {
@@ -1051,6 +1073,7 @@ func replayCollectionTxnBatchCommandWAL(db *backenddb.DB, env commitlog.CommandE
 	if err != nil {
 		return err
 	}
+	tx.commandWALReplay = true
 	defer func() { _ = tx.Abort() }()
 
 	for _, b := range batches {

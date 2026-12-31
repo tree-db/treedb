@@ -724,6 +724,13 @@ func (c *Collection) openCollectionReadViewUncheckedContext(ctx context.Context)
 	if catalog == nil {
 		return nil, errCollectionNotFound
 	}
+	allowed, err := c.allowsLegacyPrivateStagingCatalog(snap, catalog)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, errCollectionNotFound
+	}
 	view := newCollectionReadViewAtSnapshot(c, snap, catalog, true, mappedresource.ScopeCollectionReadView)
 	snap.DetachForegroundRead()
 	closeOnErr = false

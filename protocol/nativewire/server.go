@@ -180,6 +180,7 @@ type connState struct {
 	cancel              context.CancelFunc
 	hello               bool
 	documentConstraints bool
+	requiresRLS         bool
 	compression         CompressionCodec
 	syncedDropEpoch     uint64
 	mu                  sync.Mutex
@@ -1178,6 +1179,7 @@ func (s *Server) writeHelloOK(w io.Writer, header iwire.Header, state *connState
 	caps["max_frame_size"] = strconv.FormatUint(s.limits.MaxFrameSize, 10)
 	caps["compressions"] = supportedCompressionCapability
 	caps[documentConstraintsCapabilityKey] = documentConstraintsCapabilityVersion
+	caps[requiresRLSCapabilityKey] = requiresRLSCapabilityVersion
 	if s.clusterSubmitter == nil && s.collections != nil {
 		if _, ok := s.registry.LookupCommand(iwire.CommandGetMany, 1); ok {
 			caps["get_many_versions"] = "1"
@@ -1226,6 +1228,7 @@ func (s *Server) writeHelloOK(w io.Writer, header iwire.Header, state *connState
 func (s *Server) validateHelloBody(body []byte, state *connState) error {
 	compression := CompressionNone
 	documentConstraints := false
+	requiresRLS := false
 	if len(body) > 0 {
 		sections, err := iwire.DecodeSections(body, s.limits)
 		if err != nil {
@@ -1240,6 +1243,9 @@ func (s *Server) validateHelloBody(body []byte, state *connState) error {
 				}
 				if supportsCapabilityVersion(caps[documentConstraintsCapabilityKey], documentConstraintsCapabilityVersion) {
 					documentConstraints = true
+				}
+				if supportsCapabilityVersion(caps[requiresRLSCapabilityKey], requiresRLSCapabilityVersion) {
+					requiresRLS = true
 				}
 				continue
 			case iwire.SectionTraceContext:
@@ -1264,6 +1270,7 @@ func (s *Server) validateHelloBody(body []byte, state *connState) error {
 	if state != nil {
 		state.compression = compression
 		state.documentConstraints = documentConstraints
+		state.requiresRLS = requiresRLS
 	}
 	return nil
 }

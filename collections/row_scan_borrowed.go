@@ -19,7 +19,7 @@ func (c *Collection) ScanBorrowedDocumentsFunc(maxDocuments int, fn func(Borrowe
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
+	return c.scanBorrowedDocumentsFuncWithAccess(nil, maxDocuments, fn, c != nil && c.privateStagingLease != nil)
 }
 
 // ScanBorrowedDocumentsAfterFunc is the bounded cursor form of
@@ -29,15 +29,19 @@ func (c *Collection) ScanBorrowedDocumentsAfterFunc(afterID []byte, maxDocuments
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.scanBorrowedDocumentsFunc(afterID, maxDocuments, fn)
+	return c.scanBorrowedDocumentsFuncWithAccess(afterID, maxDocuments, fn, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) scanBorrowedDocumentsFunc(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	return c.scanBorrowedDocumentsFuncWithAccess(afterID, maxDocuments, fn, true)
+}
+
+func (c *Collection) scanBorrowedDocumentsFuncWithAccess(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error), allowRequiresRLS bool) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeScanBorrowedDocuments(afterID, maxDocuments, fn)
+		return c.nativeScanBorrowedDocumentsWithAccess(afterID, maxDocuments, allowRequiresRLS, fn)
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -61,12 +65,15 @@ func (c *Collection) scanBorrowedDocumentsFunc(afterID []byte, maxDocuments int,
 		return false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		return false, err
 	}
 	if catalog == nil {
 		return false, errCollectionNotFound
+	}
+	if !allowRequiresRLS && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
 	}
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), afterID, nil, false)
 	if err != nil {

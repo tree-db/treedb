@@ -14,7 +14,7 @@ import (
 // findNativeCompoundIndexRange borrows ONE captured schema/domain/snapshot.
 // It never opens a legacy iterator or materializes/reverses the index range.
 func (c *Collection) findNativeCompoundIndexRange(name string, opts CompoundIndexRangeOptions) (ids [][]byte, truncated bool, resultErr error) {
-	r, err := c.nativeJSON.Capture(c.name)
+	r, err := c.captureNativeRead()
 	if err != nil {
 		return nil, false, err
 	}

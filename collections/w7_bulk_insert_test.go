@@ -483,6 +483,7 @@ func TestW7BulkInsertConcurrentModesUniqueConflictAndStatsNoAliasing(t *testing.
 				nil,
 				true,
 				nil,
+				nil,
 			)
 			if !errors.Is(commitErr, ErrCollectionNotFound) {
 				t.Fatalf("expected ErrCollectionNotFound for stale preimage commit, got %v", commitErr)

@@ -746,13 +746,10 @@ func loadReturningMemTableByIDs(
 		var docVal query.Value
 		switch actualFmt {
 		case collections.DocumentFormatTemplateV1:
-			if len(raw) > 0 && raw[0] != '{' && mat != nil {
-				var mErr error
-				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
-				if mErr != nil {
-					return nil, mErr
-				}
-				raw = matBuf
+			var mErr error
+			raw, mErr = materializeTemplateV1DocJSON(raw, nil, false, mat, nil, &matBuf)
+			if mErr != nil {
+				return nil, mErr
 			}
 			fields = decodeJSONFields(raw)
 			if len(raw) > 0 {
@@ -1092,13 +1089,10 @@ func buildReturningMemTableFromDocs(
 		var docVal query.Value
 		switch docFmt {
 		case collections.DocumentFormatTemplateV1:
-			if len(raw) > 0 && raw[0] != '{' && mat != nil {
-				var mErr error
-				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
-				if mErr != nil {
-					return nil, mErr
-				}
-				raw = matBuf
+			var mErr error
+			raw, mErr = materializeTemplateV1DocJSON(raw, nil, false, mat, nil, &matBuf)
+			if mErr != nil {
+				return nil, mErr
 			}
 			fields = decodeJSONFields(raw)
 			if len(raw) > 0 {

@@ -36,7 +36,7 @@ func nativeColumnGraphPreparedIdentityAtRead(read *NativeJSONRead) (nativeColumn
 }
 
 func (c *Collection) warmNativeColumnGraphPreparedSearch(opts VectorIndexSearchOptions) (response VectorIndexSearchResponse, resultErr error) {
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return response, fmt.Errorf("native prepared search capture: %w", err)
 	}

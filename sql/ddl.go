@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,7 +17,9 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
 )
 
@@ -770,6 +773,7 @@ type mappedSQLColumnType struct {
 	colType       collections.ColumnStoreValueType
 	isJSON        bool
 	isVector      bool
+	vectorDims    int
 	arrayElemType string
 }
 
@@ -827,9 +831,10 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 		}, nil
 	case "VECTOR":
 		return mappedSQLColumnType{
-			rowType:  collections.RowColFloat32Vector,
-			colType:  collections.ColumnStoreValueFloat32Vector,
-			isVector: true,
+			rowType:    collections.RowColFloat32Vector,
+			colType:    collections.ColumnStoreValueFloat32Vector,
+			isVector:   true,
+			vectorDims: col.VectorDims,
 		}, nil
 	default:
 		return mappedSQLColumnType{}, fmt.Errorf("treedb/sql: unsupported column type %q for column %q", col.TypeName, col.Name)
@@ -1059,21 +1064,7 @@ func parseDDLColumnNameList(opt DDLOption) ([]string, error) {
 }
 
 func tableExists(mgr *collections.CollectionManager, name string) (bool, error) {
-	if _, err := mgr.OpenCollection(name); err == nil {
-		return true, nil
-	} else if errors.Is(err, collections.ErrCollectionNotFound) {
-		return false, nil
-	}
-	metas, err := mgr.ListCollections()
-	if err != nil {
-		return false, err
-	}
-	for _, m := range metas {
-		if m.Name == name {
-			return true, nil
-		}
-	}
-	return false, nil
+	return mgr.CollectionNameReserved(name)
 }
 
 // ExecCreateTable executes a parsed CREATE TABLE statement against mgr.
@@ -1385,6 +1376,9 @@ func buildCreateTableMetaWithProfile(
 			compressionProfile      collections.CompressionBalanceProfile
 			hasCompressionProfile   bool
 			compressionProfileKey   string
+			forceDocConstraints     bool
+			docConstraintCols       []string
+			hasDocConstraintsOpt    bool
 		)
 		for _, opt := range stmt.Options {
 			switch opt.Key {
@@ -1414,6 +1408,39 @@ func buildCreateTableMetaWithProfile(
 					return err
 				}
 				cfg.DocumentFormat = f
+			case "document_constraints":
+				if opt.IsList {
+					if len(opt.List) == 0 {
+						return fmt.Errorf("treedb/sql: option %q list cannot be empty", opt.Key)
+					}
+					seen := make(map[string]struct{}, len(opt.List))
+					cols := make([]string, 0, len(opt.List))
+					for _, rawCol := range opt.List {
+						name := strings.TrimSpace(rawCol)
+						if name == "" {
+							return fmt.Errorf("treedb/sql: option %q contains empty column name", opt.Key)
+						}
+						if _, dup := seen[name]; dup {
+							return fmt.Errorf("treedb/sql: option %q lists duplicate column %q", opt.Key, name)
+						}
+						seen[name] = struct{}{}
+						cols = append(cols, name)
+					}
+					docConstraintCols = cols
+					forceDocConstraints = false
+				} else {
+					switch strings.ToLower(strings.TrimSpace(opt.Value)) {
+					case "strict", "true", "on", "1":
+						forceDocConstraints = true
+						docConstraintCols = nil
+					case "auto", "false", "off", "0":
+						forceDocConstraints = false
+						docConstraintCols = nil
+					default:
+						return fmt.Errorf("treedb/sql: invalid document_constraints %q (expected 'strict', 'auto', or a column list)", opt.Value)
+					}
+				}
+				hasDocConstraintsOpt = true
 			case "sort_key":
 				sk, err := parseDDLSortKey(opt)
 				if err != nil {
@@ -1671,6 +1698,9 @@ func buildCreateTableMetaWithProfile(
 			}
 			if mc.isVector {
 				dim := col.VectorDims
+				if dim == 0 {
+					dim = mc.vectorDims
+				}
 				if hasVectorDim {
 					usedVectorDim = true
 				}
@@ -1691,6 +1721,13 @@ func buildCreateTableMetaWithProfile(
 			return out, nil
 		}
 
+		if hasDocConstraintsOpt && engine != collections.EngineDocument {
+			return fmt.Errorf("treedb/sql: CREATE TABLE option \"document_constraints\" is only supported for ENGINE = document")
+		}
+		if (forceDocConstraints || len(docConstraintCols) > 0) && len(stmt.Columns) == 0 {
+			return errors.New("treedb/sql: document_constraints requires declared columns")
+		}
+
 		var initialVectorIndexes []collections.VectorIndexDefinition
 		var docConstraints *collections.DocumentConstraints
 
@@ -1699,31 +1736,45 @@ func buildCreateTableMetaWithProfile(
 			if hasColumnFilter {
 				return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = document")
 			}
-			hasDocConstraint := hasPrimaryKey
-			for _, col := range stmt.Columns {
-				if !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
-					hasDocConstraint = true
-					break
-				}
-			}
-			if hasDocConstraint && len(stmt.Columns) > 0 {
-				cols := make([]collections.DocumentColumnConstraint, len(stmt.Columns))
-				for i, col := range stmt.Columns {
-					if mappedCols[i].arrayElemType != "" || strings.Contains(col.TypeName, "[]") {
-						return &SQLStateError{
-							Code:    "0A000",
-							Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", col.Name),
-						}
+			buildDocConstraintCol := func(idx int) (collections.DocumentColumnConstraint, error) {
+				col := stmt.Columns[idx]
+				if mappedCols[idx].arrayElemType != "" || strings.Contains(col.TypeName, "[]") {
+					return collections.DocumentColumnConstraint{}, &SQLStateError{
+						Code:    "0A000",
+						Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", col.Name),
 					}
-					cols[i] = collections.DocumentColumnConstraint{
-						Name:          col.Name,
-						Type:          mappedCols[i].rowType,
-						DeclaredType:  declaredRowColumnType(col.TypeName, col.declaredType),
-						FoldName:      col.foldName,
-						NotNull:       !col.Nullable,
-						PrimaryKey:    col.PrimaryKey,
-						AutoIncrement: col.AutoIncrement,
-						DefaultExpr:   col.DefaultExpr,
+				}
+				return collections.DocumentColumnConstraint{
+					Name:          col.Name,
+					Type:          mappedCols[idx].rowType,
+					DeclaredType:  declaredDocumentColumnType(col, mappedCols[idx]),
+					FoldName:      col.foldName,
+					NotNull:       !col.Nullable,
+					PrimaryKey:    col.PrimaryKey,
+					AutoIncrement: col.AutoIncrement,
+					DefaultExpr:   col.DefaultExpr,
+				}, nil
+			}
+			if len(docConstraintCols) > 0 {
+				constrainedSet := make(map[string]struct{}, len(docConstraintCols))
+				cols := make([]collections.DocumentColumnConstraint, 0, len(docConstraintCols))
+				for _, name := range docConstraintCols {
+					idx, ok := colIdxByName[name]
+					if !ok {
+						return fmt.Errorf("treedb/sql: document_constraints references undeclared column %q", name)
+					}
+					cc, err := buildDocConstraintCol(idx)
+					if err != nil {
+						return err
+					}
+					constrainedSet[name] = struct{}{}
+					cols = append(cols, cc)
+				}
+				for _, col := range stmt.Columns {
+					if col.PrimaryKey || !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+						if _, ok := constrainedSet[col.Name]; !ok {
+							return fmt.Errorf("treedb/sql: constrained column %q must be included in document_constraints list", col.Name)
+						}
 					}
 				}
 				docConstraints = &collections.DocumentConstraints{
@@ -1732,6 +1783,31 @@ func buildCreateTableMetaWithProfile(
 				}
 				if err := collections.ValidateDocumentConstraints(docConstraints); err != nil {
 					return err
+				}
+			} else {
+				hasDocConstraint := hasPrimaryKey || forceDocConstraints
+				for _, col := range stmt.Columns {
+					if !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+						hasDocConstraint = true
+						break
+					}
+				}
+				if hasDocConstraint && len(stmt.Columns) > 0 {
+					cols := make([]collections.DocumentColumnConstraint, len(stmt.Columns))
+					for i := range stmt.Columns {
+						cc, err := buildDocConstraintCol(i)
+						if err != nil {
+							return err
+						}
+						cols[i] = cc
+					}
+					docConstraints = &collections.DocumentConstraints{
+						Columns:              cols,
+						OrderedPrimaryKeyIDs: hasPrimaryKey && pkColName != "_id",
+					}
+					if err := collections.ValidateDocumentConstraints(docConstraints); err != nil {
+						return err
+					}
 				}
 			}
 
@@ -2028,7 +2104,12 @@ func buildCreateTableMetaWithProfile(
 				if cfg.RowSchema != nil {
 					valCol = cfg.RowSchema.Columns[i]
 				} else {
-					valCol = docConstraints.Columns[i].ToRowColumnDef()
+					for _, cc := range docConstraints.Columns {
+						if cc.Name == col.Name {
+							valCol = cc.ToRowColumnDef()
+							break
+						}
+					}
 				}
 				if ut, isUT, uErr := lookupUserTypeForColumnDef(mgr, col); uErr != nil {
 					return uErr
@@ -2090,6 +2171,16 @@ func buildCreateTableMetaWithProfile(
 				declared[i] = col.Name
 			}
 			opts.DeclaredColumns = &declared
+			if engine == collections.EngineDocument {
+				declTypes := make([]collections.DeclaredColumnType, len(stmt.Columns))
+				for i, col := range stmt.Columns {
+					declTypes[i] = collections.DeclaredColumnType{
+						Name: col.Name,
+						Type: canonicalDeclaredDocumentColumnSQLType(col, mappedCols[i]),
+					}
+				}
+				opts.DeclaredColumnTypes = &declTypes
+			}
 		} else if stmt.HasColumnList {
 			declared := make([]string, 0)
 			opts.DeclaredColumns = &declared
@@ -2474,9 +2565,11 @@ func expandCreateTableLikes(
 	expanded.Likes = nil
 
 	var (
-		copiedIndexes       []collections.IndexDefinition
-		copiedTextIndexes   []collections.TextIndexDefinition
-		copiedVectorIndexes []collections.VectorIndexDefinition
+		copiedIndexes        []collections.IndexDefinition
+		copiedTextIndexes    []collections.TextIndexDefinition
+		copiedVectorIndexes  []collections.VectorIndexDefinition
+		inheritedDCCols      []string
+		hasDocConstraintLike bool
 	)
 
 	likeIdx := 0
@@ -2490,9 +2583,24 @@ func expandCreateTableLikes(
 				return err
 			}
 
-			srcCols, err := likeColumnsFromMeta(srcMeta, lc)
+			var srcUserTypes map[string]string
+			if srcMeta.Options.RowSchema == nil && collections.InferCollectionEngine(srcMeta) == collections.EngineDocument {
+				var utErr error
+				srcUserTypes, utErr = loadTableColumnBindingsCtx(ctx, mgr, lc.SourceTable)
+				if utErr != nil {
+					return utErr
+				}
+			}
+			srcCols, err := likeColumnsFromMeta(srcMeta, lc, srcUserTypes)
 			if err != nil {
 				return err
+			}
+			if srcMeta.Options.RowSchema == nil && collections.InferCollectionEngine(srcMeta) == collections.EngineDocument &&
+				srcMeta.Options.DocumentConstraints != nil && len(srcMeta.Options.DocumentConstraints.Columns) > 0 {
+				hasDocConstraintLike = true
+				for _, cc := range srcMeta.Options.DocumentConstraints.Columns {
+					inheritedDCCols = append(inheritedDCCols, cc.Name)
+				}
 			}
 			expanded.Columns = append(expanded.Columns, srcCols...)
 
@@ -2586,7 +2694,40 @@ func expandCreateTableLikes(
 		expanded.TablePrimaryKey = ""
 	}
 
+	if hasDocConstraintLike && strings.EqualFold(strings.TrimSpace(expanded.Engine), "document") && !hasExplicitDocConstraintsOption(expanded.Options) {
+		seenDC := make(map[string]struct{}, len(inheritedDCCols)+len(expanded.Columns))
+		dcList := make([]string, 0, len(inheritedDCCols)+len(expanded.Columns))
+		for _, name := range inheritedDCCols {
+			if _, ok := seenDC[name]; !ok {
+				seenDC[name] = struct{}{}
+				dcList = append(dcList, name)
+			}
+		}
+		for _, col := range expanded.Columns {
+			if col.PrimaryKey || !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+				if _, ok := seenDC[col.Name]; !ok {
+					seenDC[col.Name] = struct{}{}
+					dcList = append(dcList, col.Name)
+				}
+			}
+		}
+		if len(dcList) > 0 {
+			opts := append([]DDLOption(nil), expanded.Options...)
+			opts = append(opts, DDLOption{Key: "document_constraints", IsList: true, List: dcList})
+			expanded.Options = opts
+		}
+	}
+
 	return &expanded, copiedIndexes, copiedTextIndexes, copiedVectorIndexes, nil
+}
+
+func hasExplicitDocConstraintsOption(opts []DDLOption) bool {
+	for _, opt := range opts {
+		if strings.EqualFold(opt.Key, "document_constraints") {
+			return true
+		}
+	}
+	return false
 }
 
 func lookupLikeSourceMeta(
@@ -2623,8 +2764,134 @@ func lookupLikeSourceMeta(
 	return meta, nil
 }
 
-func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause) ([]ColumnDef, error) {
+func likeColumnDefFromDeclaredSQLType(colName, declType string) ColumnDef {
+	raw := strings.TrimSpace(declType)
+	if upper := strings.ToUpper(raw); strings.HasPrefix(upper, "VECTOR(") && strings.HasSuffix(upper, ")") {
+		dimStr := strings.TrimSpace(upper[len("VECTOR(") : len(upper)-1])
+		if dim, err := strconv.Atoi(dimStr); err == nil && dim > 0 {
+			return ColumnDef{
+				Name:         colName,
+				TypeName:     "VECTOR",
+				declaredType: fmt.Sprintf("VECTOR(%d)", dim),
+				VectorDims:   dim,
+				Nullable:     true,
+			}
+		}
+	}
+	if dims := countSQLArrayDims(raw); dims > 0 {
+		base := raw
+		for {
+			upper := strings.ToUpper(strings.TrimSpace(base))
+			switch {
+			case strings.HasSuffix(upper, "[]"):
+				base = strings.TrimSpace(base[:len(base)-2])
+			case strings.HasSuffix(upper, " ARRAY"):
+				base = strings.TrimSpace(base[:len(base)-len(" ARRAY")])
+			default:
+				goto haveLikeArrayBase
+			}
+		}
+	haveLikeArrayBase:
+		baseNoMod, _, _ := strings.Cut(base, "(")
+		return ColumnDef{
+			Name:         colName,
+			TypeName:     strings.TrimSpace(baseNoMod) + strings.Repeat("[]", dims),
+			declaredType: raw,
+			Nullable:     true,
+		}
+	}
+	typeName := raw
+	if base, _, hasParen := strings.Cut(raw, "("); hasParen {
+		typeName = strings.TrimSpace(base)
+	}
+	upperRaw := strings.ToUpper(strings.Join(strings.Fields(raw), " "))
+	switch {
+	case strings.HasPrefix(upperRaw, "TIMESTAMP") && strings.HasSuffix(upperRaw, " WITH TIME ZONE"):
+		typeName = "TIMESTAMPTZ"
+	case strings.HasPrefix(upperRaw, "TIMESTAMP") && strings.HasSuffix(upperRaw, " WITHOUT TIME ZONE"):
+		typeName = "TIMESTAMP"
+	case strings.HasPrefix(upperRaw, "TIME") && strings.HasSuffix(upperRaw, " WITH TIME ZONE"):
+		typeName = "TIMETZ"
+	}
+	return ColumnDef{
+		Name:         colName,
+		TypeName:     typeName,
+		declaredType: raw,
+		Nullable:     true,
+	}
+}
+
+func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause, srcUserTypes map[string]string) ([]ColumnDef, error) {
 	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
+	if meta.Options.RowSchema == nil && collections.InferCollectionEngine(meta) == collections.EngineDocument {
+		orderedCols := documentDeclaredAndConstrainedColumns(meta)
+		if len(orderedCols) == 0 {
+			return nil, nil
+		}
+		var dcByName map[string]collections.DocumentColumnConstraint
+		if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+			dcByName = make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				dcByName[cc.Name] = cc
+			}
+		}
+		cols := make([]ColumnDef, 0, len(orderedCols))
+		for _, colName := range orderedCols {
+			if cc, ok := dcByName[colName]; ok {
+				rc := cc.ToRowColumnDef()
+				typeName, err := rowColumnTypeToSQLType(rc.Type)
+				if err != nil {
+					return nil, err
+				}
+				declaredType := rowDeclaredSQLType(rc)
+				vecDims := 0
+				if upper := strings.ToUpper(strings.TrimSpace(declaredType)); strings.HasPrefix(upper, "VECTOR(") && strings.HasSuffix(upper, ")") {
+					if dim, convErr := strconv.Atoi(strings.TrimSpace(upper[len("VECTOR(") : len(upper)-1])); convErr == nil && dim > 0 {
+						typeName = "VECTOR"
+						vecDims = dim
+					}
+				} else if rc.ArrayElementType != "" {
+					typeName = rc.ArrayElementType + "[]"
+				} else if declaredType != "" {
+					typeName, _, _ = strings.Cut(declaredType, "(")
+				}
+				if ut := srcUserTypes[colName]; ut != "" {
+					typeName = ut
+					declaredType = ""
+				}
+				var defaultExpr string
+				if lc.IncludeDefaults {
+					defaultExpr = rc.DefaultExpr
+				}
+				cols = append(cols, ColumnDef{
+					Name:          rc.Name,
+					TypeName:      typeName,
+					declaredType:  declaredType,
+					foldName:      rc.FoldName,
+					VectorDims:    vecDims,
+					Nullable:      rc.Nullable,
+					PrimaryKey:    lc.IncludeIndexes && rc.PrimaryKey,
+					AutoIncrement: lc.IncludeDefaults && rc.AutoIncrement,
+					DefaultExpr:   defaultExpr,
+				})
+				continue
+			}
+			if ut := srcUserTypes[colName]; ut != "" {
+				cols = append(cols, ColumnDef{
+					Name:     colName,
+					TypeName: ut,
+					Nullable: true,
+				})
+				continue
+			}
+			if declType := lookupDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName); declType != "" {
+				cols = append(cols, likeColumnDefFromDeclaredSQLType(colName, declType))
+				continue
+			}
+			return nil, fmt.Errorf("%w: CREATE TABLE ... LIKE document table %q with declared column %q is not supported (column SQL type is not persisted)", ErrUnsupportedSQL, meta.Name, colName)
+		}
+		return cols, nil
+	}
 	if rowSchema := docConstraintsAsTempRowSchema(meta); rowSchema != nil {
 		vecDims := make(map[string]int)
 		if meta.Options.ColumnSidecars != nil {
@@ -2826,7 +3093,7 @@ func declaredRowColumnType(typeName, declaredType string) string {
 	}
 	if base, array := parseArrayColumnTypeName(typeName); array {
 		switch base {
-		case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "JSONB":
+		case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "JSONB", "OID", "BIT", "VARBIT":
 			return typeName
 		default:
 			return ""
@@ -2841,7 +3108,7 @@ func declaredRowColumnType(typeName, declaredType string) string {
 		return "REAL"
 	case "JSON":
 		return "JSON"
-	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "UUID":
+	case "OID", "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "UUID", "NUMERIC", "DECIMAL", "BIT", "VARBIT":
 		return t
 	}
 	return ""
@@ -6014,13 +6281,6 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if strings.ContainsAny(colDef.Name, ".\\\x00") {
 		return fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", colDef.Name)
 	}
-	mc, err := mapSQLColumnTypeWithMgr(mgr, colDef)
-	if err != nil {
-		return err
-	}
-	if colDef.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
-		return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
-	}
 
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {
@@ -6028,18 +6288,88 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	}
 	defer unlockBarrier()
 
+	mc, err := mapSQLColumnTypeWithMgr(mgr, colDef)
+	if err != nil {
+		return err
+	}
+	if colDef.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
+		return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
+	}
+	colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
+	if uErr != nil {
+		return uErr
+	}
+	resolvedUTName := ""
+	if isUserType {
+		resolvedUTName = colUT.Name
+	}
+
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
+	// Ensure reservedTypesCollection exists BEFORE opening the copy snapshot
+	// transaction so CommitWithCollectionSwaps can stage the domain/user-type
+	// binding atomically in the same transaction.
+	if resolvedUTName != "" {
+		if _, err := openOrCreateTypesCollection(mgr); err != nil {
+			return err
+		}
+	}
+
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return err
 	}
-	meta := col.Meta()
+
+	// Authorize RLS bypass BEFORE capturing freshness / opening the snapshot
+	// transaction so unauthorized callers receive ErrRLSMissingPrincipal /
+	// ErrRLSDenied immediately and authorized AllowBypass callers get full MVCC
+	// snapshot isolation and atomic publication on RLS-enabled tables.
+	if col.RLSEnabled() {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return collections.ErrRLSMissingPrincipal
+		}
+		if !p.AllowBypass {
+			return fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+		}
+	}
+
+	// Capture BOTH the target freshness token and source metadata from the exact
+	// same catalog snapshot BEFORE opening/reading source rows so a concurrent
+	// Collection.CreateIndex cannot commit between the metadata read and
+	// freshness capture and be silently dropped at publication.
+	targetFreshness, meta, err := mgr.CaptureCollectionFreshnessWithMeta(stmt.Table)
+	if err != nil {
+		return err
+	}
 	engine := collections.InferCollectionEngine(meta)
+
+	// Open a snapshot transaction BEFORE reading source metadata/rows so the
+	// autocommit swap validates freshness against the exact baseline copied and
+	// publishes any user-type binding atomically in the same commit.
+	snapTx, err := mgr.BeginTransaction()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = snapTx.Abort() }()
+	if err := snapTx.AuthorizeRLSBypassForCollection(ctx, stmt.Table); err != nil {
+		return err
+	}
+	snapReadTx := snapTx
+	if _, gErr := snapTx.Get(stmt.Table, []byte{0}); gErr != nil {
+		if errors.Is(gErr, collections.ErrTxnUnsupportedSchema) {
+			// Legacy template-v1 collections reject MVCC Get/Scan, but snapTx
+			// remains active to publish the swap + reservedTypesCollection
+			// atomically while validating targetFreshness under txnCommitMu.
+			snapReadTx = nil
+		} else {
+			return gErr
+		}
+	}
 
 	// Typed column tables (ENGINE = column/vector) and collections with typed-column
 	// sidecars or vector indexes cannot be altered via RowSchema staging/RenameCollection,
@@ -6079,86 +6409,37 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				return fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
 			existingDeclared := documentDeclaredAndConstrainedColumns(meta)
-			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, colDef, mc)
+			hasDomainDefaultExpr := isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+			var existingUserTypes map[string]string
+			if meta.Options.DocumentConstraints == nil && (!colDef.Nullable || colDef.AutoIncrement) && len(existingDeclared) > 0 {
+				var bErr error
+				existingUserTypes, bErr = loadTableColumnBindingsCtx(ctx, mgr, stmt.Table)
+				if bErr != nil {
+					return bErr
+				}
+			}
+			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, existingUserTypes, colDef, mc, hasDomainDefaultExpr)
 			if dcErr != nil {
 				return dcErr
 			}
-			docNonEmptyChecked := false
-			docNonEmpty := false
-			checkDocNonEmpty := func() (bool, error) {
-				if docNonEmptyChecked {
-					return docNonEmpty, nil
-				}
-				if col.RLSEnabled() {
-					p, ok := collections.PrincipalFromContext(ctx)
-					if !ok {
-						return false, collections.ErrRLSMissingPrincipal
-					}
-					if !p.AllowBypass {
-						return false, fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
-					}
-					cp, cErr := query.Compile(col, mgr, query.QueryPlan{
-						CollectionName: stmt.Table,
-						PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
-						Limit:          1,
-					}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-					if cErr != nil {
-						return false, cErr
-					}
-					res, eErr := cp.Execute(ctx)
-					if eErr != nil {
-						return false, eErr
-					}
-					docNonEmpty = len(res.Rows) > 0
-				} else {
-					if _, sErr := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
-						docNonEmpty = true
-						return false, nil
-					}); sErr != nil {
-						return false, sErr
-					}
-				}
-				docNonEmptyChecked = true
-				return docNonEmpty, nil
-			}
-			if !colDef.Nullable {
-				nonEmpty, nErr := checkDocNonEmpty()
-				if nErr != nil {
-					return nErr
-				}
-				if nonEmpty {
-					if colDef.AutoIncrement {
-						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
-					}
-					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
-				}
-			}
-			colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
-			if uErr != nil {
-				return uErr
-			}
-			var domainDefault query.Value
-			hasDomainDefault := false
-			if isUserType && colUT.Kind == UserTypeDomain {
-				nonEmpty, nErr := checkDocNonEmpty()
-				if nErr != nil {
-					return nErr
-				}
-				if nonEmpty {
+			var evalRowDefault func() (query.Value, error)
+			if hasDomainDefaultExpr {
+				evalRowDefault = func() (query.Value, error) {
 					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr)
 					if dErr != nil {
-						return dErr
+						return query.Value{}, dErr
 					}
-					if !dv.IsNullOrMissing() {
-						domainDefault = dv
-						hasDomainDefault = true
+					if !colDef.Nullable && dv.IsNullOrMissing() {
+						return query.Value{}, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 					}
+					return dv, nil
 				}
 			}
-			if err := execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, stmt.Table, colDef.Name, nextDC, hasDomainDefault, domainDefault); err != nil {
-				return err
+			var utPtr *persistedUserType
+			if isUserType {
+				utPtr = colUT
 			}
-			return addTableColumnUserType(ctx, mgr, stmt.Table, colDef)
+			return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, snapTx, snapReadTx, &targetFreshness, col, meta, stmt.Table, colDef, mc, utPtr, resolvedUTName, nextDC, evalRowDefault)
 		}
 	}
 
@@ -6210,13 +6491,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			return err
 		}
 	}
-	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty {
+	hasDomainDefaultExpr := colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain && effectiveDomainDefaultExpr(colUT) != ""
+	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty && !hasDomainDefaultExpr {
 		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
-	}
-
-	colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
-	if uErr != nil {
-		return uErr
 	}
 
 	// Build updated CollectionMeta with extended RowSchema.
@@ -6234,15 +6511,10 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 
 		GeneratedExpr: colDef.GeneratedExpr,
 	}
-	var domainBackfillRV collections.RowValue
-	hasDomainBackfill := false
-	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain {
-		rv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], mgr)
-		if dErr != nil {
+	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain && !hasDomainDefaultExpr {
+		if _, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], mgr); dErr != nil {
 			return dErr
 		}
-		domainBackfillRV = rv
-		hasDomainBackfill = true
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -6261,39 +6533,59 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	var savedIDs [][]byte
 	var savedRows [][]collections.RowValue
 	if nonEmpty {
-		postProj := make([]query.NamedExpr, 0, len(oldCols)+1)
-		postProj = append(postProj, query.NamedExpr{Name: "_id", Expr: query.Field("_id")})
-		for _, c := range oldCols {
-			postProj = append(postProj, query.NamedExpr{Name: c.Name, Expr: query.Field(c.Name)})
+		var (
+			srcIDs  [][]byte
+			srcRows [][]collections.RowValue
+		)
+		if snapReadTx != nil {
+			var extErr error
+			srcIDs, srcRows, extErr = extractRowSchemaValuesFromTx(ctx, col, snapReadTx, nil, stmt.Table, meta)
+			if extErr != nil {
+				return extErr
+			}
+		} else {
+			postProj := make([]query.NamedExpr, 0, len(oldCols)+1)
+			postProj = append(postProj, query.NamedExpr{Name: "_id", Expr: query.Field("_id")})
+			for _, c := range oldCols {
+				postProj = append(postProj, query.NamedExpr{Name: c.Name, Expr: query.Field(c.Name)})
+			}
+			cp, err := query.Compile(col, mgr, query.QueryPlan{
+				CollectionName: stmt.Table,
+				PostProject:    postProj,
+			}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+			if err != nil {
+				return err
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				return err
+			}
+			srcIDs = make([][]byte, len(res.Rows))
+			srcRows = make([][]collections.RowValue, len(res.Rows))
+			for rIdx, r := range res.Rows {
+				srcIDs[rIdx] = []byte(r.Values[0].AsString())
+				oldVals := make([]collections.RowValue, len(oldCols))
+				for cIdx, c := range oldCols {
+					rv, convErr := queryValueToRowValueForCol(r.Values[cIdx+1], c)
+					if convErr != nil {
+						return convErr
+					}
+					oldVals[cIdx] = rv
+				}
+				srcRows[rIdx] = oldVals
+			}
 		}
-		cp, err := query.Compile(col, mgr, query.QueryPlan{
-			CollectionName: stmt.Table,
-			PostProject:    postProj,
-		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-		if err != nil {
-			return err
-		}
-		res, err := cp.Execute(ctx)
-		if err != nil {
-			return err
-		}
-		savedIDs = make([][]byte, len(res.Rows))
-		savedRows = make([][]collections.RowValue, len(res.Rows))
+		savedIDs = make([][]byte, len(srcIDs))
+		savedRows = make([][]collections.RowValue, len(srcRows))
 		var seenCanonicalIDs map[string]struct{}
 		if colDef.Name == "_id" && isUUIDDeclaredType(newCols[len(oldCols)].DeclaredType) {
-			seenCanonicalIDs = make(map[string]struct{}, len(res.Rows))
+			seenCanonicalIDs = make(map[string]struct{}, len(srcIDs))
 		}
-		for rIdx, r := range res.Rows {
-			idStr := r.Values[0].AsString()
+		for rIdx, oldRow := range srcRows {
+			idStr := string(srcIDs[rIdx])
 			savedIDs[rIdx] = []byte(idStr)
 			rowVals := make([]collections.RowValue, len(newCols))
-			for cIdx, c := range oldCols {
-				rv, convErr := queryValueToRowValueForCol(r.Values[cIdx+1], c)
-				if convErr != nil {
-					return convErr
-				}
-				rowVals[cIdx] = rv
-			}
+			copy(rowVals, oldRow)
 			if colDef.Name == "_id" {
 				idVal := idStr
 				if seenCanonicalIDs != nil {
@@ -6330,8 +6622,15 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 					}
 				}
 				rowVals[len(oldCols)] = gv
-			} else if hasDomainBackfill {
-				rowVals[len(oldCols)] = domainBackfillRV
+			} else if hasDomainDefaultExpr {
+				dv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], mgr)
+				if dErr != nil {
+					return dErr
+				}
+				if !colDef.Nullable && dv.IsNull {
+					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+				}
+				rowVals[len(oldCols)] = dv
 			} else {
 				rowVals[len(oldCols)] = collections.RowNull()
 			}
@@ -6339,10 +6638,15 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}
 
-	// Stage the new schema in a temporary collection and atomically swap it into
-	// place via RenameCollection so the original table is never destroyed before
-	// the replacement is durably populated.
-	var tempName string
+	// Stage the new schema in a private staging collection so external
+	// collection-catalog callers never observe the partially populated copy
+	// and crash recovery reclaims it if publication never completes.
+	var (
+		tempName  string
+		tempCol   *collections.Collection
+		tempInc   uint64
+		tempLease *collections.PrivateStagingLease
+	)
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		tempMeta := meta
@@ -6352,33 +6656,34 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			extended := append(append([]string(nil), (*meta.Options.DeclaredColumns)...), colDef.Name)
 			tempMeta.Options.DeclaredColumns = &extended
 		}
-		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		sc, inc, existed, lease, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
 		if cErr != nil {
 			return cErr
 		}
 		if !existed {
 			tempName = cand
+			tempCol = sc
+			tempInc = inc
+			tempLease = lease
 			break
 		}
 	}
-	if tempName == "" {
+	if tempName == "" || tempCol == nil || tempLease == nil {
 		return fmt.Errorf("treedb/sql: failed to allocate staging collection for ALTER TABLE %q", stmt.Table)
 	}
 	published := false
 	defer func() {
-		if !published {
-			_, _ = mgr.DropCollection(tempName)
+		if !published && tempLease != nil {
+			_, _ = tempLease.Drop()
+			tempLease.Release()
 		}
 	}()
 
-	tempCol, err := mgr.OpenCollection(tempName)
-	if err != nil {
-		return err
-	}
 	if policy.Enabled {
-		// Apply RLS policy to the staging collection BEFORE inserting any rows so
-		// another connection cannot read protected tenant data during migration.
-		tempCol.SetRLSPolicy(policy)
+		// Apply incarnation-scoped RLS policy to the staging collection BEFORE
+		// inserting any rows so another connection cannot read protected tenant
+		// data during migration.
+		tempLease.BindTemporaryRLSPolicy(policy)
 	}
 	if len(savedIDs) > 0 {
 		const chunkSize = 1024
@@ -6395,10 +6700,27 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			}
 		}
 	}
-	if err := mgr.RenameCollection(tempName, stmt.Table, true); err != nil {
-		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
+	if hook := testBeforeAutocommitAlterPublishHook.Load(); hook != nil && *hook != nil {
+		if hErr := (*hook)(tempName); hErr != nil {
+			if errors.Is(hErr, errTestSimulateAlterCrash) {
+				// Simulate process crash before publication: skip deferred drop
+				// and release the in-memory lease so startup reclamation on
+				// reopen must discover and reclaim the persisted PrivateStaging copy.
+				published = true
+				tempLease.Release()
+			}
+			return hErr
 		}
+	}
+	swapSpec := collections.CollectionSwapSpec{
+		Target:                         stmt.Table,
+		Replacement:                    tempName,
+		ExpectedTargetFreshness:        &targetFreshness,
+		ExpectedReplacementIncarnation: tempInc,
+		ReplacementLease:               tempLease,
+		ClearReplacementRLSIncarnation: tempInc,
+	}
+	if err := publishAutocommitAlterSwapWithUserType(ctx, mgr, snapTx, stmt.Table, resolvedUTName, &colDef, swapSpec); err != nil {
 		return err
 	}
 	published = true
@@ -6409,9 +6731,6 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if newCol, oErr := mgr.OpenCollection(stmt.Table); oErr == nil {
 			newCol.SetRLSPolicy(policy)
 		}
-	}
-	if err := addTableColumnUserType(ctx, mgr, stmt.Table, colDef); err != nil {
-		return err
 	}
 	return nil
 }
@@ -6430,20 +6749,121 @@ func defaultUserTypeSchemaFromMeta(meta collections.CollectionMeta) *collections
 	return &collections.RowSchema{Columns: cols}
 }
 
+func declaredDocumentColumnType(colDef ColumnDef, mc mappedSQLColumnType) string {
+	if mc.isVector && colDef.VectorDims > 0 {
+		return fmt.Sprintf("VECTOR(%d)", colDef.VectorDims)
+	}
+	if decl := declaredRowColumnType(colDef.TypeName, colDef.declaredType); decl != "" {
+		return decl
+	}
+	if preserved, ok := formatPreservedShowCreateDeclaredType(colDef.TypeName); ok {
+		return preserved
+	}
+	return ""
+}
+
+func canonicalDeclaredDocumentColumnSQLType(colDef ColumnDef, mc mappedSQLColumnType) string {
+	if mc.isVector && colDef.VectorDims > 0 {
+		return fmt.Sprintf("VECTOR(%d)", colDef.VectorDims)
+	}
+	if mc.arrayElemType != "" || strings.Contains(colDef.TypeName, "[]") || strings.Contains(colDef.declaredType, "[]") {
+		raw := strings.TrimSpace(colDef.declaredType)
+		if raw == "" {
+			raw = strings.TrimSpace(colDef.TypeName)
+		}
+		dims := countSQLArrayDims(raw)
+		if dims <= 0 {
+			dims = 1
+		}
+		base := raw
+		for {
+			upper := strings.ToUpper(strings.TrimSpace(base))
+			switch {
+			case strings.HasSuffix(upper, "[]"):
+				base = strings.TrimSpace(base[:len(base)-2])
+			case strings.HasSuffix(upper, " ARRAY"):
+				base = strings.TrimSpace(base[:len(base)-len(" ARRAY")])
+			default:
+				goto haveArrayBase
+			}
+		}
+	haveArrayBase:
+		if preserved, ok := formatPreservedShowCreateDeclaredType(base); ok {
+			return preserved + strings.Repeat("[]", dims)
+		}
+		if mc.arrayElemType != "" {
+			return strings.ToUpper(mc.arrayElemType) + strings.Repeat("[]", dims)
+		}
+		if base != "" {
+			return strings.ToUpper(base) + strings.Repeat("[]", dims)
+		}
+	}
+	rowCol := collections.RowColumnDef{
+		Name:             colDef.Name,
+		Type:             mc.rowType,
+		DeclaredType:     declaredDocumentColumnType(colDef, mc),
+		FoldName:         colDef.foldName,
+		Nullable:         true,
+		AutoIncrement:    colDef.AutoIncrement,
+		ArrayElementType: mc.arrayElemType,
+	}
+	return formatShowCreateRowColumnType(rowCol, nil, true)
+}
+
+func lookupDeclaredColumnType(declTypes *[]collections.DeclaredColumnType, colName string) string {
+	if declTypes == nil {
+		return ""
+	}
+	for _, dt := range *declTypes {
+		if dt.Name == colName {
+			return dt.Type
+		}
+	}
+	return ""
+}
+
+func cloneAndSetDeclaredColumnType(existing *[]collections.DeclaredColumnType, colName, sqlType string) *[]collections.DeclaredColumnType {
+	var src []collections.DeclaredColumnType
+	if existing != nil {
+		src = *existing
+	}
+	if sqlType == "" {
+		if len(src) == 0 {
+			return nil
+		}
+		cp := make([]collections.DeclaredColumnType, len(src))
+		copy(cp, src)
+		return &cp
+	}
+	cp := make([]collections.DeclaredColumnType, len(src), len(src)+1)
+	copy(cp, src)
+	for i := range cp {
+		if cp[i].Name == colName {
+			cp[i].Type = sqlType
+			return &cp
+		}
+	}
+	cp = append(cp, collections.DeclaredColumnType{Name: colName, Type: sqlType})
+	return &cp
+}
+
 func appendDocumentConstraintForAlter(
 	meta collections.CollectionMeta,
 	existingDeclared []string,
+	existingUserTypes map[string]string,
 	colDef ColumnDef,
 	mc mappedSQLColumnType,
+	hasDomainDefault bool,
 ) (*collections.DocumentConstraints, error) {
 	newCol := collections.DocumentColumnConstraint{
 		Name:          colDef.Name,
 		Type:          mc.rowType,
-		DeclaredType:  declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+		DeclaredType:  declaredDocumentColumnType(colDef, mc),
 		FoldName:      colDef.foldName,
 		NotNull:       !colDef.Nullable,
 		AutoIncrement: colDef.AutoIncrement,
 	}
+	isArray := mc.arrayElemType != "" || strings.Contains(colDef.TypeName, "[]")
 	var nextDC *collections.DocumentConstraints
 	if meta.Options.DocumentConstraints != nil {
 		cols := make([]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns)+1)
@@ -6455,14 +6875,29 @@ func appendDocumentConstraintForAlter(
 		}
 	} else if !colDef.Nullable || colDef.AutoIncrement {
 		if len(existingDeclared) > 0 {
-			return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL or SERIAL column %q to legacy ENGINE = document table without document_constraints metadata", colDef.Name)
+			if !hasDomainDefault || colDef.AutoIncrement {
+				return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL or SERIAL column %q to legacy ENGINE = document table without document_constraints metadata", colDef.Name)
+			}
+			for _, colName := range existingDeclared {
+				declType := lookupDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName)
+				ut := ""
+				if existingUserTypes != nil {
+					ut = existingUserTypes[colName]
+				}
+				if declType == "" && ut == "" {
+					return nil, &SQLStateError{
+						Code:    "0A000",
+						Message: fmt.Sprintf("cannot promote ENGINE = document table %q to document_constraints: existing column %q has no persisted SQL type metadata", meta.Name, colName),
+					}
+				}
+			}
 		}
 		nextDC = &collections.DocumentConstraints{
 			Columns: []collections.DocumentColumnConstraint{newCol},
 		}
 	}
 	if nextDC != nil {
-		if mc.arrayElemType != "" || strings.Contains(colDef.TypeName, "[]") {
+		if isArray {
 			return nil, &SQLStateError{
 				Code:    "0A000",
 				Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", colDef.Name),
@@ -6475,28 +6910,772 @@ func appendDocumentConstraintForAlter(
 	return nextDC, nil
 }
 
+var (
+	testBeforeAutocommitAlterPublishHook atomic.Pointer[func(tempName string) error]
+	errTestSimulateAlterCrash            = errors.New("test: simulated crash before autocommit alter publication")
+)
+
 func execAlterDocumentTableAddColumn(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	col *collections.Collection,
-	meta collections.CollectionMeta,
+	_ collections.CollectionMeta,
 	table string,
 	colName string,
 ) error {
-	return execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, table, colName, meta.Options.DocumentConstraints, false, query.NullValue())
+	targetFreshness, meta, err := mgr.CaptureCollectionFreshnessWithMeta(table)
+	if err != nil {
+		return err
+	}
+	snapTx, err := mgr.BeginTransaction()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = snapTx.Abort() }()
+	if err := snapTx.AuthorizeRLSBypassForCollection(ctx, table); err != nil {
+		return err
+	}
+	snapReadTx := snapTx
+	if _, gErr := snapTx.Get(table, []byte{0}); gErr != nil {
+		if errors.Is(gErr, collections.ErrTxnUnsupportedSchema) {
+			snapReadTx = nil
+		} else {
+			return gErr
+		}
+	}
+	return execAlterDocumentTableAddColumnWithDefaultAndUserType(ctx, mgr, snapTx, snapReadTx, &targetFreshness, col, meta, table, ColumnDef{Name: colName, Nullable: true}, mappedSQLColumnType{}, nil, "", meta.Options.DocumentConstraints, nil)
 }
 
-func execAlterDocumentTableAddColumnWithDefault(
+// extractFirstJSONPathField decodes the unique occurrence along a dot-separated
+// path in jsonBytes, rejecting ambiguous duplicate JSON members at any segment
+// along the path so validation, SELECT, ordered lookup, RLS full scan, and
+// backfill all agree on the exact same value. It returns both the decoded
+// query.Value and the exact trimmed raw JSON bytes of the matched value.
+func extractFirstJSONPathField(jsonBytes []byte, parts []string) (val query.Value, rawJSON []byte, exists bool, err error) {
+	if len(parts) == 0 {
+		return query.Value{}, nil, false, nil
+	}
+	cur := jsonBytes
+	for depth, targetKey := range parts {
+		dec := json.NewDecoder(bytes.NewReader(cur))
+		tok, dErr := dec.Token()
+		if dErr != nil {
+			return query.Value{}, nil, false, dErr
+		}
+		if d, ok := tok.(json.Delim); !ok || d != '{' {
+			return query.Value{}, nil, false, nil
+		}
+		var matched json.RawMessage
+		matchCount := 0
+		for dec.More() {
+			keyTok, kErr := dec.Token()
+			if kErr != nil {
+				return query.Value{}, nil, false, kErr
+			}
+			k, ok := keyTok.(string)
+			if !ok {
+				return query.Value{}, nil, false, fmt.Errorf("treedb/sql: expected JSON object key")
+			}
+			var rawVal json.RawMessage
+			if vErr := dec.Decode(&rawVal); vErr != nil {
+				return query.Value{}, nil, false, vErr
+			}
+			if k == targetKey {
+				matchCount++
+				if matchCount > 1 {
+					return query.Value{}, nil, false, fmt.Errorf("treedb/sql: ambiguous duplicate JSON key %q at altered column path", targetKey)
+				}
+				matched = rawVal
+			}
+		}
+		if matchCount == 0 {
+			return query.Value{}, nil, false, nil
+		}
+		trimmed := bytes.TrimSpace(matched)
+		if depth == len(parts)-1 {
+			valDec := json.NewDecoder(bytes.NewReader(trimmed))
+			valDec.UseNumber()
+			var decoded any
+			if uErr := valDec.Decode(&decoded); uErr != nil {
+				return query.Value{}, nil, false, uErr
+			}
+			return anyToQueryValue(decoded), trimmed, true, nil
+		}
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return query.Value{}, nil, false, nil
+		}
+		cur = trimmed
+	}
+	return query.Value{}, nil, false, nil
+}
+
+// bsonRawValueToJSONDomainText serializes a BSON RawValue into JSON text for
+// JSON/JSONB domain validation without rejecting finite Decimal128 values
+// (including nested inside arrays and documents) and preserving string quotes.
+func bsonRawValueToJSONDomainText(rv bson.RawValue) (query.Value, error) {
+	if rv.Type == 0 || rv.Type == bson.TypeNull || rv.Type == bson.TypeUndefined {
+		return query.NullValue(), nil
+	}
+	var buf bytes.Buffer
+	if err := writeBSONRawValueAsJSONDomainText(&buf, rv, 0); err != nil {
+		return query.Value{}, err
+	}
+	return query.StringValue(buf.String()), nil
+}
+
+func writeBSONRawValueAsJSONDomainText(buf *bytes.Buffer, rv bson.RawValue, depth int) error {
+	if depth > 256 {
+		return fmt.Errorf("treedb/sql: BSON JSON domain nesting depth exceeded")
+	}
+	switch rv.Type {
+	case bson.TypeNull, bson.TypeUndefined:
+		buf.WriteString("null")
+		return nil
+	case bson.TypeBoolean:
+		b, ok := rv.BooleanOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON boolean")
+		}
+		if b {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case bson.TypeInt32:
+		n, ok := rv.Int32OK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON int32")
+		}
+		buf.WriteString(strconv.FormatInt(int64(n), 10))
+		return nil
+	case bson.TypeInt64:
+		n, ok := rv.Int64OK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON int64")
+		}
+		buf.WriteString(strconv.FormatInt(n, 10))
+		return nil
+	case bson.TypeDouble:
+		f, ok := rv.DoubleOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON double")
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("treedb/sql: non-finite BSON double cannot be validated as JSON")
+		}
+		buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+		return nil
+	case bson.TypeDecimal128:
+		d, ok := rv.Decimal128OK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON decimal128")
+		}
+		if d.IsNaN() || d.IsInf() != 0 {
+			return fmt.Errorf("treedb/sql: non-finite BSON decimal128 cannot be validated as JSON")
+		}
+		buf.WriteString(d.String())
+		return nil
+	case bson.TypeString:
+		s, ok := rv.StringValueOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON string")
+		}
+		enc, err := json.Marshal(s)
+		if err != nil {
+			return err
+		}
+		buf.Write(enc)
+		return nil
+	case bson.TypeArray:
+		arr, ok := rv.ArrayOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON array")
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			return err
+		}
+		buf.WriteByte('[')
+		for i, el := range vals {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeBSONRawValueAsJSONDomainText(buf, el, depth+1); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	case bson.TypeEmbeddedDocument:
+		doc, ok := rv.DocumentOK()
+		if !ok {
+			return fmt.Errorf("treedb/sql: invalid BSON document")
+		}
+		elems, err := doc.Elements()
+		if err != nil {
+			return err
+		}
+		buf.WriteByte('{')
+		for i, el := range elems {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			kBytes, err := json.Marshal(el.Key())
+			if err != nil {
+				return err
+			}
+			buf.Write(kBytes)
+			buf.WriteByte(':')
+			if err := writeBSONRawValueAsJSONDomainText(buf, el.Value(), depth+1); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	default:
+		// Fallback for non-JSON BSON types (ObjectID, DateTime, Binary, etc.):
+		// wrap in a single-element doc and extract its Extended JSON value.
+		wrapped, err := bson.Marshal(bson.D{{Key: "v", Value: rv}})
+		if err != nil {
+			return err
+		}
+		ext, err := bson.MarshalExtJSON(bson.Raw(wrapped), true, false)
+		if err != nil {
+			return err
+		}
+		_, rawVal, found, err := extractFirstJSONPathField(ext, []string{"v"})
+		if err != nil || !found {
+			return fmt.Errorf("treedb/sql: failed to convert BSON value to JSON: %v", err)
+		}
+		buf.Write(rawVal)
+		return nil
+	}
+}
+
+func extractExistingDocFieldForAlter(
+	format collections.DocumentFormat,
+	mat *collections.StoredDocumentJSONMaterializer,
+	rawDoc []byte,
+	colName string,
+	preserveRawJSON bool,
+) (val query.Value, exists bool, envDoc []byte, err error) {
+	doc := rawDoc
+	docFmt := format
+	if format == collections.DocumentFormatTemplateV1 {
+		if mat != nil {
+			env, envErr := mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+			if envErr != nil {
+				return query.Value{}, false, nil, envErr
+			}
+			envDoc = env
+			doc = env
+		} else if !collections.IsStagedTemplateV1Envelope(rawDoc) {
+			docFmt = collections.DocumentFormatJSON
+		}
+	}
+	pathParts := strings.Split(colName, ".")
+	if docFmt == collections.DocumentFormatJSON {
+		v, rawJSON, found, jErr := extractFirstJSONPathField(doc, pathParts)
+		if jErr != nil {
+			return query.Value{}, false, envDoc, jErr
+		}
+		if !found {
+			return query.Value{}, false, envDoc, nil
+		}
+		if preserveRawJSON {
+			if bytes.Equal(rawJSON, []byte("null")) {
+				return query.NullValue(), true, envDoc, nil
+			}
+			return query.StringValue(string(rawJSON)), true, envDoc, nil
+		}
+		return v, true, envDoc, nil
+	}
+	if docFmt == collections.DocumentFormatBSON && preserveRawJSON {
+		rv, lErr := bson.Raw(doc).LookupErr(pathParts...)
+		if lErr != nil {
+			return query.Value{}, false, envDoc, nil
+		}
+		jv, jErr := bsonRawValueToJSONDomainText(rv)
+		if jErr != nil {
+			return query.Value{}, false, envDoc, jErr
+		}
+		return jv, true, envDoc, nil
+	}
+	if format == collections.DocumentFormatTemplateV1 && preserveRawJSON {
+		if mat != nil || collections.IsStagedTemplateV1Envelope(rawDoc) {
+			materialized, mErr := materializeTemplateV1DocJSON(rawDoc, nil, false, mat, nil, nil)
+			if mErr != nil {
+				return query.Value{}, false, envDoc, mErr
+			}
+			_, rawJSON, found, jErr := extractFirstJSONPathField(materialized, pathParts)
+			if jErr != nil {
+				return query.Value{}, false, envDoc, jErr
+			}
+			if !found {
+				return query.Value{}, false, envDoc, nil
+			}
+			if bytes.Equal(rawJSON, []byte("null")) {
+				return query.NullValue(), true, envDoc, nil
+			}
+			return query.StringValue(string(rawJSON)), true, envDoc, nil
+		}
+	}
+	var out [1]query.Value
+	if err := extractDocFieldsWithoutColForTx(docFmt, doc, []string{colName}, nil, out[:]); err != nil {
+		return query.Value{}, false, envDoc, err
+	}
+	if out[0].Kind == query.KindMissing {
+		return query.Value{}, false, envDoc, nil
+	}
+	return out[0], true, envDoc, nil
+}
+
+func alterDomainValuesIdentical(a, b query.Value) bool {
+	if a.IsNullOrMissing() && b.IsNullOrMissing() {
+		return true
+	}
+	if a.IsNullOrMissing() || b.IsNullOrMissing() {
+		return false
+	}
+	if a.Kind != b.Kind {
+		// Compare exact numeric equivalence across Int64/Uint64/Float64 without lossy coercion.
+		if (a.Kind == query.KindInt64 || a.Kind == query.KindUint64 || a.Kind == query.KindFloat64) &&
+			(b.Kind == query.KindInt64 || b.Kind == query.KindUint64 || b.Kind == query.KindFloat64) {
+			return query.ValuesEqualForGroup(a, b, query.NullSemanticsSQL)
+		}
+		return false
+	}
+	switch a.Kind {
+	case query.KindBool:
+		return a.Bool == b.Bool
+	case query.KindInt64, query.KindDateTime:
+		return a.I64 == b.I64
+	case query.KindUint64:
+		return a.U64 == b.U64
+	case query.KindFloat64:
+		return a.F64 == b.F64
+	case query.KindString, query.KindBytes, query.KindObjectID:
+		return bytes.Equal(a.Bytes, b.Bytes)
+	case query.KindArray:
+		if len(a.Elems) != len(b.Elems) {
+			return false
+		}
+		for i := range a.Elems {
+			if !alterDomainValuesIdentical(a.Elems[i], b.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	case query.KindObject:
+		if len(a.Elems) != len(b.Elems) {
+			return false
+		}
+		for i := range a.Elems {
+			if !alterDomainValuesIdentical(a.Elems[i], b.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	default:
+		return query.ValuesEqualForGroup(a, b, query.NullSemanticsSQL)
+	}
+}
+
+func validateExistingAlterDocFieldValue(
+	ctx context.Context,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
+	val query.Value,
+) (query.Value, bool, error) {
+	if err := validateExistingAlterDocFieldValueBase(ctx, colDef, mc, colUT, val); err != nil {
+		return query.Value{}, false, err
+	}
+	if !val.IsNullOrMissing() && colUT != nil && colUT.Kind == UserTypeDomain {
+		domainInput := val
+		// Existing BYTEA fields in JSON documents are stored as encoded text;
+		// decode their storage representation before evaluating domain casts
+		// and CHECK constraints so BYTEA domains inspect the decoded bytes.
+		if mc.rowType == collections.RowColBytes && val.Kind == query.KindString {
+			decoded, dErr := decodeSQLBytesString(colDef.Name, val.AsString())
+			if dErr != nil {
+				return query.Value{}, false, dErr
+			}
+			domainInput = query.BytesValue(decoded)
+		}
+		castVal, err := evalUserTypeCastValueContext(ctx, domainInput, colUT)
+		if err != nil {
+			return query.Value{}, false, err
+		}
+		// JSON/JSONB domains validate NOT NULL and CHECK constraints without
+		// coercing existing document encodings (preserving exact JSON numbers
+		// outside int64/uint64 and exact BSON Decimal128/uint64 values).
+		if isJSONDomainUserType(colUT) {
+			return query.Value{}, false, nil
+		}
+		if !alterDomainValuesIdentical(domainInput, castVal) {
+			return castVal, true, nil
+		}
+	}
+	return query.Value{}, false, nil
+}
+
+func validateExistingAlterDocFieldValueBase(
+	ctx context.Context,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
+	val query.Value,
+) error {
+	if val.IsNullOrMissing() {
+		if !colDef.Nullable {
+			return &SQLStateError{
+				Code:    "23502",
+				Message: fmt.Sprintf("column %q contains null values", colDef.Name),
+			}
+		}
+		if colUT != nil && colUT.Kind == UserTypeDomain {
+			if _, err := evalUserTypeCastValueContext(ctx, query.NullValue(), colUT); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if colUT != nil && colUT.Kind != UserTypeDomain {
+		if _, err := evalUserTypeCastValueContext(ctx, val, colUT); err != nil {
+			return err
+		}
+	}
+	if mc.rowType != "" {
+		declaredType := declaredRowColumnType(colDef.TypeName, colDef.declaredType)
+		if colUT != nil && colUT.Kind == UserTypeDomain {
+			if colUT.StorageType != "" || colUT.BaseType != "" {
+				declaredType = declaredRowColumnType(colUT.StorageType, colUT.BaseType)
+			}
+		}
+		rowCol := collections.RowColumnDef{
+			Name:             colDef.Name,
+			Type:             mc.rowType,
+			DeclaredType:     declaredType,
+			FoldName:         colDef.foldName,
+			Nullable:         colDef.Nullable,
+			AutoIncrement:    colDef.AutoIncrement,
+			ArrayElementType: mc.arrayElemType,
+		}
+		switch rowCol.Type {
+		case collections.RowColInt64:
+			switch val.Kind {
+			case query.KindInt64:
+				if err := checkDocIntWidthBounds(rowCol, val.I64); err != nil {
+					return err
+				}
+			case query.KindUint64:
+				if val.U64 > math.MaxInt64 {
+					return schemaErr("22003", "treedb/sql: column %q int64 overflow", rowCol.Name)
+				}
+				if err := checkDocIntWidthBounds(rowCol, int64(val.U64)); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("treedb/sql: column %q requires %s (got %s)", rowCol.Name, rowCol.DeclaredType, val.Kind)
+			}
+		case collections.RowColUint64:
+			switch val.Kind {
+			case query.KindUint64:
+			case query.KindInt64:
+				if val.I64 < 0 {
+					return schemaErr("22003", "ubigint out of range for column %q", rowCol.Name)
+				}
+			default:
+				return fmt.Errorf("treedb/sql: column %q requires uint64 (got %s)", rowCol.Name, val.Kind)
+			}
+		case collections.RowColFloat64:
+			switch val.Kind {
+			case query.KindFloat64:
+				if math.IsNaN(val.F64) || math.IsInf(val.F64, 0) {
+					return fmt.Errorf("treedb/sql: column %q float64 must be finite", rowCol.Name)
+				}
+			case query.KindInt64, query.KindUint64:
+			default:
+				return fmt.Errorf("treedb/sql: column %q requires float64 (got %s)", rowCol.Name, val.Kind)
+			}
+		case collections.RowColBool:
+			if val.Kind != query.KindBool {
+				return fmt.Errorf("treedb/sql: column %q requires bool (got %s)", rowCol.Name, val.Kind)
+			}
+		case collections.RowColString:
+			if val.Kind != query.KindString {
+				return fmt.Errorf("treedb/sql: column %q requires string (got %s)", rowCol.Name, val.Kind)
+			}
+			if isUUIDDeclaredType(rowCol.DeclaredType) {
+				if _, ok := query.NormalizeUUID(val.AsString()); !ok {
+					return &SQLStateError{
+						Code:    "22P02",
+						Message: fmt.Sprintf("invalid input syntax for type uuid: %q", val.AsString()),
+					}
+				}
+			}
+		case collections.RowColBytes:
+			switch val.Kind {
+			case query.KindBytes:
+			case query.KindString:
+				if _, err := decodeSQLBytesString(rowCol.Name, val.AsString()); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("treedb/sql: column %q requires bytes (got %s)", rowCol.Name, val.Kind)
+			}
+		case collections.RowColJSON:
+			if rowCol.ArrayElementType != "" {
+				if _, err := evalArrayColRowValue(val, rowCol); err != nil {
+					return err
+				}
+			} else if val.Kind == query.KindBytes {
+				trimmed := bytes.TrimSpace(val.Bytes)
+				if len(trimmed) == 0 || !json.Valid(trimmed) {
+					return fmt.Errorf("treedb/sql: column %q requires valid JSON", rowCol.Name)
+				}
+			}
+		case collections.RowColFloat32Vector:
+			if val.Kind != query.KindArray {
+				return fmt.Errorf("treedb/sql: column %q requires float32 vector (got %s)", rowCol.Name, val.Kind)
+			}
+			if _, err := queryValueToRowValue(val, rowCol.Type); err != nil {
+				return err
+			}
+		default:
+			rv, err := queryValueToRowValue(val, rowCol.Type)
+			if err != nil {
+				return err
+			}
+			if rv.IsNull {
+				return fmt.Errorf("treedb/sql: column %q incompatible existing value of kind %s", rowCol.Name, val.Kind)
+			}
+		}
+	}
+	return nil
+}
+
+// convertJSONNumbersForBSONExact converts decoded json.Number values into exact
+// BSON representations that round-trip through both autocommit and transactional
+// SQL JSON domain reads (int64, exact uint64 Decimal128, and float64 values
+// whose shortest JSON representation matches the original decimal exactly).
+// Values that would silently lose precision are rejected explicitly.
+func convertJSONNumbersForBSONExact(v any) (any, error) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			c, err := convertJSONNumbersForBSONExact(val)
+			if err != nil {
+				return nil, err
+			}
+			x[k] = c
+		}
+		return x, nil
+	case []any:
+		for i, elem := range x {
+			c, err := convertJSONNumbersForBSONExact(elem)
+			if err != nil {
+				return nil, err
+			}
+			x[i] = c
+		}
+		return x, nil
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return i, nil
+			}
+			if _, err := strconv.ParseUint(s, 10, 64); err == nil {
+				d, dErr := bson.ParseDecimal128(s)
+				if dErr != nil {
+					return nil, fmt.Errorf("integer %q cannot be represented exactly in BSON: %w", s, dErr)
+				}
+				return d, nil
+			}
+			return nil, fmt.Errorf("integer %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || len(s) > 128 {
+			return nil, fmt.Errorf("number %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		origRat, ok := new(big.Rat).SetString(s)
+		if !ok {
+			return nil, fmt.Errorf("number %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		if origRat.IsInt() {
+			num := origRat.Num()
+			if num.IsInt64() {
+				return num.Int64(), nil
+			}
+			if num.IsUint64() {
+				d, dErr := bson.ParseDecimal128(num.String())
+				if dErr != nil {
+					return nil, fmt.Errorf("number %q cannot be represented exactly in BSON: %w", s, dErr)
+				}
+				return d, nil
+			}
+			return nil, fmt.Errorf("number %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		formatted := strconv.FormatFloat(f, 'g', -1, 64)
+		roundRat, ok := new(big.Rat).SetString(formatted)
+		if !ok || origRat.Cmp(roundRat) != 0 {
+			return nil, fmt.Errorf("number %q cannot be represented exactly in BSON without precision loss", s)
+		}
+		return f, nil
+	default:
+		return v, nil
+	}
+}
+
+// patchAlterDocWithDefaultValue encodes a non-SQL-NULL defaultVal into rawDoc
+// for ALTER TABLE ADD COLUMN backfill across JSON, BSON, and template-v1.
+func patchAlterDocWithDefaultValue(
+	format collections.DocumentFormat,
+	mat *collections.StoredDocumentJSONMaterializer,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
+	defaultVal query.Value,
+	rawDoc []byte,
+	envDoc []byte,
+) ([]byte, error) {
+	colName := colDef.Name
+	isDocJSON := (mc.rowType == collections.RowColJSON && mc.arrayElemType == "") || isJSONDomainUserType(colUT)
+	nullable := colDef.Nullable && (colUT == nil || !colUT.NotNull)
+	switch format {
+	case collections.DocumentFormatBSON:
+		var goDefault any
+		if isDocJSON {
+			_, gv, isJSONNull, cErr := convertDocJSONValue(colName, nullable, defaultVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			if !isJSONNull {
+				conv, cErr := convertJSONNumbersForBSONExact(sanitizeForBSON(gv))
+				if cErr != nil {
+					return nil, cErr
+				}
+				goDefault = conv
+			}
+		} else {
+			conv, cErr := convertJSONNumbersForBSON(sanitizeForBSON(queryValueToGo(defaultVal)))
+			if cErr != nil {
+				return nil, cErr
+			}
+			goDefault = conv
+		}
+		defDocBytes, bErr := bson.Marshal(bson.D{{Key: colName, Value: goDefault}})
+		if bErr != nil {
+			return nil, bErr
+		}
+		defElems, bErr := bson.Raw(defDocBytes).Elements()
+		if bErr != nil || len(defElems) != 1 {
+			if bErr == nil {
+				bErr = fmt.Errorf("treedb/sql: failed to encode BSON default for column %q", colName)
+			}
+			return nil, bErr
+		}
+		dv := defElems[0].Value()
+		defCoreVal := bsoncore.Value{Type: bsoncore.Type(dv.Type), Data: dv.Value}
+		raw := bson.Raw(rawDoc)
+		if vErr := raw.Validate(); vErr != nil {
+			return nil, vErr
+		}
+		elems, eErr := raw.Elements()
+		if eErr != nil {
+			return nil, eErr
+		}
+		idx, out := bsoncore.AppendDocumentStart(make([]byte, 0, len(rawDoc)+len(colName)+len(defCoreVal.Data)+16))
+		for _, el := range elems {
+			k := el.Key()
+			if k == colName {
+				continue
+			}
+			rv := el.Value()
+			out = bsoncore.AppendValueElement(out, k, bsoncore.Value{Type: bsoncore.Type(rv.Type), Data: rv.Value})
+		}
+		out = bsoncore.AppendValueElement(out, colName, defCoreVal)
+		return bsoncore.AppendDocumentEnd(out, idx)
+	case collections.DocumentFormatTemplateV1:
+		var tplPatches []collections.TemplateV1FieldPatch
+		if isDocJSON {
+			rawJSON, _, isJSONNull, cErr := convertDocJSONValue(colName, nullable, defaultVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			if isJSONNull {
+				tplPatches = []collections.TemplateV1FieldPatch{collections.PatchSetNull(colName)}
+			} else {
+				tplPatches = []collections.TemplateV1FieldPatch{collections.PatchSetRawJSON(colName, rawJSON)}
+			}
+		} else {
+			var pErr error
+			tplPatches, pErr = buildTemplateV1PatchesInto(nil, []compiledUpdateOp{{
+				Kind: updateOpSet,
+				Path: colName,
+				Val:  defaultVal,
+			}})
+			if pErr != nil {
+				return nil, pErr
+			}
+		}
+		if mat != nil {
+			patched, changed, pErr := mat.PatchTemplateV1DocumentInto(nil, rawDoc, tplPatches)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if !changed {
+				if len(envDoc) > 0 {
+					return envDoc, nil
+				}
+				return mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+			}
+			return patched, nil
+		}
+		patched, _, pErr := collections.PatchStagedTemplateV1Document(rawDoc, tplPatches)
+		if pErr != nil {
+			return nil, pErr
+		}
+		return patched, nil
+	default:
+		var encodedJSONDefault []byte
+		if isDocJSON {
+			rawJSON, _, _, cErr := convertDocJSONValue(colName, nullable, defaultVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			encodedJSONDefault = rawJSON
+		} else {
+			var jErr error
+			encodedJSONDefault, jErr = marshalJSONValueRaw(queryValueToGo(defaultVal))
+			if jErr != nil {
+				return nil, jErr
+			}
+		}
+		return patchJSONDocumentSetField(rawDoc, colName, encodedJSONDefault)
+	}
+}
+
+func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
+	snapTx *collections.Transaction,
+	snapReadTx *collections.Transaction,
+	targetFreshness *collections.CollectionFreshnessToken,
 	col *collections.Collection,
 	meta collections.CollectionMeta,
 	table string,
-	colName string,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+	colUT *persistedUserType,
+	resolvedUTName string,
 	nextDC *collections.DocumentConstraints,
-	hasDefault bool,
-	defaultVal query.Value,
+	evalDefault func() (query.Value, error),
 ) error {
+	colName := colDef.Name
 	if documentColumnExistsInMeta(meta, colName) {
 		return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colName, table)
 	}
@@ -6513,155 +7692,211 @@ func execAlterDocumentTableAddColumnWithDefault(
 		}
 	}
 
-	// Read all existing document IDs (honoring RLS) and copy raw payloads
-	// losslessly across all formats: BSON/JSON bytes are copied bit-for-bit,
-	// and template-v1 stored documents are re-enveloped as self-contained
-	// TD1I+TD1H with their template definitions so native types (including
-	// raw bytes, int64, uint64, etc.) are preserved without JSON round-trips.
-	cp, err := query.Compile(col, mgr, query.QueryPlan{
-		CollectionName: table,
-		PostProject: []query.NamedExpr{
-			{Name: "_id", Expr: query.Field("_id")},
-		},
-	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-	if err != nil {
-		return err
-	}
-	res, err := cp.Execute(ctx)
-	if err != nil {
-		return err
-	}
-
-	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
-	var mat *collections.StoredDocumentJSONMaterializer
-	if format == collections.DocumentFormatTemplateV1 && len(res.Rows) > 0 {
-		mat, err = col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = mat.Close() }()
-	}
-
-	savedIDs := make([][]byte, len(res.Rows))
-	savedDocs := make([][]byte, len(res.Rows))
-	for i, r := range res.Rows {
-		idBytes := []byte(r.Values[0].AsString())
-		rawDoc, getErr := col.GetContext(ctx, idBytes)
-		if getErr != nil {
-			return getErr
-		}
-		if mat != nil {
-			if hasDefault {
-				jsonDoc, mErr := mat.MaterializeJSONInto(nil, rawDoc)
-				if mErr != nil {
-					return mErr
-				}
-				dec := json.NewDecoder(bytes.NewReader(jsonDoc))
-				dec.UseNumber()
-				var docMap map[string]any
-				if err := dec.Decode(&docMap); err == nil {
-					if docMap == nil {
-						docMap = make(map[string]any)
-					}
-					setNestedMap(docMap, colName, queryValueToGo(defaultVal))
-					if enc, encErr := json.Marshal(docMap); encErr == nil {
-						rawDoc = enc
-					}
-				}
-			} else {
-				rawDoc, getErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-				if getErr != nil {
-					return getErr
-				}
-			}
-		} else if hasDefault && format == collections.DocumentFormatJSON {
-			dec := json.NewDecoder(bytes.NewReader(rawDoc))
-			dec.UseNumber()
-			var docMap map[string]any
-			if dec.Decode(&docMap) == nil {
-				if docMap == nil {
-					docMap = make(map[string]any)
-				}
-				setNestedMap(docMap, colName, queryValueToGo(defaultVal))
-				if enc, encErr := json.Marshal(docMap); encErr == nil {
-					rawDoc = enc
-				}
-			}
-		}
-		savedIDs[i] = idBytes
-		savedDocs[i] = rawDoc
-	}
-
 	extended := make([]string, len(existingDeclared)+1)
 	copy(extended, existingDeclared)
 	extended[len(existingDeclared)] = colName
 
-	var tempName string
+	var (
+		tempName  string
+		tempCol   *collections.Collection
+		tempInc   uint64
+		tempLease *collections.PrivateStagingLease
+	)
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		tempMeta := meta
 		tempMeta.Name = cand
 		tempMeta.Options.DeclaredColumns = &extended
+		if colDef.TypeName != "" || mc.rowType != "" {
+			tempMeta.Options.DeclaredColumnTypes = cloneAndSetDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName, canonicalDeclaredDocumentColumnSQLType(colDef, mc))
+		}
 		tempMeta.Options.DocumentConstraints = nextDC
-		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		sc, inc, existed, lease, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
 		if cErr != nil {
 			return cErr
 		}
 		if !existed {
 			tempName = cand
+			tempCol = sc
+			tempInc = inc
+			tempLease = lease
 			break
 		}
 	}
-	if tempName == "" {
+	if tempName == "" || tempCol == nil || tempLease == nil {
 		return fmt.Errorf("treedb/sql: failed to allocate staging collection for ALTER TABLE %q", table)
 	}
 	published := false
 	defer func() {
-		if !published {
-			_, _ = mgr.DropCollection(tempName)
+		if !published && tempLease != nil {
+			_, _ = tempLease.Drop()
+			tempLease.Release()
 		}
 	}()
 
-	tempCol, err := mgr.OpenCollection(tempName)
-	if err != nil {
-		return err
-	}
 	if policy.Enabled {
-		tempCol.SetRLSPolicy(policy)
+		tempLease.BindTemporaryRLSPolicy(policy)
 	}
-	if len(savedIDs) > 0 {
-		const chunkSize = 1024
-		for start := 0; start < len(savedIDs); start += chunkSize {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			end := start + chunkSize
-			if end > len(savedIDs) {
-				end = len(savedIDs)
-			}
-			if format == collections.DocumentFormatTemplateV1 && hasDefault {
-				var enc collections.TemplateV1Encoder
-				chunkDocs := savedDocs[start:end]
-				encoded := make([][]byte, len(chunkDocs))
-				for i, rawJSON := range chunkDocs {
-					b, encErr := enc.EncodeDocumentJSON(rawJSON)
-					if encErr != nil {
-						return encErr
+
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	var mat *collections.StoredDocumentJSONMaterializer
+	if format == collections.DocumentFormatTemplateV1 {
+		var mErr error
+		mat, mErr = col.NewStoredDocumentJSONMaterializer()
+		if mErr != nil {
+			return mErr
+		}
+		defer func() { _ = mat.Close() }()
+	}
+
+	// Stream bounded pages from snapReadTx (when available) or the source
+	// collection directly into the private staging collection so peak temporary
+	// memory stays O(batchSize) rather than O(tableSize). If validation fails on
+	// any batch, the deferred cleanup drops the staging collection before swap.
+	const alterDocBatchSize = 1024
+	needCheckExisting := evalDefault != nil || colUT != nil || !colDef.Nullable || colDef.AutoIncrement || nextDC != nil || mc.rowType != ""
+	pageRecs := make([]collections.DocumentRecord, 0, alterDocBatchSize)
+	batchIDs := make([][]byte, 0, alterDocBatchSize)
+	batchDocs := make([][]byte, 0, alterDocBatchSize)
+	var afterID []byte
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pageRecs = pageRecs[:0]
+		var (
+			truncated bool
+			sErr      error
+		)
+		if snapReadTx != nil {
+			truncated, sErr = snapReadTx.ScanAfter(table, afterID, alterDocBatchSize, func(rec collections.DocumentRecord) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				pageRecs = append(pageRecs, rec)
+				return true, nil
+			})
+		} else {
+			truncated, sErr = col.ScanDocumentsAfterFuncContext(ctx, afterID, alterDocBatchSize, func(rec collections.DocumentRecord) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				pageRecs = append(pageRecs, rec)
+				return true, nil
+			})
+		}
+		if sErr != nil {
+			return sErr
+		}
+		if len(pageRecs) == 0 {
+			break
+		}
+		afterID = append(afterID[:0], pageRecs[len(pageRecs)-1].ID...)
+
+		batchIDs = batchIDs[:0]
+		batchDocs = batchDocs[:0]
+		for _, src := range pageRecs {
+			idBytes := src.ID
+			rawDoc := src.Document
+			var (
+				rowHasDefault bool
+				rowDefaultVal query.Value
+				existingFound bool
+				envDoc        []byte
+			)
+			if needCheckExisting {
+				exVal, exists, env, exErr := extractExistingDocFieldForAlter(format, mat, rawDoc, colName, isJSONDomainUserType(colUT))
+				if exErr != nil {
+					return exErr
+				}
+				existingFound = exists
+				envDoc = env
+				if exists {
+					coercedVal, needsWrite, err := validateExistingAlterDocFieldValue(ctx, colDef, mc, colUT, exVal)
+					if err != nil {
+						return err
 					}
-					encoded[i] = b
+					if needsWrite {
+						rowHasDefault = true
+						rowDefaultVal = coercedVal
+						existingFound = false
+					}
+				} else if evalDefault != nil {
+					dv, evalErr := evalDefault()
+					if evalErr != nil {
+						return evalErr
+					}
+					if !dv.IsNullOrMissing() {
+						rowHasDefault = true
+						rowDefaultVal = dv
+					}
+				} else {
+					if colUT != nil && colUT.Kind == UserTypeDomain {
+						if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr); dErr != nil {
+							return dErr
+						}
+					}
+					if !colDef.Nullable {
+						if colDef.AutoIncrement {
+							return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, table)
+						}
+						return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, table)
+					}
 				}
-				if _, err := tempCol.InsertBatchWithTemplateV1Encoder(savedIDs[start:end], encoded, &enc); err != nil {
-					return err
-				}
-			} else if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
-				return err
 			}
+			if rowHasDefault && !existingFound {
+				patched, pErr := patchAlterDocWithDefaultValue(format, mat, colDef, mc, colUT, rowDefaultVal, rawDoc, envDoc)
+				if pErr != nil {
+					return pErr
+				}
+				rawDoc = patched
+			} else if mat != nil {
+				if len(envDoc) > 0 {
+					rawDoc = envDoc
+				} else {
+					var envErr error
+					rawDoc, envErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+					if envErr != nil {
+						return envErr
+					}
+				}
+			}
+			batchIDs = append(batchIDs, idBytes)
+			batchDocs = append(batchDocs, rawDoc)
+		}
+		if _, err := tempCol.InsertBatchContext(ctx, batchIDs, batchDocs); err != nil {
+			return err
+		}
+		clear(pageRecs)
+		clear(batchIDs)
+		clear(batchDocs)
+		if !truncated {
+			break
 		}
 	}
-	if err := mgr.RenameCollection(tempName, table, true); err != nil {
-		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
+	if hook := testBeforeAutocommitAlterPublishHook.Load(); hook != nil && *hook != nil {
+		if hErr := (*hook)(tempName); hErr != nil {
+			if errors.Is(hErr, errTestSimulateAlterCrash) {
+				published = true
+				tempLease.Release()
+			}
+			return hErr
 		}
+	}
+	swapSpec := collections.CollectionSwapSpec{
+		Target:                         table,
+		Replacement:                    tempName,
+		ExpectedTargetFreshness:        targetFreshness,
+		ExpectedReplacementIncarnation: tempInc,
+		ReplacementLease:               tempLease,
+		ClearReplacementRLSIncarnation: tempInc,
+	}
+	var bindCol *ColumnDef
+	if colDef.TypeName != "" {
+		bindCol = &colDef
+	}
+	if err := publishAutocommitAlterSwapWithUserType(ctx, mgr, snapTx, table, resolvedUTName, bindCol, swapSpec); err != nil {
 		return err
 	}
 	published = true
@@ -6669,6 +7904,82 @@ func execAlterDocumentTableAddColumnWithDefault(
 		if newCol, oErr := mgr.OpenCollection(table); oErr == nil {
 			newCol.SetRLSPolicy(policy)
 		}
+	}
+	return nil
+}
+
+// publishAutocommitAlterSwapWithUserType atomically publishes a private-staging
+// ALTER TABLE collection swap validated against snapTx (when non-nil) together
+// with any domain/user-type column binding resolved under the DDL barrier.
+func publishAutocommitAlterSwapWithUserType(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	snapTx *collections.Transaction,
+	table string,
+	resolvedUTName string,
+	colDef *ColumnDef,
+	swapSpec collections.CollectionSwapSpec,
+) error {
+	if snapTx == nil {
+		return fmt.Errorf("treedb/sql: missing atomic publication transaction for ALTER TABLE %q", table)
+	}
+
+	if resolvedUTName == "" {
+		// Swap-only atomic commit validating snapTx's target freshness against
+		// concurrent writes committed after the copy began.
+		if _, swapErr := snapTx.CommitWithCollectionSwaps(ctx, []collections.CollectionSwapSpec{swapSpec}); swapErr != nil {
+			if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
+				return fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr)
+			}
+			return swapErr
+		}
+		return nil
+	}
+
+	if colDef == nil {
+		return fmt.Errorf("treedb/sql: missing column definition for user-defined type %q", resolvedUTName)
+	}
+	unlock, err := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	key := []byte("col:" + table)
+	rec := persistedTableTypeBindings{
+		Table:   table,
+		Columns: map[string]string{colDef.Name: resolvedUTName},
+	}
+	if raw, gErr := snapTx.Get(reservedTypesCollection, key); gErr != nil && !errors.Is(gErr, collections.ErrCollectionNotFound) {
+		return gErr
+	} else if len(raw) > 0 {
+		var existing persistedTableTypeBindings
+		if json.Unmarshal(raw, &existing) == nil && existing.Columns != nil {
+			existing.Columns[colDef.Name] = resolvedUTName
+			rec.Columns = existing.Columns
+		}
+	}
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	replaced, err := snapTx.Replace(reservedTypesCollection, key, payload)
+	if err != nil {
+		return err
+	}
+	if !replaced {
+		if _, err := snapTx.Insert(reservedTypesCollection, key, payload); err != nil {
+			return err
+		}
+	}
+	swapRes, swapErr := snapTx.CommitWithCollectionSwaps(ctx, []collections.CollectionSwapSpec{swapSpec})
+	if swapErr == nil || swapRes.Published || swapRes.Ambiguous || backenddb.CommitPublicationAccepted(swapErr) || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
+		invalidateTypesCatalogCache()
+	}
+	if swapErr != nil {
+		if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
+			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr)
+		}
+		return swapErr
 	}
 	return nil
 }
@@ -7121,7 +8432,10 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	if err != nil {
 		return err
 	}
-	meta := col.Meta()
+	targetFreshness, meta, err := mgr.CaptureCollectionFreshnessWithMeta(stmt.Table)
+	if err != nil {
+		return err
+	}
 	engine := collections.InferCollectionEngine(meta)
 	isDocDropConstraintOnly := meta.Options.RowSchema == nil && engine == collections.EngineDocument && len(stmt.Actions) > 0
 	if isDocDropConstraintOnly {
@@ -7611,17 +8925,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			tempMeta.Indexes = append(tempMeta.Indexes, ix)
 		}
 	}
-	if err := alterSwapRowTable(ctx, mgr, stmt.Table, tempMeta, policy, ids, newRows); err != nil {
+	if err := alterSwapRowTableWithUserTypes(ctx, mgr, stmt.Table, &targetFreshness, tempMeta, policy, ids, newRows, droppedUserTypeCols, retypedUserTypes, newSchema); err != nil {
 		return err
 	}
 	for _, name := range droppedSerial {
 		initColumnSerialSequence(mgr, stmt.Table, name, 0)
-	}
-	if err := updateTableColumnUserTypesAfterAlter(ctx, mgr, stmt.Table, droppedUserTypeCols, retypedUserTypes); err != nil {
-		return err
-	}
-	if err := recordTableDefaultUserTypes(ctx, mgr, stmt.Table, newSchema); err != nil {
-		return err
 	}
 	return nil
 }
@@ -7913,37 +9221,57 @@ func alterImplicitCast(v query.Value, to collections.RowColumnType) (collections
 	return collections.RowNull(), fmt.Errorf("cannot be cast to %s automatically; specify USING", to)
 }
 
-// alterSwapRowTable stages rows into a temporary collection with tempMeta and
-// atomically renames it over table.
-func alterSwapRowTable(ctx context.Context, mgr *collections.CollectionManager, table string, tempMeta collections.CollectionMeta, policy collections.RLSPolicy, ids [][]byte, rows [][]collections.RowValue) error {
-	var tempName string
+var testBeforeAutocommitRowAlterCommitHook atomic.Pointer[func(table string) error]
+
+// alterSwapRowTableWithUserTypes stages rows into a private staging collection
+// with tempMeta and atomically swaps it over table together with any user-type
+// column binding and default-dependency catalog updates in one commit.
+func alterSwapRowTableWithUserTypes(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	table string,
+	targetFreshness *collections.CollectionFreshnessToken,
+	tempMeta collections.CollectionMeta,
+	policy collections.RLSPolicy,
+	ids [][]byte,
+	rows [][]collections.RowValue,
+	droppedUserTypeCols []string,
+	retypedUserTypes map[string]string,
+	newSchema *collections.RowSchema,
+) error {
+	var (
+		tempName  string
+		tempCol   *collections.Collection
+		tempInc   uint64
+		tempLease *collections.PrivateStagingLease
+	)
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		tempMeta.Name = cand
-		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		sc, inc, existed, lease, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
 		if cErr != nil {
 			return cErr
 		}
 		if !existed {
 			tempName = cand
+			tempCol = sc
+			tempInc = inc
+			tempLease = lease
 			break
 		}
 	}
-	if tempName == "" {
+	if tempName == "" || tempCol == nil || tempLease == nil {
 		return fmt.Errorf("treedb/sql: failed to allocate staging collection for ALTER TABLE %q", table)
 	}
 	published := false
 	defer func() {
-		if !published {
-			_, _ = mgr.DropCollection(tempName)
+		if !published && tempLease != nil {
+			_, _ = tempLease.Drop()
+			tempLease.Release()
 		}
 	}()
-	tempCol, err := mgr.OpenCollection(tempName)
-	if err != nil {
-		return err
-	}
 	if policy.Enabled {
-		tempCol.SetRLSPolicy(policy)
+		tempLease.BindTemporaryRLSPolicy(policy)
 	}
 	const chunkSize = 1024
 	for start := 0; start < len(ids); start += chunkSize {
@@ -7955,11 +9283,162 @@ func alterSwapRowTable(ctx context.Context, mgr *collections.CollectionManager, 
 			return err
 		}
 	}
-	if err := mgr.RenameCollection(tempName, table, true); err != nil {
-		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
-			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
-		}
+
+	defaultDeps, err := collectTableDefaultUserTypes(mgr, newSchema)
+	if err != nil {
 		return err
+	}
+	hasColBindingChanges := len(droppedUserTypeCols) > 0 || len(retypedUserTypes) > 0
+	hasNewColBinding := false
+	for _, tn := range retypedUserTypes {
+		if tn != "" {
+			hasNewColBinding = true
+			break
+		}
+	}
+	needTypesCollection := hasNewColBinding || len(defaultDeps) > 0
+
+	var unlockTypes func()
+	if hasColBindingChanges || len(defaultDeps) > 0 {
+		u, uErr := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
+		if uErr != nil {
+			return uErr
+		}
+		unlockTypes = u
+		defer unlockTypes()
+	}
+
+	typesExists := false
+	if _, oErr := mgr.OpenCollection(reservedTypesCollection); oErr == nil {
+		typesExists = true
+	} else if !errors.Is(oErr, collections.ErrCollectionNotFound) {
+		return oErr
+	}
+	if !typesExists && needTypesCollection {
+		if _, cErr := openOrCreateTypesCollection(mgr); cErr != nil {
+			return cErr
+		}
+		typesExists = true
+	}
+
+	swapTx, err := mgr.BeginTransaction()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = swapTx.Abort() }()
+
+	typesMutated := false
+	if typesExists && hasColBindingChanges {
+		id := []byte("col:" + table)
+		raw, gErr := swapTx.Get(reservedTypesCollection, id)
+		if gErr != nil && !errors.Is(gErr, collections.ErrCollectionNotFound) {
+			return gErr
+		}
+		b := persistedTableTypeBindings{Table: table, Columns: make(map[string]string)}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &b); err != nil {
+				return fmt.Errorf("treedb/sql: decode column type bindings for %q: %w", table, err)
+			}
+			if b.Columns == nil {
+				b.Columns = make(map[string]string)
+			}
+		}
+		for _, colName := range droppedUserTypeCols {
+			delete(b.Columns, colName)
+		}
+		for colName, typeName := range retypedUserTypes {
+			if typeName == "" {
+				delete(b.Columns, colName)
+			} else {
+				b.Columns[colName] = typeName
+			}
+		}
+		if len(b.Columns) == 0 {
+			if len(raw) > 0 {
+				if _, err := swapTx.Delete(reservedTypesCollection, id); err != nil {
+					return err
+				}
+				typesMutated = true
+			}
+		} else {
+			payload, mErr := json.Marshal(b)
+			if mErr != nil {
+				return mErr
+			}
+			replaced, rErr := swapTx.Replace(reservedTypesCollection, id, payload)
+			if rErr != nil {
+				return rErr
+			}
+			if !replaced {
+				if _, iErr := swapTx.Insert(reservedTypesCollection, id, payload); iErr != nil {
+					return iErr
+				}
+			}
+			typesMutated = true
+		}
+	}
+	if typesExists {
+		depKey := []byte(typeDefaultDepsPrefix + table)
+		if len(defaultDeps) == 0 {
+			rawDep, gErr := swapTx.Get(reservedTypesCollection, depKey)
+			if gErr != nil && !errors.Is(gErr, collections.ErrCollectionNotFound) {
+				return gErr
+			}
+			if len(rawDep) > 0 {
+				if unlockTypes == nil {
+					u, uErr := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
+					if uErr != nil {
+						return uErr
+					}
+					unlockTypes = u
+					defer unlockTypes()
+				}
+				if _, err := swapTx.Delete(reservedTypesCollection, depKey); err != nil {
+					return err
+				}
+				typesMutated = true
+			}
+		} else {
+			payload, mErr := json.Marshal(persistedTableDefaultTypeDeps{Table: table, Columns: defaultDeps})
+			if mErr != nil {
+				return mErr
+			}
+			replaced, rErr := swapTx.Replace(reservedTypesCollection, depKey, payload)
+			if rErr != nil {
+				return rErr
+			}
+			if !replaced {
+				if _, iErr := swapTx.Insert(reservedTypesCollection, depKey, payload); iErr != nil {
+					return iErr
+				}
+			}
+			typesMutated = true
+		}
+	}
+
+	if hook := testBeforeAutocommitRowAlterCommitHook.Load(); hook != nil && *hook != nil {
+		if hErr := (*hook)(table); hErr != nil {
+			return hErr
+		}
+	}
+
+	swapSpec := collections.CollectionSwapSpec{
+		Target:                         table,
+		Replacement:                    tempName,
+		ExpectedTargetFreshness:        targetFreshness,
+		ExpectedReplacementIncarnation: tempInc,
+		ReplacementLease:               tempLease,
+		ClearReplacementRLSIncarnation: tempInc,
+	}
+	swapRes, swapErr := swapTx.CommitWithCollectionSwaps(ctx, []collections.CollectionSwapSpec{swapSpec})
+	if typesMutated && (swapErr == nil || swapRes.Published || swapRes.Ambiguous || backenddb.CommitPublicationAccepted(swapErr) || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
+		invalidateTypesCatalogCache()
+	}
+	if swapErr != nil {
+		if errors.Is(swapErr, collections.ErrRenameCollectionUnsupported) {
+			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, swapErr)
+		}
+		return swapErr
 	}
 	published = true
 	if policy.Enabled {

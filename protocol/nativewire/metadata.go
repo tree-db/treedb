@@ -20,6 +20,8 @@ const (
 	collectionMetaWireVersion            = 7
 	documentConstraintsCapabilityKey     = "document_constraints_versions"
 	documentConstraintsCapabilityVersion = "1"
+	requiresRLSCapabilityKey             = "requires_rls_versions"
+	requiresRLSCapabilityVersion         = "1"
 	maxCollectionMetaIndexDefinitions    = 1 << 16
 	minEncodedIndexDefinitionLen         = 6
 	minEncodedVectorIndexDefinitionLen   = 7
@@ -36,32 +38,35 @@ func supportsCapabilityVersion(raw, want string) bool {
 	return false
 }
 
-func collectionMetaForPeer(meta collections.CollectionMeta, supportsDocumentConstraints bool) collections.CollectionMeta {
-	if supportsDocumentConstraints || meta.Options.DocumentConstraints == nil {
-		return meta
+func collectionMetaForPeer(meta collections.CollectionMeta, supportsDocumentConstraints, supportsRequiresRLS bool) collections.CollectionMeta {
+	if !supportsDocumentConstraints && meta.Options.DocumentConstraints != nil {
+		meta.Options.DocumentConstraints = nil
 	}
-	meta.Options.DocumentConstraints = nil
+	if !supportsRequiresRLS && meta.RequiresRLS {
+		meta.RequiresRLS = false
+	}
 	return meta
 }
 
 func encodeCollectionMetaForState(meta collections.CollectionMeta, state *connState) ([]byte, error) {
-	supports := state == nil || state.documentConstraints
-	return encodeCollectionMeta(collectionMetaForPeer(meta, supports))
+	supportsDC := state == nil || state.documentConstraints
+	supportsRLS := state == nil || state.requiresRLS
+	return encodeCollectionMeta(collectionMetaForPeer(meta, supportsDC, supportsRLS))
 }
 
 func encodeCollectionMetaVectorForState(metas []collections.CollectionMeta, state *connState) ([]byte, error) {
-	if state == nil || state.documentConstraints {
+	if state == nil || (state.documentConstraints && state.requiresRLS) {
 		return encodeCollectionMetaVector(metas)
 	}
 	filtered := make([]collections.CollectionMeta, len(metas))
 	for i := range metas {
-		filtered[i] = collectionMetaForPeer(metas[i], false)
+		filtered[i] = collectionMetaForPeer(metas[i], state.documentConstraints, state.requiresRLS)
 	}
 	return encodeCollectionMetaVector(filtered)
 }
 
 func adaptCollectionMetaSectionsForState(sections []iwire.Section, state *connState) ([]iwire.Section, error) {
-	if state == nil || state.documentConstraints || len(sections) == 0 {
+	if state == nil || (state.documentConstraints && state.requiresRLS) || len(sections) == 0 {
 		return sections, nil
 	}
 	out := cloneSections(sections)
@@ -73,7 +78,8 @@ func adaptCollectionMetaSectionsForState(sections []iwire.Section, state *connSt
 		if err != nil {
 			return nil, err
 		}
-		if meta.Options.DocumentConstraints == nil {
+		if (state.documentConstraints || meta.Options.DocumentConstraints == nil) &&
+			(state.requiresRLS || !meta.RequiresRLS) {
 			continue
 		}
 		encoded, err := encodeCollectionMetaForState(meta, state)
@@ -115,6 +121,7 @@ func appendCollectionHandleRefPayload(dst []byte, handle CollectionHandle) []byt
 
 func collectionMetaNeedsV7(meta collections.CollectionMeta) bool {
 	if len(meta.TextIndexes) != 0 ||
+		meta.RequiresRLS ||
 		meta.Options.Engine != "" ||
 		meta.Options.PrimaryLayout != "" ||
 		meta.Options.RowSchema != nil ||
@@ -1559,6 +1566,12 @@ func normalizeClientIndexDefinition(def collections.IndexDefinition) error {
 func normalizeClientCollectionMeta(meta collections.CollectionMeta) (collections.CollectionMeta, error) {
 	if err := collections.ValidateCollectionName(meta.Name); err != nil {
 		return collections.CollectionMeta{}, invalidMetadata("%v", err)
+	}
+	if meta.RequiresRLS {
+		return collections.CollectionMeta{}, invalidMetadata("requires_rls is server-owned and cannot be set on create")
+	}
+	if meta.PrivateStaging {
+		return collections.CollectionMeta{}, invalidMetadata("private_staging is server-owned and cannot be set on create")
 	}
 	if err := ensureKnownDocumentFormat(meta.Options.DocumentFormat); err != nil {
 		return collections.CollectionMeta{}, err

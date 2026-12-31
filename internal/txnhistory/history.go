@@ -1215,6 +1215,7 @@ type History struct {
 	records                                      []mutation
 	index                                        []latest
 	staging                                      []effect
+	mergeBuf                                     []effect
 	bulkChunks                                   []bulkPointChunk
 	pending                                      preparation
 	nextToken                                    uint64
@@ -2080,6 +2081,12 @@ func (j *History) PrepareEffects(entries []batch.Entry, ranges []batch.DeleteRan
 			var prevNS Namespace
 			var prevKey string
 			var prevPref8 uint64
+			const maxNaturalEffectRuns = 32
+			var (
+				runEnds      [maxNaturalEffectRuns]int
+				runCount     int
+				runsOverflow bool
+			)
 			for i := range native {
 				e := &native[i]
 				k := e.Key
@@ -2100,12 +2107,35 @@ func (j *History) PrepareEffects(entries []batch.Entry, ranges []batch.DeleteRan
 				if singleNS && ns != firstNS {
 					singleNS = false
 				}
-				if i > 0 && strictSortedPoints {
+				if i > 0 {
+					var (
+						dec bool
+						eq  bool
+					)
 					if prevNS == ns {
-						if curPref8 <= prevPref8 && (curPref8 < prevPref8 || prevKey >= owned) {
-							strictSortedPoints = false
+						if curPref8 <= prevPref8 {
+							if curPref8 < prevPref8 {
+								dec = true
+							} else if prevKey > owned {
+								dec = true
+							} else if prevKey == owned {
+								eq = true
+							}
 						}
 					} else if compareNamespace(prevNS, ns) > 0 {
+						dec = true
+					}
+					if dec {
+						strictSortedPoints = false
+						if !runsOverflow {
+							if runCount < maxNaturalEffectRuns {
+								runEnds[runCount] = i
+								runCount++
+							} else {
+								runsOverflow = true
+							}
+						}
+					} else if eq {
 						strictSortedPoints = false
 					}
 				}
@@ -2114,25 +2144,29 @@ func (j *History) PrepareEffects(entries []batch.Entry, ranges []batch.DeleteRan
 				prevPref8 = curPref8
 			}
 			if !strictSortedPoints {
-				slices.SortFunc(dst, func(a, b effect) int {
-					if a.namespace != b.namespace {
-						if c := compareNamespace(a.namespace, b.namespace); c != 0 {
-							return c
+				if !runsOverflow {
+					if runCount < maxNaturalEffectRuns {
+						runEnds[runCount] = n
+						runCount++
+					} else {
+						runsOverflow = true
+					}
+				}
+				if !runsOverflow && runCount == 1 {
+					dst = dedupSortedPointEffects(dst, dst)
+				} else if !runsOverflow && runCount <= maxNaturalEffectRuns {
+					dst = j.mergeSortedPointEffectRuns(dst, runEnds[:runCount], singleNS)
+				} else {
+					slices.SortFunc(dst, func(a, b effect) int {
+						if a.namespace != b.namespace {
+							if c := compareNamespace(a.namespace, b.namespace); c != 0 {
+								return c
+							}
 						}
-					}
-					return strings.Compare(a.key, b.key)
-				})
-				out := dst[:0]
-				for i := range dst {
-					e := &dst[i]
-					if len(out) == 0 || out[len(out)-1].namespace != e.namespace || out[len(out)-1].key != e.key {
-						out = append(out, *e)
-					}
+						return strings.Compare(a.key, b.key)
+					})
+					dst = dedupSortedPointEffects(dst, dst)
 				}
-				for i := len(out); i < len(dst); i++ {
-					dst[i].key = ""
-				}
-				dst = out
 				firstNS = dst[0].namespace
 			}
 			j.nextToken++
@@ -3098,6 +3132,110 @@ func (j *History) State() (count int, bytes, floor uint64) {
 	}
 	return j.logicalCount, j.bytes, j.floor
 }
+func dedupSortedPointEffects(dst, sorted []effect) []effect {
+	n := len(sorted)
+	out := dst[:0]
+	for i := range sorted {
+		e := &sorted[i]
+		if len(out) == 0 || out[len(out)-1].namespace != e.namespace || out[len(out)-1].key != e.key {
+			out = append(out, *e)
+		}
+	}
+	for i := len(out); i < n; i++ {
+		dst[i].key = ""
+	}
+	return out
+}
+
+const maxEffectMergeBufRetainCap = 8192
+
+// mergeSortedPointEffectRuns merges 2..32 maximal non-decreasing runs in dst
+// using bottom-up pairwise merge and returns dst[:outLen] deduplicated.
+// Any retained scratch buffer is cleared before returning so effect.key strings
+// never pin a previous wave's arena slice.
+func (j *History) mergeSortedPointEffectRuns(dst []effect, runEnds []int, singleNS bool) []effect {
+	n := len(dst)
+	var buf []effect
+	if cap(j.mergeBuf) >= n {
+		buf = j.mergeBuf[:n]
+	} else {
+		buf = make([]effect, n)
+		if cap(buf) <= maxEffectMergeBufRetainCap {
+			j.mergeBuf = buf
+		}
+	}
+	retainBuf := cap(j.mergeBuf) > 0 && unsafe.SliceData(j.mergeBuf) == unsafe.SliceData(buf)
+	defer func() {
+		if retainBuf {
+			clear(buf)
+		}
+	}()
+
+	var nextEnds [32]int
+	curEnds := runEnds
+	src := dst
+	tmp := buf
+
+	for len(curEnds) > 1 {
+		outRuns := 0
+		rStart := 0
+		for r := 0; r < len(curEnds); r += 2 {
+			rMid := curEnds[r]
+			if r+1 >= len(curEnds) {
+				copy(tmp[rStart:rMid], src[rStart:rMid])
+				nextEnds[outRuns] = rMid
+				outRuns++
+				rStart = rMid
+				continue
+			}
+			rEnd := curEnds[r+1]
+			i, k, w := rStart, rMid, rStart
+			if singleNS {
+				for i < rMid && k < rEnd {
+					if src[i].key <= src[k].key {
+						tmp[w] = src[i]
+						i++
+					} else {
+						tmp[w] = src[k]
+						k++
+					}
+					w++
+				}
+			} else {
+				for i < rMid && k < rEnd {
+					a := src[i]
+					b := src[k]
+					takeA := false
+					if a.namespace == b.namespace {
+						takeA = a.key <= b.key
+					} else {
+						takeA = compareNamespace(a.namespace, b.namespace) < 0
+					}
+					if takeA {
+						tmp[w] = a
+						i++
+					} else {
+						tmp[w] = b
+						k++
+					}
+					w++
+				}
+			}
+			if i < rMid {
+				copy(tmp[w:rEnd], src[i:rMid])
+			} else if k < rEnd {
+				copy(tmp[w:rEnd], src[k:rEnd])
+			}
+			nextEnds[outRuns] = rEnd
+			outRuns++
+			rStart = rEnd
+		}
+		src, tmp = tmp, src
+		curEnds = nextEnds[:outRuns]
+	}
+	return dedupSortedPointEffects(dst, src)
+}
+
 func (j *History) Close() {
 	if j == nil {
 		return
@@ -3142,6 +3280,7 @@ func (j *History) Close() {
 	j.shardShift = 0
 	j.shardMask = 0
 	j.staging = nil
+	j.mergeBuf = nil
 	j.bulkChunks = nil
 	j.bulkHead = 0
 	j.bulkCount = 0

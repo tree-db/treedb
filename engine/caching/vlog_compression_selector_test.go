@@ -48,16 +48,43 @@ func TestVlogCompressionSelector_ExplorationProbeOutsideHold(t *testing.T) {
 	s := newVlogCompressionSelector(vlogAutoBalanced, 1024, 256)
 	s.exploreBytes = 64
 	s.exploreRemaining = 64
+	initialCand := s.currentCandidate
 
-	mode, codec, probe := s.choose(false, 64, 64)
+	const payloadBytes = 64
+	mode, codec, probe := s.choose(false, payloadBytes, payloadBytes)
 	if !probe {
 		t.Fatalf("expected exploration probe outside hold")
 	}
 	if mode != vlogWriteBlock {
 		t.Fatalf("expected block exploration probe, got mode=%v", mode)
 	}
-	if codec != valuelog.BlockCodecLZ4 && codec != valuelog.BlockCodecMinLZ {
-		t.Fatalf("expected highest-prior unsampled block codec (LZ4 or MinLZ from CP1 registry) exploration probe, got %v", codec)
+	gotCand := blockCandidateFromCodec(codec)
+	gotMode, gotCodec := candidateWriteMode(gotCand, s.seedCodec)
+	if gotMode != vlogWriteBlock || gotCodec != codec {
+		t.Fatalf("expected valid block codec exploration probe, got codec=%v (mapped candidate=%v -> mode=%v codec=%v)", codec, gotCand, gotMode, gotCodec)
+	}
+	aligned4 := isAligned4(payloadBytes)
+	if !isBlockCandidate(gotCand) || gotCand == initialCand || !s.candidateAllowedLocked(gotCand) || (gotCand == vlogAutoCandidateBlockZSTDByteSplit4 && !aligned4) {
+		t.Fatalf("expected allowed unsampled block candidate distinct from initial %v, got %v (codec=%v)", initialCand, gotCand, codec)
+	}
+	refRaw := int64(max(payloadBytes, 16<<10))
+	gotScore := s.unprobedPriorScore(gotCand, refRaw)
+	compared := 0
+	for _, c := range s.availableCandidates(false) {
+		if c == initialCand || c == vlogAutoCandidateOff || !isBlockCandidate(c) || !s.candidateAllowedLocked(c) {
+			continue
+		}
+		if c == vlogAutoCandidateBlockZSTDByteSplit4 && !aligned4 {
+			continue
+		}
+		compared++
+		otherScore := s.unprobedPriorScore(c, refRaw)
+		if !(gotScore >= otherScore) {
+			t.Fatalf("expected highest-prior unsampled block candidate, got %v (codec=%v score=%g) < %v (score=%g)", gotCand, codec, gotScore, c, otherScore)
+		}
+	}
+	if compared < 2 {
+		t.Fatalf("expected multiple allowed unsampled block candidates to compare, got %d", compared)
 	}
 }
 

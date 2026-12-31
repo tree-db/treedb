@@ -204,6 +204,41 @@ func TestDiffOuterLeafPtrPool_EmptyOversizedAndLargeHintBypass(t *testing.T) {
 	if diffOuterLeafPtrPageSetPool.release(bigP, bigPHW, 1, bigPU) {
 		t.Fatal("large-hint bypassed pageSet map should not be pooled on release")
 	}
+
+	// Heuristic countsHint (len(allocatedPages)*64) must remain clamped to
+	// diffOuterLeafPtrCountsMaxPooledLen so >1024 allocatedPages with a small
+	// actual diff still reuses the warm counts pool entry instead of bypassing.
+	diffOuterLeafPtrCountsPool.drain()
+	diffOuterLeafPtrPageSetPool.drain()
+	p, pairs, allocated, wantAdded, wantRetired := buildDiffOuterLeafPtrPoolFixture(t, 1, 2, 20)
+	defer p.Close()
+
+	// Seed a warm counts map with highWater=64 (smaller than the 80 unique
+	// pointers produced by this diff). Reusing it updates its pooled highWater
+	// from 64 to 80, proving countsHint did not bypass the pool.
+	seededCounts := make(map[page.LeafLogPtr]int, diffOuterLeafPtrCountsMinPrealloc)
+	if !diffOuterLeafPtrCountsPool.release(seededCounts, diffOuterLeafPtrCountsMinPrealloc, diffOuterLeafPtrCountsMinPrealloc, 0) {
+		t.Fatal("expected seeded counts map to be pooled")
+	}
+
+	// Pad allocatedPages to > 1024 entries (1100*64 = 70400 > 65536).
+	paddedAlloc := make([]uint64, len(allocated), 1100)
+	copy(paddedAlloc, allocated)
+	for pid := uint64(100_000); len(paddedAlloc) < 1100; pid++ {
+		paddedAlloc = append(paddedAlloc, pid)
+	}
+	added, retired, exact, err := diffOuterLeafPtrsForPackRoots(p, pairs, paddedAlloc, nil, 0)
+	if err != nil {
+		t.Fatalf("diffOuterLeafPtrsForPackRoots with >1024 allocatedPages: %v", err)
+	}
+	assertDiffOuterLeafPtrExactParity(t, added, retired, exact, wantAdded, wantRetired)
+	wantEntries := len(wantAdded) + len(wantRetired)
+	if wantEntries <= diffOuterLeafPtrCountsMinPrealloc {
+		t.Fatalf("fixture invariant: wantEntries=%d must exceed %d", wantEntries, diffOuterLeafPtrCountsMinPrealloc)
+	}
+	if count, entries := diffOuterLeafPtrCountsPool.stats(); count != 1 || entries != wantEntries {
+		t.Fatalf("counts pool after >1024 allocatedPages: count=%d entries=%d want 1, %d (reused warm map)", count, entries, wantEntries)
+	}
 }
 
 func TestDiffOuterLeafPtrPool_FIFOEvictionBounds(t *testing.T) {

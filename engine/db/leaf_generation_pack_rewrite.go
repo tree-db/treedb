@@ -2635,6 +2635,9 @@ func diffOuterLeafPtrsForPackRoots(
 	if countsHint < diffOuterLeafPtrCountsMinPrealloc {
 		countsHint = diffOuterLeafPtrCountsMinPrealloc
 	}
+	if countsHint > diffOuterLeafPtrCountsMaxPooledLen {
+		countsHint = diffOuterLeafPtrCountsMaxPooledLen
+	}
 	counts, countsHW, countsUnderuse := diffOuterLeafPtrCountsPool.acquire(countsHint)
 	defer func() {
 		diffOuterLeafPtrCountsPool.release(counts, countsHW, len(counts), countsUnderuse)

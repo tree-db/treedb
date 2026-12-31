@@ -993,9 +993,9 @@ func TestW13_4_NativeWaveScratchClearedOnRelease(t *testing.T) {
 	s.trialNumIncs = 1
 	s.memberMuts = 3
 	s.totalMutations = 9
-	s.writeKeys[nativeWavePointKey{key: "w"}] = struct{}{}
-	s.readKeys[nativeWavePointKey{key: "r"}] = struct{}{}
-	s.primaryKeys[nativeWavePrimaryKey{incarnation: 1, key: "p"}] = struct{}{}
+	s.pointFlags[nativeWavePointKey{key: "w"}] = nativeWavePointWrite | nativeWavePointNonRebaseWrite
+	s.pointFlags[nativeWavePointKey{key: "r"}] = nativeWavePointRead
+	s.primaryState[nativeWavePrimaryKey{incarnation: 1, key: "p"}] = nativeWavePrimaryState{doc: []byte("d"), hasDoc: true, nonRebase: true}
 	s.trialPrimary = append(s.trialPrimary, nativeWavePrimaryKey{incarnation: 1, key: "p"})
 	s.plans = append(s.plans, nil)
 
@@ -1011,9 +1011,8 @@ func TestW13_4_NativeWaveScratchClearedOnRelease(t *testing.T) {
 		s.trialNumIncs != 0 ||
 		s.memberMuts != 0 ||
 		s.totalMutations != 0 ||
-		len(s.writeKeys) != 0 ||
-		len(s.readKeys) != 0 ||
-		len(s.primaryKeys) != 0 ||
+		len(s.pointFlags) != 0 ||
+		len(s.primaryState) != 0 ||
 		len(s.trialPrimary) != 0 ||
 		len(s.plans) != 0 ||
 		s.inspectFn == nil {
@@ -1022,9 +1021,8 @@ func TestW13_4_NativeWaveScratchClearedOnRelease(t *testing.T) {
 
 	// Oversized discard path must also clear every hosted field plus inspectFn.
 	oversized := &nativeWaveScratch{
-		writeKeys:       make(map[nativeWavePointKey]struct{}, 1),
-		readKeys:        make(map[nativeWavePointKey]struct{}, 1),
-		primaryKeys:     make(map[nativeWavePrimaryKey]struct{}, 1),
+		pointFlags:      make(map[nativeWavePointKey]uint8, 1),
+		primaryState:    make(map[nativeWavePrimaryKey]nativeWavePrimaryState, 1),
 		trialPrimary:    make([]nativeWavePrimaryKey, 0, cowNativeFlatCombinerMaxRetainCap+1),
 		combinedEffects: make([]txnhistory.Effect, 0, 1),
 		plans:           make([]backenddb.NativePrimaryBatchCombinable, 0, 1),
@@ -1042,4 +1040,397 @@ func TestW13_4_NativeWaveScratchClearedOnRelease(t *testing.T) {
 		oversized.inspectFn != nil {
 		t.Fatalf("oversized releaseNativeWaveScratch did not clear hosted fields")
 	}
+}
+
+type stubWaveRebasePlan struct {
+	inc          uint64
+	key          []byte
+	stagedDoc    []byte
+	liveDoc      []byte
+	rebasedDoc   []byte
+	rebasable    bool
+	inspectCalls atomic.Int64
+	lookupCalls  atomic.Int64
+	rebaseCalls  atomic.Int64
+	lastBaseDoc  []byte
+	onCombine    func(finalDoc func(uint64, []byte) ([]byte, bool))
+}
+
+func (p *stubWaveRebasePlan) PrepareNativePublication(backenddb.NativeSemanticState, *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
+	return backenddb.NativeFinalizedPublication{}, errors.New("stub")
+}
+func (p *stubWaveRebasePlan) CanCombineNativePrimaryBatch() bool { return true }
+func (p *stubWaveRebasePlan) InspectNativePrimaryBatch(_ backenddb.NativeSemanticState, visit func(uint64, []byte) bool) bool {
+	p.inspectCalls.Add(1)
+	return visit(p.inc, p.key)
+}
+func (p *stubWaveRebasePlan) PrepareCombinedNativePrimaryBatch(backenddb.NativeSemanticState, *backenddb.Snapshot, []backenddb.NativePrimaryBatchCombinable) (backenddb.NativeFinalizedPublication, error) {
+	return backenddb.NativeFinalizedPublication{}, errors.New("stub stop")
+}
+func (p *stubWaveRebasePlan) HasRebasablePoints() bool       { return p.rebasable }
+func (p *stubWaveRebasePlan) IsRebasableEffect(int) bool     { return p.rebasable }
+func (p *stubWaveRebasePlan) IsRebasableDependency(int) bool { return p.rebasable }
+func (p *stubWaveRebasePlan) InspectNativePointRebase(_ backenddb.NativeSemanticState, visit func(uint64, []byte, []byte, bool) bool) bool {
+	p.inspectCalls.Add(1)
+	return visit(p.inc, p.key, p.stagedDoc, p.rebasable)
+}
+func (p *stubWaveRebasePlan) LookupPrimaryDoc(_ backenddb.NativeSemanticState, _ *backenddb.Snapshot, _ uint64, _, dst []byte) ([]byte, bool, error) {
+	p.lookupCalls.Add(1)
+	return append(dst[:0], p.liveDoc...), true, nil
+}
+func (p *stubWaveRebasePlan) RebaseWavePoint(_ uint64, _, workingDoc []byte) ([]byte, bool, error) {
+	p.rebaseCalls.Add(1)
+	p.lastBaseDoc = append([]byte(nil), workingDoc...)
+	return p.rebasedDoc, true, nil
+}
+func (p *stubWaveRebasePlan) StageWaveRebasedIntent(*backenddb.CommandWALIntent, []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
+	return backenddb.CommandWALPayloadBackup{}, false, nil
+}
+func (p *stubWaveRebasePlan) PrepareCombinedNativePrimaryRebaseBatch(
+	_ backenddb.NativeSemanticState,
+	_ *backenddb.Snapshot,
+	_ []backenddb.NativePrimaryBatchCombinable,
+	finalDoc func(uint64, []byte) ([]byte, bool),
+	_ func(int, int, func(int)),
+) (backenddb.NativeFinalizedPublication, error) {
+	if p.onCombine != nil {
+		p.onCombine(finalDoc)
+	}
+	return backenddb.NativeFinalizedPublication{}, errors.New("stub stop after step A")
+}
+
+func testAppendJournalEffects(t *testing.T, j *txnhistory.History, seq uint64, effects []txnhistory.Effect) {
+	t.Helper()
+	prep, err := j.PrepareEffects(nil, nil, false, effects)
+	if err != nil {
+		t.Fatalf("PrepareEffects(seq=%d): %v", seq, err)
+	}
+	if !j.Install(prep, seq) {
+		t.Fatalf("Install(seq=%d) returned false", seq)
+	}
+}
+
+func TestNativeWaveScratch_InspectRebaseKeyColdSkipAndFailClosed(t *testing.T) {
+	const inc = uint64(7)
+	primaryNS := txnhistory.Namespace{
+		Kind:           txnhistory.CollectionNamespace,
+		Collection:     inc,
+		Domain:         1,
+		Interpretation: 1,
+	}
+	staged := []byte(`{"balance":11}`)
+	live := []byte(`{"balance":20}`)
+	rebased := []byte(`{"balance":21}`)
+
+	newScratch := func() *nativeWaveScratch {
+		s := acquireNativeWaveScratch()
+		t.Cleanup(func() { releaseNativeWaveScratch(s) })
+		return s
+	}
+
+	t.Run("cold key skips lookup and rebase when curVisibleSeq > startSeq", func(t *testing.T) {
+		j, err := txnhistory.New(16, 64<<10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testAppendJournalEffects(t, j, 2, []txnhistory.Effect{
+			{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: []byte("other-key")},
+		})
+		s := newScratch()
+		stub := &stubWaveRebasePlan{inc: inc, key: []byte("cold-key"), stagedDoc: staged, liveDoc: live, rebasedDoc: rebased, rebasable: true}
+		if !s.inspectRebaseKey(stub, nil, nil, j, 2, 1, inc, []byte("cold-key"), staged, true) {
+			t.Fatal("expected cold key inspectRebaseKey to accept")
+		}
+		if stub.lookupCalls.Load() != 0 || stub.rebaseCalls.Load() != 0 {
+			t.Fatalf("expected cold key to skip lookup+rebase, got lookup=%d rebase=%d", stub.lookupCalls.Load(), stub.rebaseCalls.Load())
+		}
+		if len(s.trialWorkingDocs) != 1 || !bytes.Equal(s.trialWorkingDocs[0].doc, staged) || s.trialRebaseNeedsReencode {
+			t.Fatalf("unexpected trialWorkingDocs=%+v needsReencode=%v", s.trialWorkingDocs, s.trialRebaseNeedsReencode)
+		}
+	})
+
+	t.Run("hot point write fails closed to lookup and rebase", func(t *testing.T) {
+		j, err := txnhistory.New(16, 64<<10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testAppendJournalEffects(t, j, 2, []txnhistory.Effect{
+			{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: []byte("hot-key")},
+		})
+		s := newScratch()
+		stub := &stubWaveRebasePlan{inc: inc, key: []byte("hot-key"), stagedDoc: staged, liveDoc: live, rebasedDoc: rebased, rebasable: true}
+		if !s.inspectRebaseKey(stub, nil, nil, j, 2, 1, inc, []byte("hot-key"), staged, true) {
+			t.Fatal("expected hot key inspectRebaseKey to accept")
+		}
+		if stub.lookupCalls.Load() != 1 || stub.rebaseCalls.Load() != 1 {
+			t.Fatalf("expected hot key to lookup+rebase, got lookup=%d rebase=%d", stub.lookupCalls.Load(), stub.rebaseCalls.Load())
+		}
+		if len(s.trialWorkingDocs) != 1 || !bytes.Equal(s.trialWorkingDocs[0].doc, rebased) || !s.trialRebaseNeedsReencode {
+			t.Fatalf("unexpected trialWorkingDocs=%+v needsReencode=%v", s.trialWorkingDocs, s.trialRebaseNeedsReencode)
+		}
+	})
+
+	t.Run("range effect fails closed to lookup and rebase", func(t *testing.T) {
+		j, err := txnhistory.New(16, 64<<10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testAppendJournalEffects(t, j, 2, []txnhistory.Effect{
+			{Namespace: primaryNS, Kind: txnhistory.RangeEffect, Key: []byte("a"), End: []byte("z")},
+		})
+		s := newScratch()
+		stub := &stubWaveRebasePlan{inc: inc, key: []byte("cold-key"), stagedDoc: staged, liveDoc: live, rebasedDoc: rebased, rebasable: true}
+		if !s.inspectRebaseKey(stub, nil, nil, j, 2, 1, inc, []byte("cold-key"), staged, true) {
+			t.Fatal("expected range-covered key inspectRebaseKey to accept")
+		}
+		if stub.lookupCalls.Load() != 1 || stub.rebaseCalls.Load() != 1 {
+			t.Fatalf("expected range effect to fail closed, got lookup=%d rebase=%d", stub.lookupCalls.Load(), stub.rebaseCalls.Load())
+		}
+	})
+
+	t.Run("barrier effect fails closed to lookup and rebase", func(t *testing.T) {
+		j, err := txnhistory.New(16, 64<<10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testAppendJournalEffects(t, j, 2, []txnhistory.Effect{
+			{Namespace: primaryNS, Kind: txnhistory.BarrierEffect},
+		})
+		s := newScratch()
+		stub := &stubWaveRebasePlan{inc: inc, key: []byte("cold-key"), stagedDoc: staged, liveDoc: live, rebasedDoc: rebased, rebasable: true}
+		if !s.inspectRebaseKey(stub, nil, nil, j, 2, 1, inc, []byte("cold-key"), staged, true) {
+			t.Fatal("expected barrier-covered key inspectRebaseKey to accept")
+		}
+		if stub.lookupCalls.Load() != 1 || stub.rebaseCalls.Load() != 1 {
+			t.Fatalf("expected barrier effect to fail closed, got lookup=%d rebase=%d", stub.lookupCalls.Load(), stub.rebaseCalls.Load())
+		}
+	})
+
+	t.Run("floor expired fails closed to lookup and rebase", func(t *testing.T) {
+		j, err := txnhistory.New(8, 64<<10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for seq := uint64(2); seq <= 12; seq++ {
+			testAppendJournalEffects(t, j, seq, []txnhistory.Effect{
+				{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: []byte(fmt.Sprintf("evict-%d", seq))},
+			})
+		}
+		if err := j.Check(1); err == nil {
+			t.Fatal("expected journal floor to expire startSeq=1")
+		}
+		s := newScratch()
+		stub := &stubWaveRebasePlan{inc: inc, key: []byte("cold-key"), stagedDoc: staged, liveDoc: live, rebasedDoc: rebased, rebasable: true}
+		if !s.inspectRebaseKey(stub, nil, nil, j, 12, 1, inc, []byte("cold-key"), staged, true) {
+			t.Fatal("expected floor-expired key inspectRebaseKey to accept")
+		}
+		if stub.lookupCalls.Load() != 1 || stub.rebaseCalls.Load() != 1 {
+			t.Fatalf("expected floor expiry to fail closed, got lookup=%d rebase=%d", stub.lookupCalls.Load(), stub.rebaseCalls.Load())
+		}
+	})
+
+	t.Run("nil journal fails closed to lookup and rebase", func(t *testing.T) {
+		s := newScratch()
+		stub := &stubWaveRebasePlan{inc: inc, key: []byte("cold-key"), stagedDoc: staged, liveDoc: live, rebasedDoc: rebased, rebasable: true}
+		if !s.inspectRebaseKey(stub, nil, nil, nil, 2, 1, inc, []byte("cold-key"), staged, true) {
+			t.Fatal("expected nil-journal key inspectRebaseKey to accept")
+		}
+		if stub.lookupCalls.Load() != 1 || stub.rebaseCalls.Load() != 1 {
+			t.Fatalf("expected nil journal to fail closed, got lookup=%d rebase=%d", stub.lookupCalls.Load(), stub.rebaseCalls.Load())
+		}
+	})
+
+	t.Run("merged primaryState rejects non-rebase vs rebase conflicts and chains rebase docs", func(t *testing.T) {
+		s := newScratch()
+		key := []byte("acct-1")
+		pk := nativeWavePrimaryKey{incarnation: inc, key: string(key)}
+		stub := &stubWaveRebasePlan{inc: inc, key: key, stagedDoc: staged, liveDoc: live, rebasedDoc: rebased, rebasable: true}
+
+		// Prior non-rebase primary write blocks subsequent rebase.
+		s.primaryState[pk] = nativeWavePrimaryState{nonRebase: true}
+		if s.inspectRebaseKey(stub, nil, nil, nil, 1, 1, inc, key, staged, true) {
+			t.Fatal("expected rebase on prior non-rebase primaryState to be rejected")
+		}
+
+		// Prior rebase primary write blocks subsequent non-rebase.
+		s.primaryState[pk] = nativeWavePrimaryState{doc: staged, hasDoc: true, nonRebase: false}
+		if s.inspectRebaseKey(stub, nil, nil, nil, 1, 1, inc, key, staged, false) {
+			t.Fatal("expected non-rebase on prior rebase primaryState to be rejected")
+		}
+
+		// Prior rebase primary write chains RebaseWavePoint from cached doc without LookupPrimaryDoc.
+		s.memberMuts = 0
+		s.trialWorkingDocs = s.trialWorkingDocs[:0]
+		stub.lookupCalls.Store(0)
+		stub.rebaseCalls.Store(0)
+		if !s.inspectRebaseKey(stub, nil, nil, nil, 1, 1, inc, key, staged, true) {
+			t.Fatal("expected second rebase on prior rebase primaryState to succeed")
+		}
+		if stub.lookupCalls.Load() != 0 || stub.rebaseCalls.Load() != 1 || !bytes.Equal(stub.lastBaseDoc, staged) {
+			t.Fatalf("expected chained rebase off cached doc, got lookup=%d rebase=%d lastBase=%q", stub.lookupCalls.Load(), stub.rebaseCalls.Load(), stub.lastBaseDoc)
+		}
+	})
+}
+
+func TestNativeWaveFlatCombiner_NamespaceGuardAndMergedConflictFlags(t *testing.T) {
+	type memberSpec struct {
+		ns        txnhistory.Namespace
+		key       []byte
+		stagedDoc []byte
+		liveDoc   []byte
+		rebased   []byte
+		rebasable bool
+	}
+	runWave := func(t *testing.T, members []memberSpec) (stubs []*stubWaveRebasePlan, fallbacks []bool, combinedDocs map[string][]byte) {
+		t.Helper()
+		db, backend, owner := openCOWCombinerFixture(t, "", true, backenddb.DurabilityWALOnRelaxed, 4, 0)
+		defer func() {
+			_ = db.Close()
+			_ = backend.Close()
+		}()
+		c := db.cow
+		if err := c.ensureTxnJournal(); err != nil {
+			t.Fatal(err)
+		}
+		// Advance logicalSeq to 2 via a journaled write to an unrelated key so
+		// curVisibleSeq (2) > startSeq (1) for every member.
+		primaryNS := txnhistory.Namespace{
+			Kind:           txnhistory.CollectionNamespace,
+			Collection:     7,
+			Domain:         1,
+			Interpretation: 1,
+		}
+		testAppendJournalEffects(t, c.journal, 2, []txnhistory.Effect{
+			{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: []byte("unrelated")},
+		})
+		c.writerMu.Lock()
+		c.cut.logicalSeq = 2
+		// Attach a non-nil NativeSemanticState on the cut so Step A enters the loop.
+		oldSem := c.cut.semanticRootSet
+		c.cut.semanticRootSet = newTestSemanticState(nil)
+		defer func() {
+			c.writerMu.Lock()
+			c.cut.semanticRootSet = oldSem
+			c.writerMu.Unlock()
+		}()
+
+		combinedDocs = make(map[string][]byte)
+		group := make([]*cowCombinerReq, len(members))
+		stubs = make([]*stubWaveRebasePlan, len(members))
+		for i, m := range members {
+			key := append([]byte(nil), m.key...)
+			stub := &stubWaveRebasePlan{
+				inc:        m.ns.Collection,
+				key:        key,
+				stagedDoc:  m.stagedDoc,
+				liveDoc:    m.liveDoc,
+				rebasedDoc: m.rebased,
+				rebasable:  m.rebasable,
+				onCombine: func(finalDoc func(uint64, []byte) ([]byte, bool)) {
+					if finalDoc != nil {
+						for _, mm := range members {
+							if doc, ok := finalDoc(mm.ns.Collection, mm.key); ok {
+								combinedDocs[string(mm.key)] = append([]byte(nil), doc...)
+							}
+						}
+					}
+				},
+			}
+			stubs[i] = stub
+			b := db.NewBatch()
+			defer b.Close()
+			if err := b.AuthorizeCOWAppend(owner); err != nil {
+				c.writerMu.Unlock()
+				t.Fatal(err)
+			}
+			eff := txnhistory.Effect{Namespace: m.ns, Kind: txnhistory.PointEffect, Key: key}
+			b.cowState.native = &cowNativeOwner{
+				plan: &backenddb.NativePreparedPublication{
+					StartSequence: 1,
+					Dependencies:  []txnhistory.Dependency{eff},
+					Effects:       []txnhistory.Effect{eff},
+					Reprepare:     stub,
+				},
+			}
+			req := &cowCombinerReq{
+				isNative:  true,
+				b:         b,
+				nativeReq: &cowNativeCommandWALRequest{intent: &backenddb.CommandWALIntent{}},
+				done:      make(chan struct{}, 1),
+			}
+			group[i] = req
+		}
+		// executeNativeCOWFlatCombinerGroup expects writerMu held and releases it.
+		db.executeNativeCOWFlatCombinerGroup(group)
+		fallbacks = make([]bool, len(group))
+		for i, r := range group {
+			fallbacks[i] = r.fallbackStandalone
+		}
+		return stubs, fallbacks, combinedDocs
+	}
+
+	primaryNS := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 7, Domain: 1, Interpretation: 1}
+	nonStandardNS := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 7, Domain: 2, Interpretation: 1}
+
+	t.Run("standard primaryNS cold key skips lookup+rebase and publishes stagedDoc", func(t *testing.T) {
+		staged := []byte(`{"balance":11}`)
+		stubs, fallbacks, docs := runWave(t, []memberSpec{
+			{ns: primaryNS, key: []byte("cold-k"), stagedDoc: staged, liveDoc: []byte(`{"balance":99}`), rebased: []byte(`{"balance":100}`), rebasable: true},
+			{ns: primaryNS, key: []byte("cold-k"), stagedDoc: []byte(`{"balance":12}`), liveDoc: []byte(`{"balance":99}`), rebased: []byte(`{"balance":12}`), rebasable: true},
+		})
+		if stubs[0].lookupCalls.Load() != 0 || stubs[0].rebaseCalls.Load() != 0 {
+			t.Fatalf("member 0 cold key should skip lookup+rebase, got lookup=%d rebase=%d", stubs[0].lookupCalls.Load(), stubs[0].rebaseCalls.Load())
+		}
+		if !bytes.Equal(stubs[1].lastBaseDoc, staged) {
+			t.Fatalf("member 1 should rebase off member 0 stagedDoc=%q, got %q", staged, stubs[1].lastBaseDoc)
+		}
+		if !bytes.Equal(docs["cold-k"], []byte(`{"balance":12}`)) {
+			t.Fatalf("finalDoc(cold-k)=%q, want %q", docs["cold-k"], `{"balance":12}`)
+		}
+		if !fallbacks[0] || !fallbacks[1] {
+			t.Fatalf("expected stub stop-after-step-A fallback, got %v", fallbacks)
+		}
+	})
+
+	t.Run("non-standard namespace fails closed to lookup+rebase", func(t *testing.T) {
+		stubs, _, _ := runWave(t, []memberSpec{
+			{ns: nonStandardNS, key: []byte("cold-k"), stagedDoc: []byte(`{"balance":11}`), liveDoc: []byte(`{"balance":50}`), rebased: []byte(`{"balance":51}`), rebasable: true},
+			{ns: nonStandardNS, key: []byte("cold-k"), stagedDoc: []byte(`{"balance":12}`), liveDoc: []byte(`{"balance":50}`), rebased: []byte(`{"balance":52}`), rebasable: true},
+		})
+		if stubs[0].lookupCalls.Load() != 1 || stubs[0].rebaseCalls.Load() != 1 {
+			t.Fatalf("non-standard namespace must fail closed to lookup+rebase, got lookup=%d rebase=%d", stubs[0].lookupCalls.Load(), stubs[0].rebaseCalls.Load())
+		}
+	})
+
+	t.Run("non-rebase write followed by rebase write conflicts under merged pointFlags", func(t *testing.T) {
+		stubs, fallbacks, _ := runWave(t, []memberSpec{
+			{ns: primaryNS, key: []byte("same-k"), stagedDoc: []byte(`{"balance":10}`), liveDoc: []byte(`{"balance":10}`), rebased: []byte(`{"balance":10}`), rebasable: false},
+			{ns: primaryNS, key: []byte("same-k"), stagedDoc: []byte(`{"balance":11}`), liveDoc: []byte(`{"balance":10}`), rebased: []byte(`{"balance":11}`), rebasable: true},
+		})
+		if !fallbacks[0] || !fallbacks[1] {
+			t.Fatalf("expected conflict fallback, got %v", fallbacks)
+		}
+		if stubs[0].inspectCalls.Load() != 1 || stubs[1].inspectCalls.Load() != 0 {
+			t.Fatalf("expected member 0 accepted and member 1 rejected at pointFlags conflict check, got inspect=[%d,%d]", stubs[0].inspectCalls.Load(), stubs[1].inspectCalls.Load())
+		}
+		if stubs[1].lookupCalls.Load() != 0 || stubs[1].rebaseCalls.Load() != 0 {
+			t.Fatalf("conflicting rebase member should be rejected before inspect, got lookup=%d rebase=%d", stubs[1].lookupCalls.Load(), stubs[1].rebaseCalls.Load())
+		}
+	})
+
+	t.Run("rebase write followed by non-rebase write conflicts under merged pointFlags", func(t *testing.T) {
+		stubs, fallbacks, _ := runWave(t, []memberSpec{
+			{ns: primaryNS, key: []byte("same-k"), stagedDoc: []byte(`{"balance":11}`), liveDoc: []byte(`{"balance":10}`), rebased: []byte(`{"balance":11}`), rebasable: true},
+			{ns: primaryNS, key: []byte("same-k"), stagedDoc: []byte(`{"balance":10}`), liveDoc: []byte(`{"balance":10}`), rebased: []byte(`{"balance":10}`), rebasable: false},
+		})
+		if !fallbacks[0] || !fallbacks[1] {
+			t.Fatalf("expected conflict fallback, got %v", fallbacks)
+		}
+		if stubs[0].inspectCalls.Load() != 1 || stubs[1].inspectCalls.Load() != 0 {
+			t.Fatalf("expected member 0 accepted and member 1 rejected at pointFlags conflict check, got inspect=[%d,%d]", stubs[0].inspectCalls.Load(), stubs[1].inspectCalls.Load())
+		}
+		if stubs[1].lookupCalls.Load() != 0 || stubs[1].rebaseCalls.Load() != 0 {
+			t.Fatalf("conflicting non-rebase member should be rejected before inspect, got lookup=%d rebase=%d", stubs[1].lookupCalls.Load(), stubs[1].rebaseCalls.Load())
+		}
+	})
 }

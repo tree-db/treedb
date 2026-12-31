@@ -769,12 +769,19 @@ func TestNativeWaveSameKeyRebase_BatchAttemptReleaseAndCleanup(t *testing.T) {
 	beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
 
 	var releaseCount, cleanupCount atomic.Int64
+	var commitFnRan [workers]atomic.Bool
 	ids := [][]byte{[]byte("acct-1")}
-	incFn := func(_ int, doc []byte) ([]byte, bool, error) {
-		return rebaseAddDelta(1, 0, errors.New("unexpected underflow"))(doc)
+	addOne := rebaseAddDelta(1, 0, errors.New("unexpected underflow"))
+	applyFn := func(_ int, doc []byte) ([]byte, bool, error) {
+		return addOne(doc)
 	}
 	txns := make([]*Transaction, workers)
 	for i := 0; i < workers; i++ {
+		txIdx := i
+		commitFn := func(_ int, doc []byte) ([]byte, bool, error) {
+			commitFnRan[txIdx].Store(true)
+			return addOne(doc)
+		}
 		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 		if err != nil {
 			t.Fatalf("begin tx %d: %v", i, err)
@@ -782,8 +789,8 @@ func TestNativeWaveSameKeyRebase_BatchAttemptReleaseAndCleanup(t *testing.T) {
 		if _, err := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
 			"accounts",
 			ids,
-			incFn,
-			incFn,
+			applyFn,
+			commitFn,
 			func() { releaseCount.Add(1) },
 			func() { cleanupCount.Add(1) },
 		); err != nil {
@@ -814,8 +821,14 @@ func TestNativeWaveSameKeyRebase_BatchAttemptReleaseAndCleanup(t *testing.T) {
 	if got := mustGetRebaseBalance(t, col, "acct-1"); got != initialBal+workers {
 		t.Fatalf("acct-1 balance=%d, want %d", got, initialBal+workers)
 	}
-	if releaseCount.Load() < workers {
-		t.Fatalf("releaseCount=%d, want >= %d", releaseCount.Load(), workers)
+	var commitFnTxCount int64
+	for i := range commitFnRan {
+		if commitFnRan[i].Load() {
+			commitFnTxCount++
+		}
+	}
+	if releaseCount.Load() < commitFnTxCount {
+		t.Fatalf("releaseCount=%d, want >= commitFnTxCount=%d", releaseCount.Load(), commitFnTxCount)
 	}
 	if cleanupCount.Load() < workers {
 		t.Fatalf("cleanupCount=%d, want >= %d", cleanupCount.Load(), workers)
@@ -823,8 +836,8 @@ func TestNativeWaveSameKeyRebase_BatchAttemptReleaseAndCleanup(t *testing.T) {
 	after := pubDB.Stats()
 	groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
 	coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
-	t.Logf("batch attempt-release wave stats: groups=%d coalesced=%d releases=%d cleanups=%d",
-		groupsDelta, coalescedDelta, releaseCount.Load(), cleanupCount.Load())
+	t.Logf("batch attempt-release wave stats: groups=%d coalesced=%d commitFnTx=%d releases=%d cleanups=%d",
+		groupsDelta, coalescedDelta, commitFnTxCount, releaseCount.Load(), cleanupCount.Load())
 	if groupsDelta == 0 || coalescedDelta == 0 {
 		t.Fatalf("expected multi-row batch wave coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)
 	}
@@ -854,12 +867,19 @@ func TestNativeWaveSameKeyRebase_MultiTableUpdateAndInsert(t *testing.T) {
 	beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
 
 	var releaseCount, cleanupCount atomic.Int64
+	var commitFnRan [workers]atomic.Bool
 	ids := [][]byte{[]byte("acct-1")}
-	incFn := func(_ int, doc []byte) ([]byte, bool, error) {
-		return rebaseAddDelta(delta, 0, errors.New("unexpected underflow"))(doc)
+	addDelta := rebaseAddDelta(delta, 0, errors.New("unexpected underflow"))
+	applyFn := func(_ int, doc []byte) ([]byte, bool, error) {
+		return addDelta(doc)
 	}
 	txns := make([]*Transaction, workers)
 	for i := 0; i < workers; i++ {
+		txIdx := i
+		commitFn := func(_ int, doc []byte) ([]byte, bool, error) {
+			commitFnRan[txIdx].Store(true)
+			return addDelta(doc)
+		}
 		tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 		if bErr != nil {
 			t.Fatalf("begin tx %d: %v", i, bErr)
@@ -867,8 +887,8 @@ func TestNativeWaveSameKeyRebase_MultiTableUpdateAndInsert(t *testing.T) {
 		if _, sErr := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
 			"accounts",
 			ids,
-			incFn,
-			incFn,
+			applyFn,
+			commitFn,
 			func() { releaseCount.Add(1) },
 			func() { cleanupCount.Add(1) },
 		); sErr != nil {
@@ -914,13 +934,21 @@ func TestNativeWaveSameKeyRebase_MultiTableUpdateAndInsert(t *testing.T) {
 		}
 		wantTransfers[id] = delta
 	}
-	if releaseCount.Load() < workers || cleanupCount.Load() < workers {
-		t.Fatalf("callbacks missed: releases=%d cleanups=%d, want >= %d", releaseCount.Load(), cleanupCount.Load(), workers)
+	var commitFnTxCount int64
+	for i := range commitFnRan {
+		if commitFnRan[i].Load() {
+			commitFnTxCount++
+		}
+	}
+	if releaseCount.Load() < commitFnTxCount || cleanupCount.Load() < workers {
+		t.Fatalf("callbacks missed: commitFnTx=%d releases=%d cleanups=%d, want releases>=commitFnTx and cleanups>=%d",
+			commitFnTxCount, releaseCount.Load(), cleanupCount.Load(), workers)
 	}
 	after := pubDB.Stats()
 	groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
 	coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
-	t.Logf("multi-table UPDATE+INSERT wave stats: groups=%d coalesced=%d", groupsDelta, coalescedDelta)
+	t.Logf("multi-table UPDATE+INSERT wave stats: groups=%d coalesced=%d commitFnTx=%d releases=%d cleanups=%d",
+		groupsDelta, coalescedDelta, commitFnTxCount, releaseCount.Load(), cleanupCount.Load())
 	if groupsDelta == 0 || coalescedDelta == 0 {
 		t.Fatalf("expected multi-table UPDATE+INSERT wave coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)
 	}

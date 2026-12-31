@@ -1348,4 +1348,49 @@ func TestReadCommandWALV2PhysicalFramesFixedWALMixedVsPureRelaxed(t *testing.T) 
 			t.Fatalf("stream with corrupt StoreID record err=%v, want commitlog.ErrCorrupt", err)
 		}
 	})
+
+	t.Run("incomplete_relaxed_with_covered_relaxed_vs_durable_successor", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			succClass commitlog.CommandDurabilityClass
+			wantErr   bool
+		}{
+			{"relaxed_successor_repaired", commitlog.CommandDurabilityRelaxed, false},
+			{"durable_successor_rejected", commitlog.CommandDurabilityDurable, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				segments, seg1Path := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, tc.succClass, false)
+				// Make extent 0 (LSN 1) a torn incomplete relaxed frame (corrupt tail byte
+				// + zero footer) while leaving extent 1 (LSN 2) completely intact.
+				raw, err := os.ReadFile(seg1Path)
+				if err != nil {
+					t.Fatalf("ReadFile(seg1): %v", err)
+				}
+				ext0Len := int64(binary.LittleEndian.Uint64(raw[4096+40 : 4096+48]))
+				ext0End := int64(binary.LittleEndian.Uint64(raw[4096+48 : 4096+56]))
+				raw[4096+96+ext0Len-8] ^= 0xff
+				clear(raw[ext0End-96 : ext0End])
+				if err := os.WriteFile(seg1Path, raw, 0o600); err != nil {
+					t.Fatalf("WriteFile(seg1): %v", err)
+				}
+				segments, err = listSegmentsInDirWithDeferCorruptCommandSize(filepath.Dir(seg1Path), true)
+				if err != nil {
+					t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+				}
+				_, repairs, err := readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+				if tc.wantErr {
+					if !errors.Is(err, commitlog.ErrCorrupt) {
+						t.Fatalf("incomplete relaxed + durable successor err=%v, want commitlog.ErrCorrupt", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("incomplete relaxed + covered relaxed successor err=%v, want nil", err)
+				}
+				if len(repairs) != 1 || repairs[0].Path != seg1Path || repairs[0].CompleteEnd != 0 {
+					t.Fatalf("repairs=%+v want [{Path:%s CompleteEnd:0}]", repairs, seg1Path)
+				}
+			})
+		}
+	})
 }

@@ -1361,7 +1361,7 @@ func InspectFixedWALLeadingFrames(path string, maxFrameBytes int64) (FixedWALLea
 			if summary.HasNonRelaxedFrame {
 				return summary, nil
 			}
-			if !summary.Inconclusive {
+			if !summary.Inconclusive && (info.Size() == capacity || allZeroBytes(probe[:])) {
 				sawCleanEnd = true
 			}
 			break

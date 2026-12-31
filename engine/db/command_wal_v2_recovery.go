@@ -193,12 +193,41 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 							_ = reader.Close()
 							return nil, nil, lsnErr
 						}
-						// Ensure the incomplete fixed-WAL frame is strictly terminal
-						// with no surviving successor extents in this segment (including
-						// beyond any TDBWAL4 zero/stale gap) before scheduling truncation.
-						if _, nextErr := reader.ReadCommandFrameV2(); !errors.Is(nextErr, io.EOF) {
-							_ = reader.Close()
-							return nil, nil, commitlog.ErrCorrupt
+						// Scan remaining frames after the incomplete relaxed frame so a
+						// recoverable covered pure-relaxed segment with intact relaxed
+						// successors is still repaired from start, while any durable,
+						// uncovered, non-monotone, or corrupt successor fails closed.
+						for {
+							nextEnv, nextErr := reader.ReadCommandFrameV2()
+							if errors.Is(nextErr, io.EOF) {
+								break
+							}
+							var nextPartial *commitlog.CommandWALIncompleteFrame
+							if errors.As(nextErr, &nextPartial) {
+								if nextPartial.Envelope.DurabilityClass != commitlog.CommandDurabilityRelaxed ||
+									nextPartial.Envelope.LSN > appliedLSN {
+									_ = reader.Close()
+									return nil, nil, commitlog.ErrCorrupt
+								}
+								if lsnErr := acceptPhysicalLSN(nextPartial.Envelope.LSN); lsnErr != nil {
+									_ = reader.Close()
+									return nil, nil, lsnErr
+								}
+								continue
+							}
+							if nextErr != nil {
+								_ = reader.Close()
+								return nil, nil, commitlog.ErrCorrupt
+							}
+							if nextEnv.DurabilityClass != commitlog.CommandDurabilityRelaxed ||
+								nextEnv.LSN > appliedLSN {
+								_ = reader.Close()
+								return nil, nil, commitlog.ErrCorrupt
+							}
+							if lsnErr := acceptPhysicalLSN(nextEnv.LSN); lsnErr != nil {
+								_ = reader.Close()
+								return nil, nil, lsnErr
+							}
 						}
 						if valErr := commitlog.ValidateNoCurrentIdentityWitnessBeyondLogicalEnd(segment.path); valErr != nil {
 							_ = reader.Close()

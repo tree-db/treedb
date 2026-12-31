@@ -430,7 +430,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 		genSummaryPrunedParts int64
 		genSummaryPrunedGran  int64
 	)
-	if len(nonStringZonePreds) > 0 && readIntegrity != ColumnAssetReadIntegrityVerify {
+	if len(opts.ZonePredicates) > 0 && readIntegrity != ColumnAssetReadIntegrityVerify {
 		gs, hasGS, gsErr := loadColumnGenerationSummaryForView(view)
 		if gsErr != nil {
 			return ColumnarDictTopKFreqResult{}, gsErr
@@ -442,7 +442,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 			surviving := tasks[:0]
 			for _, task := range tasks {
 				partSum, ok := gs.partByRef(task.typedRef.Ref)
-				if ok && partSum.HasIntStats && !columnGenerationPartSummaryMatchesNonStringZone(gs, partSum, fieldByName, opts.ZonePredicates) {
+				if ok && (partSum.HasIntStats || partSum.HasStrStats) && !columnGenerationPartSummaryMatchesZone(gs, partSum, fieldByName, opts.ZonePredicates) {
 					genSummaryPrunedParts++
 					genSummaryPrunedGran += int64(partSum.Granules)
 					continue

@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,11 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/txnhistory"
 )
 
 func w28StatU64(stats map[string]string, key string) uint64 {
@@ -1132,4 +1138,146 @@ func BenchmarkHotKeyRebase_C32(b *testing.B) {
 		opts.Durability = treedb.DurabilityWALOnRelaxed
 		runBenchmarkHotKeyRebaseC32(b, opts)
 	})
+}
+
+func TestWaveRebasePlanIndex_LimitsDuplicatesAndLargeLookup(t *testing.T) {
+	const (
+		inc uint64 = 7
+		n          = 128
+	)
+	ns := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: inc, Domain: 1, Interpretation: 1}
+	mutations := make([]memtable.COWMutation, n)
+	entries := make([]nativeWaveRebaseEntry, n)
+	effects := make([]txnhistory.Effect, n+1)
+	deps := make([]txnhistory.Effect, n+1)
+	rebasedDocs := make([]backenddb.NativeWaveRebasedDoc, n)
+	for i := 0; i < n; i++ {
+		k := []byte(fmt.Sprintf("acct-%04d", i))
+		doc := []byte(fmt.Sprintf(`{"id":%d,"balance":1000}`, i))
+		nextDoc := []byte(fmt.Sprintf(`{"id":%d,"balance":%d}`, i, 100000+i+1))
+		mutations[i] = memtable.COWMutation{Key: k, Value: doc, Flags: node.FlagInline}
+		entries[i] = nativeWaveRebaseEntry{incarnation: inc, key: k, stagedDoc: doc}
+		effects[i] = txnhistory.Effect{Kind: txnhistory.PointEffect, Namespace: ns, Key: k}
+		deps[i] = txnhistory.Effect{Kind: txnhistory.PointEffect, Namespace: ns, Key: k}
+		rebasedDocs[i] = backenddb.NativeWaveRebasedDoc{Incarnation: inc, Key: k, Doc: nextDoc}
+	}
+	nonRebKey := []byte("acct-nonreb")
+	effects[n] = txnhistory.Effect{Kind: txnhistory.PointEffect, Namespace: ns, Key: nonRebKey}
+	deps[n] = txnhistory.Effect{Kind: txnhistory.PointEffect, Namespace: ns, Key: nonRebKey}
+
+	newBindings := func() []nativeJSONTxnBinding {
+		bs := make([]nativeJSONTxnBinding, 1)
+		bs[0].name = "accounts"
+		bs[0].incarnation = inc
+		bs[0].probe.meta = CollectionMeta{Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
+		bs[0].plan = &nativeJSONLogicalInsert{mutations: mutations}
+		return bs
+	}
+	members := []commitlog.CompositeMutationMember{{
+		Kind:          commitlog.CommandKindCollectionUpdateBatchByID,
+		Incarnation:   inc,
+		PayloadFormat: commitlog.PayloadFormatCollectionUpdateBatchByIDV1,
+	}}
+
+	// 1. Over the 4,096 combiner effect limit -> skips plan construction cleanly.
+	tooManyEffects := make([]txnhistory.Effect, nativeWaveRebaseMaxGroupEntries+1)
+	ntxOver := &NativeJSONTxn{
+		bindings:          newBindings(),
+		count:             1,
+		waveRebaseEntries: entries,
+		dependencies:      deps,
+	}
+	if plan := ntxOver.buildWaveRebasePlanLocked(tooManyEffects, members); plan != nil {
+		t.Fatalf("expected nil wave rebase plan when len(effects) > %d", nativeWaveRebaseMaxGroupEntries)
+	}
+
+	// 2. Duplicate (incarnation, key) in waveRebaseEntries -> fails closed (nil).
+	dupEntries := append(append([]nativeWaveRebaseEntry(nil), entries...), entries[0])
+	ntxDup := &NativeJSONTxn{
+		bindings:          newBindings(),
+		count:             1,
+		waveRebaseEntries: dupEntries,
+		dependencies:      deps,
+	}
+	if plan := ntxDup.buildWaveRebasePlanLocked(effects, members); plan != nil {
+		t.Fatalf("expected nil wave rebase plan on duplicate (incarnation, key)")
+	}
+
+	// 3. Large eligible batch (>8 keys) -> builds O(1) entryIndex and resolves flags/lookups accurately.
+	ntxOK := &NativeJSONTxn{
+		bindings:          newBindings(),
+		count:             1,
+		waveRebaseEntries: entries,
+		dependencies:      deps,
+	}
+	plan := ntxOK.buildWaveRebasePlanLocked(effects, members)
+	if plan == nil {
+		t.Fatalf("expected non-nil wave rebase plan for %d eligible keys", n)
+	}
+	if plan.entryIndex[0] == nil || len(plan.entryIndex[0]) != n {
+		t.Fatalf("entryIndex[0] len=%d, want %d", len(plan.entryIndex[0]), n)
+	}
+	for i := 0; i < n; i++ {
+		if !plan.effectFlags[i] || !plan.depFlags[i] {
+			t.Fatalf("expected effectFlags[%d] and depFlags[%d] true", i, i)
+		}
+	}
+	if plan.effectFlags[n] || plan.depFlags[n] {
+		t.Fatalf("expected non-rebasable trailing effect/dep flags false")
+	}
+	grp := &nativeJSONLogicalGroup{bindings: newBindings(), count: 1, custody: new(nativeMutationCustody), rebase: plan}
+	if got := grp.findWaveRebaseEntry(inc, entries[n-1].key); got == nil || !bytes.Equal(got.key, entries[n-1].key) {
+		t.Fatalf("findWaveRebaseEntry missed last key: %+v", got)
+	}
+	if got := grp.findWaveRebaseEntry(inc, nonRebKey); got != nil {
+		t.Fatalf("findWaveRebaseEntry unexpectedly matched non-rebasable key: %+v", got)
+	}
+
+	// 4. StageWaveRebasedIntent with >8 rebasedDocs rewrites every key accurately via O(1) index.
+	pubDB, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, t.TempDir()))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = pubDB.Close() }()
+	rawDB, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("native backend: %v", err)
+	}
+	wantDocs := make([]commitlog.CollectionDocument, n)
+	for i := 0; i < n; i++ {
+		wantDocs[i] = commitlog.CollectionDocument{ID: rebasedDocs[i].Key, Document: rebasedDocs[i].Doc}
+	}
+	wantPayload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload("accounts", wantDocs)
+	if err != nil {
+		t.Fatalf("encode want payload: %v", err)
+	}
+	origPayload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload("accounts", []commitlog.CollectionDocument{{ID: mutations[0].Key, Document: mutations[0].Value}})
+	if err != nil {
+		t.Fatalf("encode orig payload: %v", err)
+	}
+	intent, err := rawDB.NewTrustedCommandWALIntent(commitlog.CommandKindCollectionUpdateBatchByID, commitlog.CommandScopeCollection, commitlog.PayloadFormatCollectionUpdateBatchByIDV1, origPayload)
+	if err != nil {
+		t.Fatalf("new intent: %v", err)
+	}
+	defer intent.Release()
+	backup, changed, err := grp.StageWaveRebasedIntent(intent, rebasedDocs)
+	if err != nil || !changed {
+		t.Fatalf("StageWaveRebasedIntent changed=%v err=%v", changed, err)
+	}
+	if got := intent.PayloadBytes(); got != len(wantPayload) {
+		t.Fatalf("rebased payload bytes=%d, want %d", got, len(wantPayload))
+	}
+	intent.RestoreTrustedPayload(backup)
+	if got := intent.PayloadBytes(); got != len(origPayload) {
+		t.Fatalf("restored payload bytes=%d, want %d", got, len(origPayload))
+	}
+	// Verify a single missing/mismatched rebased doc changes length distinctly (all keys matched).
+	partialBackup, partialChanged, err := grp.StageWaveRebasedIntent(intent, rebasedDocs[:n-1])
+	if err != nil || !partialChanged {
+		t.Fatalf("StageWaveRebasedIntent(partial) changed=%v err=%v", partialChanged, err)
+	}
+	if got := intent.PayloadBytes(); got >= len(wantPayload) {
+		t.Fatalf("partial rebased payload bytes=%d, want < %d", got, len(wantPayload))
+	}
+	intent.RestoreTrustedPayload(partialBackup)
 }

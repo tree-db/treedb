@@ -5900,30 +5900,36 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		return err
 	}
 	trackReads := tx.shouldTrackReadsLocked()
-	readDst := tx.ensureHotScratchLocked().readBuf[:0]
+	allAbsentInRange := false
+	if sortedUnique && len(ids) >= 2 && st.staged.writesLen() == 0 && !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && len(st.lockedReadCache) == 0 && st.view != nil && st.view.nativeRead != nil {
+		allAbsentInRange = st.view.nativeRead.rangeAbsent(ids[0], ids[len(ids)-1])
+	}
 	// Pre-validate every key before mutating st.staged so a duplicate or
 	// existing-key failure leaves zero partial writes staged.
-	for _, id := range ids {
-		if w, ok := st.staged.getWriteBytes(id); ok {
-			if w.op == txnOpPut {
+	if !allAbsentInRange {
+		readDst := tx.ensureHotScratchLocked().readBuf[:0]
+		for _, id := range ids {
+			if w, ok := st.staged.getWriteBytes(id); ok {
+				if w.op == txnOpPut {
+					if trackReads {
+						tx.recordReadLocked(st, id)
+					}
+					return ErrDocumentExists
+				}
+				// Staged delete: absent in transaction view; snapshot baseline
+				// was already captured when the delete was staged.
+				continue
+			}
+			_, found, err := tx.readFromViewLocked(st, id, readDst)
+			if err != nil {
+				return err
+			}
+			if found {
 				if trackReads {
 					tx.recordReadLocked(st, id)
 				}
 				return ErrDocumentExists
 			}
-			// Staged delete: absent in transaction view; snapshot baseline
-			// was already captured when the delete was staged.
-			continue
-		}
-		_, found, err := tx.readFromViewLocked(st, id, readDst)
-		if err != nil {
-			return err
-		}
-		if found {
-			if trackReads {
-				tx.recordReadLocked(st, id)
-			}
-			return ErrDocumentExists
 		}
 	}
 	initCap := tx.stagedWriteHintLocked(st.name, len(ids))
@@ -7018,7 +7024,7 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexed(
 	applyFn, commitFn TxnReadCommittedRebaseBatchFunc,
 	onCommitCleanup func(),
 ) (matched int, err error) {
-	return tx.stageReadCommittedRebaseBatchIndexed(collectionName, ids, applyFn, commitFn, nil, onCommitCleanup)
+	return tx.stageReadCommittedRebaseBatchIndexed(collectionName, ids, nil, applyFn, commitFn, nil, onCommitCleanup)
 }
 
 // StageReadCommittedRebaseBatchIndexedWithAttemptRelease behaves like
@@ -7034,12 +7040,36 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
 	applyFn, commitFn TxnReadCommittedRebaseBatchFunc,
 	onRebaseResolved, onCommitCleanup func(),
 ) (matched int, err error) {
-	return tx.stageReadCommittedRebaseBatchIndexed(collectionName, ids, applyFn, commitFn, onRebaseResolved, onCommitCleanup)
+	return tx.stageReadCommittedRebaseBatchIndexed(collectionName, ids, nil, applyFn, commitFn, onRebaseResolved, onCommitCleanup)
+}
+
+// StageReadCommittedRebaseBatchIndexedWithPreloadedDocs behaves like
+// StageReadCommittedRebaseBatchIndexedWithAttemptRelease and additionally
+// accepts optional preloaded view documents aligned with ids. For each row
+// without a prior staged write, a non-empty preloadedDocs[i] is used directly
+// as the current view document when len(preloadedDocs) == len(ids),
+// st.view != nil, no staged DDL/schema alteration is active, and no FOR UPDATE
+// locked-read cache exists for the collection; otherwise the row falls back to
+// reading from the transaction view.
+//
+// Matching the RecordLockedReadDoc contract, callers MUST only supply bytes
+// read from tx's current pinned view for (collectionName, ids[i]) (for example
+// via VisitSortedBatch in the same transaction with no intervening write or DDL
+// on that key). Callers that cannot guarantee provenance must pass nil or use
+// StageReadCommittedRebaseBatchIndexedWithAttemptRelease. Input slices in
+// preloadedDocs are never retained past return.
+func (tx *Transaction) StageReadCommittedRebaseBatchIndexedWithPreloadedDocs(
+	collectionName string,
+	ids, preloadedDocs [][]byte,
+	applyFn, commitFn TxnReadCommittedRebaseBatchFunc,
+	onRebaseResolved, onCommitCleanup func(),
+) (matched int, err error) {
+	return tx.stageReadCommittedRebaseBatchIndexed(collectionName, ids, preloadedDocs, applyFn, commitFn, onRebaseResolved, onCommitCleanup)
 }
 
 func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 	collectionName string,
-	ids [][]byte,
+	ids, preloadedDocs [][]byte,
 	applyFn, commitFn TxnReadCommittedRebaseBatchFunc,
 	onRebaseResolved, onCommitCleanup func(),
 ) (matched int, err error) {
@@ -7085,6 +7115,7 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 	}
 	trackReads := tx.shouldTrackReadsLocked()
 	colOrdinary := st.stagedCreated || st.stagedDropped || st.schemaAltered
+	allowPreloaded := len(preloadedDocs) == len(ids) && !colOrdinary && len(st.lockedReadCache) == 0 && st.view != nil
 
 	var (
 		readScratch  []byte
@@ -7172,17 +7203,21 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 			}
 		}
 		if !hasPrev {
-			doc, found, readErr := tx.readFromViewLocked(st, id, readScratch[:0])
-			if readErr != nil {
-				return matched, readErr
+			if allowPreloaded && len(preloadedDocs[i]) > 0 {
+				current = preloadedDocs[i]
+			} else {
+				doc, found, readErr := tx.readFromViewLocked(st, id, readScratch[:0])
+				if readErr != nil {
+					return matched, readErr
+				}
+				if cap(doc) <= txnInsertBatchDocChunkBytes {
+					readScratch = doc[:0]
+				}
+				if !found {
+					continue
+				}
+				current = doc
 			}
-			if cap(doc) <= txnInsertBatchDocChunkBytes {
-				readScratch = doc[:0]
-			}
-			if !found {
-				continue
-			}
-			current = doc
 		}
 		newDoc, chg, cbErr := applyFn(i, current)
 		if cbErr != nil {

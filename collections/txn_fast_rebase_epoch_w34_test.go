@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 )
@@ -26,7 +27,6 @@ func TestW34_P1_FastRebaseCommitEpochAndForUpdateMutualExclusion(t *testing.T) {
 		}
 	}
 
-	// Force row-lock table initialization via a probe tx so we can inspect counters after.
 	probeTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 	if err != nil {
 		t.Fatalf("probe begin: %v", err)
@@ -37,9 +37,6 @@ func TestW34_P1_FastRebaseCommitEpochAndForUpdateMutualExclusion(t *testing.T) {
 		t.Fatal("expected non-nil row lock table")
 	}
 
-	// 1. Concurrent pure RC rebase commits with zero FOR UPDATE locks MUST stay
-	// on the fast epoch path (zero per-key row locks inserted into shards) and
-	// conserve total balances exactly.
 	var (
 		wg          sync.WaitGroup
 		errCount    atomic.Int64
@@ -87,8 +84,6 @@ func TestW34_P1_FastRebaseCommitEpochAndForUpdateMutualExclusion(t *testing.T) {
 		}(w)
 	}
 
-	// 2. Concurrently interleave FOR UPDATE LockKey transactions to exercise
-	// ensureNonRebaseRowLockFenceLocked drain and strict mutual exclusion.
 	for u := 0; u < 2; u++ {
 		wg.Add(1)
 		go func(uid int) {
@@ -180,7 +175,6 @@ func TestW34_P1_FastRebaseCommitEpochVsBatchForUpdateRefresh(t *testing.T) {
 		batchLocked atomic.Int64
 	)
 
-	// Fast-epoch RC rebase writers hammering all 8 accounts continuously.
 	for w := 0; w < 6; w++ {
 		wg.Add(1)
 		go func(wid int) {
@@ -221,10 +215,6 @@ func TestW34_P1_FastRebaseCommitEpochVsBatchForUpdateRefresh(t *testing.T) {
 		}(w)
 	}
 
-	// Concurrent SELECT ... FOR UPDATE batch lockers via LockKeysForReadCommittedRefreshBatch
-	// updating the locked keys directly (exact pattern of 1M overdraft fallback path).
-	// Without ensureNonRebaseRowLockFenceLocked before the batch loop, fast-epoch rebase
-	// commits race with the locked update and trigger spurious ErrTxnConflict (40001).
 	for u := 0; u < 2; u++ {
 		wg.Add(1)
 		go func(uid int) {
@@ -320,7 +310,6 @@ func TestW34_P1_FastRebaseCommitEpochVsBatchForUpdateRefresh(t *testing.T) {
 }
 
 func TestW34_P1_FastRebaseDrainCancelAbortAndCloseNoLeaks(t *testing.T) {
-	// 1. prepareRebaseDrainWait must decrement rebaseDrainWaiters when returning (nil, false).
 	t.Run("PrepareDrainInactiveNoLeak", func(t *testing.T) {
 		tbl := &txnRowLockTable{}
 		ch, active := tbl.prepareRebaseDrainWait()
@@ -342,9 +331,13 @@ func TestW34_P1_FastRebaseDrainCancelAbortAndCloseNoLeaks(t *testing.T) {
 		}
 	})
 
-	// 2. Context cancellation during drain releases nonRebaseHolders and rebaseDrainWaiters.
 	t.Run("ContextCancelDuringDrain", func(t *testing.T) {
 		mgr, _ := w22_3_openNativeManager(t, "accounts")
+		holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("holder begin: %v", err)
+		}
+		defer holder.Abort()
 		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 		if err != nil {
 			t.Fatalf("begin: %v", err)
@@ -353,16 +346,16 @@ func TestW34_P1_FastRebaseDrainCancelAbortAndCloseNoLeaks(t *testing.T) {
 
 		tbl := tx.getRowLockTable()
 		const stripe uint8 = 3
-		if !tbl.tryEnterFastRebaseCommit(stripe) {
+		if !tbl.tryEnterFastRebaseCommit(stripe, holder, []txnKeyID{{collection: "accounts", docID: "k1"}}) {
 			t.Fatal("expected fast rebase commit entry to succeed")
 		}
-		defer tbl.leaveFastRebaseCommit(stripe)
+		defer tbl.leaveFastRebaseCommit(stripe, holder)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 		defer cancel()
 
 		tx.mu.Lock()
-		err = tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl)
+		err = tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl, false)
 		tx.mu.Unlock()
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err=%v want context.DeadlineExceeded", err)
@@ -373,14 +366,18 @@ func TestW34_P1_FastRebaseDrainCancelAbortAndCloseNoLeaks(t *testing.T) {
 		if got := tbl.rebaseDrainWaiters.Load(); got != 0 {
 			t.Fatalf("leaked rebaseDrainWaiters=%d want 0", got)
 		}
-		if tx.holdsNonRebaseFence {
-			t.Fatal("expected holdsNonRebaseFence=false after cancel")
+		if tx.holdsNonRebaseFence || tx.nonRebaseFenceDrained || tx.nonRebaseFenceWaiters != 0 {
+			t.Fatalf("leaked fence state: holds=%v drained=%v waiters=%d", tx.holdsNonRebaseFence, tx.nonRebaseFenceDrained, tx.nonRebaseFenceWaiters)
 		}
 	})
 
-	// 3. Concurrent tx.Abort() during drain returns ErrTxnClosed with zero counter leaks.
 	t.Run("AbortDuringDrain", func(t *testing.T) {
 		mgr, _ := w22_3_openNativeManager(t, "accounts")
+		holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("holder begin: %v", err)
+		}
+		defer holder.Abort()
 		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 		if err != nil {
 			t.Fatalf("begin: %v", err)
@@ -388,15 +385,15 @@ func TestW34_P1_FastRebaseDrainCancelAbortAndCloseNoLeaks(t *testing.T) {
 
 		tbl := tx.getRowLockTable()
 		const stripe uint8 = 5
-		if !tbl.tryEnterFastRebaseCommit(stripe) {
+		if !tbl.tryEnterFastRebaseCommit(stripe, holder, []txnKeyID{{collection: "accounts", docID: "k1"}}) {
 			t.Fatal("expected fast rebase commit entry to succeed")
 		}
-		defer tbl.leaveFastRebaseCommit(stripe)
+		defer tbl.leaveFastRebaseCommit(stripe, holder)
 
 		errCh := make(chan error, 1)
 		go func() {
 			tx.mu.Lock()
-			e := tx.ensureNonRebaseRowLockFenceLocked(context.Background(), tbl)
+			e := tx.ensureNonRebaseRowLockFenceLocked(context.Background(), tbl, false)
 			tx.mu.Unlock()
 			errCh <- e
 		}()
@@ -422,9 +419,13 @@ func TestW34_P1_FastRebaseDrainCancelAbortAndCloseNoLeaks(t *testing.T) {
 		}
 	})
 
-	// 4. Manager.Close() / wakeAllAndClear() during drain wakes waiters with backenddb.ErrClosed and zero leaks.
 	t.Run("CloseDuringDrain", func(t *testing.T) {
 		mgr, _ := w22_3_openNativeManager(t, "accounts")
+		holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("holder begin: %v", err)
+		}
+		defer holder.Abort()
 		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 		if err != nil {
 			t.Fatalf("begin: %v", err)
@@ -433,15 +434,15 @@ func TestW34_P1_FastRebaseDrainCancelAbortAndCloseNoLeaks(t *testing.T) {
 
 		tbl := tx.getRowLockTable()
 		const stripe uint8 = 7
-		if !tbl.tryEnterFastRebaseCommit(stripe) {
+		if !tbl.tryEnterFastRebaseCommit(stripe, holder, []txnKeyID{{collection: "accounts", docID: "k1"}}) {
 			t.Fatal("expected fast rebase commit entry to succeed")
 		}
-		defer tbl.leaveFastRebaseCommit(stripe)
+		defer tbl.leaveFastRebaseCommit(stripe, holder)
 
 		errCh := make(chan error, 1)
 		go func() {
 			tx.mu.Lock()
-			e := tx.ensureNonRebaseRowLockFenceLocked(context.Background(), tbl)
+			e := tx.ensureNonRebaseRowLockFenceLocked(context.Background(), tbl, false)
 			tx.mu.Unlock()
 			errCh <- e
 		}()
@@ -467,4 +468,359 @@ func TestW34_P1_FastRebaseDrainCancelAbortAndCloseNoLeaks(t *testing.T) {
 			t.Fatalf("leaked rebaseDrainWaiters=%d want 0", got)
 		}
 	})
+}
+
+func TestW34_P1_FastRebaseEpochNoWaitAndSkipLockedKeyAware(t *testing.T) {
+	if sz := unsafe.Sizeof(txnFastRebaseStripe{}); sz != 64 {
+		t.Fatalf("unsafe.Sizeof(txnFastRebaseStripe{}) = %d, want 64", sz)
+	}
+	mgr, col := w22_3_openNativeManager(t, "accounts")
+	for _, id := range []string{"0001", "0002", "0003", "0004", "0005", "0006", "0007"} {
+		if _, err := col.Insert([]byte(id), []byte(`{"balance":100}`)); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+
+	holder1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("holder1 begin: %v", err)
+	}
+	defer holder1.Abort()
+	holder2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("holder2 begin: %v", err)
+	}
+	defer holder2.Abort()
+
+	tbl := holder1.getRowLockTable()
+	// Use >4 keys on holder1 to exercise extra slice path, and collide holder2 on the same stripe.
+	const stripe uint8 = 11
+	keys1 := []txnKeyID{
+		{collection: "accounts", docID: "0001"},
+		{collection: "accounts", docID: "0002"},
+		{collection: "accounts", docID: "0003"},
+		{collection: "accounts", docID: "0004"},
+		{collection: "accounts", docID: "0005"},
+	}
+	if !tbl.tryEnterFastRebaseCommit(stripe, holder1, keys1) {
+		t.Fatal("holder1 enter failed")
+	}
+	if !tbl.tryEnterFastRebaseCommit(stripe, holder2, []txnKeyID{{collection: "accounts", docID: "0006"}}) {
+		t.Fatal("holder2 enter failed")
+	}
+
+	// 1. Unrelated key "0007" succeeds immediately under NOWAIT and SKIP LOCKED
+	// for all three APIs without blocking on the active fast-epoch commits.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	t.Run("UnrelatedKeySucceedsNonBlocking", func(t *testing.T) {
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		acq, err := tx1.LockKey(ctx, "accounts", []byte("0007"), RowLockModeUpdate, true, false)
+		if err != nil || !acq {
+			t.Fatalf("LockKey NOWAIT unrelated: acq=%v err=%v", acq, err)
+		}
+		_ = tx1.Abort()
+
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		acq, _, _, _, err = tx2.LockKeyForReadCommittedRefresh(ctx, "accounts", []byte("0007"), RowLockModeUpdate, false, true)
+		if err != nil || !acq {
+			t.Fatalf("Refresh SKIP LOCKED unrelated: acq=%v err=%v", acq, err)
+		}
+		_ = tx2.Abort()
+	})
+
+	// 2. Conflicting keys (both inline "0001", overflow "0005", and collided-stripe "0006")
+	// return ErrLockNotAvailable under NOWAIT and release the fence cleanly.
+	t.Run("ConflictingKeyNoWaitReturnsErrLockNotAvailable", func(t *testing.T) {
+		for _, conflictID := range []string{"0001", "0005", "0006"} {
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			acq, err := tx.LockKey(ctx, "accounts", []byte(conflictID), RowLockModeUpdate, true, false)
+			if acq || !errors.Is(err, ErrLockNotAvailable) {
+				t.Fatalf("LockKey NOWAIT %s: acq=%v err=%v want ErrLockNotAvailable", conflictID, acq, err)
+			}
+			if got := tbl.nonRebaseHolders.Load(); got != 0 {
+				t.Fatalf("leaked nonRebaseHolders after NOWAIT %s: %d", conflictID, got)
+			}
+			_ = tx.Abort()
+
+			tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			acq, _, _, _, err = tx2.LockKeyForReadCommittedRefresh(ctx, "accounts", []byte(conflictID), RowLockModeUpdate, true, false)
+			if acq || !errors.Is(err, ErrLockNotAvailable) {
+				t.Fatalf("Refresh NOWAIT %s: acq=%v err=%v want ErrLockNotAvailable", conflictID, acq, err)
+			}
+			if got := tbl.nonRebaseHolders.Load(); got != 0 {
+				t.Fatalf("leaked nonRebaseHolders after Refresh NOWAIT %s: %d", conflictID, got)
+			}
+			_ = tx2.Abort()
+		}
+	})
+
+	// 3. Batch SKIP LOCKED returns exactly 1 entry per input row, skipping ONLY conflicting keys.
+	t.Run("BatchSkipLockedAndNoWait", func(t *testing.T) {
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		ids := [][]byte{[]byte("0001"), []byte("0005"), []byte("0006"), []byte("0007")}
+		entries, _, err := tx.LockKeysForReadCommittedRefreshBatch(ctx, "accounts", ids, RowLockModeUpdate, false, true, nil)
+		if err != nil {
+			t.Fatalf("batch skipLocked err=%v", err)
+		}
+		if len(entries) != 4 {
+			t.Fatalf("len(entries)=%d want 4", len(entries))
+		}
+		wantAcq := []bool{false, false, false, true}
+		for i, w := range wantAcq {
+			if entries[i].Acquired != w {
+				t.Fatalf("entry[%d] (%s) Acquired=%v want %v", i, entries[i].ID, entries[i].Acquired, w)
+			}
+		}
+		// Restoring the single acquired lock must release the fence.
+		tx.RestoreRowLockBatch("accounts", entries)
+		if got := tbl.nonRebaseHolders.Load(); got != 0 {
+			t.Fatalf("leaked nonRebaseHolders after RestoreRowLockBatch=%d want 0", got)
+		}
+		_ = tx.Abort()
+
+		// Batch NOWAIT must fail with ErrLockNotAvailable and release fence.
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		_, _, err = tx2.LockKeysForReadCommittedRefreshBatch(ctx, "accounts", ids, RowLockModeUpdate, true, false, nil)
+		if !errors.Is(err, ErrLockNotAvailable) {
+			t.Fatalf("batch NOWAIT err=%v want ErrLockNotAvailable", err)
+		}
+		if got := tbl.nonRebaseHolders.Load(); got != 0 {
+			t.Fatalf("leaked nonRebaseHolders after batch NOWAIT=%d want 0", got)
+		}
+		_ = tx2.Abort()
+
+		// Batch SKIP LOCKED when ALL rows conflict must still return 1 entry per row and release fence.
+		tx3, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		onlyConflict := [][]byte{[]byte("0001"), []byte("0006")}
+		entries, _, err = tx3.LockKeysForReadCommittedRefreshBatch(ctx, "accounts", onlyConflict, RowLockModeUpdate, false, true, nil)
+		if err != nil {
+			t.Fatalf("batch all-skip err=%v", err)
+		}
+		if len(entries) != 2 || entries[0].Acquired || entries[1].Acquired {
+			t.Fatalf("unexpected all-skip entries: %+v", entries)
+		}
+		if got := tbl.nonRebaseHolders.Load(); got != 0 {
+			t.Fatalf("leaked nonRebaseHolders after all-skip batch=%d want 0", got)
+		}
+		_ = tx3.Abort()
+	})
+
+	// Leave holder1 first while holder2 stays active on the same stripe.
+	tbl.leaveFastRebaseCommit(stripe, holder1)
+	if tbl.hasFastRebaseKeyConflict(txnKeyID{collection: "accounts", docID: "0001"}) {
+		t.Fatal("expected 0001 conflict cleared after holder1 left")
+	}
+	if !tbl.hasFastRebaseKeyConflict(txnKeyID{collection: "accounts", docID: "0006"}) {
+		t.Fatal("expected 0006 conflict still active for holder2")
+	}
+	tbl.leaveFastRebaseCommit(stripe, holder2)
+	if tbl.anyFastRebaseCommitActive() {
+		t.Fatal("expected no active fast rebase commits")
+	}
+	if got := tbl.nonRebaseHolders.Load(); got != 0 {
+		t.Fatalf("leaked nonRebaseHolders=%d want 0", got)
+	}
+	if got := tbl.rebaseDrainWaiters.Load(); got != 0 {
+		t.Fatalf("leaked rebaseDrainWaiters=%d want 0", got)
+	}
+}
+
+func TestW34_P1_ConcurrentSameTxnWaitsForDrainCompletion(t *testing.T) {
+	mgr, col := w22_3_openNativeManager(t, "accounts")
+	if _, err := col.Insert([]byte("0001"), []byte(`{"balance":100}`)); err != nil {
+		t.Fatalf("insert 0001: %v", err)
+	}
+	if _, err := col.Insert([]byte("0002"), []byte(`{"balance":100}`)); err != nil {
+		t.Fatalf("insert 0002: %v", err)
+	}
+	holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("holder begin: %v", err)
+	}
+	defer holder.Abort()
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("tx begin: %v", err)
+	}
+	defer tx.Abort()
+
+	tbl := tx.getRowLockTable()
+	const stripe uint8 = 2
+	if !tbl.tryEnterFastRebaseCommit(stripe, holder, []txnKeyID{{collection: "accounts", docID: "0001"}}) {
+		t.Fatal("holder enter failed")
+	}
+
+	g1Done := make(chan error, 1)
+	go func() {
+		_, e := tx.LockKey(context.Background(), "accounts", []byte("0001"), RowLockModeUpdate, false, false)
+		g1Done <- e
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for tbl.rebaseDrainWaiters.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for g1 to enter drain wait")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Second concurrent lock call on the SAME tx must ALSO wait until drain completes.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	g2Done := make(chan error, 1)
+	go func() {
+		_, e := tx.LockKey(ctx2, "accounts", []byte("0002"), RowLockModeUpdate, false, false)
+		g2Done <- e
+	}()
+
+	for tbl.rebaseDrainWaiters.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for g2 to join drain wait (must not bypass undrained fence)")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Canceling g2 while g1 is still waiting MUST NOT unregister the fence.
+	cancel2()
+	if err := <-g2Done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("g2 err=%v want context.Canceled", err)
+	}
+	if got := tbl.nonRebaseHolders.Load(); got != 1 {
+		t.Fatalf("nonRebaseHolders=%d after g2 cancel, want 1 (g1 still waiting)", got)
+	}
+	select {
+	case err := <-g1Done:
+		t.Fatalf("g1 returned prematurely while epoch active: %v", err)
+	default:
+	}
+
+	// Releasing holder wakes g1 and completes drain.
+	tbl.leaveFastRebaseCommit(stripe, holder)
+	if err := <-g1Done; err != nil {
+		t.Fatalf("g1 err=%v want nil", err)
+	}
+	tx.mu.Lock()
+	drained := tx.nonRebaseFenceDrained
+	waiters := tx.nonRebaseFenceWaiters
+	tx.mu.Unlock()
+	if !drained || waiters != 0 {
+		t.Fatalf("expected drained=true waiters=0, got drained=%v waiters=%d", drained, waiters)
+	}
+
+	// Restoring the last row lock releases the fence cleanly.
+	tx.RestoreRowLock("accounts", []byte("0001"), RowLockModeNone, false)
+	if got := tbl.nonRebaseHolders.Load(); got != 0 {
+		t.Fatalf("leaked nonRebaseHolders after RestoreRowLock=%d want 0", got)
+	}
+	if got := tbl.rebaseDrainWaiters.Load(); got != 0 {
+		t.Fatalf("leaked rebaseDrainWaiters=%d want 0", got)
+	}
+}
+
+func TestW34_P1_NotifyBeforeLockWaitOnEpochDrain(t *testing.T) {
+	mgr, _ := w22_3_openNativeManager(t, "accounts")
+	holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("holder begin: %v", err)
+	}
+	defer holder.Abort()
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("tx begin: %v", err)
+	}
+	defer tx.Abort()
+
+	tbl := tx.getRowLockTable()
+	const stripe uint8 = 9
+	if !tbl.tryEnterFastRebaseCommit(stripe, holder, []txnKeyID{{collection: "accounts", docID: "k1"}}) {
+		t.Fatal("holder enter failed")
+	}
+	defer tbl.leaveFastRebaseCommit(stripe, holder)
+
+	sentinel := errors.New("flush failed before drain wait")
+	var called atomic.Int64
+	ctx := WithBeforeLockWait(context.Background(), func() error {
+		called.Add(1)
+		return sentinel
+	})
+
+	tx.mu.Lock()
+	err = tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl, false)
+	tx.mu.Unlock()
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("err=%v want sentinel", err)
+	}
+	if called.Load() != 1 {
+		t.Fatalf("beforeLockWait called=%d want 1", called.Load())
+	}
+	if got := tbl.nonRebaseHolders.Load(); got != 0 {
+		t.Fatalf("leaked nonRebaseHolders=%d want 0", got)
+	}
+	if got := tbl.rebaseDrainWaiters.Load(); got != 0 {
+		t.Fatalf("leaked rebaseDrainWaiters=%d want 0", got)
+	}
+}
+
+func TestW34_P1_CtxCancelAfterDrainWakeRechecked(t *testing.T) {
+	mgr, _ := w22_3_openNativeManager(t, "accounts")
+	holder, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("holder begin: %v", err)
+	}
+	defer holder.Abort()
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("tx begin: %v", err)
+	}
+	defer tx.Abort()
+
+	tbl := tx.getRowLockTable()
+	const stripe uint8 = 13
+	if !tbl.tryEnterFastRebaseCommit(stripe, holder, []txnKeyID{{collection: "accounts", docID: "k1"}}) {
+		t.Fatal("holder enter failed")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Release holder and cancel inside NotifyBeforeLockWait? No: release holder and
+	// cancel before select so either branch winning MUST return context.Canceled.
+	ctx = WithBeforeLockWait(ctx, func() error {
+		tbl.leaveFastRebaseCommit(stripe, holder)
+		cancel()
+		return nil
+	})
+
+	tx.mu.Lock()
+	err = tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl, false)
+	tx.mu.Unlock()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v want context.Canceled", err)
+	}
+	if got := tbl.nonRebaseHolders.Load(); got != 0 {
+		t.Fatalf("leaked nonRebaseHolders=%d want 0", got)
+	}
+	if got := tbl.rebaseDrainWaiters.Load(); got != 0 {
+		t.Fatalf("leaked rebaseDrainWaiters=%d want 0", got)
+	}
 }

@@ -1071,9 +1071,37 @@ func txnActiveShardIndex(tx *Transaction) uint64 {
 	return (p >> 58) & (txnActiveShardCount - 1)
 }
 
+type txnFastRebaseEntry struct {
+	tx     *Transaction
+	inline [4]txnKeyID
+	extra  []txnKeyID
+	n      int
+}
+
+func (e *txnFastRebaseEntry) contains(key txnKeyID) bool {
+	nInline := e.n
+	if nInline > len(e.inline) {
+		nInline = len(e.inline)
+	}
+	for i := 0; i < nInline; i++ {
+		if e.inline[i] == key {
+			return true
+		}
+	}
+	for i := 0; i < len(e.extra); i++ {
+		if e.extra[i] == key {
+			return true
+		}
+	}
+	return false
+}
+
 type txnFastRebaseStripe struct {
-	count atomic.Int64
-	_     [56]byte // cache-line padding to avoid cross-core bouncing
+	count   atomic.Int64
+	mu      sync.Mutex
+	active  int
+	entries []txnFastRebaseEntry
+	_       [16]byte // cache-line padding (64B on amd64: 8 + 8 + 8 + 24 + 16)
 }
 
 type txnRowLockTable struct {
@@ -1094,20 +1122,86 @@ type txnRowLockTable struct {
 	deadlockStack       []*Transaction            // guarded by waitMu
 }
 
-func (t *txnRowLockTable) tryEnterFastRebaseCommit(stripe uint8) bool {
-	t.rebaseCommitStripes[stripe].count.Add(1)
-	if t.nonRebaseHolders.Load() == 0 && !t.closedFlag.Load() {
-		return true
+func (t *txnRowLockTable) tryEnterFastRebaseCommit(stripe uint8, tx *Transaction, keys []txnKeyID) bool {
+	s := &t.rebaseCommitStripes[stripe]
+	s.mu.Lock()
+	s.count.Add(1)
+	if t.nonRebaseHolders.Load() != 0 || t.closedFlag.Load() {
+		s.count.Add(-1)
+		s.mu.Unlock()
+		if t.rebaseDrainWaiters.Load() > 0 {
+			t.signalRebaseDrain()
+		}
+		return false
 	}
-	t.leaveFastRebaseCommit(stripe)
-	return false
+	if s.active == len(s.entries) {
+		s.entries = append(s.entries, txnFastRebaseEntry{})
+	}
+	e := &s.entries[s.active]
+	e.tx = tx
+	e.n = len(keys)
+	if len(keys) <= len(e.inline) {
+		copy(e.inline[:], keys)
+		e.extra = e.extra[:0]
+	} else {
+		copy(e.inline[:], keys[:len(e.inline)])
+		e.extra = append(e.extra[:0], keys[len(e.inline):]...)
+	}
+	s.active++
+	s.mu.Unlock()
+	return true
 }
 
-func (t *txnRowLockTable) leaveFastRebaseCommit(stripe uint8) {
-	t.rebaseCommitStripes[stripe].count.Add(-1)
+func (t *txnRowLockTable) leaveFastRebaseCommit(stripe uint8, tx *Transaction) {
+	s := &t.rebaseCommitStripes[stripe]
+	s.mu.Lock()
+	for i := 0; i < s.active; i++ {
+		e := &s.entries[i]
+		if e.tx == tx {
+			if e.n > len(e.inline) {
+				clear(e.extra)
+				if cap(e.extra) > 64 {
+					e.extra = nil
+				} else {
+					e.extra = e.extra[:0]
+				}
+			}
+			for k := 0; k < e.n && k < len(e.inline); k++ {
+				e.inline[k] = txnKeyID{}
+			}
+			e.tx = nil
+			e.n = 0
+			last := s.active - 1
+			if i != last {
+				s.entries[i], s.entries[last] = s.entries[last], s.entries[i]
+			}
+			s.active = last
+			break
+		}
+	}
+	s.count.Add(-1)
+	s.mu.Unlock()
 	if t.rebaseDrainWaiters.Load() > 0 {
 		t.signalRebaseDrain()
 	}
+}
+
+func (t *txnRowLockTable) hasFastRebaseKeyConflict(key txnKeyID) bool {
+	for i := range t.rebaseCommitStripes {
+		s := &t.rebaseCommitStripes[i]
+		if s.count.Load() == 0 {
+			continue
+		}
+		s.mu.Lock()
+		for j := 0; j < s.active; j++ {
+			if s.entries[j].contains(key) {
+				s.mu.Unlock()
+				return true
+			}
+		}
+		s.mu.Unlock()
+	}
+	return false
 }
 
 func (t *txnRowLockTable) anyFastRebaseCommitActive() bool {
@@ -3909,15 +4003,16 @@ type Transaction struct {
 	rowLockKeyOff          uint32
 	cold                   *txnColdState
 	rowLockTable           *txnRowLockTable
-	fastRebaseCommitTable  *txnRowLockTable
-	nonRebaseFenceTable    *txnRowLockTable
+	rowLockEpochTable      *txnRowLockTable // set when fastRebaseCommitLock || holdsNonRebaseFence (mutually exclusive)
 	commitState            *txnCommitShardTable
 	inFlightSlot           txnInFlightSlot
+	nonRebaseFenceWaiters  uint32
 	opts                   TransactionOptions
 	colInlineCount         uint8
 	fastRebaseCommitStripe uint8
 	fastRebaseCommitLock   bool
 	holdsNonRebaseFence    bool
+	nonRebaseFenceDrained  bool
 	hasRowLocks            bool
 	publishedEarlyWrites   bool
 	rowLocksPoolTier       uint8
@@ -7577,12 +7672,26 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			return false, err
 		}
 		tbl := tx.getRowLockTable()
-		if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl); fenceErr != nil {
+		nonBlocking := noWait || skipLocked
+		if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl, nonBlocking); fenceErr != nil {
 			tx.mu.Unlock()
 			if waitTbl != nil && waitTbl != tbl {
 				waitTbl.clearWait(tx)
 			}
 			return false, fenceErr
+		}
+		if nonBlocking && !tx.nonRebaseFenceDrained {
+			if _, hadLock := tx.rowLocks[key]; !hadLock && tbl.hasFastRebaseKeyConflict(key) {
+				tx.maybeReleaseNonRebaseRowLockFenceLocked()
+				tx.mu.Unlock()
+				if waitTbl != nil && waitTbl != tbl {
+					waitTbl.clearWait(tx)
+				}
+				if noWait {
+					return false, ErrLockNotAvailable
+				}
+				return false, nil
+			}
 		}
 		var (
 			acquired bool
@@ -7590,12 +7699,13 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			deadlock bool
 			closed   bool
 		)
-		if noWait || skipLocked {
+		if nonBlocking {
 			acquired, waitCh, _, closed = tbl.tryAcquireCoreWithWait(key, tx, mode, false, false)
 		} else {
 			acquired, waitCh, deadlock, closed = tbl.tryAcquireCoreWithWait(key, tx, mode, true, true)
 		}
 		if closed {
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
 			tx.mu.Unlock()
 			if waitTbl != nil && waitTbl != tbl {
 				waitTbl.clearWait(tx)
@@ -7603,6 +7713,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			return false, backenddb.ErrClosed
 		}
 		if deadlock {
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
 			tx.mu.Unlock()
 			if waitTbl != nil && waitTbl != tbl {
 				waitTbl.clearWait(tx)
@@ -7621,20 +7732,28 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 				} else {
 					tbl.restoreMode(tx, key, prev)
 				}
-				tx.mu.Unlock()
-				if noWait {
-					return false, ErrLockNotAvailable
-				}
-				if skipLocked {
+				if noWait || skipLocked {
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
+					tx.mu.Unlock()
+					if noWait {
+						return false, ErrLockNotAvailable
+					}
 					return false, nil
 				}
+				tx.mu.Unlock()
 				if err := NotifyBeforeLockWait(ctx); err != nil {
+					tx.mu.Lock()
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
+					tx.mu.Unlock()
 					return false, err
 				}
 				select {
 				case <-waitCh:
 					continue
 				case <-ctx.Done():
+					tx.mu.Lock()
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
+					tx.mu.Unlock()
 					return false, ctx.Err()
 				}
 			}
@@ -7644,6 +7763,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 				} else {
 					tbl.restoreMode(tx, key, prev)
 				}
+				tx.maybeReleaseNonRebaseRowLockFenceLocked()
 				tx.mu.Unlock()
 				return false, ErrTxnConflict
 			}
@@ -7662,18 +7782,22 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 		if waitCh != nil {
 			tx.rowLockKeyRetained = true
 		}
-		tx.mu.Unlock()
-
-		if noWait {
-			return false, ErrLockNotAvailable
-		}
-		if skipLocked {
+		if noWait || skipLocked {
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
+			tx.mu.Unlock()
+			if noWait {
+				return false, ErrLockNotAvailable
+			}
 			return false, nil
 		}
+		tx.mu.Unlock()
 
 		waitTbl = tbl
 		if err := NotifyBeforeLockWait(ctx); err != nil {
 			waitTbl.clearWait(tx)
+			tx.mu.Lock()
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
+			tx.mu.Unlock()
 			return false, err
 		}
 		select {
@@ -7682,6 +7806,9 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			// goroutines cannot barge ahead before tx re-enters tryAcquireCoreWithWait.
 		case <-ctx.Done():
 			waitTbl.clearWait(tx)
+			tx.mu.Lock()
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
+			tx.mu.Unlock()
 			return false, ctx.Err()
 		}
 	}
@@ -7760,12 +7887,26 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			return false, nil, false, false, err
 		}
 		tbl := tx.getRowLockTable()
-		if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl); fenceErr != nil {
+		nonBlocking := noWait || skipLocked
+		if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl, nonBlocking); fenceErr != nil {
 			tx.mu.Unlock()
 			if waitTbl != nil && waitTbl != tbl {
 				waitTbl.clearWait(tx)
 			}
 			return false, nil, false, false, fenceErr
+		}
+		if nonBlocking && !tx.nonRebaseFenceDrained {
+			if _, hadLock := tx.rowLocks[key]; !hadLock && tbl.hasFastRebaseKeyConflict(key) {
+				tx.maybeReleaseNonRebaseRowLockFenceLocked()
+				tx.mu.Unlock()
+				if waitTbl != nil && waitTbl != tbl {
+					waitTbl.clearWait(tx)
+				}
+				if noWait {
+					return false, nil, false, false, ErrLockNotAvailable
+				}
+				return false, nil, false, false, nil
+			}
 		}
 		var (
 			got      bool
@@ -7773,12 +7914,13 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			deadlock bool
 			closed   bool
 		)
-		if noWait || skipLocked {
+		if nonBlocking {
 			got, waitCh, _, closed = tbl.tryAcquireCoreWithWait(key, tx, mode, false, false)
 		} else {
 			got, waitCh, deadlock, closed = tbl.tryAcquireCoreWithWait(key, tx, mode, true, true)
 		}
 		if closed {
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
 			tx.mu.Unlock()
 			if waitTbl != nil && waitTbl != tbl {
 				waitTbl.clearWait(tx)
@@ -7786,6 +7928,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			return false, nil, false, false, backenddb.ErrClosed
 		}
 		if deadlock {
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
 			tx.mu.Unlock()
 			if waitTbl != nil && waitTbl != tbl {
 				waitTbl.clearWait(tx)
@@ -7804,20 +7947,28 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				} else {
 					tbl.restoreMode(tx, key, prev)
 				}
-				tx.mu.Unlock()
-				if noWait {
-					return false, nil, false, false, ErrLockNotAvailable
-				}
-				if skipLocked {
+				if noWait || skipLocked {
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
+					tx.mu.Unlock()
+					if noWait {
+						return false, nil, false, false, ErrLockNotAvailable
+					}
 					return false, nil, false, false, nil
 				}
+				tx.mu.Unlock()
 				if err := NotifyBeforeLockWait(ctx); err != nil {
+					tx.mu.Lock()
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
+					tx.mu.Unlock()
 					return false, nil, false, false, err
 				}
 				select {
 				case <-waitCh:
 					continue
 				case <-ctx.Done():
+					tx.mu.Lock()
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
+					tx.mu.Unlock()
 					return false, nil, false, false, ctx.Err()
 				}
 			}
@@ -7829,6 +7980,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					} else {
 						tbl.restoreMode(tx, key, prev)
 					}
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					tx.mu.Unlock()
 					return false, nil, false, false, ErrTxnConflict
 				}
@@ -7843,6 +7995,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					} else {
 						tbl.restoreMode(tx, key, prev)
 					}
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					tx.mu.Unlock()
 					return false, nil, false, false, err
 				}
@@ -7853,6 +8006,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					} else {
 						tbl.restoreMode(tx, key, prev)
 					}
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					tx.mu.Unlock()
 					return false, nil, false, false, readErr
 				}
@@ -7873,6 +8027,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					} else {
 						tbl.restoreMode(tx, key, prev)
 					}
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					tx.mu.Unlock()
 					return false, nil, false, false, err
 				}
@@ -7885,6 +8040,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					} else {
 						tbl.restoreMode(tx, key, prev)
 					}
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					tx.mu.Unlock()
 					return false, nil, false, true, nil
 				}
@@ -7919,18 +8075,22 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 		if waitCh != nil {
 			tx.rowLockKeyRetained = true
 		}
-		tx.mu.Unlock()
-
-		if noWait {
-			return false, nil, false, false, ErrLockNotAvailable
-		}
-		if skipLocked {
+		if noWait || skipLocked {
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
+			tx.mu.Unlock()
+			if noWait {
+				return false, nil, false, false, ErrLockNotAvailable
+			}
 			return false, nil, false, false, nil
 		}
+		tx.mu.Unlock()
 
 		waitTbl = tbl
 		if err := NotifyBeforeLockWait(ctx); err != nil {
 			waitTbl.clearWait(tx)
+			tx.mu.Lock()
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
+			tx.mu.Unlock()
 			return false, nil, false, false, err
 		}
 		select {
@@ -7938,6 +8098,9 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			// Preserve FIFO queue position across wakeup.
 		case <-ctx.Done():
 			waitTbl.clearWait(tx)
+			tx.mu.Lock()
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
+			tx.mu.Unlock()
 			return false, nil, false, false, ctx.Err()
 		}
 	}
@@ -8104,8 +8267,9 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 		tx.mu.Unlock()
 		return dst[:0], false, err
 	}
+	nonBlocking := noWait || skipLocked
 	tbl := tx.getRowLockTable()
-	if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl); fenceErr != nil {
+	if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl, nonBlocking); fenceErr != nil {
 		tx.mu.Unlock()
 		return dst[:0], false, fenceErr
 	}
@@ -8127,6 +8291,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 						locked = true
 					}
 					rollbackLocked()
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					tx.mu.Unlock()
 					return dst[:0], anyRefreshed, cerr
 				}
@@ -8146,6 +8311,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 						waitTbl.clearWait(tx)
 					}
 					rollbackLocked()
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					tx.mu.Unlock()
 					return dst[:0], anyRefreshed, ErrTxnReadOnly
 				}
@@ -8155,27 +8321,45 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 						waitTbl.clearWait(tx)
 					}
 					rollbackLocked()
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					tx.mu.Unlock()
 					return dst[:0], anyRefreshed, err
 				}
 				tbl = tx.getRowLockTable()
-				if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl); fenceErr != nil {
+				if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl, nonBlocking); fenceErr != nil {
 					if waitTbl != nil && waitTbl != tbl {
 						waitTbl.clearWait(tx)
 					}
 					rollbackLocked()
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					tx.mu.Unlock()
 					return dst[:0], anyRefreshed, fenceErr
 				}
 			}
 
 			prevMode, hadLock := tx.rowLocks[key]
+			if nonBlocking && !tx.nonRebaseFenceDrained && !hadLock && tbl.hasFastRebaseKeyConflict(key) {
+				if noWait {
+					rollbackLocked()
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
+					tx.mu.Unlock()
+					return dst[:0], anyRefreshed, ErrLockNotAvailable
+				}
+				entries = append(entries, RowLockBatchEntry{
+					ID:       id,
+					PrevMode: prevMode,
+					HadLock:  hadLock,
+					Acquired: false,
+				})
+				break
+			}
 			got, waitCh, deadlock, closed := tbl.tryAcquireCoreWithWait(key, tx, mode, checkDeadlock, needWaitCh)
 			if closed {
 				if waitTbl != nil && waitTbl != tbl {
 					waitTbl.clearWait(tx)
 				}
 				rollbackLocked()
+				tx.maybeReleaseNonRebaseRowLockFenceLocked()
 				tx.mu.Unlock()
 				return dst[:0], anyRefreshed, backenddb.ErrClosed
 			}
@@ -8184,6 +8368,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					waitTbl.clearWait(tx)
 				}
 				rollbackLocked()
+				tx.maybeReleaseNonRebaseRowLockFenceLocked()
 				tx.mu.Unlock()
 				return dst[:0], anyRefreshed, ErrTxnConflict
 			}
@@ -8201,6 +8386,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					}
 					if noWait {
 						rollbackLocked()
+						tx.maybeReleaseNonRebaseRowLockFenceLocked()
 						tx.mu.Unlock()
 						return dst[:0], anyRefreshed, ErrLockNotAvailable
 					}
@@ -8218,6 +8404,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					if err := NotifyBeforeLockWait(ctx); err != nil {
 						tx.mu.Lock()
 						rollbackLocked()
+						tx.maybeReleaseNonRebaseRowLockFenceLocked()
 						tx.mu.Unlock()
 						return dst[:0], anyRefreshed, err
 					}
@@ -8227,6 +8414,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					case <-ctx.Done():
 						tx.mu.Lock()
 						rollbackLocked()
+						tx.maybeReleaseNonRebaseRowLockFenceLocked()
 						tx.mu.Unlock()
 						return dst[:0], anyRefreshed, ctx.Err()
 					}
@@ -8240,6 +8428,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 							tbl.restoreMode(tx, key, prevMode)
 						}
 						rollbackLocked()
+						tx.maybeReleaseNonRebaseRowLockFenceLocked()
 						tx.mu.Unlock()
 						return dst[:0], anyRefreshed, ErrTxnConflict
 					}
@@ -8250,6 +8439,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 							tbl.restoreMode(tx, key, prevMode)
 						}
 						rollbackLocked()
+						tx.maybeReleaseNonRebaseRowLockFenceLocked()
 						tx.mu.Unlock()
 						return dst[:0], anyRefreshed, rErr
 					}
@@ -8262,6 +8452,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 							tbl.restoreMode(tx, key, prevMode)
 						}
 						rollbackLocked()
+						tx.maybeReleaseNonRebaseRowLockFenceLocked()
 						tx.mu.Unlock()
 						return dst[:0], anyRefreshed, readErr
 					}
@@ -8373,6 +8564,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 
 			if noWait {
 				rollbackLocked()
+				tx.maybeReleaseNonRebaseRowLockFenceLocked()
 				tx.mu.Unlock()
 				return dst[:0], anyRefreshed, ErrLockNotAvailable
 			}
@@ -8395,6 +8587,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 				waitTbl.clearWait(tx)
 				tx.mu.Lock()
 				rollbackLocked()
+				tx.maybeReleaseNonRebaseRowLockFenceLocked()
 				tx.mu.Unlock()
 				return dst[:0], anyRefreshed, err
 			}
@@ -8405,6 +8598,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 				waitTbl.clearWait(tx)
 				tx.mu.Lock()
 				rollbackLocked()
+				tx.maybeReleaseNonRebaseRowLockFenceLocked()
 				tx.mu.Unlock()
 				return dst[:0], anyRefreshed, ctx.Err()
 			}
@@ -8420,6 +8614,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 				st.oversizedMaps |= txnStateOversizedStaged
 			}
 		}
+		tx.maybeReleaseNonRebaseRowLockFenceLocked()
 		tx.mu.Unlock()
 	}
 	return entries, anyRefreshed, nil
@@ -8507,6 +8702,7 @@ func (tx *Transaction) restoreRowLockBatchLocked(collectionName string, entries 
 		}
 	}
 	tx.hasRowLocks = len(tx.rowLocks) > 0
+	tx.maybeReleaseNonRebaseRowLockFenceLocked()
 	if needRecomputeSeq {
 		tx.recomputeActiveTxnSeqLocked()
 	}
@@ -8527,6 +8723,7 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 		tx.releaseOneRowLockLocked(tbl, key)
 		delete(tx.rowLocks, key)
 		tx.hasRowLocks = len(tx.rowLocks) > 0
+		tx.maybeReleaseNonRebaseRowLockFenceLocked()
 		if st := tx.lookupColLocked(collectionName); st != nil {
 			tx.deleteLockedReadCacheLocked(st, key.docID)
 		}
@@ -9013,12 +9210,12 @@ func (tx *Transaction) releaseFastRebaseCommitLockLocked() {
 	if !tx.fastRebaseCommitLock {
 		return
 	}
-	tbl := tx.fastRebaseCommitTable
+	tbl := tx.rowLockEpochTable
 	stripe := tx.fastRebaseCommitStripe
 	tx.fastRebaseCommitLock = false
-	tx.fastRebaseCommitTable = nil
+	tx.rowLockEpochTable = nil
 	if tbl != nil {
-		tbl.leaveFastRebaseCommit(stripe)
+		tbl.leaveFastRebaseCommit(stripe, tx)
 	}
 }
 
@@ -9026,51 +9223,103 @@ func (tx *Transaction) releaseNonRebaseRowLockFenceLocked() {
 	if !tx.holdsNonRebaseFence {
 		return
 	}
-	tbl := tx.nonRebaseFenceTable
+	tbl := tx.rowLockEpochTable
 	tx.holdsNonRebaseFence = false
-	tx.nonRebaseFenceTable = nil
+	tx.nonRebaseFenceDrained = false
+	tx.rowLockEpochTable = nil
 	if tbl != nil {
 		tbl.nonRebaseHolders.Add(-1)
 	}
 }
 
+func (tx *Transaction) maybeReleaseNonRebaseRowLockFenceLocked() {
+	if !tx.hasRowLocks && len(tx.rowLocks) == 0 && tx.nonRebaseFenceWaiters == 0 {
+		tx.releaseNonRebaseRowLockFenceLocked()
+	}
+}
+
 // ensureNonRebaseRowLockFenceLocked registers tx as a non-rebase row-lock
-// holder and waits for any active fast-epoch RowLockModeRebaseCommit commit
-// windows to drain before tx acquires per-key locks in tbl. Must be called
-// with tx.mu held and returns with tx.mu held.
-func (tx *Transaction) ensureNonRebaseRowLockFenceLocked(ctx context.Context, tbl *txnRowLockTable) error {
+// holder and, when !nonBlocking, waits for any active fast-epoch
+// RowLockModeRebaseCommit commit windows to drain before tx acquires per-key
+// locks in tbl. When nonBlocking is true (NOWAIT / SKIP LOCKED), it registers
+// the fence without blocking and marks tx.nonRebaseFenceDrained = true only
+// when no fast-epoch commits are currently active; callers must check
+// tbl.hasFastRebaseKeyConflict(key) per key while !tx.nonRebaseFenceDrained.
+// Must be called with tx.mu held and returns with tx.mu held.
+func (tx *Transaction) ensureNonRebaseRowLockFenceLocked(ctx context.Context, tbl *txnRowLockTable, nonBlocking bool) error {
 	if tbl == nil {
 		return nil
 	}
 	if tx.fastRebaseCommitLock {
 		tx.releaseFastRebaseCommitLockLocked()
 	}
-	if tx.holdsNonRebaseFence && tx.nonRebaseFenceTable == tbl {
+	if tx.holdsNonRebaseFence && tx.rowLockEpochTable == tbl {
+		if tx.nonRebaseFenceDrained {
+			return nil
+		}
+		if nonBlocking {
+			if tbl.closedFlag.Load() || (tx.manager != nil && tx.manager.isClosing()) {
+				tx.maybeReleaseNonRebaseRowLockFenceLocked()
+				return backenddb.ErrClosed
+			}
+			if !tbl.anyFastRebaseCommitActive() {
+				tx.nonRebaseFenceDrained = true
+			}
+			return nil
+		}
+	} else {
+		if tx.holdsNonRebaseFence && !tx.hasRowLocks && len(tx.rowLocks) == 0 && tx.nonRebaseFenceWaiters == 0 {
+			tx.releaseNonRebaseRowLockFenceLocked()
+		}
+		tx.holdsNonRebaseFence = true
+		tx.nonRebaseFenceDrained = false
+		tx.rowLockEpochTable = tbl
+		tbl.nonRebaseHolders.Add(1)
+	}
+	if tbl.closedFlag.Load() || (tx.manager != nil && tx.manager.isClosing()) {
+		tx.maybeReleaseNonRebaseRowLockFenceLocked()
+		return backenddb.ErrClosed
+	}
+	if nonBlocking {
+		if !tbl.anyFastRebaseCommitActive() {
+			tx.nonRebaseFenceDrained = true
+		}
 		return nil
 	}
-	if tx.holdsNonRebaseFence && !tx.hasRowLocks {
-		tx.releaseNonRebaseRowLockFenceLocked()
+	tx.nonRebaseFenceWaiters++
+	releaseWaiterAndMaybeFence := func() {
+		tx.nonRebaseFenceWaiters--
+		tx.maybeReleaseNonRebaseRowLockFenceLocked()
 	}
-	tx.holdsNonRebaseFence = true
-	tx.nonRebaseFenceTable = tbl
-	tbl.nonRebaseHolders.Add(1)
 	var done <-chan struct{}
 	if ctx != nil {
 		done = ctx.Done()
 	}
 	for {
 		if tbl.closedFlag.Load() || (tx.manager != nil && tx.manager.isClosing()) {
-			if !tx.hasRowLocks {
-				tx.releaseNonRebaseRowLockFenceLocked()
-			}
+			releaseWaiterAndMaybeFence()
 			return backenddb.ErrClosed
 		}
 		ch, active := tbl.prepareRebaseDrainWait()
 		if !active {
+			if tbl.closedFlag.Load() || (tx.manager != nil && tx.manager.isClosing()) {
+				releaseWaiterAndMaybeFence()
+				return backenddb.ErrClosed
+			}
+			if tx.holdsNonRebaseFence && tx.rowLockEpochTable == tbl {
+				tx.nonRebaseFenceDrained = true
+			}
+			tx.nonRebaseFenceWaiters--
 			return nil
 		}
 		closeCh := tx.ensureCloseChLocked()
 		tx.mu.Unlock()
+		if err := NotifyBeforeLockWait(ctx); err != nil {
+			tbl.rebaseDrainWaiters.Add(-1)
+			tx.mu.Lock()
+			releaseWaiterAndMaybeFence()
+			return err
+		}
 		var (
 			ctxErr  error
 			aborted bool
@@ -9085,21 +9334,21 @@ func (tx *Transaction) ensureNonRebaseRowLockFenceLocked(ctx context.Context, tb
 		tbl.rebaseDrainWaiters.Add(-1)
 		tx.mu.Lock()
 		if tx.closed || aborted {
-			if !tx.hasRowLocks {
-				tx.releaseNonRebaseRowLockFenceLocked()
-			}
+			releaseWaiterAndMaybeFence()
 			return ErrTxnClosed
 		}
 		if tbl.closedFlag.Load() || (tx.manager != nil && tx.manager.isClosing()) {
-			if !tx.hasRowLocks {
-				tx.releaseNonRebaseRowLockFenceLocked()
-			}
+			releaseWaiterAndMaybeFence()
 			return backenddb.ErrClosed
 		}
-		if ctxErr != nil {
-			if !tx.hasRowLocks {
-				tx.releaseNonRebaseRowLockFenceLocked()
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				releaseWaiterAndMaybeFence()
+				return cerr
 			}
+		}
+		if ctxErr != nil {
+			releaseWaiterAndMaybeFence()
 			return ctxErr
 		}
 	}
@@ -9182,11 +9431,49 @@ func (tx *Transaction) acquireRebaseLocksForCommitLockedWithMode(ctx context.Con
 					return err
 				}
 			}
+			var stackKeys [8]txnKeyID
+			fastKeys := stackKeys[:0]
+			var pooledFastKeys []txnKeyID
+			tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
+				if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.hasAnyRebases() {
+					return true
+				}
+				for docKey := range st.rebases {
+					k := txnKeyID{collection: colName, docID: docKey}
+					if len(fastKeys) == cap(fastKeys) && pooledFastKeys == nil {
+						pooledFastKeys = globalTxnKeyIDSlicePool.get(tx.estimateRebaseKeyCountLocked())
+						pooledFastKeys = append(pooledFastKeys, fastKeys...)
+						fastKeys = pooledFastKeys
+					}
+					fastKeys = append(fastKeys, k)
+				}
+				if st.indexedRebaseCount > 0 {
+					st.staged.forEachWrite(func(docKey string, w txnStagedWrite) bool {
+						if w.rebaseBatch == nil {
+							return true
+						}
+						k := txnKeyID{collection: colName, docID: docKey}
+						if len(fastKeys) == cap(fastKeys) && pooledFastKeys == nil {
+							pooledFastKeys = globalTxnKeyIDSlicePool.get(tx.estimateRebaseKeyCountLocked())
+							pooledFastKeys = append(pooledFastKeys, fastKeys...)
+							fastKeys = pooledFastKeys
+						}
+						fastKeys = append(fastKeys, k)
+						return true
+					})
+				}
+				return true
+			})
 			stripe := uint8(txnActiveShardIndex(tx))
-			if tbl.tryEnterFastRebaseCommit(stripe) {
+			entered := tbl.tryEnterFastRebaseCommit(stripe, tx, fastKeys)
+			if pooledFastKeys != nil {
+				clear(pooledFastKeys)
+				globalTxnKeyIDSlicePool.put(pooledFastKeys)
+			}
+			if entered {
 				tx.fastRebaseCommitLock = true
 				tx.fastRebaseCommitStripe = stripe
-				tx.fastRebaseCommitTable = tbl
+				tx.rowLockEpochTable = tbl
 				return nil
 			}
 		} else if tx.fastRebaseCommitLock {
@@ -9329,11 +9616,13 @@ func (tx *Transaction) acquireRebaseLocksForCommitLockedWithMode(ctx context.Con
 				}
 			}
 			tx.hasRowLocks = len(tx.rowLocks) > 0
+			tx.maybeReleaseNonRebaseRowLockFenceLocked()
 		}
 		restart := false
 		for _, m := range modes {
 			if m != RowLockModeRebaseCommit {
-				if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl); fenceErr != nil {
+				if fenceErr := tx.ensureNonRebaseRowLockFenceLocked(ctx, tbl, false); fenceErr != nil {
+					tx.maybeReleaseNonRebaseRowLockFenceLocked()
 					return fenceErr
 				}
 				if tx.rebaseSetSeq != startRebaseSetSeq {

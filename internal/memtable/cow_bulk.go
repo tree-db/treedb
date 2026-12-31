@@ -1580,7 +1580,7 @@ func cowBulkLookupOlderPrevParallel(
 	hasPrivateMax bool,
 	oldRuns []cowBulkRun,
 	probeLimit int,
-	probeActive *[cowBulkMaxRuns]bool,
+	probeActive [cowBulkMaxRuns]bool,
 	checkPrivate bool,
 	entries []COWMutation,
 	newEntries []cowDeltaEntry,
@@ -1788,7 +1788,7 @@ func cowBulkBuildAppendParallel(
 				if canParallelLookup {
 					if parAdded, parDelta, ok := cowBulkLookupOlderPrevParallel(
 						private, privateMaxKey, hasPrivateMax,
-						oldRuns, probeLimit, &probeActive, checkPrivate,
+						oldRuns, probeLimit, probeActive, checkPrivate,
 						entries, prebuilt.entries, prebuilt.rawInline, nil, runParallel,
 					); ok {
 						added = parAdded
@@ -1843,7 +1843,7 @@ func cowBulkBuildAppendParallel(
 				}
 				if parAdded, parDelta, ok := cowBulkLookupOlderPrevParallel(
 					private, privateMaxKey, hasPrivateMax,
-					oldRuns, probeLimit, &probeActive, checkPrivate,
+					oldRuns, probeLimit, probeActive, checkPrivate,
 					entries, runEntries, false, nil, runParallel,
 				); ok {
 					added = parAdded
@@ -2056,7 +2056,7 @@ func cowBulkBuildAppendParallel(
 			preProbedPrev = make([]cowBulkPrevHit, len(entries))
 			if _, _, ok := cowBulkLookupOlderPrevParallel(
 				private, privateMaxKey, hasPrivateMax,
-				oldRuns, probeLimit, &probeActive, checkPrivate,
+				oldRuns, probeLimit, probeActive, checkPrivate,
 				entries, nil, false, preProbedPrev, runParallel,
 			); !ok {
 				preProbedPrev = nil

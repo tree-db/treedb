@@ -1957,7 +1957,11 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
 	} else if useBulk {
 		pb := opts.PrebuiltBulk
-		if pb == nil && opts.RunParallel != nil && !bulkPlan.compact && len(entries) >= cowBulkParallelMinEntries && cowEntriesStrictlySortedNonDelete(entries) {
+		var nextBulk *cowBulkRuns
+		var bulkAdded int
+		var bulkLogical cowLogicalDelta
+		var bulkNodes uint64
+		if opts.RunParallel != nil && len(entries) >= cowBulkParallelMinEntries {
 			prepDone := false
 			defer func() {
 				if !prepDone {
@@ -1969,10 +1973,14 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 					b.mu.Unlock()
 				}
 			}()
-			pb = buildCOWPrebuiltBulkForPrepare(entries, c.Payload, bulkPlan.bloomCharge > 0, b, opts.RunParallel)
+			if pb == nil && !bulkPlan.compact && cowEntriesStrictlySortedNonDelete(entries) {
+				pb = buildCOWPrebuiltBulkForPrepare(entries, c.Payload, bulkPlan.bloomCharge > 0, b, opts.RunParallel)
+			}
+			nextBulk, bulkAdded, bulkLogical, bulkNodes = cowBulkBuildAppendParallel(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones, pb, opts.RunParallel)
 			prepDone = true
+		} else {
+			nextBulk, bulkAdded, bulkLogical, bulkNodes = cowBulkBuildAppendParallel(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones, pb, nil)
 		}
-		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones, pb)
 		nextDeltaAdded := w.deltaAdded + bulkAdded
 		if dst != nil {
 			*dst = COWPrepared{

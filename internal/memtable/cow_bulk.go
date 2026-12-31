@@ -1562,6 +1562,119 @@ func cowBulkAdvanceFind(entries []cowDeltaEntry, pos int, key []byte) (int, bool
 	return lo, false
 }
 
+type cowBulkPrevHit struct {
+	val     cowValue
+	raw     bool
+	hasPrev bool
+}
+
+// cowBulkLookupOlderPrevParallel resolves older-run and private-tree previous
+// values for sorted entries in parallel across runParallel. When outHits is
+// non-nil it populates outHits[i] and skips logicalDelta aggregation; when
+// outHits is nil it computes exact added count and logicalDelta against
+// newEntries using deterministic ascending reduction matching
+// buildCOWPrebuiltBulkForPrepare.
+func cowBulkLookupOlderPrevParallel(
+	private *btree.Map[string, cowValue],
+	privateMaxKey string,
+	hasPrivateMax bool,
+	oldRuns []cowBulkRun,
+	probeLimit int,
+	probeActive *[cowBulkMaxRuns]bool,
+	checkPrivate bool,
+	entries []COWMutation,
+	newEntries []cowDeltaEntry,
+	rawInline bool,
+	outHits []cowBulkPrevHit,
+	runParallel func(tasks, work int, fn func(int)),
+) (added int, logicalDelta cowLogicalDelta, ok bool) {
+	n := len(entries)
+	if runParallel == nil || n < cowBulkParallelMinEntries {
+		return 0, cowLogicalDelta{}, false
+	}
+	numTasks := n / cowBulkParallelMinChunk
+	if numTasks < 2 {
+		return 0, cowLogicalDelta{}, false
+	}
+	if numTasks > cowBulkParallelMaxTasks {
+		numTasks = cowBulkParallelMaxTasks
+	}
+	chunk := (n + numTasks - 1) / numTasks
+	numTasks = (n + chunk - 1) / chunk
+	if numTasks < 2 {
+		return 0, cowLogicalDelta{}, false
+	}
+
+	var taskAdded [cowBulkParallelMaxTasks]int
+	var taskDeltas [cowBulkParallelMaxTasks]cowLogicalDelta
+	wantDelta := outHits == nil
+
+	runParallel(numTasks, n, func(t int) {
+		lo := t * chunk
+		hi := lo + chunk
+		if hi > n {
+			hi = n
+		}
+		var localPos [cowBulkMaxRuns]int
+		var localAdded int
+		var localDelta cowLogicalDelta
+		for i := lo; i < hi; i++ {
+			key := entries[i].Key
+			var prev cowValue
+			var prevRaw, hasPrev bool
+			for r := probeLimit - 1; r >= 0; r-- {
+				if !probeActive[r] {
+					continue
+				}
+				nextPos, found := cowBulkAdvanceFind(oldRuns[r].entries, localPos[r], key)
+				localPos[r] = nextPos
+				if found {
+					prev = oldRuns[r].entries[nextPos].value
+					prevRaw = oldRuns[r].rawInline
+					hasPrev = true
+					break
+				}
+			}
+			if !hasPrev && checkPrivate && (!hasPrivateMax || cowKeyCompare(privateMaxKey, key) >= 0) {
+				if _, tv, found := btree.GetEntryBytes(private, key); found {
+					prev = tv
+					prevRaw = false
+					hasPrev = true
+				}
+			}
+			if outHits != nil {
+				outHits[i] = cowBulkPrevHit{val: prev, raw: prevRaw, hasPrev: hasPrev}
+			}
+			if wantDelta {
+				if !hasPrev {
+					localAdded++
+				}
+				localDelta.replaceWithRaw(len(key), newEntries[i].value, rawInline, true, prev, prevRaw, hasPrev)
+			}
+		}
+		if wantDelta {
+			taskAdded[t] = localAdded
+			taskDeltas[t] = localDelta
+		}
+	})
+
+	if wantDelta {
+		for t := 0; t < numTasks; t++ {
+			added += taskAdded[t]
+		}
+		for t := 0; t < numTasks; t++ {
+			d := taskDeltas[t]
+			if d.overflow || (d.bytes > 0 && logicalDelta.bytes > math.MaxInt64-d.bytes) || (d.bytes < 0 && logicalDelta.bytes < math.MinInt64-d.bytes) {
+				logicalDelta.overflow = true
+				logicalDelta.bytes = 0
+				break
+			}
+			logicalDelta.bytes += d.bytes
+		}
+	}
+	return added, logicalDelta, true
+}
+
 // cowBulkBuildAppend materializes the planned sorted-run append (and optional
 // cascading geometric compaction), returning the immutable successor *cowBulkRuns,
 // exact count of brand-new distinct keys added, exact cowLogicalDelta, and
@@ -1579,6 +1692,21 @@ func cowBulkBuildAppend(
 	admittedPayload uint64,
 	knownBrandNewKeys bool,
 	prebuilt *COWPrebuiltBulk,
+) (*cowBulkRuns, int, cowLogicalDelta, uint64) {
+	return cowBulkBuildAppendParallel(private, privateMaxKey, hasPrivateMax, old, entries, plan, admittedPayload, knownBrandNewKeys, prebuilt, nil)
+}
+
+func cowBulkBuildAppendParallel(
+	private *btree.Map[string, cowValue],
+	privateMaxKey string,
+	hasPrivateMax bool,
+	old *cowBulkRuns,
+	entries []COWMutation,
+	plan cowBulkAppendPlan,
+	admittedPayload uint64,
+	knownBrandNewKeys bool,
+	prebuilt *COWPrebuiltBulk,
+	runParallel func(tasks, work int, fn func(int)),
 ) (*cowBulkRuns, int, cowLogicalDelta, uint64) {
 	if prebuilt != nil && (len(prebuilt.entries) != len(entries) || !prebuilt.consumed.CompareAndSwap(false, true)) {
 		prebuilt = nil
@@ -1604,6 +1732,7 @@ func cowBulkBuildAppend(
 	}
 	var probePos [cowBulkMaxRuns]int
 	var probeActive [cowBulkMaxRuns]bool
+	anyProbeActive := false
 	firstKey := entries[0].Key
 	lastKey := entries[len(entries)-1].Key
 	if !disjointStrictlyGreater {
@@ -1611,11 +1740,16 @@ func cowBulkBuildAppend(
 			run := &oldRuns[r]
 			if cowKeyCompare(run.maxKey, firstKey) >= 0 && cowKeyCompare(run.minKey, lastKey) <= 0 {
 				probeActive[r] = true
+				anyProbeActive = true
 			}
 		}
 	}
 	checkPrivate := !disjointStrictlyGreater && private.Len() > 0 &&
 		(!hasPrivateMax || cowKeyCompare(privateMaxKey, firstKey) >= 0)
+	canParallelLookup := !disjointStrictlyGreater &&
+		runParallel != nil &&
+		len(entries) >= cowBulkParallelMinEntries &&
+		(anyProbeActive || checkPrivate)
 
 	lookupOlderPrev := func(key []byte) (cowValue, bool, bool) {
 		if disjointStrictlyGreater {
@@ -1650,13 +1784,27 @@ func cowBulkBuildAppend(
 				added = len(prebuilt.entries)
 				logicalDelta = prebuilt.logicalDelta
 			} else {
-				for i, e := range entries {
-					de := prebuilt.entries[i]
-					prev, prevRaw, hasPrev := lookupOlderPrev(e.Key)
-					if !hasPrev {
-						added++
+				usedParallel := false
+				if canParallelLookup {
+					if parAdded, parDelta, ok := cowBulkLookupOlderPrevParallel(
+						private, privateMaxKey, hasPrivateMax,
+						oldRuns, probeLimit, &probeActive, checkPrivate,
+						entries, prebuilt.entries, prebuilt.rawInline, nil, runParallel,
+					); ok {
+						added = parAdded
+						logicalDelta = parDelta
+						usedParallel = true
 					}
-					logicalDelta.replaceWithRaw(len(e.Key), de.value, prebuilt.rawInline, true, prev, prevRaw, hasPrev)
+				}
+				if !usedParallel {
+					for i, e := range entries {
+						de := prebuilt.entries[i]
+						prev, prevRaw, hasPrev := lookupOlderPrev(e.Key)
+						if !hasPrev {
+							added++
+						}
+						logicalDelta.replaceWithRaw(len(e.Key), de.value, prebuilt.rawInline, true, prev, prevRaw, hasPrev)
+					}
 				}
 			}
 			var runBloom cowBulkBloom
@@ -1689,14 +1837,36 @@ func cowBulkBuildAppend(
 			} else {
 				runEntries = make([]cowDeltaEntry, len(entries))
 			}
-			for i, e := range entries {
-				de := enc.encode(i, e)
-				runEntries[i] = de
-				prev, prevRaw, hasPrev := lookupOlderPrev(e.Key)
-				if !hasPrev {
-					added++
+			if canParallelLookup {
+				for i, e := range entries {
+					runEntries[i] = enc.encode(i, e)
 				}
-				logicalDelta.replaceWithRaw(len(e.Key), de.value, false, true, prev, prevRaw, hasPrev)
+				if parAdded, parDelta, ok := cowBulkLookupOlderPrevParallel(
+					private, privateMaxKey, hasPrivateMax,
+					oldRuns, probeLimit, &probeActive, checkPrivate,
+					entries, runEntries, false, nil, runParallel,
+				); ok {
+					added = parAdded
+					logicalDelta = parDelta
+				} else {
+					for i, e := range entries {
+						prev, prevRaw, hasPrev := lookupOlderPrev(e.Key)
+						if !hasPrev {
+							added++
+						}
+						logicalDelta.replaceWithRaw(len(e.Key), runEntries[i].value, false, true, prev, prevRaw, hasPrev)
+					}
+				}
+			} else {
+				for i, e := range entries {
+					de := enc.encode(i, e)
+					runEntries[i] = de
+					prev, prevRaw, hasPrev := lookupOlderPrev(e.Key)
+					if !hasPrev {
+						added++
+					}
+					logicalDelta.replaceWithRaw(len(e.Key), de.value, false, true, prev, prevRaw, hasPrev)
+				}
 			}
 			var runBloom cowBulkBloom
 			if plan.bloomCharge > 0 {
@@ -1881,6 +2051,18 @@ func cowBulkBuildAppend(
 			}
 		}
 
+		var preProbedPrev []cowBulkPrevHit
+		if canParallelLookup {
+			preProbedPrev = make([]cowBulkPrevHit, len(entries))
+			if _, _, ok := cowBulkLookupOlderPrevParallel(
+				private, privateMaxKey, hasPrivateMax,
+				oldRuns, probeLimit, &probeActive, checkPrivate,
+				entries, nil, false, preProbedPrev, runParallel,
+			); !ok {
+				preProbedPrev = nil
+			}
+		}
+
 		newIdx := 0
 		var merged []cowDeltaEntry
 		mergedBacking := acquireCowDeltaEntryBacking(plan.mergeMaxLen)
@@ -1973,6 +2155,9 @@ func cowBulkBuildAppend(
 						tailIdx[winner]++
 						replayTailWinner(winner)
 					}
+				} else if preProbedPrev != nil {
+					hit := preProbedPrev[newIdx]
+					prev, prevRaw, hasPrev = hit.val, hit.raw, hit.hasPrev
 				} else {
 					prev, prevRaw, hasPrev = lookupOlderPrev(raw.Key)
 				}

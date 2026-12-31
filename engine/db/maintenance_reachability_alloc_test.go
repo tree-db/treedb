@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"runtime/debug"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -217,13 +216,10 @@ func TestReachabilityOuterLeafWorkerScratch_ReuseClearAndCapEviction(t *testing.
 	// Release nil must be a safe no-op.
 	releaseReachabilityOuterLeafWorkerScratch(nil)
 
-	// 1. Within-bounds slices and frameSummary are retained across reset/reuse,
+	// 1. Within-bounds slices and frameSummary are retained across resetForPool,
 	// with all slice lengths reset to 0 and elements up to cap cleared/nilled.
 	t.Run("WithinBoundsReuseAndClear", func(t *testing.T) {
-		prevGC := debug.SetGCPercent(-1)
-		defer debug.SetGCPercent(prevGC)
-
-		s := acquireReachabilityOuterLeafWorkerScratch()
+		s := &reachabilityOuterLeafWorkerScratch{}
 		scratchBuf := s.ensureScratch()
 		if cap(scratchBuf) != page.PageSize {
 			t.Fatalf("ensureScratch cap=%d want %d", cap(scratchBuf), page.PageSize)
@@ -267,10 +263,8 @@ func TestReachabilityOuterLeafWorkerScratch_ReuseClearAndCapEviction(t *testing.
 			t.Fatalf("maxSummaryPtrs=%d want 3", s.maxSummaryPtrs)
 		}
 
-		releaseReachabilityOuterLeafWorkerScratch(s)
+		s.resetForPool()
 
-		// Verify clearing and retention directly on the released struct before
-		// checking pooled reuse.
 		if len(s.scratch) != 0 || cap(s.scratch) != page.PageSize {
 			t.Fatalf("scratch len=%d cap=%d want len=0 cap=%d", len(s.scratch), cap(s.scratch), page.PageSize)
 		}
@@ -298,7 +292,7 @@ func TestReachabilityOuterLeafWorkerScratch_ReuseClearAndCapEviction(t *testing.
 		}
 		for i, dst := range s.missDst[:cap(s.missDst)] {
 			if dst != nil {
-				t.Fatalf("missDst[%d] not nilled after release (len=%d)", i, len(dst))
+				t.Fatalf("missDst[%d] not nilled after reset (len=%d)", i, len(dst))
 			}
 		}
 		if s.frameSummary.K != 0 || len(s.frameSummary.DistinctFileIDs) != 0 || cap(s.frameSummary.DistinctFileIDs) != 16 {
@@ -315,14 +309,44 @@ func TestReachabilityOuterLeafWorkerScratch_ReuseClearAndCapEviction(t *testing.
 			}
 		}
 		if s.maxSummaryPtrs != 0 {
-			t.Fatalf("maxSummaryPtrs=%d want 0 after release", s.maxSummaryPtrs)
+			t.Fatalf("maxSummaryPtrs=%d want 0 after reset", s.maxSummaryPtrs)
 		}
 
-		// Re-acquire from sync.Pool and confirm the same struct is reused while GC is off.
-		reused := acquireReachabilityOuterLeafWorkerScratch()
-		defer releaseReachabilityOuterLeafWorkerScratch(reused)
-		if reused != s {
-			t.Fatalf("expected sync.Pool to reuse released scratch struct")
+		// Verify sync.Pool acquire/release round-trip always yields a clean
+		// scratch object without requiring pointer identity (sync.Pool may drop
+		// entries on GC or randomly under -race).
+		pooled := acquireReachabilityOuterLeafWorkerScratch()
+		pooled.scratch = append(pooled.ensureScratch(), 1, 2, 3)
+		pooled.missItems = append(pooled.missItems, pendingOuterLeaf{pageID: 99})
+		pooled.missVPtrs = append(pooled.missVPtrs, page.ValuePtr{FileID: 7})
+		pooled.missDst = append(pooled.missDst, make([]byte, 16))
+		pooled.missArena = make([]byte, page.PageSize)
+		pooled.frameSummary.K = 2
+		pooled.frameSummary.DistinctFileIDs = append(pooled.frameSummary.DistinctFileIDs, 7)
+		pooled.frameSummary.Entries = append(pooled.frameSummary.Entries, valuelog.LeafFrameValuePtrEntry{
+			SubIndex: 0,
+			Ptrs:     []page.ValuePtr{{FileID: 7, Offset: 16}},
+		})
+		pooled.observeFrameSummary()
+		releaseReachabilityOuterLeafWorkerScratch(pooled)
+
+		got := acquireReachabilityOuterLeafWorkerScratch()
+		defer releaseReachabilityOuterLeafWorkerScratch(got)
+		if got == nil {
+			t.Fatal("acquireReachabilityOuterLeafWorkerScratch returned nil")
+		}
+		if len(got.scratch) != 0 || len(got.missItems) != 0 || len(got.missVPtrs) != 0 ||
+			len(got.missDst) != 0 || len(got.missArena) != 0 ||
+			got.frameSummary.K != 0 || len(got.frameSummary.DistinctFileIDs) != 0 ||
+			len(got.frameSummary.Entries) != 0 || got.maxSummaryPtrs != 0 {
+			t.Fatalf("acquired pooled scratch not clean: scratch=%d missItems=%d missVPtrs=%d missDst=%d missArena=%d K=%d distinct=%d entries=%d maxPtrs=%d",
+				len(got.scratch), len(got.missItems), len(got.missVPtrs), len(got.missDst), len(got.missArena),
+				got.frameSummary.K, len(got.frameSummary.DistinctFileIDs), len(got.frameSummary.Entries), got.maxSummaryPtrs)
+		}
+		for i, dst := range got.missDst[:cap(got.missDst)] {
+			if dst != nil {
+				t.Fatalf("acquired pooled missDst[%d] not nilled", i)
+			}
 		}
 	})
 

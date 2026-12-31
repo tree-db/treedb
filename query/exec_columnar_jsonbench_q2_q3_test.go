@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
@@ -380,6 +381,37 @@ func TestDictDistinctString_Q2_ParityAndEdgeCases(t *testing.T) {
 	}
 }
 
+func TestStrDistinct128Set_DuplicateAtLoadThresholdDoesNotGrow(t *testing.T) {
+	var curMem, peakMem atomic.Int64
+	var held int64
+	// Budget fits exactly one 64-slot set (64 * 25 = 1600 bytes) and rejects any growth.
+	const exactCap = int64(64 * (1 + strDistinctRecBytes))
+	s, err := acquireStrDistinct128Set(64, exactCap, exactCap, &curMem, &peakMem, &held)
+	if err != nil {
+		t.Fatalf("acquireStrDistinct128Set: %v", err)
+	}
+	defer releaseStrDistinct128Set(s, &curMem, &held)
+
+	// Fill up to exact load threshold (s.limit == 44).
+	for i := 0; i < s.limit; i++ {
+		ins, err := s.insertCharged(1, uint64(i+1)*0x9e3779b97f4a7c15, uint64(i+100), exactCap, &curMem, &peakMem, &held)
+		if err != nil || !ins {
+			t.Fatalf("insert %d: ins=%v err=%v", i, ins, err)
+		}
+	}
+	// Re-inserting every existing entry MUST succeed without attempting to grow.
+	for i := 0; i < s.limit; i++ {
+		ins, err := s.insertCharged(1, uint64(i+1)*0x9e3779b97f4a7c15, uint64(i+100), exactCap, &curMem, &peakMem, &held)
+		if err != nil || ins {
+			t.Fatalf("duplicate insert %d at threshold: ins=%v err=%v want (false, nil)", i, ins, err)
+		}
+	}
+	// A genuinely new entry at threshold MUST fail closed with ErrMemoryLimitExceeded.
+	if _, err := s.insertCharged(1, 0xdeadbeef, 0xcafebabe, exactCap, &curMem, &peakMem, &held); err != ErrMemoryLimitExceeded {
+		t.Fatalf("expected ErrMemoryLimitExceeded on new entry past exact budget, got %v", err)
+	}
+}
+
 func TestDictDistinctString_HighCardinalityCrossPartDedup(t *testing.T) {
 	// 4 parts * 2,500 rows = 10,000 rows, 3,000 unique dids repeated across all 4 parts.
 	mgr, col, cleanup := openJSONBenchQ2Q3Collection(t, 4, 2500, true, func(part, row int) map[string]any {
@@ -632,6 +664,52 @@ func TestRadixExtractUnixMicro_ExactMathParityAndEdgeCases(t *testing.T) {
 		}
 		if _, err := cp.Execute(context.Background()); err == nil || !strings.Contains(err.Error(), "out of range") {
 			t.Fatalf("expected out of range error on math.MinInt64 TO_TIMESTAMP(DIV), got %v", err)
+		}
+	})
+
+	// Valid extended-year PostgreSQL timestamps (e.g. 10000-01-01, -4000-01-01) must
+	// execute natively in radix without falling back or double-charging MaxScanDocs.
+	t.Run("extended_year_pg_to_timestamp_no_rescan", func(t *testing.T) {
+		extPGVals := []int64{
+			253402300800 * 1_000_000,  // 10000-01-01 00:00:00 UTC
+			253402304400 * 1_000_000,  // 10000-01-01 01:00:00 UTC
+			-200000000000 * 1_000_000, // valid BC year inside [pgTimestampMinUnixSec, pgTimestampEndUnixSec)
+		}
+		extMgr, extCol, extCleanup := openJSONBenchQ2Q3Collection(t, 1, len(extPGVals), true, func(_, row int) map[string]any {
+			return map[string]any{
+				"kind":       "commit",
+				"operation":  "create",
+				"collection": "app.bsky.feed.post",
+				"did":        "did:plc:extpg",
+				"time_us":    extPGVals[row],
+			}
+		})
+		defer extCleanup()
+
+		plan := makeQ3Plan(Call("EXTRACT", Lit(StringValue("hour")), Call("TO_TIMESTAMP", Call("DIV", Field("time_us"), Lit(Int64Value(1_000_000))))))
+		// Exact single-pass MaxScanDocs cap: if radix aborted and rescanned, this would return ErrScanLimitExceeded!
+		opts := QueryOptions{Workers: 2, NullSemantics: NullSemanticsSQL, MaxScanDocs: int64(len(extPGVals))}
+		cpRadix, err := Compile(extCol, extMgr, plan, opts)
+		if err != nil {
+			t.Fatalf("Compile(extPG radix): %v", err)
+		}
+		gotRes, err := cpRadix.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute(extPG radix with exact MaxScanDocs): %v", err)
+		}
+		prevHooks := radixTestHooks.Swap(&radixSpillTestHooks{forceDisable: true})
+		cpGen, err := Compile(extCol, extMgr, plan, opts)
+		if err != nil {
+			radixTestHooks.Store(prevHooks)
+			t.Fatalf("Compile(extPG gen): %v", err)
+		}
+		wantRes, err := cpGen.Execute(context.Background())
+		radixTestHooks.Store(prevHooks)
+		if err != nil {
+			t.Fatalf("Execute(extPG gen): %v", err)
+		}
+		if !reflect.DeepEqual(formatQueryRowsForParity(gotRes.Rows), formatQueryRowsForParity(wantRes.Rows)) {
+			t.Fatalf("extended year PG mismatch:\ngot:  %v\nwant: %v", formatQueryRowsForParity(gotRes.Rows), formatQueryRowsForParity(wantRes.Rows))
 		}
 	})
 

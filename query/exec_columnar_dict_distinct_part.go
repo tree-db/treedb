@@ -6470,11 +6470,6 @@ func (s *strDistinct128Set) growCharged(maxMem int64, curMem, peakMem *atomic.In
 }
 
 func (s *strDistinct128Set) insertCharged(gid uint32, hLo, hHi uint64, maxMem int64, curMem, peakMem *atomic.Int64, heldBytes *int64) (bool, error) {
-	if s.count >= s.limit {
-		if err := s.growCharged(maxMem, curMem, peakMem, heldBytes); err != nil {
-			return false, err
-		}
-	}
 	tag := uint8(hHi >> 56)
 	if tag == 0 {
 		tag = 1
@@ -6486,10 +6481,7 @@ func (s *strDistinct128Set) insertCharged(gid uint32, hLo, hHi uint64, maxMem in
 	for {
 		tg := tags[pos]
 		if tg == 0 {
-			tags[pos] = tag
-			slots[pos] = strDistinctRec{groupID: gid, hLo: hLo, hHi: hHi}
-			s.count++
-			return true, nil
+			break
 		}
 		if tg == tag {
 			sl := &slots[pos]
@@ -6499,6 +6491,22 @@ func (s *strDistinct128Set) insertCharged(gid uint32, hLo, hHi uint64, maxMem in
 		}
 		pos = (pos + 1) & mask
 	}
+	if s.count >= s.limit {
+		if err := s.growCharged(maxMem, curMem, peakMem, heldBytes); err != nil {
+			return false, err
+		}
+		tags = s.tags
+		slots = s.slots
+		mask = uint64(len(tags) - 1)
+		pos = (hLo ^ uint64(gid)*0x9e3779b97f4a7c15) & mask
+		for tags[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+	}
+	tags[pos] = tag
+	slots[pos] = strDistinctRec{groupID: gid, hLo: hLo, hHi: hHi}
+	s.count++
+	return true, nil
 }
 
 type strDistinctBatchScratch struct {
@@ -7919,11 +7927,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 		})
 	}
 
-	globalDistinctCounts := make([]atomic.Int64, numGlobalGroups)
 	countsBytes := int64(numGlobalGroups) * 8
 	if !tryReserveAtomicMem(&curMem, &peakMem, countsBytes, maxMem) {
 		return nil, true, ErrMemoryLimitExceeded
 	}
+	globalDistinctCounts := make([]atomic.Int64, numGlobalGroups)
 	defer curMem.Add(-countsBytes)
 
 	if len(nonEmptyParts) > 0 {
@@ -7970,16 +7978,26 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 			}
 			defer releaseStrDistinct128Set(set, &curMem, &setHeld)
 
-			var localCounts []int64
+			var (
+				localCounts      []int64
+				localCountsBytes int64
+				workerLocal      bool
+			)
 			if useLocalCounts {
-				localCounts = make([]int64, numGlobalGroups)
-				defer func() {
-					for gi, c := range localCounts {
-						if c > 0 {
-							globalDistinctCounts[gi].Add(c)
+				wantLocalBytes := int64(numGlobalGroups) * 8
+				if tryReserveAtomicMem(&curMem, &peakMem, wantLocalBytes, maxMem) {
+					localCounts = make([]int64, numGlobalGroups)
+					localCountsBytes = wantLocalBytes
+					workerLocal = true
+					defer func() {
+						for gi, c := range localCounts {
+							if c > 0 {
+								globalDistinctCounts[gi].Add(c)
+							}
 						}
-					}
-				}()
+						curMem.Add(-localCountsBytes)
+					}()
+				}
 			}
 
 			for {
@@ -8017,7 +8035,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 								return
 							}
 							if inserted {
-								if useLocalCounts {
+								if workerLocal {
 									localCounts[gid]++
 								} else {
 									globalDistinctCounts[gid].Add(1)
@@ -8067,10 +8085,33 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 	// =========================================================================
 	// Phase 3: Materialize Surviving Tuples & Finalize (HAVING/ORDER BY/LIMIT)
 	// =========================================================================
+	emitGroups := numGlobalGroups
+	if cp.plan.Limit > 0 && len(cp.orderBy) == 0 && cp.havingExpr == nil && !cp.plan.Distinct {
+		off := cp.plan.Offset
+		if off < 0 {
+			off = 0
+		}
+		if off <= math.MaxInt-cp.plan.Limit {
+			if keep := off + cp.plan.Limit; keep < emitGroups {
+				emitGroups = keep
+			}
+		}
+	}
 	tupleCols := 1 + len(cp.groupAggs)
-	tuples := make([][]Value, numGlobalGroups)
+	estTupleBytes := int64(emitGroups) * (24 + int64(tupleCols)*int64(unsafe.Sizeof(Value{})))
+	for gi := 0; gi < emitGroups; gi++ {
+		if kb, isNull := globalGroups.keyBytes(gi); !isNull {
+			estTupleBytes += int64(len(kb))
+		}
+	}
+	if !tryReserveAtomicMem(&curMem, &peakMem, estTupleBytes, maxMem) {
+		return nil, true, ErrMemoryLimitExceeded
+	}
+	defer curMem.Add(-estTupleBytes)
+
+	tuples := make([][]Value, emitGroups)
 	exactIntSumStr := cp.opts.ExactIntSumString
-	for gi := 0; gi < numGlobalGroups; gi++ {
+	for gi := 0; gi < emitGroups; gi++ {
 		tup := make([]Value, tupleCols)
 		kb, isNull := globalGroups.keyBytes(gi)
 		if isNull {

@@ -1427,9 +1427,8 @@ func evalRadixExtractInt64Transformed(
 		// Go integer division truncates toward zero, matching SQL DIV(raw, 1000000)
 		// across all int64 values including negative timestamps (e.g. -500_000 -> 0 -> hour 0).
 		sec := raw / 1_000_000
-		if sec < radixDateTruncMinUnix || sec > radixDateTruncMaxUnix {
-			// Fall back to exact interpreter for extended-year timestamps or
-			// PostgreSQL to_timestamp out-of-range errors.
+		if sec < pgTimestampMinUnixSec || sec >= pgTimestampEndUnixSec {
+			// Fall back to exact interpreter for PostgreSQL to_timestamp out-of-range errors.
 			return 0, false, true
 		}
 		v, n := evalRadixExtractInt64(field, sec)

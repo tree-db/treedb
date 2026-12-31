@@ -24,8 +24,10 @@ import (
 )
 
 const (
-	defaultPGWireMaxWALBytes    int64  = 128 << 20
-	defaultPGWireMaxCOWGenBytes uint64 = 128 << 20
+	defaultPGWireMaxWALBytes                 int64  = 128 << 20
+	defaultPGWireMaxCOWGenBytes              uint64 = 128 << 20
+	defaultPGWireCatalogWarmupMaxCollections        = collections.DefaultWarmColumnMetadataMaxCollections
+	defaultPGWireCatalogWarmupTimeout               = 5 * time.Second
 )
 
 func main() {
@@ -52,6 +54,7 @@ type pgwireCLIOptions struct {
 	goMemLimit                int64
 	allowCopyFromFile         bool
 	copyFromRoots             []string
+	warmupCatalog             bool
 }
 
 func (o pgwireCLIOptions) serverConfig() pgwire.Config {
@@ -114,6 +117,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	maxConcurrentQueries := fs.Int("max-concurrent-queries", 0, "maximum concurrently executing non-lightweight queries; 0 auto-derives from effective GOMEMLIMIT / -max-memory-bytes when -max-memory-bytes > 0 (unlimited otherwise), <0 disables admission cap")
 	verifyColumnAssetsOnOpen := fs.Bool("verify-column-assets-on-open", false, "verify full byte checksums of all column-store .tca assets during startup Open (slow O(DB size); when false, metadata/bounds/file-size are verified at Open and CRC32 checksums are verified on read)")
 	goMemLimit := fs.Int64("go-mem-limit", 0, "soft Go memory limit (GOMEMLIMIT) in bytes; 0 auto-sizes from host/cgroup RAM when GOMEMLIMIT is unset, <0 disables auto SetMemoryLimit")
+	warmupCatalog := fs.Bool("warmup-catalog", true, "preload collection catalog metadata, active column manifests, and compact ColumnGenerationSummary sidecars on startup (metadata-only; zero .tca part opens)")
 
 	if err := fs.Parse(args); err != nil {
 		return pgwireCLIOptions{}, err
@@ -193,6 +197,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		goMemLimit:                *goMemLimit,
 		allowCopyFromFile:         *allowCopyFromFile,
 		copyFromRoots:             copyFromRoots,
+		warmupCatalog:             *warmupCatalog,
 	}, nil
 }
 
@@ -353,6 +358,11 @@ func run(args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
+	if cfg.warmupCatalog {
+		if err := warmPGWireCatalogMetadata(mgr, defaultPGWireCatalogWarmupTimeout, defaultPGWireCatalogWarmupMaxCollections); err != nil {
+			return errors.Join(err, closePGWireStack(nil, mgr, owner))
+		}
+	}
 
 	srv := pgwire.New(mgr, cfg.serverConfig())
 
@@ -501,6 +511,33 @@ func openPGWireStore(opts treedb.Options) (*collections.CollectionManager, *tree
 		return nil, nil, errors.Join(fmt.Errorf("preflight collections catalog: %w", err), mgr.Close(), owner.Close())
 	}
 	return mgr, owner, nil
+}
+
+// warmPGWireCatalogMetadata preloads bounded collection catalog metadata,
+// active column manifests, and compact ColumnGenerationSummary sidecars before
+// the server accepts client connections. It is strictly metadata-only (zero
+// .tca part opens) and fails closed on corrupt manifests or summary sidecars;
+// a bounded startup timeout logs a warning and continues with lazy loading.
+func warmPGWireCatalogMetadata(mgr *collections.CollectionManager, timeout time.Duration, maxCollections int) error {
+	if mgr == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = defaultPGWireCatalogWarmupTimeout
+	}
+	if maxCollections <= 0 {
+		maxCollections = defaultPGWireCatalogWarmupMaxCollections
+	}
+	warmCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := mgr.WarmColumnMetadata(warmCtx, maxCollections); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			fmt.Fprintf(os.Stderr, "treedb-pgwire: startup catalog warmup timed out after %v; continuing with lazy metadata load\n", timeout)
+			return nil
+		}
+		return fmt.Errorf("warmup catalog metadata: %w", err)
+	}
+	return nil
 }
 
 // closePGWireStack closes srv, mgr, and store in deterministic order, always

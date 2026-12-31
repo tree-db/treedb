@@ -13042,6 +13042,106 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	return prep
 }
 
+const (
+	// Mirrors internal/commitlog/command_composite_mutation.go header sizes.
+	txnCompositeMutationHeaderBytes = 4  // compositeMutationHeaderBytesV1 (2+2)
+	txnCompositeMutationMemberBytes = 16 // compositeMutationMemberBytesV1 (2+2+8+4)
+)
+
+// rawReplaceBatchFitsComposite reports whether encoding prep.batches[batchIdx]'s
+// replacement batch as an uncompressed raw v1 member leaves enough room inside
+// commitlog.MaxCompositeMutationPayloadBytesV1 for already-staged members plus
+// conservative raw upper bounds for all remaining operations in prep.batches.
+func rawReplaceBatchFitsComposite(
+	ntx *NativeJSONTxn,
+	prep *txnNativeCommitPrep,
+	batchIdx int,
+	replaceIDs, replaceDocs [][]byte,
+	attemptRebaseUpdates map[txnKeyID]txnRebaseOutcome,
+) bool {
+	const limit = uint64(commitlog.MaxCompositeMutationPayloadBytesV1)
+	if ntx == nil || prep == nil || len(replaceIDs) != len(replaceDocs) {
+		return false
+	}
+	used := uint64(txnCompositeMutationHeaderBytes)
+	addChecked := func(delta uint64) bool {
+		if delta > limit-used {
+			return false
+		}
+		used += delta
+		return true
+	}
+	addMemberKV := func(colName string, ids, docs [][]byte) bool {
+		if len(ids) == 0 {
+			return true
+		}
+		if !addChecked(uint64(txnCompositeMutationMemberBytes) + 10 + uint64(len(colName))) {
+			return false
+		}
+		for i := range ids {
+			if !addChecked(8 + uint64(len(ids[i])) + uint64(len(docs[i]))) {
+				return false
+			}
+		}
+		return true
+	}
+	addMemberIDs := func(colName string, ids [][]byte) bool {
+		if len(ids) == 0 {
+			return true
+		}
+		if !addChecked(uint64(txnCompositeMutationMemberBytes) + 10 + uint64(len(colName))) {
+			return false
+		}
+		for i := range ids {
+			if !addChecked(8 + uint64(len(ids[i]))) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range ntx.members {
+		if !addChecked(uint64(txnCompositeMutationMemberBytes) + uint64(len(ntx.members[i].Payload))) {
+			return false
+		}
+	}
+	cur := &prep.batches[batchIdx]
+	if !addMemberKV(cur.colName, replaceIDs, replaceDocs) {
+		return false
+	}
+	if !addMemberIDs(cur.colName, cur.deleteIDs) {
+		return false
+	}
+	for j := batchIdx + 1; j < len(prep.batches); j++ {
+		b := &prep.batches[j]
+		if !addMemberKV(b.colName, b.insertIDs, b.insertDocs) {
+			return false
+		}
+		if !addMemberKV(b.colName, b.replaceIDs, b.replaceDocs) {
+			return false
+		}
+		if len(b.rebaseKeys) > 0 {
+			if len(b.replaceIDs) == 0 {
+				if !addChecked(uint64(txnCompositeMutationMemberBytes) + 10 + uint64(len(b.colName))) {
+					return false
+				}
+			}
+			for _, rk := range b.rebaseKeys {
+				out := attemptRebaseUpdates[txnKeyID{collection: b.colName, docID: rk}]
+				if !out.changed {
+					continue
+				}
+				if !addChecked(8 + uint64(len(rk)) + uint64(len(out.doc))) {
+					return false
+				}
+			}
+		}
+		if !addMemberIDs(b.colName, b.deleteIDs) {
+			return false
+		}
+	}
+	return true
+}
+
 func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, guards *txnCommitGuards, recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}, forceKeepOldDoc, forceLiveRebaseRead bool, retryForOldDoc, retryPrePubRebase *bool, swapState *txnSwapCommitState) (bool, error) {
 	if prep == nil {
 		prep = tx.prepareNativeCommitLocked()
@@ -13186,10 +13286,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			cs.inFlightCount.Add(1)
 		}
 
-		// Lock 1 shard at a time (staggered starting shard to avoid 64-shard
-		// lockstep convoys): check all ops in the shard, then immediately
+		// Lock 1 shard at a time in ascending order (0..63) to preserve a
+		// common reservation order and prevent mixed ordinary-write/rebase
+		// mutual-wait livelocks: check all ops in the shard, then immediately
 		// reserve write ops in that shard. If a later shard conflicts/waits,
-		// unwind previously reserved shards one shard at a time BEFORE
+		// unwind previously reserved shards (<idx) one shard at a time BEFORE
 		// decrementing inFlightCount and closing hookInFlightSlot so any waiter
 		// wakes with clean map state.
 		var (
@@ -13197,9 +13298,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			conflictErr  error
 			reservedMask uint64
 		)
-		startShard := int(txnActiveShardIndex(tx))
-		for rot := bits.RotateLeft64(shardMask, -startShard); rot != 0; rot &= rot - 1 {
-			idx := (startShard + bits.TrailingZeros64(rot)) & (txnKeyVerShards - 1)
+		for mask := shardMask; mask != 0; mask &= mask - 1 {
+			idx := bits.TrailingZeros64(mask)
 			s := &cs.shards[idx]
 			ops := prep.hookShardOps[prep.hookShardStart[idx]:prep.hookShardEnd[idx]]
 			s.mu.Lock()
@@ -13818,16 +13918,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			if changedRebases > 0 {
 				total := len(b.replaceIDs) + changedRebases
 				mergedStart := len(mergedIDs)
-				if cap(mergedIDs)-mergedStart < total {
-					next := make([][]byte, mergedStart, mergedStart+total)
-					copy(next, mergedIDs)
-					mergedIDs = next
-				}
-				if cap(mergedDocs)-mergedStart < total {
-					next := make([][]byte, mergedStart, mergedStart+total)
-					copy(next, mergedDocs)
-					mergedDocs = next
-				}
+				mergedIDs = slices.Grow(mergedIDs, total)
+				mergedDocs = slices.Grow(mergedDocs, total)
 				ri := 0
 				for rIdx, rk := range b.rebaseKeys {
 					keyID := txnKeyID{collection: b.colName, docID: rk}
@@ -13887,7 +13979,12 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			anyPhysicalMutation = true
 			var replaceErr error
 			if swapState == nil && !forceKeepOldDoc && !validateOnly && !m.changeStreamEnabled() {
-				if allowWaveRebasePlan && len(waveRebaseEntries) > waveRebaseStart && m.activeTxnCount.Load() > 1 {
+				if allowWaveRebasePlan &&
+					len(waveRebaseEntries) > waveRebaseStart &&
+					len(waveRebaseEntries) <= nativeWaveRebaseMaxGroupEntries &&
+					ntx.count <= nativeMultiPrimaryFastMax &&
+					m.activeTxnCount.Load() > 1 &&
+					rawReplaceBatchFitsComposite(ntx, prep, i, replaceIDs, replaceDocs, attemptRebaseUpdates) {
 					replaceErr = ntx.replaceExistingPrimaryBatchNoResultSkipWALCompress(b.colName, replaceIDs, replaceDocs)
 				} else {
 					replaceErr = ntx.replaceExistingPrimaryBatchNoResult(b.colName, replaceIDs, replaceDocs)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"unsafe"
 
 	treedb "treedb.dev"
+	"treedb.dev/internal/commitlog"
 )
 
 func TestW35_ForEachWriteWithBaseline(t *testing.T) {
@@ -706,4 +708,265 @@ func TestW35_NativeCommitPrepResetHookState(t *testing.T) {
 		t.Fatalf("expected oversized hook scratch dropped to nil: ids=%v docs=%v wave=%v dirty=%v",
 			prep.hookMergedIDs != nil, prep.hookMergedDocs != nil, prep.hookWaveRebase != nil, prep.hookDirtyRebaseKeys != nil)
 	}
+}
+
+func TestW35_SkipWALCompressFallsBackWhenRawExceedsCompositeLimit(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	pubDB, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = pubDB.Close() }()
+	db, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	const colSingle = "w35_big_single"
+	const colA = "w35_big_multi_a"
+	const colB = "w35_big_multi_b"
+	for _, name := range []string{colSingle, colA, colB} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+	}
+
+	// Seed 64 docs x ~13.5 KiB (~864 KiB raw > 768 KiB composite limit,
+	// ZSTD compresses to a few KiB) in colSingle, and 32 docs each (~432 KiB
+	// raw per collection, ~864 KiB combined > 768 KiB limit) in colA/colB.
+	pad := strings.Repeat("compressible-oversized-wave-payload-", 380) // ~13.68 KiB
+	seedCol := func(colName string, n int) {
+		for start := 0; start < n; start += 16 {
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("BeginTransaction(seed %s): %v", colName, err)
+			}
+			for i := start; i < start+16 && i < n; i++ {
+				id := []byte(fmt.Sprintf("big_%03d", i))
+				doc := []byte(fmt.Sprintf(`{"id":%d,"v":0,"pad":"%s"}`, i, pad))
+				if _, err := tx.Insert(colName, id, doc); err != nil {
+					t.Fatalf("Insert(%s/%s): %v", colName, id, err)
+				}
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatalf("Commit(seed %s): %v", colName, err)
+			}
+		}
+	}
+	seedCol(colSingle, 64)
+	seedCol(colA, 32)
+	seedCol(colB, 32)
+
+	// Sanity check raw size really exceeds MaxCompositeMutationPayloadBytesV1.
+	if rawSingle := 64 * (8 + 7 + len(pad) + 25); rawSingle <= commitlog.MaxCompositeMutationPayloadBytesV1 {
+		t.Fatalf("test setup error: rawSingle=%d <= limit=%d", rawSingle, commitlog.MaxCompositeMutationPayloadBytesV1)
+	}
+
+	makeRebase := func(targetV int) TxnReadCommittedRebaseFunc {
+		return func(live []byte) ([]byte, bool, error) {
+			var m map[string]any
+			if err := json.Unmarshal(live, &m); err != nil {
+				return nil, false, err
+			}
+			m["v"] = targetV
+			out, err := json.Marshal(m)
+			return out, true, err
+		}
+	}
+
+	// Keep a bystander transaction active so m.activeTxnCount.Load() > 1.
+	bystander, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction(bystander): %v", err)
+	}
+	defer func() { _ = bystander.Abort() }()
+
+	// Case 1: single collection raw > 768 KiB must fall back to compressed WAL encoding.
+	beforeSingle := db.CommandWALDecisionStats().Total
+	txSingle, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction(single): %v", err)
+	}
+	for i := 0; i < 64; i++ {
+		id := []byte(fmt.Sprintf("big_%03d", i))
+		if matched, changed, err := txSingle.StageReadCommittedRebase(colSingle, id, makeRebase(7)); err != nil || !matched || !changed {
+			t.Fatalf("StageReadCommittedRebase(%s): matched=%v changed=%v err=%v", id, matched, changed, err)
+		}
+	}
+	if err := txSingle.Commit(ctx); err != nil {
+		t.Fatalf("Commit(single raw > 768 KiB with activeTxnCount>1) failed: %v", err)
+	}
+	if delta := db.CommandWALDecisionStats().Total - beforeSingle; delta != 1 {
+		t.Fatalf("single oversized wave-rebase WAL decision delta=%d, want 1 (compression preserved)", delta)
+	}
+
+	// Verify all 64 docs updated.
+	rtx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction(read): %v", err)
+	}
+	for i := 0; i < 64; i++ {
+		raw, err := rtx.Get(colSingle, []byte(fmt.Sprintf("big_%03d", i)))
+		if err != nil {
+			_ = rtx.Abort()
+			t.Fatalf("Get(big_%03d): %v", i, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			_ = rtx.Abort()
+			t.Fatalf("Unmarshal(big_%03d): %v", i, err)
+		}
+		if got := int(m["v"].(float64)); got != 7 {
+			_ = rtx.Abort()
+			t.Fatalf("big_%03d: v=%d, want 7", i, got)
+		}
+	}
+	_ = rtx.Abort()
+
+	// Case 2: multi-collection combined raw > 768 KiB (each col ~432 KiB < 768 KiB alone).
+	beforeMulti := db.CommandWALDecisionStats().Total
+	txMulti, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction(multi): %v", err)
+	}
+	for i := 0; i < 32; i++ {
+		id := []byte(fmt.Sprintf("big_%03d", i))
+		if matched, changed, err := txMulti.StageReadCommittedRebase(colA, id, makeRebase(9)); err != nil || !matched || !changed {
+			t.Fatalf("StageReadCommittedRebase(colA/%s): matched=%v changed=%v err=%v", id, matched, changed, err)
+		}
+		plainDoc := []byte(fmt.Sprintf(`{"id":%d,"v":9,"pad":"%s"}`, i, pad))
+		if ok, err := txMulti.Replace(colB, id, plainDoc); err != nil || !ok {
+			t.Fatalf("Replace(colB/%s): ok=%v err=%v", id, ok, err)
+		}
+	}
+	if err := txMulti.Commit(ctx); err != nil {
+		t.Fatalf("Commit(multi raw > 768 KiB with activeTxnCount>1) failed: %v", err)
+	}
+	if delta := db.CommandWALDecisionStats().Total - beforeMulti; delta != 2 {
+		t.Fatalf("multi oversized wave-rebase WAL decision delta=%d, want 2 (both collections compressed)", delta)
+	}
+}
+
+func TestW35_MixedOrdinaryAndRebaseOppositeShardsNoLivelock(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	pubDB, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = pubDB.Close() }()
+	db, err := pubDB.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	const colName = "w35_mixed_order"
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    colName,
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	keys := w29PickDistinctShardKeys(t, colName, 2)
+	kLow, kHigh := keys[0], keys[1]
+	if txnKeyShardIndex(colName, kLow) >= txnKeyShardIndex(colName, kHigh) {
+		t.Fatalf("expected distinct ascending shards: %s=%d %s=%d", kLow, txnKeyShardIndex(colName, kLow), kHigh, txnKeyShardIndex(colName, kHigh))
+	}
+
+	seedTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction(seed): %v", err)
+	}
+	for _, k := range keys {
+		if _, err := seedTx.Insert(colName, []byte(k), []byte(`{"n":0}`)); err != nil {
+			t.Fatalf("seed Insert(%s): %v", k, err)
+		}
+	}
+	if err := seedTx.Commit(ctx); err != nil {
+		t.Fatalf("Commit(seed): %v", err)
+	}
+
+	incFn := func(live []byte) ([]byte, bool, error) {
+		var m map[string]any
+		if err := json.Unmarshal(live, &m); err != nil {
+			return nil, false, err
+		}
+		m["n"] = int(m["n"].(float64)) + 1
+		out, err := json.Marshal(m)
+		return out, true, err
+	}
+
+	const iters = 25
+	runWorker := func(ordKey, rebaseKey string, tag int) error {
+		for iter := 0; iter < iters; iter++ {
+			committed := false
+			for attempt := 0; attempt < 50; attempt++ {
+				tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+				if err != nil {
+					return fmt.Errorf("worker %d iter %d begin: %w", tag, iter, err)
+				}
+				ordDoc := []byte(fmt.Sprintf(`{"n":%d}`, tag*1000+iter))
+				if ok, err := tx.Replace(colName, []byte(ordKey), ordDoc); err != nil || !ok {
+					_ = tx.Abort()
+					return fmt.Errorf("worker %d iter %d replace: ok=%v err=%w", tag, iter, ok, err)
+				}
+				if matched, changed, err := tx.StageReadCommittedRebase(colName, []byte(rebaseKey), incFn); err != nil || !matched || !changed {
+					_ = tx.Abort()
+					return fmt.Errorf("worker %d iter %d rebase: matched=%v changed=%v err=%w", tag, iter, matched, changed, err)
+				}
+				err = tx.Commit(ctx)
+				if err == nil {
+					committed = true
+					break
+				}
+				_ = tx.Abort()
+				if !errors.Is(err, ErrTxnConflict) {
+					return fmt.Errorf("worker %d iter %d commit: %w", tag, iter, err)
+				}
+			}
+			if !committed {
+				return fmt.Errorf("worker %d iter %d failed to commit after 50 retries (possible livelock)", tag, iter)
+			}
+		}
+		return nil
+	}
+
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errCh <- runWorker(kLow, kHigh, 1)
+	}()
+	go func() {
+		defer wg.Done()
+		errCh <- runWorker(kHigh, kLow, 2)
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for mixed ordinary/rebase opposite-shard workers")
+	}
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	w29AssertNoInFlightLeaks(t, mgr, 0)
 }

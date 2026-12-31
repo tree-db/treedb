@@ -154,6 +154,7 @@ func compileSelectWithContext(
 		if resolver != nil && stmt.Join.Table != "" {
 			if jcol, jerr := resolver.OpenCollection(stmt.Join.Table); jerr == nil && jcol != nil {
 				if jmeta := jcol.CachedMeta(); jmeta != nil {
+					c.joinMeta = *jmeta
 					c.joinSchema = jmeta.Options.RowSchema
 				}
 				c.joinDocFormat = jcol.StorageLayoutSummary().DocumentFormat
@@ -247,6 +248,7 @@ type selectCompiler struct {
 	unnestDecodeTarget string
 	joinTable          string
 	joinAlias          string
+	joinMeta           collections.CollectionMeta
 	joinSchema         *collections.RowSchema
 	joinDocFormat      collections.DocumentFormat
 	quantifiedTargets  map[int]string
@@ -1051,8 +1053,16 @@ func (c *selectCompiler) matchJoinFieldSegments(id *IdentExpr) ([]string, bool) 
 	if id == nil || len(id.Parts) < 2 {
 		return nil, false
 	}
+	resolveForeignSegs := func(segs []string) []string {
+		if len(segs) == 1 {
+			if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(c.joinMeta, segs[0]); ok {
+				return strings.Split(mappedPath, ".")
+			}
+		}
+		return segs
+	}
 	if c.joinAlias != "" && id.Parts[0] == c.joinAlias {
-		return id.Parts[1:], true
+		return resolveForeignSegs(id.Parts[1:]), true
 	}
 	// Explicit primary alias or primary table qualification takes precedence
 	// over falling back to the physical joined table name (e.g. primary aliased
@@ -1061,15 +1071,15 @@ func (c *selectCompiler) matchJoinFieldSegments(id *IdentExpr) ([]string, bool) 
 		return nil, false
 	}
 	if c.isForeignPrefix(id.Parts[0]) {
-		return id.Parts[1:], true
+		return resolveForeignSegs(id.Parts[1:]), true
 	}
 	if c.joinTable != "" {
 		if strings.Contains(c.joinTable, ".") {
 			if len(id.Parts) >= 3 && id.Parts[0]+"."+id.Parts[1] == c.joinTable {
-				return id.Parts[2:], true
+				return resolveForeignSegs(id.Parts[2:]), true
 			}
 		} else if len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == c.joinTable {
-			return id.Parts[2:], true
+			return resolveForeignSegs(id.Parts[2:]), true
 		}
 	}
 	return nil, false
@@ -1152,7 +1162,12 @@ func (c *selectCompiler) resolveJoinOnIdents(leftID, rightID *IdentExpr) (localF
 	default:
 		return "", "", fmt.Errorf("%w: JOIN ON must reference joined table %q (got %s = %s)", ErrSyntax, c.joinAlias, leftID.Path(), rightID.Path())
 	}
-	if c.unnestAlias != "" && c.matchesPrimaryQualifier(localID.Parts) && primaryPathCollidesVirtualAlias(localSegs, c.unnestAlias) {
+	if len(localSegs) == 1 {
+		if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(c.meta, localSegs[0]); ok {
+			localSegs = strings.Split(mappedPath, ".")
+		}
+	}
+	if c.unnestAlias != "" && (c.matchesPrimaryQualifier(localID.Parts) || len(localSegs) > 1) && primaryPathCollidesVirtualAlias(localSegs, c.unnestAlias) {
 		return "", "", fmt.Errorf("%w: primary-qualified JOIN ON key %s collides with UNNEST alias %q and requires execution via database/sql rather than CompileSelect", ErrUnsupportedSQL, localID.Path(), c.unnestAlias)
 	}
 	if segmentsHavePathSeparator(localSegs) || segmentsHavePathSeparator(foreignSegs) {
@@ -1496,11 +1511,19 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		// lhs AS public JOIN rhs`), reading `query.Field("rhs.a\\.b")` would be
 		// shadowed by activeVirtual["rhs"] in query.Compile. Extract directly
 		// from the primary document "_doc" with literal key segments instead.
-		if len(parts) > 0 && c.matchesPrimaryQualifier(n.Parts) &&
-			(primaryPathCollidesVirtualAlias(parts, c.joinAlias) || primaryPathCollidesVirtualAlias(parts, c.unnestAlias)) {
-			baseExpr := makeJSONExtractKeysStrictExpr(query.Field(query.PrimaryRawDocField), parts)
-			if len(parts) == 1 {
-				if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, parts[0]); needsDecode {
+		effParts := parts
+		mappedPrimaryPath := false
+		if len(parts) == 1 {
+			if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(c.meta, parts[0]); ok {
+				effParts = strings.Split(mappedPath, ".")
+				mappedPrimaryPath = true
+			}
+		}
+		if len(effParts) > 0 && (c.matchesPrimaryQualifier(n.Parts) || mappedPrimaryPath) &&
+			(primaryPathCollidesVirtualAlias(effParts, c.joinAlias) || primaryPathCollidesVirtualAlias(effParts, c.unnestAlias)) {
+			baseExpr := makeJSONExtractKeysStrictExpr(query.Field(query.PrimaryRawDocField), effParts)
+			if len(effParts) == 1 {
+				if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, effParts[0]); needsDecode {
 					return query.Call("CAST", baseExpr, query.Lit(query.StringValue(castTarget))), nil
 				}
 			}
@@ -2928,8 +2951,8 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 	// Multi-part identifier: resolve table qualification BEFORE stripping the
 	// primary prefix so an explicitly primary-qualified path like l.rhs."a.b"
 	// is never reclassified as a foreign reference after stripping "l".
-	if _, isForeign := c.matchJoinFieldSegments(id); isForeign {
-		return c.stripPrimaryPrefix(id.Path())
+	if fSegs, isForeign := c.matchJoinFieldSegments(id); isForeign {
+		return c.joinAlias + "." + encodeProjectorSegments(fSegs)
 	}
 	if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias {
 		return c.stripPrimaryPrefix(id.Path())

@@ -424,6 +424,7 @@ func TestGlobalSortMerge_AllNullableScalarTypesAscDescSpillAndSinglePartIdempote
 							{Name: "u_nn", Path: "u_nn", ValueType: ColumnStoreValueUint64, Nullable: false, Owner: TypedStorageOwnerColumnPart},
 							{Name: "f", Path: "f", ValueType: ColumnStoreValueDouble, Nullable: true, Owner: TypedStorageOwnerColumnPart},
 							{Name: "b", Path: "b", ValueType: ColumnStoreValueBool, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+							{Name: "extra_payload", Path: "extra_payload", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
 						}
 						sortKey := []ColumnSortKey{
 							{Column: "b", Direction: dirMode},
@@ -488,7 +489,8 @@ func TestGlobalSortMerge_AllNullableScalarTypesAscDescSpillAndSinglePartIdempote
 								idx := batch*(total/4) + r
 								id := []byte(fmt.Sprintf("k-%04d", idx))
 								m := map[string]any{
-									"u_nn": uintNNChoices[rng.Intn(len(uintNNChoices))],
+									"u_nn":          uintNNChoices[rng.Intn(len(uintNNChoices))],
+									"extra_payload": fmt.Sprintf("extra-%d", idx%7),
 								}
 								if p := intChoices[rng.Intn(len(intChoices))]; p != nil {
 									m["i"] = *p
@@ -754,6 +756,48 @@ func TestGlobalSortMerge_AllNullableScalarTypesAscDescSpillAndSinglePartIdempote
 		genAfterSecond := col.Meta().Options.ColumnStore.ActiveManifest.Generation
 		if genAfterSecond != genAfterFirst {
 			t.Fatalf("expected second single-part GlobalSortMerge to be idempotent no-op, gen advanced %d -> %d", genAfterFirst, genAfterSecond)
+		}
+		// Also verify single-part uint64 sort key (> MaxInt64) + extra non-key typed column
+		// compacts cleanly and is idempotent on a second call.
+		u64Col := createAndOpenJSONBenchTestCollection(t, mgr, &CollectionMeta{
+			Name: "single_part_u64_extra",
+			Options: CollectionOptions{
+				Engine:         EngineColumn,
+				DocumentFormat: DocumentFormatJSON,
+				PrimaryLayout:  PrimaryLayoutColumnShredded,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled: true,
+					Columns: []ColumnStoreColumn{
+						{Name: "u_key", Path: "u_key", ValueType: ColumnStoreValueUint64, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+						{Name: "note", Path: "note", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+					},
+					SortKey:         []ColumnSortKey{{Column: "u_key"}},
+					RetainedPayload: ColumnRetainedPayloadNonColumn,
+				},
+			},
+		})
+		if _, err := u64Col.InsertBatch(
+			[][]byte{[]byte("a"), []byte("b")},
+			[][]byte{
+				[]byte(fmt.Sprintf(`{"u_key":%d,"note":"max"}`, uint64(math.MaxUint64))),
+				[]byte(fmt.Sprintf(`{"u_key":%d,"note":"high"}`, uint64(1)<<63)),
+			},
+		); err != nil {
+			t.Fatalf("InsertBatch(u64Col): %v", err)
+		}
+		u64Gen0 := u64Col.Meta().Options.ColumnStore.ActiveManifest.Generation
+		if _, err := u64Col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{MergeInsertOnlyParts: true, GlobalSortMerge: true}); err != nil {
+			t.Fatalf("first u64Col ColumnStoreCompact: %v", err)
+		}
+		u64Gen1 := u64Col.Meta().Options.ColumnStore.ActiveManifest.Generation
+		if u64Gen1 <= u64Gen0 {
+			t.Fatalf("expected u64Col unsorted single part to compact (%d -> %d)", u64Gen0, u64Gen1)
+		}
+		if _, err := u64Col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{MergeInsertOnlyParts: true, GlobalSortMerge: true}); err != nil {
+			t.Fatalf("second u64Col ColumnStoreCompact: %v", err)
+		}
+		if u64Gen2 := u64Col.Meta().Options.ColumnStore.ActiveManifest.Generation; u64Gen2 != u64Gen1 {
+			t.Fatalf("expected second u64Col ColumnStoreCompact to be idempotent, gen %d -> %d", u64Gen1, u64Gen2)
 		}
 	})
 }

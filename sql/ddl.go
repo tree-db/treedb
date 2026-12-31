@@ -1630,8 +1630,9 @@ func buildCreateTableMetaWithProfile(
 				if err := collections.ValidateIndexPath(col.JSONPath); err != nil {
 					return fmt.Errorf("treedb/sql: invalid PATH %q for column %q: %w", col.JSONPath, col.Name, err)
 				}
-				if col.JSONPath == "_id" || col.JSONPath == "_doc" || col.JSONPath == "_score" {
-					return fmt.Errorf("treedb/sql: column %q PATH %q cannot reference reserved column %q", col.Name, col.JSONPath, col.JSONPath)
+				if col.JSONPath == "_id" || col.JSONPath == "_doc" || col.JSONPath == "_score" ||
+					strings.HasPrefix(col.JSONPath, "_id.") || strings.HasPrefix(col.JSONPath, "_doc.") || strings.HasPrefix(col.JSONPath, "_score.") {
+					return fmt.Errorf("treedb/sql: column %q PATH %q cannot reference reserved column or subtree", col.Name, col.JSONPath)
 				}
 			}
 			colIdxByName[col.Name] = i
@@ -1663,6 +1664,7 @@ func buildCreateTableMetaWithProfile(
 
 		if allowsColumnJSONPath && len(stmt.Columns) > 0 {
 			effectivePathOwner := make(map[string]string, len(stmt.Columns))
+			effectivePaths := make([]string, 0, len(stmt.Columns))
 			for _, col := range stmt.Columns {
 				effPath := col.Name
 				if col.JSONPath != "" {
@@ -1671,7 +1673,14 @@ func buildCreateTableMetaWithProfile(
 				if prevCol, dup := effectivePathOwner[effPath]; dup {
 					return fmt.Errorf("treedb/sql: duplicate column JSON path %q between columns %q and %q in CREATE TABLE %q", effPath, prevCol, col.Name, stmt.Name)
 				}
+				for _, prevPath := range effectivePaths {
+					if strings.HasPrefix(effPath, prevPath+".") || strings.HasPrefix(prevPath, effPath+".") {
+						return fmt.Errorf("treedb/sql: conflicting ancestor/descendant column JSON paths %q and %q between columns %q and %q in CREATE TABLE %q",
+							prevPath, effPath, effectivePathOwner[prevPath], col.Name, stmt.Name)
+					}
+				}
 				effectivePathOwner[effPath] = col.Name
+				effectivePaths = append(effectivePaths, effPath)
 				if col.JSONPath != "" && col.JSONPath != col.Name {
 					if _, collides := colIdxByName[col.JSONPath]; collides {
 						return fmt.Errorf("treedb/sql: column %q PATH %q conflicts with declared column %q in CREATE TABLE %q", col.Name, col.JSONPath, col.JSONPath, stmt.Name)
@@ -5798,6 +5807,17 @@ func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.Collection
 	return execCreateIndexWithBarrierAndCheck(ctx, mgr, stmt, acquireBarrier, true)
 }
 
+func resolveIndexFieldForMeta(meta collections.CollectionMeta, rawCol string) string {
+	if meta.Options.RowSchema != nil || rawCol == "" {
+		return rawCol
+	}
+	colName := resolveDocMetaColumn(meta, rawCol, false)
+	if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, colName); ok {
+		return mappedPath
+	}
+	return colName
+}
+
 func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateIndexStmt, acquireBarrier, checkConstraintNames bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -5900,7 +5920,7 @@ func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.Co
 				dir = collections.IndexDirectionDescending
 			}
 			components[i] = collections.IndexComponent{
-				Field:     c.Column,
+				Field:     resolveIndexFieldForMeta(meta, c.Column),
 				Direction: dir,
 			}
 		}
@@ -5943,6 +5963,11 @@ func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.Co
 			if err != nil {
 				return fmt.Errorf("treedb/sql: CREATE INDEX WHERE predicate: %w", err)
 			}
+			if pf != nil && meta.Options.RowSchema == nil {
+				for i := range pf.Conditions {
+					pf.Conditions[i].Field = resolveIndexFieldForMeta(meta, pf.Conditions[i].Field)
+				}
+			}
 			def.PartialFilter = pf
 		}
 		if stmt.IfNotExists && metaHasIndexName(meta, stmt.Name) {
@@ -5965,7 +5990,7 @@ func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.Co
 			if c.Desc {
 				return fmt.Errorf("%w: TEXT index column %q cannot specify DESC", ErrSyntax, c.Column)
 			}
-			fields[i] = collections.TextIndexField{Field: c.Column, Weight: 1.0}
+			fields[i] = collections.TextIndexField{Field: resolveIndexFieldForMeta(meta, c.Column), Weight: 1.0}
 		}
 		def := collections.TextIndexDefinition{
 			Name:   stmt.Name,
@@ -6028,7 +6053,7 @@ func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.Co
 		}
 		def := collections.VectorIndexDefinition{
 			Name:   stmt.Name,
-			Field:  stmt.Columns[0].Column,
+			Field:  resolveIndexFieldForMeta(meta, stmt.Columns[0].Column),
 			Metric: collections.VectorMetricCosine,
 		}
 		hasDim := false
@@ -9822,7 +9847,7 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 				dir = collections.IndexDirectionDescending
 			}
 			components[i] = collections.IndexComponent{
-				Field:     c.Column,
+				Field:     resolveIndexFieldForMeta(meta, c.Column),
 				Direction: dir,
 			}
 		}
@@ -9876,7 +9901,7 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 			if c.Desc {
 				return meta, false, fmt.Errorf("%w: TEXT index column %q cannot specify DESC", ErrSyntax, c.Column)
 			}
-			fields[i] = collections.TextIndexField{Field: c.Column, Weight: 1.0}
+			fields[i] = collections.TextIndexField{Field: resolveIndexFieldForMeta(meta, c.Column), Weight: 1.0}
 		}
 		def := collections.TextIndexDefinition{
 			Name:   stmt.Name,
@@ -9937,7 +9962,7 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 		}
 		def := collections.VectorIndexDefinition{
 			Name:   stmt.Name,
-			Field:  stmt.Columns[0].Column,
+			Field:  resolveIndexFieldForMeta(meta, stmt.Columns[0].Column),
 			Metric: collections.VectorMetricCosine,
 		}
 		hasDim := false

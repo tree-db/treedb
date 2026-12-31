@@ -29,6 +29,7 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"
+	"treedb.dev/internal/typedcolumn"
 )
 
 const (
@@ -9085,6 +9086,50 @@ func globalSortMergeSortKey(cfg ColumnStoreConfig) ([]ColumnSortKey, error) {
 	return cloneColumnSortKeys(cfg.SortKey), nil
 }
 
+var errSingleGenNotSorted = errors.New("collections: single generation not sorted")
+
+func decodeUint64SortColFromPartInto(
+	dst []uint64,
+	part *typedColumnAdapterPart,
+	colName string,
+	rowCount int,
+	reader *typedcolumn.GranuleReader,
+	blockScratch *[]uint64,
+) ([]uint64, error) {
+	col, ok := part.columnByName(colName)
+	if !ok {
+		return nil, fmt.Errorf("collections: columnar scan missing column %q", colName)
+	}
+	partCol, ok := part.Part.Columns[col.Definition.Name]
+	if !ok {
+		return nil, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+	}
+	if partCol.Definition.Type != col.Definition.Type || partCol.Definition.Encoding != col.Definition.Encoding {
+		return nil, fmt.Errorf("collections: typed-column adapter column %q type/encoding=(%s,%s) want (%s,%s)", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding, col.Definition.Type, col.Definition.Encoding)
+	}
+	if cap(dst) < rowCount {
+		dst = make([]uint64, rowCount)
+	} else {
+		dst = dst[:rowCount]
+	}
+	for blockIdx, block := range partCol.Blocks {
+		first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+		if first < 0 || blockRows < 0 || first > rowCount-blockRows {
+			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rowCount)
+		}
+		vals, err := reader.DecodeUint64Into((*blockScratch)[:0], block.Granule)
+		if err != nil {
+			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+		}
+		*blockScratch = vals
+		if len(vals) != blockRows {
+			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+		}
+		copy(dst[first:first+blockRows], vals)
+	}
+	return dst, nil
+}
+
 func (c *Collection) isSingleGenerationAlreadySorted(
 	ctx context.Context,
 	state columnStoreCompactionState,
@@ -9105,21 +9150,18 @@ func (c *Collection) isSingleGenerationAlreadySorted(
 		return true, nil
 	}
 	if allSortColsTyped {
-		hasUint64SortCol := false
-		for _, sf := range sortFields {
+		var skipCols []bool
+		for ci, sf := range sortFields {
 			if sf.ValueType == ColumnStoreValueUint64 {
-				hasUint64SortCol = true
-				break
+				if skipCols == nil {
+					skipCols = make([]bool, numSortCols)
+				}
+				skipCols[ci] = true
 			}
 		}
 		adapterOpts := typedColumnAdapterOptions{
 			Fields:        typedFields,
 			SchemaVersion: uint32(state.cfg.SchemaHash),
-		}
-		sortOnlyOpts := typedColumnAdapterOptions{
-			Fields:          sortFields,
-			SchemaVersion:   uint32(state.cfg.SchemaHash),
-			DictionaryModes: typedColumnValuesByCodeDictionaryModes(sortFields),
 		}
 		rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
 		if err != nil {
@@ -9136,8 +9178,14 @@ func (c *Collection) isSingleGenerationAlreadySorted(
 		batch := ProjectedColumnBatch{
 			Columns: make([]ProjectedColumnSlice, numSortCols),
 		}
-		var partBuf globalSortTypedPartBuffer
-		defer partBuf.resetRefs()
+		var (
+			u64Cols      [][]uint64
+			u64Reader    typedcolumn.GranuleReader
+			u64BlockVals []uint64
+		)
+		if skipCols != nil {
+			u64Cols = make([][]uint64, numSortCols)
+		}
 		prevKey := make([]globalSortKeyAtom, numSortCols)
 		curKey := make([]globalSortKeyAtom, numSortCols)
 		hasPrev := false
@@ -9158,36 +9206,6 @@ func (c *Collection) isSingleGenerationAlreadySorted(
 				return false, err
 			}
 			rawScratch = raw
-			if hasUint64SortCol {
-				part, rowCount, _, err := typedColumnAdapterParseProjectedPartWithLocators(sortOnlyOpts, raw, true)
-				if err != nil {
-					return false, err
-				}
-				if rowCount == 0 {
-					continue
-				}
-				if err := partBuf.decodeFromPart(part); err != nil {
-					return false, err
-				}
-				for r := 0; r < rowCount; r++ {
-					for ci := 0; ci < numSortCols; ci++ {
-						atom, err := partBuf.sortAtomAt(ci, r)
-						if err != nil {
-							partBuf.resetRefs()
-							return false, err
-						}
-						curKey[ci] = atom
-					}
-					if hasPrev && compareGlobalSortKey(prevKey, curKey, sortDirs) > 0 {
-						partBuf.resetRefs()
-						return false, nil
-					}
-					copy(prevKey, curKey)
-					hasPrev = true
-				}
-				partBuf.resetRefs()
-				continue
-			}
 			part, rowCount, _, err := typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, false)
 			if err != nil {
 				return false, err
@@ -9196,11 +9214,25 @@ func (c *Collection) isSingleGenerationAlreadySorted(
 				continue
 			}
 			batch.Rows = rowCount
-			if _, _, err := typedColumnAdapterDecodeProjectedBatchWithMask(part, sortNames, sortFields, scanDst, &scanColNames, nil, &batch); err != nil {
+			if _, _, err := typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
+				part, sortNames, sortFields, skipCols, scanDst, &scanColNames, nil, &batch, false, false, false, false,
+			); err != nil {
 				return false, err
+			}
+			for ci := 0; ci < numSortCols; ci++ {
+				if skipCols != nil && skipCols[ci] {
+					u64Cols[ci], err = decodeUint64SortColFromPartInto(u64Cols[ci], part, sortNames[ci], rowCount, &u64Reader, &u64BlockVals)
+					if err != nil {
+						return false, err
+					}
+				}
 			}
 			for r := 0; r < rowCount; r++ {
 				for ci := 0; ci < numSortCols; ci++ {
+					if skipCols != nil && skipCols[ci] {
+						curKey[ci] = globalSortKeyAtom{isUint64: true, u64: u64Cols[ci][r]}
+						continue
+					}
 					atom, err := globalSortAtomFromProjectedSlice(&batch.Columns[ci], sortFields[ci].ValueType, r)
 					if err != nil {
 						return false, err
@@ -9255,8 +9287,8 @@ func (c *Collection) isSingleGenerationAlreadySorted(
 		if ar.Reason == ColumnPublishOperationDelete {
 			continue
 		}
-		var rowAssetVals [][]columnDeclaredValue
-		rowCount := 0
+		partLoaded := false
+		physRow := 0
 		subView := view
 		subView.AssetRefs = view.AssetRefs[idx : idx+1]
 		if tref, ok := typedRefsByGen[ar.Ref.Generation]; ok {
@@ -9272,54 +9304,57 @@ func (c *Collection) isSingleGenerationAlreadySorted(
 				if len(row.Values) != expectedRowCols {
 					return fmt.Errorf("collections: global sort-merge row values=%d want %d", len(row.Values), expectedRowCols)
 				}
-				if expectedRowCols > 0 {
-					cloned := make([]columnDeclaredValue, expectedRowCols)
-					for ci := range cloned {
-						cloneColumnDeclaredValueInto(&cloned[ci], row.Values[ci])
+				partRow := physRow
+				if len(typedFields) > 0 {
+					if !partLoaded {
+						if lErr := c.loadInsertOnlyPointerFreePart(state, ar.Ref.Generation, typedFields, typedDictModes, &typedCache, &partBuf); lErr != nil {
+							return lErr
+						}
+						partLoaded = true
 					}
-					rowAssetVals = append(rowAssetVals, cloned)
+					if physRow >= partBuf.rows {
+						return fmt.Errorf("collections: global sort-merge row_count=%d >= typed_column_part rows=%d", physRow, partBuf.rows)
+					}
+					if partBuf.hasRowByPrimaryID {
+						var rErr error
+						partRow, rErr = partBuf.resolveRow(physRow)
+						if rErr != nil {
+							return rErr
+						}
+					}
 				}
-				rowCount++
+				physRow++
+				for si, allIdx := range sortColIdxInAll {
+					route := colRoutes[allIdx]
+					var (
+						atom globalSortKeyAtom
+						aErr error
+					)
+					if route.isTyped {
+						atom, aErr = partBuf.sortAtomAt(route.srcIdx, partRow)
+					} else {
+						atom, aErr = globalSortAtomFromDeclaredValue(row.Values[route.srcIdx])
+					}
+					if aErr != nil {
+						return aErr
+					}
+					curKey[si] = atom
+				}
+				if hasPrev && compareGlobalSortKey(prevKey, curKey, sortDirs) > 0 {
+					return errSingleGenNotSorted
+				}
+				copy(prevKey, curKey)
+				hasPrev = true
 				return nil
 			},
 		})
+		partBuf.resetRefs()
 		if err != nil {
-			return false, err
-		}
-		if rowCount == 0 {
-			continue
-		}
-		if err := c.loadInsertOnlyPointerFreePart(state, ar.Ref.Generation, typedFields, typedDictModes, &typedCache, &partBuf); err != nil {
-			return false, err
-		}
-		for physRow := 0; physRow < rowCount; physRow++ {
-			partRow := physRow
-			if partBuf.hasRowByPrimaryID {
-				partRow, err = partBuf.resolveRow(physRow)
-				if err != nil {
-					return false, err
-				}
-			}
-			for si, allIdx := range sortColIdxInAll {
-				route := colRoutes[allIdx]
-				var atom globalSortKeyAtom
-				if route.isTyped {
-					atom, err = partBuf.sortAtomAt(route.srcIdx, partRow)
-				} else {
-					atom, err = globalSortAtomFromDeclaredValue(rowAssetVals[physRow][route.srcIdx])
-				}
-				if err != nil {
-					return false, err
-				}
-				curKey[si] = atom
-			}
-			if hasPrev && compareGlobalSortKey(prevKey, curKey, sortDirs) > 0 {
+			if errors.Is(err, errSingleGenNotSorted) {
 				return false, nil
 			}
-			copy(prevKey, curKey)
-			hasPrev = true
+			return false, err
 		}
-		partBuf.resetRefs()
 	}
 	return true, nil
 }
@@ -11012,20 +11047,23 @@ func (c *Collection) sampleGlobalSortSplitters(
 			batch := ProjectedColumnBatch{
 				Columns: make([]ProjectedColumnSlice, len(sortNames)),
 			}
-			hasUint64SortCol := false
-			for _, sf := range sortFields {
+			var skipCols []bool
+			for ci, sf := range sortFields {
 				if sf.ValueType == ColumnStoreValueUint64 {
-					hasUint64SortCol = true
-					break
+					if skipCols == nil {
+						skipCols = make([]bool, len(sortNames))
+					}
+					skipCols[ci] = true
 				}
 			}
-			sortOnlyOpts := typedColumnAdapterOptions{
-				Fields:          sortFields,
-				SchemaVersion:   uint32(state.cfg.SchemaHash),
-				DictionaryModes: typedColumnValuesByCodeDictionaryModes(sortFields),
+			var (
+				u64Cols      [][]uint64
+				u64Reader    typedcolumn.GranuleReader
+				u64BlockVals []uint64
+			)
+			if skipCols != nil {
+				u64Cols = make([][]uint64, len(sortNames))
 			}
-			var partBuf globalSortTypedPartBuffer
-			defer partBuf.resetRefs()
 			var localSamples [][]globalSortKeyAtom
 
 			for {
@@ -11052,15 +11090,7 @@ func (c *Collection) sampleGlobalSortSplitters(
 				}
 				rawScratch = raw
 
-				var (
-					part     *typedColumnAdapterPart
-					rowCount int
-				)
-				if hasUint64SortCol {
-					part, rowCount, _, err = typedColumnAdapterParseProjectedPartWithLocators(sortOnlyOpts, raw, true)
-				} else {
-					part, rowCount, _, err = typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, false)
-				}
+				part, rowCount, _, err := typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, false)
 				if err != nil {
 					setErr(err)
 					return
@@ -11068,16 +11098,20 @@ func (c *Collection) sampleGlobalSortSplitters(
 				if rowCount == 0 {
 					continue
 				}
-				if hasUint64SortCol {
-					if err := partBuf.decodeFromPart(part); err != nil {
-						setErr(err)
-						return
-					}
-				} else {
-					batch.Rows = rowCount
-					if _, _, err := typedColumnAdapterDecodeProjectedBatchWithMask(part, sortNames, sortFields, scanDst, &scanColNames, nil, &batch); err != nil {
-						setErr(err)
-						return
+				batch.Rows = rowCount
+				if _, _, err := typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
+					part, sortNames, sortFields, skipCols, scanDst, &scanColNames, nil, &batch, false, false, false, false,
+				); err != nil {
+					setErr(err)
+					return
+				}
+				for ci := range sortNames {
+					if skipCols != nil && skipCols[ci] {
+						u64Cols[ci], err = decodeUint64SortColFromPartInto(u64Cols[ci], part, sortNames[ci], rowCount, &u64Reader, &u64BlockVals)
+						if err != nil {
+							setErr(err)
+							return
+						}
 					}
 				}
 				take := samplesPerPart
@@ -11089,7 +11123,7 @@ func (c *Collection) sampleGlobalSortSplitters(
 				}
 				numSortCols := len(sortNames)
 				atomSlab := make([]globalSortKeyAtom, take*numSortCols)
-				sortedOK := !hasUint64SortCol &&
+				sortedOK := skipCols == nil &&
 					len(part.Part.Descriptor.SortKey) >= len(sortNames) &&
 					part.Part.Descriptor.SortKey[0].Column == sortNames[0] &&
 					globalSortPartMatchesSortKey(columnSortKeysFromTypedColumnSortKeys(part.Part.Descriptor.SortKey), sortNames, sortDirs)
@@ -11112,17 +11146,12 @@ func (c *Collection) sampleGlobalSortSplitters(
 					off := s * numSortCols
 					tup := atomSlab[off : off+numSortCols : off+numSortCols]
 					for ci := range sortNames {
-						var (
-							atom globalSortKeyAtom
-							aErr error
-						)
-						if hasUint64SortCol {
-							atom, aErr = partBuf.sortAtomAt(ci, r)
-						} else {
-							atom, aErr = globalSortAtomFromProjectedSlice(&batch.Columns[ci], sortFields[ci].ValueType, r)
+						if skipCols != nil && skipCols[ci] {
+							tup[ci] = globalSortKeyAtom{isUint64: true, u64: u64Cols[ci][r]}
+							continue
 						}
+						atom, aErr := globalSortAtomFromProjectedSlice(&batch.Columns[ci], sortFields[ci].ValueType, r)
 						if aErr != nil {
-							partBuf.resetRefs()
 							setErr(aErr)
 							return
 						}
@@ -11133,9 +11162,6 @@ func (c *Collection) sampleGlobalSortSplitters(
 					}
 					prevTup = tup
 					localSamples = append(localSamples, tup)
-				}
-				if hasUint64SortCol {
-					partBuf.resetRefs()
 				}
 				partBounds[idx] = partBoundsInfo{
 					assetIdx: idx,

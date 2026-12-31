@@ -868,6 +868,11 @@ func compileUpdateOpsWithMetaInto(dst []compiledUpdateOp, ctx context.Context, a
 		if err := normalizeUpdateOpUUIDValue(&ops[i]); err != nil {
 			return nil, err
 		}
+		if schema == nil {
+			if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, ops[i].Path); ok {
+				ops[i].Path = mappedPath
+			}
+		}
 	}
 	for _, op := range ops {
 		if op.Kind == updateOpSet && op.RowCol != nil && op.DefaultCol == nil {
@@ -8811,6 +8816,20 @@ func evalMultiUpdateOpsWithMetaCore(
 			rowOps = append(rowOps, op)
 		}
 		allOps[ri] = rowOps
+	}
+	if schema == nil {
+		if res != nil && res.ec != nil && res.ec.mgr != nil && res.targetTable != "" {
+			if err := validatePerRowUpdateOpsEnumColumns(res.ec.ctx, res.ec.mgr, res.targetTable, allOps); err != nil {
+				return nil, lease, err
+			}
+		}
+		for ri := range allOps {
+			for oi := range allOps[ri] {
+				if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, allOps[ri][oi].Path); ok {
+					allOps[ri][oi].Path = mappedPath
+				}
+			}
+		}
 	}
 	return allOps, lease, nil
 }

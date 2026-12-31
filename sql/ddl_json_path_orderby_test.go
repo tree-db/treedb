@@ -403,11 +403,13 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 		t.Fatalf("got (%q, %q), want (\"/v1/posts\", \"create\")", gotPath, gotOp)
 	}
 
-	// 2. ENGINE = hybrid WITH (document_format = 'json') supports PATH '...' and round-trips SHOW CREATE TABLE.
-	if _, err := db.ExecContext(ctx, `CREATE TABLE hybrid_json (kind TEXT NOT NULL, op TEXT PATH 'commit.operation') ENGINE = hybrid WITH (document_format = 'json') ORDER BY (kind, op)`); err != nil {
+	// 2. ENGINE = hybrid WITH (document_format = 'json') supports PATH '...' across
+	//    INSERT, SELECT, UPDATE (direct, numeric increment, and UPDATE ... FROM),
+	//    secondary/UNIQUE indexes (including transactional CREATE INDEX), and SHOW CREATE TABLE.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE hybrid_json (kind TEXT NOT NULL, op TEXT PATH 'commit.operation', cnt BIGINT PATH 'commit.cnt') ENGINE = hybrid WITH (document_format = 'json') ORDER BY (kind, op)`); err != nil {
 		t.Fatalf("CREATE TABLE hybrid_json: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO hybrid_json (kind, op) VALUES ('commit', 'create'), ('identity', NULL)`); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO hybrid_json (kind, op, cnt) VALUES ('commit', 'create', 10), ('identity', NULL, NULL)`); err != nil {
 		t.Fatalf("INSERT hybrid_json: %v", err)
 	}
 	var hybridCreateCnt int64
@@ -417,12 +419,107 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 	if hybridCreateCnt != 1 {
 		t.Fatalf("hybrid_json op='create' count = %d, want 1", hybridCreateCnt)
 	}
+
+	// Direct UPDATE and numeric increment UPDATE on PATH columns must mutate nested JSON paths.
+	if _, err := db.ExecContext(ctx, `UPDATE hybrid_json SET op = 'update', cnt = cnt + 5 WHERE kind = 'commit'`); err != nil {
+		t.Fatalf("UPDATE hybrid_json direct + inc: %v", err)
+	}
+	var updatedOp, updatedDoc string
+	var updatedCnt int64
+	if err := db.QueryRowContext(ctx, `SELECT op, cnt, _doc FROM hybrid_json WHERE kind = 'commit'`).Scan(&updatedOp, &updatedCnt, &updatedDoc); err != nil {
+		t.Fatalf("SELECT after UPDATE hybrid_json: %v", err)
+	}
+	if updatedOp != "update" || updatedCnt != 15 {
+		t.Fatalf("after UPDATE hybrid_json got (op=%q, cnt=%d), want (\"update\", 15)", updatedOp, updatedCnt)
+	}
+	var updatedMap map[string]any
+	if err := json.Unmarshal([]byte(updatedDoc), &updatedMap); err != nil {
+		t.Fatalf("Unmarshal updated _doc %q: %v", updatedDoc, err)
+	}
+	if _, strayTop := updatedMap["op"]; strayTop {
+		t.Fatalf("UPDATE wrote stray top-level 'op' instead of nested commit.operation: %v", updatedMap)
+	}
+
+	// Multi-row UPDATE ... FROM on PATH columns must also mutate nested JSON paths.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE op_patch (k TEXT NOT NULL, next_op TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE op_patch: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO op_patch (k, next_op) VALUES ('commit', 'delete')`); err != nil {
+		t.Fatalf("INSERT op_patch: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE hybrid_json SET op = op_patch.next_op FROM op_patch WHERE hybrid_json.kind = op_patch.k`); err != nil {
+		t.Fatalf("UPDATE ... FROM hybrid_json: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT op FROM hybrid_json WHERE kind = 'commit'`).Scan(&updatedOp); err != nil {
+		t.Fatalf("SELECT after UPDATE ... FROM: %v", err)
+	}
+	if updatedOp != "delete" {
+		t.Fatalf("after UPDATE ... FROM op = %q, want \"delete\"", updatedOp)
+	}
+
+	// Secondary UNIQUE index on a PATH column (both direct and transactional CREATE UNIQUE INDEX)
+	// must index nested commit.operation and reject duplicate nested values.
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_hybrid_op ON hybrid_json (op) WITH (value_type = 'string')`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX idx_hybrid_op: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO hybrid_json (kind, op, cnt) VALUES ('commit', 'delete', 1)`); err == nil {
+		t.Fatalf("expected unique violation inserting duplicate nested op='delete', got nil")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO hybrid_json (kind, op, cnt) VALUES ('commit', 'create', 2)`); err != nil {
+		t.Fatalf("INSERT distinct nested op='create' with unique index: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_hybrid_cnt ON hybrid_json (cnt) WITH (value_type = 'int64') WHERE op = 'delete'`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX idx_hybrid_cnt WHERE op = 'delete': %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO hybrid_json (kind, op, cnt) VALUES ('commit', 'repost', 15)`); err != nil {
+		t.Fatalf("INSERT distinct op='repost' with cnt=15 outside partial index filter: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE hybrid_json SET op = 'delete' WHERE op = 'repost'`); err == nil {
+		t.Fatalf("expected partial unique index violation updating op='repost' (cnt=15) to op='delete' (colliding with existing op='delete', cnt=15), got nil")
+	}
+
 	_, hybridShow := orderbyShowCreateTable(t, db, "hybrid_json")
 	if !strings.Contains(hybridShow, "PATH 'commit.operation'") || !strings.Contains(hybridShow, "document_format = 'json'") {
 		t.Fatalf("SHOW CREATE TABLE hybrid_json = %s, want PATH and document_format = 'json'", hybridShow)
 	}
 	if _, err := db.ExecContext(ctx, strings.Replace(hybridShow, "CREATE TABLE hybrid_json ", "CREATE TABLE hybrid_json_rt ", 1)); err != nil {
 		t.Fatalf("replay SHOW CREATE TABLE hybrid_json (%q): %v", hybridShow, err)
+	}
+
+	// ENUM validation on UPDATE of a PATH column + JOIN on PATH columns (including alias-collision guard).
+	if _, err := db.ExecContext(ctx, `CREATE TYPE hybrid_op_enum AS ENUM ('create', 'update', 'delete')`); err != nil {
+		t.Fatalf("CREATE TYPE hybrid_op_enum: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE enum_path_tbl (id TEXT NOT NULL, op hybrid_op_enum PATH 'commit.operation') ENGINE = hybrid WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE enum_path_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO enum_path_tbl (id, op) VALUES ('e1', 'create')`); err != nil {
+		t.Fatalf("INSERT enum_path_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE enum_path_tbl SET op = 'not_in_enum' WHERE id = 'e1'`); err == nil {
+		t.Fatalf("expected ENUM validation failure on UPDATE of PATH column, got nil")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE enum_path_tbl SET op = 'delete' WHERE id = 'e1'`); err != nil {
+		t.Fatalf("valid ENUM UPDATE on PATH column: %v", err)
+	}
+
+	// JOIN where both local and foreign tables use PATH columns AND joined alias is "commit"
+	// (testing primary PATH alias-shadowing protection + foreign PATH projection & JOIN ON).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE join_rhs_path (op_key TEXT PATH 'rhs.operation', label TEXT PATH 'rhs.label') ENGINE = hybrid WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE join_rhs_path: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX idx_rhs_op ON join_rhs_path (op_key) WITH (value_type = 'string')`); err != nil {
+		t.Fatalf("CREATE INDEX idx_rhs_op: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO join_rhs_path (op_key, label) VALUES ('delete', 'DeletedOp')`); err != nil {
+		t.Fatalf("INSERT join_rhs_path: %v", err)
+	}
+	var jLocalOp, jForeignLabel string
+	if err := db.QueryRowContext(ctx, `SELECT l.op, "commit".label FROM enum_path_tbl AS l JOIN join_rhs_path AS "commit" ON l.op = "commit".op_key`).Scan(&jLocalOp, &jForeignLabel); err != nil {
+		t.Fatalf("SELECT JOIN on PATH columns with colliding alias: %v", err)
+	}
+	if jLocalOp != "delete" || jForeignLabel != "DeletedOp" {
+		t.Fatalf("JOIN on PATH columns got (%q, %q), want (\"delete\", \"DeletedOp\")", jLocalOp, jForeignLabel)
 	}
 
 	// 3. Invalid PATH syntax and unsupported engines fail closed with clear errors.
@@ -481,6 +578,18 @@ func TestCreateTablePathClauseValidationAndHybridSupport(t *testing.T) {
 		{
 			name: "reserved_id_path",
 			sql:  `CREATE TABLE bad_res_id (a TEXT PATH '_id') ENGINE = column`,
+		},
+		{
+			name: "reserved_id_subtree_path",
+			sql:  `CREATE TABLE bad_res_id_sub (a TEXT PATH '_id.child') ENGINE = column`,
+		},
+		{
+			name: "ancestor_descendant_path_collision_default_and_nested",
+			sql:  `CREATE TABLE bad_anc_desc1 (meta TEXT, op TEXT PATH 'meta.op') ENGINE = column`,
+		},
+		{
+			name: "ancestor_descendant_path_collision_both_nested",
+			sql:  `CREATE TABLE bad_anc_desc2 (a TEXT PATH 'commit.meta', b TEXT PATH 'commit.meta.op') ENGINE = column`,
 		},
 		{
 			name: "engine_row_rejected",

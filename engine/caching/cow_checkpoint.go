@@ -797,6 +797,12 @@ func (db *DB) rotateCOWFrontier(ctx context.Context, postFrontier bool, captured
 // admitted writer before semantic-preserving index maintenance. Storage IO and
 // retirement run outside writeMu; the existing cutover flags exclude new writes.
 func (db *DB) vacuumCOWCheckpointBasis(automatic bool) error {
+	if automatic {
+		// maybeVacuumSparseIndexOnCheckpoint is a guaranteed no-op for
+		// automatic background checkpoints; skip closing post-frontier
+		// admission and taking an exclusive writeMu fence.
+		return nil
+	}
 	db.checkpointMu.Lock()
 	db.checkpointPostFrontierAdmission.Store(false)
 	db.checkpointWriteCutoverActive.Store(true)

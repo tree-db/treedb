@@ -159,9 +159,15 @@ func (l *Lexer) skipWhitespaceAndComments() error {
 	n := len(s)
 	for l.pos < n {
 		c := s[l.pos]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
-			l.pos++
-			continue
+		if c > '/' {
+			break
+		}
+		if c <= ' ' {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+				l.pos++
+				continue
+			}
+			break
 		}
 		if c == '-' && l.pos+1 < n && s[l.pos+1] == '-' {
 			l.pos += 2

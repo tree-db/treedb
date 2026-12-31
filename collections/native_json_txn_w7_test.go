@@ -117,9 +117,13 @@ func TestW7_1384_PerBufferPoolCapsByteBoundedAndOversizedDrop(t *testing.T) {
 	overEffs[0].Key = []byte("ov-eff")
 
 	tx.releaseStageBuffersBeforeDurableWait()
-	if overRows[0].id != nil || overChanged[0].documentID != nil || overMuts[0].Key != nil || overEffs[0].Key != nil {
+	if tx.batchRowsOverflow != nil || tx.batchChangedOverflow != nil || tx.batchMutationsOverflow != nil || tx.batchEffectsOverflow != nil {
 		_ = tx.releasePooled()
-		t.Fatalf("oversized overflow slices were not cleared before durable wait")
+		t.Fatalf("oversized overflow slices were not dropped before durable wait")
+	}
+	if overRows[0].id == nil || overChanged[0].documentID == nil || overMuts[0].Key == nil || overEffs[0].Key == nil {
+		_ = tx.releasePooled()
+		t.Fatalf("expected dropped oversized overflow slices to skip redundant clear (W41-5)")
 	}
 	if cap(tx.pooledDeps) > nativeJSONTxnDepsPoolMaxCap ||
 		cap(tx.batchRows) > nativeJSONTxnBatchRowsPoolMaxCap ||

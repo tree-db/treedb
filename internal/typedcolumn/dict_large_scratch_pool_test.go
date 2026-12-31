@@ -420,39 +420,51 @@ func TestDecodeIndexedDictionarySectionForModes_LargeScratchReuseAndNoAliasing(t
 	assertFlatMatches(t, "denseA.dense_url", outDenseA.FlatValuesByCode["dense_url"], denseValsA)
 	assertFlatMatches(t, "denseB.dense_url", outDenseB.FlatValuesByCode["dense_url"], denseValsB)
 
-	// Verify steady-state large scratch reuse on repeated >8 MiB front-coded decodes:
-	// after warming dictBlockLargeScratchPool, decoding big_url must NOT allocate
-	// the >8 MiB ZSTD decompression buffer again.
+	// Functional check: selecting only big_url exercises skipping small_tag in a
+	// multi-column section, so keep it enabled under -race as well.
 	modesBigOnly := map[string]DictionaryDecodeMode{
 		"big_url": {FlatValuesByCode: true, SkipUTF8Validation: true},
 	}
-	if _, err := decodeTestIndexedDictSection(secMixedA, modesBigOnly); err != nil {
-		t.Fatalf("warm big_url: %v", err)
+	outBigOnly, err := decodeTestIndexedDictSection(secMixedA, modesBigOnly)
+	if err != nil {
+		t.Fatalf("decode big_url only: %v", err)
 	}
-	res := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			out, derr := decodeTestIndexedDictSection(secMixedA, modesBigOnly)
-			if derr != nil {
-				b.Fatal(derr)
-			}
-			if out.FlatValuesByCode["big_url"].Len() != len(fcLargeValsA) {
-				b.Fatalf("unexpected len")
-			}
+	if outBigOnly.FlatValuesByCode["big_url"].Len() != len(fcLargeValsA) {
+		t.Fatalf("big_url only len=%d want %d", outBigOnly.FlatValuesByCode["big_url"].Len(), len(fcLargeValsA))
+	}
+
+	// Verify steady-state large scratch reuse on repeated >8 MiB front-coded decodes:
+	// after warming dictBlockLargeScratchPool, decoding big_url must NOT allocate
+	// the >8 MiB ZSTD decompression buffer again. Skip the byte-rate assertion
+	// under -race because Go's race detector intentionally discards ~25% of
+	// sync.Pool.Put calls and 10.6 MiB/op outputs trigger frequent GC sweeps.
+	if !queryReadyTestRaceEnabled {
+		if _, err := decodeTestIndexedDictSection(secMixedA, modesBigOnly); err != nil {
+			t.Fatalf("warm big_url: %v", err)
 		}
-	})
-	// Output FlatDictionary itself is fcTotalA (~10.0 MiB) + offsets (~0.56 MiB) ≈ 10.6 MiB.
-	// Without dictBlockLargeScratchPool, ZSTD decode allocates an EXTRA ~9.5 MiB/op
-	// (~20.1 MiB/op total). With pooling, steady-state B/op is ~10.6 MiB/op (or
-	// ~13–15 MiB/op under -race because the race detector intentionally discards
-	// ~25% of sync.Pool.Put calls). Bound at output + 60% of rawLen so unpooled
-	// (~100% of rawLen) reliably fails while -race passes cleanly.
-	maxExpectedBPerOp := int64(fcTotalA) + int64((len(fcLargeValsA)+1)*4) + int64(len(fcLargeRawA)*3/5) + (1 << 20)
-	t.Logf("large front-coded (>8 MiB ZSTD) decode: %d B/op (maxExpected=%d B/op, rawLen=%d)",
-		res.AllocedBytesPerOp(), maxExpectedBPerOp, len(fcLargeRawA))
-	if res.AllocedBytesPerOp() > maxExpectedBPerOp {
-		t.Fatalf("large front-coded ZSTD decode allocated %d B/op > %d B/op (large scratch pool not reused)",
-			res.AllocedBytesPerOp(), maxExpectedBPerOp)
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				out, derr := decodeTestIndexedDictSection(secMixedA, modesBigOnly)
+				if derr != nil {
+					b.Fatal(derr)
+				}
+				if out.FlatValuesByCode["big_url"].Len() != len(fcLargeValsA) {
+					b.Fatalf("unexpected len")
+				}
+			}
+		})
+		// Output FlatDictionary itself is fcTotalA (~10.0 MiB) + offsets (~0.56 MiB) ≈ 10.6 MiB.
+		// Without dictBlockLargeScratchPool, ZSTD decode allocates an EXTRA ~9.5 MiB/op
+		// (~20.1 MiB/op total). With pooling, steady-state B/op is ~10.6 MiB/op.
+		// Bound at output + 60% of rawLen so unpooled (~100% of rawLen) reliably fails.
+		maxExpectedBPerOp := int64(fcTotalA) + int64((len(fcLargeValsA)+1)*4) + int64(len(fcLargeRawA)*3/5) + (1 << 20)
+		t.Logf("large front-coded (>8 MiB ZSTD) decode: %d B/op (maxExpected=%d B/op, rawLen=%d)",
+			res.AllocedBytesPerOp(), maxExpectedBPerOp, len(fcLargeRawA))
+		if res.AllocedBytesPerOp() > maxExpectedBPerOp {
+			t.Fatalf("large front-coded ZSTD decode allocated %d B/op > %d B/op (large scratch pool not reused)",
+				res.AllocedBytesPerOp(), maxExpectedBPerOp)
+		}
 	}
 
 	// Parallel -race stress test across 8 goroutines mixing front-coded and dense >8 MiB blocks.

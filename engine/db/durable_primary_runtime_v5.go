@@ -231,6 +231,7 @@ func (db *DB) recoverDurablePrimaryV5(idx *indexGen) (retErr error) {
 	p.SetPageCount(selected.Record.TotalPages)
 	db.installDurableRootSelectionV1(selected)
 	db.durableRoot.primary = primary
+	db.captureRecoveredRemoteDurableClosure(idx, selected)
 	a.AdoptPendingRootMetadata(r, primaryStateDescriptorChargeV5())
 	primary.metadataCharge -= primaryStateDescriptorChargeV5()
 	primary.slotResources = [2]*rootpublication.StableResourceSet{} // transferred to original DB slots

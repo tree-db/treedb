@@ -20,8 +20,15 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"treedb.dev/engine/db"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/leafrefscan"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/rangehttp"
 	"treedb.dev/internal/remotereader"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/readonly/remote"
 )
 
@@ -11651,6 +11658,7 @@ type tracingRangeFSBackend struct {
 	mu           sync.Mutex
 	rangeCalls   int
 	rangeBytes   int64
+	callsByKey   map[string]int
 	uniqueStacks map[string]int
 }
 
@@ -11661,6 +11669,10 @@ func (b *tracingRangeFSBackend) recordRange(op, key string, off, length int64) {
 	b.mu.Lock()
 	b.rangeCalls++
 	b.rangeBytes += length
+	if b.callsByKey == nil {
+		b.callsByKey = make(map[string]int)
+	}
+	b.callsByKey[key]++
 	if b.uniqueStacks == nil {
 		b.uniqueStacks = make(map[string]int)
 	}
@@ -11893,4 +11905,524 @@ func TestOpenHybridSnapshot_ColdOpenAvoidsRemoteSegmentScans(t *testing.T) {
 
 	t.Run("ClosedSnapshot", func(t *testing.T) { runCase(t, false) })
 	t.Run("LiveStagedSnapshot", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestOpenHybridSnapshot_LocalWriteCloseSkipsUntouchedRemoteOuterLeaves(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	coldVal := bytes.Repeat([]byte("cold-outer-leaf-value-payload-0123456789-"), 8)
+
+	// Write three distinct key ranges across separate open/close cycles so
+	// multiple remote leaf_vlog segments exist, with the earliest segments
+	// holding keys disjoint from the hot write range ("zzz-hot/...").
+	prefixes := []string{"aaa-cold", "mmm-cold", "ttt-cold"}
+	for _, pfx := range prefixes {
+		opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, srcDir)
+		opts.ValueLog.PointerThreshold = 64
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open(src %s): %v", pfx, err)
+		}
+		for i := 0; i < 300; i++ {
+			k := fmt.Sprintf("%s/%06d", pfx, i)
+			if err := d.Set([]byte(k), coldVal); err != nil {
+				_ = d.Close()
+				t.Fatalf("Set(%s): %v", k, err)
+			}
+		}
+		if err := d.Checkpoint(); err != nil {
+			_ = d.Close()
+			t.Fatalf("Checkpoint(%s): %v", pfx, err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close(%s): %v", pfx, err)
+		}
+	}
+
+	fsb, err := NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	const remotePrefix = "hybrid-write-close"
+	manifest, err := PublishIncrementalSnapshot(ctx, nil, srcDir, fsb, remotePrefix, nil, PublishOptions{
+		SnapshotID: "snap-hybrid-write-close-1",
+	})
+	if err != nil {
+		t.Fatalf("PublishIncrementalSnapshot: %v", err)
+	}
+	var remoteLeafObjKeys []string
+	for _, seg := range manifest.RemoteSegments {
+		if strings.HasPrefix(seg.Path, "leaf_vlog/") {
+			remoteLeafObjKeys = append(remoteLeafObjKeys, joinPrefixKey(remotePrefix, seg.ObjectKey))
+		}
+	}
+	t.Logf("published snapshot: totalSegments=%d remoteLeafSegments=%d", len(manifest.RemoteSegments), len(remoteLeafObjKeys))
+	if len(remoteLeafObjKeys) < 2 {
+		t.Fatalf("expected at least 2 remote leaf_vlog segments, got %d", len(remoteLeafObjKeys))
+	}
+
+	traced := &tracingRangeFSBackend{FSBackend: fsb}
+	hybridDir := t.TempDir()
+	h, err := OpenHybridSnapshot(ctx, hybridDir, traced, remotePrefix, OpenOptions{
+		BlockSize:      4096,
+		PrefetchBlocks: 0,
+	})
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot(cold): %v", err)
+	}
+
+	traced.mu.Lock()
+	coldOpenCalls := traced.rangeCalls
+	traced.rangeCalls = 0
+	traced.rangeBytes = 0
+	traced.callsByKey = nil
+	traced.uniqueStacks = nil
+	traced.mu.Unlock()
+	if coldOpenCalls != 0 {
+		_ = h.Close()
+		t.Fatalf("cold OpenHybridSnapshot issued %d range calls, want 0", coldOpenCalls)
+	}
+
+	// Write both small inline values and large value_vlog-backed values in a
+	// disjoint hot key range ("zzz-hot/..."), then Close() without calling
+	// ValueLogGC so durable-root capture runs during flush/close.
+	hotInlineVal := []byte("inline-hot-v1")
+	hotLargeVal := bytes.Repeat([]byte("hot-large-vlog-value-payload-9876543210-"), 16)
+	for i := 0; i < 5; i++ {
+		if err := h.DB.Set([]byte(fmt.Sprintf("zzz-hot/inline/%02d", i)), hotInlineVal); err != nil {
+			_ = h.Close()
+			t.Fatalf("Set(inline %d): %v", i, err)
+		}
+		if err := h.DB.Set([]byte(fmt.Sprintf("zzz-hot/large/%02d", i)), hotLargeVal); err != nil {
+			_ = h.Close()
+			t.Fatalf("Set(large %d): %v", i, err)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close(hybrid after hot writes): %v", err)
+	}
+
+	traced.mu.Lock()
+	writeCloseCalls := traced.rangeCalls
+	writeCloseBytes := traced.rangeBytes
+	byKey := make(map[string]int, len(traced.callsByKey))
+	for k, v := range traced.callsByKey {
+		byKey[k] = v
+	}
+	stacks := traced.uniqueStacks
+	traced.rangeCalls = 0
+	traced.rangeBytes = 0
+	traced.callsByKey = nil
+	traced.uniqueStacks = nil
+	traced.mu.Unlock()
+
+	touchedLeafSegments := 0
+	for _, leafKey := range remoteLeafObjKeys {
+		if cnt := byKey[leafKey]; cnt > 0 {
+			touchedLeafSegments++
+			t.Logf("remote leaf segment %s: rangeCalls=%d", leafKey, cnt)
+		}
+	}
+	t.Logf("hot write + Close: totalRangeCalls=%d totalBytes=%d touchedLeafSegments=%d/%d",
+		writeCloseCalls, writeCloseBytes, touchedLeafSegments, len(remoteLeafObjKeys))
+	// Only the leaf segment adjacent to "zzz-hot/..." (at most 1 segment for
+	// COW merge) may be read; all earlier untouched remote leaf_vlog segments
+	// must see 0 GetRangeVerified calls.
+	if touchedLeafSegments > 1 {
+		for st, cnt := range stacks {
+			t.Logf("=== STACK (count=%d) ===\n%s", cnt, st)
+			break
+		}
+		t.Fatalf("hot write + Close touched %d/%d remote leaf_vlog segments (calls=%d bytes=%d), want <= 1 (0 untouched segments)",
+			touchedLeafSegments, len(remoteLeafObjKeys), writeCloseCalls, writeCloseBytes)
+	}
+	// Also verify no stack trace entered maintenanceReachabilityScan during write+Close.
+	for st := range stacks {
+		if strings.Contains(st, "maintenanceReachabilityScan") {
+			t.Fatalf("hot write + Close triggered remote outer-leaf read inside maintenanceReachabilityScan:\n%s", st)
+		}
+	}
+
+	// Reopen hybridDir: 0 range calls on reopen, and all hot inline, hot large,
+	// and cold remote keys must survive intact.
+	h2, err := OpenHybridSnapshot(ctx, hybridDir, traced, remotePrefix, OpenOptions{
+		BlockSize:      4096,
+		PrefetchBlocks: 0,
+	})
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot(reopen): %v", err)
+	}
+	defer func() { _ = h2.Close() }()
+
+	traced.mu.Lock()
+	reopenCalls := traced.rangeCalls
+	traced.mu.Unlock()
+	if reopenCalls != 0 {
+		t.Fatalf("reopen OpenHybridSnapshot issued %d range calls, want 0", reopenCalls)
+	}
+
+	for i := 0; i < 5; i++ {
+		if got, err := h2.DB.Get([]byte(fmt.Sprintf("zzz-hot/inline/%02d", i))); err != nil || !bytes.Equal(got, hotInlineVal) {
+			t.Fatalf("reopen Get(inline %d): err=%v match=%v", i, err, bytes.Equal(got, hotInlineVal))
+		}
+		if got, err := h2.DB.Get([]byte(fmt.Sprintf("zzz-hot/large/%02d", i))); err != nil || !bytes.Equal(got, hotLargeVal) {
+			t.Fatalf("reopen Get(large %d): err=%v match=%v", i, err, bytes.Equal(got, hotLargeVal))
+		}
+	}
+	for _, pfx := range prefixes {
+		for _, idx := range []int{0, 150, 299} {
+			k := fmt.Sprintf("%s/%06d", pfx, idx)
+			if got, err := h2.DB.Get([]byte(k)); err != nil || !bytes.Equal(got, coldVal) {
+				t.Fatalf("reopen Get(%s): err=%v match=%v", k, err, bytes.Equal(got, coldVal))
+			}
+		}
+	}
+}
+
+func TestOpenHybridSnapshot_CollectionsSystemLeafVlogWriteCloseSkipsUntouchedRemoteLeaves(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	coldVal := bytes.Repeat([]byte("cold-collections-payload-0123456789-"), 8)
+
+	// 1. Seed user keys with outer leaves in leaf_vlog and FreshSystemPagerLeaves=false
+	// (so SystemRootPageID stores its leaves in leaf_vlog too).
+	seedOpts := db.Options{
+		Dir:                        srcDir,
+		ResolvedProfile:            db.ProfileNoWALFast,
+		Durability:                 db.DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		FreshSystemPagerLeaves:     false,
+	}
+	d1, err := db.Open(seedOpts)
+	if err != nil {
+		t.Fatalf("db.Open(user seed): %v", err)
+	}
+	leafLog0, err := db.NewStandaloneLeafPageLog(srcDir, db.StandaloneLeafPageLogOptions{
+		MaxSegmentBytes: 64 << 10,
+	})
+	if err != nil {
+		_ = d1.Close()
+		t.Fatalf("NewStandaloneLeafPageLog(0): %v", err)
+	}
+	d1.SetLeafPageLog(leafLog0)
+	b1 := d1.NewBatch()
+	for i := 0; i < 200; i++ {
+		if err := b1.Set([]byte(fmt.Sprintf("aaa-user/%06d", i)), coldVal); err != nil {
+			_ = b1.Close()
+			_ = d1.Close()
+			_ = leafLog0.Close()
+			t.Fatalf("Set(user %d): %v", i, err)
+		}
+	}
+	if err := b1.WriteSync(); err != nil {
+		_ = b1.Close()
+		_ = d1.Close()
+		_ = leafLog0.Close()
+		t.Fatalf("WriteSync(user): %v", err)
+	}
+	_ = b1.Close()
+	if err := d1.Close(); err != nil {
+		_ = leafLog0.Close()
+		t.Fatalf("Close(user): %v", err)
+	}
+	if err := leafLog0.Close(); err != nil {
+		t.Fatalf("leafLog0.Close: %v", err)
+	}
+
+	// 2. Reopen backend directly to publish two collection B+Trees in a dedicated
+	// leaf_vlog segment, then rotate once more for SystemRootPageID descriptors
+	// so collection remote leaf_vlog segments are disjoint from system leaves.
+	be1, err := db.Open(seedOpts)
+	if err != nil {
+		t.Fatalf("db.Open(col seed): %v", err)
+	}
+	colLeafLog1, err := db.NewStandaloneLeafPageLog(srcDir, db.StandaloneLeafPageLogOptions{
+		MaxSegmentBytes: 64 << 10,
+		MinLeafSeq:      1,
+	})
+	if err != nil {
+		_ = be1.Close()
+		t.Fatalf("NewStandaloneLeafPageLog(1): %v", err)
+	}
+	be1.SetLeafPageLog(colLeafLog1)
+	// Write a dedicated value_vlog segment referenced by the collection roots
+	// so collection outer leaves carry FlagPointer entries
+	// (!ptr.HasKnownNoValuePtrs()) and exercise lazy collection completion +
+	// shouldSkipRemoteOuterLeaf rather than the KnownNoValuePtrs fast path.
+	colValDir := filepath.Join(srcDir, "value_vlog")
+	if err := os.MkdirAll(colValDir, 0o755); err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("MkdirAll(value_vlog): %v", err)
+	}
+	colValFileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("EncodeFileID(0,1): %v", err)
+	}
+	colValPath := filepath.Join(colValDir, "value-l0-000001.log")
+	colValWriter, err := valuelog.NewWriter(colValPath, colValFileID)
+	if err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("valuelog.NewWriter: %v", err)
+	}
+	colValPtrs := make([]page.ValuePtr, 0, 16)
+	for i := 0; i < 16; i++ {
+		ptr, err := colValWriter.Append(0, nil, 900_000+uint64(i), coldVal)
+		if err != nil {
+			_ = colValWriter.Close()
+			_ = be1.Close()
+			_ = colLeafLog1.Close()
+			t.Fatalf("colValWriter.Append(%d): %v", i, err)
+		}
+		colValPtrs = append(colValPtrs, ptr)
+	}
+	if err := colValWriter.Close(); err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("colValWriter.Close: %v", err)
+	}
+	if err := be1.RegisterValueLogSegment(colValPath, colValFileID); err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("RegisterValueLogSegment: %v", err)
+	}
+	if err := be1.RefreshValueLogSet(); err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	colRootIDs := make([]uint64, 0, 2)
+	colOps := make([]db.SystemKVOp, 0, 2)
+	for c := 0; c < 2; c++ {
+		mt := memtable.NewWithCapacity(0)
+		for i := 0; i < 128; i++ {
+			mt.SetEntry([]byte(fmt.Sprintf("c%02d/row/%06d", c, i)), nil, colValPtrs[i%len(colValPtrs)], node.FlagPointer)
+		}
+		mt.Freeze()
+		colRoot, err := be1.PublishOrderedRootIterator(0, mt.NewIterator(nil, nil))
+		if err != nil {
+			_ = be1.Close()
+			_ = colLeafLog1.Close()
+			t.Fatalf("PublishOrderedRootIterator(%d): %v", c, err)
+		}
+		colRootIDs = append(colRootIDs, colRoot)
+		var rootBuf [8]byte
+		rootBuf[0] = byte(colRoot >> 56)
+		rootBuf[1] = byte(colRoot >> 48)
+		rootBuf[2] = byte(colRoot >> 40)
+		rootBuf[3] = byte(colRoot >> 32)
+		rootBuf[4] = byte(colRoot >> 24)
+		rootBuf[5] = byte(colRoot >> 16)
+		rootBuf[6] = byte(colRoot >> 8)
+		rootBuf[7] = byte(colRoot)
+		colOps = append(colOps, db.SystemKVOp{
+			Key:   []byte(fmt.Sprintf("collections/root/col_remote_%02d", c)),
+			Value: rootBuf[:],
+		})
+	}
+	if err := be1.ApplySystemOps(colOps, true); err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("ApplySystemOps(col seed): %v", err)
+	}
+	if err := be1.Close(); err != nil {
+		_ = colLeafLog1.Close()
+		t.Fatalf("be1.Close: %v", err)
+	}
+	if err := colLeafLog1.Close(); err != nil {
+		t.Fatalf("colLeafLog1.Close: %v", err)
+	}
+
+	be2, err := db.Open(seedOpts)
+	if err != nil {
+		t.Fatalf("db.Open(sys seed): %v", err)
+	}
+	colLeafLog2, err := db.NewStandaloneLeafPageLog(srcDir, db.StandaloneLeafPageLogOptions{
+		MaxSegmentBytes: 64 << 10,
+		MinLeafSeq:      2,
+	})
+	if err != nil {
+		_ = be2.Close()
+		t.Fatalf("NewStandaloneLeafPageLog(2): %v", err)
+	}
+	be2.SetLeafPageLog(colLeafLog2)
+	if err := be2.ApplySystemOps(colOps, true); err != nil {
+		_ = be2.Close()
+		_ = colLeafLog2.Close()
+		t.Fatalf("ApplySystemOps(sys rotate): %v", err)
+	}
+	if err := be2.Close(); err != nil {
+		_ = colLeafLog2.Close()
+		t.Fatalf("be2.Close: %v", err)
+	}
+	if err := colLeafLog2.Close(); err != nil {
+		t.Fatalf("colLeafLog2.Close: %v", err)
+	}
+
+	// Confirm collection roots carry at least one pointer-bearing outer leaf
+	// (!HasKnownNoValuePtrs) before publishing so the hybrid write+Close path
+	// genuinely relies on lazy collection-root completion + shouldSkipRemoteOuterLeaf.
+	roPager, err := pager.OpenReadOnly(filepath.Join(srcDir, "index.db"), 4096)
+	if err != nil {
+		t.Fatalf("pager.OpenReadOnly(index.db): %v", err)
+	}
+	nonKnownNoValPtrs := 0
+	if err := leafrefscan.WalkRoots(ctx, colRootIDs, roPager.Get, nil, func(ptr page.LeafLogPtr) error {
+		if ptr.FileID != 0 && !ptr.HasKnownNoValuePtrs() {
+			nonKnownNoValPtrs++
+		}
+		return nil
+	}); err != nil {
+		_ = roPager.Close()
+		t.Fatalf("leafrefscan.WalkRoots(colRootIDs): %v", err)
+	}
+	_ = roPager.Close()
+	if nonKnownNoValPtrs == 0 {
+		t.Fatal("expected at least one collection LeafLogPtr with HasKnownNoValuePtrs()==false")
+	}
+
+	fsb, err := NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	const remotePrefix = "hybrid-collections-write-close"
+	manifest, err := PublishIncrementalSnapshot(ctx, nil, srcDir, fsb, remotePrefix, nil, PublishOptions{
+		SnapshotID: "snap-hybrid-col-1",
+	})
+	if err != nil {
+		t.Fatalf("PublishIncrementalSnapshot: %v", err)
+	}
+	var remoteLeafObjKeys []string
+	var colLeafObjKey string
+	for _, seg := range manifest.RemoteSegments {
+		if strings.HasPrefix(seg.Path, "leaf_vlog/") {
+			objKey := joinPrefixKey(remotePrefix, seg.ObjectKey)
+			remoteLeafObjKeys = append(remoteLeafObjKeys, objKey)
+			if strings.HasSuffix(seg.Path, "value-l255-000002.log") {
+				colLeafObjKey = objKey
+			}
+		}
+	}
+	t.Logf("published collections snapshot: totalSegments=%d remoteLeafSegments=%d colLeaf=%s", len(manifest.RemoteSegments), len(remoteLeafObjKeys), colLeafObjKey)
+	if len(remoteLeafObjKeys) < 3 || colLeafObjKey == "" {
+		t.Fatalf("expected at least 3 remote leaf_vlog segments (user, collection, system) including value-l255-000002.log, got %d (colLeaf=%q)", len(remoteLeafObjKeys), colLeafObjKey)
+	}
+
+	// 3. Cold OpenHybridSnapshot must not scan user or collection remote leaf
+	// segments (at most the system leaf segment may be probed once by
+	// hasSystemTemplateDefs under FreshSystemPagerLeaves=false).
+	traced := &tracingRangeFSBackend{FSBackend: fsb}
+	hybridDir := t.TempDir()
+	hybridDBOpts := treedb.OptionsForEmbedded(treedb.ProfileFast, "")
+	hybridDBOpts.IndexOuterLeavesInValueLog = true
+	hybridDBOpts.FreshSystemPagerLeaves = false
+	hybridOpenOpts := OpenOptions{
+		BlockSize:      4096,
+		PrefetchBlocks: 0,
+		DBOptions:      &hybridDBOpts,
+	}
+	h, err := OpenHybridSnapshot(ctx, hybridDir, traced, remotePrefix, hybridOpenOpts)
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot(cold collections): %v", err)
+	}
+	traced.mu.Lock()
+	coldOpenTouched := 0
+	coldColCalls := traced.callsByKey[colLeafObjKey]
+	for _, leafKey := range remoteLeafObjKeys {
+		if traced.callsByKey[leafKey] > 0 {
+			coldOpenTouched++
+		}
+	}
+	traced.rangeCalls = 0
+	traced.rangeBytes = 0
+	traced.callsByKey = nil
+	traced.uniqueStacks = nil
+	traced.mu.Unlock()
+	if coldColCalls != 0 {
+		_ = h.Close()
+		t.Fatalf("cold OpenHybridSnapshot(collections) read untouched collection leaf segment %s %d times, want 0", colLeafObjKey, coldColCalls)
+	}
+	if coldOpenTouched > 1 {
+		_ = h.Close()
+		t.Fatalf("cold OpenHybridSnapshot(collections) touched %d/%d remote leaf segments, want <= 1 (system probe only)", coldOpenTouched, len(remoteLeafObjKeys))
+	}
+
+	// 4. Perform hot local writes + Close(): at most the user leaf segment (for
+	// COW merge) and system leaf segment (for descriptor discovery) may be read;
+	// the untouched collection remote leaf_vlog segment must see 0 reads!
+	hotLargeVal := bytes.Repeat([]byte("hot-col-large-payload-9876543210-"), 16)
+	for i := 0; i < 5; i++ {
+		if err := h.DB.Set([]byte(fmt.Sprintf("zzz-hot/large/%02d", i)), hotLargeVal); err != nil {
+			_ = h.Close()
+			t.Fatalf("Set(hot %d): %v", i, err)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close(hybrid collections): %v", err)
+	}
+
+	traced.mu.Lock()
+	byKey := make(map[string]int, len(traced.callsByKey))
+	for k, v := range traced.callsByKey {
+		byKey[k] = v
+	}
+	stacks := traced.uniqueStacks
+	traced.rangeCalls = 0
+	traced.rangeBytes = 0
+	traced.callsByKey = nil
+	traced.uniqueStacks = nil
+	traced.mu.Unlock()
+
+	touchedLeafSegments := 0
+	for _, leafKey := range remoteLeafObjKeys {
+		if cnt := byKey[leafKey]; cnt > 0 {
+			touchedLeafSegments++
+			t.Logf("collections remote leaf segment %s: rangeCalls=%d", leafKey, cnt)
+		}
+	}
+	if colCalls := byKey[colLeafObjKey]; colCalls != 0 {
+		t.Fatalf("collections hot write + Close read untouched collection remote leaf_vlog segment %s %d times, want 0", colLeafObjKey, colCalls)
+	}
+	if touchedLeafSegments >= len(remoteLeafObjKeys) {
+		t.Fatalf("collections hot write + Close touched ALL %d/%d remote leaf_vlog segments (collection segment was not skipped!)", touchedLeafSegments, len(remoteLeafObjKeys))
+	}
+	for st := range stacks {
+		if strings.Contains(st, "maintenanceReachabilityScan") && !strings.Contains(st, "maintenanceReachabilityRoots") {
+			t.Fatalf("collections hot write + Close read remote outer leaf inside maintenanceReachabilityScan:\n%s", st)
+		}
+	}
+
+	// 5. Reopen must not scan user or collection remote leaf segments (at most
+	// the system leaf segment probed by hasSystemTemplateDefs) and preserve hot
+	// + cold data.
+	h2, err := OpenHybridSnapshot(ctx, hybridDir, traced, remotePrefix, hybridOpenOpts)
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot(reopen collections): %v", err)
+	}
+	defer func() { _ = h2.Close() }()
+	traced.mu.Lock()
+	reopenTouched := 0
+	reopenColCalls := traced.callsByKey[colLeafObjKey]
+	for _, leafKey := range remoteLeafObjKeys {
+		if traced.callsByKey[leafKey] > 0 {
+			reopenTouched++
+		}
+	}
+	traced.mu.Unlock()
+	if reopenColCalls != 0 {
+		t.Fatalf("reopen OpenHybridSnapshot(collections) read untouched collection leaf segment %s %d times, want 0", colLeafObjKey, reopenColCalls)
+	}
+	if reopenTouched > 1 {
+		t.Fatalf("reopen OpenHybridSnapshot(collections) touched %d/%d remote leaf segments, want <= 1", reopenTouched, len(remoteLeafObjKeys))
+	}
+	if got, err := h2.DB.Get([]byte("zzz-hot/large/00")); err != nil || !bytes.Equal(got, hotLargeVal) {
+		t.Fatalf("reopen Get(zzz-hot/large/00): err=%v match=%v", err, bytes.Equal(got, hotLargeVal))
+	}
+	if got, err := h2.DB.Get([]byte("aaa-user/000000")); err != nil || !bytes.Equal(got, coldVal) {
+		t.Fatalf("reopen Get(aaa-user/000000): err=%v match=%v", err, bytes.Equal(got, coldVal))
+	}
 }

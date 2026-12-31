@@ -77,6 +77,13 @@ type maintenanceReachabilityScanOptions struct {
 	// valueLogSegmentLedger can track grouped retirements without losing
 	// liveBytesValid.
 	CollectGroupedFrameCounts bool
+	// SkipVerifiedRemoteOuterLeaves skips queuing/reading outer leaves whose
+	// exact LeafLogPtr (fileID, offset, recordLengthHint, subIndex) and
+	// immutable *valuelog.File identity match the recovered durable root's
+	// verified closure. Allowed only when Collectors ==
+	// maintenanceReachabilityValueLogSegments, CountMetadata == nil, and
+	// !CollectGroupedFrameCounts (fail-closed).
+	SkipVerifiedRemoteOuterLeaves *verifiedRemoteOuterLeafFilter
 }
 
 type valueLogGroupedFrameLive struct {
@@ -219,6 +226,11 @@ type maintenanceReachabilityResult struct {
 	// Resumable slice progress recorded via opts.resumeSession.
 	resumeStored int
 	resumeHits   uint64
+
+	// skippedVerifiedRemoteOuterLeaves records whether at least one outer leaf
+	// was skipped via opts.SkipVerifiedRemoteOuterLeaves so callers feed the
+	// verified transitive value-log closure into dependency registration.
+	skippedVerifiedRemoteOuterLeaves bool
 }
 
 // RetainedValueLogLiveIDScanStats summarizes the reachability work performed by
@@ -333,6 +345,19 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if opts.SkipVerifiedRemoteOuterLeaves != nil &&
+		(opts.Collectors != maintenanceReachabilityValueLogSegments ||
+			opts.CountMetadata != nil ||
+			opts.CollectGroupedFrameCounts) {
+		return result, fmt.Errorf("maintenance reachability: SkipVerifiedRemoteOuterLeaves requires Collectors==ValueLogSegments without CountMetadata or grouped-frame counts")
+	}
+	shouldSkipRemoteOuterLeaf := func(ptr page.LeafLogPtr) bool {
+		if !opts.SkipVerifiedRemoteOuterLeaves.matches(snap.state.ValueLogSet, ptr) {
+			return false
+		}
+		result.skippedVerifiedRemoteOuterLeaves = true
+		return true
 	}
 	collectRefs := opts.Collectors.has(maintenanceReachabilityValueLogRefCounts)
 	collectSegments := opts.Collectors.has(maintenanceReachabilityValueLogSegments)
@@ -1080,7 +1105,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							}
 						}
 						if streamDirect {
-							needValueLog := valueLogProjection && !ptr.HasKnownNoValuePtrs()
+							needValueLog := valueLogProjection && !ptr.HasKnownNoValuePtrs() && !shouldSkipRemoteOuterLeaf(ptr)
 							needLeafTotals := false
 							if leafScan != nil {
 								if !verifyAlways {
@@ -1123,7 +1148,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 								return visitErr
 							}
 						}
-						if valueLogProjection && !ptr.HasKnownNoValuePtrs() {
+						if valueLogProjection && !ptr.HasKnownNoValuePtrs() && !shouldSkipRemoteOuterLeaf(ptr) {
 							appendPendingOuterLeaf(makePendingOuterLeaf(pageID, ptr, 0))
 						}
 					}

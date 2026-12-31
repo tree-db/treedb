@@ -404,7 +404,16 @@ func (t *txnInFlightTable) get(colName, docKey string) *txnInFlightSlot {
 	if t.count == 0 {
 		return nil
 	}
-	h := txnRebaseInFlightHash(colName, docKey)
+	return t.getHash(txnRebaseInFlightHash(colName, docKey), colName, docKey)
+}
+
+func (t *txnInFlightTable) getHash(h uint64, colName, docKey string) *txnInFlightSlot {
+	if t.count == 0 {
+		return nil
+	}
+	if h == 0 {
+		h = txnRebaseInFlightHash(colName, docKey)
+	}
 	mask := uint64(len(t.slots) - 1)
 	pos := h & mask
 	for {
@@ -444,10 +453,16 @@ func (t *txnInFlightTable) grow(minCap int) {
 }
 
 func (t *txnInFlightTable) set(colName, docKey string, slot *txnInFlightSlot) {
+	t.setHash(txnRebaseInFlightHash(colName, docKey), colName, docKey, slot)
+}
+
+func (t *txnInFlightTable) setHash(h uint64, colName, docKey string, slot *txnInFlightSlot) {
 	if len(t.slots) == 0 || (t.count+1)*10 >= len(t.slots)*6 {
 		t.grow(t.count*2 + 16)
 	}
-	h := txnRebaseInFlightHash(colName, docKey)
+	if h == 0 {
+		h = txnRebaseInFlightHash(colName, docKey)
+	}
 	mask := uint64(len(t.slots) - 1)
 	pos := h & mask
 	for {
@@ -479,7 +494,16 @@ func (t *txnInFlightTable) del(colName, docKey string) {
 	if t.count == 0 {
 		return
 	}
-	h := txnRebaseInFlightHash(colName, docKey)
+	t.delHash(txnRebaseInFlightHash(colName, docKey), colName, docKey)
+}
+
+func (t *txnInFlightTable) delHash(h uint64, colName, docKey string) {
+	if t.count == 0 {
+		return
+	}
+	if h == 0 {
+		h = txnRebaseInFlightHash(colName, docKey)
+	}
 	mask := uint64(len(t.slots) - 1)
 	pos := h & mask
 	for {
@@ -552,12 +576,14 @@ type txnRebaseInFlightTable struct {
 	count int
 }
 
-func txnRebaseInFlightHash(colName, docKey string) uint64 {
-	h1 := maphash.String(txnShardHashSeed, colName)
+// txnKeyShardAndHash computes BOTH the shard index (identical to
+// txnKeyShardIndex) and the splitmix64-avalanched in-flight table hash
+// (identical to txnRebaseInFlightHash) from a precomputed colHash and a
+// SINGLE maphash.String call on docKey, outside any shard mutex.
+func txnKeyShardAndHash(colHash uint64, docKey string) (int, uint64) {
 	h2 := maphash.String(txnShardDocHashSeed, docKey)
-	h := h1 ^ (h2 * 0x9e3779b97f4a7c15)
-	// Avalanche all 64 bits so low-bit correlation fixed by txnKeyShardIndex
-	// ((h1^h2)&63) cannot collapse same-shard keys into 1/64 of table buckets.
+	shardIdx := int((colHash ^ h2) & (txnKeyVerShards - 1))
+	h := colHash ^ (h2 * 0x9e3779b97f4a7c15)
 	h ^= h >> 30
 	h *= 0xbf58476d1ce4e5b9
 	h ^= h >> 27
@@ -566,6 +592,12 @@ func txnRebaseInFlightHash(colName, docKey string) uint64 {
 	if h == 0 {
 		h = 1
 	}
+	return shardIdx, h
+}
+
+func txnRebaseInFlightHash(colName, docKey string) uint64 {
+	h1 := maphash.String(txnShardHashSeed, colName)
+	_, h := txnKeyShardAndHash(h1, docKey)
 	return h
 }
 
@@ -577,7 +609,16 @@ func (t *txnRebaseInFlightTable) get(colName, docKey string) *txnRebaseInFlightE
 	if t.count == 0 {
 		return nil
 	}
-	h := txnRebaseInFlightHash(colName, docKey)
+	return t.getHash(txnRebaseInFlightHash(colName, docKey), colName, docKey)
+}
+
+func (t *txnRebaseInFlightTable) getHash(h uint64, colName, docKey string) *txnRebaseInFlightEntry {
+	if t.count == 0 {
+		return nil
+	}
+	if h == 0 {
+		h = txnRebaseInFlightHash(colName, docKey)
+	}
 	mask := uint64(len(t.slots) - 1)
 	pos := h & mask
 	for {
@@ -617,10 +658,16 @@ func (t *txnRebaseInFlightTable) grow(minCap int) {
 }
 
 func (t *txnRebaseInFlightTable) incOrInsert(colName, docKey string) (wasExisting bool) {
+	return t.incOrInsertHash(txnRebaseInFlightHash(colName, docKey), colName, docKey)
+}
+
+func (t *txnRebaseInFlightTable) incOrInsertHash(h uint64, colName, docKey string) (wasExisting bool) {
 	if len(t.slots) == 0 || (t.count+1)*10 >= len(t.slots)*6 {
 		t.grow(t.count*2 + 16)
 	}
-	h := txnRebaseInFlightHash(colName, docKey)
+	if h == 0 {
+		h = txnRebaseInFlightHash(colName, docKey)
+	}
 	mask := uint64(len(t.slots) - 1)
 	pos := h & mask
 	for {
@@ -652,7 +699,16 @@ func (t *txnRebaseInFlightTable) decOrDelete(colName, docKey string) *txnRebaseI
 	if t.count == 0 {
 		return nil
 	}
-	h := txnRebaseInFlightHash(colName, docKey)
+	return t.decOrDeleteHash(txnRebaseInFlightHash(colName, docKey), colName, docKey)
+}
+
+func (t *txnRebaseInFlightTable) decOrDeleteHash(h uint64, colName, docKey string) *txnRebaseInFlightEntry {
+	if t.count == 0 {
+		return nil
+	}
+	if h == 0 {
+		h = txnRebaseInFlightHash(colName, docKey)
+	}
 	mask := uint64(len(t.slots) - 1)
 	pos := h & mask
 	for {
@@ -1411,24 +1467,28 @@ func txnActiveShardIndex(tx *Transaction) uint64 {
 }
 
 type txnFastRebaseEntry struct {
-	tx     *Transaction
-	inline [4]txnKeyID
-	extra  []txnKeyID
-	n      int
+	tx         *Transaction
+	inline     [8]txnKeyID
+	extra      []txnKeyID
+	n          int
+	ownedExtra bool
 }
 
 func (e *txnFastRebaseEntry) contains(key txnKeyID) bool {
+	if len(e.extra) > 0 {
+		for i := 0; i < len(e.extra); i++ {
+			if e.extra[i] == key {
+				return true
+			}
+		}
+		return false
+	}
 	nInline := e.n
 	if nInline > len(e.inline) {
 		nInline = len(e.inline)
 	}
 	for i := 0; i < nInline; i++ {
 		if e.inline[i] == key {
-			return true
-		}
-	}
-	for i := 0; i < len(e.extra); i++ {
-		if e.extra[i] == key {
 			return true
 		}
 	}
@@ -1462,6 +1522,10 @@ type txnRowLockTable struct {
 }
 
 func (t *txnRowLockTable) tryEnterFastRebaseCommit(stripe uint8, tx *Transaction, keys []txnKeyID) bool {
+	return t.tryEnterFastRebaseCommitOwned(stripe, tx, keys, nil)
+}
+
+func (t *txnRowLockTable) tryEnterFastRebaseCommitOwned(stripe uint8, tx *Transaction, keys []txnKeyID, ownedPooled []txnKeyID) bool {
 	// Reject arrivals that already see the fence or close flag before touching
 	// the stripe mutex or count so sustained rebase traffic cannot prolong a drain.
 	if t.nonRebaseHolders.Load() != 0 || t.closedFlag.Load() {
@@ -1480,13 +1544,22 @@ func (t *txnRowLockTable) tryEnterFastRebaseCommit(stripe uint8, tx *Transaction
 	}
 	e := &s.entries[s.active]
 	e.tx = tx
-	e.n = len(keys)
-	if len(keys) <= len(e.inline) {
+	if ownedPooled != nil {
+		// O(1) pooled-slice ownership handoff: caller built ownedPooled outside
+		// s.mu from tx's immutable staged keys, and leaveFastRebaseCommit returns
+		// it to globalTxnKeyIDSlicePool outside s.mu.
+		e.n = len(ownedPooled)
+		e.extra = ownedPooled
+		e.ownedExtra = true
+	} else if len(keys) <= len(e.inline) {
+		e.n = len(keys)
 		copy(e.inline[:], keys)
 		e.extra = e.extra[:0]
+		e.ownedExtra = false
 	} else {
-		copy(e.inline[:], keys[:len(e.inline)])
-		e.extra = append(e.extra[:0], keys[len(e.inline):]...)
+		e.n = len(keys)
+		e.extra = append(e.extra[:0], keys...)
+		e.ownedExtra = false
 	}
 	s.active++
 	s.mu.Unlock()
@@ -1494,21 +1567,27 @@ func (t *txnRowLockTable) tryEnterFastRebaseCommit(stripe uint8, tx *Transaction
 }
 
 func (t *txnRowLockTable) leaveFastRebaseCommit(stripe uint8, tx *Transaction) {
+	var releasePooled []txnKeyID
 	s := &t.rebaseCommitStripes[stripe]
 	s.mu.Lock()
 	for i := 0; i < s.active; i++ {
 		e := &s.entries[i]
 		if e.tx == tx {
-			if e.n > len(e.inline) {
+			if e.ownedExtra {
+				releasePooled = e.extra
+				e.extra = nil
+				e.ownedExtra = false
+			} else if len(e.extra) > 0 {
 				clear(e.extra)
 				if cap(e.extra) > 64 {
 					e.extra = nil
 				} else {
 					e.extra = e.extra[:0]
 				}
-			}
-			for k := 0; k < e.n && k < len(e.inline); k++ {
-				e.inline[k] = txnKeyID{}
+			} else {
+				for k := 0; k < e.n && k < len(e.inline); k++ {
+					e.inline[k] = txnKeyID{}
+				}
 			}
 			e.tx = nil
 			e.n = 0
@@ -1522,6 +1601,9 @@ func (t *txnRowLockTable) leaveFastRebaseCommit(stripe uint8, tx *Transaction) {
 	}
 	s.count.Add(-1)
 	s.mu.Unlock()
+	if releasePooled != nil {
+		globalTxnKeyIDSlicePool.put(releasePooled)
+	}
 	if t.rebaseDrainWaiters.Load() > 0 {
 		t.signalRebaseDrain()
 	}
@@ -3274,13 +3356,16 @@ const (
 
 type TxnConcurrentRebaseBatchFunc func(idx int, current []byte) (replacement []byte, changed bool, handled bool, err error)
 
+type TxnConcurrentRebaseBatchIntoFunc func(idx int, current, dst []byte) (replacement []byte, changed bool, handled bool, err error)
+
 type txnRebaseBatchHandle struct {
-	commitFn           TxnReadCommittedRebaseBatchFunc
-	concurrentCommitFn TxnConcurrentRebaseBatchFunc
-	onRebaseResolved   func()
-	onCommitCleanup    func()
-	needsCleanup       bool
-	needsRelease       bool
+	commitFn               TxnReadCommittedRebaseBatchFunc
+	concurrentCommitFn     TxnConcurrentRebaseBatchFunc
+	concurrentCommitIntoFn TxnConcurrentRebaseBatchIntoFunc
+	onRebaseResolved       func()
+	onCommitCleanup        func()
+	needsCleanup           bool
+	needsRelease           bool
 }
 
 func (h *txnRebaseBatchHandle) takeCleanup() func() {
@@ -4265,6 +4350,7 @@ type txnColdState struct {
 	testWrapNativeCore           func(backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn
 	testCommitWriteErr           error
 	testBeforeELRWait            func()
+	testOnStep1Stagger           func(stagger bool)
 }
 
 func (tx *Transaction) snapshotGenLocked() uint64 {
@@ -7619,6 +7705,22 @@ func (tx *Transaction) SetLastReadCommittedRebaseBatchConcurrentCommitFn(collect
 	tx.mu.Unlock()
 }
 
+// SetLastReadCommittedRebaseBatchConcurrentCommitIntoFn attaches a stateless,
+// caller-buffer-reusing fast-path commit callback to the most recently
+// registered indexed rebase batch on collectionName.
+func (tx *Transaction) SetLastReadCommittedRebaseBatchConcurrentCommitIntoFn(collectionName string, fn TxnConcurrentRebaseBatchIntoFunc) {
+	if tx == nil || fn == nil {
+		return
+	}
+	tx.mu.Lock()
+	if !tx.closed {
+		if st := tx.lookupColLocked(collectionName); st != nil && st.lastRebaseBatch != nil {
+			st.lastRebaseBatch.concurrentCommitIntoFn = fn
+		}
+	}
+	tx.mu.Unlock()
+}
+
 func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 	collectionName string,
 	ids, preloadedDocs [][]byte,
@@ -9567,11 +9669,15 @@ func (tx *Transaction) resolveRebaseWriteAtCommitLocked(st *txnCollectionState, 
 }
 
 func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLocked(s *txnKeyVerShard, colName, docKey string, baseSeq uint64, isRebase, allowRebaseShare bool, rebaseWaitCh *<-chan struct{}) (wait bool, hasInFlightRebase bool, err error) {
+	return tx.checkKeyConflictOrRebaseWaitShardLockedHash(s, 0, colName, docKey, baseSeq, isRebase, allowRebaseShare, rebaseWaitCh)
+}
+
+func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLockedHash(s *txnKeyVerShard, hash uint64, colName, docKey string, baseSeq uint64, isRebase, allowRebaseShare bool, rebaseWaitCh *<-chan struct{}) (wait bool, hasInFlightRebase bool, err error) {
 	if !isRebase && tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
 		return false, false, ErrTxnConflict
 	}
 	if s.inFlight.len() > 0 {
-		if slot := s.inFlight.get(colName, docKey); slot != nil {
+		if slot := s.inFlight.getHash(hash, colName, docKey); slot != nil {
 			if !isRebase || rebaseWaitCh == nil {
 				return false, false, ErrTxnConflict
 			}
@@ -9580,7 +9686,7 @@ func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLocked(s *txnKeyVerShard
 		}
 	}
 	if s.inFlightRebase.len() > 0 {
-		if entry := s.inFlightRebase.get(colName, docKey); entry != nil && entry.refs > 0 {
+		if entry := s.inFlightRebase.getHash(hash, colName, docKey); entry != nil && entry.refs > 0 {
 			if !isRebase {
 				return false, true, ErrTxnConflict
 			}
@@ -9908,9 +10014,6 @@ func (tx *Transaction) acquireRebaseLocksForCommitLockedWithMode(ctx context.Con
 				}
 				for docKey := range st.rebases {
 					k := txnKeyID{collection: colName, docID: docKey}
-					if st.staged.keyInArena(docKey) {
-						k.docID = strings.Clone(docKey)
-					}
 					if len(fastKeys) == cap(fastKeys) && pooledFastKeys == nil {
 						pooledFastKeys = globalTxnKeyIDSlicePool.get(tx.estimateRebaseKeyCountLocked())
 						pooledFastKeys = append(pooledFastKeys, fastKeys...)
@@ -9924,9 +10027,6 @@ func (tx *Transaction) acquireRebaseLocksForCommitLockedWithMode(ctx context.Con
 							return true
 						}
 						k := txnKeyID{collection: colName, docID: docKey}
-						if st.staged.keyInArena(docKey) {
-							k.docID = strings.Clone(docKey)
-						}
 						if len(fastKeys) == cap(fastKeys) && pooledFastKeys == nil {
 							pooledFastKeys = globalTxnKeyIDSlicePool.get(tx.estimateRebaseKeyCountLocked())
 							pooledFastKeys = append(pooledFastKeys, fastKeys...)
@@ -9939,15 +10039,18 @@ func (tx *Transaction) acquireRebaseLocksForCommitLockedWithMode(ctx context.Con
 				return true
 			})
 			stripe := uint8(txnActiveShardIndex(tx))
-			entered := tbl.tryEnterFastRebaseCommit(stripe, tx, fastKeys)
+			var ownedPooled []txnKeyID
 			if pooledFastKeys != nil {
-				clear(pooledFastKeys)
-				globalTxnKeyIDSlicePool.put(pooledFastKeys)
+				ownedPooled = fastKeys
 			}
+			entered := tbl.tryEnterFastRebaseCommitOwned(stripe, tx, fastKeys, ownedPooled)
 			if entered {
 				tx.fastRebaseCommitLock = true
 				tx.fastRebaseCommitStripe = stripe
 				return nil
+			}
+			if ownedPooled != nil {
+				globalTxnKeyIDSlicePool.put(ownedPooled)
 			}
 		} else if tx.fastRebaseCommitLock {
 			tx.releaseFastRebaseCommitLockLocked()
@@ -10318,6 +10421,9 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 	}
 
 	sp := savepoints[idx]
+	if tx.fastRebaseCommitLock {
+		tx.releaseFastRebaseCommitLockLocked()
+	}
 	var restoreErr error
 	tx.retainColsLocked(func(colName string, st *txnCollectionState) bool {
 		tx.clearLockedReadCacheLocked(st)
@@ -10538,6 +10644,7 @@ type txnCommitGuards struct {
 	commitMuLocked   bool
 	commitMuRead     bool
 	hasRebases       bool
+	staggerStep1     bool
 }
 
 func (g *txnCommitGuards) unlockTxMu() {
@@ -10942,6 +11049,7 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 	const maxRebaseCommitRetries = 32
 	const rebaseExclusiveUpgradeAttempt = 16
 	var err error
+	step1Tried := false
 	for attempt := 0; ; attempt++ {
 		var testCommitWriteErr error
 		if tx.cold != nil {
@@ -10988,6 +11096,8 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 			if replayIntent != nil {
 				err = backenddb.ErrNativeSemanticUnsupported
 			} else {
+				guards.staggerStep1 = !step1Tried
+				step1Tried = true
 				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, guards.nativePrep, &guards, &recorded, &refusal, &rebaseWaitCh, forceKeepOldDoc, forceLiveRebaseRead, &retryForOldDoc, &retryPrePubRebase, swapState)
 			}
 		} else {
@@ -12679,6 +12789,7 @@ type txnShardKeyOp struct {
 	colName          string
 	docKey           string
 	baseSeq          uint64
+	hash             uint64
 	shardIdx         uint8
 	isWrite          bool
 	isRebase         bool
@@ -12908,11 +13019,11 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 					tx.recordCommittedKeyInLockedShardFast(cs, s, idx, uint64(1)<<uint(idx), op.colName, op.docKey, newSeq, &minSeq, &crossScannedMask, &cachedCol, &cachedMap, &preReserved)
 				}
 				if op.allowRebaseShare {
-					if entry := s.inFlightRebase.decOrDelete(op.colName, op.docKey); entry != nil {
+					if entry := s.inFlightRebase.decOrDeleteHash(op.hash, op.colName, op.docKey); entry != nil {
 						toReleaseRebase = append(toReleaseRebase, entry)
 					}
 				} else {
-					s.inFlight.del(op.colName, op.docKey)
+					s.inFlight.delHash(op.hash, op.colName, op.docKey)
 				}
 			}
 			if recordKeys {
@@ -13544,8 +13655,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			return true
 		}
 		colRebaseShare := isColRebaseShareEligible(colName, st)
+		colHash := maphash.String(txnShardHashSeed, colName)
 		st.staged.forEachWriteWithBaseline(func(docKey string, w txnStagedWrite, b txnSnapBaseline, hasBaseline bool) bool {
-			idx := txnKeyShardIndex(colName, docKey)
+			idx, keyHash := txnKeyShardAndHash(colHash, docKey)
 			isRebase := w.rebaseBatch != nil
 			if !isRebase && len(st.rebases) > 0 {
 				_, isRebase = st.rebases[docKey]
@@ -13559,6 +13671,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				colName:          colName,
 				docKey:           docKey,
 				baseSeq:          baseSeq,
+				hash:             keyHash,
 				shardIdx:         uint8(idx),
 				isWrite:          true,
 				isRebase:         isRebase,
@@ -13573,13 +13686,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				if st.staged.hasWriteString(docKey) {
 					continue
 				}
-				idx := txnKeyShardIndex(colName, docKey)
+				idx, keyHash := txnKeyShardAndHash(colHash, docKey)
 				isRebase := st.isRebaseKey(docKey)
 				allowRebaseShare := isRebase && colRebaseShare && (tx.fastRebaseCommitLock || tx.rowLocks[txnKeyID{collection: colName, docID: docKey}] == RowLockModeRebaseCommit)
 				rawOps = append(rawOps, txnShardKeyOp{
 					colName:          colName,
 					docKey:           docKey,
 					baseSeq:          tx.keyBaseSeqLocked(st, docKey),
+					hash:             keyHash,
 					shardIdx:         uint8(idx),
 					isWrite:          false,
 					isRebase:         isRebase,
@@ -13626,26 +13740,32 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			cs.inFlightCount.Add(1)
 		}
 
-		// Lock 1 shard at a time in ascending order (0..63) to preserve a
-		// common reservation order and prevent mixed ordinary-write/rebase
-		// mutual-wait livelocks: check all ops in the shard, then immediately
-		// reserve write ops in that shard. If a later shard conflicts/waits,
-		// unwind previously reserved shards (<idx) one shard at a time BEFORE
-		// decrementing inFlightCount and closing hookInFlightSlot so any waiter
-		// wakes with clean map state.
+		// Lock 1 shard at a time: on the initial attempt (staggerStep1), fan out
+		// across all 64 shards by transaction shard index to avoid 32-session
+		// lockstep convoys behind shard 0; on any retry (staggerStep1=false),
+		// traverse in strict ascending order (0..63) to guarantee livelock
+		// freedom for mixed ordinary-write/rebase mutual-wait pairs.
 		var (
 			waitFlag     bool
 			conflictErr  error
 			reservedMask uint64
 		)
-		for mask := shardMask; mask != 0; mask &= mask - 1 {
-			idx := bits.TrailingZeros64(mask)
+		startShard := 0
+		stagger := guards != nil && guards.staggerStep1
+		if tx.cold != nil && tx.cold.testOnStep1Stagger != nil {
+			tx.cold.testOnStep1Stagger(stagger)
+		}
+		if stagger {
+			startShard = int(txnActiveShardIndex(tx))
+		}
+		for rot := bits.RotateLeft64(shardMask, -startShard); rot != 0; rot &= rot - 1 {
+			idx := (startShard + bits.TrailingZeros64(rot)) & (txnKeyVerShards - 1)
 			s := &cs.shards[idx]
 			ops := prep.hookShardOps[prep.hookShardStart[idx]:prep.hookShardEnd[idx]]
 			s.mu.Lock()
 			for i := range ops {
 				op := &ops[i]
-				wait, hasInFlightRebase, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, op.colName, op.docKey, op.baseSeq, op.isRebase, op.allowRebaseShare, rebaseWaitCh)
+				wait, hasInFlightRebase, err := tx.checkKeyConflictOrRebaseWaitShardLockedHash(s, op.hash, op.colName, op.docKey, op.baseSeq, op.isRebase, op.allowRebaseShare, rebaseWaitCh)
 				if wait || err != nil {
 					waitFlag = wait
 					conflictErr = err
@@ -13670,14 +13790,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					if op.allowRebaseShare {
 						rebaseShardMask |= bit
 						reservedMask |= bit
-						if s.inFlightRebase.incOrInsert(op.colName, op.docKey) {
+						if s.inFlightRebase.incOrInsertHash(op.hash, op.colName, op.docKey) {
 							bumpedExistingRebase = true
 						}
 						cs.markShardDirty(idx)
 					} else {
 						writeShardMask |= bit
 						reservedMask |= bit
-						s.inFlight.set(op.colName, op.docKey, prep.hookInFlightSlot)
+						s.inFlight.setHash(op.hash, op.colName, op.docKey, prep.hookInFlightSlot)
 						if n := s.inFlight.len(); n > s.inFlightPeak {
 							s.inFlightPeak = n
 						}
@@ -13707,11 +13827,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 							continue
 						}
 						if op.allowRebaseShare {
-							if entry := us.inFlightRebase.decOrDelete(op.colName, op.docKey); entry != nil {
+							if entry := us.inFlightRebase.decOrDeleteHash(op.hash, op.colName, op.docKey); entry != nil {
 								toReleaseRebase = append(toReleaseRebase, entry)
 							}
 						} else {
-							us.inFlight.del(op.colName, op.docKey)
+							us.inFlight.delHash(op.hash, op.colName, op.docKey)
 						}
 					}
 					us.mu.Unlock()
@@ -14004,7 +14124,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 						}
 						conflict := tx.checkKeyVersionConflictShardLocked(s, colName, op.docKey, op.baseSeq)
 						if !conflict && s.inFlightRebase.len() > 0 {
-							if entry := s.inFlightRebase.get(colName, op.docKey); entry != nil && entry.refs > 1 {
+							if entry := s.inFlightRebase.getHash(op.hash, colName, op.docKey); entry != nil && entry.refs > 1 {
 								conflict = true
 							}
 						}

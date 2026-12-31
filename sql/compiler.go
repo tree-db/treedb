@@ -2902,6 +2902,9 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 	// preserve `.` as a nested JSON path separator per TreeDB's SQL contract,
 	// while a quoted single segment containing `\` (without `.`) escapes `\`.
 	resolveSingle := func(name string, quoted bool) string {
+		if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(c.meta, name); ok {
+			return mappedPath
+		}
 		if metaHasDeclaredColumn(c.meta, name) {
 			return escapeRowFieldProjectorPath(name)
 		}

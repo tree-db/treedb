@@ -426,11 +426,11 @@ func typedColumnPartPublicationSortKey(cfg ColumnStoreConfig, fields []TypedStor
 		default:
 			return nil, fmt.Errorf("collections: typed-column part publication sort key column %q direction %q is unsupported", sortKey.Column, sortKey.Direction)
 		}
-		if field.Nullable {
-			return nil, fmt.Errorf("collections: typed-column part publication sort key column %q is nullable; null/default ordering is not defined", sortKey.Column)
-		}
-		if !columnStoreValueTypeSupportsTypedColumnPartSort(field.ValueType) {
-			return nil, fmt.Errorf("collections: typed-column part publication sort key column %q value_type %q is unsupported", sortKey.Column, field.ValueType)
+		if field.Nullable || !columnStoreValueTypeSupportsTypedColumnPartSort(field.ValueType) {
+			// In-part typedcolumn SortKeyMark only encodes non-null int64/bool/string
+			// carriers; preserve caller/GlobalSortMerge row order (NULLS LAST) and
+			// build exact per-part and per-granule ColumnStats zone maps.
+			return nil, nil
 		}
 	}
 	return cloneColumnSortKeys(cfg.SortKey), nil

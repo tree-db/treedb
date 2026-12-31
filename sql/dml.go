@@ -4453,6 +4453,27 @@ func DeclaredSchemaColumns(meta collections.CollectionMeta) []string {
 	return nil
 }
 
+func resolveDeclaredTypedColumnJSONPath(meta collections.CollectionMeta, colName string) (string, bool) {
+	if meta.Options.RowSchema != nil || colName == "" {
+		return "", false
+	}
+	if cs := meta.Options.ColumnStore; cs != nil && cs.Enabled {
+		for _, c := range cs.Columns {
+			if c.Name == colName && c.Path != "" && c.Path != c.Name {
+				return c.Path, true
+			}
+		}
+	}
+	if sc := meta.Options.ColumnSidecars; sc != nil {
+		for _, c := range sc.Columns {
+			if c.Name == colName && c.Path != "" && c.Path != c.Name {
+				return c.Path, true
+			}
+		}
+	}
+	return "", false
+}
+
 func prepareInsertDocs(
 	stmt *InsertStmt,
 	params []ParamValue,
@@ -4577,8 +4598,12 @@ func prepareInsertDocsWithMgrAndMeta(
 				if ci == idColIdx {
 					continue
 				}
+				targetPath := colName
+				if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, colName); ok {
+					targetPath = mappedPath
+				}
 				if ci >= len(row) {
-					setNestedMap(docMap, colName, nil)
+					setNestedMap(docMap, targetPath, nil)
 					continue
 				}
 				if isDefaultKeywordExpr(row[ci]) {
@@ -4613,12 +4638,12 @@ func prepareInsertDocsWithMgrAndMeta(
 								return nil, nil, cErr
 							}
 						}
-						setNestedMap(docMap, colName, goVal)
+						setNestedMap(docMap, targetPath, goVal)
 						providedCols[colName] = true
 						continue
 					}
 				}
-				setNestedMap(docMap, colName, queryValueToGo(v))
+				setNestedMap(docMap, targetPath, queryValueToGo(v))
 				providedCols[colName] = true
 			}
 			for colName, ut := range enumCols {
@@ -4630,6 +4655,10 @@ func prepareInsertDocsWithMgrAndMeta(
 					return nil, nil, err
 				}
 				if !v.IsNullOrMissing() {
+					targetPath := colName
+					if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, colName); ok {
+						targetPath = mappedPath
+					}
 					if isJSONDomainUserType(ut) {
 						_, goVal, _, cErr := convertDocJSONValue(colName, !ut.NotNull, v)
 						if cErr != nil {
@@ -4641,9 +4670,9 @@ func prepareInsertDocsWithMgrAndMeta(
 								return nil, nil, cErr
 							}
 						}
-						setNestedMap(docMap, colName, goVal)
+						setNestedMap(docMap, targetPath, goVal)
 					} else {
-						setNestedMap(docMap, colName, queryValueToGo(v))
+						setNestedMap(docMap, targetPath, queryValueToGo(v))
 					}
 				}
 			}

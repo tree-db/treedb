@@ -1107,15 +1107,6 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 		if len(cfg.SortKey) > typedColumnPartSortKeyMaxColumns {
 			return fmt.Errorf("collections: typed_column_part sort key columns=%d exceeds cap %d", len(cfg.SortKey), typedColumnPartSortKeyMaxColumns)
 		}
-		for _, sortKey := range cfg.SortKey {
-			col := columnByName[sortKey.Column]
-			if col.Nullable {
-				return fmt.Errorf("collections: typed_column_part sort key column %q is nullable; null/default ordering is not defined", sortKey.Column)
-			}
-			if !columnStoreValueTypeSupportsTypedColumnPartSort(col.ValueType) {
-				return fmt.Errorf("collections: typed_column_part sort key column %q value_type %q is not supported yet", sortKey.Column, col.ValueType)
-			}
-		}
 	}
 	aggregateNames := make(map[string]struct{}, len(cfg.AggregateMetadata))
 	for _, aggregate := range cfg.AggregateMetadata {
@@ -1341,7 +1332,18 @@ func columnStoreValueTypeSupportsDictionary(valueType ColumnStoreValueType) bool
 
 func columnStoreValueTypeSupportsSort(valueType ColumnStoreValueType) bool {
 	switch valueType {
-	case ColumnStoreValueBool, ColumnStoreValueInt64, ColumnStoreValueFloat32, ColumnStoreValueDouble, ColumnStoreValueString:
+	case ColumnStoreValueBool,
+		ColumnStoreValueInt8,
+		ColumnStoreValueInt16,
+		ColumnStoreValueInt32,
+		ColumnStoreValueInt64,
+		ColumnStoreValueUint8,
+		ColumnStoreValueUint16,
+		ColumnStoreValueUint32,
+		ColumnStoreValueUint64,
+		ColumnStoreValueFloat32,
+		ColumnStoreValueDouble,
+		ColumnStoreValueString:
 		return true
 	default:
 		return false

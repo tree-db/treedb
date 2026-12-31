@@ -128,9 +128,9 @@ func validateCreateTableOrderBy(
 
 // applyCreateTableOrderBySortKey wires CREATE TABLE ... ORDER BY (col1, col2, ...)
 // directly into cfg.SortKey so typed-column part publication and compaction
-// physically sort parts by the declared ORDER BY key whenever all ORDER BY
-// columns are supported by typed-column part sort keys (non-null bool/int64/string,
-// up to 8 columns). Rejects conflicting ORDER BY and WITH (sort_key = ...).
+// physically sort parts by the declared ORDER BY key (with deterministic
+// NULLS LAST ordering for nullable columns, up to 8 columns). Rejects
+// conflicting ORDER BY and WITH (sort_key = ...).
 func applyCreateTableOrderBySortKey(orderBy []string, cfg *collections.EnginePresetConfig) error {
 	if len(orderBy) == 0 || cfg == nil {
 		return nil
@@ -152,11 +152,19 @@ func applyCreateTableOrderBySortKey(orderBy []string, cfg *collections.EnginePre
 			return nil
 		}
 		col := cfg.Columns[idx]
-		if col.Nullable {
-			return nil
-		}
-		switch string(col.ValueType) {
-		case "bool", "int64", "string":
+		switch col.ValueType {
+		case collections.ColumnStoreValueBool,
+			collections.ColumnStoreValueInt8,
+			collections.ColumnStoreValueInt16,
+			collections.ColumnStoreValueInt32,
+			collections.ColumnStoreValueInt64,
+			collections.ColumnStoreValueUint8,
+			collections.ColumnStoreValueUint16,
+			collections.ColumnStoreValueUint32,
+			collections.ColumnStoreValueUint64,
+			collections.ColumnStoreValueFloat32,
+			collections.ColumnStoreValueDouble,
+			collections.ColumnStoreValueString:
 		default:
 			return nil
 		}
@@ -635,6 +643,9 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 			if !field.Nullable {
 				def += " NOT NULL"
 			}
+			if field.Path != "" && field.Path != field.Name {
+				def += " PATH '" + strings.ReplaceAll(field.Path, "'", "''") + "'"
+			}
 			colDefs = append(colDefs, def)
 		}
 	}
@@ -691,6 +702,25 @@ func formatShowCreateTableWithProfileAndDefaultAndTypes(meta collections.Collect
 				if needsExplicitDocConstraints {
 					withOpts = append(withOpts, "document_constraints = 'strict'")
 				}
+			}
+		}
+	} else if eng == collections.EngineHybrid && meta.Options.RowSchema == nil {
+		switch meta.Options.DocumentFormat {
+		case collections.DocumentFormatJSON:
+			withOpts = append(withOpts, "document_format = 'json'")
+		case collections.DocumentFormatBSON:
+			withOpts = append(withOpts, "document_format = 'bson'")
+		}
+	} else if eng == collections.EngineColumn {
+		if meta.Options.DocumentFormat == collections.DocumentFormatBSON {
+			withOpts = append(withOpts, "document_format = 'bson'")
+		}
+		if cs := meta.Options.ColumnStore; cs != nil {
+			if cs.RetainedPayload == collections.ColumnRetainedPayloadNone {
+				withOpts = append(withOpts, "retained_payload = 'none'")
+			}
+			if cs.OmitPrimaryKeyIndex {
+				withOpts = append(withOpts, "omit_primary_key_index = true")
 			}
 		}
 	}

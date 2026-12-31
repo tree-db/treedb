@@ -1594,6 +1594,10 @@ func buildCreateTableMetaWithProfile(
 		}
 
 		// Validate declared columns & map SQL types fail-closed.
+		allowsColumnJSONPath := (engine == collections.EngineColumn &&
+			(cfg.DocumentFormat == "" || cfg.DocumentFormat == collections.DocumentFormatJSON || cfg.DocumentFormat == collections.DocumentFormatBSON)) ||
+			(engine == collections.EngineHybrid &&
+				(cfg.DocumentFormat == collections.DocumentFormatJSON || cfg.DocumentFormat == collections.DocumentFormatBSON))
 		mappedCols := make([]mappedSQLColumnType, len(stmt.Columns))
 		colIdxByName := make(map[string]int, len(stmt.Columns))
 		var (
@@ -1612,6 +1616,23 @@ func buildCreateTableMetaWithProfile(
 			}
 			if _, dup := colIdxByName[col.Name]; dup {
 				return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
+			}
+			if col.JSONPath != "" {
+				if !allowsColumnJSONPath {
+					return fmt.Errorf("treedb/sql: column %q PATH clause is only supported on ENGINE = column or ENGINE = hybrid with document_format = 'json' or 'bson'", col.Name)
+				}
+				if col.Name == "_id" {
+					return fmt.Errorf("treedb/sql: declared column %q cannot specify a PATH clause", col.Name)
+				}
+				if strings.ContainsRune(col.JSONPath, '\\') {
+					return fmt.Errorf("treedb/sql: column %q PATH %q cannot contain '\\' characters", col.Name, col.JSONPath)
+				}
+				if err := collections.ValidateIndexPath(col.JSONPath); err != nil {
+					return fmt.Errorf("treedb/sql: invalid PATH %q for column %q: %w", col.JSONPath, col.Name, err)
+				}
+				if col.JSONPath == "_id" || col.JSONPath == "_doc" || col.JSONPath == "_score" {
+					return fmt.Errorf("treedb/sql: column %q PATH %q cannot reference reserved column %q", col.Name, col.JSONPath, col.JSONPath)
+				}
 			}
 			colIdxByName[col.Name] = i
 			mc, err := mapSQLColumnTypeWithMgr(mgr, col)
@@ -1638,6 +1659,25 @@ func buildCreateTableMetaWithProfile(
 				pkColName = col.Name
 			}
 			mappedCols[i] = mc
+		}
+
+		if allowsColumnJSONPath && len(stmt.Columns) > 0 {
+			effectivePathOwner := make(map[string]string, len(stmt.Columns))
+			for _, col := range stmt.Columns {
+				effPath := col.Name
+				if col.JSONPath != "" {
+					effPath = col.JSONPath
+				}
+				if prevCol, dup := effectivePathOwner[effPath]; dup {
+					return fmt.Errorf("treedb/sql: duplicate column JSON path %q between columns %q and %q in CREATE TABLE %q", effPath, prevCol, col.Name, stmt.Name)
+				}
+				effectivePathOwner[effPath] = col.Name
+				if col.JSONPath != "" && col.JSONPath != col.Name {
+					if _, collides := colIdxByName[col.JSONPath]; collides {
+						return fmt.Errorf("treedb/sql: column %q PATH %q conflicts with declared column %q in CREATE TABLE %q", col.Name, col.JSONPath, col.JSONPath, stmt.Name)
+					}
+				}
+			}
 		}
 
 		if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && hasPrimaryKey && pkColName != "_id" {
@@ -1683,9 +1723,13 @@ func buildCreateTableMetaWithProfile(
 			if mc.isJSON {
 				return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: column %q of type %s cannot be stored in typed column storage", col.Name, col.TypeName)
 			}
+			colPath := col.Name
+			if col.JSONPath != "" {
+				colPath = col.JSONPath
+			}
 			out := collections.ColumnStoreColumn{
 				Name:         col.Name,
-				Path:         col.Name,
+				Path:         colPath,
 				ValueType:    mc.colType,
 				DeclaredType: declaredRowColumnType(col.TypeName, col.declaredType),
 				Nullable:     col.Nullable,
@@ -3107,8 +3151,13 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if _, exists := byName[name]; !exists {
 				order = append(order, name)
 			}
+			jsonPath := ""
+			if f.Path != "" && f.Path != name {
+				jsonPath = f.Path
+			}
 			byName[name] = ColumnDef{
 				Name:         name,
+				JSONPath:     jsonPath,
 				TypeName:     typeName,
 				declaredType: declaredType,
 				VectorDims:   f.VectorDims,
@@ -3132,8 +3181,13 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if _, exists := byName[c.Name]; !exists {
 				order = append(order, c.Name)
 			}
+			jsonPath := ""
+			if c.Path != "" && c.Path != c.Name {
+				jsonPath = c.Path
+			}
 			byName[c.Name] = ColumnDef{
 				Name:         c.Name,
+				JSONPath:     jsonPath,
 				TypeName:     typeName,
 				declaredType: declaredType,
 				VectorDims:   c.VectorDims,
@@ -6420,6 +6474,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return err
 	}
 	colDef := stmt.Column
+	if colDef.JSONPath != "" {
+		return fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... PATH is not supported", ErrUnsupportedSQL)
+	}
 	if colDef.DefaultExpr != "" {
 		return fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... DEFAULT is not supported", ErrUnsupportedSQL)
 	}

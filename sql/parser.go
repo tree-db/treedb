@@ -6058,6 +6058,25 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 			col.ForeignKeys = append(col.ForeignKeys, fk)
 			continue
 		}
+		if p.isIdentWord("PATH") {
+			if constraintName != "" {
+				return ColumnDef{}, fmt.Errorf("%w: unexpected PATH after CONSTRAINT %q at offset %d", ErrSyntax, constraintName, p.cur.Pos)
+			}
+			if col.JSONPath != "" {
+				return ColumnDef{}, fmt.Errorf("%w: multiple PATH clauses specified for column %q", ErrSyntax, name)
+			}
+			p.advance() // consume PATH
+			if p.cur.Kind != TokString {
+				return ColumnDef{}, fmt.Errorf("%w: expected string literal after PATH for column %q, got %q at offset %d", ErrSyntax, name, p.cur.Raw, p.cur.Pos)
+			}
+			pathVal := unescapeSQLQuote(p.cur.Raw, '\'')
+			p.advance()
+			if pathVal == "" {
+				return ColumnDef{}, fmt.Errorf("%w: PATH for column %q cannot be empty", ErrSyntax, name)
+			}
+			col.JSONPath = pathVal
+			continue
+		}
 		if constraintName != "" {
 			return ColumnDef{}, fmt.Errorf("%w: expected CHECK, REFERENCES, NOT NULL, UNIQUE, or PRIMARY KEY after CONSTRAINT %q, got %q at offset %d", ErrSyntax, constraintName, p.cur.Raw, p.cur.Pos)
 		}

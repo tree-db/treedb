@@ -1259,39 +1259,81 @@ func resolveGlobalSortDiskPhase3BucketWorkersAndBudgetForSchemaWithInputs(
 var globalSortMergeIntermediatePasses atomic.Int64
 
 type globalSortKeyAtom struct {
-	isString bool
-	isUint64 bool
-	i64      int64
-	u64      uint64
-	str      string
+	isNull    bool
+	isFloat64 bool
+	isString  bool
+	isUint64  bool
+	i64       int64
+	u64       uint64
+	f64       float64
+	str       string
+}
+
+func compareGlobalSortKeyAtom(a, b globalSortKeyAtom, dir ColumnSortDirection) int {
+	if a.isNull || b.isNull {
+		// NULLs and missing values always sort LAST regardless of ASC/DESC,
+		// matching compareOrderByCells in collections/column_store_orderby.go.
+		if a.isNull && b.isNull {
+			return 0
+		}
+		if a.isNull {
+			return 1
+		}
+		return -1
+	}
+	var cmp int
+	if a.isFloat64 {
+		nanA, nanB := math.IsNaN(a.f64), math.IsNaN(b.f64)
+		if nanA || nanB {
+			if nanA && nanB {
+				cmp = 0
+			} else if nanA {
+				cmp = 1
+			} else {
+				cmp = -1
+			}
+		} else {
+			fa, fb := a.f64, b.f64
+			if fa == 0 {
+				fa = 0
+			}
+			if fb == 0 {
+				fb = 0
+			}
+			if fa < fb {
+				cmp = -1
+			} else if fa > fb {
+				cmp = 1
+			}
+		}
+	} else if a.isString {
+		if a.str < b.str {
+			cmp = -1
+		} else if a.str > b.str {
+			cmp = 1
+		}
+	} else if a.isUint64 {
+		if a.u64 < b.u64 {
+			cmp = -1
+		} else if a.u64 > b.u64 {
+			cmp = 1
+		}
+	} else {
+		if a.i64 < b.i64 {
+			cmp = -1
+		} else if a.i64 > b.i64 {
+			cmp = 1
+		}
+	}
+	if cmp != 0 && dir == ColumnSortDescending {
+		return -cmp
+	}
+	return cmp
 }
 
 func compareGlobalSortKey(a, b []globalSortKeyAtom, dirs []ColumnSortDirection) int {
 	for i := range dirs {
-		var cmp int
-		if a[i].isString {
-			if a[i].str < b[i].str {
-				cmp = -1
-			} else if a[i].str > b[i].str {
-				cmp = 1
-			}
-		} else if a[i].isUint64 {
-			if a[i].u64 < b[i].u64 {
-				cmp = -1
-			} else if a[i].u64 > b[i].u64 {
-				cmp = 1
-			}
-		} else {
-			if a[i].i64 < b[i].i64 {
-				cmp = -1
-			} else if a[i].i64 > b[i].i64 {
-				cmp = 1
-			}
-		}
-		if cmp != 0 {
-			if dirs[i] == ColumnSortDescending {
-				return -cmp
-			}
+		if cmp := compareGlobalSortKeyAtom(a[i], b[i], dirs[i]); cmp != 0 {
 			return cmp
 		}
 	}
@@ -1311,10 +1353,20 @@ func findGlobalSortBucket(splitters [][]globalSortKeyAtom, dirs []ColumnSortDire
 	return lo
 }
 
-func globalSortAtomFromProjectedSlice(col *ProjectedColumnSlice, rowIdx int) (globalSortKeyAtom, error) {
+func globalSortAtomFromProjectedSlice(col *ProjectedColumnSlice, valueType ColumnStoreValueType, rowIdx int) (globalSortKeyAtom, error) {
+	if col.Valid != nil && !col.Valid[rowIdx] {
+		return globalSortKeyAtom{isNull: true}, nil
+	}
 	switch col.Kind {
 	case ProjectedColumnInt64:
-		return globalSortKeyAtom{i64: col.Int64s[rowIdx]}, nil
+		switch valueType {
+		case ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+			return globalSortKeyAtom{isUint64: true, u64: uint64(col.Int64s[rowIdx])}, nil
+		default:
+			return globalSortKeyAtom{i64: col.Int64s[rowIdx]}, nil
+		}
+	case ProjectedColumnFloat64:
+		return globalSortKeyAtom{isFloat64: true, f64: col.Float64s[rowIdx]}, nil
 	case ProjectedColumnBool:
 		var v int64
 		if col.Bools[rowIdx] {
@@ -1322,17 +1374,30 @@ func globalSortAtomFromProjectedSlice(col *ProjectedColumnSlice, rowIdx int) (gl
 		}
 		return globalSortKeyAtom{i64: v}, nil
 	case ProjectedColumnString:
-		if col.DictBytes != nil {
-			code := col.DictCodes[rowIdx]
-			if code >= 0 && int(code) < len(col.DictBytes) {
-				return globalSortKeyAtom{isString: true, str: string(col.DictBytes[code])}, nil
+		if col.DictBytes != nil || col.Dict != nil || len(col.DictOffsets) > 1 {
+			var code int64
+			if len(col.DictCodesU32) > rowIdx {
+				code = int64(col.DictCodesU32[rowIdx])
+			} else if len(col.DictCodes) > rowIdx {
+				code = col.DictCodes[rowIdx]
+			} else {
+				code = -1
 			}
-			return globalSortKeyAtom{isString: true}, nil
-		}
-		if col.Dict != nil {
-			code := col.DictCodes[rowIdx]
-			if code >= 0 && int(code) < len(col.Dict) {
-				return globalSortKeyAtom{isString: true, str: col.Dict[code]}, nil
+			if col.DictBytes != nil {
+				if code >= 0 && int(code) < len(col.DictBytes) {
+					return globalSortKeyAtom{isString: true, str: string(col.DictBytes[code])}, nil
+				}
+				return globalSortKeyAtom{isString: true}, nil
+			}
+			if col.Dict != nil {
+				if code >= 0 && int(code) < len(col.Dict) {
+					return globalSortKeyAtom{isString: true, str: col.Dict[code]}, nil
+				}
+				return globalSortKeyAtom{isString: true}, nil
+			}
+			if code >= 0 && int(code)+1 < len(col.DictOffsets) {
+				start, end := col.DictOffsets[code], col.DictOffsets[code+1]
+				return globalSortKeyAtom{isString: true, str: string(col.DictArena[start:end])}, nil
 			}
 			return globalSortKeyAtom{isString: true}, nil
 		}
@@ -1343,6 +1408,9 @@ func globalSortAtomFromProjectedSlice(col *ProjectedColumnSlice, rowIdx int) (gl
 }
 
 func globalSortAtomFromDeclaredValue(v columnDeclaredValue) (globalSortKeyAtom, error) {
+	if !v.Present || v.Null {
+		return globalSortKeyAtom{isNull: true}, nil
+	}
 	switch v.Type {
 	case ColumnStoreValueInt64:
 		return globalSortKeyAtom{i64: v.Int64}, nil
@@ -1360,6 +1428,10 @@ func globalSortAtomFromDeclaredValue(v columnDeclaredValue) (globalSortKeyAtom, 
 		return globalSortKeyAtom{isUint64: true, u64: uint64(v.Uint16)}, nil
 	case ColumnStoreValueUint8:
 		return globalSortKeyAtom{isUint64: true, u64: uint64(v.Uint8)}, nil
+	case ColumnStoreValueDouble:
+		return globalSortKeyAtom{isFloat64: true, f64: v.Double}, nil
+	case ColumnStoreValueFloat32:
+		return globalSortKeyAtom{isFloat64: true, f64: float64(v.Float32)}, nil
 	case ColumnStoreValueBool:
 		var b int64
 		if v.Bool {
@@ -1966,6 +2038,9 @@ func (col *compactBucketColumn) valueAt(rowIdx int) columnDeclaredValue {
 }
 
 func (col *compactBucketColumn) sortAtomAt(rowIdx int) (globalSortKeyAtom, error) {
+	if col.flags != nil && col.flags[rowIdx] != compactFlagPresent {
+		return globalSortKeyAtom{isNull: true}, nil
+	}
 	switch col.spec.ValueType {
 	case ColumnStoreValueInt64:
 		return globalSortKeyAtom{i64: col.i64[rowIdx]}, nil
@@ -1983,6 +2058,10 @@ func (col *compactBucketColumn) sortAtomAt(rowIdx int) (globalSortKeyAtom, error
 		return globalSortKeyAtom{isUint64: true, u64: uint64(col.u16[rowIdx])}, nil
 	case ColumnStoreValueUint8:
 		return globalSortKeyAtom{isUint64: true, u64: uint64(col.u8[rowIdx])}, nil
+	case ColumnStoreValueDouble:
+		return globalSortKeyAtom{isFloat64: true, f64: col.f64[rowIdx]}, nil
+	case ColumnStoreValueFloat32:
+		return globalSortKeyAtom{isFloat64: true, f64: float64(col.f32[rowIdx])}, nil
 	case ColumnStoreValueBool:
 		var b int64
 		if col.bools[rowIdx] {
@@ -2903,44 +2982,62 @@ func newGlobalSortSplitterPlan(splitters [][]globalSortKeyAtom, dirs []ColumnSor
 		return p
 	}
 	p.col0Desc = dirs[0] == ColumnSortDescending
-	if splitters[0][0].isString {
-		p.col0Kind = 3
-		p.col0Str = make([]string, len(splitters))
-		for i, sp := range splitters {
-			p.col0Str[i] = sp[0].str
+	col0HasNullOrFloat := false
+	for _, sp := range splitters {
+		if sp[0].isNull || sp[0].isFloat64 {
+			col0HasNullOrFloat = true
+			break
 		}
-	} else if splitters[0][0].isUint64 {
-		p.col0Kind = 2
-		p.col0U64 = make([]uint64, len(splitters))
-		for i, sp := range splitters {
-			p.col0U64[i] = sp[0].u64
-		}
-	} else {
-		p.col0Kind = 1
-		p.col0I64 = make([]int64, len(splitters))
-		for i, sp := range splitters {
-			p.col0I64[i] = sp[0].i64
+	}
+	if !col0HasNullOrFloat {
+		if splitters[0][0].isString {
+			p.col0Kind = 3
+			p.col0Str = make([]string, len(splitters))
+			for i, sp := range splitters {
+				p.col0Str[i] = sp[0].str
+			}
+		} else if splitters[0][0].isUint64 {
+			p.col0Kind = 2
+			p.col0U64 = make([]uint64, len(splitters))
+			for i, sp := range splitters {
+				p.col0U64[i] = sp[0].u64
+			}
+		} else {
+			p.col0Kind = 1
+			p.col0I64 = make([]int64, len(splitters))
+			for i, sp := range splitters {
+				p.col0I64[i] = sp[0].i64
+			}
 		}
 	}
 	if len(dirs) > 1 && len(splitters[0]) > 1 {
 		p.col1Desc = dirs[1] == ColumnSortDescending
-		if splitters[0][1].isString {
-			p.col1Kind = 3
-			p.col1Str = make([]string, len(splitters))
-			for i, sp := range splitters {
-				p.col1Str[i] = sp[1].str
+		col1HasNullOrFloat := false
+		for _, sp := range splitters {
+			if sp[1].isNull || sp[1].isFloat64 {
+				col1HasNullOrFloat = true
+				break
 			}
-		} else if splitters[0][1].isUint64 {
-			p.col1Kind = 2
-			p.col1U64 = make([]uint64, len(splitters))
-			for i, sp := range splitters {
-				p.col1U64[i] = sp[1].u64
-			}
-		} else {
-			p.col1Kind = 1
-			p.col1I64 = make([]int64, len(splitters))
-			for i, sp := range splitters {
-				p.col1I64[i] = sp[1].i64
+		}
+		if !col1HasNullOrFloat {
+			if splitters[0][1].isString {
+				p.col1Kind = 3
+				p.col1Str = make([]string, len(splitters))
+				for i, sp := range splitters {
+					p.col1Str[i] = sp[1].str
+				}
+			} else if splitters[0][1].isUint64 {
+				p.col1Kind = 2
+				p.col1U64 = make([]uint64, len(splitters))
+				for i, sp := range splitters {
+					p.col1U64[i] = sp[1].u64
+				}
+			} else {
+				p.col1Kind = 1
+				p.col1I64 = make([]int64, len(splitters))
+				for i, sp := range splitters {
+					p.col1I64[i] = sp[1].i64
+				}
 			}
 		}
 	}
@@ -3305,31 +3402,7 @@ func (p *globalSortSplitterPlan) compareRemainingCols(
 		if err != nil {
 			return 0, err
 		}
-		b := sp[si]
-		var cmp int
-		if atom.isString {
-			if atom.str < b.str {
-				cmp = -1
-			} else if atom.str > b.str {
-				cmp = 1
-			}
-		} else if atom.isUint64 {
-			if atom.u64 < b.u64 {
-				cmp = -1
-			} else if atom.u64 > b.u64 {
-				cmp = 1
-			}
-		} else {
-			if atom.i64 < b.i64 {
-				cmp = -1
-			} else if atom.i64 > b.i64 {
-				cmp = 1
-			}
-		}
-		if cmp != 0 {
-			if p.dirs[si] == ColumnSortDescending {
-				return -cmp, nil
-			}
+		if cmp := compareGlobalSortKeyAtom(atom, sp[si], p.dirs[si]); cmp != 0 {
 			return cmp, nil
 		}
 	}
@@ -3775,6 +3848,21 @@ func resolveGlobalSortInMemWorkers(
 	targetRows int,
 	declaredEmit bool,
 ) int {
+	return resolveGlobalSortInMemWorkersWithMustSort(
+		buckets, sortColIdxInAll, maxWorkers, totalBudget, splitThreshold, targetRows, declaredEmit, false,
+	)
+}
+
+func resolveGlobalSortInMemWorkersWithMustSort(
+	buckets []*compactSortBucket,
+	sortColIdxInAll []int,
+	maxWorkers int,
+	totalBudget int64,
+	splitThreshold int,
+	targetRows int,
+	declaredEmit bool,
+	mustSortBucket bool,
+) int {
 	if maxWorkers < 1 {
 		maxWorkers = 1
 	}
@@ -3798,7 +3886,7 @@ func resolveGlobalSortInMemWorkers(
 		emitRows := compactSortBucketEmitRowsForBucket(b, splitThreshold, targetRows)
 		emitScratch := estimateCompactSortBucketEmitStagingBytes(b, emitRows, declaredEmit)
 		var sortScratch int64
-		if b.rows > 1 && compactSortBucketShouldSplit(b, splitThreshold, targetRows) {
+		if b.rows > 1 && (mustSortBucket || compactSortBucketShouldSplit(b, splitThreshold, targetRows)) {
 			sortScratch = estimateCompactSortBucketSortScratchBytes(b, sortColIdxInAll)
 		}
 		workerScratch := saturatingAddInt64(emitScratch, sortScratch)
@@ -5656,6 +5744,8 @@ const (
 	compactSortColUint32
 	compactSortColUint16
 	compactSortColUint8
+	compactSortColFloat64
+	compactSortColFloat32
 	compactSortColBool
 	compactSortColString
 )
@@ -5664,20 +5754,41 @@ type compactSortColPlan struct {
 	col      *compactBucketColumn
 	kind     uint8
 	desc     bool
+	is32Bit  bool
 	dictRank []uint32
 }
 
+// float64OrderKeyU64 maps every non-null float64 (normalizing -0.0 to +0.0 and
+// placing NaN strictly after +Inf) into [0x000FFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFE]
+// so both k and ^k stay strictly below math.MaxUint64 (reserved for NULLS LAST).
+func float64OrderKeyU64(f float64) uint64 {
+	if math.IsNaN(f) {
+		return math.MaxUint64 - 1
+	}
+	if f == 0 {
+		f = 0
+	}
+	bits := math.Float64bits(f)
+	if bits&(uint64(1)<<63) != 0 {
+		return ^bits
+	}
+	return bits ^ (uint64(1) << 63)
+}
+
 func (p *compactSortColPlan) keyU64(row int) uint64 {
+	if p.col.flags != nil && p.col.flags[row] != compactFlagPresent {
+		return math.MaxUint64
+	}
 	var k uint64
 	switch p.kind {
 	case compactSortColInt64:
 		k = uint64(p.col.i64[row]) ^ (1 << 63)
 	case compactSortColInt32:
-		k = uint64(int64(p.col.i32[row])) ^ (1 << 63)
+		k = uint64(uint32(p.col.i32[row]) ^ (1 << 31))
 	case compactSortColInt16:
-		k = uint64(int64(p.col.i16[row])) ^ (1 << 63)
+		k = uint64(uint32(int32(p.col.i16[row])) ^ (1 << 31))
 	case compactSortColInt8:
-		k = uint64(int64(p.col.i8[row])) ^ (1 << 63)
+		k = uint64(uint32(int32(p.col.i8[row])) ^ (1 << 31))
 	case compactSortColUint64:
 		k = p.col.u64[row]
 	case compactSortColUint32:
@@ -5686,6 +5797,10 @@ func (p *compactSortColPlan) keyU64(row int) uint64 {
 		k = uint64(p.col.u16[row])
 	case compactSortColUint8:
 		k = uint64(p.col.u8[row])
+	case compactSortColFloat64:
+		k = float64OrderKeyU64(p.col.f64[row])
+	case compactSortColFloat32:
+		k = float64OrderKeyU64(float64(p.col.f32[row]))
 	case compactSortColBool:
 		if p.col.bools[row] {
 			k = 1
@@ -5696,7 +5811,10 @@ func (p *compactSortColPlan) keyU64(row int) uint64 {
 		}
 	}
 	if p.desc {
-		k = ^k
+		if p.is32Bit {
+			return uint64(^uint32(k))
+		}
+		return ^k
 	}
 	return k
 }
@@ -5747,25 +5865,43 @@ func sortCompactBucketOrderWithScratch(
 		}
 		switch col.spec.ValueType {
 		case ColumnStoreValueInt64:
+			if col.flags != nil {
+				allCompact = false
+			}
 			plan.kind = compactSortColInt64
 		case ColumnStoreValueInt32:
 			plan.kind = compactSortColInt32
+			plan.is32Bit = true
 		case ColumnStoreValueInt16:
 			plan.kind = compactSortColInt16
+			plan.is32Bit = true
 		case ColumnStoreValueInt8:
 			plan.kind = compactSortColInt8
+			plan.is32Bit = true
 		case ColumnStoreValueUint64:
+			if col.flags != nil {
+				allCompact = false
+			}
 			plan.kind = compactSortColUint64
 		case ColumnStoreValueUint32:
 			plan.kind = compactSortColUint32
+			plan.is32Bit = true
 		case ColumnStoreValueUint16:
 			plan.kind = compactSortColUint16
+			plan.is32Bit = true
 		case ColumnStoreValueUint8:
 			plan.kind = compactSortColUint8
+			plan.is32Bit = true
+		case ColumnStoreValueDouble:
+			plan.kind = compactSortColFloat64
+		case ColumnStoreValueFloat32:
+			plan.kind = compactSortColFloat32
 		case ColumnStoreValueBool:
 			plan.kind = compactSortColBool
+			plan.is32Bit = true
 		case ColumnStoreValueString:
 			plan.kind = compactSortColString
+			plan.is32Bit = true
 			dictCount := col.strDict.count()
 			if dictCount > 0 {
 				var dictOrder []uint32
@@ -7140,6 +7276,48 @@ func processSpillBucketBounded(
 	workerState *globalSortBucketWorkerState,
 	emitPart func(*compactBucketRowView, *compactBucketBatchScratch) error,
 ) error {
+	return processSpillBucketBoundedWithMustSort(
+		ctx,
+		bucketPath,
+		spillDir,
+		bucketIdx,
+		cols,
+		rowAssetIdx,
+		sortColIdxInAll,
+		sortDirs,
+		targetRows,
+		splitThreshold,
+		memBudget,
+		expectedRows,
+		externalMergeMaxFanIn,
+		externalMergeLimiter,
+		hasDeclaredEmit,
+		false,
+		workerState,
+		emitPart,
+	)
+}
+
+func processSpillBucketBoundedWithMustSort(
+	ctx context.Context,
+	bucketPath string,
+	spillDir string,
+	bucketIdx int,
+	cols []ColumnStoreColumn,
+	rowAssetIdx []int,
+	sortColIdxInAll []int,
+	sortDirs []ColumnSortDirection,
+	targetRows int,
+	splitThreshold int,
+	memBudget int64,
+	expectedRows int,
+	externalMergeMaxFanIn int,
+	externalMergeLimiter chan struct{},
+	hasDeclaredEmit bool,
+	mustSortBucket bool,
+	workerState *globalSortBucketWorkerState,
+	emitPart func(*compactBucketRowView, *compactBucketBatchScratch) error,
+) error {
 	var localState *globalSortBucketWorkerState
 	if workerState == nil {
 		localState = newGlobalSortBucketWorkerState(cols)
@@ -7251,9 +7429,10 @@ func processSpillBucketBounded(
 		}
 		curBucket.sealDictionaries()
 		shouldSplit := compactSortBucketShouldSplit(curBucket, splitThreshold, targetRows)
+		needSort := mustSortBucket || shouldSplit
 		emitRows := compactSortBucketEmitRowsForBucket(curBucket, splitThreshold, targetRows)
 		var sortScratch int64
-		if curBucket.rows > 1 && shouldSplit {
+		if curBucket.rows > 1 && needSort {
 			sortScratch = estimateCompactSortBucketSortScratchBytes(curBucket, sortColIdxInAll)
 		}
 		retained := curBucket.capacityBytes()
@@ -7266,29 +7445,38 @@ func processSpillBucketBounded(
 				return err
 			}
 		} else {
-			if shouldSplit {
+			if needSort {
 				order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 				if err != nil {
 					return err
 				}
-				for start := 0; start < len(order); start += targetRows {
-					if err := ctx.Err(); err != nil {
-						return err
+				if shouldSplit {
+					for start := 0; start < len(order); start += targetRows {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						end := start + targetRows
+						if end > len(order) {
+							end = len(order)
+						}
+						if err := emitPart(&compactBucketRowView{
+							bucket:      curBucket,
+							order:       order[start:end],
+							rowAssetIdx: rowAssetIdx,
+						}, &workerState.batchScratch); err != nil {
+							return err
+						}
 					}
-					end := start + targetRows
-					if end > len(order) {
-						end = len(order)
-					}
-					if err := emitPart(&compactBucketRowView{
-						bucket:      curBucket,
-						order:       order[start:end],
-						rowAssetIdx: rowAssetIdx,
-					}, &workerState.batchScratch); err != nil {
-						return err
-					}
+					curBucket.reset(memBudget)
+					return nil
 				}
+				err = emitPart(&compactBucketRowView{
+					bucket:      curBucket,
+					order:       order,
+					rowAssetIdx: rowAssetIdx,
+				}, &workerState.batchScratch)
 				curBucket.reset(memBudget)
-				return nil
+				return err
 			}
 			err := emitPart(&compactBucketRowView{
 				bucket:      curBucket,
@@ -8862,6 +9050,280 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScra
 	}).prepareRows(prepared, input, hookInput, nil, view, view, generation, columnPhysicalRowAssetPartID+input.partIDOffset, typedColumnPartAssetPartID)
 }
 
+func globalSortMergeSortKey(cfg ColumnStoreConfig) ([]ColumnSortKey, error) {
+	if len(cfg.SortKey) == 0 {
+		return nil, nil
+	}
+	if uint64(len(cfg.SortKey)) > columnManifestSortKeyMaxColumns {
+		return nil, fmt.Errorf("collections: global sort-merge sort key columns=%d exceeds cap %d", len(cfg.SortKey), columnManifestSortKeyMaxColumns)
+	}
+	colByName := make(map[string]ColumnStoreColumn, len(cfg.Columns))
+	for _, col := range cfg.Columns {
+		colByName[col.Name] = col
+	}
+	allTyped := true
+	for _, sk := range cfg.SortKey {
+		col, ok := colByName[sk.Column]
+		if !ok {
+			return nil, fmt.Errorf("collections: global sort-merge sort key references unknown column %q", sk.Column)
+		}
+		if !columnStoreValueTypeSupportsSort(col.ValueType) {
+			return nil, nil
+		}
+		switch sk.effectiveDirection() {
+		case ColumnSortAscending, ColumnSortDescending:
+		default:
+			return nil, fmt.Errorf("collections: global sort-merge sort key column %q direction %q is unsupported", sk.Column, sk.Direction)
+		}
+		if !columnStoreColumnIsTypedColumnPart(col) {
+			allTyped = false
+		}
+	}
+	if allTyped && len(cfg.SortKey) > typedColumnPartSortKeyMaxColumns {
+		return nil, fmt.Errorf("collections: global sort-merge sort key columns=%d exceeds cap %d", len(cfg.SortKey), typedColumnPartSortKeyMaxColumns)
+	}
+	return cloneColumnSortKeys(cfg.SortKey), nil
+}
+
+func (c *Collection) isSingleGenerationAlreadySorted(
+	ctx context.Context,
+	state columnStoreCompactionState,
+	view columnPhysicalScanSnapshotView,
+	typedRefsByGen map[uint64]columnManifestAssetRefForScan,
+	colRoutes []insertOnlyColumnRoute,
+	typedFields []TypedStorageField,
+	sortNames []string,
+	sortFields []TypedStorageField,
+	sortColIdxInAll []int,
+	sortDirs []ColumnSortDirection,
+	allSortColsTyped bool,
+	expectedRowCols int,
+	readIntegrity ColumnAssetReadIntegrity,
+) (bool, error) {
+	numSortCols := len(sortDirs)
+	if numSortCols == 0 {
+		return true, nil
+	}
+	if allSortColsTyped {
+		hasUint64SortCol := false
+		for _, sf := range sortFields {
+			if sf.ValueType == ColumnStoreValueUint64 {
+				hasUint64SortCol = true
+				break
+			}
+		}
+		adapterOpts := typedColumnAdapterOptions{
+			Fields:        typedFields,
+			SchemaVersion: uint32(state.cfg.SchemaHash),
+		}
+		sortOnlyOpts := typedColumnAdapterOptions{
+			Fields:          sortFields,
+			SchemaVersion:   uint32(state.cfg.SchemaHash),
+			DictionaryModes: typedColumnValuesByCodeDictionaryModes(sortFields),
+		}
+		rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+		if err != nil {
+			return false, err
+		}
+		rc.operationLocal = c.nativeOperationLocalReads
+		rc.returnViews = true
+		rc.setCipherBound(view.cipher, view.cipherBound)
+		defer func() { _ = rc.close() }()
+
+		var rawScratch []byte
+		scanDst := make(map[string][]int64, numSortCols)
+		scanColNames := make([]string, 0, numSortCols)
+		batch := ProjectedColumnBatch{
+			Columns: make([]ProjectedColumnSlice, numSortCols),
+		}
+		var partBuf globalSortTypedPartBuffer
+		defer partBuf.resetRefs()
+		prevKey := make([]globalSortKeyAtom, numSortCols)
+		curKey := make([]globalSortKeyAtom, numSortCols)
+		hasPrev := false
+
+		for _, ar := range view.AssetRefs {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if ar.Reason == ColumnPublishOperationDelete {
+				continue
+			}
+			tref, ok := typedRefsByGen[ar.Ref.Generation]
+			if !ok {
+				return false, fmt.Errorf("collections: global sort-merge missing typed_column_part for generation=%d", ar.Ref.Generation)
+			}
+			raw, err := rc.read(tref.Ref, rawScratch)
+			if err != nil {
+				return false, err
+			}
+			rawScratch = raw
+			if hasUint64SortCol {
+				part, rowCount, _, err := typedColumnAdapterParseProjectedPartWithLocators(sortOnlyOpts, raw, true)
+				if err != nil {
+					return false, err
+				}
+				if rowCount == 0 {
+					continue
+				}
+				if err := partBuf.decodeFromPart(part); err != nil {
+					return false, err
+				}
+				for r := 0; r < rowCount; r++ {
+					for ci := 0; ci < numSortCols; ci++ {
+						atom, err := partBuf.sortAtomAt(ci, r)
+						if err != nil {
+							partBuf.resetRefs()
+							return false, err
+						}
+						curKey[ci] = atom
+					}
+					if hasPrev && compareGlobalSortKey(prevKey, curKey, sortDirs) > 0 {
+						partBuf.resetRefs()
+						return false, nil
+					}
+					copy(prevKey, curKey)
+					hasPrev = true
+				}
+				partBuf.resetRefs()
+				continue
+			}
+			part, rowCount, _, err := typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, false)
+			if err != nil {
+				return false, err
+			}
+			if rowCount == 0 {
+				continue
+			}
+			batch.Rows = rowCount
+			if _, _, err := typedColumnAdapterDecodeProjectedBatchWithMask(part, sortNames, sortFields, scanDst, &scanColNames, nil, &batch); err != nil {
+				return false, err
+			}
+			for r := 0; r < rowCount; r++ {
+				for ci := 0; ci < numSortCols; ci++ {
+					atom, err := globalSortAtomFromProjectedSlice(&batch.Columns[ci], sortFields[ci].ValueType, r)
+					if err != nil {
+						return false, err
+					}
+					curKey[ci] = atom
+				}
+				if hasPrev && compareGlobalSortKey(prevKey, curKey, sortDirs) > 0 {
+					return false, nil
+				}
+				copy(prevKey, curKey)
+				hasPrev = true
+			}
+		}
+		return true, nil
+	}
+
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+	if err != nil {
+		return false, err
+	}
+	readCache.operationLocal = c.nativeOperationLocalReads
+	readCache.returnViews = true
+	readCache.setCipherBound(view.cipher, view.cipherBound)
+	defer func() { _ = readCache.close() }()
+
+	typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+	if err != nil {
+		return false, err
+	}
+	typedReadCache.operationLocal = c.nativeOperationLocalReads
+	typedReadCache.returnViews = true
+	typedReadCache.setCipherBound(view.cipher, view.cipherBound)
+	defer func() { _ = typedReadCache.close() }()
+
+	typedCache := typedColumnPartReconstructionCache{
+		ReadCache:  &typedReadCache,
+		Refs:       typedRefsByGen,
+		RefsLoaded: true,
+	}
+	typedDictModes := typedColumnValuesByCodeDictionaryModes(typedFields)
+	var partBuf globalSortTypedPartBuffer
+	defer partBuf.resetRefs()
+
+	prevKey := make([]globalSortKeyAtom, numSortCols)
+	curKey := make([]globalSortKeyAtom, numSortCols)
+	hasPrev := false
+
+	for idx, ar := range view.AssetRefs {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if ar.Reason == ColumnPublishOperationDelete {
+			continue
+		}
+		var rowAssetVals [][]columnDeclaredValue
+		rowCount := 0
+		subView := view
+		subView.AssetRefs = view.AssetRefs[idx : idx+1]
+		if tref, ok := typedRefsByGen[ar.Ref.Generation]; ok {
+			subView.TypedColumnPartRefs = []columnManifestAssetRefForScan{tref}
+		} else {
+			subView.TypedColumnPartRefs = nil
+		}
+		_, err := c.scanColumnPhysicalRowsInSnapshotView(subView, columnPhysicalScanRequest{
+			ReadIntegrity: readIntegrity,
+			ReadCache:     &readCache,
+			ShouldCancel:  func() bool { return ctx.Err() != nil },
+			Visitor: func(row columnPhysicalScanRowView) error {
+				if len(row.Values) != expectedRowCols {
+					return fmt.Errorf("collections: global sort-merge row values=%d want %d", len(row.Values), expectedRowCols)
+				}
+				if expectedRowCols > 0 {
+					cloned := make([]columnDeclaredValue, expectedRowCols)
+					for ci := range cloned {
+						cloneColumnDeclaredValueInto(&cloned[ci], row.Values[ci])
+					}
+					rowAssetVals = append(rowAssetVals, cloned)
+				}
+				rowCount++
+				return nil
+			},
+		})
+		if err != nil {
+			return false, err
+		}
+		if rowCount == 0 {
+			continue
+		}
+		if err := c.loadInsertOnlyPointerFreePart(state, ar.Ref.Generation, typedFields, typedDictModes, &typedCache, &partBuf); err != nil {
+			return false, err
+		}
+		for physRow := 0; physRow < rowCount; physRow++ {
+			partRow := physRow
+			if partBuf.hasRowByPrimaryID {
+				partRow, err = partBuf.resolveRow(physRow)
+				if err != nil {
+					return false, err
+				}
+			}
+			for si, allIdx := range sortColIdxInAll {
+				route := colRoutes[allIdx]
+				var atom globalSortKeyAtom
+				if route.isTyped {
+					atom, err = partBuf.sortAtomAt(route.srcIdx, partRow)
+				} else {
+					atom, err = globalSortAtomFromDeclaredValue(rowAssetVals[physRow][route.srcIdx])
+				}
+				if err != nil {
+					return false, err
+				}
+				curKey[si] = atom
+			}
+			if hasPrev && compareGlobalSortKey(prevKey, curKey, sortDirs) > 0 {
+				return false, nil
+			}
+			copy(prevKey, curKey)
+			hasPrev = true
+		}
+		partBuf.resetRefs()
+	}
+	return true, nil
+}
+
 func (c *Collection) columnStoreCompactGlobalSortMerge(
 	ctx context.Context,
 	state columnStoreCompactionState,
@@ -8883,10 +9345,15 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if len(typedFields) == 0 {
 		return stats, false, nil
 	}
-	sortKey, err := typedColumnPartPublicationSortKey(state.cfg, typedFields)
+	sortKey, err := globalSortMergeSortKey(state.cfg)
 	if err != nil || len(sortKey) == 0 {
 		return stats, false, err
 	}
+	inPartSortKey, err := typedColumnPartPublicationSortKey(state.cfg, typedFields)
+	if err != nil {
+		return stats, false, err
+	}
+	mustSortBucket := len(inPartSortKey) == 0
 
 	// Collect all active insert-only generations and verify no mutations exist.
 	genRows := make(map[uint64]int)
@@ -8944,7 +9411,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			forceRecompress = need
 		}
 	}
-	if len(gens) == 1 && !forceRecompress {
+	if len(gens) == 1 && !forceRecompress && !mustSortBucket {
 		return stats, true, nil
 	}
 
@@ -9004,6 +9471,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	for i, f := range typedFields {
 		typedIdxByName[f.Name] = i
 	}
+	allSortColsTyped := true
 	for i, sk := range sortKey {
 		sortDirs[i] = sk.effectiveDirection()
 		sortNames[i] = sk.Column
@@ -9011,13 +9479,17 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		if !ok {
 			return stats, false, nil
 		}
-		tIdx, ok := typedIdxByName[sk.Column]
-		if !ok {
-			return stats, false, nil
-		}
 		sortColIdxInAll[i] = allIdx
-		sortColIdxInTyped[i] = tIdx
-		sortFields[i] = typedFields[tIdx]
+		if tIdx, ok := typedIdxByName[sk.Column]; ok {
+			sortColIdxInTyped[i] = tIdx
+			sortFields[i] = typedFields[tIdx]
+		} else {
+			sortColIdxInTyped[i] = -1
+			allSortColsTyped = false
+		}
+	}
+	if !allSortColsTyped {
+		numBuckets = 1
 	}
 
 	rowAssetIdx := make([]int, 0, expectedRowCols)
@@ -9027,10 +9499,34 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		}
 	}
 
+	if len(gens) == 1 && !forceRecompress && mustSortBucket {
+		alreadySorted, err := c.isSingleGenerationAlreadySorted(
+			ctx,
+			state,
+			view,
+			typedRefsByGen,
+			colRoutes,
+			typedFields,
+			sortNames,
+			sortFields,
+			sortColIdxInAll,
+			sortDirs,
+			allSortColsTyped,
+			expectedRowCols,
+			opts.ReadIntegrity,
+		)
+		if err != nil {
+			return stats, true, err
+		}
+		if alreadySorted {
+			return stats, true, nil
+		}
+	}
+
 	// --- Phase 1: Lightweight quantile sampling + disjoint-range detection ---
 	var splitters [][]globalSortKeyAtom
 	var disjointOrder []int
-	if numBuckets > 1 || (expectedRowCols == 0 && len(view.AssetRefs) == 1) {
+	if allSortColsTyped && (numBuckets > 1 || (expectedRowCols == 0 && len(view.AssetRefs) == 1)) {
 		splitters, disjointOrder, err = c.sampleGlobalSortSplitters(
 			ctx, state, view, typedRefsByGen, typedFields, sortNames, sortFields, sortDirs, numBuckets, opts.ReadIntegrity, opts.GlobalSortMergeMemoryBudgetBytes,
 		)
@@ -9193,7 +9689,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 					targetRows,
 				)
 				declaredEmit := len(state.cfg.AggregateMetadata) > 0 || len(rowAssetIdx) > 0
-				inMemSortWorkers = resolveGlobalSortInMemWorkers(inMemBuckets, sortColIdxInAll, bucketWorkers, inMemTotalBudget, splitThreshold, targetRows, declaredEmit)
+				inMemSortWorkers = resolveGlobalSortInMemWorkersWithMustSort(inMemBuckets, sortColIdxInAll, bucketWorkers, inMemTotalBudget, splitThreshold, targetRows, declaredEmit, mustSortBucket)
 				if inMemSortWorkers > 0 {
 					usedInMem = true
 					globalSortMergePhase1ScatterInMemCompactions.Add(1)
@@ -9831,9 +10327,10 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		curBucket.sealDictionaries()
 		hasDeclaredEmit := len(state.cfg.AggregateMetadata) > 0 || len(rowAssetIdx) > 0
 		shouldSplit := compactSortBucketShouldSplit(curBucket, splitThreshold, targetRows)
+		needSort := mustSortBucket || shouldSplit
 		emitRows := compactSortBucketEmitRowsForBucket(curBucket, splitThreshold, targetRows)
 		var sortScratch int64
-		if curBucket.rows > 1 && shouldSplit {
+		if curBucket.rows > 1 && needSort {
 			sortScratch = estimateCompactSortBucketSortScratchBytes(curBucket, sortColIdxInAll)
 		}
 		retained := curBucket.capacityBytes()
@@ -9867,29 +10364,38 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				emit,
 			)
 		}
-		if shouldSplit {
+		if needSort {
 			order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 			if err != nil {
 				return err
 			}
-			for start := 0; start < len(order); start += targetRows {
-				if err := workCtx.Err(); err != nil {
-					return err
+			if shouldSplit {
+				for start := 0; start < len(order); start += targetRows {
+					if err := workCtx.Err(); err != nil {
+						return err
+					}
+					end := start + targetRows
+					if end > len(order) {
+						end = len(order)
+					}
+					if err := emit(&compactBucketRowView{
+						bucket:      curBucket,
+						order:       order[start:end],
+						rowAssetIdx: rowAssetIdx,
+					}, &workerState.batchScratch); err != nil {
+						return err
+					}
 				}
-				end := start + targetRows
-				if end > len(order) {
-					end = len(order)
-				}
-				if err := emit(&compactBucketRowView{
-					bucket:      curBucket,
-					order:       order[start:end],
-					rowAssetIdx: rowAssetIdx,
-				}, &workerState.batchScratch); err != nil {
-					return err
-				}
+				curBucket.reset(perWorkerBudget)
+				return nil
 			}
+			err = emit(&compactBucketRowView{
+				bucket:      curBucket,
+				order:       order,
+				rowAssetIdx: rowAssetIdx,
+			}, &workerState.batchScratch)
 			curBucket.reset(perWorkerBudget)
-			return nil
+			return err
 		}
 		err := emit(&compactBucketRowView{
 			bucket:      curBucket,
@@ -9967,28 +10473,36 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			defer curBucket.reset(0)
 			curBucket.sealDictionaries()
 			emit := emitPartForBucket(workCtx, b)
-			if compactSortBucketShouldSplit(curBucket, splitThreshold, targetRows) {
+			shouldSplit := compactSortBucketShouldSplit(curBucket, splitThreshold, targetRows)
+			if mustSortBucket || shouldSplit {
 				order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 				if err != nil {
 					return err
 				}
-				for start := 0; start < len(order); start += targetRows {
-					if err := workCtx.Err(); err != nil {
-						return err
+				if shouldSplit {
+					for start := 0; start < len(order); start += targetRows {
+						if err := workCtx.Err(); err != nil {
+							return err
+						}
+						end := start + targetRows
+						if end > len(order) {
+							end = len(order)
+						}
+						if err := emit(&compactBucketRowView{
+							bucket:      curBucket,
+							order:       order[start:end],
+							rowAssetIdx: rowAssetIdx,
+						}, &workerState.batchScratch); err != nil {
+							return err
+						}
 					}
-					end := start + targetRows
-					if end > len(order) {
-						end = len(order)
-					}
-					if err := emit(&compactBucketRowView{
-						bucket:      curBucket,
-						order:       order[start:end],
-						rowAssetIdx: rowAssetIdx,
-					}, &workerState.batchScratch); err != nil {
-						return err
-					}
+					return nil
 				}
-				return nil
+				return emit(&compactBucketRowView{
+					bucket:      curBucket,
+					order:       order,
+					rowAssetIdx: rowAssetIdx,
+				}, &workerState.batchScratch)
 			}
 			return emit(&compactBucketRowView{
 				bucket:      curBucket,
@@ -10047,7 +10561,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				break
 			}
 			w := writers[b]
-			if err := processSpillBucketBounded(
+			if err := processSpillBucketBoundedWithMustSort(
 				workCtx,
 				w.path,
 				spillDir,
@@ -10063,6 +10577,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				externalMergeMaxFanIn,
 				externalMergeLimiter,
 				hasDeclaredEmit,
+				mustSortBucket,
 				workerState,
 				emitPartForBucket(workCtx, b),
 			); err != nil {
@@ -10092,7 +10607,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 					}
 					b := nonEmptyBuckets[idx]
 					bw := writers[b]
-					if err := processSpillBucketBounded(
+					if err := processSpillBucketBoundedWithMustSort(
 						workCtx,
 						bw.path,
 						spillDir,
@@ -10108,6 +10623,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 						externalMergeMaxFanIn,
 						externalMergeLimiter,
 						hasDeclaredEmit,
+						mustSortBucket,
 						workerState,
 						emitPartForBucket(workCtx, b),
 					); err != nil {
@@ -10496,6 +11012,20 @@ func (c *Collection) sampleGlobalSortSplitters(
 			batch := ProjectedColumnBatch{
 				Columns: make([]ProjectedColumnSlice, len(sortNames)),
 			}
+			hasUint64SortCol := false
+			for _, sf := range sortFields {
+				if sf.ValueType == ColumnStoreValueUint64 {
+					hasUint64SortCol = true
+					break
+				}
+			}
+			sortOnlyOpts := typedColumnAdapterOptions{
+				Fields:          sortFields,
+				SchemaVersion:   uint32(state.cfg.SchemaHash),
+				DictionaryModes: typedColumnValuesByCodeDictionaryModes(sortFields),
+			}
+			var partBuf globalSortTypedPartBuffer
+			defer partBuf.resetRefs()
 			var localSamples [][]globalSortKeyAtom
 
 			for {
@@ -10522,7 +11052,15 @@ func (c *Collection) sampleGlobalSortSplitters(
 				}
 				rawScratch = raw
 
-				part, rowCount, _, err := typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, false)
+				var (
+					part     *typedColumnAdapterPart
+					rowCount int
+				)
+				if hasUint64SortCol {
+					part, rowCount, _, err = typedColumnAdapterParseProjectedPartWithLocators(sortOnlyOpts, raw, true)
+				} else {
+					part, rowCount, _, err = typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, false)
+				}
 				if err != nil {
 					setErr(err)
 					return
@@ -10530,10 +11068,17 @@ func (c *Collection) sampleGlobalSortSplitters(
 				if rowCount == 0 {
 					continue
 				}
-				batch.Rows = rowCount
-				if _, _, err := typedColumnAdapterDecodeProjectedBatchWithMask(part, sortNames, sortFields, scanDst, &scanColNames, nil, &batch); err != nil {
-					setErr(err)
-					return
+				if hasUint64SortCol {
+					if err := partBuf.decodeFromPart(part); err != nil {
+						setErr(err)
+						return
+					}
+				} else {
+					batch.Rows = rowCount
+					if _, _, err := typedColumnAdapterDecodeProjectedBatchWithMask(part, sortNames, sortFields, scanDst, &scanColNames, nil, &batch); err != nil {
+						setErr(err)
+						return
+					}
 				}
 				take := samplesPerPart
 				if take > rowCount {
@@ -10544,7 +11089,8 @@ func (c *Collection) sampleGlobalSortSplitters(
 				}
 				numSortCols := len(sortNames)
 				atomSlab := make([]globalSortKeyAtom, take*numSortCols)
-				sortedOK := len(part.Part.Descriptor.SortKey) >= len(sortNames) &&
+				sortedOK := !hasUint64SortCol &&
+					len(part.Part.Descriptor.SortKey) >= len(sortNames) &&
 					part.Part.Descriptor.SortKey[0].Column == sortNames[0] &&
 					globalSortPartMatchesSortKey(columnSortKeysFromTypedColumnSortKeys(part.Part.Descriptor.SortKey), sortNames, sortDirs)
 				if sortedOK {
@@ -10566,8 +11112,17 @@ func (c *Collection) sampleGlobalSortSplitters(
 					off := s * numSortCols
 					tup := atomSlab[off : off+numSortCols : off+numSortCols]
 					for ci := range sortNames {
-						atom, aErr := globalSortAtomFromProjectedSlice(&batch.Columns[ci], r)
+						var (
+							atom globalSortKeyAtom
+							aErr error
+						)
+						if hasUint64SortCol {
+							atom, aErr = partBuf.sortAtomAt(ci, r)
+						} else {
+							atom, aErr = globalSortAtomFromProjectedSlice(&batch.Columns[ci], sortFields[ci].ValueType, r)
+						}
 						if aErr != nil {
+							partBuf.resetRefs()
 							setErr(aErr)
 							return
 						}
@@ -10578,6 +11133,9 @@ func (c *Collection) sampleGlobalSortSplitters(
 					}
 					prevTup = tup
 					localSamples = append(localSamples, tup)
+				}
+				if hasUint64SortCol {
+					partBuf.resetRefs()
 				}
 				partBounds[idx] = partBoundsInfo{
 					assetIdx: idx,

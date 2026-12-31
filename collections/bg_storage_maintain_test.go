@@ -295,11 +295,38 @@ func TestBgStorageMaintain_AutoMaintainsTextV2AndLatchesClean(t *testing.T) {
 		return st["treedb.bg_storage_compact.in_flight"] == "false" &&
 			bgStorageStatUint64(t, st, "treedb.bg_storage_compact.runs") > postSeedRuns
 	})
-	latchedRuns := bgStorageStatUint64(t, backend.Stats(), "treedb.bg_storage_compact.runs")
-	time.Sleep(3 * 25 * time.Millisecond)
-	stBelow := backend.Stats()
-	if got := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.runs"); got != latchedRuns {
-		t.Fatalf("expected clean-latched worker to stay parked at 0 Hz (runs=%d) across 3 idle intervals, got %d (stats=%v)", latchedRuns, got, stBelow)
+	// An in-flight or about-to-fire pre-notify pass can finish right after
+	// NotifyStorageMaintenanceDirty and trigger one extra post-notify clean
+	// audit before the worker latches at 0 Hz. Allow at most one such trailing
+	// clean audit (runs <= postSeedRuns+2), then verify zero wakeups across 3
+	// full idle intervals.
+	var (
+		latchedRuns uint64
+		stBelow     map[string]string
+		parked      bool
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := backend.WaitBackgroundStorageMaintenanceIdle(context.Background()); err != nil {
+			t.Fatalf("WaitBackgroundStorageMaintenanceIdle post-notify: %v", err)
+		}
+		stStart := backend.Stats()
+		latchedRuns = bgStorageStatUint64(t, stStart, "treedb.bg_storage_compact.runs")
+		time.Sleep(3 * 25 * time.Millisecond)
+		stBelow = backend.Stats()
+		gotRuns := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.runs")
+		gotStarted := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.started_runs")
+		if gotRuns == latchedRuns && gotStarted == latchedRuns && stBelow["treedb.bg_storage_compact.in_flight"] == "false" {
+			parked = true
+			break
+		}
+		if gotRuns > postSeedRuns+2 {
+			t.Fatalf("expected clean-latched worker to stay parked at 0 Hz (postSeedRuns=%d, latched=%d) across 3 idle intervals, got runs=%d started=%d (stats=%v)",
+				postSeedRuns, latchedRuns, gotRuns, gotStarted, stBelow)
+		}
+	}
+	if !parked || latchedRuns > postSeedRuns+2 {
+		t.Fatalf("expected clean-latched worker to stay parked at 0 Hz (postSeedRuns=%d, latched=%d) across 3 idle intervals, got runs=%s started=%s (stats=%v)",
+			postSeedRuns, latchedRuns, stBelow["treedb.bg_storage_compact.runs"], stBelow["treedb.bg_storage_compact.started_runs"], stBelow)
 	}
 	if got := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.no_progress_streak"); got != 0 {
 		t.Fatalf("expected no_progress_streak=0 while below threshold, got %d (stats=%v)", got, stBelow)

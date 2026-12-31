@@ -820,6 +820,7 @@ type memTable struct {
 	catalogCtx        context.Context
 	sessionLookup     func(string) (string, bool)
 	rows              [][]query.Value
+	rawDocs           [][]byte          // optional raw document bytes aligned 1:1 with rows (backed by pooledIDChunks; NOT freed by releaseOwnedSlab())
 	pooledSlab        *pooledValuesSlab // non-nil only when this memTable exclusively owns a pooled []query.Value backing slab
 	pooledRows        *[][]query.Value  // non-nil only when this memTable exclusively owns a pooled [][]query.Value row slice
 	pooledIDChunks    []*[]byte         // non-nil only when this memTable owns pooled id/value byte chunks; NOT released by releaseOwnedSlab()

@@ -6323,8 +6323,28 @@ func filterGuardedCandidates(
 	joinedTbl *memTable,
 	nTarget int,
 ) (keptIDs [][]byte, keptOps [][]compiledUpdateOp, keptGuards []Expr, keptSimpleGuards []sqlSimpleIntGuard, err error) {
+	keptIDs, _, keptOps, keptGuards, keptSimpleGuards, err = filterGuardedCandidatesWithDocs(ctx, tx, tableName, stagedTemplateJSON, candidateIDs, nil, rowOpsList, guardSpec, joinedTbl, nTarget)
+	return keptIDs, keptOps, keptGuards, keptSimpleGuards, err
+}
+
+func filterGuardedCandidatesWithDocs(
+	ctx context.Context,
+	tx *collections.Transaction,
+	tableName string,
+	stagedTemplateJSON map[string]map[string][]byte,
+	candidateIDs [][]byte,
+	candidateRawDocs [][]byte,
+	rowOpsList [][]compiledUpdateOp,
+	guardSpec *sqlRCGuardSpec,
+	joinedTbl *memTable,
+	nTarget int,
+) (keptIDs [][]byte, keptRawDocs [][]byte, keptOps [][]compiledUpdateOp, keptGuards []Expr, keptSimpleGuards []sqlSimpleIntGuard, err error) {
+	var alignedRawDocs [][]byte
+	if len(candidateRawDocs) == len(candidateIDs) && len(candidateIDs) > 0 {
+		alignedRawDocs = candidateRawDocs
+	}
 	if guardSpec == nil || len(candidateIDs) == 0 {
-		return candidateIDs, rowOpsList, nil, nil, nil
+		return candidateIDs, alignedRawDocs, rowOpsList, nil, nil, nil
 	}
 	if guardSpec.singleGuard == nil &&
 		guardSpec.simpleIntColName != "" &&
@@ -6363,7 +6383,7 @@ func filterGuardedCandidates(
 			for i, row := range joinedTbl.rows {
 				if i&255 == 0 {
 					if cErr := ctx.Err(); cErr != nil {
-						return nil, nil, nil, nil, cErr
+						return nil, nil, nil, nil, nil, cErr
 					}
 				}
 				if colSlot >= len(row) {
@@ -6402,12 +6422,15 @@ func filterGuardedCandidates(
 			if allHandled {
 				sqlFilterGuardedJoinedFastPathHits.Add(1)
 				if allPassed {
-					return candidateIDs, rowOpsList, guardSpec.perRowGuards, guardSpec.simpleIntGuards, nil
+					return candidateIDs, alignedRawDocs, rowOpsList, guardSpec.perRowGuards, guardSpec.simpleIntGuards, nil
 				}
 				if len(passedIdx) == 0 {
-					return nil, nil, nil, nil, nil
+					return nil, nil, nil, nil, nil, nil
 				}
 				idsOut := make([][]byte, len(passedIdx))
+				if alignedRawDocs != nil {
+					keptRawDocs = make([][]byte, len(passedIdx))
+				}
 				if rowOpsList != nil {
 					keptOps = make([][]compiledUpdateOp, len(passedIdx))
 				}
@@ -6419,6 +6442,9 @@ func filterGuardedCandidates(
 				}
 				for k, idx := range passedIdx {
 					idsOut[k] = candidateIDs[idx]
+					if alignedRawDocs != nil {
+						keptRawDocs[k] = alignedRawDocs[idx]
+					}
 					if rowOpsList != nil {
 						keptOps[k] = rowOpsList[idx]
 					}
@@ -6429,7 +6455,7 @@ func filterGuardedCandidates(
 						keptSimpleGuards[k] = guardSpec.simpleIntGuards[idx]
 					}
 				}
-				return idsOut, keptOps, keptGuards, keptSimpleGuards, nil
+				return idsOut, keptRawDocs, keptOps, keptGuards, keptSimpleGuards, nil
 			}
 		}
 	}
@@ -6476,7 +6502,7 @@ func filterGuardedCandidates(
 	if guardSpec.singleGuard != nil {
 		ev, eErr := guardSpec.newEvaluator(0, stagedTemplateJSON)
 		if eErr != nil {
-			return nil, nil, nil, nil, eErr
+			return nil, nil, nil, nil, nil, eErr
 		}
 		sharedEval = ev
 	}
@@ -6484,11 +6510,11 @@ func filterGuardedCandidates(
 	passedIdx := make([]int, 0, len(candidateIDs))
 	for i, id := range candidateIDs {
 		if cErr := ctx.Err(); cErr != nil {
-			return nil, nil, nil, nil, cErr
+			return nil, nil, nil, nil, nil, cErr
 		}
 		cur, found, gErr := tx.GetInto(tableName, id, curBuf[:0])
 		if gErr != nil {
-			return nil, nil, nil, nil, gErr
+			return nil, nil, nil, nil, nil, gErr
 		}
 		if cap(cur) <= sqlUpdateCurBufMaxRetainBytes {
 			curBuf = cur[:0]
@@ -6500,19 +6526,22 @@ func filterGuardedCandidates(
 		}
 		ok, eErr := evalRow(i, id, cur)
 		if eErr != nil {
-			return nil, nil, nil, nil, eErr
+			return nil, nil, nil, nil, nil, eErr
 		}
 		if ok {
 			passedIdx = append(passedIdx, i)
 		}
 	}
 	if len(passedIdx) == len(candidateIDs) {
-		return candidateIDs, rowOpsList, guardSpec.perRowGuards, guardSpec.simpleIntGuards, nil
+		return candidateIDs, alignedRawDocs, rowOpsList, guardSpec.perRowGuards, guardSpec.simpleIntGuards, nil
 	}
 	if len(passedIdx) == 0 {
-		return nil, nil, nil, nil, nil
+		return nil, nil, nil, nil, nil, nil
 	}
 	idsOut := make([][]byte, len(passedIdx))
+	if alignedRawDocs != nil {
+		keptRawDocs = make([][]byte, len(passedIdx))
+	}
 	if rowOpsList != nil {
 		keptOps = make([][]compiledUpdateOp, len(passedIdx))
 	}
@@ -6524,6 +6553,9 @@ func filterGuardedCandidates(
 	}
 	for k, idx := range passedIdx {
 		idsOut[k] = candidateIDs[idx]
+		if alignedRawDocs != nil {
+			keptRawDocs[k] = alignedRawDocs[idx]
+		}
 		if rowOpsList != nil {
 			keptOps[k] = rowOpsList[idx]
 		}
@@ -6534,7 +6566,7 @@ func filterGuardedCandidates(
 			keptSimpleGuards[k] = guardSpec.simpleIntGuards[idx]
 		}
 	}
-	return idsOut, keptOps, keptGuards, keptSimpleGuards, nil
+	return idsOut, keptRawDocs, keptOps, keptGuards, keptSimpleGuards, nil
 }
 
 type sqlRCRebaseBatchState struct {
@@ -6933,7 +6965,7 @@ func execUpdateInTx(
 	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
 	var lockTracker *pooledStmtRowLockTracker
 
-	stageDeltaRebases := func(targetIDs [][]byte, single []compiledUpdateOp, perRow [][]compiledUpdateOp, guardSpec *sqlRCGuardSpec) (int64, error) {
+	stageDeltaRebasesWithDocs := func(targetIDs [][]byte, preloadedDocs [][]byte, single []compiledUpdateOp, perRow [][]compiledUpdateOp, guardSpec *sqlRCGuardSpec) (int64, error) {
 		schema := meta.Options.RowSchema
 		dc := meta.Options.DocumentConstraints
 		effSchema := schema
@@ -7089,9 +7121,10 @@ func execUpdateInTx(
 					stagePatchSlab:  stagePatchSlab,
 					commitPatchSlab: newPooledSQLPatchDocSlab(len(targetIDs)),
 				}
-				matched, sErr := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+				matched, sErr := tx.StageReadCommittedRebaseBatchIndexedWithPreloadedDocs(
 					stmt.Table,
 					targetIDs,
+					preloadedDocs,
 					func(i int, docBytes []byte) ([]byte, bool, error) {
 						if err := ctx.Err(); err != nil {
 							return nil, false, err
@@ -7263,6 +7296,9 @@ func execUpdateInTx(
 		sqlReadCommittedDeltaRebaseHits.Add(1)
 		return affected, nil
 	}
+	stageDeltaRebases := func(targetIDs [][]byte, single []compiledUpdateOp, perRow [][]compiledUpdateOp, guardSpec *sqlRCGuardSpec) (int64, error) {
+		return stageDeltaRebasesWithDocs(targetIDs, nil, single, perRow, guardSpec)
+	}
 
 	isCheckViolation := func(e error) bool {
 		if e == nil {
@@ -7343,7 +7379,11 @@ func execUpdateInTx(
 						if len(guardConjuncts) > 0 {
 							docJoinCtx = withMultiDMLOmitDoc(ctx)
 						}
-						joinRes, usedPKFast, joinUsedBytes, jErr := evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts)
+						joinRes, usedPKFast, joinUsedBytes, jErr := evalValuesJoinNoLockInTx(withMultiDMLCaptureRawDocs(docJoinCtx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts)
+						if jErr != nil && errors.Is(jErr, query.ErrMemoryLimitExceeded) {
+							// Best-effort raw-doc capture must never turn a tight-memory query into an OOM.
+							joinRes, usedPKFast, joinUsedBytes, jErr = evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts)
+						}
 						if jErr != nil {
 							if !isSpeculativeValuesJoinMemFallback(guardConjuncts, jErr) {
 								return 0, jErr
@@ -7351,11 +7391,13 @@ func execUpdateInTx(
 							joinRes = nil
 							usedPKFast = false
 						}
-						if joinRes != nil {
-							defer joinRes.releaseIDChunks()
-							defer joinRes.releaseMatchedIDs()
-							defer joinRes.releaseJoinedSlab()
-						}
+						defer func() {
+							if joinRes != nil {
+								joinRes.releaseIDChunks()
+								joinRes.releaseMatchedIDs()
+								joinRes.releaseJoinedSlab()
+							}
+						}()
 						if usedPKFast && joinRes.fromTbl != nil {
 							fromCols := make(map[string]struct{}, len(joinRes.fromTbl.colIndex))
 							for k := range joinRes.fromTbl.colIndex {
@@ -7400,6 +7442,18 @@ func execUpdateInTx(
 										guardOK = false
 									} else if joinRes.joinedTbl != nil && len(joinRes.joinedTbl.rows) == len(joinRes.matchedIDs) {
 										ownedBase, okBase := cloneGuardExprOwned(rawGuard)
+										if okBase && !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) && len(joinRes.matchedRawDocs) > 0 {
+											if retryRes, retryFast, retryUsed, rErr := evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts); rErr == nil && retryFast && retryRes.fromTbl != nil && retryRes.joinedTbl != nil && len(retryRes.joinedTbl.rows) == len(retryRes.matchedIDs) && perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, retryRes.joinedTbl, retryRes.nTarget, retryRes.joinedTbl.rows, qOpts.MaxMemoryBytes, retryUsed) {
+												joinRes.releaseJoinedSlab()
+												joinRes.releaseMatchedIDs()
+												joinRes.releaseIDChunks()
+												joinRes, usedPKFast, joinUsedBytes = retryRes, retryFast, retryUsed
+											} else if retryRes != nil {
+												retryRes.releaseJoinedSlab()
+												retryRes.releaseMatchedIDs()
+												retryRes.releaseIDChunks()
+											}
+										}
 										if !okBase || !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) {
 											guardOK = false
 										} else {
@@ -7456,6 +7510,7 @@ func execUpdateInTx(
 												return 0, err
 											}
 											stageIDs := joinRes.matchedIDs
+											stageRawDocs := joinRes.matchedRawDocs
 											stageOps := deltaOps
 											if guardSpec != nil && len(stageIDs) > 0 {
 												var (
@@ -7465,7 +7520,7 @@ func execUpdateInTx(
 												)
 												// Keep UPDATE ... FROM rebases strictly within the initial
 												// qualifying set (matching normal RC UPDATE ... FROM semantics).
-												stageIDs, stageOps, keptGuards, keptSimpleGuards, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, stageOps, guardSpec, joinRes.joinedTbl, joinRes.nTarget)
+												stageIDs, stageRawDocs, stageOps, keptGuards, keptSimpleGuards, fErr = filterGuardedCandidatesWithDocs(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, stageRawDocs, stageOps, guardSpec, joinRes.joinedTbl, joinRes.nTarget)
 												joinRes.releaseJoinedSlab()
 												if fErr != nil {
 													return 0, fErr
@@ -7494,7 +7549,7 @@ func execUpdateInTx(
 												joinRes.pooledMatchedIDs = nil
 												joinRes.pooledIDChunks = nil
 											}
-											affected, err := stageDeltaRebases(stageIDs, nil, stageOps, guardSpec)
+											affected, err := stageDeltaRebasesWithDocs(stageIDs, stageRawDocs, nil, stageOps, guardSpec)
 											if err == nil {
 												lockTracker.commit()
 												return affected, nil

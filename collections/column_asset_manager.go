@@ -3707,7 +3707,9 @@ type columnPhysicalAssetReadCache struct {
 	cipherBound            bool
 	fileID                 uint32
 	file                   *columnPhysicalAssetSegmentReader
+	inlineFiles            [columnPhysicalAssetInlineReaderSlots]columnPhysicalAssetInlineReader
 	files                  map[uint32]*columnPhysicalAssetSegmentReader
+	filesPeakLen           int
 	scratch                []byte
 	returnViews            bool
 	forceReadAtFallback    bool
@@ -3744,12 +3746,21 @@ type columnPhysicalAssetReadCache struct {
 	mmapPool *columnAssetMmapSegmentPool
 }
 
+const columnPhysicalAssetInlineReaderSlots = 4
+
+type columnPhysicalAssetInlineReader struct {
+	id   uint32
+	used bool
+	r    columnPhysicalAssetSegmentReader
+}
+
 type columnPhysicalAssetSegmentReader struct {
-	file        *os.File
-	remoteLease *remotecolumn.Lease
-	poolLease   *columnAssetMmapPoolLease
-	mmap        []byte
-	identity    columnAssetVerifiedChecksumFileIdentity
+	file             *os.File
+	remoteLease      *remotecolumn.Lease
+	poolLease        *columnAssetMmapPoolLease
+	poolLeaseStorage columnAssetMmapPoolLease
+	mmap             []byte
+	identity         columnAssetVerifiedChecksumFileIdentity
 }
 
 type columnAssetMmapBytesReaderAt []byte
@@ -3970,6 +3981,21 @@ func (c *columnPhysicalAssetReadCache) close() error {
 		}
 		c.scratch = nil
 	}
+	for i := range c.inlineFiles {
+		if !c.inlineFiles[i].used {
+			continue
+		}
+		if c.file == &c.inlineFiles[i].r {
+			c.file = nil
+		}
+		hadFile := c.inlineFiles[i].r.file != nil || c.inlineFiles[i].r.poolLease != nil
+		if err := c.inlineFiles[i].r.close(); err != nil && closeErr == nil {
+			closeErr = err
+		} else if err == nil && hadFile {
+			c.fileCloses++
+		}
+		c.inlineFiles[i] = columnPhysicalAssetInlineReader{}
+	}
 	if c.file != nil {
 		hadFile := c.file.file != nil || c.file.poolLease != nil
 		if err := c.file.close(); err != nil && closeErr == nil {
@@ -3980,8 +4006,12 @@ func (c *columnPhysicalAssetReadCache) close() error {
 		c.file = nil
 	}
 	c.fileID = 0
+	if n := len(c.files); n > c.filesPeakLen {
+		c.filesPeakLen = n
+	}
 	for fileID, reader := range c.files {
 		if reader == nil {
+			delete(c.files, fileID)
 			continue
 		}
 		hadFile := reader.file != nil || reader.poolLease != nil
@@ -4642,12 +4672,20 @@ func (c *columnPhysicalAssetReadCache) isRemoteRef(ref ColumnAssetRef) bool {
 	if c.file != nil && c.fileID == ref.FileID {
 		return c.file.remoteLease != nil && len(c.file.mmap) == 0
 	}
+	for i := range c.inlineFiles {
+		if !c.inlineFiles[i].used {
+			break
+		}
+		if c.inlineFiles[i].id == ref.FileID {
+			return c.inlineFiles[i].r.remoteLease != nil && len(c.inlineFiles[i].r.mmap) == 0
+		}
+	}
 	if c.files != nil {
 		if reader := c.files[ref.FileID]; reader != nil {
 			return reader.remoteLease != nil && len(reader.mmap) == 0
 		}
 	}
-	segmentPath := filepath.Join(c.segmentDir, columnAssetSegmentFileName(ref.FileID))
+	segmentPath := joinColumnAssetSegmentPath(c.segmentDir, ref.FileID)
 	_, _, isRemote := remotecolumn.Lookup(segmentPath)
 	return isRemote
 }
@@ -4672,6 +4710,18 @@ func (c *columnPhysicalAssetReadCache) fileForRef(ref ColumnAssetRef) (*columnPh
 		}
 		return c.file, nil
 	}
+	for i := range c.inlineFiles {
+		if !c.inlineFiles[i].used {
+			break
+		}
+		if c.inlineFiles[i].id == ref.FileID {
+			c.hits++
+			if c.resourceManager != nil {
+				c.resourceManager.RecordHit()
+			}
+			return &c.inlineFiles[i].r, nil
+		}
+	}
 	if c.files != nil {
 		if reader := c.files[ref.FileID]; reader != nil {
 			c.hits++
@@ -4685,61 +4735,78 @@ func (c *columnPhysicalAssetReadCache) fileForRef(ref ColumnAssetRef) (*columnPh
 	if c.resourceManager != nil {
 		c.resourceManager.RecordMiss()
 	}
-	segmentPath := filepath.Join(c.segmentDir, columnAssetSegmentFileName(ref.FileID))
-	var reader *columnPhysicalAssetSegmentReader
+	segmentPath := joinColumnAssetSegmentPath(c.segmentDir, ref.FileID)
+	var opened columnPhysicalAssetSegmentReader
+	hasOpened := false
 	if lease, ok := remotecolumn.Acquire(segmentPath); ok {
-		reader = &columnPhysicalAssetSegmentReader{
+		opened = columnPhysicalAssetSegmentReader{
 			remoteLease: lease,
 		}
+		hasOpened = true
 	} else {
 		if c.returnViews && !c.forceReadAtFallback && !c.operationLocal && c.servingSourceAccess == nil {
 			pool := c.mmapPool
 			if pool == nil {
 				pool = globalColumnAssetMmapPool
 			}
-			poolLease, poolErr := pool.acquire(c.rootDir, c.namespace, ref.FileID, segmentPath)
+			poolLease, poolErr := pool.acquireValue(c.rootDir, c.namespace, ref.FileID, segmentPath)
 			if poolErr == nil {
 				c.fileOpens++
-				reader = &columnPhysicalAssetSegmentReader{
-					poolLease: poolLease,
-					mmap:      poolLease.bytes(),
-					identity:  poolLease.identity(),
+				opened = columnPhysicalAssetSegmentReader{
+					poolLeaseStorage: poolLease,
+					mmap:             poolLease.bytes(),
+					identity:         poolLease.identity(),
 				}
+				hasOpened = true
 			} else if os.IsNotExist(poolErr) {
 				return nil, poolErr
 			}
 		}
-		if reader == nil {
+		if !hasOpened {
 			file, err := os.Open(segmentPath)
 			if err != nil {
 				return nil, err
 			}
 			c.fileOpens++
-			reader = &columnPhysicalAssetSegmentReader{
+			opened = columnPhysicalAssetSegmentReader{
 				file:     file,
 				identity: columnAssetVerifiedChecksumFileIdentityFromFile(file),
 			}
 			if c.returnViews && !c.forceReadAtFallback {
 				if mapped, err := mmapColumnPhysicalAssetFile(file); err == nil {
-					reader.mmap = mapped
+					opened.mmap = mapped
 				}
 			}
 		}
 	}
-	if c.file == nil && c.files == nil {
-		c.fileID = ref.FileID
-		c.file = reader
-		return reader, nil
-	}
-	if c.files == nil {
-		c.files = make(map[uint32]*columnPhysicalAssetSegmentReader, 2)
-		if c.file != nil {
-			c.files[c.fileID] = c.file
-			c.file = nil
-			c.fileID = 0
+	for i := range c.inlineFiles {
+		if !c.inlineFiles[i].used {
+			slot := &c.inlineFiles[i]
+			slot.id = ref.FileID
+			slot.used = true
+			slot.r = opened
+			if slot.r.poolLeaseStorage.entry != nil {
+				slot.r.poolLease = &slot.r.poolLeaseStorage
+			}
+			if i == 0 && c.file == nil {
+				c.fileID = ref.FileID
+				c.file = &slot.r
+			}
+			return &slot.r, nil
 		}
 	}
+	if c.files == nil {
+		c.files = make(map[uint32]*columnPhysicalAssetSegmentReader, 4)
+	}
+	reader := &columnPhysicalAssetSegmentReader{}
+	*reader = opened
+	if reader.poolLeaseStorage.entry != nil {
+		reader.poolLease = &reader.poolLeaseStorage
+	}
 	c.files[ref.FileID] = reader
+	if n := len(c.files); n > c.filesPeakLen {
+		c.filesPeakLen = n
+	}
 	return reader, nil
 }
 
@@ -4751,6 +4818,7 @@ func (r *columnPhysicalAssetSegmentReader) close() error {
 	if r.poolLease != nil {
 		unmapErr = r.poolLease.Release()
 		r.poolLease = nil
+		r.poolLeaseStorage = columnAssetMmapPoolLease{}
 		r.mmap = nil
 	} else {
 		unmapErr = munmapColumnPhysicalAssetFile(r.mmap)
@@ -4835,8 +4903,50 @@ func columnAssetSegmentPath(rootDir string, ref ColumnAssetRef) (string, error) 
 	return filepath.Join(namespace.SegmentDir, columnAssetSegmentFileName(ref.FileID)), nil
 }
 
+func appendColumnAssetSegmentFileName(dst []byte, fileID uint32) []byte {
+	dst = append(dst, columnAssetSegmentFilePrefix...)
+	var digits [10]byte
+	pos := len(digits)
+	v := fileID
+	for v >= 10 {
+		pos--
+		digits[pos] = byte('0' + v%10)
+		v /= 10
+	}
+	pos--
+	digits[pos] = byte('0' + v)
+	for len(digits)-pos < 6 {
+		pos--
+		digits[pos] = '0'
+	}
+	dst = append(dst, digits[pos:]...)
+	dst = append(dst, columnAssetSegmentFileSuffix...)
+	return dst
+}
+
 func columnAssetSegmentFileName(fileID uint32) string {
-	return fmt.Sprintf("%s%06d%s", columnAssetSegmentFilePrefix, fileID, columnAssetSegmentFileSuffix)
+	var buf [32]byte
+	return string(appendColumnAssetSegmentFileName(buf[:0], fileID))
+}
+
+func joinColumnAssetSegmentPath(segmentDir string, fileID uint32) string {
+	if segmentDir == "" {
+		return columnAssetSegmentFileName(fileID)
+	}
+	var stack [256]byte
+	need := len(segmentDir) + 1 + len(columnAssetSegmentFilePrefix) + 10 + len(columnAssetSegmentFileSuffix)
+	var buf []byte
+	if need <= len(stack) {
+		buf = stack[:0]
+	} else {
+		buf = make([]byte, 0, need)
+	}
+	buf = append(buf, segmentDir...)
+	if !os.IsPathSeparator(segmentDir[len(segmentDir)-1]) {
+		buf = append(buf, os.PathSeparator)
+	}
+	buf = appendColumnAssetSegmentFileName(buf, fileID)
+	return filepath.Clean(string(buf))
 }
 
 func columnAssetSegmentAllocationLock(segmentDir string) *sync.Mutex {
@@ -5209,11 +5319,18 @@ func (p *columnAssetMmapSegmentPool) detachLocked(entry *columnAssetMmapPoolEntr
 }
 
 func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID uint32, segmentPath string) (*columnAssetMmapPoolLease, error) {
+	lease, err := p.acquireValue(rootDir, namespace, fileID, segmentPath)
+	if err != nil {
+		return nil, err
+	}
+	return &lease, nil
+}
+
+func (p *columnAssetMmapSegmentPool) acquireValue(rootDir, namespace string, fileID uint32, segmentPath string) (columnAssetMmapPoolLease, error) {
 	if p == nil || segmentPath == "" {
-		return nil, os.ErrInvalid
+		return columnAssetMmapPoolLease{}, os.ErrInvalid
 	}
 	cleanPath := filepath.Clean(segmentPath)
-	cleanRoot := filepath.Clean(rootDir)
 
 	// Stat outside pool.mu so unlinked, truncated, appended, or replaced
 	// segments are detected without holding the pool lock across syscalls.
@@ -5235,7 +5352,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 		if invalidatedEntry != nil && p.partHeaderCache != nil {
 			p.partHeaderCache.invalidateSegment(invalidatedEntry.rootDir, invalidatedEntry.namespace, invalidatedEntry.fileID)
 		}
-		return nil, statErr
+		return columnAssetMmapPoolLease{}, statErr
 	}
 
 	// Hot hit fast path under shared RLock: increment refs while still holding
@@ -5245,7 +5362,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 	p.mu.RLock()
 	if p.closed.Load() {
 		p.mu.RUnlock()
-		return nil, errColumnAssetMmapPoolClosed
+		return columnAssetMmapPoolLease{}, errColumnAssetMmapPoolClosed
 	}
 	if entry := p.entries[cleanPath]; entry != nil && !entry.retired.Load() && !entry.closed {
 		if columnAssetFileInfoMatches(entry.fileInfo, currentInfo) {
@@ -5269,17 +5386,19 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 				}
 				p.mu.Unlock()
 			}
-			return &columnAssetMmapPoolLease{pool: p, entry: entry}, nil
+			return columnAssetMmapPoolLease{pool: p, entry: entry}, nil
 		}
 	}
 	p.mu.RUnlock()
+
+	cleanRoot := filepath.Clean(rootDir)
 
 	var staleUnmap []byte
 	var staleEntry *columnAssetMmapPoolEntry
 	p.mu.Lock()
 	if p.closed.Load() {
 		p.mu.Unlock()
-		return nil, errColumnAssetMmapPoolClosed
+		return columnAssetMmapPoolLease{}, errColumnAssetMmapPoolClosed
 	}
 	if entry := p.entries[cleanPath]; entry != nil {
 		if !entry.retired.Load() && !entry.closed && columnAssetFileInfoMatches(entry.fileInfo, currentInfo) {
@@ -5291,7 +5410,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 				entry.referenced.Store(false)
 			}
 			p.mu.Unlock()
-			return &columnAssetMmapPoolLease{pool: p, entry: entry}, nil
+			return columnAssetMmapPoolLease{pool: p, entry: entry}, nil
 		}
 		staleEntry = entry
 		p.invalidationSeq++
@@ -5315,12 +5434,12 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 	// and nothing is retained in the pool.
 	file, err := os.Open(cleanPath)
 	if err != nil {
-		return nil, err
+		return columnAssetMmapPoolLease{}, err
 	}
 	openedInfo, statErr := file.Stat()
 	if statErr != nil {
 		_ = file.Close()
-		return nil, statErr
+		return columnAssetMmapPoolLease{}, statErr
 	}
 	identity := columnAssetVerifiedChecksumFileIdentityFromFile(file)
 	mapped, mmapErr := mmapColumnPhysicalAssetFile(file)
@@ -5334,19 +5453,19 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 	p.osCloses++
 	if mmapErr != nil {
 		p.mu.Unlock()
-		return nil, mmapErr
+		return columnAssetMmapPoolLease{}, mmapErr
 	}
 	if closeErr != nil {
 		p.mu.Unlock()
 		_ = munmapColumnPhysicalAssetFile(mapped)
-		return nil, closeErr
+		return columnAssetMmapPoolLease{}, closeErr
 	}
 	p.mmaps++
 	if p.closed.Load() {
 		p.munmaps++
 		p.mu.Unlock()
 		_ = munmapColumnPhysicalAssetFile(mapped)
-		return nil, errColumnAssetMmapPoolClosed
+		return columnAssetMmapPoolLease{}, errColumnAssetMmapPoolClosed
 	}
 
 	// If any invalidation occurred while we were opening/mapping outside p.mu,
@@ -5361,7 +5480,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 			p.munmaps++
 			p.mu.Unlock()
 			_ = munmapColumnPhysicalAssetFile(mapped)
-			return nil, errColumnAssetMmapPoolClosed
+			return columnAssetMmapPoolLease{}, errColumnAssetMmapPoolClosed
 		}
 		if postStatErr != nil || !columnAssetFileInfoMatches(openedInfo, postInfo) {
 			var staleOverlappedUnmap []byte
@@ -5393,7 +5512,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 			if invalidatedExisting != nil && p.partHeaderCache != nil {
 				p.partHeaderCache.invalidateSegment(invalidatedExisting.rootDir, invalidatedExisting.namespace, invalidatedExisting.fileID)
 			}
-			return &columnAssetMmapPoolLease{pool: p, entry: retiredEntry}, nil
+			return columnAssetMmapPoolLease{pool: p, entry: retiredEntry}, nil
 		}
 		seqBeforeOpen = seqAtRecheck
 	}
@@ -5410,7 +5529,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 			p.munmaps++
 			p.mu.Unlock()
 			_ = munmapColumnPhysicalAssetFile(mapped)
-			return &columnAssetMmapPoolLease{pool: p, entry: existing}, nil
+			return columnAssetMmapPoolLease{pool: p, entry: existing}, nil
 		}
 		p.invalidationSeq++
 		p.invalidations++
@@ -5444,7 +5563,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 	for _, m := range toUnmap {
 		_ = munmapColumnPhysicalAssetFile(m)
 	}
-	return &columnAssetMmapPoolLease{pool: p, entry: newEntry}, nil
+	return columnAssetMmapPoolLease{pool: p, entry: newEntry}, nil
 }
 
 func (p *columnAssetMmapSegmentPool) evictLocked(keep *columnAssetMmapPoolEntry) [][]byte {

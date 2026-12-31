@@ -1096,6 +1096,7 @@ func buildSyntheticFixedWALWithIncompleteTail(t *testing.T, lsn uint64) []byte {
 	binary.LittleEndian.PutUint64(hdr[56:64], lsn)
 	binary.LittleEndian.PutUint64(hdr[64:72], lsn)
 	binary.LittleEndian.PutUint32(hdr[72:76], wantExtentCRC)
+	hdr[fixedWALWitnessFlagsOffset] = fixedWALWitnessFlagAllRelaxed
 	binary.LittleEndian.PutUint32(hdr[92:96], crc.Checksum(hdr[:92]))
 
 	copy(image[pos+fixedWALWitnessSize:], frame)

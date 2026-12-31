@@ -81,6 +81,9 @@ func tdbwal4RecycleWriteExtent(t *testing.T, image []byte, identity [16]byte, po
 	binary.LittleEndian.PutUint64(hdr[56:64], lsn)
 	binary.LittleEndian.PutUint64(hdr[64:72], lsn)
 	binary.LittleEndian.PutUint32(hdr[72:76], crc.Checksum(record))
+	if isRelaxedFixedWALFrame(record) {
+		hdr[fixedWALWitnessFlagsOffset] = fixedWALWitnessFlagAllRelaxed
+	}
 	hdrCRC := crc.Checksum(hdr[:92])
 	binary.LittleEndian.PutUint32(hdr[92:96], hdrCRC)
 

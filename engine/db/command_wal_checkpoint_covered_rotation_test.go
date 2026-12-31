@@ -1244,4 +1244,56 @@ func TestReadCommandWALV2PhysicalFramesFixedWALMixedVsPureRelaxed(t *testing.T) 
 			t.Fatalf("invalid relaxedFrontier durable fixed WAL err=%v, want commitlog.ErrCorrupt", err)
 		}
 	})
+
+	t.Run("durable_extent_flipped_to_relaxed_rejected", func(t *testing.T) {
+		_, seg1Path := setupTwoFixedSegments(t, commitlog.CommandDurabilityDurable, commitlog.CommandDurabilityRelaxed, false)
+		// Flip extent 0's V2 DurabilityClass from Durable to Relaxed (breaking payload CRC).
+		// Witness lacks fixedWALWitnessFlagAllRelaxed, so recovery MUST fail closed.
+		f, err := os.OpenFile(seg1Path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(seg1): %v", err)
+		}
+		var relaxedClass [2]byte
+		binary.LittleEndian.PutUint16(relaxedClass[:], uint16(commitlog.CommandDurabilityRelaxed))
+		if _, err := f.WriteAt(relaxedClass[:], 4096+96+8+54); err != nil {
+			_ = f.Close()
+			t.Fatalf("WriteAt(durabilityClass): %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+		segments, err := listSegmentsInDirWithDeferCorruptCommandSize(filepath.Dir(seg1Path), true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		_, _, err = readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("durable extent flipped to relaxed err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("zero_gap_hiding_surviving_durable_extent_rejected", func(t *testing.T) {
+		_, seg1Path := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, commitlog.CommandDurabilityDurable, false)
+		// Zero extent 0's 96-byte witness while durable extent 1 survives beyond it.
+		f, err := os.OpenFile(seg1Path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(seg1): %v", err)
+		}
+		var zeroWitness [96]byte
+		if _, err := f.WriteAt(zeroWitness[:], 4096); err != nil {
+			_ = f.Close()
+			t.Fatalf("WriteAt(zeroWitness): %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+		segments, err := listSegmentsInDirWithDeferCorruptCommandSize(filepath.Dir(seg1Path), true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		_, _, err = readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("zero-gap hiding surviving durable extent err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
 }

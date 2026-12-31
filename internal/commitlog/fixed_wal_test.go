@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"treedb.dev/internal/crc"
 )
 
 func TestFixedWALImmutableCaptureAndCorruption(t *testing.T) {
@@ -235,7 +237,7 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if _, err := NewReader(path); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("NewReader err=%v want ErrCorrupt", err)
 		}
-		summary, err := InspectFixedWALLeadingFrames(path)
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
@@ -280,7 +282,7 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if err := os.WriteFile(path, image, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		summary, err := InspectFixedWALLeadingFrames(path)
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
@@ -325,7 +327,7 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if err := os.WriteFile(path, image, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		summary, err := InspectFixedWALLeadingFrames(path)
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
@@ -363,7 +365,7 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if err := os.Truncate(path, truncSize); err != nil {
 			t.Fatal(err)
 		}
-		summary, err := InspectFixedWALLeadingFrames(path)
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
@@ -404,7 +406,7 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 			if err := os.WriteFile(path, image, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			summary, err := InspectFixedWALLeadingFrames(path)
+			summary, err := InspectFixedWALLeadingFrames(path, 0)
 			if err != nil {
 				t.Fatalf("InspectFixedWALLeadingFrames(badLen=%d): %v", badLen, err)
 			}
@@ -450,7 +452,7 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if err := os.WriteFile(path, image, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		summary, err := InspectFixedWALLeadingFrames(path)
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
@@ -495,7 +497,7 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if err := os.WriteFile(path, image, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		summary, err := InspectFixedWALLeadingFrames(path)
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
@@ -531,7 +533,7 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if err := os.WriteFile(path, image, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		summary, err := InspectFixedWALLeadingFrames(path)
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
@@ -570,7 +572,7 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if err := os.WriteFile(path, image, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		summary, err := InspectFixedWALLeadingFrames(path)
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
@@ -579,13 +581,227 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		}
 	})
 
-	// 10. Non-fixed stream file reports IsFixed=false.
+	// 10. Durable extent whose payload is damaged AND whose DurabilityClass
+	// byte is bit-flipped to Relaxed MUST fail closed (Inconclusive=true)
+	// because its CRC-protected witness lacks fixedWALWitnessFlagAllRelaxed.
+	t.Run("durable_extent_flipped_to_relaxed_is_inconclusive", func(t *testing.T) {
+		dir := t.TempDir()
+		journal, err := openFixedTestCommandJournal(dir, CommandJournalOptions{SegmentTargetBytes: 16 << 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := journal.AppendCommand(makeFrame(CommandDurabilityDurable, 256)); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		path := journal.path
+		state, _, err := loadFixedWAL(journal.writer.f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		durClassOff := state.extents[0].physical + fixedWALWitnessSize + segmentHeaderSize + 54
+		if err := journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+		image, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Flip V2 DurabilityClass from Durable to Relaxed (breaks payload CRC too).
+		binary.LittleEndian.PutUint16(image[durClassOff:durClassOff+2], uint16(CommandDurabilityRelaxed))
+		if err := os.WriteFile(path, image, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
+		if err != nil {
+			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
+		}
+		if !summary.IsFixed || !summary.Inconclusive {
+			t.Fatalf("summary=%+v want IsFixed=true Inconclusive=true", summary)
+		}
+	})
+
+	// 11. Zeroing extent 0 witness while durable extent 1 survives beyond the
+	// gap MUST mark scan Inconclusive=true.
+	t.Run("zero_gap_hiding_surviving_extent_is_inconclusive", func(t *testing.T) {
+		dir := t.TempDir()
+		journal, err := openFixedTestCommandJournal(dir, CommandJournalOptions{SegmentTargetBytes: 16 << 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := journal.AppendCommand(makeFrame(CommandDurabilityRelaxed, 256)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := journal.AppendCommand(makeFrame(CommandDurabilityDurable, 256)); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		path := journal.path
+		state, _, err := loadFixedWAL(journal.writer.f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ext0Start := state.extents[0].physical
+		if err := journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+		image, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(image[ext0Start : ext0Start+fixedWALWitnessSize])
+		if err := os.WriteFile(path, image, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
+		if err != nil {
+			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
+		}
+		if !summary.IsFixed || !summary.Inconclusive {
+			t.Fatalf("summary=%+v want IsFixed=true Inconclusive=true", summary)
+		}
+	})
+
+	// 12. Intact current-identity footer contradicting extent header witness
+	// marks scan Inconclusive=true.
+	t.Run("mismatched_intact_footer_is_inconclusive", func(t *testing.T) {
+		dir := t.TempDir()
+		journal, err := openFixedTestCommandJournal(dir, CommandJournalOptions{SegmentTargetBytes: 16 << 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := journal.AppendCommand(makeFrame(CommandDurabilityRelaxed, 256)); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		path := journal.path
+		state, _, err := loadFixedWAL(journal.writer.f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		footerOff := state.extents[0].end - fixedWALWitnessSize
+		if err := journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+		image, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Craft an intact current-identity footer with a higher LSN than header witness.
+		footer := image[footerOff : footerOff+fixedWALWitnessSize]
+		binary.LittleEndian.PutUint64(footer[64:72], 99)
+		binary.LittleEndian.PutUint32(footer[92:96], crc.Checksum(footer[:92]))
+		if err := os.WriteFile(path, image, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
+		if err != nil {
+			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
+		}
+		if !summary.IsFixed || !summary.Inconclusive {
+			t.Fatalf("summary=%+v want IsFixed=true Inconclusive=true", summary)
+		}
+	})
+
+	// 13. Torn durable extent with zeroed/stale footer and bit-flipped
+	// DurabilityClass=Relaxed MUST be rejected by NewReader with ErrCorrupt
+	// (never classified as a relaxed CommandWALIncompleteFrame) AND marked
+	// Inconclusive by InspectFixedWALLeadingFrames.
+	t.Run("torn_durable_zero_footer_flipped_to_relaxed_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		journal, err := openFixedTestCommandJournal(dir, CommandJournalOptions{SegmentTargetBytes: 16 << 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := journal.AppendCommand(makeFrame(CommandDurabilityDurable, 256)); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		path := journal.path
+		state, _, err := loadFixedWAL(journal.writer.f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		durClassOff := state.extents[0].physical + fixedWALWitnessSize + segmentHeaderSize + 54
+		footerOff := state.extents[0].end - fixedWALWitnessSize
+		if err := journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+		image, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Zero footer (simulating torn write) and flip V2 DurabilityClass to Relaxed.
+		clear(image[footerOff : footerOff+fixedWALWitnessSize])
+		binary.LittleEndian.PutUint16(image[durClassOff:durClassOff+2], uint16(CommandDurabilityRelaxed))
+		if err := os.WriteFile(path, image, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewReader(path); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("NewReader(torn durable flipped to relaxed) err=%v, want ErrCorrupt", err)
+		}
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
+		if err != nil {
+			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
+		}
+		if !summary.IsFixed || !summary.Inconclusive {
+			t.Fatalf("summary=%+v want IsFixed=true Inconclusive=true", summary)
+		}
+	})
+
+	// 14. Fixed-WAL container truncated right after leading relaxed extent 0
+	// (cutting off durable extent 1 with no stop-witness) MUST be Inconclusive.
+	t.Run("truncated_at_extent_boundary_without_stop_witness_is_inconclusive", func(t *testing.T) {
+		dir := t.TempDir()
+		journal, err := openFixedTestCommandJournal(dir, CommandJournalOptions{SegmentTargetBytes: 16 << 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := journal.AppendCommand(makeFrame(CommandDurabilityRelaxed, 256)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := journal.AppendCommand(makeFrame(CommandDurabilityDurable, 256)); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		path := journal.path
+		state, _, err := loadFixedWAL(journal.writer.f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		truncAt := state.extents[0].end
+		if err := journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, truncAt); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
+		if err != nil {
+			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
+		}
+		if !summary.IsFixed || !summary.Inconclusive {
+			t.Fatalf("summary=%+v want IsFixed=true Inconclusive=true", summary)
+		}
+	})
+
+	// 15. Non-fixed stream file reports IsFixed=false.
 	t.Run("non_fixed_stream", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "commit-l0-000001.log")
 		if err := os.WriteFile(p, []byte("plain stream"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		summary, err := InspectFixedWALLeadingFrames(p)
+		summary, err := InspectFixedWALLeadingFrames(p, 0)
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}

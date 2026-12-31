@@ -108,7 +108,7 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 				// fixed WAL, an inconclusive container scan (invalid header or
 				// witness), or any unapplied LSN fails closed rather than being
 				// silently truncated to 0 bytes as pure-relaxed.
-				summary, inspectErr := commitlog.InspectFixedWALLeadingFrames(segment.path)
+				summary, inspectErr := commitlog.InspectFixedWALLeadingFrames(segment.path, commitlog.EffectiveMaxFrameSize(maxSegmentBytes))
 				if inspectErr != nil || summary.HasNonRelaxedFrame || summary.Inconclusive || summary.MaxValidLSN > appliedLSN {
 					return nil, nil, err
 				}
@@ -189,6 +189,21 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 					if appliedLSN > 0 && allRelaxed && previousLSN <= appliedLSN &&
 						partial.Envelope.DurabilityClass == commitlog.CommandDurabilityRelaxed &&
 						partial.Envelope.LSN <= appliedLSN {
+						if lsnErr := acceptPhysicalLSN(partial.Envelope.LSN); lsnErr != nil {
+							_ = reader.Close()
+							return nil, nil, lsnErr
+						}
+						// Ensure the incomplete fixed-WAL frame is strictly terminal
+						// with no surviving successor extents in this segment (including
+						// beyond any TDBWAL4 zero/stale gap) before scheduling truncation.
+						if _, nextErr := reader.ReadCommandFrameV2(); !errors.Is(nextErr, io.EOF) {
+							_ = reader.Close()
+							return nil, nil, commitlog.ErrCorrupt
+						}
+						if valErr := commitlog.ValidateNoCurrentIdentityWitnessBeyondLogicalEnd(segment.path); valErr != nil {
+							_ = reader.Close()
+							return nil, nil, valErr
+						}
 						pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
 							lane:        segment.lane,
 							seq:         segment.seq,

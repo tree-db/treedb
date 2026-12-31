@@ -1975,10 +1975,26 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 		pendingCur    memtable.COWSortedBatchCursor
 		pendingActive bool
 		hasPending    = d.pending != nil && d.pending.Len() > 0
+		capCurs       [4]memtable.COWSortedBatchCursor
+		capSrcs       [4]*nativePendingSource
+		capInited     [4]bool
+		capCount      int
+		capTail       *nativePendingSources
 	)
 	if hasPending && usePendingCursor {
 		pendingCur.Init(d.pending)
 		pendingActive = true
+	}
+	if d.captured != nil && usePendingCursor {
+		s := d.captured
+		for s != nil && capCount < len(capCurs) {
+			if s.source != nil && s.source.bounds != nativePendingBoundsEmpty && s.source.root != nil {
+				capSrcs[capCount] = s.source
+				capCount++
+			}
+			s = s.older
+		}
+		capTail = s
 	}
 
 	var (
@@ -2055,7 +2071,29 @@ func (r *NativeJSONRead) visitSortedBatchOnChild(
 			}
 		}
 		if !resolved && hasCaptured {
-			if row, ok := d.captured.get(id); ok {
+			if usePendingCursor {
+				for ci := 0; ci < capCount; ci++ {
+					src := capSrcs[ci]
+					if src.bounds == nativePendingBoundsRange {
+						if string(id) < src.minKey || string(id) > src.maxKey {
+							continue
+						}
+					}
+					if !capInited[ci] {
+						capCurs[ci].Init(src.root)
+						capInited[ci] = true
+					}
+					if row, ok := capCurs[ci].LookupRaw(id); ok {
+						entry, resolved = nativeDomainRecordEntry(row), true
+						break
+					}
+				}
+				if !resolved && capTail != nil {
+					if row, ok := capTail.get(id); ok {
+						entry, resolved = nativeDomainRecordEntry(row), true
+					}
+				}
+			} else if row, ok := d.captured.get(id); ok {
 				entry, resolved = nativeDomainRecordEntry(row), true
 			}
 		}

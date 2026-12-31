@@ -1109,15 +1109,13 @@ func (t *txnStagedTable) resetForPool(
 	prevPooledArena []byte,
 ) (pooledEntries []txnStagedEntry, pooledBuckets []uint32, pooledArena []byte) {
 	dropTable := prevOversized || t.oversized || cap(t.entries) > txnCollectionStatePoolMaxMapLen
-	if t.entries != nil {
-		clear(t.entries)
-	}
 	if dropTable {
 		pooledEntries = nil
 		pooledBuckets = nil
 		pooledArena = nil
 	} else {
 		if t.entries != nil {
+			clear(t.entries)
 			pooledEntries = t.entries[:0]
 		} else {
 			pooledEntries = prevPooledEntries

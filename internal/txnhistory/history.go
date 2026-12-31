@@ -48,17 +48,36 @@ const (
 	minFreeNSIDs        = 64
 )
 
+type bulkNSRange struct {
+	ns     Namespace
+	start  int32
+	end    int32
+	minOff uint32
+	minLen uint32
+	maxOff uint32
+	maxLen uint32
+}
+
 type bulkPointChunk struct {
 	seq          uint64
 	startSlot    int32
 	pointsCount  int32
 	nsKindMask   uint8
+	numNSRanges  uint8
 	singleNS     bool
 	compactArena bool
 	ns           Namespace
+	nsRanges     [4]bulkNSRange
 	arena        []byte
 	external     []effect
 	prebuilt     *PrebuiltEffects
+}
+
+func (ch *bulkPointChunk) arenaKey(off, kl uint32) string {
+	if kl == 0 {
+		return ""
+	}
+	return unsafe.String(&ch.arena[off], kl)
 }
 
 func (ch *bulkPointChunk) compactKeyAt(rec *mutation) string {
@@ -2520,6 +2539,10 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 		var nsKindMask uint8
 		arena := j.pending.arena
 		useCompactArena := j.pending.allPoints && uint64(len(arena)) <= uint64(^uint32(0))
+		var (
+			nsRanges    [4]bulkNSRange
+			numNSRanges uint8
+		)
 		if useCompactArena {
 			firstNS = j.pending.pointFirstNS
 			singleNS = j.pending.pointSingleNS
@@ -2529,6 +2552,34 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 				arenaBase = uintptr(unsafe.Pointer(unsafe.SliceData(arena)))
 			}
 			bSlot := int32(bulkSlot)
+			nsOverflow := false
+			trackNS := func(idx int, ns Namespace, off, kl uint32) {
+				if nsOverflow {
+					return
+				}
+				if numNSRanges == 0 || nsRanges[numNSRanges-1].ns != ns {
+					if int(numNSRanges) >= len(nsRanges) {
+						nsOverflow = true
+						numNSRanges = 0
+						return
+					}
+					nsRanges[numNSRanges] = bulkNSRange{
+						ns:     ns,
+						start:  int32(idx),
+						end:    int32(idx + 1),
+						minOff: off,
+						minLen: kl,
+						maxOff: off,
+						maxLen: kl,
+					}
+					numNSRanges++
+				} else {
+					nr := &nsRanges[numNSRanges-1]
+					nr.end = int32(idx + 1)
+					nr.maxOff = off
+					nr.maxLen = kl
+				}
+			}
 			recs1 := j.records[chunkStart : chunkStart+firstPart]
 			src1 := effects[:firstPart]
 			for i := range recs1 {
@@ -2546,6 +2597,9 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 				}
 				binary.LittleEndian.PutUint32(rec.inlineKey[0:4], off)
 				binary.LittleEndian.PutUint32(rec.inlineKey[4:8], kl)
+				if !singleNS {
+					trackNS(i, e.namespace, off, kl)
+				}
 			}
 			if firstPart < pointCount {
 				recs2 := j.records[:pointCount-firstPart]
@@ -2565,7 +2619,24 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 					}
 					binary.LittleEndian.PutUint32(rec.inlineKey[0:4], off)
 					binary.LittleEndian.PutUint32(rec.inlineKey[4:8], kl)
+					if !singleNS {
+						trackNS(firstPart+i, e.namespace, off, kl)
+					}
 				}
+			}
+			if singleNS && pointCount > 0 {
+				firstRec := &j.records[chunkStart]
+				lastRec := &j.records[(chunkStart+pointCount-1)&recordMask]
+				nsRanges[0] = bulkNSRange{
+					ns:     firstNS,
+					start:  0,
+					end:    int32(pointCount),
+					minOff: binary.LittleEndian.Uint32(firstRec.inlineKey[0:4]),
+					minLen: binary.LittleEndian.Uint32(firstRec.inlineKey[4:8]),
+					maxOff: binary.LittleEndian.Uint32(lastRec.inlineKey[0:4]),
+					maxLen: binary.LittleEndian.Uint32(lastRec.inlineKey[4:8]),
+				}
+				numNSRanges = 1
 			}
 		} else {
 			firstNS = effects[0].namespace
@@ -2614,9 +2685,11 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 				startSlot:    int32(chunkStart),
 				pointsCount:  int32(pointCount),
 				nsKindMask:   nsKindMask,
+				numNSRanges:  numNSRanges,
 				singleNS:     singleNS,
 				compactArena: true,
 				ns:           firstNS,
+				nsRanges:     nsRanges,
 				arena:        arena,
 			}
 		} else {
@@ -2861,6 +2934,9 @@ func (j *History) pointWrittenAfter(start uint64, namespace Namespace, key strin
 				}
 			}
 			pts := pb.compactPoints[nr.start:nr.end]
+			if len(pts) == 0 || key < pb.keyAt(pts[0]) || key > pb.keyAt(pts[len(pts)-1]) {
+				continue
+			}
 			lo, hi := 0, len(pts)
 			for lo < hi {
 				mid := lo + (hi-lo)/2
@@ -2897,8 +2973,42 @@ func (j *History) pointWrittenAfter(start uint64, namespace Namespace, key strin
 			continue
 		}
 		if ch.compactArena {
-			lo, hi := 0, int(ch.pointsCount)
 			base := int(ch.startSlot)
+			if ch.numNSRanges > 0 {
+				foundNR := false
+				var nr bulkNSRange
+				for rIdx := uint8(0); rIdx < ch.numNSRanges; rIdx++ {
+					if ch.nsRanges[rIdx].ns == namespace {
+						nr = ch.nsRanges[rIdx]
+						foundNR = true
+						break
+					}
+				}
+				if !foundNR {
+					continue
+				}
+				if key < ch.arenaKey(nr.minOff, nr.minLen) || key > ch.arenaKey(nr.maxOff, nr.maxLen) {
+					continue
+				}
+				lo, hi := int(nr.start), int(nr.end)
+				for lo < hi {
+					mid := lo + (hi-lo)/2
+					rec := &j.records[(base+mid)&recordMask]
+					if ch.compactKeyAt(rec) < key {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				if lo < int(nr.end) {
+					rec := &j.records[(base+lo)&recordMask]
+					if ch.compactKeyAt(rec) == key {
+						return true
+					}
+				}
+				continue
+			}
+			lo, hi := 0, int(ch.pointsCount)
 			for lo < hi {
 				mid := lo + (hi-lo)/2
 				rec := &j.records[(base+mid)&recordMask]

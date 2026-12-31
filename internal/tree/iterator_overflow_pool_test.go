@@ -232,6 +232,119 @@ func TestIteratorPrefetchOverflow_BoundedFreelistReusesAcrossCloseAndIdleDrops(t
 		}
 	})
 
+	t.Run("ColdClassEvictionPreventsStarvation", func(t *testing.T) {
+		drainIteratorOverflowFreelist()
+		defer drainIteratorOverflowFreelist()
+
+		assertFreelistInvariants := func(step string) {
+			t.Helper()
+			iteratorOverflowFreelist.mu.Lock()
+			defer iteratorOverflowFreelist.mu.Unlock()
+			sum := 0
+			for i, b := range iteratorOverflowFreelist.buckets {
+				wantClassBytes := len(b) * iteratorOverflowFreelistCaps[i]
+				if iteratorOverflowFreelist.classBytes[i] != wantClassBytes {
+					t.Fatalf("%s: class[%d] classBytes=%d want %d (len=%d)",
+						step, i, iteratorOverflowFreelist.classBytes[i], wantClassBytes, len(b))
+				}
+				sum += wantClassBytes
+			}
+			if iteratorOverflowFreelist.idleBytes != sum {
+				t.Fatalf("%s: idleBytes=%d want sum(classBytes)=%d", step, iteratorOverflowFreelist.idleBytes, sum)
+			}
+			if iteratorOverflowFreelist.idleBytes > iteratorOverflowFreelistMaxIdleBytes {
+				t.Fatalf("%s: idleBytes=%d exceeds cap %d", step, iteratorOverflowFreelist.idleBytes, iteratorOverflowFreelistMaxIdleBytes)
+			}
+		}
+
+		// Fill the 64 KiB class to the full 4 MiB global idle cap.
+		const coldCap = 64 << 10
+		for i := 0; i < iteratorOverflowFreelistMaxIdleBytes/coldCap; i++ {
+			releasePrefetchOverflowBuf(make([]byte, 0, coldCap), 0)
+		}
+		assertFreelistInvariants("after filling 64 KiB class")
+		if got := iteratorOverflowFreelistIdleBytes(); got != iteratorOverflowFreelistMaxIdleBytes {
+			t.Fatalf("cold fill idleBytes=%d want %d", got, iteratorOverflowFreelistMaxIdleBytes)
+		}
+
+		// Switching to 16 KiB buffers must evict cold 64 KiB buffers and admit
+		// and reuse the 16 KiB buffer with identical backing storage.
+		const midCap = 16 << 10
+		midBuf := make([]byte, midCap)
+		for i := range midBuf {
+			midBuf[i] = 0xCD
+		}
+		midPtr := &midBuf[0]
+		releasePrefetchOverflowBuf(midBuf[:4096], 4096)
+		assertFreelistInvariants("after releasing first 16 KiB into full freelist")
+
+		reusedMid := acquirePrefetchOverflowBuf(midCap)
+		if cap(reusedMid) != midCap || len(reusedMid) != 0 {
+			t.Fatalf("reused 16 KiB len=%d cap=%d want 0, %d", len(reusedMid), cap(reusedMid), midCap)
+		}
+		if &reusedMid[:midCap][0] != midPtr {
+			t.Fatalf("16 KiB buffer was not admitted/reused after cold 64 KiB saturation")
+		}
+		for i := 0; i < 4096; i++ {
+			if reusedMid[:midCap][i] != 0 {
+				t.Fatalf("16 KiB dirty byte[%d]=0x%02x want 0", i, reusedMid[:midCap][i])
+			}
+		}
+		assertFreelistInvariants("after re-acquiring 16 KiB")
+
+		// Release enough 16 KiB buffers to reach fair share and confirm the
+		// freelist remains strictly bounded at every step.
+		midTarget := (iteratorOverflowFreelistFairShareBytes + midCap - 1) / midCap
+		for i := 0; i < midTarget+4; i++ {
+			releasePrefetchOverflowBuf(make([]byte, 0, midCap), 0)
+			assertFreelistInvariants("filling 16 KiB to fair share")
+		}
+		midIdx := iteratorOverflowClassIndex(midCap)
+		iteratorOverflowFreelist.mu.Lock()
+		midBytesBeforeExtra := iteratorOverflowFreelist.classBytes[midIdx]
+		coldBytesBeforeExtra := iteratorOverflowFreelist.classBytes[iteratorOverflowClassIndex(coldCap)]
+		iteratorOverflowFreelist.mu.Unlock()
+		if midBytesBeforeExtra < iteratorOverflowFreelistFairShareBytes {
+			t.Fatalf("16 KiB classBytes=%d want >= fairShare %d", midBytesBeforeExtra, iteratorOverflowFreelistFairShareBytes)
+		}
+
+		// Once 16 KiB has reached fair share and the freelist is full,
+		// additional 16 KiB releases must not thrash/evict peer classes.
+		for i := 0; i < 4; i++ {
+			releasePrefetchOverflowBuf(make([]byte, 0, midCap), 0)
+			assertFreelistInvariants("extra 16 KiB release above fair share")
+		}
+		iteratorOverflowFreelist.mu.Lock()
+		coldBytesAfterExtra := iteratorOverflowFreelist.classBytes[iteratorOverflowClassIndex(coldCap)]
+		iteratorOverflowFreelist.mu.Unlock()
+		if coldBytesAfterExtra != coldBytesBeforeExtra {
+			t.Fatalf("class at/above fair share evicted peer class: coldBytes %d -> %d", coldBytesBeforeExtra, coldBytesAfterExtra)
+		}
+
+		// Switching again to 2 KiB buffers when full must also evict from the
+		// largest over-share donor and reuse the admitted 2 KiB buffer.
+		const smallCap = 2 << 10
+		smallBuf := make([]byte, smallCap)
+		smallPtr := &smallBuf[0]
+		releasePrefetchOverflowBuf(smallBuf, smallCap)
+		assertFreelistInvariants("after releasing 2 KiB into full freelist")
+
+		reusedSmall := acquirePrefetchOverflowBuf(smallCap)
+		if cap(reusedSmall) != smallCap || len(reusedSmall) != 0 {
+			t.Fatalf("reused 2 KiB len=%d cap=%d want 0, %d", len(reusedSmall), cap(reusedSmall), smallCap)
+		}
+		if &reusedSmall[:smallCap][0] != smallPtr {
+			t.Fatalf("2 KiB buffer was not admitted/reused after cold saturation")
+		}
+		assertFreelistInvariants("after re-acquiring 2 KiB")
+
+		drainIteratorOverflowFreelist()
+		assertFreelistInvariants("after drain")
+		if got := iteratorOverflowFreelistIdleBytes(); got != 0 {
+			t.Fatalf("drain left idleBytes=%d want 0", got)
+		}
+	})
+
 	t.Run("Reopen32x16KiBReusesTrimmedBuffersViaFreelist", func(t *testing.T) {
 		drainIteratorOverflowFreelist()
 		defer drainIteratorOverflowFreelist()

@@ -32,14 +32,15 @@ const (
 	// Drop unusually large iterator scratch/state buffers instead of returning
 	// them to the pool. This keeps long-tail scans from inflating steady-state
 	// pool footprint.
-	iteratorPoolMaxStackCap              = 128
-	iteratorPoolMaxPrefetchCap           = 32
-	iteratorPoolMaxScratchBytes          = 256 << 10 // 256 KiB
-	iteratorDefaultPrefetchValSlotCap    = 1024
-	iteratorMaxArenaSlotCap              = iteratorPoolMaxScratchBytes / iteratorGroupedRecordBatchMax // 8 KiB
-	iteratorMaxOverflowSlotCap           = 64 << 10                                                    // 64 KiB per overflow buffer
-	iteratorMaxLiveOverflowBytes         = 1 << 20                                                     // 1 MiB while iterator is open
-	iteratorOverflowFreelistMaxIdleBytes = 4 << 20                                                     // 4 MiB total idle cap
+	iteratorPoolMaxStackCap                = 128
+	iteratorPoolMaxPrefetchCap             = 32
+	iteratorPoolMaxScratchBytes            = 256 << 10 // 256 KiB
+	iteratorDefaultPrefetchValSlotCap      = 1024
+	iteratorMaxArenaSlotCap                = iteratorPoolMaxScratchBytes / iteratorGroupedRecordBatchMax // 8 KiB
+	iteratorMaxOverflowSlotCap             = 64 << 10                                                    // 64 KiB per overflow buffer
+	iteratorMaxLiveOverflowBytes           = 1 << 20                                                     // 1 MiB while iterator is open
+	iteratorOverflowFreelistMaxIdleBytes   = 4 << 20                                                     // 4 MiB total idle cap
+	iteratorOverflowFreelistFairShareBytes = iteratorOverflowFreelistMaxIdleBytes / len(iteratorOverflowFreelistCaps)
 )
 
 var iteratorOverflowFreelistCaps = [...]int{
@@ -52,9 +53,10 @@ var iteratorOverflowFreelistCaps = [...]int{
 }
 
 type iteratorOverflowBufFreelist struct {
-	mu        sync.Mutex
-	buckets   [len(iteratorOverflowFreelistCaps)][][]byte
-	idleBytes int
+	mu         sync.Mutex
+	buckets    [len(iteratorOverflowFreelistCaps)][][]byte
+	classBytes [len(iteratorOverflowFreelistCaps)]int
+	idleBytes  int
 }
 
 var iteratorOverflowFreelist iteratorOverflowBufFreelist
@@ -86,7 +88,9 @@ func acquirePrefetchOverflowBuf(targetCap int) []byte {
 			buf := b[last]
 			b[last] = nil
 			iteratorOverflowFreelist.buckets[idx] = b[:last]
-			iteratorOverflowFreelist.idleBytes -= cap(buf)
+			c := cap(buf)
+			iteratorOverflowFreelist.classBytes[idx] -= c
+			iteratorOverflowFreelist.idleBytes -= c
 			iteratorOverflowFreelist.mu.Unlock()
 			return buf[:0]
 		}
@@ -111,7 +115,53 @@ func releasePrefetchOverflowBuf(buf []byte, dirty int) {
 	if iteratorOverflowFreelist.mu.TryLock() {
 		if iteratorOverflowFreelist.idleBytes+c <= iteratorOverflowFreelistMaxIdleBytes {
 			iteratorOverflowFreelist.buckets[idx] = append(iteratorOverflowFreelist.buckets[idx], buf)
+			iteratorOverflowFreelist.classBytes[idx] += c
 			iteratorOverflowFreelist.idleBytes += c
+			iteratorOverflowFreelist.mu.Unlock()
+			return
+		}
+		// Freelist is full: allow under-represented classes to reclaim idle
+		// buffers from classes exceeding their fair share so cold size classes
+		// cannot starve a shifted workload indefinitely.
+		if iteratorOverflowFreelist.classBytes[idx] < iteratorOverflowFreelistFairShareBytes {
+			need := iteratorOverflowFreelist.idleBytes + c - iteratorOverflowFreelistMaxIdleBytes
+			evictable := 0
+			for other, ob := range iteratorOverflowFreelist.classBytes {
+				if other == idx || ob <= iteratorOverflowFreelistFairShareBytes {
+					continue
+				}
+				oc := iteratorOverflowFreelistCaps[other]
+				surplus := ob - iteratorOverflowFreelistFairShareBytes
+				evictable += ((surplus + oc - 1) / oc) * oc
+			}
+			if evictable >= need {
+				for iteratorOverflowFreelist.idleBytes+c > iteratorOverflowFreelistMaxIdleBytes {
+					donor := -1
+					donorBytes := iteratorOverflowFreelistFairShareBytes
+					for other, ob := range iteratorOverflowFreelist.classBytes {
+						if other == idx || ob <= donorBytes || len(iteratorOverflowFreelist.buckets[other]) == 0 {
+							continue
+						}
+						donor = other
+						donorBytes = ob
+					}
+					if donor < 0 {
+						break
+					}
+					db := iteratorOverflowFreelist.buckets[donor]
+					last := len(db) - 1
+					dc := cap(db[last])
+					db[last] = nil
+					iteratorOverflowFreelist.buckets[donor] = db[:last]
+					iteratorOverflowFreelist.classBytes[donor] -= dc
+					iteratorOverflowFreelist.idleBytes -= dc
+				}
+				if iteratorOverflowFreelist.idleBytes+c <= iteratorOverflowFreelistMaxIdleBytes {
+					iteratorOverflowFreelist.buckets[idx] = append(iteratorOverflowFreelist.buckets[idx], buf)
+					iteratorOverflowFreelist.classBytes[idx] += c
+					iteratorOverflowFreelist.idleBytes += c
+				}
+			}
 		}
 		iteratorOverflowFreelist.mu.Unlock()
 	}
@@ -131,6 +181,7 @@ func drainIteratorOverflowFreelist() {
 			clear(b)
 		}
 		iteratorOverflowFreelist.buckets[i] = nil
+		iteratorOverflowFreelist.classBytes[i] = 0
 	}
 	iteratorOverflowFreelist.idleBytes = 0
 	iteratorOverflowFreelist.mu.Unlock()

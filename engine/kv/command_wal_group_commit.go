@@ -1156,6 +1156,16 @@ func (group *publicCommandWALGroupCommit) registerCollectedWave(
 		group.followers.Add(followers)
 	}
 	group.pendingCount += len(comps)
+	// A multi-member vectored native wave already completed its upstream
+	// flat-combiner collection window. Seal the WAL epoch immediately once
+	// either no other durable writers are currently announced in flight or
+	// the epoch already holds a substantial coalesced cohort (>= 6 commits
+	// or >= 256 KiB), so full waves avoid a redundant peerWaitLoop without
+	// firing tiny 2-5 member fdatasync storms that starve checkpoints.
+	otherInFlight := int(group.durableIntents.Load()) - durableCount
+	collectionSealed := durableCount > 0 && len(comps) >= 2 &&
+		(otherInFlight <= 0 || group.pendingCommits+durableCount >= 6 || group.pendingBytes+totalBytes >= 256<<10)
+	group.pendingSealed = group.pendingSealed || collectionSealed
 	if durableCount > 0 {
 		group.pendingCommits += durableCount
 		if now.IsZero() {
@@ -1171,6 +1181,8 @@ func (group *publicCommandWALGroupCommit) registerCollectedWave(
 	}
 	group.pendingBytes += totalBytes
 	switch {
+	case collectionSealed:
+		group.triggerLocked(&group.triggerSealed)
 	case group.pendingCount >= group.maxCommits:
 		group.triggerLocked(&group.triggerCommits)
 	case group.pendingBytes >= group.maxBytes:

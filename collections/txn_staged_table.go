@@ -797,6 +797,21 @@ func (t *txnStagedTable) forEachWrite(fn func(key string, w txnStagedWrite) bool
 	}
 }
 
+func (t *txnStagedTable) forEachWriteWithBaseline(fn func(key string, w txnStagedWrite, b txnSnapBaseline, hasBaseline bool) bool) {
+	if t.writeCount == 0 {
+		return
+	}
+	for i := range t.entries {
+		e := &t.entries[i]
+		if !e.hasWrite {
+			continue
+		}
+		if !fn(t.keyString(i), e.write, e.baseline, e.hasBaseline) {
+			return
+		}
+	}
+}
+
 func (t *txnStagedTable) forEachBaseline(fn func(key string, b txnSnapBaseline) bool) {
 	if t.baselineCount == 0 {
 		return

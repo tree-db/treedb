@@ -86,8 +86,8 @@ func TestW20_TransactionSizeAndPoolConstants(t *testing.T) {
 	if txnAcquiredUndoSlicePoolMinCap != 128 || txnAcquiredUndoSlicePoolMaxCap != 16384 {
 		t.Fatalf("txnAcquiredUndoSlicePool cap bounds = [%d, %d], want [128, 16384]", txnAcquiredUndoSlicePoolMinCap, txnAcquiredUndoSlicePoolMaxCap)
 	}
-	if txnRebaseOutcomeMapPoolMaxCap != 16 || txnRebaseOutcomeMapPoolMaxLen != 8192 {
-		t.Fatalf("txnRebaseOutcomeMapPool bounds = (cap=%d, maxLen=%d), want (16, 8192)", txnRebaseOutcomeMapPoolMaxCap, txnRebaseOutcomeMapPoolMaxLen)
+	if txnRebaseOutcomeMapPoolMaxCap != 64 || txnRebaseOutcomeMapPoolMaxLen != 8192 {
+		t.Fatalf("txnRebaseOutcomeMapPool bounds = (cap=%d, maxLen=%d), want (64, 8192)", txnRebaseOutcomeMapPoolMaxCap, txnRebaseOutcomeMapPoolMaxLen)
 	}
 }
 

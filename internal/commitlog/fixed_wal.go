@@ -1150,24 +1150,28 @@ func HasFixedWALMagic(file *os.File) (bool, error) {
 	return n == len(prefix) && (prefix == fixedWALMagic || prefix == fixedWALMagicV4), nil
 }
 
-// FixedWALLeadingSummary summarizes the valid leading prefix (and any
-// positively identified torn V2 extent) of a fixed-WAL container whose full
-// loadFixedWAL validation failed. Recovery uses this to prevent relaxed
-// covered-tail handling from silently dropping a mixed durable+relaxed fixed
-// WAL segment whose relaxed suffix was damaged.
+// FixedWALLeadingSummary summarizes the valid extents (and any positively
+// identified torn V2 extent) of a fixed-WAL container whose full loadFixedWAL
+// validation failed. Recovery uses this to prevent relaxed covered-tail
+// handling from silently dropping a mixed durable+relaxed fixed WAL or an
+// inconclusively damaged fixed WAL whose durability class cannot be proved.
 type FixedWALLeadingSummary struct {
 	IsFixed            bool
 	HasNonRelaxedFrame bool
+	Inconclusive       bool
 	MaxValidLSN        uint64
 }
 
 // InspectFixedWALLeadingFrames inspects path without requiring the full fixed
 // container to be intact. For non-fixed stream files it returns IsFixed=false.
-// For fixed-WAL containers it validates the 4096-byte header and scans leading
-// extents sequentially up to the first corrupt/truncated extent, reporting
-// whether any intact leading frame (or positively identified torn V2 extent)
-// has a non-relaxed durability class and the highest LSN from intact leading
-// extents.
+// For fixed-WAL containers it validates the 4096-byte header and scans all
+// witness-bounded extents up to min(capacity, fileSize), reporting:
+//   - HasNonRelaxedFrame: any intact frame or positively identified torn/truncated
+//     V2 extent header has DurabilityClass != CommandDurabilityRelaxed.
+//   - Inconclusive: header, witness metadata, or a damaged extent prevented
+//     proving that the container holds only relaxed frames.
+//   - MaxValidLSN: highest validated LSN observed across all reachable extents
+//     (including intact extents after an earlier damaged extent).
 func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -1184,6 +1188,7 @@ func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 		return summary, err
 	}
 	if info.Size() < fixedWALHeaderSize {
+		summary.Inconclusive = true
 		return summary, nil
 	}
 	var header [fixedWALHeaderSize]byte
@@ -1194,18 +1199,22 @@ func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 	capacity := int64(binary.LittleEndian.Uint64(header[24:32]))
 	relaxedFrontier := int64(binary.LittleEndian.Uint64(header[fixedWALRelaxedFrontierOffset : fixedWALRelaxedFrontierOffset+8]))
 	if _, storeIDErr := decodeFixedWALStoreIDHeader(header[:]); storeIDErr != nil {
+		summary.Inconclusive = true
 		return summary, nil
 	}
 	if capacity < fixedWALHeaderSize ||
 		crc.Checksum(header[:32]) != binary.LittleEndian.Uint32(header[32:36]) ||
 		!allZeroBytes(header[36:fixedWALRelaxedFrontierOffset]) ||
 		!allZeroBytes(header[fixedWALStoreIDEndOffset:]) {
+		summary.Inconclusive = true
 		return summary, nil
 	}
 	if isV4 && allZeroBytes(header[8:24]) {
+		summary.Inconclusive = true
 		return summary, nil
 	}
 	if relaxedFrontier != 0 && (relaxedFrontier < fixedWALHeaderSize || relaxedFrontier > capacity || relaxedFrontier%32 != 0) {
+		summary.Inconclusive = true
 		return summary, nil
 	}
 	var identity [16]byte
@@ -1218,30 +1227,43 @@ func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 		payload       []byte
 		logical       int64
 		lastLSN       uint64
-		leadingValid  = true
 	)
-	checkTruncatedDurableHeader := func(pos int64) (bool, error) {
+	inspectTruncatedExtentHeader := func(pos, extentLen int64) (hasNonRelaxed, conclusiveRelaxed bool, lsn uint64, readErr error) {
 		if limit-pos < fixedWALWitnessSize+segmentHeaderSize+56 {
-			return false, nil
+			return false, false, 0, nil
 		}
 		var hdr [segmentHeaderSize + 56]byte
 		if _, rerr := file.ReadAt(hdr[:], pos+fixedWALWitnessSize); rerr != nil {
 			if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-				return false, nil
+				return false, false, 0, nil
 			}
-			return false, rerr
+			return false, false, 0, rerr
 		}
-		if env, derr := decodeCommandFrameV2TailIdentity(hdr[segmentHeaderSize:]); derr == nil && validateCommandEnvelopeV2Identity(env) == nil && env.DurabilityClass != CommandDurabilityRelaxed {
-			return true, nil
+		env, derr := decodeCommandFrameV2TailIdentity(hdr[segmentHeaderSize:])
+		if derr != nil || validateCommandEnvelopeV2Identity(env) != nil {
+			return false, false, 0, nil
 		}
-		return false, nil
+		if env.DurabilityClass != CommandDurabilityRelaxed {
+			return true, false, env.LSN, nil
+		}
+		if int64(binary.LittleEndian.Uint32(hdr[:4])) == extentLen-segmentHeaderSize {
+			return false, true, env.LSN, nil
+		}
+		return false, false, env.LSN, nil
 	}
 	for pos := int64(fixedWALHeaderSize); pos < limit; {
 		if limit-pos < fixedWALWitnessSize {
+			if !isV4 {
+				rem := make([]byte, int(limit-pos))
+				if _, rerr := file.ReadAt(rem, pos); rerr == nil && !allZeroBytes(rem) {
+					summary.Inconclusive = true
+				}
+			}
 			break
 		}
 		if _, err = file.ReadAt(probe[:], pos); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				summary.Inconclusive = true
 				break
 			}
 			return summary, err
@@ -1253,6 +1275,7 @@ func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 			break
 		}
 		if !validFixedWALWitness(probe[:], fixedWALExtentMagic, identity, pos) {
+			summary.Inconclusive = true
 			break
 		}
 		start := int64(binary.LittleEndian.Uint64(probe[32:40]))
@@ -1260,28 +1283,38 @@ func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 		end := int64(binary.LittleEndian.Uint64(probe[48:56]))
 		remainingCap := capacity - pos
 		if remainingCap < 2*fixedWALWitnessSize || length <= 0 || length > remainingCap-2*fixedWALWitnessSize || uint64(length) > uint64(^uint(0)>>1) {
+			summary.Inconclusive = true
 			break
 		}
 		footerOffset := fixedWALAlign(pos + fixedWALWitnessSize + length)
 		if footerOffset > capacity-fixedWALWitnessSize {
+			summary.Inconclusive = true
 			break
 		}
 		if start != logical || end != footerOffset+fixedWALWitnessSize || end > capacity || end <= pos {
+			summary.Inconclusive = true
 			break
 		}
 		if relaxedFrontier > 0 && pos < relaxedFrontier && end > relaxedFrontier {
+			summary.Inconclusive = true
 			break
 		}
 		if end > limit {
 			// File was truncated mid-extent; inspect any intact leading V2
 			// header inside this extent before stopping so a crash-truncated
-			// durable extent still fails closed.
-			hasNonRelaxed, herr := checkTruncatedDurableHeader(pos)
+			// durable extent fails closed and an unreadable prefix is marked
+			// inconclusive.
+			hasNonRelaxed, conclusiveRelaxed, tailLSN, herr := inspectTruncatedExtentHeader(pos, length)
 			if herr != nil {
 				return summary, herr
 			}
 			if hasNonRelaxed {
 				summary.HasNonRelaxedFrame = true
+			} else if !conclusiveRelaxed {
+				summary.Inconclusive = true
+			}
+			if tailLSN > summary.MaxValidLSN {
+				summary.MaxValidLSN = tailLSN
 			}
 			break
 		}
@@ -1292,6 +1325,7 @@ func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 		}
 		if _, err = file.ReadAt(payload, pos+fixedWALWitnessSize); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				summary.Inconclusive = true
 				break
 			}
 			return summary, err
@@ -1300,6 +1334,7 @@ func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 		if paddingBytes > 0 {
 			if _, err = file.ReadAt(padding[:paddingBytes], pos+fixedWALWitnessSize+length); err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					summary.Inconclusive = true
 					break
 				}
 				return summary, err
@@ -1307,38 +1342,36 @@ func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 		}
 		if _, err = file.ReadAt(footer[:], footerOffset); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				summary.Inconclusive = true
 				break
 			}
 			return summary, err
 		}
 		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
-		first, last, extentCRC, hasNonRelaxed, frameErr := inspectFixedWALExtentFrames(payload)
+		first, last, extentCRC, hasNonRelaxed, conclusiveRelaxed, tailLSN, frameErr := inspectFixedWALExtentFrames(payload)
 		if hasNonRelaxed {
 			summary.HasNonRelaxedFrame = true
 			return summary, nil
 		}
-		extentValid := frameErr == nil && extentCRC == wantExtentCRC &&
+		if frameErr == nil && extentCRC == wantExtentCRC &&
 			first == binary.LittleEndian.Uint64(probe[56:64]) &&
-			last == binary.LittleEndian.Uint64(probe[64:72]) &&
-			(lastLSN == 0 || first > lastLSN)
-		if extentValid && !validFixedWALFooterForHeader(probe[:], footer[:]) {
-			if bytes.Equal(footer[:8], fixedWALEndMagic[:]) && (!isV4 || bytes.Equal(footer[8:24], identity[:])) && binary.LittleEndian.Uint32(footer[92:96]) == crc.Checksum(footer[:92]) {
-				extentValid = false
-			} else if len(payload) < segmentHeaderSize+6 || binary.LittleEndian.Uint16(payload[segmentHeaderSize+4:segmentHeaderSize+6]) != CommandFrameVersionV2 {
-				extentValid = false
+			last == binary.LittleEndian.Uint64(probe[64:72]) {
+			if lastLSN != 0 && first <= lastLSN {
+				summary.Inconclusive = true
 			}
-		}
-		if extentValid && paddingBytes > 0 && !allZeroBytes(padding[:paddingBytes]) {
-			extentValid = false
-		}
-		if extentValid && leadingValid {
-			lastLSN = last
-			summary.MaxValidLSN = last
+			if last > lastLSN {
+				lastLSN = last
+			}
+			if last > summary.MaxValidLSN {
+				summary.MaxValidLSN = last
+			}
 		} else {
-			// Stop advancing MaxValidLSN after the first damaged extent, but
-			// keep walking valid witness-bounded extents to detect any later
-			// durable frame in the same container.
-			leadingValid = false
+			if !conclusiveRelaxed {
+				summary.Inconclusive = true
+			}
+			if tailLSN > summary.MaxValidLSN {
+				summary.MaxValidLSN = tailLSN
+			}
 		}
 		logical += length
 		pos = end
@@ -1346,49 +1379,64 @@ func InspectFixedWALLeadingFrames(path string) (FixedWALLeadingSummary, error) {
 	return summary, nil
 }
 
-func inspectFixedWALExtentFrames(data []byte) (first, last uint64, extentCRC uint32, hasNonRelaxed bool, err error) {
+func probeFixedWALFrameTailIdentity(data []byte) (env CommandEnvelope, ok bool) {
+	if len(data) < segmentHeaderSize+56 {
+		return CommandEnvelope{}, false
+	}
+	e, err := decodeCommandFrameV2TailIdentity(data[segmentHeaderSize:])
+	if err != nil || validateCommandEnvelopeV2Identity(e) != nil {
+		return CommandEnvelope{}, false
+	}
+	return e, true
+}
+
+func inspectFixedWALExtentFrames(data []byte) (first, last uint64, extentCRC uint32, hasNonRelaxed, conclusiveRelaxed bool, tailLSN uint64, err error) {
+	origLen := len(data)
 	haveCRC := false
 	for len(data) > 0 {
 		if len(data) < segmentHeaderSize {
-			return first, last, extentCRC, false, ErrCommandWALTerminalTail
+			return first, last, extentCRC, false, false, tailLSN, ErrCommandWALTerminalTail
 		}
 		length := int(binary.LittleEndian.Uint32(data[:4]))
 		if length <= 0 || length > len(data)-segmentHeaderSize {
-			if len(data) >= segmentHeaderSize+56 {
-				if env, e := decodeCommandFrameV2TailIdentity(data[segmentHeaderSize:]); e == nil && validateCommandEnvelopeV2Identity(env) == nil && env.DurabilityClass != CommandDurabilityRelaxed {
-					return first, last, extentCRC, true, ErrCommandWALTerminalTail
+			if env, ok := probeFixedWALFrameTailIdentity(data); ok {
+				if env.DurabilityClass != CommandDurabilityRelaxed {
+					return first, last, extentCRC, true, false, env.LSN, ErrCommandWALTerminalTail
 				}
+				return first, last, extentCRC, false, false, env.LSN, ErrCommandWALTerminalTail
 			}
-			return first, last, extentCRC, false, ErrCommandWALTerminalTail
+			return first, last, extentCRC, false, false, tailLSN, ErrCommandWALTerminalTail
 		}
 		frameLen := segmentHeaderSize + length
 		payload := data[segmentHeaderSize:frameLen]
 		payloadCRC := crc.Checksum(payload)
 		if payloadCRC != binary.LittleEndian.Uint32(data[4:8]) {
-			if len(payload) >= 56 {
-				if env, e := decodeCommandFrameV2TailIdentity(payload); e == nil && validateCommandEnvelopeV2Identity(env) == nil && env.DurabilityClass != CommandDurabilityRelaxed {
-					return first, last, extentCRC, true, ErrCorrupt
+			if env, ok := probeFixedWALFrameTailIdentity(data); ok {
+				if env.DurabilityClass != CommandDurabilityRelaxed {
+					return first, last, extentCRC, true, false, env.LSN, ErrCorrupt
 				}
+				return first, last, extentCRC, false, frameLen == origLen, env.LSN, ErrCorrupt
 			}
-			return first, last, extentCRC, false, ErrCorrupt
+			return first, last, extentCRC, false, false, tailLSN, ErrCorrupt
 		}
 		env, e := decodeCommandFrame(payload, true)
 		if e != nil {
-			if len(payload) >= 56 {
-				if tailEnv, te := decodeCommandFrameV2TailIdentity(payload); te == nil && validateCommandEnvelopeV2Identity(tailEnv) == nil && tailEnv.DurabilityClass != CommandDurabilityRelaxed {
-					return first, last, extentCRC, true, e
+			if tailEnv, ok := probeFixedWALFrameTailIdentity(data); ok {
+				if tailEnv.DurabilityClass != CommandDurabilityRelaxed {
+					return first, last, extentCRC, true, false, tailEnv.LSN, e
 				}
+				return first, last, extentCRC, false, frameLen == origLen, tailEnv.LSN, e
 			}
-			return first, last, extentCRC, false, e
+			return first, last, extentCRC, false, false, tailLSN, e
 		}
 		if env.DurabilityClass != CommandDurabilityRelaxed {
-			return first, last, extentCRC, true, nil
+			return first, last, extentCRC, true, false, env.LSN, nil
 		}
 		if first == 0 {
 			first = env.LSN
 		}
 		if last != 0 && env.LSN <= last {
-			return first, last, extentCRC, false, ErrCommandWALDuplicateLSN
+			return first, last, extentCRC, false, false, tailLSN, ErrCommandWALDuplicateLSN
 		}
 		last = env.LSN
 		var frameCRC uint32
@@ -1405,7 +1453,7 @@ func inspectFixedWALExtentFrames(data []byte) (first, last uint64, extentCRC uin
 		}
 		data = data[frameLen:]
 	}
-	return first, last, extentCRC, false, nil
+	return first, last, extentCRC, false, true, last, nil
 }
 
 // loadFixedWAL returns nil for the original stream format. For containers every

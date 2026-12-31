@@ -8,7 +8,10 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/txnhistory"
 )
@@ -337,5 +340,118 @@ func TestCompositeWALPayloadBufSurvivesGC(t *testing.T) {
 	p2 := commitOnce(2)
 	if p2 != p1 {
 		t.Fatalf("expected compositeWALPayloadBuf backing pointer to survive GC: p1=%p p2=%p", p1, p2)
+	}
+}
+
+func TestStageWaveRebasedIntentIntoSetsWaveRebasedCount(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+
+	for _, count := range []int{1, 2} {
+		t.Run(fmt.Sprintf("count_%d", count), func(t *testing.T) {
+			grp := &nativeJSONLogicalGroup{
+				count:    count,
+				custody:  &nativeMutationCustody{},
+				bindings: make([]nativeJSONTxnBinding, count),
+				rebase: &nativeJSONWaveRebasePlan{
+					entries: make([]nativeWaveRebaseEntry, count),
+				},
+			}
+			members := make([]commitlog.CompositeMutationMember, count)
+			for i := 0; i < count; i++ {
+				id := []byte(fmt.Sprintf("k-%d", i+1))
+				doc := []byte(fmt.Sprintf(`{"v":%d}`, i+1))
+				grp.bindings[i] = nativeJSONTxnBinding{
+					name:        fmt.Sprintf("c_%d", i+1),
+					incarnation: uint64(i + 1),
+					plan: &nativeJSONLogicalInsert{
+						mutations: []memtable.COWMutation{{Key: id, Value: doc, Flags: node.FlagInline}},
+					},
+				}
+				grp.rebase.entries[i] = nativeWaveRebaseEntry{
+					incarnation: uint64(i + 1),
+					key:         id,
+					stagedDoc:   doc,
+				}
+				mp, mErr := commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(nil, grp.bindings[i].name, []commitlog.CollectionDocument{{ID: id, Document: doc}})
+				if mErr != nil {
+					t.Fatalf("encode member %d: %v", i, mErr)
+				}
+				members[i] = commitlog.CompositeMutationMember{
+					Kind:          commitlog.CommandKindCollectionUpdateBatchByID,
+					Incarnation:   uint64(i + 1),
+					PayloadFormat: commitlog.PayloadFormatCollectionUpdateBatchByIDV1,
+					Payload:       mp,
+				}
+				grp.rebase.origMembersBuf[i] = members[i]
+				grp.rebase.bindingsBuf[i] = nativeWaveRebaseBindingMeta{hasRebase: true}
+			}
+			grp.rebase.origMembers = grp.rebase.origMembersBuf[:count]
+			grp.rebase.bindings = grp.rebase.bindingsBuf[:count]
+			var (
+				kind    commitlog.CommandKind
+				fmtCode commitlog.PayloadFormat
+				payload []byte
+			)
+			if count == 1 {
+				kind = commitlog.CommandKindCollectionUpdateBatchByID
+				fmtCode = commitlog.PayloadFormatCollectionUpdateBatchByIDV1
+				payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(nil, grp.bindings[0].name, []commitlog.CollectionDocument{{ID: []byte("k-1"), Document: []byte(`{"v":1}`)}})
+			} else {
+				kind = commitlog.CommandKindCompositeMutation
+				fmtCode = commitlog.PayloadFormatCompositeMutationV1
+				payload, err = commitlog.EncodeCompositeMutationPayloadTrustedTo(nil, members)
+			}
+			if err != nil {
+				t.Fatalf("encode initial payload: %v", err)
+			}
+			intent, err := backend.NewPooledTrustedCommandWALIntent(kind, commitlog.CommandScopeSystem, fmtCode, payload)
+			if err != nil {
+				t.Fatalf("NewPooledTrustedCommandWALIntent: %v", err)
+			}
+			defer intent.Release()
+
+			reb := make([]backenddb.NativeWaveRebasedDoc, count)
+			for i := 0; i < count; i++ {
+				reb[i] = backenddb.NativeWaveRebasedDoc{
+					Incarnation: uint64(i + 1),
+					Key:         []byte(fmt.Sprintf("k-%d", i+1)),
+					Doc:         []byte(fmt.Sprintf(`{"v":%d}`, (i+1)*10)),
+				}
+			}
+			bk, changed, dst, err := grp.StageWaveRebasedIntentInto(intent, reb, nil)
+			if err != nil || !changed {
+				t.Fatalf("StageWaveRebasedIntentInto: changed=%v err=%v", changed, err)
+			}
+			if grp.waveRebasedCount != uint32(count) {
+				t.Fatalf("waveRebasedCount=%d, want %d", grp.waveRebasedCount, count)
+			}
+			if !intent.TrustedPayloadReplaced() {
+				t.Fatal("expected intent.TrustedPayloadReplaced() == true")
+			}
+			intent.RestoreTrustedPayload(bk)
+
+			// Calling again with non-matching doc must reset waveRebasedCount to 0.
+			noMatch := []backenddb.NativeWaveRebasedDoc{{Incarnation: 999, Key: []byte("miss"), Doc: []byte(`{"v":0}`)}}
+			if _, changed2, _, err2 := grp.StageWaveRebasedIntentInto(intent, noMatch, dst[:0]); err2 != nil || changed2 {
+				t.Fatalf("no-match call: changed=%v err=%v", changed2, err2)
+			}
+			if grp.waveRebasedCount != 0 {
+				t.Fatalf("waveRebasedCount after no-match=%d, want 0", grp.waveRebasedCount)
+			}
+		})
 	}
 }

@@ -3129,8 +3129,12 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 // slice may alias dst and must remain immutable while intent retains it.
 func (p *nativeJSONLogicalGroup) StageWaveRebasedIntentInto(intent *backenddb.CommandWALIntent, rebasedDocs []backenddb.NativeWaveRebasedDoc, dst []byte) (backenddb.CommandWALPayloadBackup, bool, []byte, error) {
 	if !p.HasRebasablePoints() || len(rebasedDocs) == 0 || intent == nil {
+		if p != nil {
+			p.waveRebasedCount = 0
+		}
 		return backenddb.CommandWALPayloadBackup{}, false, dst, nil
 	}
+	p.waveRebasedCount = 0
 	sc := waveRebaseIntentScratchPool.Get().(*waveRebaseIntentScratch)
 	maxDocsLen := 0
 	defer func() {
@@ -3239,6 +3243,7 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntentInto(intent *backenddb.Co
 		if err != nil {
 			return backenddb.CommandWALPayloadBackup{}, false, payload, err
 		}
+		p.waveRebasedCount = uint32(len(rebasedDocs))
 		return backup, true, payload, nil
 	}
 	var memberBuf [nativeMultiPrimaryFastMax]commitlog.CompositeMutationMember

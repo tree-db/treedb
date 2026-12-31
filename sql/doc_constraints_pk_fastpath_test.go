@@ -557,11 +557,26 @@ func TestDocConstraints5KTransferConservation(t *testing.T) {
 			sb.WriteString(`) AS v(id, delta) WHERE accounts.id = v.id`)
 
 			beforeMulti := multiDMLPointFastPathHits.Load()
+			beforeRebase := sqlReadCommittedDeltaRebaseBatchHits.Load()
 			if _, err := db.ExecContext(ctx, sb.String()); err != nil {
 				t.Fatalf("batch UPDATE FROM: %v", err)
 			}
-			if got := multiDMLPointFastPathHits.Load() - beforeMulti; got != 1 {
-				t.Fatalf("multiDMLPointFastPathHits delta = %d, want 1", got)
+			// After #2437 + #2431, autocommit UPDATE ... FROM on native backends
+			// runs inside an MVCC READ COMMITTED transaction and dispatches
+			// disjoint pure-PK JSON/TemplateV1 VALUES updates through the W40-1
+			// direct-values rebase batch fast path (while bson falls through to
+			// multiDMLPointFastPathHits).
+			if fm.name == "bson" {
+				if got := multiDMLPointFastPathHits.Load() - beforeMulti; got != 1 {
+					t.Fatalf("multiDMLPointFastPathHits delta = %d, want 1", got)
+				}
+			} else {
+				if got := multiDMLPointFastPathHits.Load() - beforeMulti; got != 0 {
+					t.Fatalf("multiDMLPointFastPathHits delta = %d, want 0", got)
+				}
+				if got := sqlReadCommittedDeltaRebaseBatchHits.Load() - beforeRebase; got != 1 {
+					t.Fatalf("sqlReadCommittedDeltaRebaseBatchHits delta = %d, want 1", got)
+				}
 			}
 
 			var totalBal int64

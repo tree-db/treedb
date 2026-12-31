@@ -102,11 +102,21 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 		if err != nil {
 			if nonActive && appliedLSN > 0 && allowRelaxedCoveredNonActiveTails &&
 				(errors.Is(err, commitlog.ErrCorrupt) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, commitlog.ErrCommandWALTerminalTail)) {
+				// Fixed-WAL containers fail upfront inside loadFixedWAL before any
+				// frame is yielded. Inspect intact leading extents (and any
+				// identifiable torn V2 extent header) so a mixed durable+relaxed
+				// fixed WAL with a corrupted relaxed suffix fails closed rather
+				// than being silently truncated to 0 bytes as pure-relaxed.
+				summary, inspectErr := commitlog.InspectFixedWALLeadingFrames(segment.path)
+				if inspectErr != nil || summary.HasNonRelaxedFrame || summary.MaxValidLSN > appliedLSN {
+					return nil, nil, err
+				}
 				pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
 					lane:        segment.lane,
 					seq:         segment.seq,
 					path:        segment.path,
 					completeEnd: 0,
+					previousLSN: summary.MaxValidLSN,
 					err:         err,
 				})
 				continue

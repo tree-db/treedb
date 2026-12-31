@@ -948,3 +948,165 @@ func TestCloseCommandWALCheckpointPrefixSyncsMixedDurableRelaxedSegment(t *testi
 		t.Fatalf("torn mixed-segment Open error = %v, want WAL corruption error", tornErr)
 	}
 }
+
+func TestReadCommandWALV2PhysicalFramesFixedWALMixedVsPureRelaxed(t *testing.T) {
+	if !commitlog.FixedWALCreationSupported() {
+		t.Skip("fixed-container WAL creation unsupported on this platform")
+	}
+
+	makeEnvelope := func(t *testing.T, dur commitlog.CommandDurabilityClass, fill byte) commitlog.CommandEnvelope {
+		t.Helper()
+		payload, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{
+			{Op: commitlog.RawKVOpSet, Key: []byte("key"), Value: bytes.Repeat([]byte{fill}, 1024)},
+		})
+		if err != nil {
+			t.Fatalf("EncodeRawKVBatchPayload: %v", err)
+		}
+		return commitlog.CommandEnvelope{
+			Version:         commitlog.CommandFrameVersionV2,
+			Kind:            commitlog.CommandKindRawKVBatch,
+			Scope:           commitlog.CommandScopeRawKV,
+			DurabilityClass: dur,
+			PayloadFormat:   commitlog.PayloadFormatRawKVBatchV1,
+			Payload:         payload,
+		}
+	}
+
+	setupTwoFixedSegments := func(t *testing.T, seg1First, seg1Second commitlog.CommandDurabilityClass, corruptSeg1Tail bool) ([]logSegment, string) {
+		t.Helper()
+		walDir := t.TempDir()
+		j1, err := commitlog.OpenCommandJournal(walDir, commitlog.CommandJournalOptions{
+			Lane:               0,
+			SegmentSeq:         1,
+			SegmentTargetBytes: 16 << 10,
+			AllowFixedOnAPFS:   true,
+			PreferExt4Stream:   false,
+		})
+		if err != nil {
+			t.Fatalf("OpenCommandJournal(seg1): %v", err)
+		}
+		if _, err := j1.AppendCommand(makeEnvelope(t, seg1First, 'a')); err != nil {
+			_ = j1.Close()
+			t.Fatalf("AppendCommand(seg1,1): %v", err)
+		}
+		if _, err := j1.AppendCommand(makeEnvelope(t, seg1Second, 'b')); err != nil {
+			_ = j1.Close()
+			t.Fatalf("AppendCommand(seg1,2): %v", err)
+		}
+		if err := j1.Sync(); err != nil {
+			_ = j1.Close()
+			t.Fatalf("Sync(seg1): %v", err)
+		}
+		seg1Path := j1.Path()
+		if err := j1.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+
+		// Create valid active later anchor segment 2 with LSN 3 before corrupting seg1.
+		j2, err := commitlog.OpenCommandJournal(walDir, commitlog.CommandJournalOptions{
+			Lane:               0,
+			SegmentSeq:         2,
+			InitialLSN:         2,
+			SegmentTargetBytes: 16 << 10,
+			AllowFixedOnAPFS:   true,
+			PreferExt4Stream:   false,
+		})
+		if err != nil {
+			t.Fatalf("OpenCommandJournal(seg2): %v", err)
+		}
+		if _, err := j2.AppendCommand(makeEnvelope(t, commitlog.CommandDurabilityRelaxed, 'c')); err != nil {
+			_ = j2.Close()
+			t.Fatalf("AppendCommand(seg2,3): %v", err)
+		}
+		if err := j2.Sync(); err != nil {
+			_ = j2.Close()
+			t.Fatalf("Sync(seg2): %v", err)
+		}
+		if err := j2.Close(); err != nil {
+			t.Fatalf("Close(seg2): %v", err)
+		}
+
+		// Verify seg1 is indeed a fixed-WAL container on every platform, then
+		// optionally corrupt its second extent payload while keeping header + extent 0 intact.
+		f, err := os.OpenFile(seg1Path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(seg1): %v", err)
+		}
+		fixed, err := commitlog.HasFixedWALMagic(f)
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("HasFixedWALMagic(seg1): %v", err)
+		}
+		if !fixed {
+			_ = f.Close()
+			t.Fatalf("expected fixed WAL container for %s", seg1Path)
+		}
+		logicalSize, err := commitlog.LogicalFileSize(f)
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("LogicalFileSize(seg1): %v", err)
+		}
+		if corruptSeg1Tail {
+			// Flip bytes inside the second extent's payload (past extent 0) while
+			// keeping the 4096-byte container header and first extent intact.
+			off := int64(4096) + logicalSize - 16
+			var buf [8]byte
+			if _, err := f.ReadAt(buf[:], off); err != nil {
+				_ = f.Close()
+				t.Fatalf("ReadAt(seg1@%d): %v", off, err)
+			}
+			for i := range buf {
+				buf[i] ^= 0xff
+			}
+			if _, err := f.WriteAt(buf[:], off); err != nil {
+				_ = f.Close()
+				t.Fatalf("WriteAt(seg1@%d): %v", off, err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+
+		segments, err := listSegmentsInDirWithDeferCorruptCommandSize(walDir, true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		return segments, seg1Path
+	}
+
+	t.Run("mixed_durable_relaxed_fixed_wal_rejected", func(t *testing.T) {
+		segments, _ := setupTwoFixedSegments(t, commitlog.CommandDurabilityDurable, commitlog.CommandDurabilityRelaxed, true)
+		_, _, err := readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("mixed durable+relaxed fixed WAL err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("relaxed_then_torn_durable_fixed_wal_rejected", func(t *testing.T) {
+		segments, _ := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, commitlog.CommandDurabilityDurable, true)
+		_, _, err := readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("relaxed+torn-durable fixed WAL err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("pure_relaxed_fixed_wal_covered_tail_tolerated", func(t *testing.T) {
+		segments, seg1Path := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, commitlog.CommandDurabilityRelaxed, true)
+		_, repairs, err := readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if err != nil {
+			t.Fatalf("pure-relaxed covered fixed WAL err=%v, want nil", err)
+		}
+		if len(repairs) != 1 || repairs[0].Path != seg1Path || repairs[0].CompleteEnd != 0 {
+			t.Fatalf("repairs=%+v want [{Path:%s CompleteEnd:0}]", repairs, seg1Path)
+		}
+	})
+
+	t.Run("pure_relaxed_fixed_wal_uncovered_leading_lsn_rejected", func(t *testing.T) {
+		segments, _ := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, commitlog.CommandDurabilityRelaxed, true)
+		// appliedLSN=1 means seg2 firstLSN=3 > appliedLSN+1, so seg1 is NOT covered.
+		_, _, err := readCommandWALV2PhysicalFramesWithRepair(segments, 1, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("uncovered pure-relaxed fixed WAL err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+}

@@ -3,6 +3,7 @@ package objstore
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -3678,6 +3679,38 @@ func TestStageSnapshot_EncryptionKeyRing(t *testing.T) {
 			})
 		}
 
+		// File-backed keyring returning os.ErrNotExist (*os.PathError) must be
+		// treated as a permanent error (attempt count == 1, preserving os.ErrNotExist).
+		t.Run("enoent_from_keyring_not_retried", func(t *testing.T) {
+			attempts := 0
+			origHook := liveSnapshotStageAttemptHook
+			liveSnapshotStageAttemptHook = func(int) func() {
+				attempts++
+				return nil
+			}
+			defer func() { liveSnapshotStageAttemptHook = origHook }()
+
+			enoentKR := enoentTestKeyRing{
+				active: goodKR,
+				err:    &os.PathError{Op: "open", Path: "/nonexistent/key", Err: os.ErrNotExist},
+			}
+			badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+				StagingRoot:       stagingRoot,
+				LiveDB:            d,
+				EncryptionKeyRing: enoentKR,
+			})
+			if err == nil {
+				badCleanup()
+				t.Fatalf("expected failure with enoentTestKeyRing, got dir=%q", badDir)
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected error matching os.ErrNotExist, got %v", err)
+			}
+			if attempts != 1 {
+				t.Fatalf("expected keyring os.ErrNotExist to stop on attempt 1, got attempts=%d (err=%v)", attempts, err)
+			}
+		})
+
 		// Nil keyring without VerifySnapshot still fails closed with crypto.ErrMissingKeyRing.
 		if badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
 			StagingRoot: stagingRoot,
@@ -3839,4 +3872,17 @@ func TestStageSnapshot_EncryptionKeyRing(t *testing.T) {
 			t.Fatalf("expected errors.ErrUnsupported, got %v", err)
 		}
 	})
+}
+
+type enoentTestKeyRing struct {
+	active EncryptionKeyRing
+	err    error
+}
+
+func (k enoentTestKeyRing) ActiveKey() (uint32, cipher.AEAD) {
+	return k.active.ActiveKey()
+}
+
+func (k enoentTestKeyRing) KeyByID(uint32) (cipher.AEAD, error) {
+	return nil, k.err
 }

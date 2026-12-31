@@ -2,6 +2,7 @@ package objstore
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -2454,6 +2455,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			if errors.As(verifyErr, &cbErr) {
 				return "", nil, fmt.Errorf("objstore: verify live snapshot copy: %w", cbErr.err)
 			}
+			var krErr *stagingKeyRingError
+			if errors.As(verifyErr, &krErr) {
+				return "", nil, verifyErr
+			}
 			if errors.Is(verifyErr, errSnapshotStageDirChanged) || (!errors.Is(verifyErr, errUnfinishedIndexSwap) && !errors.Is(verifyErr, os.ErrNotExist)) {
 				return "", nil, verifyErr
 			}
@@ -2492,6 +2497,47 @@ func wrapSourceOpenErr(err error) error {
 
 type verifierCallbackError struct {
 	err error
+}
+
+type stagingKeyRingError struct {
+	err error
+}
+
+func (e *stagingKeyRingError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *stagingKeyRingError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+type stagingKeyRingWrapper struct {
+	inner EncryptionKeyRing
+}
+
+func wrapStagingKeyRing(kr EncryptionKeyRing) EncryptionKeyRing {
+	if kr == nil {
+		return nil
+	}
+	return stagingKeyRingWrapper{inner: kr}
+}
+
+func (w stagingKeyRingWrapper) ActiveKey() (uint32, cipher.AEAD) {
+	return w.inner.ActiveKey()
+}
+
+func (w stagingKeyRingWrapper) KeyByID(keyID uint32) (cipher.AEAD, error) {
+	aead, err := w.inner.KeyByID(keyID)
+	if err != nil {
+		return nil, &stagingKeyRingError{err: err}
+	}
+	return aead, nil
 }
 
 func (e *verifierCallbackError) Error() string { return e.err.Error() }
@@ -2590,7 +2636,7 @@ func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, staging
 		_, verifyErr := db.PrepareSnapshot(ctx, stageDir, db.SnapshotPolicy{
 			VerifyOnly:        true,
 			ReadOnlySource:    true,
-			EncryptionKeyRing: keyRing,
+			EncryptionKeyRing: wrapStagingKeyRing(keyRing),
 		})
 		rmLockErr := stageDirRoot.Remove(snapshotStageLockFileName)
 		if verifyErr != nil {

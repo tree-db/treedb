@@ -1818,9 +1818,10 @@ func TestSweepStaleSnapshotStageDirs_PreservesReapWrapperWhileOwnerLockBusyOrUnr
 	// preserve <reapDir> and <reapDir>.owner for the next sweep.
 	origRmLock := removeStageOwnerLockInRootFunc
 	unlinkErr := errors.New("lock unlink busy")
+	wantLockBase := filepath.Base(lockPath)
 	failOnce := true
 	removeStageOwnerLockInRootFunc = func(stagingRoot *os.Root, p string, lockBase string, info os.FileInfo) error {
-		if failOnce && p == lockPath {
+		if failOnce && lockBase == wantLockBase {
 			failOnce = false
 			return unlinkErr
 		}
@@ -2089,8 +2090,12 @@ func TestStageSnapshot_ExplicitRootWorksWhenTMPDIRMissing(t *testing.T) {
 		t.Fatalf("StageSnapshotDir with explicit root and missing TMPDIR: %v", err)
 	}
 	defer cleanup()
-	if !strings.HasPrefix(staged, stagingRoot+string(filepath.Separator)) {
-		t.Fatalf("expected staged path under %q, got %q", stagingRoot, staged)
+	wantStagingRoot := stagingRoot
+	if resolved, rerr := filepath.EvalSymlinks(stagingRoot); rerr == nil {
+		wantStagingRoot = resolved
+	}
+	if !strings.HasPrefix(staged, wantStagingRoot+string(filepath.Separator)) {
+		t.Fatalf("expected staged path under %q, got %q", wantStagingRoot, staged)
 	}
 	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
 		t.Fatalf("SweepStaleSnapshotStageDirs with explicit root and missing TMPDIR: %v", err)
@@ -2292,20 +2297,24 @@ func TestStageSnapshot_InitialLstatFailureCleansUpAllocatedStage(t *testing.T) {
 		origLstat := stageDirLstatFunc
 		injectedErr := errors.New("injected initial lstat error")
 		var replacedPath string
+		wantStagingRoot := stagingRoot
+		if resolved, rerr := filepath.EvalSymlinks(stagingRoot); rerr == nil {
+			wantStagingRoot = resolved
+		}
 		var renamedAside string
 		stageDirLstatFunc = func(path string) (os.FileInfo, error) {
 			switch mode {
 			case "wrapper_lstat_error":
-				if filepath.Dir(path) == stagingRoot && strings.HasPrefix(filepath.Base(path), snapshotStageDirPrefix) {
+				if filepath.Dir(path) == wantStagingRoot && strings.HasPrefix(filepath.Base(path), snapshotStageDirPrefix) {
 					return nil, injectedErr
 				}
 			case "wrapper_already_absent":
-				if filepath.Dir(path) == stagingRoot && strings.HasPrefix(filepath.Base(path), snapshotStageDirPrefix) {
+				if filepath.Dir(path) == wantStagingRoot && strings.HasPrefix(filepath.Base(path), snapshotStageDirPrefix) {
 					_ = os.RemoveAll(path)
 					return nil, os.ErrNotExist
 				}
 			case "wrapper_replaced_preserved":
-				if filepath.Dir(path) == stagingRoot && strings.HasPrefix(filepath.Base(path), snapshotStageDirPrefix) {
+				if filepath.Dir(path) == wantStagingRoot && strings.HasPrefix(filepath.Base(path), snapshotStageDirPrefix) {
 					replacedPath = path
 					renamedAside = path + ".aside"
 					if err := os.Rename(path, renamedAside); err != nil {
@@ -2320,7 +2329,7 @@ func TestStageSnapshot_InitialLstatFailureCleansUpAllocatedStage(t *testing.T) {
 					return nil, injectedErr
 				}
 			case "data_lstat_error":
-				if filepath.Base(path) == "data" && filepath.Dir(filepath.Dir(path)) == stagingRoot {
+				if filepath.Base(path) == "data" && filepath.Dir(filepath.Dir(path)) == wantStagingRoot {
 					return nil, injectedErr
 				}
 			}

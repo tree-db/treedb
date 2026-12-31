@@ -1227,6 +1227,31 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			}
 		}()
 
+		commitRawDocs := func(rawIDs, rawDocs [][]byte) error {
+			if len(rawDocs) == 0 {
+				return nil
+			}
+			_, commitErr := c.InsertBatchContext(workerCtx, rawIDs, rawDocs)
+			if commitErr != nil && normOpts.OnError == IngestFilesOnErrorIgnore &&
+				errors.Is(commitErr, ErrColumnDeclaredValueUnsupported) &&
+				docFormat != DocumentFormatBSON && docFormat != DocumentFormatTemplateV1 {
+				validIDs, validDocs, _, skipped := filterIngestJSONDocsDeclaredCoercion(c, rawIDs, rawDocs, true)
+				if skipped > 0 {
+					rowsSkipped.Add(skipped)
+					if len(validDocs) == 0 {
+						return nil
+					}
+					rawIDs, rawDocs = validIDs, validDocs
+					_, commitErr = c.InsertBatchContext(workerCtx, rawIDs, rawDocs)
+				}
+			}
+			if commitErr != nil {
+				return commitErr
+			}
+			rowsInserted.Add(int64(len(rawDocs)))
+			return nil
+		}
+
 		flushPendingRaw := func() error {
 			if len(pendingRawDocs) == 0 {
 				return nil
@@ -1234,18 +1259,17 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			if err := workerCtx.Err(); err != nil {
 				return err
 			}
-			if _, err := c.InsertBatchContext(workerCtx, pendingRawIDs, pendingRawDocs); err != nil {
-				return err
-			}
-			rowsInserted.Add(int64(len(pendingRawDocs)))
+			rawIDs, rawDocs := pendingRawIDs, pendingRawDocs
 			pendingRawIDs = nil
 			pendingRawDocs = nil
 			pendingRawBytes = 0
-			if pendingRawBudget > 0 {
-				budget.release(pendingRawBudget)
-				pendingRawBudget = 0
+			releasedBudget := pendingRawBudget
+			pendingRawBudget = 0
+			err := commitRawDocs(rawIDs, rawDocs)
+			if releasedBudget > 0 {
+				budget.release(releasedBudget)
 			}
-			return nil
+			return err
 		}
 
 		flushPendingRows := func() error {
@@ -1433,13 +1457,12 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			case ingestBatchRawDoc:
 				// Coalesce small raw batches across workers to avoid tiny commits.
 				if len(pendingRawDocs) == 0 && (len(batch.docs) >= normOpts.BatchSize || batch.bytes >= coalesceTargetBytes) {
-					_, commitErr := c.InsertBatchContext(workerCtx, batch.ids, batch.docs)
+					commitErr := commitRawDocs(batch.ids, batch.docs)
 					budget.release(batch.budgetBytes)
 					if commitErr != nil {
 						recordErr(commitErr)
 						continue
 					}
-					rowsInserted.Add(int64(len(batch.docs)))
 					continue
 				}
 				if len(pendingRawDocs) > 0 && (len(pendingRawDocs)+len(batch.docs) > normOpts.BatchSize || pendingRawBytes+batch.bytes > coalesceTargetBytes) {
@@ -2766,6 +2789,65 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 				ids, docs, batchBytes = validIDs, validDocs, validBytes
 			}
 		}
+		if errors.Is(err, ErrColumnDeclaredValueUnsupported) && w.opts.OnError == IngestFilesOnErrorIgnore {
+			if matErr := ensureDocsMaterialized(); matErr != nil {
+				return matErr
+			}
+			coercedIDs, coercedDocs, coercedBytes, coercionSkipped := filterIngestJSONDocsDeclaredCoercion(w.col, ids, docs, !trustedJSON)
+			if coercionSkipped > 0 {
+				w.rowsSkipped.Add(coercionSkipped)
+				if len(coercedDocs) == 0 {
+					return nil
+				}
+				prebuilt, err = w.col.prepareIngestColumnBatch(coercedIDs, coercedDocs, w.prebuildInnerWorkers)
+				if err == nil {
+					budgetTransferred = true
+					return w.sendBatch(ctx, ingestCommitBatch{
+						kind:        ingestBatchPrebuiltColumn,
+						prebuilt:    prebuilt,
+						bytes:       coercedBytes,
+						budgetBytes: budgetBytes,
+					})
+				}
+				ids, docs, batchBytes = coercedIDs, coercedDocs, coercedBytes
+			}
+			if errors.Is(err, ErrColumnDeclaredValueUnsupported) && len(docs) > 0 {
+				probeIDs := make([][]byte, 0, len(ids))
+				probeDocs := make([][]byte, 0, len(docs))
+				var probeBytes int64
+				var probeSkipped int64
+				for i := range docs {
+					pb1, err1 := w.col.prepareIngestColumnBatch(ids[i:i+1], docs[i:i+1], 1)
+					if pb1 != nil {
+						pb1.release()
+					}
+					if err1 != nil && errors.Is(err1, ErrColumnDeclaredValueUnsupported) {
+						probeSkipped++
+						continue
+					}
+					probeIDs = append(probeIDs, ids[i])
+					probeDocs = append(probeDocs, docs[i])
+					probeBytes += int64(len(ids[i]) + len(docs[i]))
+				}
+				if probeSkipped > 0 {
+					w.rowsSkipped.Add(probeSkipped)
+					if len(probeDocs) == 0 {
+						return nil
+					}
+					prebuilt, err = w.col.prepareIngestColumnBatch(probeIDs, probeDocs, w.prebuildInnerWorkers)
+					if err == nil {
+						budgetTransferred = true
+						return w.sendBatch(ctx, ingestCommitBatch{
+							kind:        ingestBatchPrebuiltColumn,
+							prebuilt:    prebuilt,
+							bytes:       probeBytes,
+							budgetBytes: budgetBytes,
+						})
+					}
+					ids, docs, batchBytes = probeIDs, probeDocs, probeBytes
+				}
+			}
+		}
 		if errors.Is(err, ErrPreparedInsertIneligible) {
 			w.preparedIneligible.Store(true)
 			if matErr := ensureDocsMaterialized(); matErr != nil {
@@ -2824,6 +2906,23 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		copy(exactDocs, docs)
 
 		prepared, err := w.col.PrepareInsertBatchOwned(exactIDs, exactDocs, w.opts.PreparedMaxOwnedBytes)
+		if err != nil && w.opts.OnError == IngestFilesOnErrorIgnore &&
+			errors.Is(err, ErrColumnDeclaredValueUnsupported) &&
+			w.docFormat != DocumentFormatBSON && w.docFormat != DocumentFormatTemplateV1 {
+			coercedIDs, coercedDocs, coercedBytes, coercionSkipped := filterIngestJSONDocsDeclaredCoercion(w.col, exactIDs, exactDocs, !trustedJSON)
+			if coercionSkipped > 0 {
+				w.rowsSkipped.Add(coercionSkipped)
+				if len(coercedDocs) == 0 {
+					return nil
+				}
+				exactIDs = make([][]byte, len(coercedIDs))
+				copy(exactIDs, coercedIDs)
+				exactDocs = make([][]byte, len(coercedDocs))
+				copy(exactDocs, coercedDocs)
+				batchBytes = coercedBytes
+				prepared, err = w.col.PrepareInsertBatchOwned(exactIDs, exactDocs, w.opts.PreparedMaxOwnedBytes)
+			}
+		}
 		if err == nil {
 			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
@@ -2865,6 +2964,46 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		bytes:       batchBytes,
 		budgetBytes: budgetBytes,
 	})
+}
+
+func filterIngestJSONDocsDeclaredCoercion(
+	col *Collection,
+	ids, docs [][]byte,
+	checkSyntax bool,
+) (validIDs, validDocs [][]byte, validBytes int64, skipped int64) {
+	if col == nil || len(docs) == 0 {
+		return ids, docs, 0, 0
+	}
+	meta := col.currentMeta()
+	cfg := meta.Options.ColumnStore
+	var hasDeclared bool
+	var declCfg ColumnStoreConfig
+	if cfg != nil && cfg.Enabled && len(cfg.Columns) > 0 {
+		hasDeclared = true
+		declCfg = *cfg
+	}
+	validIDs = make([][]byte, 0, len(ids))
+	validDocs = make([][]byte, 0, len(docs))
+	var scratchValues []columnDeclaredValue
+	if hasDeclared {
+		scratchValues = make([]columnDeclaredValue, len(declCfg.Columns))
+	}
+	for i, doc := range docs {
+		if len(doc) == 0 || doc[0] != '{' || (checkSyntax && !json.Valid(doc)) {
+			skipped++
+			continue
+		}
+		if hasDeclared {
+			if _, err := extractColumnDeclaredRowFromJSONExact(declCfg, i, ids[i], doc, scratchValues); err != nil {
+				skipped++
+				continue
+			}
+		}
+		validIDs = append(validIDs, ids[i])
+		validDocs = append(validDocs, doc)
+		validBytes += int64(len(ids[i]) + len(doc))
+	}
+	return validIDs, validDocs, validBytes, skipped
 }
 
 func (w *ingestWorkerState) processFile(ctx context.Context, path string) (int64, error) {

@@ -212,9 +212,16 @@ func TestTypedColumnPartSortKeyClickHouseLogicalOrder1948(t *testing.T) {
 func TestTypedColumnPartSortKeyRejectsNullable1948(t *testing.T) {
 	cfg := typedColumnSortKeyConfig1948([]ColumnSortKey{{Column: "kind"}})
 	setTypedColumnSortKeyColumnNullable1948(t, cfg, "kind", true)
-	_, err := normalizeColumnStoreConfig("events", cfg)
-	if err == nil || !strings.Contains(err.Error(), "null/default ordering is not defined") {
-		t.Fatalf("normalize nullable sort key err=%v want null/default ordering rejection", err)
+	normalized, err := normalizeColumnStoreConfig("events", cfg)
+	if err != nil {
+		t.Fatalf("normalize nullable sort key: %v", err)
+	}
+	sortKey, err := typedColumnPartPublicationSortKey(*normalized, columnStoreTypedColumnPartFields(*normalized))
+	if err != nil {
+		t.Fatalf("typedColumnPartPublicationSortKey(nullable): %v", err)
+	}
+	if len(sortKey) != 0 {
+		t.Fatalf("typed-column publication sort key=%+v want primary-id/compaction-order fallback for nullable sort key", sortKey)
 	}
 }
 

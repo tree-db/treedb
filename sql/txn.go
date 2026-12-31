@@ -10136,6 +10136,9 @@ func metaHasDeclaredColumn(meta collections.CollectionMeta, colName string) bool
 }
 
 func escapeRowFieldProjectorPathForMeta(meta collections.CollectionMeta, path string) string {
+	if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, path); ok {
+		return mappedPath
+	}
 	if strings.IndexByte(path, '\\') < 0 && strings.IndexByte(path, '.') < 0 {
 		return path
 	}

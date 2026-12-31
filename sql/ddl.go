@@ -1594,6 +1594,10 @@ func buildCreateTableMetaWithProfile(
 		}
 
 		// Validate declared columns & map SQL types fail-closed.
+		allowsColumnJSONPath := (engine == collections.EngineColumn &&
+			(cfg.DocumentFormat == "" || cfg.DocumentFormat == collections.DocumentFormatJSON || cfg.DocumentFormat == collections.DocumentFormatBSON)) ||
+			(engine == collections.EngineHybrid &&
+				(cfg.DocumentFormat == collections.DocumentFormatJSON || cfg.DocumentFormat == collections.DocumentFormatBSON))
 		mappedCols := make([]mappedSQLColumnType, len(stmt.Columns))
 		colIdxByName := make(map[string]int, len(stmt.Columns))
 		var (
@@ -1613,10 +1617,31 @@ func buildCreateTableMetaWithProfile(
 			if _, dup := colIdxByName[col.Name]; dup {
 				return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
 			}
+			if col.JSONPath != "" {
+				if !allowsColumnJSONPath {
+					return fmt.Errorf("treedb/sql: column %q PATH clause is only supported on ENGINE = column or ENGINE = hybrid with document_format = 'json' or 'bson'", col.Name)
+				}
+				if col.Name == "_id" {
+					return fmt.Errorf("treedb/sql: declared column %q cannot specify a PATH clause", col.Name)
+				}
+				if strings.ContainsRune(col.JSONPath, '\\') {
+					return fmt.Errorf("treedb/sql: column %q PATH %q cannot contain '\\' characters", col.Name, col.JSONPath)
+				}
+				if err := collections.ValidateIndexPath(col.JSONPath); err != nil {
+					return fmt.Errorf("treedb/sql: invalid PATH %q for column %q: %w", col.JSONPath, col.Name, err)
+				}
+				if col.JSONPath == "_id" || col.JSONPath == "_doc" || col.JSONPath == "_score" ||
+					strings.HasPrefix(col.JSONPath, "_id.") || strings.HasPrefix(col.JSONPath, "_doc.") || strings.HasPrefix(col.JSONPath, "_score.") {
+					return fmt.Errorf("treedb/sql: column %q PATH %q cannot reference reserved column or subtree", col.Name, col.JSONPath)
+				}
+			}
 			colIdxByName[col.Name] = i
-			mc, err := mapSQLColumnTypeWithMgr(mgr, col)
+			mc, _, isUserType, err := resolveSQLColumnTypeWithMgr(mgr, col)
 			if err != nil {
 				return err
+			}
+			if col.JSONPath != "" && isUserType {
+				return fmt.Errorf("treedb/sql: column %q with user-defined type %q cannot specify PATH %q", col.Name, col.TypeName, col.JSONPath)
 			}
 			if col.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
 				return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", col.Name, col.TypeName)
@@ -1638,6 +1663,33 @@ func buildCreateTableMetaWithProfile(
 				pkColName = col.Name
 			}
 			mappedCols[i] = mc
+		}
+
+		if allowsColumnJSONPath && len(stmt.Columns) > 0 {
+			effectivePathOwner := make(map[string]string, len(stmt.Columns))
+			effectivePaths := make([]string, 0, len(stmt.Columns))
+			for _, col := range stmt.Columns {
+				effPath := col.Name
+				if col.JSONPath != "" {
+					effPath = col.JSONPath
+				}
+				if prevCol, dup := effectivePathOwner[effPath]; dup {
+					return fmt.Errorf("treedb/sql: duplicate column JSON path %q between columns %q and %q in CREATE TABLE %q", effPath, prevCol, col.Name, stmt.Name)
+				}
+				for _, prevPath := range effectivePaths {
+					if strings.HasPrefix(effPath, prevPath+".") || strings.HasPrefix(prevPath, effPath+".") {
+						return fmt.Errorf("treedb/sql: conflicting ancestor/descendant column JSON paths %q and %q between columns %q and %q in CREATE TABLE %q",
+							prevPath, effPath, effectivePathOwner[prevPath], col.Name, stmt.Name)
+					}
+				}
+				effectivePathOwner[effPath] = col.Name
+				effectivePaths = append(effectivePaths, effPath)
+				if col.JSONPath != "" && col.JSONPath != col.Name {
+					if _, collides := colIdxByName[col.JSONPath]; collides {
+						return fmt.Errorf("treedb/sql: column %q PATH %q conflicts with declared column %q in CREATE TABLE %q", col.Name, col.JSONPath, col.JSONPath, stmt.Name)
+					}
+				}
+			}
 		}
 
 		if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && hasPrimaryKey && pkColName != "_id" {
@@ -1683,9 +1735,13 @@ func buildCreateTableMetaWithProfile(
 			if mc.isJSON {
 				return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: column %q of type %s cannot be stored in typed column storage", col.Name, col.TypeName)
 			}
+			colPath := col.Name
+			if col.JSONPath != "" {
+				colPath = col.JSONPath
+			}
 			out := collections.ColumnStoreColumn{
 				Name:         col.Name,
-				Path:         col.Name,
+				Path:         colPath,
 				ValueType:    mc.colType,
 				DeclaredType: declaredRowColumnType(col.TypeName, col.declaredType),
 				Nullable:     col.Nullable,
@@ -3107,8 +3163,13 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if _, exists := byName[name]; !exists {
 				order = append(order, name)
 			}
+			jsonPath := ""
+			if f.Path != "" && f.Path != name {
+				jsonPath = f.Path
+			}
 			byName[name] = ColumnDef{
 				Name:         name,
+				JSONPath:     jsonPath,
 				TypeName:     typeName,
 				declaredType: declaredType,
 				VectorDims:   f.VectorDims,
@@ -3132,8 +3193,13 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if _, exists := byName[c.Name]; !exists {
 				order = append(order, c.Name)
 			}
+			jsonPath := ""
+			if c.Path != "" && c.Path != c.Name {
+				jsonPath = c.Path
+			}
 			byName[c.Name] = ColumnDef{
 				Name:         c.Name,
+				JSONPath:     jsonPath,
 				TypeName:     typeName,
 				declaredType: declaredType,
 				VectorDims:   c.VectorDims,
@@ -5744,6 +5810,16 @@ func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.Collection
 	return execCreateIndexWithBarrierAndCheck(ctx, mgr, stmt, acquireBarrier, true)
 }
 
+func resolveIndexFieldForMeta(meta collections.CollectionMeta, rawCol string) string {
+	if meta.Options.RowSchema != nil || rawCol == "" {
+		return rawCol
+	}
+	if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, rawCol); ok {
+		return mappedPath
+	}
+	return rawCol
+}
+
 func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateIndexStmt, acquireBarrier, checkConstraintNames bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -5846,7 +5922,7 @@ func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.Co
 				dir = collections.IndexDirectionDescending
 			}
 			components[i] = collections.IndexComponent{
-				Field:     c.Column,
+				Field:     resolveIndexFieldForMeta(meta, c.Column),
 				Direction: dir,
 			}
 		}
@@ -5889,6 +5965,11 @@ func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.Co
 			if err != nil {
 				return fmt.Errorf("treedb/sql: CREATE INDEX WHERE predicate: %w", err)
 			}
+			if pf != nil && meta.Options.RowSchema == nil {
+				for i := range pf.Conditions {
+					pf.Conditions[i].Field = resolveIndexFieldForMeta(meta, pf.Conditions[i].Field)
+				}
+			}
 			def.PartialFilter = pf
 		}
 		if stmt.IfNotExists && metaHasIndexName(meta, stmt.Name) {
@@ -5911,7 +5992,7 @@ func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.Co
 			if c.Desc {
 				return fmt.Errorf("%w: TEXT index column %q cannot specify DESC", ErrSyntax, c.Column)
 			}
-			fields[i] = collections.TextIndexField{Field: c.Column, Weight: 1.0}
+			fields[i] = collections.TextIndexField{Field: resolveIndexFieldForMeta(meta, c.Column), Weight: 1.0}
 		}
 		def := collections.TextIndexDefinition{
 			Name:   stmt.Name,
@@ -5974,7 +6055,7 @@ func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.Co
 		}
 		def := collections.VectorIndexDefinition{
 			Name:   stmt.Name,
-			Field:  stmt.Columns[0].Column,
+			Field:  resolveIndexFieldForMeta(meta, stmt.Columns[0].Column),
 			Metric: collections.VectorMetricCosine,
 		}
 		hasDim := false
@@ -6420,6 +6501,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return err
 	}
 	colDef := stmt.Column
+	if colDef.JSONPath != "" {
+		return fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... PATH is not supported", ErrUnsupportedSQL)
+	}
 	if colDef.DefaultExpr != "" {
 		return fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... DEFAULT is not supported", ErrUnsupportedSQL)
 	}
@@ -9765,7 +9849,7 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 				dir = collections.IndexDirectionDescending
 			}
 			components[i] = collections.IndexComponent{
-				Field:     c.Column,
+				Field:     resolveIndexFieldForMeta(meta, c.Column),
 				Direction: dir,
 			}
 		}
@@ -9801,6 +9885,18 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 		if valueType == collections.IndexValueBSONOrderedV2 || len(components) > 1 || components[0].Direction == collections.IndexDirectionDescending {
 			def.Components = components
 		}
+		if stmt.Where != nil {
+			pf, err := compileSQLPartialIndexFilter(stmt.Where, stmt.Table, meta.Options.RowSchema, nil)
+			if err != nil {
+				return meta, false, fmt.Errorf("treedb/sql: CREATE INDEX WHERE predicate: %w", err)
+			}
+			if pf != nil && meta.Options.RowSchema == nil {
+				for i := range pf.Conditions {
+					pf.Conditions[i].Field = resolveIndexFieldForMeta(meta, pf.Conditions[i].Field)
+				}
+			}
+			def.PartialFilter = pf
+		}
 		if metaHasIndexName(meta, stmt.Name) {
 			if stmt.IfNotExists {
 				return meta, true, nil
@@ -9819,7 +9915,7 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 			if c.Desc {
 				return meta, false, fmt.Errorf("%w: TEXT index column %q cannot specify DESC", ErrSyntax, c.Column)
 			}
-			fields[i] = collections.TextIndexField{Field: c.Column, Weight: 1.0}
+			fields[i] = collections.TextIndexField{Field: resolveIndexFieldForMeta(meta, c.Column), Weight: 1.0}
 		}
 		def := collections.TextIndexDefinition{
 			Name:   stmt.Name,
@@ -9880,7 +9976,7 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 		}
 		def := collections.VectorIndexDefinition{
 			Name:   stmt.Name,
-			Field:  stmt.Columns[0].Column,
+			Field:  resolveIndexFieldForMeta(meta, stmt.Columns[0].Column),
 			Metric: collections.VectorMetricCosine,
 		}
 		hasDim := false

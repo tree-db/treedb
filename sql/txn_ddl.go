@@ -952,6 +952,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		return nil, err
 	}
 	colDef := stmt.Column
+	if colDef.JSONPath != "" {
+		return nil, fmt.Errorf("treedb/sql: ALTER TABLE %q ADD COLUMN %q does not support PATH %q", stmt.Table, colDef.Name, colDef.JSONPath)
+	}
 	if colDef.DefaultExpr != "" {
 		return nil, fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... DEFAULT is not supported", ErrUnsupportedSQL)
 	}

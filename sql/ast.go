@@ -348,6 +348,7 @@ type UniqueConstraintDef struct {
 // ColumnDef declares one typed column in a CREATE TABLE statement.
 type ColumnDef struct {
 	Name              string
+	JSONPath          string // optional dotted JSON/BSON source path from PATH '<json_path>'
 	TypeName          string // normalized uppercase SQL type name
 	declaredType      string // SQL type spelling with a retained modifier
 	foldName          bool   // unquoted identifier with a distinct folded spelling

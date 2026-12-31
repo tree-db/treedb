@@ -214,6 +214,9 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 	if oc == nil {
 		return onConflictTarget{}, nil
 	}
+	if metaHasCustomColumnJSONPath(meta) {
+		return onConflictTarget{}, fmt.Errorf("%w: ON CONFLICT is not yet supported on tables with custom column PATH mappings", ErrUnsupportedSQL)
+	}
 	var allUnique []uniqueIndexTarget
 	for _, idx := range meta.Indexes {
 		if !idx.Unique || idx.Name == "" {

@@ -660,8 +660,18 @@ func cowDeltaAdvanceFindSkip(delta []cowDeltaEntry, startIdx int, key []byte, sk
 	if skip <= 0 || len(key) < skip {
 		return cowDeltaAdvanceFindNoSkip(delta, startIdx, key)
 	}
+	// When key is at least 8 bytes and skip leaves fewer than 8 trailing bytes,
+	// back up skip to len(key)-8 (which is still <= the caller-guaranteed shared
+	// prefix) so every step compares all 8 trailing bytes in a single big-endian
+	// uint64 instruction with zero tail-length branching or Skip4 fallback.
+	if len(key) >= 8 && skip > len(key)-8 {
+		skip = len(key) - 8
+	}
 	rem := key[skip:]
-	if len(rem) >= 8 {
+	if len(rem) == 8 {
+		return cowDeltaAdvanceFindSkip8Exact(delta, startIdx, skip, rem)
+	}
+	if len(rem) > 8 {
 		return cowDeltaAdvanceFindSkip8(delta, startIdx, skip, rem)
 	}
 	if len(rem) >= 4 && bytesToStringZeroCopy {
@@ -880,6 +890,105 @@ func cowDeltaCmpSkip8(k string, skip int, rem []byte, remP8 uint64, remTail []by
 		return cowKeyCompareFast(k[skip+8:], remTail)
 	}
 	return cowKeyCompareFast(k[skip:], rem)
+}
+
+func cowDeltaCmpSkip8Exact(k string, skip, expectLen int, rem []byte, remP8 uint64) int {
+	if len(k) == expectLen {
+		ep8 := cowKeyPrefix8At(k, skip)
+		if ep8 < remP8 {
+			return -1
+		}
+		if ep8 > remP8 {
+			return 1
+		}
+		return 0
+	}
+	if len(k) > expectLen {
+		ep8 := cowKeyPrefix8At(k, skip)
+		if ep8 < remP8 {
+			return -1
+		}
+		return 1
+	}
+	return cowKeyCompareFast(k[skip:], rem)
+}
+
+func cowDeltaAdvanceFindSkip8Exact(delta []cowDeltaEntry, startIdx, skip int, rem []byte) (int, bool) {
+	n := len(delta)
+	remP8 := binary.BigEndian.Uint64(rem[:8])
+	expectLen := skip + 8
+	c := cowDeltaCmpSkip8Exact(delta[startIdx].key, skip, expectLen, rem, remP8)
+	if c >= 0 {
+		return startIdx, c == 0
+	}
+	lo := startIdx + 1
+	if lo >= n {
+		return n, false
+	}
+	c = cowDeltaCmpSkip8Exact(delta[lo].key, skip, expectLen, rem, remP8)
+	if c >= 0 {
+		return lo, c == 0
+	}
+	lo++
+	step := 1
+	hi := lo
+	for hi < n {
+		k := delta[hi].key
+		var ch int
+		if len(k) == expectLen {
+			ep8 := cowKeyPrefix8At(k, skip)
+			if ep8 < remP8 {
+				ch = -1
+			} else if ep8 > remP8 {
+				ch = 1
+			}
+		} else {
+			ch = cowDeltaCmpSkip8Exact(k, skip, expectLen, rem, remP8)
+		}
+		if ch >= 0 {
+			if ch == 0 {
+				return hi, true
+			}
+			if hi == lo {
+				return lo, false
+			}
+			break
+		}
+		lo = hi + 1
+		if lo >= n {
+			return n, false
+		}
+		if step >= (n-lo)>>1 {
+			hi = n
+			break
+		}
+		step <<= 1
+		hi = lo + step
+	}
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		k := delta[mid].key
+		if len(k) == expectLen {
+			ep8 := cowKeyPrefix8At(k, skip)
+			if ep8 < remP8 {
+				lo = mid + 1
+			} else if ep8 > remP8 {
+				hi = mid
+			} else {
+				return mid, true
+			}
+			continue
+		}
+		cm := cowDeltaCmpSkip8Exact(k, skip, expectLen, rem, remP8)
+		if cm < 0 {
+			lo = mid + 1
+		} else if cm > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
 }
 
 func cowDeltaAdvanceFindSkip8(delta []cowDeltaEntry, startIdx, skip int, rem []byte) (int, bool) {

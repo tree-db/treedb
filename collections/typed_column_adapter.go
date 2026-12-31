@@ -271,6 +271,7 @@ type typedColumnAdapterOptions struct {
 	SortKey                         []ColumnSortKey
 	AllowSchemaEvolution            bool
 	SchemaEvolutionConfig           *ColumnStoreConfig
+	IncludeRetainedLocator          bool
 }
 
 type typedColumnAdapterRow struct {
@@ -288,6 +289,10 @@ type typedColumnAdapterIndexedRowSource interface {
 	typedColumnAdapterRowSource
 	ValueIndex(column typedColumnAdapterColumn) (int, error)
 	ValueAt(rowIdx, valueIdx int) (columnDeclaredValue, bool, error)
+}
+
+type typedColumnAdapterRetainedLocatorRowSource interface {
+	RetainedLocator(rowIdx int) (uint64, error)
 }
 
 type typedColumnAdapterRowsSource []typedColumnAdapterRow
@@ -324,6 +329,17 @@ func (s typedColumnDeclaredRowSource) Len() int {
 
 func (s typedColumnDeclaredRowSource) PrimaryID(rowIdx int) int64 {
 	return int64(rowIdx)
+}
+
+func (s typedColumnDeclaredRowSource) RetainedLocator(rowIdx int) (uint64, error) {
+	if rowIdx < 0 || rowIdx >= len(s.rows) {
+		return 0, fmt.Errorf("row index=%d outside rows=%d", rowIdx, len(s.rows))
+	}
+	loc := s.rows[rowIdx].RetainedLocator
+	if _, _, err := unpackSemanticStreamV2Locator(loc); err != nil {
+		return 0, fmt.Errorf("row[%d]: %w", rowIdx, err)
+	}
+	return loc, nil
 }
 
 func (s typedColumnDeclaredRowSource) Value(rowIdx int, column typedColumnAdapterColumn) (columnDeclaredValue, bool, error) {
@@ -944,6 +960,24 @@ func typedColumnAdapterPrimaryIDDefinition(opts typedColumnAdapterOptions) typed
 	}
 }
 
+func typedColumnAdapterRetainedLocatorDefinition(opts typedColumnAdapterOptions) typedcolumn.ColumnDefinition {
+	compression := typedcolumn.CompressionNone
+	compressionSet := true
+	if opts.AutoCodec {
+		compressionSet = false
+	} else if opts.DefaultCompressionSet {
+		compression = opts.DefaultCompression
+	}
+	return typedcolumn.ColumnDefinition{
+		Name:           typedColumnAdapterRetainedLocatorColumn,
+		Type:           typedcolumn.ColumnTypeInt64,
+		Encoding:       typedcolumn.EncodingDeltaVarint,
+		Compression:    compression,
+		CompressionSet: compressionSet,
+		StatsDisabled:  true,
+	}
+}
+
 func typedColumnAdapterColumnsForFields(fields []TypedStorageField) ([]typedColumnAdapterColumn, error) {
 	return typedColumnAdapterColumnsForFieldsMapped(fields, nil)
 }
@@ -957,7 +991,12 @@ func typedColumnAdapterColumnsForFieldsWithOptions(fields []TypedStorageField, o
 
 func typedColumnAdapterColumnsForFieldsMapped(fields []TypedStorageField, opts *typedColumnAdapterOptions) ([]typedColumnAdapterColumn, error) {
 	columns := make([]typedColumnAdapterColumn, 0, len(fields))
-	seenColumns := map[string]struct{}{typedColumnAdapterPrimaryIDColumn: {}}
+	seenColumns := map[string]struct{}{
+		typedColumnAdapterPrimaryIDColumn: {},
+	}
+	if opts != nil && opts.IncludeRetainedLocator {
+		seenColumns[typedColumnAdapterRetainedLocatorColumn] = struct{}{}
+	}
 	seenNames := make(map[string]string, len(fields))
 	seenPaths := make(map[string]string, len(fields))
 	for _, field := range fields {
@@ -1169,6 +1208,9 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 
 	batchAllocStart := time.Now()
 	int64Cols := 1 // primaryIDs
+	if opts.IncludeRetainedLocator {
+		int64Cols++
+	}
 	nullableBoolCols := 0
 	float32VecCols := 0
 	totalFloat32VecElems := 0
@@ -1253,6 +1295,11 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 	}
 	primaryIDs := nextInt64Slice()
 	batch.Columns[typedColumnAdapterPrimaryIDColumn] = primaryIDs
+	var retainedLocatorCol []int64
+	if opts.IncludeRetainedLocator {
+		retainedLocatorCol = nextInt64Slice()
+		batch.Columns[typedColumnAdapterRetainedLocatorColumn] = retainedLocatorCol
+	}
 	for _, column := range columns {
 		switch column.Definition.Type {
 		case typedcolumn.ColumnTypeFloat32:
@@ -1368,6 +1415,19 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 	}
 	metrics.BatchAllocation += time.Since(batchAllocStart)
 	batchFillStart := time.Now()
+	if opts.IncludeRetainedLocator && rowCount > 0 {
+		locatorSource, ok := rowSource.(typedColumnAdapterRetainedLocatorRowSource)
+		if !ok {
+			return nil, errors.New("collections: typed-column adapter row source does not provide implicit retained locators")
+		}
+		for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
+			loc, locErr := locatorSource.RetainedLocator(rowIdx)
+			if locErr != nil {
+				return nil, fmt.Errorf("collections: typed-column adapter row %d retained locator: %w", rowIdx, locErr)
+			}
+			retainedLocatorCol[rowIdx] = int64(loc)
+		}
+	}
 	if declaredSource, ok := rowSource.(typedColumnDeclaredRowSource); ok {
 		if err := fillTypedColumnAdapterBatchFromDeclaredRows(&batch, primaryIDs, columns, valueIndexes, stringDictionaryStates, declaredSource); err != nil {
 			return nil, err
@@ -1911,6 +1971,15 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 			}
 		}
 	}
+	if opts.IncludeRetainedLocator && !opts.Int64EncodingSet {
+		for i := range partOpts.Columns {
+			if partOpts.Columns[i].Name == typedColumnAdapterRetainedLocatorColumn &&
+				partOpts.Columns[i].Type == typedcolumn.ColumnTypeInt64 {
+				partOpts.Columns[i].Encoding = 0
+				break
+			}
+		}
+	}
 	part, err := typedcolumn.BuildColumnPart(opts.PartID, partOpts, batch)
 	if err != nil {
 		return nil, err
@@ -1943,10 +2012,17 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 // Shared metadata-only producer options let admission use the actual codec
 // policy without building a second batch or encoding with a fabricated LSN.
 func typedColumnAdapterPartOptions(opts typedColumnAdapterOptions, columns []typedColumnAdapterColumn) (typedcolumn.Options, error) {
-	defs := make([]typedcolumn.ColumnDefinition, 0, len(columns)+1)
+	extraCols := 1
+	if opts.IncludeRetainedLocator {
+		extraCols++
+	}
+	defs := make([]typedcolumn.ColumnDefinition, 0, len(columns)+extraCols)
 	defs = append(defs, typedColumnAdapterPrimaryIDDefinition(opts))
 	for _, column := range columns {
 		defs = append(defs, column.Definition)
+	}
+	if opts.IncludeRetainedLocator {
+		defs = append(defs, typedColumnAdapterRetainedLocatorDefinition(opts))
 	}
 	rowsPerGranule := opts.RowsPerGranule
 	if rowsPerGranule == 0 {
@@ -2114,7 +2190,7 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 		}
 		return nil, err
 	}
-	if err := validateTypedColumnAdapterImageSchemaWithEvolution(part, columns, opts.SchemaVersion, opts.AllowSchemaEvolution, opts.SchemaEvolutionConfig); err != nil {
+	if err := validateTypedColumnAdapterImageSchemaWithEvolutionAndRetainedLocator(part, columns, opts.SchemaVersion, opts.AllowSchemaEvolution, opts.SchemaEvolutionConfig, opts.IncludeRetainedLocator); err != nil {
 		if prepareDiagnostics != nil {
 			prepareDiagnostics.AdapterNanos += time.Since(phaseStart).Nanoseconds()
 		}
@@ -2379,6 +2455,10 @@ func typedColumnAdapterRequiresExactStoredEncoding(field TypedStorageField) bool
 }
 
 func validateTypedColumnAdapterImageSchema(part *typedcolumn.ColumnPart, columns []typedColumnAdapterColumn, schemaVersion uint32) error {
+	return validateTypedColumnAdapterImageSchemaWithRetainedLocator(part, columns, schemaVersion, false)
+}
+
+func validateTypedColumnAdapterImageSchemaWithRetainedLocator(part *typedcolumn.ColumnPart, columns []typedColumnAdapterColumn, schemaVersion uint32, requireRetainedLocator bool) error {
 	if part == nil {
 		return errors.New("collections: typed-column adapter nil image part")
 	}
@@ -2392,10 +2472,34 @@ func validateTypedColumnAdapterImageSchema(part *typedcolumn.ColumnPart, columns
 	if err := validateTypedColumnProductionPrimaryColumnLayout(primary); err != nil {
 		return fmt.Errorf("collections: typed-column adapter image primary-id validation failed: %w", err)
 	}
-	expected := make(map[string]struct{}, len(columns)+1)
+	expected := make(map[string]struct{}, len(columns)+2)
 	expected[typedColumnAdapterPrimaryIDColumn] = struct{}{}
+	userHasRetainedLocatorName := false
 	for _, column := range columns {
+		if column.Definition.Name == typedColumnAdapterRetainedLocatorColumn {
+			userHasRetainedLocatorName = true
+		}
 		expected[column.Definition.Name] = struct{}{}
+	}
+	if requireRetainedLocator {
+		if userHasRetainedLocatorName {
+			return fmt.Errorf("collections: typed-column adapter image user column collides with reserved retained-locator column %q", typedColumnAdapterRetainedLocatorColumn)
+		}
+		locCol, hasLoc := part.Columns[typedColumnAdapterRetainedLocatorColumn]
+		if !hasLoc {
+			return fmt.Errorf("collections: typed-column adapter image missing retained-locator column %q", typedColumnAdapterRetainedLocatorColumn)
+		}
+		if err := validateTypedColumnProductionRetainedLocatorColumnLayout(locCol); err != nil {
+			return fmt.Errorf("collections: typed-column adapter image retained-locator validation failed: %w", err)
+		}
+		expected[typedColumnAdapterRetainedLocatorColumn] = struct{}{}
+	} else if !userHasRetainedLocatorName {
+		if locCol, hasLoc := part.Columns[typedColumnAdapterRetainedLocatorColumn]; hasLoc {
+			if err := validateTypedColumnProductionRetainedLocatorColumnLayout(locCol); err != nil {
+				return fmt.Errorf("collections: typed-column adapter image retained-locator validation failed: %w", err)
+			}
+			expected[typedColumnAdapterRetainedLocatorColumn] = struct{}{}
+		}
 	}
 	for name := range part.Columns {
 		if _, ok := expected[name]; !ok {
@@ -2421,8 +2525,12 @@ func validateTypedColumnAdapterImageSchema(part *typedcolumn.ColumnPart, columns
 }
 
 func validateTypedColumnAdapterImageSchemaWithEvolution(part *typedcolumn.ColumnPart, columns []typedColumnAdapterColumn, schemaVersion uint32, allowEvolution bool, cfg *ColumnStoreConfig) error {
+	return validateTypedColumnAdapterImageSchemaWithEvolutionAndRetainedLocator(part, columns, schemaVersion, allowEvolution, cfg, false)
+}
+
+func validateTypedColumnAdapterImageSchemaWithEvolutionAndRetainedLocator(part *typedcolumn.ColumnPart, columns []typedColumnAdapterColumn, schemaVersion uint32, allowEvolution bool, cfg *ColumnStoreConfig, requireRetainedLocator bool) error {
 	if part == nil || schemaVersion == 0 || part.Descriptor.SchemaVersion == schemaVersion || !allowEvolution || cfg == nil {
-		return validateTypedColumnAdapterImageSchema(part, columns, schemaVersion)
+		return validateTypedColumnAdapterImageSchemaWithRetainedLocator(part, columns, schemaVersion, requireRetainedLocator)
 	}
 	prefixes := typedColumnPrefixSchemaVersionsForConfig(*cfg)
 	for _, prefix := range prefixes {
@@ -2432,9 +2540,9 @@ func validateTypedColumnAdapterImageSchemaWithEvolution(part *typedcolumn.Column
 		if prefix.TypedColumnCount > len(columns) {
 			continue
 		}
-		return validateTypedColumnAdapterImageSchema(part, columns[:prefix.TypedColumnCount], prefix.SchemaVersion)
+		return validateTypedColumnAdapterImageSchemaWithRetainedLocator(part, columns[:prefix.TypedColumnCount], prefix.SchemaVersion, requireRetainedLocator)
 	}
-	return validateTypedColumnAdapterImageSchema(part, columns, schemaVersion)
+	return validateTypedColumnAdapterImageSchemaWithRetainedLocator(part, columns, schemaVersion, requireRetainedLocator)
 }
 
 func typedColumnAdapterImageSchemaVersion(raw []byte) (uint32, error) {

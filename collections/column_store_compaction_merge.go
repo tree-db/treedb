@@ -392,11 +392,14 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForStateWithBlocked(sta
 	if err != nil {
 		return nil, nil, false, err
 	}
-	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols)+1)
+	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols)+2)
 	for _, col := range targetCols {
 		wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
 	}
 	wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedColumnAdapterPrimaryIDDefinition(adapterOpts).Compression
+	if adapterOpts.IncludeRetainedLocator {
+		wantCompressionByCol[typedColumnAdapterRetainedLocatorColumn] = typedColumnAdapterRetainedLocatorDefinition(adapterOpts).Compression
+	}
 	typedPartRefByGen := make(map[uint64]ColumnAssetRef)
 	for _, rec := range state.records {
 		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
@@ -608,11 +611,14 @@ func (c *Collection) typedColumnPartNeedsConcreteRecompress(
 	if err != nil {
 		return false, err
 	}
-	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols)+1)
+	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols)+2)
 	for _, col := range targetCols {
 		wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
 	}
 	wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedColumnAdapterPrimaryIDDefinition(adapterOpts).Compression
+	if adapterOpts.IncludeRetainedLocator {
+		wantCompressionByCol[typedColumnAdapterRetainedLocatorColumn] = typedColumnAdapterRetainedLocatorDefinition(adapterOpts).Compression
+	}
 	var ref ColumnAssetRef
 	found := false
 	for _, rec := range state.records {
@@ -779,10 +785,14 @@ func (c *Collection) loadInsertOnlyTypedCompactPart(
 	if err != nil {
 		return fmt.Errorf("collections: typed-column reconstruction read generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
 	}
+	// TreeDB is pre-alpha; omit-PK retained-non-column parts MUST carry the
+	// implicit __treedb_retained_locator column (fail closed if absent rather
+	// than synthesizing empty locators and silently dropping undeclared fields).
 	part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
-		Fields:          fields,
-		SchemaVersion:   uint32(state.cfg.SchemaHash),
-		DictionaryModes: dictModes,
+		Fields:                 fields,
+		SchemaVersion:          uint32(state.cfg.SchemaHash),
+		DictionaryModes:        dictModes,
+		IncludeRetainedLocator: columnStoreUsesImplicitRetainedLocator(state.cfg),
 	}, raw)
 	if err != nil {
 		return fmt.Errorf("collections: typed-column reconstruction decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
@@ -1336,6 +1346,18 @@ func (c *Collection) materializeInsertOnlySingleAssetRows(
 				}
 			}
 
+			if len(compactPart.retainedLocators) == compactPart.rows && compactPart.rows >= meta.RowCount {
+				if compactPart.hasRowByPrimaryID {
+					for i := 0; i < meta.RowCount; i++ {
+						assetRows[i].RetainedLocator = compactPart.retainedLocators[compactPart.rowByPrimaryID[i]]
+					}
+				} else {
+					for i := 0; i < meta.RowCount; i++ {
+						assetRows[i].RetainedLocator = compactPart.retainedLocators[i]
+					}
+				}
+			}
+
 			if numCols > 0 {
 				// Seal any partially-used tail slab from an earlier fallback asset
 				// before appending full fast-path slabs.
@@ -1469,9 +1491,14 @@ func (c *Collection) materializeInsertOnlySingleAssetRows(
 				}
 				rowVals = dst
 			}
+			var retainedLocator uint64
+			if hasTypedOwners && len(compactPart.retainedLocators) == compactPart.rows {
+				retainedLocator = compactPart.retainedLocators[partRow]
+			}
 			assetRows = append(assetRows, columnDeclaredRow{
-				ID:     rowID,
-				Values: rowVals,
+				ID:              rowID,
+				Values:          rowVals,
+				RetainedLocator: retainedLocator,
 			})
 			return nil
 		},
@@ -1696,6 +1723,7 @@ type globalSortTypedPartCol struct {
 type globalSortTypedPartBuffer struct {
 	rows              int
 	primaryIDs        []int64
+	retainedLocators  []uint64
 	rowByPrimaryID    []int
 	hasRowByPrimaryID bool
 	columns           []globalSortTypedPartCol
@@ -1722,6 +1750,7 @@ type globalSortTypedPartBuffer struct {
 func (d *globalSortTypedPartBuffer) resetRefs() {
 	d.rows = 0
 	d.primaryIDs = nil
+	d.retainedLocators = d.retainedLocators[:0]
 	d.hasRowByPrimaryID = false
 	for i := range d.columns {
 		c := &d.columns[i]
@@ -1926,9 +1955,16 @@ func (d *globalSortTypedPartBuffer) decodeFromPart(part *typedColumnAdapterPart)
 	}
 
 	if d.scanDst == nil {
-		d.scanDst = make(map[string][]int64, numCols+1)
+		d.scanDst = make(map[string][]int64, numCols+2)
 	}
 	d.denseNames = append(d.denseNames[:0], typedColumnAdapterPrimaryIDColumn)
+	hasRetainedLocator := part.Options.IncludeRetainedLocator
+	if hasRetainedLocator {
+		if _, ok := part.Part.Columns[typedColumnAdapterRetainedLocatorColumn]; !ok {
+			return fmt.Errorf("collections: typed-column adapter missing retained-locator column %q", typedColumnAdapterRetainedLocatorColumn)
+		}
+		d.denseNames = append(d.denseNames, typedColumnAdapterRetainedLocatorColumn)
+	}
 	d.denseColIndices = d.denseColIndices[:0]
 
 	for i, col := range part.Columns {
@@ -2279,6 +2315,22 @@ func (d *globalSortTypedPartBuffer) decodeFromPart(part *typedColumnAdapterPart)
 	}
 	d.rows = rows
 	d.primaryIDs = ids
+	if hasRetainedLocator {
+		rawLocs := scan.Columns[typedColumnAdapterRetainedLocatorColumn]
+		if len(rawLocs) != rows {
+			return fmt.Errorf("collections: typed-column adapter retained_locator rows=%d want %d", len(rawLocs), rows)
+		}
+		if cap(d.retainedLocators) < rows {
+			d.retainedLocators = make([]uint64, rows)
+		} else {
+			d.retainedLocators = d.retainedLocators[:rows]
+		}
+		for i, v := range rawLocs {
+			d.retainedLocators[i] = uint64(v)
+		}
+	} else {
+		d.retainedLocators = d.retainedLocators[:0]
+	}
 
 	identity := true
 	for row, id := range ids {
@@ -2346,10 +2398,14 @@ func (c *Collection) loadInsertOnlyPointerFreePart(
 	if err != nil {
 		return fmt.Errorf("collections: typed-column reconstruction read generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
 	}
+	// TreeDB is pre-alpha; omit-PK retained-non-column parts MUST carry the
+	// implicit __treedb_retained_locator column (fail closed if absent rather
+	// than synthesizing empty locators and silently dropping undeclared fields).
 	part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
-		Fields:          fields,
-		SchemaVersion:   uint32(state.cfg.SchemaHash),
-		DictionaryModes: dictModes,
+		Fields:                 fields,
+		SchemaVersion:          uint32(state.cfg.SchemaHash),
+		DictionaryModes:        dictModes,
+		IncludeRetainedLocator: columnStoreUsesImplicitRetainedLocator(state.cfg),
 	}, raw)
 	if err != nil {
 		return fmt.Errorf("collections: typed-column reconstruction decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
@@ -2918,6 +2974,22 @@ func appendPointerFreePartToCompactBucket(
 				}
 			}
 		}
+	}
+	if len(partBuf.retainedLocators) > 0 {
+		if len(bucket.retainedLocators) != baseRows {
+			return fmt.Errorf("collections: insert-only merge bucket retained_locator len=%d want %d", len(bucket.retainedLocators), baseRows)
+		}
+		bucket.retainedLocators = slices.Grow(bucket.retainedLocators, rowCount)[:baseRows+rowCount]
+		dstLocs := bucket.retainedLocators[baseRows:]
+		if identity {
+			copy(dstLocs, partBuf.retainedLocators[:rowCount])
+		} else {
+			for i := 0; i < rowCount; i++ {
+				dstLocs[i] = partBuf.retainedLocators[rowMap[i]]
+			}
+		}
+	} else if len(bucket.retainedLocators) > 0 {
+		return fmt.Errorf("collections: insert-only merge missing retained locators in source part (bucket already has %d)", len(bucket.retainedLocators))
 	}
 	bucket.rows += rowCount
 	return nil

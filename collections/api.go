@@ -34595,17 +34595,19 @@ func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte)
 // collection is exhausted, or fn returns false. The returned boolean is true
 // only when additional documents were present beyond the maxDocuments limit.
 type scanRLSContext struct {
-	ctx            context.Context
-	maxDocuments   int
-	explicitBypass bool
-	emitted        int
-	truncated      bool
-	p              Principal
-	policy         RLSPolicy
-	bypass         bool
-	docFormat      DocumentFormat
-	mat            *StoredDocumentJSONMaterializer
-	rlsScratch     []byte
+	ctx                  context.Context
+	maxDocuments         int
+	explicitBypass       bool
+	countDeniedTowardMax bool
+	beforeRLSCheck       func() error
+	emitted              int
+	truncated            bool
+	p                    Principal
+	policy               RLSPolicy
+	bypass               bool
+	docFormat            DocumentFormat
+	mat                  *StoredDocumentJSONMaterializer
+	rlsScratch           []byte
 }
 
 func (c *Collection) ScanDocumentsFunc(maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
@@ -34665,6 +34667,21 @@ func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, ma
 
 func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked, allowRequiresRLS bool, rlsCtx *scanRLSContext) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		if len(afterID) == 0 && columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
+			if fn == nil {
+				return false, errors.New("collections: scan callback is nil")
+			}
+			var scanCtx context.Context = context.Background()
+			if rlsCtx != nil && rlsCtx.ctx != nil {
+				scanCtx = rlsCtx.ctx
+			}
+			return c.scanOmitPKRetainedDocumentsRangeWithFlushState(scanCtx, PrimaryKeyRangeScanOptions{}, maxDocuments, func(rec BorrowedDocumentRecord) (bool, error) {
+				return fn(DocumentRecord{
+					ID:       bytes.Clone(rec.ID),
+					Document: bytes.Clone(rec.Document),
+				})
+			}, allowRequiresRLS, rlsCtx, admissionLocked, vectorMutationLocked)
+		}
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {

@@ -92,6 +92,7 @@ type typedColumnCompactColumn struct {
 type typedColumnCompactPart struct {
 	rows              int
 	primaryIDs        []int64
+	retainedLocators  []uint64
 	rowByPrimaryID    []int
 	hasRowByPrimaryID bool
 	columns           []typedColumnCompactColumn
@@ -101,6 +102,7 @@ type typedColumnCompactPart struct {
 func (d *typedColumnCompactPart) resetRefs() {
 	d.rows = 0
 	d.primaryIDs = nil
+	d.retainedLocators = d.retainedLocators[:0]
 	d.hasRowByPrimaryID = false
 	for i := range d.columns {
 		c := &d.columns[i]
@@ -123,6 +125,25 @@ func (d *typedColumnCompactPart) decodeFromPart(part *typedColumnAdapterPart, bo
 	rows := len(ids)
 	d.rows = rows
 	d.primaryIDs = ids
+	if part.Options.IncludeRetainedLocator {
+		rawLocs, locErr := part.scanInt64ColumnValues(typedColumnAdapterRetainedLocatorColumn)
+		if locErr != nil {
+			return locErr
+		}
+		if len(rawLocs) != rows {
+			return fmt.Errorf("collections: typed-column adapter retained_locator rows=%d want %d", len(rawLocs), rows)
+		}
+		if cap(d.retainedLocators) < rows {
+			d.retainedLocators = make([]uint64, rows)
+		} else {
+			d.retainedLocators = d.retainedLocators[:rows]
+		}
+		for i, v := range rawLocs {
+			d.retainedLocators[i] = uint64(v)
+		}
+	} else {
+		d.retainedLocators = d.retainedLocators[:0]
+	}
 
 	identity := true
 	for row, id := range ids {

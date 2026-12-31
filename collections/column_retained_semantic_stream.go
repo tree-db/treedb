@@ -1338,11 +1338,13 @@ func encodeColumnRetainedSemanticStreamV1EmptyRawBlock(rows int) []byte {
 }
 
 func prepareColumnRetainedSemanticStreamV1EmptyBlocksWithPreDecoded(
+	cfg ColumnStoreConfig,
 	ids [][]byte,
 	localScratch bool,
 	alloc columnRetainedSemanticStreamBlockIDAllocator,
 	opts columnRetainedSemanticStreamV1PrepareOptions,
 ) (columnRetainedPayloadStorageDocuments, error) {
+	populateImplicitLocator := columnStoreUsesImplicitRetainedLocator(cfg)
 	rowCount := len(ids)
 	out := columnRetainedPayloadStorageDocuments{
 		documents:          make([][]byte, rowCount),
@@ -1387,9 +1389,11 @@ func prepareColumnRetainedSemanticStreamV1EmptyBlocksWithPreDecoded(
 		}
 		var blockKey []byte
 		var locatorArena []byte
+		var blockID uint64
 		if firstBlockID != 0 {
+			blockID = firstBlockID + uint64(blockIdx)
 			blockKey = make([]byte, columnRetainedSemanticStreamV2BlockKeySize)
-			binary.BigEndian.PutUint64(blockKey, firstBlockID+uint64(blockIdx))
+			binary.BigEndian.PutUint64(blockKey, blockID)
 			locatorArena = make([]byte, 0, columnRetainedSemanticStreamV2LocatorBlockArenaCapacity(rows))
 		} else {
 			sum := sha256.Sum256(block)
@@ -1400,6 +1404,14 @@ func prepareColumnRetainedSemanticStreamV1EmptyBlocksWithPreDecoded(
 			locStart := len(locatorArena)
 			locatorArena = appendColumnRetainedSemanticStreamV1Locator(locatorArena, blockKey, uint64(row))
 			out.documents[start+row] = locatorArena[locStart:len(locatorArena):len(locatorArena)]
+			if populateImplicitLocator && blockID != 0 && len(out.declaredRows) == rowCount {
+				packed, packErr := packSemanticStreamV2Locator(blockID, uint64(row))
+				if packErr != nil {
+					resetCollectionRunTable(blockTable)
+					return columnRetainedPayloadStorageDocuments{}, packErr
+				}
+				out.declaredRows[start+row].RetainedLocator = packed
+			}
 		}
 		if localScratch {
 			blockTable.(*memtable.AppendOnly).SetEntryBorrowValue(blockKey, block, page.ValuePtr{}, 0)
@@ -1419,7 +1431,7 @@ func prepareColumnRetainedSemanticStreamV1EmptyBlocksWithPreDecoded(
 func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionOptions(cfg ColumnStoreConfig, ids, documents [][]byte, maxOwnedBytes int64, localScratch bool, maxWorkers int, alloc columnRetainedSemanticStreamBlockIDAllocator, opts columnRetainedSemanticStreamV1PrepareOptions) (columnRetainedPayloadStorageDocuments, error) {
 	hasPreDecoded := len(opts.preDecodedDeclaredRows) > 0 && len(opts.preDecodedDeclaredRows) == len(ids)
 	if hasPreDecoded && opts.allProjectedDeclared && maxOwnedBytes == 0 {
-		return prepareColumnRetainedSemanticStreamV1EmptyBlocksWithPreDecoded(ids, localScratch, alloc, opts)
+		return prepareColumnRetainedSemanticStreamV1EmptyBlocksWithPreDecoded(cfg, ids, localScratch, alloc, opts)
 	}
 	blockBudgets, err := columnRetainedSemanticStreamV1BlockBudgets(ids, documents, maxOwnedBytes, localScratch)
 	if err != nil {
@@ -1575,15 +1587,30 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionOpt
 	}
 	tableStart := time.Now()
 	blockTable := newCollectionRunTable(blockCount)
+	populateImplicitLocator := columnStoreUsesImplicitRetainedLocator(cfg)
 	for blockIdx := range preparedBlocks {
 		prepared := preparedBlocks[blockIdx]
 		out.declaredStringBackingBytes += prepared.declaredStringBackingBytes
+		var blockID uint64
+		if firstBlockID != 0 {
+			blockID = firstBlockID + uint64(blockIdx)
+		}
 		if perm == nil {
 			copy(out.documents[prepared.start:prepared.start+prepared.rows], prepared.locators)
 			if len(prepared.declared) > 0 {
 				copy(out.declaredRows[prepared.start:prepared.start+prepared.rows], prepared.declared)
 				if len(prepared.declaredValues) > 0 {
 					out.declaredValueSlabs = append(out.declaredValueSlabs, prepared.declaredValues)
+				}
+			}
+			if populateImplicitLocator && blockID != 0 && out.declaredRowsReady && len(out.declaredRows) == len(documents) {
+				for r := 0; r < prepared.rows; r++ {
+					packed, packErr := packSemanticStreamV2Locator(blockID, uint64(r))
+					if packErr != nil {
+						resetCollectionRunTable(blockTable)
+						return columnRetainedPayloadStorageDocuments{}, packErr
+					}
+					out.declaredRows[prepared.start+r].RetainedLocator = packed
 				}
 			}
 		} else {
@@ -1596,6 +1623,16 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionOpt
 				}
 				if len(prepared.declaredValues) > 0 {
 					out.declaredValueSlabs = append(out.declaredValueSlabs, prepared.declaredValues)
+				}
+			}
+			if populateImplicitLocator && blockID != 0 && out.declaredRowsReady && len(out.declaredRows) == len(documents) {
+				for r := 0; r < prepared.rows; r++ {
+					packed, packErr := packSemanticStreamV2Locator(blockID, uint64(r))
+					if packErr != nil {
+						resetCollectionRunTable(blockTable)
+						return columnRetainedPayloadStorageDocuments{}, packErr
+					}
+					out.declaredRows[perm[prepared.start+r]].RetainedLocator = packed
 				}
 			}
 		}

@@ -2101,6 +2101,7 @@ type compactSortBucket struct {
 	declaredStrCopyBytesValid bool
 	idArena                   []byte
 	idOffsets                 []uint32
+	retainedLocators          []uint64
 	cols                      []compactBucketColumn
 	colByPath                 map[string]int
 	colByName                 map[string]int
@@ -2164,7 +2165,7 @@ func (b *compactSortBucket) capacityBytes() int64 {
 	if b == nil {
 		return 0
 	}
-	total := int64(cap(b.idArena)) + int64(cap(b.idOffsets))*4
+	total := int64(cap(b.idArena)) + int64(cap(b.idOffsets))*4 + int64(cap(b.retainedLocators))*8
 	for i := range b.cols {
 		total += b.cols[i].capacityBytes()
 	}
@@ -2268,6 +2269,7 @@ func (b *compactSortBucket) reset(maxRetainBytes int64) {
 	b.declaredStrCopyBytesValid = true
 	b.idArena = b.idArena[:0]
 	b.idOffsets = append(b.idOffsets[:0], 0)
+	b.retainedLocators = b.retainedLocators[:0]
 	for i := range b.cols {
 		b.cols[i].reset(false)
 		if b.cols[i].spec.ValueType == ColumnStoreValueString {
@@ -2349,10 +2351,21 @@ func (b *compactSortBucket) trimRetainedCapacity(curCap, maxRetainBytes int64) {
 			bytes:  int64(cap(b.idOffsets)) * 4,
 		})
 	}
+	if cap(b.retainedLocators) > 0 {
+		candidates = append(candidates, compactBucketTrimCandidate{
+			colIdx: -2,
+			bytes:  int64(cap(b.retainedLocators)) * 8,
+		})
+	}
 	sortCompactBucketTrimCandidatesDesc(candidates)
 	for _, c := range candidates {
 		if curCap <= maxRetainBytes {
 			return
+		}
+		if c.colIdx == -2 {
+			curCap -= int64(cap(b.retainedLocators)) * 8
+			b.retainedLocators = nil
+			continue
 		}
 		if c.colIdx < 0 {
 			before := int64(cap(b.idOffsets)) * 4
@@ -2390,10 +2403,11 @@ func (b *compactSortBucket) idAt(rowIdx int) []byte {
 // and a typedColumnAdapterIndexedRowSource (for typed_column_part building)
 // with zero []columnDeclaredRow slab allocations.
 type compactBucketRowView struct {
-	bucket      *compactSortBucket
-	order       []uint32 // nil => identity 0..bucket.rows-1
-	rowAssetIdx []int    // indices into bucket.cols for TypedStorageOwnerRowAsset columns
-	rowValBuf   []columnDeclaredValue
+	bucket                       *compactSortBucket
+	order                        []uint32 // nil => identity 0..bucket.rows-1
+	rowAssetIdx                  []int    // indices into bucket.cols for TypedStorageOwnerRowAsset columns
+	rowValBuf                    []columnDeclaredValue
+	implicitEmptyRetainedLocator bool
 }
 
 func (v *compactBucketRowView) Len() int {
@@ -2414,8 +2428,14 @@ func (v *compactBucketRowView) rawRow(i int) int {
 func (v *compactBucketRowView) Row(i int) (columnDeclaredRow, error) {
 	r := v.rawRow(i)
 	id := v.bucket.idAt(r)
+	var retainedLocator uint64
+	if len(v.bucket.retainedLocators) == v.bucket.rows && r < len(v.bucket.retainedLocators) {
+		retainedLocator = v.bucket.retainedLocators[r]
+	} else if v.implicitEmptyRetainedLocator {
+		retainedLocator = semanticStreamPackedLocatorEmptyObject
+	}
 	if len(v.rowAssetIdx) == 0 {
-		return columnDeclaredRow{ID: id}, nil
+		return columnDeclaredRow{ID: id, RetainedLocator: retainedLocator}, nil
 	}
 	if len(v.rowValBuf) != len(v.rowAssetIdx) {
 		v.rowValBuf = make([]columnDeclaredValue, len(v.rowAssetIdx))
@@ -2423,12 +2443,28 @@ func (v *compactBucketRowView) Row(i int) (columnDeclaredRow, error) {
 	for dstIdx, colIdx := range v.rowAssetIdx {
 		v.rowValBuf[dstIdx] = v.bucket.cols[colIdx].valueAt(r)
 	}
-	return columnDeclaredRow{ID: id, Values: v.rowValBuf}, nil
+	return columnDeclaredRow{ID: id, Values: v.rowValBuf, RetainedLocator: retainedLocator}, nil
 }
 
 // PrimaryID implements typedColumnAdapterRowSource.
 func (v *compactBucketRowView) PrimaryID(i int) int64 {
 	return int64(i)
+}
+
+// RetainedLocator implements typedColumnAdapterRetainedLocatorRowSource.
+func (v *compactBucketRowView) RetainedLocator(i int) (uint64, error) {
+	if v.implicitEmptyRetainedLocator && len(v.bucket.retainedLocators) == 0 {
+		return semanticStreamPackedLocatorEmptyObject, nil
+	}
+	r := v.rawRow(i)
+	if len(v.bucket.retainedLocators) != v.bucket.rows || r < 0 || r >= len(v.bucket.retainedLocators) {
+		return 0, fmt.Errorf("collections: global sort-merge bucket missing retained locator for row %d (locators=%d rows=%d)", r, len(v.bucket.retainedLocators), v.bucket.rows)
+	}
+	loc := v.bucket.retainedLocators[r]
+	if _, _, err := unpackSemanticStreamV2Locator(loc); err != nil {
+		return 0, fmt.Errorf("collections: global sort-merge bucket row %d: %w", r, err)
+	}
+	return loc, nil
 }
 
 // ValueIndex implements typedColumnAdapterIndexedRowSource.
@@ -2497,19 +2533,33 @@ func (v *compactBucketRowView) materializeDeclaredRows() ([]columnDeclaredRow, [
 				copy(idSlab[idPos:], srcID)
 				id := idSlab[idPos : idPos+len(srcID) : idPos+len(srcID)]
 				idPos += len(srcID)
+				var retainedLocator uint64
+				if len(v.bucket.retainedLocators) == v.bucket.rows {
+					retainedLocator = v.bucket.retainedLocators[r]
+				} else if v.implicitEmptyRetainedLocator {
+					retainedLocator = semanticStreamPackedLocatorEmptyObject
+				}
 				rows[i] = columnDeclaredRow{
-					ID:     id,
-					Values: vals,
+					ID:              id,
+					Values:          vals,
+					RetainedLocator: retainedLocator,
 				}
 			}
 		}
 	} else {
 		for i := 0; i < n; i++ {
-			srcID := v.bucket.idAt(v.rawRow(i))
+			r := v.rawRow(i)
+			srcID := v.bucket.idAt(r)
 			copy(idSlab[idPos:], srcID)
 			id := idSlab[idPos : idPos+len(srcID) : idPos+len(srcID)]
 			idPos += len(srcID)
-			rows[i] = columnDeclaredRow{ID: id}
+			var retainedLocator uint64
+			if len(v.bucket.retainedLocators) == v.bucket.rows {
+				retainedLocator = v.bucket.retainedLocators[r]
+			} else if v.implicitEmptyRetainedLocator {
+				retainedLocator = semanticStreamPackedLocatorEmptyObject
+			}
+			rows[i] = columnDeclaredRow{ID: id, RetainedLocator: retainedLocator}
 		}
 	}
 	return rows, slabs
@@ -4704,6 +4754,17 @@ func encodeGlobalSortSpillChunkAt(
 			dst = encodeDeclaredValueBinary(dst, dv)
 		}
 	}
+	if partBuf != nil && len(partBuf.retainedLocators) > 0 {
+		dst = slices.Grow(dst, 1+n*8)
+		dst = append(dst, globalSortSpillRetainedLocatorTag)
+		base := len(dst)
+		dst = dst[:base+n*8]
+		out := dst[base:]
+		locs := partBuf.retainedLocators
+		for i, ref := range refs {
+			binary.LittleEndian.PutUint64(out[i*8:], locs[ref.partRow])
+		}
+	}
 	return dst, nil
 }
 
@@ -5337,6 +5398,32 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 			}
 		}
 	}
+	if r.pos < len(r.data) {
+		tag, err := r.readByte()
+		if err != nil {
+			return err
+		}
+		if tag != globalSortSpillRetainedLocatorTag {
+			return fmt.Errorf("collections: corrupt global sort spill trailing tag 0x%02x", tag)
+		}
+		rawLocs, err := r.readBytes(n * 8)
+		if err != nil {
+			return err
+		}
+		if r.pos != len(r.data) {
+			return fmt.Errorf("collections: trailing %d bytes after retained locators in global sort spill chunk", len(r.data)-r.pos)
+		}
+		if len(bucket.retainedLocators) != baseRows {
+			return fmt.Errorf("collections: global sort spill retained_locator len=%d want %d", len(bucket.retainedLocators), baseRows)
+		}
+		bucket.retainedLocators = slices.Grow(bucket.retainedLocators, n)[:baseRows+n]
+		dstLocs := bucket.retainedLocators[baseRows:]
+		for i := 0; i < n; i++ {
+			dstLocs[i] = binary.LittleEndian.Uint64(rawLocs[i*8:])
+		}
+	} else if len(bucket.retainedLocators) > 0 {
+		return fmt.Errorf("collections: global sort spill chunk missing retained locators (bucket already has %d)", len(bucket.retainedLocators))
+	}
 	bucket.rows += n
 	bucket.recomputeEstimatedBytes()
 	return nil
@@ -5579,7 +5666,7 @@ func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 	if b == nil {
 		return 0
 	}
-	total := int64(len(b.idArena)) + int64(len(b.idOffsets))*4
+	total := int64(len(b.idArena)) + int64(len(b.idOffsets))*4 + int64(len(b.retainedLocators))*8
 	for i := range b.cols {
 		c := &b.cols[i]
 		total += int64(len(c.flags))
@@ -5735,6 +5822,15 @@ func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) er
 			b.declaredStrCopyBytes = saturatingAddInt64(b.declaredStrCopyBytes, int64(len(sBytes)))
 			dstCol.codes = append(dstCol.codes, code)
 		}
+	}
+	if len(src.retainedLocators) > 0 {
+		if len(b.retainedLocators) != baseRows {
+			return fmt.Errorf("collections: global sort-merge bucket retained_locator len=%d want %d", len(b.retainedLocators), baseRows)
+		}
+		b.retainedLocators = append(b.retainedLocators, src.retainedLocators[rowIdx])
+		b.approxBytes += 8
+	} else if len(b.retainedLocators) > 0 {
+		return fmt.Errorf("collections: global sort-merge source bucket missing retained locators (dst has %d)", len(b.retainedLocators))
 	}
 	b.rows++
 	return nil
@@ -6494,6 +6590,17 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 			dst = encodeDeclaredValueBinary(dst, col.valueAt(int(r)))
 		}
 	}
+	if len(bucket.retainedLocators) > 0 {
+		dst = slices.Grow(dst, 1+n*8)
+		dst = append(dst, globalSortSpillRetainedLocatorTag)
+		base := len(dst)
+		dst = dst[:base+n*8]
+		out := dst[base:]
+		locs := bucket.retainedLocators
+		for i, r := range order {
+			binary.LittleEndian.PutUint64(out[i*8:], locs[r])
+		}
+	}
 	return dst
 }
 
@@ -6527,6 +6634,10 @@ func buildCompactBucketPreflightPlan(bucket *compactSortBucket) compactBucketPre
 	}
 	if bucket == nil {
 		return plan
+	}
+	if len(bucket.retainedLocators) > 0 {
+		plan.baseHeaderBytes += 1
+		plan.fixedPerRowBytes += 8
 	}
 	for ci := range bucket.cols {
 		col := &bucket.cols[ci]
@@ -7966,6 +8077,9 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 	if batchScratch == nil {
 		int64Cols = 1 // primaryIDs
 	}
+	if adapterOpts.IncludeRetainedLocator {
+		int64Cols++
+	}
 	nullableBoolCols := 0
 	for i, column := range columns {
 		col := &bucket.cols[valueIndexes[i]]
@@ -8052,7 +8166,7 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 	var prepared typedColumnAdapterPreparedBatch
 	batch := &prepared.Batch
 	batch.Rows = rowCount
-	batch.Columns = make(map[string][]int64, len(columns)+1)
+	batch.Columns = make(map[string][]int64, len(columns)+2)
 	batch.Nulls = make(map[string][]bool, nullableCount)
 	batch.Defaults = make(map[string][]bool, nullableCount)
 
@@ -8085,6 +8199,39 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 		batch.Columns[typedColumnAdapterPrimaryIDColumn] = primaryIDs
 		for i := 0; i < rowCount; i++ {
 			primaryIDs[i] = int64(i)
+		}
+	}
+	if adapterOpts.IncludeRetainedLocator {
+		retainedLocatorsCol := nextInt64Slice()
+		batch.Columns[typedColumnAdapterRetainedLocatorColumn] = retainedLocatorsCol
+		if rowCount > 0 {
+			if view.implicitEmptyRetainedLocator && len(bucket.retainedLocators) == 0 {
+				for i := 0; i < rowCount; i++ {
+					retainedLocatorsCol[i] = int64(semanticStreamPackedLocatorEmptyObject)
+				}
+			} else {
+				if len(bucket.retainedLocators) != bucket.rows {
+					return nil, false, fmt.Errorf("collections: global sort-merge bucket retained_locator len=%d want %d", len(bucket.retainedLocators), bucket.rows)
+				}
+				srcLocs := bucket.retainedLocators
+				if order == nil {
+					for i := 0; i < rowCount; i++ {
+						loc := srcLocs[i]
+						if _, _, locErr := unpackSemanticStreamV2Locator(loc); locErr != nil {
+							return nil, false, fmt.Errorf("collections: global sort-merge row %d retained locator: %w", i, locErr)
+						}
+						retainedLocatorsCol[i] = int64(loc)
+					}
+				} else {
+					for i, r := range order {
+						loc := srcLocs[r]
+						if _, _, locErr := unpackSemanticStreamV2Locator(loc); locErr != nil {
+							return nil, false, fmt.Errorf("collections: global sort-merge row %d retained locator: %w", i, locErr)
+						}
+						retainedLocatorsCol[i] = int64(loc)
+					}
+				}
+			}
 		}
 	}
 
@@ -11612,6 +11759,10 @@ func buildScatterSpillPreflightPlan(
 	plan := scatterSpillPreflightPlan{
 		baseHeaderBytes: 4, // uint32 row count
 	}
+	if partBuf != nil && len(partBuf.retainedLocators) > 0 {
+		plan.baseHeaderBytes += 1
+		plan.fixedPerRowBytes += 8
+	}
 	if partIDs != nil {
 		if partIDs.isDenseRange {
 			plan.fixedPerRowBytes += 9
@@ -12498,6 +12649,20 @@ func appendGlobalSortRefsToCompactBucket(
 		}
 	}
 
+	if partBuf != nil && len(partBuf.retainedLocators) > 0 {
+		if len(bucket.retainedLocators) != baseRows {
+			return fmt.Errorf("collections: global sort-merge in-mem bucket retained_locator len=%d want %d", len(bucket.retainedLocators), baseRows)
+		}
+		bucket.retainedLocators = slices.Grow(bucket.retainedLocators, n)[:baseRows+n]
+		dstLocs := bucket.retainedLocators[baseRows:]
+		srcLocs := partBuf.retainedLocators
+		for i, ref := range refs {
+			dstLocs[i] = srcLocs[ref.partRow]
+		}
+	} else if len(bucket.retainedLocators) > 0 {
+		return fmt.Errorf("collections: global sort-merge in-mem source part missing retained locators (bucket already has %d)", len(bucket.retainedLocators))
+	}
+
 	bucket.rows += n
 	return nil
 }
@@ -12947,7 +13112,12 @@ func estimateGlobalSortTypedPartBufferBytes(partBuf *globalSortTypedPartBuffer) 
 	if partBuf == nil {
 		return 0
 	}
-	total := int64(cap(partBuf.primaryIDs))*8 + int64(cap(partBuf.rowByPrimaryID))*8
+	total := int64(cap(partBuf.primaryIDs))*8 +
+		int64(cap(partBuf.rowByPrimaryID))*8 +
+		int64(cap(partBuf.retainedLocators))*8
+	if locScan, ok := partBuf.scanDst[typedColumnAdapterRetainedLocatorColumn]; ok {
+		total += int64(cap(locScan)) * 8
+	}
 	for i := range partBuf.columns {
 		c := &partBuf.columns[i]
 		total += int64(cap(c.i64)) * 8

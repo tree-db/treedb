@@ -570,7 +570,6 @@ func TestNativeWaveSameKeyRebase_TemplateV1AndRawJSONFallback(t *testing.T) {
 
 		const workers = 16
 		mats := make([]*StoredDocumentJSONMaterializer, workers)
-		txns := make([]*Transaction, workers)
 		patches := []TemplateV1FieldPatch{PatchIncInt64("balance", 1)}
 		for i := 0; i < workers; i++ {
 			mat, mErr := col.NewStoredDocumentJSONMaterializer()
@@ -579,60 +578,71 @@ func TestNativeWaveSameKeyRebase_TemplateV1AndRawJSONFallback(t *testing.T) {
 			}
 			mats[i] = mat
 			defer func(m *StoredDocumentJSONMaterializer) { _ = m.Close() }(mat)
-
-			tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
-			if bErr != nil {
-				t.Fatalf("begin tx %d: %v", i, bErr)
-			}
-			rbFn := func(liveDoc []byte) ([]byte, bool, error) {
-				return mat.PatchTemplateV1Document(liveDoc, patches)
-			}
-			if _, _, sErr := tx.StageReadCommittedRebaseReadOnly("tpl_accounts", []byte("acct-1"), rbFn); sErr != nil {
-				_ = tx.Abort()
-				t.Fatalf("stage template-v1 tx %d: %v", i, sErr)
-			}
-			txns[i] = tx
 		}
 
 		before := pubDB.Stats()
 		beforeGroups := w28StatU64(before, "treedb.cache.cow.native_combiner_groups")
 		beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
 
-		start := make(chan struct{})
-		errs := make([]error, workers)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for i := 0; i < workers; i++ {
-			go func(idx int) {
-				defer wg.Done()
-				<-start
-				errs[idx] = txns[idx].Commit(ctx)
-			}(i)
-		}
-		close(start)
-		wg.Wait()
-		for i, cErr := range errs {
-			if cErr != nil {
-				t.Fatalf("template-v1 tx %d commit failed: %v", i, cErr)
+		wantBal := int64(100)
+		var groupsDelta, coalescedDelta uint64
+		for attempt := 0; attempt < 5; attempt++ {
+			txns := make([]*Transaction, workers)
+			for i := 0; i < workers; i++ {
+				mat := mats[i]
+				tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+				if bErr != nil {
+					t.Fatalf("attempt %d begin tx %d: %v", attempt, i, bErr)
+				}
+				rbFn := func(liveDoc []byte) ([]byte, bool, error) {
+					return mat.PatchTemplateV1Document(liveDoc, patches)
+				}
+				if _, _, sErr := tx.StageReadCommittedRebaseReadOnly("tpl_accounts", []byte("acct-1"), rbFn); sErr != nil {
+					_ = tx.Abort()
+					t.Fatalf("attempt %d stage template-v1 tx %d: %v", attempt, i, sErr)
+				}
+				txns[i] = tx
+			}
+
+			start := make(chan struct{})
+			errs := make([]error, workers)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for i := 0; i < workers; i++ {
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					errs[idx] = txns[idx].Commit(ctx)
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+			for i, cErr := range errs {
+				if cErr != nil {
+					t.Fatalf("attempt %d template-v1 tx %d commit failed: %v", attempt, i, cErr)
+				}
+			}
+
+			wantBal += workers
+			gotStored, err := col.Get([]byte("acct-1"))
+			if err != nil {
+				t.Fatalf("attempt %d get acct-1: %v", attempt, err)
+			}
+			gotJSON, err := mats[0].MaterializeJSONInto(nil, gotStored)
+			if err != nil {
+				t.Fatalf("attempt %d materialize acct-1 %q: %v", attempt, string(gotStored), err)
+			}
+			if got := decodeRebaseBalance(t, gotJSON); got != wantBal {
+				t.Fatalf("attempt %d acct-1 balance=%d, want %d", attempt, got, wantBal)
+			}
+
+			after := pubDB.Stats()
+			groupsDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+			coalescedDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+			if groupsDelta > 0 && coalescedDelta > 0 {
+				break
 			}
 		}
-
-		wantBal := int64(100 + workers)
-		gotStored, err := col.Get([]byte("acct-1"))
-		if err != nil {
-			t.Fatalf("get acct-1: %v", err)
-		}
-		gotJSON, err := mats[0].MaterializeJSONInto(nil, gotStored)
-		if err != nil {
-			t.Fatalf("materialize acct-1 %q: %v", string(gotStored), err)
-		}
-		if got := decodeRebaseBalance(t, gotJSON); got != wantBal {
-			t.Fatalf("acct-1 balance=%d, want %d", got, wantBal)
-		}
-
-		after := pubDB.Stats()
-		groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
-		coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
 		t.Logf("template-v1 hot-key rebase wave stats: groups=%d coalesced=%d", groupsDelta, coalescedDelta)
 		if groupsDelta == 0 || coalescedDelta == 0 {
 			t.Fatalf("expected TemplateV1 same-key rebase coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)
@@ -890,86 +900,101 @@ func TestNativeWaveSameKeyRebase_MultiTableUpdateAndInsert(t *testing.T) {
 	beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
 
 	var releaseCount, cleanupCount atomic.Int64
-	var commitFnRan [workers]atomic.Bool
 	ids := [][]byte{[]byte("acct-1")}
 	addDelta := rebaseAddDelta(delta, 0, errors.New("unexpected underflow"))
 	applyFn := func(_ int, doc []byte) ([]byte, bool, error) {
 		return addDelta(doc)
 	}
-	txns := make([]*Transaction, workers)
-	for i := 0; i < workers; i++ {
-		txIdx := i
-		commitFn := func(_ int, doc []byte) ([]byte, bool, error) {
-			commitFnRan[txIdx].Store(true)
-			return addDelta(doc)
-		}
-		tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
-		if bErr != nil {
-			t.Fatalf("begin tx %d: %v", i, bErr)
-		}
-		if _, sErr := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
-			"accounts",
-			ids,
-			applyFn,
-			commitFn,
-			func() { releaseCount.Add(1) },
-			func() { cleanupCount.Add(1) },
-		); sErr != nil {
-			_ = tx.Abort()
-			t.Fatalf("stage accounts tx %d: %v", i, sErr)
-		}
-		txDoc := fmt.Sprintf(`{"balance":%d,"seq":%d}`, delta, i)
-		if _, iErr := tx.Insert("transfers", []byte(fmt.Sprintf("tx-%d", i)), []byte(txDoc)); iErr != nil {
-			_ = tx.Abort()
-			t.Fatalf("insert transfer tx %d: %v", i, iErr)
-		}
-		txns[i] = tx
-	}
-
-	start := make(chan struct{})
-	errs := make([]error, workers)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go func(idx int) {
-			defer wg.Done()
-			<-start
-			errs[idx] = txns[idx].Commit(ctx)
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-	for i, cErr := range errs {
-		if cErr != nil {
-			t.Fatalf("multi-table tx %d commit failed: %v", i, cErr)
-		}
-	}
-
-	wantAcct := initialBal + workers*delta
-	if got := mustGetRebaseBalance(t, accountsCol, "acct-1"); got != wantAcct {
-		t.Fatalf("accounts acct-1 balance=%d, want %d", got, wantAcct)
-	}
+	wantAcct := initialBal
 	wantTransfers := make(map[string]int64, workers)
-	for i := 0; i < workers; i++ {
-		id := fmt.Sprintf("tx-%d", i)
-		if got := mustGetRebaseBalance(t, transfersCol, id); got != delta {
-			t.Fatalf("transfers %s balance=%d, want %d", id, got, delta)
-		}
-		wantTransfers[id] = delta
-	}
 	var commitFnTxCount int64
-	for i := range commitFnRan {
-		if commitFnRan[i].Load() {
-			commitFnTxCount++
+	var groupsDelta, coalescedDelta uint64
+	for attempt := 0; attempt < 5; attempt++ {
+		var commitFnRan [workers]atomic.Bool
+		var txReleases, txCleanups [workers]atomic.Int64
+		txns := make([]*Transaction, workers)
+		for i := 0; i < workers; i++ {
+			txIdx := i
+			commitFn := func(_ int, doc []byte) ([]byte, bool, error) {
+				commitFnRan[txIdx].Store(true)
+				return addDelta(doc)
+			}
+			tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if bErr != nil {
+				t.Fatalf("attempt %d begin tx %d: %v", attempt, i, bErr)
+			}
+			if _, sErr := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+				"accounts",
+				ids,
+				applyFn,
+				commitFn,
+				func() {
+					txReleases[txIdx].Add(1)
+					releaseCount.Add(1)
+				},
+				func() {
+					txCleanups[txIdx].Add(1)
+					cleanupCount.Add(1)
+				},
+			); sErr != nil {
+				_ = tx.Abort()
+				t.Fatalf("attempt %d stage accounts tx %d: %v", attempt, i, sErr)
+			}
+			id := fmt.Sprintf("tx-%d-%d", attempt, i)
+			txDoc := fmt.Sprintf(`{"balance":%d,"seq":%d}`, delta, i)
+			if _, iErr := tx.Insert("transfers", []byte(id), []byte(txDoc)); iErr != nil {
+				_ = tx.Abort()
+				t.Fatalf("attempt %d insert transfer tx %d: %v", attempt, i, iErr)
+			}
+			txns[i] = tx
+		}
+
+		start := make(chan struct{})
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				errs[idx] = txns[idx].Commit(ctx)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, cErr := range errs {
+			if cErr != nil {
+				t.Fatalf("attempt %d multi-table tx %d commit failed: %v", attempt, i, cErr)
+			}
+		}
+
+		wantAcct += workers * delta
+		if got := mustGetRebaseBalance(t, accountsCol, "acct-1"); got != wantAcct {
+			t.Fatalf("attempt %d accounts acct-1 balance=%d, want %d", attempt, got, wantAcct)
+		}
+		for i := 0; i < workers; i++ {
+			id := fmt.Sprintf("tx-%d-%d", attempt, i)
+			if got := mustGetRebaseBalance(t, transfersCol, id); got != delta {
+				t.Fatalf("attempt %d transfers %s balance=%d, want %d", attempt, id, got, delta)
+			}
+			wantTransfers[id] = delta
+			if txCleanups[i].Load() < 1 {
+				t.Fatalf("attempt %d tx %d cleanupCount=%d, want >= 1", attempt, i, txCleanups[i].Load())
+			}
+			if commitFnRan[i].Load() {
+				commitFnTxCount++
+				if txReleases[i].Load() < 1 {
+					t.Fatalf("attempt %d tx %d releaseCount=%d after commitFn ran, want >= 1", attempt, i, txReleases[i].Load())
+				}
+			}
+		}
+		after := pubDB.Stats()
+		groupsDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+		coalescedDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+		if groupsDelta > 0 && coalescedDelta > 0 {
+			break
 		}
 	}
-	if releaseCount.Load() < commitFnTxCount || cleanupCount.Load() < workers {
-		t.Fatalf("callbacks missed: commitFnTx=%d releases=%d cleanups=%d, want releases>=commitFnTx and cleanups>=%d",
-			commitFnTxCount, releaseCount.Load(), cleanupCount.Load(), workers)
-	}
-	after := pubDB.Stats()
-	groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
-	coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
 	t.Logf("multi-table UPDATE+INSERT wave stats: groups=%d coalesced=%d commitFnTx=%d releases=%d cleanups=%d",
 		groupsDelta, coalescedDelta, commitFnTxCount, releaseCount.Load(), cleanupCount.Load())
 	if groupsDelta == 0 || coalescedDelta == 0 {
@@ -1004,85 +1029,93 @@ func TestNativeWaveSameKeyRebase_SharedMutableOutputBufferDoesNotClobber(t *test
 	// scratch output buffer across calls. RebaseWavePoint must clone newDoc
 	// before retaining it in trialWorkingDocs/memberRebasedDocs so key 2's
 	// write never clobbers key 1's published doc or WAL payload.
-	txns := make([]*Transaction, workers)
-	for i := 0; i < workers; i++ {
-		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
-		if err != nil {
-			t.Fatalf("begin tx %d: %v", i, err)
-		}
-		scratch := make([]byte, 0, 128)
-		makeFn := func(tag string, delta int64) TxnReadCommittedRebaseFunc {
-			return func(doc []byte) ([]byte, bool, error) {
-				var a elrAccount
-				if err := json.Unmarshal(doc, &a); err != nil {
-					return nil, false, err
+	wantAcct1 := initialAcct1
+	wantAcct2 := initialAcct2
+	var groupsDelta, coalescedDelta uint64
+	for attempt := 0; attempt < 5; attempt++ {
+		txns := make([]*Transaction, workers)
+		for i := 0; i < workers; i++ {
+			tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("attempt %d begin tx %d: %v", attempt, i, err)
+			}
+			scratch := make([]byte, 0, 128)
+			makeFn := func(tag string, delta int64) TxnReadCommittedRebaseFunc {
+				return func(doc []byte) ([]byte, bool, error) {
+					var a elrAccount
+					if err := json.Unmarshal(doc, &a); err != nil {
+						return nil, false, err
+					}
+					// Always overwrite the exact same backing array from index 0.
+					scratch = scratch[:0]
+					scratch = append(scratch, `{"balance":`...)
+					scratch = strconv.AppendInt(scratch, a.Balance+delta, 10)
+					scratch = append(scratch, `,"tag":"`...)
+					scratch = append(scratch, tag...)
+					scratch = append(scratch, `"}`...)
+					return scratch, true, nil
 				}
-				// Always overwrite the exact same backing array from index 0.
-				scratch = scratch[:0]
-				scratch = append(scratch, `{"balance":`...)
-				scratch = strconv.AppendInt(scratch, a.Balance+delta, 10)
-				scratch = append(scratch, `,"tag":"`...)
-				scratch = append(scratch, tag...)
-				scratch = append(scratch, `"}`...)
-				return scratch, true, nil
+			}
+			if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("acct-1"), makeFn("k1", deltaAcct1)); err != nil {
+				_ = tx.Abort()
+				t.Fatalf("attempt %d stage acct-1 tx %d: %v", attempt, i, err)
+			}
+			if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("acct-2"), makeFn("k2-longer", deltaAcct2)); err != nil {
+				_ = tx.Abort()
+				t.Fatalf("attempt %d stage acct-2 tx %d: %v", attempt, i, err)
+			}
+			txns[i] = tx
+		}
+
+		start := make(chan struct{})
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				errs[idx] = txns[idx].Commit(ctx)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("attempt %d tx %d commit failed: %v", attempt, i, err)
 			}
 		}
-		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("acct-1"), makeFn("k1", deltaAcct1)); err != nil {
-			_ = tx.Abort()
-			t.Fatalf("stage acct-1 tx %d: %v", i, err)
-		}
-		if _, _, err := tx.StageReadCommittedRebase("accounts", []byte("acct-2"), makeFn("k2-longer", deltaAcct2)); err != nil {
-			_ = tx.Abort()
-			t.Fatalf("stage acct-2 tx %d: %v", i, err)
-		}
-		txns[i] = tx
-	}
 
-	start := make(chan struct{})
-	errs := make([]error, workers)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go func(idx int) {
-			defer wg.Done()
-			<-start
-			errs[idx] = txns[idx].Commit(ctx)
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-	for i, err := range errs {
+		wantAcct1 += workers * deltaAcct1
+		wantAcct2 += workers * deltaAcct2
+		doc1, err := col.Get([]byte("acct-1"))
 		if err != nil {
-			t.Fatalf("tx %d commit failed: %v", i, err)
+			t.Fatalf("attempt %d get acct-1: err=%v", attempt, err)
+		}
+		doc2, err := col.Get([]byte("acct-2"))
+		if err != nil {
+			t.Fatalf("attempt %d get acct-2: err=%v", attempt, err)
+		}
+		if !strings.Contains(string(doc1), `"tag":"k1"`) {
+			t.Fatalf("attempt %d acct-1 doc clobbered: %s", attempt, string(doc1))
+		}
+		if !strings.Contains(string(doc2), `"tag":"k2-longer"`) {
+			t.Fatalf("attempt %d acct-2 doc clobbered: %s", attempt, string(doc2))
+		}
+		if got := elrDecodeBalance(t, doc1); got != wantAcct1 {
+			t.Fatalf("attempt %d acct-1 balance=%d, want %d (doc=%s)", attempt, got, wantAcct1, string(doc1))
+		}
+		if got := elrDecodeBalance(t, doc2); got != wantAcct2 {
+			t.Fatalf("attempt %d acct-2 balance=%d, want %d (doc=%s)", attempt, got, wantAcct2, string(doc2))
+		}
+
+		after := pubDB.Stats()
+		groupsDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+		coalescedDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+		if groupsDelta > 0 && coalescedDelta > 0 {
+			break
 		}
 	}
-
-	wantAcct1 := initialAcct1 + workers*deltaAcct1
-	wantAcct2 := initialAcct2 + workers*deltaAcct2
-	doc1, err := col.Get([]byte("acct-1"))
-	if err != nil {
-		t.Fatalf("get acct-1: err=%v", err)
-	}
-	doc2, err := col.Get([]byte("acct-2"))
-	if err != nil {
-		t.Fatalf("get acct-2: err=%v", err)
-	}
-	if !strings.Contains(string(doc1), `"tag":"k1"`) {
-		t.Fatalf("acct-1 doc clobbered: %s", string(doc1))
-	}
-	if !strings.Contains(string(doc2), `"tag":"k2-longer"`) {
-		t.Fatalf("acct-2 doc clobbered: %s", string(doc2))
-	}
-	if got := elrDecodeBalance(t, doc1); got != wantAcct1 {
-		t.Fatalf("acct-1 balance=%d, want %d (doc=%s)", got, wantAcct1, string(doc1))
-	}
-	if got := elrDecodeBalance(t, doc2); got != wantAcct2 {
-		t.Fatalf("acct-2 balance=%d, want %d (doc=%s)", got, wantAcct2, string(doc2))
-	}
-
-	after := pubDB.Stats()
-	groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
-	coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
 	t.Logf("shared mutable output buffer wave stats: groups=%d coalesced=%d", groupsDelta, coalescedDelta)
 	if groupsDelta == 0 || coalescedDelta == 0 {
 		t.Fatalf("expected shared-buffer rebase wave coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)

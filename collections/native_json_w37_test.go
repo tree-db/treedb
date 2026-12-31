@@ -9,6 +9,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/txnhistory"
 )
 
 func TestW37_4_DisjointRunsSortAndCompact(t *testing.T) {
@@ -362,4 +363,30 @@ func TestW37_4_RebaseWavePointConcurrentInto(t *testing.T) {
 			t.Fatalf("no change: got=%v changed=%v err=%v", got, changed, err)
 		}
 	})
+
+	t.Run("can_concurrent_rebase_accepts_into_only", func(t *testing.T) {
+		hIntoOnly := &txnRebaseBatchHandle{
+			concurrentCommitIntoFn: func(int, []byte, []byte) ([]byte, bool, bool, error) {
+				return []byte(`{"n":9}`), true, true, nil
+			},
+		}
+		if !makeGroup(DocumentFormatJSON, hIntoOnly).CanConcurrentRebaseWavePoint() {
+			t.Fatal("expected CanConcurrentRebaseWavePoint() == true when only concurrentCommitIntoFn is set")
+		}
+	})
+}
+
+func TestW37_4_DepsStrongPoolMinCap32RoundTrip(t *testing.T) {
+	tooSmall := make([]txnhistory.Dependency, 0, nativeJSONTxnDepsStrongMinCap-1)
+	if nativeJSONTxnDepsStrongPool.put(tooSmall) {
+		t.Fatalf("expected put(cap=%d) to be rejected", cap(tooSmall))
+	}
+	exact := make([]txnhistory.Dependency, 0, nativeJSONTxnDepsStrongMinCap)
+	if !nativeJSONTxnDepsStrongPool.put(exact) {
+		t.Fatalf("expected put(cap=%d) to be accepted", cap(exact))
+	}
+	got := nativeJSONTxnDepsStrongPool.get(nativeJSONTxnDepsStrongMinCap)
+	if got == nil || cap(got) < nativeJSONTxnDepsStrongMinCap {
+		t.Fatalf("expected get(minCap=%d) to return pooled slice, got cap=%d", nativeJSONTxnDepsStrongMinCap, cap(got))
+	}
 }

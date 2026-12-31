@@ -460,6 +460,7 @@ type nativeBatchSliceStrongPool[T any] struct {
 	mu             sync.Mutex
 	slices         [][]T
 	bytes          int64
+	minCap         int
 	maxCap         int
 	maxBytes       int64
 	elemSize       int64
@@ -467,8 +468,15 @@ type nativeBatchSliceStrongPool[T any] struct {
 	globalBytes    *atomic.Int64
 }
 
+func (p *nativeBatchSliceStrongPool[T]) effectiveMinCap() int {
+	if p.minCap > 0 {
+		return p.minCap
+	}
+	return nativeJSONTxnBatchStrongMinCap
+}
+
 func (p *nativeBatchSliceStrongPool[T]) get(minCap int) []T {
-	if p == nil || minCap < nativeJSONTxnBatchStrongMinCap || minCap > p.maxCap || p.elemSize <= 0 {
+	if p == nil || minCap < p.effectiveMinCap() || minCap > p.maxCap || p.elemSize <= 0 {
 		return nil
 	}
 	p.mu.Lock()
@@ -576,7 +584,7 @@ func (p *nativeBatchSliceStrongPool[T]) put(s []T) bool {
 		return false
 	}
 	c := cap(s)
-	if c < nativeJSONTxnBatchStrongMinCap || c > p.maxCap {
+	if c < p.effectiveMinCap() || c > p.maxCap {
 		return false
 	}
 	sz := int64(c) * p.elemSize
@@ -677,6 +685,7 @@ var (
 		globalBytes:    &nativeJSONTxnBatchStrongTotalBytes,
 	}
 	nativeJSONTxnDepsStrongPool = nativeBatchSliceStrongPool[txnhistory.Dependency]{
+		minCap:         nativeJSONTxnDepsStrongMinCap,
 		maxCap:         nativeJSONTxnDepsPoolMaxCap,
 		maxBytes:       nativeJSONTxnDepsStrongMaxBytes,
 		elemSize:       int64(unsafe.Sizeof(txnhistory.Dependency{})),
@@ -2842,7 +2851,7 @@ func (p *nativeJSONLogicalGroup) CanConcurrentRebaseWavePoint() bool {
 	}
 	for i := range p.rebase.entries {
 		e := &p.rebase.entries[i]
-		if e.batch == nil || e.batch.concurrentCommitFn == nil {
+		if e.batch == nil || (e.batch.concurrentCommitIntoFn == nil && e.batch.concurrentCommitFn == nil) {
 			return false
 		}
 	}

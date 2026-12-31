@@ -2170,6 +2170,116 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 		changes[k].entries = entries[:write]
 		return nil
 	}
+	// Helper to run k-way merge + finalDoc resolution over a slice of sub-runs
+	// into dst (which must have capacity >= total entries across subRuns).
+	// Returns (written, okOrdered, err).
+	mergeSubRunsInto := func(
+		dst []memtable.COWMutation,
+		subRuns [][]memtable.COWMutation,
+		inc uint64,
+		allowRebaseDup bool,
+	) ([]memtable.COWMutation, bool, error) {
+		kwayLess := func(a, b kwayRunNode) bool {
+			if c := bytes.Compare(a.key, b.key); c != 0 {
+				return c < 0
+			}
+			return a.runIdx < b.runIdx
+		}
+		var stackHeap [64]kwayRunNode
+		var heap []kwayRunNode
+		if len(subRuns) <= len(stackHeap) {
+			heap = stackHeap[:0]
+		} else {
+			heap = make([]kwayRunNode, 0, len(subRuns))
+		}
+		siftDown := func(idx int) {
+			n := len(heap)
+			for {
+				left := idx*2 + 1
+				if left >= n {
+					break
+				}
+				smallest := left
+				if right := left + 1; right < n && kwayLess(heap[right], heap[left]) {
+					smallest = right
+				}
+				if !kwayLess(heap[smallest], heap[idx]) {
+					break
+				}
+				heap[idx], heap[smallest] = heap[smallest], heap[idx]
+				idx = smallest
+			}
+		}
+		for rIdx, r := range subRuns {
+			if len(r) == 0 {
+				continue
+			}
+			heap = append(heap, kwayRunNode{key: r[0].Key, runIdx: rIdx, pos: 0})
+		}
+		for i := len(heap)/2 - 1; i >= 0; i-- {
+			siftDown(i)
+		}
+		advanceTop := func() (memtable.COWMutation, bool) {
+			top := heap[0]
+			r := subRuns[top.runIdx]
+			m := r[top.pos]
+			nextPos := top.pos + 1
+			if nextPos < len(r) {
+				nextKey := r[nextPos].Key
+				if bytes.Compare(top.key, nextKey) > 0 {
+					return memtable.COWMutation{}, false
+				}
+				heap[0] = kwayRunNode{key: nextKey, runIdx: top.runIdx, pos: nextPos}
+				siftDown(0)
+			} else {
+				last := len(heap) - 1
+				heap[0] = heap[last]
+				heap = heap[:last]
+				if len(heap) > 1 {
+					siftDown(0)
+				}
+			}
+			return m, true
+		}
+		out := dst[:0]
+		var prevKey []byte
+		hasPrev := false
+		for len(heap) > 0 {
+			chosen, ok := advanceTop()
+			if !ok {
+				return nil, false, nil
+			}
+			dupCount := 1
+			for len(heap) > 0 && bytes.Equal(heap[0].key, chosen.Key) {
+				if !allowRebaseDup {
+					return nil, true, backenddb.ErrConcurrentModification
+				}
+				next, ok := advanceTop()
+				if !ok {
+					return nil, false, nil
+				}
+				chosen = next
+				dupCount++
+			}
+			if hasPrev && bytes.Compare(prevKey, chosen.Key) >= 0 {
+				return nil, false, nil
+			}
+			prevKey = chosen.Key
+			hasPrev = true
+			if allowRebaseDup {
+				if doc, hasFinal := finalDoc(inc, chosen.Key); hasFinal {
+					if len(doc) == 0 || chosen.Flags != node.FlagInline || chosen.Remove {
+						return nil, true, backenddb.ErrConcurrentModification
+					}
+					chosen.Value = doc
+				} else if dupCount > 1 {
+					return nil, true, backenddb.ErrConcurrentModification
+				}
+			}
+			out = append(out, chosen)
+		}
+		return out, true, nil
+	}
 	sortAndCompact := func(k int) error {
 		runs := colRuns[k]
 		if len(runs) == 0 {
@@ -2290,113 +2400,306 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 				return sortAndCompactFallback(k, runs)
 			}
 		}
-		kwayLess := func(a, b kwayRunNode) bool {
-			if c := bytes.Compare(a.key, b.key); c != 0 {
-				return c < 0
-			}
-			return a.runIdx < b.runIdx
+		out, okOrd, mErr := mergeSubRunsInto(changes[k].entries[:0], runs, inc, allowRebaseDup)
+		if mErr != nil {
+			return mErr
 		}
-		var stackHeap [64]kwayRunNode
-		var heap []kwayRunNode
-		if len(runs) <= len(stackHeap) {
-			heap = stackHeap[:0]
-		} else {
-			heap = make([]kwayRunNode, 0, len(runs))
-		}
-		siftDown := func(idx int) {
-			n := len(heap)
-			for {
-				left := idx*2 + 1
-				if left >= n {
-					break
-				}
-				smallest := left
-				if right := left + 1; right < n && kwayLess(heap[right], heap[left]) {
-					smallest = right
-				}
-				if !kwayLess(heap[smallest], heap[idx]) {
-					break
-				}
-				heap[idx], heap[smallest] = heap[smallest], heap[idx]
-				idx = smallest
-			}
-		}
-		for rIdx, r := range runs {
-			if len(r) == 0 {
-				continue
-			}
-			heap = append(heap, kwayRunNode{key: r[0].Key, runIdx: rIdx, pos: 0})
-		}
-		for i := len(heap)/2 - 1; i >= 0; i-- {
-			siftDown(i)
-		}
-		advanceTop := func() (memtable.COWMutation, bool) {
-			top := heap[0]
-			r := runs[top.runIdx]
-			m := r[top.pos]
-			nextPos := top.pos + 1
-			if nextPos < len(r) {
-				nextKey := r[nextPos].Key
-				if bytes.Compare(top.key, nextKey) > 0 {
-					return memtable.COWMutation{}, false
-				}
-				heap[0] = kwayRunNode{key: nextKey, runIdx: top.runIdx, pos: nextPos}
-				siftDown(0)
-			} else {
-				last := len(heap) - 1
-				heap[0] = heap[last]
-				heap = heap[:last]
-				if len(heap) > 1 {
-					siftDown(0)
-				}
-			}
-			return m, true
-		}
-		out := changes[k].entries[:0]
-		var prevKey []byte
-		hasPrev := false
-		for len(heap) > 0 {
-			chosen, ok := advanceTop()
-			if !ok {
-				return sortAndCompactFallback(k, runs)
-			}
-			dupCount := 1
-			for len(heap) > 0 && bytes.Equal(heap[0].key, chosen.Key) {
-				if !allowRebaseDup {
-					return backenddb.ErrConcurrentModification
-				}
-				next, ok := advanceTop()
-				if !ok {
-					return sortAndCompactFallback(k, runs)
-				}
-				chosen = next
-				dupCount++
-			}
-			if hasPrev && bytes.Compare(prevKey, chosen.Key) >= 0 {
-				return sortAndCompactFallback(k, runs)
-			}
-			prevKey = chosen.Key
-			hasPrev = true
-			if allowRebaseDup {
-				if doc, hasFinal := finalDoc(inc, chosen.Key); hasFinal {
-					if len(doc) == 0 || chosen.Flags != node.FlagInline || chosen.Remove {
-						return backenddb.ErrConcurrentModification
-					}
-					chosen.Value = doc
-				} else if dupCount > 1 {
-					return backenddb.ErrConcurrentModification
-				}
-			}
-			out = append(out, chosen)
+		if !okOrd {
+			return sortAndCompactFallback(k, runs)
 		}
 		changes[k].entries = out
 		return nil
 	}
+
+	// Parallel range-partitioned k-way merge for large overlapping collections
+	// (e.g. hot-key Zipf updates across 16-32 wave members) executed in ONE flat
+	// runParallel pass alongside sibling collections so no nested runParallel
+	// call ever touches cowWaveWorkerPool.runMu.
+	const (
+		parallelMergeMaxParts = 8
+		parallelMergeMinMuts  = 1024
+		parallelMergeMinRuns  = 4
+	)
+	type mergePartPlan struct {
+		active   bool
+		nParts   int
+		subRuns  [parallelMergeMaxParts][][]memtable.COWMutation
+		partOff  [parallelMergeMaxParts]int
+		partCap  [parallelMergeMaxParts]int
+		partLen  [parallelMergeMaxParts]int
+		partErr  [parallelMergeMaxParts]error
+		partFail [parallelMergeMaxParts]bool
+	}
+	var (
+		partPlans        [nativeMultiPrimaryFastMax]mergePartPlan
+		anyParallelMerge bool
+	)
+	if runParallel != nil {
+		for k := 0; k < numCols; k++ {
+			runs := colRuns[k]
+			if len(runs) < parallelMergeMinRuns || bucketCounts[k] < parallelMergeMinMuts || len(runs) > 64 {
+				continue
+			}
+			// Skip if pairwise-disjoint (single linear pass is already optimal).
+			disjoint := true
+			longestIdx := -1
+			longestLen := 0
+			type rng struct {
+				minKey []byte
+				maxKey []byte
+			}
+			var rngsBuf [64]rng
+			rngs := rngsBuf[:0]
+			for rIdx, r := range runs {
+				if len(r) == 0 {
+					continue
+				}
+				if len(r) > longestLen {
+					longestLen = len(r)
+					longestIdx = rIdx
+				}
+				rngs = append(rngs, rng{minKey: r[0].Key, maxKey: r[len(r)-1].Key})
+			}
+			if longestIdx < 0 || longestLen < 16 || len(rngs) < parallelMergeMinRuns {
+				continue
+			}
+			for i := 1; i < len(rngs); i++ {
+				cur := rngs[i]
+				j := i - 1
+				for j >= 0 && bytes.Compare(rngs[j].minKey, cur.minKey) > 0 {
+					rngs[j+1] = rngs[j]
+					j--
+				}
+				rngs[j+1] = cur
+			}
+			for i := 1; i < len(rngs); i++ {
+				if bytes.Compare(rngs[i-1].maxKey, rngs[i].minKey) >= 0 {
+					disjoint = false
+					break
+				}
+			}
+			if disjoint {
+				continue
+			}
+			nParts := bucketCounts[k] / 512
+			if nParts > parallelMergeMaxParts {
+				nParts = parallelMergeMaxParts
+			}
+			if nParts > longestLen/2 {
+				nParts = longestLen / 2
+			}
+			if nParts < 2 {
+				continue
+			}
+			longest := runs[longestIdx]
+			var pivots [parallelMergeMaxParts - 1][]byte
+			pivotsOK := true
+			for p := 0; p < nParts-1; p++ {
+				piv := longest[(p+1)*longestLen/nParts].Key
+				if p > 0 && bytes.Compare(pivots[p-1], piv) >= 0 {
+					pivotsOK = false
+					break
+				}
+				pivots[p] = piv
+			}
+			if !pivotsOK {
+				continue
+			}
+			pp := &partPlans[k]
+			// Binary-search each run at the P-1 pivots and verify boundary order
+			// so no key straddles adjacent partitions when runs are sorted.
+			var splitBounds [64][parallelMergeMaxParts + 1]int
+			splitsOK := true
+			for rIdx, r := range runs {
+				splitBounds[rIdx][0] = 0
+				splitBounds[rIdx][nParts] = len(r)
+				if len(r) == 0 {
+					for p := 1; p < nParts; p++ {
+						splitBounds[rIdx][p] = 0
+					}
+					continue
+				}
+				prevPos := 0
+				for p := 1; p < nParts; p++ {
+					piv := pivots[p-1]
+					lo, hi := prevPos, len(r)
+					for lo < hi {
+						mid := int(uint(lo+hi) >> 1)
+						if bytes.Compare(r[mid].Key, piv) < 0 {
+							lo = mid + 1
+						} else {
+							hi = mid
+						}
+					}
+					if lo > 0 && bytes.Compare(r[lo-1].Key, piv) >= 0 {
+						splitsOK = false
+						break
+					}
+					if lo < len(r) && bytes.Compare(r[lo].Key, piv) < 0 {
+						splitsOK = false
+						break
+					}
+					splitBounds[rIdx][p] = lo
+					prevPos = lo
+				}
+				if !splitsOK {
+					break
+				}
+				for p := 0; p < nParts; p++ {
+					lo := splitBounds[rIdx][p]
+					hi := splitBounds[rIdx][p+1]
+					if lo < hi {
+						if p > 0 && bytes.Compare(r[lo].Key, pivots[p-1]) < 0 {
+							splitsOK = false
+							break
+						}
+						if p < nParts-1 && bytes.Compare(r[hi-1].Key, pivots[p]) >= 0 {
+							splitsOK = false
+							break
+						}
+					}
+				}
+				if !splitsOK {
+					break
+				}
+			}
+			if !splitsOK {
+				continue
+			}
+			// Backing slice for sub-run headers across all P partitions (1 small alloc).
+			flatSubRuns := make([][]memtable.COWMutation, nParts*len(runs))
+			off := 0
+			for p := 0; p < nParts; p++ {
+				sr := flatSubRuns[p*len(runs) : (p+1)*len(runs)]
+				pCap := 0
+				for rIdx, r := range runs {
+					lo := splitBounds[rIdx][p]
+					hi := splitBounds[rIdx][p+1]
+					if lo < hi {
+						sr[rIdx] = r[lo:hi]
+						pCap += hi - lo
+					}
+				}
+				pp.subRuns[p] = sr
+				pp.partOff[p] = off
+				pp.partCap[p] = pCap
+				off += pCap
+			}
+			pp.nParts = nParts
+			pp.active = true
+			anyParallelMerge = true
+		}
+	}
+
 	var (
 		next *nativeEngineVersion
 		err  error
 	)
-	if numCols == 1 {
+	if anyParallelMerge {
+		type mergeTask struct {
+			colIdx  int
+			partIdx int // -1 => full sortAndCompact(colIdx)
+		}
+		var tasksBuf [nativeMultiPrimaryFastMax * parallelMergeMaxParts]mergeTask
+		tasks := tasksBuf[:0]
+		for k := 0; k < numCols; k++ {
+			if partPlans[k].active {
+				for p := 0; p < partPlans[k].nParts; p++ {
+					tasks = append(tasks, mergeTask{colIdx: k, partIdx: p})
+				}
+			} else {
+				tasks = append(tasks, mergeTask{colIdx: k, partIdx: -1})
+			}
+		}
+		var wholeErrs [nativeMultiPrimaryFastMax]error
+		runParallel(len(tasks), totalMuts, func(ti int) {
+			t := tasks[ti]
+			k := t.colIdx
+			if t.partIdx < 0 {
+				wholeErrs[k] = sortAndCompact(k)
+				return
+			}
+			pp := &partPlans[k]
+			p := t.partIdx
+			if pp.partCap[p] == 0 {
+				pp.partLen[p] = 0
+				return
+			}
+			allowRebaseDup := finalDoc != nil && (!anyRebasePlan || colHasRebase[k])
+			inc := changes[k].collection.incarnation
+			dst := changes[k].entries[pp.partOff[p] : pp.partOff[p] : pp.partOff[p]+pp.partCap[p]]
+			out, okOrd, mErr := mergeSubRunsInto(dst, pp.subRuns[p], inc, allowRebaseDup)
+			if mErr != nil {
+				pp.partErr[p] = mErr
+				return
+			}
+			if !okOrd {
+				pp.partFail[p] = true
+				return
+			}
+			pp.partLen[p] = len(out)
+		})
+		for k := 0; k < numCols; k++ {
+			if !partPlans[k].active {
+				if wholeErrs[k] != nil {
+					return backenddb.NativeFinalizedPublication{}, wholeErrs[k]
+				}
+				continue
+			}
+			pp := &partPlans[k]
+			// Scan ALL partitions for unsorted-input fallback FIRST so a sibling
+			// partition's spurious partErr cannot preempt sortAndCompactFallback.
+			needFallback := false
+			for p := 0; p < pp.nParts; p++ {
+				if pp.partFail[p] {
+					needFallback = true
+				}
+			}
+			if needFallback {
+				if fbErr := sortAndCompactFallback(k, colRuns[k]); fbErr != nil {
+					return backenddb.NativeFinalizedPublication{}, fbErr
+				}
+				continue
+			}
+			for p := 0; p < pp.nParts; p++ {
+				if pp.partErr[p] != nil {
+					return backenddb.NativeFinalizedPublication{}, pp.partErr[p]
+				}
+			}
+			// Compact partition outputs tightly into changes[k].entries in-place.
+			baseSlice := changes[k].entries[:bucketCounts[k]]
+			w := 0
+			for p := 0; p < pp.nParts; p++ {
+				n := pp.partLen[p]
+				if n == 0 {
+					continue
+				}
+				srcOff := pp.partOff[p]
+				if w != srcOff {
+					copy(baseSlice[w:w+n], baseSlice[srcOff:srcOff+n])
+				}
+				w += n
+			}
+			changes[k].entries = baseSlice[:w]
+		}
+		if numCols == 1 {
+			next, _, err = prepareNativeSinglePrimaryUpdateWithDeltaParallel(
+				base,
+				changes[0].collection,
+				changes[0].entries,
+				changes[0].primaryPolicy,
+				true,
+				reportProjection,
+				changes[0].knownBrandNewKeys,
+				nil,
+				changes[0].generationDelta,
+				runParallel,
+				true,
+			)
+		} else {
+			next, err = prepareNativeMultiPrimaryUpdatesParallelWithSort(base, changes[:numCols], reportProjection, false, nil, runParallel, true, nil)
+		}
+	} else if numCols == 1 {
 		sortSingle := func() {
 			err = sortAndCompact(0)
 		}

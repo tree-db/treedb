@@ -367,6 +367,7 @@ type columnarPreFilterWorkerState struct {
 	fnOrder                   []int // rebuilt per batch in consumeCachedActiveLUTs so fallback combined batches never omit active predicates
 	physStarts                []int // physical start row offset for each kept granule when trackPhysGranules is true
 	matchedRows               []int // per-granule surviving row indices handed off from PreFilterGranule -> fn
+	matchedRowsAcc            int64 // bytes accounted to pf.curMem for cap(matchedRows)*8
 	matchedPartIdx            int
 	matchedGen                uint64
 	matchedPartID             uint64
@@ -537,6 +538,10 @@ func (c *columnarPartLUTCache) takeBudgetErr() error {
 }
 
 func (c *columnarPartLUTCache) ensureLUTBuf(i, dLen int) ([]uint8, error) {
+	return c.ensureLUTBufWithReserve(i, dLen, 0)
+}
+
+func (c *columnarPartLUTCache) ensureLUTBufWithReserve(i, dLen int, reserveRem int64) ([]uint8, error) {
 	if i >= len(c.lutBufs) {
 		next := make([][]uint8, i+1)
 		copy(next, c.lutBufs)
@@ -569,8 +574,11 @@ func (c *columnarPartLUTCache) ensureLUTBuf(i, dLen int) ([]uint8, error) {
 			c.lastFailedBytes = need
 			return nil, ErrMemoryLimitExceeded
 		}
-		if rem := c.maxMem - c.curMem.Load(); rem > 0 {
-			maxCap = need + rem
+		if reserveRem < 0 {
+			reserveRem = 0
+		}
+		if padHeadroom := c.maxMem - c.curMem.Load() - reserveRem; padHeadroom > 0 {
+			maxCap = need + padHeadroom
 		} else {
 			maxCap = need
 		}
@@ -713,7 +721,7 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 			}
 			initialized = true
 		}
-		buf, err := c.ensureLUTBuf(i, dLen)
+		buf, err := c.ensureLUTBufWithReserve(i, dLen, 0)
 		if err != nil {
 			// Fail open: do not prune part; evalActiveLUTs will propagate ErrMemoryLimitExceeded.
 			return true, false
@@ -911,7 +919,24 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 			}
 			lut := c.luts[i]
 			if lut == nil || len(lut) != dLen {
-				buf, err := c.ensureLUTBuf(i, dLen)
+				var remUnbuilt int64
+				if c.maxMem > 0 && c.curMem != nil {
+					for j := i + 1; j < len(preds); j++ {
+						pj := &preds[j]
+						if fastPredAlwaysTrue(batch, pj, semantics) || !isDictPredKind(pj.kind) {
+							continue
+						}
+						colj := &batch.Columns[pj.slotIdx]
+						if isLightDictEmptyPred(colj, pj) {
+							continue
+						}
+						dj := dictColumnLen(colj)
+						if dj > 0 && (j >= len(c.luts) || c.luts[j] == nil || len(c.luts[j]) != dj) && (j >= len(c.lutBufs) || cap(c.lutBufs[j]) < dj) {
+							remUnbuilt += int64(dj)
+						}
+					}
+				}
+				buf, err := c.ensureLUTBufWithReserve(i, dLen, remUnbuilt)
 				if err != nil {
 					if attempt == 0 && hadHeldBufs && errors.Is(err, ErrMemoryLimitExceeded) {
 						c.releaseBuffers()
@@ -1310,6 +1335,10 @@ func (pf *columnarPreFilterSpec) reclaimWorkerLUTBufs(ws *columnarPreFilterWorke
 }
 
 func (pf *columnarPreFilterSpec) ensureWorkerLUTBuf(ws *columnarPreFilterWorkerState, i, dLen int) ([]uint8, error) {
+	return pf.ensureWorkerLUTBufWithReserve(ws, i, dLen, 0)
+}
+
+func (pf *columnarPreFilterSpec) ensureWorkerLUTBufWithReserve(ws *columnarPreFilterWorkerState, i, dLen int, reserveRem int64) ([]uint8, error) {
 	if len(ws.lutBufAcc) < len(ws.lutBufs) {
 		next := make([]int64, len(ws.lutBufs))
 		copy(next, ws.lutBufAcc)
@@ -1344,8 +1373,11 @@ func (pf *columnarPreFilterSpec) ensureWorkerLUTBuf(ws *columnarPreFilterWorkerS
 				return nil, ErrMemoryLimitExceeded
 			}
 		}
-		if rem := pf.maxMem - pf.curMem.Load(); rem > 0 {
-			maxCap = need + rem
+		if reserveRem < 0 {
+			reserveRem = 0
+		}
+		if padHeadroom := pf.maxMem - pf.curMem.Load() - reserveRem; padHeadroom > 0 {
+			maxCap = need + padHeadroom
 		} else {
 			maxCap = need
 		}
@@ -1439,6 +1471,10 @@ func (pf *columnarPreFilterSpec) releaseWorkerState(ws *columnarPreFilterWorkerS
 	ws.lutBufs = ws.lutBufs[:0]
 	ws.order = ws.order[:0]
 	ws.matchedRows = nil
+	if ws.matchedRowsAcc > 0 && pf.curMem != nil {
+		pf.curMem.Add(-ws.matchedRowsAcc)
+	}
+	ws.matchedRowsAcc = 0
 	ws.matchedValid = false
 	ws.matchedVisPtr = nil
 	ws.matchedVisLen = 0
@@ -1743,7 +1779,24 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 					}
 					return true, nil
 				}
-				buf, err := pf.ensureWorkerLUTBuf(activeWS, i, dLen)
+				var remUnbuilt int64
+				if pf.maxMem > 0 && pf.curMem != nil {
+					for j := i + 1; j < len(pf.prePreds); j++ {
+						pj := &pf.prePreds[j]
+						if fastPredAlwaysTrue(batch, pj, pf.semantics) || !isDictPredKind(pj.kind) {
+							continue
+						}
+						colj := &batch.Columns[pj.slotIdx]
+						if isLightDictEmptyPred(colj, pj) {
+							continue
+						}
+						dj := dictColumnLen(colj)
+						if dj > 0 && (j >= len(activeWS.lutBufs) || cap(activeWS.lutBufs[j]) < dj) {
+							remUnbuilt += int64(dj)
+						}
+					}
+				}
+				buf, err := pf.ensureWorkerLUTBufWithReserve(activeWS, i, dLen, remUnbuilt)
 				if err != nil {
 					if attempt == 0 && hadHeldBufs && errors.Is(err, ErrMemoryLimitExceeded) {
 						pf.releaseWorkerState(activeWS)
@@ -2003,7 +2056,24 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 				}
 				lut := activeWS.luts[i]
 				if lut == nil || len(lut) != dLen {
-					buf, err := pf.ensureWorkerLUTBuf(activeWS, i, dLen)
+					var remUnbuilt int64
+					if pf.maxMem > 0 && pf.curMem != nil {
+						for j := i + 1; j < len(pf.prePreds); j++ {
+							pj := &pf.prePreds[j]
+							if fastPredAlwaysTrue(batch, pj, pf.semantics) || !isDictPredKind(pj.kind) {
+								continue
+							}
+							colj := &batch.Columns[pj.slotIdx]
+							if isLightDictEmptyPred(colj, pj) {
+								continue
+							}
+							dj := dictColumnLen(colj)
+							if dj > 0 && (j >= len(activeWS.luts) || activeWS.luts[j] == nil || len(activeWS.luts[j]) != dj) && (j >= len(activeWS.lutBufs) || cap(activeWS.lutBufs[j]) < dj) {
+								remUnbuilt += int64(dj)
+							}
+						}
+					}
+					buf, err := pf.ensureWorkerLUTBufWithReserve(activeWS, i, dLen, remUnbuilt)
 					if err != nil {
 						if attempt == 0 && hadHeldBufs && errors.Is(err, ErrMemoryLimitExceeded) {
 							pf.releaseWorkerState(activeWS)
@@ -2078,9 +2148,80 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 		activeWS.impossible = false
 
 		if pf.collectSurvivors && ws != nil && len(pf.preToFull) == 0 && len(batch.GranulePhysicalFirstRows) == 1 && len(batch.AlwaysTrueZonePreds) == 0 {
-			matched := evalColumnarDictFilterMaskWithLUTsRangePrepared(batch, pf.prePreds, activeWS.luts, activeWS.order, 0, batch.Rows, pf.semantics, ws.matchedRows[:0])
-			ws.matchedRows = matched
-			if len(matched) == 0 {
+			// Evaluate in bounded stack chunks so rejected granules (where the
+			// leading predicate matches rows that later conjuncts reject) never
+			// allocate or retain ws.matchedRows, and reserve any survivor buffer
+			// growth against pf.curMem/pf.maxMem.
+			const survivorChunkRows = 256
+			var chunkBuf [survivorChunkRows]int
+			out := ws.matchedRows[:0]
+			budgetBlocked := false
+			for start := 0; start < batch.Rows; start += survivorChunkRows {
+				end := start + survivorChunkRows
+				if end > batch.Rows {
+					end = batch.Rows
+				}
+				chunk := evalColumnarDictFilterMaskWithLUTsRangePrepared(batch, pf.prePreds, activeWS.luts, activeWS.order, start, end, pf.semantics, chunkBuf[:0])
+				if len(chunk) == 0 {
+					continue
+				}
+				needLen := len(out) + len(chunk)
+				if needLen > cap(out) {
+					newCap := cap(out) * 2
+					if newCap < needLen {
+						newCap = needLen
+					}
+					if newCap > batch.Rows {
+						newCap = batch.Rows
+					}
+					newBytes := int64(newCap) * 8
+					delta := newBytes - ws.matchedRowsAcc
+					if delta > 0 && pf.curMem != nil {
+						if pf.maxMem > 0 {
+							if !tryReserveAtomicMem(pf.curMem, nil, delta, pf.maxMem) {
+								// We already observed >= 1 matching row in chunk; keep
+								// the granule without handoff so fn evaluates it cleanly.
+								budgetBlocked = true
+								break
+							}
+						} else {
+							pf.curMem.Add(delta)
+						}
+					}
+					grown := make([]int, len(out), newCap)
+					actualBytes := int64(cap(grown)) * 8
+					if pf.curMem != nil && actualBytes > newBytes {
+						if pf.maxMem > 0 {
+							if !tryReserveAtomicMem(pf.curMem, nil, actualBytes-newBytes, pf.maxMem) {
+								if delta > 0 {
+									pf.curMem.Add(-delta)
+								}
+								budgetBlocked = true
+								break
+							}
+						} else {
+							pf.curMem.Add(actualBytes - newBytes)
+						}
+					}
+					copy(grown, out)
+					out = grown
+					ws.matchedRows = grown
+					if pf.curMem != nil {
+						if actualBytes > newBytes {
+							ws.matchedRowsAcc = actualBytes
+						} else if delta > 0 {
+							ws.matchedRowsAcc = newBytes
+						}
+					}
+				}
+				out = append(out, chunk...)
+			}
+			if budgetBlocked {
+				ws.matchedValid = false
+				return true, nil
+			}
+			ws.matchedRows = out
+			if len(out) == 0 {
 				return false, nil
 			}
 			ws.matchedValid = true
@@ -2733,7 +2874,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
 	if usePreFilterGranule {
-		preFilter.setCollectSurvivors(true)
+		if !isCountOnlyFastPath {
+			preFilter.setCollectSurvivors(true)
+		}
 		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
 	} else {
 		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil)

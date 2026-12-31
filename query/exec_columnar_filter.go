@@ -65,10 +65,12 @@ func acquireColumnarLUT(n int, maxCap int64) []uint8 {
 
 func releaseColumnarLUT(b []uint8) {
 	c := cap(b)
-	if c < minPooledColumnarLUTCap || c > maxPooledColumnarLUTCap {
+	// Only pool exact power-of-two bucket capacities so tight-budget exact-sized
+	// allocations never pollute a lower bucket and bounce capped requests.
+	if c < minPooledColumnarLUTCap || c > maxPooledColumnarLUTCap || c&(c-1) != 0 {
 		return
 	}
-	k := bits.Len(uint(c)) - 1 - minPooledColumnarLUTShift
+	k := bits.TrailingZeros(uint(c)) - minPooledColumnarLUTShift
 	if k < 0 || k >= numColumnarLUTPoolBuckets {
 		return
 	}

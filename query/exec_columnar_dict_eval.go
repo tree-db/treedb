@@ -752,15 +752,14 @@ func buildAllDictPredLUTs(
 		var lut []uint8
 		if !usedScratch && lutScratch != nil {
 			if cap(*lutScratch) < dLen {
-				releaseColumnarLUT(*lutScratch)
-				*lutScratch = acquireColumnarLUT(dLen, 0)
+				*lutScratch = make([]uint8, dLen)
 			} else {
 				*lutScratch = (*lutScratch)[:dLen]
 			}
 			lut = *lutScratch
 			usedScratch = true
 		} else {
-			lut = acquireColumnarLUT(dLen, 0)
+			lut = make([]uint8, dLen)
 		}
 		hits := buildDictPredLUT(col, p, lut)
 		if hits == 0 {

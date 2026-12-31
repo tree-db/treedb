@@ -419,6 +419,166 @@ func TestW3Filter_LUTPoolBoundsZeroingAndConcurrentRace(t *testing.T) {
 	}
 	releaseColumnarLUT(tight)
 
+	// Regression: releasing a non-power-of-two exact-sized buffer (e.g. 9216 B)
+	// must NOT pollute the 8192 B bucket or bounce a subsequent capped (8192, 8192) request.
+	exact8K := acquireColumnarLUT(8192, 8192)
+	if cap(exact8K) != 8192 {
+		t.Fatalf("expected 8192-cap buffer, got %d", cap(exact8K))
+	}
+	releaseColumnarLUT(exact8K)
+	nonPow2 := make([]uint8, 9216)
+	releaseColumnarLUT(nonPow2)
+	reused8K := acquireColumnarLUT(8192, 8192)
+	if cap(reused8K) != 8192 {
+		t.Fatalf("expected capped 8192 request to get 8192-cap buffer, got %d", cap(reused8K))
+	}
+	releaseColumnarLUT(reused8K)
+
+	// Regression: two active 300-byte LUTs under an exact 600-byte budget must
+	// both succeed without the first LUT rounding up to 512 B and starving the second.
+	{
+		makeSmallDictCol := func(name string, dLen int) collections.ProjectedColumnSlice {
+			var arena []byte
+			offs := make([]uint32, dLen+1)
+			for i := 0; i < dLen; i++ {
+				offs[i] = uint32(len(arena))
+				arena = append(arena, fmt.Sprintf("hit-%04d", i)...)
+			}
+			offs[dLen] = uint32(len(arena))
+			return collections.ProjectedColumnSlice{
+				Name:         name,
+				Kind:         collections.ProjectedColumnString,
+				DictArena:    arena,
+				DictOffsets:  offs,
+				DictCodesU32: []uint32{0, 1},
+			}
+		}
+		tightBatch := &collections.ProjectedColumnBatch{
+			Rows:                     2,
+			Generation:               2,
+			PartID:                   11,
+			PartIdx:                  0,
+			GranulePhysicalFirstRows: []int{0},
+			Columns: []collections.ProjectedColumnSlice{
+				makeSmallDictCol("C0", 300),
+				makeSmallDictCol("C1", 300),
+			},
+		}
+		tExpr := And(Like(Field("C0"), "%hit-%"), Like(Field("C1"), "%hit-%"))
+		tSlots := map[string]int{"C0": 0, "C1": 1}
+		tCE, err := CompileExpr(tExpr, func(p string) int { return tSlots[p] }, nil)
+		if err != nil {
+			t.Fatalf("CompileExpr tight 600B: %v", err)
+		}
+		tPreds, ok := compileColumnarFastFilter(tCE)
+		if !ok {
+			t.Fatal("expected fast filter for tight 600B")
+		}
+
+		// columnarPartLUTCache under exact 600-byte budget.
+		var cur atomic.Int64
+		var cache columnarPartLUTCache
+		cache.setMemoryBudget(&cur, 600)
+		luts, order, allTrue, impossible, ok := cache.evalActiveLUTs(tightBatch, tPreds, NullSemanticsSQL)
+		if err := cache.takeBudgetErr(); err != nil {
+			t.Fatalf("PartLUTCache 2x300B under 600B budget failed: %v", err)
+		}
+		if !ok || allTrue || impossible || len(luts) != 2 || len(order) != 2 {
+			t.Fatalf("PartLUTCache 2x300B unexpected result: ok=%v allTrue=%v imp=%v", ok, allTrue, impossible)
+		}
+		if cur.Load() > 600 {
+			t.Fatalf("PartLUTCache 2x300B exceeded budget: cur=%d > 600", cur.Load())
+		}
+		cache.release()
+		if cur.Load() != 0 {
+			t.Fatalf("PartLUTCache curMem leak: %d", cur.Load())
+		}
+
+		// columnarPreFilterSpec (part and granule modes) under exact 600-byte budget.
+		for _, granuleMode := range []bool{false, true} {
+			pf := buildColumnarPreFilterSpec([]string{"C0", "C1", "Payload"}, tCE, tPreds, NullSemanticsSQL, 1, false)
+			pf.setMemoryBudget(&cur, 600)
+			if granuleMode {
+				pf.setCollectSurvivors(true)
+				keep, err := pf.makePreFilterGranuleFn(context.Background(), nil, 0, nil)(0, tightBatch)
+				if err != nil || !keep {
+					t.Fatalf("PreFilterGranule 2x300B under 600B failed: keep=%v err=%v cur=%d", keep, err, cur.Load())
+				}
+			} else {
+				keep, err := pf.makePreFilterFn(context.Background(), nil, 0, nil)(0, tightBatch, nil)
+				if err != nil || !keep {
+					t.Fatalf("PreFilter 2x300B under 600B failed: keep=%v err=%v cur=%d", keep, err, cur.Load())
+				}
+			}
+			if cur.Load() > 600 {
+				t.Fatalf("PreFilter granule=%v 2x300B exceeded budget: cur=%d > 600", granuleMode, cur.Load())
+			}
+			pf.release()
+			if cur.Load() != 0 {
+				t.Fatalf("PreFilter granule=%v curMem leak: %d", granuleMode, cur.Load())
+			}
+		}
+	}
+
+	// Regression: rejected multi-predicate granule must NOT allocate ws.matchedRows,
+	// and tight maxMem on survivor growth must stay within budget and fail open cleanly.
+	{
+		const nRows = 1024
+		colA := make([]int64, nRows)
+		colB := make([]int64, nRows)
+		for i := range colA {
+			colA[i] = 77777 // 100% match pred 0
+			colB[i] = 1     // 0% match pred 1 (wants 0)
+		}
+		rejBatch := &collections.ProjectedColumnBatch{
+			Rows:                     nRows,
+			Generation:               3,
+			PartID:                   1,
+			PartIdx:                  0,
+			GranulePhysicalFirstRows: []int{0},
+			Columns: []collections.ProjectedColumnSlice{
+				{Name: "A", Kind: collections.ProjectedColumnInt64, Int64s: colA},
+				{Name: "B", Kind: collections.ProjectedColumnInt64, Int64s: colB},
+			},
+		}
+		rExpr := And(Eq(Field("A"), Lit(Int64Value(77777))), Eq(Field("B"), Lit(Int64Value(0))))
+		rSlots := map[string]int{"A": 0, "B": 1}
+		rCE, _ := CompileExpr(rExpr, func(p string) int { return rSlots[p] }, nil)
+		rPreds, _ := compileColumnarFastFilter(rCE)
+		pf := buildColumnarPreFilterSpec([]string{"A", "B", "Payload"}, rCE, rPreds, NullSemanticsSQL, 1, false)
+		var cur atomic.Int64
+		pf.setMemoryBudget(&cur, 256)
+		pf.setCollectSurvivors(true)
+		preFn := pf.makePreFilterGranuleFn(context.Background(), nil, 0, nil)
+		keep, err := preFn(0, rejBatch)
+		if err != nil || keep {
+			t.Fatalf("expected rejected granule keep=false err=nil, got keep=%v err=%v", keep, err)
+		}
+		if cap(pf.workers[0].matchedRows) != 0 || pf.workers[0].matchedRowsAcc != 0 || cur.Load() != 0 {
+			t.Fatalf("rejected granule allocated survivor buffer: cap=%d acc=%d cur=%d", cap(pf.workers[0].matchedRows), pf.workers[0].matchedRowsAcc, cur.Load())
+		}
+
+		// Now make all 1024 rows match so survivor slice (8192 B) exceeds 256 B budget:
+		// must fail open (keep=true, matchedValid=false) without exceeding budget.
+		for i := range colB {
+			colB[i] = 0
+		}
+		keep, err = preFn(0, rejBatch)
+		if err != nil || !keep {
+			t.Fatalf("tight-budget survivor granule expected fail-open keep=true err=nil, got keep=%v err=%v", keep, err)
+		}
+		if _, handoffOK := pf.consumePreFilteredRows(0, rejBatch); handoffOK {
+			t.Fatalf("expected handoff disabled when survivor growth exceeds maxMem")
+		}
+		if cur.Load() > 256 {
+			t.Fatalf("survivor accounting exceeded budget: cur=%d > 256", cur.Load())
+		}
+		pf.release()
+		if cur.Load() != 0 {
+			t.Fatalf("expected cur=0 after pf.release(), got %d", cur.Load())
+		}
+	}
+
 	// 2. Concurrent -race stress test across columnarPartLUTCache & columnarPreFilterSpec.
 	makeDictCol := func(name string, dictSize, rows int, hitEvery int) collections.ProjectedColumnSlice {
 		var arena []byte

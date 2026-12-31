@@ -4780,6 +4780,11 @@ var globalStrDistinctDictRefForceDisable atomic.Bool
 // shared read-only hot inline dedup table).
 var globalStrDistinctW16COptForceDisable atomic.Bool
 
+// globalStrDistinctDictOnlyForceDisable is an internal test-only toggle used
+// by parity tests and A/B microbenchmarks to disable the zero-row-code
+// dictionary-only fast path in tryExecColumnarGlobalStringCountDistinct.
+var globalStrDistinctDictOnlyForceDisable atomic.Bool
+
 // globalStrDistinctDictRefAllowPartHook is an optional test-only predicate that
 // can selectively force specific parts onto the inline fallback path to test
 // mixed immutable + non-immutable part execution end-to-end.
@@ -6646,18 +6651,25 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	}
 	for w := 0; w < workers; w++ {
 		workerPartLUTs[w].setMemoryBudget(&curMem, maxMem)
+	}
+	ensureWorkerParts := func(workerID int) *globalStrDistinctWorkerParts {
+		if wp := workerParts[workerID]; wp != nil {
+			return wp
+		}
 		if tinyBudget {
-			workerParts[w] = &globalStrDistinctWorkerParts{}
-			continue
+			wp := &globalStrDistinctWorkerParts{}
+			workerParts[workerID] = wp
+			return wp
 		}
 		wp := acquireGlobalStrDistinctWorkerParts(perWorkerPoolCap)
-		workerParts[w] = wp
 		if wp.cachedCapBytes > 0 {
 			if !tryReserveAtomicMem(&curMem, &peakMem, wp.cachedCapBytes, maxMem) {
 				releaseGlobalStrDistinctWorkerParts(wp, nil)
-				workerParts[w] = &globalStrDistinctWorkerParts{}
+				wp = &globalStrDistinctWorkerParts{}
 			}
 		}
+		workerParts[workerID] = wp
+		return wp
 	}
 
 	registerDictRef := func(arena []byte, offsets []uint32) (uint32, globalStrDictRefView, bool) {
@@ -7165,300 +7177,130 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		return err
 	}
 
-	// Phase 1: lock-free parallel zero-copy scan & 64-way chunked hash partitioning.
-	var filterOnlyCols []bool
-	if hasFastFilter && len(zonePreds) > 0 {
-		nonFilterSlots := map[int]bool{colSlot: true}
-		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
-	}
-	var preFilter *columnarPreFilterSpec
-	if hasFastFilter {
-		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
-		preFilter.setMemoryBudget(&curMem, maxMem)
-		defer preFilter.release()
-	}
-	scanOpts := collections.ColumnarBatchScanOptions{
-		EnforceRLS:                    true,
-		Workers:                       workers,
-		ZonePredicates:                zonePreds,
-		FilterOnlyColumns:             filterOnlyCols,
-		SkipStringDictMaterialization: true,
-		SkipDictBytesMaterialization:  true,
-		PopulateDictHashes:            wantPopulateDictHashes(len(dictReqs) == 0),
-		DictRequirements:              dictReqs,
-		ZeroCopyGranules:              preFilter == nil,
-		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
-	}
-	if preFilter != nil {
-		scanOpts.PreFilterColumns = preFilter.preFilterColumns()
-		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
-	}
-	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
-		if fallbackNeeded.Load() {
-			return collections.ErrColumnQueryPlanUnsupported
+	// Phase 1A: Zero-row-code dictionary-only fast path for completely
+	// unfiltered COUNT(DISTINCT <non-nullable dict string>) on insert-only
+	// non-RLS collections. Skips reading, decompressing, and scanning all
+	// row-level DictCodes blocks completely.
+	var (
+		scanStats    collections.ColumnarBatchScanStats
+		usedDictOnly bool
+	)
+	if cp.filterExpr == nil && maxScan <= 0 && !globalStrDistinctDictOnlyForceDisable.Load() {
+		wantHooks := globalStrDistinctStatsHook.Load() != nil ||
+			inlineObs != nil ||
+			globalStrDistinctDropPreHashesHook.Load() != nil ||
+			globalStrDistinctDictRefAllowPartHook.Load() != nil
+		dictScanOpts := collections.ColumnStringDictScanOptions{
+			Workers:                workers,
+			PopulateDictHashes:     wantPopulateDictHashes(true),
+			SkipHashesIfSinglePart: !wantHooks,
 		}
-		if workerID < 0 || workerID >= workers {
-			fallbackNeeded.Store(true)
-			return collections.ErrColumnQueryPlanUnsupported
-		}
-		if colSlot >= len(batch.Columns) || batch.Columns[colSlot].Kind != collections.ProjectedColumnString {
-			fallbackNeeded.Store(true)
-			return collections.ErrColumnQueryPlanUnsupported
-		}
-		col := &batch.Columns[colSlot]
-		vis := batch.Visible
-		if preFilter == nil {
-			visCount := columnarBatchVisibleRows(batch)
-			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-				return ErrScanLimitExceeded
-			}
-		}
-		if batch.Rows == 0 {
-			return nil
-		}
-
-		var matched []int
-		filtered := false
-		if hasFastFilter && !allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
-			selIn := workerSelRows[workerID][:0]
-			if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
-				workerSelRows[workerID] = matched[:0]
-				if len(matched) == 0 {
-					return nil
-				}
-				filtered = true
-			} else {
-				luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
-				if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
-					return budgetErr
-				}
-				if !ok {
-					fallbackNeeded.Store(true)
+		var (
+			singlePartDone     atomic.Bool
+			singlePartDistinct atomic.Int64
+		)
+		dictStats, dictErr := cp.col.ScanColumnStringDictionariesParallel(
+			ctx,
+			cp.columnarFields[colSlot],
+			dictScanOpts,
+			func(workerID int, part *collections.ColumnStringDictionaryPart) error {
+				if workerID < 0 || workerID >= workers {
 					return collections.ErrColumnQueryPlanUnsupported
 				}
-				if impossible {
+				scanCount.Add(int64(part.Rows))
+				dictLen := part.DictLen
+				if dictLen <= 0 {
 					return nil
 				}
-				if !allTrue && len(order) > 0 {
-					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
-					workerSelRows[workerID] = matched[:0]
-					if len(matched) == 0 {
-						return nil
-					}
-					filtered = true
-				}
-			}
-		}
-
-		nullable := col.Valid != nil || col.Missing != nil
-		wp := workerParts[workerID]
-
-		// Primary fast path: dictionary-encoded string column with cross-granule
-		// per-part seen persistence so each dict code is hashed/scattered once per part.
-		if isDictStringColumn(col, batch.Rows) {
-			dictLen := dictColumnLen(col)
-			if dictLen == 0 {
-				return nil
-			}
-			if maxMem > 0 && int64(dictLen) > maxMem/2 {
-				fallbackNeeded.Store(true)
-				return collections.ErrColumnQueryPlanUnsupported
-			}
-			// Ensure workerNewCodes[workerID] has capacity >= dictLen (so append
-			// inside the granule loop can never grow uncharged) and charge its
-			// exact backing capacity against curMem/peakMem; fall back to the
-			// zero-extra-memory 2-state seen scan whenever budget is tight.
-			useNewCodes := false
-			if !tinyBudget {
-				maxScratchBytes := int64(0)
-				if maxMem > 0 {
-					maxScratchBytes = maxMem / int64(workers*4)
-				}
-				if cap(workerNewCodes[workerID]) >= dictLen && (maxMem <= 0 || workerNewCodesMem[workerID] == int64(cap(workerNewCodes[workerID]))*4) {
-					useNewCodes = true
-				} else if maxMem <= 0 || int64(dictLen)*4 <= maxScratchBytes {
-					if workerNewCodes[workerID] != nil {
-						releaseGlobalStrNewCodesSlab(workerNewCodes[workerID])
-						workerNewCodes[workerID] = nil
-						if workerNewCodesMem[workerID] > 0 {
-							curMem.Add(-workerNewCodesMem[workerID])
-							workerNewCodesMem[workerID] = 0
-						}
-					}
-					if cand := acquireGlobalStrNewCodesSlab(dictLen, maxScratchBytes); cand != nil {
-						needBytes := int64(cap(cand)) * 4
-						if tryReserveAtomicMem(&curMem, &peakMem, needBytes, maxMem) {
-							workerNewCodes[workerID] = cand
-							workerNewCodesMem[workerID] = needBytes
-							useNewCodes = true
-						} else {
-							releaseGlobalStrNewCodesSlab(cand)
-						}
-					}
-				}
-			}
-
-			wantUseBits := useW16COpt && useNewCodes
-			tr := &workerPartTrack[workerID]
-			sameDictPart := tr.hasLast &&
-				tr.useBits == wantUseBits &&
-				(batch.Generation != 0 || batch.PartID != 0) &&
-				tr.gen == batch.Generation &&
-				tr.partID == batch.PartID &&
-				tr.partIdx == batch.PartIdx &&
-				tr.dictLen == dictLen
-			if !sameDictPart {
-				if wantUseBits {
-					words := (dictLen + 63) >> 6
-					if cap(workerSeenBits[workerID]) < words {
-						if workerSeenBits[workerID] != nil {
-							releaseGlobalStrSeenBitsSlab(workerSeenBits[workerID])
-						}
-						workerSeenBits[workerID] = acquireGlobalStrSeenBitsSlab(words)
-					} else {
-						workerSeenBits[workerID] = workerSeenBits[workerID][:words]
-						clear(workerSeenBits[workerID])
-					}
-				} else {
-					if cap(workerSeen[workerID]) < dictLen {
-						if workerSeen[workerID] != nil {
-							releaseUint8Slab(workerSeen[workerID])
-						}
-						workerSeen[workerID] = acquireUint8Slab(dictLen)
-					} else {
-						workerSeen[workerID] = workerSeen[workerID][:dictLen]
-						clear(workerSeen[workerID])
-					}
-				}
-				if tr.hotBuilder != nil {
-					tr.hotSeedParts++
-					if tr.hotSeedParts >= globalStrHotInlineSeedParts {
-						if tr.hotBuilder.count > 0 {
-							sharedHot.Store(tr.hotBuilder)
-						}
-						tr.hotBuilder = nil
-					}
-				}
-				tr.hasLast = true
-				tr.useBits = wantUseBits
-				tr.seenTotal = 0
-				tr.gen = batch.Generation
-				tr.partID = batch.PartID
-				tr.partIdx = batch.PartIdx
-				tr.dictLen = dictLen
-				tr.dictRefDone = false
-				tr.hasDictRef = false
-				tr.dictRefID = 0
-				tr.dictOffPtr = nil
-			}
-			pinDictRef := func() (uint32, bool) {
-				if !col.DictImmutable || len(col.DictOffsets) != dictLen+1 || len(col.DictHashes) < dictLen || globalStrDistinctDictRefForceDisable.Load() {
-					return 0, false
-				}
-				offPtr := &col.DictOffsets[0]
-				if tr.dictRefDone && tr.dictOffPtr == offPtr {
-					return tr.dictRefID, tr.hasDictRef
-				}
-				backingBytes := int64(len(col.DictArena)) + int64(len(col.DictOffsets))*4
-				if !bypassCostModel {
-					if int64(len(col.DictArena)) < int64(dictLen)*globalStrDictRefMinAvgLen || backingBytes > dictRefWorkingSetCap {
-						tr.dictRefDone = true
-						tr.hasDictRef = false
-						tr.dictOffPtr = offPtr
-						return 0, false
-					}
-				}
-				if maxMem > 0 && (maxMem < minDictRefMaxMemBytes || backingBytes > maxDictRefBudget) {
-					tr.dictRefDone = true
-					tr.hasDictRef = false
-					tr.dictOffPtr = offPtr
-					return 0, false
-				}
-				if hook := globalStrDistinctDictRefAllowPartHook.Load(); hook != nil && !(*hook)(batch) {
-					tr.dictRefDone = true
-					tr.hasDictRef = false
-					tr.dictOffPtr = offPtr
-					return 0, false
-				}
-				id, snap, ok := registerDictRef(col.DictArena, col.DictOffsets)
-				tr.dictRefDone = true
-				tr.dictOffPtr = offPtr
-				if !ok {
-					tr.hasDictRef = false
-					tr.dictRefID = 0
-					return 0, false
-				}
-				tr.hasDictRef = true
-				tr.dictRefID = id
-				workerRegSnap[workerID] = snap
-				return id, true
-			}
-
-			if useNewCodes {
-				if useW16COpt && tr.seenTotal >= dictLen && dictLen > 0 {
+				if part.PartCount == 1 && !wantHooks {
+					singlePartDistinct.Store(int64(dictLen))
+					singlePartDone.Store(true)
 					return nil
 				}
-				newCodes := workerNewCodes[workerID][:0]
-				if wantUseBits {
-					seenBits := workerSeenBits[workerID]
-					if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
-						newCodes = collectGlobalStrDistinctNewCodesBitsU32(codesU32, col, batch.Rows, vis, nullable, filtered, matched, seenBits, dictLen, newCodes)
-					} else {
-						newCodes = collectGlobalStrDistinctNewCodesBits(col.DictCodes, col, batch.Rows, vis, nullable, filtered, matched, seenBits, dictLen, newCodes)
-					}
-				} else {
-					seen := workerSeen[workerID][:dictLen]
-					if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
-						newCodes = collectGlobalStrDistinctNewCodes(codesU32, col, batch.Rows, vis, nullable, filtered, matched, seen, newCodes)
-					} else {
-						newCodes = collectGlobalStrDistinctNewCodes(col.DictCodes, col, batch.Rows, vis, nullable, filtered, matched, seen, newCodes)
-					}
-				}
-				workerNewCodes[workerID] = newCodes[:0]
-				if len(newCodes) == 0 {
-					return nil
-				}
-				tr.seenTotal += len(newCodes)
-				preHashes := col.DictHashes
+
+				wp := ensureWorkerParts(workerID)
+				tr := &workerPartTrack[workerID]
+
+				preHashes := part.DictHashes
 				hasPreHashes := len(preHashes) >= dictLen
 				if hasPreHashes {
-					if hook := globalStrDistinctDropPreHashesHook.Load(); hook != nil && (*hook)(batch) {
-						hasPreHashes = false
-					} else {
+					if hook := globalStrDistinctDropPreHashesHook.Load(); hook != nil {
+						stub := collections.ProjectedColumnBatch{
+							Generation: part.Generation,
+							PartID:     part.PartID,
+							PartIdx:    part.PartIdx,
+							Rows:       part.Rows,
+						}
+						if (*hook)(&stub) {
+							hasPreHashes = false
+						}
+					}
+					if hasPreHashes {
 						preHashes = preHashes[:dictLen]
 					}
 				}
-				if refID, ok := pinDictRef(); ok {
-					refHi := uint64(refID) << 32
-					dictOffsets := col.DictOffsets
-					for i, ci := range newCodes {
-						if i&1023 == 0 {
-							if err := ctx.Err(); err != nil {
-								return err
+
+				// Try zero-copy dict-ref pinning when backed by an immutable flat dict.
+				canPinDictRef := part.DictImmutable &&
+					len(part.DictOffsets) == dictLen+1 &&
+					hasPreHashes &&
+					!globalStrDistinctDictRefForceDisable.Load()
+				if canPinDictRef {
+					backingBytes := int64(len(part.DictArena)) + int64(len(part.DictOffsets))*4
+					if !bypassCostModel && (int64(len(part.DictArena)) < int64(dictLen)*globalStrDictRefMinAvgLen || backingBytes > dictRefWorkingSetCap) {
+						canPinDictRef = false
+					}
+					if canPinDictRef && maxMem > 0 && (maxMem < minDictRefMaxMemBytes || backingBytes > maxDictRefBudget) {
+						canPinDictRef = false
+					}
+					if canPinDictRef {
+						if hook := globalStrDistinctDictRefAllowPartHook.Load(); hook != nil {
+							stub := collections.ProjectedColumnBatch{
+								Generation: part.Generation,
+								PartID:     part.PartID,
+								PartIdx:    part.PartIdx,
+								Rows:       part.Rows,
+							}
+							if !(*hook)(&stub) {
+								canPinDictRef = false
 							}
 						}
-						h := preHashes[ci]
-						if h == emptyStrXXH3Hash && dictOffsets[ci] == dictOffsets[ci+1] {
-							hasEmpty.Store(true)
-							continue
-						}
-						partIdx := int(h >> globalStrDistinctPartShift)
-						rb := &wp.refParts[partIdx]
-						refCode := refHi | uint64(ci)
-						if len(rb.buf)+globalStrDictRefRecSize <= cap(rb.buf) {
-							rb.appendInline(h, refCode)
-							continue
-						}
-						if err := appendRefPartitionedSlow(workerID, wp, partIdx, h, refCode); err != nil {
-							return err
+					}
+					if canPinDictRef {
+						if refID, snap, ok := registerDictRef(part.DictArena, part.DictOffsets); ok {
+							workerRegSnap[workerID] = snap
+							refHi := uint64(refID) << 32
+							dictOffsets := part.DictOffsets
+							for ci := 0; ci < dictLen; ci++ {
+								if ci&1023 == 0 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+								h := preHashes[ci]
+								if h == emptyStrXXH3Hash && dictOffsets[ci] == dictOffsets[ci+1] {
+									hasEmpty.Store(true)
+									continue
+								}
+								partIdx := int(h >> globalStrDistinctPartShift)
+								rb := &wp.refParts[partIdx]
+								refCode := refHi | uint64(ci)
+								if len(rb.buf)+globalStrDictRefRecSize <= cap(rb.buf) {
+									rb.appendInline(h, refCode)
+									continue
+								}
+								if err := appendRefPartitionedSlow(workerID, wp, partIdx, h, refCode); err != nil {
+									return err
+								}
+							}
+							return nil
 						}
 					}
-					return nil
 				}
-				if len(col.DictOffsets) > 1 {
-					dictArena := col.DictArena
-					dictOffsets := col.DictOffsets
+
+				if len(part.DictOffsets) > 1 {
+					dictArena := part.DictArena
+					dictOffsets := part.DictOffsets
 					if hasPreHashes {
 						if useW16COpt {
 							if inlineObs != nil {
@@ -7485,8 +7327,8 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							}
 							partCur := &wp.partCur
 							partRecs := &wp.partRecs
-							for i, ci := range newCodes {
-								if i&1023 == 0 {
+							for ci := 0; ci < dictLen; ci++ {
+								if ci&1023 == 0 {
 									if err := ctx.Err(); err != nil {
 										return err
 									}
@@ -7546,7 +7388,6 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 										}
 									} else if builder != nil {
 										if builder.insertIfAbsent(h, b) {
-											// Already emitted in an earlier seed part by this builder!
 											continue
 										}
 									}
@@ -7597,12 +7438,23 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 								}
 								partCur[partIdx] = wp.parts[partIdx].buf
 							}
+							// Publish sharedHot only AFTER all entries inserted into builder
+							// during this part have been emitted into wp.
+							if tr.hotBuilder != nil {
+								tr.hotSeedParts++
+								if tr.hotSeedParts >= globalStrHotInlineSeedParts {
+									if tr.hotBuilder.count > 0 {
+										sharedHot.Store(tr.hotBuilder)
+									}
+									tr.hotBuilder = nil
+								}
+							}
 						} else {
 							if inlineObs != nil {
 								inlineObs.fallbackBatches.Add(1)
 							}
-							for i, ci := range newCodes {
-								if i&1023 == 0 {
+							for ci := 0; ci < dictLen; ci++ {
+								if ci&1023 == 0 {
 									if err := ctx.Err(); err != nil {
 										return err
 									}
@@ -7617,8 +7469,8 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 						if inlineObs != nil {
 							inlineObs.fallbackBatches.Add(1)
 						}
-						for i, ci := range newCodes {
-							if i&1023 == 0 {
+						for ci := 0; ci < dictLen; ci++ {
+							if ci&1023 == 0 {
 								if err := ctx.Err(); err != nil {
 									return err
 								}
@@ -7631,10 +7483,10 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					}
 					return nil
 				}
-				if col.DictBytes != nil {
-					dictBytes := col.DictBytes
-					for i, ci := range newCodes {
-						if i&1023 == 0 {
+				if part.DictBytes != nil {
+					dictBytes := part.DictBytes
+					for ci := 0; ci < dictLen; ci++ {
+						if ci&1023 == 0 {
 							if err := ctx.Err(); err != nil {
 								return err
 							}
@@ -7651,8 +7503,695 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					}
 					return nil
 				}
-				for i, ci := range newCodes {
-					if i&1023 == 0 {
+				for ci := 0; ci < dictLen; ci++ {
+					if ci&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					var err error
+					if hasPreHashes {
+						err = appendPartitionedWithHash(workerID, wp, preHashes[ci], stringAsReadOnlyBytes(part.Dict[ci]))
+					} else {
+						err = appendPartitioned(workerID, wp, stringAsReadOnlyBytes(part.Dict[ci]))
+					}
+					if err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		)
+		if dictErr == nil {
+			scanStats = dictStats
+			usedDictOnly = true
+			if singlePartDone.Load() && scanStats.PartsTotal == 1 {
+				total := singlePartDistinct.Load()
+				stats.RowsExamined = scanCount.Load()
+				stats.PrimaryDocsRead = 0
+				stats.FullDocsMaterialized = 0
+				recordColumnarScanStats(stats, scanStats)
+				notifyColumnarPreFilterStatsHook(scanStats)
+				stats.GroupsCreated = 1
+				stats.MemoryBytesUsed = peakMem.Load()
+				rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)
+				return rows, true, err
+			}
+		} else if errors.Is(dictErr, collections.ErrColumnQueryPlanUnsupported) {
+			// Cleanly discard any partial Phase-1 state (e.g. if a pre-evolution
+			// part triggered fallback after another worker processed a part).
+			for w := range workerCompSets {
+				releaseCompSet(w)
+			}
+			for w := range workerRefCompSets {
+				releaseRefCompSet(w)
+			}
+			if hm := sharedHotMem.Swap(0); hm > 0 {
+				curMem.Add(-hm)
+			}
+			sharedHot.Store(nil)
+			sharedHotClaimed.Store(false)
+			if hd := sharedHotOwned.Swap(nil); hd != nil {
+				releaseGlobalStrSharedHotInline(hd)
+			}
+			for w := range workerParts {
+				if workerParts[w] != nil {
+					workerParts[w].syncPartCurAll()
+					releaseGlobalStrDistinctWorkerParts(workerParts[w], &curMem)
+					workerParts[w] = nil
+				}
+			}
+			dictRefMu.Lock()
+			if dictRefMem > 0 {
+				curMem.Add(-dictRefMem)
+				dictRefMem = 0
+			}
+			dictRefBlocks = nil
+			clear(dictRefByPtr)
+			dictRefCount = 0
+			dictRefBackingBytes = 0
+			dictRefMu.Unlock()
+			clear(workerPartTrack)
+			clear(workerRegSnap)
+			scanCount.Store(0)
+			curMem.Store(0)
+			peakMem.Store(0)
+			hasEmpty.Store(false)
+		} else {
+			return nil, true, dictErr
+		}
+	}
+
+	// Phase 1B: lock-free parallel zero-copy scan & 64-way chunked hash partitioning.
+	if !usedDictOnly {
+		var filterOnlyCols []bool
+		if hasFastFilter && len(zonePreds) > 0 {
+			nonFilterSlots := map[int]bool{colSlot: true}
+			filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
+		}
+		var preFilter *columnarPreFilterSpec
+		if hasFastFilter {
+			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+			preFilter.setMemoryBudget(&curMem, maxMem)
+			defer preFilter.release()
+		}
+		scanOpts := collections.ColumnarBatchScanOptions{
+			EnforceRLS:                    true,
+			Workers:                       workers,
+			ZonePredicates:                zonePreds,
+			FilterOnlyColumns:             filterOnlyCols,
+			SkipStringDictMaterialization: true,
+			SkipDictBytesMaterialization:  true,
+			PopulateDictHashes:            wantPopulateDictHashes(len(dictReqs) == 0),
+			DictRequirements:              dictReqs,
+			ZeroCopyGranules:              preFilter == nil,
+			AcceptDictCodesU32:            wantAcceptDictCodesU32(),
+		}
+		if preFilter != nil {
+			scanOpts.PreFilterColumns = preFilter.preFilterColumns()
+			scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
+		}
+		var err error
+		scanStats, err = cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+			if fallbackNeeded.Load() {
+				return collections.ErrColumnQueryPlanUnsupported
+			}
+			if workerID < 0 || workerID >= workers {
+				fallbackNeeded.Store(true)
+				return collections.ErrColumnQueryPlanUnsupported
+			}
+			if colSlot >= len(batch.Columns) || batch.Columns[colSlot].Kind != collections.ProjectedColumnString {
+				fallbackNeeded.Store(true)
+				return collections.ErrColumnQueryPlanUnsupported
+			}
+			col := &batch.Columns[colSlot]
+			vis := batch.Visible
+			if preFilter == nil {
+				visCount := columnarBatchVisibleRows(batch)
+				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+					return ErrScanLimitExceeded
+				}
+			}
+			if batch.Rows == 0 {
+				return nil
+			}
+
+			var matched []int
+			filtered := false
+			if hasFastFilter && !allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
+				selIn := workerSelRows[workerID][:0]
+				if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+					workerSelRows[workerID] = matched[:0]
+					if len(matched) == 0 {
+						return nil
+					}
+					filtered = true
+				} else {
+					luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+					if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
+						return budgetErr
+					}
+					if !ok {
+						fallbackNeeded.Store(true)
+						return collections.ErrColumnQueryPlanUnsupported
+					}
+					if impossible {
+						return nil
+					}
+					if !allTrue && len(order) > 0 {
+						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+						workerSelRows[workerID] = matched[:0]
+						if len(matched) == 0 {
+							return nil
+						}
+						filtered = true
+					}
+				}
+			}
+
+			nullable := col.Valid != nil || col.Missing != nil
+			wp := ensureWorkerParts(workerID)
+
+			// Primary fast path: dictionary-encoded string column with cross-granule
+			// per-part seen persistence so each dict code is hashed/scattered once per part.
+			if isDictStringColumn(col, batch.Rows) {
+				dictLen := dictColumnLen(col)
+				if dictLen == 0 {
+					return nil
+				}
+				if maxMem > 0 && int64(dictLen) > maxMem/2 {
+					fallbackNeeded.Store(true)
+					return collections.ErrColumnQueryPlanUnsupported
+				}
+				// Ensure workerNewCodes[workerID] has capacity >= dictLen (so append
+				// inside the granule loop can never grow uncharged) and charge its
+				// exact backing capacity against curMem/peakMem; fall back to the
+				// zero-extra-memory 2-state seen scan whenever budget is tight.
+				useNewCodes := false
+				if !tinyBudget {
+					maxScratchBytes := int64(0)
+					if maxMem > 0 {
+						maxScratchBytes = maxMem / int64(workers*4)
+					}
+					if cap(workerNewCodes[workerID]) >= dictLen && (maxMem <= 0 || workerNewCodesMem[workerID] == int64(cap(workerNewCodes[workerID]))*4) {
+						useNewCodes = true
+					} else if maxMem <= 0 || int64(dictLen)*4 <= maxScratchBytes {
+						if workerNewCodes[workerID] != nil {
+							releaseGlobalStrNewCodesSlab(workerNewCodes[workerID])
+							workerNewCodes[workerID] = nil
+							if workerNewCodesMem[workerID] > 0 {
+								curMem.Add(-workerNewCodesMem[workerID])
+								workerNewCodesMem[workerID] = 0
+							}
+						}
+						if cand := acquireGlobalStrNewCodesSlab(dictLen, maxScratchBytes); cand != nil {
+							needBytes := int64(cap(cand)) * 4
+							if tryReserveAtomicMem(&curMem, &peakMem, needBytes, maxMem) {
+								workerNewCodes[workerID] = cand
+								workerNewCodesMem[workerID] = needBytes
+								useNewCodes = true
+							} else {
+								releaseGlobalStrNewCodesSlab(cand)
+							}
+						}
+					}
+				}
+
+				wantUseBits := useW16COpt && useNewCodes
+				tr := &workerPartTrack[workerID]
+				sameDictPart := tr.hasLast &&
+					tr.useBits == wantUseBits &&
+					(batch.Generation != 0 || batch.PartID != 0) &&
+					tr.gen == batch.Generation &&
+					tr.partID == batch.PartID &&
+					tr.partIdx == batch.PartIdx &&
+					tr.dictLen == dictLen
+				if !sameDictPart {
+					if wantUseBits {
+						words := (dictLen + 63) >> 6
+						if cap(workerSeenBits[workerID]) < words {
+							if workerSeenBits[workerID] != nil {
+								releaseGlobalStrSeenBitsSlab(workerSeenBits[workerID])
+							}
+							workerSeenBits[workerID] = acquireGlobalStrSeenBitsSlab(words)
+						} else {
+							workerSeenBits[workerID] = workerSeenBits[workerID][:words]
+							clear(workerSeenBits[workerID])
+						}
+					} else {
+						if cap(workerSeen[workerID]) < dictLen {
+							if workerSeen[workerID] != nil {
+								releaseUint8Slab(workerSeen[workerID])
+							}
+							workerSeen[workerID] = acquireUint8Slab(dictLen)
+						} else {
+							workerSeen[workerID] = workerSeen[workerID][:dictLen]
+							clear(workerSeen[workerID])
+						}
+					}
+					if tr.hotBuilder != nil {
+						tr.hotSeedParts++
+						if tr.hotSeedParts >= globalStrHotInlineSeedParts {
+							if tr.hotBuilder.count > 0 {
+								sharedHot.Store(tr.hotBuilder)
+							}
+							tr.hotBuilder = nil
+						}
+					}
+					tr.hasLast = true
+					tr.useBits = wantUseBits
+					tr.seenTotal = 0
+					tr.gen = batch.Generation
+					tr.partID = batch.PartID
+					tr.partIdx = batch.PartIdx
+					tr.dictLen = dictLen
+					tr.dictRefDone = false
+					tr.hasDictRef = false
+					tr.dictRefID = 0
+					tr.dictOffPtr = nil
+				}
+				pinDictRef := func() (uint32, bool) {
+					if !col.DictImmutable || len(col.DictOffsets) != dictLen+1 || len(col.DictHashes) < dictLen || globalStrDistinctDictRefForceDisable.Load() {
+						return 0, false
+					}
+					offPtr := &col.DictOffsets[0]
+					if tr.dictRefDone && tr.dictOffPtr == offPtr {
+						return tr.dictRefID, tr.hasDictRef
+					}
+					backingBytes := int64(len(col.DictArena)) + int64(len(col.DictOffsets))*4
+					if !bypassCostModel {
+						if int64(len(col.DictArena)) < int64(dictLen)*globalStrDictRefMinAvgLen || backingBytes > dictRefWorkingSetCap {
+							tr.dictRefDone = true
+							tr.hasDictRef = false
+							tr.dictOffPtr = offPtr
+							return 0, false
+						}
+					}
+					if maxMem > 0 && (maxMem < minDictRefMaxMemBytes || backingBytes > maxDictRefBudget) {
+						tr.dictRefDone = true
+						tr.hasDictRef = false
+						tr.dictOffPtr = offPtr
+						return 0, false
+					}
+					if hook := globalStrDistinctDictRefAllowPartHook.Load(); hook != nil && !(*hook)(batch) {
+						tr.dictRefDone = true
+						tr.hasDictRef = false
+						tr.dictOffPtr = offPtr
+						return 0, false
+					}
+					id, snap, ok := registerDictRef(col.DictArena, col.DictOffsets)
+					tr.dictRefDone = true
+					tr.dictOffPtr = offPtr
+					if !ok {
+						tr.hasDictRef = false
+						tr.dictRefID = 0
+						return 0, false
+					}
+					tr.hasDictRef = true
+					tr.dictRefID = id
+					workerRegSnap[workerID] = snap
+					return id, true
+				}
+
+				if useNewCodes {
+					if useW16COpt && tr.seenTotal >= dictLen && dictLen > 0 {
+						return nil
+					}
+					newCodes := workerNewCodes[workerID][:0]
+					if wantUseBits {
+						seenBits := workerSeenBits[workerID]
+						if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+							newCodes = collectGlobalStrDistinctNewCodesBitsU32(codesU32, col, batch.Rows, vis, nullable, filtered, matched, seenBits, dictLen, newCodes)
+						} else {
+							newCodes = collectGlobalStrDistinctNewCodesBits(col.DictCodes, col, batch.Rows, vis, nullable, filtered, matched, seenBits, dictLen, newCodes)
+						}
+					} else {
+						seen := workerSeen[workerID][:dictLen]
+						if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+							newCodes = collectGlobalStrDistinctNewCodes(codesU32, col, batch.Rows, vis, nullable, filtered, matched, seen, newCodes)
+						} else {
+							newCodes = collectGlobalStrDistinctNewCodes(col.DictCodes, col, batch.Rows, vis, nullable, filtered, matched, seen, newCodes)
+						}
+					}
+					workerNewCodes[workerID] = newCodes[:0]
+					if len(newCodes) == 0 {
+						return nil
+					}
+					tr.seenTotal += len(newCodes)
+					preHashes := col.DictHashes
+					hasPreHashes := len(preHashes) >= dictLen
+					if hasPreHashes {
+						if hook := globalStrDistinctDropPreHashesHook.Load(); hook != nil && (*hook)(batch) {
+							hasPreHashes = false
+						} else {
+							preHashes = preHashes[:dictLen]
+						}
+					}
+					if refID, ok := pinDictRef(); ok {
+						refHi := uint64(refID) << 32
+						dictOffsets := col.DictOffsets
+						for i, ci := range newCodes {
+							if i&1023 == 0 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+							h := preHashes[ci]
+							if h == emptyStrXXH3Hash && dictOffsets[ci] == dictOffsets[ci+1] {
+								hasEmpty.Store(true)
+								continue
+							}
+							partIdx := int(h >> globalStrDistinctPartShift)
+							rb := &wp.refParts[partIdx]
+							refCode := refHi | uint64(ci)
+							if len(rb.buf)+globalStrDictRefRecSize <= cap(rb.buf) {
+								rb.appendInline(h, refCode)
+								continue
+							}
+							if err := appendRefPartitionedSlow(workerID, wp, partIdx, h, refCode); err != nil {
+								return err
+							}
+						}
+						return nil
+					}
+					if len(col.DictOffsets) > 1 {
+						dictArena := col.DictArena
+						dictOffsets := col.DictOffsets
+						if hasPreHashes {
+							if useW16COpt {
+								if inlineObs != nil {
+									inlineObs.fastBatches.Add(1)
+								}
+								var hot *globalStrSharedHotInline
+								if allowSharedHot && !tr.skipHot {
+									hot = sharedHot.Load()
+								}
+								builder := tr.hotBuilder
+								if allowSharedHot && hot == nil && builder == nil && !sharedHotClaimed.Load() {
+									if sharedHotClaimed.CompareAndSwap(false, true) {
+										if maxMem == 0 || tryReserveAtomicMem(&curMem, &peakMem, globalStrSharedHotInlineBytes, maxMem) {
+											if maxMem == 0 {
+												tryReserveAtomicMem(&curMem, &peakMem, globalStrSharedHotInlineBytes, 0)
+											}
+											builder = acquireGlobalStrSharedHotInline()
+											sharedHotMem.Store(globalStrSharedHotInlineBytes)
+											sharedHotOwned.Store(builder)
+											tr.hotBuilder = builder
+											tr.hotSeedParts = 0
+										}
+									}
+								}
+								partCur := &wp.partCur
+								partRecs := &wp.partRecs
+								for i, ci := range newCodes {
+									if i&1023 == 0 {
+										if err := ctx.Err(); err != nil {
+											return err
+										}
+									}
+									s0, s1 := dictOffsets[ci], dictOffsets[ci+1]
+									blen := int(s1 - s0)
+									if blen == 0 {
+										hasEmpty.Store(true)
+										continue
+									}
+									if uint64(blen) > math.MaxUint32-12 {
+										return ErrMemoryLimitExceeded
+									}
+									b := dictArena[s0:s1]
+									h := preHashes[ci]
+									if blen <= globalStrHotInlineMaxLen {
+										if hot != nil {
+											tr.hotProbes++
+											bk := &hot.buckets[h&globalStrHotInlineBucketMask]
+											if bk.s0.hash == h && bk.s0.n == uint8(blen) {
+												var eq bool
+												if blen >= 16 {
+													eq = binary.LittleEndian.Uint64(bk.s0.data[:8]) == binary.LittleEndian.Uint64(b[:8]) &&
+														binary.LittleEndian.Uint64(bk.s0.data[8:16]) == binary.LittleEndian.Uint64(b[8:16]) &&
+														binary.LittleEndian.Uint64(bk.s0.data[blen-8:blen]) == binary.LittleEndian.Uint64(b[blen-8:blen])
+												} else if blen >= 8 {
+													eq = binary.LittleEndian.Uint64(bk.s0.data[:8]) == binary.LittleEndian.Uint64(b[:8]) &&
+														binary.LittleEndian.Uint64(bk.s0.data[blen-8:blen]) == binary.LittleEndian.Uint64(b[blen-8:blen])
+												} else {
+													eq = fastBytesEqualSameLen(bk.s0.data[:blen], b)
+												}
+												if eq {
+													tr.hotHits++
+													continue
+												}
+											}
+											if bk.s1.hash == h && bk.s1.n == uint8(blen) {
+												var eq bool
+												if blen >= 16 {
+													eq = binary.LittleEndian.Uint64(bk.s1.data[:8]) == binary.LittleEndian.Uint64(b[:8]) &&
+														binary.LittleEndian.Uint64(bk.s1.data[8:16]) == binary.LittleEndian.Uint64(b[8:16]) &&
+														binary.LittleEndian.Uint64(bk.s1.data[blen-8:blen]) == binary.LittleEndian.Uint64(b[blen-8:blen])
+												} else if blen >= 8 {
+													eq = binary.LittleEndian.Uint64(bk.s1.data[:8]) == binary.LittleEndian.Uint64(b[:8]) &&
+														binary.LittleEndian.Uint64(bk.s1.data[blen-8:blen]) == binary.LittleEndian.Uint64(b[blen-8:blen])
+												} else {
+													eq = fastBytesEqualSameLen(bk.s1.data[:blen], b)
+												}
+												if eq {
+													tr.hotHits++
+													continue
+												}
+											}
+											if tr.hotProbes == globalStrSharedHotProbeCheck && tr.hotHits*100 < globalStrSharedHotProbeCheck*10 {
+												tr.skipHot = true
+												hot = nil
+											}
+										} else if builder != nil {
+											if builder.insertIfAbsent(h, b) {
+												// Already emitted in an earlier seed part by this builder!
+												continue
+											}
+										}
+									}
+									partIdx := int(h >> globalStrDistinctPartShift)
+									buf := partCur[partIdx]
+									recSize := 12 + blen
+									oldLen := len(buf)
+									need := oldLen + recSize
+									if need <= cap(buf) {
+										buf = buf[:need]
+										dst := buf[oldLen:need]
+										_ = dst[recSize-1]
+										binary.LittleEndian.PutUint64(dst[0:8], h)
+										binary.LittleEndian.PutUint32(dst[8:12], uint32(blen))
+										db := dst[12:]
+										_ = db[blen-1]
+										_ = b[blen-1]
+										if blen >= 16 && blen <= 32 {
+											binary.LittleEndian.PutUint64(db[0:8], binary.LittleEndian.Uint64(b[0:8]))
+											binary.LittleEndian.PutUint64(db[8:16], binary.LittleEndian.Uint64(b[8:16]))
+											binary.LittleEndian.PutUint64(db[blen-16:blen-8], binary.LittleEndian.Uint64(b[blen-16:blen-8]))
+											binary.LittleEndian.PutUint64(db[blen-8:blen], binary.LittleEndian.Uint64(b[blen-8:blen]))
+										} else if blen >= 8 && blen < 16 {
+											binary.LittleEndian.PutUint64(db[0:8], binary.LittleEndian.Uint64(b[0:8]))
+											binary.LittleEndian.PutUint64(db[blen-8:blen], binary.LittleEndian.Uint64(b[blen-8:blen]))
+										} else if blen >= 4 && blen < 8 {
+											binary.LittleEndian.PutUint32(db[0:4], binary.LittleEndian.Uint32(b[0:4]))
+											binary.LittleEndian.PutUint32(db[blen-4:blen], binary.LittleEndian.Uint32(b[blen-4:blen]))
+										} else if blen < 4 {
+											db[0] = b[0]
+											if blen > 1 {
+												db[1] = b[1]
+												if blen > 2 {
+													db[2] = b[2]
+												}
+											}
+										} else {
+											copy(db, b)
+										}
+										partCur[partIdx] = buf
+										partRecs[partIdx]++
+										continue
+									}
+									wp.syncPartCur(partIdx)
+									if err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize); err != nil {
+										return err
+									}
+									partCur[partIdx] = wp.parts[partIdx].buf
+								}
+							} else {
+								if inlineObs != nil {
+									inlineObs.fallbackBatches.Add(1)
+								}
+								for i, ci := range newCodes {
+									if i&1023 == 0 {
+										if err := ctx.Err(); err != nil {
+											return err
+										}
+									}
+									b := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
+									if err := appendPartitionedWithHash(workerID, wp, preHashes[ci], b); err != nil {
+										return err
+									}
+								}
+							}
+						} else {
+							if inlineObs != nil {
+								inlineObs.fallbackBatches.Add(1)
+							}
+							for i, ci := range newCodes {
+								if i&1023 == 0 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+								b := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
+								if err := appendPartitioned(workerID, wp, b); err != nil {
+									return err
+								}
+							}
+						}
+						return nil
+					}
+					if col.DictBytes != nil {
+						dictBytes := col.DictBytes
+						for i, ci := range newCodes {
+							if i&1023 == 0 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+							var err error
+							if hasPreHashes {
+								err = appendPartitionedWithHash(workerID, wp, preHashes[ci], dictBytes[ci])
+							} else {
+								err = appendPartitioned(workerID, wp, dictBytes[ci])
+							}
+							if err != nil {
+								return err
+							}
+						}
+						return nil
+					}
+					for i, ci := range newCodes {
+						if i&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						var err error
+						if hasPreHashes {
+							err = appendPartitionedWithHash(workerID, wp, preHashes[ci], stringAsReadOnlyBytes(col.Dict[ci]))
+						} else {
+							err = appendPartitioned(workerID, wp, stringAsReadOnlyBytes(col.Dict[ci]))
+						}
+						if err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+
+				// Tight-memory 2-state seen scan (0=unseen, 1=newly seen in granule, 2=already emitted).
+				seen := workerSeen[workerID][:dictLen]
+				var anyNew bool
+				if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+					anyNew = markGlobalStrDistinctSeen2State(codesU32, col, batch.Rows, vis, nullable, filtered, matched, seen)
+				} else {
+					anyNew = markGlobalStrDistinctSeen2State(col.DictCodes, col, batch.Rows, vis, nullable, filtered, matched, seen)
+				}
+				if !anyNew {
+					return nil
+				}
+
+				preHashes := col.DictHashes
+				hasPreHashes := len(preHashes) >= dictLen
+				if hasPreHashes {
+					preHashes = preHashes[:dictLen]
+				}
+				if refID, ok := pinDictRef(); ok {
+					refHi := uint64(refID) << 32
+					dictOffsets := col.DictOffsets
+					for ci, flag := range seen {
+						if flag != 1 {
+							continue
+						}
+						seen[ci] = 2
+						if ci&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						h := preHashes[ci]
+						if h == emptyStrXXH3Hash && dictOffsets[ci] == dictOffsets[ci+1] {
+							hasEmpty.Store(true)
+							continue
+						}
+						partIdx := int(h >> globalStrDistinctPartShift)
+						rb := &wp.refParts[partIdx]
+						refCode := refHi | uint64(ci)
+						if len(rb.buf)+globalStrDictRefRecSize <= cap(rb.buf) {
+							rb.appendInline(h, refCode)
+							continue
+						}
+						if err := appendRefPartitionedSlow(workerID, wp, partIdx, h, refCode); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				if len(col.DictOffsets) > 1 {
+					dictArena := col.DictArena
+					dictOffsets := col.DictOffsets
+					for ci, flag := range seen {
+						if flag != 1 {
+							continue
+						}
+						seen[ci] = 2
+						if ci&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						var err error
+						if hasPreHashes {
+							err = appendPartitionedWithHash(workerID, wp, preHashes[ci], dictArena[dictOffsets[ci]:dictOffsets[ci+1]])
+						} else {
+							err = appendPartitioned(workerID, wp, dictArena[dictOffsets[ci]:dictOffsets[ci+1]])
+						}
+						if err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				if col.DictBytes != nil {
+					dictBytes := col.DictBytes
+					for ci, flag := range seen {
+						if flag != 1 {
+							continue
+						}
+						seen[ci] = 2
+						if ci&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						var err error
+						if hasPreHashes {
+							err = appendPartitionedWithHash(workerID, wp, preHashes[ci], dictBytes[ci])
+						} else {
+							err = appendPartitioned(workerID, wp, dictBytes[ci])
+						}
+						if err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				for ci, flag := range seen {
+					if flag != 1 {
+						continue
+					}
+					seen[ci] = 2
+					if ci&1023 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
@@ -7670,186 +8209,67 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				return nil
 			}
 
-			// Tight-memory 2-state seen scan (0=unseen, 1=newly seen in granule, 2=already emitted).
-			seen := workerSeen[workerID][:dictLen]
-			var anyNew bool
-			if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
-				anyNew = markGlobalStrDistinctSeen2State(codesU32, col, batch.Rows, vis, nullable, filtered, matched, seen)
+			// Plain (non-dictionary) ProjectedColumnString path.
+			if len(col.Strings) != batch.Rows {
+				fallbackNeeded.Store(true)
+				return collections.ErrColumnQueryPlanUnsupported
+			}
+			var lastStr string
+			var hasLast bool
+			addPlainRow := func(r int) error {
+				if nullable && columnarRowIsNullOrMissing(col, r) {
+					return nil
+				}
+				v := col.Strings[r]
+				if len(v) == 0 {
+					hasEmpty.Store(true)
+					return nil
+				}
+				if hasLast && v == lastStr {
+					return nil
+				}
+				lastStr = v
+				hasLast = true
+				return appendPartitioned(workerID, wp, stringAsReadOnlyBytes(v))
+			}
+			if filtered {
+				for i, r := range matched {
+					if i&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					if err := addPlainRow(r); err != nil {
+						return err
+					}
+				}
 			} else {
-				anyNew = markGlobalStrDistinctSeen2State(col.DictCodes, col, batch.Rows, vis, nullable, filtered, matched, seen)
-			}
-			if !anyNew {
-				return nil
-			}
-
-			preHashes := col.DictHashes
-			hasPreHashes := len(preHashes) >= dictLen
-			if hasPreHashes {
-				preHashes = preHashes[:dictLen]
-			}
-			if refID, ok := pinDictRef(); ok {
-				refHi := uint64(refID) << 32
-				dictOffsets := col.DictOffsets
-				for ci, flag := range seen {
-					if flag != 1 {
-						continue
-					}
-					seen[ci] = 2
-					if ci&1023 == 0 {
+				for r := 0; r < batch.Rows; r++ {
+					if r&4095 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
 					}
-					h := preHashes[ci]
-					if h == emptyStrXXH3Hash && dictOffsets[ci] == dictOffsets[ci+1] {
-						hasEmpty.Store(true)
+					if vis != nil && !vis[r] {
 						continue
 					}
-					partIdx := int(h >> globalStrDistinctPartShift)
-					rb := &wp.refParts[partIdx]
-					refCode := refHi | uint64(ci)
-					if len(rb.buf)+globalStrDictRefRecSize <= cap(rb.buf) {
-						rb.appendInline(h, refCode)
-						continue
-					}
-					if err := appendRefPartitionedSlow(workerID, wp, partIdx, h, refCode); err != nil {
+					if err := addPlainRow(r); err != nil {
 						return err
 					}
-				}
-				return nil
-			}
-			if len(col.DictOffsets) > 1 {
-				dictArena := col.DictArena
-				dictOffsets := col.DictOffsets
-				for ci, flag := range seen {
-					if flag != 1 {
-						continue
-					}
-					seen[ci] = 2
-					if ci&1023 == 0 {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-					}
-					var err error
-					if hasPreHashes {
-						err = appendPartitionedWithHash(workerID, wp, preHashes[ci], dictArena[dictOffsets[ci]:dictOffsets[ci+1]])
-					} else {
-						err = appendPartitioned(workerID, wp, dictArena[dictOffsets[ci]:dictOffsets[ci+1]])
-					}
-					if err != nil {
-						return err
-					}
-				}
-				return nil
-			}
-			if col.DictBytes != nil {
-				dictBytes := col.DictBytes
-				for ci, flag := range seen {
-					if flag != 1 {
-						continue
-					}
-					seen[ci] = 2
-					if ci&1023 == 0 {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-					}
-					var err error
-					if hasPreHashes {
-						err = appendPartitionedWithHash(workerID, wp, preHashes[ci], dictBytes[ci])
-					} else {
-						err = appendPartitioned(workerID, wp, dictBytes[ci])
-					}
-					if err != nil {
-						return err
-					}
-				}
-				return nil
-			}
-			for ci, flag := range seen {
-				if flag != 1 {
-					continue
-				}
-				seen[ci] = 2
-				if ci&1023 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				var err error
-				if hasPreHashes {
-					err = appendPartitionedWithHash(workerID, wp, preHashes[ci], stringAsReadOnlyBytes(col.Dict[ci]))
-				} else {
-					err = appendPartitioned(workerID, wp, stringAsReadOnlyBytes(col.Dict[ci]))
-				}
-				if err != nil {
-					return err
 				}
 			}
 			return nil
+		})
+		preFilter.release()
+		for w := range workerPartLUTs {
+			workerPartLUTs[w].release()
 		}
-
-		// Plain (non-dictionary) ProjectedColumnString path.
-		if len(col.Strings) != batch.Rows {
-			fallbackNeeded.Store(true)
-			return collections.ErrColumnQueryPlanUnsupported
+		if err != nil {
+			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || fallbackNeeded.Load() {
+				return nil, false, nil
+			}
+			return nil, true, err
 		}
-		var lastStr string
-		var hasLast bool
-		addPlainRow := func(r int) error {
-			if nullable && columnarRowIsNullOrMissing(col, r) {
-				return nil
-			}
-			v := col.Strings[r]
-			if len(v) == 0 {
-				hasEmpty.Store(true)
-				return nil
-			}
-			if hasLast && v == lastStr {
-				return nil
-			}
-			lastStr = v
-			hasLast = true
-			return appendPartitioned(workerID, wp, stringAsReadOnlyBytes(v))
-		}
-		if filtered {
-			for i, r := range matched {
-				if i&4095 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				if err := addPlainRow(r); err != nil {
-					return err
-				}
-			}
-		} else {
-			for r := 0; r < batch.Rows; r++ {
-				if r&4095 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				if vis != nil && !vis[r] {
-					continue
-				}
-				if err := addPlainRow(r); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	preFilter.release()
-	for w := range workerPartLUTs {
-		workerPartLUTs[w].release()
-	}
-	if err != nil {
-		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || fallbackNeeded.Load() {
-			return nil, false, nil
-		}
-		return nil, true, err
 	}
 
 	// Release Phase-1 scratch and compaction tables before Phase 2 starts.
@@ -7889,7 +8309,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	}
 	if maxMem > 0 && (tinyBudget || curMem.Load() > pressureWatermark) {
 		for w := 0; w < workers; w++ {
-			_ = compactAllWorkerParts(w, workerParts[w], -1)
+			if workerParts[w] != nil {
+				_ = compactAllWorkerParts(w, workerParts[w], -1)
+			}
 		}
 	}
 
@@ -7906,6 +8328,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	for p := 0; p < globalStrDistinctPartCount; p++ {
 		inCnt, refCnt, bs := 0, 0, 0
 		for w := 0; w < workers; w++ {
+			if workerParts[w] == nil {
+				continue
+			}
 			pb := &workerParts[w].parts[p]
 			inCnt += pb.count
 			bs += pb.totalBytes
@@ -8084,6 +8509,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				}
 
 				for w := 0; w < workers; w++ {
+					if workerParts[w] == nil {
+						continue
+					}
 					rb := &workerParts[w].refParts[p]
 					if rb.count == 0 {
 						continue
@@ -8198,6 +8626,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				}
 
 				for w := 0; w < workers; w++ {
+					if workerParts[w] == nil {
+						continue
+					}
 					pb := &workerParts[w].parts[p]
 					if pb.count == 0 {
 						continue
@@ -8225,6 +8656,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				}
 				if refCnt > 0 {
 					for w := 0; w < workers; w++ {
+						if workerParts[w] == nil {
+							continue
+						}
 						rb := &workerParts[w].refParts[p]
 						if rb.count == 0 {
 							continue
@@ -8257,6 +8691,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			// slabs unless under memory pressure.
 			underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
 			for w := 0; w < workers; w++ {
+				if workerParts[w] == nil {
+					continue
+				}
 				pb := &workerParts[w].parts[p]
 				if underPressure {
 					pb.releaseAll(&curMem)

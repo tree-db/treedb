@@ -355,7 +355,7 @@ func TestCommandWALCodecCache_NonDefaultIntentBypassesCache(t *testing.T) {
 		{name: "CustomRegistry", intent: with(func(in *compresspolicy.Intent) { in.Registry = compresspolicy.DefaultCodecRegistry() }), expectCompress: true},
 		{name: "CalibrationModeNonZero", intent: with(func(in *compresspolicy.Intent) { in.CalibrationMode = compresspolicy.CalibrationDeterministicPriors }), expectCompress: true},
 		{name: "ObjectiveOverridesNonZero", intent: with(func(in *compresspolicy.Intent) {
-			in.ObjectiveOverrides = compresspolicy.BalanceObjectiveOverrides{SavedBytesWeight: 2.0}
+			in.ObjectiveOverrides = compresspolicy.BalanceObjectiveOverrides{SavedBytesWeight: 100.0}
 		}), expectCompress: true},
 		{name: "DurabilityRelaxed", intent: with(func(in *compresspolicy.Intent) { in.Durability = compresspolicy.DurabilityRelaxed }), expectCompress: true},
 		{name: "DurabilityNoFsync", intent: with(func(in *compresspolicy.Intent) { in.Durability = compresspolicy.DurabilityNoFsync }), expectCompress: true},

@@ -136,24 +136,26 @@ func TestW18_1_StrongPoolSurvivesGCAndZeroAllocsOnReacquire(t *testing.T) {
 		t.Fatalf("failed to return warmed slices to strong pools")
 	}
 
-	allocs := testing.AllocsPerRun(50, func() {
-		rr := fresh.allocBatchRows(n)
-		cc := fresh.allocBatchChanged(n)
-		mm := fresh.allocBatchMutations(n)
-		ee := fresh.allocBatchEffects(n)
-		_, _, _, _ = rr, cc, mm, ee
-		fresh.clearAndPromoteBatchBuffersLocked()
-		rTmp, cTmp, mTmp, eTmp := fresh.batchRows, fresh.batchChanged, fresh.batchMutations, fresh.batchEffects
-		fresh.batchRows, fresh.batchChanged, fresh.batchMutations, fresh.batchEffects = nil, nil, nil, nil
-		if !nativeJSONTxnBatchRowsStrongPool.put(rTmp) ||
-			!nativeJSONTxnBatchChangedStrongPool.put(cTmp) ||
-			!nativeJSONTxnBatchMutStrongPool.put(mTmp) ||
-			!nativeJSONTxnBatchEffStrongPool.put(eTmp) {
-			t.Fatalf("round-trip put unexpectedly rejected")
+	if !collectionsRaceEnabled {
+		allocs := testing.AllocsPerRun(50, func() {
+			rr := fresh.allocBatchRows(n)
+			cc := fresh.allocBatchChanged(n)
+			mm := fresh.allocBatchMutations(n)
+			ee := fresh.allocBatchEffects(n)
+			_, _, _, _ = rr, cc, mm, ee
+			fresh.clearAndPromoteBatchBuffersLocked()
+			rTmp, cTmp, mTmp, eTmp := fresh.batchRows, fresh.batchChanged, fresh.batchMutations, fresh.batchEffects
+			fresh.batchRows, fresh.batchChanged, fresh.batchMutations, fresh.batchEffects = nil, nil, nil, nil
+			if !nativeJSONTxnBatchRowsStrongPool.put(rTmp) ||
+				!nativeJSONTxnBatchChangedStrongPool.put(cTmp) ||
+				!nativeJSONTxnBatchMutStrongPool.put(mTmp) ||
+				!nativeJSONTxnBatchEffStrongPool.put(eTmp) {
+				t.Fatalf("round-trip put unexpectedly rejected")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("strong pool round-trip allocated %.2f allocs/op, want 0", allocs)
 		}
-	})
-	if allocs != 0 {
-		t.Fatalf("strong pool round-trip allocated %.2f allocs/op, want 0", allocs)
 	}
 }
 

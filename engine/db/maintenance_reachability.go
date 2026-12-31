@@ -78,11 +78,12 @@ type maintenanceReachabilityScanOptions struct {
 	// liveBytesValid.
 	CollectGroupedFrameCounts bool
 	// SkipVerifiedRemoteOuterLeaves skips queuing/reading outer leaves whose
-	// value-log file ID is present in this verified closure set AND whose
-	// mounted segment satisfies file.IsRemote() && !file.IsZombie.Load().
-	// Allowed only when Collectors == maintenanceReachabilityValueLogSegments,
-	// CountMetadata == nil, and !CollectGroupedFrameCounts (fail-closed).
-	SkipVerifiedRemoteOuterLeaves map[uint32]struct{}
+	// exact LeafLogPtr (fileID, offset, recordLengthHint, subIndex) and
+	// immutable *valuelog.File identity match the recovered durable root's
+	// verified closure. Allowed only when Collectors ==
+	// maintenanceReachabilityValueLogSegments, CountMetadata == nil, and
+	// !CollectGroupedFrameCounts (fail-closed).
+	SkipVerifiedRemoteOuterLeaves *verifiedRemoteOuterLeafFilter
 }
 
 type valueLogGroupedFrameLive struct {
@@ -345,22 +346,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(opts.SkipVerifiedRemoteOuterLeaves) > 0 &&
+	if opts.SkipVerifiedRemoteOuterLeaves != nil &&
 		(opts.Collectors != maintenanceReachabilityValueLogSegments ||
 			opts.CountMetadata != nil ||
 			opts.CollectGroupedFrameCounts) {
 		return result, fmt.Errorf("maintenance reachability: SkipVerifiedRemoteOuterLeaves requires Collectors==ValueLogSegments without CountMetadata or grouped-frame counts")
 	}
 	shouldSkipRemoteOuterLeaf := func(ptr page.LeafLogPtr) bool {
-		if len(opts.SkipVerifiedRemoteOuterLeaves) == 0 || ptr.FileID == 0 || snap.state.ValueLogSet == nil {
-			return false
-		}
-		fileID := ptr.ValueLogFileID()
-		if _, verified := opts.SkipVerifiedRemoteOuterLeaves[fileID]; !verified {
-			return false
-		}
-		file := snap.state.ValueLogSet.Files[fileID]
-		if file == nil || !file.IsRemote() || file.IsZombie.Load() {
+		if !opts.SkipVerifiedRemoteOuterLeaves.matches(snap.state.ValueLogSet, ptr) {
 			return false
 		}
 		result.skippedVerifiedRemoteOuterLeaves = true

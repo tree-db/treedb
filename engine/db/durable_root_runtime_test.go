@@ -784,10 +784,13 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesAllowlistGuard(t *test
 	}
 	defer closeNoErr(t, snap)
 
-	if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.outerLeafIDs) == 0 {
+	if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.outerFiles) == 0 || len(d.recoveredRemoteDurableClosure.outerLeaves) == 0 {
 		t.Fatalf("expected valid recoveredRemoteDurableClosure on pure-remote hybrid DB, got %+v", d.recoveredRemoteDurableClosure)
 	}
-	skipSet := d.recoveredRemoteDurableClosure.outerLeafIDs
+	skipFilter, _, ok := d.verifiedRemoteOuterLeafClosureForScan(snap)
+	if !ok || skipFilter == nil {
+		t.Fatalf("expected verifiedRemoteOuterLeafClosureForScan ok=true, got ok=%v filter=%+v", ok, skipFilter)
+	}
 
 	disallowed := []struct {
 		name string
@@ -797,42 +800,42 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesAllowlistGuard(t *test
 			name: "ValueLogRefCounts",
 			opts: maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogRefCounts,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 			},
 		},
 		{
 			name: "ValueLogLiveBytes",
 			opts: maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogLiveBytes,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 			},
 		},
 		{
 			name: "LeafGenerationTotals",
 			opts: maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityLeafGenerationTotals,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 			},
 		},
 		{
 			name: "LeafFileIDs",
 			opts: maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityLeafFileIDs,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 			},
 		},
 		{
 			name: "CombinedValueLogSegmentsAndRefCounts",
 			opts: maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogSegments | maintenanceReachabilityValueLogRefCounts,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 			},
 		},
 		{
 			name: "ZeroCollectors",
 			opts: maintenanceReachabilityScanOptions{
 				Collectors:                    0,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 			},
 		},
 		{
@@ -840,7 +843,7 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesAllowlistGuard(t *test
 			opts: maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogSegments,
 				CountMetadata:                 d.valueLogIdentityPins.MetadataOwner(),
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 			},
 		},
 		{
@@ -848,7 +851,7 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesAllowlistGuard(t *test
 			opts: maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogSegments,
 				CollectGroupedFrameCounts:     true,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 			},
 		},
 	}
@@ -874,7 +877,7 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesAllowlistGuard(t *test
 			}
 			res, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogSegments,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 				disableStreamDirect:           disableStreamDirect,
 			})
 			if err != nil {
@@ -903,9 +906,12 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesFailClosedOnMissingAnd
 		t.Fatalf("Open(hybrid): %v", err)
 	}
 	defer closeNoErr(t, d)
-	skipSet := d.recoveredRemoteDurableClosure.outerLeafIDs
-	if len(skipSet) == 0 {
-		t.Fatalf("expected non-empty verified remote leaf set, got %+v", d.recoveredRemoteDurableClosure)
+	if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.outerLeaves) == 0 {
+		t.Fatalf("expected non-empty verified remote leaf closure, got %+v", d.recoveredRemoteDurableClosure)
+	}
+	skipFilter := &verifiedRemoteOuterLeafFilter{
+		outerFiles:  d.recoveredRemoteDurableClosure.outerFiles,
+		outerLeaves: d.recoveredRemoteDurableClosure.outerLeaves,
 	}
 
 	runSub := func(t *testing.T, disableStreamDirect bool) {
@@ -927,7 +933,7 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesFailClosedOnMissingAnd
 			}
 			if _, err := d.maintenanceReachabilityScan(context.Background(), snapView, maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogSegments,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 				disableStreamDirect:           disableStreamDirect,
 			}); err == nil {
 				t.Fatal("expected fail-closed error with nil ValueLogSet, got nil")
@@ -953,7 +959,7 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesFailClosedOnMissingAnd
 			}
 			if _, err := d.maintenanceReachabilityScan(context.Background(), snapView, maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogSegments,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 				disableStreamDirect:           disableStreamDirect,
 			}); !errors.Is(err, valuelog.ErrFileNotFound) {
 				t.Fatalf("expected ErrFileNotFound for unregistered remote leaf segment, got %v", err)
@@ -969,9 +975,11 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesFailClosedOnMissingAnd
 			for _, c := range remoteLeafCounters {
 				c.reads.Store(0)
 			}
-			// Supply a non-empty skip set that does NOT include the actual remote
-			// leaf segment ID; the unverified remote leaf must be read.
-			otherOnly := map[uint32]struct{}{page.ValueLogFileID(999_999): {}}
+			// Supply a non-nil filter whose outerFiles does NOT include the actual
+			// remote leaf segment; the unverified remote leaf must be read.
+			otherOnly := &verifiedRemoteOuterLeafFilter{
+				outerFiles: map[uint32]*valuelog.File{page.ValueLogFileID(999_999): &valuelog.File{}},
+			}
 			res, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogSegments,
 				SkipVerifiedRemoteOuterLeaves: otherOnly,
@@ -982,7 +990,7 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesFailClosedOnMissingAnd
 				t.Fatalf("maintenanceReachabilityScan(unverified leaf): %v", err)
 			}
 			if res.skippedVerifiedRemoteOuterLeaves {
-				t.Fatal("expected skippedVerifiedRemoteOuterLeaves=false when remote leaf is not in skip set")
+				t.Fatal("expected skippedVerifiedRemoteOuterLeaves=false when remote leaf is not in skip filter")
 			}
 			var totalReads int64
 			for _, c := range remoteLeafCounters {
@@ -1021,7 +1029,7 @@ func TestMaintenanceReachabilityScan_SkipRemoteOuterLeavesFailClosedOnMissingAnd
 			}()
 			res, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
 				Collectors:                    maintenanceReachabilityValueLogSegments,
-				SkipVerifiedRemoteOuterLeaves: skipSet,
+				SkipVerifiedRemoteOuterLeaves: skipFilter,
 				disableStreamDirect:           disableStreamDirect,
 			})
 			res.countRecords.close()
@@ -1514,4 +1522,266 @@ func TestScanCandidateExternalReferences_HybridMissingOrZombieNestedValueLogFail
 			t.Fatal("WithPreflight(zombie nested value_vlog): expected remote leaf to be read instead of skipped")
 		}
 	})
+}
+
+func TestMaintenanceReachabilityScan_SkipVerifiedRemoteOuterLeavesExactRecordAndFileIdentity(t *testing.T) {
+	_, baseOpts, remoteSegs, remoteLeafCounters, _ := openHybridOuterLeafScanTestDB(t)
+	openOpts := baseOpts
+	openOpts.ValueLog.RemoteSegments = remoteSegs
+	openOpts.ValueLog.AllowHybridRemoteReadWrite = true
+	d, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open(hybrid): %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer closeNoErr(t, snap)
+
+	filter, _, ok := d.verifiedRemoteOuterLeafClosureForScan(snap)
+	if !ok || filter == nil || len(filter.outerLeaves) == 0 {
+		t.Fatalf("expected valid verifiedRemoteOuterLeafFilter, got ok=%v filter=%+v", ok, filter)
+	}
+
+	// Pick one verified LeafLogPtr from the recovered closure.
+	var validKey remoteVerifiedLeafPtr
+	for k := range filter.outerLeaves {
+		validKey = k
+		break
+	}
+	validPtr := page.LeafLogPtr{
+		FileID:           validKey.fileID,
+		Offset:           validKey.offset,
+		RecordLengthHint: validKey.recordLengthHint,
+		SubIndex:         validKey.subIndex,
+	}
+	if !filter.matches(snap.state.ValueLogSet, validPtr) {
+		t.Fatalf("expected exact recovered ptr %+v to match filter", validPtr)
+	}
+	// Flipping only LeafLogPtrFlagKnownNoValuePtrs preserves physical record match.
+	if !filter.matches(snap.state.ValueLogSet, validPtr.WithKnownNoValuePtrs(true)) {
+		t.Fatalf("expected ptr with LeafLogPtrFlagKnownNoValuePtrs to still match record identity")
+	}
+
+	// 1. Corrupt offset, subindex, high SubIndex bits, and recordLengthHint in
+	// an allowlisted remote segment must NEVER match the skip filter.
+	mutated := []struct {
+		name string
+		ptr  page.LeafLogPtr
+	}{
+		{"ZeroOffset", page.LeafLogPtr{FileID: validPtr.FileID, Offset: 0, RecordLengthHint: validPtr.RecordLengthHint, SubIndex: validPtr.SubIndex}},
+		{"ShiftedOffset", page.LeafLogPtr{FileID: validPtr.FileID, Offset: validPtr.Offset + 16, RecordLengthHint: validPtr.RecordLengthHint, SubIndex: validPtr.SubIndex}},
+		{"DifferentSubIndex", page.LeafLogPtr{FileID: validPtr.FileID, Offset: validPtr.Offset, RecordLengthHint: validPtr.RecordLengthHint, SubIndex: validPtr.SubIndex + 1}},
+		{"CorruptHighSubIndexBit", page.LeafLogPtr{FileID: validPtr.FileID, Offset: validPtr.Offset, RecordLengthHint: validPtr.RecordLengthHint, SubIndex: validPtr.SubIndex | 0x8000}},
+		{"DifferentRecordLengthHint", page.LeafLogPtr{FileID: validPtr.FileID, Offset: validPtr.Offset, RecordLengthHint: validPtr.RecordLengthHint ^ 0x10, SubIndex: validPtr.SubIndex}},
+	}
+	for _, tc := range mutated {
+		if filter.matches(snap.state.ValueLogSet, tc.ptr) {
+			t.Fatalf("%s: mutated ptr %+v matched filter, want false", tc.name, tc.ptr)
+		}
+	}
+
+	// 2. Real maintenanceReachabilityScan with an allowlisted segment whose
+	// outerLeaves set omits the actual reachable record (simulating an
+	// unreachable valid record or mutated offset/subindex in an allowlisted
+	// remote segment) must NOT skip and must read the remote leaf.
+	for _, disableStreamDirect := range []bool{false, true} {
+		mode := "streamDirect"
+		if disableStreamDirect {
+			mode = "memoized"
+		}
+		t.Run("UnverifiedRecordInAllowlistedSegment_"+mode, func(t *testing.T) {
+			for _, c := range remoteLeafCounters {
+				c.reads.Store(0)
+			}
+			staleOffsetFilter := &verifiedRemoteOuterLeafFilter{
+				outerFiles: filter.outerFiles,
+				outerLeaves: map[remoteVerifiedLeafPtr]struct{}{
+					{
+						fileID:           validPtr.FileID,
+						offset:           validPtr.Offset + 4096,
+						recordLengthHint: validPtr.RecordLengthHint,
+						subIndex:         validPtr.SubIndex,
+					}: {},
+				},
+			}
+			res, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
+				Collectors:                    maintenanceReachabilityValueLogSegments,
+				SkipVerifiedRemoteOuterLeaves: staleOffsetFilter,
+				disableStreamDirect:           disableStreamDirect,
+			})
+			res.countRecords.close()
+			if err != nil {
+				t.Fatalf("maintenanceReachabilityScan(%s): %v", mode, err)
+			}
+			if res.skippedVerifiedRemoteOuterLeaves {
+				t.Fatalf("%s: expected skippedVerifiedRemoteOuterLeaves=false for unverified record offset", mode)
+			}
+			var totalReads int64
+			for _, c := range remoteLeafCounters {
+				totalReads += c.reads.Load()
+			}
+			if totalReads == 0 {
+				t.Fatalf("%s: expected remote leaf to be read when record offset is not in outerLeaves", mode)
+			}
+		})
+	}
+
+	// 3. Replaced *valuelog.File instance for the same allowlisted fileID must
+	// fail immutable pointer-identity verification (never skipped).
+	t.Run("ReplacedFileInstanceForAllowlistedID", func(t *testing.T) {
+		replacedFiles := make(map[uint32]*valuelog.File, len(snap.state.ValueLogSet.Files))
+		for id, f := range snap.state.ValueLogSet.Files {
+			replacedFiles[id] = f
+		}
+		targetFileID := validPtr.ValueLogFileID()
+		origFile := replacedFiles[targetFileID]
+		if origFile == nil {
+			t.Fatalf("missing remote leaf file %d in ValueLogSet", targetFileID)
+		}
+		// Build a distinct *valuelog.File instance for the same remote fileID.
+		dupVM, err := valuelog.NewManager(t.TempDir())
+		if err != nil {
+			t.Fatalf("valuelog.NewManager(dup): %v", err)
+		}
+		defer func() { _ = dupVM.Close() }()
+		if err := registerRemoteValueLogSegments(dupVM, baseOpts.Dir, remoteSegs); err != nil {
+			t.Fatalf("registerRemoteValueLogSegments(dup): %v", err)
+		}
+		dupSet := dupVM.CurrentSetNoRefresh()
+		if dupSet == nil || dupSet.Files[targetFileID] == nil {
+			t.Fatalf("missing dup remote leaf file %d", targetFileID)
+		}
+		defer func() { _ = dupVM.Release(dupSet) }()
+		dupFile := dupSet.Files[targetFileID]
+		if dupFile == origFile {
+			t.Fatal("expected distinct *valuelog.File pointer for dupFile")
+		}
+		replacedFiles[targetFileID] = dupFile
+		replacedSet := &valuelog.Set{Files: replacedFiles}
+
+		if filter.matches(replacedSet, validPtr) {
+			t.Fatal("expected replaced *valuelog.File instance to fail matches(), got true")
+		}
+		origState := *snap.state
+		origState.ValueLogSet = replacedSet
+		snapView := &Snapshot{
+			snapshotBody: &snapshotBody{
+				db:     snap.db,
+				idx:    snap.idx,
+				state:  &origState,
+				reader: newValueReader(replacedSet),
+			},
+		}
+		if _, _, ok := d.verifiedRemoteOuterLeafClosureForScan(snapView); ok {
+			t.Fatal("expected verifiedRemoteOuterLeafClosureForScan ok=false when remote leaf *valuelog.File was replaced")
+		}
+		for _, c := range remoteLeafCounters {
+			c.reads.Store(0)
+		}
+		res, err := d.maintenanceReachabilityScan(context.Background(), snapView, maintenanceReachabilityScanOptions{
+			Collectors:                    maintenanceReachabilityValueLogSegments,
+			SkipVerifiedRemoteOuterLeaves: filter,
+		})
+		res.countRecords.close()
+		if err != nil {
+			t.Fatalf("maintenanceReachabilityScan(replaced file): %v", err)
+		}
+		if res.skippedVerifiedRemoteOuterLeaves {
+			t.Fatal("expected skippedVerifiedRemoteOuterLeaves=false when *valuelog.File pointer identity changed")
+		}
+		var totalReads int64
+		for _, c := range remoteLeafCounters {
+			totalReads += c.reads.Load()
+		}
+		if totalReads == 0 {
+			t.Fatal("expected remote leaf to be read when *valuelog.File pointer identity changed")
+		}
+	})
+}
+
+func TestScanCandidateExternalReferences_HybridNoSkippableRemoteLeavesPreservesCounts(t *testing.T) {
+	dir, baseOpts, remoteSegs, remoteLeafCounters, _ := openHybridOuterLeafScanTestDB(t)
+	openOpts := baseOpts
+	openOpts.ValueLog.RemoteSegments = remoteSegs
+	openOpts.ValueLog.AllowHybridRemoteReadWrite = true
+	d, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open(hybrid): %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	if !d.recoveredRemoteDurableClosure.valid || len(d.recoveredRemoteDurableClosure.outerLeaves) == 0 {
+		t.Fatalf("expected valid recovered closure on hybrid open, got %+v", d.recoveredRemoteDurableClosure)
+	}
+
+	leafLog, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{
+		MaxSegmentBytes: 64 << 10,
+		Compression:     ValueLogCompressionOff,
+		MinLeafSeq:      d.RemoteValueLogMaxSeqByLane()[valuelog.ReservedLeafLogLaneID],
+	})
+	if err != nil {
+		t.Fatalf("NewStandaloneLeafPageLog: %v", err)
+	}
+	defer func() {
+		if err := leafLog.Close(); err != nil {
+			t.Errorf("close leafLog: %v", err)
+		}
+	}()
+	d.SetLeafPageLog(leafLog)
+
+	// Replace every cold key with local values pointing to a local value_vlog
+	// segment so the candidate root no longer references any skippable verified
+	// remote outer leaves.
+	localPtrs := appendPointersInNewSegment(t, dir, 0, 60, 950_000, 96, func(i int) []byte {
+		return []byte(fmt.Sprintf("replaced-local-vlog-%03d-%s", i, bytes.Repeat([]byte("r"), 128)))
+	})
+	localValueFileID := localPtrs[0].FileID
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	for i := 0; i < 96; i++ {
+		if err := b.SetPointer([]byte(fmt.Sprintf("cold/%04d", i)), localPtrs[i]); err != nil {
+			t.Fatalf("SetPointer(%d): %v", i, err)
+		}
+	}
+	if err := errors.Join(b.WriteSync(), b.Close()); err != nil {
+		t.Fatalf("WriteSync(replace all cold): %v", err)
+	}
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer closeNoErr(t, snap)
+
+	for _, c := range remoteLeafCounters {
+		c.reads.Store(0)
+	}
+	var scanned candidateValueLogRefCountsV1
+	refs, err := d.scanCandidateExternalReferencesWithCountsAndLimitsV1(snap, &scanned, nil)
+	if err != nil {
+		t.Fatalf("scanCandidateExternalReferencesWithCountsAndLimitsV1: %v", err)
+	}
+	defer scanned.counts.close()
+	defer scanned.rawCounts.close()
+
+	for i, c := range remoteLeafCounters {
+		if got := c.reads.Load(); got != 0 {
+			t.Fatalf("remote leaf reader[%d] saw %d reads when all leaves are local, want 0", i, got)
+		}
+	}
+	if _, ok := refs[localValueFileID]; !ok {
+		t.Fatalf("missing local value_vlog %d in refs %v", localValueFileID, refs)
+	}
+	if scanned.idx != snap.idx || scanned.commitSeq != snap.state.CommitSeq || scanned.counts.metadata == nil {
+		t.Fatalf("expected *scanned to be populated when no remote leaf is skippable, got %+v", scanned)
+	}
+	if got := scanned.counts.get(localValueFileID); got != uint64(len(localPtrs)) {
+		t.Fatalf("scanned count for local value_vlog %d = %d, want %d", localValueFileID, got, len(localPtrs))
+	}
 }

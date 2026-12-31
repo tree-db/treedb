@@ -7282,19 +7282,36 @@ func (c *Collection) CachedTypedStorageLayout() (*CachedTypedStorageLayout, erro
 		}
 		return newCachedTypedStorageLayout(resolved), nil
 	}
-	meta := c.CachedMeta()
-	if meta == nil {
+	return c.CachedTypedStorageLayoutForMeta(c.CachedMeta())
+}
+
+// CachedTypedStorageLayoutForMeta returns an immutable, pre-indexed read-only
+// view of the resolved TypedStorageLayout for the exact CollectionMeta snapshot
+// referenced by meta. Reuses cached layouts only when they belong to that exact
+// snapshot pointer so callers performing multi-step planning never mix metadata
+// generations across concurrent DDL.
+func (c *Collection) CachedTypedStorageLayoutForMeta(meta *CollectionMeta) (*CachedTypedStorageLayout, error) {
+	if c == nil || meta == nil {
 		return nil, errCollectionNil
+	}
+	if c.nativeJSON != nil && c.privateStagingLease != nil {
+		resolved, err := ResolveTypedStorageLayout(*meta)
+		if err != nil {
+			return nil, err
+		}
+		return newCachedTypedStorageLayout(resolved), nil
 	}
 	if entry := c.cachedLayout.Load(); entry != nil && entry.metaPtr == meta {
 		return entry.layout, nil
 	}
 	if c.manager != nil {
 		if mgrCached, ok := c.manager.cachedTypedStorageLayoutForMeta(c.collectionName(), meta); ok && mgrCached != nil {
-			c.cachedLayout.Store(&cachedTypedStorageLayoutEntry{
-				metaPtr: meta,
-				layout:  mgrCached,
-			})
+			if c.CachedMeta() == meta {
+				c.cachedLayout.Store(&cachedTypedStorageLayoutEntry{
+					metaPtr: meta,
+					layout:  mgrCached,
+				})
+			}
 			return mgrCached, nil
 		}
 	}
@@ -7303,12 +7320,14 @@ func (c *Collection) CachedTypedStorageLayout() (*CachedTypedStorageLayout, erro
 		return nil, err
 	}
 	cached := newCachedTypedStorageLayout(resolved)
-	c.cachedLayout.Store(&cachedTypedStorageLayoutEntry{
-		metaPtr: meta,
-		layout:  cached,
-	})
-	if c.manager != nil {
-		c.manager.storeCachedTypedStorageLayout(c.collectionName(), meta, cached)
+	if c.CachedMeta() == meta {
+		c.cachedLayout.Store(&cachedTypedStorageLayoutEntry{
+			metaPtr: meta,
+			layout:  cached,
+		})
+		if c.manager != nil {
+			c.manager.storeCachedTypedStorageLayout(c.collectionName(), meta, cached)
+		}
 	}
 	return cached, nil
 }

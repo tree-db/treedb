@@ -2816,9 +2816,9 @@ func tryStreamQueryReadySQL(
 	if validateCols != nil {
 		var rs *collections.RowSchema
 		if mp := col.CachedMeta(); mp != nil {
-			rs = mp.Options.RowSchema
+			rs = cloneRowSchema(mp.Options.RowSchema)
 		}
-		if !validateCols(plan.outCols, rs) {
+		if !validateCols(append([]string(nil), plan.outCols...), rs) {
 			return nil, false, nil
 		}
 	}

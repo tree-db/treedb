@@ -758,11 +758,9 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 	return cp, nil
 }
 
-func (cp *CompiledPlan) cachedLayoutForMeta(meta collections.CollectionMeta) (*collections.CachedTypedStorageLayout, error) {
-	if cp != nil && cp.col != nil {
-		if cached, err := cp.col.CachedTypedStorageLayout(); err == nil && cached != nil {
-			return cached, nil
-		}
+func (cp *CompiledPlan) resolveCachedLayoutForSnapshot(metaPtr *collections.CollectionMeta, meta collections.CollectionMeta) (*collections.CachedTypedStorageLayout, error) {
+	if cp != nil && cp.col != nil && metaPtr != nil {
+		return cp.col.CachedTypedStorageLayoutForMeta(metaPtr)
 	}
 	layout, err := collections.ResolveTypedStorageLayout(meta)
 	if err != nil {
@@ -772,9 +770,22 @@ func (cp *CompiledPlan) cachedLayoutForMeta(meta collections.CollectionMeta) (*c
 }
 
 func (cp *CompiledPlan) selectRoute() error {
+	metaPtr := cp.col.CachedMeta()
 	var meta collections.CollectionMeta
-	if mp := cp.col.CachedMeta(); mp != nil {
-		meta = *mp
+	if metaPtr != nil {
+		meta = *metaPtr
+	}
+	var (
+		cachedLayoutLoaded bool
+		cachedLayout       *collections.CachedTypedStorageLayout
+		cachedLayoutErr    error
+	)
+	getCachedLayout := func() (*collections.CachedTypedStorageLayout, error) {
+		if !cachedLayoutLoaded {
+			cachedLayout, cachedLayoutErr = cp.resolveCachedLayoutForSnapshot(metaPtr, meta)
+			cachedLayoutLoaded = true
+		}
+		return cachedLayout, cachedLayoutErr
 	}
 	cp.explain.Engine = collections.InferCollectionEngine(meta)
 	plan := cp.plan
@@ -843,7 +854,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	}
 
 	// 4. Column Sidecar / Typed Storage Analytical Query.
-	if cp.rlsReadCheck == nil && cp.tryPlanColumnSidecar(meta) {
+	if cp.rlsReadCheck == nil && cp.tryPlanColumnSidecar(meta, getCachedLayout) {
 		return nil
 	}
 
@@ -872,7 +883,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	// columnar prefiltering/zone pruning cannot push down (e.g. float64 equality),
 	// while routing analytical GROUP BY queries with typedcolumn coverage and a
 	// pushable indexed predicate to RouteColumnarScan ahead of non-unique RouteIndexedRowScan.
-	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && cp.opts.MaxScanDocs <= 0 && !cp.hasSelectiveUniqueIndexPred(meta) && cp.hasColumnarFastPredForIndex(meta))) && cp.tryPlanColumnarScan(meta) {
+	if cp.rlsReadCheck == nil && (len(cp.indexPreds) == 0 || (cp.hasGroupBy && cp.opts.MaxScanDocs <= 0 && !cp.hasSelectiveUniqueIndexPred(meta) && cp.hasColumnarFastPredForIndex(meta, getCachedLayout))) && cp.tryPlanColumnarScan(meta, getCachedLayout) {
 		if len(cp.indexPreds) > 0 {
 			cp.fallbackIndexPreds = cp.indexPreds
 			cp.fallbackIndexCombinator = cp.indexCombinator
@@ -898,7 +909,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	}
 
 	// 6. Late-Materialized Top-N.
-	if cp.rlsReadCheck == nil && cp.tryPlanLateMaterializedTopN(meta) {
+	if cp.rlsReadCheck == nil && cp.tryPlanLateMaterializedTopN(meta, getCachedLayout) {
 		return nil
 	}
 
@@ -948,7 +959,7 @@ func (cp *CompiledPlan) hasSelectiveUniqueIndexPred(meta collections.CollectionM
 // Dictionary columns support exact value-membership pruning per granule/part
 // (unlike integer min/max range bounds or double/non-dictionary fields where a
 // selective non-unique index seek can avoid scanning every granule).
-func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionMeta) bool {
+func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionMeta, getLayout func() (*collections.CachedTypedStorageLayout, error)) bool {
 	if cp.filterExpr == nil || len(cp.indexPreds) == 0 {
 		return false
 	}
@@ -956,8 +967,8 @@ func (cp *CompiledPlan) hasColumnarFastPredForIndex(meta collections.CollectionM
 	if len(pushed) == 0 {
 		return false
 	}
-	cachedLayout, err := cp.cachedLayoutForMeta(meta)
-	if err != nil || !cachedLayout.Layout.Enabled {
+	cachedLayout, err := getLayout()
+	if err != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled {
 		return false
 	}
 
@@ -1552,7 +1563,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 
 // --- Route 4: Column Sidecar / Typed Storage Analytical Query ---
 
-func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bool {
+func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta, getLayout func() (*collections.CachedTypedStorageLayout, error)) bool {
 	plan := cp.plan
 	if plan.GroupBy == nil || plan.Unnest != nil || plan.Lookup != nil || len(plan.PreProject) > 0 || plan.Distinct {
 		return false
@@ -1560,8 +1571,8 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 	if cp.opts.MaxScanDocs > 0 {
 		return false
 	}
-	cachedLayout, err := cp.cachedLayoutForMeta(meta)
-	if err != nil || !cachedLayout.Layout.Enabled || len(cachedLayout.Layout.Fields) == 0 {
+	cachedLayout, err := getLayout()
+	if err != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled || len(cachedLayout.Layout.Fields) == 0 {
 		return false
 	}
 	layout := cachedLayout.Layout
@@ -1988,7 +1999,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 	cp.columnKeyKinds = keyKinds
 	cp.columnAggMap = aggMap
 	cp.columnNullableGroup = nullableGroup
-	if colFields, ok := cp.resolveColumnarFields(meta); ok {
+	if colFields, ok := cp.resolveColumnarFields(getLayout); ok {
 		cp.columnarFields = colFields
 	}
 	cp.explain.Route = RouteColumnSidecar
@@ -2366,13 +2377,13 @@ func columnSidecarPredicatesEqual(a, b []collections.ColumnPhysicalQueryPredicat
 
 // --- Route 5b: General Projected Columnar Scan over typedcolumn parts ---
 
-func (cp *CompiledPlan) resolveColumnarFields(meta collections.CollectionMeta) ([]string, bool) {
+func (cp *CompiledPlan) resolveColumnarFields(getLayout func() (*collections.CachedTypedStorageLayout, error)) ([]string, bool) {
 	plan := cp.plan
 	if cp.needsFullDoc || plan.Unnest != nil || plan.Lookup != nil {
 		return nil, false
 	}
-	cachedLayout, err := cp.cachedLayoutForMeta(meta)
-	if err != nil || !cachedLayout.Layout.Enabled || len(cachedLayout.Layout.Fields) == 0 {
+	cachedLayout, err := getLayout()
+	if err != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled || len(cachedLayout.Layout.Fields) == 0 {
 		return nil, false
 	}
 	colFields := make([]string, len(cp.projectedFields))
@@ -2427,8 +2438,8 @@ func (cp *CompiledPlan) resolveColumnarFields(meta collections.CollectionMeta) (
 	return colFields, true
 }
 
-func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta) bool {
-	colFields, ok := cp.resolveColumnarFields(meta)
+func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta, getLayout func() (*collections.CachedTypedStorageLayout, error)) bool {
+	colFields, ok := cp.resolveColumnarFields(getLayout)
 	if !ok {
 		return false
 	}
@@ -2884,12 +2895,11 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		}
 
 		numericKindForField := func(field string) coveringNumericSchemaKind {
-			if field == "" || cp.col == nil {
+			if field == "" {
 				return coveringNumericUnknown
 			}
-			metaPtr := cp.col.CachedMeta()
-			if metaPtr != nil && metaPtr.Options.RowSchema != nil {
-				for _, c := range metaPtr.Options.RowSchema.Columns {
+			if rs := meta.Options.RowSchema; rs != nil {
+				for _, c := range rs.Columns {
 					if c.Name == field {
 						switch c.Type {
 						case collections.RowColUint64:
@@ -3229,7 +3239,7 @@ func extractPKRangeSpec(filter *Expr, params []Value) (pkRangeSpec, []string, bo
 
 // --- Route 6: Late-Materialized Top-N ---
 
-func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionMeta) bool {
+func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionMeta, getLayout func() (*collections.CachedTypedStorageLayout, error)) bool {
 	plan := cp.plan
 	if plan.GroupBy != nil || plan.Unnest != nil || plan.Lookup != nil || plan.Distinct || len(plan.PreProject) > 0 {
 		return false
@@ -3372,7 +3382,7 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionM
 	cp.lateMatFilter = filterExpr
 	cp.lateMatOrderBy = compiledOrders
 	if len(cp.indexPreds) == 0 && len(scanFields) > 0 && !cp.scanNeedsRawDoc && !exprReferencesMetadata(plan.Filter) {
-		if cachedLayout, err := cp.cachedLayoutForMeta(meta); err == nil && cachedLayout.Layout.Enabled && len(cachedLayout.Layout.Fields) > 0 {
+		if cachedLayout, err := getLayout(); err == nil && cachedLayout != nil && cachedLayout.Layout.Enabled && len(cachedLayout.Layout.Fields) > 0 {
 			colCols := make([]string, len(scanFields))
 			allCovered := true
 			for i, path := range scanFields {

@@ -269,6 +269,74 @@ func TestSelectPlanCache_HitMissInvalidationAndSafety(t *testing.T) {
 	if !conn.selectPlanCacheEligible(col, selBuiltinCast, nil, ctx) {
 		t.Fatalf("builtin BIGINT cast query should be eligible for select plan cache when no session lookup")
 	}
+	for _, relSQL := range []string{
+		`SELECT DATE 'today' FROM hits LIMIT 1`,
+		`SELECT DATE 'yesterday' FROM hits LIMIT 1`,
+		`SELECT DATE 'tomorrow' FROM hits LIMIT 1`,
+		`SELECT TIMESTAMP 'now' FROM hits LIMIT 1`,
+	} {
+		relSel := parseTestSelect(t, relSQL)
+		if conn.selectPlanCacheEligible(col, relSel, nil, ctx) {
+			t.Fatalf("relative temporal cast %q must not be eligible for select plan cache", relSQL)
+		}
+	}
+	selFixedDate := parseTestSelect(t, `SELECT DATE '2013-07-01' FROM hits LIMIT 1`)
+	if !conn.selectPlanCacheEligible(col, selFixedDate, nil, ctx) {
+		t.Fatalf("fixed ISO DATE literal should remain eligible for select plan cache")
+	}
+
+	// ParseUncached returns a caller-mutable AST and must never be cached by pointer.
+	uncachedRaw, err := ParseUncached(`SELECT COUNT(*) FROM hits WHERE AdvEngineID = 1`)
+	if err != nil {
+		t.Fatalf("ParseUncached: %v", err)
+	}
+	uncachedSel := uncachedRaw.(*SelectStmt)
+	hitsBeforeUncached, missesBeforeUncached := conn.SelectPlanCacheStats()
+	if got := runCount(uncachedSel); got != 40 {
+		t.Fatalf("ParseUncached count #1 = %d, want 40", got)
+	}
+	// Mutate literal predicate from 1 to 999 (which matches 0 rows).
+	bin := uncachedSel.Where.(*BinaryExpr)
+	bin.Right.(*LiteralExpr).Val = query.Int64Value(999)
+	if got := runCount(uncachedSel); got != 0 {
+		t.Fatalf("ParseUncached count #2 after AST mutation = %d, want 0 (must not reuse stale cached plan)", got)
+	}
+	hitsAfterUncached, missesAfterUncached := conn.SelectPlanCacheStats()
+	if hitsAfterUncached != hitsBeforeUncached || missesAfterUncached != missesBeforeUncached {
+		t.Fatalf("ParseUncached AST must not touch plan cache: before=(%d,%d) after=(%d,%d)",
+			hitsBeforeUncached, missesBeforeUncached, hitsAfterUncached, missesAfterUncached)
+	}
+
+	// Mutating *collections.RowSchema inside validateCols callback must not corrupt CachedMeta.
+	sqlDBSchema := OpenDB(mgr)
+	defer sqlDBSchema.Close()
+	if _, err := sqlDBSchema.ExecContext(ctx, `CREATE TABLE row_schema_guard (id BIGINT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE row_schema_guard: %v", err)
+	}
+	if _, err := sqlDBSchema.ExecContext(ctx, `INSERT INTO row_schema_guard (id, name) VALUES (1, 'alice')`); err != nil {
+		t.Fatalf("INSERT row_schema_guard: %v", err)
+	}
+	selRS := parseTestSelect(t, `SELECT name FROM row_schema_guard WHERE name = 'alice'`)
+	var origCol0 string
+	_, handled, err = conn.StreamSelectParams(ctx, selRS, nil, func(_ []string, schema *collections.RowSchema) bool {
+		if schema == nil || len(schema.Columns) == 0 {
+			t.Errorf("expected non-nil RowSchema in validateCols")
+			return false
+		}
+		origCol0 = schema.Columns[0].Name
+		schema.Columns[0].Name = "CORRUPTED_BY_CALLBACK"
+		return true
+	}, func(_ []query.Value) error { return nil })
+	if err != nil || !handled {
+		t.Fatalf("row_schema_guard StreamSelectParams failed: handled=%v err=%v", handled, err)
+	}
+	rsCol, err := mgr.OpenCollection("row_schema_guard")
+	if err != nil {
+		t.Fatalf("OpenCollection row_schema_guard: %v", err)
+	}
+	if got := rsCol.CachedMeta().Options.RowSchema.Columns[0].Name; got != origCol0 {
+		t.Fatalf("validateCols callback mutated shared CachedMeta RowSchema: got %q, want %q", got, origCol0)
+	}
 	hitsBeforeVol, missesBeforeVol := conn.SelectPlanCacheStats()
 	var uuid1, uuid2 string
 	_, handled, err = conn.StreamSelectParams(ctx, selUUID, nil, nil, func(row []query.Value) error {
@@ -446,6 +514,29 @@ func TestSelectPlanCache_ConcurrentQueriesAndDDLRace(t *testing.T) {
 	hits, misses := conn.SelectPlanCacheStats()
 	if hits == 0 || misses == 0 {
 		t.Fatalf("expected both hits and misses under concurrent workload, got hits=%d misses=%d", hits, misses)
+	}
+}
+
+func TestSelectPlanCache_ConcurrentCloseRace(t *testing.T) {
+	mgr, _, _ := newTestClickBenchHitsConnector(t, 50)
+	ctx := context.Background()
+	sel := parseTestSelect(t, `SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0`)
+
+	for round := 0; round < 5; round++ {
+		c := NewConnector(mgr)
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					_, _, _ = c.StreamSelectParams(ctx, sel, nil, nil, func(_ []query.Value) error { return nil })
+				}
+			}()
+		}
+		time.Sleep(time.Millisecond)
+		_ = c.Close()
+		wg.Wait()
 	}
 }
 

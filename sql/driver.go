@@ -110,11 +110,12 @@ type Connector struct {
 	advisoryMu    sync.Mutex
 	advisoryLocks *advisoryLockTable
 
-	selectPlanCacheMu    sync.RWMutex
-	selectPlanCache      map[selectPlanCacheKey]*selectPlanCacheEntry
-	selectPlanCacheClock atomic.Uint64
-	selectPlanHits       atomic.Int64
-	selectPlanMisses     atomic.Int64
+	selectPlanCacheMu     sync.RWMutex
+	selectPlanCache       map[selectPlanCacheKey]*selectPlanCacheEntry
+	selectPlanCacheClosed bool
+	selectPlanCacheClock  atomic.Uint64
+	selectPlanHits        atomic.Int64
+	selectPlanMisses      atomic.Int64
 }
 
 const maxSelectPlanCacheEntries = 256
@@ -122,6 +123,7 @@ const maxSelectPlanCacheEntries = 256
 type selectPlanCacheKey struct {
 	sel                      *SelectStmt
 	col                      *collections.Collection
+	colName                  string
 	metaPtr                  *collections.CollectionMeta
 	databaseName             string
 	maxMemoryBytes           int64
@@ -138,6 +140,77 @@ type selectPlanCacheKey struct {
 type selectPlanCacheEntry struct {
 	cs       *CompiledSelect
 	lastUsed atomic.Uint64
+}
+
+func cloneRowSchema(s *collections.RowSchema) *collections.RowSchema {
+	if s == nil {
+		return nil
+	}
+	out := &collections.RowSchema{
+		OrderedPrimaryKeyIDs: s.OrderedPrimaryKeyIDs,
+	}
+	if len(s.Columns) > 0 {
+		out.Columns = make([]collections.RowColumnDef, len(s.Columns))
+		copy(out.Columns, s.Columns)
+	}
+	if len(s.TypedColumnOrderBy) > 0 {
+		out.TypedColumnOrderBy = append([]string(nil), s.TypedColumnOrderBy...)
+	}
+	if len(s.CheckConstraints) > 0 {
+		out.CheckConstraints = append([]collections.RowCheckConstraint(nil), s.CheckConstraints...)
+	}
+	if len(s.ForeignKeys) > 0 {
+		out.ForeignKeys = make([]collections.RowForeignKeyConstraint, len(s.ForeignKeys))
+		for i, fk := range s.ForeignKeys {
+			fkCopy := fk
+			if len(fk.Columns) > 0 {
+				fkCopy.Columns = append([]string(nil), fk.Columns...)
+			}
+			if len(fk.RefColumns) > 0 {
+				fkCopy.RefColumns = append([]string(nil), fk.RefColumns...)
+			}
+			out.ForeignKeys[i] = fkCopy
+		}
+	}
+	return out
+}
+
+func parseCacheContainsStmt(cache *ParseCache, target *SelectStmt) bool {
+	if cache == nil || target == nil {
+		return false
+	}
+	for i := range cache.shards {
+		s := &cache.shards[i]
+		s.mu.RLock()
+		count := int(s.count)
+		found := false
+		if count > 0 {
+			for j := range s.entries {
+				if s.entries[j].stmt == target {
+					found = true
+					break
+				}
+			}
+		}
+		s.mu.RUnlock()
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Connector) isImmutableCachedSelectStmt(sel *SelectStmt) bool {
+	if c == nil || sel == nil {
+		return false
+	}
+	if parseCacheContainsStmt(c.cfg.parseCache, sel) {
+		return true
+	}
+	if c.cfg.parseCache != defaultParseCache && parseCacheContainsStmt(defaultParseCache, sel) {
+		return true
+	}
+	return false
 }
 
 // SelectPlanCacheStats returns cumulative read-only CompiledSelect plan cache
@@ -223,12 +296,42 @@ func selectHasCustomOrSessionCast(sel *SelectStmt, hasSessionLookup bool) bool {
 	return false
 }
 
+func isTemporalCastType(targetType string) bool {
+	t := strings.ToUpper(strings.TrimSpace(targetType))
+	if idx := strings.IndexByte(t, '('); idx > 0 {
+		t = strings.TrimSpace(t[:idx])
+	}
+	switch t {
+	case "DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ",
+		"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRelativeTemporalLiteral(e Expr) bool {
+	lit, ok := e.(*LiteralExpr)
+	if !ok || lit == nil || lit.Val.Kind != query.KindString {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(lit.Val.AsString())) {
+	case "now", "today", "tomorrow", "yesterday":
+		return true
+	default:
+		return false
+	}
+}
+
 func exprHasCustomOrSessionCast(e Expr, hasSessionLookup bool) bool {
 	switch n := e.(type) {
 	case nil:
 		return false
 	case *CastExpr:
 		if hasSessionLookup || !isBuiltinCacheableCastType(n.TargetType) {
+			return true
+		}
+		if isTemporalCastType(n.TargetType) && isRelativeTemporalLiteral(n.Expr) {
 			return true
 		}
 		return exprHasCustomOrSessionCast(n.Expr, hasSessionLookup)
@@ -369,6 +472,7 @@ func exprDisqualifiesPlanCache(e Expr) bool {
 func makeSelectPlanCacheKey(
 	sel *SelectStmt,
 	col *collections.Collection,
+	colName string,
 	metaPtr *collections.CollectionMeta,
 	databaseName string,
 	qopts query.QueryOptions,
@@ -376,6 +480,7 @@ func makeSelectPlanCacheKey(
 	return selectPlanCacheKey{
 		sel:                      sel,
 		col:                      col,
+		colName:                  colName,
 		metaPtr:                  metaPtr,
 		databaseName:             databaseName,
 		maxMemoryBytes:           qopts.MaxMemoryBytes,
@@ -405,17 +510,29 @@ func (c *Connector) lookupOrCompileSelectPlan(
 	if metaPtr == nil {
 		return compileSelectWithContext(ctx, col, c.mgr, sel, params, qopts, databaseName)
 	}
-	key := makeSelectPlanCacheKey(sel, col, metaPtr, databaseName, qopts)
+	colName := metaPtr.Name
+	if colName == "" {
+		colName = col.Name()
+	}
+	key := makeSelectPlanCacheKey(sel, col, colName, metaPtr, databaseName, qopts)
 
 	c.selectPlanCacheMu.RLock()
-	if entry := c.selectPlanCache[key]; entry != nil {
-		cs := entry.cs
-		entry.lastUsed.Store(c.selectPlanCacheClock.Add(1))
-		c.selectPlanCacheMu.RUnlock()
-		c.selectPlanHits.Add(1)
-		return cs, nil
+	if !c.selectPlanCacheClosed {
+		if entry := c.selectPlanCache[key]; entry != nil {
+			cs := entry.cs
+			entry.lastUsed.Store(c.selectPlanCacheClock.Add(1))
+			c.selectPlanCacheMu.RUnlock()
+			c.selectPlanHits.Add(1)
+			return cs, nil
+		}
 	}
 	c.selectPlanCacheMu.RUnlock()
+
+	// Only cache ASTs proven to be owned by a ParseCache (immutable by contract).
+	// ParseUncached and caller-constructed ASTs may be mutated between calls.
+	if !c.isImmutableCachedSelectStmt(sel) {
+		return compileSelectWithContext(ctx, col, c.mgr, sel, params, qopts, databaseName)
+	}
 
 	c.selectPlanMisses.Add(1)
 	cs, err := compileSelectWithContext(ctx, col, c.mgr, sel, params, qopts, databaseName)
@@ -435,7 +552,7 @@ func (c *Connector) lookupOrCompileSelectPlan(
 	}
 
 	c.selectPlanCacheMu.Lock()
-	if !c.colCacheClosed {
+	if !c.selectPlanCacheClosed {
 		if c.selectPlanCache == nil {
 			c.selectPlanCache = make(map[selectPlanCacheKey]*selectPlanCacheEntry, 32)
 		}
@@ -471,6 +588,16 @@ func (c *Connector) lookupOrCompileSelectPlan(
 	return cs, nil
 }
 
+func (c *Connector) closeSelectPlanCache() {
+	if c == nil {
+		return
+	}
+	c.selectPlanCacheMu.Lock()
+	c.selectPlanCacheClosed = true
+	c.selectPlanCache = nil
+	c.selectPlanCacheMu.Unlock()
+}
+
 func (c *Connector) clearSelectPlanCache() {
 	if c == nil {
 		return
@@ -486,7 +613,7 @@ func (c *Connector) invalidateSelectPlanCacheForCollection(name string) {
 	}
 	c.selectPlanCacheMu.Lock()
 	for k := range c.selectPlanCache {
-		if k.sel != nil && k.sel.From.Name == name {
+		if k.colName == name {
 			delete(c.selectPlanCache, k)
 		}
 	}
@@ -798,7 +925,7 @@ func (c *Connector) Driver() driver.Driver {
 // Borrowed CollectionManagers created via NewConnector/OpenDB are never closed.
 func (c *Connector) Close() error {
 	c.closeCollectionCache()
-	c.clearSelectPlanCache()
+	c.closeSelectPlanCache()
 	c.clearAdvisoryLockTableCache()
 	if !c.owned {
 		return nil
@@ -946,7 +1073,7 @@ func (c *Connector) StreamSelectParams(
 	if validateCols != nil {
 		var rs *collections.RowSchema
 		if mp := col.CachedMeta(); mp != nil {
-			rs = mp.Options.RowSchema
+			rs = cloneRowSchema(mp.Options.RowSchema)
 		}
 		if !validateCols(slices.Clone(cs.Columns), rs) {
 			return nil, false, nil

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"treedb.dev/collections"
@@ -58,6 +59,7 @@ type CompiledPlan struct {
 	coveringReq               *collections.CoveringIndexQueryRequest
 	coveringPlan              *coveringLoweringInfo
 	pkRange                   *pkRangeSpec
+	pkIn                      *pkInSpec
 	lateMatScanFields         []string
 	lateMatFilter             *CompiledExpr
 	lateMatOrderBy            []compiledOrderBy
@@ -172,6 +174,16 @@ type pkRangeSpec struct {
 	end            []byte
 	hasEnd         bool
 	endInclusive   bool
+	empty          bool
+	residualFilter bool
+	reverse        bool
+	orderSatisfied bool
+}
+
+const maxPKInListLen = 65536
+
+type pkInSpec struct {
+	sortedIDs      [][]byte
 	empty          bool
 	residualFilter bool
 	reverse        bool
@@ -824,7 +836,13 @@ func (cp *CompiledPlan) selectRoute() error {
 		return nil
 	}
 
-	// 5b. Primary Key (_id) Bounded Range Scan.
+	// 5b. Primary Key (_id) Point-Set IN Lookup (ahead of range scan so
+	// `_id IN (1, 100000) AND _id >= 1` fetches 2 points instead of scanning).
+	if cp.tryPlanPrimaryKeyIn() {
+		return nil
+	}
+
+	// 5c. Primary Key (_id) Bounded Range Scan.
 	if cp.tryPlanPrimaryKeyRange() {
 		return nil
 	}
@@ -2944,7 +2962,156 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 	return false
 }
 
-// --- Route 5b: Primary Key (_id) Bounded Range Scan ---
+// --- Route 5b: Primary Key (_id) Point-Set IN Lookup ---
+
+func (cp *CompiledPlan) tryPlanPrimaryKeyIn() bool {
+	plan := cp.plan
+	if plan.Filter == nil || plan.Unnest != nil {
+		return false
+	}
+	// In MongoDB semantics, "_id" resolves to the document field rather than strictly
+	// primary-key record metadata bytes; fall back cleanly.
+	if cp.opts.NullSemantics == NullSemanticsMongo {
+		return false
+	}
+	spec, pushed, ok := extractPKInSpec(plan.Filter, cp.opts.Params)
+	if !ok {
+		return false
+	}
+
+	if len(plan.OrderBy) == 0 {
+		spec.orderSatisfied = true
+	} else if len(plan.OrderBy) == 1 && !cp.hasGroupBy && len(cp.orderBy) == 1 {
+		ce := cp.orderBy[0].expr
+		if ce != nil && ce.kind == ExprFieldRef && ce.slotIdx == specialSlotID && len(ce.subPath) == 0 {
+			spec.orderSatisfied = true
+			spec.reverse = cp.orderBy[0].desc
+		}
+	}
+
+	cp.pkIn = &spec
+	cp.explain.Route = RoutePrimaryKeyIn
+	cp.explain.PushedPredicates = pushed
+	if spec.reverse {
+		cp.explain.Notes = append(cp.explain.Notes, "lowered onto CollectionReadView.GetIntoWithFormat (reverse)")
+	} else {
+		cp.explain.Notes = append(cp.explain.Notes, "lowered onto CollectionReadView.VisitSortedBatch")
+	}
+	return true
+}
+
+func extractPKInSpec(filter *Expr, params []Value) (pkInSpec, []string, bool) {
+	var spec pkInSpec
+	var pushed []string
+	var hasSet bool
+	var curSet [][]byte
+
+	intersectSorted := func(cand [][]byte) {
+		if !hasSet {
+			curSet = cand
+			hasSet = true
+			return
+		}
+		out := curSet[:0]
+		i, j := 0, 0
+		for i < len(curSet) && j < len(cand) {
+			cmp := bytes.Compare(curSet[i], cand[j])
+			if cmp == 0 {
+				out = append(out, curSet[i])
+				i++
+				j++
+			} else if cmp < 0 {
+				i++
+			} else {
+				j++
+			}
+		}
+		curSet = out
+	}
+
+	dedupSort := func(raw [][]byte) [][]byte {
+		if len(raw) <= 1 {
+			return raw
+		}
+		slices.SortFunc(raw, bytes.Compare)
+		out := raw[:1]
+		for i := 1; i < len(raw); i++ {
+			if !bytes.Equal(raw[i], out[len(out)-1]) {
+				out = append(out, raw[i])
+			}
+		}
+		return out
+	}
+
+	hasInConjunct := false
+	var walk func(e *Expr)
+	walk = func(e *Expr) {
+		if e == nil {
+			return
+		}
+		if e.Kind == ExprBinary && e.BinOp == OpAnd {
+			walk(e.Left)
+			walk(e.Right)
+			return
+		}
+		if e.Kind == ExprInList && !e.Negated && !e.MatchArrayElem &&
+			e.Child != nil && e.Child.Kind == ExprFieldRef && e.Child.Path == "_id" &&
+			len(e.List) > 0 && len(e.List) <= maxPKInListLen {
+			allStr := true
+			for _, v := range e.List {
+				if v.Kind != KindString {
+					allStr = false
+					break
+				}
+			}
+			if allStr {
+				cand := make([][]byte, len(e.List))
+				for i, v := range e.List {
+					cand[i] = bytes.Clone(v.Bytes)
+				}
+				cand = dedupSort(cand)
+				intersectSorted(cand)
+				hasInConjunct = true
+				pushed = append(pushed, fmt.Sprintf("_id IN (%d keys)", len(cand)))
+				return
+			}
+		}
+		if e.Kind == ExprBinary && e.BinOp == OpEq {
+			var val Value
+			matched := false
+			if e.Left != nil && e.Left.Kind == ExprFieldRef && e.Left.Path == "_id" {
+				if v, ok := resolveLiteralOrParam(e.Right, params); ok {
+					val = v
+					matched = true
+				}
+			} else if e.Right != nil && e.Right.Kind == ExprFieldRef && e.Right.Path == "_id" {
+				if v, ok := resolveLiteralOrParam(e.Left, params); ok {
+					val = v
+					matched = true
+				}
+			}
+			if matched && val.Kind == KindString {
+				intersectSorted([][]byte{bytes.Clone(val.Bytes)})
+				pushed = append(pushed, fmt.Sprintf("_id == %q", string(val.Bytes)))
+				return
+			}
+		}
+		spec.residualFilter = true
+	}
+	walk(filter)
+
+	if !hasInConjunct || !hasSet {
+		return pkInSpec{}, nil, false
+	}
+	if len(curSet) == 0 {
+		spec.empty = true
+	} else {
+		spec.sortedIDs = curSet
+	}
+	return spec, pushed, true
+}
+
+// --- Route 5c: Primary Key (_id) Bounded Range Scan ---
 
 func (cp *CompiledPlan) tryPlanPrimaryKeyRange() bool {
 	plan := cp.plan

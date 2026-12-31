@@ -58,6 +58,9 @@ func TestW25_UpdateReplaceBatchSlicePool(t *testing.T) {
 	})
 
 	t.Run("ZeroAllocsSteadyState", func(t *testing.T) {
+		if sqlRaceEnabled {
+			t.Skip("exact zero-alloc assertions are incompatible with -race instrumentation")
+		}
 		const n = 1024
 		payload := []byte("doc-bytes")
 

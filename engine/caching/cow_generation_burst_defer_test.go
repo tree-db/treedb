@@ -363,80 +363,100 @@ func TestCOWGenerationBurstDefer_FlushSignalOverHalfCancelsDeferralAndDrainsImme
 	})
 
 	t.Run("worker_loop_cancels_deferral_on_second_signal", func(t *testing.T) {
-		limits := cowGenBurstDeferTestLimits()
-		limits.MaxSources = 8
-		limits.MaxGenerations = 64
-		cache, backend := nativeDurableBridgeFixtureWithLimits(t, limits)
+		synctest.Test(t, func(t *testing.T) {
+			t.Setenv(envDisableVlogGenerationLoop, "1")
+			limits := cowGenBurstDeferTestLimits()
+			limits.MaxSources = 8
+			limits.MaxGenerations = 64
+			cache, backend := nativeDurableBridgeFixtureWithLimits(t, limits)
+			cache.testSkipVlogCheckpointKick = true
 
-		if err := cache.Set([]byte("k-worker-cancel"), []byte("v-worker-cancel")); err != nil {
-			t.Fatal(err)
-		}
-		if err := cache.rolloverCOWForFlush(); err != nil {
-			t.Fatalf("rolloverCOWForFlush: %v", err)
-		}
-
-		entered := make(chan struct{}, 2)
-		cache.testBeforeCheckpointFrontierDrain = func() {
-			select {
-			case entered <- struct{}{}:
-			default:
-			}
-		}
-
-		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
-		cache.StartAutoCheckpoint(0, 1<<40, 0)
-		cache.nativeGenerationFlushCh <- struct{}{}
-
-		// Confirm initial signal deferred.
-		select {
-		case <-entered:
-			t.Fatal("initial low-pressure signal drained instead of deferring")
-		case <-time.After(40 * time.Millisecond):
-		}
-
-		// Push Sources >= MaxSources/2 (without hitting softBytesPressure) and
-		// signal nativeGenerationFlushCh again while keeping foreground writes
-		// fresh so only onFlushSignal can cancel burstDeferred.
-		var lastKey []byte
-		for i := 0; cache.cow.budget.Stats().Sources < limits.MaxSources/2 && i < 16; i++ {
-			lastKey = []byte(fmt.Sprintf("k-worker-cancel-%d", i+2))
-			if err := cache.Set(lastKey, []byte("v-worker-cancel-2")); err != nil {
+			if err := cache.Set([]byte("k-worker-cancel"), []byte("v-worker-cancel")); err != nil {
 				t.Fatal(err)
 			}
 			if err := cache.rolloverCOWForFlush(); err != nil {
-				t.Fatalf("rollover %d: %v", i+2, err)
+				t.Fatalf("rolloverCOWForFlush: %v", err)
 			}
-		}
-		if got := cache.cow.budget.Stats().Sources; got < limits.MaxSources/2 {
-			t.Fatalf("expected Sources >= %d, got %d", limits.MaxSources/2, got)
-		}
-		before := cache.cow.prefix.LogicalFrontiers()
-		through := rootpublication.SealedPrefix{LogicalSequence: before.V, CanonicalLSN: before.C}
 
-		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
-		signalAt := time.Now()
-		cache.nativeGenerationFlushCh <- struct{}{}
+			var enteredAt atomic.Int64
+			entered := make(chan struct{}, 2)
+			cache.testBeforeCheckpointFrontierDrain = func() {
+				enteredAt.CompareAndSwap(0, time.Now().UnixNano())
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+			}
+			deferred := make(chan struct{}, 2)
+			cache.testOnCOWGenerationBurstDeferred = func() {
+				select {
+				case deferred <- struct{}{}:
+				default:
+				}
+			}
 
-		select {
-		case <-entered:
-		case <-time.After(180 * time.Millisecond):
-			t.Fatalf("worker did not cancel burst deferral immediately after >=50%% signal")
-		}
-		if elapsed := time.Since(signalAt); elapsed >= cowGenerationDurableBurstQuietWindow {
-			t.Fatalf("worker waited for full quiet window (%v) instead of cancelling deferral", elapsed)
-		}
+			cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
+			cache.StartAutoCheckpoint(0, 1<<40, 0)
+			cache.nativeGenerationFlushCh <- struct{}{}
+			synctest.Wait()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if err := cache.cow.prefix.WaitAccepted(ctx, through); err != nil {
-			t.Fatalf("WaitAccepted: %v", err)
-		}
-		if got, err := backend.Get(lastKey); err != nil || string(got) != "v-worker-cancel-2" {
-			t.Fatalf("backend %s=%q err=%v", lastKey, got, err)
-		}
-		if err := cache.Close(); err != nil {
-			t.Fatalf("checked Close: %v", err)
-		}
+			// Confirm initial signal deferred instead of draining.
+			select {
+			case <-entered:
+				t.Fatal("initial low-pressure signal drained instead of deferring")
+			default:
+			}
+			select {
+			case <-deferred:
+			default:
+				t.Fatal("initial low-pressure signal did not arm burst deferral")
+			}
+
+			// Push Sources >= MaxSources/2 (without hitting softBytesPressure) and
+			// signal nativeGenerationFlushCh again while keeping foreground writes
+			// fresh so only onFlushSignal can cancel burstDeferred.
+			var lastKey []byte
+			for i := 0; cache.cow.budget.Stats().Sources < limits.MaxSources/2 && i < 16; i++ {
+				lastKey = []byte(fmt.Sprintf("k-worker-cancel-%d", i+2))
+				if err := cache.Set(lastKey, []byte("v-worker-cancel-2")); err != nil {
+					t.Fatal(err)
+				}
+				if err := cache.rolloverCOWForFlush(); err != nil {
+					t.Fatalf("rollover %d: %v", i+2, err)
+				}
+			}
+			if got := cache.cow.budget.Stats().Sources; got < limits.MaxSources/2 {
+				t.Fatalf("expected Sources >= %d, got %d", limits.MaxSources/2, got)
+			}
+			before := cache.cow.prefix.LogicalFrontiers()
+			through := rootpublication.SealedPrefix{LogicalSequence: before.V, CanonicalLSN: before.C}
+
+			signalAt := time.Now()
+			cache.lastForegroundWriteUnixNano.Store(signalAt.UnixNano())
+			cache.nativeGenerationFlushCh <- struct{}{}
+			synctest.Wait()
+
+			select {
+			case <-entered:
+			default:
+				t.Fatalf("worker did not cancel burst deferral immediately after >=50%% signal")
+			}
+			if elapsed := time.Unix(0, enteredAt.Load()).Sub(signalAt); elapsed >= cowGenerationDurableBurstQuietWindow {
+				t.Fatalf("worker waited for full quiet window (%v) instead of cancelling deferral", elapsed)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := cache.cow.prefix.WaitAccepted(ctx, through); err != nil {
+				t.Fatalf("WaitAccepted: %v", err)
+			}
+			if got, err := backend.Get(lastKey); err != nil || string(got) != "v-worker-cancel-2" {
+				t.Fatalf("backend %s=%q err=%v", lastKey, got, err)
+			}
+			if err := cache.Close(); err != nil {
+				t.Fatalf("checked Close: %v", err)
+			}
+		})
 	})
 }
 

@@ -163,7 +163,11 @@ type textV2PostingRewriteTerm struct {
 	freqSpans             []textV2RewriteSpan
 	live                  []textV2PostingBlockEntry
 	freqSlab              []uint32
+	decodeScratch         []uint32
 	liveByOrd             map[uint64]textV2PostingBlockEntry
+	liveByOrdHighWater    int
+	scanMaxLiveByOrd      int
+	liveByOrdUnderuseRuns int
 	postings              uint64
 	stale                 uint64
 	oldBlocks             uint64
@@ -173,6 +177,18 @@ type textV2PostingRewriteTerm struct {
 	nonSealed             bool
 	firstBlockRawBytes    int
 	firstBlockHasChecksum bool
+}
+
+func (t *textV2PostingRewriteTerm) clearLiveByOrd() {
+	if n := len(t.liveByOrd); n > 0 {
+		if n > t.liveByOrdHighWater {
+			t.liveByOrdHighWater = n
+		}
+		if n > t.scanMaxLiveByOrd {
+			t.scanMaxLiveByOrd = n
+		}
+		clear(t.liveByOrd)
+	}
 }
 
 func (t *textV2PostingRewriteTerm) reset(term string) {
@@ -189,7 +205,7 @@ func (t *textV2PostingRewriteTerm) reset(term string) {
 	t.live = t.live[:0]
 	t.freqSlab = t.freqSlab[:0]
 	if len(t.liveByOrd) > 0 {
-		clear(t.liveByOrd)
+		t.clearLiveByOrd()
 	}
 	t.postings = 0
 	t.stale = 0
@@ -365,6 +381,23 @@ const (
 	textV2RewriteGlobalPoolMaxBytes    = 16 << 20
 	textV2RewriteGlobalPoolMaxSliceCap = 1 << 16
 	textV2RewriteGlobalPoolMaxEntries  = 1024
+
+	textV2PostingRewriteTermPoolMaxItems                = 16
+	textV2PostingRewriteTermPoolMaxItemBytes            = 4 << 20
+	textV2PostingRewriteTermPoolMaxTotalBytes           = 16 << 20
+	textV2PostingRewriteTermPoolLiveByOrdUnderuseStreak = 4
+
+	textV2PostingRewriteTermMaxEntriesCap          = 32768
+	textV2PostingRewriteTermMaxLiveCap             = 32768
+	textV2PostingRewriteTermMaxFreqSpansCap        = 32768
+	textV2PostingRewriteTermMaxFreqSlabCap         = 65536
+	textV2PostingRewriteTermMaxDecodeScratchCap    = 65536
+	textV2PostingRewriteTermMaxOldKeysCap          = 4096
+	textV2PostingRewriteTermMaxKeySpansCap         = 4096
+	textV2PostingRewriteTermMaxKeySlabCap          = 256 << 10
+	textV2PostingRewriteTermMaxLiveByOrdHighWater  = 32768
+	textV2PostingRewriteTermLiveByOrdMinUnderuseHW = 1024
+	textV2PostingRewriteTermLiveByOrdBytesPerEntry = 128
 )
 
 // textV2RewriteGlobalEntryFreelist is a process-wide, GC-surviving,
@@ -469,6 +502,216 @@ func (p *textV2RewriteGlobalEntryFreelist) drain() {
 }
 
 func (p *textV2RewriteGlobalEntryFreelist) stats() (count int, totalBytes int) {
+	p.mu.Lock()
+	count = len(p.items)
+	totalBytes = p.totalBytes
+	p.mu.Unlock()
+	return count, totalBytes
+}
+
+type textV2PostingRewriteTermPoolEntry struct {
+	term  *textV2PostingRewriteTerm
+	bytes int
+}
+
+// textV2PostingRewriteTermFreelist is a process-wide, GC-surviving, count- and
+// byte-bounded freelist of *textV2PostingRewriteTerm scratch buffers reused
+// across scanTextV2PostingRewriteTerms passes.
+type textV2PostingRewriteTermFreelist struct {
+	mu         sync.Mutex
+	items      []textV2PostingRewriteTermPoolEntry
+	totalBytes int
+}
+
+var textV2PostingRewriteTermPool textV2PostingRewriteTermFreelist
+
+func (t *textV2PostingRewriteTerm) retainedBytes() int {
+	if t == nil {
+		return 0
+	}
+	total := cap(t.oldKeys)*int(unsafe.Sizeof([]byte(nil))) +
+		cap(t.keySpans)*int(unsafe.Sizeof(textV2RewriteSpan{})) +
+		cap(t.keySlab) +
+		cap(t.entries)*int(unsafe.Sizeof(textV2PostingBlockEntry{})) +
+		cap(t.freqSpans)*int(unsafe.Sizeof(textV2RewriteSpan{})) +
+		cap(t.live)*int(unsafe.Sizeof(textV2PostingBlockEntry{})) +
+		cap(t.freqSlab)*int(unsafe.Sizeof(uint32(0))) +
+		cap(t.decodeScratch)*int(unsafe.Sizeof(uint32(0)))
+	if t.liveByOrd != nil && t.liveByOrdHighWater > 0 {
+		total += t.liveByOrdHighWater * textV2PostingRewriteTermLiveByOrdBytesPerEntry
+	}
+	return total
+}
+
+func (t *textV2PostingRewriteTerm) prepareForPool() (int, bool) {
+	if t == nil {
+		return 0, false
+	}
+	t.reset("")
+	t.decodeScratch = t.decodeScratch[:0]
+
+	if cap(t.entries) > textV2PostingRewriteTermMaxEntriesCap {
+		t.entries = nil
+	}
+	if cap(t.live) > textV2PostingRewriteTermMaxLiveCap {
+		t.live = nil
+	}
+	if cap(t.freqSpans) > textV2PostingRewriteTermMaxFreqSpansCap {
+		t.freqSpans = nil
+	}
+	if cap(t.freqSlab) > textV2PostingRewriteTermMaxFreqSlabCap {
+		t.freqSlab = nil
+	}
+	if cap(t.decodeScratch) > textV2PostingRewriteTermMaxDecodeScratchCap {
+		t.decodeScratch = nil
+	}
+	if cap(t.oldKeys) > textV2PostingRewriteTermMaxOldKeysCap {
+		t.oldKeys = nil
+	}
+	if cap(t.keySpans) > textV2PostingRewriteTermMaxKeySpansCap {
+		t.keySpans = nil
+	}
+	if cap(t.keySlab) > textV2PostingRewriteTermMaxKeySlabCap {
+		t.keySlab = nil
+	}
+
+	if cap(t.oldKeys) > 0 {
+		clear(t.oldKeys[:cap(t.oldKeys)])
+	}
+	if cap(t.entries) > 0 {
+		clear(t.entries[:cap(t.entries)])
+	}
+	if cap(t.live) > 0 {
+		clear(t.live[:cap(t.live)])
+	}
+
+	if t.liveByOrd == nil {
+		t.liveByOrdHighWater = 0
+		t.liveByOrdUnderuseRuns = 0
+	} else if t.liveByOrdHighWater > textV2PostingRewriteTermMaxLiveByOrdHighWater {
+		t.liveByOrd = nil
+		t.liveByOrdHighWater = 0
+		t.liveByOrdUnderuseRuns = 0
+	} else if t.liveByOrdHighWater >= textV2PostingRewriteTermLiveByOrdMinUnderuseHW && t.scanMaxLiveByOrd*4 < t.liveByOrdHighWater {
+		t.liveByOrdUnderuseRuns++
+		if t.liveByOrdUnderuseRuns >= textV2PostingRewriteTermPoolLiveByOrdUnderuseStreak {
+			t.liveByOrd = nil
+			t.liveByOrdHighWater = 0
+			t.liveByOrdUnderuseRuns = 0
+		}
+	} else {
+		t.liveByOrdUnderuseRuns = 0
+	}
+	t.scanMaxLiveByOrd = 0
+
+	itemBytes := t.retainedBytes()
+	if itemBytes > textV2PostingRewriteTermPoolMaxItemBytes && t.liveByOrd != nil {
+		t.liveByOrd = nil
+		t.liveByOrdHighWater = 0
+		t.liveByOrdUnderuseRuns = 0
+		itemBytes = t.retainedBytes()
+	}
+	if itemBytes > textV2PostingRewriteTermPoolMaxItemBytes && t.live != nil {
+		t.live = nil
+		itemBytes = t.retainedBytes()
+	}
+	if itemBytes > textV2PostingRewriteTermPoolMaxItemBytes && t.entries != nil {
+		t.entries = nil
+		itemBytes = t.retainedBytes()
+	}
+	if itemBytes > textV2PostingRewriteTermPoolMaxItemBytes && t.freqSpans != nil {
+		t.freqSpans = nil
+		itemBytes = t.retainedBytes()
+	}
+	if itemBytes > textV2PostingRewriteTermPoolMaxItemBytes && t.freqSlab != nil {
+		t.freqSlab = nil
+		itemBytes = t.retainedBytes()
+	}
+	if itemBytes > textV2PostingRewriteTermPoolMaxItemBytes && t.decodeScratch != nil {
+		t.decodeScratch = nil
+		itemBytes = t.retainedBytes()
+	}
+	if itemBytes > textV2PostingRewriteTermPoolMaxItemBytes && t.keySlab != nil {
+		t.keySlab = nil
+		itemBytes = t.retainedBytes()
+	}
+	if itemBytes > textV2PostingRewriteTermPoolMaxItemBytes && t.oldKeys != nil {
+		t.oldKeys = nil
+		itemBytes = t.retainedBytes()
+	}
+	if itemBytes > textV2PostingRewriteTermPoolMaxItemBytes && t.keySpans != nil {
+		t.keySpans = nil
+		itemBytes = t.retainedBytes()
+	}
+	if itemBytes <= 0 || itemBytes > textV2PostingRewriteTermPoolMaxItemBytes {
+		return 0, false
+	}
+	return itemBytes, true
+}
+
+func (p *textV2PostingRewriteTermFreelist) get() *textV2PostingRewriteTerm {
+	p.mu.Lock()
+	n := len(p.items)
+	if n == 0 {
+		p.mu.Unlock()
+		return &textV2PostingRewriteTerm{}
+	}
+	last := n - 1
+	ent := p.items[last]
+	p.items[last] = textV2PostingRewriteTermPoolEntry{}
+	p.items = p.items[:last]
+	p.totalBytes -= ent.bytes
+	if p.totalBytes < 0 {
+		p.totalBytes = 0
+	}
+	p.mu.Unlock()
+	ent.term.scanMaxLiveByOrd = 0
+	return ent.term
+}
+
+func (p *textV2PostingRewriteTermFreelist) put(t *textV2PostingRewriteTerm) bool {
+	if t == nil {
+		return false
+	}
+	itemBytes, ok := t.prepareForPool()
+	if !ok || itemBytes <= 0 || itemBytes > textV2PostingRewriteTermPoolMaxItemBytes {
+		return false
+	}
+
+	p.mu.Lock()
+	if len(p.items) >= textV2PostingRewriteTermPoolMaxItems || p.totalBytes+itemBytes > textV2PostingRewriteTermPoolMaxTotalBytes {
+		drop := 0
+		for drop < len(p.items) && (len(p.items)-drop >= textV2PostingRewriteTermPoolMaxItems || p.totalBytes+itemBytes > textV2PostingRewriteTermPoolMaxTotalBytes) {
+			p.totalBytes -= p.items[drop].bytes
+			drop++
+		}
+		if drop > 0 {
+			copy(p.items, p.items[drop:])
+			clear(p.items[len(p.items)-drop:])
+			p.items = p.items[:len(p.items)-drop]
+		}
+		if p.totalBytes < 0 {
+			p.totalBytes = 0
+		}
+	}
+	p.items = append(p.items, textV2PostingRewriteTermPoolEntry{
+		term:  t,
+		bytes: itemBytes,
+	})
+	p.totalBytes += itemBytes
+	p.mu.Unlock()
+	return true
+}
+
+func (p *textV2PostingRewriteTermFreelist) drain() {
+	p.mu.Lock()
+	clear(p.items)
+	p.items = p.items[:0]
+	p.totalBytes = 0
+	p.mu.Unlock()
+}
+
+func (p *textV2PostingRewriteTermFreelist) stats() (count int, totalBytes int) {
 	p.mu.Lock()
 	count = len(p.items)
 	totalBytes = p.totalBytes
@@ -3319,6 +3562,7 @@ func (p *textV2RewritePlan) processRewriteTerm(
 		for _, entry := range term.liveByOrd {
 			if checkBudget != nil {
 				if err := checkBudget(); err != nil {
+					term.live = live
 					return err
 				}
 			}
@@ -3544,8 +3788,12 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 		return errMalformedTextStorage("missing text-v2 posting blocks root %q", rootName)
 	}
 	defer func() { _ = it.Close() }()
-	reusable := &textV2PostingRewriteTerm{liveByOrd: make(map[uint64]textV2PostingBlockEntry)}
-	defer reusable.reset("")
+	reusable := textV2PostingRewriteTermPool.get()
+	scratch := reusable.decodeScratch[:0]
+	defer func() {
+		reusable.decodeScratch = scratch[:0]
+		textV2PostingRewriteTermPool.put(reusable)
+	}()
 	hasCurrent := false
 	flush := func() error {
 		if !hasCurrent {
@@ -3556,7 +3804,6 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 	}
 	formatKey := encodeTextV2FormatKey()
 	var scannerBuf textV2PostingBlockEntryScanner
-	var scratch []uint32
 	for it.Valid() {
 		if budget != nil {
 			if err := budget.check(); err != nil {

@@ -5012,10 +5012,15 @@ func lockSerialSeqEntry(key serialSeqKey) *serialSeqEntry {
 			}
 			e, ok = serialSeqMap[key]
 			if !ok {
+				ownedKey := serialSeqKey{
+					dbID:   key.dbID,
+					table:  strings.Clone(key.table),
+					column: strings.Clone(key.column),
+				}
 				e = &serialSeqEntry{}
 				e.curAtomic.Store(-1)
-				serialSeqMap[key] = e
-				serialSeqFastMap.Store(key, e)
+				serialSeqMap[ownedKey] = e
+				serialSeqFastMap.Store(ownedKey, e)
 			}
 			serialSeqMu.Unlock()
 		}

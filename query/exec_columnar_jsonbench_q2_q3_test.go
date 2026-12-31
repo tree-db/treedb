@@ -667,6 +667,90 @@ func TestRadixExtractUnixMicro_ExactMathParityAndEdgeCases(t *testing.T) {
 		}
 	})
 
+	// Unordered LIMIT with a plain leading integer key and secondary TO_TIMESTAMP(DIV)
+	// extract key MUST NOT hide an out-of-range timestamp in a non-sampled bucket.
+	t.Run("unordered_limit_does_not_hide_out_of_range_pg_to_timestamp", func(t *testing.T) {
+		dir := t.TempDir()
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanupDB()
+		}()
+		mgrLim := collections.NewCollectionManager(d)
+		defer func() { _ = mgrLim.Close() }()
+		var colOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{
+			"document_format":"json",
+			"primary_layout":"column_shredded",
+			"column_store":{
+				"enabled":true,
+				"retained_payload":"non-column",
+				"profile_support":"benchmark-relaxed",
+				"columns":[
+					{"name":"bucket","path":"bucket","value_type":"int64","owner":"typed_column_part"},
+					{"name":"time_us","path":"time_us","value_type":"int64","owner":"typed_column_part"}
+				]
+			}
+		}`), &colOpts); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if _, err := mgrLim.CreateCollection(&collections.CollectionMeta{Name: "lim_ts", Options: colOpts}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		colLim, err := mgrLim.OpenCollection("lim_ts")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		// Part 0: 64 valid distinct buckets (ample to satisfy LIMIT 1 during sampling).
+		// Part 1: contains an out-of-range math.MinInt64 timestamp in bucket 999.
+		for p := 0; p < 2; p++ {
+			ids := make([][]byte, 64)
+			docs := make([][]byte, 64)
+			for i := 0; i < 64; i++ {
+				ids[i] = []byte(fmt.Sprintf("%02d-%04d", p, i))
+				bucket := int64(p*1000 + i)
+				ts := int64(1725494400_000_000) + int64(i)*3_600_000_000
+				if p == 1 && i == 63 {
+					ts = math.MinInt64
+				}
+				docs[i] = []byte(fmt.Sprintf(`{"bucket":%d,"time_us":%d}`, bucket, ts))
+			}
+			if _, err := colLim.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch part %d: %v", p, err)
+			}
+		}
+
+		limPlan := QueryPlan{
+			CollectionName: "lim_ts",
+			PreProject: []NamedExpr{
+				{Name: "bucket", Expr: Field("bucket")},
+				{Name: "hour_of_day", Expr: Call("EXTRACT", Lit(StringValue("hour")), Call("TO_TIMESTAMP", Call("DIV", Field("time_us"), Lit(Int64Value(1_000_000)))))},
+			},
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{
+					{Name: "bucket", Expr: Field("bucket")},
+					{Name: "hour_of_day", Expr: Field("hour_of_day")},
+				},
+				Aggs: []AggSpec{{Name: "count", Op: AggCountStar}},
+			},
+			Limit: 1, // Unordered LIMIT!
+		}
+		cpLim, err := Compile(colLim, mgrLim, limPlan, QueryOptions{Workers: 4, NullSemantics: NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile(lim): %v", err)
+		}
+		rplan, ok := cpLim.compileRadixGroupByPlan()
+		if !ok || !rplan.hasFallibleExtract {
+			t.Fatalf("expected radix plan with hasFallibleExtract=true, got ok=%v plan=%+v", ok, rplan)
+		}
+		if _, err := cpLim.Execute(context.Background()); err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Fatalf("unordered LIMIT hid out-of-range TO_TIMESTAMP(DIV) error: got %v", err)
+		}
+	})
+
 	// Valid extended-year PostgreSQL timestamps (e.g. 10000-01-01, -4000-01-01) must
 	// execute natively in radix without falling back or double-charging MaxScanDocs.
 	t.Run("extended_year_pg_to_timestamp_no_rescan", func(t *testing.T) {

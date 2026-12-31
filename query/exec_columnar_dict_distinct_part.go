@@ -8052,7 +8052,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 							return
 						}
 						if inserted {
-							if useLocalCounts {
+							if workerLocal {
 								localCounts[gid]++
 							} else {
 								globalDistinctCounts[gid].Add(1)

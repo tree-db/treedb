@@ -128,6 +128,7 @@ type radixGroupByPlan struct {
 	origKeyRole           []uint8 // 0=int0, 1=int1, 2=str, 3=derived(int0); length == len(cp.groupKeys)
 	hasDerivedKeys        bool
 	hasDateTruncKey       bool
+	hasFallibleExtract    bool
 	derivedKeysInfallible bool
 	derivedSafeMin        int64
 	derivedSafeMax        int64
@@ -253,6 +254,7 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 		resolved *CompiledExpr
 	}
 	var preProjFallible []preProjFallibleEntry
+	var preProjFallibleExtractSlots []int
 	if len(cp.preProject) > 0 {
 		preProjBySlot = make(map[int]*CompiledExpr, len(cp.preProject))
 		preProjCost = make(map[int]int, len(cp.preProject))
@@ -270,9 +272,12 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 				preProjCost[pp.slotIdx] = cost
 				continue
 			}
-			if _, ok := matchRadixExtractIntExpr(resolved, nCols, colValid, colTypes); ok {
+			if extSrc, ok := matchRadixExtractIntExpr(resolved, nCols, colValid, colTypes); ok {
 				preProjBySlot[pp.slotIdx] = resolved
 				preProjCost[pp.slotIdx] = cost
+				if extSrc.extractTransform == radixExtractIntDiv1e6PGTS && colTypes[extSrc.colSlot] == collections.ColumnStoreValueInt64 {
+					preProjFallibleExtractSlots = append(preProjFallibleExtractSlots, pp.slotIdx)
+				}
 				continue
 			}
 			if _, ok := matchRadixDateTruncExpr(resolved, nCols, colValid, colTypes); ok {
@@ -451,6 +456,32 @@ keysClassified:
 		}
 		if len(ppValidate) > 0 {
 			plan.derivedValidateExprs = append(ppValidate, plan.derivedValidateExprs...)
+		}
+	}
+
+	// Any unreferenced fallible PreProject extract (e.g. TO_TIMESTAMP(DIV(int64_col, 1e6)))
+	// would not be evaluated during radix grouping, so decline radix cleanly.
+	if len(preProjFallibleExtractSlots) > 0 {
+		usedByGroup := make(map[int]bool, len(cp.groupKeys)+len(cp.preProject))
+		for _, gk := range cp.groupKeys {
+			collectCompiledExprSlots(gk.expr, usedByGroup)
+		}
+		for i := len(cp.preProject) - 1; i >= 0; i-- {
+			if usedByGroup[cp.preProject[i].slotIdx] {
+				collectCompiledExprSlots(cp.preProject[i].expr, usedByGroup)
+			}
+		}
+		for _, slotIdx := range preProjFallibleExtractSlots {
+			if !usedByGroup[slotIdx] {
+				return nil, false
+			}
+		}
+	}
+	for i := 0; i < plan.numIntKeys; i++ {
+		if plan.intKeys[i].isExtract &&
+			plan.intKeys[i].extractTransform == radixExtractIntDiv1e6PGTS &&
+			colTypes[plan.intKeys[i].colSlot] == collections.ColumnStoreValueInt64 {
+			plan.hasFallibleExtract = true
 		}
 	}
 
@@ -28592,10 +28623,12 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupByWithScanCount(
 		if int64(cp.plan.Limit) <= math.MaxInt-int64(offset) {
 			keep = offset + cp.plan.Limit
 			if len(cp.orderBy) == 0 {
-				// Fallible derived-key plans must validate every partition
-				// before applying unordered LIMIT (no sampling or partition
-				// early-stop) so errors on non-sampled groups are preserved.
-				if !plan.hasDerivedKeys || plan.derivedKeysInfallible {
+				// Fallible derived-key or fallible extract plans (e.g.
+				// TO_TIMESTAMP(DIV(int64_col, 1e6))) must validate every row
+				// and partition before applying unordered LIMIT (no leading-key
+				// sampling, partition sampling, or early-stop) so out-of-range
+				// errors on non-sampled groups are never hidden.
+				if (!plan.hasDerivedKeys || plan.derivedKeysInfallible) && !plan.hasFallibleExtract {
 					mode = radixOutUnorderedLimit
 				}
 			} else {

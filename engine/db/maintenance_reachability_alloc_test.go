@@ -748,9 +748,9 @@ func TestMaintenanceReachabilityScan_DirectGroupedFrameDedupeAndOverflowParity(t
 			}
 
 			// (c) Forced overflow mid-scan (maxDirectGroupedFrames=2): frames 0..1
-			// are recorded in directGroupedFrames, frame 2 switches to in-place
-			// overflow dedupe inside directGroupedFrames without spilling, and
-			// frames 0..1 are revisited after overflow.
+			// stay in place inside directGroupedFrames without spilling, post-overflow
+			// new frames are recorded in key-only directGroupedRecordStarts, and
+			// both pre-overflow and post-overflow frames are revisited cleanly.
 			resOverflow, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
 				Collectors:                collectors,
 				CollectGroupedFrameCounts: true,
@@ -1030,6 +1030,9 @@ func TestMaintenanceReachabilityScan_DirectGroupedFrameMixedFileIDsAndPoolInvari
 		if fMaps, fEntries := reachabilityGroupedFrameMapPool.stats(); fMaps != 2 || fEntries != 2*reachabilityGroupedMapInitCap {
 			t.Fatalf("overflow scan frame pool stats=(%d,%d) want (2,%d)", fMaps, fEntries, 2*reachabilityGroupedMapInitCap)
 		}
+		if sMaps, sEntries := reachabilityGroupedStartMapPool.stats(); sMaps != 3 || sEntries != 3*reachabilityGroupedMapInitCap {
+			t.Fatalf("overflow scan start pool stats=(%d,%d) want (3,%d)", sMaps, sEntries, 3*reachabilityGroupedMapInitCap)
+		}
 
 		resLiveRefs, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
 			Collectors:                    collectors,
@@ -1138,6 +1141,46 @@ func TestMaintenanceReachabilityScan_DirectGroupedFrameMixedFileIDsAndPoolInvari
 		}
 		reachabilityGroupedFrameMapPool.drain()
 
+		// Large pooled maps (>= 1024 high-water) reused at >= 25% utilization
+		// are retained with high-water accounting, while heavily underused
+		// (< 25%) large maps are dropped BEFORE calling clear(m).
+		large := reachabilityGroupedFrameMapPool.get()
+		for i := uint64(0); i < 2048; i++ {
+			large.m[i] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 64}
+		}
+		if !reachabilityGroupedFrameMapPool.put(large) {
+			t.Fatal("expected 2048-entry frame map to be pooled")
+		}
+		if maps, entries := reachabilityGroupedFrameMapPool.stats(); maps != 1 || entries != 2048 {
+			t.Fatalf("after 2048-entry put: stats=(%d,%d) want (1,2048)", maps, entries)
+		}
+		largeReused := reachabilityGroupedFrameMapPool.get()
+		if largeReused.highWater != 2048 || len(largeReused.m) != 0 {
+			t.Fatalf("largeReused highWater=%d len=%d want 2048, 0", largeReused.highWater, len(largeReused.m))
+		}
+		for i := uint64(0); i < 512; i++ { // 512*4 == 2048 (25% utilization) -> retained
+			largeReused.m[i] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 32}
+		}
+		if !reachabilityGroupedFrameMapPool.put(largeReused) {
+			t.Fatal("expected 25%-utilized 2048-entry map to be retained")
+		}
+		if maps, entries := reachabilityGroupedFrameMapPool.stats(); maps != 1 || entries != 2048 {
+			t.Fatalf("after 25%%-utilized put: stats=(%d,%d) want (1,2048)", maps, entries)
+		}
+		largeUnderused := reachabilityGroupedFrameMapPool.get()
+		for i := uint64(0); i < 10; i++ { // 10*4 < 2048 (< 25% utilization) -> dropped before clear
+			largeUnderused.m[i] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 32}
+		}
+		if reachabilityGroupedFrameMapPool.put(largeUnderused) {
+			t.Fatal("expected heavily underused 2048-entry map (len=10) to be dropped")
+		}
+		if len(largeUnderused.m) != 10 {
+			t.Fatalf("underused large map was cleared before rejection: len=%d want 10", len(largeUnderused.m))
+		}
+		if maps, entries := reachabilityGroupedFrameMapPool.stats(); maps != 0 || entries != 0 {
+			t.Fatalf("after underused drop: stats=(%d,%d) want (0,0)", maps, entries)
+		}
+
 		// Zero/negative highWater on empty map is rejected.
 		if reachabilityGroupedFrameMapPool.put(pooledGroupedFrameMap{m: make(map[uint64]valueLogGroupedFrameLive), highWater: 0}) {
 			t.Fatal("expected zero-highWater empty map to be rejected")
@@ -1185,10 +1228,16 @@ func TestMaintenanceReachabilityScan_DirectGroupedFrameMixedFileIDsAndPoolInvari
 		}
 		reachabilityGroupedStartMapPool.drain()
 
-		// Enforce maxTotalEntries cap (131072 = 2 * 65536).
-		for i := 0; i < 4; i++ {
+		// Enforce maxTotalEntries cap (131072 = 2 * 65536). Populate 25% of
+		// maxPerMap so entries pass the underused-large-map filter.
+		const minUtilized = maxPooledReachabilityGroupedMapPerMap / 4
+		for i := 0; i < 3; i++ {
+			m := make(map[uint64]struct{}, minUtilized)
+			for j := uint64(0); j < minUtilized; j++ {
+				m[j] = struct{}{}
+			}
 			entry := pooledGroupedStartMap{
-				m:         make(map[uint64]struct{}, 16),
+				m:         m,
 				highWater: maxPooledReachabilityGroupedMapPerMap,
 			}
 			accepted := reachabilityGroupedStartMapPool.put(entry)

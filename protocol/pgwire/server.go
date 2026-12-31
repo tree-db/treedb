@@ -4673,16 +4673,68 @@ func containsFoldASCII(s, needle string) bool {
 	if len(needle) == 0 {
 		return true
 	}
+	if len(s) < len(needle) {
+		return false
+	}
 	limit := len(s) - len(needle)
 	first := needle[0]
-	for i := 0; i <= limit; i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
+	if first >= 'A' && first <= 'Z' {
+		// Preserves the lowercase-needle contract: s[i] is lowered before
+		// comparing against needle[0], so an uppercase first byte never matches.
+		return false
+	}
+	if first >= 'a' && first <= 'z' {
+		upper := first - ('a' - 'A')
+		pos := 0
+		posL, posU := -1, -1 // -1 = unsearched, -2 = absent in remaining suffix
+		for pos <= limit {
+			if posL != -2 && posL < pos {
+				if idx := strings.IndexByte(s[pos:limit+1], first); idx < 0 {
+					posL = -2
+				} else {
+					posL = pos + idx
+				}
+			}
+			if posU != -2 && posU < pos {
+				if idx := strings.IndexByte(s[pos:limit+1], upper); idx < 0 {
+					posU = -2
+				} else {
+					posU = pos + idx
+				}
+			}
+			var i int
+			if posL >= 0 && (posU < 0 || posL <= posU) {
+				i = posL
+			} else if posU >= 0 {
+				i = posU
+			} else {
+				return false
+			}
+			matched := true
+			for j := 1; j < len(needle); j++ {
+				b := s[i+j]
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				if b != needle[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+			pos = i + 1
 		}
-		if c != first {
-			continue
+		return false
+	}
+	pos := 0
+	for pos <= limit {
+		idx := strings.IndexByte(s[pos:limit+1], first)
+		if idx < 0 {
+			return false
 		}
+		i := pos + idx
 		matched := true
 		for j := 1; j < len(needle); j++ {
 			b := s[i+j]
@@ -4697,6 +4749,7 @@ func containsFoldASCII(s, needle string) bool {
 		if matched {
 			return true
 		}
+		pos = i + 1
 	}
 	return false
 }

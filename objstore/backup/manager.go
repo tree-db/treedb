@@ -60,9 +60,16 @@ type Target struct {
 	LiveDB objstore.StageLiveDB
 
 	// VerifySnapshot optionally verifies the isolated staged snapshot copy
-	// (threaded into objstore.StageDirOptions.VerifySnapshot, e.g. for
-	// encrypted live stores).
+	// (threaded into objstore.StageDirOptions.VerifySnapshot).
 	VerifySnapshot func(ctx context.Context, stagedDir string) error
+
+	// EncryptionKeyRing optionally supplies the TreeDB encryption key ring for
+	// built-in encrypted snapshot verification via objstore.StageSnapshotDir
+	// (threaded into objstore.StageDirOptions.EncryptionKeyRing when LiveDB is
+	// non-nil and StageDir is nil). Setting EncryptionKeyRing when StageDir is
+	// set or LiveDB is nil fails closed with errors.ErrUnsupported so the key
+	// ring is never silently ignored.
+	EncryptionKeyRing objstore.EncryptionKeyRing
 
 	// Checkpoint is an optional fallback barrier used when neither StageDir nor
 	// LiveDB is provided.
@@ -1128,6 +1135,9 @@ func (m *Manager) readRemotePointerForCAS(ctx context.Context, fullPrefix string
 
 func (m *Manager) captureLocalTarget(ctx context.Context, name string, target Target) (sourceDir string, stagedIDs *objstore.StagedSourceIdentities, cleanup func(), err error) {
 	sourceDir = target.LocalDir
+	if target.EncryptionKeyRing != nil && (target.StageDir != nil || target.LiveDB == nil) {
+		return "", nil, nil, fmt.Errorf("stage snapshot: Target.EncryptionKeyRing requires LiveDB without custom StageDir: %w", errors.ErrUnsupported)
+	}
 	if target.StageDir != nil {
 		stagedDir, cl, stageErr := target.StageDir(ctx)
 		if stageErr != nil {
@@ -1151,6 +1161,7 @@ func (m *Manager) captureLocalTarget(ctx context.Context, name string, target Ta
 			MaxBytes:                  m.opts.StagingMaxBytes,
 			LiveDB:                    target.LiveDB,
 			VerifySnapshot:            target.VerifySnapshot,
+			EncryptionKeyRing:         target.EncryptionKeyRing,
 			ReleaseLockOnCleanupError: m.opts.StagingRoot != "",
 			OnSourceIdentities: func(ids *objstore.StagedSourceIdentities) {
 				stagedIDs = ids

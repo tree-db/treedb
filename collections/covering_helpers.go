@@ -1631,7 +1631,7 @@ func (c *Collection) ScanBorrowedDocumentsRangeFunc(opts PrimaryKeyRangeScanOpti
 		return false, ErrRLSMissingPrincipal
 	}
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-		if !opts.HasStart && !opts.HasEnd && columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
+		if !opts.HasStart && !opts.HasEnd && !opts.Reverse && columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
 			return c.scanOmitPKRetainedDocumentsRange(context.Background(), opts, maxDocuments, fn, c.privateStagingLease != nil)
 		}
 		return false, ErrPrimaryKeyIndexOmitted
@@ -1643,7 +1643,7 @@ func (c *Collection) ScanBorrowedDocumentsRangeFunc(opts PrimaryKeyRangeScanOpti
 // ScanBorrowedDocumentsRangeFunc that enforces RLS when enabled.
 func (c *Collection) ScanBorrowedDocumentsRangeFuncContext(ctx context.Context, opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-		if opts.HasStart || opts.HasEnd || !columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
+		if opts.HasStart || opts.HasEnd || opts.Reverse || !columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
 			return false, ErrPrimaryKeyIndexOmitted
 		}
 	}

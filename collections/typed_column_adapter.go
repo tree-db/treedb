@@ -992,8 +992,10 @@ func typedColumnAdapterColumnsForFieldsWithOptions(fields []TypedStorageField, o
 func typedColumnAdapterColumnsForFieldsMapped(fields []TypedStorageField, opts *typedColumnAdapterOptions) ([]typedColumnAdapterColumn, error) {
 	columns := make([]typedColumnAdapterColumn, 0, len(fields))
 	seenColumns := map[string]struct{}{
-		typedColumnAdapterPrimaryIDColumn:       {},
-		typedColumnAdapterRetainedLocatorColumn: {},
+		typedColumnAdapterPrimaryIDColumn: {},
+	}
+	if opts != nil && opts.IncludeRetainedLocator {
+		seenColumns[typedColumnAdapterRetainedLocatorColumn] = struct{}{}
 	}
 	seenNames := make(map[string]string, len(fields))
 	seenPaths := make(map[string]string, len(fields))
@@ -2472,16 +2474,32 @@ func validateTypedColumnAdapterImageSchemaWithRetainedLocator(part *typedcolumn.
 	}
 	expected := make(map[string]struct{}, len(columns)+2)
 	expected[typedColumnAdapterPrimaryIDColumn] = struct{}{}
-	if locCol, hasLoc := part.Columns[typedColumnAdapterRetainedLocatorColumn]; hasLoc {
+	userHasRetainedLocatorName := false
+	for _, column := range columns {
+		if column.Definition.Name == typedColumnAdapterRetainedLocatorColumn {
+			userHasRetainedLocatorName = true
+		}
+		expected[column.Definition.Name] = struct{}{}
+	}
+	if requireRetainedLocator {
+		if userHasRetainedLocatorName {
+			return fmt.Errorf("collections: typed-column adapter image user column collides with reserved retained-locator column %q", typedColumnAdapterRetainedLocatorColumn)
+		}
+		locCol, hasLoc := part.Columns[typedColumnAdapterRetainedLocatorColumn]
+		if !hasLoc {
+			return fmt.Errorf("collections: typed-column adapter image missing retained-locator column %q", typedColumnAdapterRetainedLocatorColumn)
+		}
 		if err := validateTypedColumnProductionRetainedLocatorColumnLayout(locCol); err != nil {
 			return fmt.Errorf("collections: typed-column adapter image retained-locator validation failed: %w", err)
 		}
 		expected[typedColumnAdapterRetainedLocatorColumn] = struct{}{}
-	} else if requireRetainedLocator {
-		return fmt.Errorf("collections: typed-column adapter image missing retained-locator column %q", typedColumnAdapterRetainedLocatorColumn)
-	}
-	for _, column := range columns {
-		expected[column.Definition.Name] = struct{}{}
+	} else if !userHasRetainedLocatorName {
+		if locCol, hasLoc := part.Columns[typedColumnAdapterRetainedLocatorColumn]; hasLoc {
+			if err := validateTypedColumnProductionRetainedLocatorColumnLayout(locCol); err != nil {
+				return fmt.Errorf("collections: typed-column adapter image retained-locator validation failed: %w", err)
+			}
+			expected[typedColumnAdapterRetainedLocatorColumn] = struct{}{}
+		}
 	}
 	for name := range part.Columns {
 		if _, ok := expected[name]; !ok {

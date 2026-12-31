@@ -239,8 +239,8 @@ func verifyReconstructedDocsMatchExact(t *testing.T, label string, col *Collecti
 		t.Fatalf("%s ScanBorrowedDocumentsFunc(5): limited=%d trunc=%v err=%v", label, limited, trunc, err)
 	}
 
-	// 2. ScanBorrowedDocumentsRangeFuncContext (forward & reverse).
-	var fwd, rev [][]byte
+	// 2. ScanBorrowedDocumentsRangeFuncContext (forward works; reverse fails closed).
+	var fwd [][]byte
 	if _, err := col.ScanBorrowedDocumentsRangeFuncContext(ctx, PrimaryKeyRangeScanOptions{}, len(wantByTime)+10, func(rec BorrowedDocumentRecord) (bool, error) {
 		fwd = append(fwd, bytes.Clone(rec.Document))
 		return true, nil
@@ -249,13 +249,51 @@ func verifyReconstructedDocsMatchExact(t *testing.T, label string, col *Collecti
 	}
 	checkSet("RangeFwd", fwd)
 
-	if _, err := col.ScanBorrowedDocumentsRangeFuncContext(ctx, PrimaryKeyRangeScanOptions{Reverse: true}, len(wantByTime)+10, func(rec BorrowedDocumentRecord) (bool, error) {
-		rev = append(rev, bytes.Clone(rec.Document))
+	if _, err := col.ScanBorrowedDocumentsRangeFuncContext(ctx, PrimaryKeyRangeScanOptions{Reverse: true}, 10, func(rec BorrowedDocumentRecord) (bool, error) {
 		return true, nil
-	}); err != nil {
-		t.Fatalf("%s ScanBorrowedDocumentsRangeFuncContext(rev): %v", label, err)
+	}); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("%s ScanBorrowedDocumentsRangeFuncContext(rev) err=%v want ErrPrimaryKeyIndexOmitted", label, err)
 	}
-	checkSet("RangeRev", rev)
+
+	// 2b. ScanBorrowedDocumentsParallelPartitions (full scan + early stop).
+	var partDocs [][]byte
+	if err := col.ScanBorrowedDocumentsParallelPartitions(ctx, ParallelRowScanOptions{Workers: 2}, func(partID, numParts int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		for {
+			rec, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			partDocs = append(partDocs, bytes.Clone(rec.Document))
+		}
+	}); err != nil {
+		t.Fatalf("%s ScanBorrowedDocumentsParallelPartitions: %v", label, err)
+	}
+	checkSet("ParallelPartitions", partDocs)
+
+	partStopCount := 0
+	if err := col.ScanBorrowedDocumentsParallelPartitions(ctx, ParallelRowScanOptions{Workers: 2}, func(partID, numParts int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		for {
+			_, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			partStopCount++
+			if partStopCount >= 3 {
+				return ErrStopParallelPartitionScan
+			}
+		}
+	}); err != nil {
+		t.Fatalf("%s ScanBorrowedDocumentsParallelPartitions(stop): %v", label, err)
+	}
+	if partStopCount != 3 {
+		t.Fatalf("%s ScanBorrowedDocumentsParallelPartitions(stop) count=%d want 3", label, partStopCount)
+	}
 
 	// 3. ScanBorrowedDocumentsParallel (4 workers).
 	var parMu sync.Mutex
@@ -511,6 +549,142 @@ func TestOmitPKRetainedLocator_NativeCOWBeforeAndAfterCheckpoint(t *testing.T) {
 		t.Fatalf("Checkpoint: %v", err)
 	}
 	verifyReconstructedDocsMatchExact(t, "native-post-checkpoint", col, wantByTime)
+
+	// Verify caller cancellation in native parallel scan returns context.Canceled (never clean EOF).
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	err = col.ScanBorrowedDocumentsParallel(cancelCtx, ParallelRowScanOptions{Workers: 2}, func(_ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		_, ok, err := next()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("unexpected immediate EOF")
+		}
+		cancel()
+		for {
+			_, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("native parallel scan cancel err=%v want context.Canceled", err)
+	}
+}
+
+func TestOmitPKRetainedLocator_RLSEnforcementAndByteBoundedCache(t *testing.T) {
+	d := openGap1CTestDB(t, t.TempDir(), true)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	_, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "rls_bluesky",
+		Options: CollectionOptions{
+			Engine:         EngineColumn,
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore:    blueskyGap1CColumnStoreConfig(true, ColumnRetainedPayloadNonColumn),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_bluesky")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "did"})
+
+	adminCtx := WithPrincipal(context.Background(), Principal{SubjectID: "sys", AllowBypass: true})
+	tenantACtx := WithPrincipal(context.Background(), Principal{TenantID: "did:plc:tenantA", SubjectID: "alice"})
+	tenantBCtx := WithPrincipal(context.Background(), Principal{TenantID: "did:plc:tenantB", SubjectID: "bob"})
+
+	docs := [][]byte{
+		[]byte(`{"did":"did:plc:tenantA","time_us":1,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","rev":"a1"}}`),
+		[]byte(`{"did":"did:plc:tenantB","time_us":2,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","rev":"b1"}}`),
+		[]byte(`{"did":"did:plc:tenantA","time_us":3,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","rev":"a2"}}`),
+		[]byte(`{"did":"did:plc:tenantB","time_us":4,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","rev":"b2"}}`),
+		[]byte(`{"did":"did:plc:tenantA","time_us":5,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","rev":"a3"}}`),
+	}
+	ids := [][]byte{[]byte("r1"), []byte("r2"), []byte("r3"), []byte("r4"), []byte("r5")}
+	if _, err := col.InsertBatchContext(adminCtx, ids, docs); err != nil {
+		t.Fatalf("InsertBatchContext: %v", err)
+	}
+
+	// Non-bypass ScanDocumentsAfterFuncContext must resolve captured RLS policy and filter strictly to tenantA.
+	var gotA []string
+	trunc, err := col.ScanDocumentsAfterFuncContext(tenantACtx, nil, 10, func(rec DocumentRecord) (bool, error) {
+		obj := decodeJSONObjectForEquivalence(t, rec.Document)
+		if obj["did"] != "did:plc:tenantA" {
+			return false, fmt.Errorf("RLS leak: tenantA saw did=%v", obj["did"])
+		}
+		gotA = append(gotA, string(rec.ID))
+		return true, nil
+	})
+	if err != nil || trunc || len(gotA) != 3 {
+		t.Fatalf("ScanDocumentsAfterFuncContext(tenantA): len=%d trunc=%v err=%v want 3, false, nil", len(gotA), trunc, err)
+	}
+
+	// Limit=2 on tenantA must return 2 tenantA docs with truncated=true (tenantB rows must not consume limit).
+	var gotALim int
+	trunc, err = col.ScanDocumentsAfterFuncContext(tenantACtx, nil, 2, func(rec DocumentRecord) (bool, error) {
+		gotALim++
+		return true, nil
+	})
+	if err != nil || !trunc || gotALim != 2 {
+		t.Fatalf("ScanDocumentsAfterFuncContext(tenantA, limit=2): count=%d trunc=%v err=%v want 2, true, nil", gotALim, trunc, err)
+	}
+
+	// Missing principal must fail closed with ErrRLSMissingPrincipal.
+	if _, err := col.ScanDocumentsAfterFuncContext(context.Background(), nil, 10, func(DocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("ScanDocumentsAfterFuncContext(no principal) err=%v want ErrRLSMissingPrincipal", err)
+	}
+
+	// TenantB via ScanBorrowedDocumentsParallelPartitions must only see 2 tenantB docs.
+	var gotB int
+	if err := col.ScanBorrowedDocumentsParallelPartitions(tenantBCtx, ParallelRowScanOptions{Workers: 2}, func(_, _ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		for {
+			rec, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			obj := decodeJSONObjectForEquivalence(t, rec.Document)
+			if obj["did"] != "did:plc:tenantB" {
+				return fmt.Errorf("RLS leak: tenantB saw did=%v", obj["did"])
+			}
+			gotB++
+		}
+	}); err != nil {
+		t.Fatalf("ScanBorrowedDocumentsParallelPartitions(tenantB): %v", err)
+	}
+	if gotB != 2 {
+		t.Fatalf("tenantB parallel partition scan count=%d want 2", gotB)
+	}
+
+	// Verify byte-bounded block cache evicts and skips oversized blocks cleanly.
+	snap := d.AcquireSnapshot()
+	defer func() { _ = snap.Close() }()
+	cat, err := col.catalogForSnapshotWithAccess(snap, false, true, true)
+	if err != nil || cat == nil {
+		t.Fatalf("catalogForSnapshotWithAccess: %v", err)
+	}
+	tinyCache := newSemanticStreamRetainedBlockReaderWithBudget(snap, cat, 8, 16)
+	defer tinyCache.close()
+	loc1, _ := packSemanticStreamV2Locator(1, 0)
+	if _, err := tinyCache.decodeRowObject(loc1); err != nil {
+		t.Fatalf("tinyCache.decodeRowObject: %v", err)
+	}
+	if tinyCache.cachedBytes > tinyCache.maxBytes {
+		t.Fatalf("tinyCache exceeded byte budget: cached=%d max=%d", tinyCache.cachedBytes, tinyCache.maxBytes)
+	}
 }
 
 func inspectActiveTypedColumnNamesAndLocatorBytes(t *testing.T, d *backenddb.DB, col *Collection) (colNames []string, totalRows int, locatorBytes int64) {

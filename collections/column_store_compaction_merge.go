@@ -1955,8 +1955,11 @@ func (d *globalSortTypedPartBuffer) decodeFromPart(part *typedColumnAdapterPart)
 		d.scanDst = make(map[string][]int64, numCols+2)
 	}
 	d.denseNames = append(d.denseNames[:0], typedColumnAdapterPrimaryIDColumn)
-	_, hasRetainedLocator := part.Part.Columns[typedColumnAdapterRetainedLocatorColumn]
+	hasRetainedLocator := part.Options.IncludeRetainedLocator
 	if hasRetainedLocator {
+		if _, ok := part.Part.Columns[typedColumnAdapterRetainedLocatorColumn]; !ok {
+			return fmt.Errorf("collections: typed-column adapter missing retained-locator column %q", typedColumnAdapterRetainedLocatorColumn)
+		}
 		d.denseNames = append(d.denseNames, typedColumnAdapterRetainedLocatorColumn)
 	}
 	d.denseColIndices = d.denseColIndices[:0]

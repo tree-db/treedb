@@ -125,7 +125,7 @@ func (d *typedColumnCompactPart) decodeFromPart(part *typedColumnAdapterPart, bo
 	rows := len(ids)
 	d.rows = rows
 	d.primaryIDs = ids
-	if _, hasLoc := part.Part.Columns[typedColumnAdapterRetainedLocatorColumn]; hasLoc {
+	if part.Options.IncludeRetainedLocator {
 		rawLocs, locErr := part.scanInt64ColumnValues(typedColumnAdapterRetainedLocatorColumn)
 		if locErr != nil {
 			return locErr

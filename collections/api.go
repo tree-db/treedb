@@ -34673,22 +34673,12 @@ func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments in
 			if rlsCtx != nil && rlsCtx.ctx != nil {
 				scanCtx = rlsCtx.ctx
 			}
-			var jsonScratch []byte
 			return c.scanOmitPKRetainedDocumentsRangeWithFlushState(scanCtx, PrimaryKeyRangeScanOptions{}, maxDocuments, func(rec BorrowedDocumentRecord) (bool, error) {
-				if rlsCtx != nil && !rlsCtx.bypass && !rlsCtx.explicitBypass {
-					allowed, rlsErr := c.checkRLSReadWithMaterializer(rlsCtx.ctx, rlsCtx.p, rlsCtx.policy, DocumentFormatJSON, rec.Document, nil, &jsonScratch)
-					if rlsErr != nil {
-						return false, rlsErr
-					}
-					if !allowed {
-						return true, nil
-					}
-				}
 				return fn(DocumentRecord{
 					ID:       bytes.Clone(rec.ID),
 					Document: bytes.Clone(rec.Document),
 				})
-			}, allowRequiresRLS, admissionLocked, vectorMutationLocked)
+			}, allowRequiresRLS, rlsCtx, admissionLocked, vectorMutationLocked)
 		}
 		return false, ErrPrimaryKeyIndexOmitted
 	}

@@ -41,7 +41,9 @@ const (
 	// (0 bytes emitted) whenever implicit retained locators are inactive.
 	globalSortSpillRetainedLocatorTag byte = 0xA5
 
-	defaultOmitPKRetainedBlockCacheBlocks = 64
+	defaultOmitPKRetainedBlockCacheBlocks        = 64
+	defaultOmitPKRetainedBlockCacheMaxBytes      = 32 << 20
+	minOmitPKRetainedBlockCacheMaxBytesPerWorker = 4 << 20
 )
 
 func init() {
@@ -136,22 +138,43 @@ type semanticStreamRetainedBlockReader struct {
 	hasNativeDomain bool
 	nativeBuf       []byte
 
-	maxBlocks int
-	blocks    map[uint64][]byte
-	order     []uint64
+	maxBlocks   int
+	maxBytes    int64
+	cachedBytes int64
+	blocks      map[uint64][]byte
+	order       []uint64
+}
+
+func omitPKRetainedBlockCacheBudgetBytes(workers int) int64 {
+	if workers <= 1 {
+		return defaultOmitPKRetainedBlockCacheMaxBytes
+	}
+	perWorker := int64(defaultOmitPKRetainedBlockCacheMaxBytes) / int64(workers)
+	if perWorker < minOmitPKRetainedBlockCacheMaxBytesPerWorker {
+		perWorker = minOmitPKRetainedBlockCacheMaxBytesPerWorker
+	}
+	return perWorker
 }
 
 func newSemanticStreamRetainedBlockReader(snap *backenddb.Snapshot, catalog *collectionCatalog, maxBlocks int) *semanticStreamRetainedBlockReader {
+	return newSemanticStreamRetainedBlockReaderWithBudget(snap, catalog, maxBlocks, defaultOmitPKRetainedBlockCacheMaxBytes)
+}
+
+func newSemanticStreamRetainedBlockReaderWithBudget(snap *backenddb.Snapshot, catalog *collectionCatalog, maxBlocks int, maxBytes int64) *semanticStreamRetainedBlockReader {
 	if maxBlocks <= 0 {
 		maxBlocks = defaultOmitPKRetainedBlockCacheBlocks
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultOmitPKRetainedBlockCacheMaxBytes
 	}
 	return &semanticStreamRetainedBlockReader{
 		snap:       snap,
 		catalog:    catalog,
 		streamRoot: collectionRetainedSemanticStreamRootName(catalog.meta.Name),
 		maxBlocks:  maxBlocks,
-		blocks:     make(map[uint64][]byte, maxBlocks),
-		order:      make([]uint64, 0, maxBlocks),
+		maxBytes:   maxBytes,
+		blocks:     make(map[uint64][]byte, min(maxBlocks, 16)),
+		order:      make([]uint64, 0, min(maxBlocks, 16)),
 	}
 }
 
@@ -172,8 +195,9 @@ func newNativeSemanticStreamRetainedBlockReader(read *NativeJSONRead, maxBlocks 
 		nativeDomain:    domain,
 		hasNativeDomain: true,
 		maxBlocks:       maxBlocks,
-		blocks:          make(map[uint64][]byte, maxBlocks),
-		order:           make([]uint64, 0, maxBlocks),
+		maxBytes:        defaultOmitPKRetainedBlockCacheMaxBytes,
+		blocks:          make(map[uint64][]byte, min(maxBlocks, 16)),
+		order:           make([]uint64, 0, min(maxBlocks, 16)),
 	}, nil
 }
 
@@ -185,6 +209,7 @@ func (r *semanticStreamRetainedBlockReader) close() {
 	r.nativeDomain = nativeDomainRead{}
 	clear(r.blocks)
 	r.order = nil
+	r.cachedBytes = 0
 }
 
 func (r *semanticStreamRetainedBlockReader) rawBlock(blockID uint64) ([]byte, error) {
@@ -243,16 +268,26 @@ func (r *semanticStreamRetainedBlockReader) rawBlock(blockID uint64) ([]byte, er
 	}
 	// Ensure cached raw block owns its backing slice independent of reader/pointer scratch.
 	owned := bytes.Clone(raw)
-	if r.maxBlocks > 0 {
-		if _, exists := r.blocks[blockID]; !exists {
+	ownedBytes := int64(cap(owned))
+	if r.maxBlocks > 0 && r.maxBytes > 0 && ownedBytes <= r.maxBytes {
+		if prev, exists := r.blocks[blockID]; exists {
+			r.cachedBytes -= int64(cap(prev))
+		} else {
 			r.order = append(r.order, blockID)
 		}
 		r.blocks[blockID] = owned
-		for len(r.order) > r.maxBlocks {
+		r.cachedBytes += ownedBytes
+		for len(r.order) > 0 && (len(r.order) > r.maxBlocks || r.cachedBytes > r.maxBytes) {
 			evict := r.order[0]
 			copy(r.order, r.order[1:])
 			r.order = r.order[:len(r.order)-1]
-			delete(r.blocks, evict)
+			if evicted, ok := r.blocks[evict]; ok {
+				r.cachedBytes -= int64(cap(evicted))
+				delete(r.blocks, evict)
+			}
+		}
+		if r.cachedBytes < 0 {
+			r.cachedBytes = 0
 		}
 	}
 	return owned, nil
@@ -543,13 +578,64 @@ func reconstructOmitPKRowInto(
 	return nextArena, id, doc, nil
 }
 
+func (c *Collection) wrapOmitPKScanWithRLS(
+	capturedMeta CollectionMeta,
+	maxDocuments int,
+	rlsCtx *scanRLSContext,
+	fn func(BorrowedDocumentRecord) (bool, error),
+) (effectiveMax int, effectiveFn func(BorrowedDocumentRecord) (bool, error), err error) {
+	if rlsCtx == nil {
+		return maxDocuments, fn, nil
+	}
+	if rlsCtx.explicitBypass || c.privateStagingLease != nil {
+		rlsCtx.bypass = true
+	} else {
+		p, policy, bypass, rlsErr := c.resolveRLSPrincipalForMeta(rlsCtx.ctx, capturedMeta)
+		if rlsErr != nil {
+			return 0, nil, rlsErr
+		}
+		rlsCtx.p = p
+		rlsCtx.policy = policy
+		rlsCtx.bypass = bypass
+	}
+	if rlsCtx.bypass || !rlsCtx.policy.Enabled {
+		return maxDocuments, func(rec BorrowedDocumentRecord) (bool, error) {
+			if err := rlsCtx.ctx.Err(); err != nil {
+				return false, err
+			}
+			return fn(rec)
+		}, nil
+	}
+	var jsonScratch []byte
+	return math.MaxInt, func(rec BorrowedDocumentRecord) (bool, error) {
+		if err := rlsCtx.ctx.Err(); err != nil {
+			return false, err
+		}
+		allowed, checkErr := c.checkRLSReadWithMaterializer(rlsCtx.ctx, rlsCtx.p, rlsCtx.policy, DocumentFormatJSON, rec.Document, nil, &jsonScratch)
+		if checkErr != nil {
+			return false, checkErr
+		}
+		if !allowed {
+			return true, nil
+		}
+		if rlsCtx.emitted >= rlsCtx.maxDocuments {
+			rlsCtx.truncated = true
+			return false, nil
+		}
+		rlsCtx.emitted++
+		return fn(rec)
+	}, nil
+}
+
 // scanOmitPKRetainedDocumentsRange performs a lossless reconstructed document
-// scan over an append-only omit_primary_key_index = true,
-// retained_payload = 'non-column' (semantic-stream-v1) collection using the
-// implicit __treedb_retained_locator column in active .tca parts.
+// scan in physical column-part order over an append-only
+// omit_primary_key_index = true, retained_payload = 'non-column'
+// (semantic-stream-v1) collection using the implicit __treedb_retained_locator
+// column in active .tca parts.
 //
-// Bounded primary-key range scans (opts.HasStart || opts.HasEnd) still fail
-// closed with ErrPrimaryKeyIndexOmitted because no primary-key B+Tree exists.
+// Bounded or reversed primary-key range scans (opts.HasStart || opts.HasEnd ||
+// opts.Reverse) still fail closed with ErrPrimaryKeyIndexOmitted because no
+// primary-key B+Tree index exists.
 func (c *Collection) scanOmitPKRetainedDocumentsRange(
 	ctx context.Context,
 	opts PrimaryKeyRangeScanOptions,
@@ -557,7 +643,7 @@ func (c *Collection) scanOmitPKRetainedDocumentsRange(
 	fn func(BorrowedDocumentRecord) (bool, error),
 	allowRequiresRLS bool,
 ) (bool, error) {
-	return c.scanOmitPKRetainedDocumentsRangeWithFlushState(ctx, opts, maxDocuments, fn, allowRequiresRLS, false, false)
+	return c.scanOmitPKRetainedDocumentsRangeWithFlushState(ctx, opts, maxDocuments, fn, allowRequiresRLS, nil, false, false)
 }
 
 func (c *Collection) scanOmitPKRetainedDocumentsRangeWithFlushState(
@@ -566,10 +652,11 @@ func (c *Collection) scanOmitPKRetainedDocumentsRangeWithFlushState(
 	maxDocuments int,
 	fn func(BorrowedDocumentRecord) (bool, error),
 	allowRequiresRLS bool,
+	rlsCtx *scanRLSContext,
 	admissionLocked bool,
 	vectorMutationLocked bool,
 ) (bool, error) {
-	if opts.HasStart || opts.HasEnd {
+	if opts.HasStart || opts.HasEnd || opts.Reverse {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c == nil {
@@ -588,7 +675,7 @@ func (c *Collection) scanOmitPKRetainedDocumentsRangeWithFlushState(
 		return false, err
 	}
 	if c.nativeJSON != nil {
-		return c.scanNativeOmitPKRetainedDocumentsRange(ctx, opts.Reverse, maxDocuments, fn, allowRequiresRLS)
+		return c.scanNativeOmitPKRetainedDocumentsRange(ctx, maxDocuments, fn, allowRequiresRLS, rlsCtx)
 	}
 	if c.db == nil {
 		return false, errCollectionDBNil
@@ -622,6 +709,10 @@ func (c *Collection) scanOmitPKRetainedDocumentsRangeWithFlushState(
 	if !columnStoreMetaUsesImplicitRetainedLocator(catalog.meta) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
+	effectiveMax, effectiveFn, err := c.wrapOmitPKScanWithRLS(catalog.meta, maxDocuments, rlsCtx, fn)
+	if err != nil {
+		return false, err
+	}
 	cfg := *catalog.meta.Options.ColumnStore
 	if cfg.AssetManager == nil || cfg.AssetManager.Namespace == "" {
 		return false, errors.New("collections: omit_primary_key_index retained scan requires column asset manager metadata")
@@ -640,11 +731,6 @@ func (c *Collection) scanOmitPKRetainedDocumentsRangeWithFlushState(
 	}
 	if len(gens) == 0 {
 		return false, nil
-	}
-	if opts.Reverse {
-		for l, r := 0, len(gens)-1; l < r; l, r = l+1, r-1 {
-			gens[l], gens[r] = gens[r], gens[l]
-		}
 	}
 
 	typedFields := columnStoreTypedColumnPartFields(cfg)
@@ -679,18 +765,14 @@ func (c *Collection) scanOmitPKRetainedDocumentsRangeWithFlushState(
 			return false, err
 		}
 		n := decoded.partBuf.rows
-		for step := 0; step < n; step++ {
-			if step&63 == 0 {
+		for partRow := 0; partRow < n; partRow++ {
+			if partRow&63 == 0 {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
 			}
-			if scanned >= maxDocuments {
+			if scanned >= effectiveMax {
 				return true, nil
-			}
-			partRow := step
-			if opts.Reverse {
-				partRow = n - 1 - step
 			}
 			var id, doc []byte
 			arena, id, doc, err = reconstructOmitPKRowInto(arena, cfg, routes, &decoded, partRow, blockReader, valuesBuf, &fallbackID)
@@ -698,24 +780,30 @@ func (c *Collection) scanOmitPKRetainedDocumentsRangeWithFlushState(
 				return false, err
 			}
 			scanned++
-			cont, cbErr := fn(BorrowedDocumentRecord{ID: id, Document: doc})
+			cont, cbErr := effectiveFn(BorrowedDocumentRecord{ID: id, Document: doc})
 			if cbErr != nil {
 				return false, cbErr
 			}
 			if !cont {
+				if rlsCtx != nil && rlsCtx.truncated {
+					return true, nil
+				}
 				return false, nil
 			}
 		}
+	}
+	if rlsCtx != nil && rlsCtx.truncated {
+		return true, nil
 	}
 	return false, nil
 }
 
 func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
 	ctx context.Context,
-	reverse bool,
 	maxDocuments int,
 	fn func(BorrowedDocumentRecord) (bool, error),
 	allowRequiresRLS bool,
+	rlsCtx *scanRLSContext,
 ) (truncated bool, resultErr error) {
 	if c.nativeJSON == nil || c.nativeJSON.db == nil {
 		return false, backenddb.ErrClosed
@@ -727,6 +815,10 @@ func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
 	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
 	if !columnStoreMetaUsesImplicitRetainedLocator(read.meta) {
 		return false, ErrPrimaryKeyIndexOmitted
+	}
+	effectiveMax, effectiveFn, err := c.wrapOmitPKScanWithRLS(read.meta, maxDocuments, rlsCtx, fn)
+	if err != nil {
+		return false, err
 	}
 	cfg := *read.meta.Options.ColumnStore
 
@@ -758,25 +850,16 @@ func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
 	scanned := 0
 	emitMemDeltas := func() (done bool, trunc bool, err error) {
 		var arena []byte
-		deltaCount := len(memDeltas)
-		for di := 0; di < deltaCount; di++ {
-			d := memDeltas[di]
-			if reverse {
-				d = memDeltas[deltaCount-1-di]
-			}
+		for _, d := range memDeltas {
 			n := len(d.rows)
-			for step := 0; step < n; step++ {
-				if step&63 == 0 {
+			for idx := 0; idx < n; idx++ {
+				if idx&63 == 0 {
 					if err := ctx.Err(); err != nil {
 						return true, false, err
 					}
 				}
-				if scanned >= maxDocuments {
+				if scanned >= effectiveMax {
 					return true, true, nil
-				}
-				idx := step
-				if reverse {
-					idx = n - 1 - step
 				}
 				var retained []byte
 				if idx < len(d.retained) {
@@ -788,12 +871,12 @@ func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
 					return true, false, err
 				}
 				scanned++
-				cont, cbErr := fn(BorrowedDocumentRecord{ID: d.rows[idx].ID, Document: doc})
+				cont, cbErr := effectiveFn(BorrowedDocumentRecord{ID: d.rows[idx].ID, Document: doc})
 				if cbErr != nil {
 					return true, false, cbErr
 				}
 				if !cont {
-					return true, false, nil
+					return true, rlsCtx != nil && rlsCtx.truncated, nil
 				}
 			}
 		}
@@ -835,29 +918,20 @@ func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
 		var fallbackID [8]byte
 		valuesBuf := make([]columnDeclaredValue, len(cfg.Columns))
 
-		genCount := len(gens)
-		for gi := 0; gi < genCount; gi++ {
-			spec := gens[gi]
-			if reverse {
-				spec = gens[genCount-1-gi]
-			}
+		for _, spec := range gens {
 			rawScratch, err = decodeOmitPKRetainedGeneration(ctx, read.meta.Name, cfg, typedFields, typedDictModes, rowAssetCols, spec, &readCache, rawScratch, &decoded)
 			if err != nil {
 				return true, false, err
 			}
 			n := decoded.partBuf.rows
-			for step := 0; step < n; step++ {
-				if step&63 == 0 {
+			for partRow := 0; partRow < n; partRow++ {
+				if partRow&63 == 0 {
 					if err := ctx.Err(); err != nil {
 						return true, false, err
 					}
 				}
-				if scanned >= maxDocuments {
+				if scanned >= effectiveMax {
 					return true, true, nil
-				}
-				partRow := step
-				if reverse {
-					partRow = n - 1 - step
 				}
 				var id, doc []byte
 				arena, id, doc, err = reconstructOmitPKRowInto(arena, cfg, routes, &decoded, partRow, blockReader, valuesBuf, &fallbackID)
@@ -865,29 +939,25 @@ func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
 					return true, false, err
 				}
 				scanned++
-				cont, cbErr := fn(BorrowedDocumentRecord{ID: id, Document: doc})
+				cont, cbErr := effectiveFn(BorrowedDocumentRecord{ID: id, Document: doc})
 				if cbErr != nil {
 					return true, false, cbErr
 				}
 				if !cont {
-					return true, false, nil
+					return true, rlsCtx != nil && rlsCtx.truncated, nil
 				}
 			}
 		}
 		return false, false, nil
 	}
 
-	if reverse {
-		if done, trunc, err := emitMemDeltas(); done || err != nil {
-			return trunc, err
-		}
-		_, trunc, err := emitPersisted()
-		return trunc, err
-	}
 	if done, trunc, err := emitPersisted(); done || err != nil {
 		return trunc, err
 	}
 	_, trunc, err := emitMemDeltas()
+	if err == nil && !trunc && rlsCtx != nil && rlsCtx.truncated {
+		trunc = true
+	}
 	return trunc, err
 }
 
@@ -979,17 +1049,23 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelSingleWorker(
 	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) error {
 	// Native COW mode uses a single worker via streaming channel/callback so
-	// read cut ownership stays pinned on one goroutine.
+	// read cut ownership stays pinned on one goroutine. Distinguish internal
+	// worker-stopped cancellation from caller ctx cancellation so context
+	// errors are never masked as clean EOF.
 	type item struct {
 		rec BorrowedDocumentRecord
 		err error
 	}
 	ch := make(chan item, 64)
-	scanCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	stopProducer := make(chan struct{})
+	var stopOnce sync.Once
+	signalStop := func() { stopOnce.Do(func() { close(stopProducer) }) }
+	var producerErr error
+	producerDone := make(chan struct{})
 	go func() {
+		defer close(producerDone)
 		defer close(ch)
-		_, err := c.scanOmitPKRetainedDocumentsRange(scanCtx, PrimaryKeyRangeScanOptions{}, math.MaxInt, func(rec BorrowedDocumentRecord) (bool, error) {
+		_, producerErr = c.scanOmitPKRetainedDocumentsRange(ctx, PrimaryKeyRangeScanOptions{}, math.MaxInt, func(rec BorrowedDocumentRecord) (bool, error) {
 			cloned := BorrowedDocumentRecord{
 				ID:       bytes.Clone(rec.ID),
 				Document: bytes.Clone(rec.Document),
@@ -997,20 +1073,23 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelSingleWorker(
 			select {
 			case ch <- item{rec: cloned}:
 				return true, nil
-			case <-scanCtx.Done():
-				return false, scanCtx.Err()
+			case <-stopProducer:
+				return false, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
 			}
 		}, true)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			select {
-			case ch <- item{err: err}:
-			case <-scanCtx.Done():
-			}
-		}
 	}()
 	next := func() (BorrowedDocumentRecord, bool, error) {
 		it, ok := <-ch
 		if !ok {
+			<-producerDone
+			if producerErr != nil {
+				return BorrowedDocumentRecord{}, false, producerErr
+			}
+			if cErr := ctx.Err(); cErr != nil {
+				return BorrowedDocumentRecord{}, false, cErr
+			}
 			return BorrowedDocumentRecord{}, false, nil
 		}
 		if it.err != nil {
@@ -1018,11 +1097,18 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelSingleWorker(
 		}
 		return it.rec, true, nil
 	}
-	err := workerFn(0, next)
-	cancel()
+	workerErr := workerFn(0, next)
+	signalStop()
 	for range ch {
 	}
-	return err
+	<-producerDone
+	if workerErr != nil {
+		return workerErr
+	}
+	if producerErr != nil {
+		return producerErr
+	}
+	return ctx.Err()
 }
 
 func (c *Collection) scanOmitPKRetainedDocumentsParallelOnSnapshot(
@@ -1084,7 +1170,7 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelOnSnapshot(
 			wg.Add(1)
 			go func(workerID, lo, hi int) {
 				defer wg.Done()
-				blockReader := newSemanticStreamRetainedBlockReader(snap, catalog, defaultOmitPKRetainedBlockCacheBlocks)
+				blockReader := newSemanticStreamRetainedBlockReaderWithBudget(snap, catalog, defaultOmitPKRetainedBlockCacheBlocks, omitPKRetainedBlockCacheBudgetBytes(workers))
 				defer blockReader.close()
 				var arena []byte
 				var fallbackID [8]byte

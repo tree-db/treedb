@@ -332,6 +332,17 @@ func (c *Collection) ScanBorrowedDocumentsParallelPartitions(
 			}
 		}
 	}
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		singleOpts := opts
+		singleOpts.Workers = 1
+		err := c.scanOmitPKRetainedDocumentsParallel(ctx, singleOpts, func(_ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+			return partitionFn(0, 1, next)
+		})
+		if errors.Is(err, ErrStopParallelPartitionScan) {
+			return nil
+		}
+		return err
+	}
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)

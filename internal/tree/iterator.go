@@ -32,14 +32,109 @@ const (
 	// Drop unusually large iterator scratch/state buffers instead of returning
 	// them to the pool. This keeps long-tail scans from inflating steady-state
 	// pool footprint.
-	iteratorPoolMaxStackCap           = 128
-	iteratorPoolMaxPrefetchCap        = 32
-	iteratorPoolMaxScratchBytes       = 256 << 10 // 256 KiB
-	iteratorDefaultPrefetchValSlotCap = 1024
-	iteratorMaxArenaSlotCap           = iteratorPoolMaxScratchBytes / iteratorGroupedRecordBatchMax // 8 KiB
-	iteratorMaxOverflowSlotCap        = 64 << 10                                                    // 64 KiB per overflow buffer
-	iteratorMaxLiveOverflowBytes      = 1 << 20                                                     // 1 MiB while iterator is open
+	iteratorPoolMaxStackCap              = 128
+	iteratorPoolMaxPrefetchCap           = 32
+	iteratorPoolMaxScratchBytes          = 256 << 10 // 256 KiB
+	iteratorDefaultPrefetchValSlotCap    = 1024
+	iteratorMaxArenaSlotCap              = iteratorPoolMaxScratchBytes / iteratorGroupedRecordBatchMax // 8 KiB
+	iteratorMaxOverflowSlotCap           = 64 << 10                                                    // 64 KiB per overflow buffer
+	iteratorMaxLiveOverflowBytes         = 1 << 20                                                     // 1 MiB while iterator is open
+	iteratorOverflowFreelistMaxIdleBytes = 4 << 20                                                     // 4 MiB total idle cap
 )
+
+var iteratorOverflowFreelistCaps = [...]int{
+	2 << 10,
+	4 << 10,
+	8 << 10,
+	16 << 10,
+	32 << 10,
+	64 << 10,
+}
+
+type iteratorOverflowBufFreelist struct {
+	mu        sync.Mutex
+	buckets   [len(iteratorOverflowFreelistCaps)][][]byte
+	idleBytes int
+}
+
+var iteratorOverflowFreelist iteratorOverflowBufFreelist
+
+func iteratorOverflowClassIndex(c int) int {
+	switch c {
+	case 2 << 10:
+		return 0
+	case 4 << 10:
+		return 1
+	case 8 << 10:
+		return 2
+	case 16 << 10:
+		return 3
+	case 32 << 10:
+		return 4
+	case 64 << 10:
+		return 5
+	default:
+		return -1
+	}
+}
+
+func acquirePrefetchOverflowBuf(targetCap int) []byte {
+	if idx := iteratorOverflowClassIndex(targetCap); idx >= 0 && iteratorOverflowFreelist.mu.TryLock() {
+		b := iteratorOverflowFreelist.buckets[idx]
+		if n := len(b); n > 0 {
+			last := n - 1
+			buf := b[last]
+			b[last] = nil
+			iteratorOverflowFreelist.buckets[idx] = b[:last]
+			iteratorOverflowFreelist.idleBytes -= cap(buf)
+			iteratorOverflowFreelist.mu.Unlock()
+			return buf[:0]
+		}
+		iteratorOverflowFreelist.mu.Unlock()
+	}
+	return make([]byte, 0, targetCap)
+}
+
+func releasePrefetchOverflowBuf(buf []byte, dirty int) {
+	c := cap(buf)
+	idx := iteratorOverflowClassIndex(c)
+	if idx < 0 {
+		return
+	}
+	if dirty > 0 {
+		if dirty > c {
+			dirty = c
+		}
+		clear(buf[:dirty])
+	}
+	buf = buf[:0]
+	if iteratorOverflowFreelist.mu.TryLock() {
+		if iteratorOverflowFreelist.idleBytes+c <= iteratorOverflowFreelistMaxIdleBytes {
+			iteratorOverflowFreelist.buckets[idx] = append(iteratorOverflowFreelist.buckets[idx], buf)
+			iteratorOverflowFreelist.idleBytes += c
+		}
+		iteratorOverflowFreelist.mu.Unlock()
+	}
+}
+
+func iteratorOverflowFreelistIdleBytes() int {
+	iteratorOverflowFreelist.mu.Lock()
+	n := iteratorOverflowFreelist.idleBytes
+	iteratorOverflowFreelist.mu.Unlock()
+	return n
+}
+
+func drainIteratorOverflowFreelist() {
+	iteratorOverflowFreelist.mu.Lock()
+	for i, b := range iteratorOverflowFreelist.buckets {
+		if len(b) > 0 {
+			clear(b)
+		}
+		iteratorOverflowFreelist.buckets[i] = nil
+	}
+	iteratorOverflowFreelist.idleBytes = 0
+	iteratorOverflowFreelist.mu.Unlock()
+}
 
 func roundUpPow2Int(n int) int {
 	if n <= 0 {
@@ -486,6 +581,8 @@ type Iterator struct {
 	prefetchValSlotCap             int
 	prefetchOverflowBufs           [][]byte
 	prefetchOverflowDirty          []int
+	prefetchOverflowRetired        [][]byte
+	prefetchOverflowRetiredDirty   []int
 	prefetchOverflowBorrowed       bool
 	prefetchOverflowIdleBatches    uint8
 	prefetchKeyScratch             []byte
@@ -564,11 +661,17 @@ func (it *Iterator) trimReusableBuffers() iteratorReusableBuffers {
 		kept := 0
 		for i, ob := range it.prefetchOverflowBufs {
 			c := cap(ob)
+			dirty := c
+			if i < len(it.prefetchOverflowDirty) {
+				dirty = it.prefetchOverflowDirty[i]
+			}
 			if c == 0 || c > iteratorMaxOverflowSlotCap || c > poolByteBudget {
+				if c > 0 {
+					releasePrefetchOverflowBuf(ob, dirty)
+				}
 				continue
 			}
-			if i < len(it.prefetchOverflowDirty) && it.prefetchOverflowDirty[i] > 0 {
-				dirty := it.prefetchOverflowDirty[i]
+			if dirty > 0 {
 				if dirty > c {
 					dirty = c
 				}
@@ -585,6 +688,16 @@ func (it *Iterator) trimReusableBuffers() iteratorReusableBuffers {
 			buf.prefetchOverflowDirty = retainSliceCap(it.prefetchOverflowDirty, iteratorPoolMaxPrefetchCap)
 		}
 	} else if cap(it.prefetchOverflowBufs) > 0 {
+		for i, ob := range it.prefetchOverflowBufs {
+			if cap(ob) == 0 {
+				continue
+			}
+			dirty := cap(ob)
+			if i < len(it.prefetchOverflowDirty) {
+				dirty = it.prefetchOverflowDirty[i]
+			}
+			releasePrefetchOverflowBuf(ob, dirty)
+		}
 		clear(it.prefetchOverflowBufs[:cap(it.prefetchOverflowBufs)])
 	}
 
@@ -655,6 +768,9 @@ func (t *Tree) acquireIterator(start, end []byte, mode IteratorMode, includeTomb
 	it.prefetchValsArenaDirty = 0
 	it.prefetchOverflowBorrowed = false
 	it.prefetchOverflowIdleBatches = 0
+	it.drainRetiredPrefetchOverflowBufs(true)
+	it.prefetchOverflowRetired = nil
+	it.prefetchOverflowRetiredDirty = nil
 	it.resetPointerPrefetchRamp()
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
@@ -1595,6 +1711,17 @@ func (it *Iterator) Close() error {
 		it.leafSession = nil
 	}
 	if it.owned {
+		it.drainRetiredPrefetchOverflowBufs(true)
+		for i, ob := range it.prefetchOverflowBufs {
+			if cap(ob) == 0 {
+				continue
+			}
+			dirty := cap(ob)
+			if i < len(it.prefetchOverflowDirty) {
+				dirty = it.prefetchOverflowDirty[i]
+			}
+			releasePrefetchOverflowBuf(ob, dirty)
+		}
 		*it = Iterator{}
 		return nil
 	}
@@ -1636,6 +1763,9 @@ func (it *Iterator) Close() error {
 	it.prefetchValSlotCap = 0
 	it.prefetchOverflowBorrowed = false
 	it.prefetchOverflowIdleBatches = 0
+	it.drainRetiredPrefetchOverflowBufs(true)
+	it.prefetchOverflowRetired = nil
+	it.prefetchOverflowRetiredDirty = nil
 	it.resetPointerPrefetchRamp()
 	it.prefetchArmed = false
 	it.leafEndBound = -1
@@ -1668,7 +1798,7 @@ func (it *Iterator) preserveAliasedSeekKey(key []byte) []byte {
 	if it == nil || it.owned || len(key) == 0 {
 		return key
 	}
-	if sliceOverlapsBacking(key, it.nodeKeyScratch) || sliceOverlapsBacking(key, it.currKey) {
+	if sliceOverlapsBacking(key, it.nodeKeyScratch) || sliceOverlapsBacking(key, it.currKey) || sliceOverlapsBacking(key, it.currVal) {
 		return append([]byte(nil), key...)
 	}
 	return key
@@ -2032,6 +2162,7 @@ func (it *Iterator) resetPointerPrefetch() {
 	it.prefetchKeysArena = it.prefetchKeysArena[:0]
 	clear(it.prefetchVals)
 	it.prefetchVals = it.prefetchVals[:0]
+	it.drainRetiredPrefetchOverflowBufs(false)
 }
 
 func (it *Iterator) tryUsePrefetchedPointerValue() bool {
@@ -2086,6 +2217,9 @@ func (it *Iterator) prefetchPointerRun() bool {
 	it.prefetchPtrs = it.prefetchPtrs[:0]
 	it.prefetchKeys = it.prefetchKeys[:0]
 	it.prefetchKeysArena = it.prefetchKeysArena[:0]
+	clear(it.prefetchVals)
+	it.prefetchVals = it.prefetchVals[:0]
+	it.drainRetiredPrefetchOverflowBufs(false)
 	needsKeys := it.vlogKeyBatcher != nil || it.vlogKeyAppender != nil || it.vlogKeyReader != nil
 	needsBoundsKey := (!it.reverse && it.end != nil && it.leafEndBound < 0) || (it.reverse && it.start != nil)
 	if !it.reverse && it.leafEndBound >= 0 && it.leafEndBound < count {
@@ -2414,8 +2548,57 @@ func (it *Iterator) prefetchPointerRun() bool {
 	return true
 }
 
-func (it *Iterator) dropPrefetchOverflowBufs() {
+func (it *Iterator) retirePrefetchOverflowBuf(ob []byte, dirty int, mayAliasBatch bool) {
+	if cap(ob) == 0 || iteratorOverflowClassIndex(cap(ob)) < 0 {
+		return
+	}
+	if !mayAliasBatch && !sliceOverlapsBacking(it.currVal, ob) {
+		releasePrefetchOverflowBuf(ob, dirty)
+		return
+	}
+	it.prefetchOverflowRetired = append(it.prefetchOverflowRetired, ob[:0])
+	it.prefetchOverflowRetiredDirty = append(it.prefetchOverflowRetiredDirty, dirty)
+}
+
+func (it *Iterator) drainRetiredPrefetchOverflowBufs(ignoreCurrVal bool) {
+	if len(it.prefetchOverflowRetired) == 0 {
+		return
+	}
+	kept := 0
+	for i, ob := range it.prefetchOverflowRetired {
+		dirty := cap(ob)
+		if i < len(it.prefetchOverflowRetiredDirty) {
+			dirty = it.prefetchOverflowRetiredDirty[i]
+		}
+		if !ignoreCurrVal && sliceOverlapsBacking(it.currVal, ob) {
+			it.prefetchOverflowRetired[kept] = ob
+			if kept < len(it.prefetchOverflowRetiredDirty) {
+				it.prefetchOverflowRetiredDirty[kept] = dirty
+			}
+			kept++
+			continue
+		}
+		releasePrefetchOverflowBuf(ob, dirty)
+	}
+	if kept < len(it.prefetchOverflowRetired) {
+		clear(it.prefetchOverflowRetired[kept:])
+	}
+	it.prefetchOverflowRetired = it.prefetchOverflowRetired[:kept]
+	if kept < len(it.prefetchOverflowRetiredDirty) {
+		clear(it.prefetchOverflowRetiredDirty[kept:])
+		it.prefetchOverflowRetiredDirty = it.prefetchOverflowRetiredDirty[:kept]
+	}
+}
+
+func (it *Iterator) dropPrefetchOverflowBufs(overflowUsed int) {
 	if len(it.prefetchOverflowBufs) > 0 {
+		for i, ob := range it.prefetchOverflowBufs {
+			dirty := cap(ob)
+			if i < len(it.prefetchOverflowDirty) {
+				dirty = it.prefetchOverflowDirty[i]
+			}
+			it.retirePrefetchOverflowBuf(ob, dirty, i < overflowUsed)
+		}
 		clear(it.prefetchOverflowBufs)
 		it.prefetchOverflowBufs = it.prefetchOverflowBufs[:0]
 	}
@@ -2481,7 +2664,7 @@ func (it *Iterator) updatePrefetchOverflowBufs(overflowUsed, arenaCount, slotCap
 		// already large enough for the returned value, indicating borrowed
 		// zero-copy views rather than append-into-dst semantics.
 		it.prefetchOverflowBorrowed = true
-		it.dropPrefetchOverflowBufs()
+		it.dropPrefetchOverflowBufs(overflowUsed)
 		return
 	}
 
@@ -2489,7 +2672,7 @@ func (it *Iterator) updatePrefetchOverflowBufs(overflowUsed, arenaCount, slotCap
 		if len(it.prefetchOverflowBufs) > 0 {
 			it.prefetchOverflowIdleBatches++
 			if it.prefetchOverflowIdleBatches >= 2 {
-				it.dropPrefetchOverflowBufs()
+				it.dropPrefetchOverflowBufs(overflowUsed)
 			}
 		}
 		return
@@ -2530,17 +2713,23 @@ func (it *Iterator) updatePrefetchOverflowBufs(overflowUsed, arenaCount, slotCap
 	}
 
 	// Hard ownership rule: every slice stored in prefetchOverflowBufs is
-	// allocated directly by Iterator via make([]byte, 0, targetCap) and never
-	// adopted from reader return values.
+	// allocated directly by Iterator via acquirePrefetchOverflowBuf(targetCap)
+	// and never adopted from reader return values.
 	usedBytes := 0
 	kept := 0
 	for i := 0; i < len(it.prefetchOverflowBufs); i++ {
 		ob := it.prefetchOverflowBufs[i]
 		if i < desiredCount && cap(ob) < targetCap && usedBytes+targetCap <= iteratorMaxLiveOverflowBytes {
-			ob = make([]byte, 0, targetCap)
+			oldOb := ob
+			oldDirty := cap(oldOb)
+			if i < len(it.prefetchOverflowDirty) {
+				oldDirty = it.prefetchOverflowDirty[i]
+			}
+			ob = acquirePrefetchOverflowBuf(targetCap)
 			if i < len(it.prefetchOverflowDirty) {
 				it.prefetchOverflowDirty[i] = 0
 			}
+			it.retirePrefetchOverflowBuf(oldOb, oldDirty, i < overflowUsed)
 		}
 		if usedBytes+cap(ob) > iteratorMaxLiveOverflowBytes {
 			break
@@ -2550,6 +2739,14 @@ func (it *Iterator) updatePrefetchOverflowBufs(overflowUsed, arenaCount, slotCap
 		kept++
 	}
 	if kept < len(it.prefetchOverflowBufs) {
+		for i := kept; i < len(it.prefetchOverflowBufs); i++ {
+			ob := it.prefetchOverflowBufs[i]
+			dirty := cap(ob)
+			if i < len(it.prefetchOverflowDirty) {
+				dirty = it.prefetchOverflowDirty[i]
+			}
+			it.retirePrefetchOverflowBuf(ob, dirty, i < overflowUsed)
+		}
 		clear(it.prefetchOverflowBufs[kept:])
 		it.prefetchOverflowBufs = it.prefetchOverflowBufs[:kept]
 		if len(it.prefetchOverflowDirty) > kept {
@@ -2576,7 +2773,7 @@ func (it *Iterator) updatePrefetchOverflowBufs(overflowUsed, arenaCount, slotCap
 			it.prefetchOverflowDirty = grownDirty
 		}
 		for len(it.prefetchOverflowBufs) < desiredCount && usedBytes+targetCap <= iteratorMaxLiveOverflowBytes {
-			it.prefetchOverflowBufs = append(it.prefetchOverflowBufs, make([]byte, 0, targetCap))
+			it.prefetchOverflowBufs = append(it.prefetchOverflowBufs, acquirePrefetchOverflowBuf(targetCap))
 			it.prefetchOverflowDirty = append(it.prefetchOverflowDirty, 0)
 			usedBytes += targetCap
 		}

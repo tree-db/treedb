@@ -2,6 +2,7 @@ package caching
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -28,7 +29,38 @@ const (
 	cowNativeFlatCombinerMaxDistinctCollections = 4
 	cowNativeWaveParallelMinMutations           = 64
 	cowNativeWaveDepParallelMinCount            = 512
+	cowNativeStepAShards                        = 8
 )
+
+func nativeWaveKeyShard(incarnation uint64, key []byte) int {
+	h := incarnation * 0x9e3779b97f4a7c15
+	if len(key) == 8 {
+		h ^= binary.BigEndian.Uint64(key)
+	} else {
+		for _, b := range key {
+			h = (h ^ uint64(b)) * 1099511628211
+		}
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return int(h & (cowNativeStepAShards - 1))
+}
+
+func nativeWaveNSKeyShard(ns txnhistory.Namespace, key []byte) int {
+	if ns.Kind == txnhistory.CollectionNamespace && ns.Domain == 1 && ns.Interpretation == 1 {
+		return nativeWaveKeyShard(ns.Collection, key)
+	}
+	h := (uint64(ns.Kind)<<56 | uint64(ns.Domain)<<48 | ns.Interpretation) * 0x9e3779b97f4a7c15
+	h ^= ns.Collection * 0xbf58476d1ce4e5b9
+	for _, b := range key {
+		h = (h ^ uint64(b)) * 1099511628211
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return int(h & (cowNativeStepAShards - 1))
+}
 
 // cowCombinerReq represents one eligible raw-KV or native-semantic cow_btree
 // commit waiting on b.db.cow.writerMu flat combining. Both classes share the
@@ -1536,16 +1568,28 @@ type nativeWavePreRebaseKey struct {
 	precomputedOK  bool
 }
 
+type nativeWaveShardRebasedDoc struct {
+	memberIdx int32
+	doc       backenddb.NativeWaveRebasedDoc
+}
+
 type nativeWavePreMember struct {
 	precomputed        bool
 	journalFailed      bool
 	inspectOK          bool
 	allRebasePrimaryNS bool
+	incsOverflow       bool
 	memberHasRebase    bool
+	numIncs            int
+	incs               [cowNativeFlatCombinerMaxDistinctCollections]uint64
 	combinable         backenddb.NativePrimaryBatchCombinable
 	rebasePlan         backenddb.NativePointRebaseCombinable
+	concRebase         backenddb.NativeConcurrentPointRebaseCombinable
 	memberEffectBytes  uint64
 	keys               []nativeWavePreRebaseKey
+	depBuckets         [cowNativeStepAShards][]int32
+	effBuckets         [cowNativeStepAShards][]int32
+	keyBuckets         [cowNativeStepAShards][]int32
 	lookupBuf          []byte
 }
 
@@ -1563,6 +1607,11 @@ func byteSlicesOverlap(a, b []byte) bool {
 type nativeWaveScratch struct {
 	pointFlags               map[nativeWavePointKey]uint8
 	primaryState             map[nativeWavePrimaryKey]nativeWavePrimaryState
+	shardedActive            bool
+	shardedPointFlags        [cowNativeStepAShards]map[nativeWavePointKey]uint8
+	shardedPrimaryState      [cowNativeStepAShards]map[nativeWavePrimaryKey]nativeWavePrimaryState
+	shardedUniqueEffects     [cowNativeStepAShards][]txnhistory.Effect
+	shardedRebasedDocs       [cowNativeStepAShards][]nativeWaveShardRebasedDoc
 	trialPrimary             []nativeWavePrimaryKey
 	trialPrimaryRebasable    []bool
 	trialWorkingDocs         []nativeWaveWorkingDocEntry
@@ -1607,6 +1656,14 @@ type nativeWaveScratch struct {
 }
 
 func (s *nativeWaveScratch) lookupFinalDoc(incarnation uint64, key []byte) ([]byte, bool) {
+	if s.shardedActive {
+		sh := nativeWaveKeyShard(incarnation, key)
+		st, ok := s.shardedPrimaryState[sh][nativeWavePrimaryKey{incarnation: incarnation, key: nativeWaveBorrowedKey(key)}]
+		if !ok || !st.hasDoc {
+			return nil, false
+		}
+		return st.doc, true
+	}
 	st, ok := s.primaryState[nativeWavePrimaryKey{incarnation: incarnation, key: nativeWaveBorrowedKey(key)}]
 	if !ok || !st.hasDoc {
 		return nil, false
@@ -2031,6 +2088,7 @@ var nativeWaveScratchPool = sync.Pool{
 			primaryState:          make(map[nativeWavePrimaryKey]nativeWavePrimaryState, 256),
 			trialPrimary:          make([]nativeWavePrimaryKey, 0, 64),
 			trialPrimaryRebasable: make([]bool, 0, 64),
+			pendingReencodes:      make([]nativeWavePendingReencode, 0, cowFlatCombinerMaxGroup),
 			combinedEffects:       make([]txnhistory.Effect, 0, 256),
 			plans:                 make([]backenddb.NativePrimaryBatchCombinable, 0, cowFlatCombinerMaxGroup),
 		}
@@ -2079,6 +2137,7 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 	s.stepBMutation = txnMutationOwner{}
 	s.stepBJournalErr = nil
 	s.hasRebaseMember = false
+	s.shardedActive = false
 	s.trialRebaseNeedsReencode = false
 	s.numEffectRanges = 0
 	s.numPrimaryRanges = 0
@@ -2095,6 +2154,18 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 		cap(s.lookupBuf) > 16384 ||
 		cap(s.combinedEffects) > cowNativeFlatCombinerMaxRetainCap ||
 		cap(s.plans) > cowNativeFlatCombinerMaxRetainCap
+	if !oversized {
+		const shardRetainCap = cowNativeFlatCombinerMaxRetainCap / 2
+		for sh := 0; sh < cowNativeStepAShards; sh++ {
+			if len(s.shardedPointFlags[sh]) > shardRetainCap ||
+				len(s.shardedPrimaryState[sh]) > shardRetainCap ||
+				cap(s.shardedUniqueEffects[sh]) > shardRetainCap ||
+				cap(s.shardedRebasedDocs[sh]) > shardRetainCap {
+				oversized = true
+				break
+			}
+		}
+	}
 	if !oversized {
 		for i := range s.effectRanges {
 			if cap(s.effectRanges[i].spans) > cowNativeFlatCombinerMaxRetainCap {
@@ -2121,10 +2192,22 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 		}
 	}
 	if !oversized {
+		const bucketRetainCap = cowNativeFlatCombinerMaxRetainCap / 2
 		for i := range s.preMembers {
 			if cap(s.preMembers[i].keys) > cowNativeFlatCombinerMaxRetainCap ||
 				cap(s.preMembers[i].lookupBuf) > 16384 {
 				oversized = true
+				break
+			}
+			for sh := 0; sh < cowNativeStepAShards; sh++ {
+				if cap(s.preMembers[i].depBuckets[sh]) > bucketRetainCap ||
+					cap(s.preMembers[i].effBuckets[sh]) > bucketRetainCap ||
+					cap(s.preMembers[i].keyBuckets[sh]) > bucketRetainCap {
+					oversized = true
+					break
+				}
+			}
+			if oversized {
 				break
 			}
 		}
@@ -2132,6 +2215,10 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 	if oversized {
 		// Discard oversized scratch rather than pinning bloated map buckets
 		// or slice backing arrays in the sync.Pool across future small waves.
+		clear(s.shardedPointFlags[:])
+		clear(s.shardedPrimaryState[:])
+		clear(s.shardedUniqueEffects[:])
+		clear(s.shardedRebasedDocs[:])
 		clear(s.effectRanges[:])
 		clear(s.primaryRanges[:])
 		clear(s.trialPrimaryRanges[:])
@@ -2146,6 +2233,18 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 	}
 	clear(s.pointFlags)
 	clear(s.primaryState)
+	for sh := 0; sh < cowNativeStepAShards; sh++ {
+		clear(s.shardedPointFlags[sh])
+		clear(s.shardedPrimaryState[sh])
+		if ue := s.shardedUniqueEffects[sh]; cap(ue) > 0 {
+			clear(ue[:cap(ue)])
+			s.shardedUniqueEffects[sh] = ue[:0]
+		}
+		if rd := s.shardedRebasedDocs[sh]; cap(rd) > 0 {
+			clear(rd[:cap(rd)])
+			s.shardedRebasedDocs[sh] = rd[:0]
+		}
+	}
 	clear(s.trialPrimary[:cap(s.trialPrimary)])
 	s.trialPrimary = s.trialPrimary[:0]
 	clear(s.trialPrimaryRebasable[:cap(s.trialPrimaryRebasable)])
@@ -2180,10 +2279,20 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 	for i := range s.preMembers {
 		pm := &s.preMembers[i]
 		clear(pm.keys[:cap(pm.keys)])
-		s.preMembers[i] = nativeWavePreMember{
-			keys:      pm.keys[:0],
-			lookupBuf: pm.lookupBuf[:0],
+		var depB, effB, keyB [cowNativeStepAShards][]int32
+		for sh := 0; sh < cowNativeStepAShards; sh++ {
+			depB[sh] = pm.depBuckets[sh][:0]
+			effB[sh] = pm.effBuckets[sh][:0]
+			keyB[sh] = pm.keyBuckets[sh][:0]
 		}
+		s.preMembers[i] = nativeWavePreMember{
+			keys:       pm.keys[:0],
+			depBuckets: depB,
+			effBuckets: effB,
+			keyBuckets: keyB,
+			lookupBuf:  pm.lookupBuf[:0],
+		}
+		s.preMembers[i].concRebase = nil
 	}
 	s.lookupBuf = s.lookupBuf[:0]
 	clear(s.combinedEffects[:cap(s.combinedEffects)])
@@ -2862,11 +2971,24 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			pm.journalFailed = false
 			pm.inspectOK = false
 			pm.allRebasePrimaryNS = true
+			pm.incsOverflow = false
+			pm.numIncs = 0
 			pm.memberHasRebase = memberHasRebase
 			pm.combinable = combinable
 			pm.rebasePlan = rebasePlan
+			pm.concRebase = nil
+			if memberHasRebase {
+				if cr, ok := rebasePlan.(backenddb.NativeConcurrentPointRebaseCombinable); ok && cr.CanConcurrentRebaseWavePoint() {
+					pm.concRebase = cr
+				}
+			}
 			pm.memberEffectBytes = memberEffectKeyBytes
 			pm.keys = pm.keys[:0]
+			for sh := 0; sh < cowNativeStepAShards; sh++ {
+				pm.depBuckets[sh] = pm.depBuckets[sh][:0]
+				pm.effBuckets[sh] = pm.effBuckets[sh][:0]
+				pm.keyBuckets[sh] = pm.keyBuckets[sh][:0]
+			}
 			pm.lookupBuf = pm.lookupBuf[:0]
 			preEligible[preCount] = gi
 			preCount++
@@ -2942,6 +3064,26 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 						inspectJournal = nil
 					}
 					pm.inspectOK = pm.rebasePlan.InspectNativePointRebase(latest, func(incarnation uint64, key, stagedDoc []byte, rebasable bool) bool {
+						if len(pm.keys) >= cowFlatCombinerMaxGroupEntries {
+							return false
+						}
+						if pm.concRebase != nil {
+							foundInc := false
+							for j := 0; j < pm.numIncs; j++ {
+								if pm.incs[j] == incarnation {
+									foundInc = true
+									break
+								}
+							}
+							if !foundInc {
+								if pm.numIncs < len(pm.incs) {
+									pm.incs[pm.numIncs] = incarnation
+									pm.numIncs++
+								} else {
+									pm.incsOverflow = true
+								}
+							}
+						}
 						item := nativeWavePreRebaseKey{
 							incarnation: incarnation,
 							key:         key,
@@ -2966,8 +3108,17 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 									if cap(liveDoc) > cap(pm.lookupBuf) && cap(liveDoc) <= 16384 {
 										pm.lookupBuf = liveDoc[:0]
 									}
-									newDoc, changed, err := pm.rebasePlan.RebaseWavePoint(incarnation, key, liveDoc)
-									if err == nil && changed && len(newDoc) > 0 {
+									var (
+										newDoc  []byte
+										changed bool
+										rErr    error
+									)
+									if pm.concRebase != nil {
+										newDoc, changed, rErr = pm.concRebase.RebaseWavePointConcurrent(incarnation, key, liveDoc)
+									} else {
+										newDoc, changed, rErr = pm.rebasePlan.RebaseWavePoint(incarnation, key, liveDoc)
+									}
+									if rErr == nil && changed && len(newDoc) > 0 {
 										if byteSlicesOverlap(newDoc, liveDoc) || byteSlicesOverlap(newDoc, pm.lookupBuf) {
 											newDoc = bytes.Clone(newDoc)
 										}
@@ -2980,9 +3131,314 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 						pm.keys = append(pm.keys, item)
 						return true
 					})
+					if pm.inspectOK && pm.concRebase != nil {
+						for i := range plan.Dependencies {
+							if pm.rebasePlan.IsRebasableDependency(i) {
+								continue
+							}
+							d := &plan.Dependencies[i]
+							sh := nativeWaveNSKeyShard(d.Namespace, d.Key)
+							pm.depBuckets[sh] = append(pm.depBuckets[sh], int32(i))
+						}
+						for i := range plan.Effects {
+							e := &plan.Effects[i]
+							sh := nativeWaveNSKeyShard(e.Namespace, e.Key)
+							pm.effBuckets[sh] = append(pm.effBuckets[sh], int32(i))
+						}
+						for ki := range pm.keys {
+							item := &pm.keys[ki]
+							sh := nativeWaveKeyShard(item.incarnation, item.key)
+							pm.keyBuckets[sh] = append(pm.keyBuckets[sh], int32(ki))
+						}
+					}
 				}
 			})
 		}
+	}
+
+	shardedStepADone := false
+	if len(group) >= 2 && c.waveWorkersAvailable() {
+		var (
+			canRunSharded   = true
+			sDeps           int
+			sEffects        int
+			sEffectKeyBytes uint64
+			sMuts           int
+			sIncs           [cowNativeFlatCombinerMaxDistinctCollections]uint64
+			sNumIncs        int
+			shardedWork     int
+		)
+		for gi := range group {
+			pm := &scratch.preMembers[gi]
+			if !pm.precomputed || pm.journalFailed || !pm.inspectOK || len(pm.keys) == 0 ||
+				!pm.memberHasRebase || pm.concRebase == nil || pm.incsOverflow {
+				canRunSharded = false
+				break
+			}
+			plan := group[gi].b.cowState.native.plan
+			if len(plan.Dependencies) > cowNativeFlatCombinerMaxGroupDeps-sDeps ||
+				len(plan.Effects) > maxWaveEffects-sEffects ||
+				len(pm.keys) > cowFlatCombinerMaxGroupEntries-sMuts {
+				canRunSharded = false
+				break
+			}
+			if c.journal != nil {
+				if pm.memberEffectBytes > ^uint64(0)-sEffectKeyBytes {
+					canRunSharded = false
+					break
+				}
+				nextKeyBytes := sEffectKeyBytes + pm.memberEffectBytes
+				nextEffects := sEffects + len(plan.Effects)
+				estRecBytes := uint64(nextEffects) * cowNativeFlatCombinerEffectRecBytes
+				if nextKeyBytes > journalMaxBytes/2 ||
+					estRecBytes > journalMaxBytes ||
+					nextKeyBytes > journalMaxBytes-estRecBytes ||
+					uint64(256) > journalMaxBytes-estRecBytes-nextKeyBytes {
+					canRunSharded = false
+					break
+				}
+			}
+			for j := 0; j < pm.numIncs; j++ {
+				inc := pm.incs[j]
+				found := false
+				for k := 0; k < sNumIncs; k++ {
+					if sIncs[k] == inc {
+						found = true
+						break
+					}
+				}
+				if !found {
+					if sNumIncs >= len(sIncs) {
+						canRunSharded = false
+						break
+					}
+					sIncs[sNumIncs] = inc
+					sNumIncs++
+				}
+			}
+			if !canRunSharded {
+				break
+			}
+			sDeps += len(plan.Dependencies)
+			sEffects += len(plan.Effects)
+			sEffectKeyBytes += pm.memberEffectBytes
+			sMuts += len(pm.keys)
+			shardedWork += len(plan.Dependencies) + len(plan.Effects) + len(pm.keys)
+		}
+		if canRunSharded && shardedWork >= 256 {
+			var shardFailed [cowNativeStepAShards]bool
+			c.runWave(cowNativeStepAShards, shardedWork, func(sh int) {
+				pf := scratch.shardedPointFlags[sh]
+				if pf == nil {
+					pf = make(map[nativeWavePointKey]uint8, 256)
+					scratch.shardedPointFlags[sh] = pf
+				} else {
+					clear(pf)
+				}
+				ps := scratch.shardedPrimaryState[sh]
+				if ps == nil {
+					ps = make(map[nativeWavePrimaryKey]nativeWavePrimaryState, 256)
+					scratch.shardedPrimaryState[sh] = ps
+				} else {
+					clear(ps)
+				}
+				ue := scratch.shardedUniqueEffects[sh][:0]
+				rd := scratch.shardedRebasedDocs[sh][:0]
+				defer func() {
+					scratch.shardedUniqueEffects[sh] = ue
+					scratch.shardedRebasedDocs[sh] = rd
+				}()
+				for gi := 0; gi < len(group); gi++ {
+					pm := &scratch.preMembers[gi]
+					plan := group[gi].b.cowState.native.plan
+					reb := pm.rebasePlan
+					concReb := pm.concRebase
+					depIdxs := pm.depBuckets[sh]
+					effIdxs := pm.effBuckets[sh]
+					keyIdxs := pm.keyBuckets[sh]
+					// Phase 1: check ALL deps & effects against earlier members' flags BEFORE marking ANY flags for gi.
+					if len(pf) > 0 {
+						for _, idx := range depIdxs {
+							d := &plan.Dependencies[idx]
+							k := nativeWavePointKey{ns: d.Namespace, key: nativeWaveBorrowedKey(d.Key)}
+							if pf[k]&nativeWavePointWrite != 0 {
+								shardFailed[sh] = true
+								return
+							}
+						}
+						for _, idx := range effIdxs {
+							e := &plan.Effects[idx]
+							k := nativeWavePointKey{ns: e.Namespace, key: nativeWaveBorrowedKey(e.Key)}
+							fl := pf[k]
+							if fl == 0 {
+								continue
+							}
+							if fl&nativeWavePointRead != 0 {
+								shardFailed[sh] = true
+								return
+							}
+							isReb := reb.IsRebasableEffect(int(idx))
+							if fl&nativeWavePointWrite != 0 && (!isReb || fl&nativeWavePointNonRebaseWrite != 0) {
+								shardFailed[sh] = true
+								return
+							}
+						}
+					}
+					// Phase 2: primary state tracking and sequential same-wave concurrent point rebase.
+					for _, ki := range keyIdxs {
+						item := &pm.keys[ki]
+						pk := nativeWavePrimaryKey{incarnation: item.incarnation, key: nativeWaveBorrowedKey(item.key)}
+						prev, exists := ps[pk]
+						if exists && (!item.rebasable || prev.nonRebase) {
+							shardFailed[sh] = true
+							return
+						}
+						if !item.rebasable {
+							ps[pk] = nativeWavePrimaryState{nonRebase: true}
+							continue
+						}
+						if exists && prev.hasDoc {
+							newDoc, changed, rErr := concReb.RebaseWavePointConcurrent(item.incarnation, item.key, prev.doc)
+							if rErr != nil || !changed || len(newDoc) == 0 {
+								shardFailed[sh] = true
+								return
+							}
+							ps[pk] = nativeWavePrimaryState{doc: newDoc, hasDoc: true}
+							if !bytes.Equal(item.stagedDoc, newDoc) {
+								rd = append(rd, nativeWaveShardRebasedDoc{
+									memberIdx: int32(gi),
+									doc: backenddb.NativeWaveRebasedDoc{
+										Incarnation: item.incarnation,
+										Key:         item.key,
+										Doc:         newDoc,
+									},
+								})
+							}
+						} else if item.keyUnchanged {
+							ps[pk] = nativeWavePrimaryState{doc: item.stagedDoc, hasDoc: true}
+						} else if item.precomputedOK {
+							ps[pk] = nativeWavePrimaryState{doc: item.precomputedDoc, hasDoc: true}
+							if !bytes.Equal(item.stagedDoc, item.precomputedDoc) {
+								rd = append(rd, nativeWaveShardRebasedDoc{
+									memberIdx: int32(gi),
+									doc: backenddb.NativeWaveRebasedDoc{
+										Incarnation: item.incarnation,
+										Key:         item.key,
+										Doc:         item.precomputedDoc,
+									},
+								})
+							}
+						} else {
+							// Exact !inWorking tri-state: !keyUnchanged && !precomputedOK MUST fall back to serial Step A.
+							shardFailed[sh] = true
+							return
+						}
+					}
+					// Phase 3: mark member's deps & effects into shard pointFlags and dedup shardedUniqueEffects.
+					for _, idx := range depIdxs {
+						d := &plan.Dependencies[idx]
+						k := nativeWavePointKey{ns: d.Namespace, key: nativeWaveBorrowedKey(d.Key)}
+						pf[k] |= nativeWavePointRead
+					}
+					for _, idx := range effIdxs {
+						e := &plan.Effects[idx]
+						k := nativeWavePointKey{ns: e.Namespace, key: nativeWaveBorrowedKey(e.Key)}
+						fl := pf[k]
+						addFl := nativeWavePointWrite
+						if !reb.IsRebasableEffect(int(idx)) {
+							addFl |= nativeWavePointNonRebaseWrite
+						}
+						if fl&nativeWavePointDedupEmitted == 0 {
+							ue = append(ue, *e)
+							addFl |= nativeWavePointDedupEmitted
+						}
+						pf[k] = fl | addFl
+					}
+				}
+			})
+			anyFailed := false
+			for sh := 0; sh < cowNativeStepAShards; sh++ {
+				if shardFailed[sh] {
+					anyFailed = true
+					break
+				}
+			}
+			if anyFailed {
+				for sh := 0; sh < cowNativeStepAShards; sh++ {
+					clear(scratch.shardedPointFlags[sh])
+					clear(scratch.shardedPrimaryState[sh])
+					if ue := scratch.shardedUniqueEffects[sh]; cap(ue) > 0 {
+						clear(ue[:cap(ue)])
+						scratch.shardedUniqueEffects[sh] = ue[:0]
+					}
+					if rd := scratch.shardedRebasedDocs[sh]; cap(rd) > 0 {
+						clear(rd[:cap(rd)])
+						scratch.shardedRebasedDocs[sh] = rd[:0]
+					}
+				}
+				scratch.shardedActive = false
+			} else {
+				shardedStepADone = true
+				scratch.shardedActive = true
+				scratch.hasRebaseMember = true
+				distinctIncs = sIncs
+				numIncs = sNumIncs
+				scratch.totalMutations = sMuts
+				totalDeps = sDeps
+				totalEffects = sEffects
+				totalEffectKeyBytes = sEffectKeyBytes
+				for gi := 0; gi < len(group); gi++ {
+					scratch.accepted[gi] = group[gi]
+					scratch.plans = append(scratch.plans, scratch.preMembers[gi].combinable)
+				}
+				acceptedCount = len(group)
+				// Scatter per-shard rebased docs into member-contiguous pendingReencodeDocs.
+				var (
+					memCounts  [cowFlatCombinerMaxGroup]int
+					memOffsets [cowFlatCombinerMaxGroup]int
+					totalReb   int
+				)
+				for sh := 0; sh < cowNativeStepAShards; sh++ {
+					for _, item := range scratch.shardedRebasedDocs[sh] {
+						memCounts[item.memberIdx]++
+						totalReb++
+					}
+				}
+				if totalReb > 0 {
+					if cap(scratch.pendingReencodeDocs) < totalReb {
+						scratch.pendingReencodeDocs = make([]backenddb.NativeWaveRebasedDoc, totalReb)
+					} else {
+						scratch.pendingReencodeDocs = scratch.pendingReencodeDocs[:totalReb]
+					}
+					off := 0
+					for gi := 0; gi < len(group); gi++ {
+						cnt := memCounts[gi]
+						if cnt == 0 {
+							continue
+						}
+						memOffsets[gi] = off
+						scratch.pendingReencodes = append(scratch.pendingReencodes, nativeWavePendingReencode{
+							req:        group[gi],
+							rebasePlan: scratch.preMembers[gi].rebasePlan,
+							startIdx:   off,
+							endIdx:     off + cnt,
+						})
+						off += cnt
+					}
+					for sh := 0; sh < cowNativeStepAShards; sh++ {
+						for _, item := range scratch.shardedRebasedDocs[sh] {
+							pos := memOffsets[item.memberIdx]
+							scratch.pendingReencodeDocs[pos] = item.doc
+							memOffsets[item.memberIdx] = pos + 1
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if shardedStepADone {
+		goto afterStepA
 	}
 
 	for gi, r := range group {
@@ -3545,6 +4001,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		scratch.plans = append(scratch.plans, combinable)
 	}
 
+afterStepA:
 	if acceptedCount < 2 {
 		scratch.restoreRebasedBackups()
 		fc.nativeFallbacks.Add(uint64(len(group)))
@@ -3660,7 +4117,18 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	if c.journal != nil {
 		scratch.combinedEffects = scratch.combinedEffects[:0]
-		if scratch.hasRebaseMember {
+		if scratch.shardedActive {
+			totalEff := 0
+			for sh := 0; sh < cowNativeStepAShards; sh++ {
+				totalEff += len(scratch.shardedUniqueEffects[sh])
+			}
+			if cap(scratch.combinedEffects) < totalEff {
+				scratch.combinedEffects = make([]txnhistory.Effect, 0, totalEff)
+			}
+			for sh := 0; sh < cowNativeStepAShards; sh++ {
+				scratch.combinedEffects = append(scratch.combinedEffects, scratch.shardedUniqueEffects[sh]...)
+			}
+		} else if scratch.hasRebaseMember {
 			var prevNS txnhistory.Namespace
 			prevActive := false
 			hasPrevNS := false

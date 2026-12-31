@@ -635,10 +635,12 @@ func (c *Collection) queryColumnMetadataAggregates(
 	}
 
 	// Wave B1b: When a verified compact generation-level zone & stats summary
-	// covers all live immutable parts (insert-only, no RLS, no string dict
-	// aggregates), answer directly from the single <100 KB summary with 0 .tca
-	// part opens or reads. Fail closed if the sidecar is present and corrupted.
-	if !rlsTenantFilter && len(stringCols) == 0 {
+	// covers all live immutable parts (insert-only, no RLS), answer COUNT(*),
+	// int64, and bounded dictionary-string MIN/MAX aggregates directly from the
+	// single <100 KB summary with 0 .tca part opens or reads. Fail closed if the
+	// sidecar is present and corrupted; cleanly fall back to per-part reads if
+	// any requested string column is omitted (e.g. wide string > 64B or v1 sidecar).
+	if !rlsTenantFilter {
 		genSummary, hasGenSummary, genSummaryErr := loadColumnGenerationSummaryForView(view)
 		if genSummaryErr != nil {
 			return ColumnMetadataAggResult{}, genSummaryErr
@@ -651,7 +653,21 @@ func (c *Collection) queryColumnMetadataAggregates(
 			for i := range tasks {
 				taskRefs[i] = tasks[i].typedRef.Ref
 			}
-			return evaluateMetadataAggregatesFromGenerationSummary(ctx, genSummary, taskRefs, specs, resolvedCols)
+			res, covered, err := evaluateMetadataAggregatesFromGenerationSummary(
+				ctx,
+				genSummary,
+				taskRefs,
+				specs,
+				resolvedCols,
+				resolvedIsString,
+				resolvedNullable,
+			)
+			if err != nil {
+				return ColumnMetadataAggResult{}, err
+			}
+			if covered {
+				return res, nil
+			}
 		}
 	}
 
@@ -6111,21 +6127,64 @@ func collectColumnPartStage2PrefetchRangesWithCachedHeader(
 	return ranges
 }
 
+func buildGenSummaryStringStatFromNullableZone(s projectedPartZoneSummary) (ColumnGenerationStringColumnStats, bool) {
+	if !s.isString {
+		return ColumnGenerationStringColumnStats{}, false
+	}
+	if s.allNull {
+		return ColumnGenerationStringColumnStats{
+			AllNull: true,
+			HasNull: s.hasNull,
+		}, true
+	}
+	if !s.hasRange {
+		return ColumnGenerationStringColumnStats{}, false
+	}
+	if len(s.minStr) > columnGenerationSummaryMaxStringBytes || len(s.maxStr) > columnGenerationSummaryMaxStringBytes {
+		return ColumnGenerationStringColumnStats{}, false
+	}
+	return ColumnGenerationStringColumnStats{
+		HasMinMax: true,
+		HasNull:   s.hasNull,
+		Min:       s.minStr,
+		Max:       s.maxStr,
+	}, true
+}
+
 // extractColumnGenerationPartSummary verifies and extracts one part's compact
-// integer zone & stats summary while keeping internal/typedcolumn imports
-// inside the approved column_zone_meta seam.
+// integer and bounded dictionary-string zone & stats summary while keeping
+// internal/typedcolumn imports inside the approved column_zone_meta seam.
 func extractColumnGenerationPartSummary(
 	rc *columnPhysicalAssetReadCache,
 	view columnPhysicalScanSnapshotView,
 	ref ColumnAssetRef,
 	sortKeyIntCol string,
+	strFields []columnGenStringFieldSpec,
+	strWantIdx map[string]int,
+	strColNames []string,
+	hasNullableStrField bool,
+	ws *columnMetaWorkerScratch,
 	rawScratch []byte,
 ) (extractedColumnGenPart, []byte, error) {
-	// Fast path: reuse verified header/stats already cached in RAM.
+	// Fast path: reuse verified header/stats already in RAM when no non-empty
+	// dictionary string stats need verified provenance (string caches do not
+	// track file identity or per-dictionary checksums, so non-empty parts with
+	// string columns always go through section-verified extraction below).
 	if hk, hasHK := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref); hasHK {
 		if poolIdent, fullVerif, metaVerif, idErr := rc.verifiedPersistentPoolIdentity(ref); idErr == nil && (fullVerif || metaVerif) {
 			if snap, hit := globalColumnPartHeaderCache.get(hk); hit && snap.statsParsed && snap.statsVerif.verifiedForPersistentPool(rc.rootDir, ref, poolIdent, fullVerif) {
-				return buildExtractedPartFromPartStats(ref, snap.imageHeader, snap.partStats, snap.hasIntStats, sortKeyIntCol), rawScratch, nil
+				ep := buildExtractedPartFromPartStats(ref, snap.imageHeader, snap.partStats, snap.hasIntStats, sortKeyIntCol)
+				if len(strFields) == 0 {
+					return ep, rawScratch, nil
+				}
+				if ep.rows == 0 {
+					ep.hasStrStats = true
+					ep.strStats = make(map[string]ColumnGenerationStringColumnStats, len(strFields))
+					for _, sf := range strFields {
+						ep.strStats[sf.name] = ColumnGenerationStringColumnStats{AllNull: true}
+					}
+					return ep, rawScratch, nil
+				}
 			}
 		}
 	}
@@ -6138,6 +6197,7 @@ func extractColumnGenerationPartSummary(
 		raw        []byte
 		hdrImg     typedcolumn.ColumnPartImage
 		hasHdrImg  bool
+		lc         *columnPartLayoutChecksums
 		statsVerif columnPartStatsVerification
 	)
 	if usedLazy {
@@ -6149,7 +6209,8 @@ func extractColumnGenerationPartSummary(
 			}
 			hdrImg = parsedImg
 			hasHdrImg = true
-			lc, metaErr := verifyColumnPartMetadataSections(rc, ref, pview, hdrImg, false, true)
+			var metaErr error
+			lc, metaErr = verifyColumnPartMetadataSections(rc, ref, pview, hdrImg, false, true)
 			if metaErr != nil {
 				return extractedColumnGenPart{}, rawScratch, metaErr
 			}
@@ -6228,7 +6289,101 @@ func extractColumnGenerationPartSummary(
 	if statsErr != nil {
 		return extractedColumnGenPart{}, rawScratch, statsErr
 	}
-	return buildExtractedPartFromPartStats(ref, hdrImg, partStats, hasIntStats, sortKeyIntCol), rawScratch, nil
+	out := buildExtractedPartFromPartStats(ref, hdrImg, partStats, hasIntStats, sortKeyIntCol)
+
+	if len(strFields) > 0 {
+		out.hasStrStats = true
+		if out.rows == 0 {
+			out.strStats = make(map[string]ColumnGenerationStringColumnStats, len(strFields))
+			for _, sf := range strFields {
+				out.strStats[sf.name] = ColumnGenerationStringColumnStats{AllNull: true}
+			}
+			return out, rawScratch, nil
+		}
+		if usedLazy && pview.sectionScoped && lc != nil {
+			if dictErr := verifyColumnPartDictionarySectionIfCompact(rc, ref, pview, hdrImg, nil, lc, strColNames); dictErr != nil {
+				return extractedColumnGenPart{}, rawScratch, dictErr
+			}
+			if hasNullableStrField {
+				if descErr := verifyColumnPartSectionChecksum(rc, ref, pview, "descriptor", lc.Descriptor); descErr != nil {
+					return extractedColumnGenPart{}, rawScratch, descErr
+				}
+			}
+		}
+		strVals := make([]columnMetaStringMinMax, len(strFields))
+		if err := extractColumnPartStringDictMinMax(hdrImg, raw, strWantIdx, strVals, ws); err != nil {
+			return extractedColumnGenPart{}, rawScratch, err
+		}
+		var cp *typedcolumn.ColumnPart
+		if hasNullableStrField {
+			if view.ColumnAssetRootDir != "" {
+				_, meta, _, cpErr := lookupOrParseColumnPartMetaCached(view.ColumnAssetRootDir, ref, raw)
+				if cpErr != nil {
+					return extractedColumnGenPart{}, rawScratch, cpErr
+				}
+				if meta != nil {
+					cp = meta.part
+				}
+			} else {
+				hdrCopy := hdrImg
+				hdrCopy.Bytes = raw
+				var cpErr error
+				cp, cpErr = typedcolumn.ColumnPartFromImageWithOptions(hdrCopy, typedcolumn.ColumnPartImageReadOptions{
+					IncludeRowLocators:          false,
+					ValidateRowLocators:         false,
+					IncludeAggregateMetadata:    false,
+					DeferPayloadShapeValidation: true,
+				})
+				if cpErr != nil {
+					return extractedColumnGenPart{}, rawScratch, cpErr
+				}
+			}
+		}
+		partCacheable := view.ColumnAssetRootDir != "" && ref.Checksum != 0 && ref.Length > 0
+		headerKey, hasHeaderKey := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref)
+		for idx, sf := range strFields {
+			sv := strVals[idx]
+			if !sf.nullable {
+				if partCacheable {
+					if sk, okK := columnMetaStringMinMaxCacheKeyForRef(view.ColumnAssetRootDir, ref, sf.name); okK {
+						globalColumnMetaStringMinMaxCache.put(sk, columnMetaStringMinMaxCacheVal{
+							rows:     out.rows,
+							granules: out.granules,
+							found:    sv.found,
+							hasValue: sv.hasValue,
+							minStr:   sv.minStr,
+							maxStr:   sv.maxStr,
+						})
+					}
+				}
+				if sv.found && sv.hasValue && len(sv.minStr) <= columnGenerationSummaryMaxStringBytes && len(sv.maxStr) <= columnGenerationSummaryMaxStringBytes {
+					if out.strStats == nil {
+						out.strStats = make(map[string]ColumnGenerationStringColumnStats, len(strFields))
+					}
+					out.strStats[sf.name] = ColumnGenerationStringColumnStats{
+						HasMinMax: true,
+						Min:       sv.minStr,
+						Max:       sv.maxStr,
+					}
+				}
+				continue
+			}
+			s, ok := extractNullableStringZoneSummaryFromColumnPart(cp, hdrImg, sf.name, sv)
+			if !ok {
+				continue
+			}
+			if partCacheable && hasHeaderKey && len(s.minStr)+len(s.maxStr) <= columnMetaStringCacheMaxValBytes {
+				storeProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: headerKey, colName: sf.name}, s)
+			}
+			if st, include := buildGenSummaryStringStatFromNullableZone(s); include {
+				if out.strStats == nil {
+					out.strStats = make(map[string]ColumnGenerationStringColumnStats, len(strFields))
+				}
+				out.strStats[sf.name] = st
+			}
+		}
+	}
+	return out, rawScratch, nil
 }
 
 func buildExtractedPartFromPartStats(

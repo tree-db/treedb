@@ -66,9 +66,11 @@ type bulkPointChunk struct {
 	numNSRanges  uint8
 	singleNS     bool
 	compactArena bool
+	arenaBucket  int8
 	ns           Namespace
 	nsRanges     [4]bulkNSRange
 	arena        []byte
+	pooledArena  *[]byte
 	external     []effect
 	prebuilt     *PrebuiltEffects
 }
@@ -165,6 +167,8 @@ type preparation struct {
 	effects         []effect
 	prebuilt        *PrebuiltEffects
 	arena           []byte
+	pooledArena     *[]byte
+	arenaBucket     int8
 	bytes           uint64
 	lease           Lease
 	token           uint64
@@ -1241,6 +1245,7 @@ type History struct {
 	head, count, logicalCount, points, ranges    int
 	bulkHead, bulkCount, bulkPoints              int
 	bulkMaxSeq                                   uint64
+	pointsMaxSeq                                 uint64
 	floor, barrierSeq, rangeSeq, bytes, maxBytes uint64
 	seed                                         maphash.Seed
 	lease                                        Lease
@@ -1335,14 +1340,50 @@ func New(n int, maxBytes uint64, admit Admit) (*History, error) {
 	h.initLatestShards(n)
 	return h, nil
 }
+
+//go:noinline
+func allocPooledPrebuiltArena(keyBytes uint64, bucket int8, arenaCap int) ([]byte, *[]byte) {
+	if v := prebuiltArenaPools[bucket].Get(); v != nil {
+		ap := v.(*[]byte)
+		if cap(*ap) == arenaCap {
+			return (*ap)[:keyBytes], ap
+		}
+		buf := make([]byte, keyBytes, arenaCap)
+		*ap = buf
+		return buf, ap
+	}
+	buf := make([]byte, keyBytes, arenaCap)
+	ap := new([]byte)
+	*ap = buf
+	return buf, ap
+}
+
+func putPooledPrebuiltArena(ap *[]byte, bucket int8) {
+	if ap == nil {
+		return
+	}
+	b := int(bucket)
+	if b >= 0 && b < len(prebuiltArenaPools) {
+		*ap = (*ap)[:0]
+		prebuiltArenaPools[b].Put(ap)
+	}
+}
+
 func (j *History) clearPending(closeLease bool) {
 	if !j.pending.borrowed {
 		clear(j.pending.effects)
 	}
 	lease := j.pending.lease
+	pooledArena := j.pending.pooledArena
+	arenaBucket := j.pending.arenaBucket
 	j.pending = preparation{}
-	if closeLease && lease != nil {
-		lease.Close()
+	if closeLease {
+		if pooledArena != nil {
+			putPooledPrebuiltArena(pooledArena, arenaBucket)
+		}
+		if lease != nil {
+			lease.Close()
+		}
 	}
 }
 func (j *History) hashNamespace(namespace Namespace) uint64 {
@@ -1623,6 +1664,9 @@ func (j *History) removeSlot(slot int) {
 	hole := uint32(slot) & shardMask
 	j.shards[shardIdx].count--
 	j.points--
+	if j.points == 0 {
+		j.pointsMaxSeq = 0
+	}
 	for k := (hole + 1) & shardMask; index[base+k].seq != 0; k = (k + 1) & shardMask {
 		h := index[base+k].home() & shardMask
 		if (hole-h)&shardMask < (k-h)&shardMask {
@@ -1744,6 +1788,7 @@ func (j *History) Evict() {
 				ch.pointsCount--
 				ch.startSlot = int32((int(ch.startSlot) + 1) & (len(j.records) - 1))
 				if ch.pointsCount == 0 {
+					putPooledPrebuiltArena(ch.pooledArena, ch.arenaBucket)
 					*ch = bulkPointChunk{}
 					j.bulkHead = (j.bulkHead + 1) & (len(j.bulkChunks) - 1)
 					j.bulkCount--
@@ -1804,6 +1849,7 @@ func (j *History) evictBulkPointsHead() {
 		// Compact-arena bulk point slots store only scalar (namespace, seq,
 		// chunkEnd, indexSlot, bulkSlot, keyOff/keyLen in inlineKey) with zero
 		// pointers in j.records; dropping ch.arena releases all key backing in O(1).
+		putPooledPrebuiltArena(ch.pooledArena, ch.arenaBucket)
 		j.head = (start + n) & recordMask
 		j.count -= n
 		j.logicalCount -= n
@@ -1905,9 +1951,23 @@ func preparationInline(collapse, barrier bool, entries []batch.Entry, ranges []b
 // PreparationAllocationSizes reports only not-yet-owned key arena backing.
 // Collapsed barriers and inline singletons use the original admitted ring.
 func PreparationAllocationSizes(capacity int, maxBytes uint64, entries []batch.Entry, ranges []batch.DeleteRange, barrier bool, native []Effect) [5]uint64 {
-	_, collapse, _, keyBytes := preparationShape(capacity, maxBytes, entries, ranges, barrier, native)
+	n, collapse, _, keyBytes := preparationShape(capacity, maxBytes, entries, ranges, barrier, native)
 	if collapse || keyBytes == 0 || preparationInline(collapse, barrier, entries, ranges, native, keyBytes) {
 		return [5]uint64{}
+	}
+	if len(entries) == 0 && len(ranges) == 0 && !barrier && n >= bulkPointChunkThreshold && keyBytes <= uint64(^uint32(0)) {
+		allPoints := true
+		for i := range native {
+			if native[i].Kind != PointEffect {
+				allPoints = false
+				break
+			}
+		}
+		if allPoints {
+			if _, arenaCap, usePool := prebuiltArenaPoolBucket(keyBytes); usePool {
+				return [5]uint64{0, 0, uint64(arenaCap), uint64(unsafe.Sizeof([]byte{})), 0}
+			}
+		}
 	}
 	return [5]uint64{0, 0, keyBytes, 0, 0}
 }
@@ -2079,17 +2139,36 @@ func (j *History) PrepareEffects(entries []batch.Entry, ranges []batch.DeleteRan
 			if charge > j.maxBytes {
 				return Prepared{}, ErrEffectCapacity
 			}
+			var arena []byte
+			var pooledArena *[]byte
+			arenaBucket := int8(-1)
+			admitArenaBytes := keyBytes
+			var admitWrapBytes uint64
+			useArenaPool := false
+			var arenaCap int
+			if keyBytes > 0 && n >= bulkPointChunkThreshold && keyBytes <= uint64(^uint32(0)) {
+				var bucket int
+				bucket, arenaCap, useArenaPool = prebuiltArenaPoolBucket(keyBytes)
+				if useArenaPool {
+					arenaBucket = int8(bucket)
+					admitArenaBytes = uint64(arenaCap)
+					admitWrapBytes = uint64(unsafe.Sizeof([]byte{}))
+				}
+			}
 			var lease Lease
 			var err error
 			if j.admit != nil && keyBytes != 0 {
-				lease, err = j.admit(0, 0, keyBytes, 0, 0)
+				lease, err = j.admit(0, 0, admitArenaBytes, admitWrapBytes, 0)
 				if err != nil {
 					return Prepared{}, err
 				}
 			}
-			var arena []byte
 			if keyBytes > 0 {
-				arena = make([]byte, keyBytes)
+				if useArenaPool {
+					arena, pooledArena = allocPooledPrebuiltArena(keyBytes, arenaBucket, arenaCap)
+				} else {
+					arena = make([]byte, keyBytes)
+				}
 			}
 			dst := j.staging[:n]
 			off := 0
@@ -2192,6 +2271,8 @@ func (j *History) PrepareEffects(entries []batch.Entry, ranges []batch.DeleteRan
 			j.pending = preparation{
 				effects:         dst,
 				arena:           arena,
+				pooledArena:     pooledArena,
+				arenaBucket:     arenaBucket,
 				bytes:           charge,
 				lease:           lease,
 				token:           j.nextToken,
@@ -2423,6 +2504,9 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 			j.points++
 		} else {
 			j.records[index[i].recordSlot()].indexSlot = -1
+		}
+		if seq > j.pointsMaxSeq {
+			j.pointsMaxSeq = seq
 		}
 		index[i] = latest{
 			key:  key,
@@ -2688,11 +2772,15 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 				numNSRanges:  numNSRanges,
 				singleNS:     singleNS,
 				compactArena: true,
+				arenaBucket:  j.pending.arenaBucket,
 				ns:           firstNS,
 				nsRanges:     nsRanges,
 				arena:        arena,
+				pooledArena:  j.pending.pooledArena,
 			}
+			j.pending.pooledArena = nil
 		} else {
+			j.pending.pooledArena = nil
 			j.bulkChunks[bulkSlot] = bulkPointChunk{
 				seq:         seq,
 				startSlot:   int32(chunkStart),
@@ -2817,6 +2905,9 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 			} else {
 				j.records[index[i].recordSlot()].indexSlot = -1
 			}
+			if seq > j.pointsMaxSeq {
+				j.pointsMaxSeq = seq
+			}
 			index[i] = latest{
 				key:  e.key,
 				seq:  seq,
@@ -2901,7 +2992,7 @@ func (j *History) chunkBounds(begin int) (pointsEnd, end int) {
 	return lo, end
 }
 func (j *History) pointWrittenAfter(start uint64, namespace Namespace, key string) bool {
-	if j.lookupLatestSeq(namespace, key) > start {
+	if j.points > 0 && j.pointsMaxSeq > start && j.lookupLatestSeq(namespace, key) > start {
 		return true
 	}
 	if j.bulkCount == 0 || j.bulkMaxSeq <= start {
@@ -3372,6 +3463,7 @@ func (j *History) Close() {
 				j.floor = ch.seq
 			}
 			ch.prebuilt.releaseRef(false)
+			putPooledPrebuiltArena(ch.pooledArena, ch.arenaBucket)
 		}
 	}
 	j.head = 0
@@ -3396,6 +3488,7 @@ func (j *History) Close() {
 	j.bulkCount = 0
 	j.bulkPoints = 0
 	j.bulkMaxSeq = 0
+	j.pointsMaxSeq = 0
 	j.nsLen = 0
 	j.nsInline = [16]nsEntry{}
 	j.nsTable = nil

@@ -2880,6 +2880,8 @@ func (w *columnAssetChecksumWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+const columnPhysicalAssetAppendCoalesceMaxBytes = 256 << 10
+
 func (a *columnPhysicalAssetSegmentAppender) appendKinds(items []columnPhysicalAssetAppendItem) ([]ColumnAssetRef, error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -2949,15 +2951,17 @@ func (a *columnPhysicalAssetSegmentAppender) appendKinds(items []columnPhysicalA
 	if err := a.candidateAdmission.charge(int64(totalLength), 0); err != nil {
 		return nil, err
 	}
-	var writeBuf []byte
-	var pooledScratch bool
+	var (
+		written int
+		err     error
+	)
 	if len(items) == 1 && refs[0].Offset == a.offset {
+		writeBuf := items[0].payload
 		if sealedItems != nil {
 			writeBuf = sealedItems[0]
-		} else {
-			writeBuf = items[0].payload
 		}
-	} else {
+		written, err = writeColumnAssetSegmentPayload(a.file, writeBuf)
+	} else if totalLength <= columnPhysicalAssetAppendCoalesceMaxBytes {
 		payload := getColumnPhysicalAssetReadScratch(totalLength)
 		cursor := a.offset
 		var zeros [typedColumnPartDirectViewAssetAlignment]byte
@@ -2978,20 +2982,17 @@ func (a *columnPhysicalAssetSegmentAppender) appendKinds(items []columnPhysicalA
 			}
 			cursor = refs[i].Offset + refs[i].Length
 		}
-		writeBuf = payload
-		pooledScratch = true
-	}
-	expectedWritten := len(writeBuf)
-	written, err := writeColumnAssetSegmentPayload(a.file, writeBuf)
-	if pooledScratch {
-		putColumnPhysicalAssetReadScratch(writeBuf)
+		written, err = writeColumnAssetSegmentPayload(a.file, payload)
+		putColumnPhysicalAssetReadScratch(payload)
+	} else {
+		written, err = writeColumnAssetSegmentBatch(a.file, a.offset, items, sealedItems, refs)
 	}
 	a.offset += int64(written)
 	if err != nil {
 		a.failed = true
 		return nil, err
 	}
-	if written != expectedWritten {
+	if written != totalLength {
 		a.failed = true
 		return nil, io.ErrShortWrite
 	}
@@ -3082,6 +3083,47 @@ func writeColumnAssetSegmentPayload(w io.Writer, payload []byte) (int, error) {
 		if n == 0 {
 			return written, io.ErrShortWrite
 		}
+	}
+	return written, nil
+}
+
+func writeColumnAssetSegmentBatch(w io.Writer, baseOffset int64, items []columnPhysicalAssetAppendItem, sealedItems [][]byte, refs []ColumnAssetRef) (int, error) {
+	if len(refs) != len(items) {
+		return 0, errors.New("collections: column physical asset batch refs count mismatch")
+	}
+	if sealedItems != nil && len(sealedItems) != len(items) {
+		return 0, errors.New("collections: column physical asset batch sealed items count mismatch")
+	}
+	written := 0
+	cursor := baseOffset
+	for i, item := range items {
+		if refs[i].Offset < cursor {
+			return written, errors.New("collections: column physical asset batch offset regressed")
+		}
+		padding := int(refs[i].Offset - cursor)
+		if padding > 0 {
+			n, err := writeColumnAssetSegmentZeroPadding(w, padding)
+			written += n
+			if err != nil {
+				return written, err
+			}
+			if n != padding {
+				return written, io.ErrShortWrite
+			}
+		}
+		payload := item.payload
+		if sealedItems != nil {
+			payload = sealedItems[i]
+		}
+		n, err := writeColumnAssetSegmentPayload(w, payload)
+		written += n
+		if err != nil {
+			return written, err
+		}
+		if n != len(payload) {
+			return written, io.ErrShortWrite
+		}
+		cursor = refs[i].Offset + refs[i].Length
 	}
 	return written, nil
 }

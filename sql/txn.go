@@ -6931,7 +6931,68 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 	return repl, true, nil
 }
 
+func (s *sqlRCRebaseBatchState) canConcurrentFlatJSONRebase() bool {
+	if s == nil || s.format != collections.DocumentFormatJSON || s.hasChecks || s.hasNarrowIntInc || s.hasDomainInc || rowSchemaHasGeneratedCols(s.schema) {
+		return false
+	}
+	if s.guardSpec != nil {
+		if s.guardSpec.singleGuard != nil || s.guardSpec.simpleIntColName == "" || len(s.guardSpec.simpleIntGuards) != len(s.targetIDs) {
+			return false
+		}
+	}
+	if s.single != nil {
+		return len(s.single) == 1 && s.single[0].Kind == updateOpInc && !s.single[0].IsFloat && !s.single[0].IsUint && s.single[0].DefaultCol == nil && s.single[0].RowCol != nil && s.single[0].RowCol.Type == collections.RowColInt64 && s.single[0].Path == s.single[0].RowCol.Name
+	}
+	if len(s.perRow) == 0 || len(s.perRow) != len(s.targetIDs) {
+		return false
+	}
+	for i := range s.perRow {
+		rowOps := s.perRow[i]
+		if len(rowOps) != 1 {
+			return false
+		}
+		op := rowOps[0]
+		if op.Kind != updateOpInc || op.IsFloat || op.IsUint || op.DefaultCol != nil || op.RowCol == nil || op.RowCol.Type != collections.RowColInt64 || op.Path != op.RowCol.Name {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *sqlRCRebaseBatchState) tryApplyCommitRebaseStateless(idx int, docBytes []byte) ([]byte, bool, bool, error) {
+	if s == nil || s.format != collections.DocumentFormatJSON || s.hasChecks || s.hasNarrowIntInc || s.hasDomainInc || rowSchemaHasGeneratedCols(s.schema) {
+		return nil, false, false, nil
+	}
+	var (
+		hasGuard bool
+		guardCol string
+		guard    sqlSimpleIntGuard
+	)
+	if s.guardSpec != nil {
+		if s.guardSpec.singleGuard != nil || s.guardSpec.simpleIntColName == "" || idx < 0 || idx >= len(s.guardSpec.simpleIntGuards) {
+			return nil, false, false, nil
+		}
+		hasGuard = true
+		guardCol = s.guardSpec.simpleIntColName
+		guard = s.guardSpec.simpleIntGuards[idx]
+	}
+	rowOps := s.single
+	if s.perRow != nil {
+		if idx < 0 || idx >= len(s.perRow) {
+			return nil, false, false, nil
+		}
+		rowOps = s.perRow[idx]
+	}
+	if len(rowOps) != 1 {
+		return nil, false, false, nil
+	}
+	return tryFastFlatJSONGuardAndSingleIntInc(docBytes, guardCol, hasGuard, guard, rowOps[0])
+}
+
 func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]byte, bool, error) {
+	if repl, chg, handled, err := s.tryApplyCommitRebaseStateless(idx, docBytes); handled {
+		return repl, chg, err
+	}
 	id := s.targetIDs[idx]
 	if s.guardSpec != nil {
 		fastChecked := false
@@ -7384,6 +7445,9 @@ func execUpdateInTx(
 				}
 				if sErr != nil {
 					return sErr
+				}
+				if matched > 0 && batchState.canConcurrentFlatJSONRebase() {
+					tx.SetLastReadCommittedRebaseBatchConcurrentCommitFn(stmt.Table, batchState.tryApplyCommitRebaseStateless)
 				}
 				affected = int64(matched)
 				sqlReadCommittedDeltaRebaseBatchHits.Add(1)

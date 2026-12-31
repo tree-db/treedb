@@ -2159,6 +2159,155 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 	return out, changed, handled
 }
 
+func parseASCIIInt64(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+		if len(b) == 1 || b[1] == '0' {
+			return 0, false
+		}
+	}
+	if len(b)-i > 1 && b[i] == '0' {
+		return 0, false
+	}
+	var u uint64
+	const maxPos = uint64(math.MaxInt64)
+	const maxNeg = uint64(math.MaxInt64) + 1
+	limit := maxPos
+	if neg {
+		limit = maxNeg
+	}
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if u > (limit-d)/10 {
+			return 0, false
+		}
+		u = u*10 + d
+	}
+	if neg {
+		if u == maxNeg {
+			return math.MinInt64, true
+		}
+		return -int64(u), true
+	}
+	return int64(u), true
+}
+
+// tryFastFlatJSONGuardAndSingleIntInc performs a single-pass, stateless,
+// goroutine-safe flat-JSON parse + optional simple signed-int64 guard check +
+// single signed-int64 delta increment splice. Returns handled=false on any
+// non-canonical, non-integer, narrow-width, or unsupported document shape so
+// the caller falls back cleanly to the general SQL evaluator/patcher.
+func tryFastFlatJSONGuardAndSingleIntInc(
+	current []byte,
+	guardCol string,
+	hasGuard bool,
+	guard sqlSimpleIntGuard,
+	op compiledUpdateOp,
+) ([]byte, bool, bool, error) {
+	if op.Kind != updateOpInc || op.IsFloat || op.IsUint || op.DefaultCol != nil || op.RowCol == nil {
+		return nil, false, false, nil
+	}
+	if op.RowCol.Type != collections.RowColInt64 || op.Path != op.RowCol.Name || op.Path == "" {
+		return nil, false, false, nil
+	}
+	var fieldsBuf [16]flatJSONField
+	fields, ok := scanFlatJSONFields(current, fieldsBuf[:])
+	if !ok || len(fields) == 0 || len(fields) > len(fieldsBuf) {
+		return nil, false, false, nil
+	}
+	var (
+		prevKey    []byte
+		sawGuard   bool
+		sawOp      bool
+		guardVal   int64
+		opVal      int64
+		opVs, opVe int
+	)
+	compactLen := 2 // '{' + '}'
+	for fi, f := range fields {
+		keyBytes := current[f.ks:f.ke]
+		if fi > 0 {
+			if bytes.Compare(prevKey, keyBytes) >= 0 {
+				return nil, false, false, nil
+			}
+			compactLen++ // ','
+		}
+		if needsJSONMarshalEscape(keyBytes) {
+			return nil, false, false, nil
+		}
+		prevKey = keyBytes
+		compactLen += len(keyBytes) + 3 // '"' + key + '":'
+		if f.kind == 's' {
+			if needsJSONMarshalEscape(current[f.vs:f.ve]) {
+				return nil, false, false, nil
+			}
+			compactLen += (f.ve - f.vs) + 2
+		} else {
+			compactLen += f.ve - f.vs
+		}
+		isGuardField := hasGuard && len(guardCol) == len(keyBytes) && string(keyBytes) == guardCol
+		isOpField := len(op.Path) == len(keyBytes) && string(keyBytes) == op.Path
+		if isGuardField || isOpField {
+			if f.kind != 'n' {
+				return nil, false, false, nil
+			}
+			v, pok := parseASCIIInt64(current[f.vs:f.ve])
+			if !pok {
+				return nil, false, false, nil
+			}
+			if isGuardField {
+				guardVal = v
+				sawGuard = true
+			}
+			if isOpField {
+				opVal = v
+				opVs = f.vs
+				opVe = f.ve
+				sawOp = true
+			}
+		}
+	}
+	if compactLen != len(current) || !sawOp || (hasGuard && !sawGuard) {
+		return nil, false, false, nil
+	}
+	if hasGuard {
+		matched, gHandled := guard.evalInt64(guardVal)
+		if !gHandled {
+			return nil, false, false, nil
+		}
+		if !matched {
+			return nil, false, true, collections.ErrTxnConflict
+		}
+	}
+	if op.DeltaI64 == 0 {
+		return nil, false, true, nil
+	}
+	next, err := checkedAddInt64(opVal, op.DeltaI64, op.Path)
+	if err != nil {
+		return nil, false, true, schemaErr("22003", "%s", err.Error())
+	}
+	if !checkDocSignedIncInt64OK(op, next) {
+		return nil, false, false, nil
+	}
+	var numBuf [24]byte
+	enc := strconv.AppendInt(numBuf[:0], next, 10)
+	out := make([]byte, len(current)-(opVe-opVs)+len(enc))
+	n := copy(out, current[:opVs])
+	n += copy(out[n:], enc)
+	copy(out[n:], current[opVe:])
+	return out, true, true, nil
+}
+
 func trySpliceFlatJSONFieldsVerified(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool, bool) {
 	if !canSpliceFlatJSONOps(ops) || len(fields) > 32 {
 		return nil, false, false, false

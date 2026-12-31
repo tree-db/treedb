@@ -2799,6 +2799,52 @@ func (p *nativeJSONLogicalGroup) RebaseWavePoint(incarnation uint64, key, workin
 	return newDoc, true, nil
 }
 
+var _ backenddb.NativeConcurrentPointRebaseCombinable = (*nativeJSONLogicalGroup)(nil)
+
+func (p *nativeJSONLogicalGroup) CanConcurrentRebaseWavePoint() bool {
+	if p == nil || p.rebase == nil || len(p.rebase.entries) == 0 {
+		return false
+	}
+	for i := range p.rebase.bindings {
+		bm := &p.rebase.bindings[i]
+		if bm.hasRebase && normalizedDocumentFormat(bm.docFormat) != DocumentFormatJSON {
+			return false
+		}
+	}
+	for i := range p.rebase.entries {
+		e := &p.rebase.entries[i]
+		if e.batch == nil || e.batch.concurrentCommitFn == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *nativeJSONLogicalGroup) RebaseWavePointConcurrent(incarnation uint64, key, workingDoc []byte) ([]byte, bool, error) {
+	e := p.findWaveRebaseEntry(incarnation, key)
+	if e == nil || e.batch == nil || e.batch.concurrentCommitFn == nil {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	bm := p.findWaveRebaseBindingMeta(incarnation)
+	if bm == nil || normalizedDocumentFormat(bm.docFormat) != DocumentFormatJSON {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	newDoc, changed, handled, err := e.batch.concurrentCommitFn(int(e.batchIdx), workingDoc)
+	if err != nil {
+		return nil, false, err
+	}
+	if !handled {
+		return nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	if !changed || len(newDoc) == 0 {
+		return nil, false, nil
+	}
+	if byteSlicesAlias(newDoc, workingDoc) {
+		newDoc = cloneTxnDocumentBytes(newDoc)
+	}
+	return newDoc, true, nil
+}
+
 func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.CommandWALIntent, rebasedDocs []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
 	if !p.HasRebasablePoints() || len(rebasedDocs) == 0 || intent == nil {
 		return backenddb.CommandWALPayloadBackup{}, false, nil

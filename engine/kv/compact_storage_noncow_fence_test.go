@@ -31,6 +31,9 @@ func listSegmentNamesByPrefix(t *testing.T, dir, prefix string) map[string]int64
 		}
 		info, err := e.Info()
 		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
 			t.Fatalf("Info(%s): %v", e.Name(), err)
 		}
 		out[e.Name()] = info.Size()

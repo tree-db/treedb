@@ -5290,8 +5290,8 @@ afterStepA:
 	}
 	releaseLeader()
 
-	// Off-gate cleanup before waking followers (followers then run Step D:
-	// BeforeDurableWait + CompleteNativeCommandWAL shared group-commit fdatasync).
+	// Complete quota accounting and reset caller batches strictly before
+	// waking followers (followers own bi and may retry immediately on wake).
 	for i := 0; i < m; i++ {
 		waveCompletions[i].Complete()
 		if owner := stackOwners[i]; owner != nil {
@@ -5299,6 +5299,18 @@ afterStepA:
 			owner.releaseAfterComplete()
 		}
 	}
+	for i := 0; i < m; i++ {
+		bi := scratch.accepted[i].b
+		bi.db.noteWrite()
+		bi.cowResetAfterWrite()
+	}
+	// Wake followers before off-gate cut/slab teardown so followers start
+	// Step D (BeforeDurableWait + CompleteNativeCommandWAL fdatasync) in
+	// parallel with releaseCut, oldCut.drain(), and scratch cleanup.
+	// oldCut, scratch.detachedOpenings, and scratch are strictly leader-local
+	// here; the leader still holds db.writeMu (shared) until it returns, so
+	// exclusive Close() cannot proceed until teardown finishes.
+	wakeFollowers()
 	for i := 0; i < detachedOpeningCount; i++ {
 		if opening := scratch.detachedOpenings[i]; opening != nil {
 			scratch.detachedOpenings[i] = nil
@@ -5314,12 +5326,6 @@ afterStepA:
 		}
 		oldCut = nil
 	}
-	for i := 0; i < m; i++ {
-		bi := scratch.accepted[i].b
-		bi.db.noteWrite()
-		bi.cowResetAfterWrite()
-	}
-	wakeFollowers()
 	releaseNativeWaveScratchForCache(c, scratch)
 	scratch = nil
 }

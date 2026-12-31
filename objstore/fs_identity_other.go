@@ -18,4 +18,7 @@ func (fsFileIdentity) fileSize() (int64, bool) {
 	return 0, false
 }
 
-const fsKeepTempOpenAcrossRename = false
+const (
+	fsKeepTempOpenAcrossRename  = false
+	fsETagCacheIdentityReliable = false
+)

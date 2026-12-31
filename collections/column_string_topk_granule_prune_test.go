@@ -525,8 +525,16 @@ func TestScanProjectedColumnsParallel_StringDynamicTopKPrunesOver90PctParts(t *t
 				if stats.PartsPruned < 22 || stats.PartsScanned > 2 {
 					t.Fatalf("pass=%d %s stats=%+v want PartsPruned>=22 PartsScanned<=2", pass, dirName, stats)
 				}
-				if dictDecodes > stats.PartsScanned {
-					t.Fatalf("pass=%d %s dictDecodes=%d > PartsScanned=%d (pruned parts must not decode dicts)", pass, dirName, dictDecodes, stats.PartsScanned)
+				// With canDeferEarlyDicts, each scanned part decodes event_time early
+				// for string TopK pruning and url lazily after surviving (at most 2
+				// per-column dictionary decode calls per scanned part; pruned parts
+				// must decode 0 dicts, and warm pass > 0 must hit cache with 0 decodes).
+				maxDictDecodes := int64(2 * stats.PartsScanned)
+				if pass > 0 {
+					maxDictDecodes = 0
+				}
+				if dictDecodes > maxDictDecodes {
+					t.Fatalf("pass=%d %s dictDecodes=%d > maxDictDecodes=%d (PartsScanned=%d; pruned parts must not decode dicts)", pass, dirName, dictDecodes, maxDictDecodes, stats.PartsScanned)
 				}
 				if len(top) != k {
 					t.Fatalf("pass=%d %s got %d top values, want %d", pass, dirName, len(top), k)

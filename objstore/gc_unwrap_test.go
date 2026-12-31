@@ -311,6 +311,65 @@ func TestGarbageCollectRemote_ParentSnapshotIDCommittedChainRetention(t *testing
 		}
 	})
 
+	t.Run("parentless_live_with_linked_rollback_ancestry_preserved_over_abandoned", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		prefix := "parentless-live-linked-rollback"
+		putSnap(t, mem, prefix, "snap-p", "", "2026-01-01T00:00:01Z", false)
+		putSnap(t, mem, prefix, "snap-r", "snap-p", "2026-01-01T00:00:02Z", false)
+		putSnap(t, mem, prefix, "snap-live", "", "2026-01-01T00:00:03Z", true)
+		putSnap(t, mem, prefix, "snap-abandoned", "snap-p", "2026-01-01T00:00:04Z", false)
+		rollbackKey := prefix + "/rollback.json"
+		if err := mem.Put(ctx, rollbackKey, []byte(`{"snapshot_id":"snap-r"}`), "application/json"); err != nil {
+			t.Fatalf("Put rollback: %v", err)
+		}
+
+		if _, err := GarbageCollectRemote(ctx, mem, prefix, GCOptions{
+			KeepRecentSnapshots: 3,
+			MinObjectAge:        0,
+			RollbackPointerKey:  "rollback.json",
+		}); err != nil {
+			t.Fatalf("GarbageCollectRemote: %v", err)
+		}
+		for _, keep := range []string{"snap-live", "snap-r", "snap-p"} {
+			if _, err := mem.Stat(ctx, prefix+"/snapshots/"+keep+"/"+DefaultManifestFileName); err != nil {
+				t.Fatalf("expected %q retained from live+rollback ancestry, Stat err=%v", keep, err)
+			}
+		}
+		if _, err := mem.Stat(ctx, prefix+"/snapshots/snap-abandoned/"+DefaultManifestFileName); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected newer abandoned snapshot swept, Stat err=%v", err)
+		}
+	})
+
+	t.Run("parentless_rollback_does_not_consume_live_chain_slot", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		prefix := "parentless-rollback-slot"
+		// 2-snapshot live chain A <- B(live), unrelated old parentless rollback
+		// target R, and newer off-chain snapshot C with KeepRecentSnapshots=3:
+		// R must stay unconditionally protected without consuming the 3rd slot
+		// needed for C.
+		putSnap(t, mem, prefix, "snap-r", "", "2026-01-01T00:00:01Z", false)
+		putSnap(t, mem, prefix, "snap-a", "", "2026-01-01T00:00:02Z", false)
+		putSnap(t, mem, prefix, "snap-b", "snap-a", "2026-01-01T00:00:03Z", true)
+		putSnap(t, mem, prefix, "snap-c", "", "2026-01-01T00:00:04Z", false)
+		rollbackKey := prefix + "/rollback.json"
+		if err := mem.Put(ctx, rollbackKey, []byte(`{"snapshot_id":"snap-r"}`), "application/json"); err != nil {
+			t.Fatalf("Put rollback: %v", err)
+		}
+
+		if _, err := GarbageCollectRemote(ctx, mem, prefix, GCOptions{
+			KeepRecentSnapshots: 3,
+			MinObjectAge:        0,
+			RollbackPointerKey:  "rollback.json",
+		}); err != nil {
+			t.Fatalf("GarbageCollectRemote: %v", err)
+		}
+		for _, keep := range []string{"snap-a", "snap-b", "snap-c", "snap-r"} {
+			if _, err := mem.Stat(ctx, prefix+"/snapshots/"+keep+"/"+DefaultManifestFileName); err != nil {
+				t.Fatalf("expected %q retained (A, B, C in KeepRecent=3 plus unconditional R), Stat err=%v", keep, err)
+			}
+		}
+	})
+
 	t.Run("legacy_writer_publishing_parentless_on_linked_chain_preserves_prior", func(t *testing.T) {
 		mem := NewMemoryBackend()
 		prefix := "legacy-chain-break"

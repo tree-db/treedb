@@ -2388,9 +2388,12 @@ type nativeWaveRebaseEntry struct {
 	readOnly    bool
 }
 
+const nativeWaveRebaseMaxGroupEntries = 4096
+
 type nativeJSONWaveRebasePlan struct {
 	entries     []nativeWaveRebaseEntry
-	bindings    []nativeWaveRebaseBindingMeta // captured BEFORE probe is cleared
+	entryIndex  [nativeMultiPrimaryFastMax]map[string]int // keyed by binding index when binding entry count > 8
+	bindings    []nativeWaveRebaseBindingMeta             // captured BEFORE probe is cleared
 	effectFlags []bool
 	depFlags    []bool
 	origMembers []commitlog.CompositeMutationMember
@@ -2470,14 +2473,34 @@ func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatchParallel(
 
 var _ backenddb.NativePointRebaseCombinable = (*nativeJSONLogicalGroup)(nil)
 
-func (p *nativeJSONLogicalGroup) findWaveRebaseEntry(incarnation uint64, key []byte) *nativeWaveRebaseEntry {
+func (p *nativeJSONLogicalGroup) findWaveRebaseEntryInBinding(bi int, incarnation uint64, key []byte) *nativeWaveRebaseEntry {
 	if p == nil || p.rebase == nil {
 		return nil
+	}
+	if bi >= 0 && bi < len(p.rebase.bindings) {
+		if idx := p.rebase.entryIndex[bi]; idx != nil {
+			if i, ok := idx[string(key)]; ok {
+				return &p.rebase.entries[i]
+			}
+			return nil
+		}
 	}
 	entries := p.rebase.entries
 	for i := range entries {
 		if entries[i].incarnation == incarnation && bytes.Equal(entries[i].key, key) {
 			return &entries[i]
+		}
+	}
+	return nil
+}
+
+func (p *nativeJSONLogicalGroup) findWaveRebaseEntry(incarnation uint64, key []byte) *nativeWaveRebaseEntry {
+	if p == nil || p.rebase == nil {
+		return nil
+	}
+	for bi := range p.rebase.bindings {
+		if p.rebase.bindings[bi].incarnation == incarnation {
+			return p.findWaveRebaseEntryInBinding(bi, incarnation, key)
 		}
 	}
 	return nil
@@ -2579,7 +2602,7 @@ func (p *nativeJSONLogicalGroup) InspectNativePointRebase(latest backenddb.Nativ
 				if mut.Flags != node.FlagInline || mut.Remove {
 					return false
 				}
-				rebasable := p.findWaveRebaseEntry(g.incarnation, mut.Key) != nil
+				rebasable := p.findWaveRebaseEntryInBinding(i, g.incarnation, mut.Key) != nil
 				if !visit(g.incarnation, mut.Key, mut.Value, rebasable) {
 					return false
 				}
@@ -2750,7 +2773,36 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 	if !p.HasRebasablePoints() || len(rebasedDocs) == 0 || intent == nil {
 		return backenddb.CommandWALPayloadBackup{}, false, nil
 	}
-	findDoc := func(inc uint64, key []byte) ([]byte, bool) {
+	var rebasedIdx [nativeMultiPrimaryFastMax]map[string][]byte
+	useIndex := len(rebasedDocs) > 8
+	if useIndex {
+		for i := range rebasedDocs {
+			inc := rebasedDocs[i].Incarnation
+			for bi := 0; bi < p.count; bi++ {
+				if p.bindings[bi].incarnation != inc {
+					continue
+				}
+				m := rebasedIdx[bi]
+				if m == nil {
+					m = make(map[string][]byte, len(rebasedDocs))
+					rebasedIdx[bi] = m
+				}
+				k := string(rebasedDocs[i].Key)
+				if _, exists := m[k]; !exists {
+					m[k] = rebasedDocs[i].Doc
+				}
+				break
+			}
+		}
+	}
+	findDoc := func(bi int, inc uint64, key []byte) ([]byte, bool) {
+		if useIndex {
+			if m := rebasedIdx[bi]; m != nil {
+				doc, ok := m[string(key)]
+				return doc, ok
+			}
+			return nil, false
+		}
 		for i := range rebasedDocs {
 			if rebasedDocs[i].Incarnation == inc && bytes.Equal(rebasedDocs[i].Key, key) {
 				return rebasedDocs[i].Doc, true
@@ -2766,7 +2818,7 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 		for j := range g.plan.mutations {
 			mut := &g.plan.mutations[j]
 			doc := mut.Value
-			if nextDoc, ok := findDoc(g.incarnation, mut.Key); ok {
+			if nextDoc, ok := findDoc(0, g.incarnation, mut.Key); ok {
 				if len(nextDoc) == 0 {
 					return backenddb.CommandWALPayloadBackup{}, false, backenddb.ErrCommandWALRejected
 				}
@@ -2795,7 +2847,7 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 		g := &p.bindings[bi]
 		changed := false
 		for j := range g.plan.mutations {
-			if _, ok := findDoc(g.incarnation, g.plan.mutations[j].Key); ok {
+			if _, ok := findDoc(bi, g.incarnation, g.plan.mutations[j].Key); ok {
 				changed = true
 				break
 			}
@@ -2808,7 +2860,7 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 		for j := range g.plan.mutations {
 			mut := &g.plan.mutations[j]
 			doc := mut.Value
-			if nextDoc, ok := findDoc(g.incarnation, mut.Key); ok {
+			if nextDoc, ok := findDoc(bi, g.incarnation, mut.Key); ok {
 				if len(nextDoc) == 0 {
 					return backenddb.CommandWALPayloadBackup{}, false, backenddb.ErrCommandWALRejected
 				}
@@ -2870,24 +2922,73 @@ func isPrimaryOnlyRebaseMeta(meta *CollectionMeta) bool {
 }
 
 func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, members []commitlog.CompositeMutationMember) *nativeJSONWaveRebasePlan {
-	if len(t.waveRebaseEntries) == 0 || len(members) != t.count || t.count <= 0 || t.count > nativeMultiPrimaryFastMax {
+	entries := t.waveRebaseEntries
+	if len(entries) == 0 ||
+		len(entries) > nativeWaveRebaseMaxGroupEntries ||
+		len(t.dependencies) > nativeWaveRebaseMaxGroupEntries ||
+		len(effects) > nativeWaveRebaseMaxGroupEntries ||
+		len(members) != t.count || t.count <= 0 || t.count > nativeMultiPrimaryFastMax {
 		return nil
 	}
-	entries := t.waveRebaseEntries
+	var countPerBinding [nativeMultiPrimaryFastMax]int
+	entriesAssigned := 0
+	for ei := range entries {
+		inc := entries[ei].incarnation
+		for bi := 0; bi < t.count; bi++ {
+			if t.bindings[bi].incarnation == inc {
+				countPerBinding[bi]++
+				entriesAssigned++
+				break
+			}
+		}
+	}
+	if entriesAssigned == 0 || entriesAssigned != len(entries) {
+		return nil
+	}
+	var entryIndex [nativeMultiPrimaryFastMax]map[string]int
+	for bi := 0; bi < t.count; bi++ {
+		if countPerBinding[bi] > 8 {
+			entryIndex[bi] = make(map[string]int, countPerBinding[bi])
+		}
+	}
+	for ei := range entries {
+		inc := entries[ei].incarnation
+		for bi := 0; bi < t.count; bi++ {
+			if t.bindings[bi].incarnation != inc {
+				continue
+			}
+			if m := entryIndex[bi]; m != nil {
+				k := string(entries[ei].key)
+				if _, dup := m[k]; dup {
+					return nil
+				}
+				m[k] = ei
+			}
+			break
+		}
+	}
+	findEntryIdx := func(bi int, inc uint64, key []byte) (int, bool) {
+		if m := entryIndex[bi]; m != nil {
+			ei, ok := m[string(key)]
+			return ei, ok
+		}
+		for ei := range entries {
+			if entries[ei].incarnation == inc && bytes.Equal(entries[ei].key, key) {
+				return ei, true
+			}
+		}
+		return -1, false
+	}
+
 	bindingMetas := make([]nativeWaveRebaseBindingMeta, t.count)
-	anyRebaseBinding := false
+	matched := make([]bool, len(entries))
+	matchedCount := 0
 	for i := 0; i < t.count; i++ {
 		g := &t.bindings[i]
 		if g.plan == nil || len(g.plan.additional) != 0 || g.plan.typed != nil || g.plan.prebuiltPrimary != nil || len(g.plan.mutations) == 0 {
 			return nil
 		}
-		hasRebase := false
-		for ei := range entries {
-			if entries[ei].incarnation == g.incarnation {
-				hasRebase = true
-				break
-			}
-		}
+		hasRebase := countPerBinding[i] > 0
 		bm := nativeWaveRebaseBindingMeta{
 			incarnation: g.incarnation,
 			docFormat:   normalizedDocumentFormat(g.probe.meta.Options.DocumentFormat),
@@ -2897,7 +2998,6 @@ func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, m
 			bm.baseRoot = g.probe.domain.domain.baseRoot
 		}
 		if hasRebase {
-			anyRebaseBinding = true
 			if members[i].Kind != commitlog.CommandKindCollectionUpdateBatchByID ||
 				members[i].PayloadFormat != commitlog.PayloadFormatCollectionUpdateBatchByIDV1 {
 				return nil
@@ -2905,39 +3005,37 @@ func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, m
 			if !isPrimaryOnlyRebaseMeta(&g.probe.meta) {
 				return nil
 			}
-			for j := range g.plan.mutations {
-				if g.plan.mutations[j].Flags != node.FlagInline || g.plan.mutations[j].Remove {
-					return nil
-				}
-			}
+			var cached *nativeWaveCachedTemplateResolver
 			if bm.docFormat == DocumentFormatTemplateV1 {
-				cached := &nativeWaveCachedTemplateResolver{
+				cached = &nativeWaveCachedTemplateResolver{
 					domainKey: g.templateResolverStorage.domainKey,
 					hasDomain: g.templateResolverStorage.hasDomainKey,
 				}
 				for li := 0; li < g.templateResolverStorage.localIDCount; li++ {
 					cached.remember(g.templateResolverStorage.localByID[li])
 				}
-				// Pre-seed every rebasable TD1D mutation's template definition
-				// from g.plan.mutations (canonical stored TD1D, never stagedDoc
-				// which may be a TD1I ingest envelope) while g.probe is still
-				// live so RebaseWavePoint never touches cleared probe or mutates
-				// t.dependencies inside writerMu.
-				for ei := range entries {
-					if entries[ei].incarnation != g.incarnation {
-						continue
-					}
-					var storedDoc []byte
-					for j := range g.plan.mutations {
-						if bytes.Equal(g.plan.mutations[j].Key, entries[ei].key) {
-							storedDoc = g.plan.mutations[j].Value
-							break
-						}
-					}
-					if len(storedDoc) == 0 {
+			}
+			// Single O(M) pass per binding: validate inline/non-remove flags,
+			// verify every waveRebaseEntry matches a mutation, and pre-seed
+			// every rebasable TD1D mutation's template definition while g.probe
+			// is still live so RebaseWavePoint never touches cleared probe or
+			// mutates t.dependencies inside writerMu.
+			for j := range g.plan.mutations {
+				mut := &g.plan.mutations[j]
+				if mut.Flags != node.FlagInline || mut.Remove {
+					return nil
+				}
+				ei, ok := findEntryIdx(i, g.incarnation, mut.Key)
+				if !ok || matched[ei] {
+					continue
+				}
+				matched[ei] = true
+				matchedCount++
+				if cached != nil {
+					if len(mut.Value) == 0 {
 						return nil
 					}
-					root, pErr := parseTemplateV1StoredDocument(storedDoc)
+					root, pErr := parseTemplateV1StoredDocument(mut.Value)
 					if pErr != nil {
 						return nil
 					}
@@ -2952,6 +3050,8 @@ func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, m
 						cached.remember(tpl)
 					}
 				}
+			}
+			if cached != nil {
 				bm.templates = cached
 				if g.probe.meta.Options.RowSchema != nil {
 					var schemaState *nativeSchemaState
@@ -2976,28 +3076,8 @@ func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, m
 		}
 		bindingMetas[i] = bm
 	}
-	if !anyRebaseBinding {
+	if matchedCount != len(entries) {
 		return nil
-	}
-	// Verify every waveRebaseEntry matches an actual inline mutation in t.bindings.
-	for i := range entries {
-		matched := false
-		for bi := 0; bi < t.count; bi++ {
-			g := &t.bindings[bi]
-			if g.incarnation != entries[i].incarnation {
-				continue
-			}
-			for j := range g.plan.mutations {
-				if bytes.Equal(g.plan.mutations[j].Key, entries[i].key) {
-					matched = true
-					break
-				}
-			}
-			break
-		}
-		if !matched {
-			return nil
-		}
 	}
 	isRebPoint := func(ns txnhistory.Namespace, key []byte) bool {
 		for bi := 0; bi < t.count; bi++ {
@@ -3005,12 +3085,11 @@ func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, m
 			if g.namespace() != ns {
 				continue
 			}
-			for i := range entries {
-				if entries[i].incarnation == g.incarnation && bytes.Equal(entries[i].key, key) {
-					return true
-				}
+			if countPerBinding[bi] == 0 {
+				return false
 			}
-			return false
+			_, ok := findEntryIdx(bi, g.incarnation, key)
+			return ok
 		}
 		return false
 	}
@@ -3030,6 +3109,7 @@ func (t *NativeJSONTxn) buildWaveRebasePlanLocked(effects []txnhistory.Effect, m
 	copy(origMembers, members)
 	return &nativeJSONWaveRebasePlan{
 		entries:     entries,
+		entryIndex:  entryIndex,
 		bindings:    bindingMetas,
 		effectFlags: effectFlags,
 		depFlags:    depFlags,

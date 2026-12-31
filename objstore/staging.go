@@ -2,6 +2,7 @@ package objstore
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,9 +20,16 @@ import (
 	"time"
 
 	"treedb.dev/engine/db"
+	"treedb.dev/engine/kv"
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/crypto"
 )
+
+// EncryptionKeyRing is an alias for kv.EncryptionKeyRing (identical to
+// treedb.EncryptionKeyRing and internal crypto.KeyRing) so external callers
+// can pass their TreeDB encryption key ring to StageDirOptions without
+// importing internal packages.
+type EncryptionKeyRing = kv.EncryptionKeyRing
 
 // ErrStagingBudgetExceeded indicates snapshot staging exceeded StageDirOptions.MaxBytes.
 var ErrStagingBudgetExceeded = errors.New("objstore: snapshot staging exceeded max bytes budget")
@@ -152,11 +160,21 @@ type StageDirOptions struct {
 	LiveDB StageLiveDB
 	// VerifySnapshot is an optional verifier invoked on the private rebound
 	// stageDir copy (with no LOCK file present) after staging a live or
-	// PrivateClosed snapshot. Callers staging encrypted live stores supply a
-	// verifier that opens stageDir with their encryption key ring. When nil,
+	// PrivateClosed snapshot. When nil and EncryptionKeyRing is nil,
 	// StageSnapshotDir verifies the rebound copy via db.PrepareSnapshot and
 	// fails closed on crypto.ErrMissingKeyRing rather than bypassing checks.
+	// When both EncryptionKeyRing and VerifySnapshot are supplied, built-in
+	// keyed db.PrepareSnapshot verification runs first (removing its temporary
+	// LOCK before invoking VerifySnapshot), then VerifySnapshot runs on the
+	// lock-free stageDir.
 	VerifySnapshot func(ctx context.Context, stageDir string) error
+	// EncryptionKeyRing optionally supplies the encryption key ring used by
+	// StageSnapshotDir's built-in private-copy verification via
+	// db.PrepareSnapshot(VerifyOnly: true, ReadOnlySource: true). Requires
+	// either LiveDB or PrivateClosed; setting EncryptionKeyRing when both
+	// LiveDB is nil and PrivateClosed is false fails closed with
+	// errors.ErrUnsupported so the key ring is never silently ignored.
+	EncryptionKeyRing EncryptionKeyRing
 	// OnCleanupError is an optional callback invoked whenever cleanup() fails
 	// to remove the stage directory (for instance on a transient filesystem
 	// error). When OnCleanupError is non-nil and ReleaseLockOnCleanupError is
@@ -258,38 +276,46 @@ func canonicalizeStagingRoot(root string) (string, error) {
 // <dir>/.treedb-stage-nonce; lock-less, unmarked, nonce-less, or mismatched
 // directories, regular files, and symlinks are never deleted.
 func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
+	removed, _, err := SweepStaleSnapshotStageDirsStatus(stagingRoot)
+	return removed, err
+}
+
+// SweepStaleSnapshotStageDirsStatus behaves like SweepStaleSnapshotStageDirs
+// and additionally reports busy=true when the sweep skipped scanning because
+// another holder currently owns the staging-root lock.
+func SweepStaleSnapshotStageDirsStatus(stagingRoot string) (removed int, busy bool, err error) {
 	if !stageDirLockSupported {
-		return 0, nil
+		return 0, false, nil
 	}
 	stagingRoot = strings.TrimSpace(stagingRoot)
 	if stagingRoot == "" {
-		return 0, nil
+		return 0, false, nil
 	}
 	resolvedRoot, err := canonicalizeStagingRoot(stagingRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+			return 0, false, nil
 		}
-		return 0, err
+		return 0, false, err
 	}
 	stagingRoot = resolvedRoot
 	stagingRootHandle, stagingRootInfo, err := openValidatedStagingRootDir(context.Background(), stagingRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+			return 0, false, nil
 		}
-		return 0, err
+		return 0, false, err
 	}
 	defer stagingRootHandle.Close()
 	if sameAsTmp, err := isSameAsOSTempDirInfo(stagingRootInfo); err != nil || sameAsTmp {
-		return 0, nil
+		return 0, false, nil
 	}
 	releaseRoot, rootAcquired, rootErr := acquireStagingRootLockInRoot(context.Background(), stagingRootHandle, true)
 	if rootErr != nil {
-		return 0, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
+		return 0, false, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
 	}
 	if !rootAcquired {
-		return 0, nil
+		return 0, true, nil
 	}
 	defer releaseRoot()
 	if afterSweepAcquireRootLockHook != nil {
@@ -298,9 +324,8 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 
 	entries, err := readRootDirEntries(stagingRootHandle)
 	if err != nil {
-		return 0, fmt.Errorf("objstore: read snapshot staging root %q: %w", stagingRoot, err)
+		return 0, false, fmt.Errorf("objstore: read snapshot staging root %q: %w", stagingRoot, err)
 	}
-	removed := 0
 	var errs []error
 	var retainedReapStageBases map[string]struct{}
 	var orphanQuarantineOwnerCandidates []string
@@ -439,7 +464,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			}
 		}
 	}
-	return removed, errors.Join(errs...)
+	return removed, false, errors.Join(errs...)
 }
 
 func isSameAsOSTempDirInfo(dirInfo os.FileInfo) (bool, error) {
@@ -1645,6 +1670,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if opts.MaxBytes < 0 {
 		return "", nil, fmt.Errorf("objstore: MaxBytes must be >= 0, got %d", opts.MaxBytes)
 	}
+	if opts.EncryptionKeyRing != nil && opts.LiveDB == nil && !opts.PrivateClosed {
+		return "", nil, fmt.Errorf("objstore: StageDirOptions.EncryptionKeyRing requires StageDirOptions.LiveDB or PrivateClosed: %w", errors.ErrUnsupported)
+	}
 	if err := checkDurableRootSnapshotRebindSupported(); err != nil {
 		if !errors.Is(err, errors.ErrUnsupported) {
 			return "", nil, fmt.Errorf("objstore: snapshot staging unsupported: %w: %w", errors.ErrUnsupported, err)
@@ -2290,7 +2318,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			})
 		}
 	}
-	sourceKeyRing := liveDBEncryptionKeyRing(opts.LiveDB)
+	sourceKeyRing := opts.EncryptionKeyRing
+	if sourceKeyRing == nil {
+		sourceKeyRing = liveDBEncryptionKeyRing(opts.LiveDB)
+	}
 	relSrcLock, srcLocked, srcLockMissing, srcLockErr := acquireSharedSourceLockInRoot(srcRoot, resolvedDir, srcDirInfo, snapshotStageLockFileName)
 	switch {
 	case srcLockErr != nil:
@@ -2314,7 +2345,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			_, prepErr = db.PrepareSnapshot(ctx, resolvedDir, db.SnapshotPolicy{
 				VerifyOnly:        true,
 				ReadOnlySource:    true,
-				EncryptionKeyRing: sourceKeyRing,
+				EncryptionKeyRing: wrapStagingKeyRing(sourceKeyRing),
 				Stage: func(stageCtx context.Context, _ db.SnapshotPreparation) error {
 					if err := verifySourceDirIdentity(resolvedDir, srcDirInfo); err != nil {
 						return err
@@ -2329,13 +2360,18 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 					return "", nil, err
 				}
 				relSrcLock()
-				if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "closed snapshot", opts.VerifySnapshot); err != nil {
+				if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "closed snapshot", opts.EncryptionKeyRing, opts.VerifySnapshot); err != nil {
 					return "", nil, err
 				}
 				closeStageDirRoot()
 				reportSourceIdentities()
 				handedOff = true
 				return stageDir, stageCleanup, nil
+			}
+			var krErr *stagingKeyRingError
+			if errors.As(prepErr, &krErr) {
+				relSrcLock()
+				return "", nil, prepErr
 			}
 			if opts.LiveDB != nil && isMissingCanonicalIndexErr(prepErr) {
 				// Classify the missing index.db with a single swap-artifact check
@@ -2374,7 +2410,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if popErr != nil {
 			return "", nil, popErr
 		}
-		if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "private closed snapshot", opts.VerifySnapshot); err != nil {
+		if err := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "private closed snapshot", opts.EncryptionKeyRing, opts.VerifySnapshot); err != nil {
 			return "", nil, err
 		}
 		closeStageDirRoot()
@@ -2420,7 +2456,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		var popErr error
 		stagedIDs, popErr = populateSnapshotStageOnceFromRootWithIdentities(ctx, srcRoot, stageDirRoot, budget, beforeCopyMeta)
 		if popErr == nil {
-			verifyErr := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "live snapshot", opts.VerifySnapshot)
+			verifyErr := verifyPrivateStagedCopy(ctx, stageDirRoot, mktempRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo, budget, "live snapshot", opts.EncryptionKeyRing, opts.VerifySnapshot)
 			if verifyErr == nil {
 				closeStageDirRoot()
 				reportSourceIdentities()
@@ -2430,6 +2466,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			var cbErr *verifierCallbackError
 			if errors.As(verifyErr, &cbErr) {
 				return "", nil, fmt.Errorf("objstore: verify live snapshot copy: %w", cbErr.err)
+			}
+			var krErr *stagingKeyRingError
+			if errors.As(verifyErr, &krErr) {
+				return "", nil, verifyErr
 			}
 			if errors.Is(verifyErr, errSnapshotStageDirChanged) || (!errors.Is(verifyErr, errUnfinishedIndexSwap) && !errors.Is(verifyErr, os.ErrNotExist)) {
 				return "", nil, verifyErr
@@ -2469,6 +2509,47 @@ func wrapSourceOpenErr(err error) error {
 
 type verifierCallbackError struct {
 	err error
+}
+
+type stagingKeyRingError struct {
+	err error
+}
+
+func (e *stagingKeyRingError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *stagingKeyRingError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+type stagingKeyRingWrapper struct {
+	inner EncryptionKeyRing
+}
+
+func wrapStagingKeyRing(kr EncryptionKeyRing) EncryptionKeyRing {
+	if kr == nil {
+		return nil
+	}
+	return stagingKeyRingWrapper{inner: kr}
+}
+
+func (w stagingKeyRingWrapper) ActiveKey() (uint32, cipher.AEAD) {
+	return w.inner.ActiveKey()
+}
+
+func (w stagingKeyRingWrapper) KeyByID(keyID uint32) (cipher.AEAD, error) {
+	aead, err := w.inner.KeyByID(keyID)
+	if err != nil {
+		return nil, &stagingKeyRingError{err: err}
+	}
+	return aead, nil
 }
 
 func (e *verifierCallbackError) Error() string { return e.err.Error() }
@@ -2526,7 +2607,7 @@ func clearRootContents(root *os.Root) error {
 	return nil
 }
 
-func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, stagingRoot string, stagingRootInfo os.FileInfo, stageRootDir string, stageRootInfo os.FileInfo, stageDir string, stageDirInfo os.FileInfo, budget *stagingByteBudget, label string, verifyFn func(context.Context, string) error) error {
+func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, stagingRoot string, stagingRootInfo os.FileInfo, stageRootDir string, stageRootInfo os.FileInfo, stageDir string, stageDirInfo os.FileInfo, budget *stagingByteBudget, label string, keyRing EncryptionKeyRing, verifyFn func(context.Context, string) error) error {
 	if beforeVerifyPrivateStageHook != nil {
 		beforeVerifyPrivateStageHook(stageRootDir, stageDir)
 	}
@@ -2551,6 +2632,43 @@ func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, staging
 	if err := verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
 		return err
 	}
+	if keyRing != nil || verifyFn == nil {
+		// Verify the staged copy is openable by the engine using a temporary LOCK
+		// created strictly inside stageDirRoot (never touching the source or any
+		// replacement directory).
+		lockFile, lockErr := stageDirRoot.OpenFile(snapshotStageLockFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if lockErr != nil {
+			return fmt.Errorf("objstore: create temporary verification lock in %s dir: %w", label, lockErr)
+		}
+		_ = lockFile.Close()
+		if err := verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
+			_ = stageDirRoot.Remove(snapshotStageLockFileName)
+			return err
+		}
+		_, verifyErr := db.PrepareSnapshot(ctx, stageDir, db.SnapshotPolicy{
+			VerifyOnly:        true,
+			ReadOnlySource:    true,
+			EncryptionKeyRing: wrapStagingKeyRing(keyRing),
+		})
+		rmLockErr := stageDirRoot.Remove(snapshotStageLockFileName)
+		if verifyErr != nil {
+			if errors.Is(verifyErr, crypto.ErrMissingKeyRing) {
+				return fmt.Errorf("objstore: encrypted snapshots are not supported by default staging verification (supply StageDirOptions.EncryptionKeyRing or StageDirOptions.VerifySnapshot): %w", verifyErr)
+			}
+			return fmt.Errorf("objstore: verify %s copy: %w", label, verifyErr)
+		}
+		if rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
+			return fmt.Errorf("objstore: remove temporary verification lock in %s dir: %w", label, rmLockErr)
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if err := verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
+			return err
+		}
+	}
 	if verifyFn != nil {
 		if err := verifyFn(ctx, stageDir); err != nil {
 			return &verifierCallbackError{err: err}
@@ -2562,33 +2680,7 @@ func verifyPrivateStagedCopy(ctx context.Context, stageDirRoot *os.Root, staging
 		}
 		return verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo)
 	}
-	// Verify the staged copy is openable by the engine using a temporary LOCK
-	// created strictly inside stageDirRoot (never touching the source or any
-	// replacement directory).
-	lockFile, lockErr := stageDirRoot.OpenFile(snapshotStageLockFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if lockErr != nil {
-		return fmt.Errorf("objstore: create temporary verification lock in %s dir: %w", label, lockErr)
-	}
-	_ = lockFile.Close()
-	if err := verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo); err != nil {
-		_ = stageDirRoot.Remove(snapshotStageLockFileName)
-		return err
-	}
-	_, verifyErr := db.PrepareSnapshot(ctx, stageDir, db.SnapshotPolicy{
-		VerifyOnly:     true,
-		ReadOnlySource: true,
-	})
-	rmLockErr := stageDirRoot.Remove(snapshotStageLockFileName)
-	if verifyErr != nil {
-		if errors.Is(verifyErr, crypto.ErrMissingKeyRing) {
-			return fmt.Errorf("objstore: encrypted snapshots are not supported by default staging verification (supply StageDirOptions.VerifySnapshot using your encryption key ring): %w", verifyErr)
-		}
-		return fmt.Errorf("objstore: verify %s copy: %w", label, verifyErr)
-	}
-	if rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
-		return fmt.Errorf("objstore: remove temporary verification lock in %s dir: %w", label, rmLockErr)
-	}
-	return verifyStageDirIdentity(stagingRoot, stagingRootInfo, stageRootDir, stageRootInfo, stageDir, stageDirInfo)
+	return nil
 }
 
 type metaDigest struct {

@@ -156,6 +156,10 @@ func TestColumnGraphVectorProjectionRetainsSchemaAndCodecChecks(t *testing.T) {
 
 func TestColumnGraphVectorProjectionUnusedMetadataBoundary(t *testing.T) {
 	cfg, image, _ := columnGraphVectorProjectionFixture(t)
+	cert, err := typedcolumn.CertifyColumnPartLayoutContractFromImage(image)
+	if err != nil {
+		t.Fatalf("baseline layout certification: %v", err)
+	}
 	for _, kind := range []typedcolumn.ColumnPartImageSectionKind{typedcolumn.ColumnPartImageSectionColumnStats, typedcolumn.ColumnPartImageSectionRowLocators} {
 		t.Run(string(kind), func(t *testing.T) {
 			bad := image
@@ -174,6 +178,15 @@ func TestColumnGraphVectorProjectionUnusedMetadataBoundary(t *testing.T) {
 			}
 			if _, err := columnVectorGraphTypedColumnProjectionPart(cfg, bad); err != nil {
 				t.Fatalf("projection decoded unused %s metadata: %v", kind, err)
+			}
+			if kind == typedcolumn.ColumnPartImageSectionColumnStats && cert.Contract.HasColumnStats() {
+				// Layout Contract v4+ intentionally checksums column_stats so cold-I/O
+				// consumers can verify stats without full-file verification; vector
+				// projection itself still skips decoding column_stats above.
+				if _, err := typedcolumn.CertifyColumnPartLayoutContractFromImage(bad); err == nil {
+					t.Fatalf("layout contract v4 accepted corrupted %s metadata", kind)
+				}
+				return
 			}
 			if _, err := typedcolumn.CertifyColumnPartLayoutContractFromImage(bad); err != nil {
 				t.Fatalf("unused %s metadata changed vector layout certification: %v", kind, err)

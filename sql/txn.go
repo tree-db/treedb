@@ -6031,16 +6031,202 @@ func cloneGuardParams(params []ParamValue) []ParamValue {
 	return cp
 }
 
+type sqlSimpleIntGuard struct {
+	op     query.BinaryOp
+	addend int64
+	rhs    int64
+}
+
+func (sg sqlSimpleIntGuard) evalInt64(val int64) (matched bool, ok bool) {
+	var lhs int64
+	if sg.addend == 0 {
+		lhs = val
+	} else if sg.addend > 0 {
+		if val > math.MaxInt64-sg.addend {
+			return false, false
+		}
+		lhs = val + sg.addend
+	} else {
+		if val < math.MinInt64-sg.addend {
+			return false, false
+		}
+		lhs = val + sg.addend
+	}
+	switch sg.op {
+	case query.OpGte:
+		return lhs >= sg.rhs, true
+	case query.OpGt:
+		return lhs > sg.rhs, true
+	case query.OpLte:
+		return lhs <= sg.rhs, true
+	case query.OpLt:
+		return lhs < sg.rhs, true
+	case query.OpEq:
+		return lhs == sg.rhs, true
+	case query.OpNeq:
+		return lhs != sg.rhs, true
+	default:
+		return false, false
+	}
+}
+
+func isPlainSignedInt64Column(col collections.RowColumnDef) bool {
+	if col.Type != collections.RowColInt64 || col.GeneratedExpr != "" || col.ArrayElementType != "" {
+		return false
+	}
+	dt := strings.ToLower(strings.TrimSpace(col.DeclaredType))
+	switch dt {
+	case "", "bigint", "int8", "integer", "int", "int4", "smallint", "int2":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractSimpleIntGuardConst(e Expr, params []ParamValue) (int64, bool) {
+	switch n := e.(type) {
+	case *LiteralExpr:
+		if n.Val.Kind == query.KindInt64 {
+			return n.Val.I64, true
+		}
+	case *UnaryExpr:
+		if n.Op == query.OpNeg {
+			if lit, ok := n.Child.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 && lit.Val.I64 != math.MinInt64 {
+				return -lit.Val.I64, true
+			}
+		}
+	case *ParamExpr:
+		if n.Index >= 0 && n.Index < len(params) && !params[n.Index].IsVec && params[n.Index].Val.Kind == query.KindInt64 {
+			return params[n.Index].Val.I64, true
+		}
+	}
+	return 0, false
+}
+
+func matchSimpleIntGuardTargetCol(e Expr, targetQuals, targetColSet map[string]struct{}, effSchema *collections.RowSchema) (string, bool) {
+	id, ok := e.(*IdentExpr)
+	if !ok || id == nil || effSchema == nil {
+		return "", false
+	}
+	var name string
+	switch len(id.Parts) {
+	case 1:
+		name = id.Parts[0]
+	case 2:
+		if _, qok := targetQuals[id.Parts[0]]; !qok {
+			return "", false
+		}
+		name = id.Parts[1]
+	default:
+		return "", false
+	}
+	if _, cok := targetColSet[name]; !cok || name == "_id" {
+		return "", false
+	}
+	matched := false
+	for _, c := range effSchema.Columns {
+		if c.Name == name {
+			if !isPlainSignedInt64Column(c) {
+				return "", false
+			}
+			matched = true
+			continue
+		}
+		if strings.EqualFold(c.Name, name) {
+			return "", false
+		}
+	}
+	if !matched {
+		return "", false
+	}
+	return name, true
+}
+
+func extractSimpleIntGuardExpr(e Expr, targetQuals, targetColSet map[string]struct{}, effSchema *collections.RowSchema, params []ParamValue) (col string, sg sqlSimpleIntGuard, ok bool) {
+	be, isBin := e.(*BinaryExpr)
+	if !isBin || be == nil {
+		return "", sqlSimpleIntGuard{}, false
+	}
+	switch be.Op {
+	case query.OpGte, query.OpGt, query.OpLte, query.OpLt, query.OpEq, query.OpNeq:
+	default:
+		return "", sqlSimpleIntGuard{}, false
+	}
+	rhs, rok := extractSimpleIntGuardConst(be.Right, params)
+	if !rok {
+		return "", sqlSimpleIntGuard{}, false
+	}
+	if name, cok := matchSimpleIntGuardTargetCol(be.Left, targetQuals, targetColSet, effSchema); cok {
+		return name, sqlSimpleIntGuard{op: be.Op, addend: 0, rhs: rhs}, true
+	}
+	lhsBin, lIsBin := be.Left.(*BinaryExpr)
+	if !lIsBin || lhsBin == nil || (lhsBin.Op != query.OpAdd && lhsBin.Op != query.OpSub) {
+		return "", sqlSimpleIntGuard{}, false
+	}
+	if name, cok := matchSimpleIntGuardTargetCol(lhsBin.Left, targetQuals, targetColSet, effSchema); cok {
+		c, cOK := extractSimpleIntGuardConst(lhsBin.Right, params)
+		if !cOK {
+			return "", sqlSimpleIntGuard{}, false
+		}
+		if lhsBin.Op == query.OpSub {
+			if c == math.MinInt64 {
+				return "", sqlSimpleIntGuard{}, false
+			}
+			c = -c
+		}
+		return name, sqlSimpleIntGuard{op: be.Op, addend: c, rhs: rhs}, true
+	}
+	if lhsBin.Op == query.OpAdd {
+		if name, cok := matchSimpleIntGuardTargetCol(lhsBin.Right, targetQuals, targetColSet, effSchema); cok {
+			c, cOK := extractSimpleIntGuardConst(lhsBin.Left, params)
+			if !cOK {
+				return "", sqlSimpleIntGuard{}, false
+			}
+			return name, sqlSimpleIntGuard{op: be.Op, addend: c, rhs: rhs}, true
+		}
+	}
+	return "", sqlSimpleIntGuard{}, false
+}
+
+func compileSimpleIntGuardsForRows(perRow []Expr, targetQuals, targetColSet map[string]struct{}, meta collections.CollectionMeta, params []ParamValue) (string, []sqlSimpleIntGuard) {
+	if len(perRow) == 0 {
+		return "", nil
+	}
+	effSchema := meta.Options.RowSchema
+	if effSchema == nil && meta.Options.DocumentConstraints != nil {
+		effSchema = docConstraintsEffectiveRowSchema(meta.Options.DocumentConstraints)
+	}
+	if effSchema == nil {
+		return "", nil
+	}
+	colName, g0, ok := extractSimpleIntGuardExpr(perRow[0], targetQuals, targetColSet, effSchema, params)
+	if !ok {
+		return "", nil
+	}
+	out := make([]sqlSimpleIntGuard, len(perRow))
+	out[0] = g0
+	for i := 1; i < len(perRow); i++ {
+		ci, gi, iOK := extractSimpleIntGuardExpr(perRow[i], targetQuals, targetColSet, effSchema, params)
+		if !iOK || ci != colName {
+			return "", nil
+		}
+		out[i] = gi
+	}
+	return escapeRowFieldProjectorPath(colName), out
+}
+
 type sqlRCGuardSpec struct {
-	ctx          context.Context
-	col          *collections.Collection
-	meta         collections.CollectionMeta
-	tableName    string
-	alias        string
-	params       []ParamValue
-	qOpts        query.QueryOptions
-	singleGuard  Expr
-	perRowGuards []Expr
+	ctx             context.Context
+	col             *collections.Collection
+	meta            collections.CollectionMeta
+	tableName       string
+	alias           string
+	params          []ParamValue
+	qOpts           query.QueryOptions
+	singleGuard     Expr
+	perRowGuards    []Expr
+	simpleIntCol    string
+	simpleIntGuards []sqlSimpleIntGuard
 }
 
 func (g *sqlRCGuardSpec) guardForRow(idx int) Expr {
@@ -6110,6 +6296,17 @@ func hasDuplicateTargetIDs(ids [][]byte) bool {
 	return false
 }
 
+func evalSimpleIntGuardScalar(sg sqlSimpleIntGuard, sc collections.ProjectedScalar) (matched bool, handled bool) {
+	switch sc.Kind {
+	case collections.ProjectedScalarInt64:
+		return sg.evalInt64(sc.Int64)
+	case collections.ProjectedScalarMissing, collections.ProjectedScalarNull:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func filterGuardedCandidates(
 	ctx context.Context,
 	tx *collections.Transaction,
@@ -6118,9 +6315,9 @@ func filterGuardedCandidates(
 	candidateIDs [][]byte,
 	rowOpsList [][]compiledUpdateOp,
 	guardSpec *sqlRCGuardSpec,
-) (keptIDs [][]byte, keptOps [][]compiledUpdateOp, keptGuards []Expr, err error) {
+) (keptIDs [][]byte, keptOps [][]compiledUpdateOp, keptGuards []Expr, keptSimpleGuards []sqlSimpleIntGuard, err error) {
 	if guardSpec == nil || len(candidateIDs) == 0 {
-		return candidateIDs, rowOpsList, nil, nil
+		return candidateIDs, rowOpsList, nil, nil, nil
 	}
 	var sharedEval *txWhereEvaluator
 	defer func() {
@@ -6128,9 +6325,29 @@ func filterGuardedCandidates(
 			sharedEval.close()
 		}
 	}()
+	var (
+		sharedIntProj *collections.RowFieldProjector
+		intScalars    [1]collections.ProjectedScalar
+	)
+	if guardSpec.simpleIntCol != "" && guardSpec.col != nil && len(guardSpec.simpleIntGuards) == len(candidateIDs) {
+		p, pErr := guardSpec.col.NewRowFieldProjector([]string{guardSpec.simpleIntCol}, collections.RowFieldProjectorOptions{})
+		if pErr == nil {
+			sharedIntProj = p
+			defer func() { _ = sharedIntProj.Close() }()
+		}
+	}
 	evalRow := func(idx int, id, doc []byte) (bool, error) {
 		if guardSpec.singleGuard != nil {
 			return sharedEval.evalBool(id, doc)
+		}
+		if sharedIntProj != nil {
+			if _, hasStaged := lookupStagedTemplateJSON(stagedTemplateJSON, tableName, id); !hasStaged {
+				if _, pErr := sharedIntProj.Extract(doc, intScalars[:]); pErr == nil {
+					if matched, handled := evalSimpleIntGuardScalar(guardSpec.simpleIntGuards[idx], intScalars[0]); handled {
+						return matched, nil
+					}
+				}
+			}
 		}
 		ev, eErr := guardSpec.newEvaluator(idx, stagedTemplateJSON)
 		if eErr != nil {
@@ -6145,7 +6362,7 @@ func filterGuardedCandidates(
 	if guardSpec.singleGuard != nil {
 		ev, eErr := guardSpec.newEvaluator(0, stagedTemplateJSON)
 		if eErr != nil {
-			return nil, nil, nil, eErr
+			return nil, nil, nil, nil, eErr
 		}
 		sharedEval = ev
 	}
@@ -6153,11 +6370,11 @@ func filterGuardedCandidates(
 	passedIdx := make([]int, 0, len(candidateIDs))
 	for i, id := range candidateIDs {
 		if cErr := ctx.Err(); cErr != nil {
-			return nil, nil, nil, cErr
+			return nil, nil, nil, nil, cErr
 		}
 		cur, found, gErr := tx.GetInto(tableName, id, curBuf[:0])
 		if gErr != nil {
-			return nil, nil, nil, gErr
+			return nil, nil, nil, nil, gErr
 		}
 		if cap(cur) <= sqlUpdateCurBufMaxRetainBytes {
 			curBuf = cur[:0]
@@ -6169,17 +6386,17 @@ func filterGuardedCandidates(
 		}
 		ok, eErr := evalRow(i, id, cur)
 		if eErr != nil {
-			return nil, nil, nil, eErr
+			return nil, nil, nil, nil, eErr
 		}
 		if ok {
 			passedIdx = append(passedIdx, i)
 		}
 	}
 	if len(passedIdx) == len(candidateIDs) {
-		return candidateIDs, rowOpsList, guardSpec.perRowGuards, nil
+		return candidateIDs, rowOpsList, guardSpec.perRowGuards, guardSpec.simpleIntGuards, nil
 	}
 	if len(passedIdx) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	idsOut := make([][]byte, len(passedIdx))
 	if rowOpsList != nil {
@@ -6187,6 +6404,9 @@ func filterGuardedCandidates(
 	}
 	if guardSpec.perRowGuards != nil {
 		keptGuards = make([]Expr, len(passedIdx))
+	}
+	if guardSpec.simpleIntGuards != nil {
+		keptSimpleGuards = make([]sqlSimpleIntGuard, len(passedIdx))
 	}
 	for k, idx := range passedIdx {
 		idsOut[k] = candidateIDs[idx]
@@ -6196,8 +6416,11 @@ func filterGuardedCandidates(
 		if guardSpec.perRowGuards != nil {
 			keptGuards[k] = guardSpec.perRowGuards[idx]
 		}
+		if guardSpec.simpleIntGuards != nil {
+			keptSimpleGuards[k] = guardSpec.simpleIntGuards[idx]
+		}
 	}
-	return idsOut, keptOps, keptGuards, nil
+	return idsOut, keptOps, keptGuards, keptSimpleGuards, nil
 }
 
 type sqlRCRebaseBatchState struct {
@@ -6221,11 +6444,13 @@ type sqlRCRebaseBatchState struct {
 	incPaths        []string
 	guardSpec       *sqlRCGuardSpec
 
-	stagePatchSlab  sqlPatchDocSlab
-	commitMat       *collections.StoredDocumentJSONMaterializer
-	commitProj      *collections.RowFieldProjector
-	commitGuardEval *txWhereEvaluator
-	commitPatchSlab sqlPatchDocSlab
+	stagePatchSlab     sqlPatchDocSlab
+	commitMat          *collections.StoredDocumentJSONMaterializer
+	commitProj         *collections.RowFieldProjector
+	commitGuardEval    *txWhereEvaluator
+	commitGuardProj    *collections.RowFieldProjector
+	commitGuardScalars [1]collections.ProjectedScalar
+	commitPatchSlab    sqlPatchDocSlab
 }
 
 func (s *sqlRCRebaseBatchState) apply(
@@ -6357,40 +6582,69 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]byte, bool, error) {
 	id := s.targetIDs[idx]
 	if s.guardSpec != nil {
-		var (
-			ev   *txWhereEvaluator
-			gErr error
-		)
-		if s.guardSpec.singleGuard != nil {
-			if s.commitGuardEval == nil {
+		fastChecked := false
+		if s.guardSpec.simpleIntCol != "" && s.guardSpec.col != nil && idx >= 0 && idx < len(s.guardSpec.simpleIntGuards) {
+			if s.commitGuardProj == nil {
+				if p, pErr := s.guardSpec.col.NewRowFieldProjector([]string{s.guardSpec.simpleIntCol}, collections.RowFieldProjectorOptions{}); pErr == nil {
+					s.commitGuardProj = p
+				}
+			}
+			if s.commitGuardProj != nil {
+				_, pErr := s.commitGuardProj.Extract(docBytes, s.commitGuardScalars[:])
+				if pErr != nil && isTemplateV1NotFoundError(pErr) {
+					_ = s.commitGuardProj.Close()
+					s.commitGuardProj = nil
+					if p, reErr := s.guardSpec.col.NewRowFieldProjector([]string{s.guardSpec.simpleIntCol}, collections.RowFieldProjectorOptions{}); reErr == nil {
+						s.commitGuardProj = p
+						_, pErr = s.commitGuardProj.Extract(docBytes, s.commitGuardScalars[:])
+					}
+				}
+				if pErr == nil {
+					if matched, handled := evalSimpleIntGuardScalar(s.guardSpec.simpleIntGuards[idx], s.commitGuardScalars[0]); handled {
+						if !matched {
+							return nil, false, collections.ErrTxnConflict
+						}
+						fastChecked = true
+					}
+				}
+			}
+		}
+		if !fastChecked {
+			var (
+				ev   *txWhereEvaluator
+				gErr error
+			)
+			if s.guardSpec.singleGuard != nil {
+				if s.commitGuardEval == nil {
+					s.commitGuardEval, gErr = s.guardSpec.newEvaluator(0, nil)
+					if gErr != nil {
+						return nil, false, gErr
+					}
+				}
+				ev = s.commitGuardEval
+			} else {
+				ev, gErr = s.guardSpec.newEvaluator(idx, nil)
+				if gErr != nil {
+					return nil, false, gErr
+				}
+				defer ev.close()
+			}
+			ok, eErr := ev.evalBool(id, docBytes)
+			if eErr != nil && s.guardSpec.singleGuard != nil && isTemplateV1NotFoundError(eErr) {
+				s.commitGuardEval.close()
+				s.commitGuardEval = nil
 				s.commitGuardEval, gErr = s.guardSpec.newEvaluator(0, nil)
 				if gErr != nil {
 					return nil, false, gErr
 				}
+				ok, eErr = s.commitGuardEval.evalBool(id, docBytes)
 			}
-			ev = s.commitGuardEval
-		} else {
-			ev, gErr = s.guardSpec.newEvaluator(idx, nil)
-			if gErr != nil {
-				return nil, false, gErr
+			if eErr != nil {
+				return nil, false, eErr
 			}
-			defer ev.close()
-		}
-		ok, eErr := ev.evalBool(id, docBytes)
-		if eErr != nil && s.guardSpec.singleGuard != nil && isTemplateV1NotFoundError(eErr) {
-			s.commitGuardEval.close()
-			s.commitGuardEval = nil
-			s.commitGuardEval, gErr = s.guardSpec.newEvaluator(0, nil)
-			if gErr != nil {
-				return nil, false, gErr
+			if !ok {
+				return nil, false, collections.ErrTxnConflict
 			}
-			ok, eErr = s.commitGuardEval.evalBool(id, docBytes)
-		}
-		if eErr != nil {
-			return nil, false, eErr
-		}
-		if !ok {
-			return nil, false, collections.ErrTxnConflict
 		}
 	}
 	var activeMat *collections.StoredDocumentJSONMaterializer
@@ -6473,6 +6727,10 @@ func (s *sqlRCRebaseBatchState) releaseCommitReaders() {
 	if s.commitGuardEval != nil {
 		s.commitGuardEval.close()
 		s.commitGuardEval = nil
+	}
+	if s.commitGuardProj != nil {
+		_ = s.commitGuardProj.Close()
+		s.commitGuardProj = nil
 	}
 	if s.commitMat != nil {
 		_ = s.commitMat.Close()
@@ -7039,6 +7297,7 @@ func execUpdateInTx(
 											}
 											if guardOK {
 												guardSpec.perRowGuards = perRow
+												guardSpec.simpleIntCol, guardSpec.simpleIntGuards = compileSimpleIntGuardsForRows(perRow, targetQuals, targetColSet, meta, guardSpec.params)
 											}
 										}
 									} else {
@@ -7080,12 +7339,13 @@ func execUpdateInTx(
 											stageOps := deltaOps
 											if guardSpec != nil && len(stageIDs) > 0 {
 												var (
-													keptGuards []Expr
-													fErr       error
+													keptGuards       []Expr
+													keptSimpleGuards []sqlSimpleIntGuard
+													fErr             error
 												)
 												// Keep UPDATE ... FROM rebases strictly within the initial
 												// qualifying set (matching normal RC UPDATE ... FROM semantics).
-												stageIDs, stageOps, keptGuards, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, stageOps, guardSpec)
+												stageIDs, stageOps, keptGuards, keptSimpleGuards, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, stageOps, guardSpec)
 												if fErr != nil {
 													return 0, fErr
 												}
@@ -7096,6 +7356,9 @@ func execUpdateInTx(
 												}
 												if guardSpec.perRowGuards != nil {
 													guardSpec.perRowGuards = keptGuards
+												}
+												if guardSpec.simpleIntGuards != nil {
+													guardSpec.simpleIntGuards = keptSimpleGuards
 												}
 											}
 											if poolDeltaOps {
@@ -7328,7 +7591,7 @@ func execUpdateInTx(
 								// Keep guarded point updates within the initial qualifying set
 								// (matching ordinary UPDATE ... RETURNING semantics) while keeping
 								// commit-time guard re-evaluation (40001 on concurrent invalidation).
-								stageIDs, _, _, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, nil, guardSpec)
+								stageIDs, _, _, _, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, nil, guardSpec)
 								if fErr != nil {
 									return 0, fErr
 								}

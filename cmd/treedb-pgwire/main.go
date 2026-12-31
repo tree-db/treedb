@@ -39,6 +39,8 @@ type pgwireCLIOptions struct {
 	network                   string
 	addr                      string
 	pprofAddr                 string
+	blockProfileRate          int
+	mutexProfileFraction      int
 	storeOpts                 treedb.Options
 	docFormat                 collections.DocumentFormat
 	defaultEngine             string
@@ -94,6 +96,8 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	network := fs.String("network", "tcp", "listen network: tcp or unix")
 	addr := fs.String("addr", "127.0.0.1:5432", "listen address (host:port for tcp, socket path for unix)")
 	pprofAddr := fs.String("pprof-addr", "", "optional loopback HTTP address for net/http/pprof diagnostics (e.g. 127.0.0.1:6060); empty disables")
+	blockProfileRate := fs.Int("block-profile-rate", 0, "runtime.SetBlockProfileRate value for pprof diagnostics (0=disabled)")
+	mutexProfileFraction := fs.Int("mutex-profile-fraction", 0, "runtime.SetMutexProfileFraction value for pprof diagnostics (0=disabled)")
 	durability := fs.String("durability", "durable", "durability profile: durable (command-wal-durable), relaxed (command-wal-relaxed), or fast (no-wal-fast)")
 	format := fs.String("format", "template-v1", "default document format: template-v1, json, or bson")
 	defaultEngine := fs.String("default-engine", "auto", "default CREATE TABLE engine: auto (row for typed tables, document for schemaless tables), document, row, column, hybrid, or vector")
@@ -117,6 +121,12 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 
 	if err := validatePGWirePprofAddr(*pprofAddr); err != nil {
 		return pgwireCLIOptions{}, err
+	}
+	if *blockProfileRate < 0 {
+		return pgwireCLIOptions{}, fmt.Errorf("invalid -block-profile-rate %d: must be >= 0", *blockProfileRate)
+	}
+	if *mutexProfileFraction < 0 {
+		return pgwireCLIOptions{}, fmt.Errorf("invalid -mutex-profile-fraction %d: must be >= 0", *mutexProfileFraction)
 	}
 	if *maxMemoryBytes < 0 {
 		return pgwireCLIOptions{}, fmt.Errorf("invalid -max-memory-bytes %d: must be >= 0", *maxMemoryBytes)
@@ -170,6 +180,8 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		network:                   *network,
 		addr:                      *addr,
 		pprofAddr:                 *pprofAddr,
+		blockProfileRate:          *blockProfileRate,
+		mutexProfileFraction:      *mutexProfileFraction,
 		storeOpts:                 opts,
 		docFormat:                 docFormat,
 		defaultEngine:             eng,
@@ -318,6 +330,12 @@ func run(args []string) (retErr error) {
 	}
 	applyPGWireGoMemLimit(cfg.goMemLimit)
 
+	if cfg.blockProfileRate > 0 {
+		runtime.SetBlockProfileRate(cfg.blockProfileRate)
+	}
+	if cfg.mutexProfileFraction > 0 {
+		runtime.SetMutexProfileFraction(cfg.mutexProfileFraction)
+	}
 	if cfg.pprofAddr != "" {
 		pprofSrv, err := startPGWirePprofServer(cfg.pprofAddr)
 		if err != nil {

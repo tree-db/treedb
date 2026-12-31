@@ -40,6 +40,11 @@ var ErrManagerStopped = errors.New("backup: manager stopped")
 // matches no target in the validated inventory.
 var ErrTargetNotFound = errors.New("backup: target not found")
 
+// ErrCleanupBacklogFull is returned when pending lockless stage-directory
+// cleanup retries are at capacity and cannot be drained, deferring new staging
+// rather than dropping an existing cleanup retry.
+var ErrCleanupBacklogFull = errors.New("backup: pending stage cleanup backlog full")
+
 // Target describes a single local TreeDB database directory to back up.
 type Target struct {
 	// Name uniquely identifies the target. Required (empty/whitespace names
@@ -60,9 +65,16 @@ type Target struct {
 	LiveDB objstore.StageLiveDB
 
 	// VerifySnapshot optionally verifies the isolated staged snapshot copy
-	// (threaded into objstore.StageDirOptions.VerifySnapshot, e.g. for
-	// encrypted live stores).
+	// (threaded into objstore.StageDirOptions.VerifySnapshot).
 	VerifySnapshot func(ctx context.Context, stagedDir string) error
+
+	// EncryptionKeyRing optionally supplies the TreeDB encryption key ring for
+	// built-in encrypted snapshot verification via objstore.StageSnapshotDir
+	// (threaded into objstore.StageDirOptions.EncryptionKeyRing when LiveDB is
+	// non-nil and StageDir is nil). Setting EncryptionKeyRing when StageDir is
+	// set or LiveDB is nil fails closed with errors.ErrUnsupported so the key
+	// ring is never silently ignored.
+	EncryptionKeyRing objstore.EncryptionKeyRing
 
 	// Checkpoint is an optional fallback barrier used when neither StageDir nor
 	// LiveDB is provided.
@@ -214,17 +226,19 @@ type Manager struct {
 	prefixLocksMu sync.Mutex
 	prefixLocks   map[string]*prefixLockEntry
 
-	lifeMu          sync.Mutex
-	started         bool
-	stopping        bool
-	stopped         bool
-	swept           bool
-	loopGen         uint64
-	cancel          context.CancelFunc
-	loopDone        chan struct{}
-	activeRunCancel context.CancelFunc
-	activeRunDone   chan struct{}
-	stopDone        chan struct{}
+	lifeMu           sync.Mutex
+	started          bool
+	stopping         bool
+	stopped          bool
+	shutdownComplete bool
+	swept            bool
+	loopGen          uint64
+	cancel           context.CancelFunc
+	loopDone         chan struct{}
+	sweepDone        chan struct{}
+	activeRunCancel  context.CancelFunc
+	activeRunDone    chan struct{}
+	stopDone         chan struct{}
 
 	mu           sync.Mutex
 	running      bool
@@ -234,9 +248,12 @@ type Manager struct {
 	attemptSeq   uint64
 	targets      map[string]*targetState
 
-	cleanupMu       sync.Mutex
-	needsSweep      bool
-	pendingCleanups []func() bool
+	cleanupMu               sync.Mutex
+	needsSweep              bool
+	pendingCleanups         []func() bool
+	pendingCleanupsReserved int
+
+	logMu sync.Mutex
 }
 
 const maxPendingLocklessCleanups = 16
@@ -304,12 +321,14 @@ func (m *Manager) lockPrefix(fullPrefix string) func() {
 	}
 }
 
-// Start performs a best-effort stale staging directory sweep (when StagingRoot
-// is configured) and launches the single bounded background backup goroutine.
-// Calling Start while active, stopping, or after Stop is a no-op. If
-// Options.Interval <= 0, no ticker goroutine is started (manual RunOnce calls
-// remain enabled). The first periodic run waits one full Interval so startup
-// is never blocked.
+// Start launches the optional background stale staging directory sweep (when
+// StagingRoot is configured) and the single bounded background backup goroutine
+// without blocking daemon startup. Calling Start while active, stopping, or
+// after Stop is a no-op. If Options.Interval <= 0, no ticker goroutine is
+// started (manual RunOnce calls remain enabled), while any initial stale
+// staging sweep still runs in a lifecycle-managed background worker tracked by
+// Stop. The first periodic run waits one full Interval so startup is never
+// blocked.
 func (m *Manager) Start(ctx context.Context) {
 	if m == nil {
 		return
@@ -323,46 +342,72 @@ func (m *Manager) Start(ctx context.Context) {
 		m.lifeMu.Unlock()
 		return
 	}
-	shouldSweep := m.opts.StagingRoot != "" && !m.swept
-	if shouldSweep {
+	var sweepDone chan struct{}
+	if m.opts.StagingRoot != "" && !m.swept {
 		m.swept = true
+		sweepDone = make(chan struct{})
+		m.sweepDone = sweepDone
+	}
+
+	var (
+		runCtx   context.Context
+		loopDone chan struct{}
+		gen      uint64
+	)
+	if m.opts.Interval > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithCancel(ctx)
+		loopDone = make(chan struct{})
+		m.loopGen++
+		gen = m.loopGen
+		m.started = true
+		m.cancel = cancel
+		m.loopDone = loopDone
+
+		m.mu.Lock()
+		m.nextRunAt = time.Now().UTC().Add(m.opts.Interval)
+		m.mu.Unlock()
 	}
 	m.lifeMu.Unlock()
 
-	if shouldSweep {
-		m.sweepStaleStagingDirs()
+	if sweepDone != nil {
+		go m.runStartupSweep(sweepDone)
 	}
+	if loopDone != nil {
+		go m.runLoop(runCtx, loopDone, gen)
+	}
+}
 
-	m.lifeMu.Lock()
-	if m.started || m.stopping || m.stopped {
+func (m *Manager) runStartupSweep(done chan struct{}) {
+	defer func() {
+		m.lifeMu.Lock()
+		if m.sweepDone == done {
+			m.sweepDone = nil
+		}
+		close(done)
 		m.lifeMu.Unlock()
-		return
-	}
-	if m.opts.Interval <= 0 {
-		m.lifeMu.Unlock()
-		return
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	m.loopGen++
-	gen := m.loopGen
-	m.started = true
-	m.cancel = cancel
-	m.loopDone = done
-
-	m.mu.Lock()
-	m.nextRunAt = time.Now().UTC().Add(m.opts.Interval)
-	m.mu.Unlock()
-	m.lifeMu.Unlock()
-
-	go m.runLoop(runCtx, done, gen)
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			m.safeLogf("backup: startup staging sweep recovered from panic: %v", r)
+		}
+	}()
+	m.sweepStaleStagingDirs()
 }
 
 func (m *Manager) sweepStaleStagingDirs() {
-	removed, err := objstore.SweepStaleSnapshotStageDirs(m.opts.StagingRoot)
+	removed, busy, err := objstore.SweepStaleSnapshotStageDirsStatus(m.opts.StagingRoot)
 	if err != nil {
 		m.logf("backup: stale staging sweep for %q failed (continuing): %v", m.opts.StagingRoot, err)
+		m.cleanupMu.Lock()
+		m.needsSweep = true
+		m.cleanupMu.Unlock()
+		return
+	}
+	if busy {
+		m.cleanupMu.Lock()
+		m.needsSweep = true
+		m.cleanupMu.Unlock()
 		return
 	}
 	if removed > 0 {
@@ -382,7 +427,6 @@ func (m *Manager) RequestStop() {
 	m.lifeMu.Lock()
 	m.stopped = true
 	m.started = false
-	m.swept = false
 	cancel := m.cancel
 	runCancel := m.activeRunCancel
 	m.cancel = nil
@@ -397,11 +441,12 @@ func (m *Manager) RequestStop() {
 }
 
 // Stop terminally cancels the active scheduler generation and any in-flight
-// RunOnce cycle, then waits for both to exit cleanly. Stop is idempotent and
-// concurrent Stop callers all wait on the same shutdown signal until exit.
-// External callers should call Stop; callbacks invoked by Manager (TargetsFn,
-// Logf, Checkpoint, StageDir, VerifySnapshot) must call RequestStop instead to
-// avoid self-deadlock.
+// RunOnce cycle, waits for the scheduler loop, any background startup sweep,
+// and any active RunOnce to exit, and drains pending stage cleanups. Stop is
+// idempotent and concurrent Stop callers all wait on the same shutdown signal
+// until exit. External callers should call Stop; callbacks invoked by Manager
+// (TargetsFn, Logf, Checkpoint, StageDir, VerifySnapshot) must call
+// RequestStop instead to avoid self-deadlock.
 func (m *Manager) Stop() {
 	if m == nil {
 		return
@@ -415,16 +460,16 @@ func (m *Manager) Stop() {
 		}
 		return
 	}
-	if m.stopped && m.loopDone == nil && m.activeRunDone == nil {
+	if m.shutdownComplete && m.loopDone == nil && m.sweepDone == nil && m.activeRunDone == nil {
 		m.lifeMu.Unlock()
 		return
 	}
 	m.stopping = true
 	m.stopped = true
 	m.started = false
-	m.swept = false
 	cancel := m.cancel
 	loopDone := m.loopDone
+	sweepDone := m.sweepDone
 	runCancel := m.activeRunCancel
 	runDone := m.activeRunDone
 	m.cancel = nil
@@ -441,6 +486,9 @@ func (m *Manager) Stop() {
 	if loopDone != nil {
 		<-loopDone
 	}
+	if sweepDone != nil {
+		<-sweepDone
+	}
 	if runDone != nil {
 		<-runDone
 	}
@@ -448,21 +496,41 @@ func (m *Manager) Stop() {
 
 	m.lifeMu.Lock()
 	m.stopping = false
+	m.shutdownComplete = true
 	m.stopDone = nil
 	close(sd)
 	m.lifeMu.Unlock()
 }
 
-func (m *Manager) enqueuePendingLocklessCleanup(fn func() bool) {
-	if fn == nil {
-		return
-	}
+func (m *Manager) reservePendingCleanupSlot() error {
 	m.cleanupMu.Lock()
-	if len(m.pendingCleanups) >= maxPendingLocklessCleanups {
-		copy(m.pendingCleanups, m.pendingCleanups[1:])
-		m.pendingCleanups[len(m.pendingCleanups)-1] = fn
-	} else {
-		m.pendingCleanups = append(m.pendingCleanups, fn)
+	full := len(m.pendingCleanups)+m.pendingCleanupsReserved >= maxPendingLocklessCleanups
+	if !full {
+		m.pendingCleanupsReserved++
+		m.cleanupMu.Unlock()
+		return nil
+	}
+	m.cleanupMu.Unlock()
+
+	// Attempt to drain pending retries before rejecting new staging.
+	m.drainPendingStageCleanups()
+
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
+	if len(m.pendingCleanups)+m.pendingCleanupsReserved >= maxPendingLocklessCleanups {
+		return fmt.Errorf("%w (%d/%d pending)", ErrCleanupBacklogFull, len(m.pendingCleanups), maxPendingLocklessCleanups)
+	}
+	m.pendingCleanupsReserved++
+	return nil
+}
+
+func (m *Manager) finishReservedCleanupSlot(retryFn func() bool) {
+	m.cleanupMu.Lock()
+	if m.pendingCleanupsReserved > 0 {
+		m.pendingCleanupsReserved--
+	}
+	if retryFn != nil {
+		m.pendingCleanups = append(m.pendingCleanups, retryFn)
 	}
 	m.cleanupMu.Unlock()
 }
@@ -474,8 +542,12 @@ func (m *Manager) drainPendingStageCleanups() {
 		m.needsSweep = false
 		m.cleanupMu.Unlock()
 		if need {
-			if _, err := objstore.SweepStaleSnapshotStageDirs(m.opts.StagingRoot); err != nil {
+			if _, busy, err := objstore.SweepStaleSnapshotStageDirsStatus(m.opts.StagingRoot); err != nil {
 				m.logf("backup: sweep stale staging dirs in %q: %v", m.opts.StagingRoot, err)
+				m.cleanupMu.Lock()
+				m.needsSweep = true
+				m.cleanupMu.Unlock()
+			} else if busy {
 				m.cleanupMu.Lock()
 				m.needsSweep = true
 				m.cleanupMu.Unlock()
@@ -497,11 +569,7 @@ func (m *Manager) drainPendingStageCleanups() {
 	}
 	if len(stillPending) > 0 {
 		m.cleanupMu.Lock()
-		combined := append(stillPending, m.pendingCleanups...)
-		if len(combined) > maxPendingLocklessCleanups {
-			combined = combined[len(combined)-maxPendingLocklessCleanups:]
-		}
-		m.pendingCleanups = combined
+		m.pendingCleanups = append(stillPending, m.pendingCleanups...)
 		m.cleanupMu.Unlock()
 	}
 }
@@ -1023,6 +1091,8 @@ func (m *Manager) safeLogf(format string, args ...any) {
 	if m.opts.Logf == nil {
 		return
 	}
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
 	defer func() { _ = recover() }()
 	m.opts.Logf(format, args...)
 }
@@ -1128,6 +1198,9 @@ func (m *Manager) readRemotePointerForCAS(ctx context.Context, fullPrefix string
 
 func (m *Manager) captureLocalTarget(ctx context.Context, name string, target Target) (sourceDir string, stagedIDs *objstore.StagedSourceIdentities, cleanup func(), err error) {
 	sourceDir = target.LocalDir
+	if target.EncryptionKeyRing != nil && (target.StageDir != nil || target.LiveDB == nil) {
+		return "", nil, nil, fmt.Errorf("stage snapshot: Target.EncryptionKeyRing requires LiveDB without custom StageDir: %w", errors.ErrUnsupported)
+	}
 	if target.StageDir != nil {
 		stagedDir, cl, stageErr := target.StageDir(ctx)
 		if stageErr != nil {
@@ -1145,12 +1218,30 @@ func (m *Manager) captureLocalTarget(ctx context.Context, name string, target Ta
 		return stagedDir, nil, cl, nil
 	}
 	if target.LiveDB != nil {
-		var cleanupFailed atomic.Bool
+		if err := m.reservePendingCleanupSlot(); err != nil {
+			return "", nil, nil, fmt.Errorf("stage snapshot: %w", err)
+		}
+		var (
+			cleanupFailed atomic.Bool
+			slotOnce      sync.Once
+			slotHandedOff bool
+		)
+		releaseSlot := func(retryFn func() bool) {
+			slotOnce.Do(func() {
+				m.finishReservedCleanupSlot(retryFn)
+			})
+		}
+		defer func() {
+			if !slotHandedOff {
+				releaseSlot(nil)
+			}
+		}()
 		stagedDir, cl, stageErr := objstore.StageSnapshotDir(ctx, target.LocalDir, objstore.StageDirOptions{
 			StagingRoot:               m.opts.StagingRoot,
 			MaxBytes:                  m.opts.StagingMaxBytes,
 			LiveDB:                    target.LiveDB,
 			VerifySnapshot:            target.VerifySnapshot,
+			EncryptionKeyRing:         target.EncryptionKeyRing,
 			ReleaseLockOnCleanupError: m.opts.StagingRoot != "",
 			OnSourceIdentities: func(ids *objstore.StagedSourceIdentities) {
 				stagedIDs = ids
@@ -1171,19 +1262,26 @@ func (m *Manager) captureLocalTarget(ctx context.Context, name string, target Ta
 				cleanupFailed.Store(false)
 				rawCleanup()
 				if cleanupFailed.Load() {
-					m.enqueuePendingLocklessCleanup(func() bool {
+					releaseSlot(func() bool {
 						cleanupFailed.Store(false)
 						rawCleanup()
 						return !cleanupFailed.Load()
 					})
+				} else {
+					releaseSlot(nil)
 				}
 			}
+		} else {
+			releaseSlot(nil)
 		}
 		if stageErr != nil {
 			if cl != nil {
 				cl()
 			}
 			return "", nil, nil, fmt.Errorf("stage snapshot: %w", stageErr)
+		}
+		if cl != nil {
+			slotHandedOff = true
 		}
 		return stagedDir, stagedIDs, cl, nil
 	}

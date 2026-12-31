@@ -30,8 +30,13 @@ func openGlobalSortCompactTestDB(t *testing.T, dir string) *backenddb.DB {
 		t.Fatalf("SaveFormatConfig: %v", err)
 	}
 	d, err := backenddb.Open(backenddb.Options{
-		Dir:                    dir,
-		DisableBackgroundPrune: true,
+		Dir:                                 dir,
+		DisableBackgroundPrune:              true,
+		BackgroundCheckpointInterval:        -1,
+		BackgroundCheckpointIdleDuration:    -1,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+		MaxWALBytes:                         -1,
 	})
 	if err != nil {
 		t.Fatalf("backenddb.Open: %v", err)

@@ -11133,6 +11133,98 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 	cs.colVerMu.Unlock()
 }
 
+func (tx *Transaction) recordCommittedKeyInLockedShard(cs *txnCommitShardTable, s *txnKeyVerShard, shardIdx int, heldShardMask uint64, colName, docKey string, newSeq uint64, minSeq *uint64, crossScannedMask *uint64) {
+	k := txnKeyID{collection: colName, docID: docKey}
+	if tx.isNoopRebaseKeyLocked(k) {
+		return
+	}
+	if m := s.keyVerMapLocked(colName); m != nil {
+		if slot, exists := m[docKey]; exists {
+			// Mutate the flat uint64 version slot in place so Go 1.26
+			// SwissMap never replaces the stored owned key string with
+			// an InsertBatch idSlab slice (and skip a second map hash).
+			if newSeq > s.keyVers[slot] {
+				s.keyVers[slot] = newSeq
+			}
+			return
+		}
+	}
+	cs.markShardDirty(shardIdx)
+	if s.pruneAt == 0 {
+		s.pruneAt = txnKeyVerShardMaxEntries
+	}
+	if s.entryCount >= s.pruneAt {
+		*minSeq = tx.manager.minActiveTxnSeq(tx)
+		cs.pruneStaleShardLocked(s, *minSeq)
+		updateShardPruneAtLocked(s)
+	}
+	// Atomically reserve a global budget slot via CAS so concurrent
+	// shard insertions can never exceed txnKeyVerHardMaxEntries.
+	reserved := cs.tryReserveKeyVerSlot()
+	if !reserved {
+		*minSeq = tx.manager.minActiveTxnSeq(tx)
+		shardBit := uint64(1) << uint(shardIdx)
+		if *crossScannedMask&shardBit == 0 {
+			*crossScannedMask |= shardBit
+			if cs.pruneStaleShardLocked(s, *minSeq) > 0 {
+				updateShardPruneAtLocked(s)
+				reserved = cs.tryReserveKeyVerSlot()
+			}
+		}
+		for !reserved {
+			if cs.reclaimStaleAcrossShards(heldShardMask, shardIdx, *minSeq, crossScannedMask) == 0 {
+				break
+			}
+			reserved = cs.tryReserveKeyVerSlot()
+		}
+	}
+	if !reserved {
+		if s.entryCount > 0 {
+			_, reserved = cs.hardEvictShardLocked(s, shardIdx, newSeq, true)
+		} else {
+			// Destination shard is empty so local eviction cannot free a
+			// slot; make a single bounded attempt to evict a nonempty
+			// shard (retaining 1 freed slot directly so no concurrent
+			// commit can steal it).
+			_, reserved = cs.hardEvictOtherShard(heldShardMask, shardIdx, newSeq, true)
+			if !reserved {
+				// No nonempty shard could be evicted; advance this
+				// shard's eviction watermark so no conflict is lost.
+				cs.hardEvictShardLocked(s, shardIdx, newSeq, false)
+			}
+		}
+	}
+	if !reserved {
+		// Shard was already empty (or another goroutine claimed the
+		// freed slot) and the global cap is still full; s.evictedSeq
+		// and evictedSeqMax already cover newSeq, so do not insert an
+		// unbudgeted entry.
+		return
+	}
+	m := s.ensureKeyVerMapLocked(colName)
+	// Intern docID into the shard's own bounded chunked key slab (or
+	// strings.Clone for keys > 256 B) so a surviving keyVer entry
+	// cannot retain an InsertBatch idSlab after tx closes.
+	ownedDocID := s.internDocIDLocked(docKey)
+	var slot uint32
+	if nf := len(s.freeKeyVerSlots); nf > 0 {
+		slot = s.freeKeyVerSlots[nf-1]
+		s.freeKeyVerSlots = s.freeKeyVerSlots[:nf-1]
+		s.keyVers[slot] = newSeq
+	} else {
+		slot = uint32(len(s.keyVers))
+		s.keyVers = append(s.keyVers, newSeq)
+	}
+	m[ownedDocID] = slot
+	s.entryCount++
+	if newSeq > 0 && (s.minVer == 0 || newSeq < s.minVer) {
+		s.setMinVerLocked(newSeq)
+	}
+	if s.entryCount > s.peakEntries {
+		s.peakEntries = s.entryCount
+	}
+}
+
 func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTable, heldShardMask uint64, newSeq uint64) {
 	// If every other active transaction already has minTrackedSeq >= newSeq
 	// (and newSeq was already bumped in m.txnSeq before minActiveTxnSeq
@@ -11155,97 +11247,9 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 			return true
 		}
 		st.staged.forEachWrite(func(docKey string, _ txnStagedWrite) bool {
-			k := txnKeyID{collection: colName, docID: docKey}
-			if tx.isNoopRebaseKeyLocked(k) {
-				return true
-			}
 			shardIdx := txnKeyShardIndex(colName, docKey)
 			s := &cs.shards[shardIdx]
-			if m := s.keyVerMapLocked(colName); m != nil {
-				if slot, exists := m[docKey]; exists {
-					// Mutate the flat uint64 version slot in place so Go 1.26
-					// SwissMap never replaces the stored owned key string with
-					// an InsertBatch idSlab slice (and skip a second map hash).
-					if newSeq > s.keyVers[slot] {
-						s.keyVers[slot] = newSeq
-					}
-					return true
-				}
-			}
-			cs.markShardDirty(shardIdx)
-			if s.pruneAt == 0 {
-				s.pruneAt = txnKeyVerShardMaxEntries
-			}
-			if s.entryCount >= s.pruneAt {
-				minSeq = tx.manager.minActiveTxnSeq(tx)
-				cs.pruneStaleShardLocked(s, minSeq)
-				updateShardPruneAtLocked(s)
-			}
-			// Atomically reserve a global budget slot via CAS so concurrent
-			// shard insertions can never exceed txnKeyVerHardMaxEntries.
-			reserved := cs.tryReserveKeyVerSlot()
-			if !reserved {
-				minSeq = tx.manager.minActiveTxnSeq(tx)
-				shardBit := uint64(1) << uint(shardIdx)
-				if crossScannedMask&shardBit == 0 {
-					crossScannedMask |= shardBit
-					if cs.pruneStaleShardLocked(s, minSeq) > 0 {
-						updateShardPruneAtLocked(s)
-						reserved = cs.tryReserveKeyVerSlot()
-					}
-				}
-				for !reserved {
-					if cs.reclaimStaleAcrossShards(heldShardMask, shardIdx, minSeq, &crossScannedMask) == 0 {
-						break
-					}
-					reserved = cs.tryReserveKeyVerSlot()
-				}
-			}
-			if !reserved {
-				if s.entryCount > 0 {
-					_, reserved = cs.hardEvictShardLocked(s, shardIdx, newSeq, true)
-				} else {
-					// Destination shard is empty so local eviction cannot free a
-					// slot; make a single bounded attempt to evict a nonempty
-					// shard (retaining 1 freed slot directly so no concurrent
-					// commit can steal it).
-					_, reserved = cs.hardEvictOtherShard(heldShardMask, shardIdx, newSeq, true)
-					if !reserved {
-						// No nonempty shard could be evicted; advance this
-						// shard's eviction watermark so no conflict is lost.
-						cs.hardEvictShardLocked(s, shardIdx, newSeq, false)
-					}
-				}
-			}
-			if !reserved {
-				// Shard was already empty (or another goroutine claimed the
-				// freed slot) and the global cap is still full; s.evictedSeq
-				// and evictedSeqMax already cover newSeq, so do not insert an
-				// unbudgeted entry.
-				return true
-			}
-			m := s.ensureKeyVerMapLocked(colName)
-			// Intern docID into the shard's own bounded chunked key slab (or
-			// strings.Clone for keys > 256 B) so a surviving keyVer entry
-			// cannot retain an InsertBatch idSlab after tx closes.
-			ownedDocID := s.internDocIDLocked(docKey)
-			var slot uint32
-			if nf := len(s.freeKeyVerSlots); nf > 0 {
-				slot = s.freeKeyVerSlots[nf-1]
-				s.freeKeyVerSlots = s.freeKeyVerSlots[:nf-1]
-				s.keyVers[slot] = newSeq
-			} else {
-				slot = uint32(len(s.keyVers))
-				s.keyVers = append(s.keyVers, newSeq)
-			}
-			m[ownedDocID] = slot
-			s.entryCount++
-			if newSeq > 0 && (s.minVer == 0 || newSeq < s.minVer) {
-				s.setMinVerLocked(newSeq)
-			}
-			if s.entryCount > s.peakEntries {
-				s.peakEntries = s.entryCount
-			}
+			tx.recordCommittedKeyInLockedShard(cs, s, shardIdx, heldShardMask, colName, docKey, newSeq, &minSeq, &crossScannedMask)
 			return true
 		})
 		return true
@@ -11503,6 +11507,16 @@ const (
 	txnNativeCommitPrepPoolMaxCols      = 64
 )
 
+type txnShardKeyOp struct {
+	colName          string
+	docKey           string
+	baseSeq          uint64
+	shardIdx         uint8
+	isWrite          bool
+	isRebase         bool
+	allowRebaseShare bool
+}
+
 type txnNativeCommitPrep struct {
 	writeColNames       []string
 	boundColNames       []string
@@ -11518,8 +11532,12 @@ type txnNativeCommitPrep struct {
 	hookManager          *CollectionManager
 	hookCS               *txnCommitShardTable
 	hookInFlightSlot     *txnInFlightSlot
-	hookReservedKeys     []txnKeyID
-	hookRebaseKeys       []txnKeyID
+	hookShardOpsRaw      []txnShardKeyOp
+	hookShardOps         []txnShardKeyOp
+	hookShardStart       [txnKeyVerShards]int
+	hookShardEnd         [txnKeyVerShards]int
+	hookReservedKeys     []txnKeyID // retained for collections/w20_txn_commit_pools_test.go; unused by commitNativeLocked
+	hookRebaseKeys       []txnKeyID // retained alongside hookReservedKeys; unused by commitNativeLocked
 	hookReservedCols     []string
 	hookReservedKeysBuf  [4]txnKeyID
 	hookRebaseKeysBuf    [4]txnKeyID
@@ -11571,6 +11589,20 @@ func (p *txnNativeCommitPrep) resetHookState() {
 	}
 	clear(p.hookReservedCols)
 	p.hookReservedCols = nil
+	clear(p.hookShardOpsRaw)
+	if cap(p.hookShardOpsRaw) > txnNativeCommitPrepPoolMaxCap {
+		p.hookShardOpsRaw = nil
+	} else {
+		p.hookShardOpsRaw = p.hookShardOpsRaw[:0]
+	}
+	clear(p.hookShardOps)
+	if cap(p.hookShardOps) > txnNativeCommitPrepPoolMaxCap {
+		p.hookShardOps = nil
+	} else {
+		p.hookShardOps = p.hookShardOps[:0]
+	}
+	clear(p.hookShardStart[:])
+	clear(p.hookShardEnd[:])
 	clear(p.hookReservedKeysBuf[:])
 	clear(p.hookRebaseKeysBuf[:])
 	clear(p.hookReservedColsBuf[:])
@@ -11628,7 +11660,6 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 		newSeq      uint64
 	)
 	if combinedMask != 0 {
-		cs.lockShardMask(combinedMask)
 		if shouldRecord && !p.hookRecorded {
 			p.hookRecorded = true
 			recordedNow = true
@@ -11637,31 +11668,54 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 			} else {
 				newSeq = m.txnSeq.Add(1)
 			}
-			if m.activeTxnCount.Load() > 1 {
-				tx.recordCommittedKeysIntoLockedShards(cs, combinedMask, newSeq)
+		}
+		recordKeys := recordedNow && m.activeTxnCount.Load() > 1
+		var minSeq uint64
+		if recordKeys {
+			minSeq = m.minActiveTxnSeq(tx)
+			if minSeq >= newSeq {
+				recordKeys = false
 			}
 		}
-		for _, k := range p.hookReservedKeys {
-			s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
-			if s.inFlight != nil {
-				delete(s.inFlight, k)
-			}
-		}
-		var toReleaseRebase []*txnRebaseInFlightEntry
-		for _, k := range p.hookRebaseKeys {
-			s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
-			if s.inFlightRebase != nil {
-				if entry := s.inFlightRebase[k]; entry != nil {
-					entry.refs--
-					if entry.refs <= 0 {
-						delete(s.inFlightRebase, k)
-						entry.slot.close()
-						toReleaseRebase = append(toReleaseRebase, entry)
+		var (
+			crossScannedMask uint64
+			toReleaseRebase  []*txnRebaseInFlightEntry
+		)
+		// Lock 1 shard at a time (ascending 0..63) instead of holding all
+		// touched shards simultaneously — eliminates the 64-shard global lock
+		// convoy on multi-key batches while keeping keyVer publish + inFlight
+		// removal atomic per shard.
+		for mask := combinedMask; mask != 0; mask &= mask - 1 {
+			idx := bits.TrailingZeros64(mask)
+			s := &cs.shards[idx]
+			ops := p.hookShardOps[p.hookShardStart[idx]:p.hookShardEnd[idx]]
+			s.mu.Lock()
+			for i := range ops {
+				op := &ops[i]
+				if !op.isWrite {
+					continue
+				}
+				if recordKeys {
+					tx.recordCommittedKeyInLockedShard(cs, s, idx, uint64(1)<<uint(idx), op.colName, op.docKey, newSeq, &minSeq, &crossScannedMask)
+				}
+				k := txnKeyID{collection: op.colName, docID: op.docKey}
+				if op.allowRebaseShare {
+					if s.inFlightRebase != nil {
+						if entry := s.inFlightRebase[k]; entry != nil {
+							entry.refs--
+							if entry.refs <= 0 {
+								delete(s.inFlightRebase, k)
+								entry.slot.close()
+								toReleaseRebase = append(toReleaseRebase, entry)
+							}
+						}
 					}
+				} else if s.inFlight != nil {
+					delete(s.inFlight, k)
 				}
 			}
+			s.mu.Unlock()
 		}
-		cs.unlockShardMask(combinedMask)
 		for _, entry := range toReleaseRebase {
 			releaseTxnRebaseInFlightEntry(entry)
 		}
@@ -12129,23 +12183,6 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	prep.hookConcurrentNative = concurrentNative
 	validateReads := tx.shouldValidateReadsLocked()
 
-	var shardMask uint64
-	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if tx.isColSkippedForDMLCommitLocked(colName, st) {
-			return true
-		}
-		st.staged.forEachWrite(func(docKey string, _ txnStagedWrite) bool {
-			shardMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
-			return true
-		})
-		if validateReads {
-			for docKey := range st.reads {
-				shardMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
-			}
-		}
-		return true
-	})
-
 	var dirtyRebaseKeys map[txnKeyID]struct{}
 	var rebaseEligibleCols map[string]bool
 	isColRebaseShareEligible := func(colName string, st *txnCollectionState) bool {
@@ -12162,107 +12199,143 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		rebaseEligibleCols[colName] = el
 		return el
 	}
-	if shardMask != 0 {
-		cs.lockShardMask(shardMask)
-		var (
-			waitFlag    bool
-			conflictErr error
-		)
-		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-			if tx.isColSkippedForDMLCommitLocked(colName, st) {
-				return true
+
+	// Pass 0 (unlocked): hash each key ONCE and bucket by shard (0..63) via
+	// counting sort so Step 1 and finishInFlight never hold >1 shard mutex at
+	// a time and never re-hash keys.
+	var (
+		shardMask   uint64
+		shardCounts [txnKeyVerShards]int
+	)
+	rawOps := prep.hookShardOpsRaw[:0]
+	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
+			return true
+		}
+		colRebaseShare := isColRebaseShareEligible(colName, st)
+		st.staged.forEachWrite(func(docKey string, w txnStagedWrite) bool {
+			idx := txnKeyShardIndex(colName, docKey)
+			isRebase := w.rebaseBatch != nil
+			if !isRebase && len(st.rebases) > 0 {
+				_, isRebase = st.rebases[docKey]
 			}
-			colRebaseShare := isColRebaseShareEligible(colName, st)
-			st.staged.forEachWrite(func(docKey string, w txnStagedWrite) bool {
-				isRebase := w.rebaseBatch != nil
-				if !isRebase && len(st.rebases) > 0 {
-					_, isRebase = st.rebases[docKey]
-				}
-				allowRebaseShare := isRebase && colRebaseShare && tx.rowLocks[txnKeyID{collection: colName, docID: docKey}] == RowLockModeRebaseCommit
-				s := &cs.shards[txnKeyShardIndex(colName, docKey)]
-				baseSeq := tx.keyBaseSeqLocked(st, docKey)
-				if wait, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, colName, docKey, baseSeq, isRebase, allowRebaseShare, rebaseWaitCh); wait || err != nil {
-					waitFlag = wait
-					conflictErr = err
-					return false
-				}
-				if isRebase && (tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) ||
-					(s.inFlightRebase != nil && s.inFlightRebase[txnKeyID{collection: colName, docID: docKey}] != nil)) {
-					if dirtyRebaseKeys == nil {
-						dirtyRebaseKeys = make(map[txnKeyID]struct{}, 4)
-					}
-					dirtyRebaseKeys[txnKeyID{collection: colName, docID: docKey}] = struct{}{}
-				}
-				return true
+			allowRebaseShare := isRebase && colRebaseShare && tx.rowLocks[txnKeyID{collection: colName, docID: docKey}] == RowLockModeRebaseCommit
+			rawOps = append(rawOps, txnShardKeyOp{
+				colName:          colName,
+				docKey:           docKey,
+				baseSeq:          tx.keyBaseSeqLocked(st, docKey),
+				shardIdx:         uint8(idx),
+				isWrite:          true,
+				isRebase:         isRebase,
+				allowRebaseShare: allowRebaseShare,
 			})
-			if waitFlag || conflictErr != nil {
-				return false
-			}
-			if validateReads {
-				for docKey := range st.reads {
-					isRebase := st.isRebaseKey(docKey)
-					allowRebaseShare := isRebase && colRebaseShare && tx.rowLocks[txnKeyID{collection: colName, docID: docKey}] == RowLockModeRebaseCommit
-					s := &cs.shards[txnKeyShardIndex(colName, docKey)]
-					baseSeq := tx.keyBaseSeqLocked(st, docKey)
-					if wait, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, colName, docKey, baseSeq, isRebase, allowRebaseShare, rebaseWaitCh); wait || err != nil {
-						waitFlag = wait
-						conflictErr = err
-						return false
-					}
-					if isRebase && tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
-						if dirtyRebaseKeys == nil {
-							dirtyRebaseKeys = make(map[txnKeyID]struct{}, 4)
-						}
-						dirtyRebaseKeys[txnKeyID{collection: colName, docID: docKey}] = struct{}{}
-					}
-				}
-			}
+			shardCounts[idx]++
+			shardMask |= uint64(1) << uint(idx)
 			return true
 		})
-		if waitFlag || conflictErr != nil {
-			cs.unlockShardMask(shardMask)
-			return false, conflictErr
+		if validateReads {
+			for docKey := range st.reads {
+				if st.staged.hasWriteString(docKey) {
+					continue
+				}
+				idx := txnKeyShardIndex(colName, docKey)
+				isRebase := st.isRebaseKey(docKey)
+				allowRebaseShare := isRebase && colRebaseShare && tx.rowLocks[txnKeyID{collection: colName, docID: docKey}] == RowLockModeRebaseCommit
+				rawOps = append(rawOps, txnShardKeyOp{
+					colName:          colName,
+					docKey:           docKey,
+					baseSeq:          tx.keyBaseSeqLocked(st, docKey),
+					shardIdx:         uint8(idx),
+					isWrite:          false,
+					isRebase:         isRebase,
+					allowRebaseShare: allowRebaseShare,
+				})
+				shardCounts[idx]++
+				shardMask |= uint64(1) << uint(idx)
+			}
 		}
+		return true
+	})
+	prep.hookShardOpsRaw = rawOps
+
+	if shardMask != 0 {
+		totalOps := len(rawOps)
+		if cap(prep.hookShardOps) < totalOps {
+			prep.hookShardOps = make([]txnShardKeyOp, totalOps)
+		} else {
+			prep.hookShardOps = prep.hookShardOps[:totalOps]
+		}
+		var cursors [txnKeyVerShards]int
+		off := 0
+		for mask := shardMask; mask != 0; mask &= mask - 1 {
+			idx := bits.TrailingZeros64(mask)
+			prep.hookShardStart[idx] = off
+			cursors[idx] = off
+			off += shardCounts[idx]
+			prep.hookShardEnd[idx] = off
+		}
+		for i := range rawOps {
+			idx := rawOps[i].shardIdx
+			pos := cursors[idx]
+			prep.hookShardOps[pos] = rawOps[i]
+			cursors[idx] = pos + 1
+		}
+
+		var (
+			writeShardMask  uint64
+			rebaseShardMask uint64
+		)
 		if concurrentNative {
 			tx.inFlightSlot = txnInFlightSlot{}
 			prep.hookInFlightSlot = &tx.inFlightSlot
-			totalWrites := 0
-			for _, colName := range prep.writeColNames {
-				if st := tx.lookupColLocked(colName); st != nil && st.hasWrites {
-					totalWrites += st.staged.writesLen()
+			cs.inFlightCount.Add(1)
+		}
+
+		// Lock 1 shard at a time in ascending order (0..63): check all ops in
+		// the shard, then immediately reserve write ops in that shard. If a
+		// later shard conflicts/waits, unwind previously reserved shards (<idx)
+		// one shard at a time BEFORE decrementing inFlightCount and closing
+		// hookInFlightSlot so any waiter wakes with clean map state.
+		var (
+			waitFlag     bool
+			conflictErr  error
+			reservedMask uint64
+		)
+		for mask := shardMask; mask != 0; mask &= mask - 1 {
+			idx := bits.TrailingZeros64(mask)
+			s := &cs.shards[idx]
+			ops := prep.hookShardOps[prep.hookShardStart[idx]:prep.hookShardEnd[idx]]
+			s.mu.Lock()
+			for i := range ops {
+				op := &ops[i]
+				if wait, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, op.colName, op.docKey, op.baseSeq, op.isRebase, op.allowRebaseShare, rebaseWaitCh); wait || err != nil {
+					waitFlag = wait
+					conflictErr = err
+					break
 				}
-			}
-			var reservedKeys []txnKeyID
-			var rebaseKeys []txnKeyID
-			if totalWrites <= len(prep.hookReservedKeysBuf) {
-				reservedKeys = prep.hookReservedKeysBuf[:0]
-				rebaseKeys = prep.hookRebaseKeysBuf[:0]
-			} else {
-				reservedKeys = globalTxnKeyIDSlicePool.get(totalWrites)
-				rebaseKeys = globalTxnKeyIDSlicePool.get(totalWrites)
-			}
-			reservedCols := prep.hookReservedColsBuf[:0]
-			var (
-				writeShardMask  uint64
-				rebaseShardMask uint64
-			)
-			for _, colName := range prep.writeColNames {
-				st := tx.lookupColLocked(colName)
-				if st == nil || !st.hasWrites || st.staged.writesLen() == 0 {
-					continue
-				}
-				reservedCols = append(reservedCols, colName)
-				colRebaseShare := isColRebaseShareEligible(colName, st)
-				st.staged.forEachWrite(func(docKey string, w txnStagedWrite) bool {
-					k := txnKeyID{collection: colName, docID: docKey}
-					idx := txnKeyShardIndex(colName, docKey)
-					s := &cs.shards[idx]
-					isRebase := w.rebaseBatch != nil
-					if !isRebase && len(st.rebases) > 0 {
-						_, isRebase = st.rebases[docKey]
+				if op.isRebase && (tx.checkKeyVersionConflictShardLocked(s, op.colName, op.docKey, op.baseSeq) ||
+					(op.isWrite && s.inFlightRebase != nil && s.inFlightRebase[txnKeyID{collection: op.colName, docID: op.docKey}] != nil)) {
+					if dirtyRebaseKeys == nil {
+						dirtyRebaseKeys = make(map[txnKeyID]struct{}, 4)
 					}
-					if isRebase && colRebaseShare && tx.rowLocks[k] == RowLockModeRebaseCommit {
-						rebaseShardMask |= uint64(1) << uint(idx)
+					dirtyRebaseKeys[txnKeyID{collection: op.colName, docID: op.docKey}] = struct{}{}
+				}
+			}
+			if waitFlag || conflictErr != nil {
+				s.mu.Unlock()
+				break
+			}
+			if concurrentNative {
+				bit := uint64(1) << uint(idx)
+				for i := range ops {
+					op := &ops[i]
+					if !op.isWrite {
+						continue
+					}
+					k := txnKeyID{collection: op.colName, docID: op.docKey}
+					if op.allowRebaseShare {
+						rebaseShardMask |= bit
+						reservedMask |= bit
 						if s.inFlightRebase == nil {
 							s.inFlightRebase = make(map[txnKeyID]*txnRebaseInFlightEntry, 8)
 						}
@@ -12272,34 +12345,82 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 							// Shared in-flight map entries can outlive the inserting
 							// transaction (refs 2 -> 1), so clone docID off any pooled
 							// txnStagedTable/docClone buffer to keep the map key immutable.
-							ownedKey := txnKeyID{collection: colName, docID: strings.Clone(docKey)}
+							ownedKey := txnKeyID{collection: op.colName, docID: strings.Clone(op.docKey)}
 							s.inFlightRebase[ownedKey] = acquireTxnRebaseInFlightEntry()
 						}
 						cs.markShardDirty(idx)
-						rebaseKeys = append(rebaseKeys, k)
-						return true
+					} else {
+						writeShardMask |= bit
+						reservedMask |= bit
+						if s.inFlight == nil {
+							s.inFlight = make(map[txnKeyID]*txnInFlightSlot, 16)
+						}
+						s.inFlight[k] = prep.hookInFlightSlot
+						if n := len(s.inFlight); n > s.inFlightPeak {
+							s.inFlightPeak = n
+						}
+						cs.markShardDirty(idx)
 					}
-					writeShardMask |= uint64(1) << uint(idx)
-					if s.inFlight == nil {
-						s.inFlight = make(map[txnKeyID]*txnInFlightSlot, 16)
-					}
-					s.inFlight[k] = prep.hookInFlightSlot
-					if n := len(s.inFlight); n > s.inFlightPeak {
-						s.inFlightPeak = n
-					}
-					cs.markShardDirty(idx)
-					reservedKeys = append(reservedKeys, k)
-					return true
-				})
+				}
 			}
-			prep.hookReservedKeys = reservedKeys
-			prep.hookRebaseKeys = rebaseKeys
+			s.mu.Unlock()
+		}
+
+		if waitFlag || conflictErr != nil {
+			if concurrentNative {
+				var toReleaseRebase []*txnRebaseInFlightEntry
+				for um := reservedMask; um != 0; um &= um - 1 {
+					uidx := bits.TrailingZeros64(um)
+					us := &cs.shards[uidx]
+					uops := prep.hookShardOps[prep.hookShardStart[uidx]:prep.hookShardEnd[uidx]]
+					us.mu.Lock()
+					for i := range uops {
+						op := &uops[i]
+						if !op.isWrite {
+							continue
+						}
+						k := txnKeyID{collection: op.colName, docID: op.docKey}
+						if op.allowRebaseShare {
+							if us.inFlightRebase != nil {
+								if entry := us.inFlightRebase[k]; entry != nil {
+									entry.refs--
+									if entry.refs <= 0 {
+										delete(us.inFlightRebase, k)
+										entry.slot.close()
+										toReleaseRebase = append(toReleaseRebase, entry)
+									}
+								}
+							}
+						} else if us.inFlight != nil {
+							delete(us.inFlight, k)
+						}
+					}
+					us.mu.Unlock()
+				}
+				cs.inFlightCount.Add(-1)
+				if prep.hookInFlightSlot != nil {
+					prep.hookInFlightSlot.close()
+				}
+				for _, entry := range toReleaseRebase {
+					releaseTxnRebaseInFlightEntry(entry)
+				}
+			}
+			return false, conflictErr
+		}
+
+		if concurrentNative {
+			reservedCols := prep.hookReservedColsBuf[:0]
+			for _, colName := range prep.writeColNames {
+				st := tx.lookupColLocked(colName)
+				if st == nil || !st.hasWrites || st.staged.writesLen() == 0 {
+					continue
+				}
+				reservedCols = append(reservedCols, colName)
+			}
 			prep.hookReservedCols = reservedCols
 			prep.hookWriteShardMask = writeShardMask
 			prep.hookRebaseShardMask = rebaseShardMask
-			cs.inFlightCount.Add(1)
 		}
-		cs.unlockShardMask(shardMask)
 	} else if concurrentNative {
 		cs.inFlightCount.Add(1)
 	}
@@ -12521,6 +12642,60 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		nonTxnClean := snapNonTxnTokenClean(st.snapNonTxnCleanToken, curNonTxnBegin)
 		colClean := nonTxnClean && st.snapNonTxnDocGenSet && liveDocGenSet && liveDocGen == st.snapNonTxnDocGen
+		if !colClean && nonTxnClean && !forceLiveRebaseRead && prep.hookRebaseShardMask != 0 && isColRebaseShareEligible(colName, st) && st.rebaseCount() > 0 {
+			// Batch the !colClean && !dirty rebase recheck per collection so we
+			// acquire txnCommitMu.RLock() once and lock each needed shard at
+			// most once per batch instead of once per rebase key.
+			var recheckMask uint64
+			for mask := prep.hookRebaseShardMask; mask != 0; mask &= mask - 1 {
+				idx := bits.TrailingZeros64(mask)
+				ops := prep.hookShardOps[prep.hookShardStart[idx]:prep.hookShardEnd[idx]]
+				for i := range ops {
+					op := &ops[i]
+					if !op.isWrite || op.colName != colName || !op.allowRebaseShare || csEvictedMax > op.baseSeq {
+						continue
+					}
+					if _, dirty := dirtyRebaseKeys[txnKeyID{collection: colName, docID: op.docKey}]; dirty {
+						continue
+					}
+					recheckMask |= uint64(1) << uint(idx)
+					break
+				}
+			}
+			if recheckMask != 0 {
+				m.txnCommitMu.RLock()
+				for mask := recheckMask; mask != 0; mask &= mask - 1 {
+					idx := bits.TrailingZeros64(mask)
+					s := &cs.shards[idx]
+					ops := prep.hookShardOps[prep.hookShardStart[idx]:prep.hookShardEnd[idx]]
+					s.mu.Lock()
+					for i := range ops {
+						op := &ops[i]
+						if !op.isWrite || op.colName != colName || !op.allowRebaseShare || csEvictedMax > op.baseSeq {
+							continue
+						}
+						rk := txnKeyID{collection: colName, docID: op.docKey}
+						if _, dirty := dirtyRebaseKeys[rk]; dirty {
+							continue
+						}
+						conflict := tx.checkKeyVersionConflictShardLocked(s, colName, op.docKey, op.baseSeq)
+						if !conflict && s.inFlightRebase != nil {
+							if entry := s.inFlightRebase[rk]; entry != nil && entry.refs > 1 {
+								conflict = true
+							}
+						}
+						if conflict {
+							if dirtyRebaseKeys == nil {
+								dirtyRebaseKeys = make(map[txnKeyID]struct{}, 4)
+							}
+							dirtyRebaseKeys[rk] = struct{}{}
+						}
+					}
+					s.mu.Unlock()
+				}
+				m.txnCommitMu.RUnlock()
+			}
+		}
 		checkKey := func(docKey string, docID []byte, allowRebase bool, w txnStagedWrite, fromWrite bool) error {
 			if len(docID) == 0 {
 				docIDBuf = append(docIDBuf[:0], docKey...)
@@ -12546,24 +12721,6 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				if isRebase {
 					_, dirty := dirtyRebaseKeys[txnKeyID{collection: colName, docID: docKey}]
 					canSkip = !dirty
-					if canSkip && isColRebaseShareEligible(colName, st) && tx.rowLocks[txnKeyID{collection: colName, docID: docKey}] == RowLockModeRebaseCommit {
-						// Re-verify under shard lock only on the !colClean && !dirty
-						// edge so a concurrent rebase that entered after Step 1 and
-						// committed before ntx opened cannot cause a lost update.
-						rk := txnKeyID{collection: colName, docID: docKey}
-						s := &cs.shards[txnKeyShardIndex(colName, docKey)]
-						m.txnCommitMu.RLock()
-						s.mu.Lock()
-						if tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
-							canSkip = false
-						} else if s.inFlightRebase != nil {
-							if entry := s.inFlightRebase[rk]; entry != nil && entry.refs > 1 {
-								canSkip = false
-							}
-						}
-						s.mu.Unlock()
-						m.txnCommitMu.RUnlock()
-					}
 				} else {
 					canSkip = true
 				}
@@ -12735,7 +12892,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	anyPhysicalMutation := false
 	var swapTxnBatches []commitlog.CollectionTxnBatch
 	var waveRebaseEntries []nativeWaveRebaseEntry
-	allowWaveRebasePlan := concurrentNative && swapState == nil && !forceKeepOldDoc && !m.changeStreamEnabled() && !validateOnly && len(prep.hookRebaseKeys) > 0
+	allowWaveRebasePlan := concurrentNative && swapState == nil && !forceKeepOldDoc && !m.changeStreamEnabled() && !validateOnly && prep.hookRebaseShardMask != 0
 	for i := range prep.batches {
 		b := &prep.batches[i]
 		if len(b.insertIDs) > 0 {
@@ -13111,7 +13268,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			return false, err
 		}
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
-			if retryPrePubRebase != nil && len(prep.hookRebaseKeys) > 0 && !prep.hookLogicalInstalled && prep.hookAssignedSeq == 0 && !errors.Is(err, ErrCollectionNotFound) {
+			if retryPrePubRebase != nil && prep.hookRebaseShardMask != 0 && !prep.hookLogicalInstalled && prep.hookAssignedSeq == 0 && !errors.Is(err, ErrCollectionNotFound) {
 				*retryPrePubRebase = true
 			}
 			return false, ErrTxnConflict

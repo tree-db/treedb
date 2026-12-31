@@ -398,38 +398,35 @@ func TestW14_4_CompositeWALPayloadBufReuseBoundedAndErrorDetach(t *testing.T) {
 	}
 
 	round := 0
-	tx := w14AcquireSamePooledTxn(t, mgr, func() *NativeJSONTxn {
-		round++
-		txW, err := mgr.nativeJSON.beginPooled("w14_wal_a", "w14_wal_b")
-		if err != nil {
-			t.Fatalf("warm beginPooled: %v", err)
-		}
-		txW.compositeWALPayloadBuf = nil
-		commitPair(txW, round)
-		return txW
-	}, "w14_wal_a", "w14_wal_b")
+	tx, err := mgr.nativeJSON.beginPooled("w14_wal_a", "w14_wal_b")
+	if err != nil {
+		t.Fatalf("warm beginPooled: %v", err)
+	}
+	tx.compositeWALPayloadBuf = nil
+	round++
+	commitPair(tx, round)
 
 	if cap(tx.compositeWALPayloadBuf) == 0 || cap(tx.compositeWALPayloadBuf) > nativeJSONTxnCompositeWALMaxCap {
 		_ = tx.releasePooled()
 		t.Fatalf("warm compositeWALPayloadBuf cap=%d, want (0, %d]", cap(tx.compositeWALPayloadBuf), nativeJSONTxnCompositeWALMaxCap)
 	}
 	warmBufPtr := &tx.compositeWALPayloadBuf[:1][0]
+	if err := tx.releasePooled(); err != nil {
+		t.Fatalf("warm releasePooled: %v", err)
+	}
 
-	// Run 5 verified steady-state commits on re-acquired warmed pooled txns and
-	// prove exact backing-pointer reuse (re-warming via w14AcquireSamePooledTxn
-	// on each step so Go's -race sync.Pool drop heuristic cannot flake).
+	// Run 5 verified steady-state commits on pooled txns and prove compositeBuf
+	// detaches into nativeByteChunkStrongPool on releasePooled() and reuses the
+	// exact backing pointer on the next commit (even without pinning the same
+	// *NativeJSONTxn from sync.Pool).
 	for i := 0; i < 5; i++ {
-		if i > 0 {
-			tx = w14AcquireSamePooledTxn(t, mgr, func() *NativeJSONTxn {
-				round++
-				txW, err := mgr.nativeJSON.beginPooled("w14_wal_a", "w14_wal_b")
-				if err != nil {
-					t.Fatalf("iter %d warm beginPooled: %v", i, err)
-				}
-				commitPair(txW, round)
-				return txW
-			}, "w14_wal_a", "w14_wal_b")
-			warmBufPtr = &tx.compositeWALPayloadBuf[:1][0]
+		tx, err = mgr.nativeJSON.beginPooled("w14_wal_a", "w14_wal_b")
+		if err != nil {
+			t.Fatalf("iter %d beginPooled: %v", i, err)
+		}
+		if tx.compositeWALPayloadBuf != nil {
+			_ = tx.releasePooled()
+			t.Fatalf("iter %d: expected compositeWALPayloadBuf detached on releasePooled()", i)
 		}
 		round++
 		commitPair(tx, round)
@@ -439,7 +436,7 @@ func TestW14_4_CompositeWALPayloadBufReuseBoundedAndErrorDetach(t *testing.T) {
 		}
 		if &tx.compositeWALPayloadBuf[:1][0] != warmBufPtr {
 			_ = tx.releasePooled()
-			t.Fatalf("iter %d: compositeWALPayloadBuf reallocated instead of reusing warmed backing", i)
+			t.Fatalf("iter %d: compositeWALPayloadBuf reallocated instead of reusing strong-pool backing", i)
 		}
 		if len(tx.compositeWALPayloadBuf) != 0 {
 			_ = tx.releasePooled()

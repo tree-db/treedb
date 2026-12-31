@@ -1354,20 +1354,42 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 	}
 	releaseNativeCommitPrep(prepMany)
 
-	// 3. Oversized slices (> 4096) are dropped on release.
+	// 3. Oversized slices (> txnNativeCommitPrepPoolMaxCap) are dropped on release.
 	bigPrep := getNativeCommitPrep()
-	bigPrep.sortedItems = make([]txnStagedSortItem, 5000)
+	oversizedCap := txnNativeCommitPrepPoolMaxCap + 100
+	bigPrep.sortedItems = make([]txnStagedSortItem, oversizedCap)
+	bigPrep.pendingLiveItems = make([]txnPendingLiveReadItem, oversizedCap)
+	bigPrep.pendingLiveIDs = make([][]byte, oversizedCap)
+	bigPrep.pendingLiveIDs[0] = []byte("leak-check")
 	bigPrep.batches = []txnNativeColBatch{
 		{
 			colName:    "big",
-			insertIDs:  make([][]byte, 5000),
-			insertDocs: make([][]byte, 5000),
+			insertIDs:  make([][]byte, oversizedCap),
+			insertDocs: make([][]byte, oversizedCap),
 		},
 	}
 	releaseNativeCommitPrep(bigPrep)
 	if bigPrep.sortedItems != nil {
 		t.Fatalf("expected oversized sortedItems to be dropped on release, got cap=%d", cap(bigPrep.sortedItems))
 	}
+	if bigPrep.pendingLiveItems != nil || bigPrep.pendingLiveIDs != nil {
+		t.Fatalf("expected oversized pendingLive slices dropped on release, got caps=(%d,%d)", cap(bigPrep.pendingLiveItems), cap(bigPrep.pendingLiveIDs))
+	}
+	// Also verify normal-sized pendingLive slices are zeroed and truncated on resetHookState().
+	normPrep := getNativeCommitPrep()
+	normPrep.pendingLiveItems = append(normPrep.pendingLiveItems[:0], txnPendingLiveReadItem{docKey: "k", docID: []byte("k")})
+	normPrep.pendingLiveIDs = append(normPrep.pendingLiveIDs[:0], []byte("k"))
+	normPrep.resetHookState()
+	if len(normPrep.pendingLiveItems) != 0 || len(normPrep.pendingLiveIDs) != 0 {
+		t.Fatalf("expected pendingLive slices truncated to 0, got (%d,%d)", len(normPrep.pendingLiveItems), len(normPrep.pendingLiveIDs))
+	}
+	if cap(normPrep.pendingLiveItems) > 0 && normPrep.pendingLiveItems[:1][0].docKey != "" {
+		t.Fatalf("expected pendingLiveItems backing slot cleared")
+	}
+	if cap(normPrep.pendingLiveIDs) > 0 && normPrep.pendingLiveIDs[:1][0] != nil {
+		t.Fatalf("expected pendingLiveIDs backing slot cleared")
+	}
+	releaseNativeCommitPrep(normPrep)
 	if cap(bigPrep.batches) > 0 {
 		b0 := bigPrep.batches[:1][0]
 		if b0.insertIDs != nil || b0.insertDocs != nil {

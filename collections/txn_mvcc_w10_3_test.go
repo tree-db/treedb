@@ -705,10 +705,7 @@ func TestW10_3_StageReadCommittedRebaseBatchIndexedSemantics(t *testing.T) {
 		s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
 		slot := &txnInFlightSlot{}
 		s.mu.Lock()
-		if s.inFlight == nil {
-			s.inFlight = make(map[txnKeyID]*txnInFlightSlot, 4)
-		}
-		s.inFlight[k] = slot
+		s.inFlight.set(k.collection, k.docID, slot)
 		s.mu.Unlock()
 
 		commitErrCh := make(chan error, 1)
@@ -727,7 +724,7 @@ func TestW10_3_StageReadCommittedRebaseBatchIndexedSemantics(t *testing.T) {
 		}
 		// Release the in-flight slot so attempt 2 proceeds and invokes commitFn.
 		s.mu.Lock()
-		delete(s.inFlight, k)
+		s.inFlight.del(k.collection, k.docID)
 		s.mu.Unlock()
 		slot.close()
 

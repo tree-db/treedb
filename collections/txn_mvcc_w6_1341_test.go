@@ -73,11 +73,8 @@ func w6c4TxnInjectInFlightSlot(m *CollectionManager, k txnKeyID, slot *txnInFlig
 	idx := txnKeyShardIndex(k.collection, k.docID)
 	s := &cs.shards[idx]
 	s.mu.Lock()
-	if s.inFlight == nil {
-		s.inFlight = make(map[txnKeyID]*txnInFlightSlot)
-	}
-	s.inFlight[k] = slot
-	if n := len(s.inFlight); n > s.inFlightPeak {
+	s.inFlight.set(k.collection, k.docID, slot)
+	if n := s.inFlight.len(); n > s.inFlightPeak {
 		s.inFlightPeak = n
 	}
 	cs.markShardDirty(idx)
@@ -90,8 +87,8 @@ func w6c4TxnRemoveInFlightSlot(m *CollectionManager, k txnKeyID, slot *txnInFlig
 	s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
 	removed := false
 	s.mu.Lock()
-	if cur, ok := s.inFlight[k]; ok && cur == slot {
-		delete(s.inFlight, k)
+	if cur := s.inFlight.get(k.collection, k.docID); cur != nil && cur == slot {
+		s.inFlight.del(k.collection, k.docID)
 		removed = true
 	}
 	s.mu.Unlock()
@@ -921,7 +918,7 @@ func TestTxnConcurrentNativeCommit64StressW6C4(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		n := len(s.inFlight)
+		n := s.inFlight.len()
 		s.mu.Unlock()
 		if n != 0 {
 			t.Fatalf("shard %d leaked %d inFlight entries", i, n)
@@ -1854,31 +1851,29 @@ func TestTxnInFlightShardIdleResetReleasesOversizedMapW6C4(t *testing.T) {
 	// Populate shard 0 above 1024 peak and drain to empty.
 	s0 := &cs.shards[0]
 	s0.mu.Lock()
-	s0.inFlight = make(map[txnKeyID]*txnInFlightSlot, txnKeyVerShardMaxEntries+16)
 	for i := 0; i < txnKeyVerShardMaxEntries+16; i++ {
-		k := txnKeyID{collection: "if_reset", docID: fmt.Sprintf("k-%d", i)}
-		s0.inFlight[k] = slot
-		if n := len(s0.inFlight); n > s0.inFlightPeak {
+		s0.inFlight.set("if_reset", fmt.Sprintf("k-%d", i), slot)
+		if n := s0.inFlight.len(); n > s0.inFlightPeak {
 			s0.inFlightPeak = n
 		}
 	}
-	clear(s0.inFlight)
+	s0.inFlight.clearAll()
 	cs.markShardDirty(0)
 	s0.mu.Unlock()
 
 	// Populate shard 1 with small peak (1) and drain to empty.
 	s1 := &cs.shards[1]
 	s1.mu.Lock()
-	s1.inFlight = map[txnKeyID]*txnInFlightSlot{{collection: "if_reset", docID: "small"}: slot}
+	s1.inFlight.set("if_reset", "small", slot)
 	s1.inFlightPeak = 1
-	clear(s1.inFlight)
+	s1.inFlight.clearAll()
 	cs.markShardDirty(1)
 	s1.mu.Unlock()
 
 	cs.reset()
 
 	s0.mu.Lock()
-	inFlight0Nil := s0.inFlight == nil
+	inFlight0Nil := s0.inFlight.slots == nil
 	peak0 := s0.inFlightPeak
 	s0.mu.Unlock()
 	if !inFlight0Nil || peak0 != 0 {
@@ -1886,7 +1881,7 @@ func TestTxnInFlightShardIdleResetReleasesOversizedMapW6C4(t *testing.T) {
 	}
 
 	s1.mu.Lock()
-	inFlight1NonNil := s1.inFlight != nil
+	inFlight1NonNil := s1.inFlight.slots != nil
 	s1.mu.Unlock()
 	if !inFlight1NonNil {
 		t.Fatalf("small inFlight shard 1 map unexpectedly discarded on idle reset")
@@ -2038,7 +2033,8 @@ func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
 	cs.shards[3].setKeyVerLocked(txnKeyID{collection: "idle_dirty", docID: "d1"}, 9)
 	cs.shards[3].peakEntries = txnKeyVerShardMaxEntries + 10
 	cs.shards[3].evictedSeq = 9
-	cs.shards[3].inFlight = make(map[txnKeyID]*txnInFlightSlot, 16)
+	cs.shards[3].inFlight.set("idle_dirty", "d1", &txnInFlightSlot{})
+	cs.shards[3].inFlight.clearAll()
 	cs.shards[3].inFlightPeak = txnKeyVerShardMaxEntries + 10
 	cs.markShardDirty(3)
 	cs.shards[3].mu.Unlock()
@@ -2066,7 +2062,7 @@ func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
 
 	cs.shards[3].mu.Lock()
 	kv3Nil := cs.shards[3].keyVerByCol == nil && cs.shards[3].hotMap == nil && cs.shards[3].entryCount == 0
-	if3Nil := cs.shards[3].inFlight == nil
+	if3Nil := cs.shards[3].inFlight.slots == nil
 	ev3 := cs.shards[3].evictedSeq
 	peak3 := cs.shards[3].peakEntries
 	ifPeak3 := cs.shards[3].inFlightPeak

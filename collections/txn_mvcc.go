@@ -372,6 +372,327 @@ type txnKeyVerColEntry struct {
 	m    map[string]uint32
 }
 
+type txnInFlightSlotEntry struct {
+	hash     uint64
+	colName  string
+	docLen   uint16
+	smallKey [32]byte
+	bigKey   string
+	slot     *txnInFlightSlot
+}
+
+func (sl *txnInFlightSlotEntry) matches(hash uint64, colName, docKey string) bool {
+	if sl.hash != hash || sl.colName != colName {
+		return false
+	}
+	if len(docKey) <= len(sl.smallKey) {
+		return int(sl.docLen) == len(docKey) && unsafeStringFromBytes(sl.smallKey[:sl.docLen]) == docKey
+	}
+	return sl.docLen == 0xFFFF && sl.bigKey == docKey
+}
+
+type txnInFlightTable struct {
+	slots []txnInFlightSlotEntry
+	count int
+}
+
+func (t *txnInFlightTable) len() int {
+	return t.count
+}
+
+func (t *txnInFlightTable) get(colName, docKey string) *txnInFlightSlot {
+	if t.count == 0 {
+		return nil
+	}
+	h := txnRebaseInFlightHash(colName, docKey)
+	mask := uint64(len(t.slots) - 1)
+	pos := h & mask
+	for {
+		sl := &t.slots[pos]
+		if sl.slot == nil {
+			return nil
+		}
+		if sl.matches(h, colName, docKey) {
+			return sl.slot
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *txnInFlightTable) grow(minCap int) {
+	newCap := len(t.slots) * 2
+	if newCap < 64 {
+		newCap = 64
+	}
+	for newCap < minCap {
+		newCap *= 2
+	}
+	oldSlots := t.slots
+	newSlots := make([]txnInFlightSlotEntry, newCap)
+	mask := uint64(newCap - 1)
+	for i := range oldSlots {
+		if oldSlots[i].slot == nil {
+			continue
+		}
+		pos := oldSlots[i].hash & mask
+		for newSlots[pos].slot != nil {
+			pos = (pos + 1) & mask
+		}
+		newSlots[pos] = oldSlots[i]
+	}
+	t.slots = newSlots
+}
+
+func (t *txnInFlightTable) set(colName, docKey string, slot *txnInFlightSlot) {
+	if len(t.slots) == 0 || (t.count+1)*10 >= len(t.slots)*6 {
+		t.grow(t.count*2 + 16)
+	}
+	h := txnRebaseInFlightHash(colName, docKey)
+	mask := uint64(len(t.slots) - 1)
+	pos := h & mask
+	for {
+		sl := &t.slots[pos]
+		if sl.slot == nil {
+			sl.hash = h
+			sl.colName = colName
+			if len(docKey) <= len(sl.smallKey) {
+				sl.docLen = uint16(len(docKey))
+				copy(sl.smallKey[:], docKey)
+				sl.bigKey = ""
+			} else {
+				sl.docLen = 0xFFFF
+				sl.bigKey = strings.Clone(docKey)
+			}
+			sl.slot = slot
+			t.count++
+			return
+		}
+		if sl.matches(h, colName, docKey) {
+			sl.slot = slot
+			return
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *txnInFlightTable) del(colName, docKey string) {
+	if t.count == 0 {
+		return
+	}
+	h := txnRebaseInFlightHash(colName, docKey)
+	mask := uint64(len(t.slots) - 1)
+	pos := h & mask
+	for {
+		sl := &t.slots[pos]
+		if sl.slot == nil {
+			return
+		}
+		if sl.matches(h, colName, docKey) {
+			t.count--
+			// Backward-shift deletion preserves probe chains with zero tombstones.
+			hole := pos
+			cur := (hole + 1) & mask
+			for {
+				csl := &t.slots[cur]
+				if csl.slot == nil {
+					t.slots[hole] = txnInFlightSlotEntry{}
+					return
+				}
+				ideal := csl.hash & mask
+				if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
+					t.slots[hole] = *csl
+					hole = cur
+				}
+				cur = (cur + 1) & mask
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *txnInFlightTable) clearAll() {
+	if len(t.slots) > 0 {
+		clear(t.slots)
+	}
+	t.count = 0
+}
+
+func (t *txnInFlightTable) resetEmpty(oversized bool) {
+	if t.count != 0 {
+		return
+	}
+	if oversized || len(t.slots) > 2048 {
+		t.slots = nil
+	} else if len(t.slots) > 0 {
+		clear(t.slots)
+	}
+}
+
+type txnRebaseInFlightSlot struct {
+	hash     uint64
+	colName  string
+	docLen   uint16
+	smallKey [32]byte
+	bigKey   string
+	entry    *txnRebaseInFlightEntry
+}
+
+func (sl *txnRebaseInFlightSlot) matches(hash uint64, colName, docKey string) bool {
+	if sl.hash != hash || sl.colName != colName {
+		return false
+	}
+	if len(docKey) <= len(sl.smallKey) {
+		return int(sl.docLen) == len(docKey) && unsafeStringFromBytes(sl.smallKey[:sl.docLen]) == docKey
+	}
+	return sl.docLen == 0xFFFF && sl.bigKey == docKey
+}
+
+type txnRebaseInFlightTable struct {
+	slots []txnRebaseInFlightSlot
+	count int
+}
+
+func txnRebaseInFlightHash(colName, docKey string) uint64 {
+	h1 := maphash.String(txnShardHashSeed, colName)
+	h2 := maphash.String(txnShardDocHashSeed, docKey)
+	h := h1 ^ (h2 * 0x9e3779b97f4a7c15)
+	if h == 0 {
+		h = 1
+	}
+	return h
+}
+
+func (t *txnRebaseInFlightTable) len() int {
+	return t.count
+}
+
+func (t *txnRebaseInFlightTable) get(colName, docKey string) *txnRebaseInFlightEntry {
+	if t.count == 0 {
+		return nil
+	}
+	h := txnRebaseInFlightHash(colName, docKey)
+	mask := uint64(len(t.slots) - 1)
+	pos := h & mask
+	for {
+		sl := &t.slots[pos]
+		if sl.entry == nil {
+			return nil
+		}
+		if sl.matches(h, colName, docKey) {
+			return sl.entry
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *txnRebaseInFlightTable) grow(minCap int) {
+	newCap := len(t.slots) * 2
+	if newCap < 64 {
+		newCap = 64
+	}
+	for newCap < minCap {
+		newCap *= 2
+	}
+	oldSlots := t.slots
+	newSlots := make([]txnRebaseInFlightSlot, newCap)
+	mask := uint64(newCap - 1)
+	for i := range oldSlots {
+		if oldSlots[i].entry == nil {
+			continue
+		}
+		pos := oldSlots[i].hash & mask
+		for newSlots[pos].entry != nil {
+			pos = (pos + 1) & mask
+		}
+		newSlots[pos] = oldSlots[i]
+	}
+	t.slots = newSlots
+}
+
+func (t *txnRebaseInFlightTable) incOrInsert(colName, docKey string) (wasExisting bool) {
+	if len(t.slots) == 0 || (t.count+1)*10 >= len(t.slots)*6 {
+		t.grow(t.count*2 + 16)
+	}
+	h := txnRebaseInFlightHash(colName, docKey)
+	mask := uint64(len(t.slots) - 1)
+	pos := h & mask
+	for {
+		sl := &t.slots[pos]
+		if sl.entry == nil {
+			sl.hash = h
+			sl.colName = colName
+			if len(docKey) <= len(sl.smallKey) {
+				sl.docLen = uint16(len(docKey))
+				copy(sl.smallKey[:], docKey)
+				sl.bigKey = ""
+			} else {
+				sl.docLen = 0xFFFF
+				sl.bigKey = strings.Clone(docKey)
+			}
+			sl.entry = acquireTxnRebaseInFlightEntry()
+			t.count++
+			return false
+		}
+		if sl.matches(h, colName, docKey) {
+			sl.entry.refs++
+			return true
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *txnRebaseInFlightTable) decOrDelete(colName, docKey string) *txnRebaseInFlightEntry {
+	if t.count == 0 {
+		return nil
+	}
+	h := txnRebaseInFlightHash(colName, docKey)
+	mask := uint64(len(t.slots) - 1)
+	pos := h & mask
+	for {
+		sl := &t.slots[pos]
+		if sl.entry == nil {
+			return nil
+		}
+		if sl.matches(h, colName, docKey) {
+			entry := sl.entry
+			entry.refs--
+			if entry.refs > 0 {
+				return nil
+			}
+			entry.slot.close()
+			t.count--
+			// Backward-shift deletion preserves probe chains with zero tombstones.
+			hole := pos
+			cur := (hole + 1) & mask
+			for {
+				csl := &t.slots[cur]
+				if csl.entry == nil {
+					t.slots[hole] = txnRebaseInFlightSlot{}
+					return entry
+				}
+				ideal := csl.hash & mask
+				if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
+					t.slots[hole] = *csl
+					hole = cur
+				}
+				cur = (cur + 1) & mask
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *txnRebaseInFlightTable) resetEmpty() {
+	if t.count != 0 {
+		return
+	}
+	if len(t.slots) > 2048 {
+		t.slots = nil
+	} else if len(t.slots) > 0 {
+		clear(t.slots)
+	}
+}
+
 type txnKeyVerShard struct {
 	mu                    sync.Mutex
 	keyVerByCol           map[string]txnKeyVerColEntry
@@ -383,8 +704,10 @@ type txnKeyVerShard struct {
 	freeKeyVerSlots       []uint32
 	keySlab               []byte
 	keySlabOff            int
-	inFlight              map[txnKeyID]*txnInFlightSlot
-	inFlightRebase        map[txnKeyID]*txnRebaseInFlightEntry
+	inFlight              txnInFlightTable
+	inFlightRebase        txnRebaseInFlightTable
+	changeSeq             uint64
+	changeSeqAtomic       atomic.Uint64
 	pruneAt               int
 	peakEntries           int
 	inFlightPeak          int
@@ -395,6 +718,11 @@ type txnKeyVerShard struct {
 	pruneScannedSeqAtomic atomic.Uint64
 	pruneEmptyScans       uint8
 	_                     [64]byte // cache-line padding to prevent false sharing across shards
+}
+
+func (s *txnKeyVerShard) bumpChangeSeqLocked() {
+	s.changeSeq++
+	s.changeSeqAtomic.Store(s.changeSeq)
 }
 
 func (s *txnKeyVerShard) keyVerMapLocked(colName string) map[string]uint32 {
@@ -480,7 +808,9 @@ func (s *txnKeyVerShard) resetEmptyKeyVerBackingLocked() {
 	s.entryCount = 0
 	s.hotCol = ""
 	s.hotMap = nil
-	s.keySlab = nil
+	if cap(s.keySlab) > txnKeyVerShardKeySlabChunkBytes {
+		s.keySlab = nil
+	}
 	s.keySlabOff = 0
 	if cap(s.keyVers) > txnKeyVerShardMaxEntries {
 		s.keyVers = nil
@@ -796,7 +1126,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 					}
 				}
 			}
-		} else if s.entryCount == 0 && (s.minVer != 0 || s.keySlab != nil || len(s.keyVers) > 0 || len(s.keyVerByCol) > 0 || s.hotMap != nil) {
+		} else if s.entryCount == 0 && (s.minVer != 0 || s.keySlabOff > 0 || len(s.keyVers) > 0 || len(s.keyVerByCol) > 0 || s.hotMap != nil) {
 			s.resetEmptyKeyVerBackingLocked()
 			if s.peakEntries > txnKeyVerShardMaxEntries || len(s.keyVerByCol) > 0 {
 				s.keyVerByCol = nil
@@ -897,6 +1227,7 @@ func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, 
 	}
 	if evictSeq > s.evictedSeq {
 		s.evictedSeq = evictSeq
+		s.bumpChangeSeqLocked()
 	}
 	cs.recordEvictedSeq(evictSeq)
 	s.pruneAt = txnKeyVerShardMaxEntries
@@ -983,20 +1314,21 @@ func (cs *txnCommitShardTable) reset() {
 		if cleared > 0 {
 			cs.totalKeyVer.Add(-int64(cleared))
 		}
-		if len(s.inFlight) == 0 && s.inFlightPeak > txnKeyVerShardMaxEntries {
-			s.inFlight = nil
+		if s.inFlight.len() == 0 && s.inFlightPeak > txnKeyVerShardMaxEntries {
+			s.inFlight.resetEmpty(true)
 			s.inFlightPeak = 0
+		} else {
+			s.inFlight.resetEmpty(false)
 		}
-		if len(s.inFlightRebase) == 0 {
-			s.inFlightRebase = nil
-		}
+		s.inFlightRebase.resetEmpty()
+		s.bumpChangeSeqLocked()
 		s.peakEntries = 0
 		s.evictedSeq = 0
 		s.pruneAt = 0
 		s.setMinVerLocked(0)
 		s.setPruneScannedSeqLocked(0)
 		s.pruneEmptyScans = 0
-		if len(s.inFlight) > 0 || len(s.inFlightRebase) > 0 || s.inFlightPeak > txnKeyVerShardMaxEntries {
+		if s.inFlight.len() > 0 || s.inFlightRebase.len() > 0 || s.inFlightPeak > txnKeyVerShardMaxEntries {
 			stillDirty |= uint64(1) << uint(idx)
 		}
 		s.mu.Unlock()
@@ -9227,35 +9559,35 @@ func (tx *Transaction) resolveRebaseWriteAtCommitLocked(st *txnCollectionState, 
 	return out, false, nil
 }
 
-func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLocked(s *txnKeyVerShard, colName, docKey string, baseSeq uint64, isRebase, allowRebaseShare bool, rebaseWaitCh *<-chan struct{}) (wait bool, err error) {
+func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLocked(s *txnKeyVerShard, colName, docKey string, baseSeq uint64, isRebase, allowRebaseShare bool, rebaseWaitCh *<-chan struct{}) (wait bool, hasInFlightRebase bool, err error) {
 	if !isRebase && tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
-		return false, ErrTxnConflict
+		return false, false, ErrTxnConflict
 	}
-	k := txnKeyID{collection: colName, docID: docKey}
-	if s.inFlight != nil {
-		if slot := s.inFlight[k]; slot != nil {
+	if s.inFlight.len() > 0 {
+		if slot := s.inFlight.get(colName, docKey); slot != nil {
 			if !isRebase || rebaseWaitCh == nil {
-				return false, ErrTxnConflict
+				return false, false, ErrTxnConflict
 			}
 			*rebaseWaitCh = slot.waitCh()
-			return true, nil
+			return true, false, nil
 		}
 	}
-	if s.inFlightRebase != nil {
-		if entry := s.inFlightRebase[k]; entry != nil && entry.refs > 0 {
+	if s.inFlightRebase.len() > 0 {
+		if entry := s.inFlightRebase.get(colName, docKey); entry != nil && entry.refs > 0 {
 			if !isRebase {
-				return false, ErrTxnConflict
+				return false, true, ErrTxnConflict
 			}
 			if !allowRebaseShare {
 				if rebaseWaitCh == nil {
-					return false, ErrTxnConflict
+					return false, true, ErrTxnConflict
 				}
 				*rebaseWaitCh = entry.slot.waitCh()
-				return true, nil
+				return true, true, nil
 			}
+			return false, true, nil
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
 
 func (tx *Transaction) canUseRebaseCommitLockLocked(colName string, st *txnCollectionState) bool {
@@ -11815,17 +12147,16 @@ func (tx *Transaction) checkKeyVersionConflictOrWaitFast(colName, docKey string,
 		return false, nil
 	}
 	tx.manager.txnCommitMu.RLock()
-	k := txnKeyID{collection: colName, docID: docKey}
 	s := &cs.shards[txnKeyShardIndex(colName, docKey)]
 	s.mu.Lock()
 	conflict = tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq)
-	if s.inFlight != nil {
-		if slot := s.inFlight[k]; slot != nil {
+	if s.inFlight.len() > 0 {
+		if slot := s.inFlight.get(colName, docKey); slot != nil {
 			waitCh = slot.waitCh()
 		}
 	}
-	if waitCh == nil && s.inFlightRebase != nil {
-		if entry := s.inFlightRebase[k]; entry != nil && entry.refs > 0 {
+	if waitCh == nil && s.inFlightRebase.len() > 0 {
+		if entry := s.inFlightRebase.get(colName, docKey); entry != nil && entry.refs > 0 {
 			waitCh = entry.slot.waitCh()
 		}
 	}
@@ -12080,6 +12411,9 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 		})
 		return true
 	})
+	for m := heldShardMask; m != 0; m &= m - 1 {
+		cs.shards[bits.TrailingZeros64(m)].bumpChangeSeqLocked()
+	}
 }
 
 func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable, newSeq uint64) {
@@ -12367,6 +12701,8 @@ type txnNativeCommitPrep struct {
 	hookDirtyRebaseKeys  map[txnKeyID]struct{}
 	hookShardStart       [txnKeyVerShards]int
 	hookShardEnd         [txnKeyVerShards]int
+	hookShardChangeSeq   [txnKeyVerShards]uint64
+	hookSeenInStep1Mask  uint64
 	hookReservedKeys     []txnKeyID // retained for collections/w20_txn_commit_pools_test.go; unused by commitNativeLocked
 	hookRebaseKeys       []txnKeyID // retained alongside hookReservedKeys; unused by commitNativeLocked
 	hookReservedCols     []string
@@ -12451,6 +12787,8 @@ func (p *txnNativeCommitPrep) resetHookState() {
 	}
 	clear(p.hookShardStart[:])
 	clear(p.hookShardEnd[:])
+	clear(p.hookShardChangeSeq[:])
+	p.hookSeenInStep1Mask = 0
 	clear(p.hookReservedKeysBuf[:])
 	clear(p.hookRebaseKeysBuf[:])
 	clear(p.hookReservedColsBuf[:])
@@ -12562,21 +12900,16 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 				if recordKeys {
 					tx.recordCommittedKeyInLockedShardFast(cs, s, idx, uint64(1)<<uint(idx), op.colName, op.docKey, newSeq, &minSeq, &crossScannedMask, &cachedCol, &cachedMap, &preReserved)
 				}
-				k := txnKeyID{collection: op.colName, docID: op.docKey}
 				if op.allowRebaseShare {
-					if s.inFlightRebase != nil {
-						if entry := s.inFlightRebase[k]; entry != nil {
-							entry.refs--
-							if entry.refs <= 0 {
-								delete(s.inFlightRebase, k)
-								entry.slot.close()
-								toReleaseRebase = append(toReleaseRebase, entry)
-							}
-						}
+					if entry := s.inFlightRebase.decOrDelete(op.colName, op.docKey); entry != nil {
+						toReleaseRebase = append(toReleaseRebase, entry)
 					}
-				} else if s.inFlight != nil {
-					delete(s.inFlight, k)
+				} else {
+					s.inFlight.del(op.colName, op.docKey)
 				}
+			}
+			if recordKeys {
+				s.bumpChangeSeqLocked()
 			}
 			s.mu.Unlock()
 		}
@@ -13305,13 +13638,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			s.mu.Lock()
 			for i := range ops {
 				op := &ops[i]
-				if wait, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, op.colName, op.docKey, op.baseSeq, op.isRebase, op.allowRebaseShare, rebaseWaitCh); wait || err != nil {
+				wait, hasInFlightRebase, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, op.colName, op.docKey, op.baseSeq, op.isRebase, op.allowRebaseShare, rebaseWaitCh)
+				if wait || err != nil {
 					waitFlag = wait
 					conflictErr = err
 					break
 				}
-				if op.isRebase && (tx.checkKeyVersionConflictShardLocked(s, op.colName, op.docKey, op.baseSeq) ||
-					(op.isWrite && s.inFlightRebase != nil && s.inFlightRebase[txnKeyID{collection: op.colName, docID: op.docKey}] != nil)) {
+				if op.isRebase && ((op.isWrite && hasInFlightRebase) || tx.checkKeyVersionConflictShardLocked(s, op.colName, op.docKey, op.baseSeq)) {
 					ensureDirtyRebaseKeys()[txnKeyID{collection: op.colName, docID: op.docKey}] = struct{}{}
 				}
 			}
@@ -13321,44 +13654,35 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			}
 			if concurrentNative {
 				bit := uint64(1) << uint(idx)
+				bumpedExistingRebase := false
 				for i := range ops {
 					op := &ops[i]
 					if !op.isWrite {
 						continue
 					}
-					k := txnKeyID{collection: op.colName, docID: op.docKey}
 					if op.allowRebaseShare {
 						rebaseShardMask |= bit
 						reservedMask |= bit
-						if s.inFlightRebase == nil {
-							s.inFlightRebase = make(map[txnKeyID]*txnRebaseInFlightEntry, 8)
-						}
-						if entry := s.inFlightRebase[k]; entry != nil {
-							entry.refs++
-						} else {
-							// Shared in-flight map entries can outlive the inserting
-							// transaction (refs 2 -> 1), so intern docID into the
-							// shard's append-only keySlab (never overwritten once
-							// allocated) to keep the map key immutable off any pooled
-							// txnStagedTable/docClone buffer.
-							ownedKey := txnKeyID{collection: op.colName, docID: s.internDocIDLocked(op.docKey)}
-							s.inFlightRebase[ownedKey] = acquireTxnRebaseInFlightEntry()
+						if s.inFlightRebase.incOrInsert(op.colName, op.docKey) {
+							bumpedExistingRebase = true
 						}
 						cs.markShardDirty(idx)
 					} else {
 						writeShardMask |= bit
 						reservedMask |= bit
-						if s.inFlight == nil {
-							s.inFlight = make(map[txnKeyID]*txnInFlightSlot, 16)
-						}
-						s.inFlight[k] = prep.hookInFlightSlot
-						if n := len(s.inFlight); n > s.inFlightPeak {
+						s.inFlight.set(op.colName, op.docKey, prep.hookInFlightSlot)
+						if n := s.inFlight.len(); n > s.inFlightPeak {
 							s.inFlightPeak = n
 						}
 						cs.markShardDirty(idx)
 					}
 				}
+				if bumpedExistingRebase {
+					s.bumpChangeSeqLocked()
+				}
 			}
+			prep.hookShardChangeSeq[idx] = s.changeSeq
+			prep.hookSeenInStep1Mask |= uint64(1) << uint(idx)
 			s.mu.Unlock()
 		}
 
@@ -13375,20 +13699,12 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 						if !op.isWrite {
 							continue
 						}
-						k := txnKeyID{collection: op.colName, docID: op.docKey}
 						if op.allowRebaseShare {
-							if us.inFlightRebase != nil {
-								if entry := us.inFlightRebase[k]; entry != nil {
-									entry.refs--
-									if entry.refs <= 0 {
-										delete(us.inFlightRebase, k)
-										entry.slot.close()
-										toReleaseRebase = append(toReleaseRebase, entry)
-									}
-								}
+							if entry := us.inFlightRebase.decOrDelete(op.colName, op.docKey); entry != nil {
+								toReleaseRebase = append(toReleaseRebase, entry)
 							}
-						} else if us.inFlight != nil {
-							delete(us.inFlight, k)
+						} else {
+							us.inFlight.del(op.colName, op.docKey)
 						}
 					}
 					us.mu.Unlock()
@@ -13524,14 +13840,14 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 						recheckErr = ErrTxnConflict
 						return false
 					}
-					if s.inFlight != nil {
-						if _, busy := s.inFlight[txnKeyID{collection: colName, docID: docKey}]; busy {
+					if s.inFlight.len() > 0 {
+						if s.inFlight.get(colName, docKey) != nil {
 							recheckErr = ErrTxnConflict
 							return false
 						}
 					}
-					if s.inFlightRebase != nil {
-						if entry := s.inFlightRebase[txnKeyID{collection: colName, docID: docKey}]; entry != nil && entry.refs > 0 {
+					if s.inFlightRebase.len() > 0 {
+						if entry := s.inFlightRebase.get(colName, docKey); entry != nil && entry.refs > 0 {
 							recheckErr = ErrTxnConflict
 							return false
 						}
@@ -13645,6 +13961,10 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			var recheckMask uint64
 			for mask := prep.hookRebaseShardMask; mask != 0; mask &= mask - 1 {
 				idx := bits.TrailingZeros64(mask)
+				if (prep.hookSeenInStep1Mask&(uint64(1)<<uint(idx))) != 0 &&
+					cs.shards[idx].changeSeqAtomic.Load() == prep.hookShardChangeSeq[idx] {
+					continue
+				}
 				ops := prep.hookShardOps[prep.hookShardStart[idx]:prep.hookShardEnd[idx]]
 				for i := range ops {
 					op := &ops[i]
@@ -13676,8 +13996,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 							continue
 						}
 						conflict := tx.checkKeyVersionConflictShardLocked(s, colName, op.docKey, op.baseSeq)
-						if !conflict && s.inFlightRebase != nil {
-							if entry := s.inFlightRebase[rk]; entry != nil && entry.refs > 1 {
+						if !conflict && s.inFlightRebase.len() > 0 {
+							if entry := s.inFlightRebase.get(colName, op.docKey); entry != nil && entry.refs > 1 {
 								conflict = true
 							}
 						}

@@ -635,19 +635,18 @@ func TestW35_StaggeredShardTraversalAndInFlightRebaseInternRace(t *testing.T) {
 	srcBuf := []byte("doc-intern-short-key")
 	srcKey := unsafe.String(unsafe.SliceData(srcBuf), len(srcBuf))
 	interned := s.internDocIDLocked(srcKey)
-	s.inFlightRebase = map[txnKeyID]*txnRebaseInFlightEntry{
-		{collection: colName, docID: interned}: acquireTxnRebaseInFlightEntry(),
-	}
+	s.inFlightRebase.incOrInsert(colName, interned)
 	// Simulate pooled txnStagedTable reset overwriting caller keyArena bytes.
 	copy(srcBuf, "XXXXXXXXXXXXXXXXXXXX")
 	s.resetEmptyKeyVerBackingLocked()
-	entry := s.inFlightRebase[txnKeyID{collection: colName, docID: "doc-intern-short-key"}]
+	entry := s.inFlightRebase.get(colName, "doc-intern-short-key")
 	if entry == nil {
 		s.mu.Unlock()
 		t.Fatal("inFlightRebase interned key was corrupted by caller mutation or resetEmptyKeyVerBackingLocked")
 	}
-	releaseTxnRebaseInFlightEntry(entry)
-	delete(s.inFlightRebase, txnKeyID{collection: colName, docID: "doc-intern-short-key"})
+	if popped := s.inFlightRebase.decOrDelete(colName, "doc-intern-short-key"); popped != nil {
+		releaseTxnRebaseInFlightEntry(popped)
+	}
 
 	// Long key (> txnKeyVerShardKeySlabMaxKeySize) falls back to strings.Clone.
 	longSrc := bytes.Repeat([]byte("a"), txnKeyVerShardKeySlabMaxKeySize+17)

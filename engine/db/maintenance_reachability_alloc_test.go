@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -606,7 +607,8 @@ func buildReachabilityGroupedFrameDB(tb testing.TB, outerLeaves, summaryFreeOute
 
 	// Interleave keys by subindex so scan order visits subindex 0 of every frame
 	// before subindexes 1..k-1. Forcing overflow at maxDirectGroupedFrames=2
-	// spills frames 0..1 and revisits those exact frames after overflow.
+	// keeps frames 0..1 in place inside directGroupedFrames and revisits those
+	// exact frames after overflow.
 	segPtrs := make([][]page.ValuePtr, numSegs)
 	valPrefix := bytes.Repeat([]byte("reach-grouped-val-"), 8)
 	for s := 0; s < numSegs; s++ {
@@ -746,8 +748,9 @@ func TestMaintenanceReachabilityScan_DirectGroupedFrameDedupeAndOverflowParity(t
 			}
 
 			// (c) Forced overflow mid-scan (maxDirectGroupedFrames=2): frames 0..1
-			// are recorded in directGroupedFrames, frame 2 spills them to
-			// directGroupedRecordStarts, and frames 0..1 are revisited after overflow.
+			// stay in place inside directGroupedFrames without spilling, post-overflow
+			// new frames are recorded in key-only directGroupedRecordStarts, and
+			// both pre-overflow and post-overflow frames are revisited cleanly.
 			resOverflow, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
 				Collectors:                collectors,
 				CollectGroupedFrameCounts: true,
@@ -759,6 +762,22 @@ func TestMaintenanceReachabilityScan_DirectGroupedFrameDedupeAndOverflowParity(t
 			if resOverflow.valueLogGroupedFramesComplete || resOverflow.valueLogGroupedFrames != nil {
 				t.Fatalf("forced overflow should clear grouped frames: complete=%v len=%d",
 					resOverflow.valueLogGroupedFramesComplete, len(resOverflow.valueLogGroupedFrames))
+			}
+
+			// (c2) Forced liveRefs overflow mid-scan (maxDirectGroupedFrameLiveRefs=1):
+			// revisiting frame 0 at subindex 1 trips the liveRefs overflow guard
+			// in place inside directGroupedFrames without spilling.
+			resLiveRefsOverflow, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+				Collectors:                    collectors,
+				CollectGroupedFrameCounts:     true,
+				maxDirectGroupedFrameLiveRefs: 1,
+			})
+			if err != nil {
+				t.Fatalf("forced liveRefs overflow scan: %v", err)
+			}
+			if resLiveRefsOverflow.valueLogGroupedFramesComplete || resLiveRefsOverflow.valueLogGroupedFrames != nil {
+				t.Fatalf("forced liveRefs overflow should clear grouped frames: complete=%v len=%d",
+					resLiveRefsOverflow.valueLogGroupedFramesComplete, len(resLiveRefsOverflow.valueLogGroupedFrames))
 			}
 
 			// (d) Memoized baseline parity.
@@ -776,6 +795,7 @@ func TestMaintenanceReachabilityScan_DirectGroupedFrameDedupeAndOverflowParity(t
 			}{
 				{label: "CollectGroupedFrameCounts=false", res: resNoGrouped},
 				{label: "ForcedOverflow(max=2)", res: resOverflow},
+				{label: "ForcedLiveRefsOverflow(maxLiveRefs=1)", res: resLiveRefsOverflow},
 			} {
 				if !reflect.DeepEqual(cmp.res.valueLogLiveBytesBySegment, resGrouped.valueLogLiveBytesBySegment) {
 					t.Fatalf("%s liveBytes=%v want %v", cmp.label, cmp.res.valueLogLiveBytesBySegment, resGrouped.valueLogLiveBytesBySegment)
@@ -860,6 +880,551 @@ func BenchmarkMaintenanceReachabilityScan_GroupedFrameCountsAndSeqReader(b *test
 		}
 		if res.nestedValuePointers != totalKeys || !res.valueLogGroupedFramesComplete {
 			b.Fatalf("nested=%d complete=%v", res.nestedValuePointers, res.valueLogGroupedFramesComplete)
+		}
+	}
+}
+
+func TestMaintenanceReachabilityScan_DirectGroupedFrameMixedFileIDsAndPoolInvariants(t *testing.T) {
+	t.Run("MixedOrdinaryAndNonOrdinaryFileIDsOverflowParity", func(t *testing.T) {
+		reachabilityGroupedFrameMapPool.drain()
+		reachabilityGroupedStartMapPool.drain()
+		defer reachabilityGroupedFrameMapPool.drain()
+		defer reachabilityGroupedStartMapPool.drain()
+
+		const (
+			framesPerSeg = 6
+			k            = 4
+		)
+		dir := t.TempDir()
+		d, err := Open(Options{
+			Dir:                        dir,
+			Durability:                 DurabilityWALOffRelaxed,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: false,
+			LeafPrefixCompression:      true,
+			IndexColumnarLeaves:        true,
+			IndexPackedValuePtr:        true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		valPrefix := bytes.Repeat([]byte("reach-mixed-val-"), 8)
+		// 2 ordinary segments (lane 0) + 1 non-ordinary segment (rewriteLeafLogLaneID).
+		segSpecs := []struct {
+			lane uint32
+			seq  uint32
+		}{
+			{lane: 0, seq: 1},
+			{lane: 0, seq: 2},
+			{lane: rewriteLeafLogLaneID, seq: 100},
+		}
+		segPtrs := make([][]page.ValuePtr, len(segSpecs))
+		for s, spec := range segSpecs {
+			segPtrs[s] = appendGroupedFramePointersInNewSegment(t, dir, spec.lane, spec.seq, uint64(s+1)*1_000_000, framesPerSeg, k, func(frame, sub int) []byte {
+				return fmt.Appendf(nil, "%s-s%d-f%04d-i%d", valPrefix, s, frame, sub)
+			})
+		}
+		ordinaryFID0 := segPtrs[0][0].FileID
+		ordinaryFID1 := segPtrs[1][0].FileID
+		nonOrdinaryFID := segPtrs[2][0].FileID
+		if !isOrdinaryValueLogFileID(ordinaryFID0) || !isOrdinaryValueLogFileID(ordinaryFID1) || isOrdinaryValueLogFileID(nonOrdinaryFID) {
+			t.Fatalf("unexpected FileID classification: ord0=%d ord1=%d nonOrd=%d", ordinaryFID0, ordinaryFID1, nonOrdinaryFID)
+		}
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+
+		mt, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+		if err != nil {
+			t.Fatalf("new memtable: %v", err)
+		}
+		keyIdx := 0
+		for sub := 0; sub < k; sub++ {
+			for f := 0; f < framesPerSeg; f++ {
+				for s := range segSpecs {
+					ptr := segPtrs[s][f*k+sub]
+					key := []byte(fmt.Sprintf("k/%02d/%08d", sub, keyIdx))
+					mt.SetEntry(key, nil, ptr, node.FlagPointer)
+					keyIdx++
+				}
+			}
+		}
+		mt.Freeze()
+
+		_, rootIDs, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{{
+			BaseRoot:      0,
+			Iter:          mt.NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStoragePagerLeaves,
+		}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			sysMT, sysErr := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+			if sysErr != nil {
+				return nil, sysErr
+			}
+			sysMT.Set([]byte("collections/root/reach_mixed/primary"), encodeMaintenanceRootID(rootIDs[0]))
+			sysMT.Freeze()
+			return sysMT.NewIterator(nil, nil), nil
+		})
+		if err != nil || len(rootIDs) != 1 || rootIDs[0] == 0 {
+			t.Fatalf("PublishOrderedRootGroupWithSystemBuilder rootIDs=%v err=%v", rootIDs, err)
+		}
+
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+		defer func() { _ = snap.Close() }()
+
+		ctx := context.Background()
+		collectors := maintenanceReachabilityValueLogRefCounts | maintenanceReachabilityValueLogLiveBytes
+
+		resGrouped, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+			Collectors:                collectors,
+			CollectGroupedFrameCounts: true,
+		})
+		if err != nil {
+			t.Fatalf("grouped scan: %v", err)
+		}
+		if !resGrouped.valueLogGroupedFramesComplete {
+			t.Fatal("expected valueLogGroupedFramesComplete=true")
+		}
+		if len(resGrouped.valueLogGroupedFrames) != 2 {
+			t.Fatalf("valueLogGroupedFrames segs=%d want 2 ordinary segments", len(resGrouped.valueLogGroupedFrames))
+		}
+		if _, hasNonOrd := resGrouped.valueLogGroupedFrames[nonOrdinaryFID]; hasNonOrd {
+			t.Fatalf("non-ordinary fileID %d should not appear in valueLogGroupedFrames", nonOrdinaryFID)
+		}
+		// Published ordinary maps must NOT enter the frame pool, while the
+		// non-ordinary segment's start map MUST be recycled into the start pool.
+		if fMaps, fEntries := reachabilityGroupedFrameMapPool.stats(); fMaps != 0 || fEntries != 0 {
+			t.Fatalf("published scan recycled frame maps: maps=%d entries=%d want 0, 0", fMaps, fEntries)
+		}
+		if sMaps, sEntries := reachabilityGroupedStartMapPool.stats(); sMaps != 1 || sEntries != reachabilityGroupedMapInitCap {
+			t.Fatalf("mixed scan start pool stats=(%d,%d) want (1,%d)", sMaps, sEntries, reachabilityGroupedMapInitCap)
+		}
+
+		// Snapshot published valueLogGroupedFrames and verify subsequent
+		// overflowing/no-grouped scans never clear or mutate published maps.
+		wantPublished := make(map[uint32]map[uint64]valueLogGroupedFrameLive, len(resGrouped.valueLogGroupedFrames))
+		for fid, seg := range resGrouped.valueLogGroupedFrames {
+			cp := make(map[uint64]valueLogGroupedFrameLive, len(seg))
+			for off, fr := range seg {
+				cp[off] = fr
+			}
+			wantPublished[fid] = cp
+		}
+
+		resMaxFrames, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+			Collectors:                collectors,
+			CollectGroupedFrameCounts: true,
+			maxDirectGroupedFrames:    2,
+		})
+		if err != nil {
+			t.Fatalf("maxDirectGroupedFrames overflow scan: %v", err)
+		}
+		if resMaxFrames.valueLogGroupedFramesComplete || resMaxFrames.valueLogGroupedFrames != nil {
+			t.Fatalf("overflow scan leaked grouped frames: complete=%v len=%d",
+				resMaxFrames.valueLogGroupedFramesComplete, len(resMaxFrames.valueLogGroupedFrames))
+		}
+		if fMaps, fEntries := reachabilityGroupedFrameMapPool.stats(); fMaps != 2 || fEntries != 2*reachabilityGroupedMapInitCap {
+			t.Fatalf("overflow scan frame pool stats=(%d,%d) want (2,%d)", fMaps, fEntries, 2*reachabilityGroupedMapInitCap)
+		}
+		if sMaps, sEntries := reachabilityGroupedStartMapPool.stats(); sMaps != 3 || sEntries != 3*reachabilityGroupedMapInitCap {
+			t.Fatalf("overflow scan start pool stats=(%d,%d) want (3,%d)", sMaps, sEntries, 3*reachabilityGroupedMapInitCap)
+		}
+
+		resLiveRefs, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+			Collectors:                    collectors,
+			CollectGroupedFrameCounts:     true,
+			maxDirectGroupedFrameLiveRefs: 1,
+		})
+		if err != nil {
+			t.Fatalf("maxDirectGroupedFrameLiveRefs overflow scan: %v", err)
+		}
+		if resLiveRefs.valueLogGroupedFramesComplete || resLiveRefs.valueLogGroupedFrames != nil {
+			t.Fatalf("liveRefs overflow scan leaked grouped frames: complete=%v len=%d",
+				resLiveRefs.valueLogGroupedFramesComplete, len(resLiveRefs.valueLogGroupedFrames))
+		}
+
+		resNoGrouped, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+			Collectors:                collectors,
+			CollectGroupedFrameCounts: false,
+		})
+		if err != nil {
+			t.Fatalf("CollectGroupedFrameCounts=false scan: %v", err)
+		}
+		if sMaps, sEntries := reachabilityGroupedStartMapPool.stats(); sMaps != 3 || sEntries != 3*reachabilityGroupedMapInitCap {
+			t.Fatalf("no-grouped scan start pool stats=(%d,%d) want (3,%d)", sMaps, sEntries, 3*reachabilityGroupedMapInitCap)
+		}
+
+		resMemo, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+			Collectors:          collectors,
+			disableStreamDirect: true,
+		})
+		if err != nil {
+			t.Fatalf("memo scan: %v", err)
+		}
+
+		// Verify published map from resGrouped is still 100% intact.
+		if !reflect.DeepEqual(resGrouped.valueLogGroupedFrames, wantPublished) {
+			t.Fatalf("published valueLogGroupedFrames was mutated after subsequent scans: got=%v want=%v",
+				resGrouped.valueLogGroupedFrames, wantPublished)
+		}
+
+		for _, cmp := range []struct {
+			label string
+			res   maintenanceReachabilityResult
+		}{
+			{label: "maxDirectGroupedFrames=2", res: resMaxFrames},
+			{label: "maxDirectGroupedFrameLiveRefs=1", res: resLiveRefs},
+			{label: "CollectGroupedFrameCounts=false", res: resNoGrouped},
+		} {
+			if !reflect.DeepEqual(cmp.res.valueLogLiveBytesBySegment, resGrouped.valueLogLiveBytesBySegment) {
+				t.Fatalf("%s liveBytes=%v want %v", cmp.label, cmp.res.valueLogLiveBytesBySegment, resGrouped.valueLogLiveBytesBySegment)
+			}
+			if !reflect.DeepEqual(cmp.res.valueLogLiveRecordsBySegment, resGrouped.valueLogLiveRecordsBySegment) {
+				t.Fatalf("%s liveRecords=%v want %v", cmp.label, cmp.res.valueLogLiveRecordsBySegment, resGrouped.valueLogLiveRecordsBySegment)
+			}
+			if !reflect.DeepEqual(cmp.res.valueLogRefCounts, resGrouped.valueLogRefCounts) {
+				t.Fatalf("%s refCounts=%v want %v", cmp.label, cmp.res.valueLogRefCounts, resGrouped.valueLogRefCounts)
+			}
+			if cmp.res.counters.GroupedRecordDedupeHits != resGrouped.counters.GroupedRecordDedupeHits {
+				t.Fatalf("%s GroupedRecordDedupeHits=%d want %d", cmp.label, cmp.res.counters.GroupedRecordDedupeHits, resGrouped.counters.GroupedRecordDedupeHits)
+			}
+			if cmp.res.recordLengthLookups != resGrouped.recordLengthLookups {
+				t.Fatalf("%s recordLengthLookups=%d want %d", cmp.label, cmp.res.recordLengthLookups, resGrouped.recordLengthLookups)
+			}
+		}
+		if !reflect.DeepEqual(resGrouped.valueLogLiveBytesBySegment, resMemo.valueLogLiveBytesBySegment) {
+			t.Fatalf("grouped liveBytes=%v memo=%v", resGrouped.valueLogLiveBytesBySegment, resMemo.valueLogLiveBytesBySegment)
+		}
+		if !reflect.DeepEqual(resGrouped.valueLogLiveRecordsBySegment, resMemo.valueLogLiveRecordsBySegment) {
+			t.Fatalf("grouped liveRecords=%v memo=%v", resGrouped.valueLogLiveRecordsBySegment, resMemo.valueLogLiveRecordsBySegment)
+		}
+		if !reflect.DeepEqual(resGrouped.valueLogRefCounts, resMemo.valueLogRefCounts) {
+			t.Fatalf("grouped refCounts=%v memo=%v", resGrouped.valueLogRefCounts, resMemo.valueLogRefCounts)
+		}
+	})
+
+	t.Run("PoolHighWaterBoundsAndOversizedDrop", func(t *testing.T) {
+		reachabilityGroupedFrameMapPool.drain()
+		reachabilityGroupedStartMapPool.drain()
+		defer reachabilityGroupedFrameMapPool.drain()
+		defer reachabilityGroupedStartMapPool.drain()
+
+		// Verify highWater preservation across reuse (retained Go buckets after clear).
+		e := reachabilityGroupedFrameMapPool.get()
+		if e.highWater != reachabilityGroupedMapInitCap {
+			t.Fatalf("fresh highWater=%d want %d", e.highWater, reachabilityGroupedMapInitCap)
+		}
+		for i := uint64(0); i < 128; i++ {
+			e.m[i] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 64}
+		}
+		if !reachabilityGroupedFrameMapPool.put(e) {
+			t.Fatal("expected 128-entry frame map to be pooled")
+		}
+		if maps, entries := reachabilityGroupedFrameMapPool.stats(); maps != 1 || entries != 128 {
+			t.Fatalf("after 128-entry put: stats=(%d,%d) want (1,128)", maps, entries)
+		}
+		reused := reachabilityGroupedFrameMapPool.get()
+		if len(reused.m) != 0 || reused.highWater != 128 {
+			t.Fatalf("reused map len=%d highWater=%d want 0, 128", len(reused.m), reused.highWater)
+		}
+		reused.m[1] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 32}
+		reused.m[2] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 32}
+		if !reachabilityGroupedFrameMapPool.put(reused) {
+			t.Fatal("expected reused map to re-enter pool")
+		}
+		if maps, entries := reachabilityGroupedFrameMapPool.stats(); maps != 1 || entries != 128 {
+			t.Fatalf("acquiredHighWater lost across reuse: stats=(%d,%d) want (1,128)", maps, entries)
+		}
+		reachabilityGroupedFrameMapPool.drain()
+
+		// Large pooled maps (>= 1024 high-water) reused at >= 25% utilization
+		// are retained with high-water accounting, while heavily underused
+		// (< 25%) large maps are dropped BEFORE calling clear(m).
+		large := reachabilityGroupedFrameMapPool.get()
+		for i := uint64(0); i < 2048; i++ {
+			large.m[i] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 64}
+		}
+		if !reachabilityGroupedFrameMapPool.put(large) {
+			t.Fatal("expected 2048-entry frame map to be pooled")
+		}
+		if maps, entries := reachabilityGroupedFrameMapPool.stats(); maps != 1 || entries != 2048 {
+			t.Fatalf("after 2048-entry put: stats=(%d,%d) want (1,2048)", maps, entries)
+		}
+		largeReused := reachabilityGroupedFrameMapPool.get()
+		if largeReused.highWater != 2048 || len(largeReused.m) != 0 {
+			t.Fatalf("largeReused highWater=%d len=%d want 2048, 0", largeReused.highWater, len(largeReused.m))
+		}
+		for i := uint64(0); i < 512; i++ { // 512*4 == 2048 (25% utilization) -> retained
+			largeReused.m[i] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 32}
+		}
+		if !reachabilityGroupedFrameMapPool.put(largeReused) {
+			t.Fatal("expected 25%-utilized 2048-entry map to be retained")
+		}
+		if maps, entries := reachabilityGroupedFrameMapPool.stats(); maps != 1 || entries != 2048 {
+			t.Fatalf("after 25%%-utilized put: stats=(%d,%d) want (1,2048)", maps, entries)
+		}
+		largeUnderused := reachabilityGroupedFrameMapPool.get()
+		for i := uint64(0); i < 10; i++ { // 10*4 < 2048 (< 25% utilization) -> dropped before clear
+			largeUnderused.m[i] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: 32}
+		}
+		if reachabilityGroupedFrameMapPool.put(largeUnderused) {
+			t.Fatal("expected heavily underused 2048-entry map (len=10) to be dropped")
+		}
+		if len(largeUnderused.m) != 10 {
+			t.Fatalf("underused large map was cleared before rejection: len=%d want 10", len(largeUnderused.m))
+		}
+		if maps, entries := reachabilityGroupedFrameMapPool.stats(); maps != 0 || entries != 0 {
+			t.Fatalf("after underused drop: stats=(%d,%d) want (0,0)", maps, entries)
+		}
+
+		// Zero/negative highWater on empty map is rejected.
+		if reachabilityGroupedFrameMapPool.put(pooledGroupedFrameMap{m: make(map[uint64]valueLogGroupedFrameLive), highWater: 0}) {
+			t.Fatal("expected zero-highWater empty map to be rejected")
+		}
+
+		// Oversized maps (> maxPerMap) must be rejected BEFORE calling clear(m).
+		oversizedByHW := pooledGroupedFrameMap{
+			m:         map[uint64]valueLogGroupedFrameLive{1: {liveRefs: 1, recordLen: 16}},
+			highWater: maxPooledReachabilityGroupedMapPerMap + 1,
+		}
+		if reachabilityGroupedFrameMapPool.put(oversizedByHW) {
+			t.Fatal("expected oversized highWater map to be dropped")
+		}
+		if len(oversizedByHW.m) != 1 {
+			t.Fatalf("oversized map was cleared before rejection: len=%d want 1", len(oversizedByHW.m))
+		}
+		oversizedStart := make(map[uint64]struct{}, maxPooledReachabilityGroupedMapPerMap+1)
+		for i := uint64(0); i < maxPooledReachabilityGroupedMapPerMap+1; i++ {
+			oversizedStart[i] = struct{}{}
+		}
+		if reachabilityGroupedStartMapPool.put(pooledGroupedStartMap{m: oversizedStart, highWater: reachabilityGroupedMapInitCap}) {
+			t.Fatal("expected oversized len(m) start map to be dropped")
+		}
+		if len(oversizedStart) != maxPooledReachabilityGroupedMapPerMap+1 {
+			t.Fatalf("oversized start map was cleared before rejection: len=%d", len(oversizedStart))
+		}
+
+		// Enforce maxMaps cap (64).
+		entries := make([]pooledGroupedStartMap, maxPooledReachabilityGroupedMapCount+8)
+		for i := range entries {
+			entries[i] = reachabilityGroupedStartMapPool.get()
+		}
+		for i, entry := range entries {
+			accepted := reachabilityGroupedStartMapPool.put(entry)
+			if i < maxPooledReachabilityGroupedMapCount && !accepted {
+				t.Fatalf("put %d within maxMaps should be accepted", i)
+			}
+			if i >= maxPooledReachabilityGroupedMapCount && accepted {
+				t.Fatalf("put %d above maxMaps should be rejected", i)
+			}
+		}
+		if maps, entries := reachabilityGroupedStartMapPool.stats(); maps != maxPooledReachabilityGroupedMapCount || entries != maxPooledReachabilityGroupedMapCount*reachabilityGroupedMapInitCap {
+			t.Fatalf("maxMaps bound stats=(%d,%d) want (%d,%d)",
+				maps, entries, maxPooledReachabilityGroupedMapCount, maxPooledReachabilityGroupedMapCount*reachabilityGroupedMapInitCap)
+		}
+		reachabilityGroupedStartMapPool.drain()
+
+		// Enforce maxTotalEntries cap (131072 = 2 * 65536). Populate 25% of
+		// maxPerMap so entries pass the underused-large-map filter.
+		const minUtilized = maxPooledReachabilityGroupedMapPerMap / 4
+		for i := 0; i < 3; i++ {
+			m := make(map[uint64]struct{}, minUtilized)
+			for j := uint64(0); j < minUtilized; j++ {
+				m[j] = struct{}{}
+			}
+			entry := pooledGroupedStartMap{
+				m:         m,
+				highWater: maxPooledReachabilityGroupedMapPerMap,
+			}
+			accepted := reachabilityGroupedStartMapPool.put(entry)
+			if i < 2 && !accepted {
+				t.Fatalf("put %d of maxPerMap should be accepted", i)
+			}
+			if i >= 2 && accepted {
+				t.Fatalf("put %d of maxPerMap should exceed maxTotalEntries", i)
+			}
+		}
+		if maps, entries := reachabilityGroupedStartMapPool.stats(); maps != 2 || entries != maxPooledReachabilityGroupedMapTotal {
+			t.Fatalf("maxTotalEntries bound stats=(%d,%d) want (2,%d)", maps, entries, maxPooledReachabilityGroupedMapTotal)
+		}
+		reachabilityGroupedStartMapPool.drain()
+
+		// Non-blocking TryLock under lock contention.
+		reachabilityGroupedFrameMapPool.mu.Lock()
+		done := make(chan struct{})
+		go func() {
+			got := reachabilityGroupedFrameMapPool.get()
+			if got.m == nil || got.highWater != reachabilityGroupedMapInitCap {
+				t.Errorf("contended get=%+v", got)
+			}
+			if reachabilityGroupedFrameMapPool.put(got) {
+				t.Errorf("contended put unexpectedly succeeded")
+			}
+			close(done)
+		}()
+		<-done
+		reachabilityGroupedFrameMapPool.mu.Unlock()
+		if maps, entries := reachabilityGroupedFrameMapPool.stats(); maps != 0 || entries != 0 {
+			t.Fatalf("contended pool stats=(%d,%d) want (0,0)", maps, entries)
+		}
+	})
+
+	t.Run("ConcurrentScansRaceFreeAndBounded", func(t *testing.T) {
+		reachabilityGroupedFrameMapPool.drain()
+		reachabilityGroupedStartMapPool.drain()
+		defer reachabilityGroupedFrameMapPool.drain()
+		defer reachabilityGroupedStartMapPool.drain()
+
+		const (
+			numSegs      = 4
+			framesPerSeg = 32
+			k            = 4
+		)
+		d, cleanup := buildReachabilityGroupedFrameDB(t, false, false, numSegs, framesPerSeg, k)
+		defer cleanup()
+
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+		defer func() { _ = snap.Close() }()
+
+		ctx := context.Background()
+		collectors := maintenanceReachabilityValueLogRefCounts | maintenanceReachabilityValueLogLiveBytes
+		baseline, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+			Collectors:                collectors,
+			CollectGroupedFrameCounts: true,
+		})
+		if err != nil {
+			t.Fatalf("baseline scan: %v", err)
+		}
+
+		const workers = 8
+		const iters = 6
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					var opts maintenanceReachabilityScanOptions
+					opts.Collectors = collectors
+					expectPublished := false
+					switch (id + i) % 4 {
+					case 0:
+						opts.CollectGroupedFrameCounts = true
+						expectPublished = true
+					case 1:
+						opts.CollectGroupedFrameCounts = true
+						opts.maxDirectGroupedFrames = 4
+					case 2:
+						opts.CollectGroupedFrameCounts = true
+						opts.maxDirectGroupedFrameLiveRefs = 1
+					case 3:
+						opts.CollectGroupedFrameCounts = false
+					}
+					res, scanErr := d.maintenanceReachabilityScan(ctx, snap, opts)
+					if scanErr != nil {
+						errCh <- scanErr
+						return
+					}
+					if !reflect.DeepEqual(res.valueLogLiveBytesBySegment, baseline.valueLogLiveBytesBySegment) {
+						errCh <- fmt.Errorf("worker %d iter %d liveBytes mismatch", id, i)
+						return
+					}
+					if res.counters.GroupedRecordDedupeHits != baseline.counters.GroupedRecordDedupeHits {
+						errCh <- fmt.Errorf("worker %d iter %d dedupeHits=%d want %d",
+							id, i, res.counters.GroupedRecordDedupeHits, baseline.counters.GroupedRecordDedupeHits)
+						return
+					}
+					if expectPublished {
+						if !res.valueLogGroupedFramesComplete || len(res.valueLogGroupedFrames) != numSegs {
+							errCh <- fmt.Errorf("worker %d iter %d expected published frames", id, i)
+							return
+						}
+						// Verify published map contents remain intact while other
+						// goroutines acquire/release pooled maps concurrently.
+						if !reflect.DeepEqual(res.valueLogGroupedFrames, baseline.valueLogGroupedFrames) {
+							errCh <- fmt.Errorf("worker %d iter %d published frames mismatch", id, i)
+							return
+						}
+					} else if res.valueLogGroupedFramesComplete || res.valueLogGroupedFrames != nil {
+						errCh <- fmt.Errorf("worker %d iter %d unexpected published frames", id, i)
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+		fMaps, fEntries := reachabilityGroupedFrameMapPool.stats()
+		if fMaps < 0 || fMaps > maxPooledReachabilityGroupedMapCount || fEntries < 0 || fEntries > maxPooledReachabilityGroupedMapTotal {
+			t.Fatalf("frame pool out of bounds: maps=%d entries=%d", fMaps, fEntries)
+		}
+		sMaps, sEntries := reachabilityGroupedStartMapPool.stats()
+		if sMaps < 0 || sMaps > maxPooledReachabilityGroupedMapCount || sEntries < 0 || sEntries > maxPooledReachabilityGroupedMapTotal {
+			t.Fatalf("start pool out of bounds: maps=%d entries=%d", sMaps, sEntries)
+		}
+	})
+}
+
+func BenchmarkMaintenanceReachabilityScan_DirectGroupedFrameOverflow(b *testing.B) {
+	// 32,768 pointer-backed keys across 8,192 grouped value-log frames (4 segs x
+	// 2,048 frames x k=4). Setting maxDirectGroupedFrames = totalFrames / 2
+	// triggers overflow mid-scan across all 4 segments, exercising both in-place
+	// overflow dedupe (no spillDirectGroupedFramesToStarts copy) and bounded
+	// grouped-frame map pool recycling across scans.
+	const (
+		numSegs      = 4
+		framesPerSeg = 2048
+		k            = 4
+		totalKeys    = numSegs * framesPerSeg * k
+		totalFrames  = numSegs * framesPerSeg
+	)
+	d, cleanup := buildReachabilityGroupedFrameDB(b, false, false, numSegs, framesPerSeg, k)
+	defer cleanup()
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		b.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+
+	ctx := context.Background()
+	opts := maintenanceReachabilityScanOptions{
+		Collectors:                maintenanceReachabilityValueLogRefCounts | maintenanceReachabilityValueLogLiveBytes,
+		CollectGroupedFrameCounts: true,
+		maxDirectGroupedFrames:    totalFrames / 2,
+	}
+	warm, err := d.maintenanceReachabilityScan(ctx, snap, opts)
+	if err != nil {
+		b.Fatalf("warmup scan: %v", err)
+	}
+	if warm.valuePointerRecords != totalKeys || warm.valueLogGroupedFramesComplete || warm.valueLogGroupedFrames != nil {
+		b.Fatalf("warmup ptrs=%d complete=%v frames=%v want %d false nil",
+			warm.valuePointerRecords, warm.valueLogGroupedFramesComplete, warm.valueLogGroupedFrames != nil, totalKeys)
+	}
+	if warm.counters.GroupedRecordDedupeHits != uint64(totalKeys-totalFrames) {
+		b.Fatalf("warmup GroupedRecordDedupeHits=%d want %d", warm.counters.GroupedRecordDedupeHits, totalKeys-totalFrames)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := d.maintenanceReachabilityScan(ctx, snap, opts)
+		if err != nil {
+			b.Fatalf("maintenanceReachabilityScan: %v", err)
+		}
+		if res.valuePointerRecords != totalKeys || res.valueLogGroupedFramesComplete {
+			b.Fatalf("ptrs=%d complete=%v", res.valuePointerRecords, res.valueLogGroupedFramesComplete)
 		}
 	}
 }

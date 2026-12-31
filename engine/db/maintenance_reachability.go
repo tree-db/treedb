@@ -80,6 +80,9 @@ type maintenanceReachabilityScanOptions struct {
 	// maxDirectGroupedFrames, when > 0, overrides
 	// valueLogSegmentLedgerMaxGroupedFrames for deterministic overflow tests.
 	maxDirectGroupedFrames int
+	// maxDirectGroupedFrameLiveRefs, when > 0, overrides math.MaxUint32 for
+	// deterministic liveRefs-overflow tests.
+	maxDirectGroupedFrameLiveRefs uint32
 	// SkipVerifiedRemoteOuterLeaves skips queuing/reading outer leaves whose
 	// exact LeafLogPtr (fileID, offset, recordLengthHint, subIndex) and
 	// immutable *valuelog.File identity match the recovered durable root's
@@ -637,34 +640,28 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	if maxDirectGroupedFrames <= 0 {
 		maxDirectGroupedFrames = valueLogSegmentLedgerMaxGroupedFrames
 	}
+	maxDirectGroupedFrameLiveRefs := opts.maxDirectGroupedFrameLiveRefs
+	if maxDirectGroupedFrameLiveRefs == 0 {
+		maxDirectGroupedFrameLiveRefs = math.MaxUint32
+	}
 	var directGroupedFrames map[uint32]map[uint64]valueLogGroupedFrameLive
 	var directGroupedFramesTotal int
 	directGroupedFramesOverflow := false
-	spillDirectGroupedFramesToStarts := func() {
-		if !directGroupedFramesOverflow {
-			for fid, seg := range directGroupedFrames {
-				if len(seg) == 0 {
-					continue
-				}
-				if directGroupedRecordStarts == nil {
-					directGroupedRecordStarts = make(map[uint32]map[uint64]struct{}, len(directGroupedFrames))
-				}
-				starts := directGroupedRecordStarts[fid]
-				if starts == nil {
-					starts = make(map[uint64]struct{}, len(seg))
-					directGroupedRecordStarts[fid] = starts
-				}
-				for off := range seg {
-					if off >= 4 {
-						starts[off-4] = struct{}{}
-					}
-				}
+	publishedDirectGroupedFrames := false
+	var acquiredGroupedFrameMaps []pooledGroupedFrameMap
+	var acquiredGroupedStartMaps []pooledGroupedStartMap
+	defer func() {
+		for i := range acquiredGroupedStartMaps {
+			reachabilityGroupedStartMapPool.put(acquiredGroupedStartMaps[i])
+			acquiredGroupedStartMaps[i] = pooledGroupedStartMap{}
+		}
+		if !publishedDirectGroupedFrames {
+			for i := range acquiredGroupedFrameMaps {
+				reachabilityGroupedFrameMapPool.put(acquiredGroupedFrameMaps[i])
+				acquiredGroupedFrameMaps[i] = pooledGroupedFrameMap{}
 			}
 		}
-		directGroupedFramesOverflow = true
-		directGroupedFrames = nil
-		directGroupedFramesTotal = 0
-	}
+	}()
 	recordDirectValueLogPtr := func(ptr page.ValuePtr) error {
 		recordActiveRootSegment(ptr.FileID)
 		result.counters.PointerProjections++
@@ -685,20 +682,33 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			if ptr.Offset < 4 {
 				return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 			}
-			if collectDirectGroupedFrames && !directGroupedFramesOverflow && isOrdinaryValueLogFileID(ptr.FileID) {
-				useGroupedFramesMap = true
+			if collectDirectGroupedFrames && isOrdinaryValueLogFileID(ptr.FileID) {
 				if seg := directGroupedFrames[ptr.FileID]; seg != nil {
 					if fr, ok := seg[ptr.Offset]; ok {
 						result.counters.GroupedRecordDedupeHits++
-						if fr.liveRefs == math.MaxUint32 {
-							spillDirectGroupedFramesToStarts()
-						} else {
-							fr.liveRefs++
-							seg[ptr.Offset] = fr
+						if !directGroupedFramesOverflow {
+							if fr.liveRefs >= maxDirectGroupedFrameLiveRefs {
+								directGroupedFramesOverflow = true
+							} else {
+								fr.liveRefs++
+								seg[ptr.Offset] = fr
+							}
 						}
 						segmentTallies[ptr.FileID] = tally
 						return nil
 					}
+				}
+				if directGroupedFramesOverflow {
+					start := ptr.Offset - 4
+					if starts := directGroupedRecordStarts[ptr.FileID]; starts != nil {
+						if _, ok := starts[start]; ok {
+							result.counters.GroupedRecordDedupeHits++
+							segmentTallies[ptr.FileID] = tally
+							return nil
+						}
+					}
+				} else {
+					useGroupedFramesMap = true
 				}
 			} else {
 				start := ptr.Offset - 4
@@ -721,37 +731,31 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			result.counters.PhysicalBytesRead += valuelog.HeaderSize
 		}
 		if isGrouped {
-			if useGroupedFramesMap {
-				if directGroupedFramesTotal >= maxDirectGroupedFrames {
-					spillDirectGroupedFramesToStarts()
-					if directGroupedRecordStarts == nil {
-						directGroupedRecordStarts = make(map[uint32]map[uint64]struct{}, 4)
-					}
-					starts := directGroupedRecordStarts[ptr.FileID]
-					if starts == nil {
-						starts = make(map[uint64]struct{}, 16)
-						directGroupedRecordStarts[ptr.FileID] = starts
-					}
-					starts[ptr.Offset-4] = struct{}{}
-				} else {
-					if directGroupedFrames == nil {
-						directGroupedFrames = make(map[uint32]map[uint64]valueLogGroupedFrameLive, 4)
-					}
-					seg := directGroupedFrames[ptr.FileID]
-					if seg == nil {
-						seg = make(map[uint64]valueLogGroupedFrameLive, 16)
-						directGroupedFrames[ptr.FileID] = seg
-					}
-					seg[ptr.Offset] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: recordLen}
-					directGroupedFramesTotal++
+			if useGroupedFramesMap && directGroupedFramesTotal < maxDirectGroupedFrames {
+				if directGroupedFrames == nil {
+					directGroupedFrames = make(map[uint32]map[uint64]valueLogGroupedFrameLive, 4)
 				}
+				seg := directGroupedFrames[ptr.FileID]
+				if seg == nil {
+					entry := reachabilityGroupedFrameMapPool.get()
+					acquiredGroupedFrameMaps = append(acquiredGroupedFrameMaps, entry)
+					seg = entry.m
+					directGroupedFrames[ptr.FileID] = seg
+				}
+				seg[ptr.Offset] = valueLogGroupedFrameLive{liveRefs: 1, recordLen: recordLen}
+				directGroupedFramesTotal++
 			} else {
+				if useGroupedFramesMap {
+					directGroupedFramesOverflow = true
+				}
 				if directGroupedRecordStarts == nil {
 					directGroupedRecordStarts = make(map[uint32]map[uint64]struct{}, 4)
 				}
 				starts := directGroupedRecordStarts[ptr.FileID]
 				if starts == nil {
-					starts = make(map[uint64]struct{}, 16)
+					entry := reachabilityGroupedStartMapPool.get()
+					acquiredGroupedStartMaps = append(acquiredGroupedStartMaps, entry)
+					starts = entry.m
 					directGroupedRecordStarts[ptr.FileID] = starts
 				}
 				starts[ptr.Offset-4] = struct{}{}
@@ -2209,6 +2213,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	if collectDirectGroupedFrames && !directGroupedFramesOverflow {
 		result.valueLogGroupedFrames = directGroupedFrames
 		result.valueLogGroupedFramesComplete = true
+		publishedDirectGroupedFrames = true
 	}
 	result.counters.SharedScans = 1
 	runMaintenanceReachabilityScanHook(result)
@@ -2430,6 +2435,119 @@ func drainReachabilitySlicePools() {
 	reachabilityScannedPtrBufPool.drain()
 	reachabilityPendingOuterLeafPool.drain()
 }
+
+const (
+	reachabilityGroupedMapInitCap               = 16
+	reachabilityGroupedMapUnderusedMinHighWater = 1024
+	maxPooledReachabilityGroupedMapPerMap       = 65536
+	maxPooledReachabilityGroupedMapTotal        = 131072
+	maxPooledReachabilityGroupedMapCount        = 64
+)
+
+type pooledReachabilityMap[V any] struct {
+	m         map[uint64]V
+	highWater int
+}
+
+type pooledGroupedFrameMap = pooledReachabilityMap[valueLogGroupedFrameLive]
+type pooledGroupedStartMap = pooledReachabilityMap[struct{}]
+
+// reachabilityGroupedMapPool is a bounded, entry-and-count-capped LIFO pool
+// for transient grouped-frame dedupe maps used during maintenance reachability
+// scans. Tracking each map's entry high-water mark accounts for retained Go
+// map buckets after clear(m).
+type reachabilityGroupedMapPool[V any] struct {
+	mu              sync.Mutex
+	items           []pooledReachabilityMap[V]
+	totalEntries    int
+	maxPerMap       int
+	maxTotalEntries int
+	maxMaps         int
+}
+
+func newReachabilityGroupedMapPool[V any](maxPerMap, maxTotalEntries, maxMaps int) reachabilityGroupedMapPool[V] {
+	return reachabilityGroupedMapPool[V]{
+		maxPerMap:       maxPerMap,
+		maxTotalEntries: maxTotalEntries,
+		maxMaps:         maxMaps,
+	}
+}
+
+func (p *reachabilityGroupedMapPool[V]) get() pooledReachabilityMap[V] {
+	if p.mu.TryLock() {
+		if n := len(p.items); n > 0 {
+			entry := p.items[n-1]
+			p.items[n-1] = pooledReachabilityMap[V]{}
+			p.items = p.items[:n-1]
+			p.totalEntries -= entry.highWater
+			p.mu.Unlock()
+			if entry.highWater < reachabilityGroupedMapInitCap {
+				entry.highWater = reachabilityGroupedMapInitCap
+			}
+			return entry
+		}
+		p.mu.Unlock()
+	}
+	return pooledReachabilityMap[V]{
+		m:         make(map[uint64]V, reachabilityGroupedMapInitCap),
+		highWater: reachabilityGroupedMapInitCap,
+	}
+}
+
+func (p *reachabilityGroupedMapPool[V]) put(entry pooledReachabilityMap[V]) bool {
+	if entry.m == nil {
+		return false
+	}
+	n := len(entry.m)
+	hw := max(entry.highWater, n)
+	if hw <= 0 || hw > p.maxPerMap || (hw >= reachabilityGroupedMapUnderusedMinHighWater && n*4 < hw) {
+		return false
+	}
+	if hw < reachabilityGroupedMapInitCap {
+		hw = reachabilityGroupedMapInitCap
+	}
+	clear(entry.m)
+	entry.highWater = hw
+	if !p.mu.TryLock() {
+		return false
+	}
+	if len(p.items) >= p.maxMaps || p.totalEntries+hw > p.maxTotalEntries {
+		p.mu.Unlock()
+		return false
+	}
+	p.items = append(p.items, entry)
+	p.totalEntries += hw
+	p.mu.Unlock()
+	return true
+}
+
+func (p *reachabilityGroupedMapPool[V]) drain() {
+	p.mu.Lock()
+	clear(p.items)
+	p.items = p.items[:0]
+	p.totalEntries = 0
+	p.mu.Unlock()
+}
+
+func (p *reachabilityGroupedMapPool[V]) stats() (maps int, totalEntries int) {
+	p.mu.Lock()
+	maps = len(p.items)
+	totalEntries = p.totalEntries
+	p.mu.Unlock()
+	return maps, totalEntries
+}
+
+var reachabilityGroupedFrameMapPool = newReachabilityGroupedMapPool[valueLogGroupedFrameLive](
+	maxPooledReachabilityGroupedMapPerMap,
+	maxPooledReachabilityGroupedMapTotal,
+	maxPooledReachabilityGroupedMapCount,
+)
+
+var reachabilityGroupedStartMapPool = newReachabilityGroupedMapPool[struct{}](
+	maxPooledReachabilityGroupedMapPerMap,
+	maxPooledReachabilityGroupedMapTotal,
+	maxPooledReachabilityGroupedMapCount,
+)
 
 const (
 	maxPooledReachabilityWorkerScratchBytes     = page.PageSize

@@ -102,11 +102,22 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 		if err != nil {
 			if nonActive && appliedLSN > 0 && allowRelaxedCoveredNonActiveTails &&
 				(errors.Is(err, commitlog.ErrCorrupt) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, commitlog.ErrCommandWALTerminalTail)) {
+				// Fixed-WAL containers fail upfront inside loadFixedWAL before any
+				// frame is yielded. Inspect all reachable extents (and any
+				// identifiable torn V2 extent header) so a mixed durable+relaxed
+				// fixed WAL, an inconclusive container scan (invalid header or
+				// witness), or any unapplied LSN fails closed rather than being
+				// silently truncated to 0 bytes as pure-relaxed.
+				summary, inspectErr := commitlog.InspectFixedWALLeadingFrames(segment.path, commitlog.EffectiveMaxFrameSize(maxSegmentBytes))
+				if inspectErr != nil || !summary.IsFixed || summary.HasNonRelaxedFrame || summary.Inconclusive || summary.MaxValidLSN > appliedLSN {
+					return nil, nil, err
+				}
 				pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
 					lane:        segment.lane,
 					seq:         segment.seq,
 					path:        segment.path,
 					completeEnd: 0,
+					previousLSN: summary.MaxValidLSN,
 					err:         err,
 				})
 				continue
@@ -178,6 +189,50 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 					if appliedLSN > 0 && allRelaxed && previousLSN <= appliedLSN &&
 						partial.Envelope.DurabilityClass == commitlog.CommandDurabilityRelaxed &&
 						partial.Envelope.LSN <= appliedLSN {
+						if lsnErr := acceptPhysicalLSN(partial.Envelope.LSN); lsnErr != nil {
+							_ = reader.Close()
+							return nil, nil, lsnErr
+						}
+						// Scan remaining frames after the incomplete relaxed frame so a
+						// recoverable covered pure-relaxed segment with intact relaxed
+						// successors is still repaired from start, while any durable,
+						// uncovered, non-monotone, or corrupt successor fails closed.
+						for {
+							nextEnv, nextErr := reader.ReadCommandFrameV2()
+							if errors.Is(nextErr, io.EOF) {
+								break
+							}
+							var nextPartial *commitlog.CommandWALIncompleteFrame
+							if errors.As(nextErr, &nextPartial) {
+								if nextPartial.Envelope.DurabilityClass != commitlog.CommandDurabilityRelaxed ||
+									nextPartial.Envelope.LSN > appliedLSN {
+									_ = reader.Close()
+									return nil, nil, commitlog.ErrCorrupt
+								}
+								if lsnErr := acceptPhysicalLSN(nextPartial.Envelope.LSN); lsnErr != nil {
+									_ = reader.Close()
+									return nil, nil, lsnErr
+								}
+								continue
+							}
+							if nextErr != nil {
+								_ = reader.Close()
+								return nil, nil, commitlog.ErrCorrupt
+							}
+							if nextEnv.DurabilityClass != commitlog.CommandDurabilityRelaxed ||
+								nextEnv.LSN > appliedLSN {
+								_ = reader.Close()
+								return nil, nil, commitlog.ErrCorrupt
+							}
+							if lsnErr := acceptPhysicalLSN(nextEnv.LSN); lsnErr != nil {
+								_ = reader.Close()
+								return nil, nil, lsnErr
+							}
+						}
+						if valErr := commitlog.ValidateNoCurrentIdentityWitnessBeyondLogicalEnd(segment.path); valErr != nil {
+							_ = reader.Close()
+							return nil, nil, valErr
+						}
 						pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
 							lane:        segment.lane,
 							seq:         segment.seq,

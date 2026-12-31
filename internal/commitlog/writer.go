@@ -2043,6 +2043,7 @@ func (w *Writer) tryAppendFixedCommandV2DirectMmap(plan commandFrameV2Encoding) 
 	extentCRC := crc32IEEECombine(crc.Checksum(seg[:segmentHeaderSize]), frameCRC, len(frame))
 
 	binary.LittleEndian.PutUint32(header[72:76], extentCRC)
+	header[fixedWALWitnessFlagsOffset] = fixedWALWitnessFlagAllRelaxed
 	headerCRC := state.extentWitnessHeaderCRC(header)
 	binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 
@@ -2054,7 +2055,7 @@ func (w *Writer) tryAppendFixedCommandV2DirectMmap(plan commandFrameV2Encoding) 
 	footer := image[footerStart:]
 	if state.tailZeroed {
 		copy(footer[:8], fixedWALEndMagic[:])
-		copy(footer[8:76], header[8:76])
+		copy(footer[8:fixedWALWitnessFlagsOffset+1], header[8:fixedWALWitnessFlagsOffset+1])
 	} else {
 		copy(footer, header)
 		copy(footer, fixedWALEndMagic[:])
@@ -2210,6 +2211,7 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 	extentCRC := crc32IEEECombine(crc.Checksum(seg[:segmentHeaderSize]), frameCRC, len(frame))
 
 	binary.LittleEndian.PutUint32(header[72:76], extentCRC)
+	header[fixedWALWitnessFlagsOffset] = fixedWALWitnessFlagAllRelaxed
 	headerCRC := state.extentWitnessHeaderCRC(header)
 	binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 
@@ -2221,7 +2223,7 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 	footer := image[footerStart:]
 	if state.tailZeroed {
 		copy(footer[:8], fixedWALEndMagic[:])
-		copy(footer[8:76], header[8:76])
+		copy(footer[8:fixedWALWitnessFlagsOffset+1], header[8:fixedWALWitnessFlagsOffset+1])
 	} else {
 		copy(footer, header)
 		copy(footer, fixedWALEndMagic[:])

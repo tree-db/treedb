@@ -948,3 +948,449 @@ func TestCloseCommandWALCheckpointPrefixSyncsMixedDurableRelaxedSegment(t *testi
 		t.Fatalf("torn mixed-segment Open error = %v, want WAL corruption error", tornErr)
 	}
 }
+
+func TestReadCommandWALV2PhysicalFramesFixedWALMixedVsPureRelaxed(t *testing.T) {
+	if !commitlog.FixedWALCreationSupported() {
+		t.Skip("fixed-container WAL creation unsupported on this platform")
+	}
+
+	makeEnvelope := func(t *testing.T, dur commitlog.CommandDurabilityClass, fill byte) commitlog.CommandEnvelope {
+		t.Helper()
+		payload, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{
+			{Op: commitlog.RawKVOpSet, Key: []byte("key"), Value: bytes.Repeat([]byte{fill}, 1024)},
+		})
+		if err != nil {
+			t.Fatalf("EncodeRawKVBatchPayload: %v", err)
+		}
+		return commitlog.CommandEnvelope{
+			Version:         commitlog.CommandFrameVersionV2,
+			Kind:            commitlog.CommandKindRawKVBatch,
+			Scope:           commitlog.CommandScopeRawKV,
+			DurabilityClass: dur,
+			PayloadFormat:   commitlog.PayloadFormatRawKVBatchV1,
+			Payload:         payload,
+		}
+	}
+
+	setupTwoFixedSegments := func(t *testing.T, seg1First, seg1Second commitlog.CommandDurabilityClass, corruptSeg1Tail bool) ([]logSegment, string) {
+		t.Helper()
+		walDir := t.TempDir()
+		j1, err := commitlog.OpenCommandJournal(walDir, commitlog.CommandJournalOptions{
+			Lane:               0,
+			SegmentSeq:         1,
+			SegmentTargetBytes: 16 << 10,
+			AllowFixedOnAPFS:   true,
+			PreferExt4Stream:   false,
+		})
+		if err != nil {
+			t.Fatalf("OpenCommandJournal(seg1): %v", err)
+		}
+		if _, err := j1.AppendCommand(makeEnvelope(t, seg1First, 'a')); err != nil {
+			_ = j1.Close()
+			t.Fatalf("AppendCommand(seg1,1): %v", err)
+		}
+		if _, err := j1.AppendCommand(makeEnvelope(t, seg1Second, 'b')); err != nil {
+			_ = j1.Close()
+			t.Fatalf("AppendCommand(seg1,2): %v", err)
+		}
+		if err := j1.Sync(); err != nil {
+			_ = j1.Close()
+			t.Fatalf("Sync(seg1): %v", err)
+		}
+		seg1Path := j1.Path()
+		if err := j1.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+
+		// Create valid active later anchor segment 2 with LSN 3 before corrupting seg1.
+		j2, err := commitlog.OpenCommandJournal(walDir, commitlog.CommandJournalOptions{
+			Lane:               0,
+			SegmentSeq:         2,
+			InitialLSN:         2,
+			SegmentTargetBytes: 16 << 10,
+			AllowFixedOnAPFS:   true,
+			PreferExt4Stream:   false,
+		})
+		if err != nil {
+			t.Fatalf("OpenCommandJournal(seg2): %v", err)
+		}
+		if _, err := j2.AppendCommand(makeEnvelope(t, commitlog.CommandDurabilityRelaxed, 'c')); err != nil {
+			_ = j2.Close()
+			t.Fatalf("AppendCommand(seg2,3): %v", err)
+		}
+		if err := j2.Sync(); err != nil {
+			_ = j2.Close()
+			t.Fatalf("Sync(seg2): %v", err)
+		}
+		if err := j2.Close(); err != nil {
+			t.Fatalf("Close(seg2): %v", err)
+		}
+
+		// Verify seg1 is indeed a fixed-WAL container on every platform, then
+		// optionally corrupt its second extent payload while keeping header + extent 0 intact.
+		f, err := os.OpenFile(seg1Path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(seg1): %v", err)
+		}
+		fixed, err := commitlog.HasFixedWALMagic(f)
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("HasFixedWALMagic(seg1): %v", err)
+		}
+		if !fixed {
+			_ = f.Close()
+			t.Fatalf("expected fixed WAL container for %s", seg1Path)
+		}
+		logicalSize, err := commitlog.LogicalFileSize(f)
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("LogicalFileSize(seg1): %v", err)
+		}
+		if corruptSeg1Tail {
+			// Flip bytes inside the second extent's payload (past extent 0) while
+			// keeping the 4096-byte container header and first extent intact.
+			off := int64(4096) + logicalSize - 16
+			var buf [8]byte
+			if _, err := f.ReadAt(buf[:], off); err != nil {
+				_ = f.Close()
+				t.Fatalf("ReadAt(seg1@%d): %v", off, err)
+			}
+			for i := range buf {
+				buf[i] ^= 0xff
+			}
+			if _, err := f.WriteAt(buf[:], off); err != nil {
+				_ = f.Close()
+				t.Fatalf("WriteAt(seg1@%d): %v", off, err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+
+		segments, err := listSegmentsInDirWithDeferCorruptCommandSize(walDir, true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		return segments, seg1Path
+	}
+
+	t.Run("mixed_durable_relaxed_fixed_wal_rejected", func(t *testing.T) {
+		segments, _ := setupTwoFixedSegments(t, commitlog.CommandDurabilityDurable, commitlog.CommandDurabilityRelaxed, true)
+		_, _, err := readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("mixed durable+relaxed fixed WAL err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("relaxed_then_torn_durable_fixed_wal_rejected", func(t *testing.T) {
+		segments, _ := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, commitlog.CommandDurabilityDurable, true)
+		_, _, err := readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("relaxed+torn-durable fixed WAL err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("pure_relaxed_fixed_wal_covered_tail_tolerated", func(t *testing.T) {
+		segments, seg1Path := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, commitlog.CommandDurabilityRelaxed, true)
+		_, repairs, err := readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if err != nil {
+			t.Fatalf("pure-relaxed covered fixed WAL err=%v, want nil", err)
+		}
+		if len(repairs) != 1 || repairs[0].Path != seg1Path || repairs[0].CompleteEnd != 0 {
+			t.Fatalf("repairs=%+v want [{Path:%s CompleteEnd:0}]", repairs, seg1Path)
+		}
+	})
+
+	t.Run("pure_relaxed_fixed_wal_uncovered_leading_lsn_rejected", func(t *testing.T) {
+		segments, _ := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, commitlog.CommandDurabilityRelaxed, true)
+		// appliedLSN=1 means seg2 firstLSN=3 > appliedLSN+1, so seg1 is NOT covered.
+		_, _, err := readCommandWALV2PhysicalFramesWithRepair(segments, 1, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("uncovered pure-relaxed fixed WAL err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("pure_relaxed_fixed_wal_intact_extent_after_damaged_extent_overlapping_anchor_rejected", func(t *testing.T) {
+		// Isolate MaxValidLSN propagation from the anchor upper-bound check:
+		// seg1 has damaged extent 0 (LSN 1) + intact relaxed extent 1 (LSN 2),
+		// while seg2 starts at LSN 2 and appliedLSN=1 (so seg2 firstLSN=2 <= appliedLSN+1
+		// satisfies the anchor check, and ONLY the propagated MaxValidLSN=2 rejects repair).
+		walDir := t.TempDir()
+		j1, err := commitlog.OpenCommandJournal(walDir, commitlog.CommandJournalOptions{
+			Lane:               0,
+			SegmentSeq:         1,
+			SegmentTargetBytes: 16 << 10,
+			AllowFixedOnAPFS:   true,
+			PreferExt4Stream:   false,
+		})
+		if err != nil {
+			t.Fatalf("OpenCommandJournal(seg1): %v", err)
+		}
+		if _, err := j1.AppendCommand(makeEnvelope(t, commitlog.CommandDurabilityRelaxed, 'a')); err != nil {
+			_ = j1.Close()
+			t.Fatalf("AppendCommand(seg1,1): %v", err)
+		}
+		if _, err := j1.AppendCommand(makeEnvelope(t, commitlog.CommandDurabilityRelaxed, 'b')); err != nil {
+			_ = j1.Close()
+			t.Fatalf("AppendCommand(seg1,2): %v", err)
+		}
+		if err := j1.Sync(); err != nil {
+			_ = j1.Close()
+			t.Fatalf("Sync(seg1): %v", err)
+		}
+		seg1Path := j1.Path()
+		if err := j1.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+
+		// Write seg2 in an isolated directory with LSN 2 so it overlaps seg1's
+		// intact extent 1 (LSN 2) while satisfying firstLSN <= appliedLSN+1.
+		seg2Dir := t.TempDir()
+		j2, err := commitlog.OpenCommandJournal(seg2Dir, commitlog.CommandJournalOptions{
+			Lane:               0,
+			SegmentSeq:         2,
+			InitialLSN:         1,
+			SegmentTargetBytes: 16 << 10,
+			AllowFixedOnAPFS:   true,
+			PreferExt4Stream:   false,
+		})
+		if err != nil {
+			t.Fatalf("OpenCommandJournal(seg2): %v", err)
+		}
+		if _, err := j2.AppendCommand(makeEnvelope(t, commitlog.CommandDurabilityRelaxed, 'c')); err != nil {
+			_ = j2.Close()
+			t.Fatalf("AppendCommand(seg2,2): %v", err)
+		}
+		if err := j2.Sync(); err != nil {
+			_ = j2.Close()
+			t.Fatalf("Sync(seg2): %v", err)
+		}
+		seg2Src := j2.Path()
+		if err := j2.Close(); err != nil {
+			t.Fatalf("Close(seg2): %v", err)
+		}
+		seg2Bytes, err := os.ReadFile(seg2Src)
+		if err != nil {
+			t.Fatalf("ReadFile(seg2): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(walDir, filepath.Base(seg2Src)), seg2Bytes, 0o600); err != nil {
+			t.Fatalf("WriteFile(seg2): %v", err)
+		}
+
+		// Corrupt extent 0 payload body (after its 96B witness + 64B frame header)
+		// while leaving extent 1 (LSN 2) completely intact.
+		f, err := os.OpenFile(seg1Path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(seg1): %v", err)
+		}
+		off := int64(4096 + 96 + 256)
+		var buf [8]byte
+		if _, err := f.ReadAt(buf[:], off); err != nil {
+			_ = f.Close()
+			t.Fatalf("ReadAt(seg1@%d): %v", off, err)
+		}
+		for i := range buf {
+			buf[i] ^= 0xff
+		}
+		if _, err := f.WriteAt(buf[:], off); err != nil {
+			_ = f.Close()
+			t.Fatalf("WriteAt(seg1@%d): %v", off, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+
+		segments, err := listSegmentsInDirWithDeferCorruptCommandSize(walDir, true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		// appliedLSN=1: anchor seg2 starts at 2 <= appliedLSN+1, but seg1 has
+		// intact extent 1 at LSN 2 > appliedLSN (and overlapping seg2).
+		_, _, err = readCommandWALV2PhysicalFramesWithRepair(segments, 1, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("damaged extent0 + intact unapplied extent1 err=%v, want commitlog.ErrCorrupt", err)
+		}
+		// appliedLSN=2: even though MaxValidLSN(2) <= appliedLSN(2), seg2 starts
+		// at LSN 2 <= previousLSN(2), exercising the propagated overlap guard.
+		_, _, err = readCommandWALV2PhysicalFramesWithRepair(segments, 2, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("damaged extent0 + overlapping anchor err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("invalid_relaxed_frontier_on_durable_fixed_wal_rejected", func(t *testing.T) {
+		segments, seg1Path := setupTwoFixedSegments(t, commitlog.CommandDurabilityDurable, commitlog.CommandDurabilityRelaxed, false)
+		// Write an unaligned relaxedFrontier at header offset 40..48 while
+		// leaving the fixed-WAL header CRC and StoreID intact.
+		f, err := os.OpenFile(seg1Path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(seg1): %v", err)
+		}
+		var badFrontier [8]byte
+		binary.LittleEndian.PutUint64(badFrontier[:], 4096+7)
+		if _, err := f.WriteAt(badFrontier[:], 40); err != nil {
+			_ = f.Close()
+			t.Fatalf("WriteAt(relaxedFrontier): %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+		segments, err = listSegmentsInDirWithDeferCorruptCommandSize(filepath.Dir(seg1Path), true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		_, _, err = readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("invalid relaxedFrontier durable fixed WAL err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("durable_extent_flipped_to_relaxed_rejected", func(t *testing.T) {
+		_, seg1Path := setupTwoFixedSegments(t, commitlog.CommandDurabilityDurable, commitlog.CommandDurabilityRelaxed, false)
+		// Flip extent 0's V2 DurabilityClass from Durable to Relaxed (breaking payload CRC).
+		// Witness lacks fixedWALWitnessFlagAllRelaxed, so recovery MUST fail closed.
+		f, err := os.OpenFile(seg1Path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(seg1): %v", err)
+		}
+		var relaxedClass [2]byte
+		binary.LittleEndian.PutUint16(relaxedClass[:], uint16(commitlog.CommandDurabilityRelaxed))
+		if _, err := f.WriteAt(relaxedClass[:], 4096+96+8+54); err != nil {
+			_ = f.Close()
+			t.Fatalf("WriteAt(durabilityClass): %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+		segments, err := listSegmentsInDirWithDeferCorruptCommandSize(filepath.Dir(seg1Path), true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		_, _, err = readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("durable extent flipped to relaxed err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("zero_gap_hiding_surviving_durable_extent_rejected", func(t *testing.T) {
+		_, seg1Path := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, commitlog.CommandDurabilityDurable, false)
+		// Zero extent 0's 96-byte witness while durable extent 1 survives beyond it.
+		f, err := os.OpenFile(seg1Path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(seg1): %v", err)
+		}
+		var zeroWitness [96]byte
+		if _, err := f.WriteAt(zeroWitness[:], 4096); err != nil {
+			_ = f.Close()
+			t.Fatalf("WriteAt(zeroWitness): %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+		segments, err := listSegmentsInDirWithDeferCorruptCommandSize(filepath.Dir(seg1Path), true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		_, _, err = readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("zero-gap hiding surviving durable extent err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("stream_corrupt_store_id_open_error_not_repaired_as_fixed_wal", func(t *testing.T) {
+		walDir := t.TempDir()
+		seg1Path := filepath.Join(walDir, commitlog.CommandSegmentName(0, 1))
+		// Write a stream WAL with a StoreID header record whose CRC is corrupted,
+		// causing NewReaderWithOptions to fail with ErrCorrupt at open time.
+		sw, err := commitlog.NewWriterWithOptions(seg1Path, commitlog.Options{StoreID: 0x12345678})
+		if err != nil {
+			t.Fatalf("NewWriterWithOptions(seg1): %v", err)
+		}
+		env1 := makeEnvelope(t, commitlog.CommandDurabilityDurable, 'd')
+		env1.LSN = 1
+		if err := sw.AppendCommandV2(env1); err != nil {
+			_ = sw.Close()
+			t.Fatalf("AppendCommandV2(seg1): %v", err)
+		}
+		if err := sw.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+		raw, err := os.ReadFile(seg1Path)
+		if err != nil {
+			t.Fatalf("ReadFile(seg1): %v", err)
+		}
+		// Flip a byte in the stream StoreID record CRC (bytes 4..8).
+		raw[4] ^= 0xff
+		if err := os.WriteFile(seg1Path, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile(seg1): %v", err)
+		}
+		// Create valid active later anchor segment 2 with LSN 2.
+		seg2Path := filepath.Join(walDir, commitlog.CommandSegmentName(0, 2))
+		sw2, err := commitlog.NewWriterWithOptions(seg2Path, commitlog.Options{})
+		if err != nil {
+			t.Fatalf("NewWriterWithOptions(seg2): %v", err)
+		}
+		env2 := makeEnvelope(t, commitlog.CommandDurabilityRelaxed, 'e')
+		env2.LSN = 2
+		if err := sw2.AppendCommandV2(env2); err != nil {
+			_ = sw2.Close()
+			t.Fatalf("AppendCommandV2(seg2): %v", err)
+		}
+		if err := sw2.Close(); err != nil {
+			t.Fatalf("Close(seg2): %v", err)
+		}
+		segments, err := listSegmentsInDirWithDeferCorruptCommandSize(walDir, true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		_, _, err = readCommandWALV2PhysicalFramesWithRepair(segments, 2, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("stream with corrupt StoreID record err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
+
+	t.Run("incomplete_relaxed_with_covered_relaxed_vs_durable_successor", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			succClass commitlog.CommandDurabilityClass
+			wantErr   bool
+		}{
+			{"relaxed_successor_repaired", commitlog.CommandDurabilityRelaxed, false},
+			{"durable_successor_rejected", commitlog.CommandDurabilityDurable, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				segments, seg1Path := setupTwoFixedSegments(t, commitlog.CommandDurabilityRelaxed, tc.succClass, false)
+				// Make extent 0 (LSN 1) a torn incomplete relaxed frame (corrupt tail byte
+				// + zero footer) while leaving extent 1 (LSN 2) completely intact.
+				raw, err := os.ReadFile(seg1Path)
+				if err != nil {
+					t.Fatalf("ReadFile(seg1): %v", err)
+				}
+				ext0Len := int64(binary.LittleEndian.Uint64(raw[4096+40 : 4096+48]))
+				ext0End := int64(binary.LittleEndian.Uint64(raw[4096+48 : 4096+56]))
+				raw[4096+96+ext0Len-8] ^= 0xff
+				clear(raw[ext0End-96 : ext0End])
+				if err := os.WriteFile(seg1Path, raw, 0o600); err != nil {
+					t.Fatalf("WriteFile(seg1): %v", err)
+				}
+				segments, err = listSegmentsInDirWithDeferCorruptCommandSize(filepath.Dir(seg1Path), true)
+				if err != nil {
+					t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+				}
+				_, repairs, err := readCommandWALV2PhysicalFramesWithRepair(segments, 3, 64<<10, nil, true)
+				if tc.wantErr {
+					if !errors.Is(err, commitlog.ErrCorrupt) {
+						t.Fatalf("incomplete relaxed + durable successor err=%v, want commitlog.ErrCorrupt", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("incomplete relaxed + covered relaxed successor err=%v, want nil", err)
+				}
+				if len(repairs) != 1 || repairs[0].Path != seg1Path || repairs[0].CompleteEnd != 0 {
+					t.Fatalf("repairs=%+v want [{Path:%s CompleteEnd:0}]", repairs, seg1Path)
+				}
+			})
+		}
+	})
+}

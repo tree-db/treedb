@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/zeebo/xxh3"
 	"treedb.dev"
@@ -695,6 +696,198 @@ func TestDictEvalOpt_EndToEndParity_SparseNL_Sorted_DictRef_Spill(t *testing.T) 
 				})
 			}
 		})
+	}
+}
+
+func TestDictEvalOpt_DictRefHeadroomAndSpillReader(t *testing.T) {
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "Referer", "path": "Referer", "value_type": "string", "nullable": false, "dictionary": true, "owner": "typed_column_part"},
+				{"name": "Flag", "path": "Flag", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "dict_eval_2155", Options: colOpts}); err != nil {
+		t.Fatalf("create col: %v", err)
+	}
+	col, err := mgr.OpenCollection("dict_eval_2155")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	ctx := context.Background()
+	const (
+		numParts    = 8
+		rowsPerPart = 3000
+	)
+	pad := string(bytes.Repeat([]byte("x"), 72))
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			ids[i] = []byte(fmt.Sprintf("r-%02d-%05d", p, i))
+			// High cardinality transformed key + ~120B URL so each part dict is ~360 KiB
+			// (first parts fit inside maxPinBytes = 1 MiB at 4 MiB budget) while total
+			// Phase-1 output (> 6 MiB) forces disk spill past pressureWatermark = 3 MiB.
+			ref := fmt.Sprintf("https://h-%02d-%05d.example.com/%s/p%d", p, i, pad, p)
+			docs[i] = []byte(fmt.Sprintf(`{"Referer":%q,"Flag":%d}`, ref, i&1))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("insert part %d: %v", p, err)
+		}
+	}
+	if _, err := col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
+		TargetMergedPartRows: rowsPerPart,
+	}); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	refKey := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(`^https?://(?:www\.)?([^/]+)/.*$`)), Lit(StringValue(`\1`)))
+	plan := QueryPlan{
+		Filter: Neq(Field("Referer"), Lit(StringValue(""))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "k", Expr: refKey}},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "mn", Op: AggMin, Expr: Field("Referer")},
+				{Name: "mx", Op: AggMax, Expr: Field("Referer")},
+			},
+		},
+		OrderBy: []OrderBySpec{{Field: "k", Desc: false}},
+		Limit:   50,
+	}
+
+	// Verify headroom helper and registerDictRefCharged admission boundary:
+	// at 4 MiB budget (pin cap = 1 MiB, total cutoff = 2 MiB), a 512 KiB dict
+	// is admitted when curMem leaves room under 2 MiB, and declined when curMem
+	// pushes total accounted memory into (2 MiB, 4 MiB).
+	if got := dictRefMaxMem(4 << 20); got != 2<<20 {
+		t.Fatalf("dictRefMaxMem(4MiB)=%d want %d", got, 2<<20)
+	}
+	if got := dictRefMaxMem(0); got != 0 {
+		t.Fatalf("dictRefMaxMem(0)=%d want 0", got)
+	}
+	{
+		reg := newRadixDictRefRegistry((4 << 20) / 4)
+		arenaA := make([]byte, 256<<10)
+		offsA := []uint32{0, uint32(len(arenaA))}
+		arenaB := make([]byte, 256<<10)
+		offsB := []uint32{0, uint32(len(arenaB))}
+		var cur, peak atomic.Int64
+		cur.Store((2 << 20) - int64(len(arenaA)) - int64(len(offsA))*4 - 16*int64(unsafe.Sizeof(radixDictRef{})))
+		if _, ok := registerDictRefCharged(reg, arenaA, offsA, dictRefMaxMem(4<<20), &cur, &peak); !ok {
+			t.Fatalf("expected dictA fitting within pin cap and <=2 MiB cutoff to be admitted")
+		}
+		if _, ok := registerDictRefCharged(reg, arenaB, offsB, dictRefMaxMem(4<<20), &cur, &peak); ok {
+			t.Fatalf("expected dictB pushing curMem into (2 MiB, 4 MiB) to be declined")
+		}
+	}
+
+	const budget = 4 << 20
+
+	// 1. Forced-inline baseline under the exact same 4 MiB tight budget.
+	radixDictRefForceDisable.Store(true)
+	inlineCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: budget})
+	if err != nil {
+		radixDictRefForceDisable.Store(false)
+		t.Fatalf("compile inline: %v", err)
+	}
+	inlineRes, err := inlineCP.Execute(ctx)
+	radixDictRefForceDisable.Store(false)
+	if err != nil {
+		t.Fatalf("exec inline (budget=%d): %v", budget, err)
+	}
+	if len(inlineRes.Rows) != 50 {
+		t.Fatalf("inline rows=%d want 50", len(inlineRes.Rows))
+	}
+
+	// 2. dictRef-enabled execution under the same 4 MiB budget: must not hit
+	// ErrMemoryLimitExceeded, must spill to disk, and spill reader must consume
+	// at least one dictRef record with exact parity vs forced-inline.
+	var lastStats dictEvalSpillTelemetry
+	var gotStats atomic.Bool
+	prevHooks := dictEvalSpillHooks.Swap(&dictEvalSpillTestHooks{
+		onComplete: func(stats dictEvalSpillTelemetry) {
+			lastStats = stats
+			gotStats.Store(true)
+		},
+	})
+	defer dictEvalSpillHooks.Store(prevHooks)
+
+	refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: budget})
+	if err != nil {
+		t.Fatalf("compile dictRef: %v", err)
+	}
+	refRes, err := refCP.Execute(ctx)
+	if err != nil {
+		t.Fatalf("exec dictRef (budget=%d): %v", budget, err)
+	}
+	if !gotStats.Load() || lastStats.spilledChunks <= 0 {
+		t.Fatalf("expected disk spill under 4 MiB budget, gotStats=%v spilledChunks=%d spilledBytes=%d",
+			gotStats.Load(), lastStats.spilledChunks, lastStats.spilledBytes)
+	}
+	if lastStats.spilledDictRefReads <= 0 {
+		t.Fatalf("expected spill reader to consume >=1 dictRef record, got %d", lastStats.spilledDictRefReads)
+	}
+	if len(refRes.Rows) != len(inlineRes.Rows) {
+		t.Fatalf("row count mismatch dictRef=%d inline=%d", len(refRes.Rows), len(inlineRes.Rows))
+	}
+	for i := range inlineRes.Rows {
+		for j := range inlineRes.Rows[i].Values {
+			gv, wv := refRes.Rows[i].Values[j], inlineRes.Rows[i].Values[j]
+			if gv.Kind != wv.Kind {
+				t.Fatalf("row %d col %d kind %v != %v", i, j, gv.Kind, wv.Kind)
+			}
+			if gv.Kind == KindInt64 && gv.I64 != wv.I64 {
+				t.Fatalf("row %d col %d int %d != %d", i, j, gv.I64, wv.I64)
+			}
+			if gv.Kind == KindString && !bytes.Equal(gv.Bytes, wv.Bytes) {
+				t.Fatalf("row %d col %d str %q != %q", i, j, string(gv.Bytes), string(wv.Bytes))
+			}
+		}
+	}
+
+	// 3. Large non-LIMIT result set under the same tight budget: dictRef path
+	// must match forced-inline (never failing solely due to pinned dicts).
+	largePlan := plan
+	largePlan.Limit = 0
+	radixDictRefForceDisable.Store(true)
+	largeInlineCP, err := Compile(col, mgr, largePlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: budget})
+	if err != nil {
+		radixDictRefForceDisable.Store(false)
+		t.Fatalf("compile large inline: %v", err)
+	}
+	largeInlineRes, inlineErr := largeInlineCP.Execute(ctx)
+	radixDictRefForceDisable.Store(false)
+
+	largeRefCP, err := Compile(col, mgr, largePlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4, MaxMemoryBytes: budget})
+	if err != nil {
+		t.Fatalf("compile large dictRef: %v", err)
+	}
+	largeRefRes, refErr := largeRefCP.Execute(ctx)
+	if (inlineErr == nil) != (refErr == nil) {
+		t.Fatalf("large non-LIMIT budget parity mismatch: inlineErr=%v refErr=%v", inlineErr, refErr)
+	}
+	if inlineErr == nil && len(largeRefRes.Rows) != len(largeInlineRes.Rows) {
+		t.Fatalf("large non-LIMIT row count mismatch dictRef=%d inline=%d", len(largeRefRes.Rows), len(largeInlineRes.Rows))
 	}
 }
 

@@ -867,20 +867,29 @@ func (c *Collection) materializeColumnStoreCompactionRowsWithPreEvolGens(ctx con
 			PhysicalBytesScanned: physBytes,
 		}, nil
 	}
-	visible, err := c.scanColumnPhysicalVisibleRowsAtSnapshotForTargetsWithReadCache(state.snap, state.catalog, state.meta.Name, state.baseRoot, state.cfg, true, nil, nil, readIntegrity, ctx, nil, len(state.cfg.Columns))
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, columnPhysicalScanDiagnostics{}, err
+		}
+	}
+	if state.cfg.AssetManager == nil {
+		return nil, columnPhysicalScanDiagnostics{}, errors.New("collections: physical column scan requires column asset manager metadata")
+	}
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+	if err != nil {
+		return nil, columnPhysicalScanDiagnostics{}, err
+	}
+	readCache.operationLocal = c.nativeOperationLocalReads
+	readCache.returnViews = true
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
+	defer func() { _ = readCache.close() }()
+	visible, err := c.scanColumnPhysicalVisibleRowsAtSnapshotForTargetsWithReadCache(state.snap, state.catalog, state.meta.Name, state.baseRoot, state.cfg, true, nil, nil, readIntegrity, ctx, &readCache, len(state.cfg.Columns))
 	if err != nil {
 		return nil, visible.Diagnostics, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, visible.Diagnostics, err
 	}
-	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
-	if err != nil {
-		return nil, visible.Diagnostics, err
-	}
-	readCache.operationLocal = c.nativeOperationLocalReads
-	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
-	defer func() { _ = readCache.close() }()
 	if !preEvolGensResolved && state.cfg.SchemaEvolved && state.cfg.RetainedPayload == ColumnRetainedPayloadFull && len(state.cfg.Columns) > 1 {
 		preEvolGens, err = c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
 		if err != nil {
@@ -1021,6 +1030,7 @@ func (c *Collection) columnStoreCompactionPreEvolutionGenerationsFromDisk(state 
 		return nil, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
+	readCache.returnViews = true
 	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	defer func() { _ = readCache.close() }()
 	return c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)

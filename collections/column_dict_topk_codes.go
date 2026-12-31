@@ -31,6 +31,10 @@ func ClearColumnBlockCacheForTesting() {
 	}
 }
 
+func dictTopKRawPointLookupStatsForTesting() (blocksExtracted, bytesDecompressed int64) {
+	return typedcolumn.RawDictPointLookupStatsSnapshot()
+}
+
 // ColumnarDictTopKSecondaryOrder describes optional secondary tie-breaking on
 // the grouped dictionary string column when COUNT(*) values tie at rank K.
 type ColumnarDictTopKSecondaryOrder uint8
@@ -121,11 +125,18 @@ func (h *dictTopKMinHeap) Pop() any {
 type dictTopKPartState struct {
 	partIdx          int
 	ref              ColumnAssetRef
+	partKey          columnBlockPartKey
+	partCacheable    bool
 	physColName      string
 	cardinality      uint32
 	counts           []uint32
 	nonNullRows      int64
-	cachedDict       *columnBlockCachedDict
+	startedHot       bool
+	dictCached       bool
+	dictVerified     bool
+	dictSortedKnown  bool
+	dictSorted       bool
+	ownedCachedDict  *columnBlockCachedDict
 	rawBlock         *typedcolumn.RawDictionaryColumnBlock
 	rawChargedBytes  int64
 	rawHeldBytes     int64
@@ -138,11 +149,14 @@ type dictTopKPartState struct {
 }
 
 func (p *dictTopKPartState) releaseRawBlock(releaseMem func(int64), heldRawBytes *atomic.Int64) {
-	if p == nil || p.rawBlock == nil {
+	if p == nil {
 		return
 	}
-	p.rawBlock.Release()
-	p.rawBlock = nil
+	if p.rawBlock != nil {
+		p.rawBlock.Release()
+		p.rawBlock = nil
+	}
+	p.ownedCachedDict = nil
 	if p.rawChargedBytes > 0 && releaseMem != nil {
 		releaseMem(p.rawChargedBytes)
 	}
@@ -891,8 +905,17 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 
 				// Check if GroupColumn's dictionary is already warm in columnBlockCache.
 				// On section-scoped reads, verify the current file identity's dictionary
-				// section checksum before trusting a cached dictionary hit.
-				var cachedDict *columnBlockCachedDict
+				// section checksum before trusting a cached dictionary hit. Do not retain
+				// a strong reference across phases so evicted cache entries can be reclaimed
+				// immediately under blockCache's global budget.
+				var (
+					startedHot      bool
+					dictVerified    bool
+					dictSortedKnown bool
+					dictSorted      bool
+					warmEmptyCode   = int32(-1)
+					hasWarmEmpty    bool
+				)
 				if cacheable && blockCache != nil && blockCache.enabled() && cardinality > 0 {
 					blockCache.pruneMu.RLock()
 					compactPart := blockCache.internPartKey(partKey)
@@ -906,7 +929,16 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 								return
 							}
 						}
-						cachedDict = cd
+						startedHot = true
+						dictVerified = true
+						dictSortedKnown = true
+						dictSorted = cd.sorted
+						if opts.ExcludeEmpty {
+							if ec, ok := cachedDictEmptyCode(cd); ok {
+								warmEmptyCode = ec
+								hasWarmEmpty = true
+							}
+						}
 					}
 				}
 
@@ -914,11 +946,9 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 				emptyCode := int32(-1)
 				hasEmptyCode := !opts.ExcludeEmpty || cardinality == 0
 				if opts.ExcludeEmpty && cardinality > 0 {
-					if cachedDict != nil {
-						if ec, ok := cachedDictEmptyCode(cachedDict); ok {
-							emptyCode = ec
-							hasEmptyCode = true
-						}
+					if hasWarmEmpty {
+						emptyCode = warmEmptyCode
+						hasEmptyCode = true
 					}
 					if !hasEmptyCode {
 						_, dlenIdx, hasDLEN, dlenErr := verifyAndParseColumnPartDictLengthsIndex(&ws.rc, task.typedRef.Ref, pview, parsed.image, raw, lc)
@@ -1299,11 +1329,17 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 					partStates[idx] = &dictTopKPartState{
 						partIdx:         task.partIdx,
 						ref:             task.typedRef.Ref,
+						partKey:         partKey,
+						partCacheable:   cacheable,
 						physColName:     physGroupName,
 						cardinality:     cardinality,
 						counts:          counts,
 						nonNullRows:     partNonNullRows,
-						cachedDict:      cachedDict,
+						startedHot:      startedHot,
+						dictCached:      startedHot,
+						dictVerified:    dictVerified,
+						dictSortedKnown: dictSortedKnown,
+						dictSorted:      dictSorted,
 						rawBlock:        rawBlock,
 						rawChargedBytes: rawChargedBytes,
 						rawHeldBytes:    rawHeldBytes,
@@ -1347,7 +1383,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 		if ps != nil && ps.nonNullRows > 0 {
 			activeParts = append(activeParts, ps)
 			totalActiveDictEntries += int64(ps.cardinality)
-			if ps.cachedDict != nil {
+			if ps.startedHot {
 				hotDictParts++
 			} else {
 				coldDictParts++
@@ -1416,6 +1452,165 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 		return rb, true, reserved, nil
 	}
 
+	// Helper to resolve a part's dictionary with blockCache-first semantics,
+	// single-pass decompression, automatic blockCache population, and strict
+	// memory bounding:
+	//   1. Returns budgeted local ps.ownedCachedDict or ps.rawBlock if retained.
+	//   2. Looks up blockCache on demand without pinning strong unbudgeted
+	//      references on ps across phases (so evicted cache entries remain
+	//      reclaimable under blockCache's global budget).
+	//   3. On a cold miss, decompresses ONCE via openPartRawDict, decodes into a
+	//      pointer-free FlatDictionary under a transient MaxMem reservation, and
+	//      publishes into blockCache (columnBlockDictModeValuesByCode).
+	//   4. If cache admission fails:
+	//      - When retainRaw is true, tries to retain the flat dict under BOTH
+	//        rawHoldBudget and MaxMem; if that does not fit, discards the flat
+	//        dict and preserves the still-open, still-reserved raw block so it
+	//        can be used and retained under its own smaller budget.
+	//      - When retainRaw is false, keeps the flat dict reservation active
+	//        (returned as cachedReserved) until the caller finishes using it.
+	ensurePartDict := func(
+		getRC lazyReadCacheFn,
+		ps *dictTopKPartState,
+		rawScratch *[]byte,
+		retainRaw bool,
+	) (cached *columnBlockCachedDict, cachedReserved int64, rb *typedcolumn.RawDictionaryColumnBlock, freshlyOpened bool, reservedBytes int64, err error) {
+		if ps.ownedCachedDict != nil {
+			return ps.ownedCachedDict, 0, nil, false, 0, nil
+		}
+		if ps.rawBlock != nil {
+			return nil, 0, ps.rawBlock, false, 0, nil
+		}
+		if ps.partCacheable && blockCache != nil && blockCache.enabled() && ps.cardinality > 0 {
+			blockCache.pruneMu.RLock()
+			compactPart := blockCache.internPartKey(ps.partKey)
+			colID := blockCache.internCol(ps.physColName)
+			cd, okCD := blockCache.getDictCompact(compactPart, colID, columnBlockDictModeValuesByCode)
+			blockCache.pruneMu.RUnlock()
+			if okCD && cd != nil && cd.count() == int(ps.cardinality) {
+				if !ps.dictVerified && readIntegrity == ColumnAssetReadIntegrityCachedVerify {
+					rc, rcErr := getRC()
+					if rcErr != nil {
+						return nil, 0, nil, false, 0, rcErr
+					}
+					pview, usedLazy, lazyErr := rc.acquireProjectedMappedView(ps.ref)
+					if lazyErr != nil {
+						return nil, 0, nil, false, 0, fmt.Errorf("collections: dict topk open dict generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, lazyErr)
+					}
+					if usedLazy && pview.sectionScoped {
+						img, parseErr := typedcolumn.ParseColumnPartImage(pview.raw)
+						if parseErr != nil {
+							return nil, 0, nil, false, 0, fmt.Errorf("collections: dict topk parse dict image generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, parseErr)
+						}
+						lc := ps.lc
+						if lc == nil {
+							var metaErr error
+							lc, metaErr = verifyColumnPartMetadataSections(rc, ps.ref, pview, img, true, allowHeaderMetaCache)
+							if metaErr != nil {
+								return nil, 0, nil, false, 0, fmt.Errorf("collections: dict topk verify meta generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, metaErr)
+							}
+						}
+						if lc != nil {
+							if vErr := verifyColumnPartDictionarySectionIfCompact(rc, ps.ref, pview, img, nil, lc, []string{ps.physColName}); vErr != nil {
+								return nil, 0, nil, false, 0, fmt.Errorf("collections: dict topk verify dict generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, vErr)
+							}
+						}
+					}
+					ps.dictVerified = true
+				}
+				ps.dictCached = true
+				return cd, 0, nil, false, 0, nil
+			}
+		}
+
+		rc, rcErr := getRC()
+		if rcErr != nil {
+			return nil, 0, nil, false, 0, rcErr
+		}
+		rb, freshlyOpened, reservedBytes, err = openPartRawDict(rc, ps, rawScratch)
+		if err != nil {
+			return nil, 0, nil, false, 0, err
+		}
+		ps.dictVerified = true
+
+		// Promote cold dictionary into blockCache (FlatDictionary) in one pass so
+		// Phase 3 uses O(log D) binary search with zero re-decompression and
+		// subsequent hot queries achieve 100% blockCache hits.
+		if freshlyOpened && ps.partCacheable && blockCache != nil && blockCache.enabled() && ps.cardinality > 0 {
+			estFlat := rb.EstimatedFlatBytes()
+			if estFlat > 0 && estFlat <= blockCache.maxBytes && reserveMem(estFlat) {
+				flat, fallbackVals, decErr := rb.DecodeFlatDictionary(true, true)
+				if decErr != nil {
+					rb.Release()
+					releaseMem(reservedBytes)
+					releaseMem(estFlat)
+					return nil, 0, nil, false, 0, fmt.Errorf("collections: dict topk decode flat dict generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, decErr)
+				}
+				utf8State := columnBlockDictUTF8Unknown
+				if flat.AllASCII {
+					utf8State = columnBlockDictUTF8Valid
+				} else if flat.ValidUTF8Known {
+					if flat.ValidUTF8 {
+						utf8State = columnBlockDictUTF8Valid
+					} else {
+						utf8State = columnBlockDictUTF8Invalid
+					}
+				}
+				knownSorted := flat.StrictlyAscending || len(fallbackVals) > 0
+				cd := newColumnBlockCachedDictFromFlatWithState(flat.Arena, flat.Offsets, flat.AllASCII, utf8State, knownSorted, fallbackVals, nil, nil)
+				blockCache.pruneMu.RLock()
+				compactPart := blockCache.internPartKey(ps.partKey)
+				colID := blockCache.internCol(ps.physColName)
+				admitted := blockCache.putDictCompact(compactPart, colID, columnBlockDictModeValuesByCode, cd)
+				blockCache.pruneMu.RUnlock()
+				blockCache.maybePruneUnusedInterners()
+				if admitted {
+					// Cache owns cd; release raw scratch and transient decode budget.
+					rb.Release()
+					releaseMem(reservedBytes)
+					releaseMem(estFlat)
+					ps.dictCached = true
+					return cd, 0, nil, false, 0, nil
+				}
+				cd.cacheRejected.Store(true)
+				if retainRaw {
+					// Cache rejected admission: try to retain cd under BOTH
+					// rawHoldBudget and MaxMem while keeping it charged.
+					if cd.approxBytes > 0 {
+						if heldRawBytes.Add(cd.approxBytes) <= rawHoldBudget {
+							delta := cd.approxBytes - estFlat
+							if delta <= 0 || reserveMem(delta) {
+								if delta < 0 {
+									releaseMem(-delta)
+								}
+								rb.Release()
+								releaseMem(reservedBytes)
+								ps.ownedCachedDict = cd
+								ps.rawChargedBytes = cd.approxBytes
+								ps.rawHeldBytes = cd.approxBytes
+								return cd, 0, nil, false, 0, nil
+							}
+							heldRawBytes.Add(-cd.approxBytes)
+						} else {
+							heldRawBytes.Add(-cd.approxBytes)
+						}
+					}
+					// Neither cache nor local flat retention accepted cd: release
+					// the flat decode budget and fall back to the still-open,
+					// still-reserved raw block (which may fit rawHoldBudget).
+					releaseMem(estFlat)
+					return nil, 0, rb, freshlyOpened, reservedBytes, nil
+				}
+				// Transient lookup (!retainRaw): release raw scratch now and keep
+				// estFlat charged until the caller finishes reading cd.
+				rb.Release()
+				releaseMem(reservedBytes)
+				return cd, estFlat, nil, false, 0, nil
+			}
+		}
+		return nil, 0, rb, freshlyOpened, reservedBytes, nil
+	}
+
 	// Case 0: Zero active non-null parts.
 	if numActive == 0 {
 		var groups []ColumnarDictTopKGroup
@@ -1438,12 +1633,34 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 			return ColumnarDictTopKFreqResult{}, nil
 		}
 		ps := activeParts[0]
-		dictSorted := ps.cachedDict == nil || ps.cachedDict.sorted
+		dictSorted := !ps.dictSortedKnown || ps.dictSorted
 		selectedCodes, okSelect := selectSinglePartTopKCodes(ps.counts, K, opts.SecondaryOrder, dictSorted, maxCandidates)
 		if !okSelect || len(selectedCodes) > maxCandidates {
 			return ColumnarDictTopKFreqResult{}, nil
 		}
-		vals, usedBytes, err := lookupPartCodes(view, readIntegrity, openPartRawDict, ps, selectedCodes, false, reserveMem, releaseMem, nil, 0)
+		var (
+			rc1        columnPhysicalAssetReadCache
+			rc1Open    bool
+			rawScratch []byte
+		)
+		defer func() {
+			if rc1Open {
+				_ = rc1.close()
+			}
+		}()
+		getRC1 := func() (*columnPhysicalAssetReadCache, error) {
+			if !rc1Open {
+				var rcErr error
+				rc1, rcErr = newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+				if rcErr != nil {
+					return nil, rcErr
+				}
+				rc1.returnViews = true
+				rc1Open = true
+			}
+			return &rc1, nil
+		}
+		vals, usedBytes, err := lookupPartCodesWithLazyRC(getRC1, &rawScratch, ensurePartDict, ps, selectedCodes, false, reserveMem, releaseMem, nil, 0)
 		if err != nil {
 			if errors.Is(err, typedcolumn.ErrDictPointLookupBudgetExceeded) {
 				return ColumnarDictTopKFreqResult{}, nil
@@ -1485,6 +1702,31 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	if p2Workers < 1 {
 		p2Workers = 1
 	}
+	// On cold runs under a bounded MaxMem budget, cap concurrent cold dictionary
+	// decompressions so transient per-worker scratch + flat decode buffers fit
+	// cleanly inside remaining headroom instead of colliding into fallback.
+	// Hot runs (coldDictParts == 0) and generous budgets run at full worker fanout.
+	if coldDictParts > 0 && opts.MaxMem > 0 && p2Workers > 1 {
+		avail := opts.MaxMem - memUsed.Load()
+		var maxCard uint32
+		for _, ps := range activeParts {
+			if !ps.startedHot && ps.cardinality > maxCard {
+				maxCard = ps.cardinality
+			}
+		}
+		estPerColdWorker := int64(maxCard) * 320
+		if estPerColdWorker < 1<<20 {
+			estPerColdWorker = 1 << 20
+		}
+		if avail <= 0 {
+			p2Workers = 1
+		} else if maxConcurrent := int(avail / estPerColdWorker); maxConcurrent < p2Workers {
+			if maxConcurrent < 1 {
+				maxConcurrent = 1
+			}
+			p2Workers = maxConcurrent
+		}
+	}
 	var (
 		p2Next     atomic.Int64
 		p2Err      error
@@ -1509,14 +1751,28 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	for w := 0; w < p2Workers; w++ {
 		go func() {
 			defer p2WG.Done()
-			rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
-			if rcErr != nil {
-				setP2Err(rcErr)
-				return
+			var (
+				rc         columnPhysicalAssetReadCache
+				rcOpen     bool
+				rawScratch []byte
+			)
+			defer func() {
+				if rcOpen {
+					_ = rc.close()
+				}
+			}()
+			getRC := func() (*columnPhysicalAssetReadCache, error) {
+				if !rcOpen {
+					var rcErr error
+					rc, rcErr = newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+					if rcErr != nil {
+						return nil, rcErr
+					}
+					rc.returnViews = true
+					rcOpen = true
+				}
+				return &rc, nil
 			}
-			rc.returnViews = true
-			defer func() { _ = rc.close() }()
-			var rawScratch []byte
 			for {
 				if p2Cancel.Load() || ctx.Err() != nil {
 					if ctx.Err() != nil {
@@ -1546,7 +1802,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 					codes[si] = sc.code
 					ps.seedSet[sc.code] = struct{}{}
 				}
-				vals, _, err := lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, codes, true, reserveMem, releaseMem, &heldRawBytes, rawHoldBudget)
+				vals, _, err := lookupPartCodesWithLazyRC(getRC, &rawScratch, ensurePartDict, ps, codes, true, reserveMem, releaseMem, &heldRawBytes, rawHoldBudget)
 				if err != nil {
 					if errors.Is(err, typedcolumn.ErrDictPointLookupBudgetExceeded) {
 						triggerP2Fallback()
@@ -1692,18 +1948,36 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 			exFallback.Store(true)
 			exCancel.Store(true)
 		}
-		exWG.Add(p2Workers)
-		for w := 0; w < p2Workers; w++ {
+		exWorkers := min(workers, numActive)
+		if exWorkers < 1 {
+			exWorkers = 1
+		}
+		exWG.Add(exWorkers)
+		for w := 0; w < exWorkers; w++ {
 			go func() {
 				defer exWG.Done()
-				rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
-				if rcErr != nil {
-					setExErr(rcErr)
-					return
+				var (
+					rc         columnPhysicalAssetReadCache
+					rcOpen     bool
+					rawScratch []byte
+				)
+				defer func() {
+					if rcOpen {
+						_ = rc.close()
+					}
+				}()
+				getRC := func() (*columnPhysicalAssetReadCache, error) {
+					if !rcOpen {
+						var rcErr error
+						rc, rcErr = newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+						if rcErr != nil {
+							return nil, rcErr
+						}
+						rc.returnViews = true
+						rcOpen = true
+					}
+					return &rc, nil
 				}
-				rc.returnViews = true
-				defer func() { _ = rc.close() }()
-				var rawScratch []byte
 				for {
 					if exCancel.Load() || ctx.Err() != nil {
 						if ctx.Err() != nil {
@@ -1719,7 +1993,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 					if len(ps.extraCodes) == 0 {
 						continue
 					}
-					vals, _, err := lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, ps.extraCodes, true, reserveMem, releaseMem, &heldRawBytes, rawHoldBudget)
+					vals, _, err := lookupPartCodesWithLazyRC(getRC, &rawScratch, ensurePartDict, ps, ps.extraCodes, true, reserveMem, releaseMem, &heldRawBytes, rawHoldBudget)
 					if err != nil {
 						if errors.Is(err, typedcolumn.ErrDictPointLookupBudgetExceeded) {
 							triggerExFallback()
@@ -1768,18 +2042,52 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	sort.Strings(candidates)
 
 	// Step 3: Parallel cross-part exact lookup for every candidate string.
-	// Accumulate into bounded worker-local totals (O(p2Workers * |candidates|))
+	// Once Phase 2 has populated blockCache, all parts hit ps.cachedDict with
+	// O(|candidates| log D) binary search and zero decompression, so Phase 3
+	// fans out cleanly across all min(workers, numActive) cores.
+	p3Workers := min(workers, numActive)
+	if p3Workers < 1 {
+		p3Workers = 1
+	}
+	if opts.MaxMem > 0 && p3Workers > 1 {
+		var maxColdCard uint32
+		remainingCold := 0
+		for _, ps := range activeParts {
+			if !ps.dictCached && ps.ownedCachedDict == nil && ps.rawBlock == nil {
+				remainingCold++
+				if ps.cardinality > maxColdCard {
+					maxColdCard = ps.cardinality
+				}
+			}
+		}
+		if remainingCold > 0 {
+			avail := opts.MaxMem - memUsed.Load()
+			estPerColdWorker := int64(maxColdCard) * 320
+			if estPerColdWorker < 1<<20 {
+				estPerColdWorker = 1 << 20
+			}
+			if avail <= 0 {
+				p3Workers = 1
+			} else if maxConcurrent := int(avail / estPerColdWorker); maxConcurrent < p3Workers {
+				if maxConcurrent < 1 {
+					maxConcurrent = 1
+				}
+				p3Workers = maxConcurrent
+			}
+		}
+	}
+	// Accumulate into bounded worker-local totals (O(p3Workers * |candidates|))
 	// rather than retaining one vector per active part, charging the totals and
 	// per-worker lookup scratch against the unified memory budget.
 	// Per-worker cost: totals (8B) + missingIdx (8B) + missingTargets (16B) + lookup codes (4B) = 36B/candidate.
-	p3Bytes := int64(len(candidates)) * (8 + int64(p2Workers)*36)
+	p3Bytes := int64(len(candidates)) * (8 + int64(p3Workers)*36)
 	if !reserveMem(p3Bytes) {
 		return ColumnarDictTopKFreqResult{}, nil
 	}
 	defer releaseMem(p3Bytes)
 
-	workerTotals := make([][]int64, p2Workers)
-	for w := 0; w < p2Workers; w++ {
+	workerTotals := make([][]int64, p3Workers)
+	for w := 0; w < p3Workers; w++ {
 		workerTotals[w] = make([]int64, len(candidates))
 	}
 	var (
@@ -1802,23 +2110,35 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 		p3Fallback.Store(true)
 		p3Cancel.Store(true)
 	}
-	p3WG.Add(p2Workers)
-	for w := 0; w < p2Workers; w++ {
+	p3WG.Add(p3Workers)
+	for w := 0; w < p3Workers; w++ {
 		workerID := w
 		go func() {
 			defer p3WG.Done()
-			rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
-			if rcErr != nil {
-				setP3Err(rcErr)
-				return
-			}
-			rc.returnViews = true
-			defer func() { _ = rc.close() }()
 			var (
+				rc             columnPhysicalAssetReadCache
+				rcOpen         bool
 				rawScratch     []byte
 				missingIdx     = make([]int, 0, len(candidates))
 				missingTargets = make([]string, 0, len(candidates))
 			)
+			defer func() {
+				if rcOpen {
+					_ = rc.close()
+				}
+			}()
+			getRC := func() (*columnPhysicalAssetReadCache, error) {
+				if !rcOpen {
+					var rcErr error
+					rc, rcErr = newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+					if rcErr != nil {
+						return nil, rcErr
+					}
+					rc.returnViews = true
+					rcOpen = true
+				}
+				return &rc, nil
+			}
 			totals := workerTotals[workerID]
 			for {
 				if p3Cancel.Load() || ctx.Err() != nil {
@@ -1843,22 +2163,42 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 					}
 				}
 				if len(missingTargets) > 0 {
+					cd, cdReserved, rb, freshlyOpened, reservedBytes, dErr := ensurePartDict(getRC, ps, &rawScratch, false)
+					if dErr != nil {
+						if errors.Is(dErr, typedcolumn.ErrDictPointLookupBudgetExceeded) {
+							triggerP3Fallback()
+							return
+						}
+						setP3Err(dErr)
+						return
+					}
 					var (
 						codes  []int32
 						hitHot bool
 					)
-					if ps.cachedDict != nil {
-						codes, hitHot = cachedDictLookupSortedStrings(ps.cachedDict, missingTargets)
+					if cd != nil {
+						codes, hitHot = cachedDictLookupSortedStrings(cd, missingTargets)
+						if cdReserved > 0 {
+							releaseMem(cdReserved)
+						}
 					}
 					if !hitHot {
-						rb, freshlyOpened, reservedBytes, rbErr := openPartRawDict(&rc, ps, &rawScratch)
-						if rbErr != nil {
-							if errors.Is(rbErr, typedcolumn.ErrDictPointLookupBudgetExceeded) {
-								triggerP3Fallback()
+						if rb == nil {
+							rcPtr, rcErr := getRC()
+							if rcErr != nil {
+								setP3Err(rcErr)
 								return
 							}
-							setP3Err(rbErr)
-							return
+							var rbErr error
+							rb, freshlyOpened, reservedBytes, rbErr = openPartRawDict(rcPtr, ps, &rawScratch)
+							if rbErr != nil {
+								if errors.Is(rbErr, typedcolumn.ErrDictPointLookupBudgetExceeded) {
+									triggerP3Fallback()
+									return
+								}
+								setP3Err(rbErr)
+								return
+							}
 						}
 						var lkErr error
 						codes, lkErr = rb.LookupCodesBySortedStrings(missingTargets, true)
@@ -1893,7 +2233,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	}
 
 	globalCounts := workerTotals[0]
-	for w := 1; w < p2Workers; w++ {
+	for w := 1; w < p3Workers; w++ {
 		wt := workerTotals[w]
 		for ci, v := range wt {
 			globalCounts[ci] += v
@@ -2181,34 +2521,54 @@ func selectSinglePartTopKCodes(
 	}
 }
 
-type openPartRawDictFn func(rc *columnPhysicalAssetReadCache, ps *dictTopKPartState, rawScratch *[]byte) (*typedcolumn.RawDictionaryColumnBlock, bool, int64, error)
+type lazyReadCacheFn func() (*columnPhysicalAssetReadCache, error)
 
-func lookupPartCodes(
-	view columnPhysicalScanSnapshotView,
-	readIntegrity ColumnAssetReadIntegrity,
-	openPartRawDict openPartRawDictFn,
+type ensurePartDictFn func(
+	getRC lazyReadCacheFn,
 	ps *dictTopKPartState,
-	codes []uint32,
+	rawScratch *[]byte,
 	retainRaw bool,
+) (cached *columnBlockCachedDict, cachedReserved int64, rb *typedcolumn.RawDictionaryColumnBlock, freshlyOpened bool, reservedBytes int64, err error)
+
+func lookupPartCodesFromCachedDict(
+	cd *columnBlockCachedDict,
+	codes []uint32,
 	reserveMem func(int64) bool,
 	releaseMem func(int64),
-	heldRawBytes *atomic.Int64,
-	rawHoldBudget int64,
-) (map[uint32]string, int64, error) {
-	rc, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
-	if err != nil {
-		return nil, 0, err
+) (map[uint32]string, int64, bool, error) {
+	const perEntryOverhead = 48
+	baseBytes := int64(len(codes)) * perEntryOverhead
+	var reserved int64
+	if reserveMem != nil && !reserveMem(baseBytes) {
+		return nil, 0, false, typedcolumn.ErrDictPointLookupBudgetExceeded
 	}
-	rc.returnViews = true
-	defer func() { _ = rc.close() }()
-	var rawScratch []byte
-	return lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, codes, retainRaw, reserveMem, releaseMem, heldRawBytes, rawHoldBudget)
+	reserved += baseBytes
+	out := make(map[uint32]string, len(codes))
+	for _, c := range codes {
+		s, ok := cachedDictValueAtCode(cd, c)
+		if !ok {
+			if releaseMem != nil {
+				releaseMem(reserved)
+			}
+			return nil, 0, false, nil
+		}
+		sLen := int64(len(s))
+		if reserveMem != nil && !reserveMem(sLen) {
+			if releaseMem != nil {
+				releaseMem(reserved)
+			}
+			return nil, 0, false, typedcolumn.ErrDictPointLookupBudgetExceeded
+		}
+		reserved += sLen
+		out[c] = s
+	}
+	return out, reserved, true, nil
 }
 
-func lookupPartCodesWithRC(
-	rc *columnPhysicalAssetReadCache,
+func lookupPartCodesWithLazyRC(
+	getRC lazyReadCacheFn,
 	rawScratch *[]byte,
-	openPartRawDict openPartRawDictFn,
+	ensurePartDict ensurePartDictFn,
 	ps *dictTopKPartState,
 	codes []uint32,
 	retainRaw bool,
@@ -2220,42 +2580,22 @@ func lookupPartCodesWithRC(
 	if len(codes) == 0 {
 		return nil, 0, nil
 	}
-	if ps.cachedDict != nil {
-		const perEntryOverhead = 48
-		baseBytes := int64(len(codes)) * perEntryOverhead
-		var reserved int64
-		if reserveMem != nil && !reserveMem(baseBytes) {
-			return nil, 0, typedcolumn.ErrDictPointLookupBudgetExceeded
-		}
-		reserved += baseBytes
-		out := make(map[uint32]string, len(codes))
-		allOK := true
-		for _, c := range codes {
-			s, ok := cachedDictValueAtCode(ps.cachedDict, c)
-			if !ok {
-				allOK = false
-				break
-			}
-			sLen := int64(len(s))
-			if reserveMem != nil && !reserveMem(sLen) {
-				if releaseMem != nil {
-					releaseMem(reserved)
-				}
-				return nil, 0, typedcolumn.ErrDictPointLookupBudgetExceeded
-			}
-			reserved += sLen
-			out[c] = s
-		}
-		if allOK {
-			return out, reserved, nil
-		}
-		if releaseMem != nil {
-			releaseMem(reserved)
-		}
-	}
-	rb, freshlyOpened, reservedRaw, err := openPartRawDict(rc, ps, rawScratch)
+	cd, cdReserved, rb, freshlyOpened, reservedRaw, err := ensurePartDict(getRC, ps, rawScratch, retainRaw)
 	if err != nil {
 		return nil, 0, err
+	}
+	if cd != nil {
+		out, usedBytes, ok, cErr := lookupPartCodesFromCachedDict(cd, codes, reserveMem, releaseMem)
+		if cdReserved > 0 && releaseMem != nil {
+			releaseMem(cdReserved)
+		}
+		if cErr != nil {
+			return nil, 0, cErr
+		}
+		if ok {
+			return out, usedBytes, nil
+		}
+		return nil, 0, fmt.Errorf("collections: dict topk cached lookup code out of range generation=%d part_id=%d", ps.ref.Generation, ps.ref.PartID)
 	}
 	vals, usedBytes, err := rb.LookupValuesByCodesWithReserve(codes, true, reserveMem, releaseMem)
 	if err != nil {

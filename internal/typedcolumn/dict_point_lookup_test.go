@@ -618,3 +618,143 @@ func TestRawDictionaryPointLookup_FailClosedCorruption(t *testing.T) {
 		t.Fatalf("expected subsequent LookupValuesByCodes on corrupt fsst block to still fail closed")
 	}
 }
+
+func TestRawDictionaryColumnBlock_DecodeFlatDictionary(t *testing.T) {
+	vals := make([]string, 300)
+	vals[0] = ""
+	for i := 1; i < len(vals); i++ {
+		vals[i] = fmt.Sprintf("https://flat-decode.example/v1/resource/%05d/item.html", i)
+	}
+
+	configs := []struct {
+		name string
+		opts ColumnPartImageOptions
+	}{
+		{
+			name: "indexed_uncompressed",
+			opts: ColumnPartImageOptions{PerColumnDictionaryBlocks: true},
+		},
+		{
+			name: "indexed_zstd",
+			opts: ColumnPartImageOptions{
+				PerColumnDictionaryBlocks:       true,
+				DictionarySectionCompression:    CompressionZSTD,
+				DictionarySectionCompressionSet: true,
+			},
+		},
+		{
+			name: "indexed_minlz",
+			opts: ColumnPartImageOptions{
+				PerColumnDictionaryBlocks:       true,
+				DictionarySectionCompression:    CompressionMinLZ,
+				DictionarySectionCompressionSet: true,
+			},
+		},
+	}
+
+	for _, tc := range configs {
+		t.Run(tc.name, func(t *testing.T) {
+			img := buildDictPointTestImage(t, "URL", vals, tc.opts)
+			rb, err := img.ExtractDictionaryColumnBlock("URL", uint32(len(vals)))
+			if err != nil {
+				t.Fatalf("ExtractDictionaryColumnBlock: %v", err)
+			}
+			defer rb.Release()
+			if est := rb.EstimatedFlatBytes(); est <= 0 {
+				t.Fatalf("expected positive EstimatedFlatBytes, got %d", est)
+			}
+			flat, fallback, err := rb.DecodeFlatDictionary(true, true)
+			if err != nil {
+				t.Fatalf("DecodeFlatDictionary: %v", err)
+			}
+			if len(fallback) != 0 {
+				t.Fatalf("expected flat output, got fallback len=%d", len(fallback))
+			}
+			if flat.Len() != len(vals) || !flat.StrictlyAscending || !rb.Validated || !rb.StrictlyAscending {
+				t.Fatalf("unexpected flat metadata: len=%d strict=%v rb.Validated=%v rb.Strict=%v",
+					flat.Len(), flat.StrictlyAscending, rb.Validated, rb.StrictlyAscending)
+			}
+			for i, want := range vals {
+				got := string(flat.Arena[flat.Offsets[i]:flat.Offsets[i+1]])
+				if got != want {
+					t.Fatalf("entry %d got %q want %q", i, got, want)
+				}
+			}
+			targets := []string{"", vals[1], vals[150], vals[299], "https://zzz.missing"}
+			codes := LookupFlatSortedDictCodes(flat.Arena, flat.Offsets, targets)
+			wantCodes := []int32{0, 1, 150, 299, -1}
+			for i, w := range wantCodes {
+				if codes[i] != w {
+					t.Fatalf("LookupFlatSortedDictCodes[%d]=%d want %d", i, codes[i], w)
+				}
+			}
+		})
+	}
+
+	// Verify FSST + Dense + IndexedRaw formats decode cleanly to FlatDictionary.
+	fsstVals := make([]string, 64)
+	var fsstTotal uint64
+	for i := range fsstVals {
+		fsstVals[i] = fmt.Sprintf("https://fsst-flat.example/path/%04d/page", i)
+		fsstTotal += uint64(len(fsstVals[i]))
+	}
+	fsstBuf, ok := encodeFSSTDictionaryBlock(nil, fsstVals, fsstTotal, 0)
+	if !ok {
+		t.Fatalf("encodeFSSTDictionaryBlock failed")
+	}
+	fsstRB := &RawDictionaryColumnBlock{Name: "u", Entries: len(fsstVals), Format: RawDictBlockFSST, Data: fsstBuf}
+	if est := fsstRB.EstimatedFlatBytes(); est <= 0 {
+		t.Fatalf("expected positive FSST EstimatedFlatBytes, got %d", est)
+	}
+	fsstFlat, _, err := fsstRB.DecodeFlatDictionary(true, true)
+	if err != nil {
+		t.Fatalf("fsst DecodeFlatDictionary: %v", err)
+	}
+	if fsstFlat.Len() != len(fsstVals) || !fsstFlat.StrictlyAscending {
+		t.Fatalf("unexpected fsst flat: len=%d strict=%v", fsstFlat.Len(), fsstFlat.StrictlyAscending)
+	}
+
+	// Non-ascending dense block must fail closed when requireStrictlyAscending=true.
+	var badDense columnPartImageEncoder
+	badDense.str("zzz")
+	badDense.str("aaa")
+	badRB := &RawDictionaryColumnBlock{Name: "u", Entries: 2, Format: RawDictBlockDense, Data: badDense.bytes()}
+	if _, _, err := badRB.DecodeFlatDictionary(true, true); err == nil {
+		t.Fatalf("expected non-ascending dense block to fail DecodeFlatDictionary(true, true)")
+	}
+
+	// Out-of-order raw block: values are strictly ascending by code, but stored
+	// in reverse code order. Verify EstimatedFlatBytes accounts for peak
+	// reordering overhead (staging arena + []string + seen bitmap + final flat)
+	// and DecodeFlatDictionary reorders cleanly into code order.
+	rawVals := []string{"alpha", "beta", "gamma", "omega"}
+	var outOfOrderRaw columnPartImageEncoder
+	var rawStrBytes int64
+	for code := len(rawVals) - 1; code >= 0; code-- {
+		outOfOrderRaw.i64(int64(code))
+		outOfOrderRaw.str(rawVals[code])
+		rawStrBytes += int64(len(rawVals[code]))
+	}
+	rawRB := &RawDictionaryColumnBlock{
+		Name:    "u",
+		Entries: len(rawVals),
+		Format:  RawDictBlockIndexedRaw,
+		Data:    outOfOrderRaw.bytes(),
+	}
+	minPeak := 2*rawStrBytes + int64(len(rawVals)+1)*4 + int64(len(rawVals))*17
+	if est := rawRB.EstimatedFlatBytes(); est < minPeak {
+		t.Fatalf("raw EstimatedFlatBytes=%d < conservative peak=%d", est, minPeak)
+	}
+	rawFlat, _, err := rawRB.DecodeFlatDictionary(true, true)
+	if err != nil {
+		t.Fatalf("out-of-order raw DecodeFlatDictionary: %v", err)
+	}
+	if rawFlat.Len() != len(rawVals) || !rawFlat.StrictlyAscending {
+		t.Fatalf("unexpected raw flat: len=%d strict=%v", rawFlat.Len(), rawFlat.StrictlyAscending)
+	}
+	for i, want := range rawVals {
+		if got := string(rawFlat.Arena[rawFlat.Offsets[i]:rawFlat.Offsets[i+1]]); got != want {
+			t.Fatalf("raw flat[%d]=%q want %q", i, got, want)
+		}
+	}
+}

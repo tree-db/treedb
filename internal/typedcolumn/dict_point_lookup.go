@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"sync/atomic"
 )
 
@@ -140,6 +139,9 @@ func (i ColumnPartImage) ExtractDictionaryColumnBlockWithReserve(
 			releaseFn(secReserved)
 		}
 		return nil, 0, err
+	}
+	if sec.Compression != CompressionNone {
+		rawDictPointBytesDecompressed.Add(int64(len(dictionaryBytes)))
 	}
 	rb, colReserved, err := extractDictionaryColumnBlockFromSectionBytesWithReserve(sec.Encoding, dictionaryBytes, colName, expectedCardinality, reserveFn, releaseFn)
 	if err != nil {
@@ -1521,6 +1523,144 @@ func (b *RawDictionaryColumnBlock) lookupRawCodesBySortedStrings(sortedTargets [
 	return res, nil
 }
 
+// EstimatedFlatBytes returns a conservative estimate of the flat dictionary
+// arena + offsets allocation size (in bytes) required by DecodeFlatDictionary.
+// Returns 0 if the block header is truncated or exceeds valid format bounds so
+// DecodeFlatDictionary can validate and fail closed.
+func (b *RawDictionaryColumnBlock) EstimatedFlatBytes() int64 {
+	if b == nil || b.Entries < 0 {
+		return 0
+	}
+	offsetsBytes := int64(b.Entries+1) * 4
+	if b.Entries == 0 {
+		return offsetsBytes
+	}
+	switch b.Format {
+	case RawDictBlockFrontCoded, RawDictBlockFSST:
+		if len(b.Data) < dictionaryFrontCodedHeaderBytes {
+			return 0
+		}
+		totalStrBytes := binary.LittleEndian.Uint64(b.Data[:dictionaryFrontCodedHeaderBytes])
+		if totalStrBytes > uint64(maxDictionaryDecodedBytes) {
+			return 0
+		}
+		return int64(totalStrBytes) + offsetsBytes
+	case RawDictBlockDense, RawDictBlockLegacyDense:
+		overhead := int64(b.Entries) * 4
+		strBytes := int64(len(b.Data)) - overhead
+		if strBytes < 0 {
+			return 0
+		}
+		return strBytes + offsetsBytes
+	case RawDictBlockIndexedRaw, RawDictBlockLegacyRaw:
+		overhead := int64(b.Entries) * 12
+		strBytes := int64(len(b.Data)) - overhead
+		if strBytes < 0 {
+			return 0
+		}
+		// Raw blocks may store entries out of code order, in which case
+		// decodeIndexedRawColumnBlockForMode holds a staging arena, []string
+		// headers (16B/entry), and a seen bitmap (1B/entry) concurrently with
+		// the final flat arena and offsets.
+		stagingBytes := strBytes + int64(b.Entries)*17
+		return strBytes + offsetsBytes + stagingBytes
+	default:
+		return 0
+	}
+}
+
+// DecodeFlatDictionary decodes b in a single pass into a pointer-free
+// FlatDictionary (arena + uint32 offsets), or fallback []string if total
+// decoded bytes exceed 4 GiB, without re-decompressing the underlying block.
+// When requireStrictlyAscending is true, non-ascending dictionaries fail closed.
+func (b *RawDictionaryColumnBlock) DecodeFlatDictionary(requireStrictlyAscending bool, skipUTF8Validation bool) (FlatDictionary, []string, error) {
+	if b == nil {
+		return FlatDictionary{}, nil, fmt.Errorf("typedcolumn: nil raw dictionary block")
+	}
+	if b.Entries < 0 {
+		return FlatDictionary{}, nil, fmt.Errorf("typedcolumn: dictionary %s negative entry count=%d", b.Name, b.Entries)
+	}
+	mode := DictionaryDecodeMode{
+		FlatValuesByCode:   true,
+		SkipUTF8Validation: skipUTF8Validation,
+	}
+	out := DecodedDictionaries{
+		FlatValuesByCode: make(map[string]FlatDictionary, 1),
+		ValuesByCode:     make(map[string][]string, 1),
+	}
+	switch b.Format {
+	case RawDictBlockFrontCoded:
+		if err := decodeIndexedFrontCodedColumnBlockForMode(b.Name, b.Data, b.Entries, mode, &out); err != nil {
+			return FlatDictionary{}, nil, err
+		}
+	case RawDictBlockDense, RawDictBlockLegacyDense:
+		if _, err := decodeIndexedDenseColumnBlockForModeOwned(b.Name, b.Data, b.Entries, mode, false, &out); err != nil {
+			return FlatDictionary{}, nil, err
+		}
+	case RawDictBlockFSST:
+		if err := DecodeIndexedFSSTDictionaryColumnBlock(b.Name, b.Data, b.Entries, mode, &out); err != nil {
+			return FlatDictionary{}, nil, err
+		}
+	case RawDictBlockIndexedRaw, RawDictBlockLegacyRaw:
+		if err := decodeIndexedRawColumnBlockForMode(b.Name, b.Data, b.Entries, true, uint32(b.Entries), mode, &out); err != nil {
+			return FlatDictionary{}, nil, err
+		}
+	default:
+		return FlatDictionary{}, nil, fmt.Errorf("typedcolumn: dictionary %s unsupported raw block format %d", b.Name, b.Format)
+	}
+
+	if flat, ok := out.FlatValuesByCode[b.Name]; ok {
+		if flat.Len() != b.Entries {
+			return FlatDictionary{}, nil, fmt.Errorf("typedcolumn: dictionary %s decoded entries=%d want=%d", b.Name, flat.Len(), b.Entries)
+		}
+		if b.Entries <= 1 {
+			flat.StrictlyAscending = true
+		} else if !flat.StrictlyAscending {
+			arena := flat.Arena
+			offsets := flat.Offsets
+			strictAsc := true
+			prevEnd := offsets[1]
+			prev := arena[offsets[0]:prevEnd]
+			for j := 1; j < b.Entries; j++ {
+				nextEnd := offsets[j+1]
+				cur := arena[prevEnd:nextEnd]
+				if bytes.Compare(prev, cur) >= 0 {
+					strictAsc = false
+					if requireStrictlyAscending {
+						return FlatDictionary{}, nil, fmt.Errorf("typedcolumn: dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
+					}
+					break
+				}
+				prevEnd = nextEnd
+				prev = cur
+			}
+			flat.StrictlyAscending = strictAsc
+		}
+		b.Validated = true
+		b.StrictlyAscending = flat.StrictlyAscending
+		return flat, nil, nil
+	}
+	if vals, ok := out.ValuesByCode[b.Name]; ok {
+		if len(vals) != b.Entries {
+			return FlatDictionary{}, nil, fmt.Errorf("typedcolumn: dictionary %s decoded entries=%d want=%d", b.Name, len(vals), b.Entries)
+		}
+		strictAsc := true
+		for j := 1; j < len(vals); j++ {
+			if vals[j-1] >= vals[j] {
+				strictAsc = false
+				if requireStrictlyAscending {
+					return FlatDictionary{}, nil, fmt.Errorf("typedcolumn: dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
+				}
+				break
+			}
+		}
+		b.Validated = true
+		b.StrictlyAscending = strictAsc
+		return FlatDictionary{}, vals, nil
+	}
+	return FlatDictionary{}, nil, fmt.Errorf("typedcolumn: flat dictionary decode for %s produced no output", b.Name)
+}
+
 // LookupFlatSortedDictCodes resolves a strictly ascending slice of target
 // strings against a sorted flat dictionary (arena + uint32 offsets) in
 // O(|targets| log N) using shrinking-window binary search. Returns a slice of
@@ -1543,21 +1683,22 @@ func LookupFlatSortedDictCodes(arena []byte, offsets []uint32, sortedTargets []s
 		if lo >= n {
 			break
 		}
-		// Binary search in [lo, n) for the first entry >= target.
-		pos := lo + sort.Search(n-lo, func(k int) bool {
-			idx := lo + k
-			s := arena[offsets[idx]:offsets[idx+1]]
-			return string(s) >= target
-		})
-		if pos < n {
-			s := arena[offsets[pos]:offsets[pos+1]]
-			if string(s) == target {
-				res[i] = int32(pos)
-				lo = pos + 1
-				continue
+		// Inline binary search in [lo, n) for the first entry >= target.
+		l, r := lo, n
+		for l < r {
+			mid := int(uint(l+r) >> 1)
+			if string(arena[offsets[mid]:offsets[mid+1]]) < target {
+				l = mid + 1
+			} else {
+				r = mid
 			}
 		}
-		lo = pos
+		if l < n && string(arena[offsets[l]:offsets[l+1]]) == target {
+			res[i] = int32(l)
+			lo = l + 1
+			continue
+		}
+		lo = l
 	}
 	return res
 }
@@ -1581,20 +1722,21 @@ func LookupFlatSortedDictCodes64(arena []byte, offsets []uint64, sortedTargets [
 		if lo >= n {
 			break
 		}
-		pos := lo + sort.Search(n-lo, func(k int) bool {
-			idx := lo + k
-			s := arena[offsets[idx]:offsets[idx+1]]
-			return string(s) >= target
-		})
-		if pos < n {
-			s := arena[offsets[pos]:offsets[pos+1]]
-			if string(s) == target {
-				res[i] = int32(pos)
-				lo = pos + 1
-				continue
+		l, r := lo, n
+		for l < r {
+			mid := int(uint(l+r) >> 1)
+			if string(arena[offsets[mid]:offsets[mid+1]]) < target {
+				l = mid + 1
+			} else {
+				r = mid
 			}
 		}
-		lo = pos
+		if l < n && string(arena[offsets[l]:offsets[l+1]]) == target {
+			res[i] = int32(l)
+			lo = l + 1
+			continue
+		}
+		lo = l
 	}
 	return res
 }

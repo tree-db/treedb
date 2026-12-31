@@ -77,6 +77,11 @@ type maintenanceReachabilityScanOptions struct {
 	// valueLogSegmentLedger can track grouped retirements without losing
 	// liveBytesValid.
 	CollectGroupedFrameCounts bool
+	// SkipRemoteOuterLeaves skips queuing/reading outer leaves backed by
+	// non-zombie mounted remote segments (file.IsRemote() && !file.IsZombie.Load()).
+	// Allowed only when Collectors == maintenanceReachabilityValueLogSegments,
+	// CountMetadata == nil, and !CollectGroupedFrameCounts (fail-closed).
+	SkipRemoteOuterLeaves bool
 }
 
 type valueLogGroupedFrameLive struct {
@@ -333,6 +338,19 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if opts.SkipRemoteOuterLeaves &&
+		(opts.Collectors != maintenanceReachabilityValueLogSegments ||
+			opts.CountMetadata != nil ||
+			opts.CollectGroupedFrameCounts) {
+		return result, fmt.Errorf("maintenance reachability: SkipRemoteOuterLeaves requires Collectors==ValueLogSegments without CountMetadata or grouped-frame counts")
+	}
+	shouldSkipRemoteOuterLeaf := func(ptr page.LeafLogPtr) bool {
+		if !opts.SkipRemoteOuterLeaves || ptr.FileID == 0 || snap.state.ValueLogSet == nil {
+			return false
+		}
+		file := snap.state.ValueLogSet.Files[ptr.ValueLogFileID()]
+		return file != nil && file.IsRemote() && !file.IsZombie.Load()
 	}
 	collectRefs := opts.Collectors.has(maintenanceReachabilityValueLogRefCounts)
 	collectSegments := opts.Collectors.has(maintenanceReachabilityValueLogSegments)
@@ -1080,7 +1098,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							}
 						}
 						if streamDirect {
-							needValueLog := valueLogProjection && !ptr.HasKnownNoValuePtrs()
+							needValueLog := valueLogProjection && !ptr.HasKnownNoValuePtrs() && !shouldSkipRemoteOuterLeaf(ptr)
 							needLeafTotals := false
 							if leafScan != nil {
 								if !verifyAlways {
@@ -1123,7 +1141,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 								return visitErr
 							}
 						}
-						if valueLogProjection && !ptr.HasKnownNoValuePtrs() {
+						if valueLogProjection && !ptr.HasKnownNoValuePtrs() && !shouldSkipRemoteOuterLeaf(ptr) {
 							appendPendingOuterLeaf(makePendingOuterLeaf(pageID, ptr, 0))
 						}
 					}

@@ -11651,6 +11651,7 @@ type tracingRangeFSBackend struct {
 	mu           sync.Mutex
 	rangeCalls   int
 	rangeBytes   int64
+	callsByKey   map[string]int
 	uniqueStacks map[string]int
 }
 
@@ -11661,6 +11662,10 @@ func (b *tracingRangeFSBackend) recordRange(op, key string, off, length int64) {
 	b.mu.Lock()
 	b.rangeCalls++
 	b.rangeBytes += length
+	if b.callsByKey == nil {
+		b.callsByKey = make(map[string]int)
+	}
+	b.callsByKey[key]++
 	if b.uniqueStacks == nil {
 		b.uniqueStacks = make(map[string]int)
 	}
@@ -11893,4 +11898,176 @@ func TestOpenHybridSnapshot_ColdOpenAvoidsRemoteSegmentScans(t *testing.T) {
 
 	t.Run("ClosedSnapshot", func(t *testing.T) { runCase(t, false) })
 	t.Run("LiveStagedSnapshot", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestOpenHybridSnapshot_LocalWriteCloseSkipsUntouchedRemoteOuterLeaves(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	coldVal := bytes.Repeat([]byte("cold-outer-leaf-value-payload-0123456789-"), 8)
+
+	// Write three distinct key ranges across separate open/close cycles so
+	// multiple remote leaf_vlog segments exist, with the earliest segments
+	// holding keys disjoint from the hot write range ("zzz-hot/...").
+	prefixes := []string{"aaa-cold", "mmm-cold", "ttt-cold"}
+	for _, pfx := range prefixes {
+		opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, srcDir)
+		opts.ValueLog.PointerThreshold = 64
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open(src %s): %v", pfx, err)
+		}
+		for i := 0; i < 300; i++ {
+			k := fmt.Sprintf("%s/%06d", pfx, i)
+			if err := d.Set([]byte(k), coldVal); err != nil {
+				_ = d.Close()
+				t.Fatalf("Set(%s): %v", k, err)
+			}
+		}
+		if err := d.Checkpoint(); err != nil {
+			_ = d.Close()
+			t.Fatalf("Checkpoint(%s): %v", pfx, err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close(%s): %v", pfx, err)
+		}
+	}
+
+	fsb, err := NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	const remotePrefix = "hybrid-write-close"
+	manifest, err := PublishIncrementalSnapshot(ctx, nil, srcDir, fsb, remotePrefix, nil, PublishOptions{
+		SnapshotID: "snap-hybrid-write-close-1",
+	})
+	if err != nil {
+		t.Fatalf("PublishIncrementalSnapshot: %v", err)
+	}
+	var remoteLeafObjKeys []string
+	for _, seg := range manifest.RemoteSegments {
+		if strings.HasPrefix(seg.Path, "leaf_vlog/") {
+			remoteLeafObjKeys = append(remoteLeafObjKeys, joinPrefixKey(remotePrefix, seg.ObjectKey))
+		}
+	}
+	t.Logf("published snapshot: totalSegments=%d remoteLeafSegments=%d", len(manifest.RemoteSegments), len(remoteLeafObjKeys))
+	if len(remoteLeafObjKeys) < 2 {
+		t.Fatalf("expected at least 2 remote leaf_vlog segments, got %d", len(remoteLeafObjKeys))
+	}
+
+	traced := &tracingRangeFSBackend{FSBackend: fsb}
+	hybridDir := t.TempDir()
+	h, err := OpenHybridSnapshot(ctx, hybridDir, traced, remotePrefix, OpenOptions{
+		BlockSize:      4096,
+		PrefetchBlocks: 0,
+	})
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot(cold): %v", err)
+	}
+
+	traced.mu.Lock()
+	coldOpenCalls := traced.rangeCalls
+	traced.rangeCalls = 0
+	traced.rangeBytes = 0
+	traced.callsByKey = nil
+	traced.uniqueStacks = nil
+	traced.mu.Unlock()
+	if coldOpenCalls != 0 {
+		_ = h.Close()
+		t.Fatalf("cold OpenHybridSnapshot issued %d range calls, want 0", coldOpenCalls)
+	}
+
+	// Write both small inline values and large value_vlog-backed values in a
+	// disjoint hot key range ("zzz-hot/..."), then Close() without calling
+	// ValueLogGC so durable-root capture runs during flush/close.
+	hotInlineVal := []byte("inline-hot-v1")
+	hotLargeVal := bytes.Repeat([]byte("hot-large-vlog-value-payload-9876543210-"), 16)
+	for i := 0; i < 5; i++ {
+		if err := h.DB.Set([]byte(fmt.Sprintf("zzz-hot/inline/%02d", i)), hotInlineVal); err != nil {
+			_ = h.Close()
+			t.Fatalf("Set(inline %d): %v", i, err)
+		}
+		if err := h.DB.Set([]byte(fmt.Sprintf("zzz-hot/large/%02d", i)), hotLargeVal); err != nil {
+			_ = h.Close()
+			t.Fatalf("Set(large %d): %v", i, err)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close(hybrid after hot writes): %v", err)
+	}
+
+	traced.mu.Lock()
+	writeCloseCalls := traced.rangeCalls
+	writeCloseBytes := traced.rangeBytes
+	byKey := make(map[string]int, len(traced.callsByKey))
+	for k, v := range traced.callsByKey {
+		byKey[k] = v
+	}
+	stacks := traced.uniqueStacks
+	traced.rangeCalls = 0
+	traced.rangeBytes = 0
+	traced.callsByKey = nil
+	traced.uniqueStacks = nil
+	traced.mu.Unlock()
+
+	touchedLeafSegments := 0
+	for _, leafKey := range remoteLeafObjKeys {
+		if cnt := byKey[leafKey]; cnt > 0 {
+			touchedLeafSegments++
+			t.Logf("remote leaf segment %s: rangeCalls=%d", leafKey, cnt)
+		}
+	}
+	t.Logf("hot write + Close: totalRangeCalls=%d totalBytes=%d touchedLeafSegments=%d/%d",
+		writeCloseCalls, writeCloseBytes, touchedLeafSegments, len(remoteLeafObjKeys))
+	// Only the leaf segment adjacent to "zzz-hot/..." (at most 1 segment for
+	// COW merge) may be read; all earlier untouched remote leaf_vlog segments
+	// must see 0 GetRangeVerified calls.
+	if touchedLeafSegments > 1 {
+		for st, cnt := range stacks {
+			t.Logf("=== STACK (count=%d) ===\n%s", cnt, st)
+			break
+		}
+		t.Fatalf("hot write + Close touched %d/%d remote leaf_vlog segments (calls=%d bytes=%d), want <= 1 (0 untouched segments)",
+			touchedLeafSegments, len(remoteLeafObjKeys), writeCloseCalls, writeCloseBytes)
+	}
+	// Also verify no stack trace entered maintenanceReachabilityScan during write+Close.
+	for st := range stacks {
+		if strings.Contains(st, "maintenanceReachabilityScan") {
+			t.Fatalf("hot write + Close triggered remote outer-leaf read inside maintenanceReachabilityScan:\n%s", st)
+		}
+	}
+
+	// Reopen hybridDir: 0 range calls on reopen, and all hot inline, hot large,
+	// and cold remote keys must survive intact.
+	h2, err := OpenHybridSnapshot(ctx, hybridDir, traced, remotePrefix, OpenOptions{
+		BlockSize:      4096,
+		PrefetchBlocks: 0,
+	})
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot(reopen): %v", err)
+	}
+	defer func() { _ = h2.Close() }()
+
+	traced.mu.Lock()
+	reopenCalls := traced.rangeCalls
+	traced.mu.Unlock()
+	if reopenCalls != 0 {
+		t.Fatalf("reopen OpenHybridSnapshot issued %d range calls, want 0", reopenCalls)
+	}
+
+	for i := 0; i < 5; i++ {
+		if got, err := h2.DB.Get([]byte(fmt.Sprintf("zzz-hot/inline/%02d", i))); err != nil || !bytes.Equal(got, hotInlineVal) {
+			t.Fatalf("reopen Get(inline %d): err=%v match=%v", i, err, bytes.Equal(got, hotInlineVal))
+		}
+		if got, err := h2.DB.Get([]byte(fmt.Sprintf("zzz-hot/large/%02d", i))); err != nil || !bytes.Equal(got, hotLargeVal) {
+			t.Fatalf("reopen Get(large %d): err=%v match=%v", i, err, bytes.Equal(got, hotLargeVal))
+		}
+	}
+	for _, pfx := range prefixes {
+		for _, idx := range []int{0, 150, 299} {
+			k := fmt.Sprintf("%s/%06d", pfx, idx)
+			if got, err := h2.DB.Get([]byte(k)); err != nil || !bytes.Equal(got, coldVal) {
+				t.Fatalf("reopen Get(%s): err=%v match=%v", k, err, bytes.Equal(got, coldVal))
+			}
+		}
+	}
 }

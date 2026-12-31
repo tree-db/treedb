@@ -1004,9 +1004,11 @@ func (db *DB) scanCandidateExternalReferencesWithPreflightV1(ctx context.Context
 	if err := db.rebindCandidateValueLogSetWithLimitsV1(snapshot, nil); err != nil {
 		return nil, err
 	}
+	skipRemoteOuterLeaves := db.allowHybridRemoteReadWrite && db.hasRemoteLeafLogSegments()
 	result, err := db.maintenanceReachabilityScan(ctx, snapshot, maintenanceReachabilityScanOptions{
 		Collectors:                maintenanceReachabilityValueLogSegments,
 		PreDiscoveredVisibleRoots: preflight.roots,
+		SkipRemoteOuterLeaves:     skipRemoteOuterLeaves,
 	})
 	if err != nil {
 		result.countRecords.close()
@@ -1059,10 +1061,19 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 		}
 		return db.rebindCandidateValueLogSetWithLimitsV1(snapshot, limits)
 	}
+	skipRemoteOuterLeaves := db.allowHybridRemoteReadWrite && db.hasRemoteLeafLogSegments()
+	owner := db.valueLogIdentityPins.MetadataOwner()
+	scanCollectors := maintenanceReachabilityValueLogRefCounts
+	scanCountMetadata := owner
+	if skipRemoteOuterLeaves {
+		scanCollectors = maintenanceReachabilityValueLogSegments
+		scanCountMetadata = nil
+	}
 	registerValuePointers := func(rootIDs []uint64) error {
 		result, err := db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
-			Collectors:      maintenanceReachabilityValueLogRefCounts,
-			ExplicitRootIDs: rootIDs,
+			Collectors:            scanCollectors,
+			ExplicitRootIDs:       rootIDs,
+			SkipRemoteOuterLeaves: skipRemoteOuterLeaves,
 		})
 		if err != nil {
 			return err
@@ -1076,7 +1087,6 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 		}
 		return db.rebindCandidateValueLogSetWithLimitsV1(snapshot, limits)
 	}
-	owner := db.valueLogIdentityPins.MetadataOwner()
 	// Raw outer-leaf pointers can be discovered without dereferencing their
 	// segments. Register those exact canonical files first so an unreported but
 	// valid producer segment remains readable during the full closure scan.
@@ -1096,9 +1106,10 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 	}()
 	havePrimaryResult := false
 	result, err := db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
-		Collectors:      maintenanceReachabilityValueLogRefCounts,
-		CountMetadata:   owner,
-		ExplicitRootIDs: primaryRootIDs,
+		Collectors:            scanCollectors,
+		CountMetadata:         scanCountMetadata,
+		ExplicitRootIDs:       primaryRootIDs,
+		SkipRemoteOuterLeaves: skipRemoteOuterLeaves,
 	})
 	if err == nil {
 		havePrimaryResult = true
@@ -1134,16 +1145,18 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 			}
 		}
 		result, err = db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
-			Collectors:    maintenanceReachabilityValueLogRefCounts,
-			CountMetadata: owner,
+			Collectors:            scanCollectors,
+			CountMetadata:         scanCountMetadata,
+			SkipRemoteOuterLeaves: skipRemoteOuterLeaves,
 		})
 		if errors.Is(err, valuelog.ErrFileNotFound) {
 			if regErr := registerValuePointers(rootIDs); regErr != nil {
 				return nil, regErr
 			}
 			result, err = db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
-				Collectors:    maintenanceReachabilityValueLogRefCounts,
-				CountMetadata: owner,
+				Collectors:            scanCollectors,
+				CountMetadata:         scanCountMetadata,
+				SkipRemoteOuterLeaves: skipRemoteOuterLeaves,
 			})
 		}
 		if err != nil {
@@ -1156,7 +1169,7 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 	if err := db.requireDurableValueLogReferencesRegisteredV1(references); err != nil {
 		return nil, err
 	}
-	if scanned != nil {
+	if scanned != nil && !skipRemoteOuterLeaves {
 		incarnation, err := captureValueLogRefIncarnation(snapshot.idx)
 		if err != nil {
 			return nil, err

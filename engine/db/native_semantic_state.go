@@ -356,6 +356,14 @@ type CommandWALPayloadBackup struct {
 	hasPayloadCRC          bool
 	precompressedPayload   []byte
 	rawKVCompressedChecked bool
+	trustedPayloadReplaced bool
+}
+
+// TrustedPayloadReplaced reports whether ReplaceTrustedPayloadAndPrecomputeCRC
+// has replaced this intent's payload (and has not been undone by
+// RestoreTrustedPayload or cleared by Release).
+func (intent *CommandWALIntent) TrustedPayloadReplaced() bool {
+	return intent != nil && intent.trustedPayloadReplaced
 }
 
 // ReplaceTrustedPayloadAndPrecomputeCRC updates a pre-assignment trusted
@@ -376,12 +384,14 @@ func (intent *CommandWALIntent) ReplaceTrustedPayloadAndPrecomputeCRC(payload []
 		hasPayloadCRC:          intent.inner.hasPayloadCRC,
 		precompressedPayload:   intent.inner.precompressedPayload,
 		rawKVCompressedChecked: intent.inner.rawKVCompressedChecked,
+		trustedPayloadReplaced: intent.trustedPayloadReplaced,
 	}
 	intent.inner.payload = payload
 	intent.inner.precompressedPayload = nil
 	intent.inner.rawKVCompressedChecked = false
 	intent.inner.payloadCRC = 0
 	intent.inner.hasPayloadCRC = false
+	intent.trustedPayloadReplaced = true
 	intent.PrecomputePayloadCRC()
 	return backup, nil
 }
@@ -397,6 +407,7 @@ func (intent *CommandWALIntent) RestoreTrustedPayload(backup CommandWALPayloadBa
 	intent.inner.hasPayloadCRC = backup.hasPayloadCRC
 	intent.inner.precompressedPayload = backup.precompressedPayload
 	intent.inner.rawKVCompressedChecked = backup.rawKVCompressedChecked
+	intent.trustedPayloadReplaced = backup.trustedPayloadReplaced
 }
 
 // NativePointRebaseCombinable is an optional extension of

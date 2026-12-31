@@ -359,10 +359,11 @@ func (db *DB) commandWALJournalUnavailableError() error {
 // CommandWALIntent is an opaque command-WAL append/finalize token used by
 // higher-level deterministic command executors such as collections.
 type CommandWALIntent struct {
-	replayDB      *DB // Exact startup callback owner; never persisted.
-	inner         commandWALBatchIntent
-	publishTiming *CommandWALPublishTiming
-	pooled        bool // true only for opt-in intents from NewPooledCommandWALIntent
+	replayDB               *DB // Exact startup callback owner; never persisted.
+	inner                  commandWALBatchIntent
+	publishTiming          *CommandWALPublishTiming
+	pooled                 bool // true only for opt-in intents from NewPooledCommandWALIntent
+	trustedPayloadReplaced bool // true after ReplaceTrustedPayloadAndPrecomputeCRC succeeds (auto-cleared by Release)
 }
 
 var commandWALIntentPool = sync.Pool{

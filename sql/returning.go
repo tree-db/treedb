@@ -2194,7 +2194,7 @@ func execUpdateReturning(
 			if err != nil {
 				return nil, stats, err
 			}
-			allOps, err = evalMultiUpdateOpsWithDocConstraints(joinRes, stmt.Assignments, params, schema, dc)
+			allOps, err = evalMultiUpdateOpsWithMeta(joinRes, stmt.Assignments, params, schema, meta)
 			if err != nil {
 				return nil, stats, err
 			}
@@ -2318,7 +2318,7 @@ func execUpdateReturning(
 	}
 
 	ctx = ensureColumnDefaultStatementCtx(ctx)
-	ops, err := compileUpdateOpsWithDocConstraintsInto(nil, ctx, stmt.Assignments, params, schema, dc, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithMetaInto(nil, ctx, stmt.Assignments, params, schema, meta, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err
 	}

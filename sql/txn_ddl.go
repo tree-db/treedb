@@ -2226,6 +2226,9 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					cset[idx.Name] = struct{}{}
 				}
 			}
+			if pkName, ok := metaPrimaryKeyRelationName(m); ok {
+				cset[pkName] = struct{}{}
+			}
 		}
 		for _, m := range liveMetas {
 			if isReservedInternalCollection(m.Name) || droppedSet[m.Name] || stagedCreatedSet[m.Name] {
@@ -2239,25 +2242,28 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 			addLive(m)
 		}
-		// Reject staged CREATE TABLE whose own name or synthesized <table>_pkey
-		// collides with an existing constraint-backed UNIQUE index name in the
-		// same schema.
+		// Reject staged CREATE TABLE whose own name collides with an existing
+		// constraint-backed UNIQUE index or synthesized <table>_pkey, or whose
+		// synthesized <table>_pkey collides with any existing table/index/pkey
+		// relation name in the same schema.
 		for _, st := range stagedList {
 			if !st.StagedCreated || st.Name == reservedViewsCollection {
 				continue
 			}
 			sc := relationSchemaQualifier(st.Name)
+			bare := bareTableQualifier(st.Name)
 			if cset := liveConstraintIdxBySchema[sc]; cset != nil {
-				bare := bareTableQualifier(st.Name)
 				if _, dup := cset[bare]; dup {
 					releaseStagedRefs()
 					cleanupRolledBackSerialSequencesLocked(mgr, tx)
 					_ = tx.Abort()
 					return schemaErr("42P07", "relation %q already exists", bare)
 				}
-				if stMeta, mErr := tx.Meta(st.Name); mErr == nil {
-					if pkName, ok := metaPrimaryKeyRelationName(stMeta); ok {
-						if _, dup := cset[pkName]; dup {
+			}
+			if stMeta, mErr := tx.Meta(st.Name); mErr == nil {
+				if pkName, ok := metaPrimaryKeyRelationName(stMeta); ok {
+					if taken := liveTakenBySchema[sc]; taken != nil {
+						if _, dup := taken[pkName]; dup {
 							releaseStagedRefs()
 							cleanupRolledBackSerialSequencesLocked(mgr, tx)
 							_ = tx.Abort()
@@ -2289,9 +2295,30 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				taken = make(map[string]struct{})
 				liveTakenBySchema[sc] = taken
 			}
-			taken[bareTableQualifier(stMeta.Name)] = struct{}{}
+			bare := bareTableQualifier(stMeta.Name)
+			if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+				if _, dup := cset[bare]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", bare)
+				}
+			}
+			taken[bare] = struct{}{}
 			if pkName, ok := metaPrimaryKeyRelationName(stMeta); ok {
+				if _, dup := taken[pkName]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", pkName)
+				}
 				taken[pkName] = struct{}{}
+				cset := liveConstraintIdxBySchema[sc]
+				if cset == nil {
+					cset = make(map[string]struct{})
+					liveConstraintIdxBySchema[sc] = cset
+				}
+				cset[pkName] = struct{}{}
 			}
 			for _, idx := range stMeta.Indexes {
 				if !idx.Constraint {

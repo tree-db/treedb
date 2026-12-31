@@ -2189,9 +2189,45 @@ func buildCreateTableMetaWithProfile(
 		outMeta = collections.CollectionMeta{
 			Name:          stmt.Name,
 			Options:       opts,
-			Indexes:       copiedIndexes,
 			TextIndexes:   copiedTextIndexes,
 			VectorIndexes: append(initialVectorIndexes, copiedVectorIndexes...),
+		}
+		for _, copiedIdx := range copiedIndexes {
+			cols := indexColumnSpecsFromDef(copiedIdx)
+			if len(cols) == 0 {
+				continue
+			}
+			var idxOpts []DDLOption
+			if copiedIdx.Sparse {
+				idxOpts = append(idxOpts, DDLOption{Key: "sparse", Value: "true"})
+			}
+			if copiedIdx.MultiKey {
+				idxOpts = append(idxOpts, DDLOption{Key: "multi_key", Value: "true"})
+			}
+			if copiedIdx.ExpireAfterSeconds != nil {
+				idxOpts = append(idxOpts, DDLOption{Key: "expire_after_seconds", Value: strconv.FormatInt(*copiedIdx.ExpireAfterSeconds, 10)})
+			}
+			nextMeta, _, idxErr := stageCreateIndexOnMeta(outMeta, &CreateIndexStmt{
+				Name:    copiedIdx.Name,
+				Table:   stmt.Name,
+				Kind:    IndexKindBTree,
+				Unique:  copiedIdx.Unique,
+				Columns: cols,
+				Options: idxOpts,
+			})
+			if idxErr != nil {
+				return idxErr
+			}
+			if len(nextMeta.Indexes) > 0 {
+				rebuilt := &nextMeta.Indexes[len(nextMeta.Indexes)-1]
+				rebuilt.Constraint = copiedIdx.Constraint
+				if copiedIdx.PartialFilter != nil {
+					rebuilt.PartialFilter = &collections.IndexPartialFilter{
+						Conditions: slices.Clone(copiedIdx.PartialFilter.Conditions),
+					}
+				}
+			}
+			outMeta = nextMeta
 		}
 
 		// Materialize inline column-level and table-level UNIQUE constraints
@@ -2291,18 +2327,38 @@ func buildCreateTableMetaWithProfile(
 				targetPKName = targetBare + "_pkey"
 			}
 			for _, m := range metas {
-				if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
+				if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema || m.Name == stmt.Name {
 					continue
 				}
-				for _, idx := range m.Indexes {
-					if !idx.Constraint {
-						continue
+				if targetPKName != "" && bareTableQualifier(m.Name) == targetPKName {
+					return schemaErr("42P07", "relation %q already exists", targetPKName)
+				}
+				if pkName, ok := metaPrimaryKeyRelationName(m); ok {
+					if pkName == targetBare {
+						return schemaErr("42P07", "relation %q already exists", targetBare)
 					}
-					if idx.Name == targetBare {
+					if targetPKName != "" && pkName == targetPKName {
+						return schemaErr("42P07", "relation %q already exists", targetPKName)
+					}
+				}
+				for _, idx := range m.Indexes {
+					if idx.Constraint && idx.Name == targetBare {
 						return schemaErr("42P07", "relation %q already exists", targetBare)
 					}
 					if targetPKName != "" && idx.Name == targetPKName {
 						return schemaErr("42P07", "relation %q already exists", targetPKName)
+					}
+				}
+				if targetPKName != "" {
+					for _, idx := range m.TextIndexes {
+						if idx.Name == targetPKName {
+							return schemaErr("42P07", "relation %q already exists", targetPKName)
+						}
+					}
+					for _, idx := range m.VectorIndexes {
+						if idx.Name == targetPKName {
+							return schemaErr("42P07", "relation %q already exists", targetPKName)
+						}
 					}
 				}
 			}
@@ -2505,7 +2561,7 @@ func expandCreateTableLikes(
 			if isReservedInternalCollection(m.Name) {
 				continue
 			}
-			addMetaRelationNames(takenNames, m)
+			addMetaConstraintRelationNames(takenNames, m)
 		}
 		for _, cc := range stmt.Checks {
 			if cc.Name != "" {
@@ -2625,7 +2681,7 @@ func expandCreateTableLikes(
 				if err := ensureTakenNames(); err != nil {
 					return err
 				}
-				addMetaRelationNames(takenNames, srcMeta)
+				addMetaConstraintRelationNames(takenNames, srcMeta)
 				for _, idx := range srcMeta.Indexes {
 					cp := idx
 					newName := pgDefaultIndexName(stmt.Name, indexColumnSpecsFromDef(idx), func(n string) bool {
@@ -3178,7 +3234,10 @@ func indexColumnSpecsFromDef(idx collections.IndexDefinition) []IndexColumnSpec 
 	if len(idx.Components) > 0 {
 		cols := make([]IndexColumnSpec, 0, len(idx.Components))
 		for _, c := range idx.Components {
-			cols = append(cols, IndexColumnSpec{Column: c.Field})
+			cols = append(cols, IndexColumnSpec{
+				Column: c.Field,
+				Desc:   c.Direction == collections.IndexDirectionDescending,
+			})
 		}
 		return cols
 	}

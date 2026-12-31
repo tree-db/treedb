@@ -3540,7 +3540,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			if err != nil {
 				return nil, err
 			}
-			perRowOps, err = evalMultiUpdateOpsWithDocConstraints(joinRes, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints)
+			perRowOps, err = evalMultiUpdateOpsWithMeta(joinRes, stmt.Assignments, params, meta.Options.RowSchema, meta)
 			if err != nil {
 				return nil, err
 			}
@@ -3571,7 +3571,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			ctx = ensureColumnDefaultStatementCtx(ctx)
 			var err error
 			var singleOpsStack [4]compiledUpdateOp
-			singleOps, err = compileUpdateOpsWithDocConstraintsInto(singleOpsStack[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints, c.connector.mgr, stmt.Table)
+			singleOps, err = compileUpdateOpsWithMetaInto(singleOpsStack[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, meta, c.connector.mgr, stmt.Table)
 			if err != nil {
 				return nil, err
 			}
@@ -7512,7 +7512,7 @@ func execUpdateInTx(
 			return 0, err
 		}
 		defer joinRes.releaseJoinedSlab()
-		perRowOps, opsLease, err = evalMultiUpdateOpsWithDocConstraintsCore(joinRes, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints, true)
+		perRowOps, opsLease, err = evalMultiUpdateOpsWithMetaCore(joinRes, stmt.Assignments, params, meta.Options.RowSchema, meta, true)
 		joinRes.releaseJoinedSlab()
 		if err != nil {
 			return 0, err
@@ -7526,7 +7526,7 @@ func execUpdateInTx(
 		updScratch = acquireSQLSingleUpdateScratch()
 		defer releaseSQLSingleUpdateScratch(updScratch)
 		var err error
-		singleOps, err = compileUpdateOpsWithDocConstraintsInto(updScratch.opsBuf[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints, mgr, stmt.Table)
+		singleOps, err = compileUpdateOpsWithMetaInto(updScratch.opsBuf[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, meta, mgr, stmt.Table)
 		if err != nil {
 			return 0, err
 		}

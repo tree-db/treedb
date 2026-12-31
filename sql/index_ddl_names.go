@@ -208,6 +208,9 @@ func checkIndexNameNotConstraint(stmt *CreateIndexStmt, metas []collections.Coll
 		if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
 			continue
 		}
+		if pkName, ok := metaPrimaryKeyRelationName(m); ok && pkName == stmt.Name {
+			return schemaErr("42P07", "relation %q already exists", stmt.Name)
+		}
 		for _, idx := range m.Indexes {
 			if idx.Constraint && idx.Name == stmt.Name {
 				if stmt.IfNotExists && m.Name == stmt.Table {
@@ -294,9 +297,9 @@ func withDefaultIndexNameFromMetas(metas []collections.CollectionMeta, stmt *Cre
 		if isReservedInternalCollection(m.Name) {
 			continue
 		}
-		addMetaRelationNames(taken, m)
+		addMetaConstraintRelationNames(taken, m)
 	}
-	addMetaRelationNames(taken, target)
+	addMetaConstraintRelationNames(taken, target)
 	cp := *stmt
 	cp.Name = pgDefaultIndexName(stmt.Table, stmt.Columns, func(n string) bool {
 		_, ok := taken[n]

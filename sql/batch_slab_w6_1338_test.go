@@ -91,19 +91,38 @@ func TestW6C1_ValuesSlabPoolClassesAndZeroRetention(t *testing.T) {
 		t.Fatalf("oversized slab: len=%d handle=%v, want len=%d handle=nil", len(big), bigHandle, maxPooledValuesSlabLen+1)
 	}
 
-	// Verify putPooledValuesSlab zeroes every slot across full capacity (including tail beyond n).
+	// Verify returned slice is 3-index capped to n and putPooledValuesSlab zeroes
+	// all used slots (leaving no stale values across full capacity).
 	slab, h := getPooledValuesSlab(17)
-	if len(slab) != 17 || h == nil || cap(h.buf) != 32 {
-		t.Fatalf("getPooledValuesSlab(17): len=%d h=%+v", len(slab), h)
+	if len(slab) != 17 || cap(slab) != len(slab) || h == nil || cap(h.buf) != 32 || h.usedLen != 17 {
+		t.Fatalf("getPooledValuesSlab(17): len=%d cap=%d h=%+v", len(slab), cap(slab), h)
 	}
-	full := h.buf[:cap(h.buf)]
-	for i := range full {
-		full[i] = query.StringValue(fmt.Sprintf("secret_%d", i))
+	for i := range slab {
+		slab[i] = query.StringValue(fmt.Sprintf("secret_%d", i))
 	}
 	putPooledValuesSlab(h)
+	if h.usedLen != 0 {
+		t.Fatalf("usedLen not reset after putPooledValuesSlab: %d", h.usedLen)
+	}
 	for i, v := range h.buf[:cap(h.buf)] {
 		if v.Kind != 0 || v.Bytes != nil || v.Elems != nil || v.I64 != 0 {
 			t.Fatalf("slot %d not cleared after putPooledValuesSlab: %+v", i, v)
+		}
+	}
+
+	// Verify usedLen == 0 fallback clears the full classCap.
+	_, hf := getPooledValuesSlab(17)
+	if hf == nil || cap(hf.buf) != 32 {
+		t.Fatalf("getPooledValuesSlab(17) fallback: h=%+v", hf)
+	}
+	for i := range hf.buf[:cap(hf.buf)] {
+		hf.buf[i] = query.StringValue(fmt.Sprintf("tail_%d", i))
+	}
+	hf.usedLen = 0
+	putPooledValuesSlab(hf)
+	for i, v := range hf.buf[:cap(hf.buf)] {
+		if v.Kind != 0 || v.Bytes != nil || v.Elems != nil || v.I64 != 0 {
+			t.Fatalf("fallback slot %d not cleared after putPooledValuesSlab: %+v", i, v)
 		}
 	}
 }

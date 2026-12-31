@@ -208,8 +208,8 @@ func TestPGSerialAutoIncrementExplicitAndReopen(t *testing.T) {
 			}
 		}
 		reopenRow := got[len(wantPrefix)]
-		if reopenRow.label != "after_reopen" || reopenRow.id < 13 || reopenRow.id > 12+4096 {
-			t.Fatalf("row[%d] = %v, want label=after_reopen and 13 <= id <= %d", len(wantPrefix), reopenRow, 12+4096)
+		if reopenRow.label != "after_reopen" || reopenRow.id < 13 || reopenRow.id > 12+65536 {
+			t.Fatalf("row[%d] = %v, want label=after_reopen and 13 <= id <= %d", len(wantPrefix), reopenRow, 12+65536)
 		}
 
 		// TRUNCATE resets sequence back to 1.
@@ -441,8 +441,8 @@ func TestPGSerialPersistedHighWaterMarkAcrossDeleteAndReopen(t *testing.T) {
 		if err := db.QueryRowContext(ctx, "INSERT INTO seq_del (name) VALUES ('after_delete_reopen') RETURNING id").Scan(&nextID); err != nil {
 			t.Fatalf("INSERT after delete+reopen: %v", err)
 		}
-		if nextID < 3 || nextID > 2+4096 {
-			t.Fatalf("next SERIAL id after delete+reopen = %d, want in [3, %d]", nextID, 2+4096)
+		if nextID < 3 || nextID > 2+65536 {
+			t.Fatalf("next SERIAL id after delete+reopen = %d, want in [3, %d]", nextID, 2+65536)
 		}
 
 		// TRUNCATE resets persisted high-water mark as well.
@@ -532,8 +532,8 @@ func TestPGSerialAddSecondSerialPreservesExistingCounter(t *testing.T) {
 		if err := db.QueryRowContext(ctx, "INSERT INTO multi_seq (name) VALUES ('r5') RETURNING id, other").Scan(&id, &other); err != nil {
 			t.Fatalf("INSERT after reopen: %v", err)
 		}
-		if id < 5 || id > 4+4096 || other < 3 || other > 2+4096 || id == other {
-			t.Fatalf("after reopen got (id=%d, other=%d), want id in [5, %d], other in [3, %d], id != other", id, other, 4+4096, 2+4096)
+		if id < 5 || id > 4+65536 || other < 3 || other > 2+65536 || id == other {
+			t.Fatalf("after reopen got (id=%d, other=%d), want id in [5, %d], other in [3, %d], id != other", id, other, 4+65536, 2+65536)
 		}
 	}
 }

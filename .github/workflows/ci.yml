@@ -48,6 +48,7 @@ jobs:
     timeout-minutes: 25
     env:
       CGO_ENABLED: "0"
+      GOMEMLIMIT: "8GiB"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -75,7 +76,7 @@ jobs:
         run: |
           umask 0022
           python3 -B -m unittest discover -s .github/scripts -p '*_test.py'
-          go vet -trimpath ./...
+          go vet -trimpath -p=2 ./...
           GOOS=js GOARCH=wasm go build -trimpath ./readonly
           GOOS=wasip1 GOARCH=wasm go build -trimpath -o /dev/null ./examples/treedb_wasi
       - name: Prune unused Go build cache entries (main only)

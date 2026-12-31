@@ -156,7 +156,7 @@ func TestTypedColumnAdapterDecodeGranuleMiss_Int64AndNullableAllocAndNoAliasing(
 			PrimaryID: int64(r + 1),
 			Values: map[string]columnDeclaredValue{
 				"i8_col":   {Type: ColumnStoreValueInt64, Present: true, Int64: int64((r % 200) - 100)},
-				"i16_col":  {Type: ColumnStoreValueInt64, Present: true, Int64: int64((r%40000) - 20000)},
+				"i16_col":  {Type: ColumnStoreValueInt64, Present: true, Int64: int64((r % 40000) - 20000)},
 				"i64_col":  {Type: ColumnStoreValueInt64, Present: true, Int64: (int64(1) << 50) + int64(r)*1315423911},
 				"null_i64": nullI64,
 				"null_str": nullStr,

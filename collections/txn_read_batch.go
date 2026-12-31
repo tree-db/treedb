@@ -353,7 +353,7 @@ func (tx *Transaction) RunSortedBatchRanges(
 	if tx.closed {
 		return ErrTxnClosed
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
 	if err != nil {
 		return err
 	}

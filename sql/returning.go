@@ -746,13 +746,10 @@ func loadReturningMemTableByIDs(
 		var docVal query.Value
 		switch actualFmt {
 		case collections.DocumentFormatTemplateV1:
-			if len(raw) > 0 && raw[0] != '{' && mat != nil {
-				var mErr error
-				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
-				if mErr != nil {
-					return nil, mErr
-				}
-				raw = matBuf
+			var mErr error
+			raw, mErr = materializeTemplateV1DocJSON(raw, nil, false, mat, nil, &matBuf)
+			if mErr != nil {
+				return nil, mErr
 			}
 			fields = decodeJSONFields(raw)
 			if len(raw) > 0 {
@@ -1092,13 +1089,10 @@ func buildReturningMemTableFromDocs(
 		var docVal query.Value
 		switch docFmt {
 		case collections.DocumentFormatTemplateV1:
-			if len(raw) > 0 && raw[0] != '{' && mat != nil {
-				var mErr error
-				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
-				if mErr != nil {
-					return nil, mErr
-				}
-				raw = matBuf
+			var mErr error
+			raw, mErr = materializeTemplateV1DocJSON(raw, nil, false, mat, nil, &matBuf)
+			if mErr != nil {
+				return nil, mErr
 			}
 			fields = decodeJSONFields(raw)
 			if len(raw) > 0 {
@@ -2200,7 +2194,7 @@ func execUpdateReturning(
 			if err != nil {
 				return nil, stats, err
 			}
-			allOps, err = evalMultiUpdateOpsWithDocConstraints(joinRes, stmt.Assignments, params, schema, dc)
+			allOps, err = evalMultiUpdateOpsWithMeta(joinRes, stmt.Assignments, params, schema, meta)
 			if err != nil {
 				return nil, stats, err
 			}
@@ -2324,7 +2318,7 @@ func execUpdateReturning(
 	}
 
 	ctx = ensureColumnDefaultStatementCtx(ctx)
-	ops, err := compileUpdateOpsWithDocConstraintsInto(nil, ctx, stmt.Assignments, params, schema, dc, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithMetaInto(nil, ctx, stmt.Assignments, params, schema, meta, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err
 	}

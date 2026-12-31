@@ -39,6 +39,7 @@ import (
 )
 
 const (
+	collectionMetaVersionV9      = 9
 	collectionMetaVersionV8      = 8
 	collectionMetaVersion        = 7
 	collectionMetaVersionV6      = 6
@@ -332,6 +333,7 @@ type updateBatchItem struct {
 	hasBSONSet                    bool
 	allowTemplateV1StoredDocument bool
 	trustedRowSchema              bool
+	allowRequiresRLS              bool
 	changeOp                      ChangeOperationType
 	replaceDoc                    []byte
 }
@@ -546,16 +548,23 @@ type CollectionManager struct {
 	txnMinActiveSeq     atomic.Uint64
 	txnActiveRecomputes atomic.Uint64
 
-	changeStreamActive   atomic.Bool
-	changeStreamCommitMu sync.RWMutex
-	rlsAnyEnabled        atomic.Bool
-	rlsMu                sync.RWMutex
-	rlsPolicies          map[string]*rlsPolicySlot
-	rlsBitmapCache       rlsTenantBitmapCache
-	changeStreamInitMu   sync.Mutex
-	changeStreams        *changeStreamHub
-	changeStreamShared   atomic.Pointer[sharedChangeStreamState]
-	changeStreamOwner    atomic.Uint64
+	changeStreamActive       atomic.Bool
+	changeStreamCommitMu     sync.RWMutex
+	rlsAnyEnabled            atomic.Bool
+	rlsMu                    sync.RWMutex
+	rlsPolicies              map[string]*rlsPolicySlot
+	swapBackupRLS            map[string]swapBackupRLSBinding
+	swapBackupRLSSeq         uint64
+	rlsExplicitDisabled      map[string]struct{}
+	rlsExplicitDisabledCount atomic.Int64
+	stagingMu                sync.RWMutex
+	privateStaging           map[string]privateStagingReservation
+	privateStagingSeq        atomic.Uint64
+	rlsBitmapCache           rlsTenantBitmapCache
+	changeStreamInitMu       sync.Mutex
+	changeStreams            *changeStreamHub
+	changeStreamShared       atomic.Pointer[sharedChangeStreamState]
+	changeStreamOwner        atomic.Uint64
 }
 
 type collectionManagerOptions struct {
@@ -584,6 +593,8 @@ type Collection struct {
 	name                                 string
 	openedNamespaceEpoch                 uint64
 	hasNamespaceEpoch                    bool
+	privateStagingLease                  *PrivateStagingLease
+	commandWALReplay                     bool
 	meta                                 atomic.Pointer[CollectionMeta]
 	catalogMu                            sync.RWMutex
 	catalogCommitSeq                     uint64
@@ -605,6 +616,7 @@ type Collection struct {
 	vectorIndexLoadMu                    sync.Mutex
 	testPurgeTTLBeforeDeleteHook         atomic.Pointer[func()]
 	testBeforeSingleCandidateRecheckHook atomic.Pointer[func([]byte)]
+	testBeforeInsertChangeStreamEmitHook atomic.Pointer[func()]
 	ttlDeleteMu                          sync.Mutex
 	vectorIndexMutationMu                sync.Mutex
 	vectorIndexesMu                      sync.RWMutex
@@ -1725,6 +1737,80 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(dst, docu
 	return out, true, nil
 }
 
+// IsStagedTemplateV1Envelope reports whether doc starts with a self-contained
+// template-v1 ingest envelope header (TD1I or TD1H).
+func IsStagedTemplateV1Envelope(doc []byte) bool {
+	return hasTemplateV1Magic(doc, templateV1InputMagic) || hasTemplateV1Magic(doc, templateV1InsertDocumentMagic)
+}
+
+// PatchStagedTemplateV1Document applies native TemplateV1FieldPatch operations
+// to a staged JSON or self-contained TD1I/TD1H template-v1 document without
+// requiring a committed collection materializer, returning a self-contained
+// TD1I+TD1H ingest envelope that preserves native typed values (including raw bytes).
+func PatchStagedTemplateV1Document(document []byte, patches []TemplateV1FieldPatch) ([]byte, bool, error) {
+	base := document
+	if !IsStagedTemplateV1Envelope(base) {
+		var enc TemplateV1Encoder
+		encoded, err := enc.EncodeDocumentJSON(base)
+		if err != nil {
+			return nil, false, err
+		}
+		base = encoded
+	}
+	storedDoc, resolver, err := prepareStagedTemplateV1ForLocalPatch(base, nil, materializerLocalTemplateIDBaseInput)
+	if err != nil {
+		return nil, false, err
+	}
+	patched, changed, _, err := PatchTemplateV1StoredDocumentInto(nil, storedDoc, patches, resolver, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if !changed {
+		return base, false, nil
+	}
+	patchedStored := patched
+	patchedResolver := resolver
+	if IsStagedTemplateV1Envelope(patched) {
+		preparedDoc, nextResolver, pErr := prepareStagedTemplateV1ForLocalPatch(patched, resolver, materializerLocalTemplateIDBasePatched)
+		if pErr != nil {
+			return nil, false, pErr
+		}
+		patchedStored = preparedDoc
+		patchedResolver = nextResolver
+	}
+	m := &StoredDocumentJSONMaterializer{documentFormat: DocumentFormatTemplateV1}
+	out, err := m.storedTemplateV1ToIngestEnvelopeInto(nil, patchedStored, patchedResolver, false, true)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
+}
+
+// MaterializeStagedTemplateV1JSON decodes a self-contained TD1I/TD1H staged
+// template-v1 envelope into canonical JSON without requiring a committed collection.
+func MaterializeStagedTemplateV1JSON(document []byte) ([]byte, error) {
+	return materializeTemplateV1InputEnvelopeJSON(document)
+}
+
+// ExtractStagedTemplateV1Fields projects native scalar fields (including raw
+// bytes) from a self-contained TD1I/TD1H staged template-v1 envelope without
+// requiring a committed collection.
+func ExtractStagedTemplateV1Fields(document []byte, paths []string, out []ProjectedScalar) (bool, error) {
+	if len(paths) == 0 {
+		return true, nil
+	}
+	root, _, err := buildProjectorTrieCached(paths)
+	if err != nil {
+		return false, err
+	}
+	p := &RowFieldProjector{
+		format:   DocumentFormatTemplateV1,
+		numPaths: len(paths),
+		root:     root,
+	}
+	return p.Extract(document, out)
+}
+
 // StoredDocumentTemplateV1IngestEnvelope converts a stored (TD1D) or ingest
 // (TD1I/TD1H) template-v1 document into a caller-owned self-contained
 // TD1I+TD1H ingest envelope carrying all referenced template definitions,
@@ -2768,6 +2854,14 @@ type IndexComponent struct {
 	Direction IndexDirection `json:"direction"`
 }
 
+// DeclaredColumnType persists a column's canonical SQL type spelling on
+// EngineDocument collections independently of DocumentConstraints.
+type DeclaredColumnType struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	FoldName bool   `json:"fold_name,omitempty"`
+}
+
 type CollectionOptions struct {
 	AllowArrayValuesInIndex bool `json:"allow_array_values_in_index,omitempty"`
 	// Engine declares the first-class storage and query engine preset for this
@@ -2788,6 +2882,11 @@ type CollectionOptions struct {
 	// order independently of physical storage projection order (e.g. when
 	// WITH (columns = ...) reorders or projects columns).
 	DeclaredColumns *[]string `json:"declared_columns,omitempty"`
+	// DeclaredColumnTypes optionally persists canonical SQL type declarations
+	// for EngineDocument columns independently of DocumentConstraints so
+	// SHOW CREATE TABLE and ALTER TABLE can preserve and replay declared types
+	// without inventing constraints.
+	DeclaredColumnTypes *[]DeclaredColumnType `json:"declared_column_types,omitempty"`
 	// TypedColumnOrderBy persists the declared SQL ORDER BY (col1, col2, ...)
 	// clustering order for typed-column and hybrid tables across reopen.
 	TypedColumnOrderBy *[]string `json:"typed_column_order_by,omitempty"`
@@ -2916,20 +3015,24 @@ type QuantizedVectorIndexDefinition struct {
 }
 
 type CollectionMeta struct {
-	Name          string                  `json:"name"`
-	Options       CollectionOptions       `json:"options,omitempty"`
-	Indexes       []IndexDefinition       `json:"indexes,omitempty"`
-	VectorIndexes []VectorIndexDefinition `json:"vector_indexes,omitempty"`
-	TextIndexes   []TextIndexDefinition   `json:"text_indexes,omitempty"`
+	Name           string                  `json:"name"`
+	Options        CollectionOptions       `json:"options,omitempty"`
+	Indexes        []IndexDefinition       `json:"indexes,omitempty"`
+	VectorIndexes  []VectorIndexDefinition `json:"vector_indexes,omitempty"`
+	TextIndexes    []TextIndexDefinition   `json:"text_indexes,omitempty"`
+	PrivateStaging bool                    `json:"private_staging,omitempty"`
+	RequiresRLS    bool                    `json:"requires_rls,omitempty"`
 }
 
 type collectionMetaDisk struct {
-	Version       int                     `json:"version"`
-	Name          string                  `json:"name"`
-	Options       CollectionOptions       `json:"options,omitempty"`
-	Indexes       []IndexDefinition       `json:"indexes,omitempty"`
-	VectorIndexes []VectorIndexDefinition `json:"vector_indexes,omitempty"`
-	TextIndexes   []TextIndexDefinition   `json:"text_indexes,omitempty"`
+	Version        int                     `json:"version"`
+	Name           string                  `json:"name"`
+	Options        CollectionOptions       `json:"options,omitempty"`
+	Indexes        []IndexDefinition       `json:"indexes,omitempty"`
+	VectorIndexes  []VectorIndexDefinition `json:"vector_indexes,omitempty"`
+	TextIndexes    []TextIndexDefinition   `json:"text_indexes,omitempty"`
+	PrivateStaging bool                    `json:"private_staging,omitempty"`
+	RequiresRLS    bool                    `json:"requires_rls,omitempty"`
 }
 
 type collectionCatalog struct {
@@ -3425,6 +3528,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 				}
 				if opts.registerBackendHooks {
 					manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
+					manager.reclaimAbandonedPrivateStagingCollections()
 				}
 				if coord := collectionDBSchemaCoordinatorForDB(database); coord != nil {
 					coord.registerNativeManager(manager)
@@ -3468,6 +3572,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 				RunCollectionMaintenance:  manager.runCollectionStorageMaintenance,
 			})
 			manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
+			manager.reclaimAbandonedPrivateStagingCollections()
 		}
 	}
 	return manager
@@ -3561,6 +3666,8 @@ func (m *CollectionManager) closeManagerOwned() error {
 	queryReadyErr := m.closeCollectionQueryReadyGenerationCaches()
 	cacheErr := m.closeCollectionVectorIndexPreparedSearchCaches()
 	flushErr := m.FlushAll()
+	m.clearSwapBackupRLSRegistry()
+	m.releaseOwnedPrivateStagingReservations()
 	if backend := m.rawBackendDB(); backend != nil {
 		_ = globalColumnAssetMmapPool.InvalidateRoot(collectionBackendColumnAssetRootDir(backend))
 	}
@@ -5604,6 +5711,9 @@ func (m *CollectionManager) CreateCollection(meta *CollectionMeta) (*CollectionM
 	if meta == nil {
 		return nil, errors.New("collections: nil collection metadata")
 	}
+	if meta.PrivateStaging {
+		return nil, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
 	normalized, err := normalizeCollectionMeta(*meta)
 	if err != nil {
 		return nil, err
@@ -5615,6 +5725,9 @@ func (m *CollectionManager) CreateCollection(meta *CollectionMeta) (*CollectionM
 // whether a compatible collection already existed under the catalog owner.
 // It does not accept an externally assigned intent or run a preflight callback.
 func (m *CollectionManager) CreateCollectionWithStatus(meta CollectionMeta) (*CollectionMeta, bool, error) {
+	if meta.PrivateStaging {
+		return nil, false, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
 	if m != nil && m.nativeJSON != nil {
 		if m.isClosing() {
 			return nil, false, backenddb.ErrClosed
@@ -5644,6 +5757,9 @@ func (m *CollectionManager) CreateCollectionWithStatus(meta CollectionMeta) (*Co
 // normal collection catalog executor while covering a command-WAL frame that
 // was already appended by a deterministic apply layer.
 func (m *CollectionManager) CreateCollectionWithCommandWALIntent(meta CollectionMeta, commandWALIntent *backenddb.CommandWALIntent) (*CollectionMeta, error) {
+	if meta.PrivateStaging {
+		return nil, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
 	if m != nil && m.initializationError != nil {
 		return nil, m.initializationError
 	}
@@ -5683,6 +5799,9 @@ func (m *CollectionManager) CreateCollectionWithPreparedCommandWALIntentStatus(m
 // status-returning form of CreateCollectionWithPreparedCommandWALIntent with an
 // extra publish preflight composed after the existing-schema no-op check.
 func (m *CollectionManager) CreateCollectionWithPreparedCommandWALIntentStatusAndPreflight(meta CollectionMeta, prepareCommandWALIntent func() (*backenddb.CommandWALIntent, error), extraPreflight backenddb.OrderedRootGroupPreflight) (*CollectionMeta, bool, error) {
+	if meta.PrivateStaging {
+		return nil, false, errors.New("collections: PrivateStaging requires CreatePrivateStagingCollection")
+	}
 	if m != nil && m.initializationError != nil {
 		return nil, false, m.initializationError
 	}
@@ -5708,11 +5827,16 @@ func (m *CollectionManager) createCollectionWithCommandWALIntent(normalized Coll
 }
 
 func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normalized CollectionMeta, commandWALIntent *backenddb.CommandWALIntent, prepareCommandWALIntent func() (*backenddb.CommandWALIntent, error), extraPreflight backenddb.OrderedRootGroupPreflight) (*CollectionMeta, bool, error) {
+	created, _, existed, err := m.createCollectionWithPreparedCommandWALIntentAndHook(normalized, commandWALIntent, prepareCommandWALIntent, extraPreflight, nil)
+	return created, existed, err
+}
+
+func (m *CollectionManager) createCollectionWithPreparedCommandWALIntentAndHook(normalized CollectionMeta, commandWALIntent *backenddb.CommandWALIntent, prepareCommandWALIntent func() (*backenddb.CommandWALIntent, error), extraPreflight backenddb.OrderedRootGroupPreflight, onInstalled func(incarnation uint64)) (*CollectionMeta, uint64, bool, error) {
 	coveredCommandWALIntent := commandWALIntent != nil && commandWALIntent.AssignedLSN() != 0
 	coveredCommandWALIntent = coveredCommandWALIntent || prepareCommandWALIntent != nil
 	if !coveredCommandWALIntent {
 		if err := validateColumnStoreProfileSupportForDB(m.db, normalized.Options.ColumnStore, "create"); err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 	}
 	unlockSchema := func() {}
@@ -5745,35 +5869,43 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 	}
 	snap := m.db.AcquireStableSnapshot()
 	if snap == nil {
-		return nil, false, backenddb.ErrClosed
+		return nil, 0, false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
 	existing, err := loadCollectionCatalog(snap, normalized.Name)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	if existing != nil {
+		if normalized.PrivateStaging && commandWALIntent == nil && prepareCommandWALIntent == nil {
+			// A colliding private staging create must report existence without
+			// touching the existing collection or installing any visibility fence.
+			return nil, 0, true, nil
+		}
+		if !normalized.PrivateStaging && existing.meta.PrivateStaging && commandWALIntent == nil && prepareCommandWALIntent == nil {
+			return nil, 0, false, ErrTxnConflict
+		}
 		if !sameCollectionMeta(existing.meta, normalized) {
-			return nil, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible", ErrCollectionSchemaIncompatible, normalized.Name)
+			return nil, 0, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible", ErrCollectionSchemaIncompatible, normalized.Name)
 		}
 		commandWALIntent, err := prepareIntent()
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		if commandWALIntent != nil {
 			if err := m.publishCommandWALNoop(commandWALIntent, false); err != nil {
-				return nil, false, err
+				return nil, 0, false, err
 			}
 		}
-		return existing.meta.copy(), true, nil
+		return existing.meta.copy(), 0, true, nil
 	}
 	encoded, err := encodeCollectionMeta(normalized)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	plan, err := m.buildCreateCollectionInitialTextV2Plan(normalized)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	iterators := make([]iterator.UnsafeIterator, 0, len(plan.rootNames))
 	defer func() {
@@ -5795,6 +5927,7 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 	if hook := testBeforeCreateCollectionPublishHook.ptr.Load(); hook != nil && hook.fn != nil {
 		hook.fn(normalized)
 	}
+	var installedInc uint64
 	buildSystemUpdates := func(current *backenddb.Snapshot, rootIDs []uint64) (map[string][]byte, error) {
 		if len(rootIDs) != len(plan.rootNames) {
 			return nil, unexpectedOrderedRootCountError(normalized.Name, len(plan.rootNames), len(rootIDs))
@@ -5814,6 +5947,7 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 		if err != nil {
 			return nil, err
 		}
+		installedInc = nextIdentity
 		updates := createCollectionSystemUpdates(normalized.Name, encoded, plan.rootNames, rootIDs)
 		for key, value := range identityUpdates {
 			updates[key] = value
@@ -5869,11 +6003,11 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 	if m.db.CommandWALEnabled() || commandWALIntent != nil || prepareCommandWALIntent != nil {
 		commandWALIntent, err := prepareIntent()
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		intent, err := m.newCatalogCreateCollectionCommandWALIntent(normalized, commandWALIntent)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		err = m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
 			_, _, publishErr := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(ordered, preflight, intent, func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
@@ -5887,12 +6021,18 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 		if err != nil {
 			if errors.Is(err, errCreateCollectionNoopExistingSchema) {
 				finishCreateCount(false)
-				return normalized.copy(), true, nil
+				return normalized.copy(), 0, true, nil
 			}
-			return nil, false, err
+			if backenddb.CommitPublicationAccepted(err) && installedInc != 0 {
+				return normalized.copy(), installedInc, false, err
+			}
+			return nil, 0, false, err
 		}
 		finishCreateCount(true)
-		return normalized.copy(), false, nil
+		if onInstalled != nil && installedInc != 0 {
+			onInstalled(installedInc)
+		}
+		return normalized.copy(), installedInc, false, nil
 	}
 	if len(ordered) == 0 {
 		_, _, err = m.db.PublishOrderedRootGroupWithSystemBuilder(nil, func([]uint64) (result iterator.UnsafeIterator, resultErr error) {
@@ -5936,13 +6076,19 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 	}
 	if errors.Is(err, errCreateCollectionNoopExistingSchema) {
 		finishCreateCount(false)
-		return normalized.copy(), true, nil
+		return normalized.copy(), 0, true, nil
 	}
 	if err != nil {
-		return nil, false, err
+		if backenddb.CommitPublicationAccepted(err) && installedInc != 0 {
+			return normalized.copy(), installedInc, false, err
+		}
+		return nil, 0, false, err
 	}
 	finishCreateCount(true)
-	return normalized.copy(), false, nil
+	if onInstalled != nil && installedInc != 0 {
+		onInstalled(installedInc)
+	}
+	return normalized.copy(), installedInc, false, nil
 }
 
 func (m *CollectionManager) createCollectionExistingSchemaPreflight(normalized CollectionMeta, extra backenddb.OrderedRootGroupPreflight) backenddb.OrderedRootGroupPreflight {
@@ -6036,8 +6182,585 @@ func (m *CollectionManager) ValidateCollectionIncarnation(col *Collection) error
 	return nil
 }
 
+func (m *CollectionManager) stagingFence() (*sync.RWMutex, *map[string]privateStagingReservation, *atomic.Uint64) {
+	if dbCoord := collectionDBSchemaCoordinatorForDB(m.backingDB()); dbCoord != nil {
+		return &dbCoord.stagingMu, &dbCoord.privateStaging, &dbCoord.privateStagingSeq
+	}
+	return &m.stagingMu, &m.privateStaging, &m.privateStagingSeq
+}
+
+func isPrivateStagingCollectionOnDB(db *backenddb.DB, name string) bool {
+	if db == nil || name == "" {
+		return false
+	}
+	dbCoord := collectionDBSchemaCoordinatorForDB(db)
+	if dbCoord == nil {
+		return false
+	}
+	dbCoord.stagingMu.RLock()
+	_, active := dbCoord.privateStaging[name]
+	dbCoord.stagingMu.RUnlock()
+	return active
+}
+
+func isPrivateStagingIncarnationOnDB(db *backenddb.DB, name string, incarnation uint64) bool {
+	if db == nil || name == "" || incarnation == 0 {
+		return false
+	}
+	dbCoord := collectionDBSchemaCoordinatorForDB(db)
+	if dbCoord == nil {
+		return false
+	}
+	dbCoord.stagingMu.RLock()
+	res, active := dbCoord.privateStaging[name]
+	dbCoord.stagingMu.RUnlock()
+	return active && res.incarnation == incarnation
+}
+
+// nativeCollectionStateAccessible checks whether a resolved native collection
+// incarnation is accessible under privateLease / allowPrivate. When a
+// privateStagingLease is supplied (a staging handle), it MUST match the
+// resolved incarnation even if the collection name was later reused publicly.
+func nativeCollectionStateAccessible(db *backenddb.DB, name string, incarnation uint64, metaPrivateStaging bool, privateLease *PrivateStagingLease, allowPrivate bool) bool {
+	if privateLease != nil {
+		return privateLease.matchesDB(db, name, incarnation)
+	}
+	if allowPrivate {
+		return true
+	}
+	return !metaPrivateStaging && !isPrivateStagingIncarnationOnDB(db, name, incarnation)
+}
+
+func (m *CollectionManager) isPrivateStagingCollection(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	mu, priv, _ := m.stagingFence()
+	mu.RLock()
+	_, active := (*priv)[name]
+	mu.RUnlock()
+	return active
+}
+
+func ownsPrivateStagingOnDB(db *backenddb.DB, name string, token, incarnation uint64) bool {
+	if db == nil || name == "" || token == 0 || incarnation == 0 {
+		return false
+	}
+	dbCoord := collectionDBSchemaCoordinatorForDB(db)
+	if dbCoord == nil {
+		return false
+	}
+	dbCoord.stagingMu.RLock()
+	res, active := dbCoord.privateStaging[name]
+	dbCoord.stagingMu.RUnlock()
+	return active && res.token == token && res.incarnation == incarnation
+}
+
+func (m *CollectionManager) ownsPrivateStagingCollection(name string, token, incarnation uint64) bool {
+	if m == nil || name == "" || token == 0 || incarnation == 0 {
+		return false
+	}
+	mu, priv, _ := m.stagingFence()
+	mu.RLock()
+	res, active := (*priv)[name]
+	mu.RUnlock()
+	return active && res.token == token && res.incarnation == incarnation
+}
+
+// PrivateStagingLease binds cleanup, swap publication, and temporary RLS
+// management to an active CreatePrivateStagingCollection reservation and its
+// nonzero catalog incarnation.
+type PrivateStagingLease struct {
+	mgr         *CollectionManager
+	name        string
+	token       uint64
+	incarnation uint64
+	released    atomic.Bool
+}
+
+func (l *PrivateStagingLease) matchesDB(db *backenddb.DB, name string, incarnation uint64) bool {
+	if l == nil || l.mgr == nil || l.released.Load() || l.name != name || l.incarnation == 0 || l.incarnation != incarnation {
+		return false
+	}
+	if db != nil && l.mgr.backingDB() != db {
+		return false
+	}
+	return l.mgr.ownsPrivateStagingCollection(l.name, l.token, l.incarnation)
+}
+
+// Matches reports whether l currently owns the active private staging
+// incarnation (name, incarnation) on m's backing database.
+func (l *PrivateStagingLease) Matches(m *CollectionManager, name string, incarnation uint64) bool {
+	if m == nil {
+		return false
+	}
+	return l.matchesDB(m.backingDB(), name, incarnation)
+}
+
+// CaptureFreshness captures a point-in-time freshness token for the owned
+// private staging collection while the lease is active.
+func (l *PrivateStagingLease) CaptureFreshness() (CollectionFreshnessToken, error) {
+	if l == nil || l.mgr == nil || l.incarnation == 0 || !l.mgr.ownsPrivateStagingCollection(l.name, l.token, l.incarnation) {
+		return CollectionFreshnessToken{}, ErrTxnConflict
+	}
+	return l.mgr.captureCollectionFreshnessWithPrivacy(l.name, l)
+}
+
+func markPrivateStagingReclaimDirty(db *backenddb.DB) {
+	if db == nil {
+		return
+	}
+	if dbCoord := collectionDBSchemaCoordinatorForDB(db); dbCoord != nil {
+		dbCoord.stagingReclaimGen.Add(1)
+	}
+}
+
+// Release ends the private staging visibility fence for this reservation.
+// Persisted PrivateStaging catalog markers and backup RLS bindings remain
+// intact so an unconsumed or failed-drop staging collection stays hidden from
+// public APIs and can be reclaimed safely by incarnation.
+func (l *PrivateStagingLease) Release() {
+	if l == nil || l.mgr == nil || !l.released.CompareAndSwap(false, true) {
+		return
+	}
+	mu, priv, _ := l.mgr.stagingFence()
+	mu.Lock()
+	if cur, ok := (*priv)[l.name]; ok && cur.token == l.token {
+		delete(*priv, l.name)
+	}
+	mu.Unlock()
+	markPrivateStagingReclaimDirty(l.mgr.rawBackendDB())
+}
+
+// consumeOnSwapPublication restores any temporary incarnation-scoped RLS
+// binding owned by this lease on its originating manager before releasing
+// the lease after confirmed swap publication. Private staging collections
+// never emit change-stream events, so restoring their temporary RLS binding
+// must not trim durable change-stream history by name.
+func (l *PrivateStagingLease) consumeOnSwapPublication() {
+	if l == nil || l.mgr == nil {
+		return
+	}
+	mu, priv, _ := l.mgr.stagingFence()
+	mu.Lock()
+	if cur, ok := (*priv)[l.name]; ok && cur.token == l.token {
+		delete(*priv, l.name)
+	}
+	if l.incarnation != 0 {
+		l.mgr.restoreSwapBackupRLSPolicyByIncarnationWithHistory(l.name, l.incarnation, false)
+	}
+	mu.Unlock()
+}
+
+func (c *Collection) loadLegacySchemaWriteCatalog(snap *backenddb.Snapshot, isReplay bool) (*collectionCatalog, error) {
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil {
+		return nil, err
+	}
+	if catalog == nil {
+		return nil, errCollectionNotFound
+	}
+	if !isReplay {
+		allowed, privErr := c.allowsLegacyPrivateStagingCatalog(snap, catalog)
+		if privErr != nil {
+			return nil, privErr
+		}
+		if !allowed {
+			return nil, errCollectionNotFound
+		}
+	}
+	return catalog, nil
+}
+
+func (c *Collection) allowsLegacyPrivateStagingCatalog(snap *backenddb.Snapshot, catalog *collectionCatalog) (bool, error) {
+	if catalog == nil {
+		return true, nil
+	}
+	if c != nil && c.commandWALReplay {
+		return true, nil
+	}
+	if c != nil && c.privateStagingLease != nil {
+		if c.db == nil || snap == nil {
+			return false, nil
+		}
+		inc, err := loadLegacyCatalogIncarnation(snap, c.name)
+		if err != nil {
+			return false, err
+		}
+		return c.privateStagingLease.matchesDB(c.db, c.name, inc), nil
+	}
+	if !catalog.meta.PrivateStaging {
+		return true, nil
+	}
+	return false, nil
+}
+
+// BindTemporaryRLSPolicy attaches a temporary incarnation-scoped RLS policy to
+// the private staging collection so it is restored automatically when the swap
+// consumes this incarnation or Drop() removes it.
+func (l *PrivateStagingLease) BindTemporaryRLSPolicy(policy RLSPolicy) {
+	if l == nil || l.mgr == nil || l.incarnation == 0 {
+		return
+	}
+	mu, priv, _ := l.mgr.stagingFence()
+	mu.Lock()
+	defer mu.Unlock()
+	cur, ok := (*priv)[l.name]
+	if !ok || cur.token != l.token || cur.incarnation != l.incarnation {
+		return
+	}
+	l.mgr.bindSwapBackupRLSPolicy(l.name, policy, l.incarnation)
+}
+
+func (m *CollectionManager) releaseOwnedPrivateStagingReservations() {
+	if m == nil {
+		return
+	}
+	mu, priv, _ := m.stagingFence()
+	releasedAny := false
+	mu.Lock()
+	for name, res := range *priv {
+		if res.mgr == m {
+			delete(*priv, name)
+			releasedAny = true
+		}
+	}
+	mu.Unlock()
+	if releasedAny {
+		markPrivateStagingReclaimDirty(m.rawBackendDB())
+	}
+}
+
+func (m *CollectionManager) registerPrivateStagingLease(name string, incarnation uint64) *PrivateStagingLease {
+	if m == nil || name == "" || incarnation == 0 {
+		return nil
+	}
+	markPrivateStagingReclaimDirty(m.rawBackendDB())
+	mu, priv, seq := m.stagingFence()
+	token := seq.Add(1)
+	mu.Lock()
+	if m.closing.Load() {
+		mu.Unlock()
+		l := &PrivateStagingLease{
+			mgr:         m,
+			name:        name,
+			token:       token,
+			incarnation: incarnation,
+		}
+		l.released.Store(true)
+		return l
+	}
+	if *priv == nil {
+		*priv = make(map[string]privateStagingReservation)
+	}
+	(*priv)[name] = privateStagingReservation{token: token, incarnation: incarnation, mgr: m}
+	mu.Unlock()
+	return &PrivateStagingLease{
+		mgr:         m,
+		name:        name,
+		token:       token,
+		incarnation: incarnation,
+	}
+}
+
+func (m *CollectionManager) listPrivateStagingCatalogEntries() ([]privateStagingCatalogEntry, error) {
+	if m == nil || m.initializationError != nil || m.isClosing() {
+		return nil, nil
+	}
+	if m.nativeJSON != nil {
+		return m.nativeJSON.listPrivateStagingCatalogEntries()
+	}
+	if m.db == nil {
+		return nil, nil
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return nil, nil
+	}
+	snap.MarkForegroundRead()
+	defer func() { _ = snap.Close() }()
+	state, ok := snap.StateToken()
+	if !ok || state.SystemRootPageID == 0 {
+		return nil, nil
+	}
+	prefix := []byte(systemCollectionMetaPrefix)
+	it, err := snap.IteratorAtRootWithOptions(state.SystemRootPageID, prefix, prefixEnd(prefix), backenddb.IteratorOptions{IncludeTombstones: true})
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = it.Close() }()
+
+	var out []privateStagingCatalogEntry
+	var valBuf []byte
+	for it.Valid() {
+		key := it.UnsafeKey()
+		if !bytes.HasPrefix(key, prefix) {
+			break
+		}
+		if !it.IsDeleted() {
+			valBuf = it.ValueCopy(valBuf[:0])
+			if meta, decErr := decodeCollectionMeta(valBuf); decErr == nil && meta.PrivateStaging {
+				if inc, incErr := loadLegacyCatalogIncarnation(snap, meta.Name); incErr == nil && inc != 0 {
+					out = append(out, privateStagingCatalogEntry{
+						name:        meta.Name,
+						incarnation: inc,
+					})
+				}
+			}
+		}
+		it.Next()
+	}
+	if err := it.Error(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (m *CollectionManager) hasPersistedRequiresRLSForScope(exact, scopePrefix string) bool {
+	if m == nil || m.initializationError != nil || m.isClosing() {
+		return false
+	}
+	if m.nativeJSON != nil {
+		return m.nativeJSON.hasPersistedRequiresRLSForScope(exact, scopePrefix)
+	}
+	if m.db == nil {
+		return false
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return false
+	}
+	snap.MarkForegroundRead()
+	defer func() { _ = snap.Close() }()
+	state, ok := snap.StateToken()
+	if !ok || state.SystemRootPageID == 0 {
+		return false
+	}
+	if exact != "" {
+		raw, err := snap.GetAppendAtRoot(state.SystemRootPageID, []byte(systemCollectionMetaPrefix+exact), nil)
+		if err != nil || len(raw) == 0 {
+			return false
+		}
+		meta, decErr := decodeCollectionMeta(raw)
+		return decErr == nil && meta.RequiresRLS
+	}
+	prefix := []byte(systemCollectionMetaPrefix + scopePrefix)
+	it, err := snap.IteratorAtRootWithOptions(state.SystemRootPageID, prefix, prefixEnd(prefix), backenddb.IteratorOptions{IncludeTombstones: true})
+	if err != nil {
+		return false
+	}
+	defer func() { _ = it.Close() }()
+	var valBuf []byte
+	for it.Valid() {
+		key := it.UnsafeKey()
+		if !bytes.HasPrefix(key, prefix) {
+			break
+		}
+		if !it.IsDeleted() {
+			valBuf = it.ValueCopy(valBuf[:0])
+			if meta, decErr := decodeCollectionMeta(valBuf); decErr == nil && meta.RequiresRLS && !meta.PrivateStaging {
+				if scopePrefix == "" || strings.HasPrefix(meta.Name, scopePrefix) {
+					return true
+				}
+			}
+		}
+		it.Next()
+	}
+	return false
+}
+
+// reclaimAbandonedPrivateStagingCollections drops persisted PrivateStaging
+// collections (unconsumed ALTER replacements or SQL-owned ALTER backups) that
+// have no live in-memory lease on this database. Each drop is incarnation- and
+// PrivateStaging-checked under the catalog lock so live staging collections and
+// public collections can never be affected. Read-only opens exit cleanly without
+// modifying disk while keeping persisted PrivateStaging entries fenced.
+func (m *CollectionManager) reclaimAbandonedPrivateStagingCollections() {
+	dbCoord := collectionDBSchemaCoordinatorForDB(m.rawBackendDB())
+	var observedGen uint64
+	if dbCoord != nil {
+		observedGen = dbCoord.stagingReclaimGen.Load()
+		if dbCoord.stagingReclaimCleanGen.Load() == observedGen+1 {
+			return
+		}
+	}
+	markCleanAtObservedGen := func() {
+		if dbCoord == nil || dbCoord.stagingReclaimGen.Load() != observedGen {
+			return
+		}
+		target := observedGen + 1
+		for {
+			cur := dbCoord.stagingReclaimCleanGen.Load()
+			if cur >= target {
+				return
+			}
+			if dbCoord.stagingReclaimCleanGen.CompareAndSwap(cur, target) {
+				return
+			}
+		}
+	}
+	entries, err := m.listPrivateStagingCatalogEntries()
+	if err != nil {
+		return
+	}
+	if len(entries) == 0 {
+		markCleanAtObservedGen()
+		return
+	}
+	remaining := 0
+	for _, entry := range entries {
+		if entry.name == "" || entry.incarnation == 0 {
+			continue
+		}
+		if m.isPrivateStagingCollection(entry.name) {
+			remaining++
+			continue
+		}
+		dropped, dropErr := m.dropAbandonedPrivateStagingIfIncarnation(entry.name, entry.incarnation)
+		if errors.Is(dropErr, backenddb.ErrReadOnly) {
+			return
+		}
+		if dropErr != nil || !dropped {
+			remaining++
+		}
+	}
+	if remaining == 0 {
+		markCleanAtObservedGen()
+	}
+}
+
+// Drop drops the owned private staging collection only while this reservation
+// is active and its persisted catalog incarnation matches the nonzero staged
+// incarnation. The reservation is released only once the owned incarnation is
+// confirmed gone so failed or ambiguous drops remain fenced for retry or
+// reconciliation.
+func (l *PrivateStagingLease) Drop() (bool, error) {
+	if l == nil || l.mgr == nil || l.incarnation == 0 {
+		return false, ErrTxnConflict
+	}
+	if !l.mgr.ownsPrivateStagingCollection(l.name, l.token, l.incarnation) {
+		return false, ErrTxnConflict
+	}
+	dropped, err := l.mgr.dropOwnedPrivateStagingIfIncarnation(l.name, l.incarnation)
+	if err == nil || dropped || errors.Is(err, ErrCollectionNotFound) || backenddb.CommitPublicationAccepted(err) {
+		l.consumeOnSwapPublication()
+	}
+	return dropped, err
+}
+
+// CreatePrivateStagingCollection creates a brand-new collection under meta.Name
+// with a persisted PrivateStaging marker so it remains hidden from external
+// ListCollections / OpenCollection / OpenCollectionShared / DropCollection /
+// RenameCollection / direct NativeJSONManager reads/txns and change streams
+// across concurrent operations and crash recovery until published via
+// SwapCollections (with the returned PrivateStagingLease) or dropped via
+// lease.Drop().
+func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) (*Collection, uint64, bool, *PrivateStagingLease, error) {
+	if m == nil {
+		return nil, 0, false, nil, errCollectionManagerNil
+	}
+	name := strings.TrimSpace(meta.Name)
+	if name == "" {
+		return nil, 0, false, nil, fmt.Errorf("collections: staging collection name must be non-empty")
+	}
+	// Persist the private staging marker atomically with the catalog create
+	// rather than pre-registering an in-memory fence by name, so a collision
+	// with an existing public collection never suppresses its change events
+	// and a crash or post-install error never exposes staged rows.
+	stagingMeta := meta
+	stagingMeta.PrivateStaging = true
+	var (
+		createdMeta  *CollectionMeta
+		installedInc uint64
+		existed      bool
+		lease        *PrivateStagingLease
+		err          error
+	)
+	installLease := func(inc uint64) {
+		if inc != 0 && lease == nil {
+			lease = m.registerPrivateStagingLease(name, inc)
+		}
+	}
+	if m.nativeJSON != nil {
+		if m.isClosing() {
+			return nil, 0, false, nil, backenddb.ErrClosed
+		}
+		createdMeta, installedInc, existed, err = m.nativeJSON.createPrivateStagingCollection(stagingMeta, installLease)
+	} else {
+		if m.initializationError != nil {
+			return nil, 0, false, nil, m.initializationError
+		}
+		if m.db == nil {
+			return nil, 0, false, nil, errCollectionDBNil
+		}
+		if m.isClosing() {
+			return nil, 0, false, nil, backenddb.ErrClosed
+		}
+		var normalized CollectionMeta
+		normalized, err = normalizeCollectionMeta(stagingMeta)
+		if err == nil {
+			createdMeta, installedInc, existed, err = m.createCollectionWithPreparedCommandWALIntentAndHook(normalized, nil, nil, nil, installLease)
+		}
+	}
+	if err != nil {
+		// If a fresh incarnation was confirmed logically installed despite a
+		// post-install error, attempt cleanup ONLY on that exact installed
+		// incarnation AND requiring persisted PrivateStaging=true. Never look
+		// up an incarnation by name; if unknown, leave it for startup reclamation.
+		if createdMeta != nil && !existed && installedInc != 0 {
+			if lease != nil {
+				if _, dropErr := lease.Drop(); dropErr != nil {
+					lease.Release()
+					err = errors.Join(err, dropErr)
+				}
+			} else {
+				if dropped, dropErr := m.dropOwnedPrivateStagingIfIncarnation(name, installedInc); dropErr != nil || !dropped {
+					if dbCoord := collectionDBSchemaCoordinatorForDB(m.rawBackendDB()); dbCoord != nil {
+						dbCoord.stagingReclaimGen.Add(1)
+					}
+					err = errors.Join(err, dropErr)
+				}
+			}
+		} else if lease != nil {
+			lease.Release()
+		}
+		return nil, 0, false, nil, err
+	}
+	if existed {
+		return nil, 0, true, nil, nil
+	}
+	if installedInc == 0 || lease == nil {
+		var dropErr error
+		if lease != nil {
+			if _, dropErr = lease.Drop(); dropErr != nil {
+				lease.Release()
+			}
+		}
+		return nil, 0, false, nil, errors.Join(fmt.Errorf("collections: staging collection %q has zero incarnation", name), dropErr)
+	}
+
+	col, openErr := m.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
+	if openErr != nil {
+		_, dropErr := lease.Drop()
+		if dropErr != nil {
+			lease.Release()
+		}
+		return nil, 0, false, nil, errors.Join(openErr, dropErr)
+	}
+	if !col.currentMeta().PrivateStaging {
+		lease.Release()
+		return nil, 0, false, nil, ErrTxnConflict
+	}
+	col.privateStagingLease = lease
+	col.ensureAutoCompactionStartedAndTrigger()
+	return col, installedInc, false, lease, nil
+}
+
 func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {
-	collection, err := m.openCollectionWithCommandWALIntent(name, nil)
+	collection, err := m.openCollectionWithCommandWALIntentAndPrivacy(name, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -6045,7 +6768,68 @@ func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {
 	return collection, nil
 }
 
+// CollectionNameReserved reports whether a non-staging collection with name
+// exists in the catalog, including collections whose required RLS policy is
+// currently unavailable and therefore fail closed on OpenCollection.
+func (m *CollectionManager) CollectionNameReserved(name string) (bool, error) {
+	if m != nil && m.initializationError != nil {
+		return false, m.initializationError
+	}
+	if m == nil {
+		return false, errCollectionManagerNil
+	}
+	if m.isClosing() {
+		return false, backenddb.ErrClosed
+	}
+	if err := ValidateCollectionName(name); err != nil {
+		return false, err
+	}
+	if m.isPrivateStagingCollection(name) {
+		return false, nil
+	}
+	if m.nativeJSON != nil {
+		col, err := m.openNativeCollection(name)
+		if err != nil {
+			if errors.Is(err, ErrCollectionNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		return !col.currentMeta().PrivateStaging, nil
+	}
+	if m.db == nil {
+		return false, errCollectionDBNil
+	}
+	if col, ok := m.openCollectionFromWriteDomainCache(name); ok {
+		if m.db.IsClosing() {
+			return false, backenddb.ErrClosed
+		}
+		return !col.currentMeta().PrivateStaging, nil
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return false, backenddb.ErrClosed
+	}
+	snap.MarkForegroundRead()
+	defer func() { _ = snap.Close() }()
+	catalog, err := loadCollectionCatalog(snap, name)
+	if err != nil {
+		return false, err
+	}
+	if catalog == nil {
+		return false, nil
+	}
+	return !catalog.meta.PrivateStaging, nil
+}
+
 func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, commandWALIntent *backenddb.CommandWALIntent) (*Collection, error) {
+	return m.openCollectionWithCommandWALIntentAndPrivacy(name, commandWALIntent, false)
+}
+
+func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name string, commandWALIntent *backenddb.CommandWALIntent, allowPrivateStaging bool) (*Collection, error) {
+	if !allowPrivateStaging && commandWALIntent == nil && m.isPrivateStagingCollection(name) {
+		return nil, ErrCollectionNotFound
+	}
 	if m != nil && m.nativeJSON != nil {
 		if m.isClosing() {
 			return nil, backenddb.ErrClosed
@@ -6053,7 +6837,18 @@ func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, comm
 		if commandWALIntent != nil {
 			return nil, backenddb.ErrNativeSemanticUnsupported
 		}
-		return m.openNativeCollection(name)
+		col, err := m.openNativeCollection(name)
+		if err != nil {
+			return nil, err
+		}
+		// Revalidate after catalog lookup so an open that passed the pre-check
+		// before CreatePrivateStagingCollection installed the fence — or opened
+		// a persisted PrivateStaging collection after crash recovery — cannot
+		// return a handle to a private staging incarnation.
+		if !allowPrivateStaging && (m.isPrivateStagingCollection(name) || col.currentMeta().PrivateStaging || m.collectionRequiresUnavailableRLS(col.currentMeta())) {
+			return nil, ErrCollectionNotFound
+		}
+		return col, nil
 	}
 	if m != nil && m.initializationError != nil {
 		return nil, m.initializationError
@@ -6075,6 +6870,9 @@ func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, comm
 		if m.db.IsClosing() {
 			return nil, backenddb.ErrClosed
 		}
+		if !allowPrivateStaging && commandWALIntent == nil && (m.isPrivateStagingCollection(name) || collection.currentMeta().PrivateStaging || m.collectionRequiresUnavailableRLS(collection.currentMeta())) {
+			return nil, ErrCollectionNotFound
+		}
 		if !coveredCommandWALIntent {
 			if err := validateColumnStoreProfileSupportForDB(m.db, collection.currentMeta().Options.ColumnStore, "open"); err != nil {
 				return nil, err
@@ -6082,6 +6880,8 @@ func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, comm
 		}
 		if commandWALIntent == nil {
 			m.db.NotifyForegroundRead()
+		} else {
+			collection.commandWALReplay = true
 		}
 		return collection, nil
 	}
@@ -6113,6 +6913,9 @@ func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, comm
 	if catalog == nil {
 		return nil, errCollectionNotFound
 	}
+	if !allowPrivateStaging && commandWALIntent == nil && (m.isPrivateStagingCollection(name) || catalog.meta.PrivateStaging || m.collectionRequiresUnavailableRLS(catalog.meta)) {
+		return nil, ErrCollectionNotFound
+	}
 	if !coveredCommandWALIntent {
 		if err := validateColumnStoreProfileSupportForDB(m.db, catalog.meta.Options.ColumnStore, "open"); err != nil {
 			return nil, err
@@ -6125,6 +6928,7 @@ func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, comm
 		name:                 catalog.meta.Name,
 		openedNamespaceEpoch: openedNamespaceEpoch,
 		hasNamespaceEpoch:    hasNamespaceEpoch,
+		commandWALReplay:     commandWALIntent != nil,
 	}
 	// Collection catalogs are immutable once loaded; public Meta returns a
 	// defensive copy, so handles can point at the catalog meta directly.
@@ -6314,7 +7118,9 @@ func listCollectionMetasBounded(it collectionMetaIterator, prefix []byte, maxCol
 			if err != nil {
 				return nil, false, err
 			}
-			out = append(out, meta)
+			if !meta.PrivateStaging {
+				out = append(out, meta)
+			}
 		}
 		it.Next()
 	}
@@ -6446,6 +7252,13 @@ func (c *Collection) CachedMeta() *CollectionMeta {
 // independent copy before their fresh original capture closes; MetaView cannot
 // lend a schema slice whose owner has already retired. Their no-error API keeps
 // the opening owned-copy fallback when a new capture is unavailable.
+func (c *Collection) allowsNativeCollectionState(colState *nativeCollectionState) bool {
+	if colState == nil || colState.schema == nil || colState.schema.meta == nil {
+		return false
+	}
+	return nativeCollectionStateAccessible(c.nativeJSON.db, colState.schema.meta.Name, colState.incarnation, colState.schema.meta.PrivateStaging, c.privateStagingLease, false)
+}
+
 func (c *Collection) nativeMetaCopy() CollectionMeta {
 	name := c.collectionName()
 	if c.nativeJSON.db != nil {
@@ -6457,7 +7270,7 @@ func (c *Collection) nativeMetaCopy() CollectionMeta {
 				return false
 			}
 			colState, found := engine.names.Get(name)
-			if !found || colState == nil || colState.schema == nil || colState.schema.meta == nil {
+			if !found || !c.allowsNativeCollectionState(colState) {
 				return false
 			}
 			copied = colState.schema.meta.copyValue()
@@ -6468,7 +7281,7 @@ func (c *Collection) nativeMetaCopy() CollectionMeta {
 			return copied
 		}
 	}
-	read, err := c.nativeJSON.captureCatalog(name)
+	read, err := c.nativeJSON.captureCatalogWithLease(name, c.privateStagingLease)
 	if err != nil {
 		return c.loadMetaPtr().copyValue()
 	}
@@ -6480,7 +7293,7 @@ func (c *Collection) nativeMetaCopy() CollectionMeta {
 func (c *Collection) withBorrowedNativeMetaView(cut backenddb.NativeSemanticBorrowedCut, fn func(meta *CollectionMeta)) bool {
 	defer cut.Release()
 	if engine, ok := cut.State().(*nativeEngineVersion); ok && engine != nil && engine.inventory == nil {
-		if colState, found := engine.names.Get(c.collectionName()); found && colState != nil && colState.schema != nil && colState.schema.meta != nil {
+		if colState, found := engine.names.Get(c.collectionName()); found && c.allowsNativeCollectionState(colState) {
 			fn(colState.schema.meta)
 			return true
 		}
@@ -6510,7 +7323,7 @@ func (c *Collection) WithMetaView(fn func(meta *CollectionMeta)) {
 						return false
 					}
 					colState, ok := engine.names.Get(name)
-					if !ok || colState == nil || colState.schema == nil || colState.schema.meta == nil {
+					if !ok || !c.allowsNativeCollectionState(colState) {
 						return false
 					}
 					fn(colState.schema.meta)
@@ -6521,7 +7334,7 @@ func (c *Collection) WithMetaView(fn func(meta *CollectionMeta)) {
 				}
 			}
 		}
-		if read, err := c.nativeJSON.captureCatalog(name); err == nil {
+		if read, err := c.nativeJSON.captureCatalogWithLease(name, c.privateStagingLease); err == nil {
 			defer func() { _ = read.Close() }()
 			fn(read.collection.schema.meta)
 			return
@@ -6559,11 +7372,11 @@ func (c *Collection) SameCachedCatalog(other *Collection) bool {
 		// Native logical roots need no physical catalog root. Compare actual
 		// incarnation and immutable schema identity while BOTH captures are live;
 		// a concurrent schema replacement conservatively declines coalescing.
-		left, err := c.nativeJSON.captureCatalog(c.name)
+		left, err := c.nativeJSON.captureCatalogWithLease(c.name, c.privateStagingLease)
 		if err != nil {
 			return false
 		}
-		right, err := other.nativeJSON.captureCatalog(other.name)
+		right, err := other.nativeJSON.captureCatalogWithLease(other.name, other.privateStagingLease)
 		if err != nil {
 			_ = left.Close()
 			return false
@@ -6651,14 +7464,10 @@ func (c *Collection) createIndexOnceSchemaLockedWithReplay(def IndexDefinition, 
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, appliedIntent != nil)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -6846,14 +7655,10 @@ func (c *Collection) createVectorIndexSchemaLocked(def VectorIndexDefinition) (*
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, false)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -6947,12 +7752,9 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 	}
 	defer func() { _ = snap.Close() }()
 
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, appliedIntent != nil)
 	if err != nil {
 		return 0, err
-	}
-	if catalog == nil {
-		return 0, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		return 0, err
@@ -7332,13 +8134,13 @@ func applyCatalogCollectionColumnSidecarsCommandWAL(db *backenddb.DB, env commit
 	if err := json.Unmarshal(p.ColumnsJSON, &cols); err != nil {
 		return commitlog.ErrCorrupt
 	}
-	manager := newCommandWALReplayCollectionManager(db)
-	defer func() { applyErr = errors.Join(applyErr, manager.Close()) }()
-	col, err := manager.OpenCollection(p.Collection)
+	intent, err := db.NewCommandWALReplayIntent(env)
 	if err != nil {
 		return err
 	}
-	intent, err := db.NewCommandWALReplayIntent(env)
+	manager := newCommandWALReplayCollectionManager(db)
+	defer func() { applyErr = errors.Join(applyErr, manager.Close()) }()
+	col, err := manager.openCollectionWithCommandWALIntent(p.Collection, intent)
 	if err != nil {
 		return err
 	}
@@ -7398,14 +8200,10 @@ func (c *Collection) DropVectorIndex(name string) (*CollectionMeta, error) {
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, false)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -7428,11 +8226,13 @@ func (c *Collection) DropVectorIndex(name string) (*CollectionMeta, error) {
 		return nil, ErrIndexNotFound
 	}
 	newMeta, err := normalizeCollectionMeta(CollectionMeta{
-		Name:          baseMeta.Name,
-		Options:       baseMeta.Options,
-		Indexes:       baseMeta.Indexes,
-		VectorIndexes: nextIndexes,
-		TextIndexes:   baseMeta.TextIndexes,
+		Name:           baseMeta.Name,
+		PrivateStaging: baseMeta.PrivateStaging,
+		RequiresRLS:    baseMeta.RequiresRLS,
+		Options:        baseMeta.Options,
+		Indexes:        baseMeta.Indexes,
+		VectorIndexes:  nextIndexes,
+		TextIndexes:    baseMeta.TextIndexes,
 	})
 	if err != nil {
 		return nil, err
@@ -7544,14 +8344,10 @@ func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, a
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, appliedIntent != nil)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -7601,11 +8397,13 @@ func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, a
 	}
 
 	newMeta, err := normalizeCollectionMeta(CollectionMeta{
-		Name:          baseMeta.Name,
-		Options:       baseMeta.Options,
-		Indexes:       nextIndexes,
-		VectorIndexes: baseMeta.VectorIndexes,
-		TextIndexes:   baseMeta.TextIndexes,
+		Name:           baseMeta.Name,
+		PrivateStaging: baseMeta.PrivateStaging,
+		RequiresRLS:    baseMeta.RequiresRLS,
+		Options:        baseMeta.Options,
+		Indexes:        nextIndexes,
+		VectorIndexes:  baseMeta.VectorIndexes,
+		TextIndexes:    baseMeta.TextIndexes,
 	})
 	if err != nil {
 		return nil, err
@@ -7665,12 +8463,16 @@ func (c *Collection) Insert(id, document []byte) ([]byte, error) {
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
 	}
-	return c.insertUnchecked(id, document)
+	return c.insertWithAccess(id, document, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) insertUnchecked(id, document []byte) ([]byte, error) {
+	return c.insertWithAccess(id, document, true)
+}
+
+func (c *Collection) insertWithAccess(id, document []byte, allowRequiresRLS bool) ([]byte, error) {
 	if c != nil && c.nativeJSON != nil {
-		ids, err := c.nativeInsertBatch([][]byte{id}, [][]byte{document}, false)
+		ids, err := c.nativeInsertBatchWithAccess([][]byte{id}, [][]byte{document}, false, allowRequiresRLS)
 		if len(ids) == 0 {
 			return nil, err
 		}
@@ -7709,10 +8511,10 @@ func (c *Collection) insertUnchecked(id, document []byte) ([]byte, error) {
 				return nil, err
 			}
 		}
-		insertedID, _, err := c.insertOneNoIndexBuffered(id, document, &admission, false)
+		insertedID, _, err := c.insertOneNoIndexBufferedAccess(id, document, &admission, false, allowRequiresRLS)
 		return insertedID, err
 	}
-	return c.insertOneViaBatchSchemaLocked(id, document, false)
+	return c.insertOneViaBatchSchemaLockedAccess(id, document, false, allowRequiresRLS)
 }
 
 // Flush publishes buffered collection-local writes for visibility and drains
@@ -8042,6 +8844,10 @@ func (c *Collection) publishRootOverlayCompactionLocked(ctx context.Context, pla
 }
 
 func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *collectionCommandWALAdmission, csCaptured bool) ([]byte, bool, error) {
+	return c.insertOneNoIndexBufferedAccess(id, document, admission, csCaptured, c != nil && c.privateStagingLease != nil)
+}
+
+func (c *Collection) insertOneNoIndexBufferedAccess(id, document []byte, admission *collectionCommandWALAdmission, csCaptured, allowRequiresRLS bool) ([]byte, bool, error) {
 	if len(id) == 0 {
 		return nil, false, errors.New("collections: document id cannot be empty")
 	}
@@ -8053,7 +8859,7 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	}
 	domain := c.writeDomain
 	if domain == nil {
-		return c.insertOneNoIndex(id, document, csCaptured)
+		return c.insertOneNoIndexAccess(id, document, csCaptured, allowRequiresRLS)
 	}
 
 	domain.mu.Lock()
@@ -8066,6 +8872,27 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 		domain.mu.Unlock()
 		return nil, false, errCollectionNotFound
 	}
+	if catalog.meta.PrivateStaging && !c.commandWALReplay {
+		snap := c.db.AcquireSnapshot()
+		if snap == nil {
+			domain.mu.Unlock()
+			return nil, false, backenddb.ErrClosed
+		}
+		allowed, privErr := c.allowsLegacyPrivateStagingCatalog(snap, catalog)
+		_ = snap.Close()
+		if privErr != nil {
+			domain.mu.Unlock()
+			return nil, false, privErr
+		}
+		if !allowed {
+			domain.mu.Unlock()
+			return nil, false, errCollectionNotFound
+		}
+	}
+	if !allowRequiresRLS && catalog.meta.RequiresRLS && c.privateStagingLease == nil && !c.commandWALReplay {
+		domain.mu.Unlock()
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	c.setMeta(catalog.meta)
 	if err := c.requireColumnStoreCommandWAL(catalog.meta, nil); err != nil {
 		domain.mu.Unlock()
@@ -8077,7 +8904,7 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	}
 	if indexed || len(catalog.meta.VectorIndexes) > 0 || len(catalog.meta.TextIndexes) > 0 || plannerOptions.documentFormat != DocumentFormatJSON {
 		domain.mu.Unlock()
-		insertedID, err := c.insertOneViaBatchWithCoverageLocked(id, document, csCaptured, admission)
+		insertedID, err := c.insertOneViaBatchWithCoverageLockedAccess(id, document, csCaptured, allowRequiresRLS, admission)
 		return insertedID, true, err
 	}
 	if domain.table == nil {
@@ -8117,7 +8944,7 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 			coord.liveDocCount.endMutation(1)
 		}
 		if csCaptured {
-			c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
+			c.emitChangeEvent(ChangeOpInsert, resultID, document, c.currentDocumentFormat())
 		}
 	}()
 	domain.mu.Unlock()
@@ -9124,6 +9951,7 @@ func (c *Collection) shouldBufferIndexedInserts(meta CollectionMeta) bool {
 func (c *Collection) shouldBufferIndexedDeletes(meta CollectionMeta) bool {
 	return c != nil &&
 		c.writeDomain != nil &&
+		!c.RLSEnabled() &&
 		meta.Options.BufferedIndexedWrites &&
 		len(meta.Indexes) > 0 &&
 		len(meta.TextIndexes) == 0 &&
@@ -9131,7 +9959,7 @@ func (c *Collection) shouldBufferIndexedDeletes(meta CollectionMeta) bool {
 }
 
 func (c *Collection) shouldBufferDeletes(meta CollectionMeta, commandWALIntent *backenddb.CommandWALIntent) bool {
-	if c == nil || c.db == nil || c.writeDomain == nil || commandWALIntent != nil {
+	if c == nil || c.db == nil || c.writeDomain == nil || commandWALIntent != nil || c.RLSEnabled() {
 		return false
 	}
 	if columnStoreWriteEnabled(meta) || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 || collectionMetaHasSecondaryUniqueIndex(meta) {
@@ -15511,6 +16339,10 @@ func appendOrderedRootName(rootNames []string, rootName string) []string {
 }
 
 func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]byte, bool, error) {
+	return c.insertOneNoIndexAccess(id, document, csCaptured, c != nil && c.privateStagingLease != nil)
+}
+
+func (c *Collection) insertOneNoIndexAccess(id, document []byte, csCaptured, allowRequiresRLS bool) ([]byte, bool, error) {
 	if len(id) == 0 {
 		return nil, false, errors.New("collections: document id cannot be empty")
 	}
@@ -15518,7 +16350,7 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 	if snap == nil {
 		return nil, false, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		_ = snap.Close()
 		return nil, false, err
@@ -15534,7 +16366,7 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 	c.setMeta(catalog.meta)
 	if len(c.currentMeta().Indexes) > 0 || len(c.currentMeta().VectorIndexes) > 0 || len(c.currentMeta().TextIndexes) > 0 {
 		_ = snap.Close()
-		insertedID, err := c.insertOneViaBatchSchemaLocked(id, document, csCaptured)
+		insertedID, err := c.insertOneViaBatchSchemaLockedAccess(id, document, csCaptured, allowRequiresRLS)
 		return insertedID, true, err
 	}
 	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.currentMeta())
@@ -15601,7 +16433,7 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, map[string]uint64{rootName: baseRoot}, rootIDs)
 		})
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
+			c.emitChangeEvent(ChangeOpInsert, resultID, document, c.currentDocumentFormat())
 		}
 	}()
 	if err != nil {
@@ -15625,20 +16457,29 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 }
 
 func (c *Collection) insertOneViaBatchSchemaLocked(id, document []byte, csCaptured bool) ([]byte, error) {
+	return c.insertOneViaBatchSchemaLockedAccess(id, document, csCaptured, c != nil && c.privateStagingLease != nil)
+}
+
+func (c *Collection) insertOneViaBatchSchemaLockedAccess(id, document []byte, csCaptured, allowRequiresRLS bool) ([]byte, error) {
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
-	return c.insertOneViaBatchWithCoverageLocked(id, document, csCaptured, admission)
+	return c.insertOneViaBatchWithCoverageLockedAccess(id, document, csCaptured, allowRequiresRLS, admission)
 }
 
 func (c *Collection) insertOneViaBatchWithCoverageLocked(id, document []byte, csCaptured bool, admissions ...*collectionCommandWALAdmission) ([]byte, error) {
+	return c.insertOneViaBatchWithCoverageLockedAccess(id, document, csCaptured, c != nil && c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) insertOneViaBatchWithCoverageLockedAccess(id, document []byte, csCaptured, allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) ([]byte, error) {
 	var admission *collectionCommandWALAdmission
 	if len(admissions) != 0 {
 		admission = admissions[0]
 	}
 	ids, err := c.insertBatchWithCommandWALIntentSchemaLocked([][]byte{id}, [][]byte{document}, false, nil, nil, insertBatchExecutionOptions{
-		admission:       admission,
-		returnResultIDs: true,
+		admission:        admission,
+		returnResultIDs:  true,
+		allowRequiresRLS: allowRequiresRLS,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(ids))
@@ -15665,7 +16506,7 @@ func (c *Collection) InsertBatch(ids, documents [][]byte) ([][]byte, error) {
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
 	}
-	return c.insertBatchUnchecked(ids, documents)
+	return c.insertBatchWithLockContextAccess(nil, ids, documents, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) insertBatchUnchecked(ids, documents [][]byte) ([][]byte, error) {
@@ -15676,12 +16517,16 @@ func (c *Collection) insertBatchWithLockContext(ctx context.Context, ids, docume
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
 	}
-	return c.insertBatchUncheckedWithLockContext(ctx, ids, documents)
+	return c.insertBatchWithLockContextAccess(ctx, ids, documents, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) insertBatchUncheckedWithLockContext(ctx context.Context, ids, documents [][]byte) ([][]byte, error) {
+	return c.insertBatchWithLockContextAccess(ctx, ids, documents, true)
+}
+
+func (c *Collection) insertBatchWithLockContextAccess(ctx context.Context, ids, documents [][]byte, allowRequiresRLS bool) ([][]byte, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeInsertBatch(ids, documents, true)
+		return c.nativeInsertBatchWithAccess(ids, documents, true, allowRequiresRLS)
 	}
 	var unlockSchema func()
 	if ctx != nil && ctx.Done() != nil {
@@ -15701,9 +16546,10 @@ func (c *Collection) insertBatchUncheckedWithLockContext(ctx context.Context, id
 	admission := &admissionState
 	defer admission.unlock()
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, nil, nil, insertBatchExecutionOptions{
-		admission:       admission,
-		returnResultIDs: true,
-		lockCtx:         ctx,
+		admission:        admission,
+		returnResultIDs:  true,
+		lockCtx:          ctx,
+		allowRequiresRLS: allowRequiresRLS,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
@@ -16199,6 +17045,7 @@ type insertBatchExecutionOptions struct {
 	templateRecords          []templateV1Record
 	prepareDocumentsElapsed  time.Duration
 	lockCtx                  context.Context
+	allowRequiresRLS         bool
 }
 
 func (c *Collection) recordInsertBatchStats(stats CollectionInsertStats, execOpts insertBatchExecutionOptions) {
@@ -16638,7 +17485,7 @@ func (c *Collection) insertBatchOnceWithOptimisticPlanning(ids, documents [][]by
 			snap = nil
 		}
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, execOpts.allowRequiresRLS || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		closePlanningSnapshot()
 		return nil, err, true
@@ -16844,12 +17691,16 @@ func (c *Collection) insertBatchOnceWithLockState(
 			snap = nil
 		}
 	}
+	allowRequiresRLS := execOpts.allowRequiresRLS || commandWALIntent != nil || c.commandWALReplay || c.privateStagingLease != nil
 	var catalog *collectionCatalog
 	var err error
 	if prepared := execOpts.prepared; prepared != nil {
 		catalog, err = c.catalogForPreparedInsertSnapshot(snap, prepared.meta)
+		if err == nil && catalog != nil && !allowRequiresRLS && catalog.meta.RequiresRLS {
+			err = ErrRLSMissingPrincipal
+		}
 	} else {
-		catalog, err = c.catalogForSnapshot(snap)
+		catalog, err = c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	}
 	if err != nil {
 		closePlanningSnapshot()
@@ -16935,7 +17786,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		if snap == nil {
 			return nil, backenddb.ErrClosed
 		}
-		catalog, err = c.catalogForSnapshot(snap)
+		catalog, err = c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 		if err != nil {
 			closePlanningSnapshot()
 			return nil, err
@@ -18872,7 +19723,7 @@ func (c *Collection) DeleteDocument(documentID []byte) (bool, error) {
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.deleteDocumentIfUnchecked(documentID, nil)
+	return c.deleteDocumentIfWithAccess(documentID, nil, c != nil && c.privateStagingLease != nil)
 }
 
 // DeleteDocumentIf removes a document only when predicate accepts its current
@@ -18888,15 +19739,19 @@ func (c *Collection) DeleteDocumentIf(documentID []byte, predicate func(current 
 	if predicate == nil {
 		return false, errors.New("collections: delete predicate is nil")
 	}
-	return c.deleteDocumentIfUnchecked(documentID, predicate)
+	return c.deleteDocumentIfWithAccess(documentID, predicate, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) deleteDocumentIfUnchecked(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
+	return c.deleteDocumentIfWithAccess(documentID, predicate, true)
+}
+
+func (c *Collection) deleteDocumentIfWithAccess(documentID []byte, predicate func(current []byte) (bool, error), allowRequiresRLS bool) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeDeleteDocumentIf(documentID, predicate)
+		return c.nativeDeleteDocumentIfWithAccess(documentID, predicate, allowRequiresRLS)
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -18935,7 +19790,7 @@ func (c *Collection) deleteDocumentIfUnchecked(documentID []byte, predicate func
 
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		deleted, err := c.deleteDocumentOnce(documentID, predicate, nil, admission)
+		deleted, err := c.deleteDocumentOnceAccess(documentID, predicate, nil, allowRequiresRLS, admission)
 		if isRetriableCollectionMutationError(err) {
 			lastErr = err
 			if flushErr := c.flushBufferedWritesWithVectorAdmissionLocked(); flushErr != nil {
@@ -18968,7 +19823,7 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 	if c.RLSEnabled() {
 		return 0, ErrRLSMissingPrincipal
 	}
-	return c.deleteBatchUnchecked(documentIDs)
+	return c.deleteBatchWithAccess(documentIDs, nil, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) deleteBatchUnchecked(documentIDs [][]byte) (int, error) {
@@ -18976,14 +19831,18 @@ func (c *Collection) deleteBatchUnchecked(documentIDs [][]byte) (int, error) {
 }
 
 func (c *Collection) deleteBatchUncheckedWithPredicate(documentIDs [][]byte, predicate func(current []byte) (bool, error)) (int, error) {
+	return c.deleteBatchWithAccess(documentIDs, predicate, true)
+}
+
+func (c *Collection) deleteBatchWithAccess(documentIDs [][]byte, predicate func(current []byte) (bool, error), allowRequiresRLS bool) (int, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return 0, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
 		if predicate != nil {
-			return c.nativeDeleteBatchIf(documentIDs, predicate)
+			return c.nativeDeleteBatchIfWithAccess(documentIDs, predicate, allowRequiresRLS)
 		}
-		return c.nativeDeleteBatch(documentIDs)
+		return c.nativeDeleteBatchWithAccess(documentIDs, allowRequiresRLS)
 	}
 	if c == nil {
 		return 0, errCollectionNil
@@ -19036,7 +19895,7 @@ func (c *Collection) deleteBatchUncheckedWithPredicate(documentIDs [][]byte, pre
 			return 0, err
 		}
 	}
-	deleted, err := c.deleteBatchWithCommandWALIntentOutWithPredicate(ids, nil, nil, predicate, admission)
+	deleted, err := c.deleteBatchWithCommandWALIntentOutWithPredicateAccess(ids, nil, nil, predicate, allowRequiresRLS, admission)
 	committed := err == nil && deleted > 0
 	if committed {
 		unlockMutation.Unlock()
@@ -19121,6 +19980,10 @@ func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWAL
 }
 
 func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicate(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
+	return c.deleteBatchWithCommandWALIntentOutWithPredicateAccess(ids, commandWALIntent, deletedIDsOut, predicate, commandWALIntent != nil || c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicateAccess(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
 	if coord := c.collectionSchemaCoordinator(); coord != nil && len(ids) > 0 {
 		coord.liveDocCount.beginMutation()
 		defer func() {
@@ -19141,7 +20004,7 @@ func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicate(ids [][]byt
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		deleted, err := c.deleteBatchOnceWithPredicate(ids, commandWALIntent, deletedIDsOut, predicate, admissions...)
+		deleted, err := c.deleteBatchOnceWithPredicateAccess(ids, commandWALIntent, deletedIDsOut, predicate, allowRequiresRLS, admissions...)
 		if (commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0) && errors.Is(err, ErrConcurrentMutation) && isRetriableCollectionMutationError(err) {
 			lastErr = err
 			if flushErr := c.flushBufferedWritesWithVectorAdmissionLocked(); flushErr != nil {
@@ -19156,17 +20019,21 @@ func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicate(ids [][]byt
 }
 
 func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, admissions ...*collectionCommandWALAdmission) (int, error) {
-	return c.deleteBatchOnceWithPredicate(documentIDs, commandWALIntent, deletedIDsOut, nil, admissions...)
+	return c.deleteBatchOnceWithPredicateAccess(documentIDs, commandWALIntent, deletedIDsOut, nil, commandWALIntent != nil || c.privateStagingLease != nil, admissions...)
 }
 
 func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), admissions ...*collectionCommandWALAdmission) (int, error) {
+	return c.deleteBatchOnceWithPredicateAccess(documentIDs, commandWALIntent, deletedIDsOut, predicate, commandWALIntent != nil || c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) deleteBatchOnceWithPredicateAccess(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (int, error) {
 	isReplay := commandWALIntent != nil
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
 		return 0, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS || isReplay || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		_ = snap.Close()
 		return 0, err
@@ -19230,9 +20097,9 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		state        documentIndexState
 		document     []byte
 		primaryValue []byte
-		priorDoc     []byte
+		resolvedDoc  []byte
+		hasResolved  bool
 	}
-	captureRLSPriors := !isReplay && c.RLSEnabled() && c.manager.changeStreamEnabled()
 	existing := make([]existingDelete, 0, len(documentIDs))
 	for _, documentID := range documentIDs {
 		if c.writeDomain != nil {
@@ -19288,34 +20155,7 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 			resolvedDoc = deleteDoc
 			docResolved = true
 		}
-		item := existingDelete{id: documentID}
-		if captureRLSPriors {
-			priorDoc := resolvedDoc
-			if !docResolved {
-				priorDoc = entry.Value
-				if entry.Flags&node.FlagPointer != 0 {
-					var found bool
-					priorDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
-					if err != nil {
-						_ = snap.Close()
-						return 0, err
-					}
-					if !found {
-						continue
-					}
-				}
-				if len(priorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
-					priorDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, priorDoc)
-					if err != nil {
-						_ = snap.Close()
-						return 0, err
-					}
-				}
-				resolvedDoc = priorDoc
-				docResolved = true
-			}
-			item.priorDoc = bytes.Clone(priorDoc)
-		}
+		item := existingDelete{id: documentID, resolvedDoc: resolvedDoc, hasResolved: docResolved}
 		if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 			primaryValue, ok, err := columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap, catalog, primaryRootName, documentID, entry)
 			if err != nil {
@@ -19369,15 +20209,36 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		return 0, nil
 	}
 	deleteIDs := make([][]byte, len(existing))
-	var deletePriors [][]byte
-	if captureRLSPriors {
-		deletePriors = make([][]byte, len(existing))
-	}
 	for i := range existing {
 		deleteIDs[i] = existing[i].id
-		if captureRLSPriors {
-			deletePriors[i] = existing[i].priorDoc
+	}
+	loadDeletePriorsIfActive := func(csCaptured bool) ([][]byte, error) {
+		if isReplay || !csCaptured || !c.RLSEnabled() {
+			return nil, nil
 		}
+		priors := make([][]byte, len(existing))
+		reconstruct := columnStoreCanReconstructDocument(c.currentMeta())
+		for i := range existing {
+			if existing[i].hasResolved {
+				priors[i] = bytes.Clone(existing[i].resolvedDoc)
+				continue
+			}
+			priorDoc, found, gErr := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, existing[i].id, nil)
+			if gErr != nil {
+				return nil, gErr
+			}
+			if !found {
+				continue
+			}
+			if len(priorDoc) > 0 && reconstruct {
+				priorDoc, gErr = c.reconstructColumnDocumentAtSnapshot(snap, catalog, existing[i].id, priorDoc)
+				if gErr != nil {
+					return nil, gErr
+				}
+			}
+			priors[i] = bytes.Clone(priorDoc)
+		}
+		return priors, nil
 	}
 	rootNames := []string{primaryRootName}
 	baseRootIDs := map[string]uint64{primaryRootName: primaryRoot}
@@ -19463,7 +20324,7 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		}
 	}
 	if !isReplay && c.shouldBufferDeletes(c.currentMeta(), nil) && colocatedVectorMutationAdmissionV1(admission) == nil {
-		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, len(existing), deleteIDs, deleteIDs, commandWALIntent, admission); buffered || err != nil {
+		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, len(existing), deleteIDs, deleteIDs, loadDeletePriorsIfActive, commandWALIntent, admission); buffered || err != nil {
 			_ = snap.Close()
 			if err != nil {
 				resetCollectionTables(deltaTables)
@@ -19516,6 +20377,11 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 				csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
 				defer c.manager.exitChangeStreamCommit(csExclusive)
 			}
+			var deletePriors [][]byte
+			deletePriors, err = loadDeletePriorsIfActive(csCaptured)
+			if err != nil {
+				return
+			}
 			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
 				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
 			}, func() error {
@@ -19550,6 +20416,11 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 			var csExclusive bool
 			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
 			defer c.manager.exitChangeStreamCommit(csExclusive)
+		}
+		var deletePriors [][]byte
+		deletePriors, err = loadDeletePriorsIfActive(csCaptured)
+		if err != nil {
+			return
 		}
 		if commandWALIntent != nil {
 			preflight := func() error {
@@ -19589,6 +20460,10 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 }
 
 func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(current []byte) (bool, error), commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) (deleted bool, resultErr error) {
+	return c.deleteDocumentOnceAccess(documentID, predicate, commandWALIntent, commandWALIntent != nil || c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) deleteDocumentOnceAccess(documentID []byte, predicate func(current []byte) (bool, error), commandWALIntent *backenddb.CommandWALIntent, allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (deleted bool, resultErr error) {
 	isReplay := commandWALIntent != nil
 	if coord := c.collectionSchemaCoordinator(); coord != nil {
 		coord.liveDocCount.beginMutation()
@@ -19613,7 +20488,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	if snap == nil {
 		return false, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS || commandWALIntent != nil || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		_ = snap.Close()
 		return false, err
@@ -19735,28 +20610,9 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			}
 		}
 	}
-	if rlsPriorDoc == nil && !isReplay && c.RLSEnabled() && c.manager.changeStreamEnabled() {
-		if entry.Flags&node.FlagPointer != 0 {
-			resolved, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
-			if err != nil {
-				_ = snap.Close()
-				return false, err
-			}
-			if found {
-				rlsPriorDoc = resolved
-			}
-		} else {
-			rlsPriorDoc = entry.Value
-		}
-		if len(rlsPriorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
-			reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, rlsPriorDoc)
-			if err != nil {
-				_ = snap.Close()
-				return false, err
-			}
-			rlsPriorDoc = reconstructed
-		}
-	}
+	// Defer RLS delete preimage resolution until enterChangeStreamCommit confirms
+	// change-stream capture is active so inactive deletes never resolve pointers
+	// or reconstruct column documents solely for unemitted events.
 	var semanticReclaimValue []byte
 	if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 		primaryValue, ok, err := columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap, catalog, primaryRootName, documentID, entry)
@@ -19851,10 +20707,37 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		resetCollectionTables(deltaTables)
 		return false, err
 	}
+	loadSingleDeletePriorIfActive := func(csCaptured bool) ([][]byte, error) {
+		if isReplay || !csCaptured || !c.RLSEnabled() {
+			return nil, nil
+		}
+		priorDoc := rlsPriorDoc
+		if priorDoc == nil {
+			if entry.Flags&node.FlagPointer != 0 {
+				resolved, found, gErr := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+				if gErr != nil {
+					return nil, gErr
+				}
+				if found {
+					priorDoc = resolved
+				}
+			} else {
+				priorDoc = entry.Value
+			}
+			if len(priorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+				reconstructed, gErr := c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, priorDoc)
+				if gErr != nil {
+					return nil, gErr
+				}
+				priorDoc = reconstructed
+			}
+		}
+		return [][]byte{bytes.Clone(priorDoc)}, nil
+	}
 	if !isReplay && c.shouldBufferDeletes(c.currentMeta(), nil) && colocatedVectorMutationAdmissionV1(admission) == nil {
 		var singleID [1][]byte
 		singleID[0] = documentID
-		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, 1, singleID[:], singleID[:], commandWALIntent, admission); buffered || err != nil {
+		if buffered, err := c.bufferIndexedDeleteTablesWithCommandWALLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, 1, singleID[:], singleID[:], loadSingleDeletePriorIfActive, commandWALIntent, admission); buffered || err != nil {
 			_ = snap.Close()
 			if err != nil {
 				resetCollectionTables(deltaTables)
@@ -19906,6 +20789,27 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
 			defer c.manager.exitChangeStreamCommit(csExclusive)
 		}
+		if !isReplay && csCaptured && c.RLSEnabled() && rlsPriorDoc == nil {
+			if entry.Flags&node.FlagPointer != 0 {
+				var resolved []byte
+				var found bool
+				resolved, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+				if err != nil {
+					return
+				}
+				if found {
+					rlsPriorDoc = resolved
+				}
+			} else {
+				rlsPriorDoc = entry.Value
+			}
+			if len(rlsPriorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+				rlsPriorDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, rlsPriorDoc)
+				if err != nil {
+					return
+				}
+			}
+		}
 		if columnStoreWriteEnabled(c.currentMeta()) {
 			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
 				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
@@ -19933,7 +20837,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			})
 		}
 		if !isReplay && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, documentID, rlsPriorDoc, nil, c.currentDocumentFormat())
+			c.emitChangeEventWithPrior(ChangeOpDelete, documentID, rlsPriorDoc, nil, c.currentDocumentFormat())
 		}
 	}()
 	cleanupDeltas()
@@ -19958,12 +20862,12 @@ func (c *Collection) Replace(documentID, document []byte) (bool, error) {
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	matched, modified, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
+	matched, modified, err := c.updateWithChangeOpWithAccess(documentID, func(current []byte) ([]byte, bool, error) {
 		if bytes.Equal(current, document) {
 			return current, false, nil
 		}
 		return document, true, nil
-	}, ChangeOpReplace, document)
+	}, ChangeOpReplace, document, c != nil && c.privateStagingLease != nil)
 	_ = modified
 	return matched, err
 }
@@ -19998,15 +20902,19 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 	if c.RLSEnabled() {
 		return false, false, ErrRLSMissingPrincipal
 	}
-	return c.updateWithChangeOpUnchecked(documentID, update, ChangeOpUpdate, nil)
+	return c.updateWithChangeOpWithAccess(documentID, update, ChangeOpUpdate, nil, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) updateWithChangeOpUnchecked(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+	return c.updateWithChangeOpWithAccess(documentID, update, changeOp, replaceDoc, true)
+}
+
+func (c *Collection) updateWithChangeOpWithAccess(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (bool, bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeUpdateDocument(documentID, update, changeOp, replaceDoc)
+		return c.nativeUpdateDocumentWithAccess(documentID, update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	if err := validateCollectionUpdateInput(c, documentID, update); err != nil {
 		return false, false, err
@@ -20026,8 +20934,9 @@ func (c *Collection) updateWithChangeOpUnchecked(documentID []byte, update func(
 				DocumentID: bytes.Clone(documentID),
 				Update:     update,
 			},
-			changeOp:   changeOp,
-			replaceDoc: replaceDoc,
+			allowRequiresRLS: allowRequiresRLS,
+			changeOp:         changeOp,
+			replaceDoc:       replaceDoc,
 		}}, updateBatchModeAny, nil, admission)
 		if err != nil {
 			return false, false, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
@@ -20046,15 +20955,15 @@ func (c *Collection) updateWithChangeOpUnchecked(documentID []byte, update func(
 	var matched, modified bool
 	var err error
 	if combiner, domain := c.updateFastPathWithoutCreatingCombiner(); combiner != nil {
-		matched, modified, err = combiner.updateWithChangeOp(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc)
+		matched, modified, err = combiner.updateWithChangeOpAccess(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc, allowRequiresRLS)
 	} else if domain != nil {
 		defer domain.finishInlineUpdateWithoutCombiner()
 		domain.observeUpdateCombineInline()
-		matched, modified, err = c.updateSingleInlineItemWithoutCombinerChangeOp(domain, documentID, update, nil, false, false, bsonSetUpdate{}, false, changeOp, replaceDoc)
+		matched, modified, err = c.updateSingleInlineItemWithoutCombinerChangeOpAccess(domain, documentID, update, nil, false, false, bsonSetUpdate{}, false, changeOp, replaceDoc, allowRequiresRLS)
 	} else if combiner := c.updateCombiner(); combiner != nil {
-		matched, modified, err = combiner.updateWithChangeOp(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc)
+		matched, modified, err = combiner.updateWithChangeOpAccess(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc, allowRequiresRLS)
 	} else {
-		matched, modified, err = c.updateDirectWithChangeOp(documentID, update, changeOp, replaceDoc)
+		matched, modified, err = c.updateDirectWithChangeOpAccess(documentID, update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 	return matched, modified, err
@@ -20098,14 +21007,19 @@ func (c *Collection) updateDirect(documentID []byte, update func(current []byte)
 }
 
 func (c *Collection) updateDirectWithChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+	return c.updateDirectWithChangeOpAccess(documentID, update, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) updateDirectWithChangeOpAccess(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
 	if c.commandWALActive(nil) {
 		return c.updateDirectOwnedItem(updateBatchItem{
 			UpdateBatchItem: UpdateBatchItem{
 				DocumentID: bytes.Clone(documentID),
 				Update:     update,
 			},
-			changeOp:   changeOp,
-			replaceDoc: replaceDoc,
+			allowRequiresRLS: allowRequiresRLS,
+			changeOp:         changeOp,
+			replaceDoc:       replaceDoc,
 		}, admissions...)
 	}
 	admission := collectionCommandWALAdmissionArgument(admissions)
@@ -20137,7 +21051,7 @@ func (c *Collection) updateDirectWithChangeOp(documentID []byte, update func(cur
 
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		matched, modified, err := c.updateDocumentOnceApplyChangeOp(documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc, admission)
+		matched, modified, err := c.updateDocumentOnceApplyChangeOpAccess(documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc, allowRequiresRLS, admission)
 		if isRetriableCollectionMutationError(err) {
 			lastErr = err
 			waitBeforeCollectionMutationRetry(attempt)
@@ -20672,6 +21586,7 @@ type collectionUpdateCombineRequest struct {
 	updateWithResolver            func(current []byte, resolver templateV1Resolver) ([]byte, bool, error)
 	allowTemplateV1StoredDocument bool
 	trustedRowSchema              bool
+	allowRequiresRLS              bool
 	bsonSet                       bsonSetUpdate
 	hasBSONSet                    bool
 	changeOp                      ChangeOperationType
@@ -20771,7 +21686,12 @@ func (c *Collection) updateSingleInlineItemWithoutCombiner(domain *collectionWri
 }
 
 func (c *Collection) updateSingleInlineItemWithoutCombinerChangeOp(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte) (matched bool, modified bool, err error) {
+	return c.updateSingleInlineItemWithoutCombinerChangeOpAccess(domain, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil)
+}
+
+func (c *Collection) updateSingleInlineItemWithoutCombinerChangeOpAccess(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (matched bool, modified bool, err error) {
 	items := domain.prepareInlineUpdateItems(documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet)
+	items[0].allowRequiresRLS = allowRequiresRLS
 	items[0].changeOp = changeOp
 	items[0].replaceDoc = replaceDoc
 	defer domain.clearInlineUpdateItems()
@@ -20793,7 +21713,7 @@ func (c *Collection) updateSingleInlineItemWithoutCombinerChangeOp(domain *colle
 		if items[0].updateWithResolver != nil {
 			return c.updateDirectTemplateV1(items[0].DocumentID, items[0].updateWithResolver, items[0].trustedRowSchema)
 		}
-		return c.updateDirectWithChangeOp(items[0].DocumentID, items[0].Update, changeOp, replaceDoc)
+		return c.updateDirectWithChangeOpAccess(items[0].DocumentID, items[0].Update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	if err != nil {
 		var itemErr *UpdateBatchItemError
@@ -20986,14 +21906,22 @@ func (combiner *collectionUpdateCombiner) update(c *Collection, documentID []byt
 }
 
 func (combiner *collectionUpdateCombiner) updateWithChangeOp(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
-	return combiner.updateItem(c, documentID, update, nil, false, false, bsonSet, hasBSONSet, changeOp, replaceDoc)
+	return combiner.updateItemAccess(c, documentID, update, nil, false, false, bsonSet, hasBSONSet, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil)
+}
+
+func (combiner *collectionUpdateCombiner) updateWithChangeOpAccess(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (bool, bool, error) {
+	return combiner.updateItemAccess(c, documentID, update, nil, false, false, bsonSet, hasBSONSet, changeOp, replaceDoc, allowRequiresRLS)
 }
 
 func (combiner *collectionUpdateCombiner) updateTemplateV1(c *Collection, documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), trustedRowSchema bool) (bool, bool, error) {
-	return combiner.updateItem(c, documentID, nil, updateWithResolver, true, trustedRowSchema, bsonSetUpdate{}, false, ChangeOpUpdate, nil)
+	return combiner.updateItemAccess(c, documentID, nil, updateWithResolver, true, trustedRowSchema, bsonSetUpdate{}, false, ChangeOpUpdate, nil, c != nil && c.privateStagingLease != nil)
 }
 
 func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+	return combiner.updateItemAccess(c, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil)
+}
+
+func (combiner *collectionUpdateCombiner) updateItemAccess(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (bool, bool, error) {
 	if combiner == nil || combiner.maxBatch <= 1 {
 		if err := c.ensureWriteDomainOpen(); err != nil {
 			return false, false, err
@@ -21004,10 +21932,11 @@ func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID [
 		if updateWithResolver != nil {
 			return c.updateDirectTemplateV1(documentID, updateWithResolver, trustedRowSchema)
 		}
-		return c.updateDirectWithChangeOp(documentID, update, changeOp, replaceDoc)
+		return c.updateDirectWithChangeOpAccess(documentID, update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	waiter := combiner.getWaiter()
 	req := newCollectionUpdateCombineItemRequest(c, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet, waiter.ch)
+	req.allowRequiresRLS = allowRequiresRLS
 	req.changeOp = changeOp
 	req.replaceDoc = replaceDoc
 	detailedStats := combiner.domain != nil && combiner.domain.updateBatchDetailedStats.Load()
@@ -21536,6 +22465,7 @@ func (combiner *collectionUpdateCombiner) prepareBatchWithScratch(batch []collec
 			updateWithResolver:            req.updateWithResolver,
 			allowTemplateV1StoredDocument: req.allowTemplateV1StoredDocument,
 			trustedRowSchema:              req.trustedRowSchema,
+			allowRequiresRLS:              req.allowRequiresRLS,
 			bsonSet:                       req.bsonSet,
 			hasBSONSet:                    req.hasBSONSet,
 			changeOp:                      req.changeOp,
@@ -21556,7 +22486,8 @@ func (combiner *collectionUpdateCombiner) prepareBatchWithScratch(batch []collec
 	clear(items)
 	*itemsScratch = items[:0]
 	if errors.Is(err, errUpdateBatchHasSecondaryUniqueIndex) ||
-		errors.Is(err, errUpdateBatchChangesSecondaryUniqueIndex) {
+		errors.Is(err, errUpdateBatchChangesSecondaryUniqueIndex) ||
+		errors.Is(err, ErrRLSMissingPrincipal) {
 		prepared.fallbackDirect = true
 		return prepared
 	}
@@ -22549,7 +23480,7 @@ func runUpdateCombineDirect(req collectionUpdateCombineRequest) collectionUpdate
 		matched, modified, err := req.collection.updateDirectTemplateV1((&req).documentIDBytes(), req.updateWithResolver, req.trustedRowSchema, admission)
 		return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 	}
-	matched, modified, err := req.collection.updateDirectWithChangeOp((&req).documentIDBytes(), req.update, req.changeOp, req.replaceDoc, admission)
+	matched, modified, err := req.collection.updateDirectWithChangeOpAccess((&req).documentIDBytes(), req.update, req.changeOp, req.replaceDoc, req.allowRequiresRLS, admission)
 	return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 }
 
@@ -22867,13 +23798,17 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 }
 
 func (c *Collection) updateDocumentOnceApplyChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+	return c.updateDocumentOnceApplyChangeOpAccess(documentID, update, bsonSet, hasBSONSet, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) updateDocumentOnceApplyChangeOpAccess(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	detailedStats := c.updateBatchDetailedStatsEnabled()
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
 		return false, false, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		_ = snap.Close()
 		return false, false, err
@@ -23337,7 +24272,7 @@ func (c *Collection) updateDocumentOnceApplyChangeOp(documentID []byte, update f
 			if op == ChangeOpUpdate {
 				priorDoc = priorValueSnapshot
 			}
-			c.manager.emitChangeEventWithPrior(op, c.name, documentID, priorDoc, fullDoc, c.currentDocumentFormat())
+			c.emitChangeEventWithPrior(op, documentID, priorDoc, fullDoc, c.currentDocumentFormat())
 		}
 	}()
 	stats.Publish += updateBatchStatsSince(detailedStats, phaseStart)
@@ -25137,7 +26072,17 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	allowRequiresRLS := commandWALIntent != nil || c.commandWALReplay || c.privateStagingLease != nil
+	if !allowRequiresRLS && len(items) > 0 {
+		allowRequiresRLS = true
+		for i := range items {
+			if !items[i].allowRequiresRLS {
+				allowRequiresRLS = false
+				break
+			}
+		}
+	}
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
@@ -27283,33 +28228,65 @@ func (s batchUniqueReplacementSet) allows(indexName string, encoded, documentID 
 }
 
 func (c *Collection) catalogForSnapshot(snap *backenddb.Snapshot) (*collectionCatalog, error) {
-	return c.catalogForSnapshotWithWriteDomainLockState(snap, false)
+	return c.catalogForSnapshotWithOptions(snap, false, true)
+}
+
+func (c *Collection) catalogForSnapshotRaw(snap *backenddb.Snapshot) (*collectionCatalog, error) {
+	return c.catalogForSnapshotWithOptions(snap, false, false)
 }
 
 func (c *Collection) catalogForSnapshotWithWriteDomainLocked(snap *backenddb.Snapshot) (*collectionCatalog, error) {
-	return c.catalogForSnapshotWithWriteDomainLockState(snap, true)
+	return c.catalogForSnapshotWithOptions(snap, true, true)
+}
+
+func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.Snapshot, writeDomainLocked bool) (*collectionCatalog, error) {
+	return c.catalogForSnapshotWithOptions(snap, writeDomainLocked, true)
 }
 
 func (c *Collection) cachedCatalogForOneShotRead(p *pager.Pager, systemRoot, commitSeq uint64) *collectionCatalog {
-	if c == nil || p == nil || systemRoot == 0 {
+	catalog, err := c.cachedCatalogForOneShotReadWithAccess(p, systemRoot, commitSeq, false)
+	if err != nil {
 		return nil
+	}
+	return catalog
+}
+
+func (c *Collection) cachedCatalogForOneShotReadWithAccess(p *pager.Pager, systemRoot, commitSeq uint64, allowRequiresRLS bool) (*collectionCatalog, error) {
+	if c == nil || p == nil || systemRoot == 0 || c.privateStagingLease != nil {
+		return nil, nil
+	}
+	checkOneShot := func(catalog *collectionCatalog) (*collectionCatalog, error) {
+		if catalog == nil {
+			return nil, nil
+		}
+		if catalog.meta.PrivateStaging {
+			return nil, nil
+		}
+		if catalog.meta.RequiresRLS && !allowRequiresRLS {
+			return nil, ErrRLSMissingPrincipal
+		}
+		return catalog, nil
 	}
 	if cached := c.catalogCache.Load(); cached != nil &&
 		cached.pager == p &&
 		cached.systemRoot == systemRoot &&
 		cached.commitSeq == commitSeq {
-		return cached.catalog
+		return checkOneShot(cached.catalog)
 	}
 	if domain := c.writeDomain; domain != nil {
 		if cached := domain.catalogCache.Load(); cached != nil &&
 			cached.pager == p &&
 			cached.systemRoot == systemRoot &&
 			cached.commitSeq == commitSeq {
+			visible, err := checkOneShot(cached.catalog)
+			if err != nil || visible == nil {
+				return nil, err
+			}
 			c.catalogCache.Store(cached)
-			return cached.catalog
+			return visible, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (c *Collection) cachedCatalogForState(p *pager.Pager, systemRoot, commitSeq uint64) *collectionCatalog {
@@ -27343,7 +28320,11 @@ func (c *Collection) cachedCatalogForSnapshot(snap *backenddb.Snapshot) *collect
 	return c.cachedCatalogForState(snap.Pager(), state.SystemRootPageID, state.CommitSeq)
 }
 
-func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.Snapshot, writeDomainLocked bool) (*collectionCatalog, error) {
+func (c *Collection) catalogForSnapshotWithOptions(snap *backenddb.Snapshot, writeDomainLocked, enforcePrivateStaging bool) (*collectionCatalog, error) {
+	return c.catalogForSnapshotWithAccess(snap, writeDomainLocked, enforcePrivateStaging, true)
+}
+
+func (c *Collection) catalogForSnapshotWithAccess(snap *backenddb.Snapshot, writeDomainLocked, enforcePrivateStaging, allowRequiresRLS bool) (*collectionCatalog, error) {
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
@@ -27351,8 +28332,27 @@ func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.
 	systemRoot := snapshotSystemRoot(snap)
 	commitSeq := snapshotCommitSeq(snap)
 
+	checkVisible := func(catalog *collectionCatalog) (*collectionCatalog, error) {
+		if catalog == nil {
+			return nil, nil
+		}
+		if enforcePrivateStaging && (catalog.meta.PrivateStaging || (c != nil && c.privateStagingLease != nil)) {
+			allowed, err := c.allowsLegacyPrivateStagingCatalog(snap, catalog)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				return nil, nil
+			}
+		}
+		if !allowRequiresRLS && catalog.meta.RequiresRLS && (c == nil || c.privateStagingLease == nil) {
+			return nil, ErrRLSMissingPrincipal
+		}
+		return catalog, nil
+	}
+
 	if cached := c.cachedCatalogForSnapshot(snap); cached != nil {
-		return cached, nil
+		return checkVisible(cached)
 	}
 
 	var cached *collectionCatalog
@@ -27365,16 +28365,24 @@ func (c *Collection) catalogForSnapshotWithWriteDomainLockState(snap *backenddb.
 		cached = nil
 	}
 	if cached != nil {
-		c.rememberCatalogFromLoad(snap, cached)
-		return cached, nil
+		visible, err := checkVisible(cached)
+		if err != nil || visible == nil {
+			return nil, err
+		}
+		c.rememberCatalogFromLoad(snap, visible)
+		return visible, nil
 	}
 
 	catalog, err := loadCollectionCatalog(snap, c.collectionName())
 	if err != nil {
 		return nil, err
 	}
-	c.rememberCatalogFromLoad(snap, catalog)
-	return catalog, nil
+	visible, err := checkVisible(catalog)
+	if err != nil || visible == nil {
+		return nil, err
+	}
+	c.rememberCatalogFromLoad(snap, visible)
+	return visible, nil
 }
 
 func (c *Collection) collectionName() string {
@@ -28031,6 +29039,7 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 	deleted int,
 	deletedIDs [][]byte,
 	emitIDs [][]byte,
+	loadPriors func(csCaptured bool) ([][]byte, error),
 	commandWALStageIntent *backenddb.CommandWALIntent,
 	admission *collectionCommandWALAdmission,
 ) (buffered bool, err error) {
@@ -28284,7 +29293,17 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
 		if csCaptured {
-			c.emitDeleteBatchChangeEvents(emitIDs)
+			var priors [][]byte
+			if loadPriors != nil {
+				if loaded, pErr := loadPriors(true); pErr == nil && len(loaded) == len(emitIDs) {
+					priors = loaded
+				}
+			}
+			if len(priors) == len(emitIDs) {
+				c.emitDeleteBatchChangeEventsWithPriors(emitIDs, priors)
+			} else {
+				c.emitDeleteBatchChangeEvents(emitIDs)
+			}
 		}
 	}
 	return true, nil
@@ -29257,7 +30276,7 @@ func (c *Collection) Get(documentID []byte) ([]byte, error) {
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
 	}
-	out, found, err := c.getIntoUnchecked(documentID, nil)
+	out, found, err := c.getIntoWithAccess(documentID, nil, c != nil && c.privateStagingLease != nil)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -29278,7 +30297,7 @@ func (c *Collection) Get(documentID []byte) ([]byte, error) {
 // are shared across the request.
 func (c *Collection) NewStoredDocumentJSONMaterializer() (*StoredDocumentJSONMaterializer, error) {
 	if c != nil && c.nativeJSON != nil {
-		read, err := c.nativeJSON.Capture(c.name)
+		read, err := c.captureNativeRead()
 		if err != nil {
 			return nil, err
 		}
@@ -29392,10 +30411,11 @@ func (c *Collection) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, D
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return dst[:0], "", false, ErrPrimaryKeyIndexOmitted
 	}
+	allowRequiresRLS := c != nil && c.privateStagingLease != nil
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeGetIntoWithFormat(documentID, dst)
+		return c.nativeGetIntoWithFormatAccess(documentID, dst, allowRequiresRLS)
 	}
-	val, found, err := c.getIntoUnchecked(documentID, dst)
+	val, found, err := c.getIntoWithAccess(documentID, dst, allowRequiresRLS)
 	if err != nil {
 		return val, "", false, err
 	}
@@ -29406,7 +30426,7 @@ func (c *Collection) GetInto(documentID []byte, dst []byte) ([]byte, bool, error
 	if c.RLSEnabled() {
 		return dst[:0], false, ErrRLSMissingPrincipal
 	}
-	return c.getIntoUnchecked(documentID, dst)
+	return c.getIntoWithAccess(documentID, dst, c != nil && c.privateStagingLease != nil)
 }
 
 var emptyCollectionDocBytes = []byte{}
@@ -30281,11 +31301,15 @@ func (c *Collection) collectBufferedDocumentsManyAndPinSnapshotLocked(
 }
 
 func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bool, error) {
+	return c.getIntoWithAccess(documentID, dst, true)
+}
+
+func (c *Collection) getIntoWithAccess(documentID []byte, dst []byte, allowRequiresRLS bool) ([]byte, bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return dst[:0], false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeGetInto(documentID, dst)
+		return c.nativeGetIntoWithAccess(documentID, dst, allowRequiresRLS)
 	}
 	if c == nil {
 		return dst[:0], false, errCollectionNil
@@ -30296,7 +31320,7 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 	if len(documentID) == 0 {
 		return dst[:0], false, errors.New("collections: document id cannot be empty")
 	}
-	if value, buffered, found, err := c.getBufferedDocumentInto(documentID, dst); err != nil {
+	if value, buffered, found, err := c.getBufferedDocumentIntoWithAccess(documentID, dst, allowRequiresRLS); err != nil {
 		return dst[:0], false, err
 	} else if buffered {
 		c.db.NotifyForegroundRead()
@@ -30313,7 +31337,10 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 			needFallback = true
 			return nil
 		}
-		catalog := c.cachedCatalogForOneShotRead(view.Pager(), state.SystemRootPageID, state.CommitSeq)
+		catalog, accessErr := c.cachedCatalogForOneShotReadWithAccess(view.Pager(), state.SystemRootPageID, state.CommitSeq, allowRequiresRLS)
+		if accessErr != nil {
+			return accessErr
+		}
 		if catalog == nil ||
 			catalog.nativeText != nil ||
 			columnStoreCanReconstructDocument(catalog.meta) ||
@@ -30340,7 +31367,7 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 		return dst[:0], false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		return dst[:0], false, err
 	}
@@ -30370,6 +31397,10 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 }
 
 func (c *Collection) getBufferedDocumentInto(documentID []byte, dst []byte) ([]byte, bool, bool, error) {
+	return c.getBufferedDocumentIntoWithAccess(documentID, dst, true)
+}
+
+func (c *Collection) getBufferedDocumentIntoWithAccess(documentID []byte, dst []byte, allowRequiresRLS bool) ([]byte, bool, bool, error) {
 	if c == nil || c.writeDomain == nil {
 		return nil, false, false, nil
 	}
@@ -30385,6 +31416,10 @@ func (c *Collection) getBufferedDocumentInto(documentID []byte, dst []byte) ([]b
 	meta := domain.meta
 	if meta.Name == "" {
 		meta = c.currentMeta()
+	}
+	if !allowRequiresRLS && meta.RequiresRLS && c.privateStagingLease == nil {
+		domain.mu.RUnlock()
+		return nil, false, false, ErrRLSMissingPrincipal
 	}
 	needsColumnDocumentIndex := bufferedNonColumnJSONNeedsReconstruction(meta) && pendingBufferedColumnDocumentIndexNeedsBuildLocked(domain)
 	if (domain.primaryRunIndex == nil && hasBufferedPrimaryRootRuns(domain, c.currentMeta().Name)) || needsColumnDocumentIndex {
@@ -31350,7 +32385,7 @@ func (c *Collection) findByIndexExact(indexName, stringValue string, hasStringVa
 		if hasStringValue {
 			queryValue = stringValue
 		}
-		err := c.nativeJSON.withOneShotRead(c.name, func(read *NativeJSONRead) error {
+		err := c.withNativeOneShotRead(func(read *NativeJSONRead) error {
 			return read.visitIndexValueIDs(indexName, queryValue, func(id []byte) error {
 				if maxResults > 0 && len(result) == maxResults {
 					truncated = true
@@ -33229,10 +34264,14 @@ func (c *Collection) ScanDocumentIDsFunc(maxDocuments int, fn func([]byte) (bool
 	if c != nil && c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.scanDocumentIDsFuncUnchecked(maxDocuments, fn)
+	return c.scanDocumentIDsFuncWithAccess(maxDocuments, fn, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]byte) (bool, error)) (bool, error) {
+	return c.scanDocumentIDsFuncWithAccess(maxDocuments, fn, true)
+}
+
+func (c *Collection) scanDocumentIDsFuncWithAccess(maxDocuments int, fn func([]byte) (bool, error), allowRequiresRLS bool) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
@@ -33240,7 +34279,7 @@ func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]by
 		if fn == nil {
 			return false, errors.New("collections: scan callback is nil")
 		}
-		return c.nativeScanDocuments(nil, maxDocuments, false, func(record DocumentRecord) (bool, error) { return fn(record.ID) })
+		return c.nativeScanDocumentsWithAccess(nil, maxDocuments, false, allowRequiresRLS, nil, func(record DocumentRecord) (bool, error) { return fn(record.ID) })
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -33262,12 +34301,15 @@ func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]by
 		return false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		return false, err
 	}
 	if catalog == nil {
 		return false, errCollectionNotFound
+	}
+	if !allowRequiresRLS && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
 	}
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), nil, nil, false)
 	if err != nil {
@@ -33342,12 +34384,15 @@ func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte)
 		return 0, false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, c.privateStagingLease != nil)
 	if err != nil {
 		return 0, false, err
 	}
 	if catalog == nil {
 		return 0, false, errCollectionNotFound
+	}
+	if c.privateStagingLease == nil && c.RLSEnabled() {
+		return 0, false, ErrRLSMissingPrincipal
 	}
 	rootName := collectionPrimaryRootName(catalog.meta.Name)
 	if maxEntries == 0 {
@@ -33393,11 +34438,25 @@ func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte)
 // calls fn for primary collection records until maxDocuments is reached, the
 // collection is exhausted, or fn returns false. The returned boolean is true
 // only when additional documents were present beyond the maxDocuments limit.
+type scanRLSContext struct {
+	ctx            context.Context
+	maxDocuments   int
+	explicitBypass bool
+	emitted        int
+	truncated      bool
+	p              Principal
+	policy         RLSPolicy
+	bypass         bool
+	docFormat      DocumentFormat
+	mat            *StoredDocumentJSONMaterializer
+	rlsScratch     []byte
+}
+
 func (c *Collection) ScanDocumentsFunc(maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.scanDocumentsFunc(nil, maxDocuments, fn, false)
+	return c.scanDocumentsFuncWithAccess(nil, maxDocuments, fn, false, false, c != nil && c.privateStagingLease != nil, nil)
 }
 
 // ScanDocumentsAfterFunc is the bounded cursor form of ScanDocumentsFunc.
@@ -33406,7 +34465,38 @@ func (c *Collection) ScanDocumentsAfterFunc(afterID []byte, maxDocuments int, fn
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.scanDocumentsFunc(afterID, maxDocuments, fn, false)
+	return c.scanDocumentsFuncWithAccess(afterID, maxDocuments, fn, false, false, c != nil && c.privateStagingLease != nil, nil)
+}
+
+// ScanDocumentsAfterFuncContext is the context- and RLS-aware bounded cursor
+// form of ScanDocumentsAfterFunc. It pins a single snapshot or native read cut
+// for the entire call, resolves/validates RLS against that exact captured view,
+// and decodes TemplateV1 documents through a materializer bound to that view.
+func (c *Collection) ScanDocumentsAfterFuncContext(ctx context.Context, afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	if c == nil {
+		return false, errCollectionNil
+	}
+	if maxDocuments <= 0 {
+		return false, errors.New("collections: max documents must be positive")
+	}
+	if fn == nil {
+		return false, errors.New("collections: scan callback is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	principalFromCtx, hasPrincipal := PrincipalFromContext(ctx)
+	explicitBypass := hasPrincipal && principalFromCtx.AllowBypass
+	allowRequiresRLS := c.privateStagingLease != nil || explicitBypass || hasPrincipal
+	rlsCtx := &scanRLSContext{
+		ctx:            ctx,
+		maxDocuments:   maxDocuments,
+		explicitBypass: explicitBypass,
+	}
+	return c.scanDocumentsFuncWithAccess(afterID, maxDocuments, fn, false, false, allowRequiresRLS, rlsCtx)
 }
 
 func (c *Collection) scanDocumentsFunc(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked bool) (bool, error) {
@@ -33414,11 +34504,15 @@ func (c *Collection) scanDocumentsFunc(afterID []byte, maxDocuments int, fn func
 }
 
 func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked bool) (bool, error) {
+	return c.scanDocumentsFuncWithAccess(afterID, maxDocuments, fn, admissionLocked, vectorMutationLocked, true, nil)
+}
+
+func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked, allowRequiresRLS bool, rlsCtx *scanRLSContext) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeScanDocuments(afterID, maxDocuments, true, fn)
+		return c.nativeScanDocumentsWithAccess(afterID, maxDocuments, true, allowRequiresRLS, rlsCtx, fn)
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -33450,12 +34544,78 @@ func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, ma
 		return false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		return false, err
 	}
 	if catalog == nil {
 		return false, errCollectionNotFound
+	}
+	effectiveMax := maxDocuments
+	effectiveFn := fn
+	if rlsCtx != nil {
+		if rlsCtx.explicitBypass || c.privateStagingLease != nil {
+			rlsCtx.bypass = true
+		} else {
+			p, policy, bypass, rlsErr := c.resolveRLSPrincipalForMeta(rlsCtx.ctx, catalog.meta)
+			if rlsErr != nil {
+				return false, rlsErr
+			}
+			rlsCtx.p = p
+			rlsCtx.policy = policy
+			rlsCtx.bypass = bypass
+		}
+		if rlsCtx.bypass || !rlsCtx.policy.Enabled {
+			effectiveFn = func(rec DocumentRecord) (bool, error) {
+				if err := rlsCtx.ctx.Err(); err != nil {
+					return false, err
+				}
+				return fn(rec)
+			}
+		} else {
+			rlsCtx.docFormat = normalizedDocumentFormat(catalog.meta.Options.DocumentFormat)
+			if rlsCtx.docFormat == DocumentFormatTemplateV1 {
+				plannerOptions, planErr := collectionPlannerOptionsForDB(c.db, catalog.meta)
+				if planErr != nil {
+					return false, planErr
+				}
+				plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
+				rlsCtx.mat = &StoredDocumentJSONMaterializer{
+					documentFormat:      DocumentFormatTemplateV1,
+					columnReconstructed: columnStoreCanReconstructDocument(catalog.meta),
+					templateResolver:    plannerOptions.templateResolver,
+				}
+			}
+			effectiveMax = maxCollectionInt
+			effectiveFn = func(rec DocumentRecord) (bool, error) {
+				if err := rlsCtx.ctx.Err(); err != nil {
+					return false, err
+				}
+				allowed, checkErr := c.checkRLSReadWithMaterializer(
+					rlsCtx.ctx,
+					rlsCtx.p,
+					rlsCtx.policy,
+					rlsCtx.docFormat,
+					rec.Document,
+					rlsCtx.mat,
+					&rlsCtx.rlsScratch,
+				)
+				if checkErr != nil {
+					return false, checkErr
+				}
+				if !allowed {
+					return true, nil
+				}
+				if rlsCtx.emitted >= rlsCtx.maxDocuments {
+					rlsCtx.truncated = true
+					return false, nil
+				}
+				rlsCtx.emitted++
+				return fn(rec)
+			}
+		}
+	} else if !allowRequiresRLS && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
 	}
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), afterID, nil, false)
 	if err != nil {
@@ -33470,8 +34630,9 @@ func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, ma
 	}
 	reconstructDocuments := columnStoreCanReconstructDocument(catalog.meta)
 	if reconstructDocuments {
-		if len(afterID) == 0 {
-			certified, preflightDiag, preflightRan, err := c.preflightMonotonicColumnReconstruction(snap, catalog, maxDocuments)
+		rlsFiltered := rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled
+		if len(afterID) == 0 && !rlsFiltered {
+			certified, preflightDiag, preflightRan, err := c.preflightMonotonicColumnReconstruction(snap, catalog, effectiveMax)
 			if err != nil {
 				return false, err
 			}
@@ -33484,11 +34645,15 @@ func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, ma
 			}
 			if certified {
 				scanStats.CertifiedMonotonicPath = true
-				return c.scanDocumentsFuncWithMonotonicColumnReconstruction(snap, catalog, maxDocuments, fn, &scanStats)
+				return c.scanDocumentsFuncWithMonotonicColumnReconstruction(snap, catalog, effectiveMax, effectiveFn, &scanStats)
 			}
 		}
 		scanStats.GenericFallback = true
-		return c.scanDocumentsFuncWithColumnReconstruction(snap, catalog, it, maxDocuments, fn, &scanStats)
+		trunc, scanErr := c.scanDocumentsFuncWithColumnReconstruction(snap, catalog, it, effectiveMax, effectiveFn, &scanStats)
+		if rlsFiltered {
+			return rlsCtx.truncated, scanErr
+		}
+		return trunc, scanErr
 	}
 	truncated := false
 	scanned := 0
@@ -33497,7 +34662,7 @@ func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, ma
 			it.Next()
 			continue
 		}
-		if scanned >= maxDocuments {
+		if scanned >= effectiveMax {
 			truncated = true
 			break
 		}
@@ -33506,17 +34671,23 @@ func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, ma
 			Document: it.ValueCopy(nil),
 		}
 		scanned++
-		next, err := fn(record)
+		next, err := effectiveFn(record)
 		if err != nil {
 			return false, err
 		}
 		if !next {
+			if rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled {
+				return rlsCtx.truncated, nil
+			}
 			return false, nil
 		}
 		it.Next()
 	}
 	if err := it.Error(); err != nil {
 		return false, err
+	}
+	if rlsCtx != nil && !rlsCtx.bypass && rlsCtx.policy.Enabled {
+		return rlsCtx.truncated, nil
 	}
 	return truncated, nil
 }
@@ -34482,6 +35653,9 @@ func encodeCollectionMeta(meta CollectionMeta) ([]byte, error) {
 }
 
 func encodedCollectionMetaVersion(meta CollectionMeta) int {
+	if meta.PrivateStaging || meta.RequiresRLS {
+		return collectionMetaVersionV9
+	}
 	if meta.Options.DocumentConstraints != nil {
 		return collectionMetaVersionV8
 	}
@@ -34492,12 +35666,14 @@ func encodedCollectionMetaVersion(meta CollectionMeta) int {
 // normalizeCollectionMeta so disk metadata preserves canonical defaults/order.
 func encodeNormalizedCollectionMeta(meta CollectionMeta) ([]byte, error) {
 	raw, err := json.Marshal(collectionMetaDisk{
-		Version:       encodedCollectionMetaVersion(meta),
-		Name:          meta.Name,
-		Options:       meta.Options,
-		Indexes:       meta.Indexes,
-		VectorIndexes: meta.VectorIndexes,
-		TextIndexes:   meta.TextIndexes,
+		Version:        encodedCollectionMetaVersion(meta),
+		Name:           meta.Name,
+		Options:        meta.Options,
+		Indexes:        meta.Indexes,
+		VectorIndexes:  meta.VectorIndexes,
+		TextIndexes:    meta.TextIndexes,
+		PrivateStaging: meta.PrivateStaging,
+		RequiresRLS:    meta.RequiresRLS,
 	})
 	if err != nil {
 		return nil, err
@@ -34519,10 +35695,13 @@ func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scal
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return CollectionMeta{}, nil, err
 	}
-	if disk.Version != collectionMetaVersionV5 && disk.Version != collectionMetaVersionV6 && disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 {
+	if disk.Version != collectionMetaVersionV5 && disk.Version != collectionMetaVersionV6 && disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 && disk.Version != collectionMetaVersionV9 {
 		return CollectionMeta{}, nil, fmt.Errorf("collections: unsupported collection metadata version %d", disk.Version)
 	}
-	if disk.Version != collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
+	if disk.Version < collectionMetaVersionV9 && (disk.PrivateStaging || disk.RequiresRLS) {
+		return CollectionMeta{}, nil, fmt.Errorf("collections: metadata version %d cannot define private_staging or requires_rls", disk.Version)
+	}
+	if disk.Version < collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
 		return CollectionMeta{}, nil, fmt.Errorf("collections: metadata version %d cannot define document_constraints", disk.Version)
 	}
 	if disk.Version == collectionMetaVersionV5 {
@@ -34540,11 +35719,13 @@ func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scal
 		}
 	}
 	meta := CollectionMeta{
-		Name:          disk.Name,
-		Options:       disk.Options,
-		Indexes:       disk.Indexes,
-		VectorIndexes: disk.VectorIndexes,
-		TextIndexes:   disk.TextIndexes,
+		Name:           disk.Name,
+		Options:        disk.Options,
+		Indexes:        disk.Indexes,
+		VectorIndexes:  disk.VectorIndexes,
+		TextIndexes:    disk.TextIndexes,
+		PrivateStaging: disk.PrivateStaging,
+		RequiresRLS:    disk.RequiresRLS,
 	}
 	omittedSlots := preserveLegacyScalarU8CalibrationOnMeta(&meta)
 	for _, def := range meta.TextIndexes {
@@ -35131,11 +36312,13 @@ func findQuantizedVectorIndex(def VectorIndexDefinition, name string) (Quantized
 
 func (m CollectionMeta) copyValue() CollectionMeta {
 	return CollectionMeta{
-		Name:          m.Name,
-		Options:       copyCollectionOptions(m.Options),
-		Indexes:       copyIndexDefinitions(m.Indexes),
-		VectorIndexes: copyVectorIndexDefinitions(m.VectorIndexes),
-		TextIndexes:   copyTextIndexDefinitions(m.TextIndexes),
+		Name:           m.Name,
+		Options:        copyCollectionOptions(m.Options),
+		Indexes:        copyIndexDefinitions(m.Indexes),
+		VectorIndexes:  copyVectorIndexDefinitions(m.VectorIndexes),
+		TextIndexes:    copyTextIndexDefinitions(m.TextIndexes),
+		PrivateStaging: m.PrivateStaging,
+		RequiresRLS:    m.RequiresRLS,
 	}
 }
 
@@ -35255,6 +36438,8 @@ func normalizedCollectionMetaDiff(expected, actual CollectionMeta) string {
 
 func collectionMetaValuesEqual(a, b CollectionMeta) bool {
 	if a.Name != b.Name ||
+		a.PrivateStaging != b.PrivateStaging ||
+		a.RequiresRLS != b.RequiresRLS ||
 		!collectionOptionsEqual(a.Options, b.Options) ||
 		len(a.Indexes) != len(b.Indexes) ||
 		len(a.VectorIndexes) != len(b.VectorIndexes) ||
@@ -35353,11 +36538,13 @@ func addVectorIndexToCollectionMeta(meta CollectionMeta, def VectorIndexDefiniti
 		return CollectionMeta{}, VectorIndexDefinition{}, fmt.Errorf("collections: duplicate index %q", def.Name)
 	}
 	candidate := CollectionMeta{
-		Name:          meta.Name,
-		Options:       meta.Options,
-		Indexes:       copyIndexDefinitions(meta.Indexes),
-		VectorIndexes: append(append([]VectorIndexDefinition(nil), meta.VectorIndexes...), def),
-		TextIndexes:   copyTextIndexDefinitions(meta.TextIndexes),
+		Name:           meta.Name,
+		PrivateStaging: meta.PrivateStaging,
+		RequiresRLS:    meta.RequiresRLS,
+		Options:        meta.Options,
+		Indexes:        copyIndexDefinitions(meta.Indexes),
+		VectorIndexes:  append(append([]VectorIndexDefinition(nil), meta.VectorIndexes...), def),
+		TextIndexes:    copyTextIndexDefinitions(meta.TextIndexes),
 	}
 	normalized, err := normalizeCollectionMeta(candidate)
 	if err != nil {
@@ -35384,11 +36571,13 @@ func addIndexToCollectionMeta(meta CollectionMeta, def IndexDefinition) (Collect
 		return CollectionMeta{}, IndexDefinition{}, fmt.Errorf("collections: duplicate index %q", def.Name)
 	}
 	candidate := CollectionMeta{
-		Name:          meta.Name,
-		Options:       meta.Options,
-		Indexes:       append(copyIndexDefinitions(meta.Indexes), def),
-		VectorIndexes: append([]VectorIndexDefinition(nil), meta.VectorIndexes...),
-		TextIndexes:   copyTextIndexDefinitions(meta.TextIndexes),
+		Name:           meta.Name,
+		PrivateStaging: meta.PrivateStaging,
+		RequiresRLS:    meta.RequiresRLS,
+		Options:        meta.Options,
+		Indexes:        append(copyIndexDefinitions(meta.Indexes), def),
+		VectorIndexes:  append([]VectorIndexDefinition(nil), meta.VectorIndexes...),
+		TextIndexes:    copyTextIndexDefinitions(meta.TextIndexes),
 	}
 	normalized, err := normalizeCollectionMeta(candidate)
 	if err != nil {

@@ -87,8 +87,8 @@ func TestColumnAssetMmapMadviseWillNeedRange(t *testing.T) {
 		{
 			name:      "unaligned_offset_and_length_4KiB_pages",
 			mappedLen: 1 << 20,
-			off:       5000,   // page 1 (4096)
-			length:    70000,  // end = 75000 -> rounds up to 77824 (19 * 4096)
+			off:       5000,  // page 1 (4096)
+			length:    70000, // end = 75000 -> rounds up to 77824 (19 * 4096)
 			pageSize:  pageSize,
 			wantStart: 4096,
 			wantEnd:   77824,
@@ -97,8 +97,8 @@ func TestColumnAssetMmapMadviseWillNeedRange(t *testing.T) {
 		{
 			name:      "unaligned_16KiB_pages_apple_silicon",
 			mappedLen: 1 << 20,
-			off:       20000,  // rounds down to 16384
-			length:    65536,  // end = 85536 -> rounds up to 98304 (6 * 16384)
+			off:       20000, // rounds down to 16384
+			length:    65536, // end = 85536 -> rounds up to 98304 (6 * 16384)
 			pageSize:  16384,
 			wantStart: 16384,
 			wantEnd:   98304,
@@ -175,13 +175,13 @@ func TestColumnAssetMmapMadviseWillNeedRealMmapRoundTrip(t *testing.T) {
 
 	// Exercise boundary and valid calls without panics or data corruption.
 	madviseColumnAssetWillNeed(nil, 0, 128<<10)
-	madviseColumnAssetWillNeed(mapped, 0, 4095)                               // < 4 KiB no-op
-	madviseColumnAssetWillNeed(mapped, 0, 4096)                               // exact 4 KiB
-	madviseColumnAssetWillNeed(mapped, -10, 128<<10)                          // negative offset no-op
-	madviseColumnAssetWillNeed(mapped, int64(len(mapped)), 128<<10)           // out-of-bounds no-op
-	madviseColumnAssetWillNeed(mapped, 0, 64<<10)                             // aligned 64 KiB
-	madviseColumnAssetWillNeed(mapped, 12345, 90000)                          // unaligned multi-page
-	madviseColumnAssetWillNeed(mapped, int64(len(mapped))-70000, 128<<10)     // clamped tail past EOF
+	madviseColumnAssetWillNeed(mapped, 0, 4095)                           // < 4 KiB no-op
+	madviseColumnAssetWillNeed(mapped, 0, 4096)                           // exact 4 KiB
+	madviseColumnAssetWillNeed(mapped, -10, 128<<10)                      // negative offset no-op
+	madviseColumnAssetWillNeed(mapped, int64(len(mapped)), 128<<10)       // out-of-bounds no-op
+	madviseColumnAssetWillNeed(mapped, 0, 64<<10)                         // aligned 64 KiB
+	madviseColumnAssetWillNeed(mapped, 12345, 90000)                      // unaligned multi-page
+	madviseColumnAssetWillNeed(mapped, int64(len(mapped))-70000, 128<<10) // clamped tail past EOF
 
 	if !bytes.Equal(mapped, payload) {
 		t.Fatalf("mmap payload mismatch after madviseColumnAssetWillNeed calls")

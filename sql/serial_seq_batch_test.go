@@ -565,3 +565,291 @@ func BenchmarkSerialInsertDurable(b *testing.B) {
 		b.ReportMetric(float64(persistCalls.Load())/float64(b.N), "seq_persists/op")
 	}
 }
+
+func TestSerialSeq_BatchReserveAndPrefetchRunway(t *testing.T) {
+	t.Run("range_crossing_prefetch_trigger_50pct", func(t *testing.T) {
+		mgr, cleanup := openSerialSeqTestManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		const tbl = "seq_batch_trigger_50"
+		if _, _, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{
+			Name:    tbl,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("create collection: %v", err)
+		}
+		col, err := mgr.OpenCollection(tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
+		origPersist := persistSerialValueFn
+		defer func() {
+			persistSerialValueFn = origPersist
+			evictSerialSeqEntry(key)
+		}()
+
+		var persistCalls atomic.Int64
+		prefetchEntered := make(chan int64, 1)
+		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
+			if table == tbl && colName == "id" {
+				call := persistCalls.Add(1)
+				err := origPersist(m, table, colName, val)
+				if call == 2 {
+					prefetchEntered <- val
+				}
+				return err
+			}
+			return origPersist(m, table, colName, val)
+		}
+
+		// Allocate just below the 50% trigger, then jump across it with a batch.
+		trigger := serialReserveBlockSize - serialReserveBlockSize/2
+		if start, err := nextSerialValues(ctx, mgr, col, tbl, "id", int(trigger-5)); err != nil || start != 1 {
+			t.Fatalf("initial batch = (%d, %v), want (1, nil)", start, err)
+		}
+		if start, err := nextSerialValues(ctx, mgr, col, tbl, "id", 16); err != nil || start != trigger-4 {
+			t.Fatalf("crossing batch = (%d, %v), want (%d, nil)", start, err, trigger-4)
+		}
+		select {
+		case val := <-prefetchEntered:
+			if val != 2*serialReserveBlockSize {
+				t.Fatalf("prefetch target = %d, want %d", val, 2*serialReserveBlockSize)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("batch crossing 50%% trigger (%d) did not launch async prefetch", trigger)
+		}
+	})
+
+	t.Run("count_exceeds_block_size_single_persist", func(t *testing.T) {
+		mgr, cleanup := openSerialSeqTestManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		const tbl = "seq_batch_large"
+		if _, _, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{
+			Name:    tbl,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("create collection: %v", err)
+		}
+		col, err := mgr.OpenCollection(tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
+		origPersist := persistSerialValueFn
+		defer func() {
+			persistSerialValueFn = origPersist
+			evictSerialSeqEntry(key)
+		}()
+
+		var persistCalls atomic.Int64
+		var lastVal atomic.Int64
+		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
+			if table == tbl && colName == "id" {
+				persistCalls.Add(1)
+				lastVal.Store(val)
+			}
+			return origPersist(m, table, colName, val)
+		}
+
+		wantCount := int(serialReserveBlockSize) + 1234
+		start, err := nextSerialValues(ctx, mgr, col, tbl, "id", wantCount)
+		if err != nil || start != 1 {
+			t.Fatalf("nextSerialValues(%d) = (%d, %v), want (1, nil)", wantCount, start, err)
+		}
+		if got := persistCalls.Load(); got != 1 {
+			t.Fatalf("persistCalls = %d, want 1", got)
+		}
+		if got := lastVal.Load(); got != int64(wantCount) {
+			t.Fatalf("persisted high-water = %d, want %d", got, wantCount)
+		}
+		next, err := nextSerialValues(ctx, mgr, col, tbl, "id", 2)
+		if err != nil || next != int64(wantCount)+1 {
+			t.Fatalf("follow-up nextSerialValues = (%d, %v), want (%d, nil)", next, err, int64(wantCount)+1)
+		}
+	})
+
+	t.Run("overflow_and_zero_count_guards", func(t *testing.T) {
+		mgr, cleanup := openSerialSeqTestManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		const tbl = "seq_batch_overflow"
+		if _, _, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{
+			Name:    tbl,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("create collection: %v", err)
+		}
+		col, err := mgr.OpenCollection(tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
+		defer evictSerialSeqEntry(key)
+
+		if start, err := nextSerialValues(ctx, mgr, col, tbl, "id", 0); err != nil || start != 0 {
+			t.Fatalf("count=0 got (%d, %v), want (0, nil)", start, err)
+		}
+		if err := observeSerialValue(ctx, mgr, col, tbl, "id", math.MaxInt64-1); err != nil {
+			t.Fatalf("observe MaxInt64-1: %v", err)
+		}
+		if _, err := nextSerialValues(ctx, mgr, col, tbl, "id", 2); err == nil {
+			t.Fatalf("expected overflow error for count=2 at MaxInt64-1")
+		}
+		if start, err := nextSerialValues(ctx, mgr, col, tbl, "id", 1); err != nil || start != math.MaxInt64 {
+			t.Fatalf("count=1 at MaxInt64-1 got (%d, %v), want (%d, nil)", start, err, int64(math.MaxInt64))
+		}
+	})
+
+	t.Run("mixed_explicit_and_default_insert_ordering", func(t *testing.T) {
+		mgr, cleanup := openSerialSeqTestManager(t)
+		defer cleanup()
+
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		const tbl = "seq_batch_mixed_insert"
+		if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id BIGSERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ` + tbl + ` (id, name) VALUES (10, 'explicit'), (DEFAULT, 'auto_after')`); err != nil {
+			t.Fatalf("mixed INSERT: %v", err)
+		}
+		var autoID int64
+		if err := db.QueryRow(`SELECT id FROM ` + tbl + ` WHERE name = 'auto_after'`).Scan(&autoID); err != nil {
+			t.Fatalf("query auto_after: %v", err)
+		}
+		if autoID < 11 {
+			t.Fatalf("auto_after id = %d, want >= 11", autoID)
+		}
+
+		// Pure multi-row DEFAULT insert uses batch reservation cleanly and stays monotonic.
+		if _, err := db.Exec(`INSERT INTO ` + tbl + ` (name) VALUES ('b1'), ('b2'), ('b3')`); err != nil {
+			t.Fatalf("batched INSERT: %v", err)
+		}
+		rows, err := db.Query(`SELECT id FROM ` + tbl + ` WHERE name IN ('b1','b2','b3') ORDER BY id`)
+		if err != nil {
+			t.Fatalf("query batched: %v", err)
+		}
+		defer rows.Close()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		if len(ids) != 3 || ids[0] <= autoID || ids[1] != ids[0]+1 || ids[2] != ids[1]+1 {
+			t.Fatalf("batched ids = %v (autoID=%d), want contiguous > %d", ids, autoID, autoID)
+		}
+	})
+
+	t.Run("smallserial_doc_table_reopen_usable", func(t *testing.T) {
+		dir := t.TempDir()
+		openMgr := func() (*collections.CollectionManager, func()) {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+			opts.MemtableMode = "cow_btree"
+			opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("open native owner: %v", err)
+			}
+			backend, err := owner.NativeSemanticBackend()
+			if err != nil {
+				_ = owner.Close()
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			mgr := collections.NewCollectionManager(backend)
+			return mgr, func() { _ = owner.Close() }
+		}
+
+		const tbl = "seq_smallserial_doc_reopen"
+		mgr1, close1 := openMgr()
+		db1 := OpenDB(mgr1)
+		if _, err := db1.Exec(`CREATE TABLE ` + tbl + ` (id SMALLSERIAL PRIMARY KEY, name TEXT) ENGINE=document`); err != nil {
+			_ = db1.Close()
+			close1()
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db1.Exec(`INSERT INTO ` + tbl + ` (name) VALUES ('first')`); err != nil {
+			_ = db1.Close()
+			close1()
+			t.Fatalf("first INSERT: %v", err)
+		}
+		_ = db1.Close()
+		close1()
+
+		mgr2, close2 := openMgr()
+		defer close2()
+		db2 := OpenDB(mgr2)
+		defer func() { _ = db2.Close() }()
+		if _, err := db2.Exec(`INSERT INTO ` + tbl + ` (name) VALUES ('after_reopen')`); err != nil {
+			t.Fatalf("second INSERT after reopen failed (SMALLSERIAL exhausted?): %v", err)
+		}
+		var id int64
+		if err := db2.QueryRow(`SELECT id FROM ` + tbl + ` WHERE name = 'after_reopen'`).Scan(&id); err != nil {
+			t.Fatalf("query after_reopen: %v", err)
+		}
+		if id < 2 || id > math.MaxInt16 {
+			t.Fatalf("after_reopen SMALLSERIAL id = %d, want in [2, %d]", id, math.MaxInt16)
+		}
+	})
+
+	t.Run("cold_slow_path_batch_triggers_prefetch", func(t *testing.T) {
+		mgr, cleanup := openSerialSeqTestManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		const tbl = "seq_cold_batch_prefetch"
+		if _, _, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{
+			Name:    tbl,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("create collection: %v", err)
+		}
+		col, err := mgr.OpenCollection(tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
+		origPersist := persistSerialValueFn
+		defer func() {
+			persistSerialValueFn = origPersist
+			evictSerialSeqEntry(key)
+		}()
+
+		var persistCalls atomic.Int64
+		prefetchTarget := make(chan int64, 1)
+		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
+			if table == tbl && colName == "id" {
+				call := persistCalls.Add(1)
+				err := origPersist(m, table, colName, val)
+				if call == 2 {
+					prefetchTarget <- val
+				}
+				return err
+			}
+			return origPersist(m, table, colName, val)
+		}
+
+		// Cold batch of 40,000 (> 32,768 midpoint of 65,536 block) must schedule async prefetch.
+		if start, err := nextSerialValues(ctx, mgr, col, tbl, "id", 40000); err != nil || start != 1 {
+			t.Fatalf("cold batch = (%d, %v), want (1, nil)", start, err)
+		}
+		select {
+		case val := <-prefetchTarget:
+			if val != 2*serialReserveBlockSize {
+				t.Fatalf("prefetch target = %d, want %d", val, 2*serialReserveBlockSize)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("cold slow-path batch crossing midpoint did not schedule async prefetch")
+		}
+	})
+}

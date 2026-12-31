@@ -104,8 +104,14 @@ func (c *Collection) openNativeSourceReaderV2(expected VectorPartitionSourceSnap
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
-	read, e := c.nativeJSON.Capture(c.name)
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	read, e := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, false)
 	if e != nil {
+		if errors.Is(e, ErrRLSMissingPrincipal) {
+			return nil, ErrRLSMissingPrincipal
+		}
 		return nil, e
 	}
 	var lease *memtable.COWExternalLease

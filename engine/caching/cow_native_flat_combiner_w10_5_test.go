@@ -959,7 +959,7 @@ func TestW10_5_NativeFlatCombinerJournalCapacityCapNoSpuriousBarrier(t *testing.
 	// pooling them.
 	big := acquireNativeWaveScratch()
 	for i := 0; i < cowNativeFlatCombinerMaxRetainCap+16; i++ {
-		big.writeKeys[nativeWavePointKey{ns: ns, key: fmt.Sprintf("big-%d", i)}] = struct{}{}
+		big.pointFlags[nativeWavePointKey{ns: ns, key: fmt.Sprintf("big-%d", i)}] = nativeWavePointWrite
 	}
 	big.combinedEffects = make([]txnhistory.Effect, cowNativeFlatCombinerMaxRetainCap+16)
 	releaseNativeWaveScratch(big)

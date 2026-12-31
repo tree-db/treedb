@@ -56,12 +56,16 @@ func (m *NativeJSONManager) InsertBatch(name string, ids, documents [][]byte) er
 }
 
 func (m *NativeJSONManager) insertPrepared(name string, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal) (bool, bool, error) {
-	return m.insertPreparedTrusted(name, 0, ids, documents, stats, ordinaryOnly, projection, projected, journal, false)
+	return m.insertPreparedTrusted(name, 0, ids, documents, stats, ordinaryOnly, projection, projected, journal, false, nil)
 }
 
-func (m *NativeJSONManager) insertPreparedTrusted(name string, expectedIncarnation uint64, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, trustedBSON bool) (bool, bool, error) {
+func (m *NativeJSONManager) insertPreparedTrusted(name string, expectedIncarnation uint64, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, trustedBSON bool, privateLease *PrivateStagingLease) (bool, bool, error) {
+	return m.insertPreparedTrustedWithRLS(name, expectedIncarnation, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON, privateLease, privateLease != nil)
+}
+
+func (m *NativeJSONManager) insertPreparedTrustedWithRLS(name string, expectedIncarnation uint64, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, trustedBSON bool, privateLease *PrivateStagingLease, allowRequiresRLS bool) (bool, bool, error) {
 	for {
-		tx, err := m.beginPreparedPooled(name)
+		tx, err := m.beginPreparedPooledWithLeaseAndRLS(privateLease, name, allowRequiresRLS)
 		var waitErr errNativePendingTextBackfill
 		if errors.As(err, &waitErr) {
 			if waitFail := waitErr.pending.wait(nil); waitFail != nil {

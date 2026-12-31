@@ -131,19 +131,78 @@ func ParseChangeResumeTokenHex(s string) (ChangeResumeToken, error) {
 
 // ChangeEvent represents one committed mutation on a collection.
 type ChangeEvent struct {
-	Token                  ChangeResumeToken   `json:"token"`
-	OperationType          ChangeOperationType `json:"operationType"`
-	Collection             string              `json:"collection"`
-	ToCollection           string              `json:"toCollection,omitempty"`
-	DocumentID             []byte              `json:"documentId,omitempty"`
-	FullDocument           []byte              `json:"fullDocument,omitempty"`
-	PriorDocument          []byte              `json:"priorDocument,omitempty"`
-	UpdatedDocument        []byte              `json:"-"`
-	FullDocumentNull       bool                `json:"-"`
-	SnapshotDocumentFormat DocumentFormat      `json:"-"`
-	DocumentFormat         DocumentFormat      `json:"documentFormat,omitempty"`
-	ClusterTime            time.Time           `json:"clusterTime"`
-	CommittedLSN           uint64              `json:"committedLsn"`
+	Token                   ChangeResumeToken   `json:"token"`
+	OperationType           ChangeOperationType `json:"operationType"`
+	Collection              string              `json:"collection"`
+	ToCollection            string              `json:"toCollection,omitempty"`
+	DocumentID              []byte              `json:"documentId,omitempty"`
+	FullDocument            []byte              `json:"fullDocument,omitempty"`
+	PriorDocument           []byte              `json:"priorDocument,omitempty"`
+	UpdatedDocument         []byte              `json:"-"`
+	FullDocumentNull        bool                `json:"-"`
+	SnapshotDocumentFormat  DocumentFormat      `json:"-"`
+	DocumentFormat          DocumentFormat      `json:"documentFormat,omitempty"`
+	ClusterTime             time.Time           `json:"clusterTime"`
+	CommittedLSN            uint64              `json:"committedLsn"`
+	capturedRLSPolicy       *RLSPolicy
+	capturedRLSUnrestorable bool
+}
+
+type persistedChangeStreamRLSPolicy struct {
+	Version      int    `json:"v"`
+	TenantField  string `json:"tenantField,omitempty"`
+	Unrestorable bool   `json:"unrestorable,omitempty"`
+}
+
+type persistedChangeEvent struct {
+	ChangeEvent
+	PersistedRLS *persistedChangeStreamRLSPolicy `json:"_rls,omitempty"`
+}
+
+func encodePersistedChangeEvent(ev ChangeEvent) ([]byte, error) {
+	var rlsMeta *persistedChangeStreamRLSPolicy
+	if ev.capturedRLSUnrestorable {
+		rlsMeta = &persistedChangeStreamRLSPolicy{
+			Version:      1,
+			Unrestorable: true,
+		}
+	} else if ev.capturedRLSPolicy != nil && ev.capturedRLSPolicy.Enabled {
+		if ev.capturedRLSPolicy.ReadFilter != nil || ev.capturedRLSPolicy.ReadPredicate != nil {
+			rlsMeta = &persistedChangeStreamRLSPolicy{
+				Version:      1,
+				Unrestorable: true,
+			}
+		} else {
+			rlsMeta = &persistedChangeStreamRLSPolicy{
+				Version:     1,
+				TenantField: ev.capturedRLSPolicy.EffectiveTenantField(),
+			}
+		}
+	}
+	return json.Marshal(persistedChangeEvent{
+		ChangeEvent:  ev,
+		PersistedRLS: rlsMeta,
+	})
+}
+
+func decodePersistedChangeEvent(raw []byte) (ChangeEvent, error) {
+	var rec persistedChangeEvent
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return ChangeEvent{}, err
+	}
+	ev := rec.ChangeEvent
+	if rec.PersistedRLS != nil {
+		if rec.PersistedRLS.Version != 1 || rec.PersistedRLS.Unrestorable {
+			ev.capturedRLSUnrestorable = true
+		} else {
+			pol := normalizeRLSPolicy(RLSPolicy{
+				Enabled:     true,
+				TenantField: rec.PersistedRLS.TenantField,
+			})
+			ev.capturedRLSPolicy = &pol
+		}
+	}
+	return ev, nil
 }
 
 // WatchOptions configures a CollectionManager.Watch stream.
@@ -369,6 +428,13 @@ type changeEventDraft struct {
 	fullDocument   []byte
 	priorDocument  []byte
 	documentFormat DocumentFormat
+	privateStaging bool
+	verifiedPublic bool
+	requiresRLS    bool
+}
+
+func (c *Collection) isPrivateStagingHandle() bool {
+	return c != nil && (c.privateStagingLease != nil || c.currentMeta().PrivateStaging)
 }
 
 func (m *CollectionManager) changeStreamEnabled() bool {
@@ -641,8 +707,8 @@ func (h *changeStreamHub) loadPersistedLocked(m *CollectionManager) error {
 					}
 					if !it.IsDeleted() {
 						val := it.ValueCopy(nil)
-						var ev ChangeEvent
-						if err := json.Unmarshal(val, &ev); err != nil {
+						ev, err := decodePersistedChangeEvent(val)
+						if err != nil {
 							return fmt.Errorf("collections: corrupt change stream event %q: %w", string(it.UnsafeKey()), err)
 						}
 						loaded = append(loaded, ev)
@@ -891,7 +957,9 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 	}
 
 	rlsPrincipal, rlsHasPrinc := PrincipalFromContext(ctx)
-	if m.rlsEnabledForScope(opts.Collection, opts.CollectionPrefix) {
+	if m.rlsEnabledForScope(opts.Collection, opts.CollectionPrefix) ||
+		hasDBSwapBackupRLSForScopeExcluding(m.rawBackendDB(), opts.Collection, opts.CollectionPrefix, nil) ||
+		m.hasPersistedRequiresRLSForScope(opts.Collection, opts.CollectionPrefix) {
 		if !rlsHasPrinc || (!rlsPrincipal.AllowBypass && len(rlsPrincipal.EffectiveTenantIDs()) == 0) {
 			return nil, ErrRLSMissingPrincipal
 		}
@@ -975,10 +1043,32 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 }
 
 func (cs *ChangeStream) filterRLSEvent(ev ChangeEvent) (ChangeEvent, bool) {
-	if cs == nil || cs.manager == nil || !cs.manager.rlsAnyEnabled.Load() {
+	if cs == nil || cs.manager == nil {
+		return ev, true
+	}
+	if ev.capturedRLSUnrestorable {
+		if !cs.rlsHasPrinc || !cs.rlsPrincipal.AllowBypass {
+			return ChangeEvent{}, false
+		}
+	}
+	if ev.capturedRLSPolicy != nil && ev.capturedRLSPolicy.Enabled {
+		var ok bool
+		ev, ok = cs.filterRLSEventWithPolicy(ev, *ev.capturedRLSPolicy)
+		if !ok {
+			return ChangeEvent{}, false
+		}
+	}
+	if !cs.manager.hasAnyRLSEnabled() {
 		return ev, true
 	}
 	policy := cs.manager.CollectionRLSPolicy(ev.Collection)
+	if !policy.Enabled {
+		return ev, true
+	}
+	return cs.filterRLSEventWithPolicy(ev, policy)
+}
+
+func (cs *ChangeStream) filterRLSEventWithPolicy(ev ChangeEvent, policy RLSPolicy) (ChangeEvent, bool) {
 	if !policy.Enabled {
 		return ev, true
 	}
@@ -1186,7 +1276,7 @@ func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {
 			doc []byte
 			err error
 		)
-		if cs.manager.rlsAnyEnabled.Load() {
+		if cs.manager.hasAnyRLSEnabled() {
 			doc, err = col.GetContext(cs.rlsCtx, ev.DocumentID)
 		} else {
 			doc, err = col.Get(ev.DocumentID)
@@ -1321,7 +1411,7 @@ func (m *CollectionManager) emitChangeEvent(op ChangeOperationType, collection s
 }
 
 func (m *CollectionManager) emitChangeEventWithPrior(op ChangeOperationType, collection string, docID, priorDoc, fullDoc []byte, format DocumentFormat) {
-	if !m.changeStreamEnabled() {
+	if !m.changeStreamEnabled() || m.isPrivateStagingCollection(collection) {
 		return
 	}
 	var single [1]changeEventDraft
@@ -1336,50 +1426,112 @@ func (m *CollectionManager) emitChangeEventWithPrior(op ChangeOperationType, col
 	m.emitChangeEvents(single[:])
 }
 
+func (m *CollectionManager) invalidatePersistedChangeStreamHistoryForCollection(collection string) {
+	if m == nil || collection == "" {
+		return
+	}
+	hub := m.getChangeStreamHub()
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.closed || !hub.historyPersist || hub.historyLen() == 0 {
+		return
+	}
+	lastMatch := -1
+	for i := 0; i < hub.historyLen(); i++ {
+		ev := hub.historyAt(i)
+		if ev.Collection == collection && (ev.capturedRLSUnrestorable || (ev.capturedRLSPolicy != nil && ev.capturedRLSPolicy.Enabled)) {
+			lastMatch = i
+		}
+	}
+	if lastMatch < 0 {
+		return
+	}
+	n := hub.historyLen()
+	evicted := make([]ChangeEvent, 0, lastMatch+1)
+	kept := make([]ChangeEvent, 0, n-(lastMatch+1))
+	for i := 0; i < n; i++ {
+		ev := hub.historyAt(i)
+		if i <= lastMatch {
+			if !hub.persistedUpTo.IsZero() && ev.Token.Compare(hub.persistedUpTo) <= 0 {
+				evicted = append(evicted, ev)
+			}
+		} else {
+			kept = append(kept, ev)
+		}
+	}
+	trimTok := hub.historyAt(lastMatch).Token
+	if trimTok.Compare(hub.trimmedThrough) > 0 {
+		hub.trimmedThrough = trimTok
+	}
+	hub.historyClear()
+	for i := range kept {
+		_, _ = hub.historyAppend(kept[i])
+	}
+	// Do NOT advance LastCommandWALLSN during cleanup-only history eviction:
+	// a swap or drop may have already published its WAL record before its
+	// change-stream events are emitted, so advancing the replay watermark here
+	// would hide committed events across a crash in that window.
+	if err := hub.persistDeltaWithWALAdvanceLocked(m, nil, evicted, false); err != nil {
+		if hub.lastToken.Compare(hub.trimmedThrough) > 0 {
+			hub.trimmedThrough = hub.lastToken
+		}
+		hub.historyClear()
+	}
+}
+
 func (m *CollectionManager) emitDropCollectionChangeEvent(collection string) {
 	if !m.changeStreamEnabled() {
 		return
 	}
 	var drafts [2]changeEventDraft
 	drafts[0] = changeEventDraft{
-		op:         ChangeOpDrop,
-		collection: collection,
+		op:             ChangeOpDrop,
+		collection:     collection,
+		verifiedPublic: true,
 	}
 	drafts[1] = changeEventDraft{
-		op:         ChangeOpInvalidate,
-		collection: collection,
+		op:             ChangeOpInvalidate,
+		collection:     collection,
+		verifiedPublic: true,
 	}
 	m.emitChangeEvents(drafts[:])
+}
+
+func appendRenameCollectionChangeEventDrafts(dst []changeEventDraft, from, to string, droppedTarget bool) []changeEventDraft {
+	if droppedTarget {
+		dst = append(dst,
+			changeEventDraft{
+				op:             ChangeOpDrop,
+				collection:     to,
+				verifiedPublic: true,
+			},
+			changeEventDraft{
+				op:             ChangeOpInvalidate,
+				collection:     to,
+				verifiedPublic: true,
+			},
+		)
+	}
+	return append(dst,
+		changeEventDraft{
+			op:             ChangeOpRename,
+			collection:     from,
+			toCollection:   to,
+			verifiedPublic: true,
+		},
+		changeEventDraft{
+			op:             ChangeOpInvalidate,
+			collection:     from,
+			verifiedPublic: true,
+		},
+	)
 }
 
 func (m *CollectionManager) emitRenameCollectionChangeEvent(from, to string, droppedTarget bool) {
 	if !m.changeStreamEnabled() {
 		return
 	}
-	drafts := make([]changeEventDraft, 0, 4)
-	if droppedTarget {
-		drafts = append(drafts,
-			changeEventDraft{
-				op:         ChangeOpDrop,
-				collection: to,
-			},
-			changeEventDraft{
-				op:         ChangeOpInvalidate,
-				collection: to,
-			},
-		)
-	}
-	drafts = append(drafts,
-		changeEventDraft{
-			op:           ChangeOpRename,
-			collection:   from,
-			toCollection: to,
-		},
-		changeEventDraft{
-			op:         ChangeOpInvalidate,
-			collection: from,
-		},
-	)
+	drafts := appendRenameCollectionChangeEventDrafts(make([]changeEventDraft, 0, 4), from, to, droppedTarget)
 	m.emitChangeEvents(drafts)
 }
 
@@ -1552,6 +1704,34 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	if !m.changeStreamEnabled() || len(drafts) == 0 {
 		return
 	}
+	isSuppressed := func(d changeEventDraft) bool {
+		if d.privateStaging {
+			return true
+		}
+		if d.verifiedPublic {
+			return false
+		}
+		return m.isPrivateStagingCollection(d.collection)
+	}
+	hasPrivate := false
+	for i := range drafts {
+		if isSuppressed(drafts[i]) {
+			hasPrivate = true
+			break
+		}
+	}
+	if hasPrivate {
+		filtered := make([]changeEventDraft, 0, len(drafts))
+		for i := range drafts {
+			if !isSuppressed(drafts[i]) {
+				filtered = append(filtered, drafts[i])
+			}
+		}
+		if len(filtered) == 0 {
+			return
+		}
+		drafts = filtered
+	}
 	m.materializeTemplateV1ChangeEventDrafts(drafts)
 	hub := m.getChangeStreamHub()
 	hub.mu.Lock()
@@ -1591,17 +1771,30 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 		if len(d.priorDocument) > 0 {
 			priorCopy = bytes.Clone(d.priorDocument)
 		}
+		var capturedRLS *RLSPolicy
+		var capturedUnrestorable bool
+		if m.hasAnyRLSEnabled() {
+			if p := m.CollectionRLSPolicy(d.collection); p.Enabled {
+				pCopy := p
+				capturedRLS = &pCopy
+			}
+		}
+		if capturedRLS == nil && (d.requiresRLS || hasDBSwapBackupRLSForScopeExcluding(m.rawBackendDB(), d.collection, "", nil)) {
+			capturedUnrestorable = true
+		}
 		ev := ChangeEvent{
-			Token:          tok,
-			OperationType:  d.op,
-			Collection:     d.collection,
-			ToCollection:   d.toCollection,
-			DocumentID:     idCopy,
-			FullDocument:   docCopy,
-			PriorDocument:  priorCopy,
-			DocumentFormat: d.documentFormat,
-			ClusterTime:    now,
-			CommittedLSN:   lsn,
+			Token:                   tok,
+			OperationType:           d.op,
+			Collection:              d.collection,
+			ToCollection:            d.toCollection,
+			DocumentID:              idCopy,
+			FullDocument:            docCopy,
+			PriorDocument:           priorCopy,
+			DocumentFormat:          d.documentFormat,
+			ClusterTime:             now,
+			CommittedLSN:            lsn,
+			capturedRLSPolicy:       capturedRLS,
+			capturedRLSUnrestorable: capturedUnrestorable,
 		}
 		emitted[i] = ev
 		hub.lastToken = tok
@@ -1676,6 +1869,10 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 }
 
 func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicted []ChangeEvent) error {
+	return h.persistDeltaWithWALAdvanceLocked(m, added, evicted, true)
+}
+
+func (h *changeStreamHub) persistDeltaWithWALAdvanceLocked(m *CollectionManager, added, evicted []ChangeEvent, advanceCommandWALLSN bool) error {
 	db := m.backendDBForChangeStream()
 	if db == nil && h.shared != nil {
 		db = h.shared.db
@@ -1691,7 +1888,7 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 		})
 	}
 	for i := range added {
-		raw, err := json.Marshal(added[i])
+		raw, err := encodePersistedChangeEvent(added[i])
 		if err != nil {
 			return fmt.Errorf("collections: marshal change stream event %s: %w", added[i].Token.EncodeHex(), err)
 		}
@@ -1701,8 +1898,10 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 		})
 	}
 	lastCommandWALLSN := h.lastCommandWALLSN
-	if walLSN := currentCommandWALLSN(db); walLSN > lastCommandWALLSN {
-		lastCommandWALLSN = walLSN
+	if advanceCommandWALLSN {
+		if walLSN := currentCommandWALLSN(db); walLSN > lastCommandWALLSN {
+			lastCommandWALLSN = walLSN
+		}
 	}
 	meta := changeStreamPersistedMeta{
 		HistoryPersist:    h.historyPersist,
@@ -1890,8 +2089,55 @@ func (c *Collection) currentDocumentFormat() DocumentFormat {
 	return DocumentFormatJSON
 }
 
+func (c *Collection) emitChangeEvent(op ChangeOperationType, docID, fullDoc []byte, format DocumentFormat) {
+	c.emitChangeEventWithPrior(op, docID, nil, fullDoc, format)
+}
+
+func (c *Collection) emitChangeEvents(drafts []changeEventDraft) {
+	if c == nil || c.isPrivateStagingHandle() || !c.manager.changeStreamEnabled() || len(drafts) == 0 {
+		return
+	}
+	if c.currentMeta().RequiresRLS {
+		for i := range drafts {
+			drafts[i].requiresRLS = true
+		}
+	}
+	c.manager.emitChangeEvents(drafts)
+}
+
+func (c *Collection) emitChangeEventWithPrior(op ChangeOperationType, docID, priorDoc, fullDoc []byte, format DocumentFormat) {
+	if c == nil || !c.manager.changeStreamEnabled() {
+		return
+	}
+	if op == ChangeOpInsert {
+		if fn := c.testBeforeInsertChangeStreamEmitHook.Load(); fn != nil && *fn != nil {
+			(*fn)()
+		}
+	}
+	if c.isPrivateStagingHandle() {
+		return
+	}
+	var single [1]changeEventDraft
+	single[0] = changeEventDraft{
+		op:             op,
+		collection:     c.name,
+		docID:          docID,
+		fullDocument:   fullDoc,
+		priorDocument:  priorDoc,
+		documentFormat: format,
+		requiresRLS:    c.currentMeta().RequiresRLS,
+	}
+	c.manager.emitChangeEvents(single[:])
+}
+
 func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents [][]byte) {
 	if c == nil || !c.manager.changeStreamEnabled() || len(documents) == 0 {
+		return
+	}
+	if fn := c.testBeforeInsertChangeStreamEmitHook.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+	if c.isPrivateStagingHandle() {
 		return
 	}
 	ids := resultIDs
@@ -1899,6 +2145,7 @@ func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents 
 		ids = inputIDs
 	}
 	format := c.currentDocumentFormat()
+	reqRLS := c.currentMeta().RequiresRLS
 	drafts := make([]changeEventDraft, len(documents))
 	for i := range documents {
 		var id []byte
@@ -1911,6 +2158,7 @@ func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents 
 			docID:          id,
 			fullDocument:   documents[i],
 			documentFormat: format,
+			requiresRLS:    reqRLS,
 		}
 	}
 	c.manager.emitChangeEvents(drafts)
@@ -1921,10 +2169,11 @@ func (c *Collection) emitDeleteBatchChangeEvents(ids [][]byte) {
 }
 
 func (c *Collection) emitDeleteBatchChangeEventsWithPriors(ids [][]byte, priors [][]byte) {
-	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 {
+	if c == nil || c.isPrivateStagingHandle() || !c.manager.changeStreamEnabled() || len(ids) == 0 {
 		return
 	}
 	format := c.currentDocumentFormat()
+	reqRLS := c.currentMeta().RequiresRLS
 	drafts := make([]changeEventDraft, len(ids))
 	for i, id := range ids {
 		var prior []byte
@@ -1937,6 +2186,7 @@ func (c *Collection) emitDeleteBatchChangeEventsWithPriors(ids [][]byte, priors 
 			docID:          id,
 			priorDocument:  prior,
 			documentFormat: format,
+			requiresRLS:    reqRLS,
 		}
 	}
 	c.manager.emitChangeEvents(drafts)
@@ -1956,7 +2206,7 @@ func (g *nativeJSONTxnBinding) changeStreamUpdateDocs(id []byte) (priorDoc, upda
 }
 
 func (c *Collection) buildUpdateBatchChangeEvents(g *nativeJSONTxnBinding, items []UpdateBatchItem, results []UpdateBatchResult) []changeEventDraft {
-	if c == nil || len(items) == 0 || len(results) != len(items) {
+	if c == nil || c.isPrivateStagingHandle() || len(items) == 0 || len(results) != len(items) {
 		return nil
 	}
 	format := c.currentDocumentFormat()
@@ -1978,7 +2228,7 @@ func (c *Collection) buildUpdateBatchChangeEvents(g *nativeJSONTxnBinding, items
 }
 
 func (c *Collection) buildBSONSetBatchChangeEvents(g *nativeJSONTxnBinding, items []BSONSetUpdateBatchItem, results []UpdateBatchResult) []changeEventDraft {
-	if c == nil || len(items) == 0 || len(results) != len(items) {
+	if c == nil || c.isPrivateStagingHandle() || len(items) == 0 || len(results) != len(items) {
 		return nil
 	}
 	format := c.currentDocumentFormat()
@@ -2000,7 +2250,7 @@ func (c *Collection) buildBSONSetBatchChangeEvents(g *nativeJSONTxnBinding, item
 }
 
 func (c *Collection) buildTemplateV1PatchBatchChangeEvents(g *nativeJSONTxnBinding, items []TemplateV1PatchBatchItem, results []UpdateBatchResult) []changeEventDraft {
-	if c == nil || len(items) == 0 || len(results) != len(items) {
+	if c == nil || c.isPrivateStagingHandle() || len(items) == 0 || len(results) != len(items) {
 		return nil
 	}
 	format := c.currentDocumentFormat()
@@ -2022,7 +2272,7 @@ func (c *Collection) buildTemplateV1PatchBatchChangeEvents(g *nativeJSONTxnBindi
 }
 
 func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, results []UpdateBatchResult, priorDocs, updatedDocs [][]byte) {
-	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
+	if c == nil || c.isPrivateStagingHandle() || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
 		return
 	}
 	format := c.currentDocumentFormat()
@@ -2053,12 +2303,12 @@ func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, r
 		})
 	}
 	if len(drafts) > 0 {
-		c.manager.emitChangeEvents(drafts)
+		c.emitChangeEvents(drafts)
 	}
 }
 
 func (c *Collection) buildSourceReplacementChangeEvents(plan *sourceReplacementPlan, nextCatalog *collectionCatalog) []changeEventDraft {
-	if c == nil || plan == nil || (len(plan.deleteColumnDocs) == 0 && len(plan.insertColumnDocs) == 0) {
+	if c == nil || c.isPrivateStagingHandle() || (nextCatalog != nil && nextCatalog.meta.PrivateStaging) || plan == nil || (len(plan.deleteColumnDocs) == 0 && len(plan.insertColumnDocs) == 0) {
 		return nil
 	}
 	format := c.currentDocumentFormat()
@@ -2148,7 +2398,7 @@ func (r *NativeJSONRead) reconstructTypedBatchChangeDocuments(ids, retained [][]
 }
 
 func (c *Collection) emitReplaceTypedBatchChangeEvents(ids, retained [][]byte, results []UpdateBatchResult) {
-	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 || len(results) != len(ids) {
+	if c == nil || c.isPrivateStagingHandle() || !c.manager.changeStreamEnabled() || len(ids) == 0 || len(results) != len(ids) {
 		return
 	}
 	format := c.currentDocumentFormat()
@@ -2170,12 +2420,12 @@ func (c *Collection) emitReplaceTypedBatchChangeEvents(ids, retained [][]byte, r
 		})
 	}
 	if len(drafts) > 0 {
-		c.manager.emitChangeEvents(drafts)
+		c.emitChangeEvents(drafts)
 	}
 }
 
 func (c *Collection) buildReplaceTypedSourceChangeEvents(g *nativeJSONTxnBinding, deleted, ids, retained [][]byte, results []UpdateBatchResult, upsert bool) []changeEventDraft {
-	if c == nil || (len(deleted) == 0 && len(ids) == 0) {
+	if c == nil || c.isPrivateStagingHandle() || (len(deleted) == 0 && len(ids) == 0) {
 		return nil
 	}
 	format := c.currentDocumentFormat()

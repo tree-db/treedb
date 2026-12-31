@@ -1857,8 +1857,8 @@ func TestColumnBlockCache_ResolveDefaultMaxBytesScalingAndGoMemLimit(t *testing.
 		mem8GiBLimit   = 4 << 30
 		mem4GiBLimit   = 2 << 30
 		mem2GiBLimit   = 1 << 30
-		t3aSmallRAM    = (19 * (1 << 30)) / 10  // ~1.9 GiB
-		c6aLargeRAM    = (38 * (1 << 30)) / 10  // ~3.8 GiB
+		t3aSmallRAM    = (19 * (1 << 30)) / 10   // ~1.9 GiB
+		c6aLargeRAM    = (38 * (1 << 30)) / 10   // ~3.8 GiB
 		c6aXLargeRAM   = (755 * (1 << 30)) / 100 // ~7.55 GiB
 	)
 	cases := []struct {

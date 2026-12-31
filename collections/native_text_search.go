@@ -68,7 +68,7 @@ func (c *Collection) searchNativeTextAtCatalogContext(ctx context.Context, opts 
 	if read == nil {
 		for {
 			var err error
-			read, err = c.nativeJSON.Capture(c.name)
+			read, err = c.captureNativeRead()
 			if err != nil {
 				return response, err
 			}
@@ -158,7 +158,7 @@ func (c *Collection) nativeTextStorageStatsContext(ctx context.Context, indexNam
 	var read *NativeJSONRead
 	for {
 		var err error
-		read, err = c.nativeJSON.Capture(c.name)
+		read, err = c.captureNativeRead()
 		if err != nil {
 			return stats, err
 		}
@@ -206,7 +206,7 @@ func (c *Collection) nativeTextIndexStatus(indexName string) (status TextIndexSt
 	var read *NativeJSONRead
 	for {
 		var err error
-		read, err = c.nativeJSON.Capture(c.name)
+		read, err = c.captureNativeRead()
 		if err != nil {
 			return TextIndexStatus{}, err
 		}

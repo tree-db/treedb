@@ -728,7 +728,7 @@ func (c *Collection) publishSourceReplacementPlan(plan *sourceReplacementPlan, h
 			publishAccept = backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 			if !plan.skipChangeStreamEmit && publishAccept && csCaptured {
 				if csDrafts := c.buildSourceReplacementChangeEvents(plan, nil); len(csDrafts) > 0 {
-					c.manager.emitChangeEvents(csDrafts)
+					c.emitChangeEvents(csDrafts)
 				}
 			}
 			return
@@ -736,7 +736,7 @@ func (c *Collection) publishSourceReplacementPlan(plan *sourceReplacementPlan, h
 		if len(rootIDs) != len(publishRootNames) {
 			if !plan.skipChangeStreamEmit && csCaptured {
 				if csDrafts := c.buildSourceReplacementChangeEvents(plan, nil); len(csDrafts) > 0 {
-					c.manager.emitChangeEvents(csDrafts)
+					c.emitChangeEvents(csDrafts)
 				}
 			}
 			rootCountErr = &CommitAmbiguousError{
@@ -748,7 +748,7 @@ func (c *Collection) publishSourceReplacementPlan(plan *sourceReplacementPlan, h
 		nextCatalog = cloneCatalogWithRootUpdates(plan.catalog, publishMeta, publishRootNames, rootIDs)
 		if !plan.skipChangeStreamEmit && csCaptured {
 			if csDrafts := c.buildSourceReplacementChangeEvents(plan, nextCatalog); len(csDrafts) > 0 {
-				c.manager.emitChangeEvents(csDrafts)
+				c.emitChangeEvents(csDrafts)
 			}
 		}
 	}()

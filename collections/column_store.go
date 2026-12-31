@@ -1659,7 +1659,7 @@ func (cfg ColumnStoreConfig) copy() ColumnStoreConfig {
 }
 
 func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
-	if opts.RowSchema == nil && opts.DocumentConstraints == nil && opts.DeclaredColumns == nil && opts.TypedColumnOrderBy == nil && opts.ColumnSidecars == nil && opts.ColumnStore == nil {
+	if opts.RowSchema == nil && opts.DocumentConstraints == nil && opts.DeclaredColumns == nil && opts.DeclaredColumnTypes == nil && opts.TypedColumnOrderBy == nil && opts.ColumnSidecars == nil && opts.ColumnStore == nil {
 		return opts
 	}
 	if opts.RowSchema != nil {
@@ -1672,6 +1672,11 @@ func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
 		cloned := make([]string, len(*opts.DeclaredColumns))
 		copy(cloned, *opts.DeclaredColumns)
 		opts.DeclaredColumns = &cloned
+	}
+	if opts.DeclaredColumnTypes != nil {
+		cloned := make([]DeclaredColumnType, len(*opts.DeclaredColumnTypes))
+		copy(cloned, *opts.DeclaredColumnTypes)
+		opts.DeclaredColumnTypes = &cloned
 	}
 	if opts.TypedColumnOrderBy != nil {
 		cloned := make([]string, len(*opts.TypedColumnOrderBy))
@@ -1709,6 +1714,9 @@ func collectionOptionsEqual(a, b CollectionOptions) bool {
 	if !declaredColumnsEqual(a.DeclaredColumns, b.DeclaredColumns) {
 		return false
 	}
+	if !declaredColumnTypesEqual(a.DeclaredColumnTypes, b.DeclaredColumnTypes) {
+		return false
+	}
 	if !declaredColumnsEqual(a.TypedColumnOrderBy, b.TypedColumnOrderBy) {
 		return false
 	}
@@ -1716,6 +1724,25 @@ func collectionOptionsEqual(a, b CollectionOptions) bool {
 		documentConstraintsEqual(a.DocumentConstraints, b.DocumentConstraints) &&
 		projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) &&
 		columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
+}
+
+func declaredColumnTypesEqual(a, b *[]DeclaredColumnType) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	sa, sb := *a, *b
+	if len(sa) != len(sb) {
+		return false
+	}
+	for i := range sa {
+		if sa[i] != sb[i] {
+			return false
+		}
+	}
+	return true
 }
 func declaredColumnsEqual(a, b *[]string) bool {
 	if (a == nil) != (b == nil) {

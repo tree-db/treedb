@@ -234,7 +234,7 @@ func (c *Collection) scanNativeIndexRange(name string, opts IndexRangeOptions, d
 	if trunc, found, handled, err := c.scanNativeIndexRangeBorrowedCut(name, opts, documents, borrow, visit); handled {
 		return trunc, found, err
 	}
-	err := c.nativeJSON.withOneShotRead(c.name, func(read *NativeJSONRead) error {
+	err := c.withNativeOneShotRead(func(read *NativeJSONRead) error {
 		var scanErr error
 		truncated, indexFound, scanErr = read.scanIndexRangeWithBorrow(name, opts, documents, borrow, visit)
 		return scanErr
@@ -349,6 +349,9 @@ func (c *Collection) scanNativeIndexRangeBorrowedCut(
 		return false, false, true, tree.ErrKeyNotFound
 	}
 	meta := col.schema.meta
+	if !nativeCollectionStateAccessible(c.nativeJSON.db, meta.Name, col.incarnation, meta.PrivateStaging, c.privateStagingLease, false) {
+		return false, false, true, tree.ErrKeyNotFound
+	}
 	index, found := findIndex(meta.Indexes, name)
 	if !found {
 		return false, false, true, nil

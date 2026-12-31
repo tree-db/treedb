@@ -3,6 +3,9 @@ package collections
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -2587,9 +2590,10 @@ func releaseTxnRebaseInFlightEntry(e *txnRebaseInFlightEntry) {
 }
 
 type txnSnapBaseline struct {
-	existed bool
-	baseSeq uint64
-	doc     []byte
+	existed    bool
+	preRefresh bool
+	baseSeq    uint64
+	doc        []byte
 }
 
 const (
@@ -3163,37 +3167,51 @@ type lockedReadSpan struct {
 }
 
 type txnCollectionState struct {
-	name                 string
-	col                  *Collection
-	view                 *CollectionReadView
-	meta                 CollectionMeta
-	origMeta             CollectionMeta
-	nativeIncarnation    uint64
-	nativeDocGen         uint64
-	snapNonTxnCleanToken uint64
-	snapNonTxnDocGen     uint64
-	snapNonTxnDocGenSet  bool
-	legacyDomain         *collectionWriteDomain
-	staged               txnStagedTable
-	rebases              map[string]TxnReadCommittedRebaseFunc
-	indexedRebaseCount   int
-	rebaseBatches        []*txnRebaseBatchHandle
-	reads                map[string]struct{}
-	scanned              bool
-	lockedReadCache      map[string]lockedReadSpan // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
-	lockedReadArena      []byte                    // contiguous backing arena for lockedReadCache entries (cap <= txnLockedReadCacheMaxBytes)
-	lockedReadCacheBytes int                       // live bytes appended into lockedReadArena since last clear
-	lockedReadKeySlab    []byte                    // dedicated chunked key slab for lockedReadCache keys (never aliases lockedReadArena)
-	lockedReadKeyOff     int
-	hasWrites            bool
+	name                       string
+	col                        *Collection
+	view                       *CollectionReadView
+	meta                       CollectionMeta
+	origMeta                   CollectionMeta
+	nativeIncarnation          uint64
+	snapNativeIncarnation      uint64
+	nativeDocGen               uint64
+	snapNonTxnCleanToken       uint64
+	snapNonTxnDocGen           uint64
+	snapNonTxnDocGenSet        bool
+	trackedReadNativeDocGen    uint64
+	trackedReadNativeDocGenSet bool
+	nativeSchemaHash           [32]byte
+	nativeSchemaHashValid      bool
+	legacyPrimaryRoot          uint64
+	legacyCatalog              *collectionCatalog
+	legacyCatalogBaseline      bool
+	legacyCatalogHash          [32]byte
+	legacyCatalogHashValid     bool
+	snapLegacyIncarnation      uint64
+	legacyDomain               *collectionWriteDomain
+	staged                     txnStagedTable
+	rebases                    map[string]TxnReadCommittedRebaseFunc
+	indexedRebaseCount         int
+	rebaseBatches              []*txnRebaseBatchHandle
+	reads                      map[string]struct{}
+	scanned                    bool
+	lockedReadCache            map[string]lockedReadSpan // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
+	lockedReadArena            []byte                    // contiguous backing arena for lockedReadCache entries (cap <= txnLockedReadCacheMaxBytes)
+	lockedReadCacheBytes       int                       // live bytes appended into lockedReadArena since last clear
+	lockedReadKeySlab          []byte                    // dedicated chunked key slab for lockedReadCache keys (never aliases lockedReadArena)
+	lockedReadKeyOff           int
+	hasWrites                  bool
 
 	// Transactional DDL overlay state (staged in-memory until commit).
-	stagedCreated bool
-	stagedDropped bool
-	schemaAltered bool
-	indexAltered  bool
-	existedInSnap bool
-	oversizedMaps uint8
+	lifecycleGen     uint64
+	stagedCreated    bool
+	stagedDropped    bool
+	schemaAltered    bool
+	indexAltered     bool
+	existedInSnap    bool
+	boundCreated     bool
+	readOnlySnapOnly bool
+	oversizedMaps    uint8
 
 	// Cleared pooled maps/arena retained across transactions while keeping
 	// active staging fields lazily nil until actually needed.
@@ -3205,6 +3223,14 @@ type txnCollectionState struct {
 	pooledLockedReadCache   map[string]lockedReadSpan
 	pooledLockedReadArena   []byte
 	pooledLockedReadKeySlab []byte
+}
+
+func (st *txnCollectionState) recordTrackedRead(key string) {
+	if !st.trackedReadNativeDocGenSet {
+		st.trackedReadNativeDocGen = st.nativeDocGen
+		st.trackedReadNativeDocGenSet = true
+	}
+	st.reads[key] = struct{}{}
 }
 
 func (st *txnCollectionState) hasAnyRebases() bool {
@@ -3631,22 +3657,33 @@ func (st *txnCollectionState) hasStagedDDL() bool {
 }
 
 type txnSavepointCollection struct {
-	staged               *txnStagedTable
-	rebases              map[string]TxnReadCommittedRebaseFunc
-	indexedRebaseCount   int
-	rebaseBatches        []*txnRebaseBatchHandle
-	hasWrites            bool
-	meta                 CollectionMeta
-	nativeIncarnation    uint64
-	nativeDocGen         uint64
-	snapNonTxnCleanToken uint64
-	snapNonTxnDocGen     uint64
-	snapNonTxnDocGenSet  bool
-	stagedCreated        bool
-	stagedDropped        bool
-	schemaAltered        bool
-	indexAltered         bool
-	existedInSnap        bool
+	staged                     *txnStagedTable
+	rebases                    map[string]TxnReadCommittedRebaseFunc
+	indexedRebaseCount         int
+	rebaseBatches              []*txnRebaseBatchHandle
+	hasWrites                  bool
+	meta                       CollectionMeta
+	nativeIncarnation          uint64
+	snapNativeIncarnation      uint64
+	nativeDocGen               uint64
+	snapNonTxnCleanToken       uint64
+	snapNonTxnDocGen           uint64
+	snapNonTxnDocGenSet        bool
+	trackedReadNativeDocGen    uint64
+	trackedReadNativeDocGenSet bool
+	nativeSchemaHash           [32]byte
+	nativeSchemaHashValid      bool
+	legacyPrimaryRoot          uint64
+	legacyCatalog              *collectionCatalog
+	legacyCatalogBaseline      bool
+	legacyCatalogHash          [32]byte
+	legacyCatalogHashValid     bool
+	snapLegacyIncarnation      uint64
+	stagedCreated              bool
+	stagedDropped              bool
+	schemaAltered              bool
+	indexAltered               bool
+	existedInSnap              bool
 }
 
 // TxnStagedDDLState summarizes the staged DDL overlay state of a collection
@@ -3681,15 +3718,46 @@ type nativeCutInPlaceRefresher interface {
 // txnColdState holds rare and test-only Transaction fields allocated lazily
 // under tx.mu so common short-lived transactions avoid paying their struct size.
 type txnColdState struct {
-	savepoints              []txnSavepoint
-	noopRebaseKeys          map[txnKeyID]struct{}
-	closeCh                 chan struct{}
-	beforeNativeBegin       func()
-	beforeNativeCommit      func()
-	testBeforeNativeSeqBump func()
-	testWrapNativeCore      func(backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn
-	testCommitWriteErr      error
-	testBeforeELRWait       func()
+	savepoints                   []txnSavepoint
+	noopRebaseKeys               map[txnKeyID]struct{}
+	swapExcludeTargets           map[string]struct{}
+	authorizedRLSBypass          map[string]struct{}
+	authorizedDDLCommitRLSBypass map[string]struct{}
+	scopedDataRLSBypass          map[string]int
+	snapshotGen                  uint64
+	closeCh                      chan struct{}
+	beforeNativeBegin            func()
+	beforeNativeCommit           func()
+	testBeforeNativeSeqBump      func()
+	testWrapNativeCore           func(backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn
+	testCommitWriteErr           error
+	testBeforeELRWait            func()
+}
+
+func (tx *Transaction) snapshotGenLocked() uint64 {
+	if tx.cold == nil {
+		return 0
+	}
+	return tx.cold.snapshotGen
+}
+
+func (tx *Transaction) isColSkippedForDMLCommitLocked(name string, st *txnCollectionState) bool {
+	if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		return true
+	}
+	if tx.cold != nil && len(tx.cold.swapExcludeTargets) > 0 {
+		_, excluded := tx.cold.swapExcludeTargets[name]
+		return excluded
+	}
+	return false
+}
+
+type txnSwapCommitState struct {
+	swaps            []CollectionSwapSpec
+	expectations     []txnCollectionFreshnessExpectation
+	readExpectations []txnCollectionFreshnessExpectation
+	result           SwapCollectionsResult
+	retrySync        bool
 }
 
 // txnRowLockKeyScratch holds the small inline buffer backing short row-lock
@@ -3757,10 +3825,12 @@ type Transaction struct {
 	opts                   TransactionOptions
 	colInlineCount         uint8
 	hasRowLocks            bool
+	publishedEarlyWrites   bool
 	rowLocksPoolTier       uint8
 	rowLockCountsOversized bool
 	borrowedMatClosed      bool
 	forceFullRefresh       bool
+	commandWALReplay       bool
 	closed                 bool
 	rowLockKeyRetained     bool
 }
@@ -4895,12 +4965,23 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	m.txnCommitMu.RUnlock()
 
 	type refreshedView struct {
-		name        string
-		st          *txnCollectionState
-		view        *CollectionReadView
-		meta        CollectionMeta
-		incarnation uint64
-		docGen      uint64
+		name                   string
+		st                     *txnCollectionState
+		view                   *CollectionReadView
+		meta                   CollectionMeta
+		incarnation            uint64
+		snapIncarnation        uint64
+		docGen                 uint64
+		schemaHash             [32]byte
+		schemaHashValid        bool
+		legacyPrimaryRoot      uint64
+		legacyCatalog          *collectionCatalog
+		legacyCatalogBaseline  bool
+		legacyCatalogHash      [32]byte
+		legacyCatalogHashValid bool
+		snapLegacyIncarnation  uint64
+		existedInSnap          bool
+		markPreRefresh         bool
 	}
 	var rebuiltBuf [4]refreshedView
 	var rebuilt []refreshedView
@@ -4935,11 +5016,22 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			return true
 		}
 		var (
-			view        *CollectionReadView
-			meta        CollectionMeta
-			incarnation = st.nativeIncarnation
-			docGen      = st.nativeDocGen
-			err         error
+			view                   *CollectionReadView
+			meta                   CollectionMeta
+			incarnation            = st.nativeIncarnation
+			snapIncarnation        = st.snapNativeIncarnation
+			docGen                 = st.nativeDocGen
+			schemaHash             = st.nativeSchemaHash
+			schemaHashValid        = st.nativeSchemaHashValid
+			legacyPrimaryRoot      = st.legacyPrimaryRoot
+			legacyCatalog          = st.legacyCatalog
+			legacyCatalogBaseline  = st.legacyCatalogBaseline
+			legacyCatalogHash      = st.legacyCatalogHash
+			legacyCatalogHashValid = st.legacyCatalogHashValid
+			snapLegacyIncarnation  = st.snapLegacyIncarnation
+			existedInSnap          = st.existedInSnap
+			markPreRefresh         = false
+			err                    error
 		)
 		if m.nativeJSON != nil {
 			view, err = st.col.openNativeReadViewFromCapturePooled(newNativeCapture)
@@ -4949,22 +5041,126 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			}
 			if errors.Is(err, tree.ErrKeyNotFound) {
 				view = nil
-			} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
-				// Keep staged DDL tied to its original identity. Otherwise a
-				// refresh could hide a concurrent schema change from commit.
 				if !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
-					incarnation = view.nativeRead.collection.incarnation
+					existedInSnap = false
+					snapIncarnation = 0
+					schemaHash = [32]byte{}
+					schemaHashValid = false
+				}
+			} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
+				// Keep staged DDL tied to its original identity and data baseline.
+				// Otherwise a refresh could hide a concurrent schema change or an
+				// unincorporated write from commit.
+				if !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
+					existedInSnap = true
+					snapIncarnation = view.nativeRead.collection.incarnation
+					incarnation = snapIncarnation
 					docGen = view.nativeRead.collection.documentGeneration
+					if view.nativeRead.collection.schema != nil {
+						var fpErr error
+						schemaHash, fpErr = view.nativeRead.collection.schema.schemaFingerprint()
+						if fpErr != nil {
+							_ = view.releasePooled()
+							rebuildErr = fpErr
+							return false
+						}
+						schemaHashValid = true
+					} else {
+						schemaHash = [32]byte{}
+						schemaHashValid = false
+					}
+				} else if !st.hasStagedDDL() &&
+					view.nativeRead.collection.incarnation == st.snapNativeIncarnation &&
+					view.nativeRead.collection.schema != nil &&
+					st.nativeSchemaHashValid {
+					// Prior writes or row locks on this collection keep original
+					// incarnation, schema, and per-key baselines pinned, while
+					// advancing the whole-collection data generation to match the
+					// refreshed view when schema is unchanged so a subsequent ALTER
+					// scans and validates against the same snapshot.
+					newSchemaHash, fpErr := view.nativeRead.collection.schema.schemaFingerprint()
+					if fpErr != nil {
+						_ = view.releasePooled()
+						rebuildErr = fpErr
+						return false
+					}
+					if newSchemaHash == st.nativeSchemaHash {
+						docGen = view.nativeRead.collection.documentGeneration
+						markPreRefresh = true
+					}
 				}
 			}
 		} else {
-			catalog, catErr := st.col.catalogForSnapshot(newSnap)
+			catalog, catErr := st.col.catalogForSnapshotRaw(newSnap)
 			if catErr != nil {
 				rebuildErr = catErr
 				return false
 			}
 			if catalog != nil {
+				allowed, privErr := st.col.allowsLegacyPrivateStagingCatalog(newSnap, catalog)
+				if privErr != nil {
+					rebuildErr = privErr
+					return false
+				}
+				if !allowed {
+					rebuildErr = ErrTxnConflict
+					return false
+				}
 				view = newCollectionReadViewAtSnapshot(st.col, newSnap, catalog, false, mappedresource.ScopeCollectionReadView)
+			}
+			if !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
+				if catalog != nil {
+					existedInSnap = true
+					inc, incErr := loadLegacyCatalogIncarnation(newSnap, name)
+					if incErr != nil {
+						if view != nil {
+							_ = view.releasePooled()
+						}
+						rebuildErr = incErr
+						return false
+					}
+					snapLegacyIncarnation = inc
+					legacyPrimaryRoot = catalog.rootID(catalog.primaryRootName)
+					legacyCatalog = catalog
+					legacyCatalogBaseline = true
+					legacyCatalogHash = [32]byte{}
+					legacyCatalogHashValid = false
+				} else {
+					existedInSnap = false
+					snapLegacyIncarnation = 0
+					legacyPrimaryRoot = 0
+					legacyCatalog = nil
+					legacyCatalogBaseline = false
+					legacyCatalogHash = [32]byte{}
+					legacyCatalogHashValid = false
+				}
+			} else if !st.hasStagedDDL() && catalog != nil && st.legacyCatalog != nil {
+				inc, incErr := loadLegacyCatalogIncarnation(newSnap, name)
+				if incErr != nil {
+					if view != nil {
+						_ = view.releasePooled()
+					}
+					rebuildErr = incErr
+					return false
+				}
+				if inc == st.snapLegacyIncarnation {
+					sameSchema, sErr := legacyCatalogSameSchema(st.legacyCatalog, catalog)
+					if sErr != nil {
+						if view != nil {
+							_ = view.releasePooled()
+						}
+						rebuildErr = sErr
+						return false
+					}
+					if sameSchema {
+						legacyPrimaryRoot = catalog.rootID(catalog.primaryRootName)
+						legacyCatalog = catalog
+						legacyCatalogBaseline = true
+						legacyCatalogHash = [32]byte{}
+						legacyCatalogHashValid = false
+						markPreRefresh = true
+					}
+				}
 			}
 		}
 		meta, err = viewMetaReadOnly(view, st.col)
@@ -4976,12 +5172,23 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			return false
 		}
 		rebuilt = append(rebuilt, refreshedView{
-			name:        name,
-			st:          st,
-			view:        view,
-			meta:        meta,
-			incarnation: incarnation,
-			docGen:      docGen,
+			name:                   name,
+			st:                     st,
+			view:                   view,
+			meta:                   meta,
+			incarnation:            incarnation,
+			snapIncarnation:        snapIncarnation,
+			docGen:                 docGen,
+			schemaHash:             schemaHash,
+			schemaHashValid:        schemaHashValid,
+			legacyPrimaryRoot:      legacyPrimaryRoot,
+			legacyCatalog:          legacyCatalog,
+			legacyCatalogBaseline:  legacyCatalogBaseline,
+			legacyCatalogHash:      legacyCatalogHash,
+			legacyCatalogHashValid: legacyCatalogHashValid,
+			snapLegacyIncarnation:  snapLegacyIncarnation,
+			existedInSnap:          existedInSnap,
+			markPreRefresh:         markPreRefresh,
 		})
 		return true
 	})
@@ -5010,7 +5217,17 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			st.meta = rv.meta
 		}
 		st.nativeIncarnation = rv.incarnation
+		st.snapNativeIncarnation = rv.snapIncarnation
 		st.nativeDocGen = rv.docGen
+		st.nativeSchemaHash = rv.schemaHash
+		st.nativeSchemaHashValid = rv.schemaHashValid
+		st.legacyPrimaryRoot = rv.legacyPrimaryRoot
+		st.legacyCatalog = rv.legacyCatalog
+		st.legacyCatalogBaseline = rv.legacyCatalogBaseline
+		st.legacyCatalogHash = rv.legacyCatalogHash
+		st.legacyCatalogHashValid = rv.legacyCatalogHashValid
+		st.snapLegacyIncarnation = rv.snapLegacyIncarnation
+		st.existedInSnap = rv.existedInSnap
 
 		// Prune cached baselines for keys that are neither currently staged for
 		// write nor protected by a row lock held by this transaction, so future
@@ -5031,6 +5248,14 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			}
 			return false
 		})
+		if rv.markPreRefresh {
+			for i := range st.staged.entries {
+				e := &st.staged.entries[i]
+				if e.hasBaseline && !e.baseline.preRefresh {
+					e.baseline.preRefresh = true
+				}
+			}
+		}
 		if newNonTxnCap && st.staged.baselinesLen() == 0 && !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
 			st.snapNonTxnCleanToken = encodeSnapNonTxnCleanToken(newNonTxnBegin, newNonTxnEnd, true)
 			if rv.view != nil && rv.view.nativeRead != nil && rv.view.nativeRead.collection != nil {
@@ -5058,6 +5283,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	}
 	tx.snap = newSnap
 	tx.startSeq = newSeq
+	tx.ensureColdLocked().snapshotGen++
 	if newNonTxnCap {
 		tx.snapNonTxnCleanToken = encodeSnapNonTxnCleanToken(newNonTxnBegin, newNonTxnEnd, true)
 	}
@@ -5132,7 +5358,7 @@ func (tx *Transaction) Meta(collectionName string) (CollectionMeta, error) {
 	if tx.closed {
 		return CollectionMeta{}, ErrTxnClosed
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
 	if err != nil {
 		return CollectionMeta{}, err
 	}
@@ -5150,7 +5376,7 @@ func (tx *Transaction) MetaView(collectionName string) (CollectionMeta, error) {
 	if tx.closed {
 		return CollectionMeta{}, ErrTxnClosed
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
 	if err != nil {
 		return CollectionMeta{}, err
 	}
@@ -5181,7 +5407,7 @@ func (tx *Transaction) GetInto(collectionName string, documentID []byte, dst []b
 	if len(documentID) == 0 {
 		return dst[:0], false, errors.New("collections: document id cannot be empty")
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
 	if err != nil {
 		return dst[:0], false, err
 	}
@@ -5206,7 +5432,207 @@ func (tx *Transaction) GetInto(collectionName string, documentID []byte, dst []b
 //
 // The callback runs while holding the transaction lock and must not call other
 // methods on the same Transaction.
+// TransactionCollectionScan is a cursor for streaming bounded pages from a
+// transaction-visible collection view while preserving preexisting staged puts
+// and deletes without copying or sorting writes staged after cursor creation.
+type TransactionCollectionScan struct {
+	tx             *Transaction
+	collectionName string
+	colState       *txnCollectionState
+	snapshotGen    uint64
+	lifecycleGen   uint64
+	staged         []txnStagedWrite
+	stagedIdx      int
+	afterID        []byte
+	done           bool
+}
+
+// BeginCollectionScan opens a cursor over the collection's visible rows at the
+// current transaction state (merging the pinned snapshot with preexisting
+// staged writes sorted once up front). Subsequent StagePatchDocuments calls on
+// completed pages do not force re-copying or re-sorting staged writes.
+func (tx *Transaction) BeginCollectionScan(collectionName string) (*TransactionCollectionScan, error) {
+	if tx == nil {
+		return nil, ErrTxnClosed
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return nil, ErrTxnClosed
+	}
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
+	if err != nil {
+		return nil, err
+	}
+	st.scanned = true
+
+	var staged []txnStagedWrite
+	if nWrites := st.staged.writesLen(); nWrites > 0 {
+		staged = make([]txnStagedWrite, 0, nWrites)
+		for i := range st.staged.entries {
+			e := &st.staged.entries[i]
+			if e.hasWrite {
+				staged = append(staged, e.write)
+			}
+		}
+		if !st.staged.strictlySorted() && len(staged) > 1 {
+			sort.Slice(staged, func(i, j int) bool {
+				return bytes.Compare(staged[i].docID, staged[j].docID) < 0
+			})
+		}
+	}
+	return &TransactionCollectionScan{
+		tx:             tx,
+		collectionName: collectionName,
+		colState:       st,
+		snapshotGen:    tx.snapshotGenLocked(),
+		lifecycleGen:   st.lifecycleGen,
+		staged:         staged,
+	}, nil
+}
+
+// NextPage emits up to maxDocuments visible rows strictly after the previous
+// page's last emitted document ID and returns whether more rows remain.
+func (s *TransactionCollectionScan) NextPage(maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	if s == nil || s.tx == nil {
+		return false, ErrTxnClosed
+	}
+	if s.done {
+		return false, nil
+	}
+	if maxDocuments <= 0 {
+		return false, errors.New("collections: max documents must be positive")
+	}
+	if fn == nil {
+		return false, errors.New("collections: scan callback is nil")
+	}
+	tx := s.tx
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return false, ErrTxnClosed
+	}
+	if tx.manager != nil && tx.manager.CollectionRLSPolicy(s.collectionName).Enabled {
+		if !tx.hasRLSBypassLocked(s.collectionName) {
+			return false, ErrRLSMissingPrincipal
+		}
+	}
+	if tx.snapshotGenLocked() != s.snapshotGen {
+		return false, ErrTxnConflict
+	}
+	st := tx.lookupColLocked(s.collectionName)
+	if st == nil || st != s.colState || st.lifecycleGen != s.lifecycleGen || st.stagedDropped {
+		return false, ErrTxnConflict
+	}
+	if tx.manager != nil && !tx.hasRLSBypassLocked(s.collectionName) && (st.meta.RequiresRLS || tx.manager.collectionRequiresUnavailableRLS(st.meta)) {
+		return false, ErrRLSMissingPrincipal
+	}
+	st.scanned = true
+
+	// Advance cursor past any preexisting staged writes at or before s.afterID
+	// in O(1) amortized time across pages.
+	if len(s.afterID) > 0 {
+		for s.stagedIdx < len(s.staged) && bytes.Compare(s.staged[s.stagedIdx].docID, s.afterID) <= 0 {
+			s.stagedIdx++
+		}
+	}
+	stagedIdx := s.stagedIdx
+	emitted := 0
+	hasMore := false
+	stopRequested := false
+	stopped := false
+
+	emitRecord := func(id, doc []byte) (bool, error) {
+		if stopRequested || emitted >= maxDocuments {
+			hasMore = true
+			stopped = true
+			return false, nil
+		}
+		if tx.shouldTrackReadsLocked() {
+			tx.recordReadLocked(st, id)
+		}
+		cont, cbErr := fn(DocumentRecord{
+			ID:       append([]byte(nil), id...),
+			Document: cloneTxnDocumentBytes(doc),
+		})
+		if cbErr != nil {
+			stopped = true
+			return false, cbErr
+		}
+		emitted++
+		s.afterID = append(s.afterID[:0], id...)
+		if !cont {
+			stopRequested = true
+		}
+		return true, nil
+	}
+
+	visitSnapshot := func(rec DocumentRecord) (bool, error) {
+		for stagedIdx < len(s.staged) && bytes.Compare(s.staged[stagedIdx].docID, rec.ID) < 0 {
+			w := s.staged[stagedIdx]
+			if w.op == txnOpPut {
+				cont, cbErr := emitRecord(w.docID, w.document)
+				if cbErr != nil || !cont {
+					return false, cbErr
+				}
+			}
+			stagedIdx++
+		}
+		if stagedIdx < len(s.staged) && bytes.Equal(s.staged[stagedIdx].docID, rec.ID) {
+			w := s.staged[stagedIdx]
+			if w.op == txnOpDelete {
+				stagedIdx++
+				return true, nil
+			}
+			cont, cbErr := emitRecord(w.docID, w.document)
+			if cbErr != nil || !cont {
+				return false, cbErr
+			}
+			stagedIdx++
+			return true, nil
+		}
+		return emitRecord(rec.ID, rec.Document)
+	}
+
+	// Snapshot the page start cursor into an independent slice because
+	// underlying iterators (e.g. primaryIterator) retain start by reference
+	// across Next() while emitRecord mutates s.afterID in place.
+	var pageAfterID []byte
+	if len(s.afterID) > 0 {
+		pageAfterID = append([]byte(nil), s.afterID...)
+	}
+	if err := tx.scanViewAfterLocked(st, pageAfterID, visitSnapshot); err != nil {
+		return false, err
+	}
+
+	for !stopped && stagedIdx < len(s.staged) {
+		w := s.staged[stagedIdx]
+		if w.op == txnOpPut {
+			cont, cbErr := emitRecord(w.docID, w.document)
+			if cbErr != nil {
+				return false, cbErr
+			}
+			if !cont {
+				break
+			}
+		}
+		stagedIdx++
+	}
+
+	if !hasMore {
+		s.done = true
+	}
+	return hasMore, nil
+}
+
 func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	return tx.ScanAfter(collectionName, nil, maxDocuments, fn)
+}
+
+// ScanAfter is the bounded cursor form of Scan. It visits visible documents
+// whose IDs sort strictly after afterID (when len(afterID) > 0) in ascending
+// document-ID order, merging snapshot entries with staged writes in this tx.
+func (tx *Transaction) ScanAfter(collectionName string, afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -5218,21 +5644,25 @@ func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(Doc
 	if fn == nil {
 		return false, errors.New("collections: scan callback is nil")
 	}
-	st, err := tx.ensureCollectionLocked(collectionName)
+	st, err := tx.ensureCollectionWithModeLocked(collectionName, true)
 	if err != nil {
 		return false, err
 	}
 	st.scanned = true
 
-	// Collect sorted staged writes for this collection (if any).
+	// Collect only sorted staged writes strictly after afterID (if any).
 	var staged []txnStagedWrite
 	if nWrites := st.staged.writesLen(); nWrites > 0 {
 		staged = make([]txnStagedWrite, 0, nWrites)
 		for i := range st.staged.entries {
 			e := &st.staged.entries[i]
-			if e.hasWrite {
-				staged = append(staged, e.write)
+			if !e.hasWrite {
+				continue
 			}
+			if len(afterID) > 0 && bytes.Compare(e.write.docID, afterID) <= 0 {
+				continue
+			}
+			staged = append(staged, e.write)
 		}
 		if !st.staged.strictlySorted() && len(staged) > 1 {
 			sort.Slice(staged, func(i, j int) bool {
@@ -5295,7 +5725,7 @@ func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(Doc
 		return emitRecord(rec.ID, rec.Document)
 	}
 
-	if err := tx.scanViewLocked(st, visitSnapshot); err != nil {
+	if err := tx.scanViewAfterLocked(st, afterID, visitSnapshot); err != nil {
 		return false, err
 	}
 
@@ -5536,7 +5966,7 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		}
 
 		if trackReads {
-			st.reads[key] = struct{}{}
+			st.recordTrackedRead(key)
 		}
 		if len(st.rebases) > 0 {
 			if _, had := st.rebases[key]; had {
@@ -5846,7 +6276,7 @@ func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]by
 		key := unsafeStringFromBytes(ownedID)
 
 		if trackReads {
-			st.reads[key] = struct{}{}
+			st.recordTrackedRead(key)
 		}
 		if p.needBaseline {
 			var bdoc []byte
@@ -7725,7 +8155,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					}
 					tx.hasRowLocks = true
 					st.ensureReadsMap(remaining)
-					st.reads[docKey] = struct{}{}
+					st.recordTrackedRead(docKey)
 					if tx.rowLocks[key] == RowLockModeUpdate && !st.stagedCreated && !st.stagedDropped && !st.schemaAltered {
 						tx.setLockedReadCacheLocked(st, docKey, doc)
 					}
@@ -7747,7 +8177,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 				tx.hasRowLocks = true
 				st.ensureReadsMap(remaining)
 				if _, seenRead := st.reads[docKey]; !seenRead {
-					st.reads[docKey] = struct{}{}
+					st.recordTrackedRead(docKey)
 					if !st.stagedCreated && !st.stagedDropped {
 						st.ensureStagedTable(remaining)
 						if !st.staged.hasBaselineBytes(id) {
@@ -8005,7 +8435,7 @@ func (tx *Transaction) HasRowLocks() bool {
 }
 
 func (tx *Transaction) shouldValidateReadOnlyCommitLocked() bool {
-	return tx.opts.TrackReadSet || tx.hasRowLocks
+	return tx.opts.TrackReadSet || tx.hasRowLocks || (tx.publishedEarlyWrites && tx.opts.Isolation == IsolationSerializable)
 }
 
 // Abort releases all pinned read views and staged buffers with zero side
@@ -8087,6 +8517,17 @@ func (tx *Transaction) Commit(ctx context.Context) error {
 	return tx.commitWithCommandWALIntent(ctx, nil)
 }
 
+// CommitWithCollectionSwaps atomically validates tx's snapshot-captured
+// freshness expectations for every swap Target alongside key-level MVCC
+// conflict checks for all remaining buffered DML writes in tx, and publishes
+// both the catalog swaps and all remaining DML mutations inside a single
+// storage-level commit and a single CommandWAL frame. On ErrTxnConflict or any
+// pre-publication error, zero catalog swaps or DML mutations are published and
+// tx is closed.
+func (tx *Transaction) CommitWithCollectionSwaps(ctx context.Context, swaps []CollectionSwapSpec) (SwapCollectionsResult, error) {
+	return tx.commitWithCollectionSwapsAndCommandWALIntent(ctx, swaps, nil)
+}
+
 // Validate performs a side-effect-free dry-run of the transaction's conflict
 // checks and secondary unique-index validations against live database state
 // without publishing any mutations, writing to the WAL, or closing tx.
@@ -8158,9 +8599,9 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	}()
 	var err error
 	if m.nativeJSON != nil {
-		_, err = tx.commitNativeLocked(ctx, true, false, nil, nil, nil, nil, nil, false, false, nil, nil)
+		_, err = tx.commitNativeLocked(ctx, true, false, nil, nil, nil, nil, nil, false, false, nil, nil, nil)
 	} else {
-		_, err = tx.commitLegacyLocked(ctx, nil, true)
+		_, err = tx.commitLegacyLocked(ctx, nil, true, nil)
 	}
 	return err
 }
@@ -8705,22 +9146,31 @@ func (tx *Transaction) Savepoint(name string) error {
 			spCols = make(map[string]txnSavepointCollection, tx.colCountLocked())
 		}
 		spCols[colName] = txnSavepointCollection{
-			staged:               st.staged.cloneWritesOnly(),
-			rebases:              cloneTxnRebasesMap(st.rebases),
-			indexedRebaseCount:   st.indexedRebaseCount,
-			rebaseBatches:        cloneTxnRebaseBatches(st.rebaseBatches),
-			hasWrites:            st.hasWrites,
-			meta:                 st.meta,
-			nativeIncarnation:    st.nativeIncarnation,
-			nativeDocGen:         st.nativeDocGen,
-			snapNonTxnCleanToken: st.snapNonTxnCleanToken,
-			snapNonTxnDocGen:     st.snapNonTxnDocGen,
-			snapNonTxnDocGenSet:  st.snapNonTxnDocGenSet,
-			stagedCreated:        st.stagedCreated,
-			stagedDropped:        st.stagedDropped,
-			schemaAltered:        st.schemaAltered,
-			indexAltered:         st.indexAltered,
-			existedInSnap:        st.existedInSnap,
+			staged:                 st.staged.cloneWritesOnly(),
+			rebases:                cloneTxnRebasesMap(st.rebases),
+			indexedRebaseCount:     st.indexedRebaseCount,
+			rebaseBatches:          cloneTxnRebaseBatches(st.rebaseBatches),
+			hasWrites:              st.hasWrites,
+			meta:                   st.meta,
+			nativeIncarnation:      st.nativeIncarnation,
+			snapNativeIncarnation:  st.snapNativeIncarnation,
+			nativeDocGen:           st.nativeDocGen,
+			snapNonTxnCleanToken:   st.snapNonTxnCleanToken,
+			snapNonTxnDocGen:       st.snapNonTxnDocGen,
+			snapNonTxnDocGenSet:    st.snapNonTxnDocGenSet,
+			nativeSchemaHash:       st.nativeSchemaHash,
+			nativeSchemaHashValid:  st.nativeSchemaHashValid,
+			legacyPrimaryRoot:      st.legacyPrimaryRoot,
+			legacyCatalog:          st.legacyCatalog,
+			legacyCatalogBaseline:  st.legacyCatalogBaseline,
+			legacyCatalogHash:      st.legacyCatalogHash,
+			legacyCatalogHashValid: st.legacyCatalogHashValid,
+			snapLegacyIncarnation:  st.snapLegacyIncarnation,
+			stagedCreated:          st.stagedCreated,
+			stagedDropped:          st.stagedDropped,
+			schemaAltered:          st.schemaAltered,
+			indexAltered:           st.indexAltered,
+			existedInSnap:          st.existedInSnap,
 		}
 		return true
 	})
@@ -8844,9 +9294,33 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			st.snapNonTxnCleanToken = saved.snapNonTxnCleanToken
 			st.snapNonTxnDocGen = saved.snapNonTxnDocGen
 			st.snapNonTxnDocGenSet = saved.snapNonTxnDocGenSet
-			if saved.existedInSnap && saved.nativeIncarnation != 0 {
-				st.nativeIncarnation = saved.nativeIncarnation
-				st.nativeDocGen = saved.nativeDocGen
+			if saved.existedInSnap {
+				if saved.snapNativeIncarnation != 0 {
+					st.snapNativeIncarnation = saved.snapNativeIncarnation
+					st.nativeIncarnation = saved.nativeIncarnation
+					st.nativeDocGen = saved.nativeDocGen
+					st.nativeSchemaHash = saved.nativeSchemaHash
+					st.nativeSchemaHashValid = saved.nativeSchemaHashValid
+				}
+				st.legacyPrimaryRoot = saved.legacyPrimaryRoot
+				st.legacyCatalog = saved.legacyCatalog
+				st.legacyCatalogBaseline = saved.legacyCatalogBaseline
+				st.legacyCatalogHash = saved.legacyCatalogHash
+				st.legacyCatalogHashValid = saved.legacyCatalogHashValid
+				st.snapLegacyIncarnation = saved.snapLegacyIncarnation
+			} else {
+				st.snapNativeIncarnation = 0
+				st.nativeSchemaHash = [32]byte{}
+				st.nativeSchemaHashValid = false
+				st.legacyPrimaryRoot = 0
+				st.legacyCatalog = nil
+				st.legacyCatalogBaseline = false
+				st.legacyCatalogHash = [32]byte{}
+				st.legacyCatalogHashValid = false
+				st.snapLegacyIncarnation = 0
+			}
+			if st.stagedCreated != saved.stagedCreated || st.stagedDropped != saved.stagedDropped {
+				st.lifecycleGen++
 			}
 			st.stagedCreated = saved.stagedCreated
 			st.stagedDropped = saved.stagedDropped
@@ -8890,6 +9364,9 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 				st.oversizedMaps &^= txnStateOversizedStaged
 			}
 			st.hasWrites = false
+			if st.stagedCreated || st.stagedDropped {
+				st.lifecycleGen++
+			}
 			st.stagedCreated = false
 			st.stagedDropped = false
 			st.schemaAltered = false
@@ -9035,13 +9512,24 @@ func (g *txnCommitGuards) reconcileAfterTxUnlock(ctx context.Context, pendingCle
 }
 
 func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayIntent *backenddb.CommandWALIntent) error {
+	_, err := tx.commitWithCollectionSwapsAndCommandWALIntent(ctx, nil, replayIntent)
+	return err
+}
+
+func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.Context, swaps []CollectionSwapSpec, replayIntent *backenddb.CommandWALIntent) (SwapCollectionsResult, error) {
 	if tx == nil {
-		return ErrTxnClosed
+		return SwapCollectionsResult{}, ErrTxnClosed
+	}
+	if len(swaps) > 0 {
+		if err := validateCollectionSwapSpecs(swaps); err != nil {
+			_ = tx.closeWithoutELRWait()
+			return SwapCollectionsResult{}, err
+		}
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			_ = tx.closeWithoutELRWait()
-			return err
+			return SwapCollectionsResult{}, err
 		}
 	}
 
@@ -9057,11 +9545,118 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	tx.mu.Lock()
 	guards.txMuLocked = true
 	if tx.closed {
-		return ErrTxnClosed
+		return SwapCollectionsResult{}, ErrTxnClosed
 	}
+
+	var (
+		swapTargetSet map[string]struct{}
+		swapState     *txnSwapCommitState
+	)
+	if len(swaps) > 0 {
+		if tx.opts.ReadOnly {
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, ErrTxnReadOnly
+		}
+		if tx.manager == nil || tx.manager.backingDB() == nil {
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, fmt.Errorf("collections: nil manager")
+		}
+		if tx.manager.isClosing() {
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, backenddb.ErrClosed
+		}
+		swapTargetSet = make(map[string]struct{}, len(swaps))
+		swapTargetAllowDiscard := make(map[string]bool, len(swaps))
+		swapNonTargetSet := make(map[string]struct{}, 2*len(swaps))
+		for _, spec := range swaps {
+			swapTargetSet[spec.Target] = struct{}{}
+			if spec.TargetWritesIncorporated {
+				swapTargetAllowDiscard[spec.Target] = true
+			}
+			swapNonTargetSet[spec.Replacement] = struct{}{}
+			if spec.Backup != "" {
+				swapNonTargetSet[spec.Backup] = struct{}{}
+			}
+		}
+		var swapOverlapErr error
+		tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
+			if st == nil || st.stagedDropped {
+				return true
+			}
+			hasBufferedWrites := (st.hasWrites && st.staged.writesLen() > 0) || st.hasAnyRebases()
+			if _, isTarget := swapTargetSet[name]; isTarget {
+				if !swapTargetAllowDiscard[name] && hasBufferedWrites {
+					swapOverlapErr = fmt.Errorf("%w: buffered DML on swap target %q not marked incorporated into replacement", ErrTxnConflict, name)
+					return false
+				}
+				return true
+			}
+			if (st.stagedCreated || st.schemaAltered) && hasBufferedWrites {
+				swapOverlapErr = fmt.Errorf("%w: buffered DML on staged DDL collection %q cannot commit alongside swap batch", ErrTxnConflict, name)
+				return false
+			}
+			if _, clash := swapNonTargetSet[name]; clash && hasBufferedWrites {
+				swapOverlapErr = fmt.Errorf("%w: buffered DML on swap collection %q overlaps swap batch", ErrTxnConflict, name)
+				return false
+			}
+			return true
+		})
+		if swapOverlapErr != nil {
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, swapOverlapErr
+		}
+		var expectations []txnCollectionFreshnessExpectation
+		if replayIntent == nil {
+			expectations = make([]txnCollectionFreshnessExpectation, len(swaps))
+			for i, spec := range swaps {
+				exp, _, expErr := tx.captureFreshnessExpectationLocked(tx.manager, spec.Target, spec.AllowTargetIdentityOnly)
+				if expErr != nil {
+					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+					return SwapCollectionsResult{}, expErr
+				}
+				if !exp.active && (spec.ExpectedTargetFreshness == nil || !spec.ExpectedTargetFreshness.active) {
+					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+					return SwapCollectionsResult{}, ErrTxnConflict
+				}
+				expectations[i] = exp
+			}
+		}
+		tx.ensureColdLocked().swapExcludeTargets = swapTargetSet
+		defer func() {
+			if tx.cold != nil {
+				tx.cold.swapExcludeTargets = nil
+			}
+		}()
+		var readExpectations []txnCollectionFreshnessExpectation
+		if replayIntent == nil {
+			var reErr error
+			readExpectations, reErr = tx.captureReadDependencyFreshnessExpectationsLocked(tx.manager, swapTargetSet)
+			if reErr != nil {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, reErr
+			}
+		}
+		swapState = &txnSwapCommitState{
+			swaps:            swaps,
+			expectations:     expectations,
+			readExpectations: readExpectations,
+		}
+	}
+
 	if replayIntent == nil && tx.manager != nil {
 		rlsMissing := false
 		tx.forEachColLocked(func(name string, _ *txnCollectionState) bool {
+			if _, isSwapTarget := swapTargetSet[name]; isSwapTarget {
+				return true
+			}
+			if tx.cold != nil {
+				if _, bypassed := tx.cold.authorizedRLSBypass[name]; bypassed {
+					return true
+				}
+				if _, bypassed := tx.cold.authorizedDDLCommitRLSBypass[name]; bypassed {
+					return true
+				}
+			}
 			if tx.manager.CollectionRLSPolicy(name).Enabled {
 				rlsMissing = true
 				return false
@@ -9070,13 +9665,13 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		})
 		if rlsMissing {
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-			return ErrRLSMissingPrincipal
+			return SwapCollectionsResult{}, ErrRLSMissingPrincipal
 		}
 	}
 
 	hasAnyWrites := false
-	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
+		if tx.isColSkippedForDMLCommitLocked(name, st) {
 			return true
 		}
 		if st.hasWrites && st.staged.writesLen() > 0 {
@@ -9085,6 +9680,65 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		}
 		return true
 	})
+
+	// Swap-only commit (no remaining non-swapped DML writes): validate any
+	// read dependencies and publish the swaps under txnCommitMu.
+	if !hasAnyWrites && swapState != nil {
+		m := tx.manager
+		readExpectations := swapState.readExpectations
+		m.txnCommitMu.Lock()
+		guards.manager = m
+		guards.cs = tx.getCommitState()
+		guards.cs.commitSerialized.Store(true)
+		guards.commitMuLocked = true
+		guards.commitMuRead = false
+		if m.isClosing() {
+			guards.unlockCommitMu()
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return SwapCollectionsResult{}, backenddb.ErrClosed
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				guards.unlockCommitMu()
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, err
+			}
+		}
+		swapRes, swapErr := m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, replayIntent, swapState.expectations, nil, readExpectations)
+		if swapErr == nil || swapRes.Published || swapRes.Ambiguous {
+			newSeq := m.txnSeq.Add(1)
+			tx.recordCommittedKeysLocked(newSeq)
+		}
+		depTicket := tx.elrDepTicket
+		if errors.Is(swapErr, ErrTxnConflict) {
+			if cur := m.currentELRTicket(); cur > depTicket {
+				depTicket = cur
+			}
+		}
+		guards.unlockCommitMu()
+		var closeErr error
+		pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
+		guards.unlockTxMu()
+		pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
+		if depTicket != 0 && m != nil {
+			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
+				if swapErr != nil {
+					return swapRes, resolveELRWaitError(swapErr, depErr, canceled)
+				}
+				if canceled {
+					return swapRes, depErr
+				}
+				return swapRes, errors.Join(closeErr, depErr)
+			}
+		}
+		if swapErr != nil {
+			return swapRes, swapErr
+		}
+		if closeErr != nil {
+			return swapRes, &txnCommittedCleanupError{err: closeErr}
+		}
+		return swapRes, nil
+	}
 
 	// Read-only or no-write transaction: check read-set if TrackReadSet, then
 	// close and wait for any observed ELR commit-dependency ticket outside all
@@ -9095,11 +9749,11 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				return tx.manager.db.PublishStagedCommandWALNoop(replayIntent, false)
 			}); err != nil {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return err
+				return SwapCollectionsResult{}, err
 			}
 			var closeErr error
 			pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
-			return closeErr
+			return SwapCollectionsResult{}, closeErr
 		}
 		var err error
 		depTicket := tx.elrDepTicket
@@ -9122,22 +9776,22 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if depTicket != 0 && m != nil {
 			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 				if canceled {
-					return depErr
+					return SwapCollectionsResult{}, depErr
 				}
-				return errors.Join(err, depErr)
+				return SwapCollectionsResult{}, errors.Join(err, depErr)
 			}
 		}
 		if err != nil {
-			return err
+			return SwapCollectionsResult{}, err
 		}
-		return closeErr
+		return SwapCollectionsResult{}, closeErr
 	}
 
 	m := tx.manager
 	guards.manager = m
 	if m.isClosing() {
 		pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-		return backenddb.ErrClosed
+		return SwapCollectionsResult{}, backenddb.ErrClosed
 	}
 
 	guards.hasRebases = tx.hasRebasesLocked()
@@ -9149,19 +9803,25 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				guards.unlockTxMu()
 				pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
 				if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
-					return resolveELRWaitError(err, depErr, canceled)
+					return SwapCollectionsResult{}, resolveELRWaitError(err, depErr, canceled)
 				}
 			}
-			return err
+			return SwapCollectionsResult{}, err
 		}
 		if m.isClosing() {
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-			return backenddb.ErrClosed
+			return SwapCollectionsResult{}, backenddb.ErrClosed
 		}
 	}
 
 	guards.prepRebaseSetSeq = tx.rebaseSetSeq
 	if m.nativeJSON != nil && replayIntent == nil {
+		if swapState != nil {
+			if err := m.nativeJSON.db.SyncNativeSemanticPrefix(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, err
+			}
+		}
 		guards.nativePrep = tx.prepareNativeCommitLocked()
 	}
 
@@ -9175,6 +9835,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	recorded := false
 	published := true
 	forceKeepOldDoc := false
+	swapSyncAttempts := 0
 	forceLiveRebaseRead := false
 	rebaseConflictRetries := 0
 	const maxRebaseCommitRetries = 32
@@ -9185,8 +9846,11 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if tx.cold != nil {
 			testCommitWriteErr = tx.cold.testCommitWriteErr
 		}
+		if swapState != nil {
+			swapState.retrySync = false
+		}
 		concurrentNative := false
-		if testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !forceKeepOldDoc && !m.changeStreamEnabled() {
+		if swapState == nil && testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !forceKeepOldDoc && !m.changeStreamEnabled() {
 			if guards.nativePrep == nil {
 				guards.nativePrep = tx.prepareNativeCommitLocked()
 			}
@@ -9208,7 +9872,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if m.isClosing() {
 			guards.unlockCommitMu()
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-			return backenddb.ErrClosed
+			return SwapCollectionsResult{}, backenddb.ErrClosed
 		}
 
 		recorded = false
@@ -9223,10 +9887,43 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			if replayIntent != nil {
 				err = backenddb.ErrNativeSemanticUnsupported
 			} else {
-				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, guards.nativePrep, &guards, &recorded, &refusal, &rebaseWaitCh, forceKeepOldDoc, forceLiveRebaseRead, &retryForOldDoc, &retryPrePubRebase)
+				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, guards.nativePrep, &guards, &recorded, &refusal, &rebaseWaitCh, forceKeepOldDoc, forceLiveRebaseRead, &retryForOldDoc, &retryPrePubRebase, swapState)
 			}
 		} else {
-			published, err = tx.commitLegacyLocked(ctx, replayIntent, false)
+			published, err = tx.commitLegacyLocked(ctx, replayIntent, false, swapState)
+		}
+		if swapState != nil && swapState.retrySync && swapSyncAttempts < 8 && !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) {
+			swapSyncAttempts++
+			var attemptCleanupBuf [4]func()
+			attemptCleanups := tx.drainPendingRebaseBatchCleanupsLocked(attemptCleanupBuf[:0])
+			guards.unlockCommitMu()
+			if len(attemptCleanups) > 0 {
+				guards.unlockTxMu()
+				attemptCleanups = runAndClearCleanupsSlice(attemptCleanups)
+				tx.mu.Lock()
+				guards.txMuLocked = true
+				if tx.closed {
+					return SwapCollectionsResult{}, ErrTxnClosed
+				}
+				if m.isClosing() {
+					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+					return SwapCollectionsResult{}, backenddb.ErrClosed
+				}
+				var recErr error
+				if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
+					return SwapCollectionsResult{}, recErr
+				}
+			}
+			if m.isClosing() {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, backenddb.ErrClosed
+			}
+			if syncErr := m.nativeJSON.db.SyncNativeSemanticPrefix(); syncErr != nil && !errors.Is(syncErr, backenddb.ErrNativeSemanticUnsupported) {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return SwapCollectionsResult{}, syncErr
+			}
+			attempt--
+			continue
 		}
 		if retryPrePubRebase && rebaseConflictRetries < maxRebaseCommitRetries && !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) {
 			rebaseConflictRetries++
@@ -9239,20 +9936,20 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				tx.mu.Lock()
 				guards.txMuLocked = true
 				if tx.closed {
-					return ErrTxnClosed
+					return SwapCollectionsResult{}, ErrTxnClosed
 				}
 				if m.isClosing() {
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-					return backenddb.ErrClosed
+					return SwapCollectionsResult{}, backenddb.ErrClosed
 				}
 				var recErr error
 				if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
-					return recErr
+					return SwapCollectionsResult{}, recErr
 				}
 			}
 			if m.isClosing() {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return backenddb.ErrClosed
+				return SwapCollectionsResult{}, backenddb.ErrClosed
 			}
 			if rebaseConflictRetries == rebaseExclusiveUpgradeAttempt {
 				// Release shared rebase commit locks first to avoid upgrade deadlock,
@@ -9260,11 +9957,11 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				tx.releaseRebaseCommitLocksLocked()
 				if acqErr := tx.acquireRebaseLocksForCommitLockedMode(ctx, true); acqErr != nil {
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-					return acqErr
+					return SwapCollectionsResult{}, acqErr
 				}
 				if m.isClosing() {
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-					return backenddb.ErrClosed
+					return SwapCollectionsResult{}, backenddb.ErrClosed
 				}
 			}
 			forceLiveRebaseRead = true
@@ -9281,20 +9978,20 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				tx.mu.Lock()
 				guards.txMuLocked = true
 				if tx.closed {
-					return ErrTxnClosed
+					return SwapCollectionsResult{}, ErrTxnClosed
 				}
 				if m.isClosing() {
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-					return backenddb.ErrClosed
+					return SwapCollectionsResult{}, backenddb.ErrClosed
 				}
 				var recErr error
 				if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
-					return recErr
+					return SwapCollectionsResult{}, recErr
 				}
 			}
 			if m.isClosing() {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return backenddb.ErrClosed
+				return SwapCollectionsResult{}, backenddb.ErrClosed
 			}
 			forceKeepOldDoc = true
 			attempt--
@@ -9321,19 +10018,19 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			tx.mu.Lock()
 			guards.txMuLocked = true
 			if tx.closed || aborted {
-				return ErrTxnClosed
+				return SwapCollectionsResult{}, ErrTxnClosed
 			}
 			if ctxErr != nil {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return ctxErr
+				return SwapCollectionsResult{}, ctxErr
 			}
 			if m.isClosing() {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return backenddb.ErrClosed
+				return SwapCollectionsResult{}, backenddb.ErrClosed
 			}
 			var recErr error
 			if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
-				return recErr
+				return SwapCollectionsResult{}, recErr
 			}
 			attempt--
 			continue
@@ -9348,28 +10045,33 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				tx.mu.Lock()
 				guards.txMuLocked = true
 				if tx.closed {
-					return ErrTxnClosed
+					return SwapCollectionsResult{}, ErrTxnClosed
 				}
 				if m.isClosing() {
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-					return backenddb.ErrClosed
+					return SwapCollectionsResult{}, backenddb.ErrClosed
 				}
 				var recErr error
 				if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
-					return recErr
+					return SwapCollectionsResult{}, recErr
 				}
 			}
 			if m.isClosing() {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return backenddb.ErrClosed
+				return SwapCollectionsResult{}, backenddb.ErrClosed
 			}
 			if reliefErr := m.nativeJSON.db.PrepareNativeProjectedGeneration(refusal.pressure); reliefErr != nil {
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return joinErrors(err, reliefErr)
+				return SwapCollectionsResult{}, joinErrors(err, reliefErr)
 			}
 			continue
 		}
 		break
+	}
+
+	var swapRes SwapCollectionsResult
+	if swapState != nil {
+		swapRes = swapState.result
 	}
 
 	if err != nil {
@@ -9393,10 +10095,10 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				beforeELRWait()
 			}
 			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
-				return resolveELRWaitError(err, depErr, canceled)
+				return swapRes, resolveELRWaitError(err, depErr, canceled)
 			}
 		}
-		return err
+		return swapRes, err
 	}
 
 	if !published {
@@ -9414,10 +10116,10 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
 		if depTicket != 0 {
 			if depErr, _ := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
-				return depErr
+				return swapRes, depErr
 			}
 		}
-		return closeErr
+		return swapRes, closeErr
 	}
 
 	if !recorded {
@@ -9429,9 +10131,9 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
 	guards.unlockTxMu()
 	if closeErr != nil {
-		return &txnCommittedCleanupError{err: closeErr}
+		return swapRes, &txnCommittedCleanupError{err: closeErr}
 	}
-	return nil
+	return swapRes, nil
 }
 
 type txnCommittedCleanupError struct {
@@ -9616,39 +10318,313 @@ func (tx *Transaction) releaseRowLocksLocked() {
 	tx.hasRowLocks = false
 }
 
+// AuthorizeRLSBypassForCollection authorizes internal DDL metadata, snapshot,
+// and staging operations on table for this transaction ONLY when ctx carries a
+// verified AllowBypass principal. Ordinary transactions without an explicit
+// authorized DDL call continue to reject RLS collections with ErrRLSMissingPrincipal.
+func (tx *Transaction) AuthorizeRLSBypassForCollection(ctx context.Context, table string) error {
+	if tx == nil || tx.manager == nil || table == "" {
+		return nil
+	}
+	if !tx.manager.CollectionRLSPolicy(table).Enabled {
+		return nil
+	}
+	p, ok := PrincipalFromContext(ctx)
+	if !ok {
+		return ErrRLSMissingPrincipal
+	}
+	if !p.AllowBypass {
+		return fmt.Errorf("%w: DDL on RLS-enabled table %q requires an AllowBypass principal", ErrRLSDenied, table)
+	}
+	tx.mu.Lock()
+	cold := tx.ensureColdLocked()
+	if cold.authorizedRLSBypass == nil {
+		cold.authorizedRLSBypass = make(map[string]struct{}, 1)
+	}
+	cold.authorizedRLSBypass[table] = struct{}{}
+	tx.mu.Unlock()
+	return nil
+}
+
+// AuthorizeScopedRLSBypassForCollection authorizes internal DDL operations on
+// an RLS-enabled collection for the duration of the returned release callback,
+// without granting unrestricted data-access bypass to later statements in the
+// same transaction. Callers must defer the returned release callback and may
+// call RetainDDLCommitRLSBypassForCollection once the DDL stages cleanly so
+// internal commit processing retains commit-time authorization.
+func (tx *Transaction) AuthorizeScopedRLSBypassForCollection(ctx context.Context, table string) (func(), error) {
+	if tx == nil || tx.manager == nil || table == "" {
+		return func() {}, nil
+	}
+	if !tx.manager.CollectionRLSPolicy(table).Enabled {
+		return func() {}, nil
+	}
+	p, ok := PrincipalFromContext(ctx)
+	if !ok {
+		return func() {}, ErrRLSMissingPrincipal
+	}
+	if !p.AllowBypass {
+		return func() {}, fmt.Errorf("%w: DDL on RLS-enabled table %q requires an AllowBypass principal", ErrRLSDenied, table)
+	}
+	tx.mu.Lock()
+	cold := tx.ensureColdLocked()
+	if cold.scopedDataRLSBypass == nil {
+		cold.scopedDataRLSBypass = make(map[string]int, 1)
+	}
+	cold.scopedDataRLSBypass[table]++
+	tx.mu.Unlock()
+	var released bool
+	return func() {
+		tx.mu.Lock()
+		if !released {
+			released = true
+			if tx.cold != nil {
+				if n := tx.cold.scopedDataRLSBypass[table]; n <= 1 {
+					delete(tx.cold.scopedDataRLSBypass, table)
+				} else {
+					tx.cold.scopedDataRLSBypass[table] = n - 1
+				}
+			}
+		}
+		tx.mu.Unlock()
+	}, nil
+}
+
+// RetainDDLCommitRLSBypassForCollection records commit-time DDL authorization
+// for table after a DDL statement has been authorized and staged. It does NOT
+// authorize later user data statements in the same transaction.
+func (tx *Transaction) RetainDDLCommitRLSBypassForCollection(ctx context.Context, table string) {
+	if tx == nil || tx.manager == nil || table == "" || !tx.manager.CollectionRLSPolicy(table).Enabled {
+		return
+	}
+	p, ok := PrincipalFromContext(ctx)
+	if !ok || !p.AllowBypass {
+		return
+	}
+	tx.mu.Lock()
+	cold := tx.ensureColdLocked()
+	if cold.authorizedDDLCommitRLSBypass == nil {
+		cold.authorizedDDLCommitRLSBypass = make(map[string]struct{}, 1)
+	}
+	cold.authorizedDDLCommitRLSBypass[table] = struct{}{}
+	tx.mu.Unlock()
+}
+
+// EnterAuthorizedDDLCommitRLSBypass temporarily activates scoped data-access
+// bypass for tables already authorized for DDL commit processing, strictly for
+// the duration of internal commit-time DDL staging.
+func (tx *Transaction) EnterAuthorizedDDLCommitRLSBypass() func() {
+	if tx == nil {
+		return func() {}
+	}
+	tx.mu.Lock()
+	if tx.cold == nil || len(tx.cold.authorizedDDLCommitRLSBypass) == 0 {
+		tx.mu.Unlock()
+		return func() {}
+	}
+	cold := tx.cold
+	tables := make([]string, 0, len(cold.authorizedDDLCommitRLSBypass))
+	if cold.scopedDataRLSBypass == nil {
+		cold.scopedDataRLSBypass = make(map[string]int, len(cold.authorizedDDLCommitRLSBypass))
+	}
+	for tbl := range cold.authorizedDDLCommitRLSBypass {
+		tables = append(tables, tbl)
+		cold.scopedDataRLSBypass[tbl]++
+	}
+	tx.mu.Unlock()
+	var released bool
+	return func() {
+		tx.mu.Lock()
+		if !released {
+			released = true
+			if tx.cold != nil {
+				for _, tbl := range tables {
+					if n := tx.cold.scopedDataRLSBypass[tbl]; n <= 1 {
+						delete(tx.cold.scopedDataRLSBypass, tbl)
+					} else {
+						tx.cold.scopedDataRLSBypass[tbl] = n - 1
+					}
+				}
+			}
+		}
+		tx.mu.Unlock()
+	}
+}
+
 func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState, error) {
+	return tx.ensureCollectionWithModeLocked(name, false)
+}
+
+func (tx *Transaction) hasRLSBypassLocked(name string) bool {
+	if tx.commandWALReplay {
+		return true
+	}
+	if tx.cold == nil {
+		return false
+	}
+	if _, ok := tx.cold.authorizedRLSBypass[name]; ok {
+		return true
+	}
+	if tx.cold.scopedDataRLSBypass[name] > 0 {
+		return true
+	}
+	return false
+}
+
+func (tx *Transaction) ensureCollectionWithModeLocked(name string, forRead bool) (*txnCollectionState, error) {
 	if tx.manager != nil && tx.manager.CollectionRLSPolicy(name).Enabled {
-		return nil, ErrRLSMissingPrincipal
+		if !tx.hasRLSBypassLocked(name) {
+			return nil, ErrRLSMissingPrincipal
+		}
 	}
 	if st := tx.lookupColLocked(name); st != nil {
 		if st.stagedDropped {
 			return nil, ErrCollectionNotFound
 		}
+		if tx.manager != nil && !tx.hasRLSBypassLocked(name) && (st.meta.RequiresRLS || tx.manager.collectionRequiresUnavailableRLS(st.meta)) {
+			return nil, ErrRLSMissingPrincipal
+		}
+		if !forRead && st.readOnlySnapOnly {
+			var (
+				col *Collection
+				err error
+			)
+			if tx.commandWALReplay {
+				col, err = tx.manager.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
+				if err == nil && col != nil {
+					col.commandWALReplay = true
+				}
+			} else {
+				col, err = tx.manager.OpenCollectionShared(name)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if tx.manager.nativeJSON != nil {
+				liveRead, liveErr := tx.manager.nativeJSON.captureWithPrivateLease(name, nil)
+				if liveErr != nil {
+					if errors.Is(liveErr, ErrCollectionNotFound) || errors.Is(liveErr, tree.ErrKeyNotFound) {
+						return nil, ErrTxnConflict
+					}
+					return nil, liveErr
+				}
+				liveInc := uint64(0)
+				if liveRead != nil {
+					if liveRead.collection != nil {
+						liveInc = liveRead.collection.incarnation
+					}
+					_ = liveRead.Close()
+				}
+				if liveInc == 0 || st.snapNativeIncarnation == 0 || liveInc != st.snapNativeIncarnation {
+					return nil, ErrTxnConflict
+				}
+				st.nativeIncarnation = liveInc
+			} else {
+				if col.writeDomain == nil || col.writeDomain.dropped.Load() || st.snapLegacyIncarnation == 0 {
+					return nil, ErrTxnConflict
+				}
+				liveSnap := tx.manager.backingDB().AcquireSnapshot()
+				if liveSnap == nil {
+					return nil, backenddb.ErrClosed
+				}
+				liveInc, incErr := loadLegacyCatalogIncarnation(liveSnap, name)
+				_ = liveSnap.Close()
+				if incErr != nil || liveInc == 0 || liveInc != st.snapLegacyIncarnation {
+					return nil, ErrTxnConflict
+				}
+				st.legacyDomain = col.writeDomain
+			}
+			st.col = col
+			st.readOnlySnapOnly = false
+		}
 		return st, nil
 	}
-	col, err := tx.manager.OpenCollectionShared(name)
-	if err != nil {
-		return nil, err
-	}
 	var (
-		view              *CollectionReadView
-		nativeIncarnation uint64
-		nativeDocGen      uint64
-		legacyDomain      *collectionWriteDomain
+		col              *Collection
+		err              error
+		readOnlySnapOnly bool
 	)
-	if tx.manager.nativeJSON != nil {
-		view, err = col.openNativeReadViewFromCapturePooled(tx.nativeCapture)
-		if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+	if tx.commandWALReplay {
+		col, err = tx.manager.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
+		if err == nil && col != nil {
+			col.commandWALReplay = true
+		}
+	} else {
+		col, err = tx.manager.OpenCollectionShared(name)
+	}
+	if err != nil {
+		if !forRead || tx.commandWALReplay || tx.opts.Isolation == IsolationReadCommitted ||
+			(!errors.Is(err, ErrCollectionNotFound) && !errors.Is(err, tree.ErrKeyNotFound)) {
 			return nil, err
 		}
-		if errors.Is(err, tree.ErrKeyNotFound) {
-			view = nil
-		} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
-			nativeIncarnation = view.nativeRead.collection.incarnation
-			nativeDocGen = view.nativeRead.collection.documentGeneration
+		readOnlySnapOnly = true
+		err = nil
+	}
+	var (
+		view                   *CollectionReadView
+		nativeIncarnation      uint64
+		snapNativeIncarnation  uint64
+		nativeDocGen           uint64
+		nativeSchemaHash       [32]byte
+		nativeSchemaHashValid  bool
+		legacyPrimaryRoot      uint64
+		legacyCatalog          *collectionCatalog
+		legacyCatalogBaseline  bool
+		legacyCatalogHash      [32]byte
+		legacyCatalogHashValid bool
+		snapLegacyIncarnation  uint64
+		legacyDomain           *collectionWriteDomain
+		existedInSnap          bool
+	)
+	if tx.manager.nativeJSON != nil {
+		if readOnlySnapOnly {
+			if tx.nativeCapture == nil {
+				return nil, ErrCollectionNotFound
+			}
+			v, rErr := tx.manager.nativeJSON.openNativeReadViewFromCapturePooled(tx.nativeCapture, name)
+			if rErr != nil {
+				if errors.Is(rErr, tree.ErrKeyNotFound) || errors.Is(rErr, ErrCollectionNotFound) {
+					return nil, ErrCollectionNotFound
+				}
+				return nil, rErr
+			}
+			view = v
+			if view != nil && view.nativeRead != nil && tx.manager.collectionRequiresUnavailableRLS(view.nativeRead.meta) {
+				_ = view.releasePooled()
+				return nil, ErrCollectionNotFound
+			}
+		} else {
+			view, err = col.openNativeReadViewFromCapturePooled(tx.nativeCapture)
+			if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+				return nil, err
+			}
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				view = nil
+			}
+			if view != nil && view.nativeRead != nil && !tx.hasRLSBypassLocked(name) &&
+				(view.nativeRead.meta.RequiresRLS || tx.manager.collectionRequiresUnavailableRLS(view.nativeRead.meta)) {
+				_ = view.releasePooled()
+				return nil, ErrRLSMissingPrincipal
+			}
 		}
-		if nativeIncarnation == 0 {
-			liveRead, liveErr := tx.manager.nativeJSON.Capture(name)
+		if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
+			existedInSnap = true
+			snapNativeIncarnation = view.nativeRead.collection.incarnation
+			nativeIncarnation = snapNativeIncarnation
+			nativeDocGen = view.nativeRead.collection.documentGeneration
+			if view.nativeRead.collection.schema != nil {
+				nativeSchemaHash, err = view.nativeRead.collection.schema.schemaFingerprint()
+				if err != nil {
+					_ = view.releasePooled()
+					return nil, err
+				}
+				nativeSchemaHashValid = true
+			}
+		}
+		if !readOnlySnapOnly && nativeIncarnation == 0 {
+			// Bind live handle identity ONLY for DML commit routing. Do NOT
+			// set existedInSnap or snapNativeIncarnation from the live catalog.
+			liveRead, liveErr := tx.manager.nativeJSON.captureWithPrivateLeaseAndRLS(name, nil, tx.hasRLSBypassLocked(name))
 			if liveErr != nil {
 				if view != nil {
 					_ = view.releasePooled()
@@ -9671,16 +10647,57 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 				return nil, ErrTxnConflict
 			}
 		}
+	} else if readOnlySnapOnly {
+		if tx.snap == nil {
+			return nil, ErrCollectionNotFound
+		}
+		catalog, catErr := loadCollectionCatalog(tx.snap, name)
+		if catErr != nil {
+			return nil, catErr
+		}
+		if catalog == nil {
+			return nil, ErrCollectionNotFound
+		}
+		snapLegacyIncarnation, err = loadLegacyCatalogIncarnation(tx.snap, name)
+		if err != nil {
+			return nil, err
+		}
+		if catalog.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(tx.manager.backingDB(), name, snapLegacyIncarnation) || tx.manager.collectionRequiresUnavailableRLS(catalog.meta) {
+			return nil, ErrCollectionNotFound
+		}
+		existedInSnap = true
+		legacyPrimaryRoot = catalog.rootID(catalog.primaryRootName)
+		legacyCatalog = catalog
+		legacyCatalogBaseline = true
+		view = newCollectionReadViewAtSnapshot(&Collection{db: tx.manager.backingDB(), name: name, manager: tx.manager}, tx.snap, catalog, false, mappedresource.ScopeCollectionReadView)
 	} else {
 		legacyDomain = col.writeDomain
 		if legacyDomain == nil || legacyDomain.dropped.Load() {
 			return nil, ErrTxnConflict
 		}
-		catalog, err := col.catalogForSnapshot(tx.snap)
+		catalog, err := col.catalogForSnapshotRaw(tx.snap)
 		if err != nil {
 			return nil, err
 		}
 		if catalog != nil {
+			allowed, privErr := col.allowsLegacyPrivateStagingCatalog(tx.snap, catalog)
+			if privErr != nil {
+				return nil, privErr
+			}
+			if !allowed {
+				return nil, ErrTxnConflict
+			}
+			if !tx.hasRLSBypassLocked(name) && (catalog.meta.RequiresRLS || tx.manager.collectionRequiresUnavailableRLS(catalog.meta)) {
+				return nil, ErrRLSMissingPrincipal
+			}
+			existedInSnap = true
+			snapLegacyIncarnation, err = loadLegacyCatalogIncarnation(tx.snap, name)
+			if err != nil {
+				return nil, err
+			}
+			legacyPrimaryRoot = catalog.rootID(catalog.primaryRootName)
+			legacyCatalog = catalog
+			legacyCatalogBaseline = true
 			view = newCollectionReadViewAtSnapshot(col, tx.snap, catalog, false, mappedresource.ScopeCollectionReadView)
 		}
 	}
@@ -9722,14 +10739,24 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	st.meta = meta
 	st.origMeta = meta
 	st.nativeIncarnation = nativeIncarnation
+	st.snapNativeIncarnation = snapNativeIncarnation
 	st.nativeDocGen = nativeDocGen
+	st.nativeSchemaHash = nativeSchemaHash
+	st.nativeSchemaHashValid = nativeSchemaHashValid
+	st.legacyPrimaryRoot = legacyPrimaryRoot
+	st.legacyCatalog = legacyCatalog
+	st.legacyCatalogBaseline = legacyCatalogBaseline
+	st.legacyCatalogHash = legacyCatalogHash
+	st.legacyCatalogHashValid = legacyCatalogHashValid
+	st.snapLegacyIncarnation = snapLegacyIncarnation
 	st.snapNonTxnCleanToken = tx.snapNonTxnCleanToken
 	if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
 		st.snapNonTxnDocGen = nativeDocGen
 		st.snapNonTxnDocGenSet = true
 	}
 	st.legacyDomain = legacyDomain
-	st.existedInSnap = true
+	st.existedInSnap = existedInSnap
+	st.readOnlySnapOnly = readOnlySnapOnly
 	tx.setColLocked(name, st)
 	return st, nil
 }
@@ -9780,14 +10807,18 @@ func (tx *Transaction) readFromViewUncachedLocked(st *txnCollectionState, id, ds
 }
 
 func (tx *Transaction) scanViewLocked(st *txnCollectionState, visit func(DocumentRecord) (bool, error)) error {
+	return tx.scanViewAfterLocked(st, nil, visit)
+}
+
+func (tx *Transaction) scanViewAfterLocked(st *txnCollectionState, afterID []byte, visit func(DocumentRecord) (bool, error)) error {
 	if st.stagedCreated || st.stagedDropped || st.view == nil {
 		return nil
 	}
 	if st.view.nativeRead != nil {
-		_, err := st.view.nativeRead.scanDocuments(nil, int(^uint(0)>>1), true, visit)
+		_, err := st.view.nativeRead.scanDocuments(afterID, int(^uint(0)>>1), true, visit)
 		return err
 	}
-	it, err := collectionIteratorAtCatalogRoot(st.view.snapshot, st.view.catalog, st.view.catalog.primaryRootName, nil, nil, false)
+	it, err := collectionIteratorAtCatalogRoot(st.view.snapshot, st.view.catalog, st.view.catalog.primaryRootName, afterID, nil, false)
 	if err != nil {
 		return err
 	}
@@ -9795,6 +10826,9 @@ func (tx *Transaction) scanViewLocked(st *txnCollectionState, visit func(Documen
 		return nil
 	}
 	defer func() { _ = it.Close() }()
+	if len(afterID) > 0 && it.Valid() && bytes.Equal(it.Key(), afterID) {
+		it.Next()
+	}
 	for it.Valid() {
 		id := it.Key()
 		doc := it.Value()
@@ -9880,7 +10914,7 @@ func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id 
 func (tx *Transaction) recordReadWithKeyLocked(st *txnCollectionState, id []byte, key string) {
 	st.ensureReadsMap(4)
 	if _, ok := st.reads[key]; !ok {
-		st.reads[key] = struct{}{}
+		st.recordTrackedRead(key)
 		if len(st.reads) > txnCollectionStatePoolMaxMapLen {
 			st.oversizedMaps |= txnStateOversizedReads
 		}
@@ -10206,7 +11240,7 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 	// once rather than O(keys * shards).
 	var crossScannedMask uint64
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			return true
 		}
 		if !st.hasWrites || st.staged.writesLen() == 0 {
@@ -10244,7 +11278,7 @@ func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable,
 	}
 	wroteCol := false
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			if newSeq > cs.collectionVer[colName] {
 				cs.collectionVer[colName] = newSeq
 			}
@@ -10284,7 +11318,7 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 	cs := tx.getCommitState()
 	var writeShardMask uint64
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			return true
 		}
 		if !st.hasWrites || st.staged.writesLen() == 0 {
@@ -10346,7 +11380,10 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	sort.Strings(colNames)
 
 	if m.nativeJSON != nil {
-		ntx, err := m.nativeJSON.Begin(colNames[0], colNames[1:]...)
+		// Internal read-only conflict validation on already-authorized
+		// transaction collections admits RequiresRLS while keeping public
+		// NativeJSONManager.Begin fail-closed.
+		ntx, err := m.nativeJSON.begin(colNames[0], colNames[1:], false, false, nil, false, true)
 		if err != nil {
 			if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
 				return ErrTxnConflict
@@ -10916,7 +11953,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 
 	validateReads := tx.shouldValidateReadsLocked()
 	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(name, st) {
 			return true
 		}
 		hasWrites := st.hasWrites && st.staged.writesLen() > 0
@@ -11125,7 +12162,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	return prep
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, guards *txnCommitGuards, recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}, forceKeepOldDoc, forceLiveRebaseRead bool, retryForOldDoc, retryPrePubRebase *bool) (bool, error) {
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, guards *txnCommitGuards, recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}, forceKeepOldDoc, forceLiveRebaseRead bool, retryForOldDoc, retryPrePubRebase *bool, swapState *txnSwapCommitState) (bool, error) {
 	if prep == nil {
 		prep = tx.prepareNativeCommitLocked()
 		defer releaseNativeCommitPrep(prep)
@@ -11172,7 +12209,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	)
 	rawOps := prep.hookShardOpsRaw[:0]
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			return true
 		}
 		colRebaseShare := isColRebaseShareEligible(colName, st)
@@ -11406,7 +12443,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	} else if tx.opts.Isolation == IsolationSerializable {
 		var scanConflict error
 		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-			if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.scanned {
+			if tx.isColSkippedForDMLCommitLocked(colName, st) || !st.scanned {
 				return true
 			}
 			if tx.checkCollectionVersionConflictLocked(colName) {
@@ -11456,7 +12493,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if concurrentNative && validateReads {
 		var recheckMask uint64
 		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-			if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			if tx.isColSkippedForDMLCommitLocked(colName, st) {
 				return true
 			}
 			for docKey := range st.reads {
@@ -11475,7 +12512,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			cs.lockShardMask(recheckMask)
 			var recheckErr error
 			tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-				if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+				if tx.isColSkippedForDMLCommitLocked(colName, st) {
 					return true
 				}
 				for docKey := range st.reads {
@@ -11563,7 +12600,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}()
 	var liveCheckErr error
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(colName, st) {
 			return true
 		}
 		bound := prep.hasBoundCol(colName)
@@ -11853,8 +12890,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// 4. Replay pre-sorted net staged writes into NativeJSONTxn without mutating
 	// prep.batches or st.writes across projectedRefusal retries.
 	anyPhysicalMutation := false
+	var swapTxnBatches []commitlog.CollectionTxnBatch
 	var waveRebaseEntries []nativeWaveRebaseEntry
-	allowWaveRebasePlan := concurrentNative && !forceKeepOldDoc && !m.changeStreamEnabled() && !validateOnly && prep.hookRebaseShardMask != 0
+	allowWaveRebasePlan := concurrentNative && swapState == nil && !forceKeepOldDoc && !m.changeStreamEnabled() && !validateOnly && prep.hookRebaseShardMask != 0
 	for i := range prep.batches {
 		b := &prep.batches[i]
 		if len(b.insertIDs) > 0 {
@@ -11939,6 +12977,23 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				return false, err
 			}
 		}
+		if swapState != nil && (len(b.insertIDs) > 0 || len(replaceIDs) > 0 || len(b.deleteIDs) > 0) {
+			puts := make([]commitlog.CollectionDocument, 0, len(b.insertIDs)+len(replaceIDs))
+			for j := range b.insertIDs {
+				puts = append(puts, commitlog.CollectionDocument{ID: b.insertIDs[j], Document: b.insertDocs[j]})
+			}
+			for j := range replaceIDs {
+				puts = append(puts, commitlog.CollectionDocument{ID: replaceIDs[j], Document: replaceDocs[j]})
+			}
+			if len(puts) > 1 {
+				sort.Slice(puts, func(a, c int) bool { return bytes.Compare(puts[a].ID, puts[c].ID) < 0 })
+			}
+			swapTxnBatches = append(swapTxnBatches, commitlog.CollectionTxnBatch{
+				Collection: b.colName,
+				Puts:       puts,
+				Deletes:    b.deleteIDs,
+			})
+		}
 	}
 
 	if ctx != nil {
@@ -11947,6 +13002,20 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	if !anyPhysicalMutation {
+		if swapState != nil {
+			swapRes, swapErr := tx.manager.swapCollectionsWithCommandWALIntentAndExpectations(swapState.swaps, nil, swapState.expectations, nil, swapState.readExpectations)
+			swapState.result = swapRes
+			if swapErr == nil || swapRes.Published || swapRes.Ambiguous {
+				tx.addRebaseCommitStats(fastPathCount, rebasedCount)
+				if guards != nil && recorded != nil && !prep.hookRecorded {
+					prep.hookRecorded = true
+					newSeq := tx.manager.txnSeq.Add(1)
+					tx.recordCommittedKeysLocked(newSeq)
+					*recorded = true
+				}
+			}
+			return swapErr == nil, swapErr
+		}
 		if !validateOnly {
 			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		}
@@ -11964,6 +13033,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if tx.cold != nil && tx.cold.beforeNativeCommit != nil {
 		tx.cold.beforeNativeCommit()
 	}
+
+	// Acquire changeStreamCommitMu BEFORE nativeCreateMu -> m.nativeJSON.mu to
+	// match DropCollection / RenameCollection lock ordering and avoid ABBA deadlocks.
 	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
 	prep.hookCSActive = true
 	prep.hookCSCaptured = csCaptured
@@ -11978,8 +13050,68 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		*retryForOldDoc = true
 		return false, nil
 	}
+
+	var (
+		nativeSwapCoord   *collectionDBSchemaCoordinators
+		nativeSwapLocked  bool
+		swapInstalled     []CollectionSwapInstalledState
+		swapInputs        []nativeCatalogSwapInput
+		swapPubResult     backenddb.NativePublicationResult
+		rollbackBackupRLS func()
+	)
+	unlockNativeSwap := func() {
+		if nativeSwapLocked {
+			nativeSwapLocked = false
+			m.nativeJSON.mu.Unlock()
+			nativeSwapCoord.nativeCreateMu.Unlock()
+		}
+	}
+	defer unlockNativeSwap()
+	if swapState != nil {
+		nativeSwapCoord = collectionDBSchemaCoordinatorForDB(m.nativeJSON.db)
+		if nativeSwapCoord == nil {
+			return false, backenddb.ErrClosed
+		}
+		nativeSwapCoord.nativeCreateMu.Lock()
+		m.nativeJSON.mu.Lock()
+		nativeSwapLocked = true
+	}
 	defer prep.unlockSeqFence()
-	if concurrentNative {
+	if swapState != nil {
+		prep.hookWantBeforeDur = false
+		ntx.commitHooks = prep
+		var readOnlyExps []txnCollectionFreshnessExpectation
+		if len(swapState.readExpectations) > 0 {
+			writtenSet := make(map[string]struct{}, len(swapTxnBatches))
+			for _, b := range swapTxnBatches {
+				writtenSet[b.Collection] = struct{}{}
+			}
+			for _, re := range swapState.readExpectations {
+				if _, written := writtenSet[re.name]; !written || !re.identityOnly {
+					readOnlyExps = append(readOnlyExps, re)
+				}
+			}
+		}
+		if !tx.commandWALReplay {
+			var rlsErr error
+			swapState.swaps, rlsErr = prepareSwapSpecsForReplacementRLS(tx.manager, swapState.swaps)
+			if rlsErr != nil {
+				return false, rlsErr
+			}
+		}
+		ntx.swapPlan = &nativeCatalogSwapPlan{
+			swaps:             swapState.swaps,
+			expectations:      swapState.expectations,
+			readExpectations:  readOnlyExps,
+			txnBatches:        swapTxnBatches,
+			owner:             tx.manager,
+			backupRLSPolicies: captureSwapBackupRLSPolicies(tx.manager, swapState.swaps),
+			rollbackBackupRLS: &rollbackBackupRLS,
+			installed:         &swapInstalled,
+			inputs:            &swapInputs,
+			pubResult:         &swapPubResult,
+		}
+	} else if concurrentNative {
 		if prep.beforeLogicalInstallFn == nil {
 			prep.beforeLogicalInstallFn = prep.beforeLogicalInstallHook
 			prep.afterLogicalInstallFn = prep.afterLogicalInstallHook
@@ -12021,6 +13153,92 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	prep.unlockSeqFence()
 	guards.syncCommitMuFromPrep(prep)
+	if swapState != nil {
+		outcome := classifyNativeSwapWriteOutcome(swapPubResult, err)
+		if err == nil {
+			if hookRes, hookErr, fired := runTestSwapAfterPublishErrHook(true, swapState.swaps); fired && hookErr != nil {
+				outcome = hookRes
+				err = hookErr
+			}
+		}
+		if err == nil || outcome.Published || outcome.Ambiguous || backenddb.CommitPublicationAccepted(err) {
+			m.attachSwapBackupPrivateStagingLeases(swapState.swaps, swapInstalled)
+		}
+		outcome.Installed = swapInstalled
+		swapState.result = outcome
+		allSwapNames := swapCollectionAllNames(swapState.swaps)
+		needDetachFence := err == nil || outcome.Published || outcome.Ambiguous
+		if !needDetachFence && rollbackBackupRLS != nil {
+			rollbackBackupRLS()
+		}
+		if err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err) {
+			for i, spec := range swapState.swaps {
+				clearInc := spec.ClearReplacementRLSIncarnation
+				if clearInc == 0 && i < len(swapInstalled) {
+					clearInc = swapInstalled[i].installedIncarnation()
+				}
+				if clearInc != 0 {
+					invalidateHistory := spec.ReplacementLease == nil
+					m.restoreSwapBackupRLSPolicyByIncarnationWithHistory(spec.Replacement, clearInc, invalidateHistory)
+					restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.rawBackendDB(), spec.Replacement, clearInc, invalidateHistory)
+				}
+				if spec.ReplacementLease != nil {
+					spec.ReplacementLease.consumeOnSwapPublication()
+				}
+			}
+		}
+		mustRecord := err == nil || outcome.Published || outcome.Ambiguous || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
+		if mustRecord {
+			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
+			if csCaptured && (err == nil || outcome.Published) {
+				tx.emitSwapAndDocChangeStreamEventsLocked(swapState.swaps, swapInstalled, attemptRebaseUpdates)
+			}
+		}
+		if needDetachFence {
+			m.nativeJSON.invalidateNativeSwapCaches(swapInputs, allSwapNames)
+		}
+		// Release m.nativeJSON.mu -> nativeCreateMu -> changeStreamCommitMu
+		// BEFORE detachSwapBackgroundCompactionWithSchemaFence takes schemaMu.
+		unlockNativeSwap()
+		prep.exitCS()
+		var detachedWorkers []*BackgroundColumnCompactionController
+		if needDetachFence {
+			detachedWorkers = detachSwapBackgroundCompactionWithSchemaFence(m.nativeJSON.db, allSwapNames)
+		}
+		for _, w := range detachedWorkers {
+			w.Stop()
+		}
+		if guards != nil && recorded != nil {
+			if mustRecord && !prep.hookRecorded {
+				prep.hookRecorded = true
+				newSeq := tx.manager.txnSeq.Add(1)
+				tx.recordCommittedKeysLocked(newSeq)
+			}
+			if err == nil {
+				guards.unlockCommitMu()
+			}
+		}
+		if recorded != nil && prep.hookRecorded {
+			*recorded = true
+		}
+		if err != nil {
+			if outcome.Published || outcome.Ambiguous || errors.Is(err, ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(err) || prep.hookLogicalInstalled {
+				return false, err
+			}
+			if !swapPubResult.Assigned && !swapPubResult.LogicalInstalled && !swapPubResult.Uncertain && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
+				swapState.retrySync = true
+				return false, err
+			}
+			if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, ErrCollectionNotFound) {
+				return false, ErrTxnConflict
+			}
+			if projected != nil && projectedRefusal != nil {
+				*projected = projectedRefusal
+			}
+			return false, err
+		}
+		return true, nil
+	}
 	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
 	if mustRecord {
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
@@ -12073,43 +13291,198 @@ type txnLegacyCollectionCommit struct {
 	endIndex      int
 }
 
-func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool) (bool, error) {
+func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool, swapState *txnSwapCommitState) (bool, error) {
 	tx.clearNoopRebaseKeysLocked()
 	var published bool
-	err := tx.commitLegacyInnerLocked(ctx, replayIntent, validateOnly, &published)
+	err := tx.commitLegacyInnerLocked(ctx, replayIntent, validateOnly, &published, swapState)
 	return published, err
 }
 
-func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool, legacyPublished *bool) error {
+func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool, legacyPublished *bool, swapState *txnSwapCommitState) error {
 	m := tx.manager
+	var (
+		swapAllNames        []string
+		swapAllSet          map[string]struct{}
+		swapCoordsByName    map[string]*collectionSchemaCoordinator
+		swapDomainsByName   map[string][]*collectionWriteDomain
+		swapDetachedBufs    []legacyDetachedSwapBuf
+		swapDetachedWorkers []*BackgroundColumnCompactionController
+		swapRetirePending   bool
+	)
+	if swapState != nil {
+		swapAllNames = swapCollectionAllNames(swapState.swaps)
+		swapAllSet = make(map[string]struct{}, len(swapAllNames))
+		for _, name := range swapAllNames {
+			swapAllSet[name] = struct{}{}
+		}
+		swapCoordsByName = make(map[string]*collectionSchemaCoordinator, len(swapAllNames))
+		swapDomainsByName = make(map[string][]*collectionWriteDomain, len(swapAllNames))
+	}
+
 	// Collect touched collections in deterministic sorted order.
+	// Read-only swap participants (e.g., a replacement that was only read in tx)
+	// are excluded from the separate DML lock/commit list because their read
+	// expectations are validated under the swap locks; buffered writes to any
+	// non-excluded swap participant remain rejected with ErrTxnConflict.
 	allNames := make([]string, 0, tx.colCountLocked())
+	var swapWriteClash bool
 	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+		if tx.isColSkippedForDMLCommitLocked(name, st) {
 			return true
+		}
+		if swapState != nil {
+			if _, clash := swapAllSet[name]; clash {
+				if st != nil && st.hasWrites {
+					swapWriteClash = true
+					return false
+				}
+				return true
+			}
 		}
 		allNames = append(allNames, name)
 		return true
 	})
+	if swapWriteClash {
+		return ErrTxnConflict
+	}
 	sort.Strings(allNames)
+	// Deferred BEFORE schemaUnlocks/mutationUnlocks/unlockDomains so LIFO
+	// executes finishRetireLegacySwappedCollections strictly AFTER every lock
+	// is released.
+	defer func() {
+		if swapRetirePending {
+			m.finishRetireLegacySwappedCollections(swapAllNames, swapDomainsByName, swapDetachedBufs, swapDetachedWorkers)
+		}
+	}()
 
-	// Acquire per-collection schema read locks and mutation locks in
-	// deterministic sorted order (matching createIndexOnce's schemaMu ->
-	// mutationMu -> domain.mu hierarchy) so concurrent schema mutations such
-	// as CreateIndex cannot race with catalog capture and root publication.
-	schemaUnlocks := make([]func(), 0, len(allNames))
+	// Acquire per-collection schema locks in deterministic sorted order across
+	// both swap names (exclusive Lock) and DML-only collections (shared RLock),
+	// matching createIndexOnce's schemaMu -> mutationMu -> domain.mu hierarchy.
+	schemaUnlocks := make([]func(), 0, len(allNames)+len(swapAllNames))
 	defer func() {
 		for i := len(schemaUnlocks) - 1; i >= 0; i-- {
 			schemaUnlocks[i]()
 		}
 	}()
-	for _, name := range allNames {
-		st := tx.lookupColLocked(name)
-		domain := st.legacyDomain
-		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
-			return ErrTxnConflict
+	if swapState == nil {
+		for _, name := range allNames {
+			st := tx.lookupColLocked(name)
+			domain := st.legacyDomain
+			if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+				return ErrTxnConflict
+			}
+			schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaRead())
 		}
-		schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaRead())
+	} else {
+		lockNames := make([]string, 0, len(allNames)+len(swapAllNames))
+		lockNames = append(lockNames, allNames...)
+		lockNames = append(lockNames, swapAllNames...)
+		sort.Strings(lockNames)
+		seenWriteCoords := make(map[*collectionSchemaCoordinator]struct{}, len(swapAllNames))
+		for _, name := range lockNames {
+			if _, isSwap := swapAllSet[name]; isSwap {
+				coord := collectionSchemaCoordinatorForDBCollection(m.db, name)
+				swapCoordsByName[name] = coord
+				if replayIntent == nil && coord != nil {
+					if _, dup := seenWriteCoords[coord]; !dup {
+						seenWriteCoords[coord] = struct{}{}
+						c := coord
+						c.schemaMu.Lock()
+						schemaUnlocks = append(schemaUnlocks, func() { c.schemaMu.Unlock() })
+					}
+				}
+				continue
+			}
+			st := tx.lookupColLocked(name)
+			domain := st.legacyDomain
+			if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+				return ErrTxnConflict
+			}
+			schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaRead())
+		}
+		// Pre-flight swap freshness & catalog validation before flushing domains.
+		for i, spec := range swapState.swaps {
+			if i < len(swapState.expectations) && swapState.expectations[i].active {
+				if err := swapState.expectations[i].checkLegacyDomain(m, spec.Target); err != nil {
+					return err
+				}
+				if err := swapState.expectations[i].checkColVerConflict(); err != nil {
+					return err
+				}
+			}
+		}
+		preSnap := m.db.AcquireSnapshot()
+		if preSnap == nil {
+			return backenddb.ErrClosed
+		}
+		for i, spec := range swapState.swaps {
+			preTarget, err := loadCollectionCatalog(preSnap, spec.Target)
+			if err != nil {
+				_ = preSnap.Close()
+				return err
+			}
+			preRepl, err := loadCollectionCatalog(preSnap, spec.Replacement)
+			if err != nil {
+				_ = preSnap.Close()
+				return err
+			}
+			var preBak *collectionCatalog
+			if spec.Backup != "" {
+				preBak, err = loadCollectionCatalog(preSnap, spec.Backup)
+				if err != nil {
+					_ = preSnap.Close()
+					return err
+				}
+			}
+			if preTarget == nil || preRepl == nil {
+				_ = preSnap.Close()
+				if replayIntent != nil {
+					if err := m.withCommandWALPublishCoordinatorForIntent(replayIntent, func() error {
+						return m.db.PublishStagedCommandWALNoop(replayIntent, false)
+					}); err != nil {
+						return err
+					}
+					swapState.result = SwapCollectionsResult{Published: true}
+					*legacyPublished = true
+					return nil
+				}
+				if preTarget == nil && i < len(swapState.expectations) && swapState.expectations[i].active {
+					return ErrTxnConflict
+				}
+				return ErrCollectionNotFound
+			}
+			if i < len(swapState.expectations) && swapState.expectations[i].active {
+				if err := swapState.expectations[i].checkLegacyIncarnation(preSnap, spec.Target); err != nil {
+					_ = preSnap.Close()
+					return err
+				}
+			}
+			if err := validateRenameCollectionMeta(spec.Target, preTarget.meta); err != nil {
+				_ = preSnap.Close()
+				return err
+			}
+			if err := validateRenameCollectionMeta(spec.Replacement, preRepl.meta); err != nil {
+				_ = preSnap.Close()
+				return err
+			}
+			if preBak != nil {
+				_ = preSnap.Close()
+				return ErrCollectionExists
+			}
+		}
+		_ = preSnap.Close()
+
+		if replayIntent == nil {
+			for _, name := range swapAllNames {
+				domains := collectRetiringDomainsForCollection(m, swapCoordsByName[name], name)
+				swapDomainsByName[name] = domains
+				for _, domain := range domains {
+					if err := flushCollectionWriteDomain(m.db, domain); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	}
 
 	mutationUnlocks := make([]collectionMutationUnlock, 0, len(allNames))
@@ -12542,7 +13915,69 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		return nil
 	}
 
-	if len(allOrdered) == 0 {
+	var (
+		swapEntryMap           map[string]systemTargetEntry
+		swapLoaded             []legacySwapLoaded
+		swapInstalled          []CollectionSwapInstalledState
+		capturedBackupPolicies []RLSPolicy
+		rollbackBackupRLS      = func() {}
+	)
+	if swapState != nil {
+		var readOnlyExps []txnCollectionFreshnessExpectation
+		if len(swapState.readExpectations) > 0 {
+			writtenSet := make(map[string]struct{}, len(commits))
+			for _, c := range commits {
+				writtenSet[c.col.name] = struct{}{}
+			}
+			for _, re := range swapState.readExpectations {
+				if _, written := writtenSet[re.name]; !written || !re.identityOnly {
+					readOnlyExps = append(readOnlyExps, re)
+				}
+			}
+		}
+		if replayIntent == nil {
+			var rlsErr error
+			swapState.swaps, rlsErr = prepareSwapSpecsForReplacementRLS(m, swapState.swaps)
+			if rlsErr != nil {
+				return rlsErr
+			}
+			capturedBackupPolicies = captureSwapBackupRLSPolicies(m, swapState.swaps)
+		}
+		var swapNoop bool
+		var swapErr error
+		swapEntryMap, swapLoaded, swapInstalled, swapNoop, swapErr = loadAndBuildLegacySwapEntries(
+			m,
+			liveSnap,
+			swapState.swaps,
+			swapState.expectations,
+			nil,
+			readOnlyExps,
+			capturedBackupPolicies,
+			replayIntent != nil,
+		)
+		if swapErr != nil {
+			return swapErr
+		}
+		if swapNoop {
+			if err := m.withCommandWALPublishCoordinatorForIntent(replayIntent, func() error {
+				return m.db.PublishStagedCommandWALNoop(replayIntent, false)
+			}); err != nil {
+				return err
+			}
+			swapState.result = SwapCollectionsResult{Published: true}
+			*legacyPublished = true
+			return nil
+		}
+		if replayIntent == nil {
+			defer func() {
+				if !swapState.result.Published && !swapState.result.Ambiguous {
+					rollbackBackupRLS()
+				}
+			}()
+		}
+	}
+
+	if len(allOrdered) == 0 && swapState == nil {
 		*legacyPublished = false
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		if replayIntent != nil {
@@ -12575,6 +14010,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		newRootIDs    []uint64
 		publishErr    error
 		published     bool
+		swapOutcome   SwapCollectionsResult
 	)
 	defer func() {
 		for i, coord := range countCoords {
@@ -12615,23 +14051,71 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				preCommitSeq = state.CommitSeq
 			}
 		}
-		return buildSystemDeltaIterator(updates)
+		if swapState == nil {
+			return buildSystemDeltaIterator(updates)
+		}
+		finalSwapMap, incErr := finalizeLegacySwapBackupIncarnations(m.db, swapEntryMap, swapLoaded, swapInstalled)
+		if incErr != nil {
+			return nil, incErr
+		}
+		if replayIntent == nil {
+			rollbackBackupRLS()
+			rollbackBackupRLS = bindSwapBackupRLSPoliciesWithCaptured(m, swapState.swaps, swapInstalled, capturedBackupPolicies)
+		}
+		merged := make(map[string]systemTargetEntry, len(finalSwapMap)+len(updates))
+		for k, entry := range finalSwapMap {
+			merged[k] = entry
+		}
+		for k, v := range updates {
+			merged[k] = systemTargetEntry{
+				key:   []byte(k),
+				value: v,
+				flags: node.FlagInline,
+			}
+		}
+		entries := make([]systemTargetEntry, 0, len(merged))
+		for _, entry := range merged {
+			entries = append(entries, entry)
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return bytes.Compare(entries[i].key, entries[j].key) < 0
+		})
+		return &systemTargetIterator{entries: entries}, nil
 	}
 	if m.db.CommandWALEnabled() || replayIntent != nil {
 		intent = replayIntent
 		if intent == nil {
-			payload, err := commitlog.EncodeCollectionTxnBatchPayload(txnBatches)
-			if err != nil {
-				return err
-			}
-			intent, err = m.db.NewTrustedCommandWALIntent(
-				commitlog.CommandKindCollectionTxnBatch,
-				commitlog.CommandScopeCollection,
-				commitlog.PayloadFormatCollectionTxnBatchV1,
-				payload,
-			)
-			if err != nil {
-				return err
+			if swapState != nil {
+				payload, err := commitlog.EncodeCatalogSwapCollectionsWithTxnPayload(
+					swapSpecsToCommandWALEntriesWithPolicies(swapState.swaps, capturedBackupPolicies),
+					txnBatches,
+				)
+				if err != nil {
+					return err
+				}
+				intent, err = m.db.NewTrustedCommandWALIntent(
+					commitlog.CommandKindCatalogSwapCollections,
+					commitlog.CommandScopeCatalog,
+					commitlog.PayloadFormatCatalogSwapCollectionsV1,
+					payload,
+				)
+				if err != nil {
+					return err
+				}
+			} else {
+				payload, err := commitlog.EncodeCollectionTxnBatchPayload(txnBatches)
+				if err != nil {
+					return err
+				}
+				intent, err = m.db.NewTrustedCommandWALIntent(
+					commitlog.CommandKindCollectionTxnBatch,
+					commitlog.CommandScopeCollection,
+					commitlog.PayloadFormatCollectionTxnBatchV1,
+					payload,
+				)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -12642,7 +14126,33 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			csCaptured, csExclusive = m.enterChangeStreamCommit()
 			defer m.exitChangeStreamCommit(csExclusive)
 		}
-		if intent != nil {
+		if len(allOrdered) == 0 && swapState != nil {
+			if intent != nil {
+				publishErr = retryOrderedRootPublishConflict(func() error {
+					return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+						var pubErr error
+						newSystemRoot, newRootIDs, pubErr = m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+							nil,
+							nil,
+							intent,
+							func(_ backenddb.CommandWALPublishContext, rIDs []uint64) (iterator.UnsafeIterator, error) {
+								return buildSystemDelta(rIDs)
+							},
+						)
+						return pubErr
+					})
+				})
+			} else {
+				publishErr = retryOrderedRootPublishConflict(func() error {
+					var pubErr error
+					newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(
+						nil,
+						buildSystemDelta,
+					)
+					return pubErr
+				})
+			}
+		} else if intent != nil {
 			publishErr = retryOrderedRootPublishConflict(func() error {
 				return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
 					var pubErr error
@@ -12664,13 +14174,56 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				return pubErr
 			})
 		}
-		if replayIntent == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+		if swapState != nil {
+			if publishErr == nil {
+				swapOutcome.Published = true
+				if replayIntent == nil {
+					if hookRes, hookErr, fired := runTestSwapAfterPublishErrHook(false, swapState.swaps); fired && hookErr != nil {
+						swapOutcome = hookRes
+						publishErr = hookErr
+					}
+				}
+			} else if backenddb.CommitPublicationAccepted(publishErr) {
+				swapOutcome.Published = true
+			} else if errors.Is(publishErr, ErrCommitAmbiguous) {
+				swapOutcome.Ambiguous = true
+			}
+			if replayIntent == nil && (publishErr == nil || swapOutcome.Published || swapOutcome.Ambiguous) {
+				m.attachSwapBackupPrivateStagingLeases(swapState.swaps, swapInstalled)
+			}
+			swapOutcome.Installed = swapInstalled
+			swapState.result = swapOutcome
+			if replayIntent == nil && (publishErr == nil || swapOutcome.Published) {
+				for i, spec := range swapState.swaps {
+					clearInc := spec.ClearReplacementRLSIncarnation
+					if clearInc == 0 && i < len(swapInstalled) {
+						clearInc = swapInstalled[i].installedIncarnation()
+					}
+					if clearInc != 0 {
+						invalidateHistory := spec.ReplacementLease == nil
+						m.restoreSwapBackupRLSPolicyByIncarnationWithHistory(spec.Replacement, clearInc, invalidateHistory)
+						restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.rawBackendDB(), spec.Replacement, clearInc, invalidateHistory)
+					}
+					if spec.ReplacementLease != nil {
+						spec.ReplacementLease.consumeOnSwapPublication()
+					}
+				}
+			}
+			if replayIntent == nil && (publishErr == nil || swapOutcome.Published) && csCaptured {
+				tx.emitSwapAndDocChangeStreamEventsLocked(swapState.swaps, swapInstalled, legacyRebaseOutcomes)
+			}
+		} else if replayIntent == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
 			tx.emitChangeStreamEventsLocked(legacyRebaseOutcomes)
 		}
 	}()
+	if swapState != nil && (publishErr == nil || swapOutcome.Published || swapOutcome.Ambiguous) {
+		swapDetachedBufs, swapDetachedWorkers = m.retireLegacySwappedCollectionsLocked(swapAllNames, swapLoaded, swapCoordsByName, swapDomainsByName)
+		swapRetirePending = true
+	}
 	if publishErr != nil {
 		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
 			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
+			tx.recordCommittedKeysLocked(m.txnSeq.Add(1))
 		}
 		return publishErr
 	}
@@ -12826,86 +14379,152 @@ func retryOrderedRootPublishConflict(fn func() error) error {
 	return err
 }
 
-func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
-	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() || tx.colCountLocked() == 0 {
-		return
+func (tx *Transaction) buildChangeStreamDraftsLocked(colName string, rebaseOutcomes map[txnKeyID]txnRebaseOutcome) []changeEventDraft {
+	st := tx.lookupColLocked(colName)
+	if st == nil || !st.hasWrites || st.staged.writesLen() == 0 || st.meta.PrivateStaging || st.col.isPrivateStagingHandle() {
+		return nil
+	}
+	sortedItems, _ := st.staged.appendSortedWriteItems(nil)
+	format := st.meta.Options.DocumentFormat
+	if format == "" {
+		format = DocumentFormatJSON
+	}
+	reqRLS := st.meta.RequiresRLS || (st.col != nil && st.col.currentMeta().RequiresRLS)
+	drafts := make([]changeEventDraft, 0, len(sortedItems))
+	for _, it := range sortedItems {
+		ei := int(it.idx)
+		e := &st.staged.entries[ei]
+		k := st.staged.keyString(ei)
+		w := e.write
+		existed := e.baseline.existed
+		if out, hasOutcome := rebaseOutcomes[txnKeyID{collection: colName, docID: k}]; hasOutcome {
+			if !out.changed {
+				continue
+			}
+			w.document = out.doc
+			if len(out.oldDoc) > 0 {
+				w.priorDocument = out.oldDoc
+			}
+			existed = true
+		} else if w.noopRebase {
+			continue
+		}
+		switch w.op {
+		case txnOpPut:
+			op := ChangeOpInsert
+			var priorDoc []byte
+			if existed {
+				if w.changeOp == txnChangeOpUpdate {
+					op = ChangeOpUpdate
+					priorDoc = w.priorDocument
+				} else {
+					op = ChangeOpReplace
+				}
+			}
+			drafts = append(drafts, changeEventDraft{
+				op:             op,
+				collection:     colName,
+				docID:          w.docID,
+				fullDocument:   w.document,
+				priorDocument:  priorDoc,
+				documentFormat: format,
+				requiresRLS:    reqRLS,
+			})
+		case txnOpDelete:
+			if existed {
+				priorDoc := w.priorDocument
+				if len(priorDoc) == 0 {
+					priorDoc = e.baseline.doc
+				}
+				drafts = append(drafts, changeEventDraft{
+					op:             ChangeOpDelete,
+					collection:     colName,
+					docID:          w.docID,
+					priorDocument:  priorDoc,
+					documentFormat: format,
+					requiresRLS:    reqRLS,
+				})
+			}
+		}
+	}
+	return drafts
+}
+
+func (tx *Transaction) collectChangeStreamDraftsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) []changeEventDraft {
+	if tx == nil || tx.colCountLocked() == 0 {
+		return nil
 	}
 	colNames := make([]string, 0, tx.colCountLocked())
 	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
-		if st != nil && st.hasWrites && st.staged.writesLen() > 0 {
+		if st != nil && !tx.isColSkippedForDMLCommitLocked(name, st) && st.hasWrites && st.staged.writesLen() > 0 {
 			colNames = append(colNames, name)
 		}
 		return true
 	})
 	if len(colNames) == 0 {
-		return
+		return nil
 	}
 	sort.Strings(colNames)
 	var drafts []changeEventDraft
 	for _, colName := range colNames {
-		st := tx.lookupColLocked(colName)
-		sortedItems, _ := st.staged.appendSortedWriteItems(nil)
-		format := st.meta.Options.DocumentFormat
-		if format == "" {
-			format = DocumentFormatJSON
-		}
-		for _, it := range sortedItems {
-			ei := int(it.idx)
-			e := &st.staged.entries[ei]
-			k := st.staged.keyString(ei)
-			w := e.write
-			existed := e.baseline.existed
-			if out, hasOutcome := rebaseOutcomes[txnKeyID{collection: colName, docID: k}]; hasOutcome {
-				if !out.changed {
-					continue
-				}
-				w.document = out.doc
-				if len(out.oldDoc) > 0 {
-					w.priorDocument = out.oldDoc
-				}
-				existed = true
-			} else if w.noopRebase {
-				continue
-			}
-			switch w.op {
-			case txnOpPut:
-				op := ChangeOpInsert
-				var priorDoc []byte
-				if existed {
-					if w.changeOp == txnChangeOpUpdate {
-						op = ChangeOpUpdate
-						priorDoc = w.priorDocument
-					} else {
-						op = ChangeOpReplace
-					}
-				}
-				drafts = append(drafts, changeEventDraft{
-					op:             op,
-					collection:     colName,
-					docID:          w.docID,
-					fullDocument:   w.document,
-					priorDocument:  priorDoc,
-					documentFormat: format,
-				})
-			case txnOpDelete:
-				if existed {
-					drafts = append(drafts, changeEventDraft{
-						op:             ChangeOpDelete,
-						collection:     colName,
-						docID:          w.docID,
-						documentFormat: format,
-					})
-				}
-			}
-		}
+		drafts = append(drafts, tx.buildChangeStreamDraftsLocked(colName, rebaseOutcomes)...)
 	}
+	return drafts
+}
+
+func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
+	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() {
+		return
+	}
+	if drafts := tx.collectChangeStreamDraftsLocked(rebaseOutcomes); len(drafts) > 0 {
+		tx.manager.emitChangeEvents(drafts)
+	}
+}
+
+func (tx *Transaction) emitSwapAndDocChangeStreamEventsLocked(swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState, rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
+	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() {
+		return
+	}
+	drafts := buildSwapCollectionChangeEventDrafts(swaps, installed)
+	drafts = append(drafts, tx.collectChangeStreamDraftsLocked(rebaseOutcomes)...)
 	if len(drafts) > 0 {
 		tx.manager.emitChangeEvents(drafts)
 	}
 }
 
+func (tx *Transaction) collectionExistsInSnapshotLocked(collectionName string) (bool, error) {
+	if tx.manager == nil || tx.manager.isClosing() {
+		return false, backenddb.ErrClosed
+	}
+	if tx.manager.nativeJSON != nil {
+		if tx.nativeCapture == nil {
+			return false, nil
+		}
+		read, err := tx.manager.nativeJSON.captureFromSharedCapturePooled(tx.nativeCapture, collectionName)
+		if err != nil {
+			if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		exists := read != nil && read.collection != nil
+		_ = read.releasePooled()
+		return exists, nil
+	}
+	if tx.snap == nil {
+		return false, nil
+	}
+	cat, err := loadCollectionCatalog(tx.snap, collectionName)
+	if err != nil {
+		return false, err
+	}
+	return cat != nil && !cat.meta.PrivateStaging, nil
+}
+
 // CollectionExistsInTx reports whether collectionName currently exists within
-// this transaction's view (accounting for staged CREATE/DROP TABLE DDL).
+// this transaction's snapshot+overlay view (accounting for staged CREATE/DROP
+// TABLE DDL). Collections created concurrently after the transaction's snapshot
+// are not reported as existing.
 func (tx *Transaction) CollectionExistsInTx(collectionName string) (bool, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
@@ -12913,15 +14532,12 @@ func (tx *Transaction) CollectionExistsInTx(collectionName string) (bool, error)
 		return false, ErrTxnClosed
 	}
 	if st := tx.lookupColLocked(collectionName); st != nil {
-		return !st.stagedDropped, nil
+		if st.stagedDropped {
+			return false, nil
+		}
+		return st.stagedCreated || st.existedInSnap, nil
 	}
-	if _, err := tx.manager.OpenCollection(collectionName); err == nil {
-		return true, nil
-	} else if errors.Is(err, ErrCollectionNotFound) {
-		return false, nil
-	} else {
-		return false, err
-	}
+	return tx.collectionExistsInSnapshotLocked(collectionName)
 }
 
 // StageCreateCollection stages a new collection in the transaction's overlay
@@ -12960,6 +14576,7 @@ func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
 		if !st.stagedDropped {
 			return fmt.Errorf("%w: collections: collection %q already exists", ErrCollectionAlreadyExists, meta.Name)
 		}
+		st.lifecycleGen++
 		st.stagedDropped = false
 		st.stagedCreated = true
 		st.schemaAltered = false
@@ -13015,6 +14632,10 @@ func (tx *Transaction) StageDropCollection(name string) error {
 		if st.stagedDropped {
 			return ErrCollectionNotFound
 		}
+		if !st.stagedCreated && !st.existedInSnap {
+			return ErrTxnConflict
+		}
+		st.lifecycleGen++
 		st.stagedDropped = true
 		st.stagedCreated = false
 		st.schemaAltered = false
@@ -13040,12 +14661,93 @@ func (tx *Transaction) StageDropCollection(name string) error {
 			if oErr != nil {
 				return oErr
 			}
+			var (
+				snapInc                uint64
+				nativeDocGen           uint64
+				nativeSchemaHash       [32]byte
+				nativeSchemaHashValid  bool
+				legacyDomain           *collectionWriteDomain
+				legacyPrimaryRoot      uint64
+				legacyCatalog          *collectionCatalog
+				legacyCatalogBaseline  bool
+				legacyCatalogHash      [32]byte
+				legacyCatalogHashValid bool
+				snapLegacyInc          uint64
+			)
+			if tx.manager.nativeJSON != nil {
+				if tx.nativeCapture == nil {
+					return ErrTxnConflict
+				}
+				read, rErr := tx.manager.nativeJSON.captureFromSharedCapturePooled(tx.nativeCapture, name)
+				if rErr != nil {
+					if errors.Is(rErr, ErrCollectionNotFound) || errors.Is(rErr, tree.ErrKeyNotFound) {
+						return ErrTxnConflict
+					}
+					return rErr
+				}
+				if read == nil || read.collection == nil {
+					if read != nil {
+						_ = read.releasePooled()
+					}
+					return ErrTxnConflict
+				}
+				snapInc = read.collection.incarnation
+				nativeDocGen = read.collection.documentGeneration
+				if read.collection.schema != nil {
+					var fpErr error
+					nativeSchemaHash, fpErr = read.collection.schema.schemaFingerprint()
+					if fpErr != nil {
+						_ = read.releasePooled()
+						return fpErr
+					}
+					nativeSchemaHashValid = true
+				}
+				_ = read.releasePooled()
+				if snapInc == 0 {
+					return ErrTxnConflict
+				}
+			} else {
+				if tx.snap == nil {
+					return ErrTxnConflict
+				}
+				legacyDomain = col.writeDomain
+				if legacyDomain == nil || legacyDomain.dropped.Load() {
+					return ErrTxnConflict
+				}
+				cat, cErr := col.catalogForSnapshot(tx.snap)
+				if cErr != nil {
+					return cErr
+				}
+				if cat == nil {
+					return ErrTxnConflict
+				}
+				var incErr error
+				snapLegacyInc, incErr = loadLegacyCatalogIncarnation(tx.snap, name)
+				if incErr != nil {
+					return incErr
+				}
+				legacyPrimaryRoot = cat.rootID(cat.primaryRootName)
+				legacyCatalog = cat
+				legacyCatalogBaseline = true
+			}
 			meta := col.Meta()
 			st := getTxnCollectionState()
 			st.name = name
 			st.col = col
 			st.meta = meta
 			st.origMeta = meta
+			st.nativeIncarnation = snapInc
+			st.snapNativeIncarnation = snapInc
+			st.nativeDocGen = nativeDocGen
+			st.nativeSchemaHash = nativeSchemaHash
+			st.nativeSchemaHashValid = nativeSchemaHashValid
+			st.legacyDomain = legacyDomain
+			st.legacyPrimaryRoot = legacyPrimaryRoot
+			st.legacyCatalog = legacyCatalog
+			st.legacyCatalogBaseline = legacyCatalogBaseline
+			st.legacyCatalogHash = legacyCatalogHash
+			st.legacyCatalogHashValid = legacyCatalogHashValid
+			st.snapLegacyIncarnation = snapLegacyInc
 			st.existedInSnap = true
 			st.stagedDropped = true
 			tx.setColLocked(name, st)
@@ -13053,6 +14755,16 @@ func (tx *Transaction) StageDropCollection(name string) error {
 		}
 		return err
 	}
+	if !st.existedInSnap {
+		if st.view != nil {
+			_ = st.view.releasePooled()
+			st.view = nil
+		}
+		tx.deleteColLocked(name)
+		putTxnCollectionState(st)
+		return ErrTxnConflict
+	}
+	st.lifecycleGen++
 	st.stagedDropped = true
 	st.stagedCreated = false
 	st.schemaAltered = false
@@ -13083,9 +14795,21 @@ func (tx *Transaction) StageIndexMeta(collectionName string, newMeta CollectionM
 	if tx.opts.ReadOnly {
 		return ErrTxnReadOnly
 	}
+	hadPrev := tx.lookupColLocked(collectionName) != nil
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
 		return err
+	}
+	if !st.stagedCreated && !st.existedInSnap {
+		if !hadPrev {
+			if st.view != nil {
+				_ = st.view.releasePooled()
+				st.view = nil
+			}
+			tx.deleteColLocked(collectionName)
+			putTxnCollectionState(st)
+		}
+		return ErrTxnConflict
 	}
 	st.meta = *newMeta.copy()
 	st.indexAltered = true
@@ -13103,9 +14827,21 @@ func (tx *Transaction) StageAlterMeta(collectionName string, newMeta CollectionM
 	if tx.opts.ReadOnly {
 		return ErrTxnReadOnly
 	}
+	hadPrev := tx.lookupColLocked(collectionName) != nil
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
 		return err
+	}
+	if !st.stagedCreated && !st.existedInSnap {
+		if !hadPrev {
+			if st.view != nil {
+				_ = st.view.releasePooled()
+				st.view = nil
+			}
+			tx.deleteColLocked(collectionName)
+			putTxnCollectionState(st)
+		}
+		return ErrTxnConflict
 	}
 	st.meta = *newMeta.copy()
 	st.schemaAltered = true
@@ -13184,6 +14920,40 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 		}); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// StagePatchDocuments stages replacement documents for only the specified IDs
+// in collectionName without disturbing untouched rows (used when ALTER TABLE
+// backfills a subset of existing rows).
+func (tx *Transaction) StagePatchDocuments(collectionName string, docs []DocumentRecord) error {
+	if len(docs) == 0 {
+		return nil
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return ErrTxnReadOnly
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return err
+	}
+	tx.forceFullRefresh = true
+	for _, rec := range docs {
+		if err := tx.captureSnapshotBaselineLocked(st, rec.ID); err != nil {
+			return err
+		}
+		tx.stageWriteLocked(st, txnStagedWrite{
+			op:       txnOpPut,
+			changeOp: txnChangeOpReplace,
+			docID:    tx.cloneDocBytesLocked(rec.ID),
+			document: tx.cloneDocBytesLocked(rec.Document),
+		})
 	}
 	return nil
 }
@@ -13304,6 +15074,14 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 		if liveRead != nil {
 			if liveRead.collection != nil {
 				st.nativeIncarnation = liveRead.collection.incarnation
+				st.snapNativeIncarnation = liveRead.collection.incarnation
+				st.nativeDocGen = liveRead.collection.documentGeneration
+				if liveRead.collection.schema != nil {
+					if fp, fpErr := liveRead.collection.schema.schemaFingerprint(); fpErr == nil {
+						st.nativeSchemaHash = fp
+						st.nativeSchemaHashValid = true
+					}
+				}
 			}
 			_ = liveRead.Close()
 		}
@@ -13316,6 +15094,19 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 			return ErrTxnConflict
 		}
 		st.legacyDomain = domain
+		if liveSnap := tx.manager.db.AcquireSnapshot(); liveSnap != nil {
+			if inc, incErr := loadLegacyCatalogIncarnation(liveSnap, name); incErr == nil && inc != 0 {
+				st.snapLegacyIncarnation = inc
+			}
+			if liveCat, catErr := loadCollectionCatalog(liveSnap, name); catErr == nil && liveCat != nil {
+				st.legacyPrimaryRoot = liveCat.rootID(liveCat.primaryRootName)
+				st.legacyCatalog = liveCat
+				st.legacyCatalogBaseline = true
+				st.legacyCatalogHash = [32]byte{}
+				st.legacyCatalogHashValid = false
+			}
+			_ = liveSnap.Close()
+		}
 	}
 	st.col = col
 	if st.view != nil {
@@ -13326,6 +15117,7 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 	st.stagedCreated = false
 	st.schemaAltered = false
 	st.existedInSnap = false
+	st.boundCreated = true
 	if st.staged.writesLen() > 0 {
 		for i := range st.staged.entries {
 			e := &st.staged.entries[i]
@@ -13348,6 +15140,28 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 	return nil
 }
 
+// PendingWriteCollections returns the sorted names of collections that still
+// have buffered DML writes pending in tx (excluding staged-dropped collections).
+func (tx *Transaction) PendingWriteCollections() []string {
+	if tx == nil {
+		return nil
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return nil
+	}
+	var names []string
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
+		if st != nil && st.hasWrites && !st.stagedDropped {
+			names = append(names, name)
+		}
+		return true
+	})
+	sort.Strings(names)
+	return names
+}
+
 // ClearCollectionForCommit removes collectionName from the transaction's commit
 // set after its staged DDL/DML publication has already been applied atomically.
 func (tx *Transaction) ClearCollectionForCommit(name string) {
@@ -13359,6 +15173,9 @@ func (tx *Transaction) ClearCollectionForCommit(name string) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if st := tx.lookupColLocked(name); st != nil {
+		if st.hasWrites || st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			tx.publishedEarlyWrites = true
+		}
 		if st.view != nil {
 			_ = st.view.releasePooled()
 			st.view = nil
@@ -13385,7 +15202,11 @@ func (tx *Transaction) CheckCollectionUnchanged(name string) error {
 		return nil
 	}
 	if tx.manager.nativeJSON != nil {
-		liveRead, err := tx.manager.nativeJSON.Capture(name)
+		// Use internal catalog capture (allowRequiresRLS=true) for freshness
+		// checks so authorized transactional ALTER on a RequiresRLS collection
+		// compares live incarnation/generation/schema rather than failing closed
+		// with ErrTxnConflict while still preserving private-staging guards.
+		liveRead, err := tx.manager.nativeJSON.captureWithPrivateLease(name, nil)
 		if err != nil {
 			if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
 				return ErrTxnConflict
@@ -13399,15 +15220,789 @@ func (tx *Transaction) CheckCollectionUnchanged(name string) error {
 			}
 			_ = liveRead.Close()
 		}
-		if st.nativeIncarnation != 0 && liveInc != st.nativeIncarnation {
+		if st.snapNativeIncarnation == 0 || liveInc != st.snapNativeIncarnation {
 			return ErrTxnConflict
 		}
 		return nil
 	}
-	if st.legacyDomain != nil {
-		if st.legacyDomain.dropped.Load() || tx.manager.existingWriteDomainForCollection(name) != st.legacyDomain {
+	if st.legacyDomain == nil || (st.snapLegacyIncarnation == 0 && !st.legacyCatalogBaseline) || st.legacyDomain.dropped.Load() || tx.manager.existingWriteDomainForCollection(name) != st.legacyDomain {
+		return ErrTxnConflict
+	}
+	liveSnap := tx.manager.db.AcquireSnapshot()
+	if liveSnap == nil {
+		return backenddb.ErrClosed
+	}
+	defer func() { _ = liveSnap.Close() }()
+	liveInc, err := loadLegacyCatalogIncarnation(liveSnap, name)
+	if err != nil {
+		return err
+	}
+	if st.snapLegacyIncarnation == 0 {
+		if !st.legacyCatalogBaseline || liveInc != 0 {
+			return ErrTxnConflict
+		}
+		return nil
+	}
+	if liveInc == 0 || liveInc != st.snapLegacyIncarnation {
+		return ErrTxnConflict
+	}
+	return nil
+}
+
+func loadLegacyCatalogIncarnation(snap *backenddb.Snapshot, name string) (uint64, error) {
+	if snap == nil || name == "" {
+		return 0, nil
+	}
+	raw, ok, err := getSystemValue(snap, nativeCatalogIncarnationPrefix+name)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+	return nativeCatalogIdentityValue(raw, false)
+}
+
+type txnPointReadExpectation struct {
+	docKey  string
+	baseSeq uint64
+	existed bool
+	doc     []byte
+}
+
+type txnCollectionFreshnessExpectation struct {
+	active                    bool
+	name                      string
+	startSeq                  uint64
+	commitState               *txnCommitShardTable
+	nativeIncarnation         uint64
+	nativeDocGen              uint64
+	trackedReadNativeDocGen   uint64
+	nativeSchemaHash          [32]byte
+	nativeSchemaHashValid     bool
+	viewNativeSchemaHash      [32]byte
+	viewNativeSchemaHashValid bool
+	legacyDomain              *collectionWriteDomain
+	legacyManager             *CollectionManager
+	skipLegacyDomainCheck     bool
+	legacyIncarnation         uint64
+	legacyPrimaryRoot         uint64
+	legacyCatalogBaseline     bool
+	legacyCatalogHash         [32]byte
+	legacyCatalogHashValid    bool
+	identityOnly              bool
+	pointReads                []txnPointReadExpectation
+}
+
+func collectionMetaSchemaFingerprint(meta CollectionMeta) ([32]byte, error) {
+	var zero [32]byte
+	normalized, err := normalizeCollectionMeta(meta)
+	if err != nil {
+		return zero, err
+	}
+	rawMeta, err := json.Marshal(collectionMetaDisk{
+		Version:        encodedCollectionMetaVersion(normalized),
+		Name:           normalized.Name,
+		Options:        normalized.Options,
+		Indexes:        normalized.Indexes,
+		VectorIndexes:  normalized.VectorIndexes,
+		TextIndexes:    normalized.TextIndexes,
+		PrivateStaging: normalized.PrivateStaging,
+		RequiresRLS:    normalized.RequiresRLS,
+	})
+	if err != nil {
+		return zero, err
+	}
+	return sha256.Sum256(rawMeta), nil
+}
+
+func legacyCatalogSchemaFingerprint(cat *collectionCatalog) ([32]byte, error) {
+	var zero [32]byte
+	if cat == nil {
+		return zero, nil
+	}
+	normalized, err := normalizeCollectionMeta(cat.meta)
+	if err != nil {
+		return zero, err
+	}
+	rawMeta, err := json.Marshal(collectionMetaDisk{
+		Version:        encodedCollectionMetaVersion(normalized),
+		Name:           normalized.Name,
+		Options:        normalized.Options,
+		Indexes:        normalized.Indexes,
+		VectorIndexes:  normalized.VectorIndexes,
+		TextIndexes:    normalized.TextIndexes,
+		PrivateStaging: normalized.PrivateStaging,
+		RequiresRLS:    normalized.RequiresRLS,
+	})
+	if err != nil {
+		return zero, err
+	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(rawMeta)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(rawMeta)
+	if len(cat.roots) > 0 {
+		names := make([]string, 0, len(cat.roots))
+		for k := range cat.roots {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(names)))
+		_, _ = h.Write(lenBuf[:])
+		for _, k := range names {
+			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(k)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.Write([]byte(k))
+		}
+	} else {
+		binary.LittleEndian.PutUint64(lenBuf[:], 0)
+		_, _ = h.Write(lenBuf[:])
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+func legacyCatalogSameSchema(a, b *collectionCatalog) (bool, error) {
+	if a == nil || b == nil {
+		return false, nil
+	}
+	fa, err := legacyCatalogSchemaFingerprint(a)
+	if err != nil {
+		return false, err
+	}
+	fb, err := legacyCatalogSchemaFingerprint(b)
+	if err != nil {
+		return false, err
+	}
+	return fa == fb, nil
+}
+
+func legacyCatalogFingerprint(cat *collectionCatalog) ([32]byte, error) {
+	var zero [32]byte
+	if cat == nil {
+		return zero, nil
+	}
+	normalized, err := normalizeCollectionMeta(cat.meta)
+	if err != nil {
+		return zero, err
+	}
+	rawMeta, err := json.Marshal(collectionMetaDisk{
+		Version:        encodedCollectionMetaVersion(normalized),
+		Name:           normalized.Name,
+		Options:        normalized.Options,
+		Indexes:        normalized.Indexes,
+		VectorIndexes:  normalized.VectorIndexes,
+		TextIndexes:    normalized.TextIndexes,
+		PrivateStaging: normalized.PrivateStaging,
+		RequiresRLS:    normalized.RequiresRLS,
+	})
+	if err != nil {
+		return zero, err
+	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(rawMeta)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(rawMeta)
+
+	if len(cat.roots) > 0 {
+		names := make([]string, 0, len(cat.roots))
+		for k := range cat.roots {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(names)))
+		_, _ = h.Write(lenBuf[:])
+		for _, k := range names {
+			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(k)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.Write([]byte(k))
+			binary.LittleEndian.PutUint64(lenBuf[:], cat.roots[k])
+			_, _ = h.Write(lenBuf[:])
+		}
+	} else {
+		binary.LittleEndian.PutUint64(lenBuf[:], 0)
+		_, _ = h.Write(lenBuf[:])
+	}
+
+	if len(cat.rootOverlays) > 0 {
+		names := make([]string, 0, len(cat.rootOverlays))
+		for k := range cat.rootOverlays {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(names)))
+		_, _ = h.Write(lenBuf[:])
+		for _, k := range names {
+			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(k)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.Write([]byte(k))
+			ov := cat.rootOverlays[k]
+			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(ov)))
+			_, _ = h.Write(lenBuf[:])
+			for _, id := range ov {
+				binary.LittleEndian.PutUint64(lenBuf[:], id)
+				_, _ = h.Write(lenBuf[:])
+			}
+		}
+	} else {
+		binary.LittleEndian.PutUint64(lenBuf[:], 0)
+		_, _ = h.Write(lenBuf[:])
+	}
+
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, nil
+}
+
+func (tx *Transaction) captureFreshnessExpectation(name string, identityOnly bool) (txnCollectionFreshnessExpectation, *Collection, error) {
+	return tx.captureFreshnessExpectationForManager(nil, name, identityOnly)
+}
+
+func (tx *Transaction) captureFreshnessExpectationForManager(expectedMgr *CollectionManager, name string, identityOnly bool) (txnCollectionFreshnessExpectation, *Collection, error) {
+	if tx == nil {
+		return txnCollectionFreshnessExpectation{}, nil, ErrTxnClosed
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.captureFreshnessExpectationLocked(expectedMgr, name, identityOnly)
+}
+
+func (tx *Transaction) captureReadDependencyFreshnessExpectationsForManager(expectedMgr *CollectionManager, excludeTargets map[string]struct{}) ([]txnCollectionFreshnessExpectation, error) {
+	if tx == nil {
+		return nil, ErrTxnClosed
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.captureReadDependencyFreshnessExpectationsLocked(expectedMgr, excludeTargets)
+}
+
+func (tx *Transaction) captureReadDependencyFreshnessExpectationsLocked(expectedMgr *CollectionManager, excludeTargets map[string]struct{}) ([]txnCollectionFreshnessExpectation, error) {
+	if tx.closed {
+		return nil, ErrTxnClosed
+	}
+	if tx.manager == nil || tx.manager.isClosing() {
+		return nil, backenddb.ErrClosed
+	}
+	if expectedMgr != nil && !expectedMgr.sameBackingDB(tx.manager) {
+		return nil, fmt.Errorf("%w: transaction belongs to a different database", ErrTxnConflict)
+	}
+	if !tx.shouldValidateReadsLocked() {
+		return nil, nil
+	}
+	var names []string
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
+		if st == nil || st.stagedCreated || st.stagedDropped {
+			return true
+		}
+		if _, excluded := excludeTargets[name]; excluded {
+			return true
+		}
+		if len(st.reads) > 0 || (tx.opts.Isolation == IsolationSerializable && st.scanned) {
+			names = append(names, name)
+		}
+		return true
+	})
+	if len(names) == 0 {
+		return nil, nil
+	}
+	sort.Strings(names)
+	out := make([]txnCollectionFreshnessExpectation, 0, len(names))
+	for _, name := range names {
+		st := tx.lookupColLocked(name)
+		// Validate serializable scans with whole-collection freshness, but use
+		// key-baseline point-read validation for non-scan TrackReadSet reads so
+		// retained read baselines remain enforced across READ COMMITTED snapshot
+		// refreshes and unrelated key writes do not cause false conflicts.
+		identityOnly := !(tx.opts.Isolation == IsolationSerializable && st != nil && st.scanned)
+		exp, _, err := tx.captureFreshnessExpectationLocked(expectedMgr, name, identityOnly)
+		if err != nil {
+			return nil, err
+		}
+		if !exp.active {
+			return nil, ErrTxnConflict
+		}
+		out = append(out, exp)
+	}
+	return out, nil
+}
+
+func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *CollectionManager, name string, identityOnly bool) (txnCollectionFreshnessExpectation, *Collection, error) {
+	if tx.closed {
+		return txnCollectionFreshnessExpectation{}, nil, ErrTxnClosed
+	}
+	if tx.manager == nil || tx.manager.isClosing() {
+		return txnCollectionFreshnessExpectation{}, nil, backenddb.ErrClosed
+	}
+	if expectedMgr != nil && !expectedMgr.sameBackingDB(tx.manager) {
+		return txnCollectionFreshnessExpectation{}, nil, fmt.Errorf("%w: transaction belongs to a different database", ErrTxnConflict)
+	}
+	st := tx.lookupColLocked(name)
+	if st == nil || (!st.existedInSnap && !st.boundCreated) {
+		return txnCollectionFreshnessExpectation{}, nil, nil
+	}
+	if tx.manager.nativeJSON != nil {
+		if st.snapNativeIncarnation == 0 {
+			return txnCollectionFreshnessExpectation{}, nil, nil
+		}
+	} else {
+		if st.legacyDomain == nil || (st.snapLegacyIncarnation == 0 && !st.legacyCatalogBaseline) {
+			return txnCollectionFreshnessExpectation{}, nil, nil
+		}
+	}
+	var (
+		viewSchemaHash      [32]byte
+		viewSchemaHashValid bool
+	)
+	if st.view != nil && st.view.nativeRead != nil && st.view.nativeRead.collection != nil && st.view.nativeRead.collection.schema != nil {
+		var err error
+		viewSchemaHash, err = st.view.nativeRead.collection.schema.schemaFingerprint()
+		if err != nil {
+			return txnCollectionFreshnessExpectation{}, nil, err
+		}
+		viewSchemaHashValid = true
+	}
+	var pointReads []txnPointReadExpectation
+	var keys []string
+	var seen map[string]struct{}
+	addKey := func(docKey string) {
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[docKey]; dup {
+			return
+		}
+		seen[docKey] = struct{}{}
+		keys = append(keys, docKey)
+	}
+	if tx.shouldValidateReadsLocked() {
+		if identityOnly && tx.opts.Isolation == IsolationSerializable && st.scanned {
+			// A serializable scan over the swap target requires whole-collection
+			// freshness even when AllowTargetIdentityOnly is set.
+			identityOnly = false
+		}
+		// Always capture retained TrackReadSet / row-lock baselines even when
+		// Whole-target freshness (!identityOnly) is set: a READ COMMITTED refresh
+		// can advance whole-collection freshness while retaining older
+		// TrackReadSet key baselines that must still be validated at swap time.
+		for docKey := range st.reads {
+			addKey(docKey)
+		}
+		for lk := range tx.rowLocks {
+			if lk.collection == name {
+				addKey(lk.docID)
+			}
+		}
+	}
+	if !identityOnly && st.staged.baselinesLen() > 0 {
+		// Preserve per-key conflict detection for writes/row-locks captured
+		// before a READ COMMITTED refresh advanced whole-collection data
+		// freshness for a subsequent ALTER.
+		st.staged.forEachBaseline(func(docKey string, b txnSnapBaseline) bool {
+			if b.preRefresh {
+				addKey(docKey)
+			}
+			return true
+		})
+	}
+	if len(keys) > 0 {
+		sort.Strings(keys)
+		pointReads = make([]txnPointReadExpectation, 0, len(keys))
+		for _, docKey := range keys {
+			b, _ := st.staged.getBaselineString(docKey)
+			var docCopy []byte
+			if b.existed {
+				docCopy = append([]byte(nil), b.doc...)
+			}
+			pointReads = append(pointReads, txnPointReadExpectation{
+				docKey:  docKey,
+				baseSeq: tx.keyBaseSeqLocked(st, docKey),
+				existed: b.existed,
+				doc:     docCopy,
+			})
+		}
+	}
+	trackedReadDocGen := st.nativeDocGen
+	if st.trackedReadNativeDocGenSet {
+		trackedReadDocGen = st.trackedReadNativeDocGen
+	}
+	legacyCatalogHash := st.legacyCatalogHash
+	legacyCatalogHashValid := st.legacyCatalogHashValid
+	if tx.manager.nativeJSON == nil && !identityOnly && !legacyCatalogHashValid && st.legacyCatalog != nil {
+		var fpErr error
+		legacyCatalogHash, fpErr = legacyCatalogFingerprint(st.legacyCatalog)
+		if fpErr != nil {
+			return txnCollectionFreshnessExpectation{}, nil, fpErr
+		}
+		legacyCatalogHashValid = true
+		st.legacyCatalogHash = legacyCatalogHash
+		st.legacyCatalogHashValid = true
+	}
+	return txnCollectionFreshnessExpectation{
+		active:                    true,
+		name:                      name,
+		startSeq:                  tx.startSeq,
+		commitState:               tx.getCommitState(),
+		nativeIncarnation:         st.snapNativeIncarnation,
+		nativeDocGen:              st.nativeDocGen,
+		trackedReadNativeDocGen:   trackedReadDocGen,
+		nativeSchemaHash:          st.nativeSchemaHash,
+		nativeSchemaHashValid:     st.nativeSchemaHashValid,
+		viewNativeSchemaHash:      viewSchemaHash,
+		viewNativeSchemaHashValid: viewSchemaHashValid,
+		legacyDomain:              st.legacyDomain,
+		legacyManager:             tx.manager,
+		legacyIncarnation:         st.snapLegacyIncarnation,
+		legacyPrimaryRoot:         st.legacyPrimaryRoot,
+		legacyCatalogBaseline:     st.legacyCatalogBaseline,
+		legacyCatalogHash:         legacyCatalogHash,
+		legacyCatalogHashValid:    legacyCatalogHashValid,
+		identityOnly:              identityOnly,
+		pointReads:                pointReads,
+	}, st.col, nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkPointReadKeyVerConflicts() error {
+	if !e.active || len(e.pointReads) == 0 || e.commitState == nil {
+		return nil
+	}
+	cs := e.commitState
+	for _, pr := range e.pointReads {
+		s := &cs.shards[txnKeyShardIndex(e.name, pr.docKey)]
+		s.mu.Lock()
+		conflict := s.evictedSeq > pr.baseSeq
+		if !conflict {
+			if m := s.keyVerMapLocked(e.name); m != nil {
+				if slot, ok := m[pr.docKey]; ok && s.keyVers[slot] > pr.baseSeq {
+					conflict = true
+				}
+			}
+		}
+		s.mu.Unlock()
+		if conflict {
 			return ErrTxnConflict
 		}
 	}
 	return nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkNativePointReads(
+	live *nativeCollectionState,
+	snap *backenddb.Snapshot,
+	valReader backenddb.NativePhysicalValueReader,
+) (bool, error) {
+	if !e.active || len(e.pointReads) == 0 {
+		return false, nil
+	}
+	if err := e.checkPointReadKeyVerConflicts(); err != nil {
+		return false, err
+	}
+	if live == nil {
+		return false, ErrTxnConflict
+	}
+	if live.pending != nil && live.pending.Len() > 0 {
+		return true, backenddb.ErrRootPublicationBasisMismatch
+	}
+	if live.schema == nil || live.schema.meta == nil {
+		return false, ErrTxnConflict
+	}
+	if nativeColumnNeedsReconstruct(live.schema.meta) || nativeTypedMeta(*live.schema.meta) {
+		if live.documentGeneration != e.trackedReadNativeDocGen {
+			return false, ErrTxnConflict
+		}
+		return false, nil
+	}
+	d, hasPrimary := live.domains.Get("primary")
+	if !hasPrimary || d == nil {
+		for _, pr := range e.pointReads {
+			if pr.existed {
+				return false, ErrTxnConflict
+			}
+		}
+		return false, nil
+	}
+	if snap == nil {
+		return false, ErrTxnConflict
+	}
+	domRead, err := newNativeDomainRead(d, snap)
+	if err != nil {
+		return false, err
+	}
+	var docBuf []byte
+	for _, pr := range e.pointReads {
+		keyBytes := []byte(pr.docKey)
+		var (
+			liveDoc   []byte
+			liveFound bool
+		)
+		entry, resolved, memErr := domRead.memoryEntry(keyBytes)
+		if resolved {
+			if memErr != nil {
+				if !errors.Is(memErr, tree.ErrKeyNotFound) {
+					return false, memErr
+				}
+			} else if entry.Flags&node.FlagTombstone == 0 {
+				if entry.Flags&node.FlagPointer != 0 {
+					if valReader == nil {
+						return false, ErrTxnConflict
+					}
+					val, vErr := valReader.NativeValueAtPointer(entry.ValuePtr, nil)
+					if vErr != nil {
+						return false, vErr
+					}
+					liveDoc = val
+					liveFound = true
+				} else {
+					liveDoc = entry.Value
+					liveFound = true
+				}
+			}
+		} else if d.baseRoot != 0 {
+			out, gErr := snap.GetAppendAtRoot(d.baseRoot, keyBytes, docBuf[:0])
+			if gErr != nil {
+				if !errors.Is(gErr, tree.ErrKeyNotFound) {
+					return false, gErr
+				}
+			} else {
+				docBuf = out
+				liveDoc = out
+				liveFound = true
+			}
+		}
+		if pr.existed != liveFound || (pr.existed && !bytes.Equal(pr.doc, liveDoc)) {
+			return false, ErrTxnConflict
+		}
+	}
+	return false, nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkColVerConflict() error {
+	if !e.active || e.identityOnly || e.commitState == nil {
+		return nil
+	}
+	cs := e.commitState
+	cs.colVerMu.Lock()
+	var conflict bool
+	if cs.collectionVer != nil {
+		if ver, ok := cs.collectionVer[e.name]; ok && ver > e.startSeq {
+			conflict = true
+		}
+	}
+	cs.colVerMu.Unlock()
+	if conflict {
+		return ErrTxnConflict
+	}
+	return nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkNativeCollection(live *nativeCollectionState) error {
+	if !e.active {
+		return nil
+	}
+	if live == nil {
+		return ErrTxnConflict
+	}
+	if e.nativeIncarnation == 0 || live.incarnation != e.nativeIncarnation {
+		return ErrTxnConflict
+	}
+	if e.identityOnly {
+		return nil
+	}
+	if err := e.checkColVerConflict(); err != nil {
+		return err
+	}
+	if live.documentGeneration != e.nativeDocGen {
+		return ErrTxnConflict
+	}
+	if live.schema == nil {
+		return ErrTxnConflict
+	}
+	liveHash, err := live.schema.schemaFingerprint()
+	if err != nil {
+		return err
+	}
+	if !e.nativeSchemaHashValid || liveHash != e.nativeSchemaHash {
+		return ErrTxnConflict
+	}
+	if e.viewNativeSchemaHashValid && liveHash != e.viewNativeSchemaHash {
+		return ErrTxnConflict
+	}
+	return nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkLegacyDomain(m *CollectionManager, name string) error {
+	if !e.active || e.skipLegacyDomainCheck {
+		return nil
+	}
+	if e.legacyDomain == nil || (e.legacyIncarnation == 0 && !e.legacyCatalogBaseline) {
+		return ErrTxnConflict
+	}
+	owner := e.legacyManager
+	if owner == nil {
+		owner = m
+	}
+	if e.legacyDomain.dropped.Load() || owner.existingWriteDomainForCollection(name) != e.legacyDomain {
+		return ErrTxnConflict
+	}
+	return nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkLegacyIncarnation(snap *backenddb.Snapshot, name string) error {
+	if !e.active {
+		return nil
+	}
+	liveInc, err := loadLegacyCatalogIncarnation(snap, name)
+	if err != nil {
+		return err
+	}
+	if e.legacyIncarnation == 0 {
+		if !e.legacyCatalogBaseline || liveInc != 0 {
+			return ErrTxnConflict
+		}
+		return nil
+	}
+	if liveInc == 0 || liveInc != e.legacyIncarnation {
+		return ErrTxnConflict
+	}
+	return nil
+}
+
+func (e txnCollectionFreshnessExpectation) checkLegacyCatalog(m *CollectionManager, name string, snap *backenddb.Snapshot, cat *collectionCatalog) error {
+	if !e.active {
+		return nil
+	}
+	if err := e.checkLegacyDomain(m, name); err != nil {
+		return err
+	}
+	if err := e.checkLegacyIncarnation(snap, name); err != nil {
+		return err
+	}
+	if len(e.pointReads) > 0 {
+		if err := e.checkPointReadKeyVerConflicts(); err != nil {
+			return err
+		}
+		if cat == nil {
+			return ErrTxnConflict
+		}
+		var docBuf []byte
+		for _, pr := range e.pointReads {
+			liveDoc, liveFound, err := collectionGetAppendAtCatalogRoot(snap, cat, cat.primaryRootName, []byte(pr.docKey), docBuf[:0])
+			if err != nil {
+				return err
+			}
+			if liveFound {
+				docBuf = liveDoc
+			}
+			if pr.existed != liveFound || (pr.existed && !bytes.Equal(pr.doc, liveDoc)) {
+				return ErrTxnConflict
+			}
+		}
+	}
+	if e.identityOnly {
+		return nil
+	}
+	if err := e.checkColVerConflict(); err != nil {
+		return err
+	}
+	if cat == nil {
+		return ErrTxnConflict
+	}
+	if cat.rootID(cat.primaryRootName) != e.legacyPrimaryRoot {
+		return ErrTxnConflict
+	}
+	if !e.legacyCatalogHashValid {
+		return ErrTxnConflict
+	}
+	liveHash, err := legacyCatalogFingerprint(cat)
+	if err != nil {
+		return err
+	}
+	if liveHash != e.legacyCatalogHash {
+		return ErrTxnConflict
+	}
+	return nil
+}
+
+// CheckCollectionSnapshotFresh verifies that an existing collection touched by
+// staged DDL still has both the same live identity/incarnation and the same
+// committed document/schema state it had when captured into tx's snapshot. Any
+// concurrent committed write or schema/index change (transactional or direct)
+// returns ErrTxnConflict.
+func (tx *Transaction) CheckCollectionSnapshotFresh(name string) error {
+	exp, col, err := tx.captureFreshnessExpectation(name, false)
+	if err != nil || !exp.active {
+		return err
+	}
+	if err := exp.checkColVerConflict(); err != nil {
+		return err
+	}
+
+	if tx.manager.nativeJSON != nil {
+		// Use internal catalog capture (allowRequiresRLS=true) for freshness
+		// checks so authorized transactional ALTER on a RequiresRLS collection
+		// compares live incarnation/generation/schema rather than failing closed
+		// with ErrTxnConflict while still preserving private-staging guards.
+		liveRead, err := tx.manager.nativeJSON.captureWithPrivateLease(name, nil)
+		if err != nil {
+			if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
+				return ErrTxnConflict
+			}
+			return err
+		}
+		if liveRead == nil {
+			return ErrTxnConflict
+		}
+		defer func() { _ = liveRead.Close() }()
+		if err := exp.checkNativeCollection(liveRead.collection); err != nil {
+			return err
+		}
+		if len(exp.pointReads) > 0 {
+			if err := exp.checkPointReadKeyVerConflicts(); err != nil {
+				return err
+			}
+			var docBuf []byte
+			for _, pr := range exp.pointReads {
+				liveDoc, _, liveFound, gErr := liveRead.getIntoWithFormat([]byte(pr.docKey), docBuf[:0])
+				if gErr != nil {
+					return gErr
+				}
+				if liveFound {
+					docBuf = liveDoc
+				}
+				if pr.existed != liveFound || (pr.existed && !bytes.Equal(pr.doc, liveDoc)) {
+					return ErrTxnConflict
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := exp.checkLegacyDomain(tx.manager, name); err != nil {
+		return err
+	}
+	if col == nil {
+		return ErrTxnConflict
+	}
+	if err := retryOrderedRootPublishConflict(col.flushBufferedWrites); err != nil {
+		if exp.checkLegacyDomain(tx.manager, name) != nil {
+			return ErrTxnConflict
+		}
+		return err
+	}
+	liveSnap := tx.manager.db.AcquireSnapshot()
+	if liveSnap == nil {
+		return backenddb.ErrClosed
+	}
+	defer func() { _ = liveSnap.Close() }()
+	if err := exp.checkLegacyDomain(tx.manager, name); err != nil {
+		return err
+	}
+	cat, err := col.catalogForSnapshot(liveSnap)
+	if err != nil {
+		return err
+	}
+	return exp.checkLegacyCatalog(tx.manager, name, liveSnap, cat)
 }

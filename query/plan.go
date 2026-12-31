@@ -74,6 +74,7 @@ const (
 	RouteHybridRRF             RouteKind = "hybrid_rrf"
 	RouteLateMaterializedTopN  RouteKind = "late_materialized_topn"
 	RoutePrimaryKeyRange       RouteKind = "primary_key_range"
+	RoutePrimaryKeyIn          RouteKind = "primary_key_in"
 	RouteIndexedRowScan        RouteKind = "indexed_row_scan"
 	RouteParallelProjectedScan RouteKind = "parallel_projected_scan"
 )

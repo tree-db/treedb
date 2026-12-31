@@ -203,9 +203,9 @@ func (c *Collection) mutatePositionalDocument(id []byte, format DocumentFormat, 
 		defer func() { _ = mat.Close() }()
 	}
 	var jsonScratch []byte
-	matched, modified, err := c.updateWithChangeOpUnchecked(id, func(current []byte) ([]byte, bool, error) {
+	matched, modified, err := c.updateWithChangeOpWithAccess(id, func(current []byte) ([]byte, bool, error) {
 		return applyStoredDocumentMutationWithFilter(format, current, nil, mut, mat, &jsonScratch)
-	}, ChangeOpUpdate, nil)
+	}, ChangeOpUpdate, nil, c.privateStagingLease != nil)
 	if err != nil {
 		return MutateResult{}, err
 	}

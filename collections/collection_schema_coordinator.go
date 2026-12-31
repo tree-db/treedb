@@ -560,15 +560,26 @@ func (coord *collectionSchemaCoordinator) unregisterPartitionLiveCarrier(name st
 	coord.partitionLiveMu.Unlock()
 }
 
+type privateStagingReservation struct {
+	token       uint64
+	incarnation uint64
+	mgr         *CollectionManager
+}
+
 type collectionDBSchemaCoordinators struct {
 	mu          sync.Mutex
 	collections map[string]*collectionSchemaCoordinator
 	// Create status needs one DB-scoped owner, without retaining a namespace
 	// coordinator for every fresh name refused before native admission.
-	nativeCreateMu sync.Mutex
-	sourceMu       sync.Mutex
-	sourceManager  *CollectionManager
-	nativeManagers atomic.Pointer[[]*CollectionManager]
+	nativeCreateMu         sync.Mutex
+	stagingMu              sync.RWMutex
+	privateStaging         map[string]privateStagingReservation
+	privateStagingSeq      atomic.Uint64
+	stagingReclaimGen      atomic.Uint64
+	stagingReclaimCleanGen atomic.Uint64
+	sourceMu               sync.Mutex
+	sourceManager          *CollectionManager
+	nativeManagers         atomic.Pointer[[]*CollectionManager]
 }
 
 func (c *collectionDBSchemaCoordinators) registerNativeManager(m *CollectionManager) {

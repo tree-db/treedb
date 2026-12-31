@@ -71,6 +71,10 @@ func (m *NativeJSONManager) captureNativeCatalogValue(name string, charge uint64
 }
 
 func (m *NativeJSONManager) captureCatalog(name string) (result *nativeCatalogScope, resultErr error) {
+	return m.captureCatalogWithLease(name, nil)
+}
+
+func (m *NativeJSONManager) captureCatalogWithLease(name string, privateLease *PrivateStagingLease) (result *nativeCatalogScope, resultErr error) {
 	capture, leaseVal, leasePtr, useVal, err := m.captureNativeCatalogValue(name, memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeCatalogScope{}))))
 	if err != nil {
 		return nil, err
@@ -90,6 +94,9 @@ func (m *NativeJSONManager) captureCatalog(name string) (result *nativeCatalogSc
 	scope.engine, scope.collection, scope.privateEngine, err = resolveNativeCatalog(capture, name)
 	if err != nil {
 		return nil, err
+	}
+	if !nativeCollectionStateAccessible(m.db, scope.collection.schema.meta.Name, scope.collection.incarnation, scope.collection.schema.meta.PrivateStaging, privateLease, false) {
+		return nil, tree.ErrKeyNotFound
 	}
 	if domain, ok := scope.collection.domains.Get("primary"); ok {
 		// Preserve the row constructor's refs/snapshot/root validation, including

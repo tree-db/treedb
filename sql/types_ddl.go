@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -694,28 +695,39 @@ func execDropUserTypes(ctx context.Context, mgr *collections.CollectionManager, 
 	return nil
 }
 
-// mapSQLColumnTypeWithMgr resolves built-in SQL column types first and falls
-// back to registered user-defined ENUM/composite types in _treedb_sql_types.
-func mapSQLColumnTypeWithMgr(mgr *collections.CollectionManager, col ColumnDef) (mappedSQLColumnType, error) {
+// resolveSQLColumnTypeWithMgr resolves built-in SQL column types first and
+// falls back to registered user-defined ENUM/composite/domain types in
+// _treedb_sql_types in a single lookup so callers derive storage mapping,
+// backfill semantics, and column bindings from one consistent definition.
+func resolveSQLColumnTypeWithMgr(mgr *collections.CollectionManager, col ColumnDef) (mappedSQLColumnType, *persistedUserType, bool, error) {
 	mc, err := mapSQLColumnType(col)
 	if err == nil || mgr == nil {
-		return mc, err
+		return mc, nil, false, err
 	}
 	ut, ok, lErr := lookupUserType(mgr, col.TypeName)
 	if lErr != nil {
-		return mappedSQLColumnType{}, lErr
+		return mappedSQLColumnType{}, nil, false, lErr
 	}
 	if ok && (ut.Kind == UserTypeEnum || ut.Kind == UserTypeComposite) {
-		return mapSQLColumnType(ColumnDef{TypeName: "TEXT"})
+		mapped, mErr := mapSQLColumnType(ColumnDef{TypeName: "TEXT"})
+		return mapped, ut, true, mErr
 	}
 	if ok && ut.Kind == UserTypeDomain {
 		st := ut.StorageType
 		if st == "" {
 			st = ut.BaseType
 		}
-		return mapSQLColumnType(ColumnDef{TypeName: st, VectorDims: ut.BaseVectorDims})
+		mapped, mErr := mapSQLColumnType(ColumnDef{TypeName: st, VectorDims: ut.BaseVectorDims})
+		return mapped, ut, true, mErr
 	}
-	return mappedSQLColumnType{}, err
+	return mappedSQLColumnType{}, nil, false, err
+}
+
+// mapSQLColumnTypeWithMgr resolves built-in SQL column types first and falls
+// back to registered user-defined ENUM/composite types in _treedb_sql_types.
+func mapSQLColumnTypeWithMgr(mgr *collections.CollectionManager, col ColumnDef) (mappedSQLColumnType, error) {
+	mc, _, _, err := resolveSQLColumnTypeWithMgr(mgr, col)
+	return mc, err
 }
 
 func recordCreateTableUserTypes(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt) error {
@@ -789,6 +801,90 @@ func validateReferencedUserTypesExist(mgr *collections.CollectionManager, typeBi
 				return typeErr(sqlStateUndefinedObject, "type %q does not exist", typeName)
 			}
 			checked[typeName] = true
+		}
+	}
+	return nil
+}
+
+func userTypeDefinitionFingerprint(ut *persistedUserType) ([]byte, error) {
+	if ut == nil {
+		return nil, nil
+	}
+	var chain []persistedUserType
+	seen := make(map[string]struct{}, 4)
+	for cur := ut; cur != nil; cur = cur.resolvedParent {
+		if _, dup := seen[cur.Name]; dup {
+			break
+		}
+		seen[cur.Name] = struct{}{}
+		copyUT := *cur
+		copyUT.resolvedParent = nil
+		chain = append(chain, copyUT)
+	}
+	return json.Marshal(chain)
+}
+
+func cloneTxTypeSnapshots(src map[string]map[string][]byte) map[string]map[string][]byte {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]map[string][]byte, len(src))
+	for tbl, cols := range src {
+		if cols == nil {
+			dst[tbl] = nil
+			continue
+		}
+		cp := make(map[string][]byte, len(cols))
+		for k, v := range cols {
+			cp[k] = bytes.Clone(v)
+		}
+		dst[tbl] = cp
+	}
+	return dst
+}
+
+func validateReferencedUserTypeSnapshotsMatch(
+	mgr *collections.CollectionManager,
+	typeBindings map[string]map[string]string,
+	typeSnapshots map[string]map[string][]byte,
+	droppedSet map[string]bool,
+) error {
+	if mgr == nil || len(typeSnapshots) == 0 {
+		return nil
+	}
+	liveCache := make(map[string][]byte)
+	for tbl, colSnaps := range typeSnapshots {
+		if droppedSet[tbl] || len(colSnaps) == 0 {
+			continue
+		}
+		bindings := typeBindings[tbl]
+		for colName, wantFP := range colSnaps {
+			if len(wantFP) == 0 {
+				continue
+			}
+			typeName := bindings[colName]
+			if typeName == "" {
+				continue
+			}
+			gotFP, cached := liveCache[typeName]
+			if !cached {
+				liveUT, ok, err := lookupUserType(mgr, typeName)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return typeErr(sqlStateUndefinedObject, "type %q does not exist", typeName)
+				}
+				fp, fErr := userTypeDefinitionFingerprint(liveUT)
+				if fErr != nil {
+					return fErr
+				}
+				liveCache[typeName] = fp
+				gotFP = fp
+			}
+			if !bytes.Equal(gotFP, wantFP) {
+				return fmt.Errorf("%w: user type %q definition changed concurrently", collections.ErrTxnConflict, typeName)
+			}
 		}
 	}
 	return nil

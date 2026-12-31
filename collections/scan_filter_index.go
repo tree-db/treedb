@@ -163,7 +163,7 @@ func (c *Collection) withPinnedIndexRangeScanner(fn func(scan pinnedIndexRangeSc
 		return errCollectionNil
 	}
 	if c.nativeJSON != nil {
-		return c.nativeJSON.withOneShotRead(c.name, func(read *NativeJSONRead) error {
+		return c.withNativeOneShotRead(func(read *NativeJSONRead) error {
 			return fn(func(indexName string, opts IndexRangeOptions, visit func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
 				if err := ValidateIndexName(indexName); err != nil {
 					return false, err

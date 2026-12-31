@@ -112,16 +112,26 @@ func isRetryableBulkCapacityRefusal(err error, journal *nativeOperationJournal) 
 // and transaction execution paths that never read per-handle stats. Exported
 // OpenCollection continues to return an independent handle per call.
 func (m *CollectionManager) OpenCollectionShared(name string) (*Collection, error) {
+	if m != nil && m.isPrivateStagingCollection(name) {
+		return nil, ErrCollectionNotFound
+	}
 	if m != nil && m.nativeJSON != nil {
 		if m.isClosing() {
 			return nil, backenddb.ErrClosed
 		}
-		return m.openNativeCollectionWithShared(name, true)
+		col, err := m.openNativeCollectionWithShared(name, true)
+		if err != nil {
+			return nil, err
+		}
+		if m.isPrivateStagingCollection(name) || col.currentMeta().PrivateStaging || m.collectionRequiresUnavailableRLS(col.currentMeta()) {
+			return nil, ErrCollectionNotFound
+		}
+		return col, nil
 	}
 	return m.OpenCollection(name)
 }
 
-func nativeCachedMetaFromCut(cut backenddb.NativeSemanticBorrowedCut, name string) (meta *CollectionMeta, found bool, knownMissing bool) {
+func nativeCachedMetaFromCut(cut backenddb.NativeSemanticBorrowedCut, db *backenddb.DB, name string) (meta *CollectionMeta, found bool, knownMissing bool) {
 	defer func() { _ = cut.Release() }()
 	engine, ok := cut.State().(*nativeEngineVersion)
 	if !ok || engine == nil || engine.inventory != nil {
@@ -135,6 +145,9 @@ func nativeCachedMetaFromCut(cut backenddb.NativeSemanticBorrowedCut, name strin
 		return nil, false, false
 	}
 	if meta = colState.schema.immutableMetaCopy(); meta != nil {
+		if meta.PrivateStaging || isPrivateStagingCollectionOnDB(db, name) {
+			return nil, false, true
+		}
 		return meta, true, false
 	}
 	return nil, false, false
@@ -144,9 +157,15 @@ func (n *NativeJSONManager) cachedMeta(name string) (*CollectionMeta, bool) {
 	if n == nil || n.db == nil || name == "" {
 		return nil, false
 	}
+	if isPrivateStagingCollectionOnDB(n.db, name) {
+		return nil, false
+	}
 	if cut, err := n.db.BorrowNativeSemanticCut(); err == nil {
-		meta, found, knownMissing := nativeCachedMetaFromCut(cut, name)
+		meta, found, knownMissing := nativeCachedMetaFromCut(cut, n.db, name)
 		if found {
+			if meta.PrivateStaging || isPrivateStagingCollectionOnDB(n.db, name) {
+				return nil, false
+			}
 			return meta, true
 		}
 		if knownMissing {
@@ -174,12 +193,20 @@ func (n *NativeJSONManager) cachedMeta(name string) (*CollectionMeta, bool) {
 				return false
 			}
 			if meta = colState.schema.immutableMetaCopy(); meta != nil {
+				if meta.PrivateStaging || isPrivateStagingCollectionOnDB(n.db, name) {
+					meta = nil
+					knownMissing = true
+					return true
+				}
 				found = true
 				return true
 			}
 			return false
 		})
 		if found {
+			if meta.PrivateStaging || isPrivateStagingCollectionOnDB(n.db, name) {
+				return nil, false
+			}
 			return meta, true
 		}
 		if knownMissing {
@@ -195,7 +222,7 @@ func (n *NativeJSONManager) cachedMeta(name string) (*CollectionMeta, bool) {
 		meta = read.collection.schema.immutableMetaCopy()
 	}
 	_ = read.Close()
-	if meta == nil {
+	if meta == nil || meta.PrivateStaging || isPrivateStagingCollectionOnDB(n.db, name) {
 		return nil, false
 	}
 	return meta, true
@@ -209,11 +236,18 @@ func (m *CollectionManager) CachedMeta(name string) (*CollectionMeta, bool) {
 	if m == nil || m.isClosing() || name == "" {
 		return nil, false
 	}
+	if m.isPrivateStagingCollection(name) {
+		return nil, false
+	}
 	if m.nativeJSON != nil {
 		if err := ValidateCollectionName(name); err != nil {
 			return nil, false
 		}
-		return m.nativeJSON.cachedMeta(name)
+		meta, ok := m.nativeJSON.cachedMeta(name)
+		if !ok || meta == nil || meta.PrivateStaging || m.isPrivateStagingCollection(name) {
+			return nil, false
+		}
+		return meta, true
 	}
 	if m.db == nil || m.initializationError != nil {
 		return nil, false
@@ -229,6 +263,9 @@ func (m *CollectionManager) CachedMeta(name string) (*CollectionMeta, bool) {
 					currentState.SystemRootPageID == state.SystemRootPageID &&
 					currentState.CommitSeq == state.CommitSeq &&
 					m.db.Pager() == currentPager {
+					if catalog.meta.PrivateStaging || m.isPrivateStagingCollection(name) {
+						return nil, false
+					}
 					return &catalog.meta, true
 				}
 			}
@@ -238,7 +275,11 @@ func (m *CollectionManager) CachedMeta(name string) (*CollectionMeta, bool) {
 	if err != nil {
 		return nil, false
 	}
-	return col.loadMetaPtr(), true
+	meta := col.loadMetaPtr()
+	if meta == nil || meta.PrivateStaging || m.isPrivateStagingCollection(name) {
+		return nil, false
+	}
+	return meta, true
 }
 
 // The existing API's native role owns no legacy coordinator, write domain or
@@ -388,6 +429,10 @@ func (c *Collection) nativeInsertBatch(ids, documents [][]byte, retryProjectedGe
 	return c.nativeInsertBatchWithResultIDs(ids, documents, nil, nil, true, retryProjectedGeneration)
 }
 
+func (c *Collection) nativeInsertBatchWithAccess(ids, documents [][]byte, retryProjectedGeneration, allowRequiresRLS bool) ([][]byte, error) {
+	return c.nativeInsertBatchWithJournalTrustedOwnedAccess(ids, documents, nil, nil, true, retryProjectedGeneration, false, nil, nil, 0, allowRequiresRLS)
+}
+
 func (c *Collection) nativeInsertBatchWithStats(ids, documents [][]byte, requested *CollectionInsertStats) ([][]byte, error) {
 	return c.nativeInsertBatchWithResultIDs(ids, documents, requested, nil, true, true)
 }
@@ -428,6 +473,10 @@ func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte
 }
 
 func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal, consumedOwned *bool, ownedBackingBytes uint64) ([][]byte, error) {
+	return c.nativeInsertBatchWithJournalTrustedOwnedAccess(ids, documents, requested, projection, returnResultIDs, retryProjectedGeneration, trustedBSON, journal, consumedOwned, ownedBackingBytes, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeInsertBatchWithJournalTrustedOwnedAccess(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal, consumedOwned *bool, ownedBackingBytes uint64, allowRequiresRLS bool) ([][]byte, error) {
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
@@ -436,7 +485,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][
 	}
 	var stats CollectionInsertStats
 	if len(ids) == 0 {
-		read, err := c.nativeJSON.Capture(c.name)
+		read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || allowRequiresRLS)
 		if err != nil {
 			return nil, err
 		}
@@ -485,7 +534,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][
 	allowBulkPreimage := true
 	for attempt := 0; ; {
 		stats = CollectionInsertStats{}
-		recordStats, retry, capacityRetry, err := c.nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents, &stats, requested != nil, projection, observeProjection, journal, allowBulkPreimage, trustedBSON, consumedOwned, ownedBackingBytes)
+		recordStats, retry, capacityRetry, err := c.nativeInsertPreparedOnceWithJournalTrustedOwnedAccess(ids, documents, &stats, requested != nil, projection, observeProjection, journal, allowBulkPreimage, trustedBSON, consumedOwned, ownedBackingBytes, allowRequiresRLS)
 		// The original history/projection refusal is retryable only before a
 		// physical attempt. Preserve the same original owner and bound.
 		if journal != nil && (journal.completion.AssignedLSN() != 0 || journal.completion.Attempted()) {
@@ -570,6 +619,11 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 }
 
 func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, allowBulkPreimage, trustedBSON bool, consumedOwned *bool, ownedBackingBytes uint64) (bool, bool, bool, error) {
+	return c.nativeInsertPreparedOnceWithJournalTrustedOwnedAccess(ids, documents, stats, ordinaryOnly, projection, projected, journal, allowBulkPreimage, trustedBSON, consumedOwned, ownedBackingBytes, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwnedAccess(ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, allowBulkPreimage, trustedBSON bool, consumedOwned *bool, ownedBackingBytes uint64, allowRequiresRLS bool) (bool, bool, bool, error) {
+	allowRLS := c.privateStagingLease != nil || allowRequiresRLS
 	if len(ids) > 1 && projection == nil {
 		// Bound concurrent bulk producers before prepareNativeProducerMutation so
 		// queued writers neither hold vectorDDLMutationMu while waiting nor carry
@@ -609,7 +663,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, docume
 		}
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
-		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, c.nativeIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &prepToken)
+		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttemptWithRLS(coord, c.name, c.nativeIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &prepToken, c.privateStagingLease, allowRLS)
 		installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if installed && csCaptured && len(documents) > 0 {
 			c.emitInsertBatchChangeEvents(nil, ids, documents)
@@ -624,7 +678,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, docume
 	defer unlockVector()
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	defer c.manager.exitChangeStreamCommit(csExclusive)
-	recordStats, retry, err := c.nativeJSON.insertPreparedTrusted(c.name, c.nativeIncarnation, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+	recordStats, retry, err := c.nativeJSON.insertPreparedTrustedWithRLS(c.name, c.nativeIncarnation, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON, c.privateStagingLease, allowRLS)
 	installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 	if installed && csCaptured && len(documents) > 0 {
 		c.emitInsertBatchChangeEvents(nil, ids, documents)
@@ -634,18 +688,29 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, docume
 }
 
 func (c *Collection) nativeGetInto(id, dst []byte) ([]byte, bool, error) {
-	value, _, found, err := c.nativeGetIntoWithFormat(id, dst)
+	return c.nativeGetIntoWithAccess(id, dst, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeGetIntoWithAccess(id, dst []byte, allowRequiresRLS bool) ([]byte, bool, error) {
+	value, _, found, err := c.nativeGetIntoWithFormatAccess(id, dst, allowRequiresRLS)
 	return value, found, err
 }
 
 func (c *Collection) nativeGetIntoWithFormat(id, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	return c.nativeGetIntoWithFormatAccess(id, dst, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeGetIntoWithFormatAccess(id, dst []byte, allowRequiresRLS bool) ([]byte, DocumentFormat, bool, error) {
 	if c.manager.isClosing() {
 		return dst[:0], "", false, backenddb.ErrClosed
 	}
 	if len(id) == 0 {
 		return dst[:0], "", false, errors.New("collections: document id cannot be empty")
 	}
-	value, format, err := c.nativeJSON.getIntoWithFormat(c.name, id, dst)
+	value, format, err := c.nativeJSON.getIntoWithFormatAndLeaseAndRLS(c.name, id, dst, c.privateStagingLease, allowRequiresRLS)
+	if errors.Is(err, ErrRLSMissingPrincipal) {
+		return dst[:0], format, false, ErrRLSMissingPrincipal
+	}
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return dst[:0], format, false, nil
 	}
@@ -857,6 +922,10 @@ func (c *Collection) nativeGetManyViewBorrowedCut(
 		return "", true, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
 	}
 	meta := col.schema.meta
+	if !nativeCollectionStateAccessible(c.nativeJSON.db, meta.Name, col.incarnation, meta.PrivateStaging, c.privateStagingLease, false) {
+		handled = true
+		return "", true, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
+	}
 	if columnStoreOmitPrimaryKeyIndex(*meta) {
 		handled = true
 		return "", true, ErrPrimaryKeyIndexOmitted
@@ -1079,7 +1148,7 @@ func (c *Collection) nativeGetManyViewCapture(
 	rlsP Principal,
 	rlsPolicy RLSPolicy,
 ) (format DocumentFormat, resultErr error) {
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		if c.nativeIncarnation != 0 {
 			return "", fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
@@ -1149,7 +1218,7 @@ func (c *Collection) openNativeReadViewContext(ctx context.Context) (*Collection
 		ctx = context.Background()
 	}
 	for {
-		read, err := c.nativeJSON.Capture(c.name)
+		read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
 		if err != nil {
 			return nil, err
 		}
@@ -1217,6 +1286,27 @@ func (c *Collection) openNativeReadViewFromCapture(capture backenddb.NativeSeman
 		return nil, joinErrors(err, read.releasePooled())
 	}
 	v := &CollectionReadView{collection: c, nativeRead: read}
+	if useVal {
+		v.nativeLeaseVal = leaseVal
+		v.nativeLease = &v.nativeLeaseVal
+	} else {
+		v.nativeLease = leasePtr
+	}
+	return v, nil
+}
+
+func (m *NativeJSONManager) openNativeReadViewFromCapturePooled(capture backenddb.NativeSemanticCapture, name string) (*CollectionReadView, error) {
+	read, err := m.captureFromSharedCapturePooled(capture, name)
+	if err != nil {
+		return nil, err
+	}
+	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{})))
+	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(capture.NativeAllocator(), charge)
+	if err != nil {
+		return nil, joinErrors(err, read.releasePooled())
+	}
+	v := collectionReadViewPool.Get().(*CollectionReadView)
+	*v = CollectionReadView{collection: nil, nativeRead: read, pooled: true}
 	if useVal {
 		v.nativeLeaseVal = leaseVal
 		v.nativeLease = &v.nativeLeaseVal
@@ -1323,6 +1413,9 @@ func (m *CollectionManager) InspectNativeCatalogMetas(fn func(name string, meta 
 		if col == nil || col.schema == nil || col.schema.meta == nil {
 			return true
 		}
+		if col.schema.meta.PrivateStaging || isPrivateStagingIncarnationOnDB(m.db, name, col.incarnation) {
+			return true
+		}
 		return fn(name, col.schema.meta)
 	})
 	return true, nil
@@ -1378,6 +1471,10 @@ func (c *Collection) InspectNativeMeta(fn func(meta *CollectionMeta) error) (han
 	}
 	if col.schema == nil || col.schema.meta == nil {
 		return false, nil
+	}
+	if !nativeCollectionStateAccessible(c.nativeJSON.db, col.schema.meta.Name, col.incarnation, col.schema.meta.PrivateStaging, c.privateStagingLease, false) {
+		handled = true
+		return true, joinErrors(ErrCollectionNotFound, tree.ErrKeyNotFound)
 	}
 	handled = true
 	return true, fn(col.schema.meta)
@@ -1453,7 +1550,7 @@ func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder 
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
-	tx, err := c.nativeJSON.Begin(c.name)
+	tx, err := c.nativeJSON.beginWithPrivateLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return nil, err
 	}

@@ -20,7 +20,15 @@ import (
 // in-memory write domain state. It returns (false, nil) when the collection does
 // not exist.
 func (m *CollectionManager) DropCollection(name string) (bool, error) {
-	return m.dropCollectionWithCommandWALIntent(name, nil)
+	return m.dropCollectionWithCommandWALIntentAndIncarnation(name, nil, 0)
+}
+
+// DropCollectionIfIncarnation atomically drops name ONLY if it exists and its
+// persisted catalog incarnation matches expectedIncarnation (when non-zero).
+// If name does not exist, it returns (false, nil). If name was rebound to a
+// different incarnation, it refuses to drop and returns (false, ErrTxnConflict).
+func (m *CollectionManager) DropCollectionIfIncarnation(name string, expectedIncarnation uint64) (bool, error) {
+	return m.dropCollectionWithCommandWALIntentAndIncarnation(name, nil, expectedIncarnation)
 }
 
 // DropCollectionsByPrefix drops every collection whose name starts with prefix
@@ -61,6 +69,32 @@ func (m *CollectionManager) DropCollectionsByPrefix(prefix string) ([]string, er
 }
 
 func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, replay *backenddb.CommandWALIntent) (bool, error) {
+	return m.dropCollectionWithCommandWALIntentAndIncarnation(name, replay, 0)
+}
+
+func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnation(name string, replay *backenddb.CommandWALIntent, expectedIncarnation uint64) (bool, error) {
+	return m.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name, replay, expectedIncarnation, false)
+}
+
+func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name string, replay *backenddb.CommandWALIntent, expectedIncarnation uint64, allowPrivateStaging bool) (bool, error) {
+	return m.dropCollectionInternal(name, replay, expectedIncarnation, allowPrivateStaging, false, false)
+}
+
+func (m *CollectionManager) dropOwnedPrivateStagingIfIncarnation(name string, expectedIncarnation uint64) (bool, error) {
+	if expectedIncarnation == 0 {
+		return false, ErrTxnConflict
+	}
+	return m.dropCollectionInternal(name, nil, expectedIncarnation, true, false, true)
+}
+
+func (m *CollectionManager) dropAbandonedPrivateStagingIfIncarnation(name string, expectedIncarnation uint64) (bool, error) {
+	if expectedIncarnation == 0 {
+		return false, ErrTxnConflict
+	}
+	return m.dropCollectionInternal(name, nil, expectedIncarnation, true, true, true)
+}
+
+func (m *CollectionManager) dropCollectionInternal(name string, replay *backenddb.CommandWALIntent, expectedIncarnation uint64, allowPrivateStaging, requireUnownedPrivateStaging, requirePersistedPrivateStaging bool) (bool, error) {
 	if m == nil {
 		return false, fmt.Errorf("collections: nil manager")
 	}
@@ -70,12 +104,18 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	if strings.TrimSpace(name) == "" {
 		return false, fmt.Errorf("collections: collection name must be non-empty")
 	}
+	if (!allowPrivateStaging || requireUnownedPrivateStaging) && replay == nil && m.isPrivateStagingCollection(name) {
+		return false, ErrTxnConflict
+	}
 	if m.nativeJSON != nil && replay == nil {
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
-		defer m.exitChangeStreamCommit(csExclusive)
-		dropped, err := m.nativeJSON.DropCollection(name)
-		if err == nil && dropped && csCaptured {
+		dropped, needDetachFence, err := m.nativeJSON.dropCollectionWithIncarnationAndPrivacy(m, name, expectedIncarnation, allowPrivateStaging, requireUnownedPrivateStaging, requirePersistedPrivateStaging)
+		if dropped && csCaptured && !allowPrivateStaging {
 			m.emitDropCollectionChangeEvent(name)
+		}
+		m.exitChangeStreamCommit(csExclusive)
+		if needDetachFence {
+			detachBackgroundColumnCompactionWithSchemaFence(m.nativeJSON.db, name).Stop()
 		}
 		return dropped, err
 	}
@@ -96,13 +136,6 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		}
 		domainMutationUnlocks = domainMutationUnlocks[:0]
 	}
-	if replay == nil {
-		coord = collectionSchemaCoordinatorForDBCollection(m.db, name)
-		if coord != nil {
-			coord.schemaMu.Lock()
-			schemaLocked = true
-		}
-	}
 	defer func() {
 		releaseDomainMutationLocks()
 		if schemaLocked {
@@ -112,6 +145,19 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 			releaseAsyncHold()
 		}
 	}()
+	if replay == nil {
+		coord = collectionSchemaCoordinatorForDBCollection(m.db, name)
+		if coord != nil {
+			coord.schemaMu.Lock()
+			schemaLocked = true
+		}
+		// Revalidate staging privacy under schemaMu so a DropCollection that
+		// passed the pre-check before CreatePrivateStagingCollection installed
+		// its fence cannot drop the newly created private staging incarnation.
+		if !allowPrivateStaging && m.isPrivateStagingCollection(name) {
+			return false, ErrTxnConflict
+		}
+	}
 
 	var retiringDomains []*collectionWriteDomain
 	if replay == nil {
@@ -179,9 +225,17 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return false, fmt.Errorf("collections: database is closed")
 	}
 	catalog, err := loadCollectionCatalog(snap, name)
+	var liveInc uint64
+	var incErr error
+	if err == nil && catalog != nil {
+		liveInc, incErr = loadLegacyCatalogIncarnation(snap, name)
+	}
 	_ = snap.Close()
 	if err != nil {
 		return false, err
+	}
+	if incErr != nil {
+		return false, incErr
 	}
 	if catalog == nil {
 		if replay != nil {
@@ -190,6 +244,20 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 			}
 		}
 		return false, nil
+	}
+	if requirePersistedPrivateStaging && replay == nil && !catalog.meta.PrivateStaging {
+		return false, ErrTxnConflict
+	}
+	if requireUnownedPrivateStaging && replay == nil {
+		if m.isPrivateStagingCollection(name) || !catalog.meta.PrivateStaging {
+			return false, ErrTxnConflict
+		}
+	}
+	if !allowPrivateStaging && replay == nil && catalog.meta.PrivateStaging {
+		return false, ErrTxnConflict
+	}
+	if expectedIncarnation != 0 && liveInc != expectedIncarnation {
+		return false, fmt.Errorf("%w: collection %q incarnation changed (%d != %d)", ErrTxnConflict, name, liveInc, expectedIncarnation)
 	}
 
 	if replay == nil {
@@ -298,11 +366,16 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 				return &systemTargetIterator{entries: entries}, nil
 			})
 		}
-		if replay == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+		if replay == nil && !catalog.meta.PrivateStaging && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
 			m.emitDropCollectionChangeEvent(name)
 		}
 	}()
+	invalidateHistory := !catalog.meta.PrivateStaging
 	if publishErr != nil {
+		if liveInc != 0 && backenddb.CommitPublicationAccepted(publishErr) {
+			m.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, liveInc, invalidateHistory)
+			restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.rawBackendDB(), name, liveInc, invalidateHistory)
+		}
 		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
 			if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
 				countCoord.liveDocCount.invalidate()
@@ -312,6 +385,10 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	}
 	if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
 		countCoord.liveDocCount.invalidate()
+	}
+	if liveInc != 0 {
+		m.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, liveInc, invalidateHistory)
+		restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.rawBackendDB(), name, liveInc, invalidateHistory)
 	}
 
 	// Tombstones are now published. Mark every retiring domain dropped and
@@ -492,11 +569,23 @@ func isPrePublicationNativeCOWCapacity(err error) bool {
 // DropCollection removes a collection from the native COW catalog state and
 // persists the tombstones through the native publication pipeline.
 func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr error) {
+	return m.dropCollectionWithIncarnation(nil, name, 0)
+}
+
+func (m *NativeJSONManager) dropCollectionWithIncarnation(owner *CollectionManager, name string, expectedIncarnation uint64) (dropped bool, resultErr error) {
+	dropped, needDetachFence, err := m.dropCollectionWithIncarnationAndPrivacy(owner, name, expectedIncarnation, false, false, false)
+	if needDetachFence {
+		detachBackgroundColumnCompactionWithSchemaFence(m.db, name).Stop()
+	}
+	return dropped, err
+}
+
+func (m *NativeJSONManager) dropCollectionWithIncarnationAndPrivacy(owner *CollectionManager, name string, expectedIncarnation uint64, allowPrivateStaging, requireUnownedPrivateStaging, requirePersistedPrivateStaging bool) (dropped bool, needDetachFence bool, resultErr error) {
 	if m == nil || m.db == nil {
-		return false, backenddb.ErrClosed
+		return false, false, backenddb.ErrClosed
 	}
 	if collectionDBSchemaCoordinatorForDB(m.db) == nil {
-		return false, backenddb.ErrClosed
+		return false, false, backenddb.ErrClosed
 	}
 
 	const maxAttempts = 8
@@ -504,7 +593,7 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 && lastCapacityErr != nil {
 			if joinErr := m.db.JoinNativeSemanticCleanup(); joinErr != nil && !errors.Is(joinErr, backenddb.ErrNativeSemanticUnsupported) {
-				return false, errors.Join(lastCapacityErr, joinErr)
+				return false, false, errors.Join(lastCapacityErr, joinErr)
 			}
 			time.Sleep(time.Millisecond << min(attempt-1, 4))
 		}
@@ -513,19 +602,18 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 				lastCapacityErr = err
 				continue
 			}
-			return false, err
+			return false, false, err
 		}
-		dropped, retry, capacityRetry, detachedBgWorker, err := m.dropCollectionOnce(name)
-		detachedBgWorker.Stop()
+		dropped, retry, capacityRetry, detachFence, err := m.dropCollectionOnce(owner, name, expectedIncarnation, allowPrivateStaging, requireUnownedPrivateStaging, requirePersistedPrivateStaging)
 		if err == nil {
-			return dropped, nil
+			return dropped, detachFence, nil
 		}
 		if capacityRetry {
 			lastCapacityErr = err
 			continue
 		}
 		if !retry {
-			return dropped, err
+			return dropped, detachFence, err
 		}
 		lastCapacityErr = nil
 	}
@@ -533,20 +621,23 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 		if !errors.Is(lastCapacityErr, ErrMutationNotAccepted) {
 			lastCapacityErr = mutationNotAcceptedError(lastCapacityErr)
 		}
-		return false, lastCapacityErr
+		return false, false, lastCapacityErr
 	}
-	return false, ErrConcurrentMutation
+	return false, false, ErrConcurrentMutation
 }
 
-func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, capacityRetry bool, detachedBgWorker *BackgroundColumnCompactionController, resultErr error) {
+func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name string, expectedIncarnation uint64, allowPrivateStaging, requireUnownedPrivateStaging, requirePersistedPrivateStaging bool) (dropped, retry, capacityRetry, needDetachFence bool, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
-		return false, false, false, nil, backenddb.ErrClosed
+		return false, false, false, false, backenddb.ErrClosed
 	}
 	coord.nativeCreateMu.Lock()
 	defer coord.nativeCreateMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if (!allowPrivateStaging || requireUnownedPrivateStaging) && isPrivateStagingCollectionOnDB(m.db, name) {
+		return false, false, false, false, ErrTxnConflict
+	}
 
 	joinCleanup := func(cleanupErr error) {
 		if cleanupErr == nil {
@@ -559,13 +650,13 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 
 	capture, err := m.db.CaptureNativeSemanticState()
 	if err != nil {
-		return false, false, isPrePublicationNativeCOWCapacity(err), nil, err
+		return false, false, isPrePublicationNativeCOWCapacity(err), false, err
 	}
 	defer func() { joinCleanup(capture.Close()) }()
 	basis := capture.State()
 	base, ok := basis.(*nativeEngineVersion)
 	if basis != nil && !ok {
-		return false, false, false, nil, backenddb.ErrNativeSemanticUnsupported
+		return false, false, false, false, backenddb.ErrNativeSemanticUnsupported
 	}
 	if base == nil {
 		base, err = importNativeJSONCatalog(capture)
@@ -577,17 +668,26 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 			}()
 		}
 		if err != nil {
-			return false, false, isPrePublicationNativeCOWCapacity(err), nil, err
+			return false, false, isPrePublicationNativeCOWCapacity(err), false, err
 		}
 	}
 	existing, found := base.names.Get(name)
 	if !found || existing == nil {
-		return false, false, false, nil, nil
+		return false, false, false, false, nil
+	}
+	if (requireUnownedPrivateStaging || requirePersistedPrivateStaging) && !existing.schema.meta.PrivateStaging {
+		return false, false, false, false, ErrTxnConflict
+	}
+	if !allowPrivateStaging && existing.schema.meta.PrivateStaging {
+		return false, false, false, false, ErrTxnConflict
+	}
+	if expectedIncarnation != 0 && existing.incarnation != expectedIncarnation {
+		return false, false, false, false, fmt.Errorf("%w: collection %q incarnation changed (%d != %d)", ErrTxnConflict, name, existing.incarnation, expectedIncarnation)
 	}
 
 	counter, err := nativeCatalogIdentityRecord(base.nextIncarnation, true)
 	if err != nil {
-		return false, false, false, nil, err
+		return false, false, false, false, err
 	}
 	rootNames := collectionRootNames(*existing.schema.meta)
 	effects := make([]memtable.COWMutation, 0, 4+2*len(rootNames))
@@ -649,7 +749,7 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 	)
 	if err != nil {
 		cancelErr := cancelPrivateNativePublication(native)
-		return false, false, cancelErr == nil && isPrePublicationNativeCOWCapacity(err), nil, errors.Join(err, cancelErr)
+		return false, false, cancelErr == nil && isPrePublicationNativeCOWCapacity(err), false, errors.Join(err, cancelErr)
 	}
 	result, err := m.db.WriteNativePublication(native, intent, false)
 	var cancelErr error
@@ -662,25 +762,37 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 			countCoord.liveDocCount.invalidate()
 		}
 	}
+	invalidateHistory := existing.schema == nil || existing.schema.meta == nil || !existing.schema.meta.PrivateStaging
 	if err != nil {
+		if existing.incarnation != 0 && (result.LogicalInstalled || backenddb.CommitPublicationAccepted(err)) {
+			if owner != nil {
+				owner.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, existing.incarnation, invalidateHistory)
+			}
+			restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.db, name, existing.incarnation, invalidateHistory)
+		}
 		if result.Assigned || result.LogicalInstalled {
-			return result.LogicalInstalled, false, false, detachBackgroundColumnCompactionWithSchemaFence(m.db, name), commitAmbiguousError("native collection drop completion", err)
+			return result.LogicalInstalled, false, false, true, commitAmbiguousError("native collection drop completion", err)
 		}
 		prePublication := cancelErr == nil &&
 			result.AssignedLSN == 0 &&
 			!result.Uncertain && !result.WALCompleted && !result.WALStable &&
 			!backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous)
 		if prePublication && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
-			return false, true, false, nil, err
+			return false, true, false, false, err
 		}
 		if prePublication && errors.Is(err, memtable.ErrCOWCapacity) {
-			return false, false, true, nil, err
+			return false, false, true, false, err
 		}
-		return false, false, false, nil, err
+		return false, false, false, false, err
+	}
+	if existing.incarnation != 0 {
+		if owner != nil {
+			owner.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, existing.incarnation, invalidateHistory)
+		}
+		restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(m.db, name, existing.incarnation, invalidateHistory)
 	}
 	m.openCache.Delete(name)
-	detachedBgWorker = detachBackgroundColumnCompactionWithSchemaFence(m.db, name)
-	return true, false, false, detachedBgWorker, nil
+	return true, false, false, true, nil
 }
 
 func replayCatalogDropCollectionCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) (replayErr error) {

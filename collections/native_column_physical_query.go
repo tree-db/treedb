@@ -340,7 +340,7 @@ func (c *Collection) captureNativeColumnPhysicalQuery(req ColumnPhysicalQueryReq
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return nil, err
 	}

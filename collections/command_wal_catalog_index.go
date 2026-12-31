@@ -62,13 +62,13 @@ func replayCatalogCollectionIndexMutationCommandWAL(db *backenddb.DB, env commit
 	if err != nil {
 		return err
 	}
-	manager := newCommandWALReplayCollectionManager(db)
-	defer func() { replayErr = errors.Join(replayErr, manager.Close()) }()
-	col, err := manager.OpenCollection(p.Collection)
+	intent, err := db.NewCommandWALReplayIntent(env)
 	if err != nil {
 		return err
 	}
-	intent, err := db.NewCommandWALReplayIntent(env)
+	manager := newCommandWALReplayCollectionManager(db)
+	defer func() { replayErr = errors.Join(replayErr, manager.Close()) }()
+	col, err := manager.openCollectionWithCommandWALIntent(p.Collection, intent)
 	if err != nil {
 		return err
 	}

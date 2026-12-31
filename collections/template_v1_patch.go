@@ -3357,7 +3357,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 	}
 	defer lockVector.unlock()
 
-	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, false, false, err
 	}
@@ -3390,7 +3390,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
 		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if accepted && len(csDrafts) > 0 {
-			c.manager.emitChangeEvents(csDrafts)
+			c.emitChangeEvents(csDrafts)
 		}
 		if err != nil {
 			return nil, TemplateV1PatchStats{}, false, false, err

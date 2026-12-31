@@ -187,6 +187,9 @@ func (c *Collection) countNativeOmitPrimaryKeyIndexRows() (total int64, resultEr
 	if err != nil {
 		return 0, err
 	}
+	if !nativeCollectionStateAccessible(c.nativeJSON.db, state.schema.meta.Name, state.incarnation, state.schema.meta.PrivateStaging, c.privateStagingLease, false) {
+		return 0, errors.Join(ErrCollectionNotFound, tree.ErrKeyNotFound)
+	}
 	if manifest, ok := state.domains.Get("column/manifest"); ok && manifest != nil && manifest.baseRoot != 0 {
 		persisted, err := c.countColumnManifestRootRowsCached(capture.Snapshot(), "column/manifest", manifest.baseRoot)
 		if err != nil {
@@ -1935,7 +1938,7 @@ func (c *Collection) nativeScanBorrowedDocumentsRange(startBound, endBound []byt
 	if c.manager.isClosing() {
 		return false, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return false, err
 	}

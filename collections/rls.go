@@ -8,11 +8,13 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
 )
 
 const (
@@ -263,15 +265,393 @@ func (s *rlsPolicySlot) load() RLSPolicy {
 	return *p
 }
 
-// SetCollectionRLSPolicy sets the RLS policy for a named collection on this
-// manager. All existing and future Collection handles for that name observe
-// the updated policy immediately.
-func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy) {
-	if m == nil || name == "" {
+type swapBackupRLSBinding struct {
+	token                uint64
+	incarnation          uint64
+	prev                 RLSPolicy
+	hadSlot              bool
+	prevExplicitDisabled bool
+}
+
+type swapBackupRLSKey struct {
+	db          *backenddb.DB
+	name        string
+	incarnation uint64
+}
+
+type dbSwapBackupRLSNameKey struct {
+	db   *backenddb.DB
+	name string
+}
+
+type dbSwapBackupRLSEntry struct {
+	incarnation uint64
+	policy      RLSPolicy
+}
+
+var (
+	swapBackupRLSRegistryMu sync.Mutex
+	swapBackupRLSRegistry   = make(map[swapBackupRLSKey][]*CollectionManager)
+
+	dbSwapBackupRLSMu         sync.RWMutex
+	dbSwapBackupRLS           = make(map[dbSwapBackupRLSNameKey]dbSwapBackupRLSEntry)
+	dbSwapBackupRLSCloseHooks = make(map[*backenddb.DB]struct{})
+	dbSwapBackupRLSCount      atomic.Int64
+)
+
+func clearDBSwapBackupRLSPoliciesForDB(db *backenddb.DB) {
+	if db == nil {
+		return
+	}
+	dbSwapBackupRLSMu.Lock()
+	for k := range dbSwapBackupRLS {
+		if k.db == db {
+			delete(dbSwapBackupRLS, k)
+			dbSwapBackupRLSCount.Add(-1)
+		}
+	}
+	delete(dbSwapBackupRLSCloseHooks, db)
+	dbSwapBackupRLSMu.Unlock()
+
+	swapBackupRLSRegistryMu.Lock()
+	for k := range swapBackupRLSRegistry {
+		if k.db == db {
+			delete(swapBackupRLSRegistry, k)
+		}
+	}
+	swapBackupRLSRegistryMu.Unlock()
+}
+
+func setDBSwapBackupRLSPolicy(db *backenddb.DB, name string, incarnation uint64, policy RLSPolicy) {
+	if db == nil || name == "" || incarnation == 0 {
 		return
 	}
 	norm := normalizeRLSPolicy(policy)
+	if !norm.Enabled {
+		return
+	}
+	key := dbSwapBackupRLSNameKey{db: db, name: name}
+	dbSwapBackupRLSMu.Lock()
+	if _, registered := dbSwapBackupRLSCloseHooks[db]; registered {
+		if _, existed := dbSwapBackupRLS[key]; !existed {
+			dbSwapBackupRLSCount.Add(1)
+		}
+		dbSwapBackupRLS[key] = dbSwapBackupRLSEntry{
+			incarnation: incarnation,
+			policy:      norm,
+		}
+		dbSwapBackupRLSMu.Unlock()
+		return
+	}
+	dbSwapBackupRLSMu.Unlock()
+
+	// Register backend-lifetime cleanup atomically with inserting the first
+	// entry for db so closed backends never retain policies or closures while
+	// surviving managers sharing an open backend keep protection intact.
+	_, _ = db.RegisterCloseHookIfOpenAfter(func() bool {
+		dbSwapBackupRLSMu.Lock()
+		defer dbSwapBackupRLSMu.Unlock()
+		if _, existed := dbSwapBackupRLS[key]; !existed {
+			dbSwapBackupRLSCount.Add(1)
+		}
+		dbSwapBackupRLS[key] = dbSwapBackupRLSEntry{
+			incarnation: incarnation,
+			policy:      norm,
+		}
+		if _, registered := dbSwapBackupRLSCloseHooks[db]; registered {
+			return false
+		}
+		dbSwapBackupRLSCloseHooks[db] = struct{}{}
+		return true
+	}, func() error {
+		clearDBSwapBackupRLSPoliciesForDB(db)
+		return nil
+	})
+}
+
+func deleteDBSwapBackupRLSPolicy(db *backenddb.DB, name string, incarnation uint64) {
+	if db == nil || name == "" {
+		return
+	}
+	key := dbSwapBackupRLSNameKey{db: db, name: name}
+	dbSwapBackupRLSMu.Lock()
+	if cur, ok := dbSwapBackupRLS[key]; ok && (incarnation == 0 || cur.incarnation == incarnation) {
+		delete(dbSwapBackupRLS, key)
+		dbSwapBackupRLSCount.Add(-1)
+	}
+	dbSwapBackupRLSMu.Unlock()
+}
+
+func lookupDBSwapBackupRLSPolicy(db *backenddb.DB, name string) (RLSPolicy, bool) {
+	if db == nil || name == "" || dbSwapBackupRLSCount.Load() == 0 {
+		return RLSPolicy{}, false
+	}
+	key := dbSwapBackupRLSNameKey{db: db, name: name}
+	dbSwapBackupRLSMu.RLock()
+	cur, ok := dbSwapBackupRLS[key]
+	dbSwapBackupRLSMu.RUnlock()
+	if !ok || !cur.policy.Enabled {
+		return RLSPolicy{}, false
+	}
+	return cur.policy, true
+}
+
+func hasDBSwapBackupRLSForScopeExcluding(db *backenddb.DB, exact, prefix string, excluded map[string]struct{}) bool {
+	if db == nil || dbSwapBackupRLSCount.Load() == 0 {
+		return false
+	}
+	dbSwapBackupRLSMu.RLock()
+	defer dbSwapBackupRLSMu.RUnlock()
+	if exact != "" {
+		if _, off := excluded[exact]; off {
+			return false
+		}
+		cur, ok := dbSwapBackupRLS[dbSwapBackupRLSNameKey{db: db, name: exact}]
+		return ok && cur.policy.Enabled
+	}
+	for k, cur := range dbSwapBackupRLS {
+		if k.db != db || !cur.policy.Enabled {
+			continue
+		}
+		if _, off := excluded[k.name]; off {
+			continue
+		}
+		if prefix == "" || strings.HasPrefix(k.name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func moveSwapBackupRLSPolicyForDBIncarnation(db *backenddb.DB, from string, fromInc uint64, to string, toInc uint64) {
+	if db == nil || from == "" || to == "" || from == to || fromInc == 0 {
+		return
+	}
+	if toInc == 0 {
+		toInc = fromInc
+	}
+	// Move DB-scoped backup RLS entry atomically from (db, from) to (db, to).
+	var movedDBPolicy RLSPolicy
+	var hadDBPolicy bool
+	fromNameKey := dbSwapBackupRLSNameKey{db: db, name: from}
+	toNameKey := dbSwapBackupRLSNameKey{db: db, name: to}
+	dbSwapBackupRLSMu.Lock()
+	if cur, ok := dbSwapBackupRLS[fromNameKey]; ok && cur.incarnation == fromInc {
+		movedDBPolicy = cur.policy
+		hadDBPolicy = cur.policy.Enabled
+		delete(dbSwapBackupRLS, fromNameKey)
+		if _, toExisted := dbSwapBackupRLS[toNameKey]; toExisted {
+			// Net count decreases by 1 because from was removed and to replaced.
+			dbSwapBackupRLSCount.Add(-1)
+		}
+		dbSwapBackupRLS[toNameKey] = dbSwapBackupRLSEntry{
+			incarnation: toInc,
+			policy:      cur.policy,
+		}
+	}
+	dbSwapBackupRLSMu.Unlock()
+
+	// Move every registered manager's temporary swap-backup binding from `from`
+	// to `to`, restoring `from`'s prior policy so reusing `from` never inherits
+	// the stale backup policy.
+	oldKey := swapBackupRLSKey{db: db, name: from, incarnation: fromInc}
+	swapBackupRLSRegistryMu.Lock()
+	list := swapBackupRLSRegistry[oldKey]
+	delete(swapBackupRLSRegistry, oldKey)
+	swapBackupRLSRegistryMu.Unlock()
+
+	for _, mgr := range list {
+		if mgr == nil {
+			continue
+		}
+		mgr.moveSwapBackupRLSPolicyByIncarnation(from, fromInc, to, toInc, movedDBPolicy, hadDBPolicy)
+	}
+}
+
+func (m *CollectionManager) moveSwapBackupRLSPolicyByIncarnation(from string, fromInc uint64, to string, toInc uint64, fallbackPolicy RLSPolicy, hasFallback bool) {
+	if m == nil || from == "" || to == "" || fromInc == 0 {
+		return
+	}
+	db := m.rawBackendDB()
+	var (
+		moved       bool
+		restoredOff bool
+		bindTo      bool
+		policyTo    RLSPolicy
+		oldToInc    uint64
+	)
 	m.rlsMu.Lock()
+	b, ok := m.swapBackupRLS[from]
+	if ok && b.incarnation == fromInc {
+		moved = true
+		if slot, hasSlot := m.rlsPolicies[from]; hasSlot && slot != nil {
+			policyTo = slot.load()
+		}
+		if !policyTo.Enabled && hasFallback {
+			policyTo = fallbackPolicy
+		}
+		delete(m.swapBackupRLS, from)
+		m.restoreSwapBackupRLSBindingLocked(from, b)
+		restoredOff = !b.hadSlot || !b.prev.Enabled
+		if policyTo.Enabled {
+			// Preserve any explicit non-temporary policy already set on `to`,
+			// otherwise carry the temporary binding onto `to`.
+			var prevTo RLSPolicy
+			var hadToSlot bool
+			var prevToExplicitDisabled bool
+			var hasExplicitTo bool
+			if existingTo, hasTempTo := m.swapBackupRLS[to]; hasTempTo {
+				oldToInc = existingTo.incarnation
+				prevTo = existingTo.prev
+				hadToSlot = existingTo.hadSlot
+				prevToExplicitDisabled = existingTo.prevExplicitDisabled
+			} else {
+				_, prevToExplicitDisabled = m.rlsExplicitDisabled[to]
+				if slot, hasSlot := m.rlsPolicies[to]; hasSlot && slot != nil {
+					prevTo = slot.load()
+					hadToSlot = true
+					hasExplicitTo = prevTo.Enabled
+				}
+			}
+			if !hasExplicitTo {
+				m.setExplicitRLSDisabledLocked(to, false)
+				m.setCollectionRLSPolicyLocked(to, policyTo)
+				m.swapBackupRLSSeq++
+				tok := m.swapBackupRLSSeq
+				if m.swapBackupRLS == nil {
+					m.swapBackupRLS = make(map[string]swapBackupRLSBinding)
+				}
+				m.swapBackupRLS[to] = swapBackupRLSBinding{
+					token:                tok,
+					incarnation:          toInc,
+					prev:                 prevTo,
+					hadSlot:              hadToSlot,
+					prevExplicitDisabled: prevToExplicitDisabled,
+				}
+				bindTo = true
+			}
+		}
+	}
+	m.rlsMu.Unlock()
+	if !moved {
+		return
+	}
+	m.rlsBitmapCache.InvalidateCollection(from)
+	m.rlsBitmapCache.InvalidateCollection(to)
+	if oldToInc != 0 && oldToInc != toInc {
+		unregisterSwapBackupRLSManager(db, to, oldToInc, m)
+	}
+	if bindTo && toInc != 0 {
+		registerSwapBackupRLSManager(db, to, toInc, m)
+	}
+	if restoredOff {
+		m.invalidatePersistedChangeStreamHistoryForCollection(from)
+	}
+}
+
+func registerSwapBackupRLSManager(db *backenddb.DB, name string, incarnation uint64, m *CollectionManager) {
+	if db == nil || name == "" || incarnation == 0 || m == nil {
+		return
+	}
+	key := swapBackupRLSKey{db: db, name: name, incarnation: incarnation}
+	swapBackupRLSRegistryMu.Lock()
+	list := swapBackupRLSRegistry[key]
+	found := false
+	for _, existing := range list {
+		if existing == m {
+			found = true
+			break
+		}
+	}
+	if !found {
+		swapBackupRLSRegistry[key] = append(list, m)
+	}
+	swapBackupRLSRegistryMu.Unlock()
+}
+
+func unregisterSwapBackupRLSManager(db *backenddb.DB, name string, incarnation uint64, m *CollectionManager) {
+	if db == nil || name == "" || incarnation == 0 || m == nil {
+		return
+	}
+	key := swapBackupRLSKey{db: db, name: name, incarnation: incarnation}
+	swapBackupRLSRegistryMu.Lock()
+	list := swapBackupRLSRegistry[key]
+	for i := 0; i < len(list); {
+		if list[i] == m {
+			list[i] = list[len(list)-1]
+			list[len(list)-1] = nil
+			list = list[:len(list)-1]
+			continue
+		}
+		i++
+	}
+	if len(list) == 0 {
+		delete(swapBackupRLSRegistry, key)
+	} else {
+		swapBackupRLSRegistry[key] = list
+	}
+	swapBackupRLSRegistryMu.Unlock()
+}
+
+func restoreSwapBackupRLSPolicyForDBIncarnation(db *backenddb.DB, name string, incarnation uint64) {
+	restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(db, name, incarnation, true)
+}
+
+func restoreSwapBackupRLSPolicyForDBIncarnationWithHistory(db *backenddb.DB, name string, incarnation uint64, invalidateHistory bool) {
+	if db == nil || name == "" || incarnation == 0 {
+		return
+	}
+	deleteDBSwapBackupRLSPolicy(db, name, incarnation)
+	key := swapBackupRLSKey{db: db, name: name, incarnation: incarnation}
+	swapBackupRLSRegistryMu.Lock()
+	list := swapBackupRLSRegistry[key]
+	delete(swapBackupRLSRegistry, key)
+	swapBackupRLSRegistryMu.Unlock()
+	for _, mgr := range list {
+		if mgr != nil {
+			mgr.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, incarnation, invalidateHistory)
+		}
+	}
+}
+
+func (m *CollectionManager) clearSwapBackupRLSRegistry() {
+	if m == nil {
+		return
+	}
+	db := m.rawBackendDB()
+	m.rlsMu.Lock()
+	if len(m.swapBackupRLS) == 0 {
+		m.rlsMu.Unlock()
+		return
+	}
+	type entry struct {
+		name string
+		inc  uint64
+	}
+	entries := make([]entry, 0, len(m.swapBackupRLS))
+	for name, b := range m.swapBackupRLS {
+		if b.incarnation != 0 {
+			entries = append(entries, entry{name: name, inc: b.incarnation})
+		}
+	}
+	m.rlsMu.Unlock()
+	for _, e := range entries {
+		unregisterSwapBackupRLSManager(db, e.name, e.inc, m)
+	}
+}
+
+func (m *CollectionManager) recomputeRLSAnyEnabledLocked() {
+	anyEnabled := false
+	for _, s := range m.rlsPolicies {
+		if s != nil && s.enabled.Load() {
+			anyEnabled = true
+			break
+		}
+	}
+	m.rlsAnyEnabled.Store(anyEnabled)
+}
+
+func (m *CollectionManager) setCollectionRLSPolicyLocked(name string, norm RLSPolicy) {
 	if m.rlsPolicies == nil {
 		m.rlsPolicies = make(map[string]*rlsPolicySlot)
 	}
@@ -281,61 +661,307 @@ func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy
 		m.rlsPolicies[name] = slot
 	}
 	slot.store(norm)
-	anyEnabled := false
-	for _, s := range m.rlsPolicies {
-		if s.enabled.Load() {
-			anyEnabled = true
-			break
+	m.recomputeRLSAnyEnabledLocked()
+}
+
+func (m *CollectionManager) setExplicitRLSDisabledLocked(name string, disabled bool) {
+	if disabled {
+		if m.rlsExplicitDisabled == nil {
+			m.rlsExplicitDisabled = make(map[string]struct{})
+		}
+		if _, exists := m.rlsExplicitDisabled[name]; !exists {
+			m.rlsExplicitDisabled[name] = struct{}{}
+			m.rlsExplicitDisabledCount.Add(1)
+		}
+		return
+	}
+	if _, exists := m.rlsExplicitDisabled[name]; exists {
+		delete(m.rlsExplicitDisabled, name)
+		m.rlsExplicitDisabledCount.Add(-1)
+	}
+}
+
+func (m *CollectionManager) isRLSExplicitlyDisabled(name string) bool {
+	if m == nil || name == "" || m.rlsExplicitDisabledCount.Load() == 0 {
+		return false
+	}
+	m.rlsMu.RLock()
+	_, off := m.rlsExplicitDisabled[name]
+	m.rlsMu.RUnlock()
+	return off
+}
+
+func (m *CollectionManager) snapshotExplicitRLSDisabled() map[string]struct{} {
+	if m == nil || m.rlsExplicitDisabledCount.Load() == 0 {
+		return nil
+	}
+	m.rlsMu.RLock()
+	if len(m.rlsExplicitDisabled) == 0 {
+		m.rlsMu.RUnlock()
+		return nil
+	}
+	out := make(map[string]struct{}, len(m.rlsExplicitDisabled))
+	for name := range m.rlsExplicitDisabled {
+		out[name] = struct{}{}
+	}
+	m.rlsMu.RUnlock()
+	return out
+}
+
+func (m *CollectionManager) restoreSwapBackupRLSBindingLocked(name string, b swapBackupRLSBinding) {
+	m.setExplicitRLSDisabledLocked(name, b.prevExplicitDisabled)
+	if b.hadSlot {
+		m.setCollectionRLSPolicyLocked(name, b.prev)
+		return
+	}
+	if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
+		slot.store(RLSPolicy{})
+		delete(m.rlsPolicies, name)
+	}
+	m.recomputeRLSAnyEnabledLocked()
+}
+
+func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolicy, incarnation uint64) uint64 {
+	if m == nil || name == "" {
+		return 0
+	}
+	norm := normalizeRLSPolicy(policy)
+	if norm.Enabled && incarnation == 0 {
+		// Cleanup and reverse-swap restoration match temporary backup bindings
+		// strictly by nonzero incarnation, so never install an enabled
+		// temporary policy without a persisted incarnation.
+		return 0
+	}
+	db := m.rawBackendDB()
+	var oldInc uint64
+	m.rlsMu.Lock()
+	var prev RLSPolicy
+	var hadSlot bool
+	var prevExplicitDisabled bool
+	if existing, ok := m.swapBackupRLS[name]; ok {
+		if incarnation == 0 || existing.incarnation != incarnation {
+			oldInc = existing.incarnation
+		}
+		// Preserve the original pre-temporary baseline across both same- and
+		// cross-incarnation temporary rebinds so restoration never snapshots a
+		// superseded temporary binding as the permanent policy.
+		prev = existing.prev
+		hadSlot = existing.hadSlot
+		prevExplicitDisabled = existing.prevExplicitDisabled
+	} else {
+		_, prevExplicitDisabled = m.rlsExplicitDisabled[name]
+		if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
+			prev = slot.load()
+			hadSlot = true
 		}
 	}
-	m.rlsAnyEnabled.Store(anyEnabled)
+	m.setExplicitRLSDisabledLocked(name, false)
+	m.setCollectionRLSPolicyLocked(name, norm)
+	m.swapBackupRLSSeq++
+	tok := m.swapBackupRLSSeq
+	if m.swapBackupRLS == nil {
+		m.swapBackupRLS = make(map[string]swapBackupRLSBinding)
+	}
+	m.swapBackupRLS[name] = swapBackupRLSBinding{
+		token:                tok,
+		incarnation:          incarnation,
+		prev:                 prev,
+		hadSlot:              hadSlot,
+		prevExplicitDisabled: prevExplicitDisabled,
+	}
+	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
+	if oldInc != 0 && oldInc != incarnation {
+		unregisterSwapBackupRLSManager(db, name, oldInc, m)
+		deleteDBSwapBackupRLSPolicy(db, name, oldInc)
+	}
+	if incarnation != 0 {
+		registerSwapBackupRLSManager(db, name, incarnation, m)
+		if norm.Enabled {
+			setDBSwapBackupRLSPolicy(db, name, incarnation, norm)
+		} else {
+			// On a disabled rebind for the same lease incarnation, clear the
+			// matching backend entry while keeping manager registration and
+			// restoration state intact so incarnation cleanup restores the
+			// pre-temporary baseline.
+			deleteDBSwapBackupRLSPolicy(db, name, incarnation)
+		}
+	}
+	return tok
+}
+
+func (m *CollectionManager) restoreSwapBackupRLSPolicyByToken(name string, token uint64) {
+	if m == nil || name == "" || token == 0 {
+		return
+	}
+	db := m.rawBackendDB()
+	m.rlsMu.Lock()
+	b, ok := m.swapBackupRLS[name]
+	if !ok || b.token != token {
+		m.rlsMu.Unlock()
+		return
+	}
+	delete(m.swapBackupRLS, name)
+	m.restoreSwapBackupRLSBindingLocked(name, b)
+	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
+	if b.incarnation != 0 {
+		unregisterSwapBackupRLSManager(db, name, b.incarnation, m)
+		deleteDBSwapBackupRLSPolicy(db, name, b.incarnation)
+	}
+	// Token-based restoration is only used when rolling back or reconciling a
+	// swap that did not install, so the backup never became visible or emitted
+	// events; do not trim durable change-stream history for prior public names.
+}
+
+func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string, incarnation uint64) {
+	m.restoreSwapBackupRLSPolicyByIncarnationWithHistory(name, incarnation, true)
+}
+
+func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnationWithHistory(name string, incarnation uint64, invalidateHistory bool) {
+	if m == nil || name == "" || incarnation == 0 {
+		return
+	}
+	db := m.rawBackendDB()
+	m.rlsMu.Lock()
+	b, ok := m.swapBackupRLS[name]
+	if !ok || b.incarnation == 0 || b.incarnation != incarnation {
+		m.rlsMu.Unlock()
+		return
+	}
+	delete(m.swapBackupRLS, name)
+	m.restoreSwapBackupRLSBindingLocked(name, b)
+	m.rlsMu.Unlock()
+	m.rlsBitmapCache.InvalidateCollection(name)
+	unregisterSwapBackupRLSManager(db, name, incarnation, m)
+	deleteDBSwapBackupRLSPolicy(db, name, incarnation)
+	if invalidateHistory && (!b.hadSlot || !b.prev.Enabled) {
+		m.invalidatePersistedChangeStreamHistoryForCollection(name)
+	}
+}
+
+// SetCollectionRLSPolicy sets the RLS policy for a named collection on this
+// manager. All existing and future Collection handles for that name observe
+// the updated policy immediately.
+func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy) {
+	if m == nil || name == "" {
+		return
+	}
+	norm := normalizeRLSPolicy(policy)
+	db := m.rawBackendDB()
+	m.rlsMu.Lock()
+	var oldInc uint64
+	if b, ok := m.swapBackupRLS[name]; ok {
+		oldInc = b.incarnation
+		delete(m.swapBackupRLS, name)
+	}
+	m.setCollectionRLSPolicyLocked(name, norm)
+	m.setExplicitRLSDisabledLocked(name, !norm.Enabled)
+	if oldInc != 0 {
+		unregisterSwapBackupRLSManager(db, name, oldInc, m)
+	}
 	m.rlsMu.Unlock()
 	m.rlsBitmapCache.InvalidateCollection(name)
 }
 
-// CollectionRLSPolicy returns the effective RLS policy for a named collection.
-func (m *CollectionManager) CollectionRLSPolicy(name string) RLSPolicy {
+func (m *CollectionManager) hasAnyRLSEnabled() bool {
+	return m != nil && (m.rlsAnyEnabled.Load() || dbSwapBackupRLSCount.Load() > 0)
+}
+
+func (m *CollectionManager) collectionRequiresUnavailableRLS(meta CollectionMeta) bool {
+	return meta.RequiresRLS && !m.CollectionRLSPolicy(meta.Name).Enabled
+}
+
+// hasExplicitPublicRLSPolicy reports whether name has an enabled RLS policy
+// explicitly configured via SetCollectionRLSPolicy on this manager (distinguished
+// from temporary swap-backup or private-staging bindings).
+func (m *CollectionManager) hasExplicitPublicRLSPolicy(name string) bool {
 	if m == nil || name == "" || !m.rlsAnyEnabled.Load() {
-		return RLSPolicy{}
+		return false
 	}
 	m.rlsMu.RLock()
 	slot := m.rlsPolicies[name]
+	_, isTempBackup := m.swapBackupRLS[name]
 	m.rlsMu.RUnlock()
-	if slot == nil {
+	if isTempBackup || slot == nil {
+		return false
+	}
+	return slot.enabled.Load()
+}
+
+// CollectionRLSPolicy returns the effective RLS policy for a named collection.
+func (m *CollectionManager) CollectionRLSPolicy(name string) RLSPolicy {
+	if m == nil || name == "" || !m.hasAnyRLSEnabled() {
 		return RLSPolicy{}
 	}
-	return slot.load()
+	if m.isRLSExplicitlyDisabled(name) {
+		return RLSPolicy{}
+	}
+	if m.rlsAnyEnabled.Load() {
+		m.rlsMu.RLock()
+		slot := m.rlsPolicies[name]
+		m.rlsMu.RUnlock()
+		if slot != nil {
+			if pol := slot.load(); pol.Enabled {
+				return pol
+			}
+		}
+	}
+	if pol, ok := lookupDBSwapBackupRLSPolicy(m.rawBackendDB(), name); ok {
+		return pol
+	}
+	return RLSPolicy{}
 }
 
 func (m *CollectionManager) rlsEnabledForCollection(name string) bool {
-	if m == nil || name == "" || !m.rlsAnyEnabled.Load() {
+	if m == nil || name == "" || !m.hasAnyRLSEnabled() {
 		return false
 	}
-	m.rlsMu.RLock()
-	slot := m.rlsPolicies[name]
-	m.rlsMu.RUnlock()
-	return slot != nil && slot.enabled.Load()
-}
-
-func (m *CollectionManager) rlsEnabledForScope(exact, prefix string) bool {
-	if m == nil || !m.rlsAnyEnabled.Load() {
+	if m.isRLSExplicitlyDisabled(name) {
 		return false
 	}
-	m.rlsMu.RLock()
-	defer m.rlsMu.RUnlock()
-	if exact != "" {
-		slot := m.rlsPolicies[exact]
-		return slot != nil && slot.enabled.Load()
-	}
-	for name, slot := range m.rlsPolicies {
-		if !slot.enabled.Load() {
-			continue
-		}
-		if prefix == "" || strings.HasPrefix(name, prefix) {
+	if m.rlsAnyEnabled.Load() {
+		m.rlsMu.RLock()
+		slot := m.rlsPolicies[name]
+		m.rlsMu.RUnlock()
+		if slot != nil && slot.enabled.Load() {
 			return true
 		}
 	}
-	return false
+	_, ok := lookupDBSwapBackupRLSPolicy(m.rawBackendDB(), name)
+	return ok
+}
+
+func (m *CollectionManager) rlsEnabledForScope(exact, prefix string) bool {
+	if m == nil || !m.hasAnyRLSEnabled() {
+		return false
+	}
+	if exact != "" && m.isRLSExplicitlyDisabled(exact) {
+		return false
+	}
+	if m.rlsAnyEnabled.Load() {
+		m.rlsMu.RLock()
+		if exact != "" {
+			slot := m.rlsPolicies[exact]
+			enabled := slot != nil && slot.enabled.Load()
+			m.rlsMu.RUnlock()
+			if enabled {
+				return true
+			}
+		} else {
+			for name, slot := range m.rlsPolicies {
+				if !slot.enabled.Load() {
+					continue
+				}
+				if prefix == "" || strings.HasPrefix(name, prefix) {
+					m.rlsMu.RUnlock()
+					return true
+				}
+			}
+			m.rlsMu.RUnlock()
+		}
+	}
+	return hasDBSwapBackupRLSForScopeExcluding(m.rawBackendDB(), exact, prefix, m.snapshotExplicitRLSDisabled())
 }
 
 // SetRLSPolicy configures engine-level Row-Level Security for this collection.
@@ -370,12 +996,12 @@ func (c *Collection) RLSEnabled() bool {
 		return false
 	}
 	if c.manager != nil && c.name != "" {
-		if !c.manager.rlsAnyEnabled.Load() {
-			return false
+		if c.manager.rlsEnabledForCollection(c.name) {
+			return true
 		}
-		return c.manager.rlsEnabledForCollection(c.name)
+		return c.currentMeta().RequiresRLS
 	}
-	return c.rlsLocal.enabled.Load()
+	return c.rlsLocal.enabled.Load() || c.currentMeta().RequiresRLS
 }
 
 // ResolveRLSPrincipal validates the caller's RLS Principal from ctx.
@@ -386,8 +1012,19 @@ func (c *Collection) ResolveRLSPrincipal(ctx context.Context) (p Principal, poli
 	if !c.RLSEnabled() {
 		return Principal{}, RLSPolicy{}, true, nil
 	}
+	return c.resolveRLSPrincipalForMeta(ctx, c.currentMeta())
+}
+
+func (c *Collection) resolveRLSPrincipalForMeta(ctx context.Context, meta CollectionMeta) (p Principal, policy RLSPolicy, bypass bool, err error) {
 	policy = c.RLSPolicy()
 	if !policy.Enabled {
+		if meta.RequiresRLS {
+			p, ok := PrincipalFromContext(ctx)
+			if ok && p.AllowBypass {
+				return p, RLSPolicy{}, true, nil
+			}
+			return Principal{}, RLSPolicy{}, false, ErrRLSMissingPrincipal
+		}
 		return Principal{}, RLSPolicy{}, true, nil
 	}
 	p, ok := PrincipalFromContext(ctx)
@@ -1430,12 +2067,26 @@ func (c *Collection) getUnchecked(documentID []byte) ([]byte, error) {
 // cross-tenant documents return (dst[:0], "", false, nil) so callers treat them
 // identically to missing rows.
 func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.GetIntoWithFormat(documentID, dst)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return dst[:0], "", false, err
+		val, fmtID, found, fastErr := c.GetIntoWithFormat(documentID, dst)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return val, fmtID, found, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return dst[:0], "", false, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return dst[:0], "", false, err
+		}
 	}
 	var (
 		val   []byte
@@ -1449,7 +2100,7 @@ func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []
 		readDst = nil
 	}
 	if c != nil && c.nativeJSON != nil {
-		val, fmtID, found, err = c.nativeGetIntoWithFormat(documentID, readDst)
+		val, fmtID, found, err = c.nativeGetIntoWithFormatAccess(documentID, readDst, true)
 	} else {
 		val, found, err = c.getIntoUnchecked(documentID, readDst)
 		if err == nil {
@@ -1557,12 +2208,26 @@ func (c *Collection) GetIntoWithFormatBoundedContext(
 // ErrRLSMissingPrincipal, and missing or cross-tenant documents return
 // ErrNotFound so document existence is never leaked.
 func (c *Collection) GetContext(ctx context.Context, documentID []byte) ([]byte, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.Get(documentID)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return nil, err
+		out, fastErr := c.Get(documentID)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return out, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	out, found, err := c.getIntoUnchecked(documentID, nil)
 	if err != nil {
@@ -1594,12 +2259,26 @@ func (c *Collection) GetContext(ctx context.Context, documentID []byte) ([]byte,
 // InsertContext inserts a document while enforcing Row-Level Security using
 // the Principal in ctx.
 func (c *Collection) InsertContext(ctx context.Context, id, document []byte) ([]byte, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.Insert(id, document)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return nil, err
+		outID, fastErr := c.Insert(id, document)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return outID, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !bypass {
 		if err := c.CheckRLSWrite(ctx, p, policy, document); err != nil {
@@ -1613,12 +2292,26 @@ func (c *Collection) InsertContext(ctx context.Context, id, document []byte) ([]
 // Security. Every document is validated before mutating storage so a single
 // unauthorized document rejects the entire batch atomically.
 func (c *Collection) InsertBatchContext(ctx context.Context, ids, documents [][]byte) ([][]byte, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.InsertBatch(ids, documents)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return nil, err
+		outIDs, fastErr := c.InsertBatch(ids, documents)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return outIDs, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !bypass {
 		for _, doc := range documents {
@@ -1634,12 +2327,26 @@ func (c *Collection) InsertBatchContext(ctx context.Context, ids, documents [][]
 // both the existing stored document (ReadPredicate) and the replacement
 // document (WriteCheck).
 func (c *Collection) ReplaceContext(ctx context.Context, documentID, document []byte) (bool, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.Replace(documentID, document)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return false, err
+		matched, fastErr := c.Replace(documentID, document)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return matched, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return false, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return false, err
+		}
 	}
 	if bypass {
 		matched, _, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
@@ -1682,12 +2389,26 @@ func (c *Collection) ReplaceContext(ctx context.Context, documentID, document []
 // existing stored document must satisfy ReadPredicate before update is invoked,
 // and any modified replacement must satisfy WriteCheck before commit.
 func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error)) (bool, bool, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.Update(documentID, update)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return false, false, err
+		matched, modified, fastErr := c.Update(documentID, update)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return matched, modified, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return false, false, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return false, false, err
+		}
 	}
 	if bypass {
 		return c.updateWithChangeOpUnchecked(documentID, update, ChangeOpUpdate, nil)
@@ -1727,9 +2448,6 @@ func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, updat
 // DeleteContext deletes a document by ID while enforcing RLS ReadPredicate
 // against the existing stored document.
 func (c *Collection) DeleteContext(ctx context.Context, documentID []byte) error {
-	if !c.RLSEnabled() {
-		return c.Delete(documentID)
-	}
 	_, err := c.DeleteDocumentContext(ctx, documentID)
 	return err
 }
@@ -1737,12 +2455,26 @@ func (c *Collection) DeleteContext(ctx context.Context, documentID []byte) error
 // DeleteDocumentContext removes a document by ID while enforcing RLS
 // ReadPredicate against the existing stored document before deletion.
 func (c *Collection) DeleteDocumentContext(ctx context.Context, documentID []byte) (bool, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.DeleteDocument(documentID)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return false, err
+		deleted, fastErr := c.DeleteDocument(documentID)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return deleted, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return false, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return false, err
+		}
 	}
 	if bypass {
 		return c.deleteDocumentIfUnchecked(documentID, nil)
@@ -1772,12 +2504,26 @@ func (c *Collection) DeleteDocumentContext(ctx context.Context, documentID []byt
 // DeleteBatchContext deletes a batch of documents while enforcing RLS
 // ReadPredicate on every existing document before removing it.
 func (c *Collection) DeleteBatchContext(ctx context.Context, documentIDs [][]byte) (int, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.DeleteBatch(documentIDs)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return 0, err
+		deleted, fastErr := c.DeleteBatch(documentIDs)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return deleted, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return 0, err
+		}
 	}
 	if bypass {
 		// Use the predicate batch-delete path so preimages are captured for

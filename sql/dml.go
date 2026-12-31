@@ -333,7 +333,7 @@ func execUpdateCore(
 			defer joinRes.releaseIDChunks()
 			defer joinRes.releaseMatchedIDs()
 			defer joinRes.releaseJoinedSlab()
-			allOps, opsLease, err = evalMultiUpdateOpsWithDocConstraintsCore(joinRes, stmt.Assignments, params, schema, dc, true)
+			allOps, opsLease, err = evalMultiUpdateOpsWithMetaCore(joinRes, stmt.Assignments, params, schema, meta, true)
 			if err != nil {
 				return 0, stats, err
 			}
@@ -365,7 +365,7 @@ func execUpdateCore(
 
 	// Compile assignments into structured patch ops.
 	var opsBuf [4]compiledUpdateOp
-	ops, err := compileUpdateOpsWithDocConstraintsInto(opsBuf[:0], ctx, stmt.Assignments, params, schema, dc, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithMetaInto(opsBuf[:0], ctx, stmt.Assignments, params, schema, meta, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -619,6 +619,13 @@ func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, as
 }
 
 func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, dc *collections.DocumentConstraints, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
+	var meta collections.CollectionMeta
+	meta.Options.DocumentConstraints = dc
+	return compileUpdateOpsWithMetaInto(dst, ctx, assignments, params, schema, meta, mgr, table)
+}
+
+func compileUpdateOpsWithMetaInto(dst []compiledUpdateOp, ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, meta collections.CollectionMeta, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
+	dc := meta.Options.DocumentConstraints
 	var ops []compiledUpdateOp
 	if dst != nil && cap(dst) >= len(assignments) {
 		ops = dst[:0]
@@ -665,20 +672,22 @@ func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.
 				}
 				rowCol = sc
 			}
-		} else if dc != nil {
-			a.Column = resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
-			var dcErr error
-			rowCol, dcErr = docConstraintRowColDef(dc, a.Column)
-			if dcErr != nil {
-				return nil, dcErr
-			}
-			if err := rejectDocNestedDomainUpdate(ctx, mgr, table, dc, a.Column, &enumCols, &enumColsLoaded); err != nil {
-				return nil, err
+		} else {
+			a.Column = resolveDocMetaColumn(meta, a.Column, a.ColumnQuoted)
+			if dc != nil {
+				var dcErr error
+				rowCol, dcErr = docConstraintRowColDef(dc, a.Column)
+				if dcErr != nil {
+					return nil, dcErr
+				}
+				if err := rejectDocNestedDomainUpdate(ctx, mgr, table, dc, a.Column, &enumCols, &enumColsLoaded); err != nil {
+					return nil, err
+				}
 			}
 		}
 		// Check for increment pattern: col = col + delta or col = col - delta.
 		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
-			if id, ok := bin.Left.(*IdentExpr); ok && isSameDocUpdateTarget(dc, a.Column, id) {
+			if id, ok := bin.Left.(*IdentExpr); ok && isSameDocUpdateTargetForMeta(meta, a.Column, id) {
 				dv, err := evalDMLExprContext(ctx, bin.Right, params, mgr)
 				if err != nil {
 					return nil, err
@@ -1784,6 +1793,10 @@ func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	return patchJSONDocumentWithDomainChecks(context.Background(), current, ops, nil)
 }
 
+func patchJSONDocumentVerified(current []byte, ops []compiledUpdateOp) ([]byte, bool, bool, error) {
+	return patchJSONDocumentWithDomainChecksVerified(context.Background(), current, ops, nil)
+}
+
 type flatJSONField struct {
 	ks, ke int
 	vs, ve int
@@ -2142,8 +2155,13 @@ func encodeFlatJSONInc(dst []byte, valBytes []byte, op compiledUpdateOp) ([]byte
 // the output buffer once, so late fallbacks allocate zero bytes and
 // shrinking/growing string replacements never over-allocate or reallocate.
 func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool) {
+	out, changed, _, handled := trySpliceFlatJSONFieldsVerified(current, fields, ops)
+	return out, changed, handled
+}
+
+func trySpliceFlatJSONFieldsVerified(current []byte, fields []flatJSONField, ops []compiledUpdateOp) ([]byte, bool, bool, bool) {
 	if !canSpliceFlatJSONOps(ops) || len(fields) > 32 {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	var (
 		matchedMask uint32
@@ -2152,17 +2170,18 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		numBuf      [32][20]byte
 		numLen      [32]uint8
 	)
+	notNullIncVerified := true
 	outLen := 2 // '{' + '}'
 	for fi, f := range fields {
 		keyBytes := current[f.ks:f.ke]
 		if fi > 0 {
 			if bytes.Compare(prevKey, keyBytes) >= 0 {
-				return nil, false, false
+				return nil, false, false, false
 			}
 			outLen++ // ','
 		}
 		if needsJSONMarshalEscape(keyBytes) {
-			return nil, false, false
+			return nil, false, false, false
 		}
 		prevKey = keyBytes
 		outLen += len(keyBytes) + 3 // '"' + key + '":'
@@ -2177,7 +2196,7 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		if opIdx < 0 {
 			if f.kind == 's' {
 				if needsJSONMarshalEscape(current[f.vs:f.ve]) {
-					return nil, false, false
+					return nil, false, false, false
 				}
 				outLen += (f.ve - f.vs) + 2
 			} else {
@@ -2190,7 +2209,7 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		if op.Kind == updateOpSet {
 			if op.Val.IsNullOrMissing() {
 				if op.RowCol != nil && !op.RowCol.Nullable {
-					return nil, false, false
+					return nil, false, false, false
 				}
 				outLen += 4 // "null"
 				continue
@@ -2213,29 +2232,40 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 			case query.KindString:
 				outLen += len(op.Val.Bytes) + 2
 			default:
-				return nil, false, false
+				return nil, false, false, false
 			}
 			continue
 		}
 		// updateOpInc
 		if f.kind == 'z' {
+			if op.RowCol != nil && !op.RowCol.Nullable {
+				notNullIncVerified = false
+			}
 			outLen += 4 // "null"
 			continue
 		}
 		if f.kind != 'n' {
-			return nil, false, false
+			return nil, false, false, false
+		}
+		if op.RowCol != nil && !op.RowCol.Nullable && op.Path != op.RowCol.Name {
+			notNullIncVerified = false
 		}
 		enc, ok := encodeFlatJSONInc(numBuf[fi][:0], current[f.vs:f.ve], op)
 		if !ok {
-			return nil, false, false
+			return nil, false, false, false
 		}
 		numLen[fi] = uint8(len(enc))
 		outLen += len(enc)
 	}
 	for oi := range ops {
-		if matchedMask&(1<<uint(oi)) == 0 && ops[oi].Kind == updateOpSet {
-			// Fall back to map + json.Marshal so inserted keys stay canonically sorted.
-			return nil, false, false
+		if matchedMask&(1<<uint(oi)) == 0 {
+			if ops[oi].Kind == updateOpSet {
+				// Fall back to map + json.Marshal so inserted keys stay canonically sorted.
+				return nil, false, false, false
+			}
+			if ops[oi].Kind == updateOpInc && ops[oi].RowCol != nil && !ops[oi].RowCol.Nullable {
+				notNullIncVerified = false
+			}
 		}
 	}
 	out := make([]byte, 0, outLen)
@@ -2279,7 +2309,7 @@ func trySpliceFlatJSONFields(current []byte, fields []flatJSONField, ops []compi
 		}
 	}
 	out = append(out, '}')
-	return out, !bytes.Equal(current, out), true
+	return out, !bytes.Equal(current, out), notNullIncVerified, true
 }
 
 func buildFlatJSONMap(current []byte, fields []flatJSONField) map[string]any {
@@ -2304,50 +2334,55 @@ func buildFlatJSONMap(current []byte, fields []flatJSONField) map[string]any {
 }
 
 func patchJSONDocumentWithDomainChecks(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, error) {
+	out, changed, _, err := patchJSONDocumentWithDomainChecksVerified(ctx, current, ops, domChecks)
+	return out, changed, err
+}
+
+func patchJSONDocumentWithDomainChecksVerified(ctx context.Context, current []byte, ops []compiledUpdateOp, domChecks []docDomainIncCheck) ([]byte, bool, bool, error) {
 	var fieldBuf [32]flatJSONField
 	if fields, ok := scanFlatJSONFields(current, fieldBuf[:]); ok {
 		if len(domChecks) == 0 {
-			if out, changed, handled := trySpliceFlatJSONFields(current, fields, ops); handled {
-				return out, changed, nil
+			if out, changed, notNullIncVerified, handled := trySpliceFlatJSONFieldsVerified(current, fields, ops); handled {
+				return out, changed, notNullIncVerified, nil
 			}
 		}
 		m := buildFlatJSONMap(current, fields)
 		if err := applyOpsToMap(m, ops); err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 		if len(domChecks) > 0 {
 			if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
-				return nil, false, err
+				return nil, false, false, err
 			}
 		}
 		out, err := json.Marshal(m)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
-		return out, !bytes.Equal(current, out), nil
+		return out, !bytes.Equal(current, out), false, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(current))
 	dec.UseNumber()
 	var m map[string]any
 	if err := dec.Decode(&m); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if m == nil {
 		m = make(map[string]any)
 	}
 	if err := applyOpsToMap(m, ops); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if len(domChecks) > 0 {
 		if err := validateDocDomainIncChecksOnMap(ctx, m, domChecks); err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 	}
 	out, err := json.Marshal(m)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
-	return out, !bytes.Equal(current, out), nil
+	return out, !bytes.Equal(current, out), false, nil
 }
 
 func unmarshalBSONToMap(raw []byte) (map[string]any, error) {
@@ -3807,6 +3842,17 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				}
 			}
 		}
+		if !extracted && collections.IsStagedTemplateV1Envelope(raw) {
+			if len(incPaths) <= len(valsBuf) {
+				vals = valsBuf[:len(incPaths)]
+			} else {
+				vals = make([]collections.ProjectedScalar, len(incPaths))
+			}
+			if _, err := collections.ExtractStagedTemplateV1Fields(raw, incPaths, vals); err != nil {
+				return nil, err
+			}
+			extracted = true
+		}
 		if !extracted {
 			localProj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
 			if err != nil {
@@ -4277,9 +4323,41 @@ func prepareInsertDocsWithMgr(
 	idColIdx int,
 	docColIdx int,
 ) ([][]byte, [][]byte, error) {
+	return prepareInsertDocsWithMgrAndMeta(ctx, mgr, collections.CollectionMeta{}, stmt, params, format, idColIdx, docColIdx)
+}
+
+func prepareInsertDocsWithMgrAndMeta(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	meta collections.CollectionMeta,
+	stmt *InsertStmt,
+	params []ParamValue,
+	format collections.DocumentFormat,
+	idColIdx int,
+	docColIdx int,
+) ([][]byte, [][]byte, error) {
 	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, nil, err
+	}
+	resolvedCols := make([]string, len(stmt.Columns))
+	if docColIdx < 0 {
+		seenCols := make(map[string]struct{}, len(stmt.Columns))
+		for ci, rawCol := range stmt.Columns {
+			if ci == idColIdx {
+				resolvedCols[ci] = rawCol
+				continue
+			}
+			topQuoted := ci < len(stmt.ColumnsQuoted) && stmt.ColumnsQuoted[ci]
+			colName := resolveDocMetaColumn(meta, rawCol, topQuoted)
+			if _, dup := seenCols[colName]; dup {
+				return nil, nil, schemaErr("42701", "treedb/sql: column %q specified more than once in INSERT", colName)
+			}
+			seenCols[colName] = struct{}{}
+			resolvedCols[ci] = colName
+		}
+	} else {
+		copy(resolvedCols, stmt.Columns)
 	}
 	ids := make([][]byte, len(stmt.Rows))
 	docs := make([][]byte, len(stmt.Rows))
@@ -4346,7 +4424,7 @@ func prepareInsertDocsWithMgr(
 		} else {
 			docMap := make(map[string]any, len(stmt.Columns))
 			providedCols := make(map[string]bool, len(stmt.Columns))
-			for ci, colName := range stmt.Columns {
+			for ci, colName := range resolvedCols {
 				if ci == idColIdx {
 					continue
 				}
@@ -4359,13 +4437,36 @@ func prepareInsertDocsWithMgr(
 						continue
 					}
 				}
-				v, err := evalDMLExprContext(ctx, row[ci], params, mgr)
+				var (
+					v   query.Value
+					err error
+				)
+				if ut, isEnum := enumCols[colName]; isEnum && isJSONDomainUserType(ut) {
+					v, err = evalDMLExprForDocJSON(ctx, row[ci], params, mgr)
+				} else {
+					v, err = evalDMLExprContext(ctx, row[ci], params, mgr)
+				}
 				if err != nil {
 					return nil, nil, err
 				}
 				if ut, isEnum := enumCols[colName]; isEnum {
 					if v, err = evalUserTypeCastValueContext(ctx, v, ut); err != nil {
 						return nil, nil, err
+					}
+					if isJSONDomainUserType(ut) && !v.IsNullOrMissing() {
+						_, goVal, _, cErr := convertDocJSONValue(colName, !ut.NotNull, v)
+						if cErr != nil {
+							return nil, nil, cErr
+						}
+						if format == collections.DocumentFormatBSON {
+							goVal, cErr = convertJSONNumbersForBSONExact(sanitizeForBSON(goVal))
+							if cErr != nil {
+								return nil, nil, cErr
+							}
+						}
+						setNestedMap(docMap, colName, goVal)
+						providedCols[colName] = true
+						continue
 					}
 				}
 				setNestedMap(docMap, colName, queryValueToGo(v))
@@ -4380,7 +4481,21 @@ func prepareInsertDocsWithMgr(
 					return nil, nil, err
 				}
 				if !v.IsNullOrMissing() {
-					setNestedMap(docMap, colName, queryValueToGo(v))
+					if isJSONDomainUserType(ut) {
+						_, goVal, _, cErr := convertDocJSONValue(colName, !ut.NotNull, v)
+						if cErr != nil {
+							return nil, nil, cErr
+						}
+						if format == collections.DocumentFormatBSON {
+							goVal, cErr = convertJSONNumbersForBSONExact(sanitizeForBSON(goVal))
+							if cErr != nil {
+								return nil, nil, cErr
+							}
+						}
+						setNestedMap(docMap, colName, goVal)
+					} else {
+						setNestedMap(docMap, colName, queryValueToGo(v))
+					}
 				}
 			}
 			if format == collections.DocumentFormatBSON && len(ids[ri]) > 0 {
@@ -4397,12 +4512,50 @@ func prepareInsertDocsWithMgr(
 }
 
 // serialReserveBlockSize controls how many serial IDs are reserved per durable
-// high-water write. Post-ELR mutex profiling (25dbdf04, c=64 durable pgwire at
-// 8.2k TPS) showed nextSerialValue accounted for 993 ms (17.1%) of total mutex
-// delay at block size 64 (~128 persists/sec under entry.mu). Reserving 4096 IDs
-// cuts durable high-water writes by 64x (~2 persists/sec) with the same
-// gap-on-crash contract.
-const serialReserveBlockSize int64 = 4096
+// high-water write. Reserving 65536 IDs with a 50% async prefetch runway
+// (32768 IDs) keeps durable high-water writes off the hot path at 150K-300K+
+// TPS while preserving the same gap-on-crash contract.
+const (
+	serialReserveBlockSize      int64 = 65536
+	serialReserveSmallBlockSize int64 = 4096
+)
+
+func serialColumnBounds(col *collections.Collection, colName string) (blockSize, maxVal int64) {
+	blockSize = serialReserveBlockSize
+	maxVal = math.MaxInt64
+	if col == nil {
+		return blockSize, maxVal
+	}
+	meta := col.Meta()
+	if meta.Options.RowSchema != nil {
+		for _, rc := range meta.Options.RowSchema.Columns {
+			if rc.Name != colName {
+				continue
+			}
+			switch TypeFromRowColumn(rc).Kind {
+			case SQLTypeInt2:
+				return serialReserveSmallBlockSize, math.MaxInt16
+			case SQLTypeInt4:
+				return blockSize, math.MaxInt32
+			}
+			break
+		}
+	} else if meta.Options.DocumentConstraints != nil {
+		for _, dc := range meta.Options.DocumentConstraints.Columns {
+			if dc.Name != colName {
+				continue
+			}
+			switch TypeFromRowColumn(dc.ToRowColumnDef()).Kind {
+			case SQLTypeInt2:
+				return serialReserveSmallBlockSize, math.MaxInt16
+			case SQLTypeInt4:
+				return blockSize, math.MaxInt32
+			}
+			break
+		}
+	}
+	return blockSize, maxVal
+}
 
 type serialTableKey struct {
 	dbID  any
@@ -4421,6 +4574,8 @@ type serialSeqEntry struct {
 	initialized        bool
 	cur                int64
 	persistedHighWater int64
+	blockSize          int64
+	maxVal             int64
 	// Lock-free fast-path state.
 	// curAtomic >= 0 iff fast path is armed and authoritative for current value;
 	// -1 is the disarmed/evicted sentinel (forces slow path under e.mu and
@@ -4437,7 +4592,7 @@ type serialSeqEntry struct {
 
 func (e *serialSeqEntry) startPrefetch(mgr *collections.CollectionManager, table, colName string, hw int64) {
 	e.mu.Lock()
-	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater == math.MaxInt64 {
+	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater >= e.maxVal {
 		e.mu.Unlock()
 		e.prefetchActive.Store(false)
 		return
@@ -4469,12 +4624,15 @@ func (e *serialSeqEntry) runPrefetch(
 	defer e.prefetchMu.Unlock()
 
 	e.mu.Lock()
-	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater == math.MaxInt64 {
+	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater >= e.maxVal {
 		e.mu.Unlock()
 		return
 	}
-	remaining := math.MaxInt64 - e.persistedHighWater
-	step := serialReserveBlockSize
+	remaining := e.maxVal - e.persistedHighWater
+	step := e.blockSize
+	if step <= 0 {
+		step = serialReserveBlockSize
+	}
 	if remaining < step {
 		step = remaining
 	}
@@ -4488,6 +4646,10 @@ func (e *serialSeqEntry) runPrefetch(
 	e.mu.Lock()
 	if !e.evicted && e.initialized && targetHW > e.persistedHighWater {
 		e.persistedHighWater = targetHW
+		// Clear prefetchActive BEFORE publishing targetHW so any fast-path
+		// batch that observes targetHW and crosses its midpoint can immediately
+		// claim the next prefetch (a reader still observing old hw exits safely
+		// in startPrefetch because e.persistedHighWater != hw).
 		e.prefetchActive.Store(false)
 		cleared = true
 		if e.curAtomic.Load() >= 0 {
@@ -4783,6 +4945,10 @@ func initColumnSerialSequence(mgr *collections.CollectionManager, table, colName
 		entry.initialized = true
 		entry.cur = initialVal
 		entry.persistedHighWater = initialVal
+		if entry.maxVal <= 0 || entry.blockSize <= 0 {
+			col, _ := mgr.OpenCollection(table)
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
+		}
 		_ = persistSerialValueFn(mgr, table, colName, initialVal)
 		entry.armFastPathLocked()
 		unlockSerialSeqEntryForPersist(entry)
@@ -4866,13 +5032,25 @@ func nextSerialValue(
 			for {
 				c := e.curAtomic.Load()
 				hw := e.highWaterAtomic.Load()
-				if c < 0 || c >= hw || c == math.MaxInt64 {
+				if c < 0 || c >= hw {
+					break
+				}
+				maxV := e.maxVal
+				if maxV <= 0 {
+					maxV = math.MaxInt64
+				}
+				if c >= maxV {
 					break
 				}
 				nextVal := c + 1
 				if e.curAtomic.CompareAndSwap(c, nextVal) {
-					if hw < math.MaxInt64 &&
-						nextVal == hw-serialReserveBlockSize/4 &&
+					block := e.blockSize
+					if block <= 0 {
+						block = serialReserveBlockSize
+					}
+					trigger := hw - block/2
+					if hw < maxV &&
+						c < trigger && nextVal >= trigger &&
 						serialTableResetActive.Load() == 0 &&
 						e.prefetchActive.CompareAndSwap(false, true) {
 						e.startPrefetch(mgr, table, colName, hw)
@@ -4900,9 +5078,13 @@ func nextSerialValue(
 			}
 			entry.cur = maxVal
 			entry.persistedHighWater = persisted
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
 			entry.initialized = true
 		}
-		if entry.cur == math.MaxInt64 {
+		if entry.maxVal <= 0 || entry.blockSize <= 0 {
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
+		}
+		if entry.cur >= entry.maxVal {
 			entry.mu.Unlock()
 			return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 		}
@@ -4918,14 +5100,14 @@ func nextSerialValue(
 				continue
 			}
 			entry.disarmFastPathLocked()
-			if entry.cur == math.MaxInt64 {
+			if entry.cur >= entry.maxVal {
 				entry.mu.Unlock()
 				entry.prefetchMu.Unlock()
 				return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 			}
 			if entry.cur >= entry.persistedHighWater {
-				remaining := math.MaxInt64 - entry.cur
-				step := serialReserveBlockSize
+				remaining := entry.maxVal - entry.cur
+				step := entry.blockSize
 				if remaining < step {
 					step = remaining
 				}
@@ -4949,6 +5131,164 @@ func nextSerialValue(
 		entry.armFastPathLocked()
 		entry.mu.Unlock()
 		return next, nil
+	}
+}
+
+func nextSerialValues(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	table string,
+	colName string,
+	count int,
+) (int64, error) {
+	if count <= 0 {
+		return 0, nil
+	}
+	if count == 1 {
+		return nextSerialValue(ctx, mgr, col, table, colName)
+	}
+	n := int64(count)
+	if scope := stagedSerialScopeFromContext(ctx, table); scope != nil {
+		first := int64(0)
+		for i := 0; i < count; i++ {
+			v, err := scope.next(colName)
+			if err != nil {
+				return 0, err
+			}
+			if i == 0 {
+				first = v
+			}
+		}
+		return first, nil
+	}
+	var dbID any
+	if mgr != nil {
+		dbID = mgr.BackendIdentity()
+	}
+	key := serialSeqKey{dbID: dbID, table: table, column: colName}
+	if serialTableResetActive.Load() == 0 {
+		if v, ok := serialSeqFastMap.Load(key); ok {
+			e := v.(*serialSeqEntry)
+			for {
+				c := e.curAtomic.Load()
+				hw := e.highWaterAtomic.Load()
+				if c < 0 || c >= hw {
+					break
+				}
+				maxV := e.maxVal
+				if maxV <= 0 {
+					maxV = math.MaxInt64
+				}
+				if n > maxV-c || c+n > hw {
+					break
+				}
+				endVal := c + n
+				if e.curAtomic.CompareAndSwap(c, endVal) {
+					block := e.blockSize
+					if block <= 0 {
+						block = serialReserveBlockSize
+					}
+					trigger := hw - block/2
+					if hw < maxV &&
+						c < trigger && endVal >= trigger &&
+						serialTableResetActive.Load() == 0 &&
+						e.prefetchActive.CompareAndSwap(false, true) {
+						e.startPrefetch(mgr, table, colName, hw)
+					}
+					return c + 1, nil
+				}
+			}
+		}
+	}
+	for {
+		entry := lockSerialSeqEntry(key)
+		if !entry.initialized {
+			persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
+			if err != nil {
+				entry.mu.Unlock()
+				return 0, err
+			}
+			maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
+			if err != nil {
+				entry.mu.Unlock()
+				return 0, err
+			}
+			if persisted > maxVal {
+				maxVal = persisted
+			}
+			entry.cur = maxVal
+			entry.persistedHighWater = persisted
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
+			entry.initialized = true
+		}
+		if entry.maxVal <= 0 || entry.blockSize <= 0 {
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
+		}
+		if n > entry.maxVal-entry.cur {
+			entry.mu.Unlock()
+			return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
+		}
+		if entry.cur+n > entry.persistedHighWater {
+			// Strict lock order: acquire prefetchMu outside e.mu to serialize
+			// against any in-flight async high-water prefetch without deadlock.
+			entry.mu.Unlock()
+			entry.prefetchMu.Lock()
+			entry.mu.Lock()
+			if entry.evicted {
+				entry.mu.Unlock()
+				entry.prefetchMu.Unlock()
+				continue
+			}
+			entry.disarmFastPathLocked()
+			if n > entry.maxVal-entry.cur {
+				entry.mu.Unlock()
+				entry.prefetchMu.Unlock()
+				return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
+			}
+			if entry.cur+n > entry.persistedHighWater {
+				remaining := entry.maxVal - entry.cur
+				step := entry.blockSize
+				if n > step {
+					step = n
+				}
+				if remaining < step {
+					step = remaining
+				}
+				newHighWater := entry.cur + step
+				if err := persistSerialValueFn(mgr, table, colName, newHighWater); err != nil {
+					entry.mu.Unlock()
+					entry.prefetchMu.Unlock()
+					return 0, err
+				}
+				entry.persistedHighWater = newHighWater
+			}
+			start := entry.cur + 1
+			prevCur := entry.cur
+			entry.cur += n
+			hw := entry.persistedHighWater
+			trigger := hw - entry.blockSize/2
+			shouldPrefetch := hw < entry.maxVal && prevCur < trigger && entry.cur >= trigger && serialTableResetActive.Load() == 0
+			entry.armFastPathLocked()
+			entry.mu.Unlock()
+			entry.prefetchMu.Unlock()
+			if shouldPrefetch && entry.prefetchActive.CompareAndSwap(false, true) {
+				entry.startPrefetch(mgr, table, colName, hw)
+			}
+			return start, nil
+		}
+		start := entry.cur + 1
+		prevCur := entry.cur
+		entry.cur += n
+		hw := entry.persistedHighWater
+		trigger := hw - entry.blockSize/2
+		shouldPrefetch := hw < entry.maxVal && prevCur < trigger && entry.cur >= trigger && serialTableResetActive.Load() == 0
+		entry.armFastPathLocked()
+		entry.mu.Unlock()
+		if shouldPrefetch && entry.prefetchActive.CompareAndSwap(false, true) {
+			entry.startPrefetch(mgr, table, colName, hw)
+		}
+		return start, nil
 	}
 }
 
@@ -4987,7 +5327,11 @@ func observeSerialValue(
 			}
 			entry.cur = maxVal
 			entry.persistedHighWater = persisted
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
 			entry.initialized = true
+		}
+		if entry.maxVal <= 0 || entry.blockSize <= 0 {
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
 		}
 		target := val
 		if entry.cur > target {
@@ -5481,21 +5825,37 @@ func prepareInsertRowSchemaCore(
 	}
 	evalInsertDefault := func(sc collections.RowColumnDef) (collections.RowValue, error) {
 		evalCol := sc
-		if ut, isEnum := enumCols[sc.Name]; isEnum {
+		ut, isEnum := enumCols[sc.Name]
+		if isEnum {
 			evalCol = resolveColumnDefaultDomainType(evalCol, ut)
 		}
-		rv, err := evalColumnDefaultRowValue(getStmtCtx(), evalCol, mgr)
-		if err != nil {
-			return collections.RowValue{}, err
-		}
-		if ut, isEnum := enumCols[sc.Name]; isEnum {
-			if ut.Kind == UserTypeDomain {
-				rv, err = coerceRowValueForDomainContext(ctx, ut, evalCol, rv)
-				if err != nil {
+		var (
+			rv  collections.RowValue
+			err error
+		)
+		if isEnum && ut.Kind == UserTypeDomain && evalCol.Type == collections.RowColFloat32Vector {
+			defExpr, pErr := parseCheckExprCached(evalCol.DefaultExpr)
+			if pErr != nil {
+				return collections.RowValue{}, pErr
+			}
+			rv, err = evalExprToDomainRowValueContext(getStmtCtx(), defExpr, nil, ut, evalCol, mgr)
+			if err != nil {
+				return collections.RowValue{}, err
+			}
+		} else {
+			rv, err = evalColumnDefaultRowValue(getStmtCtx(), evalCol, mgr)
+			if err != nil {
+				return collections.RowValue{}, err
+			}
+			if isEnum {
+				if ut.Kind == UserTypeDomain {
+					rv, err = coerceRowValueForDomainContext(ctx, ut, evalCol, rv)
+					if err != nil {
+						return collections.RowValue{}, err
+					}
+				} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 					return collections.RowValue{}, err
 				}
-			} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
-				return collections.RowValue{}, err
 			}
 		}
 		if rv.IsNull && !sc.Nullable {
@@ -5660,6 +6020,7 @@ func prepareInsertRowSchemaCore(
 				continue
 			}
 			var rv collections.RowValue
+			ut, isEnum := enumCols[sc.Name]
 			if sc.DeclaredType == "TIMESTAMP" && sc.Type == collections.RowColString && isInsertCurrentTimestamp(expr) {
 				if statementTimestamp == "" {
 					statementTimestamp, err = formatInsertCurrentTimestamp(getStmtCtx())
@@ -5668,6 +6029,16 @@ func prepareInsertRowSchemaCore(
 					}
 				}
 				rv = collections.RowString(statementTimestamp)
+				if isEnum {
+					if ut.Kind == UserTypeDomain {
+						rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
+						if err != nil {
+							return nil, nil, lease, err
+						}
+					} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
+						return nil, nil, lease, err
+					}
+				}
 			} else {
 				evalCtx := ctx
 				switch expr.(type) {
@@ -5675,19 +6046,21 @@ func prepareInsertRowSchemaCore(
 				default:
 					evalCtx = getStmtCtx()
 				}
-				rv, err = evalExprToRowValueContext(evalCtx, expr, params, sc, mgr)
-				if err != nil {
-					return nil, nil, lease, err
-				}
-			}
-			if ut, isEnum := enumCols[sc.Name]; isEnum {
-				if ut.Kind == UserTypeDomain {
-					rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
+				if isEnum && ut.Kind == UserTypeDomain {
+					rv, err = evalExprToDomainRowValueContext(evalCtx, expr, params, ut, sc, mgr)
 					if err != nil {
 						return nil, nil, lease, err
 					}
-				} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
-					return nil, nil, lease, err
+				} else {
+					rv, err = evalExprToRowValueContext(evalCtx, expr, params, sc, mgr)
+					if err != nil {
+						return nil, nil, lease, err
+					}
+					if isEnum {
+						if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
+							return nil, nil, lease, err
+						}
+					}
 				}
 			}
 			cells[si] = rv
@@ -7746,7 +8119,20 @@ func evalMultiUpdateOpsWithDocConstraints(
 	schema *collections.RowSchema,
 	dc *collections.DocumentConstraints,
 ) ([][]compiledUpdateOp, error) {
-	ops, _, err := evalMultiUpdateOpsWithDocConstraintsCore(res, assignments, params, schema, dc, false)
+	var meta collections.CollectionMeta
+	meta.Options.DocumentConstraints = dc
+	ops, _, err := evalMultiUpdateOpsWithMetaCore(res, assignments, params, schema, meta, false)
+	return ops, err
+}
+
+func evalMultiUpdateOpsWithMeta(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	meta collections.CollectionMeta,
+) ([][]compiledUpdateOp, error) {
+	ops, _, err := evalMultiUpdateOpsWithMetaCore(res, assignments, params, schema, meta, false)
 	return ops, err
 }
 
@@ -7758,6 +8144,20 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 	dc *collections.DocumentConstraints,
 	usePool bool,
 ) (retOps [][]compiledUpdateOp, lease updateOpsLease, retErr error) {
+	var meta collections.CollectionMeta
+	meta.Options.DocumentConstraints = dc
+	return evalMultiUpdateOpsWithMetaCore(res, assignments, params, schema, meta, usePool)
+}
+
+func evalMultiUpdateOpsWithMetaCore(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	meta collections.CollectionMeta,
+	usePool bool,
+) (retOps [][]compiledUpdateOp, lease updateOpsLease, retErr error) {
+	dc := meta.Options.DocumentConstraints
 	defer func() {
 		if retErr != nil {
 			lease.release()
@@ -7858,7 +8258,7 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 					hasSC = true
 				}
 			} else {
-				targetCol := resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+				targetCol := resolveDocMetaColumn(meta, a.Column, a.ColumnQuoted)
 				rc, dcErr := docConstraintRowColDef(dc, targetCol)
 				if dcErr != nil {
 					return nil, lease, dcErr
@@ -8061,8 +8461,8 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 				continue
 			}
 			path := a.Column
-			if dc != nil {
-				path = resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+			if schema == nil {
+				path = resolveDocMetaColumn(meta, a.Column, a.ColumnQuoted)
 			}
 			op := compiledUpdateOp{
 				Path:   path,
@@ -8603,7 +9003,7 @@ func tryCompileMultiUpdateIntDeltaOps(
 	params []ParamValue,
 	schema *collections.RowSchema,
 ) ([][]compiledUpdateOp, bool, error) {
-	ops, _, ok, err := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, assignments, params, schema, false)
+	ops, _, ok, err := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, assignments, params, schema, false, false)
 	return ops, ok, err
 }
 
@@ -8613,6 +9013,7 @@ func tryCompileMultiUpdateIntDeltaOpsCore(
 	params []ParamValue,
 	schema *collections.RowSchema,
 	usePool bool,
+	keepJoinedSlab bool,
 ) (retOps [][]compiledUpdateOp, lease updateOpsLease, retOK bool, retErr error) {
 	defer func() {
 		if retErr != nil || !retOK {
@@ -8807,9 +9208,12 @@ func tryCompileMultiUpdateIntDeltaOpsCore(
 		allOps[ri] = rowOps
 	}
 	// Delta ops extracted pure int64 values and never reference joinRes.joinedTbl.
-	// Release the pooled joined backing slab only on success so callers falling
-	// back to evalMultiUpdateOps on deltaOK==false still see intact joined rows.
-	joinRes.releaseJoinedSlab()
+	// Release the pooled joined backing slab only on success (unless caller asks
+	// to retain it across filterGuardedCandidates) so callers falling back to
+	// evalMultiUpdateOps on deltaOK==false still see intact joined rows.
+	if !keepJoinedSlab {
+		joinRes.releaseJoinedSlab()
+	}
 	return allOps, lease, true, nil
 }
 

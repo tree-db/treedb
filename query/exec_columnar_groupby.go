@@ -19,12 +19,17 @@ import (
 // Bounded pointer-free slab pools for per-part columnar aggregation workspaces.
 // Every pooled slice contains zero Go pointers, avoiding GC mark/scan overhead
 // while keeping per-part heap churn near zero across thousands of parts.
-const maxPooledColumnarSlabBytes = 8 << 20 // 8 MiB cap per pooled slab
+const (
+	maxPooledColumnarSlabBytes = 8 << 20 // 8 MiB cap per pooled slab
+	maxPooledSelRowsBytes      = 1 << 20 // 1 MiB cap per pooled []int selection slab
+	intElemBytes               = bits.UintSize / 8
+)
 
 var (
 	columnarUint32SlabPool     sync.Pool // *[]uint32
 	columnarInt64SlabPool      sync.Pool // *[]int64
 	columnarUint8SlabPool      sync.Pool // *[]uint8
+	columnarSelRowsPool        sync.Pool // *[]int
 	columnarFastIntAggSlabPool sync.Pool // *[]fastIntAggAccum
 	columnarInt64TagTablePool  sync.Pool // *int64TagGroupTable
 )
@@ -41,19 +46,69 @@ func acquireUint32Slab(n int) []uint32 {
 			return s
 		}
 		// Keep the smaller slab in the pool if it's still useful.
-		if cap(s) > 0 && cap(s)*4 <= maxPooledColumnarSlabBytes {
+		if cap(s) > 0 && int64(cap(s))*4 <= maxPooledColumnarSlabBytes {
 			columnarUint32SlabPool.Put(p)
 		}
 	}
 	return make([]uint32, n)
 }
 
+// acquireUint32SlabCap returns a zero-length []uint32 backed by columnarUint32SlabPool
+// with capacity >= wantCap (bounded by maxBytes when maxBytes > 0), skipping
+// element zeroing for append-only callers such as workerActiveCodes.
+func acquireUint32SlabCap(wantCap int, maxBytes int64) []uint32 {
+	if wantCap <= 0 {
+		return nil
+	}
+	if maxBytes > 0 {
+		if maxCap := int(maxBytes / 4); maxCap < wantCap {
+			wantCap = maxCap
+		}
+		if wantCap <= 0 {
+			return nil
+		}
+	}
+	if p := columnarUint32SlabPool.Get(); p != nil {
+		s := *p.(*[]uint32)
+		slabBytes := int64(cap(s)) * 4
+		if cap(s) >= wantCap && (maxBytes <= 0 || slabBytes <= maxBytes) {
+			return s[:0]
+		}
+		if cap(s) > 0 && slabBytes <= maxPooledColumnarSlabBytes {
+			columnarUint32SlabPool.Put(p)
+		}
+	}
+	return make([]uint32, 0, wantCap)
+}
+
 func releaseUint32Slab(s []uint32) {
-	if cap(s) == 0 || cap(s)*4 > maxPooledColumnarSlabBytes {
+	if cap(s) == 0 || int64(cap(s))*4 > maxPooledColumnarSlabBytes {
 		return
 	}
 	s = s[:0]
 	columnarUint32SlabPool.Put(&s)
+}
+
+func acquireSelRowsSlab(maxBytes int64) []int {
+	if p := columnarSelRowsPool.Get(); p != nil {
+		s := *p.(*[]int)
+		slabBytes := int64(cap(s)) * intElemBytes
+		if maxBytes <= 0 || slabBytes <= maxBytes {
+			return s[:0]
+		}
+		if cap(s) > 0 && slabBytes <= maxPooledSelRowsBytes {
+			columnarSelRowsPool.Put(p)
+		}
+	}
+	return nil
+}
+
+func releaseSelRowsSlab(s []int) {
+	if cap(s) == 0 || int64(cap(s))*intElemBytes > maxPooledSelRowsBytes {
+		return
+	}
+	s = s[:0]
+	columnarSelRowsPool.Put(&s)
 }
 
 func acquireInt64Slab(n int) []int64 {
@@ -1355,6 +1410,10 @@ type int64CountTable struct {
 	limit   int
 }
 
+const maxPooledInt64CountTableBytes = 4 << 20 // 4 MiB cap
+
+var int64CountTablePool sync.Pool // *int64CountTable
+
 func newInt64CountTable(initCap int) *int64CountTable {
 	if initCap < 64 {
 		initCap = 64
@@ -1368,6 +1427,53 @@ func newInt64CountTable(initCap int) *int64CountTable {
 		slotIdx: make([]int32, c),
 		limit:   (c * 7) / 10,
 	}
+}
+
+func acquireInt64CountTable(initCap int, maxBytes int64) *int64CountTable {
+	if initCap < 64 {
+		initCap = 64
+	}
+	c := 64
+	for c < initCap {
+		c <<= 1
+	}
+	if maxBytes > 0 {
+		for c > 64 && int64(c)*5 > maxBytes {
+			c >>= 1
+		}
+	}
+	if p := int64CountTablePool.Get(); p != nil {
+		t := p.(*int64CountTable)
+		if maxBytes > 0 && t.approxBytes() > maxBytes {
+			int64CountTablePool.Put(t)
+		} else {
+			if len(t.tags) < c {
+				needTagBytes := int64(c) * 5
+				if maxBytes <= 0 || t.approxBytes()-int64(len(t.tags))*5+needTagBytes <= maxBytes {
+					t.tags = make([]uint8, c)
+					t.slotIdx = make([]int32, c)
+					t.limit = (c * 7) / 10
+				} else {
+					clear(t.tags)
+				}
+			} else {
+				clear(t.tags)
+			}
+			t.keys = t.keys[:0]
+			t.counts = t.counts[:0]
+			return t
+		}
+	}
+	return newInt64CountTable(c)
+}
+
+func releaseInt64CountTable(t *int64CountTable) {
+	if t == nil || t.approxBytes() > maxPooledInt64CountTableBytes {
+		return
+	}
+	t.keys = t.keys[:0]
+	t.counts = t.counts[:0]
+	int64CountTablePool.Put(t)
 }
 
 func (t *int64CountTable) approxBytes() int64 {
@@ -1880,6 +1986,10 @@ type int64TypedGroupTable struct {
 	numAggs  int
 }
 
+const maxPooledInt64TypedGroupTableBytes = 4 << 20 // 4 MiB cap
+
+var int64TypedGroupTablePool sync.Pool // *int64TypedGroupTable
+
 func newInt64TypedGroupTable(initCap int, numAggs int) *int64TypedGroupTable {
 	if initCap < 64 {
 		initCap = 64
@@ -1893,6 +2003,58 @@ func newInt64TypedGroupTable(initCap int, numAggs int) *int64TypedGroupTable {
 		slotIdx: make([]int32, c),
 		numAggs: numAggs,
 	}
+}
+
+func acquireInt64TypedGroupTable(initCap int, numAggs int, maxBytes int64) *int64TypedGroupTable {
+	if initCap < 64 {
+		initCap = 64
+	}
+	c := 64
+	for c < initCap {
+		c <<= 1
+	}
+	if maxBytes > 0 {
+		for c > 64 && int64(c)*5 > maxBytes {
+			c >>= 1
+		}
+	}
+	if p := int64TypedGroupTablePool.Get(); p != nil {
+		t := p.(*int64TypedGroupTable)
+		if maxBytes > 0 && t.approxBytes() > maxBytes {
+			int64TypedGroupTablePool.Put(t)
+		} else {
+			if len(t.tags) < c {
+				needTagBytes := int64(c) * 5
+				if maxBytes <= 0 || t.approxBytes()-int64(len(t.tags))*5+needTagBytes <= maxBytes {
+					t.tags = make([]uint8, c)
+					t.slotIdx = make([]int32, c)
+				} else {
+					clear(t.tags)
+				}
+			} else {
+				clear(t.tags)
+			}
+			t.keys = t.keys[:0]
+			t.aggs = t.aggs[:0]
+			t.strArena = nil
+			t.numAggs = numAggs
+			return t
+		}
+	}
+	return newInt64TypedGroupTable(c, numAggs)
+}
+
+func releaseInt64TypedGroupTable(t *int64TypedGroupTable) {
+	if t == nil || t.approxBytes() > maxPooledInt64TypedGroupTableBytes {
+		return
+	}
+	t.keys = t.keys[:0]
+	t.aggs = t.aggs[:0]
+	// Drop strArena so no string backing storage is retained across queries and
+	// appendArenaStr memory accounting always starts from cap == 0.
+	t.strArena = nil
+	t.numAggs = 0
+	int64TypedGroupTablePool.Put(t)
 }
 
 func (t *int64TypedGroupTable) approxBytes() int64 {
@@ -2890,6 +3052,75 @@ func (t *partPairDedupTable) seenOrInsert(k, v int64, h uint64) bool {
 	}
 }
 
+// pairL2WorkerMeta pools the per-worker partition pointer/counter slices
+// (chunkPtrs, stageLen, partCounts) keyed by numParts so high-core queries
+// avoid allocating up to 393K GC-scanned *pairHashChunk pointers per query.
+type pairL2WorkerMeta struct {
+	numParts   int
+	chunkPtrs  []*pairHashChunk // len == numParts*2: heads = [:numParts], cur = [numParts:]
+	stageLen   []uint16         // len == numParts
+	partCounts []int            // len == numParts
+}
+
+var (
+	pairL2WorkerMetaPool64   sync.Pool // *pairL2WorkerMeta (numParts == 64)
+	pairL2WorkerMetaPool128  sync.Pool // *pairL2WorkerMeta (numParts == 128)
+	pairL2WorkerMetaPool256  sync.Pool // *pairL2WorkerMeta (numParts == 256)
+	pairL2WorkerMetaPool512  sync.Pool // *pairL2WorkerMeta (numParts == 512)
+	pairL2WorkerMetaPool1024 sync.Pool // *pairL2WorkerMeta (numParts == 1024)
+)
+
+func pairL2WorkerMetaPoolFor(numParts int) *sync.Pool {
+	switch numParts {
+	case 64:
+		return &pairL2WorkerMetaPool64
+	case 128:
+		return &pairL2WorkerMetaPool128
+	case 256:
+		return &pairL2WorkerMetaPool256
+	case pairL2DefaultParts:
+		return &pairL2WorkerMetaPool512
+	case pairL2MaxParts:
+		return &pairL2WorkerMetaPool1024
+	default:
+		return nil
+	}
+}
+
+func acquirePairL2WorkerMeta(numParts int) *pairL2WorkerMeta {
+	if pool := pairL2WorkerMetaPoolFor(numParts); pool != nil {
+		if p := pool.Get(); p != nil {
+			m := p.(*pairL2WorkerMeta)
+			if m.numParts == numParts &&
+				len(m.chunkPtrs) == numParts*2 &&
+				len(m.stageLen) == numParts &&
+				len(m.partCounts) == numParts {
+				return m
+			}
+		}
+	}
+	return &pairL2WorkerMeta{
+		numParts:   numParts,
+		chunkPtrs:  make([]*pairHashChunk, numParts*2),
+		stageLen:   make([]uint16, numParts),
+		partCounts: make([]int, numParts),
+	}
+}
+
+func releasePairL2WorkerMeta(m *pairL2WorkerMeta) {
+	if m == nil {
+		return
+	}
+	// Strictly clear chunkPtrs before returning to pool so zero *pairHashChunk
+	// pointers are retained for GC, and zero stageLen/partCounts for O(1) reuse.
+	clear(m.chunkPtrs)
+	clear(m.stageLen)
+	clear(m.partCounts)
+	if pool := pairL2WorkerMetaPoolFor(m.numParts); pool != nil {
+		pool.Put(m)
+	}
+}
+
 var (
 	pairL2StagePool = sync.Pool{
 		New: func() any {
@@ -3632,6 +3863,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 
 	type workerDistinctState struct {
 		// Lock-free Phase-1 partitioned scatter buffers & chunks.
+		meta             *pairL2WorkerMeta
 		stage            []pairHashKV
 		stagePoolPtr     *[]pairHashKV
 		stageBytes       int64
@@ -3764,9 +3996,24 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 		releaseWorkerStage(ws)
 		releaseWorkerCaches(ws)
+		if ws.intTable != nil {
+			if ws.intTableBytes > 0 {
+				usedMem.Add(-ws.intTableBytes)
+				ws.intTableBytes = 0
+			}
+			if strCap := int64(cap(ws.intTable.strArena)); strCap > 0 {
+				usedMem.Add(-strCap)
+			}
+			releaseInt64TypedGroupTable(ws.intTable)
+			ws.intTable = nil
+		}
 		if ws.keys != nil {
 			releaseBytesKeyTypedGroupTable(ws.keys)
 			ws.keys = nil
+		}
+		if ws.selRows != nil {
+			releaseSelRowsSlab(ws.selRows)
+			ws.selRows = nil
 		}
 		if ws.compactorMem > 0 {
 			usedMem.Add(-ws.compactorMem)
@@ -3787,6 +4034,14 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				releasePairHashChunk(ws.cur[pi])
 				ws.cur[pi] = nil
 			}
+		}
+		if ws.meta != nil {
+			ws.heads = nil
+			ws.cur = nil
+			ws.stageLen = nil
+			ws.partCounts = nil
+			releasePairL2WorkerMeta(ws.meta)
+			ws.meta = nil
 		}
 	}
 
@@ -3979,7 +4234,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		workerPartLUTs []columnarPartLUTCache
 		sameColCaches  []sameColDictFilterCache
 		workerSelRows  [][]int
+		selRowsBudget  int64
 	)
+	tinyBudget := maxMem > 0 && maxMem < 1<<20
+	if maxMem > 0 {
+		selRowsBudget = max(maxMem/int64(phase1Workers*8), 4096)
+	}
 	if hasFastFilter {
 		workerPartLUTs = make([]columnarPartLUTCache, phase1Workers)
 		for i := range workerPartLUTs {
@@ -3991,6 +4251,14 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 		}()
 		workerSelRows = make([][]int, phase1Workers)
+		defer func() {
+			for i := range workerSelRows {
+				if workerSelRows[i] != nil {
+					releaseSelRowsSlab(workerSelRows[i])
+					workerSelRows[i] = nil
+				}
+			}
+		}()
 		if sameColDictFilter {
 			sameColCaches = make([]sameColDictFilterCache, phase1Workers)
 			for i := range sameColCaches {
@@ -4121,8 +4389,14 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			batchHasFilter = true
 			var selRows []int
 			if ws != nil {
+				if ws.selRows == nil && !tinyBudget {
+					ws.selRows = acquireSelRowsSlab(selRowsBudget)
+				}
 				selRows = ws.selRows[:0]
 			} else if workerSelRows != nil {
+				if workerSelRows[workerID] == nil && !tinyBudget {
+					workerSelRows[workerID] = acquireSelRowsSlab(selRowsBudget)
+				}
 				selRows = workerSelRows[workerID][:0]
 			}
 			var activeLUTs [][]uint8
@@ -4163,17 +4437,21 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 
 		if ws == nil {
-			chunkPtrs := make([]*pairHashChunk, numParts*2)
+			meta := acquirePairL2WorkerMeta(numParts)
 			ws = &workerDistinctState{
-				stageLen:    make([]uint16, numParts),
-				heads:       chunkPtrs[:numParts],
-				cur:         chunkPtrs[numParts:],
-				partCounts:  make([]int, numParts),
+				meta:        meta,
+				stageLen:    meta.stageLen,
+				heads:       meta.chunkPtrs[:numParts],
+				cur:         meta.chunkPtrs[numParts:],
+				partCounts:  meta.partCounts,
 				lutScratch:  lutScratch,
 				lutScratch2: lutScratch2,
 			}
 			if matched != nil {
 				ws.selRows = matched[:0]
+				if workerSelRows != nil {
+					workerSelRows[workerID] = nil // ownership transferred to ws
+				}
 			}
 			workerStates[workerID] = ws
 
@@ -4213,9 +4491,20 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 			if int64SingleMode {
 				if numSib > 0 {
-					ws.intTable = newInt64TypedGroupTable(64, numSib)
+					var intTableBudget int64
+					if maxMem > 0 {
+						avail := maxMem - usedMem.Load()
+						if avail < 1 {
+							avail = 1
+						}
+						intTableBudget = max(avail/int64(max(phase1Workers*4, 4)), 1)
+					}
+					ws.intTable = acquireInt64TypedGroupTable(64, numSib, intTableBudget)
 					ws.intTableBytes = ws.intTable.approxBytes()
 					if err := addMem(ws.intTableBytes); err != nil {
+						releaseInt64TypedGroupTable(ws.intTable)
+						ws.intTable = nil
+						ws.intTableBytes = 0
 						return err
 					}
 				}
@@ -5985,6 +6274,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	for i := range workerPartLUTs {
 		workerPartLUTs[i].release()
 	}
+	for i := range workerSelRows {
+		if workerSelRows[i] != nil {
+			releaseSelRowsSlab(workerSelRows[i])
+			workerSelRows[i] = nil
+		}
+	}
 	for i := range sameColCaches {
 		sameColCaches[i].release()
 	}
@@ -6103,6 +6398,16 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	if int64SingleMode {
 		workerCounts := make([]*int64CountTable, partWorkers)
 		workerCountMem := make([]int64, partWorkers)
+		defer func() {
+			for i, kc := range workerCounts {
+				if kc != nil {
+					usedMem.Add(-workerCountMem[i])
+					releaseInt64CountTable(kc)
+					workerCounts[i] = nil
+					workerCountMem[i] = 0
+				}
+			}
+		}()
 		if totalPairs > 0 {
 			var (
 				nextPart atomic.Int64
@@ -6140,9 +6445,23 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						if localCounts != nil {
 							return nil
 						}
-						localCounts = newInt64CountTable(256)
+						var countBudget int64
+						if maxMem > 0 {
+							avail := maxMem - usedMem.Load()
+							if avail < 1 {
+								avail = 1
+							}
+							countBudget = max(avail/int64(max(partWorkers*4, 4)), 1)
+						}
+						localCounts = acquireInt64CountTable(256, countBudget)
 						localCountBytes = localCounts.approxBytes()
-						return addMem(localCountBytes)
+						if err := addMem(localCountBytes); err != nil {
+							releaseInt64CountTable(localCounts)
+							localCounts = nil
+							localCountBytes = 0
+							return err
+						}
+						return nil
 					}
 					syncLocalCountMem := func() error {
 						if localCounts == nil {
@@ -6274,7 +6593,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				for i, kc := range workerCounts {
 					if kc != nil {
 						usedMem.Add(-workerCountMem[i])
+						releaseInt64CountTable(kc)
 						workerCounts[i] = nil
+						workerCountMem[i] = 0
 					}
 				}
 				return nil, true, *me
@@ -6296,8 +6617,32 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		if estGlobalKeys > 1<<20 {
 			estGlobalKeys = 1 << 20
 		}
-		globalTable := newInt64TypedGroupTable(estGlobalKeys, numSib)
-		var globalTableBytes int64
+		var globalBudget int64
+		if maxMem > 0 {
+			avail := maxMem - usedMem.Load()
+			if avail < 1 {
+				avail = 1
+			}
+			globalBudget = max(avail/2, 1)
+		}
+		globalTable := acquireInt64TypedGroupTable(estGlobalKeys, numSib, globalBudget)
+		globalTableBytes := globalTable.approxBytes()
+		if err := addMem(globalTableBytes); err != nil {
+			releaseInt64TypedGroupTable(globalTable)
+			return nil, true, err
+		}
+		defer func() {
+			if globalTable != nil {
+				if globalTableBytes > 0 {
+					usedMem.Add(-globalTableBytes)
+				}
+				if strCap := int64(cap(globalTable.strArena)); strCap > 0 {
+					usedMem.Add(-strCap)
+				}
+				releaseInt64TypedGroupTable(globalTable)
+				globalTable = nil
+			}
+		}()
 		if numSib > 0 {
 			for _, ws := range workerStates {
 				if ws == nil || ws.intTable == nil || len(ws.intTable.keys) == 0 {
@@ -6332,6 +6677,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				srcStrCap := int64(cap(src.strArena))
 				ws.intTable = nil
 				usedMem.Add(-(ws.intTableBytes + srcStrCap))
+				ws.intTableBytes = 0
+				releaseInt64TypedGroupTable(src)
 				if nb := globalTable.approxBytes(); nb > globalTableBytes {
 					if err := addMem(nb - globalTableBytes); err != nil {
 						return nil, true, err
@@ -6372,7 +6719,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				distinctCounts[gi] += kc.counts[i]
 			}
 			usedMem.Add(-workerCountMem[wi])
+			releaseInt64CountTable(kc)
 			workerCounts[wi] = nil
+			workerCountMem[wi] = 0
 		}
 		for _, ws := range workerStates {
 			if ws == nil || ws.seenNullValKeys == nil {

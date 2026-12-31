@@ -3695,6 +3695,8 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		workerCodeCountsZeroedCap = make([]int, phase1Workers)
 		workerActiveCodes         = make([][]uint32, phase1Workers)
 		workerSelRows             = make([][]int, phase1Workers)
+		activeCodesBudget         int64
+		selRowsBudget             int64
 		workerPartLUTs            = make([]columnarPartLUTCache, phase1Workers)
 		workerRowArenas           = make([]ByteArena, phase1Workers)
 		workerEvalTuples          = make([][]Value, phase1Workers)
@@ -3733,6 +3735,8 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {
 		perWorkerPoolCap = max(maxMem/(int64(phase1Workers)*2), 1)
+		activeCodesBudget = max(maxMem/int64(phase1Workers*8), 4096)
+		selRowsBudget = max(maxMem/int64(phase1Workers*8), 4096)
 	}
 	for w := 0; w < phase1Workers; w++ {
 		workerPartLUTs[w].setMemoryBudget(&curMem, maxMem)
@@ -3781,6 +3785,18 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 			if workerCodeCounts[w] != nil {
 				releaseInt64Slab(workerCodeCounts[w])
 				workerCodeCounts[w] = nil
+			}
+		}
+		for w := range workerActiveCodes {
+			if workerActiveCodes[w] != nil {
+				releaseUint32Slab(workerActiveCodes[w])
+				workerActiveCodes[w] = nil
+			}
+		}
+		for w := range workerSelRows {
+			if workerSelRows[w] != nil {
+				releaseSelRowsSlab(workerSelRows[w])
+				workerSelRows[w] = nil
 			}
 		}
 		for w := range workerPartLUTs {
@@ -4462,6 +4478,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					}
 					needDirectKeyPred = true
 				} else {
+					if workerSelRows[workerID] == nil && !tinyBudget {
+						workerSelRows[workerID] = acquireSelRowsSlab(selRowsBudget)
+					}
 					selIn := workerSelRows[workerID][:0]
 					if !preFilterIsSubset {
 						if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
@@ -4776,6 +4795,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				}
 				keyFilterLUT = lut
 			} else {
+				if workerSelRows[workerID] == nil && !tinyBudget {
+					workerSelRows[workerID] = acquireSelRowsSlab(selRowsBudget)
+				}
 				selIn := workerSelRows[workerID][:0]
 				if !preFilterIsSubset {
 					if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
@@ -4848,6 +4870,13 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		useSparse := dictLen >= 256 && rowCount*4 < dictLen
 		var activeCodes []uint32
 		if useSparse {
+			if workerActiveCodes[workerID] == nil && !tinyBudget {
+				wantCap := min(rowCount, dictLen)
+				if wantCap < 64 {
+					wantCap = 64
+				}
+				workerActiveCodes[workerID] = acquireUint32SlabCap(wantCap, activeCodesBudget)
+			}
 			activeCodes = workerActiveCodes[workerID][:0]
 		}
 
@@ -5736,7 +5765,26 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		return nil, true, err
 	}
 
-	// Free Phase-1 local collapse tables & compactors before Phase 2 starts.
+	// Free Phase-1 per-worker counting/selection slabs, local collapse tables &
+	// compactors before Phase 2 starts.
+	for w := range workerCodeCounts {
+		if workerCodeCounts[w] != nil {
+			releaseInt64Slab(workerCodeCounts[w])
+			workerCodeCounts[w] = nil
+		}
+	}
+	for w := range workerActiveCodes {
+		if workerActiveCodes[w] != nil {
+			releaseUint32Slab(workerActiveCodes[w])
+			workerActiveCodes[w] = nil
+		}
+	}
+	for w := range workerSelRows {
+		if workerSelRows[w] != nil {
+			releaseSelRowsSlab(workerSelRows[w])
+			workerSelRows[w] = nil
+		}
+	}
 	for w := range workerLocals {
 		if workerLocals[w] != nil {
 			workerLocals[w].releaseMem(&curMem)

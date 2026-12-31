@@ -1618,25 +1618,63 @@ func cowBulkLookupOlderPrevParallel(
 		var localPos [cowBulkMaxRuns]int
 		var localAdded int
 		var localDelta cowLogicalDelta
+		var treeCur btree.BytesLeafCursor[cowValue]
+		if checkPrivate {
+			treeCur.Init(private)
+		}
 		for i := lo; i < hi; i++ {
 			key := entries[i].Key
 			var prev cowValue
 			var prevRaw, hasPrev bool
+			var (
+				hashed   bool
+				wordHash uint
+				mask     uint64
+			)
 			for r := probeLimit - 1; r >= 0; r-- {
 				if !probeActive[r] {
 					continue
 				}
-				nextPos, found := cowBulkAdvanceFind(oldRuns[r].entries, localPos[r], key)
+				run := &oldRuns[r]
+				pos := localPos[r]
+				if pos >= len(run.entries) {
+					continue
+				}
+				if cowKeyCompare(run.maxKey, key) < 0 {
+					localPos[r] = len(run.entries)
+					continue
+				}
+				if cowKeyCompare(run.minKey, key) > 0 {
+					continue
+				}
+				if !run.bloom.empty() {
+					if !hashed {
+						h := cowBulkBloomHashBytes(key)
+						wordHash = uint(h >> 16)
+						mask = cowBulkBloomMask(uint32(h))
+						hashed = true
+					}
+					if !run.bloom.mayContainPrepared(wordHash, mask) {
+						continue
+					}
+				}
+				var nextPos int
+				var found bool
+				if run.sharedPrefix > 0 {
+					nextPos, found = cowDeltaAdvanceFindSkip(run.entries, pos, key, int(run.sharedPrefix))
+				} else {
+					nextPos, found = cowBulkAdvanceFind(run.entries, pos, key)
+				}
 				localPos[r] = nextPos
 				if found {
-					prev = oldRuns[r].entries[nextPos].value
-					prevRaw = oldRuns[r].rawInline
+					prev = run.entries[nextPos].value
+					prevRaw = run.rawInline
 					hasPrev = true
 					break
 				}
 			}
 			if !hasPrev && checkPrivate && (!hasPrivateMax || cowKeyCompare(privateMaxKey, key) >= 0) {
-				if _, tv, found := btree.GetEntryBytes(private, key); found {
+				if _, tv, found := treeCur.Get(key); found {
 					prev = tv
 					prevRaw = false
 					hasPrev = true
@@ -1751,22 +1789,60 @@ func cowBulkBuildAppendParallel(
 		len(entries) >= cowBulkParallelMinEntries &&
 		(anyProbeActive || checkPrivate)
 
+	var serialTreeCur btree.BytesLeafCursor[cowValue]
+	if checkPrivate {
+		serialTreeCur.Init(private)
+	}
 	lookupOlderPrev := func(key []byte) (cowValue, bool, bool) {
 		if disjointStrictlyGreater {
 			return "", false, false
 		}
+		var (
+			hashed   bool
+			wordHash uint
+			mask     uint64
+		)
 		for r := probeLimit - 1; r >= 0; r-- {
 			if !probeActive[r] {
 				continue
 			}
-			nextPos, found := cowBulkAdvanceFind(oldRuns[r].entries, probePos[r], key)
+			run := &oldRuns[r]
+			pos := probePos[r]
+			if pos >= len(run.entries) {
+				continue
+			}
+			if cowKeyCompare(run.maxKey, key) < 0 {
+				probePos[r] = len(run.entries)
+				continue
+			}
+			if cowKeyCompare(run.minKey, key) > 0 {
+				continue
+			}
+			if !run.bloom.empty() {
+				if !hashed {
+					h := cowBulkBloomHashBytes(key)
+					wordHash = uint(h >> 16)
+					mask = cowBulkBloomMask(uint32(h))
+					hashed = true
+				}
+				if !run.bloom.mayContainPrepared(wordHash, mask) {
+					continue
+				}
+			}
+			var nextPos int
+			var found bool
+			if run.sharedPrefix > 0 {
+				nextPos, found = cowDeltaAdvanceFindSkip(run.entries, pos, key, int(run.sharedPrefix))
+			} else {
+				nextPos, found = cowBulkAdvanceFind(run.entries, pos, key)
+			}
 			probePos[r] = nextPos
 			if found {
-				return oldRuns[r].entries[nextPos].value, oldRuns[r].rawInline, true
+				return run.entries[nextPos].value, run.rawInline, true
 			}
 		}
 		if checkPrivate && (!hasPrivateMax || cowKeyCompare(privateMaxKey, key) >= 0) {
-			if _, tv, found := btree.GetEntryBytes(private, key); found {
+			if _, tv, found := serialTreeCur.Get(key); found {
 				return tv, false, true
 			}
 		}

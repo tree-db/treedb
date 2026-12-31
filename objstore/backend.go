@@ -582,7 +582,7 @@ func (b *FSBackend) resolvePath(key string) (string, error) {
 }
 
 func (b *FSBackend) getCachedETagIDLocked(cleanKey string, curID fsFileIdentity, hasID bool) (string, bool) {
-	if b.etagCache == nil || !hasID {
+	if !fsETagCacheIdentityReliable || b.etagCache == nil || !hasID {
 		return "", false
 	}
 	entry, ok := b.etagCache[cleanKey]
@@ -601,7 +601,7 @@ func (b *FSBackend) getCachedETagLocked(cleanKey string, info os.FileInfo) (stri
 }
 
 func (b *FSBackend) putCachedETagIDLocked(cleanKey string, info os.FileInfo, id fsFileIdentity, hasID bool, etag string) {
-	if info == nil || etag == "" || !hasID {
+	if !fsETagCacheIdentityReliable || info == nil || etag == "" || !hasID {
 		return
 	}
 	if b.etagCache == nil {
@@ -1407,7 +1407,7 @@ func (b *FSBackend) getRangeVerifiedOnce(ctx context.Context, key, cleanKey, ful
 		spoolErr error
 	)
 	if expectedETag != "" && want > spoolRangeThreshold {
-		if okPre {
+		if okPre && fsETagCacheIdentityReliable {
 			// Reliable file identity is available: hash first with zero disk
 			// scratch write and zero range heap allocation, validate
 			// expectedETag, then ReadAt guarded by pre/post file identity.

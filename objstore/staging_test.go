@@ -1491,16 +1491,13 @@ func TestStageSnapshot_RelativeDBDirWithAbsoluteDisjointStagingRoot(t *testing.T
 	defer func() { _ = d.Close() }()
 
 	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	relDBDir, err := filepath.Rel(origWD, dbDir)
+	t.Chdir(base)
+	relDBDir, err := filepath.Rel(base, dbDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if filepath.IsAbs(relDBDir) {
-		t.Skipf("cannot construct relative path from %q to %q", origWD, dbDir)
+		t.Skipf("cannot construct relative path from %q to %q", base, dbDir)
 	}
 
 	// Disjoint absolute stagingRoot must succeed with relative dbDir.
@@ -1687,33 +1684,36 @@ func TestStageSnapshot_LiveDBDirMismatchRejected(t *testing.T) {
 	}
 
 	// Trailing-whitespace sibling directories ("db" vs "db ") must NOT be
-	// trimmed into matching each other.
-	wsBase := t.TempDir()
-	wsDir := filepath.Join(wsBase, "db")
-	wsDirSpace := wsDir + " "
-	dbWS := openStagingTestDB(t, wsDir)
-	defer func() { _ = dbWS.Close() }()
-	dbWSSpace := openStagingTestDB(t, wsDirSpace)
-	defer func() { _ = dbWSSpace.Close() }()
+	// trimmed into matching each other. Windows Win32 strips trailing spaces
+	// from directory names, so skip only the trailing-space subcase on Windows.
+	if runtime.GOOS != "windows" {
+		wsBase := t.TempDir()
+		wsDir := filepath.Join(wsBase, "db")
+		wsDirSpace := wsDir + " "
+		dbWS := openStagingTestDB(t, wsDir)
+		defer func() { _ = dbWS.Close() }()
+		dbWSSpace := openStagingTestDB(t, wsDirSpace)
+		defer func() { _ = dbWSSpace.Close() }()
 
-	calledWS := false
-	if dir, cleanup, err := StageSnapshotDir(ctx, wsDir, StageDirOptions{
-		StagingRoot: stagingRoot,
-		LiveDB: checkpointHookDB{
-			dir: dbWSSpace.Dir(),
-			checkpoint: func() error {
-				calledWS = true
-				return dbWSSpace.Checkpoint()
+		calledWS := false
+		if dir, cleanup, err := StageSnapshotDir(ctx, wsDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB: checkpointHookDB{
+				dir: dbWSSpace.Dir(),
+				checkpoint: func() error {
+					calledWS = true
+					return dbWSSpace.Checkpoint()
+				},
 			},
-		},
-	}); err == nil {
-		cleanup()
-		t.Fatalf("expected mismatch error for trailing-whitespace sibling dir, got dir=%q", dir)
-	} else if !strings.Contains(err.Error(), "does not match open DB directory") {
-		t.Fatalf("expected mismatch error for trailing-whitespace sibling dir, got %v", err)
-	}
-	if calledWS {
-		t.Fatal("expected mismatched trailing-whitespace LiveDB.Checkpoint() not to be called")
+		}); err == nil {
+			cleanup()
+			t.Fatalf("expected mismatch error for trailing-whitespace sibling dir, got dir=%q", dir)
+		} else if !strings.Contains(err.Error(), "does not match open DB directory") {
+			t.Fatalf("expected mismatch error for trailing-whitespace sibling dir, got %v", err)
+		}
+		if calledWS {
+			t.Fatal("expected mismatched trailing-whitespace LiveDB.Checkpoint() not to be called")
+		}
 	}
 
 	entries, err := os.ReadDir(stagingRoot)
@@ -2296,6 +2296,9 @@ func TestStageSnapshot_PermanentCopyWriteErrorNotRetriedOrMaskedByBudget(t *test
 
 func TestStageSnapshot_RetriesWhenIndexDBMomentarilyMissingDuringOnlineSwap(t *testing.T) {
 	requireSnapshotStagingSupported(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows forbids renaming an open/mmapped index.db file")
+	}
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "db")
 	d := openStagingTestDB(t, dbDir)
@@ -2309,7 +2312,6 @@ func TestStageSnapshot_RetriesWhenIndexDBMomentarilyMissingDuringOnlineSwap(t *t
 	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-
 	indexPath := filepath.Join(dbDir, "index.db")
 	savedIndex := filepath.Join(base, "index.db.hidden")
 	attempts := 0

@@ -8365,6 +8365,7 @@ func patchDocBytesForTxWithMatProjIntoCore(
 			return reencoded, patchedJSON, true, false, nil
 		}
 		activeOps := ops
+		allIncVerified := false
 		if hasIncOp(ops) {
 			filtered, err := filterTemplateV1IncOpsForRawDocWithProj(col, current, ops, proj, projPaths)
 			if err != nil {
@@ -8372,6 +8373,15 @@ func patchDocBytesForTxWithMatProjIntoCore(
 			}
 			if len(filtered) == 0 {
 				return nil, nil, false, false, nil
+			}
+			allIncVerified = len(filtered) == len(ops)
+			if allIncVerified {
+				for _, op := range ops {
+					if op.Kind == updateOpInc && op.RowCol != nil && !op.RowCol.Nullable && op.Path != op.RowCol.Name {
+						allIncVerified = false
+						break
+					}
+				}
 			}
 			activeOps = filtered
 		}
@@ -8440,10 +8450,13 @@ func patchDocBytesForTxWithMatProjIntoCore(
 				reencoded, changed, err = freshMat.PatchTemplateV1DocumentInto(dst, current, patches)
 			}
 		}
-		if err != nil || !changed {
+		if err != nil {
 			return nil, nil, false, false, err
 		}
-		return reencoded, nil, true, false, nil
+		if !changed {
+			return nil, nil, false, allIncVerified, nil
+		}
+		return reencoded, nil, true, allIncVerified, nil
 	default:
 		b, chg, notNullIncVerified, err := patchJSONDocumentVerified(current, ops)
 		return b, nil, chg, notNullIncVerified, err

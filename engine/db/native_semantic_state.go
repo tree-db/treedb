@@ -446,6 +446,16 @@ type NativePointRebaseCombinable interface {
 	) (NativeFinalizedPublication, error)
 }
 
+// NativeConcurrentPointRebaseCombinable is an optional extension of
+// NativePointRebaseCombinable for plans whose point rebase callback is
+// stateless and goroutine-safe across distinct keys of the same plan,
+// enabling key-sharded parallel Step A execution across wave workers.
+type NativeConcurrentPointRebaseCombinable interface {
+	NativePointRebaseCombinable
+	CanConcurrentRebaseWavePoint() bool
+	RebaseWavePointConcurrent(incarnation uint64, key, workingDoc []byte) (newDoc []byte, changed bool, err error)
+}
+
 // NativeConditionalTxn borrows the opening cut of the existing P1 transaction.
 // CommitNative and Close end that original transaction and its opening lifetime.
 type NativeConditionalTxn interface {

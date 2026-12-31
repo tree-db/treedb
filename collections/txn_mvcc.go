@@ -7047,11 +7047,17 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
 // StageReadCommittedRebaseBatchIndexedWithAttemptRelease and additionally
 // accepts optional preloaded view documents aligned with ids. For each row
 // without a prior staged write, a non-empty preloadedDocs[i] is used directly
-// as the current view document when len(preloadedDocs) == len(ids), no staged
-// DDL/schema alteration is active, and no FOR UPDATE locked-read cache exists
-// for the collection; otherwise the row falls back to reading from the
-// transaction view. Input slices in preloadedDocs are never retained past
-// return.
+// as the current view document when len(preloadedDocs) == len(ids),
+// st.view != nil, no staged DDL/schema alteration is active, and no FOR UPDATE
+// locked-read cache exists for the collection; otherwise the row falls back to
+// reading from the transaction view.
+//
+// Matching the RecordLockedReadDoc contract, callers MUST only supply bytes
+// read from tx's current pinned view for (collectionName, ids[i]) (for example
+// via VisitSortedBatch in the same transaction with no intervening write or DDL
+// on that key). Callers that cannot guarantee provenance must pass nil or use
+// StageReadCommittedRebaseBatchIndexedWithAttemptRelease. Input slices in
+// preloadedDocs are never retained past return.
 func (tx *Transaction) StageReadCommittedRebaseBatchIndexedWithPreloadedDocs(
 	collectionName string,
 	ids, preloadedDocs [][]byte,
@@ -7109,7 +7115,7 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 	}
 	trackReads := tx.shouldTrackReadsLocked()
 	colOrdinary := st.stagedCreated || st.stagedDropped || st.schemaAltered
-	allowPreloaded := len(preloadedDocs) == len(ids) && !colOrdinary && len(st.lockedReadCache) == 0
+	allowPreloaded := len(preloadedDocs) == len(ids) && !colOrdinary && len(st.lockedReadCache) == 0 && st.view != nil
 
 	var (
 		readScratch  []byte

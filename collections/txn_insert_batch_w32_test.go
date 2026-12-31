@@ -519,7 +519,8 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 		t.Fatalf("InsertBatch: %v", err)
 	}
 
-	// 1. Full preloaded docs: fast path used, zero aliasing/retention after caller mutates buffers.
+	// 1. Full preloaded docs read from tx's own pinned view: verify zero aliasing/retention
+	// after caller mutates its buffers immediately after staging.
 	t.Run("full_preloaded_and_zero_aliasing", func(t *testing.T) {
 		defer func() {
 			for i := range ids {
@@ -532,9 +533,15 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 		if err != nil {
 			t.Fatalf("begin: %v", err)
 		}
+		// Load the real document bytes from tx's own pinned view into caller-owned mutable buffers.
 		preloaded := make([][]byte, len(ids))
 		for i := range ids {
-			preloaded[i] = append([]byte(nil), w10_3_makeBalanceDoc(int64(100*(i+1)), "preloaded")...)
+			doc, gErr := tx.Get("w32_preload", ids[i])
+			if gErr != nil {
+				_ = tx.Abort()
+				t.Fatalf("tx.Get(%s): %v", ids[i], gErr)
+			}
+			preloaded[i] = append([]byte(nil), doc...)
 		}
 		seen := make([]string, len(ids))
 		applyFn := func(idx int, doc []byte) ([]byte, bool, error) {
@@ -570,7 +577,7 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 		tx.mu.Lock()
 		st := tx.collectionState("w32_preload")
 		for i := range ids {
-			want := w10_3_makeBalanceDoc(int64(100*(i+1)), "preloaded")
+			want := baseDocs[i]
 			w, ok := st.staged.getWriteBytes(ids[i])
 			if !ok {
 				tx.mu.Unlock()
@@ -590,7 +597,7 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 		}
 		tx.mu.Unlock()
 		for i := range ids {
-			want := string(w10_3_makeBalanceDoc(int64(100*(i+1)), "preloaded"))
+			want := string(baseDocs[i])
 			if seen[i] != want {
 				_ = tx.Abort()
 				t.Fatalf("applyFn[%d] saw %q, want %q", i, seen[i], want)
@@ -600,12 +607,13 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 			t.Fatalf("commit: %v", err)
 		}
 		// Verify zero corruption from clobbering preloaded buffers.
-		// idx 1 had chg=false (noopRebase) with no concurrent write, so persisted doc stays baseDocs[1].
+		// idx 0 (aliased slice, chg=true) and idx 1 (chg=false noopRebase) remain baseDocs;
+		// idx 2 and idx 3 persist baseDocs + delta.
 		for i, wantDoc := range [][]byte{
-			w10_3_makeBalanceDoc(100, "preloaded"),
+			baseDocs[0],
 			baseDocs[1],
-			w10_3_makeBalanceDoc(303, "preloaded"),
-			w10_3_makeBalanceDoc(404, "preloaded"),
+			w10_3_makeBalanceDoc(303, "base2"),
+			w10_3_makeBalanceDoc(404, "base3"),
 		} {
 			got, err := col.Get(ids[i])
 			if err != nil {
@@ -625,8 +633,12 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 		}
 		defer func() { _ = tx.Abort() }()
 		queryIDs := [][]byte{ids[0], ids[1], []byte("p-missing")}
+		real0, gErr := tx.Get("w32_preload", ids[0])
+		if gErr != nil {
+			t.Fatalf("tx.Get(%s): %v", ids[0], gErr)
+		}
 		preloaded := [][]byte{
-			w10_3_makeBalanceDoc(100, "pre0"),
+			append([]byte(nil), real0...),
 			nil,
 			nil,
 		}
@@ -641,8 +653,8 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 		if err != nil || matched != 2 {
 			t.Fatalf("matched=%d err=%v, want 2/nil", matched, err)
 		}
-		if seen[0] != string(w10_3_makeBalanceDoc(100, "pre0")) {
-			t.Fatalf("idx 0 saw %q, want preloaded doc", seen[0])
+		if seen[0] != string(baseDocs[0]) {
+			t.Fatalf("idx 0 saw %q, want %q", seen[0], baseDocs[0])
 		}
 		if seen[1] != string(baseDocs[1]) {
 			t.Fatalf("idx 1 saw %q, want view doc %q", seen[1], baseDocs[1])
@@ -689,10 +701,14 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 		if _, err := tx.Delete("w32_preload", ids[1]); err != nil {
 			t.Fatalf("staged delete: %v", err)
 		}
+		real2, gErr := tx.Get("w32_preload", ids[2])
+		if gErr != nil {
+			t.Fatalf("tx.Get(%s): %v", ids[2], gErr)
+		}
 		preloaded := [][]byte{
 			w10_3_makeBalanceDoc(111, "stale-pre0"),
 			w10_3_makeBalanceDoc(222, "stale-pre1"),
-			w10_3_makeBalanceDoc(333, "fresh-pre2"),
+			append([]byte(nil), real2...),
 		}
 		seen := make(map[int]string)
 		applyFn := func(idx int, doc []byte) ([]byte, bool, error) {
@@ -711,8 +727,8 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 		if _, ok := seen[1]; ok {
 			t.Fatalf("idx 1 (staged delete) must not match")
 		}
-		if seen[2] != string(preloaded[2]) {
-			t.Fatalf("idx 2 saw %q, want preload %q", seen[2], preloaded[2])
+		if seen[2] != string(baseDocs[2]) {
+			t.Fatalf("idx 2 saw %q, want view doc %q", seen[2], baseDocs[2])
 		}
 	})
 
@@ -786,6 +802,44 @@ func TestStageReadCommittedRebaseBatchIndexedWithPreloadedDocs_ParityAndPreceden
 			if seen[i] != string(baseDocs[i]) {
 				t.Fatalf("idx %d saw %q, want view doc %q", i, seen[i], baseDocs[i])
 			}
+		}
+	})
+
+	// 7. Nil transaction view disables preloadedDocs and falls back to readFromViewLocked.
+	t.Run("nil_view_disables_preloaded", func(t *testing.T) {
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() { _ = tx.Abort() }()
+		tx.mu.Lock()
+		st, sErr := tx.ensureCollectionLocked("w32_preload")
+		if sErr != nil {
+			tx.mu.Unlock()
+			t.Fatalf("ensureCollectionLocked: %v", sErr)
+		}
+		savedView := st.view
+		st.view = nil
+		tx.mu.Unlock()
+		defer func() {
+			tx.mu.Lock()
+			st.view = savedView
+			tx.mu.Unlock()
+		}()
+
+		preloaded := [][]byte{
+			w10_3_makeBalanceDoc(111, "sentinel-pre0"),
+			w10_3_makeBalanceDoc(222, "sentinel-pre1"),
+		}
+		applyFn := func(idx int, doc []byte) ([]byte, bool, error) {
+			t.Fatalf("unexpected match at idx %d with nil view: doc=%q", idx, doc)
+			return doc, false, nil
+		}
+		matched, err := tx.StageReadCommittedRebaseBatchIndexedWithPreloadedDocs(
+			"w32_preload", ids[:2], preloaded, applyFn, applyFn, nil, nil,
+		)
+		if err != nil || matched != 0 {
+			t.Fatalf("matched=%d err=%v, want 0/nil", matched, err)
 		}
 	})
 }

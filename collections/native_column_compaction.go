@@ -21,6 +21,13 @@ type nativeColumnCompaction struct {
 	stats      ColumnStoreCompactStats
 }
 
+func nativeColumnStoreCompactUnsupported(meta CollectionMeta, opts ColumnStoreCompactOptions) bool {
+	return !nativeTypedMeta(meta) ||
+		columnStoreOmitPrimaryKeyIndex(meta) ||
+		opts.GlobalSortMerge ||
+		opts.GlobalSortMergeMemoryBudgetBytes != 0
+}
+
 func (c *Collection) nativeColumnStoreCompact(ctx context.Context, options ColumnStoreCompactOptions) (ColumnStoreCompactStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -31,7 +38,7 @@ func (c *Collection) nativeColumnStoreCompact(ctx context.Context, options Colum
 	if c.manager.isClosing() {
 		return ColumnStoreCompactStats{}, backenddb.ErrClosed
 	}
-	if !nativeTypedMeta(c.currentMeta()) {
+	if nativeColumnStoreCompactUnsupported(c.currentMeta(), options) {
 		return ColumnStoreCompactStats{}, backenddb.ErrNativeSemanticUnsupported
 	}
 	if options.AutoCodecProfile != "" {
@@ -62,7 +69,7 @@ func (e *nativeEngineVersion) PrepareColumnStoreCompaction(request backenddb.Nat
 	if !ok {
 		return backenddb.NativeSemanticBuildRetryableRefusal{Cause: joinErrors(ErrCollectionNotFound, tree.ErrKeyNotFound)}
 	}
-	if !nativeTypedMeta(*c.schema.meta) {
+	if nativeColumnStoreCompactUnsupported(*c.schema.meta, operation.options) {
 		return backenddb.NativeSemanticBuildRetryableRefusal{Cause: backenddb.ErrNativeSemanticUnsupported}
 	}
 	if err := nativeTypedProfile(operation.collection.nativeJSON.db, *c.schema.meta); err != nil {
@@ -101,7 +108,7 @@ func scanNativeBuildCollections(e *nativeEngineVersion, target uint64, visit fun
 func (w *nativeTypedMaterialization) prepareCompactionRows(admit func(uint64) error) error {
 	operation := w.input.compaction
 	c := w.input.capturedCollection
-	if operation == nil || c == nil {
+	if operation == nil || c == nil || nativeColumnStoreCompactUnsupported(w.meta, operation.options) {
 		return backenddb.ErrNativeSemanticUnsupported
 	}
 	cfg := *w.meta.Options.ColumnStore

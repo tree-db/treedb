@@ -333,7 +333,7 @@ func execUpdateCore(
 			defer joinRes.releaseIDChunks()
 			defer joinRes.releaseMatchedIDs()
 			defer joinRes.releaseJoinedSlab()
-			allOps, opsLease, err = evalMultiUpdateOpsWithDocConstraintsCore(joinRes, stmt.Assignments, params, schema, dc, true)
+			allOps, opsLease, err = evalMultiUpdateOpsWithMetaCore(joinRes, stmt.Assignments, params, schema, meta, true)
 			if err != nil {
 				return 0, stats, err
 			}
@@ -365,7 +365,7 @@ func execUpdateCore(
 
 	// Compile assignments into structured patch ops.
 	var opsBuf [4]compiledUpdateOp
-	ops, err := compileUpdateOpsWithDocConstraintsInto(opsBuf[:0], ctx, stmt.Assignments, params, schema, dc, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithMetaInto(opsBuf[:0], ctx, stmt.Assignments, params, schema, meta, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -619,6 +619,13 @@ func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, as
 }
 
 func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, dc *collections.DocumentConstraints, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
+	var meta collections.CollectionMeta
+	meta.Options.DocumentConstraints = dc
+	return compileUpdateOpsWithMetaInto(dst, ctx, assignments, params, schema, meta, mgr, table)
+}
+
+func compileUpdateOpsWithMetaInto(dst []compiledUpdateOp, ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, meta collections.CollectionMeta, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
+	dc := meta.Options.DocumentConstraints
 	var ops []compiledUpdateOp
 	if dst != nil && cap(dst) >= len(assignments) {
 		ops = dst[:0]
@@ -665,20 +672,22 @@ func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.
 				}
 				rowCol = sc
 			}
-		} else if dc != nil {
-			a.Column = resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
-			var dcErr error
-			rowCol, dcErr = docConstraintRowColDef(dc, a.Column)
-			if dcErr != nil {
-				return nil, dcErr
-			}
-			if err := rejectDocNestedDomainUpdate(ctx, mgr, table, dc, a.Column, &enumCols, &enumColsLoaded); err != nil {
-				return nil, err
+		} else {
+			a.Column = resolveDocMetaColumn(meta, a.Column, a.ColumnQuoted)
+			if dc != nil {
+				var dcErr error
+				rowCol, dcErr = docConstraintRowColDef(dc, a.Column)
+				if dcErr != nil {
+					return nil, dcErr
+				}
+				if err := rejectDocNestedDomainUpdate(ctx, mgr, table, dc, a.Column, &enumCols, &enumColsLoaded); err != nil {
+					return nil, err
+				}
 			}
 		}
 		// Check for increment pattern: col = col + delta or col = col - delta.
 		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
-			if id, ok := bin.Left.(*IdentExpr); ok && isSameDocUpdateTarget(dc, a.Column, id) {
+			if id, ok := bin.Left.(*IdentExpr); ok && isSameDocUpdateTargetForMeta(meta, a.Column, id) {
 				dv, err := evalDMLExprContext(ctx, bin.Right, params, mgr)
 				if err != nil {
 					return nil, err
@@ -4288,9 +4297,41 @@ func prepareInsertDocsWithMgr(
 	idColIdx int,
 	docColIdx int,
 ) ([][]byte, [][]byte, error) {
+	return prepareInsertDocsWithMgrAndMeta(ctx, mgr, collections.CollectionMeta{}, stmt, params, format, idColIdx, docColIdx)
+}
+
+func prepareInsertDocsWithMgrAndMeta(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	meta collections.CollectionMeta,
+	stmt *InsertStmt,
+	params []ParamValue,
+	format collections.DocumentFormat,
+	idColIdx int,
+	docColIdx int,
+) ([][]byte, [][]byte, error) {
 	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, nil, err
+	}
+	resolvedCols := make([]string, len(stmt.Columns))
+	if docColIdx < 0 {
+		seenCols := make(map[string]struct{}, len(stmt.Columns))
+		for ci, rawCol := range stmt.Columns {
+			if ci == idColIdx {
+				resolvedCols[ci] = rawCol
+				continue
+			}
+			topQuoted := ci < len(stmt.ColumnsQuoted) && stmt.ColumnsQuoted[ci]
+			colName := resolveDocMetaColumn(meta, rawCol, topQuoted)
+			if _, dup := seenCols[colName]; dup {
+				return nil, nil, schemaErr("42701", "treedb/sql: column %q specified more than once in INSERT", colName)
+			}
+			seenCols[colName] = struct{}{}
+			resolvedCols[ci] = colName
+		}
+	} else {
+		copy(resolvedCols, stmt.Columns)
 	}
 	ids := make([][]byte, len(stmt.Rows))
 	docs := make([][]byte, len(stmt.Rows))
@@ -4357,7 +4398,7 @@ func prepareInsertDocsWithMgr(
 		} else {
 			docMap := make(map[string]any, len(stmt.Columns))
 			providedCols := make(map[string]bool, len(stmt.Columns))
-			for ci, colName := range stmt.Columns {
+			for ci, colName := range resolvedCols {
 				if ci == idColIdx {
 					continue
 				}
@@ -8052,7 +8093,20 @@ func evalMultiUpdateOpsWithDocConstraints(
 	schema *collections.RowSchema,
 	dc *collections.DocumentConstraints,
 ) ([][]compiledUpdateOp, error) {
-	ops, _, err := evalMultiUpdateOpsWithDocConstraintsCore(res, assignments, params, schema, dc, false)
+	var meta collections.CollectionMeta
+	meta.Options.DocumentConstraints = dc
+	ops, _, err := evalMultiUpdateOpsWithMetaCore(res, assignments, params, schema, meta, false)
+	return ops, err
+}
+
+func evalMultiUpdateOpsWithMeta(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	meta collections.CollectionMeta,
+) ([][]compiledUpdateOp, error) {
+	ops, _, err := evalMultiUpdateOpsWithMetaCore(res, assignments, params, schema, meta, false)
 	return ops, err
 }
 
@@ -8064,6 +8118,20 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 	dc *collections.DocumentConstraints,
 	usePool bool,
 ) (retOps [][]compiledUpdateOp, lease updateOpsLease, retErr error) {
+	var meta collections.CollectionMeta
+	meta.Options.DocumentConstraints = dc
+	return evalMultiUpdateOpsWithMetaCore(res, assignments, params, schema, meta, usePool)
+}
+
+func evalMultiUpdateOpsWithMetaCore(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	meta collections.CollectionMeta,
+	usePool bool,
+) (retOps [][]compiledUpdateOp, lease updateOpsLease, retErr error) {
+	dc := meta.Options.DocumentConstraints
 	defer func() {
 		if retErr != nil {
 			lease.release()
@@ -8164,7 +8232,7 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 					hasSC = true
 				}
 			} else {
-				targetCol := resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+				targetCol := resolveDocMetaColumn(meta, a.Column, a.ColumnQuoted)
 				rc, dcErr := docConstraintRowColDef(dc, targetCol)
 				if dcErr != nil {
 					return nil, lease, dcErr
@@ -8367,8 +8435,8 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 				continue
 			}
 			path := a.Column
-			if dc != nil {
-				path = resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+			if schema == nil {
+				path = resolveDocMetaColumn(meta, a.Column, a.ColumnQuoted)
 			}
 			op := compiledUpdateOp{
 				Path:   path,

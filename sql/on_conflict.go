@@ -49,10 +49,10 @@ func indexDefinitionFields(idx collections.IndexDefinition) []string {
 }
 
 func sameColumnSetFold(a, b []string) bool {
-	return sameColumnSetTarget(a, nil, b, nil, nil)
+	return sameColumnSetTarget(a, nil, b, collections.CollectionMeta{})
 }
 
-func sameColumnSetTarget(a []string, aQuoted []bool, b []string, schema *collections.RowSchema, dc *collections.DocumentConstraints) bool {
+func sameColumnSetTarget(a []string, aQuoted []bool, b []string, meta collections.CollectionMeta) bool {
 	if len(a) != len(b) || len(a) == 0 {
 		return false
 	}
@@ -64,7 +64,7 @@ func sameColumnSetTarget(a []string, aQuoted []bool, b []string, schema *collect
 			if used[j] {
 				continue
 			}
-			if onConflictColMatches(s, quoted, target, schema, dc) {
+			if onConflictColMatches(s, quoted, target, meta) {
 				used[j] = true
 				matched = true
 				break
@@ -95,15 +95,46 @@ func resolveRowSchemaColumnName(schema *collections.RowSchema, colName string, q
 	return colName
 }
 
-func onConflictColMatches(want string, quoted bool, actual string, schema *collections.RowSchema, dc *collections.DocumentConstraints) bool {
+func onConflictColMatches(want string, quoted bool, actual string, meta collections.CollectionMeta) bool {
 	if quoted {
 		return actual == want
 	}
-	if schema != nil {
-		return actual == resolveRowSchemaColumnName(schema, want, false)
+	if meta.Options.RowSchema != nil {
+		return actual == resolveRowSchemaColumnName(meta.Options.RowSchema, want, false)
 	}
-	if dc != nil {
-		return actual == resolveDocAssignmentColumn(dc, want, false)
+	if dotA := strings.IndexByte(actual, '.'); dotA >= 0 {
+		dotW := strings.IndexByte(want, '.')
+		if dotW < 0 {
+			return false
+		}
+		wantTop, wantRest := want[:dotW], want[dotW+1:]
+		actualTop, actualRest := actual[:dotA], actual[dotA+1:]
+		if !strings.EqualFold(wantRest, actualRest) {
+			return false
+		}
+		if meta.Options.DocumentConstraints != nil || meta.Options.DeclaredColumns != nil || len(meta.Indexes) > 0 {
+			resolvedTop := resolveDocMetaColumn(meta, wantTop, false)
+			if resolvedTop == actualTop {
+				return true
+			}
+			// Preserve case-insensitive matching for undeclared nested root paths
+			// while still refusing to fold into a non-foldable declared column.
+			if meta.Options.DocumentConstraints != nil {
+				if c, _, ok := docConstraintsColumnByName(meta.Options.DocumentConstraints, actualTop); ok && !c.FoldName && c.Name != strings.ToLower(wantTop) {
+					return false
+				}
+			}
+			if meta.Options.DeclaredColumnTypes != nil {
+				if dt, ok := lookupDeclaredColumnTypeEntry(meta.Options.DeclaredColumnTypes, actualTop); ok && !dt.FoldName && dt.Name != strings.ToLower(wantTop) {
+					return false
+				}
+			}
+			return strings.EqualFold(wantTop, actualTop)
+		}
+		return strings.EqualFold(wantTop, actualTop)
+	}
+	if meta.Options.DocumentConstraints != nil || meta.Options.DeclaredColumns != nil || len(meta.Indexes) > 0 {
+		return actual == resolveDocMetaColumn(meta, want, false)
 	}
 	return strings.EqualFold(actual, want)
 }
@@ -251,17 +282,17 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 	if len(oc.TargetColumns) == 1 {
 		col := oc.TargetColumns[0]
 		quoted := len(oc.TargetColumnsQuoted) > 0 && oc.TargetColumnsQuoted[0]
-		if onConflictColMatches(col, quoted, "_id", nil, nil) {
+		if onConflictColMatches(col, quoted, "_id", collections.CollectionMeta{}) {
 			return onConflictTarget{matchPK: true}, nil
 		}
 		if meta.Options.RowSchema != nil {
 			for _, c := range meta.Options.RowSchema.Columns {
-				if c.PrimaryKey && onConflictColMatches(col, quoted, c.Name, meta.Options.RowSchema, nil) {
+				if c.PrimaryKey && onConflictColMatches(col, quoted, c.Name, meta) {
 					return onConflictTarget{matchPK: true}, nil
 				}
 			}
 		} else if meta.Options.DocumentConstraints != nil {
-			if pkCol, _, ok := docConstraintsPKCol(meta.Options.DocumentConstraints); ok && onConflictColMatches(col, quoted, pkCol.Name, nil, meta.Options.DocumentConstraints) {
+			if pkCol, _, ok := docConstraintsPKCol(meta.Options.DocumentConstraints); ok && onConflictColMatches(col, quoted, pkCol.Name, meta) {
 				return onConflictTarget{matchPK: true}, nil
 			}
 		}
@@ -274,7 +305,7 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 	}
 	var matchedNames []string
 	for _, ui := range allUnique {
-		if !sameColumnSetTarget(oc.TargetColumns, oc.TargetColumnsQuoted, ui.fields, meta.Options.RowSchema, meta.Options.DocumentConstraints) {
+		if !sameColumnSetTarget(oc.TargetColumns, oc.TargetColumnsQuoted, ui.fields, meta) {
 			continue
 		}
 		if ui.partialFilter == nil {
@@ -1509,7 +1540,7 @@ func execInsertOnConflictInTxWithTargetInner(
 				if meta.Options.RowSchema != nil {
 					sc, ok = rowSchemaColumnByName(meta.Options.RowSchema, assign.Column)
 				} else {
-					targetCol := resolveDocAssignmentColumn(meta.Options.DocumentConstraints, assign.Column, assign.ColumnQuoted)
+					targetCol := resolveDocMetaColumn(meta, assign.Column, assign.ColumnQuoted)
 					if dcCol, _, found := docConstraintsColumnByName(meta.Options.DocumentConstraints, targetCol); found {
 						sc = dcCol.ToRowColumnDef()
 						ok = true
@@ -1605,7 +1636,7 @@ func execInsertOnConflictInTxWithTargetInner(
 			}
 			if meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && !isDefaultKeywordExpr(assign.Value) {
 				dc := meta.Options.DocumentConstraints
-				targetCol := resolveDocAssignmentColumn(dc, assign.Column, assign.ColumnQuoted)
+				targetCol := resolveDocMetaColumn(meta, assign.Column, assign.ColumnQuoted)
 				if tc, _, hasTC := docConstraintsColumnByName(dc, targetCol); hasTC && tc.Type == collections.RowColJSON && tc.ToRowColumnDef().ArrayElementType == "" {
 					idIsJSON := onConflictIdentIsJSON(dc, stmt.Table)
 					if exprHasMixedJSON(assign.Value, idIsJSON) {
@@ -1807,10 +1838,7 @@ func execInsertOnConflictInTxWithTargetInner(
 				}
 			}
 			for aIdx, assign := range stmt.OnConflict.Assignments {
-				targetCol := assign.Column
-				if dc != nil {
-					targetCol = resolveDocAssignmentColumn(dc, assign.Column, assign.ColumnQuoted)
-				}
+				targetCol := resolveDocMetaColumn(meta, assign.Column, assign.ColumnQuoted)
 				if strings.EqualFold(targetCol, "_id") {
 					if evaluatedVals[aIdx].Kind != query.KindString || string(evaluatedVals[aIdx].Bytes) != string(conflictID) {
 						rollbackStmt()

@@ -364,6 +364,15 @@ func isSameDocUpdateTarget(dc *collections.DocumentConstraints, target string, i
 	return resolveDocAssignmentColumn(dc, rhs, rhsQuoted) == target
 }
 
+func isSameDocUpdateTargetForMeta(meta collections.CollectionMeta, target string, id *IdentExpr) bool {
+	if id == nil {
+		return false
+	}
+	rhs := id.Path()
+	rhsQuoted := len(id.quotedParts) > 0 && id.quotedParts[0]
+	return resolveDocMetaColumn(meta, rhs, rhsQuoted) == target
+}
+
 func resolveDocAssignmentColumn(dc *collections.DocumentConstraints, colName string, quoted bool) string {
 	if dc == nil || colName == "" || quoted {
 		return colName
@@ -380,6 +389,100 @@ func resolveDocAssignmentColumn(dc *collections.DocumentConstraints, colName str
 		}
 		if docConstraintsColumnIndexByName(dc, seg) >= 0 {
 			return seg
+		}
+		return seg
+	}
+	if dot := strings.IndexByte(colName, '.'); dot >= 0 {
+		top := colName[:dot]
+		return resolveTop(top) + colName[dot:]
+	}
+	return resolveTop(colName)
+}
+
+// resolveDocMetaColumn resolves an unquoted document DML/ON CONFLICT target
+// column against both DocumentConstraints and unconstrained DeclaredColumns /
+// index fields so unquoted spellings (e.g. `email` targeting `Email TEXT UNIQUE`)
+// map to the declared field spelling while preserving exact matching for quoted
+// identifiers (`"email"`) and non-foldable quoted DocumentConstraints columns.
+func resolveDocMetaColumn(meta collections.CollectionMeta, colName string, quoted bool) string {
+	if colName == "" || quoted {
+		return colName
+	}
+	dc := meta.Options.DocumentConstraints
+	resolveTop := func(seg string) string {
+		lower := strings.ToLower(seg)
+		if dc != nil {
+			if docConstraintsColumnIndexByName(dc, lower) >= 0 {
+				return lower
+			}
+			for _, c := range dc.Columns {
+				if c.FoldName && strings.ToLower(c.Name) == lower {
+					return c.Name
+				}
+			}
+			if docConstraintsColumnIndexByName(dc, seg) >= 0 {
+				return seg
+			}
+		}
+		isNonFoldableDocCol := func(name string) bool {
+			if dc != nil {
+				if c, _, ok := docConstraintsColumnByName(dc, name); ok && !c.FoldName && c.Name != lower {
+					return true
+				}
+			}
+			if meta.Options.DeclaredColumnTypes != nil {
+				if dt, ok := lookupDeclaredColumnTypeEntry(meta.Options.DeclaredColumnTypes, name); ok && !dt.FoldName && dt.Name != lower {
+					return true
+				}
+			}
+			return false
+		}
+		if meta.Options.DeclaredColumns != nil {
+			for _, name := range *meta.Options.DeclaredColumns {
+				if name == lower {
+					return name
+				}
+			}
+			var foldedMatch string
+			foldedCount := 0
+			for _, name := range *meta.Options.DeclaredColumns {
+				if isNonFoldableDocCol(name) {
+					continue
+				}
+				if strings.ToLower(name) == lower {
+					foldedMatch = name
+					foldedCount++
+				}
+			}
+			if foldedCount == 1 {
+				return foldedMatch
+			}
+			for _, name := range *meta.Options.DeclaredColumns {
+				if name == seg {
+					return name
+				}
+			}
+		}
+		var idxFolded string
+		idxFoldedCount := 0
+		for _, idx := range meta.Indexes {
+			for _, field := range indexDefinitionFields(idx) {
+				if strings.ContainsRune(field, '.') {
+					continue
+				}
+				if field == lower {
+					return field
+				}
+				if !isNonFoldableDocCol(field) && strings.ToLower(field) == lower {
+					if idxFolded != field {
+						idxFolded = field
+						idxFoldedCount++
+					}
+				}
+			}
+		}
+		if idxFoldedCount == 1 {
+			return idxFolded
 		}
 		return seg
 	}
@@ -758,9 +861,9 @@ func prepareInsertDocsWithMeta(
 	format collections.DocumentFormat, idColIdx, docColIdx int,
 ) ([][]byte, [][]byte, error) {
 	if meta.Options.DocumentConstraints != nil {
-		return prepareInsertDocsWithConstraints(ctx, mgr, col, meta.Options.DocumentConstraints, stmt, params, format, idColIdx)
+		return prepareInsertDocsWithConstraintsAndMeta(ctx, mgr, col, meta, meta.Options.DocumentConstraints, stmt, params, format, idColIdx)
 	}
-	return prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
+	return prepareInsertDocsWithMgrAndMeta(ctx, mgr, meta, stmt, params, format, idColIdx, docColIdx)
 }
 
 type docDirectField struct {
@@ -1025,6 +1128,16 @@ func prepareInsertDocsWithConstraints(
 	dc *collections.DocumentConstraints, stmt *InsertStmt, params []ParamValue,
 	format collections.DocumentFormat, idColIdx int,
 ) ([][]byte, [][]byte, error) {
+	var meta collections.CollectionMeta
+	meta.Options.DocumentConstraints = dc
+	return prepareInsertDocsWithConstraintsAndMeta(ctx, mgr, col, meta, dc, stmt, params, format, idColIdx)
+}
+
+func prepareInsertDocsWithConstraintsAndMeta(
+	ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection,
+	meta collections.CollectionMeta, dc *collections.DocumentConstraints, stmt *InsertStmt, params []ParamValue,
+	format collections.DocumentFormat, idColIdx int,
+) ([][]byte, [][]byte, error) {
 	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, nil, err
@@ -1071,7 +1184,7 @@ func prepareInsertDocsWithConstraints(
 	hasUnmappedInsertCol := false
 	for ci, rawColName := range stmt.Columns {
 		topQuoted := ci < len(stmt.ColumnsQuoted) && stmt.ColumnsQuoted[ci]
-		colName := resolveDocAssignmentColumn(dc, rawColName, topQuoted)
+		colName := resolveDocMetaColumn(meta, rawColName, topQuoted)
 		if _, dup := seenPaths[colName]; dup {
 			return nil, nil, schemaErr("42701", "treedb/sql: column %q specified more than once in INSERT", colName)
 		}

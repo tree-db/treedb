@@ -575,16 +575,6 @@ func (t *textV2PostingRewriteTerm) prepareForPool() (int, bool) {
 		t.keySlab = nil
 	}
 
-	if cap(t.oldKeys) > 0 {
-		clear(t.oldKeys[:cap(t.oldKeys)])
-	}
-	if cap(t.entries) > 0 {
-		clear(t.entries[:cap(t.entries)])
-	}
-	if cap(t.live) > 0 {
-		clear(t.live[:cap(t.live)])
-	}
-
 	if t.liveByOrd == nil {
 		t.liveByOrdHighWater = 0
 		t.liveByOrdUnderuseRuns = 0
@@ -649,12 +639,12 @@ func (t *textV2PostingRewriteTerm) prepareForPool() (int, bool) {
 	return itemBytes, true
 }
 
-func (p *textV2PostingRewriteTermFreelist) get() *textV2PostingRewriteTerm {
+func (p *textV2PostingRewriteTermFreelist) getWithBytes() (*textV2PostingRewriteTerm, int) {
 	p.mu.Lock()
 	n := len(p.items)
 	if n == 0 {
 		p.mu.Unlock()
-		return &textV2PostingRewriteTerm{}
+		return &textV2PostingRewriteTerm{}, 0
 	}
 	last := n - 1
 	ent := p.items[last]
@@ -666,15 +656,16 @@ func (p *textV2PostingRewriteTermFreelist) get() *textV2PostingRewriteTerm {
 	}
 	p.mu.Unlock()
 	ent.term.scanMaxLiveByOrd = 0
-	return ent.term
+	return ent.term, ent.bytes
 }
 
-func (p *textV2PostingRewriteTermFreelist) put(t *textV2PostingRewriteTerm) bool {
-	if t == nil {
-		return false
-	}
-	itemBytes, ok := t.prepareForPool()
-	if !ok || itemBytes <= 0 || itemBytes > textV2PostingRewriteTermPoolMaxItemBytes {
+func (p *textV2PostingRewriteTermFreelist) get() *textV2PostingRewriteTerm {
+	t, _ := p.getWithBytes()
+	return t
+}
+
+func (p *textV2PostingRewriteTermFreelist) putPrepared(t *textV2PostingRewriteTerm, itemBytes int) bool {
+	if t == nil || itemBytes <= 0 || itemBytes > textV2PostingRewriteTermPoolMaxItemBytes {
 		return false
 	}
 
@@ -701,6 +692,23 @@ func (p *textV2PostingRewriteTermFreelist) put(t *textV2PostingRewriteTerm) bool
 	p.totalBytes += itemBytes
 	p.mu.Unlock()
 	return true
+}
+
+func (p *textV2PostingRewriteTermFreelist) put(t *textV2PostingRewriteTerm) bool {
+	if t == nil {
+		return false
+	}
+	itemBytes, ok := t.prepareForPool()
+	if !ok {
+		return false
+	}
+	return p.putPrepared(t, itemBytes)
+}
+
+// requeue returns an untouched borrowed term without re-running prepareForPool
+// (preserving liveByOrdUnderuseRuns and warm state when admission declines it).
+func (p *textV2PostingRewriteTermFreelist) requeue(t *textV2PostingRewriteTerm, itemBytes int) bool {
+	return p.putPrepared(t, itemBytes)
 }
 
 func (p *textV2PostingRewriteTermFreelist) drain() {
@@ -3788,11 +3796,25 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 		return errMalformedTextStorage("missing text-v2 posting blocks root %q", rootName)
 	}
 	defer func() { _ = it.Close() }()
-	reusable := textV2PostingRewriteTermPool.get()
+	reusable, borrowedBytes := textV2PostingRewriteTermPool.getWithBytes()
+	var termLease *memtable.COWExternalLease
+	if borrowedBytes > 0 && catalog != nil && catalog.nativeText != nil && catalog.nativeText.read != nil &&
+		catalog.nativeText.read.engine != nil && catalog.nativeText.read.engine.allocator != nil {
+		lease, admitErr := catalog.nativeText.read.engine.allocator.AdmitNativeBytes(memtable.COWAllocationCharge(uint64(borrowedBytes)))
+		if admitErr != nil {
+			textV2PostingRewriteTermPool.requeue(reusable, borrowedBytes)
+			reusable = &textV2PostingRewriteTerm{}
+		} else {
+			termLease = lease
+		}
+	}
 	scratch := reusable.decodeScratch[:0]
 	defer func() {
 		reusable.decodeScratch = scratch[:0]
 		textV2PostingRewriteTermPool.put(reusable)
+		if termLease != nil {
+			termLease.Close()
+		}
 	}()
 	hasCurrent := false
 	flush := func() error {

@@ -10,6 +10,7 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/memtable"
 )
 
 func buildMultiBlockTextV2PoolTestDB(t *testing.T, docsN int, extraUpdates int) (*backenddb.DB, func() error) {
@@ -460,6 +461,10 @@ func TestTextV2RewriteTermPool_PerFieldCapsDescendingTrimAndFIFOEviction(t *test
 		oldKeys:               make([][]byte, 0, textV2PostingRewriteTermMaxOldKeysCap),
 		keySpans:              make([]textV2RewriteSpan, 0, textV2PostingRewriteTermMaxKeySpansCap),
 	}
+	liveByOrdBytes := maxed.liveByOrdHighWater * textV2PostingRewriteTermLiveByOrdBytesPerEntry
+	withoutLiveByOrdBytes := maxed.retainedBytes() - liveByOrdBytes
+	wantLiveDropped := withoutLiveByOrdBytes > textV2PostingRewriteTermPoolMaxItemBytes
+
 	trimmedBytes, ok := maxed.prepareForPool()
 	if !ok {
 		t.Fatal("expected descending-size trim to keep remaining buffers within 4 MiB")
@@ -467,12 +472,21 @@ func TestTextV2RewriteTermPool_PerFieldCapsDescendingTrimAndFIFOEviction(t *test
 	if trimmedBytes <= 0 || trimmedBytes > textV2PostingRewriteTermPoolMaxItemBytes {
 		t.Fatalf("trimmedBytes=%d out of (0, %d]", trimmedBytes, textV2PostingRewriteTermPoolMaxItemBytes)
 	}
+	if trimmedBytes != maxed.retainedBytes() {
+		t.Fatalf("trimmedBytes=%d != retainedBytes()=%d", trimmedBytes, maxed.retainedBytes())
+	}
 	if maxed.liveByOrd != nil || maxed.liveByOrdHighWater != 0 || maxed.liveByOrdUnderuseRuns != 0 {
 		t.Fatalf("expected liveByOrd + counters zeroed on trim, got map=%v hw=%d underuse=%d",
 			maxed.liveByOrd != nil, maxed.liveByOrdHighWater, maxed.liveByOrdUnderuseRuns)
 	}
-	if maxed.live != nil {
-		t.Fatalf("expected live to be dropped second in descending trim")
+	if wantLiveDropped {
+		if maxed.live != nil {
+			t.Fatalf("expected live to be dropped second in descending trim (withoutLiveByOrdBytes=%d > %d)",
+				withoutLiveByOrdBytes, textV2PostingRewriteTermPoolMaxItemBytes)
+		}
+	} else if maxed.live == nil {
+		t.Fatalf("expected live to remain retained when withoutLiveByOrdBytes=%d <= %d",
+			withoutLiveByOrdBytes, textV2PostingRewriteTermPoolMaxItemBytes)
 	}
 	if maxed.entries == nil || maxed.freqSpans == nil || maxed.freqSlab == nil ||
 		maxed.decodeScratch == nil || maxed.keySlab == nil || maxed.oldKeys == nil || maxed.keySpans == nil {
@@ -685,5 +699,235 @@ func TestTextV2RewriteTermPool_ConcurrentStress(t *testing.T) {
 	count, totalBytes := textV2PostingRewriteTermPool.stats()
 	if count <= 0 || count > textV2PostingRewriteTermPoolMaxItems || totalBytes <= 0 || totalBytes > textV2PostingRewriteTermPoolMaxTotalBytes {
 		t.Fatalf("unexpected post-stress pool stats: count=%d totalBytes=%d", count, totalBytes)
+	}
+}
+
+func TestTextV2RewriteTermPool_NativeCOWAdmissionAndFallback(t *testing.T) {
+	textV2PostingRewriteTermPool.drain()
+	defer textV2PostingRewriteTermPool.drain()
+
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	limits := treedb.DefaultCOWMemtableLimits()
+	limits.MaxInFlightBytes = 16 << 20
+	limits.MaxGenerationBytes = 16 << 20
+	limits.MaxTotalBytes = 32 << 20
+	limits.MaxRetiredBytes = 32 << 20
+	opts.COWMemtableLimits = limits
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	b, err := d.NativeSemanticBackend()
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	manager := NewCollectionManager(b)
+	cut, err := b.CaptureNativeSemanticState()
+	if err != nil {
+		_ = manager.Close()
+		_ = d.Close()
+		t.Fatalf("CaptureNativeSemanticState: %v", err)
+	}
+	budget := cut.NativeAllocator().(nativeHNSWAdmissionBudget)
+	if err := cut.Close(); err != nil {
+		_ = manager.Close()
+		_ = d.Close()
+		t.Fatalf("cut.Close: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := manager.Close(); err != nil {
+			t.Errorf("manager.Close: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Errorf("d.Close: %v", err)
+		}
+		if s := budget.Stats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+			t.Errorf("native budget leaked on close: %+v", s)
+		}
+	})
+
+	if _, err := manager.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := manager.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	ids := [][]byte{[]byte("doc-0"), []byte("doc-1"), []byte("doc-2"), []byte("doc-3")}
+	docs := [][]byte{
+		[]byte(`{"body":"alpha shared"}`),
+		[]byte(`{"body":"beta shared"}`),
+		[]byte(`{"body":"gamma shared"}`),
+		[]byte(`{"body":"delta shared"}`),
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	def := TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	read, err := col.nativeJSON.Capture("docs")
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	defer func() {
+		if err := read.Close(); err != nil {
+			t.Errorf("read.Close: %v", err)
+		}
+	}()
+	if err := b.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+	}
+
+	wsLease, err := read.engine.allocator.AdmitNativeBytes(0)
+	if err != nil {
+		t.Fatalf("AdmitNativeBytes(ws): %v", err)
+	}
+	defer wsLease.Close()
+	var wsCharge uint64
+	admit := func(n uint64) error {
+		n = memtable.COWAllocationCharge(n)
+		if n > ^uint64(0)-wsCharge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := wsLease.Resize(wsCharge + n); err != nil {
+			return err
+		}
+		wsCharge += n
+		return nil
+	}
+	catalog, err := newNativeTextCatalog(read, admit)
+	if err != nil {
+		t.Fatalf("newNativeTextCatalog: %v", err)
+	}
+	postingRoot := collectionTextV2PostingBlocksRootName("docs", "lexical")
+
+	// Warm lazy native root-reader leases once so COW deltas below isolate the
+	// pooled term lease cleanly.
+	if err := scanTextV2PostingRewriteTerms(read.capture.Snapshot(), catalog, postingRoot, nil, func(*textV2PostingRewriteTerm) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("warmup scanTextV2PostingRewriteTerms: %v", err)
+	}
+	textV2PostingRewriteTermPool.drain()
+
+	// 1. With ample COW headroom, scan borrows the pooled term and charges its
+	//    retained bytes against the native COW allocator for the duration of the scan.
+	const warmHW = 16384 // 16384 * 128 = 2 MiB
+	warm := &textV2PostingRewriteTerm{
+		liveByOrd:             make(map[uint64]textV2PostingBlockEntry),
+		liveByOrdHighWater:    warmHW,
+		liveByOrdUnderuseRuns: 1,
+		keySlab:               make([]byte, 0, 64<<10),
+	}
+	warmBytes := warm.retainedBytes()
+	if !textV2PostingRewriteTermPool.putPrepared(warm, warmBytes) {
+		t.Fatal("putPrepared(warm) failed")
+	}
+	wantCharge := memtable.COWAllocationCharge(uint64(warmBytes))
+	beforeStats := budget.Stats()
+	wsChargeBefore := wsCharge
+	var sawTerm *textV2PostingRewriteTerm
+	var duringReserved uint64
+	var duringLeases int
+	if err := scanTextV2PostingRewriteTerms(read.capture.Snapshot(), catalog, postingRoot, nil, func(term *textV2PostingRewriteTerm) error {
+		if sawTerm == nil {
+			sawTerm = term
+			s := budget.Stats()
+			duringReserved = s.ReservedBytes
+			duringLeases = s.ExternalLeases
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("scanTextV2PostingRewriteTerms (admitted): %v", err)
+	}
+	if sawTerm != warm {
+		t.Fatalf("expected scan to borrow warm pooled term: got=%p want=%p", sawTerm, warm)
+	}
+	if duringLeases < beforeStats.ExternalLeases+1 || duringReserved < beforeStats.ReservedBytes+wantCharge {
+		t.Fatalf("expected native COW admission >= %d (+1 lease) during scan, got reserved=%d leases=%d (before reserved=%d leases=%d wantCharge=%d)",
+			beforeStats.ReservedBytes+wantCharge, duringReserved, duringLeases, beforeStats.ReservedBytes, beforeStats.ExternalLeases, wantCharge)
+	}
+	afterStats := budget.Stats()
+	wantAfterReserved := beforeStats.ReservedBytes + (wsCharge - wsChargeBefore)
+	if afterStats.ExternalLeases != beforeStats.ExternalLeases || afterStats.ReservedBytes != wantAfterReserved {
+		t.Fatalf("expected native COW term lease to release after scan: after=(reserved=%d leases=%d) want=(reserved=%d leases=%d)",
+			afterStats.ReservedBytes, afterStats.ExternalLeases, wantAfterReserved, beforeStats.ExternalLeases)
+	}
+
+	// 2. When native COW headroom is tighter than warm2Bytes, checkout declines
+	//    the pooled term, requeues it untouched (without bumping liveByOrdUnderuseRuns),
+	//    and falls back cleanly to a fresh scan-local term.
+	textV2PostingRewriteTermPool.drain()
+	warm2 := &textV2PostingRewriteTerm{
+		liveByOrd:             make(map[uint64]textV2PostingBlockEntry),
+		liveByOrdHighWater:    warmHW,
+		liveByOrdUnderuseRuns: 1,
+		keySlab:               make([]byte, 0, 64<<10),
+	}
+	warm2Bytes := warm2.retainedBytes()
+	if !textV2PostingRewriteTermPool.putPrepared(warm2, warm2Bytes) {
+		t.Fatal("putPrepared(warm2) failed")
+	}
+
+	blocker, err := read.engine.allocator.AdmitNativeBytes(0)
+	if err != nil {
+		t.Fatalf("AdmitNativeBytes(blocker): %v", err)
+	}
+	defer blocker.Close()
+	avail := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
+	const keepHeadroom = 512 << 10 // < 2 MiB warm2Bytes, plenty for small scan
+	if avail <= keepHeadroom {
+		t.Fatalf("unexpected low avail headroom=%d", avail)
+	}
+	if err := blocker.Resize(avail - keepHeadroom); err != nil {
+		t.Fatalf("blocker.Resize: %v", err)
+	}
+
+	var fallbackTerm *textV2PostingRewriteTerm
+	var midPoolCount, midPoolBytes int
+	if err := scanTextV2PostingRewriteTerms(read.capture.Snapshot(), catalog, postingRoot, nil, func(term *textV2PostingRewriteTerm) error {
+		if fallbackTerm == nil {
+			fallbackTerm = term
+			midPoolCount, midPoolBytes = textV2PostingRewriteTermPool.stats()
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("scanTextV2PostingRewriteTerms (fallback): %v", err)
+	}
+	if fallbackTerm == nil || fallbackTerm == warm2 {
+		t.Fatalf("expected fresh fallback term when COW budget rejects warm2, got=%p warm2=%p", fallbackTerm, warm2)
+	}
+	if midPoolCount != 1 || midPoolBytes != warm2Bytes {
+		t.Fatalf("expected warm2 requeued untouched mid-scan: got count=%d bytes=%d want (1, %d)",
+			midPoolCount, midPoolBytes, warm2Bytes)
+	}
+
+	// Verify warm2 remained intact in the pool with liveByOrdUnderuseRuns still 1.
+	foundWarm2 := false
+	for {
+		c, _ := textV2PostingRewriteTermPool.stats()
+		if c == 0 {
+			break
+		}
+		item := textV2PostingRewriteTermPool.get()
+		if item == warm2 {
+			foundWarm2 = true
+			if item.liveByOrd == nil || item.liveByOrdHighWater != warmHW || item.liveByOrdUnderuseRuns != 1 {
+				t.Fatalf("requeued warm2 state mutated: map=%v hw=%d underuse=%d",
+					item.liveByOrd != nil, item.liveByOrdHighWater, item.liveByOrdUnderuseRuns)
+			}
+		}
+	}
+	if !foundWarm2 {
+		t.Fatal("expected requeued warm2 to remain in pool")
 	}
 }

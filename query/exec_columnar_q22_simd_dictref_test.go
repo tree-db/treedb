@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/bits"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
@@ -294,6 +295,101 @@ func TestQ22_LazyDictLike_SIMDPromotionAndInPlaceNonSIMDPromotion(t *testing.T) 
 				t.Fatalf("neg=%v expected in-place eager promotion", negated)
 			}
 			cache.release()
+		}
+	})
+
+	t.Run("SkewedSingleCodeDenseGranuleStaysLazy", func(t *testing.T) {
+		const largeDictLen = 8192
+		largeURLs := make([]string, largeDictLen)
+		for i := range largeURLs {
+			largeURLs[i] = fmt.Sprintf("https://cdn.example.net/item/%d", i)
+		}
+		largeURLs[42] = "https://www.google.com/only-touched-code"
+		lArena, lOffs := buildW15TestDictArena(largeURLs)
+
+		filterExpr := And(Like(Field("URL"), "%google%"), Neq(Field("SearchPhrase"), Lit(StringValue(""))))
+		ce, err := CompileExpr(filterExpr, func(p string) int { return slots[p] }, nil)
+		if err != nil {
+			t.Fatalf("CompileExpr: %v", err)
+		}
+		fastPreds, ok := compileColumnarFastFilter(ce)
+		if !ok {
+			t.Fatalf("compileColumnarFastFilter failed")
+		}
+
+		// 1024-row granule where 512 rows (50% density) survive SearchPhrase <> '',
+		// but ALL 512 survivors share a single URL code (42). Must stay lazy and test only 1 code!
+		spC := make([]uint32, 1024)
+		uC := make([]uint32, 1024)
+		for r := 0; r < 1024; r++ {
+			if r < 512 {
+				spC[r] = 1
+				uC[r] = 42
+			} else {
+				spC[r] = 0
+				uC[r] = uint32(r)
+			}
+		}
+		bg := &collections.ProjectedColumnBatch{
+			Rows: 1024, Generation: 1, PartID: 123, PartIdx: 0,
+			Columns: []collections.ProjectedColumnSlice{
+				{Name: "SearchPhrase", Kind: collections.ProjectedColumnString, DictArena: spArena, DictOffsets: spOffs, DictCodesU32: spC, DictSorted: true},
+				{Name: "URL", Kind: collections.ProjectedColumnString, DictArena: lArena, DictOffsets: lOffs, DictCodesU32: uC},
+			},
+		}
+		var cache columnarLazyDictLikeCache
+		defer cache.release()
+
+		beforeLazy := lazyDictLikeLazyHits.Load()
+		beforeEager := lazyDictLikeEagerFallbacks.Load()
+		beforeCodes := lazyDictLikeCodesTested.Load()
+		got, ok := cache.evalFilter(bg, fastPreds, nil, NullSemanticsSQL)
+		if !ok {
+			t.Fatalf("evalFilter failed")
+		}
+		want, _ := evalColumnarDictFilterMask(bg, fastPreds, nil, nil, NullSemanticsSQL)
+		if !reflect.DeepEqual(got, want) || len(got) != 512 {
+			t.Fatalf("skewed granule mismatch: got=%d want=%d", len(got), len(want))
+		}
+		if lazyDictLikeLazyHits.Load() != beforeLazy+1 || lazyDictLikeEagerFallbacks.Load() != beforeEager {
+			t.Fatalf("expected skewed single-code granule to stay lazy (lazy=%d eager=%d)",
+				lazyDictLikeLazyHits.Load()-beforeLazy, lazyDictLikeEagerFallbacks.Load()-beforeEager)
+		}
+		if tested := lazyDictLikeCodesTested.Load() - beforeCodes; tested != 1 {
+			t.Fatalf("expected exactly 1 code tested on skewed granule, got %d", tested)
+		}
+	})
+
+	t.Run("TightBudgetLUTPaddingDoesNotExhaustSecondLUT", func(t *testing.T) {
+		var curMem, peakMem atomic.Int64
+		var cache columnarLazyDictLikeCache
+		cache.setMemoryBudget(&curMem, &peakMem, 6000)
+		cache.ensurePredCapacity(2)
+		defer cache.release()
+
+		// Two 2,500-entry LUTs fit in 6,000 bytes (5,000 <= 6,000), whereas
+		// reserving a 4,096-byte pooled bucket for the first would exhaust the budget.
+		lut0, err := cache.ensureSlotLUT(&cache.slots[0], 2500, true)
+		if err != nil || len(lut0) != 2500 {
+			t.Fatalf("slot 0 ensureSlotLUT(2500) err=%v len=%d", err, len(lut0))
+		}
+		cache.slots[0].valid = true
+		cache.slots[0].dictLen = 2500
+		lut0[7] = lazyDictStateTrue
+
+		lut1, err := cache.ensureSlotLUT(&cache.slots[1], 2500, true)
+		if err != nil || len(lut1) != 2500 {
+			t.Fatalf("slot 1 ensureSlotLUT(2500) err=%v len=%d curMem=%d", err, len(lut1), curMem.Load())
+		}
+		if cache.slots[0].lut[7] != lazyDictStateTrue {
+			t.Fatalf("slot 0 LUT data lost after padding reclaim")
+		}
+		if curMem.Load() > 6000 {
+			t.Fatalf("curMem=%d exceeded 6000 budget", curMem.Load())
+		}
+		cache.release()
+		if curMem.Load() != 0 {
+			t.Fatalf("curMem=%d not fully released after cache.release()", curMem.Load())
 		}
 	})
 }

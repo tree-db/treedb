@@ -231,6 +231,62 @@ func enrichBatchSortedDictEmptyCodes(
 	return batchBuf
 }
 
+// sampleMatchedDistinctDictCodes estimates code diversity across matched rows
+// by probing up to 16 evenly-spaced positions in O(1) with zero allocations.
+func sampleMatchedDistinctDictCodes(col *collections.ProjectedColumnSlice, matched []int) int {
+	const maxSamples = 16
+	n := len(matched)
+	if n == 0 {
+		return 0
+	}
+	var seen [maxSamples]uint64
+	distinct := 0
+	if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
+		for i := 0; i < maxSamples; i++ {
+			idx := (i * n) / maxSamples
+			if idx >= n {
+				break
+			}
+			c := uint64(codesU32[matched[idx]])
+			dup := false
+			for j := 0; j < distinct; j++ {
+				if seen[j] == c {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				seen[distinct] = c
+				distinct++
+			}
+		}
+		return distinct
+	}
+	codes := col.DictCodes
+	if len(codes) == 0 {
+		return 0
+	}
+	for i := 0; i < maxSamples; i++ {
+		idx := (i * n) / maxSamples
+		if idx >= n {
+			break
+		}
+		c := uint64(codes[matched[idx]])
+		dup := false
+		for j := 0; j < distinct; j++ {
+			if seen[j] == c {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			seen[distinct] = c
+			distinct++
+		}
+	}
+	return distinct
+}
+
 // isSIMDEagerDictLikePred reports whether eager buildDictPredLUTWithBudget
 // uses contiguous-arena SIMD scanning (evalDictContainsContiguous or
 // evalDictMultiLikeContiguous) for (col, p).
@@ -401,6 +457,54 @@ func (c *columnarLazyDictLikeCache) takeBudgetErr() error {
 	return err
 }
 
+func (c *columnarLazyDictLikeCache) reclaimSlotLUTPadding(exclude *lazyDictPredSlot) {
+	if c.curMem == nil {
+		return
+	}
+	for i := range c.slots {
+		s := &c.slots[i]
+		if s == exclude || s.accounted <= 0 {
+			continue
+		}
+		if !s.valid || len(s.lut) == 0 {
+			old := s.lut
+			oldBuf := s.lutBuf
+			if len(old) > 0 {
+				for j := range c.cheapLUTs {
+					if len(c.cheapLUTs[j]) > 0 && &c.cheapLUTs[j][0] == &old[0] {
+						c.cheapLUTs[j] = nil
+					}
+				}
+			}
+			s.lut = nil
+			s.lutBuf = nil
+			releaseLazyDictLUTBuf(oldBuf)
+			c.curMem.Add(-s.accounted)
+			s.accounted = 0
+			continue
+		}
+		exact := int64(len(s.lut))
+		if s.accounted <= exact {
+			continue
+		}
+		old := s.lut
+		oldBuf := s.lutBuf
+		trimmed := make([]uint8, len(old))
+		copy(trimmed, old)
+		for j := range c.cheapLUTs {
+			if len(c.cheapLUTs[j]) > 0 && &c.cheapLUTs[j][0] == &old[0] {
+				c.cheapLUTs[j] = trimmed
+			}
+		}
+		s.lut = trimmed
+		s.lutBuf = nil
+		releaseLazyDictLUTBuf(oldBuf)
+		refund := s.accounted - exact
+		c.curMem.Add(-refund)
+		s.accounted = exact
+	}
+}
+
 func (c *columnarLazyDictLikeCache) ensureSlotLUT(slot *lazyDictPredSlot, dLen int, zero bool) ([]uint8, error) {
 	if cap(slot.lut) >= dLen {
 		slot.lut = slot.lut[:dLen]
@@ -427,14 +531,18 @@ func (c *columnarLazyDictLikeCache) ensureSlotLUT(slot *lazyDictPredSlot, dLen i
 	}
 	need := int64(dLen)
 	if c.maxMem > 0 && c.curMem != nil && !tryReserveAtomicMem(c.curMem, c.peakMem, need, c.maxMem) {
-		return nil, ErrMemoryLimitExceeded
+		c.reclaimSlotLUTPadding(slot)
+		if !tryReserveAtomicMem(c.curMem, c.peakMem, need, c.maxMem) {
+			return nil, ErrMemoryLimitExceeded
+		}
 	}
 	var holder *lazyDictLUTBuf
 	if c.maxMem > 0 && c.curMem != nil {
 		idx, bucketCap := lazyDictLUTBucketIndex(dLen)
 		if idx >= 0 {
 			extra := int64(bucketCap) - need
-			if extra <= 0 || tryReserveAtomicMem(c.curMem, c.peakMem, extra, c.maxMem) {
+			headroom := c.maxMem - c.curMem.Load()
+			if extra <= 0 || (headroom >= int64(bucketCap)*2 && tryReserveAtomicMem(c.curMem, c.peakMem, extra, c.maxMem)) {
 				holder = acquireLazyDictLUTBuf(dLen, zero)
 			} else {
 				holder = &lazyDictLUTBuf{b: make([]uint8, dLen)}
@@ -952,35 +1060,36 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 		// AVX2/NEON SIMD (evalDictContainsContiguous / evalDictMultiLikeContiguous),
 		// linear SIMD scanning of DictArena costs ~10x less per entry than
 		// random scalar bytes.Contains probes:
-		//  - If granule-level cheap-filter selectivity is already >= 1/promoteDiv
-		//    (default 12.5%, e.g. ClickBench Q22's ~13% SearchPhrase <> '') on a
-		//    full granule (batch.Rows >= 1024), promote immediately to SIMD on
-		//    Granule 0 so zero scalar probes are wasted before promotion.
-		//  - Otherwise stay lazy for sparse granules and promote once cumulative
-		//    lazy tests exceed dLen/promoteDiv (12.5% instead of 50%).
+		//  - On multi-granule high-cardinality parts (dLen >= batch.Rows*2 and
+		//    batch.Rows >= 1024), if granule-level cheap-filter selectivity is
+		//    already >= 1/promoteDiv (default 12.5%, e.g. ClickBench Q22's ~13%
+		//    SearchPhrase <> ''), promote immediately to SIMD on Granule 0 so
+		//    zero scalar probes are wasted before promotion.
+		//  - Otherwise stay lazy for sparse/single-granule batches (< 25% of
+		//    dLen) and promote once cumulative lazy tests exceed dLen/promoteDiv
+		//    (12.5% instead of 50%).
 		// For non-SIMD predicates, preserve prior lazy verdicts via in-place
 		// promotion so already-evaluated codes are never rescanned.
 		simdEager := isSIMDEagerDictLikePred(col, p, dLen)
 		promoteDiv := 2
-		granuleDiv := 4
-		checkGranuleSel := false
+		checkMultiGranuleSel := false
 		if simdEager {
 			if ov := int(lazyDictLikePromoteDivOverride.Load()); ov > 0 {
 				promoteDiv = ov
-				granuleDiv = ov
-				if granuleDiv < 4 {
-					granuleDiv = 4
-				}
-				checkGranuleSel = ov > 2
+				checkMultiGranuleSel = ov > 2
 			} else {
 				promoteDiv = lazyDictLikeSIMDPromoteDiv
-				granuleDiv = lazyDictLikeSIMDPromoteDiv
-				checkGranuleSel = true
+				checkMultiGranuleSel = true
 			}
 		}
-		wantLazy := dLen >= lazyDictLikeMinDictLen && len(matched)*granuleDiv < dLen
-		if wantLazy && checkGranuleSel && batch.Rows >= 1024 && len(matched)*promoteDiv >= batch.Rows {
-			wantLazy = false
+		wantLazy := dLen >= lazyDictLikeMinDictLen && len(matched)*4 < dLen
+		if wantLazy && checkMultiGranuleSel && batch.Rows >= 1024 && dLen >= batch.Rows*2 && len(matched)*promoteDiv >= batch.Rows {
+			// Verify survivors span diverse dictionary codes before promoting;
+			// skewed granules (e.g. all survivors sharing 1 code) stay lazy.
+			distinctSamples := sampleMatchedDistinctDictCodes(col, matched)
+			if len(matched)*distinctSamples*promoteDiv >= batch.Rows*16 {
+				wantLazy = false
+			}
 		}
 		if samePart && slot.evaluated > dLen/promoteDiv {
 			wantLazy = false

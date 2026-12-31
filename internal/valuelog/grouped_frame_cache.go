@@ -699,20 +699,50 @@ func (c *groupedFrameCache) releaseRawWithMode(raw []byte, pooled, nonBlocking b
 			return
 		}
 		if nonBlocking {
-			c.owner.tryReleaseDecodeScratch(raw)
-		} else {
-			c.owner.releaseDecodeScratch(raw)
+			// Peer eviction reclaims a buffer from a cold victim file while
+			// holding manager locks; return best-effort to the process-wide
+			// pool without blocking or hoarding in the cold victim's stash.
+			tryPutDecodeScratch(raw)
+			return
 		}
+		c.owner.releaseDecodeScratch(raw)
+		return
+	}
+	if nonBlocking {
+		tryPutDecodeScratch(raw)
 		return
 	}
 	putDecodeScratch(raw)
 }
 
+func allocGroupedReadBuf(dst []byte, oldLen, valLen int, growDst bool) []byte {
+	need := oldLen + valLen
+	if growDst && cap(dst) > 0 && need <= maxDecodeScratchKeep {
+		nextCap := cap(dst) * 2
+		if nextCap < need {
+			nextCap = need
+		}
+		if nextCap > maxDecodeScratchKeep {
+			nextCap = maxDecodeScratchKeep
+		}
+		return make([]byte, need, nextCap)
+	}
+	return make([]byte, need)
+}
+
 func (c *groupedFrameCache) readTo(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte, f *File) (out []byte, usedDst bool, err error, hit bool) {
-	return c.readAppendTo(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst[:0], false, f)
+	return c.readAppendToWithGrow(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst[:0], false, false, f)
+}
+
+func (c *groupedFrameCache) readToWithGrow(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte, growDst bool, f *File) (out []byte, usedDst bool, err error, hit bool) {
+	return c.readAppendToWithGrow(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst[:0], false, growDst, f)
 }
 
 func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte, appendDst bool, f *File) (out []byte, usedDst bool, err error, hit bool) {
+	return c.readAppendToWithGrow(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, appendDst, false, f)
+}
+
+func (c *groupedFrameCache) readAppendToWithGrow(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte, appendDst bool, growDst bool, f *File) (out []byte, usedDst bool, err error, hit bool) {
 	if c == nil || c.capacity <= 0 || len(c.shards) == 0 {
 		return nil, false, nil, false
 	}
@@ -781,7 +811,7 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 		}
 		// Materialize directly into the final owned append result while the
 		// cache still owns raw. No borrowed bytes escape the slot lock.
-		out := make([]byte, oldLen+len(val))
+		out := allocGroupedReadBuf(dst, oldLen, len(val), growDst)
 		copy(out, dst)
 		copy(out[oldLen:], val)
 		slot.mu.RUnlock()
@@ -790,7 +820,7 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 	}
 	if c.windowCap > 0 && c.windowHasEntries.Load() {
 		if winIdx := c.findWindowSlotByFP(wantFP); winIdx >= 0 {
-			if out, usedDst, err, hit := c.readScanWindowAppendTo(winIdx, start, verifyCRC, wantFP, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, appendDst, f); hit {
+			if out, usedDst, err, hit := c.readScanWindowAppendToWithGrow(winIdx, start, verifyCRC, wantFP, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, appendDst, growDst, f); hit {
 				return out, usedDst, err, true
 			}
 		}
@@ -807,6 +837,10 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 }
 
 func (c *groupedFrameCache) readScanWindowAppendTo(firstIdx int, start int64, verifyCRC bool, wantFP uint64, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte, appendDst bool, f *File) (out []byte, usedDst bool, err error, hit bool) {
+	return c.readScanWindowAppendToWithGrow(firstIdx, start, verifyCRC, wantFP, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, appendDst, false, f)
+}
+
+func (c *groupedFrameCache) readScanWindowAppendToWithGrow(firstIdx int, start int64, verifyCRC bool, wantFP uint64, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte, appendDst bool, growDst bool, f *File) (out []byte, usedDst bool, err error, hit bool) {
 	n := c.windowCap
 	for step := 0; step < n; step++ {
 		i := (firstIdx + step) % n
@@ -858,7 +892,7 @@ func (c *groupedFrameCache) readScanWindowAppendTo(firstIdx int, start int64, ve
 		}
 		// Materialize directly into the final owned append result while the
 		// cache still owns raw. No borrowed bytes escape the slot lock.
-		out := make([]byte, oldLen+len(val))
+		out := allocGroupedReadBuf(dst, oldLen, len(val), growDst)
 		copy(out, dst)
 		copy(out[oldLen:], val)
 		slot.mu.RUnlock()
@@ -1024,6 +1058,10 @@ func (c *groupedFrameCache) readBatchAppendBounded(
 // directly from the cache before issuing a file ReadAt. Verified reads must
 // validate the on-disk record CRC32 first and then use readTo to skip decode.
 func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page.ValuePtr, subIndex int, dst []byte, f *File) (out []byte, usedDst bool, err error, hit bool) {
+	return c.readByOffsetToWithGrow(start, verifyCRC, ptr, subIndex, dst, false, f)
+}
+
+func (c *groupedFrameCache) readByOffsetToWithGrow(start int64, verifyCRC bool, ptr page.ValuePtr, subIndex int, dst []byte, growDst bool, f *File) (out []byte, usedDst bool, err error, hit bool) {
 	if verifyCRC || c == nil || c.capacity <= 0 || len(c.shards) == 0 {
 		return nil, false, nil, false
 	}
@@ -1106,7 +1144,7 @@ func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page
 				recordHitFn(wasRef)
 				return out, true, nil, true
 			}
-			out := make([]byte, len(val))
+			out := allocGroupedReadBuf(dst, 0, len(val), growDst)
 			copy(out, val)
 			slot.mu.RUnlock()
 			recordHitFn(wasRef)
@@ -1926,9 +1964,10 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 						break
 					}
 				}
-				if !sameKey && uint32(sk.estimate(h)) <= floor {
+				est := sk.estimate(h)
+				if !sameKey && uint32(est) <= floor {
 					if s.rejectStreak.Add(1)&(tinyLFUAccessBatch-1) != 0 {
-						if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+						if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, est >= 2) {
 							return true
 						}
 						c.skippedAdmission.Add(1)
@@ -1959,9 +1998,24 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 
 	needsShrink, usePooledShrink, targetCap, chargeBytes := planOversizedPooledShrink(raw, pooled)
 	if !s.allocated.Load() {
-		if !c.reserveWithPeerEvict(chargeBytes) {
-			c.skippedBudget.Add(1)
-			return false
+		if !c.reserve(chargeBytes) {
+			eligible, budgetImpossible := c.allowPeerEvictAdmissionLocked(h, chargeBytes)
+			if budgetImpossible {
+				c.skippedBudget.Add(1)
+				return false
+			}
+			if !eligible {
+				unlockShard()
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, false) {
+					return true
+				}
+				c.skippedAdmission.Add(1)
+				return false
+			}
+			if !c.reserveWithPeerEvict(chargeBytes) {
+				c.skippedBudget.Add(1)
+				return false
+			}
 		}
 		s.slots = make([]groupedFrameCacheSlot, s.cap)
 		s.allocated.Store(true)
@@ -2015,7 +2069,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			allowReclaim := (!hasResident && cand >= 2) || (hasResident && (minEst == 0 || (cand >= 2 && cand >= minEst)))
 			if !allowReclaim {
 				unlockShard()
-				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, cand >= 2) {
 					return true
 				}
 				c.skippedAdmission.Add(1)
@@ -2027,8 +2081,9 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			var victimEst uint8
 			victimIdx, victimRef, victimEst = s.clockVictimLocked(sk)
 			if victimIdx >= 0 && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
+				allowPeer := getCandEst() >= 2
 				unlockShard()
-				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, allowPeer) {
 					return true
 				}
 				c.skippedAdmission.Add(1)
@@ -2081,7 +2136,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 						vEst := sk.estimate(groupedFrameCacheHash(s.slots[i].start, s.slots[i].verifyCRC))
 						if !tinyLFUShouldAdmit(cand, vEst, effRef) {
 							unlockShard()
-							if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+							if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, cand >= 2) {
 								return true
 							}
 							c.skippedAdmission.Add(1)
@@ -2092,6 +2147,19 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 					}
 				}
 				if len(plan) == 0 {
+					eligible, budgetImpossible := c.allowPeerEvictAdmissionLocked(h, chargeBytes)
+					if budgetImpossible {
+						c.skippedBudget.Add(1)
+						return false
+					}
+					if !eligible {
+						unlockShard()
+						if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, false) {
+							return true
+						}
+						c.skippedAdmission.Add(1)
+						return false
+					}
 					if c.reserveWithPeerEvict(chargeBytes) {
 						break
 					}
@@ -2132,6 +2200,19 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 				idx, _, _ = s.clockVictimLocked(sk)
 			}
 			if idx < 0 {
+				eligible, budgetImpossible := c.allowPeerEvictAdmissionLocked(h, chargeBytes)
+				if budgetImpossible {
+					c.skippedBudget.Add(1)
+					return false
+				}
+				if !eligible {
+					unlockShard()
+					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, false) {
+						return true
+					}
+					c.skippedAdmission.Add(1)
+					return false
+				}
 				if c.reserveWithPeerEvict(chargeBytes) {
 					break
 				}
@@ -2155,10 +2236,11 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			var victimEst uint8
 			idx, victimRef, victimEst = s.clockVictimLocked(sk)
 			if idx >= 0 {
-				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(sk.estimate(h), victimEst, victimRef) {
+				est := sk.estimate(h)
+				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(est, victimEst, victimRef) {
 					c.releaseRetained(chargeBytes)
 					unlockShard()
-					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, est >= 2) {
 						return true
 					}
 					c.skippedAdmission.Add(1)
@@ -2267,6 +2349,10 @@ func (c *groupedFrameCache) storeScanWindow(start int64, verifyCRC bool, expecte
 }
 
 func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits) (stored bool) {
+	return c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, true)
+}
+
+func (c *groupedFrameCache) storeScanWindowWithPinMode(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits, allowPeerEvict bool) (stored bool) {
 	if c == nil || c.windowCap <= 0 || k <= 1 {
 		return false
 	}
@@ -2327,7 +2413,7 @@ func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, 
 			continue
 		}
 		unlockWin()
-		if !c.reserveForWindowUnlocked(chargeBytes) {
+		if !c.reserveForWindowUnlocked(chargeBytes, allowPeerEvict) {
 			return false
 		}
 		c.windowMu.Lock()
@@ -2581,7 +2667,7 @@ func (c *groupedFrameCache) evictOneMainSlotForWindow() bool {
 	return false
 }
 
-func (c *groupedFrameCache) reserveForWindowUnlocked(need int) bool {
+func (c *groupedFrameCache) reserveForWindowUnlocked(need int, allowPeerEvict bool) bool {
 	if c.reserve(need) {
 		return true
 	}
@@ -2612,7 +2698,31 @@ func (c *groupedFrameCache) reserveForWindowUnlocked(need int) bool {
 			mainLive = c.mainLiveCount()
 		}
 	}
+	if !allowPeerEvict {
+		return false
+	}
 	return c.reserveWithPeerEvict(need)
+}
+
+// allowPeerEvictAdmissionLocked decides whether a candidate frame that could
+// not reserve free budget headroom may trigger cross-file/cross-shard peer
+// eviction. Called ONLY after c.reserve(chargeBytes) returns false.
+func (c *groupedFrameCache) allowPeerEvictAdmissionLocked(h uint64, chargeBytes int) (eligible bool, budgetImpossible bool) {
+	if c.budget == nil || c.budget.evict == nil {
+		return false, true
+	}
+	if c.maxBytes > 0 && int64(chargeBytes) > c.maxBytes {
+		return false, true
+	}
+	if limit := c.budget.limit.Load(); limit > 0 && int64(chargeBytes) > limit {
+		return false, true
+	}
+	sk := c.sketch.Load()
+	if sk == nil {
+		sk = c.ensureTinyLFU()
+		sk.increment(h)
+	}
+	return sk.estimate(h) >= 2, false
 }
 
 // evictOldestFromScanWindow blocks on c.windowMu and the target slot's writer

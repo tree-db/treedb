@@ -25,7 +25,11 @@ import (
 // Existing Collection methods own one original ConditionalTxn. The callback
 // scope completes before CommitNative: logical reprepare never invokes a body.
 func (c *Collection) nativeUpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, error) {
-	results, _, err := c.nativeUpdateBatchMode(items, updateBatchModeAny, nil)
+	return c.nativeUpdateBatchWithAccess(items, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeUpdateBatchWithAccess(items []UpdateBatchItem, allowRequiresRLS bool) ([]UpdateBatchResult, error) {
+	results, _, err := c.nativeUpdateBatchModeWithJournalDstAccess(items, updateBatchModeAny, nil, nil, nil, nil, allowRequiresRLS)
 	return results, err
 }
 
@@ -45,6 +49,10 @@ func (c *Collection) nativeUpdateBatchModeWithJournal(items []UpdateBatchItem, m
 }
 
 func (c *Collection) nativeUpdateBatchModeWithJournalDst(items []UpdateBatchItem, mode updateBatchMode, bsonItems []BSONSetUpdateBatchItem, retry *nativeBSONSetRetry, journal *nativeOperationJournal, resultDst []UpdateBatchResult) ([]UpdateBatchResult, bool, error) {
+	return c.nativeUpdateBatchModeWithJournalDstAccess(items, mode, bsonItems, retry, journal, resultDst, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeUpdateBatchModeWithJournalDstAccess(items []UpdateBatchItem, mode updateBatchMode, bsonItems []BSONSetUpdateBatchItem, retry *nativeBSONSetRetry, journal *nativeOperationJournal, resultDst []UpdateBatchResult, allowRequiresRLS bool) ([]UpdateBatchResult, bool, error) {
 	if retry != nil {
 		retry.rowConflict = false
 	}
@@ -61,7 +69,7 @@ func (c *Collection) nativeUpdateBatchModeWithJournalDst(items []UpdateBatchItem
 		return nil, false, err
 	}
 	defer lockVector.unlock()
-	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLeaseAndRLS(c.privateStagingLease, c.name, allowRequiresRLS)
 	if err != nil {
 		return nil, false, err
 	}
@@ -870,6 +878,10 @@ func bsonSetFieldsMayTouchSecondaryUniqueIndex(meta CollectionMeta, items []BSON
 	return false
 }
 func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error) {
+	return c.nativeDeleteBatchWithAccess(ids, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeDeleteBatchWithAccess(ids [][]byte, allowRequiresRLS bool) (count int, resultErr error) {
 	if c.manager.isClosing() {
 		return 0, backenddb.ErrClosed
 	}
@@ -881,7 +893,7 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 		return 0, err
 	}
 	defer unlockVector()
-	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLeaseAndRLS(c.privateStagingLease, c.name, allowRequiresRLS)
 	if err != nil {
 		return 0, err
 	}
@@ -931,12 +943,16 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 }
 
 func (c *Collection) nativeDeleteBatchIf(ids [][]byte, predicate func([]byte) (bool, error)) (int, error) {
+	return c.nativeDeleteBatchIfWithAccess(ids, predicate, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeDeleteBatchIfWithAccess(ids [][]byte, predicate func([]byte) (bool, error), allowRequiresRLS bool) (int, error) {
 	if predicate == nil {
-		return c.nativeDeleteBatch(ids)
+		return c.nativeDeleteBatchWithAccess(ids, allowRequiresRLS)
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		deleted, err := c.nativeDeleteBatchIfOnce(ids, predicate)
+		deleted, err := c.nativeDeleteBatchIfOnceWithAccess(ids, predicate, allowRequiresRLS)
 		if !nativeSingleMutationRetryable(err) {
 			return deleted, err
 		}
@@ -946,7 +962,7 @@ func (c *Collection) nativeDeleteBatchIf(ids [][]byte, predicate func([]byte) (b
 	return 0, collectionMutationRetryExhausted(lastErr)
 }
 
-func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte) (bool, error)) (count int, resultErr error) {
+func (c *Collection) nativeDeleteBatchIfOnceWithAccess(ids [][]byte, predicate func([]byte) (bool, error), allowRequiresRLS bool) (count int, resultErr error) {
 	if c.manager.isClosing() {
 		return 0, backenddb.ErrClosed
 	}
@@ -971,7 +987,7 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 		return 0, err
 	}
 	defer unlockVector()
-	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLeaseAndRLS(c.privateStagingLease, c.name, allowRequiresRLS)
 	if err != nil {
 		return 0, err
 	}
@@ -2094,9 +2110,13 @@ func (t *NativeJSONTxn) scanNativeUpdateUnique(g *nativeJSONTxnBinding, runtimes
 // transaction. Its read dependency prevents a concurrent replacement from being
 // deleted after the predicate accepted an older value.
 func (c *Collection) nativeDeleteDocumentIf(id []byte, predicate func([]byte) (bool, error)) (bool, error) {
+	return c.nativeDeleteDocumentIfWithAccess(id, predicate, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeDeleteDocumentIfWithAccess(id []byte, predicate func([]byte) (bool, error), allowRequiresRLS bool) (bool, error) {
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		deleted, err := c.nativeDeleteDocumentIfOnce(id, predicate)
+		deleted, err := c.nativeDeleteDocumentIfOnceWithAccess(id, predicate, allowRequiresRLS)
 		if !nativeSingleMutationRetryable(err) {
 			return deleted, err
 		}
@@ -2110,7 +2130,7 @@ func nativeSingleMutationRetryable(err error) bool {
 	return !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) && errors.Is(err, backenddb.ErrConcurrentModification)
 }
 
-func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte) (bool, error)) (deleted bool, resultErr error) {
+func (c *Collection) nativeDeleteDocumentIfOnceWithAccess(id []byte, predicate func([]byte) (bool, error), allowRequiresRLS bool) (deleted bool, resultErr error) {
 	if c.manager.isClosing() {
 		return false, backenddb.ErrClosed
 	}
@@ -2122,7 +2142,7 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		return false, err
 	}
 	defer unlockVector()
-	tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
+	tx, err := c.nativeJSON.beginPreparedPooledWithLeaseAndRLS(c.privateStagingLease, c.name, allowRequiresRLS)
 	if err != nil {
 		return false, err
 	}
@@ -2168,18 +2188,19 @@ const nativeUpdateCommitCoalescerMaxBatch = 64
 var errNativeCoalescedPreconditionChanged = errors.New("collections: native update precondition changed")
 
 type nativeUpdateCommitItem struct {
-	col         *Collection
-	id          []byte
-	expectedOld []byte
-	stagedNew   []byte
-	changeOp    ChangeOperationType
-	replaceDoc  []byte
-	incarnation uint64
-	matched     bool
-	modified    bool
-	needRetry   bool
-	err         error
-	done        chan struct{}
+	col              *Collection
+	id               []byte
+	expectedOld      []byte
+	stagedNew        []byte
+	changeOp         ChangeOperationType
+	replaceDoc       []byte
+	incarnation      uint64
+	allowRequiresRLS bool
+	matched          bool
+	modified         bool
+	needRetry        bool
+	err              error
+	done             chan struct{}
 }
 
 var nativeUpdateCommitItemPool = sync.Pool{
@@ -2191,12 +2212,16 @@ var nativeUpdateCommitItemPool = sync.Pool{
 }
 
 func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte, bool, error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+	return c.nativeUpdateDocumentWithAccess(id, update, changeOp, replaceDoc, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeUpdateDocumentWithAccess(id []byte, update func([]byte) ([]byte, bool, error), changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (bool, bool, error) {
 	if c == nil || c.nativeJSON == nil || c.nativeJSON.db == nil || durabilitycut.Enabled() || c.nativeJSON.db.NativeCommandWALGroupCommitActive() {
-		return c.nativeUpdateDocumentSingle(id, update, changeOp, replaceDoc)
+		return c.nativeUpdateDocumentSingleWithAccess(id, update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	coord := collectionSchemaCoordinatorForDBCollection(c.nativeJSON.db, c.name)
 	if coord == nil || coord.hasNativeVectorIndexes.Load() {
-		return c.nativeUpdateDocumentSingle(id, update, changeOp, replaceDoc)
+		return c.nativeUpdateDocumentSingleWithAccess(id, update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
@@ -2212,7 +2237,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 			}
 			return false, false, err
 		}
-		tx, err := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
+		tx, err := c.nativeJSON.beginPreparedPooledWithLeaseAndRLS(c.privateStagingLease, c.name, allowRequiresRLS)
 		if err != nil {
 			unlockVector()
 			if nativeSingleMutationRetryable(err) {
@@ -2348,6 +2373,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 		item.changeOp = changeOp
 		item.replaceDoc = replaceDoc
 		item.incarnation = g.incarnation
+		item.allowRequiresRLS = allowRequiresRLS
 		item.matched = false
 		item.modified = false
 		item.needRetry = false
@@ -2366,6 +2392,7 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 		item.id = nil
 		item.changeOp = ""
 		item.replaceDoc = nil
+		item.allowRequiresRLS = false
 		item.err = nil
 		if cap(item.expectedOld) > 64<<10 {
 			item.expectedOld = nil
@@ -2402,11 +2429,12 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 			return
 		}
 		firstCol := coord.nativeUpdateCommitPending[0].col
+		firstAllowRLS := coord.nativeUpdateCommitPending[0].allowRequiresRLS
 		n := 0
 		keep := 0
 		pending := coord.nativeUpdateCommitPending
 		for _, item := range pending {
-			canBatch := n < nativeUpdateCommitCoalescerMaxBatch && item.col == firstCol
+			canBatch := n < nativeUpdateCommitCoalescerMaxBatch && item.col == firstCol && item.allowRequiresRLS == firstAllowRLS
 			if canBatch && n > 0 {
 				for j := 0; j < n; j++ {
 					if bytes.Equal(batchBuf[j].id, item.id) {
@@ -2436,7 +2464,7 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 			clear(batch)
 			continue
 		}
-		btx, err := firstCol.nativeJSON.beginPreparedPooledWithLease(firstCol.privateStagingLease, firstCol.name)
+		btx, err := firstCol.nativeJSON.beginPreparedPooledWithLeaseAndRLS(firstCol.privateStagingLease, firstCol.name, firstAllowRLS)
 		if err != nil {
 			retryable := nativeSingleMutationRetryable(err)
 			for _, it := range batch {
@@ -2501,7 +2529,7 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 					it.done <- struct{}{}
 					continue
 				}
-				itx, ierr := it.col.nativeJSON.beginPreparedPooledWithLease(it.col.privateStagingLease, it.col.name)
+				itx, ierr := it.col.nativeJSON.beginPreparedPooledWithLeaseAndRLS(it.col.privateStagingLease, it.col.name, it.allowRequiresRLS)
 				if ierr != nil {
 					it.err = ierr
 					it.needRetry = nativeSingleMutationRetryable(ierr)
@@ -2556,6 +2584,10 @@ func nativeRetryKeyStripe(id []byte) uint32 {
 }
 
 func (c *Collection) nativeUpdateDocumentSingle(id []byte, update func([]byte) ([]byte, bool, error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+	return c.nativeUpdateDocumentSingleWithAccess(id, update, changeOp, replaceDoc, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeUpdateDocumentSingleWithAccess(id []byte, update func([]byte) ([]byte, bool, error), changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (bool, bool, error) {
 	var lastErr error
 	retryGateThreshold := 2
 	if changeOp == ChangeOpReplace && !c.RLSEnabled() {
@@ -2604,7 +2636,7 @@ func (c *Collection) nativeUpdateDocumentSingle(id []byte, update func([]byte) (
 				if lockErr != nil {
 					err = lockErr
 				} else {
-					tx, txErr := c.nativeJSON.beginPreparedPooledWithLease(c.privateStagingLease, c.name)
+					tx, txErr := c.nativeJSON.beginPreparedPooledWithLeaseAndRLS(c.privateStagingLease, c.name, allowRequiresRLS)
 					if txErr != nil {
 						lockVector.unlock()
 						err = txErr
@@ -2614,7 +2646,7 @@ func (c *Collection) nativeUpdateDocumentSingle(id []byte, update func([]byte) (
 					}
 				}
 			} else {
-				results, err = c.nativeUpdateBatch(items[:])
+				results, err = c.nativeUpdateBatchWithAccess(items[:], allowRequiresRLS)
 			}
 		}()
 		if closed {

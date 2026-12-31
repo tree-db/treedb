@@ -429,6 +429,10 @@ func (c *Collection) nativeInsertBatch(ids, documents [][]byte, retryProjectedGe
 	return c.nativeInsertBatchWithResultIDs(ids, documents, nil, nil, true, retryProjectedGeneration)
 }
 
+func (c *Collection) nativeInsertBatchWithAccess(ids, documents [][]byte, retryProjectedGeneration, allowRequiresRLS bool) ([][]byte, error) {
+	return c.nativeInsertBatchWithJournalTrustedOwnedAccess(ids, documents, nil, nil, true, retryProjectedGeneration, false, nil, nil, 0, allowRequiresRLS)
+}
+
 func (c *Collection) nativeInsertBatchWithStats(ids, documents [][]byte, requested *CollectionInsertStats) ([][]byte, error) {
 	return c.nativeInsertBatchWithResultIDs(ids, documents, requested, nil, true, true)
 }
@@ -469,6 +473,10 @@ func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte
 }
 
 func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal, consumedOwned *bool, ownedBackingBytes uint64) ([][]byte, error) {
+	return c.nativeInsertBatchWithJournalTrustedOwnedAccess(ids, documents, requested, projection, returnResultIDs, retryProjectedGeneration, trustedBSON, journal, consumedOwned, ownedBackingBytes, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeInsertBatchWithJournalTrustedOwnedAccess(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal, consumedOwned *bool, ownedBackingBytes uint64, allowRequiresRLS bool) ([][]byte, error) {
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
@@ -477,7 +485,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][
 	}
 	var stats CollectionInsertStats
 	if len(ids) == 0 {
-		read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || c.RLSEnabled())
+		read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, c.privateStagingLease != nil || allowRequiresRLS)
 		if err != nil {
 			return nil, err
 		}
@@ -526,7 +534,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][
 	allowBulkPreimage := true
 	for attempt := 0; ; {
 		stats = CollectionInsertStats{}
-		recordStats, retry, capacityRetry, err := c.nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents, &stats, requested != nil, projection, observeProjection, journal, allowBulkPreimage, trustedBSON, consumedOwned, ownedBackingBytes)
+		recordStats, retry, capacityRetry, err := c.nativeInsertPreparedOnceWithJournalTrustedOwnedAccess(ids, documents, &stats, requested != nil, projection, observeProjection, journal, allowBulkPreimage, trustedBSON, consumedOwned, ownedBackingBytes, allowRequiresRLS)
 		// The original history/projection refusal is retryable only before a
 		// physical attempt. Preserve the same original owner and bound.
 		if journal != nil && (journal.completion.AssignedLSN() != 0 || journal.completion.Attempted()) {
@@ -611,6 +619,11 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 }
 
 func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, allowBulkPreimage, trustedBSON bool, consumedOwned *bool, ownedBackingBytes uint64) (bool, bool, bool, error) {
+	return c.nativeInsertPreparedOnceWithJournalTrustedOwnedAccess(ids, documents, stats, ordinaryOnly, projection, projected, journal, allowBulkPreimage, trustedBSON, consumedOwned, ownedBackingBytes, c.privateStagingLease != nil)
+}
+
+func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwnedAccess(ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, allowBulkPreimage, trustedBSON bool, consumedOwned *bool, ownedBackingBytes uint64, allowRequiresRLS bool) (bool, bool, bool, error) {
+	allowRLS := c.privateStagingLease != nil || allowRequiresRLS
 	if len(ids) > 1 && projection == nil {
 		// Bound concurrent bulk producers before prepareNativeProducerMutation so
 		// queued writers neither hold vectorDDLMutationMu while waiting nor carry
@@ -650,7 +663,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, docume
 		}
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
-		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, c.nativeIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &prepToken, c.privateStagingLease)
+		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttemptWithRLS(coord, c.name, c.nativeIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &prepToken, c.privateStagingLease, allowRLS)
 		installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if installed && csCaptured && len(documents) > 0 {
 			c.emitInsertBatchChangeEvents(nil, ids, documents)
@@ -665,7 +678,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, docume
 	defer unlockVector()
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	defer c.manager.exitChangeStreamCommit(csExclusive)
-	recordStats, retry, err := c.nativeJSON.insertPreparedTrusted(c.name, c.nativeIncarnation, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON, c.privateStagingLease)
+	recordStats, retry, err := c.nativeJSON.insertPreparedTrustedWithRLS(c.name, c.nativeIncarnation, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON, c.privateStagingLease, allowRLS)
 	installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 	if installed && csCaptured && len(documents) > 0 {
 		c.emitInsertBatchChangeEvents(nil, ids, documents)

@@ -2705,7 +2705,7 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 	prepToken *durableBulkPrepToken,
 	privateLease *PrivateStagingLease,
 ) (bool, bool, error) {
-	return m.commitBulkInsertAttemptWithRLS(coord, name, expectedIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, prepToken, privateLease, true)
+	return m.commitBulkInsertAttemptWithRLS(coord, name, expectedIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, prepToken, privateLease, privateLease != nil)
 }
 
 func (m *NativeJSONManager) commitBulkInsertAttemptWithRLS(

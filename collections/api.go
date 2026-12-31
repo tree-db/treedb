@@ -333,6 +333,7 @@ type updateBatchItem struct {
 	hasBSONSet                    bool
 	allowTemplateV1StoredDocument bool
 	trustedRowSchema              bool
+	allowRequiresRLS              bool
 	changeOp                      ChangeOperationType
 	replaceDoc                    []byte
 }
@@ -8461,12 +8462,16 @@ func (c *Collection) Insert(id, document []byte) ([]byte, error) {
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
 	}
-	return c.insertUnchecked(id, document)
+	return c.insertWithAccess(id, document, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) insertUnchecked(id, document []byte) ([]byte, error) {
+	return c.insertWithAccess(id, document, true)
+}
+
+func (c *Collection) insertWithAccess(id, document []byte, allowRequiresRLS bool) ([]byte, error) {
 	if c != nil && c.nativeJSON != nil {
-		ids, err := c.nativeInsertBatch([][]byte{id}, [][]byte{document}, false)
+		ids, err := c.nativeInsertBatchWithAccess([][]byte{id}, [][]byte{document}, false, allowRequiresRLS)
 		if len(ids) == 0 {
 			return nil, err
 		}
@@ -8505,10 +8510,10 @@ func (c *Collection) insertUnchecked(id, document []byte) ([]byte, error) {
 				return nil, err
 			}
 		}
-		insertedID, _, err := c.insertOneNoIndexBuffered(id, document, &admission, false)
+		insertedID, _, err := c.insertOneNoIndexBufferedAccess(id, document, &admission, false, allowRequiresRLS)
 		return insertedID, err
 	}
-	return c.insertOneViaBatchSchemaLocked(id, document, false)
+	return c.insertOneViaBatchSchemaLockedAccess(id, document, false, allowRequiresRLS)
 }
 
 // Flush publishes buffered collection-local writes for visibility and drains
@@ -8838,6 +8843,10 @@ func (c *Collection) publishRootOverlayCompactionLocked(ctx context.Context, pla
 }
 
 func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *collectionCommandWALAdmission, csCaptured bool) ([]byte, bool, error) {
+	return c.insertOneNoIndexBufferedAccess(id, document, admission, csCaptured, c != nil && c.privateStagingLease != nil)
+}
+
+func (c *Collection) insertOneNoIndexBufferedAccess(id, document []byte, admission *collectionCommandWALAdmission, csCaptured, allowRequiresRLS bool) ([]byte, bool, error) {
 	if len(id) == 0 {
 		return nil, false, errors.New("collections: document id cannot be empty")
 	}
@@ -8849,7 +8858,7 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	}
 	domain := c.writeDomain
 	if domain == nil {
-		return c.insertOneNoIndex(id, document, csCaptured)
+		return c.insertOneNoIndexAccess(id, document, csCaptured, allowRequiresRLS)
 	}
 
 	domain.mu.Lock()
@@ -8879,6 +8888,10 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 			return nil, false, errCollectionNotFound
 		}
 	}
+	if !allowRequiresRLS && catalog.meta.RequiresRLS && c.privateStagingLease == nil && !c.commandWALReplay {
+		domain.mu.Unlock()
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	c.setMeta(catalog.meta)
 	if err := c.requireColumnStoreCommandWAL(catalog.meta, nil); err != nil {
 		domain.mu.Unlock()
@@ -8890,7 +8903,7 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	}
 	if indexed || len(catalog.meta.VectorIndexes) > 0 || len(catalog.meta.TextIndexes) > 0 || plannerOptions.documentFormat != DocumentFormatJSON {
 		domain.mu.Unlock()
-		insertedID, err := c.insertOneViaBatchWithCoverageLocked(id, document, csCaptured, admission)
+		insertedID, err := c.insertOneViaBatchWithCoverageLockedAccess(id, document, csCaptured, allowRequiresRLS, admission)
 		return insertedID, true, err
 	}
 	if domain.table == nil {
@@ -16325,6 +16338,10 @@ func appendOrderedRootName(rootNames []string, rootName string) []string {
 }
 
 func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]byte, bool, error) {
+	return c.insertOneNoIndexAccess(id, document, csCaptured, c != nil && c.privateStagingLease != nil)
+}
+
+func (c *Collection) insertOneNoIndexAccess(id, document []byte, csCaptured, allowRequiresRLS bool) ([]byte, bool, error) {
 	if len(id) == 0 {
 		return nil, false, errors.New("collections: document id cannot be empty")
 	}
@@ -16332,7 +16349,7 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 	if snap == nil {
 		return nil, false, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		_ = snap.Close()
 		return nil, false, err
@@ -16348,7 +16365,7 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 	c.setMeta(catalog.meta)
 	if len(c.currentMeta().Indexes) > 0 || len(c.currentMeta().VectorIndexes) > 0 || len(c.currentMeta().TextIndexes) > 0 {
 		_ = snap.Close()
-		insertedID, err := c.insertOneViaBatchSchemaLocked(id, document, csCaptured)
+		insertedID, err := c.insertOneViaBatchSchemaLockedAccess(id, document, csCaptured, allowRequiresRLS)
 		return insertedID, true, err
 	}
 	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.currentMeta())
@@ -16439,20 +16456,29 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 }
 
 func (c *Collection) insertOneViaBatchSchemaLocked(id, document []byte, csCaptured bool) ([]byte, error) {
+	return c.insertOneViaBatchSchemaLockedAccess(id, document, csCaptured, c != nil && c.privateStagingLease != nil)
+}
+
+func (c *Collection) insertOneViaBatchSchemaLockedAccess(id, document []byte, csCaptured, allowRequiresRLS bool) ([]byte, error) {
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
-	return c.insertOneViaBatchWithCoverageLocked(id, document, csCaptured, admission)
+	return c.insertOneViaBatchWithCoverageLockedAccess(id, document, csCaptured, allowRequiresRLS, admission)
 }
 
 func (c *Collection) insertOneViaBatchWithCoverageLocked(id, document []byte, csCaptured bool, admissions ...*collectionCommandWALAdmission) ([]byte, error) {
+	return c.insertOneViaBatchWithCoverageLockedAccess(id, document, csCaptured, c != nil && c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) insertOneViaBatchWithCoverageLockedAccess(id, document []byte, csCaptured, allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) ([]byte, error) {
 	var admission *collectionCommandWALAdmission
 	if len(admissions) != 0 {
 		admission = admissions[0]
 	}
 	ids, err := c.insertBatchWithCommandWALIntentSchemaLocked([][]byte{id}, [][]byte{document}, false, nil, nil, insertBatchExecutionOptions{
-		admission:       admission,
-		returnResultIDs: true,
+		admission:        admission,
+		returnResultIDs:  true,
+		allowRequiresRLS: allowRequiresRLS,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(ids))
@@ -16479,7 +16505,7 @@ func (c *Collection) InsertBatch(ids, documents [][]byte) ([][]byte, error) {
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
 	}
-	return c.insertBatchUnchecked(ids, documents)
+	return c.insertBatchWithLockContextAccess(nil, ids, documents, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) insertBatchUnchecked(ids, documents [][]byte) ([][]byte, error) {
@@ -16490,12 +16516,16 @@ func (c *Collection) insertBatchWithLockContext(ctx context.Context, ids, docume
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
 	}
-	return c.insertBatchUncheckedWithLockContext(ctx, ids, documents)
+	return c.insertBatchWithLockContextAccess(ctx, ids, documents, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) insertBatchUncheckedWithLockContext(ctx context.Context, ids, documents [][]byte) ([][]byte, error) {
+	return c.insertBatchWithLockContextAccess(ctx, ids, documents, true)
+}
+
+func (c *Collection) insertBatchWithLockContextAccess(ctx context.Context, ids, documents [][]byte, allowRequiresRLS bool) ([][]byte, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeInsertBatch(ids, documents, true)
+		return c.nativeInsertBatchWithAccess(ids, documents, true, allowRequiresRLS)
 	}
 	var unlockSchema func()
 	if ctx != nil && ctx.Done() != nil {
@@ -16515,9 +16545,10 @@ func (c *Collection) insertBatchUncheckedWithLockContext(ctx context.Context, id
 	admission := &admissionState
 	defer admission.unlock()
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, nil, nil, insertBatchExecutionOptions{
-		admission:       admission,
-		returnResultIDs: true,
-		lockCtx:         ctx,
+		admission:        admission,
+		returnResultIDs:  true,
+		lockCtx:          ctx,
+		allowRequiresRLS: allowRequiresRLS,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
@@ -17013,6 +17044,7 @@ type insertBatchExecutionOptions struct {
 	templateRecords          []templateV1Record
 	prepareDocumentsElapsed  time.Duration
 	lockCtx                  context.Context
+	allowRequiresRLS         bool
 }
 
 func (c *Collection) recordInsertBatchStats(stats CollectionInsertStats, execOpts insertBatchExecutionOptions) {
@@ -17452,7 +17484,7 @@ func (c *Collection) insertBatchOnceWithOptimisticPlanning(ids, documents [][]by
 			snap = nil
 		}
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, execOpts.allowRequiresRLS || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		closePlanningSnapshot()
 		return nil, err, true
@@ -17658,12 +17690,16 @@ func (c *Collection) insertBatchOnceWithLockState(
 			snap = nil
 		}
 	}
+	allowRequiresRLS := execOpts.allowRequiresRLS || commandWALIntent != nil || c.commandWALReplay || c.privateStagingLease != nil
 	var catalog *collectionCatalog
 	var err error
 	if prepared := execOpts.prepared; prepared != nil {
 		catalog, err = c.catalogForPreparedInsertSnapshot(snap, prepared.meta)
+		if err == nil && catalog != nil && !allowRequiresRLS && catalog.meta.RequiresRLS {
+			err = ErrRLSMissingPrincipal
+		}
 	} else {
-		catalog, err = c.catalogForSnapshot(snap)
+		catalog, err = c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	}
 	if err != nil {
 		closePlanningSnapshot()
@@ -17749,7 +17785,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		if snap == nil {
 			return nil, backenddb.ErrClosed
 		}
-		catalog, err = c.catalogForSnapshot(snap)
+		catalog, err = c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 		if err != nil {
 			closePlanningSnapshot()
 			return nil, err
@@ -19686,7 +19722,7 @@ func (c *Collection) DeleteDocument(documentID []byte) (bool, error) {
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	return c.deleteDocumentIfUnchecked(documentID, nil)
+	return c.deleteDocumentIfWithAccess(documentID, nil, c != nil && c.privateStagingLease != nil)
 }
 
 // DeleteDocumentIf removes a document only when predicate accepts its current
@@ -19702,15 +19738,19 @@ func (c *Collection) DeleteDocumentIf(documentID []byte, predicate func(current 
 	if predicate == nil {
 		return false, errors.New("collections: delete predicate is nil")
 	}
-	return c.deleteDocumentIfUnchecked(documentID, predicate)
+	return c.deleteDocumentIfWithAccess(documentID, predicate, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) deleteDocumentIfUnchecked(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
+	return c.deleteDocumentIfWithAccess(documentID, predicate, true)
+}
+
+func (c *Collection) deleteDocumentIfWithAccess(documentID []byte, predicate func(current []byte) (bool, error), allowRequiresRLS bool) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeDeleteDocumentIf(documentID, predicate)
+		return c.nativeDeleteDocumentIfWithAccess(documentID, predicate, allowRequiresRLS)
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -19749,7 +19789,7 @@ func (c *Collection) deleteDocumentIfUnchecked(documentID []byte, predicate func
 
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		deleted, err := c.deleteDocumentOnce(documentID, predicate, nil, admission)
+		deleted, err := c.deleteDocumentOnceAccess(documentID, predicate, nil, allowRequiresRLS, admission)
 		if isRetriableCollectionMutationError(err) {
 			lastErr = err
 			if flushErr := c.flushBufferedWritesWithVectorAdmissionLocked(); flushErr != nil {
@@ -19782,7 +19822,7 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 	if c.RLSEnabled() {
 		return 0, ErrRLSMissingPrincipal
 	}
-	return c.deleteBatchUnchecked(documentIDs)
+	return c.deleteBatchWithAccess(documentIDs, nil, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) deleteBatchUnchecked(documentIDs [][]byte) (int, error) {
@@ -19790,14 +19830,18 @@ func (c *Collection) deleteBatchUnchecked(documentIDs [][]byte) (int, error) {
 }
 
 func (c *Collection) deleteBatchUncheckedWithPredicate(documentIDs [][]byte, predicate func(current []byte) (bool, error)) (int, error) {
+	return c.deleteBatchWithAccess(documentIDs, predicate, true)
+}
+
+func (c *Collection) deleteBatchWithAccess(documentIDs [][]byte, predicate func(current []byte) (bool, error), allowRequiresRLS bool) (int, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return 0, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
 		if predicate != nil {
-			return c.nativeDeleteBatchIf(documentIDs, predicate)
+			return c.nativeDeleteBatchIfWithAccess(documentIDs, predicate, allowRequiresRLS)
 		}
-		return c.nativeDeleteBatch(documentIDs)
+		return c.nativeDeleteBatchWithAccess(documentIDs, allowRequiresRLS)
 	}
 	if c == nil {
 		return 0, errCollectionNil
@@ -19850,7 +19894,7 @@ func (c *Collection) deleteBatchUncheckedWithPredicate(documentIDs [][]byte, pre
 			return 0, err
 		}
 	}
-	deleted, err := c.deleteBatchWithCommandWALIntentOutWithPredicate(ids, nil, nil, predicate, admission)
+	deleted, err := c.deleteBatchWithCommandWALIntentOutWithPredicateAccess(ids, nil, nil, predicate, allowRequiresRLS, admission)
 	committed := err == nil && deleted > 0
 	if committed {
 		unlockMutation.Unlock()
@@ -19935,6 +19979,10 @@ func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWAL
 }
 
 func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicate(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
+	return c.deleteBatchWithCommandWALIntentOutWithPredicateAccess(ids, commandWALIntent, deletedIDsOut, predicate, commandWALIntent != nil || c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicateAccess(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
 	if coord := c.collectionSchemaCoordinator(); coord != nil && len(ids) > 0 {
 		coord.liveDocCount.beginMutation()
 		defer func() {
@@ -19955,7 +20003,7 @@ func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicate(ids [][]byt
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		deleted, err := c.deleteBatchOnceWithPredicate(ids, commandWALIntent, deletedIDsOut, predicate, admissions...)
+		deleted, err := c.deleteBatchOnceWithPredicateAccess(ids, commandWALIntent, deletedIDsOut, predicate, allowRequiresRLS, admissions...)
 		if (commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0) && errors.Is(err, ErrConcurrentMutation) && isRetriableCollectionMutationError(err) {
 			lastErr = err
 			if flushErr := c.flushBufferedWritesWithVectorAdmissionLocked(); flushErr != nil {
@@ -19970,17 +20018,21 @@ func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicate(ids [][]byt
 }
 
 func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, admissions ...*collectionCommandWALAdmission) (int, error) {
-	return c.deleteBatchOnceWithPredicate(documentIDs, commandWALIntent, deletedIDsOut, nil, admissions...)
+	return c.deleteBatchOnceWithPredicateAccess(documentIDs, commandWALIntent, deletedIDsOut, nil, commandWALIntent != nil || c.privateStagingLease != nil, admissions...)
 }
 
 func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), admissions ...*collectionCommandWALAdmission) (int, error) {
+	return c.deleteBatchOnceWithPredicateAccess(documentIDs, commandWALIntent, deletedIDsOut, predicate, commandWALIntent != nil || c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) deleteBatchOnceWithPredicateAccess(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (int, error) {
 	isReplay := commandWALIntent != nil
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
 		return 0, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS || isReplay || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		_ = snap.Close()
 		return 0, err
@@ -20407,6 +20459,10 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 }
 
 func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(current []byte) (bool, error), commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) (deleted bool, resultErr error) {
+	return c.deleteDocumentOnceAccess(documentID, predicate, commandWALIntent, commandWALIntent != nil || c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) deleteDocumentOnceAccess(documentID []byte, predicate func(current []byte) (bool, error), commandWALIntent *backenddb.CommandWALIntent, allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (deleted bool, resultErr error) {
 	isReplay := commandWALIntent != nil
 	if coord := c.collectionSchemaCoordinator(); coord != nil {
 		coord.liveDocCount.beginMutation()
@@ -20431,7 +20487,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	if snap == nil {
 		return false, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS || commandWALIntent != nil || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		_ = snap.Close()
 		return false, err
@@ -20805,12 +20861,12 @@ func (c *Collection) Replace(documentID, document []byte) (bool, error) {
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
-	matched, modified, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
+	matched, modified, err := c.updateWithChangeOpWithAccess(documentID, func(current []byte) ([]byte, bool, error) {
 		if bytes.Equal(current, document) {
 			return current, false, nil
 		}
 		return document, true, nil
-	}, ChangeOpReplace, document)
+	}, ChangeOpReplace, document, c != nil && c.privateStagingLease != nil)
 	_ = modified
 	return matched, err
 }
@@ -20845,15 +20901,19 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 	if c.RLSEnabled() {
 		return false, false, ErrRLSMissingPrincipal
 	}
-	return c.updateWithChangeOpUnchecked(documentID, update, ChangeOpUpdate, nil)
+	return c.updateWithChangeOpWithAccess(documentID, update, ChangeOpUpdate, nil, c != nil && c.privateStagingLease != nil)
 }
 
 func (c *Collection) updateWithChangeOpUnchecked(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+	return c.updateWithChangeOpWithAccess(documentID, update, changeOp, replaceDoc, true)
+}
+
+func (c *Collection) updateWithChangeOpWithAccess(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (bool, bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return false, false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeUpdateDocument(documentID, update, changeOp, replaceDoc)
+		return c.nativeUpdateDocumentWithAccess(documentID, update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	if err := validateCollectionUpdateInput(c, documentID, update); err != nil {
 		return false, false, err
@@ -20873,8 +20933,9 @@ func (c *Collection) updateWithChangeOpUnchecked(documentID []byte, update func(
 				DocumentID: bytes.Clone(documentID),
 				Update:     update,
 			},
-			changeOp:   changeOp,
-			replaceDoc: replaceDoc,
+			allowRequiresRLS: allowRequiresRLS,
+			changeOp:         changeOp,
+			replaceDoc:       replaceDoc,
 		}}, updateBatchModeAny, nil, admission)
 		if err != nil {
 			return false, false, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
@@ -20893,15 +20954,15 @@ func (c *Collection) updateWithChangeOpUnchecked(documentID []byte, update func(
 	var matched, modified bool
 	var err error
 	if combiner, domain := c.updateFastPathWithoutCreatingCombiner(); combiner != nil {
-		matched, modified, err = combiner.updateWithChangeOp(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc)
+		matched, modified, err = combiner.updateWithChangeOpAccess(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc, allowRequiresRLS)
 	} else if domain != nil {
 		defer domain.finishInlineUpdateWithoutCombiner()
 		domain.observeUpdateCombineInline()
-		matched, modified, err = c.updateSingleInlineItemWithoutCombinerChangeOp(domain, documentID, update, nil, false, false, bsonSetUpdate{}, false, changeOp, replaceDoc)
+		matched, modified, err = c.updateSingleInlineItemWithoutCombinerChangeOpAccess(domain, documentID, update, nil, false, false, bsonSetUpdate{}, false, changeOp, replaceDoc, allowRequiresRLS)
 	} else if combiner := c.updateCombiner(); combiner != nil {
-		matched, modified, err = combiner.updateWithChangeOp(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc)
+		matched, modified, err = combiner.updateWithChangeOpAccess(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc, allowRequiresRLS)
 	} else {
-		matched, modified, err = c.updateDirectWithChangeOp(documentID, update, changeOp, replaceDoc)
+		matched, modified, err = c.updateDirectWithChangeOpAccess(documentID, update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 	return matched, modified, err
@@ -20945,14 +21006,19 @@ func (c *Collection) updateDirect(documentID []byte, update func(current []byte)
 }
 
 func (c *Collection) updateDirectWithChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+	return c.updateDirectWithChangeOpAccess(documentID, update, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) updateDirectWithChangeOpAccess(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
 	if c.commandWALActive(nil) {
 		return c.updateDirectOwnedItem(updateBatchItem{
 			UpdateBatchItem: UpdateBatchItem{
 				DocumentID: bytes.Clone(documentID),
 				Update:     update,
 			},
-			changeOp:   changeOp,
-			replaceDoc: replaceDoc,
+			allowRequiresRLS: allowRequiresRLS,
+			changeOp:         changeOp,
+			replaceDoc:       replaceDoc,
 		}, admissions...)
 	}
 	admission := collectionCommandWALAdmissionArgument(admissions)
@@ -20984,7 +21050,7 @@ func (c *Collection) updateDirectWithChangeOp(documentID []byte, update func(cur
 
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		matched, modified, err := c.updateDocumentOnceApplyChangeOp(documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc, admission)
+		matched, modified, err := c.updateDocumentOnceApplyChangeOpAccess(documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc, allowRequiresRLS, admission)
 		if isRetriableCollectionMutationError(err) {
 			lastErr = err
 			waitBeforeCollectionMutationRetry(attempt)
@@ -21519,6 +21585,7 @@ type collectionUpdateCombineRequest struct {
 	updateWithResolver            func(current []byte, resolver templateV1Resolver) ([]byte, bool, error)
 	allowTemplateV1StoredDocument bool
 	trustedRowSchema              bool
+	allowRequiresRLS              bool
 	bsonSet                       bsonSetUpdate
 	hasBSONSet                    bool
 	changeOp                      ChangeOperationType
@@ -21618,7 +21685,12 @@ func (c *Collection) updateSingleInlineItemWithoutCombiner(domain *collectionWri
 }
 
 func (c *Collection) updateSingleInlineItemWithoutCombinerChangeOp(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte) (matched bool, modified bool, err error) {
+	return c.updateSingleInlineItemWithoutCombinerChangeOpAccess(domain, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil)
+}
+
+func (c *Collection) updateSingleInlineItemWithoutCombinerChangeOpAccess(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (matched bool, modified bool, err error) {
 	items := domain.prepareInlineUpdateItems(documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet)
+	items[0].allowRequiresRLS = allowRequiresRLS
 	items[0].changeOp = changeOp
 	items[0].replaceDoc = replaceDoc
 	defer domain.clearInlineUpdateItems()
@@ -21640,7 +21712,7 @@ func (c *Collection) updateSingleInlineItemWithoutCombinerChangeOp(domain *colle
 		if items[0].updateWithResolver != nil {
 			return c.updateDirectTemplateV1(items[0].DocumentID, items[0].updateWithResolver, items[0].trustedRowSchema)
 		}
-		return c.updateDirectWithChangeOp(items[0].DocumentID, items[0].Update, changeOp, replaceDoc)
+		return c.updateDirectWithChangeOpAccess(items[0].DocumentID, items[0].Update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	if err != nil {
 		var itemErr *UpdateBatchItemError
@@ -21833,14 +21905,22 @@ func (combiner *collectionUpdateCombiner) update(c *Collection, documentID []byt
 }
 
 func (combiner *collectionUpdateCombiner) updateWithChangeOp(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
-	return combiner.updateItem(c, documentID, update, nil, false, false, bsonSet, hasBSONSet, changeOp, replaceDoc)
+	return combiner.updateItemAccess(c, documentID, update, nil, false, false, bsonSet, hasBSONSet, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil)
+}
+
+func (combiner *collectionUpdateCombiner) updateWithChangeOpAccess(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (bool, bool, error) {
+	return combiner.updateItemAccess(c, documentID, update, nil, false, false, bsonSet, hasBSONSet, changeOp, replaceDoc, allowRequiresRLS)
 }
 
 func (combiner *collectionUpdateCombiner) updateTemplateV1(c *Collection, documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), trustedRowSchema bool) (bool, bool, error) {
-	return combiner.updateItem(c, documentID, nil, updateWithResolver, true, trustedRowSchema, bsonSetUpdate{}, false, ChangeOpUpdate, nil)
+	return combiner.updateItemAccess(c, documentID, nil, updateWithResolver, true, trustedRowSchema, bsonSetUpdate{}, false, ChangeOpUpdate, nil, c != nil && c.privateStagingLease != nil)
 }
 
 func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+	return combiner.updateItemAccess(c, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil)
+}
+
+func (combiner *collectionUpdateCombiner) updateItemAccess(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool) (bool, bool, error) {
 	if combiner == nil || combiner.maxBatch <= 1 {
 		if err := c.ensureWriteDomainOpen(); err != nil {
 			return false, false, err
@@ -21851,10 +21931,11 @@ func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID [
 		if updateWithResolver != nil {
 			return c.updateDirectTemplateV1(documentID, updateWithResolver, trustedRowSchema)
 		}
-		return c.updateDirectWithChangeOp(documentID, update, changeOp, replaceDoc)
+		return c.updateDirectWithChangeOpAccess(documentID, update, changeOp, replaceDoc, allowRequiresRLS)
 	}
 	waiter := combiner.getWaiter()
 	req := newCollectionUpdateCombineItemRequest(c, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet, waiter.ch)
+	req.allowRequiresRLS = allowRequiresRLS
 	req.changeOp = changeOp
 	req.replaceDoc = replaceDoc
 	detailedStats := combiner.domain != nil && combiner.domain.updateBatchDetailedStats.Load()
@@ -22383,6 +22464,7 @@ func (combiner *collectionUpdateCombiner) prepareBatchWithScratch(batch []collec
 			updateWithResolver:            req.updateWithResolver,
 			allowTemplateV1StoredDocument: req.allowTemplateV1StoredDocument,
 			trustedRowSchema:              req.trustedRowSchema,
+			allowRequiresRLS:              req.allowRequiresRLS,
 			bsonSet:                       req.bsonSet,
 			hasBSONSet:                    req.hasBSONSet,
 			changeOp:                      req.changeOp,
@@ -22403,7 +22485,8 @@ func (combiner *collectionUpdateCombiner) prepareBatchWithScratch(batch []collec
 	clear(items)
 	*itemsScratch = items[:0]
 	if errors.Is(err, errUpdateBatchHasSecondaryUniqueIndex) ||
-		errors.Is(err, errUpdateBatchChangesSecondaryUniqueIndex) {
+		errors.Is(err, errUpdateBatchChangesSecondaryUniqueIndex) ||
+		errors.Is(err, ErrRLSMissingPrincipal) {
 		prepared.fallbackDirect = true
 		return prepared
 	}
@@ -23396,7 +23479,7 @@ func runUpdateCombineDirect(req collectionUpdateCombineRequest) collectionUpdate
 		matched, modified, err := req.collection.updateDirectTemplateV1((&req).documentIDBytes(), req.updateWithResolver, req.trustedRowSchema, admission)
 		return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 	}
-	matched, modified, err := req.collection.updateDirectWithChangeOp((&req).documentIDBytes(), req.update, req.changeOp, req.replaceDoc, admission)
+	matched, modified, err := req.collection.updateDirectWithChangeOpAccess((&req).documentIDBytes(), req.update, req.changeOp, req.replaceDoc, req.allowRequiresRLS, admission)
 	return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 }
 
@@ -23714,13 +23797,17 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 }
 
 func (c *Collection) updateDocumentOnceApplyChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+	return c.updateDocumentOnceApplyChangeOpAccess(documentID, update, bsonSet, hasBSONSet, changeOp, replaceDoc, c != nil && c.privateStagingLease != nil, admissions...)
+}
+
+func (c *Collection) updateDocumentOnceApplyChangeOpAccess(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, allowRequiresRLS bool, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	detailedStats := c.updateBatchDetailedStatsEnabled()
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
 		return false, false, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS || c.commandWALReplay || c.privateStagingLease != nil)
 	if err != nil {
 		_ = snap.Close()
 		return false, false, err
@@ -25984,7 +26071,17 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := c.catalogForSnapshot(snap)
+	allowRequiresRLS := commandWALIntent != nil || c.commandWALReplay || c.privateStagingLease != nil
+	if !allowRequiresRLS && len(items) > 0 {
+		allowRequiresRLS = true
+		for i := range items {
+			if !items[i].allowRequiresRLS {
+				allowRequiresRLS = false
+				break
+			}
+		}
+	}
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err

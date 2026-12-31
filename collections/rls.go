@@ -2259,12 +2259,26 @@ func (c *Collection) GetContext(ctx context.Context, documentID []byte) ([]byte,
 // InsertContext inserts a document while enforcing Row-Level Security using
 // the Principal in ctx.
 func (c *Collection) InsertContext(ctx context.Context, id, document []byte) ([]byte, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.Insert(id, document)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return nil, err
+		outID, fastErr := c.Insert(id, document)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return outID, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !bypass {
 		if err := c.CheckRLSWrite(ctx, p, policy, document); err != nil {
@@ -2278,12 +2292,26 @@ func (c *Collection) InsertContext(ctx context.Context, id, document []byte) ([]
 // Security. Every document is validated before mutating storage so a single
 // unauthorized document rejects the entire batch atomically.
 func (c *Collection) InsertBatchContext(ctx context.Context, ids, documents [][]byte) ([][]byte, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.InsertBatch(ids, documents)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return nil, err
+		outIDs, fastErr := c.InsertBatch(ids, documents)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return outIDs, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !bypass {
 		for _, doc := range documents {
@@ -2299,12 +2327,26 @@ func (c *Collection) InsertBatchContext(ctx context.Context, ids, documents [][]
 // both the existing stored document (ReadPredicate) and the replacement
 // document (WriteCheck).
 func (c *Collection) ReplaceContext(ctx context.Context, documentID, document []byte) (bool, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.Replace(documentID, document)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return false, err
+		matched, fastErr := c.Replace(documentID, document)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return matched, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return false, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return false, err
+		}
 	}
 	if bypass {
 		matched, _, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
@@ -2347,12 +2389,26 @@ func (c *Collection) ReplaceContext(ctx context.Context, documentID, document []
 // existing stored document must satisfy ReadPredicate before update is invoked,
 // and any modified replacement must satisfy WriteCheck before commit.
 func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error)) (bool, bool, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.Update(documentID, update)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return false, false, err
+		matched, modified, fastErr := c.Update(documentID, update)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return matched, modified, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return false, false, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return false, false, err
+		}
 	}
 	if bypass {
 		return c.updateWithChangeOpUnchecked(documentID, update, ChangeOpUpdate, nil)
@@ -2392,9 +2448,6 @@ func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, updat
 // DeleteContext deletes a document by ID while enforcing RLS ReadPredicate
 // against the existing stored document.
 func (c *Collection) DeleteContext(ctx context.Context, documentID []byte) error {
-	if !c.RLSEnabled() {
-		return c.Delete(documentID)
-	}
 	_, err := c.DeleteDocumentContext(ctx, documentID)
 	return err
 }
@@ -2402,12 +2455,26 @@ func (c *Collection) DeleteContext(ctx context.Context, documentID []byte) error
 // DeleteDocumentContext removes a document by ID while enforcing RLS
 // ReadPredicate against the existing stored document before deletion.
 func (c *Collection) DeleteDocumentContext(ctx context.Context, documentID []byte) (bool, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.DeleteDocument(documentID)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return false, err
+		deleted, fastErr := c.DeleteDocument(documentID)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return deleted, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return false, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return false, err
+		}
 	}
 	if bypass {
 		return c.deleteDocumentIfUnchecked(documentID, nil)
@@ -2437,12 +2504,26 @@ func (c *Collection) DeleteDocumentContext(ctx context.Context, documentID []byt
 // DeleteBatchContext deletes a batch of documents while enforcing RLS
 // ReadPredicate on every existing document before removing it.
 func (c *Collection) DeleteBatchContext(ctx context.Context, documentIDs [][]byte) (int, error) {
+	var (
+		p      Principal
+		policy RLSPolicy
+		bypass bool
+		err    error
+	)
 	if !c.RLSEnabled() {
-		return c.DeleteBatch(documentIDs)
-	}
-	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
-	if err != nil {
-		return 0, err
+		deleted, fastErr := c.DeleteBatch(documentIDs)
+		if !errors.Is(fastErr, ErrRLSMissingPrincipal) {
+			return deleted, fastErr
+		}
+		p, policy, bypass, err = c.resolveRLSPrincipalForMeta(ctx, CollectionMeta{RequiresRLS: true})
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		p, policy, bypass, err = c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return 0, err
+		}
 	}
 	if bypass {
 		// Use the predicate batch-delete path so preimages are captured for

@@ -435,9 +435,9 @@ func (c *Collection) mutateDocumentUnchecked(id []byte, mut DocumentMutation, op
 			}
 			return c.upsertMutatedDocument(id, format, nil, mut, opts)
 		}
-		matched, modified, err := c.updateWithChangeOpUnchecked(id, func(current []byte) ([]byte, bool, error) {
+		matched, modified, err := c.updateWithChangeOpWithAccess(id, func(current []byte) ([]byte, bool, error) {
 			return applyDocumentMutationBSON(current, mut)
-		}, ChangeOpUpdate, nil)
+		}, ChangeOpUpdate, nil, c.privateStagingLease != nil)
 		if err != nil {
 			return MutateResult{}, err
 		}
@@ -462,9 +462,9 @@ func (c *Collection) mutateDocumentUnchecked(id []byte, mut DocumentMutation, op
 	if c.nativeJSON != nil {
 		matched, modified, err = c.nativeUpdateJSONMutation(id, mut)
 	} else {
-		matched, modified, err = c.updateWithChangeOpUnchecked(id, func(current []byte) ([]byte, bool, error) {
+		matched, modified, err = c.updateWithChangeOpWithAccess(id, func(current []byte) ([]byte, bool, error) {
 			return applyDocumentMutationJSON(current, mut)
-		}, ChangeOpUpdate, nil)
+		}, ChangeOpUpdate, nil, c.privateStagingLease != nil)
 	}
 	if err != nil {
 		return MutateResult{}, err
@@ -487,7 +487,7 @@ func (c *Collection) upsertMutatedDocument(id []byte, format DocumentFormat, fil
 	if err != nil {
 		return MutateResult{}, err
 	}
-	insertedID, err := c.insertUnchecked(id, doc)
+	insertedID, err := c.insertWithAccess(id, doc, c.privateStagingLease != nil)
 	if err == nil {
 		return MutateResult{
 			MatchedCount: 0,

@@ -245,6 +245,14 @@ func TestAutoreview_StaleHandleEnforcesPersistedRequiresRLSOnSwap(t *testing.T) 
 			}}); err != nil {
 				t.Fatalf("SwapCollections: %v", err)
 			}
+			// Open a live handle to the swapped-in RequiresRLS=true replacement while
+			// the manager policy is still active, then disable the manager policy so
+			// staleCol (pre-swap) reports RLSEnabled()==false while persisted storage
+			// has RequiresRLS=true, and liveCol tests both public and inner-gate paths.
+			liveCol, err := mgr.OpenCollection("protected")
+			if err != nil {
+				t.Fatalf("OpenCollection(protected post-swap): %v", err)
+			}
 			mgr.SetCollectionRLSPolicy("protected", RLSPolicy{Enabled: false})
 			if staleCol.RLSEnabled() {
 				t.Fatalf("precondition failed: staleCol.RLSEnabled() = true, want false")
@@ -304,6 +312,104 @@ func TestAutoreview_StaleHandleEnforcesPersistedRequiresRLSOnSwap(t *testing.T) 
 				return true, nil
 			}); !errors.Is(err, ErrRLSMissingPrincipal) || delivered != 0 {
 				t.Fatalf("stale ScanDocumentsAfterFuncContext(no principal) = (delivered=%d, err=%v), want (0, ErrRLSMissingPrincipal)", delivered, err)
+			}
+
+			// PRRT_kwDOWSOVKs7KsHuL: context-free write APIs and inner unleased write
+			// gates (simulating a concurrent RLS toggle or stale cached handle where
+			// c.RLSEnabled() was false at entry) must fail closed with
+			// ErrRLSMissingPrincipal on both native prepared opens and legacy write
+			// paths, while authorized context-aware writes succeed.
+			if _, err := liveCol.insertWithAccess([]byte("k_stale_ins"), []byte(`{"tenant":"a","v":"denied"}`), false); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol insertWithAccess(false) err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if _, err := liveCol.insertBatchWithLockContextAccess(nil, [][]byte{[]byte("k_stale_b1"), []byte("k_stale_b2")}, [][]byte{[]byte(`{"tenant":"a","v":"d1"}`), []byte(`{"tenant":"a","v":"d2"}`)}, false); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol insertBatchWithLockContextAccess(false) err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if _, _, err := liveCol.updateWithChangeOpWithAccess([]byte("k1"), func(cur []byte) ([]byte, bool, error) {
+				return []byte(`{"tenant":"a","v":"mut"}`), true, nil
+			}, ChangeOpUpdate, nil, false); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol updateWithChangeOpWithAccess(false) err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if _, err := liveCol.updateBatchUnchecked([]UpdateBatchItem{{
+				DocumentID: []byte("k1"),
+				Update: func(cur []byte) ([]byte, bool, error) {
+					return []byte(`{"tenant":"a","v":"mut_batch"}`), true, nil
+				},
+			}}); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol updateBatchUnchecked err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if _, err := liveCol.deleteDocumentIfWithAccess([]byte("k1"), nil, false); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol deleteDocumentIfWithAccess(false) err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if _, err := liveCol.deleteBatchWithAccess([][]byte{[]byte("k1")}, nil, false); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol deleteBatchWithAccess(false) err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if _, err := liveCol.mutateDocumentUnchecked([]byte("k1"), DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "v", Value: FieldString("mutated")}}}, MutateOptions{}); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol mutateDocumentUnchecked err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if _, err := liveCol.InsertContext(context.Background(), []byte("k_no_p"), []byte(`{"tenant":"a","v":"denied"}`)); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol InsertContext(no principal) err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if _, _, err := liveCol.UpdateContext(context.Background(), []byte("k1"), func(cur []byte) ([]byte, bool, error) {
+				return []byte(`{"tenant":"a","v":"denied"}`), true, nil
+			}); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol UpdateContext(no principal) err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			if err := liveCol.DeleteContext(context.Background(), []byte("k1")); !errors.Is(err, ErrRLSMissingPrincipal) {
+				t.Fatalf("liveCol DeleteContext(no principal) err = %v, want ErrRLSMissingPrincipal", err)
+			}
+			// Pre-swap native handle (where staleCol.RLSEnabled() == false) must reject
+			// all context-free public writes with ErrRLSMissingPrincipal.
+			if !legacy {
+				if _, err := staleCol.Insert([]byte("k_stale_ins"), []byte(`{"tenant":"a","v":"denied"}`)); !errors.Is(err, ErrRLSMissingPrincipal) {
+					t.Fatalf("staleCol Insert err = %v, want ErrRLSMissingPrincipal", err)
+				}
+				if _, err := staleCol.InsertBatch([][]byte{[]byte("k_stale_b1"), []byte("k_stale_b2")}, [][]byte{[]byte(`{"tenant":"a","v":"d1"}`), []byte(`{"tenant":"a","v":"d2"}`)}); !errors.Is(err, ErrRLSMissingPrincipal) {
+					t.Fatalf("staleCol InsertBatch err = %v, want ErrRLSMissingPrincipal", err)
+				}
+				if _, _, err := staleCol.Update([]byte("k1"), func(cur []byte) ([]byte, bool, error) {
+					return []byte(`{"tenant":"a","v":"mut"}`), true, nil
+				}); !errors.Is(err, ErrRLSMissingPrincipal) {
+					t.Fatalf("staleCol Update err = %v, want ErrRLSMissingPrincipal", err)
+				}
+				if _, err := staleCol.UpdateBatch([]UpdateBatchItem{{
+					DocumentID: []byte("k1"),
+					Update: func(cur []byte) ([]byte, bool, error) {
+						return []byte(`{"tenant":"a","v":"mut_stale_batch"}`), true, nil
+					},
+				}}); !errors.Is(err, ErrRLSMissingPrincipal) {
+					t.Fatalf("staleCol UpdateBatch err = %v, want ErrRLSMissingPrincipal", err)
+				}
+				if _, err := staleCol.Replace([]byte("k1"), []byte(`{"tenant":"a","v":"rep"}`)); !errors.Is(err, ErrRLSMissingPrincipal) {
+					t.Fatalf("staleCol Replace err = %v, want ErrRLSMissingPrincipal", err)
+				}
+				if err := staleCol.Delete([]byte("k1")); !errors.Is(err, ErrRLSMissingPrincipal) {
+					t.Fatalf("staleCol Delete err = %v, want ErrRLSMissingPrincipal", err)
+				}
+				if _, err := staleCol.DeleteBatch([][]byte{[]byte("k1")}); !errors.Is(err, ErrRLSMissingPrincipal) {
+					t.Fatalf("staleCol DeleteBatch err = %v, want ErrRLSMissingPrincipal", err)
+				}
+				if _, err := staleCol.MutateDocument([]byte("k1"), DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "v", Value: FieldString("mutated")}}}, MutateOptions{}); !errors.Is(err, ErrRLSMissingPrincipal) {
+					t.Fatalf("staleCol MutateDocument err = %v, want ErrRLSMissingPrincipal", err)
+				}
+			}
+			// Authorized bypass writes on the live handle must still succeed.
+			if _, err := liveCol.InsertContext(bypassCtx, []byte("k_bypass"), []byte(`{"tenant":"a","v":"ok_bypass"}`)); err != nil {
+				t.Fatalf("liveCol InsertContext(bypass) err = %v", err)
+			}
+			if _, err := liveCol.InsertBatchContext(bypassCtx, [][]byte{[]byte("k_bypass_b1"), []byte("k_bypass_b2")}, [][]byte{[]byte(`{"tenant":"a","v":"b1"}`), []byte(`{"tenant":"a","v":"b2"}`)}); err != nil {
+				t.Fatalf("liveCol InsertBatchContext(bypass) err = %v", err)
+			}
+			if matched, modified, err := liveCol.UpdateContext(bypassCtx, []byte("k_bypass"), func(cur []byte) ([]byte, bool, error) {
+				return []byte(`{"tenant":"a","v":"ok_bypass_upd"}`), true, nil
+			}); err != nil || !matched || !modified {
+				t.Fatalf("liveCol UpdateContext(bypass) = (%v, %v, %v), want (true, true, nil)", matched, modified, err)
+			}
+			if matched, err := liveCol.ReplaceContext(bypassCtx, []byte("k_bypass"), []byte(`{"tenant":"a","v":"ok_bypass_rep"}`)); err != nil || !matched {
+				t.Fatalf("liveCol ReplaceContext(bypass) = (%v, %v), want (true, nil)", matched, err)
+			}
+			if deleted, err := liveCol.DeleteBatchContext(bypassCtx, [][]byte{[]byte("k_bypass"), []byte("k_bypass_b1"), []byte("k_bypass_b2")}); err != nil || deleted != 3 {
+				t.Fatalf("liveCol DeleteBatchContext(bypass) = (%d, %v), want (3, nil)", deleted, err)
 			}
 
 			// Now install an active manager RLS policy on "protected":
@@ -424,14 +530,45 @@ func TestAutoreview_StaleHandleEnforcesPersistedRequiresRLSOnSwap(t *testing.T) 
 				t.Fatalf("TemplateV1 ScanDocumentsAfterFuncContext ids = %v, want [r2 r4]", tplIDs)
 			}
 
-			// PRRT_kwDOWSOVKs7Kri9N: unleased context-free native beginWithPrivateLease
-			// must reject a RequiresRLS=true replacement on a stale handle.
+			// PRRT_kwDOWSOVKs7Kri9N + PRRT_kwDOWSOVKs7KsHuL: unleased context-free
+			// native beginWithPrivateLease, beginPreparedWithLease, and
+			// beginPreparedPooledWithLease must reject a RequiresRLS=true replacement
+			// on a stale handle, while authorized tenant context writes succeed.
+			if _, err := liveCol.InsertContext(tenantACtx, []byte("k_tenant_a"), []byte(`{"tenant":"a","v":"ok_a"}`)); err != nil {
+				t.Fatalf("liveCol InsertContext(tenant a) err = %v", err)
+			}
+			if _, err := liveCol.InsertBatchContext(tenantACtx, [][]byte{[]byte("k_tenant_a_b1"), []byte("k_tenant_a_b2")}, [][]byte{[]byte(`{"tenant":"a","v":"b1"}`), []byte(`{"tenant":"a","v":"b2"}`)}); err != nil {
+				t.Fatalf("liveCol InsertBatchContext(tenant a) err = %v", err)
+			}
+			if matched, modified, err := liveCol.UpdateContext(tenantACtx, []byte("k_tenant_a"), func(cur []byte) ([]byte, bool, error) {
+				return []byte(`{"tenant":"a","v":"ok_a_upd"}`), true, nil
+			}); err != nil || !matched || !modified {
+				t.Fatalf("liveCol UpdateContext(tenant a) = (%v, %v, %v), want (true, true, nil)", matched, modified, err)
+			}
+			if matched, err := liveCol.ReplaceContext(tenantACtx, []byte("k_tenant_a"), []byte(`{"tenant":"a","v":"ok_a_rep"}`)); err != nil || !matched {
+				t.Fatalf("liveCol ReplaceContext(tenant a) = (%v, %v), want (true, nil)", matched, err)
+			}
+			if deleted, err := liveCol.DeleteBatchContext(tenantACtx, [][]byte{[]byte("k_tenant_a"), []byte("k_tenant_a_b1"), []byte("k_tenant_a_b2")}); err != nil || deleted != 3 {
+				t.Fatalf("liveCol DeleteBatchContext(tenant a) = (%d, %v), want (3, nil)", deleted, err)
+			}
 			if !legacy {
 				if tx, err := staleCol.nativeJSON.beginWithPrivateLease(staleCol.privateStagingLease, staleCol.name); !errors.Is(err, ErrRLSMissingPrincipal) {
 					if tx != nil {
 						_ = tx.Close()
 					}
 					t.Fatalf("stale unleased beginWithPrivateLease err = %v, want ErrRLSMissingPrincipal", err)
+				}
+				if tx, err := staleCol.nativeJSON.beginPreparedWithLease(staleCol.privateStagingLease, staleCol.name); !errors.Is(err, ErrRLSMissingPrincipal) {
+					if tx != nil {
+						_ = tx.Close()
+					}
+					t.Fatalf("stale unleased beginPreparedWithLease err = %v, want ErrRLSMissingPrincipal", err)
+				}
+				if tx, err := staleCol.nativeJSON.beginPreparedPooledWithLease(staleCol.privateStagingLease, staleCol.name); !errors.Is(err, ErrRLSMissingPrincipal) {
+					if tx != nil {
+						_ = tx.releasePooled()
+					}
+					t.Fatalf("stale unleased beginPreparedPooledWithLease err = %v, want ErrRLSMissingPrincipal", err)
 				}
 			}
 		})

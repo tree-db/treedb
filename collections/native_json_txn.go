@@ -1228,7 +1228,7 @@ func (m *NativeJSONManager) beginPrepared(name string) (*NativeJSONTxn, error) {
 }
 
 func (m *NativeJSONManager) beginPreparedWithLease(lease *PrivateStagingLease, name string) (*NativeJSONTxn, error) {
-	return m.begin(name, nil, true, false, lease, false, true)
+	return m.begin(name, nil, true, false, lease, false, lease != nil)
 }
 
 // beginPreparedPooled opens a single-collection prepared transaction backed by
@@ -1239,11 +1239,11 @@ func (m *NativeJSONManager) beginPreparedPooled(name string) (*NativeJSONTxn, er
 }
 
 func (m *NativeJSONManager) beginPreparedPooledWithLease(lease *PrivateStagingLease, name string) (*NativeJSONTxn, error) {
-	return m.begin(name, nil, true, true, lease, false, true)
+	return m.begin(name, nil, true, true, lease, false, lease != nil)
 }
 
 func (m *NativeJSONManager) beginPreparedPooledWithLeaseAndRLS(lease *PrivateStagingLease, name string, allowRequiresRLS bool) (*NativeJSONTxn, error) {
-	return m.begin(name, nil, true, true, lease, false, allowRequiresRLS)
+	return m.begin(name, nil, true, true, lease, false, lease != nil || allowRequiresRLS)
 }
 
 func (m *NativeJSONManager) begin(name string, additional []string, prepared, pooled bool, privateLease *PrivateStagingLease, allowPrivate, allowRequiresRLS bool) (result *NativeJSONTxn, resultErr error) {

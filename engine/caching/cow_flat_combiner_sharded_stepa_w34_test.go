@@ -675,14 +675,17 @@ func TestW34_4_ShardedStepA_ScratchRetentionExactCombinedEffectsAnd24Members(t *
 	stub := newStubConcurrentWaveRebasePlan(true, nil, nil)
 	s.shardedActive = true
 	s.preMembers[0].concRebase = stub
-	s.preMembers[0].depBuckets[2] = append(make([]int32, 0, 16), 1, 2, 3)
-	s.preMembers[0].effBuckets[3] = append(make([]int32, 0, 16), 4, 5)
-	s.preMembers[0].keyBuckets[4] = append(make([]int32, 0, 16), 6)
+	s.preMembers[0].depBuckets[2] = append(make([]nativeWaveBucketItem, 0, 16), nativeWaveBucketItem{idx: 1, hash: 1}, nativeWaveBucketItem{idx: 2, hash: 2}, nativeWaveBucketItem{idx: 3, hash: 3})
+	s.preMembers[0].effBuckets[3] = append(make([]nativeWaveBucketItem, 0, 16), nativeWaveBucketItem{idx: 4, hash: 4}, nativeWaveBucketItem{idx: 5, hash: 5})
+	s.preMembers[0].keyBuckets[4] = append(make([]nativeWaveBucketItem, 0, 16), nativeWaveBucketItem{idx: 6, hash: 6})
 	depPtr := &s.preMembers[0].depBuckets[2][:1][0]
 	effPtr := &s.preMembers[0].effBuckets[3][:1][0]
 	keyPtr := &s.preMembers[0].keyBuckets[4][:1][0]
-	s.shardedPointFlags[1] = map[nativeWavePointKey]uint8{{key: "a"}: nativeWavePointWrite}
-	s.shardedPrimaryState[1] = map[nativeWavePrimaryKey]nativeWavePrimaryState{{incarnation: 1, key: "a"}: {doc: []byte("x"), hasDoc: true}}
+	s.shardedTables[1].initForWave()
+	sl1 := s.shardedTables[1].upsert(txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}, "a", nativeWaveKeyHash(1, []byte("a")))
+	sl1.flags = nativeWavePointWrite
+	sl1.doc = []byte("x")
+	sl1.hasDoc = true
 	s.shardedUniqueEffects[1] = append(s.shardedUniqueEffects[1], txnhistory.Effect{Key: []byte("k")})
 	s.shardedRebasedDocs[1] = append(s.shardedRebasedDocs[1], nativeWaveShardRebasedDoc{memberIdx: 0})
 	// Check pre-allocated pendingReencodes cap.
@@ -691,7 +694,7 @@ func TestW34_4_ShardedStepA_ScratchRetentionExactCombinedEffectsAnd24Members(t *
 	}
 	releaseNativeWaveScratch(s)
 	if s.shardedActive || s.preMembers[0].concRebase != nil ||
-		len(s.shardedPointFlags[1]) != 0 || len(s.shardedPrimaryState[1]) != 0 ||
+		s.shardedTables[1].count != 0 || len(s.shardedTables[1].usedIdxs) != 0 ||
 		len(s.shardedUniqueEffects[1]) != 0 || len(s.shardedRebasedDocs[1]) != 0 {
 		t.Fatal("releaseNativeWaveScratch failed to reset sharded state or zero concRebase")
 	}
@@ -706,7 +709,7 @@ func TestW34_4_ShardedStepA_ScratchRetentionExactCombinedEffectsAnd24Members(t *
 		pointFlags:   make(map[nativeWavePointKey]uint8, 1),
 		primaryState: make(map[nativeWavePrimaryKey]nativeWavePrimaryState, 1),
 	}
-	overBucket.preMembers[0].depBuckets[0] = make([]int32, 0, cowNativeFlatCombinerMaxRetainCap/2+1)
+	overBucket.preMembers[0].depBuckets[0] = make([]nativeWaveBucketItem, 0, cowNativeFlatCombinerMaxRetainCap/2+1)
 	overBucket.inspectFn = overBucket.inspectPrimaryKey
 	releaseNativeWaveScratch(overBucket)
 	if overBucket.inspectFn != nil || overBucket.preMembers[0].depBuckets[0] != nil {

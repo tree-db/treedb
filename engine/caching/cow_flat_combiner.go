@@ -30,10 +30,10 @@ const (
 	cowNativeFlatCombinerMaxDistinctCollections = 4
 	cowNativeWaveParallelMinMutations           = 64
 	cowNativeWaveDepParallelMinCount            = 512
-	cowNativeStepAShards                        = 8
+	cowNativeStepAShards                        = 16
 )
 
-func nativeWaveKeyShard(incarnation uint64, key []byte) int {
+func nativeWaveKeyHash(incarnation uint64, key []byte) uint64 {
 	h := incarnation * 0x9e3779b97f4a7c15
 	if len(key) == 8 {
 		h ^= binary.BigEndian.Uint64(key)
@@ -45,12 +45,15 @@ func nativeWaveKeyShard(incarnation uint64, key []byte) int {
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
-	return int(h & (cowNativeStepAShards - 1))
+	if h == 0 {
+		h = 1
+	}
+	return h
 }
 
-func nativeWaveNSKeyShard(ns txnhistory.Namespace, key []byte) int {
+func nativeWaveNSKeyHash(ns txnhistory.Namespace, key []byte) uint64 {
 	if ns.Kind == txnhistory.CollectionNamespace && ns.Domain == 1 && ns.Interpretation == 1 {
-		return nativeWaveKeyShard(ns.Collection, key)
+		return nativeWaveKeyHash(ns.Collection, key)
 	}
 	h := (uint64(ns.Kind)<<56 | uint64(ns.Domain)<<48 | ns.Interpretation) * 0x9e3779b97f4a7c15
 	h ^= ns.Collection * 0xbf58476d1ce4e5b9
@@ -60,7 +63,140 @@ func nativeWaveNSKeyShard(ns txnhistory.Namespace, key []byte) int {
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
-	return int(h & (cowNativeStepAShards - 1))
+	if h == 0 {
+		h = 1
+	}
+	return h
+}
+
+func nativeWaveKeyShard(incarnation uint64, key []byte) int {
+	return int(nativeWaveKeyHash(incarnation, key) & (cowNativeStepAShards - 1))
+}
+
+func nativeWaveNSKeyShard(ns txnhistory.Namespace, key []byte) int {
+	return int(nativeWaveNSKeyHash(ns, key) & (cowNativeStepAShards - 1))
+}
+
+type nativeWaveBucketItem struct {
+	idx  int32
+	hash uint64
+}
+
+type nativeWaveShardSlot struct {
+	gen       uint32
+	flags     uint8
+	nonRebase bool
+	hasDoc    bool
+	hash      uint64
+	ns        txnhistory.Namespace
+	key       string
+	doc       []byte
+}
+
+type nativeWaveShardTable struct {
+	slots    []nativeWaveShardSlot
+	usedIdxs []uint32
+	gen      uint32
+	count    int
+}
+
+func (t *nativeWaveShardTable) initForWave() {
+	if t.gen == 0 {
+		t.gen = 1
+	}
+	if len(t.slots) == 0 {
+		t.slots = make([]nativeWaveShardSlot, 512)
+	}
+}
+
+func (t *nativeWaveShardTable) resetAfterWave() {
+	for _, si := range t.usedIdxs {
+		t.slots[si].key = ""
+		t.slots[si].doc = nil
+	}
+	t.usedIdxs = t.usedIdxs[:0]
+	t.count = 0
+	t.gen++
+	if t.gen == 0 {
+		clear(t.slots)
+		t.gen = 1
+	}
+}
+
+func (t *nativeWaveShardTable) grow() {
+	if t.gen == 0 {
+		t.gen = 1
+	}
+	newCap := len(t.slots) * 2
+	if newCap < 512 {
+		newCap = 512
+	}
+	oldSlots := t.slots
+	gen := t.gen
+	newSlots := make([]nativeWaveShardSlot, newCap)
+	mask := uint64(newCap - 1)
+	t.usedIdxs = t.usedIdxs[:0]
+	for i := range oldSlots {
+		if oldSlots[i].gen != gen {
+			continue
+		}
+		pos := (oldSlots[i].hash >> 4) & mask
+		for newSlots[pos].gen == gen {
+			pos = (pos + 1) & mask
+		}
+		newSlots[pos] = oldSlots[i]
+		t.usedIdxs = append(t.usedIdxs, uint32(pos))
+	}
+	t.slots = newSlots
+}
+
+func (t *nativeWaveShardTable) find(ns txnhistory.Namespace, key string, hash uint64) *nativeWaveShardSlot {
+	if t.count == 0 {
+		return nil
+	}
+	gen := t.gen
+	mask := uint64(len(t.slots) - 1)
+	pos := (hash >> 4) & mask
+	for {
+		sl := &t.slots[pos]
+		if sl.gen != gen {
+			return nil
+		}
+		if sl.hash == hash && sl.ns == ns && sl.key == key {
+			return sl
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *nativeWaveShardTable) upsert(ns txnhistory.Namespace, key string, hash uint64) *nativeWaveShardSlot {
+	if t.gen == 0 {
+		t.gen = 1
+	}
+	if len(t.slots) == 0 || (t.count+1)*10 >= len(t.slots)*6 {
+		t.grow()
+	}
+	gen := t.gen
+	mask := uint64(len(t.slots) - 1)
+	pos := (hash >> 4) & mask
+	for {
+		sl := &t.slots[pos]
+		if sl.gen != gen {
+			*sl = nativeWaveShardSlot{
+				gen:  gen,
+				hash: hash,
+				ns:   ns,
+				key:  key,
+			}
+			t.count++
+			t.usedIdxs = append(t.usedIdxs, uint32(pos))
+			return sl
+		}
+		if sl.hash == hash && sl.ns == ns && sl.key == key {
+			return sl
+		}
+		pos = (pos + 1) & mask
+	}
 }
 
 // cowCombinerReq represents one eligible raw-KV or native-semantic cow_btree
@@ -1588,9 +1724,9 @@ type nativeWavePreMember struct {
 	concRebase         backenddb.NativeConcurrentPointRebaseCombinable
 	memberEffectBytes  uint64
 	keys               []nativeWavePreRebaseKey
-	depBuckets         [cowNativeStepAShards][]int32
-	effBuckets         [cowNativeStepAShards][]int32
-	keyBuckets         [cowNativeStepAShards][]int32
+	depBuckets         [cowNativeStepAShards][]nativeWaveBucketItem
+	effBuckets         [cowNativeStepAShards][]nativeWaveBucketItem
+	keyBuckets         [cowNativeStepAShards][]nativeWaveBucketItem
 	lookupBuf          []byte
 }
 
@@ -1609,8 +1745,7 @@ type nativeWaveScratch struct {
 	pointFlags               map[nativeWavePointKey]uint8
 	primaryState             map[nativeWavePrimaryKey]nativeWavePrimaryState
 	shardedActive            bool
-	shardedPointFlags        [cowNativeStepAShards]map[nativeWavePointKey]uint8
-	shardedPrimaryState      [cowNativeStepAShards]map[nativeWavePrimaryKey]nativeWavePrimaryState
+	shardedTables            [cowNativeStepAShards]nativeWaveShardTable
 	shardedUniqueEffects     [cowNativeStepAShards][]txnhistory.Effect
 	shardedRebasedDocs       [cowNativeStepAShards][]nativeWaveShardRebasedDoc
 	trialPrimary             []nativeWavePrimaryKey
@@ -1620,6 +1755,7 @@ type nativeWaveScratch struct {
 	memberRebasedDocs        []backenddb.NativeWaveRebasedDoc
 	pendingReencodeDocs      []backenddb.NativeWaveRebasedDoc
 	pendingReencodes         []nativeWavePendingReencode
+	reencodePayloadBufs      [cowFlatCombinerMaxGroup][]byte
 	effectRanges             [cowNativeFlatCombinerMaxDistinctCollections]nativeWaveEffectRangeNS
 	numEffectRanges          int
 	primaryRanges            [cowNativeFlatCombinerMaxDistinctCollections]nativeWavePrimaryRangeInc
@@ -1658,12 +1794,19 @@ type nativeWaveScratch struct {
 
 func (s *nativeWaveScratch) lookupFinalDoc(incarnation uint64, key []byte) ([]byte, bool) {
 	if s.shardedActive {
-		sh := nativeWaveKeyShard(incarnation, key)
-		st, ok := s.shardedPrimaryState[sh][nativeWavePrimaryKey{incarnation: incarnation, key: nativeWaveBorrowedKey(key)}]
-		if !ok || !st.hasDoc {
+		h := nativeWaveKeyHash(incarnation, key)
+		sh := int(h & (cowNativeStepAShards - 1))
+		ns := txnhistory.Namespace{
+			Kind:           txnhistory.CollectionNamespace,
+			Collection:     incarnation,
+			Domain:         1,
+			Interpretation: 1,
+		}
+		sl := s.shardedTables[sh].find(ns, nativeWaveBorrowedKey(key), h)
+		if sl == nil || !sl.hasDoc {
 			return nil, false
 		}
-		return st.doc, true
+		return sl.doc, true
 	}
 	st, ok := s.primaryState[nativeWavePrimaryKey{incarnation: incarnation, key: nativeWaveBorrowedKey(key)}]
 	if !ok || !st.hasDoc {
@@ -2107,8 +2250,10 @@ func acquireNativeWaveScratch() *nativeWaveScratch {
 
 func acquireNativeWaveScratchForCache(c *cowCache) *nativeWaveScratch {
 	if c != nil {
-		if s := c.nativeWaveScratch.Swap(nil); s != nil {
-			return s
+		for i := range c.nativeWaveScratches {
+			if s := c.nativeWaveScratches[i].Swap(nil); s != nil {
+				return s
+			}
 		}
 	}
 	return nativeWaveScratchPool.Get().(*nativeWaveScratch)
@@ -2189,8 +2334,7 @@ func releaseNativeWaveScratchForCache(c *cowCache, s *nativeWaveScratch) {
 	if !oversized {
 		const shardRetainCap = cowNativeFlatCombinerMaxRetainCap / 2
 		for sh := 0; sh < cowNativeStepAShards; sh++ {
-			if len(s.shardedPointFlags[sh]) > shardRetainCap ||
-				len(s.shardedPrimaryState[sh]) > shardRetainCap ||
+			if len(s.shardedTables[sh].slots) > shardRetainCap*2 ||
 				cap(s.shardedUniqueEffects[sh]) > shardRetainCap ||
 				cap(s.shardedRebasedDocs[sh]) > shardRetainCap {
 				oversized = true
@@ -2247,10 +2391,10 @@ func releaseNativeWaveScratchForCache(c *cowCache, s *nativeWaveScratch) {
 	if oversized {
 		// Discard oversized scratch rather than pinning bloated map buckets
 		// or slice backing arrays in the sync.Pool across future small waves.
-		clear(s.shardedPointFlags[:])
-		clear(s.shardedPrimaryState[:])
+		clear(s.shardedTables[:])
 		clear(s.shardedUniqueEffects[:])
 		clear(s.shardedRebasedDocs[:])
+		clear(s.reencodePayloadBufs[:])
 		clear(s.effectRanges[:])
 		clear(s.primaryRanges[:])
 		clear(s.trialPrimaryRanges[:])
@@ -2266,8 +2410,9 @@ func releaseNativeWaveScratchForCache(c *cowCache, s *nativeWaveScratch) {
 	clear(s.pointFlags)
 	clear(s.primaryState)
 	for sh := 0; sh < cowNativeStepAShards; sh++ {
-		clear(s.shardedPointFlags[sh])
-		clear(s.shardedPrimaryState[sh])
+		if s.shardedTables[sh].count > 0 || len(s.shardedTables[sh].usedIdxs) > 0 {
+			s.shardedTables[sh].resetAfterWave()
+		}
 		if ue := s.shardedUniqueEffects[sh]; len(ue) > 0 {
 			clear(ue)
 			s.shardedUniqueEffects[sh] = ue[:0]
@@ -2293,6 +2438,13 @@ func releaseNativeWaveScratchForCache(c *cowCache, s *nativeWaveScratch) {
 	s.pendingReencodeDocs = s.pendingReencodeDocs[:0]
 	clear(s.pendingReencodes)
 	s.pendingReencodes = s.pendingReencodes[:0]
+	for i := range s.reencodePayloadBufs {
+		if cap(s.reencodePayloadBufs[i]) > 512<<10 {
+			s.reencodePayloadBufs[i] = nil
+		} else if s.reencodePayloadBufs[i] != nil {
+			s.reencodePayloadBufs[i] = s.reencodePayloadBufs[i][:0]
+		}
+	}
 	for i := range s.effectRanges {
 		sp := s.effectRanges[i].spans
 		clear(sp)
@@ -2313,7 +2465,7 @@ func releaseNativeWaveScratchForCache(c *cowCache, s *nativeWaveScratch) {
 	for i := range s.preMembers {
 		pm := &s.preMembers[i]
 		clear(pm.keys)
-		var depB, effB, keyB [cowNativeStepAShards][]int32
+		var depB, effB, keyB [cowNativeStepAShards][]nativeWaveBucketItem
 		for sh := 0; sh < cowNativeStepAShards; sh++ {
 			depB[sh] = pm.depBuckets[sh][:0]
 			effB[sh] = pm.effBuckets[sh][:0]
@@ -2333,14 +2485,18 @@ func releaseNativeWaveScratchForCache(c *cowCache, s *nativeWaveScratch) {
 	s.combinedEffects = s.combinedEffects[:0]
 	clear(s.plans)
 	s.plans = s.plans[:0]
-	if c != nil && !c.readClosed.Load() && c.nativeWaveScratch.CompareAndSwap(nil, s) {
-		if !c.readClosed.Load() {
-			return
+	if c != nil && !c.readClosed.Load() {
+		for i := range c.nativeWaveScratches {
+			if c.nativeWaveScratches[i].CompareAndSwap(nil, s) {
+				if !c.readClosed.Load() {
+					return
+				}
+				if c.nativeWaveScratches[i].CompareAndSwap(s, nil) {
+					nativeWaveScratchPool.Put(s)
+				}
+				return
+			}
 		}
-		if c.nativeWaveScratch.CompareAndSwap(s, nil) {
-			nativeWaveScratchPool.Put(s)
-		}
-		return
 	}
 	nativeWaveScratchPool.Put(s)
 }
@@ -2866,7 +3022,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			oldCut = nil
 		}
-		if !waveCompleted && assignedCount == 0 && scratch != nil {
+		if !waveCompleted && scratch != nil {
 			scratch.restoreRebasedBackups()
 		}
 		releaseNativeWaveScratchForCache(c, scratch)
@@ -3106,6 +3262,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 					if !pm.allRebasePrimaryNS {
 						inspectJournal = nil
 					}
+					if wantKeys := len(plan.Effects); wantKeys > 0 && cap(pm.keys) < wantKeys && wantKeys <= cowNativeFlatCombinerMaxRetainCap {
+						pm.keys = make([]nativeWavePreRebaseKey, 0, wantKeys)
+					}
 					pm.inspectOK = pm.rebasePlan.InspectNativePointRebase(latest, func(incarnation uint64, key, stagedDoc []byte, rebasable bool) bool {
 						if len(pm.keys) >= cowFlatCombinerMaxGroupEntries {
 							return false
@@ -3180,18 +3339,21 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 								continue
 							}
 							d := &plan.Dependencies[i]
-							sh := nativeWaveNSKeyShard(d.Namespace, d.Key)
-							pm.depBuckets[sh] = append(pm.depBuckets[sh], int32(i))
+							h := nativeWaveNSKeyHash(d.Namespace, d.Key)
+							sh := int(h & (cowNativeStepAShards - 1))
+							pm.depBuckets[sh] = append(pm.depBuckets[sh], nativeWaveBucketItem{idx: int32(i), hash: h})
 						}
 						for i := range plan.Effects {
 							e := &plan.Effects[i]
-							sh := nativeWaveNSKeyShard(e.Namespace, e.Key)
-							pm.effBuckets[sh] = append(pm.effBuckets[sh], int32(i))
+							h := nativeWaveNSKeyHash(e.Namespace, e.Key)
+							sh := int(h & (cowNativeStepAShards - 1))
+							pm.effBuckets[sh] = append(pm.effBuckets[sh], nativeWaveBucketItem{idx: int32(i), hash: h})
 						}
 						for ki := range pm.keys {
 							item := &pm.keys[ki]
-							sh := nativeWaveKeyShard(item.incarnation, item.key)
-							pm.keyBuckets[sh] = append(pm.keyBuckets[sh], int32(ki))
+							h := nativeWaveKeyHash(item.incarnation, item.key)
+							sh := int(h & (cowNativeStepAShards - 1))
+							pm.keyBuckets[sh] = append(pm.keyBuckets[sh], nativeWaveBucketItem{idx: int32(ki), hash: h})
 						}
 					}
 				}
@@ -3271,20 +3433,8 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		if canRunSharded && shardedWork >= 256 {
 			var shardFailed [cowNativeStepAShards]bool
 			c.runWave(cowNativeStepAShards, shardedWork, func(sh int) {
-				pf := scratch.shardedPointFlags[sh]
-				if pf == nil {
-					pf = make(map[nativeWavePointKey]uint8, 256)
-					scratch.shardedPointFlags[sh] = pf
-				} else {
-					clear(pf)
-				}
-				ps := scratch.shardedPrimaryState[sh]
-				if ps == nil {
-					ps = make(map[nativeWavePrimaryKey]nativeWavePrimaryState, 256)
-					scratch.shardedPrimaryState[sh] = ps
-				} else {
-					clear(ps)
-				}
+				tbl := &scratch.shardedTables[sh]
+				tbl.initForWave()
 				ue := scratch.shardedUniqueEffects[sh][:0]
 				rd := scratch.shardedRebasedDocs[sh][:0]
 				defer func() {
@@ -3300,27 +3450,26 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 					effIdxs := pm.effBuckets[sh]
 					keyIdxs := pm.keyBuckets[sh]
 					// Phase 1: check ALL deps & effects against earlier members' flags BEFORE marking ANY flags for gi.
-					if len(pf) > 0 {
-						for _, idx := range depIdxs {
-							d := &plan.Dependencies[idx]
-							k := nativeWavePointKey{ns: d.Namespace, key: nativeWaveBorrowedKey(d.Key)}
-							if pf[k]&nativeWavePointWrite != 0 {
+					if tbl.count > 0 {
+						for _, bi := range depIdxs {
+							d := &plan.Dependencies[bi.idx]
+							if sl := tbl.find(d.Namespace, nativeWaveBorrowedKey(d.Key), bi.hash); sl != nil && sl.flags&nativeWavePointWrite != 0 {
 								shardFailed[sh] = true
 								return
 							}
 						}
-						for _, idx := range effIdxs {
-							e := &plan.Effects[idx]
-							k := nativeWavePointKey{ns: e.Namespace, key: nativeWaveBorrowedKey(e.Key)}
-							fl := pf[k]
-							if fl == 0 {
+						for _, bi := range effIdxs {
+							e := &plan.Effects[bi.idx]
+							sl := tbl.find(e.Namespace, nativeWaveBorrowedKey(e.Key), bi.hash)
+							if sl == nil || sl.flags == 0 {
 								continue
 							}
+							fl := sl.flags
 							if fl&nativeWavePointRead != 0 {
 								shardFailed[sh] = true
 								return
 							}
-							isReb := reb.IsRebasableEffect(int(idx))
+							isReb := reb.IsRebasableEffect(int(bi.idx))
 							if fl&nativeWavePointWrite != 0 && (!isReb || fl&nativeWavePointNonRebaseWrite != 0) {
 								shardFailed[sh] = true
 								return
@@ -3328,25 +3477,32 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 						}
 					}
 					// Phase 2: primary state tracking and sequential same-wave concurrent point rebase.
-					for _, ki := range keyIdxs {
-						item := &pm.keys[ki]
-						pk := nativeWavePrimaryKey{incarnation: item.incarnation, key: nativeWaveBorrowedKey(item.key)}
-						prev, exists := ps[pk]
-						if exists && (!item.rebasable || prev.nonRebase) {
+					for _, bi := range keyIdxs {
+						item := &pm.keys[bi.idx]
+						pns := txnhistory.Namespace{
+							Kind:           txnhistory.CollectionNamespace,
+							Collection:     item.incarnation,
+							Domain:         1,
+							Interpretation: 1,
+						}
+						sl := tbl.upsert(pns, nativeWaveBorrowedKey(item.key), bi.hash)
+						exists := sl.hasDoc || sl.nonRebase
+						if exists && (!item.rebasable || sl.nonRebase) {
 							shardFailed[sh] = true
 							return
 						}
 						if !item.rebasable {
-							ps[pk] = nativeWavePrimaryState{nonRebase: true}
+							sl.nonRebase = true
 							continue
 						}
-						if exists && prev.hasDoc {
-							newDoc, changed, rErr := concReb.RebaseWavePointConcurrent(item.incarnation, item.key, prev.doc)
+						if exists && sl.hasDoc {
+							newDoc, changed, rErr := concReb.RebaseWavePointConcurrent(item.incarnation, item.key, sl.doc)
 							if rErr != nil || !changed || len(newDoc) == 0 {
 								shardFailed[sh] = true
 								return
 							}
-							ps[pk] = nativeWavePrimaryState{doc: newDoc, hasDoc: true}
+							sl.doc = newDoc
+							sl.hasDoc = true
 							if !bytes.Equal(item.stagedDoc, newDoc) {
 								rd = append(rd, nativeWaveShardRebasedDoc{
 									memberIdx: int32(gi),
@@ -3358,9 +3514,11 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 								})
 							}
 						} else if item.keyUnchanged {
-							ps[pk] = nativeWavePrimaryState{doc: item.stagedDoc, hasDoc: true}
+							sl.doc = item.stagedDoc
+							sl.hasDoc = true
 						} else if item.precomputedOK {
-							ps[pk] = nativeWavePrimaryState{doc: item.precomputedDoc, hasDoc: true}
+							sl.doc = item.precomputedDoc
+							sl.hasDoc = true
 							if !bytes.Equal(item.stagedDoc, item.precomputedDoc) {
 								rd = append(rd, nativeWaveShardRebasedDoc{
 									memberIdx: int32(gi),
@@ -3377,25 +3535,24 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 							return
 						}
 					}
-					// Phase 3: mark member's deps & effects into shard pointFlags and dedup shardedUniqueEffects.
-					for _, idx := range depIdxs {
-						d := &plan.Dependencies[idx]
-						k := nativeWavePointKey{ns: d.Namespace, key: nativeWaveBorrowedKey(d.Key)}
-						pf[k] |= nativeWavePointRead
+					// Phase 3: mark member's deps & effects into shard table and dedup shardedUniqueEffects.
+					for _, bi := range depIdxs {
+						d := &plan.Dependencies[bi.idx]
+						sl := tbl.upsert(d.Namespace, nativeWaveBorrowedKey(d.Key), bi.hash)
+						sl.flags |= nativeWavePointRead
 					}
-					for _, idx := range effIdxs {
-						e := &plan.Effects[idx]
-						k := nativeWavePointKey{ns: e.Namespace, key: nativeWaveBorrowedKey(e.Key)}
-						fl := pf[k]
+					for _, bi := range effIdxs {
+						e := &plan.Effects[bi.idx]
+						sl := tbl.upsert(e.Namespace, nativeWaveBorrowedKey(e.Key), bi.hash)
 						addFl := nativeWavePointWrite
-						if !reb.IsRebasableEffect(int(idx)) {
+						if !reb.IsRebasableEffect(int(bi.idx)) {
 							addFl |= nativeWavePointNonRebaseWrite
 						}
-						if fl&nativeWavePointDedupEmitted == 0 {
+						if sl.flags&nativeWavePointDedupEmitted == 0 {
 							ue = append(ue, *e)
 							addFl |= nativeWavePointDedupEmitted
 						}
-						pf[k] = fl | addFl
+						sl.flags |= addFl
 					}
 				}
 				if len(ue) > 1 {
@@ -3411,8 +3568,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			if anyFailed {
 				for sh := 0; sh < cowNativeStepAShards; sh++ {
-					clear(scratch.shardedPointFlags[sh])
-					clear(scratch.shardedPrimaryState[sh])
+					if scratch.shardedTables[sh].count > 0 || len(scratch.shardedTables[sh].usedIdxs) > 0 {
+						scratch.shardedTables[sh].resetAfterWave()
+					}
 					if ue := scratch.shardedUniqueEffects[sh]; len(ue) > 0 {
 						clear(ue)
 						scratch.shardedUniqueEffects[sh] = ue[:0]
@@ -3452,7 +3610,14 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				}
 				if totalReb > 0 {
 					if cap(scratch.pendingReencodeDocs) < totalReb {
-						scratch.pendingReencodeDocs = make([]backenddb.NativeWaveRebasedDoc, totalReb)
+						allocCap := totalReb
+						if allocCap < 4096 {
+							allocCap = 4096
+						}
+						if allocCap > cowNativeFlatCombinerMaxRetainCap && totalReb <= cowNativeFlatCombinerMaxRetainCap {
+							allocCap = cowNativeFlatCombinerMaxRetainCap
+						}
+						scratch.pendingReencodeDocs = make([]backenddb.NativeWaveRebasedDoc, totalReb, allocCap)
 					} else {
 						scratch.pendingReencodeDocs = scratch.pendingReencodeDocs[:totalReb]
 					}
@@ -4092,9 +4257,20 @@ afterStepA:
 			reEncoded [cowFlatCombinerMaxGroup]bool
 			reErrs    [cowFlatCombinerMaxGroup]error
 		)
+		type nativePointRebaseIntoCombinable interface {
+			StageWaveRebasedIntentInto(intent *backenddb.CommandWALIntent, rebasedDocs []backenddb.NativeWaveRebasedDoc, dst []byte) (backenddb.CommandWALPayloadBackup, bool, []byte, error)
+		}
 		runOne := func(idx int) {
 			pr := scratch.pendingReencodes[idx]
 			docs := scratch.pendingReencodeDocs[pr.startIdx:pr.endIdx]
+			if into, ok := pr.rebasePlan.(nativePointRebaseIntoCombinable); ok && idx < len(scratch.reencodePayloadBufs) {
+				var used []byte
+				reBackups[idx], reEncoded[idx], used, reErrs[idx] = into.StageWaveRebasedIntentInto(pr.req.nativeReq.intent, docs, scratch.reencodePayloadBufs[idx])
+				if used != nil || reErrs[idx] == nil {
+					scratch.reencodePayloadBufs[idx] = used
+				}
+				return
+			}
 			reBackups[idx], reEncoded[idx], reErrs[idx] = pr.rebasePlan.StageWaveRebasedIntent(pr.req.nativeReq.intent, docs)
 		}
 		appendBackups := func() {
@@ -4169,12 +4345,22 @@ afterStepA:
 				totalEff += len(scratch.shardedUniqueEffects[sh])
 			}
 			if cap(scratch.combinedEffects) < totalEff {
-				scratch.combinedEffects = make([]txnhistory.Effect, 0, totalEff)
+				allocCap := totalEff
+				if allocCap < 16384 && totalEff <= cowNativeFlatCombinerMaxRetainCap {
+					allocCap = 16384
+				}
+				if allocCap > cowNativeFlatCombinerMaxRetainCap && totalEff <= cowNativeFlatCombinerMaxRetainCap {
+					allocCap = cowNativeFlatCombinerMaxRetainCap
+				}
+				scratch.combinedEffects = make([]txnhistory.Effect, 0, allocCap)
 			}
 			for sh := 0; sh < cowNativeStepAShards; sh++ {
 				scratch.combinedEffects = append(scratch.combinedEffects, scratch.shardedUniqueEffects[sh]...)
 			}
 		} else if scratch.hasRebaseMember {
+			if totalEffects > 0 && cap(scratch.combinedEffects) < totalEffects && totalEffects <= cowNativeFlatCombinerMaxRetainCap {
+				scratch.combinedEffects = make([]txnhistory.Effect, 0, totalEffects)
+			}
 			var prevNS txnhistory.Namespace
 			prevActive := false
 			hasPrevNS := false
@@ -4400,6 +4586,7 @@ afterStepA:
 			bk.cowState.inPublication = false
 			scratch.accepted[k].fallbackStandalone = true
 		}
+		scratch.restoreRebasedBackups()
 		waveCompleted = true
 	}
 
@@ -4749,7 +4936,7 @@ afterStepA:
 		bi.db.noteWrite()
 		bi.cowResetAfterWrite()
 	}
+	wakeFollowers()
 	releaseNativeWaveScratchForCache(c, scratch)
 	scratch = nil
-	wakeFollowers()
 }

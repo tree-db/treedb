@@ -244,6 +244,7 @@ type DB struct {
 
 	readOnly                       bool
 	allowHybridRemoteReadWrite     bool
+	recoveredRemoteDurableClosure  recoveredRemoteDurableClosure
 	resolvedProfile                DurabilityProfile
 	deprecatedProfileAlias         DurabilityProfile
 	durability                     DurabilityMode
@@ -5337,6 +5338,7 @@ func (db *DB) recoverIndexGen(idx *indexGen) error {
 	}
 	db.configurePostPinTracker(idx.allocator)
 	db.installDurableRootSelectionV1(selected)
+	db.captureRecoveredRemoteDurableClosure(idx, selected)
 	selectionInstalled = true
 	return nil
 }

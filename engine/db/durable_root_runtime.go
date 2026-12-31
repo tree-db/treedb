@@ -977,6 +977,170 @@ func (db *DB) scanCandidateOuterLeafReferencesOnlyV1(ctx context.Context, snapsh
 	}, nil
 }
 
+type recoveredRemoteDurableClosure struct {
+	valid        bool
+	outerLeafIDs map[uint32]struct{} // verified remote ResourceOuterLeafLog/Pack fileIDs from recovered durable root
+	valueLogIDs  []uint32            // verified remote ResourceValueLog fileIDs from recovered durable root
+}
+
+var errStopRecoveredPhysicalWalk = errors.New("stop recovered physical walk")
+var errAbortRecoveredRemoteClosure = errors.New("abort recovered remote durable closure")
+
+// captureRecoveredRemoteDurableClosure records the exact remote outer-leaf and
+// value-log dependency closure from the recovered durable root's verified
+// dependency manifest/directory. If any ResourceValueLog dependency in the
+// recovered root is local, missing, or zombied (e.g. mixed placement where a
+// remote outer leaf references a local value_vlog segment), the closure stays
+// invalid (fail-closed) so candidate dependency scans read outer leaves.
+func (db *DB) captureRecoveredRemoteDurableClosure(idx *indexGen, selected durableRootSelectionV1) {
+	if db == nil {
+		return
+	}
+	db.recoveredRemoteDurableClosure = recoveredRemoteDurableClosure{}
+	if !db.allowHybridRemoteReadWrite || db.valueLogManager == nil || selected.Record.CommitSeq == 0 || !db.hasRemoteLeafLogSegments() {
+		return
+	}
+	set := db.valueLogManager.CurrentSetNoRefresh()
+	if set == nil {
+		return
+	}
+	defer db.valueLogManager.Release(set)
+
+	outerLeafIDs := make(map[uint32]struct{})
+	var valueLogIDs []uint32
+	inspectEntry := func(entry rootpublication.DependencyManifestEntryV1) error {
+		switch entry.Kind {
+		case rootpublication.ResourceOuterLeafLog, rootpublication.ResourceOuterLeafPack:
+			if entry.Generation == 0 || entry.Generation > math.MaxUint32 {
+				return errAbortRecoveredRemoteClosure
+			}
+			fileID := uint32(entry.Generation)
+			if f := set.Files[fileID]; f != nil && f.IsRemote() && !f.IsZombie.Load() {
+				outerLeafIDs[fileID] = struct{}{}
+			}
+		case rootpublication.ResourceValueLog:
+			if entry.Generation == 0 || entry.Generation > math.MaxUint32 {
+				return errAbortRecoveredRemoteClosure
+			}
+			fileID := uint32(entry.Generation)
+			f := set.Files[fileID]
+			if f == nil || !f.IsRemote() || f.IsZombie.Load() {
+				// Any local, missing, or zombie value_vlog dependency in the
+				// recovered root disqualifies skipping remote outer leaves.
+				return errAbortRecoveredRemoteClosure
+			}
+			valueLogIDs = append(valueLogIDs, fileID)
+		}
+		return nil
+	}
+
+	if selected.Record.Directory.RootPageID != 0 {
+		physicalCount := selected.Record.Directory.PhysicalCount
+		if physicalCount == 0 {
+			return
+		}
+		db.rootReuseMu.Lock()
+		dir, err := db.pinDependencyDirectoryV2(idx, selected.Record.CommitSeq, selected.Record.Directory, selected.Record.TotalPages)
+		db.rootReuseMu.Unlock()
+		if err != nil || dir == nil {
+			return
+		}
+		defer dir.Release()
+		var seen uint64
+		walkErr := dir.Walk(func(key, value []byte) error {
+			if seen >= physicalCount {
+				return errStopRecoveredPhysicalWalk
+			}
+			entry, decErr := rootpublication.DecodeDependencyPhysicalV2(key, value)
+			if decErr != nil {
+				return decErr
+			}
+			seen++
+			if err := inspectEntry(entry); err != nil {
+				return err
+			}
+			if seen == physicalCount {
+				return errStopRecoveredPhysicalWalk
+			}
+			return nil
+		})
+		if (walkErr != nil && !errors.Is(walkErr, errStopRecoveredPhysicalWalk)) || seen != physicalCount {
+			return
+		}
+	} else {
+		manifest := selected.Manifest
+		if manifest == nil {
+			if selected.Record.Manifest.PageCount == 0 || idx == nil || idx.pager == nil {
+				return
+			}
+			var source freelist.PageSource = idx.pager
+			owner := db.valueLogIdentityPins.MetadataOwner()
+			if idx.primary != nil && primaryarena.IsPage(selected.Record.Manifest.FirstPageID) {
+				source = idx.primary.Pager()
+				owner = idx.primary.MetadataOwner()
+			}
+			loaded, err := rootpublication.LoadDependencyManifestWithMetadataV1(source, selected.Record.Manifest, owner)
+			if err != nil {
+				return
+			}
+			defer loaded.ReleaseOwnedMetadataV1()
+			manifest = loaded
+		}
+		if err := manifest.WithEntriesV1(func(entries []rootpublication.DependencyManifestEntryV1) error {
+			for _, entry := range entries {
+				if err := inspectEntry(entry); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return
+		}
+	}
+
+	if len(outerLeafIDs) == 0 {
+		return
+	}
+	if len(valueLogIDs) > 1 {
+		slices.Sort(valueLogIDs)
+		valueLogIDs = slices.Compact(valueLogIDs)
+	}
+	db.recoveredRemoteDurableClosure = recoveredRemoteDurableClosure{
+		valid:        true,
+		outerLeafIDs: outerLeafIDs,
+		valueLogIDs:  valueLogIDs,
+	}
+}
+
+// verifiedRemoteOuterLeafClosureForScan re-validates the recovered remote
+// durable closure against snap's live ValueLogSet before authorizing
+// SkipVerifiedRemoteOuterLeaves. If any transitive remote value_vlog segment
+// has become missing, non-remote, or zombied, it fails closed (ok=false) so
+// candidate dependency scans inspect outer leaves directly.
+func (db *DB) verifiedRemoteOuterLeafClosureForScan(snap *Snapshot) (map[uint32]struct{}, []uint32, bool) {
+	if db == nil || !db.allowHybridRemoteReadWrite || !db.recoveredRemoteDurableClosure.valid || snap == nil || snap.state == nil || snap.state.ValueLogSet == nil {
+		return nil, nil, false
+	}
+	files := snap.state.ValueLogSet.Files
+	for _, vID := range db.recoveredRemoteDurableClosure.valueLogIDs {
+		f := files[vID]
+		if f == nil || !f.IsRemote() || f.IsZombie.Load() {
+			return nil, nil, false
+		}
+	}
+	hasLiveRemoteLeaf := false
+	for lID := range db.recoveredRemoteDurableClosure.outerLeafIDs {
+		if f := files[lID]; f != nil && f.IsRemote() && !f.IsZombie.Load() {
+			hasLiveRemoteLeaf = true
+			break
+		}
+	}
+	if !hasLiveRemoteLeaf {
+		return nil, nil, false
+	}
+	return db.recoveredRemoteDurableClosure.outerLeafIDs, db.recoveredRemoteDurableClosure.valueLogIDs, true
+}
+
 // scanCandidateExternalReferencesWithPreflightV1 completes an exact external
 // reference scan reusing an already-completed outer-leaf walk and discovered
 // root list so fallback never repeats leafrefscan.WalkRoots or collection-root
@@ -1004,11 +1168,11 @@ func (db *DB) scanCandidateExternalReferencesWithPreflightV1(ctx context.Context
 	if err := db.rebindCandidateValueLogSetWithLimitsV1(snapshot, nil); err != nil {
 		return nil, err
 	}
-	skipRemoteOuterLeaves := db.allowHybridRemoteReadWrite && db.hasRemoteLeafLogSegments()
+	skipOuterLeaves, verifiedValueLogIDs, _ := db.verifiedRemoteOuterLeafClosureForScan(snapshot)
 	result, err := db.maintenanceReachabilityScan(ctx, snapshot, maintenanceReachabilityScanOptions{
-		Collectors:                maintenanceReachabilityValueLogSegments,
-		PreDiscoveredVisibleRoots: preflight.roots,
-		SkipRemoteOuterLeaves:     skipRemoteOuterLeaves,
+		Collectors:                    maintenanceReachabilityValueLogSegments,
+		PreDiscoveredVisibleRoots:     preflight.roots,
+		SkipVerifiedRemoteOuterLeaves: skipOuterLeaves,
 	})
 	if err != nil {
 		result.countRecords.close()
@@ -1017,6 +1181,11 @@ func (db *DB) scanCandidateExternalReferencesWithPreflightV1(ctx context.Context
 	defer result.countRecords.close()
 	for fileID := range result.valueLogReferencedSegments {
 		references[fileID] = struct{}{}
+	}
+	if result.skippedVerifiedRemoteOuterLeaves {
+		for _, vID := range verifiedValueLogIDs {
+			references[vID] = struct{}{}
+		}
 	}
 	if err := db.requireDurableValueLogReferencesRegisteredV1(references); err != nil {
 		return nil, err
@@ -1061,19 +1230,23 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 		}
 		return db.rebindCandidateValueLogSetWithLimitsV1(snapshot, limits)
 	}
-	skipRemoteOuterLeaves := db.allowHybridRemoteReadWrite && db.hasRemoteLeafLogSegments()
 	owner := db.valueLogIdentityPins.MetadataOwner()
-	scanCollectors := maintenanceReachabilityValueLogRefCounts
-	scanCountMetadata := owner
-	if skipRemoteOuterLeaves {
-		scanCollectors = maintenanceReachabilityValueLogSegments
-		scanCountMetadata = nil
+	scanOptsForCurrentSet := func(withMetadata bool) (maintenanceReachabilityCollectors, *retainedalloc.Owner, map[uint32]struct{}, []uint32, bool) {
+		skipOuterLeaves, verifiedValueLogIDs, ok := db.verifiedRemoteOuterLeafClosureForScan(snapshot)
+		if ok {
+			return maintenanceReachabilityValueLogSegments, nil, skipOuterLeaves, verifiedValueLogIDs, true
+		}
+		if withMetadata {
+			return maintenanceReachabilityValueLogRefCounts, owner, nil, nil, false
+		}
+		return maintenanceReachabilityValueLogRefCounts, nil, nil, nil, false
 	}
 	registerValuePointers := func(rootIDs []uint64) error {
+		scanCollectors, _, skipOuterLeaves, verifiedValueLogIDs, _ := scanOptsForCurrentSet(false)
 		result, err := db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
-			Collectors:            scanCollectors,
-			ExplicitRootIDs:       rootIDs,
-			SkipRemoteOuterLeaves: skipRemoteOuterLeaves,
+			Collectors:                    scanCollectors,
+			ExplicitRootIDs:               rootIDs,
+			SkipVerifiedRemoteOuterLeaves: skipOuterLeaves,
 		})
 		if err != nil {
 			return err
@@ -1081,6 +1254,11 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 		defer result.countRecords.close()
 		for fileID := range result.valueLogReferencedSegments {
 			references[fileID] = struct{}{}
+		}
+		if result.skippedVerifiedRemoteOuterLeaves {
+			for _, vID := range verifiedValueLogIDs {
+				references[vID] = struct{}{}
+			}
 		}
 		if err := db.requireDurableValueLogReferencesRegisteredV1(references); err != nil {
 			return err
@@ -1105,16 +1283,22 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 		result.countRecords.close()
 	}()
 	havePrimaryResult := false
+	scanCollectors, scanCountMetadata, skipOuterLeaves, verifiedValueLogIDs, skipRemoteOuterLeaves := scanOptsForCurrentSet(true)
 	result, err := db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
-		Collectors:            scanCollectors,
-		CountMetadata:         scanCountMetadata,
-		ExplicitRootIDs:       primaryRootIDs,
-		SkipRemoteOuterLeaves: skipRemoteOuterLeaves,
+		Collectors:                    scanCollectors,
+		CountMetadata:                 scanCountMetadata,
+		ExplicitRootIDs:               primaryRootIDs,
+		SkipVerifiedRemoteOuterLeaves: skipOuterLeaves,
 	})
 	if err == nil {
 		havePrimaryResult = true
 		for fileID := range result.valueLogReferencedSegments {
 			references[fileID] = struct{}{}
+		}
+		if result.skippedVerifiedRemoteOuterLeaves {
+			for _, vID := range verifiedValueLogIDs {
+				references[vID] = struct{}{}
+			}
 		}
 		if err := db.requireDurableValueLogReferencesRegisteredV1(references); err != nil {
 			return nil, err
@@ -1144,19 +1328,21 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 				return nil, err
 			}
 		}
+		scanCollectors, scanCountMetadata, skipOuterLeaves, verifiedValueLogIDs, skipRemoteOuterLeaves = scanOptsForCurrentSet(true)
 		result, err = db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
-			Collectors:            scanCollectors,
-			CountMetadata:         scanCountMetadata,
-			SkipRemoteOuterLeaves: skipRemoteOuterLeaves,
+			Collectors:                    scanCollectors,
+			CountMetadata:                 scanCountMetadata,
+			SkipVerifiedRemoteOuterLeaves: skipOuterLeaves,
 		})
 		if errors.Is(err, valuelog.ErrFileNotFound) {
 			if regErr := registerValuePointers(rootIDs); regErr != nil {
 				return nil, regErr
 			}
+			scanCollectors, scanCountMetadata, skipOuterLeaves, verifiedValueLogIDs, skipRemoteOuterLeaves = scanOptsForCurrentSet(true)
 			result, err = db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
-				Collectors:            scanCollectors,
-				CountMetadata:         scanCountMetadata,
-				SkipRemoteOuterLeaves: skipRemoteOuterLeaves,
+				Collectors:                    scanCollectors,
+				CountMetadata:                 scanCountMetadata,
+				SkipVerifiedRemoteOuterLeaves: skipOuterLeaves,
 			})
 		}
 		if err != nil {
@@ -1166,10 +1352,15 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 	for fileID := range result.valueLogReferencedSegments {
 		references[fileID] = struct{}{}
 	}
+	if result.skippedVerifiedRemoteOuterLeaves {
+		for _, vID := range verifiedValueLogIDs {
+			references[vID] = struct{}{}
+		}
+	}
 	if err := db.requireDurableValueLogReferencesRegisteredV1(references); err != nil {
 		return nil, err
 	}
-	if scanned != nil && !skipRemoteOuterLeaves {
+	if scanned != nil && !skipRemoteOuterLeaves && !result.skippedVerifiedRemoteOuterLeaves {
 		incarnation, err := captureValueLogRefIncarnation(snapshot.idx)
 		if err != nil {
 			return nil, err

@@ -294,6 +294,7 @@ func (db *DB) recoverPrimaryCapsuleV6(idx *indexGen) (retErr error) {
 	db.installDurableRootSelectionV1(selected)
 	db.meta.UserRootPageID = current.PageID
 	db.durableRoot.primary = runtime
+	db.captureRecoveredRemoteDurableClosure(idx, selected)
 	for i, image := range images {
 		if image != nil {
 			runtime.capsuleCharges[i] = imageCharge

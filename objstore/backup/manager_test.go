@@ -2709,3 +2709,172 @@ func TestManager_FailedLockedStageCleanupLogsReleasesLockAndSweeps(t *testing.T)
 		}
 	}
 }
+
+func TestManager_LiveEncryptedTargetWithEncryptionKeyRing(t *testing.T) {
+	ctx := context.Background()
+	goodKey := bytes.Repeat([]byte{0x42}, 32)
+	wrongKey := bytes.Repeat([]byte{0x99}, 32)
+	goodKR, err := treedb.NewSingleKeyRing(1, goodKey)
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing(good): %v", err)
+	}
+	wrongKR, err := treedb.NewSingleKeyRing(1, wrongKey)
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing(wrong): %v", err)
+	}
+
+	encDir := filepath.Join(t.TempDir(), "enc-db")
+	encOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
+	encOpts.EncryptionKeyRing = goodKR
+	encOpts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(encOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open(encrypted): %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	wantVal := bytes.Repeat([]byte("backup-encrypted-secret-"), 24)
+	if err := d.SetSync([]byte("enc-k1"), wantVal); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	t.Run("valid_keyring_publishes_cleanly_without_lock", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		mgr, err := NewManager(Options{
+			Backend:     mem,
+			BasePrefix:  "encok",
+			StagingRoot: t.TempDir(),
+			TargetsFn: func() []Target {
+				return []Target{{
+					Name:              "enc",
+					Prefix:            "enc",
+					LocalDir:          encDir,
+					LiveDB:            d,
+					EncryptionKeyRing: goodKR,
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		sum, err := mgr.RunOnce(ctx, "")
+		if err != nil || sum.TargetsOK != 1 {
+			t.Fatalf("RunOnce(valid EncryptionKeyRing): sum=%+v err=%v", sum, err)
+		}
+
+		restoreDir := t.TempDir()
+		if _, _, err := objstore.RestoreSnapshot(ctx, mem, "encok/enc", restoreDir); err != nil {
+			t.Fatalf("RestoreSnapshot: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(restoreDir, "LOCK")); !os.IsNotExist(err) {
+			t.Fatalf("expected zero LOCK file in restored encrypted snapshot, stat err=%v", err)
+		}
+		roOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, restoreDir)
+		roOpts.ReadOnly = true
+		roOpts.EncryptionKeyRing = goodKR
+		ro, err := treedb.Open(roOpts)
+		if err != nil {
+			t.Fatalf("open restored encrypted snapshot: %v", err)
+		}
+		defer func() { _ = ro.Close() }()
+		got, err := ro.Get([]byte("enc-k1"))
+		if err != nil {
+			t.Fatalf("Get restored key: %v", err)
+		}
+		if !bytes.Equal(got, wantVal) {
+			t.Fatalf("restored value mismatch: got %d bytes, want %d bytes", len(got), len(wantVal))
+		}
+	})
+
+	t.Run("wrong_keyring_fails_closed_and_uploads_nothing", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		mgr, err := NewManager(Options{
+			Backend:     mem,
+			BasePrefix:  "encbad",
+			StagingRoot: t.TempDir(),
+			TargetsFn: func() []Target {
+				return []Target{{
+					Name:              "enc",
+					Prefix:            "enc",
+					LocalDir:          encDir,
+					LiveDB:            d,
+					EncryptionKeyRing: wrongKR,
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		sum, err := mgr.RunOnce(ctx, "")
+		if err != nil {
+			t.Fatalf("RunOnce run-level err: %v", err)
+		}
+		if sum.TargetsFailed != 1 || sum.TargetsOK != 0 {
+			t.Fatalf("expected target failure with wrong keyring, got %+v", sum)
+		}
+		page, err := mem.List(ctx, "", "", 0)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(page.Objects) != 0 {
+			t.Fatalf("expected 0 uploaded objects on wrong EncryptionKeyRing, got %v", page.Objects)
+		}
+	})
+
+	t.Run("keyring_without_live_db_or_with_custom_stagedir_fails_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			target Target
+		}{
+			{
+				name: "no_live_db",
+				target: Target{
+					Name:              "enc",
+					Prefix:            "enc",
+					LocalDir:          encDir,
+					EncryptionKeyRing: goodKR,
+				},
+			},
+			{
+				name: "custom_stagedir",
+				target: Target{
+					Name:              "enc",
+					Prefix:            "enc",
+					LocalDir:          encDir,
+					LiveDB:            d,
+					EncryptionKeyRing: goodKR,
+					StageDir: func(context.Context) (string, func(), error) {
+						return encDir, nil, nil
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mem := objstore.NewMemoryBackend()
+				mgr, err := NewManager(Options{
+					Backend:    mem,
+					BasePrefix: "encunsupported",
+					TargetsFn: func() []Target {
+						return []Target{tc.target}
+					},
+				})
+				if err != nil {
+					t.Fatalf("NewManager: %v", err)
+				}
+				sum, err := mgr.RunOnce(ctx, "")
+				if err != nil {
+					t.Fatalf("RunOnce run-level err: %v", err)
+				}
+				if sum.TargetsFailed != 1 || !strings.Contains(sum.Results[0].LastError, errors.ErrUnsupported.Error()) {
+					t.Fatalf("expected fail-closed ErrUnsupported, got %+v", sum)
+				}
+				page, err := mem.List(ctx, "", "", 0)
+				if err != nil {
+					t.Fatalf("List: %v", err)
+				}
+				if len(page.Objects) != 0 {
+					t.Fatalf("expected 0 uploaded objects, got %v", page.Objects)
+				}
+			})
+		}
+	})
+}

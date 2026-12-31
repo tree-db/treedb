@@ -3,6 +3,7 @@ package objstore
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -3569,4 +3570,319 @@ func TestStageSnapshot_LocklessRollbackFailureReturnsRetryCleanup(t *testing.T) 
 	if _, statErr := os.Lstat(leftoverStageDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected leftover stage dir %q removed on retry, statErr=%v", leftoverStageDir, statErr)
 	}
+}
+
+func TestStageSnapshot_EncryptionKeyRing(t *testing.T) {
+	ctx := context.Background()
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var goodKey, wrongKey [crypto.AES256KeySize]byte
+	for i := range goodKey {
+		goodKey[i] = byte(0x31 ^ i)
+		wrongKey[i] = byte(0x9a ^ i)
+	}
+	goodKR, err := crypto.NewSingleKeyRing(1, goodKey[:])
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing(good): %v", err)
+	}
+	wrongKR, err := crypto.NewSingleKeyRing(1, wrongKey[:])
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing(wrong): %v", err)
+	}
+	otherIDKR, err := crypto.NewSingleKeyRing(2, wrongKey[:])
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing(otherID): %v", err)
+	}
+
+	openEncryptedStageAndCheck := func(t *testing.T, stageDir string, wantKey, wantVal []byte) {
+		t.Helper()
+		if _, err := os.Lstat(filepath.Join(stageDir, snapshotStageLockFileName)); !os.IsNotExist(err) {
+			t.Fatalf("expected no LOCK file left in stageDir %q, stat err=%v", stageDir, err)
+		}
+		roOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, stageDir)
+		roOpts.ReadOnly = true
+		roOpts.EncryptionKeyRing = goodKR
+		ro, openErr := treedb.Open(roOpts)
+		if openErr != nil {
+			t.Fatalf("open staged encrypted copy: %v", openErr)
+		}
+		defer func() { _ = ro.Close() }()
+		got, getErr := ro.Get(wantKey)
+		if getErr != nil {
+			t.Fatalf("Get(%q): %v", wantKey, getErr)
+		}
+		if !bytes.Equal(got, wantVal) {
+			t.Fatalf("decrypted value mismatch: got %d bytes, want %d bytes", len(got), len(wantVal))
+		}
+	}
+
+	t.Run("live_encrypted_store", func(t *testing.T) {
+		encDir := filepath.Join(t.TempDir(), "live-enc")
+		encOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
+		encOpts.EncryptionKeyRing = goodKR
+		encOpts.ValueLog.PointerThreshold = 64
+		d, err := treedb.Open(encOpts)
+		if err != nil {
+			t.Fatalf("treedb.Open(encrypted): %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		wantVal := bytes.Repeat([]byte("enc-live-secret-"), 24)
+		if err := d.SetSync([]byte("k1"), wantVal); err != nil {
+			t.Fatalf("SetSync: %v", err)
+		}
+
+		// Valid keyring succeeds with no LOCK left behind and readable staged copy.
+		okDir, okCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+			StagingRoot:       stagingRoot,
+			LiveDB:            d,
+			EncryptionKeyRing: goodKR,
+		})
+		if err != nil {
+			t.Fatalf("StageSnapshotDir(valid EncryptionKeyRing): %v", err)
+		}
+		openEncryptedStageAndCheck(t, okDir, []byte("k1"), wantVal)
+		okCleanup()
+
+		// Wrong keyring (both AEAD mismatch and missing key ID) fails closed on
+		// attempt 1 without retrying across maxLiveSnapshotStageAttempts.
+		for _, tc := range []struct {
+			name string
+			kr   EncryptionKeyRing
+		}{
+			{name: "wrong_key_material", kr: wrongKR},
+			{name: "wrong_key_id", kr: otherIDKR},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				attempts := 0
+				origHook := liveSnapshotStageAttemptHook
+				liveSnapshotStageAttemptHook = func(int) func() {
+					attempts++
+					return nil
+				}
+				defer func() { liveSnapshotStageAttemptHook = origHook }()
+
+				badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+					StagingRoot:       stagingRoot,
+					LiveDB:            d,
+					EncryptionKeyRing: tc.kr,
+				})
+				if err == nil {
+					badCleanup()
+					t.Fatalf("expected failure with %s, got dir=%q", tc.name, badDir)
+				}
+				if attempts != 1 {
+					t.Fatalf("expected permanent encryption error to stop on attempt 1, got attempts=%d (err=%v)", attempts, err)
+				}
+			})
+		}
+
+		// File-backed keyring returning os.ErrNotExist (*os.PathError) must be
+		// treated as a permanent error (attempt count == 1, preserving os.ErrNotExist).
+		t.Run("enoent_from_keyring_not_retried", func(t *testing.T) {
+			attempts := 0
+			origHook := liveSnapshotStageAttemptHook
+			liveSnapshotStageAttemptHook = func(int) func() {
+				attempts++
+				return nil
+			}
+			defer func() { liveSnapshotStageAttemptHook = origHook }()
+
+			enoentKR := enoentTestKeyRing{
+				active: goodKR,
+				err:    &os.PathError{Op: "open", Path: "/nonexistent/key", Err: os.ErrNotExist},
+			}
+			badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+				StagingRoot:       stagingRoot,
+				LiveDB:            d,
+				EncryptionKeyRing: enoentKR,
+			})
+			if err == nil {
+				badCleanup()
+				t.Fatalf("expected failure with enoentTestKeyRing, got dir=%q", badDir)
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected error matching os.ErrNotExist, got %v", err)
+			}
+			if attempts != 1 {
+				t.Fatalf("expected keyring os.ErrNotExist to stop on attempt 1, got attempts=%d (err=%v)", attempts, err)
+			}
+		})
+
+		// Nil keyring without VerifySnapshot still fails closed with crypto.ErrMissingKeyRing.
+		if badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB:      d,
+		}); err == nil {
+			badCleanup()
+			t.Fatalf("expected nil keyring to fail closed, got dir=%q", badDir)
+		} else if !errors.Is(err, crypto.ErrMissingKeyRing) {
+			t.Fatalf("expected crypto.ErrMissingKeyRing, got %v", err)
+		}
+	})
+
+	t.Run("private_closed_encrypted_store", func(t *testing.T) {
+		for _, removeLock := range []bool{false, true} {
+			subName := "with_lock"
+			if removeLock {
+				subName = "without_lock"
+			}
+			t.Run(subName, func(t *testing.T) {
+				encDir := filepath.Join(t.TempDir(), "closed-enc-"+subName)
+				encOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
+				encOpts.EncryptionKeyRing = goodKR
+				encOpts.ValueLog.PointerThreshold = 64
+				d, err := treedb.Open(encOpts)
+				if err != nil {
+					t.Fatalf("treedb.Open: %v", err)
+				}
+				wantVal := bytes.Repeat([]byte("closed-enc-secret-"), 24)
+				if err := d.SetSync([]byte("k2"), wantVal); err != nil {
+					_ = d.Close()
+					t.Fatalf("SetSync: %v", err)
+				}
+				if err := d.Checkpoint(); err != nil {
+					_ = d.Close()
+					t.Fatalf("Checkpoint: %v", err)
+				}
+				if err := d.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				if removeLock {
+					_ = os.Remove(filepath.Join(encDir, snapshotStageLockFileName))
+					_ = os.RemoveAll(filepath.Join(encDir, "wal"))
+				}
+
+				okDir, okCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+					StagingRoot:       stagingRoot,
+					PrivateClosed:     true,
+					EncryptionKeyRing: goodKR,
+				})
+				if err != nil {
+					t.Fatalf("StageSnapshotDir(PrivateClosed valid keyring): %v", err)
+				}
+				openEncryptedStageAndCheck(t, okDir, []byte("k2"), wantVal)
+				okCleanup()
+
+				if badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+					StagingRoot:       stagingRoot,
+					PrivateClosed:     true,
+					EncryptionKeyRing: wrongKR,
+				}); err == nil {
+					badCleanup()
+					t.Fatalf("expected PrivateClosed wrong keyring to fail closed, got dir=%q", badDir)
+				}
+			})
+		}
+	})
+
+	t.Run("both_keyring_and_verify_snapshot_runs_keyed_first_and_lock_free", func(t *testing.T) {
+		encDir := filepath.Join(t.TempDir(), "both-enc")
+		encOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
+		encOpts.EncryptionKeyRing = goodKR
+		encOpts.ValueLog.PointerThreshold = 64
+		d, err := treedb.Open(encOpts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		if err := d.SetSync([]byte("k3"), bytes.Repeat([]byte("both-"), 32)); err != nil {
+			t.Fatalf("SetSync: %v", err)
+		}
+
+		// Wrong keyring must fail in keyed PrepareSnapshot BEFORE VerifySnapshot runs.
+		verifyCalls := 0
+		if badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+			StagingRoot:       stagingRoot,
+			LiveDB:            d,
+			EncryptionKeyRing: wrongKR,
+			VerifySnapshot: func(context.Context, string) error {
+				verifyCalls++
+				return nil
+			},
+		}); err == nil {
+			badCleanup()
+			t.Fatalf("expected wrong keyring to fail before VerifySnapshot, got dir=%q", badDir)
+		}
+		if verifyCalls != 0 {
+			t.Fatalf("expected VerifySnapshot NOT called when keyed verification failed, got %d calls", verifyCalls)
+		}
+
+		// Valid keyring runs keyed PrepareSnapshot first, removes temporary LOCK,
+		// and then invokes VerifySnapshot on the lock-free stageDir.
+		sawLockInCallback := false
+		okDir, okCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+			StagingRoot:       stagingRoot,
+			LiveDB:            d,
+			EncryptionKeyRing: goodKR,
+			VerifySnapshot: func(_ context.Context, stageDir string) error {
+				verifyCalls++
+				if _, statErr := os.Lstat(filepath.Join(stageDir, snapshotStageLockFileName)); !os.IsNotExist(statErr) {
+					sawLockInCallback = true
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("StageSnapshotDir(both valid keyring + VerifySnapshot): %v", err)
+		}
+		defer okCleanup()
+		if verifyCalls != 1 {
+			t.Fatalf("expected VerifySnapshot called once, got %d", verifyCalls)
+		}
+		if sawLockInCallback {
+			t.Fatalf("expected temporary LOCK removed before VerifySnapshot callback ran")
+		}
+		if _, err := os.Lstat(filepath.Join(okDir, snapshotStageLockFileName)); !os.IsNotExist(err) {
+			t.Fatalf("expected no LOCK file in %q after completion, err=%v", okDir, err)
+		}
+	})
+
+	t.Run("closed_non_private_with_keyring_fails_closed", func(t *testing.T) {
+		encDir := filepath.Join(t.TempDir(), "closed-nonprivate-enc")
+		encOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
+		encOpts.EncryptionKeyRing = goodKR
+		d, err := treedb.Open(encOpts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		if err := d.SetSync([]byte("k4"), []byte("v4")); err != nil {
+			_ = d.Close()
+			t.Fatalf("SetSync: %v", err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			_ = d.Close()
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+			StagingRoot:       stagingRoot,
+			EncryptionKeyRing: goodKR,
+		})
+		if err == nil {
+			badCleanup()
+			t.Fatalf("expected closed non-PrivateClosed staging with EncryptionKeyRing to fail closed, got dir=%q", badDir)
+		}
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("expected errors.ErrUnsupported, got %v", err)
+		}
+	})
+}
+
+type enoentTestKeyRing struct {
+	active EncryptionKeyRing
+	err    error
+}
+
+func (k enoentTestKeyRing) ActiveKey() (uint32, cipher.AEAD) {
+	return k.active.ActiveKey()
+}
+
+func (k enoentTestKeyRing) KeyByID(uint32) (cipher.AEAD, error) {
+	return nil, k.err
 }

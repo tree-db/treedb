@@ -43,8 +43,8 @@ func w29AssertNoInFlightLeaks(t *testing.T, m *CollectionManager, wantInFlightCo
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		inFlightLen := len(s.inFlight)
-		rebaseLen := len(s.inFlightRebase)
+		inFlightLen := s.inFlight.len()
+		rebaseLen := s.inFlightRebase.len()
 		s.mu.Unlock()
 		if inFlightLen != 0 || rebaseLen != 0 {
 			t.Fatalf("shard %d leaked in-flight entries: inFlight=%d inFlightRebase=%d", i, inFlightLen, rebaseLen)
@@ -55,13 +55,12 @@ func w29AssertNoInFlightLeaks(t *testing.T, m *CollectionManager, wantInFlightCo
 func w29WaitForShardInFlightAbsent(t *testing.T, m *CollectionManager, colName, docKey string, timeout time.Duration) {
 	t.Helper()
 	cs := getTxnCommitState(m)
-	k := txnKeyID{collection: colName, docID: docKey}
 	s := &cs.shards[txnKeyShardIndex(colName, docKey)]
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		s.mu.Lock()
-		_, inF := s.inFlight[k]
-		_, inR := s.inFlightRebase[k]
+		inF := s.inFlight.get(colName, docKey) != nil
+		inR := s.inFlightRebase.get(colName, docKey) != nil
 		s.mu.Unlock()
 		if !inF && !inR {
 			return
@@ -668,13 +667,13 @@ func TestShardConvoyW29_Step3BatchedRecheckRefsAndVersion(t *testing.T) {
 		bumpOtherKey(t, mgr, 30)
 
 		cs := getTxnCommitState(mgr)
-		bk := txnKeyID{collection: colName, docID: kB}
 		sB := &cs.shards[txnKeyShardIndex(colName, kB)]
 		simulatedRefAdded := false
 		tx.setBeforeNativeBegin(func() {
 			sB.mu.Lock()
-			if entry := sB.inFlightRebase[bk]; entry != nil {
+			if entry := sB.inFlightRebase.get(colName, kB); entry != nil {
 				entry.refs++
+				sB.bumpChangeSeqLocked()
 				simulatedRefAdded = true
 			}
 			sB.mu.Unlock()
@@ -687,14 +686,7 @@ func TestShardConvoyW29_Step3BatchedRecheckRefsAndVersion(t *testing.T) {
 		if simulatedRefAdded {
 			var toRelease *txnRebaseInFlightEntry
 			sB.mu.Lock()
-			if entry := sB.inFlightRebase[bk]; entry != nil {
-				entry.refs--
-				if entry.refs <= 0 {
-					delete(sB.inFlightRebase, bk)
-					entry.slot.close()
-					toRelease = entry
-				}
-			}
+			toRelease = sB.inFlightRebase.decOrDelete(colName, kB)
 			sB.mu.Unlock()
 			if toRelease != nil {
 				releaseTxnRebaseInFlightEntry(toRelease)

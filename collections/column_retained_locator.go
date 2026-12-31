@@ -1,0 +1,1252 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"sort"
+	"sync"
+
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
+	"treedb.dev/internal/typedcolumn"
+)
+
+const (
+	typedColumnAdapterRetainedLocatorColumn = "__treedb_retained_locator"
+
+	// semanticStreamPackedLocatorRowBits encodes rowInBlock in the low 11 bits
+	// (1 << 11 == 2048 == columnRetainedSemanticStreamV1BlockRows) and blockID in
+	// bits 11..62 (52 bits, strictly positive, keeping int64 bitcast >= 0 so
+	// typedcolumn's signed int64 delta/FOR/PCO encoders see strictly increasing
+	// non-negative values on append-order ingest).
+	semanticStreamPackedLocatorRowBits    = 11
+	semanticStreamPackedLocatorRowMask    = (uint64(1) << semanticStreamPackedLocatorRowBits) - 1
+	semanticStreamPackedLocatorMaxBlockID = (uint64(1) << (63 - semanticStreamPackedLocatorRowBits)) - 1
+
+	// semanticStreamPackedLocatorEmptyObject denotes an explicitly empty
+	// non-column residual object ({}), used by direct all-projected-declared
+	// columnar bulk commits (e.g. Parquet/CSV with zero undeclared fields) so
+	// no redundant semantic-stream block is written while 0 remains strictly
+	// reserved as an invalid/uninitialized sentinel.
+	semanticStreamPackedLocatorEmptyObject uint64 = 1
+
+	// globalSortSpillRetainedLocatorTag marks the optional trailing packed
+	// uint64 retained-locator section in GlobalSortMerge spill chunks. Absent
+	// (0 bytes emitted) whenever implicit retained locators are inactive.
+	globalSortSpillRetainedLocatorTag byte = 0xA5
+
+	defaultOmitPKRetainedBlockCacheBlocks = 64
+)
+
+func init() {
+	if 1<<semanticStreamPackedLocatorRowBits != columnRetainedSemanticStreamV1BlockRows {
+		panic("collections: semanticStreamPackedLocatorRowBits mismatch with columnRetainedSemanticStreamV1BlockRows")
+	}
+}
+
+// columnStoreUsesImplicitRetainedLocator reports whether typed column parts
+// (.tca) carry an implicit internal uint64 retained-payload locator column
+// (__treedb_retained_locator) mapping each physical row to its
+// (blockID, rowInBlock) position in retained/semantic-stream-v1.
+//
+// It is active ONLY when omit_primary_key_index = true AND
+// retained_payload = 'non-column' (semantic-stream-v1) with typed column parts.
+// It is strictly inactive (zero storage/CPU overhead) for retained_payload =
+// 'none', retained_payload = 'full', and standard primary-key-indexed tables.
+func columnStoreUsesImplicitRetainedLocator(cfg ColumnStoreConfig) bool {
+	return cfg.Enabled &&
+		cfg.OmitPrimaryKeyIndex &&
+		cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
+		columnRetainedPayloadEffectiveEncoding(&cfg) == ColumnRetainedPayloadEncodingSemanticStreamV1 &&
+		columnStoreHasTypedColumnPartOwners(cfg)
+}
+
+func columnStoreMetaUsesImplicitRetainedLocator(meta CollectionMeta) bool {
+	if meta.Options.ColumnStore == nil {
+		return false
+	}
+	return columnStoreUsesImplicitRetainedLocator(*meta.Options.ColumnStore)
+}
+
+func packSemanticStreamV2Locator(blockID, row uint64) (uint64, error) {
+	if blockID == 0 || blockID > semanticStreamPackedLocatorMaxBlockID {
+		return 0, fmt.Errorf("collections: semantic-stream retained locator block_id=%d outside valid range [1,%d]", blockID, semanticStreamPackedLocatorMaxBlockID)
+	}
+	if row >= columnRetainedSemanticStreamV1BlockRows {
+		return 0, fmt.Errorf("collections: semantic-stream retained locator row=%d outside valid range [0,%d)", row, columnRetainedSemanticStreamV1BlockRows)
+	}
+	return (blockID << semanticStreamPackedLocatorRowBits) | row, nil
+}
+
+func unpackSemanticStreamV2Locator(packed uint64) (uint64, uint64, error) {
+	if packed == 0 {
+		return 0, 0, errors.New("collections: missing or zero packed semantic-stream retained locator")
+	}
+	if packed == semanticStreamPackedLocatorEmptyObject {
+		return 0, 0, nil
+	}
+	if packed>>63 != 0 {
+		return 0, 0, fmt.Errorf("collections: invalid packed semantic-stream retained locator %#x (sign bit set)", packed)
+	}
+	blockID := packed >> semanticStreamPackedLocatorRowBits
+	row := packed & semanticStreamPackedLocatorRowMask
+	if blockID == 0 || blockID > semanticStreamPackedLocatorMaxBlockID {
+		return 0, 0, fmt.Errorf("collections: invalid packed semantic-stream retained locator block_id=%d", blockID)
+	}
+	return blockID, row, nil
+}
+
+func packSemanticStreamV2LocatorFromRaw(raw []byte) (uint64, error) {
+	blockKey, row, ok, err := parseColumnRetainedSemanticStreamV1Locator(raw)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, errors.New("collections: retained payload is not a semantic-stream locator")
+	}
+	if len(blockKey) != columnRetainedSemanticStreamV2BlockKeySize {
+		return 0, fmt.Errorf("collections: implicit retained locator requires compact 8-byte semantic-stream v2 block key, got %d bytes", len(blockKey))
+	}
+	blockID := binary.BigEndian.Uint64(blockKey)
+	return packSemanticStreamV2Locator(blockID, row)
+}
+
+func columnRetainedSemanticStreamV2BlockKey(blockID uint64) [columnRetainedSemanticStreamV2BlockKeySize]byte {
+	var key [columnRetainedSemanticStreamV2BlockKeySize]byte
+	binary.BigEndian.PutUint64(key[:], blockID)
+	return key
+}
+
+func typedColumnAdapterRetainedLocatorDefinition(opts typedColumnAdapterOptions) typedcolumn.ColumnDefinition {
+	compression := typedcolumn.CompressionNone
+	compressionSet := true
+	if opts.AutoCodec {
+		compressionSet = false
+	} else if opts.DefaultCompressionSet {
+		compression = opts.DefaultCompression
+	}
+	return typedcolumn.ColumnDefinition{
+		Name:           typedColumnAdapterRetainedLocatorColumn,
+		Type:           typedcolumn.ColumnTypeInt64,
+		Encoding:       typedcolumn.EncodingDeltaVarint,
+		Compression:    compression,
+		CompressionSet: compressionSet,
+		StatsDisabled:  true,
+	}
+}
+
+func validateTypedColumnProductionRetainedLocatorColumnLayout(column typedcolumn.ColumnPartColumn) error {
+	if column.Definition.Name != typedColumnAdapterRetainedLocatorColumn || column.Definition.Type != typedcolumn.ColumnTypeInt64 {
+		return fmt.Errorf("%w: retained-locator column %q type=%s want type=%s", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Type, typedcolumn.ColumnTypeInt64)
+	}
+	if !isTypedColumnAutoInt64Encoding(column.Definition.Encoding) {
+		return fmt.Errorf("%w: retained-locator column %q encoding=%s is unsupported", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Encoding)
+	}
+	return validateTypedColumnProductionBlocks(typedColumnAdapterRetainedLocatorColumn, "", column.Definition.Encoding, column.Definition.Compression, false, column.Blocks)
+}
+
+// semanticStreamRetainedBlockReader caches decompressed raw crss1blk blocks
+// keyed by uint64 blockID so locator-based scans decompress each block at most
+// once per cache residency while decoding only the individual rows visited.
+type semanticStreamRetainedBlockReader struct {
+	snap       *backenddb.Snapshot
+	catalog    *collectionCatalog
+	streamRoot string
+
+	nativeRead      *NativeJSONRead
+	nativeDomain    nativeDomainRead
+	hasNativeDomain bool
+	nativeBuf       []byte
+
+	maxBlocks int
+	blocks    map[uint64][]byte
+	order     []uint64
+}
+
+func newSemanticStreamRetainedBlockReader(snap *backenddb.Snapshot, catalog *collectionCatalog, maxBlocks int) *semanticStreamRetainedBlockReader {
+	if maxBlocks <= 0 {
+		maxBlocks = defaultOmitPKRetainedBlockCacheBlocks
+	}
+	return &semanticStreamRetainedBlockReader{
+		snap:       snap,
+		catalog:    catalog,
+		streamRoot: collectionRetainedSemanticStreamRootName(catalog.meta.Name),
+		maxBlocks:  maxBlocks,
+		blocks:     make(map[uint64][]byte, maxBlocks),
+		order:      make([]uint64, 0, maxBlocks),
+	}
+}
+
+func newNativeSemanticStreamRetainedBlockReader(read *NativeJSONRead, maxBlocks int) (*semanticStreamRetainedBlockReader, error) {
+	if maxBlocks <= 0 {
+		maxBlocks = defaultOmitPKRetainedBlockCacheBlocks
+	}
+	source, ok := read.collection.domains.Get("retained/semantic-stream-v1")
+	if !ok {
+		return nil, errors.New("collections: native semantic-stream-v1 domain missing")
+	}
+	domain, err := newNativeDomainRead(source, read.capture.Snapshot())
+	if err != nil {
+		return nil, err
+	}
+	return &semanticStreamRetainedBlockReader{
+		nativeRead:      read,
+		nativeDomain:    domain,
+		hasNativeDomain: true,
+		maxBlocks:       maxBlocks,
+		blocks:          make(map[uint64][]byte, maxBlocks),
+		order:           make([]uint64, 0, maxBlocks),
+	}, nil
+}
+
+func (r *semanticStreamRetainedBlockReader) close() {
+	if r == nil {
+		return
+	}
+	r.hasNativeDomain = false
+	r.nativeDomain = nativeDomainRead{}
+	clear(r.blocks)
+	r.order = nil
+}
+
+func (r *semanticStreamRetainedBlockReader) rawBlock(blockID uint64) ([]byte, error) {
+	if raw, ok := r.blocks[blockID]; ok {
+		return raw, nil
+	}
+	key := columnRetainedSemanticStreamV2BlockKey(blockID)
+	var stored []byte
+	if r.hasNativeDomain {
+		scratch, err := r.nativeRead.physicalScratch()
+		if err != nil {
+			return nil, err
+		}
+		entry, err := r.nativeDomain.getEntry(key[:], scratch, r.nativeRead.readLeaf)
+		if err != nil {
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				return nil, fmt.Errorf("collections: semantic-stream-v1 retained block %d missing", blockID)
+			}
+			return nil, err
+		}
+		if entry.Flags&node.FlagTombstone != 0 {
+			return nil, fmt.Errorf("collections: semantic-stream-v1 retained block %d deleted", blockID)
+		}
+		stored = entry.Value
+		if entry.Flags&node.FlagPointer != 0 {
+			var lease *memtable.COWExternalLease
+			val, err := r.nativeRead.readValue(entry.ValuePtr, func(n uint64) error {
+				if r.nativeRead.capture == nil || r.nativeRead.capture.NativeAllocator() == nil {
+					return nil
+				}
+				var admitErr error
+				lease, admitErr = r.nativeRead.capture.NativeAllocator().AdmitNativeBytes(n)
+				return admitErr
+			})
+			if lease != nil {
+				defer lease.Close()
+			}
+			if err != nil {
+				return nil, err
+			}
+			stored = val
+		}
+	} else {
+		block, found, err := collectionGetAppendAtCatalogRoot(r.snap, r.catalog, r.streamRoot, key[:], nil)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("collections: semantic-stream-v1 retained block %d missing", blockID)
+		}
+		stored = block
+	}
+	raw, err := decodeColumnRetainedSemanticStreamV1StoredBlock(stored)
+	if err != nil {
+		return nil, err
+	}
+	// Ensure cached raw block owns its backing slice independent of reader/pointer scratch.
+	owned := bytes.Clone(raw)
+	if r.maxBlocks > 0 {
+		if _, exists := r.blocks[blockID]; !exists {
+			r.order = append(r.order, blockID)
+		}
+		r.blocks[blockID] = owned
+		for len(r.order) > r.maxBlocks {
+			evict := r.order[0]
+			copy(r.order, r.order[1:])
+			r.order = r.order[:len(r.order)-1]
+			delete(r.blocks, evict)
+		}
+	}
+	return owned, nil
+}
+
+func (r *semanticStreamRetainedBlockReader) decodeRowObject(packed uint64) (map[string]any, error) {
+	if packed == semanticStreamPackedLocatorEmptyObject {
+		return make(map[string]any), nil
+	}
+	blockID, row, err := unpackSemanticStreamV2Locator(packed)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := r.rawBlock(blockID)
+	if err != nil {
+		return nil, err
+	}
+	return decodeColumnRetainedSemanticStreamV1BlockRowObject(raw, row)
+}
+
+type omitPKRetainedGenerationSpec struct {
+	generation uint64
+	typedRef   ColumnAssetRef
+	hasTyped   bool
+	rowRef     ColumnAssetRef
+	hasRow     bool
+	rows       int
+}
+
+func collectOmitPKRetainedGenerations(records []columnManifestRecord) ([]omitPKRetainedGenerationSpec, error) {
+	byGen := make(map[uint64]*omitPKRetainedGenerationSpec)
+	for _, rec := range records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			return nil, err
+		}
+		if part.PartRole == ColumnManifestPartRoleTombstone || part.PartRole == ColumnManifestPartRoleDelta {
+			return nil, fmt.Errorf("collections: unsupported mutation part role %q in omit_primary_key_index retained scan", part.PartRole)
+		}
+		gen := part.AssetRef.Generation
+		if gen == 0 {
+			continue
+		}
+		spec := byGen[gen]
+		if spec == nil {
+			spec = &omitPKRetainedGenerationSpec{generation: gen}
+			byGen[gen] = spec
+		}
+		switch part.AssetRef.Kind {
+		case ColumnAssetKindTCS1TypedColumnPart:
+			if part.AssetRef.PartID == typedColumnPartAssetPartID {
+				spec.typedRef = part.AssetRef
+				spec.hasTyped = true
+				if part.Rows > spec.rows {
+					spec.rows = part.Rows
+				}
+			}
+		case ColumnAssetKindTCS1PartImage:
+			spec.rowRef = part.AssetRef
+			spec.hasRow = true
+			if part.Rows > spec.rows {
+				spec.rows = part.Rows
+			}
+		}
+	}
+	gens := make([]omitPKRetainedGenerationSpec, 0, len(byGen))
+	for _, spec := range byGen {
+		if spec.rows == 0 {
+			continue
+		}
+		if !spec.hasTyped {
+			return nil, fmt.Errorf("collections: omit_primary_key_index generation %d missing typed_column_part", spec.generation)
+		}
+		gens = append(gens, *spec)
+	}
+	sort.Slice(gens, func(i, j int) bool { return gens[i].generation < gens[j].generation })
+	return gens, nil
+}
+
+type omitPKRetainedPartDecoded struct {
+	partBuf      globalSortTypedPartBuffer
+	rowIDs       [][]byte
+	rowAssetVals [][]columnDeclaredValue
+}
+
+func (p *omitPKRetainedPartDecoded) reset() {
+	p.partBuf.resetRefs()
+	p.rowIDs = nil
+	p.rowAssetVals = nil
+}
+
+func decodeOmitPKRetainedGeneration(
+	ctx context.Context,
+	collectionName string,
+	cfg ColumnStoreConfig,
+	typedFields []TypedStorageField,
+	typedDictModes map[string]typedColumnAdapterDictionaryMode,
+	rowAssetCols []ColumnStoreColumn,
+	spec omitPKRetainedGenerationSpec,
+	readCache *columnPhysicalAssetReadCache,
+	rawScratch []byte,
+	dst *omitPKRetainedPartDecoded,
+) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return rawScratch, err
+		}
+	}
+	dst.reset()
+	rawTyped, err := readCache.read(spec.typedRef, rawScratch)
+	if err != nil {
+		return rawScratch, fmt.Errorf("collections: omit_primary_key_index read typed_column_part generation=%d: %w", spec.generation, err)
+	}
+	rawScratch = rawTyped
+	adapterPart, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
+		Fields:                 typedFields,
+		SchemaVersion:          uint32(cfg.SchemaHash),
+		DictionaryModes:        typedDictModes,
+		IncludeRetainedLocator: true,
+	}, rawTyped)
+	if err != nil {
+		return rawScratch, fmt.Errorf("collections: omit_primary_key_index decode typed_column_part generation=%d: %w", spec.generation, err)
+	}
+	if err := dst.partBuf.decodeFromPart(adapterPart); err != nil {
+		return rawScratch, fmt.Errorf("collections: omit_primary_key_index buffer typed_column_part generation=%d: %w", spec.generation, err)
+	}
+	if len(dst.partBuf.retainedLocators) != dst.partBuf.rows {
+		return rawScratch, fmt.Errorf("collections: omit_primary_key_index generation=%d missing implicit retained locators (%d/%d)", spec.generation, len(dst.partBuf.retainedLocators), dst.partBuf.rows)
+	}
+	if spec.hasRow {
+		rawRow, err := readCache.read(spec.rowRef, nil)
+		if err != nil {
+			return rawScratch, fmt.Errorf("collections: omit_primary_key_index read row asset generation=%d: %w", spec.generation, err)
+		}
+		if len(rowAssetCols) == 0 {
+			ids, err := decodeOmitPKRowAssetIDsOnly(ctx, collectionName, rawRow, spec.rowRef, cfg)
+			if err != nil {
+				return rawScratch, fmt.Errorf("collections: omit_primary_key_index decode row asset ids generation=%d: %w", spec.generation, err)
+			}
+			dst.rowIDs = ids
+		} else {
+			asset, err := decodeColumnPhysicalAsset(rawRow)
+			if err != nil {
+				return rawScratch, fmt.Errorf("collections: omit_primary_key_index decode row asset generation=%d: %w", spec.generation, err)
+			}
+			dst.rowIDs = make([][]byte, len(asset.Rows))
+			dst.rowAssetVals = make([][]columnDeclaredValue, len(asset.Rows))
+			for i, r := range asset.Rows {
+				dst.rowIDs[i] = r.ID
+				dst.rowAssetVals[i] = r.Values
+			}
+		}
+	} else if len(rowAssetCols) > 0 {
+		return rawScratch, fmt.Errorf("collections: omit_primary_key_index generation=%d missing row asset for %d row-asset columns", spec.generation, len(rowAssetCols))
+	}
+	return rawScratch, nil
+}
+
+func decodeOmitPKRowAssetIDsOnly(ctx context.Context, collectionName string, raw []byte, ref ColumnAssetRef, cfg ColumnStoreConfig) ([][]byte, error) {
+	view := columnPhysicalScanSnapshotView{CollectionName: collectionName, Config: columnStoreRowAssetConfig(cfg)}
+	meta, ok, err := parseColumnPhysicalAssetEncodedIDMeta(raw, ref, &view, ColumnPublishOperationInsert)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		ids := make([][]byte, meta.RowCount)
+		switch {
+		case meta.IsDenseIDRange:
+			arena := make([]byte, meta.RowCount*8)
+			for i := 0; i < meta.RowCount; i++ {
+				off := i * 8
+				binary.BigEndian.PutUint64(arena[off:off+8], meta.BaseID+uint64(i))
+				ids[i] = arena[off : off+8 : off+8]
+			}
+		case meta.IsFixedIDBlocksZSTD:
+			arena, err := decodeColumnPhysicalFixedIDBlocksIntoArena(ctx, raw, meta.FixedIDBlocks)
+			if err != nil {
+				return nil, err
+			}
+			w := meta.IDWidth
+			for i := 0; i < meta.RowCount; i++ {
+				off := i * w
+				ids[i] = arena[off : off+w : off+w]
+			}
+		default:
+			w := meta.IDWidth
+			arena := make([]byte, meta.RowCount*w)
+			copy(arena, meta.FixedIDBytes)
+			for i := 0; i < meta.RowCount; i++ {
+				off := i * w
+				ids[i] = arena[off : off+w : off+w]
+			}
+		}
+		return ids, nil
+	}
+	asset, err := decodeColumnPhysicalAsset(raw)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([][]byte, len(asset.Rows))
+	for i, r := range asset.Rows {
+		ids[i] = r.ID
+	}
+	return ids, nil
+}
+
+func buildOmitPKColumnRoutes(cfg ColumnStoreConfig, typedFields []TypedStorageField, rowAssetCols []ColumnStoreColumn) ([]insertOnlyColumnRoute, error) {
+	typedIdxByPath := make(map[string]int, len(typedFields))
+	for i, f := range typedFields {
+		typedIdxByPath[f.Path] = i
+	}
+	rowIdxByPath := make(map[string]int, len(rowAssetCols))
+	for i, col := range rowAssetCols {
+		rowIdxByPath[col.Path] = i
+	}
+	routes := make([]insertOnlyColumnRoute, len(cfg.Columns))
+	for i, col := range cfg.Columns {
+		if columnStoreColumnIsTypedColumnPart(col) {
+			idx, ok := typedIdxByPath[col.Path]
+			if !ok {
+				return nil, fmt.Errorf("collections: omit_primary_key_index missing typed column route for %q", col.Path)
+			}
+			routes[i] = insertOnlyColumnRoute{isTyped: true, srcIdx: idx}
+		} else {
+			idx, ok := rowIdxByPath[col.Path]
+			if !ok {
+				return nil, fmt.Errorf("collections: omit_primary_key_index missing row-asset column route for %q", col.Path)
+			}
+			routes[i] = insertOnlyColumnRoute{isTyped: false, srcIdx: idx}
+		}
+	}
+	return routes, nil
+}
+
+func reconstructOmitPKRowInto(
+	arena []byte,
+	cfg ColumnStoreConfig,
+	routes []insertOnlyColumnRoute,
+	decoded *omitPKRetainedPartDecoded,
+	partRow int,
+	blockReader *semanticStreamRetainedBlockReader,
+	valuesBuf []columnDeclaredValue,
+	fallbackIDBuf *[8]byte,
+) ([]byte, []byte, []byte, error) {
+	if partRow < 0 || partRow >= decoded.partBuf.rows {
+		return arena, nil, nil, fmt.Errorf("collections: omit_primary_key_index row %d outside part rows %d", partRow, decoded.partBuf.rows)
+	}
+	primaryID := decoded.partBuf.primaryIDs[partRow]
+	var id []byte
+	var rowVals []columnDeclaredValue
+	if len(decoded.rowIDs) > 0 {
+		if primaryID < 0 || int(primaryID) >= len(decoded.rowIDs) {
+			return arena, nil, nil, fmt.Errorf("collections: omit_primary_key_index primary_id=%d outside row asset rows=%d", primaryID, len(decoded.rowIDs))
+		}
+		id = decoded.rowIDs[int(primaryID)]
+		if len(decoded.rowAssetVals) > 0 {
+			rowVals = decoded.rowAssetVals[int(primaryID)]
+		}
+	}
+	locator := decoded.partBuf.retainedLocators[partRow]
+	if len(id) == 0 {
+		binary.BigEndian.PutUint64(fallbackIDBuf[:], locator)
+		id = fallbackIDBuf[:]
+	}
+	for i, route := range routes {
+		if route.isTyped {
+			if err := decoded.partBuf.writeValueAt(route.srcIdx, partRow, &valuesBuf[i]); err != nil {
+				return arena, nil, nil, err
+			}
+		} else {
+			if route.srcIdx >= len(rowVals) {
+				return arena, nil, nil, fmt.Errorf("collections: omit_primary_key_index row-asset value index %d outside %d", route.srcIdx, len(rowVals))
+			}
+			valuesBuf[i] = rowVals[route.srcIdx]
+		}
+	}
+	retainedObj, err := blockReader.decodeRowObject(locator)
+	if err != nil {
+		return arena, nil, nil, err
+	}
+	nextArena, doc, err := reconstructColumnJSONDocumentFromObjectProjectedIntoBounded(arena[:0], 0, cfg, retainedObj, valuesBuf, nil, nil, 0)
+	if err != nil {
+		return nextArena, nil, nil, err
+	}
+	return nextArena, id, doc, nil
+}
+
+// scanOmitPKRetainedDocumentsRange performs a lossless reconstructed document
+// scan over an append-only omit_primary_key_index = true,
+// retained_payload = 'non-column' (semantic-stream-v1) collection using the
+// implicit __treedb_retained_locator column in active .tca parts.
+//
+// Bounded primary-key range scans (opts.HasStart || opts.HasEnd) still fail
+// closed with ErrPrimaryKeyIndexOmitted because no primary-key B+Tree exists.
+func (c *Collection) scanOmitPKRetainedDocumentsRange(
+	ctx context.Context,
+	opts PrimaryKeyRangeScanOptions,
+	maxDocuments int,
+	fn func(BorrowedDocumentRecord) (bool, error),
+	allowRequiresRLS bool,
+) (bool, error) {
+	return c.scanOmitPKRetainedDocumentsRangeWithFlushState(ctx, opts, maxDocuments, fn, allowRequiresRLS, false, false)
+}
+
+func (c *Collection) scanOmitPKRetainedDocumentsRangeWithFlushState(
+	ctx context.Context,
+	opts PrimaryKeyRangeScanOptions,
+	maxDocuments int,
+	fn func(BorrowedDocumentRecord) (bool, error),
+	allowRequiresRLS bool,
+	admissionLocked bool,
+	vectorMutationLocked bool,
+) (bool, error) {
+	if opts.HasStart || opts.HasEnd {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
+	if c == nil {
+		return false, errCollectionNil
+	}
+	if maxDocuments <= 0 {
+		return false, errors.New("collections: max documents must be positive")
+	}
+	if fn == nil {
+		return false, errors.New("collections: scan callback is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if c.nativeJSON != nil {
+		return c.scanNativeOmitPKRetainedDocumentsRange(ctx, opts.Reverse, maxDocuments, fn, allowRequiresRLS)
+	}
+	if c.db == nil {
+		return false, errCollectionDBNil
+	}
+	var flushErr error
+	if vectorMutationLocked {
+		flushErr = c.flushBufferedWritesWithVectorMutationLocked()
+	} else if admissionLocked {
+		flushErr = c.flushBufferedWritesWithVectorAdmissionLocked()
+	} else {
+		flushErr = c.flushBufferedWrites()
+	}
+	if flushErr != nil {
+		return false, flushErr
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return false, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
+	if err != nil {
+		return false, err
+	}
+	if catalog == nil {
+		return false, errCollectionNotFound
+	}
+	if !allowRequiresRLS && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	if !columnStoreMetaUsesImplicitRetainedLocator(catalog.meta) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
+	cfg := *catalog.meta.Options.ColumnStore
+	if cfg.AssetManager == nil || cfg.AssetManager.Namespace == "" {
+		return false, errors.New("collections: omit_primary_key_index retained scan requires column asset manager metadata")
+	}
+	manifestRoot := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
+	if manifestRoot == 0 {
+		return false, nil
+	}
+	records, err := loadColumnManifestRecordsFromRoot(snap, manifestRoot)
+	if err != nil {
+		return false, err
+	}
+	gens, err := collectOmitPKRetainedGenerations(records)
+	if err != nil {
+		return false, err
+	}
+	if len(gens) == 0 {
+		return false, nil
+	}
+	if opts.Reverse {
+		for l, r := 0, len(gens)-1; l < r; l, r = l+1, r-1 {
+			gens[l], gens[r] = gens[r], gens[l]
+		}
+	}
+
+	typedFields := columnStoreTypedColumnPartFields(cfg)
+	typedDictModes := typedColumnValuesByCodeDictionaryModes(typedFields)
+	rowAssetCols := columnStoreRowAssetColumns(cfg)
+	routes, err := buildOmitPKColumnRoutes(cfg, typedFields, rowAssetCols)
+	if err != nil {
+		return false, err
+	}
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		return false, err
+	}
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
+	readCache.operationLocal = c.nativeOperationLocalReads
+	defer func() { _ = readCache.close() }()
+
+	blockReader := newSemanticStreamRetainedBlockReader(snap, catalog, defaultOmitPKRetainedBlockCacheBlocks)
+	defer blockReader.close()
+
+	var decoded omitPKRetainedPartDecoded
+	defer decoded.reset()
+	var rawScratch []byte
+	var arena []byte
+	var fallbackID [8]byte
+	valuesBuf := make([]columnDeclaredValue, len(cfg.Columns))
+
+	scanned := 0
+	for _, spec := range gens {
+		rawScratch, err = decodeOmitPKRetainedGeneration(ctx, catalog.meta.Name, cfg, typedFields, typedDictModes, rowAssetCols, spec, &readCache, rawScratch, &decoded)
+		if err != nil {
+			return false, err
+		}
+		n := decoded.partBuf.rows
+		for step := 0; step < n; step++ {
+			if step&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			if scanned >= maxDocuments {
+				return true, nil
+			}
+			partRow := step
+			if opts.Reverse {
+				partRow = n - 1 - step
+			}
+			var id, doc []byte
+			arena, id, doc, err = reconstructOmitPKRowInto(arena, cfg, routes, &decoded, partRow, blockReader, valuesBuf, &fallbackID)
+			if err != nil {
+				return false, err
+			}
+			scanned++
+			cont, cbErr := fn(BorrowedDocumentRecord{ID: id, Document: doc})
+			if cbErr != nil {
+				return false, cbErr
+			}
+			if !cont {
+				return false, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
+	ctx context.Context,
+	reverse bool,
+	maxDocuments int,
+	fn func(BorrowedDocumentRecord) (bool, error),
+	allowRequiresRLS bool,
+) (truncated bool, resultErr error) {
+	if c.nativeJSON == nil || c.nativeJSON.db == nil {
+		return false, backenddb.ErrClosed
+	}
+	read, err := c.nativeJSON.captureWithPrivateLeaseAndRLS(c.name, c.privateStagingLease, allowRequiresRLS)
+	if err != nil {
+		return false, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	if !columnStoreMetaUsesImplicitRetainedLocator(read.meta) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
+	cfg := *read.meta.Options.ColumnStore
+
+	// Collect in-memory unmaterialized typed deltas in oldest->newest order.
+	var memDeltas []*nativeTypedDelta
+	if primary, ok := read.collection.domains.Get("primary"); ok && primary != nil {
+		for d := primary.typed; d != nil; d = d.previous {
+			if len(d.rows) > 0 {
+				memDeltas = append(memDeltas, d)
+			}
+		}
+		for l, r := 0, len(memDeltas)-1; l < r; l, r = l+1, r-1 {
+			memDeltas[l], memDeltas[r] = memDeltas[r], memDeltas[l]
+		}
+	}
+
+	var gens []omitPKRetainedGenerationSpec
+	if manifest, ok := read.collection.domains.Get("column/manifest"); ok && manifest != nil && manifest.baseRoot != 0 {
+		records, err := loadColumnManifestRecordsFromRoot(read.capture.Snapshot(), manifest.baseRoot)
+		if err != nil {
+			return false, err
+		}
+		gens, err = collectOmitPKRetainedGenerations(records)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	scanned := 0
+	emitMemDeltas := func() (done bool, trunc bool, err error) {
+		var arena []byte
+		deltaCount := len(memDeltas)
+		for di := 0; di < deltaCount; di++ {
+			d := memDeltas[di]
+			if reverse {
+				d = memDeltas[deltaCount-1-di]
+			}
+			n := len(d.rows)
+			for step := 0; step < n; step++ {
+				if step&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, false, err
+					}
+				}
+				if scanned >= maxDocuments {
+					return true, true, nil
+				}
+				idx := step
+				if reverse {
+					idx = n - 1 - step
+				}
+				var retained []byte
+				if idx < len(d.retained) {
+					retained = d.retained[idx]
+				}
+				var doc []byte
+				arena, doc, err = reconstructColumnJSONDocumentProjectedInto(arena[:0], cfg, retained, d.rows[idx].Values, nil, nil)
+				if err != nil {
+					return true, false, err
+				}
+				scanned++
+				cont, cbErr := fn(BorrowedDocumentRecord{ID: d.rows[idx].ID, Document: doc})
+				if cbErr != nil {
+					return true, false, cbErr
+				}
+				if !cont {
+					return true, false, nil
+				}
+			}
+		}
+		return false, false, nil
+	}
+
+	emitPersisted := func() (done bool, trunc bool, err error) {
+		if len(gens) == 0 {
+			return false, false, nil
+		}
+		if cfg.AssetManager == nil || cfg.AssetManager.Namespace == "" {
+			return true, false, errors.New("collections: omit_primary_key_index retained scan requires column asset manager metadata")
+		}
+		typedFields := columnStoreTypedColumnPartFields(cfg)
+		typedDictModes := typedColumnValuesByCodeDictionaryModes(typedFields)
+		rowAssetCols := columnStoreRowAssetColumns(cfg)
+		routes, err := buildOmitPKColumnRoutes(cfg, typedFields, rowAssetCols)
+		if err != nil {
+			return true, false, err
+		}
+		readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.nativeJSON.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+		if err != nil {
+			return true, false, err
+		}
+		readCache.setCipherBound(resolveHandleColumnAssetCipher(c.nativeJSON.db))
+		readCache.operationLocal = true
+		defer func() { _ = readCache.close() }()
+
+		blockReader, err := newNativeSemanticStreamRetainedBlockReader(read, defaultOmitPKRetainedBlockCacheBlocks)
+		if err != nil {
+			return true, false, err
+		}
+		defer blockReader.close()
+
+		var decoded omitPKRetainedPartDecoded
+		defer decoded.reset()
+		var rawScratch []byte
+		var arena []byte
+		var fallbackID [8]byte
+		valuesBuf := make([]columnDeclaredValue, len(cfg.Columns))
+
+		genCount := len(gens)
+		for gi := 0; gi < genCount; gi++ {
+			spec := gens[gi]
+			if reverse {
+				spec = gens[genCount-1-gi]
+			}
+			rawScratch, err = decodeOmitPKRetainedGeneration(ctx, read.meta.Name, cfg, typedFields, typedDictModes, rowAssetCols, spec, &readCache, rawScratch, &decoded)
+			if err != nil {
+				return true, false, err
+			}
+			n := decoded.partBuf.rows
+			for step := 0; step < n; step++ {
+				if step&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, false, err
+					}
+				}
+				if scanned >= maxDocuments {
+					return true, true, nil
+				}
+				partRow := step
+				if reverse {
+					partRow = n - 1 - step
+				}
+				var id, doc []byte
+				arena, id, doc, err = reconstructOmitPKRowInto(arena, cfg, routes, &decoded, partRow, blockReader, valuesBuf, &fallbackID)
+				if err != nil {
+					return true, false, err
+				}
+				scanned++
+				cont, cbErr := fn(BorrowedDocumentRecord{ID: id, Document: doc})
+				if cbErr != nil {
+					return true, false, cbErr
+				}
+				if !cont {
+					return true, false, nil
+				}
+			}
+		}
+		return false, false, nil
+	}
+
+	if reverse {
+		if done, trunc, err := emitMemDeltas(); done || err != nil {
+			return trunc, err
+		}
+		_, trunc, err := emitPersisted()
+		return trunc, err
+	}
+	if done, trunc, err := emitPersisted(); done || err != nil {
+		return trunc, err
+	}
+	_, trunc, err := emitMemDeltas()
+	return trunc, err
+}
+
+// scanOmitPKRetainedDocumentsParallel executes parallel locator-based lossless
+// document reconstruction across active generations (and row chunks within
+// large generations) for omit_primary_key_index = true,
+// retained_payload = 'non-column' collections.
+func (c *Collection) scanOmitPKRetainedDocumentsParallel(
+	ctx context.Context,
+	opts ParallelRowScanOptions,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) error {
+	if len(opts.StartID) > 0 || len(opts.EndID) > 0 {
+		return ErrPrimaryKeyIndexOmitted
+	}
+	if c.nativeJSON != nil {
+		return c.scanOmitPKRetainedDocumentsParallelSingleWorker(ctx, workerFn)
+	}
+	if c.db == nil {
+		return errCollectionDBNil
+	}
+	if err := c.flushBufferedWrites(); err != nil {
+		return err
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, true)
+	if err != nil {
+		return err
+	}
+	if catalog == nil {
+		return errCollectionNotFound
+	}
+	if !columnStoreMetaUsesImplicitRetainedLocator(catalog.meta) {
+		return ErrPrimaryKeyIndexOmitted
+	}
+	cfg := *catalog.meta.Options.ColumnStore
+	manifestRoot := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
+	if manifestRoot == 0 {
+		return workerFn(0, func() (BorrowedDocumentRecord, bool, error) {
+			return BorrowedDocumentRecord{}, false, nil
+		})
+	}
+	records, err := loadColumnManifestRecordsFromRoot(snap, manifestRoot)
+	if err != nil {
+		return err
+	}
+	gens, err := collectOmitPKRetainedGenerations(records)
+	if err != nil {
+		return err
+	}
+	if len(gens) == 0 {
+		return workerFn(0, func() (BorrowedDocumentRecord, bool, error) {
+			return BorrowedDocumentRecord{}, false, nil
+		})
+	}
+	if cfg.AssetManager == nil || cfg.AssetManager.Namespace == "" {
+		return errors.New("collections: omit_primary_key_index retained scan requires column asset manager metadata")
+	}
+
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	// Build row-chunk tasks so both multi-part L0 tables and single-part
+	// GlobalSortMerge L1 tables parallelize cleanly across workers.
+	totalRows := 0
+	for _, g := range gens {
+		totalRows += g.rows
+	}
+	if workers > totalRows && totalRows > 0 {
+		workers = totalRows
+	}
+	if workers == 1 {
+		return c.scanOmitPKRetainedDocumentsParallelOnSnapshot(ctx, snap, catalog, cfg, gens, 1, workerFn)
+	}
+	return c.scanOmitPKRetainedDocumentsParallelOnSnapshot(ctx, snap, catalog, cfg, gens, workers, workerFn)
+}
+
+func (c *Collection) scanOmitPKRetainedDocumentsParallelSingleWorker(
+	ctx context.Context,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) error {
+	// Native COW mode uses a single worker via streaming channel/callback so
+	// read cut ownership stays pinned on one goroutine.
+	type item struct {
+		rec BorrowedDocumentRecord
+		err error
+	}
+	ch := make(chan item, 64)
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		defer close(ch)
+		_, err := c.scanOmitPKRetainedDocumentsRange(scanCtx, PrimaryKeyRangeScanOptions{}, math.MaxInt, func(rec BorrowedDocumentRecord) (bool, error) {
+			cloned := BorrowedDocumentRecord{
+				ID:       bytes.Clone(rec.ID),
+				Document: bytes.Clone(rec.Document),
+			}
+			select {
+			case ch <- item{rec: cloned}:
+				return true, nil
+			case <-scanCtx.Done():
+				return false, scanCtx.Err()
+			}
+		}, true)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			select {
+			case ch <- item{err: err}:
+			case <-scanCtx.Done():
+			}
+		}
+	}()
+	next := func() (BorrowedDocumentRecord, bool, error) {
+		it, ok := <-ch
+		if !ok {
+			return BorrowedDocumentRecord{}, false, nil
+		}
+		if it.err != nil {
+			return BorrowedDocumentRecord{}, false, it.err
+		}
+		return it.rec, true, nil
+	}
+	err := workerFn(0, next)
+	cancel()
+	for range ch {
+	}
+	return err
+}
+
+func (c *Collection) scanOmitPKRetainedDocumentsParallelOnSnapshot(
+	ctx context.Context,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	cfg ColumnStoreConfig,
+	gens []omitPKRetainedGenerationSpec,
+	workers int,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) error {
+	typedFields := columnStoreTypedColumnPartFields(cfg)
+	typedDictModes := typedColumnValuesByCodeDictionaryModes(typedFields)
+	rowAssetCols := columnStoreRowAssetColumns(cfg)
+	routes, err := buildOmitPKColumnRoutes(cfg, typedFields, rowAssetCols)
+	if err != nil {
+		return err
+	}
+	cipher, cipherBound := resolveHandleColumnAssetCipher(c.db)
+
+	// Partition generations across workers. When there are fewer generations than
+	// workers (for example a single GlobalSortMerge compacted L1 part), decode
+	// each generation once and shard its physical row range across workers so
+	// semantic-stream decompression and JSON reconstruction run in parallel.
+	type genShard struct {
+		genIdx   int
+		startRow int
+		endRow   int
+	}
+	if len(gens) == 1 && workers > 1 && gens[0].rows >= 512 {
+		readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+		if err != nil {
+			return err
+		}
+		readCache.setCipherBound(cipher, cipherBound)
+		readCache.operationLocal = c.nativeOperationLocalReads
+		defer func() { _ = readCache.close() }()
+
+		var shared omitPKRetainedPartDecoded
+		defer shared.reset()
+		if _, err := decodeOmitPKRetainedGeneration(ctx, catalog.meta.Name, cfg, typedFields, typedDictModes, rowAssetCols, gens[0], &readCache, nil, &shared); err != nil {
+			return err
+		}
+		rows := shared.partBuf.rows
+		if workers > rows {
+			workers = rows
+		}
+		workerCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		errCh := make(chan error, workers)
+		var wg sync.WaitGroup
+		chunk := (rows + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			startRow := w * chunk
+			endRow := min(startRow+chunk, rows)
+			if startRow >= endRow {
+				continue
+			}
+			wg.Add(1)
+			go func(workerID, lo, hi int) {
+				defer wg.Done()
+				blockReader := newSemanticStreamRetainedBlockReader(snap, catalog, defaultOmitPKRetainedBlockCacheBlocks)
+				defer blockReader.close()
+				var arena []byte
+				var fallbackID [8]byte
+				valuesBuf := make([]columnDeclaredValue, len(cfg.Columns))
+				cur := lo
+				next := func() (BorrowedDocumentRecord, bool, error) {
+					if cur >= hi {
+						return BorrowedDocumentRecord{}, false, nil
+					}
+					if (cur-lo)&63 == 0 {
+						if err := workerCtx.Err(); err != nil {
+							return BorrowedDocumentRecord{}, false, err
+						}
+					}
+					var id, doc []byte
+					var recErr error
+					arena, id, doc, recErr = reconstructOmitPKRowInto(arena, cfg, routes, &shared, cur, blockReader, valuesBuf, &fallbackID)
+					if recErr != nil {
+						return BorrowedDocumentRecord{}, false, recErr
+					}
+					cur++
+					return BorrowedDocumentRecord{ID: id, Document: doc}, true, nil
+				}
+				if wErr := workerFn(workerID, next); wErr != nil {
+					cancel()
+					errCh <- wErr
+				}
+			}(w, startRow, endRow)
+		}
+		wg.Wait()
+		close(errCh)
+		for wErr := range errCh {
+			if wErr != nil {
+				return wErr
+			}
+		}
+		return ctx.Err()
+	}
+
+	if workers > len(gens) {
+		workers = len(gens)
+	}
+	shards := make([][]genShard, workers)
+	for i := range gens {
+		w := i % workers
+		shards[w] = append(shards[w], genShard{genIdx: i})
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		workerShards := shards[w]
+		if len(workerShards) == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func(workerID int, myShards []genShard) {
+			defer wg.Done()
+			readCache, rcErr := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+			if rcErr != nil {
+				cancel()
+				errCh <- rcErr
+				return
+			}
+			readCache.setCipherBound(cipher, cipherBound)
+			readCache.operationLocal = c.nativeOperationLocalReads
+			defer func() { _ = readCache.close() }()
+
+			blockReader := newSemanticStreamRetainedBlockReader(snap, catalog, defaultOmitPKRetainedBlockCacheBlocks)
+			defer blockReader.close()
+
+			var decoded omitPKRetainedPartDecoded
+			defer decoded.reset()
+			var rawScratch []byte
+			var arena []byte
+			var fallbackID [8]byte
+			valuesBuf := make([]columnDeclaredValue, len(cfg.Columns))
+
+			shardIdx := 0
+			rowIdx := 0
+			loaded := false
+			next := func() (BorrowedDocumentRecord, bool, error) {
+				for {
+					if !loaded {
+						if shardIdx >= len(myShards) {
+							return BorrowedDocumentRecord{}, false, nil
+						}
+						if err := workerCtx.Err(); err != nil {
+							return BorrowedDocumentRecord{}, false, err
+						}
+						spec := gens[myShards[shardIdx].genIdx]
+						var dErr error
+						rawScratch, dErr = decodeOmitPKRetainedGeneration(workerCtx, catalog.meta.Name, cfg, typedFields, typedDictModes, rowAssetCols, spec, &readCache, rawScratch, &decoded)
+						if dErr != nil {
+							return BorrowedDocumentRecord{}, false, dErr
+						}
+						rowIdx = 0
+						loaded = true
+					}
+					if rowIdx >= decoded.partBuf.rows {
+						shardIdx++
+						loaded = false
+						continue
+					}
+					if rowIdx&63 == 0 {
+						if err := workerCtx.Err(); err != nil {
+							return BorrowedDocumentRecord{}, false, err
+						}
+					}
+					var id, doc []byte
+					var recErr error
+					arena, id, doc, recErr = reconstructOmitPKRowInto(arena, cfg, routes, &decoded, rowIdx, blockReader, valuesBuf, &fallbackID)
+					if recErr != nil {
+						return BorrowedDocumentRecord{}, false, recErr
+					}
+					rowIdx++
+					return BorrowedDocumentRecord{ID: id, Document: doc}, true, nil
+				}
+			}
+			if wErr := workerFn(workerID, next); wErr != nil {
+				cancel()
+				errCh <- wErr
+			}
+		}(w, workerShards)
+	}
+	wg.Wait()
+	close(errCh)
+	for wErr := range errCh {
+		if wErr != nil {
+			return wErr
+		}
+	}
+	return ctx.Err()
+}

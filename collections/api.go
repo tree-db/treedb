@@ -34665,6 +34665,31 @@ func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, ma
 
 func (c *Collection) scanDocumentsFuncWithAccess(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked, allowRequiresRLS bool, rlsCtx *scanRLSContext) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		if len(afterID) == 0 && columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
+			if fn == nil {
+				return false, errors.New("collections: scan callback is nil")
+			}
+			var scanCtx context.Context = context.Background()
+			if rlsCtx != nil && rlsCtx.ctx != nil {
+				scanCtx = rlsCtx.ctx
+			}
+			var jsonScratch []byte
+			return c.scanOmitPKRetainedDocumentsRangeWithFlushState(scanCtx, PrimaryKeyRangeScanOptions{}, maxDocuments, func(rec BorrowedDocumentRecord) (bool, error) {
+				if rlsCtx != nil && !rlsCtx.bypass && !rlsCtx.explicitBypass {
+					allowed, rlsErr := c.checkRLSReadWithMaterializer(rlsCtx.ctx, rlsCtx.p, rlsCtx.policy, DocumentFormatJSON, rec.Document, nil, &jsonScratch)
+					if rlsErr != nil {
+						return false, rlsErr
+					}
+					if !allowed {
+						return true, nil
+					}
+				}
+				return fn(DocumentRecord{
+					ID:       bytes.Clone(rec.ID),
+					Document: bytes.Clone(rec.Document),
+				})
+			}, allowRequiresRLS, admissionLocked, vectorMutationLocked)
+		}
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {

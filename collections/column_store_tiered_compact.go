@@ -2822,11 +2822,14 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 					if colErr != nil {
 						return columnCompactionScanSummary{}, colErr
 					}
-					wantCompressionByCol = make(map[string]typedcolumn.Compression, len(targetCols)+1)
+					wantCompressionByCol = make(map[string]typedcolumn.Compression, len(targetCols)+2)
 					for _, col := range targetCols {
 						wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
 					}
 					wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedColumnAdapterPrimaryIDDefinition(adapterOpts).Compression
+					if adapterOpts.IncludeRetainedLocator {
+						wantCompressionByCol[typedColumnAdapterRetainedLocatorColumn] = typedColumnAdapterRetainedLocatorDefinition(adapterOpts).Compression
+					}
 					if !isAutoTarget && adapterOpts.SectionCompressionSet && adapterOpts.SectionCompression == typedcolumn.CompressionNone {
 						wantSectionNone = true
 					}

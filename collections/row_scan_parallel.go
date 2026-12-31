@@ -80,7 +80,9 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 		return errCollectionNil
 	}
 	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-		return ErrPrimaryKeyIndexOmitted
+		if len(opts.StartID) > 0 || len(opts.EndID) > 0 || !columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
+			return ErrPrimaryKeyIndexOmitted
+		}
 	}
 	if workerFn == nil {
 		return errors.New("collections: parallel scan worker callback is nil")
@@ -167,6 +169,9 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 			}
 		}
 	}
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return c.scanOmitPKRetainedDocumentsParallel(ctx, opts, workerFn)
+	}
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
@@ -238,7 +243,9 @@ func (c *Collection) ScanBorrowedDocumentsParallelPartitions(
 		return errCollectionNil
 	}
 	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-		return ErrPrimaryKeyIndexOmitted
+		if len(opts.StartID) > 0 || len(opts.EndID) > 0 || !columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
+			return ErrPrimaryKeyIndexOmitted
+		}
 	}
 	if partitionFn == nil {
 		return errors.New("collections: parallel scan partition callback is nil")

@@ -210,9 +210,10 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 			return nil, err
 		}
 		view := &compactBucketRowView{
-			bucket:      bucket,
-			order:       order,
-			rowAssetIdx: rowAssetIdx,
+			bucket:                       bucket,
+			order:                        order,
+			rowAssetIdx:                  rowAssetIdx,
+			implicitEmptyRetainedLocator: columnStoreUsesImplicitRetainedLocator(*cfg),
 		}
 		var preparedTypedImage *preparedTypedColumnPartImage
 		if columnStoreHasTypedColumnPartOwners(*cfg) {
@@ -327,6 +328,13 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 	}
 
 	if useBulkAtomicCommit && hasPreDecoded && omittedDocuments {
+		if columnStoreUsesImplicitRetainedLocator(*cfg) {
+			for i := range orderedDeclaredRows {
+				if orderedDeclaredRows[i].RetainedLocator == 0 {
+					orderedDeclaredRows[i].RetainedLocator = semanticStreamPackedLocatorEmptyObject
+				}
+			}
+		}
 		var preparedTypedImage *preparedTypedColumnPartImage
 		if columnStoreHasTypedColumnPartOwners(*cfg) {
 			typedBatch, prepErr := prepareTypedColumnPartBatchFromSourceWithVectorIndexFields(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, orderedDeclaredRows), vectorIndexFieldsFromMeta(meta))

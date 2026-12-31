@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"errors"
 
 	backenddb "treedb.dev/engine/db"
@@ -38,6 +39,9 @@ func (c *Collection) scanBorrowedDocumentsFunc(afterID []byte, maxDocuments int,
 
 func (c *Collection) scanBorrowedDocumentsFuncWithAccess(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error), allowRequiresRLS bool) (bool, error) {
 	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		if len(afterID) == 0 && columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
+			return c.scanOmitPKRetainedDocumentsRange(context.Background(), PrimaryKeyRangeScanOptions{}, maxDocuments, fn, allowRequiresRLS)
+		}
 		return false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {

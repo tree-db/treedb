@@ -210,6 +210,9 @@ func typedColumnProductionFieldName(field TypedStorageField) (string, error) {
 	if name == typedColumnAdapterPrimaryIDColumn || field.Path == typedColumnAdapterPrimaryIDColumn {
 		return "", fmt.Errorf("collections: typed-column adapter field %q uses reserved primary-id column %q", field.Path, typedColumnAdapterPrimaryIDColumn)
 	}
+	if name == typedColumnAdapterRetainedLocatorColumn || field.Path == typedColumnAdapterRetainedLocatorColumn {
+		return "", fmt.Errorf("collections: typed-column adapter field %q uses reserved retained-locator column %q", field.Path, typedColumnAdapterRetainedLocatorColumn)
+	}
 	if name == typedColumnAdapterMetadataDictionary || field.Path == typedColumnAdapterMetadataDictionary {
 		return "", fmt.Errorf("collections: typed-column adapter field %q uses reserved metadata dictionary %q", field.Path, typedColumnAdapterMetadataDictionary)
 	}

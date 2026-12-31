@@ -1556,6 +1556,18 @@ func (context columnPhysicalAssetBuildContext) prepareAssets(input columnWritePu
 		if len(rows) != input.rows {
 			return ColumnPublishPreparedAssets{}, fmt.Errorf("collections: column physical asset %s prepared rows=%d rows=%d", input.operation, len(rows), input.rows)
 		}
+		if columnStoreUsesImplicitRetainedLocator(hookInput.ColumnStore) && len(input.documents) == len(rows) {
+			for i := range rows {
+				if rows[i].RetainedLocator != 0 {
+					continue
+				}
+				packed, packErr := packSemanticStreamV2LocatorFromRaw(input.documents[i].Document)
+				if packErr != nil {
+					return ColumnPublishPreparedAssets{}, fmt.Errorf("collections: column physical asset %s row[%d] retained locator: %w", input.operation, i, packErr)
+				}
+				rows[i].RetainedLocator = packed
+			}
+		}
 		generation := uint64(1)
 		if hookInput.CurrentManifest != nil {
 			generation = hookInput.CurrentManifest.Generation + 1

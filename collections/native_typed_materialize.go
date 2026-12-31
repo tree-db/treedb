@@ -69,7 +69,43 @@ type nativeTypedMaterialization struct {
 	failure           error
 	// Scalar provenance from the joined original physical producers. It stays
 	// with this work and its build results after borrowed inputs are scrubbed.
-	ordinaryGraphSourceCodecs nativeOrdinaryGraphSourceCodecs
+	ordinaryGraphSourceCodecs  nativeOrdinaryGraphSourceCodecs
+	nextSemanticStreamBlockID  uint64
+	semanticStreamBlockIDReady bool
+}
+
+func (w *nativeTypedMaterialization) allocateSemanticStreamBlockIDs(count int) (uint64, error) {
+	if count <= 0 {
+		return 0, nil
+	}
+	if !w.semanticStreamBlockIDReady {
+		var maxID uint64
+		if len(w.roots) > 3 && w.roots[3].root != 0 && w.input.snapshot != nil {
+			it, err := w.input.snapshot.ReverseIteratorAtRoot(w.roots[3].root, nil, nil)
+			if err != nil {
+				return 0, err
+			}
+			if it != nil {
+				for ; it.Valid(); it.Next() {
+					key := it.UnsafeKey()
+					if len(key) == columnRetainedSemanticStreamV2BlockKeySize {
+						maxID = binary.BigEndian.Uint64(key)
+						break
+					}
+				}
+				err = it.Error()
+				_ = it.Close()
+				if err != nil {
+					return 0, err
+				}
+			}
+		}
+		w.nextSemanticStreamBlockID = maxID
+		w.semanticStreamBlockIDReady = true
+	}
+	first := w.nextSemanticStreamBlockID + 1
+	w.nextSemanticStreamBlockID += uint64(count)
+	return first, nil
 }
 
 func nativeTypedCheckedAdd(total *uint64, n uint64) error {
@@ -1030,8 +1066,13 @@ func (w *nativeTypedMaterialization) materializeRows(context columnPhysicalAsset
 	}
 	var retained columnRetainedPayloadStorageDocuments
 	var err error
+	useImplicitLocator := columnStoreUsesImplicitRetainedLocator(cfg)
 	if columnRetainedPayloadEffectiveEncoding(&cfg) == ColumnRetainedPayloadEncodingSemanticStreamV1 && len(rows) != 0 {
-		retained, err = prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstruction(residualConfig, ids, residual, int64(w.capacity), true)
+		var alloc columnRetainedSemanticStreamBlockIDAllocator
+		if useImplicitLocator {
+			alloc = w.allocateSemanticStreamBlockIDs
+		}
+		retained, err = prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionOptions(residualConfig, ids, residual, int64(w.capacity), true, 1, alloc, columnRetainedSemanticStreamV1PrepareOptions{})
 		if err != nil {
 			return err
 		}
@@ -1041,6 +1082,13 @@ func (w *nativeTypedMaterialization) materializeRows(context columnPhysicalAsset
 	}
 	for i := range documents {
 		documents[i].Document = retained.documents[i]
+		if useImplicitLocator && rows[i].RetainedLocator == 0 {
+			packed, packErr := packSemanticStreamV2LocatorFromRaw(retained.documents[i])
+			if packErr != nil {
+				return packErr
+			}
+			rows[i].RetainedLocator = packed
+		}
 	}
 	deleted := make([]columnWriteDocument, len(deletedIDs))
 	for i, id := range deletedIDs {

@@ -508,10 +508,11 @@ type columnDeclaredValue struct {
 }
 
 type columnDeclaredRow struct {
-	Preserved *columnRowCoordinates
-	ID        []byte
-	Deleted   bool
-	Values    []columnDeclaredValue
+	Preserved       *columnRowCoordinates
+	ID              []byte
+	Deleted         bool
+	Values          []columnDeclaredValue
+	RetainedLocator uint64
 }
 
 type columnDeclaredRowSource interface {

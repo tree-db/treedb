@@ -3240,6 +3240,9 @@ func extractPKRangeSpec(filter *Expr, params []Value) (pkRangeSpec, []string, bo
 // --- Route 6: Late-Materialized Top-N ---
 
 func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionMeta, getLayout func() (*collections.CachedTypedStorageLayout, error)) bool {
+	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.OmitPrimaryKeyIndex {
+		return false
+	}
 	plan := cp.plan
 	if plan.GroupBy != nil || plan.Unnest != nil || plan.Lookup != nil || plan.Distinct || len(plan.PreProject) > 0 {
 		return false

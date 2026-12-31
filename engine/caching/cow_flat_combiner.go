@@ -34,7 +34,7 @@ const (
 	cowNativeStepAShards                        = 16
 )
 
-func nativeWaveEffectLess(a, b txnhistory.Effect) bool {
+func nativeWaveEffectLess(a, b *txnhistory.Effect) bool {
 	if a.Namespace == b.Namespace {
 		return bytes.Compare(a.Key, b.Key) < 0
 	}
@@ -51,18 +51,43 @@ func nativeWaveEffectLess(a, b txnhistory.Effect) bool {
 }
 
 // sortNativeWaveEffects sorts a per-shard unique effect slice in place using a
-// specialized insertion/introsort with an inlined same-Namespace fast path,
-// avoiding generic slices.SortFunc indirect comparator overhead.
+// specialized insertion/introsort with a single-Namespace pure-key fast path
+// and pointer-based comparisons, avoiding 80-byte Effect copies per comparison.
 func sortNativeWaveEffects(s []txnhistory.Effect) {
 	n := len(s)
 	if n <= 1 {
+		return
+	}
+	sameNS := true
+	ns0 := s[0].Namespace
+	for i := 1; i < n; i++ {
+		if s[i].Namespace != ns0 {
+			sameNS = false
+			break
+		}
+	}
+	if sameNS {
+		if n <= 24 {
+			for i := 1; i < n; i++ {
+				v := s[i]
+				vk := v.Key
+				j := i - 1
+				for j >= 0 && bytes.Compare(vk, s[j].Key) < 0 {
+					s[j+1] = s[j]
+					j--
+				}
+				s[j+1] = v
+			}
+			return
+		}
+		sortNativeWaveEffectsKeyRec(s, 2*bits.Len(uint(n)))
 		return
 	}
 	if n <= 24 {
 		for i := 1; i < n; i++ {
 			v := s[i]
 			j := i - 1
-			for j >= 0 && nativeWaveEffectLess(v, s[j]) {
+			for j >= 0 && nativeWaveEffectLess(&v, &s[j]) {
 				s[j+1] = s[j]
 				j--
 			}
@@ -71,6 +96,68 @@ func sortNativeWaveEffects(s []txnhistory.Effect) {
 		return
 	}
 	sortNativeWaveEffectsRec(s, 2*bits.Len(uint(n)))
+}
+
+func sortNativeWaveEffectsKeyRec(a []txnhistory.Effect, depth int) {
+	for len(a) > 20 {
+		if depth == 0 {
+			slices.SortFunc(a, compareNativeWaveEffect)
+			return
+		}
+		depth--
+		lo, hi := 0, len(a)-1
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(a[mid].Key, a[lo].Key) < 0 {
+			a[lo], a[mid] = a[mid], a[lo]
+		}
+		if bytes.Compare(a[hi].Key, a[lo].Key) < 0 {
+			a[lo], a[hi] = a[hi], a[lo]
+		}
+		if bytes.Compare(a[hi].Key, a[mid].Key) < 0 {
+			a[mid], a[hi] = a[hi], a[mid]
+		}
+		pivotKey := a[mid].Key
+		a[mid], a[hi-1] = a[hi-1], a[mid]
+		i, j := lo, hi-1
+		for {
+			for {
+				i++
+				if bytes.Compare(a[i].Key, pivotKey) >= 0 {
+					break
+				}
+			}
+			for {
+				j--
+				if bytes.Compare(pivotKey, a[j].Key) >= 0 {
+					break
+				}
+			}
+			if i >= j {
+				break
+			}
+			a[i], a[j] = a[j], a[i]
+		}
+		a[i], a[hi-1] = a[hi-1], a[i]
+		left := a[:i]
+		right := a[i+1:]
+		if len(left) < len(right) {
+			sortNativeWaveEffectsKeyRec(left, depth)
+			a = right
+		} else {
+			sortNativeWaveEffectsKeyRec(right, depth)
+			a = left
+		}
+	}
+	for i := 1; i < len(a); i++ {
+		v := a[i]
+		vk := v.Key
+		j := i - 1
+		for j >= 0 && bytes.Compare(vk, a[j].Key) < 0 {
+			a[j+1] = a[j]
+			j--
+		}
+		a[j+1] = v
+	}
 }
 
 func sortNativeWaveEffectsRec(a []txnhistory.Effect, depth int) {
@@ -82,13 +169,13 @@ func sortNativeWaveEffectsRec(a []txnhistory.Effect, depth int) {
 		depth--
 		lo, hi := 0, len(a)-1
 		mid := int(uint(lo+hi) >> 1)
-		if nativeWaveEffectLess(a[mid], a[lo]) {
+		if nativeWaveEffectLess(&a[mid], &a[lo]) {
 			a[lo], a[mid] = a[mid], a[lo]
 		}
-		if nativeWaveEffectLess(a[hi], a[lo]) {
+		if nativeWaveEffectLess(&a[hi], &a[lo]) {
 			a[lo], a[hi] = a[hi], a[lo]
 		}
-		if nativeWaveEffectLess(a[hi], a[mid]) {
+		if nativeWaveEffectLess(&a[hi], &a[mid]) {
 			a[mid], a[hi] = a[hi], a[mid]
 		}
 		pivot := a[mid]
@@ -97,13 +184,13 @@ func sortNativeWaveEffectsRec(a []txnhistory.Effect, depth int) {
 		for {
 			for {
 				i++
-				if !nativeWaveEffectLess(a[i], pivot) {
+				if !nativeWaveEffectLess(&a[i], &pivot) {
 					break
 				}
 			}
 			for {
 				j--
-				if !nativeWaveEffectLess(pivot, a[j]) {
+				if !nativeWaveEffectLess(&pivot, &a[j]) {
 					break
 				}
 			}
@@ -126,7 +213,7 @@ func sortNativeWaveEffectsRec(a []txnhistory.Effect, depth int) {
 	for i := 1; i < len(a); i++ {
 		v := a[i]
 		j := i - 1
-		for j >= 0 && nativeWaveEffectLess(v, a[j]) {
+		for j >= 0 && nativeWaveEffectLess(&v, &a[j]) {
 			a[j+1] = a[j]
 			j--
 		}
@@ -1800,6 +1887,7 @@ type nativeWavePreRebaseKey struct {
 	key            []byte
 	stagedDoc      []byte
 	precomputedDoc []byte
+	rebaseEntryIdx int32
 	rebasable      bool
 	keyUnchanged   bool
 	precomputedOK  bool
@@ -1824,6 +1912,7 @@ type nativeWavePreMember struct {
 	rebasePlan           backenddb.NativePointRebaseCombinable
 	concRebase           backenddb.NativeConcurrentPointRebaseCombinable
 	concRebaseInto       backenddb.NativeConcurrentPointRebaseIntoCombinable
+	idxRebase            backenddb.NativeIndexedPointRebaseCombinable
 	memberEffectBytes    uint64
 	keys                 []nativeWavePreRebaseKey
 	depBuckets           [cowNativeStepAShards][]nativeWaveBucketItem
@@ -3294,11 +3383,15 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			pm.rebasePlan = rebasePlan
 			pm.concRebase = nil
 			pm.concRebaseInto = nil
+			pm.idxRebase = nil
 			if memberHasRebase {
 				if cr, ok := rebasePlan.(backenddb.NativeConcurrentPointRebaseCombinable); ok && cr.CanConcurrentRebaseWavePoint() {
 					pm.concRebase = cr
 					if cri, ok := rebasePlan.(backenddb.NativeConcurrentPointRebaseIntoCombinable); ok {
 						pm.concRebaseInto = cri
+					}
+					if ir, ok := rebasePlan.(backenddb.NativeIndexedPointRebaseCombinable); ok {
+						pm.idxRebase = ir
 					}
 				}
 			}
@@ -3388,7 +3481,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 					}
 					deferLookup := pm.concRebase != nil
 					pm.deferredRebaseLookup = deferLookup
-					pm.inspectOK = pm.rebasePlan.InspectNativePointRebase(latest, func(incarnation uint64, key, stagedDoc []byte, rebasable bool) bool {
+					visitKey := func(incarnation uint64, key, stagedDoc []byte, rebasable bool, entryIdx int32) bool {
 						if len(pm.keys) >= cowFlatCombinerMaxGroupEntries {
 							return false
 						}
@@ -3410,10 +3503,11 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 							}
 						}
 						item := nativeWavePreRebaseKey{
-							incarnation: incarnation,
-							key:         key,
-							stagedDoc:   stagedDoc,
-							rebasable:   rebasable,
+							incarnation:    incarnation,
+							key:            key,
+							stagedDoc:      stagedDoc,
+							rebaseEntryIdx: entryIdx,
+							rebasable:      rebasable,
 						}
 						// When pm.concRebase != nil, defer PointChangedIn,
 						// LookupPrimaryDoc, and first-member RebaseWavePoint
@@ -3452,7 +3546,16 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 						}
 						pm.keys = append(pm.keys, item)
 						return true
-					})
+					}
+					if pm.idxRebase != nil {
+						pm.inspectOK = pm.idxRebase.InspectNativePointRebaseIndexed(latest, func(incarnation uint64, key, stagedDoc []byte, entryIdx int32) bool {
+							return visitKey(incarnation, key, stagedDoc, entryIdx >= 0, entryIdx)
+						})
+					} else {
+						pm.inspectOK = pm.rebasePlan.InspectNativePointRebase(latest, func(incarnation uint64, key, stagedDoc []byte, rebasable bool) bool {
+							return visitKey(incarnation, key, stagedDoc, rebasable, -1)
+						})
+					}
 					if pm.inspectOK && pm.concRebase != nil {
 						for i := range plan.Dependencies {
 							if pm.rebasePlan.IsRebasableDependency(i) {
@@ -3582,9 +3685,12 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				rebaseIntoSlab := func(
 					concReb backenddb.NativeConcurrentPointRebaseCombinable,
 					concRebInto backenddb.NativeConcurrentPointRebaseIntoCombinable,
+					idxReb backenddb.NativeIndexedPointRebaseCombinable,
+					entryIdx int32,
 					inc uint64, key, workingDoc []byte,
 				) ([]byte, bool, error) {
-					if concRebInto == nil {
+					useIdx := idxReb != nil && entryIdx >= 0
+					if !useIdx && concRebInto == nil {
 						return concReb.RebaseWavePointConcurrent(inc, key, workingDoc)
 					}
 					need := len(workingDoc) + 32
@@ -3602,7 +3708,16 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 						off := len(docSlab)
 						tail := docSlab[off:cap(docSlab)]
 						dst := docSlab[off:off:cap(docSlab)]
-						newDoc, changed, rErr := concRebInto.RebaseWavePointConcurrentInto(dst, inc, key, workingDoc)
+						var (
+							newDoc  []byte
+							changed bool
+							rErr    error
+						)
+						if useIdx {
+							newDoc, changed, rErr = idxReb.RebaseWavePointByIndexInto(dst, entryIdx, workingDoc)
+						} else {
+							newDoc, changed, rErr = concRebInto.RebaseWavePointConcurrentInto(dst, inc, key, workingDoc)
+						}
 						if rErr == nil && changed && len(newDoc) > 0 && byteSlicesOverlap(newDoc, tail) {
 							if len(newDoc) <= len(tail) && &newDoc[0] == &tail[0] {
 								docSlab = docSlab[:off+len(newDoc)]
@@ -3613,6 +3728,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 						}
 						return newDoc, changed, rErr
 					}
+					if useIdx {
+						return idxReb.RebaseWavePointByIndexInto(nil, entryIdx, workingDoc)
+					}
 					return concRebInto.RebaseWavePointConcurrentInto(nil, inc, key, workingDoc)
 				}
 				for mi := 0; mi < shardedCount; mi++ {
@@ -3622,6 +3740,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 					reb := pm.rebasePlan
 					concReb := pm.concRebase
 					concRebInto := pm.concRebaseInto
+					idxReb := pm.idxRebase
 					depIdxs := pm.depBuckets[sh]
 					effIdxs := pm.effBuckets[sh]
 					keyIdxs := pm.keyBuckets[sh]
@@ -3672,7 +3791,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 							continue
 						}
 						if exists && sl.hasDoc {
-							newDoc, changed, rErr := rebaseIntoSlab(concReb, concRebInto, item.incarnation, item.key, sl.doc)
+							newDoc, changed, rErr := rebaseIntoSlab(concReb, concRebInto, idxReb, item.rebaseEntryIdx, item.incarnation, item.key, sl.doc)
 							if rErr != nil || !changed || len(newDoc) == 0 {
 								shardFailed[sh] = true
 								return
@@ -3706,7 +3825,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 								if cap(liveDoc) > cap(lookupBuf) && cap(liveDoc) <= 16384 {
 									lookupBuf = liveDoc[:0]
 								}
-								newDoc, changed, rErr := rebaseIntoSlab(concReb, concRebInto, item.incarnation, item.key, liveDoc)
+								newDoc, changed, rErr := rebaseIntoSlab(concReb, concRebInto, idxReb, item.rebaseEntryIdx, item.incarnation, item.key, liveDoc)
 								if rErr != nil || !changed || len(newDoc) == 0 {
 									shardFailed[sh] = true
 									return

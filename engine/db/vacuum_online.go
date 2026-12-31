@@ -3693,7 +3693,60 @@ type vacuumLeafChild struct {
 	childRef page.ChildRef
 }
 
+const vacuumInternalPageBufPoolMaxBufs = 32 // 128 KiB process-wide cap
+
+type vacuumInternalPageBufFreelist struct {
+	mu    sync.Mutex
+	items [][]byte
+}
+
+func (p *vacuumInternalPageBufFreelist) get() []byte {
+	p.mu.Lock()
+	if n := len(p.items); n > 0 {
+		idx := n - 1
+		buf := p.items[idx]
+		p.items[idx] = nil
+		p.items = p.items[:idx]
+		p.mu.Unlock()
+		return buf
+	}
+	p.mu.Unlock()
+	return make([]byte, page.PageSize)
+}
+
+func (p *vacuumInternalPageBufFreelist) put(buf []byte) bool {
+	if len(buf) != page.PageSize || cap(buf) != page.PageSize {
+		return false
+	}
+	clear(buf)
+	p.mu.Lock()
+	if len(p.items) >= vacuumInternalPageBufPoolMaxBufs {
+		p.mu.Unlock()
+		return false
+	}
+	p.items = append(p.items, buf)
+	p.mu.Unlock()
+	return true
+}
+
+func (p *vacuumInternalPageBufFreelist) drain() {
+	p.mu.Lock()
+	clear(p.items)
+	p.items = p.items[:0]
+	p.mu.Unlock()
+}
+
+func (p *vacuumInternalPageBufFreelist) stats() int {
+	p.mu.Lock()
+	n := len(p.items)
+	p.mu.Unlock()
+	return n
+}
+
+var vacuumInternalPageBufPool vacuumInternalPageBufFreelist
+
 type vacuumInternalTreeLevelBuilder struct {
+	buf          []byte
 	builder      *node.Builder
 	startKey     []byte
 	firstChildID uint64
@@ -3741,28 +3794,42 @@ func newVacuumInternalTreeBuilderWithOptions(p *pager.Pager, alloc interface {
 
 func (b *vacuumInternalTreeBuilder) releaseScratch() {
 	for _, lb := range b.levels {
-		if lb != nil && lb.builder != nil {
+		if lb == nil {
+			continue
+		}
+		if lb.builder != nil {
 			lb.builder.ReleaseScratch()
 			lb.builder = nil
+		}
+		if lb.buf != nil {
+			vacuumInternalPageBufPool.put(lb.buf)
+			lb.buf = nil
 		}
 	}
 }
 
-func (b *vacuumInternalTreeBuilder) newNodeBuilder() *node.Builder {
-	buf := make([]byte, page.PageSize)
+func (b *vacuumInternalTreeBuilder) builderOptions() node.BuilderOptions {
 	if b.internalPrefixCompression || b.internalBaseDelta {
-		return node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{
+		return node.BuilderOptions{
 			InternalBaseDelta:         b.internalBaseDelta && !b.internalPrefixCompression,
 			InternalPrefixCompression: b.internalPrefixCompression,
 			InternalCompactChildRefs:  b.internalCompactChildRefs,
-		})
+		}
 	}
-	return node.NewBuilder(buf, page.PageTypeInternal)
+	return node.BuilderOptions{}
+}
+
+func (b *vacuumInternalTreeBuilder) newNodeBuilder(buf []byte) *node.Builder {
+	return node.NewBuilderWithOptions(buf, page.PageTypeInternal, b.builderOptions())
 }
 
 func (b *vacuumInternalTreeBuilder) ensureLevel(lvl int) error {
 	for len(b.levels) <= lvl {
-		b.levels = append(b.levels, &vacuumInternalTreeLevelBuilder{builder: b.newNodeBuilder()})
+		buf := vacuumInternalPageBufPool.get()
+		b.levels = append(b.levels, &vacuumInternalTreeLevelBuilder{
+			buf:     buf,
+			builder: b.newNodeBuilder(buf),
+		})
 	}
 	return nil
 }
@@ -3796,22 +3863,31 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 			// Try building an uncompressed candidate separately so a pair like
 			// ("", 4056B) fits together and converges; only replace the
 			// compressed singleton if both entries actually fit.
-			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
+			fbBuf := vacuumInternalPageBufPool.get()
+			fb := node.NewBuilder(fbBuf, page.PageTypeInternal)
 			if fbErr := fb.AddInternalChild([]byte{}, parent.firstChildID); fbErr == nil {
 				if fbErr = fb.AddInternalChild(entryKey, childID); fbErr == nil {
 					parent.builder.ReleaseScratch()
+					oldBuf := parent.buf
+					parent.buf = fbBuf
 					parent.builder = fb
-					parent.children = append(parent.children, childID)
+					vacuumInternalPageBufPool.put(oldBuf)
+					if b.onWrite != nil {
+						parent.children = append(parent.children, childID)
+					}
 					return nil
 				} else if !errors.Is(fbErr, node.ErrNodeFull) {
 					fb.ReleaseScratch()
+					vacuumInternalPageBufPool.put(fbBuf)
 					return fbErr
 				}
 			} else if !errors.Is(fbErr, node.ErrNodeFull) {
 				fb.ReleaseScratch()
+				vacuumInternalPageBufPool.put(fbBuf)
 				return fbErr
 			}
 			fb.ReleaseScratch()
+			vacuumInternalPageBufPool.put(fbBuf)
 		}
 		if err == node.ErrNodeFull && parent.builder.Count() > 0 {
 			if parent.builder.Count() == 1 && parent.flushedCount == 0 && len(parent.startKey) == 0 {
@@ -3831,12 +3907,12 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 			err = parent.builder.AddInternalChild(entryKey, childID)
 		}
 		if err == node.ErrNodeFull && parent.builder.Count() == 0 && b.internalPrefixCompression {
-			parent.builder.ReleaseScratch()
-			parent.builder = node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
+			clear(parent.buf)
+			parent.builder.ResetWithOptions(parent.buf, page.PageTypeInternal, node.BuilderOptions{})
 			err = parent.builder.AddInternalChild(entryKey, childID)
 		}
 	}
-	if err == nil {
+	if err == nil && b.onWrite != nil {
 		parent.children = append(parent.children, childID)
 	}
 	return err
@@ -3852,8 +3928,8 @@ func (b *vacuumInternalTreeBuilder) flush(lvl int) error {
 		return err
 	}
 	lb.builder.SetPageID(childID)
-	n := lb.builder.Finish()
-	if err := b.p.Write(childID, n.Data()); err != nil {
+	lb.builder.FinishNoNode()
+	if err := b.p.Write(childID, lb.buf); err != nil {
 		return err
 	}
 	if b.onWrite != nil {
@@ -3868,7 +3944,8 @@ func (b *vacuumInternalTreeBuilder) flush(lvl int) error {
 		return err
 	}
 
-	lb.builder = b.newNodeBuilder()
+	clear(lb.buf)
+	lb.builder.ResetWithOptions(lb.buf, page.PageTypeInternal, b.builderOptions())
 	lb.startKey = nil
 	lb.firstChildID = 0
 	lb.children = nil
@@ -3905,8 +3982,8 @@ func (b *vacuumInternalTreeBuilder) append(key []byte, childRef page.ChildRef) e
 			err = lb.builder.AddInternalChildRef(entryKey, childRef)
 		}
 		if err == node.ErrNodeFull && lb.builder.Count() == 0 && b.internalPrefixCompression {
-			lb.builder.ReleaseScratch()
-			lb.builder = node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
+			clear(lb.buf)
+			lb.builder.ResetWithOptions(lb.buf, page.PageTypeInternal, node.BuilderOptions{})
 			err = lb.builder.AddInternalChildRef(entryKey, childRef)
 		}
 	}
@@ -3943,9 +4020,9 @@ func (b *vacuumInternalTreeBuilder) finish() (uint64, error) {
 			return 0, err
 		}
 		lb.builder.SetPageID(childID)
-		n := lb.builder.Finish()
+		lb.builder.FinishNoNode()
 		lb.builder = nil
-		if err := b.p.Write(childID, n.Data()); err != nil {
+		if err := b.p.Write(childID, lb.buf); err != nil {
 			return 0, err
 		}
 		if b.onWrite != nil {
@@ -4061,6 +4138,7 @@ func vacuumBuildInternalTreeFromLeafRefsCore(
 	if err != nil {
 		return 0, false, false, false, err
 	}
+	defer builder.releaseScratch()
 	builder.onWrite = onWrite
 	walkInProgress := make(map[uint64]struct{}, 8)
 	var walk func(uint64, []byte) error

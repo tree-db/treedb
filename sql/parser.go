@@ -662,6 +662,92 @@ type exprRowSlab struct {
 	scratch []Expr
 }
 
+func parseFastPosInt64(raw string) (int64, bool) {
+	n := len(raw)
+	if n == 0 || n > 18 {
+		return 0, false
+	}
+	var v int64
+	for i := 0; i < n; i++ {
+		d := raw[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		v = v*10 + int64(d)
+	}
+	return v, true
+}
+
+// parseValuesExpr fast-paths bare literal tokens immediately followed by ',' or ')'
+// inside VALUES/INSERT row tuples, skipping 10 recursive-descent precedence calls
+// while preserving exact parsePrimary/parseUnary semantics for all other tokens/expressions.
+func (p *parser) parseValuesExpr() (Expr, bool, error) {
+	switch p.cur.Kind {
+	case TokInt:
+		if pk := p.peekToken().Kind; pk == TokComma || pk == TokRParen {
+			raw := p.cur.Raw
+			pos := p.cur.Pos
+			if v, ok := parseFastPosInt64(raw); ok {
+				p.advance()
+				return p.allocLiteral(query.Int64Value(v)), true, nil
+			}
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				if u, uerr := strconv.ParseUint(raw, 10, 64); uerr == nil {
+					p.advance()
+					return p.allocLiteral(query.Uint64Value(u)), true, nil
+				}
+				f, ferr := strconv.ParseFloat(raw, 64)
+				if ferr != nil {
+					return nil, false, fmt.Errorf("%w: invalid integer %q at offset %d", ErrSyntax, raw, pos)
+				}
+				p.advance()
+				return p.allocLiteral(query.Float64Value(f)), true, nil
+			}
+			p.advance()
+			return p.allocLiteral(query.Int64Value(n)), true, nil
+		}
+	case TokString:
+		if pk := p.peekToken().Kind; pk == TokComma || pk == TokRParen {
+			s, err := decodeSQLStringToken(p.cur)
+			if err != nil {
+				return nil, false, err
+			}
+			p.advance()
+			return p.allocLiteral(query.StringValue(s)), true, nil
+		}
+	case TokTrue:
+		if pk := p.peekToken().Kind; pk == TokComma || pk == TokRParen {
+			p.advance()
+			return p.allocLiteral(query.BoolValue(true)), true, nil
+		}
+	case TokFalse:
+		if pk := p.peekToken().Kind; pk == TokComma || pk == TokRParen {
+			p.advance()
+			return p.allocLiteral(query.BoolValue(false)), true, nil
+		}
+	case TokNull:
+		if pk := p.peekToken().Kind; pk == TokComma || pk == TokRParen {
+			p.advance()
+			return p.allocLiteral(query.NullValue()), true, nil
+		}
+	case TokMinus:
+		if p.peekToken().Kind == TokInt {
+			after := p.lex
+			if next := after.Next(); next.Kind == TokComma || next.Kind == TokRParen {
+				if v, ok := parseFastPosInt64(p.peek.Raw); ok {
+					p.cur = next
+					p.hasPeek = false
+					p.lex = after
+					return p.allocLiteral(query.Int64Value(-v)), true, nil
+				}
+			}
+		}
+	}
+	e, err := p.parseExpr()
+	return e, false, err
+}
+
 func (p *parser) parseExprRowExact(colHint int, checkCurrentTS *bool) ([]Expr, error) {
 	if _, err := p.expect(TokLParen); err != nil {
 		return nil, err
@@ -669,11 +755,11 @@ func (p *parser) parseExprRowExact(colHint int, checkCurrentTS *bool) ([]Expr, e
 	if colHint > 0 {
 		row := make([]Expr, 0, colHint)
 		for {
-			e, err := p.parseExpr()
+			e, isLit, err := p.parseValuesExpr()
 			if err != nil {
 				return nil, err
 			}
-			if checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
+			if !isLit && checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
 				*checkCurrentTS = true
 			}
 			row = append(row, e)
@@ -695,11 +781,11 @@ func (p *parser) parseExprRowExact(colHint int, checkCurrentTS *bool) ([]Expr, e
 	var stackBuf [16]Expr
 	row := stackBuf[:0]
 	for {
-		e, err := p.parseExpr()
+		e, isLit, err := p.parseValuesExpr()
 		if err != nil {
 			return nil, err
 		}
-		if checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
+		if !isLit && checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
 			*checkCurrentTS = true
 		}
 		row = append(row, e)
@@ -737,11 +823,11 @@ func (p *parser) parseExprRowSlab(slab *exprRowSlab, expectedWidth int, checkCur
 	n := 0
 	var spill []Expr
 	for {
-		e, err := p.parseExpr()
+		e, isLit, err := p.parseValuesExpr()
 		if err != nil {
 			return nil, err
 		}
-		if checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
+		if !isLit && checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
 			*checkCurrentTS = true
 		}
 		if spill != nil {
@@ -782,13 +868,13 @@ func (p *parser) parseExprRowRagged(slab *exprRowSlab, checkCurrentTS *bool) ([]
 	}
 	scratch := slab.scratch[:0]
 	for {
-		e, err := p.parseExpr()
+		e, isLit, err := p.parseValuesExpr()
 		if err != nil {
 			clear(scratch)
 			slab.scratch = scratch[:0]
 			return nil, err
 		}
-		if checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
+		if !isLit && checkCurrentTS != nil && !*checkCurrentTS && isInsertCurrentTimestamp(e) {
 			*checkCurrentTS = true
 		}
 		scratch = append(scratch, e)

@@ -144,7 +144,7 @@ func (p *parser) parseValuesListOnly() (*SelectStmt, error) {
 			row = allocRow()
 		}
 		for {
-			e, err := p.parseExpr()
+			e, _, err := p.parseValuesExpr()
 			if err != nil {
 				return nil, err
 			}

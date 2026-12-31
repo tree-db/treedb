@@ -29,7 +29,6 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"
-	"treedb.dev/internal/typedcolumn"
 )
 
 const (
@@ -9088,48 +9087,6 @@ func globalSortMergeSortKey(cfg ColumnStoreConfig) ([]ColumnSortKey, error) {
 
 var errSingleGenNotSorted = errors.New("collections: single generation not sorted")
 
-func decodeUint64SortColFromPartInto(
-	dst []uint64,
-	part *typedColumnAdapterPart,
-	colName string,
-	rowCount int,
-	reader *typedcolumn.GranuleReader,
-	blockScratch *[]uint64,
-) ([]uint64, error) {
-	col, ok := part.columnByName(colName)
-	if !ok {
-		return nil, fmt.Errorf("collections: columnar scan missing column %q", colName)
-	}
-	partCol, ok := part.Part.Columns[col.Definition.Name]
-	if !ok {
-		return nil, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
-	}
-	if partCol.Definition.Type != col.Definition.Type || partCol.Definition.Encoding != col.Definition.Encoding {
-		return nil, fmt.Errorf("collections: typed-column adapter column %q type/encoding=(%s,%s) want (%s,%s)", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding, col.Definition.Type, col.Definition.Encoding)
-	}
-	if cap(dst) < rowCount {
-		dst = make([]uint64, rowCount)
-	} else {
-		dst = dst[:rowCount]
-	}
-	for blockIdx, block := range partCol.Blocks {
-		first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
-		if first < 0 || blockRows < 0 || first > rowCount-blockRows {
-			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rowCount)
-		}
-		vals, err := reader.DecodeUint64Into((*blockScratch)[:0], block.Granule)
-		if err != nil {
-			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
-		}
-		*blockScratch = vals
-		if len(vals) != blockRows {
-			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
-		}
-		copy(dst[first:first+blockRows], vals)
-	}
-	return dst, nil
-}
-
 func (c *Collection) isSingleGenerationAlreadySorted(
 	ctx context.Context,
 	state columnStoreCompactionState,
@@ -9179,9 +9136,8 @@ func (c *Collection) isSingleGenerationAlreadySorted(
 			Columns: make([]ProjectedColumnSlice, numSortCols),
 		}
 		var (
-			u64Cols      [][]uint64
-			u64Reader    typedcolumn.GranuleReader
-			u64BlockVals []uint64
+			u64Cols    [][]uint64
+			u64Scratch uint64SortColDecodeScratch
 		)
 		if skipCols != nil {
 			u64Cols = make([][]uint64, numSortCols)
@@ -9221,7 +9177,7 @@ func (c *Collection) isSingleGenerationAlreadySorted(
 			}
 			for ci := 0; ci < numSortCols; ci++ {
 				if skipCols != nil && skipCols[ci] {
-					u64Cols[ci], err = decodeUint64SortColFromPartInto(u64Cols[ci], part, sortNames[ci], rowCount, &u64Reader, &u64BlockVals)
+					u64Cols[ci], err = decodeUint64SortColFromPartInto(u64Cols[ci], part, sortNames[ci], rowCount, &u64Scratch)
 					if err != nil {
 						return false, err
 					}
@@ -11057,9 +11013,8 @@ func (c *Collection) sampleGlobalSortSplitters(
 				}
 			}
 			var (
-				u64Cols      [][]uint64
-				u64Reader    typedcolumn.GranuleReader
-				u64BlockVals []uint64
+				u64Cols    [][]uint64
+				u64Scratch uint64SortColDecodeScratch
 			)
 			if skipCols != nil {
 				u64Cols = make([][]uint64, len(sortNames))
@@ -11107,7 +11062,7 @@ func (c *Collection) sampleGlobalSortSplitters(
 				}
 				for ci := range sortNames {
 					if skipCols != nil && skipCols[ci] {
-						u64Cols[ci], err = decodeUint64SortColFromPartInto(u64Cols[ci], part, sortNames[ci], rowCount, &u64Reader, &u64BlockVals)
+						u64Cols[ci], err = decodeUint64SortColFromPartInto(u64Cols[ci], part, sortNames[ci], rowCount, &u64Scratch)
 						if err != nil {
 							setErr(err)
 							return

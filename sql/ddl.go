@@ -5811,11 +5811,10 @@ func resolveIndexFieldForMeta(meta collections.CollectionMeta, rawCol string) st
 	if meta.Options.RowSchema != nil || rawCol == "" {
 		return rawCol
 	}
-	colName := resolveDocMetaColumn(meta, rawCol, false)
-	if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, colName); ok {
+	if mappedPath, ok := resolveDeclaredTypedColumnJSONPath(meta, rawCol); ok {
 		return mappedPath
 	}
-	return colName
+	return rawCol
 }
 
 func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateIndexStmt, acquireBarrier, checkConstraintNames bool) error {

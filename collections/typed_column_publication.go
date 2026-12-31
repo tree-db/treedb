@@ -1222,3 +1222,53 @@ func typedColumnPartSetsByGenerationFromManifestRecords(records []columnManifest
 	}
 	return sets, physicalRowsByGeneration, nil
 }
+
+type uint64SortColDecodeScratch struct {
+	reader    typedcolumn.GranuleReader
+	blockVals []uint64
+}
+
+func decodeUint64SortColFromPartInto(
+	dst []uint64,
+	part *typedColumnAdapterPart,
+	colName string,
+	rowCount int,
+	scratch *uint64SortColDecodeScratch,
+) ([]uint64, error) {
+	col, ok := part.columnByName(colName)
+	if !ok {
+		return nil, fmt.Errorf("collections: columnar scan missing column %q", colName)
+	}
+	partCol, ok := part.Part.Columns[col.Definition.Name]
+	if !ok {
+		return nil, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+	}
+	if partCol.Definition.Type != col.Definition.Type || partCol.Definition.Encoding != col.Definition.Encoding {
+		return nil, fmt.Errorf("collections: typed-column adapter column %q type/encoding=(%s,%s) want (%s,%s)", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding, col.Definition.Type, col.Definition.Encoding)
+	}
+	if cap(dst) < rowCount {
+		dst = make([]uint64, rowCount)
+	} else {
+		dst = dst[:rowCount]
+	}
+	for blockIdx, block := range partCol.Blocks {
+		first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+		if first < 0 || blockRows < 0 || first > rowCount-blockRows {
+			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rowCount)
+		}
+		granule, err := part.resolveBlockGranule(col.Definition.Name, blockIdx, &block)
+		if err != nil {
+			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+		}
+		vals, err := scratch.reader.DecodeUint64Into(scratch.blockVals[:0], granule)
+		if err != nil {
+			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+		}
+		scratch.blockVals = vals
+		if len(vals) != blockRows {
+			return nil, fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+		}
+		copy(dst[first:first+blockRows], vals)
+	}
+	return dst, nil
+}

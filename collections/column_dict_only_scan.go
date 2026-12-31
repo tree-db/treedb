@@ -131,13 +131,16 @@ func (c *Collection) ScanColumnStringDictionariesParallel(
 	if err := ctx.Err(); err != nil {
 		return ColumnarBatchScanStats{}, err
 	}
+	if colName == "" {
+		return ColumnarBatchScanStats{}, fmt.Errorf("%w: empty column name", ErrColumnQueryPlanUnsupported)
+	}
 
 	if c.RLSEnabled() {
-		rlsResolved, rlsErr := c.ResolveRLSRead(ctx)
+		_, _, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
 		if rlsErr != nil {
 			return ColumnarBatchScanStats{}, rlsErr
 		}
-		if !rlsResolved.Bypass {
+		if !bypass {
 			return ColumnarBatchScanStats{}, fmt.Errorf("%w: dictionary-only scan is disabled when RLS is enforced", ErrColumnQueryPlanUnsupported)
 		}
 	}
@@ -162,16 +165,6 @@ func (c *Collection) ScanColumnStringDictionariesParallel(
 	}
 	if err := validateColumnStringDictScanSnapshotView(view); err != nil {
 		return ColumnarBatchScanStats{}, err
-	}
-	if len(view.AssetRefs) == 0 {
-		return ColumnarBatchScanStats{}, nil
-	}
-	if len(view.TypedColumnPartRefs) == 0 {
-		return ColumnarBatchScanStats{}, fmt.Errorf("%w: no typed_column_part assets in manifest", ErrColumnQueryPlanUnsupported)
-	}
-
-	if colName == "" {
-		return ColumnarBatchScanStats{}, fmt.Errorf("%w: empty column name", ErrColumnQueryPlanUnsupported)
 	}
 
 	fields := columnStoreTypedColumnPartFields(view.FullConfig)
@@ -201,6 +194,12 @@ func (c *Collection) ScanColumnStringDictionariesParallel(
 	if targetField.ValueType != ColumnStoreValueString || !targetField.Dictionary || targetField.Nullable {
 		return ColumnarBatchScanStats{}, fmt.Errorf("%w: column %q requires non-nullable dictionary-encoded string (type=%s dict=%v nullable=%v)",
 			ErrColumnQueryPlanUnsupported, colName, targetField.ValueType, targetField.Dictionary, targetField.Nullable)
+	}
+	if len(view.AssetRefs) == 0 {
+		return ColumnarBatchScanStats{}, nil
+	}
+	if len(view.TypedColumnPartRefs) == 0 {
+		return ColumnarBatchScanStats{}, fmt.Errorf("%w: no typed_column_part assets in manifest", ErrColumnQueryPlanUnsupported)
 	}
 	resolvedName := targetField.Name
 	if resolvedName == "" {

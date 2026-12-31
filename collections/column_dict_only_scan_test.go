@@ -413,6 +413,81 @@ func TestScanColumnStringDictionariesParallel_UnsupportedFailClosed(t *testing.T
 			t.Fatal("expected error for decoded rows != physical rows")
 		}
 	})
+
+	t.Run("rls_read_filter_not_invoked_for_non_bypass_principal", func(t *testing.T) {
+		_, _, col, cleanup := openDictOnlyTestCollection(t, "dict_only_rls_no_readfilter", []ColumnStoreColumn{
+			{Name: "tenant", Path: "tenant", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+			{Name: "s", Path: "s", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+		}, ColumnRetainedPayloadNonColumn, nil)
+		defer cleanup()
+
+		if _, err := col.InsertBatch([][]byte{[]byte("1")}, [][]byte{[]byte(`{"tenant":"t1","s":"a"}`)}); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		readFilterCalled := false
+		col.SetRLSPolicy(RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant",
+			ReadFilter: func(_ Principal) ([]RLSPredicate, bool) {
+				readFilterCalled = true
+				return nil, false
+			},
+		})
+
+		// Missing principal still fails closed with ErrRLSMissingPrincipal.
+		_, err := col.ScanColumnStringDictionariesParallel(ctx, "s", ColumnStringDictScanOptions{}, func(_ int, _ *ColumnStringDictionaryPart) error { return nil })
+		if !errors.Is(err, ErrRLSMissingPrincipal) {
+			t.Fatalf("missing principal err=%v want ErrRLSMissingPrincipal", err)
+		}
+
+		// Valid non-bypass principal must return ErrColumnQueryPlanUnsupported
+		// without invoking ReadFilter (so query layer falls back to RLS scan).
+		t1Ctx := WithPrincipal(ctx, Principal{TenantID: "t1"})
+		_, err = col.ScanColumnStringDictionariesParallel(t1Ctx, "s", ColumnStringDictScanOptions{}, func(_ int, _ *ColumnStringDictionaryPart) error { return nil })
+		if !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+			t.Fatalf("non-bypass principal err=%v want ErrColumnQueryPlanUnsupported", err)
+		}
+		if readFilterCalled {
+			t.Fatal("ReadFilter should not be evaluated when rejecting dictionary-only fast path")
+		}
+	})
+
+	t.Run("empty_manifest_still_validates_column_eligibility", func(t *testing.T) {
+		_, _, col, cleanup := openDictOnlyTestCollection(t, "dict_only_empty_col_check", []ColumnStoreColumn{
+			{Name: "s", Path: "s", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+			{Name: "s_null", Path: "s_null", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+		}, ColumnRetainedPayloadNonColumn, nil)
+		defer cleanup()
+
+		// Produce an active column manifest with zero surviving asset refs
+		// (insert -> delete -> compact).
+		if _, err := col.InsertBatch([][]byte{[]byte("1")}, [][]byte{[]byte(`{"s":"a","s_null":"b"}`)}); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		if err := col.Delete([]byte("1")); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if _, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{Force: true}); err != nil {
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+
+		for _, badCol := range []string{"", "undeclared", "s_null"} {
+			_, err := col.ScanColumnStringDictionariesParallel(ctx, badCol, ColumnStringDictScanOptions{}, func(_ int, _ *ColumnStringDictionaryPart) error { return nil })
+			if !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+				t.Fatalf("empty manifest col=%q err=%v want ErrColumnQueryPlanUnsupported", badCol, err)
+			}
+		}
+		stats, err := col.ScanColumnStringDictionariesParallel(ctx, "s", ColumnStringDictScanOptions{}, func(_ int, _ *ColumnStringDictionaryPart) error {
+			t.Fatal("unexpected callback on empty manifest")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("empty manifest eligible col err=%v", err)
+		}
+		if stats.PartsScanned != 0 || stats.RowsScanned != 0 {
+			t.Fatalf("empty manifest stats=%+v want zeros", stats)
+		}
+	})
 }
 
 func TestScanColumnStringDictionariesParallel_ZeroRowCodeIOAndCorruptDictFailClosed(t *testing.T) {

@@ -785,6 +785,9 @@ func (c *Collection) loadInsertOnlyTypedCompactPart(
 	if err != nil {
 		return fmt.Errorf("collections: typed-column reconstruction read generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
 	}
+	// TreeDB is pre-alpha; omit-PK retained-non-column parts MUST carry the
+	// implicit __treedb_retained_locator column (fail closed if absent rather
+	// than synthesizing empty locators and silently dropping undeclared fields).
 	part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
 		Fields:                 fields,
 		SchemaVersion:          uint32(state.cfg.SchemaHash),
@@ -2395,6 +2398,9 @@ func (c *Collection) loadInsertOnlyPointerFreePart(
 	if err != nil {
 		return fmt.Errorf("collections: typed-column reconstruction read generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
 	}
+	// TreeDB is pre-alpha; omit-PK retained-non-column parts MUST carry the
+	// implicit __treedb_retained_locator column (fail closed if absent rather
+	// than synthesizing empty locators and silently dropping undeclared fields).
 	part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
 		Fields:                 fields,
 		SchemaVersion:          uint32(state.cfg.SchemaHash),

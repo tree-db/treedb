@@ -624,6 +624,74 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 	if maxResults < 0 {
 		return nil, false, fmt.Errorf("collections: max results must not be negative")
 	}
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return nil, false, err
+	}
+	scanCap := maxScan
+	if filter.MaxScanDocuments > 0 && (scanCap <= 0 || filter.MaxScanDocuments < scanCap) {
+		scanCap = filter.MaxScanDocuments
+	}
+	if scanCap <= 0 {
+		scanCap = math.MaxInt
+	}
+
+	meta := c.currentMeta()
+	if columnStoreOmitPrimaryKeyIndex(meta) {
+		if !columnStoreMetaUsesImplicitRetainedLocator(meta) {
+			return nil, false, ErrPrimaryKeyIndexOmitted
+		}
+		var jsonScratch []byte
+		initialCap := 16
+		if maxResults > 0 && maxResults < initialCap {
+			initialCap = maxResults
+		}
+		out := make([]DocumentRecord, 0, initialCap)
+		reachedLimit := false
+		rlsCtx := &scanRLSContext{
+			ctx:                  ctx,
+			maxDocuments:         scanCap,
+			countDeniedTowardMax: true,
+		}
+		scanTruncated, scanErr := c.scanOmitPKRetainedDocumentsRangeWithFlushState(
+			ctx,
+			PrimaryKeyRangeScanOptions{},
+			scanCap,
+			func(rec BorrowedDocumentRecord) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				ok, err := matchCompiledStoredDocumentFilter(DocumentFormatJSON, rec.Document, compiledFilter, nil, &jsonScratch)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					return true, nil
+				}
+				out = append(out, DocumentRecord{
+					ID:       bytes.Clone(rec.ID),
+					Document: bytes.Clone(rec.Document),
+				})
+				if maxResults > 0 && len(out) >= maxResults {
+					reachedLimit = true
+					return false, nil
+				}
+				return true, nil
+			},
+			true,
+			rlsCtx,
+			false,
+			false,
+		)
+		if scanErr != nil {
+			return nil, false, scanErr
+		}
+		if reachedLimit {
+			scanTruncated = false
+		}
+		return out, scanTruncated, nil
+	}
+
 	var (
 		rlsEnforce   bool
 		rlsPrincipal Principal
@@ -640,19 +708,6 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 			rlsPolicy = policy
 		}
 	}
-	compiledFilter, err := compileDocumentFilter(filter)
-	if err != nil {
-		return nil, false, err
-	}
-	scanCap := maxScan
-	if filter.MaxScanDocuments > 0 && (scanCap <= 0 || filter.MaxScanDocuments < scanCap) {
-		scanCap = filter.MaxScanDocuments
-	}
-	if scanCap <= 0 {
-		scanCap = math.MaxInt
-	}
-
-	meta := c.currentMeta()
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
 	if !rlsEnforce {
 		if len(filter.Or) == 0 {
@@ -1646,11 +1701,23 @@ func (c *Collection) ScanBorrowedDocumentsRangeFuncContext(ctx context.Context, 
 		if opts.HasStart || opts.HasEnd || opts.Reverse || !columnStoreMetaUsesImplicitRetainedLocator(c.currentMeta()) {
 			return false, ErrPrimaryKeyIndexOmitted
 		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		// Resolve authorization against the captured snapshot / native cut and
+		// apply maxDocuments + truncation strictly to visible rows.
+		return c.scanOmitPKRetainedDocumentsRangeWithFlushState(
+			ctx,
+			opts,
+			maxDocuments,
+			fn,
+			true,
+			&scanRLSContext{ctx: ctx, maxDocuments: maxDocuments},
+			false,
+			false,
+		)
 	}
 	if !c.RLSEnabled() {
-		if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-			return c.scanOmitPKRetainedDocumentsRange(ctx, opts, maxDocuments, fn, c.privateStagingLease != nil)
-		}
 		return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
 	}
 	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
@@ -1658,9 +1725,6 @@ func (c *Collection) ScanBorrowedDocumentsRangeFuncContext(ctx context.Context, 
 		return false, err
 	}
 	if bypass {
-		if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-			return c.scanOmitPKRetainedDocumentsRange(ctx, opts, maxDocuments, fn, true)
-		}
 		return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
 	}
 	format := c.rlsDocFormat()
@@ -1682,9 +1746,6 @@ func (c *Collection) ScanBorrowedDocumentsRangeFuncContext(ctx context.Context, 
 			return true, nil
 		}
 		return fn(rec)
-	}
-	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-		return c.scanOmitPKRetainedDocumentsRange(ctx, opts, maxDocuments, wrappedFn, true)
 	}
 	return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, wrappedFn)
 }

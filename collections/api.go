@@ -34595,17 +34595,19 @@ func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte)
 // collection is exhausted, or fn returns false. The returned boolean is true
 // only when additional documents were present beyond the maxDocuments limit.
 type scanRLSContext struct {
-	ctx            context.Context
-	maxDocuments   int
-	explicitBypass bool
-	emitted        int
-	truncated      bool
-	p              Principal
-	policy         RLSPolicy
-	bypass         bool
-	docFormat      DocumentFormat
-	mat            *StoredDocumentJSONMaterializer
-	rlsScratch     []byte
+	ctx                  context.Context
+	maxDocuments         int
+	explicitBypass       bool
+	countDeniedTowardMax bool
+	beforeRLSCheck       func() error
+	emitted              int
+	truncated            bool
+	p                    Principal
+	policy               RLSPolicy
+	bypass               bool
+	docFormat            DocumentFormat
+	mat                  *StoredDocumentJSONMaterializer
+	rlsScratch           []byte
 }
 
 func (c *Collection) ScanDocumentsFunc(maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {

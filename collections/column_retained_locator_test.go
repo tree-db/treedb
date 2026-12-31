@@ -1297,6 +1297,32 @@ func TestOmitPKRetainedLocator_FailClosedWhenCapturedCutRequiresRLS(t *testing.T
 		}); !errors.Is(err, ErrRLSMissingPrincipal) {
 			t.Fatalf("ScanBorrowedDocumentsParallelPartitions err=%v want ErrRLSMissingPrincipal", err)
 		}
+		if _, _, err := col.ScanDocumentsByFilter(noPrincipalCtx, DocumentFilter{}, 10, 100); !errors.Is(err, ErrRLSMissingPrincipal) {
+			t.Fatalf("ScanDocumentsByFilter err=%v want ErrRLSMissingPrincipal", err)
+		}
+
+		// Re-enable policy and verify ScanBorrowedDocumentsRangeFuncContext
+		// applies maxDocuments + truncated strictly after RLS filtering:
+		// fixture rows have did:plc:user00000, user00001, user00002, user00003.
+		mgr.SetCollectionRLSPolicy("rls_captured_cut", RLSPolicy{
+			Enabled:     true,
+			TenantField: "did",
+		})
+		lateTenantCtx := WithPrincipal(context.Background(), Principal{TenantID: "did:plc:user00003"})
+		var gotDocs int
+		trunc, err := col.ScanBorrowedDocumentsRangeFuncContext(lateTenantCtx, PrimaryKeyRangeScanOptions{}, 1, func(rec BorrowedDocumentRecord) (bool, error) {
+			if !bytes.Contains(rec.Document, []byte("did:plc:user00003")) {
+				t.Fatalf("unexpected unauthorized doc: %s", string(rec.Document))
+			}
+			gotDocs++
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanBorrowedDocumentsRangeFuncContext(lateTenant): %v", err)
+		}
+		if gotDocs != 1 || trunc {
+			t.Fatalf("ScanBorrowedDocumentsRangeFuncContext(lateTenant): gotDocs=%d trunc=%v want 1, false", gotDocs, trunc)
+		}
 	}
 
 	t.Run("Snapshot", func(t *testing.T) { runCase(t, false) })

@@ -44,7 +44,7 @@ const (
 
 	defaultOmitPKRetainedBlockCacheBlocks        = 64
 	defaultOmitPKRetainedBlockCacheMaxBytes      = 32 << 20
-	minOmitPKRetainedBlockCacheMaxBytesPerWorker = 4 << 20
+	minOmitPKRetainedBlockCacheMaxBytesPerWorker = 64 << 10
 )
 
 func init() {
@@ -737,9 +737,18 @@ func (c *Collection) wrapOmitPKScanWithRLS(
 		}, nil
 	}
 	var jsonScratch []byte
-	return math.MaxInt, func(rec BorrowedDocumentRecord) (bool, error) {
+	effectiveMax = math.MaxInt
+	if rlsCtx.countDeniedTowardMax {
+		effectiveMax = maxDocuments
+	}
+	return effectiveMax, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := rlsCtx.ctx.Err(); err != nil {
 			return false, err
+		}
+		if rlsCtx.beforeRLSCheck != nil {
+			if err := rlsCtx.beforeRLSCheck(); err != nil {
+				return false, err
+			}
 		}
 		allowed, checkErr := c.checkRLSReadWithMaterializer(rlsCtx.ctx, rlsCtx.p, rlsCtx.policy, DocumentFormatJSON, rec.Document, nil, &jsonScratch)
 		if checkErr != nil {
@@ -748,11 +757,13 @@ func (c *Collection) wrapOmitPKScanWithRLS(
 		if !allowed {
 			return true, nil
 		}
-		if rlsCtx.emitted >= rlsCtx.maxDocuments {
-			rlsCtx.truncated = true
-			return false, nil
+		if !rlsCtx.countDeniedTowardMax {
+			if rlsCtx.emitted >= rlsCtx.maxDocuments {
+				rlsCtx.truncated = true
+				return false, nil
+			}
+			rlsCtx.emitted++
 		}
-		rlsCtx.emitted++
 		return fn(rec)
 	}, nil
 }
@@ -1101,17 +1112,92 @@ func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
 // document reconstruction across active generations (and row chunks within
 // large generations) for omit_primary_key_index = true,
 // retained_payload = 'non-column' collections.
+func (c *Collection) wrapParallelWorkerWithRLS(
+	ctx context.Context,
+	opts ParallelRowScanOptions,
+	p Principal,
+	policy RLSPolicy,
+	format DocumentFormat,
+	origWorkerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error {
+	return func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		var mat *StoredDocumentJSONMaterializer
+		if format == DocumentFormatTemplateV1 {
+			var matErr error
+			mat, matErr = c.NewStoredDocumentJSONMaterializer()
+			if matErr != nil {
+				return matErr
+			}
+			defer func() { _ = mat.Close() }()
+		}
+		var jsonScratch []byte
+		var scratchCharged int64
+		defer func() {
+			jsonScratch = nil
+			if scratchCharged > 0 && opts.AdmitRLSMaterializeBytes != nil {
+				_ = opts.AdmitRLSMaterializeBytes(-scratchCharged)
+				scratchCharged = 0
+			}
+		}()
+		filteredNext := func() (BorrowedDocumentRecord, bool, error) {
+			for {
+				rec, ok, err := next()
+				if err != nil || !ok {
+					return rec, ok, err
+				}
+				if opts.BeforeRLSCheck != nil {
+					if err := opts.BeforeRLSCheck(); err != nil {
+						return BorrowedDocumentRecord{}, false, err
+					}
+				}
+				var maxMatBytes int64
+				if opts.MaxRLSMaterializeBytes != nil {
+					maxMatBytes, err = opts.MaxRLSMaterializeBytes()
+					if err != nil {
+						return BorrowedDocumentRecord{}, false, err
+					}
+				}
+				if opts.AdmitRLSMaterializeBytes != nil && mat != nil && len(rec.Document) > 0 &&
+					(format == DocumentFormatTemplateV1 || hasTemplateV1Magic(rec.Document, templateV1StoredMagic) || hasTemplateV1Magic(rec.Document, templateV1InputMagic)) {
+					exactLen, lenErr := mat.MaterializedJSONLen(rec.Document, maxMatBytes)
+					if lenErr != nil {
+						return BorrowedDocumentRecord{}, false, lenErr
+					}
+					if exactLen > scratchCharged {
+						needDelta := exactLen - scratchCharged
+						if admitErr := opts.AdmitRLSMaterializeBytes(needDelta); admitErr != nil {
+							return BorrowedDocumentRecord{}, false, admitErr
+						}
+						scratchCharged += needDelta
+						jsonScratch = make([]byte, 0, int(exactLen))
+					}
+					if maxMatBytes > 0 && scratchCharged > maxMatBytes {
+						maxMatBytes = scratchCharged
+					}
+				}
+				allowed, rlsCheckErr := c.checkRLSReadWithMaterializerBounded(ctx, p, policy, format, rec.Document, mat, &jsonScratch, maxMatBytes)
+				if rlsCheckErr != nil {
+					return BorrowedDocumentRecord{}, false, rlsCheckErr
+				}
+				if allowed {
+					return rec, true, nil
+				}
+			}
+		}
+		return origWorkerFn(workerID, filteredNext)
+	}
+}
+
 func (c *Collection) scanOmitPKRetainedDocumentsParallel(
 	ctx context.Context,
 	opts ParallelRowScanOptions,
-	allowRequiresRLS bool,
 	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) error {
 	if len(opts.StartID) > 0 || len(opts.EndID) > 0 {
 		return ErrPrimaryKeyIndexOmitted
 	}
 	if c.nativeJSON != nil {
-		return c.scanOmitPKRetainedDocumentsParallelSingleWorker(ctx, allowRequiresRLS, workerFn)
+		return c.scanOmitPKRetainedDocumentsParallelSingleWorker(ctx, opts, workerFn)
 	}
 	if c.db == nil {
 		return errCollectionDBNil
@@ -1124,7 +1210,7 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallel(
 		return backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, true)
 	if err != nil {
 		return err
 	}
@@ -1134,8 +1220,16 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallel(
 	if !columnStoreMetaUsesImplicitRetainedLocator(catalog.meta) {
 		return ErrPrimaryKeyIndexOmitted
 	}
-	if !allowRequiresRLS && c.privateStagingLease == nil && (catalog.meta.RequiresRLS || c.RLSEnabled()) {
-		return ErrRLSMissingPrincipal
+	// Resolve RLS against the exact captured snapshot metadata before spawning
+	// any workers so metadata swaps cannot bypass authorization.
+	if c.privateStagingLease == nil {
+		p, policy, bypass, rlsErr := c.resolveRLSPrincipalForMeta(ctx, catalog.meta)
+		if rlsErr != nil {
+			return rlsErr
+		}
+		if !bypass && policy.Enabled {
+			workerFn = c.wrapParallelWorkerWithRLS(ctx, opts, p, policy, normalizedDocumentFormat(catalog.meta.Options.DocumentFormat), workerFn)
+		}
 	}
 	cfg := *catalog.meta.Options.ColumnStore
 	manifestRoot := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
@@ -1168,6 +1262,13 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallel(
 	if workers < 1 {
 		workers = 1
 	}
+	maxWorkers := runtime.GOMAXPROCS(0) * 2
+	if maxWorkers < 4 {
+		maxWorkers = 4
+	}
+	if workers > maxWorkers {
+		workers = maxWorkers
+	}
 
 	// Build row-chunk tasks so both multi-part L0 tables and single-part
 	// GlobalSortMerge L1 tables parallelize cleanly across workers.
@@ -1186,13 +1287,15 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallel(
 
 func (c *Collection) scanOmitPKRetainedDocumentsParallelSingleWorker(
 	ctx context.Context,
-	allowRequiresRLS bool,
+	opts ParallelRowScanOptions,
 	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) error {
 	// Native COW mode uses a single worker via streaming channel/callback so
-	// read cut ownership stays pinned on one goroutine. Distinguish internal
-	// worker-stopped cancellation from caller ctx cancellation so context
-	// errors are never masked as clean EOF.
+	// read cut ownership stays pinned on one goroutine. Authorization is
+	// resolved inside scanOmitPKRetainedDocumentsRangeWithFlushState against
+	// the exact captured native metadata. Distinguish internal worker-stopped
+	// cancellation from caller ctx cancellation so context errors are never
+	// masked as clean EOF.
 	type item struct {
 		rec BorrowedDocumentRecord
 		err error
@@ -1203,10 +1306,15 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelSingleWorker(
 	signalStop := func() { stopOnce.Do(func() { close(stopProducer) }) }
 	var producerErr error
 	producerDone := make(chan struct{})
+	rlsCtx := &scanRLSContext{
+		ctx:            ctx,
+		maxDocuments:   math.MaxInt,
+		beforeRLSCheck: opts.BeforeRLSCheck,
+	}
 	go func() {
 		defer close(producerDone)
 		defer close(ch)
-		_, producerErr = c.scanOmitPKRetainedDocumentsRange(ctx, PrimaryKeyRangeScanOptions{}, math.MaxInt, func(rec BorrowedDocumentRecord) (bool, error) {
+		_, producerErr = c.scanOmitPKRetainedDocumentsRangeWithFlushState(ctx, PrimaryKeyRangeScanOptions{}, math.MaxInt, func(rec BorrowedDocumentRecord) (bool, error) {
 			cloned := BorrowedDocumentRecord{
 				ID:       bytes.Clone(rec.ID),
 				Document: bytes.Clone(rec.Document),
@@ -1219,7 +1327,7 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelSingleWorker(
 			case <-ctx.Done():
 				return false, ctx.Err()
 			}
-		}, allowRequiresRLS)
+		}, true, rlsCtx, false, false)
 	}()
 	next := func() (BorrowedDocumentRecord, bool, error) {
 		it, ok := <-ch

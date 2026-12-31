@@ -93,86 +93,18 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	allowRequiresRLS := c.privateStagingLease != nil
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return c.scanOmitPKRetainedDocumentsParallel(ctx, opts, workerFn)
+	}
 	if c.RLSEnabled() {
 		p, policy, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
 		if rlsErr != nil {
 			return rlsErr
 		}
-		allowRequiresRLS = true
 		if !bypass {
 			format := c.rlsDocFormat()
-			origWorkerFn := workerFn
-			workerFn = func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error {
-				var mat *StoredDocumentJSONMaterializer
-				if format == DocumentFormatTemplateV1 {
-					var matErr error
-					mat, matErr = c.NewStoredDocumentJSONMaterializer()
-					if matErr != nil {
-						return matErr
-					}
-					defer func() { _ = mat.Close() }()
-				}
-				var jsonScratch []byte
-				var scratchCharged int64
-				defer func() {
-					jsonScratch = nil
-					if scratchCharged > 0 && opts.AdmitRLSMaterializeBytes != nil {
-						_ = opts.AdmitRLSMaterializeBytes(-scratchCharged)
-						scratchCharged = 0
-					}
-				}()
-				filteredNext := func() (BorrowedDocumentRecord, bool, error) {
-					for {
-						rec, ok, err := next()
-						if err != nil || !ok {
-							return rec, ok, err
-						}
-						if opts.BeforeRLSCheck != nil {
-							if err := opts.BeforeRLSCheck(); err != nil {
-								return BorrowedDocumentRecord{}, false, err
-							}
-						}
-						var maxMatBytes int64
-						if opts.MaxRLSMaterializeBytes != nil {
-							maxMatBytes, err = opts.MaxRLSMaterializeBytes()
-							if err != nil {
-								return BorrowedDocumentRecord{}, false, err
-							}
-						}
-						if opts.AdmitRLSMaterializeBytes != nil && mat != nil && len(rec.Document) > 0 &&
-							(format == DocumentFormatTemplateV1 || hasTemplateV1Magic(rec.Document, templateV1StoredMagic) || hasTemplateV1Magic(rec.Document, templateV1InputMagic)) {
-							exactLen, lenErr := mat.MaterializedJSONLen(rec.Document, maxMatBytes)
-							if lenErr != nil {
-								return BorrowedDocumentRecord{}, false, lenErr
-							}
-							if exactLen > scratchCharged {
-								needDelta := exactLen - scratchCharged
-								if admitErr := opts.AdmitRLSMaterializeBytes(needDelta); admitErr != nil {
-									return BorrowedDocumentRecord{}, false, admitErr
-								}
-								scratchCharged += needDelta
-								jsonScratch = make([]byte, 0, int(exactLen))
-							}
-							if maxMatBytes > 0 && scratchCharged > maxMatBytes {
-								maxMatBytes = scratchCharged
-							}
-						}
-						allowed, rlsCheckErr := c.checkRLSReadWithMaterializerBounded(ctx, p, policy, format, rec.Document, mat, &jsonScratch, maxMatBytes)
-						if rlsCheckErr != nil {
-							return BorrowedDocumentRecord{}, false, rlsCheckErr
-						}
-						if allowed {
-							return rec, true, nil
-						}
-					}
-				}
-				return origWorkerFn(workerID, filteredNext)
-			}
+			workerFn = c.wrapParallelWorkerWithRLS(ctx, opts, p, policy, format, workerFn)
 		}
-	}
-	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-		return c.scanOmitPKRetainedDocumentsParallel(ctx, opts, allowRequiresRLS, workerFn)
 	}
 	workers := opts.Workers
 	if workers <= 0 {
@@ -258,94 +190,32 @@ func (c *Collection) ScanBorrowedDocumentsParallelPartitions(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	allowRequiresRLS := c.privateStagingLease != nil
-	if c.RLSEnabled() {
-		p, policy, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
-		if rlsErr != nil {
-			return rlsErr
-		}
-		allowRequiresRLS = true
-		if !bypass {
-			format := c.rlsDocFormat()
-			origPartitionFn := partitionFn
-			partitionFn = func(partitionID, numPartitions int, next func() (BorrowedDocumentRecord, bool, error)) error {
-				var mat *StoredDocumentJSONMaterializer
-				if format == DocumentFormatTemplateV1 {
-					var matErr error
-					mat, matErr = c.NewStoredDocumentJSONMaterializer()
-					if matErr != nil {
-						return matErr
-					}
-					defer func() { _ = mat.Close() }()
-				}
-				var jsonScratch []byte
-				var scratchCharged int64
-				defer func() {
-					jsonScratch = nil
-					if scratchCharged > 0 && opts.AdmitRLSMaterializeBytes != nil {
-						_ = opts.AdmitRLSMaterializeBytes(-scratchCharged)
-						scratchCharged = 0
-					}
-				}()
-				filteredNext := func() (BorrowedDocumentRecord, bool, error) {
-					for {
-						rec, ok, err := next()
-						if err != nil || !ok {
-							return rec, ok, err
-						}
-						if opts.BeforeRLSCheck != nil {
-							if err := opts.BeforeRLSCheck(); err != nil {
-								return BorrowedDocumentRecord{}, false, err
-							}
-						}
-						var maxMatBytes int64
-						if opts.MaxRLSMaterializeBytes != nil {
-							maxMatBytes, err = opts.MaxRLSMaterializeBytes()
-							if err != nil {
-								return BorrowedDocumentRecord{}, false, err
-							}
-						}
-						if opts.AdmitRLSMaterializeBytes != nil && mat != nil && len(rec.Document) > 0 &&
-							(format == DocumentFormatTemplateV1 || hasTemplateV1Magic(rec.Document, templateV1StoredMagic) || hasTemplateV1Magic(rec.Document, templateV1InputMagic)) {
-							exactLen, lenErr := mat.MaterializedJSONLen(rec.Document, maxMatBytes)
-							if lenErr != nil {
-								return BorrowedDocumentRecord{}, false, lenErr
-							}
-							if exactLen > scratchCharged {
-								needDelta := exactLen - scratchCharged
-								if admitErr := opts.AdmitRLSMaterializeBytes(needDelta); admitErr != nil {
-									return BorrowedDocumentRecord{}, false, admitErr
-								}
-								scratchCharged += needDelta
-								jsonScratch = make([]byte, 0, int(exactLen))
-							}
-							if maxMatBytes > 0 && scratchCharged > maxMatBytes {
-								maxMatBytes = scratchCharged
-							}
-						}
-						allowed, rlsCheckErr := c.checkRLSReadWithMaterializerBounded(ctx, p, policy, format, rec.Document, mat, &jsonScratch, maxMatBytes)
-						if rlsCheckErr != nil {
-							return BorrowedDocumentRecord{}, false, rlsCheckErr
-						}
-						if allowed {
-							return rec, true, nil
-						}
-					}
-				}
-				return origPartitionFn(partitionID, numPartitions, filteredNext)
-			}
-		}
-	}
 	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		singleOpts := opts
 		singleOpts.Workers = 1
-		err := c.scanOmitPKRetainedDocumentsParallel(ctx, singleOpts, allowRequiresRLS, func(_ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		err := c.scanOmitPKRetainedDocumentsParallel(ctx, singleOpts, func(_ int, next func() (BorrowedDocumentRecord, bool, error)) error {
 			return partitionFn(0, 1, next)
 		})
 		if errors.Is(err, ErrStopParallelPartitionScan) {
 			return nil
 		}
 		return err
+	}
+	if c.RLSEnabled() {
+		p, policy, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return rlsErr
+		}
+		if !bypass {
+			format := c.rlsDocFormat()
+			origPartitionFn := partitionFn
+			partitionFn = func(partitionID, numPartitions int, next func() (BorrowedDocumentRecord, bool, error)) error {
+				wrapped := c.wrapParallelWorkerWithRLS(ctx, opts, p, policy, format, func(_ int, filteredNext func() (BorrowedDocumentRecord, bool, error)) error {
+					return origPartitionFn(partitionID, numPartitions, filteredNext)
+				})
+				return wrapped(partitionID, next)
+			}
+		}
 	}
 	workers := opts.Workers
 	if workers <= 0 {

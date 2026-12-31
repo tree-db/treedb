@@ -2933,12 +2933,15 @@ const (
 	txnOpDelete
 )
 
+type TxnConcurrentRebaseBatchFunc func(idx int, current []byte) (replacement []byte, changed bool, handled bool, err error)
+
 type txnRebaseBatchHandle struct {
-	commitFn         TxnReadCommittedRebaseBatchFunc
-	onRebaseResolved func()
-	onCommitCleanup  func()
-	needsCleanup     bool
-	needsRelease     bool
+	commitFn           TxnReadCommittedRebaseBatchFunc
+	concurrentCommitFn TxnConcurrentRebaseBatchFunc
+	onRebaseResolved   func()
+	onCommitCleanup    func()
+	needsCleanup       bool
+	needsRelease       bool
 }
 
 func (h *txnRebaseBatchHandle) takeCleanup() func() {
@@ -3378,6 +3381,7 @@ type txnCollectionState struct {
 	rebases                    map[string]TxnReadCommittedRebaseFunc
 	indexedRebaseCount         int
 	rebaseBatches              []*txnRebaseBatchHandle
+	lastRebaseBatch            *txnRebaseBatchHandle
 	reads                      map[string]struct{}
 	scanned                    bool
 	lockedReadCache            map[string]lockedReadSpan // spans into lockedReadArena for exclusively locked (RowLockModeUpdate) keys without staged writes
@@ -3457,6 +3461,7 @@ func (st *txnCollectionState) drainAndClearRebaseBatchesLocked(dst []func()) []f
 		st.rebaseBatches[i] = nil
 	}
 	st.rebaseBatches = nil
+	st.lastRebaseBatch = nil
 	st.indexedRebaseCount = 0
 	return dst
 }
@@ -7258,6 +7263,23 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexedWithPreloadedDocs(
 	return tx.stageReadCommittedRebaseBatchIndexed(collectionName, ids, preloadedDocs, applyFn, commitFn, onRebaseResolved, onCommitCleanup)
 }
 
+// SetLastReadCommittedRebaseBatchConcurrentCommitFn attaches a stateless,
+// goroutine-safe fast-path commit callback to the most recently registered
+// indexed rebase batch on collectionName. When set, wave Step A may invoke it
+// concurrently across distinct keys of the same transaction.
+func (tx *Transaction) SetLastReadCommittedRebaseBatchConcurrentCommitFn(collectionName string, fn TxnConcurrentRebaseBatchFunc) {
+	if tx == nil || fn == nil {
+		return
+	}
+	tx.mu.Lock()
+	if !tx.closed {
+		if st := tx.lookupColLocked(collectionName); st != nil && st.lastRebaseBatch != nil {
+			st.lastRebaseBatch.concurrentCommitFn = fn
+		}
+	}
+	tx.mu.Unlock()
+}
+
 func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 	collectionName string,
 	ids, preloadedDocs [][]byte,
@@ -7322,6 +7344,7 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 			st.oversizedMaps |= txnStateOversizedRebases
 		}
 		if stagedRebase > 0 {
+			st.lastRebaseBatch = batchHandle
 			if batchHandle != nil && (onCommitCleanup != nil || onRebaseResolved != nil) {
 				st.rebaseBatches = append(st.rebaseBatches, batchHandle)
 				handleRegistered = true
@@ -7330,6 +7353,8 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 			if c := getTxnRebaseCounters(tx.manager); c != nil {
 				c.staged.Add(stagedRebase)
 			}
+		} else {
+			st.lastRebaseBatch = nil
 		}
 	}()
 
@@ -10009,6 +10034,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			}
 			st.indexedRebaseCount = saved.indexedRebaseCount
 			st.rebaseBatches = cloneTxnRebaseBatches(saved.rebaseBatches)
+			st.lastRebaseBatch = nil
 			st.hasWrites = saved.hasWrites
 			st.meta = saved.meta
 			st.snapNonTxnCleanToken = saved.snapNonTxnCleanToken

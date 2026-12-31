@@ -142,6 +142,75 @@ func memTableColIsJSON(tbl *memTable, id *IdentExpr) bool {
 }
 
 func checkDocIntWidthBounds(col collections.RowColumnDef, v int64) error {
+	if col.Type == collections.RowColInt64 && col.ArrayElementType == "" {
+		raw := strings.TrimSpace(rowDeclaredSQLType(col))
+		switch len(raw) {
+		case 0:
+			return nil
+		case 3:
+			if strings.EqualFold(raw, "INT") {
+				if v < math.MinInt32 || v > math.MaxInt32 {
+					return schemaErr("22003", "integer out of range for column %q", col.Name)
+				}
+				return nil
+			}
+		case 4:
+			if strings.EqualFold(raw, "INT8") {
+				return nil
+			}
+			if strings.EqualFold(raw, "INT4") {
+				if v < math.MinInt32 || v > math.MaxInt32 {
+					return schemaErr("22003", "integer out of range for column %q", col.Name)
+				}
+				return nil
+			}
+			if strings.EqualFold(raw, "INT2") {
+				if v < math.MinInt16 || v > math.MaxInt16 {
+					return schemaErr("22003", "smallint out of range for column %q", col.Name)
+				}
+				return nil
+			}
+		case 5:
+			if strings.EqualFold(raw, "INT64") {
+				return nil
+			}
+		case 6:
+			if strings.EqualFold(raw, "BIGINT") {
+				return nil
+			}
+			if strings.EqualFold(raw, "SERIAL") {
+				if v < math.MinInt32 || v > math.MaxInt32 {
+					return schemaErr("22003", "integer out of range for column %q", col.Name)
+				}
+				return nil
+			}
+		case 7:
+			if strings.EqualFold(raw, "INTEGER") {
+				if v < math.MinInt32 || v > math.MaxInt32 {
+					return schemaErr("22003", "integer out of range for column %q", col.Name)
+				}
+				return nil
+			}
+		case 8:
+			if strings.EqualFold(raw, "SMALLINT") {
+				if v < math.MinInt16 || v > math.MaxInt16 {
+					return schemaErr("22003", "smallint out of range for column %q", col.Name)
+				}
+				return nil
+			}
+		case 9:
+			if strings.EqualFold(raw, "BIGSERIAL") {
+				return nil
+			}
+		case 11:
+			if strings.EqualFold(raw, "SMALLSERIAL") {
+				if v < math.MinInt16 || v > math.MaxInt16 {
+					return schemaErr("22003", "smallint out of range for column %q", col.Name)
+				}
+				return nil
+			}
+		}
+	}
 	switch TypeFromRowColumn(col).Kind {
 	case SQLTypeInt2:
 		if v < math.MinInt16 || v > math.MaxInt16 {

@@ -1991,10 +1991,12 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 	var (
 		changes          [nativeMultiPrimaryFastMax]nativeJSONPrimaryChange
 		bucketCounts     [nativeMultiPrimaryFastMax]int
+		colRunCounts     [nativeMultiPrimaryFastMax]int
 		colHasRebase     [nativeMultiPrimaryFastMax]bool
 		anyRebasePlan    bool
 		numCols          int
 		totalMuts        int
+		totalRuns        int
 		reportProjection bool
 	)
 	for i := range plans {
@@ -2037,9 +2039,13 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 				}
 				changes[idx].knownBrandNewKeys = changes[idx].knownBrandNewKeys && b.plan.knownBrandNewKeys
 			}
-			if len(b.plan.mutations) > 0 && memberTouched&(uint8(1)<<uint(idx)) == 0 {
-				memberTouched |= uint8(1) << uint(idx)
-				changes[idx].generationDelta++
+			if len(b.plan.mutations) > 0 {
+				if memberTouched&(uint8(1)<<uint(idx)) == 0 {
+					memberTouched |= uint8(1) << uint(idx)
+					changes[idx].generationDelta++
+				}
+				colRunCounts[idx]++
+				totalRuns++
 			}
 			if gPlan.rebase != nil && bi < len(gPlan.rebase.bindings) && gPlan.rebase.bindings[bi].hasRebase {
 				anyRebasePlan = true
@@ -2067,34 +2073,67 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 	// after returning; pool and clear the transient mutation buffer up to 256 entries.
 	mutsBuf, allMuts := acquireCombinedNativeMuts(totalMuts)
 	defer releaseCombinedNativeMuts(mutsBuf, allMuts)
+	// Keep len(changes[k].entries) == bucketCounts[k] before calling
+	// prepareNativeMultiPrimaryUpdatesParallelWithSort so documentGeneration
+	// increments (:1121) and parallel work sizing (:1181) remain exact.
+	// colRuns[k] points at the immutable member b.plan.mutations slices so
+	// sortAndCompact(k) merges directly into changes[k].entries[:0] and is
+	// idempotent across any retry or unsorted-run fallback.
 	off := 0
 	for k := 0; k < numCols; k++ {
-		changes[k].entries = allMuts[off : off : off+bucketCounts[k]]
+		changes[k].entries = allMuts[off : off+bucketCounts[k] : off+bucketCounts[k]]
 		off += bucketCounts[k]
+	}
+	var stackRuns [128][]memtable.COWMutation
+	var allRuns [][]memtable.COWMutation
+	if totalRuns <= len(stackRuns) {
+		allRuns = stackRuns[:totalRuns]
+	} else {
+		allRuns = make([][]memtable.COWMutation, totalRuns)
+	}
+	var colRuns [nativeMultiPrimaryFastMax][][]memtable.COWMutation
+	runOff := 0
+	for k := 0; k < numCols; k++ {
+		nRuns := colRunCounts[k]
+		colRuns[k] = allRuns[runOff : runOff : runOff+nRuns]
+		runOff += nRuns
 	}
 	for i := range plans {
 		gPlan := plans[i].(*nativeJSONLogicalGroup)
 		for bi := 0; bi < gPlan.count; bi++ {
 			b := &gPlan.bindings[bi]
+			if len(b.plan.mutations) == 0 {
+				continue
+			}
 			for k := 0; k < numCols; k++ {
 				if changes[k].collection.incarnation == b.incarnation {
-					changes[k].entries = append(changes[k].entries, b.plan.mutations...)
+					colRuns[k] = append(colRuns[k], b.plan.mutations)
 					break
 				}
 			}
 		}
 	}
-	sortAndCompact := func(k int) error {
-		entries := changes[k].entries
-		slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+	type kwayRunNode struct {
+		key    []byte
+		runIdx int
+		pos    int
+	}
+	sortAndCompactFallback := func(k int, runs [][]memtable.COWMutation) error {
+		entries := changes[k].entries[:0]
+		for _, r := range runs {
+			entries = append(entries, r...)
+		}
+		slices.SortStableFunc(entries, func(a, b memtable.COWMutation) int {
 			return bytes.Compare(a.Key, b.Key)
 		})
-		if finalDoc == nil || (anyRebasePlan && !colHasRebase[k]) {
+		allowRebaseDup := finalDoc != nil && (!anyRebasePlan || colHasRebase[k])
+		if !allowRebaseDup {
 			for j := 1; j < len(entries); j++ {
 				if bytes.Equal(entries[j-1].Key, entries[j].Key) {
 					return backenddb.ErrConcurrentModification
 				}
 			}
+			changes[k].entries = entries
 			return nil
 		}
 		inc := changes[k].collection.incarnation
@@ -2118,6 +2157,147 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 			j = end
 		}
 		changes[k].entries = entries[:write]
+		return nil
+	}
+	sortAndCompact := func(k int) error {
+		runs := colRuns[k]
+		if len(runs) == 0 {
+			changes[k].entries = changes[k].entries[:0]
+			return nil
+		}
+		allowRebaseDup := finalDoc != nil && (!anyRebasePlan || colHasRebase[k])
+		inc := changes[k].collection.incarnation
+		if len(runs) == 1 {
+			r := runs[0]
+			out := changes[k].entries[:0]
+			for j := 0; j < len(r); j++ {
+				if j > 0 {
+					cmp := bytes.Compare(r[j-1].Key, r[j].Key)
+					if cmp > 0 {
+						return sortAndCompactFallback(k, runs)
+					}
+					if cmp == 0 {
+						if !allowRebaseDup {
+							return backenddb.ErrConcurrentModification
+						}
+						return sortAndCompactFallback(k, runs)
+					}
+				}
+				// Copy by value: never mutate runs[0] (member's b.plan.mutations).
+				m := r[j]
+				if allowRebaseDup {
+					if doc, hasFinal := finalDoc(inc, m.Key); hasFinal {
+						if len(doc) == 0 || m.Flags != node.FlagInline || m.Remove {
+							return backenddb.ErrConcurrentModification
+						}
+						m.Value = doc
+					}
+				}
+				out = append(out, m)
+			}
+			changes[k].entries = out
+			return nil
+		}
+		kwayLess := func(a, b kwayRunNode) bool {
+			if c := bytes.Compare(a.key, b.key); c != 0 {
+				return c < 0
+			}
+			return a.runIdx < b.runIdx
+		}
+		var stackHeap [64]kwayRunNode
+		var heap []kwayRunNode
+		if len(runs) <= len(stackHeap) {
+			heap = stackHeap[:0]
+		} else {
+			heap = make([]kwayRunNode, 0, len(runs))
+		}
+		siftDown := func(idx int) {
+			n := len(heap)
+			for {
+				left := idx*2 + 1
+				if left >= n {
+					break
+				}
+				smallest := left
+				if right := left + 1; right < n && kwayLess(heap[right], heap[left]) {
+					smallest = right
+				}
+				if !kwayLess(heap[smallest], heap[idx]) {
+					break
+				}
+				heap[idx], heap[smallest] = heap[smallest], heap[idx]
+				idx = smallest
+			}
+		}
+		for rIdx, r := range runs {
+			if len(r) == 0 {
+				continue
+			}
+			heap = append(heap, kwayRunNode{key: r[0].Key, runIdx: rIdx, pos: 0})
+		}
+		for i := len(heap)/2 - 1; i >= 0; i-- {
+			siftDown(i)
+		}
+		advanceTop := func() (memtable.COWMutation, bool) {
+			top := heap[0]
+			r := runs[top.runIdx]
+			m := r[top.pos]
+			nextPos := top.pos + 1
+			if nextPos < len(r) {
+				nextKey := r[nextPos].Key
+				if bytes.Compare(top.key, nextKey) > 0 {
+					return memtable.COWMutation{}, false
+				}
+				heap[0] = kwayRunNode{key: nextKey, runIdx: top.runIdx, pos: nextPos}
+				siftDown(0)
+			} else {
+				last := len(heap) - 1
+				heap[0] = heap[last]
+				heap = heap[:last]
+				if len(heap) > 1 {
+					siftDown(0)
+				}
+			}
+			return m, true
+		}
+		out := changes[k].entries[:0]
+		var prevKey []byte
+		hasPrev := false
+		for len(heap) > 0 {
+			chosen, ok := advanceTop()
+			if !ok {
+				return sortAndCompactFallback(k, runs)
+			}
+			dupCount := 1
+			for len(heap) > 0 && bytes.Equal(heap[0].key, chosen.Key) {
+				if !allowRebaseDup {
+					return backenddb.ErrConcurrentModification
+				}
+				next, ok := advanceTop()
+				if !ok {
+					return sortAndCompactFallback(k, runs)
+				}
+				chosen = next
+				dupCount++
+			}
+			if hasPrev && bytes.Compare(prevKey, chosen.Key) >= 0 {
+				return sortAndCompactFallback(k, runs)
+			}
+			prevKey = chosen.Key
+			hasPrev = true
+			if allowRebaseDup {
+				if doc, hasFinal := finalDoc(inc, chosen.Key); hasFinal {
+					if len(doc) == 0 || chosen.Flags != node.FlagInline || chosen.Remove {
+						return backenddb.ErrConcurrentModification
+					}
+					chosen.Value = doc
+				} else if dupCount > 1 {
+					return backenddb.ErrConcurrentModification
+				}
+			}
+			out = append(out, chosen)
+		}
+		changes[k].entries = out
 		return nil
 	}
 	var (
@@ -2150,25 +2330,12 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 				true,
 			)
 		}
-	} else if finalDoc != nil {
-		if runParallel != nil {
-			// Defer per-collection sortAndCompact into the parallel barrier so
-			// multi-table sorting overlaps across cores alongside journal prep;
-			// sortedDone[i] guards against ErrCOWCapacity double-compaction.
-			next, err = prepareNativeMultiPrimaryUpdatesParallelWithSort(base, changes[:numCols], reportProjection, true, sortAndCompact, runParallel, true, nil)
-		} else {
-			for k := 0; k < numCols; k++ {
-				if err = sortAndCompact(k); err != nil {
-					return backenddb.NativeFinalizedPublication{}, err
-				}
-			}
-			next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, false, nil, true)
-		}
 	} else if runParallel != nil {
-		// Defer per-collection sort + dup-key check into the parallel barrier
-		// so sorting, root preparation, and caller-supplied sibling work
-		// (e.g. txnhistory.PrepareEffects) overlap across cores.
-		next, err = prepareNativeMultiPrimaryUpdatesParallel(base, changes[:numCols], reportProjection, true, runParallel, true)
+		// Defer per-collection k-way merge/sortAndCompact into the parallel barrier so
+		// multi-table merging overlaps across cores alongside journal prep (both
+		// finalDoc != nil and finalDoc == nil); sortedDone[i] guards against
+		// ErrCOWCapacity double-compaction.
+		next, err = prepareNativeMultiPrimaryUpdatesParallelWithSort(base, changes[:numCols], reportProjection, true, sortAndCompact, runParallel, true, nil)
 	} else {
 		for k := 0; k < numCols; k++ {
 			if err = sortAndCompact(k); err != nil {

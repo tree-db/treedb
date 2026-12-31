@@ -556,8 +556,12 @@ func TestManager_LiveDBAutomaticStagingAndSweep(t *testing.T) {
 		t.Fatalf("unexpected live staging summary: %+v", sum)
 	}
 	gotDir, _ := verifiedDir.Load().(string)
-	if gotDir == "" || !strings.HasPrefix(gotDir, stagingRoot) {
-		t.Fatalf("expected VerifySnapshot to run on dir under %q, got %q", stagingRoot, gotDir)
+	wantRoot := stagingRoot
+	if resolved, rerr := filepath.EvalSymlinks(stagingRoot); rerr == nil {
+		wantRoot = resolved
+	}
+	if gotDir == "" || !strings.HasPrefix(gotDir, wantRoot+string(os.PathSeparator)) {
+		t.Fatalf("expected VerifySnapshot to run on dir under %q, got %q", wantRoot, gotDir)
 	}
 	// Staged directory must be cleaned up after RunOnce returns.
 	if _, statErr := os.Stat(gotDir); !errors.Is(statErr, os.ErrNotExist) {

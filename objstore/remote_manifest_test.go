@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1595,9 +1596,16 @@ func TestFSBackend_PublishETagCacheSeedingAndInvalidation(t *testing.T) {
 					_ = f.Close()
 					t.Fatalf("GetRangeVerified(seeded): %v", err)
 				}
-				if hashPasses != 0 {
-					_ = f.Close()
-					t.Fatalf("expected 0 hash passes after verified seed, got %d", hashPasses)
+				if fsETagCacheIdentityReliable {
+					if hashPasses != 0 {
+						_ = f.Close()
+						t.Fatalf("expected 0 hash passes after verified seed, got %d", hashPasses)
+					}
+				} else {
+					if hashPasses != 1 {
+						_ = f.Close()
+						t.Fatalf("expected 1 hash pass when etagCache identity is unreliable, got %d", hashPasses)
+					}
 				}
 				// Simulated identity change (e.g. rename/overwrite bumped ctime)
 				// must invalidate the existing cached entry.
@@ -1744,6 +1752,9 @@ func TestFSBackend_GetRangeVerified_NoIdentityAndSpoolFailRehashes(t *testing.T)
 }
 
 func TestStageIncrementalSnapshot_ReplacedPathnameAfterHashUsesOriginalFD(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows forbids atomically replacing an open file pathname")
+	}
 	// PRRT_kwDOWSOVKs7JyN4f: when the pathname is replaced (unlinked/renamed to
 	// a new inode) between hashing and spool preparation, StageIncrementalSnapshot
 	// rewinds the already-open file descriptor from the hash pass and stages
@@ -1755,13 +1766,15 @@ func TestStageIncrementalSnapshot_ReplacedPathnameAfterHashUsesOriginalFD(t *tes
 	segPath := filepath.Join(localDir, "leaf_vlog", "value-l255-000001.log")
 	newPath := filepath.Join(localDir, "leaf_vlog", "replacement.tmp")
 
+	var mutateErr error
 	b := &mutateOnStatStreamBackend{
 		MemoryBackend: NewMemoryBackend(),
 		mutateFn: func() {
 			if err := os.WriteFile(newPath, replacement, 0o644); err != nil {
+				mutateErr = err
 				return
 			}
-			_ = os.Rename(newPath, segPath)
+			mutateErr = os.Rename(newPath, segPath)
 		},
 	}
 
@@ -1769,6 +1782,9 @@ func TestStageIncrementalSnapshot_ReplacedPathnameAfterHashUsesOriginalFD(t *tes
 		SnapshotID:  "snap-replaced-pathname",
 		Concurrency: 1,
 	})
+	if mutateErr != nil {
+		t.Fatalf("mutate pathname: %v", mutateErr)
+	}
 	if err != nil {
 		t.Fatalf("StageIncrementalSnapshot: %v", err)
 	}
@@ -2240,25 +2256,34 @@ func TestFSBackend_GetRangeVerified_RetriesOnceOnIdenticalAtomicPut(t *testing.T
 	if err != nil {
 		t.Fatalf("NewFSBackend: %v", err)
 	}
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows forbids atomically replacing an open file pathname")
+	}
 	data := bytes.Repeat([]byte("R"), 4096)
 	wantETag := formatSHA256ETag(sha256.Sum256(data))
 	if err := b.Put(ctx, "obj.bin", data, ""); err != nil {
 		t.Fatalf("initial Put: %v", err)
 	}
-	var hookCalls int
+	var (
+		hookCalls int
+		hookErr   error
+	)
 	prevHook := testFSAfterRangeHashHook
 	testFSAfterRangeHashHook = func(pass int) {
 		if pass == 1 {
 			hookCalls++
 			if hookCalls == 1 {
 				time.Sleep(15 * time.Millisecond)
-				_ = b.Put(ctx, "obj.bin", data, "")
+				hookErr = b.Put(ctx, "obj.bin", data, "")
 			}
 		}
 	}
 	t.Cleanup(func() { testFSAfterRangeHashHook = prevHook })
 
 	rr, err := b.GetRangeVerified(ctx, "obj.bin", 0, int64(len(data)), int64(len(data)), wantETag)
+	if hookErr != nil {
+		t.Fatalf("hook Put: %v", hookErr)
+	}
 	if err != nil {
 		t.Fatalf("GetRangeVerified after identical atomic Put: %v", err)
 	}
@@ -2271,6 +2296,9 @@ func TestFSBackend_GetRangeVerified_RetriesOnceOnIdenticalAtomicPut(t *testing.T
 }
 
 func TestFSBackend_GetRangeVerified_RetriesOnceOnReadBackAtomicPut(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows forbids atomically replacing an open file pathname")
+	}
 	// PRRT_kwDOWSOVKs7J2TrX: replacing a >1 MiB cold-cache file with identical
 	// bytes via atomic Put after the post-hash check (during read-back) retries
 	// once from a fresh descriptor and succeeds.
@@ -2285,13 +2313,16 @@ func TestFSBackend_GetRangeVerified_RetriesOnceOnReadBackAtomicPut(t *testing.T)
 	if err := b.Put(ctx, "big-rb.bin", data, ""); err != nil {
 		t.Fatalf("initial Put: %v", err)
 	}
-	var readBackHookCalls int
+	var (
+		readBackHookCalls int
+		hookErr           error
+	)
 	prevRB := testFSAfterRangeReadBackHook
 	testFSAfterRangeReadBackHook = func() {
 		readBackHookCalls++
 		if readBackHookCalls == 1 {
 			time.Sleep(15 * time.Millisecond)
-			_ = b.Put(ctx, "big-rb.bin", data, "")
+			hookErr = b.Put(ctx, "big-rb.bin", data, "")
 		}
 	}
 	t.Cleanup(func() { testFSAfterRangeReadBackHook = prevRB })
@@ -2301,6 +2332,9 @@ func TestFSBackend_GetRangeVerified_RetriesOnceOnReadBackAtomicPut(t *testing.T)
 	t.Cleanup(func() { testFSGetRangeHashHook = prevHash })
 
 	rr, err := b.GetRangeVerified(ctx, "big-rb.bin", 0, int64(len(data)), int64(len(data)), wantETag)
+	if hookErr != nil {
+		t.Fatalf("hook Put: %v", hookErr)
+	}
 	if err != nil {
 		t.Fatalf("GetRangeVerified after read-back identical atomic Put: %v", err)
 	}
@@ -7753,6 +7787,8 @@ func TestCachedRangeReaderAt_BaseOnlyLargerThanRAMCacheRetainsBoundedSpoolAndCle
 
 		spoolDir := t.TempDir()
 		t.Setenv("TMPDIR", spoolDir)
+		t.Setenv("TMP", spoolDir)
+		t.Setenv("TEMP", spoolDir)
 
 		usedBefore := baseVerifySpoolUsedBytes.Load()
 		primary := &countingGatedBaseBackend{data: want, etag: `"p-big"`}

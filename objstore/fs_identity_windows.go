@@ -60,4 +60,11 @@ func (id fsFileIdentity) fileSize() (int64, bool) {
 	return int64(uint64(id.sizeHigh)<<32 | uint64(id.sizeLow)), true
 }
 
-const fsKeepTempOpenAcrossRename = false
+const (
+	fsKeepTempOpenAcrossRename = false
+	// Windows NTFS FileBasicInfo.ChangeTime uses the coarse ~15.6ms system timer
+	// tick rather than a monotonic change sequence, so a same-size in-place
+	// overwrite with restored mtime within the same tick leaves fsFileIdentity
+	// unchanged. Do not serve cached ETags across opens on Windows.
+	fsETagCacheIdentityReliable = false
+)

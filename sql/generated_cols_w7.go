@@ -845,7 +845,8 @@ func patchDocBytesWithGeneratedColsMatProjInto(
 	proj *collections.RowFieldProjector,
 	projPaths []string,
 ) ([]byte, []byte, bool, error) {
-	return patchDocBytesWithGeneratedColsMatProjIntoCore(dst, ctx, mgr, col, schema, tableName, id, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, nil, false)
+	repl, patchedJSON, changed, _, err := patchDocBytesWithGeneratedColsMatProjIntoCore(dst, ctx, mgr, col, schema, tableName, id, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, nil, false)
+	return repl, patchedJSON, changed, err
 }
 
 func patchDocBytesWithGeneratedColsMatProjIntoCore(
@@ -866,32 +867,33 @@ func patchDocBytesWithGeneratedColsMatProjIntoCore(
 	projPaths []string,
 	lazyCommitMat *sqlRCRebaseBatchState,
 	propagateMatNotFound bool,
-) ([]byte, []byte, bool, error) {
+) ([]byte, []byte, bool, bool, error) {
 	hasGenCols := rowSchemaHasGeneratedCols(schema)
 	var (
-		repl        []byte
-		patchedJSON []byte
-		changed     bool
-		err         error
+		repl               []byte
+		patchedJSON        []byte
+		changed            bool
+		notNullIncVerified bool
+		err                error
 	)
 	if len(ops) > 0 {
 		if hasDeferredDefaultOps(ops) {
 			ops, err = materializeDeferredDefaultOps(ctx, mgr, tableName, ops)
 			if err != nil {
-				return nil, nil, false, err
+				return nil, nil, false, false, err
 			}
 		}
 		firstDst := dst
 		if hasGenCols {
 			firstDst = nil
 		}
-		repl, patchedJSON, changed, err = patchDocBytesForTxWithMatProjIntoCore(firstDst, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, lazyCommitMat, propagateMatNotFound)
+		repl, patchedJSON, changed, notNullIncVerified, err = patchDocBytesForTxWithMatProjIntoCore(firstDst, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, lazyCommitMat, propagateMatNotFound)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, false, false, err
 		}
 	}
 	if !hasGenCols {
-		return repl, patchedJSON, changed, nil
+		return repl, patchedJSON, changed, notNullIncVerified, nil
 	}
 	baseDoc := current
 	baseJSON := stagedRawJSON
@@ -908,27 +910,27 @@ func patchDocBytesWithGeneratedColsMatProjIntoCore(
 	}
 	tuple, err := extractSchemaTupleFromTxDoc(col, format, baseDoc, baseJSON, hasBaseJSON, id, schema)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, false, err
 	}
 	genOps, err := buildGeneratedColUpdateOps(ctx, mgr, tableName, schema, tuple)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, false, err
 	}
 	if len(genOps) == 0 {
-		return repl, patchedJSON, changed, nil
+		return repl, patchedJSON, changed, false, nil
 	}
 	pass2Mat := mat
 	if pass2Mat == nil && changed && lazyCommitMat != nil && lazyCommitMat.commitMat != nil {
 		pass2Mat = lazyCommitMat.commitMat
 	}
-	repl2, patchedJSON2, changed2, err := patchDocBytesForTxWithMatProjIntoCore(dst, col, format, baseDoc, baseJSON, hasBaseJSON, genOps, pass2Mat, nil, nil, lazyCommitMat, propagateMatNotFound)
+	repl2, patchedJSON2, changed2, _, err := patchDocBytesForTxWithMatProjIntoCore(dst, col, format, baseDoc, baseJSON, hasBaseJSON, genOps, pass2Mat, nil, nil, lazyCommitMat, propagateMatNotFound)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, false, err
 	}
 	if changed2 {
-		return repl2, patchedJSON2, true, nil
+		return repl2, patchedJSON2, true, false, nil
 	}
-	return repl, patchedJSON, changed, nil
+	return repl, patchedJSON, changed, false, nil
 }
 
 func prepareUpdatePatchesWithGeneratedCols(

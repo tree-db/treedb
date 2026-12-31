@@ -4286,6 +4286,10 @@ func encodeRowSchemaValuesForTxPooled(schema *collections.RowSchema, rows [][]co
 // statements staged via Transaction.StageReadCommittedRebaseBatchIndexed.
 var sqlReadCommittedDeltaRebaseBatchHits atomic.Int64
 
+// sqlFilterGuardedJoinedFastPathHits counts filterGuardedCandidates calls
+// resolved directly from joinRes.joinedTbl without calling tx.GetInto.
+var sqlFilterGuardedJoinedFastPathHits atomic.Int64
+
 // Test/diagnostic counters for commit-time RowFieldProjector and
 // StoredDocumentJSONMaterializer reuse/refresh/cleanup in sqlRCRebaseBatchState.
 var (
@@ -6188,45 +6192,46 @@ func extractSimpleIntGuardExpr(e Expr, targetQuals, targetColSet map[string]stru
 	return "", sqlSimpleIntGuard{}, false
 }
 
-func compileSimpleIntGuardsForRows(perRow []Expr, targetQuals, targetColSet map[string]struct{}, meta collections.CollectionMeta, params []ParamValue) (string, []sqlSimpleIntGuard) {
+func compileSimpleIntGuardsForRows(perRow []Expr, targetQuals, targetColSet map[string]struct{}, meta collections.CollectionMeta, params []ParamValue) (string, string, []sqlSimpleIntGuard) {
 	if len(perRow) == 0 {
-		return "", nil
+		return "", "", nil
 	}
 	effSchema := meta.Options.RowSchema
 	if effSchema == nil && meta.Options.DocumentConstraints != nil {
 		effSchema = docConstraintsEffectiveRowSchema(meta.Options.DocumentConstraints)
 	}
 	if effSchema == nil {
-		return "", nil
+		return "", "", nil
 	}
 	colName, g0, ok := extractSimpleIntGuardExpr(perRow[0], targetQuals, targetColSet, effSchema, params)
 	if !ok {
-		return "", nil
+		return "", "", nil
 	}
 	out := make([]sqlSimpleIntGuard, len(perRow))
 	out[0] = g0
 	for i := 1; i < len(perRow); i++ {
 		ci, gi, iOK := extractSimpleIntGuardExpr(perRow[i], targetQuals, targetColSet, effSchema, params)
 		if !iOK || ci != colName {
-			return "", nil
+			return "", "", nil
 		}
 		out[i] = gi
 	}
-	return escapeRowFieldProjectorPath(colName), out
+	return escapeRowFieldProjectorPath(colName), colName, out
 }
 
 type sqlRCGuardSpec struct {
-	ctx             context.Context
-	col             *collections.Collection
-	meta            collections.CollectionMeta
-	tableName       string
-	alias           string
-	params          []ParamValue
-	qOpts           query.QueryOptions
-	singleGuard     Expr
-	perRowGuards    []Expr
-	simpleIntCol    string
-	simpleIntGuards []sqlSimpleIntGuard
+	ctx              context.Context
+	col              *collections.Collection
+	meta             collections.CollectionMeta
+	tableName        string
+	alias            string
+	params           []ParamValue
+	qOpts            query.QueryOptions
+	singleGuard      Expr
+	perRowGuards     []Expr
+	simpleIntCol     string
+	simpleIntColName string
+	simpleIntGuards  []sqlSimpleIntGuard
 }
 
 func (g *sqlRCGuardSpec) guardForRow(idx int) Expr {
@@ -6315,9 +6320,118 @@ func filterGuardedCandidates(
 	candidateIDs [][]byte,
 	rowOpsList [][]compiledUpdateOp,
 	guardSpec *sqlRCGuardSpec,
+	joinedTbl *memTable,
+	nTarget int,
 ) (keptIDs [][]byte, keptOps [][]compiledUpdateOp, keptGuards []Expr, keptSimpleGuards []sqlSimpleIntGuard, err error) {
 	if guardSpec == nil || len(candidateIDs) == 0 {
 		return candidateIDs, rowOpsList, nil, nil, nil
+	}
+	if guardSpec.singleGuard == nil &&
+		guardSpec.simpleIntColName != "" &&
+		len(guardSpec.simpleIntGuards) == len(candidateIDs) &&
+		joinedTbl != nil &&
+		len(joinedTbl.rows) == len(candidateIDs) &&
+		len(stagedTemplateJSON[tableName]) == 0 {
+		col := guardSpec.simpleIntColName
+		colSlot := -1
+		if guardSpec.alias != "" {
+			if idx, ok := joinedTbl.colIndex[guardSpec.alias+"."+col]; ok && idx >= 0 && idx < nTarget {
+				colSlot = idx
+			}
+		}
+		if colSlot < 0 && tableName != "" {
+			if idx, ok := joinedTbl.colIndex[tableName+"."+col]; ok && idx >= 0 && idx < nTarget {
+				colSlot = idx
+			}
+		}
+		if colSlot < 0 && tableName != "" {
+			if bare := bareTableQualifier(tableName); bare != "" {
+				if idx, ok := joinedTbl.colIndex[bare+"."+col]; ok && idx >= 0 && idx < nTarget {
+					colSlot = idx
+				}
+			}
+		}
+		if colSlot < 0 {
+			if idx, ok := joinedTbl.colIndex[col]; ok && idx >= 0 && idx < nTarget {
+				colSlot = idx
+			}
+		}
+		if colSlot >= 0 && (colSlot >= len(joinedTbl.columns) || joinedTbl.columns[colSlot] == col) {
+			allHandled := true
+			allPassed := true
+			var passedIdx []int
+			for i, row := range joinedTbl.rows {
+				if i&255 == 0 {
+					if cErr := ctx.Err(); cErr != nil {
+						return nil, nil, nil, nil, cErr
+					}
+				}
+				if colSlot >= len(row) {
+					allHandled = false
+					break
+				}
+				val := row[colSlot]
+				var matched bool
+				switch val.Kind {
+				case query.KindMissing, query.KindNull:
+					matched = false
+				case query.KindInt64:
+					var handled bool
+					matched, handled = guardSpec.simpleIntGuards[i].evalInt64(val.I64)
+					if !handled {
+						allHandled = false
+					}
+				default:
+					allHandled = false
+				}
+				if !allHandled {
+					break
+				}
+				if matched {
+					if !allPassed {
+						passedIdx = append(passedIdx, i)
+					}
+				} else if allPassed {
+					allPassed = false
+					passedIdx = make([]int, i, len(joinedTbl.rows)-1)
+					for j := 0; j < i; j++ {
+						passedIdx[j] = j
+					}
+				}
+			}
+			if allHandled {
+				sqlFilterGuardedJoinedFastPathHits.Add(1)
+				if allPassed {
+					return candidateIDs, rowOpsList, guardSpec.perRowGuards, guardSpec.simpleIntGuards, nil
+				}
+				if len(passedIdx) == 0 {
+					return nil, nil, nil, nil, nil
+				}
+				idsOut := make([][]byte, len(passedIdx))
+				if rowOpsList != nil {
+					keptOps = make([][]compiledUpdateOp, len(passedIdx))
+				}
+				if guardSpec.perRowGuards != nil {
+					keptGuards = make([]Expr, len(passedIdx))
+				}
+				if guardSpec.simpleIntGuards != nil {
+					keptSimpleGuards = make([]sqlSimpleIntGuard, len(passedIdx))
+				}
+				for k, idx := range passedIdx {
+					idsOut[k] = candidateIDs[idx]
+					if rowOpsList != nil {
+						keptOps[k] = rowOpsList[idx]
+					}
+					if guardSpec.perRowGuards != nil {
+						keptGuards[k] = guardSpec.perRowGuards[idx]
+					}
+					if guardSpec.simpleIntGuards != nil {
+						keptSimpleGuards[k] = guardSpec.simpleIntGuards[idx]
+					}
+				}
+				return idsOut, keptOps, keptGuards, keptSimpleGuards, nil
+			}
+		}
 	}
 	var sharedEval *txWhereEvaluator
 	defer func() {
@@ -6509,19 +6623,20 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 		dst = patchSlab.reserveDst(len(docBytes))
 	}
 	var (
-		repl        []byte
-		patchedJSON []byte
-		chg         bool
-		pErr        error
+		repl               []byte
+		patchedJSON        []byte
+		chg                bool
+		notNullIncVerified bool
+		pErr               error
 	)
 	var lazyState *sqlRCRebaseBatchState
 	if useLazyCommitMat {
 		lazyState = s
 	}
 	if (useLazyCommitMat || propagateMatNotFound) && !rowSchemaHasGeneratedCols(s.schema) && len(rowOps) > 0 && !hasDeferredDefaultOps(rowOps) {
-		repl, patchedJSON, chg, pErr = patchDocBytesForTxWithMatProjIntoCore(dst, s.col, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths, lazyState, propagateMatNotFound)
+		repl, patchedJSON, chg, notNullIncVerified, pErr = patchDocBytesForTxWithMatProjIntoCore(dst, s.col, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths, lazyState, propagateMatNotFound)
 	} else {
-		repl, patchedJSON, chg, pErr = patchDocBytesWithGeneratedColsMatProjIntoCore(dst, s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths, lazyState, propagateMatNotFound)
+		repl, patchedJSON, chg, notNullIncVerified, pErr = patchDocBytesWithGeneratedColsMatProjIntoCore(dst, s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths, lazyState, propagateMatNotFound)
 	}
 	if pErr != nil {
 		var se *SQLStateError
@@ -6531,8 +6646,9 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 		return nil, false, pErr
 	}
 	rowHasNotNullInc := s.hasNotNullInc && (s.single != nil || rowOpsHaveNotNullInc(rowOps))
+	needNotNullCheck := rowHasNotNullInc && !notNullIncVerified
 	if !chg {
-		if rowHasNotNullInc {
+		if needNotNullCheck {
 			nt, tErr := extractSchemaTupleFromTxDoc(s.col, s.format, docBytes, nil, false, id, s.effSchema)
 			if tErr != nil {
 				return nil, false, tErr
@@ -6551,7 +6667,7 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 			return nil, false, dErr
 		}
 	}
-	if rowNarrow || s.hasChecks || rowHasNotNullInc {
+	if rowNarrow || s.hasChecks || needNotNullCheck {
 		effSchema := s.effSchema
 		if effSchema == nil {
 			effSchema = s.schema
@@ -6560,7 +6676,7 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 		if tErr != nil {
 			return nil, false, tErr
 		}
-		if rowHasNotNullInc {
+		if needNotNullCheck {
 			if nnErr := checkDocConstraintsNotNullOnIncOps(rowOps, effSchema, nt); nnErr != nil {
 				return nil, false, nnErr
 			}
@@ -6648,7 +6764,7 @@ func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]b
 		}
 	}
 	var activeMat *collections.StoredDocumentJSONMaterializer
-	if !s.ownStmtMat {
+	if !s.ownStmtMat && s.format == collections.DocumentFormatTemplateV1 {
 		activeMat = lookupCachedTxMaterializer(s.tx, s.col)
 		if activeMat != nil {
 			txMaterializerReuseHits.Add(1)
@@ -7069,13 +7185,13 @@ func execUpdateInTx(
 						activeMat = rowMat
 						activeProj = stmtProj
 						activeProjPaths = incPaths
-					} else if !ownStmtMat {
+					} else if !ownStmtMat && format == collections.DocumentFormatTemplateV1 {
 						activeMat = lookupCachedTxMaterializer(tx, col)
 						if activeMat != nil {
 							txMaterializerReuseHits.Add(1)
 						}
 					}
-					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProj(rebaseCtx, mgr, col, schema, stmt.Table, id, format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths)
+					repl, patchedJSON, chg, notNullIncVerified, pErr := patchDocBytesWithGeneratedColsMatProjIntoCore(nil, rebaseCtx, mgr, col, schema, stmt.Table, id, format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths, nil, false)
 					if pErr != nil {
 						var se *SQLStateError
 						if !errors.As(pErr, &se) && (errors.Is(pErr, collections.ErrBSONIncOverflow) || strings.Contains(strings.ToLower(pErr.Error()), "overflow")) {
@@ -7083,8 +7199,9 @@ func execUpdateInTx(
 						}
 						return nil, false, pErr
 					}
+					needNotNullCheck := rowHasNotNullInc && !notNullIncVerified
 					if !chg {
-						if rowHasNotNullInc {
+						if needNotNullCheck {
 							nt, tErr := extractSchemaTupleFromTxDoc(col, format, docBytes, nil, false, id, effSchema)
 							if tErr != nil {
 								return nil, false, tErr
@@ -7100,12 +7217,12 @@ func execUpdateInTx(
 							return nil, false, dErr
 						}
 					}
-					if rowNarrow || hasChecks || rowHasNotNullInc {
+					if rowNarrow || hasChecks || needNotNullCheck {
 						nt, tErr := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, effSchema)
 						if tErr != nil {
 							return nil, false, tErr
 						}
-						if rowHasNotNullInc {
+						if needNotNullCheck {
 							if nnErr := checkDocConstraintsNotNullOnIncOps(rowOps, effSchema, nt); nnErr != nil {
 								return nil, false, nnErr
 							}
@@ -7297,7 +7414,7 @@ func execUpdateInTx(
 											}
 											if guardOK {
 												guardSpec.perRowGuards = perRow
-												guardSpec.simpleIntCol, guardSpec.simpleIntGuards = compileSimpleIntGuardsForRows(perRow, targetQuals, targetColSet, meta, guardSpec.params)
+												guardSpec.simpleIntCol, guardSpec.simpleIntColName, guardSpec.simpleIntGuards = compileSimpleIntGuardsForRows(perRow, targetQuals, targetColSet, meta, guardSpec.params)
 											}
 										}
 									} else {
@@ -7306,8 +7423,10 @@ func execUpdateInTx(
 								}
 								if guardOK {
 									poolDeltaOps := canAttachTxUpdateOpsLease(conn, tx)
-									deltaOps, deltaLease, deltaOK, dErr := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, stmt.Assignments, params, effSchema, poolDeltaOps)
+									keepJoinedSlab := guardSpec != nil && guardSpec.singleGuard == nil && guardSpec.simpleIntColName != ""
+									deltaOps, deltaLease, deltaOK, dErr := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, stmt.Assignments, params, effSchema, poolDeltaOps, keepJoinedSlab)
 									if dErr != nil {
+										joinRes.releaseJoinedSlab()
 										return 0, dErr
 									}
 									keepDeltaLease := false
@@ -7333,6 +7452,7 @@ func execUpdateInTx(
 										}
 										if allCommutative && !anyExclLocked {
 											if err := validatePerRowUpdateOpsEnumColumns(ctx, mgr, stmt.Table, deltaOps); err != nil {
+												joinRes.releaseJoinedSlab()
 												return 0, err
 											}
 											stageIDs := joinRes.matchedIDs
@@ -7345,7 +7465,8 @@ func execUpdateInTx(
 												)
 												// Keep UPDATE ... FROM rebases strictly within the initial
 												// qualifying set (matching normal RC UPDATE ... FROM semantics).
-												stageIDs, stageOps, keptGuards, keptSimpleGuards, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, stageOps, guardSpec)
+												stageIDs, stageOps, keptGuards, keptSimpleGuards, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, stageOps, guardSpec, joinRes.joinedTbl, joinRes.nTarget)
+												joinRes.releaseJoinedSlab()
 												if fErr != nil {
 													return 0, fErr
 												}
@@ -7360,6 +7481,8 @@ func execUpdateInTx(
 												if guardSpec.simpleIntGuards != nil {
 													guardSpec.simpleIntGuards = keptSimpleGuards
 												}
+											} else {
+												joinRes.releaseJoinedSlab()
 											}
 											if poolDeltaOps {
 												if !deltaLease.isEmpty() {
@@ -7379,7 +7502,11 @@ func execUpdateInTx(
 											if !isCheckViolation(err) && !isNumericOverflow(err) {
 												return 0, err
 											}
+										} else {
+											joinRes.releaseJoinedSlab()
 										}
+									} else {
+										joinRes.releaseJoinedSlab()
 									}
 									if !keepDeltaLease {
 										deltaLease.release()
@@ -7415,7 +7542,7 @@ func execUpdateInTx(
 						}
 						if isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, fromCols) {
 							poolDeltaOps := canAttachTxUpdateOpsLease(conn, tx)
-							deltaOps, deltaLease, deltaOK, dErr := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, stmt.Assignments, params, meta.Options.RowSchema, poolDeltaOps)
+							deltaOps, deltaLease, deltaOK, dErr := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, stmt.Assignments, params, meta.Options.RowSchema, poolDeltaOps, false)
 							if dErr != nil {
 								return 0, dErr
 							}
@@ -7591,7 +7718,7 @@ func execUpdateInTx(
 								// Keep guarded point updates within the initial qualifying set
 								// (matching ordinary UPDATE ... RETURNING semantics) while keeping
 								// commit-time guard re-evaluation (40001 on concurrent invalidation).
-								stageIDs, _, _, _, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, nil, guardSpec)
+								stageIDs, _, _, _, fErr = filterGuardedCandidates(ctx, tx, stmt.Table, *stagedTemplateJSON, stageIDs, nil, guardSpec, nil, 0)
 								if fErr != nil {
 									return 0, fErr
 								}
@@ -8202,7 +8329,8 @@ func patchDocBytesForTxWithMatProjInto(
 	proj *collections.RowFieldProjector,
 	projPaths []string,
 ) ([]byte, []byte, bool, error) {
-	return patchDocBytesForTxWithMatProjIntoCore(dst, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, nil, false)
+	repl, patchedJSON, changed, _, err := patchDocBytesForTxWithMatProjIntoCore(dst, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, nil, false)
+	return repl, patchedJSON, changed, err
 }
 
 func patchDocBytesForTxWithMatProjIntoCore(
@@ -8218,32 +8346,32 @@ func patchDocBytesForTxWithMatProjIntoCore(
 	projPaths []string,
 	lazyCommitMat *sqlRCRebaseBatchState,
 	propagateMatNotFound bool,
-) ([]byte, []byte, bool, error) {
+) ([]byte, []byte, bool, bool, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
 		b, chg, err := patchBSONDocument(current, ops)
-		return b, nil, chg, err
+		return b, nil, chg, false, err
 	case collections.DocumentFormatTemplateV1:
 		if col == nil && hasStagedRawJSON {
 			patchedJSON, chg, err := patchJSONDocument(stagedRawJSON, ops)
 			if err != nil || !chg {
-				return nil, nil, false, err
+				return nil, nil, false, false, err
 			}
 			var enc collections.TemplateV1Encoder
 			reencoded, err := enc.EncodeDocumentJSON(patchedJSON)
 			if err != nil {
-				return nil, nil, false, err
+				return nil, nil, false, false, err
 			}
-			return reencoded, patchedJSON, true, nil
+			return reencoded, patchedJSON, true, false, nil
 		}
 		activeOps := ops
 		if hasIncOp(ops) {
 			filtered, err := filterTemplateV1IncOpsForRawDocWithProj(col, current, ops, proj, projPaths)
 			if err != nil {
-				return nil, nil, false, err
+				return nil, nil, false, false, err
 			}
 			if len(filtered) == 0 {
-				return nil, nil, false, nil
+				return nil, nil, false, false, nil
 			}
 			activeOps = filtered
 		}
@@ -8256,7 +8384,7 @@ func patchDocBytesForTxWithMatProjIntoCore(
 				*sp = buf[:0]
 				templateV1PatchSlicePool.Put(sp)
 			}
-			return nil, nil, false, err
+			return nil, nil, false, false, err
 		}
 		defer func() {
 			clear(patches)
@@ -8268,21 +8396,21 @@ func patchDocBytesForTxWithMatProjIntoCore(
 		if mat == nil && col == nil && collections.IsStagedTemplateV1Envelope(current) {
 			reencoded, changed, err := collections.PatchStagedTemplateV1Document(current, patches)
 			if err != nil || !changed {
-				return nil, nil, false, err
+				return nil, nil, false, false, err
 			}
-			return reencoded, nil, true, nil
+			return reencoded, nil, true, false, nil
 		}
 		callerProvidedMat := mat != nil
 		if mat == nil && lazyCommitMat != nil && col != nil {
 			mat, err = lazyCommitMat.acquireCommitMat()
 			if err != nil {
-				return nil, nil, false, err
+				return nil, nil, false, false, err
 			}
 			callerProvidedMat = true
 		} else if mat == nil {
 			mat, err = col.NewStoredDocumentJSONMaterializer()
 			if err != nil {
-				return nil, nil, false, err
+				return nil, nil, false, false, err
 			}
 			defer func() { _ = mat.Close() }()
 		}
@@ -8295,7 +8423,7 @@ func patchDocBytesForTxWithMatProjIntoCore(
 			// fall back to a one-shot materializer when mat is uncached.
 			retryMat, cached, fErr := replaceOrReuseRegisteredTxMaterializer(col, mat)
 			if fErr != nil {
-				return nil, nil, false, fErr
+				return nil, nil, false, false, fErr
 			}
 			if !cached {
 				defer func() { _ = retryMat.Close() }()
@@ -8304,7 +8432,7 @@ func patchDocBytesForTxWithMatProjIntoCore(
 			if err != nil && cached && isTemplateV1NotFoundError(err) {
 				freshMat, freshCached, fErr2 := replaceOrReuseRegisteredTxMaterializer(col, retryMat)
 				if fErr2 != nil {
-					return nil, nil, false, fErr2
+					return nil, nil, false, false, fErr2
 				}
 				if !freshCached {
 					defer func() { _ = freshMat.Close() }()
@@ -8313,12 +8441,12 @@ func patchDocBytesForTxWithMatProjIntoCore(
 			}
 		}
 		if err != nil || !changed {
-			return nil, nil, false, err
+			return nil, nil, false, false, err
 		}
-		return reencoded, nil, true, nil
+		return reencoded, nil, true, false, nil
 	default:
-		b, chg, err := patchJSONDocument(current, ops)
-		return b, nil, chg, err
+		b, chg, notNullIncVerified, err := patchJSONDocumentVerified(current, ops)
+		return b, nil, chg, notNullIncVerified, err
 	}
 }
 

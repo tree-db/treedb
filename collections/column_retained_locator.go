@@ -15,7 +15,6 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
-	"treedb.dev/internal/typedcolumn"
 )
 
 const (
@@ -122,34 +121,6 @@ func columnRetainedSemanticStreamV2BlockKey(blockID uint64) [columnRetainedSeman
 	var key [columnRetainedSemanticStreamV2BlockKeySize]byte
 	binary.BigEndian.PutUint64(key[:], blockID)
 	return key
-}
-
-func typedColumnAdapterRetainedLocatorDefinition(opts typedColumnAdapterOptions) typedcolumn.ColumnDefinition {
-	compression := typedcolumn.CompressionNone
-	compressionSet := true
-	if opts.AutoCodec {
-		compressionSet = false
-	} else if opts.DefaultCompressionSet {
-		compression = opts.DefaultCompression
-	}
-	return typedcolumn.ColumnDefinition{
-		Name:           typedColumnAdapterRetainedLocatorColumn,
-		Type:           typedcolumn.ColumnTypeInt64,
-		Encoding:       typedcolumn.EncodingDeltaVarint,
-		Compression:    compression,
-		CompressionSet: compressionSet,
-		StatsDisabled:  true,
-	}
-}
-
-func validateTypedColumnProductionRetainedLocatorColumnLayout(column typedcolumn.ColumnPartColumn) error {
-	if column.Definition.Name != typedColumnAdapterRetainedLocatorColumn || column.Definition.Type != typedcolumn.ColumnTypeInt64 {
-		return fmt.Errorf("%w: retained-locator column %q type=%s want type=%s", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Type, typedcolumn.ColumnTypeInt64)
-	}
-	if !isTypedColumnAutoInt64Encoding(column.Definition.Encoding) {
-		return fmt.Errorf("%w: retained-locator column %q encoding=%s is unsupported", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Encoding)
-	}
-	return validateTypedColumnProductionBlocks(typedColumnAdapterRetainedLocatorColumn, "", column.Definition.Encoding, column.Definition.Compression, false, column.Blocks)
 }
 
 // semanticStreamRetainedBlockReader caches decompressed raw crss1blk blocks

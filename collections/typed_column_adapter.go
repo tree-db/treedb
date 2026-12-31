@@ -960,6 +960,24 @@ func typedColumnAdapterPrimaryIDDefinition(opts typedColumnAdapterOptions) typed
 	}
 }
 
+func typedColumnAdapterRetainedLocatorDefinition(opts typedColumnAdapterOptions) typedcolumn.ColumnDefinition {
+	compression := typedcolumn.CompressionNone
+	compressionSet := true
+	if opts.AutoCodec {
+		compressionSet = false
+	} else if opts.DefaultCompressionSet {
+		compression = opts.DefaultCompression
+	}
+	return typedcolumn.ColumnDefinition{
+		Name:           typedColumnAdapterRetainedLocatorColumn,
+		Type:           typedcolumn.ColumnTypeInt64,
+		Encoding:       typedcolumn.EncodingDeltaVarint,
+		Compression:    compression,
+		CompressionSet: compressionSet,
+		StatsDisabled:  true,
+	}
+}
+
 func typedColumnAdapterColumnsForFields(fields []TypedStorageField) ([]typedColumnAdapterColumn, error) {
 	return typedColumnAdapterColumnsForFieldsMapped(fields, nil)
 }

@@ -685,6 +685,16 @@ func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnP
 	return validateTypedColumnProductionBlocks(typedColumnAdapterPrimaryIDColumn, "", column.Definition.Encoding, column.Definition.Compression, false, column.Blocks)
 }
 
+func validateTypedColumnProductionRetainedLocatorColumnLayout(column typedcolumn.ColumnPartColumn) error {
+	if column.Definition.Name != typedColumnAdapterRetainedLocatorColumn || column.Definition.Type != typedcolumn.ColumnTypeInt64 {
+		return fmt.Errorf("%w: retained-locator column %q type=%s want type=%s", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Type, typedcolumn.ColumnTypeInt64)
+	}
+	if !isTypedColumnAutoInt64Encoding(column.Definition.Encoding) {
+		return fmt.Errorf("%w: retained-locator column %q encoding=%s is unsupported", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Encoding)
+	}
+	return validateTypedColumnProductionBlocks(typedColumnAdapterRetainedLocatorColumn, "", column.Definition.Encoding, column.Definition.Compression, false, column.Blocks)
+}
+
 func isTypedColumnAutoInt64Encoding(enc typedcolumn.Encoding) bool {
 	switch enc {
 	case typedcolumn.EncodingRawInt64,

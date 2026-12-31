@@ -2385,6 +2385,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			}
 		}
 	}
+	if rows, used, err := cp.tryExecColumnarDictTopKFreq(ctx, workers, maxMem, maxScan, stats); err != nil || used {
+		return rows, err
+	}
 	var scanCount atomic.Int64
 	if rows, used, err := cp.tryExecColumnarRadixGroupByWithScanCount(ctx, workers, maxMem, maxScan, &scanCount, stats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {

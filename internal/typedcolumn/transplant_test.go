@@ -748,6 +748,9 @@ func TestTypedColumnTransplantNoProductionPublication(t *testing.T) {
 		// #7537 read-only zone-map min/max scanning and part ordering over typed-column
 		// part images without typed-column publication ownership.
 		filepath.Clean(filepath.Join(collectionsDir, "column_projected_scan.go")): {},
+		// Read-only dictionary code frequency + point-lookup Top-K scan over
+		// typed-column part images without typed-column publication ownership.
+		filepath.Clean(filepath.Join(collectionsDir, "column_dict_topk_codes.go")): {},
 	}
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(collectionsDir, func(path string, d fs.DirEntry, walkErr error) error {

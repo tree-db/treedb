@@ -4803,7 +4803,20 @@ func prepareInsertDocsWithMgrAndMeta(
 const (
 	serialReserveBlockSize      int64 = 65536
 	serialReserveSmallBlockSize int64 = 4096
+	serialReserveMaxBlockSize   int64 = 1 << 20 // 1,048,576 adaptive ceiling for high-rate BIGSERIAL streams
+	serialReserveMaxInt4Block   int64 = 262144  // 262,144 adaptive ceiling for high-rate 32-bit SERIAL streams
 )
+
+func serialMaxBlockSizeForMaxVal(maxVal int64) int64 {
+	switch {
+	case maxVal <= math.MaxInt16:
+		return serialReserveSmallBlockSize
+	case maxVal <= math.MaxInt32:
+		return serialReserveMaxInt4Block
+	default:
+		return serialReserveMaxBlockSize
+	}
+}
 
 func serialColumnBounds(col *collections.Collection, colName string) (blockSize, maxVal int64) {
 	blockSize = serialReserveBlockSize
@@ -4860,6 +4873,7 @@ type serialSeqEntry struct {
 	cur                int64
 	persistedHighWater int64
 	blockSize          int64
+	blockSizeAtomic    atomic.Int64
 	maxVal             int64
 	// Lock-free fast-path state.
 	// curAtomic >= 0 iff fast path is armed and authoritative for current value;
@@ -4952,6 +4966,9 @@ func (e *serialSeqEntry) disarmFastPathLocked() {
 }
 
 func (e *serialSeqEntry) armFastPathLocked() {
+	if e.blockSize > 0 {
+		e.blockSizeAtomic.Store(e.blockSize)
+	}
 	if !e.evicted && e.initialized && e.cur >= 0 && e.cur < e.persistedHighWater {
 		e.highWaterAtomic.Store(e.persistedHighWater)
 		e.curAtomic.Store(e.cur)
@@ -5329,7 +5346,7 @@ func nextSerialValue(
 				}
 				nextVal := c + 1
 				if e.curAtomic.CompareAndSwap(c, nextVal) {
-					block := e.blockSize
+					block := e.blockSizeAtomic.Load()
 					if block <= 0 {
 						block = serialReserveBlockSize
 					}
@@ -5391,8 +5408,18 @@ func nextSerialValue(
 				return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 			}
 			if entry.cur >= entry.persistedHighWater {
+				nextBlockSize := entry.blockSize
+				if entry.persistedHighWater >= 2*serialReserveBlockSize {
+					if maxBlock := serialMaxBlockSizeForMaxVal(entry.maxVal); nextBlockSize < maxBlock {
+						doubled := nextBlockSize * 2
+						if doubled > maxBlock || doubled <= 0 {
+							doubled = maxBlock
+						}
+						nextBlockSize = doubled
+					}
+				}
 				remaining := entry.maxVal - entry.cur
-				step := entry.blockSize
+				step := nextBlockSize
 				if remaining < step {
 					step = remaining
 				}
@@ -5401,6 +5428,10 @@ func nextSerialValue(
 					entry.mu.Unlock()
 					entry.prefetchMu.Unlock()
 					return 0, err
+				}
+				if nextBlockSize != entry.blockSize {
+					entry.blockSize = nextBlockSize
+					entry.blockSizeAtomic.Store(nextBlockSize)
 				}
 				entry.persistedHighWater = newHighWater
 			}
@@ -5470,7 +5501,7 @@ func nextSerialValues(
 				}
 				endVal := c + n
 				if e.curAtomic.CompareAndSwap(c, endVal) {
-					block := e.blockSize
+					block := e.blockSizeAtomic.Load()
 					if block <= 0 {
 						block = serialReserveBlockSize
 					}
@@ -5532,8 +5563,18 @@ func nextSerialValues(
 				return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 			}
 			if entry.cur+n > entry.persistedHighWater {
+				nextBlockSize := entry.blockSize
+				if entry.persistedHighWater >= 2*serialReserveBlockSize {
+					if maxBlock := serialMaxBlockSizeForMaxVal(entry.maxVal); nextBlockSize < maxBlock {
+						doubled := nextBlockSize * 2
+						if doubled > maxBlock || doubled <= 0 {
+							doubled = maxBlock
+						}
+						nextBlockSize = doubled
+					}
+				}
 				remaining := entry.maxVal - entry.cur
-				step := entry.blockSize
+				step := nextBlockSize
 				if n > step {
 					step = n
 				}
@@ -5545,6 +5586,10 @@ func nextSerialValues(
 					entry.mu.Unlock()
 					entry.prefetchMu.Unlock()
 					return 0, err
+				}
+				if nextBlockSize != entry.blockSize {
+					entry.blockSize = nextBlockSize
+					entry.blockSizeAtomic.Store(nextBlockSize)
 				}
 				entry.persistedHighWater = newHighWater
 			}

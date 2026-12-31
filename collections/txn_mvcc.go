@@ -768,12 +768,13 @@ type txnKeyVerSlot struct {
 }
 
 type txnKeyVerTable struct {
-	slots       []txnKeyVerSlot
-	count       int
-	colCache    [4]string
-	colCount    int
-	colExtra    []string
-	colExtraMap map[string]uint16
+	slots        []txnKeyVerSlot
+	count        int
+	colCache     [4]string
+	colCount     int
+	colExtra     []string
+	colExtraMap  map[string]uint16
+	colSaturated bool
 }
 
 func txnKeyVerTag(colID uint16, h uint64) uint64 {
@@ -859,10 +860,15 @@ func (t *txnKeyVerTable) internColID(colName string) (uint16, bool) {
 		return id, true
 	}
 	if t.colCount+len(t.colExtra) >= 0xFFFF {
-		t.compactColIDs()
-		if t.colCount+len(t.colExtra) >= 0xFFFF {
+		if t.colSaturated {
 			return 0, false
 		}
+		t.compactColIDs()
+		if t.colCount+len(t.colExtra) >= 0xFFFF {
+			t.colSaturated = true
+			return 0, false
+		}
+		t.colSaturated = false
 	}
 	owned := strings.Clone(colName)
 	if t.colCount < len(t.colCache) {
@@ -993,6 +999,7 @@ func (t *txnKeyVerTable) insertOwnedHash(h uint64, colName, ownedDocKey string, 
 func (t *txnKeyVerTable) deleteAt(hole uint64) {
 	mask := uint64(len(t.slots) - 1)
 	t.count--
+	t.colSaturated = false
 	cur := (hole + 1) & mask
 	for {
 		csl := &t.slots[cur]
@@ -1034,6 +1041,7 @@ func (t *txnKeyVerTable) pruneOlderThan(minSeq uint64) (deleted int, minRemainin
 
 func (t *txnKeyVerTable) reset(dropBacking bool) {
 	t.count = 0
+	t.colSaturated = false
 	for i := 0; i < t.colCount; i++ {
 		t.colCache[i] = ""
 	}
@@ -1372,7 +1380,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 					}
 				}
 			}
-		} else if s.entryCount == 0 && (s.minVer != 0 || s.keySlabOff > 0 || s.keyVersTbl.count > 0 || len(s.keyVersTbl.slots) > txnKeyVerShardMaxEntries*4) {
+		} else if s.entryCount == 0 && (s.minVer != 0 || s.keySlabOff > 0 || s.keyVersTbl.count > 0 || len(s.keyVersTbl.slots) > txnKeyVerShardMaxEntries*8) {
 			s.resetEmptyKeyVerBackingLocked()
 			s.setMinVerLocked(0)
 			s.setPruneScannedSeqLocked(0)
@@ -12588,6 +12596,7 @@ func (tx *Transaction) recordCommittedKeyInLockedShardHash(
 			s.evictedSeq = newSeq
 			s.bumpChangeSeqLocked()
 		}
+		cs.recordEvictedSeq(newSeq)
 		return
 	}
 	s.entryCount = s.keyVersTbl.count

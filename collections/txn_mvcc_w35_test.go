@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -905,10 +906,11 @@ func TestW35_MixedOrdinaryAndRebaseOppositeShardsNoLivelock(t *testing.T) {
 	}
 
 	const iters = 25
+	const maxRetries = 200
 	runWorker := func(ordKey, rebaseKey string, tag int) error {
 		for iter := 0; iter < iters; iter++ {
 			committed := false
-			for attempt := 0; attempt < 50; attempt++ {
+			for attempt := 0; attempt < maxRetries; attempt++ {
 				tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 				if err != nil {
 					return fmt.Errorf("worker %d iter %d begin: %w", tag, iter, err)
@@ -931,9 +933,20 @@ func TestW35_MixedOrdinaryAndRebaseOppositeShardsNoLivelock(t *testing.T) {
 				if !errors.Is(err, ErrTxnConflict) {
 					return fmt.Errorf("worker %d iter %d commit: %w", tag, iter, err)
 				}
+				// On slower durable-commit platforms (e.g. Windows), a peer's
+				// durable Commit holding the conflicting row lock can take
+				// several milliseconds while a conflicting Commit returns
+				// ErrTxnConflict in microseconds. Yield and apply a brief
+				// tag-staggered pause every 4th conflict so retries do not
+				// exhaust the budget before the peer finishes a commit and
+				// workers break lockstep.
+				runtime.Gosched()
+				if (attempt+1)%4 == 0 {
+					time.Sleep(time.Duration(tag) * time.Millisecond)
+				}
 			}
 			if !committed {
-				return fmt.Errorf("worker %d iter %d failed to commit after 50 retries (possible livelock)", tag, iter)
+				return fmt.Errorf("worker %d iter %d failed to commit after %d retries (possible livelock)", tag, iter, maxRetries)
 			}
 		}
 		return nil

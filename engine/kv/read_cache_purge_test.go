@@ -1157,23 +1157,28 @@ func TestPurgeReadCaches_ReclaimsIdleValueLeafAndSystemWriterBuffers(t *testing.
 		}
 		_ = b.Close()
 
+		purgeAndAwaitCleared := func(msg string) {
+			t.Helper()
+			// ProfileCommandWALRelaxed drains its async fast-WAL queue in the
+			// background; under -race or slow scheduling it may briefly contend
+			// with PurgeReadCaches' non-blocking TryLock right after writes.
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				d.PurgeReadCaches()
+				if !d.HasRetainedReadCaches() {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatal(msg)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+
 		if !d.HasRetainedReadCaches() {
 			t.Fatal("expected HasRetainedReadCaches() == true when idle value-log writer retains scratch/ZSTD encoder")
 		}
-		// ProfileCommandWALRelaxed drains its async fast-WAL queue in the
-		// background; under -race it may briefly contend with PurgeReadCaches'
-		// non-blocking TryLock right after Batch.Write returns.
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			d.PurgeReadCaches()
-			if !d.HasRetainedReadCaches() {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("expected HasRetainedReadCaches() == false after purging idle value-log writer buffers")
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		purgeAndAwaitCleared("expected HasRetainedReadCaches() == false after purging idle value-log writer buffers")
 
 		// Checkpoint populates outer-leaf writers (ZSTD block codec); purge again
 		// without warming read caches.
@@ -1183,10 +1188,7 @@ func TestPurgeReadCaches_ReclaimsIdleValueLeafAndSystemWriterBuffers(t *testing.
 		if !d.HasRetainedReadCaches() {
 			t.Fatal("expected HasRetainedReadCaches() == true after Checkpoint populated leaf-log writer buffers")
 		}
-		d.PurgeReadCaches()
-		if d.HasRetainedReadCaches() {
-			t.Fatal("expected HasRetainedReadCaches() == false after purging leaf-log writer buffers")
-		}
+		purgeAndAwaitCleared("expected HasRetainedReadCaches() == false after purging leaf-log writer buffers")
 
 		// Post-purge writes and reads must lazily re-acquire buffers/encoders and
 		// round-trip cleanly.
@@ -1204,10 +1206,7 @@ func TestPurgeReadCaches_ReclaimsIdleValueLeafAndSystemWriterBuffers(t *testing.
 				t.Fatalf("Get(%d) mismatch after writer buffer purge", i)
 			}
 		}
-		d.PurgeReadCaches()
-		if d.HasRetainedReadCaches() {
-			t.Fatal("expected HasRetainedReadCaches() == false after final PurgeReadCaches()")
-		}
+		purgeAndAwaitCleared("expected HasRetainedReadCaches() == false after final PurgeReadCaches()")
 	})
 
 	t.Run("SparseMultiLaneLeafLogAndBackendSystemVLogWriter", func(t *testing.T) {

@@ -122,8 +122,8 @@ func TestW18_ValuesSlabStrongZeroingAndNoPointerRetention(t *testing.T) {
 
 	budget := &memBudget{limit: 64 << 20}
 	slab, h := acquireValuesSlabForBudget(budget, reqN, 1)
-	if len(slab) != reqN || h == nil {
-		t.Fatalf("acquireValuesSlabForBudget(%d): len=%d h=%v", reqN, len(slab), h)
+	if len(slab) != reqN || cap(slab) != len(slab) || h == nil || h.usedLen != reqN {
+		t.Fatalf("acquireValuesSlabForBudget(%d): len=%d cap=%d h=%v", reqN, len(slab), cap(slab), h)
 	}
 	wantSlack := int64(classCap-reqN) * valuesSlabElemByteSize
 	if budget.used != wantSlack || h.budget != budget || h.slackBytes != wantSlack {
@@ -131,23 +131,22 @@ func TestW18_ValuesSlabStrongZeroingAndNoPointerRetention(t *testing.T) {
 			budget.used, h.budget, h.slackBytes, wantSlack)
 	}
 
-	// Retain distinct heap payloads in both active prefix and tail beyond reqN.
+	// Retain distinct heap payloads across the returned 3-index slab prefix.
 	activeSentinel := new([128]byte)
-	tailSentinel := new([128]byte)
+	lastActiveSentinel := new([128]byte)
 	activeWeak := weak.Make(activeSentinel)
-	tailWeak := weak.Make(tailSentinel)
+	lastActiveWeak := weak.Make(lastActiveSentinel)
 	elemSentinel := []query.Value{query.Int64Value(99)}
 
-	full := h.buf[:classCap:classCap]
-	for i := range full {
-		full[i] = query.Int64Value(int64(i + 1))
+	for i := range slab {
+		slab[i] = query.Int64Value(int64(i + 1))
 	}
-	full[0] = query.BytesValue(activeSentinel[:])
-	full[reqN] = query.BytesValue(tailSentinel[:])
-	full[classCap-1] = query.Value{Kind: query.KindArray, Elems: elemSentinel}
+	slab[0] = query.BytesValue(activeSentinel[:])
+	slab[reqN-2] = query.BytesValue(lastActiveSentinel[:])
+	slab[reqN-1] = query.Value{Kind: query.KindArray, Elems: elemSentinel}
 
 	activeSentinel = nil
-	tailSentinel = nil
+	lastActiveSentinel = nil
 	elemSentinel = nil
 
 	putPooledValuesSlab(h)
@@ -155,24 +154,46 @@ func TestW18_ValuesSlabStrongZeroingAndNoPointerRetention(t *testing.T) {
 	if budget.used != 0 {
 		t.Fatalf("budget.used after putPooledValuesSlab = %d, want 0", budget.used)
 	}
+	if h.usedLen != 0 {
+		t.Fatalf("h.usedLen after putPooledValuesSlab = %d, want 0", h.usedLen)
+	}
 
 	for range 5 {
 		runtime.GC()
-		if activeWeak.Value() == nil && tailWeak.Value() == nil {
+		if activeWeak.Value() == nil && lastActiveWeak.Value() == nil {
 			break
 		}
 	}
-	if activeWeak.Value() != nil || tailWeak.Value() != nil {
-		t.Fatalf("strong freelist retained dead payload pointers: activeAlive=%v tailAlive=%v",
-			activeWeak.Value() != nil, tailWeak.Value() != nil)
+	if activeWeak.Value() != nil || lastActiveWeak.Value() != nil {
+		t.Fatalf("strong freelist retained dead payload pointers: activeAlive=%v lastActiveAlive=%v",
+			activeWeak.Value() != nil, lastActiveWeak.Value() != nil)
 	}
 
 	slab2, h2 := getPooledValuesSlab(reqN)
-	if len(slab2) != reqN || h2 != h {
-		t.Fatalf("expected same slab reused after GC: len=%d h1=%p h2=%p", len(slab2), h, h2)
+	if len(slab2) != reqN || cap(slab2) != len(slab2) || h2 != h {
+		t.Fatalf("expected same slab reused after GC: len=%d cap=%d h1=%p h2=%p", len(slab2), cap(slab2), h, h2)
 	}
 	assertValuesSlabZeroed(t, h2, classCap)
+
+	// Verify usedLen == 0 fallback zeroes the full classCap including tail slots.
+	tailSentinel := new([128]byte)
+	tailWeak := weak.Make(tailSentinel)
+	full := h2.buf[:classCap:classCap]
+	full[reqN] = query.BytesValue(tailSentinel[:])
+	full[classCap-1] = query.Int64Value(-1)
+	tailSentinel = nil
+	h2.usedLen = 0
 	putPooledValuesSlab(h2)
+	for range 5 {
+		runtime.GC()
+		if tailWeak.Value() == nil {
+			break
+		}
+	}
+	if tailWeak.Value() != nil {
+		t.Fatalf("usedLen==0 fallback retained tail payload pointer")
+	}
+	assertValuesSlabZeroed(t, h2, classCap)
 }
 
 func TestW18_ValuesSlabStrongCapsAndSpill(t *testing.T) {
@@ -432,8 +453,8 @@ func TestW18_ValuesSlabStrongConcurrentRace(t *testing.T) {
 					return
 				}
 				slab, h := getPooledValuesSlab(reqN)
-				if len(slab) != reqN || h == nil || cap(h.buf) != classCap {
-					t.Errorf("invalid slab for reqN=%d: len=%d h=%v", reqN, len(slab), h)
+				if len(slab) != reqN || cap(slab) != len(slab) || h == nil || cap(h.buf) != classCap || h.usedLen != reqN {
+					t.Errorf("invalid slab for reqN=%d: len=%d cap=%d h=%v", reqN, len(slab), cap(slab), h)
 					return
 				}
 				if h.budget != nil || h.slackBytes != 0 {
@@ -448,10 +469,6 @@ func TestW18_ValuesSlabStrongConcurrentRace(t *testing.T) {
 				}
 				slab[0] = query.Int64Value(int64(id*1000 + i))
 				slab[reqN-1] = query.StringValue("race_payload")
-				if classCap > reqN {
-					full := h.buf[:classCap:classCap]
-					full[classCap-1] = query.Int64Value(-1)
-				}
 				putPooledValuesSlab(h)
 			}
 		}(w)

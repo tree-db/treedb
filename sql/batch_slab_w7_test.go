@@ -211,17 +211,17 @@ func TestW7_1385_UpdateOpsSlabPoolAndLease(t *testing.T) {
 		t.Fatalf("oversized slab: len=%d h=%v, want unpooled", len(big), bigH)
 	}
 
-	// Verify inline + overflow lease slots (>8) clear every slot across full capacity on release.
+	// Verify inline + overflow lease slots (>8) respect 3-index usedLen cap and clear every slot on release.
 	var lease updateOpsLease
 	handles := make([]*pooledUpdateOpsSlab, 0, 10)
 	colDef := &collections.RowColumnDef{Name: "balance", Type: collections.RowColInt64}
 	for i := 0; i < 10; i++ {
 		s, h := getPooledUpdateOpsSlab(17)
-		if h == nil || len(s) != 17 || cap(h.buf) != 32 {
-			t.Fatalf("chunk %d invalid: len=%d h=%+v", i, len(s), h)
+		if h == nil || len(s) != 17 || cap(s) != len(s) || cap(h.buf) != 32 || h.usedLen != 17 {
+			t.Fatalf("chunk %d invalid: len=%d cap=%d h=%+v", i, len(s), cap(s), h)
 		}
-		for j := range h.buf[:cap(h.buf)] {
-			h.buf[j] = compiledUpdateOp{
+		for j := range s {
+			s[j] = compiledUpdateOp{
 				Path:     fmt.Sprintf("col_%d_%d", i, j),
 				Kind:     updateOpInc,
 				DeltaI64: int64(j + 1),
@@ -240,6 +240,9 @@ func TestW7_1385_UpdateOpsSlabPoolAndLease(t *testing.T) {
 		t.Fatalf("expected empty lease after release")
 	}
 	for i, h := range handles {
+		if h.usedLen != 0 {
+			t.Fatalf("handle %d usedLen=%d want 0 after release", i, h.usedLen)
+		}
 		for j, op := range h.buf[:cap(h.buf)] {
 			if op.Path != "" || op.Kind != 0 || op.DeltaI64 != 0 || op.RowCol != nil || op.Val.Bytes != nil {
 				t.Fatalf("handle %d slot %d not cleared after release: %+v", i, j, op)
@@ -247,6 +250,28 @@ func TestW7_1385_UpdateOpsSlabPoolAndLease(t *testing.T) {
 		}
 	}
 	lease.release() // idempotent
+
+	// Verify usedLen == 0 fallback clears the full classCap.
+	_, hf := getPooledUpdateOpsSlab(17)
+	if hf == nil || cap(hf.buf) != 32 {
+		t.Fatalf("getPooledUpdateOpsSlab(17) fallback: h=%+v", hf)
+	}
+	for j := range hf.buf[:cap(hf.buf)] {
+		hf.buf[j] = compiledUpdateOp{
+			Path:     fmt.Sprintf("tail_%d", j),
+			Kind:     updateOpInc,
+			DeltaI64: int64(j + 1),
+			Val:      query.StringValue("secret"),
+			RowCol:   colDef,
+		}
+	}
+	hf.usedLen = 0
+	putPooledUpdateOpsSlab(hf)
+	for j, op := range hf.buf[:cap(hf.buf)] {
+		if op.Path != "" || op.Kind != 0 || op.DeltaI64 != 0 || op.RowCol != nil || op.Val.Bytes != nil {
+			t.Fatalf("fallback slot %d not cleared after putPooledUpdateOpsSlab: %+v", j, op)
+		}
+	}
 
 	// Tight budget must fall back to exact unpooled when rounded class exceeds budget.
 	opSize := int64(unsafe.Sizeof(compiledUpdateOp{}))

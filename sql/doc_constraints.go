@@ -1379,6 +1379,7 @@ func prepareInsertDocsWithConstraintsAndMeta(
 	var nestedAssigned []bool
 	var preDecodedJSON []any
 	var scratch []byte
+	var docSlab []byte
 	if !canDirectEncode {
 		nestedAssigned = make([]bool, numCols)
 	} else if len(stmt.Rows) > 0 {
@@ -1744,6 +1745,30 @@ func prepareInsertDocsWithConstraintsAndMeta(
 					return nil, nil, err
 				}
 				ids[ri] = rowID
+			}
+			if len(stmt.Rows) > 1 && len(scratch) <= 4096 {
+				const maxDocSlabChunk = 1 << 20
+				perRow := len(scratch) + 8
+				if perRow < 32 {
+					perRow = 32
+				}
+				if docSlab == nil || cap(docSlab)-len(docSlab) < len(scratch) {
+					rem := len(stmt.Rows) - ri
+					var chunkCap int
+					if rem > maxDocSlabChunk/perRow {
+						chunkCap = maxDocSlabChunk
+					} else {
+						chunkCap = rem * perRow
+					}
+					if chunkCap < len(scratch) {
+						chunkCap = len(scratch)
+					}
+					docSlab = make([]byte, 0, chunkCap)
+				}
+				start := len(docSlab)
+				docSlab = append(docSlab, scratch...)
+				docs[ri] = docSlab[start:len(docSlab):len(docSlab)]
+				continue
 			}
 			out := make([]byte, len(scratch))
 			copy(out, scratch)

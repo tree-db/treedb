@@ -8145,6 +8145,11 @@ const (
 type pooledUpdateOpsSlab struct {
 	buf      []compiledUpdateOp
 	classIdx uint8
+	// usedLen tracks the exact slice length returned by getPooledUpdateOpsSlab.
+	// Returned slices are 3-index capped to [:n:n] so callers cannot write past
+	// usedLen, allowing putPooledUpdateOpsSlab to clear only full[:usedLen]
+	// (falling back to full classCap if usedLen <= 0 || usedLen > classCap).
+	usedLen int
 }
 
 var updateOpsSlabPools [updateOpsSlabPoolCount]sync.Pool
@@ -8170,6 +8175,7 @@ func getPooledUpdateOpsSlab(n int) ([]compiledUpdateOp, *pooledUpdateOpsSlab) {
 	}
 	if v := updateOpsSlabPools[classIdx].Get(); v != nil {
 		if h, valid := v.(*pooledUpdateOpsSlab); valid && cap(h.buf) == classCap && int(h.classIdx) == classIdx {
+			h.usedLen = n
 			return h.buf[:n:n], h
 		}
 	}
@@ -8177,6 +8183,7 @@ func getPooledUpdateOpsSlab(n int) ([]compiledUpdateOp, *pooledUpdateOpsSlab) {
 	h := &pooledUpdateOpsSlab{
 		buf:      buf,
 		classIdx: uint8(classIdx),
+		usedLen:  n,
 	}
 	return buf[:n:n], h
 }
@@ -8194,7 +8201,12 @@ func putPooledUpdateOpsSlab(h *pooledUpdateOpsSlab) {
 		return
 	}
 	full := h.buf[:classCap:classCap]
-	clear(full)
+	clearLen := h.usedLen
+	if clearLen <= 0 || clearLen > classCap {
+		clearLen = classCap
+	}
+	clear(full[:clearLen])
+	h.usedLen = 0
 	h.buf = full
 	updateOpsSlabPools[idx].Put(h)
 }

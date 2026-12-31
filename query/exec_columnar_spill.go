@@ -167,12 +167,42 @@ func releaseRadixSpillChunkBatchShell(b *radixSpillChunkBatch) {
 	radixSpillChunkBatchStructPool.Put(b)
 }
 
+func radixMaxFreeChunkBatchBytes(maxSlab int) int64 {
+	switch {
+	case maxSlab >= radixMemSlabBytes:
+		return int64(radixSpillChunk64KBatchLen-1) * radixMemSlabBytes // 448 KiB (max across 4K/8K/16K/64K)
+	case maxSlab >= radixMemSlabSmallBytes:
+		return int64(radixSpillChunk8KBatchLen-1) * radixMemSlabSmallBytes // 248 KiB (max across 4K/8K/16K)
+	case maxSlab >= radixMemSlabTinyBytes:
+		return int64(radixSpillChunk4KBatchLen-1) * radixMemSlabTinyBytes // 124 KiB
+	default:
+		return 0
+	}
+}
+
+func radixSpillChunkBatchLenForCap(slabCap int) int {
+	switch slabCap {
+	case radixMemSlabTinyBytes:
+		return radixSpillChunk4KBatchLen
+	case radixMemSlabSmallBytes:
+		return radixSpillChunk8KBatchLen
+	case radixMemSlabMedBytes:
+		return radixSpillChunk16KBatchLen
+	case radixMemSlabBytes:
+		return radixSpillChunk64KBatchLen
+	default:
+		return 0
+	}
+}
+
 type radixSpillChunkShard struct {
-	approxBatches atomic.Int32
-	pubGen        atomic.Uint64
-	_             [112]byte // isolate hot atomic counters on their own 128B cache line
-	batchPool     sync.Pool // *radixSpillChunkBatch (100% GC-reclaimable; 0 strongly retained global bytes)
-	_             [64]byte  // isolate sync.Pool from next shard
+	// state packs (pubGen uint32 << 32) | uint32(approxBatches) into a single
+	// atomic word so pool-miss resets are atomic with concurrent publications
+	// and CAS decrements never go transiently negative.
+	state     atomic.Uint64
+	_         [120]byte // isolate hot atomic state on its own 128B cache line
+	batchPool sync.Pool // *radixSpillChunkBatch (100% GC-reclaimable; 0 strongly retained global bytes)
+	_         [64]byte  // isolate sync.Pool from next shard
 }
 
 type radixSpillChunkPool struct {
@@ -191,13 +221,13 @@ func (p *radixSpillChunkPool) markNonEmpty(sh uint) {
 }
 
 func (p *radixSpillChunkPool) maybeClearEmpty(sh uint, s *radixSpillChunkShard) {
-	if s.approxBatches.Load() <= 0 {
+	if uint32(s.state.Load()) == 0 {
 		bit := uint64(1) << sh
 		if p.nonEmptyMask.Load()&bit != 0 {
 			p.nonEmptyMask.And(^bit)
 			// Dekker recheck: if a concurrent producer published a batch before
 			// our clear landed, restore the bit so stealers never miss it.
-			if s.approxBatches.Load() > 0 {
+			if uint32(s.state.Load()) > 0 {
 				p.nonEmptyMask.Or(bit)
 			}
 		}
@@ -207,32 +237,31 @@ func (p *radixSpillChunkPool) maybeClearEmpty(sh uint, s *radixSpillChunkShard) 
 func (p *radixSpillChunkPool) publishBatch(sh uint, b *radixSpillChunkBatch) {
 	s := &p.shards[sh]
 	s.batchPool.Put(b)
-	s.pubGen.Add(1)
-	s.approxBatches.Add(1)
+	s.state.Add((uint64(1) << 32) | 1)
 	p.markNonEmpty(sh)
 }
 
 func (p *radixSpillChunkPool) tryPopBatchFromShard(sh uint) *radixSpillChunkBatch {
 	s := &p.shards[sh]
-	if s.approxBatches.Load() <= 0 {
-		p.maybeClearEmpty(sh, s)
-		return nil
-	}
-	gen := s.pubGen.Load()
-	if s.approxBatches.Add(-1) < 0 {
-		// Undo failed decrement without clobbering concurrent producer increments.
-		s.approxBatches.Add(1)
-		p.maybeClearEmpty(sh, s)
-		return nil
+	var afterDec uint64
+	for {
+		cur := s.state.Load()
+		if uint32(cur) == 0 {
+			p.maybeClearEmpty(sh, s)
+			return nil
+		}
+		next := cur - 1
+		if s.state.CompareAndSwap(cur, next) {
+			afterDec = next
+			break
+		}
 	}
 	v := s.batchPool.Get()
 	if v == nil {
-		// GC cleared batchPool: only reset approxBatches to 0 if pubGen is
-		// unchanged so a concurrent producer's publication is never erased.
-		for cur := s.approxBatches.Load(); cur > 0 && s.pubGen.Load() == gen; cur = s.approxBatches.Load() {
-			if s.approxBatches.CompareAndSwap(cur, 0) {
-				break
-			}
+		// GC cleared batchPool: atomically zero remaining approx count ONLY if
+		// neither pubGen nor approx changed since our decrement (zero ABA window).
+		if uint32(afterDec) > 0 {
+			s.state.CompareAndSwap(afterDec, afterDec&^uint64(0xffffffff))
 		}
 		p.maybeClearEmpty(sh, s)
 		return nil
@@ -1712,6 +1741,16 @@ func (s *radixSpillStore) spillEvictTarget() int64 {
 func (s *radixSpillStore) evictToTarget(targetBytes int64) error {
 	s.spillMu.Lock()
 	defer s.spillMu.Unlock()
+
+	// Reclaim idle pre-reserved peer worker credits BEFORE spilling any
+	// resident partition to disk so a credit-only trigger crossing never
+	// causes unnecessary disk I/O.
+	if s.phase1Cap > 0 && s.liveMemBytes.Load() > targetBytes && len(s.phase1Credits) > 0 {
+		s.reclaimPhase1Credits()
+		if s.liveMemBytes.Load() <= targetBytes {
+			return nil
+		}
+	}
 
 	for s.liveMemBytes.Load() > targetBytes {
 		bestIdx := -1

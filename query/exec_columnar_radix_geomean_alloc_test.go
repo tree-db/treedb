@@ -870,7 +870,7 @@ func TestRadixQ33_ShardedSpillChunkPoolBoundsAndConcurrency(t *testing.T) {
 				t.Fatalf("releaseRadixSpillChunksShard did not nil element %d", i)
 			}
 		}
-		if got := tc.pool.shards[releaseShard].approxBatches.Load(); got <= 0 {
+		if got := uint32(tc.pool.shards[releaseShard].state.Load()); got == 0 {
 			t.Fatalf("slabCap=%d expected published batches > 0 on shard %d, got %d", tc.slabCap, releaseShard, got)
 		}
 		// Acquiring from a different shard must succeed cleanly via nonEmptyMask stealing.
@@ -930,6 +930,8 @@ func TestRadixQ33_Phase1MemCreditZeroOvershootAndRefund(t *testing.T) {
 					creditStore:         store,
 					creditSlot:          store.phase1CreditSlot(id),
 					phase1CreditQuantum: quantum,
+					allowFreeChunkBatch: true,
+					maxSlab:             radixMemSlabBytes,
 				}
 				defer w.release()
 				for i := 0; i < 120; i++ {
@@ -1162,6 +1164,8 @@ func BenchmarkRadixQ33_192cContention_AB(b *testing.B) {
 						creditStore:         store,
 						creditSlot:          store.phase1CreditSlot(id),
 						phase1CreditQuantum: 2 << 20,
+						allowFreeChunkBatch: true,
+						maxSlab:             radixMemSlabSmallBytes,
 					}
 					defer func() {
 						w.releaseFreeChunkBatch()

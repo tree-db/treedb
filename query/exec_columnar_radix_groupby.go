@@ -3099,6 +3099,7 @@ type radixPhase1Worker struct {
 	creditSlot          *radixPhase1CreditSlot // reclaimable pre-reserved credit slot in creditStore.phase1Credits
 	phase1PendingLive   int64                  // batched liveMemBytes delta for unbounded (phase1Cap==0 && spillTrigger==0) stores
 	phase1CreditQuantum int64                  // batch refill quantum (0 = disabled)
+	allowFreeChunkBatch bool                   // true when worker's single freeChunkBatch is pre-charged in maxMem (or maxMem == 0)
 	freeChunkBatch      *radixSpillChunkBatch  // query-scoped single active chunk batch (returned to GC-reclaimable sync.Pool on flush/release)
 	freeChunkBatchCap   int
 
@@ -3111,7 +3112,7 @@ type radixPhase1Worker struct {
 }
 
 func (w *radixPhase1Worker) acquireChunk(slabCap int) []byte {
-	if w.phase1CreditQuantum <= 0 {
+	if !w.allowFreeChunkBatch || (w.maxSlab > 0 && slabCap > w.maxSlab) {
 		return acquireRadixSpillChunkShard(slabCap, w.workerID)
 	}
 	if b := w.freeChunkBatch; b != nil && w.freeChunkBatchCap == slabCap && b.n > 0 {
@@ -3138,9 +3139,12 @@ func (w *radixPhase1Worker) acquireChunk(slabCap int) []byte {
 	b.n--
 	ch := b.items[b.n]
 	b.items[b.n] = nil
-	if b.n > 0 {
+	maxKeep := radixSpillChunkBatchLenForCap(slabCap) - 1
+	if b.n > 0 && b.n <= maxKeep {
 		w.freeChunkBatch = b
 		w.freeChunkBatchCap = slabCap
+	} else if b.n > 0 {
+		releaseRadixSpillChunkBatchShard(slabCap, b, w.workerID)
 	} else {
 		releaseRadixSpillChunkBatchShell(b)
 	}
@@ -30074,6 +30078,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 	if allowOptionalDictReserve {
 		zeroCopyMaxSlab = chooseRadixZeroCopyMaxSlabWithReserved(phase1Workers, activeParts, maxMem, store.spillTrigger, phase1Reserved)
 	}
+	allowFreeChunkBatch := maxMem == 0 && zeroCopyMaxSlab > 0
 	if maxMem > 0 && zeroCopyMaxSlab == 0 {
 		// Fit compact staging + Phase-1 reserves + spill trigger strictly within
 		// maxMem. Before failing closed, retry with optional reserves
@@ -30116,6 +30121,16 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		oversizeCap = maxMem - zcStaging - phase1Reserved
 		if oversizeCap < 1 {
 			oversizeCap = 1
+		}
+		// Explicitly pre-charge worker-local spare chunk batches into the
+		// bounded Phase-1 budget when generous headroom remains (<= oversizeCap/16);
+		// otherwise bounded workers use single-slab acquisition with 0 spares.
+		if freeBatchPerWorker := radixMaxFreeChunkBatchBytes(zeroCopyMaxSlab); freeBatchPerWorker > 0 {
+			freeBatchTotal := int64(phase1Workers) * freeBatchPerWorker
+			if oversizeCap >= 64<<20 && freeBatchTotal > 0 && freeBatchTotal <= oversizeCap/16 {
+				oversizeCap -= freeBatchTotal
+				allowFreeChunkBatch = true
+			}
 		}
 		// Avoid false disk spills when dictPinCap/preAggMemCap deductions
 		// compressed store.spillTrigger below the actual remaining Phase-1
@@ -30195,6 +30210,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 				creditStore:         store,
 				creditSlot:          store.phase1CreditSlot(workerID),
 				phase1CreditQuantum: phase1CreditQuantum,
+				allowFreeChunkBatch: allowFreeChunkBatch,
 				ctx:                 ctx,
 				zcMeta:              zc,
 				zeroCopy:            true,

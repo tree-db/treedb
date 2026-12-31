@@ -441,7 +441,7 @@ func (c *Collection) nativeRebuildVectorGraphOnce(name string) (out VectorIndexS
 	if err := ValidateIndexName(name); err != nil {
 		return out, false, err
 	}
-	tx, err := c.nativeJSON.beginWithPrivateLease(c.privateStagingLease, c.name)
+	tx, err := c.nativeJSON.beginWithPrivateLeaseAndRLS(c.privateStagingLease, true, c.name)
 	if err != nil {
 		return out, false, err
 	}

@@ -423,6 +423,17 @@ func TestAutoreview_StaleHandleEnforcesPersistedRequiresRLSOnSwap(t *testing.T) 
 			if len(tplIDs) != 2 || tplIDs[0] != "r2" || tplIDs[1] != "r4" {
 				t.Fatalf("TemplateV1 ScanDocumentsAfterFuncContext ids = %v, want [r2 r4]", tplIDs)
 			}
+
+			// PRRT_kwDOWSOVKs7Kri9N: unleased context-free native beginWithPrivateLease
+			// must reject a RequiresRLS=true replacement on a stale handle.
+			if !legacy {
+				if tx, err := staleCol.nativeJSON.beginWithPrivateLease(staleCol.privateStagingLease, staleCol.name); !errors.Is(err, ErrRLSMissingPrincipal) {
+					if tx != nil {
+						_ = tx.Close()
+					}
+					t.Fatalf("stale unleased beginWithPrivateLease err = %v, want ErrRLSMissingPrincipal", err)
+				}
+			}
 		})
 	}
 }

@@ -1207,7 +1207,11 @@ func (m *NativeJSONManager) Begin(name string, additional ...string) (result *Na
 }
 
 func (m *NativeJSONManager) beginWithPrivateLease(lease *PrivateStagingLease, name string, additional ...string) (*NativeJSONTxn, error) {
-	return m.begin(name, additional, false, false, lease, false, true)
+	return m.begin(name, additional, false, false, lease, false, lease != nil)
+}
+
+func (m *NativeJSONManager) beginWithPrivateLeaseAndRLS(lease *PrivateStagingLease, allowRequiresRLS bool, name string, additional ...string) (*NativeJSONTxn, error) {
+	return m.begin(name, additional, false, false, lease, false, lease != nil || allowRequiresRLS)
 }
 
 // beginPooled opens a pooled transaction for internal callers (such as

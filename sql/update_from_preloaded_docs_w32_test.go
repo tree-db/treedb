@@ -6,6 +6,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -197,7 +198,26 @@ func TestUpdateFromValues_PreloadedDocs_GuardedRebaseFormats(t *testing.T) {
 	}
 }
 
+func requireMultiCPUForParallelTest(t *testing.T) {
+	t.Helper()
+	if prev := runtime.GOMAXPROCS(0); prev < 2 {
+		runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	}
+}
+
+func pooledIDChunkTotalCap(chunks []*[]byte) int {
+	total := 0
+	for _, h := range chunks {
+		if h != nil {
+			total += cap(*h)
+		}
+	}
+	return total
+}
+
 func TestUpdateFromValues_PreloadedDocs_ParallelBatch(t *testing.T) {
+	requireMultiCPUForParallelTest(t)
 	const numRows = 1200 // >= collections.SortedBatchParallelMinIDs (1024)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -491,12 +511,13 @@ func TestUpdateFromValues_PreloadedDocs_TightMemoryBudget(t *testing.T) {
 			t.Fatalf("baseline load: %v", err)
 		}
 		baseUsed := baseBudget.used
+		baseChunkCap := pooledIDChunkTotalCap(baseTbl.pooledIDChunks)
 		baseTbl.releaseOwnedIDChunks()
 		baseTbl.releaseOwnedSlab()
 
 		// Now set limit = baseUsed (zero headroom for optional rawDocs).
 		// Must succeed without ErrMemoryLimitExceeded, leave budget.used <= limit,
-		// and leave every rawDocs[i] == nil.
+		// and leave tbl.rawDocs empty with no dropped raw chunks retained.
 		tightBudget := &memBudget{limit: baseUsed}
 		tightTbl, err := loadCollectionRowsByIDsWithOptions(
 			withMultiDMLCaptureRawDocs(withMultiDMLOmitDoc(ctx)),
@@ -512,14 +533,10 @@ func TestUpdateFromValues_PreloadedDocs_TightMemoryBudget(t *testing.T) {
 			t.Fatalf("tight serial budget.used=%d > limit=%d", tightBudget.used, tightBudget.limit)
 		}
 		if len(tightTbl.rawDocs) != 0 {
-			if len(tightTbl.rawDocs) != 4 {
-				t.Fatalf("len(rawDocs)=%d, want 0 or 4", len(tightTbl.rawDocs))
-			}
-			for i, rd := range tightTbl.rawDocs {
-				if rd != nil {
-					t.Fatalf("expected rawDocs[%d]==nil on budget miss, got %d bytes", i, len(rd))
-				}
-			}
+			t.Fatalf("tight serial len(rawDocs)=%d, want 0 (no wasted all-nil slice or dropped raw docs)", len(tightTbl.rawDocs))
+		}
+		if gotChunkCap := pooledIDChunkTotalCap(tightTbl.pooledIDChunks); gotChunkCap > baseChunkCap {
+			t.Fatalf("tight serial pooledIDChunks cap=%d > baseline=%d (dropped raw chunks leaked into pooledIDChunks)", gotChunkCap, baseChunkCap)
 		}
 
 		// Also verify tight end-to-end SQL UPDATE ... FROM (VALUES ...) succeeds
@@ -573,6 +590,7 @@ func TestUpdateFromValues_PreloadedDocs_TightMemoryBudget(t *testing.T) {
 	})
 
 	t.Run("parallel_budget_miss_leaves_raw_nil", func(t *testing.T) {
+		requireMultiCPUForParallelTest(t)
 		const numRows = 1200
 		db, conn, cleanup := openDocRebaseTestDB(t)
 		defer cleanup()
@@ -610,6 +628,7 @@ func TestUpdateFromValues_PreloadedDocs_TightMemoryBudget(t *testing.T) {
 			t.Fatalf("parallel baseline load: %v", err)
 		}
 		baseUsed := baseBudget.used
+		baseChunkCap := pooledIDChunkTotalCap(baseTbl.pooledIDChunks)
 		baseTbl.releaseOwnedIDChunks()
 		baseTbl.releaseOwnedSlab()
 
@@ -639,18 +658,10 @@ func TestUpdateFromValues_PreloadedDocs_TightMemoryBudget(t *testing.T) {
 			t.Fatalf("len(rows)=%d, want %d", len(tightTbl.rows), numRows)
 		}
 		if len(tightTbl.rawDocs) != 0 {
-			if len(tightTbl.rawDocs) != numRows {
-				t.Fatalf("len(rawDocs)=%d, want 0 or %d", len(tightTbl.rawDocs), numRows)
-			}
-			nilCount := 0
-			for _, rd := range tightTbl.rawDocs {
-				if rd == nil {
-					nilCount++
-				}
-			}
-			if nilCount == 0 {
-				t.Fatalf("expected majority of rawDocs to be nil under tight budget (+100 bytes), got 0 nils")
-			}
+			t.Fatalf("tight parallel len(rawDocs)=%d, want 0 (dropped raw docs must be released)", len(tightTbl.rawDocs))
+		}
+		if gotChunkCap := pooledIDChunkTotalCap(tightTbl.pooledIDChunks); gotChunkCap > baseChunkCap {
+			t.Fatalf("tight parallel pooledIDChunks cap=%d > baseline=%d (dropped raw chunks leaked into pooledIDChunks)", gotChunkCap, baseChunkCap)
 		}
 	})
 }

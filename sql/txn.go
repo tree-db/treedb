@@ -7391,11 +7391,13 @@ func execUpdateInTx(
 							joinRes = nil
 							usedPKFast = false
 						}
-						if joinRes != nil {
-							defer joinRes.releaseIDChunks()
-							defer joinRes.releaseMatchedIDs()
-							defer joinRes.releaseJoinedSlab()
-						}
+						defer func() {
+							if joinRes != nil {
+								joinRes.releaseIDChunks()
+								joinRes.releaseMatchedIDs()
+								joinRes.releaseJoinedSlab()
+							}
+						}()
 						if usedPKFast && joinRes.fromTbl != nil {
 							fromCols := make(map[string]struct{}, len(joinRes.fromTbl.colIndex))
 							for k := range joinRes.fromTbl.colIndex {
@@ -7440,6 +7442,18 @@ func execUpdateInTx(
 										guardOK = false
 									} else if joinRes.joinedTbl != nil && len(joinRes.joinedTbl.rows) == len(joinRes.matchedIDs) {
 										ownedBase, okBase := cloneGuardExprOwned(rawGuard)
+										if okBase && !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) && len(joinRes.matchedRawDocs) > 0 {
+											if retryRes, retryFast, retryUsed, rErr := evalValuesJoinNoLockInTx(docJoinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, pkJoinWhere, params, qOpts); rErr == nil && retryFast && retryRes.fromTbl != nil && retryRes.joinedTbl != nil && len(retryRes.joinedTbl.rows) == len(retryRes.matchedIDs) && perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, retryRes.joinedTbl, retryRes.nTarget, retryRes.joinedTbl.rows, qOpts.MaxMemoryBytes, retryUsed) {
+												joinRes.releaseJoinedSlab()
+												joinRes.releaseMatchedIDs()
+												joinRes.releaseIDChunks()
+												joinRes, usedPKFast, joinUsedBytes = retryRes, retryFast, retryUsed
+											} else if retryRes != nil {
+												retryRes.releaseJoinedSlab()
+												retryRes.releaseMatchedIDs()
+												retryRes.releaseIDChunks()
+											}
+										}
 										if !okBase || !perRowGuardExpansionFitsBudget(rawGuard, targetQuals, targetColSet, joinRes.joinedTbl, joinRes.nTarget, joinRes.joinedTbl.rows, qOpts.MaxMemoryBytes, joinUsedBytes) {
 											guardOK = false
 										} else {

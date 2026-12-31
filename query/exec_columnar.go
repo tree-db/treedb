@@ -358,28 +358,40 @@ func columnarBatchVisibleRows(batch *collections.ProjectedColumnBatch) int64 {
 }
 
 type columnarPreFilterWorkerState struct {
-	lutScratch      []uint8
-	lutBufs         [][]uint8
-	lutBufAcc       []int64
-	luts            [][]uint8
-	lutHits         []int // cached buildDictPredLUT hit counts aligned with luts; <0 means unset
-	order           []int
-	fnOrder         []int // rebuilt per batch in consumeCachedActiveLUTs so fallback combined batches never omit active predicates
-	physStarts      []int // physical start row offset for each kept granule when trackPhysGranules is true
-	partIdx         int
-	gen             uint64
-	partID          uint64
-	valid           bool
-	granuleMode     bool
-	impossible      bool
-	fallbackPartIdx int
-	fallbackGen     uint64
-	fallbackPartID  uint64
-	fallbackMasks   []uint64
-	lastFailedBytes int64
-	physPartIdx     int
-	physGen         uint64
-	physPartID      uint64
+	lutScratch                []uint8
+	lutBufs                   [][]uint8
+	lutBufAcc                 []int64
+	luts                      [][]uint8
+	lutHits                   []int // cached buildDictPredLUT hit counts aligned with luts; <0 means unset
+	order                     []int
+	fnOrder                   []int // rebuilt per batch in consumeCachedActiveLUTs so fallback combined batches never omit active predicates
+	physStarts                []int // physical start row offset for each kept granule when trackPhysGranules is true
+	matchedRows               []int // per-granule surviving row indices handed off from PreFilterGranule -> fn
+	matchedRowsAcc            int64 // bytes accounted to pf.curMem for cap(matchedRows)*8
+	matchedPartIdx            int
+	matchedGen                uint64
+	matchedPartID             uint64
+	matchedPhysFirstRow       int
+	matchedBatchRows          int
+	matchedAlwaysTrueMask     uint64
+	matchedHasAlwaysTrueSlice bool
+	matchedVisPtr             *bool
+	matchedVisLen             int
+	matchedValid              bool
+	partIdx                   int
+	gen                       uint64
+	partID                    uint64
+	valid                     bool
+	granuleMode               bool
+	impossible                bool
+	fallbackPartIdx           int
+	fallbackGen               uint64
+	fallbackPartID            uint64
+	fallbackMasks             []uint64
+	lastFailedBytes           int64
+	physPartIdx               int
+	physGen                   uint64
+	physPartID                uint64
 }
 
 func (ws *columnarPreFilterWorkerState) hasFallbackMask(partIdx int, gen, partID uint64, mask uint64) bool {
@@ -488,7 +500,9 @@ func (c *columnarPartLUTCache) releaseSlot(i int) {
 	if i < len(c.lutHits) {
 		c.lutHits[i] = 0
 	}
+	var oldBuf []uint8
 	if i < len(c.lutBufs) {
+		oldBuf = c.lutBufs[i]
 		c.lutBufs[i] = nil
 	}
 	if i < len(c.accounted) && c.accounted[i] > 0 {
@@ -497,6 +511,7 @@ func (c *columnarPartLUTCache) releaseSlot(i int) {
 		}
 		c.accounted[i] = 0
 	}
+	releaseColumnarLUT(oldBuf)
 }
 
 func (c *columnarPartLUTCache) setMemoryBudget(cur *atomic.Int64, maxMem int64) {
@@ -523,6 +538,10 @@ func (c *columnarPartLUTCache) takeBudgetErr() error {
 }
 
 func (c *columnarPartLUTCache) ensureLUTBuf(i, dLen int) ([]uint8, error) {
+	return c.ensureLUTBufWithReserve(i, dLen, 0)
+}
+
+func (c *columnarPartLUTCache) ensureLUTBufWithReserve(i, dLen int, reserveRem int64) ([]uint8, error) {
 	if i >= len(c.lutBufs) {
 		next := make([][]uint8, i+1)
 		copy(next, c.lutBufs)
@@ -536,28 +555,47 @@ func (c *columnarPartLUTCache) ensureLUTBuf(i, dLen int) ([]uint8, error) {
 	if cap(c.lutBufs[i]) >= dLen {
 		return c.lutBufs[i][:dLen], nil
 	}
-	// Detach references BEFORE refunding the previous capacity.
+	// Detach references BEFORE refunding and releasing the previous capacity.
 	if i < len(c.luts) {
 		c.luts[i] = nil
 	}
+	oldBuf := c.lutBufs[i]
 	c.lutBufs[i] = nil
 	if c.accounted[i] > 0 && c.curMem != nil {
 		c.curMem.Add(-c.accounted[i])
 		c.accounted[i] = 0
 	}
+	releaseColumnarLUT(oldBuf)
 	need := int64(dLen)
 	c.lastFailedBytes = 0
-	if c.maxMem > 0 && c.curMem != nil && !tryReserveAtomicMem(c.curMem, nil, need, c.maxMem) {
-		c.lastFailedBytes = need
-		return nil, ErrMemoryLimitExceeded
+	var maxCap int64
+	if c.maxMem > 0 && c.curMem != nil {
+		if !tryReserveAtomicMem(c.curMem, nil, need, c.maxMem) {
+			c.lastFailedBytes = need
+			return nil, ErrMemoryLimitExceeded
+		}
+		if reserveRem < 0 {
+			reserveRem = 0
+		}
+		if padHeadroom := c.maxMem - c.curMem.Load() - reserveRem; padHeadroom > 0 {
+			maxCap = need + padHeadroom
+		} else {
+			maxCap = need
+		}
 	}
-	buf := make([]uint8, dLen)
+	buf := acquireColumnarLUT(dLen, maxCap)
 	if c.maxMem > 0 && c.curMem != nil {
 		if extra := int64(cap(buf)) - need; extra > 0 {
 			if !tryReserveAtomicMem(c.curMem, nil, extra, c.maxMem) {
-				c.curMem.Add(-need)
-				c.lastFailedBytes = int64(cap(buf))
-				return nil, ErrMemoryLimitExceeded
+				// Concurrent worker consumed headroom after maxCap snapshot;
+				// return pooled bucket buffer and retry exact-size allocation.
+				releaseColumnarLUT(buf)
+				buf = make([]uint8, dLen)
+				if exactExtra := int64(cap(buf)) - need; exactExtra > 0 && !tryReserveAtomicMem(c.curMem, nil, exactExtra, c.maxMem) {
+					c.curMem.Add(-need)
+					c.lastFailedBytes = int64(cap(buf))
+					return nil, ErrMemoryLimitExceeded
+				}
 			}
 		}
 		c.accounted[i] = int64(cap(buf))
@@ -570,8 +608,13 @@ func (c *columnarPartLUTCache) ensureLUTBuf(i, dLen int) ([]uint8, error) {
 }
 
 func (c *columnarPartLUTCache) releaseBuffers() {
-	clear(c.lutBufs)
 	clear(c.luts)
+	for i := range c.lutBufs {
+		if old := c.lutBufs[i]; old != nil {
+			c.lutBufs[i] = nil
+			releaseColumnarLUT(old)
+		}
+	}
 	c.lutBufs = c.lutBufs[:0]
 	c.luts = c.luts[:0]
 	c.lutHits = c.lutHits[:0]
@@ -678,7 +721,7 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 			}
 			initialized = true
 		}
-		buf, err := c.ensureLUTBuf(i, dLen)
+		buf, err := c.ensureLUTBufWithReserve(i, dLen, 0)
 		if err != nil {
 			// Fail open: do not prune part; evalActiveLUTs will propagate ErrMemoryLimitExceeded.
 			return true, false
@@ -825,12 +868,16 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 		prepareSlices()
 	}
 
-	var bestDictPos int
-	var bestDictRatio float64
+	var scoresStack [16]int
+	var scores []int
+	if len(preds) <= len(scoresStack) {
+		scores = scoresStack[:0]
+	} else {
+		scores = make([]int, 0, len(preds))
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		c.order = c.order[:0]
-		bestDictPos = -1
-		bestDictRatio = 2.0
+		scores = scores[:0]
 		var newlyBuiltSlots [16]int
 		newlyBuilt := newlyBuiltSlots[:0]
 		retryFresh := false
@@ -853,11 +900,12 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 					continue
 				}
 				c.order = append(c.order, i)
+				scores = append(scores, columnarPredSelectivityScore(p, 0, 0, true))
 				continue
 			}
-			oi := len(c.order)
-			c.order = append(c.order, i)
 			if !isDictPredKind(p.kind) {
+				c.order = append(c.order, i)
+				scores = append(scores, columnarPredSelectivityScore(p, 0, 0, false))
 				continue
 			}
 			dLen := dictColumnLen(col)
@@ -871,7 +919,24 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 			}
 			lut := c.luts[i]
 			if lut == nil || len(lut) != dLen {
-				buf, err := c.ensureLUTBuf(i, dLen)
+				var remUnbuilt int64
+				if c.maxMem > 0 && c.curMem != nil {
+					for j := i + 1; j < len(preds); j++ {
+						pj := &preds[j]
+						if fastPredAlwaysTrue(batch, pj, semantics) || !isDictPredKind(pj.kind) {
+							continue
+						}
+						colj := &batch.Columns[pj.slotIdx]
+						if isLightDictEmptyPred(colj, pj) {
+							continue
+						}
+						dj := dictColumnLen(colj)
+						if dj > 0 && (j >= len(c.luts) || c.luts[j] == nil || len(c.luts[j]) != dj) && (j >= len(c.lutBufs) || cap(c.lutBufs[j]) < dj) {
+							remUnbuilt += int64(dj)
+						}
+					}
+				}
+				buf, err := c.ensureLUTBufWithReserve(i, dLen, remUnbuilt)
 				if err != nil {
 					if attempt == 0 && hadHeldBufs && errors.Is(err, ErrMemoryLimitExceeded) {
 						c.releaseBuffers()
@@ -917,13 +982,12 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 				}
 				c.lutHits[i] = hits
 			}
-			if len(preds) > 1 && i < len(c.lutHits) && c.lutHits[i] > 0 {
-				ratio := float64(c.lutHits[i]) / float64(dLen)
-				if ratio < bestDictRatio {
-					bestDictRatio = ratio
-					bestDictPos = oi
-				}
+			hits := -1
+			if i < len(c.lutHits) {
+				hits = c.lutHits[i]
 			}
+			c.order = append(c.order, i)
+			scores = append(scores, columnarPredSelectivityScore(p, hits, dLen, false))
 		}
 		if retryFresh {
 			continue
@@ -933,10 +997,8 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 	if len(c.order) == 0 {
 		return nil, nil, true, false, true
 	}
-	if len(c.order) > 1 && bestDictPos > 0 {
-		if isDictPredKind(preds[c.order[0]].kind) || bestDictRatio <= 0.25 {
-			c.order[0], c.order[bestDictPos] = c.order[bestDictPos], c.order[0]
-		}
+	if len(c.order) > 1 {
+		sortColumnarPredOrder(c.order, scores)
 	}
 	c.valid = canCachePart
 	c.impossible = false
@@ -1135,11 +1197,22 @@ type columnarPreFilterSpec struct {
 	fullPreds         []columnarFastPred
 	semantics         NullSemantics
 	trackPhysGranules bool
+	collectSurvivors  bool // when true (and len(preToFull)==0), PreFilterGranule collects exact surviving row indices for fn
 	workers           []columnarPreFilterWorkerState
 	curMem            *atomic.Int64
 	maxMem            int64
 	failOpenOnBudget  bool
 	disableLUT        bool
+}
+
+// setCollectSurvivors enables exact per-granule surviving-row handoff from
+// PreFilterGranule to fn when prePreds covers 100% of fullPreds, avoiding
+// redundant re-evaluation of identical predicates on surviving granules.
+func (pf *columnarPreFilterSpec) setCollectSurvivors(enable bool) {
+	if pf == nil {
+		return
+	}
+	pf.collectSurvivors = enable && len(pf.preToFull) == 0
 }
 
 func (pf *columnarPreFilterSpec) setMemoryBudget(cur *atomic.Int64, maxMem int64) {
@@ -1179,27 +1252,11 @@ func (pf *columnarPreFilterSpec) release() {
 	}
 	for wi := range pf.workers {
 		ws := &pf.workers[wi]
-		clear(ws.luts)
-		clear(ws.lutBufs)
-		ws.luts = ws.luts[:0]
-		ws.lutHits = ws.lutHits[:0]
-		ws.lutBufs = ws.lutBufs[:0]
-		ws.lutScratch = nil
-		ws.order = ws.order[:0]
+		pf.releaseWorkerState(ws)
 		ws.fnOrder = ws.fnOrder[:0]
-		ws.valid = false
-		ws.impossible = false
 		ws.fallbackMasks = ws.fallbackMasks[:0]
 		ws.lastFailedBytes = 0
-		if pf.curMem != nil {
-			for i := range ws.lutBufAcc {
-				if ws.lutBufAcc[i] > 0 {
-					pf.curMem.Add(-ws.lutBufAcc[i])
-					ws.lutBufAcc[i] = 0
-				}
-			}
-		}
-		ws.lutBufAcc = ws.lutBufAcc[:0]
+		ws.physStarts = ws.physStarts[:0]
 	}
 }
 
@@ -1220,7 +1277,9 @@ func (pf *columnarPreFilterSpec) reclaimWorkerLUTBufs(ws *columnarPreFilterWorke
 		if j < len(ws.luts) && ws.luts[j] != nil {
 			continue
 		}
+		var oldBuf []uint8
 		if ws.lutBufs[j] != nil {
+			oldBuf = ws.lutBufs[j]
 			ws.lutBufs[j] = nil
 		}
 		if j < len(ws.lutBufAcc) && ws.lutBufAcc[j] > 0 {
@@ -1228,6 +1287,7 @@ func (pf *columnarPreFilterSpec) reclaimWorkerLUTBufs(ws *columnarPreFilterWorke
 			ws.lutBufAcc[j] = 0
 			reclaimed = true
 		}
+		releaseColumnarLUT(oldBuf)
 	}
 	// Pass 2: shrink oversized active buffers retained from a larger prior part.
 	for j := range ws.lutBufs {
@@ -1235,6 +1295,7 @@ func (pf *columnarPreFilterSpec) reclaimWorkerLUTBufs(ws *columnarPreFilterWorke
 			continue
 		}
 		active := ws.luts[j]
+		oldBuf := ws.lutBufs[j]
 		oldAcc := ws.lutBufAcc[j]
 		need := int64(len(active))
 		if oldAcc <= need {
@@ -1267,12 +1328,17 @@ func (pf *columnarPreFilterSpec) reclaimWorkerLUTBufs(ws *columnarPreFilterWorke
 		ws.lutBufs[j] = shrunk
 		pf.curMem.Add(-oldAcc)
 		ws.lutBufAcc[j] = newAcc
+		releaseColumnarLUT(oldBuf)
 		reclaimed = true
 	}
 	return reclaimed
 }
 
 func (pf *columnarPreFilterSpec) ensureWorkerLUTBuf(ws *columnarPreFilterWorkerState, i, dLen int) ([]uint8, error) {
+	return pf.ensureWorkerLUTBufWithReserve(ws, i, dLen, 0)
+}
+
+func (pf *columnarPreFilterSpec) ensureWorkerLUTBufWithReserve(ws *columnarPreFilterWorkerState, i, dLen int, reserveRem int64) ([]uint8, error) {
 	if len(ws.lutBufAcc) < len(ws.lutBufs) {
 		next := make([]int64, len(ws.lutBufs))
 		copy(next, ws.lutBufAcc)
@@ -1281,38 +1347,62 @@ func (pf *columnarPreFilterSpec) ensureWorkerLUTBuf(ws *columnarPreFilterWorkerS
 	if cap(ws.lutBufs[i]) >= dLen {
 		return ws.lutBufs[i][:dLen], nil
 	}
-	// Detach references BEFORE refunding previous capacity.
+	// Detach references BEFORE refunding and returning previous capacity.
 	if i < len(ws.luts) {
 		ws.luts[i] = nil
 	}
 	if i < len(ws.lutHits) {
 		ws.lutHits[i] = -1
 	}
+	oldBuf := ws.lutBufs[i]
 	ws.lutBufs[i] = nil
 	if ws.lutBufAcc[i] > 0 && pf.curMem != nil {
 		pf.curMem.Add(-ws.lutBufAcc[i])
 		ws.lutBufAcc[i] = 0
 	}
+	releaseColumnarLUT(oldBuf)
 	need := int64(dLen)
 	ws.lastFailedBytes = 0
 	reclaimed := false
-	if pf.maxMem > 0 && pf.curMem != nil && !tryReserveAtomicMem(pf.curMem, nil, need, pf.maxMem) {
-		reclaimed = pf.reclaimWorkerLUTBufs(ws, i)
-		if !reclaimed || !tryReserveAtomicMem(pf.curMem, nil, need, pf.maxMem) {
-			ws.lastFailedBytes = need
-			return nil, ErrMemoryLimitExceeded
+	var maxCap int64
+	if pf.maxMem > 0 && pf.curMem != nil {
+		if !tryReserveAtomicMem(pf.curMem, nil, need, pf.maxMem) {
+			reclaimed = pf.reclaimWorkerLUTBufs(ws, i)
+			if !reclaimed || !tryReserveAtomicMem(pf.curMem, nil, need, pf.maxMem) {
+				ws.lastFailedBytes = need
+				return nil, ErrMemoryLimitExceeded
+			}
+		}
+		if reserveRem < 0 {
+			reserveRem = 0
+		}
+		if padHeadroom := pf.maxMem - pf.curMem.Load() - reserveRem; padHeadroom > 0 {
+			maxCap = need + padHeadroom
+		} else {
+			maxCap = need
 		}
 	}
-	buf := make([]uint8, dLen)
+	buf := acquireColumnarLUT(dLen, maxCap)
 	if pf.maxMem > 0 && pf.curMem != nil {
 		if extra := int64(cap(buf)) - need; extra > 0 {
 			if !tryReserveAtomicMem(pf.curMem, nil, extra, pf.maxMem) {
 				if !reclaimed && pf.reclaimWorkerLUTBufs(ws, i) && tryReserveAtomicMem(pf.curMem, nil, extra, pf.maxMem) {
-					// Reclaiming oversized buffers freed enough headroom for slice cap rounding.
+					// Reclaiming oversized buffers freed enough headroom for bucket cap.
 				} else {
-					pf.curMem.Add(-need)
-					ws.lastFailedBytes = int64(cap(buf))
-					return nil, ErrMemoryLimitExceeded
+					// Return pooled bucket buffer and retry exact-size allocation.
+					releaseColumnarLUT(buf)
+					buf = make([]uint8, dLen)
+					if exactExtra := int64(cap(buf)) - need; exactExtra > 0 {
+						if !tryReserveAtomicMem(pf.curMem, nil, exactExtra, pf.maxMem) {
+							if !reclaimed && pf.reclaimWorkerLUTBufs(ws, i) && tryReserveAtomicMem(pf.curMem, nil, exactExtra, pf.maxMem) {
+								// Reclaimed headroom covers exact slice cap.
+							} else {
+								pf.curMem.Add(-need)
+								ws.lastFailedBytes = int64(cap(buf))
+								return nil, ErrMemoryLimitExceeded
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1346,7 +1436,9 @@ func (pf *columnarPreFilterSpec) releaseWorkerSlot(ws *columnarPreFilterWorkerSt
 	if i < len(ws.lutHits) {
 		ws.lutHits[i] = -1
 	}
+	var oldBuf []uint8
 	if i < len(ws.lutBufs) {
+		oldBuf = ws.lutBufs[i]
 		ws.lutBufs[i] = nil
 	}
 	if i < len(ws.lutBufAcc) && ws.lutBufAcc[i] > 0 {
@@ -1355,6 +1447,7 @@ func (pf *columnarPreFilterSpec) releaseWorkerSlot(ws *columnarPreFilterWorkerSt
 		}
 		ws.lutBufAcc[i] = 0
 	}
+	releaseColumnarLUT(oldBuf)
 }
 
 func (pf *columnarPreFilterSpec) releaseWorkerState(ws *columnarPreFilterWorkerState) {
@@ -1362,12 +1455,29 @@ func (pf *columnarPreFilterSpec) releaseWorkerState(ws *columnarPreFilterWorkerS
 		return
 	}
 	clear(ws.luts)
-	clear(ws.lutBufs)
+	for i := range ws.lutBufs {
+		if old := ws.lutBufs[i]; old != nil {
+			ws.lutBufs[i] = nil
+			releaseColumnarLUT(old)
+		}
+	}
+	if ws.lutScratch != nil {
+		old := ws.lutScratch
+		ws.lutScratch = nil
+		releaseColumnarLUT(old)
+	}
 	ws.luts = ws.luts[:0]
 	ws.lutHits = ws.lutHits[:0]
 	ws.lutBufs = ws.lutBufs[:0]
-	ws.lutScratch = nil
 	ws.order = ws.order[:0]
+	ws.matchedRows = nil
+	if ws.matchedRowsAcc > 0 && pf.curMem != nil {
+		pf.curMem.Add(-ws.matchedRowsAcc)
+	}
+	ws.matchedRowsAcc = 0
+	ws.matchedValid = false
+	ws.matchedVisPtr = nil
+	ws.matchedVisLen = 0
 	ws.valid = false
 	ws.impossible = false
 	if pf.curMem != nil {
@@ -1563,6 +1673,7 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 			ws.valid = false
 			ws.granuleMode = false
 			ws.impossible = false
+			ws.matchedValid = false
 			ws.physStarts = ws.physStarts[:0]
 		}
 		visCount := columnarBatchVisibleRows(batch)
@@ -1624,12 +1735,16 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 		}
 		hadHeldBufs := pf.workerAccountedBytes(activeWS) > 0
 		pf.prepareWorkerLUTSlices(activeWS)
-		var bestDictPos int
-		var bestDictRatio float64
+		var scoresStack [16]int
+		var scores []int
+		if len(pf.prePreds) <= len(scoresStack) {
+			scores = scoresStack[:0]
+		} else {
+			scores = make([]int, 0, len(pf.prePreds))
+		}
 		for attempt := 0; attempt < 2; attempt++ {
 			activeWS.order = activeWS.order[:0]
-			bestDictPos = -1
-			bestDictRatio = 2.0
+			scores = scores[:0]
 			retryFresh := false
 			for i := range pf.prePreds {
 				p := &pf.prePreds[i]
@@ -1645,11 +1760,12 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 						continue
 					}
 					activeWS.order = append(activeWS.order, i)
+					scores = append(scores, columnarPredSelectivityScore(p, 0, 0, true))
 					continue
 				}
-				oi := len(activeWS.order)
-				activeWS.order = append(activeWS.order, i)
 				if !isDictPredKind(p.kind) {
+					activeWS.order = append(activeWS.order, i)
+					scores = append(scores, columnarPredSelectivityScore(p, 0, 0, false))
 					continue
 				}
 				dLen := dictColumnLen(col)
@@ -1663,7 +1779,24 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 					}
 					return true, nil
 				}
-				buf, err := pf.ensureWorkerLUTBuf(activeWS, i, dLen)
+				var remUnbuilt int64
+				if pf.maxMem > 0 && pf.curMem != nil {
+					for j := i + 1; j < len(pf.prePreds); j++ {
+						pj := &pf.prePreds[j]
+						if fastPredAlwaysTrue(batch, pj, pf.semantics) || !isDictPredKind(pj.kind) {
+							continue
+						}
+						colj := &batch.Columns[pj.slotIdx]
+						if isLightDictEmptyPred(colj, pj) {
+							continue
+						}
+						dj := dictColumnLen(colj)
+						if dj > 0 && (j >= len(activeWS.lutBufs) || cap(activeWS.lutBufs[j]) < dj) {
+							remUnbuilt += int64(dj)
+						}
+					}
+				}
+				buf, err := pf.ensureWorkerLUTBufWithReserve(activeWS, i, dLen, remUnbuilt)
 				if err != nil {
 					if attempt == 0 && hadHeldBufs && errors.Is(err, ErrMemoryLimitExceeded) {
 						pf.releaseWorkerState(activeWS)
@@ -1691,13 +1824,8 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 				if i < len(activeWS.lutHits) {
 					activeWS.lutHits[i] = hits
 				}
-				if len(pf.prePreds) > 1 {
-					ratio := float64(hits) / float64(dLen)
-					if ratio < bestDictRatio {
-						bestDictRatio = ratio
-						bestDictPos = oi
-					}
-				}
+				activeWS.order = append(activeWS.order, i)
+				scores = append(scores, columnarPredSelectivityScore(p, hits, dLen, false))
 			}
 			if retryFresh {
 				continue
@@ -1707,10 +1835,8 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 		if len(activeWS.order) == 0 {
 			return true, nil
 		}
-		if len(activeWS.order) > 1 && bestDictPos > 0 {
-			if isDictPredKind(pf.prePreds[activeWS.order[0]].kind) || bestDictRatio <= 0.25 {
-				activeWS.order[0], activeWS.order[bestDictPos] = activeWS.order[bestDictPos], activeWS.order[0]
-			}
+		if len(activeWS.order) > 1 {
+			sortColumnarPredOrder(activeWS.order, scores)
 		}
 		luts := activeWS.luts
 		order := activeWS.order
@@ -1775,6 +1901,11 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 			}
 			return false, err
 		}
+		var ws *columnarPreFilterWorkerState
+		if workerID >= 0 && workerID < len(pf.workers) {
+			ws = &pf.workers[workerID]
+			ws.matchedValid = false
+		}
 		visCount := columnarBatchVisibleRows(batch)
 		if scanCount != nil {
 			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
@@ -1789,10 +1920,6 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 		}
 		if allColumnarFastPredsAlwaysTrue(batch, pf.prePreds, pf.semantics) {
 			return true, nil
-		}
-		var ws *columnarPreFilterWorkerState
-		if workerID >= 0 && workerID < len(pf.workers) {
-			ws = &pf.workers[workerID]
 		}
 		canCachePart := ws != nil && (batch.Generation != 0 || batch.PartID != 0)
 		samePart := canCachePart && ws.valid && ws.granuleMode &&
@@ -1876,12 +2003,16 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 			pf.prepareWorkerLUTSlices(activeWS)
 		}
 
-		var bestDictPos int
-		var bestDictRatio float64
+		var scoresStack [16]int
+		var scores []int
+		if len(pf.prePreds) <= len(scoresStack) {
+			scores = scoresStack[:0]
+		} else {
+			scores = make([]int, 0, len(pf.prePreds))
+		}
 		for attempt := 0; attempt < 2; attempt++ {
 			activeWS.order = activeWS.order[:0]
-			bestDictPos = -1
-			bestDictRatio = 2.0
+			scores = scores[:0]
 			var newlyBuiltSlots [16]int
 			newlyBuilt := newlyBuiltSlots[:0]
 			retryFresh := false
@@ -1905,11 +2036,12 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 						continue
 					}
 					activeWS.order = append(activeWS.order, i)
+					scores = append(scores, columnarPredSelectivityScore(p, 0, 0, true))
 					continue
 				}
-				oi := len(activeWS.order)
-				activeWS.order = append(activeWS.order, i)
 				if !isDictPredKind(p.kind) {
+					activeWS.order = append(activeWS.order, i)
+					scores = append(scores, columnarPredSelectivityScore(p, 0, 0, false))
 					continue
 				}
 				dLen := dictColumnLen(col)
@@ -1924,7 +2056,24 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 				}
 				lut := activeWS.luts[i]
 				if lut == nil || len(lut) != dLen {
-					buf, err := pf.ensureWorkerLUTBuf(activeWS, i, dLen)
+					var remUnbuilt int64
+					if pf.maxMem > 0 && pf.curMem != nil {
+						for j := i + 1; j < len(pf.prePreds); j++ {
+							pj := &pf.prePreds[j]
+							if fastPredAlwaysTrue(batch, pj, pf.semantics) || !isDictPredKind(pj.kind) {
+								continue
+							}
+							colj := &batch.Columns[pj.slotIdx]
+							if isLightDictEmptyPred(colj, pj) {
+								continue
+							}
+							dj := dictColumnLen(colj)
+							if dj > 0 && (j >= len(activeWS.luts) || activeWS.luts[j] == nil || len(activeWS.luts[j]) != dj) && (j >= len(activeWS.lutBufs) || cap(activeWS.lutBufs[j]) < dj) {
+								remUnbuilt += int64(dj)
+							}
+						}
+					}
+					buf, err := pf.ensureWorkerLUTBufWithReserve(activeWS, i, dLen, remUnbuilt)
 					if err != nil {
 						if attempt == 0 && hadHeldBufs && errors.Is(err, ErrMemoryLimitExceeded) {
 							pf.releaseWorkerState(activeWS)
@@ -1972,14 +2121,13 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 					if i < len(activeWS.lutHits) {
 						activeWS.lutHits[i] = hits
 					}
-					if len(pf.prePreds) > 1 {
-						ratio := float64(hits) / float64(dLen)
-						if ratio < bestDictRatio {
-							bestDictRatio = ratio
-							bestDictPos = oi
-						}
-					}
 				}
+				hits := -1
+				if i < len(activeWS.lutHits) {
+					hits = activeWS.lutHits[i]
+				}
+				activeWS.order = append(activeWS.order, i)
+				scores = append(scores, columnarPredSelectivityScore(p, hits, dLen, false))
 			}
 			if retryFresh {
 				continue
@@ -1989,10 +2137,8 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 		if len(activeWS.order) == 0 {
 			return true, nil
 		}
-		if len(activeWS.order) > 1 && bestDictPos > 0 {
-			if isDictPredKind(pf.prePreds[activeWS.order[0]].kind) || bestDictRatio <= 0.25 {
-				activeWS.order[0], activeWS.order[bestDictPos] = activeWS.order[bestDictPos], activeWS.order[0]
-			}
+		if len(activeWS.order) > 1 {
+			sortColumnarPredOrder(activeWS.order, scores)
 		}
 		activeWS.partIdx = batch.PartIdx
 		activeWS.gen = batch.Generation
@@ -2001,8 +2147,141 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 		activeWS.granuleMode = true
 		activeWS.impossible = false
 
+		if pf.collectSurvivors && ws != nil && len(pf.preToFull) == 0 && len(batch.GranulePhysicalFirstRows) == 1 && len(batch.AlwaysTrueZonePreds) == 0 {
+			// Evaluate in bounded stack chunks so rejected granules (where the
+			// leading predicate matches rows that later conjuncts reject) never
+			// allocate or retain ws.matchedRows, and reserve any survivor buffer
+			// growth against pf.curMem/pf.maxMem.
+			const survivorChunkRows = 256
+			var chunkBuf [survivorChunkRows]int
+			out := ws.matchedRows[:0]
+			budgetBlocked := false
+			for start := 0; start < batch.Rows; start += survivorChunkRows {
+				end := start + survivorChunkRows
+				if end > batch.Rows {
+					end = batch.Rows
+				}
+				chunk := evalColumnarDictFilterMaskWithLUTsRangePrepared(batch, pf.prePreds, activeWS.luts, activeWS.order, start, end, pf.semantics, chunkBuf[:0])
+				if len(chunk) == 0 {
+					continue
+				}
+				needLen := len(out) + len(chunk)
+				if needLen > cap(out) {
+					newCap := cap(out) * 2
+					if newCap < needLen {
+						newCap = needLen
+					}
+					if newCap > batch.Rows {
+						newCap = batch.Rows
+					}
+					newBytes := int64(newCap) * 8
+					delta := newBytes - ws.matchedRowsAcc
+					if delta > 0 && pf.curMem != nil {
+						if pf.maxMem > 0 {
+							if !tryReserveAtomicMem(pf.curMem, nil, delta, pf.maxMem) {
+								// We already observed >= 1 matching row in chunk; keep
+								// the granule without handoff so fn evaluates it cleanly.
+								budgetBlocked = true
+								break
+							}
+						} else {
+							pf.curMem.Add(delta)
+						}
+					}
+					grown := make([]int, len(out), newCap)
+					actualBytes := int64(cap(grown)) * 8
+					if pf.curMem != nil && actualBytes > newBytes {
+						if pf.maxMem > 0 {
+							if !tryReserveAtomicMem(pf.curMem, nil, actualBytes-newBytes, pf.maxMem) {
+								if delta > 0 {
+									pf.curMem.Add(-delta)
+								}
+								budgetBlocked = true
+								break
+							}
+						} else {
+							pf.curMem.Add(actualBytes - newBytes)
+						}
+					}
+					copy(grown, out)
+					out = grown
+					ws.matchedRows = grown
+					if pf.curMem != nil {
+						if actualBytes > newBytes {
+							ws.matchedRowsAcc = actualBytes
+						} else if delta > 0 {
+							ws.matchedRowsAcc = newBytes
+						}
+					}
+				}
+				out = append(out, chunk...)
+			}
+			if budgetBlocked {
+				ws.matchedValid = false
+				return true, nil
+			}
+			ws.matchedRows = out
+			if len(out) == 0 {
+				return false, nil
+			}
+			ws.matchedValid = true
+			ws.matchedPartIdx = batch.PartIdx
+			ws.matchedGen = batch.Generation
+			ws.matchedPartID = batch.PartID
+			ws.matchedPhysFirstRow = batch.GranulePhysicalFirstRows[0]
+			ws.matchedBatchRows = batch.Rows
+			ws.matchedAlwaysTrueMask = batch.AlwaysTrueZoneMask
+			ws.matchedHasAlwaysTrueSlice = false
+			if len(batch.Visible) > 0 {
+				ws.matchedVisPtr = &batch.Visible[0]
+				ws.matchedVisLen = len(batch.Visible)
+			} else {
+				ws.matchedVisPtr = nil
+				ws.matchedVisLen = 0
+			}
+			return true, nil
+		}
+
 		return rangeHasColumnarDictFilterMatch(batch, pf.prePreds, activeWS.luts, activeWS.order, 0, batch.Rows), nil
 	}
+}
+
+// consumePreFilteredRows returns the exact surviving row indices already
+// computed by PreFilterGranule for this exact granule on workerID when
+// collectSurvivors is enabled and prePreds covers 100% of fullPreds, avoiding
+// redundant re-evaluation of the filter in fn. Callers must treat the returned
+// slice as read-only for the current batch callback and must not alias it into
+// per-worker reusable selection buffers.
+func (pf *columnarPreFilterSpec) consumePreFilteredRows(
+	workerID int,
+	batch *collections.ProjectedColumnBatch,
+) ([]int, bool) {
+	if pf == nil || !pf.collectSurvivors || len(pf.preToFull) != 0 || workerID < 0 || workerID >= len(pf.workers) {
+		return nil, false
+	}
+	ws := &pf.workers[workerID]
+	if !ws.matchedValid {
+		return nil, false
+	}
+	ws.matchedValid = false
+	if ws.matchedPartIdx != batch.PartIdx ||
+		ws.matchedGen != batch.Generation ||
+		ws.matchedPartID != batch.PartID ||
+		ws.matchedBatchRows != batch.Rows ||
+		len(batch.GranulePhysicalFirstRows) != 1 ||
+		batch.GranulePhysicalFirstRows[0] != ws.matchedPhysFirstRow ||
+		ws.matchedAlwaysTrueMask != batch.AlwaysTrueZoneMask ||
+		ws.matchedHasAlwaysTrueSlice ||
+		len(batch.AlwaysTrueZonePreds) != 0 {
+		return nil, false
+	}
+	if len(batch.Visible) != ws.matchedVisLen || (batch.Visible == nil) != (ws.matchedVisPtr == nil) {
+		return nil, false
+	}
+	if ws.matchedVisLen > 0 && &batch.Visible[0] != ws.matchedVisPtr {
+		return nil, false
+	}
+	return ws.matchedRows, true
 }
 
 // consumeCachedActiveLUTs returns cached per-part dictionary LUTs and an active
@@ -2033,14 +2312,15 @@ func (pf *columnarPreFilterSpec) consumeCachedActiveLUTs(
 	}
 	// Rebuild active predicate order against batch's own AlwaysTrueZoneMask so
 	// no predicate omitted on a more restrictive granule (e.g. during
-	// PreFilterGranule -> part-level fallback) can ever be dropped.
+	// PreFilterGranule -> part-level fallback) can ever be dropped, preserving
+	// selectivity ordering across all active predicates.
 	ws.fnOrder = ws.fnOrder[:0]
-	seedIdx := -1
-	if len(ws.order) > 0 {
-		cand := ws.order[0]
-		if cand >= 0 && cand < len(pf.fullPreds) && !fastPredAlwaysTrue(batch, &pf.fullPreds[cand], pf.semantics) {
-			seedIdx = cand
-		}
+	var scoresStack [16]int
+	var scores []int
+	if len(pf.fullPreds) <= len(scoresStack) {
+		scores = scoresStack[:0]
+	} else {
+		scores = make([]int, 0, len(pf.fullPreds))
 	}
 	for i := range pf.fullPreds {
 		p := &pf.fullPreds[i]
@@ -2056,25 +2336,30 @@ func (pf *columnarPreFilterSpec) consumeCachedActiveLUTs(
 				continue
 			}
 			ws.fnOrder = append(ws.fnOrder, i)
+			scores = append(scores, columnarPredSelectivityScore(p, 0, 0, true))
 			continue
 		}
 		if isDictPredKind(p.kind) {
-			if len(ws.luts[i]) != dictColumnLen(col) {
+			dLen := dictColumnLen(col)
+			if len(ws.luts[i]) != dLen {
 				return nil, nil, false
 			}
+			hits := -1
+			if i < len(ws.lutHits) {
+				hits = ws.lutHits[i]
+			}
+			ws.fnOrder = append(ws.fnOrder, i)
+			scores = append(scores, columnarPredSelectivityScore(p, hits, dLen, false))
+			continue
 		}
 		ws.fnOrder = append(ws.fnOrder, i)
+		scores = append(scores, columnarPredSelectivityScore(p, 0, 0, false))
 	}
 	if len(ws.fnOrder) == 0 {
 		return nil, nil, false
 	}
-	if seedIdx >= 0 && ws.fnOrder[0] != seedIdx {
-		for oi := 1; oi < len(ws.fnOrder); oi++ {
-			if ws.fnOrder[oi] == seedIdx {
-				ws.fnOrder[0], ws.fnOrder[oi] = ws.fnOrder[oi], ws.fnOrder[0]
-				break
-			}
-		}
+	if len(ws.fnOrder) > 1 {
+		sortColumnarPredOrder(ws.fnOrder, scores)
 	}
 	return ws.luts, ws.fnOrder, true
 }
@@ -2439,6 +2724,12 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		for i := range workerPartLUTs {
 			workerPartLUTs[i].release()
 		}
+		for i := range workerLutScratch {
+			if workerLutScratch[i] != nil {
+				releaseColumnarLUT(workerLutScratch[i])
+				workerLutScratch[i] = nil
+			}
+		}
 		for i, t := range workerTbl {
 			if t != nil {
 				t.releaseMemory()
@@ -2583,6 +2874,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
 	if usePreFilterGranule {
+		if !isCountOnlyFastPath {
+			preFilter.setCollectSurvivors(true)
+		}
 		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
 	} else {
 		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil)
@@ -2625,6 +2919,8 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				var ok bool
 				if allPredsTrue {
 					cnt, ok = columnarBatchVisibleRows(batch), true
+				} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
+					cnt, ok = int64(len(preMatched)), true
 				} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 					cnt, ok = countColumnarDictFilterMatchesWithLUTs(batch, fastFilter, luts, order, &workerSelRows[workerID]), true
 				} else if (useZeroCopyGranules || useCountOnlyPartDictFilter) && fastFilterHasDictPred(fastFilter) {
@@ -2656,9 +2952,14 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			}
 			var matched []int
 			var ok bool
+			var fromPreFilter bool
 			if allPredsTrue {
 				matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
 				ok = true
+			} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
+				matched = preMatched
+				ok = true
+				fromPreFilter = true
 			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 				if hasDictEvalPlan {
 					if handled, err := tryAccumulateColumnarDictEvalFusedNeqPart(ctx, batch, dictEvalPlan, fastFilter, luts, order, cp.opts.NullSemantics, tbl, scratch); handled {
@@ -2693,7 +2994,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				}
 			}
 			if ok {
-				workerSelRows[workerID] = matched[:0]
+				if !fromPreFilter {
+					workerSelRows[workerID] = matched[:0]
+				}
 				if hasFastSingleKey {
 					if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
 						return err
@@ -2730,9 +3033,14 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		if hasPushedFilter && hasResidualFilter {
 			var matched []int
 			var ok bool
+			var fromPreFilter bool
 			if allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
 				matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
 				ok = true
+			} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
+				matched = preMatched
+				ok = true
+				fromPreFilter = true
 			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 				ok = true
@@ -2755,7 +3063,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				matched, ok = evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics)
 			}
 			if ok {
-				workerSelRows[workerID] = matched[:0]
+				if !fromPreFilter {
+					workerSelRows[workerID] = matched[:0]
+				}
 				for i, r := range matched {
 					if i&1023 == 0 {
 						if err := ctx.Err(); err != nil {
@@ -2968,6 +3278,12 @@ func (cp *CompiledPlan) execColumnarRows(
 		for i := range workerPartLUTs {
 			workerPartLUTs[i].release()
 		}
+		for i := range workerLutScratch {
+			if workerLutScratch[i] != nil {
+				releaseColumnarLUT(workerLutScratch[i])
+				workerLutScratch[i] = nil
+			}
+		}
 		for i, s := range workerScr {
 			if s != nil {
 				s.Release()
@@ -3087,6 +3403,7 @@ func (cp *CompiledPlan) execColumnarRows(
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
 	if usePreFilterGranule {
+		preFilter.setCollectSurvivors(true)
 		rowScanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, recordFatal)
 	} else {
 		rowScanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, recordFatal)
@@ -3234,6 +3551,7 @@ func (cp *CompiledPlan) execColumnarRows(
 			var matched []int
 			var ok bool
 			useAllRows := false
+			fromPreFilter := false
 			if allPredsTrue {
 				if batch.Visible == nil {
 					useAllRows = true
@@ -3241,6 +3559,10 @@ func (cp *CompiledPlan) execColumnarRows(
 					matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
 				}
 				ok = true
+			} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
+				matched = preMatched
+				ok = true
+				fromPreFilter = true
 			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 				ok = true
@@ -3267,7 +3589,7 @@ func (cp *CompiledPlan) execColumnarRows(
 				matched, ok = evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics)
 			}
 			if ok {
-				if !useAllRows {
+				if !useAllRows && !fromPreFilter {
 					workerSelRows[workerID] = matched[:0]
 				}
 				if preFilter == nil {
@@ -3532,6 +3854,12 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 		workerLUT   = make([][]uint8, workers)
 	)
 	defer func() {
+		for i := range workerLUT {
+			if workerLUT[i] != nil {
+				releaseColumnarLUT(workerLUT[i])
+				workerLUT[i] = nil
+			}
+		}
 		for _, s := range workerScrat {
 			if s != nil {
 				s.Release()

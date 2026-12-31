@@ -602,6 +602,17 @@ func buildActiveDictPredLUTs(
 	lutScratch *[]uint8,
 	semantics NullSemantics,
 ) (luts [][]uint8, order []int, allAlwaysTrue bool, impossible bool) {
+	luts, order, allAlwaysTrue, impossible, _ = buildActiveDictPredLUTsWithScratchIdx(batch, preds, lutScratch, semantics)
+	return luts, order, allAlwaysTrue, impossible
+}
+
+func buildActiveDictPredLUTsWithScratchIdx(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	lutScratch *[]uint8,
+	semantics NullSemantics,
+) (luts [][]uint8, order []int, allAlwaysTrue bool, impossible bool, scratchIdx int) {
+	scratchIdx = -1
 	hasZoneMask := batch.AlwaysTrueZoneMask != 0 || len(batch.AlwaysTrueZonePreds) > 0
 	var stackOrder [16]int
 	if len(preds) <= len(stackOrder) {
@@ -617,7 +628,7 @@ func buildActiveDictPredLUTs(
 		col := &batch.Columns[p.slotIdx]
 		if isLightDictEmptyPred(col, p) {
 			if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
-				return nil, nil, false, true
+				return nil, nil, false, true, -1
 			}
 			if p.kind == colPredDictNeq && col.DictEmptyCode < 0 && col.Valid == nil && col.Missing == nil {
 				continue
@@ -626,57 +637,71 @@ func buildActiveDictPredLUTs(
 		order = append(order, i)
 	}
 	if len(order) == 0 {
-		return nil, nil, true, false
+		return nil, nil, true, false, -1
 	}
 
 	luts = make([][]uint8, len(preds))
-	bestDictPos := -1
-	bestDictRatio := 2.0
+	var scoresStack [16]int
+	var scores []int
+	if len(order) <= len(scoresStack) {
+		scores = scoresStack[:len(order)]
+	} else {
+		scores = make([]int, len(order))
+	}
+	releaseOnImpossible := func() {
+		for idx, b := range luts {
+			if b != nil && idx != scratchIdx {
+				releaseColumnarLUT(b)
+				luts[idx] = nil
+			}
+		}
+	}
 	usedScratch := false
 	for oi, i := range order {
 		p := &preds[i]
 		if !isDictPredKind(p.kind) {
+			scores[oi] = columnarPredSelectivityScore(p, 0, 0, false)
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
 		if isLightDictEmptyPred(col, p) {
+			scores[oi] = columnarPredSelectivityScore(p, 0, 0, true)
 			continue
 		}
 		dLen := dictColumnLen(col)
 		if dLen == 0 {
-			return nil, nil, false, true
+			releaseOnImpossible()
+			return nil, nil, false, true, -1
 		}
 		var lut []uint8
 		if !usedScratch && lutScratch != nil {
 			if cap(*lutScratch) < dLen {
-				*lutScratch = make([]uint8, dLen)
+				releaseColumnarLUT(*lutScratch)
+				*lutScratch = acquireColumnarLUT(dLen, 0)
 			} else {
 				*lutScratch = (*lutScratch)[:dLen]
 			}
 			lut = *lutScratch
 			usedScratch = true
+			scratchIdx = i
 		} else {
-			lut = make([]uint8, dLen)
+			lut = acquireColumnarLUT(dLen, 0)
 		}
 		hits := buildDictPredLUT(col, p, lut)
 		if hits == 0 {
-			return nil, nil, false, true
+			if i != scratchIdx {
+				releaseColumnarLUT(lut)
+			}
+			releaseOnImpossible()
+			return nil, nil, false, true, -1
 		}
 		luts[i] = lut
-		if len(order) > 1 {
-			ratio := float64(hits) / float64(dLen)
-			if ratio < bestDictRatio {
-				bestDictRatio = ratio
-				bestDictPos = oi
-			}
-		}
+		scores[oi] = columnarPredSelectivityScore(p, hits, dLen, false)
 	}
-	if len(order) > 1 && bestDictPos > 0 {
-		if isDictPredKind(preds[order[0]].kind) || bestDictRatio <= 0.25 {
-			order[0], order[bestDictPos] = order[bestDictPos], order[0]
-		}
+	if len(order) > 1 {
+		sortColumnarPredOrder(order, scores)
 	}
-	return luts, order, false, false
+	return luts, order, false, false, scratchIdx
 }
 
 // buildAllDictPredLUTs builds dictionary LUTs for all string predicates in preds.
@@ -694,16 +719,22 @@ func buildAllDictPredLUTs(
 	} else {
 		order = make([]int, len(preds))
 	}
+	var scoresStack [16]int
+	var scores []int
+	if len(preds) <= len(scoresStack) {
+		scores = scoresStack[:len(preds)]
+	} else {
+		scores = make([]int, len(preds))
+	}
 	for i := range preds {
 		order[i] = i
 	}
 
-	bestDictIdx := -1
-	bestDictRatio := 2.0
 	usedScratch := false
 	for i := range preds {
 		p := &preds[i]
 		if !isDictPredKind(p.kind) {
+			scores[i] = columnarPredSelectivityScore(p, 0, 0, false)
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
@@ -711,6 +742,7 @@ func buildAllDictPredLUTs(
 			if p.kind == colPredDictEq && col.DictEmptyCode < 0 {
 				return nil, nil, true
 			}
+			scores[i] = columnarPredSelectivityScore(p, 0, 0, true)
 			continue
 		}
 		dLen := dictColumnLen(col)
@@ -734,24 +766,11 @@ func buildAllDictPredLUTs(
 			return nil, nil, true
 		}
 		luts[i] = lut
-		if len(preds) > 1 {
-			ratio := float64(hits) / float64(dLen)
-			if ratio < bestDictRatio {
-				bestDictRatio = ratio
-				bestDictIdx = i
-			}
-		}
+		scores[i] = columnarPredSelectivityScore(p, hits, dLen, false)
 	}
 
-	// If a multi-predicate conjunction contains a selective dictionary predicate
-	// (especially when preds[0] is a loose predicate like `SearchPhrase <> ''`),
-	// seed the row mask from the most selective dictionary predicate first.
-	if len(preds) > 1 && bestDictIdx > 0 {
-		// Prefer promoting bestDictIdx when preds[0] is also a dict predicate (and less selective)
-		// or when bestDictIdx matches <= 25% of dictionary entries.
-		if isDictPredKind(preds[0].kind) || bestDictRatio <= 0.25 {
-			order[0], order[bestDictIdx] = order[bestDictIdx], order[0]
-		}
+	if len(preds) > 1 {
+		sortColumnarPredOrder(order, scores)
 	}
 	return luts, order, false
 }
@@ -773,13 +792,21 @@ func evalColumnarDictFilterMask(
 	if !validateDictFilterBatch(batch, preds, semantics) {
 		return nil, false
 	}
-	luts, order, allAlwaysTrue, impossible := buildActiveDictPredLUTs(batch, preds, lutScratch, semantics)
+	luts, order, allAlwaysTrue, impossible, scratchIdx := buildActiveDictPredLUTsWithScratchIdx(batch, preds, lutScratch, semantics)
 	if allAlwaysTrue {
 		return fillAllVisibleRowIndices(batch, dstRows), true
 	}
 	if impossible {
 		return dstRows[:0], true
 	}
+	defer func() {
+		for idx, b := range luts {
+			if b != nil && idx != scratchIdx {
+				releaseColumnarLUT(b)
+				luts[idx] = nil
+			}
+		}
+	}()
 
 	return evalColumnarDictFilterMaskWithLUTs(batch, preds, luts, order, dstRows), true
 }
@@ -996,16 +1023,7 @@ func evalColumnarDictFilterMaskWithLUTsRangePrepared(
 			}
 		}
 	case colPredIntIn:
-		set, neg, vals := p0.intSet, p0.negated, col0.Int64s
-		for r := start; r < end; r++ {
-			if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
-				continue
-			}
-			_, ok := set[vals[r]]
-			if ok != neg {
-				out = append(out, r)
-			}
-		}
+		out = evalIntInPredFirstRange(col0.Int64s, col0, p0, vis, nullable0, start, end, out)
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		lut := luts[p0Idx]
 		if lut == nil && isLightDictEmptyPred(col0, p0) {
@@ -1094,17 +1112,7 @@ func evalColumnarDictFilterMaskWithLUTsRangePrepared(
 				}
 			}
 		case colPredIntIn:
-			set, neg, vals := p.intSet, p.negated, col.Int64s
-			for _, r := range out {
-				if nullable && columnarRowIsNullOrMissing(col, r) {
-					continue
-				}
-				_, ok := set[vals[r]]
-				if ok != neg {
-					out[w] = r
-					w++
-				}
-			}
+			w = evalIntInPredRefine(col.Int64s, col, p, nullable, out)
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			lut := luts[pi]
 			if lut == nil && isLightDictEmptyPred(col, p) {
@@ -1148,8 +1156,7 @@ func rowMatchesColumnarFastPred(batch *collections.ProjectedColumnBatch, p *colu
 	case colPredIntGte:
 		return col.Int64s[r] >= p.intVal
 	case colPredIntIn:
-		_, ok := p.intSet[col.Int64s[r]]
-		return ok != p.negated
+		return p.intInContains(col.Int64s[r]) != p.negated
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		if lut == nil && isLightDictEmptyPred(col, p) {
 			return rowMatchesDictEmptyPred(col, p.kind == colPredDictEq, r)
@@ -1338,24 +1345,7 @@ func rangeHasColumnarDictFilterMatch(
 			}
 			return false
 		case colPredIntIn:
-			set, neg, vals := p0.intSet, p0.negated, col0.Int64s
-			if !nullable0 && vis == nil {
-				for _, x := range vals[start:end] {
-					if _, ok := set[x]; ok != neg {
-						return true
-					}
-				}
-				return false
-			}
-			for r := start; r < end; r++ {
-				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
-					continue
-				}
-				if _, ok := set[vals[r]]; ok != neg {
-					return true
-				}
-			}
-			return false
+			return rangeHasIntInPredSingle(col0.Int64s, col0, p0, vis, nullable0, start, end)
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			lut := luts[p0Idx]
 			if lut == nil && isLightDictEmptyPred(col0, p0) {
@@ -1448,12 +1438,12 @@ func rangeHasColumnarDictFilterMatch(
 			}
 		}
 	case colPredIntIn:
-		set, neg, vals := p0.intSet, p0.negated, col0.Int64s
+		neg, vals := p0.negated, col0.Int64s
 		for r := start; r < end; r++ {
 			if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
 				continue
 			}
-			if _, ok := set[vals[r]]; ok != neg && restMatches(r) {
+			if p0.intInContains(vals[r]) != neg && restMatches(r) {
 				return true
 			}
 		}
@@ -1549,15 +1539,21 @@ func countColumnarDictFilterMatches(
 				return 0, true
 			}
 			var lut []uint8
+			var releaseLUT bool
 			if lutScratch != nil {
 				if cap(*lutScratch) < dLen {
-					*lutScratch = make([]uint8, dLen)
+					releaseColumnarLUT(*lutScratch)
+					*lutScratch = acquireColumnarLUT(dLen, 0)
 				} else {
 					*lutScratch = (*lutScratch)[:dLen]
 				}
 				lut = *lutScratch
 			} else {
-				lut = make([]uint8, dLen)
+				lut = acquireColumnarLUT(dLen, 0)
+				releaseLUT = true
+			}
+			if releaseLUT {
+				defer releaseColumnarLUT(lut)
 			}
 			if buildDictPredLUT(col0, p0, lut) == 0 {
 				return 0, true
@@ -1628,17 +1624,7 @@ func countColumnarDictFilterMatches(
 			}
 			return cnt, true
 		case colPredIntIn:
-			set, neg := p0.intSet, p0.negated
-			for r := 0; r < n; r++ {
-				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
-					continue
-				}
-				_, ok := set[vals[r]]
-				if ok != neg {
-					cnt++
-				}
-			}
-			return cnt, true
+			return countIntInPredSingle(vals, col0, p0, vis, nullable0, n), true
 		}
 	}
 
@@ -6237,82 +6223,132 @@ func (rb *globalStrDistinctRefPartBuf) compactInPlace(
 	return nil
 }
 
+type globalStrDistinctInlineParts struct {
+	partCur  [globalStrDistinctPartCount][]byte // L1d-resident (6 KiB) hot inline scatter cursors
+	partRecs [globalStrDistinctPartCount]int32  // pending inline record deltas for partCur
+	parts    [globalStrDistinctPartCount]globalStrDistinctPartBuf
+}
+
+type globalStrDistinctRefParts struct {
+	refParts [globalStrDistinctPartCount]globalStrDistinctRefPartBuf
+}
+
+// globalStrDistinctWorkerParts lazily allocates its inline and dict-ref
+// partition tables on first hit so pure dict-ref queries never allocate inline
+// partition arrays (and vice versa), while pooled workers retain warm slabs.
+// Embedding *globalStrDistinctInlineParts preserves direct field access
+// (wp.partCur / wp.partRecs / wp.parts) for existing callers/tests.
 type globalStrDistinctWorkerParts struct {
-	partCur        [globalStrDistinctPartCount][]byte // L1d-resident (6 KiB) hot inline scatter cursors
-	partRecs       [globalStrDistinctPartCount]int32  // pending inline record deltas for partCur
-	parts          [globalStrDistinctPartCount]globalStrDistinctPartBuf
-	refParts       [globalStrDistinctPartCount]globalStrDistinctRefPartBuf
+	*globalStrDistinctInlineParts
+	refs           *globalStrDistinctRefParts
 	cachedCapBytes int64
 }
 
+func (wp *globalStrDistinctWorkerParts) ensureInline() *globalStrDistinctInlineParts {
+	if wp.globalStrDistinctInlineParts == nil {
+		wp.globalStrDistinctInlineParts = &globalStrDistinctInlineParts{}
+	}
+	return wp.globalStrDistinctInlineParts
+}
+
+func (wp *globalStrDistinctWorkerParts) ensureRefs() *globalStrDistinctRefParts {
+	if wp.refs == nil {
+		wp.refs = &globalStrDistinctRefParts{}
+	}
+	return wp.refs
+}
+
 func (wp *globalStrDistinctWorkerParts) syncPartCur(p int) {
-	recs := int(wp.partRecs[p])
+	in := wp.globalStrDistinctInlineParts
+	if in == nil {
+		return
+	}
+	recs := int(in.partRecs[p])
 	if recs == 0 {
 		return
 	}
-	pb := &wp.parts[p]
-	addedBytes := len(wp.partCur[p]) - len(pb.buf)
-	pb.buf = wp.partCur[p]
+	pb := &in.parts[p]
+	addedBytes := len(in.partCur[p]) - len(pb.buf)
+	pb.buf = in.partCur[p]
 	pb.curRecs += recs
 	pb.count += recs
 	pb.totalBytes += addedBytes
-	wp.partRecs[p] = 0
+	in.partRecs[p] = 0
 }
 
 func (wp *globalStrDistinctWorkerParts) syncPartCurAll() {
+	in := wp.globalStrDistinctInlineParts
+	if in == nil {
+		return
+	}
 	for p := 0; p < globalStrDistinctPartCount; p++ {
-		if wp.partRecs[p] != 0 {
+		if in.partRecs[p] != 0 {
 			wp.syncPartCur(p)
 		}
 	}
 }
 
 func (wp *globalStrDistinctWorkerParts) refreshPartCurAll() {
+	in := wp.globalStrDistinctInlineParts
+	if in == nil {
+		return
+	}
 	for p := 0; p < globalStrDistinctPartCount; p++ {
-		wp.partCur[p] = wp.parts[p].buf
-		wp.partRecs[p] = 0
+		in.partCur[p] = in.parts[p].buf
+		in.partRecs[p] = 0
 	}
 }
 
 var globalStrDistinctWorkerPartsPool sync.Pool // *globalStrDistinctWorkerParts
 
 func acquireGlobalStrDistinctWorkerParts(perWorkerMemCap int64) *globalStrDistinctWorkerParts {
+	wp := acquireGlobalStrDistinctWorkerPartsLazy(perWorkerMemCap)
+	wp.ensureInline()
+	return wp
+}
+
+func acquireGlobalStrDistinctWorkerPartsLazy(perWorkerMemCap int64) *globalStrDistinctWorkerParts {
 	if p := globalStrDistinctWorkerPartsPool.Get(); p != nil {
 		wp := p.(*globalStrDistinctWorkerParts)
 		var sum int64
-		for i := range wp.refParts {
-			rb := &wp.refParts[i]
-			rb.buf = rb.buf[:0]
-			rb.curRecs = 0
-			rb.count = 0
-			rb.compactedCount = 0
-			rb.capBytes = int64(cap(rb.buf))
-			if perWorkerMemCap > 0 && sum+rb.capBytes > perWorkerMemCap {
-				rb.releaseAll(nil)
-				continue
+		if wp.refs != nil {
+			for i := range wp.refs.refParts {
+				rb := &wp.refs.refParts[i]
+				rb.buf = rb.buf[:0]
+				rb.curRecs = 0
+				rb.count = 0
+				rb.compactedCount = 0
+				rb.capBytes = int64(cap(rb.buf))
+				if perWorkerMemCap > 0 && sum+rb.capBytes > perWorkerMemCap {
+					rb.releaseAll(nil)
+					continue
+				}
+				rb.accounted = rb.capBytes
+				sum += rb.capBytes
 			}
-			rb.accounted = rb.capBytes
-			sum += rb.capBytes
 		}
-		for i := range wp.parts {
-			pb := &wp.parts[i]
-			pb.buf = pb.buf[:0]
-			pb.curRecs = 0
-			pb.count = 0
-			pb.totalBytes = 0
-			pb.compactedCount = 0
-			pb.compactedBytes = 0
-			pb.capBytes = int64(cap(pb.buf))
-			if perWorkerMemCap > 0 && sum+pb.capBytes > perWorkerMemCap {
-				pb.releaseAll(nil)
-				wp.partCur[i] = nil
-				wp.partRecs[i] = 0
-				continue
+		if wp.globalStrDistinctInlineParts != nil {
+			in := wp.globalStrDistinctInlineParts
+			for i := range in.parts {
+				pb := &in.parts[i]
+				pb.buf = pb.buf[:0]
+				pb.curRecs = 0
+				pb.count = 0
+				pb.totalBytes = 0
+				pb.compactedCount = 0
+				pb.compactedBytes = 0
+				pb.capBytes = int64(cap(pb.buf))
+				if perWorkerMemCap > 0 && sum+pb.capBytes > perWorkerMemCap {
+					pb.releaseAll(nil)
+					in.partCur[i] = nil
+					in.partRecs[i] = 0
+					continue
+				}
+				pb.accounted = pb.capBytes
+				in.partCur[i] = pb.buf
+				in.partRecs[i] = 0
+				sum += pb.capBytes
 			}
-			pb.accounted = pb.capBytes
-			wp.partCur[i] = pb.buf
-			wp.partRecs[i] = 0
-			sum += pb.capBytes
 		}
 		wp.cachedCapBytes = sum
 		return wp
@@ -6324,34 +6360,39 @@ func releaseGlobalStrDistinctWorkerParts(wp *globalStrDistinctWorkerParts, curMe
 	if wp == nil {
 		return
 	}
-	clear(wp.partCur[:])
-	clear(wp.partRecs[:])
 	var total int64
-	for i := range wp.refParts {
-		rb := &wp.refParts[i]
-		if rb.accounted > 0 && curMem != nil {
-			curMem.Add(-rb.accounted)
+	if wp.refs != nil {
+		for i := range wp.refs.refParts {
+			rb := &wp.refs.refParts[i]
+			if rb.accounted > 0 && curMem != nil {
+				curMem.Add(-rb.accounted)
+			}
+			rb.accounted = 0
+			rb.releaseOverflow(nil)
+			if total+rb.capBytes > maxPooledDictEvalWorkerB {
+				rb.releaseAll(nil)
+				continue
+			}
+			total += rb.capBytes
 		}
-		rb.accounted = 0
-		rb.releaseOverflow(nil)
-		if total+rb.capBytes > maxPooledDictEvalWorkerB {
-			rb.releaseAll(nil)
-			continue
-		}
-		total += rb.capBytes
 	}
-	for i := range wp.parts {
-		pb := &wp.parts[i]
-		if pb.accounted > 0 && curMem != nil {
-			curMem.Add(-pb.accounted)
+	if wp.globalStrDistinctInlineParts != nil {
+		in := wp.globalStrDistinctInlineParts
+		clear(in.partCur[:])
+		clear(in.partRecs[:])
+		for i := range in.parts {
+			pb := &in.parts[i]
+			if pb.accounted > 0 && curMem != nil {
+				curMem.Add(-pb.accounted)
+			}
+			pb.accounted = 0
+			pb.releaseOverflow(nil)
+			if total+pb.capBytes > maxPooledDictEvalWorkerB {
+				pb.releaseAll(nil)
+				continue
+			}
+			total += pb.capBytes
 		}
-		pb.accounted = 0
-		pb.releaseOverflow(nil)
-		if total+pb.capBytes > maxPooledDictEvalWorkerB {
-			pb.releaseAll(nil)
-			continue
-		}
-		total += pb.capBytes
 	}
 	wp.cachedCapBytes = total
 	globalStrDistinctWorkerPartsPool.Put(wp)
@@ -6587,7 +6628,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		workers = 1
 	}
 	if maxMem > 0 && workers > 1 {
-		// Each Phase-1 worker maintains 256 inline + 256 dict-ref partition buffers
+		// Each Phase-1 worker maintains up to 256 inline/dict-ref partition buffers
 		// and duplicates distinct keys until Phase 2 merges them. Under tight
 		// MaxMemoryBytes budgets, cap effective worker parallelism so redundant
 		// per-worker staging buffers cannot spuriously OOM on low-cardinality inputs.
@@ -6600,10 +6641,15 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			workers = maxWorkers
 		}
 	}
+	// Cap Phase-1 scatter concurrency (<= 48) so the Phase-1 scatter matrix
+	// (phase1Workers * 256) stays L3/TLB-resident with 4x less memory and
+	// 4x smaller Phase-2 fan-in on 192-core hosts, while Phase 2 still runs
+	// across up to min(workers, nonEmptyParts) cores.
+	phase1Workers := phase1ScatterWorkers(workers)
 	colSlot := agg.fastSlot
 	pressureWatermark := (maxMem * 3) / 4
 	maxDictRefBudget := maxMem / 2
-	phase2Headroom := int64(workers)*256 + 256
+	phase2Headroom := int64(min(workers, globalStrDistinctPartCount))*256 + 256
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
 	if tinyBudget {
 		maxDictRefBudget = maxMem / 3
@@ -6614,7 +6660,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	if maxMem > 0 && maxDictRefBudget < dictRefWorkingSetCap {
 		dictRefWorkingSetCap = maxDictRefBudget
 	}
-	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, globalStrDistinctPartCount, maxMem)
+	minSlabCap, maxSlabCap := chooseDictSlabBounds(phase1Workers, globalStrDistinctPartCount, maxMem)
 	allowSharedHot := useW16COpt && !tinyBudget && (maxMem == 0 || maxMem >= 16<<20)
 
 	var (
@@ -6633,24 +6679,28 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		dictRefCount        uint32
 		dictRefMem          int64
 		dictRefBackingBytes int64
-		workerSeen          = make([][]uint8, workers)
-		workerSeenBits      = make([][]uint64, workers)
-		workerNewCodes      = make([][]uint32, workers)
-		workerNewCodesMem   = make([]int64, workers)
-		workerPartTrack     = make([]globalStrDistinctPartTracker, workers)
-		workerRegSnap       = make([]globalStrDictRefView, workers)
-		workerSelRows       = make([][]int, workers)
-		workerPartLUTs      = make([]columnarPartLUTCache, workers)
-		workerParts         = make([]*globalStrDistinctWorkerParts, workers)
-		workerCompSets      = make([]*globalStrDistinctPhase2Set, workers)
-		workerRefCompSets   = make([]*globalStrDictRefSet, workers)
+		workerSeen          = make([][]uint8, phase1Workers)
+		workerSeenBits      = make([][]uint64, phase1Workers)
+		workerNewCodes      = make([][]uint32, phase1Workers)
+		workerNewCodesMem   = make([]int64, phase1Workers)
+		workerPartTrack     = make([]globalStrDistinctPartTracker, phase1Workers)
+		workerRegSnap       = make([]globalStrDictRefView, phase1Workers)
+		workerSelRows       [][]int
+		workerPartLUTs      []columnarPartLUTCache
+		workerParts         = make([]*globalStrDistinctWorkerParts, phase1Workers)
+		workerCompSets      = make([]*globalStrDistinctPhase2Set, phase1Workers)
+		workerRefCompSets   = make([]*globalStrDictRefSet, phase1Workers)
 	)
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {
-		perWorkerPoolCap = max(maxMem/(int64(workers)*2), 1)
+		perWorkerPoolCap = max(maxMem/(int64(phase1Workers)*2), 1)
 	}
-	for w := 0; w < workers; w++ {
-		workerPartLUTs[w].setMemoryBudget(&curMem, maxMem)
+	if hasFastFilter {
+		workerSelRows = make([][]int, phase1Workers)
+		workerPartLUTs = make([]columnarPartLUTCache, phase1Workers)
+		for w := 0; w < phase1Workers; w++ {
+			workerPartLUTs[w].setMemoryBudget(&curMem, maxMem)
+		}
 	}
 	ensureWorkerParts := func(workerID int) *globalStrDistinctWorkerParts {
 		if wp := workerParts[workerID]; wp != nil {
@@ -6661,7 +6711,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			workerParts[workerID] = wp
 			return wp
 		}
-		wp := acquireGlobalStrDistinctWorkerParts(perWorkerPoolCap)
+		wp := acquireGlobalStrDistinctWorkerPartsLazy(perWorkerPoolCap)
 		if wp.cachedCapBytes > 0 {
 			if !tryReserveAtomicMem(&curMem, &peakMem, wp.cachedCapBytes, maxMem) {
 				releaseGlobalStrDistinctWorkerParts(wp, nil)
@@ -6832,7 +6882,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		var capBudget int64
 		if maxMem > 0 {
-			capBudget = max(maxMem/int64(workers*4), 1)
+			capBudget = max(maxMem/int64(phase1Workers*4), 1)
 		}
 		s := acquireGlobalStrDistinctPhase2Set(capBudget)
 		initB := s.approxBytes()
@@ -6859,7 +6909,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		var capBudget int64
 		if maxMem > 0 {
-			capBudget = max(maxMem/int64(workers*4), 1)
+			capBudget = max(maxMem/int64(phase1Workers*4), 1)
 		}
 		s := acquireGlobalStrDictRefSet(capBudget)
 		initB := s.approxBytes()
@@ -6884,9 +6934,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		wp.syncPartCurAll()
 		defer wp.refreshPartCurAll()
 		reg := workerRegSnap[workerID]
+		in := wp.globalStrDistinctInlineParts
+		rf := wp.refs
 		var compSet *globalStrDistinctPhase2Set
 		compactInlineOne := func(pi int) error {
-			opb := &wp.parts[pi]
+			opb := &in.parts[pi]
 			if opb.count > opb.compactedCount {
 				if (len(opb.chunks) > 0 || opb.count > 64) && compSet == nil {
 					compSet = getCompSet(workerID)
@@ -6908,7 +6960,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		var refCompSet *globalStrDictRefSet
 		compactRefOne := func(pi int) error {
-			orb := &wp.refParts[pi]
+			orb := &rf.refParts[pi]
 			if orb.count > orb.compactedCount {
 				if (len(orb.chunks) > 0 || orb.count > 64) && refCompSet == nil {
 					refCompSet = getRefCompSet(workerID)
@@ -6928,47 +6980,56 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 			return nil
 		}
-		for pi := range wp.parts {
-			if pi == skipPart {
-				continue
-			}
-			if err := compactInlineOne(pi); err != nil {
-				releaseCompSet(workerID)
-				return err
-			}
-		}
-		releaseCompSet(workerID)
-		compSet = nil
-		for pi := range wp.refParts {
-			if pi == skipPart {
-				continue
-			}
-			if err := compactRefOne(pi); err != nil {
-				releaseRefCompSet(workerID)
-				return err
-			}
-		}
-		releaseRefCompSet(workerID)
-		refCompSet = nil
-		if skipPart >= 0 {
-			if err := compactInlineOne(skipPart); err != nil {
-				releaseCompSet(workerID)
-				return err
+		if in != nil {
+			for pi := range in.parts {
+				if pi == skipPart {
+					continue
+				}
+				if err := compactInlineOne(pi); err != nil {
+					releaseCompSet(workerID)
+					return err
+				}
 			}
 			releaseCompSet(workerID)
 			compSet = nil
-			if err := compactRefOne(skipPart); err != nil {
-				releaseRefCompSet(workerID)
-				return err
+		}
+		if rf != nil {
+			for pi := range rf.refParts {
+				if pi == skipPart {
+					continue
+				}
+				if err := compactRefOne(pi); err != nil {
+					releaseRefCompSet(workerID)
+					return err
+				}
 			}
 			releaseRefCompSet(workerID)
 			refCompSet = nil
+		}
+		if skipPart >= 0 {
+			if in != nil {
+				if err := compactInlineOne(skipPart); err != nil {
+					releaseCompSet(workerID)
+					return err
+				}
+				releaseCompSet(workerID)
+				compSet = nil
+			}
+			if rf != nil {
+				if err := compactRefOne(skipPart); err != nil {
+					releaseRefCompSet(workerID)
+					return err
+				}
+				releaseRefCompSet(workerID)
+				refCompSet = nil
+			}
 		}
 		return nil
 	}
 
 	appendRefPartitionedSlow := func(workerID int, wp *globalStrDistinctWorkerParts, partIdx int, h, refCode uint64) error {
-		rb := &wp.refParts[partIdx]
+		rf := wp.ensureRefs()
+		rb := &rf.refParts[partIdx]
 		reg := workerRegSnap[workerID]
 		tightBudget := maxMem > 0 && (tinyBudget || curMem.Load() >= pressureWatermark)
 		uncompItems := rb.count - rb.compactedCount
@@ -7050,7 +7111,8 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 
 	inlineObs := globalStrDistinctInlineTestObserver.Load()
 	appendPartitionedSlow := func(workerID int, wp *globalStrDistinctWorkerParts, partIdx int, h uint64, b []byte, recSize int) error {
-		pb := &wp.parts[partIdx]
+		in := wp.ensureInline()
+		pb := &in.parts[partIdx]
 		tightBudget := maxMem > 0 && (tinyBudget || curMem.Load() >= pressureWatermark)
 		uncompItems := pb.count - pb.compactedCount
 		uncompBytes := pb.totalBytes - pb.compactedBytes
@@ -7141,16 +7203,17 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			return ErrMemoryLimitExceeded
 		}
 		partIdx := int(h >> globalStrDistinctPartShift)
+		in := wp.ensureInline()
 		wp.syncPartCur(partIdx)
-		pb := &wp.parts[partIdx]
+		pb := &in.parts[partIdx]
 		recSize := 12 + len(b)
 		if len(pb.buf)+recSize <= cap(pb.buf) {
 			pb.appendInline(h, b, recSize)
-			wp.partCur[partIdx] = pb.buf
+			in.partCur[partIdx] = pb.buf
 			return nil
 		}
 		err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize)
-		wp.partCur[partIdx] = wp.parts[partIdx].buf
+		in.partCur[partIdx] = in.parts[partIdx].buf
 		return err
 	}
 
@@ -7164,16 +7227,17 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		h := xxh3.Hash(b)
 		partIdx := int(h >> globalStrDistinctPartShift)
+		in := wp.ensureInline()
 		wp.syncPartCur(partIdx)
-		pb := &wp.parts[partIdx]
+		pb := &in.parts[partIdx]
 		recSize := 12 + len(b)
 		if len(pb.buf)+recSize <= cap(pb.buf) {
 			pb.appendInline(h, b, recSize)
-			wp.partCur[partIdx] = pb.buf
+			in.partCur[partIdx] = pb.buf
 			return nil
 		}
 		err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize)
-		wp.partCur[partIdx] = wp.parts[partIdx].buf
+		in.partCur[partIdx] = in.parts[partIdx].buf
 		return err
 	}
 
@@ -7192,7 +7256,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			globalStrDistinctDropPreHashesHook.Load() != nil ||
 			globalStrDistinctDictRefAllowPartHook.Load() != nil
 		dictScanOpts := collections.ColumnStringDictScanOptions{
-			Workers:                workers,
+			Workers:                phase1Workers,
 			PopulateDictHashes:     wantPopulateDictHashes(true),
 			SkipHashesIfSinglePart: !wantHooks,
 		}
@@ -7205,7 +7269,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			cp.columnarFields[colSlot],
 			dictScanOpts,
 			func(workerID int, part *collections.ColumnStringDictionaryPart) error {
-				if workerID < 0 || workerID >= workers {
+				if workerID < 0 || workerID >= phase1Workers {
 					return collections.ErrColumnQueryPlanUnsupported
 				}
 				scanCount.Add(int64(part.Rows))
@@ -7272,6 +7336,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							workerRegSnap[workerID] = snap
 							refHi := uint64(refID) << 32
 							dictOffsets := part.DictOffsets
+							rf := wp.ensureRefs()
 							for ci := 0; ci < dictLen; ci++ {
 								if ci&1023 == 0 {
 									if err := ctx.Err(); err != nil {
@@ -7284,7 +7349,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 									continue
 								}
 								partIdx := int(h >> globalStrDistinctPartShift)
-								rb := &wp.refParts[partIdx]
+								rb := &rf.refParts[partIdx]
 								refCode := refHi | uint64(ci)
 								if len(rb.buf)+globalStrDictRefRecSize <= cap(rb.buf) {
 									rb.appendInline(h, refCode)
@@ -7326,8 +7391,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 									}
 								}
 							}
-							partCur := &wp.partCur
-							partRecs := &wp.partRecs
+							in := wp.ensureInline()
+							partCur := &in.partCur
+							partRecs := &in.partRecs
 							for ci := 0; ci < dictLen; ci++ {
 								if ci&1023 == 0 {
 									if err := ctx.Err(); err != nil {
@@ -7437,7 +7503,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 								if err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize); err != nil {
 									return err
 								}
-								partCur[partIdx] = wp.parts[partIdx].buf
+								partCur[partIdx] = in.parts[partIdx].buf
 							}
 							// Publish sharedHot only AFTER all entries inserted into builder
 							// during this part have been emitted into wp.
@@ -7592,13 +7658,14 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		var preFilter *columnarPreFilterSpec
 		if hasFastFilter {
-			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
 			preFilter.setMemoryBudget(&curMem, maxMem)
+			preFilter.setCollectSurvivors(true)
 			defer preFilter.release()
 		}
 		scanOpts := collections.ColumnarBatchScanOptions{
 			EnforceRLS:                    true,
-			Workers:                       workers,
+			Workers:                       phase1Workers,
 			ZonePredicates:                zonePreds,
 			FilterOnlyColumns:             filterOnlyCols,
 			SkipStringDictMaterialization: true,
@@ -7617,7 +7684,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			if fallbackNeeded.Load() {
 				return collections.ErrColumnQueryPlanUnsupported
 			}
-			if workerID < 0 || workerID >= workers {
+			if workerID < 0 || workerID >= phase1Workers {
 				fallbackNeeded.Store(true)
 				return collections.ErrColumnQueryPlanUnsupported
 			}
@@ -7640,39 +7707,46 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			var matched []int
 			filtered := false
 			if hasFastFilter && !allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
-				selIn := workerSelRows[workerID][:0]
-				if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
-					workerSelRows[workerID] = matched[:0]
-					if len(matched) == 0 {
+				if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
+					if len(preMatched) == 0 {
 						return nil
 					}
+					matched = preMatched
 					filtered = true
 				} else {
-					luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
-					if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
-						return budgetErr
-					}
-					if !ok {
-						fallbackNeeded.Store(true)
-						return collections.ErrColumnQueryPlanUnsupported
-					}
-					if impossible {
-						return nil
-					}
-					if !allTrue && len(order) > 0 {
+					selIn := workerSelRows[workerID][:0]
+					if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
 						workerSelRows[workerID] = matched[:0]
 						if len(matched) == 0 {
 							return nil
 						}
 						filtered = true
+					} else {
+						luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+						if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
+							return budgetErr
+						}
+						if !ok {
+							fallbackNeeded.Store(true)
+							return collections.ErrColumnQueryPlanUnsupported
+						}
+						if impossible {
+							return nil
+						}
+						if !allTrue && len(order) > 0 {
+							matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+							workerSelRows[workerID] = matched[:0]
+							if len(matched) == 0 {
+								return nil
+							}
+							filtered = true
+						}
 					}
 				}
 			}
 
 			nullable := col.Valid != nil || col.Missing != nil
-			wp := ensureWorkerParts(workerID)
 
 			// Primary fast path: dictionary-encoded string column with cross-granule
 			// per-part seen persistence so each dict code is hashed/scattered once per part.
@@ -7693,7 +7767,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				if !tinyBudget {
 					maxScratchBytes := int64(0)
 					if maxMem > 0 {
-						maxScratchBytes = maxMem / int64(workers*4)
+						maxScratchBytes = maxMem / int64(phase1Workers*4)
 					}
 					if cap(workerNewCodes[workerID]) >= dictLen && (maxMem <= 0 || workerNewCodesMem[workerID] == int64(cap(workerNewCodes[workerID]))*4) {
 						useNewCodes = true
@@ -7839,6 +7913,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					if len(newCodes) == 0 {
 						return nil
 					}
+					wp := ensureWorkerParts(workerID)
 					tr.seenTotal += len(newCodes)
 					preHashes := col.DictHashes
 					hasPreHashes := len(preHashes) >= dictLen
@@ -7852,6 +7927,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					if refID, ok := pinDictRef(); ok {
 						refHi := uint64(refID) << 32
 						dictOffsets := col.DictOffsets
+						rf := wp.ensureRefs()
 						for i, ci := range newCodes {
 							if i&1023 == 0 {
 								if err := ctx.Err(); err != nil {
@@ -7864,7 +7940,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 								continue
 							}
 							partIdx := int(h >> globalStrDistinctPartShift)
-							rb := &wp.refParts[partIdx]
+							rb := &rf.refParts[partIdx]
 							refCode := refHi | uint64(ci)
 							if len(rb.buf)+globalStrDictRefRecSize <= cap(rb.buf) {
 								rb.appendInline(h, refCode)
@@ -7903,8 +7979,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 										}
 									}
 								}
-								partCur := &wp.partCur
-								partRecs := &wp.partRecs
+								in := wp.ensureInline()
+								partCur := &in.partCur
+								partRecs := &in.partRecs
 								for i, ci := range newCodes {
 									if i&1023 == 0 {
 										if err := ctx.Err(); err != nil {
@@ -8015,7 +8092,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 									if err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize); err != nil {
 										return err
 									}
-									partCur[partIdx] = wp.parts[partIdx].buf
+									partCur[partIdx] = in.parts[partIdx].buf
 								}
 							} else {
 								if inlineObs != nil {
@@ -8101,6 +8178,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				if !anyNew {
 					return nil
 				}
+				wp := ensureWorkerParts(workerID)
 
 				preHashes := col.DictHashes
 				hasPreHashes := len(preHashes) >= dictLen
@@ -8110,6 +8188,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				if refID, ok := pinDictRef(); ok {
 					refHi := uint64(refID) << 32
 					dictOffsets := col.DictOffsets
+					rf := wp.ensureRefs()
 					for ci, flag := range seen {
 						if flag != 1 {
 							continue
@@ -8126,7 +8205,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							continue
 						}
 						partIdx := int(h >> globalStrDistinctPartShift)
-						rb := &wp.refParts[partIdx]
+						rb := &rf.refParts[partIdx]
 						refCode := refHi | uint64(ci)
 						if len(rb.buf)+globalStrDictRefRecSize <= cap(rb.buf) {
 							rb.appendInline(h, refCode)
@@ -8215,6 +8294,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				fallbackNeeded.Store(true)
 				return collections.ErrColumnQueryPlanUnsupported
 			}
+			var wp *globalStrDistinctWorkerParts
 			var lastStr string
 			var hasLast bool
 			addPlainRow := func(r int) error {
@@ -8231,6 +8311,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				}
 				lastStr = v
 				hasLast = true
+				if wp == nil {
+					wp = ensureWorkerParts(workerID)
+				}
 				return appendPartitioned(workerID, wp, stringAsReadOnlyBytes(v))
 			}
 			if filtered {
@@ -8297,7 +8380,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	if hd := sharedHotOwned.Swap(nil); hd != nil {
 		releaseGlobalStrSharedHotInline(hd)
 	}
-	for w := 0; w < workers; w++ {
+	for w := 0; w < phase1Workers; w++ {
 		if workerParts[w] != nil {
 			workerParts[w].syncPartCurAll()
 		}
@@ -8309,10 +8392,20 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		releaseRefCompSet(w)
 	}
 	if maxMem > 0 && (tinyBudget || curMem.Load() > pressureWatermark) {
-		for w := 0; w < workers; w++ {
+		for w := 0; w < phase1Workers; w++ {
 			if workerParts[w] != nil {
 				_ = compactAllWorkerParts(w, workerParts[w], -1)
 			}
+		}
+	}
+
+	// Collect active Phase-1 workers so Phase 2 scans only workers that
+	// actually emitted at least one non-empty string.
+	var activeWPStack [phase1ScatterMaxWorkers]*globalStrDistinctWorkerParts
+	activeWP := activeWPStack[:0]
+	for w := 0; w < phase1Workers; w++ {
+		if wp := workerParts[w]; wp != nil && (wp.globalStrDistinctInlineParts != nil || wp.refs != nil) {
+			activeWP = append(activeWP, wp)
 		}
 	}
 
@@ -8328,16 +8421,17 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	nonEmptyCount := 0
 	for p := 0; p < globalStrDistinctPartCount; p++ {
 		inCnt, refCnt, bs := 0, 0, 0
-		for w := 0; w < workers; w++ {
-			if workerParts[w] == nil {
-				continue
+		for _, wp := range activeWP {
+			if wp.globalStrDistinctInlineParts != nil {
+				pb := &wp.globalStrDistinctInlineParts.parts[p]
+				inCnt += pb.count
+				bs += pb.totalBytes
 			}
-			pb := &workerParts[w].parts[p]
-			inCnt += pb.count
-			bs += pb.totalBytes
-			rb := &workerParts[w].refParts[p]
-			refCnt += rb.count
-			bs += rb.count * globalStrDictRefRecSize
+			if wp.refs != nil {
+				rb := &wp.refs.refParts[p]
+				refCnt += rb.count
+				bs += rb.count * globalStrDictRefRecSize
+			}
 		}
 		if inCnt+refCnt > 0 {
 			nonEmptyParts[nonEmptyCount] = p
@@ -8509,11 +8603,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					}
 				}
 
-				for w := 0; w < workers; w++ {
-					if workerParts[w] == nil {
+				for _, wp := range activeWP {
+					if wp.refs == nil {
 						continue
 					}
-					rb := &workerParts[w].refParts[p]
+					rb := &wp.refs.refParts[p]
 					if rb.count == 0 {
 						continue
 					}
@@ -8626,11 +8720,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					}
 				}
 
-				for w := 0; w < workers; w++ {
-					if workerParts[w] == nil {
+				for _, wp := range activeWP {
+					if wp.globalStrDistinctInlineParts == nil {
 						continue
 					}
-					pb := &workerParts[w].parts[p]
+					pb := &wp.globalStrDistinctInlineParts.parts[p]
 					if pb.count == 0 {
 						continue
 					}
@@ -8656,11 +8750,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					}
 				}
 				if refCnt > 0 {
-					for w := 0; w < workers; w++ {
-						if workerParts[w] == nil {
+					for _, wp := range activeWP {
+						if wp.refs == nil {
 							continue
 						}
-						rb := &workerParts[w].refParts[p]
+						rb := &wp.refs.refParts[p]
 						if rb.count == 0 {
 							continue
 						}
@@ -8691,21 +8785,22 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			// Release overflow Phase-1 slabs back to the pool; retain warm primary
 			// slabs unless under memory pressure.
 			underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
-			for w := 0; w < workers; w++ {
-				if workerParts[w] == nil {
-					continue
+			for _, wp := range activeWP {
+				if wp.globalStrDistinctInlineParts != nil {
+					pb := &wp.globalStrDistinctInlineParts.parts[p]
+					if underPressure {
+						pb.releaseAll(&curMem)
+					} else if len(pb.chunks) > 0 || cap(pb.buf) > dictSlabTier2Size {
+						pb.releaseOverflow(&curMem)
+					}
 				}
-				pb := &workerParts[w].parts[p]
-				if underPressure {
-					pb.releaseAll(&curMem)
-				} else if len(pb.chunks) > 0 || cap(pb.buf) > dictSlabTier2Size {
-					pb.releaseOverflow(&curMem)
-				}
-				rb := &workerParts[w].refParts[p]
-				if underPressure {
-					rb.releaseAll(&curMem)
-				} else if len(rb.chunks) > 0 || cap(rb.buf) > dictSlabTier2Size {
-					rb.releaseOverflow(&curMem)
+				if wp.refs != nil {
+					rb := &wp.refs.refParts[p]
+					if underPressure {
+						rb.releaseAll(&curMem)
+					} else if len(rb.chunks) > 0 || cap(rb.buf) > dictSlabTier2Size {
+						rb.releaseOverflow(&curMem)
+					}
 				}
 			}
 		}

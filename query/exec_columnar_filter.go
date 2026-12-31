@@ -2,9 +2,80 @@ package query
 
 import (
 	"math/bits"
+	"sync"
 
 	"treedb.dev/collections"
 )
+
+// Bounded power-of-2 bucketed pool for per-part dictionary match LUTs ([]uint8).
+// Buckets span [256 B .. 8 MiB] so multi-column queries with mixed dictionary
+// sizes reuse exact-tier buffers without cross-size thrashing, while oversized
+// dictionaries (> 8 MiB) bypass the pool so giant dicts never inflate retained
+// memory. Every pooled buffer is zeroed before reuse, and callers release
+// buffers only after all workers reading them have completed.
+const (
+	minPooledColumnarLUTShift = 8  // 256 B
+	maxPooledColumnarLUTShift = 23 // 8 MiB
+	minPooledColumnarLUTCap   = 1 << minPooledColumnarLUTShift
+	maxPooledColumnarLUTCap   = 1 << maxPooledColumnarLUTShift
+	numColumnarLUTPoolBuckets = maxPooledColumnarLUTShift - minPooledColumnarLUTShift + 1
+
+	// columnarIntInSmallMax is the maximum unique element count for inline
+	// small-list integer IN / NOT IN evaluation (avoiding Go map hashing per row).
+	columnarIntInSmallMax = 16
+)
+
+type columnarLUTBuf struct {
+	b []uint8
+}
+
+var columnarLUTPools [numColumnarLUTPoolBuckets]sync.Pool
+
+func acquireColumnarLUT(n int, maxCap int64) []uint8 {
+	if n <= 0 {
+		return nil
+	}
+	if n > maxPooledColumnarLUTCap {
+		return make([]uint8, n)
+	}
+	k := 0
+	if n > minPooledColumnarLUTCap {
+		k = bits.Len(uint(n-1)) - minPooledColumnarLUTShift
+	}
+	bucketCap := minPooledColumnarLUTCap << k
+	if maxCap > 0 && int64(bucketCap) > maxCap {
+		// Tight memory budget: avoid power-of-2 rounding pushing capacity over maxCap.
+		return make([]uint8, n)
+	}
+	if p := columnarLUTPools[k].Get(); p != nil {
+		h := p.(*columnarLUTBuf)
+		b := h.b
+		if cap(b) >= n && (maxCap <= 0 || int64(cap(b)) <= maxCap) {
+			b = b[:n]
+			clear(b)
+			return b
+		}
+		columnarLUTPools[k].Put(h)
+		if maxCap > 0 && int64(bucketCap) > maxCap {
+			return make([]uint8, n)
+		}
+	}
+	return make([]uint8, n, bucketCap)
+}
+
+func releaseColumnarLUT(b []uint8) {
+	c := cap(b)
+	// Only pool exact power-of-two bucket capacities so tight-budget exact-sized
+	// allocations never pollute a lower bucket and bounce capped requests.
+	if c < minPooledColumnarLUTCap || c > maxPooledColumnarLUTCap || c&(c-1) != 0 {
+		return
+	}
+	k := bits.TrailingZeros(uint(c)) - minPooledColumnarLUTShift
+	if k < 0 || k >= numColumnarLUTPoolBuckets {
+		return
+	}
+	columnarLUTPools[k].Put(&columnarLUTBuf{b: b[:0]})
+}
 
 type columnarFastPredKind uint8
 
@@ -38,6 +109,8 @@ type columnarFastPred struct {
 	kind             columnarFastPredKind
 	intVal           int64
 	intSet           map[int64]struct{}
+	intSmall         [columnarIntInSmallMax]int64
+	intSmallLen      uint8
 	strVal           []byte
 	strSet           map[string]struct{}
 	likeFast         likeFastKind
@@ -48,6 +121,659 @@ type columnarFastPred struct {
 	acNeedles        [][]byte
 	caseInsensitive  bool
 	negated          bool
+}
+
+func (p *columnarFastPred) intInContains(x int64) bool {
+	if n := p.intSmallLen; n > 0 {
+		for i := uint8(0); i < n; i++ {
+			if p.intSmall[i] == x {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := p.intSet[x]
+	return ok
+}
+
+// columnarPredSelectivityScore returns an estimated selectivity score in [1, 99]
+// (lower = more selective) for ordering infallible AND-conjuncts. Non-zero
+// high-cardinality integer equalities run ahead of low-selectivity flags (= 0,
+// <> 0), IN lists, broad ranges, and IS NOT NULL, while dictionary predicates
+// use measured per-part LUT hit ratios when available.
+func columnarPredSelectivityScore(p *columnarFastPred, dictHits, dictLen int, isLightEmpty bool) int {
+	if isDictPredKind(p.kind) {
+		if isLightEmpty {
+			if p.kind == colPredDictEq {
+				return 6
+			}
+			return 90
+		}
+		if dictLen > 0 && dictHits >= 0 {
+			score := 2 + (dictHits*100)/dictLen
+			if score > 99 {
+				score = 99
+			}
+			return score
+		}
+		return 50
+	}
+	switch p.kind {
+	case colPredIntEq:
+		if p.intVal > 65535 || p.intVal < -65535 {
+			return 1
+		}
+		if p.intVal != 0 && p.intVal != 1 {
+			return 3
+		}
+		if p.intVal == 1 {
+			return 8
+		}
+		return 25
+	case colPredIsNull:
+		return 10
+	case colPredIntIn:
+		if p.negated {
+			return 88
+		}
+		n := int(p.intSmallLen)
+		if n == 0 {
+			n = len(p.intSet)
+		}
+		if n <= 1 {
+			return 4
+		}
+		if n <= 8 {
+			return 14
+		}
+		if n <= 16 {
+			return 18
+		}
+		return 22
+	case colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte:
+		return 35
+	case colPredIntNeq:
+		return 85
+	case colPredIsNotNull:
+		return 95
+	default:
+		return 50
+	}
+}
+
+// sortColumnarPredOrder stably sorts order in ascending selectivity score
+// (most selective first) using a zero-allocation insertion sort.
+func sortColumnarPredOrder(order []int, scores []int) {
+	for i := 1; i < len(order); i++ {
+		k := order[i]
+		ks := scores[i]
+		j := i - 1
+		for j >= 0 && scores[j] > ks {
+			order[j+1] = order[j]
+			scores[j+1] = scores[j]
+			j--
+		}
+		order[j+1] = k
+		scores[j+1] = ks
+	}
+}
+
+func evalIntInPredFirstRange(
+	vals []int64,
+	col *collections.ProjectedColumnSlice,
+	p *columnarFastPred,
+	vis []bool,
+	nullable bool,
+	start, end int,
+	out []int,
+) []int {
+	neg := p.negated
+	switch n := p.intSmallLen; n {
+	case 1:
+		v0 := p.intSmall[0]
+		if !nullable && vis == nil {
+			if !neg {
+				for r := start; r < end; r++ {
+					if vals[r] == v0 {
+						out = append(out, r)
+					}
+				}
+			} else {
+				for r := start; r < end; r++ {
+					if vals[r] != v0 {
+						out = append(out, r)
+					}
+				}
+			}
+			return out
+		}
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			if (vals[r] == v0) != neg {
+				out = append(out, r)
+			}
+		}
+		return out
+	case 2:
+		v0, v1 := p.intSmall[0], p.intSmall[1]
+		if !nullable && vis == nil {
+			if !neg {
+				for r := start; r < end; r++ {
+					x := vals[r]
+					if x == v0 || x == v1 {
+						out = append(out, r)
+					}
+				}
+			} else {
+				for r := start; r < end; r++ {
+					x := vals[r]
+					if x != v0 && x != v1 {
+						out = append(out, r)
+					}
+				}
+			}
+			return out
+		}
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1) != neg {
+				out = append(out, r)
+			}
+		}
+		return out
+	case 3:
+		v0, v1, v2 := p.intSmall[0], p.intSmall[1], p.intSmall[2]
+		if !nullable && vis == nil {
+			for r := start; r < end; r++ {
+				x := vals[r]
+				if (x == v0 || x == v1 || x == v2) != neg {
+					out = append(out, r)
+				}
+			}
+			return out
+		}
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1 || x == v2) != neg {
+				out = append(out, r)
+			}
+		}
+		return out
+	case 4:
+		v0, v1, v2, v3 := p.intSmall[0], p.intSmall[1], p.intSmall[2], p.intSmall[3]
+		if !nullable && vis == nil {
+			for r := start; r < end; r++ {
+				x := vals[r]
+				if (x == v0 || x == v1 || x == v2 || x == v3) != neg {
+					out = append(out, r)
+				}
+			}
+			return out
+		}
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1 || x == v2 || x == v3) != neg {
+				out = append(out, r)
+			}
+		}
+		return out
+	default:
+		if n > 0 {
+			small := p.intSmall[:n]
+			if !nullable && vis == nil {
+				for r := start; r < end; r++ {
+					x := vals[r]
+					found := false
+					for _, sv := range small {
+						if x == sv {
+							found = true
+							break
+						}
+					}
+					if found != neg {
+						out = append(out, r)
+					}
+				}
+				return out
+			}
+			for r := start; r < end; r++ {
+				if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+					continue
+				}
+				x := vals[r]
+				found := false
+				for _, sv := range small {
+					if x == sv {
+						found = true
+						break
+					}
+				}
+				if found != neg {
+					out = append(out, r)
+				}
+			}
+			return out
+		}
+	}
+	set := p.intSet
+	if !nullable && vis == nil {
+		for r := start; r < end; r++ {
+			if _, ok := set[vals[r]]; ok != neg {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	for r := start; r < end; r++ {
+		if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+			continue
+		}
+		if _, ok := set[vals[r]]; ok != neg {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func evalIntInPredRefine(
+	vals []int64,
+	col *collections.ProjectedColumnSlice,
+	p *columnarFastPred,
+	nullable bool,
+	out []int,
+) int {
+	neg := p.negated
+	w := 0
+	switch n := p.intSmallLen; n {
+	case 1:
+		v0 := p.intSmall[0]
+		for _, r := range out {
+			if nullable && columnarRowIsNullOrMissing(col, r) {
+				continue
+			}
+			if (vals[r] == v0) != neg {
+				out[w] = r
+				w++
+			}
+		}
+		return w
+	case 2:
+		v0, v1 := p.intSmall[0], p.intSmall[1]
+		for _, r := range out {
+			if nullable && columnarRowIsNullOrMissing(col, r) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1) != neg {
+				out[w] = r
+				w++
+			}
+		}
+		return w
+	case 3:
+		v0, v1, v2 := p.intSmall[0], p.intSmall[1], p.intSmall[2]
+		for _, r := range out {
+			if nullable && columnarRowIsNullOrMissing(col, r) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1 || x == v2) != neg {
+				out[w] = r
+				w++
+			}
+		}
+		return w
+	case 4:
+		v0, v1, v2, v3 := p.intSmall[0], p.intSmall[1], p.intSmall[2], p.intSmall[3]
+		for _, r := range out {
+			if nullable && columnarRowIsNullOrMissing(col, r) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1 || x == v2 || x == v3) != neg {
+				out[w] = r
+				w++
+			}
+		}
+		return w
+	default:
+		if n > 0 {
+			small := p.intSmall[:n]
+			for _, r := range out {
+				if nullable && columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
+				x := vals[r]
+				found := false
+				for _, sv := range small {
+					if x == sv {
+						found = true
+						break
+					}
+				}
+				if found != neg {
+					out[w] = r
+					w++
+				}
+			}
+			return w
+		}
+	}
+	set := p.intSet
+	for _, r := range out {
+		if nullable && columnarRowIsNullOrMissing(col, r) {
+			continue
+		}
+		if _, ok := set[vals[r]]; ok != neg {
+			out[w] = r
+			w++
+		}
+	}
+	return w
+}
+
+func rangeHasIntInPredSingle(
+	vals []int64,
+	col *collections.ProjectedColumnSlice,
+	p *columnarFastPred,
+	vis []bool,
+	nullable bool,
+	start, end int,
+) bool {
+	neg := p.negated
+	switch n := p.intSmallLen; n {
+	case 1:
+		v0 := p.intSmall[0]
+		if !nullable && vis == nil {
+			for _, x := range vals[start:end] {
+				if (x == v0) != neg {
+					return true
+				}
+			}
+			return false
+		}
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			if (vals[r] == v0) != neg {
+				return true
+			}
+		}
+		return false
+	case 2:
+		v0, v1 := p.intSmall[0], p.intSmall[1]
+		if !nullable && vis == nil {
+			for _, x := range vals[start:end] {
+				if (x == v0 || x == v1) != neg {
+					return true
+				}
+			}
+			return false
+		}
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1) != neg {
+				return true
+			}
+		}
+		return false
+	case 3:
+		v0, v1, v2 := p.intSmall[0], p.intSmall[1], p.intSmall[2]
+		if !nullable && vis == nil {
+			for _, x := range vals[start:end] {
+				if (x == v0 || x == v1 || x == v2) != neg {
+					return true
+				}
+			}
+			return false
+		}
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1 || x == v2) != neg {
+				return true
+			}
+		}
+		return false
+	case 4:
+		v0, v1, v2, v3 := p.intSmall[0], p.intSmall[1], p.intSmall[2], p.intSmall[3]
+		if !nullable && vis == nil {
+			for _, x := range vals[start:end] {
+				if (x == v0 || x == v1 || x == v2 || x == v3) != neg {
+					return true
+				}
+			}
+			return false
+		}
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1 || x == v2 || x == v3) != neg {
+				return true
+			}
+		}
+		return false
+	default:
+		if n > 0 {
+			small := p.intSmall[:n]
+			if !nullable && vis == nil {
+				for _, x := range vals[start:end] {
+					found := false
+					for _, sv := range small {
+						if x == sv {
+							found = true
+							break
+						}
+					}
+					if found != neg {
+						return true
+					}
+				}
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+					continue
+				}
+				x := vals[r]
+				found := false
+				for _, sv := range small {
+					if x == sv {
+						found = true
+						break
+					}
+				}
+				if found != neg {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	set := p.intSet
+	if !nullable && vis == nil {
+		for _, x := range vals[start:end] {
+			if _, ok := set[x]; ok != neg {
+				return true
+			}
+		}
+		return false
+	}
+	for r := start; r < end; r++ {
+		if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+			continue
+		}
+		if _, ok := set[vals[r]]; ok != neg {
+			return true
+		}
+	}
+	return false
+}
+
+func countIntInPredSingle(
+	vals []int64,
+	col *collections.ProjectedColumnSlice,
+	p *columnarFastPred,
+	vis []bool,
+	nullable bool,
+	n int,
+) int64 {
+	neg := p.negated
+	var cnt int64
+	switch sn := p.intSmallLen; sn {
+	case 1:
+		v0 := p.intSmall[0]
+		if !nullable && vis == nil {
+			for _, x := range vals[:n] {
+				if (x == v0) != neg {
+					cnt++
+				}
+			}
+			return cnt
+		}
+		for r := 0; r < n; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			if (vals[r] == v0) != neg {
+				cnt++
+			}
+		}
+		return cnt
+	case 2:
+		v0, v1 := p.intSmall[0], p.intSmall[1]
+		if !nullable && vis == nil {
+			for _, x := range vals[:n] {
+				if (x == v0 || x == v1) != neg {
+					cnt++
+				}
+			}
+			return cnt
+		}
+		for r := 0; r < n; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1) != neg {
+				cnt++
+			}
+		}
+		return cnt
+	case 3:
+		v0, v1, v2 := p.intSmall[0], p.intSmall[1], p.intSmall[2]
+		if !nullable && vis == nil {
+			for _, x := range vals[:n] {
+				if (x == v0 || x == v1 || x == v2) != neg {
+					cnt++
+				}
+			}
+			return cnt
+		}
+		for r := 0; r < n; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1 || x == v2) != neg {
+				cnt++
+			}
+		}
+		return cnt
+	case 4:
+		v0, v1, v2, v3 := p.intSmall[0], p.intSmall[1], p.intSmall[2], p.intSmall[3]
+		if !nullable && vis == nil {
+			for _, x := range vals[:n] {
+				if (x == v0 || x == v1 || x == v2 || x == v3) != neg {
+					cnt++
+				}
+			}
+			return cnt
+		}
+		for r := 0; r < n; r++ {
+			if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+				continue
+			}
+			x := vals[r]
+			if (x == v0 || x == v1 || x == v2 || x == v3) != neg {
+				cnt++
+			}
+		}
+		return cnt
+	default:
+		if sn > 0 {
+			small := p.intSmall[:sn]
+			if !nullable && vis == nil {
+				for _, x := range vals[:n] {
+					found := false
+					for _, sv := range small {
+						if x == sv {
+							found = true
+							break
+						}
+					}
+					if found != neg {
+						cnt++
+					}
+				}
+				return cnt
+			}
+			for r := 0; r < n; r++ {
+				if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+					continue
+				}
+				x := vals[r]
+				found := false
+				for _, sv := range small {
+					if x == sv {
+						found = true
+						break
+					}
+				}
+				if found != neg {
+					cnt++
+				}
+			}
+			return cnt
+		}
+	}
+	set := p.intSet
+	if !nullable && vis == nil {
+		for _, x := range vals[:n] {
+			if _, ok := set[x]; ok != neg {
+				cnt++
+			}
+		}
+		return cnt
+	}
+	for r := 0; r < n; r++ {
+		if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+			continue
+		}
+		if _, ok := set[vals[r]]; ok != neg {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 func isNullPredKind(k columnarFastPredKind) bool {
@@ -220,15 +946,28 @@ func compileColumnarFastPredConjunct(e *CompiledExpr) (columnarFastPred, bool) {
 		}
 		if allInt {
 			set := make(map[int64]struct{}, len(e.inList))
+			var small [columnarIntInSmallMax]int64
+			smallLen := 0
 			for _, v := range e.inList {
-				set[v.I64] = struct{}{}
+				if _, dup := set[v.I64]; !dup {
+					set[v.I64] = struct{}{}
+					if smallLen < columnarIntInSmallMax {
+						small[smallLen] = v.I64
+					}
+					smallLen++
+				}
 			}
-			return columnarFastPred{
+			pred := columnarFastPred{
 				slotIdx: e.child.slotIdx,
 				kind:    colPredIntIn,
 				intSet:  set,
 				negated: e.negated,
-			}, true
+			}
+			if smallLen <= columnarIntInSmallMax {
+				pred.intSmall = small
+				pred.intSmallLen = uint8(smallLen)
+			}
+			return pred, true
 		}
 		if allStr {
 			set := make(map[string]struct{}, len(e.inList))
@@ -682,8 +1421,9 @@ func evalColumnarFastFilterMask(
 	}
 
 	// Build per-predicate dictionary match LUTs once per part (O(dict_size) instead of O(rows)).
-	// Track estimated selectivity (0..100, lower = more selective) to pick the
-	// tightest leading predicate when multiple predicates are active.
+	// Score every active predicate by selectivity and sort active stably so
+	// high-selectivity predicates (non-zero int equalities, tight dict LUTs)
+	// prune rows before low-selectivity flags, IN lists, and ranges.
 	var lutsStack [16][]uint8
 	var luts [][]uint8
 	if len(preds) <= len(lutsStack) {
@@ -691,20 +1431,27 @@ func evalColumnarFastFilterMask(
 	} else {
 		luts = make([][]uint8, len(preds))
 	}
-	bestActivePos := 0
-	bestScore := 101
+	var scoresStack [16]int
+	var scores []int
+	if len(active) <= len(scoresStack) {
+		scores = scoresStack[:len(active)]
+	} else {
+		scores = make([]int, len(active))
+	}
+	var pooledLUTsStack [8][]uint8
+	pooledLUTs := pooledLUTsStack[:0]
+	defer func() {
+		for _, b := range pooledLUTs {
+			releaseColumnarLUT(b)
+		}
+	}()
 	usedScratch := false
 	for pos, i := range active {
 		p := &preds[i]
-		score := 50
 		if isDictPredKind(p.kind) {
 			col := &batch.Columns[p.slotIdx]
 			if isLightDictEmptyPred(col, p) {
-				if p.kind == colPredDictEq {
-					score = 5
-				} else {
-					score = 90
-				}
+				scores[pos] = columnarPredSelectivityScore(p, 0, 0, true)
 			} else {
 				dictLen := dictColumnLen(col)
 				if dictLen == 0 {
@@ -713,14 +1460,16 @@ func evalColumnarFastFilterMask(
 				var lut []uint8
 				if !usedScratch && lutScratch != nil {
 					if cap(*lutScratch) < dictLen {
-						*lutScratch = make([]uint8, dictLen)
+						releaseColumnarLUT(*lutScratch)
+						*lutScratch = acquireColumnarLUT(dictLen, 0)
 					} else {
 						*lutScratch = (*lutScratch)[:dictLen]
 					}
 					lut = *lutScratch
 					usedScratch = true
 				} else {
-					lut = make([]uint8, dictLen)
+					lut = acquireColumnarLUT(dictLen, 0)
+					pooledLUTs = append(pooledLUTs, lut)
 				}
 				hits := buildDictPredLUT(col, p, lut)
 				if hits == 0 {
@@ -730,38 +1479,17 @@ func evalColumnarFastFilterMask(
 					return dstRows[:0], true
 				}
 				luts[i] = lut
-				score = (hits * 100) / dictLen
+				scores[pos] = columnarPredSelectivityScore(p, hits, dictLen, false)
 			}
 		} else {
-			switch p.kind {
-			case colPredIntEq:
-				score = 1
-			case colPredIntIn:
-				if p.negated {
-					score = 85
-				} else {
-					score = 5
-				}
-			case colPredIsNull:
-				if columnarColumnHasNoNulls(&batch.Columns[p.slotIdx], n) {
-					return dstRows[:0], true
-				}
-				score = 10
-			case colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte:
-				score = 30
-			case colPredIntNeq:
-				score = 90
-			case colPredIsNotNull:
-				score = 95
+			if p.kind == colPredIsNull && columnarColumnHasNoNulls(&batch.Columns[p.slotIdx], n) {
+				return dstRows[:0], true
 			}
-		}
-		if score < bestScore {
-			bestScore = score
-			bestActivePos = pos
+			scores[pos] = columnarPredSelectivityScore(p, 0, 0, false)
 		}
 	}
-	if bestActivePos != 0 {
-		active[0], active[bestActivePos] = active[bestActivePos], active[0]
+	if len(active) > 1 {
+		sortColumnarPredOrder(active, scores)
 	}
 
 	out := dstRows[:0]
@@ -913,25 +1641,7 @@ func evalColumnarFastFilterMask(
 			}
 		}
 	case colPredIntIn:
-		set, neg, vals := p0.intSet, p0.negated, col0.Int64s
-		if !nullable0 && vis == nil {
-			for r, x := range vals {
-				_, ok := set[x]
-				if ok != neg {
-					out = append(out, r)
-				}
-			}
-		} else {
-			for r, x := range vals {
-				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
-					continue
-				}
-				_, ok := set[x]
-				if ok != neg {
-					out = append(out, r)
-				}
-			}
-		}
+		out = evalIntInPredFirstRange(col0.Int64s, col0, p0, vis, nullable0, 0, n, out)
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		lut := luts[p0Idx]
 		if lut == nil && isLightDictEmptyPred(col0, p0) {
@@ -1044,17 +1754,7 @@ func evalColumnarFastFilterMask(
 				}
 			}
 		case colPredIntIn:
-			set, neg, vals := p.intSet, p.negated, col.Int64s
-			for _, r := range out {
-				if nullable && columnarRowIsNullOrMissing(col, r) {
-					continue
-				}
-				_, ok := set[vals[r]]
-				if ok != neg {
-					out[w] = r
-					w++
-				}
-			}
+			w = evalIntInPredRefine(col.Int64s, col, p, nullable, out)
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			lut := luts[pi]
 			if lut == nil && isLightDictEmptyPred(col, p) {

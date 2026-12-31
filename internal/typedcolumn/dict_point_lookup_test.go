@@ -722,4 +722,39 @@ func TestRawDictionaryColumnBlock_DecodeFlatDictionary(t *testing.T) {
 	if _, _, err := badRB.DecodeFlatDictionary(true, true); err == nil {
 		t.Fatalf("expected non-ascending dense block to fail DecodeFlatDictionary(true, true)")
 	}
+
+	// Out-of-order raw block: values are strictly ascending by code, but stored
+	// in reverse code order. Verify EstimatedFlatBytes accounts for peak
+	// reordering overhead (staging arena + []string + seen bitmap + final flat)
+	// and DecodeFlatDictionary reorders cleanly into code order.
+	rawVals := []string{"alpha", "beta", "gamma", "omega"}
+	var outOfOrderRaw columnPartImageEncoder
+	var rawStrBytes int64
+	for code := len(rawVals) - 1; code >= 0; code-- {
+		outOfOrderRaw.i64(int64(code))
+		outOfOrderRaw.str(rawVals[code])
+		rawStrBytes += int64(len(rawVals[code]))
+	}
+	rawRB := &RawDictionaryColumnBlock{
+		Name:    "u",
+		Entries: len(rawVals),
+		Format:  RawDictBlockIndexedRaw,
+		Data:    outOfOrderRaw.bytes(),
+	}
+	minPeak := 2*rawStrBytes + int64(len(rawVals)+1)*4 + int64(len(rawVals))*17
+	if est := rawRB.EstimatedFlatBytes(); est < minPeak {
+		t.Fatalf("raw EstimatedFlatBytes=%d < conservative peak=%d", est, minPeak)
+	}
+	rawFlat, _, err := rawRB.DecodeFlatDictionary(true, true)
+	if err != nil {
+		t.Fatalf("out-of-order raw DecodeFlatDictionary: %v", err)
+	}
+	if rawFlat.Len() != len(rawVals) || !rawFlat.StrictlyAscending {
+		t.Fatalf("unexpected raw flat: len=%d strict=%v", rawFlat.Len(), rawFlat.StrictlyAscending)
+	}
+	for i, want := range rawVals {
+		if got := string(rawFlat.Arena[rawFlat.Offsets[i]:rawFlat.Offsets[i+1]]); got != want {
+			t.Fatalf("raw flat[%d]=%q want %q", i, got, want)
+		}
+	}
 }

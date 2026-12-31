@@ -1558,7 +1558,12 @@ func (b *RawDictionaryColumnBlock) EstimatedFlatBytes() int64 {
 		if strBytes < 0 {
 			return 0
 		}
-		return strBytes + offsetsBytes
+		// Raw blocks may store entries out of code order, in which case
+		// decodeIndexedRawColumnBlockForMode holds a staging arena, []string
+		// headers (16B/entry), and a seen bitmap (1B/entry) concurrently with
+		// the final flat arena and offsets.
+		stagingBytes := strBytes + int64(b.Entries)*17
+		return strBytes + offsetsBytes + stagingBytes
 	default:
 		return 0
 	}

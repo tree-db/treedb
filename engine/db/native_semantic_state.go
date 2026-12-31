@@ -472,6 +472,23 @@ type NativeConcurrentPointRebaseIntoCombinable interface {
 	RebaseWavePointConcurrentInto(dst []byte, incarnation uint64, key, workingDoc []byte) (newDoc []byte, changed bool, err error)
 }
 
+// NativeIndexedPointRebaseCombinable is an optional extension that allows the
+// flat combiner to receive each rebasable key's pre-resolved entry index during
+// inspection and invoke concurrent point rebasing directly by index in O(1),
+// avoiding repeated binary searches on hot keys inside sharded Step A.
+//
+// RebaseWavePointByIndexInto must obey the same dst contract as
+// NativeConcurrentPointRebaseIntoCombinable:
+//   - dst may be nil (e.g. for oversized documents).
+//   - dst must not be retained or relied upon when changed == false or err != nil.
+//   - When reusing dst, implementations must write starting at dst[:0] and
+//     return the resulting subslice; otherwise return a distinct slice.
+//   - Returned documents must not alias or mutate workingDoc.
+type NativeIndexedPointRebaseCombinable interface {
+	InspectNativePointRebaseIndexed(latest NativeSemanticState, visit func(incarnation uint64, key, stagedDoc []byte, entryIdx int32) bool) bool
+	RebaseWavePointByIndexInto(dst []byte, entryIdx int32, workingDoc []byte) (newDoc []byte, changed bool, err error)
+}
+
 // NativeConditionalTxn borrows the opening cut of the existing P1 transaction.
 // CommitNative and Close end that original transaction and its opening lifetime.
 type NativeConditionalTxn interface {

@@ -2408,58 +2408,204 @@ func (c *leafRefRewriteCtx) noteSourceLeafMoved(ptr page.LeafLogPtr) error {
 // oldRoot. It performs zero outer-leaf reads/decompressions and fails closed
 // (exact=false) if the net pointer count exceeds maxNetPtrs.
 const (
-	diffOuterLeafPtrCountsMinPrealloc   = 64
-	diffOuterLeafPtrCountsMaxPrealloc   = 65536
-	diffOuterLeafPtrCountsMaxPooledLen  = 65536
-	diffOuterLeafPtrPageSetMaxPooledLen = 16384
+	diffOuterLeafPtrCountsMinPrealloc      = 64
+	diffOuterLeafPtrCountsMaxPooledLen     = 65536
+	diffOuterLeafPtrCountsMaxMaps          = 16
+	diffOuterLeafPtrCountsMaxTotalEntries  = 131072
+	diffOuterLeafPtrPageSetMinPrealloc     = 32
+	diffOuterLeafPtrPageSetMaxPooledLen    = 16384
+	diffOuterLeafPtrPageSetMaxMaps         = 64
+	diffOuterLeafPtrPageSetMaxTotalEntries = 131072
+	diffOuterLeafPtrUnderuseMinHighWater   = 1024
+	diffOuterLeafPtrUnderuseStreak         = 4
 )
 
-var (
-	diffOuterLeafPtrCountsPool  sync.Pool
-	diffOuterLeafPtrPageSetPool sync.Pool
-)
+type diffOuterLeafPtrCountsPoolEntry struct {
+	m            map[page.LeafLogPtr]int
+	highWater    int
+	underuseRuns int
+}
 
-func acquireDiffOuterLeafPtrCounts(hint int) map[page.LeafLogPtr]int {
-	if v := diffOuterLeafPtrCountsPool.Get(); v != nil {
-		return v.(map[page.LeafLogPtr]int)
+type diffOuterLeafPtrCountsFreelist struct {
+	mu           sync.Mutex
+	items        []diffOuterLeafPtrCountsPoolEntry
+	totalEntries int
+}
+
+func (p *diffOuterLeafPtrCountsFreelist) acquire(hint int) (map[page.LeafLogPtr]int, int, int) {
+	if hint > diffOuterLeafPtrCountsMaxPooledLen {
+		return make(map[page.LeafLogPtr]int, hint), hint, 0
 	}
+	p.mu.Lock()
+	if n := len(p.items); n > 0 {
+		idx := n - 1
+		item := p.items[idx]
+		p.items[idx] = diffOuterLeafPtrCountsPoolEntry{}
+		p.items = p.items[:idx]
+		p.totalEntries -= item.highWater
+		if p.totalEntries < 0 {
+			p.totalEntries = 0
+		}
+		p.mu.Unlock()
+		return item.m, item.highWater, item.underuseRuns
+	}
+	p.mu.Unlock()
 	if hint < diffOuterLeafPtrCountsMinPrealloc {
 		hint = diffOuterLeafPtrCountsMinPrealloc
 	}
-	if hint > diffOuterLeafPtrCountsMaxPrealloc {
-		hint = diffOuterLeafPtrCountsMaxPrealloc
-	}
-	return make(map[page.LeafLogPtr]int, hint)
+	return make(map[page.LeafLogPtr]int, hint), hint, 0
 }
 
-func releaseDiffOuterLeafPtrCounts(m map[page.LeafLogPtr]int) {
-	if m == nil || len(m) > diffOuterLeafPtrCountsMaxPooledLen {
-		return
+func (p *diffOuterLeafPtrCountsFreelist) release(m map[page.LeafLogPtr]int, highWater, usedPeak, underuseRuns int) bool {
+	peak := max(usedPeak, len(m))
+	hw := max(highWater, peak)
+	if m == nil || hw <= 0 || hw > diffOuterLeafPtrCountsMaxPooledLen {
+		return false
+	}
+	if hw >= diffOuterLeafPtrUnderuseMinHighWater && peak*4 < hw {
+		underuseRuns++
+		if underuseRuns >= diffOuterLeafPtrUnderuseStreak {
+			return false
+		}
+	} else {
+		underuseRuns = 0
 	}
 	clear(m)
-	diffOuterLeafPtrCountsPool.Put(m)
+	p.mu.Lock()
+	evict := 0
+	for evict < len(p.items) && (len(p.items)-evict >= diffOuterLeafPtrCountsMaxMaps || p.totalEntries+hw > diffOuterLeafPtrCountsMaxTotalEntries) {
+		p.totalEntries -= p.items[evict].highWater
+		evict++
+	}
+	if p.totalEntries < 0 {
+		p.totalEntries = 0
+	}
+	if evict > 0 {
+		n := copy(p.items, p.items[evict:])
+		clear(p.items[n:])
+		p.items = p.items[:n]
+	}
+	p.items = append(p.items, diffOuterLeafPtrCountsPoolEntry{
+		m:            m,
+		highWater:    hw,
+		underuseRuns: underuseRuns,
+	})
+	p.totalEntries += hw
+	p.mu.Unlock()
+	return true
 }
 
-func acquireDiffOuterLeafPtrPageSet(hint int) map[uint64]struct{} {
-	if v := diffOuterLeafPtrPageSetPool.Get(); v != nil {
-		return v.(map[uint64]struct{})
-	}
-	if hint < 32 {
-		hint = 32
-	}
+func (p *diffOuterLeafPtrCountsFreelist) drain() {
+	p.mu.Lock()
+	clear(p.items)
+	p.items = p.items[:0]
+	p.totalEntries = 0
+	p.mu.Unlock()
+}
+
+func (p *diffOuterLeafPtrCountsFreelist) stats() (count, totalEntries int) {
+	p.mu.Lock()
+	count = len(p.items)
+	totalEntries = p.totalEntries
+	p.mu.Unlock()
+	return count, totalEntries
+}
+
+type diffOuterLeafPtrPageSetPoolEntry struct {
+	m            map[uint64]struct{}
+	highWater    int
+	underuseRuns int
+}
+
+type diffOuterLeafPtrPageSetFreelist struct {
+	mu           sync.Mutex
+	items        []diffOuterLeafPtrPageSetPoolEntry
+	totalEntries int
+}
+
+func (p *diffOuterLeafPtrPageSetFreelist) acquire(hint int) (map[uint64]struct{}, int, int) {
 	if hint > diffOuterLeafPtrPageSetMaxPooledLen {
-		hint = diffOuterLeafPtrPageSetMaxPooledLen
+		return make(map[uint64]struct{}, hint), hint, 0
 	}
-	return make(map[uint64]struct{}, hint)
+	p.mu.Lock()
+	if n := len(p.items); n > 0 {
+		idx := n - 1
+		item := p.items[idx]
+		p.items[idx] = diffOuterLeafPtrPageSetPoolEntry{}
+		p.items = p.items[:idx]
+		p.totalEntries -= item.highWater
+		if p.totalEntries < 0 {
+			p.totalEntries = 0
+		}
+		p.mu.Unlock()
+		return item.m, item.highWater, item.underuseRuns
+	}
+	p.mu.Unlock()
+	if hint < diffOuterLeafPtrPageSetMinPrealloc {
+		hint = diffOuterLeafPtrPageSetMinPrealloc
+	}
+	return make(map[uint64]struct{}, hint), hint, 0
 }
 
-func releaseDiffOuterLeafPtrPageSet(m map[uint64]struct{}) {
-	if m == nil || len(m) > diffOuterLeafPtrPageSetMaxPooledLen {
-		return
+func (p *diffOuterLeafPtrPageSetFreelist) release(m map[uint64]struct{}, highWater, usedPeak, underuseRuns int) bool {
+	peak := max(usedPeak, len(m))
+	hw := max(highWater, peak)
+	if m == nil || hw <= 0 || hw > diffOuterLeafPtrPageSetMaxPooledLen {
+		return false
+	}
+	if hw >= diffOuterLeafPtrUnderuseMinHighWater && peak*4 < hw {
+		underuseRuns++
+		if underuseRuns >= diffOuterLeafPtrUnderuseStreak {
+			return false
+		}
+	} else {
+		underuseRuns = 0
 	}
 	clear(m)
-	diffOuterLeafPtrPageSetPool.Put(m)
+	p.mu.Lock()
+	evict := 0
+	for evict < len(p.items) && (len(p.items)-evict >= diffOuterLeafPtrPageSetMaxMaps || p.totalEntries+hw > diffOuterLeafPtrPageSetMaxTotalEntries) {
+		p.totalEntries -= p.items[evict].highWater
+		evict++
+	}
+	if p.totalEntries < 0 {
+		p.totalEntries = 0
+	}
+	if evict > 0 {
+		n := copy(p.items, p.items[evict:])
+		clear(p.items[n:])
+		p.items = p.items[:n]
+	}
+	p.items = append(p.items, diffOuterLeafPtrPageSetPoolEntry{
+		m:            m,
+		highWater:    hw,
+		underuseRuns: underuseRuns,
+	})
+	p.totalEntries += hw
+	p.mu.Unlock()
+	return true
 }
+
+func (p *diffOuterLeafPtrPageSetFreelist) drain() {
+	p.mu.Lock()
+	clear(p.items)
+	p.items = p.items[:0]
+	p.totalEntries = 0
+	p.mu.Unlock()
+}
+
+func (p *diffOuterLeafPtrPageSetFreelist) stats() (count, totalEntries int) {
+	p.mu.Lock()
+	count = len(p.items)
+	totalEntries = p.totalEntries
+	p.mu.Unlock()
+	return count, totalEntries
+}
+
+var (
+	diffOuterLeafPtrCountsPool  diffOuterLeafPtrCountsFreelist
+	diffOuterLeafPtrPageSetPool diffOuterLeafPtrPageSetFreelist
+)
 
 func diffOuterLeafPtrsForPackRoots(
 	p *pager.Pager,
@@ -2471,7 +2617,10 @@ func diffOuterLeafPtrsForPackRoots(
 	if p == nil {
 		return nil, nil, false, errors.New("vlog-rewrite: nil pager during pack leaf-ptr diff")
 	}
-	allocSet := make(map[uint64]struct{}, len(allocatedPages)+len(allocatedPrimaryRoots))
+	allocSet, allocSetHW, allocSetUnderuse := diffOuterLeafPtrPageSetPool.acquire(len(allocatedPages) + len(allocatedPrimaryRoots))
+	defer func() {
+		diffOuterLeafPtrPageSetPool.release(allocSet, allocSetHW, len(allocSet), allocSetUnderuse)
+	}()
 	for _, pid := range allocatedPages {
 		if pid != 0 {
 			allocSet[pid] = struct{}{}
@@ -2486,29 +2635,40 @@ func diffOuterLeafPtrsForPackRoots(
 	if countsHint < diffOuterLeafPtrCountsMinPrealloc {
 		countsHint = diffOuterLeafPtrCountsMinPrealloc
 	}
-	if countsHint > diffOuterLeafPtrCountsMaxPrealloc {
-		countsHint = diffOuterLeafPtrCountsMaxPrealloc
-	}
-	counts := acquireDiffOuterLeafPtrCounts(countsHint)
-	defer releaseDiffOuterLeafPtrCounts(counts)
-
-	var keptBoundaries map[uint64]struct{}
-	var visitedNew map[uint64]struct{}
-	var visitedOld map[uint64]struct{}
+	counts, countsHW, countsUnderuse := diffOuterLeafPtrCountsPool.acquire(countsHint)
 	defer func() {
-		releaseDiffOuterLeafPtrPageSet(keptBoundaries)
-		releaseDiffOuterLeafPtrPageSet(visitedNew)
-		releaseDiffOuterLeafPtrPageSet(visitedOld)
+		diffOuterLeafPtrCountsPool.release(counts, countsHW, len(counts), countsUnderuse)
 	}()
-	resetPageSet := func(m map[uint64]struct{}) map[uint64]struct{} {
-		if m == nil {
-			return nil
+
+	type trackedPageSet struct {
+		m        map[uint64]struct{}
+		hw       int
+		usedPeak int
+		underuse int
+	}
+	var keptBoundaries trackedPageSet
+	var visitedNew trackedPageSet
+	var visitedOld trackedPageSet
+	defer func() {
+		diffOuterLeafPtrPageSetPool.release(keptBoundaries.m, keptBoundaries.hw, max(keptBoundaries.usedPeak, len(keptBoundaries.m)), keptBoundaries.underuse)
+		diffOuterLeafPtrPageSetPool.release(visitedNew.m, visitedNew.hw, max(visitedNew.usedPeak, len(visitedNew.m)), visitedNew.underuse)
+		diffOuterLeafPtrPageSetPool.release(visitedOld.m, visitedOld.hw, max(visitedOld.usedPeak, len(visitedOld.m)), visitedOld.underuse)
+	}()
+	resetPageSet := func(ps *trackedPageSet, hint int) {
+		if ps.m != nil {
+			n := len(ps.m)
+			if n > ps.usedPeak {
+				ps.usedPeak = n
+			}
+			if n > diffOuterLeafPtrPageSetMaxPooledLen || ps.hw > diffOuterLeafPtrPageSetMaxPooledLen {
+				*ps = trackedPageSet{}
+			} else {
+				clear(ps.m)
+				return
+			}
 		}
-		if len(m) > diffOuterLeafPtrPageSetMaxPooledLen {
-			return nil
-		}
-		clear(m)
-		return m
+		ps.m, ps.hw, ps.underuse = diffOuterLeafPtrPageSetPool.acquire(hint)
+		ps.usedPeak = 0
 	}
 
 	var walkNew func(pageID uint64) error
@@ -2517,13 +2677,13 @@ func diffOuterLeafPtrsForPackRoots(
 			return nil
 		}
 		if _, isNew := allocSet[pageID]; !isNew {
-			keptBoundaries[pageID] = struct{}{}
+			keptBoundaries.m[pageID] = struct{}{}
 			return nil
 		}
-		if _, seen := visitedNew[pageID]; seen {
+		if _, seen := visitedNew.m[pageID]; seen {
 			return nil
 		}
-		visitedNew[pageID] = struct{}{}
+		visitedNew.m[pageID] = struct{}{}
 		data, getErr := p.Get(pageID)
 		if getErr != nil {
 			return getErr
@@ -2557,7 +2717,7 @@ func diffOuterLeafPtrsForPackRoots(
 				if component.Operand.Ref.Kind != page.ChildRefPage {
 					return node.ErrPrimaryDirectory
 				}
-				keptBoundaries[component.Operand.Ref.Page] = struct{}{}
+				keptBoundaries.m[component.Operand.Ref.Page] = struct{}{}
 			}
 			return nil
 		case page.PageTypeInternal:
@@ -2620,13 +2780,13 @@ func diffOuterLeafPtrsForPackRoots(
 		if pageID == 0 {
 			return nil
 		}
-		if _, kept := keptBoundaries[pageID]; kept {
+		if _, kept := keptBoundaries.m[pageID]; kept {
 			return nil
 		}
-		if _, seen := visitedOld[pageID]; seen {
+		if _, seen := visitedOld.m[pageID]; seen {
 			return nil
 		}
-		visitedOld[pageID] = struct{}{}
+		visitedOld.m[pageID] = struct{}{}
 		data, getErr := p.Get(pageID)
 		if getErr != nil {
 			return getErr
@@ -2705,7 +2865,10 @@ func diffOuterLeafPtrsForPackRoots(
 		}
 	}
 
-	seenOldRoots := make(map[uint64]struct{}, len(pairs))
+	seenOldRoots, seenOldRootsHW, seenOldRootsUnderuse := diffOuterLeafPtrPageSetPool.acquire(len(pairs))
+	defer func() {
+		diffOuterLeafPtrPageSetPool.release(seenOldRoots, seenOldRootsHW, len(seenOldRoots), seenOldRootsUnderuse)
+	}()
 	for _, pair := range pairs {
 		oldRoot, newRoot := pair[0], pair[1]
 		if oldRoot == newRoot {
@@ -2720,22 +2883,13 @@ func diffOuterLeafPtrsForPackRoots(
 			}
 			seenOldRoots[oldRoot] = struct{}{}
 		}
-		keptBoundaries = resetPageSet(keptBoundaries)
-		if keptBoundaries == nil {
-			keptBoundaries = acquireDiffOuterLeafPtrPageSet(32)
-		}
-		visitedNew = resetPageSet(visitedNew)
-		if visitedNew == nil {
-			visitedNew = acquireDiffOuterLeafPtrPageSet(32)
-		}
+		resetPageSet(&keptBoundaries, 32)
+		resetPageSet(&visitedNew, 32)
 		if err := walkNew(newRoot); err != nil {
 			return nil, nil, false, err
 		}
 
-		visitedOld = resetPageSet(visitedOld)
-		if visitedOld == nil {
-			visitedOld = acquireDiffOuterLeafPtrPageSet(len(visitedNew) + 8)
-		}
+		resetPageSet(&visitedOld, len(visitedNew.m)+8)
 		if err := walkOld(oldRoot); err != nil {
 			return nil, nil, false, err
 		}

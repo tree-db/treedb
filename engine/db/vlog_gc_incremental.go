@@ -1141,6 +1141,15 @@ func (db *DB) initValueLogRefTracker() error {
 	if loaded {
 		return nil
 	}
+	if db.hasRemoteValueLogSegments() {
+		// Remote-mounted segments (hybrid snapshots) are immutable and fetched
+		// over object storage; avoid an eager full-tree reachability scan on
+		// Open() just to populate the optional local ref-count cache. Every
+		// consumer (commit deltas, sealed-debt stats, durable-root capture, and
+		// ValueLogGC) already handles an uninitialized tracker safely and will
+		// populate it lazily only if a full reachability scan is actually needed.
+		return nil
+	}
 	restoreLeafPageReadCache := db.disableLeafPageReadCacheForMaintenance()
 	counts, commitSeq, incarnation, err := db.scanValueLogRefCountsOwned(context.Background())
 	restoreLeafPageReadCache()
@@ -1219,6 +1228,23 @@ func (db *DB) hasOrdinaryValueLogFiles() bool {
 	defer db.valueLogManager.Release(set)
 	for id, file := range set.Files {
 		if file != nil && !db.isLeafLogValueFile(id, file) {
+			return true
+		}
+	}
+	return false
+}
+
+func (db *DB) hasRemoteValueLogSegments() bool {
+	if db == nil || db.valueLogManager == nil {
+		return false
+	}
+	set := db.valueLogManager.CurrentSetNoRefresh()
+	if set == nil {
+		return false
+	}
+	defer db.valueLogManager.Release(set)
+	for _, file := range set.Files {
+		if file != nil && file.IsRemote() {
 			return true
 		}
 	}

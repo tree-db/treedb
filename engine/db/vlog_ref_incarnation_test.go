@@ -1,11 +1,14 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -356,5 +359,122 @@ func TestGhostGenerationActualCloseFailureRetainsOriginalDBReceipt(t *testing.T)
 	}
 	if err = d.Close(); !errors.Is(err, &original.closeFailure) || !errors.Is(err, &successor.closeFailure) {
 		t.Fatalf("repeated terminal Close lost first receipts: %v", err)
+	}
+}
+
+func TestInitValueLogRefTrackerDefersScanWithRemoteSegments(t *testing.T) {
+	database, leafLog, opts := openLeafLogLaneGCTestDB(t, 64<<10)
+	metaPath := filepath.Join(opts.Dir, valueLogRefCountsFileName)
+
+	batch := database.NewBatch()
+	for i := 0; i < 64; i++ {
+		key := fmt.Sprintf("a%03d", i)
+		val := fmt.Sprintf("val-%03d-%s", i, bytes.Repeat([]byte("x"), 96))
+		if err := batch.Set([]byte(key), []byte(val)); err != nil {
+			t.Fatalf("batch.Set: %v", err)
+		}
+	}
+	if err := errors.Join(batch.WriteSync(), batch.Close()); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeLeafLogLaneGCTestDB(t, database, leafLog)
+
+	// Move every leaf_vlog and value_vlog segment to immutable remote backing
+	// and remove vlog_ref_counts.meta to simulate a cold hybrid snapshot mount.
+	var remoteSegs []RemoteValueLogSegment
+	remotePaths := make(map[string]struct{})
+	for _, sub := range []string{"leaf_vlog", "value_vlog"} {
+		subDir := filepath.Join(opts.Dir, sub)
+		entries, err := os.ReadDir(subDir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			t.Fatalf("ReadDir(%s): %v", subDir, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".log" {
+				continue
+			}
+			fullPath := filepath.Join(subDir, entry.Name())
+			raw, err := os.ReadFile(fullPath)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", fullPath, err)
+			}
+			if err := os.Remove(fullPath); err != nil {
+				t.Fatalf("Remove(%s): %v", fullPath, err)
+			}
+			relPath := sub + "/" + entry.Name()
+			remotePaths[relPath] = struct{}{}
+			remoteSegs = append(remoteSegs, RemoteValueLogSegment{
+				Path:   relPath,
+				Size:   int64(len(raw)),
+				Reader: bytes.NewReader(raw),
+			})
+		}
+	}
+	if len(remoteSegs) == 0 {
+		t.Fatal("expected at least one segment to mount remotely")
+	}
+	if err := os.Remove(metaPath); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove %s: %v", valueLogRefCountsFileName, err)
+	}
+	if err := RebindDurableRootSnapshotLayoutWithRemotePathsV1(context.Background(), opts.Dir, "", remotePaths); err != nil {
+		t.Fatalf("RebindDurableRootSnapshotLayoutWithRemotePathsV1: %v", err)
+	}
+
+	openHybrid := func() (*DB, int) {
+		reopenOpts := opts
+		reopenOpts.ValueLog.RemoteSegments = remoteSegs
+		reopenOpts.ValueLog.AllowHybridRemoteReadWrite = true
+		var scans int
+		restoreScanHook := registerScanValueLogRefCountsHook(func() { scans++ })
+		reopened, err := Open(reopenOpts)
+		restoreScanHook()
+		if err != nil {
+			t.Fatalf("hybrid Open: %v", err)
+		}
+		return reopened, scans
+	}
+
+	// 1. Cold hybrid open skips eager full-tree scan and leaves tracker invalid.
+	reopened, scans := openHybrid()
+	if scans != 0 {
+		_ = reopened.Close()
+		t.Fatalf("cold hybrid Open ran %d ref-count scans, want 0", scans)
+	}
+	reopened.valueLogRefTracker.mu.RLock()
+	validAfterColdOpen := reopened.valueLogRefTracker.valid
+	reopened.valueLogRefTracker.mu.RUnlock()
+	if validAfterColdOpen {
+		_ = reopened.Close()
+		t.Fatal("expected valueLogRefTracker to stay uninitialized after deferred cold hybrid Open")
+	}
+
+	// 2. Cold reads and ValueLogGC still work cleanly; GC populates and persists
+	// the local cache when ordinary segments are present.
+	got, err := reopened.Get([]byte("a000"))
+	if err != nil || !bytes.HasPrefix(got, []byte("val-000-")) {
+		_ = reopened.Close()
+		t.Fatalf("Get(a000) after cold hybrid open: err=%v got=%q", err, got)
+	}
+	if _, err := reopened.ValueLogGC(context.Background(), ValueLogGCOptions{}); err != nil {
+		_ = reopened.Close()
+		t.Fatalf("ValueLogGC on hybrid DB: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close(hybrid #1): %v", err)
+	}
+
+	// 3. Reopening the same local dir still runs 0 startup scans (loads local
+	// vlog_ref_counts.meta when persisted, or keeps deferral otherwise).
+	reopened2, scans2 := openHybrid()
+	defer func() { _ = reopened2.Close() }()
+	if scans2 != 0 {
+		t.Fatalf("hybrid reopen ran %d ref-count scans, want 0", scans2)
+	}
+	got2, err := reopened2.Get([]byte("a063"))
+	if err != nil || !bytes.HasPrefix(got2, []byte("val-063-")) {
+		t.Fatalf("Get(a063) after hybrid reopen: err=%v got=%q", err, got2)
 	}
 }

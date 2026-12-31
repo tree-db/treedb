@@ -787,6 +787,7 @@ func TestNativeWaveSameKeyRebase_BatchAttemptReleaseAndCleanup(t *testing.T) {
 	var groupsDelta, coalescedDelta uint64
 	for attempt := 0; attempt < 5; attempt++ {
 		var commitFnRan [workers]atomic.Bool
+		var txReleases, txCleanups [workers]atomic.Int64
 		txns := make([]*Transaction, workers)
 		for i := 0; i < workers; i++ {
 			txIdx := i
@@ -803,8 +804,14 @@ func TestNativeWaveSameKeyRebase_BatchAttemptReleaseAndCleanup(t *testing.T) {
 				ids,
 				applyFn,
 				commitFn,
-				func() { releaseCount.Add(1) },
-				func() { cleanupCount.Add(1) },
+				func() {
+					txReleases[txIdx].Add(1)
+					releaseCount.Add(1)
+				},
+				func() {
+					txCleanups[txIdx].Add(1)
+					cleanupCount.Add(1)
+				},
 			); err != nil {
 				_ = tx.Abort()
 				t.Fatalf("attempt %d stage batch tx %d: %v", attempt, i, err)
@@ -834,16 +841,16 @@ func TestNativeWaveSameKeyRebase_BatchAttemptReleaseAndCleanup(t *testing.T) {
 		if got := mustGetRebaseBalance(t, col, "acct-1"); got != initialBal+totalWorkers {
 			t.Fatalf("attempt %d acct-1 balance=%d, want %d", attempt, got, initialBal+totalWorkers)
 		}
-		for i := range commitFnRan {
+		for i := 0; i < workers; i++ {
+			if txCleanups[i].Load() < 1 {
+				t.Fatalf("attempt %d tx %d cleanupCount=%d, want >= 1", attempt, i, txCleanups[i].Load())
+			}
 			if commitFnRan[i].Load() {
 				commitFnTxTotal++
+				if txReleases[i].Load() < 1 {
+					t.Fatalf("attempt %d tx %d releaseCount=%d after commitFn ran, want >= 1", attempt, i, txReleases[i].Load())
+				}
 			}
-		}
-		if releaseCount.Load() < commitFnTxTotal {
-			t.Fatalf("attempt %d releaseCount=%d, want >= commitFnTxTotal=%d", attempt, releaseCount.Load(), commitFnTxTotal)
-		}
-		if cleanupCount.Load() < totalWorkers {
-			t.Fatalf("attempt %d cleanupCount=%d, want >= %d", attempt, cleanupCount.Load(), totalWorkers)
 		}
 		after := pubDB.Stats()
 		groupsDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups

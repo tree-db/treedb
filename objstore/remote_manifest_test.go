@@ -21,9 +21,14 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/engine/db"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/rangehttp"
 	"treedb.dev/internal/remotereader"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/readonly/remote"
 )
 
@@ -12141,11 +12146,61 @@ func TestOpenHybridSnapshot_CollectionsSystemLeafVlogWriteCloseSkipsUntouchedRem
 		t.Fatalf("NewStandaloneLeafPageLog(1): %v", err)
 	}
 	be1.SetLeafPageLog(colLeafLog1)
+	// Write a dedicated value_vlog segment referenced by the collection roots
+	// so collection outer leaves carry FlagPointer entries
+	// (!ptr.HasKnownNoValuePtrs()) and exercise lazy collection completion +
+	// shouldSkipRemoteOuterLeaf rather than the KnownNoValuePtrs fast path.
+	colValDir := filepath.Join(srcDir, "value_vlog")
+	if err := os.MkdirAll(colValDir, 0o755); err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("MkdirAll(value_vlog): %v", err)
+	}
+	colValFileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("EncodeFileID(0,1): %v", err)
+	}
+	colValPath := filepath.Join(colValDir, "value-l0-000001.log")
+	colValWriter, err := valuelog.NewWriter(colValPath, colValFileID)
+	if err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("valuelog.NewWriter: %v", err)
+	}
+	colValPtrs := make([]page.ValuePtr, 0, 16)
+	for i := 0; i < 16; i++ {
+		ptr, err := colValWriter.Append(0, nil, 900_000+uint64(i), coldVal)
+		if err != nil {
+			_ = colValWriter.Close()
+			_ = be1.Close()
+			_ = colLeafLog1.Close()
+			t.Fatalf("colValWriter.Append(%d): %v", i, err)
+		}
+		colValPtrs = append(colValPtrs, ptr)
+	}
+	if err := colValWriter.Close(); err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("colValWriter.Close: %v", err)
+	}
+	if err := be1.RegisterValueLogSegment(colValPath, colValFileID); err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("RegisterValueLogSegment: %v", err)
+	}
+	if err := be1.RefreshValueLogSet(); err != nil {
+		_ = be1.Close()
+		_ = colLeafLog1.Close()
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	colRootIDs := make([]uint64, 0, 2)
 	colOps := make([]db.SystemKVOp, 0, 2)
 	for c := 0; c < 2; c++ {
 		mt := memtable.NewWithCapacity(0)
 		for i := 0; i < 128; i++ {
-			mt.Set([]byte(fmt.Sprintf("c%02d/row/%06d", c, i)), coldVal)
+			mt.SetEntry([]byte(fmt.Sprintf("c%02d/row/%06d", c, i)), nil, colValPtrs[i%len(colValPtrs)], node.FlagPointer)
 		}
 		mt.Freeze()
 		colRoot, err := be1.PublishOrderedRootIterator(0, mt.NewIterator(nil, nil))
@@ -12154,6 +12209,7 @@ func TestOpenHybridSnapshot_CollectionsSystemLeafVlogWriteCloseSkipsUntouchedRem
 			_ = colLeafLog1.Close()
 			t.Fatalf("PublishOrderedRootIterator(%d): %v", c, err)
 		}
+		colRootIDs = append(colRootIDs, colRoot)
 		var rootBuf [8]byte
 		rootBuf[0] = byte(colRoot >> 56)
 		rootBuf[1] = byte(colRoot >> 48)
@@ -12205,6 +12261,28 @@ func TestOpenHybridSnapshot_CollectionsSystemLeafVlogWriteCloseSkipsUntouchedRem
 	}
 	if err := colLeafLog2.Close(); err != nil {
 		t.Fatalf("colLeafLog2.Close: %v", err)
+	}
+
+	// Confirm collection roots carry at least one pointer-bearing outer leaf
+	// (!HasKnownNoValuePtrs) before publishing so the hybrid write+Close path
+	// genuinely relies on lazy collection-root completion + shouldSkipRemoteOuterLeaf.
+	roPager, err := pager.OpenReadOnly(filepath.Join(srcDir, "index.db"), 4096)
+	if err != nil {
+		t.Fatalf("pager.OpenReadOnly(index.db): %v", err)
+	}
+	nonKnownNoValPtrs := 0
+	if err := leafrefscan.WalkRoots(ctx, colRootIDs, roPager.Get, nil, func(ptr page.LeafLogPtr) error {
+		if ptr.FileID != 0 && !ptr.HasKnownNoValuePtrs() {
+			nonKnownNoValPtrs++
+		}
+		return nil
+	}); err != nil {
+		_ = roPager.Close()
+		t.Fatalf("leafrefscan.WalkRoots(colRootIDs): %v", err)
+	}
+	_ = roPager.Close()
+	if nonKnownNoValPtrs == 0 {
+		t.Fatal("expected at least one collection LeafLogPtr with HasKnownNoValuePtrs()==false")
 	}
 
 	fsb, err := NewFSBackend(t.TempDir())

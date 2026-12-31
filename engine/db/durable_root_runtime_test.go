@@ -13,6 +13,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/leafrefscan"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
@@ -1865,10 +1866,27 @@ func TestScanCandidateExternalReferences_HybridCollectionsFreshSystemLeafVlogLaz
 		t.Fatalf("NewStandaloneLeafPageLog(col seed): %v", err)
 	}
 	database2.SetLeafPageLog(leafLog2)
+	// Write a dedicated value_vlog segment referenced ONLY by collection roots
+	// so every collection outer leaf contains FlagPointer entries
+	// (!ptr.HasKnownNoValuePtrs()) and exercises shouldSkipRemoteOuterLeaf
+	// rather than the LeafLogPtrFlagKnownNoValuePtrs short-circuit.
+	colValuePtrs := appendPointersInNewSegment(t, dir, 0, 2, 870_000, 16, func(i int) []byte {
+		return []byte(fmt.Sprintf("cold-col-only-vlog-%03d-%s", i, bytes.Repeat([]byte("c"), 128)))
+	})
+	colValueFileID := colValuePtrs[0].FileID
+	if err := database2.RefreshValueLogSet(); err != nil {
+		closeLeafLogLaneGCTestDB(t, database2, leafLog2)
+		t.Fatalf("RefreshValueLogSet(col seed): %v", err)
+	}
 	var colRootIDs []uint64
 	colSysOps := make([]SystemKVOp, 0, 2)
 	for c := 0; c < 2; c++ {
-		colRoot, err := database2.PublishOrderedRootIterator(0, mustFrozenSystemMemtable(t, systemRangeKVs(128, nil)...).NewIterator(nil, nil))
+		mt := memtable.NewWithCapacity(0)
+		for i := 0; i < 128; i++ {
+			mt.SetEntry([]byte(fmt.Sprintf("c%02d/row/%06d", c, i)), nil, colValuePtrs[i%len(colValuePtrs)], node.FlagPointer)
+		}
+		mt.Freeze()
+		colRoot, err := database2.PublishOrderedRootIterator(0, mt.NewIterator(nil, nil))
 		if err != nil {
 			closeLeafLogLaneGCTestDB(t, database2, leafLog2)
 			t.Fatalf("PublishOrderedRootIterator(%d): %v", c, err)
@@ -1926,6 +1944,12 @@ func TestScanCandidateExternalReferences_HybridCollectionsFreshSystemLeafVlogLaz
 	if len(colLeafFileIDs) == 0 || len(colSamplePtrs) == 0 {
 		closeLeafLogLaneGCTestDB(t, database3, leafLog3)
 		t.Fatal("expected collection roots to have outer leaves in leaf_vlog")
+	}
+	for i, ptr := range colSamplePtrs {
+		if ptr.HasKnownNoValuePtrs() {
+			closeLeafLogLaneGCTestDB(t, database3, leafLog3)
+			t.Fatalf("colSamplePtrs[%d] (%+v) unexpectedly has KnownNoValuePtrs=true; test must exercise shouldSkipRemoteOuterLeaf", i, ptr)
+		}
 	}
 	sysLeafFileIDs := make(map[uint32]struct{})
 	if err := leafrefscan.WalkRoots(context.Background(), []uint64{database3.meta.SystemRootPageID}, database3.idx.Load().pager.Get, nil, func(ptr page.LeafLogPtr) error {
@@ -2092,6 +2116,9 @@ func TestScanCandidateExternalReferences_HybridCollectionsFreshSystemLeafVlogLaz
 	if _, ok := refs[localValueFileID]; !ok {
 		t.Fatalf("WithCountsAndLimits(collections): missing local value_vlog %d in refs %v", localValueFileID, refs)
 	}
+	if _, ok := refs[colValueFileID]; !ok {
+		t.Fatalf("WithCountsAndLimits(collections): missing collection remote value_vlog %d in refs %v", colValueFileID, refs)
+	}
 	for _, vid := range d.recoveredRemoteDurableClosure.valueLogIDs {
 		if _, ok := refs[vid]; !ok {
 			t.Fatalf("WithCountsAndLimits(collections): missing verified remote value_vlog %d in refs %v", vid, refs)
@@ -2119,6 +2146,9 @@ func TestScanCandidateExternalReferences_HybridCollectionsFreshSystemLeafVlogLaz
 	}
 	if _, ok := preflightRefs[localValueFileID]; !ok {
 		t.Fatalf("WithPreflight(collections): missing local value_vlog %d in refs %v", localValueFileID, preflightRefs)
+	}
+	if _, ok := preflightRefs[colValueFileID]; !ok {
+		t.Fatalf("WithPreflight(collections): missing collection remote value_vlog %d in refs %v", colValueFileID, preflightRefs)
 	}
 
 	// 7. Verify exact collection LeafLogPtr matches filter, while mutated

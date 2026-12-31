@@ -438,6 +438,7 @@ func mergeRayFloorV1(cur, candidate uint64) uint64 {
 }
 
 func (db *DB) durableRootReuseCapabilityV1(current durableRootRuntimeV1) (freelist.ReuseCapability, error) {
+	db.noteRecoveredRemoteSlotReuse(current.slotCommit)
 	oldest, err := oldestRecoverableSlotCommitV1(current.slotCommit)
 	if err != nil {
 		return freelist.ReuseCapability{}, err
@@ -549,6 +550,7 @@ func (db *DB) durableRootReusePlanV1(current durableRootRuntimeV1) (durableRootR
 // durablePublishMu is held without taking rootReuseMu.Lock(), avoiding reader
 // stop-the-world stalls on hot mixed read/write paths.
 func (db *DB) durableRootReuseCapabilityForPublishV1(current durableRootRuntimeV1) (freelist.ReuseCapability, error) {
+	db.noteRecoveredRemoteSlotReuse(current.slotCommit)
 	oldest, err := oldestRecoverableSlotCommitV1(current.slotCommit)
 	if err != nil {
 		return freelist.ReuseCapability{}, err

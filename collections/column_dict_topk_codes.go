@@ -1,0 +1,2086 @@
+package collections
+
+import (
+	"container/heap"
+	"context"
+	"fmt"
+	"math"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"treedb.dev/internal/typedcolumn"
+)
+
+const (
+	defaultDictTopKMaxCandidates = 65536
+	defaultDictTopKMaxK          = 4096
+	defaultDictTopKRawHoldCap    = 512 << 20 // 512 MiB cap for holding decompressed raw dict blocks between Phase 2 & Phase 3
+)
+
+// ClearColumnBlockCacheForTesting clears the global column block cache so
+// cross-package tests and benchmarks can measure cold dictionary decode paths.
+func ClearColumnBlockCacheForTesting() {
+	if bc := activeColumnBlockCache(); bc != nil {
+		bc.Clear()
+	}
+}
+
+// ColumnarDictTopKSecondaryOrder describes optional secondary tie-breaking on
+// the grouped dictionary string column when COUNT(*) values tie at rank K.
+type ColumnarDictTopKSecondaryOrder uint8
+
+const (
+	// ColumnarDictTopKSecondaryNone indicates no secondary ORDER BY expression.
+	ColumnarDictTopKSecondaryNone ColumnarDictTopKSecondaryOrder = iota
+	// ColumnarDictTopKSecondaryColAsc indicates ORDER BY COUNT(*) DESC, col ASC.
+	ColumnarDictTopKSecondaryColAsc
+	// ColumnarDictTopKSecondaryColDesc indicates ORDER BY COUNT(*) DESC, col DESC.
+	ColumnarDictTopKSecondaryColDesc
+	// ColumnarDictTopKSecondaryGeneral indicates any other infallible secondary
+	// ORDER BY expression requiring all ties at rank K to be materialized.
+	ColumnarDictTopKSecondaryGeneral
+)
+
+// ColumnarDictTopKFreqOptions configures the exact pigeonhole/threshold Top-K
+// frequency fast path for single-string-column GROUP BY col ORDER BY COUNT(*)
+// DESC LIMIT K queries.
+type ColumnarDictTopKFreqOptions struct {
+	GroupColumn    string
+	ExcludeEmpty   bool // true for col <> ''
+	ExcludeNull    bool // true for col IS NOT NULL or col <> ''
+	FilterColumns  []string
+	ZonePredicates []ColumnZonePredicate
+	// FilterGranule evaluates FilterColumns on a single granule (or part) batch
+	// and writes matching row indices into selBuf, or returns allMatch=true when
+	// every row in batch matches.
+	FilterGranule func(workerID int, batch *ProjectedColumnBatch, selBuf []int) (matched []int, allMatch bool, err error)
+
+	TopK           int // K = limit + offset (1 <= TopK <= 4096)
+	MaxCandidates  int // candidate cap before graceful fallback (default 65536)
+	MinDictEntries int // minimum sum of active part dictionary cardinalities before activating (0 = no minimum)
+	SecondaryOrder ColumnarDictTopKSecondaryOrder
+	Workers        int
+	MaxMem         int64
+	ReadIntegrity  ColumnAssetReadIntegrity
+}
+
+// ColumnarDictTopKGroup is a single exact (group value, global count) entry
+// returned by ExecuteColumnarDictTopKFreq.
+type ColumnarDictTopKGroup struct {
+	Value  string
+	IsNull bool
+	Count  int64
+}
+
+// ColumnarDictTopKFreqResult summarizes an ExecuteColumnarDictTopKFreq run.
+// When Used is false and err is nil, the caller should fall back cleanly to
+// the general columnar GROUP BY executor.
+type ColumnarDictTopKFreqResult struct {
+	Groups              []ColumnarDictTopKGroup
+	ScanStats           ColumnarBatchScanStats
+	Used                bool
+	ActiveParts         int
+	CandidatesEvaluated int
+	ThresholdTau        int64
+	LowerBound          int64
+	HotDictParts        int
+	ColdDictParts       int
+}
+
+type dictTopKCodeCount struct {
+	code  uint32
+	count uint32
+}
+
+type dictTopKMinHeap []dictTopKCodeCount
+
+func (h dictTopKMinHeap) Len() int { return len(h) }
+func (h dictTopKMinHeap) Less(i, j int) bool {
+	if h[i].count != h[j].count {
+		return h[i].count < h[j].count
+	}
+	return h[i].code > h[j].code
+}
+func (h dictTopKMinHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *dictTopKMinHeap) Push(x any)   { *h = append(*h, x.(dictTopKCodeCount)) }
+func (h *dictTopKMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	x := old[n-1]
+	*h = old[:n-1]
+	return x
+}
+
+type dictTopKPartState struct {
+	partIdx          int
+	ref              ColumnAssetRef
+	physColName      string
+	cardinality      uint32
+	counts           []uint32
+	nonNullRows      int64
+	cachedDict       *columnBlockCachedDict
+	rawBlock         *typedcolumn.RawDictionaryColumnBlock
+	lc               *columnPartLayoutChecksums
+	allNonZeroSeeded bool
+	seedCodes        []dictTopKCodeCount
+	seedSet          map[uint32]struct{}
+	knownStrings     map[string]uint32
+	extraCodes       []uint32
+}
+
+func (p *dictTopKPartState) releaseRawBlock() {
+	if p != nil && p.rawBlock != nil {
+		p.rawBlock.Release()
+		p.rawBlock = nil
+	}
+}
+
+func cachedDictValueAtCode(d *columnBlockCachedDict, code uint32) (string, bool) {
+	if d == nil {
+		return "", false
+	}
+	if len(d.dictOffsets) > 1 {
+		idx := int(code)
+		if idx >= 0 && idx+1 < len(d.dictOffsets) {
+			return string(d.dictArena[d.dictOffsets[idx]:d.dictOffsets[idx+1]]), true
+		}
+		return "", false
+	}
+	if len(d.dictOffsets64) > 1 {
+		idx := int(code)
+		if idx >= 0 && idx+1 < len(d.dictOffsets64) {
+			return string(d.dictArena[d.dictOffsets64[idx]:d.dictOffsets64[idx+1]]), true
+		}
+		return "", false
+	}
+	if d.reverse != nil {
+		s, ok := d.reverse[int64(code)]
+		return s, ok
+	}
+	return "", false
+}
+
+func cachedDictEmptyCode(d *columnBlockCachedDict) (int32, bool) {
+	if d == nil {
+		return -1, false
+	}
+	if d.count() == 0 {
+		return -1, true
+	}
+	if d.sorted {
+		s, ok := cachedDictValueAtCode(d, 0)
+		if !ok {
+			return -1, false
+		}
+		if s == "" {
+			return 0, true
+		}
+		return -1, true
+	}
+	if d.forward != nil {
+		if code, ok := d.forward[""]; ok && code >= 0 && code <= math.MaxInt32 {
+			return int32(code), true
+		}
+		return -1, true
+	}
+	return -1, false
+}
+
+func cachedDictLookupSortedStrings(d *columnBlockCachedDict, sortedTargets []string) ([]int32, bool) {
+	if d == nil {
+		return nil, false
+	}
+	if d.sorted && len(d.dictOffsets) > 1 {
+		return typedcolumn.LookupFlatSortedDictCodes(d.dictArena, d.dictOffsets, sortedTargets), true
+	}
+	if d.sorted && len(d.dictOffsets64) > 1 {
+		return typedcolumn.LookupFlatSortedDictCodes64(d.dictArena, d.dictOffsets64, sortedTargets), true
+	}
+	if d.forward != nil {
+		res := make([]int32, len(sortedTargets))
+		for i, s := range sortedTargets {
+			if code, ok := d.forward[s]; ok && code >= 0 && code <= math.MaxInt32 {
+				res[i] = int32(code)
+			} else {
+				res[i] = -1
+			}
+		}
+		return res, true
+	}
+	return nil, false
+}
+
+// ExecuteColumnarDictTopKFreq executes an exact 3-phase pigeonhole/threshold
+// Top-K frequency aggregation over a single dictionary-encoded string column
+// within a single pinned physical snapshot view:
+//
+//  1. Phase 1 counts per-part dictionary code frequencies without decoding the
+//     grouped column's string dictionary.
+//  2. Phase 2 point-decodes top-M seed codes per active part to compute an
+//     exact global count lower bound T_lb and exact pigeonhole threshold
+//     tau = ceil(T_lb / P_active), then collects every (part, code) with
+//     count >= tau.
+//  3. Phase 3 resolves the exact global count of every candidate string across
+//     all active parts via binary search (hot cached dict) or streaming
+//     front-coded/dense/FSST point lookup (cold disk dict).
+//
+// Any unsupported condition (non-bypass RLS, mutations, non-dict column,
+// uniform flat counts with tau < 2, candidate overflow, tight memory budget)
+// returns Used=false, err=nil for clean fallback. Corruption and I/O errors
+// always fail closed with a non-nil error.
+func (c *Collection) ExecuteColumnarDictTopKFreq(
+	ctx context.Context,
+	opts ColumnarDictTopKFreqOptions,
+) (ColumnarDictTopKFreqResult, error) {
+	if c == nil {
+		return ColumnarDictTopKFreqResult{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ColumnarDictTopKFreqResult{}, err
+	}
+	if opts.GroupColumn == "" || opts.TopK <= 0 || opts.TopK > defaultDictTopKMaxK {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	if len(opts.FilterColumns) > 0 && opts.FilterGranule == nil {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	maxCandidates := opts.MaxCandidates
+	if maxCandidates <= 0 {
+		maxCandidates = defaultDictTopKMaxCandidates
+	}
+
+	// Non-bypass RLS falls back cleanly to ScanProjectedColumnsParallel.
+	if c.RLSEnabled() {
+		rlsResolved, err := c.ResolveRLSRead(ctx)
+		if err != nil {
+			return ColumnarDictTopKFreqResult{}, err
+		}
+		if !rlsResolved.Bypass {
+			return ColumnarDictTopKFreqResult{}, nil
+		}
+	}
+
+	if err := c.flushBufferedWrites(); err != nil {
+		return ColumnarDictTopKFreqResult{}, err
+	}
+
+	view, closeView, err := c.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+	if closeView != nil {
+		defer closeView()
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "requires active column manifest") {
+			return ColumnarDictTopKFreqResult{}, nil
+		}
+		return ColumnarDictTopKFreqResult{}, err
+	}
+	if !view.ColumnStoreEnabled {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	if len(view.AssetRefs) == 0 {
+		return ColumnarDictTopKFreqResult{Used: true}, nil
+	}
+	if len(view.TypedColumnPartRefs) == 0 || view.MutationParts != 0 {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+
+	fields := columnStoreTypedColumnPartFields(view.FullConfig)
+	fieldByName := make(map[string]TypedStorageField, len(fields)*2)
+	for _, f := range fields {
+		if f.Name != "" {
+			fieldByName[f.Name] = f
+		}
+		if f.Path != "" {
+			fieldByName[f.Path] = f
+		}
+	}
+
+	groupField, ok := fieldByName[opts.GroupColumn]
+	if !ok || groupField.ValueType != ColumnStoreValueString || !groupField.Dictionary || groupField.Owner != TypedStorageOwnerColumnPart {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	groupColName := groupField.Name
+	if groupColName == "" {
+		groupColName = groupField.Path
+	}
+
+	var (
+		filterNames  []string
+		filterFields []TypedStorageField
+		preDictModes map[string]typedColumnAdapterDictionaryMode
+	)
+	if len(opts.FilterColumns) > 0 {
+		filterNames = make([]string, len(opts.FilterColumns))
+		filterFields = make([]TypedStorageField, len(opts.FilterColumns))
+		for i, rawName := range opts.FilterColumns {
+			f, ok := fieldByName[rawName]
+			if !ok || !ColumnarProjectedScanSupportsType(f.ValueType) {
+				return ColumnarDictTopKFreqResult{}, nil
+			}
+			colName := f.Name
+			if colName == "" {
+				colName = f.Path
+			}
+			if colName == groupColName {
+				return ColumnarDictTopKFreqResult{}, nil
+			}
+			filterNames[i] = colName
+			filterFields[i] = f
+			if projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
+				if preDictModes == nil {
+					preDictModes = make(map[string]typedColumnAdapterDictionaryMode, len(opts.FilterColumns))
+				}
+				preDictModes[colName] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
+			}
+		}
+	}
+
+	// Partition zone predicates into non-string and string predicates (never on
+	// groupColName, which would force full dictionary decoding).
+	var (
+		nonStringZonePreds   []ColumnZonePredicate
+		nonStringZoneIndices []int
+		stringZonePreds      []ColumnZonePredicate
+		stringZoneIndices    []int
+	)
+	for zi, zp := range opts.ZonePredicates {
+		if zp.Op == ColumnZoneOpContainsAny {
+			return ColumnarDictTopKFreqResult{}, nil
+		}
+		if f, ok := fieldByName[zp.Column]; ok {
+			colName := f.Name
+			if colName == "" {
+				colName = f.Path
+			}
+			if colName == groupColName {
+				return ColumnarDictTopKFreqResult{}, nil
+			}
+			if f.ValueType == ColumnStoreValueStringList {
+				return ColumnarDictTopKFreqResult{}, nil
+			}
+		}
+		if zp.IsString {
+			stringZonePreds = append(stringZonePreds, zp)
+			stringZoneIndices = append(stringZoneIndices, zi)
+		} else {
+			nonStringZonePreds = append(nonStringZonePreds, zp)
+			nonStringZoneIndices = append(nonStringZoneIndices, zi)
+		}
+	}
+
+	refsByGeneration, err := typedColumnPhysicalQueryRefsByGeneration(view)
+	if err != nil {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	if err := validateTypedColumnMultipartAssetPairing(refsByGeneration, view.AssetRefs); err != nil {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+
+	readIntegrity := opts.ReadIntegrity
+	if readIntegrity == "" {
+		readIntegrity = ColumnAssetReadIntegrityCachedVerify
+	}
+	if _, err := columnAssetReadIntegrityVerifyChecksum(readIntegrity); err != nil {
+		return ColumnarDictTopKFreqResult{}, err
+	}
+
+	tasks := make([]projectedScanPartTask, 0, len(view.AssetRefs))
+	for i, physical := range view.AssetRefs {
+		if physical.Reason == ColumnPublishOperationDelete {
+			continue
+		}
+		typedRef, ok := refsByGeneration[physical.Ref.Generation]
+		if !ok {
+			return ColumnarDictTopKFreqResult{}, nil
+		}
+		tasks = append(tasks, projectedScanPartTask{partIdx: i, physical: physical, typedRef: typedRef})
+	}
+	if len(tasks) == 0 {
+		return ColumnarDictTopKFreqResult{Used: true}, nil
+	}
+	totalParts := len(tasks)
+
+	var (
+		genSummaryPrunedParts int64
+		genSummaryPrunedGran  int64
+	)
+	if len(nonStringZonePreds) > 0 && readIntegrity != ColumnAssetReadIntegrityVerify {
+		gs, hasGS, gsErr := loadColumnGenerationSummaryForView(view)
+		if gsErr != nil {
+			return ColumnarDictTopKFreqResult{}, gsErr
+		}
+		if err := ctx.Err(); err != nil {
+			return ColumnarDictTopKFreqResult{}, err
+		}
+		if hasGS {
+			surviving := tasks[:0]
+			for _, task := range tasks {
+				partSum, ok := gs.partByRef(task.typedRef.Ref)
+				if ok && partSum.HasIntStats && !columnGenerationPartSummaryMatchesNonStringZone(gs, partSum, fieldByName, opts.ZonePredicates) {
+					genSummaryPrunedParts++
+					genSummaryPrunedGran += int64(partSum.Granules)
+					continue
+				}
+				surviving = append(surviving, task)
+			}
+			tasks = surviving
+			if len(tasks) == 0 {
+				return ColumnarDictTopKFreqResult{
+					Used: true,
+					ScanStats: ColumnarBatchScanStats{
+						PartsTotal:     int64(totalParts),
+						PartsPruned:    genSummaryPrunedParts,
+						GranulesPruned: genSummaryPrunedGran,
+					},
+				}, nil
+			}
+		}
+	}
+
+	blockCache := activeColumnBlockCache()
+	allowBlockCache := blockCache != nil && readIntegrity != ColumnAssetReadIntegritySkipChecksums
+	allowHeaderMetaCache := readIntegrity != ColumnAssetReadIntegritySkipChecksums && view.ColumnAssetRootDir != ""
+	cleanRootDir := ""
+	if view.ColumnAssetRootDir != "" {
+		cleanRootDir = filepath.Clean(view.ColumnAssetRootDir)
+	}
+
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+
+	allowSchemaEvolution := view.FullConfig.Enabled && view.FullConfig.RetainedPayload == ColumnRetainedPayloadFull && len(view.FullConfig.Columns) > 1
+	var evolutionCfg *ColumnStoreConfig
+	if allowSchemaEvolution {
+		evolutionCfg = &view.FullConfig
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:                fields,
+		SchemaVersion:         uint32(view.FullConfig.SchemaHash),
+		DictionaryModes:       preDictModes,
+		AllowSchemaEvolution:  allowSchemaEvolution,
+		SchemaEvolutionConfig: evolutionCfg,
+	}
+	payloadAdapterOpts := typedColumnAdapterOptions{
+		Fields:                fields,
+		SchemaVersion:         uint32(view.FullConfig.SchemaHash),
+		AllowSchemaEvolution:  allowSchemaEvolution,
+		SchemaEvolutionConfig: evolutionCfg,
+	}
+	schemaCtx, err := newTypedColumnAdapterProjectedSchemaContext(adapterOpts)
+	if err != nil {
+		return ColumnarDictTopKFreqResult{}, err
+	}
+
+	rawHoldBudget := int64(defaultDictTopKRawHoldCap)
+	if opts.MaxMem > 0 && opts.MaxMem/2 < rawHoldBudget {
+		rawHoldBudget = opts.MaxMem / 2
+	}
+
+	var (
+		nextTask                atomic.Int64
+		rowsScanned             atomic.Int64
+		visibleRows             atomic.Int64
+		granulesScanned         atomic.Int64
+		granulesPruned          atomic.Int64
+		partsScanned            atomic.Int64
+		partsPruned             atomic.Int64
+		preFilterPartsPruned    atomic.Int64
+		preFilterGranulesPruned atomic.Int64
+		totalNullCount          atomic.Int64
+		memUsed                 atomic.Int64
+		heldRawBytes            atomic.Int64
+		cancelFlag              atomic.Bool
+		fallbackFlag            atomic.Bool
+		firstErr                error
+		errOnce                 sync.Once
+	)
+	partsPruned.Store(genSummaryPrunedParts)
+	granulesPruned.Store(genSummaryPrunedGran)
+
+	setErr := func(e error) {
+		if e != nil {
+			errOnce.Do(func() {
+				firstErr = e
+				cancelFlag.Store(true)
+			})
+		}
+	}
+	triggerFallback := func() {
+		fallbackFlag.Store(true)
+		cancelFlag.Store(true)
+	}
+
+	partStates := make([]*dictTopKPartState, len(tasks))
+	defer func() {
+		for _, ps := range partStates {
+			ps.releaseRawBlock()
+		}
+	}()
+
+	groupOnlyNames := []string{groupColName}
+	groupOnlyFields := []TypedStorageField{groupField}
+	var unionNames []string
+	var unionFields []TypedStorageField
+	if len(filterNames) > 0 {
+		unionNames = append(append(make([]string, 0, len(filterNames)+1), filterNames...), groupColName)
+		unionFields = append(append(make([]TypedStorageField, 0, len(filterFields)+1), filterFields...), groupField)
+	}
+
+	// Phase 1: parallel per-part DictCodes frequency counting (ZERO full
+	// dictionary decoding for GroupColumn).
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		workerID := w
+		go func() {
+			defer wg.Done()
+			rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+			if rcErr != nil {
+				setErr(rcErr)
+				return
+			}
+			rc.returnViews = true
+			if columnProjectedScanForceReadAtFallback.Load() {
+				rc.forceReadAtFallback = true
+			}
+			hasFilter := len(filterNames) > 0
+			ws := acquireProjectedWorkerState(
+				rc,
+				max(len(unionNames), 1),
+				1,
+				len(filterNames),
+				1,
+				true,
+				hasFilter,
+				hasFilter,
+				true, // SkipStringDictMaterialization
+				true, // SkipDictBytesMaterialization
+				false,
+				false,
+				true, // AcceptDictCodesU32
+			)
+			// FilterColumns may be evaluated by evalColumnarFastFilterMask,
+			// which requires DictCodes ([]int64) for non-empty dict predicates.
+			ws.preBatchScratch.acceptDictCodesU32 = false
+			defer func() {
+				_ = ws.rc.close()
+				releaseProjectedWorkerState(ws)
+			}()
+			var (
+				selBuf            []int
+				partAlwaysTrueBuf []bool
+				unionBatch        ProjectedColumnBatch
+			)
+			finalFromPre := []int{-1}
+			finalFromPayload := []int{0}
+
+			for {
+				if cancelFlag.Load() || ctx.Err() != nil {
+					if ctx.Err() != nil {
+						setErr(ctx.Err())
+					}
+					return
+				}
+				idx := int(nextTask.Add(1) - 1)
+				if idx >= len(tasks) {
+					return
+				}
+				task := tasks[idx]
+
+				partKey, partCacheable := columnBlockPartKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
+				cacheable := allowBlockCache && partCacheable
+				metaCacheable := allowHeaderMetaCache && partCacheable
+
+				pview, usedLazy, lazyErr := ws.rc.acquireProjectedMappedView(task.typedRef.Ref)
+				if lazyErr != nil {
+					setErr(fmt.Errorf("collections: dict topk read generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, lazyErr))
+					return
+				}
+
+				var (
+					raw []byte
+					lc  *columnPartLayoutChecksums
+				)
+				if usedLazy {
+					raw = pview.raw
+					if pview.sectionScoped {
+						var (
+							hk        columnPartHeaderCacheKey
+							hasHK     bool
+							hdrImg    typedcolumn.ColumnPartImage
+							hasHdrImg bool
+						)
+						if metaCacheable {
+							hk, hasHK = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
+							if hasHK && columnAssetVerifiedSectionCacheContains(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
+								if cachedLC, ok := globalColumnPartHeaderCache.getLayoutChecksums(hk); ok {
+									lc = cachedLC
+								}
+								if snap, ok := globalColumnPartHeaderCache.get(hk); ok {
+									hdrImg = snap.imageHeader
+									hdrImg.Bytes = raw
+									hasHdrImg = true
+								}
+							}
+						}
+						tryStatsBeforeDesc := len(nonStringZonePreds) > 0
+						if lc == nil {
+							var parseErr error
+							hdrImg, parseErr = typedcolumn.ParseColumnPartImage(raw)
+							if parseErr != nil {
+								setErr(fmt.Errorf("collections: dict topk parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, parseErr))
+								return
+							}
+							hasHdrImg = true
+							var metaErr error
+							lc, metaErr = verifyColumnPartMetadataSections(&ws.rc, task.typedRef.Ref, pview, hdrImg, !tryStatsBeforeDesc, metaCacheable)
+							if metaErr != nil {
+								setErr(fmt.Errorf("collections: dict topk verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, metaErr))
+								return
+							}
+							if hasHK {
+								globalColumnPartHeaderCache.putHeader(hk, hdrImg)
+							}
+						}
+						if tryStatsBeforeDesc && lc != nil {
+							if lc.HasColumnStats {
+								if !hasHdrImg {
+									var parseErr error
+									hdrImg, parseErr = typedcolumn.ParseColumnPartImage(raw)
+									if parseErr != nil {
+										setErr(fmt.Errorf("collections: dict topk parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, parseErr))
+										return
+									}
+									hasHdrImg = true
+									if hasHK {
+										globalColumnPartHeaderCache.putHeader(hk, hdrImg)
+									}
+								}
+								if err := verifyColumnPartColumnStatsSection(&ws.rc, task.typedRef.Ref, pview, hdrImg, lc); err != nil {
+									setErr(fmt.Errorf("collections: dict topk stats verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+									return
+								}
+								if hasHK {
+									lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
+								}
+								columnAssetVerifiedSectionCacheStore(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+								statsVerif := columnPartStatsVerification{
+									verified:     true,
+									fileIdentity: pview.fileIdentity,
+									statsOffset:  lc.ColumnStats.Offset,
+									statsLength:  lc.ColumnStats.Length,
+									statsCRC32:   lc.ColumnStats.Checksum,
+								}
+								partStats, hasPartStats, statsErr := lookupOrParseColumnPartStatsCached(cleanRootDir, task.typedRef.Ref, hdrImg, raw, metaCacheable, statsVerif)
+								if statsErr != nil {
+									setErr(fmt.Errorf("collections: dict topk stats decode generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, statsErr))
+									return
+								}
+								if hasPartStats && !columnPartStatsMatchesNonStringZone(partStats, hdrImg.Rows, fieldByName, nonStringZonePreds, nil, false, true, false) {
+									partsPruned.Add(1)
+									granulesPruned.Add(int64(columnPartImageGranuleCount(hdrImg)))
+									continue
+								}
+							}
+							if err := verifyColumnPartSectionChecksum(&ws.rc, task.typedRef.Ref, pview, "descriptor", lc.Descriptor); err != nil {
+								setErr(fmt.Errorf("collections: dict topk verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+								return
+							}
+							if hasHK {
+								lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
+							}
+							columnAssetVerifiedSectionCacheStore(ws.rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
+						} else if lc != nil {
+							if err := verifyColumnPartSectionChecksum(&ws.rc, task.typedRef.Ref, pview, "descriptor", lc.Descriptor); err != nil {
+								setErr(fmt.Errorf("collections: dict topk verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+								return
+							}
+						}
+					}
+				} else {
+					var readErr error
+					raw, readErr = ws.rc.read(task.typedRef.Ref, ws.rawScratch)
+					if readErr != nil {
+						setErr(fmt.Errorf("collections: dict topk read generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, readErr))
+						return
+					}
+					ws.rawScratch = raw
+				}
+
+				parsed, parseErr := typedColumnAdapterParseProjectedPartMetadataCachedWithSchema(
+					adapterOpts,
+					schemaCtx,
+					view.ColumnAssetRootDir,
+					task.typedRef.Ref,
+					raw,
+					false,
+					metaCacheable,
+					&ws.reusePart,
+				)
+				if parseErr != nil {
+					setErr(fmt.Errorf("collections: dict topk parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, parseErr))
+					return
+				}
+				part, rowCount, granuleCount := parsed.part, parsed.rowCount, parsed.granuleCount
+				if rowCount == 0 {
+					partsScanned.Add(1)
+					continue
+				}
+				if uint64(rowCount) > math.MaxUint32 {
+					triggerFallback()
+					return
+				}
+				if !part.hasPhysicalColumn(groupColName) {
+					triggerFallback()
+					return
+				}
+				for _, fn := range filterNames {
+					if !part.hasPhysicalColumn(fn) {
+						triggerFallback()
+						return
+					}
+				}
+				groupIdx, hasGroupIdx := part.colIndex[groupColName]
+				if !hasGroupIdx || groupIdx < 0 || groupIdx >= len(part.Columns) {
+					triggerFallback()
+					return
+				}
+				groupCol := part.columnByIndex(groupIdx)
+				physGroupName := groupCol.Definition.Name
+				groupPartCol, hasGroupPartCol := part.Part.Columns[physGroupName]
+				if !hasGroupPartCol || groupPartCol.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+					triggerFallback()
+					return
+				}
+				cardinality := groupPartCol.Definition.Cardinality
+
+				// Non-string part & granule zone pruning.
+				var (
+					partAlwaysTrueMask uint64
+					keepBlock          []bool
+				)
+				partAlwaysTrueBuf = partAlwaysTrueBuf[:0]
+				if len(nonStringZonePreds) > 0 {
+					if !typedColumnAdapterPartMatchesZone(part, nonStringZonePreds, nil, false) {
+						partsPruned.Add(1)
+						granulesPruned.Add(int64(granuleCount))
+						continue
+					}
+					for ni, zp := range nonStringZonePreds {
+						if typedColumnAdapterPartIntZoneAlwaysTrue(part, zp) {
+							zoneMaskSetIndex(&partAlwaysTrueMask, &partAlwaysTrueBuf, len(opts.ZonePredicates), nonStringZoneIndices[ni])
+						}
+					}
+					mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, nonStringZonePreds, nil, false, nil, ws.zoneKeepBlock)
+					if active {
+						ws.zoneKeepBlock = mask
+						if keptBlocks == 0 {
+							partsPruned.Add(1)
+							granulesPruned.Add(int64(granuleCount))
+							continue
+						}
+						keepBlock = mask
+					}
+				}
+
+				// Decode dictionaries ONLY for string FilterColumns (never GroupColumn).
+				if len(preDictModes) > 0 {
+					if usedLazy && pview.sectionScoped && lc != nil {
+						if err := verifyColumnPartDictionaryModesIfCompact(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preDictModes); err != nil {
+							setErr(fmt.Errorf("collections: dict topk filter dict verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+							return
+						}
+					}
+					if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, adapterOpts, blockCache, partKey, cacheable); err != nil {
+						setErr(fmt.Errorf("collections: dict topk filter dict decode generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+						return
+					}
+					if len(stringZonePreds) > 0 {
+						if !typedColumnAdapterPartMatchesZone(part, stringZonePreds, nil, false) {
+							partsPruned.Add(1)
+							granulesPruned.Add(int64(granuleCount))
+							continue
+						}
+						for si, zp := range stringZonePreds {
+							if typedColumnAdapterPartStringZoneAlwaysTrue(part, zp) {
+								zoneMaskSetIndex(&partAlwaysTrueMask, &partAlwaysTrueBuf, len(opts.ZonePredicates), stringZoneIndices[si])
+							}
+						}
+						mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, stringZonePreds, nil, false, keepBlock, ws.zoneKeepBlock)
+						if active {
+							ws.zoneKeepBlock = mask
+							if keptBlocks == 0 {
+								partsPruned.Add(1)
+								granulesPruned.Add(int64(granuleCount))
+								continue
+							}
+							keepBlock = mask
+						}
+					}
+				}
+
+				// Check if GroupColumn's dictionary is already warm in columnBlockCache.
+				var cachedDict *columnBlockCachedDict
+				if cacheable && blockCache != nil && blockCache.enabled() && cardinality > 0 {
+					blockCache.pruneMu.RLock()
+					compactPart := blockCache.internPartKey(partKey)
+					colID := blockCache.internCol(physGroupName)
+					if cd, ok := blockCache.getDictCompact(compactPart, colID, columnBlockDictModeValuesByCode); ok && cd != nil && cd.count() == int(cardinality) {
+						cachedDict = cd
+					}
+					blockCache.pruneMu.RUnlock()
+				}
+
+				// Resolve empty-string dictionary code without reading part_dictionaries.
+				emptyCode := int32(-1)
+				hasEmptyCode := !opts.ExcludeEmpty || cardinality == 0
+				if opts.ExcludeEmpty && cardinality > 0 {
+					if cachedDict != nil {
+						if ec, ok := cachedDictEmptyCode(cachedDict); ok {
+							emptyCode = ec
+							hasEmptyCode = true
+						}
+					}
+					if !hasEmptyCode {
+						_, dlenIdx, hasDLEN, dlenErr := verifyAndParseColumnPartDictLengthsIndex(&ws.rc, task.typedRef.Ref, pview, parsed.image, raw, lc)
+						if dlenErr != nil {
+							setErr(fmt.Errorf("collections: dict topk dlen verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, dlenErr))
+							return
+						}
+						if hasDLEN {
+							if meta, okMeta := dlenIdx.Column(physGroupName); okMeta {
+								emptyCode = meta.EmptyCode
+								hasEmptyCode = true
+							}
+						}
+					}
+				}
+
+				// Mark GroupColumn as light-dict-only so zero-copy and fallback
+				// decoders decode DictCodesU32 without requiring part_dictionaries.
+				groupMut := part.columnMutPtrByIndex(groupIdx)
+				groupMut.dictReq = ProjectedDictEmptyOnly
+				groupMut.hasDictEmptyCode = true
+				groupMut.dictEmptyCode = emptyCode
+
+				// Reserve memory for per-part frequency counts.
+				countsBytes := int64(cardinality) * 4
+				if opts.MaxMem > 0 && countsBytes > 0 {
+					if memUsed.Add(countsBytes) > opts.MaxMem {
+						memUsed.Add(-countsBytes)
+						triggerFallback()
+						return
+					}
+				}
+				var counts []uint32
+				if cardinality > 0 {
+					counts = make([]uint32, cardinality)
+				}
+				var (
+					partNullCount   int64
+					partNonNullRows int64
+				)
+
+				ws.batch.Rows = rowCount
+				ws.batch.PartIdx = task.partIdx
+				ws.batch.Granules = granuleCount
+				ws.batch.Generation = task.typedRef.Ref.Generation
+				ws.batch.PartID = task.typedRef.Ref.PartID
+				ws.batch.Visible = nil
+				ws.batch.DocIDs = nil
+				ws.batch.AlwaysTrueZoneMask = partAlwaysTrueMask
+				if len(partAlwaysTrueBuf) > 0 {
+					ws.batch.AlwaysTrueZonePreds = partAlwaysTrueBuf
+				} else {
+					ws.batch.AlwaysTrueZonePreds = nil
+				}
+				if partAlwaysTrueMask != 0 || len(partAlwaysTrueBuf) > 0 {
+					ws.batch.ZonePredicates = opts.ZonePredicates
+				} else {
+					ws.batch.ZonePredicates = nil
+				}
+
+				if !hasFilter {
+					// Unfiltered / col <> '' fast path: decode ONLY GroupColumn codes.
+					if usedLazy && pview.sectionScoped && lc != nil {
+						if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, groupOnlyNames, nil, keepBlock); err != nil {
+							setErr(fmt.Errorf("collections: dict topk block verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+							return
+						}
+					}
+					zcRes, zcErr := typedColumnAdapterScanZeroCopyGranulesWithCacheRange(
+						part,
+						groupOnlyNames,
+						groupOnlyFields,
+						nil,
+						nil,
+						nil,
+						keepBlock,
+						rowCount,
+						nil,
+						ws.batch,
+						&ws.zcBatch,
+						blockCache,
+						partKey,
+						cacheable,
+						&ws.batchScratch,
+						&cancelFlag,
+						workerID,
+						0,
+						0,
+						func(_ int, batch *ProjectedColumnBatch) error {
+							if batch.Rows == 0 || len(batch.Columns) == 0 {
+								return nil
+							}
+							tallyDictTopKSlice(counts, &partNullCount, &partNonNullRows, &batch.Columns[0], batch.Rows, nil, true, opts.ExcludeNull)
+							return nil
+						},
+					)
+					if zcRes.used {
+						if zcErr != nil {
+							setErr(zcErr)
+							return
+						}
+						rowsScanned.Add(zcRes.rowsScanned)
+						visibleRows.Add(zcRes.visibleRows)
+						granulesScanned.Add(zcRes.granulesScanned)
+						granulesPruned.Add(zcRes.granulesPruned)
+						partsScanned.Add(1)
+					} else {
+						if zcErr != nil {
+							setErr(zcErr)
+							return
+						}
+						if usedLazy && pview.sectionScoped && lc != nil {
+							if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, groupOnlyNames, nil); err != nil {
+								setErr(fmt.Errorf("collections: dict topk verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+								return
+							}
+						}
+						decRows, _, decErr := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
+							part,
+							groupOnlyNames,
+							groupOnlyFields,
+							nil,
+							ws.scanDst,
+							&ws.scanColNames,
+							keepBlock,
+							&ws.batch,
+							blockCache,
+							partKey,
+							cacheable,
+							&ws.batchScratch,
+						)
+						if decErr != nil {
+							setErr(fmt.Errorf("collections: dict topk decode generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, decErr))
+							return
+						}
+						ws.batch.Rows = decRows
+						if decRows > 0 && len(ws.batch.Columns) > 0 {
+							tallyDictTopKSlice(counts, &partNullCount, &partNonNullRows, &ws.batch.Columns[0], decRows, nil, true, opts.ExcludeNull)
+						}
+						rowsScanned.Add(int64(decRows))
+						visibleRows.Add(int64(decRows))
+						granulesScanned.Add(int64(granuleCount))
+						partsScanned.Add(1)
+					}
+				} else {
+					// Filtered path: PREWHERE granules over FilterColumns before decoding GroupColumn.
+					var (
+						lastMatched  []int
+						lastAllMatch bool
+					)
+					var payloadBlockVerifier *columnPartBlockVerifyState
+					if usedLazy && pview.sectionScoped && lc != nil {
+						preZCVerifyKeepBlock := keepBlock
+						if !typedColumnAdapterCanZeroCopyGranulesColumns(part, filterNames, filterFields, nil, preZCVerifyKeepBlock, blockCache, cacheable, &ws.preBatchScratch) {
+							preZCVerifyKeepBlock = nil
+						}
+						if err := verifyColumnPartSelectedBlockChecksums(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, filterNames, nil, preZCVerifyKeepBlock); err != nil {
+							setErr(fmt.Errorf("collections: dict topk prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+							return
+						}
+						partNumBlocks := 0
+						if firstCol, ok := part.columnByName(filterNames[0]); ok {
+							if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok {
+								partNumBlocks = len(pc.Blocks)
+							}
+						}
+						payloadBlockVerifier = newColumnPartBlockVerifyState(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, groupOnlyNames, nil, partNumBlocks)
+					}
+					zcPreRes, zcPreErr := typedColumnAdapterScanZeroCopyGranulesWithPreFilterRange(
+						&parsed,
+						payloadAdapterOpts,
+						filterNames,
+						filterFields,
+						nil,
+						nil,
+						groupOnlyNames,
+						groupOnlyFields,
+						nil,
+						opts.ZonePredicates,
+						groupOnlyNames,
+						finalFromPre,
+						finalFromPayload,
+						keepBlock,
+						rowCount,
+						nil,
+						ws.batch,
+						&ws.zcPreBatch,
+						&ws.zcBatch,
+						&ws.zcPayloadCols,
+						blockCache,
+						partKey,
+						cacheable,
+						&ws.preBatchScratch,
+						&ws.batchScratch,
+						&cancelFlag,
+						workerID,
+						0,
+						0,
+						func(wID int, preBatch *ProjectedColumnBatch) (bool, error) {
+							if preBatch.Rows == 0 {
+								lastMatched = nil
+								lastAllMatch = false
+								return false, nil
+							}
+							m, allM, err := opts.FilterGranule(wID, preBatch, selBuf[:0])
+							if err != nil {
+								return false, err
+							}
+							selBuf = m
+							lastMatched = m
+							lastAllMatch = allM
+							return allM || len(m) > 0, nil
+						},
+						nil,
+						nil,
+						nil,
+						nil,
+						nil,
+						nil,
+						nil,
+						payloadBlockVerifier,
+						func(_ int, batch *ProjectedColumnBatch) error {
+							if batch.Rows == 0 || len(batch.Columns) == 0 {
+								return nil
+							}
+							tallyDictTopKSlice(counts, &partNullCount, &partNonNullRows, &batch.Columns[0], batch.Rows, lastMatched, lastAllMatch, opts.ExcludeNull)
+							return nil
+						},
+					)
+					if zcPreRes.used {
+						if zcPreErr != nil {
+							setErr(zcPreErr)
+							return
+						}
+						if zcPreRes.anyMatched || zcPreRes.rowsScanned > 0 {
+							rowsScanned.Add(zcPreRes.rowsScanned)
+							visibleRows.Add(zcPreRes.visibleRows)
+							granulesScanned.Add(zcPreRes.granulesScanned)
+							granulesPruned.Add(zcPreRes.granulesPruned)
+							preFilterGranulesPruned.Add(zcPreRes.preFilterGranulesPruned)
+							partsScanned.Add(1)
+						} else {
+							partsPruned.Add(1)
+							preFilterPartsPruned.Add(1)
+							granulesPruned.Add(int64(granuleCount))
+							preFilterGranulesPruned.Add(zcPreRes.preFilterGranulesPruned)
+						}
+					} else {
+						if zcPreErr != nil {
+							setErr(zcPreErr)
+							return
+						}
+						if usedLazy && pview.sectionScoped && lc != nil {
+							if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, unionNames, nil); err != nil {
+								setErr(fmt.Errorf("collections: dict topk verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+								return
+							}
+						}
+						unionBatch.Rows = rowCount
+						unionBatch.PartIdx = task.partIdx
+						unionBatch.Granules = granuleCount
+						unionBatch.Generation = task.typedRef.Ref.Generation
+						unionBatch.PartID = task.typedRef.Ref.PartID
+						unionBatch.ZonePredicates = ws.batch.ZonePredicates
+						unionBatch.AlwaysTrueZoneMask = ws.batch.AlwaysTrueZoneMask
+						unionBatch.AlwaysTrueZonePreds = ws.batch.AlwaysTrueZonePreds
+						prevAcceptU32 := ws.batchScratch.acceptDictCodesU32
+						ws.batchScratch.acceptDictCodesU32 = false
+						decRows, _, decErr := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
+							part,
+							unionNames,
+							unionFields,
+							nil,
+							ws.scanDst,
+							&ws.scanColNames,
+							keepBlock,
+							&unionBatch,
+							blockCache,
+							partKey,
+							cacheable,
+							&ws.batchScratch,
+						)
+						ws.batchScratch.acceptDictCodesU32 = prevAcceptU32
+						if decErr != nil {
+							setErr(fmt.Errorf("collections: dict topk decode generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, decErr))
+							return
+						}
+						unionBatch.Rows = decRows
+						if decRows > 0 && len(unionBatch.Columns) == len(unionNames) {
+							filterBatch := unionBatch
+							filterBatch.Columns = unionBatch.Columns[:len(filterNames)]
+							m, allM, fErr := opts.FilterGranule(workerID, &filterBatch, selBuf[:0])
+							if fErr != nil {
+								setErr(fErr)
+								return
+							}
+							selBuf = m
+							if allM || len(m) > 0 {
+								tallyDictTopKSlice(counts, &partNullCount, &partNonNullRows, &unionBatch.Columns[len(filterNames)], decRows, m, allM, opts.ExcludeNull)
+							}
+						}
+						rowsScanned.Add(int64(decRows))
+						visibleRows.Add(int64(decRows))
+						granulesScanned.Add(int64(granuleCount))
+						partsScanned.Add(1)
+					}
+				}
+
+				// Exclude empty string ("") count if requested.
+				var rawBlock *typedcolumn.RawDictionaryColumnBlock
+				if opts.ExcludeEmpty && cardinality > 0 {
+					if hasEmptyCode {
+						if emptyCode >= 0 && uint32(emptyCode) < cardinality {
+							partNonNullRows -= int64(counts[emptyCode])
+							counts[emptyCode] = 0
+						}
+					} else if counts[0] > 0 {
+						// Legacy part lacking DLEN v1 and not cached: check code 0
+						// directly (in any strictly ascending dictionary, "" can
+						// only reside at code 0).
+						if usedLazy && pview.sectionScoped && lc != nil {
+							if err := verifyColumnPartDictionarySectionIfCompact(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, []string{physGroupName}); err != nil {
+								setErr(fmt.Errorf("collections: dict topk dict verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+								return
+							}
+						}
+						rb, rbErr := parsed.image.ExtractDictionaryColumnBlock(physGroupName, cardinality)
+						if rbErr != nil {
+							setErr(fmt.Errorf("collections: dict topk dict extract generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, rbErr))
+							return
+						}
+						vals, lvErr := rb.LookupValuesByCodes([]uint32{0}, true)
+						if lvErr != nil {
+							rb.Release()
+							setErr(fmt.Errorf("collections: dict topk dict lookup generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, lvErr))
+							return
+						}
+						if vals[0] == "" {
+							partNonNullRows -= int64(counts[0])
+							counts[0] = 0
+						}
+						if partNonNullRows > 0 && rb.Owned && rb.RawBytesLen() > 0 && heldRawBytes.Add(int64(rb.RawBytesLen())) <= rawHoldBudget {
+							rawBlock = rb
+						} else {
+							if rb.Owned && rb.RawBytesLen() > 0 {
+								heldRawBytes.Add(-int64(rb.RawBytesLen()))
+							}
+							rb.Release()
+						}
+					}
+				}
+
+				if !opts.ExcludeNull && partNullCount > 0 {
+					totalNullCount.Add(partNullCount)
+				}
+				if partNonNullRows > 0 {
+					partStates[idx] = &dictTopKPartState{
+						partIdx:     task.partIdx,
+						ref:         task.typedRef.Ref,
+						physColName: physGroupName,
+						cardinality: cardinality,
+						counts:      counts,
+						nonNullRows: partNonNullRows,
+						cachedDict:  cachedDict,
+						rawBlock:    rawBlock,
+						lc:          lc,
+					}
+				} else if countsBytes > 0 && opts.MaxMem > 0 {
+					memUsed.Add(-countsBytes)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return ColumnarDictTopKFreqResult{}, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return ColumnarDictTopKFreqResult{}, err
+	}
+	if fallbackFlag.Load() {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+
+	scanStats := ColumnarBatchScanStats{
+		RowsScanned:             rowsScanned.Load(),
+		VisibleRows:             visibleRows.Load(),
+		GranulesScanned:         granulesScanned.Load(),
+		GranulesPruned:          granulesPruned.Load(),
+		PartsTotal:              int64(totalParts),
+		PartsScanned:            partsScanned.Load(),
+		PartsPruned:             partsPruned.Load(),
+		PreFilterPartsPruned:    preFilterPartsPruned.Load(),
+		PreFilterGranulesPruned: preFilterGranulesPruned.Load(),
+	}
+
+	activeParts := make([]*dictTopKPartState, 0, len(partStates))
+	hotDictParts := 0
+	coldDictParts := 0
+	var totalActiveDictEntries int64
+	for _, ps := range partStates {
+		if ps != nil && ps.nonNullRows > 0 {
+			activeParts = append(activeParts, ps)
+			totalActiveDictEntries += int64(ps.cardinality)
+			if ps.cachedDict != nil {
+				hotDictParts++
+			} else {
+				coldDictParts++
+			}
+		}
+	}
+	if opts.MinDictEntries > 0 && len(activeParts) > 0 && totalActiveDictEntries < int64(opts.MinDictEntries) {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+
+	nullTotal := totalNullCount.Load()
+	numActive := len(activeParts)
+	K := opts.TopK
+
+	// Helper to open & verify a cold part's RawDictionaryColumnBlock on demand.
+	// Uncompressed blocks point directly into rc's pinned mmap view (valid
+	// until rc.close()); compressed blocks return Owned=true.
+	openPartRawDict := func(rc *columnPhysicalAssetReadCache, ps *dictTopKPartState, rawScratch *[]byte) (rb *typedcolumn.RawDictionaryColumnBlock, freshlyOpened bool, releaseView func(), err error) {
+		if ps.rawBlock != nil {
+			return ps.rawBlock, false, nil, nil
+		}
+		pview, usedLazy, lazyErr := rc.acquireProjectedMappedView(ps.ref)
+		if lazyErr != nil {
+			return nil, false, nil, fmt.Errorf("collections: dict topk open dict generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, lazyErr)
+		}
+
+		var raw []byte
+		if usedLazy {
+			raw = pview.raw
+		} else {
+			var rErr error
+			raw, rErr = rc.read(ps.ref, *rawScratch)
+			if rErr != nil {
+				return nil, false, nil, fmt.Errorf("collections: dict topk read dict generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, rErr)
+			}
+			*rawScratch = raw
+		}
+		img, parseErr := typedcolumn.ParseColumnPartImage(raw)
+		if parseErr != nil {
+			return nil, false, nil, fmt.Errorf("collections: dict topk parse dict image generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, parseErr)
+		}
+		if usedLazy && pview.sectionScoped && ps.lc != nil {
+			if err := verifyColumnPartDictionarySectionIfCompact(rc, ps.ref, pview, img, nil, ps.lc, []string{ps.physColName}); err != nil {
+				return nil, false, nil, fmt.Errorf("collections: dict topk verify dict generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, err)
+			}
+		}
+		rb, rbErr := img.ExtractDictionaryColumnBlock(ps.physColName, ps.cardinality)
+		if rbErr != nil {
+			return nil, false, nil, fmt.Errorf("collections: dict topk extract dict generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, rbErr)
+		}
+		return rb, true, nil, nil
+	}
+
+	// Case 0: Zero active non-null parts.
+	if numActive == 0 {
+		var groups []ColumnarDictTopKGroup
+		if nullTotal > 0 {
+			groups = []ColumnarDictTopKGroup{{IsNull: true, Count: nullTotal}}
+		}
+		return ColumnarDictTopKFreqResult{
+			Groups:        groups,
+			ScanStats:     scanStats,
+			Used:          true,
+			ActiveParts:   0,
+			HotDictParts:  hotDictParts,
+			ColdDictParts: coldDictParts,
+		}, nil
+	}
+
+	// Case 1: Single active part — exact O(dictLen) Top-K with zero cross-part lookup.
+	if numActive == 1 {
+		ps := activeParts[0]
+		dictSorted := ps.cachedDict == nil || ps.cachedDict.sorted
+		selectedCodes, okSelect := selectSinglePartTopKCodes(ps.counts, K, opts.SecondaryOrder, dictSorted, maxCandidates)
+		if !okSelect {
+			return ColumnarDictTopKFreqResult{}, nil
+		}
+		vals, err := lookupPartCodes(view, readIntegrity, openPartRawDict, ps, selectedCodes, false, nil, 0)
+		if err != nil {
+			return ColumnarDictTopKFreqResult{}, err
+		}
+		groups := make([]ColumnarDictTopKGroup, 0, len(selectedCodes)+1)
+		for _, code := range selectedCodes {
+			groups = append(groups, ColumnarDictTopKGroup{
+				Value: vals[code],
+				Count: int64(ps.counts[code]),
+			})
+		}
+		if nullTotal > 0 {
+			groups = append(groups, ColumnarDictTopKGroup{IsNull: true, Count: nullTotal})
+		}
+		return ColumnarDictTopKFreqResult{
+			Groups:              groups,
+			ScanStats:           scanStats,
+			Used:                true,
+			ActiveParts:         1,
+			CandidatesEvaluated: len(selectedCodes),
+			HotDictParts:        hotDictParts,
+			ColdDictParts:       coldDictParts,
+		}, nil
+	}
+
+	// Case 2: Multi-part Exact Pigeonhole / Threshold Top-K.
+	// Step 2a: Extract top-M seed codes per active part and point-decode in parallel.
+	seedM := max(64, 4*K)
+	if numActive*seedM > maxCandidates {
+		seedM = max(K, maxCandidates/numActive)
+	}
+
+	p2Workers := min(workers, numActive)
+	if p2Workers < 1 {
+		p2Workers = 1
+	}
+	var (
+		p2Next    atomic.Int64
+		p2Err     error
+		p2ErrOnce sync.Once
+		p2Cancel  atomic.Bool
+		p2WG      sync.WaitGroup
+	)
+	setP2Err := func(e error) {
+		if e != nil {
+			p2ErrOnce.Do(func() {
+				p2Err = e
+				p2Cancel.Store(true)
+			})
+		}
+	}
+	p2WG.Add(p2Workers)
+	for w := 0; w < p2Workers; w++ {
+		go func() {
+			defer p2WG.Done()
+			rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+			if rcErr != nil {
+				setP2Err(rcErr)
+				return
+			}
+			rc.returnViews = true
+			defer func() { _ = rc.close() }()
+			var rawScratch []byte
+			for {
+				if p2Cancel.Load() || ctx.Err() != nil {
+					if ctx.Err() != nil {
+						setP2Err(ctx.Err())
+					}
+					return
+				}
+				i := int(p2Next.Add(1) - 1)
+				if i >= numActive {
+					return
+				}
+				ps := activeParts[i]
+				seeds, allNonZero := extractTopMCodes(ps.counts, seedM)
+				ps.seedCodes = seeds
+				ps.allNonZeroSeeded = allNonZero
+				if len(seeds) == 0 {
+					continue
+				}
+				codes := make([]uint32, len(seeds))
+				ps.seedSet = make(map[uint32]struct{}, len(seeds))
+				for si, sc := range seeds {
+					codes[si] = sc.code
+					ps.seedSet[sc.code] = struct{}{}
+				}
+				vals, err := lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, codes, true, &heldRawBytes, rawHoldBudget)
+				if err != nil {
+					setP2Err(err)
+					return
+				}
+				ps.knownStrings = make(map[string]uint32, len(vals))
+				for _, sc := range seeds {
+					ps.knownStrings[vals[sc.code]] = sc.code
+				}
+			}
+		}()
+	}
+	p2WG.Wait()
+	if p2Err != nil {
+		return ColumnarDictTopKFreqResult{}, p2Err
+	}
+	if err := ctx.Err(); err != nil {
+		return ColumnarDictTopKFreqResult{}, err
+	}
+
+	// Step 2b: Merge seed counts to compute exact lower bound T_lb and tau.
+	partialSums := make(map[string]int64, min(numActive*seedM, maxCandidates))
+	allPartsFullySeeded := true
+	for _, ps := range activeParts {
+		if !ps.allNonZeroSeeded {
+			allPartsFullySeeded = false
+		}
+		for s, code := range ps.knownStrings {
+			partialSums[s] += int64(ps.counts[code])
+		}
+	}
+
+	// Bonus exact exit: every non-zero code in every active part was already
+	// decoded in Step 2a, so partialSums holds 100% exact global counts for all
+	// distinct strings in the table!
+	if allPartsFullySeeded {
+		groups := make([]ColumnarDictTopKGroup, 0, len(partialSums)+1)
+		for s, cnt := range partialSums {
+			groups = append(groups, ColumnarDictTopKGroup{Value: s, Count: cnt})
+		}
+		if nullTotal > 0 {
+			groups = append(groups, ColumnarDictTopKGroup{IsNull: true, Count: nullTotal})
+		}
+		return ColumnarDictTopKFreqResult{
+			Groups:              groups,
+			ScanStats:           scanStats,
+			Used:                true,
+			ActiveParts:         numActive,
+			CandidatesEvaluated: len(partialSums),
+			HotDictParts:        hotDictParts,
+			ColdDictParts:       coldDictParts,
+		}, nil
+	}
+
+	seedCounts := make([]int64, 0, len(partialSums)+1)
+	for _, cnt := range partialSums {
+		seedCounts = append(seedCounts, cnt)
+	}
+	if nullTotal > 0 {
+		seedCounts = append(seedCounts, nullTotal)
+	}
+	if len(seedCounts) < K {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	// Sort descending to extract the K-th largest guaranteed lower bound T_lb.
+	slices.SortFunc(seedCounts, func(a, b int64) int {
+		if a > b {
+			return -1
+		}
+		if a < b {
+			return 1
+		}
+		return 0
+	})
+	tLB := seedCounts[K-1]
+	// Require tau = ceil(T_lb / P_active) >= 2 so singletons (count == 1) are
+	// strictly pruned.
+	if tLB <= int64(numActive) {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	tau := (tLB + int64(numActive) - 1) / int64(numActive)
+	if tau < 2 {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	if tau > math.MaxUint32 {
+		// No single uint32 part count can reach tau (impossible since tLB <= sum of part counts).
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	tauU32 := uint32(tau)
+
+	// Step 2c: Scan per-part counts for every (part, code) with count >= tau.
+	totalSurviving := 0
+	anyExtra := false
+	for _, ps := range activeParts {
+		for code, cnt := range ps.counts {
+			if cnt >= tauU32 {
+				totalSurviving++
+				if totalSurviving > maxCandidates {
+					return ColumnarDictTopKFreqResult{}, nil
+				}
+				cU32 := uint32(code)
+				if _, already := ps.seedSet[cU32]; !already {
+					ps.extraCodes = append(ps.extraCodes, cU32)
+					anyExtra = true
+				}
+			}
+		}
+	}
+
+	if anyExtra {
+		var (
+			exNext    atomic.Int64
+			exErr     error
+			exErrOnce sync.Once
+			exCancel  atomic.Bool
+			exWG      sync.WaitGroup
+		)
+		setExErr := func(e error) {
+			if e != nil {
+				exErrOnce.Do(func() {
+					exErr = e
+					exCancel.Store(true)
+				})
+			}
+		}
+		exWG.Add(p2Workers)
+		for w := 0; w < p2Workers; w++ {
+			go func() {
+				defer exWG.Done()
+				rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+				if rcErr != nil {
+					setExErr(rcErr)
+					return
+				}
+				rc.returnViews = true
+				defer func() { _ = rc.close() }()
+				var rawScratch []byte
+				for {
+					if exCancel.Load() || ctx.Err() != nil {
+						if ctx.Err() != nil {
+							setExErr(ctx.Err())
+						}
+						return
+					}
+					i := int(exNext.Add(1) - 1)
+					if i >= numActive {
+						return
+					}
+					ps := activeParts[i]
+					if len(ps.extraCodes) == 0 {
+						continue
+					}
+					vals, err := lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, ps.extraCodes, true, &heldRawBytes, rawHoldBudget)
+					if err != nil {
+						setExErr(err)
+						return
+					}
+					if ps.knownStrings == nil {
+						ps.knownStrings = make(map[string]uint32, len(vals))
+					}
+					for _, c := range ps.extraCodes {
+						ps.knownStrings[vals[c]] = c
+					}
+				}
+			}()
+		}
+		exWG.Wait()
+		if exErr != nil {
+			return ColumnarDictTopKFreqResult{}, exErr
+		}
+		if err := ctx.Err(); err != nil {
+			return ColumnarDictTopKFreqResult{}, err
+		}
+	}
+
+	// Deduplicate all candidate strings that had count >= tau in >= 1 part.
+	candSet := make(map[string]struct{}, min(totalSurviving, maxCandidates))
+	for _, ps := range activeParts {
+		for s, code := range ps.knownStrings {
+			if ps.counts[code] >= tauU32 {
+				candSet[s] = struct{}{}
+			}
+		}
+	}
+	if len(candSet) > maxCandidates {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	candidates := make([]string, 0, len(candSet))
+	for s := range candSet {
+		candidates = append(candidates, s)
+	}
+	sort.Strings(candidates)
+
+	// Step 3: Parallel cross-part exact lookup for every candidate string.
+	partContribs := make([][]int64, numActive)
+	var (
+		p3Next    atomic.Int64
+		p3Err     error
+		p3ErrOnce sync.Once
+		p3Cancel  atomic.Bool
+		p3WG      sync.WaitGroup
+	)
+	setP3Err := func(e error) {
+		if e != nil {
+			p3ErrOnce.Do(func() {
+				p3Err = e
+				p3Cancel.Store(true)
+			})
+		}
+	}
+	p3WG.Add(p2Workers)
+	for w := 0; w < p2Workers; w++ {
+		go func() {
+			defer p3WG.Done()
+			rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+			if rcErr != nil {
+				setP3Err(rcErr)
+				return
+			}
+			rc.returnViews = true
+			defer func() { _ = rc.close() }()
+			var rawScratch []byte
+			for {
+				if p3Cancel.Load() || ctx.Err() != nil {
+					if ctx.Err() != nil {
+						setP3Err(ctx.Err())
+					}
+					return
+				}
+				i := int(p3Next.Add(1) - 1)
+				if i >= numActive {
+					return
+				}
+				ps := activeParts[i]
+				contrib := make([]int64, len(candidates))
+				missingIdx := make([]int, 0, len(candidates))
+				missingTargets := make([]string, 0, len(candidates))
+				for ci, s := range candidates {
+					if code, known := ps.knownStrings[s]; known {
+						contrib[ci] = int64(ps.counts[code])
+					} else {
+						missingIdx = append(missingIdx, ci)
+						missingTargets = append(missingTargets, s)
+					}
+				}
+				if len(missingTargets) > 0 {
+					var (
+						codes  []int32
+						hitHot bool
+					)
+					if ps.cachedDict != nil {
+						codes, hitHot = cachedDictLookupSortedStrings(ps.cachedDict, missingTargets)
+					}
+					if !hitHot {
+						rb, freshlyOpened, relView, rbErr := openPartRawDict(&rc, ps, &rawScratch)
+						if rbErr != nil {
+							setP3Err(rbErr)
+							return
+						}
+						var lkErr error
+						codes, lkErr = rb.LookupCodesBySortedStrings(missingTargets, true)
+						if freshlyOpened {
+							rb.Release()
+						}
+						if relView != nil {
+							relView()
+						}
+						if lkErr != nil {
+							setP3Err(fmt.Errorf("collections: dict topk lookup strings generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, lkErr))
+							return
+						}
+					}
+					for k, code := range codes {
+						if code >= 0 && uint32(code) < ps.cardinality {
+							contrib[missingIdx[k]] = int64(ps.counts[code])
+						}
+					}
+				}
+				ps.releaseRawBlock()
+				partContribs[i] = contrib
+			}
+		}()
+	}
+	p3WG.Wait()
+	if p3Err != nil {
+		return ColumnarDictTopKFreqResult{}, p3Err
+	}
+	if err := ctx.Err(); err != nil {
+		return ColumnarDictTopKFreqResult{}, err
+	}
+
+	globalCounts := make([]int64, len(candidates))
+	for _, contrib := range partContribs {
+		for ci, v := range contrib {
+			globalCounts[ci] += v
+		}
+	}
+
+	// Step 4: Emit every candidate with exact global count >= T_lb (plus NULL if
+	// nullTotal >= T_lb). By the Pigeonhole Theorem this set is 100% guaranteed
+	// to contain the entire Top-K and every group tied at rank K.
+	groups := make([]ColumnarDictTopKGroup, 0, len(candidates)+1)
+	for ci, cnt := range globalCounts {
+		if cnt >= tLB {
+			groups = append(groups, ColumnarDictTopKGroup{
+				Value: candidates[ci],
+				Count: cnt,
+			})
+		}
+	}
+	if nullTotal >= tLB {
+		groups = append(groups, ColumnarDictTopKGroup{IsNull: true, Count: nullTotal})
+	}
+	if len(groups) < K {
+		// Defensive guard: mathematically unreachable when dictionaries are
+		// consistent; fall back cleanly if ever triggered.
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+
+	return ColumnarDictTopKFreqResult{
+		Groups:              groups,
+		ScanStats:           scanStats,
+		Used:                true,
+		ActiveParts:         numActive,
+		CandidatesEvaluated: len(candidates),
+		ThresholdTau:        tau,
+		LowerBound:          tLB,
+		HotDictParts:        hotDictParts,
+		ColdDictParts:       coldDictParts,
+	}, nil
+}
+
+func tallyDictTopKSlice(
+	counts []uint32,
+	nullCount *int64,
+	nonNullRows *int64,
+	col *ProjectedColumnSlice,
+	rows int,
+	matched []int,
+	allMatch bool,
+	excludeNull bool,
+) {
+	uDict := uint32(len(counts))
+	valid := col.Valid
+	missing := col.Missing
+	nullable := valid != nil || missing != nil
+
+	if len(col.DictCodesU32) >= rows {
+		tallyDictTopKCodes(counts, nullCount, nonNullRows, col.DictCodesU32[:rows], valid, missing, nullable, uDict, rows, matched, allMatch, excludeNull)
+		return
+	}
+	if len(col.DictCodes) >= rows {
+		tallyDictTopKCodes(counts, nullCount, nonNullRows, col.DictCodes[:rows], valid, missing, nullable, uDict, rows, matched, allMatch, excludeNull)
+		return
+	}
+	// All-null column with zero dictionary cardinality.
+	if !excludeNull {
+		if allMatch {
+			*nullCount += int64(rows)
+		} else {
+			*nullCount += int64(len(matched))
+		}
+	}
+}
+
+func tallyDictTopKCodes[C ~uint32 | ~int64](
+	counts []uint32,
+	nullCount *int64,
+	nonNullRows *int64,
+	codes []C,
+	valid []bool,
+	missing []bool,
+	nullable bool,
+	uDict uint32,
+	rows int,
+	matched []int,
+	allMatch bool,
+	excludeNull bool,
+) {
+	if allMatch {
+		if !nullable {
+			if rows == 0 {
+				return
+			}
+			var nNull int64
+			prev := codes[0]
+			var run uint32 = 1
+			for _, c := range codes[1:rows] {
+				if c == prev {
+					run++
+					continue
+				}
+				if uc := uint32(prev); uc < uDict {
+					counts[uc] += run
+				} else {
+					nNull += int64(run)
+				}
+				prev = c
+				run = 1
+			}
+			if uc := uint32(prev); uc < uDict {
+				counts[uc] += run
+			} else {
+				nNull += int64(run)
+			}
+			*nonNullRows += int64(rows) - nNull
+			if !excludeNull {
+				*nullCount += nNull
+			}
+			return
+		}
+		var nNull int64
+		var nValid int64
+		for r := 0; r < rows; r++ {
+			if (missing != nil && missing[r]) || (valid != nil && !valid[r]) {
+				nNull++
+				continue
+			}
+			if uc := uint32(codes[r]); uc < uDict {
+				counts[uc]++
+				nValid++
+			} else {
+				nNull++
+			}
+		}
+		*nonNullRows += nValid
+		if !excludeNull {
+			*nullCount += nNull
+		}
+		return
+	}
+
+	if len(matched) == 0 {
+		return
+	}
+	if !nullable {
+		var nNull int64
+		prev := codes[matched[0]]
+		var run uint32 = 1
+		for _, r := range matched[1:] {
+			c := codes[r]
+			if c == prev {
+				run++
+				continue
+			}
+			if uc := uint32(prev); uc < uDict {
+				counts[uc] += run
+			} else {
+				nNull += int64(run)
+			}
+			prev = c
+			run = 1
+		}
+		if uc := uint32(prev); uc < uDict {
+			counts[uc] += run
+		} else {
+			nNull += int64(run)
+		}
+		*nonNullRows += int64(len(matched)) - nNull
+		if !excludeNull {
+			*nullCount += nNull
+		}
+		return
+	}
+	var nNull int64
+	var nValid int64
+	for _, r := range matched {
+		if (missing != nil && missing[r]) || (valid != nil && !valid[r]) {
+			nNull++
+			continue
+		}
+		if uc := uint32(codes[r]); uc < uDict {
+			counts[uc]++
+			nValid++
+		} else {
+			nNull++
+		}
+	}
+	*nonNullRows += nValid
+	if !excludeNull {
+		*nullCount += nNull
+	}
+}
+
+func extractTopMCodes(counts []uint32, m int) ([]dictTopKCodeCount, bool) {
+	if m <= 0 || len(counts) == 0 {
+		return nil, true
+	}
+	h := make(dictTopKMinHeap, 0, min(m, len(counts)))
+	nonZero := 0
+	for code, cnt := range counts {
+		if cnt == 0 {
+			continue
+		}
+		nonZero++
+		if len(h) < m {
+			heap.Push(&h, dictTopKCodeCount{code: uint32(code), count: cnt})
+			continue
+		}
+		if cnt > h[0].count {
+			h[0] = dictTopKCodeCount{code: uint32(code), count: cnt}
+			heap.Fix(&h, 0)
+		}
+	}
+	return h, nonZero <= m
+}
+
+func selectSinglePartTopKCodes(
+	counts []uint32,
+	k int,
+	secOrder ColumnarDictTopKSecondaryOrder,
+	dictSorted bool,
+	maxCandidates int,
+) ([]uint32, bool) {
+	top, allNonZero := extractTopMCodes(counts, k)
+	if len(top) == 0 {
+		return nil, true
+	}
+	if allNonZero || len(top) < k || secOrder == ColumnarDictTopKSecondaryNone {
+		out := make([]uint32, len(top))
+		for i, item := range top {
+			out[i] = item.code
+		}
+		return out, true
+	}
+	// Exact tie-breaking at boundary count cK = top[0].count (min-heap root).
+	cK := top[0].count
+	var strictlyGT []uint32
+	tiedCount := 0
+	for code, cnt := range counts {
+		if cnt > cK {
+			strictlyGT = append(strictlyGT, uint32(code))
+		} else if cnt == cK {
+			tiedCount++
+		}
+	}
+	if len(strictlyGT)+tiedCount <= maxCandidates {
+		out := make([]uint32, 0, len(strictlyGT)+tiedCount)
+		out = append(out, strictlyGT...)
+		for code, cnt := range counts {
+			if cnt == cK {
+				out = append(out, uint32(code))
+			}
+		}
+		return out, true
+	}
+	if !dictSorted {
+		return nil, false
+	}
+	// For direct col ASC / col DESC on a strictly ascending dictionary, code
+	// order equals string order, so we only need the first/last needTied codes!
+	needTied := k - len(strictlyGT)
+	if needTied <= 0 {
+		return strictlyGT, true
+	}
+	switch secOrder {
+	case ColumnarDictTopKSecondaryColAsc:
+		out := make([]uint32, 0, k)
+		out = append(out, strictlyGT...)
+		for code := 0; code < len(counts) && len(out) < k; code++ {
+			if counts[code] == cK {
+				out = append(out, uint32(code))
+			}
+		}
+		return out, true
+	case ColumnarDictTopKSecondaryColDesc:
+		out := make([]uint32, 0, k)
+		out = append(out, strictlyGT...)
+		for code := len(counts) - 1; code >= 0 && len(out) < k; code-- {
+			if counts[code] == cK {
+				out = append(out, uint32(code))
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+type openPartRawDictFn func(rc *columnPhysicalAssetReadCache, ps *dictTopKPartState, rawScratch *[]byte) (*typedcolumn.RawDictionaryColumnBlock, bool, func(), error)
+
+func lookupPartCodes(
+	view columnPhysicalScanSnapshotView,
+	readIntegrity ColumnAssetReadIntegrity,
+	openPartRawDict openPartRawDictFn,
+	ps *dictTopKPartState,
+	codes []uint32,
+	retainRaw bool,
+	heldRawBytes *atomic.Int64,
+	rawHoldBudget int64,
+) (map[uint32]string, error) {
+	rc, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+	if err != nil {
+		return nil, err
+	}
+	rc.returnViews = true
+	defer func() { _ = rc.close() }()
+	var rawScratch []byte
+	return lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, codes, retainRaw, heldRawBytes, rawHoldBudget)
+}
+
+func lookupPartCodesWithRC(
+	rc *columnPhysicalAssetReadCache,
+	rawScratch *[]byte,
+	openPartRawDict openPartRawDictFn,
+	ps *dictTopKPartState,
+	codes []uint32,
+	retainRaw bool,
+	heldRawBytes *atomic.Int64,
+	rawHoldBudget int64,
+) (map[uint32]string, error) {
+	if len(codes) == 0 {
+		return nil, nil
+	}
+	if ps.cachedDict != nil {
+		out := make(map[uint32]string, len(codes))
+		allOK := true
+		for _, c := range codes {
+			s, ok := cachedDictValueAtCode(ps.cachedDict, c)
+			if !ok {
+				allOK = false
+				break
+			}
+			out[c] = s
+		}
+		if allOK {
+			return out, nil
+		}
+	}
+	rb, freshlyOpened, relView, err := openPartRawDict(rc, ps, rawScratch)
+	if err != nil {
+		return nil, err
+	}
+	vals, err := rb.LookupValuesByCodes(codes, true)
+	if err != nil {
+		if freshlyOpened {
+			rb.Release()
+		}
+		if relView != nil {
+			relView()
+		}
+		return nil, fmt.Errorf("collections: dict topk lookup codes generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, err)
+	}
+	if freshlyOpened {
+		if retainRaw && rb.Owned && heldRawBytes != nil && rb.RawBytesLen() > 0 && heldRawBytes.Add(int64(rb.RawBytesLen())) <= rawHoldBudget {
+			ps.rawBlock = rb
+		} else {
+			if retainRaw && rb.Owned && heldRawBytes != nil && rb.RawBytesLen() > 0 {
+				heldRawBytes.Add(-int64(rb.RawBytesLen()))
+			}
+			rb.Release()
+		}
+	}
+	if relView != nil {
+		relView()
+	}
+	return vals, nil
+}

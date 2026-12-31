@@ -498,4 +498,123 @@ func TestRawDictionaryPointLookup_FailClosedCorruption(t *testing.T) {
 	if usedBytes <= 400 || gotBounded[0] != longVals[0] || gotBounded[2] != longVals[2] {
 		t.Fatalf("unexpected bounded result: used=%d vals=%v", usedBytes, gotBounded)
 	}
+
+	// 8. ExtractDictionaryColumnBlockWithReserve rejects compressed blocks
+	// BEFORE decompression when budget is too small, and succeeds cleanly when
+	// budget suffices.
+	compVals := make([]string, 512)
+	for i := range compVals {
+		compVals[i] = fmt.Sprintf("https://compress-budget.example/path/%05d/%s", i, strings.Repeat("x", 40))
+	}
+	compImg := buildDictPointTestImage(t, "URL", compVals, ColumnPartImageOptions{
+		PerColumnDictionaryBlocks:       true,
+		DictionarySectionCompression:    CompressionZSTD,
+		DictionarySectionCompressionSet: true,
+	})
+	var curReserved int64
+	budget := int64(64)
+	reserveFn := func(delta int64) bool {
+		if curReserved+delta > budget {
+			return false
+		}
+		curReserved += delta
+		return true
+	}
+	releaseFn := func(delta int64) {
+		curReserved -= delta
+	}
+	_, bytesBefore := RawDictPointLookupStatsSnapshot()
+	if _, _, err := compImg.ExtractDictionaryColumnBlockWithReserve("URL", uint32(len(compVals)), reserveFn, releaseFn); !errors.Is(err, ErrDictPointLookupBudgetExceeded) {
+		t.Fatalf("expected ErrDictPointLookupBudgetExceeded on tight decompression budget, got %v", err)
+	}
+	_, bytesAfter := RawDictPointLookupStatsSnapshot()
+	if bytesAfter != bytesBefore {
+		t.Fatalf("expected zero bytes decompressed on budget rejection, delta=%d", bytesAfter-bytesBefore)
+	}
+	if curReserved != 0 {
+		t.Fatalf("expected zero net reserved bytes after budget rejection, got %d", curReserved)
+	}
+	budget = 1 << 20
+	compRB, compReserved, err := compImg.ExtractDictionaryColumnBlockWithReserve("URL", uint32(len(compVals)), reserveFn, releaseFn)
+	if err != nil {
+		t.Fatalf("ExtractDictionaryColumnBlockWithReserve sufficient budget: %v", err)
+	}
+	if compReserved <= 0 || curReserved != compReserved {
+		t.Fatalf("expected positive reserved bytes matching tracker: reserved=%d cur=%d", compReserved, curReserved)
+	}
+	compRB.Release()
+	releaseFn(compReserved)
+	if curReserved != 0 {
+		t.Fatalf("expected zero net reserved bytes after release, got %d", curReserved)
+	}
+
+	// 9. LookupValuesByCodesWithReserve rolls back all reserved bytes on budget
+	// exhaustion AND on corruption error.
+	budget = 250
+	if _, _, err := longRB.LookupValuesByCodesWithReserve([]uint32{0, 1, 2}, true, reserveFn, releaseFn); !errors.Is(err, ErrDictPointLookupBudgetExceeded) {
+		t.Fatalf("expected ErrDictPointLookupBudgetExceeded from WithReserve, got %v", err)
+	}
+	if curReserved != 0 {
+		t.Fatalf("expected zero leaked reserved bytes after LookupValuesByCodesWithReserve budget rejection, got %d", curReserved)
+	}
+	budget = 1 << 20
+	if _, _, err := trunc.LookupValuesByCodesWithReserve([]uint32{0}, true, reserveFn, releaseFn); err == nil {
+		t.Fatalf("expected corruption error from truncated block")
+	}
+	if curReserved != 0 {
+		t.Fatalf("expected zero leaked reserved bytes after LookupValuesByCodesWithReserve corruption error, got %d", curReserved)
+	}
+
+	// 10. Unsorted Dense and FSST blocks with corrupt trailing bytes must NOT
+	// mark Validated=true when LookupCodesBySortedStrings(..., false) fails on
+	// the unsorted retry, so a subsequent LookupValuesByCodes([]uint32{0}, false)
+	// still fails closed instead of early-stopping before the corrupt tail.
+	var corruptUnsortedDense columnPartImageEncoder
+	corruptUnsortedDense.str("zzz")
+	corruptUnsortedDense.str("aaa")
+	corruptUnsortedDense.str("mmm")
+	corruptDenseBytes := append(bytes.Clone(corruptUnsortedDense.bytes()), 0xDE, 0xAD)
+	rbCorruptDense := &RawDictionaryColumnBlock{
+		Name:    "u",
+		Entries: 3,
+		Format:  RawDictBlockDense,
+		Data:    corruptDenseBytes,
+	}
+	if _, err := rbCorruptDense.LookupCodesBySortedStrings([]string{"aaa"}, false); err == nil {
+		t.Fatalf("expected corrupt unsorted dense block to fail LookupCodesBySortedStrings")
+	}
+	if rbCorruptDense.Validated {
+		t.Fatalf("corrupt unsorted dense block was falsely marked Validated=true")
+	}
+	if _, err := rbCorruptDense.LookupValuesByCodes([]uint32{0}, false); err == nil {
+		t.Fatalf("expected subsequent LookupValuesByCodes on corrupt dense block to still fail closed")
+	}
+
+	unsortedFSSTVals := make([]string, 64)
+	var unsortedFSSTTotal uint64
+	for i := range unsortedFSSTVals {
+		// Reverse order so entry 0 > entry 1 triggers unsorted retry!
+		unsortedFSSTVals[i] = fmt.Sprintf("https://unsorted.example/item/%04d/payload", 63-i)
+		unsortedFSSTTotal += uint64(len(unsortedFSSTVals[i]))
+	}
+	unsortedFSSTBuf, ok := encodeFSSTDictionaryBlock(nil, unsortedFSSTVals, unsortedFSSTTotal, 0)
+	if !ok {
+		t.Fatalf("encodeFSSTDictionaryBlock unsorted failed")
+	}
+	corruptFSSTBytes := append(bytes.Clone(unsortedFSSTBuf), 0xBA, 0xAD)
+	rbCorruptFSST := &RawDictionaryColumnBlock{
+		Name:    "u",
+		Entries: len(unsortedFSSTVals),
+		Format:  RawDictBlockFSST,
+		Data:    corruptFSSTBytes,
+	}
+	if _, err := rbCorruptFSST.LookupCodesBySortedStrings([]string{unsortedFSSTVals[len(unsortedFSSTVals)-1]}, false); err == nil {
+		t.Fatalf("expected corrupt unsorted fsst block to fail LookupCodesBySortedStrings")
+	}
+	if rbCorruptFSST.Validated {
+		t.Fatalf("corrupt unsorted fsst block was falsely marked Validated=true")
+	}
+	if _, err := rbCorruptFSST.LookupValuesByCodes([]uint32{0}, false); err == nil {
+		t.Fatalf("expected subsequent LookupValuesByCodes on corrupt fsst block to still fail closed")
+	}
 }

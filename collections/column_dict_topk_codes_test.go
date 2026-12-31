@@ -105,6 +105,16 @@ func TestExecuteColumnarDictTopKFreq_MultiPartColdAndHotAndEmptyExclusion(t *tes
 			}
 			add(&u, 62, "2013-07-10", cnt)
 		}
+		// In parts 1..3, insert 64 part-local URLs with count=3 so that hot-07
+		// (count=2 in parts 1..3, count=60 in part 0 -> exact global count 66)
+		// falls strictly below both the top-64 seed cutoff and tau in parts 1..3,
+		// proving Phase 3 cross-part lookup recovers its weak-part rows.
+		if p > 0 {
+			for l := 0; l < 64; l++ {
+				u := fmt.Sprintf("https://local-p%d-%02d.example/page", p, l)
+				add(&u, int64(100+p), "2013-07-12", 3)
+			}
+		}
 		// 400 unique singletons per part (1600 singletons total).
 		for s := 0; s < 400; s++ {
 			u := fmt.Sprintf("https://tail-p%d-%04d.example/page", p, s)
@@ -141,6 +151,7 @@ func TestExecuteColumnarDictTopKFreq_MultiPartColdAndHotAndEmptyExclusion(t *tes
 		t.Fatalf("expected singletons pruned, got CandidatesEvaluated=%d", resCold.CandidatesEvaluated)
 	}
 	verifyTopKGroupsExact(t, "cold", resCold.Groups, wantCounts, wantNulls, 10)
+	assertGroupCount(t, "cold", resCold.Groups, "https://hot-07.example/index.html", 66)
 
 	// Warm URL dictionary into columnBlockCache via ScanProjectedColumnsParallel,
 	// then verify HOT cached dictionary path hits HotDictParts == 4.
@@ -165,6 +176,7 @@ func TestExecuteColumnarDictTopKFreq_MultiPartColdAndHotAndEmptyExclusion(t *tes
 		t.Fatalf("expected hot cached dict hit across all 4 parts, got used=%v hot=%d cold=%d", resHot.Used, resHot.HotDictParts, resHot.ColdDictParts)
 	}
 	verifyTopKGroupsExact(t, "hot", resHot.Groups, wantCounts, wantNulls, 10)
+	assertGroupCount(t, "hot", resHot.Groups, "https://hot-07.example/index.html", 66)
 
 	// ExcludeEmpty + ExcludeNull (Q13 shape: WHERE URL <> '').
 	resNoEmpty, err := col.ExecuteColumnarDictTopKFreq(ctx, ColumnarDictTopKFreqOptions{
@@ -578,4 +590,17 @@ func verifyTopKGroupsExact(t *testing.T, label string, got []ColumnarDictTopKGro
 			t.Fatalf("%s rank %d: got %+v want %+v", label, i, gotSorted[i], want[i])
 		}
 	}
+}
+
+func assertGroupCount(t *testing.T, label string, groups []ColumnarDictTopKGroup, val string, want int64) {
+	t.Helper()
+	for _, g := range groups {
+		if !g.IsNull && g.Value == val {
+			if g.Count != want {
+				t.Fatalf("%s: group %q count=%d, want %d", label, val, g.Count, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("%s: missing expected group %q (want count %d)", label, val, want)
 }

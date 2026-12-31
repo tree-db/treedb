@@ -84,74 +84,144 @@ func (b *RawDictionaryColumnBlock) Release() {
 
 // ExtractDictionaryColumnBlock locates and decompresses (if compressed) ONLY
 // colName's dictionary payload from i without decoding other columns or
-// building a full FlatDictionary arena. If expectedCardinality > 0 (or
-// verifyCardinality is true via ExtractDictionaryColumnBlockChecked), entry
-// count mismatches fail closed.
+// building a full FlatDictionary arena. Entry count mismatches fail closed.
 func (i ColumnPartImage) ExtractDictionaryColumnBlock(colName string, expectedCardinality uint32) (*RawDictionaryColumnBlock, error) {
+	rb, _, err := i.ExtractDictionaryColumnBlockWithReserve(colName, expectedCardinality, nil, nil)
+	return rb, err
+}
+
+// ExtractDictionaryColumnBlockWithReserve behaves like
+// ExtractDictionaryColumnBlock while reserving decompression memory via
+// reserveFn BEFORE allocating or decompressing any compressed dictionary
+// section or per-column compressed block. If reserveFn returns false, it
+// returns ErrDictPointLookupBudgetExceeded without decompressing. On any later
+// error inside extraction, releaseFn is invoked for all bytes reserved during
+// this call. On success, reservedBytes reports the total bytes reserved for
+// the returned block (0 when uncompressed or reserveFn == nil) that the caller
+// owns and should release via releaseFn once b.Release() is called.
+func (i ColumnPartImage) ExtractDictionaryColumnBlockWithReserve(
+	colName string,
+	expectedCardinality uint32,
+	reserveFn func(int64) bool,
+	releaseFn func(int64),
+) (*RawDictionaryColumnBlock, int64, error) {
 	if err := i.validateForRead(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	sections := i.sectionsByKind(ColumnPartImageSectionDictionaries)
 	if len(sections) == 0 {
-		return nil, fmt.Errorf("typedcolumn: missing dictionary section for column %s", colName)
+		return nil, 0, fmt.Errorf("typedcolumn: missing dictionary section for column %s", colName)
 	}
 	if len(sections) != 1 {
-		return nil, fmt.Errorf("typedcolumn: image has %d dictionary sections, want 1", len(sections))
+		return nil, 0, fmt.Errorf("typedcolumn: image has %d dictionary sections, want 1", len(sections))
 	}
-	dictionaryBytes, err := i.dictionarySectionBytes(sections[0])
+	sec := sections[0]
+	var secReserved int64
+	if sec.Compression != CompressionNone && reserveFn != nil {
+		switch sec.Encoding {
+		case 0, EncodingDictionaryDense:
+			rawBytes := sec.RawBytes
+			if rawBytes <= 0 {
+				rawBytes = sec.Length
+			}
+			// Only enforce budget when rawBytes is within valid format bounds;
+			// out-of-bounds headers must fail closed as corruption in dictionarySectionBytes.
+			if rawBytes > 0 && rawBytes <= maxCompressedDictionarySectionRawBytes {
+				if !reserveFn(int64(rawBytes)) {
+					return nil, 0, ErrDictPointLookupBudgetExceeded
+				}
+				secReserved = int64(rawBytes)
+			}
+		}
+	}
+	dictionaryBytes, err := i.dictionarySectionBytes(sec)
 	if err != nil {
-		return nil, err
+		if secReserved > 0 && releaseFn != nil {
+			releaseFn(secReserved)
+		}
+		return nil, 0, err
 	}
-	return extractDictionaryColumnBlockFromSectionBytes(sections[0].Encoding, dictionaryBytes, colName, expectedCardinality)
+	rb, colReserved, err := extractDictionaryColumnBlockFromSectionBytesWithReserve(sec.Encoding, dictionaryBytes, colName, expectedCardinality, reserveFn, releaseFn)
+	if err != nil {
+		if secReserved > 0 && releaseFn != nil {
+			releaseFn(secReserved)
+		}
+		return nil, 0, err
+	}
+	if colReserved > 0 {
+		// Per-column decompression produced an independent buffer (rb.Owned == true),
+		// so the whole-section decompressed buffer is no longer retained by rb.
+		if secReserved > 0 && releaseFn != nil {
+			releaseFn(secReserved)
+		}
+		return rb, colReserved, nil
+	}
+	// rb.Data slices dictionaryBytes directly; if the section itself was
+	// decompressed into a fresh buffer, keep secReserved accounted until Release.
+	return rb, secReserved, nil
 }
 
-func extractDictionaryColumnBlockFromSectionBytes(encoding Encoding, dictionaryBytes []byte, colName string, expectedCardinality uint32) (*RawDictionaryColumnBlock, error) {
+func extractDictionaryColumnBlockFromSectionBytesWithReserve(
+	encoding Encoding,
+	dictionaryBytes []byte,
+	colName string,
+	expectedCardinality uint32,
+	reserveFn func(int64) bool,
+	releaseFn func(int64),
+) (*RawDictionaryColumnBlock, int64, error) {
 	switch encoding {
 	case EncodingDictionaryDense:
-		return extractDenseOrIndexedDictColumnBlock(dictionaryBytes, colName, expectedCardinality)
+		return extractDenseOrIndexedDictColumnBlockWithReserve(dictionaryBytes, colName, expectedCardinality, reserveFn, releaseFn)
 	case 0:
-		return extractLegacyRawDictColumnBlock(dictionaryBytes, colName, expectedCardinality)
+		rb, err := extractLegacyRawDictColumnBlock(dictionaryBytes, colName, expectedCardinality)
+		return rb, 0, err
 	default:
-		return nil, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", encoding)
+		return nil, 0, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", encoding)
 	}
 }
 
-func extractDenseOrIndexedDictColumnBlock(dictionaryBytes []byte, colName string, expectedCardinality uint32) (*RawDictionaryColumnBlock, error) {
+func extractDenseOrIndexedDictColumnBlockWithReserve(
+	dictionaryBytes []byte,
+	colName string,
+	expectedCardinality uint32,
+	reserveFn func(int64) bool,
+	releaseFn func(int64),
+) (*RawDictionaryColumnBlock, int64, error) {
 	dec := columnPartImageDecoder{data: dictionaryBytes}
 	magic, err := dec.u32()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if magic != dictionaryDenseMagic {
-		return nil, fmt.Errorf("typedcolumn: invalid dense dictionary magic 0x%x", magic)
+		return nil, 0, fmt.Errorf("typedcolumn: invalid dense dictionary magic 0x%x", magic)
 	}
 	version, err := dec.u16()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if version != dictionaryDenseVersion && version != dictionaryIndexedVersion {
-		return nil, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
+		return nil, 0, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
 	}
 	if reserved, err := dec.u16(); err != nil {
-		return nil, err
+		return nil, 0, err
 	} else if reserved != 0 {
-		return nil, fmt.Errorf("typedcolumn: dense dictionary reserved=%d want 0", reserved)
+		return nil, 0, fmt.Errorf("typedcolumn: dense dictionary reserved=%d want 0", reserved)
 	}
 	count, err := dec.u32()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if version == dictionaryIndexedVersion {
 		table, err := parseIndexedDictionaryTable(dictionaryBytes, &dec, count)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for _, col := range table {
 			if col.name != colName {
 				continue
 			}
 			if uint64(col.entryCount) != uint64(expectedCardinality) {
-				return nil, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", col.name, col.entryCount, expectedCardinality)
+				return nil, 0, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", col.name, col.entryCount, expectedCardinality)
 			}
 			var format RawDictBlockFormat
 			switch col.flags {
@@ -164,12 +234,12 @@ func extractDenseOrIndexedDictColumnBlock(dictionaryBytes []byte, colName string
 			case 0:
 				format = RawDictBlockIndexedRaw
 			default:
-				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s unsupported flags=0x%x", col.name, col.flags)
+				return nil, 0, fmt.Errorf("typedcolumn: indexed dictionary %s unsupported flags=0x%x", col.name, col.flags)
 			}
 			payload := dictionaryBytes[col.offset : col.offset+col.compressedLen]
 			if col.codec == CompressionNone {
 				if len(payload) != col.rawLen {
-					return nil, fmt.Errorf("typedcolumn: dictionary column %s bytes=%d want raw bytes=%d", col.name, len(payload), col.rawLen)
+					return nil, 0, fmt.Errorf("typedcolumn: dictionary column %s bytes=%d want raw bytes=%d", col.name, len(payload), col.rawLen)
 				}
 				rawDictPointBlocksExtracted.Add(1)
 				return &RawDictionaryColumnBlock{
@@ -178,9 +248,16 @@ func extractDenseOrIndexedDictColumnBlock(dictionaryBytes []byte, colName string
 					Format:  format,
 					Data:    payload,
 					Owned:   false,
-				}, nil
+				}, 0, nil
 			}
 			needCap := dictBlockNeededScratchCap(col.codec, col.rawLen)
+			var colReserved int64
+			if reserveFn != nil && needCap > 0 {
+				if !reserveFn(int64(needCap)) {
+					return nil, 0, ErrDictPointLookupBudgetExceeded
+				}
+				colReserved = int64(needCap)
+			}
 			var (
 				scratchHolder *[]byte
 				scratch       []byte
@@ -193,7 +270,10 @@ func extractDenseOrIndexedDictColumnBlock(dictionaryBytes []byte, colName string
 				if scratchHolder != nil {
 					putDictBlockScratch(scratchHolder, nextScratch)
 				}
-				return nil, err
+				if colReserved > 0 && releaseFn != nil {
+					releaseFn(colReserved)
+				}
+				return nil, 0, err
 			}
 			rawDictPointBlocksExtracted.Add(1)
 			rawDictPointBytesDecompressed.Add(int64(len(blockBytes)))
@@ -217,15 +297,15 @@ func extractDenseOrIndexedDictColumnBlock(dictionaryBytes []byte, colName string
 				Owned:         true,
 				scratchHolder: scratchHolder,
 				scratchBuf:    scratchBuf,
-			}, nil
+			}, colReserved, nil
 		}
-		return nil, fmt.Errorf("typedcolumn: missing dictionary for column %s", colName)
+		return nil, 0, fmt.Errorf("typedcolumn: missing dictionary for column %s", colName)
 	}
 
 	// Legacy v1 dense dictionary section.
 	total, err := dec.boundedCount(count, 8, "dictionaries")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var (
 		found        bool
@@ -237,29 +317,29 @@ func extractDenseOrIndexedDictColumnBlock(dictionaryBytes []byte, colName string
 	for idx := 0; idx < total; idx++ {
 		name, err := dec.str()
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if _, exists := seenNames[name]; exists {
-			return nil, fmt.Errorf("typedcolumn: duplicate dictionary %s", name)
+			return nil, 0, fmt.Errorf("typedcolumn: duplicate dictionary %s", name)
 		}
 		seenNames[name] = struct{}{}
 		entryCount, err := dec.u32()
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		entries, err := dec.boundedCount(entryCount, 4, "dictionary entries")
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		colStart := dec.offset
 		for j := 0; j < entries; j++ {
 			if _, err := dec.strBytes(); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 		if name == colName {
 			if uint64(entries) != uint64(expectedCardinality) {
-				return nil, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, expectedCardinality)
+				return nil, 0, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, expectedCardinality)
 			}
 			found = true
 			foundEntries = entries
@@ -268,10 +348,10 @@ func extractDenseOrIndexedDictColumnBlock(dictionaryBytes []byte, colName string
 		}
 	}
 	if err := dec.finish(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !found {
-		return nil, fmt.Errorf("typedcolumn: missing dictionary for column %s", colName)
+		return nil, 0, fmt.Errorf("typedcolumn: missing dictionary for column %s", colName)
 	}
 	rawDictPointBlocksExtracted.Add(1)
 	return &RawDictionaryColumnBlock{
@@ -280,7 +360,7 @@ func extractDenseOrIndexedDictColumnBlock(dictionaryBytes []byte, colName string
 		Format:  RawDictBlockLegacyDense,
 		Data:    dictionaryBytes[foundStart:foundEnd],
 		Owned:   false,
-	}, nil
+	}, 0, nil
 }
 
 func extractLegacyRawDictColumnBlock(dictionaryBytes []byte, colName string, expectedCardinality uint32) (*RawDictionaryColumnBlock, error) {
@@ -369,6 +449,42 @@ const dictPointLookupPerEntryOverheadBytes = 48
 // If copying the requested values would exceed maxBytes, it stops immediately
 // and returns ErrDictPointLookupBudgetExceeded.
 func (b *RawDictionaryColumnBlock) LookupValuesByCodesBounded(codes []uint32, requireStrictlyAscending bool, maxBytes int64) (map[uint32]string, int64, error) {
+	if maxBytes <= 0 {
+		return b.LookupValuesByCodesWithReserve(codes, requireStrictlyAscending, nil, nil)
+	}
+	var used int64
+	reserveFn := func(delta int64) bool {
+		if delta <= 0 {
+			return true
+		}
+		if used+delta > maxBytes {
+			return false
+		}
+		used += delta
+		return true
+	}
+	releaseFn := func(delta int64) {
+		if delta > 0 {
+			used -= delta
+		}
+	}
+	return b.LookupValuesByCodesWithReserve(codes, requireStrictlyAscending, reserveFn, releaseFn)
+}
+
+// LookupValuesByCodesWithReserve behaves like LookupValuesByCodes while
+// reserving map overhead and each copied string's byte length atomically via
+// reserveFn BEFORE allocating/copying. If reserveFn returns false, all bytes
+// reserved during this call are released via releaseFn and
+// ErrDictPointLookupBudgetExceeded is returned. On any error after reserving
+// bytes, releaseFn is invoked for all bytes reserved during this call before
+// returning. On success, reservedBytes reports the total bytes reserved (which
+// the caller owns and should release via releaseFn when no longer retained).
+func (b *RawDictionaryColumnBlock) LookupValuesByCodesWithReserve(
+	codes []uint32,
+	requireStrictlyAscending bool,
+	reserveFn func(int64) bool,
+	releaseFn func(int64),
+) (map[uint32]string, int64, error) {
 	if b == nil {
 		return nil, 0, fmt.Errorf("typedcolumn: nil raw dictionary block")
 	}
@@ -388,52 +504,79 @@ func (b *RawDictionaryColumnBlock) LookupValuesByCodesBounded(codes []uint32, re
 	slices.Sort(sorted)
 	sorted = slices.Compact(sorted)
 
+	var reserved int64
+	reserve := func(delta int64) bool {
+		if delta <= 0 {
+			return true
+		}
+		if reserveFn != nil && !reserveFn(delta) {
+			return false
+		}
+		reserved += delta
+		return true
+	}
+	rollback := func() {
+		if reserved > 0 && releaseFn != nil {
+			releaseFn(reserved)
+		}
+		reserved = 0
+	}
+
 	baseOverhead := int64(len(sorted)) * dictPointLookupPerEntryOverheadBytes
-	if maxBytes > 0 && baseOverhead > maxBytes {
+	if !reserve(baseOverhead) {
 		return nil, 0, ErrDictPointLookupBudgetExceeded
 	}
 
 	rawDictPointFullDecodeAvoided.Add(1)
 
+	var (
+		out map[uint32]string
+		err error
+	)
 	switch b.Format {
 	case RawDictBlockFrontCoded:
-		return b.lookupFrontCodedValuesByCodes(sorted, requireStrictlyAscending, maxBytes)
+		out, err = b.lookupFrontCodedValuesByCodes(sorted, requireStrictlyAscending, reserve)
 	case RawDictBlockDense, RawDictBlockLegacyDense:
-		return b.lookupDenseValuesByCodes(sorted, requireStrictlyAscending, maxBytes)
+		out, err = b.lookupDenseValuesByCodes(sorted, requireStrictlyAscending, reserve)
 	case RawDictBlockFSST:
-		return b.lookupFSSTValuesByCodes(sorted, requireStrictlyAscending, maxBytes)
+		out, err = b.lookupFSSTValuesByCodes(sorted, requireStrictlyAscending, reserve)
 	case RawDictBlockIndexedRaw, RawDictBlockLegacyRaw:
-		return b.lookupRawValuesByCodes(sorted, requireStrictlyAscending, maxBytes)
+		out, err = b.lookupRawValuesByCodes(sorted, requireStrictlyAscending, reserve)
 	default:
-		return nil, 0, fmt.Errorf("typedcolumn: dictionary %s unsupported raw block format %d", b.Name, b.Format)
+		err = fmt.Errorf("typedcolumn: dictionary %s unsupported raw block format %d", b.Name, b.Format)
 	}
+	if err != nil {
+		rollback()
+		return nil, 0, err
+	}
+	return out, reserved, nil
 }
 
-func (b *RawDictionaryColumnBlock) lookupFrontCodedValuesByCodes(sortedTargets []uint32, requireStrictlyAscending bool, maxBytes int64) (map[uint32]string, int64, error) {
+func (b *RawDictionaryColumnBlock) lookupFrontCodedValuesByCodes(sortedTargets []uint32, requireStrictlyAscending bool, reserve func(int64) bool) (map[uint32]string, error) {
 	blockBytes := b.Data
 	entries := b.Entries
 	nData := len(blockBytes)
 	if entries == 0 {
 		if nData == dictionaryFrontCodedHeaderBytes {
 			if total := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes]); total != 0 {
-				return nil, 0, fmt.Errorf("typedcolumn: front-coded dictionary %s empty entries with total_str_bytes=%d", b.Name, total)
+				return nil, fmt.Errorf("typedcolumn: front-coded dictionary %s empty entries with total_str_bytes=%d", b.Name, total)
 			}
 		} else if nData != 0 {
-			return nil, 0, fmt.Errorf("typedcolumn: front-coded dictionary %s trailing bytes=%d", b.Name, nData)
+			return nil, fmt.Errorf("typedcolumn: front-coded dictionary %s trailing bytes=%d", b.Name, nData)
 		}
 		b.Validated = true
 		b.StrictlyAscending = true
-		return make(map[uint32]string), 0, nil
+		return make(map[uint32]string), nil
 	}
 	if nData < dictionaryFrontCodedHeaderBytes {
-		return nil, 0, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s header: have %d bytes", b.Name, nData)
+		return nil, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s header: have %d bytes", b.Name, nData)
 	}
 	totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes])
 	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
-		return nil, 0, fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max=%d", b.Name, totalStrBytesU64, maxDictionaryDecodedBytes)
+		return nil, fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max=%d", b.Name, totalStrBytesU64, maxDictionaryDecodedBytes)
 	}
 	if maxExpanded := frontCodedDictExpandedBound(uint64(nData), uint64(maxDictionaryDecodedBytes)); totalStrBytesU64 > maxExpanded {
-		return nil, 0, fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", b.Name, totalStrBytesU64, maxExpanded, nData)
+		return nil, fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", b.Name, totalStrBytesU64, maxExpanded, nData)
 	}
 	totalStrBytes := int(totalStrBytesU64)
 	off := dictionaryFrontCodedHeaderBytes
@@ -444,16 +587,15 @@ func (b *RawDictionaryColumnBlock) lookupFrontCodedValuesByCodes(sortedTargets [
 
 	var curBuf []byte
 	out := make(map[uint32]string, len(sortedTargets))
-	usedBytes := int64(len(sortedTargets)) * dictPointLookupPerEntryOverheadBytes
 	ti := 0
 	nTargets := len(sortedTargets)
 
 	for j := 0; j < entries; j++ {
 		if canEarlyStop && ti >= nTargets {
-			return out, usedBytes, nil
+			return out, nil
 		}
 		if off >= nData {
-			return nil, 0, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", b.Name, j)
+			return nil, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", b.Name, j)
 		}
 		var sharedU64 uint64
 		if bt := blockBytes[off]; bt < 0x80 {
@@ -463,12 +605,12 @@ func (b *RawDictionaryColumnBlock) lookupFrontCodedValuesByCodes(sortedTargets [
 			var n int
 			sharedU64, n = binary.Uvarint(blockBytes[off:])
 			if n <= 0 {
-				return nil, 0, fmt.Errorf("typedcolumn: malformed front-coded dictionary %s shared varint at entry %d", b.Name, j)
+				return nil, fmt.Errorf("typedcolumn: malformed front-coded dictionary %s shared varint at entry %d", b.Name, j)
 			}
 			off += n
 		}
 		if off >= nData {
-			return nil, 0, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", b.Name, j)
+			return nil, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", b.Name, j)
 		}
 		var suffixLenU64 uint64
 		if bt := blockBytes[off]; bt < 0x80 {
@@ -478,27 +620,27 @@ func (b *RawDictionaryColumnBlock) lookupFrontCodedValuesByCodes(sortedTargets [
 			var n int
 			suffixLenU64, n = binary.Uvarint(blockBytes[off:])
 			if n <= 0 {
-				return nil, 0, fmt.Errorf("typedcolumn: malformed front-coded dictionary %s suffix varint at entry %d", b.Name, j)
+				return nil, fmt.Errorf("typedcolumn: malformed front-coded dictionary %s suffix varint at entry %d", b.Name, j)
 			}
 			off += n
 		}
 		if j == 0 && sharedU64 != 0 {
-			return nil, 0, fmt.Errorf("typedcolumn: front-coded dictionary %s entry 0 has non-zero shared prefix=%d", b.Name, sharedU64)
+			return nil, fmt.Errorf("typedcolumn: front-coded dictionary %s entry 0 has non-zero shared prefix=%d", b.Name, sharedU64)
 		}
 		if sharedU64 > uint64(prevLen) {
-			return nil, 0, fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d shared prefix=%d exceeds previous length=%d", b.Name, j, sharedU64, prevLen)
+			return nil, fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d shared prefix=%d exceeds previous length=%d", b.Name, j, sharedU64, prevLen)
 		}
 		if suffixLenU64 > uint64(nData-off) {
-			return nil, 0, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s suffix at entry %d: need %d bytes, have %d", b.Name, j, suffixLenU64, nData-off)
+			return nil, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s suffix at entry %d: need %d bytes, have %d", b.Name, j, suffixLenU64, nData-off)
 		}
 		shared := int(sharedU64)
 		suffixLen := int(suffixLenU64)
 		entryLen := shared + suffixLen
 		if entryLen > maxColumnPartImageStringBytes {
-			return nil, 0, fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", entryLen, maxColumnPartImageStringBytes)
+			return nil, fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", entryLen, maxColumnPartImageStringBytes)
 		}
 		if entryLen > totalStrBytes-pos {
-			return nil, 0, fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d overflows total_str_bytes=%d", b.Name, j, totalStrBytes)
+			return nil, fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d overflows total_str_bytes=%d", b.Name, j, totalStrBytes)
 		}
 		suffix := blockBytes[off : off+suffixLen]
 		if j > 0 && strictAsc {
@@ -518,7 +660,7 @@ func (b *RawDictionaryColumnBlock) lookupFrontCodedValuesByCodes(sortedTargets [
 				strictAsc = false
 			}
 			if !strictAsc && requireStrictlyAscending {
-				return nil, 0, fmt.Errorf("typedcolumn: front-coded dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
+				return nil, fmt.Errorf("typedcolumn: front-coded dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
 			}
 		}
 		curBuf = append(curBuf[:shared], suffix...)
@@ -526,34 +668,32 @@ func (b *RawDictionaryColumnBlock) lookupFrontCodedValuesByCodes(sortedTargets [
 		pos += entryLen
 		prevLen = entryLen
 		if ti < nTargets && uint32(j) == sortedTargets[ti] {
-			if maxBytes > 0 && usedBytes+int64(len(curBuf)) > maxBytes {
-				return nil, 0, ErrDictPointLookupBudgetExceeded
+			if !reserve(int64(len(curBuf))) {
+				return nil, ErrDictPointLookupBudgetExceeded
 			}
-			usedBytes += int64(len(curBuf))
 			out[uint32(j)] = string(curBuf)
 			ti++
 		}
 	}
 	if off != nData {
-		return nil, 0, fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+		return nil, fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
 	}
 	if pos != totalStrBytes {
-		return nil, 0, fmt.Errorf("typedcolumn: front-coded dictionary %s decoded bytes=%d want total_str_bytes=%d", b.Name, pos, totalStrBytes)
+		return nil, fmt.Errorf("typedcolumn: front-coded dictionary %s decoded bytes=%d want total_str_bytes=%d", b.Name, pos, totalStrBytes)
 	}
 	b.Validated = true
 	b.StrictlyAscending = strictAsc
-	return out, usedBytes, nil
+	return out, nil
 }
 
-func (b *RawDictionaryColumnBlock) lookupDenseValuesByCodes(sortedTargets []uint32, requireStrictlyAscending bool, maxBytes int64) (map[uint32]string, int64, error) {
+func (b *RawDictionaryColumnBlock) lookupDenseValuesByCodes(sortedTargets []uint32, requireStrictlyAscending bool, reserve func(int64) bool) (map[uint32]string, error) {
 	blockBytes := b.Data
 	entries := b.Entries
 	nData := len(blockBytes)
 	if uint64(entries)*4 > uint64(nData) {
-		return nil, 0, fmt.Errorf("typedcolumn: truncated column part image: need %d bytes for %d entries, have %d", uint64(entries)*4, entries, nData)
+		return nil, fmt.Errorf("typedcolumn: truncated column part image: need %d bytes for %d entries, have %d", uint64(entries)*4, entries, nData)
 	}
 	out := make(map[uint32]string, len(sortedTargets))
-	usedBytes := int64(len(sortedTargets)) * dictPointLookupPerEntryOverheadBytes
 	ti := 0
 	nTargets := len(sortedTargets)
 	off := 0
@@ -563,19 +703,19 @@ func (b *RawDictionaryColumnBlock) lookupDenseValuesByCodes(sortedTargets []uint
 
 	for j := 0; j < entries; j++ {
 		if canEarlyStop && ti >= nTargets {
-			return out, usedBytes, nil
+			return out, nil
 		}
 		if nData-off < 4 {
-			return nil, 0, fmt.Errorf("typedcolumn: truncated dense dictionary %s at entry %d", b.Name, j)
+			return nil, fmt.Errorf("typedcolumn: truncated dense dictionary %s at entry %d", b.Name, j)
 		}
 		strLenU32 := binary.LittleEndian.Uint32(blockBytes[off : off+4])
 		off += 4
 		if uint64(strLenU32) > uint64(maxColumnPartImageStringBytes) {
-			return nil, 0, fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", strLenU32, maxColumnPartImageStringBytes)
+			return nil, fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", strLenU32, maxColumnPartImageStringBytes)
 		}
 		strLen := int(strLenU32)
 		if strLen > nData-off {
-			return nil, 0, fmt.Errorf("typedcolumn: truncated dense dictionary %s value at entry %d: need %d, have %d", b.Name, j, strLen, nData-off)
+			return nil, fmt.Errorf("typedcolumn: truncated dense dictionary %s value at entry %d: need %d, have %d", b.Name, j, strLen, nData-off)
 		}
 		cur := blockBytes[off : off+strLen]
 		off += strLen
@@ -583,70 +723,69 @@ func (b *RawDictionaryColumnBlock) lookupDenseValuesByCodes(sortedTargets []uint
 			if bytes.Compare(prev, cur) >= 0 {
 				strictAsc = false
 				if requireStrictlyAscending {
-					return nil, 0, fmt.Errorf("typedcolumn: dense dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
+					return nil, fmt.Errorf("typedcolumn: dense dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
 				}
 			}
 		}
 		prev = cur
 		if ti < nTargets && uint32(j) == sortedTargets[ti] {
-			if maxBytes > 0 && usedBytes+int64(len(cur)) > maxBytes {
-				return nil, 0, ErrDictPointLookupBudgetExceeded
+			if !reserve(int64(len(cur))) {
+				return nil, ErrDictPointLookupBudgetExceeded
 			}
-			usedBytes += int64(len(cur))
 			out[uint32(j)] = string(cur)
 			ti++
 		}
 	}
 	if off != nData {
-		return nil, 0, fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+		return nil, fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
 	}
 	b.Validated = true
 	b.StrictlyAscending = strictAsc
-	return out, usedBytes, nil
+	return out, nil
 }
 
-func (b *RawDictionaryColumnBlock) lookupFSSTValuesByCodes(sortedTargets []uint32, requireStrictlyAscending bool, maxBytes int64) (map[uint32]string, int64, error) {
+func (b *RawDictionaryColumnBlock) lookupFSSTValuesByCodes(sortedTargets []uint32, requireStrictlyAscending bool, reserve func(int64) bool) (map[uint32]string, error) {
 	blockBytes := b.Data
 	entries := b.Entries
 	nData := len(blockBytes)
 	if entries == 0 {
 		if nData == dictionaryFrontCodedHeaderBytes {
 			if total := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes]); total != 0 {
-				return nil, 0, fmt.Errorf("typedcolumn: fsst dictionary %s empty entries with total_str_bytes=%d", b.Name, total)
+				return nil, fmt.Errorf("typedcolumn: fsst dictionary %s empty entries with total_str_bytes=%d", b.Name, total)
 			}
 		} else if nData != 0 {
-			return nil, 0, fmt.Errorf("typedcolumn: fsst dictionary %s trailing bytes=%d", b.Name, nData)
+			return nil, fmt.Errorf("typedcolumn: fsst dictionary %s trailing bytes=%d", b.Name, nData)
 		}
 		b.Validated = true
 		b.StrictlyAscending = true
-		return make(map[uint32]string), 0, nil
+		return make(map[uint32]string), nil
 	}
 	if nData < dictionaryFSSTHeaderBytes {
-		return nil, 0, fmt.Errorf("typedcolumn: truncated fsst dictionary %s header: have %d bytes", b.Name, nData)
+		return nil, fmt.Errorf("typedcolumn: truncated fsst dictionary %s header: have %d bytes", b.Name, nData)
 	}
 	totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes])
 	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
-		return nil, 0, fmt.Errorf("typedcolumn: fsst dictionary %s total_str_bytes=%d exceeds max=%d", b.Name, totalStrBytesU64, maxDictionaryDecodedBytes)
+		return nil, fmt.Errorf("typedcolumn: fsst dictionary %s total_str_bytes=%d exceeds max=%d", b.Name, totalStrBytesU64, maxDictionaryDecodedBytes)
 	}
 	if maxExpanded := FSSTDictExpandedBound(uint64(nData), uint64(maxDictionaryDecodedBytes)); totalStrBytesU64 > maxExpanded {
-		return nil, 0, fmt.Errorf("typedcolumn: fsst dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", b.Name, totalStrBytesU64, maxExpanded, nData)
+		return nil, fmt.Errorf("typedcolumn: fsst dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", b.Name, totalStrBytesU64, maxExpanded, nData)
 	}
 	off := dictionaryFrontCodedHeaderBytes
 	tblLenU64, n := binary.Uvarint(blockBytes[off:])
 	if n <= 0 {
-		return nil, 0, fmt.Errorf("typedcolumn: corrupt fsst dictionary %s table length varint", b.Name)
+		return nil, fmt.Errorf("typedcolumn: corrupt fsst dictionary %s table length varint", b.Name)
 	}
 	off += n
 	if tblLenU64 == 0 || tblLenU64 > uint64(nData-off) {
-		return nil, 0, fmt.Errorf("typedcolumn: truncated fsst dictionary %s table bytes=%d remaining=%d", b.Name, tblLenU64, nData-off)
+		return nil, fmt.Errorf("typedcolumn: truncated fsst dictionary %s table bytes=%d remaining=%d", b.Name, tblLenU64, nData-off)
 	}
 	tbl, err := UnmarshalFSSTTable(blockBytes[off : off+int(tblLenU64)])
 	if err != nil {
-		return nil, 0, fmt.Errorf("typedcolumn: invalid fsst dictionary %s table: %w", b.Name, err)
+		return nil, fmt.Errorf("typedcolumn: invalid fsst dictionary %s table: %w", b.Name, err)
 	}
 	off += int(tblLenU64)
 	if entries > nData-off {
-		return nil, 0, fmt.Errorf("typedcolumn: truncated fsst dictionary %s entries=%d remaining=%d", b.Name, entries, nData-off)
+		return nil, fmt.Errorf("typedcolumn: truncated fsst dictionary %s entries=%d remaining=%d", b.Name, entries, nData-off)
 	}
 
 	totalStrBytes := int(totalStrBytesU64)
@@ -654,25 +793,24 @@ func (b *RawDictionaryColumnBlock) lookupFSSTValuesByCodes(sortedTargets []uint3
 	strictAsc := true
 	canEarlyStop := b.Validated && (!requireStrictlyAscending || b.StrictlyAscending)
 	out := make(map[uint32]string, len(sortedTargets))
-	usedBytes := int64(len(sortedTargets)) * dictPointLookupPerEntryOverheadBytes
 	ti := 0
 	nTargets := len(sortedTargets)
 	var curBuf, prevBuf []byte
 
 	for j := 0; j < entries; j++ {
 		if canEarlyStop && ti >= nTargets {
-			return out, usedBytes, nil
+			return out, nil
 		}
 		if off >= nData {
-			return nil, 0, fmt.Errorf("typedcolumn: truncated fsst dictionary %s at entry %d", b.Name, j)
+			return nil, fmt.Errorf("typedcolumn: truncated fsst dictionary %s at entry %d", b.Name, j)
 		}
 		encLenU64, vn := binary.Uvarint(blockBytes[off:])
 		if vn <= 0 {
-			return nil, 0, fmt.Errorf("typedcolumn: corrupt fsst dictionary %s entry %d length varint", b.Name, j)
+			return nil, fmt.Errorf("typedcolumn: corrupt fsst dictionary %s entry %d length varint", b.Name, j)
 		}
 		off += vn
 		if encLenU64 > uint64(nData-off) {
-			return nil, 0, fmt.Errorf("typedcolumn: truncated fsst dictionary %s entry %d payload len=%d remaining=%d", b.Name, j, encLenU64, nData-off)
+			return nil, fmt.Errorf("typedcolumn: truncated fsst dictionary %s entry %d payload len=%d remaining=%d", b.Name, j, encLenU64, nData-off)
 		}
 		curBuf = curBuf[:0]
 		if encLenU64 > 0 {
@@ -683,51 +821,49 @@ func (b *RawDictionaryColumnBlock) lookupFSSTValuesByCodes(sortedTargets []uint3
 			var decErr error
 			curBuf, decErr = tbl.DecodeIntoBounded(curBuf, blockBytes[off:off+int(encLenU64)], budget)
 			if decErr != nil {
-				return nil, 0, fmt.Errorf("typedcolumn: decode fsst dictionary %s entry %d: %w", b.Name, j, decErr)
+				return nil, fmt.Errorf("typedcolumn: decode fsst dictionary %s entry %d: %w", b.Name, j, decErr)
 			}
 			off += int(encLenU64)
 		}
 		if len(curBuf) > maxColumnPartImageStringBytes {
-			return nil, 0, fmt.Errorf("typedcolumn: fsst dictionary %s entry %d bytes=%d exceeds max=%d", b.Name, j, len(curBuf), maxColumnPartImageStringBytes)
+			return nil, fmt.Errorf("typedcolumn: fsst dictionary %s entry %d bytes=%d exceeds max=%d", b.Name, j, len(curBuf), maxColumnPartImageStringBytes)
 		}
 		pos += len(curBuf)
 		if pos > totalStrBytes {
-			return nil, 0, fmt.Errorf("typedcolumn: fsst dictionary %s expanded bytes=%d exceeds header=%d", b.Name, pos, totalStrBytes)
+			return nil, fmt.Errorf("typedcolumn: fsst dictionary %s expanded bytes=%d exceeds header=%d", b.Name, pos, totalStrBytes)
 		}
 		if j > 0 && strictAsc {
 			if bytes.Compare(prevBuf, curBuf) >= 0 {
 				strictAsc = false
 				if requireStrictlyAscending {
-					return nil, 0, fmt.Errorf("typedcolumn: fsst dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
+					return nil, fmt.Errorf("typedcolumn: fsst dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
 				}
 			}
 		}
 		if ti < nTargets && uint32(j) == sortedTargets[ti] {
-			if maxBytes > 0 && usedBytes+int64(len(curBuf)) > maxBytes {
-				return nil, 0, ErrDictPointLookupBudgetExceeded
+			if !reserve(int64(len(curBuf))) {
+				return nil, ErrDictPointLookupBudgetExceeded
 			}
-			usedBytes += int64(len(curBuf))
 			out[uint32(j)] = string(curBuf)
 			ti++
 		}
 		prevBuf, curBuf = curBuf, prevBuf
 	}
 	if off != nData {
-		return nil, 0, fmt.Errorf("typedcolumn: fsst dictionary %s trailing bytes=%d", b.Name, nData-off)
+		return nil, fmt.Errorf("typedcolumn: fsst dictionary %s trailing bytes=%d", b.Name, nData-off)
 	}
 	if pos != totalStrBytes {
-		return nil, 0, fmt.Errorf("typedcolumn: fsst dictionary %s decoded bytes=%d want header=%d", b.Name, pos, totalStrBytes)
+		return nil, fmt.Errorf("typedcolumn: fsst dictionary %s decoded bytes=%d want header=%d", b.Name, pos, totalStrBytes)
 	}
 	b.Validated = true
 	b.StrictlyAscending = strictAsc
-	return out, usedBytes, nil
+	return out, nil
 }
 
-func (b *RawDictionaryColumnBlock) lookupRawValuesByCodes(sortedTargets []uint32, requireStrictlyAscending bool, maxBytes int64) (map[uint32]string, int64, error) {
+func (b *RawDictionaryColumnBlock) lookupRawValuesByCodes(sortedTargets []uint32, requireStrictlyAscending bool, reserve func(int64) bool) (map[uint32]string, error) {
 	dec := columnPartImageDecoder{data: b.Data}
 	entries := b.Entries
 	out := make(map[uint32]string, len(sortedTargets))
-	usedBytes := int64(len(sortedTargets)) * dictPointLookupPerEntryOverheadBytes
 	wantSet := make(map[uint32]struct{}, len(sortedTargets))
 	for _, c := range sortedTargets {
 		wantSet[c] = struct{}{}
@@ -739,13 +875,13 @@ func (b *RawDictionaryColumnBlock) lookupRawValuesByCodes(sortedTargets []uint32
 	for j := 0; j < entries; j++ {
 		code, err := dec.i64()
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		if code < 0 || uint64(code) >= uint64(entries) {
-			return nil, 0, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", b.Name, code, entries)
+			return nil, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", b.Name, code, entries)
 		}
 		if seen[code] {
-			return nil, 0, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s", code, b.Name)
+			return nil, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s", code, b.Name)
 		}
 		seen[code] = true
 		if code != int64(j) {
@@ -753,7 +889,7 @@ func (b *RawDictionaryColumnBlock) lookupRawValuesByCodes(sortedTargets []uint32
 		}
 		rawStr, err := dec.strBytes()
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		if j > 0 && inOrder && strictAsc {
 			if bytes.Compare(prev, rawStr) >= 0 {
@@ -762,15 +898,14 @@ func (b *RawDictionaryColumnBlock) lookupRawValuesByCodes(sortedTargets []uint32
 		}
 		prev = rawStr
 		if _, ok := wantSet[uint32(code)]; ok {
-			if maxBytes > 0 && usedBytes+int64(len(rawStr)) > maxBytes {
-				return nil, 0, ErrDictPointLookupBudgetExceeded
+			if !reserve(int64(len(rawStr))) {
+				return nil, ErrDictPointLookupBudgetExceeded
 			}
-			usedBytes += int64(len(rawStr))
 			out[uint32(code)] = string(rawStr)
 		}
 	}
 	if err := dec.finish(); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if !inOrder {
 		// Verify strict ascending by dense code order if codes were stored out-of-order.
@@ -790,11 +925,11 @@ func (b *RawDictionaryColumnBlock) lookupRawValuesByCodes(sortedTargets []uint32
 		}
 	}
 	if requireStrictlyAscending && !strictAsc {
-		return nil, 0, fmt.Errorf("typedcolumn: raw dictionary %s is not strictly bytewise ascending", b.Name)
+		return nil, fmt.Errorf("typedcolumn: raw dictionary %s is not strictly bytewise ascending", b.Name)
 	}
 	b.Validated = true
 	b.StrictlyAscending = strictAsc
-	return out, usedBytes, nil
+	return out, nil
 }
 
 // LookupCodesBySortedStrings resolves a strictly ascending slice of target
@@ -839,9 +974,9 @@ func (b *RawDictionaryColumnBlock) LookupCodesBySortedStrings(sortedTargets []st
 	case RawDictBlockFrontCoded:
 		return b.lookupFrontCodedCodesBySortedStrings(sortedTargets, res, requireStrictlyAscending)
 	case RawDictBlockDense, RawDictBlockLegacyDense:
-		return b.lookupDenseCodesBySortedStrings(sortedTargets, res, requireStrictlyAscending)
+		return b.lookupDenseCodesBySortedStrings(sortedTargets, res, requireStrictlyAscending, false)
 	case RawDictBlockFSST:
-		return b.lookupFSSTCodesBySortedStrings(sortedTargets, res, requireStrictlyAscending)
+		return b.lookupFSSTCodesBySortedStrings(sortedTargets, res, requireStrictlyAscending, false)
 	case RawDictBlockIndexedRaw, RawDictBlockLegacyRaw:
 		return b.lookupRawCodesBySortedStrings(sortedTargets, res, requireStrictlyAscending)
 	default:
@@ -1131,15 +1266,15 @@ func (b *RawDictionaryColumnBlock) lookupFrontCodedCodesUnsorted(sortedTargets [
 	return res, nil
 }
 
-func (b *RawDictionaryColumnBlock) lookupDenseCodesBySortedStrings(sortedTargets []string, res []int32, requireStrictlyAscending bool) ([]int32, error) {
+func (b *RawDictionaryColumnBlock) lookupDenseCodesBySortedStrings(sortedTargets []string, res []int32, requireStrictlyAscending bool, forceUnsorted bool) ([]int32, error) {
 	blockBytes := b.Data
 	entries := b.Entries
 	nData := len(blockBytes)
 	if uint64(entries)*4 > uint64(nData) {
 		return nil, fmt.Errorf("typedcolumn: truncated dense dictionary %s", b.Name)
 	}
-	canEarlyStop := b.Validated && b.StrictlyAscending
-	useUnsorted := b.Validated && !b.StrictlyAscending
+	canEarlyStop := !forceUnsorted && b.Validated && b.StrictlyAscending
+	useUnsorted := forceUnsorted || (b.Validated && !b.StrictlyAscending)
 	if useUnsorted && requireStrictlyAscending {
 		return nil, fmt.Errorf("typedcolumn: dense dictionary %s is not strictly bytewise ascending", b.Name)
 	}
@@ -1191,13 +1326,12 @@ func (b *RawDictionaryColumnBlock) lookupDenseCodesBySortedStrings(sortedTargets
 					if requireStrictlyAscending {
 						return nil, fmt.Errorf("typedcolumn: dense dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
 					}
-					// Restart in unsorted mode.
-					b.Validated = true
-					b.StrictlyAscending = false
+					// Restart in unsorted mode without prematurely marking Validated;
+					// Validated is set only after the unsorted pass validates to EOF.
 					for i := range res {
 						res[i] = -1
 					}
-					return b.lookupDenseCodesBySortedStrings(sortedTargets, res, false)
+					return b.lookupDenseCodesBySortedStrings(sortedTargets, res, false, true)
 				}
 			}
 			prev = cur
@@ -1218,7 +1352,7 @@ func (b *RawDictionaryColumnBlock) lookupDenseCodesBySortedStrings(sortedTargets
 	return res, nil
 }
 
-func (b *RawDictionaryColumnBlock) lookupFSSTCodesBySortedStrings(sortedTargets []string, res []int32, requireStrictlyAscending bool) ([]int32, error) {
+func (b *RawDictionaryColumnBlock) lookupFSSTCodesBySortedStrings(sortedTargets []string, res []int32, requireStrictlyAscending bool, forceUnsorted bool) ([]int32, error) {
 	blockBytes := b.Data
 	entries := b.Entries
 	nData := len(blockBytes)
@@ -1250,8 +1384,8 @@ func (b *RawDictionaryColumnBlock) lookupFSSTCodesBySortedStrings(sortedTargets 
 		return nil, fmt.Errorf("typedcolumn: truncated fsst dictionary %s entries", b.Name)
 	}
 
-	canEarlyStop := b.Validated && b.StrictlyAscending
-	useUnsorted := b.Validated && !b.StrictlyAscending
+	canEarlyStop := !forceUnsorted && b.Validated && b.StrictlyAscending
+	useUnsorted := forceUnsorted || (b.Validated && !b.StrictlyAscending)
 	if useUnsorted && requireStrictlyAscending {
 		return nil, fmt.Errorf("typedcolumn: fsst dictionary %s is not strictly bytewise ascending", b.Name)
 	}
@@ -1317,12 +1451,12 @@ func (b *RawDictionaryColumnBlock) lookupFSSTCodesBySortedStrings(sortedTargets 
 					if requireStrictlyAscending {
 						return nil, fmt.Errorf("typedcolumn: fsst dictionary %s is not strictly bytewise ascending at code %d", b.Name, j)
 					}
-					b.Validated = true
-					b.StrictlyAscending = false
+					// Restart in unsorted mode without prematurely marking Validated;
+					// Validated is set only after the unsorted pass validates to EOF.
 					for i := range res {
 						res[i] = -1
 					}
-					return b.lookupFSSTCodesBySortedStrings(sortedTargets, res, false)
+					return b.lookupFSSTCodesBySortedStrings(sortedTargets, res, false, true)
 				}
 			}
 			if ti < nTargets {
@@ -1348,7 +1482,7 @@ func (b *RawDictionaryColumnBlock) lookupFSSTCodesBySortedStrings(sortedTargets 
 
 func (b *RawDictionaryColumnBlock) lookupRawCodesBySortedStrings(sortedTargets []string, res []int32, requireStrictlyAscending bool) ([]int32, error) {
 	if !b.Validated {
-		if _, _, err := b.lookupRawValuesByCodes(nil, requireStrictlyAscending, 0); err != nil {
+		if _, err := b.lookupRawValuesByCodes(nil, requireStrictlyAscending, func(int64) bool { return true }); err != nil {
 			return nil, err
 		}
 	} else if requireStrictlyAscending && !b.StrictlyAscending {

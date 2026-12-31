@@ -287,6 +287,27 @@ func (cp *CompiledPlan) tryExecColumnarDictTopKFreq(
 		return nil, false, nil
 	}
 
+	var rows []Row
+	if len(res.Groups) > 0 {
+		tuples := make([][]Value, len(res.Groups))
+		for i, g := range res.Groups {
+			var keyVal Value
+			if g.IsNull {
+				keyVal = NullValue()
+			} else {
+				keyVal = StringValue(g.Value)
+			}
+			tuples[i] = []Value{keyVal, Int64Value(g.Count)}
+		}
+		rows, err = cp.finalizeGroupedTuples(ctx, tuples, stats)
+		if err != nil {
+			if errors.Is(err, ErrMemoryLimitExceeded) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+	}
+
 	dictTopKFreqLastRuns.Add(1)
 	if hook := dictTopKFreqLastResHook.Load(); hook != nil && *hook != nil {
 		(*hook)(res)
@@ -301,26 +322,5 @@ func (cp *CompiledPlan) tryExecColumnarDictTopKFreq(
 	}
 	notifyColumnarPreFilterStatsHook(res.ScanStats)
 
-	if len(res.Groups) == 0 {
-		return nil, true, nil
-	}
-
-	tuples := make([][]Value, len(res.Groups))
-	for i, g := range res.Groups {
-		var keyVal Value
-		if g.IsNull {
-			keyVal = NullValue()
-		} else {
-			keyVal = StringValue(g.Value)
-		}
-		tuples[i] = []Value{keyVal, Int64Value(g.Count)}
-	}
-	rows, err := cp.finalizeGroupedTuples(ctx, tuples, stats)
-	if err != nil {
-		if errors.Is(err, ErrMemoryLimitExceeded) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
 	return rows, true, nil
 }

@@ -287,7 +287,18 @@ func execUpdateCore(
 ) (int64, UpdateStats, error) {
 	ctx = ensureColumnDefaultStatementCtx(ctx)
 	var stats UpdateStats
-	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
+	var (
+		unlock func()
+		err    error
+	)
+	if stmt.From != nil {
+		// UPDATE ... FROM evaluates assignments against joined row snapshots
+		// before applying them; serialize direct ExecUpdate callers on the
+		// target table (matching execUpdateReturning) to prevent lost updates.
+		unlock, err = acquireTableWriteLock(ctx, mgr, stmt.Table)
+	} else {
+		unlock, err = acquireTableReadLock(ctx, mgr, stmt.Table)
+	}
 	if err != nil {
 		return 0, stats, err
 	}

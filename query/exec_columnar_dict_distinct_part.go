@@ -3329,6 +3329,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, error) {
+	if isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, p.valSlot) {
+		return cp.execColumnarDictKeyPartitionedCountDistinctString(
+			ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, workers, maxMem, maxScan, stats,
+		)
+	}
 	if workers < 1 {
 		workers = 1
 	}
@@ -6285,5 +6290,1867 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		return nil, true, nil
 	}
 	rows, err := cp.finalizeGroupedTuples(ctx, combined, stats)
+	return rows, true, err
+}
+
+// ============================================================================
+// 2-Phase Value-Hash-Partitioned 128-bit String COUNT(DISTINCT) (e.g. JSONBench Q2)
+// ============================================================================
+//
+// For single string-key GROUP BY queries with COUNT(DISTINCT string_col) and
+// zero or more sibling scalar aggregates (e.g. COUNT(*), SUM, AVG, MIN, MAX):
+//   - Phase 1 (parallel per-worker):
+//       1. Maps active group-key dict codes to dense per-worker localGroupIDs
+//          (O(1) generation-stamped array per part), accumulating sibling
+//          aggregates directly into a pooled bytesKeyTypedGroupTable.
+//       2. Deduplicates repeat (localGroupID, valCode) pairs within a part via
+//          a 1-entry consecutive cache + fixed L1/L2 generation-stamped direct-
+//          mapped cache before hashing or scattering.
+//       3. Lazily hashes each active distinct-value dictionary entry ONCE per
+//          part using 128-bit xxh3.Hash128 (hi, lo uint64) — never bare 64-bit
+//          hashes — and scatters compact pointer-free 24-byte records
+//          {localGroupID, hLo, hHi} into `numParts` value-hash partitions
+//          (`hLo >> partShift`). Value-hash partitioning eliminates hot-key
+//          skew completely (even on 15-group tables like JSONBench bluesky).
+//   - Phase 1.5: Merges per-worker localGroups into globalGroups and builds
+//     flat localGroupID -> globalGroupID remap tables, releasing Phase-1
+//     scratches and local group tables before Phase 2.
+//   - Phase 2 (parallel L2-resident): Workers claim value-hash partitions
+//     largest-first, remap groupIDs, and deduplicate (globalGroupID, hLo, hHi)
+//     in a pooled pointer-free 1-byte-tag flat hash set (`strDistinct128Set`),
+//     summing disjoint per-partition distinct counts into globalDistinctCounts.
+//   - Phase 3: Finalizes tuples via finalizeGroupedTuples (HAVING, ORDER BY,
+//     LIMIT, OFFSET, PostProject).
+
+const (
+	strDistinctRecBytes              = 24 // unsafe.Sizeof(strDistinctRec{})
+	strDistinctValHashSlotBytes      = 24 // unsafe.Sizeof(strDistinctValHashSlot{})
+	strDistinctPairCacheSlots        = 4096
+	strDistinctPairCacheMask         = strDistinctPairCacheSlots - 1
+	strDistinctPairCacheBytes        = strDistinctPairCacheSlots * 16
+	strDistinctMaxPooled128SetSlots  = 1 << 18 // 262,144 slots (~6.5 MiB)
+	strDistinctMaxPooledValHashBytes = 16 << 20
+	strDistinctMinChunkRecs          = 64
+	strDistinctMaxChunkRecs          = 2048 // 48 KiB per pointer-free chunk
+	strDistinctLocalCountMaxGroups   = 4096
+)
+
+var (
+	dictDistinctStrPartExecHits atomic.Int64
+	strDistinct128SetPool       sync.Pool // *strDistinct128Set
+	strDistinctScratchPool      sync.Pool // *strDistinctBatchScratch
+)
+
+type strDistinctRec struct {
+	groupID uint32
+	_       uint32
+	hLo     uint64
+	hHi     uint64
+}
+
+type strDistinctValHashSlot struct {
+	gen uint32
+	_   uint32
+	hLo uint64
+	hHi uint64
+}
+
+type strDistinctPairCacheSlot struct {
+	gen     uint32
+	groupID uint32
+	valCode uint32
+	_       uint32
+}
+
+type strDistinct128Set struct {
+	tags  []uint8
+	slots []strDistinctRec
+	count int
+	limit int
+}
+
+func (s *strDistinct128Set) approxBytes() int64 {
+	return int64(cap(s.tags)) + int64(cap(s.slots))*strDistinctRecBytes
+}
+
+func acquireStrDistinct128Set(initSlots int, maxBudget, maxMem int64, curMem, peakMem *atomic.Int64, heldBytes *int64) (*strDistinct128Set, error) {
+	if initSlots < 64 {
+		initSlots = 64
+	}
+	c := 64
+	for c < initSlots {
+		c <<= 1
+	}
+	if p := strDistinct128SetPool.Get(); p != nil {
+		s := p.(*strDistinct128Set)
+		b := s.approxBytes()
+		if b > 0 && (maxBudget <= 0 || b <= maxBudget) && tryReserveAtomicMem(curMem, peakMem, b, maxMem) {
+			clear(s.tags)
+			s.count = 0
+			*heldBytes = b
+			return s, nil
+		}
+		strDistinct128SetPool.Put(s)
+	}
+	if maxBudget > 0 {
+		for c > 64 && int64(c)*(1+strDistinctRecBytes) > maxBudget {
+			c >>= 1
+		}
+	}
+	need := int64(c) * (1 + strDistinctRecBytes)
+	if !tryReserveAtomicMem(curMem, peakMem, need, maxMem) {
+		return nil, ErrMemoryLimitExceeded
+	}
+	*heldBytes = need
+	return &strDistinct128Set{
+		tags:  make([]uint8, c),
+		slots: make([]strDistinctRec, c),
+		limit: (c * 7) / 10,
+	}, nil
+}
+
+func releaseStrDistinct128Set(s *strDistinct128Set, curMem *atomic.Int64, heldBytes *int64) {
+	if *heldBytes > 0 {
+		curMem.Add(-*heldBytes)
+		*heldBytes = 0
+	}
+	if s == nil {
+		return
+	}
+	if len(s.tags) >= 64 && cap(s.tags) <= strDistinctMaxPooled128SetSlots && cap(s.slots) >= cap(s.tags) {
+		s.count = 0
+		strDistinct128SetPool.Put(s)
+	}
+}
+
+func (s *strDistinct128Set) reset() {
+	if s.count > 0 {
+		clear(s.tags)
+		s.count = 0
+	}
+}
+
+func (s *strDistinct128Set) growCharged(maxMem int64, curMem, peakMem *atomic.Int64, heldBytes *int64) error {
+	newCap := len(s.tags) * 2
+	if newCap < 64 {
+		newCap = 64
+	}
+	newBytes := int64(newCap) * (1 + strDistinctRecBytes)
+	// Charge full new allocation peak (old + new coexist during rehash), then
+	// refund old allocation once replaced.
+	if !tryReserveAtomicMem(curMem, peakMem, newBytes, maxMem) {
+		return ErrMemoryLimitExceeded
+	}
+	newTags := make([]uint8, newCap)
+	newSlots := make([]strDistinctRec, newCap)
+	mask := uint64(newCap - 1)
+	oldTags := s.tags
+	oldSlots := s.slots
+	for i, tg := range oldTags {
+		if tg == 0 {
+			continue
+		}
+		sl := oldSlots[i]
+		pos := (sl.hLo ^ uint64(sl.groupID)*0x9e3779b97f4a7c15) & mask
+		for newTags[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		newTags[pos] = tg
+		newSlots[pos] = sl
+	}
+	oldHeld := *heldBytes
+	s.tags = newTags
+	s.slots = newSlots
+	s.limit = (newCap * 7) / 10
+	*heldBytes = newBytes
+	if oldHeld > 0 {
+		curMem.Add(-oldHeld)
+	}
+	return nil
+}
+
+func (s *strDistinct128Set) insertCharged(gid uint32, hLo, hHi uint64, maxMem int64, curMem, peakMem *atomic.Int64, heldBytes *int64) (bool, error) {
+	tag := uint8(hHi >> 56)
+	if tag == 0 {
+		tag = 1
+	}
+	tags := s.tags
+	slots := s.slots
+	mask := uint64(len(tags) - 1)
+	pos := (hLo ^ uint64(gid)*0x9e3779b97f4a7c15) & mask
+	for {
+		tg := tags[pos]
+		if tg == 0 {
+			break
+		}
+		if tg == tag {
+			sl := &slots[pos]
+			if sl.hLo == hLo && sl.hHi == hHi && sl.groupID == gid {
+				return false, nil
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+	if s.count >= s.limit {
+		if err := s.growCharged(maxMem, curMem, peakMem, heldBytes); err != nil {
+			return false, err
+		}
+		tags = s.tags
+		slots = s.slots
+		mask = uint64(len(tags) - 1)
+		pos = (hLo ^ uint64(gid)*0x9e3779b97f4a7c15) & mask
+		for tags[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+	}
+	tags[pos] = tag
+	slots[pos] = strDistinctRec{groupID: gid, hLo: hLo, hHi: hHi}
+	s.count++
+	return true, nil
+}
+
+type strDistinctBatchScratch struct {
+	keyCodeMap    []dictDistinctCodeSlot
+	keyCodeGen    uint32
+	valHash       []strDistinctValHashSlot
+	valHashGen    uint32
+	pairCache     []strDistinctPairCacheSlot
+	pairCacheGen  uint32
+	hasLastPart   bool
+	lastPartGen   uint64
+	lastPartID    uint64
+	lastPartIdx   int
+	lastKeyIsDict bool
+	lastValIsDict bool
+	lastKeyDict   int
+	lastValDict   int
+	selRows       []int
+	lutScratch    []uint8
+	lutScratch2   []uint8
+	accounted     int64
+}
+
+func (s *strDistinctBatchScratch) approxBytes() int64 {
+	return int64(cap(s.keyCodeMap))*8 +
+		int64(cap(s.valHash))*strDistinctValHashSlotBytes +
+		int64(cap(s.pairCache))*16
+}
+
+func acquireStrDistinctScratch(maxBudget int64) *strDistinctBatchScratch {
+	if maxBudget <= 0 || maxBudget >= 64<<10 {
+		if p := strDistinctScratchPool.Get(); p != nil {
+			s := p.(*strDistinctBatchScratch)
+			if maxBudget <= 0 || s.approxBytes() <= maxBudget {
+				s.hasLastPart = false
+				s.selRows = s.selRows[:0]
+				s.accounted = 0
+				return s
+			}
+			strDistinctScratchPool.Put(s)
+		}
+	}
+	return &strDistinctBatchScratch{}
+}
+
+func releaseStrDistinctScratch(s *strDistinctBatchScratch) {
+	if s == nil {
+		return
+	}
+	if int64(cap(s.keyCodeMap))*8 > maxPooledDictDistinctCodeMapBytes {
+		s.keyCodeMap = nil
+		s.keyCodeGen = 0
+	}
+	if int64(cap(s.valHash))*strDistinctValHashSlotBytes > strDistinctMaxPooledValHashBytes {
+		s.valHash = nil
+		s.valHashGen = 0
+	}
+	if int64(cap(s.selRows))*intElemBytes > maxPooledSelRowsBytes {
+		s.selRows = nil
+	} else {
+		s.selRows = s.selRows[:0]
+	}
+	if int64(cap(s.lutScratch)) > maxPooledColumnarSlabBytes {
+		s.lutScratch = nil
+	} else {
+		s.lutScratch = s.lutScratch[:0]
+	}
+	if int64(cap(s.lutScratch2)) > maxPooledColumnarSlabBytes {
+		s.lutScratch2 = nil
+	} else {
+		s.lutScratch2 = s.lutScratch2[:0]
+	}
+	s.hasLastPart = false
+	s.accounted = 0
+	if s.approxBytes() > 0 || cap(s.selRows) > 0 || cap(s.lutScratch) > 0 || cap(s.lutScratch2) > 0 {
+		strDistinctScratchPool.Put(s)
+	}
+}
+
+func (s *strDistinctBatchScratch) ensureKeyCodeMap(dictLen int, resetGen bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	if dictLen <= 0 {
+		return false
+	}
+	if len(s.keyCodeMap) < dictLen {
+		allocCap := dictDistinctSlabAllocCap(dictLen)
+		newBytes := int64(allocCap) * 8
+		oldBytes := int64(cap(s.keyCodeMap)) * 8
+		delta := newBytes - oldBytes
+		if delta > 0 && !tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
+			return false
+		}
+		s.keyCodeMap = make([]dictDistinctCodeSlot, allocCap)
+		s.keyCodeGen = 1
+		if delta > 0 {
+			s.accounted += delta
+		}
+		return true
+	}
+	if resetGen || s.keyCodeGen == 0 {
+		s.keyCodeGen++
+		if s.keyCodeGen == 0 {
+			clear(s.keyCodeMap)
+			s.keyCodeGen = 1
+		}
+	}
+	return true
+}
+
+func (s *strDistinctBatchScratch) ensureValHash(dictLen int, resetGen bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	if dictLen <= 0 {
+		return false
+	}
+	if len(s.valHash) < dictLen {
+		allocCap := dictDistinctSlabAllocCap(dictLen)
+		newBytes := int64(allocCap) * strDistinctValHashSlotBytes
+		oldBytes := int64(cap(s.valHash)) * strDistinctValHashSlotBytes
+		delta := newBytes - oldBytes
+		if maxMem > 0 && newBytes > maxMem/2 {
+			return false
+		}
+		if delta > 0 && !tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
+			return false
+		}
+		s.valHash = make([]strDistinctValHashSlot, allocCap)
+		s.valHashGen = 1
+		if delta > 0 {
+			s.accounted += delta
+		}
+		return true
+	}
+	if resetGen || s.valHashGen == 0 {
+		s.valHashGen++
+		if s.valHashGen == 0 {
+			clear(s.valHash)
+			s.valHashGen = 1
+		}
+	}
+	return true
+}
+
+func (s *strDistinctBatchScratch) ensurePairCache(resetGen bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	if len(s.pairCache) == 0 {
+		if maxMem > 0 && strDistinctPairCacheBytes > maxMem/4 {
+			return false
+		}
+		if !tryReserveAtomicMem(curMem, peakMem, strDistinctPairCacheBytes, maxMem) {
+			return false
+		}
+		s.pairCache = make([]strDistinctPairCacheSlot, strDistinctPairCacheSlots)
+		s.pairCacheGen = 1
+		s.accounted += strDistinctPairCacheBytes
+		return true
+	}
+	if resetGen || s.pairCacheGen == 0 {
+		s.pairCacheGen++
+		if s.pairCacheGen == 0 {
+			clear(s.pairCache)
+			s.pairCacheGen = 1
+		}
+	}
+	return true
+}
+
+type strDistinctPartBuf struct {
+	chunks        [][]strDistinctRec
+	buf           []strDistinctRec
+	recCount      int
+	compactedRecs int
+	accounted     int64
+}
+
+func (pb *strDistinctPartBuf) approxBytes() int64 {
+	total := int64(cap(pb.buf)) * strDistinctRecBytes
+	for _, ch := range pb.chunks {
+		total += int64(cap(ch)) * strDistinctRecBytes
+	}
+	return total
+}
+
+func (pb *strDistinctPartBuf) releaseAll(curMem *atomic.Int64) {
+	pb.chunks = nil
+	pb.buf = nil
+	pb.recCount = 0
+	pb.compactedRecs = 0
+	if pb.accounted > 0 {
+		if curMem != nil {
+			curMem.Add(-pb.accounted)
+		}
+		pb.accounted = 0
+	}
+}
+
+func (pb *strDistinctPartBuf) compactInPlace(
+	compSet *strDistinct128Set,
+	compSetHeld *int64,
+	minRecs, maxRecs int,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	if pb.recCount == 0 || pb.recCount <= pb.compactedRecs {
+		return nil
+	}
+	compSet.reset()
+	var dedup []strDistinctRec
+	var dedupChunks [][]strDistinctRec
+	var dedupAccounted int64
+
+	appendUnique := func(rec strDistinctRec) error {
+		inserted, err := compSet.insertCharged(rec.groupID, rec.hLo, rec.hHi, maxMem, curMem, peakMem, compSetHeld)
+		if err != nil {
+			return err
+		}
+		if !inserted {
+			return nil
+		}
+		if len(dedup) == cap(dedup) {
+			if len(dedup) > 0 {
+				dedupChunks = append(dedupChunks, dedup)
+			}
+			want := minRecs
+			if len(dedupChunks) > 0 {
+				want = min(cap(dedup)*2, maxRecs)
+			}
+			if want < minRecs {
+				want = minRecs
+			}
+			addB := int64(want) * strDistinctRecBytes
+			if !tryReserveAtomicMem(curMem, peakMem, addB, maxMem) {
+				return ErrMemoryLimitExceeded
+			}
+			dedup = make([]strDistinctRec, 0, want)
+			dedupAccounted += addB
+		}
+		dedup = append(dedup, rec)
+		return nil
+	}
+
+	rollback := func() {
+		if dedupAccounted > 0 {
+			curMem.Add(-dedupAccounted)
+		}
+	}
+
+	for _, ch := range pb.chunks {
+		for _, rec := range ch {
+			if err := appendUnique(rec); err != nil {
+				rollback()
+				return err
+			}
+		}
+	}
+	for _, rec := range pb.buf {
+		if err := appendUnique(rec); err != nil {
+			rollback()
+			return err
+		}
+	}
+
+	oldAcc := pb.accounted
+	pb.chunks = dedupChunks
+	pb.buf = dedup
+	pb.recCount = compSet.count
+	pb.compactedRecs = compSet.count
+	pb.accounted = dedupAccounted
+	if oldAcc > 0 {
+		curMem.Add(-oldAcc)
+	}
+	return nil
+}
+
+func dictColBytesAt(col *collections.ProjectedColumnSlice, code int64) ([]byte, bool) {
+	if col.DictBytes != nil {
+		if code < 0 || int(code) >= len(col.DictBytes) {
+			return nil, false
+		}
+		return col.DictBytes[code], true
+	}
+	if len(col.DictOffsets) > 1 {
+		if code < 0 || int(code)+1 >= len(col.DictOffsets) {
+			return nil, false
+		}
+		return col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]], true
+	}
+	if col.Dict != nil {
+		if code < 0 || int(code) >= len(col.Dict) {
+			return nil, false
+		}
+		s := col.Dict[code]
+		return unsafe.Slice(unsafe.StringData(s), len(s)), true
+	}
+	return nil, false
+}
+
+func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
+	ctx context.Context,
+	p pairHashPlan,
+	fastFilter []columnarFastPred,
+	hasFastFilter bool,
+	sameColDictFilter bool,
+	zonePreds []collections.ColumnZonePredicate,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	stats *ExecutionStats,
+) ([]Row, bool, error) {
+	if workers < 1 {
+		workers = 1
+	}
+	phase1Workers := phase1ScatterWorkers(workers)
+	numParts, partShift := chooseDictDistinctParts(workers, maxMem)
+	pressureWatermark := (maxMem * 3) / 4
+	tinyBudget := maxMem > 0 && maxMem < 1<<20
+
+	minRecs := strDistinctMinChunkRecs
+	maxRecs := strDistinctMaxChunkRecs
+	if tinyBudget {
+		minRecs = 16
+		maxRecs = 128
+	} else if maxMem > 0 && maxMem < 16<<20 {
+		minRecs = 32
+		maxRecs = 512
+	}
+
+	var preFilter *columnarPreFilterSpec
+	useLazyDictLike := hasFastFilter && !sameColDictFilter && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
+	deferLikeFromPreFilter := useLazyDictLike && maxScan <= 0 && cp.allowsRawDictFilterCallbacks(ctx)
+	if hasFastFilter {
+		if deferLikeFromPreFilter {
+			preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
+		} else {
+			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
+		}
+	}
+	if hasFastFilter && deferLikeFromPreFilter && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
+		filteredZone := filterLazyDictDistinctZonePreds(preFilter.preFilterColumns(), zonePreds)
+		if len(filteredZone) != len(zonePreds) {
+			zonePreds = filteredZone
+			fastFilter = append([]columnarFastPred(nil), fastFilter...)
+			bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
+			if preFilter != nil {
+				preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, phase1Workers, false)
+			}
+		}
+	}
+	var filterOnlyCols []bool
+	if hasFastFilter && len(zonePreds) > 0 {
+		filterOnlyCols = computePairHashFilterOnlyColumns(cp, p, fastFilter, zonePreds)
+	}
+
+	var (
+		workerPartLUTs   []columnarPartLUTCache
+		workerLazyCaches []columnarLazyDictLikeCache
+		sameColCaches    []sameColDictFilterCache
+		workerSelRows    [][]int
+		selRowsBudget    int64
+	)
+	if maxMem > 0 {
+		selRowsBudget = max(maxMem/int64(phase1Workers*8), 4096)
+	}
+	if hasFastFilter {
+		workerPartLUTs = make([]columnarPartLUTCache, phase1Workers)
+		workerSelRows = make([][]int, phase1Workers)
+		defer func() {
+			for i := range workerSelRows {
+				if workerSelRows[i] != nil {
+					releaseSelRowsSlab(workerSelRows[i])
+					workerSelRows[i] = nil
+				}
+			}
+		}()
+		if useLazyDictLike {
+			workerLazyCaches = make([]columnarLazyDictLikeCache, phase1Workers)
+			defer func() {
+				for i := range workerLazyCaches {
+					workerLazyCaches[i].release()
+				}
+			}()
+		}
+		if sameColDictFilter {
+			sameColCaches = make([]sameColDictFilterCache, phase1Workers)
+		}
+	}
+
+	var (
+		scanCount   atomic.Int64
+		curMem      atomic.Int64
+		peakMem     atomic.Int64
+		fallbackHit atomic.Bool
+		schemaReady atomic.Bool
+		schemaMu    sync.Mutex
+
+		lockedKeyKinds []collections.ProjectedColumnKind
+		lockedSibKinds []siblingAggKind
+
+		workerGroups         = make([]*bytesKeyTypedGroupTable, phase1Workers)
+		workerGroupBytes     = make([]int64, phase1Workers)
+		workerGroupAggStrCap = make([]int64, phase1Workers)
+		workerScratches      = make([]*strDistinctBatchScratch, phase1Workers)
+		workerParts          = make([][]strDistinctPartBuf, phase1Workers)
+		workerCompSets       = make([]*strDistinct128Set, phase1Workers)
+		workerCompSetHeld    = make([]int64, phase1Workers)
+	)
+	if preFilter != nil {
+		preFilter.setMemoryBudget(&curMem, maxMem)
+		defer preFilter.release()
+	}
+	for i := range workerPartLUTs {
+		workerPartLUTs[i].setMemoryBudget(&curMem, maxMem)
+	}
+	if len(workerPartLUTs) > 0 {
+		defer func() {
+			for i := range workerPartLUTs {
+				workerPartLUTs[i].release()
+			}
+		}()
+	}
+	for i := range sameColCaches {
+		sameColCaches[i].setMemoryBudget(&curMem, maxMem)
+	}
+	if len(sameColCaches) > 0 {
+		defer func() {
+			for i := range sameColCaches {
+				sameColCaches[i].release()
+			}
+		}()
+	}
+	for i := range workerLazyCaches {
+		workerLazyCaches[i].setMemoryBudget(&curMem, &peakMem, maxMem)
+	}
+
+	numSib := len(p.siblingAggs)
+	singleCountStar := numSib == 1 && p.siblingAggs[0].op == AggCountStar
+	sem := cp.opts.NullSemantics
+
+	releaseWorkerScratch := func(w int) {
+		if sc := workerScratches[w]; sc != nil {
+			if sc.accounted > 0 {
+				curMem.Add(-sc.accounted)
+				sc.accounted = 0
+			}
+			releaseStrDistinctScratch(sc)
+			workerScratches[w] = nil
+		}
+		if cs := workerCompSets[w]; cs != nil {
+			releaseStrDistinct128Set(cs, &curMem, &workerCompSetHeld[w])
+			workerCompSets[w] = nil
+		}
+	}
+	releaseWorkerGroup := func(w int) {
+		if g := workerGroups[w]; g != nil {
+			if workerGroupBytes[w] > 0 {
+				curMem.Add(-workerGroupBytes[w])
+				workerGroupBytes[w] = 0
+			}
+			if workerGroupAggStrCap[w] > 0 {
+				curMem.Add(-workerGroupAggStrCap[w])
+				workerGroupAggStrCap[w] = 0
+			}
+			releaseBytesKeyTypedGroupTable(g)
+			workerGroups[w] = nil
+		}
+	}
+	releaseWorkerParts := func(w int) {
+		if wp := workerParts[w]; wp != nil {
+			for pi := range wp {
+				wp[pi].releaseAll(&curMem)
+			}
+			workerParts[w] = nil
+		}
+	}
+	defer func() {
+		for w := 0; w < phase1Workers; w++ {
+			releaseWorkerScratch(w)
+			releaseWorkerGroup(w)
+			releaseWorkerParts(w)
+		}
+	}()
+
+	getWorkerCompSet := func(w int) (*strDistinct128Set, error) {
+		if workerCompSets[w] != nil {
+			return workerCompSets[w], nil
+		}
+		var capBudget int64
+		if maxMem > 0 {
+			capBudget = max(maxMem/int64(phase1Workers*4), 1)
+		}
+		s, err := acquireStrDistinct128Set(256, capBudget, maxMem, &curMem, &peakMem, &workerCompSetHeld[w])
+		if err != nil {
+			return nil, err
+		}
+		workerCompSets[w] = s
+		return s, nil
+	}
+
+	compactWorkerParts := func(w int, skipPart int) error {
+		wp := workerParts[w]
+		if wp == nil {
+			return nil
+		}
+		cs, err := getWorkerCompSet(w)
+		if err != nil {
+			return err
+		}
+		for pi := 0; pi < numParts; pi++ {
+			if pi == skipPart {
+				continue
+			}
+			if err := wp[pi].compactInPlace(cs, &workerCompSetHeld[w], minRecs, maxRecs, maxMem, &curMem, &peakMem); err != nil {
+				releaseStrDistinct128Set(cs, &curMem, &workerCompSetHeld[w])
+				workerCompSets[w] = nil
+				return err
+			}
+		}
+		if skipPart >= 0 {
+			if err := wp[skipPart].compactInPlace(cs, &workerCompSetHeld[w], minRecs, maxRecs, maxMem, &curMem, &peakMem); err != nil {
+				releaseStrDistinct128Set(cs, &curMem, &workerCompSetHeld[w])
+				workerCompSets[w] = nil
+				return err
+			}
+		}
+		releaseStrDistinct128Set(cs, &curMem, &workerCompSetHeld[w])
+		workerCompSets[w] = nil
+		return nil
+	}
+
+	appendPartRec := func(w int, wp []strDistinctPartBuf, rec strDistinctRec) error {
+		partIdx := int(rec.hLo >> partShift)
+		pb := &wp[partIdx]
+		if len(pb.buf) < cap(pb.buf) {
+			pb.buf = append(pb.buf, rec)
+			pb.recCount++
+			return nil
+		}
+		uncomp := pb.recCount - pb.compactedRecs
+		underPressure := maxMem > 0 && (tinyBudget || curMem.Load() >= pressureWatermark)
+		if (uncomp >= max(dictDistinctPartCompactMin, pb.compactedRecs) && pb.recCount >= maxRecs) ||
+			(underPressure && uncomp > 0) {
+			if cs, cerr := getWorkerCompSet(w); cerr == nil {
+				_ = pb.compactInPlace(cs, &workerCompSetHeld[w], minRecs, maxRecs, maxMem, &curMem, &peakMem)
+				if underPressure {
+					releaseStrDistinct128Set(cs, &curMem, &workerCompSetHeld[w])
+					workerCompSets[w] = nil
+				}
+				if len(pb.buf) < cap(pb.buf) {
+					pb.buf = append(pb.buf, rec)
+					pb.recCount++
+					return nil
+				}
+			}
+		}
+		wantCap := minRecs
+		if cap(pb.buf) > 0 {
+			wantCap = min(cap(pb.buf)*2, maxRecs)
+		}
+		addBytes := int64(wantCap) * strDistinctRecBytes
+		if !tryReserveAtomicMem(&curMem, &peakMem, addBytes, maxMem) {
+			if err := compactWorkerParts(w, partIdx); err != nil {
+				return err
+			}
+			if len(pb.buf) < cap(pb.buf) {
+				pb.buf = append(pb.buf, rec)
+				pb.recCount++
+				return nil
+			}
+			wantCap = minRecs
+			addBytes = int64(wantCap) * strDistinctRecBytes
+			if !tryReserveAtomicMem(&curMem, &peakMem, addBytes, maxMem) {
+				return ErrMemoryLimitExceeded
+			}
+		}
+		if len(pb.buf) > 0 {
+			pb.chunks = append(pb.chunks, pb.buf)
+		}
+		pb.buf = make([]strDistinctRec, 1, wantCap)
+		pb.buf[0] = rec
+		pb.recCount++
+		pb.accounted += addBytes
+		return nil
+	}
+
+	var dictReqs map[string]collections.ProjectedDictRequirement
+	if hasFastFilter {
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
+	}
+	usePreFilterGranule := preFilter != nil
+	useZeroCopyGranules := preFilter == nil
+	scanOpts := collections.ColumnarBatchScanOptions{
+		EnforceRLS:                    true,
+		Workers:                       phase1Workers,
+		ZonePredicates:                zonePreds,
+		FilterOnlyColumns:             filterOnlyCols,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
+		PopulateDictHashes:            false,
+		DictRequirements:              dictReqs,
+		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
+		ZeroCopyGranules:              useZeroCopyGranules,
+		PreFilterColumns:              preFilter.preFilterColumns(),
+	}
+	if usePreFilterGranule {
+		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
+	}
+	if deferLikeFromPreFilter {
+		preCols := preFilter.preFilterColumns()
+		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
+			return workerLazyCaches[workerID].evalPartDictLikePrefilter(cp.columnarFields, preCols, fastFilter, gen, partID, partIdx, lookup)
+		}
+		var granuleDictCols []string
+		for i := range fastFilter {
+			fp := &fastFilter[i]
+			if !isExpensiveDictLikePred(fp) || fp.negated || fp.slotIdx < 0 || fp.slotIdx >= len(cp.columnarFields) {
+				continue
+			}
+			colName := cp.columnarFields[fp.slotIdx]
+			skip := false
+			for _, pc := range preCols {
+				if pc == colName {
+					skip = true
+					break
+				}
+			}
+			if skip {
+				continue
+			}
+			seen := false
+			for _, existing := range granuleDictCols {
+				if existing == colName {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				granuleDictCols = append(granuleDictCols, colName)
+			}
+		}
+		if len(granuleDictCols) > 0 {
+			scanOpts.GranuleDictColFilterCols = granuleDictCols
+			scanOpts.GranuleDictColFilter = func(workerID int, gen, partID uint64, partIdx int, col *collections.ProjectedColumnSlice, visible []bool) bool {
+				return workerLazyCaches[workerID].granuleMatchesCachedDictLike(cp.columnarFields, fastFilter, gen, partID, partIdx, col, visible)
+			}
+		}
+	}
+
+	// Phase 1: Parallel per-worker dict-code group lookup + lazy 128-bit val hashing + value-hash scatter.
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if fallbackHit.Load() {
+			return errUnnestEarlyStop
+		}
+		if workerID < 0 || workerID >= phase1Workers {
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		if batch.Rows == 0 {
+			return nil
+		}
+
+		if !schemaReady.Load() {
+			schemaMu.Lock()
+			if !schemaReady.Load() && !fallbackHit.Load() {
+				kk, sk, vk, singleI64, ok := classifyDistinctBatchSchemaWithValKind(batch, p, sem, true)
+				if !ok || singleI64 || len(kk) != 1 || kk[0] != collections.ProjectedColumnString || vk != collections.ProjectedColumnString {
+					fallbackHit.Store(true)
+					schemaMu.Unlock()
+					return errUnnestEarlyStop
+				}
+				lockedKeyKinds = kk
+				lockedSibKinds = sk
+				schemaReady.Store(true)
+			}
+			schemaMu.Unlock()
+			if fallbackHit.Load() {
+				return errUnnestEarlyStop
+			}
+		}
+
+		if !validateDistinctBatchSchemaWithValKind(batch, p, lockedKeyKinds, lockedSibKinds, collections.ProjectedColumnString, sem) {
+			fallbackHit.Store(true)
+			return errUnnestEarlyStop
+		}
+
+		if preFilter == nil {
+			visCount := columnarBatchVisibleRows(batch)
+			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+				return ErrScanLimitExceeded
+			}
+		}
+
+		sc := workerScratches[workerID]
+		useSameColDictPushdown := sameColDictFilter
+
+		var (
+			matched        []int
+			lutScratch     []uint8
+			lutScratch2    []uint8
+			filterMode     dictKeyFilterMode
+			filterLUT      []uint8
+			filterCode     int64
+			batchHasFilter bool
+		)
+
+		keyCol0 := &batch.Columns[p.keySlots[0]]
+		if useSameColDictPushdown {
+			if ((keyCol0.Valid != nil || keyCol0.Missing != nil) && sem != NullSemanticsSQL) || !isDictStringColumn(keyCol0, batch.Rows) {
+				fallbackHit.Store(true)
+				return errUnnestEarlyStop
+			}
+			if sc != nil {
+				lutScratch = sc.lutScratch
+				lutScratch2 = sc.lutScratch2
+			}
+			var ferr error
+			filterMode, filterCode, _, filterLUT, ferr = resolveSameColDictFilter(
+				&sameColCaches[workerID],
+				preFilter,
+				workerID,
+				batch,
+				keyCol0,
+				fastFilter,
+				sem,
+				&lutScratch,
+				&lutScratch2,
+			)
+			if ferr != nil {
+				return ferr
+			}
+			if sc != nil {
+				sc.lutScratch = lutScratch
+				sc.lutScratch2 = lutScratch2
+			} else if filterMode == dictFilterEmpty {
+				lutScratch = nil
+				lutScratch2 = nil
+				sameColCaches[workerID].release()
+			}
+			if filterMode == dictFilterEmpty {
+				return nil
+			}
+		} else if hasFastFilter && !allColumnarFastPredsAlwaysTrue(batch, fastFilter, sem) {
+			batchHasFilter = true
+			var selRows []int
+			if sc != nil {
+				if sc.selRows == nil && !tinyBudget {
+					sc.selRows = acquireSelRowsSlab(selRowsBudget)
+				}
+				selRows = sc.selRows[:0]
+			} else if workerSelRows != nil {
+				if workerSelRows[workerID] == nil && !tinyBudget {
+					workerSelRows[workerID] = acquireSelRowsSlab(selRowsBudget)
+				}
+				selRows = workerSelRows[workerID][:0]
+			}
+			if cachedLUTs, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, cachedLUTs, cachedOrder, selRows)
+				if sc != nil {
+					sc.selRows = matched[:0]
+				} else if workerSelRows != nil {
+					workerSelRows[workerID] = matched[:0]
+				}
+				if len(matched) == 0 {
+					return nil
+				}
+			} else if useLazyDictLike {
+				if cachedLUTs, preToFull := preFilter.cachedLUTsForPart(workerID, batch); len(cachedLUTs) > 0 {
+					workerLazyCaches[workerID].seedCachedLUTs(batch, fastFilter, cachedLUTs, preToFull)
+				}
+				var ok bool
+				matched, ok = workerLazyCaches[workerID].evalFilter(batch, fastFilter, selRows, sem)
+				if !ok {
+					if err := workerLazyCaches[workerID].takeBudgetErr(); err != nil {
+						return err
+					}
+					fallbackHit.Store(true)
+					return errUnnestEarlyStop
+				}
+				if sc != nil {
+					sc.selRows = matched[:0]
+				} else if workerSelRows != nil {
+					workerSelRows[workerID] = matched[:0]
+				}
+				if len(matched) == 0 {
+					return nil
+				}
+			} else {
+				luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, sem)
+				if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+					return err
+				}
+				if !ok {
+					fallbackHit.Store(true)
+					return errUnnestEarlyStop
+				}
+				if impossible {
+					return nil
+				}
+				if allTrue {
+					batchHasFilter = false
+				} else {
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selRows)
+					if sc != nil {
+						sc.selRows = matched[:0]
+					} else if workerSelRows != nil {
+						workerSelRows[workerID] = matched[:0]
+					}
+					if len(matched) == 0 {
+						return nil
+					}
+				}
+			}
+		}
+
+		// Lazily initialize worker state once the worker sees surviving rows.
+		if sc == nil {
+			var scratchCap int64
+			if maxMem > 0 {
+				avail := maxMem - curMem.Load()
+				if avail < 1 {
+					avail = 1
+				}
+				scratchCap = max(min(maxMem/4, avail/2), 1)
+			}
+			sc = acquireStrDistinctScratch(scratchCap)
+			if initB := sc.approxBytes(); initB > 0 {
+				if !tryReserveAtomicMem(&curMem, &peakMem, initB, maxMem) {
+					releaseStrDistinctScratch(sc)
+					sc = &strDistinctBatchScratch{}
+				} else {
+					sc.accounted = initB
+				}
+			}
+			sc.lutScratch = lutScratch
+			sc.lutScratch2 = lutScratch2
+			if matched != nil {
+				if sc.selRows != nil {
+					releaseSelRowsSlab(sc.selRows)
+				}
+				sc.selRows = matched[:0]
+				if workerSelRows != nil {
+					workerSelRows[workerID] = nil
+				}
+			}
+			workerScratches[workerID] = sc
+		}
+		lg := workerGroups[workerID]
+		if lg == nil {
+			var lgCap int64
+			if maxMem > 0 {
+				lgCap = max(maxMem/int64(phase1Workers*4), 1)
+			}
+			lg = acquireBytesKeyTypedGroupTable(64, numSib, lgCap)
+			initB := lg.approxBytes()
+			initAggStr := int64(cap(lg.aggStrArena))
+			if !tryReserveAtomicMem(&curMem, &peakMem, initB+initAggStr, maxMem) {
+				releaseBytesKeyTypedGroupTable(lg)
+				lg = newBytesKeyTypedGroupTable(64, numSib)
+				initB = lg.approxBytes()
+				initAggStr = int64(cap(lg.aggStrArena))
+				if !tryReserveAtomicMem(&curMem, &peakMem, initB+initAggStr, maxMem) {
+					return ErrMemoryLimitExceeded
+				}
+			}
+			workerGroups[workerID] = lg
+			workerGroupBytes[workerID] = initB
+			workerGroupAggStrCap[workerID] = initAggStr
+		}
+		wp := workerParts[workerID]
+		if wp == nil {
+			wp = make([]strDistinctPartBuf, numParts)
+			workerParts[workerID] = wp
+		}
+
+		vCol := &batch.Columns[p.valSlot]
+		keyNullable := keyCol0.Valid != nil || keyCol0.Missing != nil
+		valNullable := vCol.Valid != nil || vCol.Missing != nil
+		keyIsDict := isDictStringColumn(keyCol0, batch.Rows)
+		valIsDict := isDictStringColumn(vCol, batch.Rows)
+		keyDictLen := 0
+		if keyIsDict {
+			keyDictLen = dictColumnLen(keyCol0)
+		}
+		valDictLen := 0
+		if valIsDict {
+			valDictLen = dictColumnLen(vCol)
+		}
+
+		samePart := sc.hasLastPart &&
+			(batch.Generation != 0 || batch.PartID != 0) &&
+			batch.Generation == sc.lastPartGen &&
+			batch.PartID == sc.lastPartID &&
+			batch.PartIdx == sc.lastPartIdx &&
+			keyIsDict == sc.lastKeyIsDict &&
+			valIsDict == sc.lastValIsDict &&
+			keyDictLen == sc.lastKeyDict &&
+			valDictLen == sc.lastValDict
+		sc.hasLastPart = true
+		sc.lastPartGen = batch.Generation
+		sc.lastPartID = batch.PartID
+		sc.lastPartIdx = batch.PartIdx
+		sc.lastKeyIsDict = keyIsDict
+		sc.lastValIsDict = valIsDict
+		sc.lastKeyDict = keyDictLen
+		sc.lastValDict = valDictLen
+
+		useKeyCodeMap := keyIsDict && keyDictLen > 0 && sc.ensureKeyCodeMap(keyDictLen, !samePart, maxMem, &curMem, &peakMem)
+		useValHashCache := valIsDict && valDictLen > 0 && sc.ensureValHash(valDictLen, !samePart, maxMem, &curMem, &peakMem)
+		usePairCache := !tinyBudget && valIsDict && valDictLen > 0 && sc.ensurePairCache(!samePart, maxMem, &curMem, &peakMem)
+
+		keyCodeMap := sc.keyCodeMap
+		keyCodeGen := sc.keyCodeGen
+		valHash := sc.valHash
+		valHashGen := sc.valHashGen
+		pairCache := sc.pairCache
+		pairCacheGen := sc.pairCacheGen
+
+		keyCodesU32 := keyCol0.DictCodesU32
+		keyHasU32 := len(keyCodesU32) == batch.Rows
+		keyCodes := keyCol0.DictCodes
+		valCodesU32 := vCol.DictCodesU32
+		valHasU32 := len(valCodesU32) == batch.Rows
+		valCodes := vCol.DictCodes
+		uKeyDict := uint64(keyDictLen)
+		uValDict := uint64(valDictLen)
+
+		getKeyCode := func(r int) int64 {
+			if keyHasU32 {
+				return int64(keyCodesU32[r])
+			}
+			return keyCodes[r]
+		}
+		getValCode := func(r int) int64 {
+			if valHasU32 {
+				return int64(valCodesU32[r])
+			}
+			return valCodes[r]
+		}
+
+		chargeLocalGroups := func() error {
+			curB := lg.approxBytes()
+			if curB > workerGroupBytes[workerID] {
+				delta := curB - workerGroupBytes[workerID]
+				if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+					if err := compactWorkerParts(workerID, -1); err != nil {
+						return err
+					}
+					if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+						return ErrMemoryLimitExceeded
+					}
+				}
+				workerGroupBytes[workerID] = curB
+			}
+			return nil
+		}
+
+		resolveLocalGroup := func(r int) (int, error) {
+			if keyNullable && ((keyCol0.Missing != nil && keyCol0.Missing[r]) || (keyCol0.Valid != nil && !keyCol0.Valid[r])) {
+				gi, isNew := lg.findOrInsertNull()
+				if isNew {
+					if err := chargeLocalGroups(); err != nil {
+						return -1, err
+					}
+				}
+				return gi, nil
+			}
+			if keyIsDict {
+				c := getKeyCode(r)
+				if uint64(c) >= uKeyDict {
+					gi, isNew := lg.findOrInsertNull()
+					if isNew {
+						if err := chargeLocalGroups(); err != nil {
+							return -1, err
+						}
+					}
+					return gi, nil
+				}
+				if useKeyCodeMap {
+					sl := &keyCodeMap[c]
+					if sl.gen == keyCodeGen {
+						return int(sl.entry), nil
+					}
+					kb, ok := dictColBytesAt(keyCol0, c)
+					if !ok {
+						gi, isNew := lg.findOrInsertNull()
+						if isNew {
+							if err := chargeLocalGroups(); err != nil {
+								return -1, err
+							}
+						}
+						return gi, nil
+					}
+					h := xxh3.Hash(kb)
+					gi, isNew, okIns := lg.findOrInsertBytes(kb, h)
+					if !okIns {
+						fallbackHit.Store(true)
+						return -1, errUnnestEarlyStop
+					}
+					if isNew {
+						if err := chargeLocalGroups(); err != nil {
+							return -1, err
+						}
+					}
+					sl.gen = keyCodeGen
+					sl.entry = int32(gi)
+					return gi, nil
+				}
+				kb, ok := dictColBytesAt(keyCol0, c)
+				if !ok {
+					gi, isNew := lg.findOrInsertNull()
+					if isNew {
+						if err := chargeLocalGroups(); err != nil {
+							return -1, err
+						}
+					}
+					return gi, nil
+				}
+				gi, isNew, okIns := lg.findOrInsertBytes(kb, xxh3.Hash(kb))
+				if !okIns {
+					fallbackHit.Store(true)
+					return -1, errUnnestEarlyStop
+				}
+				if isNew {
+					if err := chargeLocalGroups(); err != nil {
+						return -1, err
+					}
+				}
+				return gi, nil
+			}
+			s := keyCol0.Strings[r]
+			kb := unsafe.Slice(unsafe.StringData(s), len(s))
+			gi, isNew, okIns := lg.findOrInsertBytes(kb, xxh3.Hash(kb))
+			if !okIns {
+				fallbackHit.Store(true)
+				return -1, errUnnestEarlyStop
+			}
+			if isNew {
+				if err := chargeLocalGroups(); err != nil {
+					return -1, err
+				}
+			}
+			return gi, nil
+		}
+
+		var (
+			lastPairLG      uint32
+			lastPairValCode uint32
+			hasLastPair     bool
+		)
+
+		processRow := func(r int) error {
+			gi, gerr := resolveLocalGroup(r)
+			if gerr != nil {
+				return gerr
+			}
+			if singleCountStar {
+				lg.aggs[gi].count++
+			} else if numSib > 0 {
+				oldAggStrCap := int64(cap(lg.aggStrArena))
+				base := gi * numSib
+				fits, uerr := updateTypedAggsRow(
+					batch, p.siblingAggs, lockedSibKinds,
+					lg.aggs[base:base+numSib], &lg.aggStrArena,
+					r, sem, maxMem, &curMem, &peakMem,
+				)
+				if newCap := int64(cap(lg.aggStrArena)); newCap > oldAggStrCap {
+					workerGroupAggStrCap[workerID] += newCap - oldAggStrCap
+				}
+				if uerr != nil {
+					return uerr
+				}
+				if !fits {
+					fallbackHit.Store(true)
+					return errUnnestEarlyStop
+				}
+			}
+
+			// COUNT(DISTINCT did) ignores NULL/missing values.
+			if valNullable && ((vCol.Missing != nil && vCol.Missing[r]) || (vCol.Valid != nil && !vCol.Valid[r])) {
+				return nil
+			}
+
+			lgU32 := uint32(gi)
+			var hLo, hHi uint64
+			if valIsDict {
+				vc := getValCode(r)
+				if uint64(vc) >= uValDict {
+					return nil
+				}
+				vcU32 := uint32(vc)
+				if hasLastPair && lgU32 == lastPairLG && vcU32 == lastPairValCode {
+					return nil
+				}
+				lastPairLG = lgU32
+				lastPairValCode = vcU32
+				hasLastPair = true
+
+				if usePairCache {
+					pcIdx := (uint64(lgU32)*0x9e3779b97f4a7c15 ^ uint64(vcU32)*0xbf58476d1ce4e5b9) & strDistinctPairCacheMask
+					pc := &pairCache[pcIdx]
+					if pc.gen == pairCacheGen && pc.groupID == lgU32 && pc.valCode == vcU32 {
+						return nil
+					}
+					pc.gen = pairCacheGen
+					pc.groupID = lgU32
+					pc.valCode = vcU32
+				}
+
+				if useValHashCache {
+					vh := &valHash[vc]
+					if vh.gen == valHashGen {
+						hLo = vh.hLo
+						hHi = vh.hHi
+					} else {
+						vb, ok := dictColBytesAt(vCol, vc)
+						if !ok {
+							return nil
+						}
+						h128 := xxh3.Hash128(vb)
+						hLo = h128.Lo
+						hHi = h128.Hi
+						vh.gen = valHashGen
+						vh.hLo = hLo
+						vh.hHi = hHi
+					}
+				} else {
+					vb, ok := dictColBytesAt(vCol, vc)
+					if !ok {
+						return nil
+					}
+					h128 := xxh3.Hash128(vb)
+					hLo = h128.Lo
+					hHi = h128.Hi
+				}
+			} else {
+				h128 := xxh3.HashString128(vCol.Strings[r])
+				hLo = h128.Lo
+				hHi = h128.Hi
+			}
+
+			return appendPartRec(workerID, wp, strDistinctRec{
+				groupID: lgU32,
+				hLo:     hLo,
+				hHi:     hHi,
+			})
+		}
+
+		n := batch.Rows
+		vis := batch.Visible
+		if useSameColDictPushdown {
+			switch filterMode {
+			case dictFilterSingleExcl:
+				excl := filterCode
+				for r := 0; r < n; r++ {
+					if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+						continue
+					}
+					c := getKeyCode(r)
+					if c == excl || uint64(c) >= uKeyDict {
+						continue
+					}
+					if err := processRow(r); err != nil {
+						return err
+					}
+					if r&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			case dictFilterSingleIncl:
+				incl := filterCode
+				for r := 0; r < n; r++ {
+					if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+						continue
+					}
+					if getKeyCode(r) != incl {
+						continue
+					}
+					if err := processRow(r); err != nil {
+						return err
+					}
+					if r&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			case dictFilterLUTMode:
+				for r := 0; r < n; r++ {
+					if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+						continue
+					}
+					c := getKeyCode(r)
+					if uint64(c) >= uKeyDict || filterLUT[c] == 0 {
+						continue
+					}
+					if err := processRow(r); err != nil {
+						return err
+					}
+					if r&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			case dictFilterAll:
+				for r := 0; r < n; r++ {
+					if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+						continue
+					}
+					if uint64(getKeyCode(r)) >= uKeyDict {
+						continue
+					}
+					if err := processRow(r); err != nil {
+						return err
+					}
+					if r&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		} else if batchHasFilter {
+			for i, r := range matched {
+				if err := processRow(r); err != nil {
+					return err
+				}
+				if i&1023 == 1023 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if vis != nil && !vis[r] {
+					continue
+				}
+				if err := processRow(r); err != nil {
+					return err
+				}
+				if r&1023 == 1023 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if fallbackHit.Load() && errors.Is(err, errUnnestEarlyStop) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	if fallbackHit.Load() {
+		return nil, false, nil
+	}
+
+	// Count initialized workers and release all Phase-1 scratches & filter caches
+	// before Phase 1.5 / Phase 2 so peak memory stays minimal.
+	var initWorkers int64
+	for w := 0; w < phase1Workers; w++ {
+		if workerParts[w] != nil || workerGroups[w] != nil {
+			initWorkers++
+		}
+		releaseWorkerScratch(w)
+	}
+	if preFilter != nil {
+		preFilter.release()
+	}
+	for i := range workerPartLUTs {
+		workerPartLUTs[i].release()
+	}
+	for i := range sameColCaches {
+		sameColCaches[i].release()
+	}
+	for i := range workerLazyCaches {
+		workerLazyCaches[i].release()
+	}
+	for i := range workerSelRows {
+		if workerSelRows[i] != nil {
+			releaseSelRowsSlab(workerSelRows[i])
+			workerSelRows[i] = nil
+		}
+	}
+
+	totalScanned := scanCount.Load()
+
+	// =========================================================================
+	// Phase 1.5: Merge Per-Worker localGroups -> globalGroups + Remap Tables
+	// =========================================================================
+	globalGroups := newBytesKeyTypedGroupTable(64, numSib)
+	globalGroupsBytes := globalGroups.approxBytes()
+	globalAggStrCap := int64(cap(globalGroups.aggStrArena))
+	if !tryReserveAtomicMem(&curMem, &peakMem, globalGroupsBytes+globalAggStrCap, maxMem) {
+		return nil, true, ErrMemoryLimitExceeded
+	}
+	defer func() {
+		if globalGroupsBytes > 0 {
+			curMem.Add(-globalGroupsBytes)
+		}
+		if globalAggStrCap > 0 {
+			curMem.Add(-globalAggStrCap)
+		}
+	}()
+
+	remap := make([][]uint32, phase1Workers)
+	var remapBytes int64
+	defer func() {
+		if remapBytes > 0 {
+			curMem.Add(-remapBytes)
+		}
+	}()
+
+	for w := 0; w < phase1Workers; w++ {
+		lg := workerGroups[w]
+		if lg == nil || len(lg.keyHashes) == 0 {
+			releaseWorkerGroup(w)
+			continue
+		}
+		nLG := len(lg.keyHashes)
+		rb := int64(nLG) * 4
+		if !tryReserveAtomicMem(&curMem, &peakMem, rb, maxMem) {
+			return nil, true, ErrMemoryLimitExceeded
+		}
+		remapW := make([]uint32, nLG)
+		remap[w] = remapW
+		remapBytes += rb
+
+		for li := 0; li < nLG; li++ {
+			kb, isNull := lg.keyBytes(li)
+			var gi int
+			var isNew bool
+			if isNull {
+				gi, isNew = globalGroups.findOrInsertNull()
+			} else {
+				var okIns bool
+				gi, isNew, okIns = globalGroups.findOrInsertBytes(kb, lg.keyHashes[li])
+				if !okIns {
+					return nil, false, nil
+				}
+			}
+			if isNew {
+				curB := globalGroups.approxBytes()
+				if curB > globalGroupsBytes {
+					delta := curB - globalGroupsBytes
+					if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+						return nil, true, ErrMemoryLimitExceeded
+					}
+					globalGroupsBytes = curB
+				}
+			}
+			remapW[li] = uint32(gi)
+			if singleCountStar {
+				globalGroups.aggs[gi].count += lg.aggs[li].count
+			} else if numSib > 0 {
+				srcBase := li * numSib
+				dstBase := gi * numSib
+				for si, sp := range p.siblingAggs {
+					oldCap := int64(cap(globalGroups.aggStrArena))
+					fits, merr := mergeTypedAgg(
+						&globalGroups.aggs[dstBase+si],
+						&lg.aggs[srcBase+si],
+						sp.op, lockedSibKinds[si],
+						&globalGroups.aggStrArena, lg.aggStrArena,
+						sem, maxMem, &curMem, &peakMem,
+					)
+					if newCap := int64(cap(globalGroups.aggStrArena)); newCap > oldCap {
+						globalAggStrCap += newCap - oldCap
+					}
+					if merr != nil {
+						return nil, true, merr
+					}
+					if !fits {
+						return nil, false, nil
+					}
+				}
+			}
+		}
+		releaseWorkerGroup(w)
+	}
+
+	numGlobalGroups := len(globalGroups.keyHashes)
+	if numGlobalGroups == 0 {
+		dictDistinctPartExecHits.Add(1)
+		dictDistinctStrPartExecHits.Add(1)
+		dictDistinctPartLastNumParts.Store(int64(numParts))
+		dictDistinctPartLastInitWorkers.Store(initWorkers)
+		stats.RowsExamined = totalScanned
+		stats.PrimaryDocsRead = 0
+		stats.FullDocsMaterialized = 0
+		recordColumnarScanStats(stats, scanStats)
+		notifyColumnarPreFilterStatsHook(scanStats)
+		stats.GroupsCreated = 0
+		stats.MemoryBytesUsed = peakMem.Load()
+		return nil, true, nil
+	}
+
+	// =========================================================================
+	// Phase 2: Lock-Free Parallel L2-Resident 128-bit Deduplication
+	// =========================================================================
+	nonEmptyParts := make([]int, 0, numParts)
+	partRecCounts := make([]int, numParts)
+	for pi := 0; pi < numParts; pi++ {
+		recs := 0
+		for w := 0; w < phase1Workers; w++ {
+			if wp := workerParts[w]; wp != nil {
+				recs += wp[pi].recCount
+			}
+		}
+		if recs > 0 {
+			nonEmptyParts = append(nonEmptyParts, pi)
+			partRecCounts[pi] = recs
+		}
+	}
+	if len(nonEmptyParts) > 1 {
+		sort.Slice(nonEmptyParts, func(i, j int) bool {
+			return partRecCounts[nonEmptyParts[i]] > partRecCounts[nonEmptyParts[j]]
+		})
+	}
+
+	countsBytes := int64(numGlobalGroups) * 8
+	if !tryReserveAtomicMem(&curMem, &peakMem, countsBytes, maxMem) {
+		return nil, true, ErrMemoryLimitExceeded
+	}
+	globalDistinctCounts := make([]atomic.Int64, numGlobalGroups)
+	defer curMem.Add(-countsBytes)
+
+	if len(nonEmptyParts) > 0 {
+		phase2Workers := workers
+		if len(nonEmptyParts) < phase2Workers {
+			phase2Workers = len(nonEmptyParts)
+		}
+		if phase2Workers < 1 {
+			phase2Workers = 1
+		}
+		p2Budget := int64(0)
+		if maxMem > 0 {
+			rem := maxMem - curMem.Load()
+			if rem > 0 {
+				p2Budget = max(rem/int64(phase2Workers*2), 1)
+			} else {
+				p2Budget = 1
+			}
+		}
+
+		var (
+			nextPartIdx   atomic.Int64
+			cancelPhase2  atomic.Bool
+			phase2ErrOnce sync.Once
+			phase2Err     error
+		)
+		setPhase2Err := func(e error) {
+			if e != nil {
+				phase2ErrOnce.Do(func() {
+					phase2Err = e
+					cancelPhase2.Store(true)
+				})
+			}
+		}
+
+		useLocalCounts := numGlobalGroups <= strDistinctLocalCountMaxGroups
+
+		runP2 := func() {
+			var setHeld int64
+			set, serr := acquireStrDistinct128Set(256, p2Budget, maxMem, &curMem, &peakMem, &setHeld)
+			if serr != nil {
+				setPhase2Err(serr)
+				return
+			}
+			defer releaseStrDistinct128Set(set, &curMem, &setHeld)
+
+			var (
+				localCounts      []int64
+				localCountsBytes int64
+				workerLocal      bool
+			)
+			if useLocalCounts {
+				wantLocalBytes := int64(numGlobalGroups) * 8
+				if tryReserveAtomicMem(&curMem, &peakMem, wantLocalBytes, maxMem) {
+					localCounts = make([]int64, numGlobalGroups)
+					localCountsBytes = wantLocalBytes
+					workerLocal = true
+					defer func() {
+						for gi, c := range localCounts {
+							if c > 0 {
+								globalDistinctCounts[gi].Add(c)
+							}
+						}
+						curMem.Add(-localCountsBytes)
+					}()
+				}
+			}
+
+			for {
+				if cancelPhase2.Load() {
+					return
+				}
+				if err := ctx.Err(); err != nil {
+					setPhase2Err(err)
+					return
+				}
+				idx := int(nextPartIdx.Add(1) - 1)
+				if idx >= len(nonEmptyParts) {
+					return
+				}
+				pi := nonEmptyParts[idx]
+				set.reset()
+
+				for w := 0; w < phase1Workers; w++ {
+					wp := workerParts[w]
+					if wp == nil {
+						continue
+					}
+					pb := &wp[pi]
+					if pb.recCount == 0 {
+						continue
+					}
+					remapW := remap[w]
+					for _, ch := range pb.chunks {
+						for i := range ch {
+							rec := ch[i]
+							gid := remapW[rec.groupID]
+							inserted, ierr := set.insertCharged(gid, rec.hLo, rec.hHi, maxMem, &curMem, &peakMem, &setHeld)
+							if ierr != nil {
+								setPhase2Err(ierr)
+								return
+							}
+							if inserted {
+								if workerLocal {
+									localCounts[gid]++
+								} else {
+									globalDistinctCounts[gid].Add(1)
+								}
+							}
+						}
+					}
+					for i := range pb.buf {
+						rec := pb.buf[i]
+						gid := remapW[rec.groupID]
+						inserted, ierr := set.insertCharged(gid, rec.hLo, rec.hHi, maxMem, &curMem, &peakMem, &setHeld)
+						if ierr != nil {
+							setPhase2Err(ierr)
+							return
+						}
+						if inserted {
+							if workerLocal {
+								localCounts[gid]++
+							} else {
+								globalDistinctCounts[gid].Add(1)
+							}
+						}
+					}
+					pb.releaseAll(&curMem)
+				}
+			}
+		}
+
+		if phase2Workers == 1 {
+			runP2()
+		} else {
+			var wg sync.WaitGroup
+			wg.Add(phase2Workers)
+			for pw := 0; pw < phase2Workers; pw++ {
+				go func() {
+					defer wg.Done()
+					runP2()
+				}()
+			}
+			wg.Wait()
+		}
+		if phase2Err != nil {
+			return nil, true, phase2Err
+		}
+	}
+
+	// =========================================================================
+	// Phase 3: Materialize Surviving Tuples & Finalize (HAVING/ORDER BY/LIMIT)
+	// =========================================================================
+	emitGroups := numGlobalGroups
+	if cp.plan.Limit > 0 && len(cp.orderBy) == 0 && cp.havingExpr == nil && !cp.plan.Distinct {
+		off := cp.plan.Offset
+		if off < 0 {
+			off = 0
+		}
+		if off <= math.MaxInt-cp.plan.Limit {
+			if keep := off + cp.plan.Limit; keep < emitGroups {
+				emitGroups = keep
+			}
+		}
+	}
+	tupleCols := 1 + len(cp.groupAggs)
+	estTupleBytes := int64(emitGroups) * (24 + int64(tupleCols)*int64(unsafe.Sizeof(Value{})))
+	for gi := 0; gi < emitGroups; gi++ {
+		if kb, isNull := globalGroups.keyBytes(gi); !isNull {
+			estTupleBytes += int64(len(kb))
+		}
+	}
+	if !tryReserveAtomicMem(&curMem, &peakMem, estTupleBytes, maxMem) {
+		return nil, true, ErrMemoryLimitExceeded
+	}
+	defer curMem.Add(-estTupleBytes)
+
+	tuples := make([][]Value, emitGroups)
+	exactIntSumStr := cp.opts.ExactIntSumString
+	for gi := 0; gi < emitGroups; gi++ {
+		tup := make([]Value, tupleCols)
+		kb, isNull := globalGroups.keyBytes(gi)
+		if isNull {
+			tup[0] = NullValue()
+		} else {
+			tup[0] = StringBytesValue(bytes.Clone(kb))
+		}
+		if numSib > 0 {
+			base := gi * numSib
+			for si, sp := range p.siblingAggs {
+				tup[1+sp.aggIdx] = finalizeTypedAggValue(
+					&globalGroups.aggs[base+si],
+					sp.op,
+					lockedSibKinds[si],
+					globalGroups.aggStrArena,
+					sem,
+					exactIntSumStr,
+					false,
+				)
+			}
+		}
+		dc := Int64Value(globalDistinctCounts[gi].Load())
+		for _, ai := range p.distinctAggIdxs {
+			tup[1+ai] = dc
+		}
+		tuples[gi] = tup
+	}
+
+	dictDistinctPartExecHits.Add(1)
+	dictDistinctStrPartExecHits.Add(1)
+	dictDistinctPartLastNumParts.Store(int64(numParts))
+	dictDistinctPartLastInitWorkers.Store(initWorkers)
+	stats.RowsExamined = totalScanned
+	stats.PrimaryDocsRead = 0
+	stats.FullDocsMaterialized = 0
+	recordColumnarScanStats(stats, scanStats)
+	notifyColumnarPreFilterStatsHook(scanStats)
+	stats.GroupsCreated = int64(numGlobalGroups)
+	stats.MemoryBytesUsed = peakMem.Load()
+	rows, err := cp.finalizeGroupedTuples(ctx, tuples, stats)
 	return rows, true, err
 }

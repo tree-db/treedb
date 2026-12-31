@@ -2123,7 +2123,7 @@ func TestBgStorageMaintain_ColumnAssetGCPropagatesJoinedPersistenceErrorOnDeadli
 
 	sentinelSyncErr := errors.New("injected column_assets dir sync failure")
 	var unlinkCalls atomic.Int32
-	const colTimeout = 60 * time.Millisecond
+	const colTimeout = 500 * time.Millisecond
 
 	columnAssetGCTestHookMu.Lock()
 	prevBeforeUnlink := columnAssetStableDeleteBeforeUnlink

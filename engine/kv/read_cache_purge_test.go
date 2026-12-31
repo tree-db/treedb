@@ -1160,9 +1160,19 @@ func TestPurgeReadCaches_ReclaimsIdleValueLeafAndSystemWriterBuffers(t *testing.
 		if !d.HasRetainedReadCaches() {
 			t.Fatal("expected HasRetainedReadCaches() == true when idle value-log writer retains scratch/ZSTD encoder")
 		}
-		d.PurgeReadCaches()
-		if d.HasRetainedReadCaches() {
-			t.Fatal("expected HasRetainedReadCaches() == false after purging idle value-log writer buffers")
+		// ProfileCommandWALRelaxed drains its async fast-WAL queue in the
+		// background; under -race it may briefly contend with PurgeReadCaches'
+		// non-blocking TryLock right after Batch.Write returns.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			d.PurgeReadCaches()
+			if !d.HasRetainedReadCaches() {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("expected HasRetainedReadCaches() == false after purging idle value-log writer buffers")
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 
 		// Checkpoint populates outer-leaf writers (ZSTD block codec); purge again

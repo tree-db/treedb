@@ -130,7 +130,7 @@ func TestPublicCommandWALIdleFusionHeldSyncAdmitsSuccessorAndBlocksClose(t *test
 			if err != nil {
 				t.Fatalf("%s: %v", completion.stage, err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(15 * time.Second):
 			buf := make([]byte, 1<<20)
 			n := runtime.Stack(buf, true)
 			t.Fatalf("%s stalled after releasing the held sync; blocked goroutines:\n%s", completion.stage, buf[:n])

@@ -197,6 +197,9 @@ func TestW25_ExtractPointIDSetScratch(t *testing.T) {
 	})
 
 	t.Run("ZeroAllocsWarmSteadyState", func(t *testing.T) {
+		if sqlRaceEnabled {
+			t.Skip("exact zero-alloc assertions are incompatible with -race instrumentation")
+		}
 		const n = 1024
 		list := make([]Expr, n)
 		for i := 0; i < n; i++ {

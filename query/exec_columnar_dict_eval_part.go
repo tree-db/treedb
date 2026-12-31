@@ -3694,7 +3694,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		workerCodeCountsDirtyLen  = make([]int, phase1Workers)
 		workerCodeCountsZeroedCap = make([]int, phase1Workers)
 		workerActiveCodes         = make([][]uint32, phase1Workers)
+		workerActiveCodesAcc      = make([]int64, phase1Workers)
 		workerSelRows             = make([][]int, phase1Workers)
+		workerSelRowsAcc          = make([]int64, phase1Workers)
+		activeCodesBudget         int64
+		selRowsBudget             int64
 		workerPartLUTs            = make([]columnarPartLUTCache, phase1Workers)
 		workerRowArenas           = make([]ByteArena, phase1Workers)
 		workerEvalTuples          = make([][]Value, phase1Workers)
@@ -3733,6 +3737,8 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {
 		perWorkerPoolCap = max(maxMem/(int64(phase1Workers)*2), 1)
+		activeCodesBudget = max(maxMem/int64(phase1Workers*8), 4096)
+		selRowsBudget = max(maxMem/int64(phase1Workers*8), 4096)
 	}
 	for w := 0; w < phase1Workers; w++ {
 		workerPartLUTs[w].setMemoryBudget(&curMem, maxMem)
@@ -3781,6 +3787,26 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 			if workerCodeCounts[w] != nil {
 				releaseInt64Slab(workerCodeCounts[w])
 				workerCodeCounts[w] = nil
+			}
+		}
+		for w := range workerActiveCodes {
+			if workerActiveCodesAcc[w] > 0 {
+				curMem.Add(-workerActiveCodesAcc[w])
+				workerActiveCodesAcc[w] = 0
+			}
+			if workerActiveCodes[w] != nil {
+				releaseActiveCodesSlab(workerActiveCodes[w])
+				workerActiveCodes[w] = nil
+			}
+		}
+		for w := range workerSelRows {
+			if workerSelRowsAcc[w] > 0 {
+				curMem.Add(-workerSelRowsAcc[w])
+				workerSelRowsAcc[w] = 0
+			}
+			if workerSelRows[w] != nil {
+				releaseSelRowsSlab(workerSelRows[w])
+				workerSelRows[w] = nil
 			}
 		}
 		for w := range workerPartLUTs {
@@ -3922,6 +3948,24 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					workerCompTbls[w] = nil
 				}
 				workerPartLUTs[w].release()
+				if workerActiveCodesAcc[w] > 0 {
+					freed += workerActiveCodesAcc[w]
+					curMem.Add(-workerActiveCodesAcc[w])
+					workerActiveCodesAcc[w] = 0
+				}
+				if workerActiveCodes[w] != nil {
+					releaseActiveCodesSlab(workerActiveCodes[w])
+					workerActiveCodes[w] = nil
+				}
+				if workerSelRowsAcc[w] > 0 {
+					freed += workerSelRowsAcc[w]
+					curMem.Add(-workerSelRowsAcc[w])
+					workerSelRowsAcc[w] = 0
+				}
+				if workerSelRows[w] != nil {
+					releaseSelRowsSlab(workerSelRows[w])
+					workerSelRows[w] = nil
+				}
 				if wp := workerParts[w]; wp != nil {
 					f, sErr := spillWorkerParts(wp, 0)
 					freed += f
@@ -4438,6 +4482,33 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 			return nil
 		}
 
+		reclaimWorkerOptionalScratch := func(w int) bool {
+			reclaimed := false
+			if workerSelRowsAcc[w] > 0 || workerSelRows[w] != nil {
+				if workerSelRowsAcc[w] > 0 {
+					curMem.Add(-workerSelRowsAcc[w])
+					workerSelRowsAcc[w] = 0
+				}
+				if workerSelRows[w] != nil {
+					releaseSelRowsSlab(workerSelRows[w])
+					workerSelRows[w] = nil
+				}
+				reclaimed = true
+			}
+			if workerActiveCodesAcc[w] > 0 || workerActiveCodes[w] != nil {
+				if workerActiveCodesAcc[w] > 0 {
+					curMem.Add(-workerActiveCodesAcc[w])
+					workerActiveCodesAcc[w] = 0
+				}
+				if workerActiveCodes[w] != nil {
+					releaseActiveCodesSlab(workerActiveCodes[w])
+					workerActiveCodes[w] = nil
+				}
+				reclaimed = true
+			}
+			return reclaimed
+		}
+
 		// High-dictionary-cardinality streaming fallback under tight MaxMemoryBytes:
 		// avoids allocating [dictLen]int64 codeCounts (and same-col [dictLen]uint8 LUT)
 		// without falling back to the unspillable legacy arenaGroupTable path.
@@ -4462,17 +4533,35 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					}
 					needDirectKeyPred = true
 				} else {
-					selIn := workerSelRows[workerID][:0]
 					if !preFilterIsSubset {
 						if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-							hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+							if workerSelRows[workerID] == nil && !tinyBudget {
+								if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+									sb := int64(cap(s)) * intElemBytes
+									if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+										workerSelRows[workerID] = s
+										workerSelRowsAcc[workerID] = sb
+									} else {
+										releaseSelRowsSlab(s)
+									}
+								}
+							}
+							hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 							goto hdHaveMatched
 						}
 					}
 					{
 						luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 						if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
-							return budgetErr
+							// Reclaim optional retained scratch (selection rows & active codes)
+							// and retry LUT evaluation once so warm runs never fail where cold runs fit.
+							if reclaimWorkerOptionalScratch(workerID) {
+								luts, order, allTrue, impossible, ok = workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+								budgetErr = workerPartLUTs[workerID].takeBudgetErr()
+							}
+							if budgetErr != nil {
+								return budgetErr
+							}
 						}
 						if !ok {
 							fallbackNeeded.Store(true)
@@ -4484,10 +4573,34 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 						if allTrue || len(order) == 0 {
 							goto hdDoneFilter
 						}
-						hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+						if workerSelRows[workerID] == nil && !tinyBudget {
+							if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+								sb := int64(cap(s)) * intElemBytes
+								if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+									workerSelRows[workerID] = s
+									workerSelRowsAcc[workerID] = sb
+								} else {
+									releaseSelRowsSlab(s)
+								}
+							}
+						}
+						hdMatched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 					}
 				hdHaveMatched:
 					workerSelRows[workerID] = hdMatched[:0]
+					if sb := int64(cap(hdMatched)) * intElemBytes; sb > workerSelRowsAcc[workerID] {
+						delta := sb - workerSelRowsAcc[workerID]
+						if tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+							workerSelRowsAcc[workerID] = sb
+						} else if maxMem > 0 {
+							// Exceeded query budget after growth: do not retain oversized slab.
+							if workerSelRowsAcc[workerID] > 0 {
+								curMem.Add(-workerSelRowsAcc[workerID])
+								workerSelRowsAcc[workerID] = 0
+							}
+							workerSelRows[workerID] = nil
+						}
+					}
 					if len(hdMatched) == 0 {
 						return nil
 					}
@@ -4714,6 +4827,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					return nil
 				}
 				lut, lutErr := workerPartLUTs[workerID].ensureLUTBuf(0, dictLen)
+				if lutErr != nil && errors.Is(lutErr, ErrMemoryLimitExceeded) && reclaimWorkerOptionalScratch(workerID) {
+					lut, lutErr = workerPartLUTs[workerID].ensureLUTBuf(0, dictLen)
+				}
 				if lutErr != nil && allowSpill && errors.Is(lutErr, ErrMemoryLimitExceeded) {
 					spillRequested.Store(true)
 					releaseCompTbl(workerID)
@@ -4738,6 +4854,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				}
 				if len(fastFilter) > 1 {
 					tmp, tmpErr := workerPartLUTs[workerID].ensureLUTBuf(1, dictLen)
+					if tmpErr != nil && errors.Is(tmpErr, ErrMemoryLimitExceeded) && reclaimWorkerOptionalScratch(workerID) {
+						tmp, tmpErr = workerPartLUTs[workerID].ensureLUTBuf(1, dictLen)
+					}
 					if tmpErr != nil && allowSpill && errors.Is(tmpErr, ErrMemoryLimitExceeded) {
 						spillRequested.Store(true)
 						releaseCompTbl(workerID)
@@ -4776,17 +4895,33 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				}
 				keyFilterLUT = lut
 			} else {
-				selIn := workerSelRows[workerID][:0]
 				if !preFilterIsSubset {
 					if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+						if workerSelRows[workerID] == nil && !tinyBudget {
+							if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+								sb := int64(cap(s)) * intElemBytes
+								if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+									workerSelRows[workerID] = s
+									workerSelRowsAcc[workerID] = sb
+								} else {
+									releaseSelRowsSlab(s)
+								}
+							}
+						}
+						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 						goto haveMatched
 					}
 				}
 				{
 					luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 					if budgetErr := workerPartLUTs[workerID].takeBudgetErr(); budgetErr != nil {
-						return budgetErr
+						if reclaimWorkerOptionalScratch(workerID) {
+							luts, order, allTrue, impossible, ok = workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+							budgetErr = workerPartLUTs[workerID].takeBudgetErr()
+						}
+						if budgetErr != nil {
+							return budgetErr
+						}
 					}
 					if !ok {
 						fallbackNeeded.Store(true)
@@ -4798,10 +4933,33 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					if allTrue || len(order) == 0 {
 						goto doneFilter
 					}
-					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+					if workerSelRows[workerID] == nil && !tinyBudget {
+						if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+							sb := int64(cap(s)) * intElemBytes
+							if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+								workerSelRows[workerID] = s
+								workerSelRowsAcc[workerID] = sb
+							} else {
+								releaseSelRowsSlab(s)
+							}
+						}
+					}
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 				}
 			haveMatched:
 				workerSelRows[workerID] = matched[:0]
+				if sb := int64(cap(matched)) * intElemBytes; sb > workerSelRowsAcc[workerID] {
+					delta := sb - workerSelRowsAcc[workerID]
+					if tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+						workerSelRowsAcc[workerID] = sb
+					} else if maxMem > 0 {
+						if workerSelRowsAcc[workerID] > 0 {
+							curMem.Add(-workerSelRowsAcc[workerID])
+							workerSelRowsAcc[workerID] = 0
+						}
+						workerSelRows[workerID] = nil
+					}
+				}
 				if len(matched) == 0 {
 					return nil
 				}
@@ -4848,7 +5006,27 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		useSparse := dictLen >= 256 && rowCount*4 < dictLen
 		var activeCodes []uint32
 		if useSparse {
-			activeCodes = workerActiveCodes[workerID][:0]
+			if workerActiveCodes[workerID] == nil && !tinyBudget {
+				wantCap := min(rowCount, dictLen)
+				if wantCap < 64 {
+					wantCap = 64
+				}
+				if s := acquireActiveCodesSlab(wantCap, activeCodesBudget); s != nil {
+					sb := int64(cap(s)) * 4
+					if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+						workerActiveCodes[workerID] = s
+						workerActiveCodesAcc[workerID] = sb
+					} else {
+						releaseActiveCodesSlab(s)
+						// Sparse scratch cannot fit within remaining budget:
+						// fall back to the already-allocated dense codeCounts scan.
+						useSparse = false
+					}
+				}
+			}
+			if useSparse {
+				activeCodes = workerActiveCodes[workerID][:0]
+			}
 		}
 
 		var nullRows int64
@@ -4859,6 +5037,18 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		}
 		if useSparse {
 			workerActiveCodes[workerID] = activeCodes[:0]
+			if sb := int64(cap(activeCodes)) * 4; sb > workerActiveCodesAcc[workerID] {
+				delta := sb - workerActiveCodesAcc[workerID]
+				if tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+					workerActiveCodesAcc[workerID] = sb
+				} else if maxMem > 0 {
+					if workerActiveCodesAcc[workerID] > 0 {
+						curMem.Add(-workerActiveCodesAcc[workerID])
+						workerActiveCodesAcc[workerID] = 0
+					}
+					workerActiveCodes[workerID] = nil
+				}
+			}
 		}
 		workerCodeCountsDirtyLen[workerID] = dictLen
 
@@ -5736,7 +5926,34 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		return nil, true, err
 	}
 
-	// Free Phase-1 local collapse tables & compactors before Phase 2 starts.
+	// Free Phase-1 per-worker counting/selection slabs, local collapse tables &
+	// compactors before Phase 2 starts.
+	for w := range workerCodeCounts {
+		if workerCodeCounts[w] != nil {
+			releaseInt64Slab(workerCodeCounts[w])
+			workerCodeCounts[w] = nil
+		}
+	}
+	for w := range workerActiveCodes {
+		if workerActiveCodesAcc[w] > 0 {
+			curMem.Add(-workerActiveCodesAcc[w])
+			workerActiveCodesAcc[w] = 0
+		}
+		if workerActiveCodes[w] != nil {
+			releaseActiveCodesSlab(workerActiveCodes[w])
+			workerActiveCodes[w] = nil
+		}
+	}
+	for w := range workerSelRows {
+		if workerSelRowsAcc[w] > 0 {
+			curMem.Add(-workerSelRowsAcc[w])
+			workerSelRowsAcc[w] = 0
+		}
+		if workerSelRows[w] != nil {
+			releaseSelRowsSlab(workerSelRows[w])
+			workerSelRows[w] = nil
+		}
+	}
 	for w := range workerLocals {
 		if workerLocals[w] != nil {
 			workerLocals[w].releaseMem(&curMem)

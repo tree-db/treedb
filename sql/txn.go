@@ -6116,24 +6116,35 @@ func matchSimpleIntGuardTargetCol(e Expr, targetQuals, targetColSet map[string]s
 	var name string
 	switch len(id.Parts) {
 	case 1:
-		name = id.PostgresPart(0)
+		name = id.Parts[0]
 	case 2:
-		if _, qok := targetQuals[id.PostgresPart(0)]; !qok {
+		if _, qok := targetQuals[id.Parts[0]]; !qok {
 			return "", false
 		}
-		name = id.PostgresPart(1)
+		name = id.Parts[1]
 	default:
 		return "", false
 	}
 	if _, cok := targetColSet[name]; !cok || name == "_id" {
 		return "", false
 	}
+	matched := false
 	for _, c := range effSchema.Columns {
-		if c.Name == name && isPlainSignedInt64Column(c) {
-			return name, true
+		if c.Name == name {
+			if !isPlainSignedInt64Column(c) {
+				return "", false
+			}
+			matched = true
+			continue
+		}
+		if strings.EqualFold(c.Name, name) {
+			return "", false
 		}
 	}
-	return "", false
+	if !matched {
+		return "", false
+	}
+	return name, true
 }
 
 func extractSimpleIntGuardExpr(e Expr, targetQuals, targetColSet map[string]struct{}, effSchema *collections.RowSchema, params []ParamValue) (col string, sg sqlSimpleIntGuard, ok bool) {
@@ -6206,7 +6217,7 @@ func compileSimpleIntGuardsForRows(perRow []Expr, targetQuals, targetColSet map[
 		}
 		out[i] = gi
 	}
-	return colName, out
+	return escapeRowFieldProjectorPath(colName), out
 }
 
 type sqlRCGuardSpec struct {

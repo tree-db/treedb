@@ -119,6 +119,124 @@ func TestSQLSimpleIntGuard_OperatorsOverflowAndTypes(t *testing.T) {
 	if _, h := evalSimpleIntGuardScalar(sg, collections.ProjectedScalar{Kind: collections.ProjectedScalarFloat64, Float64: 10}); h {
 		t.Fatalf("expected Float64 -> fallback (handled=false)")
 	}
+
+	// Case-distinct schema columns ("Balance" vs "balance") fail closed.
+	caseSchema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", PrimaryKey: true},
+			{Name: "Balance", Type: collections.RowColInt64, DeclaredType: "BIGINT"},
+			{Name: "balance", Type: collections.RowColInt64, DeclaredType: "BIGINT"},
+		},
+	}
+	caseCols := map[string]struct{}{"_id": {}, "id": {}, "Balance": {}, "balance": {}}
+	exprCase := &BinaryExpr{
+		Op:    query.OpGte,
+		Left:  &IdentExpr{Parts: []string{"accounts", "Balance"}},
+		Right: &LiteralExpr{Val: query.Int64Value(0)},
+	}
+	if _, _, ok := extractSimpleIntGuardExpr(exprCase, targetQuals, caseCols, caseSchema, nil); ok {
+		t.Fatalf("expected case-ambiguous column binding to fail closed")
+	}
+
+	// Literal column names with dots/backslashes are escaped via escapeRowFieldProjectorPath.
+	escSchema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", PrimaryKey: true},
+			{Name: `a.b\\c`, Type: collections.RowColInt64, DeclaredType: "BIGINT"},
+		},
+	}
+	escCols := map[string]struct{}{"_id": {}, "id": {}, `a.b\\c`: {}}
+	escExpr := &BinaryExpr{
+		Op:    query.OpGte,
+		Left:  &IdentExpr{Parts: []string{"accounts", `a.b\\c`}},
+		Right: &LiteralExpr{Val: query.Int64Value(0)},
+	}
+	escCol, escGuards := compileSimpleIntGuardsForRows([]Expr{escExpr}, targetQuals, escCols, collections.CollectionMeta{Options: collections.CollectionOptions{RowSchema: escSchema}}, nil)
+	if want := escapeRowFieldProjectorPath(`a.b\\c`); escCol != want || len(escGuards) != 1 {
+		t.Fatalf("escaped path=%q len=%d, want %q len=1", escCol, len(escGuards), want)
+	}
+}
+
+func TestSQLSimpleIntGuard_ForcedMultiRowCommitRebaseConflict(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"row", "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = row"},
+		{"doc_json", "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = document WITH (document_format = 'json')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, t.TempDir()))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+			backend, err := db.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("backend: %v", err)
+			}
+			mgr := collections.NewCollectionManager(backend)
+			defer func() { _ = mgr.Close() }()
+			sqlDB := OpenDB(mgr)
+			defer func() { _ = sqlDB.Close() }()
+
+			if _, err := sqlDB.ExecContext(ctx, tc.ddl); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			if _, err := sqlDB.ExecContext(ctx, "INSERT INTO accounts (id, balance) VALUES (1, 100), (2, 100)"); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+
+			// tx1 stages a 2-row guarded update with DIFFERENT per-row thresholds:
+			// id=1 requires balance >= 80, id=2 requires balance >= 30.
+			tx1, err := sqlDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+			if err != nil {
+				t.Fatalf("begin tx1: %v", err)
+			}
+			res, err := tx1.ExecContext(ctx, "UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1, -80, -80), (2, -30, -30)) AS v(id, delta, min_dip) WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0")
+			if err != nil {
+				_ = tx1.Rollback()
+				t.Fatalf("tx1 update: %v", err)
+			}
+			if aff, _ := res.RowsAffected(); aff != 2 {
+				_ = tx1.Rollback()
+				t.Fatalf("tx1 rows=%d, want 2", aff)
+			}
+
+			// Competing tx2 drops id=2 to 20, invalidating tx1's per-row guard for id=2 only.
+			tx2, err := sqlDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+			if err != nil {
+				_ = tx1.Rollback()
+				t.Fatalf("begin tx2: %v", err)
+			}
+			if _, err := tx2.ExecContext(ctx, "UPDATE accounts SET balance = balance + v.delta FROM (VALUES (2, -80, -80)) AS v(id, delta, min_dip) WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0"); err != nil {
+				_ = tx1.Rollback()
+				_ = tx2.Rollback()
+				t.Fatalf("tx2 update: %v", err)
+			}
+			if err := tx2.Commit(); err != nil {
+				_ = tx1.Rollback()
+				t.Fatalf("tx2 commit: %v", err)
+			}
+
+			// tx1 commit must detect the guard failure inside batch applyCommitRebase and abort atomically.
+			if err := tx1.Commit(); err == nil {
+				t.Fatalf("expected tx1 commit conflict when competing commit invalidated id=2 guard")
+			}
+
+			var b1, b2 int64
+			if err := sqlDB.QueryRowContext(ctx, "SELECT balance FROM accounts WHERE id = 1").Scan(&b1); err != nil {
+				t.Fatalf("query acct 1: %v", err)
+			}
+			if err := sqlDB.QueryRowContext(ctx, "SELECT balance FROM accounts WHERE id = 2").Scan(&b2); err != nil {
+				t.Fatalf("query acct 2: %v", err)
+			}
+			if b1 != 100 || b2 != 20 {
+				t.Fatalf("balances=(%d, %d), want (100, 20) (tx1 must not partially apply)", b1, b2)
+			}
+		})
+	}
 }
 
 func TestSQLSimpleIntGuard_ConcurrentGuardedRebaseValues(t *testing.T) {

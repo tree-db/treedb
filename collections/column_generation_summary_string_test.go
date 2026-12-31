@@ -15,6 +15,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/internal/crc"
+	"treedb.dev/internal/typedcolumn"
 )
 
 func TestColumnGenerationSummary_StringStatsRoundTripAndHardening(t *testing.T) {
@@ -1379,6 +1380,217 @@ func TestColumnGenerationSummary_EncryptedRootProtectsStringStats(t *testing.T) 
 	}
 	if agg.Values[0].String != "confidential-2013-07-01" || agg.Values[1].String != "confidential-2013-07-31" {
 		t.Fatalf("unexpected encrypted MIN/MAX: %+v", agg.Values)
+	}
+}
+
+func TestColumnGenerationSummary_StringStatsBudgetFallsBackToIntOnlySummary(t *testing.T) {
+	ctx := context.Background()
+	cols := []ColumnStoreColumn{
+		{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "s1", Path: "s1", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "s2", Path: "s2", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "s3", Path: "s3", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "s4", Path: "s4", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	col, d, cleanup := openColdV4TestCollection(t, "gen_summary_str_budget_int_only", cols, nil, ColumnRetainedPayloadNone)
+	defer cleanup()
+
+	pad := strings.Repeat("a", 48)
+	for p := 0; p < 4; p++ {
+		ids := [][]byte{[]byte(fmt.Sprintf("p%d_0", p)), []byte(fmt.Sprintf("p%d_1", p))}
+		docs := [][]byte{
+			[]byte(fmt.Sprintf(`{"k":%d,"s1":"%s_%d_a","s2":"%s_%d_b","s3":"%s_%d_c","s4":"%s_%d_d"}`, p*10+1, pad, p, pad, p, pad, p, pad, p)),
+			[]byte(fmt.Sprintf(`{"k":%d,"s1":"%s_%d_z","s2":"%s_%d_y","s3":"%s_%d_x","s4":"%s_%d_w"}`, p*10+2, pad, p, pad, p, pad, p, pad, p)),
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %d: %v", p, err)
+		}
+	}
+
+	// Build full summary first to measure exact int-only vs full decoded sizes.
+	if built, err := col.BuildColumnGenerationSummary(ctx); err != nil || !built {
+		t.Fatalf("initial BuildColumnGenerationSummary: built=%v err=%v", built, err)
+	}
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepare view: %v", err)
+	}
+	rootDir := d.ColumnAssetRootDir()
+	summaryPath, ns, err := columnGenerationSummaryFilePath(rootDir, view.AssetNamespace)
+	closeView()
+	if err != nil {
+		t.Fatalf("summary path: %v", err)
+	}
+	rawFull, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatalf("ReadFile full summary: %v", err)
+	}
+	decFull, err := decodeColumnGenerationSummary(rawFull)
+	if err != nil {
+		t.Fatalf("decode full summary: %v", err)
+	}
+	fullBytes := columnGenerationSummaryDecodedBytes(decFull)
+	intOnlyClone := *decFull
+	intOnlyClone.ColNames = []string{"k"}
+	intOnlyClone.Parts = append([]ColumnGenerationPartSummary(nil), decFull.Parts...)
+	for i := range intOnlyClone.Parts {
+		intOnlyClone.Parts[i].HasStrStats = false
+		intOnlyClone.Parts[i].strColIndices = nil
+		intOnlyClone.Parts[i].strColStats = nil
+	}
+	intOnlyBytes := columnGenerationSummaryDecodedBytes(&intOnlyClone)
+	if fullBytes <= intOnlyBytes {
+		t.Fatalf("expected fullBytes (%d) > intOnlyBytes (%d)", fullBytes, intOnlyBytes)
+	}
+
+	// Set decoded budget strictly between intOnlyBytes and fullBytes: optional
+	// string stats must be dropped while the integer-only summary STILL publishes!
+	if err := os.Remove(summaryPath); err != nil {
+		t.Fatalf("Remove summary: %v", err)
+	}
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	tightBudget := intOnlyBytes + (fullBytes-intOnlyBytes)/2
+	columnGenerationSummaryMaxDecodedBytesOverride.Store(tightBudget)
+	defer columnGenerationSummaryMaxDecodedBytesOverride.Store(0)
+
+	built, err := col.BuildColumnGenerationSummary(ctx)
+	if err != nil || !built {
+		t.Fatalf("tight-budget BuildColumnGenerationSummary: built=%v err=%v (expected int-only fallback publish)", built, err)
+	}
+	rawTight, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatalf("ReadFile tight summary: %v", err)
+	}
+	decTight, err := decodeColumnGenerationSummary(rawTight)
+	if err != nil {
+		t.Fatalf("decode tight summary: %v", err)
+	}
+	for i, p := range decTight.Parts {
+		if !p.HasIntStats || p.HasStrStats || len(p.strColStats) != 0 {
+			t.Fatalf("part[%d] expected int-only summary, got HasIntStats=%v HasStrStats=%v len(str)=%d", i, p.HasIntStats, p.HasStrStats, len(p.strColStats))
+		}
+	}
+
+	// Hide .tca segments: integer SUM(k) must still succeed with 0 opens!
+	hiddenDir := filepath.Join(t.TempDir(), "hidden_int_only")
+	if err := os.MkdirAll(hiddenDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	entries, _ := os.ReadDir(ns.SegmentDir)
+	var moved []string
+	restore := func() {
+		for _, name := range moved {
+			_ = os.Rename(filepath.Join(hiddenDir, name), filepath.Join(ns.SegmentDir, name))
+		}
+		moved = nil
+	}
+	defer restore()
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tca") {
+			if err := os.Rename(filepath.Join(ns.SegmentDir, e.Name()), filepath.Join(hiddenDir, e.Name())); err != nil {
+				t.Fatalf("hide %s: %v", e.Name(), err)
+			}
+			moved = append(moved, e.Name())
+		}
+	}
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	intRes, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "k"},
+	})
+	if err != nil || intRes.Values[0].Int64 != 8 || intRes.Values[1].Int64 != 132 {
+		t.Fatalf("int-only summary agg failed: res=%+v err=%v", intRes, err)
+	}
+
+	// Restore .tca segments: string MIN(s1) must fall back cleanly to .tca reads!
+	restore()
+	resetAllColdColumnCachesIncludingGenSummaryForRoot(rootDir)
+	strRes, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggMin, Column: "s1"},
+	})
+	if err != nil || !strRes.Values[0].HasValue || strRes.Values[0].String != pad+"_0_a" {
+		t.Fatalf("string fallback agg under int-only summary failed: res=%+v err=%v", strRes, err)
+	}
+}
+
+func TestColumnGenerationSummary_WarmCacheDoesNotBypassCorruptDictVerification(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("section-scoped mmap corruption test requires unix platform")
+	}
+	ctx := context.Background()
+	cols := []ColumnStoreColumn{
+		{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "event_date", Path: "event_date", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	col, d, cleanup := openColdV4TestCollection(t, "gen_summary_warm_dict_corrupt", cols, nil, ColumnRetainedPayloadNone)
+	defer cleanup()
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("r1"), []byte("r2")},
+		[][]byte{
+			[]byte(`{"k":1,"event_date":"2013-07-01"}`),
+			[]byte(`{"k":2,"event_date":"2013-07-31"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	rootDir := d.ColumnAssetRootDir()
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepare view: %v", err)
+	}
+	ref := view.TypedColumnPartRefs[0].Ref
+	closeView()
+
+	// Warm both the integer header/stats cache and the string min/max cache.
+	if _, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggSum, Column: "k"},
+		{Op: ColumnMetadataAggMin, Column: "event_date"},
+	}); err != nil {
+		t.Fatalf("warm QueryColumnMetadataAggregates: %v", err)
+	}
+
+	// Locate the event_date dictionary payload offset, corrupt a byte on disk,
+	// clear only section/pool verification caches (leaving globalColumnMetaStringMinMaxCache
+	// warm!), and refresh ONLY integer metadata verification before calling BuildColumnGenerationSummary.
+	rawPart, err := readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir, ref, nil, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("read part: %v", err)
+	}
+	img, err := typedcolumn.ParseColumnPartImage(rawPart)
+	if err != nil {
+		t.Fatalf("ParseColumnPartImage: %v", err)
+	}
+	dictSec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries)
+	if !ok || dictSec.Length == 0 {
+		t.Fatalf("missing dictionaries section")
+	}
+
+	restoreCorrupt := flipSegmentByteAt(t, rootDir, ref, dictSec.Offset+dictSec.Length-1)
+	defer restoreCorrupt()
+
+	// Drop mmap + verification caches while deliberately keeping
+	// globalColumnMetaStringMinMaxCache populated (simulating file replacement
+	// whose integer ColumnStats are re-verified without checking dictionaries).
+	columnAssetVerifiedChecksumCache.Lock()
+	clear(columnAssetVerifiedChecksumCache.entries[:])
+	columnAssetVerifiedChecksumCache.entriesByKey = nil
+	columnAssetVerifiedChecksumCache.entryEvictNext = 0
+	columnAssetVerifiedChecksumCache.Unlock()
+	resetColumnAssetVerifiedSectionCache()
+	_ = globalColumnAssetMmapPool.InvalidateRoot(rootDir)
+
+	if _, err := col.QueryColumnMetadataAggregates(ctx, []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggSum, Column: "k"},
+	}); err != nil {
+		t.Fatalf("int-only metadata refresh should succeed while only dict is corrupt: %v", err)
+	}
+
+	// BuildColumnGenerationSummary MUST NOT persist the stale cached string
+	// bounds; it must verify the dictionary section and fail closed!
+	if built, err := col.BuildColumnGenerationSummary(ctx); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("expected fail-closed checksum error building summary over corrupt dictionary with warm string cache, got built=%v err=%v", built, err)
 	}
 }
 

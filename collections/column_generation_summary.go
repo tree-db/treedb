@@ -2514,8 +2514,9 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	}
 
 	// Pre-charge the fixed summary header + per-part overhead before allocating
-	// staging slices or opening any segment readers, then track variable stats
-	// and newly seen column names incrementally during extraction.
+	// staging slices or opening any segment readers, then track integer stats
+	// and optional string stats separately so optional string stats never crowd
+	// out an integer-only generation summary.
 	maxDecodedBytes := columnGenerationSummaryMaxDecodedBytesLimit()
 	perPartOverhead := int64(unsafe.Sizeof(ColumnGenerationPartSummary{})) + 48
 	perStatBytes := int64(unsafe.Sizeof(uint32(0))) + int64(unsafe.Sizeof(ColumnGenerationInt64ColumnStats{}))
@@ -2527,31 +2528,61 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	}
 	var (
 		budgetMu       sync.Mutex
-		budgetBytes    = baseBytes + partCount*perPartOverhead
-		budgetColSeen  = make(map[string]struct{}, 64)
+		intBudgetBytes = baseBytes + partCount*perPartOverhead
+		strBudgetBytes int64
+		intColSeen     = make(map[string]struct{}, 64)
+		strOnlyColSeen = make(map[string]struct{}, 64)
 		budgetExceeded atomic.Bool
+		dropStrStats   atomic.Bool
 	)
 	chargeExtractedPart := func(ep *extractedColumnGenPart) bool {
 		budgetMu.Lock()
 		defer budgetMu.Unlock()
-		budgetBytes += int64(len(ep.intStats)) * perStatBytes
+		intBudgetBytes += int64(len(ep.intStats)) * perStatBytes
 		for colName := range ep.intStats {
-			if _, seen := budgetColSeen[colName]; !seen {
-				budgetColSeen[colName] = struct{}{}
-				budgetBytes += int64(unsafe.Sizeof("")) + 48 + int64(len(colName))
+			if _, seen := intColSeen[colName]; !seen {
+				intColSeen[colName] = struct{}{}
+				colCost := int64(unsafe.Sizeof("")) + 48 + int64(len(colName))
+				intBudgetBytes += colCost
+				if _, wasStrOnly := strOnlyColSeen[colName]; wasStrOnly {
+					delete(strOnlyColSeen, colName)
+					strBudgetBytes -= colCost
+				}
 			}
 		}
-		budgetBytes += int64(len(ep.strStats)) * perStrStatBytes
-		for colName, st := range ep.strStats {
-			budgetBytes += int64(len(st.Min)) + int64(len(st.Max))
-			if _, seen := budgetColSeen[colName]; !seen {
-				budgetColSeen[colName] = struct{}{}
-				budgetBytes += int64(unsafe.Sizeof("")) + 48 + int64(len(colName))
-			}
-		}
-		if budgetBytes > maxDecodedBytes {
+		if intBudgetBytes > maxDecodedBytes {
 			budgetExceeded.Store(true)
 			return false
+		}
+		if dropStrStats.Load() {
+			ep.strStats = nil
+			ep.hasStrStats = false
+			return true
+		}
+		if len(ep.strStats) > 0 {
+			addStrBytes := int64(len(ep.strStats)) * perStrStatBytes
+			var newStrOnlyCols []string
+			for colName, st := range ep.strStats {
+				addStrBytes += int64(len(st.Min)) + int64(len(st.Max))
+				if _, inInt := intColSeen[colName]; !inInt {
+					if _, inStr := strOnlyColSeen[colName]; !inStr {
+						addStrBytes += int64(unsafe.Sizeof("")) + 48 + int64(len(colName))
+						newStrOnlyCols = append(newStrOnlyCols, colName)
+					}
+				}
+			}
+			if intBudgetBytes+strBudgetBytes+addStrBytes > maxDecodedBytes {
+				dropStrStats.Store(true)
+				strBudgetBytes = 0
+				clear(strOnlyColSeen)
+				ep.strStats = nil
+				ep.hasStrStats = false
+				return true
+			}
+			strBudgetBytes += addStrBytes
+			for _, colName := range newStrOnlyCols {
+				strOnlyColSeen[colName] = struct{}{}
+			}
 		}
 		return true
 	}
@@ -2565,7 +2596,7 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 	for i := range view.TypedColumnPartRefs {
 		ref := view.TypedColumnPartRefs[i].Ref
 		if canReusePrev {
-			if reused, ok := prevSummary.partByRef(ref); ok {
+			if reused, ok := prevSummary.partByRef(ref); ok && (len(strFields) == 0 || reused.HasStrStats) {
 				m := make(map[string]ColumnGenerationInt64ColumnStats, len(reused.intColIndices))
 				for j, cIdx := range reused.intColIndices {
 					m[prevSummary.ColNames[cIdx]] = reused.intColStats[j]
@@ -2683,15 +2714,25 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 				}
 				partIdx := missingIndices[mi]
 				ref := view.TypedColumnPartRefs[partIdx].Ref
+				var partStrFields []columnGenStringFieldSpec
+				var partStrWantIdx map[string]int
+				var partStrColNames []string
+				var partHasNullableStr bool
+				if !dropStrStats.Load() {
+					partStrFields = strFields
+					partStrWantIdx = strWantIdx
+					partStrColNames = strColNames
+					partHasNullableStr = hasNullableStrField
+				}
 				ep, nextScratch, extractErr := extractColumnGenerationPartSummary(
 					&rc,
 					view,
 					ref,
 					sortKeyIntCol,
-					strFields,
-					strWantIdx,
-					strColNames,
-					hasNullableStrField,
+					partStrFields,
+					partStrWantIdx,
+					partStrColNames,
+					partHasNullableStr,
 					&metaWS,
 					rawScratch,
 				)
@@ -2746,94 +2787,109 @@ func (c *Collection) buildAndPersistColumnGenerationSummary(ctx context.Context,
 		}
 	}
 
-	// Build sorted shared column dictionary across all parts.
-	colSet := make(map[string]struct{}, 64)
-	for i := range extracted {
-		for colName := range extracted[i].intStats {
-			colSet[colName] = struct{}{}
+	buildSummary := func(includeStrStats bool) *ColumnGenerationSummary {
+		colSet := make(map[string]struct{}, 64)
+		for i := range extracted {
+			for colName := range extracted[i].intStats {
+				colSet[colName] = struct{}{}
+			}
+			if includeStrStats {
+				for colName := range extracted[i].strStats {
+					colSet[colName] = struct{}{}
+				}
+			}
 		}
-		for colName := range extracted[i].strStats {
-			colSet[colName] = struct{}{}
+		colNames := make([]string, 0, len(colSet))
+		for colName := range colSet {
+			colNames = append(colNames, colName)
 		}
-	}
-	colNames := make([]string, 0, len(colSet))
-	for colName := range colSet {
-		colNames = append(colNames, colName)
-	}
-	sort.Strings(colNames)
-	colIdxMap := make(map[string]int, len(colNames))
-	for i, name := range colNames {
-		colIdxMap[name] = i
-	}
+		sort.Strings(colNames)
+		colIdxMap := make(map[string]int, len(colNames))
+		for i, name := range colNames {
+			colIdxMap[name] = i
+		}
 
-	parts := make([]ColumnGenerationPartSummary, len(extracted))
-	for i := range extracted {
-		ep := &extracted[i]
-		p := ColumnGenerationPartSummary{
-			Ref:              ep.ref,
-			Rows:             ep.rows,
-			Granules:         ep.granules,
-			HasIntStats:      ep.hasIntStats,
-			HasStrStats:      ep.hasStrStats,
-			HasSortKeyBounds: ep.hasSortKeyBounds,
-			SortKeyMin:       ep.sortKeyMin,
-			SortKeyMax:       ep.sortKeyMax,
+		parts := make([]ColumnGenerationPartSummary, len(extracted))
+		for i := range extracted {
+			ep := &extracted[i]
+			p := ColumnGenerationPartSummary{
+				Ref:              ep.ref,
+				Rows:             ep.rows,
+				Granules:         ep.granules,
+				HasIntStats:      ep.hasIntStats,
+				HasStrStats:      includeStrStats && ep.hasStrStats,
+				HasSortKeyBounds: ep.hasSortKeyBounds,
+				SortKeyMin:       ep.sortKeyMin,
+				SortKeyMax:       ep.sortKeyMax,
+			}
+			if len(ep.intStats) > 0 {
+				type colEntry struct {
+					idx uint32
+					st  ColumnGenerationInt64ColumnStats
+				}
+				entries := make([]colEntry, 0, len(ep.intStats))
+				for name, st := range ep.intStats {
+					entries = append(entries, colEntry{idx: uint32(colIdxMap[name]), st: st})
+				}
+				sort.Slice(entries, func(a, b int) bool { return entries[a].idx < entries[b].idx })
+				p.intColIndices = make([]uint32, len(entries))
+				p.intColStats = make([]ColumnGenerationInt64ColumnStats, len(entries))
+				for j, e := range entries {
+					p.intColIndices[j] = e.idx
+					p.intColStats[j] = e.st
+				}
+			}
+			if includeStrStats && len(ep.strStats) > 0 {
+				type strColEntry struct {
+					idx uint32
+					st  ColumnGenerationStringColumnStats
+				}
+				entries := make([]strColEntry, 0, len(ep.strStats))
+				for name, st := range ep.strStats {
+					entries = append(entries, strColEntry{idx: uint32(colIdxMap[name]), st: st})
+				}
+				sort.Slice(entries, func(a, b int) bool { return entries[a].idx < entries[b].idx })
+				p.strColIndices = make([]uint32, len(entries))
+				p.strColStats = make([]ColumnGenerationStringColumnStats, len(entries))
+				for j, e := range entries {
+					p.strColIndices[j] = e.idx
+					p.strColStats[j] = e.st
+				}
+			}
+			parts[i] = p
 		}
-		if len(ep.intStats) > 0 {
-			type colEntry struct {
-				idx uint32
-				st  ColumnGenerationInt64ColumnStats
-			}
-			entries := make([]colEntry, 0, len(ep.intStats))
-			for name, st := range ep.intStats {
-				entries = append(entries, colEntry{idx: uint32(colIdxMap[name]), st: st})
-			}
-			sort.Slice(entries, func(a, b int) bool { return entries[a].idx < entries[b].idx })
-			p.intColIndices = make([]uint32, len(entries))
-			p.intColStats = make([]ColumnGenerationInt64ColumnStats, len(entries))
-			for j, e := range entries {
-				p.intColIndices[j] = e.idx
-				p.intColStats[j] = e.st
-			}
-		}
-		if len(ep.strStats) > 0 {
-			type strColEntry struct {
-				idx uint32
-				st  ColumnGenerationStringColumnStats
-			}
-			entries := make([]strColEntry, 0, len(ep.strStats))
-			for name, st := range ep.strStats {
-				entries = append(entries, strColEntry{idx: uint32(colIdxMap[name]), st: st})
-			}
-			sort.Slice(entries, func(a, b int) bool { return entries[a].idx < entries[b].idx })
-			p.strColIndices = make([]uint32, len(entries))
-			p.strColStats = make([]ColumnGenerationStringColumnStats, len(entries))
-			for j, e := range entries {
-				p.strColIndices[j] = e.idx
-				p.strColStats[j] = e.st
-			}
-		}
-		parts[i] = p
-	}
 
-	summary := &ColumnGenerationSummary{
-		Version:                columnGenerationSummaryVersion,
-		ManifestGeneration:     view.Diagnostics.ManifestGeneration,
-		ActiveManifestChecksum: view.Diagnostics.ActiveManifestChecksum,
-		SchemaHash:             view.FullConfig.SchemaHash,
-		PartsDigest:            expectedDigest,
-		ColNames:               colNames,
-		Parts:                  parts,
+		s := &ColumnGenerationSummary{
+			Version:                columnGenerationSummaryVersion,
+			ManifestGeneration:     view.Diagnostics.ManifestGeneration,
+			ActiveManifestChecksum: view.Diagnostics.ActiveManifestChecksum,
+			SchemaHash:             view.FullConfig.SchemaHash,
+			PartsDigest:            expectedDigest,
+			ColNames:               colNames,
+			Parts:                  parts,
+		}
+		s.buildIndexes()
+		return s
 	}
-	summary.buildIndexes()
 
 	// Do not publish a summary that would exceed the reader's decoded-memory or
-	// wire limits; skip cleanly so readers fall back to the valid .tca assets
-	// instead of failing closed on an unreadable sidecar.
-	if columnGenerationSummaryDecodedBytes(summary) > columnGenerationSummaryMaxDecodedBytesLimit() {
-		return false, nil
+	// wire limits. If optional string stats push the combined summary over
+	// budget, retry once with integer stats only so integer fast paths are
+	// never crowded out.
+	includeStrStats := !dropStrStats.Load()
+	summary := buildSummary(includeStrStats)
+	var encoded []byte
+	if columnGenerationSummaryDecodedBytes(summary) > maxDecodedBytes {
+		err = errColumnGenerationSummaryExceedsBudget
+	} else {
+		encoded, err = encodeColumnGenerationSummary(summary)
 	}
-	encoded, err := encodeColumnGenerationSummary(summary)
+	if errors.Is(err, errColumnGenerationSummaryExceedsBudget) && includeStrStats {
+		summary = buildSummary(false)
+		if columnGenerationSummaryDecodedBytes(summary) <= maxDecodedBytes {
+			encoded, err = encodeColumnGenerationSummary(summary)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errColumnGenerationSummaryExceedsBudget) {
 			return false, nil

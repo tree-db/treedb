@@ -6166,7 +6166,10 @@ func extractColumnGenerationPartSummary(
 	ws *columnMetaWorkerScratch,
 	rawScratch []byte,
 ) (extractedColumnGenPart, []byte, error) {
-	// Fast path: reuse verified header/stats (and cached string min/max) already in RAM.
+	// Fast path: reuse verified header/stats already in RAM when no non-empty
+	// dictionary string stats need verified provenance (string caches do not
+	// track file identity or per-dictionary checksums, so non-empty parts with
+	// string columns always go through section-verified extraction below).
 	if hk, hasHK := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref); hasHK {
 		if poolIdent, fullVerif, metaVerif, idErr := rc.verifiedPersistentPoolIdentity(ref); idErr == nil && (fullVerif || metaVerif) {
 			if snap, hit := globalColumnPartHeaderCache.get(hk); hit && snap.statsParsed && snap.statsVerif.verifiedForPersistentPool(rc.rootDir, ref, poolIdent, fullVerif) {
@@ -6180,49 +6183,6 @@ func extractColumnGenerationPartSummary(
 					for _, sf := range strFields {
 						ep.strStats[sf.name] = ColumnGenerationStringColumnStats{AllNull: true}
 					}
-					return ep, rawScratch, nil
-				}
-				allStrHit := true
-				var cachedStrStats map[string]ColumnGenerationStringColumnStats
-				for _, sf := range strFields {
-					if sf.nullable {
-						s, sHit := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: hk, colName: sf.name})
-						if !sHit || !s.isString {
-							allStrHit = false
-							break
-						}
-						if st, include := buildGenSummaryStringStatFromNullableZone(s); include {
-							if cachedStrStats == nil {
-								cachedStrStats = make(map[string]ColumnGenerationStringColumnStats, len(strFields))
-							}
-							cachedStrStats[sf.name] = st
-						}
-					} else {
-						sk, okK := columnMetaStringMinMaxCacheKeyForRef(view.ColumnAssetRootDir, ref, sf.name)
-						if !okK {
-							allStrHit = false
-							break
-						}
-						cv, cHit := globalColumnMetaStringMinMaxCache.get(sk)
-						if !cHit {
-							allStrHit = false
-							break
-						}
-						if cv.found && cv.hasValue && len(cv.minStr) <= columnGenerationSummaryMaxStringBytes && len(cv.maxStr) <= columnGenerationSummaryMaxStringBytes {
-							if cachedStrStats == nil {
-								cachedStrStats = make(map[string]ColumnGenerationStringColumnStats, len(strFields))
-							}
-							cachedStrStats[sf.name] = ColumnGenerationStringColumnStats{
-								HasMinMax: true,
-								Min:       cv.minStr,
-								Max:       cv.maxStr,
-							}
-						}
-					}
-				}
-				if allStrHit {
-					ep.hasStrStats = true
-					ep.strStats = cachedStrStats
 					return ep, rawScratch, nil
 				}
 			}

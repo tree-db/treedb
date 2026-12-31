@@ -2272,9 +2272,7 @@ func loadCollectionRowsByIDsParallel(
 		sharedRowSlab []query.Value
 		rowSlabHandle *pooledValuesSlab
 	)
-	if !hasBudgetLimit {
-		// Avoid candidate-sized slabs on bounded queries so sparse batches and
-		// pool rounding slack cannot trigger false ErrMemoryLimitExceeded aborts.
+	if len(sortedIDs) > 0 && nCols > 0 {
 		sharedRowSlab, rowSlabHandle = acquireValuesSlabForBudget(budget, len(sortedIDs), nCols)
 	}
 	var retainedSlabCharge int64
@@ -2715,19 +2713,61 @@ func loadCollectionRowsByIDsParallel(
 		return nil
 	}
 
-	var err error
-	if tx != nil {
-		err = tx.RunSortedBatchRanges(ctx, name, sortedIDs, workers, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, bool) error) error) error {
-			return runWorker(workerID, start, end, readSub)
-		})
-	} else {
-		err = readView.RunSortedBatchRanges(ctx, sortedIDs, workers, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, collections.DocumentFormat, bool) error) error) error {
+	runBatch := func() error {
+		if tx != nil {
+			return tx.RunSortedBatchRanges(ctx, name, sortedIDs, workers, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, bool) error) error) error {
+				return runWorker(workerID, start, end, readSub)
+			})
+		}
+		return readView.RunSortedBatchRanges(ctx, sortedIDs, workers, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, collections.DocumentFormat, bool) error) error) error {
 			return runWorker(workerID, start, end, func(dst []byte, emit func(int, []byte, []byte, bool) error) error {
 				return readSub(dst, func(localIdx int, id, raw []byte, _ collections.DocumentFormat, found bool) error {
 					return emit(localIdx, id, raw, found)
 				})
 			})
 		})
+	}
+	err := runBatch()
+	if err != nil && errors.Is(err, query.ErrMemoryLimitExceeded) && hasBudgetLimit && sharedRowSlab != nil {
+		// Refund the upfront candidate slab charge, return the pooled slab,
+		// reset all partial worker state/chunks, and retry once without
+		// sharedRowSlab so sparse bounded queries with large surviving payloads
+		// do not falsely abort with ErrMemoryLimitExceeded.
+		if retainedSlabCharge > 0 {
+			budget.releaseBytes(retainedSlabCharge)
+			retainedSlabCharge = 0
+		}
+		if rowSlabHandle != nil {
+			putPooledValuesSlab(rowSlabHandle)
+			rowSlabHandle = nil
+		}
+		sharedRowSlab = nil
+		parUsed.Store(budget.used)
+		parRawUsed.Store(0)
+		dropRawDocs.Store(false)
+		for w := 0; w < workers; w++ {
+			if len(partIDChunks[w]) > 0 {
+				putPooledIDChunks(partIDChunks[w])
+				partIDChunks[w] = nil
+			}
+			if captureRawDocs && len(partRawChunks[w]) > 0 {
+				putPooledIDChunks(partRawChunks[w])
+				partRawChunks[w] = nil
+			}
+			partRows[w] = nil
+			if captureRawDocs {
+				partRawDocs[w] = nil
+				partRawBytes[w] = 0
+				partRawAny[w] = false
+			}
+			partPos[w] = nil
+			partBytes[w] = 0
+			partSlabUsed[w] = 0
+		}
+		if perm == nil && omitDoc {
+			clear(tbl.rows[:len(sortedIDs)])
+		}
+		err = runBatch()
 	}
 	if err != nil {
 		return nil, err

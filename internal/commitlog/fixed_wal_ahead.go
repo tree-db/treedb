@@ -879,9 +879,19 @@ func (j *CommandJournal) PrepareFixedWALCheckpointReserve() error {
 	}
 	if slot := j.fixedAhead; slot != nil {
 		sameOrigin := (w.fixed == nil && slot.fromBulkStream) || (w.fixed != nil && !slot.fromBulkStream && slot.identity == w.fixed.identity)
-		if !slot.cancelled && !slot.claimed && !slot.done && slot.reason == fixedWALForcedRotation &&
+		// slot.ready is written under j.mu strictly after runFixedWALAhead sets
+		// slot.freshFallocated and r.state; guard those reads with slot.ready.
+		readyDurableReuse := slot.ready && !slot.freshFallocated && !slot.relaxed &&
+			slot.reserve != nil && slot.reserve.state != nil && slot.reserve.state.v4
+		reuseCapOK := readyDurableReuse &&
+			slot.plannedCapacity >= plan.capacity && slot.plannedCapacity <= fixedWALDefaultPhysicalBudget &&
+			slot.reserve.state.capacity >= plan.capacity && slot.reserve.state.capacity <= fixedWALDefaultPhysicalBudget
+		reasonOK := slot.reason == fixedWALForcedRotation ||
+			(reuseCapOK && slot.reason == fixedWALPressureRotation)
+		capOK := slot.plannedCapacity == plan.capacity || reuseCapOK
+		if !slot.cancelled && !slot.claimed && !slot.done && reasonOK &&
 			slot.sequence == j.segmentSeq && slot.namespace == j.namespaceGeneration &&
-			sameOrigin && slot.plannedCapacity == plan.capacity {
+			sameOrigin && capOK {
 			return nil
 		}
 		j.cancelFixedWALAheadLocked()
@@ -1026,13 +1036,16 @@ func (j *CommandJournal) takeFixedWALAheadLocked(plan fixedWALSizePlan) (*fixedW
 	if recycledReadyFits {
 		effectivePlannedCap = slot.reserve.state.capacity
 	}
+	reasonCompat := slot.reason == j.writer.fixedRotationReason ||
+		(durableRotation && recycledReadyFits && !slot.relaxed &&
+			slot.reason == fixedWALPressureRotation && j.writer.fixedRotationReason == fixedWALForcedRotation)
 	var currentMismatch bool
 	if slot.fromBulkStream {
 		currentMismatch = j.writer.fixed != nil || !j.writer.containerSelection.bulkStream
 	} else {
 		currentMismatch = j.writer.fixed == nil || slot.identity != j.writer.fixed.identity || slot.capacity != j.writer.fixed.capacity
 	}
-	if slot.cancelled || slot.claimed || slot.done || slot.reason != j.writer.fixedRotationReason ||
+	if slot.cancelled || slot.claimed || slot.done || !reasonCompat ||
 		slot.generation != j.fixedAheadGeneration || slot.sequence != j.segmentSeq || slot.namespace != j.namespaceGeneration ||
 		slot.budget != j.writer.fixedBudget || slot.target != j.segmentTargetBytes || currentMismatch ||
 		(slot.ready && slot.freshFallocated && durableRotation) ||

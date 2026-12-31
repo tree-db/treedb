@@ -247,7 +247,7 @@ func dictDistinctSlabAllocCap(dictLen int) int {
 }
 
 func acquireDictDistinctScratch(maxBudget int64) *dictDistinctBatchScratch {
-	if maxBudget <= 0 || maxBudget >= 64<<10 {
+	if maxBudget <= 0 || maxBudget >= 2<<20 {
 		if p := dictDistinctScratchPool.Get(); p != nil {
 			s := p.(*dictDistinctBatchScratch)
 			if maxBudget <= 0 || s.approxBytes() <= maxBudget {
@@ -3942,15 +3942,24 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		if sc == nil {
 			var scratchCap int64
 			if maxMem > 0 {
+				// Bound per-worker pooled scratch checkout so concurrent workers
+				// never consume more than half the query budget on warm scratch
+				// alone (leaving guaranteed headroom for warm worker partition
+				// slabs, dictRef pins, and Phase-1 compaction under tight budgets
+				// like 4 MiB). For generous budgets (>= 64 MiB), allow up to
+				// min(maxMem/4, avail/2) so 300K+ pooled scratches remain
+				// reachable across 16+ workers while still gated by
+				// tryReserveAtomicMem.
 				avail := maxMem - curMem.Load()
 				if avail < 1 {
 					avail = 1
 				}
-				// Allow a worker to reuse a large pooled scratch (e.g., 300K
-				// codeMap+codeHash = ~7.8 MiB under default 64 MiB budget even
-				// when phase1Workers >= 16) as long as it fits within half of
-				// remaining query headroom and succeeds in tryReserveAtomicMem.
-				scratchCap = max(min(maxMem/4, avail/2), 1)
+				perWorkerShare := max(maxMem/int64(phase1Workers*2), 1)
+				if maxMem >= DefaultMaxMemoryBytes {
+					scratchCap = max(min(maxMem/4, avail/2), 1)
+				} else {
+					scratchCap = min(perWorkerShare, max(avail/2, 1))
+				}
 			}
 			sc = acquireDictDistinctScratch(scratchCap)
 			if initB := sc.approxBytes(); initB > 0 {

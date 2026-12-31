@@ -2913,14 +2913,14 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 	if !anyMemberChanged {
 		return backenddb.CommandWALPayloadBackup{}, false, nil
 	}
-	planned, planErr := commitlog.PlanCompositeMutationPayload(members)
+	planned, planErr := commitlog.PlanCompositeMutationPayloadTrusted(members)
 	if planErr != nil {
 		return backenddb.CommandWALPayloadBackup{}, false, planErr
 	}
 	if planned > commitlog.MaxCompositeMutationPayloadBytesV1 {
 		return backenddb.CommandWALPayloadBackup{}, false, memtable.ErrCOWCapacity
 	}
-	payload, err := commitlog.EncodeCompositeMutationPayloadTo(make([]byte, 0, planned), members)
+	payload, err := commitlog.EncodeCompositeMutationPayloadTrustedTo(make([]byte, 0, planned), members)
 	if err != nil {
 		return backenddb.CommandWALPayloadBackup{}, false, err
 	}
@@ -3860,7 +3860,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	} else if !typedGroup && (memberCount > 1 || typedMember) && !graphSingleton {
 		kind, scope, format = commitlog.CommandKindCompositeMutation, commitlog.CommandScopeSystem, commitlog.PayloadFormatCompositeMutationV1
 		var err error
-		planned, planErr := commitlog.PlanCompositeMutationPayload(members[:memberCount])
+		planned, planErr := commitlog.PlanCompositeMutationPayloadTrusted(members[:memberCount])
 		if planErr != nil {
 			return planErr
 		}
@@ -3882,7 +3882,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 			} else {
 				buf = buf[:0]
 			}
-			payload, err = commitlog.EncodeCompositeMutationPayloadTo(buf, members[:memberCount])
+			payload, err = commitlog.EncodeCompositeMutationPayloadTrustedTo(buf, members[:memberCount])
 			if err != nil {
 				return err
 			}
@@ -3890,7 +3890,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 				pooledCompositeWALBuf = payload
 			}
 		} else {
-			payload, err = commitlog.EncodeCompositeMutationPayloadTo(make([]byte, 0, capacity), members[:memberCount])
+			payload, err = commitlog.EncodeCompositeMutationPayloadTrustedTo(make([]byte, 0, capacity), members[:memberCount])
 			if err != nil {
 				return err
 			}

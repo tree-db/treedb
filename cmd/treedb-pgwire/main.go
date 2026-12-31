@@ -530,11 +530,12 @@ func warmPGWireCatalogMetadata(mgr *collections.CollectionManager, timeout time.
 	}
 	warmCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	if err := mgr.WarmColumnMetadata(warmCtx, maxCollections); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			fmt.Fprintf(os.Stderr, "treedb-pgwire: startup catalog warmup timed out after %v; continuing with lazy metadata load\n", timeout)
-			return nil
-		}
+	err := mgr.WarmColumnMetadata(warmCtx, maxCollections)
+	if errors.Is(err, context.DeadlineExceeded) || (err == nil && errors.Is(warmCtx.Err(), context.DeadlineExceeded)) {
+		fmt.Fprintf(os.Stderr, "treedb-pgwire: startup catalog warmup timed out after %v; continuing with lazy metadata load\n", timeout)
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("warmup catalog metadata: %w", err)
 	}
 	return nil

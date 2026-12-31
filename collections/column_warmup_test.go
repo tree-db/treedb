@@ -653,6 +653,167 @@ func TestWarmColumnMetadata_ContextCancellationBoundsAndEdgeCases(t *testing.T) 
 	}
 }
 
+func TestWarmColumnMetadata_DroppedCollectionStaleHandleAndDigestCheck(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dropped_after_open_returns_not_found", func(t *testing.T) {
+		dir := t.TempDir()
+		buildCompactedWarmupCollection(t, dir, "drop_me", 1, 100, false, false)
+
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() {
+			resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+			_ = cleanup()
+		}()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		col, err := mgr.OpenCollectionShared("drop_me")
+		if err != nil {
+			t.Fatalf("OpenCollectionShared(drop_me): %v", err)
+		}
+		if _, err := mgr.DropCollection("drop_me"); err != nil {
+			t.Fatalf("DropCollection(drop_me): %v", err)
+		}
+		if err := col.WarmColumnMetadata(ctx); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("WarmColumnMetadata on dropped collection err=%v want ErrCollectionNotFound", err)
+		}
+		if col.ColumnGenerationSummaryCached() {
+			t.Fatalf("ColumnGenerationSummaryCached on dropped collection must be false")
+		}
+	})
+
+	t.Run("stale_handle_opened_before_first_generation", func(t *testing.T) {
+		dir := t.TempDir()
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() {
+			resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+			_ = cleanup()
+		}()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+			DocumentFormat: DocumentFormatJSON,
+			Columns: []ColumnStoreColumn{
+				{Name: "user_id", Path: "user_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				{Name: "metric", Path: "metric", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			},
+			SortKey:             []ColumnSortKey{{Column: "user_id"}},
+			RetainedPayload:     ColumnRetainedPayloadNone,
+			ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: true,
+		})
+		if err != nil {
+			t.Fatalf("NewColumnCollectionOptions: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "late_gen", Options: colOpts}); err != nil {
+			t.Fatalf("CreateCollection(late_gen): %v", err)
+		}
+
+		// Open staleHandle BEFORE any data or active manifest exists.
+		staleHandle, err := mgr.OpenCollection("late_gen")
+		if err != nil {
+			t.Fatalf("OpenCollection(staleHandle): %v", err)
+		}
+		if staleHandle.currentMeta().Options.ColumnStore.ActiveManifest != nil {
+			t.Fatalf("expected nil ActiveManifest on newly created collection")
+		}
+
+		// Second handle publishes first generation + summary sidecar.
+		writerHandle, err := mgr.OpenCollection("late_gen")
+		if err != nil {
+			t.Fatalf("OpenCollection(writerHandle): %v", err)
+		}
+		ids := make([][]byte, 100)
+		docs := make([][]byte, 100)
+		for i := range ids {
+			ids[i] = []byte(fmt.Sprintf("k%04d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"user_id":%d,"metric":%d}`, i+1, i*10))
+		}
+		if _, err := writerHandle.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		if _, err := writerHandle.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+			MergeInsertOnlyParts: true,
+			TargetMergedPartRows: 200,
+		}); err != nil {
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+		if staleHandle.ColumnGenerationSummaryCached() {
+			t.Fatalf("expected cache miss before staleHandle.WarmColumnMetadata")
+		}
+		if err := staleHandle.WarmColumnMetadata(ctx); err != nil {
+			t.Fatalf("staleHandle.WarmColumnMetadata: %v", err)
+		}
+		if !staleHandle.ColumnGenerationSummaryCached() {
+			t.Fatalf("expected staleHandle.WarmColumnMetadata to warm newly published generation via snapshot metadata")
+		}
+	})
+
+	t.Run("cached_check_rejects_mismatched_parts_digest", func(t *testing.T) {
+		dir := t.TempDir()
+		rootDir, assetNamespace, _, _, _ := buildCompactedWarmupCollection(t, dir, "digest_check", 2, 100, false, false)
+
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() {
+			resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+			_ = cleanup()
+		}()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		col, err := mgr.OpenCollectionShared("digest_check")
+		if err != nil {
+			t.Fatalf("OpenCollectionShared: %v", err)
+		}
+		meta := col.currentMeta()
+		cs := meta.Options.ColumnStore
+
+		// Inject a decoded entry with matching header fields but wrong PartsDigest.
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+		cacheKey := columnGenerationSummaryCacheKey{
+			cleanRootDir: filepath.Clean(rootDir),
+			namespace:    assetNamespace,
+			cipher:       columnAssetCipherForRoot(rootDir),
+		}
+		mismatched := &ColumnGenerationSummary{
+			ManifestGeneration:     cs.ActiveManifest.Generation,
+			ActiveManifestChecksum: cs.ActiveManifest.Checksum,
+			SchemaHash:             cs.SchemaHash,
+			PartsDigest:            0xdeadbeef,
+		}
+		mismatched.buildIndexes()
+		globalColumnGenerationSummaryCache.put(cacheKey, columnGenerationSummaryFileStamp{
+			size:  128,
+			valid: true,
+		}, mismatched)
+
+		if col.ColumnGenerationSummaryCached() {
+			t.Fatalf("ColumnGenerationSummaryCached must return false when cached entry does not match live manifest parts")
+		}
+
+		// Real warmup loads and caches the verified summary matching exact parts.
+		if err := col.WarmColumnMetadata(ctx); err != nil {
+			t.Fatalf("WarmColumnMetadata: %v", err)
+		}
+		if !col.ColumnGenerationSummaryCached() {
+			t.Fatalf("ColumnGenerationSummaryCached must return true after real WarmColumnMetadata")
+		}
+	})
+}
+
 func BenchmarkWarmColumnMetadata_ColdVsWarmedFirstQuery(b *testing.B) {
 	ctx := context.Background()
 	dir := b.TempDir()

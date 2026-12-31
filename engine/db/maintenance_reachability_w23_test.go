@@ -441,3 +441,127 @@ func BenchmarkMaintenanceReachabilityScan_LargeOuterLeafWaves(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkMaintenanceReachabilityScan_SummaryHitOuterLeafWaves(b *testing.B) {
+	// Representative summary-hit multi-wave outer-leaf scan with
+	// LeafPageReadCache disabled (-1) so every grouped outer-leaf frame must be
+	// served via ReadLeafFrameValuePtrSummary rather than cache or payload I/O.
+	// Realistic 96-byte padded keys (~25-40 pointer entries per 4 KiB leaf,
+	// ~2,500+ outer leaves across multiple waves) keep per-frame summary
+	// trailers within valuelog's pooled trailer and worker scratch bounds.
+	const (
+		numKeys     = 65_000
+		keyPadBytes = 96
+	)
+	dir := b.TempDir()
+	d, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		LeafPageReadCacheEntries:   -1,
+	})
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	d.SetLeafPageLog(leafLog)
+	defer func() {
+		_ = leafLog.Close()
+		_ = d.Close()
+	}()
+
+	valPayload := bytes.Repeat([]byte("w23-summary-hit-val-"), 7) // 140 B
+	var allPtrs []page.ValuePtr
+	for seg := uint32(1); seg <= 4; seg++ {
+		segPtrs := appendPointersInNewSegment(b, dir, 0, seg, uint64(seg)*1_000_000, 64, func(i int) []byte {
+			return valPayload
+		})
+		allPtrs = append(allPtrs, segPtrs...)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		b.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	mt, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+	if err != nil {
+		b.Fatalf("new memtable: %v", err)
+	}
+	pad := bytes.Repeat([]byte("p"), keyPadBytes)
+	keyBuf := make([]byte, 0, 24+keyPadBytes)
+	for i := 0; i < numKeys; i++ {
+		keyBuf = keyBuf[:0]
+		keyBuf = fmt.Appendf(keyBuf, "k/%08d/", i)
+		keyBuf = append(keyBuf, pad...)
+		keyBuf = fmt.Appendf(keyBuf, "%04x", i&0xffff)
+		mt.SetEntry(keyBuf, nil, allPtrs[i%len(allPtrs)], node.FlagPointer)
+	}
+	mt.Freeze()
+
+	_, rootIDs, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{{
+		BaseRoot:      0,
+		Iter:          mt.NewIterator(nil, nil),
+		StoragePolicy: OrderedRootStorageValueLogLeaves,
+	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		sysMT, sysErr := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+		if sysErr != nil {
+			return nil, sysErr
+		}
+		sysMT.Set([]byte("collections/root/w23_summary_hit/primary"), encodeMaintenanceRootID(rootIDs[0]))
+		sysMT.Freeze()
+		return sysMT.NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		b.Fatalf("PublishOrderedRootGroupWithSystemBuilder: %v", err)
+	}
+	if len(rootIDs) != 1 || rootIDs[0] == 0 {
+		b.Fatalf("unexpected rootIDs=%v", rootIDs)
+	}
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		b.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+
+	ctx := context.Background()
+	opts := maintenanceReachabilityScanOptions{
+		Collectors: maintenanceReachabilityValueLogRefCounts,
+	}
+	checkSummaryHit := func(res maintenanceReachabilityResult) {
+		if res.nestedValuePointers != numKeys {
+			b.Fatalf("nestedValuePointers=%d want %d", res.nestedValuePointers, numKeys)
+		}
+		if res.outerLeafRecords == 0 {
+			b.Fatalf("expected outerLeafRecords > 0")
+		}
+		// Index internal pages add PagesVisited*PageSize to PhysicalBytesRead;
+		// summary-hit outer leaves never invoke scanLeafBytes, so outer-leaf
+		// physical bytes read must be exactly 0.
+		indexBytes := res.counters.PagesVisited * uint64(page.PageSize)
+		if res.counters.PhysicalBytesRead != indexBytes {
+			b.Fatalf("outer-leaf PhysicalBytesRead=%d (total=%d index=%d), want 0 on summary-hit path",
+				res.counters.PhysicalBytesRead-indexBytes, res.counters.PhysicalBytesRead, indexBytes)
+		}
+	}
+
+	warm, err := d.maintenanceReachabilityScan(ctx, snap, opts)
+	if err != nil {
+		b.Fatalf("warmup scan: %v", err)
+	}
+	checkSummaryHit(warm)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := d.maintenanceReachabilityScan(ctx, snap, opts)
+		if err != nil {
+			b.Fatalf("maintenanceReachabilityScan: %v", err)
+		}
+		checkSummaryHit(res)
+	}
+}

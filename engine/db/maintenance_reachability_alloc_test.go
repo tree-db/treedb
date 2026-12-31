@@ -7,9 +7,11 @@ import (
 	"reflect"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 func buildReachabilityOuterLeafBenchDB(tb testing.TB, numKeys int) (*DB, func()) {
@@ -208,4 +210,226 @@ func BenchmarkMaintenanceReachabilityScan_DirectRefs(b *testing.B) {
 			b.Fatalf("nestedValuePointers=%d want 16384", res.nestedValuePointers)
 		}
 	}
+}
+
+func TestReachabilityOuterLeafWorkerScratch_ReuseClearAndCapEviction(t *testing.T) {
+	// Release nil must be a safe no-op.
+	releaseReachabilityOuterLeafWorkerScratch(nil)
+
+	// 1. Within-bounds slices and frameSummary are retained across resetForPool,
+	// with all slice lengths reset to 0 and elements up to cap cleared/nilled.
+	t.Run("WithinBoundsReuseAndClear", func(t *testing.T) {
+		s := &reachabilityOuterLeafWorkerScratch{}
+		scratchBuf := s.ensureScratch()
+		if cap(scratchBuf) != page.PageSize {
+			t.Fatalf("ensureScratch cap=%d want %d", cap(scratchBuf), page.PageSize)
+		}
+		s.scratch = append(scratchBuf, make([]byte, 64)...)
+
+		arena := make([]byte, 8*page.PageSize)
+		s.missArena = arena
+		s.missItems = make([]pendingOuterLeaf, 4, 8)
+		s.missItems[0] = pendingOuterLeaf{pageID: 11, fileID: 22, offset: 33}
+		s.missItems[3] = pendingOuterLeaf{pageID: 44, fileID: 55, offset: 66}
+		s.missItems = s.missItems[:1] // shrink len < cap to verify clear covers [:cap]
+
+		s.missVPtrs = make([]page.ValuePtr, 4, 8)
+		s.missVPtrs[0] = page.ValuePtr{FileID: 7, Offset: 8, Length: 9}
+		s.missVPtrs[3] = page.ValuePtr{FileID: 10, Offset: 11, Length: 12}
+		s.missVPtrs = s.missVPtrs[:1]
+
+		s.missDst = make([][]byte, 4, 8)
+		for i := range s.missDst {
+			s.missDst[i] = arena[i*page.PageSize : (i+1)*page.PageSize]
+		}
+		s.missDst = s.missDst[:1] // shrink len < cap; tail entries still point into arena
+
+		s.frameSummary = valuelog.LeafFrameValuePtrSummary{
+			K:               4,
+			DistinctFileIDs: make([]uint32, 2, 16),
+			Entries:         make([]valuelog.LeafFrameValuePtrEntry, 2, 8),
+		}
+		s.frameSummary.DistinctFileIDs[0] = 100
+		s.frameSummary.Entries[0] = valuelog.LeafFrameValuePtrEntry{
+			SubIndex: 0,
+			Ptrs:     []page.ValuePtr{{FileID: 100, Offset: 64}},
+		}
+		s.frameSummary.Entries[1] = valuelog.LeafFrameValuePtrEntry{
+			SubIndex: 2,
+			Ptrs:     []page.ValuePtr{{FileID: 100, Offset: 128}, {FileID: 100, Offset: 192}},
+		}
+		s.observeFrameSummary()
+		if s.maxSummaryPtrs != 3 {
+			t.Fatalf("maxSummaryPtrs=%d want 3", s.maxSummaryPtrs)
+		}
+
+		s.resetForPool()
+
+		if len(s.scratch) != 0 || cap(s.scratch) != page.PageSize {
+			t.Fatalf("scratch len=%d cap=%d want len=0 cap=%d", len(s.scratch), cap(s.scratch), page.PageSize)
+		}
+		if len(s.missArena) != 0 || cap(s.missArena) != 8*page.PageSize {
+			t.Fatalf("missArena len=%d cap=%d want len=0 cap=%d", len(s.missArena), cap(s.missArena), 8*page.PageSize)
+		}
+		if len(s.missItems) != 0 || cap(s.missItems) != 8 {
+			t.Fatalf("missItems len=%d cap=%d want len=0 cap=8", len(s.missItems), cap(s.missItems))
+		}
+		for i, it := range s.missItems[:cap(s.missItems)] {
+			if it != (pendingOuterLeaf{}) {
+				t.Fatalf("missItems[%d]=%+v not cleared", i, it)
+			}
+		}
+		if len(s.missVPtrs) != 0 || cap(s.missVPtrs) != 8 {
+			t.Fatalf("missVPtrs len=%d cap=%d want len=0 cap=8", len(s.missVPtrs), cap(s.missVPtrs))
+		}
+		for i, vp := range s.missVPtrs[:cap(s.missVPtrs)] {
+			if vp != (page.ValuePtr{}) {
+				t.Fatalf("missVPtrs[%d]=%+v not cleared", i, vp)
+			}
+		}
+		if len(s.missDst) != 0 || cap(s.missDst) != 8 {
+			t.Fatalf("missDst len=%d cap=%d want len=0 cap=8", len(s.missDst), cap(s.missDst))
+		}
+		for i, dst := range s.missDst[:cap(s.missDst)] {
+			if dst != nil {
+				t.Fatalf("missDst[%d] not nilled after reset (len=%d)", i, len(dst))
+			}
+		}
+		if s.frameSummary.K != 0 || len(s.frameSummary.DistinctFileIDs) != 0 || cap(s.frameSummary.DistinctFileIDs) != 16 {
+			t.Fatalf("frameSummary.DistinctFileIDs K=%d len=%d cap=%d want K=0 len=0 cap=16",
+				s.frameSummary.K, len(s.frameSummary.DistinctFileIDs), cap(s.frameSummary.DistinctFileIDs))
+		}
+		if len(s.frameSummary.Entries) != 0 || cap(s.frameSummary.Entries) != 8 {
+			t.Fatalf("frameSummary.Entries len=%d cap=%d want len=0 cap=8",
+				len(s.frameSummary.Entries), cap(s.frameSummary.Entries))
+		}
+		for i, e := range s.frameSummary.Entries[:cap(s.frameSummary.Entries)] {
+			if e.SubIndex != 0 || e.Ptrs != nil {
+				t.Fatalf("frameSummary.Entries[%d]=%+v not cleared", i, e)
+			}
+		}
+		if s.maxSummaryPtrs != 0 {
+			t.Fatalf("maxSummaryPtrs=%d want 0 after reset", s.maxSummaryPtrs)
+		}
+
+		// Verify sync.Pool acquire/release round-trip always yields a clean
+		// scratch object without requiring pointer identity (sync.Pool may drop
+		// entries on GC or randomly under -race).
+		pooled := acquireReachabilityOuterLeafWorkerScratch()
+		pooled.scratch = append(pooled.ensureScratch(), 1, 2, 3)
+		pooled.missItems = append(pooled.missItems, pendingOuterLeaf{pageID: 99})
+		pooled.missVPtrs = append(pooled.missVPtrs, page.ValuePtr{FileID: 7})
+		pooled.missDst = append(pooled.missDst, make([]byte, 16))
+		pooled.missArena = make([]byte, page.PageSize)
+		pooled.frameSummary.K = 2
+		pooled.frameSummary.DistinctFileIDs = append(pooled.frameSummary.DistinctFileIDs, 7)
+		pooled.frameSummary.Entries = append(pooled.frameSummary.Entries, valuelog.LeafFrameValuePtrEntry{
+			SubIndex: 0,
+			Ptrs:     []page.ValuePtr{{FileID: 7, Offset: 16}},
+		})
+		pooled.observeFrameSummary()
+		releaseReachabilityOuterLeafWorkerScratch(pooled)
+
+		got := acquireReachabilityOuterLeafWorkerScratch()
+		defer releaseReachabilityOuterLeafWorkerScratch(got)
+		if got == nil {
+			t.Fatal("acquireReachabilityOuterLeafWorkerScratch returned nil")
+		}
+		if len(got.scratch) != 0 || len(got.missItems) != 0 || len(got.missVPtrs) != 0 ||
+			len(got.missDst) != 0 || len(got.missArena) != 0 ||
+			got.frameSummary.K != 0 || len(got.frameSummary.DistinctFileIDs) != 0 ||
+			len(got.frameSummary.Entries) != 0 || got.maxSummaryPtrs != 0 {
+			t.Fatalf("acquired pooled scratch not clean: scratch=%d missItems=%d missVPtrs=%d missDst=%d missArena=%d K=%d distinct=%d entries=%d maxPtrs=%d",
+				len(got.scratch), len(got.missItems), len(got.missVPtrs), len(got.missDst), len(got.missArena),
+				got.frameSummary.K, len(got.frameSummary.DistinctFileIDs), len(got.frameSummary.Entries), got.maxSummaryPtrs)
+		}
+		for i, dst := range got.missDst[:cap(got.missDst)] {
+			if dst != nil {
+				t.Fatalf("acquired pooled missDst[%d] not nilled", i)
+			}
+		}
+	})
+
+	// 2. Oversized scratch and miss* slices are dropped to nil on reset.
+	t.Run("OversizedSliceEviction", func(t *testing.T) {
+		s := &reachabilityOuterLeafWorkerScratch{
+			scratch:   make([]byte, 0, maxPooledReachabilityWorkerScratchBytes+1),
+			missItems: make([]pendingOuterLeaf, 1, maxPooledReachabilityWorkerMissItems+1),
+			missVPtrs: make([]page.ValuePtr, 1, maxPooledReachabilityWorkerMissItems+1),
+			missDst:   make([][]byte, 1, maxPooledReachabilityWorkerMissItems+1),
+			missArena: make([]byte, 0, maxPooledReachabilityWorkerMissArenaBytes+1),
+		}
+		s.resetForPool()
+		if s.scratch != nil {
+			t.Fatalf("oversized scratch retained (cap=%d)", cap(s.scratch))
+		}
+		if s.missItems != nil {
+			t.Fatalf("oversized missItems retained (cap=%d)", cap(s.missItems))
+		}
+		if s.missVPtrs != nil {
+			t.Fatalf("oversized missVPtrs retained (cap=%d)", cap(s.missVPtrs))
+		}
+		if s.missDst != nil {
+			t.Fatalf("oversized missDst retained (cap=%d)", cap(s.missDst))
+		}
+		if s.missArena != nil {
+			t.Fatalf("oversized missArena retained (cap=%d)", cap(s.missArena))
+		}
+	})
+
+	// 3. Oversized frameSummary is zeroed when any of the 3 bounds is exceeded.
+	t.Run("OversizedFrameSummaryDrop", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			setup func(s *reachabilityOuterLeafWorkerScratch)
+		}{
+			{
+				name: "DistinctFileIDs",
+				setup: func(s *reachabilityOuterLeafWorkerScratch) {
+					s.frameSummary = valuelog.LeafFrameValuePtrSummary{
+						K:               2,
+						DistinctFileIDs: make([]uint32, 1, maxPooledReachabilitySummaryDistinctFileIDs+1),
+						Entries:         make([]valuelog.LeafFrameValuePtrEntry, 1, 4),
+					}
+				},
+			},
+			{
+				name: "Entries",
+				setup: func(s *reachabilityOuterLeafWorkerScratch) {
+					s.frameSummary = valuelog.LeafFrameValuePtrSummary{
+						K:               2,
+						DistinctFileIDs: make([]uint32, 1, 4),
+						Entries:         make([]valuelog.LeafFrameValuePtrEntry, 1, maxPooledReachabilitySummaryEntries+1),
+					}
+				},
+			},
+			{
+				name: "MaxSummaryPtrs",
+				setup: func(s *reachabilityOuterLeafWorkerScratch) {
+					s.frameSummary = valuelog.LeafFrameValuePtrSummary{
+						K:               2,
+						DistinctFileIDs: make([]uint32, 1, 4),
+						Entries: []valuelog.LeafFrameValuePtrEntry{
+							{SubIndex: 0, Ptrs: make([]page.ValuePtr, maxPooledReachabilitySummaryPtrs+1)},
+						},
+					}
+					s.observeFrameSummary()
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s := &reachabilityOuterLeafWorkerScratch{}
+				tc.setup(s)
+				s.resetForPool()
+				if s.frameSummary.K != 0 ||
+					cap(s.frameSummary.DistinctFileIDs) != 0 ||
+					cap(s.frameSummary.Entries) != 0 ||
+					s.maxSummaryPtrs != 0 {
+					t.Fatalf("oversized frameSummary not zeroed: K=%d capDistinct=%d capEntries=%d maxPtrs=%d",
+						s.frameSummary.K, cap(s.frameSummary.DistinctFileIDs), cap(s.frameSummary.Entries), s.maxSummaryPtrs)
+				}
+			})
+		}
+	})
 }

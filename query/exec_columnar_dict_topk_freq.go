@@ -57,8 +57,9 @@ func (cp *CompiledPlan) tryExecColumnarDictTopKFreq(
 	if dictTopKFreqForceDisable.Load() {
 		return nil, false, nil
 	}
-	// Preserve radix-specific unit tests that install radixTestHooks.
-	if radixTestHooks.Load() != nil {
+	// Preserve radix-specific unit tests that install radixTestHooks or force
+	// inline dictRef disablement to test radix emission directly.
+	if radixTestHooks.Load() != nil || radixDictRefForceDisable.Load() {
 		return nil, false, nil
 	}
 	if !cp.hasGroupBy || cp.col == nil || len(cp.columnarFields) == 0 {
@@ -248,19 +249,11 @@ func (cp *CompiledPlan) tryExecColumnarDictTopKFreq(
 	if workers < 1 {
 		workers = 1
 	}
-	var filterGranule func(workerID int, batch *collections.ProjectedColumnBatch, selBuf []int) ([]int, bool, error)
+	var filterGranule func(workerID int, batch *collections.ProjectedColumnBatch, selBuf []int, lutBuf *[]uint8) ([]int, bool, error)
 	if len(otherPreds) > 0 {
-		workerLUTs := make([][]uint8, workers)
 		sem := cp.opts.NullSemantics
-		filterGranule = func(workerID int, batch *collections.ProjectedColumnBatch, selBuf []int) ([]int, bool, error) {
-			var lutPtr *[]uint8
-			if workerID >= 0 && workerID < len(workerLUTs) {
-				lutPtr = &workerLUTs[workerID]
-			} else {
-				var tmp []uint8
-				lutPtr = &tmp
-			}
-			matched, ok := evalColumnarFastFilterMask(batch, otherPreds, selBuf[:0], lutPtr, sem)
+		filterGranule = func(_ int, batch *collections.ProjectedColumnBatch, selBuf []int, lutBuf *[]uint8) ([]int, bool, error) {
+			matched, ok := evalColumnarFastFilterMask(batch, otherPreds, selBuf[:0], lutBuf, sem)
 			if !ok {
 				return nil, false, errDictTopKFreqFilterFallback
 			}

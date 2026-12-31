@@ -3,6 +3,7 @@ package typedcolumn
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -473,5 +474,28 @@ func TestRawDictionaryPointLookup_FailClosedCorruption(t *testing.T) {
 	}
 	if _, err := img.ExtractDictionaryColumnBlock("missing_col", 3); err == nil {
 		t.Fatalf("expected missing column to fail closed")
+	}
+
+	// 7. Bounded point lookup respects maxBytes and returns ErrDictPointLookupBudgetExceeded.
+	longVals := []string{
+		strings.Repeat("a", 200),
+		strings.Repeat("b", 200),
+		strings.Repeat("c", 200),
+	}
+	longImg := buildDictPointTestImage(t, "URL", longVals, ColumnPartImageOptions{PerColumnDictionaryBlocks: true})
+	longRB, err := longImg.ExtractDictionaryColumnBlock("URL", 3)
+	if err != nil {
+		t.Fatalf("ExtractDictionaryColumnBlock long: %v", err)
+	}
+	defer longRB.Release()
+	if _, _, err := longRB.LookupValuesByCodesBounded([]uint32{0, 1, 2}, true, 250); !errors.Is(err, ErrDictPointLookupBudgetExceeded) {
+		t.Fatalf("expected ErrDictPointLookupBudgetExceeded, got %v", err)
+	}
+	gotBounded, usedBytes, err := longRB.LookupValuesByCodesBounded([]uint32{0, 2}, true, 1024)
+	if err != nil {
+		t.Fatalf("expected sufficient budget to succeed, got %v", err)
+	}
+	if usedBytes <= 400 || gotBounded[0] != longVals[0] || gotBounded[2] != longVals[2] {
+		t.Fatalf("unexpected bounded result: used=%d vals=%v", usedBytes, gotBounded)
 	}
 }

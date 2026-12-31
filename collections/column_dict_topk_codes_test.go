@@ -202,7 +202,7 @@ func TestExecuteColumnarDictTopKFreq_MultiPartColdAndHotAndEmptyExclusion(t *tes
 		ZonePredicates: []ColumnZonePredicate{
 			{Column: "CounterID", Op: ColumnZoneOpEq, IntVal: 62},
 		},
-		FilterGranule: func(_ int, batch *ProjectedColumnBatch, selBuf []int) ([]int, bool, error) {
+		FilterGranule: func(_ int, batch *ProjectedColumnBatch, selBuf []int, _ *[]uint8) ([]int, bool, error) {
 			vals := batch.Columns[0].Int64s
 			for r := 0; r < batch.Rows; r++ {
 				if vals[r] == 62 {
@@ -387,6 +387,65 @@ func TestExecuteColumnarDictTopKFreq_SinglePartTiesEmptyAndFallbacks(t *testing.
 		})
 		if err != nil || !resBypass.Used {
 			t.Fatalf("expected RLS bypass Used=true err=nil, got used=%v err=%v", resBypass.Used, err)
+		}
+	})
+
+	// 6. MinDictEntries metadata-only pre-check skips Phase 1 row-code scans entirely.
+	t.Run("MinDictEntriesMetadataPreCheckSkipsRowScan", func(t *testing.T) {
+		_, col, cleanup := openDictTopKTestCollection(t, "dict_topk_min_meta", false, false)
+		defer cleanup()
+		var ids, docs [][]byte
+		for i := 0; i < 100; i++ {
+			ids = append(ids, []byte(fmt.Sprintf("id-%04d", i)))
+			docs = append(docs, []byte(fmt.Sprintf(`{"CounterID":1,"EventDate":"2013-07-01","URL":"https://small-%02d.example/"}`, i%10)))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		res, err := col.ExecuteColumnarDictTopKFreq(ctx, ColumnarDictTopKFreqOptions{
+			GroupColumn:    "URL",
+			TopK:           5,
+			MinDictEntries: 512,
+		})
+		if err != nil || res.Used {
+			t.Fatalf("expected MinDictEntries pre-check fallback Used=false err=nil, got used=%v err=%v", res.Used, err)
+		}
+		if res.ScanStats.RowsScanned != 0 || res.ScanStats.GranulesScanned != 0 {
+			t.Fatalf("expected metadata-only pre-check to scan 0 rows/granules, got %+v", res.ScanStats)
+		}
+	})
+
+	// 7. Candidate cap enforcement on single-part (K > MaxCandidates) & multi-part (numActive*K > MaxCandidates) & tight MaxMem seed decode.
+	t.Run("CandidateCapAndTightMaxMemFallbacks", func(t *testing.T) {
+		_, col, cleanup := openDictTopKTestCollection(t, "dict_topk_caps", false, false)
+		defer cleanup()
+		for p := 0; p < 3; p++ {
+			var ids, docs [][]byte
+			for i := 0; i < 120; i++ {
+				ids = append(ids, []byte(fmt.Sprintf("p%d-%04d", p, i)))
+				docs = append(docs, []byte(fmt.Sprintf(`{"CounterID":1,"EventDate":"2013-07-01","URL":"https://cap-p%d-%03d.example/%s"}`, p, i%40, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch %d: %v", p, err)
+			}
+		}
+		// MaxCandidates smaller than numActive -> fallback before seeding.
+		resSmallCap, err := col.ExecuteColumnarDictTopKFreq(ctx, ColumnarDictTopKFreqOptions{
+			GroupColumn:   "URL",
+			TopK:          10,
+			MaxCandidates: 2,
+		})
+		if err != nil || resSmallCap.Used {
+			t.Fatalf("expected MaxCandidates < numActive fallback, got used=%v err=%v", resSmallCap.Used, err)
+		}
+		// Tight MaxMem allows Phase 1 counts (3 * 40 * 4 = 480 B) but rejects Phase 2 seed strings cleanly.
+		resTightMem, err := col.ExecuteColumnarDictTopKFreq(ctx, ColumnarDictTopKFreqOptions{
+			GroupColumn: "URL",
+			TopK:        10,
+			MaxMem:      768,
+		})
+		if err != nil || resTightMem.Used {
+			t.Fatalf("expected tight MaxMem seed decode fallback, got used=%v err=%v", resTightMem.Used, err)
 		}
 	})
 }

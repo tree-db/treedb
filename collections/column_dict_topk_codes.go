@@ -3,6 +3,7 @@ package collections
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -57,8 +58,9 @@ type ColumnarDictTopKFreqOptions struct {
 	ZonePredicates []ColumnZonePredicate
 	// FilterGranule evaluates FilterColumns on a single granule (or part) batch
 	// and writes matching row indices into selBuf, or returns allMatch=true when
-	// every row in batch matches.
-	FilterGranule func(workerID int, batch *ProjectedColumnBatch, selBuf []int) (matched []int, allMatch bool, err error)
+	// every row in batch matches. lutBuf is a worker-owned scratch buffer sized
+	// to the active worker count.
+	FilterGranule func(workerID int, batch *ProjectedColumnBatch, selBuf []int, lutBuf *[]uint8) (matched []int, allMatch bool, err error)
 
 	TopK           int // K = limit + offset (1 <= TopK <= 4096)
 	MaxCandidates  int // candidate cap before graceful fallback (default 65536)
@@ -125,6 +127,7 @@ type dictTopKPartState struct {
 	nonNullRows      int64
 	cachedDict       *columnBlockCachedDict
 	rawBlock         *typedcolumn.RawDictionaryColumnBlock
+	rawChargedBytes  int64
 	lc               *columnPartLayoutChecksums
 	allNonZeroSeeded bool
 	seedCodes        []dictTopKCodeCount
@@ -133,10 +136,20 @@ type dictTopKPartState struct {
 	extraCodes       []uint32
 }
 
-func (p *dictTopKPartState) releaseRawBlock() {
-	if p != nil && p.rawBlock != nil {
-		p.rawBlock.Release()
-		p.rawBlock = nil
+func (p *dictTopKPartState) releaseRawBlock(memUsed, heldRawBytes *atomic.Int64) {
+	if p == nil || p.rawBlock == nil {
+		return
+	}
+	p.rawBlock.Release()
+	p.rawBlock = nil
+	if p.rawChargedBytes > 0 {
+		if memUsed != nil {
+			memUsed.Add(-p.rawChargedBytes)
+		}
+		if heldRawBytes != nil {
+			heldRawBytes.Add(-p.rawChargedBytes)
+		}
+		p.rawChargedBytes = 0
 	}
 }
 
@@ -283,6 +296,11 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 		return ColumnarDictTopKFreqResult{}, err
 	}
 	if !view.ColumnStoreEnabled {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	// Honor RLS captured on the physical snapshot view fail-closed before any
+	// Used=true early exit or row counting.
+	if view.rlsEnforced {
 		return ColumnarDictTopKFreqResult{}, nil
 	}
 	if len(view.AssetRefs) == 0 {
@@ -492,6 +510,24 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 		rawHoldBudget = opts.MaxMem / 2
 	}
 
+	// Metadata-only minimum dictionary cardinality pre-check: avoid decoding
+	// row codes on low-cardinality tables that cannot activate this fast path.
+	// Stops on the very first part that pushes the running cardinality sum to
+	// opts.MinDictEntries (typically part 0 in <50us on high-cardinality data).
+	if opts.MinDictEntries > 0 {
+		meetsMin, preErr := checkDictTopKMinEntriesMetadataOnly(
+			ctx, view, readIntegrity, tasks, groupColName,
+			adapterOpts, schemaCtx, allowHeaderMetaCache, cleanRootDir,
+			int64(opts.MinDictEntries),
+		)
+		if preErr != nil {
+			return ColumnarDictTopKFreqResult{}, preErr
+		}
+		if !meetsMin {
+			return ColumnarDictTopKFreqResult{}, nil
+		}
+	}
+
 	var (
 		nextTask                atomic.Int64
 		rowsScanned             atomic.Int64
@@ -513,6 +549,33 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	partsPruned.Store(genSummaryPrunedParts)
 	granulesPruned.Store(genSummaryPrunedGran)
 
+	reserveMem := func(delta int64) bool {
+		if delta <= 0 || opts.MaxMem <= 0 {
+			return true
+		}
+		if memUsed.Add(delta) > opts.MaxMem {
+			memUsed.Add(-delta)
+			return false
+		}
+		return true
+	}
+	releaseMem := func(delta int64) {
+		if delta <= 0 || opts.MaxMem <= 0 {
+			return
+		}
+		memUsed.Add(-delta)
+	}
+	remainingMem := func() int64 {
+		if opts.MaxMem <= 0 {
+			return 0
+		}
+		rem := opts.MaxMem - memUsed.Load()
+		if rem < 1 {
+			return 1
+		}
+		return rem
+	}
+
 	setErr := func(e error) {
 		if e != nil {
 			errOnce.Do(func() {
@@ -529,7 +592,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	partStates := make([]*dictTopKPartState, len(tasks))
 	defer func() {
 		for _, ps := range partStates {
-			ps.releaseRawBlock()
+			ps.releaseRawBlock(&memUsed, &heldRawBytes)
 		}
 	}()
 
@@ -584,6 +647,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 			}()
 			var (
 				selBuf            []int
+				lutBuf            []uint8
 				partAlwaysTrueBuf []bool
 				unionBatch        ProjectedColumnBatch
 			)
@@ -836,15 +900,24 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 				}
 
 				// Check if GroupColumn's dictionary is already warm in columnBlockCache.
+				// On section-scoped reads, verify the current file identity's dictionary
+				// section checksum before trusting a cached dictionary hit.
 				var cachedDict *columnBlockCachedDict
 				if cacheable && blockCache != nil && blockCache.enabled() && cardinality > 0 {
 					blockCache.pruneMu.RLock()
 					compactPart := blockCache.internPartKey(partKey)
 					colID := blockCache.internCol(physGroupName)
-					if cd, ok := blockCache.getDictCompact(compactPart, colID, columnBlockDictModeValuesByCode); ok && cd != nil && cd.count() == int(cardinality) {
+					cd, okCD := blockCache.getDictCompact(compactPart, colID, columnBlockDictModeValuesByCode)
+					blockCache.pruneMu.RUnlock()
+					if okCD && cd != nil && cd.count() == int(cardinality) {
+						if usedLazy && pview.sectionScoped && lc != nil {
+							if err := verifyColumnPartDictionarySectionIfCompact(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, []string{physGroupName}); err != nil {
+								setErr(fmt.Errorf("collections: dict topk warm dict verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+								return
+							}
+						}
 						cachedDict = cd
 					}
-					blockCache.pruneMu.RUnlock()
 				}
 
 				// Resolve empty-string dictionary code without reading part_dictionaries.
@@ -879,14 +952,11 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 				groupMut.hasDictEmptyCode = true
 				groupMut.dictEmptyCode = emptyCode
 
-				// Reserve memory for per-part frequency counts.
+				// Reserve memory for per-part frequency counts against the unified budget.
 				countsBytes := int64(cardinality) * 4
-				if opts.MaxMem > 0 && countsBytes > 0 {
-					if memUsed.Add(countsBytes) > opts.MaxMem {
-						memUsed.Add(-countsBytes)
-						triggerFallback()
-						return
-					}
+				if !reserveMem(countsBytes) {
+					triggerFallback()
+					return
 				}
 				var counts []uint32
 				if cardinality > 0 {
@@ -1060,7 +1130,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 								lastAllMatch = false
 								return false, nil
 							}
-							m, allM, err := opts.FilterGranule(wID, preBatch, selBuf[:0])
+							m, allM, err := opts.FilterGranule(wID, preBatch, selBuf[:0], &lutBuf)
 							if err != nil {
 								return false, err
 							}
@@ -1147,7 +1217,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 						if decRows > 0 && len(unionBatch.Columns) == len(unionNames) {
 							filterBatch := unionBatch
 							filterBatch.Columns = unionBatch.Columns[:len(filterNames)]
-							m, allM, fErr := opts.FilterGranule(workerID, &filterBatch, selBuf[:0])
+							m, allM, fErr := opts.FilterGranule(workerID, &filterBatch, selBuf[:0], &lutBuf)
 							if fErr != nil {
 								setErr(fErr)
 								return
@@ -1165,7 +1235,10 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 				}
 
 				// Exclude empty string ("") count if requested.
-				var rawBlock *typedcolumn.RawDictionaryColumnBlock
+				var (
+					rawBlock        *typedcolumn.RawDictionaryColumnBlock
+					rawChargedBytes int64
+				)
 				if opts.ExcludeEmpty && cardinality > 0 {
 					if hasEmptyCode {
 						if emptyCode >= 0 && uint32(emptyCode) < cardinality {
@@ -1187,9 +1260,14 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 							setErr(fmt.Errorf("collections: dict topk dict extract generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, rbErr))
 							return
 						}
-						vals, lvErr := rb.LookupValuesByCodes([]uint32{0}, true)
+						vals, _, lvErr := rb.LookupValuesByCodesBounded([]uint32{0}, true, remainingMem())
 						if lvErr != nil {
 							rb.Release()
+							if errors.Is(lvErr, typedcolumn.ErrDictPointLookupBudgetExceeded) {
+								releaseMem(countsBytes)
+								triggerFallback()
+								return
+							}
 							setErr(fmt.Errorf("collections: dict topk dict lookup generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, lvErr))
 							return
 						}
@@ -1197,11 +1275,18 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 							partNonNullRows -= int64(counts[0])
 							counts[0] = 0
 						}
-						if partNonNullRows > 0 && rb.Owned && rb.RawBytesLen() > 0 && heldRawBytes.Add(int64(rb.RawBytesLen())) <= rawHoldBudget {
-							rawBlock = rb
+						rbCap := int64(rb.RawBytesLen())
+						if partNonNullRows > 0 && rb.Owned && rbCap > 0 && heldRawBytes.Add(rbCap) <= rawHoldBudget {
+							if reserveMem(rbCap) {
+								rawBlock = rb
+								rawChargedBytes = rbCap
+							} else {
+								heldRawBytes.Add(-rbCap)
+								rb.Release()
+							}
 						} else {
-							if rb.Owned && rb.RawBytesLen() > 0 {
-								heldRawBytes.Add(-int64(rb.RawBytesLen()))
+							if rb.Owned && rbCap > 0 {
+								heldRawBytes.Add(-rbCap)
 							}
 							rb.Release()
 						}
@@ -1213,18 +1298,19 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 				}
 				if partNonNullRows > 0 {
 					partStates[idx] = &dictTopKPartState{
-						partIdx:     task.partIdx,
-						ref:         task.typedRef.Ref,
-						physColName: physGroupName,
-						cardinality: cardinality,
-						counts:      counts,
-						nonNullRows: partNonNullRows,
-						cachedDict:  cachedDict,
-						rawBlock:    rawBlock,
-						lc:          lc,
+						partIdx:         task.partIdx,
+						ref:             task.typedRef.Ref,
+						physColName:     physGroupName,
+						cardinality:     cardinality,
+						counts:          counts,
+						nonNullRows:     partNonNullRows,
+						cachedDict:      cachedDict,
+						rawBlock:        rawBlock,
+						rawChargedBytes: rawChargedBytes,
+						lc:              lc,
 					}
-				} else if countsBytes > 0 && opts.MaxMem > 0 {
-					memUsed.Add(-countsBytes)
+				} else {
+					releaseMem(countsBytes)
 				}
 			}
 		}()
@@ -1333,16 +1419,26 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 
 	// Case 1: Single active part — exact O(dictLen) Top-K with zero cross-part lookup.
 	if numActive == 1 {
+		if K > maxCandidates {
+			return ColumnarDictTopKFreqResult{}, nil
+		}
 		ps := activeParts[0]
 		dictSorted := ps.cachedDict == nil || ps.cachedDict.sorted
 		selectedCodes, okSelect := selectSinglePartTopKCodes(ps.counts, K, opts.SecondaryOrder, dictSorted, maxCandidates)
-		if !okSelect {
+		if !okSelect || len(selectedCodes) > maxCandidates {
 			return ColumnarDictTopKFreqResult{}, nil
 		}
-		vals, err := lookupPartCodes(view, readIntegrity, openPartRawDict, ps, selectedCodes, false, nil, 0)
+		vals, usedBytes, err := lookupPartCodes(view, readIntegrity, openPartRawDict, ps, selectedCodes, false, &memUsed, opts.MaxMem, nil, 0)
 		if err != nil {
+			if errors.Is(err, typedcolumn.ErrDictPointLookupBudgetExceeded) {
+				return ColumnarDictTopKFreqResult{}, nil
+			}
 			return ColumnarDictTopKFreqResult{}, err
 		}
+		if !reserveMem(usedBytes) {
+			return ColumnarDictTopKFreqResult{}, nil
+		}
+		defer releaseMem(usedBytes)
 		groups := make([]ColumnarDictTopKGroup, 0, len(selectedCodes)+1)
 		for _, code := range selectedCodes {
 			groups = append(groups, ColumnarDictTopKGroup{
@@ -1366,21 +1462,24 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 
 	// Case 2: Multi-part Exact Pigeonhole / Threshold Top-K.
 	// Step 2a: Extract top-M seed codes per active part and point-decode in parallel.
-	seedM := max(64, 4*K)
-	if numActive*seedM > maxCandidates {
-		seedM = max(K, maxCandidates/numActive)
+	// Strictly bound total seed entries across all active parts by maxCandidates.
+	maxSeedPerPart := maxCandidates / numActive
+	if maxSeedPerPart < 1 {
+		return ColumnarDictTopKFreqResult{}, nil
 	}
+	seedM := min(max(64, 4*K), maxSeedPerPart)
 
 	p2Workers := min(workers, numActive)
 	if p2Workers < 1 {
 		p2Workers = 1
 	}
 	var (
-		p2Next    atomic.Int64
-		p2Err     error
-		p2ErrOnce sync.Once
-		p2Cancel  atomic.Bool
-		p2WG      sync.WaitGroup
+		p2Next     atomic.Int64
+		p2Err      error
+		p2ErrOnce  sync.Once
+		p2Cancel   atomic.Bool
+		p2Fallback atomic.Bool
+		p2WG       sync.WaitGroup
 	)
 	setP2Err := func(e error) {
 		if e != nil {
@@ -1389,6 +1488,10 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 				p2Cancel.Store(true)
 			})
 		}
+	}
+	triggerP2Fallback := func() {
+		p2Fallback.Store(true)
+		p2Cancel.Store(true)
 	}
 	p2WG.Add(p2Workers)
 	for w := 0; w < p2Workers; w++ {
@@ -1420,15 +1523,28 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 				if len(seeds) == 0 {
 					continue
 				}
+				metaBytes := int64(len(seeds)) * 48
+				if !reserveMem(metaBytes) {
+					triggerP2Fallback()
+					return
+				}
 				codes := make([]uint32, len(seeds))
 				ps.seedSet = make(map[uint32]struct{}, len(seeds))
 				for si, sc := range seeds {
 					codes[si] = sc.code
 					ps.seedSet[sc.code] = struct{}{}
 				}
-				vals, err := lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, codes, true, &heldRawBytes, rawHoldBudget)
+				vals, strBytes, err := lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, codes, true, &memUsed, opts.MaxMem, &heldRawBytes, rawHoldBudget)
 				if err != nil {
+					if errors.Is(err, typedcolumn.ErrDictPointLookupBudgetExceeded) {
+						triggerP2Fallback()
+						return
+					}
 					setP2Err(err)
+					return
+				}
+				if !reserveMem(strBytes) {
+					triggerP2Fallback()
 					return
 				}
 				ps.knownStrings = make(map[string]uint32, len(vals))
@@ -1445,9 +1561,18 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	if err := ctx.Err(); err != nil {
 		return ColumnarDictTopKFreqResult{}, err
 	}
+	if p2Fallback.Load() {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
 
 	// Step 2b: Merge seed counts to compute exact lower bound T_lb and tau.
-	partialSums := make(map[string]int64, min(numActive*seedM, maxCandidates))
+	partialCap := min(numActive*seedM, maxCandidates)
+	partialSumBytes := int64(partialCap) * 48
+	if !reserveMem(partialSumBytes) {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	defer releaseMem(partialSumBytes)
+	partialSums := make(map[string]int64, partialCap)
 	allPartsFullySeeded := true
 	for _, ps := range activeParts {
 		if !ps.allNonZeroSeeded {
@@ -1462,6 +1587,9 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	// decoded in Step 2a, so partialSums holds 100% exact global counts for all
 	// distinct strings in the table!
 	if allPartsFullySeeded {
+		if len(partialSums) > maxCandidates {
+			return ColumnarDictTopKFreqResult{}, nil
+		}
 		groups := make([]ColumnarDictTopKGroup, 0, len(partialSums)+1)
 		for s, cnt := range partialSums {
 			groups = append(groups, ColumnarDictTopKGroup{Value: s, Count: cnt})
@@ -1537,11 +1665,12 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 
 	if anyExtra {
 		var (
-			exNext    atomic.Int64
-			exErr     error
-			exErrOnce sync.Once
-			exCancel  atomic.Bool
-			exWG      sync.WaitGroup
+			exNext     atomic.Int64
+			exErr      error
+			exErrOnce  sync.Once
+			exCancel   atomic.Bool
+			exFallback atomic.Bool
+			exWG       sync.WaitGroup
 		)
 		setExErr := func(e error) {
 			if e != nil {
@@ -1550,6 +1679,10 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 					exCancel.Store(true)
 				})
 			}
+		}
+		triggerExFallback := func() {
+			exFallback.Store(true)
+			exCancel.Store(true)
 		}
 		exWG.Add(p2Workers)
 		for w := 0; w < p2Workers; w++ {
@@ -1578,9 +1711,17 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 					if len(ps.extraCodes) == 0 {
 						continue
 					}
-					vals, err := lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, ps.extraCodes, true, &heldRawBytes, rawHoldBudget)
+					vals, strBytes, err := lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, ps.extraCodes, true, &memUsed, opts.MaxMem, &heldRawBytes, rawHoldBudget)
 					if err != nil {
+						if errors.Is(err, typedcolumn.ErrDictPointLookupBudgetExceeded) {
+							triggerExFallback()
+							return
+						}
 						setExErr(err)
+						return
+					}
+					if !reserveMem(strBytes) {
+						triggerExFallback()
 						return
 					}
 					if ps.knownStrings == nil {
@@ -1598,6 +1739,9 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 		}
 		if err := ctx.Err(); err != nil {
 			return ColumnarDictTopKFreqResult{}, err
+		}
+		if exFallback.Load() {
+			return ColumnarDictTopKFreqResult{}, nil
 		}
 	}
 
@@ -1620,7 +1764,20 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	sort.Strings(candidates)
 
 	// Step 3: Parallel cross-part exact lookup for every candidate string.
-	partContribs := make([][]int64, numActive)
+	// Accumulate into bounded worker-local totals (O(p2Workers * |candidates|))
+	// rather than retaining one vector per active part, charging the totals and
+	// per-worker lookup scratch against the unified memory budget.
+	// Per-worker cost: totals (8B) + missingIdx (8B) + missingTargets (16B) + lookup codes (4B) = 36B/candidate.
+	p3Bytes := int64(len(candidates)) * (8 + int64(p2Workers)*36)
+	if !reserveMem(p3Bytes) {
+		return ColumnarDictTopKFreqResult{}, nil
+	}
+	defer releaseMem(p3Bytes)
+
+	workerTotals := make([][]int64, p2Workers)
+	for w := 0; w < p2Workers; w++ {
+		workerTotals[w] = make([]int64, len(candidates))
+	}
 	var (
 		p3Next    atomic.Int64
 		p3Err     error
@@ -1638,6 +1795,7 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 	}
 	p3WG.Add(p2Workers)
 	for w := 0; w < p2Workers; w++ {
+		workerID := w
 		go func() {
 			defer p3WG.Done()
 			rc, rcErr := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
@@ -1647,7 +1805,12 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 			}
 			rc.returnViews = true
 			defer func() { _ = rc.close() }()
-			var rawScratch []byte
+			var (
+				rawScratch     []byte
+				missingIdx     = make([]int, 0, len(candidates))
+				missingTargets = make([]string, 0, len(candidates))
+			)
+			totals := workerTotals[workerID]
 			for {
 				if p3Cancel.Load() || ctx.Err() != nil {
 					if ctx.Err() != nil {
@@ -1660,12 +1823,11 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 					return
 				}
 				ps := activeParts[i]
-				contrib := make([]int64, len(candidates))
-				missingIdx := make([]int, 0, len(candidates))
-				missingTargets := make([]string, 0, len(candidates))
+				missingIdx = missingIdx[:0]
+				missingTargets = missingTargets[:0]
 				for ci, s := range candidates {
 					if code, known := ps.knownStrings[s]; known {
-						contrib[ci] = int64(ps.counts[code])
+						totals[ci] += int64(ps.counts[code])
 					} else {
 						missingIdx = append(missingIdx, ci)
 						missingTargets = append(missingTargets, s)
@@ -1700,12 +1862,11 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 					}
 					for k, code := range codes {
 						if code >= 0 && uint32(code) < ps.cardinality {
-							contrib[missingIdx[k]] = int64(ps.counts[code])
+							totals[missingIdx[k]] += int64(ps.counts[code])
 						}
 					}
 				}
-				ps.releaseRawBlock()
-				partContribs[i] = contrib
+				ps.releaseRawBlock(&memUsed, &heldRawBytes)
 			}
 		}()
 	}
@@ -1717,9 +1878,10 @@ func (c *Collection) ExecuteColumnarDictTopKFreq(
 		return ColumnarDictTopKFreqResult{}, err
 	}
 
-	globalCounts := make([]int64, len(candidates))
-	for _, contrib := range partContribs {
-		for ci, v := range contrib {
+	globalCounts := workerTotals[0]
+	for w := 1; w < p2Workers; w++ {
+		wt := workerTotals[w]
+		for ci, v := range wt {
 			globalCounts[ci] += v
 		}
 	}
@@ -2014,17 +2176,19 @@ func lookupPartCodes(
 	ps *dictTopKPartState,
 	codes []uint32,
 	retainRaw bool,
+	memUsed *atomic.Int64,
+	maxMem int64,
 	heldRawBytes *atomic.Int64,
 	rawHoldBudget int64,
-) (map[uint32]string, error) {
+) (map[uint32]string, int64, error) {
 	rc, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	rc.returnViews = true
 	defer func() { _ = rc.close() }()
 	var rawScratch []byte
-	return lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, codes, retainRaw, heldRawBytes, rawHoldBudget)
+	return lookupPartCodesWithRC(&rc, &rawScratch, openPartRawDict, ps, codes, retainRaw, memUsed, maxMem, heldRawBytes, rawHoldBudget)
 }
 
 func lookupPartCodesWithRC(
@@ -2034,13 +2198,28 @@ func lookupPartCodesWithRC(
 	ps *dictTopKPartState,
 	codes []uint32,
 	retainRaw bool,
+	memUsed *atomic.Int64,
+	maxMem int64,
 	heldRawBytes *atomic.Int64,
 	rawHoldBudget int64,
-) (map[uint32]string, error) {
+) (map[uint32]string, int64, error) {
 	if len(codes) == 0 {
-		return nil, nil
+		return nil, 0, nil
+	}
+	var maxCopyBytes int64
+	if maxMem > 0 && memUsed != nil {
+		rem := maxMem - memUsed.Load()
+		if rem <= 0 {
+			return nil, 0, typedcolumn.ErrDictPointLookupBudgetExceeded
+		}
+		maxCopyBytes = rem
 	}
 	if ps.cachedDict != nil {
+		const perEntryOverhead = 48
+		usedBytes := int64(len(codes)) * perEntryOverhead
+		if maxCopyBytes > 0 && usedBytes > maxCopyBytes {
+			return nil, 0, typedcolumn.ErrDictPointLookupBudgetExceeded
+		}
 		out := make(map[uint32]string, len(codes))
 		allOK := true
 		for _, c := range codes {
@@ -2049,17 +2228,21 @@ func lookupPartCodesWithRC(
 				allOK = false
 				break
 			}
+			usedBytes += int64(len(s))
+			if maxCopyBytes > 0 && usedBytes > maxCopyBytes {
+				return nil, 0, typedcolumn.ErrDictPointLookupBudgetExceeded
+			}
 			out[c] = s
 		}
 		if allOK {
-			return out, nil
+			return out, usedBytes, nil
 		}
 	}
 	rb, freshlyOpened, relView, err := openPartRawDict(rc, ps, rawScratch)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	vals, err := rb.LookupValuesByCodes(codes, true)
+	vals, usedBytes, err := rb.LookupValuesByCodesBounded(codes, true, maxCopyBytes)
 	if err != nil {
 		if freshlyOpened {
 			rb.Release()
@@ -2067,14 +2250,25 @@ func lookupPartCodesWithRC(
 		if relView != nil {
 			relView()
 		}
-		return nil, fmt.Errorf("collections: dict topk lookup codes generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, err)
+		if errors.Is(err, typedcolumn.ErrDictPointLookupBudgetExceeded) {
+			return nil, 0, err
+		}
+		return nil, 0, fmt.Errorf("collections: dict topk lookup codes generation=%d part_id=%d: %w", ps.ref.Generation, ps.ref.PartID, err)
 	}
 	if freshlyOpened {
-		if retainRaw && rb.Owned && heldRawBytes != nil && rb.RawBytesLen() > 0 && heldRawBytes.Add(int64(rb.RawBytesLen())) <= rawHoldBudget {
-			ps.rawBlock = rb
+		rbCap := int64(rb.RawBytesLen())
+		if retainRaw && rb.Owned && heldRawBytes != nil && rbCap > 0 && heldRawBytes.Add(rbCap) <= rawHoldBudget {
+			if maxMem <= 0 || memUsed == nil || memUsed.Add(rbCap) <= maxMem {
+				ps.rawBlock = rb
+				ps.rawChargedBytes = rbCap
+			} else {
+				memUsed.Add(-rbCap)
+				heldRawBytes.Add(-rbCap)
+				rb.Release()
+			}
 		} else {
-			if retainRaw && rb.Owned && heldRawBytes != nil && rb.RawBytesLen() > 0 {
-				heldRawBytes.Add(-int64(rb.RawBytesLen()))
+			if retainRaw && rb.Owned && heldRawBytes != nil && rbCap > 0 {
+				heldRawBytes.Add(-rbCap)
 			}
 			rb.Release()
 		}
@@ -2082,5 +2276,133 @@ func lookupPartCodesWithRC(
 	if relView != nil {
 		relView()
 	}
-	return vals, nil
+	return vals, usedBytes, nil
+}
+
+// checkDictTopKMinEntriesMetadataOnly inspects only part descriptors/headers
+// (zero row-code block reads) to determine whether the sum of groupColName's
+// dictionary cardinalities across tasks can reach minEntries. It stops as soon
+// as the threshold is met (typically on part 0 for high-cardinality columns).
+func checkDictTopKMinEntriesMetadataOnly(
+	ctx context.Context,
+	view columnPhysicalScanSnapshotView,
+	readIntegrity ColumnAssetReadIntegrity,
+	tasks []projectedScanPartTask,
+	groupColName string,
+	adapterOpts typedColumnAdapterOptions,
+	schemaCtx *typedColumnAdapterProjectedSchemaContext,
+	allowHeaderMetaCache bool,
+	cleanRootDir string,
+	minEntries int64,
+) (bool, error) {
+	if minEntries <= 0 || len(tasks) == 0 {
+		return true, nil
+	}
+	rc, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+	if err != nil {
+		return false, err
+	}
+	rc.returnViews = true
+	if columnProjectedScanForceReadAtFallback.Load() {
+		rc.forceReadAtFallback = true
+	}
+	defer func() { _ = rc.close() }()
+
+	var (
+		rawScratch []byte
+		reusePart  typedColumnAdapterPart
+		sumCard    int64
+	)
+	for _, task := range tasks {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		_, partCacheable := columnBlockPartKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
+		metaCacheable := allowHeaderMetaCache && partCacheable
+
+		pview, usedLazy, lazyErr := rc.acquireProjectedMappedView(task.typedRef.Ref)
+		if lazyErr != nil {
+			return false, fmt.Errorf("collections: dict topk meta check read generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, lazyErr)
+		}
+		var raw []byte
+		if usedLazy {
+			raw = pview.raw
+			if pview.sectionScoped {
+				var (
+					hk    columnPartHeaderCacheKey
+					hasHK bool
+					lc    *columnPartLayoutChecksums
+				)
+				if metaCacheable {
+					hk, hasHK = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
+					if hasHK && columnAssetVerifiedSectionCacheContains(rc.rootDir, task.typedRef.Ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0) {
+						if cachedLC, ok := globalColumnPartHeaderCache.getLayoutChecksums(hk); ok {
+							lc = cachedLC
+						}
+					}
+				}
+				if lc == nil {
+					hdrImg, parseErr := typedcolumn.ParseColumnPartImage(raw)
+					if parseErr != nil {
+						return false, fmt.Errorf("collections: dict topk meta check parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, parseErr)
+					}
+					var metaErr error
+					lc, metaErr = verifyColumnPartMetadataSections(&rc, task.typedRef.Ref, pview, hdrImg, true, metaCacheable)
+					if metaErr != nil {
+						return false, fmt.Errorf("collections: dict topk meta check verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, metaErr)
+					}
+					if hasHK {
+						globalColumnPartHeaderCache.putHeader(hk, hdrImg)
+						if lc != nil {
+							lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
+						}
+					}
+				}
+				if lc != nil {
+					if err := verifyColumnPartSectionChecksum(&rc, task.typedRef.Ref, pview, "descriptor", lc.Descriptor); err != nil {
+						return false, fmt.Errorf("collections: dict topk meta check verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
+					}
+				}
+			}
+		} else {
+			var readErr error
+			raw, readErr = rc.read(task.typedRef.Ref, rawScratch)
+			if readErr != nil {
+				return false, fmt.Errorf("collections: dict topk meta check read generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, readErr)
+			}
+			rawScratch = raw
+		}
+
+		parsed, parseErr := typedColumnAdapterParseProjectedPartMetadataCachedWithSchema(
+			adapterOpts,
+			schemaCtx,
+			view.ColumnAssetRootDir,
+			task.typedRef.Ref,
+			raw,
+			false,
+			metaCacheable,
+			&reusePart,
+		)
+		if parseErr != nil {
+			return false, fmt.Errorf("collections: dict topk meta check parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, parseErr)
+		}
+		part := parsed.part
+		if parsed.rowCount == 0 || !part.hasPhysicalColumn(groupColName) {
+			continue
+		}
+		groupIdx, ok := part.colIndex[groupColName]
+		if !ok || groupIdx < 0 || groupIdx >= len(part.Columns) {
+			continue
+		}
+		physName := part.columnByIndex(groupIdx).Definition.Name
+		partCol, ok := part.Part.Columns[physName]
+		if !ok || partCol.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+			continue
+		}
+		sumCard += int64(partCol.Definition.Cardinality)
+		if sumCard >= minEntries {
+			return true, nil
+		}
+	}
+	return sumCard >= minEntries, nil
 }

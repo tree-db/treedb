@@ -130,6 +130,7 @@ func TestExecuteColumnarDictTopKFreq_MultiPartColdAndHotAndEmptyExclusion(t *tes
 		bc.Clear()
 	}
 
+	blocksBeforeCold, _ := dictTopKRawPointLookupStatsForTesting()
 	resCold, err := col.ExecuteColumnarDictTopKFreq(ctx, ColumnarDictTopKFreqOptions{
 		GroupColumn: "URL",
 		TopK:        10,
@@ -138,11 +139,15 @@ func TestExecuteColumnarDictTopKFreq_MultiPartColdAndHotAndEmptyExclusion(t *tes
 	if err != nil {
 		t.Fatalf("ExecuteColumnarDictTopKFreq cold: %v", err)
 	}
+	blocksAfterCold, _ := dictTopKRawPointLookupStatsForTesting()
 	if !resCold.Used {
 		t.Fatalf("expected cold ExecuteColumnarDictTopKFreq Used=true")
 	}
 	if resCold.ActiveParts != 4 || resCold.ColdDictParts != 4 || resCold.HotDictParts != 0 {
 		t.Fatalf("unexpected cold part counts: active=%d hot=%d cold=%d", resCold.ActiveParts, resCold.HotDictParts, resCold.ColdDictParts)
+	}
+	if delta := blocksAfterCold - blocksBeforeCold; delta != 4 {
+		t.Fatalf("expected cold run to extract each part dictionary exactly once (4), got %d", delta)
 	}
 	if resCold.ThresholdTau < 2 {
 		t.Fatalf("expected ThresholdTau >= 2, got %d", resCold.ThresholdTau)
@@ -153,17 +158,10 @@ func TestExecuteColumnarDictTopKFreq_MultiPartColdAndHotAndEmptyExclusion(t *tes
 	verifyTopKGroupsExact(t, "cold", resCold.Groups, wantCounts, wantNulls, 10)
 	assertGroupCount(t, "cold", resCold.Groups, "https://hot-07.example/index.html", 66)
 
-	// Warm URL dictionary into columnBlockCache via ScanProjectedColumnsParallel,
-	// then verify HOT cached dictionary path hits HotDictParts == 4.
-	if _, err := col.ScanProjectedColumnsParallel(ctx, []string{"URL"}, ColumnarBatchScanOptions{
-		Workers:                       2,
-		SkipStringDictMaterialization: true,
-		SkipDictBytesMaterialization:  true,
-		ZeroCopyGranules:              true,
-	}, func(_ int, _ *ProjectedColumnBatch) error { return nil }); err != nil {
-		t.Fatalf("warmup scan: %v", err)
-	}
-
+	// Cold Run 1 must have populated columnBlockCache directly so an immediate
+	// Hot Run 2 (with NO external warmup scan) hits HotDictParts == 4 with ZERO
+	// dictionary extractions/decompressions!
+	blocksBeforeHot, bytesBeforeHot := dictTopKRawPointLookupStatsForTesting()
 	resHot, err := col.ExecuteColumnarDictTopKFreq(ctx, ColumnarDictTopKFreqOptions{
 		GroupColumn: "URL",
 		TopK:        10,
@@ -172,8 +170,13 @@ func TestExecuteColumnarDictTopKFreq_MultiPartColdAndHotAndEmptyExclusion(t *tes
 	if err != nil {
 		t.Fatalf("ExecuteColumnarDictTopKFreq hot: %v", err)
 	}
+	blocksAfterHot, bytesAfterHot := dictTopKRawPointLookupStatsForTesting()
 	if !resHot.Used || resHot.HotDictParts != 4 || resHot.ColdDictParts != 0 {
-		t.Fatalf("expected hot cached dict hit across all 4 parts, got used=%v hot=%d cold=%d", resHot.Used, resHot.HotDictParts, resHot.ColdDictParts)
+		t.Fatalf("expected hot cached dict hit across all 4 parts immediately after cold run, got used=%v hot=%d cold=%d", resHot.Used, resHot.HotDictParts, resHot.ColdDictParts)
+	}
+	if blocksAfterHot != blocksBeforeHot || bytesAfterHot != bytesBeforeHot {
+		t.Fatalf("expected zero raw dict extractions/decompressions on hot run, got blocks=%d bytes=%d",
+			blocksAfterHot-blocksBeforeHot, bytesAfterHot-bytesBeforeHot)
 	}
 	verifyTopKGroupsExact(t, "hot", resHot.Groups, wantCounts, wantNulls, 10)
 	assertGroupCount(t, "hot", resHot.Groups, "https://hot-07.example/index.html", 66)
@@ -603,4 +606,207 @@ func assertGroupCount(t *testing.T, label string, groups []ColumnarDictTopKGroup
 		}
 	}
 	t.Fatalf("%s: missing expected group %q (want count %d)", label, val, want)
+}
+
+func buildMultiPartCompressedDictTopKCollection(tb testing.TB, numParts int, singletonsPerPart int) (*Collection, map[string]int64, func()) {
+	tb.Helper()
+	// Force real ZSTD per-column dictionary compression (matching ClickBench URL/SearchPhrase parts).
+	tb.Setenv(typedColumnBenchmarkDictionaryCompressionEnv, "zstd")
+	dir := tb.TempDir()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+	if err != nil {
+		tb.Fatalf("open: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	var colOpts CollectionOptions
+	const cfg = `{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "CounterID", "path": "CounterID", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`
+	if err := json.Unmarshal([]byte(cfg), &colOpts); err != nil {
+		_ = d.Close()
+		cleanup()
+		tb.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "hits_64p", Options: colOpts}); err != nil {
+		_ = d.Close()
+		cleanup()
+		tb.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("hits_64p")
+	if err != nil {
+		_ = d.Close()
+		cleanup()
+		tb.Fatalf("open col: %v", err)
+	}
+
+	wantCounts := make(map[string]int64, 32)
+	for p := 0; p < numParts; p++ {
+		totalRows := 220 + singletonsPerPart
+		ids := make([][]byte, 0, totalRows)
+		docs := make([][]byte, 0, totalRows)
+		add := func(url string, n int) {
+			doc := []byte(fmt.Sprintf(`{"CounterID":62,"URL":%q}`, url))
+			for i := 0; i < n; i++ {
+				ids = append(ids, []byte(fmt.Sprintf("p%03d-%06d", p, len(ids))))
+				docs = append(docs, doc)
+			}
+			wantCounts[url] += int64(n)
+		}
+		for h := 0; h < 12; h++ {
+			u := fmt.Sprintf("https://news.example.com/articles/hot-%02d/index.html?utm_source=clickbench", h)
+			cnt := 24 - h
+			if h == 5 {
+				if p == 0 {
+					cnt = 1100
+				} else {
+					cnt = 1
+				}
+			}
+			add(u, cnt)
+		}
+		for s := 0; s < singletonsPerPart; s++ {
+			u := fmt.Sprintf("https://host-%02d.longtail.example.org/p%03d/cat-%02d/item/%06d/details?ref=clickbench_url_payload_%04d", s%17, p, s%31, s, (s*73)%9973)
+			ids = append(ids, []byte(fmt.Sprintf("p%03d-%06d", p, len(ids))))
+			docs = append(docs, []byte(fmt.Sprintf(`{"CounterID":62,"URL":%q}`, u)))
+			wantCounts[u]++
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			_ = d.Close()
+			cleanup()
+			tb.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+	return col, wantCounts, func() {
+		_ = d.Close()
+		cleanup()
+	}
+}
+
+func TestExecuteColumnarDictTopKFreq_64PartCompressedSingleDecompressAndHotCacheHit(t *testing.T) {
+	ctx := context.Background()
+	const numParts = 64
+	col, wantCounts, cleanup := buildMultiPartCompressedDictTopKCollection(t, numParts, 1000)
+	defer cleanup()
+
+	ClearColumnBlockCacheForTesting()
+	blocksBeforeCold, bytesBeforeCold := dictTopKRawPointLookupStatsForTesting()
+
+	resCold, err := col.ExecuteColumnarDictTopKFreq(ctx, ColumnarDictTopKFreqOptions{
+		GroupColumn: "URL",
+		TopK:        10,
+		Workers:     16,
+	})
+	if err != nil {
+		t.Fatalf("cold 64-part run: %v", err)
+	}
+	blocksAfterCold, bytesAfterCold := dictTopKRawPointLookupStatsForTesting()
+	if !resCold.Used || resCold.ActiveParts != numParts || resCold.ColdDictParts != numParts || resCold.HotDictParts != 0 {
+		t.Fatalf("unexpected cold 64-part result: used=%v active=%d hot=%d cold=%d",
+			resCold.Used, resCold.ActiveParts, resCold.HotDictParts, resCold.ColdDictParts)
+	}
+	if deltaBlocks := blocksAfterCold - blocksBeforeCold; deltaBlocks != numParts {
+		t.Fatalf("expected Cold Run 1 to extract each of %d part dictionaries at most once, got %d extractions (double decompression regression!)",
+			numParts, deltaBlocks)
+	}
+	if bytesAfterCold <= bytesBeforeCold {
+		t.Fatalf("expected compressed dictionaries to exercise decompression on cold run (delta bytes=%d)", bytesAfterCold-bytesBeforeCold)
+	}
+	verifyTopKGroupsExact(t, "cold_64p", resCold.Groups, wantCounts, 0, 10)
+	assertGroupCount(t, "cold_64p", resCold.Groups, "https://news.example.com/articles/hot-05/index.html?utm_source=clickbench", int64(1100+(numParts-1)))
+
+	// Run 2 & Run 3 (Hot): MUST hit blockCache across all 64 parts with ZERO
+	// dictionary extractions and ZERO decompressions.
+	for run := 2; run <= 3; run++ {
+		blocksBeforeHot, bytesBeforeHot := dictTopKRawPointLookupStatsForTesting()
+		resHot, err := col.ExecuteColumnarDictTopKFreq(ctx, ColumnarDictTopKFreqOptions{
+			GroupColumn: "URL",
+			TopK:        10,
+			Workers:     16,
+		})
+		if err != nil {
+			t.Fatalf("hot run %d: %v", run, err)
+		}
+		blocksAfterHot, bytesAfterHot := dictTopKRawPointLookupStatsForTesting()
+		if !resHot.Used || resHot.ActiveParts != numParts || resHot.HotDictParts != numParts || resHot.ColdDictParts != 0 {
+			t.Fatalf("hot run %d unexpected part counts: used=%v active=%d hot=%d cold=%d",
+				run, resHot.Used, resHot.ActiveParts, resHot.HotDictParts, resHot.ColdDictParts)
+		}
+		if blocksAfterHot != blocksBeforeHot || bytesAfterHot != bytesBeforeHot {
+			t.Fatalf("hot run %d must perform 0 dict decompressions, got blocks=%d bytes=%d",
+				run, blocksAfterHot-blocksBeforeHot, bytesAfterHot-bytesBeforeHot)
+		}
+		verifyTopKGroupsExact(t, fmt.Sprintf("hot_64p_run%d", run), resHot.Groups, wantCounts, 0, 10)
+		assertGroupCount(t, fmt.Sprintf("hot_64p_run%d", run), resHot.Groups, "https://news.example.com/articles/hot-05/index.html?utm_source=clickbench", int64(1100+(numParts-1)))
+	}
+}
+
+func BenchmarkExecuteColumnarDictTopKFreq_64PartCompressedColdAndHot(b *testing.B) {
+	ctx := context.Background()
+	const numParts = 64
+	col, _, cleanup := buildMultiPartCompressedDictTopKCollection(b, numParts, 4000)
+	defer cleanup()
+
+	opts := ColumnarDictTopKFreqOptions{
+		GroupColumn: "URL",
+		TopK:        10,
+		// 16 MiB query budget vs ~20 MiB aggregate ZSTD dictionaries across 64 parts
+		// mirrors c8g.metal-48xl (512 MiB rawHoldBudget vs ~2.5 GB across 129 parts).
+		MaxMem: 16 << 20,
+	}
+
+	b.Run("Cold", func(b *testing.B) {
+		b.ReportAllocs()
+		var totalBlocks, totalBytes int64
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			ClearColumnBlockCacheForTesting()
+			b0, d0 := dictTopKRawPointLookupStatsForTesting()
+			b.StartTimer()
+			res, err := col.ExecuteColumnarDictTopKFreq(ctx, opts)
+			b.StopTimer()
+			b1, d1 := dictTopKRawPointLookupStatsForTesting()
+			if err != nil || !res.Used || res.ActiveParts != numParts {
+				b.Fatalf("cold failed: used=%v active=%d err=%v", res.Used, res.ActiveParts, err)
+			}
+			totalBlocks += b1 - b0
+			totalBytes += d1 - d0
+		}
+		b.ReportMetric(float64(totalBlocks)/float64(b.N), "dict_blocks/op")
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "dict_decomp_B/op")
+	})
+
+	b.Run("Hot", func(b *testing.B) {
+		// Warm via ExecuteColumnarDictTopKFreq itself (Run 1 -> Run 2/3).
+		ClearColumnBlockCacheForTesting()
+		if res, err := col.ExecuteColumnarDictTopKFreq(ctx, opts); err != nil || !res.Used {
+			b.Fatalf("warmup failed: used=%v err=%v", res.Used, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		var totalBlocks, totalBytes, totalHotParts int64
+		for i := 0; i < b.N; i++ {
+			b0, d0 := dictTopKRawPointLookupStatsForTesting()
+			res, err := col.ExecuteColumnarDictTopKFreq(ctx, opts)
+			b1, d1 := dictTopKRawPointLookupStatsForTesting()
+			if err != nil || !res.Used || res.ActiveParts != numParts {
+				b.Fatalf("hot failed: used=%v active=%d err=%v", res.Used, res.ActiveParts, err)
+			}
+			totalBlocks += b1 - b0
+			totalBytes += d1 - d0
+			totalHotParts += int64(res.HotDictParts)
+		}
+		b.ReportMetric(float64(totalHotParts)/float64(b.N), "hot_parts/op")
+		b.ReportMetric(float64(totalBlocks)/float64(b.N), "dict_blocks/op")
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "dict_decomp_B/op")
+	})
 }

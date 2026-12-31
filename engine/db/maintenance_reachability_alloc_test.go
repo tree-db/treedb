@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -474,7 +477,101 @@ func appendGroupedFramePointersInNewSegment(tb testing.TB, dir string, lane, seq
 	return ptrs
 }
 
-func buildReachabilityGroupedFrameDB(tb testing.TB, outerLeaves bool, numSegs, framesPerSeg, k int) (*DB, func()) {
+// summaryFreeLeafPageLog forwards single-page leaf appends to a rewriteWriter
+// without implementing LeafPageBatchLog/LeafPagePreparedLog so outer leaves are
+// written as summary-free records (no FrameFlagHasValuePtrSummary trailer).
+// Combined with LeafPageReadCacheEntries=-1, this forces
+// maintenanceReachabilityScan workers onto the pooled SequentialReader path.
+type summaryFreeLeafPageLog struct {
+	w *rewriteWriter
+}
+
+func (l summaryFreeLeafPageLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, error) {
+	rid, err := l.w.nextRecordRID()
+	if err != nil {
+		return page.LeafLogPtr{}, err
+	}
+	if err := l.w.ensureLeafWriterCapture(nil); err != nil {
+		return page.LeafLogPtr{}, err
+	}
+	ptr, err := l.w.leafW.Append(0, nil, rid, leafPage)
+	if err != nil {
+		return page.LeafLogPtr{}, err
+	}
+	l.w.records++
+	l.w.lastLeafRecordLen = page.ValuePtrRecordLength(ptr)
+	return page.LeafLogPtrFromValuePtr(ptr)
+}
+
+func (l summaryFreeLeafPageLog) AppendLeafPageWithStableResources(leafPage []byte) (page.LeafLogPtr, *rootpublication.StableResourceSet, error) {
+	capture, err := newRewriteStableOuterLeafCapture(l.w)
+	if err != nil {
+		return page.LeafLogPtr{}, nil, err
+	}
+	rid, err := l.w.nextRecordRID()
+	if err != nil {
+		return page.LeafLogPtr{}, nil, errors.Join(err, capture.abandon())
+	}
+	if err := l.w.ensureLeafWriterCapture(capture); err != nil {
+		return page.LeafLogPtr{}, nil, errors.Join(err, capture.abandon())
+	}
+	ptr, err := l.w.leafW.Append(0, nil, rid, leafPage)
+	if err != nil {
+		return page.LeafLogPtr{}, nil, errors.Join(err, capture.abandon())
+	}
+	l.w.records++
+	l.w.lastLeafRecordLen = page.ValuePtrRecordLength(ptr)
+	leafPtr, err := page.LeafLogPtrFromValuePtr(ptr)
+	if err != nil {
+		return page.LeafLogPtr{}, nil, errors.Join(err, capture.abandon())
+	}
+	if err := capture.captureCurrent(); err != nil {
+		return page.LeafLogPtr{}, nil, errors.Join(err, capture.abandon())
+	}
+	resources, err := capture.freeze([]page.LeafLogPtr{leafPtr})
+	if err != nil {
+		return page.LeafLogPtr{}, nil, err
+	}
+	return leafPtr, resources, nil
+}
+
+func (l summaryFreeLeafPageLog) Flush() error {
+	return l.w.Flush()
+}
+
+func (l summaryFreeLeafPageLog) Sync() error {
+	return l.w.Sync()
+}
+
+func (l summaryFreeLeafPageLog) bindStableResourcePinRegistry(registry *rootpublication.IdentityPinRegistry) error {
+	return l.w.bindStableResourcePinRegistry(registry)
+}
+
+func (l summaryFreeLeafPageLog) bindStableResourceMetadata(owner *retainedalloc.Owner) error {
+	return l.w.bindStableResourceMetadata(owner)
+}
+
+func (l summaryFreeLeafPageLog) LastLeafPageRecordLength() uint32 {
+	return l.w.LastLeafPageRecordLength()
+}
+
+func (l summaryFreeLeafPageLog) CurrentValueLogSegment() (string, uint32, bool) {
+	return l.w.CurrentValueLogSegment()
+}
+
+func (l summaryFreeLeafPageLog) CurrentLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	return l.w.CurrentLeafPageLogSegmentsSnapshot()
+}
+
+func (l summaryFreeLeafPageLog) CreatedLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	return l.w.CreatedLeafPageLogSegmentsSnapshot()
+}
+
+func (l summaryFreeLeafPageLog) MarkLeafPageLogSegmentsRegistered(segments []LeafPageLogSegment) {
+	l.w.MarkLeafPageLogSegmentsRegistered(segments)
+}
+
+func buildReachabilityGroupedFrameDB(tb testing.TB, outerLeaves, summaryFreeOuterLeaves bool, numSegs, framesPerSeg, k int) (*DB, func()) {
 	tb.Helper()
 	dir := tb.TempDir()
 	d, err := Open(Options{
@@ -494,7 +591,11 @@ func buildReachabilityGroupedFrameDB(tb testing.TB, outerLeaves bool, numSegs, f
 	if outerLeaves {
 		leafLog = newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
 		leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
-		d.SetLeafPageLog(leafLog)
+		if summaryFreeOuterLeaves {
+			d.SetLeafPageLog(summaryFreeLeafPageLog{w: leafLog})
+		} else {
+			d.SetLeafPageLog(leafLog)
+		}
 	}
 	closeAll := func() {
 		if leafLog != nil {
@@ -580,7 +681,7 @@ func TestMaintenanceReachabilityScan_DirectGroupedFrameDedupeAndOverflowParity(t
 		{name: "OuterLeaves_WorkerMergeAndSeqReader", outerLeaves: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, cleanup := buildReachabilityGroupedFrameDB(t, tc.outerLeaves, numSegs, framesPerSeg, k)
+			d, cleanup := buildReachabilityGroupedFrameDB(t, tc.outerLeaves, tc.outerLeaves, numSegs, framesPerSeg, k)
 			defer cleanup()
 
 			snap := d.AcquireSnapshot()
@@ -599,6 +700,16 @@ func TestMaintenanceReachabilityScan_DirectGroupedFrameDedupeAndOverflowParity(t
 			})
 			if err != nil {
 				t.Fatalf("CollectGroupedFrameCounts=true scan: %v", err)
+			}
+			if tc.outerLeaves {
+				if vset, ok := snap.reader.vlogs.(*valuelog.Set); !ok || vset == nil {
+					t.Fatal("expected non-nil *valuelog.Set for SequentialReader fallback")
+				}
+				minBytes := (resGrouped.counters.PagesVisited + uint64(resGrouped.outerLeafRecords)) * uint64(page.PageSize)
+				if resGrouped.outerLeafRecords == 0 || resGrouped.counters.PhysicalBytesRead < minBytes {
+					t.Fatalf("expected summary-free SequentialReader outer-leaf decode: outerLeafRecords=%d pagesVisited=%d physicalBytesRead=%d want >= %d",
+						resGrouped.outerLeafRecords, resGrouped.counters.PagesVisited, resGrouped.counters.PhysicalBytesRead, minBytes)
+				}
 			}
 			if !resGrouped.valueLogGroupedFramesComplete || len(resGrouped.valueLogGroupedFrames) != numSegs {
 				t.Fatalf("grouped frames complete=%v segs=%d want true, %d",
@@ -707,7 +818,7 @@ func BenchmarkMaintenanceReachabilityScan_GroupedFrameCountsAndSeqReader(b *test
 		totalKeys    = numSegs * framesPerSeg * k
 		totalFrames  = numSegs * framesPerSeg
 	)
-	d, cleanup := buildReachabilityGroupedFrameDB(b, true, numSegs, framesPerSeg, k)
+	d, cleanup := buildReachabilityGroupedFrameDB(b, true, true, numSegs, framesPerSeg, k)
 	defer cleanup()
 
 	snap := d.AcquireSnapshot()
@@ -715,6 +826,9 @@ func BenchmarkMaintenanceReachabilityScan_GroupedFrameCountsAndSeqReader(b *test
 		b.Fatal("AcquireSnapshot returned nil")
 	}
 	defer func() { _ = snap.Close() }()
+	if vset, ok := snap.reader.vlogs.(*valuelog.Set); !ok || vset == nil {
+		b.Fatal("expected non-nil *valuelog.Set so workers initialize pooled SequentialReader")
+	}
 
 	ctx := context.Background()
 	opts := maintenanceReachabilityScanOptions{
@@ -730,6 +844,11 @@ func BenchmarkMaintenanceReachabilityScan_GroupedFrameCountsAndSeqReader(b *test
 	}
 	if warm.counters.GroupedRecordDedupeHits != uint64(totalKeys-totalFrames) {
 		b.Fatalf("warmup GroupedRecordDedupeHits=%d want %d", warm.counters.GroupedRecordDedupeHits, totalKeys-totalFrames)
+	}
+	minBytes := (warm.counters.PagesVisited + uint64(warm.outerLeafRecords)) * uint64(page.PageSize)
+	if warm.outerLeafRecords == 0 || warm.counters.PhysicalBytesRead < minBytes {
+		b.Fatalf("warmup did not exercise summary-free SequentialReader fallback: outerLeafRecords=%d pagesVisited=%d physicalBytesRead=%d want >= %d",
+			warm.outerLeafRecords, warm.counters.PagesVisited, warm.counters.PhysicalBytesRead, minBytes)
 	}
 
 	b.ReportAllocs()

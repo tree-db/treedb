@@ -2884,7 +2884,7 @@ type CollectionOptions struct {
 	DeclaredColumns *[]string `json:"declared_columns,omitempty"`
 	// DeclaredColumnTypes optionally persists canonical SQL type declarations
 	// for EngineDocument columns independently of DocumentConstraints so
-	// SHOW CREATE TABLE and ALTER TABLE can preserve and replay declared types
+	// SHOW CREATE TABLE and ALTER TABLE can preserve and emit declared types
 	// without inventing constraints.
 	DeclaredColumnTypes *[]DeclaredColumnType `json:"declared_column_types,omitempty"`
 	// TypedColumnOrderBy persists the declared SQL ORDER BY (col1, col2, ...)

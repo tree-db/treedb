@@ -116,11 +116,11 @@ type cowDeltaEntrySlab131072 struct {
 
 const (
 	cowDeltaEntryFreelistLargeClassStart        = 9                                                                       // class 9 = 8192 entries (~256 KiB) .. class 13 (~4 MiB)
-	cowDeltaEntryFreelistSmallMaxBytes    int64 = 12 << 20                                                                // classes 0..8 (576 B .. 128 KiB)
-	cowDeltaEntryFreelistSmallPerClassMax int64 = 4 << 20                                                                 // per-class cap for small/medium tier
-	cowDeltaEntryFreelistLargeMaxBytes    int64 = 20 << 20                                                                // classes 9..13 (256 KiB .. 4 MiB)
-	cowDeltaEntryFreelistLargePerClassMax int64 = 9 << 20                                                                 // allows 2x class-13 (4 MiB+8 KiB), 4x class-12 (2 MiB+8 KiB), 8x class-11
-	cowDeltaEntryFreelistGlobalMaxBytes   int64 = cowDeltaEntryFreelistSmallMaxBytes + cowDeltaEntryFreelistLargeMaxBytes // 32 MiB
+	cowDeltaEntryFreelistSmallMaxBytes    int64 = 16 << 20                                                                // classes 0..8 (576 B .. 128 KiB)
+	cowDeltaEntryFreelistSmallPerClassMax int64 = 6 << 20                                                                 // per-class cap for small/medium tier
+	cowDeltaEntryFreelistLargeMaxBytes    int64 = 36 << 20                                                                // classes 9..13 (256 KiB .. 4 MiB) — holds wave-sized classes 9/10 alongside 11..13
+	cowDeltaEntryFreelistLargePerClassMax int64 = 12 << 20                                                                // allows 2x class-13 (4 MiB+8 KiB), 5x class-12, 11x class-11, 23x class-10
+	cowDeltaEntryFreelistGlobalMaxBytes   int64 = cowDeltaEntryFreelistSmallMaxBytes + cowDeltaEntryFreelistLargeMaxBytes // 52 MiB
 )
 
 type cowDeltaEntryClassPool struct {

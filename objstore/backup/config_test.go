@@ -454,3 +454,61 @@ func TestConfig_DisableGC(t *testing.T) {
 		t.Fatalf("mgr2 KeepRecentSnapshots = %d, want 0", st.KeepRecentSnapshots)
 	}
 }
+
+func TestConfig_NewManager_UploadConcurrencyPreservesCallerBackendDefault(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+
+	const akEnv = "TEST_UPLOAD_CONC_AK"
+	const skEnv = "TEST_UPLOAD_CONC_SK"
+	t.Setenv(akEnv, "AKIA_TEST")
+	t.Setenv(skEnv, "SECRET_TEST")
+
+	cfg := &Config{
+		Enabled:            true,
+		Provider:           ProviderS3,
+		Bucket:             "bkt-conc",
+		AccessKeyIDEnv:     akEnv,
+		SecretAccessKeyEnv: skEnv,
+	}
+
+	// Caller-supplied backend with neither Config.UploadConcurrency nor
+	// Options.UploadConcurrency set preserves 0 (serial default for unknown
+	// custom backends in StageIncrementalSnapshot).
+	mgrCaller, err := cfg.NewManager(ctx, Options{Backend: mem})
+	if err != nil {
+		t.Fatalf("cfg.NewManager(caller backend): %v", err)
+	}
+	if mgrCaller.opts.UploadConcurrency != 0 {
+		t.Fatalf("caller backend UploadConcurrency = %d, want 0", mgrCaller.opts.UploadConcurrency)
+	}
+
+	// Explicit Config.UploadConcurrency is still applied to caller-supplied backends.
+	cfgExplicit := *cfg
+	cfgExplicit.UploadConcurrency = 6
+	mgrExplicit, err := cfgExplicit.NewManager(ctx, Options{Backend: mem})
+	if err != nil {
+		t.Fatalf("cfgExplicit.NewManager: %v", err)
+	}
+	if mgrExplicit.opts.UploadConcurrency != 6 {
+		t.Fatalf("explicit Config.UploadConcurrency = %d, want 6", mgrExplicit.opts.UploadConcurrency)
+	}
+
+	// Explicit Options.UploadConcurrency wins over Config.UploadConcurrency.
+	mgrOptOverride, err := cfgExplicit.NewManager(ctx, Options{Backend: mem, UploadConcurrency: 2})
+	if err != nil {
+		t.Fatalf("cfgExplicit.NewManager(override): %v", err)
+	}
+	if mgrOptOverride.opts.UploadConcurrency != 2 {
+		t.Fatalf("override UploadConcurrency = %d, want 2", mgrOptOverride.opts.UploadConcurrency)
+	}
+
+	// Config-opened backend keeps DefaultUploadConcurrency (4).
+	mgrOpened, err := cfg.NewManager(ctx, Options{})
+	if err != nil {
+		t.Fatalf("cfg.NewManager(config-opened backend): %v", err)
+	}
+	if mgrOpened.opts.UploadConcurrency != DefaultUploadConcurrency {
+		t.Fatalf("config-opened UploadConcurrency = %d, want %d", mgrOpened.opts.UploadConcurrency, DefaultUploadConcurrency)
+	}
+}

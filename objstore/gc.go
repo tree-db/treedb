@@ -981,34 +981,51 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		validSnapByID[snap.snapID] = snap
 	}
 
-	// Only enter ParentSnapshotID chain mode when liveManifest itself declares
-	// a parent. Rollback pointer protection stays strictly additive to
-	// KeepRecentSnapshots (just like PinnedSnapshotIDs).
-	if strings.TrimSpace(liveManifest.ParentSnapshotID) != "" {
-		liveChainOrder := make([]string, 0, len(validSnaps))
-		liveChainSet := make(map[string]struct{}, len(validSnaps))
-		cur := &liveManifest
-		for cur != nil {
-			if cur.SnapshotID != "" {
-				if _, seen := liveChainSet[cur.SnapshotID]; seen {
+	var rollbackManifest *SnapshotManifest
+	if rollbackSnapID != "" {
+		if rec, ok := validSnapByID[rollbackSnapID]; ok {
+			rollbackManifest = rec.manifest
+		}
+	}
+	hasLiveParent := strings.TrimSpace(liveManifest.ParentSnapshotID) != ""
+	hasRollbackParent := rollbackManifest != nil && strings.TrimSpace(rollbackManifest.ParentSnapshotID) != ""
+
+	// Enter ParentSnapshotID ancestry mode whenever either the live pointer or
+	// rollback pointer declares a parent, walking and deduplicating ancestry
+	// from live then rollback before filling remaining retention slots by
+	// timestamp. Unconditional live and rollback target protection remains in
+	// retainedIDs regardless of mode.
+	if hasLiveParent || hasRollbackParent {
+		ancestryOrder := make([]string, 0, len(validSnaps))
+		ancestrySet := make(map[string]struct{}, len(validSnaps))
+		walkAncestry := func(start *SnapshotManifest) {
+			cur := start
+			for cur != nil {
+				if cur.SnapshotID != "" {
+					if _, seen := ancestrySet[cur.SnapshotID]; seen {
+						break
+					}
+					ancestrySet[cur.SnapshotID] = struct{}{}
+					ancestryOrder = append(ancestryOrder, cur.SnapshotID)
+				}
+				parentID := strings.TrimSpace(cur.ParentSnapshotID)
+				if parentID == "" {
 					break
 				}
-				liveChainSet[cur.SnapshotID] = struct{}{}
-				liveChainOrder = append(liveChainOrder, cur.SnapshotID)
+				parentRec, ok := validSnapByID[parentID]
+				if !ok {
+					break
+				}
+				cur = parentRec.manifest
 			}
-			parentID := strings.TrimSpace(cur.ParentSnapshotID)
-			if parentID == "" {
-				break
-			}
-			parentRec, ok := validSnapByID[parentID]
-			if !ok {
-				break
-			}
-			cur = parentRec.manifest
+		}
+		walkAncestry(&liveManifest)
+		if rollbackManifest != nil {
+			walkAncestry(rollbackManifest)
 		}
 
 		kept := 0
-		for _, id := range liveChainOrder {
+		for _, id := range ancestryOrder {
 			if kept >= keepRecent {
 				break
 			}
@@ -1022,7 +1039,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			if kept >= keepRecent {
 				break
 			}
-			if _, inChain := liveChainSet[snap.snapID]; inChain {
+			if _, inChain := ancestrySet[snap.snapID]; inChain {
 				continue
 			}
 			retainedIDs[snap.snapID] = struct{}{}

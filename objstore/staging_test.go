@@ -3620,6 +3620,7 @@ func TestStageSnapshot_EncryptionKeyRing(t *testing.T) {
 	}
 
 	t.Run("live_encrypted_store", func(t *testing.T) {
+		requireSnapshotStagingSupported(t)
 		encDir := filepath.Join(t.TempDir(), "live-enc")
 		encOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
 		encOpts.EncryptionKeyRing = goodKR
@@ -3724,6 +3725,7 @@ func TestStageSnapshot_EncryptionKeyRing(t *testing.T) {
 	})
 
 	t.Run("private_closed_encrypted_store", func(t *testing.T) {
+		requireSnapshotStagingSupported(t)
 		for _, removeLock := range []bool{false, true} {
 			subName := "with_lock"
 			if removeLock {
@@ -3774,11 +3776,44 @@ func TestStageSnapshot_EncryptionKeyRing(t *testing.T) {
 					badCleanup()
 					t.Fatalf("expected PrivateClosed wrong keyring to fail closed, got dir=%q", badDir)
 				}
+
+				// Shared-source PrepareSnapshot path (when unlocked LOCK exists):
+				// ENOENT from KeyByID with a path ending in index.db or LOCK must
+				// short-circuit immediately as a permanent keyring error without
+				// retrying or falling back to PrivateClosed lockless staging.
+				if !removeLock {
+					for _, keyPath := range []string{"/keys/index.db", "/keys/LOCK"} {
+						t.Run("shared_source_enoent_"+filepath.Base(keyPath), func(t *testing.T) {
+							var keyCalls int
+							enoentKR := &countingEnoentTestKeyRing{
+								active: goodKR,
+								err:    &os.PathError{Op: "open", Path: keyPath, Err: os.ErrNotExist},
+								calls:  &keyCalls,
+							}
+							badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+								StagingRoot:       stagingRoot,
+								PrivateClosed:     true,
+								EncryptionKeyRing: enoentKR,
+							})
+							if err == nil {
+								badCleanup()
+								t.Fatalf("expected shared-source ENOENT(%q) to fail closed, got dir=%q", keyPath, badDir)
+							}
+							if !errors.Is(err, os.ErrNotExist) {
+								t.Fatalf("expected os.ErrNotExist for %q, got %v", keyPath, err)
+							}
+							if keyCalls != 1 {
+								t.Fatalf("expected 1 KeyByID call (no retry or fallback) for %q, got %d (err=%v)", keyPath, keyCalls, err)
+							}
+						})
+					}
+				}
 			})
 		}
 	})
 
 	t.Run("both_keyring_and_verify_snapshot_runs_keyed_first_and_lock_free", func(t *testing.T) {
+		requireSnapshotStagingSupported(t)
 		encDir := filepath.Join(t.TempDir(), "both-enc")
 		encOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
 		encOpts.EncryptionKeyRing = goodKR
@@ -3885,4 +3920,55 @@ func (k enoentTestKeyRing) ActiveKey() (uint32, cipher.AEAD) {
 
 func (k enoentTestKeyRing) KeyByID(uint32) (cipher.AEAD, error) {
 	return nil, k.err
+}
+
+type countingEnoentTestKeyRing struct {
+	active EncryptionKeyRing
+	err    error
+	calls  *int
+}
+
+func (k *countingEnoentTestKeyRing) ActiveKey() (uint32, cipher.AEAD) {
+	return k.active.ActiveKey()
+}
+
+func (k *countingEnoentTestKeyRing) KeyByID(uint32) (cipher.AEAD, error) {
+	if k.calls != nil {
+		*k.calls++
+	}
+	return nil, k.err
+}
+
+func TestSweepStaleSnapshotStageDirsStatus_BusyReportsTrue(t *testing.T) {
+	if !stageDirLockSupported {
+		t.Skip("staging-root flock is not supported on this platform")
+	}
+	ctx := context.Background()
+	stagingRoot := filepath.Join(t.TempDir(), "busy-sweep-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rootHandle, err := os.OpenRoot(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootHandle.Close()
+
+	// Hold the staging-root lock exclusively so SweepStaleSnapshotStageDirsStatus
+	// skips scanning and reports busy=true.
+	release, acquired, err := acquireStagingRootLockInRoot(ctx, rootHandle, true)
+	if err != nil || !acquired {
+		t.Fatalf("acquireStagingRootLockInRoot: acquired=%v err=%v", acquired, err)
+	}
+	removed, busy, err := SweepStaleSnapshotStageDirsStatus(stagingRoot)
+	if err != nil || removed != 0 || !busy {
+		release()
+		t.Fatalf("SweepStaleSnapshotStageDirsStatus(locked) = (%d, %v, %v), want (0, true, nil)", removed, busy, err)
+	}
+	release()
+
+	removed, busy, err = SweepStaleSnapshotStageDirsStatus(stagingRoot)
+	if err != nil || removed != 0 || busy {
+		t.Fatalf("SweepStaleSnapshotStageDirsStatus(unlocked) = (%d, %v, %v), want (0, false, nil)", removed, busy, err)
+	}
 }

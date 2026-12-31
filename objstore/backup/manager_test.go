@@ -1693,13 +1693,14 @@ func TestManager_StopCalledFromStartupSweepLogfDoesNotDeadlock(t *testing.T) {
 	mem := objstore.NewMemoryBackend()
 
 	// Point StagingRoot at a regular file so SweepStaleSnapshotStageDirs fails
-	// and invokes Logf synchronously during Start().
+	// and invokes Logf in the background startup sweep worker.
 	notADir := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(notADir, []byte("file"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
 	var mgr *Manager
+	stopRequested := make(chan struct{})
 	var stopCalled atomic.Bool
 	var err error
 	mgr, err = NewManager(Options{
@@ -1708,7 +1709,8 @@ func TestManager_StopCalledFromStartupSweepLogfDoesNotDeadlock(t *testing.T) {
 		StagingRoot: notADir,
 		Logf: func(string, ...any) {
 			if stopCalled.CompareAndSwap(false, true) {
-				mgr.Stop()
+				mgr.RequestStop()
+				close(stopRequested)
 			}
 		},
 	})
@@ -1716,22 +1718,24 @@ func TestManager_StopCalledFromStartupSweepLogfDoesNotDeadlock(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	done := make(chan struct{})
-	go func() {
-		mgr.Start(ctx)
-		close(done)
-	}()
-
+	mgr.Start(ctx)
 	select {
-	case <-done:
+	case <-stopRequested:
 	case <-time.After(3 * time.Second):
-		t.Fatalf("Start deadlocked when Logf invoked Stop during startup sweep")
+		t.Fatalf("expected startup sweep Logf to invoke RequestStop")
 	}
-	if !stopCalled.Load() {
-		t.Fatalf("expected startup sweep Logf to invoke Stop")
+	stopDone := make(chan struct{})
+	go func() {
+		mgr.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Stop deadlocked after startup sweep Logf called RequestStop")
 	}
 	if _, err := mgr.RunOnce(ctx, ""); !errors.Is(err, ErrManagerStopped) {
-		t.Fatalf("RunOnce after Start->Logf->Stop err=%v, want ErrManagerStopped", err)
+		t.Fatalf("RunOnce after Start->Logf->RequestStop->Stop err=%v, want ErrManagerStopped", err)
 	}
 }
 
@@ -2710,6 +2714,16 @@ func TestManager_FailedLockedStageCleanupLogsReleasesLockAndSweeps(t *testing.T)
 	}
 }
 
+func requireSnapshotStagingSupported(t testing.TB) {
+	t.Helper()
+	switch runtime.GOOS {
+	case "linux", "darwin", "windows":
+		return
+	default:
+		t.Skipf("snapshot staging unsupported on %s", runtime.GOOS)
+	}
+}
+
 func TestManager_LiveEncryptedTargetWithEncryptionKeyRing(t *testing.T) {
 	ctx := context.Background()
 	goodKey := bytes.Repeat([]byte{0x42}, 32)
@@ -2738,6 +2752,7 @@ func TestManager_LiveEncryptedTargetWithEncryptionKeyRing(t *testing.T) {
 	}
 
 	t.Run("valid_keyring_publishes_cleanly_without_lock", func(t *testing.T) {
+		requireSnapshotStagingSupported(t)
 		mem := objstore.NewMemoryBackend()
 		mgr, err := NewManager(Options{
 			Backend:     mem,
@@ -2786,6 +2801,7 @@ func TestManager_LiveEncryptedTargetWithEncryptionKeyRing(t *testing.T) {
 	})
 
 	t.Run("wrong_keyring_fails_closed_and_uploads_nothing", func(t *testing.T) {
+		requireSnapshotStagingSupported(t)
 		mem := objstore.NewMemoryBackend()
 		mgr, err := NewManager(Options{
 			Backend:     mem,
@@ -2810,6 +2826,9 @@ func TestManager_LiveEncryptedTargetWithEncryptionKeyRing(t *testing.T) {
 		}
 		if sum.TargetsFailed != 1 || sum.TargetsOK != 0 {
 			t.Fatalf("expected target failure with wrong keyring, got %+v", sum)
+		}
+		if !strings.Contains(sum.Results[0].LastError, "authentication failed") {
+			t.Fatalf("expected encryption authentication failure in LastError, got %q", sum.Results[0].LastError)
 		}
 		page, err := mem.List(ctx, "", "", 0)
 		if err != nil {
@@ -2877,4 +2896,186 @@ func TestManager_LiveEncryptedTargetWithEncryptionKeyRing(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestManager_StopDrainsPendingCleanupsAfterRequestStopAlreadyExited(t *testing.T) {
+	mem := objstore.NewMemoryBackend()
+	mgr, err := NewManager(Options{Backend: mem})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	var drained atomic.Int64
+	mgr.cleanupMu.Lock()
+	mgr.pendingCleanups = append(mgr.pendingCleanups, func() bool {
+		drained.Add(1)
+		return true
+	})
+	mgr.cleanupMu.Unlock()
+
+	// Simulate RequestStop() called when no loop or RunOnce is active (or
+	// after both already exited): the first external Stop() must still run
+	// drainPendingStageCleanups().
+	mgr.RequestStop()
+	if drained.Load() != 0 {
+		t.Fatalf("RequestStop must not synchronously drain cleanups, got %d", drained.Load())
+	}
+
+	mgr.Stop()
+	if drained.Load() != 1 {
+		t.Fatalf("first Stop() after RequestStop() drained = %d, want 1", drained.Load())
+	}
+	// Second Stop() is a no-op.
+	mgr.Stop()
+	if drained.Load() != 1 {
+		t.Fatalf("second Stop() drained = %d, want 1", drained.Load())
+	}
+}
+
+func TestManager_StartStartupSweepRunsAsyncAndStopWaits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SweepStaleSnapshotStageDirs is a no-op on windows")
+	}
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+
+	for _, interval := range []time.Duration{0, time.Hour} {
+		name := "manual_only"
+		if interval > 0 {
+			name = "periodic"
+		}
+		t.Run(name, func(t *testing.T) {
+			notADir := filepath.Join(t.TempDir(), "not-a-dir")
+			if err := os.WriteFile(notADir, []byte("file"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			logEntered := make(chan struct{})
+			releaseLog := make(chan struct{})
+			var logOnce sync.Once
+			mgr, err := NewManager(Options{
+				Backend:     mem,
+				Interval:    interval,
+				StagingRoot: notADir,
+				Logf: func(string, ...any) {
+					logOnce.Do(func() {
+						close(logEntered)
+						<-releaseLog
+					})
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+
+			// Start() must return immediately without blocking on the startup sweep.
+			startDone := make(chan struct{})
+			go func() {
+				mgr.Start(ctx)
+				close(startDone)
+			}()
+			select {
+			case <-startDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("Start(%s) blocked waiting for startup staging sweep", name)
+			}
+
+			select {
+			case <-logEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("background startup sweep did not execute")
+			}
+
+			// Stop() must wait until the background startup sweep finishes.
+			stopDone := make(chan struct{})
+			go func() {
+				mgr.Stop()
+				close(stopDone)
+			}()
+			select {
+			case <-stopDone:
+				t.Fatalf("Stop() returned before background startup sweep exited")
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			close(releaseLog)
+			select {
+			case <-stopDone:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("Stop() did not finish after background startup sweep exited")
+			}
+		})
+	}
+}
+
+func TestManager_LocklessCleanupBacklogFullDefersWithoutEvicting(t *testing.T) {
+	requireSnapshotStagingSupported(t)
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	d, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, d, "backlog", 3)
+
+	mgr, err := NewManager(Options{
+		Backend:    mem,
+		BasePrefix: "backlog",
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "db",
+				Prefix:   "db",
+				LocalDir: dbDir,
+				LiveDB:   d,
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	var allowReclaim atomic.Bool
+	var oldestReclaimed atomic.Bool
+	var reclaimedCount atomic.Int64
+	mgr.cleanupMu.Lock()
+	for i := 0; i < maxPendingLocklessCleanups; i++ {
+		idx := i
+		mgr.pendingCleanups = append(mgr.pendingCleanups, func() bool {
+			if !allowReclaim.Load() {
+				return false
+			}
+			if idx == 0 {
+				oldestReclaimed.Store(true)
+			}
+			reclaimedCount.Add(1)
+			return true
+		})
+	}
+	mgr.cleanupMu.Unlock()
+
+	// While all 16 pending cleanups remain stuck, RunOnce must drain first,
+	// refuse to create another lockless stage with ErrCleanupBacklogFull, and
+	// preserve every existing entry (never evicting entry 0).
+	sum1, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("RunOnce run-level err: %v", err)
+	}
+	if sum1.TargetsFailed != 1 || !strings.Contains(sum1.Results[0].LastError, ErrCleanupBacklogFull.Error()) {
+		t.Fatalf("expected ErrCleanupBacklogFull, got %+v", sum1)
+	}
+	mgr.cleanupMu.Lock()
+	gotPending := len(mgr.pendingCleanups)
+	gotReserved := mgr.pendingCleanupsReserved
+	mgr.cleanupMu.Unlock()
+	if gotPending != maxPendingLocklessCleanups || gotReserved != 0 {
+		t.Fatalf("pending=%d reserved=%d, want %d and 0", gotPending, gotReserved, maxPendingLocklessCleanups)
+	}
+
+	// Once transient failures clear, the next RunOnce drains all 16 pending
+	// retries (including oldest entry 0) and succeeds.
+	allowReclaim.Store(true)
+	sum2, err := mgr.RunOnce(ctx, "")
+	if err != nil || sum2.TargetsOK != 1 {
+		t.Fatalf("RunOnce after backlog cleared: sum=%+v err=%v", sum2, err)
+	}
+	if !oldestReclaimed.Load() || reclaimedCount.Load() != maxPendingLocklessCleanups {
+		t.Fatalf("oldestReclaimed=%v reclaimedCount=%d, want true and %d", oldestReclaimed.Load(), reclaimedCount.Load(), maxPendingLocklessCleanups)
+	}
 }

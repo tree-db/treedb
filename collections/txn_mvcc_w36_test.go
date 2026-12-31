@@ -323,12 +323,12 @@ func TestW36_InFlightTablesCollisionBackwardShiftAndKeys(t *testing.T) {
 		rtBuckets := make(map[uint64]struct{}, 38)
 		for i := range it.slots {
 			if it.slots[i].slot != nil {
-				itBuckets[it.slots[i].hash&63] = struct{}{}
+				itBuckets[it.slots[i].tag&63] = struct{}{}
 			}
 		}
 		for i := range rt.slots {
 			if rt.slots[i].entry != nil {
-				rtBuckets[rt.slots[i].hash&63] = struct{}{}
+				rtBuckets[rt.slots[i].tag&63] = struct{}{}
 			}
 		}
 		if len(itBuckets) < 18 || len(rtBuckets) < 18 {
@@ -357,12 +357,12 @@ func TestW36_InFlightTablesResetEmptyAndKeySlabRetention(t *testing.T) {
 	if len(itSmall.slots) != 64 {
 		t.Fatalf("initial inFlight cap = %d, want 64", len(itSmall.slots))
 	}
-	itSmall.slots[5].colName = "stale-marker" // verify clear(t.slots) runs even on retained tables
+	itSmall.slots[5].tag = 0xdead // verify clear(t.slots) runs even on retained tables
 	itSmall.resetEmpty(false)
 	if itSmall.slots == nil || len(itSmall.slots) != 64 {
 		t.Fatalf("itSmall.resetEmpty(false) discarded small table: len=%d", len(itSmall.slots))
 	}
-	if itSmall.slots[5].colName != "" {
+	if itSmall.slots[5].tag != 0 {
 		t.Fatalf("itSmall.resetEmpty(false) did not clear retained slots")
 	}
 
@@ -417,12 +417,12 @@ func TestW36_InFlightTablesResetEmptyAndKeySlabRetention(t *testing.T) {
 	if len(rtSmall.slots) != 64 {
 		t.Fatalf("initial rebase inFlight cap = %d, want 64", len(rtSmall.slots))
 	}
-	rtSmall.slots[7].colName = "stale-marker" // verify clear(t.slots) runs even on retained tables
+	rtSmall.slots[7].tag = 0xdead // verify clear(t.slots) runs even on retained tables
 	rtSmall.resetEmpty()
 	if rtSmall.slots == nil || len(rtSmall.slots) != 64 {
 		t.Fatalf("rtSmall.resetEmpty() discarded small table: len=%d", len(rtSmall.slots))
 	}
-	if rtSmall.slots[7].colName != "" {
+	if rtSmall.slots[7].tag != 0 {
 		t.Fatalf("rtSmall.resetEmpty() did not clear retained slots")
 	}
 

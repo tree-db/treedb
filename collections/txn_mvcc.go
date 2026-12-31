@@ -373,16 +373,15 @@ type txnKeyVerColEntry struct {
 }
 
 type txnInFlightSlotEntry struct {
-	hash     uint64
-	colName  string
-	docLen   uint16
-	smallKey [32]byte
-	bigKey   string
+	tag      uint64 // (uint64(colID) << txnKeyVerColShift) | (h & txnKeyVerHashMask)
 	slot     *txnInFlightSlot
+	bigKey   string
+	smallKey [24]byte
+	docLen   uint16
 }
 
-func (sl *txnInFlightSlotEntry) matches(hash uint64, colName, docKey string) bool {
-	if sl.hash != hash || sl.colName != colName {
+func (sl *txnInFlightSlotEntry) matches(tag uint64, docKey string) bool {
+	if sl.tag != tag {
 		return false
 	}
 	if len(docKey) <= len(sl.smallKey) {
@@ -392,8 +391,115 @@ func (sl *txnInFlightSlotEntry) matches(hash uint64, colName, docKey string) boo
 }
 
 type txnInFlightTable struct {
-	slots []txnInFlightSlotEntry
-	count int
+	slots       []txnInFlightSlotEntry
+	count       int
+	colCache    [4]string
+	colCount    int
+	colExtra    []string
+	colExtraMap map[string]uint16
+	overflow    map[txnKeyID]*txnInFlightSlot
+}
+
+func (t *txnInFlightTable) lookupColID(colName string) uint16 {
+	n := t.colCount
+	if n > len(t.colCache) {
+		n = len(t.colCache)
+	}
+	for i := 0; i < n; i++ {
+		if t.colCache[i] == colName {
+			return uint16(i + 1)
+		}
+	}
+	if t.colExtraMap != nil {
+		return t.colExtraMap[colName]
+	}
+	return 0
+}
+
+func (t *txnInFlightTable) colNameForID(id uint16) string {
+	if id == 0 {
+		return ""
+	}
+	idx := int(id) - 1
+	if idx < len(t.colCache) {
+		return t.colCache[idx]
+	}
+	extraIdx := idx - len(t.colCache)
+	if extraIdx >= 0 && extraIdx < len(t.colExtra) {
+		return t.colExtra[extraIdx]
+	}
+	return ""
+}
+
+func (t *txnInFlightTable) compactColIDs() {
+	if t.colCount == 0 {
+		return
+	}
+	remap := make([]uint16, t.colCount+1)
+	var newCache [4]string
+	var newExtra []string
+	var newExtraMap map[string]uint16
+	newCount := 0
+	for i := range t.slots {
+		if t.slots[i].slot == nil {
+			continue
+		}
+		oldID := uint16(t.slots[i].tag >> txnKeyVerColShift)
+		newID := remap[oldID]
+		if newID == 0 {
+			name := t.colNameForID(oldID)
+			newCount++
+			newID = uint16(newCount)
+			remap[oldID] = newID
+			if newCount <= len(newCache) {
+				newCache[newCount-1] = name
+			} else {
+				newExtra = append(newExtra, name)
+				if newExtraMap == nil {
+					newExtraMap = make(map[string]uint16)
+				}
+				newExtraMap[name] = newID
+			}
+		}
+		t.slots[i].tag = txnKeyVerTag(newID, t.slots[i].tag)
+	}
+	t.colCache = newCache
+	t.colCount = newCount
+	t.colExtra = newExtra
+	t.colExtraMap = newExtraMap
+}
+
+func (t *txnInFlightTable) internColID(colName string) (uint16, bool) {
+	if id := t.lookupColID(colName); id != 0 {
+		return id, true
+	}
+	if t.colCount < len(t.colCache) {
+		owned := strings.Clone(colName)
+		t.colCache[t.colCount] = owned
+		t.colCount++
+		return uint16(t.colCount), true
+	}
+	if t.colCount >= 0xFFFF {
+		t.compactColIDs()
+		if t.colCount >= 0xFFFF {
+			return 0, false
+		}
+		if t.colCount < len(t.colCache) {
+			owned := strings.Clone(colName)
+			t.colCache[t.colCount] = owned
+			t.colCount++
+			return uint16(t.colCount), true
+		}
+	}
+	owned := strings.Clone(colName)
+	t.colExtra = append(t.colExtra, owned)
+	t.colCount++
+	id := uint16(t.colCount)
+	if t.colExtraMap == nil {
+		t.colExtraMap = make(map[string]uint16)
+	}
+	t.colExtraMap[owned] = id
+	return id, true
 }
 
 func (t *txnInFlightTable) len() int {
@@ -414,18 +520,25 @@ func (t *txnInFlightTable) getHash(h uint64, colName, docKey string) *txnInFligh
 	if h == 0 {
 		h = txnRebaseInFlightHash(colName, docKey)
 	}
-	mask := uint64(len(t.slots) - 1)
-	pos := h & mask
-	for {
-		sl := &t.slots[pos]
-		if sl.slot == nil {
-			return nil
+	if colID := t.lookupColID(colName); colID != 0 && len(t.slots) > 0 {
+		tag := txnKeyVerTag(colID, h)
+		mask := uint64(len(t.slots) - 1)
+		pos := tag & mask
+		for {
+			sl := &t.slots[pos]
+			if sl.slot == nil {
+				break
+			}
+			if sl.matches(tag, docKey) {
+				return sl.slot
+			}
+			pos = (pos + 1) & mask
 		}
-		if sl.matches(h, colName, docKey) {
-			return sl.slot
-		}
-		pos = (pos + 1) & mask
 	}
+	if len(t.overflow) > 0 {
+		return t.overflow[txnKeyID{collection: colName, docID: docKey}]
+	}
+	return nil
 }
 
 func (t *txnInFlightTable) grow(minCap int) {
@@ -443,7 +556,7 @@ func (t *txnInFlightTable) grow(minCap int) {
 		if oldSlots[i].slot == nil {
 			continue
 		}
-		pos := oldSlots[i].hash & mask
+		pos := oldSlots[i].tag & mask
 		for newSlots[pos].slot != nil {
 			pos = (pos + 1) & mask
 		}
@@ -457,19 +570,37 @@ func (t *txnInFlightTable) set(colName, docKey string, slot *txnInFlightSlot) {
 }
 
 func (t *txnInFlightTable) setHash(h uint64, colName, docKey string, slot *txnInFlightSlot) {
-	if len(t.slots) == 0 || (t.count+1)*10 >= len(t.slots)*6 {
-		t.grow(t.count*2 + 16)
-	}
 	if h == 0 {
 		h = txnRebaseInFlightHash(colName, docKey)
 	}
+	if len(t.overflow) > 0 {
+		k := txnKeyID{collection: colName, docID: docKey}
+		if _, exists := t.overflow[k]; exists {
+			t.overflow[k] = slot
+			return
+		}
+	}
+	colID, ok := t.internColID(colName)
+	if !ok {
+		if t.overflow == nil {
+			t.overflow = make(map[txnKeyID]*txnInFlightSlot)
+		}
+		owned := txnKeyID{collection: strings.Clone(colName), docID: strings.Clone(docKey)}
+		t.overflow[owned] = slot
+		t.count++
+		return
+	}
+	slotCount := t.count - len(t.overflow)
+	if len(t.slots) == 0 || (slotCount+1)*10 >= len(t.slots)*6 {
+		t.grow(slotCount*2 + 16)
+	}
+	tag := txnKeyVerTag(colID, h)
 	mask := uint64(len(t.slots) - 1)
-	pos := h & mask
+	pos := tag & mask
 	for {
 		sl := &t.slots[pos]
 		if sl.slot == nil {
-			sl.hash = h
-			sl.colName = colName
+			sl.tag = tag
 			if len(docKey) <= len(sl.smallKey) {
 				sl.docLen = uint16(len(docKey))
 				copy(sl.smallKey[:], docKey)
@@ -482,7 +613,7 @@ func (t *txnInFlightTable) setHash(h uint64, colName, docKey string, slot *txnIn
 			t.count++
 			return
 		}
-		if sl.matches(h, colName, docKey) {
+		if sl.matches(tag, docKey) {
 			sl.slot = slot
 			return
 		}
@@ -504,33 +635,46 @@ func (t *txnInFlightTable) delHash(h uint64, colName, docKey string) {
 	if h == 0 {
 		h = txnRebaseInFlightHash(colName, docKey)
 	}
-	mask := uint64(len(t.slots) - 1)
-	pos := h & mask
-	for {
-		sl := &t.slots[pos]
-		if sl.slot == nil {
-			return
+	if colID := t.lookupColID(colName); colID != 0 && len(t.slots) > 0 {
+		tag := txnKeyVerTag(colID, h)
+		mask := uint64(len(t.slots) - 1)
+		pos := tag & mask
+		for {
+			sl := &t.slots[pos]
+			if sl.slot == nil {
+				break
+			}
+			if sl.matches(tag, docKey) {
+				t.count--
+				// Backward-shift deletion preserves probe chains with zero tombstones.
+				hole := pos
+				cur := (hole + 1) & mask
+				for {
+					csl := &t.slots[cur]
+					if csl.slot == nil {
+						t.slots[hole] = txnInFlightSlotEntry{}
+						return
+					}
+					ideal := csl.tag & mask
+					if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
+						t.slots[hole] = *csl
+						hole = cur
+					}
+					cur = (cur + 1) & mask
+				}
+			}
+			pos = (pos + 1) & mask
 		}
-		if sl.matches(h, colName, docKey) {
+	}
+	if len(t.overflow) > 0 {
+		k := txnKeyID{collection: colName, docID: docKey}
+		if _, exists := t.overflow[k]; exists {
+			delete(t.overflow, k)
 			t.count--
-			// Backward-shift deletion preserves probe chains with zero tombstones.
-			hole := pos
-			cur := (hole + 1) & mask
-			for {
-				csl := &t.slots[cur]
-				if csl.slot == nil {
-					t.slots[hole] = txnInFlightSlotEntry{}
-					return
-				}
-				ideal := csl.hash & mask
-				if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
-					t.slots[hole] = *csl
-					hole = cur
-				}
-				cur = (cur + 1) & mask
+			if len(t.overflow) == 0 {
+				t.overflow = nil
 			}
 		}
-		pos = (pos + 1) & mask
 	}
 }
 
@@ -538,6 +682,11 @@ func (t *txnInFlightTable) clearAll() {
 	if len(t.slots) > 0 {
 		clear(t.slots)
 	}
+	clear(t.colCache[:])
+	t.colCount = 0
+	t.colExtra = nil
+	t.colExtraMap = nil
+	t.overflow = nil
 	t.count = 0
 }
 
@@ -550,19 +699,23 @@ func (t *txnInFlightTable) resetEmpty(oversized bool) {
 	} else if len(t.slots) > 0 {
 		clear(t.slots)
 	}
+	clear(t.colCache[:])
+	t.colCount = 0
+	t.colExtra = nil
+	t.colExtraMap = nil
+	t.overflow = nil
 }
 
 type txnRebaseInFlightSlot struct {
-	hash     uint64
-	colName  string
-	docLen   uint16
-	smallKey [32]byte
-	bigKey   string
+	tag      uint64 // (uint64(colID) << txnKeyVerColShift) | (h & txnKeyVerHashMask)
 	entry    *txnRebaseInFlightEntry
+	bigKey   string
+	smallKey [24]byte
+	docLen   uint16
 }
 
-func (sl *txnRebaseInFlightSlot) matches(hash uint64, colName, docKey string) bool {
-	if sl.hash != hash || sl.colName != colName {
+func (sl *txnRebaseInFlightSlot) matches(tag uint64, docKey string) bool {
+	if sl.tag != tag {
 		return false
 	}
 	if len(docKey) <= len(sl.smallKey) {
@@ -572,8 +725,115 @@ func (sl *txnRebaseInFlightSlot) matches(hash uint64, colName, docKey string) bo
 }
 
 type txnRebaseInFlightTable struct {
-	slots []txnRebaseInFlightSlot
-	count int
+	slots       []txnRebaseInFlightSlot
+	count       int
+	colCache    [4]string
+	colCount    int
+	colExtra    []string
+	colExtraMap map[string]uint16
+	overflow    map[txnKeyID]*txnRebaseInFlightEntry
+}
+
+func (t *txnRebaseInFlightTable) lookupColID(colName string) uint16 {
+	n := t.colCount
+	if n > len(t.colCache) {
+		n = len(t.colCache)
+	}
+	for i := 0; i < n; i++ {
+		if t.colCache[i] == colName {
+			return uint16(i + 1)
+		}
+	}
+	if t.colExtraMap != nil {
+		return t.colExtraMap[colName]
+	}
+	return 0
+}
+
+func (t *txnRebaseInFlightTable) colNameForID(id uint16) string {
+	if id == 0 {
+		return ""
+	}
+	idx := int(id) - 1
+	if idx < len(t.colCache) {
+		return t.colCache[idx]
+	}
+	extraIdx := idx - len(t.colCache)
+	if extraIdx >= 0 && extraIdx < len(t.colExtra) {
+		return t.colExtra[extraIdx]
+	}
+	return ""
+}
+
+func (t *txnRebaseInFlightTable) compactColIDs() {
+	if t.colCount == 0 {
+		return
+	}
+	remap := make([]uint16, t.colCount+1)
+	var newCache [4]string
+	var newExtra []string
+	var newExtraMap map[string]uint16
+	newCount := 0
+	for i := range t.slots {
+		if t.slots[i].entry == nil {
+			continue
+		}
+		oldID := uint16(t.slots[i].tag >> txnKeyVerColShift)
+		newID := remap[oldID]
+		if newID == 0 {
+			name := t.colNameForID(oldID)
+			newCount++
+			newID = uint16(newCount)
+			remap[oldID] = newID
+			if newCount <= len(newCache) {
+				newCache[newCount-1] = name
+			} else {
+				newExtra = append(newExtra, name)
+				if newExtraMap == nil {
+					newExtraMap = make(map[string]uint16)
+				}
+				newExtraMap[name] = newID
+			}
+		}
+		t.slots[i].tag = txnKeyVerTag(newID, t.slots[i].tag)
+	}
+	t.colCache = newCache
+	t.colCount = newCount
+	t.colExtra = newExtra
+	t.colExtraMap = newExtraMap
+}
+
+func (t *txnRebaseInFlightTable) internColID(colName string) (uint16, bool) {
+	if id := t.lookupColID(colName); id != 0 {
+		return id, true
+	}
+	if t.colCount < len(t.colCache) {
+		owned := strings.Clone(colName)
+		t.colCache[t.colCount] = owned
+		t.colCount++
+		return uint16(t.colCount), true
+	}
+	if t.colCount >= 0xFFFF {
+		t.compactColIDs()
+		if t.colCount >= 0xFFFF {
+			return 0, false
+		}
+		if t.colCount < len(t.colCache) {
+			owned := strings.Clone(colName)
+			t.colCache[t.colCount] = owned
+			t.colCount++
+			return uint16(t.colCount), true
+		}
+	}
+	owned := strings.Clone(colName)
+	t.colExtra = append(t.colExtra, owned)
+	t.colCount++
+	id := uint16(t.colCount)
+	if t.colExtraMap == nil {
+		t.colExtraMap = make(map[string]uint16)
+	}
+	t.colExtraMap[owned] = id
+	return id, true
 }
 
 // txnKeyShardAndHash computes BOTH the shard index (identical to
@@ -619,18 +879,25 @@ func (t *txnRebaseInFlightTable) getHash(h uint64, colName, docKey string) *txnR
 	if h == 0 {
 		h = txnRebaseInFlightHash(colName, docKey)
 	}
-	mask := uint64(len(t.slots) - 1)
-	pos := h & mask
-	for {
-		sl := &t.slots[pos]
-		if sl.entry == nil {
-			return nil
+	if colID := t.lookupColID(colName); colID != 0 && len(t.slots) > 0 {
+		tag := txnKeyVerTag(colID, h)
+		mask := uint64(len(t.slots) - 1)
+		pos := tag & mask
+		for {
+			sl := &t.slots[pos]
+			if sl.entry == nil {
+				break
+			}
+			if sl.matches(tag, docKey) {
+				return sl.entry
+			}
+			pos = (pos + 1) & mask
 		}
-		if sl.matches(h, colName, docKey) {
-			return sl.entry
-		}
-		pos = (pos + 1) & mask
 	}
+	if len(t.overflow) > 0 {
+		return t.overflow[txnKeyID{collection: colName, docID: docKey}]
+	}
+	return nil
 }
 
 func (t *txnRebaseInFlightTable) grow(minCap int) {
@@ -648,7 +915,7 @@ func (t *txnRebaseInFlightTable) grow(minCap int) {
 		if oldSlots[i].entry == nil {
 			continue
 		}
-		pos := oldSlots[i].hash & mask
+		pos := oldSlots[i].tag & mask
 		for newSlots[pos].entry != nil {
 			pos = (pos + 1) & mask
 		}
@@ -662,19 +929,37 @@ func (t *txnRebaseInFlightTable) incOrInsert(colName, docKey string) (wasExistin
 }
 
 func (t *txnRebaseInFlightTable) incOrInsertHash(h uint64, colName, docKey string) (wasExisting bool) {
-	if len(t.slots) == 0 || (t.count+1)*10 >= len(t.slots)*6 {
-		t.grow(t.count*2 + 16)
-	}
 	if h == 0 {
 		h = txnRebaseInFlightHash(colName, docKey)
 	}
+	if len(t.overflow) > 0 {
+		k := txnKeyID{collection: colName, docID: docKey}
+		if entry, exists := t.overflow[k]; exists {
+			entry.refs++
+			return true
+		}
+	}
+	colID, ok := t.internColID(colName)
+	if !ok {
+		if t.overflow == nil {
+			t.overflow = make(map[txnKeyID]*txnRebaseInFlightEntry)
+		}
+		owned := txnKeyID{collection: strings.Clone(colName), docID: strings.Clone(docKey)}
+		t.overflow[owned] = acquireTxnRebaseInFlightEntry()
+		t.count++
+		return false
+	}
+	slotCount := t.count - len(t.overflow)
+	if len(t.slots) == 0 || (slotCount+1)*10 >= len(t.slots)*6 {
+		t.grow(slotCount*2 + 16)
+	}
+	tag := txnKeyVerTag(colID, h)
 	mask := uint64(len(t.slots) - 1)
-	pos := h & mask
+	pos := tag & mask
 	for {
 		sl := &t.slots[pos]
 		if sl.entry == nil {
-			sl.hash = h
-			sl.colName = colName
+			sl.tag = tag
 			if len(docKey) <= len(sl.smallKey) {
 				sl.docLen = uint16(len(docKey))
 				copy(sl.smallKey[:], docKey)
@@ -687,7 +972,7 @@ func (t *txnRebaseInFlightTable) incOrInsertHash(h uint64, colName, docKey strin
 			t.count++
 			return false
 		}
-		if sl.matches(h, colName, docKey) {
+		if sl.matches(tag, docKey) {
 			sl.entry.refs++
 			return true
 		}
@@ -709,40 +994,60 @@ func (t *txnRebaseInFlightTable) decOrDeleteHash(h uint64, colName, docKey strin
 	if h == 0 {
 		h = txnRebaseInFlightHash(colName, docKey)
 	}
-	mask := uint64(len(t.slots) - 1)
-	pos := h & mask
-	for {
-		sl := &t.slots[pos]
-		if sl.entry == nil {
-			return nil
+	if colID := t.lookupColID(colName); colID != 0 && len(t.slots) > 0 {
+		tag := txnKeyVerTag(colID, h)
+		mask := uint64(len(t.slots) - 1)
+		pos := tag & mask
+		for {
+			sl := &t.slots[pos]
+			if sl.entry == nil {
+				break
+			}
+			if sl.matches(tag, docKey) {
+				entry := sl.entry
+				entry.refs--
+				if entry.refs > 0 {
+					return nil
+				}
+				entry.slot.close()
+				t.count--
+				// Backward-shift deletion preserves probe chains with zero tombstones.
+				hole := pos
+				cur := (hole + 1) & mask
+				for {
+					csl := &t.slots[cur]
+					if csl.entry == nil {
+						t.slots[hole] = txnRebaseInFlightSlot{}
+						return entry
+					}
+					ideal := csl.tag & mask
+					if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
+						t.slots[hole] = *csl
+						hole = cur
+					}
+					cur = (cur + 1) & mask
+				}
+			}
+			pos = (pos + 1) & mask
 		}
-		if sl.matches(h, colName, docKey) {
-			entry := sl.entry
+	}
+	if len(t.overflow) > 0 {
+		k := txnKeyID{collection: colName, docID: docKey}
+		if entry, exists := t.overflow[k]; exists {
 			entry.refs--
 			if entry.refs > 0 {
 				return nil
 			}
 			entry.slot.close()
+			delete(t.overflow, k)
 			t.count--
-			// Backward-shift deletion preserves probe chains with zero tombstones.
-			hole := pos
-			cur := (hole + 1) & mask
-			for {
-				csl := &t.slots[cur]
-				if csl.entry == nil {
-					t.slots[hole] = txnRebaseInFlightSlot{}
-					return entry
-				}
-				ideal := csl.hash & mask
-				if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
-					t.slots[hole] = *csl
-					hole = cur
-				}
-				cur = (cur + 1) & mask
+			if len(t.overflow) == 0 {
+				t.overflow = nil
 			}
+			return entry
 		}
-		pos = (pos + 1) & mask
 	}
+	return nil
 }
 
 func (t *txnRebaseInFlightTable) resetEmpty() {
@@ -754,6 +1059,11 @@ func (t *txnRebaseInFlightTable) resetEmpty() {
 	} else if len(t.slots) > 0 {
 		clear(t.slots)
 	}
+	clear(t.colCache[:])
+	t.colCount = 0
+	t.colExtra = nil
+	t.colExtraMap = nil
+	t.overflow = nil
 }
 
 const (
@@ -12957,6 +13267,19 @@ type txnNativeCommitPrep struct {
 	// Cached bound method values (initialized once per pooled struct, never cleared).
 	beforeLogicalInstallFn func()
 	afterLogicalInstallFn  func(bool)
+
+	// Pooled commit-time batched live-read scratch (reused across commits).
+	pendingLiveItems []txnPendingLiveReadItem
+	pendingLiveIDs   [][]byte
+}
+
+type txnPendingLiveReadItem struct {
+	docKey   string
+	docID    []byte
+	w        txnStagedWrite
+	b        txnSnapBaseline
+	rebaseFn TxnReadCommittedRebaseFunc
+	isRebase bool
 }
 
 func (p *txnNativeCommitPrep) resetHookState() {
@@ -12997,6 +13320,15 @@ func (p *txnNativeCommitPrep) resetHookState() {
 	}
 	p.hookMergedIDs = resetPooledByteSlices(p.hookMergedIDs, txnNativeCommitPrepPoolMaxCap)
 	p.hookMergedDocs = resetPooledByteSlices(p.hookMergedDocs, txnNativeCommitPrepPoolMaxCap)
+	if p.pendingLiveItems != nil {
+		clear(p.pendingLiveItems[:cap(p.pendingLiveItems)])
+		if cap(p.pendingLiveItems) > txnNativeCommitPrepPoolMaxCap {
+			p.pendingLiveItems = nil
+		} else {
+			p.pendingLiveItems = p.pendingLiveItems[:0]
+		}
+	}
+	p.pendingLiveIDs = resetPooledByteSlices(p.pendingLiveIDs, txnNativeCommitPrepPoolMaxCap)
 	if p.hookWaveRebase != nil {
 		clear(p.hookWaveRebase)
 		if cap(p.hookWaveRebase) > txnNativeCommitPrepPoolMaxCap {
@@ -13092,7 +13424,8 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 		}
 		var (
 			crossScannedMask uint64
-			toReleaseRebase  []*txnRebaseInFlightEntry
+			toReleaseBuf     [32]*txnRebaseInFlightEntry
+			toReleaseRebase  = toReleaseBuf[:0]
 			preReserved      int
 		)
 		if recordKeys && len(p.hookShardOps) > 0 {
@@ -13925,7 +14258,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 
 		if waitFlag || conflictErr != nil {
 			if concurrentNative {
-				var toReleaseRebase []*txnRebaseInFlightEntry
+				var toReleaseBuf [32]*txnRebaseInFlightEntry
+				toReleaseRebase := toReleaseBuf[:0]
 				for um := reservedMask; um != 0; um &= um - 1 {
 					uidx := bits.TrailingZeros64(um)
 					us := &cs.shards[uidx]
@@ -14247,6 +14581,49 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				m.txnCommitMu.RUnlock()
 			}
 		}
+		var (
+			pendingLiveItems  = prep.pendingLiveItems[:0]
+			pendingLiveSorted = true
+			deferLiveReads    = bound && !colClean && st.rebaseCount() > 0
+		)
+		resolveLive := func(docKey string, isRebase bool, w txnStagedWrite, b txnSnapBaseline, rebaseFn TxnReadCommittedRebaseFunc, liveDoc []byte) error {
+			snapExists := b.existed
+			snapDoc := b.doc
+			if isRebase {
+				keepOldDoc := forceKeepOldDoc || m.changeStreamEnabled()
+				out, fast, rbErr := tx.resolveRebaseWriteAtCommitLocked(st, &w, liveDoc, liveDoc != nil, rebaseFn, keepOldDoc, validateOnly)
+				if rbErr != nil {
+					return rbErr
+				}
+				if out.changed && !keepOldDoc {
+					anyChangedRebaseWithoutOldDoc = true
+				}
+				if fast {
+					fastPathCount++
+				} else {
+					rebasedCount++
+				}
+				if attemptRebaseUpdates == nil {
+					hint := st.rebaseCount()
+					if hint > txnRebaseOutcomeMapPoolMaxLen {
+						attemptRebaseUpdatesOversized = true
+						attemptRebaseUpdates = make(map[txnKeyID]txnRebaseOutcome, hint)
+					} else {
+						attemptRebaseUpdates = globalTxnRebaseOutcomeMapPool.get(hint)
+					}
+				}
+				rk := txnKeyID{collection: colName, docID: docKey}
+				attemptRebaseUpdates[rk] = out
+				if !out.changed && !validateOnly {
+					tx.markNoopRebaseKeyLocked(rk)
+				}
+				return nil
+			}
+			if snapExists != (liveDoc != nil) || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
+				return ErrTxnConflict
+			}
+			return nil
+		}
 		checkKey := func(docKey string, docID []byte, allowRebase bool, w txnStagedWrite, b txnSnapBaseline, hasBaseline bool, fromWrite bool) error {
 			if len(docID) == 0 {
 				docIDBuf = append(docIDBuf[:0], docKey...)
@@ -14339,6 +14716,20 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					return nil
 				}
 			}
+			if deferLiveReads && fromWrite && len(w.docID) > 0 {
+				if pendingLiveSorted && len(pendingLiveItems) > 0 && bytes.Compare(pendingLiveItems[len(pendingLiveItems)-1].docID, w.docID) > 0 {
+					pendingLiveSorted = false
+				}
+				pendingLiveItems = append(pendingLiveItems, txnPendingLiveReadItem{
+					docKey:   docKey,
+					docID:    w.docID,
+					w:        w,
+					b:        b,
+					rebaseFn: rebaseFn,
+					isRebase: isRebase,
+				})
+				return nil
+			}
 			performedLiveReads++
 			var liveDoc []byte
 			var liveErr error
@@ -14364,42 +14755,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			} else if cap(liveDoc) > cap(liveDocBuf) {
 				liveDocBuf = liveDoc
 			}
-			snapExists := b.existed
-			snapDoc := b.doc
-			if isRebase {
-				keepOldDoc := forceKeepOldDoc || m.changeStreamEnabled()
-				out, fast, rbErr := tx.resolveRebaseWriteAtCommitLocked(st, &w, liveDoc, liveDoc != nil, rebaseFn, keepOldDoc, validateOnly)
-				if rbErr != nil {
-					return rbErr
-				}
-				if out.changed && !keepOldDoc {
-					anyChangedRebaseWithoutOldDoc = true
-				}
-				if fast {
-					fastPathCount++
-				} else {
-					rebasedCount++
-				}
-				if attemptRebaseUpdates == nil {
-					hint := st.rebaseCount()
-					if hint > txnRebaseOutcomeMapPoolMaxLen {
-						attemptRebaseUpdatesOversized = true
-						attemptRebaseUpdates = make(map[txnKeyID]txnRebaseOutcome, hint)
-					} else {
-						attemptRebaseUpdates = globalTxnRebaseOutcomeMapPool.get(hint)
-					}
-				}
-				rk := txnKeyID{collection: colName, docID: docKey}
-				attemptRebaseUpdates[rk] = out
-				if !out.changed && !validateOnly {
-					tx.markNoopRebaseKeyLocked(rk)
-				}
-				return nil
-			}
-			if snapExists != (liveDoc != nil) || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
-				return ErrTxnConflict
-			}
-			return nil
+			return resolveLive(docKey, isRebase, w, b, rebaseFn, liveDoc)
 		}
 		var checkErr error
 		st.staged.forEachWriteWithBaseline(func(docKey string, w txnStagedWrite, b txnSnapBaseline, hasBaseline bool) bool {
@@ -14408,6 +14764,74 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			}
 			return true
 		})
+		if len(pendingLiveItems) > 0 {
+			// Retain slice header on prep before calling into storage so panic
+			// unwind via prep.resetHookState() clears every pooled reference.
+			prep.pendingLiveItems = pendingLiveItems
+		}
+		if checkErr == nil && len(pendingLiveItems) > 0 {
+			performedLiveReads += uint64(len(pendingLiveItems))
+			if len(pendingLiveItems) == 1 {
+				it := &pendingLiveItems[0]
+				liveDoc, liveErr := ntx.GetFromInto(colName, it.docID, liveDocBuf[:0])
+				if liveErr != nil {
+					if errors.Is(liveErr, tree.ErrKeyNotFound) {
+						liveDoc = nil
+					} else {
+						checkErr = liveErr
+					}
+				} else if cap(liveDoc) > cap(liveDocBuf) {
+					liveDocBuf = liveDoc
+				}
+				if checkErr == nil {
+					checkErr = resolveLive(it.docKey, it.isRebase, it.w, it.b, it.rebaseFn, liveDoc)
+				}
+			} else {
+				// Sort pendingLiveItems by docID (if not already ascending) and
+				// run a single batched COWSortedBatchCursor + batch dependency-
+				// tracking pass under ONE ntx.mu.Lock() instead of N GetFromInto calls.
+				if !pendingLiveSorted {
+					if len(pendingLiveItems) <= 24 {
+						for i := 1; i < len(pendingLiveItems); i++ {
+							v := pendingLiveItems[i]
+							j := i - 1
+							for j >= 0 && bytes.Compare(v.docID, pendingLiveItems[j].docID) < 0 {
+								pendingLiveItems[j+1] = pendingLiveItems[j]
+								j--
+							}
+							pendingLiveItems[j+1] = v
+						}
+					} else {
+						slices.SortFunc(pendingLiveItems, func(a, b txnPendingLiveReadItem) int {
+							return bytes.Compare(a.docID, b.docID)
+						})
+					}
+				}
+				sortedIDs := prep.pendingLiveIDs[:0]
+				if cap(sortedIDs) < len(pendingLiveItems) {
+					sortedIDs = make([][]byte, 0, len(pendingLiveItems))
+				}
+				for i := range pendingLiveItems {
+					sortedIDs = append(sortedIDs, pendingLiveItems[i].docID)
+				}
+				prep.pendingLiveIDs = sortedIDs
+				checkErr = ntx.VisitSortedBatchAndTrackReads(colName, sortedIDs, liveDocBuf[:0], func(idx int, _ []byte, doc []byte, found bool) error {
+					it := &pendingLiveItems[idx]
+					var liveDoc []byte
+					if found {
+						liveDoc = doc
+						if liveDoc == nil {
+							liveDoc = []byte{}
+						}
+					}
+					return resolveLive(it.docKey, it.isRebase, it.w, it.b, it.rebaseFn, liveDoc)
+				})
+			}
+		}
+		if len(pendingLiveItems) > 0 {
+			clear(pendingLiveItems)
+			prep.pendingLiveItems = pendingLiveItems[:0]
+		}
 		if checkErr == nil && tx.shouldValidateReadsLocked() {
 			for docKey := range st.reads {
 				if st.staged.hasWriteString(docKey) {
@@ -14823,6 +15247,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
 	if mustRecord {
+		if wb := uint64(ntx.CommittedWaveRebasedCount()); wb > 0 && fastPathCount > 0 {
+			if wb > fastPathCount {
+				wb = fastPathCount
+			}
+			fastPathCount -= wb
+			rebasedCount += wb
+		}
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		if csCaptured {
 			tx.emitChangeStreamEventsLocked(attemptRebaseUpdates)

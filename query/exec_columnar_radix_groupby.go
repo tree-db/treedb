@@ -3781,6 +3781,9 @@ func (w *radixPhase1Worker) accumulatePartDictPreAggChunk(
 		w.partDictLen == dictLen &&
 		radixDictSliceSameBacking(&w.partDictSlice, sc)
 	if plan.dictPreAggStrAggs {
+		if hooks := radixTestHooks.Load(); hooks != nil && hooks.onPartDictGranule != nil {
+			hooks.onPartDictGranule(batch.PartID, w.workerID)
+		}
 		numAggs := len(plan.aggs)
 		if !samePart {
 			if w.partDictActive {
@@ -30639,6 +30642,16 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 	allowPartAggSplit := true
 	if hooks := radixTestHooks.Load(); hooks != nil && hooks.forceDisablePartAggSplit {
 		allowPartAggSplit = false
+	}
+	if plan.dictPreAggStrAggs && allowPartAggSplit {
+		// Floating-point SUM/AVG addition is non-associative; splitting a single
+		// part across workers can change rounding/cancellation order.
+		for _, spec := range plan.aggs {
+			if spec.isFloat && (spec.op == AggSum || spec.op == AggAvg) {
+				allowPartAggSplit = false
+				break
+			}
+		}
 	}
 	usePartScopedGranuleDictPreAgg := (plan.dictPreAggStr || (plan.dictPreAggStrAggs && allowPartAggSplit)) &&
 		preFilter != nil &&

@@ -706,6 +706,172 @@ func TestRadixTopKAggDiffPrune_EdgeCasesAndOverflow(t *testing.T) {
 		}
 	})
 
+	// 2b. Real intra-part granule split (>= 4 granules in 1 part = 40,960 rows)
+	//     for dictPreAggStrAggs verifies cross-granule merge parity on Q4 & Q5.
+	t.Run("real_intrapart_granule_split_q4_q5_parity", func(t *testing.T) {
+		const singlePartRows = 40_960 // 5 granules (default 8,192 rows/granule), triggers intra-part split!
+		mgr, col, cleanup := openJSONBenchNestedPathCollection(t, 1, singlePartRows, func(_, row int) map[string]any {
+			gid := row % 500
+			did := fmt.Sprintf("did:split:%04d", gid)
+			includeDid := row%101 != 0
+			kind := "commit"
+			if row%23 == 0 {
+				kind = "identity"
+			}
+			op := "create"
+			if row%19 == 0 {
+				op = "delete"
+			}
+			coll := "app.bsky.feed.post"
+			if row%3 == 0 {
+				coll = "app.bsky.feed.like"
+			}
+			// Spread timestamps monotonically across all 5 granules so every
+			// granule contributes new MIN/MAX bounds for the same did.
+			ts := int64(1_730_000_000_000_000) + int64(row)*10_000 + int64(gid)*1234
+			if gid == 42 {
+				ts += int64(row) * 500_000
+			} else if gid == 99 {
+				ts += int64(row) * 350_000
+			}
+			return makeBlueskyNestedDoc(kind, op, coll, did, ts, true, includeDid, true)
+		})
+		defer cleanup()
+
+		for name, plan := range map[string]QueryPlan{
+			"q4_split": buildJSONBenchPathQ4Plan(5),
+			"q5_split": buildJSONBenchPathQ5Plan(5, true),
+		} {
+			t.Run(name, func(t *testing.T) {
+				cp, err := Compile(col, mgr, plan, opts)
+				if err != nil {
+					t.Fatalf("Compile: %v", err)
+				}
+				var granuleHits atomic.Int64
+				var workerMask atomic.Uint64
+				var firstPartID atomic.Uint64
+				prevSplit := radixTestHooks.Swap(&radixSpillTestHooks{
+					onPartDictGranule: func(partID uint64, workerID int) {
+						granuleHits.Add(1)
+						firstPartID.CompareAndSwap(0, partID)
+						if partID == firstPartID.Load() && workerID >= 0 && workerID < 64 {
+							workerMask.Or(uint64(1) << uint(workerID))
+						}
+					},
+				})
+				gotRes, err := cp.Execute(ctx)
+				radixTestHooks.Store(prevSplit)
+				if err != nil {
+					t.Fatalf("Execute split: %v", err)
+				}
+				if granuleHits.Load() < 4 || workerMask.Load() == 0 {
+					t.Fatalf("%s expected >= 4 part-dict granule calls on split part, got hits=%d workerMask=%#x",
+						name, granuleHits.Load(), workerMask.Load())
+				}
+				prev := radixTestHooks.Swap(&radixSpillTestHooks{forceDisablePartAggSplit: true})
+				wantNoSplit, err := cp.Execute(ctx)
+				radixTestHooks.Store(prev)
+				if err != nil {
+					t.Fatalf("Execute noSplit: %v", err)
+				}
+				prev2 := radixTestHooks.Swap(&radixSpillTestHooks{forceDisable: true})
+				wantNoRadix, err := cp.Execute(ctx)
+				radixTestHooks.Store(prev2)
+				if err != nil {
+					t.Fatalf("Execute noRadix: %v", err)
+				}
+				if !reflect.DeepEqual(formatQueryRowsForParity(gotRes.Rows), formatQueryRowsForParity(wantNoSplit.Rows)) ||
+					!reflect.DeepEqual(formatQueryRowsForParity(gotRes.Rows), formatQueryRowsForParity(wantNoRadix.Rows)) {
+					t.Fatalf("%s split parity mismatch:\ngot:     %v\nnoSplit: %v\nnoRadix: %v",
+						name, formatQueryRowsForParity(gotRes.Rows), formatQueryRowsForParity(wantNoSplit.Rows), formatQueryRowsForParity(wantNoRadix.Rows))
+				}
+			})
+		}
+	})
+
+	// 2c. Float64 SUM/AVG cancellation-sensitive single-part test (>= 4 granules):
+	//     verifies non-associative float64 SUM/AVG stays unsplit and matches sequential order.
+	t.Run("float64_sum_avg_stays_unsplit_exact_cancellation", func(t *testing.T) {
+		dir := t.TempDir()
+		d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+			cleanupDB()
+		}()
+		var colOpts collections.CollectionOptions
+		raw := `{
+			"document_format":"json",
+			"primary_layout":"column_shredded",
+			"column_store":{
+				"enabled":true,
+				"retained_payload":"non-column",
+				"profile_support":"benchmark-relaxed",
+				"columns":[
+					{"name":"kind","path":"kind","value_type":"string","dictionary":true,"nullable":true,"owner":"typed_column_part"},
+					{"name":"did","path":"did","value_type":"string","dictionary":true,"nullable":true,"owner":"typed_column_part"},
+					{"name":"val","path":"val","value_type":"double","nullable":true,"owner":"typed_column_part"}
+				]
+			}
+		}`
+		if err := json.Unmarshal([]byte(raw), &colOpts); err != nil {
+			t.Fatalf("unmarshal options: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "flt", Options: colOpts}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("flt")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		const nRows = 40_960
+		ids := make([][]byte, nRows)
+		docs := make([][]byte, nRows)
+		for r := 0; r < nRows; r++ {
+			ids[r] = []byte(fmt.Sprintf("%016d", r+1))
+			v := 0.0
+			switch r {
+			case 0:
+				v = 1e16
+			case 20_000:
+				v = -1e16
+			case 35_000:
+				v = 1.0
+			}
+			b, _ := json.Marshal(map[string]any{"kind": "commit", "did": "did:cancel", "val": v})
+			docs[r] = b
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		plan := QueryPlan{
+			CollectionName: "flt",
+			Filter:         Eq(Field("kind"), Lit(StringValue("commit"))),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "did", Expr: Field("did")}},
+				Aggs: []AggSpec{
+					{Name: "s", Op: AggSum, Expr: Field("val")},
+					{Name: "a", Op: AggAvg, Expr: Field("val")},
+				},
+			},
+		}
+		cp, err := Compile(col, mgr, plan, opts)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		gotRes, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(gotRes.Rows) != 1 || gotRes.Rows[0].Values[1].F64 != 1.0 {
+			t.Fatalf("expected exact sequential cancellation sum=1.0, got %v", formatQueryRowsForParity(gotRes.Rows))
+		}
+	})
+
 	// 3. Negative underflow error (MinInt64 - 100 -> "bigint out of range") must NOT be hidden by LIMIT 1 pruning!
 	t.Run("underflow_error_never_hidden_by_prune", func(t *testing.T) {
 		mgr, col, cleanup := openJSONBenchNestedPathCollection(t, 2, 60, func(part, row int) map[string]any {

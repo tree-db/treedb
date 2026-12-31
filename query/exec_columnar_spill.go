@@ -115,6 +115,7 @@ type radixSpillTestHooks struct {
 	onComputedLUTCacheBuild  func(isI8, cached bool)
 	onSelectionChunk         func()
 	onTopKPruneDiff          func(used bool, pruned int64)
+	onPartDictGranule        func(partID uint64, workerID int)
 }
 
 type radixExecTelemetry struct {

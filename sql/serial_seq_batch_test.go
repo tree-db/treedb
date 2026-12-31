@@ -586,8 +586,8 @@ func TestSerialSeq_BatchReserveAndPrefetchRunway(t *testing.T) {
 		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
 		origPersist := persistSerialValueFn
 		defer func() {
-			persistSerialValueFn = origPersist
 			evictSerialSeqEntry(key)
+			persistSerialValueFn = origPersist
 		}()
 
 		var persistCalls atomic.Int64
@@ -641,16 +641,17 @@ func TestSerialSeq_BatchReserveAndPrefetchRunway(t *testing.T) {
 		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
 		origPersist := persistSerialValueFn
 		defer func() {
-			persistSerialValueFn = origPersist
 			evictSerialSeqEntry(key)
+			persistSerialValueFn = origPersist
 		}()
 
-		var persistCalls atomic.Int64
-		var lastVal atomic.Int64
+		var valsMu sync.Mutex
+		var persistedVals []int64
 		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
 			if table == tbl && colName == "id" {
-				persistCalls.Add(1)
-				lastVal.Store(val)
+				valsMu.Lock()
+				persistedVals = append(persistedVals, val)
+				valsMu.Unlock()
 			}
 			return origPersist(m, table, colName, val)
 		}
@@ -660,11 +661,22 @@ func TestSerialSeq_BatchReserveAndPrefetchRunway(t *testing.T) {
 		if err != nil || start != 1 {
 			t.Fatalf("nextSerialValues(%d) = (%d, %v), want (1, nil)", wantCount, start, err)
 		}
-		if got := persistCalls.Load(); got != 1 {
-			t.Fatalf("persistCalls = %d, want 1", got)
+		// Large batch (> blockSize) must reserve the full batch in a single
+		// synchronous persist (vals[0] == wantCount). Because entry.cur reaches
+		// the new high-water, nextSerialValues also schedules one async prefetch
+		// for the next runway block (wantCount + serialReserveBlockSize), which
+		// may already have invoked persistSerialValueFn before we inspect here.
+		valsMu.Lock()
+		gotVals := append([]int64(nil), persistedVals...)
+		valsMu.Unlock()
+		if len(gotVals) < 1 || len(gotVals) > 2 {
+			t.Fatalf("persistedVals = %v, want 1 synchronous persist (+ at most 1 async prefetch)", gotVals)
 		}
-		if got := lastVal.Load(); got != int64(wantCount) {
-			t.Fatalf("persisted high-water = %d, want %d", got, wantCount)
+		if gotVals[0] != int64(wantCount) {
+			t.Fatalf("first persisted high-water = %d, want %d (all=%v)", gotVals[0], wantCount, gotVals)
+		}
+		if len(gotVals) == 2 && gotVals[1] != int64(wantCount)+serialReserveBlockSize {
+			t.Fatalf("async prefetch high-water = %d, want %d (all=%v)", gotVals[1], int64(wantCount)+serialReserveBlockSize, gotVals)
 		}
 		next, err := nextSerialValues(ctx, mgr, col, tbl, "id", 2)
 		if err != nil || next != int64(wantCount)+1 {
@@ -821,8 +833,8 @@ func TestSerialSeq_BatchReserveAndPrefetchRunway(t *testing.T) {
 		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
 		origPersist := persistSerialValueFn
 		defer func() {
-			persistSerialValueFn = origPersist
 			evictSerialSeqEntry(key)
+			persistSerialValueFn = origPersist
 		}()
 
 		var persistCalls atomic.Int64

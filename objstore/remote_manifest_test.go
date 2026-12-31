@@ -12266,7 +12266,7 @@ func TestOpenHybridSnapshot_CollectionsSystemLeafVlogWriteCloseSkipsUntouchedRem
 	// Confirm collection roots carry at least one pointer-bearing outer leaf
 	// (!HasKnownNoValuePtrs) before publishing so the hybrid write+Close path
 	// genuinely relies on lazy collection-root completion + shouldSkipRemoteOuterLeaf.
-	roPager, err := pager.OpenReadOnly(filepath.Join(srcDir, "index.db"), 4096)
+	roPager, err := pager.OpenReadOnly(filepath.Join(srcDir, "index.db"), 256*1024)
 	if err != nil {
 		t.Fatalf("pager.OpenReadOnly(index.db): %v", err)
 	}

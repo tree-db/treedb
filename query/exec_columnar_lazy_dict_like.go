@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,8 +45,13 @@ import (
 //        regress.
 
 const (
-	lazyDictLikeMinDictLen = 2048
-	lazyDictLUTPoolMaxCap  = 4 << 20 // 4 MiB max pooled LUT capacity
+	lazyDictLikeMinDictLen     = 2048
+	lazyDictLikeSIMDPromoteDiv = 8 // 12.5%: promote contiguous SIMD-eligible LIKE before scalar probes exceed full SIMD scan cost
+	lazyDictLUTPoolMinShift    = 12
+	lazyDictLUTPoolMinCap      = 1 << lazyDictLUTPoolMinShift // 4 KiB
+	lazyDictLUTPoolMaxShift    = 22
+	lazyDictLUTPoolMaxCap      = 1 << lazyDictLUTPoolMaxShift // 4 MiB max pooled LUT capacity
+	lazyDictLUTPoolBuckets     = lazyDictLUTPoolMaxShift - lazyDictLUTPoolMinShift + 1
 
 	lazyDictStateUntested uint8 = 0
 	lazyDictStateFalse    uint8 = 1
@@ -54,37 +60,260 @@ const (
 
 var (
 	// Internal test/benchmark hooks (unexported).
-	lazyDictLikeForceDisable   atomic.Bool
-	lazyDictLikeLazyHits       atomic.Int64
-	lazyDictLikeEagerFallbacks atomic.Int64
-	lazyDictLikeCodesTested    atomic.Int64
+	lazyDictLikeForceDisable       atomic.Bool
+	lazyDictLikePromoteDivOverride atomic.Int64 // 0 => default (lazyDictLikeSIMDPromoteDiv for SIMD, 2 for non-SIMD)
+	lazyDictLikeLazyHits           atomic.Int64
+	lazyDictLikeEagerFallbacks     atomic.Int64
+	lazyDictLikeCodesTested        atomic.Int64
 )
 
 type lazyDictLUTBuf struct {
 	b []uint8
 }
 
-var lazyDictLUTPool sync.Pool
+var lazyDictLUTPools [lazyDictLUTPoolBuckets]sync.Pool
 
-func acquireLazyDictLUT(n int, zero bool) []uint8 {
-	if p := lazyDictLUTPool.Get(); p != nil {
-		holder := p.(*lazyDictLUTBuf)
-		if cap(holder.b) >= n {
-			b := holder.b[:n]
-			if zero {
-				clear(b)
-			}
-			return b
-		}
+func lazyDictLUTBucketIndex(n int) (idx int, bucketCap int) {
+	if n <= 0 || n > lazyDictLUTPoolMaxCap {
+		return -1, n
 	}
-	return make([]uint8, n)
+	if n <= lazyDictLUTPoolMinCap {
+		return 0, lazyDictLUTPoolMinCap
+	}
+	shift := bits.Len(uint(n - 1))
+	return shift - lazyDictLUTPoolMinShift, 1 << shift
 }
 
-func releaseLazyDictLUT(b []uint8) {
-	if cap(b) == 0 || cap(b) > lazyDictLUTPoolMaxCap {
+func acquireLazyDictLUTBuf(n int, zero bool) *lazyDictLUTBuf {
+	idx, bucketCap := lazyDictLUTBucketIndex(n)
+	if idx >= 0 {
+		if p := lazyDictLUTPools[idx].Get(); p != nil {
+			holder := p.(*lazyDictLUTBuf)
+			if cap(holder.b) >= n {
+				b := holder.b[:n]
+				if zero {
+					clear(b)
+				}
+				holder.b = b
+				return holder
+			}
+		}
+		return &lazyDictLUTBuf{b: make([]uint8, n, bucketCap)}
+	}
+	return &lazyDictLUTBuf{b: make([]uint8, n)}
+}
+
+func releaseLazyDictLUTBuf(holder *lazyDictLUTBuf) {
+	if holder == nil {
 		return
 	}
-	lazyDictLUTPool.Put(&lazyDictLUTBuf{b: b[:0]})
+	c := cap(holder.b)
+	if c < lazyDictLUTPoolMinCap || c > lazyDictLUTPoolMaxCap || c&(c-1) != 0 {
+		return
+	}
+	idx := bits.TrailingZeros(uint(c)) - lazyDictLUTPoolMinShift
+	if idx < 0 || idx >= lazyDictLUTPoolBuckets {
+		return
+	}
+	holder.b = holder.b[:0]
+	lazyDictLUTPools[idx].Put(holder)
+}
+
+// resolveSortedDictEmptyCode returns the exact dictionary code of "" (-1 if ""
+// is absent) in O(1) for sorted dictionaries without allocating or scanning a
+// full-dictionary LUT. Returns (0, false) if col is unsorted, lacks dict codes
+// for rows, has invalid offsets, or contains duplicate "" entries.
+func resolveSortedDictEmptyCode(col *collections.ProjectedColumnSlice, rows int) (int32, bool) {
+	if col == nil || col.Kind != collections.ProjectedColumnString {
+		return 0, false
+	}
+	if col.HasDictEmptyCode {
+		return col.DictEmptyCode, true
+	}
+	if !col.DictSorted {
+		return 0, false
+	}
+	if rows > 0 && len(col.DictCodesU32) != rows && len(col.DictCodes) != rows {
+		return 0, false
+	}
+	dLen := dictColumnLen(col)
+	if dLen <= 0 {
+		return 0, false
+	}
+	switch {
+	case len(col.DictOffsets) == dLen+1:
+		o0, o1 := col.DictOffsets[0], col.DictOffsets[1]
+		if o0 > o1 || int(o1) > len(col.DictArena) {
+			return 0, false
+		}
+		if o1-o0 > 0 {
+			return -1, true
+		}
+		if dLen == 1 {
+			return 0, true
+		}
+		o2 := col.DictOffsets[2]
+		if o1 > o2 || int(o2) > len(col.DictArena) {
+			return 0, false
+		}
+		if o2-o1 > 0 {
+			return 0, true
+		}
+		return 0, false
+	case col.DictBytes != nil:
+		if len(col.DictBytes[0]) > 0 {
+			return -1, true
+		}
+		if dLen == 1 || len(col.DictBytes[1]) > 0 {
+			return 0, true
+		}
+		return 0, false
+	case col.Dict != nil:
+		if len(col.Dict[0]) > 0 {
+			return -1, true
+		}
+		if dLen == 1 || len(col.Dict[1]) > 0 {
+			return 0, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+// enrichBatchSortedDictEmptyCodes returns batch unchanged when no active
+// col = ” / col <> ” predicate needs sorted-dict O(1) emptyCode metadata;
+// otherwise reuses caller-owned scratch (*colBuf, batchBuf) to return a
+// shallow copy with HasDictEmptyCode and DictEmptyCode populated so downstream
+// LUT builders and evaluators skip allocating and scanning full-dictionary
+// LUTs with zero per-granule heap allocations and without mutating batch.
+func enrichBatchSortedDictEmptyCodes(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	colBuf *[]collections.ProjectedColumnSlice,
+	batchBuf *collections.ProjectedColumnBatch,
+) *collections.ProjectedColumnBatch {
+	if batch == nil || len(preds) == 0 || len(batch.Columns) == 0 {
+		return batch
+	}
+	var dstCols []collections.ProjectedColumnSlice
+	for i := range preds {
+		p := &preds[i]
+		if !isDictEmptyFilterPred(p) || p.slotIdx < 0 || p.slotIdx >= len(batch.Columns) {
+			continue
+		}
+		col := &batch.Columns[p.slotIdx]
+		if col.HasDictEmptyCode || !col.DictSorted {
+			continue
+		}
+		ec, ok := resolveSortedDictEmptyCode(col, batch.Rows)
+		if !ok {
+			continue
+		}
+		if dstCols == nil {
+			n := len(batch.Columns)
+			if cap(*colBuf) < n {
+				*colBuf = make([]collections.ProjectedColumnSlice, n)
+			} else {
+				*colBuf = (*colBuf)[:n]
+			}
+			dstCols = *colBuf
+			copy(dstCols, batch.Columns)
+		}
+		dstCols[p.slotIdx].HasDictEmptyCode = true
+		dstCols[p.slotIdx].DictEmptyCode = ec
+	}
+	if dstCols == nil {
+		return batch
+	}
+	*batchBuf = *batch
+	batchBuf.Columns = dstCols
+	return batchBuf
+}
+
+// isSIMDEagerDictLikePred reports whether eager buildDictPredLUTWithBudget
+// uses contiguous-arena SIMD scanning (evalDictContainsContiguous or
+// evalDictMultiLikeContiguous) for (col, p).
+func isSIMDEagerDictLikePred(col *collections.ProjectedColumnSlice, p *columnarFastPred, dLen int) bool {
+	if len(col.DictOffsets) != dLen+1 {
+		return false
+	}
+	if p.kind == colPredDictMultiLike {
+		return true
+	}
+	if p.kind == colPredDictLike && !p.caseInsensitive {
+		return p.likeFast == likeFastContains || dictLikeBytePrefilterSound(col, p)
+	}
+	return false
+}
+
+// promoteLazyDictLUTInPlace finishes a partially-populated 3-state lazy LUT
+// (0=untested, 1=false, 2=true) in-place into an eager 0/1 LUT without
+// re-evaluating already-tested entries. Used for non-SIMD predicates so prior
+// lazy work is never discarded on promotion.
+func promoteLazyDictLUTInPlace(col *collections.ProjectedColumnSlice, p *columnarFastPred, lut []uint8) int {
+	dLen := len(lut)
+	hasOffsets := len(col.DictOffsets) == dLen+1
+	hasDictBytes := col.DictBytes != nil
+	arena := col.DictArena
+	offs := col.DictOffsets
+	dictBytes := col.DictBytes
+	dictStrs := col.Dict
+	hits := 0
+	for code := 0; code < dLen; code++ {
+		switch lut[code] {
+		case lazyDictStateTrue:
+			lut[code] = 1
+			hits++
+		case lazyDictStateFalse:
+			lut[code] = 0
+		default:
+			var b []byte
+			if hasOffsets {
+				b = arena[offs[code]:offs[code+1]]
+			} else if hasDictBytes {
+				b = dictBytes[code]
+			} else {
+				s := dictStrs[code]
+				if len(s) > 0 {
+					b = unsafe.Slice(unsafe.StringData(s), len(s))
+				}
+			}
+			var m bool
+			if p.kind == colPredDictMultiLike {
+				if p.ac != nil && len(p.ac.nodes) > 0 {
+					nodes := p.ac.nodes
+					state := int32(0)
+					m = nodes[0].match
+					for i := 0; i < len(b) && !m; i++ {
+						state = nodes[state].next[b[i]]
+						if nodes[state].match {
+							m = true
+						}
+					}
+				} else {
+					for _, needle := range p.acNeedles {
+						if bytes.Contains(b, needle) {
+							m = true
+							break
+						}
+					}
+				}
+				if p.negated {
+					m = !m
+				}
+			} else {
+				m = evalDictLikeEntry(b, p)
+			}
+			if m {
+				lut[code] = 1
+				hits++
+			} else {
+				lut[code] = 0
+			}
+		}
+	}
+	return hits
 }
 
 // isExpensiveDictLikePred reports whether p is a dictionary LIKE / NOT LIKE /
@@ -130,6 +359,7 @@ type lazyDictPredSlot struct {
 	eager      bool
 	impossible bool
 	evaluated  int
+	lutBuf     *lazyDictLUTBuf
 	lut        []uint8
 	accounted  int64
 }
@@ -146,15 +376,17 @@ func (s *lazyDictPredSlot) matchesPart(canCache bool, batch *collections.Project
 // for cheap dict predicates and 3-state lazy or promoted eager 0/1 for
 // expensive dict LIKE predicates) reused across granules of the same part.
 type columnarLazyDictLikeCache struct {
-	slots      []lazyDictPredSlot
-	cheapLUTs  [][]uint8
-	cheapOrder []int
-	likeOrder  []int
-	orderer    columnarConjunctOrderer
-	curMem     *atomic.Int64
-	peakMem    *atomic.Int64
-	maxMem     int64
-	budgetErr  error
+	slots       []lazyDictPredSlot
+	cheapLUTs   [][]uint8
+	cheapOrder  []int
+	likeOrder   []int
+	sortedCols  []collections.ProjectedColumnSlice
+	sortedBatch collections.ProjectedColumnBatch
+	orderer     columnarConjunctOrderer
+	curMem      *atomic.Int64
+	peakMem     *atomic.Int64
+	maxMem      int64
+	budgetErr   error
 }
 
 func (c *columnarLazyDictLikeCache) setMemoryBudget(cur, peak *atomic.Int64, maxMem int64) {
@@ -179,13 +411,15 @@ func (c *columnarLazyDictLikeCache) ensureSlotLUT(slot *lazyDictPredSlot, dLen i
 	}
 	if cap(slot.lut) > 0 {
 		old := slot.lut
+		oldBuf := slot.lutBuf
 		for j := range c.cheapLUTs {
 			if len(c.cheapLUTs[j]) > 0 && &c.cheapLUTs[j][0] == &old[0] {
 				c.cheapLUTs[j] = nil
 			}
 		}
 		slot.lut = nil
-		releaseLazyDictLUT(old)
+		slot.lutBuf = nil
+		releaseLazyDictLUTBuf(oldBuf)
 	}
 	if slot.accounted > 0 && c.curMem != nil {
 		c.curMem.Add(-slot.accounted)
@@ -195,18 +429,26 @@ func (c *columnarLazyDictLikeCache) ensureSlotLUT(slot *lazyDictPredSlot, dLen i
 	if c.maxMem > 0 && c.curMem != nil && !tryReserveAtomicMem(c.curMem, c.peakMem, need, c.maxMem) {
 		return nil, ErrMemoryLimitExceeded
 	}
-	b := acquireLazyDictLUT(dLen, zero)
+	var holder *lazyDictLUTBuf
 	if c.maxMem > 0 && c.curMem != nil {
-		if extra := int64(cap(b)) - need; extra > 0 {
-			if !tryReserveAtomicMem(c.curMem, c.peakMem, extra, c.maxMem) {
-				releaseLazyDictLUT(b)
-				b = make([]uint8, dLen)
+		idx, bucketCap := lazyDictLUTBucketIndex(dLen)
+		if idx >= 0 {
+			extra := int64(bucketCap) - need
+			if extra <= 0 || tryReserveAtomicMem(c.curMem, c.peakMem, extra, c.maxMem) {
+				holder = acquireLazyDictLUTBuf(dLen, zero)
+			} else {
+				holder = &lazyDictLUTBuf{b: make([]uint8, dLen)}
 			}
+		} else {
+			holder = &lazyDictLUTBuf{b: make([]uint8, dLen)}
 		}
-		slot.accounted = int64(cap(b))
+		slot.accounted = int64(cap(holder.b))
+	} else {
+		holder = acquireLazyDictLUTBuf(dLen, zero)
 	}
-	slot.lut = b
-	return b, nil
+	slot.lutBuf = holder
+	slot.lut = holder.b
+	return holder.b, nil
 }
 
 func (c *columnarLazyDictLikeCache) setAdaptiveReorder(enabled bool) {
@@ -229,12 +471,15 @@ func (c *columnarLazyDictLikeCache) release() {
 	c.cheapLUTs = c.cheapLUTs[:0]
 	c.cheapOrder = c.cheapOrder[:0]
 	c.likeOrder = c.likeOrder[:0]
+	clear(c.sortedCols)
+	c.sortedCols = c.sortedCols[:0]
+	c.sortedBatch = collections.ProjectedColumnBatch{}
 	for i := range c.slots {
 		acc := c.slots[i].accounted
-		old := c.slots[i].lut
+		oldBuf := c.slots[i].lutBuf
 		c.slots[i] = lazyDictPredSlot{}
-		if cap(old) > 0 {
-			releaseLazyDictLUT(old)
+		if oldBuf != nil {
+			releaseLazyDictLUTBuf(oldBuf)
 		}
 		if acc > 0 && c.curMem != nil {
 			c.curMem.Add(-acc)
@@ -302,10 +547,14 @@ func (c *columnarLazyDictLikeCache) seedCachedLUTs(
 }
 
 func (c *columnarLazyDictLikeCache) ensurePredCapacity(n int) {
-	if len(c.slots) < n {
+	if cap(c.slots) < n {
 		next := make([]lazyDictPredSlot, n)
 		copy(next, c.slots)
 		c.slots = next
+	} else if len(c.slots) < n {
+		prev := len(c.slots)
+		c.slots = c.slots[:n]
+		clear(c.slots[prev:])
 	}
 	if cap(c.cheapLUTs) < n {
 		c.cheapLUTs = make([][]uint8, n)
@@ -475,6 +724,7 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 	if batch.Rows == 0 {
 		return dstRows[:0], true
 	}
+	batch = enrichBatchSortedDictEmptyCodes(batch, preds, &c.sortedCols, &c.sortedBatch)
 	if !validateDictFilterBatch(batch, preds, semantics) {
 		return nil, false
 	}
@@ -698,19 +948,59 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 		}
 
 		// Decide whether to stay/start in lazy 3-state mode or use/promote to
-		// eager full-dict evaluation.
-		wantLazy := dLen >= lazyDictLikeMinDictLen && len(matched)*4 < dLen
-		if samePart && slot.evaluated > dLen/2 {
+		// eager full-dict evaluation. When eager evaluation uses contiguous
+		// AVX2/NEON SIMD (evalDictContainsContiguous / evalDictMultiLikeContiguous),
+		// linear SIMD scanning of DictArena costs ~10x less per entry than
+		// random scalar bytes.Contains probes:
+		//  - If granule-level cheap-filter selectivity is already >= 1/promoteDiv
+		//    (default 12.5%, e.g. ClickBench Q22's ~13% SearchPhrase <> '') on a
+		//    full granule (batch.Rows >= 1024), promote immediately to SIMD on
+		//    Granule 0 so zero scalar probes are wasted before promotion.
+		//  - Otherwise stay lazy for sparse granules and promote once cumulative
+		//    lazy tests exceed dLen/promoteDiv (12.5% instead of 50%).
+		// For non-SIMD predicates, preserve prior lazy verdicts via in-place
+		// promotion so already-evaluated codes are never rescanned.
+		simdEager := isSIMDEagerDictLikePred(col, p, dLen)
+		promoteDiv := 2
+		granuleDiv := 4
+		checkGranuleSel := false
+		if simdEager {
+			if ov := int(lazyDictLikePromoteDivOverride.Load()); ov > 0 {
+				promoteDiv = ov
+				granuleDiv = ov
+				if granuleDiv < 4 {
+					granuleDiv = 4
+				}
+				checkGranuleSel = ov > 2
+			} else {
+				promoteDiv = lazyDictLikeSIMDPromoteDiv
+				granuleDiv = lazyDictLikeSIMDPromoteDiv
+				checkGranuleSel = true
+			}
+		}
+		wantLazy := dLen >= lazyDictLikeMinDictLen && len(matched)*granuleDiv < dLen
+		if wantLazy && checkGranuleSel && batch.Rows >= 1024 && len(matched)*promoteDiv >= batch.Rows {
+			wantLazy = false
+		}
+		if samePart && slot.evaluated > dLen/promoteDiv {
 			wantLazy = false
 		}
 
 		if !wantLazy {
-			lut, err := c.ensureSlotLUT(slot, dLen, false)
-			if err != nil {
-				c.budgetErr = err
-				return nil, false
+			var lut []uint8
+			var hits int
+			if !simdEager && samePart && !slot.eager && slot.evaluated > 0 && len(slot.lut) == dLen {
+				lut = slot.lut
+				hits = promoteLazyDictLUTInPlace(col, p, lut)
+			} else {
+				var err error
+				lut, err = c.ensureSlotLUT(slot, dLen, false)
+				if err != nil {
+					c.budgetErr = err
+					return nil, false
+				}
+				hits = buildDictPredLUTWithBudget(col, p, lut, c.curMem, c.maxMem)
 			}
-			hits := buildDictPredLUTWithBudget(col, p, lut, c.curMem, c.maxMem)
 			slot.partIdx = batch.PartIdx
 			slot.gen = batch.Generation
 			slot.partID = batch.PartID
@@ -991,6 +1281,10 @@ func filterMatchedByLazyDictLike(
 		offs := col.DictOffsets
 		needle := p.likeNeedle
 		neg := p.negated
+		if dLen > 0 {
+			_ = lut[dLen-1]
+			_ = offs[dLen]
+		}
 		if !nullable {
 			for _, r := range matched {
 				c := codes[r]
@@ -1138,6 +1432,10 @@ func filterMatchedByLazyDictLikeU32(
 		offs := col.DictOffsets
 		needle := p.likeNeedle
 		neg := p.negated
+		if dLen > 0 {
+			_ = lut[dLen-1]
+			_ = offs[dLen]
+		}
 		if !nullable {
 			for _, r := range matched {
 				c := codes[r]

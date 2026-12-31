@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
@@ -924,15 +925,133 @@ func rowValueToDocGoValue(col collections.RowColumnDef, rv collections.RowValue,
 	}
 }
 
+type pooledInsertDocsSlab struct {
+	ids                [][]byte
+	docs               [][]byte
+	usedRows           int
+	docSlab            []byte
+	idSlab             []byte
+	colDefs            []collections.RowColumnDef
+	colEnum            []*persistedUserType
+	colMissingRequired []bool
+	resolvedCols       []string
+	insertToDC         []int
+	nestedToDC         []int
+	provided           []bool
+	nestedProvided     []bool
+	directFields       []docDirectField
+	cells              []collections.RowValue
+	assigned           []bool
+	scratch            []byte
+}
+
+var insertDocsSlabPool = sync.Pool{
+	New: func() any { return &pooledInsertDocsSlab{} },
+}
+
+func releasePooledInsertDocsSlab(s *pooledInsertDocsSlab) {
+	if s == nil {
+		return
+	}
+	if cap(s.ids) > 8192 {
+		s.ids = nil
+	} else {
+		if s.usedRows > 0 && s.usedRows <= len(s.ids) {
+			clear(s.ids[:s.usedRows])
+		} else if len(s.ids) > 0 {
+			clear(s.ids)
+		}
+		s.ids = s.ids[:0]
+	}
+	if cap(s.docs) > 8192 {
+		s.docs = nil
+	} else {
+		if s.usedRows > 0 && s.usedRows <= len(s.docs) {
+			clear(s.docs[:s.usedRows])
+		} else if len(s.docs) > 0 {
+			clear(s.docs)
+		}
+		s.docs = s.docs[:0]
+	}
+	s.usedRows = 0
+	if cap(s.docSlab) > 512<<10 {
+		s.docSlab = nil
+	} else {
+		s.docSlab = s.docSlab[:0]
+	}
+	if cap(s.idSlab) > 128<<10 {
+		s.idSlab = nil
+	} else {
+		s.idSlab = s.idSlab[:0]
+	}
+	if cap(s.colDefs) > 128 {
+		s.colDefs = nil
+		s.colEnum = nil
+		s.colMissingRequired = nil
+		s.provided = nil
+		s.nestedProvided = nil
+		s.directFields = nil
+		s.cells = nil
+		s.assigned = nil
+	} else {
+		clear(s.colDefs)
+		clear(s.colEnum)
+		clear(s.directFields)
+		clear(s.cells)
+		s.colDefs = s.colDefs[:0]
+		s.colEnum = s.colEnum[:0]
+		s.colMissingRequired = s.colMissingRequired[:0]
+		s.provided = s.provided[:0]
+		s.nestedProvided = s.nestedProvided[:0]
+		s.directFields = s.directFields[:0]
+		s.cells = s.cells[:0]
+		s.assigned = s.assigned[:0]
+	}
+	if cap(s.resolvedCols) > 128 {
+		s.resolvedCols = nil
+		s.insertToDC = nil
+		s.nestedToDC = nil
+	} else {
+		clear(s.resolvedCols)
+		s.resolvedCols = s.resolvedCols[:0]
+		s.insertToDC = s.insertToDC[:0]
+		s.nestedToDC = s.nestedToDC[:0]
+	}
+	if cap(s.scratch) > 64<<10 {
+		s.scratch = nil
+	} else {
+		s.scratch = s.scratch[:0]
+	}
+	insertDocsSlabPool.Put(s)
+}
+
 func prepareInsertDocsWithMeta(
 	ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection,
 	meta collections.CollectionMeta, stmt *InsertStmt, params []ParamValue,
 	format collections.DocumentFormat, idColIdx, docColIdx int,
 ) ([][]byte, [][]byte, error) {
 	if meta.Options.DocumentConstraints != nil {
-		return prepareInsertDocsWithConstraintsAndMeta(ctx, mgr, col, meta, meta.Options.DocumentConstraints, stmt, params, format, idColIdx)
+		return prepareInsertDocsWithConstraintsAndMetaWithSlab(ctx, mgr, col, meta, meta.Options.DocumentConstraints, stmt, params, format, idColIdx, nil)
 	}
 	return prepareInsertDocsWithMgrAndMeta(ctx, mgr, meta, stmt, params, format, idColIdx, docColIdx)
+}
+
+func prepareInsertDocsWithMetaPooled(
+	ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection,
+	meta collections.CollectionMeta, stmt *InsertStmt, params []ParamValue,
+	format collections.DocumentFormat, idColIdx, docColIdx int,
+) ([][]byte, [][]byte, func(), error) {
+	if meta.Options.DocumentConstraints != nil {
+		slab := insertDocsSlabPool.Get().(*pooledInsertDocsSlab)
+		ids, docs, err := prepareInsertDocsWithConstraintsAndMetaWithSlab(ctx, mgr, col, meta, meta.Options.DocumentConstraints, stmt, params, format, idColIdx, slab)
+		if err != nil {
+			releasePooledInsertDocsSlab(slab)
+			return nil, nil, nil, err
+		}
+		return ids, docs, func() { releasePooledInsertDocsSlab(slab) }, nil
+	}
+	ids, docs, err := prepareInsertDocsWithMgrAndMeta(ctx, mgr, meta, stmt, params, format, idColIdx, docColIdx)
+	return ids, docs, func() {}, err
 }
 
 type docDirectField struct {
@@ -1165,7 +1284,8 @@ func appendDocCellBSON(dst []byte, key string, col collections.RowColumnDef, rv 
 	}
 }
 
-func resolveDocInsertRowID(
+func resolveDocInsertRowIDInto(
+	idSlab *[]byte,
 	hasPK, pkIsID bool,
 	pkDef collections.DocumentColumnConstraint,
 	pkColDef collections.RowColumnDef,
@@ -1177,7 +1297,15 @@ func resolveDocInsertRowID(
 		if pkCell.IsNull {
 			return nil, errDocNotNullViolation(pkDef.Name)
 		}
-		pkID, err := collections.EncodeRowPrimaryKeyID(pkColDef, pkCell)
+		var (
+			pkID []byte
+			err  error
+		)
+		if idSlab != nil {
+			*idSlab, pkID, err = collections.AppendRowPrimaryKeyID(*idSlab, pkColDef, pkCell)
+		} else {
+			pkID, err = collections.EncodeRowPrimaryKeyID(pkColDef, pkCell)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1192,6 +1320,17 @@ func resolveDocInsertRowID(
 	return nextAutoRowID(), nil
 }
 
+func resolveDocInsertRowID(
+	hasPK, pkIsID bool,
+	pkDef collections.DocumentColumnConstraint,
+	pkColDef collections.RowColumnDef,
+	pkCell collections.RowValue,
+	idColIdx, rowLen int,
+	explicitID []byte,
+) ([]byte, error) {
+	return resolveDocInsertRowIDInto(nil, hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, rowLen, explicitID)
+}
+
 func prepareInsertDocsWithConstraints(
 	ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection,
 	dc *collections.DocumentConstraints, stmt *InsertStmt, params []ParamValue,
@@ -1199,7 +1338,7 @@ func prepareInsertDocsWithConstraints(
 ) ([][]byte, [][]byte, error) {
 	var meta collections.CollectionMeta
 	meta.Options.DocumentConstraints = dc
-	return prepareInsertDocsWithConstraintsAndMeta(ctx, mgr, col, meta, dc, stmt, params, format, idColIdx)
+	return prepareInsertDocsWithConstraintsAndMetaWithSlab(ctx, mgr, col, meta, dc, stmt, params, format, idColIdx, nil)
 }
 
 func prepareInsertDocsWithConstraintsAndMeta(
@@ -1207,14 +1346,44 @@ func prepareInsertDocsWithConstraintsAndMeta(
 	meta collections.CollectionMeta, dc *collections.DocumentConstraints, stmt *InsertStmt, params []ParamValue,
 	format collections.DocumentFormat, idColIdx int,
 ) ([][]byte, [][]byte, error) {
+	return prepareInsertDocsWithConstraintsAndMetaWithSlab(ctx, mgr, col, meta, dc, stmt, params, format, idColIdx, nil)
+}
+
+func prepareInsertDocsWithConstraintsAndMetaWithSlab(
+	ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection,
+	meta collections.CollectionMeta, dc *collections.DocumentConstraints, stmt *InsertStmt, params []ParamValue,
+	format collections.DocumentFormat, idColIdx int, slab *pooledInsertDocsSlab,
+) ([][]byte, [][]byte, error) {
 	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, nil, err
 	}
 	numCols := len(dc.Columns)
-	colDefs := make([]collections.RowColumnDef, numCols)
-	colEnum := make([]*persistedUserType, numCols)
-	colMissingRequired := make([]bool, numCols)
+	var (
+		colDefs            []collections.RowColumnDef
+		colEnum            []*persistedUserType
+		colMissingRequired []bool
+	)
+	if slab != nil {
+		if cap(slab.colDefs) < numCols {
+			slab.colDefs = make([]collections.RowColumnDef, numCols)
+			slab.colEnum = make([]*persistedUserType, numCols)
+			slab.colMissingRequired = make([]bool, numCols)
+		} else {
+			slab.colDefs = slab.colDefs[:numCols]
+			slab.colEnum = slab.colEnum[:numCols]
+			clear(slab.colEnum)
+			slab.colMissingRequired = slab.colMissingRequired[:numCols]
+			clear(slab.colMissingRequired)
+		}
+		colDefs = slab.colDefs
+		colEnum = slab.colEnum
+		colMissingRequired = slab.colMissingRequired
+	} else {
+		colDefs = make([]collections.RowColumnDef, numCols)
+		colEnum = make([]*persistedUserType, numCols)
+		colMissingRequired = make([]bool, numCols)
+	}
 	hasUnknownColType := false
 	hasJSONCol := false
 	for i, c := range dc.Columns {
@@ -1243,12 +1412,46 @@ func prepareInsertDocsWithConstraintsAndMeta(
 	pkDef, pkIdx, hasPK := docConstraintsPKCol(dc)
 	pkIsID := hasPK && pkDef.Name == "_id"
 
-	resolvedCols := make([]string, len(stmt.Columns))
-	seenPaths := make(map[string]struct{}, len(stmt.Columns))
-	insertToDC := make([]int, len(stmt.Columns))
-	nestedToDC := make([]int, len(stmt.Columns))
-	provided := make([]bool, numCols)
-	nestedProvided := make([]bool, numCols)
+	nStmtCols := len(stmt.Columns)
+	var (
+		resolvedCols   []string
+		insertToDC     []int
+		nestedToDC     []int
+		provided       []bool
+		nestedProvided []bool
+	)
+	if slab != nil {
+		if cap(slab.resolvedCols) < nStmtCols {
+			slab.resolvedCols = make([]string, nStmtCols)
+			slab.insertToDC = make([]int, nStmtCols)
+			slab.nestedToDC = make([]int, nStmtCols)
+		} else {
+			slab.resolvedCols = slab.resolvedCols[:nStmtCols]
+			slab.insertToDC = slab.insertToDC[:nStmtCols]
+			slab.nestedToDC = slab.nestedToDC[:nStmtCols]
+		}
+		if cap(slab.provided) < numCols {
+			slab.provided = make([]bool, numCols)
+			slab.nestedProvided = make([]bool, numCols)
+		} else {
+			slab.provided = slab.provided[:numCols]
+			clear(slab.provided)
+			slab.nestedProvided = slab.nestedProvided[:numCols]
+			clear(slab.nestedProvided)
+		}
+		resolvedCols = slab.resolvedCols
+		insertToDC = slab.insertToDC
+		nestedToDC = slab.nestedToDC
+		provided = slab.provided
+		nestedProvided = slab.nestedProvided
+	} else {
+		resolvedCols = make([]string, nStmtCols)
+		insertToDC = make([]int, nStmtCols)
+		nestedToDC = make([]int, nStmtCols)
+		provided = make([]bool, numCols)
+		nestedProvided = make([]bool, numCols)
+	}
+	seenPaths := make(map[string]struct{}, nStmtCols)
 	hasNestedProvided := false
 	hasUnmappedInsertCol := false
 	for ci, rawColName := range stmt.Columns {
@@ -1313,18 +1516,31 @@ func prepareInsertDocsWithConstraintsAndMeta(
 	canDirectEncode := !hasNestedProvided && !hasUnmappedInsertCol && len(extraDomainCols) == 0 && !hasUnknownColType
 	var directFields []docDirectField
 	if canDirectEncode {
-		directFields = make([]docDirectField, 0, numCols)
+		if slab != nil {
+			if cap(slab.directFields) < numCols {
+				slab.directFields = make([]docDirectField, 0, numCols)
+			} else {
+				slab.directFields = slab.directFields[:0]
+			}
+			directFields = slab.directFields
+		} else {
+			directFields = make([]docDirectField, 0, numCols)
+		}
 		for di, rc := range colDefs {
 			if rc.Name == "_id" {
 				continue
 			}
 			f := docDirectField{colIdx: di, key: rc.Name}
 			if format != collections.DocumentFormatBSON {
-				p := appendRowSchemaJSONString(make([]byte, 0, len(rc.Name)+3), rc.Name)
+				var pBuf [64]byte
+				p := appendRowSchemaJSONString(pBuf[:0], rc.Name)
 				p = append(p, ':')
 				f.jsonPrefix = string(p)
 			}
 			directFields = append(directFields, f)
+		}
+		if slab != nil {
+			slab.directFields = directFields
 		}
 		slices.SortFunc(directFields, func(a, b docDirectField) int {
 			return strings.Compare(a.key, b.key)
@@ -1372,18 +1588,77 @@ func prepareInsertDocsWithConstraintsAndMeta(
 		return rv, nil
 	}
 
-	ids := make([][]byte, len(stmt.Rows))
-	docs := make([][]byte, len(stmt.Rows))
-	cells := make([]collections.RowValue, numCols)
-	assigned := make([]bool, numCols)
+	nRows := len(stmt.Rows)
+	var (
+		ids      [][]byte
+		docs     [][]byte
+		cells    []collections.RowValue
+		assigned []bool
+		scratch  []byte
+		docSlab  []byte
+		idSlab   []byte
+	)
+	if slab != nil {
+		if cap(slab.ids) < nRows {
+			slab.ids = make([][]byte, nRows)
+		} else {
+			slab.ids = slab.ids[:nRows]
+		}
+		if cap(slab.docs) < nRows {
+			slab.docs = make([][]byte, nRows)
+		} else {
+			slab.docs = slab.docs[:nRows]
+		}
+		slab.usedRows = nRows
+		if cap(slab.cells) < numCols {
+			slab.cells = make([]collections.RowValue, numCols)
+			slab.assigned = make([]bool, numCols)
+		} else {
+			slab.cells = slab.cells[:numCols]
+			slab.assigned = slab.assigned[:numCols]
+		}
+		ids = slab.ids
+		docs = slab.docs
+		cells = slab.cells
+		assigned = slab.assigned
+		if hasPK && nRows > 1 {
+			needIDBytes := nRows * 16
+			if cap(slab.idSlab) < needIDBytes {
+				slab.idSlab = make([]byte, 0, needIDBytes)
+			} else {
+				slab.idSlab = slab.idSlab[:0]
+			}
+			idSlab = slab.idSlab
+		}
+		if cap(slab.docSlab) > 0 {
+			docSlab = slab.docSlab[:0]
+		}
+	} else {
+		ids = make([][]byte, nRows)
+		docs = make([][]byte, nRows)
+		cells = make([]collections.RowValue, numCols)
+		assigned = make([]bool, numCols)
+	}
+	var idSlabPtr *[]byte
+	if slab != nil && hasPK && nRows > 1 {
+		idSlabPtr = &idSlab
+	}
 	var nestedAssigned []bool
 	var preDecodedJSON []any
-	var scratch []byte
-	var docSlab []byte
 	if !canDirectEncode {
 		nestedAssigned = make([]bool, numCols)
-	} else if len(stmt.Rows) > 0 {
-		scratch = make([]byte, 0, len(directFields)*24+16)
+	} else if nRows > 0 {
+		needScratch := len(directFields)*24 + 16
+		if slab != nil {
+			if cap(slab.scratch) < needScratch {
+				slab.scratch = make([]byte, 0, needScratch)
+			} else {
+				slab.scratch = slab.scratch[:0]
+			}
+			scratch = slab.scratch
+		} else {
+			scratch = make([]byte, 0, needScratch)
+		}
 		if hasJSONCol {
 			preDecodedJSON = make([]any, numCols)
 		}
@@ -1701,7 +1976,7 @@ func prepareInsertDocsWithConstraintsAndMeta(
 						return nil, nil, err
 					}
 				}
-				rowID, err := resolveDocInsertRowID(hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, len(row), explicitID)
+				rowID, err := resolveDocInsertRowIDInto(idSlabPtr, hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, len(row), explicitID)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1740,7 +2015,7 @@ func prepareInsertDocsWithConstraintsAndMeta(
 					emitted = true
 				}
 				scratch = append(scratch, '}')
-				rowID, err := resolveDocInsertRowID(hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, len(row), explicitID)
+				rowID, err := resolveDocInsertRowIDInto(idSlabPtr, hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, len(row), explicitID)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1776,7 +2051,7 @@ func prepareInsertDocsWithConstraintsAndMeta(
 			continue
 		}
 
-		rowID, err := resolveDocInsertRowID(hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, len(row), explicitID)
+		rowID, err := resolveDocInsertRowIDInto(idSlabPtr, hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, len(row), explicitID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1789,6 +2064,17 @@ func prepareInsertDocsWithConstraintsAndMeta(
 			return nil, nil, err
 		}
 		docs[ri] = encoded
+	}
+	if slab != nil {
+		if docSlab != nil {
+			slab.docSlab = docSlab
+		}
+		if idSlab != nil {
+			slab.idSlab = idSlab
+		}
+		if scratch != nil {
+			slab.scratch = scratch
+		}
 	}
 	return ids, docs, nil
 }

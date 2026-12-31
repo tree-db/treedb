@@ -888,3 +888,344 @@ func TestNotNullIncFastPath_SkipsTupleExtractAndEnforcesNullMissing(t *testing.T
 		}
 	})
 }
+
+func TestNotNullIncFastPath_TemplateV1_VerifiedAndEnforcesNullMissing(t *testing.T) {
+	ctx := context.Background()
+	colA := &collections.RowColumnDef{Name: "a", Type: collections.RowColInt64, DeclaredType: "BIGINT", Nullable: false}
+	colB := &collections.RowColumnDef{Name: "b", Type: collections.RowColInt64, DeclaredType: "BIGINT", Nullable: false}
+
+	db, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, t.TempDir()))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	backend, err := db.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	sqlDB := OpenDB(mgr)
+	defer func() { _ = sqlDB.Close() }()
+
+	if _, err := sqlDB.ExecContext(ctx, "CREATE TABLE nn_tpl (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL) ENGINE = document WITH (document_format = 'template-v1')"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("nn_tpl")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	meta := col.Meta()
+	pkCol := meta.Options.DocumentConstraints.Columns[0].ToRowColumnDef()
+	var enc collections.TemplateV1Encoder
+	putAndGetRaw := func(id int64, raw string) []byte {
+		encID, eErr := collections.EncodeRowPrimaryKeyID(pkCol, collections.RowValue{Int64: id})
+		if eErr != nil {
+			t.Fatalf("encode id %d: %v", id, eErr)
+		}
+		env, envErr := enc.EncodeDocumentJSON([]byte(raw))
+		if envErr != nil {
+			t.Fatalf("encode template-v1 %d: %v", id, envErr)
+		}
+		if _, iErr := col.Insert(encID, env); iErr != nil {
+			t.Fatalf("insert %d: %v", id, iErr)
+		}
+		doc, found, gErr := col.GetInto(encID, nil)
+		if gErr != nil || !found {
+			t.Fatalf("get %d: found=%v err=%v", id, found, gErr)
+		}
+		return append([]byte(nil), doc...)
+	}
+
+	rawNull := putAndGetRaw(1, `{"a":10,"b":null,"id":1}`)
+	rawMissing := putAndGetRaw(2, `{"a":10,"id":2}`)
+	rawValid := putAndGetRaw(3, `{"a":10,"b":20,"id":3}`)
+	rawMismatch := putAndGetRaw(4, `{"B":20,"a":10,"id":4}`)
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("new materializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	proj, err := col.NewRowFieldProjector([]string{"b"}, collections.RowFieldProjectorOptions{})
+	if err != nil {
+		t.Fatalf("new projector: %v", err)
+	}
+	defer func() { _ = proj.Close() }()
+
+	// (a)-(e) Stored template-v1 document verification of notNullIncVerified.
+	for _, tc := range []struct {
+		name      string
+		raw       []byte
+		ops       []compiledUpdateOp
+		proj      *collections.RowFieldProjector
+		projPaths []string
+		wantChg   bool
+		wantVer   bool
+	}{
+		{
+			name:    "delta_nonzero_verified",
+			raw:     rawValid,
+			ops:     []compiledUpdateOp{{Path: "b", Kind: updateOpInc, DeltaI64: 5, RowCol: colB}},
+			wantChg: true,
+			wantVer: true,
+		},
+		{
+			name:      "delta_nonzero_shared_proj_verified",
+			raw:       rawValid,
+			ops:       []compiledUpdateOp{{Path: "b", Kind: updateOpInc, DeltaI64: 5, RowCol: colB}},
+			proj:      proj,
+			projPaths: []string{"b"},
+			wantChg:   true,
+			wantVer:   true,
+		},
+		{
+			name:    "delta_zero_verified",
+			raw:     rawValid,
+			ops:     []compiledUpdateOp{{Path: "b", Kind: updateOpInc, DeltaI64: 0, RowCol: colB}},
+			wantChg: false,
+			wantVer: true,
+		},
+		{
+			name:    "explicit_null_nonzero_unverified",
+			raw:     rawNull,
+			ops:     []compiledUpdateOp{{Path: "b", Kind: updateOpInc, DeltaI64: 5, RowCol: colB}},
+			wantChg: false,
+			wantVer: false,
+		},
+		{
+			name:    "explicit_null_zero_unverified",
+			raw:     rawNull,
+			ops:     []compiledUpdateOp{{Path: "b", Kind: updateOpInc, DeltaI64: 0, RowCol: colB}},
+			wantChg: false,
+			wantVer: false,
+		},
+		{
+			name:    "missing_field_unverified",
+			raw:     rawMissing,
+			ops:     []compiledUpdateOp{{Path: "b", Kind: updateOpInc, DeltaI64: 5, RowCol: colB}},
+			wantChg: false,
+			wantVer: false,
+		},
+		{
+			name: "mixed_set_and_inc_null_unverified",
+			raw:  rawNull,
+			ops: []compiledUpdateOp{
+				{Path: "a", Kind: updateOpSet, Val: query.Int64Value(99), RowCol: colA},
+				{Path: "b", Kind: updateOpInc, DeltaI64: 1, RowCol: colB},
+			},
+			wantChg: true,
+			wantVer: false,
+		},
+		{
+			name:    "path_mismatch_unverified",
+			raw:     rawMismatch,
+			ops:     []compiledUpdateOp{{Path: "B", Kind: updateOpInc, DeltaI64: 1, RowCol: colB}},
+			wantChg: true,
+			wantVer: false,
+		},
+		{
+			name:    "no_inc_op_unverified",
+			raw:     rawValid,
+			ops:     []compiledUpdateOp{{Path: "a", Kind: updateOpSet, Val: query.Int64Value(42), RowCol: colA}},
+			wantChg: true,
+			wantVer: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, chg, verified, pErr := patchDocBytesForTxWithMatProjIntoCore(
+				nil, col, collections.DocumentFormatTemplateV1, tc.raw,
+				nil, false, tc.ops, mat, tc.proj, tc.projPaths, nil, false,
+			)
+			if pErr != nil {
+				t.Fatalf("patchDocBytesForTxWithMatProjIntoCore: %v", pErr)
+			}
+			if chg != tc.wantChg || verified != tc.wantVer {
+				t.Fatalf("got (chg=%v, verified=%v), want (%v, %v)", chg, verified, tc.wantChg, tc.wantVer)
+			}
+		})
+	}
+
+	// (f) Staged-JSON (col==nil && hasStagedRawJSON), staged-envelope, and generated-column paths remain unverified.
+	t.Run("staged_json_unverified", func(t *testing.T) {
+		_, _, chg, verified, pErr := patchDocBytesForTxWithMatProjIntoCore(
+			nil, nil, collections.DocumentFormatTemplateV1, nil,
+			[]byte(`{"a":10,"b":20,"id":3}`), true,
+			[]compiledUpdateOp{{Path: "b", Kind: updateOpInc, DeltaI64: 5, RowCol: colB}},
+			nil, nil, nil, nil, false,
+		)
+		if pErr != nil {
+			t.Fatalf("staged json patch: %v", pErr)
+		}
+		if !chg || verified {
+			t.Fatalf("got (chg=%v, verified=%v), want (true, false)", chg, verified)
+		}
+	})
+
+	t.Run("staged_envelope_unverified", func(t *testing.T) {
+		var enc collections.TemplateV1Encoder
+		env, eErr := enc.EncodeDocumentJSON([]byte(`{"a":10,"b":20,"id":3}`))
+		if eErr != nil {
+			t.Fatalf("encode staged envelope: %v", eErr)
+		}
+		if !collections.IsStagedTemplateV1Envelope(env) {
+			t.Fatalf("expected staged template-v1 envelope")
+		}
+		_, _, chg, verified, pErr := patchDocBytesForTxWithMatProjIntoCore(
+			nil, nil, collections.DocumentFormatTemplateV1, env,
+			nil, false,
+			[]compiledUpdateOp{{Path: "b", Kind: updateOpInc, DeltaI64: 5, RowCol: colB}},
+			nil, nil, nil, nil, false,
+		)
+		if pErr != nil {
+			t.Fatalf("staged envelope patch: %v", pErr)
+		}
+		if !chg || verified {
+			t.Fatalf("got (chg=%v, verified=%v), want (true, false)", chg, verified)
+		}
+	})
+
+	t.Run("generated_col_forces_unverified", func(t *testing.T) {
+		schemaWithGen := &collections.RowSchema{
+			Columns: []collections.RowColumnDef{
+				{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", PrimaryKey: true},
+				*colA,
+				*colB,
+				{Name: "doubled", Type: collections.RowColInt64, DeclaredType: "BIGINT", GeneratedExpr: "b * 2"},
+			},
+		}
+		_, _, _, verified, pErr := patchDocBytesWithGeneratedColsMatProjIntoCore(
+			nil, ctx, mgr, col, schemaWithGen, "nn_tpl", []byte("3"),
+			collections.DocumentFormatTemplateV1, rawValid,
+			nil, false,
+			[]compiledUpdateOp{{Path: "b", Kind: updateOpInc, DeltaI64: 5, RowCol: colB}},
+			mat, nil, nil, nil, false,
+		)
+		if pErr != nil {
+			t.Fatalf("patchDocBytesWithGeneratedColsMatProjIntoCore: %v", pErr)
+		}
+		if verified {
+			t.Fatalf("expected notNullIncVerified=false when schema has generated column")
+		}
+	})
+
+	// (d) Verify mixed Set + Inc targeting NULL returns unverified and enforces SQLSTATE 23502.
+	t.Run("mixed_set_and_inc_null_enforces_23502", func(t *testing.T) {
+		effSchema := &collections.RowSchema{
+			Columns: []collections.RowColumnDef{
+				{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", PrimaryKey: true},
+				*colA,
+				*colB,
+			},
+		}
+		ops := []compiledUpdateOp{
+			{Path: "a", Kind: updateOpSet, Val: query.Int64Value(99), RowCol: colA},
+			{Path: "b", Kind: updateOpInc, DeltaI64: 1, RowCol: colB},
+		}
+		repl, _, chg, verified, pErr := patchDocBytesForTxWithMatProjIntoCore(
+			nil, col, collections.DocumentFormatTemplateV1, rawNull,
+			nil, false, ops, mat, nil, nil, nil, false,
+		)
+		if pErr != nil || !chg {
+			t.Fatalf("patch mixed set+inc null: chg=%v err=%v", chg, pErr)
+		}
+		if verified {
+			t.Fatalf("expected notNullIncVerified=false when inc target is NULL in mixed set+inc")
+		}
+		encID1, eErr := collections.EncodeRowPrimaryKeyID(pkCol, collections.RowValue{Int64: 1})
+		if eErr != nil {
+			t.Fatalf("encode id 1: %v", eErr)
+		}
+		nt, tErr := extractSchemaTupleFromTxDoc(col, collections.DocumentFormatTemplateV1, repl, nil, false, encID1, effSchema)
+		if tErr != nil {
+			t.Fatalf("extract tuple: %v", tErr)
+		}
+		if nnErr := checkDocConstraintsNotNullOnIncOps(ops, effSchema, nt); !hasSQLState(nnErr, "23502") {
+			t.Fatalf("got err=%v, want SQLSTATE 23502", nnErr)
+		}
+	})
+
+	// (e) Verify path mismatch triggers SQLSTATE 23502 when caller validates NOT NULL on unverified inc.
+	t.Run("path_mismatch_enforces_23502", func(t *testing.T) {
+		effSchema := &collections.RowSchema{
+			Columns: []collections.RowColumnDef{
+				{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", PrimaryKey: true},
+				*colA,
+				*colB,
+			},
+		}
+		ops := []compiledUpdateOp{{Path: "B", Kind: updateOpInc, DeltaI64: 1, RowCol: colB}}
+		repl, _, chg, verified, pErr := patchDocBytesForTxWithMatProjIntoCore(
+			nil, col, collections.DocumentFormatTemplateV1, rawMismatch,
+			nil, false, ops, mat, nil, nil, nil, false,
+		)
+		if pErr != nil || !chg {
+			t.Fatalf("patch mismatch: chg=%v err=%v", chg, pErr)
+		}
+		if verified {
+			t.Fatalf("expected notNullIncVerified=false for path mismatch")
+		}
+		encID4, eErr := collections.EncodeRowPrimaryKeyID(pkCol, collections.RowValue{Int64: 4})
+		if eErr != nil {
+			t.Fatalf("encode id 4: %v", eErr)
+		}
+		nt, tErr := extractSchemaTupleFromTxDoc(col, collections.DocumentFormatTemplateV1, repl, nil, false, encID4, effSchema)
+		if tErr != nil {
+			t.Fatalf("extract tuple: %v", tErr)
+		}
+		if nnErr := checkDocConstraintsNotNullOnIncOps(ops, effSchema, nt); !hasSQLState(nnErr, "23502") {
+			t.Fatalf("got err=%v, want SQLSTATE 23502", nnErr)
+		}
+	})
+
+	// (g) End-to-end RC SQL enforcement on template-v1 preserves NOT NULL.
+	t.Run("sql_enforces_23502", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			sql     string
+			wantErr bool
+		}{
+			{"null_nonzero", "UPDATE nn_tpl SET b = b + 1 WHERE id = 1", true},
+			{"null_zero", "UPDATE nn_tpl SET b = b + 0 WHERE id = 1", true},
+			{"missing_nonzero", "UPDATE nn_tpl SET b = b + 1 WHERE id = 2", true},
+			{"missing_zero", "UPDATE nn_tpl SET b = b + 0 WHERE id = 2", true},
+			{"multi_col_b_null", "UPDATE nn_tpl SET a = a + 1, b = b + 1 WHERE id = 1", true},
+			{"from_values_null", "UPDATE nn_tpl SET a = a + v.d, b = b + v.d FROM (VALUES (1, 1)) AS v(id, d) WHERE nn_tpl.id = v.id", true},
+			{"from_values_missing", "UPDATE nn_tpl SET b = b + v.d FROM (VALUES (2, 1)) AS v(id, d) WHERE nn_tpl.id = v.id", true},
+			{"path_mismatch_row_missing_lower", "UPDATE nn_tpl SET b = b + 1 WHERE id = 4", true},
+			{"valid_nonzero", "UPDATE nn_tpl SET a = a + 5, b = b + 7 WHERE id = 3", false},
+			{"valid_zero", "UPDATE nn_tpl SET b = b + 0 WHERE id = 3", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tx, err := sqlDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+				if err != nil {
+					t.Fatalf("begin: %v", err)
+				}
+				_, err = tx.ExecContext(ctx, tc.sql)
+				if err == nil {
+					err = tx.Commit()
+				} else {
+					_ = tx.Rollback()
+				}
+				if tc.wantErr {
+					if !hasSQLState(err, "23502") {
+						t.Fatalf("got err=%v, want SQLSTATE 23502", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			})
+		}
+
+		var a3, b3 int64
+		if err := sqlDB.QueryRowContext(ctx, "SELECT a, b FROM nn_tpl WHERE id = 3").Scan(&a3, &b3); err != nil {
+			t.Fatalf("select row 3: %v", err)
+		}
+		if a3 != 15 || b3 != 27 {
+			t.Fatalf("row 3=(%d, %d), want (15, 27)", a3, b3)
+		}
+	})
+}

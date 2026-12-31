@@ -1332,6 +1332,34 @@ type qrdCollectionSchema struct {
 	hasTypedStorage   bool
 }
 
+const qrdSchemaCacheSize = 128 // must be power of 2
+
+type qrdSchemaCacheEntry struct {
+	metaPtr *collections.CollectionMeta
+	schema  qrdCollectionSchema
+	ok      bool
+}
+
+var qrdSchemaCacheTable [qrdSchemaCacheSize]atomic.Pointer[qrdSchemaCacheEntry]
+
+func inspectQRDCollectionSchemaCached(metaPtr *collections.CollectionMeta) (qrdCollectionSchema, bool) {
+	if metaPtr == nil {
+		return qrdCollectionSchema{}, false
+	}
+	h := uint64(uintptr(unsafe.Pointer(metaPtr))) * 0x9e3779b97f4a7c15
+	slot := int((h ^ (h >> 16)) & (qrdSchemaCacheSize - 1))
+	if entry := qrdSchemaCacheTable[slot].Load(); entry != nil && entry.metaPtr == metaPtr {
+		return entry.schema, entry.ok
+	}
+	schema, ok := inspectQRDCollectionSchema(*metaPtr)
+	qrdSchemaCacheTable[slot].Store(&qrdSchemaCacheEntry{
+		metaPtr: metaPtr,
+		schema:  schema,
+		ok:      ok,
+	})
+	return schema, ok
+}
+
 func inspectQRDCollectionSchema(meta collections.CollectionMeta) (qrdCollectionSchema, bool) {
 	var schema qrdCollectionSchema
 	schema.byPath = make(map[string]qrdColumnInfo)
@@ -1513,7 +1541,7 @@ func matchQueryReadySQLPlan(
 		return nil, qrdCollectionSchema{}, false
 	}
 
-	schema, ok := inspectQRDCollectionSchema(col.Meta())
+	schema, ok := inspectQRDCollectionSchemaCached(col.CachedMeta())
 	if !ok {
 		return nil, qrdCollectionSchema{}, false
 	}
@@ -2785,8 +2813,14 @@ func tryStreamQueryReadySQL(
 	if qrdShouldSkipColdWideQRBG(plan, schema, col, colHandle) {
 		return nil, false, nil
 	}
-	if validateCols != nil && !validateCols(plan.outCols, col.Meta().Options.RowSchema) {
-		return nil, false, nil
+	if validateCols != nil {
+		var rs *collections.RowSchema
+		if mp := col.CachedMeta(); mp != nil {
+			rs = cloneRowSchema(mp.Options.RowSchema)
+		}
+		if !validateCols(append([]string(nil), plan.outCols...), rs) {
+			return nil, false, nil
+		}
 	}
 	maxMem := effectiveMaxMemBytesFromCtx(ctx, qopts.MaxMemoryBytes)
 	execRes, handled, err := executeQueryReadySQLPlan(ctx, col, colHandle, plan, schema, maxMem)

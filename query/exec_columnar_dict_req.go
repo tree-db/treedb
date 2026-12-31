@@ -104,31 +104,50 @@ func buildColumnarDictRequirements(
 	levels []dictReqLevel,
 	semantics NullSemantics,
 ) map[string]collections.ProjectedDictRequirement {
-	if semantics != NullSemanticsSQL || len(scanCols) == 0 || len(levels) != len(scanCols) {
-		return nil
-	}
-	hasLight := false
-	for _, lvl := range levels {
-		if lvl == dictReqEmptyOnly || lvl == dictReqLengthsOnly {
-			hasLight = true
-			break
-		}
-	}
-	if !hasLight {
+	if semantics != NullSemanticsSQL || len(scanCols) == 0 || len(levels) != len(scanCols) || !hasLightDictReqLevel(levels) {
 		return nil
 	}
 	layout, err := collections.ResolveTypedStorageLayout(meta)
 	if err != nil || !layout.Enabled {
 		return nil
 	}
-	fieldByName := make(map[string]collections.TypedStorageField, len(layout.Fields)*2)
-	for _, f := range layout.Fields {
-		if f.Name != "" {
-			fieldByName[f.Name] = f
+	return buildColumnarDictRequirementsFromLayout(collections.NewCachedTypedStorageLayoutForRead(layout), scanFields, scanCols, levels)
+}
+
+func buildColumnarDictRequirementsForCollection(
+	col *collections.Collection,
+	scanFields []string,
+	scanCols []string,
+	levels []dictReqLevel,
+	semantics NullSemantics,
+) map[string]collections.ProjectedDictRequirement {
+	if col == nil || semantics != NullSemanticsSQL || len(scanCols) == 0 || len(levels) != len(scanCols) || !hasLightDictReqLevel(levels) {
+		return nil
+	}
+	cachedLayout, err := col.CachedTypedStorageLayout()
+	if err != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled {
+		return nil
+	}
+	return buildColumnarDictRequirementsFromLayout(cachedLayout, scanFields, scanCols, levels)
+}
+
+func hasLightDictReqLevel(levels []dictReqLevel) bool {
+	for _, lvl := range levels {
+		if lvl == dictReqEmptyOnly || lvl == dictReqLengthsOnly {
+			return true
 		}
-		if f.Path != "" {
-			fieldByName[f.Path] = f
-		}
+	}
+	return false
+}
+
+func buildColumnarDictRequirementsFromLayout(
+	cachedLayout *collections.CachedTypedStorageLayout,
+	scanFields []string,
+	scanCols []string,
+	levels []dictReqLevel,
+) map[string]collections.ProjectedDictRequirement {
+	if cachedLayout == nil || !cachedLayout.Layout.Enabled {
+		return nil
 	}
 	mergedByCanon := make(map[string]dictReqLevel, len(scanCols))
 	scanNamesByCanon := make(map[string]string, len(scanCols))
@@ -137,9 +156,9 @@ func buildColumnarDictRequirements(
 			continue
 		}
 		colName := scanCols[slot]
-		f, ok := fieldByName[colName]
+		f, ok := cachedLayout.FieldByNameOrPath(colName)
 		if !ok && slot < len(scanFields) {
-			f, ok = fieldByName[scanFields[slot]]
+			f, ok = cachedLayout.FieldByNameOrPath(scanFields[slot])
 		}
 		if !ok || f.ValueType != collections.ColumnStoreValueString || !f.Dictionary {
 			continue
@@ -203,7 +222,7 @@ func (cp *CompiledPlan) computeGroupByDictRequirements(
 		allowLen := allowLenAggs && (a.op == AggCount || a.op == AggSum || a.op == AggAvg || a.op == AggMin || a.op == AggMax)
 		collectExprDictReq(a.expr, levels, allowLen)
 	}
-	return buildColumnarDictRequirements(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, levels, cp.opts.NullSemantics)
+	return buildColumnarDictRequirementsForCollection(cp.col, cp.projectedFields, cp.columnarFields, levels, cp.opts.NullSemantics)
 }
 
 // computeRowScanDictRequirements derives tight DictRequirements for row-scan
@@ -246,7 +265,7 @@ func (cp *CompiledPlan) computeRowScanDictRequirements(
 	for _, ob := range orderBy {
 		collectExprDictReq(ob.expr, levels, false)
 	}
-	return buildColumnarDictRequirements(cp.col.MetaView(), scanFields, scanCols, levels, cp.opts.NullSemantics)
+	return buildColumnarDictRequirementsForCollection(cp.col, scanFields, scanCols, levels, cp.opts.NullSemantics)
 }
 
 // dictEvalPlanSupportsLengthsOnly reports whether accumulateColumnarDictEvalPart
@@ -254,31 +273,22 @@ func (cp *CompiledPlan) computeRowScanDictRequirements(
 // dictionary/int64 typed slices (so requesting ProjectedDictLengthsOnly will
 // never fall back to row materialization after scanning a batch).
 func (cp *CompiledPlan) dictEvalPlanSupportsLengthsOnly(plan columnarDictEvalPlan) bool {
-	if !plan.hasLenAgg || cp.opts.NullSemantics != NullSemanticsSQL {
+	if !plan.hasLenAgg || cp.opts.NullSemantics != NullSemanticsSQL || cp.col == nil {
 		return false
 	}
-	layout, err := collections.ResolveTypedStorageLayout(cp.col.MetaView())
-	if err != nil || !layout.Enabled {
+	cachedLayout, err := cp.col.CachedTypedStorageLayout()
+	if err != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled {
 		return false
-	}
-	fieldByName := make(map[string]collections.TypedStorageField, len(layout.Fields)*2)
-	for _, f := range layout.Fields {
-		if f.Name != "" {
-			fieldByName[f.Name] = f
-		}
-		if f.Path != "" {
-			fieldByName[f.Path] = f
-		}
 	}
 	resolveSlot := func(slot int) (collections.TypedStorageField, bool) {
 		if slot < 0 || slot >= len(cp.columnarFields) {
 			return collections.TypedStorageField{}, false
 		}
-		if f, ok := fieldByName[cp.columnarFields[slot]]; ok {
+		if f, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot]); ok {
 			return f, true
 		}
 		if slot < len(cp.projectedFields) {
-			if f, ok := fieldByName[cp.projectedFields[slot]]; ok {
+			if f, ok := cachedLayout.FieldByNameOrPath(cp.projectedFields[slot]); ok {
 				return f, true
 			}
 		}

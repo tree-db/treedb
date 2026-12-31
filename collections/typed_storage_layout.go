@@ -765,3 +765,170 @@ func (l TypedStorageLayout) FieldOwnerDebugRows() []string {
 	sort.Strings(rows)
 	return rows
 }
+
+// CachedTypedStorageLayout is an immutable, pre-indexed read-only view of a
+// resolved TypedStorageLayout. Callers MUST NOT mutate Layout or any slices
+// reachable from it.
+type CachedTypedStorageLayout struct {
+	Layout TypedStorageLayout
+
+	fieldIdxByPath           map[string]int
+	ambiguousPath            map[string]bool
+	fieldIdxByPathThenName   map[string]int
+	fieldIdxByNameThenPath   map[string]int
+	colPartIdxByPathThenName map[string]int
+	aliasConflict            []bool
+}
+
+// NewCachedTypedStorageLayoutForRead wraps an already-resolved layout in an
+// immutable pre-indexed lookup view. Callers MUST NOT mutate layout after
+// passing it to this constructor.
+func NewCachedTypedStorageLayoutForRead(layout TypedStorageLayout) *CachedTypedStorageLayout {
+	return newCachedTypedStorageLayout(layout)
+}
+
+func newCachedTypedStorageLayout(layout TypedStorageLayout) *CachedTypedStorageLayout {
+	n := len(layout.Fields)
+	cached := &CachedTypedStorageLayout{
+		Layout: layout,
+	}
+	if n == 0 {
+		return cached
+	}
+	cached.fieldIdxByPath = make(map[string]int, n)
+	cached.fieldIdxByPathThenName = make(map[string]int, n*2)
+	cached.fieldIdxByNameThenPath = make(map[string]int, n*2)
+	cached.colPartIdxByPathThenName = make(map[string]int, n*2)
+	seenAlias := make(map[string]int, n*2)
+
+	for i, f := range layout.Fields {
+		key := f.Path
+		if key == "" {
+			key = f.Name
+		}
+		if key != "" {
+			if _, exists := cached.fieldIdxByPath[key]; exists {
+				if cached.ambiguousPath == nil {
+					cached.ambiguousPath = make(map[string]bool)
+				}
+				cached.ambiguousPath[key] = true
+			} else {
+				cached.fieldIdxByPath[key] = i
+			}
+		}
+		if f.Path != "" {
+			cached.fieldIdxByPathThenName[f.Path] = i
+			seenAlias[f.Path]++
+		}
+		if f.Name != "" {
+			cached.fieldIdxByPathThenName[f.Name] = i
+			cached.fieldIdxByNameThenPath[f.Name] = i
+			if f.Name != f.Path {
+				seenAlias[f.Name]++
+			}
+		}
+		if f.Path != "" {
+			cached.fieldIdxByNameThenPath[f.Path] = i
+		}
+		if f.Owner == TypedStorageOwnerColumnPart {
+			if f.Path != "" {
+				cached.colPartIdxByPathThenName[f.Path] = i
+			}
+			if f.Name != "" {
+				cached.colPartIdxByPathThenName[f.Name] = i
+			}
+		}
+	}
+
+	// Precompute aliasConflict in O(N) so columnar field resolution avoids an
+	// O(N^2) pairwise scan across all fields on every query.
+	for i, f := range layout.Fields {
+		key := f.Path
+		if key == "" {
+			key = f.Name
+		}
+		name := f.Name
+		if name == "" {
+			name = f.Path
+		}
+		if (key != "" && seenAlias[key] > 1) || (name != "" && seenAlias[name] > 1) {
+			if cached.aliasConflict == nil {
+				cached.aliasConflict = make([]bool, n)
+			}
+			cached.aliasConflict[i] = true
+		}
+	}
+	return cached
+}
+
+// FieldByPath looks up a field by Path (with Name fallback for fields whose
+// Path is empty).
+func (c *CachedTypedStorageLayout) FieldByPath(path string) (TypedStorageField, bool) {
+	if c == nil || len(c.fieldIdxByPath) == 0 {
+		return TypedStorageField{}, false
+	}
+	idx, ok := c.fieldIdxByPath[path]
+	if !ok {
+		return TypedStorageField{}, false
+	}
+	return c.Layout.Fields[idx], true
+}
+
+// FieldByPathUnique looks up a field by Path (with Name fallback) and rejects
+// ambiguous paths or fields whose canonical Name/Path collides with any other
+// field's Name or Path.
+func (c *CachedTypedStorageLayout) FieldByPathUnique(path string) (TypedStorageField, bool) {
+	if c == nil || len(c.fieldIdxByPath) == 0 {
+		return TypedStorageField{}, false
+	}
+	if c.ambiguousPath[path] {
+		return TypedStorageField{}, false
+	}
+	idx, ok := c.fieldIdxByPath[path]
+	if !ok {
+		return TypedStorageField{}, false
+	}
+	if len(c.aliasConflict) > idx && c.aliasConflict[idx] {
+		return TypedStorageField{}, false
+	}
+	return c.Layout.Fields[idx], true
+}
+
+// FieldByPathOrName looks up a field by either Path or Name (with Name taking
+// precedence when distinct from Path on the same field).
+func (c *CachedTypedStorageLayout) FieldByPathOrName(key string) (TypedStorageField, bool) {
+	if c == nil || len(c.fieldIdxByPathThenName) == 0 {
+		return TypedStorageField{}, false
+	}
+	idx, ok := c.fieldIdxByPathThenName[key]
+	if !ok {
+		return TypedStorageField{}, false
+	}
+	return c.Layout.Fields[idx], true
+}
+
+// FieldByNameOrPath looks up a field by either Name or Path (with Path taking
+// precedence when distinct from Name on the same field).
+func (c *CachedTypedStorageLayout) FieldByNameOrPath(key string) (TypedStorageField, bool) {
+	if c == nil || len(c.fieldIdxByNameThenPath) == 0 {
+		return TypedStorageField{}, false
+	}
+	idx, ok := c.fieldIdxByNameThenPath[key]
+	if !ok {
+		return TypedStorageField{}, false
+	}
+	return c.Layout.Fields[idx], true
+}
+
+// ColumnPartFieldByPathOrName looks up a typed_column_part-owned field by
+// either Path or Name, ignoring fields with other authoritative owners.
+func (c *CachedTypedStorageLayout) ColumnPartFieldByPathOrName(key string) (TypedStorageField, bool) {
+	if c == nil || len(c.colPartIdxByPathThenName) == 0 {
+		return TypedStorageField{}, false
+	}
+	idx, ok := c.colPartIdxByPathThenName[key]
+	if !ok {
+		return TypedStorageField{}, false
+	}
+	return c.Layout.Fields[idx], true
+}

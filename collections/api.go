@@ -565,6 +565,13 @@ type CollectionManager struct {
 	changeStreams            *changeStreamHub
 	changeStreamShared       atomic.Pointer[sharedChangeStreamState]
 	changeStreamOwner        atomic.Uint64
+	cachedLayoutsMu          sync.Mutex
+	cachedLayouts            atomic.Pointer[map[string]*cachedTypedStorageLayoutEntry]
+}
+
+type cachedTypedStorageLayoutEntry struct {
+	metaPtr *CollectionMeta
+	layout  *CachedTypedStorageLayout
 }
 
 type collectionManagerOptions struct {
@@ -596,6 +603,7 @@ type Collection struct {
 	privateStagingLease                  *PrivateStagingLease
 	commandWALReplay                     bool
 	meta                                 atomic.Pointer[CollectionMeta]
+	cachedLayout                         atomic.Pointer[cachedTypedStorageLayoutEntry]
 	catalogMu                            sync.RWMutex
 	catalogCommitSeq                     uint64
 	catalogSystemRoot                    uint64
@@ -3628,6 +3636,9 @@ func (m *CollectionManager) closeManagerOwned() error {
 	m.bgCompactionMu.Unlock()
 	columnarFlushErr := m.flushAllColumnarBuffersForClose()
 	m.closing.Store(true)
+	m.cachedLayoutsMu.Lock()
+	m.cachedLayouts.Store(nil)
+	m.cachedLayoutsMu.Unlock()
 	m.closeTxnRowLocks()
 	txnManagerRebaseCounters.Delete(m)
 	if m.nativeJSON != nil && m.nativeJSON.db != nil {
@@ -7136,6 +7147,8 @@ var emptyCollectionMeta CollectionMeta
 func collectionMetaSameShallow(a, b CollectionMeta) bool {
 	return a.Name == b.Name &&
 		a.Options == b.Options &&
+		a.PrivateStaging == b.PrivateStaging &&
+		a.RequiresRLS == b.RequiresRLS &&
 		len(a.Indexes) == len(b.Indexes) && unsafe.SliceData(a.Indexes) == unsafe.SliceData(b.Indexes) &&
 		len(a.VectorIndexes) == len(b.VectorIndexes) && unsafe.SliceData(a.VectorIndexes) == unsafe.SliceData(b.VectorIndexes) &&
 		len(a.TextIndexes) == len(b.TextIndexes) && unsafe.SliceData(a.TextIndexes) == unsafe.SliceData(b.TextIndexes)
@@ -7240,12 +7253,155 @@ func (c *Collection) CachedMeta() *CollectionMeta {
 		return nil
 	}
 	if c.nativeJSON != nil {
+		if c.privateStagingLease != nil {
+			copied := c.nativeMetaCopy()
+			return &copied
+		}
 		if meta, ok := c.nativeJSON.cachedMeta(c.collectionName()); ok {
 			return meta
 		}
 		return c.loadMetaPtr()
 	}
 	return c.loadMetaPtr()
+}
+
+// CachedTypedStorageLayout returns an immutable, pre-indexed read-only view of
+// the collection's resolved TypedStorageLayout without cloning CollectionMeta
+// or rebuilding field lookup maps on steady-state reads. Automatically
+// invalidated whenever the underlying immutable CollectionMeta snapshot is
+// replaced by DDL or schema updates. Callers MUST NOT mutate the returned
+// layout or any slice reachable from it.
+func (c *Collection) CachedTypedStorageLayout() (*CachedTypedStorageLayout, error) {
+	if c == nil {
+		return nil, errCollectionNil
+	}
+	if c.nativeJSON != nil && c.privateStagingLease != nil {
+		resolved, err := ResolveTypedStorageLayout(c.nativeMetaCopy())
+		if err != nil {
+			return nil, err
+		}
+		return newCachedTypedStorageLayout(resolved), nil
+	}
+	return c.CachedTypedStorageLayoutForMeta(c.CachedMeta())
+}
+
+// CachedTypedStorageLayoutForMeta returns an immutable, pre-indexed read-only
+// view of the resolved TypedStorageLayout for the exact CollectionMeta snapshot
+// referenced by meta. Reuses cached layouts only when they belong to that exact
+// snapshot pointer so callers performing multi-step planning never mix metadata
+// generations across concurrent DDL.
+func (c *Collection) CachedTypedStorageLayoutForMeta(meta *CollectionMeta) (*CachedTypedStorageLayout, error) {
+	if c == nil || meta == nil {
+		return nil, errCollectionNil
+	}
+	if c.nativeJSON != nil && c.privateStagingLease != nil {
+		resolved, err := ResolveTypedStorageLayout(*meta)
+		if err != nil {
+			return nil, err
+		}
+		return newCachedTypedStorageLayout(resolved), nil
+	}
+	if entry := c.cachedLayout.Load(); entry != nil && entry.metaPtr == meta {
+		return entry.layout, nil
+	}
+	if c.manager != nil {
+		if mgrCached, ok := c.manager.cachedTypedStorageLayoutForMeta(c.collectionName(), meta); ok && mgrCached != nil {
+			if c.CachedMeta() == meta {
+				c.cachedLayout.Store(&cachedTypedStorageLayoutEntry{
+					metaPtr: meta,
+					layout:  mgrCached,
+				})
+			}
+			return mgrCached, nil
+		}
+	}
+	resolved, err := ResolveTypedStorageLayout(*meta)
+	if err != nil {
+		return nil, err
+	}
+	cached := newCachedTypedStorageLayout(resolved)
+	if c.CachedMeta() == meta {
+		c.cachedLayout.Store(&cachedTypedStorageLayoutEntry{
+			metaPtr: meta,
+			layout:  cached,
+		})
+		if c.manager != nil {
+			c.manager.storeCachedTypedStorageLayout(c.collectionName(), meta, cached)
+		}
+	}
+	return cached, nil
+}
+
+const maxCollectionManagerCachedLayouts = 1024
+
+func (m *CollectionManager) cachedTypedStorageLayoutForMeta(name string, meta *CollectionMeta) (*CachedTypedStorageLayout, bool) {
+	if m == nil || m.isClosing() || name == "" || meta == nil {
+		return nil, false
+	}
+	if meta.PrivateStaging || m.isPrivateStagingCollection(name) {
+		return nil, false
+	}
+	if snap := m.cachedLayouts.Load(); snap != nil {
+		if entry := (*snap)[name]; entry != nil && entry.metaPtr == meta {
+			return entry.layout, true
+		}
+	}
+	return nil, false
+}
+
+func (m *CollectionManager) storeCachedTypedStorageLayout(name string, meta *CollectionMeta, cached *CachedTypedStorageLayout) {
+	if m == nil || m.isClosing() || name == "" || meta == nil || cached == nil {
+		return
+	}
+	if meta.PrivateStaging || m.isPrivateStagingCollection(name) {
+		return
+	}
+	entry := &cachedTypedStorageLayoutEntry{
+		metaPtr: meta,
+		layout:  cached,
+	}
+	m.cachedLayoutsMu.Lock()
+	if !m.isClosing() {
+		cur := m.cachedLayouts.Load()
+		var next map[string]*cachedTypedStorageLayoutEntry
+		if cur == nil || len(*cur) >= maxCollectionManagerCachedLayouts {
+			next = make(map[string]*cachedTypedStorageLayoutEntry, 16)
+		} else {
+			next = make(map[string]*cachedTypedStorageLayoutEntry, len(*cur)+1)
+			for k, v := range *cur {
+				next[k] = v
+			}
+		}
+		next[name] = entry
+		m.cachedLayouts.Store(&next)
+	}
+	m.cachedLayoutsMu.Unlock()
+}
+
+// CachedTypedStorageLayout returns an immutable, pre-indexed read-only view of
+// the named collection's resolved TypedStorageLayout without opening a
+// *Collection handle or cloning CollectionMeta on steady-state reads.
+// Callers MUST NOT mutate the returned layout or any slice reachable from it.
+func (m *CollectionManager) CachedTypedStorageLayout(name string) (*CachedTypedStorageLayout, bool) {
+	if m == nil || m.isClosing() || name == "" {
+		return nil, false
+	}
+	meta, ok := m.CachedMeta(name)
+	if !ok || meta == nil {
+		return nil, false
+	}
+	if snap := m.cachedLayouts.Load(); snap != nil {
+		if entry := (*snap)[name]; entry != nil && entry.metaPtr == meta {
+			return entry.layout, true
+		}
+	}
+	resolved, err := ResolveTypedStorageLayout(*meta)
+	if err != nil {
+		return nil, false
+	}
+	cached := newCachedTypedStorageLayout(resolved)
+	m.storeCachedTypedStorageLayout(name, meta, cached)
+	return cached, true
 }
 
 // Native handles have no mutable catalog facade. Both metadata APIs return an

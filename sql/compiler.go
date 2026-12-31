@@ -128,12 +128,16 @@ func compileSelectWithContext(
 	}
 	opts.Params = qParams
 
+	var meta collections.CollectionMeta
+	if mp := col.CachedMeta(); mp != nil {
+		meta = *mp
+	}
 	c := &selectCompiler{
 		col:           col,
 		catalogCtx:    ctx,
 		databaseName:  databaseName,
 		sessionLookup: SessionParamLookupFromContext(ctx),
-		meta:          col.Meta(),
+		meta:          meta,
 		stmt:          stmt,
 		params:        params,
 		primaryTable:  stmt.From.Name,
@@ -149,7 +153,9 @@ func compileSelectWithContext(
 		c.joinAlias = stmt.Join.Alias
 		if resolver != nil && stmt.Join.Table != "" {
 			if jcol, jerr := resolver.OpenCollection(stmt.Join.Table); jerr == nil && jcol != nil {
-				c.joinSchema = jcol.Meta().Options.RowSchema
+				if jmeta := jcol.CachedMeta(); jmeta != nil {
+					c.joinSchema = jmeta.Options.RowSchema
+				}
 				c.joinDocFormat = jcol.StorageLayoutSummary().DocumentFormat
 			}
 		}

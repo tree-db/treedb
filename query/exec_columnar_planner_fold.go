@@ -286,19 +286,9 @@ func (cp *CompiledPlan) canonicalTypedColumnarSlots() map[int]bool {
 	if cp.col == nil || len(cp.projectedFields) == 0 || len(cp.columnarFields) == 0 {
 		return nil
 	}
-	layout, err := collections.ResolveTypedStorageLayout(cp.col.Meta())
-	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
+	cachedLayout, err := cp.col.CachedTypedStorageLayout()
+	if err != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled || len(cachedLayout.Layout.Fields) == 0 {
 		return nil
-	}
-	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
-	for _, f := range layout.Fields {
-		key := f.Path
-		if key == "" {
-			key = f.Name
-		}
-		if key != "" {
-			fieldByPath[key] = f
-		}
 	}
 	n := len(cp.projectedFields)
 	if len(cp.columnarFields) < n {
@@ -306,7 +296,7 @@ func (cp *CompiledPlan) canonicalTypedColumnarSlots() map[int]bool {
 	}
 	out := make(map[int]bool, n)
 	for slot := 0; slot < n; slot++ {
-		f, ok := fieldByPath[cp.projectedFields[slot]]
+		f, ok := cachedLayout.FieldByPath(cp.projectedFields[slot])
 		if !ok || f.Owner != collections.TypedStorageOwnerColumnPart {
 			continue
 		}

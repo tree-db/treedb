@@ -516,6 +516,42 @@ func exprHasIndexedNonPKConjunct(e *query.Expr, leadingFields map[string]struct{
 //   - ORDER BY pk [ASC|DESC]: when pushdown activates on a non-grouped query
 //     with a single ORDER BY key matching pk, rewrites the ORDER BY key to _id
 //     so RoutePrimaryKeyRange satisfies ordering directly with zero sort.
+const maxPKInPushdownLen = 65536
+
+func isPKInConjunctEligible(e *query.Expr, pkCol collections.RowColumnDef, buf *[16]byte) bool {
+	if e == nil || e.Kind != query.ExprInList || e.Negated || e.MatchArrayElem {
+		return false
+	}
+	if e.Child == nil || e.Child.Kind != query.ExprFieldRef || e.Child.Path != pkCol.Name {
+		return false
+	}
+	if len(e.List) <= 1 || len(e.List) > maxPKInPushdownLen {
+		return false
+	}
+	for _, v := range e.List {
+		if _, ok := encodePKQueryValueForPushdownInto(pkCol, v, buf); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func rewritePKInConjunct(e *query.Expr, pkCol collections.RowColumnDef, buf *[16]byte) (*query.Expr, bool) {
+	if !isPKInConjunctEligible(e, pkCol, buf) {
+		return nil, false
+	}
+	encoded := make([]query.Value, len(e.List))
+	for i, v := range e.List {
+		enc, _ := encodePKQueryValueForPushdownInto(pkCol, v, buf)
+		encoded[i] = query.StringValue(string(enc))
+	}
+	return &query.Expr{
+		Kind:  query.ExprInList,
+		Child: query.Field("_id"),
+		List:  encoded,
+	}, true
+}
+
 func rewritePlanPrimaryKeyPredicates(plan *query.QueryPlan, meta collections.CollectionMeta, params []query.Value) {
 	if plan == nil || plan.Filter == nil {
 		return
@@ -528,7 +564,7 @@ func rewritePlanPrimaryKeyPredicates(plan *query.QueryPlan, meta collections.Col
 		return
 	}
 
-	var hasPKEq, hasPKRange bool
+	var hasPKEq, hasPKIn, hasPKRange bool
 	var pkBuf [16]byte
 	var inspect func(e *query.Expr)
 	inspect = func(e *query.Expr) {
@@ -546,14 +582,18 @@ func rewritePlanPrimaryKeyPredicates(plan *query.QueryPlan, meta collections.Col
 			} else {
 				hasPKRange = true
 			}
+			return
+		}
+		if isPKInConjunctEligible(e, pkCol, &pkBuf) {
+			hasPKIn = true
 		}
 	}
 	inspect(plan.Filter)
 
-	if !hasPKEq && !hasPKRange {
+	if !hasPKEq && !hasPKIn && !hasPKRange {
 		return
 	}
-	if !hasPKEq {
+	if !hasPKEq && !hasPKIn {
 		leadingFields := collectLeadingIndexFields(meta, pkCol.Name)
 		if exprHasIndexedNonPKConjunct(plan.Filter, leadingFields, params) {
 			return
@@ -580,6 +620,9 @@ func rewritePlanPrimaryKeyPredicates(plan *query.QueryPlan, meta collections.Col
 				Left:  query.Field("_id"),
 				Right: query.Lit(query.StringValue(string(enc))),
 			}
+		}
+		if rewritten, matched := rewritePKInConjunct(e, pkCol, &pkBuf); matched {
+			return rewritten
 		}
 		return e
 	}

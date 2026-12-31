@@ -1111,7 +1111,7 @@ func columnarZoneOrderFieldKind(meta collections.CollectionMeta, projectedFields
 		if key == "" {
 			key = f.Name
 		}
-		if (fieldPath != "" && key == fieldPath) || f.Name == colName {
+		if (fieldPath != "" && (key == fieldPath || f.Name == fieldPath)) || f.Name == colName || (f.Path != "" && f.Path == colName) {
 			if collections.ColumnarZoneOrderSupportsField(f) {
 				return true, f.ValueType == collections.ColumnStoreValueString
 			}
@@ -1189,7 +1189,7 @@ func isColumnarStringField(meta collections.CollectionMeta, projectedFields, col
 		if key == "" {
 			key = f.Name
 		}
-		if (fieldPath != "" && key == fieldPath) || f.Name == colName {
+		if (fieldPath != "" && (key == fieldPath || f.Name == fieldPath)) || f.Name == colName || (f.Path != "" && f.Path == colName) {
 			return f.ValueType == collections.ColumnStoreValueString
 		}
 	}

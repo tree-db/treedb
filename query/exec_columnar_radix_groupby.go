@@ -216,25 +216,18 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 		return nil, false
 	}
 
-	layout, err := collections.ResolveTypedStorageLayout(cp.col.Meta())
-	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
+	cachedLayout, err := cp.col.CachedTypedStorageLayout()
+	if err != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled || len(cachedLayout.Layout.Fields) == 0 {
 		return nil, false
-	}
-	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
-	for _, f := range layout.Fields {
-		key := f.Path
-		if key == "" {
-			key = f.Name
-		}
-		if key != "" {
-			fieldByPath[key] = f
-		}
 	}
 	nCols := len(cp.columnarFields)
 	colTypes := make([]collections.ColumnStoreValueType, nCols)
 	colValid := make([]bool, nCols)
 	for slot := 0; slot < nCols; slot++ {
-		f, ok := fieldByPath[cp.columnarFields[slot]]
+		f, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
+		if !ok && slot < len(cp.projectedFields) {
+			f, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+		}
 		if ok && f.Owner == collections.TypedStorageOwnerColumnPart {
 			colTypes[slot] = f.ValueType
 			colValid[slot] = true
@@ -3079,20 +3072,24 @@ type radixPhase1Worker struct {
 	lastDictRefID    uint32
 	l1StageWords     []uint64
 	l1StageMem       int64
-	// Worker-local part-scoped dictionary count accumulator (used when
-	// dictPreAggStr runs with PreFilterGranule across multiple granules of the
-	// same part so intra-part parallelism can use all cores while emitting
-	// each distinct dictionary code at most once per worker/part).
-	partDictGen     uint64
-	partDictPartID  uint64
-	partDictLen     int
-	partDictActive  bool
-	partDictDense   bool
-	partDictCurGen  uint32
-	partDictNullCnt int64
-	partDictSlice   collections.ProjectedColumnSlice
-	partDictShift   uint
-	partDictLimit   int
+	// Worker-local part-scoped dictionary accumulator (used when dictPreAggStr
+	// or dictPreAggStrAggs runs with PreFilterGranule across multiple granules
+	// of the same part so intra-part parallelism can use all cores while
+	// emitting each distinct dictionary code at most once per worker/part).
+	partDictGen          uint64
+	partDictPartID       uint64
+	partDictLen          int
+	partDictActive       bool
+	partDictDense        bool
+	partDictCurGen       uint32
+	partDictNullCnt      int64
+	partDictNullSeen     bool
+	partDictNullAggStack [8]radixAggState
+	partDictNullAggs     []radixAggState
+	partDictPlan         *radixGroupByPlan
+	partDictSlice        collections.ProjectedColumnSlice
+	partDictShift        uint
+	partDictLimit        int
 
 	workerID            int
 	creditStore         *radixSpillStore
@@ -3751,7 +3748,7 @@ func (w *radixPhase1Worker) accumulatePartDictPreAggChunk(
 	if !filtered && (batch == nil || batch.Rows == 0) {
 		return true, nil
 	}
-	if batch == nil || batch.PartID == 0 || !plan.dictPreAggStr {
+	if batch == nil || batch.PartID == 0 || (!plan.dictPreAggStr && !plan.dictPreAggStrAggs) {
 		if w.partDictActive {
 			if err := w.flushPartDictPreAgg(ctx, cp, store); err != nil {
 				return false, err
@@ -3783,6 +3780,77 @@ func (w *radixPhase1Worker) accumulatePartDictPreAggChunk(
 		w.partDictPartID == batch.PartID &&
 		w.partDictLen == dictLen &&
 		radixDictSliceSameBacking(&w.partDictSlice, sc)
+	if plan.dictPreAggStrAggs {
+		numAggs := len(plan.aggs)
+		if !samePart {
+			if w.partDictActive {
+				if err := w.flushPartDictPreAgg(ctx, cp, store); err != nil {
+					return false, err
+				}
+			}
+			curGen, _, active := w.prepareDictAggsBuffers(dictLen, numAggs, perWorkerPreAggBudget)
+			w.partDictCurGen = curGen
+			w.dictActive = active
+			w.partDictDense = false
+			w.partDictActive = true
+			w.partDictPlan = plan
+			w.partDictGen = batch.Generation
+			w.partDictPartID = batch.PartID
+			w.partDictLen = dictLen
+			w.partDictNullSeen = false
+			if numAggs <= len(w.partDictNullAggStack) {
+				w.partDictNullAggs = w.partDictNullAggStack[:numAggs]
+			} else if cap(w.partDictNullAggs) >= numAggs {
+				w.partDictNullAggs = w.partDictNullAggs[:numAggs]
+			} else {
+				w.partDictNullAggs = make([]radixAggState, numAggs)
+			}
+			clear(w.partDictNullAggs)
+			// Retain ONLY the immutable part-owned dictionary metadata (never
+			// per-granule DictCodes/Valid/Missing or mutable colScratch slices).
+			w.partDictSlice = collections.ProjectedColumnSlice{
+				DictArena:     sc.DictArena,
+				DictOffsets:   sc.DictOffsets,
+				DictHashes:    sc.DictHashes,
+				DictImmutable: sc.DictImmutable,
+				DictAllASCII:  sc.DictAllASCII,
+				DictValidUTF8: sc.DictValidUTF8,
+				DictSorted:    sc.DictSorted,
+			}
+			w.partDictShift = shift
+			w.partDictLimit = partLimit
+		}
+		var hAggStack [8]radixHoistedAggInput
+		var hAggs []radixHoistedAggInput
+		if len(plan.aggInputs) <= len(hAggStack) {
+			hAggs = hAggStack[:len(plan.aggInputs)]
+		} else {
+			hAggs = make([]radixHoistedAggInput, len(plan.aggInputs))
+		}
+		hoistRadixAggInputs(batch, plan, hAggs)
+		scValid := sc.Valid
+		scMissing := sc.Missing
+		nullable := scValid != nil || scMissing != nil
+		uDict := uint32(dictLen)
+		var (
+			active   []uint32
+			nullSeen bool
+			accErr   error
+		)
+		if codesU32 := sc.DictCodesU32; len(codesU32) == batch.Rows {
+			active, nullSeen, accErr = radixDictPreAggAccumAggs(ctx, codesU32, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, nil, w.partDictCurGen, w.dictGen, w.dictAggs, numAggs, plan.aggs, hAggs, cp.opts.NullSemantics, w.dictActive, w.partDictNullAggs)
+		} else {
+			active, nullSeen, accErr = radixDictPreAggAccumAggs(ctx, sc.DictCodes, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, nil, w.partDictCurGen, w.dictGen, w.dictAggs, numAggs, plan.aggs, hAggs, cp.opts.NullSemantics, w.dictActive, w.partDictNullAggs)
+		}
+		w.dictActive = active
+		if nullSeen {
+			w.partDictNullSeen = true
+		}
+		if accErr != nil {
+			return false, accErr
+		}
+		return true, nil
+	}
 	incomingRows := len(matched)
 	if !filtered {
 		incomingRows = batch.Rows
@@ -3804,6 +3872,7 @@ func (w *radixPhase1Worker) accumulatePartDictPreAggChunk(
 			w.partDictDense = false
 		}
 		w.partDictActive = true
+		w.partDictPlan = plan
 		w.partDictGen = batch.Generation
 		w.partDictPartID = batch.PartID
 		w.partDictLen = dictLen
@@ -3858,24 +3927,35 @@ func (w *radixPhase1Worker) accumulatePartDictPreAggChunk(
 }
 
 // flushPartDictPreAgg emits any accumulated worker-local part-scoped
-// dictPreAggStr counts (used when PreFilterGranule delivers multiple granules
-// from the same part to this worker).
+// dictPreAggStr or dictPreAggStrAggs state (used when PreFilterGranule delivers
+// multiple granules from the same part to this worker).
 func (w *radixPhase1Worker) flushPartDictPreAgg(ctx context.Context, cp *CompiledPlan, store *radixSpillStore) error {
 	if w == nil || !w.partDictActive {
 		return nil
 	}
 	w.partDictActive = false
+	plan := w.partDictPlan
 	sc := w.partDictSlice
 	dictLen := w.partDictLen
 	shift := w.partDictShift
 	partLimit := w.partDictLimit
 	nullCnt := w.partDictNullCnt
+	nullSeen := w.partDictNullSeen
+	nullAggs := w.partDictNullAggs
 	dense := w.partDictDense
+	w.partDictPlan = nil
 	w.partDictSlice = collections.ProjectedColumnSlice{}
 	w.partDictNullCnt = 0
+	w.partDictNullSeen = false
+	w.partDictNullAggs = nil
 	w.partDictGen = 0
 	w.partDictPartID = 0
 	w.partDictLen = 0
+	if plan != nil && plan.dictPreAggStrAggs {
+		active := w.dictActive
+		w.dictActive = active[:0]
+		return cp.emitRadixDictPreAggAggs(ctx, plan, &sc, dictLen, w, store, shift, partLimit, active, w.dictAggs, len(plan.aggs), nullSeen, nullAggs)
+	}
 	if dense {
 		return cp.emitRadixDictPreAggCountDense(ctx, &sc, dictLen, w, store, shift, partLimit, w.dictCounts[:dictLen], nil, nullCnt)
 	}
@@ -3893,8 +3973,11 @@ func (w *radixPhase1Worker) clearPartDictPreAgg() {
 	}
 	w.partDictActive = false
 	w.partDictDense = false
+	w.partDictPlan = nil
 	w.partDictSlice = collections.ProjectedColumnSlice{}
 	w.partDictNullCnt = 0
+	w.partDictNullSeen = false
+	w.partDictNullAggs = nil
 	w.partDictGen = 0
 	w.partDictPartID = 0
 	w.partDictLen = 0
@@ -16437,6 +16520,131 @@ func isInfallibleRadixExpr(e *CompiledExpr) bool {
 	}
 }
 
+func isRadixIntAggSpec(spec radixAggSpec) bool {
+	switch spec.op {
+	case AggCountStar, AggCount:
+		return true
+	case AggMin, AggMax, AggSum:
+		return !spec.isFloat
+	default:
+		return false
+	}
+}
+
+// matchRadixTopKIntAggDiff matches an ORDER BY[0] expression of the form
+// `aggA - aggB` or `DIV(aggA - aggB, constDiv)` (with non-zero integer
+// constDiv fitting in int64), where aggA and aggB are integer-producing
+// radix aggregate slots.
+func matchRadixTopKIntAggDiff(expr *CompiledExpr, numKeys int, aggs []radixAggSpec, countStarOnly bool) (aggA, aggB int, div int64, ok bool) {
+	if expr == nil || countStarOnly || len(aggs) == 0 {
+		return 0, 0, 0, false
+	}
+	div = 1
+	sub := expr
+	if expr.kind == ExprFunc && expr.fn == fnDiv && len(expr.args) == 2 {
+		rhs := expr.args[1]
+		if rhs == nil || rhs.kind != ExprLiteral {
+			return 0, 0, 0, false
+		}
+		switch rhs.lit.Kind {
+		case KindInt64:
+			if rhs.lit.I64 == 0 {
+				return 0, 0, 0, false
+			}
+			div = rhs.lit.I64
+		case KindUint64:
+			if rhs.lit.U64 == 0 || rhs.lit.U64 > math.MaxInt64 {
+				return 0, 0, 0, false
+			}
+			div = int64(rhs.lit.U64)
+		default:
+			return 0, 0, 0, false
+		}
+		sub = expr.args[0]
+	}
+	if sub == nil || sub.kind != ExprBinary || sub.binOp != OpSub {
+		return 0, 0, 0, false
+	}
+	if sub.left == nil || sub.right == nil ||
+		sub.left.kind != ExprFieldRef || len(sub.left.subPath) != 0 ||
+		sub.right.kind != ExprFieldRef || len(sub.right.subPath) != 0 {
+		return 0, 0, 0, false
+	}
+	slotA := sub.left.slotIdx
+	slotB := sub.right.slotIdx
+	if slotA < numKeys || slotA >= numKeys+len(aggs) || slotB < numKeys || slotB >= numKeys+len(aggs) {
+		return 0, 0, 0, false
+	}
+	aggA = slotA - numKeys
+	aggB = slotB - numKeys
+	if !isRadixIntAggSpec(aggs[aggA]) || !isRadixIntAggSpec(aggs[aggB]) {
+		return 0, 0, 0, false
+	}
+	return aggA, aggB, div, true
+}
+
+// computeRadixAggDiffCut converts a truncation-toward-zero quotient cutoff
+// intCut (with positive divisor d > 0) into an exact cutoff on diff = a - b:
+//   - desc == true:  diff <= diffCut  <=>  diff / d <= intCut
+//   - desc == false: diff >= diffCut  <=>  diff / d >= intCut
+//
+// Returns ok == false when d <= 0 or when no int64 diff satisfies the bound.
+func computeRadixAggDiffCut(intCut, d int64, desc bool) (int64, bool) {
+	if d <= 0 {
+		return 0, false
+	}
+	if d == 1 {
+		return intCut, true
+	}
+	if desc {
+		if intCut >= 0 {
+			if intCut > (math.MaxInt64-(d-1))/d {
+				return math.MaxInt64, true
+			}
+			return intCut*d + (d - 1), true
+		}
+		if intCut < math.MinInt64/d {
+			return 0, false
+		}
+		return intCut * d, true
+	}
+	if intCut > 0 {
+		if intCut > math.MaxInt64/d {
+			return 0, false
+		}
+		return intCut * d, true
+	}
+	if intCut < (math.MinInt64+(d-1))/d {
+		return math.MinInt64, true
+	}
+	return intCut*d - (d - 1), true
+}
+
+func readRadixIntAgg(st *radixAggState, spec radixAggSpec, isMongo bool) (val int64, isNull bool, ok bool) {
+	switch spec.op {
+	case AggCountStar, AggCount:
+		return st.count, false, true
+	case AggMin, AggMax:
+		if st.count == 0 {
+			return 0, true, true
+		}
+		return st.i64, false, true
+	case AggSum:
+		if st.count == 0 {
+			if isMongo {
+				return 0, false, true
+			}
+			return 0, true, true
+		}
+		if st.hi != st.i64>>63 {
+			return 0, false, false
+		}
+		return st.i64, false, true
+	default:
+		return 0, false, false
+	}
+}
+
 func tupleOwnedBytes(row []Value) int64 {
 	b := int64(len(row)) * valueElemSize
 	for i := range row {
@@ -19189,7 +19397,8 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 		}
 
 		// Classify direct-slot Top-K threshold pruning on orderBy[0] (both
-		// aggregates and group keys) and direct multi-column orderBy slot reads.
+		// aggregates and group keys), raw-int64 aggregate difference/DIV
+		// pruning, and direct multi-column orderBy slot reads.
 		const (
 			pruneNone uint8 = iota
 			pruneAggCountStarOnly
@@ -19200,6 +19409,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			pruneAggAvgFloat
 			pruneAggMinMaxInt
 			pruneAggMinMaxFloat
+			pruneAggDiffInt
 			pruneKeyInt0
 			pruneKeyInt1
 			pruneKeyDateTrunc0
@@ -19207,26 +19417,43 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			pruneKeyStr
 		)
 		var (
-			pruneKind      uint8
-			fastPruneAgg   int
-			ob0Desc        bool
-			ob0NullsLast   bool
-			singleOrderBy  = len(cp.orderBy) == 1
-			allDirectOrder = len(cp.orderBy) > 0
+			pruneKind         uint8
+			fastPruneAgg      int
+			fastPruneAggB     int
+			fastPruneDiv      int64
+			fastPruneMinMaxAB bool
+			ob0Desc           bool
+			ob0NullsLast      bool
+			singleOrderBy     = len(cp.orderBy) == 1
+			allDirectOrder    = len(cp.orderBy) > 0
+			topKPruneDiffHook func(bool, int64)
+			prunedDiffCount   int64
 		)
+		allowAggDiffPrune := true
+		if hooks := radixTestHooks.Load(); hooks != nil {
+			if hooks.forceDisableAggDiffPrune {
+				allowAggDiffPrune = false
+			}
+			topKPruneDiffHook = hooks.onTopKPruneDiff
+		}
 		numAggs := len(tbl.plan.aggs)
 		numKeys := len(tbl.plan.origKeyRole)
 		allOrderInfallible := len(cp.orderBy) > 0
+		otherOrderInfallible := len(cp.orderBy) > 0
 		for oi := range cp.orderBy {
 			oe := cp.orderBy[oi].expr
 			if !isInfallibleRadixExpr(oe) {
 				allOrderInfallible = false
+				if oi > 0 {
+					otherOrderInfallible = false
+				}
 			}
 			if oe == nil || oe.kind != ExprFieldRef || len(oe.subPath) != 0 || oe.slotIdx < 0 || oe.slotIdx >= numCols {
 				allDirectOrder = false
 			}
 		}
-		if allOrderInfallible && isInfallibleRadixExpr(cp.havingExpr) {
+		havingInfallible := isInfallibleRadixExpr(cp.havingExpr)
+		if allOrderInfallible && havingInfallible {
 			ob0 := cp.orderBy[0]
 			ob0Desc = ob0.desc
 			ob0NullsLast = ob0.nullsLast
@@ -19282,6 +19509,24 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					}
 				}
 			}
+		} else if allowAggDiffPrune && otherOrderInfallible && havingInfallible {
+			ob0 := cp.orderBy[0]
+			if aggA, aggB, div, ok := matchRadixTopKIntAggDiff(ob0.expr, numKeys, tbl.plan.aggs, tbl.plan.countStarOnly); ok {
+				ob0Desc = ob0.desc
+				ob0NullsLast = ob0.nullsLast
+				fastPruneAgg = aggA
+				fastPruneAggB = aggB
+				fastPruneDiv = div
+				opA := tbl.plan.aggs[aggA].op
+				opB := tbl.plan.aggs[aggB].op
+				fastPruneMinMaxAB = (opA == AggMin || opA == AggMax) && (opB == AggMin || opB == AggMax)
+				pruneKind = pruneAggDiffInt
+			}
+		}
+		if topKPruneDiffHook != nil {
+			defer func() {
+				topKPruneDiffHook(pruneKind == pruneAggDiffInt, prunedDiffCount)
+			}()
 		}
 
 		// Scalar-hoisted effective Top-K threshold combining the local heap root
@@ -19295,6 +19540,8 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			threshPruneEq      bool
 			hasIntCut          bool
 			intCut             int64
+			hasDiffCut         bool
+			diffCut            int64
 			hasDateTruncThresh bool
 			threshDateTruncI64 int64
 			gbPin              *radixTopKKeyPin
@@ -19337,6 +19584,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			}
 			threshPruneEq = pruneEq
 			hasIntCut = false
+			hasDiffCut = false
 			if k.Kind == KindInt64 {
 				if ob0Desc {
 					if pruneEq {
@@ -19354,6 +19602,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						hasIntCut = true
 						intCut = k.I64 + 1
 					}
+				}
+				if hasIntCut && pruneKind == pruneAggDiffInt && fastPruneDiv > 0 {
+					diffCut, hasDiffCut = computeRadixAggDiffCut(intCut, fastPruneDiv, ob0Desc)
 				}
 			}
 		}
@@ -19378,6 +19629,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				threshActive = false
 				threshBytes = nil
 				hasIntCut = false
+				hasDiffCut = false
 			}
 		}
 		if pruneKind != pruneNone {
@@ -19658,6 +19910,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			threshKind = KindMissing
 			threshBytes = nil
 			hasIntCut = false
+			hasDiffCut = false
 			contendedSpill = true
 			return nil
 		}
@@ -19796,6 +20049,52 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						i--
 						continue
 					}
+				case pruneAggDiffInt:
+					if hasDiffCut && fastPruneMinMaxAB {
+						startI := i
+						offA := i*numAggs + fastPruneAgg
+						offB := i*numAggs + fastPruneAggB
+						if ob0Desc {
+							for i < chunkEnd {
+								stA := &aggs[offA]
+								stB := &aggs[offB]
+								if stA.count != 0 && stB.count != 0 {
+									a, b := stA.i64, stB.i64
+									diff := a - b
+									if ((a^b)&(a^diff)) >= 0 && diff <= diffCut {
+										i++
+										offA += numAggs
+										offB += numAggs
+										continue
+									}
+								}
+								break
+							}
+						} else {
+							for i < chunkEnd {
+								stA := &aggs[offA]
+								stB := &aggs[offB]
+								if stA.count != 0 && stB.count != 0 {
+									a, b := stA.i64, stB.i64
+									diff := a - b
+									if ((a^b)&(a^diff)) >= 0 && diff >= diffCut {
+										i++
+										offA += numAggs
+										offB += numAggs
+										continue
+									}
+								}
+								break
+							}
+						}
+						if topKPruneDiffHook != nil {
+							prunedDiffCount += int64(i - startI)
+						}
+						if i >= chunkEnd {
+							i--
+							continue
+						}
+					}
 				}
 			}
 			if threshActive {
@@ -19896,6 +20195,39 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						}
 					} else if pruneFloat64(math.Float64frombits(uint64(st.i64)), false) {
 						continue
+					}
+				case pruneAggDiffInt:
+					base := i * numAggs
+					valA, nullA, okA := readRadixIntAgg(&aggs[base+fastPruneAgg], tbl.plan.aggs[fastPruneAgg], isMongo)
+					valB, nullB, okB := readRadixIntAgg(&aggs[base+fastPruneAggB], tbl.plan.aggs[fastPruneAggB], isMongo)
+					if okA && okB {
+						if nullA || nullB {
+							if pruneInt64(0, true) {
+								if topKPruneDiffHook != nil {
+									prunedDiffCount++
+								}
+								continue
+							}
+						} else {
+							diff := valA - valB
+							if ((valA ^ valB) & (valA ^ diff)) >= 0 {
+								if fastPruneDiv == 1 {
+									if pruneInt64(diff, false) {
+										if topKPruneDiffHook != nil {
+											prunedDiffCount++
+										}
+										continue
+									}
+								} else if !(fastPruneDiv == -1 && diff == math.MinInt64) {
+									if pruneInt64(diff/fastPruneDiv, false) {
+										if topKPruneDiffHook != nil {
+											prunedDiffCount++
+										}
+										continue
+									}
+								}
+							}
+						}
 					}
 				case pruneKeyInt0:
 					switch tbl.plan.shape {
@@ -30298,13 +30630,17 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 	}
 	emptyMeta := RowMeta{}
 
-	// For dictPreAggStr with a selective non-same-column filter (e.g. ClickBench
-	// Q39: WHERE CounterID=... AND EventDate BETWEEN ... GROUP BY URL), drop
-	// partDictBeneficial so PreFilterGranule enables zero-copy granules AND
-	// full intra-part multi-core splitting. Worker-local part-scoped
-	// dictCounts accumulation keyed by (Generation, PartID) preserves O(dictLen)
-	// pre-aggregation across consecutive granules of the same part.
-	usePartScopedGranuleDictPreAgg := plan.dictPreAggStr &&
+	// For dictPreAggStr and dictPreAggStrAggs with a selective non-same-column
+	// filter (e.g. ClickBench Q39 or JSONBench Q4/Q5), drop partDictBeneficial
+	// so PreFilterGranule enables zero-copy granules AND full intra-part
+	// multi-core splitting. Worker-local part-scoped accumulation keyed by
+	// (Generation, PartID) preserves O(dictLen) pre-aggregation across
+	// consecutive granules of the same part.
+	allowPartAggSplit := true
+	if hooks := radixTestHooks.Load(); hooks != nil && hooks.forceDisablePartAggSplit {
+		allowPartAggSplit = false
+	}
+	usePartScopedGranuleDictPreAgg := (plan.dictPreAggStr || (plan.dictPreAggStrAggs && allowPartAggSplit)) &&
 		preFilter != nil &&
 		!sameColDictFilter &&
 		!useLeadingKeySample &&
@@ -30312,7 +30648,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 
 	partDictBeneficial := sameColDictFilter ||
 		(plan.dictPreAggStr && !usePartScopedGranuleDictPreAgg) ||
-		plan.dictPreAggStrAggs ||
+		(plan.dictPreAggStrAggs && !usePartScopedGranuleDictPreAgg) ||
 		plan.dictPreAggStrNoAgg ||
 		(computedLUTCache == nil && hasStrComputedKey)
 

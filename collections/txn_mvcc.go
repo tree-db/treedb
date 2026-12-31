@@ -15247,12 +15247,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
 	if mustRecord {
-		if wb := uint64(ntx.CommittedWaveRebasedCount()); wb > 0 {
-			if wb <= fastPathCount {
-				fastPathCount -= wb
-			} else {
-				fastPathCount = 0
+		if wb := uint64(ntx.CommittedWaveRebasedCount()); wb > 0 && fastPathCount > 0 {
+			if wb > fastPathCount {
+				wb = fastPathCount
 			}
+			fastPathCount -= wb
 			rebasedCount += wb
 		}
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)

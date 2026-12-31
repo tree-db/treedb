@@ -942,10 +942,8 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 
 	// Check for existing exclusive row locks AFTER VisitSortedBatch/RunSortedBatchRanges
 	// returns (never inside the callback, which holds tx.mu).
-	for _, id := range survIDs {
-		if prevMode, hadLock := tx.RowLockInfo(stmt.Table, id); hadLock && (prevMode == collections.RowLockModeUpdate || prevMode == collections.RowLockModeNoKeyUpdate) {
-			return 0, false, nil
-		}
+	if tx.HasAnyExclusiveRowLock(stmt.Table, survIDs) {
+		return 0, false, nil
 	}
 
 	// Build pooled per-row compiledUpdateOp slices and optional simpleIntGuards.

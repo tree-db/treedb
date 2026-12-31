@@ -645,15 +645,25 @@ func TestSerialSeq_BatchReserveAndPrefetchRunway(t *testing.T) {
 			persistSerialValueFn = origPersist
 		}()
 
+		type persistEvent struct {
+			val int64
+			err error
+		}
 		var valsMu sync.Mutex
 		var persistedVals []int64
+		prefetchDone := make(chan persistEvent, 1)
 		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
+			err := origPersist(m, table, colName, val)
 			if table == tbl && colName == "id" {
 				valsMu.Lock()
 				persistedVals = append(persistedVals, val)
+				call := len(persistedVals)
 				valsMu.Unlock()
+				if call == 2 {
+					prefetchDone <- persistEvent{val: val, err: err}
+				}
 			}
-			return origPersist(m, table, colName, val)
+			return err
 		}
 
 		wantCount := int(serialReserveBlockSize) + 1234
@@ -662,21 +672,24 @@ func TestSerialSeq_BatchReserveAndPrefetchRunway(t *testing.T) {
 			t.Fatalf("nextSerialValues(%d) = (%d, %v), want (1, nil)", wantCount, start, err)
 		}
 		// Large batch (> blockSize) must reserve the full batch in a single
-		// synchronous persist (vals[0] == wantCount). Because entry.cur reaches
-		// the new high-water, nextSerialValues also schedules one async prefetch
-		// for the next runway block (wantCount + serialReserveBlockSize), which
-		// may already have invoked persistSerialValueFn before we inspect here.
+		// synchronous persist (vals[0] == wantCount), then schedule one async
+		// prefetch for the next runway block (wantCount + serialReserveBlockSize).
+		select {
+		case ev := <-prefetchDone:
+			if ev.err != nil {
+				t.Fatalf("async prefetch persist failed: %v", ev.err)
+			}
+			if ev.val != int64(wantCount)+serialReserveBlockSize {
+				t.Fatalf("async prefetch high-water = %d, want %d", ev.val, int64(wantCount)+serialReserveBlockSize)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("large batch did not complete async runway prefetch")
+		}
 		valsMu.Lock()
 		gotVals := append([]int64(nil), persistedVals...)
 		valsMu.Unlock()
-		if len(gotVals) < 1 || len(gotVals) > 2 {
-			t.Fatalf("persistedVals = %v, want 1 synchronous persist (+ at most 1 async prefetch)", gotVals)
-		}
-		if gotVals[0] != int64(wantCount) {
-			t.Fatalf("first persisted high-water = %d, want %d (all=%v)", gotVals[0], wantCount, gotVals)
-		}
-		if len(gotVals) == 2 && gotVals[1] != int64(wantCount)+serialReserveBlockSize {
-			t.Fatalf("async prefetch high-water = %d, want %d (all=%v)", gotVals[1], int64(wantCount)+serialReserveBlockSize, gotVals)
+		if len(gotVals) != 2 || gotVals[0] != int64(wantCount) || gotVals[1] != int64(wantCount)+serialReserveBlockSize {
+			t.Fatalf("persistedVals = %v, want [%d %d]", gotVals, wantCount, int64(wantCount)+serialReserveBlockSize)
 		}
 		next, err := nextSerialValues(ctx, mgr, col, tbl, "id", 2)
 		if err != nil || next != int64(wantCount)+1 {

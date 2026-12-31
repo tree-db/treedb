@@ -1898,6 +1898,9 @@ func TestTextV2RewriteBlockCacheRawScratchMultiEvictionPeakStaysWithinMaxBytes(t
 }
 
 func TestTextV2RewriteTermSlabBindingAndResetClearNoPinning(t *testing.T) {
+	textV2PostingRewriteTermPool.drain()
+	defer textV2PostingRewriteTermPool.drain()
+
 	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
 	opts.DisableBackgroundPrune = true
 	opts.BackgroundCheckpointInterval = -1
@@ -2039,16 +2042,30 @@ func TestTextV2RewriteTermSlabBindingAndResetClearNoPinning(t *testing.T) {
 	if !sawMulti || !sawSmall {
 		t.Fatalf("missing expected terms: sawMulti=%v sawSmall=%v", sawMulti, sawSmall)
 	}
-	// After scanTextV2PostingRewriteTerms returns, deferred reset("") clears all slots.
+	// After scanTextV2PostingRewriteTerms returns, re-acquire from the pool to
+	// safely verify the pooled term was reset and all pointer-bearing slots were cleared.
 	if capturedReusable != nil {
-		for i, k := range capturedReusable.oldKeys[:cap(capturedReusable.oldKeys)] {
+		got := textV2PostingRewriteTermPool.get()
+		defer textV2PostingRewriteTermPool.put(got)
+		if got != capturedReusable {
+			t.Fatalf("expected pooled term reuse, got=%p want=%p", got, capturedReusable)
+		}
+		if got.term != "" || got.rawTermPrefix != nil || len(got.liveByOrd) != 0 {
+			t.Fatalf("post-scan pooled term not reset: term=%q prefix=%v liveByOrd=%d", got.term, got.rawTermPrefix, len(got.liveByOrd))
+		}
+		for i, k := range got.oldKeys[:cap(got.oldKeys)] {
 			if k != nil {
 				t.Fatalf("post-scan oldKeys[%d] not cleared", i)
 			}
 		}
-		for i, e := range capturedReusable.entries[:cap(capturedReusable.entries)] {
+		for i, e := range got.entries[:cap(got.entries)] {
 			if e.FieldFrequencies != nil {
 				t.Fatalf("post-scan entries[%d].FieldFrequencies not cleared", i)
+			}
+		}
+		for i, e := range got.live[:cap(got.live)] {
+			if e.FieldFrequencies != nil {
+				t.Fatalf("post-scan live[%d].FieldFrequencies not cleared", i)
 			}
 		}
 	}

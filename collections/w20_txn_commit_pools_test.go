@@ -743,10 +743,17 @@ func TestW20_CommitPools_EndToEndRebaseConflictAndConcurrentRace(t *testing.T) {
 	}
 
 	// Sequential warm-up commit exercising pooled hookReservedKeys, rebase
-	// lock slices (keys + acquired), and attemptRebaseUpdates map.
+	// lock slices (keys + acquired), and attemptRebaseUpdates map. Acquire a
+	// non-rebase row lock on a dummy key so txWarm takes the per-key lock
+	// acquisition path (populating globalTxnAcquiredUndoSlicePool) while the
+	// concurrent stress loop below exercises the lock-free fast-rebase epoch path.
 	txWarm, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 	if err != nil {
 		t.Fatalf("BeginTransaction warm: %v", err)
+	}
+	if locked, lerr := txWarm.LockKey(ctx, "w20_e2e", []byte("w20_warm_fence"), RowLockModeUpdate, false, false); lerr != nil || !locked {
+		_ = txWarm.Abort()
+		t.Fatalf("warm LockKey: locked=%v err=%v", locked, lerr)
 	}
 	for i := 0; i < numKeys; i++ {
 		matched, changed, rerr := txWarm.StageReadCommittedRebase("w20_e2e", ids[i], incCount)

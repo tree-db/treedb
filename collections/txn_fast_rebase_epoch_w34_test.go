@@ -371,8 +371,8 @@ func TestW34_P1_FastRebaseDrainCancelAbortAndCloseNoLeaks(t *testing.T) {
 		if got := tbl.rebaseDrainWaiters.Load(); got != 0 {
 			t.Fatalf("leaked rebaseDrainWaiters=%d want 0", got)
 		}
-		if tx.holdsNonRebaseFence || tx.nonRebaseFenceDrained || tx.nonRebaseFenceWaiters != 0 {
-			t.Fatalf("leaked fence state: holds=%v drained=%v waiters=%d", tx.holdsNonRebaseFence, tx.nonRebaseFenceDrained, tx.nonRebaseFenceWaiters)
+		if tx.cold != nil && (tx.cold.holdsNonRebaseFence || tx.cold.nonRebaseFenceDrained || tx.cold.nonRebaseFenceWaiters != 0) {
+			t.Fatalf("leaked fence state: holds=%v drained=%v waiters=%d", tx.cold.holdsNonRebaseFence, tx.cold.nonRebaseFenceDrained, tx.cold.nonRebaseFenceWaiters)
 		}
 	})
 
@@ -815,8 +815,11 @@ func TestW34_P1_ConcurrentSameTxnWaitsForDrainCompletion(t *testing.T) {
 		t.Fatalf("g1 err=%v want nil", err)
 	}
 	tx.mu.Lock()
-	drained := tx.nonRebaseFenceDrained
-	waiters := tx.nonRebaseFenceWaiters
+	drained := tx.cold != nil && tx.cold.nonRebaseFenceDrained
+	var waiters uint32
+	if tx.cold != nil {
+		waiters = tx.cold.nonRebaseFenceWaiters
+	}
 	tx.mu.Unlock()
 	if !drained || waiters != 0 {
 		t.Fatalf("expected drained=true waiters=0, got drained=%v waiters=%d", drained, waiters)
@@ -1064,10 +1067,10 @@ func TestW34_P1_ExclusiveRebaseWaitPinsFenceAcrossRestoreRowLock(t *testing.T) {
 		t.Fatalf("nonRebaseHolders=%d after RestoreRowLock(k2) while exclusive rebase wait active, want 2", got)
 	}
 	tx.mu.Lock()
-	stillFenced := tx.holdsNonRebaseFence
+	stillFenced := tx.holdsNonRebaseFenceLocked()
 	tx.mu.Unlock()
 	if !stillFenced {
-		t.Fatal("expected tx.holdsNonRebaseFence=true while exclusive rebase wait is active")
+		t.Fatal("expected tx.holdsNonRebaseFenceLocked()=true while exclusive rebase wait is active")
 	}
 
 	// Release blocker so tx acquires k1.

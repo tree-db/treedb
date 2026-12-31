@@ -169,7 +169,7 @@ func resolveHandleColumnAssetCipherWithStampLocked(db *backenddb.DB) (cipher *cr
 // vectorBufferedSearchMu before explicitColumnAssetCiphersMu; explicitColumnAssetCiphersMu
 // is a leaf lock with respect to all collection cache mutexes.
 func resolveHandleColumnAssetCipherStampLocked(db *backenddb.DB) (stamp columnAssetCipherStamp) {
-	if db == nil {
+	if db == nil || len(explicitColumnAssetCiphers) == 0 {
 		return columnAssetCipherStamp{}
 	}
 	assetRoot := db.ColumnAssetRootDir()
@@ -198,8 +198,9 @@ func resolveHandleColumnAssetCipherStampLocked(db *backenddb.DB) (stamp columnAs
 	}
 	appendDir(assetRoot)
 	if assetRoot != "" {
-		if clean := filepath.Clean(assetRoot); filepath.Dir(clean) != clean {
-			appendDir(filepath.Dir(clean))
+		clean := filepath.Clean(assetRoot)
+		if parent := filepath.Dir(clean); parent != clean {
+			appendDir(parent)
 		}
 	}
 	appendDir(dbDir)
@@ -219,6 +220,12 @@ func resolveHandleColumnAssetCipherFromIdentityWithStamp(frameCipher *crypto.Fra
 }
 
 func resolveHandleColumnAssetCipherFromIdentityWithStampLocked(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool, stamp columnAssetCipherStamp) {
+	if len(explicitColumnAssetCiphers) == 0 {
+		if frameCipher == nil {
+			return nil, true, columnAssetCipherStamp{}
+		}
+		return crypto.NewCombinedFrameCipher(frameCipher), true, columnAssetCipherStamp{}
+	}
 	var ciphers []*crypto.FrameCipher
 	if frameCipher != nil {
 		ciphers = append(ciphers, frameCipher)
@@ -248,8 +255,9 @@ func resolveHandleColumnAssetCipherFromIdentityWithStampLocked(frameCipher *cryp
 	}
 	appendDir(assetRoot)
 	if assetRoot != "" {
-		if clean := filepath.Clean(assetRoot); filepath.Dir(clean) != clean {
-			appendDir(filepath.Dir(clean))
+		clean := filepath.Clean(assetRoot)
+		if parent := filepath.Dir(clean); parent != clean {
+			appendDir(parent)
 		}
 	}
 	appendDir(dbDir)
@@ -299,6 +307,12 @@ func resolveHandleColumnAssetWriteCipherFromIdentity(frameCipher *crypto.FrameCi
 }
 
 func resolveHandleColumnAssetWriteCipherFromIdentityLocked(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) *crypto.FrameCipher {
+	if len(explicitColumnAssetCiphers) == 0 {
+		if frameCipher == nil {
+			return nil
+		}
+		return crypto.NewCombinedFrameCipher(frameCipher)
+	}
 	var ciphers []*crypto.FrameCipher
 	var seen [3]string
 	seenN := 0
@@ -324,8 +338,9 @@ func resolveHandleColumnAssetWriteCipherFromIdentityLocked(frameCipher *crypto.F
 	}
 	appendDir(assetRoot)
 	if assetRoot != "" {
-		if clean := filepath.Clean(assetRoot); filepath.Dir(clean) != clean {
-			appendDir(filepath.Dir(clean))
+		clean := filepath.Clean(assetRoot)
+		if parent := filepath.Dir(clean); parent != clean {
+			appendDir(parent)
 		}
 	}
 	appendDir(dbDir)

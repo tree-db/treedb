@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -168,12 +169,108 @@ func TestDictDistinctSlabAllocCap_TightAbove64K(t *testing.T) {
 	if cap(tight.codeMap) != 0 {
 		t.Fatalf("expected tight 1MiB budget acquire to return fresh empty scratch, got codeMap cap=%d", cap(tight.codeMap))
 	}
+	// Verify a 4 MiB tight budget (with 4 workers -> 512 KiB per-worker share)
+	// skips the warm scratch pool even when ~1 MiB pooled scratches are queued,
+	// preventing warm scratch checkouts from starving warm worker partition slabs.
+	for dictDistinctScratchPool.Get() != nil {
+	}
+	warm1MiB := &dictDistinctBatchScratch{
+		nullActiveIdx: -1,
+		codeMap:       make([]dictDistinctCodeSlot, 0, 128<<10), // 1 MiB
+	}
+	releaseDictDistinctScratch(warm1MiB)
+	tight4MiBShare := acquireDictDistinctScratch((4 << 20) / (4 * 2))
+	if cap(tight4MiBShare.codeMap) != 0 {
+		t.Fatalf("expected 4MiB/4w per-worker share to return fresh empty scratch, got codeMap cap=%d", cap(tight4MiBShare.codeMap))
+	}
 	// Verify 64 MiB default budget with 16+ workers can still check out a 300K
 	// scratch when checkout uses shared headroom (maxMem/4 = 16 MiB).
 	if bigGot := acquireDictDistinctScratch(DefaultMaxMemoryBytes / 4); bigGot == nil {
 		t.Fatalf("expected non-nil scratch for 64MiB/4 budget")
 	} else if bigGot == oversized && cap(bigGot.codeMap) < 300_000 {
 		t.Fatalf("expected retained 300K codeMap on checkout, got cap=%d", cap(bigGot.codeMap))
+	}
+}
+
+func TestDictDistinct_WarmScratchAndWarmWorkerPool_Tight4MiBNoOOM(t *testing.T) {
+	// Deterministic regression test for the PR #2356 tight_mem/warm_worker_pool
+	// OOM: seed dictDistinctScratchPool with four ~960 KiB warm scratches AND
+	// dictDistinctWorkerPartsPool with 640 KiB warm worker slabs, then run a
+	// 4-worker query with MaxMemoryBytes = 4 MiB. Without the >= 2 MiB floor
+	// and per-worker share cap under tight budgets, all 4 workers checked out
+	// ~960 KiB warm scratches (consuming ~3.84 MiB of the 4 MiB budget) and
+	// triggered ErrMemoryLimitExceeded on subsequent slab/dict allocations.
+	mgr, col, cleanup := openDistinctAllocPoolTestCollection(t, "distinct_warm_scratch_tight_4m", 4, 2000, 600)
+	defer cleanup()
+	ctx := context.Background()
+
+	plan := QueryPlan{
+		Filter: And(
+			Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+			Gte(Field("Tag"), Lit(Int64Value(3))),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "p", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{
+				{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")},
+				{Name: "c", Op: AggCountStar},
+			},
+		},
+		OrderBy: []OrderBySpec{{Field: "u", Desc: true}, {Field: "p", Desc: false}},
+		Limit:   25,
+	}
+
+	refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatalf("compile ref: %v", err)
+	}
+	refRes, err := refCP.Execute(ctx)
+	if err != nil {
+		t.Fatalf("exec ref: %v", err)
+	}
+
+	origWorkerPool := dictDistinctWorkerPartsPool
+	t.Cleanup(func() { dictDistinctWorkerPartsPool = origWorkerPool })
+	dictDistinctWorkerPartsPool = &sync.Pool{New: func() any {
+		wp := newDictDistinctWorkerParts(dictDistinctDefaultParts)
+		for i := 0; i < 40; i++ {
+			wp.parts[i].sealAndAllocSlab(dictSlabTier1Size)
+		}
+		return wp
+	}}
+
+	cp, err := Compile(col, mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        4,
+		MaxMemoryBytes: 4 << 20,
+	})
+	if err != nil {
+		t.Fatalf("compile tight: %v", err)
+	}
+
+	for iter := 0; iter < 5; iter++ {
+		// Seed 4 warm ~960 KiB scratches right before each execution so every
+		// worker sees a warm entry under the 4 MiB tight budget.
+		for w := 0; w < 4; w++ {
+			s := &dictDistinctBatchScratch{
+				nullActiveIdx: -1,
+				codeMap:       make([]dictDistinctCodeSlot, 0, 40000), // 320 KiB
+				codeHash:      make([]dictDistinctHashSlot, 0, 40000), // 640 KiB (total 960 KiB)
+			}
+			releaseDictDistinctScratch(s)
+		}
+		before := dictDistinctPartExecHits.Load()
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("iter %d Execute with warm scratch + warm worker pool (4MiB): %v", iter, err)
+		}
+		if dictDistinctPartExecHits.Load() <= before {
+			t.Fatalf("iter %d expected execColumnarDictKeyPartitionedCountDistinct hit", iter)
+		}
+		if res.Stats.MemoryBytesUsed > 4<<20 {
+			t.Fatalf("iter %d MemoryBytesUsed=%d exceeds 4MiB", iter, res.Stats.MemoryBytesUsed)
+		}
+		assertRowsEqual(t, fmt.Sprintf("iter%d", iter), res.Rows, refRes.Rows)
 	}
 }
 

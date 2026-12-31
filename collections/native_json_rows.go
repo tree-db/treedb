@@ -3144,7 +3144,7 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			result[changedIndices[i]].Modified = true
 		}
 	}
-	if err = t.appendNativeUpdateBatchMember(g, docs); err != nil {
+	if err = t.appendNativeUpdateBatchMember(g, docs, false); err != nil {
 		return nil, err
 	}
 	if primaryOnlyBSONSet {
@@ -3168,11 +3168,11 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 	return result, nil
 }
 
-func (t *NativeJSONTxn) appendNativeUpdateBatchMember(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument) error {
+func (t *NativeJSONTxn) appendNativeUpdateBatchMember(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument, skipWALCompress bool) error {
 	if err := t.admitMemberPayload(g, docs, nil); err != nil {
 		return err
 	}
-	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
+	compressWAL := !skipWALCompress && t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
 	var (
 		payload          []byte
 		releaseWorkspace func()
@@ -3374,16 +3374,21 @@ func (t *NativeJSONTxn) prepareTemplateDocumentsWithTxnScratch(g *nativeJSONTxnB
 }
 
 func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) ([]UpdateBatchResult, error) {
-	return t.replaceBatchIntoCore(name, ids, documents, true, false)
+	return t.replaceBatchIntoCore(name, ids, documents, true, false, false)
 }
 
 func (t *NativeJSONTxn) replaceBatchIntoNoResult(name string, ids, documents [][]byte) error {
-	_, err := t.replaceBatchIntoCore(name, ids, documents, false, false)
+	_, err := t.replaceBatchIntoCore(name, ids, documents, false, false, false)
 	return err
 }
 
 func (t *NativeJSONTxn) replaceExistingPrimaryBatchNoResult(name string, ids, documents [][]byte) error {
-	_, err := t.replaceBatchIntoCore(name, ids, documents, false, true)
+	_, err := t.replaceBatchIntoCore(name, ids, documents, false, true, false)
+	return err
+}
+
+func (t *NativeJSONTxn) replaceExistingPrimaryBatchNoResultSkipWALCompress(name string, ids, documents [][]byte) error {
+	_, err := t.replaceBatchIntoCore(name, ids, documents, false, true, true)
 	return err
 }
 
@@ -3396,7 +3401,7 @@ func nativeIDsStrictlyAscending(ids [][]byte) bool {
 	return true
 }
 
-func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byte, needResult, assumeExistingPrimary bool) (result []UpdateBatchResult, resultErr error) {
+func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byte, needResult, assumeExistingPrimary, skipWALCompress bool) (result []UpdateBatchResult, resultErr error) {
 	if t == nil {
 		return nil, backenddb.ErrClosed
 	}
@@ -3830,7 +3835,7 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 			}
 		}
 	}
-	if err = t.appendNativeUpdateBatchMember(g, docs); err != nil {
+	if err = t.appendNativeUpdateBatchMember(g, docs, skipWALCompress); err != nil {
 		return nil, err
 	}
 	return result, nil

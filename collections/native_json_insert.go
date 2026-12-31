@@ -1907,11 +1907,16 @@ func prepareNativeMultiPrimaryUpdatesParallelWithSort(
 	return next, nil
 }
 
-const combinedNativeMutsPoolMaxCap = 256
+const combinedNativeMutsPoolMaxCap = 20480
 
 type combinedNativeMutsBuf struct {
 	muts []memtable.COWMutation
 }
+
+// combinedNativeMutsFastCache retains one scratch buffer across GC cycles so
+// steady-state flat-combiner waves avoid reallocating up to 20,480 COWMutation
+// entries after each GC sweep.
+var combinedNativeMutsFastCache atomic.Pointer[combinedNativeMutsBuf]
 
 var combinedNativeMutsPool = sync.Pool{
 	New: func() any {
@@ -1923,7 +1928,10 @@ var combinedNativeMutsPool = sync.Pool{
 
 func acquireCombinedNativeMuts(n int) (*combinedNativeMutsBuf, []memtable.COWMutation) {
 	if n <= combinedNativeMutsPoolMaxCap {
-		buf := combinedNativeMutsPool.Get().(*combinedNativeMutsBuf)
+		buf := combinedNativeMutsFastCache.Swap(nil)
+		if buf == nil {
+			buf = combinedNativeMutsPool.Get().(*combinedNativeMutsBuf)
+		}
 		if cap(buf.muts) < n {
 			capSize := n
 			if capSize < 64 {
@@ -1948,6 +1956,9 @@ func releaseCombinedNativeMuts(buf *combinedNativeMutsBuf, allMuts []memtable.CO
 	clear(allMuts)
 	if cap(buf.muts) <= combinedNativeMutsPoolMaxCap {
 		buf.muts = buf.muts[:0]
+		if combinedNativeMutsFastCache.CompareAndSwap(nil, buf) {
+			return
+		}
 		combinedNativeMutsPool.Put(buf)
 	}
 }

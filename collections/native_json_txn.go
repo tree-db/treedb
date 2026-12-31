@@ -2845,11 +2845,54 @@ func (p *nativeJSONLogicalGroup) RebaseWavePointConcurrent(incarnation uint64, k
 	return newDoc, true, nil
 }
 
+type waveRebaseIntentScratch struct {
+	docs       []commitlog.CollectionDocument
+	rebasedIdx [nativeMultiPrimaryFastMax]map[string][]byte
+	memberBufs [nativeMultiPrimaryFastMax][]byte
+}
+
+var waveRebaseIntentScratchPool = sync.Pool{
+	New: func() any {
+		return &waveRebaseIntentScratch{}
+	},
+}
+
 func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.CommandWALIntent, rebasedDocs []backenddb.NativeWaveRebasedDoc) (backenddb.CommandWALPayloadBackup, bool, error) {
 	if !p.HasRebasablePoints() || len(rebasedDocs) == 0 || intent == nil {
 		return backenddb.CommandWALPayloadBackup{}, false, nil
 	}
-	var rebasedIdx [nativeMultiPrimaryFastMax]map[string][]byte
+	sc := waveRebaseIntentScratchPool.Get().(*waveRebaseIntentScratch)
+	maxDocsLen := 0
+	defer func() {
+		if cap(sc.docs) > 8192 {
+			sc.docs = nil
+		} else {
+			if maxDocsLen > 0 {
+				clear(sc.docs[:maxDocsLen])
+			}
+			sc.docs = sc.docs[:0]
+		}
+		for i := range sc.rebasedIdx {
+			m := sc.rebasedIdx[i]
+			if m == nil {
+				continue
+			}
+			if len(m) > 4096 {
+				sc.rebasedIdx[i] = nil
+			} else if len(m) > 0 {
+				clear(m)
+			}
+		}
+		for i := range sc.memberBufs {
+			if cap(sc.memberBufs[i]) > 256<<10 {
+				sc.memberBufs[i] = nil
+			} else if sc.memberBufs[i] != nil {
+				sc.memberBufs[i] = sc.memberBufs[i][:0]
+			}
+		}
+		waveRebaseIntentScratchPool.Put(sc)
+	}()
+	var hasIdx [nativeMultiPrimaryFastMax]bool
 	useIndex := len(rebasedDocs) > 8
 	if useIndex {
 		for i := range rebasedDocs {
@@ -2858,11 +2901,12 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 				if p.bindings[bi].incarnation != inc {
 					continue
 				}
-				m := rebasedIdx[bi]
+				m := sc.rebasedIdx[bi]
 				if m == nil {
 					m = make(map[string][]byte, len(rebasedDocs))
-					rebasedIdx[bi] = m
+					sc.rebasedIdx[bi] = m
 				}
+				hasIdx[bi] = true
 				k := string(rebasedDocs[i].Key)
 				if _, exists := m[k]; !exists {
 					m[k] = rebasedDocs[i].Doc
@@ -2873,8 +2917,8 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 	}
 	findDoc := func(bi int, inc uint64, key []byte) ([]byte, bool) {
 		if useIndex {
-			if m := rebasedIdx[bi]; m != nil {
-				doc, ok := m[string(key)]
+			if hasIdx[bi] {
+				doc, ok := sc.rebasedIdx[bi][string(key)]
 				return doc, ok
 			}
 			return nil, false
@@ -2889,7 +2933,16 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 	rp := p.rebase
 	if p.count == 1 {
 		g := &p.bindings[0]
-		docs := make([]commitlog.CollectionDocument, len(g.plan.mutations))
+		n := len(g.plan.mutations)
+		if n > maxDocsLen {
+			maxDocsLen = n
+		}
+		if cap(sc.docs) < n {
+			sc.docs = make([]commitlog.CollectionDocument, n)
+		} else {
+			sc.docs = sc.docs[:n]
+		}
+		docs := sc.docs
 		anyChanged := false
 		for j := range g.plan.mutations {
 			mut := &g.plan.mutations[j]
@@ -2932,7 +2985,16 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 			members[bi] = rp.origMembers[bi]
 			continue
 		}
-		docs := make([]commitlog.CollectionDocument, len(g.plan.mutations))
+		n := len(g.plan.mutations)
+		if n > maxDocsLen {
+			maxDocsLen = n
+		}
+		if cap(sc.docs) < n {
+			sc.docs = make([]commitlog.CollectionDocument, n)
+		} else {
+			sc.docs = sc.docs[:n]
+		}
+		docs := sc.docs
 		for j := range g.plan.mutations {
 			mut := &g.plan.mutations[j]
 			doc := mut.Value
@@ -2944,10 +3006,11 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 			}
 			docs[j] = commitlog.CollectionDocument{ID: mut.Key, Document: doc}
 		}
-		memberPayload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+		memberPayload, err := commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(sc.memberBufs[bi][:0], g.name, docs)
 		if err != nil {
 			return backenddb.CommandWALPayloadBackup{}, false, err
 		}
+		sc.memberBufs[bi] = memberPayload
 		members[bi] = commitlog.CompositeMutationMember{
 			Kind:          commitlog.CommandKindCollectionUpdateBatchByID,
 			Incarnation:   g.incarnation,
@@ -2966,6 +3029,9 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 	if planned > commitlog.MaxCompositeMutationPayloadBytesV1 {
 		return backenddb.CommandWALPayloadBackup{}, false, memtable.ErrCOWCapacity
 	}
+	// EncodeCompositeMutationPayloadTrustedTo copies every member payload into
+	// this freshly allocated slice before StageWaveRebasedIntent returns, so
+	// sc.memberBufs never aliases past return.
 	payload, err := commitlog.EncodeCompositeMutationPayloadTrustedTo(make([]byte, 0, planned), members)
 	if err != nil {
 		return backenddb.CommandWALPayloadBackup{}, false, err

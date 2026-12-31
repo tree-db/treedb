@@ -3436,11 +3436,11 @@ func resolveCommandWALDecisionForIntent(intent compresspolicy.Intent, rawLen int
 }
 
 func tryEncodeRawKVZstd(dst, raw []byte) []byte {
-	enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder)
+	enc := acquireCollectionBatchZstdEnc()
 	if enc == nil {
 		return nil
 	}
-	defer collectionBatchZstdEncPool.Put(enc)
+	defer releaseCollectionBatchZstdEnc(enc)
 	return enc.EncodeAll(raw, dst[:0])
 }
 
@@ -4299,9 +4299,9 @@ func collectionBatchZstdMaxEncodedLen(n int) int {
 	if n <= 0 {
 		return 0
 	}
-	if enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder); enc != nil {
+	if enc := acquireCollectionBatchZstdEnc(); enc != nil {
 		maxLen := enc.MaxEncodedSize(n)
-		collectionBatchZstdEncPool.Put(enc)
+		releaseCollectionBatchZstdEnc(enc)
 		if maxLen > 0 {
 			return maxLen
 		}
@@ -4361,7 +4361,10 @@ func CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent(docCount int, r
 	return ws
 }
 
-const collectionBatchZstdWindowSize = 512 << 10
+const (
+	collectionBatchZstdWindowSize    = 512 << 10
+	collectionBatchZstdStrongPoolMax = 32
+)
 
 var collectionBatchZstdEncPool = sync.Pool{
 	New: func() any {
@@ -4373,6 +4376,43 @@ var collectionBatchZstdEncPool = sync.Pool{
 		)
 		return enc
 	},
+}
+
+type collectionBatchZstdEncStrongPool struct {
+	mu   sync.Mutex
+	free []*zstd.Encoder
+}
+
+var globalCollectionBatchZstdEncPool collectionBatchZstdEncStrongPool
+
+func acquireCollectionBatchZstdEnc() *zstd.Encoder {
+	p := &globalCollectionBatchZstdEncPool
+	p.mu.Lock()
+	if n := len(p.free); n > 0 {
+		enc := p.free[n-1]
+		p.free[n-1] = nil
+		p.free = p.free[:n-1]
+		p.mu.Unlock()
+		return enc
+	}
+	p.mu.Unlock()
+	enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder)
+	return enc
+}
+
+func releaseCollectionBatchZstdEnc(enc *zstd.Encoder) {
+	if enc == nil {
+		return
+	}
+	p := &globalCollectionBatchZstdEncPool
+	p.mu.Lock()
+	if len(p.free) < collectionBatchZstdStrongPoolMax {
+		p.free = append(p.free, enc)
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	collectionBatchZstdEncPool.Put(enc)
 }
 
 var collectionBatchZstdDecPool = sync.Pool{
@@ -4929,11 +4969,11 @@ func tryEncodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) (out []byt
 }
 
 func tryEncodeCollectionInsertBatchZstdWithLimitTo(dst, raw []byte, total, maxSavedLen int) (out []byte, compLen int, ok bool) {
-	enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder)
+	enc := acquireCollectionBatchZstdEnc()
 	if enc == nil {
 		return nil, 0, false
 	}
-	defer collectionBatchZstdEncPool.Put(enc)
+	defer releaseCollectionBatchZstdEnc(enc)
 
 	maxZstd := enc.MaxEncodedSize(total)
 	if maxZstd <= 0 {

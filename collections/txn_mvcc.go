@@ -608,6 +608,32 @@ func (cs *txnCommitShardTable) tryReserveKeyVerSlot() bool {
 	}
 }
 
+// tryReserveKeyVerSlots reserves up to maxWant global keyVer budget slots in a
+// single CAS loop outside shard locks. To avoid starving existing-key updates
+// or causing spurious hard evictions near the hard cap, batch reservations stop
+// at 87.5% of txnKeyVerHardMaxEntries and fall back to per-key reservation.
+func (cs *txnCommitShardTable) tryReserveKeyVerSlots(maxWant int) int {
+	if maxWant <= 0 {
+		return 0
+	}
+	const batchCap = int64(txnKeyVerHardMaxEntries - txnKeyVerHardMaxEntries/8)
+	want64 := int64(maxWant)
+	for {
+		cur := cs.totalKeyVer.Load()
+		if cur >= batchCap {
+			return 0
+		}
+		headroom := batchCap - cur
+		want := want64
+		if want > headroom {
+			want = headroom
+		}
+		if cs.totalKeyVer.CompareAndSwap(cur, cur+want) {
+			return int(want)
+		}
+	}
+}
+
 func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq uint64) int {
 	deleted := 0
 	var minRemaining uint64
@@ -11169,11 +11195,38 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 }
 
 func (tx *Transaction) recordCommittedKeyInLockedShard(cs *txnCommitShardTable, s *txnKeyVerShard, shardIdx int, heldShardMask uint64, colName, docKey string, newSeq uint64, minSeq *uint64, crossScannedMask *uint64) {
-	k := txnKeyID{collection: colName, docID: docKey}
-	if tx.isNoopRebaseKeyLocked(k) {
-		return
+	tx.recordCommittedKeyInLockedShardFast(cs, s, shardIdx, heldShardMask, colName, docKey, newSeq, minSeq, crossScannedMask, nil, nil, nil)
+}
+
+func (tx *Transaction) recordCommittedKeyInLockedShardFast(
+	cs *txnCommitShardTable,
+	s *txnKeyVerShard,
+	shardIdx int,
+	heldShardMask uint64,
+	colName, docKey string,
+	newSeq uint64,
+	minSeq *uint64,
+	crossScannedMask *uint64,
+	cachedCol *string,
+	cachedMap *map[string]uint32,
+	preReserved *int,
+) {
+	if tx.cold != nil && len(tx.cold.noopRebaseKeys) > 0 {
+		if tx.isNoopRebaseKeyLocked(txnKeyID{collection: colName, docID: docKey}) {
+			return
+		}
 	}
-	if m := s.keyVerMapLocked(colName); m != nil {
+	var m map[string]uint32
+	if cachedCol != nil && *cachedMap != nil && *cachedCol == colName {
+		m = *cachedMap
+	} else {
+		m = s.keyVerMapLocked(colName)
+		if cachedCol != nil && m != nil {
+			*cachedCol = colName
+			*cachedMap = m
+		}
+	}
+	if m != nil {
 		if slot, exists := m[docKey]; exists {
 			// Mutate the flat uint64 version slot in place so Go 1.26
 			// SwissMap never replaces the stored owned key string with
@@ -11192,16 +11245,34 @@ func (tx *Transaction) recordCommittedKeyInLockedShard(cs *txnCommitShardTable, 
 		*minSeq = tx.manager.minActiveTxnSeq(tx)
 		cs.pruneStaleShardLocked(s, *minSeq)
 		updateShardPruneAtLocked(s)
+		m = nil
+		if cachedCol != nil {
+			*cachedCol = ""
+			*cachedMap = nil
+		}
 	}
-	// Atomically reserve a global budget slot via CAS so concurrent
-	// shard insertions can never exceed txnKeyVerHardMaxEntries.
-	reserved := cs.tryReserveKeyVerSlot()
+	// Atomically reserve a global budget slot via pre-reserved batch
+	// budget or CAS so concurrent shard insertions can never exceed
+	// txnKeyVerHardMaxEntries.
+	var reserved bool
+	if preReserved != nil && *preReserved > 0 {
+		*preReserved--
+		reserved = true
+	} else {
+		reserved = cs.tryReserveKeyVerSlot()
+	}
 	if !reserved {
 		*minSeq = tx.manager.minActiveTxnSeq(tx)
 		shardBit := uint64(1) << uint(shardIdx)
 		if *crossScannedMask&shardBit == 0 {
 			*crossScannedMask |= shardBit
-			if cs.pruneStaleShardLocked(s, *minSeq) > 0 {
+			deleted := cs.pruneStaleShardLocked(s, *minSeq)
+			m = nil
+			if cachedCol != nil {
+				*cachedCol = ""
+				*cachedMap = nil
+			}
+			if deleted > 0 {
 				updateShardPruneAtLocked(s)
 				reserved = cs.tryReserveKeyVerSlot()
 			}
@@ -11216,6 +11287,11 @@ func (tx *Transaction) recordCommittedKeyInLockedShard(cs *txnCommitShardTable, 
 	if !reserved {
 		if s.entryCount > 0 {
 			_, reserved = cs.hardEvictShardLocked(s, shardIdx, newSeq, true)
+			m = nil
+			if cachedCol != nil {
+				*cachedCol = ""
+				*cachedMap = nil
+			}
 		} else {
 			// Destination shard is empty so local eviction cannot free a
 			// slot; make a single bounded attempt to evict a nonempty
@@ -11226,6 +11302,11 @@ func (tx *Transaction) recordCommittedKeyInLockedShard(cs *txnCommitShardTable, 
 				// No nonempty shard could be evicted; advance this
 				// shard's eviction watermark so no conflict is lost.
 				cs.hardEvictShardLocked(s, shardIdx, newSeq, false)
+				m = nil
+				if cachedCol != nil {
+					*cachedCol = ""
+					*cachedMap = nil
+				}
 			}
 		}
 	}
@@ -11236,7 +11317,13 @@ func (tx *Transaction) recordCommittedKeyInLockedShard(cs *txnCommitShardTable, 
 		// unbudgeted entry.
 		return
 	}
-	m := s.ensureKeyVerMapLocked(colName)
+	if m == nil || (cachedCol != nil && *cachedCol != colName) {
+		m = s.ensureKeyVerMapLocked(colName)
+		if cachedCol != nil {
+			*cachedCol = colName
+			*cachedMap = m
+		}
+	}
 	// Intern docID into the shard's own bounded chunked key slab (or
 	// strings.Clone for keys > 256 B) so a surviving keyVer entry
 	// cannot retain an InsertBatch idSlab after tx closes.
@@ -11715,7 +11802,18 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 		var (
 			crossScannedMask uint64
 			toReleaseRebase  []*txnRebaseInFlightEntry
+			preReserved      int
 		)
+		if recordKeys && len(p.hookShardOps) > 0 {
+			preReserved = cs.tryReserveKeyVerSlots(len(p.hookShardOps))
+			if preReserved > 0 {
+				defer func() {
+					if preReserved > 0 {
+						cs.totalKeyVer.Add(-int64(preReserved))
+					}
+				}()
+			}
+		}
 		// Lock 1 shard at a time (ascending 0..63) instead of holding all
 		// touched shards simultaneously — eliminates the 64-shard global lock
 		// convoy on multi-key batches while keeping keyVer publish + inFlight
@@ -11724,6 +11822,10 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 			idx := bits.TrailingZeros64(mask)
 			s := &cs.shards[idx]
 			ops := p.hookShardOps[p.hookShardStart[idx]:p.hookShardEnd[idx]]
+			var (
+				cachedCol string
+				cachedMap map[string]uint32
+			)
 			s.mu.Lock()
 			for i := range ops {
 				op := &ops[i]
@@ -11731,7 +11833,7 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 					continue
 				}
 				if recordKeys {
-					tx.recordCommittedKeyInLockedShard(cs, s, idx, uint64(1)<<uint(idx), op.colName, op.docKey, newSeq, &minSeq, &crossScannedMask)
+					tx.recordCommittedKeyInLockedShardFast(cs, s, idx, uint64(1)<<uint(idx), op.colName, op.docKey, newSeq, &minSeq, &crossScannedMask, &cachedCol, &cachedMap, &preReserved)
 				}
 				k := txnKeyID{collection: op.colName, docID: op.docKey}
 				if op.allowRebaseShare {
@@ -11750,6 +11852,10 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 				}
 			}
 			s.mu.Unlock()
+		}
+		if preReserved > 0 {
+			cs.totalKeyVer.Add(-int64(preReserved))
+			preReserved = 0
 		}
 		for _, entry := range toReleaseRebase {
 			releaseTxnRebaseInFlightEntry(entry)

@@ -3,12 +3,14 @@ package sql
 import (
 	"bytes"
 	"context"
+	stdsql "database/sql"
 	"encoding/json"
 	"math"
 	"reflect"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 )
@@ -687,4 +689,202 @@ func BenchmarkSanitizeForBSON(b *testing.B) {
 			b.Fatal("nil result")
 		}
 	}
+}
+
+func TestNotNullIncFastPath_SkipsTupleExtractAndEnforcesNullMissing(t *testing.T) {
+	ctx := context.Background()
+	balCol := &collections.RowColumnDef{Name: "balance", Type: collections.RowColInt64, DeclaredType: "BIGINT", Nullable: false}
+	colB := &collections.RowColumnDef{Name: "b", Type: collections.RowColInt64, DeclaredType: "BIGINT", Nullable: false}
+
+	// (a) Flat sorted JSON with existing numeric NOT NULL field verifies both delta!=0 and delta==0.
+	for _, tc := range []struct {
+		name  string
+		doc   string
+		ops   []compiledUpdateOp
+		chg   bool
+		verOK bool
+	}{
+		{
+			name:  "delta_nonzero_verified",
+			doc:   `{"balance":100,"id":1}`,
+			ops:   []compiledUpdateOp{{Path: "balance", Kind: updateOpInc, DeltaI64: 5, RowCol: balCol}},
+			chg:   true,
+			verOK: true,
+		},
+		{
+			name:  "delta_zero_verified",
+			doc:   `{"balance":100,"id":1}`,
+			ops:   []compiledUpdateOp{{Path: "balance", Kind: updateOpInc, DeltaI64: 0, RowCol: balCol}},
+			chg:   false,
+			verOK: true,
+		},
+		{
+			name:  "explicit_null_nonzero_unverified",
+			doc:   `{"balance":null,"id":1}`,
+			ops:   []compiledUpdateOp{{Path: "balance", Kind: updateOpInc, DeltaI64: 5, RowCol: balCol}},
+			chg:   false,
+			verOK: false,
+		},
+		{
+			name:  "explicit_null_zero_unverified",
+			doc:   `{"balance":null,"id":1}`,
+			ops:   []compiledUpdateOp{{Path: "balance", Kind: updateOpInc, DeltaI64: 0, RowCol: balCol}},
+			chg:   false,
+			verOK: false,
+		},
+		{
+			name:  "missing_field_unverified",
+			doc:   `{"id":1}`,
+			ops:   []compiledUpdateOp{{Path: "balance", Kind: updateOpInc, DeltaI64: 5, RowCol: balCol}},
+			chg:   false,
+			verOK: false,
+		},
+		{
+			name:  "multi_col_b_null_unverified",
+			doc:   `{"a":10,"b":null,"id":1}`,
+			ops:   []compiledUpdateOp{{Path: "a", Kind: updateOpInc, DeltaI64: 1, RowCol: &collections.RowColumnDef{Name: "a", Type: collections.RowColInt64, DeclaredType: "BIGINT", Nullable: false}}, {Path: "b", Kind: updateOpInc, DeltaI64: 1, RowCol: colB}},
+			chg:   true,
+			verOK: false,
+		},
+		{
+			name:  "duplicate_key_unverified",
+			doc:   `{"balance":1,"balance":2,"id":1}`,
+			ops:   []compiledUpdateOp{{Path: "balance", Kind: updateOpInc, DeltaI64: 1, RowCol: balCol}},
+			chg:   true,
+			verOK: false,
+		},
+		{
+			name:  "unsorted_keys_unverified",
+			doc:   `{"id":1,"balance":100}`,
+			ops:   []compiledUpdateOp{{Path: "balance", Kind: updateOpInc, DeltaI64: 1, RowCol: balCol}},
+			chg:   true,
+			verOK: false,
+		},
+		{
+			name:  "path_mismatch_unverified",
+			doc:   `{"Balance":100,"id":1}`,
+			ops:   []compiledUpdateOp{{Path: "Balance", Kind: updateOpInc, DeltaI64: 1, RowCol: balCol}},
+			chg:   true,
+			verOK: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, chg, verified, err := patchJSONDocumentVerified([]byte(tc.doc), tc.ops)
+			if err != nil {
+				t.Fatalf("patchJSONDocumentVerified(%s): %v", tc.doc, err)
+			}
+			if chg != tc.chg || verified != tc.verOK {
+				t.Fatalf("got (chg=%v, verified=%v), want (%v, %v)", chg, verified, tc.chg, tc.verOK)
+			}
+		})
+	}
+
+	// (e) Generated column forces notNullIncVerified=false even on a flat valid JSON doc.
+	t.Run("generated_col_forces_unverified", func(t *testing.T) {
+		schemaWithGen := &collections.RowSchema{
+			Columns: []collections.RowColumnDef{
+				{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", PrimaryKey: true},
+				*balCol,
+				{Name: "doubled", Type: collections.RowColInt64, DeclaredType: "BIGINT", GeneratedExpr: "balance * 2"},
+			},
+		}
+		_, _, _, verified, err := patchDocBytesWithGeneratedColsMatProjIntoCore(
+			nil, ctx, nil, nil, schemaWithGen, "accounts", []byte("1"),
+			collections.DocumentFormatJSON, []byte(`{"balance":100,"doubled":200,"id":1}`),
+			nil, false,
+			[]compiledUpdateOp{{Path: "balance", Kind: updateOpInc, DeltaI64: 5, RowCol: balCol}},
+			nil, nil, nil, nil, false,
+		)
+		if err != nil {
+			t.Fatalf("patchDocBytesWithGeneratedColsMatProjIntoCore: %v", err)
+		}
+		if verified {
+			t.Fatalf("expected notNullIncVerified=false when schema has generated column")
+		}
+	})
+
+	// (b)-(d) End-to-end SQL enforcement: null, missing, delta==0, and multi-col must return SQLSTATE 23502.
+	t.Run("sql_enforces_23502", func(t *testing.T) {
+		db, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, t.TempDir()))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		backend, err := db.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("backend: %v", err)
+		}
+		mgr := collections.NewCollectionManager(backend)
+		defer func() { _ = mgr.Close() }()
+		sqlDB := OpenDB(mgr)
+		defer func() { _ = sqlDB.Close() }()
+
+		if _, err := sqlDB.ExecContext(ctx, "CREATE TABLE nn_fast (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL) ENGINE = document WITH (document_format = 'json')"); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		col, err := mgr.OpenCollection("nn_fast")
+		if err != nil {
+			t.Fatalf("open col: %v", err)
+		}
+		meta := col.Meta()
+		pkCol := meta.Options.DocumentConstraints.Columns[0].ToRowColumnDef()
+		putRaw := func(id int64, raw string) {
+			encID, eErr := collections.EncodeRowPrimaryKeyID(pkCol, collections.RowValue{Int64: id})
+			if eErr != nil {
+				t.Fatalf("encode id %d: %v", id, eErr)
+			}
+			if _, iErr := col.Insert(encID, []byte(raw)); iErr != nil {
+				t.Fatalf("insert %d: %v", id, iErr)
+			}
+		}
+		putRaw(1, `{"a":10,"b":null,"id":1}`) // explicit NULL b
+		putRaw(2, `{"a":10,"id":2}`)          // missing b
+		putRaw(3, `{"a":10,"b":20,"id":3}`)   // valid flat sorted row
+
+		for _, tc := range []struct {
+			name    string
+			sql     string
+			wantErr bool
+		}{
+			{"null_nonzero", "UPDATE nn_fast SET b = b + 1 WHERE id = 1", true},
+			{"null_zero", "UPDATE nn_fast SET b = b + 0 WHERE id = 1", true},
+			{"missing_nonzero", "UPDATE nn_fast SET b = b + 1 WHERE id = 2", true},
+			{"missing_zero", "UPDATE nn_fast SET b = b + 0 WHERE id = 2", true},
+			{"multi_col_b_null", "UPDATE nn_fast SET a = a + 1, b = b + 1 WHERE id = 1", true},
+			{"from_values_null", "UPDATE nn_fast SET a = a + v.d, b = b + v.d FROM (VALUES (1, 1)) AS v(id, d) WHERE nn_fast.id = v.id", true},
+			{"from_values_missing", "UPDATE nn_fast SET b = b + v.d FROM (VALUES (2, 1)) AS v(id, d) WHERE nn_fast.id = v.id", true},
+			{"valid_nonzero", "UPDATE nn_fast SET a = a + 5, b = b + 7 WHERE id = 3", false},
+			{"valid_zero", "UPDATE nn_fast SET b = b + 0 WHERE id = 3", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tx, err := sqlDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+				if err != nil {
+					t.Fatalf("begin: %v", err)
+				}
+				_, err = tx.ExecContext(ctx, tc.sql)
+				if err == nil {
+					err = tx.Commit()
+				} else {
+					_ = tx.Rollback()
+				}
+				if tc.wantErr {
+					if !hasSQLState(err, "23502") {
+						t.Fatalf("got err=%v, want SQLSTATE 23502", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			})
+		}
+
+		var a3, b3 int64
+		if err := sqlDB.QueryRowContext(ctx, "SELECT a, b FROM nn_fast WHERE id = 3").Scan(&a3, &b3); err != nil {
+			t.Fatalf("select row 3: %v", err)
+		}
+		if a3 != 15 || b3 != 27 {
+			t.Fatalf("row 3=(%d, %d), want (15, 27)", a3, b3)
+		}
+	})
 }

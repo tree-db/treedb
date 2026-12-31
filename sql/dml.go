@@ -4397,12 +4397,10 @@ func prepareInsertDocsWithMgr(
 }
 
 // serialReserveBlockSize controls how many serial IDs are reserved per durable
-// high-water write. Post-ELR mutex profiling (25dbdf04, c=64 durable pgwire at
-// 8.2k TPS) showed nextSerialValue accounted for 993 ms (17.1%) of total mutex
-// delay at block size 64 (~128 persists/sec under entry.mu). Reserving 4096 IDs
-// cuts durable high-water writes by 64x (~2 persists/sec) with the same
-// gap-on-crash contract.
-const serialReserveBlockSize int64 = 4096
+// high-water write. Reserving 65536 IDs with a 50% async prefetch runway
+// (32768 IDs) keeps durable high-water writes off the hot path at 150K-300K+
+// TPS while preserving the same gap-on-crash contract.
+const serialReserveBlockSize int64 = 65536
 
 type serialTableKey struct {
 	dbID  any
@@ -4488,11 +4486,11 @@ func (e *serialSeqEntry) runPrefetch(
 	e.mu.Lock()
 	if !e.evicted && e.initialized && targetHW > e.persistedHighWater {
 		e.persistedHighWater = targetHW
-		e.prefetchActive.Store(false)
-		cleared = true
 		if e.curAtomic.Load() >= 0 {
 			e.highWaterAtomic.Store(targetHW)
 		}
+		e.prefetchActive.Store(false)
+		cleared = true
 	}
 	e.mu.Unlock()
 }
@@ -4871,8 +4869,9 @@ func nextSerialValue(
 				}
 				nextVal := c + 1
 				if e.curAtomic.CompareAndSwap(c, nextVal) {
+					trigger := hw - serialReserveBlockSize/2
 					if hw < math.MaxInt64 &&
-						nextVal == hw-serialReserveBlockSize/4 &&
+						c < trigger && nextVal >= trigger &&
 						serialTableResetActive.Load() == 0 &&
 						e.prefetchActive.CompareAndSwap(false, true) {
 						e.startPrefetch(mgr, table, colName, hw)
@@ -4949,6 +4948,135 @@ func nextSerialValue(
 		entry.armFastPathLocked()
 		entry.mu.Unlock()
 		return next, nil
+	}
+}
+
+func nextSerialValues(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	table string,
+	colName string,
+	count int,
+) (int64, error) {
+	if count <= 0 {
+		return 0, nil
+	}
+	if count == 1 {
+		return nextSerialValue(ctx, mgr, col, table, colName)
+	}
+	n := int64(count)
+	if scope := stagedSerialScopeFromContext(ctx, table); scope != nil {
+		first := int64(0)
+		for i := 0; i < count; i++ {
+			v, err := scope.next(colName)
+			if err != nil {
+				return 0, err
+			}
+			if i == 0 {
+				first = v
+			}
+		}
+		return first, nil
+	}
+	var dbID any
+	if mgr != nil {
+		dbID = mgr.BackendIdentity()
+	}
+	key := serialSeqKey{dbID: dbID, table: table, column: colName}
+	if serialTableResetActive.Load() == 0 {
+		if v, ok := serialSeqFastMap.Load(key); ok {
+			e := v.(*serialSeqEntry)
+			for {
+				c := e.curAtomic.Load()
+				hw := e.highWaterAtomic.Load()
+				if c < 0 || n > math.MaxInt64-c || c+n > hw {
+					break
+				}
+				endVal := c + n
+				if e.curAtomic.CompareAndSwap(c, endVal) {
+					trigger := hw - serialReserveBlockSize/2
+					if hw < math.MaxInt64 &&
+						c < trigger && endVal >= trigger &&
+						serialTableResetActive.Load() == 0 &&
+						e.prefetchActive.CompareAndSwap(false, true) {
+						e.startPrefetch(mgr, table, colName, hw)
+					}
+					return c + 1, nil
+				}
+			}
+		}
+	}
+	for {
+		entry := lockSerialSeqEntry(key)
+		if !entry.initialized {
+			persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
+			if err != nil {
+				entry.mu.Unlock()
+				return 0, err
+			}
+			maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
+			if err != nil {
+				entry.mu.Unlock()
+				return 0, err
+			}
+			if persisted > maxVal {
+				maxVal = persisted
+			}
+			entry.cur = maxVal
+			entry.persistedHighWater = persisted
+			entry.initialized = true
+		}
+		if n > math.MaxInt64-entry.cur {
+			entry.mu.Unlock()
+			return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
+		}
+		if entry.cur+n > entry.persistedHighWater {
+			// Strict lock order: acquire prefetchMu outside e.mu to serialize
+			// against any in-flight async high-water prefetch without deadlock.
+			entry.mu.Unlock()
+			entry.prefetchMu.Lock()
+			entry.mu.Lock()
+			if entry.evicted {
+				entry.mu.Unlock()
+				entry.prefetchMu.Unlock()
+				continue
+			}
+			entry.disarmFastPathLocked()
+			if n > math.MaxInt64-entry.cur {
+				entry.mu.Unlock()
+				entry.prefetchMu.Unlock()
+				return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
+			}
+			if entry.cur+n > entry.persistedHighWater {
+				remaining := math.MaxInt64 - entry.cur
+				step := serialReserveBlockSize
+				if n > step {
+					step = n
+				}
+				if remaining < step {
+					step = remaining
+				}
+				newHighWater := entry.cur + step
+				if err := persistSerialValueFn(mgr, table, colName, newHighWater); err != nil {
+					entry.mu.Unlock()
+					entry.prefetchMu.Unlock()
+					return 0, err
+				}
+				entry.persistedHighWater = newHighWater
+			}
+			start := entry.cur + 1
+			entry.cur += n
+			entry.armFastPathLocked()
+			entry.mu.Unlock()
+			entry.prefetchMu.Unlock()
+			return start, nil
+		}
+		start := entry.cur + 1
+		entry.cur += n
+		entry.armFastPathLocked()
+		entry.mu.Unlock()
+		return start, nil
 	}
 }
 

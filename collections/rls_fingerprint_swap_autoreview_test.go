@@ -3,9 +3,105 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 )
+
+func TestAutoreview_AccessFlagsRequireMetaVersionV9(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta CollectionMeta
+	}{
+		{
+			name: "requires_rls",
+			meta: CollectionMeta{
+				Name:        "v9_rls",
+				RequiresRLS: true,
+				Options:     CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			},
+		},
+		{
+			name: "private_staging",
+			meta: CollectionMeta{
+				Name:           "v9_staging",
+				PrivateStaging: true,
+				Options:        CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			},
+		},
+		{
+			name: "requires_rls_and_document_constraints",
+			meta: CollectionMeta{
+				Name:        "v9_rls_dc",
+				RequiresRLS: true,
+				Options: CollectionOptions{
+					Engine:         EngineDocument,
+					DocumentFormat: DocumentFormatJSON,
+					DocumentConstraints: &DocumentConstraints{
+						Columns: []DocumentColumnConstraint{{Name: "id", Type: RowColInt64}},
+					},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := encodeCollectionMeta(tc.meta)
+			if err != nil {
+				t.Fatalf("encodeCollectionMeta: %v", err)
+			}
+			unwrapped, err := decodeCollectionMetaEnvelope(raw)
+			if err != nil {
+				t.Fatalf("decodeCollectionMetaEnvelope: %v", err)
+			}
+			var disk collectionMetaDisk
+			if err := json.Unmarshal(unwrapped, &disk); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if disk.Version != collectionMetaVersionV9 {
+				t.Fatalf("encoded version = %d, want %d", disk.Version, collectionMetaVersionV9)
+			}
+			got, err := decodeCollectionMeta(raw)
+			if err != nil {
+				t.Fatalf("decodeCollectionMeta(v9): %v", err)
+			}
+			if got.RequiresRLS != tc.meta.RequiresRLS || got.PrivateStaging != tc.meta.PrivateStaging {
+				t.Fatalf("decoded flags = (rls=%v, staging=%v), want (%v, %v)", got.RequiresRLS, got.PrivateStaging, tc.meta.RequiresRLS, tc.meta.PrivateStaging)
+			}
+
+			// Older disk versions (V7/V8) smuggling RequiresRLS or PrivateStaging must fail closed.
+			for _, badVer := range []int{collectionMetaVersion, collectionMetaVersionV8} {
+				badDisk := disk
+				badDisk.Version = badVer
+				badJSON, err := json.Marshal(badDisk)
+				if err != nil {
+					t.Fatalf("json.Marshal(bad v%d): %v", badVer, err)
+				}
+				badEnv, err := encodeCollectionMetaEnvelope(badJSON)
+				if err != nil {
+					t.Fatalf("encodeCollectionMetaEnvelope(bad v%d): %v", badVer, err)
+				}
+				if _, err := decodeCollectionMeta(badEnv); err == nil {
+					t.Fatalf("decodeCollectionMeta accepted v%d record with access flags", badVer)
+				}
+			}
+
+			// Wire/WAL payload round-trip for V9 (when !create).
+			if !tc.meta.PrivateStaging {
+				walPayload, err := EncodeCatalogCreateCollectionCommandWALPayload(tc.meta)
+				if err != nil {
+					t.Fatalf("EncodeCatalogCreateCollectionCommandWALPayload: %v", err)
+				}
+				decWAL, err := DecodeCatalogCreateCollectionCommandWALPayload(walPayload, false)
+				if err != nil {
+					t.Fatalf("DecodeCatalogCreateCollectionCommandWALPayload(v9): %v", err)
+				}
+				if decWAL.RequiresRLS != tc.meta.RequiresRLS {
+					t.Fatalf("decoded WAL RequiresRLS = %v, want %v", decWAL.RequiresRLS, tc.meta.RequiresRLS)
+				}
+			}
+		})
+	}
+}
 
 func TestAutoreview_ProtectionFlagsChangeCatalogFingerprints(t *testing.T) {
 	baseMeta := CollectionMeta{

@@ -430,13 +430,19 @@ func DecodeCatalogCreateCollectionCommandWALPayload(raw []byte, create bool) (Co
 	if err := dec.Decode(&extra); err != io.EOF {
 		return CollectionMeta{}, errors.New("collections: catalog create wire metadata has trailing JSON")
 	}
-	if disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 {
+	if disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 && disk.Version != collectionMetaVersionV9 {
 		return CollectionMeta{}, fmt.Errorf("collections: unsupported wire catalog metadata version %d", disk.Version)
+	}
+	if disk.Version == collectionMetaVersionV9 && !disk.PrivateStaging && !disk.RequiresRLS {
+		return CollectionMeta{}, errors.New("collections: wire catalog metadata version 9 requires private_staging or requires_rls")
+	}
+	if disk.Version < collectionMetaVersionV9 && (disk.PrivateStaging || disk.RequiresRLS) {
+		return CollectionMeta{}, fmt.Errorf("collections: wire catalog metadata version %d cannot define private_staging or requires_rls", disk.Version)
 	}
 	if disk.Version == collectionMetaVersionV8 && disk.Options.DocumentConstraints == nil {
 		return CollectionMeta{}, errors.New("collections: wire catalog metadata version 8 requires document_constraints")
 	}
-	if disk.Version != collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
+	if disk.Version < collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
 		return CollectionMeta{}, fmt.Errorf("collections: wire catalog metadata version %d cannot define document_constraints", disk.Version)
 	}
 	if disk.Name != payload.Collection {

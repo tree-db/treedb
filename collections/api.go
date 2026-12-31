@@ -39,6 +39,7 @@ import (
 )
 
 const (
+	collectionMetaVersionV9      = 9
 	collectionMetaVersionV8      = 8
 	collectionMetaVersion        = 7
 	collectionMetaVersionV6      = 6
@@ -35554,6 +35555,9 @@ func encodeCollectionMeta(meta CollectionMeta) ([]byte, error) {
 }
 
 func encodedCollectionMetaVersion(meta CollectionMeta) int {
+	if meta.PrivateStaging || meta.RequiresRLS {
+		return collectionMetaVersionV9
+	}
 	if meta.Options.DocumentConstraints != nil {
 		return collectionMetaVersionV8
 	}
@@ -35593,10 +35597,13 @@ func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scal
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return CollectionMeta{}, nil, err
 	}
-	if disk.Version != collectionMetaVersionV5 && disk.Version != collectionMetaVersionV6 && disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 {
+	if disk.Version != collectionMetaVersionV5 && disk.Version != collectionMetaVersionV6 && disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 && disk.Version != collectionMetaVersionV9 {
 		return CollectionMeta{}, nil, fmt.Errorf("collections: unsupported collection metadata version %d", disk.Version)
 	}
-	if disk.Version != collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
+	if disk.Version < collectionMetaVersionV9 && (disk.PrivateStaging || disk.RequiresRLS) {
+		return CollectionMeta{}, nil, fmt.Errorf("collections: metadata version %d cannot define private_staging or requires_rls", disk.Version)
+	}
+	if disk.Version < collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
 		return CollectionMeta{}, nil, fmt.Errorf("collections: metadata version %d cannot define document_constraints", disk.Version)
 	}
 	if disk.Version == collectionMetaVersionV5 {

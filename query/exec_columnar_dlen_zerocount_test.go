@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -436,16 +437,29 @@ func TestColumnarMetadataAggs_ZeroCount_ParityAndColdDescriptorBypass(t *testing
 
 	// Cold verification FIRST (before any warm query populates process-wide
 	// section-checksum or block caches for dbDir): reopen cleanly, corrupt
-	// part_descriptor in part 0 on disk, prove Q01-class metadata agg succeeds
-	// (0 bytes of part_descriptor read), while a normal columnar scan fails
-	// closed against part_descriptor checksum.
+	// part_descriptor in part 0 on disk on Unix (where section-scoped mmap
+	// avoids whole-file CRC32), prove Q01-class metadata agg succeeds (0 bytes
+	// of part_descriptor read), while a normal columnar scan fails closed
+	// against part_descriptor checksum. Windows lacks Unix mmap and always
+	// verifies the full segment file, so skip only the on-disk byte flip there.
 	parts := inspectV4PartsOnDisk(t, dbDir)
 	p0 := parts[0]
 	if p0.lc.Descriptor.Length <= 0 {
 		t.Fatalf("expected non-empty part_descriptor in v4 part")
 	}
 	coldCol, coldMgr, closeCold := openCol()
-	restoreDesc := flipFileByteAt(t, p0.segPath, p0.partOff+int64(p0.lc.Descriptor.Offset+p0.lc.Descriptor.Length/2))
+	coldClosed := false
+	closeColdOnce := func() {
+		if !coldClosed {
+			coldClosed = true
+			closeCold()
+		}
+	}
+	defer closeColdOnce()
+	var restoreDesc func()
+	if runtime.GOOS != "windows" {
+		restoreDesc = flipFileByteAt(t, p0.segPath, p0.partOff+int64(p0.lc.Descriptor.Offset+p0.lc.Descriptor.Length/2))
+	}
 	coldMgr.PurgeReadCaches()
 	defer func() {
 		if restoreDesc != nil {
@@ -462,31 +476,29 @@ func TestColumnarMetadataAggs_ZeroCount_ParityAndColdDescriptorBypass(t *testing
 	}
 	coldRes, err := execPlanForTest(t, coldCol, q01Plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2})
 	if err != nil {
-		closeCold()
 		t.Fatalf("cold Q01 metadata agg should not verify/read part_descriptor, got err=%v", err)
 	}
 	if len(coldRes.Rows) != 1 || coldRes.Rows[0].Values[0].I64 != 160 || coldRes.Rows[0].Values[1].I64 != 160 {
-		closeCold()
 		t.Fatalf("cold Q01 rows=%+v want [160 160]", coldRes.Rows)
 	}
 	if coldRes.Stats.PartsTotal != 2 || coldRes.Stats.PartsPruned != 2 || coldRes.Stats.PrimaryDocsRead != 0 {
-		closeCold()
 		t.Fatalf("cold Q01 stats=%+v want PartsTotal=PartsPruned=2 PrimaryDocsRead=0", coldRes.Stats)
 	}
 
-	// Prove the descriptor corruption trips a normal scan (fail-closed!).
-	scanPlan := QueryPlan{
-		Filter:  Gt(Field("mixed_signed"), Lit(Int64Value(5))),
-		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "s", Op: AggSum, Expr: Field("mixed_signed")}}},
+	if restoreDesc != nil {
+		// Prove the descriptor corruption trips a normal scan (fail-closed!).
+		scanPlan := QueryPlan{
+			Filter:  Gt(Field("mixed_signed"), Lit(Int64Value(5))),
+			GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "s", Op: AggSum, Expr: Field("mixed_signed")}}},
+		}
+		if _, err := execPlanForTest(t, coldCol, scanPlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1}); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("normal columnar scan over corrupt part_descriptor err=%v want checksum failure", err)
+		}
+		restoreDesc()
+		restoreDesc = nil
 	}
-	if _, err := execPlanForTest(t, coldCol, scanPlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1}); err == nil || !strings.Contains(err.Error(), "checksum") {
-		closeCold()
-		t.Fatalf("normal columnar scan over corrupt part_descriptor err=%v want checksum failure", err)
-	}
-	restoreDesc()
-	restoreDesc = nil
 	coldMgr.PurgeReadCaches()
-	closeCold()
+	closeColdOnce()
 
 	col, _, closeCol := openCol()
 	cases := []struct {
@@ -779,7 +791,18 @@ func TestColumnarDictLengthsOnly_ParityUTF8NullsAndColdDictBypass(t *testing.T) 
 		t.Fatalf("missing v4 per-column dictionary metadata for url: %+v", p0.lc.Columns)
 	}
 	coldCol, coldMgr, closeCold := openCol()
-	restoreURLDict := flipFileByteAt(t, p0.segPath, p0.partOff+int64(urlColMeta.DictionarySection.Offset+urlColMeta.DictionarySection.Length/2))
+	coldClosed := false
+	closeColdOnce := func() {
+		if !coldClosed {
+			coldClosed = true
+			closeCold()
+		}
+	}
+	defer closeColdOnce()
+	var restoreURLDict func()
+	if runtime.GOOS != "windows" {
+		restoreURLDict = flipFileByteAt(t, p0.segPath, p0.partOff+int64(urlColMeta.DictionarySection.Offset+urlColMeta.DictionarySection.Length/2))
+	}
 	coldMgr.PurgeReadCaches()
 	defer func() {
 		if restoreURLDict != nil {
@@ -799,14 +822,15 @@ func TestColumnarDictLengthsOnly_ParityUTF8NullsAndColdDictBypass(t *testing.T) 
 		),
 		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}}},
 	}
-	if _, err := execPlanForTest(t, coldCol, promotedPlan, execOpts); err == nil || !strings.Contains(err.Error(), "checksum") {
-		closeCold()
-		t.Fatalf("promoted LIKE query over corrupt url part_dictionaries err=%v want checksum failure", err)
+	if restoreURLDict != nil {
+		if _, err := execPlanForTest(t, coldCol, promotedPlan, execOpts); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("promoted LIKE query over corrupt url part_dictionaries err=%v want checksum failure", err)
+		}
+		restoreURLDict()
+		restoreURLDict = nil
 	}
-	restoreURLDict()
-	restoreURLDict = nil
 	coldMgr.PurgeReadCaches()
-	closeCold()
+	closeColdOnce()
 
 	// Clean parity across remaining columns and promoted LIKE query.
 	col, _, closeCol := openCol()
@@ -1081,8 +1105,19 @@ func TestColumnarDictEmptyOnly_ParityRadixMultiKeyTopNAndColdDLENBypass(t *testi
 	phraseDLENPayloadOff := p0.partOff + int64(p0.dlenSec.Offset) + int64(phraseDLENMeta.SectionPayloadOffset(p0.dlenIdx.TableBytes)) + int64(phraseDLENMeta.PayloadLen/2)
 
 	coldCol, coldMgr, closeCold := openCol()
-	restorePhraseDict := flipFileByteAt(t, p0.segPath, p0.partOff+int64(phraseDictSec.Offset+phraseDictSec.Length/2))
-	restorePhraseDLEN := flipFileByteAt(t, p0.segPath, phraseDLENPayloadOff)
+	coldClosed := false
+	closeColdOnce := func() {
+		if !coldClosed {
+			coldClosed = true
+			closeCold()
+		}
+	}
+	defer closeColdOnce()
+	var restorePhraseDict, restorePhraseDLEN func()
+	if runtime.GOOS != "windows" {
+		restorePhraseDict = flipFileByteAt(t, p0.segPath, p0.partOff+int64(phraseDictSec.Offset+phraseDictSec.Length/2))
+		restorePhraseDLEN = flipFileByteAt(t, p0.segPath, phraseDLENPayloadOff)
+	}
 	coldMgr.PurgeReadCaches()
 	defer func() {
 		if restorePhraseDLEN != nil {
@@ -1101,33 +1136,35 @@ func TestColumnarDictEmptyOnly_ParityRadixMultiKeyTopNAndColdDLENBypass(t *testi
 	runDualParity(t, coldCol, refCol, "cold_count_eq_empty", countEqPlan)
 	runDualParity(t, coldCol, refCol, "cold_topn_empty_only", topNEmptyOnlyPlan)
 
-	// Prove corrupt phrase DLEN payload DOES fail closed when LengthsOnly is requested!
-	phraseLenPlan := QueryPlan{
-		GroupBy: &GroupBySpec{Aggs: []AggSpec{
-			{Name: "s", Op: AggSum, Expr: Call("LENGTH", Field("phrase"))},
-		}},
-	}
-	if _, err := execPlanForTest(t, coldCol, phraseLenPlan, execOpts); err == nil || !strings.Contains(err.Error(), "crc32") {
-		closeCold()
-		t.Fatalf("LengthsOnly over corrupt phrase DLEN payload err=%v want crc32 failure", err)
+	if restorePhraseDLEN != nil {
+		// Prove corrupt phrase DLEN payload DOES fail closed when LengthsOnly is requested!
+		phraseLenPlan := QueryPlan{
+			GroupBy: &GroupBySpec{Aggs: []AggSpec{
+				{Name: "s", Op: AggSum, Expr: Call("LENGTH", Field("phrase"))},
+			}},
+		}
+		if _, err := execPlanForTest(t, coldCol, phraseLenPlan, execOpts); err == nil || !strings.Contains(err.Error(), "crc32") {
+			t.Fatalf("LengthsOnly over corrupt phrase DLEN payload err=%v want crc32 failure", err)
+		}
+
+		// Restore DLEN payload (keeping phrase part_dictionaries corrupt) and prove
+		// promoted GROUP BY phrase fails closed against corrupt phrase part_dictionaries!
+		restorePhraseDLEN()
+		restorePhraseDLEN = nil
+		coldMgr.PurgeReadCaches()
 	}
 
-	// Restore DLEN payload (keeping phrase part_dictionaries corrupt) and prove
-	// promoted GROUP BY phrase fails closed against corrupt phrase part_dictionaries!
-	restorePhraseDLEN()
-	restorePhraseDLEN = nil
+	if restorePhraseDict != nil {
+		if _, err := execPlanForTest(t, coldCol, promotedGroupByPlan, execOpts); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("promoted GROUP BY phrase over corrupt phrase part_dictionaries err=%v want checksum failure", err)
+		}
+
+		// Restore phrase dict, purge caches, and confirm full parity across all plans.
+		restorePhraseDict()
+		restorePhraseDict = nil
+	}
 	coldMgr.PurgeReadCaches()
-
-	if _, err := execPlanForTest(t, coldCol, promotedGroupByPlan, execOpts); err == nil || !strings.Contains(err.Error(), "checksum") {
-		closeCold()
-		t.Fatalf("promoted GROUP BY phrase over corrupt phrase part_dictionaries err=%v want checksum failure", err)
-	}
-
-	// Restore phrase dict, purge caches, and confirm full parity across all plans.
-	restorePhraseDict()
-	restorePhraseDict = nil
-	coldMgr.PurgeReadCaches()
-	closeCold()
+	closeColdOnce()
 
 	col, _, closeCol := openCol()
 	defer closeCol()

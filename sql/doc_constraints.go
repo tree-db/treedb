@@ -142,82 +142,71 @@ func memTableColIsJSON(tbl *memTable, id *IdentExpr) bool {
 	return tbl.isDecodedJSON(slot)
 }
 
-func checkDocIntWidthBounds(col collections.RowColumnDef, v int64) error {
+func docIntWidthCheckKind(col collections.RowColumnDef) uint8 {
 	if col.Type == collections.RowColInt64 && col.ArrayElementType == "" {
 		raw := strings.TrimSpace(rowDeclaredSQLType(col))
 		switch len(raw) {
 		case 0:
-			return nil
+			return 0
 		case 3:
 			if strings.EqualFold(raw, "INT") {
-				if v < math.MinInt32 || v > math.MaxInt32 {
-					return schemaErr("22003", "integer out of range for column %q", col.Name)
-				}
-				return nil
+				return 4
 			}
 		case 4:
 			if strings.EqualFold(raw, "INT8") {
-				return nil
+				return 0
 			}
 			if strings.EqualFold(raw, "INT4") {
-				if v < math.MinInt32 || v > math.MaxInt32 {
-					return schemaErr("22003", "integer out of range for column %q", col.Name)
-				}
-				return nil
+				return 4
 			}
 			if strings.EqualFold(raw, "INT2") {
-				if v < math.MinInt16 || v > math.MaxInt16 {
-					return schemaErr("22003", "smallint out of range for column %q", col.Name)
-				}
-				return nil
+				return 2
 			}
 		case 5:
 			if strings.EqualFold(raw, "INT64") {
-				return nil
+				return 0
 			}
 		case 6:
 			if strings.EqualFold(raw, "BIGINT") {
-				return nil
+				return 0
 			}
 			if strings.EqualFold(raw, "SERIAL") {
-				if v < math.MinInt32 || v > math.MaxInt32 {
-					return schemaErr("22003", "integer out of range for column %q", col.Name)
-				}
-				return nil
+				return 4
 			}
 		case 7:
 			if strings.EqualFold(raw, "INTEGER") {
-				if v < math.MinInt32 || v > math.MaxInt32 {
-					return schemaErr("22003", "integer out of range for column %q", col.Name)
-				}
-				return nil
+				return 4
 			}
 		case 8:
 			if strings.EqualFold(raw, "SMALLINT") {
-				if v < math.MinInt16 || v > math.MaxInt16 {
-					return schemaErr("22003", "smallint out of range for column %q", col.Name)
-				}
-				return nil
+				return 2
 			}
 		case 9:
 			if strings.EqualFold(raw, "BIGSERIAL") {
-				return nil
+				return 0
 			}
 		case 11:
 			if strings.EqualFold(raw, "SMALLSERIAL") {
-				if v < math.MinInt16 || v > math.MaxInt16 {
-					return schemaErr("22003", "smallint out of range for column %q", col.Name)
-				}
-				return nil
+				return 2
 			}
 		}
 	}
 	switch TypeFromRowColumn(col).Kind {
 	case SQLTypeInt2:
+		return 2
+	case SQLTypeInt4:
+		return 4
+	}
+	return 0
+}
+
+func checkDocIntWidthBounds(col collections.RowColumnDef, v int64) error {
+	switch docIntWidthCheckKind(col) {
+	case 2:
 		if v < math.MinInt16 || v > math.MaxInt16 {
 			return schemaErr("22003", "smallint out of range for column %q", col.Name)
 		}
-	case SQLTypeInt4:
+	case 4:
 		if v < math.MinInt32 || v > math.MaxInt32 {
 			return schemaErr("22003", "integer out of range for column %q", col.Name)
 		}
@@ -1705,6 +1694,19 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 		}
 	}
 
+	var colIntWidthBuf [16]uint8
+	var colIntWidth []uint8
+	if numCols <= len(colIntWidthBuf) {
+		colIntWidth = colIntWidthBuf[:numCols]
+	} else {
+		colIntWidth = make([]uint8, numCols)
+	}
+	for di, rc := range colDefs {
+		if rc.Type == collections.RowColInt64 {
+			colIntWidth[di] = docIntWidthCheckKind(rc)
+		}
+	}
+
 	for ri, row := range stmt.Rows {
 		if len(row) > len(stmt.Columns) {
 			return nil, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(stmt.Columns))
@@ -1782,28 +1784,37 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 			}
 
 			var rv collections.RowValue
-			if rc.DeclaredType == "TIMESTAMP" && rc.Type == collections.RowColString && isInsertCurrentTimestamp(expr) {
-				if statementTimestamp == "" {
-					if statementTimestamp, err = formatInsertCurrentTimestamp(getStmtCtx()); err != nil {
-						return nil, nil, err
+			fastIntLit := false
+			if rc.Type == collections.RowColInt64 && rc.ArrayElementType == "" {
+				if lit, isLit := expr.(*LiteralExpr); isLit && lit != nil && lit.Val.Kind == query.KindInt64 {
+					rv = collections.RowInt64(lit.Val.I64)
+					fastIntLit = true
+				}
+			}
+			if !fastIntLit {
+				if rc.DeclaredType == "TIMESTAMP" && rc.Type == collections.RowColString && isInsertCurrentTimestamp(expr) {
+					if statementTimestamp == "" {
+						if statementTimestamp, err = formatInsertCurrentTimestamp(getStmtCtx()); err != nil {
+							return nil, nil, err
+						}
 					}
-				}
-				rv = collections.RowString(statementTimestamp)
-			} else {
-				evalCtx := ctx
-				switch expr.(type) {
-				case *LiteralExpr, *ParamExpr:
-				default:
-					evalCtx = getStmtCtx()
-				}
-				if rv, err = evalExprToRowValueContext(evalCtx, expr, params, rc, mgr); err != nil {
-					if rc.Type == collections.RowColInt64 {
-						err = wrapDocIntRangeErr(err)
+					rv = collections.RowString(statementTimestamp)
+				} else {
+					evalCtx := ctx
+					switch expr.(type) {
+					case *LiteralExpr, *ParamExpr:
+					default:
+						evalCtx = getStmtCtx()
 					}
-					return nil, nil, wrapDocNotNullErr(err, rc.Name)
-				}
-				if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && !rc.Nullable && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null")) {
-					return nil, nil, errDocNotNullViolation(rc.Name)
+					if rv, err = evalExprToRowValueContext(evalCtx, expr, params, rc, mgr); err != nil {
+						if rc.Type == collections.RowColInt64 {
+							err = wrapDocIntRangeErr(err)
+						}
+						return nil, nil, wrapDocNotNullErr(err, rc.Name)
+					}
+					if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && !rc.Nullable && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null")) {
+						return nil, nil, errDocNotNullViolation(rc.Name)
+					}
 				}
 			}
 			if ut != nil {
@@ -1816,9 +1827,12 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 					return nil, nil, err
 				}
 			}
-			if rc.Type == collections.RowColInt64 && !rv.IsNull {
-				if err := checkDocIntWidthBounds(rc, rv.Int64); err != nil {
-					return nil, nil, err
+			if w := colIntWidth[di]; w != 0 && !rv.IsNull {
+				if w == 2 && (rv.Int64 < math.MinInt16 || rv.Int64 > math.MaxInt16) {
+					return nil, nil, schemaErr("22003", "smallint out of range for column %q", rc.Name)
+				}
+				if w == 4 && (rv.Int64 < math.MinInt32 || rv.Int64 > math.MaxInt32) {
+					return nil, nil, schemaErr("22003", "integer out of range for column %q", rc.Name)
 				}
 			}
 			cells[di], assigned[di] = rv, true
@@ -1893,9 +1907,12 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 					cells[di], assigned[di] = rv, true
 				}
 			}
-			if rc.Type == collections.RowColInt64 && assigned[di] && !cells[di].IsNull {
-				if err := checkDocIntWidthBounds(rc, cells[di].Int64); err != nil {
-					return nil, nil, err
+			if w := colIntWidth[di]; w != 0 && assigned[di] && !cells[di].IsNull {
+				if w == 2 && (cells[di].Int64 < math.MinInt16 || cells[di].Int64 > math.MaxInt16) {
+					return nil, nil, schemaErr("22003", "smallint out of range for column %q", rc.Name)
+				}
+				if w == 4 && (cells[di].Int64 < math.MinInt32 || cells[di].Int64 > math.MaxInt32) {
+					return nil, nil, schemaErr("22003", "integer out of range for column %q", rc.Name)
 				}
 			}
 			if rc.Name != "_id" && (assigned[di] || provided[di]) {

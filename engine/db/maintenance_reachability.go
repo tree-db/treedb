@@ -1374,6 +1374,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				*wr.ptrs = append(*wr.ptrs, scannedPtr{pageID: pageID, ptr: ptr})
 			}
+			ws := acquireReachabilityOuterLeafWorkerScratch()
+			defer releaseReachabilityOuterLeafWorkerScratch(ws)
+
 			var win *valuelog.ReadAheadWindow
 			ensureWin := func() *valuelog.ReadAheadWindow {
 				if win == nil {
@@ -1386,26 +1389,29 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					releaseLeafBatchReadAheadWindow(win)
 				}
 			}()
-			var seqReader *valuelog.SequentialReader
-			var scratch []byte
-			if runValueLog {
-				win = ensureWin()
-				scratch = make([]byte, 0, page.PageSize)
-				if set, ok := snap.reader.vlogs.(*valuelog.Set); ok && set != nil {
-					seqReader = set.NewSequentialReader()
-					defer seqReader.Close()
-				}
-			}
+			summaryVSet, _ := snap.reader.vlogs.(*valuelog.Set)
 			var (
-				missItems       []pendingOuterLeaf
-				missVPtrs       []page.ValuePtr
-				missDst         [][]byte
-				missArena       []byte
-				lastFileID      uint32
-				lastFileValid   bool
-				lastFileState   leafGenerationScanFileState
-				headerPrefixBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
-				offsetsBuf      [valuelog.MaxFrameK + 1]uint32
+				seqReader     *valuelog.SequentialReader
+				seqReaderInit bool
+			)
+			ensureSeqReader := func() *valuelog.SequentialReader {
+				if !seqReaderInit {
+					seqReaderInit = true
+					if summaryVSet != nil {
+						seqReader = summaryVSet.NewSequentialReader()
+					}
+				}
+				return seqReader
+			}
+			defer func() {
+				if seqReader != nil {
+					seqReader.Close()
+				}
+			}()
+			var (
+				lastFileID    uint32
+				lastFileValid bool
+				lastFileState leafGenerationScanFileState
 			)
 			resolveWorkerFileState := func(fileID uint32) (*leafGenerationScanFileState, error) {
 				if lastFileValid && lastFileID == fileID {
@@ -1448,33 +1454,33 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				if firstPtr.IsGrouped() {
 					// Choose whether to route header decode through the worker's
-					// 128 KiB ReadAheadWindow: share win only when runNeedValueLog
-					// is about to read the same frame payload immediately below,
-					// or when the next distinct fallback frame in this chunk falls
-					// within the same 128 KiB window. Otherwise issue a direct <=3 KiB
-					// header ReadAt to avoid 32x read amplification on sparse runs.
-					// Leaf-totals-only scans (!runValueLog) acquire win lazily here
-					// so dense fallback runs keep read-ahead without allocating a
-					// window for sparse runs.
+					// 128 KiB ReadAheadWindow: when summaryVSet == nil and
+					// runNeedValueLog is true, share win because the same frame
+					// payload will be read immediately below; otherwise (including
+					// grouped frames eligible for ReadLeafFrameValuePtrSummary)
+					// acquire win only when the next distinct frame in this chunk
+					// falls within the same 128 KiB window. Sparse runs issue a
+					// direct <=3 KiB header ReadAt without touching
+					// leafBatchReadAheadWindowPool.
 					var frameWin *valuelog.ReadAheadWindow
-					if runNeedValueLog {
+					if runNeedValueLog && summaryVSet == nil {
 						frameWin = ensureWin()
 					} else {
 						vptr := firstPtr.ValuePtr()
 						start := int64(firstPtr.Offset - 4)
-						if win != nil && win.Contains(vptr.FileID, start, len(headerPrefixBuf)) {
+						if win != nil && win.Contains(vptr.FileID, start, len(ws.headerPrefixBuf)) {
 							frameWin = win
 						} else if runEnd < r.end &&
 							pendingOuterLeaves[runEnd].needLeafTotals &&
 							pendingOuterLeaves[runEnd].fileID == first.fileID &&
 							pendingOuterLeaves[runEnd].offset >= first.offset &&
-							pendingOuterLeaves[runEnd].offset-first.offset <= uint64(valuelog.ReadAheadWindowSlotBytes-len(headerPrefixBuf)) {
+							pendingOuterLeaves[runEnd].offset-first.offset <= uint64(valuelog.ReadAheadWindowSlotBytes-len(ws.headerPrefixBuf)) {
 							frameWin = ensureWin()
 						}
 					}
 					firstRecLen := firstPtr.RecordLength()
 					frameInfo, grouped, err := db.decodeLeafGenerationGroupedFrameInfo(
-						snap, fileState, firstPtr, firstRecLen, frameWin, headerPrefixBuf[:], offsetsBuf[:],
+						snap, fileState, firstPtr, firstRecLen, frameWin, ws.headerPrefixBuf[:], ws.offsetsBuf[:],
 					)
 					if err != nil {
 						return err
@@ -1577,12 +1583,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				})
 			}
 
-			var frameSummary valuelog.LeafFrameValuePtrSummary
-			summaryVSet, _ := snap.reader.vlogs.(*valuelog.Set)
-			appendSummaryPtr := func(item pendingOuterLeaf, ptr page.ValuePtr) {
-				recordScannedPtr(item.pageID, ptr)
-			}
-
 			nextCtxCheck := r.start
 			for j := r.start; j < r.end; {
 				if j >= nextCtxCheck {
@@ -1635,12 +1635,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						j = runEnd
 						continue
 					}
-					hasSummary, sumErr := summaryVSet.ReadLeafFrameValuePtrSummary(pendingOuterLeaves[firstNeed].ptr().ValuePtr(), readChecksum, &frameSummary)
+					hasSummary, sumErr := summaryVSet.ReadLeafFrameValuePtrSummary(pendingOuterLeaves[firstNeed].ptr().ValuePtr(), readChecksum, &ws.frameSummary)
 					if sumErr != nil {
+						ws.frameSummary = valuelog.LeafFrameValuePtrSummary{}
 						wr.err = sumErr
 						return wr
 					}
 					if hasSummary {
+						ws.observeFrameSummary()
 						for idx := j; idx < runEnd; idx++ {
 							item := pendingOuterLeaves[idx]
 							itemPtr := item.ptr()
@@ -1650,18 +1652,18 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							wr.outerLeafRecords++
 							wr.outerLeafBytes += int64(page.PageSize)
 							subIdx := itemPtr.GroupedSubIndex()
-							if frameSummary.K == 0 || subIdx >= frameSummary.K {
-								wr.err = fmt.Errorf("leaf frame summary subindex %d out of range for k=%d: %w", subIdx, frameSummary.K, valuelog.ErrCorrupt)
+							if ws.frameSummary.K == 0 || subIdx >= ws.frameSummary.K {
+								wr.err = fmt.Errorf("leaf frame summary subindex %d out of range for k=%d: %w", subIdx, ws.frameSummary.K, valuelog.ErrCorrupt)
 								return wr
 							}
-							subPtrs := frameSummary.SubIndexPtrs(subIdx)
+							subPtrs := ws.frameSummary.SubIndexPtrs(subIdx)
 							if len(subPtrs) > 0 {
 								wr.recordsScanned += int64(len(subPtrs))
 							} else {
 								wr.recordsScanned++
 							}
 							for _, ptr := range subPtrs {
-								appendSummaryPtr(item, ptr)
+								recordScannedPtr(item.pageID, ptr)
 							}
 						}
 						j = runEnd
@@ -1680,16 +1682,16 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						return wr
 					}
 					if !ok {
-						if seqReader != nil {
-							data, err = seqReader.ReadAppend(firstPtr.ValuePtr(), scratch[:0])
+						if sr := ensureSeqReader(); sr != nil {
+							data, err = sr.ReadAppend(firstPtr.ValuePtr(), ws.ensureScratch())
 							if err != nil {
 								wr.err = err
 								return wr
 							}
-							scratch = data[:0]
+							ws.scratch = data[:0]
 							state = tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
 						} else {
-							data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(firstPtr, scratch[:0], win)
+							data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(firstPtr, ws.ensureScratch(), ensureWin())
 							if err != nil {
 								wr.err = err
 								return wr
@@ -1704,16 +1706,18 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						wr.err = scanErr
 						return wr
 					}
-					scratch = scratch[:0]
+					if ws.scratch != nil {
+						ws.scratch = ws.scratch[:0]
+					}
 					j = runEnd
 					continue
 				}
 
 				// Contiguous grouped-frame run: serve cache hits directly and
 				// batch-read all cache misses in a single frame decode/decrypt
-				// using the worker's sequential ReadAheadWindow.
-				missItems = missItems[:0]
-				missVPtrs = missVPtrs[:0]
+				// using the worker's sequential reader or ReadAheadWindow.
+				ws.missItems = ws.missItems[:0]
+				ws.missVPtrs = ws.missVPtrs[:0]
 				for idx := j; idx < runEnd; idx++ {
 					item := pendingOuterLeaves[idx]
 					itemPtr := item.ptr()
@@ -1736,62 +1740,66 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						}
 						continue
 					}
-					missItems = append(missItems, item)
-					missVPtrs = append(missVPtrs, itemPtr.ValuePtr())
+					ws.missItems = append(ws.missItems, item)
+					ws.missVPtrs = append(ws.missVPtrs, itemPtr.ValuePtr())
 				}
 
-				if len(missItems) > 0 && seqReader != nil {
-					seqState := tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
-					for _, item := range missItems {
-						data, err := seqReader.ReadAppend(item.ptr().ValuePtr(), scratch[:0])
+				if len(ws.missItems) > 0 {
+					if sr := ensureSeqReader(); sr != nil {
+						seqState := tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
+						for _, item := range ws.missItems {
+							data, err := sr.ReadAppend(item.ptr().ValuePtr(), ws.ensureScratch())
+							if err != nil {
+								wr.err = err
+								return wr
+							}
+							ws.scratch = data[:0]
+							if scanErr := scanLeafBytes(item, data, seqState, nil); scanErr != nil {
+								wr.err = scanErr
+								return wr
+							}
+						}
+					} else if len(ws.missItems) == 1 {
+						item := ws.missItems[0]
+						data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(item.ptr(), ws.ensureScratch(), ensureWin())
 						if err != nil {
 							wr.err = err
 							return wr
 						}
-						scratch = data[:0]
-						if scanErr := scanLeafBytes(item, data, seqState, nil); scanErr != nil {
+						if scanErr := scanLeafBytes(item, data, state, nil); scanErr != nil {
 							wr.err = scanErr
 							return wr
 						}
-					}
-				} else if len(missItems) == 1 {
-					item := missItems[0]
-					data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(item.ptr(), scratch[:0], win)
-					if err != nil {
-						wr.err = err
-						return wr
-					}
-					if scanErr := scanLeafBytes(item, data, state, nil); scanErr != nil {
-						wr.err = scanErr
-						return wr
-					}
-					scratch = scratch[:0]
-				} else if len(missItems) > 1 {
-					needBytes := len(missItems) * page.PageSize
-					if cap(missArena) < needBytes {
-						missArena = make([]byte, needBytes)
+						if ws.scratch != nil {
+							ws.scratch = ws.scratch[:0]
+						}
 					} else {
-						missArena = missArena[:needBytes]
-					}
-					if cap(missDst) < len(missItems) {
-						missDst = make([][]byte, len(missItems))
-					} else {
-						missDst = missDst[:len(missItems)]
-					}
-					for mi := range missItems {
-						off := mi * page.PageSize
-						missDst[mi] = missArena[off : off : off+page.PageSize]
-					}
-					vals, err := snap.reader.ReadUnsafeAppendBatchWithWindow(missVPtrs, missDst, win)
-					if err != nil {
-						wr.err = err
-						return wr
-					}
-					batchState := tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
-					for mi, item := range missItems {
-						if scanErr := scanLeafBytes(item, vals[mi], batchState, nil); scanErr != nil {
-							wr.err = scanErr
+						needBytes := len(ws.missItems) * page.PageSize
+						if cap(ws.missArena) < needBytes {
+							ws.missArena = make([]byte, needBytes)
+						} else {
+							ws.missArena = ws.missArena[:needBytes]
+						}
+						if cap(ws.missDst) < len(ws.missItems) {
+							ws.missDst = make([][]byte, len(ws.missItems))
+						} else {
+							ws.missDst = ws.missDst[:len(ws.missItems)]
+						}
+						for mi := range ws.missItems {
+							off := mi * page.PageSize
+							ws.missDst[mi] = ws.missArena[off : off : off+page.PageSize]
+						}
+						vals, err := snap.reader.ReadUnsafeAppendBatchWithWindow(ws.missVPtrs, ws.missDst, ensureWin())
+						if err != nil {
+							wr.err = err
 							return wr
+						}
+						batchState := tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
+						for mi, item := range ws.missItems {
+							if scanErr := scanLeafBytes(item, vals[mi], batchState, nil); scanErr != nil {
+								wr.err = scanErr
+								return wr
+							}
 						}
 					}
 				}
@@ -2421,6 +2429,108 @@ func releaseReachabilityPendingOuterLeaves(bp *[]pendingOuterLeaf) {
 func drainReachabilitySlicePools() {
 	reachabilityScannedPtrBufPool.drain()
 	reachabilityPendingOuterLeafPool.drain()
+}
+
+const (
+	maxPooledReachabilityWorkerScratchBytes     = page.PageSize
+	maxPooledReachabilityWorkerMissItems        = 256
+	maxPooledReachabilityWorkerMissArenaBytes   = maxPooledReachabilityWorkerMissItems * page.PageSize
+	maxPooledReachabilitySummaryDistinctFileIDs = 256
+	maxPooledReachabilitySummaryEntries         = valuelog.MaxFrameK
+	maxPooledReachabilitySummaryPtrs            = 4096
+)
+
+type reachabilityOuterLeafWorkerScratch struct {
+	frameSummary    valuelog.LeafFrameValuePtrSummary
+	scratch         []byte
+	headerPrefixBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
+	offsetsBuf      [valuelog.MaxFrameK + 1]uint32
+	missItems       []pendingOuterLeaf
+	missVPtrs       []page.ValuePtr
+	missDst         [][]byte
+	missArena       []byte
+	maxSummaryPtrs  int
+}
+
+func (s *reachabilityOuterLeafWorkerScratch) ensureScratch() []byte {
+	if s.scratch == nil {
+		s.scratch = make([]byte, 0, page.PageSize)
+	}
+	return s.scratch[:0]
+}
+
+func (s *reachabilityOuterLeafWorkerScratch) observeFrameSummary() {
+	totalPtrs := 0
+	for i := range s.frameSummary.Entries {
+		totalPtrs += len(s.frameSummary.Entries[i].Ptrs)
+	}
+	if totalPtrs > s.maxSummaryPtrs {
+		s.maxSummaryPtrs = totalPtrs
+	}
+}
+
+func (s *reachabilityOuterLeafWorkerScratch) resetForPool() {
+	if cap(s.scratch) > maxPooledReachabilityWorkerScratchBytes {
+		s.scratch = nil
+	} else if s.scratch != nil {
+		s.scratch = s.scratch[:0]
+	}
+	if cap(s.missItems) > maxPooledReachabilityWorkerMissItems {
+		s.missItems = nil
+	} else if s.missItems != nil {
+		clear(s.missItems[:cap(s.missItems)])
+		s.missItems = s.missItems[:0]
+	}
+	if cap(s.missVPtrs) > maxPooledReachabilityWorkerMissItems {
+		s.missVPtrs = nil
+	} else if s.missVPtrs != nil {
+		clear(s.missVPtrs[:cap(s.missVPtrs)])
+		s.missVPtrs = s.missVPtrs[:0]
+	}
+	if cap(s.missDst) > maxPooledReachabilityWorkerMissItems {
+		s.missDst = nil
+	} else if s.missDst != nil {
+		clear(s.missDst[:cap(s.missDst)])
+		s.missDst = s.missDst[:0]
+	}
+	if cap(s.missArena) > maxPooledReachabilityWorkerMissArenaBytes {
+		s.missArena = nil
+	} else if s.missArena != nil {
+		s.missArena = s.missArena[:0]
+	}
+	if cap(s.frameSummary.DistinctFileIDs) > maxPooledReachabilitySummaryDistinctFileIDs ||
+		cap(s.frameSummary.Entries) > maxPooledReachabilitySummaryEntries ||
+		s.maxSummaryPtrs > maxPooledReachabilitySummaryPtrs {
+		s.frameSummary = valuelog.LeafFrameValuePtrSummary{}
+	} else {
+		if s.frameSummary.Entries != nil {
+			clear(s.frameSummary.Entries[:cap(s.frameSummary.Entries)])
+		}
+		s.frameSummary.Reset()
+	}
+	s.maxSummaryPtrs = 0
+}
+
+var reachabilityOuterLeafWorkerScratchPool = sync.Pool{
+	New: func() any {
+		return &reachabilityOuterLeafWorkerScratch{}
+	},
+}
+
+func acquireReachabilityOuterLeafWorkerScratch() *reachabilityOuterLeafWorkerScratch {
+	s, _ := reachabilityOuterLeafWorkerScratchPool.Get().(*reachabilityOuterLeafWorkerScratch)
+	if s == nil {
+		return &reachabilityOuterLeafWorkerScratch{}
+	}
+	return s
+}
+
+func releaseReachabilityOuterLeafWorkerScratch(s *reachabilityOuterLeafWorkerScratch) {
+	if s == nil {
+		return
+	}
+	s.resetForPool()
+	reachabilityOuterLeafWorkerScratchPool.Put(s)
 }
 
 // pendingOuterLeaf packs the per-page leaf-total weight into the trailing

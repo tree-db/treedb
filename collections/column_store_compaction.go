@@ -880,7 +880,7 @@ func (c *Collection) materializeColumnStoreCompactionRowsWithPreEvolGens(ctx con
 		return nil, columnPhysicalScanDiagnostics{}, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
-	readCache.returnViews = true
+	readCache.returnViews = !c.nativeOperationLocalReads
 	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	defer func() { _ = readCache.close() }()
 	visible, err := c.scanColumnPhysicalVisibleRowsAtSnapshotForTargetsWithReadCache(state.snap, state.catalog, state.meta.Name, state.baseRoot, state.cfg, true, nil, nil, readIntegrity, ctx, &readCache, len(state.cfg.Columns))
@@ -1030,7 +1030,7 @@ func (c *Collection) columnStoreCompactionPreEvolutionGenerationsFromDisk(state 
 		return nil, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
-	readCache.returnViews = true
+	readCache.returnViews = !c.nativeOperationLocalReads
 	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	defer func() { _ = readCache.close() }()
 	return c.columnStoreCompactionPreEvolutionGenerations(state, &readCache)

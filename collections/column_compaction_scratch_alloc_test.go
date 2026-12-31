@@ -721,6 +721,99 @@ func TestColumnCompactionScratch_MaterializeLargePartParityAndMmap(t *testing.T)
 	}
 }
 
+func TestColumnCompactionScratch_NativeOperationLocalReadsSkipsMmap(t *testing.T) {
+	ctx := context.Background()
+	fx := buildLargeTypedPartCompactionFixture(t, false, true, 4500)
+	defer func() { _ = fx.db.Close() }()
+
+	state, release, err := fx.col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	defer release()
+
+	rootDir := fx.db.ColumnAssetRootDir()
+	_ = globalColumnAssetMmapPool.InvalidateRoot(rootDir)
+	beforePool := globalColumnAssetMmapPool.stats()
+
+	// Mirror native_column_compaction.go: native compaction executes with
+	// nativeOperationLocalReads == true and must stay on ReadAt without pooled
+	// or private segment mmap.
+	nativeCol := &Collection{
+		db:                        fx.db,
+		nativeOperationLocalReads: true,
+	}
+
+	rows, _, err := nativeCol.materializeColumnStoreCompactionRowsWithPreEvolGens(ctx, state, ColumnAssetReadIntegrityVerify, nil, false)
+	if err != nil {
+		t.Fatalf("native materializeColumnStoreCompactionRowsWithPreEvolGens: %v", err)
+	}
+	if len(rows) != fx.expectedRows {
+		t.Fatalf("native materialized rows=%d want %d", len(rows), fx.expectedRows)
+	}
+	preGensDisk, err := nativeCol.columnStoreCompactionPreEvolutionGenerationsFromDisk(state, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("native columnStoreCompactionPreEvolutionGenerationsFromDisk: %v", err)
+	}
+	if len(preGensDisk) == 0 {
+		t.Fatal("expected non-empty pre-evolution generations from native disk scan")
+	}
+
+	afterNativePool := globalColumnAssetMmapPool.stats()
+	if afterNativePool.Mmaps != beforePool.Mmaps || afterNativePool.Hits != beforePool.Hits {
+		t.Fatalf("native operation-local compaction touched global mmap pool: before=%+v after=%+v", beforePool, afterNativePool)
+	}
+
+	// Verify directly on an operation-local readCache configured identically to
+	// native compaction that neither pooled nor private segment mmap is created.
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(rootDir, state.cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity: %v", err)
+	}
+	readCache.operationLocal = nativeCol.nativeOperationLocalReads
+	readCache.returnViews = !nativeCol.nativeOperationLocalReads
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(nativeCol.db))
+	defer func() { _ = readCache.close() }()
+
+	if _, err := nativeCol.scanColumnPhysicalVisibleRowsAtSnapshotForTargetsWithReadCache(state.snap, state.catalog, state.meta.Name, state.baseRoot, state.cfg, true, nil, nil, ColumnAssetReadIntegrityVerify, ctx, &readCache, len(state.cfg.Columns)); err != nil {
+		t.Fatalf("native scanColumnPhysicalVisibleRowsAtSnapshotForTargetsWithReadCache: %v", err)
+	}
+	preGens, err := nativeCol.columnStoreCompactionPreEvolutionGenerations(state, &readCache)
+	if err != nil {
+		t.Fatalf("native columnStoreCompactionPreEvolutionGenerations: %v", err)
+	}
+	if len(preGens) != len(preGensDisk) {
+		t.Fatalf("preGens len=%d want %d", len(preGens), len(preGensDisk))
+	}
+	if readCache.mmapHits != 0 {
+		t.Fatalf("native operation-local readCache.mmapHits=%d want 0", readCache.mmapHits)
+	}
+	if readCache.file != nil && (readCache.file.mmap != nil || readCache.file.poolLease != nil) {
+		t.Fatalf("native operation-local primary reader unexpectedly created mmap (mmap=%v poolLease=%v)", readCache.file.mmap != nil, readCache.file.poolLease != nil)
+	}
+	for fid, reader := range readCache.files {
+		if reader != nil && (reader.mmap != nil || reader.poolLease != nil) {
+			t.Fatalf("native operation-local reader fileID=%d unexpectedly created mmap (mmap=%v poolLease=%v)", fid, reader.mmap != nil, reader.poolLease != nil)
+		}
+	}
+
+	// Contrast: non-native compaction still activates mmap views on Unix.
+	if i2MmapPoolPlatformSupportsMmap() {
+		beforeNonNative := globalColumnAssetMmapPool.stats()
+		nonNativeRows, _, err := fx.col.materializeColumnStoreCompactionRowsWithPreEvolGens(ctx, state, ColumnAssetReadIntegrityVerify, nil, false)
+		if err != nil {
+			t.Fatalf("non-native materializeColumnStoreCompactionRowsWithPreEvolGens: %v", err)
+		}
+		if len(nonNativeRows) != fx.expectedRows {
+			t.Fatalf("non-native materialized rows=%d want %d", len(nonNativeRows), fx.expectedRows)
+		}
+		afterNonNative := globalColumnAssetMmapPool.stats()
+		if afterNonNative.Mmaps <= beforeNonNative.Mmaps && afterNonNative.Hits <= beforeNonNative.Hits {
+			t.Fatalf("expected non-native compaction to use mmap pool on Unix: before=%+v after=%+v", beforeNonNative, afterNonNative)
+		}
+	}
+}
+
 func BenchmarkColumnAssetAppendKinds_LargeMultiItem(b *testing.B) {
 	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {

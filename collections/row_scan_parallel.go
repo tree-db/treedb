@@ -93,11 +93,13 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	allowRequiresRLS := c.privateStagingLease != nil
 	if c.RLSEnabled() {
 		p, policy, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
 		if rlsErr != nil {
 			return rlsErr
 		}
+		allowRequiresRLS = true
 		if !bypass {
 			format := c.rlsDocFormat()
 			origWorkerFn := workerFn
@@ -170,7 +172,7 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 		}
 	}
 	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-		return c.scanOmitPKRetainedDocumentsParallel(ctx, opts, workerFn)
+		return c.scanOmitPKRetainedDocumentsParallel(ctx, opts, allowRequiresRLS, workerFn)
 	}
 	workers := opts.Workers
 	if workers <= 0 {
@@ -256,11 +258,13 @@ func (c *Collection) ScanBorrowedDocumentsParallelPartitions(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	allowRequiresRLS := c.privateStagingLease != nil
 	if c.RLSEnabled() {
 		p, policy, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
 		if rlsErr != nil {
 			return rlsErr
 		}
+		allowRequiresRLS = true
 		if !bypass {
 			format := c.rlsDocFormat()
 			origPartitionFn := partitionFn
@@ -335,7 +339,7 @@ func (c *Collection) ScanBorrowedDocumentsParallelPartitions(
 	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		singleOpts := opts
 		singleOpts.Workers = 1
-		err := c.scanOmitPKRetainedDocumentsParallel(ctx, singleOpts, func(_ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		err := c.scanOmitPKRetainedDocumentsParallel(ctx, singleOpts, allowRequiresRLS, func(_ int, next func() (BorrowedDocumentRecord, bool, error)) error {
 			return partitionFn(0, 1, next)
 		})
 		if errors.Is(err, ErrStopParallelPartitionScan) {

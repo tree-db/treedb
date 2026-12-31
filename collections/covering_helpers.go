@@ -1649,7 +1649,7 @@ func (c *Collection) ScanBorrowedDocumentsRangeFuncContext(ctx context.Context, 
 	}
 	if !c.RLSEnabled() {
 		if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
-			return c.scanOmitPKRetainedDocumentsRange(ctx, opts, maxDocuments, fn, true)
+			return c.scanOmitPKRetainedDocumentsRange(ctx, opts, maxDocuments, fn, c.privateStagingLease != nil)
 		}
 		return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
 	}

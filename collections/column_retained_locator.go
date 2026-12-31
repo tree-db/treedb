@@ -839,6 +839,9 @@ func (c *Collection) scanOmitPKRetainedDocumentsRangeWithFlushState(
 	if !columnStoreMetaUsesImplicitRetainedLocator(catalog.meta) {
 		return false, ErrPrimaryKeyIndexOmitted
 	}
+	if rlsCtx == nil && !allowRequiresRLS && c.privateStagingLease == nil && (catalog.meta.RequiresRLS || c.RLSEnabled()) {
+		return false, ErrRLSMissingPrincipal
+	}
 	effectiveMax, effectiveFn, err := c.wrapOmitPKScanWithRLS(catalog.meta, maxDocuments, rlsCtx, fn)
 	if err != nil {
 		return false, err
@@ -945,6 +948,9 @@ func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
 	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
 	if !columnStoreMetaUsesImplicitRetainedLocator(read.meta) {
 		return false, ErrPrimaryKeyIndexOmitted
+	}
+	if rlsCtx == nil && !allowRequiresRLS && c.privateStagingLease == nil && (read.meta.RequiresRLS || c.RLSEnabled()) {
+		return false, ErrRLSMissingPrincipal
 	}
 	effectiveMax, effectiveFn, err := c.wrapOmitPKScanWithRLS(read.meta, maxDocuments, rlsCtx, fn)
 	if err != nil {
@@ -1098,13 +1104,14 @@ func (c *Collection) scanNativeOmitPKRetainedDocumentsRange(
 func (c *Collection) scanOmitPKRetainedDocumentsParallel(
 	ctx context.Context,
 	opts ParallelRowScanOptions,
+	allowRequiresRLS bool,
 	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) error {
 	if len(opts.StartID) > 0 || len(opts.EndID) > 0 {
 		return ErrPrimaryKeyIndexOmitted
 	}
 	if c.nativeJSON != nil {
-		return c.scanOmitPKRetainedDocumentsParallelSingleWorker(ctx, workerFn)
+		return c.scanOmitPKRetainedDocumentsParallelSingleWorker(ctx, allowRequiresRLS, workerFn)
 	}
 	if c.db == nil {
 		return errCollectionDBNil
@@ -1117,7 +1124,7 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallel(
 		return backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, true)
+	catalog, err := c.catalogForSnapshotWithAccess(snap, false, true, allowRequiresRLS)
 	if err != nil {
 		return err
 	}
@@ -1126,6 +1133,9 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallel(
 	}
 	if !columnStoreMetaUsesImplicitRetainedLocator(catalog.meta) {
 		return ErrPrimaryKeyIndexOmitted
+	}
+	if !allowRequiresRLS && c.privateStagingLease == nil && (catalog.meta.RequiresRLS || c.RLSEnabled()) {
+		return ErrRLSMissingPrincipal
 	}
 	cfg := *catalog.meta.Options.ColumnStore
 	manifestRoot := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
@@ -1176,6 +1186,7 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallel(
 
 func (c *Collection) scanOmitPKRetainedDocumentsParallelSingleWorker(
 	ctx context.Context,
+	allowRequiresRLS bool,
 	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) error {
 	// Native COW mode uses a single worker via streaming channel/callback so
@@ -1208,7 +1219,7 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelSingleWorker(
 			case <-ctx.Done():
 				return false, ctx.Err()
 			}
-		}, true)
+		}, allowRequiresRLS)
 	}()
 	next := func() (BorrowedDocumentRecord, bool, error) {
 		it, ok := <-ch

@@ -1189,6 +1189,120 @@ func TestOmitPKRetainedLocator_ParallelWorkerErrorPreserved(t *testing.T) {
 	}
 }
 
+func TestOmitPKRetainedLocator_FailClosedWhenCapturedCutRequiresRLS(t *testing.T) {
+	runCase := func(t *testing.T, native bool) {
+		var (
+			d       *backenddb.DB
+			closeFn func()
+		)
+		if native {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+			opts.MemtableMode = "cow_btree"
+			opts.FlushThreshold = 1 << 30
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			database, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			backend, err := database.NativeSemanticBackend()
+			if err != nil {
+				_ = database.Close()
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			d = backend
+			closeFn = func() { _ = database.Close() }
+		} else {
+			d = openGap1CTestDB(t, t.TempDir(), true)
+			closeFn = func() { _ = d.Close() }
+		}
+		defer closeFn()
+
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		mgr.SetCollectionRLSPolicy("rls_captured_cut", RLSPolicy{
+			Enabled:     true,
+			TenantField: "did",
+		})
+		_, err := mgr.CreateCollection(&CollectionMeta{
+			Name:        "rls_captured_cut",
+			RequiresRLS: true,
+			Options: CollectionOptions{
+				Engine:         EngineColumn,
+				DocumentFormat: DocumentFormatJSON,
+				PrimaryLayout:  PrimaryLayoutColumnShredded,
+				ColumnStore:    blueskyGap1CColumnStoreConfig(true, ColumnRetainedPayloadNonColumn),
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("rls_captured_cut")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		ids, docs, _ := makeBlueskyGap1CFixtureDocs(4)
+		bypassCtx := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+		if _, err := col.InsertBatchContext(bypassCtx, ids, docs); err != nil {
+			t.Fatalf("InsertBatchContext: %v", err)
+		}
+
+		// Simulate a stale handle whose pre-capture c.RLSEnabled() check sees
+		// RequiresRLS == false even though the pinned snapshot / native cut has
+		// RequiresRLS == true (TOCTOU window between public check and capture).
+		mgr.SetCollectionRLSPolicy("rls_captured_cut", RLSPolicy{Enabled: false})
+		staleMeta := col.currentMeta()
+		staleMeta.RequiresRLS = false
+		col.setMeta(staleMeta)
+		if col.RLSEnabled() {
+			t.Fatal("expected stale handle RLSEnabled() == false for TOCTOU test setup")
+		}
+
+		noPrincipalCtx := context.Background()
+		if _, err := col.ScanBorrowedDocumentsRangeFuncContext(noPrincipalCtx, PrimaryKeyRangeScanOptions{}, 10, func(BorrowedDocumentRecord) (bool, error) {
+			t.Fatal("unexpected callback invocation on RequiresRLS collection without principal")
+			return true, nil
+		}); !errors.Is(err, ErrRLSMissingPrincipal) {
+			t.Fatalf("ScanBorrowedDocumentsRangeFuncContext err=%v want ErrRLSMissingPrincipal", err)
+		}
+
+		if err := col.ScanBorrowedDocumentsParallel(noPrincipalCtx, ParallelRowScanOptions{Workers: 2}, func(_ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+			for {
+				_, ok, err := next()
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return nil
+				}
+				t.Fatal("unexpected parallel callback row on RequiresRLS collection without principal")
+			}
+		}); !errors.Is(err, ErrRLSMissingPrincipal) {
+			t.Fatalf("ScanBorrowedDocumentsParallel err=%v want ErrRLSMissingPrincipal", err)
+		}
+
+		if err := col.ScanBorrowedDocumentsParallelPartitions(noPrincipalCtx, ParallelRowScanOptions{Workers: 2}, func(_, _ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+			for {
+				_, ok, err := next()
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return nil
+				}
+				t.Fatal("unexpected partition callback row on RequiresRLS collection without principal")
+			}
+		}); !errors.Is(err, ErrRLSMissingPrincipal) {
+			t.Fatalf("ScanBorrowedDocumentsParallelPartitions err=%v want ErrRLSMissingPrincipal", err)
+		}
+	}
+
+	t.Run("Snapshot", func(t *testing.T) { runCase(t, false) })
+	t.Run("NativeCOW", func(t *testing.T) { runCase(t, true) })
+}
+
 func BenchmarkOmitPKRetainedLocator_ScanLimit10(b *testing.B) {
 	d := openGap1CTestDB(b, b.TempDir(), true)
 	defer func() { _ = d.Close() }()

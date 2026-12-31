@@ -1104,7 +1104,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			newMeta := meta
 			newMeta.Options.DeclaredColumns = &extended
 			if colDef.TypeName != "" || mc.rowType != "" {
-				newMeta.Options.DeclaredColumnTypes = cloneAndSetDeclaredColumnType(meta.Options.DeclaredColumnTypes, colDef.Name, canonicalDeclaredDocumentColumnSQLType(colDef, mc))
+				newMeta.Options.DeclaredColumnTypes = cloneAndSetDeclaredColumnType(meta.Options.DeclaredColumnTypes, colDef.Name, canonicalDeclaredDocumentColumnSQLType(colDef, mc), colDef.foldName)
 			}
 			newMeta.Options.DocumentConstraints = nextDC
 			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
@@ -2197,6 +2197,9 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if op.kind == txDDLOpCreateIndex && op.createIdx != nil && op.createIdx.Name != "" {
 			hasPendingCreateIndex = true
 		}
+		if op.kind == txDDLOpCreateView && op.table != "" {
+			hasPendingCreateIndex = true
+		}
 	}
 	if hasStagedUniqueConstraint || len(stagedCreatedSet) > 0 || hasPendingCreateIndex {
 		liveMetas, lErr := mgr.ListCollections()
@@ -2208,6 +2211,37 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		liveTakenBySchema := make(map[string]map[string]struct{})
 		liveConstraintIdxBySchema := make(map[string]map[string]struct{})
+		// Include live views (minus views dropped in this tx) in liveTakenBySchema
+		// so a staged CREATE TABLE with synthesized <table>_pkey cannot collide
+		// with an existing view of the same name.
+		droppedViews := make(map[string]bool)
+		createdViews := make(map[string]bool)
+		for _, op := range ddlOps {
+			switch op.kind {
+			case txDDLOpDropView:
+				droppedViews[op.table] = true
+				delete(createdViews, op.table)
+			case txDDLOpCreateView:
+				createdViews[op.table] = true
+				delete(droppedViews, op.table)
+			}
+		}
+		if vCol, vErr := mgr.OpenCollection(reservedViewsCollection); vErr == nil {
+			_, _ = vCol.ScanDocumentIDsFunc(math.MaxInt, func(id []byte) (bool, error) {
+				vName := string(id)
+				if droppedViews[vName] || createdViews[vName] {
+					return true, nil
+				}
+				sc := relationSchemaQualifier(vName)
+				set := liveTakenBySchema[sc]
+				if set == nil {
+					set = make(map[string]struct{})
+					liveTakenBySchema[sc] = set
+				}
+				set[bareTableQualifier(vName)] = struct{}{}
+				return true, nil
+			})
+		}
 		addLive := func(m collections.CollectionMeta) {
 			sc := relationSchemaQualifier(m.Name)
 			set := liveTakenBySchema[sc]
@@ -2424,6 +2458,18 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					cleanupRolledBackSerialSequencesLocked(mgr, tx)
 					_ = tx.Abort()
 					return schemaErr("42P07", "relation %q already exists", idx.Name)
+				}
+			}
+		}
+		for vName := range createdViews {
+			sc := relationSchemaQualifier(vName)
+			bare := bareTableQualifier(vName)
+			if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+				if _, dup := cset[bare]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", bare)
 				}
 			}
 		}

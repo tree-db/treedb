@@ -209,6 +209,9 @@ func checkIndexNameNotConstraint(stmt *CreateIndexStmt, metas []collections.Coll
 			continue
 		}
 		if pkName, ok := metaPrimaryKeyRelationName(m); ok && pkName == stmt.Name {
+			if stmt.IfNotExists && m.Name == stmt.Table {
+				continue
+			}
 			return schemaErr("42P07", "relation %q already exists", stmt.Name)
 		}
 		for _, idx := range m.Indexes {

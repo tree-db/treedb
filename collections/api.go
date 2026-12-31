@@ -2857,8 +2857,9 @@ type IndexComponent struct {
 // DeclaredColumnType persists a column's canonical SQL type spelling on
 // EngineDocument collections independently of DocumentConstraints.
 type DeclaredColumnType struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	FoldName bool   `json:"fold_name,omitempty"`
 }
 
 type CollectionOptions struct {

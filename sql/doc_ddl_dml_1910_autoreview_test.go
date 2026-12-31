@@ -139,6 +139,59 @@ func TestAutoreview1910_PkeySchemaNamespaceCollisions(t *testing.T) {
 	}
 	assertSQLState42P07(t, "txB commit conc2 against concurrent conc2_pkey", txB.Commit())
 
+	// CREATE UNIQUE INDEX IF NOT EXISTS doc2_pkey ON doc2 (id) must be an idempotent no-op
+	// in both autocommit and transactional execution (without creating a duplicate physical index).
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS doc2_pkey ON doc2 (id)`); err != nil {
+		t.Fatalf("autocommit CREATE UNIQUE INDEX IF NOT EXISTS doc2_pkey ON doc2: %v", err)
+	}
+	txINE, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin txINE: %v", err)
+	}
+	if _, err := txINE.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS doc2_pkey ON doc2 (id)`); err != nil {
+		_ = txINE.Rollback()
+		t.Fatalf("tx CREATE UNIQUE INDEX IF NOT EXISTS doc2_pkey ON doc2: %v", err)
+	}
+	if err := txINE.Commit(); err != nil {
+		t.Fatalf("txINE Commit: %v", err)
+	}
+	doc2Col, err := mgr.OpenCollection("doc2")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc2): %v", err)
+	}
+	if len(doc2Col.Meta().Indexes) != 0 {
+		t.Fatalf("doc2 should not have physical index created for IF NOT EXISTS doc2_pkey, got %+v", doc2Col.Meta().Indexes)
+	}
+	// IF NOT EXISTS on a DIFFERENT table still collides with doc2_pkey!
+	_, err = db.Exec(`CREATE INDEX IF NOT EXISTS doc2_pkey ON other_tbl (x)`)
+	assertSQLState42P07(t, "create index IF NOT EXISTS doc2_pkey on other_tbl", err)
+
+	// Views share the schema-wide relation namespace with synthesized _pkey indexes (both orders + tx).
+	if _, err := db.Exec(`CREATE VIEW vcol_pkey AS SELECT 1 AS n`); err != nil {
+		t.Fatalf("CREATE VIEW vcol_pkey: %v", err)
+	}
+	_, err = db.Exec(`CREATE TABLE vcol (id INT PRIMARY KEY) ENGINE = document`)
+	assertSQLState42P07(t, "create table vcol after view vcol_pkey", err)
+
+	_, err = db.Exec(`CREATE VIEW doc2_pkey AS SELECT 1 AS n`)
+	assertSQLState42P07(t, "create view doc2_pkey after table doc2", err)
+
+	txV, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin txV: %v", err)
+	}
+	if _, err := txV.Exec(`CREATE VIEW txv_pkey AS SELECT 1 AS n`); err != nil {
+		_ = txV.Rollback()
+		t.Fatalf("txV CREATE VIEW txv_pkey: %v", err)
+	}
+	_, errV := txV.Exec(`CREATE TABLE txv (id INT PRIMARY KEY) ENGINE = document`)
+	if errV == nil {
+		errV = txV.Commit()
+	} else {
+		_ = txV.Rollback()
+	}
+	assertSQLState42P07(t, "same-tx view txv_pkey + table txv", errV)
+
 	// Verify pg_catalog.pg_class has no duplicate relname entries for any *_pkey name.
 	rows, err := db.Query(`SELECT relname, COUNT(*) FROM pg_catalog.pg_class WHERE relname LIKE '%_pkey' GROUP BY relname`)
 	if err != nil {
@@ -245,6 +298,26 @@ func TestAutoreview1910_UnquotedDocumentColumnSpellingEnforcesUnique(t *testing.
 	if _, err := db.Exec(`UPDATE doc_uniq_partial SET email = 'x@example.com' WHERE id = 2`); err == nil {
 		t.Fatalf("expected UNIQUE violation for unquoted UPDATE SET email on partial document_constraints table")
 	}
+
+	// Case 3: Quoted-only mixed-case declaration `"Email" TEXT UNIQUE` WITHOUT DocumentConstraints
+	// MUST NOT fold unquoted `email` onto `"Email"` (unquoted `email` writes separate lowercase field).
+	if _, err := db.Exec(`CREATE TABLE doc_uniq_quoted_only ("Email" TEXT UNIQUE, note TEXT) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE doc_uniq_quoted_only: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO doc_uniq_quoted_only ("Email", note) VALUES ('q@example.com', 'orig')`); err != nil {
+		t.Fatalf("INSERT quoted Email: %v", err)
+	}
+	// Unquoted `email` must write separate lowercase `email` field, NOT trigger `"Email"` UNIQUE or overwrite `"Email"`.
+	if _, err := db.Exec(`INSERT INTO doc_uniq_quoted_only (email, note) VALUES ('q@example.com', 'lower_ok')`); err != nil {
+		t.Fatalf("unquoted INSERT (email) against quoted-only \"Email\" should NOT fold: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE doc_uniq_quoted_only SET email = 'other@example.com' WHERE note = 'orig'`); err != nil {
+		t.Fatalf("unquoted UPDATE SET email on quoted-only \"Email\" table: %v", err)
+	}
+	var gotQuotedEmail string
+	if err := db.QueryRow(`SELECT "Email" FROM doc_uniq_quoted_only WHERE note = 'orig'`).Scan(&gotQuotedEmail); err != nil || gotQuotedEmail != "q@example.com" {
+		t.Fatalf(`quoted "Email" after unquoted UPDATE SET email = (%q, %v), want ("q@example.com", nil)`, gotQuotedEmail, err)
+	}
 }
 
 func TestAutoreview1910_CreateTableLikeRebuildsUniqueCodecs(t *testing.T) {
@@ -308,6 +381,25 @@ func TestAutoreview1910_CreateTableLikeRebuildsUniqueCodecs(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO like_row_dst (id, big) VALUES (2, 42)`); err == nil {
 		t.Fatalf("expected UNIQUE violation on like_row_dst")
 	}
+
+	// Row source with EXPLICIT value_type = 'bson-ordered-v2' on ascending BIGINT -> Row destination
+	// MUST preserve the explicit codec instead of downgrading to int64.
+	if _, err := db.Exec(`CREATE TABLE like_explicit_src (id BIGINT PRIMARY KEY, big BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE like_explicit_src: %v", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX idx_explicit_bv2 ON like_explicit_src (big) WITH (value_type = 'bson-ordered-v2')`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX explicit bson-ordered-v2: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE like_explicit_dst (LIKE like_explicit_src INCLUDING INDEXES) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE like_explicit_dst: %v", err)
+	}
+	expDstCol, err := mgr.OpenCollection("like_explicit_dst")
+	if err != nil {
+		t.Fatalf("OpenCollection(like_explicit_dst): %v", err)
+	}
+	if len(expDstCol.Meta().Indexes) != 1 || expDstCol.Meta().Indexes[0].ValueType != collections.IndexValueBSONOrderedV2 {
+		t.Fatalf("like_explicit_dst indexes = %+v, want single IndexValueBSONOrderedV2", expDstCol.Meta().Indexes)
+	}
 }
 
 func TestAutoreview1910_OnConflictTargetQuoting(t *testing.T) {
@@ -339,6 +431,24 @@ func TestAutoreview1910_OnConflictTargetQuoting(t *testing.T) {
 				t.Fatalf("ON CONFLICT (A) conflict do nothing: %v", err)
 			}
 		})
+	}
+
+	// Nested document unique index path with mixed-case leaf (`payload.UserID`) must still
+	// match unquoted `ON CONFLICT (payload.userid)` while rejecting quoted mismatched case.
+	if _, err := db.Exec(`CREATE TABLE oc_nested_doc (note TEXT) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE oc_nested_doc: %v", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX idx_nested_uid ON oc_nested_doc (payload.UserID)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX payload.UserID: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO oc_nested_doc (doc) VALUES ('{"payload":{"UserID":"u1"},"note":"first"}')`); err != nil {
+		t.Fatalf("INSERT nested 1: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO oc_nested_doc (doc) VALUES ('{"payload":{"UserID":"u1"},"note":"dup"}') ON CONFLICT (payload.userid) DO NOTHING`); err != nil {
+		t.Fatalf("ON CONFLICT (payload.userid) on nested payload.UserID unique index failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO oc_nested_doc (doc) VALUES ('{"payload":{"UserID":"u1"},"note":"dup"}') ON CONFLICT ("payload"."userid") DO NOTHING`); err == nil || !errors.Is(err, tdbsql.ErrInvalidOnConflictTarget) {
+		t.Fatalf(`ON CONFLICT ("payload"."userid") err = %v, want ErrInvalidOnConflictTarget`, err)
 	}
 }
 

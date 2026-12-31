@@ -1326,7 +1326,7 @@ func buildCreateTableMetaWithProfile(
 		}
 
 		var (
-			copiedIndexes       []collections.IndexDefinition
+			copiedIndexes       []copiedLikeIndex
 			copiedTextIndexes   []collections.TextIndexDefinition
 			copiedVectorIndexes []collections.VectorIndexDefinition
 		)
@@ -2175,8 +2175,9 @@ func buildCreateTableMetaWithProfile(
 				declTypes := make([]collections.DeclaredColumnType, len(stmt.Columns))
 				for i, col := range stmt.Columns {
 					declTypes[i] = collections.DeclaredColumnType{
-						Name: col.Name,
-						Type: canonicalDeclaredDocumentColumnSQLType(col, mappedCols[i]),
+						Name:     col.Name,
+						Type:     canonicalDeclaredDocumentColumnSQLType(col, mappedCols[i]),
+						FoldName: col.foldName,
 					}
 				}
 				opts.DeclaredColumnTypes = &declTypes
@@ -2192,12 +2193,16 @@ func buildCreateTableMetaWithProfile(
 			TextIndexes:   copiedTextIndexes,
 			VectorIndexes: append(initialVectorIndexes, copiedVectorIndexes...),
 		}
-		for _, copiedIdx := range copiedIndexes {
+		for _, copied := range copiedIndexes {
+			copiedIdx := copied.def
 			cols := indexColumnSpecsFromDef(copiedIdx)
 			if len(cols) == 0 {
 				continue
 			}
 			var idxOpts []DDLOption
+			if copied.explicitValueType && copiedIdx.ValueType != "" {
+				idxOpts = append(idxOpts, DDLOption{Key: "value_type", Value: string(copiedIdx.ValueType)})
+			}
 			if copiedIdx.Sparse {
 				idxOpts = append(idxOpts, DDLOption{Key: "sparse", Value: "true"})
 			}
@@ -2360,6 +2365,13 @@ func buildCreateTableMetaWithProfile(
 							return schemaErr("42P07", "relation %q already exists", targetPKName)
 						}
 					}
+				}
+			}
+			if targetPKName != "" {
+				if viewClash, vErr := viewExistsInSchema(ctx, mgr, tx, targetSchema, targetPKName); vErr != nil {
+					return vErr
+				} else if viewClash {
+					return schemaErr("42P07", "relation %q already exists", targetPKName)
 				}
 			}
 			if len(uniqueConstraints) > 0 {
@@ -2527,13 +2539,79 @@ func buildCreateTableMetaWithProfile(
 	return outMeta, outEng, outProf, outHasP, err
 }
 
+type copiedLikeIndex struct {
+	def               collections.IndexDefinition
+	explicitValueType bool
+}
+
+func defaultSQLBTreeIndexValueType(meta collections.CollectionMeta, cols []IndexColumnSpec) collections.IndexValueType {
+	valueType := collections.IndexValueBSONOrderedV2
+	if len(cols) == 1 && !cols[0].Desc && meta.Options.RowSchema != nil {
+		for _, rc := range meta.Options.RowSchema.Columns {
+			if rc.Name == cols[0].Column {
+				switch rc.Type {
+				case collections.RowColInt64:
+					valueType = collections.IndexValueInt64
+				case collections.RowColFloat64:
+					valueType = collections.IndexValueDouble
+				case collections.RowColBool:
+					valueType = collections.IndexValueBool
+				case collections.RowColString:
+					valueType = collections.IndexValueString
+				}
+				break
+			}
+		}
+	}
+	return valueType
+}
+
+func viewExistsInSchema(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, schema, bareName string) (bool, error) {
+	if bareName == "" {
+		return false, nil
+	}
+	candidates := []string{bareName}
+	if schema != "" && schema != "public" {
+		candidates = []string{schema + "." + bareName}
+	} else {
+		candidates = append(candidates, "public."+bareName)
+	}
+	for _, cand := range candidates {
+		if tx != nil {
+			exists, err := tx.CollectionExistsInTx(reservedViewsCollection)
+			if err != nil {
+				return false, err
+			}
+			if !exists {
+				return false, nil
+			}
+			raw, err := tx.Get(reservedViewsCollection, []byte(cand))
+			if err != nil {
+				return false, err
+			}
+			if len(raw) > 0 {
+				return true, nil
+			}
+		} else if mgr != nil {
+			raw, err := readViewRecord(ctx, mgr, cand)
+			if err != nil {
+				return false, err
+			}
+			if len(raw) > 0 {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func expandCreateTableLikes(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
 	stmt *CreateTableStmt,
 	listCatalogMetas func() ([]collections.CollectionMeta, error),
-) (*CreateTableStmt, []collections.IndexDefinition, []collections.TextIndexDefinition, []collections.VectorIndexDefinition, error) {
+) (*CreateTableStmt, []copiedLikeIndex, []collections.TextIndexDefinition, []collections.VectorIndexDefinition, error) {
 	if len(stmt.Likes) == 0 {
 		return stmt, nil, nil, nil, nil
 	}
@@ -2621,7 +2699,7 @@ func expandCreateTableLikes(
 	expanded.Likes = nil
 
 	var (
-		copiedIndexes        []collections.IndexDefinition
+		copiedIndexes        []copiedLikeIndex
 		copiedTextIndexes    []collections.TextIndexDefinition
 		copiedVectorIndexes  []collections.VectorIndexDefinition
 		inheritedDCCols      []string
@@ -2684,13 +2762,18 @@ func expandCreateTableLikes(
 				addMetaConstraintRelationNames(takenNames, srcMeta)
 				for _, idx := range srcMeta.Indexes {
 					cp := idx
-					newName := pgDefaultIndexName(stmt.Name, indexColumnSpecsFromDef(idx), func(n string) bool {
+					cols := indexColumnSpecsFromDef(idx)
+					newName := pgDefaultIndexName(stmt.Name, cols, func(n string) bool {
 						_, ok := takenNames[n]
 						return ok
 					})
 					takenNames[newName] = struct{}{}
 					cp.Name = newName
-					copiedIndexes = append(copiedIndexes, cp)
+					explicitVT := idx.ValueType != "" && idx.ValueType != defaultSQLBTreeIndexValueType(srcMeta, cols)
+					copiedIndexes = append(copiedIndexes, copiedLikeIndex{
+						def:               cp,
+						explicitValueType: explicitVT,
+					})
 				}
 				for _, tidx := range srcMeta.TextIndexes {
 					cp := tidx
@@ -2940,8 +3023,10 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 				})
 				continue
 			}
-			if declType := lookupDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName); declType != "" {
-				cols = append(cols, likeColumnDefFromDeclaredSQLType(colName, declType))
+			if dt, ok := lookupDeclaredColumnTypeEntry(meta.Options.DeclaredColumnTypes, colName); ok && dt.Type != "" {
+				colDef := likeColumnDefFromDeclaredSQLType(colName, dt.Type)
+				colDef.foldName = dt.FoldName
+				cols = append(cols, colDef)
 				continue
 			}
 			return nil, fmt.Errorf("%w: CREATE TABLE ... LIKE document table %q with declared column %q is not supported (column SQL type is not persisted)", ErrUnsupportedSQL, meta.Name, colName)
@@ -5993,8 +6078,12 @@ func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.Co
 }
 
 // metaHasIndexName reports whether name is already used by any B-tree, text,
-// or vector index on meta (collections share a single index-name namespace).
+// vector, or synthesized primary-key index on meta (collections share a single
+// index-name namespace).
 func metaHasIndexName(meta collections.CollectionMeta, name string) bool {
+	if pkName, ok := metaPrimaryKeyRelationName(meta); ok && pkName == name {
+		return true
+	}
 	for _, existing := range meta.Indexes {
 		if existing.Name == name {
 			return true
@@ -6869,23 +6958,32 @@ func canonicalDeclaredDocumentColumnSQLType(colDef ColumnDef, mc mappedSQLColumn
 	return formatShowCreateRowColumnType(rowCol, nil, true)
 }
 
-func lookupDeclaredColumnType(declTypes *[]collections.DeclaredColumnType, colName string) string {
+func lookupDeclaredColumnTypeEntry(declTypes *[]collections.DeclaredColumnType, colName string) (collections.DeclaredColumnType, bool) {
 	if declTypes == nil {
-		return ""
+		return collections.DeclaredColumnType{}, false
 	}
 	for _, dt := range *declTypes {
 		if dt.Name == colName {
-			return dt.Type
+			return dt, true
 		}
 	}
-	return ""
+	return collections.DeclaredColumnType{}, false
 }
 
-func cloneAndSetDeclaredColumnType(existing *[]collections.DeclaredColumnType, colName, sqlType string) *[]collections.DeclaredColumnType {
+func lookupDeclaredColumnType(declTypes *[]collections.DeclaredColumnType, colName string) string {
+	dt, ok := lookupDeclaredColumnTypeEntry(declTypes, colName)
+	if !ok {
+		return ""
+	}
+	return dt.Type
+}
+
+func cloneAndSetDeclaredColumnType(existing *[]collections.DeclaredColumnType, colName, sqlType string, foldName ...bool) *[]collections.DeclaredColumnType {
 	var src []collections.DeclaredColumnType
 	if existing != nil {
 		src = *existing
 	}
+	fold := len(foldName) > 0 && foldName[0]
 	if sqlType == "" {
 		if len(src) == 0 {
 			return nil
@@ -6899,10 +6997,11 @@ func cloneAndSetDeclaredColumnType(existing *[]collections.DeclaredColumnType, c
 	for i := range cp {
 		if cp[i].Name == colName {
 			cp[i].Type = sqlType
+			cp[i].FoldName = fold
 			return &cp
 		}
 	}
-	cp = append(cp, collections.DeclaredColumnType{Name: colName, Type: sqlType})
+	cp = append(cp, collections.DeclaredColumnType{Name: colName, Type: sqlType, FoldName: fold})
 	return &cp
 }
 
@@ -7767,7 +7866,7 @@ func execAlterDocumentTableAddColumnWithDefaultAndUserType(
 		tempMeta.Name = cand
 		tempMeta.Options.DeclaredColumns = &extended
 		if colDef.TypeName != "" || mc.rowType != "" {
-			tempMeta.Options.DeclaredColumnTypes = cloneAndSetDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName, canonicalDeclaredDocumentColumnSQLType(colDef, mc))
+			tempMeta.Options.DeclaredColumnTypes = cloneAndSetDeclaredColumnType(meta.Options.DeclaredColumnTypes, colName, canonicalDeclaredDocumentColumnSQLType(colDef, mc), colDef.foldName)
 		}
 		tempMeta.Options.DocumentConstraints = nextDC
 		sc, inc, existed, lease, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
@@ -8262,6 +8361,25 @@ func ExecCreateView(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 	if existsTable {
 		return fmt.Errorf("treedb/sql: cannot create view %q: a table with the same name already exists", stmt.Name)
+	}
+	if metas, lErr := mgr.ListCollections(); lErr != nil {
+		return lErr
+	} else {
+		viewSchema := relationSchemaQualifier(stmt.Name)
+		viewBare := bareTableQualifier(stmt.Name)
+		for _, m := range metas {
+			if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != viewSchema {
+				continue
+			}
+			if pkName, ok := metaPrimaryKeyRelationName(m); ok && pkName == viewBare {
+				return schemaErr("42P07", "relation %q already exists", viewBare)
+			}
+			for _, idx := range m.Indexes {
+				if idx.Constraint && idx.Name == viewBare {
+					return schemaErr("42P07", "relation %q already exists", viewBare)
+				}
+			}
+		}
 	}
 
 	col, err := openOrCreateViewsCollection(mgr)

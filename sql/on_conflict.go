@@ -102,6 +102,37 @@ func onConflictColMatches(want string, quoted bool, actual string, meta collecti
 	if meta.Options.RowSchema != nil {
 		return actual == resolveRowSchemaColumnName(meta.Options.RowSchema, want, false)
 	}
+	if dotA := strings.IndexByte(actual, '.'); dotA >= 0 {
+		dotW := strings.IndexByte(want, '.')
+		if dotW < 0 {
+			return false
+		}
+		wantTop, wantRest := want[:dotW], want[dotW+1:]
+		actualTop, actualRest := actual[:dotA], actual[dotA+1:]
+		if !strings.EqualFold(wantRest, actualRest) {
+			return false
+		}
+		if meta.Options.DocumentConstraints != nil || meta.Options.DeclaredColumns != nil || len(meta.Indexes) > 0 {
+			resolvedTop := resolveDocMetaColumn(meta, wantTop, false)
+			if resolvedTop == actualTop {
+				return true
+			}
+			// Preserve case-insensitive matching for undeclared nested root paths
+			// while still refusing to fold into a non-foldable declared column.
+			if meta.Options.DocumentConstraints != nil {
+				if c, _, ok := docConstraintsColumnByName(meta.Options.DocumentConstraints, actualTop); ok && !c.FoldName && c.Name != strings.ToLower(wantTop) {
+					return false
+				}
+			}
+			if meta.Options.DeclaredColumnTypes != nil {
+				if dt, ok := lookupDeclaredColumnTypeEntry(meta.Options.DeclaredColumnTypes, actualTop); ok && !dt.FoldName && dt.Name != strings.ToLower(wantTop) {
+					return false
+				}
+			}
+			return strings.EqualFold(wantTop, actualTop)
+		}
+		return strings.EqualFold(wantTop, actualTop)
+	}
 	if meta.Options.DocumentConstraints != nil || meta.Options.DeclaredColumns != nil || len(meta.Indexes) > 0 {
 		return actual == resolveDocMetaColumn(meta, want, false)
 	}

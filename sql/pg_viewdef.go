@@ -117,6 +117,25 @@ func (c *sqlConn) writeViewInTx(ctx context.Context, create *CreateViewStmt, dro
 	if table {
 		return nil, schemaErr("42P07", "relation %q already exists", name)
 	}
+	if metas, lErr := c.txIndexCatalogMetas(); lErr != nil {
+		return nil, lErr
+	} else {
+		viewSchema := relationSchemaQualifier(name)
+		viewBare := bareTableQualifier(name)
+		for _, m := range metas {
+			if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != viewSchema {
+				continue
+			}
+			if pkName, ok := metaPrimaryKeyRelationName(m); ok && pkName == viewBare {
+				return nil, schemaErr("42P07", "relation %q already exists", viewBare)
+			}
+			for _, idx := range m.Indexes {
+				if idx.Constraint && idx.Name == viewBare {
+					return nil, schemaErr("42P07", "relation %q already exists", viewBare)
+				}
+			}
+		}
+	}
 	if !exists {
 		if err := tx.StageCreateCollection(collections.CollectionMeta{Name: reservedViewsCollection, Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON}}); err != nil {
 			// A concurrent CREATE VIEW may have initialized the shared catalog

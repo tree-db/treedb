@@ -424,12 +424,16 @@ func resolveDocMetaColumn(meta collections.CollectionMeta, colName string, quote
 				return seg
 			}
 		}
-		isNonFoldableDC := func(name string) bool {
-			if dc == nil {
-				return false
+		isNonFoldableDocCol := func(name string) bool {
+			if dc != nil {
+				if c, _, ok := docConstraintsColumnByName(dc, name); ok && !c.FoldName && c.Name != lower {
+					return true
+				}
 			}
-			if c, _, ok := docConstraintsColumnByName(dc, name); ok && !c.FoldName && c.Name != lower {
-				return true
+			if meta.Options.DeclaredColumnTypes != nil {
+				if dt, ok := lookupDeclaredColumnTypeEntry(meta.Options.DeclaredColumnTypes, name); ok && !dt.FoldName && dt.Name != lower {
+					return true
+				}
 			}
 			return false
 		}
@@ -442,7 +446,7 @@ func resolveDocMetaColumn(meta collections.CollectionMeta, colName string, quote
 			var foldedMatch string
 			foldedCount := 0
 			for _, name := range *meta.Options.DeclaredColumns {
-				if isNonFoldableDC(name) {
+				if isNonFoldableDocCol(name) {
 					continue
 				}
 				if strings.ToLower(name) == lower {
@@ -469,7 +473,7 @@ func resolveDocMetaColumn(meta collections.CollectionMeta, colName string, quote
 				if field == lower {
 					return field
 				}
-				if !isNonFoldableDC(field) && strings.ToLower(field) == lower {
+				if !isNonFoldableDocCol(field) && strings.ToLower(field) == lower {
 					if idxFolded != field {
 						idxFolded = field
 						idxFoldedCount++

@@ -599,6 +599,63 @@ func TestRadixGeomean_TryReuseTableReservesBeforeGrowingUnderSharedBudget(t *tes
 	}
 }
 
+func TestRadixGeomean_DictScratchBudgetRespectedWithOversizedPooledSlabs(t *testing.T) {
+	// Finding #1 regression: retained dictHashes cap=640 (5120 B) + dictGen cap=256,
+	// budget=8192 B, dictLen=512, with a pooled uint32 slab of cap=1024 (4096 B).
+	// Total retained bytes after prepareDictHashes must stay <= 8192 B.
+	t.Run("PrepareDictHashesAccountsForRetainedHashCap", func(t *testing.T) {
+		const budget = int64(8192)
+		var w radixPhase1Worker
+		defer w.release()
+		w.dictHashes = make([]uint64, 640)
+		w.dictGen = make([]uint32, 256)
+		pooled := make([]uint32, 0, 1024)
+		columnarUint32SlabPool.Put(&pooled)
+		if _, _, _, ok := w.prepareDictHashes(512, budget); !ok {
+			t.Fatalf("prepareDictHashes(512, 8192) unexpectedly failed")
+		}
+		if got := w.dictHashRetainedBytes(); got > budget {
+			t.Fatalf("dictHashRetainedBytes=%d exceeded budget=%d (hashCap=%d genCap=%d)",
+				got, budget, cap(w.dictHashes), cap(w.dictGen))
+		}
+	})
+
+	// Finding #2 regression: retained dictActive cap=768 (3072 B) + dictGen cap=256,
+	// budget=5120 B, dictLen=512, with a pooled uint32 slab of cap=768 (3072 B).
+	// Growing dictGen must account for retained dictActive capacity so combined
+	// bytes never exceed 5120 B even before prepareDictActive runs.
+	t.Run("PrepareDictDistinctAndSparseAccountForRetainedActiveCap", func(t *testing.T) {
+		const budgetDistinct = int64(5120)
+		var w radixPhase1Worker
+		defer w.release()
+		w.dictGen = make([]uint32, 256)
+		w.dictActive = make([]uint32, 0, 768)
+		pooled := make([]uint32, 0, 768)
+		columnarUint32SlabPool.Put(&pooled)
+		w.prepareDictDistinctBuffers(512, budgetDistinct)
+		if got := int64(cap(w.dictGen))*4 + int64(cap(w.dictActive))*4; got > budgetDistinct {
+			t.Fatalf("distinct retained=%d exceeded budget=%d (genCap=%d activeCap=%d)",
+				got, budgetDistinct, cap(w.dictGen), cap(w.dictActive))
+		}
+
+		// Sparse counts: dictLen=512 needs >= 8192 B; budget=9216 B with
+		// retained dictActive cap=768 (3072 B) + dictCounts cap=512 (4096 B).
+		const budgetSparse = int64(9216)
+		var ws radixPhase1Worker
+		defer ws.release()
+		ws.dictGen = make([]uint32, 256)
+		ws.dictCounts = make([]int64, 512)
+		ws.dictActive = make([]uint32, 0, 768)
+		pooled2 := make([]uint32, 0, 768)
+		columnarUint32SlabPool.Put(&pooled2)
+		ws.prepareDictSparseCountBuffers(512, budgetSparse)
+		if got := int64(cap(ws.dictGen))*4 + int64(cap(ws.dictCounts))*8 + int64(cap(ws.dictActive))*4; got > budgetSparse {
+			t.Fatalf("sparse retained=%d exceeded budget=%d (genCap=%d countsCap=%d activeCap=%d)",
+				got, budgetSparse, cap(ws.dictGen), cap(ws.dictCounts), cap(ws.dictActive))
+		}
+	})
+}
+
 func BenchmarkRadixQ36_Q39_AllocAndSpeed_AB(b *testing.B) {
 	mgr, _, colCol, cleanup := buildRadixGeomeanFixture(b, 8, 6000, false)
 	defer cleanup()

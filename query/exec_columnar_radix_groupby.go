@@ -3931,8 +3931,8 @@ func (w *radixPhase1Worker) prepareDictHashes(dictLen int, budget int64) (hashes
 	maxGenCap := 0
 	maxHashCap := 0
 	if budget >= 0 {
-		// Leave room for both dictHashes (8B) and dictGen (4B) within budget.
-		remGen := budget - int64(dictLen)*8
+		// Leave room for both retained/required dictHashes (8B) and dictGen (4B) within budget.
+		remGen := budget - int64(max(cap(w.dictHashes), dictLen))*8
 		if remGen > 0 {
 			maxGenCap = int(remGen / 4)
 		}
@@ -23857,9 +23857,9 @@ func (w *radixPhase1Worker) prepareDictSparseCountBuffers(dictLen int, perWorker
 				w.dictActive = nil
 			}
 		}
-		genMaxBytes := perWorkerPreAggBudget - int64(dictLen)*12
+		genMaxBytes := perWorkerPreAggBudget - int64(max(cap(w.dictCounts), dictLen))*8 - int64(max(cap(w.dictActive), dictLen))*4
 		curGen = w.prepareDictGenBounded(dictLen, genMaxBytes)
-		countsMaxBytes := perWorkerPreAggBudget - int64(cap(w.dictGen))*4 - int64(dictLen)*4
+		countsMaxBytes := perWorkerPreAggBudget - int64(cap(w.dictGen))*4 - int64(max(cap(w.dictActive), dictLen))*4
 		counts = w.prepareDictCountsSparse(dictLen, countsMaxBytes)
 		activeMaxBytes := perWorkerPreAggBudget - int64(cap(w.dictGen))*4 - int64(cap(w.dictCounts))*8
 		active = w.prepareDictActive(dictLen, activeMaxBytes)
@@ -23898,9 +23898,9 @@ func (w *radixPhase1Worker) prepareDictAggsBuffers(dictLen, numAggs int, perWork
 				w.dictActive = nil
 			}
 		}
-		genMaxBytes := perWorkerPreAggBudget - int64(needStates)*radixAggStateBytes - int64(dictLen)*4
+		genMaxBytes := perWorkerPreAggBudget - int64(max(cap(w.dictAggs), needStates))*radixAggStateBytes - int64(max(cap(w.dictActive), dictLen))*4
 		curGen = w.prepareDictGenBounded(dictLen, genMaxBytes)
-		aggsMaxBytes := perWorkerPreAggBudget - int64(cap(w.dictGen))*4 - int64(dictLen)*4
+		aggsMaxBytes := perWorkerPreAggBudget - int64(cap(w.dictGen))*4 - int64(max(cap(w.dictActive), dictLen))*4
 		maxAggCap := int(aggsMaxBytes / radixAggStateBytes)
 		if maxAggCap < needStates {
 			maxAggCap = needStates
@@ -23955,7 +23955,7 @@ func (w *radixPhase1Worker) prepareDictDistinctBuffers(dictLen int, perWorkerPre
 				w.dictActive = nil
 			}
 		}
-		genMaxBytes := perWorkerPreAggBudget - int64(dictLen)*4
+		genMaxBytes := perWorkerPreAggBudget - int64(max(cap(w.dictActive), dictLen))*4
 		curGen = w.prepareDictGenBounded(dictLen, genMaxBytes)
 		activeMaxBytes := perWorkerPreAggBudget - int64(cap(w.dictGen))*4
 		active = w.prepareDictActive(dictLen, activeMaxBytes)
@@ -31100,6 +31100,13 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 					shrinkSubTblChargeToFloor := func(floor int64) {
 						if !subTblHeld {
 							return
+						}
+						// Release any parked worker-local L2 table whose retained
+						// footprint exceeds the new floor BEFORE refunding shared
+						// memory so peers cannot spend bytes still pinned by it.
+						if reusableTbl != nil && *reusableTbl != nil && (floor <= 0 || (*reusableTbl).memBytes() > floor) {
+							releaseRadixPartTable(*reusableTbl)
+							*reusableTbl = nil
 						}
 						if floor <= 0 {
 							releaseSubTblCharge()

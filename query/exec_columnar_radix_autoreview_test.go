@@ -4496,8 +4496,8 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		const budget8K = int64(8192)
 		var w radixPhase1Worker
 		defer w.release()
-		if _, _, _, ok := w.prepareDictHashes(512, budget8K); !ok {
-			t.Fatalf("expected initial prepareDictHashes(512, 8192) to succeed")
+		if _, _, _, ok := w.prepareDictHashes(512, 512*12); !ok {
+			t.Fatalf("expected initial prepareDictHashes(512, 6144) to succeed")
 		}
 		if got := w.dictHashRetainedBytes(); got != 512*12 {
 			t.Fatalf("dictHashRetainedBytes=%d, want 6144", got)
@@ -4530,6 +4530,12 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		}
 		if _, err := prepareRadixBatchComputedLUTsWithBudget(planLUT, batchLUT, &w, false, budget8K); err != nil {
 			t.Fatalf("prepareRadixBatchComputedLUTsWithBudget: %v", err)
+		}
+		if w.computedLUTRetainedBytes() == 0 {
+			t.Fatalf("expected computed LUT to be admitted under budget=%d", budget8K)
+		}
+		if w.dictHashRetainedBytes() != 0 {
+			t.Fatalf("expected dictHash scratch to be released before admitting LUT; retained=%d", w.dictHashRetainedBytes())
 		}
 		if total := w.computedLUTRetainedBytes() + w.dictHashRetainedBytes(); total > budget8K {
 			t.Fatalf("LUT(%d)+dictHash(%d)=%d exceeded budget=%d",

@@ -350,11 +350,14 @@ func TestW36_InFlightTablesResetEmptyAndKeySlabRetention(t *testing.T) {
 	slot := &txnInFlightSlot{}
 
 	itSmall.set("c", "k", slot)
-	itSmall.slots[5].colName = "stale-marker" // verify clear(t.slots) runs even on retained tables
 	itSmall.del("c", "k")
+	if itSmall.len() != 0 {
+		t.Fatalf("itSmall.len() after del = %d, want 0", itSmall.len())
+	}
 	if len(itSmall.slots) != 64 {
 		t.Fatalf("initial inFlight cap = %d, want 64", len(itSmall.slots))
 	}
+	itSmall.slots[5].colName = "stale-marker" // verify clear(t.slots) runs even on retained tables
 	itSmall.resetEmpty(false)
 	if itSmall.slots == nil || len(itSmall.slots) != 64 {
 		t.Fatalf("itSmall.resetEmpty(false) discarded small table: len=%d", len(itSmall.slots))
@@ -403,10 +406,18 @@ func TestW36_InFlightTablesResetEmptyAndKeySlabRetention(t *testing.T) {
 	}
 
 	rtSmall.incOrInsert("c", "k")
-	rtSmall.slots[7].colName = "stale-marker"
-	if popped := rtSmall.decOrDelete("c", "k"); popped != nil {
-		releaseTxnRebaseInFlightEntry(popped)
+	popped := rtSmall.decOrDelete("c", "k")
+	if popped == nil {
+		t.Fatal("rtSmall.decOrDelete returned nil, want popped entry")
 	}
+	releaseTxnRebaseInFlightEntry(popped)
+	if rtSmall.len() != 0 {
+		t.Fatalf("rtSmall.len() after decOrDelete = %d, want 0", rtSmall.len())
+	}
+	if len(rtSmall.slots) != 64 {
+		t.Fatalf("initial rebase inFlight cap = %d, want 64", len(rtSmall.slots))
+	}
+	rtSmall.slots[7].colName = "stale-marker" // verify clear(t.slots) runs even on retained tables
 	rtSmall.resetEmpty()
 	if rtSmall.slots == nil || len(rtSmall.slots) != 64 {
 		t.Fatalf("rtSmall.resetEmpty() discarded small table: len=%d", len(rtSmall.slots))

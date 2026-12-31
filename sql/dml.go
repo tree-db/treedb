@@ -4400,7 +4400,47 @@ func prepareInsertDocsWithMgr(
 // high-water write. Reserving 65536 IDs with a 50% async prefetch runway
 // (32768 IDs) keeps durable high-water writes off the hot path at 150K-300K+
 // TPS while preserving the same gap-on-crash contract.
-const serialReserveBlockSize int64 = 65536
+const (
+	serialReserveBlockSize      int64 = 65536
+	serialReserveSmallBlockSize int64 = 4096
+)
+
+func serialColumnBounds(col *collections.Collection, colName string) (blockSize, maxVal int64) {
+	blockSize = serialReserveBlockSize
+	maxVal = math.MaxInt64
+	if col == nil {
+		return blockSize, maxVal
+	}
+	meta := col.Meta()
+	if meta.Options.RowSchema != nil {
+		for _, rc := range meta.Options.RowSchema.Columns {
+			if rc.Name != colName {
+				continue
+			}
+			switch TypeFromRowColumn(rc).Kind {
+			case SQLTypeInt2:
+				return serialReserveSmallBlockSize, math.MaxInt16
+			case SQLTypeInt4:
+				return blockSize, math.MaxInt32
+			}
+			break
+		}
+	} else if meta.Options.DocumentConstraints != nil {
+		for _, dc := range meta.Options.DocumentConstraints.Columns {
+			if dc.Name != colName {
+				continue
+			}
+			switch TypeFromRowColumn(dc.ToRowColumnDef()).Kind {
+			case SQLTypeInt2:
+				return serialReserveSmallBlockSize, math.MaxInt16
+			case SQLTypeInt4:
+				return blockSize, math.MaxInt32
+			}
+			break
+		}
+	}
+	return blockSize, maxVal
+}
 
 type serialTableKey struct {
 	dbID  any
@@ -4419,6 +4459,8 @@ type serialSeqEntry struct {
 	initialized        bool
 	cur                int64
 	persistedHighWater int64
+	blockSize          int64
+	maxVal             int64
 	// Lock-free fast-path state.
 	// curAtomic >= 0 iff fast path is armed and authoritative for current value;
 	// -1 is the disarmed/evicted sentinel (forces slow path under e.mu and
@@ -4435,7 +4477,7 @@ type serialSeqEntry struct {
 
 func (e *serialSeqEntry) startPrefetch(mgr *collections.CollectionManager, table, colName string, hw int64) {
 	e.mu.Lock()
-	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater == math.MaxInt64 {
+	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater >= e.maxVal {
 		e.mu.Unlock()
 		e.prefetchActive.Store(false)
 		return
@@ -4467,12 +4509,15 @@ func (e *serialSeqEntry) runPrefetch(
 	defer e.prefetchMu.Unlock()
 
 	e.mu.Lock()
-	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater == math.MaxInt64 {
+	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater >= e.maxVal {
 		e.mu.Unlock()
 		return
 	}
-	remaining := math.MaxInt64 - e.persistedHighWater
-	step := serialReserveBlockSize
+	remaining := e.maxVal - e.persistedHighWater
+	step := e.blockSize
+	if step <= 0 {
+		step = serialReserveBlockSize
+	}
 	if remaining < step {
 		step = remaining
 	}
@@ -4486,11 +4531,15 @@ func (e *serialSeqEntry) runPrefetch(
 	e.mu.Lock()
 	if !e.evicted && e.initialized && targetHW > e.persistedHighWater {
 		e.persistedHighWater = targetHW
+		// Clear prefetchActive BEFORE publishing targetHW so any fast-path
+		// batch that observes targetHW and crosses its midpoint can immediately
+		// claim the next prefetch (a reader still observing old hw exits safely
+		// in startPrefetch because e.persistedHighWater != hw).
+		e.prefetchActive.Store(false)
+		cleared = true
 		if e.curAtomic.Load() >= 0 {
 			e.highWaterAtomic.Store(targetHW)
 		}
-		e.prefetchActive.Store(false)
-		cleared = true
 	}
 	e.mu.Unlock()
 }
@@ -4781,6 +4830,10 @@ func initColumnSerialSequence(mgr *collections.CollectionManager, table, colName
 		entry.initialized = true
 		entry.cur = initialVal
 		entry.persistedHighWater = initialVal
+		if entry.maxVal <= 0 || entry.blockSize <= 0 {
+			col, _ := mgr.OpenCollection(table)
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
+		}
 		_ = persistSerialValueFn(mgr, table, colName, initialVal)
 		entry.armFastPathLocked()
 		unlockSerialSeqEntryForPersist(entry)
@@ -4864,13 +4917,24 @@ func nextSerialValue(
 			for {
 				c := e.curAtomic.Load()
 				hw := e.highWaterAtomic.Load()
-				if c < 0 || c >= hw || c == math.MaxInt64 {
+				if c < 0 || c >= hw {
+					break
+				}
+				maxV := e.maxVal
+				if maxV <= 0 {
+					maxV = math.MaxInt64
+				}
+				if c >= maxV {
 					break
 				}
 				nextVal := c + 1
 				if e.curAtomic.CompareAndSwap(c, nextVal) {
-					trigger := hw - serialReserveBlockSize/2
-					if hw < math.MaxInt64 &&
+					block := e.blockSize
+					if block <= 0 {
+						block = serialReserveBlockSize
+					}
+					trigger := hw - block/2
+					if hw < maxV &&
 						c < trigger && nextVal >= trigger &&
 						serialTableResetActive.Load() == 0 &&
 						e.prefetchActive.CompareAndSwap(false, true) {
@@ -4899,9 +4963,13 @@ func nextSerialValue(
 			}
 			entry.cur = maxVal
 			entry.persistedHighWater = persisted
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
 			entry.initialized = true
 		}
-		if entry.cur == math.MaxInt64 {
+		if entry.maxVal <= 0 || entry.blockSize <= 0 {
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
+		}
+		if entry.cur >= entry.maxVal {
 			entry.mu.Unlock()
 			return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 		}
@@ -4917,14 +4985,14 @@ func nextSerialValue(
 				continue
 			}
 			entry.disarmFastPathLocked()
-			if entry.cur == math.MaxInt64 {
+			if entry.cur >= entry.maxVal {
 				entry.mu.Unlock()
 				entry.prefetchMu.Unlock()
 				return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 			}
 			if entry.cur >= entry.persistedHighWater {
-				remaining := math.MaxInt64 - entry.cur
-				step := serialReserveBlockSize
+				remaining := entry.maxVal - entry.cur
+				step := entry.blockSize
 				if remaining < step {
 					step = remaining
 				}
@@ -4990,13 +5058,24 @@ func nextSerialValues(
 			for {
 				c := e.curAtomic.Load()
 				hw := e.highWaterAtomic.Load()
-				if c < 0 || n > math.MaxInt64-c || c+n > hw {
+				if c < 0 || c >= hw {
+					break
+				}
+				maxV := e.maxVal
+				if maxV <= 0 {
+					maxV = math.MaxInt64
+				}
+				if n > maxV-c || c+n > hw {
 					break
 				}
 				endVal := c + n
 				if e.curAtomic.CompareAndSwap(c, endVal) {
-					trigger := hw - serialReserveBlockSize/2
-					if hw < math.MaxInt64 &&
+					block := e.blockSize
+					if block <= 0 {
+						block = serialReserveBlockSize
+					}
+					trigger := hw - block/2
+					if hw < maxV &&
 						c < trigger && endVal >= trigger &&
 						serialTableResetActive.Load() == 0 &&
 						e.prefetchActive.CompareAndSwap(false, true) {
@@ -5025,9 +5104,13 @@ func nextSerialValues(
 			}
 			entry.cur = maxVal
 			entry.persistedHighWater = persisted
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
 			entry.initialized = true
 		}
-		if n > math.MaxInt64-entry.cur {
+		if entry.maxVal <= 0 || entry.blockSize <= 0 {
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
+		}
+		if n > entry.maxVal-entry.cur {
 			entry.mu.Unlock()
 			return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 		}
@@ -5043,14 +5126,14 @@ func nextSerialValues(
 				continue
 			}
 			entry.disarmFastPathLocked()
-			if n > math.MaxInt64-entry.cur {
+			if n > entry.maxVal-entry.cur {
 				entry.mu.Unlock()
 				entry.prefetchMu.Unlock()
 				return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 			}
 			if entry.cur+n > entry.persistedHighWater {
-				remaining := math.MaxInt64 - entry.cur
-				step := serialReserveBlockSize
+				remaining := entry.maxVal - entry.cur
+				step := entry.blockSize
 				if n > step {
 					step = n
 				}
@@ -5066,16 +5149,30 @@ func nextSerialValues(
 				entry.persistedHighWater = newHighWater
 			}
 			start := entry.cur + 1
+			prevCur := entry.cur
 			entry.cur += n
+			hw := entry.persistedHighWater
+			trigger := hw - entry.blockSize/2
+			shouldPrefetch := hw < entry.maxVal && prevCur < trigger && entry.cur >= trigger && serialTableResetActive.Load() == 0
 			entry.armFastPathLocked()
 			entry.mu.Unlock()
 			entry.prefetchMu.Unlock()
+			if shouldPrefetch && entry.prefetchActive.CompareAndSwap(false, true) {
+				entry.startPrefetch(mgr, table, colName, hw)
+			}
 			return start, nil
 		}
 		start := entry.cur + 1
+		prevCur := entry.cur
 		entry.cur += n
+		hw := entry.persistedHighWater
+		trigger := hw - entry.blockSize/2
+		shouldPrefetch := hw < entry.maxVal && prevCur < trigger && entry.cur >= trigger && serialTableResetActive.Load() == 0
 		entry.armFastPathLocked()
 		entry.mu.Unlock()
+		if shouldPrefetch && entry.prefetchActive.CompareAndSwap(false, true) {
+			entry.startPrefetch(mgr, table, colName, hw)
+		}
 		return start, nil
 	}
 }
@@ -5115,7 +5212,11 @@ func observeSerialValue(
 			}
 			entry.cur = maxVal
 			entry.persistedHighWater = persisted
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
 			entry.initialized = true
+		}
+		if entry.maxVal <= 0 || entry.blockSize <= 0 {
+			entry.blockSize, entry.maxVal = serialColumnBounds(col, colName)
 		}
 		target := val
 		if entry.cur > target {

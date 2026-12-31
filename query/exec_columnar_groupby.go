@@ -26,12 +26,13 @@ const (
 )
 
 var (
-	columnarUint32SlabPool     sync.Pool // *[]uint32
-	columnarInt64SlabPool      sync.Pool // *[]int64
-	columnarUint8SlabPool      sync.Pool // *[]uint8
-	columnarSelRowsPool        sync.Pool // *[]int
-	columnarFastIntAggSlabPool sync.Pool // *[]fastIntAggAccum
-	columnarInt64TagTablePool  sync.Pool // *int64TagGroupTable
+	columnarUint32SlabPool      sync.Pool // *[]uint32
+	columnarActiveCodesSlabPool sync.Pool // *[]uint32 (isolated from dict rune-length cache slabs)
+	columnarInt64SlabPool       sync.Pool // *[]int64
+	columnarUint8SlabPool       sync.Pool // *[]uint8
+	columnarSelRowsPool         sync.Pool // *[]int
+	columnarFastIntAggSlabPool  sync.Pool // *[]fastIntAggAccum
+	columnarInt64TagTablePool   sync.Pool // *int64TagGroupTable
 )
 
 func acquireUint32Slab(n int) []uint32 {
@@ -53,10 +54,12 @@ func acquireUint32Slab(n int) []uint32 {
 	return make([]uint32, n)
 }
 
-// acquireUint32SlabCap returns a zero-length []uint32 backed by columnarUint32SlabPool
-// with capacity >= wantCap (bounded by maxBytes when maxBytes > 0), skipping
-// element zeroing for append-only callers such as workerActiveCodes.
-func acquireUint32SlabCap(wantCap int, maxBytes int64) []uint32 {
+// acquireActiveCodesSlab returns a zero-length []uint32 backed by the dedicated
+// columnarActiveCodesSlabPool (isolated from columnarUint32SlabPool so large
+// active-code slabs never pollute small rune-length cache checkouts) with
+// capacity >= wantCap (bounded by maxBytes when maxBytes > 0), skipping element
+// zeroing for append-only callers.
+func acquireActiveCodesSlab(wantCap int, maxBytes int64) []uint32 {
 	if wantCap <= 0 {
 		return nil
 	}
@@ -68,17 +71,25 @@ func acquireUint32SlabCap(wantCap int, maxBytes int64) []uint32 {
 			return nil
 		}
 	}
-	if p := columnarUint32SlabPool.Get(); p != nil {
+	if p := columnarActiveCodesSlabPool.Get(); p != nil {
 		s := *p.(*[]uint32)
 		slabBytes := int64(cap(s)) * 4
 		if cap(s) >= wantCap && (maxBytes <= 0 || slabBytes <= maxBytes) {
 			return s[:0]
 		}
 		if cap(s) > 0 && slabBytes <= maxPooledColumnarSlabBytes {
-			columnarUint32SlabPool.Put(p)
+			columnarActiveCodesSlabPool.Put(p)
 		}
 	}
 	return make([]uint32, 0, wantCap)
+}
+
+func releaseActiveCodesSlab(s []uint32) {
+	if cap(s) == 0 || int64(cap(s))*4 > maxPooledColumnarSlabBytes {
+		return
+	}
+	s = s[:0]
+	columnarActiveCodesSlabPool.Put(&s)
 }
 
 func releaseUint32Slab(s []uint32) {
@@ -6269,6 +6280,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		if ws != nil {
 			ws.lutScratch = nil
 			ws.lutScratch2 = nil
+			if ws.selRows != nil {
+				releaseSelRowsSlab(ws.selRows)
+				ws.selRows = nil
+			}
 		}
 	}
 	for i := range workerPartLUTs {
@@ -6619,17 +6634,39 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 		var globalBudget int64
 		if maxMem > 0 {
+			// Bound pooled reuse by the fresh table's initial footprint plus
+			// expected key/agg capacity (capped to 1/4 of remaining headroom)
+			// so warm pooled tables never crowd out string sibling arena merges
+			// under tight budgets.
+			c := 64
+			for c < estGlobalKeys {
+				c <<= 1
+			}
+			freshWant := int64(c)*5 + int64(estGlobalKeys)*int64(8+numSib*40)
 			avail := maxMem - usedMem.Load()
 			if avail < 1 {
 				avail = 1
 			}
-			globalBudget = max(avail/2, 1)
+			globalBudget = min(freshWant, max(avail/4, 1))
+			if globalBudget < 1 {
+				globalBudget = 1
+			}
 		}
 		globalTable := acquireInt64TypedGroupTable(estGlobalKeys, numSib, globalBudget)
 		globalTableBytes := globalTable.approxBytes()
 		if err := addMem(globalTableBytes); err != nil {
 			releaseInt64TypedGroupTable(globalTable)
-			return nil, true, err
+			if globalBudget > 0 {
+				// Fall back to a minimal fresh table if a pooled table's retained
+				// capacity still exceeded tight remaining budget.
+				globalTable = newInt64TypedGroupTable(estGlobalKeys, numSib)
+				globalTableBytes = globalTable.approxBytes()
+				if err2 := addMem(globalTableBytes); err2 != nil {
+					return nil, true, err2
+				}
+			} else {
+				return nil, true, err
+			}
 		}
 		defer func() {
 			if globalTable != nil {

@@ -123,13 +123,25 @@ func TestDictDistinctSlabAllocCap_TightAbove64K(t *testing.T) {
 		t.Fatalf("expected oversized selRows to be dropped, got cap=%d", cap(reused.selRows))
 	}
 
-	// Verify tight-budget acquireDictDistinctScratch still rejects oversized pooled scratch.
+	// Verify tight-budget acquireDictDistinctScratch rejects an oversized pooled
+	// scratch using a fresh distinct object (never double-putting the same pointer).
 	for dictDistinctScratchPool.Get() != nil {
 	}
-	releaseDictDistinctScratch(reused)
+	oversized := &dictDistinctBatchScratch{
+		nullActiveIdx: -1,
+		codeMap:       make([]dictDistinctCodeSlot, 0, 300_000), // ~2.4 MiB
+	}
+	releaseDictDistinctScratch(oversized)
 	tight := acquireDictDistinctScratch(1 << 20)
 	if cap(tight.codeMap) != 0 {
 		t.Fatalf("expected tight 1MiB budget acquire to return fresh empty scratch, got codeMap cap=%d", cap(tight.codeMap))
+	}
+	// Verify 64 MiB default budget with 16+ workers can still check out a 300K
+	// scratch when checkout uses shared headroom (maxMem/4 = 16 MiB).
+	if bigGot := acquireDictDistinctScratch(DefaultMaxMemoryBytes / 4); bigGot == nil {
+		t.Fatalf("expected non-nil scratch for 64MiB/4 budget")
+	} else if bigGot == oversized && cap(bigGot.codeMap) < 300_000 {
+		t.Fatalf("expected retained 300K codeMap on checkout, got cap=%d", cap(bigGot.codeMap))
 	}
 }
 
@@ -280,19 +292,26 @@ func TestPairHashPools_MetaClearAndTableCaps(t *testing.T) {
 		t.Fatalf("expected >1MiB selRows slab to be dropped")
 	}
 
-	for columnarUint32SlabPool.Get() != nil {
+	for columnarActiveCodesSlabPool.Get() != nil {
 	}
 	u32 := make([]uint32, 0, 4096)
-	releaseUint32Slab(u32)
-	if got := acquireUint32SlabCap(64, 1024); cap(got) > 256 {
-		t.Fatalf("expected tight-budget acquireUint32SlabCap to skip 16KiB slab, got cap=%d", cap(got))
+	releaseActiveCodesSlab(u32)
+	if got := acquireActiveCodesSlab(64, 1024); cap(got) > 256 {
+		t.Fatalf("expected tight-budget acquireActiveCodesSlab to skip 16KiB slab, got cap=%d", cap(got))
 	}
 	// Oversized uint32 slab (> 8 MiB) must be dropped rather than pooled.
+	for columnarActiveCodesSlabPool.Get() != nil {
+	}
+	releaseActiveCodesSlab(make([]uint32, 0, (maxPooledColumnarSlabBytes/4)+1))
+	if got := columnarActiveCodesSlabPool.Get(); got != nil {
+		t.Fatalf("expected >8MiB activeCodes slab to be dropped")
+	}
+	// Verify activeCodes pool is isolated from columnarUint32SlabPool (rune-length cache).
 	for columnarUint32SlabPool.Get() != nil {
 	}
-	releaseUint32Slab(make([]uint32, 0, (maxPooledColumnarSlabBytes/4)+1))
+	releaseActiveCodesSlab(make([]uint32, 0, 16384))
 	if got := columnarUint32SlabPool.Get(); got != nil {
-		t.Fatalf("expected >8MiB uint32 slab to be dropped")
+		t.Fatalf("expected activeCodes release to stay isolated from columnarUint32SlabPool")
 	}
 }
 
@@ -464,6 +483,7 @@ func TestDistinctAllocPools_ParityAndTightBudget1MiB(t *testing.T) {
 	}{
 		{"w4_unbounded", 4, 0},
 		{"w8_default64M", 8, DefaultMaxMemoryBytes},
+		{"w16_default64M", 16, DefaultMaxMemoryBytes},
 		{"w4_tight1M", 4, 1 << 20},
 		{"w16_tight1M", 16, 1 << 20},
 	}

@@ -3694,7 +3694,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		workerCodeCountsDirtyLen  = make([]int, phase1Workers)
 		workerCodeCountsZeroedCap = make([]int, phase1Workers)
 		workerActiveCodes         = make([][]uint32, phase1Workers)
+		workerActiveCodesAcc      = make([]int64, phase1Workers)
 		workerSelRows             = make([][]int, phase1Workers)
+		workerSelRowsAcc          = make([]int64, phase1Workers)
 		activeCodesBudget         int64
 		selRowsBudget             int64
 		workerPartLUTs            = make([]columnarPartLUTCache, phase1Workers)
@@ -3788,12 +3790,20 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 			}
 		}
 		for w := range workerActiveCodes {
+			if workerActiveCodesAcc[w] > 0 {
+				curMem.Add(-workerActiveCodesAcc[w])
+				workerActiveCodesAcc[w] = 0
+			}
 			if workerActiveCodes[w] != nil {
-				releaseUint32Slab(workerActiveCodes[w])
+				releaseActiveCodesSlab(workerActiveCodes[w])
 				workerActiveCodes[w] = nil
 			}
 		}
 		for w := range workerSelRows {
+			if workerSelRowsAcc[w] > 0 {
+				curMem.Add(-workerSelRowsAcc[w])
+				workerSelRowsAcc[w] = 0
+			}
 			if workerSelRows[w] != nil {
 				releaseSelRowsSlab(workerSelRows[w])
 				workerSelRows[w] = nil
@@ -4479,7 +4489,15 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					needDirectKeyPred = true
 				} else {
 					if workerSelRows[workerID] == nil && !tinyBudget {
-						workerSelRows[workerID] = acquireSelRowsSlab(selRowsBudget)
+						if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+							sb := int64(cap(s)) * intElemBytes
+							if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+								workerSelRows[workerID] = s
+								workerSelRowsAcc[workerID] = sb
+							} else {
+								releaseSelRowsSlab(s)
+							}
+						}
 					}
 					selIn := workerSelRows[workerID][:0]
 					if !preFilterIsSubset {
@@ -4507,6 +4525,19 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					}
 				hdHaveMatched:
 					workerSelRows[workerID] = hdMatched[:0]
+					if sb := int64(cap(hdMatched)) * intElemBytes; sb > workerSelRowsAcc[workerID] {
+						delta := sb - workerSelRowsAcc[workerID]
+						if tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+							workerSelRowsAcc[workerID] = sb
+						} else if maxMem > 0 {
+							// Exceeded query budget after growth: do not retain oversized slab.
+							if workerSelRowsAcc[workerID] > 0 {
+								curMem.Add(-workerSelRowsAcc[workerID])
+								workerSelRowsAcc[workerID] = 0
+							}
+							workerSelRows[workerID] = nil
+						}
+					}
 					if len(hdMatched) == 0 {
 						return nil
 					}
@@ -4796,7 +4827,15 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				keyFilterLUT = lut
 			} else {
 				if workerSelRows[workerID] == nil && !tinyBudget {
-					workerSelRows[workerID] = acquireSelRowsSlab(selRowsBudget)
+					if s := acquireSelRowsSlab(selRowsBudget); s != nil {
+						sb := int64(cap(s)) * intElemBytes
+						if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+							workerSelRows[workerID] = s
+							workerSelRowsAcc[workerID] = sb
+						} else {
+							releaseSelRowsSlab(s)
+						}
+					}
 				}
 				selIn := workerSelRows[workerID][:0]
 				if !preFilterIsSubset {
@@ -4824,6 +4863,18 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				}
 			haveMatched:
 				workerSelRows[workerID] = matched[:0]
+				if sb := int64(cap(matched)) * intElemBytes; sb > workerSelRowsAcc[workerID] {
+					delta := sb - workerSelRowsAcc[workerID]
+					if tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+						workerSelRowsAcc[workerID] = sb
+					} else if maxMem > 0 {
+						if workerSelRowsAcc[workerID] > 0 {
+							curMem.Add(-workerSelRowsAcc[workerID])
+							workerSelRowsAcc[workerID] = 0
+						}
+						workerSelRows[workerID] = nil
+					}
+				}
 				if len(matched) == 0 {
 					return nil
 				}
@@ -4875,9 +4926,22 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				if wantCap < 64 {
 					wantCap = 64
 				}
-				workerActiveCodes[workerID] = acquireUint32SlabCap(wantCap, activeCodesBudget)
+				if s := acquireActiveCodesSlab(wantCap, activeCodesBudget); s != nil {
+					sb := int64(cap(s)) * 4
+					if tryReserveAtomicMem(&curMem, &peakMem, sb, maxMem) {
+						workerActiveCodes[workerID] = s
+						workerActiveCodesAcc[workerID] = sb
+					} else {
+						releaseActiveCodesSlab(s)
+						// Sparse scratch cannot fit within remaining budget:
+						// fall back to the already-allocated dense codeCounts scan.
+						useSparse = false
+					}
+				}
 			}
-			activeCodes = workerActiveCodes[workerID][:0]
+			if useSparse {
+				activeCodes = workerActiveCodes[workerID][:0]
+			}
 		}
 
 		var nullRows int64
@@ -4888,6 +4952,18 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		}
 		if useSparse {
 			workerActiveCodes[workerID] = activeCodes[:0]
+			if sb := int64(cap(activeCodes)) * 4; sb > workerActiveCodesAcc[workerID] {
+				delta := sb - workerActiveCodesAcc[workerID]
+				if tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+					workerActiveCodesAcc[workerID] = sb
+				} else if maxMem > 0 {
+					if workerActiveCodesAcc[workerID] > 0 {
+						curMem.Add(-workerActiveCodesAcc[workerID])
+						workerActiveCodesAcc[workerID] = 0
+					}
+					workerActiveCodes[workerID] = nil
+				}
+			}
 		}
 		workerCodeCountsDirtyLen[workerID] = dictLen
 
@@ -5774,12 +5850,20 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		}
 	}
 	for w := range workerActiveCodes {
+		if workerActiveCodesAcc[w] > 0 {
+			curMem.Add(-workerActiveCodesAcc[w])
+			workerActiveCodesAcc[w] = 0
+		}
 		if workerActiveCodes[w] != nil {
-			releaseUint32Slab(workerActiveCodes[w])
+			releaseActiveCodesSlab(workerActiveCodes[w])
 			workerActiveCodes[w] = nil
 		}
 	}
 	for w := range workerSelRows {
+		if workerSelRowsAcc[w] > 0 {
+			curMem.Add(-workerSelRowsAcc[w])
+			workerSelRowsAcc[w] = 0
+		}
 		if workerSelRows[w] != nil {
 			releaseSelRowsSlab(workerSelRows[w])
 			workerSelRows[w] = nil

@@ -582,8 +582,9 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 	})
 
 	// 10. Durable extent whose payload is damaged AND whose DurabilityClass
-	// byte is bit-flipped to Relaxed MUST fail closed (Inconclusive=true)
-	// because its CRC-protected witness lacks fixedWALWitnessFlagAllRelaxed.
+	// byte is bit-flipped to Relaxed MUST fail closed (HasNonRelaxedFrame=true
+	// via CRC-protected fixedWALWitnessFlagDurable, or Inconclusive=true for
+	// legacy witnesses lacking fixedWALWitnessFlagAllRelaxed).
 	t.Run("durable_extent_flipped_to_relaxed_is_inconclusive", func(t *testing.T) {
 		dir := t.TempDir()
 		journal, err := openFixedTestCommandJournal(dir, CommandJournalOptions{SegmentTargetBytes: 16 << 10})
@@ -618,8 +619,8 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
-		if !summary.IsFixed || !summary.Inconclusive {
-			t.Fatalf("summary=%+v want IsFixed=true Inconclusive=true", summary)
+		if !summary.IsFixed || (!summary.HasNonRelaxedFrame && !summary.Inconclusive) {
+			t.Fatalf("summary=%+v want IsFixed=true and HasNonRelaxedFrame||Inconclusive", summary)
 		}
 	})
 
@@ -752,8 +753,69 @@ func TestInspectFixedWALLeadingFrames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
 		}
+		if !summary.IsFixed || (!summary.HasNonRelaxedFrame && !summary.Inconclusive) {
+			t.Fatalf("summary=%+v want IsFixed=true and HasNonRelaxedFrame||Inconclusive", summary)
+		}
+	})
+
+	// 13b. Legacy (pre-flag, witness byte 76 == 0) torn relaxed extent still
+	// recovers via NewReader as *CommandWALIncompleteFrame on upgrade, while
+	// InspectFixedWALLeadingFrames marks damaged legacy extents Inconclusive.
+	t.Run("legacy_zero_flag_torn_relaxed_preserves_upgrade_recovery", func(t *testing.T) {
+		dir := t.TempDir()
+		journal, err := openFixedTestCommandJournal(dir, CommandJournalOptions{SegmentTargetBytes: 16 << 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := journal.AppendCommand(makeFrame(CommandDurabilityRelaxed, 256)); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		path := journal.path
+		state, _, err := loadFixedWAL(journal.writer.f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extStart := state.extents[0].physical
+		payloadTail := state.extents[0].physical + fixedWALWitnessSize + state.extents[0].length - 8
+		footerOff := state.extents[0].end - fixedWALWitnessSize
+		if err := journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+		image, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Convert extent witness to legacy (flags=0) and recompute witness CRC.
+		hdr := image[extStart : extStart+fixedWALWitnessSize]
+		hdr[fixedWALWitnessFlagsOffset] = 0
+		binary.LittleEndian.PutUint32(hdr[92:96], crc.Checksum(hdr[:92]))
+		// Damage payload tail and clear footer so NewReader classifies incomplete.
+		image[payloadTail] ^= 0xff
+		clear(image[footerOff : footerOff+fixedWALWitnessSize])
+		if err := os.WriteFile(path, image, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r, err := NewReader(path)
+		if err != nil {
+			t.Fatalf("NewReader(legacy torn relaxed) err=%v, want nil", err)
+		}
+		_, readErr := r.ReadCommandFrameV2()
+		_ = r.Close()
+		var partial *CommandWALIncompleteFrame
+		if !errors.As(readErr, &partial) || partial.Envelope.DurabilityClass != CommandDurabilityRelaxed {
+			t.Fatalf("legacy torn relaxed readErr=%v, want *CommandWALIncompleteFrame Relaxed", readErr)
+		}
+		// InspectFixedWALLeadingFrames must still refuse to treat unauthenticated
+		// legacy damaged bytes as proven relaxed for whole-segment discard.
+		summary, err := InspectFixedWALLeadingFrames(path, 0)
+		if err != nil {
+			t.Fatalf("InspectFixedWALLeadingFrames: %v", err)
+		}
 		if !summary.IsFixed || !summary.Inconclusive {
-			t.Fatalf("summary=%+v want IsFixed=true Inconclusive=true", summary)
+			t.Fatalf("summary=%+v want IsFixed=true Inconclusive=true for damaged legacy witness", summary)
 		}
 	})
 

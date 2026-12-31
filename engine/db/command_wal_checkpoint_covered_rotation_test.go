@@ -1296,4 +1296,56 @@ func TestReadCommandWALV2PhysicalFramesFixedWALMixedVsPureRelaxed(t *testing.T) 
 			t.Fatalf("zero-gap hiding surviving durable extent err=%v, want commitlog.ErrCorrupt", err)
 		}
 	})
+
+	t.Run("stream_corrupt_store_id_open_error_not_repaired_as_fixed_wal", func(t *testing.T) {
+		walDir := t.TempDir()
+		seg1Path := filepath.Join(walDir, commitlog.CommandSegmentName(0, 1))
+		// Write a stream WAL with a StoreID header record whose CRC is corrupted,
+		// causing NewReaderWithOptions to fail with ErrCorrupt at open time.
+		sw, err := commitlog.NewWriterWithOptions(seg1Path, commitlog.Options{StoreID: 0x12345678})
+		if err != nil {
+			t.Fatalf("NewWriterWithOptions(seg1): %v", err)
+		}
+		env1 := makeEnvelope(t, commitlog.CommandDurabilityDurable, 'd')
+		env1.LSN = 1
+		if err := sw.AppendCommandV2(env1); err != nil {
+			_ = sw.Close()
+			t.Fatalf("AppendCommandV2(seg1): %v", err)
+		}
+		if err := sw.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+		raw, err := os.ReadFile(seg1Path)
+		if err != nil {
+			t.Fatalf("ReadFile(seg1): %v", err)
+		}
+		// Flip a byte in the stream StoreID record CRC (bytes 4..8).
+		raw[4] ^= 0xff
+		if err := os.WriteFile(seg1Path, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile(seg1): %v", err)
+		}
+		// Create valid active later anchor segment 2 with LSN 2.
+		seg2Path := filepath.Join(walDir, commitlog.CommandSegmentName(0, 2))
+		sw2, err := commitlog.NewWriterWithOptions(seg2Path, commitlog.Options{})
+		if err != nil {
+			t.Fatalf("NewWriterWithOptions(seg2): %v", err)
+		}
+		env2 := makeEnvelope(t, commitlog.CommandDurabilityRelaxed, 'e')
+		env2.LSN = 2
+		if err := sw2.AppendCommandV2(env2); err != nil {
+			_ = sw2.Close()
+			t.Fatalf("AppendCommandV2(seg2): %v", err)
+		}
+		if err := sw2.Close(); err != nil {
+			t.Fatalf("Close(seg2): %v", err)
+		}
+		segments, err := listSegmentsInDirWithDeferCorruptCommandSize(walDir, true)
+		if err != nil {
+			t.Fatalf("listSegmentsInDirWithDeferCorruptCommandSize: %v", err)
+		}
+		_, _, err = readCommandWALV2PhysicalFramesWithRepair(segments, 2, 64<<10, nil, true)
+		if !errors.Is(err, commitlog.ErrCorrupt) {
+			t.Fatalf("stream with corrupt StoreID record err=%v, want commitlog.ErrCorrupt", err)
+		}
+	})
 }

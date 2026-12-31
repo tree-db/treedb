@@ -109,7 +109,7 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 				// witness), or any unapplied LSN fails closed rather than being
 				// silently truncated to 0 bytes as pure-relaxed.
 				summary, inspectErr := commitlog.InspectFixedWALLeadingFrames(segment.path, commitlog.EffectiveMaxFrameSize(maxSegmentBytes))
-				if inspectErr != nil || summary.HasNonRelaxedFrame || summary.Inconclusive || summary.MaxValidLSN > appliedLSN {
+				if inspectErr != nil || !summary.IsFixed || summary.HasNonRelaxedFrame || summary.Inconclusive || summary.MaxValidLSN > appliedLSN {
 					return nil, nil, err
 				}
 				pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{

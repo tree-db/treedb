@@ -261,11 +261,14 @@ const (
 
 	// fixedWALWitnessFlagsOffset is the first reserved byte (76) of the
 	// 96-byte extent witness header/footer, covered by the witness CRC32 in
-	// bytes [92:96].
+	// bytes [92:96]. A zero value denotes a legacy (pre-flag) witness.
 	fixedWALWitnessFlagsOffset = 76
 	// fixedWALWitnessFlagAllRelaxed records CRC-authenticated witness metadata
 	// proving every frame written into this extent was CommandDurabilityRelaxed.
 	fixedWALWitnessFlagAllRelaxed byte = 1 << 0
+	// fixedWALWitnessFlagDurable records CRC-authenticated witness metadata
+	// proving this extent was written with CommandDurabilityDurable.
+	fixedWALWitnessFlagDurable byte = 1 << 1
 )
 
 func encodeFixedWALStoreIDHeader(header []byte, storeID uint64) {
@@ -618,6 +621,24 @@ func isRelaxedFixedWALFrame(frame []byte) bool {
 	hdr := frame[segmentHeaderSize:]
 	return binary.LittleEndian.Uint16(hdr[4:6]) == CommandFrameVersionV2 &&
 		CommandDurabilityClass(binary.LittleEndian.Uint16(hdr[54:56])) == CommandDurabilityRelaxed
+}
+
+func fixedWALExtentWitnessFlags(frame []byte) byte {
+	if len(frame) < segmentHeaderSize+56 {
+		return 0
+	}
+	hdr := frame[segmentHeaderSize:]
+	if binary.LittleEndian.Uint16(hdr[4:6]) != CommandFrameVersionV2 {
+		return 0
+	}
+	switch CommandDurabilityClass(binary.LittleEndian.Uint16(hdr[54:56])) {
+	case CommandDurabilityRelaxed:
+		return fixedWALWitnessFlagAllRelaxed
+	case CommandDurabilityDurable:
+		return fixedWALWitnessFlagDurable
+	default:
+		return 0
+	}
 }
 
 func fixedWALAlign(n int64) int64 { return (n + fixedWALAlignment - 1) &^ (fixedWALAlignment - 1) }
@@ -1355,7 +1376,12 @@ func InspectFixedWALLeadingFrames(path string, maxFrameBytes int64) (FixedWALLea
 		wantFirst := binary.LittleEndian.Uint64(probe[56:64])
 		wantLast := binary.LittleEndian.Uint64(probe[64:72])
 		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
-		witnessAllRelaxed := probe[fixedWALWitnessFlagsOffset]&fixedWALWitnessFlagAllRelaxed != 0
+		witnessFlags := probe[fixedWALWitnessFlagsOffset]
+		if witnessFlags == fixedWALWitnessFlagDurable {
+			summary.HasNonRelaxedFrame = true
+			return summary, nil
+		}
+		witnessAllRelaxed := witnessFlags == fixedWALWitnessFlagAllRelaxed
 		remainingCap := capacity - pos
 		if remainingCap < 2*fixedWALWitnessSize || length <= 0 || length > remainingCap-2*fixedWALWitnessSize || uint64(length) > uint64(^uint(0)>>1) {
 			summary.Inconclusive = true
@@ -1813,8 +1839,9 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 				if env.DurabilityClass != CommandDurabilityRelaxed && env.DurabilityClass != CommandDurabilityDurable {
 					return nil, nil, ErrCorrupt
 				}
-				witnessAllRelaxed := probe[fixedWALWitnessFlagsOffset]&fixedWALWitnessFlagAllRelaxed != 0
-				if (env.DurabilityClass == CommandDurabilityRelaxed) != witnessAllRelaxed {
+				witnessFlags := probe[fixedWALWitnessFlagsOffset]
+				if (witnessFlags == fixedWALWitnessFlagAllRelaxed && env.DurabilityClass != CommandDurabilityRelaxed) ||
+					(witnessFlags == fixedWALWitnessFlagDurable && env.DurabilityClass != CommandDurabilityDurable) {
 					return nil, nil, ErrCorrupt
 				}
 				if e = validateCommandEnvelopeV2Identity(env); e != nil {
@@ -2116,8 +2143,9 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 				if env.DurabilityClass != CommandDurabilityRelaxed && env.DurabilityClass != CommandDurabilityDurable {
 					return nil, nil, ErrCorrupt
 				}
-				witnessAllRelaxed := probe[fixedWALWitnessFlagsOffset]&fixedWALWitnessFlagAllRelaxed != 0
-				if (env.DurabilityClass == CommandDurabilityRelaxed) != witnessAllRelaxed {
+				witnessFlags := probe[fixedWALWitnessFlagsOffset]
+				if (witnessFlags == fixedWALWitnessFlagAllRelaxed && env.DurabilityClass != CommandDurabilityRelaxed) ||
+					(witnessFlags == fixedWALWitnessFlagDurable && env.DurabilityClass != CommandDurabilityDurable) {
 					return nil, nil, ErrCorrupt
 				}
 				if e = validateCommandEnvelopeV2Identity(env); e != nil {
@@ -2162,8 +2190,9 @@ func validFixedWALWitnessPrefix(p []byte, magic [8]byte, identity [16]byte, phys
 	return len(p) == fixedWALWitnessSize && bytes.Equal(p[:8], magic[:]) && bytes.Equal(p[8:24], identity[:]) && binary.LittleEndian.Uint64(p[24:32]) == uint64(physical)
 }
 func validFixedWALWitnessBodyCRC(p []byte) bool {
+	flags := p[fixedWALWitnessFlagsOffset]
 	return binary.LittleEndian.Uint32(p[92:96]) == crc.Checksum(p[:92]) &&
-		p[fixedWALWitnessFlagsOffset]&^fixedWALWitnessFlagAllRelaxed == 0 &&
+		(flags == 0 || flags == fixedWALWitnessFlagAllRelaxed || flags == fixedWALWitnessFlagDurable) &&
 		allZeroBytes(p[fixedWALWitnessFlagsOffset+1:92])
 }
 func validFixedWALWitness(p []byte, magic [8]byte, identity [16]byte, physical int64) bool {
@@ -2412,9 +2441,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		binary.LittleEndian.PutUint64(header[56:64], lsn)
 		binary.LittleEndian.PutUint64(header[64:72], lsn)
 		binary.LittleEndian.PutUint32(header[72:76], frameCRC)
-		if relaxedFrame {
-			header[fixedWALWitnessFlagsOffset] = fixedWALWitnessFlagAllRelaxed
-		}
+		header[fixedWALWitnessFlagsOffset] = fixedWALExtentWitnessFlags(frame)
 		headerCRC := crc.Checksum(header[:92])
 		binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 		padLen := imageSize - 2*fixedWALWitnessSize - len(frame)
@@ -2474,9 +2501,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 	binary.LittleEndian.PutUint64(header[56:64], lsn)
 	binary.LittleEndian.PutUint64(header[64:72], lsn)
 	binary.LittleEndian.PutUint32(header[72:76], frameCRC)
-	if relaxedFrame {
-		header[fixedWALWitnessFlagsOffset] = fixedWALWitnessFlagAllRelaxed
-	}
+	header[fixedWALWitnessFlagsOffset] = fixedWALExtentWitnessFlags(frame)
 	headerCRC := crc.Checksum(header[:92])
 	binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 	copy(image[fixedWALWitnessSize:], frame)
@@ -2648,9 +2673,7 @@ func (state *fixedWAL) flushExtentDSync(w *Writer, frame []byte, lsn uint64, end
 	binary.LittleEndian.PutUint64(header[56:64], lsn)
 	binary.LittleEndian.PutUint64(header[64:72], lsn)
 	binary.LittleEndian.PutUint32(header[72:76], frameCRC)
-	if isRelaxedFixedWALFrame(frame) {
-		header[fixedWALWitnessFlagsOffset] = fixedWALWitnessFlagAllRelaxed
-	}
+	header[fixedWALWitnessFlagsOffset] = fixedWALExtentWitnessFlags(frame)
 	headerCRC := crc.Checksum(header[:92])
 	binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 

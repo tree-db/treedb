@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/valuelog"
@@ -160,13 +161,34 @@ func TestCompactStorageFull_PreservesUnderfilledActiveHotLanesAndCoalesces9MiBSe
 
 	// 2. Sealed ~9 MiB segments must have coalesced into 64 MiB cold segments,
 	// bringing total segment count well below 1.5x target (<= 16, down from > 28).
-	afterValueFiles := listSegmentNamesByPrefix(t, valueDir, "")
+	// On Windows, unlinking retired segments can hit transient sharing violations
+	// and finish asynchronously via valuelog.Manager's zombie-removal retries,
+	// so poll up to a bounded deadline before failing.
+	if stats.ValueLogRewrite.SourceSegmentsUnreferenced == 0 {
+		t.Fatalf("expected CompactStorageFull to unreference coalesced ~9 MiB segments: before=%d stats.Rewrite=%+v",
+			len(beforeValueFiles), stats.ValueLogRewrite)
+	}
+	var afterValueFiles map[string]int64
 	var packedLargeCount int
-	for name, sz := range afterValueFiles {
-		if sz >= 32<<20 {
-			packedLargeCount++
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		afterValueFiles = listSegmentNamesByPrefix(t, valueDir, "")
+		packedLargeCount = 0
+		for _, sz := range afterValueFiles {
+			if sz >= 32<<20 {
+				packedLargeCount++
+			}
 		}
-		_ = name
+		if len(afterValueFiles) <= 16 && packedLargeCount >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		if len(afterValueFiles) > 16 {
+			db.PurgeReadCaches()
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	if len(afterValueFiles) > 16 || packedLargeCount < 3 {
 		t.Fatalf("expected ~9 MiB segments coalesced into >=3 >=32-64 MiB segments and total files <= 16: before=%d after=%d (packedLarge=%d) stats.Rewrite=%+v files=%v",

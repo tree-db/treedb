@@ -283,22 +283,64 @@ func TestGroupedFrameCache_CrossFileAndCrossShardEviction(t *testing.T) {
 	offsets := groupedCacheOffsets(frameBytes)
 
 	// 1. Fill the manager budget completely with file 1 across distinct shards,
-	// then store more frames into OTHER cold shards of the SAME file 1.
-	for i := 0; i < 8; i++ {
+	// and read each resident once so TinyLFU + CLOCK mark them warm.
+	for i := 0; i < 4; i++ {
+		start := int64(100 + i*100)
 		raw := bytes.Repeat([]byte{byte('1' + i)}, frameBytes)
-		if !f1.groupedFrameCacheStore(int64(100+i*100), true, 1, offsets, raw, false) {
-			t.Fatalf("same-file cross-shard store %d starved under saturated budget", i)
+		if !f1.groupedFrameCacheStore(start, true, 1, offsets, raw, false) {
+			t.Fatalf("initial file1 store %d failed with headroom", i)
+		}
+		if _, _, err, hit := f1.groupedFrameCacheReadTo(start, true, 1, &offsets, frameBytes, 0, nil); err != nil || !hit {
+			t.Fatalf("warm file1 read %d: hit=%v err=%v", i, hit, err)
+		}
+	}
+	if st := m.GroupedFrameCacheDetailedStats(); st.RetainedBytes != 4*frameBytes || st.Entries != 4 {
+		t.Fatalf("after file1 fill: %+v", st)
+	}
+
+	// 1-hit cold keys under a full shared budget must NOT evict warm peers.
+	for i := 4; i < 8; i++ {
+		start := int64(100 + i*100)
+		raw := bytes.Repeat([]byte{byte('1' + i)}, frameBytes)
+		if f1.groupedFrameCacheStore(start, true, 1, offsets, raw, false) {
+			t.Fatalf("1-hit cold same-file store %d unexpectedly evicted warm peer", i)
+		}
+	}
+	if st := f1.groupedFrameCacheDetailedStats(); st.SkippedAdmission < 4 {
+		t.Fatalf("expected >=4 SkippedAdmission on 1-hit cold cross-shard stores, got %+v", st)
+	}
+
+	// Warm the candidate keys (>= 2 observations) so TinyLFU admits cross-shard
+	// peer eviction cleanly.
+	for i := 4; i < 8; i++ {
+		start := int64(100 + i*100)
+		_, _, _, _ = f1.groupedFrameCacheReadTo(start, true, 1, &offsets, frameBytes, 0, nil)
+		_, _, _, _ = f1.groupedFrameCacheReadTo(start, true, 1, &offsets, frameBytes, 0, nil)
+		raw := bytes.Repeat([]byte{byte('1' + i)}, frameBytes)
+		if !f1.groupedFrameCacheStore(start, true, 1, offsets, raw, false) {
+			t.Fatalf("warm same-file cross-shard store %d starved under saturated budget", i)
 		}
 	}
 	if st := m.GroupedFrameCacheDetailedStats(); st.RetainedBytes != 4*frameBytes || st.Entries != 4 {
 		t.Fatalf("after file1 cross-shard fill: %+v", st)
 	}
 
-	// 2. File 2 must evict stale frames from file 1 rather than starving forever.
+	// 2. File 2: 1-hit cold key must NOT peer-evict file 1's warm frames or
+	// allocate a cold shard, while a warmed key (>= 2 touches) must evict stale
+	// frames from file 1 rather than starving forever.
+	if f2.groupedFrameCacheStore(200, true, 1, offsets, bytes.Repeat([]byte{'Z'}, frameBytes), false) {
+		t.Fatal("1-hit cold file2 store unexpectedly peer-evicted file1")
+	}
+	if f2st := f2.groupedFrameCacheDetailedStats(); f2st.Entries != 0 || f2st.AllocatedShards != 0 {
+		t.Fatalf("1-hit cold file2 allocated or cached unexpectedly: %+v", f2st)
+	}
 	for i := 0; i < 4; i++ {
+		start := int64(200 + i*100)
+		_, _, _, _ = f2.groupedFrameCacheReadTo(start, true, 1, &offsets, frameBytes, 0, nil)
+		_, _, _, _ = f2.groupedFrameCacheReadTo(start, true, 1, &offsets, frameBytes, 0, nil)
 		raw := bytes.Repeat([]byte{byte('A' + i)}, frameBytes)
-		if !f2.groupedFrameCacheStore(int64(200+i*100), true, 1, offsets, raw, false) {
-			t.Fatalf("file2 store %d starved under saturated peer budget", i)
+		if !f2.groupedFrameCacheStore(start, true, 1, offsets, raw, false) {
+			t.Fatalf("warm file2 store %d starved under saturated peer budget", i)
 		}
 	}
 	st := m.GroupedFrameCacheDetailedStats()

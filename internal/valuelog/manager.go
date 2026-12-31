@@ -1364,19 +1364,27 @@ func (f *File) ensureGroupedFrameCache() *groupedFrameCache {
 }
 
 func (f *File) groupedFrameCacheReadByOffsetTo(start int64, verifyCRC bool, ptr page.ValuePtr, subIndex int, dst []byte) (out []byte, usedDst bool, err error, hit bool) {
+	return f.groupedFrameCacheReadByOffsetToWithGrow(start, verifyCRC, ptr, subIndex, dst, false)
+}
+
+func (f *File) groupedFrameCacheReadByOffsetToWithGrow(start int64, verifyCRC bool, ptr page.ValuePtr, subIndex int, dst []byte, growDst bool) (out []byte, usedDst bool, err error, hit bool) {
 	if f == nil || f.closed.Load() {
 		return nil, false, nil, false
 	}
 	cache := f.groupedFrameCache.Load()
-	return cache.readByOffsetTo(start, verifyCRC, ptr, subIndex, dst, f)
+	return cache.readByOffsetToWithGrow(start, verifyCRC, ptr, subIndex, dst, growDst, f)
 }
 
 func (f *File) groupedFrameCacheReadTo(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte) (out []byte, usedDst bool, err error, hit bool) {
+	return f.groupedFrameCacheReadToWithGrow(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, false)
+}
+
+func (f *File) groupedFrameCacheReadToWithGrow(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte, growDst bool) (out []byte, usedDst bool, err error, hit bool) {
 	if f == nil || f.closed.Load() {
 		return nil, false, nil, false
 	}
 	cache := f.groupedFrameCache.Load()
-	return cache.readTo(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, f)
+	return cache.readToWithGrow(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, growDst, f)
 }
 
 func (f *File) groupedFrameCacheReadAppend(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte) (out []byte, usedDst bool, err error, hit bool) {
@@ -1384,7 +1392,8 @@ func (f *File) groupedFrameCacheReadAppend(start int64, verifyCRC bool, expected
 		return nil, false, nil, false
 	}
 	cache := f.groupedFrameCache.Load()
-	return cache.readAppendTo(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, true, f)
+	growDst := len(dst) == 0 && cap(dst) > 0
+	return cache.readAppendToWithGrow(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, true, growDst, f)
 }
 
 func (f *File) groupedFrameCacheReadBatchAppend(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, ptrs []page.ValuePtr, dst [][]byte, budget *groupedBatchBudget) (hit bool, err error) {
@@ -2099,6 +2108,11 @@ func putPreadScratch(p *[]byte, s []byte) {
 
 //go:noinline
 func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, verifyCRC bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
+	return f.readGroupedCompressedSlowFromFileToVerifyWithGrow(ptr, verifyCRC, dst, false)
+}
+
+//go:noinline
+func (f *File) readGroupedCompressedSlowFromFileToVerifyWithGrow(ptr page.ValuePtr, verifyCRC bool, dst []byte, growDst bool) (res []byte, usedDst bool, retErr error, ok bool) {
 	start := int64(ptr.Offset - 4)
 	subIndex := int(page.ValuePtrSubIndex(ptr))
 
@@ -2143,7 +2157,7 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 		if frameHeader[1]&frameFlagEncoded == 0 {
 			return nil, false, nil, false
 		}
-		return f.finishGroupedEncodedRemainderTo(start, false, expectedLen, valueLen, frameHeader, k, subIndex, false, dst)
+		return f.finishGroupedEncodedRemainderToWithGrow(start, false, expectedLen, valueLen, frameHeader, k, subIndex, false, dst, growDst)
 	}
 
 	header := getHeaderScratch()
@@ -2232,7 +2246,7 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 	}
 	cacheableRaw := encoded && f.groupedFrameCacheAllowsRaw(int(rawLen))
 	if encoded {
-		if out, usedDst, err, hit := f.groupedFrameCacheReadTo(start, true, k, &offsets, rawLen, subIndex, dst); hit {
+		if out, usedDst, err, hit := f.groupedFrameCacheReadToWithGrow(start, true, k, &offsets, rawLen, subIndex, dst, growDst); hit {
 			return out, usedDst, err, true
 		}
 	}
@@ -2244,10 +2258,14 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 		Reserved: frameHeader[3],
 		DictID:   binary.LittleEndian.Uint64(frameHeader[4:12]),
 	}
-	return f.finishGroupedFromPayloadTo(start, true, expectedLen, k, offsets, frame, encoded, cacheableRaw, rawLen, valStart, valEnd, verifiedPayload[prefixLen:], dst)
+	return f.finishGroupedFromPayloadToWithGrow(start, true, expectedLen, k, offsets, frame, encoded, cacheableRaw, rawLen, valStart, valEnd, verifiedPayload[prefixLen:], dst, growDst)
 }
 
 func (f *File) finishGroupedEncodedRemainderTo(start int64, verifyCRC bool, expectedLen, valueLen uint32, frameHeader []byte, k, subIndex int, publishPrefixCache bool, dst []byte) ([]byte, bool, error, bool) {
+	return f.finishGroupedEncodedRemainderToWithGrow(start, verifyCRC, expectedLen, valueLen, frameHeader, k, subIndex, publishPrefixCache, dst, false)
+}
+
+func (f *File) finishGroupedEncodedRemainderToWithGrow(start int64, verifyCRC bool, expectedLen, valueLen uint32, frameHeader []byte, k, subIndex int, publishPrefixCache bool, dst []byte, growDst bool) ([]byte, bool, error, bool) {
 	if frameHeader[1]&FrameFlagEncrypted != 0 && f.cipher == nil {
 		return nil, false, crypto.ErrMissingKeyRing, true
 	}
@@ -2305,7 +2323,7 @@ func (f *File) finishGroupedEncodedRemainderTo(start int64, verifyCRC bool, expe
 		}
 		f.cacheMu.Unlock()
 	}
-	if out, usedDst, err, hit := f.groupedFrameCacheReadTo(start, verifyCRC, k, &offsets, rawLen, subIndex, dst); hit {
+	if out, usedDst, err, hit := f.groupedFrameCacheReadToWithGrow(start, verifyCRC, k, &offsets, rawLen, subIndex, dst, growDst); hit {
 		return out, usedDst, err, true
 	}
 	cacheableRaw := f.groupedFrameCacheAllowsRaw(int(rawLen))
@@ -2316,10 +2334,14 @@ func (f *File) finishGroupedEncodedRemainderTo(start int64, verifyCRC bool, expe
 		Reserved: frameHeader[3],
 		DictID:   binary.LittleEndian.Uint64(frameHeader[4:12]),
 	}
-	return f.finishGroupedFromPayloadTo(start, verifyCRC, expectedLen, k, offsets, frame, true, cacheableRaw, rawLen, valStart, valEnd, rem[ridBytes+offsetBytes:], dst)
+	return f.finishGroupedFromPayloadToWithGrow(start, verifyCRC, expectedLen, k, offsets, frame, true, cacheableRaw, rawLen, valStart, valEnd, rem[ridBytes+offsetBytes:], dst, growDst)
 }
 
 func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedLen uint32, k int, offsets [MaxFrameK + 1]uint32, frame FrameHeader, encoded, cacheableRaw bool, rawLen, valStart, valEnd uint32, framePayload []byte, dst []byte) ([]byte, bool, error, bool) {
+	return f.finishGroupedFromPayloadToWithGrow(start, verifyCRC, expectedLen, k, offsets, frame, encoded, cacheableRaw, rawLen, valStart, valEnd, framePayload, dst, false)
+}
+
+func (f *File) finishGroupedFromPayloadToWithGrow(start int64, verifyCRC bool, expectedLen uint32, k int, offsets [MaxFrameK + 1]uint32, frame FrameHeader, encoded, cacheableRaw bool, rawLen, valStart, valEnd uint32, framePayload []byte, dst []byte, growDst bool) ([]byte, bool, error, bool) {
 	var splitErr error
 	framePayload, _, splitErr = stripFrameSummaryTrailerBytes(framePayload, frame.Flags)
 	if splitErr != nil {
@@ -2402,7 +2424,7 @@ func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedL
 		}
 		return out, true, nil, true
 	}
-	out := make([]byte, len(val))
+	out := allocGroupedReadBuf(dst, 0, len(val), growDst)
 	copy(out, val)
 	cachedRaw := false
 	if cacheableRaw {
@@ -2415,10 +2437,14 @@ func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedL
 }
 
 func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCRC bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
-	return f.readGroupedCompressedFromFileToVerifyMode(ptr, verifyCRC, false, dst)
+	return f.readGroupedCompressedFromFileToVerifyModeWithGrow(ptr, verifyCRC, false, dst, false)
 }
 
 func (f *File) readGroupedCompressedFromFileToVerifyMode(ptr page.ValuePtr, verifyCRC, knownEncoded bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
+	return f.readGroupedCompressedFromFileToVerifyModeWithGrow(ptr, verifyCRC, knownEncoded, dst, false)
+}
+
+func (f *File) readGroupedCompressedFromFileToVerifyModeWithGrow(ptr page.ValuePtr, verifyCRC, knownEncoded bool, dst []byte, growDst bool) (res []byte, usedDst bool, retErr error, ok bool) {
 	if f == nil || f.readerAt() == nil {
 		return nil, false, errors.New("valuelog: nil file"), true
 	}
@@ -2429,7 +2455,7 @@ func (f *File) readGroupedCompressedFromFileToVerifyMode(ptr page.ValuePtr, veri
 	start := int64(ptr.Offset - 4)
 	subIndex := int(page.ValuePtrSubIndex(ptr))
 	if !verifyCRC {
-		if out, usedDst, err, hit := f.groupedFrameCacheReadByOffsetTo(start, false, ptr, subIndex, dst); hit {
+		if out, usedDst, err, hit := f.groupedFrameCacheReadByOffsetToWithGrow(start, false, ptr, subIndex, dst, growDst); hit {
 			return out, usedDst, err, true
 		}
 	}
@@ -2529,7 +2555,7 @@ func (f *File) readGroupedCompressedFromFileToVerifyMode(ptr page.ValuePtr, veri
 					return nil, false, ErrCorrupt, true
 				}
 				if encoded {
-					if out, usedDst, err, hit := f.groupedFrameCacheReadTo(start, verifyCRC, k, &offsets, rawLen, subIndex, dst); hit {
+					if out, usedDst, err, hit := f.groupedFrameCacheReadToWithGrow(start, verifyCRC, k, &offsets, rawLen, subIndex, dst, growDst); hit {
 						return out, usedDst, err, true
 					}
 				}
@@ -2541,13 +2567,13 @@ func (f *File) readGroupedCompressedFromFileToVerifyMode(ptr page.ValuePtr, veri
 					Reserved: frameHeader[3],
 					DictID:   binary.LittleEndian.Uint64(frameHeader[4:12]),
 				}
-				return f.finishGroupedFromPayloadTo(start, verifyCRC, expectedLen, k, offsets, frame, encoded, cacheableRaw, rawLen, valStart, valEnd, fullPayload[prefixLen:], dst)
+				return f.finishGroupedFromPayloadToWithGrow(start, verifyCRC, expectedLen, k, offsets, frame, encoded, cacheableRaw, rawLen, valStart, valEnd, fullPayload[prefixLen:], dst, growDst)
 			}
 			putPreadScratch(recPoolPtr, rec)
 		}
 	}
 
-	return f.readGroupedCompressedSlowFromFileToVerify(ptr, verifyCRC, dst)
+	return f.readGroupedCompressedSlowFromFileToVerifyWithGrow(ptr, verifyCRC, dst, growDst)
 }
 
 func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error) {
@@ -2583,8 +2609,9 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 }
 
 func (f *File) readAppendFromFile(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error) {
+	growDst := len(dst) == 0 && cap(dst) > 0
 	if verifyCRC {
-		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, true, dst[len(dst):cap(dst)]); ok {
+		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerifyModeWithGrow(ptr, true, false, dst[len(dst):cap(dst)], growDst); ok {
 			if err != nil {
 				return nil, err
 			}
@@ -2605,7 +2632,7 @@ func (f *File) readAppendFromFile(ptr page.ValuePtr, verifyCRC bool, dst []byte)
 	if !verifyCRC && page.ValuePtrIsGrouped(ptr) && ptr.Offset >= 4 {
 		start := int64(ptr.Offset - 4)
 		subIndex := int(page.ValuePtrSubIndex(ptr))
-		if val, usedDst, err, hit := f.groupedFrameCacheReadByOffsetTo(start, false, ptr, subIndex, dst[len(dst):cap(dst)]); hit {
+		if val, usedDst, err, hit := f.groupedFrameCacheReadByOffsetToWithGrow(start, false, ptr, subIndex, dst[len(dst):cap(dst)], growDst); hit {
 			if err != nil {
 				return nil, err
 			}
@@ -2650,7 +2677,7 @@ func (f *File) readAppendFromFile(ptr page.ValuePtr, verifyCRC bool, dst []byte)
 		}
 
 		if cachedEncodedHit {
-			if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerifyMode(ptr, false, true, dst[len(dst):cap(dst)]); ok {
+			if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerifyModeWithGrow(ptr, false, true, dst[len(dst):cap(dst)], growDst); ok {
 				if err != nil {
 					return nil, err
 				}
@@ -2728,7 +2755,7 @@ func (f *File) readAppendFromFile(ptr page.ValuePtr, verifyCRC bool, dst []byte)
 		fFlags := frameHeader[1]
 		if fFlags&frameFlagEncoded != 0 {
 			f.mmapReadFallbackReadAt.Add(1)
-			val, usedDst, err, ok := f.finishGroupedEncodedRemainderTo(start, false, expectedLen, valueLen, frameHeader, k, subIndex, true, dst[len(dst):cap(dst)])
+			val, usedDst, err, ok := f.finishGroupedEncodedRemainderToWithGrow(start, false, expectedLen, valueLen, frameHeader, k, subIndex, true, dst[len(dst):cap(dst)], growDst)
 			if ok {
 				if err != nil {
 					return nil, err

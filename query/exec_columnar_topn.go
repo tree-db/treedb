@@ -239,10 +239,11 @@ func fastFilterHasExpensiveDictLikeOnOtherCol(
 	hasOtherDictLike := false
 	for i := range preds {
 		p := &preds[i]
-		// If a selective int64 equality / positive IN predicate co-exists with
-		// LIKE, prefer standard filter-first PREWHERE so conjunctions that match
-		// 0 rows in a granule still prune before decoding payload columns.
-		if p.kind == colPredIntEq || (p.kind == colPredIntIn && !p.negated) {
+		// If a selective int64 equality / positive IN or null predicate
+		// co-exists with LIKE, prefer standard filter-first PREWHERE so
+		// conjunctions that match 0 rows in a granule still prune before
+		// decoding payload columns and null predicates use the null-aware path.
+		if p.kind == colPredIntEq || (p.kind == colPredIntIn && !p.negated) || isNullPredKind(p.kind) {
 			return false
 		}
 		if p.kind == colPredDictLike {
@@ -403,6 +404,9 @@ func buildTopKOrderFirstPreFilter(
 	var preIntPreds []columnarFastPred
 	for i := range phase1FastFilter {
 		p := phase1FastFilter[i]
+		if isNullPredKind(p.kind) {
+			return nil
+		}
 		if isDictPredKind(p.kind) {
 			continue
 		}
@@ -1803,8 +1807,10 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				// Compute incoming entry byte cost before mutating entries[0] so a
 				// memory-limit error leaves the existing heap entry untouched. Use
 				// the exact same reuse predicate as the copy below so retained
-				// buffer capacity is always charged to totalMem.
+				// buffer capacity is always charged to totalMem; if retained slack
+				// would exceed maxMem, retry with compact copies before failing.
 				dst := &localHeap.entries[0]
+				reuseBuffers := true
 				entryBytes := int64(64) + int64(len(keyBuf))*valueElemSize
 				for oi := range keyBuf {
 					entryBytes += cloneValueOwnedReuseApproxBytes(dst.keys[oi], keyBuf[oi])
@@ -1818,7 +1824,21 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				deltaBytes := entryBytes - dst.bytes
 				if maxMem > 0 && totalMem.Add(deltaBytes) > maxMem {
 					totalMem.Add(-deltaBytes)
-					return recordFatal(ErrMemoryLimitExceeded)
+					compactBytes := int64(64) + int64(len(keyBuf))*valueElemSize
+					for oi := range keyBuf {
+						compactBytes += ValueApproxBytes(keyBuf[oi])
+					}
+					if len(idSlice) > 0 {
+						compactBytes += int64(len(idSlice))
+					}
+					compactDelta := compactBytes - dst.bytes
+					if totalMem.Add(compactDelta) > maxMem {
+						totalMem.Add(-compactDelta)
+						return recordFatal(ErrMemoryLimitExceeded)
+					}
+					entryBytes = compactBytes
+					reuseBuffers = false
+					reuseID = false
 				}
 				dst.coord = coord
 				dst.bytes = entryBytes
@@ -1831,11 +1851,16 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				} else {
 					dst.id = nil
 				}
-				// Always copy winning entry into dst when replacing in-place,
-				// preserving existing cap(prev.Bytes) only when the replacement
-				// does not shrink excessively or grow beyond capacity.
-				for oi := range keyBuf {
-					dst.keys[oi] = cloneValueOwnedReuse(dst.keys[oi], keyBuf[oi])
+				if reuseBuffers {
+					// Preserve existing cap(prev.Bytes) only when the replacement
+					// fits within the bounded reuse window.
+					for oi := range keyBuf {
+						dst.keys[oi] = cloneValueOwnedReuse(dst.keys[oi], keyBuf[oi])
+					}
+				} else {
+					for oi := range keyBuf {
+						dst.keys[oi] = CloneValueOwned(keyBuf[oi])
+					}
 				}
 				localHeap.siftDown(0)
 			} else {
@@ -3295,6 +3320,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 
 	var winnersMem int64
 	for i := range winners {
+		if maxMem > 0 {
+			compactWinnerEntry(&winners[i])
+		}
 		winnersMem += winners[i].bytes
 	}
 	if maxMem > 0 && winnersMem > maxMem {
@@ -5005,6 +5033,35 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 	recordColumnarScanStats(stats, scanStats)
 	notifyColumnarPreFilterStatsHook(scanStats)
 	return rows, true, nil
+}
+
+func compactWinnerEntry(e *colLateTopNEntry) {
+	if e == nil {
+		return
+	}
+	recomputed := int64(64) + int64(len(e.keys))*valueElemSize
+	for i := range e.keys {
+		v := e.keys[i]
+		switch v.Kind {
+		case KindString, KindBytes, KindObjectID:
+			if cap(v.Bytes) > len(v.Bytes) {
+				v = CloneValueOwned(v)
+				e.keys[i] = v
+			}
+		}
+		recomputed += ValueApproxBytes(e.keys[i])
+	}
+	if len(e.id) > 0 {
+		if cap(e.id) > len(e.id) {
+			cp := make([]byte, len(e.id))
+			copy(cp, e.id)
+			e.id = cp
+		}
+		recomputed += int64(len(e.id))
+	} else {
+		e.id = nil
+	}
+	e.bytes = recomputed
 }
 
 func canReuseByteBuf(prev []byte, need int) bool {

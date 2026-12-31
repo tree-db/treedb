@@ -721,6 +721,25 @@ func TestWave2_HeapReuseAndMemoPoolSafety(t *testing.T) {
 		t.Fatalf("expected empty string value, got %+v", emp)
 	}
 
+	// Verify compactWinnerEntry reclaims slack capacity before Phase-2 budgeting.
+	slackEntry := colLateTopNEntry{
+		id:    make([]byte, 4, 128),
+		keys:  []Value{cloneValueOwnedReuse(reusedPrev, StringValue("x"))},
+		bytes: 9999,
+	}
+	copy(slackEntry.id, "id01")
+	compactWinnerEntry(&slackEntry)
+	if len(slackEntry.id) != 4 || cap(slackEntry.id) > 16 || string(slackEntry.id) != "id01" {
+		t.Fatalf("expected compacted id len=4 cap<=16, got len=%d cap=%d val=%q", len(slackEntry.id), cap(slackEntry.id), slackEntry.id)
+	}
+	if len(slackEntry.keys[0].Bytes) != 1 || cap(slackEntry.keys[0].Bytes) > 16 || slackEntry.keys[0].AsStringUnsafe() != "x" {
+		t.Fatalf("expected compacted key len=1 cap<=16, got len=%d cap=%d val=%q", len(slackEntry.keys[0].Bytes), cap(slackEntry.keys[0].Bytes), slackEntry.keys[0].AsStringUnsafe())
+	}
+	wantCompactBytes := int64(64) + valueElemSize + ValueApproxBytes(slackEntry.keys[0]) + 4
+	if slackEntry.bytes != wantCompactBytes {
+		t.Fatalf("compacted entry bytes=%d want %d", slackEntry.bytes, wantCompactBytes)
+	}
+
 	// Verify pooled memo release clears entries and avoids cross-use leakage.
 	var memo topKLazyDictPredMemo
 	batch := &collections.ProjectedColumnBatch{
@@ -802,6 +821,74 @@ func TestWave2_Q24_DictSortedLikeTopNParity(t *testing.T) {
 				t.Fatalf("Execute col base: %v", err)
 			}
 			w14AssertRowsEqual(t, "Q24_"+name+"_wave2_vs_base", got.Rows, gotBase.Rows)
+		})
+	}
+}
+
+func TestWave2_Q24_ExpensiveLikeWithNullPredicatesParity(t *testing.T) {
+	// Verify conjunctions mixing an expensive substring LIKE with IS NULL / IS NOT NULL
+	// on both integer and string columns never misroute null predicates into the
+	// integer-only order-first path and match row-store results exactly.
+	fx, cleanup := buildWave2TopNBenchAndTestFixture(t, 4, 4096, 2500, true)
+	defer cleanup()
+
+	ctx := context.Background()
+	proj := w14Proj("event_time", "url", "opt_ts", "opt_phrase", "seq", "payload")
+	opts := QueryOptions{
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  4,
+	}
+
+	cases := []struct {
+		name   string
+		filter *Expr
+	}{
+		{
+			name:   "like_and_int_is_null",
+			filter: And(Like(Field("url"), "%google%"), IsNull(Field("opt_ts"))),
+		},
+		{
+			name:   "like_and_int_is_not_null",
+			filter: And(Like(Field("url"), "%google%"), IsNotNull(Field("opt_ts"))),
+		},
+		{
+			name:   "like_and_str_is_null",
+			filter: And(Like(Field("url"), "%google%"), IsNull(Field("opt_phrase"))),
+		},
+		{
+			name:   "like_and_str_is_not_null",
+			filter: And(Like(Field("url"), "%google%"), IsNotNull(Field("opt_phrase"))),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := QueryPlan{
+				Filter:      tc.filter,
+				OrderBy:     []OrderBySpec{{Field: "event_time", Desc: false}, {Field: "seq", Desc: false}},
+				Limit:       10,
+				PostProject: proj,
+			}
+			rowCP, err := Compile(fx.rowCol, fx.mgr, plan, opts)
+			if err != nil {
+				t.Fatalf("Compile row: %v", err)
+			}
+			want, err := rowCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute row: %v", err)
+			}
+
+			colCP, err := Compile(fx.colCol, fx.mgr, plan, opts)
+			if err != nil {
+				t.Fatalf("Compile col: %v", err)
+			}
+			got, err := colCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute col: %v", err)
+			}
+			w14AssertRowsEqual(t, tc.name, got.Rows, want.Rows)
 		})
 	}
 }

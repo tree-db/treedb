@@ -480,7 +480,6 @@ func TestTxnKeyVerBatchReservePruneEvictInvalidatesCacheW33(t *testing.T) {
 		s.setKeyVerLocked(txnKeyID{collection: "prunedel", docID: keys[1]}, 2)
 		s.pruneAt = 2
 		cs.markShardDirty(targetShard)
-		oldMap := s.keyVerMapLocked("prunedel")
 		s.mu.Unlock()
 		cs.totalKeyVer.Store(3) // 2 live entries + 1 pre-reserved slot
 
@@ -488,22 +487,12 @@ func TestTxnKeyVerBatchReservePruneEvictInvalidatesCacheW33(t *testing.T) {
 		seq3 := mgr.txnSeq.Add(1)
 		minSeq := uint64(2)
 		var crossScanned uint64
-		cachedCol := "prunedel"
-		cachedMap := oldMap
 		preReserved := 1
 		s.mu.Lock()
-		tx.recordCommittedKeyInLockedShardFast(cs, s, targetShard, uint64(1)<<uint(targetShard), "prunedel", keys[2], seq3, &minSeq, &crossScanned, &cachedCol, &cachedMap, &preReserved)
+		tx.recordCommittedKeyInLockedShardHash(cs, s, targetShard, uint64(1)<<uint(targetShard), txnRebaseInFlightHash("prunedel", keys[2]), "prunedel", keys[2], seq3, &minSeq, &crossScanned, &preReserved)
 		v2, ok2 := s.getKeyVerLocked(txnKeyID{collection: "prunedel", docID: keys[2]})
 		conflict2 := tx.checkKeyVersionConflictShardLocked(s, "prunedel", keys[2], 2)
-		_, leakedIntoOldMap := oldMap[keys[2]]
-		liveMap := s.keyVerMapLocked("prunedel")
 		s.mu.Unlock()
-		if leakedIntoOldMap {
-			t.Fatalf("post-prune key[2] was written into detached pre-prune map")
-		}
-		if liveMap == nil || cachedCol != "prunedel" || len(cachedMap) != len(liveMap) {
-			t.Fatalf("cache was not refreshed to live post-prune map: cachedCol=%q cachedLen=%d liveNil=%v", cachedCol, len(cachedMap), liveMap == nil)
-		}
 		if !ok2 || v2 != seq3 || !conflict2 {
 			t.Fatalf("post-prune key[2] = (%d, %v, conflict=%v), want (%d, true, true)", v2, ok2, conflict2, seq3)
 		}

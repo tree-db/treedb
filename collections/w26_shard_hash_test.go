@@ -10,31 +10,27 @@ import (
 func assertW26ShardInvariantsLocked(t *testing.T, s *txnKeyVerShard, label string) {
 	t.Helper()
 	actual := 0
-	for col, entry := range s.keyVerByCol {
-		m := entry.m
-		if len(m) == 0 {
-			t.Fatalf("%s: empty inner map leaked for collection %q", label, col)
+	for _, sl := range s.keyVersTbl.slots {
+		if sl.tag != 0 {
+			actual++
 		}
-		actual += len(m)
+	}
+	if s.keyVersTbl.count != actual {
+		t.Fatalf("%s: keyVersTbl.count=%d != actual live slots=%d", label, s.keyVersTbl.count, actual)
 	}
 	if s.entryCount != actual {
-		t.Fatalf("%s: entryCount=%d != actual inner entries=%d (cols=%d)", label, s.entryCount, actual, len(s.keyVerByCol))
+		t.Fatalf("%s: entryCount=%d != actual live slots=%d", label, s.entryCount, actual)
 	}
-	if s.hotMap != nil {
-		if s.keyVerByCol == nil {
-			t.Fatalf("%s: hotMap non-nil while keyVerByCol is nil (hotCol=%q)", label, s.hotCol)
+}
+
+func countW26ShardColEntriesLocked(s *txnKeyVerShard, col string) int {
+	n := 0
+	for _, sl := range s.keyVersTbl.slots {
+		if sl.tag != 0 && s.keyVersTbl.slotColName(sl) == col {
+			n++
 		}
-		got, ok := s.keyVerByCol[s.hotCol]
-		if !ok {
-			t.Fatalf("%s: hotCol=%q missing from keyVerByCol", label, s.hotCol)
-		}
-		// Compare map pointers via fmt %p to verify exact single source of truth.
-		if fmt.Sprintf("%p", got.m) != fmt.Sprintf("%p", s.hotMap) {
-			t.Fatalf("%s: hotMap (%p) != keyVerByCol[%q] (%p)", label, s.hotMap, s.hotCol, got.m)
-		}
-	} else if s.hotCol != "" {
-		t.Fatalf("%s: hotCol=%q non-empty while hotMap is nil", label, s.hotCol)
 	}
+	return n
 }
 
 func TestW26_ShardIndexUniformityAndRace(t *testing.T) {
@@ -129,11 +125,8 @@ func TestW26_KeyVerEntryCountPruningAndHotCache(t *testing.T) {
 	if s.entryCount != 4 {
 		t.Fatalf("entryCount=%d, want 4", s.entryCount)
 	}
-	if len(s.keyVerByCol) != 2 {
-		t.Fatalf("len(keyVerByCol)=%d, want 2", len(s.keyVerByCol))
-	}
-	if s.hotCol != "beta" {
-		t.Fatalf("hotCol=%q, want beta", s.hotCol)
+	if countW26ShardColEntriesLocked(s, "alpha") != 2 || countW26ShardColEntriesLocked(s, "beta") != 2 {
+		t.Fatalf("unexpected per-col counts: alpha=%d beta=%d", countW26ShardColEntriesLocked(s, "alpha"), countW26ShardColEntriesLocked(s, "beta"))
 	}
 	assertW26ShardInvariantsLocked(t, s, "after inserts")
 
@@ -144,45 +137,38 @@ func TestW26_KeyVerEntryCountPruningAndHotCache(t *testing.T) {
 	if s.entryCount != 3 || cs.totalKeyVer.Load() != 3 {
 		t.Fatalf("after partial prune: entryCount=%d totalKeyVer=%d, want 3/3", s.entryCount, cs.totalKeyVer.Load())
 	}
-	if s.hotCol != "beta" || s.hotMap == nil {
-		t.Fatalf("expected hotCol=beta retained while beta/k2 alive, got hotCol=%q hotNil=%v", s.hotCol, s.hotMap == nil)
+	if countW26ShardColEntriesLocked(s, "beta") != 1 {
+		t.Fatalf("expected beta/k2 retained, got %d beta entries", countW26ShardColEntriesLocked(s, "beta"))
 	}
 	assertW26ShardInvariantsLocked(t, s, "after partial prune")
 
-	// 3. Switching hotCol to alpha and pruning all alpha keys (ver<=20) deletes
-	//    alpha's empty inner map and clears hotCol/hotMap.
+	// 3. Pruning all alpha keys (ver<=20) leaves only beta/k2.
 	s.setKeyVerLocked(txnKeyID{collection: "alpha", docID: "k2"}, 18)
-	if s.hotCol != "alpha" {
-		t.Fatalf("expected hotCol=alpha after overwrite, got %q", s.hotCol)
-	}
 	if del := cs.pruneStaleShardLocked(s, 20); del != 2 {
 		t.Fatalf("prune alpha deleted=%d, want 2", del)
 	}
-	if _, ok := s.keyVerByCol["alpha"]; ok {
-		t.Fatalf("expected empty inner map for alpha to be deleted")
-	}
-	if s.hotCol != "" || s.hotMap != nil {
-		t.Fatalf("expected hotCol/hotMap cleared after deleting hotCol alpha, got (%q, %v)", s.hotCol, s.hotMap != nil)
+	if countW26ShardColEntriesLocked(s, "alpha") != 0 {
+		t.Fatalf("expected alpha entries removed")
 	}
 	if s.entryCount != 1 || cs.totalKeyVer.Load() != 1 {
 		t.Fatalf("after pruning alpha: entryCount=%d totalKeyVer=%d, want 1/1", s.entryCount, cs.totalKeyVer.Load())
 	}
 	assertW26ShardInvariantsLocked(t, s, "after alpha deleted")
 
-	// 4. Pruning remaining beta/k2 resets empty backing and clears hotCol/hotMap/entryCount.
+	// 4. Pruning remaining beta/k2 resets empty backing and clears entryCount.
 	if del := cs.pruneStaleShardLocked(s, 30); del != 1 {
 		t.Fatalf("prune beta deleted=%d, want 1", del)
 	}
-	if s.entryCount != 0 || len(s.keyVerByCol) != 0 || s.hotCol != "" || s.hotMap != nil {
-		t.Fatalf("shard not empty after pruning all: entryCount=%d cols=%d hotCol=%q hotNil=%v",
-			s.entryCount, len(s.keyVerByCol), s.hotCol, s.hotMap == nil)
+	if s.entryCount != 0 || s.keyVersTbl.count != 0 {
+		t.Fatalf("shard not empty after pruning all: entryCount=%d tblCount=%d",
+			s.entryCount, s.keyVersTbl.count)
 	}
 	assertW26ShardInvariantsLocked(t, s, "after full prune")
 
-	// 5. Incremental prune also deletes empty inner maps and clears hotCol/hotMap.
+	// 5. Incremental prune removes stale entries cleanly.
 	s.setKeyVerLocked(txnKeyID{collection: "inc_a", docID: "x1"}, 5)
 	s.setKeyVerLocked(txnKeyID{collection: "inc_b", docID: "y1"}, 50)
-	s.setKeyVerLocked(txnKeyID{collection: "inc_a", docID: "x2"}, 6) // inc_a is hotCol
+	s.setKeyVerLocked(txnKeyID{collection: "inc_a", docID: "x2"}, 6)
 	s.setMinVerLocked(5)
 	s.setPruneScannedSeqLocked(0)
 	cs.markShardDirty(0)
@@ -194,13 +180,9 @@ func TestW26_KeyVerEntryCountPruningAndHotCache(t *testing.T) {
 		t.Fatalf("pruneStaleIncremental freed=%d, want 2", freed)
 	}
 	s.mu.Lock()
-	if _, ok := s.keyVerByCol["inc_a"]; ok {
+	if countW26ShardColEntriesLocked(s, "inc_a") != 0 {
 		s.mu.Unlock()
-		t.Fatalf("pruneStaleIncremental leaked empty inner map for inc_a")
-	}
-	if s.hotCol != "" || s.hotMap != nil {
-		s.mu.Unlock()
-		t.Fatalf("pruneStaleIncremental did not clear deleted hotCol inc_a: (%q, %v)", s.hotCol, s.hotMap != nil)
+		t.Fatalf("pruneStaleIncremental leaked entries for inc_a")
 	}
 	if s.entryCount != 1 {
 		s.mu.Unlock()
@@ -208,19 +190,18 @@ func TestW26_KeyVerEntryCountPruningAndHotCache(t *testing.T) {
 	}
 	assertW26ShardInvariantsLocked(t, s, "after incremental prune")
 
-	// 6. resetEmptyKeyVerBackingLocked clears hotCol/hotMap and resets entryCount.
+	// 6. resetEmptyKeyVerBackingLocked resets entryCount and clears live table slots.
 	s.resetEmptyKeyVerBackingLocked()
-	if s.entryCount != 0 || s.hotCol != "" || s.hotMap != nil {
+	if s.entryCount != 0 || s.keyVersTbl.count != 0 {
 		s.mu.Unlock()
-		t.Fatalf("resetEmptyKeyVerBackingLocked did not clear fields: entryCount=%d hotCol=%q hotNil=%v",
-			s.entryCount, s.hotCol, s.hotMap == nil)
+		t.Fatalf("resetEmptyKeyVerBackingLocked did not clear fields: entryCount=%d tblCount=%d",
+			s.entryCount, s.keyVersTbl.count)
 	}
 	s.mu.Unlock()
 
-	// 7. hardEvictShardLocked nils keyVerByCol, clears hotCol/hotMap, resets entryCount,
-	//    and deducts freed key count (not collection count!).
+	// 7. hardEvictShardLocked nils slots, resets entryCount, and deducts freed key count.
 	s.mu.Lock()
-	s.keyVerByCol = nil
+	s.keyVersTbl.reset(true)
 	s.setKeyVerLocked(txnKeyID{collection: "ev_a", docID: "1"}, 100)
 	s.setKeyVerLocked(txnKeyID{collection: "ev_a", docID: "2"}, 101)
 	s.setKeyVerLocked(txnKeyID{collection: "ev_b", docID: "1"}, 102)
@@ -230,10 +211,10 @@ func TestW26_KeyVerEntryCountPruningAndHotCache(t *testing.T) {
 		s.mu.Unlock()
 		t.Fatalf("hardEvictShardLocked=(%d, %v), want (3, false)", evFreed, retained)
 	}
-	if s.keyVerByCol != nil || s.hotCol != "" || s.hotMap != nil || s.entryCount != 0 {
+	if s.keyVersTbl.slots != nil || s.keyVersTbl.count != 0 || s.entryCount != 0 {
 		s.mu.Unlock()
-		t.Fatalf("hardEvictShardLocked left stale state: mapNil=%v hotCol=%q hotNil=%v entryCount=%d",
-			s.keyVerByCol == nil, s.hotCol, s.hotMap == nil, s.entryCount)
+		t.Fatalf("hardEvictShardLocked left stale state: slotsNil=%v tblCount=%d entryCount=%d",
+			s.keyVersTbl.slots == nil, s.keyVersTbl.count, s.entryCount)
 	}
 	if cs.totalKeyVer.Load() != 0 {
 		s.mu.Unlock()
@@ -299,24 +280,18 @@ func TestW26_ColNameCloneAndNoCallerBufferPinning(t *testing.T) {
 	defer s.mu.Unlock()
 
 	assertW26ShardInvariantsLocked(t, s, "after ephemeral commit")
-	if s.hotCol != "ephemeral_col" {
-		t.Fatalf("hotCol corrupted by caller buffer overwrite: got %q", s.hotCol)
-	}
-	hotPtr := uintptr(unsafe.Pointer(unsafe.StringData(s.hotCol)))
-	if hotPtr >= bufStart && hotPtr < bufEnd {
-		t.Fatalf("hotCol points inside caller buffer [%#x, %#x): ptr=%#x", bufStart, bufEnd, hotPtr)
-	}
-	for col, entry := range s.keyVerByCol {
-		m := entry.m
-		colPtr := uintptr(unsafe.Pointer(unsafe.StringData(col)))
-		if colPtr >= bufStart && colPtr < bufEnd {
-			t.Fatalf("keyVerByCol key %q points inside caller buffer [%#x, %#x): ptr=%#x", col, bufStart, bufEnd, colPtr)
+	for _, sl := range s.keyVersTbl.slots {
+		if sl.tag == 0 {
+			continue
 		}
-		for docID := range m {
-			docPtr := uintptr(unsafe.Pointer(unsafe.StringData(docID)))
-			if docPtr >= docBufStart && docPtr < docBufEnd {
-				t.Fatalf("docID %q points inside caller buffer [%#x, %#x): ptr=%#x", docID, docBufStart, docBufEnd, docPtr)
-			}
+		colName := s.keyVersTbl.slotColName(sl)
+		colPtr := uintptr(unsafe.Pointer(unsafe.StringData(colName)))
+		if colPtr >= bufStart && colPtr < bufEnd {
+			t.Fatalf("colName %q points inside caller buffer [%#x, %#x): ptr=%#x", colName, bufStart, bufEnd, colPtr)
+		}
+		docPtr := uintptr(unsafe.Pointer(unsafe.StringData(sl.docKey)))
+		if docPtr >= docBufStart && docPtr < docBufEnd {
+			t.Fatalf("docID %q points inside caller buffer [%#x, %#x): ptr=%#x", sl.docKey, docBufStart, docBufEnd, docPtr)
 		}
 	}
 	if ver, ok := s.getKeyVerLocked(txnKeyID{collection: "ephemeral_col", docID: "ephemeral_doc"}); !ok || ver != seq2 {
@@ -383,13 +358,13 @@ func TestW26_KeyVerMultiColHardEvictAndReset(t *testing.T) {
 		s.peakEntries = txnKeyVerShardMaxEntries + 1
 	}()
 
-	// cs.reset() must nil keyVerByCol when peakEntries > txnKeyVerShardMaxEntries.
+	// cs.reset() must nil keyVersTbl.slots when peakEntries > txnKeyVerShardMaxEntries.
 	cs.reset()
 	s.mu.Lock()
-	if s.keyVerByCol != nil || s.hotCol != "" || s.hotMap != nil || s.entryCount != 0 {
+	if s.keyVersTbl.slots != nil || s.keyVersTbl.count != 0 || s.entryCount != 0 {
 		s.mu.Unlock()
-		t.Fatalf("after reset: keyVerByColNil=%v hotCol=%q hotNil=%v entryCount=%d",
-			s.keyVerByCol == nil, s.hotCol, s.hotMap == nil, s.entryCount)
+		t.Fatalf("after reset: slotsNil=%v tblCount=%d entryCount=%d",
+			s.keyVersTbl.slots == nil, s.keyVersTbl.count, s.entryCount)
 	}
 	s.mu.Unlock()
 	if cs.totalKeyVer.Load() != 0 {
@@ -434,44 +409,33 @@ func TestW26_IncrementalPruneMultiColLiveExceedsBudget(t *testing.T) {
 	if s.pruneScannedSeq != 10 {
 		t.Fatalf("pruneScannedSeq=%d, want 10 after repeated empty partial scans", s.pruneScannedSeq)
 	}
-	if _, ok := s.keyVerByCol["stale_col"]; ok {
+	if countW26ShardColEntriesLocked(s, "stale_col") != 0 {
 		t.Fatalf("stale_col should have been removed after reclaiming all stale entries")
-	}
-	if len(s.freeColMaps) != 0 {
-		t.Fatalf("freeColMaps len=%d, want 0 (prune must not pool drained maps)", len(s.freeColMaps))
 	}
 	if s.entryCount != liveN {
 		t.Fatalf("entryCount=%d, want %d", s.entryCount, liveN)
 	}
 }
 
-func TestW26_SmallShardResetRecyclesColMaps(t *testing.T) {
+func TestW26_SmallShardResetRecyclesSlots(t *testing.T) {
 	cs := &txnCommitShardTable{}
 	s := &cs.shards[0]
 	s.mu.Lock()
-	for i := 0; i < txnMaxFreeColMaps+2; i++ {
+	for i := 0; i < 6; i++ {
 		s.setKeyVerLocked(txnKeyID{collection: fmt.Sprintf("c-%d", i), docID: "k"}, uint64(i+1))
 	}
 	s.mu.Unlock()
 	cs.dirtyMask.Store(1)
-	cs.totalKeyVer.Store(int64(txnMaxFreeColMaps + 2))
+	cs.totalKeyVer.Store(6)
 
 	cs.reset()
 	s.mu.Lock()
-	if got := len(s.freeColMaps); got != txnMaxFreeColMaps {
+	if s.keyVersTbl.slots == nil || s.keyVersTbl.count != 0 || s.entryCount != 0 {
 		s.mu.Unlock()
-		t.Fatalf("freeColMaps len=%d, want %d after small reset", got, txnMaxFreeColMaps)
+		t.Fatalf("small reset did not retain cleared slots: slotsNil=%v tblCount=%d entryCount=%d",
+			s.keyVersTbl.slots == nil, s.keyVersTbl.count, s.entryCount)
 	}
-	if len(s.keyVerByCol) != 0 || s.hotCol != "" || s.hotMap != nil || s.entryCount != 0 {
-		s.mu.Unlock()
-		t.Fatalf("small reset did not clear keyVerByCol/hot state")
-	}
-	// Next write should pop from freeColMaps.
 	s.setKeyVerLocked(txnKeyID{collection: "reused", docID: "k"}, 99)
-	if got := len(s.freeColMaps); got != txnMaxFreeColMaps-1 {
-		s.mu.Unlock()
-		t.Fatalf("freeColMaps len=%d after reuse, want %d", got, txnMaxFreeColMaps-1)
-	}
 	s.peakEntries = txnKeyVerShardMaxEntries + 1
 	s.mu.Unlock()
 	cs.dirtyMask.Store(1)
@@ -479,20 +443,18 @@ func TestW26_SmallShardResetRecyclesColMaps(t *testing.T) {
 	cs.reset()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.freeColMaps != nil || s.keyVerByCol != nil {
-		t.Fatalf("oversized reset must drop freeColMaps and keyVerByCol")
+	if s.keyVersTbl.slots != nil || s.keyVersTbl.count != 0 {
+		t.Fatalf("oversized reset must drop keyVersTbl.slots")
 	}
 }
 
-func TestW26_OversizedPruneReleasesFreeColMaps(t *testing.T) {
+func TestW26_OversizedPruneReleasesBacking(t *testing.T) {
 	cs := &txnCommitShardTable{}
 	s := &cs.shards[0]
 	s.mu.Lock()
 	s.setKeyVerLocked(txnKeyID{collection: "burst_col", docID: "k"}, 5)
 	s.setMinVerLocked(5)
 	s.peakEntries = txnKeyVerShardMaxEntries + 1
-	// Seed freeColMaps as if an earlier collection emptied before peak grew.
-	s.freeColMaps = []map[string]uint32{make(map[string]uint32)}
 	s.mu.Unlock()
 	cs.dirtyMask.Store(1)
 	cs.totalKeyVer.Store(txnKeyVerIncrementalPruneThreshold + 1)
@@ -502,9 +464,9 @@ func TestW26_OversizedPruneReleasesFreeColMaps(t *testing.T) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.freeColMaps != nil || s.keyVerByCol != nil || s.peakEntries != 0 {
-		t.Fatalf("oversized prune left freeColMaps=%v keyVerByCol=%v peakEntries=%d",
-			s.freeColMaps != nil, s.keyVerByCol != nil, s.peakEntries)
+	if s.keyVersTbl.count != 0 || s.entryCount != 0 || s.peakEntries != 0 {
+		t.Fatalf("oversized prune left tblCount=%d entryCount=%d peakEntries=%d",
+			s.keyVersTbl.count, s.entryCount, s.peakEntries)
 	}
 }
 
@@ -517,8 +479,9 @@ func BenchmarkW26_KeyVerAlternatingCols(b *testing.B) {
 	b.ResetTimer()
 	var sum uint64
 	for i := 0; i < b.N; i++ {
-		m := s.ensureKeyVerMapLocked(cols[i&1])
-		sum += s.keyVers[m["k"]]
+		if v, ok := s.getKeyVerLocked(txnKeyID{collection: cols[i&1], docID: "k"}); ok {
+			sum += v
+		}
 	}
 	w26BenchVerSink = sum
 }

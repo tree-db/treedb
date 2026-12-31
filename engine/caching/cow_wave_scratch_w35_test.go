@@ -34,22 +34,26 @@ func TestNativeWaveScratchForCache_GCSurvivalCloseAndPointerClear(t *testing.T) 
 		}
 		releaseNativeWaveScratchForCache(c, reused)
 
-		if got := c.nativeWaveScratch.Load(); got != s {
-			t.Fatalf("expected c.nativeWaveScratch=%p before close, got %p", s, got)
+		if got := c.nativeWaveScratches[0].Load(); got != s {
+			t.Fatalf("expected c.nativeWaveScratches[0]=%p before close, got %p", s, got)
 		}
 
-		// closeWithBudget must drop the pinned scratch reference.
+		// closeWithBudget must drop all pinned scratch references.
 		if err := c.closeWithBudget(true); err != nil {
 			t.Fatalf("closeWithBudget: %v", err)
 		}
-		if got := c.nativeWaveScratch.Load(); got != nil {
-			t.Fatalf("expected c.nativeWaveScratch=nil after closeWithBudget, got %p", got)
+		for i := range c.nativeWaveScratches {
+			if got := c.nativeWaveScratches[i].Load(); got != nil {
+				t.Fatalf("expected c.nativeWaveScratches[%d]=nil after closeWithBudget, got %p", i, got)
+			}
 		}
 
-		// Releasing against a closed cache must never repopulate nativeWaveScratch.
+		// Releasing against a closed cache must never repopulate nativeWaveScratches.
 		releaseNativeWaveScratchForCache(c, s)
-		if got := c.nativeWaveScratch.Load(); got != nil {
-			t.Fatalf("expected closed cache to reject scratch retention, got %p", got)
+		for i := range c.nativeWaveScratches {
+			if got := c.nativeWaveScratches[i].Load(); got != nil {
+				t.Fatalf("expected closed cache to reject scratch retention in slot %d, got %p", i, got)
+			}
 		}
 	})
 
@@ -68,8 +72,10 @@ func TestNativeWaveScratchForCache_GCSurvivalCloseAndPointerClear(t *testing.T) 
 		if s.inspectFn != nil || s.pendingReencodes != nil {
 			t.Fatalf("oversized pendingReencodes cap=%d did not discard scratch", cowFlatCombinerMaxGroup+1)
 		}
-		if got := c.nativeWaveScratch.Load(); got != nil {
-			t.Fatalf("oversized scratch must not be stored on cache, got %p", got)
+		for i := range c.nativeWaveScratches {
+			if got := c.nativeWaveScratches[i].Load(); got != nil {
+				t.Fatalf("oversized scratch must not be stored on cache slot %d, got %p", i, got)
+			}
 		}
 	})
 
@@ -113,9 +119,9 @@ func TestNativeWaveScratchForCache_GCSurvivalCloseAndPointerClear(t *testing.T) 
 		s.trialPrimaryRebasable = append(make([]bool, 0, 4), true, false)
 
 		// Retain preMembers bucket backing arrays.
-		s.preMembers[0].depBuckets[1] = append(make([]int32, 0, 16), 1, 2, 3)
-		s.preMembers[0].effBuckets[2] = append(make([]int32, 0, 16), 4, 5)
-		s.preMembers[0].keyBuckets[3] = append(make([]int32, 0, 16), 6)
+		s.preMembers[0].depBuckets[1] = append(make([]nativeWaveBucketItem, 0, 16), nativeWaveBucketItem{idx: 1, hash: 1}, nativeWaveBucketItem{idx: 2, hash: 2}, nativeWaveBucketItem{idx: 3, hash: 3})
+		s.preMembers[0].effBuckets[2] = append(make([]nativeWaveBucketItem, 0, 16), nativeWaveBucketItem{idx: 4, hash: 4}, nativeWaveBucketItem{idx: 5, hash: 5})
+		s.preMembers[0].keyBuckets[3] = append(make([]nativeWaveBucketItem, 0, 16), nativeWaveBucketItem{idx: 6, hash: 6})
 		depPtr := &s.preMembers[0].depBuckets[1][:1][0]
 		effPtr := &s.preMembers[0].effBuckets[2][:1][0]
 		keyPtr := &s.preMembers[0].keyBuckets[3][:1][0]
@@ -215,7 +221,7 @@ func TestNativeWaveEffectCompare_MatchesTxnHistoryOrder(t *testing.T) {
 		t.Fatalf("compareNativeWaveEffect(nil, empty)=%d want 0", c)
 	}
 
-	// Verify 8 sorted disjoint shards feed cleanly into txnhistory.PrepareEffects.
+	// Verify 16 sorted disjoint shards feed cleanly into txnhistory.PrepareEffects.
 	var shards [cowNativeStepAShards][]txnhistory.Effect
 	ns1 := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}
 	ns2 := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 2, Domain: 1, Interpretation: 1}
@@ -240,7 +246,7 @@ func TestNativeWaveEffectCompare_MatchesTxnHistoryOrder(t *testing.T) {
 	defer j.Close()
 	p, err := j.PrepareEffects(nil, nil, false, combined)
 	if err != nil {
-		t.Fatalf("PrepareEffects failed on 8 sorted runs: %v", err)
+		t.Fatalf("PrepareEffects failed on 16 sorted runs: %v", err)
 	}
 	p.Cancel()
 }

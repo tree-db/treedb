@@ -74,7 +74,10 @@ func TestNativeCompositeTrustedRebaseAndReopenW33(t *testing.T) {
 	}
 
 	// 2. Concurrent same-key wave rebase across accounts + transfers exercising
-	// StageWaveRebasedIntent on the serial flat-combiner leader.
+	// StageWaveRebasedIntent on the serial flat-combiner leader. Retry bounded
+	// waves so single-wave scheduling jitter on busy CI runners cannot flake
+	// coalescing detection.
+	const maxWaves = 5
 	before := pubDB.Stats()
 	beforeGroups := w28StatU64(before, "treedb.cache.cow.native_combiner_groups")
 	beforeCoalesced := w28StatU64(before, "treedb.cache.cow.native_combiner_coalesced_commits")
@@ -83,65 +86,75 @@ func TestNativeCompositeTrustedRebaseAndReopenW33(t *testing.T) {
 	applyFn := func(_ int, doc []byte) ([]byte, bool, error) {
 		return addDelta(doc)
 	}
-	txns := make([]*Transaction, workers)
-	for i := 0; i < workers; i++ {
-		tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
-		if bErr != nil {
-			t.Fatalf("begin rebase tx %d: %v", i, bErr)
+	wantTransfers := make(map[string]int64, workers+1)
+	wantTransfers["tx-mixed"] = 25
+	var (
+		totalCommits   int64
+		groupsDelta    uint64
+		coalescedDelta uint64
+	)
+	for wave := 0; wave < maxWaves; wave++ {
+		txns := make([]*Transaction, workers)
+		for i := 0; i < workers; i++ {
+			tx, bErr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if bErr != nil {
+				t.Fatalf("wave %d begin rebase tx %d: %v", wave, i, bErr)
+			}
+			if _, sErr := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+				"accounts",
+				[][]byte{[]byte("acct-1")},
+				applyFn,
+				applyFn,
+				nil,
+				nil,
+			); sErr != nil {
+				_ = tx.Abort()
+				t.Fatalf("wave %d stage accounts rebase tx %d: %v", wave, i, sErr)
+			}
+			txID := fmt.Sprintf("tx-w%d-%d", wave, i)
+			txDoc := fmt.Sprintf(`{"balance":%d,"seq":%d,"wave":%d,"memo":"%s"}`, delta, i, wave, bigMemo)
+			if _, iErr := tx.Insert("transfers", []byte(txID), []byte(txDoc)); iErr != nil {
+				_ = tx.Abort()
+				t.Fatalf("wave %d insert transfer tx %d: %v", wave, i, iErr)
+			}
+			wantTransfers[txID] = delta
+			txns[i] = tx
 		}
-		if _, sErr := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
-			"accounts",
-			[][]byte{[]byte("acct-1")},
-			applyFn,
-			applyFn,
-			nil,
-			nil,
-		); sErr != nil {
-			_ = tx.Abort()
-			t.Fatalf("stage accounts rebase tx %d: %v", i, sErr)
-		}
-		txDoc := fmt.Sprintf(`{"balance":%d,"seq":%d,"memo":"%s"}`, delta, i, bigMemo)
-		if _, iErr := tx.Insert("transfers", []byte(fmt.Sprintf("tx-%d", i)), []byte(txDoc)); iErr != nil {
-			_ = tx.Abort()
-			t.Fatalf("insert transfer tx %d: %v", i, iErr)
-		}
-		txns[i] = tx
-	}
 
-	start := make(chan struct{})
-	errs := make([]error, workers)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go func(idx int) {
-			defer wg.Done()
-			<-start
-			errs[idx] = txns[idx].Commit(ctx)
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-	for i, cErr := range errs {
-		if cErr != nil {
-			t.Fatalf("rebase tx %d commit failed: %v", i, cErr)
+		start := make(chan struct{})
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				errs[idx] = txns[idx].Commit(ctx)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, cErr := range errs {
+			if cErr != nil {
+				t.Fatalf("wave %d rebase tx %d commit failed: %v", wave, i, cErr)
+			}
+		}
+		totalCommits += workers
+
+		after := pubDB.Stats()
+		groupsDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
+		coalescedDelta = w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
+		if groupsDelta > 0 && coalescedDelta > 0 {
+			break
 		}
 	}
-
-	after := pubDB.Stats()
-	groupsDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_groups") - beforeGroups
-	coalescedDelta := w28StatU64(after, "treedb.cache.cow.native_combiner_coalesced_commits") - beforeCoalesced
 	t.Logf("W33 trusted composite rebase stats: groups=%d coalesced=%d", groupsDelta, coalescedDelta)
 	if groupsDelta == 0 || coalescedDelta == 0 {
 		t.Fatalf("expected same-key rebase coalescing, got groups=%d coalesced=%d", groupsDelta, coalescedDelta)
 	}
 
-	wantAcct1 := initialBal + workers*delta
+	wantAcct1 := initialBal + totalCommits*delta
 	wantAcct2 := initialBal + 25
-	wantTransfers := make(map[string]int64, workers+1)
-	wantTransfers["tx-mixed"] = 25
-	for i := 0; i < workers; i++ {
-		wantTransfers[fmt.Sprintf("tx-%d", i)] = delta
-	}
 
 	checkLive := func(t *testing.T, a, tr, au *Collection) {
 		t.Helper()

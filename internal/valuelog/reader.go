@@ -546,6 +546,14 @@ func evictLargeDecodeScratchLocked(cls, c int, buf []byte) bool {
 }
 
 func putDecodeScratch(buf []byte) {
+	putDecodeScratchWithMode(buf, false)
+}
+
+func tryPutDecodeScratch(buf []byte) {
+	putDecodeScratchWithMode(buf, true)
+}
+
+func putDecodeScratchWithMode(buf []byte, nonBlocking bool) {
 	if buf == nil {
 		return
 	}
@@ -566,8 +574,18 @@ func putDecodeScratch(buf []byte) {
 			}
 			return
 		}
+		if nonBlocking {
+			if !smallDecodeScratchPool.mu.TryLock() {
+				if HotPathStatsCompiledIn {
+					decodeScratchSmallPoolDropsTotal.Add(1)
+					decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(c))
+				}
+				return
+			}
+		} else {
+			smallDecodeScratchPool.mu.Lock()
+		}
 		stored := false
-		smallDecodeScratchPool.mu.Lock()
 		if smallDecodeScratchPool.entries < smallDecodeScratchPoolEntries &&
 			c <= smallDecodeScratchPoolMaxBytes-smallDecodeScratchPool.bytes {
 			smallDecodeScratchPool.buckets[cls] = append(smallDecodeScratchPool.buckets[cls], buf)
@@ -600,8 +618,18 @@ func putDecodeScratch(buf []byte) {
 			}
 			return
 		}
+		if nonBlocking {
+			if !largeDecodeScratchPool.mu.TryLock() {
+				if HotPathStatsCompiledIn {
+					decodeScratchLargePoolDropsTotal.Add(1)
+					decodeScratchLargePoolDroppedBytesTotal.Add(uint64(c))
+				}
+				return
+			}
+		} else {
+			largeDecodeScratchPool.mu.Lock()
+		}
 		stored := false
-		largeDecodeScratchPool.mu.Lock()
 		if largeDecodeScratchPool.entries < largeDecodeScratchPoolEntries &&
 			c <= largeDecodeScratchPoolMaxBytes-largeDecodeScratchPool.bytes {
 			largeDecodeScratchPool.buckets[cls] = append(largeDecodeScratchPool.buckets[cls], buf)

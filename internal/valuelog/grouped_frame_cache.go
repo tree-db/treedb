@@ -699,14 +699,17 @@ func (c *groupedFrameCache) releaseRawWithMode(raw []byte, pooled, nonBlocking b
 			return
 		}
 		if nonBlocking {
-			// Peer eviction reclaims a buffer from a cold victim file for
-			// another active reader; return directly to the process-wide pool
-			// so the active reader can reuse it instead of hoarding it in the
-			// cold victim's per-file stash.
-			putDecodeScratch(raw)
+			// Peer eviction reclaims a buffer from a cold victim file while
+			// holding manager locks; return best-effort to the process-wide
+			// pool without blocking or hoarding in the cold victim's stash.
+			tryPutDecodeScratch(raw)
 			return
 		}
 		c.owner.releaseDecodeScratch(raw)
+		return
+	}
+	if nonBlocking {
+		tryPutDecodeScratch(raw)
 		return
 	}
 	putDecodeScratch(raw)
@@ -1961,9 +1964,10 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 						break
 					}
 				}
-				if !sameKey && uint32(sk.estimate(h)) <= floor {
+				est := sk.estimate(h)
+				if !sameKey && uint32(est) <= floor {
 					if s.rejectStreak.Add(1)&(tinyLFUAccessBatch-1) != 0 {
-						if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+						if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, est >= 2) {
 							return true
 						}
 						c.skippedAdmission.Add(1)
@@ -2002,7 +2006,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			}
 			if !eligible {
 				unlockShard()
-				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, false) {
 					return true
 				}
 				c.skippedAdmission.Add(1)
@@ -2065,7 +2069,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			allowReclaim := (!hasResident && cand >= 2) || (hasResident && (minEst == 0 || (cand >= 2 && cand >= minEst)))
 			if !allowReclaim {
 				unlockShard()
-				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, cand >= 2) {
 					return true
 				}
 				c.skippedAdmission.Add(1)
@@ -2077,8 +2081,9 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			var victimEst uint8
 			victimIdx, victimRef, victimEst = s.clockVictimLocked(sk)
 			if victimIdx >= 0 && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
+				allowPeer := getCandEst() >= 2
 				unlockShard()
-				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, allowPeer) {
 					return true
 				}
 				c.skippedAdmission.Add(1)
@@ -2131,7 +2136,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 						vEst := sk.estimate(groupedFrameCacheHash(s.slots[i].start, s.slots[i].verifyCRC))
 						if !tinyLFUShouldAdmit(cand, vEst, effRef) {
 							unlockShard()
-							if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+							if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, cand >= 2) {
 								return true
 							}
 							c.skippedAdmission.Add(1)
@@ -2149,7 +2154,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 					}
 					if !eligible {
 						unlockShard()
-						if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+						if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, false) {
 							return true
 						}
 						c.skippedAdmission.Add(1)
@@ -2202,7 +2207,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 				}
 				if !eligible {
 					unlockShard()
-					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, false) {
 						return true
 					}
 					c.skippedAdmission.Add(1)
@@ -2231,10 +2236,11 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			var victimEst uint8
 			idx, victimRef, victimEst = s.clockVictimLocked(sk)
 			if idx >= 0 {
-				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(sk.estimate(h), victimEst, victimRef) {
+				est := sk.estimate(h)
+				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(est, victimEst, victimRef) {
 					c.releaseRetained(chargeBytes)
 					unlockShard()
-					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
+					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, est >= 2) {
 						return true
 					}
 					c.skippedAdmission.Add(1)
@@ -2343,6 +2349,10 @@ func (c *groupedFrameCache) storeScanWindow(start int64, verifyCRC bool, expecte
 }
 
 func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits) (stored bool) {
+	return c.storeScanWindowWithPinMode(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut, true)
+}
+
+func (c *groupedFrameCache) storeScanWindowWithPinMode(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits, allowPeerEvict bool) (stored bool) {
 	if c == nil || c.windowCap <= 0 || k <= 1 {
 		return false
 	}
@@ -2403,7 +2413,7 @@ func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, 
 			continue
 		}
 		unlockWin()
-		if !c.reserveForWindowUnlocked(chargeBytes) {
+		if !c.reserveForWindowUnlocked(chargeBytes, allowPeerEvict) {
 			return false
 		}
 		c.windowMu.Lock()
@@ -2657,7 +2667,7 @@ func (c *groupedFrameCache) evictOneMainSlotForWindow() bool {
 	return false
 }
 
-func (c *groupedFrameCache) reserveForWindowUnlocked(need int) bool {
+func (c *groupedFrameCache) reserveForWindowUnlocked(need int, allowPeerEvict bool) bool {
 	if c.reserve(need) {
 		return true
 	}
@@ -2687,6 +2697,9 @@ func (c *groupedFrameCache) reserveForWindowUnlocked(need int) bool {
 			}
 			mainLive = c.mainLiveCount()
 		}
+	}
+	if !allowPeerEvict {
+		return false
 	}
 	return c.reserveWithPeerEvict(need)
 }

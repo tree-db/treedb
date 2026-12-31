@@ -216,6 +216,219 @@ func TestW27_ColdScanUnderFullSharedBudgetAvoidsShardAllocsAndAdmitsOnSecondTouc
 	}
 }
 
+func TestW27_ScanWindowFallbackDoesNotBypassPeerEvictionGate(t *testing.T) {
+	drainDecodeScratchPoolsForTest()
+	defer drainDecodeScratchPoolsForTest()
+
+	dir := t.TempDir()
+	idA, err := EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := EncodeFileID(0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []struct {
+		id   uint32
+		name string
+	}{
+		{idA, "value-l0-000001.log"},
+		{idB, "value-l0-000002.log"},
+	} {
+		w, err := NewWriter(filepath.Join(dir, spec.name), spec.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.AppendFrame(0, nil, []Record{{RID: 1, Value: bytes.Repeat([]byte{'x'}, 64)}}); err != nil {
+			_ = w.Close()
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	m, err := NewManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+
+	const frameBytes = 16 << 10
+	probeRaw := getDecodeScratch(frameBytes)[:frameBytes]
+	chargePerFrame := int64(groupedFrameRawChargeBytes(probeRaw, true))
+	putDecodeScratch(probeRaw)
+
+	// Shared budget fits exactly 2 hot frames on fileA.
+	m.SetGroupedFrameCacheEntries(64)
+	m.SetGroupedFrameCacheMaxBytes(2 * chargePerFrame)
+
+	fileA := m.files[idA]
+	fileB := m.files[idB]
+	offsetsK2 := groupedCacheOffsets(frameBytes/2, frameBytes/2)
+
+	// Populate fileA with 2 hot frames filling 100% of shared budget.
+	for i := 0; i < 2; i++ {
+		raw := getDecodeScratch(frameBytes)[:frameBytes]
+		raw[0] = byte('A' + i)
+		if !fileA.groupedFrameCacheStore(int64(100+i*100), true, 2, offsetsK2, raw, true) {
+			t.Fatalf("fileA store %d failed", i)
+		}
+	}
+
+	// Ensure fileB has an initialized cache with active scan window (windowCap > 0
+	// and scanModeBudget > 0 so shouldAdmitScanWindow would accept 1st-touch k>1).
+	cacheB := fileB.ensureGroupedFrameCache()
+	if cacheB == nil || cacheB.windowCap == 0 {
+		t.Fatalf("expected fileB scan window active, cache=%v", cacheB)
+	}
+	cacheB.scanModeBudget.Store(8)
+
+	// (a) First-touch k>1 cold frame on fileB must NOT evict fileA's hot frames
+	// via scan-window fallback under a full shared budget.
+	coldRaw := getDecodeScratch(frameBytes)[:frameBytes]
+	if fileB.groupedFrameCacheStore(500, true, 2, offsetsK2, coldRaw, true) {
+		t.Fatal("first-touch k>1 cold frame unexpectedly evicted fileA via scan window")
+	}
+	putDecodeScratch(coldRaw)
+	if stA := fileA.groupedFrameCacheDetailedStats(); stA.Entries != 2 || stA.RetainedBytes != uint64(2*chargePerFrame) {
+		t.Fatalf("fileA hot frames evicted by fileB 1st-touch k>1 scan: %+v", stA)
+	}
+	if stB := fileB.groupedFrameCacheDetailedStats(); stB.Entries != 0 || stB.AllocatedShards != 0 {
+		t.Fatalf("fileB should not have cached or allocated shard on 1st touch: %+v", stB)
+	}
+
+	// (b) Second touch on the same k>1 frame raises TinyLFU estimate to >= 2 and
+	// admits cleanly via peer eviction.
+	_, _, _, _ = fileB.groupedFrameCacheReadTo(500, true, 2, &offsetsK2, frameBytes, 0, nil)
+	warmRaw := getDecodeScratch(frameBytes)[:frameBytes]
+	if !fileB.groupedFrameCacheStore(500, true, 2, offsetsK2, warmRaw, true) {
+		putDecodeScratch(warmRaw)
+		t.Fatal("expected 2nd-touch k>1 frame on fileB to be admitted")
+	}
+	if stB := fileB.groupedFrameCacheDetailedStats(); stB.Entries != 1 {
+		t.Fatalf("fileB Entries=%d want 1 after 2nd touch", stB.Entries)
+	}
+
+	// (c) When free shared budget headroom exists, a first-touch k>1 frame
+	// rejected from a hot main shard can still enter the scan window cleanly.
+	m.SetGroupedFrameCacheMaxBytes(6 * chargePerFrame)
+	// Recreate hot entries in fileB's shard and confirm direct scan-window admission
+	// with allowPeerEvict=false succeeds when budget headroom is available.
+	cacheB = fileB.groupedFrameCache.Load()
+	if cacheB == nil {
+		_, _, _, _ = fileB.groupedFrameCacheReadTo(900, true, 2, &offsetsK2, frameBytes, 0, nil)
+		cacheB = fileB.groupedFrameCache.Load()
+	}
+	cacheB.scanModeBudget.Store(4)
+	winRaw := getDecodeScratch(frameBytes)[:frameBytes]
+	if !cacheB.storeScanWindowWithPinMode(900, true, frameBytes, 2, offsetsK2, winRaw, true, false, COWRecordShape{}, nil, nil, false) {
+		putDecodeScratch(winRaw)
+		t.Fatal("expected 1st-touch k>1 frame to enter scan window when budget headroom exists")
+	}
+	if cacheB.windowLive.Load() != 1 {
+		t.Fatalf("windowLive=%d want 1", cacheB.windowLive.Load())
+	}
+}
+
+func TestW27_TryPutDecodeScratchAndNonBlockingReleaseNeverBlockOnContention(t *testing.T) {
+	drainDecodeScratchPoolsForTest()
+	defer drainDecodeScratchPoolsForTest()
+
+	// 1. Small pool contention: tryPutDecodeScratch returns immediately without
+	// blocking, and releaseRawNonBlocking unconditionally refunds cache + shared
+	// budget bytes.
+	const smallCap = 16 << 10
+	smallBuf := make([]byte, smallCap)
+	smallDecodeScratchPool.mu.Lock()
+	doneSmall := make(chan struct{})
+	go func() {
+		tryPutDecodeScratch(smallBuf)
+		close(doneSmall)
+	}()
+	<-doneSmall
+
+	budget := newGroupedFrameCacheBudget(1 << 20)
+	c := newGroupedFrameCache(nil, 16, 1<<20, 1<<20, budget)
+	smallRaw := make([]byte, smallCap)
+	chargeSmall := groupedFrameRawChargeBytes(smallRaw, true)
+	if !c.reserve(chargeSmall) {
+		smallDecodeScratchPool.mu.Unlock()
+		t.Fatal("reserve small failed")
+	}
+	doneReleaseSmall := make(chan struct{})
+	go func() {
+		c.releaseRawNonBlocking(smallRaw, true)
+		close(doneReleaseSmall)
+	}()
+	<-doneReleaseSmall
+	smallDecodeScratchPool.mu.Unlock()
+
+	if got := c.retainedBytes.Load(); got != 0 {
+		t.Fatalf("retainedBytes after contended small nonBlocking release = %d, want 0", got)
+	}
+	if got := budget.retained.Load(); got != 0 {
+		t.Fatalf("budget.retained after contended small nonBlocking release = %d, want 0", got)
+	}
+
+	// 2. Large pool contention: tryPutDecodeScratch returns immediately without
+	// blocking, and releaseRawNonBlocking unconditionally refunds cache + shared
+	// budget bytes.
+	const largeCap = maxDecodeScratchKeep + (64 << 10)
+	largeBuf := make([]byte, largeCap)
+	largeDecodeScratchPool.mu.Lock()
+	doneLarge := make(chan struct{})
+	go func() {
+		tryPutDecodeScratch(largeBuf)
+		close(doneLarge)
+	}()
+	<-doneLarge
+
+	largeRaw := make([]byte, largeCap)
+	chargeLarge := groupedFrameRawChargeBytes(largeRaw, true)
+	if !c.reserve(chargeLarge) {
+		largeDecodeScratchPool.mu.Unlock()
+		t.Fatal("reserve large failed")
+	}
+	doneReleaseLarge := make(chan struct{})
+	go func() {
+		c.releaseRawNonBlocking(largeRaw, true)
+		close(doneReleaseLarge)
+	}()
+	<-doneReleaseLarge
+	largeDecodeScratchPool.mu.Unlock()
+
+	if got := c.retainedBytes.Load(); got != 0 {
+		t.Fatalf("retainedBytes after contended large nonBlocking release = %d, want 0", got)
+	}
+	if got := budget.retained.Load(); got != 0 {
+		t.Fatalf("budget.retained after contended large nonBlocking release = %d, want 0", got)
+	}
+
+	// 3. Uncontended nonBlocking puts still return buffers to both small and
+	// large pools for immediate reuse.
+	drainDecodeScratchPoolsForTest()
+	smallClassCap := smallDecodeScratchClassCaps[1]
+	uncontendedSmall := make([]byte, smallClassCap)
+	smallPtr := &uncontendedSmall[0]
+	tryPutDecodeScratch(uncontendedSmall)
+	reusedSmall := getDecodeScratch(smallClassCap)[:smallClassCap]
+	defer putDecodeScratch(reusedSmall)
+	if &reusedSmall[0] != smallPtr {
+		t.Fatal("uncontended tryPutDecodeScratch did not return small buffer to pool")
+	}
+
+	uncontendedLarge := make([]byte, largeDecodeScratchClassCaps[0])
+	largePtr := &uncontendedLarge[0]
+	tryPutDecodeScratch(uncontendedLarge)
+	reusedLarge := getDecodeScratch(largeDecodeScratchClassCaps[0])[:largeDecodeScratchClassCaps[0]]
+	defer putDecodeScratch(reusedLarge)
+	if &reusedLarge[0] != largePtr {
+		t.Fatal("uncontended tryPutDecodeScratch did not return large buffer to pool")
+	}
+}
+
 func buildGrowingGroupedFixture(tb testing.TB, count int, minSize, maxSize int) (*Manager, *File, []page.ValuePtr, [][]byte) {
 	tb.Helper()
 	dir := tb.TempDir()

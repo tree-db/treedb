@@ -8143,13 +8143,18 @@ const (
 )
 
 type pooledUpdateOpsSlab struct {
-	buf      []compiledUpdateOp
-	classIdx uint8
+	buf       []compiledUpdateOp
+	rowSlices [][]compiledUpdateOp
+	classIdx  uint8
 	// usedLen tracks the exact slice length returned by getPooledUpdateOpsSlab.
 	// Returned slices are 3-index capped to [:n:n] so callers cannot write past
 	// usedLen, allowing putPooledUpdateOpsSlab to clear only full[:usedLen]
 	// (falling back to full classCap if usedLen <= 0 || usedLen > classCap).
 	usedLen int
+	// usedRows tracks the number of slots in rowSlices leased by the caller
+	// so putPooledUpdateOpsSlab clears only rowSlices[:usedRows] (with a
+	// defensive full-slice fallback if usedRows <= 0 || usedRows > len(rowSlices)).
+	usedRows int
 }
 
 var updateOpsSlabPools [updateOpsSlabPoolCount]sync.Pool
@@ -8207,6 +8212,17 @@ func putPooledUpdateOpsSlab(h *pooledUpdateOpsSlab) {
 	}
 	clear(full[:clearLen])
 	h.usedLen = 0
+	if h.usedRows > 0 && h.usedRows <= len(h.rowSlices) {
+		clear(h.rowSlices[:h.usedRows])
+	} else if len(h.rowSlices) > 0 {
+		clear(h.rowSlices)
+	}
+	h.usedRows = 0
+	if cap(h.rowSlices) > classCap {
+		h.rowSlices = nil
+	} else {
+		h.rowSlices = h.rowSlices[:0]
+	}
 	h.buf = full
 	updateOpsSlabPools[idx].Put(h)
 }
@@ -9307,12 +9323,25 @@ func tryCompileMultiUpdateIntDeltaOpsCore(
 		nextOpsChunkRows = 16
 	)
 	const maxOpsChunkRows = 256
+	var firstSlab *pooledUpdateOpsSlab
 	if nRows > 0 && nAssign > 0 {
 		var h *pooledUpdateOpsSlab
 		opsSlab, h = acquireUpdateOpsSlabForBudget(opsBudget, nRows, nAssign, usePool)
+		firstSlab = h
 		lease.add(h)
 	}
-	allOps := make([][]compiledUpdateOp, nRows)
+	var allOps [][]compiledUpdateOp
+	if usePool && firstSlab != nil && nRows > 0 && nRows <= cap(firstSlab.buf) {
+		if cap(firstSlab.rowSlices) < nRows {
+			firstSlab.rowSlices = make([][]compiledUpdateOp, nRows)
+		} else {
+			firstSlab.rowSlices = firstSlab.rowSlices[:nRows]
+		}
+		firstSlab.usedRows = nRows
+		allOps = firstSlab.rowSlices[:nRows:nRows]
+	} else {
+		allOps = make([][]compiledUpdateOp, nRows)
+	}
 	for ri, row := range joinRes.joinedTbl.rows {
 		if joinRes.ec != nil {
 			if err := joinRes.ec.ctx.Err(); err != nil {

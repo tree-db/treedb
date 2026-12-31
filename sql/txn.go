@@ -4202,10 +4202,11 @@ func execInsertInTx(
 		return 0, err
 	}
 
-	ids, docs, err := prepareInsertDocsWithMeta(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta, stmt, params, format, idColIdx, docColIdx)
+	ids, docs, releaseInsertSlab, err := prepareInsertDocsWithMetaPooled(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta, stmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
+	defer releaseInsertSlab()
 
 	var rawJSONs [][]byte
 	if format == collections.DocumentFormatTemplateV1 {
@@ -4920,6 +4921,37 @@ func exprReferencesUUIDTargetCol(expr Expr, targetQuals, targetColSet map[string
 	return found
 }
 
+var valuesDupJoinSeenI64Pool = sync.Pool{
+	New: func() any {
+		return make(map[int64]struct{}, 256)
+	},
+}
+
+func putValuesDupJoinSeenI64(m map[int64]struct{}) {
+	if m != nil && len(m) <= 8192 {
+		clear(m)
+		valuesDupJoinSeenI64Pool.Put(m)
+	}
+}
+
+func isPureRepeatableJoinKeyExpr(e Expr) bool {
+	for {
+		switch x := e.(type) {
+		case *LiteralExpr:
+			return x != nil
+		case *ParamExpr:
+			return x != nil
+		case *UnaryExpr:
+			if x == nil {
+				return false
+			}
+			e = x.Child
+		default:
+			return false
+		}
+	}
+}
+
 func valuesHasDuplicateJoinKeys(
 	fromRef *TableRef,
 	pkJoinWhere Expr,
@@ -5028,9 +5060,28 @@ func valuesHasDuplicateJoinKeys(
 		return false, false
 	}
 	if pkCol.Type == collections.RowColInt64 {
-		seenI64 := make(map[int64]struct{}, len(fromRef.Subquery.Values))
-		allI64 := true
-		for _, row := range fromRef.Subquery.Values {
+		vals := fromRef.Subquery.Values
+		canUseAscFast := true
+		for _, row := range vals {
+			if colIdx >= len(row) || row[colIdx] == nil {
+				return false, false
+			}
+			if !isPureRepeatableJoinKeyExpr(row[colIdx]) {
+				canUseAscFast = false
+				break
+			}
+		}
+		var (
+			seenI64 map[int64]struct{}
+			prev    int64
+			hasPrev bool
+			allI64  = true
+		)
+		if !canUseAscFast {
+			seenI64 = valuesDupJoinSeenI64Pool.Get().(map[int64]struct{})
+			defer putValuesDupJoinSeenI64(seenI64)
+		}
+		for ri, row := range vals {
 			if colIdx >= len(row) || row[colIdx] == nil {
 				return false, false
 			}
@@ -5044,6 +5095,32 @@ func valuesHasDuplicateJoinKeys(
 			if v.Kind != query.KindInt64 {
 				allI64 = false
 				break
+			}
+			if seenI64 == nil {
+				if !hasPrev {
+					prev = v.I64
+					hasPrev = true
+					continue
+				}
+				if v.I64 > prev {
+					prev = v.I64
+					continue
+				}
+				if v.I64 == prev {
+					return true, true
+				}
+				seenI64 = valuesDupJoinSeenI64Pool.Get().(map[int64]struct{})
+				defer putValuesDupJoinSeenI64(seenI64)
+				for bi := 0; bi < ri; bi++ {
+					bv, berr := evalDMLExpr(vals[bi][colIdx], params)
+					if berr != nil {
+						return false, false
+					}
+					if bv.IsNullOrMissing() {
+						continue
+					}
+					seenI64[bv.I64] = struct{}{}
+				}
 			}
 			if _, dup := seenI64[v.I64]; dup {
 				return true, true

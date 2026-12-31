@@ -81,6 +81,24 @@ func multiDMLOmitDocFromCtx(ctx context.Context) bool {
 	return omit
 }
 
+type multiDMLCaptureRawDocsCtxKey struct{}
+
+// withMultiDMLCaptureRawDocs opts into best-effort raw document capture inside
+// multi-DML point loaders so callers such as READ COMMITTED delta-rebase
+// staging can reuse already-loaded view bytes without issuing a second
+// tx.Get per row.
+func withMultiDMLCaptureRawDocs(ctx context.Context) context.Context {
+	return context.WithValue(ctx, multiDMLCaptureRawDocsCtxKey{}, true)
+}
+
+func multiDMLCaptureRawDocsFromCtx(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	capture, _ := ctx.Value(multiDMLCaptureRawDocsCtxKey{}).(bool)
+	return capture
+}
+
 func shouldRCLockDML(ctx context.Context, tx *collections.Transaction, table string) bool {
 	return tx != nil &&
 		tx.Isolation() == collections.IsolationReadCommitted &&
@@ -1702,6 +1720,11 @@ func loadCollectionRowsByIDsWithOptions(
 	var docSlab []byte
 
 	omitDoc := multiDMLOmitDocFromCtx(ctx)
+	captureRawDocs := multiDMLCaptureRawDocsFromCtx(ctx)
+	var (
+		capturedRawBytes int64
+		dropRawDocs      bool
+	)
 	succeeded := false
 	defer func() {
 		if !succeeded {
@@ -1797,13 +1820,20 @@ func loadCollectionRowsByIDsWithOptions(
 	rowSlabPos := 0
 
 	var orderedRows [][]query.Value
+	var orderedRawDocs [][]byte
 	if perm != nil {
 		orderedRows = make([][]query.Value, len(sortedIDs))
+		if captureRawDocs {
+			orderedRawDocs = make([][]byte, len(sortedIDs))
+		}
 	}
 	if omitDoc {
 		tbl.rows, tbl.pooledRows = getPooledMemTableRows(len(sortedIDs))
 	} else {
 		tbl.rows = make([][]query.Value, 0, len(sortedIDs))
+	}
+	if captureRawDocs && perm == nil {
+		tbl.rawDocs = make([][]byte, 0, len(sortedIDs))
 	}
 
 	handleRow := func(i int, id, raw []byte, found bool) error {
@@ -1929,63 +1959,102 @@ func loadCollectionRowsByIDsWithOptions(
 			}
 		}
 		if budget != nil {
+			dropSerialRawDocs := func() {
+				if capturedRawBytes > 0 {
+					budget.releaseBytes(capturedRawBytes)
+					capturedRawBytes = 0
+				}
+				dropRawDocs = true
+				if perm != nil {
+					clear(orderedRawDocs)
+				} else {
+					clear(tbl.rawDocs)
+				}
+			}
 			if fromSlab && budget.limit > 0 {
 				if err := budget.addBytes(estimateRowDynamicBytes(row)); err != nil {
-					unusedSlabBytes := int64(len(rowSlab)-rowSlabPos) * valSize
-					var poolSlack int64
-					if rowSlabHandle != nil {
-						poolSlack = rowSlabHandle.slackBytes
-					}
-					if unusedSlabBytes+poolSlack > 0 && errors.Is(err, query.ErrMemoryLimitExceeded) && budget.used-(unusedSlabBytes+poolSlack) <= budget.limit {
-						// Only unused candidate slots or pool rounding slack tipped
-						// the budget over limit: compact populated rows into an
-						// exact-size unpooled slice and refund the unused capacity.
-						compact := make([]query.Value, rowSlabPos)
-						copy(compact, rowSlab[:rowSlabPos])
-						if perm != nil {
-							idx := 0
-							for sIdx := range sortedIDs {
-								origIdx := perm[sIdx]
-								if orderedRows[origIdx] != nil {
-									base := idx * nCols
-									orderedRows[origIdx] = compact[base : base+nCols : base+nCols]
-									idx++
-								}
-							}
-							base := idx * nCols
-							row = compact[base : base+nCols : base+nCols]
-						} else {
-							for k := range tbl.rows {
-								base := k * nCols
-								tbl.rows[k] = compact[base : base+nCols : base+nCols]
-							}
-							base := len(tbl.rows) * nCols
-							row = compact[base : base+nCols : base+nCols]
-						}
-						if unusedSlabBytes > 0 {
-							budget.releaseBytes(unusedSlabBytes)
-							retainedSlabCharge -= unusedSlabBytes
-						}
-						if rowSlabHandle != nil {
-							putPooledValuesSlab(rowSlabHandle)
-							rowSlabHandle = nil
-						}
-						rowSlab = nil
+					if captureRawDocs && capturedRawBytes > 0 && errors.Is(err, query.ErrMemoryLimitExceeded) && budget.used-capturedRawBytes <= budget.limit {
+						dropSerialRawDocs()
 					} else {
-						return err
+						if captureRawDocs && capturedRawBytes > 0 && errors.Is(err, query.ErrMemoryLimitExceeded) {
+							dropSerialRawDocs()
+						}
+						unusedSlabBytes := int64(len(rowSlab)-rowSlabPos) * valSize
+						var poolSlack int64
+						if rowSlabHandle != nil {
+							poolSlack = rowSlabHandle.slackBytes
+						}
+						if unusedSlabBytes+poolSlack > 0 && errors.Is(err, query.ErrMemoryLimitExceeded) && budget.used-(unusedSlabBytes+poolSlack) <= budget.limit {
+							// Only unused candidate slots or pool rounding slack tipped
+							// the budget over limit: compact populated rows into an
+							// exact-size unpooled slice and refund the unused capacity.
+							compact := make([]query.Value, rowSlabPos)
+							copy(compact, rowSlab[:rowSlabPos])
+							if perm != nil {
+								idx := 0
+								for sIdx := range sortedIDs {
+									origIdx := perm[sIdx]
+									if orderedRows[origIdx] != nil {
+										base := idx * nCols
+										orderedRows[origIdx] = compact[base : base+nCols : base+nCols]
+										idx++
+									}
+								}
+								base := idx * nCols
+								row = compact[base : base+nCols : base+nCols]
+							} else {
+								for k := range tbl.rows {
+									base := k * nCols
+									tbl.rows[k] = compact[base : base+nCols : base+nCols]
+								}
+								base := len(tbl.rows) * nCols
+								row = compact[base : base+nCols : base+nCols]
+							}
+							if unusedSlabBytes > 0 {
+								budget.releaseBytes(unusedSlabBytes)
+								retainedSlabCharge -= unusedSlabBytes
+							}
+							if rowSlabHandle != nil {
+								putPooledValuesSlab(rowSlabHandle)
+								rowSlabHandle = nil
+							}
+							rowSlab = nil
+						} else {
+							return err
+						}
 					}
 				}
 			} else {
 				if err := budget.addValues(row); err != nil {
-					return err
+					if captureRawDocs && capturedRawBytes > 0 && errors.Is(err, query.ErrMemoryLimitExceeded) && budget.used-capturedRawBytes <= budget.limit {
+						dropSerialRawDocs()
+					} else {
+						return err
+					}
 				}
+			}
+		}
+		var capturedRaw []byte
+		if captureRawDocs && !dropRawDocs && !isStaged && len(raw) > 0 {
+			if budget == nil || budget.limit <= 0 {
+				capturedRaw = copyBytesOwned(raw)
+			} else if need := int64(len(raw)); budget.used <= budget.limit && need <= budget.limit-budget.used {
+				budget.used += need
+				capturedRawBytes += need
+				capturedRaw = copyBytesOwned(raw)
 			}
 		}
 		visibleCount++
 		if perm != nil {
 			orderedRows[perm[i]] = row
+			if captureRawDocs {
+				orderedRawDocs[perm[i]] = capturedRaw
+			}
 		} else {
 			tbl.rows = append(tbl.rows, row)
+			if captureRawDocs {
+				tbl.rawDocs = append(tbl.rawDocs, capturedRaw)
+			}
 		}
 		return nil
 	}
@@ -2001,11 +2070,19 @@ func loadCollectionRowsByIDsWithOptions(
 		return nil, err
 	}
 	if perm != nil {
-		for _, r := range orderedRows {
+		if captureRawDocs && !dropRawDocs {
+			tbl.rawDocs = make([][]byte, 0, visibleCount)
+		}
+		for idx, r := range orderedRows {
 			if r != nil {
 				tbl.rows = append(tbl.rows, r)
+				if captureRawDocs && !dropRawDocs {
+					tbl.rawDocs = append(tbl.rawDocs, orderedRawDocs[idx])
+				}
 			}
 		}
+	} else if dropRawDocs {
+		tbl.rawDocs = nil
 	}
 	if len(tbl.rows) > 0 && rowSlab != nil && rowSlabHandle == nil && rowSlabPos < len(rowSlab) {
 		// Unpooled sparse lookup slab (e.g. exact-fallback or above-class slab
@@ -2059,6 +2136,7 @@ func loadCollectionRowsByIDsWithOptions(
 			rowSlabHandle = nil
 		}
 	} else {
+		tbl.rawDocs = nil
 		tbl.releaseOwnedSlab()
 		tbl.releaseOwnedIDChunks()
 	}
@@ -2128,6 +2206,7 @@ func loadCollectionRowsByIDsParallel(
 	valSize := int64(unsafe.Sizeof(query.Value{}))
 	hasBudgetLimit := budget != nil && budget.limit > 0
 	omitDoc := multiDMLOmitDocFromCtx(ctx)
+	captureRawDocs := multiDMLCaptureRawDocsFromCtx(ctx)
 
 	var (
 		sharedRowSlab []query.Value
@@ -2146,7 +2225,11 @@ func loadCollectionRowsByIDsParallel(
 		budget.used += retainedSlabCharge
 	}
 
-	var parUsed atomic.Int64
+	var (
+		parUsed     atomic.Int64
+		parRawUsed  atomic.Int64
+		dropRawDocs atomic.Bool
+	)
 	if hasBudgetLimit {
 		parUsed.Store(budget.used)
 	}
@@ -2158,6 +2241,12 @@ func loadCollectionRowsByIDsParallel(
 	}
 
 	partRows := make([][][]query.Value, workers)
+	var partRawDocs [][][]byte
+	var partRawBytes []int64
+	if captureRawDocs {
+		partRawDocs = make([][][]byte, workers)
+		partRawBytes = make([]int64, workers)
+	}
 	partPos := make([][]int, workers)
 	partIDChunks := make([][]*[]byte, workers)
 	partBytes := make([]int64, workers)
@@ -2215,7 +2304,14 @@ func loadCollectionRowsByIDsParallel(
 		if perm != nil {
 			localPos = make([]int, 0, subCount)
 		}
-		var localBytes int64
+		var localRawDocs [][]byte
+		if captureRawDocs {
+			localRawDocs = make([][]byte, 0, subCount)
+		}
+		var (
+			localBytes    int64
+			localRawBytes int64
+		)
 		var workerSlab []query.Value
 		if sharedRowSlab != nil && nCols > 0 && end*nCols <= len(sharedRowSlab) {
 			workerSlab = sharedRowSlab[start*nCols : end*nCols : end*nCols]
@@ -2412,12 +2508,52 @@ func loadCollectionRowsByIDsParallel(
 				} else {
 					rowBytes = int64(nCols)*valSize + estimateRowDynamicBytes(row)
 				}
-				if hasBudgetLimit && parUsed.Add(rowBytes) > budget.limit {
-					return query.ErrMemoryLimitExceeded
+				if hasBudgetLimit {
+					newUsed := parUsed.Add(rowBytes)
+					if newUsed > budget.limit {
+						if captureRawDocs && newUsed-parRawUsed.Load() <= budget.limit {
+							dropRawDocs.Store(true)
+						} else {
+							return query.ErrMemoryLimitExceeded
+						}
+					}
 				}
 				localBytes += rowBytes
 			}
+			var capturedRaw []byte
+			if captureRawDocs && !dropRawDocs.Load() && !isStaged && len(raw) > 0 {
+				if !hasBudgetLimit {
+					capturedRaw = copyBytesOwned(raw)
+				} else {
+					need := int64(len(raw))
+					parLimit := budget.limit
+					// Increment parRawUsed before CAS on parUsed so concurrent
+					// mandatory-row checks never falsely reject a batch that fits
+					// without optional rawDocs.
+					parRawUsed.Add(need)
+					accepted := false
+					for {
+						cur := parUsed.Load()
+						if dropRawDocs.Load() || cur > parLimit || need > parLimit-cur {
+							break
+						}
+						if parUsed.CompareAndSwap(cur, cur+need) {
+							accepted = true
+							break
+						}
+					}
+					if accepted {
+						localRawBytes += need
+						capturedRaw = copyBytesOwned(raw)
+					} else {
+						parRawUsed.Add(-need)
+					}
+				}
+			}
 			localRows = append(localRows, row)
+			if captureRawDocs {
+				localRawDocs = append(localRawDocs, capturedRaw)
+			}
 			if perm != nil {
 				localPos = append(localPos, perm[start+localIdx])
 			}
@@ -2427,6 +2563,10 @@ func loadCollectionRowsByIDsParallel(
 			return err
 		}
 		partRows[workerID] = localRows
+		if captureRawDocs {
+			partRawDocs[workerID] = localRawDocs
+			partRawBytes[workerID] = localRawBytes
+		}
 		partPos[workerID] = localPos
 		partBytes[workerID] = localBytes
 		partSlabUsed[workerID] = rowSlabPos
@@ -2454,12 +2594,16 @@ func loadCollectionRowsByIDsParallel(
 	totalChunks := 0
 	totalRows := 0
 	totalSlabUsed := 0
-	var totalBytes int64
+	var totalRowBytes int64
+	var totalRawBytes int64
 	for w := 0; w < workers; w++ {
 		totalChunks += len(partIDChunks[w])
 		totalRows += len(partRows[w])
 		totalSlabUsed += partSlabUsed[w]
-		totalBytes += partBytes[w]
+		totalRowBytes += partBytes[w]
+		if captureRawDocs {
+			totalRawBytes += partRawBytes[w]
+		}
 	}
 	if totalChunks > 0 {
 		tbl.pooledIDChunks = make([]*[]byte, 0, totalChunks)
@@ -2467,6 +2611,14 @@ func loadCollectionRowsByIDsParallel(
 			tbl.pooledIDChunks = append(tbl.pooledIDChunks, partIDChunks[w]...)
 			partIDChunks[w] = nil
 		}
+	}
+	dropRaw := captureRawDocs && dropRawDocs.Load()
+	if hasBudgetLimit && !dropRaw && (budget.used > budget.limit || totalRowBytes > budget.limit-budget.used || totalRawBytes > budget.limit-budget.used-totalRowBytes) {
+		dropRaw = true
+	}
+	totalBytes := totalRowBytes
+	if !dropRaw {
+		totalBytes += totalRawBytes
 	}
 	if budget != nil && totalBytes > 0 {
 		if err := budget.addBytes(totalBytes); err != nil {
@@ -2504,22 +2656,43 @@ func loadCollectionRowsByIDsParallel(
 		sharedRowSlab = nil
 	}
 
+	keepRawDocs := captureRawDocs && !dropRaw
 	if perm != nil {
 		ordered := make([][]query.Value, len(sortedIDs))
+		var orderedRawDocs [][]byte
+		if keepRawDocs {
+			orderedRawDocs = make([][]byte, len(sortedIDs))
+		}
 		for w := 0; w < workers; w++ {
 			pos := partPos[w]
 			rows := partRows[w]
+			var raws [][]byte
+			if keepRawDocs {
+				raws = partRawDocs[w]
+			}
 			for j, origIdx := range pos {
 				ordered[origIdx] = rows[j]
+				if keepRawDocs {
+					orderedRawDocs[origIdx] = raws[j]
+				}
 			}
 		}
-		for _, r := range ordered {
+		if keepRawDocs && totalRows > 0 {
+			tbl.rawDocs = make([][]byte, 0, totalRows)
+		}
+		for idx, r := range ordered {
 			if r != nil {
 				tbl.rows = append(tbl.rows, r)
+				if keepRawDocs {
+					tbl.rawDocs = append(tbl.rawDocs, orderedRawDocs[idx])
+				}
 			}
 		}
 	} else if omitDoc {
 		outLen := 0
+		if keepRawDocs && totalRows > 0 {
+			tbl.rawDocs = make([][]byte, 0, totalRows)
+		}
 		for w := 0; w < workers; w++ {
 			seg := partRows[w]
 			if len(seg) == 0 {
@@ -2530,11 +2703,20 @@ func loadCollectionRowsByIDsParallel(
 				copy(tbl.rows[outLen:outLen+len(seg)], seg)
 			}
 			outLen += len(seg)
+			if keepRawDocs {
+				tbl.rawDocs = append(tbl.rawDocs, partRawDocs[w]...)
+			}
 		}
 		tbl.rows = tbl.rows[:outLen]
 	} else {
+		if keepRawDocs && totalRows > 0 {
+			tbl.rawDocs = make([][]byte, 0, totalRows)
+		}
 		for w := 0; w < workers; w++ {
 			tbl.rows = append(tbl.rows, partRows[w]...)
+			if keepRawDocs {
+				tbl.rawDocs = append(tbl.rawDocs, partRawDocs[w]...)
+			}
 		}
 	}
 
@@ -2547,6 +2729,7 @@ func loadCollectionRowsByIDsParallel(
 			rowSlabHandle = nil
 		}
 	} else {
+		tbl.rawDocs = nil
 		tbl.releaseOwnedSlab()
 		tbl.releaseOwnedIDChunks()
 	}

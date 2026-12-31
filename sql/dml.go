@@ -7073,6 +7073,7 @@ type multiDMLJoinResult struct {
 	targetTable      string
 	nTarget          int
 	matchedIDs       [][]byte
+	matchedRawDocs   [][]byte
 	pooledMatchedIDs *[][]byte
 	pooledIDChunks   []*[]byte
 	usedPKFastPath   bool
@@ -7610,10 +7611,15 @@ func evalMultiDMLJoin(
 	}
 
 	omitDoc := multiDMLOmitDocFromCtx(ctx)
+	captureRawDocs := targetTbl != nil && len(targetTbl.rawDocs) == len(targetTbl.rows) && len(targetTbl.rows) > 0
 	var (
 		matchedIDs       [][]byte
+		matchedRawDocs   [][]byte
 		pooledMatchedIDs *[][]byte
 	)
+	if captureRawDocs {
+		matchedRawDocs = make([][]byte, 0, len(targetTbl.rows))
+	}
 	defer func() {
 		if pooledMatchedIDs != nil {
 			putPooledMatchedIDs(pooledMatchedIDs)
@@ -7869,6 +7875,9 @@ func evalMultiDMLJoin(
 			}
 			joinedTbl.rows = append(joinedTbl.rows, rowCopy)
 			matchedIDs = append(matchedIDs, idBytes)
+			if captureRawDocs {
+				matchedRawDocs = append(matchedRawDocs, targetTbl.rawDocs[ti])
+			}
 		}
 		if len(joinedTbl.rows) > 0 {
 			joinedTbl.pooledSlab = joinedSlabHandle
@@ -7880,7 +7889,7 @@ func evalMultiDMLJoin(
 		seenIDs := make(map[string]struct{}, len(targetTbl.rows))
 		scratch := make([]query.Value, nTarget+nFrom)
 		var evalCount int
-		for _, tRow := range targetTbl.rows {
+		for ti, tRow := range targetTbl.rows {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -7924,6 +7933,9 @@ func evalMultiDMLJoin(
 					}
 					joinedTbl.rows = append(joinedTbl.rows, rowCopy)
 					matchedIDs = append(matchedIDs, idBytes)
+					if captureRawDocs {
+						matchedRawDocs = append(matchedRawDocs, targetTbl.rawDocs[ti])
+					}
 					// PostgreSQL semantics: each target row is updated/deleted at most once
 					// using the first matching joined row.
 					break
@@ -7947,6 +7959,10 @@ func evalMultiDMLJoin(
 		matchedIDs = nil
 	}
 
+	if len(matchedIDs) == 0 || len(matchedRawDocs) != len(matchedIDs) {
+		matchedRawDocs = nil
+	}
+
 	return &multiDMLJoinResult{
 		ec:               ec,
 		curScope:         curScope,
@@ -7955,6 +7971,7 @@ func evalMultiDMLJoin(
 		targetTable:      targetTable,
 		nTarget:          nTarget,
 		matchedIDs:       matchedIDs,
+		matchedRawDocs:   matchedRawDocs,
 		pooledMatchedIDs: resPooledMatchedIDs,
 		pooledIDChunks:   transferredIDChunks,
 		usedPKFastPath:   usePKFast,

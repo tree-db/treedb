@@ -224,14 +224,76 @@ func PlanCompositeMutationPayload(members []CompositeMutationMember) (int, error
 	return total, nil
 }
 
-// EncodeCompositeMutationPayloadTo performs whole validation before changing
-// caller-owned capacity, then copies payloads into one original command image.
-// Source member payloads must not alias dst's writable capacity.
-func EncodeCompositeMutationPayloadTo(dst []byte, members []CompositeMutationMember) ([]byte, error) {
-	total, err := PlanCompositeMutationPayload(members)
-	if err != nil {
-		return nil, err
+// isTrustedCompositeFastPathMember reports whether member is an ordinary
+// non-columnar InsertBatch/UpdateBatch payload eligible for O(1) decoded-budget
+// checking in PlanCompositeMutationPayloadTrusted. BSON-columnar v6/v7 are
+// excluded because CollectionBatchDecodedPayloadLen reports columnar colBody
+// bytes whereas WAL replay counts reconstructed v1 BSON bytes.
+func isTrustedCompositeFastPathMember(member CompositeMutationMember) bool {
+	if member.Incarnation == 0 || len(member.Payload) < 2 {
+		return false
 	}
+	isBatch := (member.Kind == CommandKindCollectionInsertBatchByID && member.PayloadFormat == PayloadFormatCollectionInsertBatchByIDV1) ||
+		(member.Kind == CommandKindCollectionUpdateBatchByID && member.PayloadFormat == PayloadFormatCollectionUpdateBatchByIDV1)
+	if !isBatch {
+		return false
+	}
+	switch binary.LittleEndian.Uint16(member.Payload[:2]) {
+	case collectionBatchPayloadVersionRaw,
+		collectionBatchPayloadVersionS2,
+		collectionBatchPayloadVersionZstd,
+		collectionBatchPayloadVersionMinLZ:
+		return true
+	default:
+		return false
+	}
+}
+
+// PlanCompositeMutationPayloadTrusted validates framing, member bounds, and
+// aggregate decoded byte budget without decompressing freshly encoded
+// non-columnar InsertBatch/UpdateBatch payloads produced in-process by
+// commitlog batch encoders.
+//
+// Callers MUST only pass payloads produced in-process by commitlog batch
+// encoders. Untrusted, external, or replayed payloads MUST use
+// PlanCompositeMutationPayload / EncodeCompositeMutationPayloadTo /
+// ScanCompositeMutationPayload.
+//
+// BSON-columnar members (v6/v7) and all other member kinds/formats fall back
+// to full validateCompositeMutationMemberMax so reconstructed BSON accounting
+// and sentinel errors match WAL replay identically.
+func PlanCompositeMutationPayloadTrusted(members []CompositeMutationMember) (int, error) {
+	if len(members) == 0 || len(members) > MaxCompositeMutationMembersV1 {
+		return 0, ErrRecordTooLarge
+	}
+	total := compositeMutationHeaderBytesV1
+	decodedTotal := 0
+	for _, member := range members {
+		if len(member.Payload) > MaxCompositeMutationPayloadBytesV1-compositeMutationMemberBytesV1-total {
+			return 0, ErrRecordTooLarge
+		}
+		if isTrustedCompositeFastPathMember(member) {
+			var err error
+			decodedTotal, err = checkCompositeMutationMemberDecodedBudget(member, decodedTotal)
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			if _, err := checkCompositeMutationMemberDecodedBudget(member, decodedTotal); err != nil {
+				return 0, err
+			}
+			memberDecoded, err := validateCompositeMutationMemberMax(member, MaxCompositeMutationDecodedBytesV1-decodedTotal)
+			if err != nil {
+				return 0, err
+			}
+			decodedTotal += memberDecoded
+		}
+		total += compositeMutationMemberBytesV1 + len(member.Payload)
+	}
+	return total, nil
+}
+
+func encodeCompositeMutationPayloadUncheckedTo(dst []byte, total int, members []CompositeMutationMember) []byte {
 	if cap(dst) < total {
 		dst = make([]byte, total)
 	} else {
@@ -249,7 +311,35 @@ func EncodeCompositeMutationPayloadTo(dst []byte, members []CompositeMutationMem
 		copy(dst[off:], member.Payload)
 		off += len(member.Payload)
 	}
-	return dst, nil
+	return dst
+}
+
+// EncodeCompositeMutationPayloadTo performs whole validation before changing
+// caller-owned capacity, then copies payloads into one original command image.
+// Source member payloads must not alias dst's writable capacity.
+func EncodeCompositeMutationPayloadTo(dst []byte, members []CompositeMutationMember) ([]byte, error) {
+	total, err := PlanCompositeMutationPayload(members)
+	if err != nil {
+		return nil, err
+	}
+	return encodeCompositeMutationPayloadUncheckedTo(dst, total, members), nil
+}
+
+// EncodeCompositeMutationPayloadTrustedTo encodes members into dst using
+// PlanCompositeMutationPayloadTrusted for validation. It returns (nil, err)
+// without mutating dst on error, and produces byte-for-byte identical output
+// to EncodeCompositeMutationPayloadTo.
+//
+// Callers MUST only pass payloads produced in-process by commitlog batch
+// encoders. Untrusted, external, or replayed payloads MUST use
+// EncodeCompositeMutationPayloadTo / ScanCompositeMutationPayload.
+// Source member payloads must not alias dst's writable capacity.
+func EncodeCompositeMutationPayloadTrustedTo(dst []byte, members []CompositeMutationMember) ([]byte, error) {
+	total, err := PlanCompositeMutationPayloadTrusted(members)
+	if err != nil {
+		return nil, err
+	}
+	return encodeCompositeMutationPayloadUncheckedTo(dst, total, members), nil
 }
 
 // validateCompositeMutationPayload checks the complete payload, including its

@@ -2585,43 +2585,70 @@ func classifyDistinctBatchSchema(
 	p pairHashPlan,
 	sem NullSemantics,
 ) (keyKinds []collections.ProjectedColumnKind, sibKinds []siblingAggKind, int64SingleMode bool, ok bool) {
+	kk, sk, _, singleI64, ok := classifyDistinctBatchSchemaWithValKind(batch, p, sem, false)
+	return kk, sk, singleI64, ok
+}
+
+func classifyDistinctBatchSchemaWithValKind(
+	batch *collections.ProjectedColumnBatch,
+	p pairHashPlan,
+	sem NullSemantics,
+	allowStringVal bool,
+) (keyKinds []collections.ProjectedColumnKind, sibKinds []siblingAggKind, valKind collections.ProjectedColumnKind, int64SingleMode bool, ok bool) {
 	n := batch.Rows
 	if p.valSlot >= len(batch.Columns) {
-		return nil, nil, false, false
+		return nil, nil, 0, false, false
 	}
 	vCol := &batch.Columns[p.valSlot]
-	if vCol.Kind != collections.ProjectedColumnInt64 || len(vCol.Int64s) != n {
-		return nil, nil, false, false
+	switch vCol.Kind {
+	case collections.ProjectedColumnInt64:
+		if len(vCol.Int64s) != n {
+			return nil, nil, 0, false, false
+		}
+	case collections.ProjectedColumnString:
+		if !allowStringVal {
+			return nil, nil, 0, false, false
+		}
+		if vCol.DictBytes != nil || len(vCol.DictOffsets) > 1 || vCol.Dict != nil {
+			if len(vCol.DictCodes) != n && len(vCol.DictCodesU32) != n {
+				return nil, nil, 0, false, false
+			}
+		} else if len(vCol.Strings) != n {
+			return nil, nil, 0, false, false
+		}
+	default:
+		return nil, nil, 0, false, false
 	}
+	valKind = vCol.Kind
 
 	keyKinds = make([]collections.ProjectedColumnKind, len(p.keySlots))
 	for ki, slot := range p.keySlots {
 		if slot >= len(batch.Columns) {
-			return nil, nil, false, false
+			return nil, nil, 0, false, false
 		}
 		kc := &batch.Columns[slot]
 		if kc.Missing != nil && sem != NullSemanticsSQL {
-			return nil, nil, false, false
+			return nil, nil, 0, false, false
 		}
 		switch kc.Kind {
 		case collections.ProjectedColumnInt64:
 			if len(kc.Int64s) != n {
-				return nil, nil, false, false
+				return nil, nil, 0, false, false
 			}
 		case collections.ProjectedColumnString:
 			if kc.DictBytes != nil || len(kc.DictOffsets) > 1 || kc.Dict != nil {
 				if len(kc.DictCodes) != n && len(kc.DictCodesU32) != n {
-					return nil, nil, false, false
+					return nil, nil, 0, false, false
 				}
 			} else if len(kc.Strings) != n {
-				return nil, nil, false, false
+				return nil, nil, 0, false, false
 			}
 		case collections.ProjectedColumnBool:
 			if len(p.keySlots) == 1 || len(kc.Bools) != n {
-				return nil, nil, false, false
+				return nil, nil, 0, false, false
 			}
 		default:
-			return nil, nil, false, false
+			return nil, nil, 0, false, false
 		}
 		keyKinds[ki] = kc.Kind
 	}
@@ -2633,7 +2660,7 @@ func classifyDistinctBatchSchema(
 			continue
 		}
 		if sp.colSlot >= len(batch.Columns) {
-			return nil, nil, false, false
+			return nil, nil, 0, false, false
 		}
 		sc := &batch.Columns[sp.colSlot]
 		if sp.op == AggCount {
@@ -2643,33 +2670,33 @@ func classifyDistinctBatchSchema(
 		switch sc.Kind {
 		case collections.ProjectedColumnInt64:
 			if len(sc.Int64s) != n {
-				return nil, nil, false, false
+				return nil, nil, 0, false, false
 			}
 			sibKinds[si] = sibKindInt64
 		case collections.ProjectedColumnFloat64:
 			if len(sc.Float64s) != n {
-				return nil, nil, false, false
+				return nil, nil, 0, false, false
 			}
 			sibKinds[si] = sibKindFloat64
 		case collections.ProjectedColumnString:
 			if sp.op != AggMin && sp.op != AggMax {
-				return nil, nil, false, false
+				return nil, nil, 0, false, false
 			}
 			if sc.DictBytes != nil || len(sc.DictOffsets) > 1 || sc.Dict != nil {
 				if len(sc.DictCodes) != n && len(sc.DictCodesU32) != n {
-					return nil, nil, false, false
+					return nil, nil, 0, false, false
 				}
 			} else if len(sc.Strings) != n {
-				return nil, nil, false, false
+				return nil, nil, 0, false, false
 			}
 			sibKinds[si] = sibKindString
 		default:
-			return nil, nil, false, false
+			return nil, nil, 0, false, false
 		}
 	}
 
 	int64SingleMode = len(p.keySlots) == 1 && keyKinds[0] == collections.ProjectedColumnInt64
-	return keyKinds, sibKinds, int64SingleMode, true
+	return keyKinds, sibKinds, valKind, int64SingleMode, true
 }
 
 func validateDistinctBatchSchema(
@@ -2679,12 +2706,39 @@ func validateDistinctBatchSchema(
 	sibKinds []siblingAggKind,
 	sem NullSemantics,
 ) bool {
+	return validateDistinctBatchSchemaWithValKind(batch, p, keyKinds, sibKinds, collections.ProjectedColumnInt64, sem)
+}
+
+func validateDistinctBatchSchemaWithValKind(
+	batch *collections.ProjectedColumnBatch,
+	p pairHashPlan,
+	keyKinds []collections.ProjectedColumnKind,
+	sibKinds []siblingAggKind,
+	valKind collections.ProjectedColumnKind,
+	sem NullSemantics,
+) bool {
 	n := batch.Rows
 	if p.valSlot >= len(batch.Columns) {
 		return false
 	}
 	vCol := &batch.Columns[p.valSlot]
-	if vCol.Kind != collections.ProjectedColumnInt64 || len(vCol.Int64s) != n {
+	if vCol.Kind != valKind {
+		return false
+	}
+	switch valKind {
+	case collections.ProjectedColumnInt64:
+		if len(vCol.Int64s) != n {
+			return false
+		}
+	case collections.ProjectedColumnString:
+		if vCol.DictBytes != nil || len(vCol.DictOffsets) > 1 || vCol.Dict != nil {
+			if len(vCol.DictCodes) != n && len(vCol.DictCodesU32) != n {
+				return false
+			}
+		} else if len(vCol.Strings) != n {
+			return false
+		}
+	default:
 		return false
 	}
 	for ki, slot := range p.keySlots {
@@ -3856,12 +3910,16 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 
 	// 2-Phase L2-partitioned dict-key COUNT(DISTINCT) fast path: eliminates
 	// per-worker global string hash tables and cross-worker string-table merges
-	// for single string-key queries (e.g. Q13, Q22) except single-value `k = c`
-	// predicates where 512-way pair-hash partitioning maximizes parallelism.
+	// for single string-key queries (e.g. ClickBench Q13/Q22 with int64 distinct
+	// values, and JSONBench Q2 with string distinct values such as `did`).
+	// For int64 distinct values, single-value `k = c` predicates stay on the
+	// 512-way pair-hash path; for string distinct values, value-hash partitioning
+	// keeps full parallelism even under `k = c`.
+	isValStr := isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, p.valSlot)
 	if !dictDistinctPartForceDisable.Load() &&
 		len(p.keySlots) == 1 &&
 		isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, p.keySlots[0]) &&
-		!hasSingleKeyEqConstPred(fastFilter, p.keySlots[0]) {
+		(isValStr || !hasSingleKeyEqConstPred(fastFilter, p.keySlots[0])) {
 		return cp.execColumnarDictKeyPartitionedCountDistinct(
 			ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, workers, maxMem, maxScan, stats,
 		)

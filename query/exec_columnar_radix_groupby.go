@@ -51,14 +51,28 @@ const (
 	radixShapeInt64Int64String
 )
 
+type radixExtractIntTransform uint8
+
+const (
+	radixExtractIntDirect radixExtractIntTransform = iota
+	// radixExtractIntDiv1e6PGTS evaluates EXTRACT(field FROM TO_TIMESTAMP(DIV(col, 1000000)))
+	// (and TOHOUR(TO_TIMESTAMP(DIV(col, 1000000)))): trunc-toward-zero / 1_000_000
+	// with PostgreSQL to_timestamp range fallback outside [0000-01-01, 9999-12-31].
+	radixExtractIntDiv1e6PGTS
+	// radixExtractIntUnixMicro evaluates EXTRACT(field FROM fromUnixTimestamp64Micro(col))
+	// (and TOHOUR(fromUnixTimestamp64Micro(col))): Euclidean floor / 1_000_000.
+	radixExtractIntUnixMicro
+)
+
 type radixIntKeySource struct {
-	colSlot        int
-	isExtract      bool
-	extractField   extractFieldKind
-	isStrExtract   bool // true if source column is string (e.g. ClickBench EventTime)
-	isDateTrunc    bool
-	dateTruncUnit  dateTruncUnit
-	isStrDateTrunc bool // true if source column is string (e.g. ClickBench EventTime)
+	colSlot          int
+	isExtract        bool
+	extractField     extractFieldKind
+	extractTransform radixExtractIntTransform
+	isStrExtract     bool // true if source column is string (e.g. ClickBench EventTime)
+	isDateTrunc      bool
+	dateTruncUnit    dateTruncUnit
+	isStrDateTrunc   bool // true if source column is string (e.g. ClickBench EventTime)
 }
 
 func (s radixIntKeySource) isComputed() bool {
@@ -660,32 +674,104 @@ func matchRadixExtractIntExpr(
 	colValid []bool,
 	colTypes []collections.ColumnStoreValueType,
 ) (radixIntKeySource, bool) {
-	if ce == nil || ce.kind != ExprFunc || ce.fn != fnExtract || len(ce.args) != 2 {
+	if ce == nil || ce.kind != ExprFunc {
 		return radixIntKeySource{}, false
 	}
-	if !isRadixIntOnlyExtractField(ce.extractField) {
+	var (
+		field extractFieldKind
+		arg   *CompiledExpr
+	)
+	switch ce.fn {
+	case fnExtract:
+		if len(ce.args) != 2 || !isRadixIntOnlyExtractField(ce.extractField) {
+			return radixIntKeySource{}, false
+		}
+		field = ce.extractField
+		arg = ce.args[1]
+	case fnToHour:
+		if len(ce.args) != 1 {
+			return radixIntKeySource{}, false
+		}
+		field = extractFieldHour
+		arg = ce.args[0]
+	default:
 		return radixIntKeySource{}, false
 	}
-	arg := ce.args[1]
-	if arg == nil || arg.kind != ExprFieldRef || arg.slotIdx < 0 || arg.slotIdx >= nCols || len(arg.subPath) != 0 || !colValid[arg.slotIdx] {
+	if arg == nil {
 		return radixIntKeySource{}, false
 	}
-	vt := colTypes[arg.slotIdx]
-	if vt == collections.ColumnStoreValueString {
-		return radixIntKeySource{
-			colSlot:      arg.slotIdx,
-			isExtract:    true,
-			extractField: ce.extractField,
-			isStrExtract: true,
-		}, true
+	if arg.kind == ExprFieldRef && arg.slotIdx >= 0 && arg.slotIdx < nCols && len(arg.subPath) == 0 && colValid[arg.slotIdx] {
+		if ce.fn != fnExtract {
+			return radixIntKeySource{}, false
+		}
+		vt := colTypes[arg.slotIdx]
+		if vt == collections.ColumnStoreValueString {
+			return radixIntKeySource{
+				colSlot:      arg.slotIdx,
+				isExtract:    true,
+				extractField: field,
+				isStrExtract: true,
+			}, true
+		}
+		if isRadixIntColumnType(vt) {
+			return radixIntKeySource{
+				colSlot:      arg.slotIdx,
+				isExtract:    true,
+				extractField: field,
+				isStrExtract: false,
+			}, true
+		}
+		return radixIntKeySource{}, false
 	}
-	if isRadixIntColumnType(vt) {
-		return radixIntKeySource{
-			colSlot:      arg.slotIdx,
-			isExtract:    true,
-			extractField: ce.extractField,
-			isStrExtract: false,
-		}, true
+	// Unwrap TO_TIMESTAMP(DIV(col, 1000000)) (and INTDIV(col, 1000000), which
+	// shares fnDiv). Do NOT unwrap float `/` because float division rounds
+	// differently at xx:59:59.999999 boundaries. Exclude ColumnStoreValueUint64
+	// because values > math.MaxInt64 wrap in ProjectedColumnInt64.
+	if arg.kind == ExprFunc && arg.fn == fnToTimestamp && len(arg.args) == 1 {
+		inner := arg.args[0]
+		if inner != nil && inner.kind == ExprFunc && inner.fn == fnDiv && len(inner.args) == 2 {
+			colExpr := inner.args[0]
+			divExpr := inner.args[1]
+			if colExpr != nil && colExpr.kind == ExprFieldRef &&
+				colExpr.slotIdx >= 0 && colExpr.slotIdx < nCols &&
+				len(colExpr.subPath) == 0 && colValid[colExpr.slotIdx] &&
+				divExpr != nil && divExpr.kind == ExprLiteral &&
+				((divExpr.lit.Kind == KindInt64 && divExpr.lit.I64 == 1_000_000) ||
+					(divExpr.lit.Kind == KindUint64 && divExpr.lit.U64 == 1_000_000)) {
+				vt := colTypes[colExpr.slotIdx]
+				if isRadixIntColumnType(vt) && vt != collections.ColumnStoreValueUint64 {
+					return radixIntKeySource{
+						colSlot:          colExpr.slotIdx,
+						isExtract:        true,
+						extractField:     field,
+						extractTransform: radixExtractIntDiv1e6PGTS,
+						isStrExtract:     false,
+					}, true
+				}
+			}
+		}
+		return radixIntKeySource{}, false
+	}
+	// Unwrap fromUnixTimestamp64Micro(col) for EXTRACT(field FROM ...) and
+	// toHour(fromUnixTimestamp64Micro(col)). Exclude extractFieldMicroseconds
+	// (sub-second microseconds depend on the remainder) and ColumnStoreValueUint64
+	// (scalarValueAsInt64 returns NULL for uint64 > math.MaxInt64).
+	if arg.kind == ExprFunc && arg.fn == fnFromUnixTimestamp64Micro && len(arg.args) == 1 && field != extractFieldMicroseconds {
+		colExpr := arg.args[0]
+		if colExpr != nil && colExpr.kind == ExprFieldRef &&
+			colExpr.slotIdx >= 0 && colExpr.slotIdx < nCols &&
+			len(colExpr.subPath) == 0 && colValid[colExpr.slotIdx] {
+			vt := colTypes[colExpr.slotIdx]
+			if isRadixIntColumnType(vt) && vt != collections.ColumnStoreValueUint64 {
+				return radixIntKeySource{
+					colSlot:          colExpr.slotIdx,
+					isExtract:        true,
+					extractField:     field,
+					extractTransform: radixExtractIntUnixMicro,
+					isStrExtract:     false,
+				}, true
+			}
+		}
 	}
 	return radixIntKeySource{}, false
 }
@@ -1326,6 +1412,40 @@ func evalRadixExtractInt64(field extractFieldKind, sec int64) (int64, bool) {
 		return evalRadixFastInt64Extract(field, sec), false
 	}
 	return evalRadixExtractInt64Slow(field, sec)
+}
+
+func evalRadixExtractInt64Transformed(
+	field extractFieldKind,
+	transform radixExtractIntTransform,
+	raw int64,
+) (val int64, isNull bool, fallback bool) {
+	switch transform {
+	case radixExtractIntDirect:
+		v, n := evalRadixExtractInt64(field, raw)
+		return v, n, false
+	case radixExtractIntDiv1e6PGTS:
+		// Go integer division truncates toward zero, matching SQL DIV(raw, 1000000)
+		// across all int64 values including negative timestamps (e.g. -500_000 -> 0 -> hour 0).
+		sec := raw / 1_000_000
+		if sec < radixDateTruncMinUnix || sec > radixDateTruncMaxUnix {
+			// Fall back to exact interpreter for extended-year timestamps or
+			// PostgreSQL to_timestamp out-of-range errors.
+			return 0, false, true
+		}
+		v, n := evalRadixExtractInt64(field, sec)
+		return v, n, false
+	case radixExtractIntUnixMicro:
+		// fromUnixTimestamp64Micro uses time.UnixMicro(raw).UTC(), which floors
+		// negative sub-second timestamps toward -infinity (e.g. -500_000 -> -1s -> hour 23).
+		sec := raw / 1_000_000
+		if raw < 0 && raw%1_000_000 != 0 {
+			sec--
+		}
+		v, n := evalRadixExtractInt64(field, sec)
+		return v, n, false
+	default:
+		return 0, false, true
+	}
 }
 
 const (
@@ -20955,28 +21075,29 @@ func stringColReady(c *collections.ProjectedColumnSlice, n int) bool {
 }
 
 type radixHoistedIntKey struct {
-	int64s         []int64
-	valid          []bool
-	missing        []bool
-	dictCodes      []int64
-	dictCodesU32   []uint32
-	lutVals        []int64
-	lutNulls       []uint8
-	dictBytes      [][]byte
-	dictArena      []byte
-	dictOffsets    []uint32
-	dict           []string
-	strings        []string
-	extractField   extractFieldKind
-	dateTruncUnit  dateTruncUnit
-	strKind        uint8 // 0 = DictBytes, 1 = FlatDict, 2 = Dict, 3 = Strings
-	hasNull        bool
-	isExtract      bool
-	isDateTrunc    bool
-	hasLUT         bool
-	isStrExtract   bool
-	isStrDateTrunc bool
-	fallback       bool
+	int64s           []int64
+	valid            []bool
+	missing          []bool
+	dictCodes        []int64
+	dictCodesU32     []uint32
+	lutVals          []int64
+	lutNulls         []uint8
+	dictBytes        [][]byte
+	dictArena        []byte
+	dictOffsets      []uint32
+	dict             []string
+	strings          []string
+	extractField     extractFieldKind
+	extractTransform radixExtractIntTransform
+	dateTruncUnit    dateTruncUnit
+	strKind          uint8 // 0 = DictBytes, 1 = FlatDict, 2 = Dict, 3 = Strings
+	hasNull          bool
+	isExtract        bool
+	isDateTrunc      bool
+	hasLUT           bool
+	isStrExtract     bool
+	isStrDateTrunc   bool
+	fallback         bool
 }
 
 func hoistRadixIntKey(
@@ -20995,27 +21116,28 @@ func hoistRadixIntKey(
 		strKind = 2
 	}
 	return radixHoistedIntKey{
-		int64s:         c.Int64s,
-		valid:          c.Valid,
-		missing:        c.Missing,
-		dictCodes:      c.DictCodes,
-		dictCodesU32:   c.DictCodesU32,
-		lutVals:        lutVals,
-		lutNulls:       lutNulls,
-		dictBytes:      c.DictBytes,
-		dictArena:      c.DictArena,
-		dictOffsets:    c.DictOffsets,
-		dict:           c.Dict,
-		strings:        c.Strings,
-		extractField:   src.extractField,
-		dateTruncUnit:  src.dateTruncUnit,
-		strKind:        strKind,
-		hasNull:        c.Valid != nil || c.Missing != nil,
-		isExtract:      src.isExtract,
-		isDateTrunc:    src.isDateTrunc,
-		hasLUT:         hasLUT,
-		isStrExtract:   src.isStrExtract,
-		isStrDateTrunc: src.isStrDateTrunc,
+		int64s:           c.Int64s,
+		valid:            c.Valid,
+		missing:          c.Missing,
+		dictCodes:        c.DictCodes,
+		dictCodesU32:     c.DictCodesU32,
+		lutVals:          lutVals,
+		lutNulls:         lutNulls,
+		dictBytes:        c.DictBytes,
+		dictArena:        c.DictArena,
+		dictOffsets:      c.DictOffsets,
+		dict:             c.Dict,
+		strings:          c.Strings,
+		extractField:     src.extractField,
+		extractTransform: src.extractTransform,
+		dateTruncUnit:    src.dateTruncUnit,
+		strKind:          strKind,
+		hasNull:          c.Valid != nil || c.Missing != nil,
+		isExtract:        src.isExtract,
+		isDateTrunc:      src.isDateTrunc,
+		hasLUT:           hasLUT,
+		isStrExtract:     src.isStrExtract,
+		isStrDateTrunc:   src.isStrDateTrunc,
 	}
 }
 
@@ -21115,7 +21237,12 @@ func (k *radixHoistedIntKey) readSlow(r int) (int64, bool) {
 		}
 		return evalRadixExtractBytes(k.extractField, b)
 	}
-	return evalRadixExtractInt64(k.extractField, k.int64s[r])
+	v, isNull, fb := evalRadixExtractInt64Transformed(k.extractField, k.extractTransform, k.int64s[r])
+	if fb {
+		k.fallback = true
+		return 0, true
+	}
+	return v, isNull
 }
 
 type radixHoistedStrKey struct {
@@ -23321,7 +23448,7 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		}
 	}
 	if plan.shape == radixShapeInt64Int64String && plan.countStarOnly && !plan.intKeys[0].isComputed() &&
-		(!plan.intKeys[1].isComputed() || hasExtLUT[1] || (plan.intKeys[1].isExtract && !plan.intKeys[1].isStrExtract && isRadixFastInt64ExtractField(plan.intKeys[1].extractField))) &&
+		(!plan.intKeys[1].isComputed() || hasExtLUT[1] || (plan.intKeys[1].isExtract && !plan.intKeys[1].isStrExtract && plan.intKeys[1].extractTransform == radixExtractIntDirect && isRadixFastInt64ExtractField(plan.intKeys[1].extractField))) &&
 		batch.Visible == nil && !strNullable {
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		c1 := &batch.Columns[plan.intKeys[1].colSlot]
@@ -26335,7 +26462,7 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 
 	// Fast dense path for (Int64, Int64/LUT-Extract/Int64-Extract, DictBytes/FlatDict String) + COUNT(*) (e.g. Q18).
 	if batch.Visible == nil && plan.shape == radixShapeInt64Int64String && plan.countStarOnly &&
-		!plan.intKeys[0].isComputed() && (!plan.intKeys[1].isComputed() || hasExtLUT[1] || (plan.intKeys[1].isExtract && !plan.intKeys[1].isStrExtract && isRadixFastInt64ExtractField(plan.intKeys[1].extractField))) {
+		!plan.intKeys[0].isComputed() && (!plan.intKeys[1].isComputed() || hasExtLUT[1] || (plan.intKeys[1].isExtract && !plan.intKeys[1].isStrExtract && plan.intKeys[1].extractTransform == radixExtractIntDirect && isRadixFastInt64ExtractField(plan.intKeys[1].extractField))) {
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		c1 := &batch.Columns[plan.intKeys[1].colSlot]
 		sc := &batch.Columns[plan.strKeySlot]

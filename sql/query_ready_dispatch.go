@@ -2462,7 +2462,11 @@ func executeQueryReadySQLPlan(
 		if ctx.Err() != nil {
 			return qrdExecResult{}, true, ctx.Err()
 		}
-		// Fall through to pure QueryReady scan if metadata shortcut failed.
+		// Fall through to pure QueryReady scan if metadata shortcut failed,
+		// unless doing so would trigger an unwanted cold QRBG build.
+	}
+	if qrdShouldSkipColdQRBGWithoutAggMeta(schema, col, colHandle) {
+		return qrdExecResult{}, false, nil
 	}
 
 	// 2. Parallel QueryReadyColumnPreparedGeneration cached on Connector handle.
@@ -2839,25 +2843,62 @@ func tryStreamQueryReadySQL(
 	return plan.outCols, true, nil
 }
 
+const (
+	// qrdColdWideColumnThreshold skips synchronous on-the-fly QRBG builds on
+	// wide tables (>=12 declared columns, e.g. ClickBench hits) regardless of
+	// row count.
+	qrdColdWideColumnThreshold = 12
+	// qrdColdNarrowMaxRows caps synchronous on-the-fly QRBG builds on cold
+	// narrow (<12-col) typed_column_part / column_shredded tables (e.g. 5-col
+	// JSONBench bluesky). Tables above this row count stream directly through
+	// parallel typed_column_part scans when no prepared QRBG exists, avoiding
+	// full-DB QRBG construction inside timed cold queries while preserving
+	// existing tiny-fixture unit tests (<=288 rows) and explicitly prepared
+	// collections.
+	qrdColdNarrowMaxRows = 1024
+)
+
+// qrdShouldSkipColdWideQRBG reports whether a cold analytical SQL query should
+// skip synchronous on-the-fly QRBG construction and delegate to parallel
+// typed_column_part scans. Despite its legacy name (referenced by
+// sql/explain_columnar.go), it skips cold QRBG builds on both wide (>=12-col)
+// tables and non-trivial narrow (<12-col) typed_column_part tables whenever no
+// prepared QueryReady generation exists and no aggregate metadata shortcut
+// applies.
 func qrdShouldSkipColdWideQRBG(
 	plan *queryReadySQLPlan,
 	schema qrdCollectionSchema,
 	col *collections.Collection,
 	colHandle *cachedCollectionHandle,
 ) bool {
-	if schema.columnCount < 12 {
-		return false
-	}
 	if plan != nil && plan.aggMetaMode == aggMetaAuto && plan.matchedAggMeta != "" && !schema.hasMutations {
 		return false
 	}
+	return qrdShouldSkipColdQRBGWithoutAggMeta(schema, col, colHandle)
+}
+
+func qrdShouldSkipColdQRBGWithoutAggMeta(
+	schema qrdCollectionSchema,
+	col *collections.Collection,
+	colHandle *cachedCollectionHandle,
+) bool {
 	if col.HasPreparedQueryReadyColumnGeneration() {
 		return false
 	}
 	if colHandle != nil && colHandle.hasPreparedQRBG() {
 		return false
 	}
-	return true
+	if schema.columnCount >= qrdColdWideColumnThreshold {
+		return true
+	}
+	if !schema.hasColumnShredded || col == nil {
+		return false
+	}
+	rows, err := col.ColumnManifestRowUpperBound(context.Background())
+	if err != nil {
+		return false
+	}
+	return rows > qrdColdNarrowMaxRows
 }
 
 func (h *cachedCollectionHandle) hasPreparedQRBG() bool {

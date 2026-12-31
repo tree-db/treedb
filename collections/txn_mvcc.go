@@ -9135,6 +9135,29 @@ func (tx *Transaction) RowLockInfo(collectionName string, id []byte) (RowLockMod
 	return mode, ok
 }
 
+// HasAnyExclusiveRowLock reports whether tx holds an exclusive row lock
+// (RowLockModeUpdate or RowLockModeNoKeyUpdate) on any non-empty id in
+// collectionName under a single tx.mu acquisition.
+func (tx *Transaction) HasAnyExclusiveRowLock(collectionName string, ids [][]byte) bool {
+	if tx == nil || len(ids) == 0 {
+		return false
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if len(tx.rowLocks) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		if len(id) == 0 {
+			continue
+		}
+		if mode, ok := tx.rowLocks[txnKeyID{collection: collectionName, docID: unsafeStringFromBytes(id)}]; ok && (mode == RowLockModeUpdate || mode == RowLockModeNoKeyUpdate) {
+			return true
+		}
+	}
+	return false
+}
+
 // RowLockBatchEntry records the prior lock state and acquisition outcome for a
 // single key processed by LockKeysForReadCommittedRefreshBatch, and can be
 // passed to RestoreRowLockBatch to restore or release locks in a batch.
@@ -13291,8 +13314,6 @@ func (p *txnNativeCommitPrep) resetHookState() {
 		p.hookReservedKeys = nil
 		if cap(rk) >= txnKeyIDSlicePoolMinCap && cap(rk) <= txnKeyIDSlicePoolMaxCap {
 			globalTxnKeyIDSlicePool.put(rk)
-		} else {
-			clear(rk)
 		}
 	}
 	if p.hookRebaseKeys != nil {
@@ -13300,40 +13321,38 @@ func (p *txnNativeCommitPrep) resetHookState() {
 		p.hookRebaseKeys = nil
 		if cap(rk) >= txnKeyIDSlicePoolMinCap && cap(rk) <= txnKeyIDSlicePoolMaxCap {
 			globalTxnKeyIDSlicePool.put(rk)
-		} else {
-			clear(rk)
 		}
 	}
 	clear(p.hookReservedCols)
 	p.hookReservedCols = nil
-	clear(p.hookShardOpsRaw)
 	if cap(p.hookShardOpsRaw) > txnNativeCommitPrepPoolMaxCap {
 		p.hookShardOpsRaw = nil
 	} else {
+		clear(p.hookShardOpsRaw)
 		p.hookShardOpsRaw = p.hookShardOpsRaw[:0]
 	}
-	clear(p.hookShardOps)
 	if cap(p.hookShardOps) > txnNativeCommitPrepPoolMaxCap {
 		p.hookShardOps = nil
 	} else {
+		clear(p.hookShardOps)
 		p.hookShardOps = p.hookShardOps[:0]
 	}
 	p.hookMergedIDs = resetPooledByteSlices(p.hookMergedIDs, txnNativeCommitPrepPoolMaxCap)
 	p.hookMergedDocs = resetPooledByteSlices(p.hookMergedDocs, txnNativeCommitPrepPoolMaxCap)
 	if p.pendingLiveItems != nil {
-		clear(p.pendingLiveItems[:cap(p.pendingLiveItems)])
 		if cap(p.pendingLiveItems) > txnNativeCommitPrepPoolMaxCap {
 			p.pendingLiveItems = nil
 		} else {
+			clear(p.pendingLiveItems[:cap(p.pendingLiveItems)])
 			p.pendingLiveItems = p.pendingLiveItems[:0]
 		}
 	}
 	p.pendingLiveIDs = resetPooledByteSlices(p.pendingLiveIDs, txnNativeCommitPrepPoolMaxCap)
 	if p.hookWaveRebase != nil {
-		clear(p.hookWaveRebase)
 		if cap(p.hookWaveRebase) > txnNativeCommitPrepPoolMaxCap {
 			p.hookWaveRebase = nil
 		} else {
+			clear(p.hookWaveRebase)
 			p.hookWaveRebase = p.hookWaveRebase[:0]
 		}
 	}

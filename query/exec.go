@@ -157,20 +157,29 @@ func (cp *CompiledPlan) executeUnchecked(ctx context.Context) (*QueryResult, err
 // --- Route 1: Column Sidecar / Typed Storage Analytical Query ---
 
 func (cp *CompiledPlan) execColumnSidecar(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
-	if len(cp.columnarFields) > 0 && !cp.col.HasPreparedQueryReadyColumnGeneration() && cp.columnReq.AggregateMetadataName == "" &&
-		(cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCount ||
-			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCountDistinct ||
-			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCountAndDistinct ||
-			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupHourCount ||
-			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupMinInt64 ||
-			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupMaxInt64 ||
-			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupSumInt64 ||
-			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupInt64Span) {
-		// Avoid triggering an unrequested multi-second on-the-fly QRBG build
-		// on cold grouped analytical queries (both wide ClickBench tables and
-		// narrow typed-column tables like JSONBench bluesky, including nullable
-		// group keys); delegate directly to parallel typed_column_part scans.
-		return cp.execColumnarScan(ctx, stats)
+	if len(cp.columnarFields) > 0 && !cp.col.HasPreparedQueryReadyColumnGeneration() && cp.columnReq.AggregateMetadataName == "" {
+		delegate := false
+		switch cp.columnReq.Kind {
+		case collections.ColumnPhysicalQueryGroupCount,
+			collections.ColumnPhysicalQueryGroupCountDistinct,
+			collections.ColumnPhysicalQueryGroupCountAndDistinct,
+			collections.ColumnPhysicalQueryGroupHourCount,
+			collections.ColumnPhysicalQueryGroupMinInt64,
+			collections.ColumnPhysicalQueryGroupMaxInt64,
+			collections.ColumnPhysicalQueryGroupInt64Span:
+			delegate = true
+		case collections.ColumnPhysicalQueryGroupSumInt64:
+			if rows, err := cp.col.ColumnManifestRowUpperBound(ctx); err == nil && rows > 1024 {
+				delegate = true
+			}
+		}
+		if delegate {
+			// Avoid triggering an unrequested multi-second on-the-fly QRBG build
+			// on cold grouped analytical queries (both wide ClickBench tables and
+			// narrow typed-column tables like JSONBench bluesky, including nullable
+			// group keys); delegate directly to parallel typed_column_part scans.
+			return cp.execColumnarScan(ctx, stats)
+		}
 	}
 	res, err := cp.col.RunColumnAnalyticalQuery(ctx, *cp.columnReq)
 	if err != nil {

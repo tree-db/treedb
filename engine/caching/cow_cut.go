@@ -549,6 +549,8 @@ type cowCache struct {
 	semanticWaitersAtomic                                                                          atomic.Int32
 	nativePressureMu                                                                               sync.Mutex // only before a native producer captures its opening
 	nativePressureState                                                                            cowNativePressureState
+	genRolloverInFlight                                                                            atomic.Bool
+	nativeWaveScratch                                                                              atomic.Pointer[nativeWaveScratch]
 	nativeProjectedRefusals                                                                        atomic.Uint64
 	nativeProjectedReliefNs                                                                        atomic.Uint64
 	reservationDrainFloor                                                                          atomic.Uint64
@@ -1621,6 +1623,7 @@ func (c *cowCache) closeWithBudget(closeBudget bool) error {
 	old := c.cut
 	c.cut = nil
 	c.liveCut.Store(nil)
+	c.nativeWaveScratch.Store(nil)
 	last := old.refs.Add(-1) == 0
 	c.cutMu.Unlock()
 	// FIFO/index cleanup and admission release are finite but stay outside

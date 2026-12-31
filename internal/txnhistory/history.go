@@ -3257,7 +3257,7 @@ func dedupSortedPointEffects(dst, sorted []effect) []effect {
 	return out
 }
 
-const maxEffectMergeBufRetainCap = 8192
+const maxEffectMergeBufRetainCap = 24576
 
 // mergeSortedPointEffectRuns merges 2..32 maximal non-decreasing runs in dst
 // using bottom-up pairwise merge and returns dst[:outLen] deduplicated.

@@ -198,14 +198,14 @@ func TestHistoryPrepareEffects_NaturalRunMergeEquivalence(t *testing.T) {
 }
 
 func TestHistoryPrepareEffects_MergeBufZeroArenaPinAndCap(t *testing.T) {
-	j, err := New(16384, 128<<20, nil)
+	j, err := New(32768, 128<<20, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer j.Close()
 
-	// Oversized input (> maxEffectMergeBufRetainCap = 8192) must not be retained.
-	large := makeMultiRunEffects(4, 2500, 2, false)
+	// Oversized input (> maxEffectMergeBufRetainCap) must not be retained.
+	large := makeMultiRunEffects(4, maxEffectMergeBufRetainCap/4+500, 2, false)
 	assertPrepareEffectsMatchesRef(t, j, large, false)
 	if j.mergeBuf != nil {
 		t.Fatalf("oversized mergeBuf retained: cap=%d", cap(j.mergeBuf))

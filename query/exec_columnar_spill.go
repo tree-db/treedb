@@ -35,6 +35,59 @@ const (
 	radixUnboundedZeroCopyMaxBudgetBytes = int64(2) << 30 // 2 GiB safety ceiling when maxMem == 0
 )
 
+var (
+	radixPartsPool64   sync.Pool // *[]radixPartition (cap == 64)
+	radixPartsPool128  sync.Pool // *[]radixPartition (cap == 128)
+	radixPartsPool256  sync.Pool // *[]radixPartition (cap == 256)
+	radixPartsPool512  sync.Pool // *[]radixPartition (cap == 512)
+	radixPartsPool1024 sync.Pool // *[]radixPartition (cap == 1024)
+)
+
+func radixPartsPoolForCap(n int) *sync.Pool {
+	switch n {
+	case 64:
+		return &radixPartsPool64
+	case 128:
+		return &radixPartsPool128
+	case 256:
+		return &radixPartsPool256
+	case 512:
+		return &radixPartsPool512
+	case 1024:
+		return &radixPartsPool1024
+	default:
+		return nil
+	}
+}
+
+func acquireRadixPartitions(numParts int) ([]radixPartition, bool) {
+	if pool := radixPartsPoolForCap(numParts); pool != nil {
+		if v := pool.Get(); v != nil {
+			parts := *v.(*[]radixPartition)
+			if len(parts) == numParts && cap(parts) == numParts {
+				return parts, true
+			}
+		}
+		return make([]radixPartition, numParts), true
+	}
+	return make([]radixPartition, numParts), false
+}
+
+func releaseRadixPartitions(parts []radixPartition) {
+	if len(parts) == 0 {
+		return
+	}
+	pool := radixPartsPoolForCap(cap(parts))
+	if pool == nil {
+		return
+	}
+	parts = parts[:cap(parts)]
+	// Clear every element cleanly (zeroes all pointer fields, mutexes, atomics,
+	// counters, and inline chunk headers) before returning to the pool.
+	clear(parts)
+	pool.Put(&parts)
+}
+
 // radixSpillTestHooks provides optional deterministic test instrumentation
 // (only mutated by single-threaded unit tests in exec_columnar_radix_groupby_test.go).
 // radixSpillReadBudgetDeniedError distinguishes a spill-read memory reservation
@@ -168,6 +221,7 @@ const radixPhase1FastBudgetMinCap = 32 << 20 // 32 MiB minimum effective cap to 
 type radixSpillStore struct {
 	numParts            int
 	parts               []radixPartition
+	partsPooled         bool
 	maxMemBytes         int64
 	spillTrigger        int64
 	spillWriterBufBytes int
@@ -436,9 +490,11 @@ func newRadixSpillStore(numParts int, maxMemBytes int64, parentDir string) *radi
 			readerBuf = max(rCap, 4096)
 		}
 	}
+	parts, partsPooled := acquireRadixPartitions(numParts)
 	return &radixSpillStore{
 		numParts:            numParts,
-		parts:               make([]radixPartition, numParts),
+		parts:               parts,
+		partsPooled:         partsPooled,
 		maxMemBytes:         maxMemBytes,
 		spillTrigger:        trigger,
 		spillWriterBufBytes: writerBuf,
@@ -1777,5 +1833,11 @@ func (s *radixSpillStore) Close() {
 	s.spillMu.Unlock()
 	if dir != "" {
 		_ = os.RemoveAll(dir)
+	}
+	if s.partsPooled && s.parts != nil {
+		parts := s.parts
+		s.parts = nil
+		s.partsPooled = false
+		releaseRadixPartitions(parts)
 	}
 }

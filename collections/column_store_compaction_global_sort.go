@@ -13112,7 +13112,12 @@ func estimateGlobalSortTypedPartBufferBytes(partBuf *globalSortTypedPartBuffer) 
 	if partBuf == nil {
 		return 0
 	}
-	total := int64(cap(partBuf.primaryIDs))*8 + int64(cap(partBuf.rowByPrimaryID))*8
+	total := int64(cap(partBuf.primaryIDs))*8 +
+		int64(cap(partBuf.rowByPrimaryID))*8 +
+		int64(cap(partBuf.retainedLocators))*8
+	if locScan, ok := partBuf.scanDst[typedColumnAdapterRetainedLocatorColumn]; ok {
+		total += int64(cap(locScan)) * 8
+	}
 	for i := range partBuf.columns {
 		c := &partBuf.columns[i]
 		total += int64(cap(c.i64)) * 8

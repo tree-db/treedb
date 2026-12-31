@@ -15,6 +15,7 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -142,6 +143,7 @@ type semanticStreamRetainedBlockReader struct {
 	maxBytes    int64
 	cachedBytes int64
 	blocks      map[uint64][]byte
+	leases      map[uint64]*memtable.COWExternalLease
 	order       []uint64
 }
 
@@ -197,8 +199,39 @@ func newNativeSemanticStreamRetainedBlockReader(read *NativeJSONRead, maxBlocks 
 		maxBlocks:       maxBlocks,
 		maxBytes:        defaultOmitPKRetainedBlockCacheMaxBytes,
 		blocks:          make(map[uint64][]byte, min(maxBlocks, 16)),
+		leases:          make(map[uint64]*memtable.COWExternalLease, min(maxBlocks, 16)),
 		order:           make([]uint64, 0, min(maxBlocks, 16)),
 	}, nil
+}
+
+func (r *semanticStreamRetainedBlockReader) nativeAllocator() backenddb.NativeSemanticAllocator {
+	if r == nil || !r.hasNativeDomain || r.nativeRead == nil || r.nativeRead.capture == nil {
+		return nil
+	}
+	return r.nativeRead.capture.NativeAllocator()
+}
+
+func (r *semanticStreamRetainedBlockReader) evictOldest() bool {
+	if len(r.order) == 0 {
+		return false
+	}
+	evict := r.order[0]
+	copy(r.order, r.order[1:])
+	r.order = r.order[:len(r.order)-1]
+	if evicted, ok := r.blocks[evict]; ok {
+		r.cachedBytes -= int64(cap(evicted))
+		delete(r.blocks, evict)
+	}
+	if lease, ok := r.leases[evict]; ok {
+		if lease != nil {
+			lease.Close()
+		}
+		delete(r.leases, evict)
+	}
+	if r.cachedBytes < 0 {
+		r.cachedBytes = 0
+	}
+	return true
 }
 
 func (r *semanticStreamRetainedBlockReader) close() {
@@ -207,90 +240,184 @@ func (r *semanticStreamRetainedBlockReader) close() {
 	}
 	r.hasNativeDomain = false
 	r.nativeDomain = nativeDomainRead{}
+	for _, lease := range r.leases {
+		if lease != nil {
+			lease.Close()
+		}
+	}
+	clear(r.leases)
 	clear(r.blocks)
 	r.order = nil
 	r.cachedBytes = 0
 }
 
-func (r *semanticStreamRetainedBlockReader) rawBlock(blockID uint64) ([]byte, error) {
+func (r *semanticStreamRetainedBlockReader) rawBlock(blockID uint64) ([]byte, func(), error) {
 	if raw, ok := r.blocks[blockID]; ok {
-		return raw, nil
+		return raw, nil, nil
 	}
 	key := columnRetainedSemanticStreamV2BlockKey(blockID)
 	var stored []byte
 	if r.hasNativeDomain {
 		scratch, err := r.nativeRead.physicalScratch()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		entry, err := r.nativeDomain.getEntry(key[:], scratch, r.nativeRead.readLeaf)
 		if err != nil {
 			if errors.Is(err, tree.ErrKeyNotFound) {
-				return nil, fmt.Errorf("collections: semantic-stream-v1 retained block %d missing", blockID)
+				return nil, nil, fmt.Errorf("collections: semantic-stream-v1 retained block %d missing", blockID)
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		if entry.Flags&node.FlagTombstone != 0 {
-			return nil, fmt.Errorf("collections: semantic-stream-v1 retained block %d deleted", blockID)
+			return nil, nil, fmt.Errorf("collections: semantic-stream-v1 retained block %d deleted", blockID)
 		}
 		stored = entry.Value
 		if entry.Flags&node.FlagPointer != 0 {
 			var lease *memtable.COWExternalLease
 			val, err := r.nativeRead.readValue(entry.ValuePtr, func(n uint64) error {
-				if r.nativeRead.capture == nil || r.nativeRead.capture.NativeAllocator() == nil {
+				alloc := r.nativeAllocator()
+				if alloc == nil {
 					return nil
 				}
 				var admitErr error
-				lease, admitErr = r.nativeRead.capture.NativeAllocator().AdmitNativeBytes(n)
+				lease, admitErr = alloc.AdmitNativeBytes(n)
 				return admitErr
 			})
 			if lease != nil {
 				defer lease.Close()
 			}
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			stored = val
 		}
 	} else {
 		block, found, err := collectionGetAppendAtCatalogRoot(r.snap, r.catalog, r.streamRoot, key[:], nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !found {
-			return nil, fmt.Errorf("collections: semantic-stream-v1 retained block %d missing", blockID)
+			return nil, nil, fmt.Errorf("collections: semantic-stream-v1 retained block %d missing", blockID)
 		}
 		stored = block
 	}
+
+	var decodedLease *memtable.COWExternalLease
+	var decoderLease *memtable.COWExternalLease
+	defer func() {
+		if decoderLease != nil {
+			decoderLease.Close()
+		}
+		if decodedLease != nil {
+			decodedLease.Close()
+		}
+	}()
+
+	var expectedRawLen uint64
+	if alloc := r.nativeAllocator(); alloc != nil {
+		rawLen := uint64(len(stored))
+		magic, compressed := columnRetainedSemanticStreamV1CompressedBlockMagic(stored)
+		if compressed {
+			var err error
+			rawLen, _, err = readColumnRetainedSemanticStreamV1Uvarint(stored, len(magic), "compressed raw block length")
+			if err != nil {
+				return nil, nil, err
+			}
+			if rawLen == 0 || rawLen > maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes {
+				return nil, nil, backenddb.ErrNativeSemanticUnsupported
+			}
+		}
+		expectedRawLen = rawLen
+		// Evict stale cached blocks before admitting the replacement block so
+		// tight native budgets release evicted cache leases ahead of admission.
+		if r.maxBlocks > 0 && r.maxBytes > 0 && rawLen <= uint64(r.maxBytes) {
+			for len(r.order) > 0 && (len(r.order) >= r.maxBlocks || r.cachedBytes+int64(rawLen) > r.maxBytes) {
+				r.evictOldest()
+			}
+		}
+		var err error
+		decodedLease, err = alloc.AdmitNativeBytes(memtable.COWAllocationCharge(rawLen))
+		if err != nil {
+			return nil, nil, err
+		}
+		if compressed {
+			sizes, e := valuelog.COWDecoderRetentionSizes(0, rawLen, uint64(len(stored)), max(rawLen, 1<<20))
+			if e != nil {
+				return nil, nil, e
+			}
+			var decoderCharge uint64
+			for _, n := range []uint64{sizes.OwnerWrapper, sizes.DefinitionCopy, sizes.RawBacking, sizes.InputBacking, sizes.SequenceBacking, rawLen} {
+				if err = nativeTypedCheckedAdd(&decoderCharge, memtable.COWAllocationCharge(n)); err != nil {
+					return nil, nil, err
+				}
+			}
+			for i := 0; i < sizes.FixedAllocationCount; i++ {
+				if err = nativeTypedCheckedAdd(&decoderCharge, memtable.COWAllocationCharge(sizes.FixedAllocationBytes)); err != nil {
+					return nil, nil, err
+				}
+			}
+			decoderLease, err = alloc.AdmitNativeBytes(decoderCharge)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
 	raw, err := decodeColumnRetainedSemanticStreamV1StoredBlock(stored)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	// Ensure cached raw block owns its backing slice independent of reader/pointer scratch.
-	owned := bytes.Clone(raw)
+	if decodedLease != nil && uint64(len(raw)) > expectedRawLen {
+		return nil, nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	// Allocate an exact-capacity owned slice independent of reader/pointer scratch
+	// while decoderLease still covers raw, so cap(owned) == len(raw) matches
+	// decodedLease's native byte admission with zero unadmitted overlap.
+	owned := make([]byte, len(raw))
+	copy(owned, raw)
+	raw = nil
+	if decoderLease != nil {
+		decoderLease.Close()
+		decoderLease = nil
+	}
 	ownedBytes := int64(cap(owned))
 	if r.maxBlocks > 0 && r.maxBytes > 0 && ownedBytes <= r.maxBytes {
 		if prev, exists := r.blocks[blockID]; exists {
 			r.cachedBytes -= int64(cap(prev))
+			if prevLease, ok := r.leases[blockID]; ok {
+				if prevLease != nil {
+					prevLease.Close()
+				}
+				delete(r.leases, blockID)
+			}
 		} else {
 			r.order = append(r.order, blockID)
 		}
 		r.blocks[blockID] = owned
+		if decodedLease != nil {
+			if r.leases == nil {
+				r.leases = make(map[uint64]*memtable.COWExternalLease, min(r.maxBlocks, 16))
+			}
+			r.leases[blockID] = decodedLease
+			decodedLease = nil
+		}
 		r.cachedBytes += ownedBytes
 		for len(r.order) > 0 && (len(r.order) > r.maxBlocks || r.cachedBytes > r.maxBytes) {
-			evict := r.order[0]
-			copy(r.order, r.order[1:])
-			r.order = r.order[:len(r.order)-1]
-			if evicted, ok := r.blocks[evict]; ok {
-				r.cachedBytes -= int64(cap(evicted))
-				delete(r.blocks, evict)
-			}
+			r.evictOldest()
 		}
 		if r.cachedBytes < 0 {
 			r.cachedBytes = 0
 		}
+		return owned, nil, nil
 	}
-	return owned, nil
+	var release func()
+	if decodedLease != nil {
+		l := decodedLease
+		decodedLease = nil
+		release = l.Close
+	}
+	return owned, release, nil
 }
 
 func (r *semanticStreamRetainedBlockReader) decodeRowObject(packed uint64) (map[string]any, error) {
@@ -301,9 +428,12 @@ func (r *semanticStreamRetainedBlockReader) decodeRowObject(packed uint64) (map[
 	if err != nil {
 		return nil, err
 	}
-	raw, err := r.rawBlock(blockID)
+	raw, release, err := r.rawBlock(blockID)
 	if err != nil {
 		return nil, err
+	}
+	if release != nil {
+		defer release()
 	}
 	return decodeColumnRetainedSemanticStreamV1BlockRowObject(raw, row)
 }
@@ -1195,19 +1325,29 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelOnSnapshot(
 					return BorrowedDocumentRecord{ID: id, Document: doc}, true, nil
 				}
 				if wErr := workerFn(workerID, next); wErr != nil {
-					cancel()
 					errCh <- wErr
+					cancel()
 				}
 			}(w, startRow, endRow)
 		}
 		wg.Wait()
 		close(errCh)
+		var firstCancelErr error
 		for wErr := range errCh {
-			if wErr != nil {
+			if wErr == nil {
+				continue
+			}
+			if !errors.Is(wErr, context.Canceled) {
 				return wErr
 			}
+			if firstCancelErr == nil {
+				firstCancelErr = wErr
+			}
 		}
-		return ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return firstCancelErr
 	}
 
 	if workers > len(gens) {
@@ -1233,15 +1373,15 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelOnSnapshot(
 			defer wg.Done()
 			readCache, rcErr := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
 			if rcErr != nil {
-				cancel()
 				errCh <- rcErr
+				cancel()
 				return
 			}
 			readCache.setCipherBound(cipher, cipherBound)
 			readCache.operationLocal = c.nativeOperationLocalReads
 			defer func() { _ = readCache.close() }()
 
-			blockReader := newSemanticStreamRetainedBlockReader(snap, catalog, defaultOmitPKRetainedBlockCacheBlocks)
+			blockReader := newSemanticStreamRetainedBlockReaderWithBudget(snap, catalog, defaultOmitPKRetainedBlockCacheBlocks, omitPKRetainedBlockCacheBudgetBytes(workers))
 			defer blockReader.close()
 
 			var decoded omitPKRetainedPartDecoded
@@ -1293,17 +1433,27 @@ func (c *Collection) scanOmitPKRetainedDocumentsParallelOnSnapshot(
 				}
 			}
 			if wErr := workerFn(workerID, next); wErr != nil {
-				cancel()
 				errCh <- wErr
+				cancel()
 			}
 		}(w, workerShards)
 	}
 	wg.Wait()
 	close(errCh)
+	var firstCancelErr error
 	for wErr := range errCh {
-		if wErr != nil {
+		if wErr == nil {
+			continue
+		}
+		if !errors.Is(wErr, context.Canceled) {
 			return wErr
 		}
+		if firstCancelErr == nil {
+			firstCancelErr = wErr
+		}
 	}
-	return ctx.Err()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return firstCancelErr
 }

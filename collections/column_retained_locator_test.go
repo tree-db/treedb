@@ -13,6 +13,7 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -994,6 +995,198 @@ func (b *compactSortBucket) colsSpec() []ColumnStoreColumn {
 		specs[i] = b.cols[i].spec
 	}
 	return specs
+}
+
+func TestOmitPKRetainedLocator_NativeBlockReaderAdmissionAndCompactionAccounting(t *testing.T) {
+	// 1. Verify GlobalSortMerge part-buffer byte estimator accounts for both
+	// retainedLocators and scanDst[typedColumnAdapterRetainedLocatorColumn].
+	const n = 128000
+	partBuf := &globalSortTypedPartBuffer{
+		retainedLocators: make([]uint64, 0, n),
+		scanDst: map[string][]int64{
+			typedColumnAdapterRetainedLocatorColumn: make([]int64, 0, n),
+		},
+	}
+	if got, want := estimateGlobalSortTypedPartBufferBytes(partBuf), int64(2*n*8); got != want {
+		t.Fatalf("estimateGlobalSortTypedPartBufferBytes=%d want %d", got, want)
+	}
+
+	// 2. Verify native semanticStreamRetainedBlockReader admits decoded block
+	// memory before decompression, holds leases across cache residency,
+	// releases leases on eviction and close, and fails closed on ErrCOWCapacity.
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	database, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	d, err := database.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name: "native_admit",
+		Options: CollectionOptions{
+			Engine:         EngineColumn,
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore:    blueskyGap1CColumnStoreConfig(true, ColumnRetainedPayloadNonColumn),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("native_admit")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids, docs, _ := makeBlueskyGap1CFixtureDocs(6)
+	// Insert two separate batches and flush after each so two distinct
+	// semantic-stream blocks (1 and 2) are materialized in the native domain.
+	if _, err := col.InsertBatch(ids[:3], docs[:3]); err != nil {
+		t.Fatalf("InsertBatch(1): %v", err)
+	}
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(1): %v", err)
+	}
+	if _, err := col.InsertBatch(ids[3:], docs[3:]); err != nil {
+		t.Fatalf("InsertBatch(2): %v", err)
+	}
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(2): %v", err)
+	}
+
+	read, err := col.nativeJSON.captureWithPrivateLeaseAndRLS(col.name, col.privateStagingLease, true)
+	if err != nil {
+		t.Fatalf("captureWithPrivateLeaseAndRLS: %v", err)
+	}
+	defer func() { _ = read.Close() }()
+
+	isoBudget, err := memtable.NewCOWBudget(memtable.DefaultCOWLimits())
+	if err != nil {
+		t.Fatalf("NewCOWBudget: %v", err)
+	}
+	defer isoBudget.Close()
+
+	countingAlloc := &w10_1_countingAllAllocator{budget: isoBudget}
+	origCapture := read.capture
+	read.capture = &w10_1_wrappedCapture{NativeSemanticCapture: origCapture, alloc: countingAlloc}
+	defer func() { read.capture = origCapture }()
+
+	if _, err := read.physicalScratch(); err != nil {
+		t.Fatalf("physicalScratch: %v", err)
+	}
+	baseStats := isoBudget.Stats()
+
+	reader, err := newNativeSemanticStreamRetainedBlockReader(read, 1)
+	if err != nil {
+		t.Fatalf("newNativeSemanticStreamRetainedBlockReader: %v", err)
+	}
+
+	loc1, err := packSemanticStreamV2Locator(1, 0)
+	if err != nil {
+		t.Fatalf("pack(1,0): %v", err)
+	}
+	loc2, err := packSemanticStreamV2Locator(2, 0)
+	if err != nil {
+		t.Fatalf("pack(2,0): %v", err)
+	}
+
+	if _, err := reader.decodeRowObject(loc1); err != nil {
+		t.Fatalf("decodeRowObject(block 1): %v", err)
+	}
+	if countingAlloc.admitCalls.Load() == 0 {
+		t.Fatal("expected native allocator admission during block 1 decode")
+	}
+	stAfterBlock1 := isoBudget.Stats()
+	if stAfterBlock1.ExternalLeases-baseStats.ExternalLeases != 1 || stAfterBlock1.ExternalBytes <= baseStats.ExternalBytes {
+		t.Fatalf("expected +1 retained cache lease after block 1, base=%+v after=%+v", baseStats, stAfterBlock1)
+	}
+
+	// Block 2 must evict block 1 (maxBlocks=1) and release its lease before/after caching block 2.
+	if _, err := reader.decodeRowObject(loc2); err != nil {
+		t.Fatalf("decodeRowObject(block 2): %v", err)
+	}
+	stAfterBlock2 := isoBudget.Stats()
+	if stAfterBlock2.ExternalLeases-baseStats.ExternalLeases != 1 || stAfterBlock2.ExternalBytes <= baseStats.ExternalBytes {
+		t.Fatalf("expected +1 retained cache lease after evicting block 1 for block 2, base=%+v after=%+v", baseStats, stAfterBlock2)
+	}
+
+	// Fail closed when native admission fails on next cache miss (block 1 was evicted).
+	countingAlloc.failNextAdmit.Store(true)
+	if _, err := reader.decodeRowObject(loc1); !errors.Is(err, memtable.ErrCOWCapacity) {
+		t.Fatalf("decodeRowObject(block 1, injected ErrCOWCapacity) err=%v want ErrCOWCapacity", err)
+	}
+
+	// Closing reader must release every remaining cached lease cleanly.
+	reader.close()
+	stAfterClose := isoBudget.Stats()
+	if stAfterClose.ExternalLeases != baseStats.ExternalLeases || stAfterClose.ExternalBytes != baseStats.ExternalBytes {
+		t.Fatalf("expected cache leases released on reader.close(), base=%+v after=%+v", baseStats, stAfterClose)
+	}
+	if err := read.Close(); err != nil {
+		t.Fatalf("read.Close: %v", err)
+	}
+	read.capture = origCapture
+	w10_1_assertBudgetZero(t, "after reader.close and read.Close", isoBudget)
+}
+
+func TestOmitPKRetainedLocator_ParallelWorkerErrorPreserved(t *testing.T) {
+	d := openGap1CTestDB(t, t.TempDir(), true)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	_, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "par_err_preserve",
+		Options: CollectionOptions{
+			Engine:         EngineColumn,
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore:    blueskyGap1CColumnStoreConfig(true, ColumnRetainedPayloadNonColumn),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("par_err_preserve")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids, docs, _ := makeBlueskyGap1CFixtureDocs(64)
+	for start := 0; start < len(ids); start += 16 {
+		if _, err := col.InsertBatch(ids[start:start+16], docs[start:start+16]); err != nil {
+			t.Fatalf("InsertBatch[%d]: %v", start, err)
+		}
+	}
+
+	wantErr := errors.New("injected parallel worker failure")
+	gotErr := col.ScanBorrowedDocumentsParallel(context.Background(), ParallelRowScanOptions{Workers: 4}, func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		if workerID == 0 {
+			return wantErr
+		}
+		for {
+			_, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+		}
+	})
+	if !errors.Is(gotErr, wantErr) {
+		t.Fatalf("ScanBorrowedDocumentsParallel err=%v want %v", gotErr, wantErr)
+	}
 }
 
 func BenchmarkOmitPKRetainedLocator_ScanLimit10(b *testing.B) {

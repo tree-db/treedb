@@ -1876,3 +1876,46 @@ func TestPGWirePprofServerLiveAndShutdown(t *testing.T) {
 		t.Fatalf("expected pprof listen failure not to touch disk, statErr=%v", statErr)
 	}
 }
+
+func TestPGWireProfileFlags(t *testing.T) {
+	// Defaults are disabled (0).
+	defCfg, err := parsePGWireArgs([]string{"-dir", t.TempDir()})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs defaults: %v", err)
+	}
+	if defCfg.blockProfileRate != 0 || defCfg.mutexProfileFraction != 0 {
+		t.Fatalf("expected zero profile defaults, got block=%d mutex=%d", defCfg.blockProfileRate, defCfg.mutexProfileFraction)
+	}
+
+	// Positive values are accepted.
+	cfg, err := parsePGWireArgs([]string{
+		"-dir", t.TempDir(),
+		"-block-profile-rate", "10000",
+		"-mutex-profile-fraction", "5",
+	})
+	if err != nil {
+		t.Fatalf("parsePGWireArgs positive profile flags: %v", err)
+	}
+	if cfg.blockProfileRate != 10000 || cfg.mutexProfileFraction != 5 {
+		t.Fatalf("got block=%d mutex=%d, want 10000/5", cfg.blockProfileRate, cfg.mutexProfileFraction)
+	}
+
+	// Negative values fail closed.
+	for _, args := range [][]string{
+		{"-dir", t.TempDir(), "-block-profile-rate", "-1"},
+		{"-dir", t.TempDir(), "-mutex-profile-fraction", "-2"},
+	} {
+		if _, err := parsePGWireArgs(args); err == nil {
+			t.Fatalf("expected error for %v, got nil", args)
+		}
+	}
+
+	// run() fails closed on negative values without creating -dir.
+	nonExistentDir := filepath.Join(t.TempDir(), "must-not-be-created-on-neg-prof")
+	if err := run([]string{"-dir", nonExistentDir, "-block-profile-rate", "-1"}); err == nil {
+		t.Fatalf("expected run() error for negative -block-profile-rate")
+	}
+	if _, statErr := os.Stat(nonExistentDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected negative profile flag not to touch disk, statErr=%v", statErr)
+	}
+}

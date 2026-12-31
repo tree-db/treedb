@@ -173,7 +173,8 @@ func (t *Tree) appendWalkChildren(pageID uint64, n node.Node, stack *[]uint64) e
 // refs) are
 // skipped. It is primarily intended for diagnostics, vacuuming, and tests.
 func (t *Tree) WalkPages(fn func(pageID uint64, n node.Node) error) error {
-	if t.rootPageID == 0 {
+	rootID := t.rootPageID
+	if rootID == 0 {
 		return nil
 	}
 	if t.pager == nil {
@@ -181,11 +182,11 @@ func (t *Tree) WalkPages(fn func(pageID uint64, n node.Node) error) error {
 	}
 
 	verifyAlways := t.pager.VerifyOnRead()
-	rootNode, err := t.loadNodeView(t.rootPageID, verifyAlways)
+	rootNode, err := t.loadNodeView(rootID, verifyAlways)
 	if err != nil {
 		return err
 	}
-	if err := fn(t.rootPageID, rootNode); err != nil {
+	if err := fn(rootID, rootNode); err != nil {
 		return err
 	}
 	rootType := rootNode.Type()
@@ -201,9 +202,9 @@ func (t *Tree) WalkPages(fn func(pageID uint64, n node.Node) error) error {
 
 	visited := scratch.visited
 	scratch.stack = scratch.stack[:0]
-	visited[t.rootPageID] = struct{}{}
+	visited[rootID] = struct{}{}
 
-	if err := t.appendWalkChildren(t.rootPageID, rootNode, &scratch.stack); err != nil {
+	if err := t.appendWalkChildren(rootID, rootNode, &scratch.stack); err != nil {
 		return err
 	}
 

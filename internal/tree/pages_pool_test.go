@@ -492,6 +492,98 @@ func TestWalkPagesPool_TraversalOrderAndErrorParity(t *testing.T) {
 			t.Fatalf("cycle/duplicate visited = %v, want %v", visited, want)
 		}
 	})
+
+	// 6. Root callback calling SetRoot(childID):
+	//    - On an internal tree, childID must still be visited and original rootID
+	//      must remain marked visited (never revisiting rootID via self-cycle).
+	//    - On a primary directory root, changing t.rootPageID in the root callback
+	//      must trigger node.ErrPrimaryDirectory (matching original behavior).
+	t.Run("root_callback_setroot_mutation", func(t *testing.T) {
+		walkPagesScratchPool.drain()
+		p, err := pager.Open(filepath.Join(t.TempDir(), "setroot.db"), 65536)
+		if err != nil {
+			t.Fatalf("pager.Open: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		if _, err := p.Alloc(2); err != nil {
+			t.Fatalf("Alloc meta pages: %v", err)
+		}
+		childID, err := p.Alloc(1)
+		if err != nil {
+			t.Fatalf("Alloc child: %v", err)
+		}
+		childData, err := p.GetForWrite(childID)
+		if err != nil {
+			t.Fatalf("GetForWrite child: %v", err)
+		}
+		cb := node.NewBuilder(childData, page.PageTypeLeaf)
+		cb.SetPageID(childID)
+		if err := cb.AddLeafEntry([]byte("a"), []byte("1"), node.FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatalf("AddLeafEntry child: %v", err)
+		}
+		cb.FinishNoNode()
+		cb.ReleaseScratch()
+
+		rootID, err := p.Alloc(1)
+		if err != nil {
+			t.Fatalf("Alloc root: %v", err)
+		}
+		rootData, err := p.GetForWrite(rootID)
+		if err != nil {
+			t.Fatalf("GetForWrite root: %v", err)
+		}
+		rb := node.NewBuilder(rootData, page.PageTypeInternal)
+		rb.SetPageID(rootID)
+		if err := rb.AddInternalChildRef([]byte("a"), page.PageChildRef(childID)); err != nil {
+			t.Fatalf("AddInternalChildRef(child): %v", err)
+		}
+		if err := rb.AddInternalChildRef([]byte("b"), page.PageChildRef(rootID)); err != nil {
+			t.Fatalf("AddInternalChildRef(self): %v", err)
+		}
+		rb.FinishNoNode()
+		rb.ReleaseScratch()
+
+		tr := New(p, nil, rootID)
+		var visited []uint64
+		if err := tr.WalkPages(func(pageID uint64, _ node.Node) error {
+			visited = append(visited, pageID)
+			if pageID == rootID {
+				tr.SetRoot(childID)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("internal SetRoot WalkPages: %v", err)
+		}
+		want := []uint64{rootID, childID}
+		if !reflect.DeepEqual(visited, want) {
+			t.Fatalf("internal SetRoot visited = %v, want %v", visited, want)
+		}
+
+		// Primary directory root: SetRoot(childID) in fn(root) must fail with ErrPrimaryDirectory.
+		pdRootID, err := p.Alloc(1)
+		if err != nil {
+			t.Fatalf("Alloc primary root: %v", err)
+		}
+		pdImg, err := p.GetForWrite(pdRootID)
+		if err != nil {
+			t.Fatalf("GetForWrite primary root: %v", err)
+		}
+		baseOp := node.PrimaryOperand{Ref: page.PageChildRef(childID), Digest: sha256.Sum256(childData)}
+		if err := node.EncodePrimaryDirectory(pdImg, pdRootID, 1, baseOp, nil); err != nil {
+			t.Fatalf("EncodePrimaryDirectory: %v", err)
+		}
+		pdTree := New(p, nil, pdRootID)
+		err = pdTree.WalkPages(func(pageID uint64, _ node.Node) error {
+			if pageID == pdRootID {
+				pdTree.SetRoot(childID)
+			}
+			return nil
+		})
+		if !errors.Is(err, node.ErrPrimaryDirectory) {
+			t.Fatalf("primary directory SetRoot err = %v, want %v", err, node.ErrPrimaryDirectory)
+		}
+	})
 }
 
 func TestWalkPagesPool_BoundsHysteresisAndFIFOEviction(t *testing.T) {

@@ -556,6 +556,13 @@ func txnRebaseInFlightHash(colName, docKey string) uint64 {
 	h1 := maphash.String(txnShardHashSeed, colName)
 	h2 := maphash.String(txnShardDocHashSeed, docKey)
 	h := h1 ^ (h2 * 0x9e3779b97f4a7c15)
+	// Avalanche all 64 bits so low-bit correlation fixed by txnKeyShardIndex
+	// ((h1^h2)&63) cannot collapse same-shard keys into 1/64 of table buckets.
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
 	if h == 0 {
 		h = 1
 	}

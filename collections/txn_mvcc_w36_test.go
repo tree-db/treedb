@@ -285,6 +285,62 @@ func TestW36_InFlightTablesCollisionBackwardShiftAndKeys(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("SameShardBucketDistribution", func(t *testing.T) {
+		const col = "w36_dist"
+		targetShard := txnKeyShardIndex(col, "seed-0")
+		keys := make([]string, 0, 64)
+		for i := 0; len(keys) < 64; i++ {
+			cand := fmt.Sprintf("dist-key-%d", i)
+			if txnKeyShardIndex(col, cand) == targetShard {
+				keys = append(keys, cand)
+			}
+		}
+
+		// With splitmix64 avalanching, 64 keys from one collection routed to the
+		// same shard must spread across the 64 initial buckets (E[distinct]~40.6).
+		buckets64 := make(map[uint64]struct{}, 64)
+		for _, k := range keys {
+			buckets64[txnRebaseInFlightHash(col, k)&63] = struct{}{}
+		}
+		if len(buckets64) < 24 {
+			t.Fatalf("poor initial bucket spread for 64 same-shard keys: %d distinct buckets out of 64, want >= 24", len(buckets64))
+		}
+
+		// Also insert 38 keys (stays at initial cap 64) into both tables and
+		// confirm low-bit diversity inside both populated slot arrays.
+		var it txnInFlightTable
+		var rt txnRebaseInFlightTable
+		slot := &txnInFlightSlot{}
+		for _, k := range keys[:38] {
+			it.set(col, k, slot)
+			rt.incOrInsert(col, k)
+		}
+		if len(it.slots) != 64 || len(rt.slots) != 64 {
+			t.Fatalf("unexpected cap after 38 inserts: it=%d rt=%d want 64", len(it.slots), len(rt.slots))
+		}
+		itBuckets := make(map[uint64]struct{}, 38)
+		rtBuckets := make(map[uint64]struct{}, 38)
+		for i := range it.slots {
+			if it.slots[i].slot != nil {
+				itBuckets[it.slots[i].hash&63] = struct{}{}
+			}
+		}
+		for i := range rt.slots {
+			if rt.slots[i].entry != nil {
+				rtBuckets[rt.slots[i].hash&63] = struct{}{}
+			}
+		}
+		if len(itBuckets) < 18 || len(rtBuckets) < 18 {
+			t.Fatalf("poor populated bucket spread for 38 same-shard keys: it=%d rt=%d want >= 18", len(itBuckets), len(rtBuckets))
+		}
+		for _, k := range keys[:38] {
+			it.del(col, k)
+			if popped := rt.decOrDelete(col, k); popped != nil {
+				releaseTxnRebaseInFlightEntry(popped)
+			}
+		}
+	})
 }
 
 func TestW36_InFlightTablesResetEmptyAndKeySlabRetention(t *testing.T) {

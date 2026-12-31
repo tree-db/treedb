@@ -1206,6 +1206,46 @@ func prepareInsertDocsWithConstraints(
 		}
 	}
 	var statementTimestamp string
+	var batchedSerialNext []int64
+	var hasBatchedSerial []bool
+	if len(stmt.Rows) > 1 {
+		for di, rc := range colDefs {
+			if !rc.AutoIncrement || nestedProvided[di] {
+				continue
+			}
+			hasExplicit := false
+			if provided[di] {
+				colCI := -1
+				for ci, mappedDI := range insertToDC {
+					if mappedDI == di {
+						colCI = ci
+						break
+					}
+				}
+				if colCI >= 0 {
+					for _, row := range stmt.Rows {
+						if colCI < len(row) && !isDefaultKeywordExpr(row[colCI]) {
+							hasExplicit = true
+							break
+						}
+					}
+				}
+			}
+			if hasExplicit {
+				continue
+			}
+			startVal, err := nextSerialValues(ctx, mgr, col, stmt.Table, rc.Name, len(stmt.Rows))
+			if err != nil {
+				return nil, nil, err
+			}
+			if batchedSerialNext == nil {
+				batchedSerialNext = make([]int64, numCols)
+				hasBatchedSerial = make([]bool, numCols)
+			}
+			batchedSerialNext[di] = startVal
+			hasBatchedSerial[di] = true
+		}
+	}
 
 	for ri, row := range stmt.Rows {
 		if len(row) > len(stmt.Columns) {
@@ -1359,9 +1399,16 @@ func prepareInsertDocsWithConstraints(
 				}
 			}
 			if rc.AutoIncrement && !assigned[di] {
-				nextVal, err := nextSerialValue(ctx, mgr, col, stmt.Table, rc.Name)
-				if err != nil {
-					return nil, nil, err
+				var nextVal int64
+				if hasBatchedSerial != nil && hasBatchedSerial[di] {
+					nextVal = batchedSerialNext[di]
+					batchedSerialNext[di]++
+				} else {
+					var err error
+					nextVal, err = nextSerialValue(ctx, mgr, col, stmt.Table, rc.Name)
+					if err != nil {
+						return nil, nil, err
+					}
 				}
 				if rc.Type == collections.RowColUint64 {
 					cells[di] = collections.RowUint64(uint64(nextVal))

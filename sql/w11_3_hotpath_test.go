@@ -64,14 +64,14 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 			return origPersist(m, table, colName, val)
 		}
 
-		// Phase 1 (deterministic overlap check): allocate 1..triggerVal (3072) on
+		// Phase 1 (deterministic overlap check): allocate 1..triggerVal on
 		// a single goroutine, wait until the background prefetch goroutine is
-		// blocked inside persistSerialValueFn(8192), and verify subsequent
-		// nextSerialValue calls immediately allocate from the remaining 1024-ID
-		// lock-free runway while the 2nd persist is still blocked.
-		const total = 6000
+		// blocked inside persistSerialValueFn(2*serialReserveBlockSize), and
+		// verify subsequent nextSerialValue calls immediately allocate from the
+		// remaining lock-free runway while the 2nd persist is still blocked.
+		const total = int(serialReserveBlockSize + serialReserveBlockSize/4)
 		seen := make([]atomic.Bool, total+1)
-		triggerVal := serialReserveBlockSize - serialReserveBlockSize/4
+		triggerVal := serialReserveBlockSize - serialReserveBlockSize/2
 		for i := int64(1); i <= triggerVal; i++ {
 			id, err := nextSerialValue(ctx, mgr, col, tbl, "id")
 			if err != nil || id != i {
@@ -138,7 +138,7 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 						errCh <- err
 						return
 					}
-					if id < 1 || id > total {
+					if id < 1 || id > int64(total) {
 						errCh <- fmt.Errorf("id out of range: %d (want 1..%d)", id, total)
 						return
 					}
@@ -241,8 +241,8 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 			origDelete(m, table)
 		}
 
-		// Allocate 1..3072 to trigger async prefetch for 4096->8192.
-		triggerVal := serialReserveBlockSize - serialReserveBlockSize/4
+		// Allocate 1..triggerVal to trigger async prefetch for 2*serialReserveBlockSize.
+		triggerVal := serialReserveBlockSize - serialReserveBlockSize/2
 		for i := int64(1); i <= triggerVal; i++ {
 			got, err := nextSerialValue(ctx, mgr, col, tbl, "id")
 			if err != nil || got != i {
@@ -383,8 +383,8 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 			return origPersist(m, table, colName, val)
 		}
 
-		// Trigger async prefetch (4096 -> 8192) at 3072.
-		triggerVal := serialReserveBlockSize - serialReserveBlockSize/4
+		// Trigger async prefetch (block -> 2*block) at block/2.
+		triggerVal := serialReserveBlockSize - serialReserveBlockSize/2
 		for i := int64(1); i <= triggerVal; i++ {
 			if got, err := nextSerialValue(ctx, mgr, col, tbl, "id"); err != nil || got != i {
 				t.Fatalf("alloc %d = (%d, %v)", i, got, err)
@@ -396,14 +396,15 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 			t.Fatalf("timed out waiting for async prefetch")
 		}
 
-		// Launch mergeStagedSerialValues(20000) while async prefetch (8192) is in-flight.
-		// Strict prefetchMu serialization MUST block merge until 8192 completes so 8192
-		// can NEVER overwrite 20000 on disk.
+		// Launch mergeStagedSerialValues(mergeHigh) while async prefetch is in-flight.
+		// Strict prefetchMu serialization MUST block merge until prefetch completes so
+		// prefetch can NEVER overwrite mergeHigh on disk.
+		mergeHigh := 3 * serialReserveBlockSize
 		mergeDone := make(chan error, 1)
 		mergeWG.Add(1)
 		go func() {
 			defer mergeWG.Done()
-			mergeDone <- mergeStagedSerialValues(mgr, tbl, map[string]int64{"id": 20000})
+			mergeDone <- mergeStagedSerialValues(mgr, tbl, map[string]int64{"id": mergeHigh})
 		}()
 
 		select {
@@ -422,7 +423,7 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 			t.Fatalf("mergeStagedSerialValues timed out")
 		}
 
-		// Also merge a smaller value (5000 < 20000) and verify disk stays 20000.
+		// Also merge a smaller value (5000 < mergeHigh) and verify disk stays mergeHigh.
 		if err := mergeStagedSerialValues(mgr, tbl, map[string]int64{"id": 5000}); err != nil {
 			t.Fatalf("mergeStagedSerialValues(5000): %v", err)
 		}
@@ -431,20 +432,20 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 		if err != nil || !hasPersisted {
 			t.Fatalf("loadPersistedSerialValue = (%d, %v, %v)", persistedOnDisk, hasPersisted, err)
 		}
-		if persistedOnDisk != 20000 {
-			t.Fatalf("disk high-water = %d, want 20000 (must not regress to 8192 or 5000)", persistedOnDisk)
+		if persistedOnDisk != mergeHigh {
+			t.Fatalf("disk high-water = %d, want %d (must not regress)", persistedOnDisk, mergeHigh)
 		}
 		persistOrderMu.Lock()
 		gotOrder := append([]int64(nil), persistedVals...)
 		persistOrderMu.Unlock()
-		if len(gotOrder) != 3 || gotOrder[0] != serialReserveBlockSize || gotOrder[1] != 2*serialReserveBlockSize || gotOrder[2] != 20000 {
-			t.Fatalf("persist order = %v, want [%d %d 20000]", gotOrder, serialReserveBlockSize, 2*serialReserveBlockSize)
+		if len(gotOrder) != 3 || gotOrder[0] != serialReserveBlockSize || gotOrder[1] != 2*serialReserveBlockSize || gotOrder[2] != mergeHigh {
+			t.Fatalf("persist order = %v, want [%d %d %d]", gotOrder, serialReserveBlockSize, 2*serialReserveBlockSize, mergeHigh)
 		}
 
-		// Next serial value must advance strictly above 20000.
+		// Next serial value must advance strictly above mergeHigh.
 		next, err := nextSerialValue(ctx, mgr, col, tbl, "id")
-		if err != nil || next != 20001 {
-			t.Fatalf("nextSerialValue after merge = (%d, %v), want (20001, nil)", next, err)
+		if err != nil || next != mergeHigh+1 {
+			t.Fatalf("nextSerialValue after merge = (%d, %v), want (%d, nil)", next, err, mergeHigh+1)
 		}
 	})
 
@@ -498,8 +499,8 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 			return origPersist(m, table, colName, val)
 		}
 
-		// Trigger async prefetch (4096 -> 8192) at 3072.
-		triggerVal := serialReserveBlockSize - serialReserveBlockSize/4
+		// Trigger async prefetch (block -> 2*block) at block/2.
+		triggerVal := serialReserveBlockSize - serialReserveBlockSize/2
 		for i := int64(1); i <= triggerVal; i++ {
 			if got, err := nextSerialValue(ctx, mgr, col, tbl, "id"); err != nil || got != i {
 				t.Fatalf("alloc %d = (%d, %v)", i, got, err)
@@ -511,17 +512,18 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 			t.Fatalf("timed out waiting for async prefetch")
 		}
 
-		// Ingest a row with explicit id=25000 via COPY FROM's IngestFiles path (bypassing
+		// Ingest a row with explicit id=copyID via COPY FROM's IngestFiles path (bypassing
 		// nextSerialValue), then reconcile concurrently with in-flight async prefetch.
-		ndjsonPath := filepath.Join(t.TempDir(), "row_25000.ndjson")
-		if err := os.WriteFile(ndjsonPath, []byte(`{"id":25000,"name":"copied"}`+"\n"), 0o644); err != nil {
+		copyID := 3 * serialReserveBlockSize
+		ndjsonPath := filepath.Join(t.TempDir(), "row_copy.ndjson")
+		if err := os.WriteFile(ndjsonPath, []byte(fmt.Sprintf(`{"id":%d,"name":"copied"}`+"\n", copyID)), 0o644); err != nil {
 			t.Fatalf("WriteFile: %v", err)
 		}
 		if _, err := col.IngestFiles(ctx, []string{ndjsonPath}, collections.IngestFilesOptions{
 			Format:  collections.IngestFilesFormatNDJSON,
 			Workers: 1,
 		}); err != nil {
-			t.Fatalf("IngestFiles row_25000: %v", err)
+			t.Fatalf("IngestFiles row_%d: %v", copyID, err)
 		}
 
 		reconcileDone = make(chan struct{})
@@ -547,8 +549,8 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 		if err != nil || !hasPersisted {
 			t.Fatalf("loadPersistedSerialValue = (%d, %v, %v)", persistedOnDisk, hasPersisted, err)
 		}
-		if persistedOnDisk < 25000 {
-			t.Fatalf("disk high-water = %d, want >= 25000", persistedOnDisk)
+		if persistedOnDisk < copyID {
+			t.Fatalf("disk high-water = %d, want >= %d", persistedOnDisk, copyID)
 		}
 
 		serialSeqMu.RLock()
@@ -561,13 +563,13 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 		if persistedOnDisk < memHW {
 			t.Fatalf("disk high-water %d regressed below memory high-water %d", persistedOnDisk, memHW)
 		}
-		if memCur < 25000 {
-			t.Fatalf("memory cur = %d, want >= 25000", memCur)
+		if memCur < copyID {
+			t.Fatalf("memory cur = %d, want >= %d", memCur, copyID)
 		}
 
 		next, err := nextSerialValue(ctx, mgr, col, tbl, "id")
-		if err != nil || next != 25001 {
-			t.Fatalf("nextSerialValue after copy reconcile = (%d, %v), want (25001, nil)", next, err)
+		if err != nil || next != copyID+1 {
+			t.Fatalf("nextSerialValue after copy reconcile = (%d, %v), want (%d, nil)", next, err, copyID+1)
 		}
 	})
 }

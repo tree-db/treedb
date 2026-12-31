@@ -466,16 +466,17 @@ func (c *columnarLazyDictLikeCache) reclaimSlotLUTPadding(exclude *lazyDictPredS
 		if s == exclude || s.accounted <= 0 {
 			continue
 		}
-		if !s.valid || len(s.lut) == 0 {
-			old := s.lut
-			oldBuf := s.lutBuf
-			if len(old) > 0 {
-				for j := range c.cheapLUTs {
-					if len(c.cheapLUTs[j]) > 0 && &c.cheapLUTs[j][0] == &old[0] {
-						c.cheapLUTs[j] = nil
-					}
+		inCheapLUTs := false
+		if len(s.lut) > 0 {
+			for j := range c.cheapLUTs {
+				if len(c.cheapLUTs[j]) > 0 && &c.cheapLUTs[j][0] == &s.lut[0] {
+					inCheapLUTs = true
+					break
 				}
 			}
+		}
+		if len(s.lut) == 0 || (!s.valid && !inCheapLUTs) {
+			oldBuf := s.lutBuf
 			s.lut = nil
 			s.lutBuf = nil
 			releaseLazyDictLUTBuf(oldBuf)
@@ -491,9 +492,11 @@ func (c *columnarLazyDictLikeCache) reclaimSlotLUTPadding(exclude *lazyDictPredS
 		oldBuf := s.lutBuf
 		trimmed := make([]uint8, len(old))
 		copy(trimmed, old)
-		for j := range c.cheapLUTs {
-			if len(c.cheapLUTs[j]) > 0 && &c.cheapLUTs[j][0] == &old[0] {
-				c.cheapLUTs[j] = trimmed
+		if inCheapLUTs {
+			for j := range c.cheapLUTs {
+				if len(c.cheapLUTs[j]) > 0 && &c.cheapLUTs[j][0] == &old[0] {
+					c.cheapLUTs[j] = trimmed
+				}
 			}
 		}
 		s.lut = trimmed
@@ -838,6 +841,7 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 	}
 
 	c.ensurePredCapacity(len(preds))
+	clear(c.cheapLUTs)
 	c.cheapOrder = c.cheapOrder[:0]
 	c.likeOrder = c.likeOrder[:0]
 

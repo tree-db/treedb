@@ -392,6 +392,73 @@ func TestQ22_LazyDictLike_SIMDPromotionAndInPlaceNonSIMDPromotion(t *testing.T) 
 			t.Fatalf("curMem=%d not fully released after cache.release()", curMem.Load())
 		}
 	})
+
+	t.Run("UncacheableBatchTightBudgetPreservesActiveCheapLUT", func(t *testing.T) {
+		const nEntries = 2500
+		c0Vals := make([]string, nEntries)
+		c1Vals := make([]string, nEntries)
+		c2Vals := make([]string, nEntries)
+		for i := 0; i < nEntries; i++ {
+			c0Vals[i] = fmt.Sprintf("k0_%04d", i)
+			c1Vals[i] = fmt.Sprintf("k1_%04d", i)
+			if i%5 == 0 {
+				c2Vals[i] = fmt.Sprintf("https://www.google.com/p/%04d", i)
+			} else {
+				c2Vals[i] = fmt.Sprintf("https://example.org/p/%04d", i)
+			}
+		}
+		c0Arena, c0Offs := buildW15TestDictArena(c0Vals)
+		c1Arena, c1Offs := buildW15TestDictArena(c1Vals)
+		c2Arena, c2Offs := buildW15TestDictArena(c2Vals)
+
+		localSlots := map[string]int{"Col0": 0, "Col1": 1, "Col2": 2}
+		// Two unsorted cheap dict predicates + one expensive dict LIKE on an
+		// uncacheable batch (Generation=0, PartID=0 => slot.valid=false).
+		fExpr := And(
+			And(Eq(Field("Col0"), Lit(StringValue("k0_0005"))), Eq(Field("Col1"), Lit(StringValue("k1_0005")))),
+			Like(Field("Col2"), "%google%"),
+		)
+		ce, err := CompileExpr(fExpr, func(p string) int { return localSlots[p] }, nil)
+		if err != nil {
+			t.Fatalf("CompileExpr: %v", err)
+		}
+		fPreds, ok := compileColumnarFastFilter(ce)
+		if !ok {
+			t.Fatalf("compileColumnarFastFilter failed")
+		}
+		batch := &collections.ProjectedColumnBatch{
+			Rows: 4, Generation: 0, PartID: 0,
+			Columns: []collections.ProjectedColumnSlice{
+				{Name: "Col0", Kind: collections.ProjectedColumnString, DictArena: c0Arena, DictOffsets: c0Offs, DictCodesU32: []uint32{5, 1, 5, 2}},
+				{Name: "Col1", Kind: collections.ProjectedColumnString, DictArena: c1Arena, DictOffsets: c1Offs, DictCodesU32: []uint32{5, 5, 1, 5}},
+				{Name: "Col2", Kind: collections.ProjectedColumnString, DictArena: c2Arena, DictOffsets: c2Offs, DictCodesU32: []uint32{5, 5, 5, 1}},
+			},
+		}
+
+		// Budget 3000 fits only 1 of the two 2500-byte cheap LUTs: MUST fail closed with
+		// ErrMemoryLimitExceeded, NEVER silently reclaim Col0's active cheapLUT and return empty.
+		var curMem, peakMem atomic.Int64
+		var cache columnarLazyDictLikeCache
+		cache.setMemoryBudget(&curMem, &peakMem, 3000)
+		defer cache.release()
+		got, evalOK := cache.evalFilter(batch, fPreds, nil, NullSemanticsSQL)
+		if evalOK || cache.takeBudgetErr() != ErrMemoryLimitExceeded {
+			t.Fatalf("expected ErrMemoryLimitExceeded when two 2500-byte cheap LUTs exceed 3000-byte budget, got ok=%v matched=%v", evalOK, got)
+		}
+
+		// Budget 8000 fits all three 2500-byte LUTs (7500 <= 8000): MUST preserve all active LUTs and return [0].
+		cache.release()
+		curMem.Store(0)
+		peakMem.Store(0)
+		cache.setMemoryBudget(&curMem, &peakMem, 8000)
+		got, evalOK = cache.evalFilter(batch, fPreds, nil, NullSemanticsSQL)
+		if !evalOK || cache.takeBudgetErr() != nil {
+			t.Fatalf("expected success under 8000-byte budget, got ok=%v", evalOK)
+		}
+		if !reflect.DeepEqual(got, []int{0}) {
+			t.Fatalf("expected matched=[0], got %v", got)
+		}
+	})
 }
 
 func TestQ22_ChooseMKPhase1Layout_SelectiveLazyLikeScaling(t *testing.T) {

@@ -252,72 +252,206 @@ func TestVacuumInternalTreeBuilder_PoolBoundsAndPutValidation(t *testing.T) {
 }
 
 func TestVacuumInternalTreeBuilder_UncompressedFallbacksAndErrorCleanup(t *testing.T) {
-	t.Run("UncompressedFallbacksNoLeakOrDoublePut", func(t *testing.T) {
+	t.Run("EmptyLevelAppendUncompressedFallback", func(t *testing.T) {
 		vacuumInternalPageBufPool.drain()
 		t.Cleanup(vacuumInternalPageBufPool.drain)
 
 		dir := t.TempDir()
-		p, err := pager.Open(filepath.Join(dir, "vacuum_fallback.db"), 4<<20)
+		p, err := pager.Open(filepath.Join(dir, "vacuum_fallback_append.db"), 4<<20)
 		if err != nil {
 			t.Fatalf("pager.Open: %v", err)
 		}
 		defer p.Close()
 
-		const maxPages = 128
+		const maxPages = 32
 		if _, err := p.Alloc(maxPages); err != nil {
 			t.Fatalf("p.Alloc: %v", err)
 		}
 
-		// Oversized (~4020B) keys force:
-		// 1) empty-level uncompressed fallback in append() (entry 0 on level 0),
-		// 2) 2-entry uncompressed candidate fallback in addParentChild() when
-		//    combining ("", largeSeparator) on level 1.
-		const numLeaves = 6
-		wideKeys := make([][]byte, numLeaves)
-		wantRefs := make([]page.ChildRef, numLeaves)
-		for i := 0; i < numLeaves; i++ {
-			prefix := fmt.Sprintf("wide/%02d/", i)
-			k := make([]byte, 4020)
-			copy(k, prefix)
-			for j := len(prefix); j < len(k); j++ {
-				k[j] = byte('a' + (i % 26))
-			}
-			wideKeys[i] = k
-			wantRefs[i] = page.LeafLogChildRef(page.LeafLogPtr{
-				FileID:           9,
-				Offset:           uint64(i+1) * 4096,
-				RecordLengthHint: 4096,
-			})
-		}
+		// With internalPrefixCompression=true and internalCompactChildRefs=false,
+		// a 4058-byte first leaf separator overflows the prefix-compressed empty
+		// level-0 page and triggers the in-place uncompressed fallback in append().
+		wideKey := bytes.Repeat([]byte("a"), 4058)
+		wantRef := page.LeafLogChildRef(page.LeafLogPtr{
+			FileID:           9,
+			Offset:           4096,
+			RecordLengthHint: 4096,
+		})
 
 		alloc := &vacuumTestResetAlloc{next: 1, limit: maxPages}
-		b, err := newVacuumInternalTreeBuilderWithOptions(p, alloc, false, true, true)
+		b, err := newVacuumInternalTreeBuilderWithOptions(p, alloc, false, true, false)
 		if err != nil {
 			t.Fatalf("newVacuumInternalTreeBuilderWithOptions: %v", err)
 		}
 		defer b.releaseScratch()
-		for i := 0; i < numLeaves; i++ {
-			if err := b.append(wideKeys[i], wantRefs[i]); err != nil {
-				t.Fatalf("append wide key %d: %v", i, err)
-			}
+		if err := b.append(wideKey, wantRef); err != nil {
+			t.Fatalf("append 4058B separator: %v", err)
 		}
 		rootID, err := b.finish()
 		if err != nil {
-			t.Fatalf("finish wide keys: %v", err)
+			t.Fatalf("finish: %v", err)
 		}
-		gotRefs, _ := collectVacuumInternalTreeLeafRefs(t, p, rootID)
-		if len(gotRefs) != len(wantRefs) {
-			t.Fatalf("collected %d refs want %d", len(gotRefs), len(wantRefs))
+
+		data, err := p.Get(rootID)
+		if err != nil {
+			t.Fatalf("p.Get(root=%d): %v", rootID, err)
 		}
-		for i := range wantRefs {
-			if gotRefs[i] != wantRefs[i] {
-				t.Fatalf("ref[%d]=%+v want %+v", i, gotRefs[i], wantRefs[i])
+		n := node.NewNodeView(data)
+		if !n.VerifyChecksum() {
+			t.Fatalf("bad checksum on uncompressed fallback root page %d", rootID)
+		}
+		if n.InternalPrefixCompressedEnabled() {
+			t.Fatalf("root page %d remained prefix-compressed; expected empty-level uncompressed fallback in append()", rootID)
+		}
+		gotRefs, pagesVisited := collectVacuumInternalTreeLeafRefs(t, p, rootID)
+		if pagesVisited != 1 || len(gotRefs) != 1 || gotRefs[0] != wantRef {
+			t.Fatalf("pages=%d refs=%+v want 1, [%+v]", pagesVisited, gotRefs, wantRef)
+		}
+		if pooled := assertVacuumPageBufPoolUniqueAndBounded(t); pooled != 1 {
+			t.Fatalf("after empty-level append fallback: pooled=%d want 1", pooled)
+		}
+	})
+
+	t.Run("ParentTwoEntryUncompressedSwapFallback", func(t *testing.T) {
+		vacuumInternalPageBufPool.drain()
+		t.Cleanup(vacuumInternalPageBufPool.drain)
+
+		dir := t.TempDir()
+		p, err := pager.Open(filepath.Join(dir, "vacuum_fallback_parent.db"), 4<<20)
+		if err != nil {
+			t.Fatalf("pager.Open: %v", err)
+		}
+		defer p.Close()
+
+		const maxPages = 64
+		if _, err := p.Alloc(maxPages); err != nil {
+			t.Fatalf("p.Alloc: %v", err)
+		}
+
+		// With internalPrefixCompression=true and internalCompactChildRefs=false:
+		// 1) Entry 0 ("a") goes onto level-0 page 0.
+		// 2) Entry 1 (4056B separator) overflows level-0 page 0 -> flushes page 0
+		//    and adds ("", pid0) to prefix-compressed level-1 parent (Count()==1),
+		//    then starts level-0 page 1 with lb.startKey=4056B and entryKey="".
+		// 3) finish() flushes page 1 and calls addParentChild(0, 4056B, pid1):
+		//    prefix-compressed level-1 rejects the 4056B second separator, triggering
+		//    the 2-entry uncompressed candidate swap in addParentChild(), adopting
+		//    fbBuf and returning the original parent.buf to vacuumInternalPageBufPool.
+		k0 := []byte("a")
+		k1 := bytes.Repeat([]byte("b"), 4056)
+		wantRefs := []page.ChildRef{
+			page.LeafLogChildRef(page.LeafLogPtr{FileID: 9, Offset: 4096, RecordLengthHint: 4096}),
+			page.LeafLogChildRef(page.LeafLogPtr{FileID: 9, Offset: 8192, RecordLengthHint: 4096}),
+		}
+
+		alloc := &vacuumTestResetAlloc{next: 1, limit: maxPages}
+		b, err := newVacuumInternalTreeBuilderWithOptions(p, alloc, false, true, false)
+		if err != nil {
+			t.Fatalf("newVacuumInternalTreeBuilderWithOptions: %v", err)
+		}
+		defer b.releaseScratch()
+		if err := b.append(k0, wantRefs[0]); err != nil {
+			t.Fatalf("append k0: %v", err)
+		}
+		if err := b.append(k1, wantRefs[1]); err != nil {
+			t.Fatalf("append k1 (4056B): %v", err)
+		}
+		if len(b.levels) != 2 {
+			t.Fatalf("expected 2 levels before finish, got %d", len(b.levels))
+		}
+		// Before finish triggers the parent swap, pool must still be empty (both
+		// level buffers are actively checked out).
+		if got := vacuumInternalPageBufPool.stats(); got != 0 {
+			t.Fatalf("pre-swap pool stats=%d want 0", got)
+		}
+		origParentBufPtr := &b.levels[1].buf[0]
+
+		rootID, err := b.finish()
+		if err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+
+		data, err := p.Get(rootID)
+		if err != nil {
+			t.Fatalf("p.Get(root=%d): %v", rootID, err)
+		}
+		n := node.NewNodeView(data)
+		if !n.VerifyChecksum() {
+			t.Fatalf("bad checksum on parent fallback root page %d", rootID)
+		}
+		if n.InternalPrefixCompressedEnabled() {
+			t.Fatalf("parent root page %d remained prefix-compressed; expected 2-entry uncompressed swap fallback", rootID)
+		}
+		if n.Count() != 2 {
+			t.Fatalf("parent root page %d count=%d want 2", rootID, n.Count())
+		}
+		gotRefs, pagesVisited := collectVacuumInternalTreeLeafRefs(t, p, rootID)
+		if pagesVisited != 3 || len(gotRefs) != 2 || gotRefs[0] != wantRefs[0] || gotRefs[1] != wantRefs[1] {
+			t.Fatalf("pages=%d refs=%+v want 3, %+v", pagesVisited, gotRefs, wantRefs)
+		}
+
+		// 2 level buffers (level 0 + adopted fbBuf) + 1 swapped-out original
+		// parent.buf = 3 unique pooled buffers with zero leaks or double-puts.
+		pooled := assertVacuumPageBufPoolUniqueAndBounded(t)
+		if pooled != 3 {
+			t.Fatalf("after parent swap fallback: pooled=%d want 3 (2 levels + 1 swapped original parent buf)", pooled)
+		}
+		vacuumInternalPageBufPool.mu.Lock()
+		foundOrig := 0
+		for _, buf := range vacuumInternalPageBufPool.items {
+			if &buf[0] == origParentBufPtr {
+				foundOrig++
 			}
 		}
-		// Must have unique buffers and >= levels returned (including any swapped fallback buf).
-		pooled := assertVacuumPageBufPoolUniqueAndBounded(t)
-		if pooled < len(b.levels) {
-			t.Fatalf("pooled=%d < levels=%d (buffer leaked)", pooled, len(b.levels))
+		vacuumInternalPageBufPool.mu.Unlock()
+		if foundOrig != 1 {
+			t.Fatalf("original parent.buf count in pool=%d want 1", foundOrig)
+		}
+	})
+
+	t.Run("ParentTwoEntryUncompressedFallbackRejectedReturnsCandidate", func(t *testing.T) {
+		vacuumInternalPageBufPool.drain()
+		t.Cleanup(vacuumInternalPageBufPool.drain)
+
+		dir := t.TempDir()
+		p, err := pager.Open(filepath.Join(dir, "vacuum_fallback_reject.db"), 4<<20)
+		if err != nil {
+			t.Fatalf("pager.Open: %v", err)
+		}
+		defer p.Close()
+
+		const maxPages = 64
+		if _, err := p.Alloc(maxPages); err != nil {
+			t.Fatalf("p.Alloc: %v", err)
+		}
+
+		// A 4070B second separator cannot fit in a 2-entry uncompressed parent
+		// page either, so the 2-entry fallback rejects and returns fbBuf to the
+		// pool before addParentChild returns ErrNodeFull.
+		k0 := []byte("a")
+		k1 := bytes.Repeat([]byte("c"), 4070)
+		ref0 := page.LeafLogChildRef(page.LeafLogPtr{FileID: 9, Offset: 4096, RecordLengthHint: 4096})
+		ref1 := page.LeafLogChildRef(page.LeafLogPtr{FileID: 9, Offset: 8192, RecordLengthHint: 4096})
+
+		alloc := &vacuumTestResetAlloc{next: 1, limit: maxPages}
+		b, err := newVacuumInternalTreeBuilderWithOptions(p, alloc, false, true, false)
+		if err != nil {
+			t.Fatalf("newVacuumInternalTreeBuilderWithOptions: %v", err)
+		}
+		defer b.releaseScratch()
+		if err := b.append(k0, ref0); err != nil {
+			t.Fatalf("append k0: %v", err)
+		}
+		if err := b.append(k1, ref1); err != nil {
+			t.Fatalf("append k1 (4070B): %v", err)
+		}
+		_, err = b.finish()
+		if !errors.Is(err, node.ErrNodeFull) {
+			t.Fatalf("finish with 4070B separator err=%v want ErrNodeFull", err)
+		}
+		// 2 level buffers + 1 rejected fbBuf = 3 unique pooled buffers.
+		if pooled := assertVacuumPageBufPoolUniqueAndBounded(t); pooled != 3 {
+			t.Fatalf("after rejected parent fallback: pooled=%d want 3", pooled)
 		}
 	})
 

@@ -320,11 +320,24 @@ func (p *windowEvalPlan) rewriteExpr(e Expr) Expr {
 				changed = true
 			}
 		}
+		var cmpOuts []Expr
+		if len(n.CmpOuterExprs) > 0 {
+			cmpOuts = make([]Expr, len(n.CmpOuterExprs))
+			for i, oe := range n.CmpOuterExprs {
+				cmpOuts[i] = p.rewriteExpr(oe)
+				if cmpOuts[i] != oe {
+					changed = true
+				}
+			}
+		}
 		if !changed {
 			return n
 		}
 		cp := *n
 		cp.OuterExprs = outs
+		if len(n.CmpOuterExprs) > 0 {
+			cp.CmpOuterExprs = cmpOuts
+		}
 		return &cp
 	case *resolvedScalarAggSubqueryExpr:
 		changed := false

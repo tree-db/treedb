@@ -643,6 +643,433 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsExpr(
 	}, nil
 }
 
+func isExistsCmpOp(op query.BinaryOp) bool {
+	switch op {
+	case query.OpGt, query.OpGte, query.OpLt, query.OpLte, query.OpNeq:
+		return true
+	default:
+		return false
+	}
+}
+
+func flipExistsCmpOp(op query.BinaryOp) query.BinaryOp {
+	switch op {
+	case query.OpGt:
+		return query.OpLt
+	case query.OpGte:
+		return query.OpLte
+	case query.OpLt:
+		return query.OpGt
+	case query.OpLte:
+		return query.OpGte
+	default:
+		return op
+	}
+}
+
+func evalExistsCmpOp(op query.BinaryOp, innerVal, outerVal query.Value) bool {
+	cmp, ok := query.CompareValues(innerVal, outerVal, query.NullSemanticsSQL)
+	if !ok {
+		return false
+	}
+	switch op {
+	case query.OpGt:
+		return cmp > 0
+	case query.OpGte:
+		return cmp >= 0
+	case query.OpLt:
+		return cmp < 0
+	case query.OpLte:
+		return cmp <= 0
+	case query.OpNeq:
+		return cmp != 0
+	default:
+		return false
+	}
+}
+
+func evalExistsSingleCmpBound(op query.BinaryOp, minVal, maxVal, outerVal query.Value) bool {
+	switch op {
+	case query.OpGt, query.OpGte:
+		return evalExistsCmpOp(op, maxVal, outerVal)
+	case query.OpLt, query.OpLte:
+		return evalExistsCmpOp(op, minVal, outerVal)
+	case query.OpNeq:
+		return evalExistsCmpOp(query.OpNeq, minVal, outerVal) || evalExistsCmpOp(query.OpNeq, maxVal, outerVal)
+	default:
+		return false
+	}
+}
+
+// buildOuterSemiJoinFilter builds an IN (...) filter on innerKey using the
+// distinct non-null scalar values of outerKey in outerTbl when outerTbl is
+// small (<= 1024 rows). Returns empty=true when outerTbl contains no non-null
+// matching values.
+func (ec *extendedExecCtx) buildOuterSemiJoinFilter(
+	innerKey, outerKey Expr,
+	outerTbl *memTable,
+	outerUUIDCol func(*IdentExpr) bool,
+) (filter Expr, empty bool, ok bool) {
+	const maxSemiJoinOuterRows = 1024
+	if outerTbl == nil || len(outerTbl.rows) == 0 || len(outerTbl.rows) > maxSemiJoinOuterRows {
+		return nil, false, false
+	}
+	if exprIsVolatileForDecorrelate(outerKey) || isUUIDExpr(outerUUIDCol, outerKey) {
+		return nil, false, false
+	}
+	ce, err := compileMemExpr(outerKey, outerTbl, ec.params)
+	if err != nil {
+		return nil, false, false
+	}
+	// Skip pushdown if outerKey is a UUID column on the materialized outer table.
+	if id, isIdent := outerKey.(*IdentExpr); isIdent {
+		if slot, _, found := outerTbl.resolveIdent(id); found && slot < len(outerTbl.scalarTypes) && isUUIDDeclaredType(outerTbl.scalarTypes[slot]) {
+			return nil, false, false
+		}
+	}
+	seen := make(map[uint64][]query.Value, len(outerTbl.rows))
+	uniq := make([]query.Value, 0, len(outerTbl.rows))
+	const maxSemiJoinBytes = 64 << 10
+	var totalBytes int64
+	for _, row := range outerTbl.rows {
+		v, err := ce.eval(row)
+		if err != nil {
+			return nil, false, false
+		}
+		if v.IsNullOrMissing() {
+			continue
+		}
+		if !isNativeInListScalarValue(v) {
+			return nil, false, false
+		}
+		if v.Kind == query.KindString {
+			totalBytes += int64(len(v.Bytes))
+			if totalBytes > maxSemiJoinBytes {
+				return nil, false, false
+			}
+		}
+		h := query.HashValue(v)
+		dup := false
+		for _, existing := range seen[h] {
+			if cmp, cok := query.CompareValues(existing, v, query.NullSemanticsSQL); cok && cmp == 0 {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seen[h] = append(seen[h], v)
+		uniq = append(uniq, v)
+	}
+	if len(uniq) == 0 {
+		return nil, true, true
+	}
+	litList := make([]Expr, len(uniq))
+	for i, v := range uniq {
+		litList[i] = &LiteralExpr{Val: v}
+	}
+	return &InExpr{Child: innerKey, List: litList}, false, true
+}
+
+// buildDecorrelatedExistsCmpExpr evaluates a correlated EXISTS / NOT EXISTS
+// subquery containing at least one equality correlation predicate (k >= 1) and
+// one or more non-equality comparison predicates (>, >=, <, <=, !=).
+//
+// For the common single-comparison case (m == 1), it pushes MIN/MAX aggregation
+// into the inner GROUP BY engine for O(1) memory and O(1) probe per outer key
+// (falling back to distinct-tuple grouping if MIN/MAX is unsupported for the
+// column type). When outerTbl is small (e.g. LIMIT 50 in q004), it also pushes
+// an IN (...) semi-join filter on the equality key into the inner scan.
+func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
+	sub *SelectStmt,
+	innerOnly []Expr,
+	innerCorrExprs []Expr,
+	outerCorrExprs []Expr,
+	cmpInnerExprs []Expr,
+	cmpOps []query.BinaryOp,
+	cmpOuterExprs []Expr,
+	negated bool,
+	outerTbl *memTable,
+	outerUUIDCol func(*IdentExpr) bool,
+) (Expr, error) {
+	if err := ec.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if selectHasVolatileDecorrelate(sub) {
+		return nil, fmt.Errorf("%w: correlated EXISTS with volatile inner expressions is not supported", ErrUnsupportedSQL)
+	}
+	for _, e := range innerOnly {
+		if exprIsVolatileForDecorrelate(e) {
+			return nil, fmt.Errorf("%w: correlated EXISTS with volatile inner expressions is not supported", ErrUnsupportedSQL)
+		}
+	}
+	for _, ie := range innerCorrExprs {
+		if containsNonWindowAggregate(ie) || exprContainsWindow(ie) || exprIsVolatileForDecorrelate(ie) {
+			return nil, fmt.Errorf("%w: correlated EXISTS with invalid inner predicate is not supported", ErrUnsupportedSQL)
+		}
+	}
+	for _, ce := range cmpInnerExprs {
+		if containsNonWindowAggregate(ce) || exprContainsWindow(ce) || exprIsVolatileForDecorrelate(ce) {
+			return nil, fmt.Errorf("%w: correlated EXISTS with invalid inner comparison predicate is not supported", ErrUnsupportedSQL)
+		}
+	}
+
+	k := len(innerCorrExprs)
+	m := len(cmpInnerExprs)
+
+	whereConj := make([]Expr, 0, len(innerOnly)+k+m+1)
+	whereConj = append(whereConj, innerOnly...)
+	for _, ie := range innerCorrExprs {
+		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
+	}
+	for _, ce := range cmpInnerExprs {
+		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ce})
+	}
+	if k == 1 && outerTbl != nil {
+		if semi, empty, ok := ec.buildOuterSemiJoinFilter(innerCorrExprs[0], outerCorrExprs[0], outerTbl, outerUUIDCol); ok {
+			if empty {
+				return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+			}
+			whereConj = append(whereConj, semi)
+		}
+	}
+
+	combinedWhere := combineAndConjuncts(whereConj)
+	valSize := int64(unsafe.Sizeof(query.Value{}))
+
+	// Fast path for a single non-equality predicate: push MIN/MAX per eqKey.
+	if m == 1 {
+		op := cmpOps[0]
+		needMin := op == query.OpLt || op == query.OpLte || op == query.OpNeq
+		needMax := op == query.OpGt || op == query.OpGte || op == query.OpNeq
+
+		innerProj := make([]SelectItem, 0, k+2)
+		innerGroupBy := make([]Expr, k)
+		for i, ie := range innerCorrExprs {
+			innerProj = append(innerProj, SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)})
+			innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
+		}
+		minCol, maxCol := -1, -1
+		if needMin {
+			minCol = len(innerProj)
+			innerProj = append(innerProj, SelectItem{
+				Expr:  &FuncExpr{Name: "MIN", Args: []Expr{cmpInnerExprs[0]}},
+				Alias: "__cmp_min",
+			})
+		}
+		if needMax {
+			maxCol = len(innerProj)
+			innerProj = append(innerProj, SelectItem{
+				Expr:  &FuncExpr{Name: "MAX", Args: []Expr{cmpInnerExprs[0]}},
+				Alias: "__cmp_max",
+			})
+		}
+
+		innerCopy := *sub
+		innerCopy.Select = innerProj
+		innerCopy.Where = combinedWhere
+		innerCopy.GroupBy = innerGroupBy
+		innerCopy.Having = nil
+		innerCopy.OrderBy = nil
+
+		innerTbl, err := ec.evalDecorrelatedInner(&innerCopy)
+		if err == nil {
+			if len(innerTbl.rows) == 0 {
+				return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+			}
+			minWidth := k
+			if needMin && minCol >= minWidth {
+				minWidth = minCol + 1
+			}
+			if needMax && maxCol >= minWidth {
+				minWidth = maxCol + 1
+			}
+			entries := make(map[uint64][]existsCmpEntry, len(innerTbl.rows))
+			var count int64
+			for i, r := range innerTbl.rows {
+				if i&4095 == 0 {
+					if err := ec.ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				if len(r) < minWidth {
+					continue
+				}
+				hasNull := false
+				for j := 0; j < k; j++ {
+					if r[j].IsNullOrMissing() {
+						hasNull = true
+						break
+					}
+				}
+				if needMin && r[minCol].IsNullOrMissing() {
+					hasNull = true
+				}
+				if needMax && r[maxCol].IsNullOrMissing() {
+					hasNull = true
+				}
+				if hasNull {
+					continue
+				}
+				key := r[:k:k]
+				var entry existsCmpEntry
+				entry.key = key
+				if needMin {
+					entry.minVal = r[minCol]
+				}
+				if needMax {
+					entry.maxVal = r[maxCol]
+				}
+				h := query.HashValueTuple(key)
+				bucket := entries[h]
+				foundIdx := -1
+				for idx := range bucket {
+					if valueTuplesEqual(bucket[idx].key, key) {
+						foundIdx = idx
+						break
+					}
+				}
+				if foundIdx >= 0 {
+					if needMin {
+						if cmp, ok := query.CompareValues(entry.minVal, bucket[foundIdx].minVal, query.NullSemanticsSQL); ok && cmp < 0 {
+							bucket[foundIdx].minVal = entry.minVal
+						}
+					}
+					if needMax {
+						if cmp, ok := query.CompareValues(entry.maxVal, bucket[foundIdx].maxVal, query.NullSemanticsSQL); ok && cmp > 0 {
+							bucket[foundIdx].maxVal = entry.maxVal
+						}
+					}
+					continue
+				}
+				entries[h] = append(bucket, entry)
+				count++
+				if err := ec.budget.addBytes(int64(unsafe.Sizeof(entry)) + int64(k)*valSize + 48); err != nil {
+					return nil, err
+				}
+				if needMin {
+					if extra := estimateValueBytes(entry.minVal) - valSize; extra > 0 {
+						if err := ec.budget.addBytes(extra); err != nil {
+							return nil, err
+						}
+					}
+				}
+				if needMax {
+					if extra := estimateValueBytes(entry.maxVal) - valSize; extra > 0 {
+						if err := ec.budget.addBytes(extra); err != nil {
+							return nil, err
+						}
+					}
+				}
+			}
+			if count == 0 {
+				return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+			}
+			return &resolvedExistsExpr{
+				OuterExprs:    outerCorrExprs,
+				CmpOps:        cmpOps,
+				CmpOuterExprs: cmpOuterExprs,
+				CmpEntries:    entries,
+				Negated:       negated,
+			}, nil
+		}
+		var se *SQLStateError
+		if !errors.Is(err, ErrUnsupportedSQL) && !(errors.As(err, &se) && se.Code == "42883") {
+			return nil, err
+		}
+	}
+
+	// General path: GROUP BY (eqKeys..., cmpExprs...) to deduplicate tuples inside
+	// the inner engine, then group distinct cmpTuples by eqKey.
+	innerProj := make([]SelectItem, k+m)
+	innerGroupBy := make([]Expr, k+m)
+	for i, ie := range innerCorrExprs {
+		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
+		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
+	}
+	for j, ce := range cmpInnerExprs {
+		innerProj[k+j] = SelectItem{Expr: ce, Alias: fmt.Sprintf("__cmp_%d", j)}
+		innerGroupBy[k+j] = &LiteralExpr{Val: query.Int64Value(int64(k + j + 1))}
+	}
+	innerCopy := *sub
+	innerCopy.Select = innerProj
+	innerCopy.Where = combinedWhere
+	innerCopy.GroupBy = innerGroupBy
+	innerCopy.Having = nil
+	innerCopy.OrderBy = nil
+
+	innerTbl, err := ec.evalDecorrelatedInner(&innerCopy)
+	if err != nil {
+		return nil, err
+	}
+	if len(innerTbl.rows) == 0 {
+		return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+	}
+
+	entries := make(map[uint64][]existsCmpEntry, len(innerTbl.rows))
+	var count int64
+	for i, r := range innerTbl.rows {
+		if i&4095 == 0 {
+			if err := ec.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if len(r) < k+m {
+			continue
+		}
+		hasNull := false
+		for j := 0; j < k+m; j++ {
+			if r[j].IsNullOrMissing() {
+				hasNull = true
+				break
+			}
+		}
+		if hasNull {
+			continue
+		}
+		key := r[:k:k]
+		ct := r[k : k+m : k+m]
+		var extra int64
+		for _, v := range ct {
+			if e := estimateValueBytes(v) - valSize; e > 0 {
+				extra += e
+			}
+		}
+		if err := ec.budget.addBytes(int64(m)*valSize + extra + 48); err != nil {
+			return nil, err
+		}
+		h := query.HashValueTuple(key)
+		bucket := entries[h]
+		foundIdx := -1
+		for idx := range bucket {
+			if valueTuplesEqual(bucket[idx].key, key) {
+				foundIdx = idx
+				break
+			}
+		}
+		if foundIdx >= 0 {
+			bucket[foundIdx].tuples = append(bucket[foundIdx].tuples, ct)
+		} else {
+			if err := ec.budget.addBytes(int64(unsafe.Sizeof(existsCmpEntry{})) + int64(k)*valSize + 48); err != nil {
+				return nil, err
+			}
+			entries[h] = append(bucket, existsCmpEntry{key: key, tuples: [][]query.Value{ct}})
+		}
+		count++
+	}
+	if count == 0 {
+		return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+	}
+	return &resolvedExistsExpr{
+		OuterExprs:    outerCorrExprs,
+		CmpOps:        cmpOps,
+		CmpOuterExprs: cmpOuterExprs,
+		CmpEntries:    entries,
+		Negated:       negated,
+	}, nil
+}
+
 func (ec *extendedExecCtx) collectUniqueSingleKeyValues(rows [][]query.Value) ([]query.Value, bool, error) {
 	seen := make(map[uint64][]query.Value, len(rows))
 	uniq := make([]query.Value, 0, len(rows))
@@ -1993,6 +2420,86 @@ func compileResolvedExistsMemExpr(n *resolvedExistsExpr, tbl *memTable, params [
 			return nil, err
 		}
 		outerCEs[i] = ce
+	}
+	if len(n.CmpOps) > 0 {
+		cmpOuterCEs := make([]*compiledMemExpr, len(n.CmpOuterExprs))
+		for i, oe := range n.CmpOuterExprs {
+			ce, err := compileMemExpr(oe, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			cmpOuterCEs[i] = ce
+		}
+		cmpOps := n.CmpOps
+		entries := n.CmpEntries
+		negated := n.Negated
+		return func(row []query.Value) (query.Value, error) {
+			var keyBuf [4]query.Value
+			var key []query.Value
+			if len(outerCEs) <= len(keyBuf) {
+				key = keyBuf[:len(outerCEs)]
+			} else {
+				key = make([]query.Value, len(outerCEs))
+			}
+			for i, ce := range outerCEs {
+				v, err := ce.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if v.IsNullOrMissing() {
+					return query.BoolValue(negated), nil
+				}
+				key[i] = v
+			}
+			var cmpBuf [4]query.Value
+			var cmpVals []query.Value
+			if len(cmpOuterCEs) <= len(cmpBuf) {
+				cmpVals = cmpBuf[:len(cmpOuterCEs)]
+			} else {
+				cmpVals = make([]query.Value, len(cmpOuterCEs))
+			}
+			for i, ce := range cmpOuterCEs {
+				v, err := ce.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if v.IsNullOrMissing() {
+					return query.BoolValue(negated), nil
+				}
+				cmpVals[i] = v
+			}
+			h := query.HashValueTuple(key)
+			found := false
+			for _, entry := range entries[h] {
+				if !valueTuplesEqual(entry.key, key) {
+					continue
+				}
+				if len(entry.tuples) == 0 && len(cmpOps) == 1 {
+					if evalExistsSingleCmpBound(cmpOps[0], entry.minVal, entry.maxVal, cmpVals[0]) {
+						found = true
+					}
+					break
+				}
+				for _, ct := range entry.tuples {
+					allMatch := true
+					for j, op := range cmpOps {
+						if !evalExistsCmpOp(op, ct[j], cmpVals[j]) {
+							allMatch = false
+							break
+						}
+					}
+					if allMatch {
+						found = true
+						break
+					}
+				}
+				break
+			}
+			if negated {
+				found = !found
+			}
+			return query.BoolValue(found), nil
+		}, nil
 	}
 	if n.Int64Domain != nil && len(outerCEs) == 1 {
 		ds := n.Int64Domain

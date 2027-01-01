@@ -94,6 +94,11 @@ func TestColumnAssetGCBoundsPendingDeletes(t *testing.T) {
 			if _, err := col.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
 				t.Fatal(err)
 			}
+			// Drain the delayed durable root publication from Insert so its
+			// timer cannot fire mid-GC and invalidate the delete plan.
+			if err := d.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
 			var candidates []ColumnAssetRef
 			for i := 0; i <= columnAssetDeleteBatchSize; i++ {
 				candidates = append(candidates, writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), col, uint32(101+i), []byte("old")))

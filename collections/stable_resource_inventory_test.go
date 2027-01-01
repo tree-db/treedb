@@ -422,6 +422,12 @@ func testColumnAssetGCRejectsCommitAdvanceWithUnchangedCandidateFrontier(t *test
 	if _, err := colA.Insert([]byte("seed"), []byte(`{"time_us":1,"kind":"like","did":"did:seed"}`)); err != nil {
 		t.Fatal(err)
 	}
+	// Drain the delayed durable root publication from the seed insert so the
+	// after-plan hook's cross-manager Insert deterministically triggers the
+	// commit-advance rejection.
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
 	candidatePayload := []byte("unchanged-frontier-candidate")
 	candidate := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 122, candidatePayload)
 	segmentPath, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), candidate)

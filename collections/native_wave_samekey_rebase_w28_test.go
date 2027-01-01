@@ -909,7 +909,7 @@ func TestNativeWaveSameKeyRebase_MultiTableUpdateAndInsert(t *testing.T) {
 	wantTransfers := make(map[string]int64, workers)
 	var commitFnTxCount int64
 	var groupsDelta, coalescedDelta uint64
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 20; attempt++ {
 		var commitFnRan [workers]atomic.Bool
 		var txReleases, txCleanups [workers]atomic.Int64
 		txns := make([]*Transaction, workers)
@@ -949,6 +949,8 @@ func TestNativeWaveSameKeyRebase_MultiTableUpdateAndInsert(t *testing.T) {
 			txns[i] = tx
 		}
 
+		var ready sync.WaitGroup
+		ready.Add(workers)
 		start := make(chan struct{})
 		errs := make([]error, workers)
 		var wg sync.WaitGroup
@@ -956,10 +958,12 @@ func TestNativeWaveSameKeyRebase_MultiTableUpdateAndInsert(t *testing.T) {
 		for i := 0; i < workers; i++ {
 			go func(idx int) {
 				defer wg.Done()
+				ready.Done()
 				<-start
 				errs[idx] = txns[idx].Commit(ctx)
 			}(i)
 		}
+		ready.Wait()
 		close(start)
 		wg.Wait()
 		for i, cErr := range errs {

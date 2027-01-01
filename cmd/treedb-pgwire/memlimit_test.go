@@ -28,17 +28,17 @@ func TestResolveAutoGoMemLimitBytes(t *testing.T) {
 		// Small hosts (<= 10 GiB) use 50% of RAM for extra OS/pagecache/GC headroom.
 		{name: "2GiB_small_host_50pct", ram: 2 * GiB, want: 1 * GiB},
 		{name: "4GiB_small_host_50pct", ram: 4 * GiB, want: 2 * GiB},
-		{name: "7.55GiB_c6a_xlarge_50pct", ram: (755 * GiB) / 100, want: (((755 * GiB) / 100) / 100) * 50 + ((((755 * GiB) / 100) % 100) * 50) / 100},
+		{name: "7.55GiB_c6a_xlarge_50pct", ram: (755 * GiB) / 100, want: (((755*GiB)/100)/100)*50 + ((((755*GiB)/100)%100)*50)/100},
 		{name: "8GiB_small_host_50pct", ram: 8 * GiB, want: 4 * GiB},
 		{name: "10GiB_small_host_cutoff_50pct", ram: 10 * GiB, want: 5 * GiB},
 		// Large hosts (> 10 GiB) keep 60% unchanged.
-		{name: "12GiB_large_host_60pct", ram: 12 * GiB, want: (12 * GiB / 100) * 60 + ((12*GiB)%100)*60/100},
+		{name: "12GiB_large_host_60pct", ram: 12 * GiB, want: (12*GiB/100)*60 + ((12*GiB)%100)*60/100},
 		// 16 GiB * 60% = 9.6 GiB (leaves 6.4 GiB >= 2 GiB).
-		{name: "16GiB", ram: 16 * GiB, want: (16 * GiB / 100) * 60 + ((16*GiB)%100)*60/100},
+		{name: "16GiB", ram: 16 * GiB, want: (16*GiB/100)*60 + ((16*GiB)%100)*60/100},
 		// 32 GiB * 60% = 19.2 GiB.
-		{name: "32GiB", ram: 32 * GiB, want: (32 * GiB / 100) * 60 + ((32*GiB)%100)*60/100},
+		{name: "32GiB", ram: 32 * GiB, want: (32*GiB/100)*60 + ((32*GiB)%100)*60/100},
 		// 384 GiB * 60% = 230.4 GiB.
-		{name: "384GiB", ram: 384 * GiB, want: (384 * GiB / 100) * 60 + ((384*GiB)%100)*60/100},
+		{name: "384GiB", ram: 384 * GiB, want: (384*GiB/100)*60 + ((384*GiB)%100)*60/100},
 	}
 
 	for _, tc := range cases {
@@ -68,11 +68,11 @@ func TestPGWireMemoryDetectionParsing(t *testing.T) {
 
 	// Cgroup v2 root + nested limit picks the tightest positive finite limit.
 	fakeFiles := map[string][]byte{
-		"/sys/fs/cgroup/memory.max":                             []byte("max\n"),
-		"/sys/fs/cgroup/memory/memory.limit_in_bytes":           []byte("9223372036854771712\n"),
-		"/proc/self/cgroup":                                     []byte("0::/kubepods/pod123\n"),
-		"/sys/fs/cgroup/kubepods/memory.max":                    []byte("8589934592\n"),
-		"/sys/fs/cgroup/kubepods/pod123/memory.max":             []byte("4294967296\n"),
+		"/sys/fs/cgroup/memory.max":                   []byte("max\n"),
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes": []byte("9223372036854771712\n"),
+		"/proc/self/cgroup":                           []byte("0::/kubepods/pod123\n"),
+		"/sys/fs/cgroup/kubepods/memory.max":          []byte("8589934592\n"),
+		"/sys/fs/cgroup/kubepods/pod123/memory.max":   []byte("4294967296\n"),
 	}
 	reader := func(p string) ([]byte, error) {
 		b, ok := fakeFiles[p]

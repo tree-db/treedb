@@ -868,11 +868,11 @@ func TestDictEvalSpillStore_BoundedOpenWritersAndAppendReopen(t *testing.T) {
 
 	t.Run("Concurrent160Parts_TightCap8_WithDropBuffers", func(t *testing.T) {
 		const (
-			numParts    = 160
-			maxOpen     = 8
-			numWorkers  = 16 // intentionally > maxOpen to exercise writerCond waiting
-			roundsPerW  = 4
-			maxMem      = 2 << 20
+			numParts   = 160
+			maxOpen    = 8
+			numWorkers = 16 // intentionally > maxOpen to exercise writerCond waiting
+			roundsPerW = 4
+			maxMem     = 2 << 20
 		)
 		var curMem, peakMem atomic.Int64
 		store := newDictEvalSpillStoreWithMaxOpen(numParts, maxOpen, maxMem, &curMem, &peakMem, "")

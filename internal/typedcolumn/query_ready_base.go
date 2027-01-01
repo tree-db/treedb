@@ -363,20 +363,20 @@ func (p *QueryReadyBaseStreamingPlanner) SetMaxEmitWorkers(workers int) {
 }
 
 type queryReadyBaseStreamingPart struct {
-	ordinal           int
-	sourceGeneration  uint64
-	primaryIDMode     QueryReadyPrimaryIDMode
-	primaryIDBase     int64
-	partID            uint64
-	rows              int
-	imageBytes        int
-	imageChecksum     [sha256.Size]byte
-	executionBytes    int
-	executionUpper    int64
-	executionChecksum [sha256.Size]byte
-	executionColumns  int
-	imageOffset       int
-	executionOffset   int
+	ordinal             int
+	sourceGeneration    uint64
+	primaryIDMode       QueryReadyPrimaryIDMode
+	primaryIDBase       int64
+	partID              uint64
+	rows                int
+	imageBytes          int
+	imageChecksum       [sha256.Size]byte
+	executionBytes      int
+	executionUpper      int64
+	executionChecksum   [sha256.Size]byte
+	executionColumns    int
+	imageOffset         int
+	executionOffset     int
 	dictUpperBytes      int64
 	metadataDecompBytes int64
 }

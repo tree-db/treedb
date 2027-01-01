@@ -54,10 +54,10 @@ func TestTryLookupColumnarSemiJoin_Int64DomainSet(t *testing.T) {
 	spec := &LookupSpec{
 		ForeignCollection: "ord_fk_items",
 		LocalField:        "fk",
-		ForeignField:  "fk",
-		ForeignFields: []string{"label"},
-		As:            "joined",
-		JoinKind:      JoinLeft,
+		ForeignField:      "fk",
+		ForeignFields:     []string{"label"},
+		As:                "joined",
+		JoinKind:          JoinLeft,
 	}
 	cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
 	var stats ExecutionStats
@@ -141,10 +141,10 @@ func BenchmarkColumnarSemiJoin_500kKeys(b *testing.B) {
 	spec := &LookupSpec{
 		ForeignCollection: "bench_fk",
 		LocalField:        "fk",
-		ForeignField:  "fk",
-		ForeignFields: []string{"v"},
-		As:            "joined",
-		JoinKind:      JoinLeft,
+		ForeignField:      "fk",
+		ForeignFields:     []string{"v"},
+		As:                "joined",
+		JoinKind:          JoinLeft,
 	}
 	cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
 	b.ReportAllocs()

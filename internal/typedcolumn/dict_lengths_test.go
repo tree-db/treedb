@@ -61,10 +61,10 @@ func TestDictLengthsV1RoundTripAllVariants(t *testing.T) {
 	utf8Multi := []string{
 		"",
 		"ascii-only",
-		"привет мир",            // Cyrillic (2 bytes/rune)
-		"東京タワー",                 // CJK (3 bytes/rune)
-		"🚀🔥✨",                   // Emoji (4 bytes/rune)
-		"mix-café-日本語-🎉",        // Mixed 1/2/3/4 bytes/rune
+		"привет мир",             // Cyrillic (2 bytes/rune)
+		"東京タワー",                  // CJK (3 bytes/rune)
+		"🚀🔥✨",                    // Emoji (4 bytes/rune)
+		"mix-café-日本語-🎉",         // Mixed 1/2/3/4 bytes/rune
 		strings.Repeat("é", 400), // >255 runes, >255 bytes
 	}
 	constRuneVarByte := []string{"aa", "éé", "漢漢", "🚀a"} // all 2 runes, byte lengths 2, 4, 6, 5
@@ -94,16 +94,16 @@ func TestDictLengthsV1RoundTripAllVariants(t *testing.T) {
 	largeVals[len(largeVals)-1] = strings.Repeat("L", 70000)
 
 	allDicts := map[string][]string{
-		"ascii_empty":       asciiWithEmpty,
-		"ascii_no_empty":    asciiNoEmpty,
-		"utf8_multi":        utf8Multi,
-		"const_rune_vbyte":  constRuneVarByte,
-		"const_both":        constBoth,
-		"single_empty":      singleEmpty,
-		"single_non_empty":  singleNonEmpty,
-		"empty_dict":        emptyDict,
-		"invalid_utf8":      invalidUTF8,
-		"large_u32_mixed":   largeVals,
+		"ascii_empty":      asciiWithEmpty,
+		"ascii_no_empty":   asciiNoEmpty,
+		"utf8_multi":       utf8Multi,
+		"const_rune_vbyte": constRuneVarByte,
+		"const_both":       constBoth,
+		"single_empty":     singleEmpty,
+		"single_non_empty": singleNonEmpty,
+		"empty_dict":       emptyDict,
+		"invalid_utf8":     invalidUTF8,
+		"large_u32_mixed":  largeVals,
 	}
 
 	colNames := make([]string, 0, len(allDicts))

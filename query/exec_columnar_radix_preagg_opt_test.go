@@ -722,9 +722,9 @@ func TestRadixDictPreAgg_MidCheckBailoutAndLowCardCollapse(t *testing.T) {
 
 	// End-to-end parity across Q16 & Q18 shapes: low-card, 1.5x medium-high-card, and high-card.
 	for _, tc := range []struct {
-		name      string
-		numRows   int
-		mode      string // "low", "mid_bail", "high_bail"
+		name    string
+		numRows int
+		mode    string // "low", "mid_bail", "high_bail"
 	}{
 		{"LowCardCollapse", 9000, "low"},
 		{"MidCheckBailout_1_5x", 10000, "mid_bail"},

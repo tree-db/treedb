@@ -615,9 +615,10 @@ type cowFlatCombiner struct {
 	poisoned    atomic.Bool
 	activeGroup *cowCombinerActiveGroup // guarded strictly by db.cow.writerMu
 
-	// Test-only hooks for wave failure/panic verification.
-	onWaveAfterAssignForTest     func(assignedCount int)
-	onNativeWaveMidAppendForTest func(memberIdx int) error
+	// Test-only hooks for wave failure/panic/teardown verification.
+	onWaveAfterAssignForTest          func(assignedCount int)
+	onNativeWaveMidAppendForTest      func(memberIdx int) error
+	onNativeWaveBeforeTeardownForTest func()
 
 	groups                 atomic.Uint64
 	coalescedCommits       atomic.Uint64
@@ -5311,6 +5312,9 @@ afterStepA:
 	// here; the leader still holds db.writeMu (shared) until it returns, so
 	// exclusive Close() cannot proceed until teardown finishes.
 	wakeFollowers()
+	if fn := fc.onNativeWaveBeforeTeardownForTest; fn != nil {
+		fn()
+	}
 	for i := 0; i < detachedOpeningCount; i++ {
 		if opening := scratch.detachedOpenings[i]; opening != nil {
 			scratch.detachedOpenings[i] = nil

@@ -378,6 +378,36 @@ func TestScanProjectedColumnsParallel_NullableIntGranulePruningAndPreDictSkip(t 
 	if got := dictDecodesAfter - dictDecodesBefore; got != 2 {
 		t.Fatalf("expected 2 per-column dictionary decodes on the 1 scanned part (gap part skipped pre-dict), got %d", got)
 	}
+	// Verify via the block cache itself that neither EventDate nor URL dict was
+	// cached for the pruned gap part (Part 0), while both were cached for Part 1.
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(context.Background(), columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepareColumnPhysicalScanSnapshotView: %v", err)
+	}
+	if len(view.TypedColumnPartRefs) != 2 {
+		closeView()
+		t.Fatalf("expected 2 typed column part refs, got %d", len(view.TypedColumnPartRefs))
+	}
+	gapRef := view.TypedColumnPartRefs[0].Ref
+	matchRef := view.TypedColumnPartRefs[1].Ref
+	rootDir := view.ColumnAssetRootDir
+	closeView()
+	gapKey, ok := columnBlockPartKeyForCleanRoot(rootDir, gapRef)
+	if !ok {
+		t.Fatalf("expected cacheable gap part key for %+v", gapRef)
+	}
+	matchKey, ok := columnBlockPartKeyForCleanRoot(rootDir, matchRef)
+	if !ok {
+		t.Fatalf("expected cacheable match part key for %+v", matchRef)
+	}
+	for _, colName := range []string{"EventDate", "URL"} {
+		if _, hit := cache.getDict(gapKey, colName, columnBlockDictModeValuesByCode); hit {
+			t.Fatalf("expected pruned gap part (Part 0) dict %q NOT cached", colName)
+		}
+		if _, hit := cache.getDict(matchKey, colName, columnBlockDictModeValuesByCode); !hit {
+			t.Fatalf("expected matching part (Part 1) dict %q to be cached", colName)
+		}
+	}
 
 	// Verify nullable NEQ / negated predicates stay conservative (never drop NULL granules!).
 	var nullCount atomic.Int64

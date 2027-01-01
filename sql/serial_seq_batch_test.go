@@ -651,29 +651,62 @@ func TestSerialSeq_BatchReserveAndPrefetchRunway(t *testing.T) {
 		}
 		var valsMu sync.Mutex
 		var persistedVals []int64
+		prefetchEntered := make(chan int64, 1)
+		releasePrefetch := make(chan struct{})
 		prefetchDone := make(chan persistEvent, 1)
 		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
-			err := origPersist(m, table, colName, val)
 			if table == tbl && colName == "id" {
 				valsMu.Lock()
 				persistedVals = append(persistedVals, val)
 				call := len(persistedVals)
 				valsMu.Unlock()
 				if call == 2 {
+					prefetchEntered <- val
+					<-releasePrefetch
+				}
+				err := origPersist(m, table, colName, val)
+				if call == 2 {
 					prefetchDone <- persistEvent{val: val, err: err}
 				}
+				return err
 			}
-			return err
+			return origPersist(m, table, colName, val)
 		}
 
 		wantCount := int(serialReserveBlockSize) + 1234
-		start, err := nextSerialValues(ctx, mgr, col, tbl, "id", wantCount)
-		if err != nil || start != 1 {
-			t.Fatalf("nextSerialValues(%d) = (%d, %v), want (1, nil)", wantCount, start, err)
+		type allocResult struct {
+			start int64
+			err   error
 		}
+		allocDone := make(chan allocResult, 1)
+		go func() {
+			start, err := nextSerialValues(ctx, mgr, col, tbl, "id", wantCount)
+			allocDone <- allocResult{start: start, err: err}
+		}()
 		// Large batch (> blockSize) must reserve the full batch in a single
-		// synchronous persist (vals[0] == wantCount), then schedule one async
-		// prefetch for the next runway block (wantCount + serialReserveBlockSize).
+		// synchronous persist (vals[0] == wantCount) and return WITHOUT blocking
+		// on the gated async runway prefetch write (call 2).
+		select {
+		case res := <-allocDone:
+			if res.err != nil || res.start != 1 {
+				close(releasePrefetch)
+				t.Fatalf("nextSerialValues(%d) = (%d, %v), want (1, nil)", wantCount, res.start, res.err)
+			}
+		case <-time.After(3 * time.Second):
+			close(releasePrefetch)
+			t.Fatalf("nextSerialValues(%d) blocked on gated async runway prefetch write", wantCount)
+		}
+		select {
+		case target := <-prefetchEntered:
+			if target != int64(wantCount)+serialReserveBlockSize {
+				close(releasePrefetch)
+				t.Fatalf("async prefetch target = %d, want %d", target, int64(wantCount)+serialReserveBlockSize)
+			}
+		case <-time.After(3 * time.Second):
+			close(releasePrefetch)
+			t.Fatalf("large batch did not launch async runway prefetch")
+		}
+		close(releasePrefetch)
 		select {
 		case ev := <-prefetchDone:
 			if ev.err != nil {

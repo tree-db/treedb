@@ -405,51 +405,102 @@ func TestFixedWALAheadW41_ConcurrentPrepareWhileInitializing_Race(t *testing.T) 
 		t.Skip("fixed creation unsupported")
 	}
 
-	dir := t.TempDir()
-	j, err := openFixedTestCommandJournal(dir, CommandJournalOptions{CaptureStableResources: true})
-	if err != nil {
-		t.Fatalf("openFixedTestCommandJournal: %v", err)
-	}
-	defer func() { _ = j.Close() }()
-
-	if _, err := j.AppendCommand(fixedWALLifecycleFrame(t, 4096)); err != nil {
-		t.Fatalf("AppendCommand: %v", err)
-	}
-	if err := j.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-
-	var stop atomic.Bool
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for !stop.Load() {
-			if err := j.PrepareFixedWALCheckpointReserve(); err != nil {
-				t.Errorf("PrepareFixedWALCheckpointReserve: %v", err)
-				return
+	for _, tc := range []struct {
+		name    string
+		relaxed bool
+	}{
+		{name: "durable", relaxed: false},
+		{name: "relaxed", relaxed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			j, err := openFixedTestCommandJournal(dir, CommandJournalOptions{CaptureStableResources: true})
+			if err != nil {
+				t.Fatalf("openFixedTestCommandJournal: %v", err)
 			}
-		}
-	}()
+			defer func() { _ = j.Close() }()
 
-	for i := 0; i < 6; i++ {
-		relaxed := i%2 == 1
-		j.mu.Lock()
-		if j.fixedAhead != nil && j.fixedAhead.done {
-			_ = j.fixedWALAheadErrorLocked()
-		}
-		if j.fixedAhead == nil && j.fixedAheadWorkers == 0 {
-			if err := j.startFixedWALAheadSlotLocked(fixedWALPressureRotation, 8<<20, relaxed); err != nil {
+			if _, err := j.AppendCommand(fixedWALLifecycleFrame(t, 4096)); err != nil {
+				t.Fatalf("AppendCommand: %v", err)
+			}
+			if err := j.Flush(); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enteredOnce sync.Once
+			j.mu.Lock()
+			j.testFixedWALAheadInitGate = func(slot *fixedWALAheadSlot) {
+				if slot.reason == fixedWALPressureRotation {
+					enteredOnce.Do(func() { close(entered) })
+					<-release
+				}
+			}
+			if err := j.startFixedWALAheadSlotLocked(fixedWALPressureRotation, 8<<20, tc.relaxed); err != nil {
 				j.mu.Unlock()
-				stop.Store(true)
-				wg.Wait()
-				t.Fatalf("startFixedWALAheadSlotLocked(relaxed=%v): %v", relaxed, err)
+				close(release)
+				t.Fatalf("startFixedWALAheadSlotLocked(relaxed=%v): %v", tc.relaxed, err)
 			}
-		}
-		j.mu.Unlock()
-		time.Sleep(5 * time.Millisecond)
-	}
+			pressureSlot := j.fixedAhead
+			wantSeq := j.segmentSeq
+			j.mu.Unlock()
 
-	stop.Store(true)
-	wg.Wait()
+			// Wait until the real pressure worker goroutine is paused inside init.
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				close(release)
+				t.Fatalf("pressure worker (relaxed=%v) did not reach init gate", tc.relaxed)
+			}
+
+			// Call PrepareFixedWALCheckpointReserve while the pressure slot is still unready/initializing.
+			if err := j.PrepareFixedWALCheckpointReserve(); err != nil {
+				close(release)
+				t.Fatalf("PrepareFixedWALCheckpointReserve(relaxed=%v): %v", tc.relaxed, err)
+			}
+
+			j.mu.Lock()
+			cancelled := pressureSlot.cancelled
+			cancelledAtom := pressureSlot.cancelledAtomic.Load()
+			ready := pressureSlot.ready
+			pendingSeq := j.pendingCheckpointReserveSeq
+			j.mu.Unlock()
+			if ready {
+				close(release)
+				t.Fatalf("expected pressure slot (relaxed=%v) to remain unready while paused at init gate", tc.relaxed)
+			}
+			if !cancelled || !cancelledAtom {
+				close(release)
+				t.Fatalf("expected unready pressure slot (relaxed=%v) cancelled before release: cancelled=%v atomic=%v", tc.relaxed, cancelled, cancelledAtom)
+			}
+			if pendingSeq != wantSeq {
+				close(release)
+				t.Fatalf("expected pendingCheckpointReserveSeq=%d, got %d", wantSeq, pendingSeq)
+			}
+
+			close(release)
+
+			// Wait deterministically for the cancelled pressure worker to finish
+			// disposal. Note that pendingCheckpointReserveSeq causes it to spawn
+			// a replacement forced checkpoint reserve worker on exit.
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				j.mu.Lock()
+				done := pressureSlot.done
+				aheadErr := j.fixedAheadErr
+				j.mu.Unlock()
+				if done {
+					if aheadErr != nil {
+						t.Fatalf("unexpected fixedAheadErr after cancelling pressure worker (relaxed=%v): %v", tc.relaxed, aheadErr)
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("cancelled pressure worker (relaxed=%v) did not finish disposal", tc.relaxed)
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		})
+	}
 }

@@ -1453,6 +1453,16 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 		}
 	}
 	if hasSelectSubquery {
+		// Decline native fast path if a SELECT output alias collides with a real
+		// input column when GROUP BY is present (native GROUP BY substitutes
+		// output aliases ahead of input columns).
+		if len(stmt.GroupBy) > 0 {
+			for _, item := range stmt.Select {
+				if item.Alias != "" && curScope.columns[item.Alias] {
+					return nil, nil, nil, nil, false, nil
+				}
+			}
+		}
 		for _, item := range stmt.Select {
 			supported, err := ec.exprHasSupportedNativeScalarSubqueries(item.Expr, curScope)
 			if err != nil {
@@ -1545,6 +1555,7 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 		fallbackSelect = resolvedSelect
 	}
 
+	savedBudgetAfterSelect := ec.budget.used
 	resolvedHaving := stmt.Having
 	var fallbackHaving Expr
 	if hasHavingSubquery {
@@ -1554,7 +1565,7 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 			if isFatalNativeScalarSubqueryErr(err) {
 				return nil, nil, nil, nil, false, err
 			}
-			ec.budget.used = savedBudgetUsed
+			ec.budget.used = savedBudgetAfterSelect
 			return nil, fallbackWhere, fallbackSelect, nil, false, nil
 		}
 		fallbackHaving = resolvedHaving

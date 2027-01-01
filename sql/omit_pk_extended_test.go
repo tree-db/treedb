@@ -711,6 +711,66 @@ func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
 			t.Fatalf("got %v want [[1 1] [1 2]]", rows)
 		}
 	})
+
+	// 11. JSON path segment matching source alias (payload.h.value AS h) must keep payload.
+	t.Run("json_path_segment_matching_table_alias", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE rr_jp (id BIGINT NOT NULL, payload JSONB) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE rr_jp: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO rr_jp VALUES (1, '{"h":{"value":"ok"}}')`); err != nil {
+			t.Fatalf("INSERT rr_jp: %v", err)
+		}
+		var v string
+		var rn int64
+		if err := db.QueryRow(`SELECT h.payload.h.value, ROW_NUMBER() OVER () FROM rr_jp h`).Scan(&v, &rn); err != nil {
+			t.Fatalf("SELECT h.payload.h.value: %v", err)
+		}
+		if v != "ok" || rn != 1 {
+			t.Fatalf("got (%q, %d), want (\"ok\", 1)", v, rn)
+		}
+	})
+
+	// 12. GROUP BY input-column precedence when SELECT scalar subquery alias matches column name.
+	t.Run("groupby_input_column_precedence_over_scalar_alias", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE rr_gb (k BIGINT NOT NULL) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE rr_gb: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO rr_gb VALUES (1), (2), (2)`); err != nil {
+			t.Fatalf("INSERT rr_gb: %v", err)
+		}
+		_, rows := queryAllRowsNormalized(t, db, `SELECT (SELECT 1) AS k, COUNT(*) FROM rr_gb GROUP BY k ORDER BY COUNT(*)`)
+		if len(rows) != 2 {
+			t.Fatalf("expected 2 groups (input column k has 2 distinct values), got %v", rows)
+		}
+	})
+
+	// 13. Inner JSON arrow alias shadowing outer omit-PK alias must NOT demand outer _doc.
+	t.Run("inner_json_arrow_alias_shadows_outer_omit_pk", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE rr_outer_none (id BIGINT NOT NULL) ENGINE = column WITH (document_format = 'json', retained_payload = 'none', omit_primary_key_index = true) ORDER BY (id)`); err != nil {
+			t.Fatalf("CREATE rr_outer_none: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE rr_inner_doc (id BIGINT NOT NULL, key TEXT) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE rr_inner_doc: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO rr_inner_doc VALUES (1, 'v')`); err != nil {
+			t.Fatalf("INSERT rr_inner_doc: %v", err)
+		}
+		ndjsonPath := filepath.Join(dir, "outer_none.ndjson")
+		if err := os.WriteFile(ndjsonPath, []byte("{\"id\":1}\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`COPY rr_outer_none FROM '%s' (FORMAT ndjson, COMPACT true)`, ndjsonPath)); err != nil {
+			t.Fatalf("COPY rr_outer_none: %v", err)
+		}
+		var id int64
+		var v string
+		if err := db.QueryRow(`SELECT h.id, (SELECT h->>'key' FROM rr_inner_doc h LIMIT 1) FROM rr_outer_none h`).Scan(&id, &v); err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		if id != 1 || v != "v" {
+			t.Fatalf("got (%d, %q), want (1, \"v\")", id, v)
+		}
+	})
 }
 
 func BenchmarkOmitPKExtended_AnalyticalQueries(b *testing.B) {

@@ -4304,7 +4304,11 @@ func (ec *extendedExecCtx) loadTableSourceWithProjection(name, alias string, pro
 		if partMeta, isPart, pErr := lookupPartitionedParent(ec.mgr, name); pErr != nil {
 			return nil, pErr
 		} else if isPart {
-			return ec.loadPartitionedTableSource(col, partMeta, name, alias, proj.where)
+			partWhere := proj.where
+			if proj.infallibleWhereOnly {
+				partWhere = nil
+			}
+			return ec.loadPartitionedTableSource(col, partMeta, name, alias, partWhere)
 		}
 		if ec.loadTable != nil {
 			return ec.loadTable(ec.ctx, col, name, alias, ec.budget)
@@ -5117,7 +5121,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		if allAliases[p0] {
 			return
 		}
-		if len(id.Parts) >= 3 && sourceMatchesQualifier(id.Parts[1], alias, tableName) {
+		if len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && sourceMatchesQualifier(id.Parts[1], alias, tableName) {
 			recordCol(id.Parts[2], false, false, false, nil)
 			return
 		}
@@ -5139,7 +5143,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		case *IdentExpr:
 			recordIdent(n, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *JSONPathExpr:
-			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 && sourceMatchesQualifier(id.Parts[0], alias, tableName) {
+			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 && !(isSubquery && subAliases[id.Parts[0]]) && sourceMatchesQualifier(id.Parts[0], alias, tableName) {
 				proj.needDoc = true
 				recordCol(id.Parts[0], false, false, isSubquery, subInnerCols)
 				return
@@ -5569,7 +5573,9 @@ func (ec *extendedExecCtx) buildCTESemiJoinPushdown(stmt *SelectStmt, fromAlias 
 		if len(uniq) == 0 {
 			return nil, true
 		}
+		savedUsed := ec.budget.used
 		if err := ec.budget.addBytes(int64(len(uniq))*96 + 64); err != nil {
+			ec.budget.used = savedUsed
 			return nil, false
 		}
 		lits := make([]LiteralExpr, len(uniq))
@@ -5602,7 +5608,9 @@ func (ec *extendedExecCtx) buildCTESemiJoinPushdown(stmt *SelectStmt, fromAlias 
 	if len(uniq) == 0 {
 		return nil, true
 	}
+	savedUsed := ec.budget.used
 	if err := ec.budget.addBytes(int64(len(uniq))*96 + extraBytes + 64); err != nil {
+		ec.budget.used = savedUsed
 		return nil, false
 	}
 	lits := make([]LiteralExpr, len(uniq))
@@ -5770,18 +5778,30 @@ func (ec *extendedExecCtx) compilePushdownWhereFilter(
 	}
 	conjs := splitAndConjuncts(where)
 	var pushed []*query.Expr
-	for _, conj := range conjs {
+	for i, conj := range conjs {
 		if infallibleOnly {
 			if !exprIsInfallibleSingleTable(conj, name, alias, schemaColSet) {
 				continue
 			}
 		} else if !exprIsSafeForSingleTablePushdown(conj, name, alias, schemaColSet) {
+			// Avoid dropping NULL rows via a pushed prefix when an unpushed
+			// suffix conjunct can fail (SQL AND still evaluates the suffix on NULL).
+			for _, rem := range conjs[i:] {
+				if !exprIsInfallibleNoSideEffects(rem) {
+					return nil
+				}
+			}
 			break
 		}
 		qe, err := sc.lowerWhere(conj)
 		if err != nil {
 			if infallibleOnly {
 				continue
+			}
+			for _, rem := range conjs[i:] {
+				if !exprIsInfallibleNoSideEffects(rem) {
+					return nil
+				}
 			}
 			break
 		}

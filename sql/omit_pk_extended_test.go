@@ -541,6 +541,118 @@ func TestOmitPKExtendedSQL_NativeDecorrelatedSelectAndHavingSkipMemTable(t *test
 	_ = query.QueryOptions{}
 }
 
+func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
+	dir := t.TempDir()
+	mgr, db, closeFn := jsonbenchOpenDBWithCopy(t, dir, true)
+	defer closeFn()
+
+	stmts := []string{
+		`CREATE TABLE rr_l (id BIGINT NOT NULL, status BIGINT NOT NULL, n BIGINT NOT NULL, x BIGINT NOT NULL, arr BIGINT[]) ENGINE = row`,
+		`CREATE TABLE rr_r (id BIGINT NOT NULL, status BIGINT NOT NULL, den BIGINT NOT NULL, keep BIGINT NOT NULL) ENGINE = row`,
+		`INSERT INTO rr_l VALUES (1, 1, 2, 99, ARRAY[1, 2])`,
+		`INSERT INTO rr_r VALUES (1, 0, 0, 0)`,
+		`CREATE TABLE rr_doc (id BIGINT NOT NULL, payload TEXT) ENGINE = column WITH (document_format = 'json', retained_payload = 'non-column') ORDER BY (id)`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("setup %s: %v", s, err)
+		}
+	}
+	docCol, err := mgr.OpenCollection("rr_doc")
+	if err != nil {
+		t.Fatalf("OpenCollection rr_doc: %v", err)
+	}
+	if _, err := docCol.Insert([]byte("d1"), []byte(`{"id":1,"payload":"ok","extra":[9,10]}`)); err != nil {
+		t.Fatalf("insert rr_doc: %v", err)
+	}
+
+	// 1. Unqualified WHERE status = 1 in INNER JOIN must bind left-first (keep l.status=1, r.status=0).
+	t.Run("unqualified_where_binds_left_in_join", func(t *testing.T) {
+		var ls, rs int64
+		var rn int64
+		err := db.QueryRow(`SELECT l.status, r.status, ROW_NUMBER() OVER () FROM rr_l l JOIN rr_r r ON l.id = r.id WHERE status = 1`).Scan(&ls, &rs, &rn)
+		if err != nil || ls != 1 || rs != 0 || rn != 1 {
+			t.Fatalf("got (%d,%d,%d,err=%v) want (1,0,1,nil)", ls, rs, rn, err)
+		}
+	})
+
+	// 2. General JOIN ON with fallible expression must NOT be skipped by WHERE pushdown.
+	t.Run("join_on_fallible_error_not_suppressed", func(t *testing.T) {
+		rows, err := db.Query(`SELECT l.id, ROW_NUMBER() OVER () FROM rr_l l JOIN rr_r r ON l.id = r.id AND div(1, r.den) = 1 WHERE l.status = 999`)
+		if err == nil {
+			for rows.Next() {
+			}
+			err = rows.Err()
+			_ = rows.Close()
+		}
+		if err == nil {
+			t.Fatalf("expected division-by-zero error from JOIN ON, got nil")
+		}
+	})
+
+	// 3. UNNEST alias shadowing same-named base column must filter unnested element, not base column.
+	t.Run("unnest_alias_shadows_base_column", func(t *testing.T) {
+		var got int64
+		var rn int64
+		err := db.QueryRow(`SELECT x, ROW_NUMBER() OVER () FROM rr_l CROSS JOIN UNNEST(arr) AS x WHERE x = 1`).Scan(&got, &rn)
+		if err != nil || got != 1 || rn != 1 {
+			t.Fatalf("got (%d,%d,err=%v) want (1,1,nil)", got, rn, err)
+		}
+	})
+
+	// 4. Unqualified UNNEST(extra) on undeclared JSON array must retain _doc.
+	t.Run("unqualified_unnest_undeclared_doc_array", func(t *testing.T) {
+		_, rows := queryAllRowsNormalized(t, db, `SELECT e, ROW_NUMBER() OVER (ORDER BY e) FROM rr_doc CROSS JOIN UNNEST(extra) AS e ORDER BY e`)
+		if len(rows) != 2 || fmt.Sprint(rows[0][0]) != "9" || fmt.Sprint(rows[1][0]) != "10" {
+			t.Fatalf("got %v want [[9 1] [10 2]]", rows)
+		}
+	})
+
+	// 5. Nested LATERAL table-function args and 2nd+ VALUES row retain outer column t.n.
+	t.Run("lateral_tablefunc_and_values_all_rows", func(t *testing.T) {
+		_, rows1 := queryAllRowsNormalized(t, db, `SELECT u.id, s.g FROM rr_l u CROSS JOIN LATERAL (SELECT g FROM generate_series(1, u.n) AS s(g)) s ORDER BY s.g`)
+		if len(rows1) != 2 {
+			t.Fatalf("lateral tablefunc got %v want 2 rows", rows1)
+		}
+		_, rows2 := queryAllRowsNormalized(t, db, `SELECT u.id, v.x FROM rr_l u CROSS JOIN LATERAL (VALUES (0), (u.n)) AS v(x) ORDER BY v.x`)
+		if len(rows2) != 2 || fmt.Sprint(rows2[0][1]) != "0" || fmt.Sprint(rows2[1][1]) != "2" {
+			t.Fatalf("lateral values got %v want [[1 0] [1 2]]", rows2)
+		}
+	})
+
+	// 6. Speculative scalar subquery budget failure on empty outer table must not error.
+	t.Run("empty_outer_speculative_scalar_budget_deferred", func(t *testing.T) {
+		_, err := db.Exec(`CREATE TABLE rr_empty (id BIGINT NOT NULL) ENGINE = row`)
+		if err != nil {
+			t.Fatalf("CREATE rr_empty: %v", err)
+		}
+		_, err = db.Exec(`CREATE TABLE rr_big (s TEXT NOT NULL) ENGINE = row`)
+		if err != nil {
+			t.Fatalf("CREATE rr_big: %v", err)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`INSERT INTO rr_big VALUES ('%s')`, strings.Repeat("z", 4096))); err != nil {
+			t.Fatalf("INSERT rr_big: %v", err)
+		}
+		tightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(1<<20), tdbsql.WithMaxResultBytes(512))
+		defer func() { _ = tightDB.Close() }()
+		rows, err := tightDB.Query(`SELECT id, (SELECT s FROM rr_big LIMIT 1) FROM rr_empty`)
+		if err != nil {
+			t.Fatalf("empty outer query failed: %v", err)
+		}
+		count := 0
+		for rows.Next() {
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		_ = rows.Close()
+		if count != 0 {
+			t.Fatalf("expected 0 rows, got %d", count)
+		}
+	})
+}
+
 func BenchmarkOmitPKExtended_AnalyticalQueries(b *testing.B) {
 	dir := b.TempDir()
 	_, db, closeFn := jsonbenchOpenDBWithCopy(&testing.T{}, dir, true)

@@ -1315,9 +1315,6 @@ func (ec *extendedExecCtx) resolveSubqueriesForNative(e Expr, outer *outerScope,
 func isFatalNativeScalarSubqueryErr(err error) bool {
 	return errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, query.ErrMemoryLimitExceeded) ||
-		errors.Is(err, query.ErrScanLimitExceeded) ||
-		errors.Is(err, query.ErrResultSizeExceeded) ||
 		errors.Is(err, collections.ErrPrimaryKeyIndexOmitted)
 }
 
@@ -1528,6 +1525,7 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 
 	resolvedSelect := stmt.Select
 	var fallbackSelect []SelectItem
+	savedBudgetUsed := ec.budget.used
 	if hasSelectSubquery {
 		resolvedSelect = make([]SelectItem, len(stmt.Select))
 		for i, item := range stmt.Select {
@@ -1537,8 +1535,9 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 				if isFatalNativeScalarSubqueryErr(err) {
 					return nil, nil, nil, nil, false, err
 				}
-				// Fall back so evalSelectWithMode preserves exact zero-row
-				// deferral for SELECT scalar subqueries.
+				// Discard speculative charges and fall back so evalSelectWithMode
+				// preserves exact zero-row deferral for SELECT scalar subqueries.
+				ec.budget.used = savedBudgetUsed
 				return nil, fallbackWhere, nil, nil, false, nil
 			}
 			resolvedSelect[i].Expr = re
@@ -1555,6 +1554,7 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 			if isFatalNativeScalarSubqueryErr(err) {
 				return nil, nil, nil, nil, false, err
 			}
+			ec.budget.used = savedBudgetUsed
 			return nil, fallbackWhere, fallbackSelect, nil, false, nil
 		}
 		fallbackHaving = resolvedHaving

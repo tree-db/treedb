@@ -2800,11 +2800,14 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		}
 	} else {
 		proj := ec.buildMemTableProjection(stmt, stmt.From.Name, primaryAlias)
-		if stmt.Join == nil && len(stmt.ExtraJoins) == 0 {
-			proj.where = stmt.Where
-		} else if stmt.Join != nil && !stmt.Join.IsRight && !stmt.Join.IsFull && !hasRightOrFullJoin(stmt.ExtraJoins) {
-			proj.where = stmt.Where
-			proj.infallibleWhereOnly = true
+		if stmt.Unnest == nil {
+			if stmt.Join == nil && len(stmt.ExtraJoins) == 0 {
+				proj.where = stmt.Where
+			} else if stmt.Join != nil && !stmt.Join.IsRight && !stmt.Join.IsFull &&
+				!hasRightOrFullJoin(stmt.ExtraJoins) && joinChainOnIsSafeForWherePushdown(stmt.Join, stmt.ExtraJoins) {
+				proj.where = stmt.Where
+				proj.infallibleWhereOnly = true
+			}
 		}
 		if semiWhere, emptyJoin := ec.buildCTESemiJoinPushdown(stmt, primaryAlias); emptyJoin {
 			proj.emptyResult = true
@@ -2814,6 +2817,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			} else {
 				proj.where = semiWhere
 			}
+		}
+		if zeroRowMode {
+			proj.emptyResult = true
 		}
 		src, err = ec.loadTableSourceWithProjection(stmt.From.Name, stmt.From.Alias, proj)
 		if err != nil {
@@ -2900,10 +2906,6 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			}
 		} else {
 			rproj := ec.buildMemTableProjection(stmt, j.Table, rightAlias)
-			if j.Kind == query.JoinInner && !j.IsRight && !j.IsFull && !hasRightOrFullJoin(stmt.ExtraJoins) && stmt.Where != nil {
-				rproj.where = stmt.Where
-				rproj.infallibleWhereOnly = true
-			}
 			rightTbl, jErr = ec.loadTableSourceWithProjection(j.Table, rightAlias, rproj)
 			if jErr != nil {
 				return jErr
@@ -4641,6 +4643,69 @@ func hasRightOrFullJoin(joins []*JoinClause) bool {
 	return false
 }
 
+// joinChainOnIsSafeForWherePushdown reports whether every JOIN ON clause in
+// the chain is a plain equality join (OnExpr == nil) or an infallible,
+// side-effect-free predicate so pushing a WHERE conjunct ahead of the join
+// cannot suppress an error or side effect inside ON.
+func joinChainOnIsSafeForWherePushdown(first *JoinClause, extra []*JoinClause) bool {
+	check := func(j *JoinClause) bool {
+		if j == nil || j.OnExpr == nil {
+			return true
+		}
+		return exprIsInfallibleNoSideEffects(j.OnExpr)
+	}
+	if !check(first) {
+		return false
+	}
+	for _, ej := range extra {
+		if !check(ej) {
+			return false
+		}
+	}
+	return true
+}
+
+func exprIsInfallibleNoSideEffects(e Expr) bool {
+	if e == nil {
+		return true
+	}
+	switch n := e.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return true
+	case *UnaryExpr:
+		switch n.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			return exprIsInfallibleNoSideEffects(n.Child)
+		default:
+			return false
+		}
+	case *BinaryExpr:
+		switch n.Op {
+		case query.OpAnd, query.OpOr,
+			query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+			return exprIsInfallibleNoSideEffects(n.Left) && exprIsInfallibleNoSideEffects(n.Right)
+		default:
+			return false
+		}
+	case *BetweenExpr:
+		return exprIsInfallibleNoSideEffects(n.Child) &&
+			exprIsInfallibleNoSideEffects(n.Low) &&
+			exprIsInfallibleNoSideEffects(n.High)
+	case *InExpr:
+		if !exprIsInfallibleNoSideEffects(n.Child) {
+			return false
+		}
+		for _, item := range n.List {
+			if !exprIsInfallibleNoSideEffects(item) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func sourceMatchesQualifier(qual, alias, tableName string) bool {
 	if qual == "" {
 		return false
@@ -4937,7 +5002,11 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		}
 	}
 
-	hasOtherSource := stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil
+	hasOtherSource := stmt.Join != nil || len(stmt.ExtraJoins) > 0
+	unnestAlias := ""
+	if stmt.Unnest != nil {
+		unnestAlias = stmt.Unnest.Alias
+	}
 
 	for _, item := range stmt.Select {
 		if item.Alias != "" {
@@ -4965,6 +5034,10 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			if !isUnqual || !subInnerCols[col] {
 				proj.unqualCols[col] = true
 			}
+			return
+		}
+		if isUnqual && unnestAlias != "" && col == unnestAlias {
+			// Output alias of UNNEST (not an undeclared field on this base table).
 			return
 		}
 		if isUnqual && hasOtherSource {
@@ -5136,9 +5209,29 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 				walkSubquery(cte.Query, mergedAliases, mergedCols)
 			}
 		}
+		walkTableFunc := func(tf *TableFunc) {
+			if tf == nil {
+				return
+			}
+			for _, arg := range tf.Args {
+				walkExpr(arg, false, true, mergedAliases, mergedCols)
+			}
+			if tf.JSONTable != nil {
+				walkExpr(tf.JSONTable.CtxExpr, false, true, mergedAliases, mergedCols)
+				walkExpr(tf.JSONTable.PathExpr, false, true, mergedAliases, mergedCols)
+				for _, ve := range tf.JSONTable.VarExprs {
+					walkExpr(ve, false, true, mergedAliases, mergedCols)
+				}
+				for _, c := range tf.JSONTable.Cols {
+					walkExpr(c.EmpDefExpr, false, true, mergedAliases, mergedCols)
+					walkExpr(c.ErrDefExpr, false, true, mergedAliases, mergedCols)
+				}
+			}
+		}
 		if sub.From.Subquery != nil {
 			walkSubquery(sub.From.Subquery, mergedAliases, mergedCols)
 		}
+		walkTableFunc(sub.From.TableFunc)
 		walkJoin := func(j *JoinClause) {
 			if j == nil {
 				return
@@ -5146,6 +5239,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			if j.Subquery != nil {
 				walkSubquery(j.Subquery, mergedAliases, mergedCols)
 			}
+			walkTableFunc(j.TableFunc)
 			if j.leftIdent != nil {
 				walkExpr(j.leftIdent, false, true, mergedAliases, mergedCols)
 			}
@@ -5157,6 +5251,11 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		walkJoin(sub.Join)
 		for _, ej := range sub.ExtraJoins {
 			walkJoin(ej)
+		}
+		for _, row := range sub.Values {
+			for _, ve := range row {
+				walkExpr(ve, false, true, mergedAliases, mergedCols)
+			}
 		}
 		for _, item := range sub.Select {
 			if item.Star {
@@ -5215,13 +5314,17 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		walkExpr(item.Expr, false, false, nil, nil)
 	}
 
-	// UNNEST clause.
+	// UNNEST clause (use saved unnestAlias="" while scanning the input path so
+	// an input column with the same name as the UNNEST output alias is retained).
 	if stmt.Unnest != nil {
+		savedUnnestAlias := unnestAlias
+		unnestAlias = ""
 		if stmt.Unnest.PathIdent != nil {
 			walkExpr(stmt.Unnest.PathIdent, false, false, nil, nil)
 		} else if stmt.Unnest.Path != "" {
 			recordIdent(&IdentExpr{Parts: strings.Split(stmt.Unnest.Path, ".")}, false, false, nil, nil)
 		}
+		unnestAlias = savedUnnestAlias
 	}
 
 	// JOIN clauses.
@@ -5775,7 +5878,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 			if needDoc && !metaOmitsPrimaryKeyIndex(meta) && meta.Options.RowSchema == nil {
 				seenExtra := make(map[string]bool)
 				addExtra := func(cn string) {
-					if schemaColSet[cn] || seenExtra[cn] || cn == "_id" || cn == "_doc" {
+					if schemaColSet[cn] || seenExtra[cn] || cn == "_id" || cn == "_doc" || strings.ContainsAny(cn, `.\`) {
 						return
 					}
 					seenExtra[cn] = true

@@ -184,7 +184,9 @@ func isVolatileDecorrelateFuncName(name string) bool {
 	switch upper {
 	case "RANDOM", "GEN_RANDOM_UUID", "UUID_GENERATE_V4",
 		"NOW", "CURRENT_TIMESTAMP", "CLOCK_TIMESTAMP", "STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP",
-		"TIMEOFDAY", "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL":
+		"TIMEOFDAY", "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL", "SET_CONFIG",
+		"PG_SLEEP", "PG_SLEEP_FOR", "PG_SLEEP_UNTIL", "PG_CANCEL_BACKEND", "PG_TERMINATE_BACKEND",
+		"PG_RELOAD_CONF", "PG_ROTATE_LOGFILE", "TXID_CURRENT":
 		return true
 	}
 	return strings.HasPrefix(upper, "PG_ADVISORY") || strings.HasPrefix(upper, "PG_TRY_ADVISORY")
@@ -205,6 +207,38 @@ func exprIsVolatileForDecorrelate(e Expr) bool {
 		for _, a := range n.Args {
 			if exprIsVolatileForDecorrelate(a) {
 				return true
+			}
+		}
+		for _, ob := range n.OrderBy {
+			if exprIsVolatileForDecorrelate(ob.Expr) {
+				return true
+			}
+		}
+		for _, ob := range n.WithinGroup {
+			if exprIsVolatileForDecorrelate(ob.Expr) {
+				return true
+			}
+		}
+		return false
+	case *WindowExpr:
+		if n.Func != nil && exprIsVolatileForDecorrelate(n.Func) {
+			return true
+		}
+		if n.Over != nil {
+			for _, pb := range n.Over.PartitionBy {
+				if exprIsVolatileForDecorrelate(pb) {
+					return true
+				}
+			}
+			for _, ob := range n.Over.OrderBy {
+				if exprIsVolatileForDecorrelate(ob.Expr) {
+					return true
+				}
+			}
+			if n.Over.Frame != nil {
+				if exprIsVolatileForDecorrelate(n.Over.Frame.Start.Offset) || exprIsVolatileForDecorrelate(n.Over.Frame.End.Offset) {
+					return true
+				}
 			}
 		}
 		return false
@@ -328,6 +362,28 @@ func selectHasVolatileDecorrelate(sub *SelectStmt) bool {
 		if exprIsVolatileForDecorrelate(ob.Expr) {
 			return true
 		}
+	}
+	for _, row := range sub.Values {
+		for _, ve := range row {
+			if exprIsVolatileForDecorrelate(ve) {
+				return true
+			}
+		}
+	}
+	if sub.setOp != nil {
+		for _, br := range sub.setOp.branches {
+			if selectHasVolatileDecorrelate(br.rhs) {
+				return true
+			}
+		}
+		for _, ob := range sub.setOp.orderBy {
+			if exprIsVolatileForDecorrelate(ob.Expr) {
+				return true
+			}
+		}
+	}
+	if sub.recursive != nil && selectHasVolatileDecorrelate(sub.recursive.term) {
+		return true
 	}
 	return false
 }

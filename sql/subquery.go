@@ -1153,6 +1153,11 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 				return docSlot, nil, true
 			}
 		}
+		if name != "_id" && name != "_doc" {
+			if docSlot, ok := t.resolveSyntheticDocSlot(""); ok {
+				return docSlot, []string{name}, true
+			}
+		}
 		return -1, nil, false
 	}
 	if len(t.qualIndex) > 0 {
@@ -2800,15 +2805,14 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		}
 	} else {
 		proj := ec.buildMemTableProjection(stmt, stmt.From.Name, primaryAlias)
-		if stmt.Unnest == nil {
-			if stmt.Join == nil && len(stmt.ExtraJoins) == 0 {
+		if stmt.Join == nil && len(stmt.ExtraJoins) == 0 {
+			if stmt.Unnest == nil {
 				proj.where = stmt.Where
-			} else if stmt.Join != nil && !stmt.Join.Lateral && stmt.Join.TableFunc == nil && !hasLateralJoin(stmt.ExtraJoins) &&
-				!stmt.Join.IsRight && !stmt.Join.IsFull &&
-				!hasRightOrFullJoin(stmt.ExtraJoins) && joinChainOnIsSafeForWherePushdown(stmt.Join, stmt.ExtraJoins) &&
-				allWhereConjunctsSafeForJoinPushdown(stmt.Where, stmt.From.Name, primaryAlias, ec.mgr, stmt.From.Name) {
-				proj.where = stmt.Where
-				proj.infallibleWhereOnly = true
+				proj.partWhere = stmt.Where
+			} else if stmt.Where != nil {
+				// Keep partition pruning for base-table conjuncts while
+				// disabling scan-filter pushdown when UNNEST is present.
+				proj.partWhere = filterWhereConjunctsExcludingAlias(stmt.Where, stmt.Unnest.Alias, primaryAlias, stmt.From.Name)
 			}
 		}
 		if ec.loadTable == nil {
@@ -4306,11 +4310,7 @@ func (ec *extendedExecCtx) loadTableSourceWithProjection(name, alias string, pro
 		if partMeta, isPart, pErr := lookupPartitionedParent(ec.mgr, name); pErr != nil {
 			return nil, pErr
 		} else if isPart {
-			partWhere := proj.where
-			if proj.infallibleWhereOnly {
-				partWhere = nil
-			}
-			return ec.loadPartitionedTableSource(col, partMeta, name, alias, partWhere)
+			return ec.loadPartitionedTableSource(col, partMeta, name, alias, proj.partWhere)
 		}
 		if ec.loadTable != nil {
 			return ec.loadTable(ec.ctx, col, name, alias, ec.budget)
@@ -4630,83 +4630,99 @@ func metaOmitsPrimaryKeyIndex(meta collections.CollectionMeta) bool {
 }
 
 type memTableProjection struct {
-	allCols             bool
-	needID              bool
-	needDoc             bool
-	strictCols          map[string]bool // definitively attributed to this table (aliasable unqualified GROUP BY/HAVING/ORDER BY refs)
-	whereCols           map[string]bool // non-aliasable refs (WHERE, SELECT exprs, qualified refs, JOIN/UNNEST/LIMIT/OFFSET)
-	unqualCols          map[string]bool // possibly belonging to another table in a JOIN / subquery
-	selectAliases       map[string]bool // SELECT output aliases (exempt non-WHERE refs from triggering needDoc)
-	where               Expr            // optional WHERE pushdown filter
-	infallibleWhereOnly bool            // true on JOIN pushdown (only push infallible single-table predicates)
-	emptyResult         bool            // true when INNER JOIN against empty/all-NULL small CTE proves 0 rows
+	allCols       bool
+	needID        bool
+	needDoc       bool
+	strictCols    map[string]bool // definitively attributed to this table (aliasable unqualified GROUP BY/HAVING/ORDER BY refs)
+	whereCols     map[string]bool // non-aliasable refs (WHERE, SELECT exprs, qualified refs, JOIN/UNNEST/LIMIT/OFFSET)
+	unqualCols    map[string]bool // possibly belonging to another table in a JOIN / subquery
+	selectAliases map[string]bool // SELECT output aliases (exempt non-WHERE refs from triggering needDoc)
+	where         Expr            // optional single-table WHERE pushdown filter
+	partWhere     Expr            // optional partition-pruning filter (base table only)
+	emptyResult   bool            // true when INNER JOIN against empty/all-NULL small CTE proves 0 rows
 }
 
-func hasRightOrFullJoin(joins []*JoinClause) bool {
-	for _, j := range joins {
-		if j != nil && (j.IsRight || j.IsFull) {
-			return true
+func exprMentionsUnnestAlias(e Expr, unnestAlias, primaryAlias, tableName string) bool {
+	if e == nil || unnestAlias == "" {
+		return false
+	}
+	found := false
+	var walk func(cur Expr)
+	walk = func(cur Expr) {
+		if cur == nil || found {
+			return
+		}
+		switch n := cur.(type) {
+		case *LiteralExpr, *ParamExpr:
+		case *IdentExpr:
+			if len(n.Parts) > 0 && n.Parts[0] == unnestAlias && (len(n.Parts) == 1 || !sourceMatchesQualifier(n.Parts[0], primaryAlias, tableName)) {
+				found = true
+			}
+		case *BinaryExpr:
+			walk(n.Left)
+			walk(n.Right)
+		case *UnaryExpr:
+			walk(n.Child)
+		case *BetweenExpr:
+			walk(n.Child)
+			walk(n.Low)
+			walk(n.High)
+		case *InExpr:
+			walk(n.Child)
+			for _, item := range n.List {
+				walk(item)
+			}
+		case *LikeExpr:
+			walk(n.Child)
+			walk(n.Pattern)
+		case *CastExpr:
+			walk(n.Expr)
+		case *FuncExpr:
+			for _, a := range n.Args {
+				walk(a)
+			}
+		case *CaseExpr:
+			walk(n.Operand)
+			walk(n.Else)
+			for _, w := range n.Whens {
+				walk(w.Cond)
+				walk(w.Result)
+			}
+		case *ArrayExpr:
+			for _, el := range n.Elements {
+				walk(el)
+			}
+		case *SubscriptExpr:
+			walk(n.Target)
+			walk(n.Index)
+		case *JSONPathExpr:
+			walk(n.Target)
+		default:
+			found = true
 		}
 	}
-	return false
+	walk(e)
+	return found
 }
 
-func hasLateralJoin(joins []*JoinClause) bool {
-	for _, j := range joins {
-		if j != nil && j.Lateral {
-			return true
+func filterWhereConjunctsExcludingAlias(where Expr, unnestAlias, primaryAlias, tableName string) Expr {
+	if where == nil || unnestAlias == "" {
+		return where
+	}
+	var keep []Expr
+	for _, c := range splitAndConjuncts(where) {
+		if !exprMentionsUnnestAlias(c, unnestAlias, primaryAlias, tableName) {
+			keep = append(keep, c)
 		}
 	}
-	return false
-}
-
-// allWhereConjunctsSafeForJoinPushdown ensures that pushing a subset of WHERE
-// conjuncts into a left JOIN input cannot mask a fallible residual conjunct
-// (e.g. when a pushed comparison evaluates to NULL or FALSE before division by zero).
-func allWhereConjunctsSafeForJoinPushdown(where Expr, tableName, alias string, mgr *collections.CollectionManager, colName string) bool {
-	if where == nil {
-		return false
+	if len(keep) == 0 {
+		return nil
 	}
-	col, err := mgr.OpenCollection(colName)
-	if err != nil {
-		return false
+	out := keep[0]
+	for _, c := range keep[1:] {
+		out = &BinaryExpr{Op: query.OpAnd, Left: out, Right: c}
 	}
-	colNames := collectionDeclaredColumnNames(col.Meta())
-	if len(colNames) == 0 {
-		return false
-	}
-	schemaColSet := make(map[string]bool, len(colNames))
-	for _, cn := range colNames {
-		schemaColSet[cn] = true
-	}
-	for _, conj := range splitAndConjuncts(where) {
-		if !exprIsInfallibleSingleTable(conj, tableName, alias, schemaColSet) && !exprIsInfallibleNoSideEffects(conj) {
-			return false
-		}
-	}
-	return true
-}
-
-// joinChainOnIsSafeForWherePushdown reports whether every JOIN ON clause in
-// the chain is a plain equality join (OnExpr == nil) or an infallible,
-// side-effect-free predicate so pushing a WHERE conjunct ahead of the join
-// cannot suppress an error or side effect inside ON.
-func joinChainOnIsSafeForWherePushdown(first *JoinClause, extra []*JoinClause) bool {
-	check := func(j *JoinClause) bool {
-		if j == nil || j.OnExpr == nil {
-			return true
-		}
-		return exprIsInfallibleNoSideEffects(j.OnExpr)
-	}
-	if !check(first) {
-		return false
-	}
-	for _, ej := range extra {
-		if !check(ej) {
-			return false
-		}
-	}
-	return true
+	return out
 }
 
 func exprIsInfallibleNoSideEffects(e Expr) bool {
@@ -5390,10 +5406,17 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			if j == nil {
 				return
 			}
-			if j.Subquery != nil {
-				walkSubquery(j.Subquery, mergedAliases, mergedCols)
+			// Non-LATERAL join sources bind in the pre-source outer scope,
+			// matching lateralOuterBinding.rewriteSelect; only LATERAL join
+			// sources can see sibling bindings introduced by sub itself.
+			srcAliases, srcCols := outerAliases, outerInnerCols
+			if j.Lateral {
+				srcAliases, srcCols = mergedAliases, mergedCols
 			}
-			walkTableFunc(j.TableFunc, mergedAliases, mergedCols)
+			if j.Subquery != nil {
+				walkSubquery(j.Subquery, srcAliases, srcCols)
+			}
+			walkTableFunc(j.TableFunc, srcAliases, srcCols)
 			if j.leftIdent != nil {
 				walkExpr(j.leftIdent, false, true, mergedAliases, mergedCols)
 			}
@@ -5809,63 +5832,12 @@ func exprIsSafeForSingleTablePushdown(e Expr, tableName, alias string, schemaCol
 	return ok
 }
 
-func exprIsInfallibleSingleTable(e Expr, tableName, alias string, schemaColSet map[string]bool) bool {
-	if e == nil {
-		return false
-	}
-	switch n := e.(type) {
-	case *LiteralExpr, *ParamExpr:
-		return true
-	case *IdentExpr:
-		if len(n.Parts) == 1 {
-			return schemaColSet[n.Parts[0]]
-		}
-		if len(n.Parts) == 2 {
-			return sourceMatchesQualifier(n.Parts[0], alias, tableName) && schemaColSet[n.Parts[1]]
-		}
-		return false
-	case *UnaryExpr:
-		switch n.Op {
-		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
-			return exprIsInfallibleSingleTable(n.Child, tableName, alias, schemaColSet)
-		default:
-			return false
-		}
-	case *BinaryExpr:
-		switch n.Op {
-		case query.OpAnd, query.OpOr,
-			query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
-			return exprIsInfallibleSingleTable(n.Left, tableName, alias, schemaColSet) &&
-				exprIsInfallibleSingleTable(n.Right, tableName, alias, schemaColSet)
-		default:
-			return false
-		}
-	case *BetweenExpr:
-		return exprIsInfallibleSingleTable(n.Child, tableName, alias, schemaColSet) &&
-			exprIsInfallibleSingleTable(n.Low, tableName, alias, schemaColSet) &&
-			exprIsInfallibleSingleTable(n.High, tableName, alias, schemaColSet)
-	case *InExpr:
-		if !exprIsInfallibleSingleTable(n.Child, tableName, alias, schemaColSet) {
-			return false
-		}
-		for _, item := range n.List {
-			if !exprIsInfallibleSingleTable(item, tableName, alias, schemaColSet) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
-}
-
 func (ec *extendedExecCtx) compilePushdownWhereFilter(
 	col *collections.Collection,
 	meta collections.CollectionMeta,
 	name, alias string,
 	where Expr,
 	schemaColSet map[string]bool,
-	infallibleOnly bool,
 ) *query.Expr {
 	if where == nil || col == nil || len(schemaColSet) == 0 {
 		return nil
@@ -5886,11 +5858,7 @@ func (ec *extendedExecCtx) compilePushdownWhereFilter(
 	conjs := splitAndConjuncts(where)
 	var pushed []*query.Expr
 	for i, conj := range conjs {
-		if infallibleOnly {
-			if !exprIsInfallibleSingleTable(conj, name, alias, schemaColSet) {
-				continue
-			}
-		} else if !exprIsSafeForSingleTablePushdown(conj, name, alias, schemaColSet) {
+		if !exprIsSafeForSingleTablePushdown(conj, name, alias, schemaColSet) {
 			// Avoid dropping NULL rows via a pushed prefix when an unpushed
 			// suffix conjunct can fail (SQL AND still evaluates the suffix on NULL).
 			for _, rem := range conjs[i:] {
@@ -5902,9 +5870,6 @@ func (ec *extendedExecCtx) compilePushdownWhereFilter(
 		}
 		qe, err := sc.lowerWhere(conj)
 		if err != nil {
-			if infallibleOnly {
-				continue
-			}
 			for _, rem := range conjs[i:] {
 				if !exprIsInfallibleNoSideEffects(rem) {
 					return nil
@@ -6035,7 +6000,6 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 		}
 
 		var selectedCols []string
-		var extraDocCols []string
 		if allCols {
 			selectedCols = schemaColNames
 		} else {
@@ -6045,32 +6009,13 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 					selectedCols = append(selectedCols, cn)
 				}
 			}
-			if needDoc && !metaOmitsPrimaryKeyIndex(meta) && meta.Options.RowSchema == nil {
-				seenExtra := make(map[string]bool)
-				addExtra := func(cn string) {
-					if schemaColSet[cn] || seenExtra[cn] || cn == "_id" || cn == "_doc" || strings.ContainsAny(cn, `.\`) {
-						return
-					}
-					seenExtra[cn] = true
-					extraDocCols = append(extraDocCols, cn)
-				}
-				for cn := range proj.whereCols {
-					addExtra(cn)
-				}
-				for cn := range proj.strictCols {
-					if !proj.selectAliases[cn] {
-						addExtra(cn)
-					}
-				}
-				sort.Strings(extraDocCols)
-			}
-			if len(selectedCols) == 0 && len(extraDocCols) == 0 && !includeID && !includeDoc {
+			if len(selectedCols) == 0 && !includeID && !includeDoc {
 				selectedCols = []string{pickCheapFallbackColumn(meta, schemaColNames)}
 			}
 		}
 
-		cols := make([]string, 0, len(selectedCols)+len(extraDocCols)+2)
-		postProj := make([]query.NamedExpr, 0, len(selectedCols)+len(extraDocCols)+2)
+		cols := make([]string, 0, len(selectedCols)+2)
+		postProj := make([]query.NamedExpr, 0, len(selectedCols)+2)
 		idColIdx := -1
 		if includeID {
 			idColIdx = len(cols)
@@ -6084,11 +6029,6 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
 			}
 			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: expr})
-		}
-		extraDocStart := len(cols)
-		for _, cn := range extraDocCols {
-			cols = append(cols, cn)
-			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: query.Field(escapeRowFieldProjectorPathForMeta(meta, cn))})
 		}
 		docColIdx := -1
 		if includeDoc {
@@ -6111,11 +6051,8 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 			tbl := newMemTable(cols)
 			tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 			hideSyntheticID := idColIdx >= 0 && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
-			if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID || len(extraDocCols) > 0 {
+			if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID {
 				tbl.hidden = make([]bool, len(cols))
-				for i := range extraDocCols {
-					tbl.hidden[extraDocStart+i] = true
-				}
 				if docColIdx >= 0 {
 					tbl.hidden[docColIdx] = true
 					tbl.markSyntheticDocSlot(docColIdx)
@@ -6150,7 +6087,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 			PostProject:    postProj,
 		}
 		if proj.where != nil && !proj.emptyResult {
-			plan.Filter = ec.compilePushdownWhereFilter(col, meta, name, alias, proj.where, schemaColSet, proj.infallibleWhereOnly)
+			plan.Filter = ec.compilePushdownWhereFilter(col, meta, name, alias, proj.where, schemaColSet)
 			if plan.Filter != nil && !metaOmitsPrimaryKeyIndex(meta) {
 				rewritePlanPrimaryKeyPredicates(&plan, meta, opts.Params)
 			}
@@ -10267,12 +10204,21 @@ func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExp
 				return &compiledMemExpr{slotOnly: true, slotIdx: slot}, nil
 			}
 			partsCopy := append([]string(nil), subParts...)
+			isDocBacked := tbl.isDocBackedCol(slot)
 			return &compiledMemExpr{
 				custom: func(row []query.Value) (query.Value, error) {
 					if slot < 0 || slot >= len(row) {
 						return query.NullValue(), nil
 					}
-					v := lookupOrderedJSONPathParts(row[slot], partsCopy)
+					val := row[slot]
+					if (val.Kind == query.KindBytes || (!isDocBacked && val.Kind == query.KindString)) && len(val.Bytes) > 0 {
+						dec := json.NewDecoder(bytes.NewReader(val.Bytes))
+						dec.UseNumber()
+						if parsed, err := decodeOrderedJSONValue(dec); err == nil {
+							val = parsed
+						}
+					}
+					v := lookupOrderedJSONPathParts(val, partsCopy)
 					if v.IsNullOrMissing() {
 						return query.NullValue(), nil
 					}

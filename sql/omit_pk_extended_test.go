@@ -877,6 +877,77 @@ func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
 			t.Fatalf("got %v want [[1 2]]", rows)
 		}
 	})
+
+	// 20. Non-lateral nested JOIN source reusing outer alias preserves outer column.
+	t.Run("lateral_nested_non_lateral_join_outer_scope", func(t *testing.T) {
+		_, rows := queryAllRowsNormalized(t, db, `SELECT u.id, s.x FROM rr_l u CROSS JOIN LATERAL (SELECT u.x FROM (VALUES (0)) q(z) CROSS JOIN (SELECT u.n AS x) u) s WHERE u.id = 1`)
+		if len(rows) != 1 || fmt.Sprint(rows[0][1]) != "2" {
+			t.Fatalf("got %v want [[1 2]]", rows)
+		}
+	})
+
+	// 21. Qualified undeclared JSON field on retained-document left table must not shadow right declared column.
+	t.Run("join_qualified_doc_field_does_not_shadow_right_col", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE rr_l_doc (id BIGINT NOT NULL) ENGINE = column WITH (document_format = 'json', retained_payload = 'non-column') ORDER BY (id)`); err != nil {
+			t.Fatalf("CREATE rr_l_doc: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE rr_r_col (id BIGINT NOT NULL, x BIGINT NOT NULL) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE rr_r_col: %v", err)
+		}
+		lDocCol, err := mgr.OpenCollection("rr_l_doc")
+		if err != nil {
+			t.Fatalf("OpenCollection rr_l_doc: %v", err)
+		}
+		if _, err := lDocCol.Insert([]byte("ld1"), []byte(`{"id":1,"x":100}`)); err != nil {
+			t.Fatalf("insert rr_l_doc: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO rr_r_col VALUES (1, 200)`); err != nil {
+			t.Fatalf("INSERT rr_r_col: %v", err)
+		}
+		var lx, bareX, rn int64
+		if err := db.QueryRow(`SELECT l.x, x, ROW_NUMBER() OVER () FROM rr_l_doc l JOIN rr_r_col r ON l.id = r.id`).Scan(&lx, &bareX, &rn); err != nil {
+			t.Fatalf("SELECT l.x, x: %v", err)
+		}
+		if lx != 100 || bareX != 200 || rn != 1 {
+			t.Fatalf("got (l.x=%d, x=%d, rn=%d), want (100, 200, 1)", lx, bareX, rn)
+		}
+	})
+
+	// 22. Session-mutating WHERE predicate (SET_CONFIG) must not be evaluated twice via pushdown.
+	t.Run("set_config_where_evaluated_once", func(t *testing.T) {
+		ctx := context.Background()
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db.Conn: %v", err)
+		}
+		defer conn.Close()
+		var tmp string
+		if err := conn.QueryRowContext(ctx, `SELECT set_config('application_name', 'base', false)`).Scan(&tmp); err != nil {
+			t.Fatalf("reset application_name: %v", err)
+		}
+		rows, err := conn.QueryContext(ctx, `SELECT l.id, ROW_NUMBER() OVER () FROM rr_l l WHERE l.id = 1 AND set_config('application_name', current_setting('application_name') || 'x', false) <> ''`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		cnt := 0
+		for rows.Next() {
+			cnt++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		_ = rows.Close()
+		if cnt != 1 {
+			t.Fatalf("expected 1 row, got %d", cnt)
+		}
+		var got string
+		if err := conn.QueryRowContext(ctx, `SELECT current_setting('application_name')`).Scan(&got); err != nil {
+			t.Fatalf("current_setting: %v", err)
+		}
+		if got != "basex" {
+			t.Fatalf("application_name=%q, want \"basex\" (must evaluate once, not twice)", got)
+		}
+	})
 }
 
 func BenchmarkOmitPKExtended_AnalyticalQueries(b *testing.B) {

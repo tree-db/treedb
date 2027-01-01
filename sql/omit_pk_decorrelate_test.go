@@ -163,7 +163,7 @@ func TestOmitPKExtended_WhiteboxNativeActivationAndProjectionNarrowing(t *testin
 		for _, cn := range collectionDeclaredColumnNames(col.Meta()) {
 			schemaColSet[cn] = true
 		}
-		qe := ec.compilePushdownWhereFilter(col, col.Meta(), "hits_wb", "hits_wb", sel.Where, schemaColSet, false)
+		qe := ec.compilePushdownWhereFilter(col, col.Meta(), "hits_wb", "hits_wb", sel.Where, schemaColSet)
 		if qe == nil {
 			t.Fatalf("expected non-nil pushdown filter for WHERE advengineid <> 0")
 		}
@@ -248,6 +248,45 @@ func TestOmitPKExtended_WhiteboxNativeActivationAndProjectionNarrowing(t *testin
 		}
 		if tightUsed != baseUsed {
 			t.Fatalf("expected tightUsed=%d == baseUsed=%d", tightUsed, baseUsed)
+		}
+	})
+
+	// 5. Verify volatility and pushdown safety guards (setOp, VALUES row 2+, WindowExpr, SET_CONFIG, UNNEST partWhere).
+	t.Run("volatility_and_pushdown_guards", func(t *testing.T) {
+		volatileSubqueries := []string{
+			`SELECT 0 WHERE FALSE UNION ALL SELECT NEXTVAL('s')`,
+			`VALUES (1), (NEXTVAL('s'))`,
+			`SELECT ROW_NUMBER() OVER (ORDER BY NEXTVAL('s')) FROM hits_wb LIMIT 1`,
+			`SELECT SET_CONFIG('application_name', 'x', false)`,
+		}
+		for _, q := range volatileSubqueries {
+			ast, err := Parse(q)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", q, err)
+			}
+			if !selectHasVolatileDecorrelate(ast.(*SelectStmt)) {
+				t.Fatalf("expected selectHasVolatileDecorrelate=true for %q", q)
+			}
+		}
+		// SET_CONFIG must not pass single-table pushdown.
+		astSC, err := Parse(`SELECT regionid FROM hits_wb WHERE SET_CONFIG('application_name', 'x', false) = 'x'`)
+		if err != nil {
+			t.Fatalf("Parse SET_CONFIG: %v", err)
+		}
+		if exprIsSafeForSingleTablePushdown(astSC.(*SelectStmt).Where, "hits_wb", "hits_wb", map[string]bool{"regionid": true}) {
+			t.Fatalf("SET_CONFIG WHERE predicate must not be pushed down")
+		}
+		// UNNEST partition-pruning filter keeps qualified base-table predicate and drops UNNEST alias predicate.
+		astU, err := Parse(`SELECT e FROM p CROSS JOIN UNNEST(items) AS e WHERE p.regionid = 1 AND e = 5`)
+		if err != nil {
+			t.Fatalf("Parse UNNEST: %v", err)
+		}
+		pruned := filterWhereConjunctsExcludingAlias(astU.(*SelectStmt).Where, "e", "p", "p")
+		if pruned == nil {
+			t.Fatalf("expected p.regionid = 1 to survive filterWhereConjunctsExcludingAlias")
+		}
+		if exprMentionsUnnestAlias(pruned, "e", "p", "p") {
+			t.Fatalf("filtered partWhere must not reference unnest alias e")
 		}
 	})
 }

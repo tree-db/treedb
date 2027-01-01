@@ -840,6 +840,7 @@
     "treedb.dev/internal/primaryarena": 1,
     "treedb.dev/internal/proofs": 1,
     "treedb.dev/internal/quantizedasset": 1,
+    "treedb.dev/internal/queryspill": 1,
     "treedb.dev/internal/rabitq": 1,
     "treedb.dev/internal/rangehttp": 1,
     "treedb.dev/internal/remotecolumn": 1,

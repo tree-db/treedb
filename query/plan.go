@@ -53,6 +53,13 @@ type QueryOptions struct {
 	// DisableAggregateMetadata forces pure columnar/row execution by skipping
 	// declared collection AggregateMetadata shortcuts (e.g. SET treedb.aggregate_metadata = 'off').
 	DisableAggregateMetadata bool
+	// GroupRowSink optionally receives grouped output rows directly from grouped
+	// executors when len(OrderBy) == 0 && Limit == 0 && Offset == 0, allowing
+	// callers to stream high-cardinality intermediate groups without materializing
+	// QueryResult.Rows. When honored, QueryResult.Rows is left empty and rows are
+	// delivered serialized with owned value buffers; executors that do not yet
+	// support streaming may ignore GroupRowSink and populate QueryResult.Rows.
+	GroupRowSink func(Row) error
 }
 
 func (o QueryOptions) effectiveMaxMemoryBytes() int64 {

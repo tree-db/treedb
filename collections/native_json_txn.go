@@ -358,7 +358,7 @@ type NativeJSONTxn struct {
 	depKeyChunks                      nativePooledByteChunks
 	updatePayloadBuf                  []byte
 	compositeWALPayloadBuf            []byte
-	committedWaveRebasedCount         uint32
+	committedWaveRebasedCount         atomic.Uint32
 	batchMutations                    []memtable.COWMutation
 	batchMutationsUsed                int
 	batchMutationsOverflow            [][]memtable.COWMutation
@@ -2182,12 +2182,15 @@ func (t *NativeJSONTxn) CommittedWaveRebasedCount() uint32 {
 	if t == nil {
 		return 0
 	}
-	return t.committedWaveRebasedCount
+	return t.committedWaveRebasedCount.Load()
 }
 
 // VisitSortedBatchAndTrackReads visits sortedIDs in ascending order under a
 // single t.mu acquisition, recording point read dependencies for non-staged
 // lookups and invoking visit(idx, id, doc, found).
+//
+// visit runs while t.mu is held: callers must NOT re-enter methods on t that
+// acquire t.mu (such as GetFromInto) or block on locks that wait for t.mu.
 //
 // Callers must ensure sortedIDs is sorted strictly ascending and must NOT
 // retain doc past the visit callback without cloning: doc may alias the reused
@@ -2213,16 +2216,41 @@ func (t *NativeJSONTxn) VisitSortedBatchAndTrackReads(name string, sortedIDs [][
 		return nil
 	}
 	if g.typed == nil && len(g.rows.rows) == 0 {
+		depStart := len(t.dependencies)
 		if err := t.trackPointDependenciesSliceInto(g.namespace(), txnhistory.PointEffect, sortedIDs, nil); err != nil {
 			t.failure = err
 			return err
 		}
-		return g.probe.visitSortedBatchOnChild(sortedIDs, dst, nil, true, func(idx int, id, doc []byte, _ DocumentFormat, found bool) error {
+		lastIdx := -1
+		var visitorErr error
+		visitErr := g.probe.visitSortedBatchOnChild(sortedIDs, dst, nil, true, func(idx int, id, doc []byte, _ DocumentFormat, found bool) error {
+			lastIdx = idx
 			if found && doc == nil {
 				doc = []byte{}
 			}
-			return visit(idx, id, doc, found)
+			if err := visit(idx, id, doc, found); err != nil {
+				visitorErr = err
+				return err
+			}
+			return nil
 		})
+		if visitErr != nil {
+			// Retain dependencies only through the last lookup actually attempted.
+			// If visit returned the error, lastIdx is the exact last visited index;
+			// if visitSortedBatchOnChild failed on lookup i before invoking visit,
+			// retain through i = lastIdx + 1 (clamped to len(sortedIDs)), matching
+			// the staged path.
+			keep := depStart + lastIdx + 1
+			if visitorErr == nil && keep < depStart+len(sortedIDs) {
+				keep++
+			}
+			if keep < len(t.dependencies) {
+				clear(t.dependencies[keep:])
+				t.dependencies = t.dependencies[:keep]
+			}
+			return visitErr
+		}
+		return nil
 	}
 	curDst := dst
 	for i, id := range sortedIDs {
@@ -4431,19 +4459,19 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		if capacity > commitlog.MaxCompositeMutationPayloadBytesV1 {
 			return memtable.ErrCOWCapacity
 		}
-		if err = t.admitCommit(uint64(capacity)); err != nil {
-			return err
-		}
 		if t.pooled && !sealed && !t.rawStaged && apply == nil && !typedMember && capacity <= nativeJSONTxnCompositeWALMaxCap {
-			buf := t.compositeWALPayloadBuf
-			// Detach while in flight; re-attach only after a verified clean
-			// CommitNative completion so error, ambiguous, or panic paths can
-			// never alias a retained intent payload across pool reuse.
-			t.compositeWALPayloadBuf = nil
-			if cap(buf) < capacity {
-				if buf != nil {
-					_ = nativeByteChunkStrongPool.put(buf[:0])
-				}
+			oldBuf := t.compositeWALPayloadBuf
+			var (
+				buf      []byte
+				borrowed []byte
+				admitCap int
+				usePool  bool
+			)
+			if cap(oldBuf) >= capacity {
+				buf = oldBuf[:0]
+				admitCap = cap(oldBuf)
+				usePool = true
+			} else {
 				allocCap := nativeJSONTxnByteChunkStrongMinCap
 				for allocCap < capacity && allocCap < nativeJSONTxnCompositeWALMaxCap {
 					allocCap <<= 1
@@ -4454,30 +4482,66 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 				if allocCap < capacity {
 					allocCap = capacity
 				}
-				buf = nativeByteChunkStrongPool.get(allocCap, nativeJSONTxnCompositeWALMaxCap)
-				if buf == nil {
-					buf = make([]byte, 0, allocCap)
+				borrowed = nativeByteChunkStrongPool.get(allocCap, nativeJSONTxnCompositeWALMaxCap)
+				if borrowed != nil {
+					buf = borrowed[:0]
+					admitCap = cap(borrowed)
 				} else {
-					buf = buf[:0]
+					admitCap = allocCap
+				}
+				usePool = true
+			}
+			if err = t.admitCommit(uint64(admitCap)); err != nil {
+				if borrowed != nil {
+					_ = nativeByteChunkStrongPool.put(borrowed[:0])
+					borrowed = nil
+				}
+				if admitCap > capacity && errors.Is(err, memtable.ErrCOWCapacity) {
+					usePool = false
+					if err = t.admitCommit(uint64(capacity)); err != nil {
+						return err
+					}
+				} else {
+					return err
+				}
+			}
+			if usePool {
+				// Detach while in flight; re-attach only after a verified clean
+				// CommitNative completion so error, ambiguous, or panic paths can
+				// never alias a retained intent payload across pool reuse.
+				t.compositeWALPayloadBuf = nil
+				if cap(oldBuf) < capacity {
+					if oldBuf != nil {
+						_ = nativeByteChunkStrongPool.put(oldBuf[:0])
+					}
+					if buf == nil {
+						buf = make([]byte, 0, admitCap)
+					}
+				}
+				payload, err = commitlog.EncodeCompositeMutationPayloadTrustedTo(buf, members[:memberCount])
+				if err != nil {
+					return err
+				}
+				if cap(payload) <= nativeJSONTxnCompositeWALMaxCap {
+					pooledCompositeWALBuf = payload
 				}
 			} else {
-				buf = buf[:0]
-			}
-			payload, err = commitlog.EncodeCompositeMutationPayloadTrustedTo(buf, members[:memberCount])
-			if err != nil {
-				return err
-			}
-			if cap(payload) <= nativeJSONTxnCompositeWALMaxCap {
-				pooledCompositeWALBuf = payload
+				payload, err = commitlog.EncodeCompositeMutationPayloadTrustedTo(make([]byte, 0, capacity), members[:memberCount])
+				if err != nil {
+					return err
+				}
 			}
 		} else {
+			if err = t.admitCommit(uint64(capacity)); err != nil {
+				return err
+			}
 			payload, err = commitlog.EncodeCompositeMutationPayloadTrustedTo(make([]byte, 0, capacity), members[:memberCount])
 			if err != nil {
 				return err
 			}
 		}
 	}
-	t.committedWaveRebasedCount = 0
+	t.committedWaveRebasedCount.Store(0)
 	t.logicalGroup = nativeJSONLogicalGroup{bindings: t.bindings, count: t.count, bootstrap: t.imported, opening: t.core, custody: t.custody, raw: t.rawStaged, returnCustodyOnInstall: returnCustodyOnInstall, reportProjectedGeneration: projected != nil, swapPlan: swapPlan}
 	plan := &t.logicalGroup
 	if len(t.waveRebaseEntries) > 0 && !sealed && apply == nil && !typedGroup && !t.rawStaged && memberCount == t.count && t.count <= nativeMultiPrimaryFastMax {
@@ -4777,7 +4841,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	}
 	if err == nil && !result.Uncertain && intent != nil && intent.TrustedPayloadReplaced() {
 		if wb := plan.waveRebasedCount.Load(); wb > 0 {
-			t.committedWaveRebasedCount = wb
+			t.committedWaveRebasedCount.Store(wb)
 		}
 	}
 	// Sealed intents remain retained in st.sealedIntent past CommitNative and
@@ -4900,7 +4964,7 @@ func (t *NativeJSONTxn) releasePooled() error {
 			compositeBuf = compositeBuf[:0]
 		}
 	}
-	t.committedWaveRebasedCount = 0
+	t.committedWaveRebasedCount.Store(0)
 	smallDocChunks := t.smallDocChunks
 	if smallDocChunks.totalBytes > nativeJSONTxnSmallDocSlabMaxCap || len(smallDocChunks.chunks) > nativePooledByteChunksMaxCount {
 		smallDocChunks = nativePooledByteChunks{}

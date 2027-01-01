@@ -2368,11 +2368,23 @@ type resolvedInSubqueryExpr struct {
 
 func (*resolvedInSubqueryExpr) exprNode() {}
 
+type existsCmpEntry struct {
+	key    []query.Value
+	minVal query.Value
+	maxVal query.Value
+	tuples [][]query.Value
+}
+
 type resolvedExistsExpr struct {
-	OuterExprs  []Expr
-	Int64Domain *ordinalset.Int64DomainSet
-	KeySet      map[uint64][][]query.Value
-	Negated     bool
+	OuterExprs       []Expr
+	EqTrimFixedChar  []bool
+	Int64Domain      *ordinalset.Int64DomainSet
+	KeySet           map[uint64][][]query.Value
+	CmpOps           []query.BinaryOp
+	CmpOuterExprs    []Expr
+	CmpTrimFixedChar []bool
+	CmpEntries       map[uint64][]existsCmpEntry
+	Negated          bool
 }
 
 func (*resolvedExistsExpr) exprNode() {}
@@ -2616,6 +2628,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	}
 	if ec.budget != nil && !ec.budget.needRawBSON && selectStmtNeedsRawBSON(stmt) {
 		ec.budget.needRawBSON = true
+	}
+	if outer == nil {
+		stmt = flattenSelectDerivedTables(stmt)
 	}
 	if stmt.recursive != nil {
 		return ec.evalRecursiveCTE(stmt, outer)
@@ -4883,6 +4898,11 @@ func exprReferencesIDOrDoc(e Expr) bool {
 				return true
 			}
 		}
+		for _, oe := range n.CmpOuterExprs {
+			if exprReferencesIDOrDoc(oe) {
+				return true
+			}
+		}
 		return false
 	case *resolvedScalarAggSubqueryExpr:
 		for _, oe := range n.OuterExprs {
@@ -5341,6 +5361,9 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			walkExpr(n.Child, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *resolvedExistsExpr:
 			for _, oe := range n.OuterExprs {
+				walkExpr(oe, allowAlias, isSubquery, subAliases, subInnerCols)
+			}
+			for _, oe := range n.CmpOuterExprs {
 				walkExpr(oe, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 		case *resolvedScalarAggSubqueryExpr:
@@ -8276,7 +8299,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		}, nil
 
 	case *ExistsExpr:
-		return ec.resolveExistsSubquery(n, outer)
+		return ec.resolveExistsSubqueryWithTbl(n, outer, outerTbl)
 
 	case *BinaryExpr:
 		l, err := ec.resolveSubqueriesInExpr(n.Left, outer, outerTbl)
@@ -8494,10 +8517,18 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 }
 
 func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerScope) (Expr, error) {
-	return ec.resolveExistsSubqueryWithMode(ex, outer, false, nil)
+	return ec.resolveExistsSubqueryWithModeAndTbl(ex, outer, false, nil, nil)
+}
+
+func (ec *extendedExecCtx) resolveExistsSubqueryWithTbl(ex *ExistsExpr, outer *outerScope, outerTbl *memTable) (Expr, error) {
+	return ec.resolveExistsSubqueryWithModeAndTbl(ex, outer, false, nil, outerTbl)
 }
 
 func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *outerScope, allowNativeInRewrite bool, outerUUIDCol func(*IdentExpr) bool) (Expr, error) {
+	return ec.resolveExistsSubqueryWithModeAndTbl(ex, outer, allowNativeInRewrite, outerUUIDCol, nil)
+}
+
+func (ec *extendedExecCtx) resolveExistsSubqueryWithModeAndTbl(ex *ExistsExpr, outer *outerScope, allowNativeInRewrite bool, outerUUIDCol func(*IdentExpr) bool, outerTbl *memTable) (Expr, error) {
 	sub := ex.Query
 	scopeCTEs := ec.ctes
 	if len(sub.With) > 0 {
@@ -8597,7 +8628,8 @@ func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *
 		return &LiteralExpr{Val: query.BoolValue(res)}, nil
 	}
 
-	// Correlated EXISTS: only allow simple equality conjuncts (inner.fk = outer.pk).
+	// Correlated EXISTS: allow equality conjuncts (inner.fk = outer.pk) plus
+	// optional non-equality comparison conjuncts (>, >=, <, <=, !=).
 	if sub.setOp != nil {
 		return nil, fmt.Errorf("%w: correlated EXISTS with UNION is not supported", ErrUnsupportedSQL)
 	}
@@ -8606,11 +8638,15 @@ func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *
 	}
 
 	// Validate the correlation predicate shape before any scalar-aggregate shortcut
-	// so unsupported correlated inequalities (e.g. i.x < o.id) are always rejected.
+	// so unsupported correlated shapes (e.g. OR across outer refs, or non-equality
+	// without any equality key) are always rejected.
 	conjs := splitAndConjuncts(sub.Where)
 	var innerOnly []Expr
 	var innerCorrExprs []Expr
 	var outerCorrExprs []Expr
+	var cmpInnerExprs []Expr
+	var cmpOps []query.BinaryOp
+	var cmpOuterExprs []Expr
 
 	for _, conj := range conjs {
 		if !exprRefsOuter(conj, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
@@ -8618,21 +8654,33 @@ func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *
 			continue
 		}
 		bin, ok := conj.(*BinaryExpr)
-		if !ok || bin.Op != query.OpEq {
-			return nil, fmt.Errorf("%w: correlated EXISTS only supports equality predicates (inner.col = outer.col)", ErrUnsupportedSQL)
+		if !ok || (bin.Op != query.OpEq && !isExistsCmpOp(bin.Op)) {
+			return nil, fmt.Errorf("%w: correlated EXISTS only supports equality and comparison predicates", ErrUnsupportedSQL)
 		}
 		lOuter := exprRefsOuter(bin.Left, outer, innerAliases, innerCols, ec.mgr, scopeCTEs)
 		rOuter := exprRefsOuter(bin.Right, outer, innerAliases, innerCols, ec.mgr, scopeCTEs)
 		lInner := exprRefsInner(bin.Left, innerAliases, innerCols, outer)
 		rInner := exprRefsInner(bin.Right, innerAliases, innerCols, outer)
 		if lOuter && !lInner && !rOuter {
-			outerCorrExprs = append(outerCorrExprs, bin.Left)
-			innerCorrExprs = append(innerCorrExprs, bin.Right)
+			if bin.Op == query.OpEq {
+				outerCorrExprs = append(outerCorrExprs, bin.Left)
+				innerCorrExprs = append(innerCorrExprs, bin.Right)
+			} else {
+				cmpOuterExprs = append(cmpOuterExprs, bin.Left)
+				cmpInnerExprs = append(cmpInnerExprs, bin.Right)
+				cmpOps = append(cmpOps, flipExistsCmpOp(bin.Op))
+			}
 		} else if rOuter && !rInner && !lOuter {
-			outerCorrExprs = append(outerCorrExprs, bin.Right)
-			innerCorrExprs = append(innerCorrExprs, bin.Left)
+			if bin.Op == query.OpEq {
+				outerCorrExprs = append(outerCorrExprs, bin.Right)
+				innerCorrExprs = append(innerCorrExprs, bin.Left)
+			} else {
+				cmpOuterExprs = append(cmpOuterExprs, bin.Right)
+				cmpInnerExprs = append(cmpInnerExprs, bin.Left)
+				cmpOps = append(cmpOps, bin.Op)
+			}
 		} else {
-			return nil, fmt.Errorf("%w: correlated EXISTS equality must equate an inner expression to an outer expression", ErrUnsupportedSQL)
+			return nil, fmt.Errorf("%w: correlated EXISTS predicate must compare an inner expression to an outer expression", ErrUnsupportedSQL)
 		}
 	}
 	if len(innerCorrExprs) == 0 {
@@ -8722,6 +8770,9 @@ func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *
 		return &LiteralExpr{Val: query.BoolValue(!ex.Negated)}, nil
 	}
 
+	if len(cmpInnerExprs) > 0 {
+		return ec.buildDecorrelatedExistsCmpExpr(sub, innerOnly, innerCorrExprs, outerCorrExprs, cmpInnerExprs, cmpOps, cmpOuterExprs, ex.Negated, outerTbl, outerUUIDCol)
+	}
 	return ec.buildDecorrelatedExistsExpr(sub, innerOnly, innerCorrExprs, outerCorrExprs, ex.Negated, allowNativeInRewrite, outerUUIDCol)
 }
 
@@ -8814,6 +8865,11 @@ func containsNonWindowAggregate(e Expr) bool {
 		return containsNonWindowAggregate(n.Child)
 	case *resolvedExistsExpr:
 		for _, oe := range n.OuterExprs {
+			if containsNonWindowAggregate(oe) {
+				return true
+			}
+		}
+		for _, oe := range n.CmpOuterExprs {
 			if containsNonWindowAggregate(oe) {
 				return true
 			}
@@ -9535,6 +9591,17 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 			cp := *n
 			cp.OuterExprs = outerExprs
+			if len(n.CmpOuterExprs) > 0 {
+				cmpOut := make([]Expr, len(n.CmpOuterExprs))
+				for i, oe := range n.CmpOuterExprs {
+					re, err := rewriteAggExpr(oe, resolveAliases)
+					if err != nil {
+						return nil, err
+					}
+					cmpOut[i] = re
+				}
+				cp.CmpOuterExprs = cmpOut
+			}
 			return &cp, nil
 
 		case *resolvedScalarAggSubqueryExpr:

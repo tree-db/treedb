@@ -964,10 +964,10 @@ func TestPFORCardinalityInferenceRejectsOutOfRangeCodesWhenGranulePruned(t *test
 	patched := make([]byte, 0, 16)
 	patched = append(patched, uint32PFORVersion)
 	patched = binary.LittleEndian.AppendUint32(patched, 6)
-	patched = append(patched, 2, 3)       // b=2, maxBW=3
-	patched = append(patched, 1, 0)       // patchCount=1
+	patched = append(patched, 2, 3) // b=2, maxBW=3
+	patched = append(patched, 1, 0) // patchCount=1
 	patched = packUint32Bits(patched, []uint32{0, 1, 2, 3}, 2)
-	patched = append(patched, 2, 0, 1)    // idx=2, residual=1 (resBytes=1)
+	patched = append(patched, 2, 0, 1) // idx=2, residual=1 (resBytes=1)
 
 	for _, tc := range []struct {
 		name    string

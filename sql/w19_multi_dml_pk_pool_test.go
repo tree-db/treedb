@@ -446,7 +446,7 @@ func BenchmarkW19_MultiDMLPKPlanPool_AcquireRelease(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				p := pool.acquire(n)
-				slab := p.idSlab[:n*16:n*16]
+				slab := p.idSlab[: n*16 : n*16]
 				for j := 0; j < n; j++ {
 					p.fromRowToUniqueIdx[j] = j
 					p.seenCandU64[uint64(j)] = j

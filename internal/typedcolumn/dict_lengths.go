@@ -65,11 +65,15 @@ type DictLengthsColumnMeta struct {
 	PayloadCRC32  uint32
 }
 
-func (m DictLengthsColumnMeta) AllASCII() bool        { return m.Flags&DictLengthsFlagAllASCII != 0 }
-func (m DictLengthsColumnMeta) ValidUTF8() bool       { return m.Flags&DictLengthsFlagValidUTF8 != 0 }
-func (m DictLengthsColumnMeta) HasByteDiff() bool     { return m.Flags&DictLengthsFlagHasByteDiff != 0 }
-func (m DictLengthsColumnMeta) ConstantRuneLen() bool { return m.Flags&DictLengthsFlagConstantRuneLen != 0 }
-func (m DictLengthsColumnMeta) ConstantByteLen() bool { return m.Flags&DictLengthsFlagConstantByteLen != 0 }
+func (m DictLengthsColumnMeta) AllASCII() bool    { return m.Flags&DictLengthsFlagAllASCII != 0 }
+func (m DictLengthsColumnMeta) ValidUTF8() bool   { return m.Flags&DictLengthsFlagValidUTF8 != 0 }
+func (m DictLengthsColumnMeta) HasByteDiff() bool { return m.Flags&DictLengthsFlagHasByteDiff != 0 }
+func (m DictLengthsColumnMeta) ConstantRuneLen() bool {
+	return m.Flags&DictLengthsFlagConstantRuneLen != 0
+}
+func (m DictLengthsColumnMeta) ConstantByteLen() bool {
+	return m.Flags&DictLengthsFlagConstantByteLen != 0
+}
 
 // SectionPayloadOffset returns the byte offset of this column's payload
 // relative to the start of the part_dict_lengths section.

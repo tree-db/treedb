@@ -843,10 +843,10 @@ func TestDictDistinctPhase2Skew_TightMemoryBudgetFallbackAndCancel(t *testing.T)
 	dictDistinctPhase2SkewMinBytesOverride.Store(1)
 
 	budgets := []struct {
-		name      string
-		maxMem    int64
-		mustNoS2  bool
-		mustPass  bool
+		name     string
+		maxMem   int64
+		mustNoS2 bool
+		mustPass bool
 	}{
 		{name: "tiny_128KiB", maxMem: 128 << 10, mustNoS2: true},
 		{name: "tiny_512KiB", maxMem: 512 << 10, mustNoS2: true},

@@ -1,0 +1,385 @@
+package query
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"reflect"
+	"sync"
+	"testing"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+)
+
+func buildDictDistinctSpillTestCollection(t *testing.T, rows int, strVal bool) (*collections.Collection, *collections.CollectionManager, func()) {
+	t.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+
+	valType := "int64"
+	dictExtra := ""
+	if strVal {
+		valType = "string"
+		dictExtra = `, "dictionary": true`
+	}
+	colSpecJSON := fmt.Sprintf(`{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "k", "path": "k", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"},
+				{"name": "v", "path": "v", "value_type": "%s"%s, "nullable": true, "owner": "typed_column_part"},
+				{"name": "m", "path": "m", "value_type": "int64", "nullable": true, "owner": "typed_column_part"}
+			]
+		}
+	}`, valType, dictExtra)
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(colSpecJSON), &colOpts); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "spill_distinct",
+		Options: colOpts,
+	}); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spill_distinct")
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		t.Fatalf("open collection: %v", err)
+	}
+
+	const batchSize = 500
+	for start := 0; start < rows; start += batchSize {
+		end := start + batchSize
+		if end > rows {
+			end = rows
+		}
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			var key any
+			switch {
+			case i%53 == 0:
+				key = nil
+			case i%37 == 0:
+				key = ""
+			default:
+				key = fmt.Sprintf("grp-%05d-payload-%02d", i%320, i%5)
+			}
+			var val any
+			if strVal {
+				switch {
+				case i%41 == 0:
+					val = nil
+				case i%29 == 0:
+					val = ""
+				default:
+					val = fmt.Sprintf("val-%06d-suffix", (i*17)%1800)
+				}
+			} else {
+				if i%41 == 0 {
+					val = nil
+				} else {
+					val = int64((i * 17) % 1800)
+				}
+			}
+			raw, err := json.Marshal(map[string]any{
+				"k": key,
+				"v": val,
+				"m": int64((i % 97) - 48),
+			})
+			if err != nil {
+				_ = mgr.Close()
+				_ = cleanupDB()
+				t.Fatalf("marshal doc: %v", err)
+			}
+			ids = append(ids, []byte(fmt.Sprintf("d-%06d", i)))
+			docs = append(docs, raw)
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			_ = mgr.Close()
+			_ = cleanupDB()
+			t.Fatalf("InsertBatch: %v", err)
+		}
+	}
+	cleanup := func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	}
+	return col, mgr, cleanup
+}
+
+func captureDictEvalSpillDirs(t *testing.T) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var dirs []string
+	prev := dictEvalSpillHooks.Swap(&dictEvalSpillTestHooks{
+		onSpillDir: func(dir string) {
+			mu.Lock()
+			dirs = append(dirs, dir)
+			mu.Unlock()
+		},
+	})
+	t.Cleanup(func() {
+		dictEvalSpillHooks.Store(prev)
+	})
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), dirs...)
+	}
+}
+
+func assertSpillDirsCleaned(t *testing.T, dirs []string) {
+	t.Helper()
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("spill dir %q was not cleaned up (err=%v)", dir, err)
+		}
+	}
+}
+
+func TestDictDistinctPartSpill_ParityNullsSiblingsAndCleanup(t *testing.T) {
+	prevDisable := dictDistinctPartForceDisable.Swap(false)
+	defer dictDistinctPartForceDisable.Store(prevDisable)
+
+	col, mgr, cleanup := buildDictDistinctSpillTestCollection(t, 40000, false)
+	defer cleanup()
+
+	cases := []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "pure_count_distinct",
+			plan: QueryPlan{
+				CollectionName: "spill_distinct",
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+					Aggs: []AggSpec{
+						{Name: "cd", Op: AggCountDistinct, Expr: Field("v")},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Field: "cd", Desc: true},
+					{Field: "k", Desc: false},
+				},
+			},
+		},
+		{
+			name: "with_sibling_aggs",
+			plan: QueryPlan{
+				CollectionName: "spill_distinct",
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+					Aggs: []AggSpec{
+						{Name: "cd", Op: AggCountDistinct, Expr: Field("v")},
+						{Name: "cnt", Op: AggCountStar},
+						{Name: "sm", Op: AggSum, Expr: Field("m")},
+						{Name: "mn", Op: AggMin, Expr: Field("m")},
+						{Name: "mx", Op: AggMax, Expr: Field("m")},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Field: "cd", Desc: true},
+					{Field: "k", Desc: false},
+				},
+			},
+		},
+		{
+			name: "topk_limit_10",
+			plan: QueryPlan{
+				CollectionName: "spill_distinct",
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+					Aggs: []AggSpec{
+						{Name: "cd", Op: AggCountDistinct, Expr: Field("v")},
+						{Name: "cnt", Op: AggCountStar},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Field: "cd", Desc: true},
+					{Field: "k", Desc: false},
+				},
+				Limit: 10,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			refCP, err := Compile(col, mgr, tc.plan, QueryOptions{
+				Workers:        4,
+				NullSemantics:  NullSemanticsSQL,
+				MaxMemoryBytes: 64 << 20,
+			})
+			if err != nil {
+				t.Fatalf("Compile ref: %v", err)
+			}
+			refRes, err := refCP.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("Execute ref: %v", err)
+			}
+
+			for _, workers := range []int{1, 4} {
+				t.Run(fmt.Sprintf("w%d", workers), func(t *testing.T) {
+					getDirs := captureDictEvalSpillDirs(t)
+					hitsBefore := dictDistinctPartExecHits.Load()
+					spillsBefore := dictDistinctPartSpillEvents.Load()
+
+					tightBudget := int64(160 << 10)
+					if tc.name == "with_sibling_aggs" {
+						tightBudget = int64(320 << 10)
+					}
+					if workers > 1 {
+						tightBudget = int64(512 << 10)
+						if tc.name == "with_sibling_aggs" {
+							tightBudget = int64(640 << 10)
+						}
+					}
+					tightCP, err := Compile(col, mgr, tc.plan, QueryOptions{
+						Workers:        workers,
+						NullSemantics:  NullSemanticsSQL,
+						MaxMemoryBytes: tightBudget,
+					})
+					if err != nil {
+						t.Fatalf("Compile tight: %v", err)
+					}
+					gotRes, err := tightCP.Execute(context.Background())
+					if err != nil {
+						t.Fatalf("Execute tight (%d KiB): %v (hits=%d spills=%d dirs=%d)",
+							tightBudget>>10, err, dictDistinctPartExecHits.Load()-hitsBefore, dictDistinctPartSpillEvents.Load()-spillsBefore, len(getDirs()))
+					}
+					t.Logf("budget=%dKiB peakMem=%d spills=%d dirs=%d", tightBudget>>10, gotRes.Stats.MemoryBytesUsed, dictDistinctPartSpillEvents.Load()-spillsBefore, len(getDirs()))
+					if dictDistinctPartExecHits.Load() <= hitsBefore {
+						t.Fatalf("expected execColumnarDictKeyPartitionedCountDistinct activation")
+					}
+					if dictDistinctPartSpillEvents.Load() <= spillsBefore {
+						t.Fatalf("expected Phase-1 spill to trigger under %d KiB budget", tightBudget>>10)
+					}
+					dirs := getDirs()
+					if len(dirs) == 0 {
+						t.Fatalf("expected at least one spill dir to be created")
+					}
+					assertSpillDirsCleaned(t, dirs)
+
+					got := formatQueryRowsForParity(gotRes.Rows)
+					want := formatQueryRowsForParity(refRes.Rows)
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("spill parity mismatch (got %d rows, want %d rows):\ngot[0..5]:  %v\nwant[0..5]: %v",
+							len(got), len(want), got[:min(5, len(got))], want[:min(5, len(want))])
+					}
+				})
+			}
+		})
+	}
+
+	// Verify canceled context cleans up any spill directories.
+	t.Run("cancel_cleanup", func(t *testing.T) {
+		getDirs := captureDictEvalSpillDirs(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		cp, err := Compile(col, mgr, cases[0].plan, QueryOptions{
+			Workers:        2,
+			NullSemantics:  NullSemanticsSQL,
+			MaxMemoryBytes: 128 << 10,
+		})
+		if err != nil {
+			t.Fatalf("Compile cancel: %v", err)
+		}
+		_, err = cp.Execute(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		assertSpillDirsCleaned(t, getDirs())
+	})
+}
+
+func TestDictDistinctStringPartSpill_ParityAndCleanup(t *testing.T) {
+	prevDisable := dictDistinctPartForceDisable.Swap(false)
+	defer dictDistinctPartForceDisable.Store(prevDisable)
+
+	col, mgr, cleanup := buildDictDistinctSpillTestCollection(t, 40000, true)
+	defer cleanup()
+
+	plan := QueryPlan{
+		CollectionName: "spill_distinct",
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+			Aggs: []AggSpec{
+				{Name: "cd", Op: AggCountDistinct, Expr: Field("v")},
+				{Name: "cnt", Op: AggCountStar},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Field: "cd", Desc: true},
+			{Field: "k", Desc: false},
+		},
+	}
+
+	refCP, err := Compile(col, mgr, plan, QueryOptions{
+		Workers:        4,
+		NullSemantics:  NullSemanticsSQL,
+		MaxMemoryBytes: 64 << 20,
+	})
+	if err != nil {
+		t.Fatalf("Compile ref: %v", err)
+	}
+	refRes, err := refCP.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute ref: %v", err)
+	}
+
+	getDirs := captureDictEvalSpillDirs(t)
+	hitsBefore := dictDistinctStrPartExecHits.Load()
+	spillsBefore := dictDistinctStrPartSpillEvents.Load()
+
+	tightCP, err := Compile(col, mgr, plan, QueryOptions{
+		Workers:        4,
+		NullSemantics:  NullSemanticsSQL,
+		MaxMemoryBytes: 512 << 10,
+	})
+	if err != nil {
+		t.Fatalf("Compile tight: %v", err)
+	}
+	gotRes, err := tightCP.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute tight (512 KiB): %v", err)
+	}
+	t.Logf("str peakMem=%d spills=%d dirs=%d", gotRes.Stats.MemoryBytesUsed, dictDistinctStrPartSpillEvents.Load()-spillsBefore, len(getDirs()))
+	if dictDistinctStrPartExecHits.Load() <= hitsBefore {
+		t.Fatalf("expected execColumnarDictKeyPartitionedCountDistinctString activation")
+	}
+	if dictDistinctStrPartSpillEvents.Load() <= spillsBefore {
+		t.Fatalf("expected string COUNT(DISTINCT) Phase-1 spill to trigger under 512 KiB budget")
+	}
+	dirs := getDirs()
+	if len(dirs) == 0 {
+		t.Fatalf("expected at least one spill dir to be created")
+	}
+	assertSpillDirsCleaned(t, dirs)
+
+	got := formatQueryRowsForParity(gotRes.Rows)
+	want := formatQueryRowsForParity(refRes.Rows)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("string spill parity mismatch (got %d rows, want %d rows):\ngot[0..5]:  %v\nwant[0..5]: %v",
+			len(got), len(want), got[:min(5, len(got))], want[:min(5, len(want))])
+	}
+}

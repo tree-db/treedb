@@ -1,0 +1,630 @@
+package sql
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"unsafe"
+
+	"treedb.dev/query"
+)
+
+// rowNumberTopKHint instructs evalSelectWithModeHint to replace full window
+// materialization + sort with a bounded per-partition max-heap of size maxRN
+// when the sole window function is ROW_NUMBER() OVER (...) and the outer query
+// enforces rn <= maxRN (or rn < maxRN+1 / rn = 1 / rn BETWEEN lo AND maxRN).
+type rowNumberTopKHint struct {
+	rnColName string // exposed column name in inner SELECT (or renamed alias)
+	rnColIdx  int    // 0-based projection ordinal in inner SELECT (-1 if unknown)
+	maxRN     int    // maximum row number that can survive the outer predicate (>= 0)
+}
+
+func isSimpleRowNumberWindow(we *WindowExpr) bool {
+	if we == nil || we.Func == nil || we.Over == nil {
+		return false
+	}
+	if !strings.EqualFold(we.Func.Name, "ROW_NUMBER") || we.Func.Star || len(we.Func.Args) != 0 {
+		return false
+	}
+	return we.Over.Frame == nil
+}
+
+func exprHasWindow(e Expr) bool {
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		if _, ok := cur.(*WindowExpr); ok {
+			found = true
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return found
+}
+
+func orderByHasWindow(items []OrderByItem) bool {
+	for _, ob := range items {
+		if exprHasWindow(ob.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprHasSubqueryOrExists(e Expr) bool {
+	return exprHasSubquery(e)
+}
+
+func selectHasAnySubquery(stmt *SelectStmt) bool {
+	if stmt == nil {
+		return false
+	}
+	if exprHasSubqueryOrExists(stmt.Where) || exprHasSubqueryOrExists(stmt.Having) {
+		return true
+	}
+	for _, item := range stmt.Select {
+		if !item.Star && exprHasSubqueryOrExists(item.Expr) {
+			return true
+		}
+	}
+	for _, g := range stmt.GroupBy {
+		if exprHasSubqueryOrExists(g) {
+			return true
+		}
+	}
+	for _, ob := range stmt.OrderBy {
+		if exprHasSubqueryOrExists(ob.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+// rnIdentMatches reports whether e is a bare `rnColName` or qualified
+// `tableAlias.rnColName` reference.
+func rnIdentMatches(e Expr, tableAlias, rnColName string) bool {
+	id, ok := e.(*IdentExpr)
+	if !ok || rnColName == "" {
+		return false
+	}
+	if len(id.Parts) == 1 {
+		return strings.EqualFold(id.Parts[0], rnColName)
+	}
+	if len(id.Parts) == 2 && tableAlias != "" {
+		return strings.EqualFold(id.Parts[0], tableAlias) && strings.EqualFold(id.Parts[1], rnColName)
+	}
+	return false
+}
+
+func clampInt64ToMaxRN(v int64) int {
+	if v <= 0 {
+		return 0
+	}
+	if v > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(v)
+}
+
+// extractRowNumberMaxRN inspects top-level AND conjuncts of where for strict
+// upper bounds on rnColName (`rn = k`, `rn <= k`, `rn < k`, `rn BETWEEN a AND b`,
+// and reversed literal forms). It never descends into OR or NOT.
+func extractRowNumberMaxRN(where Expr, tableAlias, rnColName string, params []ParamValue) (int, bool) {
+	if where == nil || rnColName == "" {
+		return 0, false
+	}
+	switch n := where.(type) {
+	case *BinaryExpr:
+		if n.Op == query.OpAnd {
+			lm, lok := extractRowNumberMaxRN(n.Left, tableAlias, rnColName, params)
+			rm, rok := extractRowNumberMaxRN(n.Right, tableAlias, rnColName, params)
+			switch {
+			case lok && rok:
+				if lm < rm {
+					return lm, true
+				}
+				return rm, true
+			case lok:
+				return lm, true
+			case rok:
+				return rm, true
+			default:
+				return 0, false
+			}
+		}
+		if rnIdentMatches(n.Left, tableAlias, rnColName) {
+			if v, ok := qrdEvalConstInt64(n.Right, params); ok {
+				switch n.Op {
+				case query.OpEq, query.OpLte:
+					return clampInt64ToMaxRN(v), true
+				case query.OpLt:
+					if v <= 1 {
+						return 0, true
+					}
+					return clampInt64ToMaxRN(v - 1), true
+				}
+			}
+		}
+		if rnIdentMatches(n.Right, tableAlias, rnColName) {
+			if v, ok := qrdEvalConstInt64(n.Left, params); ok {
+				switch n.Op {
+				case query.OpEq, query.OpGte:
+					return clampInt64ToMaxRN(v), true
+				case query.OpGt:
+					if v <= 1 {
+						return 0, true
+					}
+					return clampInt64ToMaxRN(v - 1), true
+				}
+			}
+		}
+	case *BetweenExpr:
+		if !n.Negated && rnIdentMatches(n.Child, tableAlias, rnColName) {
+			if hi, ok := qrdEvalConstInt64(n.High, params); ok {
+				return clampInt64ToMaxRN(hi), true
+			}
+		}
+	}
+	return 0, false
+}
+
+// matchSingleRowNumberSubquery checks whether sub is a SELECT whose sole
+// window function is a top-level ROW_NUMBER() OVER (...) column and outerWhere
+// enforces an upper bound `rn <= K` (or `< K`, `= 1`, etc.).
+func matchSingleRowNumberSubquery(
+	sub *SelectStmt,
+	outerWhere Expr,
+	outerAlias string,
+	colAliases []string,
+	params []ParamValue,
+) (*rowNumberTopKHint, bool) {
+	if sub == nil || outerWhere == nil {
+		return nil, false
+	}
+	if sub.Distinct || sub.Limit != nil || sub.Offset != nil || sub.setOp != nil || sub.recursive != nil || sub.Values != nil {
+		return nil, false
+	}
+	if exprHasWindow(sub.Where) || exprHasWindow(sub.Having) || orderByHasWindow(sub.OrderBy) {
+		return nil, false
+	}
+	for _, g := range sub.GroupBy {
+		if exprHasWindow(g) {
+			return nil, false
+		}
+	}
+	rnIdx := -1
+	rnName := ""
+	hasStar := false
+	for i, item := range sub.Select {
+		if item.Star {
+			hasStar = true
+			continue
+		}
+		if we, ok := item.Expr.(*WindowExpr); ok {
+			if rnIdx >= 0 || !isSimpleRowNumberWindow(we) {
+				return nil, false
+			}
+			rnIdx = i
+			rnName = item.Alias
+			continue
+		}
+		if exprHasWindow(item.Expr) {
+			return nil, false
+		}
+	}
+	if rnIdx < 0 {
+		return nil, false
+	}
+	// Avoid ambiguous column position shifts when SELECT * precedes ROW_NUMBER().
+	if hasStar && len(colAliases) > 0 {
+		return nil, false
+	}
+	exposedName := rnName
+	if len(colAliases) > 0 {
+		if rnIdx >= len(colAliases) {
+			return nil, false
+		}
+		exposedName = colAliases[rnIdx]
+	}
+	if exposedName == "" {
+		return nil, false
+	}
+	// Bail out if another explicit projection shares the same column name.
+	if len(colAliases) > 0 {
+		dup := 0
+		for _, ca := range colAliases {
+			if strings.EqualFold(ca, exposedName) {
+				dup++
+			}
+		}
+		if dup != 1 {
+			return nil, false
+		}
+	} else {
+		dup := 0
+		for i, item := range sub.Select {
+			if i == rnIdx || item.Star {
+				continue
+			}
+			name := item.Alias
+			if name == "" {
+				if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
+					name = id.Parts[len(id.Parts)-1]
+				}
+			}
+			if name != "" && strings.EqualFold(name, exposedName) {
+				dup++
+			}
+		}
+		if dup > 0 {
+			return nil, false
+		}
+	}
+
+	maxRN, ok := extractRowNumberMaxRN(outerWhere, outerAlias, exposedName, params)
+	if !ok {
+		return nil, false
+	}
+	return &rowNumberTopKHint{
+		rnColName: rnName,
+		rnColIdx:  rnIdx,
+		maxRN:     maxRN,
+	}, true
+}
+
+// matchSingleRowNumberCTE detects the common single-use trailing CTE pattern:
+//
+//	WITH ..., r AS (SELECT ..., ROW_NUMBER() OVER (...) AS rn FROM ...)
+//	SELECT ... FROM r WHERE rn <= K ...
+func matchSingleRowNumberCTE(stmt *SelectStmt, cte *CTEDef, params []ParamValue) (*rowNumberTopKHint, bool) {
+	if stmt == nil || cte == nil || cte.Query == nil || cte.Name == "" {
+		return nil, false
+	}
+	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.From.Subquery != nil || stmt.From.TableFunc != nil {
+		return nil, false
+	}
+	if !strings.EqualFold(stmt.From.Name, cte.Name) {
+		return nil, false
+	}
+	if selectHasAnySubquery(stmt) {
+		return nil, false
+	}
+	outerAlias := stmt.From.Alias
+	if outerAlias == "" {
+		outerAlias = cte.Name
+	}
+	return matchSingleRowNumberSubquery(cte.Query, stmt.Where, outerAlias, cte.Columns, params)
+}
+
+func rnHintMatchesPlan(stmt *SelectStmt, selItems []SelectItem, winPlan *windowEvalPlan, hint *rowNumberTopKHint) bool {
+	if hint == nil || winPlan == nil || len(winPlan.exprs) != 1 {
+		return false
+	}
+	if stmt.Distinct || stmt.Limit != nil || stmt.Offset != nil {
+		return false
+	}
+	if !isSimpleRowNumberWindow(winPlan.exprs[0]) {
+		return false
+	}
+	winName := winPlan.names[0]
+	// Confirm the synthetic window column is only exposed directly as a bare
+	// identifier in SELECT (never fed into a wider expression or duplicate ref).
+	// ORDER BY referencing winName is safe because surviving rows keep exact rn.
+	refs := 0
+	refIdx := -1
+	for i, item := range selItems {
+		if item.Star || item.Expr == nil {
+			continue
+		}
+		if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) == 1 && id.Parts[0] == winName {
+			refs++
+			refIdx = i
+			continue
+		}
+		// Reject any expression wrapping the synthetic window column.
+		wrapped := false
+		_, _, _ = transformExpr(item.Expr, func(cur Expr) (Expr, bool, bool, error) {
+			if id, ok := cur.(*IdentExpr); ok && len(id.Parts) == 1 && id.Parts[0] == winName {
+				wrapped = true
+				return cur, false, false, nil
+			}
+			return cur, false, !wrapped, nil
+		})
+		if wrapped {
+			return false
+		}
+	}
+	if refs != 1 {
+		return false
+	}
+	if hint.rnColIdx >= 0 && len(selItems) == len(stmt.Select) && refIdx != hint.rnColIdx {
+		return false
+	}
+	return true
+}
+
+func rowNumberKeyExtraBytes(keys []query.Value) int64 {
+	valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
+	var extra int64
+	for _, v := range keys {
+		if b := estimateValueBytes(v) - valSlotBytes; b > 0 {
+			extra += b
+		}
+	}
+	return extra
+}
+
+func compareRowNumberKeys(ka, kb []query.Value, rowA, rowB int, orderBy []OrderByItem) int {
+	for k, ob := range orderBy {
+		nullsLast := ob.NullsLast
+		if !ob.HasNullsOrder {
+			nullsLast = !ob.Desc
+		}
+		if cmp := query.CompareForSort(ka[k], kb[k], query.NullSemanticsSQL, ob.Desc, nullsLast); cmp != 0 {
+			return cmp
+		}
+	}
+	if rowA < rowB {
+		return -1
+	}
+	if rowA > rowB {
+		return 1
+	}
+	return 0
+}
+
+// evalRowNumberTopK evaluates a single ROW_NUMBER() OVER (...) window keeping
+// only rows with rn <= maxRN per partition via a bounded max-heap. Ties in
+// ORDER BY break by ascending input row index to match sort.SliceStable in
+// evalSingleWindow bit-for-bit.
+func evalRowNumberTopK(
+	ctx context.Context,
+	tbl *memTable,
+	we *WindowExpr,
+	colName string,
+	maxRN int,
+	params []ParamValue,
+	budget *memBudget,
+) error {
+	if !isSimpleRowNumberWindow(we) {
+		return fmt.Errorf("%w: unsupported Top-K window expression", ErrSyntax)
+	}
+	over := we.Over
+
+	// Precompile PARTITION BY and ORDER BY expressions even for empty inputs or
+	// maxRN == 0 so syntax/compilation errors match evalSingleWindow.
+	partExprs := make([]*compiledMemExpr, len(over.PartitionBy))
+	for i, pe := range over.PartitionBy {
+		ce, err := compileMemExpr(pe, tbl, params)
+		if err != nil {
+			return err
+		}
+		partExprs[i] = ce
+	}
+	orderExprs := make([]*compiledMemExpr, len(over.OrderBy))
+	for i, oe := range over.OrderBy {
+		ce, err := compileMemExpr(oe.Expr, tbl, params)
+		if err != nil {
+			return err
+		}
+		orderExprs[i] = ce
+	}
+
+	// Detach schema metadata from any shared CTE backing slices.
+	newCols := make([]string, len(tbl.columns), len(tbl.columns)+1)
+	copy(newCols, tbl.columns)
+	newCols = append(newCols, colName)
+
+	var newArrCols []bool
+	if len(tbl.asPGArrayCols) > 0 {
+		newArrCols = make([]bool, len(tbl.asPGArrayCols), len(newCols))
+		copy(newArrCols, tbl.asPGArrayCols)
+	}
+
+	newColIdx := make(map[string]int, len(tbl.colIndex)+1)
+	for k, v := range tbl.colIndex {
+		newColIdx[k] = v
+	}
+	newColIdx[colName] = len(newCols) - 1
+
+	numRows := len(tbl.rows)
+	if maxRN <= 0 || numRows == 0 {
+		tbl.columns = newCols
+		tbl.asPGArrayCols = newArrCols
+		tbl.colIndex = newColIdx
+		tbl.rows = nil
+		return nil
+	}
+
+	type rnHeapItem struct {
+		rowIdx    int
+		orderKeys []query.Value
+	}
+	type partHeap struct {
+		key   []query.Value
+		items []rnHeapItem
+	}
+
+	valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
+	baseItemBytes := int64(8) + int64(len(orderExprs))*valSlotBytes
+	if len(orderExprs) > 0 {
+		baseItemBytes += 24 // slice header
+	}
+
+	siftUp := func(items []rnHeapItem, i int) {
+		for i > 0 {
+			parent := (i - 1) / 2
+			// Max-heap: root holds the worst kept element (largest key / rowIdx).
+			if compareRowNumberKeys(items[i].orderKeys, items[parent].orderKeys, items[i].rowIdx, items[parent].rowIdx, over.OrderBy) <= 0 {
+				break
+			}
+			items[i], items[parent] = items[parent], items[i]
+			i = parent
+		}
+	}
+	siftDown := func(items []rnHeapItem, i int) {
+		n := len(items)
+		for {
+			l := 2*i + 1
+			if l >= n {
+				break
+			}
+			worst := l
+			if r := l + 1; r < n && compareRowNumberKeys(items[r].orderKeys, items[l].orderKeys, items[r].rowIdx, items[l].rowIdx, over.OrderBy) > 0 {
+				worst = r
+			}
+			if compareRowNumberKeys(items[worst].orderKeys, items[i].orderKeys, items[worst].rowIdx, items[i].rowIdx, over.OrderBy) <= 0 {
+				break
+			}
+			items[i], items[worst] = items[worst], items[i]
+			i = worst
+		}
+	}
+
+	var partList []partHeap
+	var buckets map[uint64][]int
+	var keyBuf []query.Value
+	if len(partExprs) == 0 {
+		partList = make([]partHeap, 1)
+	} else {
+		buckets = make(map[uint64][]int)
+		keyBuf = make([]query.Value, len(partExprs))
+	}
+	ordBuf := make([]query.Value, len(orderExprs))
+	hasOrder := len(orderExprs) > 0
+
+	for r := 0; r < numRows; r++ {
+		if r&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		row := tbl.rows[r]
+		var pIdx int
+		if len(partExprs) == 0 {
+			pIdx = 0
+		} else {
+			for i, ce := range partExprs {
+				v, err := ce.eval(row)
+				if err != nil {
+					return err
+				}
+				keyBuf[i] = v
+			}
+			h := query.HashValueTuple(keyBuf)
+			found := -1
+			for _, idx := range buckets[h] {
+				if valueTuplesEqual(partList[idx].key, keyBuf) {
+					found = idx
+					break
+				}
+			}
+			if found >= 0 {
+				pIdx = found
+			} else {
+				keyCopy := make([]query.Value, len(keyBuf))
+				copy(keyCopy, keyBuf)
+				if err := budget.addValues(keyCopy); err != nil {
+					return err
+				}
+				if err := budget.addBytes(32); err != nil {
+					return err
+				}
+				pIdx = len(partList)
+				partList = append(partList, partHeap{key: keyCopy})
+				buckets[h] = append(buckets[h], pIdx)
+			}
+		}
+
+		ph := &partList[pIdx]
+		// Without ORDER BY, rows are already in ascending rowIdx order, so the
+		// first maxRN rows in each partition are exact winners.
+		if !hasOrder && len(ph.items) >= maxRN {
+			continue
+		}
+		if hasOrder {
+			for i, ce := range orderExprs {
+				v, err := ce.eval(row)
+				if err != nil {
+					return err
+				}
+				ordBuf[i] = v
+			}
+		}
+
+		if len(ph.items) < maxRN {
+			var ownedKeys []query.Value
+			var extra int64
+			if hasOrder {
+				ownedKeys = make([]query.Value, len(ordBuf))
+				copy(ownedKeys, ordBuf)
+				extra = rowNumberKeyExtraBytes(ownedKeys)
+			}
+			if err := budget.addBytes(baseItemBytes + extra); err != nil {
+				return err
+			}
+			ph.items = append(ph.items, rnHeapItem{rowIdx: r, orderKeys: ownedKeys})
+			if hasOrder {
+				siftUp(ph.items, len(ph.items)-1)
+			}
+			continue
+		}
+
+		// Heap full: compare against worst kept entry (root). Because r strictly
+		// increases, replace only when strictly better.
+		worst := &ph.items[0]
+		if compareRowNumberKeys(ordBuf, worst.orderKeys, r, worst.rowIdx, over.OrderBy) < 0 {
+			oldExtra := rowNumberKeyExtraBytes(worst.orderKeys)
+			newExtra := rowNumberKeyExtraBytes(ordBuf)
+			if delta := newExtra - oldExtra; delta > 0 {
+				if err := budget.addBytes(delta); err != nil {
+					return err
+				}
+			} else if delta < 0 && budget != nil && budget.limit > 0 {
+				budget.used += delta
+			}
+			worst.rowIdx = r
+			copy(worst.orderKeys, ordBuf)
+			siftDown(ph.items, 0)
+		}
+	}
+
+	surviving := 0
+	for i := range partList {
+		surviving += len(partList[i].items)
+	}
+	if surviving > 0 {
+		totalSlots := int64(len(newCols))
+		perRowBytes := int64(24) + totalSlots*valSlotBytes
+		if err := reserveMatrixBytes(budget, surviving, perRowBytes); err != nil {
+			return err
+		}
+	}
+
+	newRows := make([][]query.Value, 0, surviving)
+	for i := range partList {
+		items := partList[i].items
+		if hasOrder && len(items) > 1 {
+			sort.Slice(items, func(a, b int) bool {
+				return compareRowNumberKeys(items[a].orderKeys, items[b].orderKeys, items[a].rowIdx, items[b].rowIdx, over.OrderBy) < 0
+			})
+		}
+		for pos, it := range items {
+			orig := tbl.rows[it.rowIdx]
+			cloned := make([]query.Value, len(orig)+1)
+			copy(cloned, orig)
+			cloned[len(orig)] = query.Int64Value(int64(pos + 1))
+			newRows = append(newRows, cloned)
+		}
+	}
+
+	tbl.columns = newCols
+	tbl.asPGArrayCols = newArrCols
+	tbl.colIndex = newColIdx
+	tbl.rows = newRows
+	return nil
+}

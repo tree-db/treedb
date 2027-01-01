@@ -2623,6 +2623,10 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 }
 
 func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScope, zeroRow bool) (*memTable, error) {
+	return ec.evalSelectWithModeHint(stmt, outer, zeroRow, nil)
+}
+
+func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outerScope, zeroRow bool, rnHint *rowNumberTopKHint) (*memTable, error) {
 	if err := ec.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2674,8 +2678,14 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		}
 		defer func() { ec.ctes = prevCTEs }()
 
-		for _, cte := range stmt.With {
-			mat, err := ec.evalSelectWithMode(cte.Query, outer, zeroRowMode)
+		for cteIdx, cte := range stmt.With {
+			var cteHint *rowNumberTopKHint
+			if !zeroRowMode && cteIdx == len(stmt.With)-1 {
+				if h, ok := matchSingleRowNumberCTE(stmt, cte, ec.params); ok {
+					cteHint = h
+				}
+			}
+			mat, err := ec.evalSelectWithModeHint(cte.Query, outer, zeroRowMode, cteHint)
 			if err != nil {
 				return nil, err
 			}
@@ -2798,7 +2808,13 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			src.rows = nil
 		}
 	} else if stmt.From.Subquery != nil {
-		subTbl, err := ec.evalSelectWithMode(stmt.From.Subquery, outer, zeroRowMode)
+		var subHint *rowNumberTopKHint
+		if !zeroRowMode && stmt.Join == nil && len(stmt.ExtraJoins) == 0 && stmt.Where != nil {
+			if h, ok := matchSingleRowNumberSubquery(stmt.From.Subquery, stmt.Where, stmt.From.Alias, stmt.From.ColumnAliases, ec.params); ok {
+				subHint = h
+			}
+		}
+		subTbl, err := ec.evalSelectWithModeHint(stmt.From.Subquery, outer, zeroRowMode, subHint)
 		if err != nil {
 			return nil, err
 		}
@@ -3299,7 +3315,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		orderBy[i].Expr = winPlan.rewriteExpr(orderBy[i].Expr)
 	}
 	if len(winPlan.exprs) > 0 {
-		if err := evalWindows(src, winPlan, ec.params, ec.budget); err != nil {
+		if rnHintMatchesPlan(stmt, selItems, winPlan, rnHint) {
+			if err := evalRowNumberTopK(ec.ctx, src, winPlan.exprs[0], winPlan.names[0], rnHint.maxRN, ec.params, ec.budget); err != nil {
+				return nil, err
+			}
+		} else if err := evalWindows(src, winPlan, ec.params, ec.budget); err != nil {
 			return nil, err
 		}
 		// Propagate inferred SQLType (incl. JSONB[], JSONB, UUID, DATE, etc.)

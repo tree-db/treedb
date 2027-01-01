@@ -4623,8 +4623,8 @@ type memTableProjection struct {
 	allCols             bool
 	needID              bool
 	needDoc             bool
-	strictCols          map[string]bool // definitively attributed to this table (missing from schema => needDoc)
-	whereCols           map[string]bool // referenced in WHERE (not exempted by SELECT aliases)
+	strictCols          map[string]bool // definitively attributed to this table (aliasable unqualified GROUP BY/HAVING/ORDER BY refs)
+	whereCols           map[string]bool // non-aliasable refs (WHERE, SELECT exprs, qualified refs, JOIN/UNNEST/LIMIT/OFFSET)
 	unqualCols          map[string]bool // possibly belonging to another table in a JOIN / subquery
 	selectAliases       map[string]bool // SELECT output aliases (exempt non-WHERE refs from triggering needDoc)
 	where               Expr            // optional WHERE pushdown filter
@@ -4945,7 +4945,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		}
 	}
 
-	recordCol := func(col string, inWhere, isUnqual, isSubquery bool, subInnerCols map[string]bool) {
+	recordCol := func(col string, allowAlias, isUnqual, isSubquery bool, subInnerCols map[string]bool) {
 		if col == "" {
 			return
 		}
@@ -4971,13 +4971,13 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			proj.unqualCols[col] = true
 			return
 		}
-		if inWhere {
+		if !allowAlias || !isUnqual {
 			proj.whereCols[col] = true
 		}
 		proj.strictCols[col] = true
 	}
 
-	recordIdent := func(id *IdentExpr, inWhere, isSubquery bool, subAliases, subInnerCols map[string]bool) {
+	recordIdent := func(id *IdentExpr, allowAlias, isSubquery bool, subAliases, subInnerCols map[string]bool) {
 		if id == nil || len(id.Parts) == 0 {
 			return
 		}
@@ -4989,7 +4989,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 				proj.needDoc = true
 				return
 			}
-			recordCol(col, inWhere, true, isSubquery, subInnerCols)
+			recordCol(col, allowAlias, true, isSubquery, subInnerCols)
 			return
 		}
 		p0 := id.Parts[0]
@@ -4997,24 +4997,24 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			return
 		}
 		if sourceMatchesQualifier(p0, alias, tableName) {
-			recordCol(id.Parts[1], inWhere, false, false, nil)
+			recordCol(id.Parts[1], false, false, false, nil)
 			return
 		}
 		if allAliases[p0] {
 			return
 		}
 		if len(id.Parts) >= 3 && sourceMatchesQualifier(id.Parts[1], alias, tableName) {
-			recordCol(id.Parts[2], inWhere, false, false, nil)
+			recordCol(id.Parts[2], false, false, false, nil)
 			return
 		}
 		// Dotted column path (e.g., json_col.nested_key).
-		recordCol(p0, inWhere, true, isSubquery, subInnerCols)
+		recordCol(p0, allowAlias, true, isSubquery, subInnerCols)
 	}
 
 	var walkSubquery func(sub *SelectStmt, outerAliases, outerInnerCols map[string]bool)
-	var walkExpr func(e Expr, inWhere, isSubquery bool, subAliases, subInnerCols map[string]bool)
+	var walkExpr func(e Expr, allowAlias, isSubquery bool, subAliases, subInnerCols map[string]bool)
 
-	walkExpr = func(e Expr, inWhere, isSubquery bool, subAliases, subInnerCols map[string]bool) {
+	walkExpr = func(e Expr, allowAlias, isSubquery bool, subAliases, subInnerCols map[string]bool) {
 		if e == nil || proj.allCols {
 			return
 		}
@@ -5023,91 +5023,91 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		}
 		switch n := e.(type) {
 		case *IdentExpr:
-			recordIdent(n, inWhere, isSubquery, subAliases, subInnerCols)
+			recordIdent(n, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *JSONPathExpr:
 			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 && sourceMatchesQualifier(id.Parts[0], alias, tableName) {
 				proj.needDoc = true
-				recordCol(id.Parts[0], inWhere, false, isSubquery, subInnerCols)
+				recordCol(id.Parts[0], false, false, isSubquery, subInnerCols)
 				return
 			}
-			walkExpr(n.Target, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Target, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *BinaryExpr:
-			walkExpr(n.Left, inWhere, isSubquery, subAliases, subInnerCols)
-			walkExpr(n.Right, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Left, allowAlias, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Right, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *UnaryExpr:
-			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Child, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *BetweenExpr:
-			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
-			walkExpr(n.Low, inWhere, isSubquery, subAliases, subInnerCols)
-			walkExpr(n.High, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Child, allowAlias, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Low, allowAlias, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.High, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *InExpr:
-			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Child, allowAlias, isSubquery, subAliases, subInnerCols)
 			for _, item := range n.List {
-				walkExpr(item, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(item, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 		case *LikeExpr:
-			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
-			walkExpr(n.Pattern, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Child, allowAlias, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Pattern, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *FuncExpr:
 			for _, a := range n.Args {
-				walkExpr(a, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(a, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 			for _, ob := range n.OrderBy {
-				walkExpr(ob.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(ob.Expr, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 			for _, ob := range n.WithinGroup {
-				walkExpr(ob.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(ob.Expr, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 		case *CastExpr:
-			walkExpr(n.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Expr, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *arrayToStringCastExpr:
-			walkExpr(n.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Expr, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *ArrayExpr:
 			for _, el := range n.Elements {
-				walkExpr(el, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(el, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 		case *SubscriptExpr:
-			walkExpr(n.Target, inWhere, isSubquery, subAliases, subInnerCols)
-			walkExpr(n.Index, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Target, allowAlias, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Index, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *CaseExpr:
-			walkExpr(n.Operand, inWhere, isSubquery, subAliases, subInnerCols)
-			walkExpr(n.Else, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Operand, allowAlias, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Else, allowAlias, isSubquery, subAliases, subInnerCols)
 			for _, w := range n.Whens {
-				walkExpr(w.Cond, inWhere, isSubquery, subAliases, subInnerCols)
-				walkExpr(w.Result, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(w.Cond, allowAlias, isSubquery, subAliases, subInnerCols)
+				walkExpr(w.Result, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 		case *WindowExpr:
 			if n.Func != nil {
-				walkExpr(n.Func, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(n.Func, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 			if n.Over != nil {
 				for _, pb := range n.Over.PartitionBy {
-					walkExpr(pb, inWhere, isSubquery, subAliases, subInnerCols)
+					walkExpr(pb, allowAlias, isSubquery, subAliases, subInnerCols)
 				}
 				for _, ob := range n.Over.OrderBy {
-					walkExpr(ob.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+					walkExpr(ob.Expr, allowAlias, isSubquery, subAliases, subInnerCols)
 				}
 				if n.Over.Frame != nil {
-					walkExpr(n.Over.Frame.Start.Offset, inWhere, isSubquery, subAliases, subInnerCols)
-					walkExpr(n.Over.Frame.End.Offset, inWhere, isSubquery, subAliases, subInnerCols)
+					walkExpr(n.Over.Frame.Start.Offset, allowAlias, isSubquery, subAliases, subInnerCols)
+					walkExpr(n.Over.Frame.End.Offset, allowAlias, isSubquery, subAliases, subInnerCols)
 				}
 			}
 		case *SubqueryExpr:
 			walkSubquery(n.Query, subAliases, subInnerCols)
 		case *InSubqueryExpr:
-			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Child, allowAlias, isSubquery, subAliases, subInnerCols)
 			walkSubquery(n.Query, subAliases, subInnerCols)
 		case *ExistsExpr:
 			walkSubquery(n.Query, subAliases, subInnerCols)
 		case *resolvedInSubqueryExpr:
-			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Child, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *resolvedExistsExpr:
 			for _, oe := range n.OuterExprs {
-				walkExpr(oe, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(oe, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 		case *resolvedScalarAggSubqueryExpr:
 			for _, oe := range n.OuterExprs {
-				walkExpr(oe, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(oe, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 		}
 	}
@@ -5249,13 +5249,13 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		walkJoin(ej)
 	}
 
-	walkExpr(stmt.Where, true, false, nil, nil)
-	walkExpr(stmt.Having, false, false, nil, nil)
+	walkExpr(stmt.Where, false, false, nil, nil)
+	walkExpr(stmt.Having, true, false, nil, nil)
 	for _, ge := range stmt.GroupBy {
-		walkExpr(ge, false, false, nil, nil)
+		walkExpr(ge, true, false, nil, nil)
 	}
 	for _, ob := range stmt.OrderBy {
-		walkExpr(ob.Expr, false, false, nil, nil)
+		walkExpr(ob.Expr, true, false, nil, nil)
 	}
 	walkExpr(stmt.Limit, false, false, nil, nil)
 	walkExpr(stmt.Offset, false, false, nil, nil)
@@ -5762,6 +5762,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 		}
 
 		var selectedCols []string
+		var extraDocCols []string
 		if allCols {
 			selectedCols = schemaColNames
 		} else {
@@ -5771,13 +5772,32 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 					selectedCols = append(selectedCols, cn)
 				}
 			}
-			if len(selectedCols) == 0 && !includeID && !includeDoc {
+			if needDoc && !metaOmitsPrimaryKeyIndex(meta) && meta.Options.RowSchema == nil {
+				seenExtra := make(map[string]bool)
+				addExtra := func(cn string) {
+					if schemaColSet[cn] || seenExtra[cn] || cn == "_id" || cn == "_doc" {
+						return
+					}
+					seenExtra[cn] = true
+					extraDocCols = append(extraDocCols, cn)
+				}
+				for cn := range proj.whereCols {
+					addExtra(cn)
+				}
+				for cn := range proj.strictCols {
+					if !proj.selectAliases[cn] {
+						addExtra(cn)
+					}
+				}
+				sort.Strings(extraDocCols)
+			}
+			if len(selectedCols) == 0 && len(extraDocCols) == 0 && !includeID && !includeDoc {
 				selectedCols = []string{pickCheapFallbackColumn(meta, schemaColNames)}
 			}
 		}
 
-		cols := make([]string, 0, len(selectedCols)+2)
-		postProj := make([]query.NamedExpr, 0, len(selectedCols)+2)
+		cols := make([]string, 0, len(selectedCols)+len(extraDocCols)+2)
+		postProj := make([]query.NamedExpr, 0, len(selectedCols)+len(extraDocCols)+2)
 		idColIdx := -1
 		if includeID {
 			idColIdx = len(cols)
@@ -5791,6 +5811,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
 			}
 			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: expr})
+		}
+		extraDocStart := len(cols)
+		for _, cn := range extraDocCols {
+			cols = append(cols, cn)
+			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: query.Field(escapeRowFieldProjectorPathForMeta(meta, cn))})
 		}
 		docColIdx := -1
 		if includeDoc {
@@ -5813,8 +5838,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 			tbl := newMemTable(cols)
 			tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 			hideSyntheticID := idColIdx >= 0 && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
-			if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID {
+			if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID || len(extraDocCols) > 0 {
 				tbl.hidden = make([]bool, len(cols))
+				for i := range extraDocCols {
+					tbl.hidden[extraDocStart+i] = true
+				}
 				if docColIdx >= 0 {
 					tbl.hidden[docColIdx] = true
 					tbl.markSyntheticDocSlot(docColIdx)

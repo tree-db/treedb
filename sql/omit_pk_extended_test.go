@@ -423,6 +423,35 @@ func TestOmitPKExtendedSQL_MultiRowScalarSubqueryErrorsAndFailClosed(t *testing.
 		t.Fatalf("expected cardinality error for multi-row scalar subquery in SELECT")
 	}
 
+	// Regression: qualified/SELECT undeclared JSON fields matching an output alias
+	// must NOT be exempted from requiring _doc on retained PK-indexed tables.
+	for _, q := range []string{
+		`SELECT extra_undeclared FROM hits_pk LIMIT 1`,
+		`SELECT extra_undeclared, ROW_NUMBER() OVER () FROM hits_pk LIMIT 1`,
+		`SELECT extra_undeclared AS extra_undeclared, ROW_NUMBER() OVER () FROM hits_pk LIMIT 1`,
+		`SELECT h.extra_undeclared AS extra_undeclared, ROW_NUMBER() OVER () FROM hits_pk h LIMIT 1`,
+	} {
+		var val stdsql.NullString
+		var rn int64
+		if strings.Contains(q, "ROW_NUMBER") {
+			if err := db.QueryRow(q).Scan(&val, &rn); err != nil {
+				t.Errorf("%s: %v", q, err)
+				continue
+			}
+			if !val.Valid || val.String != "dropped_on_none" || rn != 1 {
+				t.Errorf("%s: got (%v, %d), want (\"dropped_on_none\", 1)", q, val, rn)
+			}
+		} else {
+			if err := db.QueryRow(q).Scan(&val); err != nil {
+				t.Errorf("%s: %v", q, err)
+				continue
+			}
+			if !val.Valid || val.String != "dropped_on_none" {
+				t.Errorf("%s: got %v, want \"dropped_on_none\"", q, val)
+			}
+		}
+	}
+
 	// Negative fail-closed tests: any reference to _id, _doc, *, undeclared JSON
 	// field, or root JSON extract on omit_primary_key_index=true, retained_payload='none'
 	// MUST return ErrPrimaryKeyIndexOmitted.
@@ -436,6 +465,8 @@ func TestOmitPKExtendedSQL_MultiRowScalarSubqueryErrorsAndFailClosed(t *testing.
 		{"cte_select_id", `WITH c AS (SELECT _id, regionid FROM hits_none) SELECT regionid FROM c LIMIT 1`},
 		{"window_order_by_id", `SELECT regionid, ROW_NUMBER() OVER (ORDER BY _id) FROM hits_none`},
 		{"select_undeclared_json_field", `SELECT extra_undeclared FROM hits_none LIMIT 1`},
+		{"select_undeclared_matching_select_alias", `SELECT extra_undeclared AS extra_undeclared, ROW_NUMBER() OVER () FROM hits_none LIMIT 1`},
+		{"select_qualified_undeclared_matching_select_alias", `SELECT h.extra_undeclared AS extra_undeclared, ROW_NUMBER() OVER () FROM hits_none h LIMIT 1`},
 		{"where_undeclared_matching_select_alias", `SELECT regionid AS extra_undeclared FROM hits_none WHERE extra_undeclared = 1`},
 		{"root_json_arrow", `SELECT h->'extra_undeclared' FROM hits_none h LIMIT 1`},
 		{"join_empty_cte_select_id", `WITH empty_v AS (SELECT userid FROM hits_none WHERE advengineid = -9999) SELECT h._id FROM hits_none h JOIN empty_v v ON h.userid = v.userid`},

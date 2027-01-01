@@ -325,6 +325,7 @@ type CommandJournal struct {
 	fixedAheadWorkers           int
 	fixedAheadGeneration        uint64
 	fixedAheadErr               error
+	testFixedWALAheadInitGate   func(*fixedWALAheadSlot) // optional test seam invoked during runFixedWALAhead init
 	bulkStreamSmallPointStreak  int
 	pendingCheckpointReserveSeq uint64
 	syncPins                    int

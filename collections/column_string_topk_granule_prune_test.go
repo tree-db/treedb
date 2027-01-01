@@ -470,6 +470,9 @@ func TestScanProjectedColumnsParallel_StringDynamicTopKPrunesOver90PctParts(t *t
 			dirName = "DESC"
 		}
 		t.Run(dirName, func(t *testing.T) {
+			cache := newColumnBlockCache(32 << 20)
+			restoreCache := setGlobalColumnBlockCacheForTest(cache)
+			t.Cleanup(restoreCache)
 			for pass := 0; pass < 2; pass++ {
 				if pass == 0 {
 					globalColumnMetaStringMinMaxCache.reset()

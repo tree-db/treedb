@@ -2289,6 +2289,12 @@ func bgStorageMaintainStatsInto(out map[string]string, w *bgStorageMaintainWorke
 	out["treedb.bg_storage_compact.last_bloat_ratio_milli"] = fmt.Sprintf("%d", ratioMilli)
 	out["treedb.bg_storage_compact.last_reclaimable_bytes"] = fmt.Sprintf("%d", w.lastReclaimableBytes.Load())
 	out["treedb.bg_storage_compact.stale_audit_streak"] = fmt.Sprintf("%d", w.staleAuditStreak.Load())
+	w.stateMu.Lock()
+	cleanLatch := w.hasCleanLatch
+	cleanLatchCoordEpoch := w.lastCleanCoordEpoch
+	w.stateMu.Unlock()
+	out["treedb.bg_storage_compact.clean_latch"] = fmt.Sprintf("%t", cleanLatch)
+	out["treedb.bg_storage_compact.clean_latch_coord_epoch"] = fmt.Sprintf("%d", cleanLatchCoordEpoch)
 	if v := w.lastErr.Load(); v != nil {
 		if s, ok := v.(string); ok && s != "" {
 			out["treedb.bg_storage_compact.last_err"] = s

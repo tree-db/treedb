@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -457,7 +456,7 @@ func TestColumnarMetadataAggs_ZeroCount_ParityAndColdDescriptorBypass(t *testing
 	}
 	defer closeColdOnce()
 	var restoreDesc func()
-	if runtime.GOOS != "windows" {
+	if columnPartSectionCorruptionSupported {
 		restoreDesc = flipFileByteAt(t, p0.segPath, p0.partOff+int64(p0.lc.Descriptor.Offset+p0.lc.Descriptor.Length/2))
 	}
 	coldMgr.PurgeReadCaches()
@@ -800,7 +799,7 @@ func TestColumnarDictLengthsOnly_ParityUTF8NullsAndColdDictBypass(t *testing.T) 
 	}
 	defer closeColdOnce()
 	var restoreURLDict func()
-	if runtime.GOOS != "windows" {
+	if columnPartSectionCorruptionSupported {
 		restoreURLDict = flipFileByteAt(t, p0.segPath, p0.partOff+int64(urlColMeta.DictionarySection.Offset+urlColMeta.DictionarySection.Length/2))
 	}
 	coldMgr.PurgeReadCaches()
@@ -1114,7 +1113,7 @@ func TestColumnarDictEmptyOnly_ParityRadixMultiKeyTopNAndColdDLENBypass(t *testi
 	}
 	defer closeColdOnce()
 	var restorePhraseDict, restorePhraseDLEN func()
-	if runtime.GOOS != "windows" {
+	if columnPartSectionCorruptionSupported {
 		restorePhraseDict = flipFileByteAt(t, p0.segPath, p0.partOff+int64(phraseDictSec.Offset+phraseDictSec.Length/2))
 		restorePhraseDLEN = flipFileByteAt(t, p0.segPath, phraseDLENPayloadOff)
 	}

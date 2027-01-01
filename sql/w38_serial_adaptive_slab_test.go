@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +66,18 @@ func TestW38_6_SerialAdaptiveDoublingAndPersistFailure(t *testing.T) {
 		}
 		return v.(*serialSeqEntry)
 	}
+	disablePrefetch := func(e *serialSeqEntry) {
+		t.Helper()
+		e.prefetchWG.Wait()
+		e.prefetchActive.Store(true)
+		t.Cleanup(func() { e.prefetchActive.Store(false) })
+	}
+	readEntryState := func(e *serialSeqEntry) (hw, cur, blk int64) {
+		e.mu.Lock()
+		hw, cur, blk = e.persistedHighWater, e.cur, e.blockSize
+		e.mu.Unlock()
+		return hw, cur, blk
+	}
 
 	// BIGSERIAL: stays at 65536 until persistedHighWater >= 2*65536, does not
 	// ratchet on persist error, then doubles up to 1<<20.
@@ -73,29 +86,28 @@ func TestW38_6_SerialAdaptiveDoublingAndPersistFailure(t *testing.T) {
 		t.Fatalf("big first: %v", err)
 	}
 	e := getEntry("w38_big")
-	if e.persistedHighWater != serialReserveBlockSize || e.blockSize != serialReserveBlockSize || e.blockSizeAtomic.Load() != serialReserveBlockSize {
-		t.Fatalf("after first alloc: hw=%d block=%d atomic=%d", e.persistedHighWater, e.blockSize, e.blockSizeAtomic.Load())
+	disablePrefetch(e)
+	if hw, _, blk := readEntryState(e); hw != serialReserveBlockSize || blk != serialReserveBlockSize || e.blockSizeAtomic.Load() != serialReserveBlockSize {
+		t.Fatalf("after first alloc: hw=%d block=%d atomic=%d", hw, blk, e.blockSizeAtomic.Load())
 	}
 
 	// Second refill (hw=65536 < 2*65536) must NOT double yet (1 + 65536 = 65537).
 	if _, err := nextSerialValues(ctx, mgr, bigCol, "w38_big", "id", int(serialReserveBlockSize)); err != nil {
 		t.Fatalf("big second refill: %v", err)
 	}
-	if e.blockSize != serialReserveBlockSize || e.blockSizeAtomic.Load() != serialReserveBlockSize {
-		t.Fatalf("expected no doubling before 2*blockSize, got block=%d atomic=%d", e.blockSize, e.blockSizeAtomic.Load())
-	}
-	if e.persistedHighWater != 1+serialReserveBlockSize {
-		t.Fatalf("expected hw=%d, got %d", 1+serialReserveBlockSize, e.persistedHighWater)
+	if hw, _, blk := readEntryState(e); blk != serialReserveBlockSize || e.blockSizeAtomic.Load() != serialReserveBlockSize {
+		t.Fatalf("expected no doubling before 2*blockSize, got hw=%d block=%d atomic=%d", hw, blk, e.blockSizeAtomic.Load())
+	} else if hw != 1+serialReserveBlockSize {
+		t.Fatalf("expected hw=%d, got %d", 1+serialReserveBlockSize, hw)
 	}
 	// Third refill (hw=65537 < 2*65536) still must NOT double yet; moves hw to 131073 (>= 2*65536).
 	if _, err := nextSerialValues(ctx, mgr, bigCol, "w38_big", "id", int(serialReserveBlockSize)); err != nil {
 		t.Fatalf("big third refill: %v", err)
 	}
-	if e.blockSize != serialReserveBlockSize || e.blockSizeAtomic.Load() != serialReserveBlockSize {
-		t.Fatalf("expected no doubling at hw=65537, got block=%d atomic=%d", e.blockSize, e.blockSizeAtomic.Load())
-	}
-	if e.persistedHighWater < 2*serialReserveBlockSize {
-		t.Fatalf("expected hw >= %d, got %d", 2*serialReserveBlockSize, e.persistedHighWater)
+	if hw, _, blk := readEntryState(e); blk != serialReserveBlockSize || e.blockSizeAtomic.Load() != serialReserveBlockSize {
+		t.Fatalf("expected no doubling at hw=65537, got hw=%d block=%d atomic=%d", hw, blk, e.blockSizeAtomic.Load())
+	} else if hw < 2*serialReserveBlockSize {
+		t.Fatalf("expected hw >= %d, got %d", 2*serialReserveBlockSize, hw)
 	}
 
 	// Now hw >= 2*65536; fail persist: blockSize and blockSizeAtomic MUST NOT ratchet.
@@ -103,8 +115,8 @@ func TestW38_6_SerialAdaptiveDoublingAndPersistFailure(t *testing.T) {
 	if _, err := nextSerialValues(ctx, mgr, bigCol, "w38_big", "id", int(serialReserveBlockSize)); !errors.Is(err, errBoom) {
 		t.Fatalf("expected injected persist error, got %v", err)
 	}
-	if e.blockSize != serialReserveBlockSize || e.blockSizeAtomic.Load() != serialReserveBlockSize {
-		t.Fatalf("persist failure ratcheted blockSize: block=%d atomic=%d", e.blockSize, e.blockSizeAtomic.Load())
+	if _, _, blk := readEntryState(e); blk != serialReserveBlockSize || e.blockSizeAtomic.Load() != serialReserveBlockSize {
+		t.Fatalf("persist failure ratcheted blockSize: block=%d atomic=%d", blk, e.blockSizeAtomic.Load())
 	}
 
 	// Succeed subsequent refills via nextSerialValue and nextSerialValues and verify doubling to 1<<20 cap.
@@ -112,13 +124,14 @@ func TestW38_6_SerialAdaptiveDoublingAndPersistFailure(t *testing.T) {
 	wantBlocks := []int64{131072, 262144, 524288, 1048576, 1048576}
 	for i, want := range wantBlocks {
 		// Force synchronous refill past current hw.
-		jump := e.persistedHighWater - e.cur + 1
+		hw, cur, _ := readEntryState(e)
+		jump := hw - cur + 1
 		if jump < 1 {
 			jump = 1
 		}
 		if i == 0 {
 			// Advance right up to hw, then allocate 1 via nextSerialValue.
-			if rem := e.persistedHighWater - e.cur; rem > 0 {
+			if rem := hw - cur; rem > 0 {
 				if _, err := nextSerialValues(ctx, mgr, bigCol, "w38_big", "id", int(rem)); err != nil {
 					t.Fatalf("advance i=%d: %v", i, err)
 				}
@@ -131,8 +144,8 @@ func TestW38_6_SerialAdaptiveDoublingAndPersistFailure(t *testing.T) {
 				t.Fatalf("nextSerialValues refill i=%d: %v", i, err)
 			}
 		}
-		if e.blockSize != want || e.blockSizeAtomic.Load() != want {
-			t.Fatalf("step %d: block=%d atomic=%d want %d", i, e.blockSize, e.blockSizeAtomic.Load(), want)
+		if _, _, blk := readEntryState(e); blk != want || e.blockSizeAtomic.Load() != want {
+			t.Fatalf("step %d: block=%d atomic=%d want %d", i, blk, e.blockSizeAtomic.Load(), want)
 		}
 	}
 
@@ -142,14 +155,16 @@ func TestW38_6_SerialAdaptiveDoublingAndPersistFailure(t *testing.T) {
 		t.Fatalf("int4 first: %v", err)
 	}
 	e4 := getEntry("w38_int4")
+	disablePrefetch(e4)
 	for i := 0; i < 6; i++ {
-		jump := e4.persistedHighWater - e4.cur + 1
+		hw, cur, _ := readEntryState(e4)
+		jump := hw - cur + 1
 		if _, err := nextSerialValues(ctx, mgr, int4Col, "w38_int4", "id", int(jump)); err != nil {
 			t.Fatalf("int4 refill %d: %v", i, err)
 		}
 	}
-	if e4.blockSize != serialReserveMaxInt4Block || e4.blockSizeAtomic.Load() != serialReserveMaxInt4Block {
-		t.Fatalf("int4 block=%d atomic=%d want %d", e4.blockSize, e4.blockSizeAtomic.Load(), serialReserveMaxInt4Block)
+	if _, _, blk := readEntryState(e4); blk != serialReserveMaxInt4Block || e4.blockSizeAtomic.Load() != serialReserveMaxInt4Block {
+		t.Fatalf("int4 block=%d atomic=%d want %d", blk, e4.blockSizeAtomic.Load(), serialReserveMaxInt4Block)
 	}
 
 	// SMALLSERIAL (int16) must stay at serialReserveSmallBlockSize (4096).
@@ -158,14 +173,16 @@ func TestW38_6_SerialAdaptiveDoublingAndPersistFailure(t *testing.T) {
 		t.Fatalf("int2 first: %v", err)
 	}
 	e2 := getEntry("w38_int2")
+	disablePrefetch(e2)
 	for i := 0; i < 4; i++ {
-		jump := e2.persistedHighWater - e2.cur + 1
+		hw, cur, _ := readEntryState(e2)
+		jump := hw - cur + 1
 		if _, err := nextSerialValues(ctx, mgr, int2Col, "w38_int2", "id", int(jump)); err != nil {
 			t.Fatalf("int2 refill %d: %v", i, err)
 		}
 	}
-	if e2.blockSize != serialReserveSmallBlockSize {
-		t.Fatalf("int2 block=%d want %d", e2.blockSize, serialReserveSmallBlockSize)
+	if _, _, blk := readEntryState(e2); blk != serialReserveSmallBlockSize {
+		t.Fatalf("int2 block=%d want %d", blk, serialReserveSmallBlockSize)
 	}
 }
 
@@ -252,6 +269,12 @@ func TestW38_6_BoundedParallelPKLoadSlabAndRetry(t *testing.T) {
 	}
 	defer func() { _ = rawTx.Abort() }()
 
+	// Force parallel execution even when GOMAXPROCS=1 is passed by test runners.
+	if runtime.GOMAXPROCS(0) < 2 {
+		prev := runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	}
+
 	// Build 1024 sorted candidate IDs with only 4 surviving rows carrying 16 KiB payloads.
 	const numCandidates = 1024
 	ids := make([][]byte, numCandidates)
@@ -259,30 +282,65 @@ func TestW38_6_BoundedParallelPKLoadSlabAndRetry(t *testing.T) {
 		ids[i] = encodeOrderedUint64Hex(uint64(i) ^ (uint64(1) << 63))
 	}
 	valSize := int64(unsafe.Sizeof(query.Value{}))
-	effSchema := col.Meta().Options.RowSchema
-	if effSchema == nil && col.Meta().Options.DocumentConstraints != nil {
-		effSchema = docConstraintsEffectiveRowSchema(col.Meta().Options.DocumentConstraints)
+	// Exact loader layout for w38_pk (id, payload) plus synthetic _id and _doc slots.
+	schemaColNames := collectionDeclaredColumnNames(col.Meta())
+	hasID, hasDoc := false, false
+	for _, cn := range schemaColNames {
+		if cn == "_id" {
+			hasID = true
+		} else if cn == "_doc" {
+			hasDoc = true
+		}
 	}
-	nCols := int64(2) // fallback: _id, _doc
-	if effSchema != nil {
-		nCols = int64(len(effSchema.Columns) + 1)
+	nCols := int64(len(schemaColNames))
+	if !hasID {
+		nCols++
+	}
+	if !hasDoc {
+		nCols++
+	}
+	if nCols != 4 {
+		t.Fatalf("expected 4-slot layout (_id, id, payload, _doc), got nCols=%d (schema=%v)", nCols, schemaColNames)
 	}
 	candidateSlabBytes := int64(numCandidates) * nCols * valSize
+	rowHeaderBytes := int64(numCandidates) * 24
 	liveBytes := int64(len(liveIDs)) * (int64(len(bigPayload)) + 512)
 
-	// 1. Tight budget where candidateSlab + liveBytes > limit, but liveBytes <= limit:
-	// MUST trigger ErrMemoryLimitExceeded with sharedRowSlab and succeed cleanly on retry-without-slab.
-	retryLimit := candidateSlabBytes + (liveBytes / 2)
+	// 1. Tight budget where rounded pooled slab class + row headers fit, but
+	// candidateSlab + liveBytes > limit and liveBytes <= limit:
+	// MUST hit ErrMemoryLimitExceeded on attempt 1 with a pooled slab handle
+	// and succeed cleanly on retry-without-slab.
+	retryLimit := candidateSlabBytes + rowHeaderBytes + (liveBytes / 2)
 	if retryLimit <= liveBytes {
 		retryLimit = liveBytes + 8192
 	}
 	if retryLimit >= candidateSlabBytes+liveBytes {
-		t.Fatalf("bad test budget geometry: slab=%d live=%d limit=%d", candidateSlabBytes, liveBytes, retryLimit)
+		t.Fatalf("bad test budget geometry: slab=%d headers=%d live=%d limit=%d", candidateSlabBytes, rowHeaderBytes, liveBytes, retryLimit)
 	}
+	var (
+		retryHookCalls atomic.Int64
+		retryHadPooled atomic.Bool
+	)
+	prevHook := testParallelPKLoadSlabRetryHook
+	testParallelPKLoadSlabRetryHook = func(hadPooledSlab bool) {
+		retryHookCalls.Add(1)
+		if hadPooledSlab {
+			retryHadPooled.Store(true)
+		}
+	}
+	t.Cleanup(func() { testParallelPKLoadSlabRetryHook = prevHook })
+
+	batchesBefore := sortedBatchParallelBatches.Load()
 	budget := &memBudget{limit: retryLimit}
 	tbl, err := loadCollectionRowsByIDsWithOptions(withMultiDMLOmitDoc(ctx), col, rawTx, nil, "w38_pk", "w38_pk", ids, budget, false)
 	if err != nil {
 		t.Fatalf("expected retry-without-slab to succeed, got %v", err)
+	}
+	if got := sortedBatchParallelBatches.Load() - batchesBefore; got != 1 {
+		t.Fatalf("expected parallel execution (1 parallel batch), got delta=%d", got)
+	}
+	if got := retryHookCalls.Load(); got != 1 || !retryHadPooled.Load() {
+		t.Fatalf("expected 1 retry-without-slab with pooled slab handle, got calls=%d hadPooled=%v", got, retryHadPooled.Load())
 	}
 	if len(tbl.rows) != len(liveIDs) {
 		t.Fatalf("retry rows=%d want %d", len(tbl.rows), len(liveIDs))
@@ -294,10 +352,18 @@ func TestW38_6_BoundedParallelPKLoadSlabAndRetry(t *testing.T) {
 	tbl.releaseOwnedIDChunks()
 
 	// 2. Generous budget where candidateSlab + liveBytes fits: succeeds using pooled sharedRowSlab.
-	okBudget := &memBudget{limit: candidateSlabBytes + liveBytes*2 + 64<<10}
+	retryHookCalls.Store(0)
+	batchesBefore = sortedBatchParallelBatches.Load()
+	okBudget := &memBudget{limit: candidateSlabBytes + rowHeaderBytes + liveBytes*2 + 64<<10}
 	tbl2, err := loadCollectionRowsByIDsWithOptions(withMultiDMLOmitDoc(ctx), col, rawTx, nil, "w38_pk", "w38_pk", ids, okBudget, false)
 	if err != nil {
 		t.Fatalf("bounded slab path failed: %v", err)
+	}
+	if got := sortedBatchParallelBatches.Load() - batchesBefore; got != 1 {
+		t.Fatalf("expected parallel execution on generous budget (1 parallel batch), got delta=%d", got)
+	}
+	if got := retryHookCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 retries on generous budget, got %d", got)
 	}
 	if len(tbl2.rows) != len(liveIDs) {
 		t.Fatalf("bounded slab rows=%d want %d", len(tbl2.rows), len(liveIDs))

@@ -281,52 +281,35 @@ func TestBgStorageMaintain_AutoMaintainsTextV2AndLatchesClean(t *testing.T) {
 
 	// Wait for a post-seed autonomous audit to complete and park at 0-Hz
 	// clean latch: first drain any in-flight pass that started during seeding,
-	// snapshot postSeedRuns, bump coordinator epoch via NotifyStorageMaintenanceDirty
-	// (so both an already-parked worker and an about-to-fire timer must execute
-	// a fresh post-Notify clean audit), wait for that audit to finish, and
-	// verify zero idle wakeups across 3 intervals / zero backoff / zero
-	// spurious text_v2 rewrites.
+	// bump coordinator epoch via NotifyStorageMaintenanceDirty (so both an
+	// already-parked worker and an about-to-fire timer must execute a fresh
+	// post-Notify clean audit), wait directly for the notified epoch to
+	// clean-latch, and verify zero idle wakeups across 3 intervals / zero
+	// backoff / zero spurious text_v2 rewrites.
 	if err := backend.WaitBackgroundStorageMaintenanceIdle(context.Background()); err != nil {
 		t.Fatalf("WaitBackgroundStorageMaintenanceIdle: %v", err)
 	}
-	postSeedRuns := bgStorageStatUint64(t, backend.Stats(), "treedb.bg_storage_compact.runs")
 	backend.NotifyStorageMaintenanceDirty()
-	waitForBGStorageStat(t, 5*time.Second, backend.Stats, "post-seed bg audit completion while below threshold", func(st map[string]string) bool {
+	notifyEpoch := backend.StorageMaintenanceCoordinatorEpoch()
+	waitForBGStorageStat(t, 5*time.Second, backend.Stats, "post-notify clean latch at notified coordinator epoch", func(st map[string]string) bool {
 		return st["treedb.bg_storage_compact.in_flight"] == "false" &&
-			bgStorageStatUint64(t, st, "treedb.bg_storage_compact.runs") > postSeedRuns
+			st["treedb.bg_storage_compact.clean_latch"] == "true" &&
+			bgStorageStatUint64(t, st, "treedb.bg_storage_compact.clean_latch_coord_epoch") >= notifyEpoch
 	})
-	// An in-flight or about-to-fire pre-notify pass can finish right after
-	// NotifyStorageMaintenanceDirty and trigger one extra post-notify clean
-	// audit before the worker latches at 0 Hz. Allow at most one such trailing
-	// clean audit (runs <= postSeedRuns+2), then verify zero wakeups across 3
-	// full idle intervals.
-	var (
-		latchedRuns uint64
-		stBelow     map[string]string
-		parked      bool
-	)
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := backend.WaitBackgroundStorageMaintenanceIdle(context.Background()); err != nil {
-			t.Fatalf("WaitBackgroundStorageMaintenanceIdle post-notify: %v", err)
-		}
-		stStart := backend.Stats()
-		latchedRuns = bgStorageStatUint64(t, stStart, "treedb.bg_storage_compact.runs")
-		time.Sleep(3 * 25 * time.Millisecond)
-		stBelow = backend.Stats()
-		gotRuns := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.runs")
-		gotStarted := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.started_runs")
-		if gotRuns == latchedRuns && gotStarted == latchedRuns && stBelow["treedb.bg_storage_compact.in_flight"] == "false" {
-			parked = true
-			break
-		}
-		if gotRuns > postSeedRuns+2 {
-			t.Fatalf("expected clean-latched worker to stay parked at 0 Hz (postSeedRuns=%d, latched=%d) across 3 idle intervals, got runs=%d started=%d (stats=%v)",
-				postSeedRuns, latchedRuns, gotRuns, gotStarted, stBelow)
-		}
+	if err := backend.WaitBackgroundStorageMaintenanceIdle(context.Background()); err != nil {
+		t.Fatalf("WaitBackgroundStorageMaintenanceIdle post-notify: %v", err)
 	}
-	if !parked || latchedRuns > postSeedRuns+2 {
-		t.Fatalf("expected clean-latched worker to stay parked at 0 Hz (postSeedRuns=%d, latched=%d) across 3 idle intervals, got runs=%s started=%s (stats=%v)",
-			postSeedRuns, latchedRuns, stBelow["treedb.bg_storage_compact.runs"], stBelow["treedb.bg_storage_compact.started_runs"], stBelow)
+	stStart := backend.Stats()
+	latchedRuns := bgStorageStatUint64(t, stStart, "treedb.bg_storage_compact.runs")
+	if stStart["treedb.bg_storage_compact.clean_latch"] != "true" ||
+		bgStorageStatUint64(t, stStart, "treedb.bg_storage_compact.clean_latch_coord_epoch") < notifyEpoch {
+		t.Fatalf("expected worker clean-latched at epoch >= %d, got stats=%v", notifyEpoch, stStart)
+	}
+	time.Sleep(3 * 25 * time.Millisecond)
+	stBelow := backend.Stats()
+	if gotRuns, gotStarted := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.runs"), bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.started_runs"); gotRuns != latchedRuns || gotStarted != latchedRuns || stBelow["treedb.bg_storage_compact.in_flight"] != "false" {
+		t.Fatalf("expected clean-latched worker (epoch>=%d, latched=%d) to stay parked at 0 Hz across 3 idle intervals, got runs=%d started=%d (stats=%v)",
+			notifyEpoch, latchedRuns, gotRuns, gotStarted, stBelow)
 	}
 	if got := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.no_progress_streak"); got != 0 {
 		t.Fatalf("expected no_progress_streak=0 while below threshold, got %d (stats=%v)", got, stBelow)

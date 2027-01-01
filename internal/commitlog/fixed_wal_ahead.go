@@ -906,6 +906,12 @@ func (j *CommandJournal) PrepareFixedWALCheckpointReserve() error {
 }
 
 func (j *CommandJournal) runFixedWALAhead(slot *fixedWALAheadSlot) {
+	j.mu.Lock()
+	initGate := j.testFixedWALAheadInitGate
+	j.mu.Unlock()
+	if initGate != nil {
+		initGate(slot)
+	}
 	r := slot.reserve
 	var (
 		nonce           [16]byte

@@ -2204,6 +2204,11 @@ func loadCollectionRowsByIDsWithOptions(
 	return tbl, nil
 }
 
+// testParallelPKLoadSlabRetryHook is an optional unit-test seam invoked when
+// loadCollectionRowsByIDsParallel hits ErrMemoryLimitExceeded on its first
+// attempt with a candidate row slab and retries without the slab.
+var testParallelPKLoadSlabRetryHook func(hadPooledSlab bool)
+
 func loadCollectionRowsByIDsParallel(
 	ctx context.Context,
 	col *collections.Collection,
@@ -2729,6 +2734,9 @@ func loadCollectionRowsByIDsParallel(
 	}
 	err := runBatch()
 	if err != nil && errors.Is(err, query.ErrMemoryLimitExceeded) && hasBudgetLimit && sharedRowSlab != nil {
+		if fn := testParallelPKLoadSlabRetryHook; fn != nil {
+			fn(rowSlabHandle != nil)
+		}
 		// Refund the upfront candidate slab charge, return the pooled slab,
 		// reset all partial worker state/chunks, and retry once without
 		// sharedRowSlab so sparse bounded queries with large surviving payloads

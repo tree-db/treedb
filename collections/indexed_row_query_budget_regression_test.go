@@ -49,6 +49,50 @@ func TestBoundedBSONExtJSON_MaxInt64NoOverflow(t *testing.T) {
 	}
 }
 
+func TestAppendBSONExtJSONWithMaxBytes_ZeroIsUncapped(t *testing.T) {
+	emptyDoc, err := bson.Marshal(bson.D{})
+	if err != nil {
+		t.Fatalf("marshal empty bson: %v", err)
+	}
+	nonEmptyDoc, err := bson.Marshal(bson.D{{Key: "k", Value: "v"}, {Key: "n", Value: int32(7)}})
+	if err != nil {
+		t.Fatalf("marshal bson: %v", err)
+	}
+	wantNonEmpty, err := bson.MarshalExtJSON(bson.Raw(nonEmptyDoc), true, false)
+	if err != nil {
+		t.Fatalf("bson.MarshalExtJSON: %v", err)
+	}
+
+	prefix := []byte("PRE:")
+	gotEmpty, err := AppendBSONExtJSONWithMaxBytes(append([]byte(nil), prefix...), emptyDoc, 0)
+	if err != nil {
+		t.Fatalf("AppendBSONExtJSONWithMaxBytes(prefix, {}, 0): %v", err)
+	}
+	if want := "PRE:{}"; string(gotEmpty) != want {
+		t.Fatalf("got %q, want %q", gotEmpty, want)
+	}
+
+	gotNonEmpty, err := AppendBSONExtJSONWithMaxBytes(nil, nonEmptyDoc, 0)
+	if err != nil {
+		t.Fatalf("AppendBSONExtJSONWithMaxBytes(nil, nonEmpty, 0): %v", err)
+	}
+	if !bytes.Equal(gotNonEmpty, wantNonEmpty) {
+		t.Fatalf("got %q, want %q", gotNonEmpty, wantNonEmpty)
+	}
+
+	// Negative maxBytes still fails closed on the exported canonical wrapper.
+	if _, err := AppendBSONExtJSONWithMaxBytes(nil, emptyDoc, -1); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("AppendBSONExtJSONWithMaxBytes({}, -1) = %v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+	// Internal canonical and exported relaxed bounded helpers preserve strict 0 rejection.
+	if _, err := appendBSONExtJSONWithMaxBytes(nil, emptyDoc, 0); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("appendBSONExtJSONWithMaxBytes({}, 0) = %v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+	if _, err := AppendBSONRelaxedExtJSONWithMaxBytes(nil, emptyDoc, 0); !errors.Is(err, ErrIndexedRawDocBudgetExceeded) {
+		t.Fatalf("AppendBSONRelaxedExtJSONWithMaxBytes({}, 0) = %v, want ErrIndexedRawDocBudgetExceeded", err)
+	}
+}
+
 func TestTemplateV1InputEnvelopeRLS_BoundedBeforeMaterialization(t *testing.T) {
 	_, mgr := openRLSTestManager(t)
 	meta := &CollectionMeta{

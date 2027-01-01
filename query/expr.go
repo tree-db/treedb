@@ -2287,6 +2287,20 @@ func traverseLiteralObjectKeys(v Value, keys []string) Value {
 	return res
 }
 
+// unescapeJSONWithArena decodes a JSON string slice using arena-budgeted
+// storage when arena != nil and raw contains escape sequences. If the arena
+// cannot satisfy the allocation, it returns ErrMemoryLimitExceeded.
+func unescapeJSONWithArena(raw []byte, arena *ByteArena) ([]byte, error) {
+	if bytes.IndexByte(raw, '\\') < 0 || arena == nil {
+		return jsonparser.Unescape(raw, nil)
+	}
+	scratch, err := arena.Alloc(len(raw))
+	if err != nil {
+		return nil, err
+	}
+	return jsonparser.Unescape(raw, scratch[:0])
+}
+
 func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena, reparseStrings bool) (Value, error) {
 	if len(keys) == 0 {
 		return NullValue(), nil
@@ -2309,8 +2323,11 @@ func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena, reparse
 			if !reparseStrings {
 				return NullValue(), nil
 			}
-			unescaped, err := jsonparser.Unescape(cur, nil)
+			unescaped, err := unescapeJSONWithArena(cur, arena)
 			if err != nil {
+				if errors.Is(err, ErrMemoryLimitExceeded) {
+					return Value{}, err
+				}
 				return NullValue(), nil
 			}
 			cur = bytes.TrimLeft(unescaped, " \t\r\n")
@@ -2408,8 +2425,11 @@ func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena, reparse
 						idxOK := true
 						for _, idx := range idxs {
 							if dt == jsonparser.String {
-								unescaped, uErr := jsonparser.Unescape(cur, nil)
+								unescaped, uErr := unescapeJSONWithArena(cur, arena)
 								if uErr != nil {
+									if errors.Is(uErr, ErrMemoryLimitExceeded) {
+										return Value{}, uErr
+									}
 									idxOK = false
 									break
 								}
@@ -6973,16 +6993,12 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 		if bytes.IndexByte(raw, '\\') < 0 {
 			return StringBytesValue(raw), nil
 		}
-		u, err := jsonparser.Unescape(raw, nil)
+		u, err := unescapeJSONWithArena(raw, arena)
 		if err != nil {
-			return StringBytesValue(raw), nil
-		}
-		if arena != nil {
-			cp, err := arena.CopyBytes(u)
-			if err != nil {
+			if errors.Is(err, ErrMemoryLimitExceeded) {
 				return Value{}, err
 			}
-			return StringBytesValue(cp), nil
+			return StringBytesValue(raw), nil
 		}
 		return StringBytesValue(u), nil
 	case jsonparser.Array:

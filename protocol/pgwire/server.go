@@ -79,15 +79,18 @@ type backendKey struct {
 
 // Server implements a pure-Go PostgreSQL Wire Protocol v3 server backed by TreeDB/sql.
 type Server struct {
-	mgr       *collections.CollectionManager
-	connector *tdbsql.Connector
-	db        *stdsql.DB
-	ownsDB    bool
-	cfg       Config
-	admission *queryAdmissionGate
-	nextPID   atomic.Int32
-	baseCtx   context.Context
-	cancelFn  context.CancelFunc
+	mgr               *collections.CollectionManager
+	connector         *tdbsql.Connector
+	db                *stdsql.DB
+	ownsDB            bool
+	cfg               Config
+	admission         *queryAdmissionGate
+	pressureReclaimer *smallHostPressureReclaimer
+	oomPressureSeq    atomic.Uint64
+	oomHandledSeq     atomic.Uint64
+	nextPID           atomic.Int32
+	baseCtx           context.Context
+	cancelFn          context.CancelFunc
 
 	mu       sync.Mutex
 	ln       net.Listener
@@ -134,18 +137,27 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 		ownsDB = true
 	}
 
+	admission := newQueryAdmissionGate(cfg.MaxConcurrentQueries)
+	var pressureReclaimer *smallHostPressureReclaimer
+	if admission != nil {
+		pressureReclaimer = admission.pressureReclaimer
+	} else {
+		pressureReclaimer = newSmallHostPressureReclaimer()
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		mgr:       mgr,
-		connector: connector,
-		db:        db,
-		ownsDB:    ownsDB,
-		cfg:       cfg,
-		admission: newQueryAdmissionGate(cfg.MaxConcurrentQueries),
-		baseCtx:   ctx,
-		cancelFn:  cancel,
-		conns:     make(map[net.Conn]struct{}),
-		backends:  make(map[backendKey]*connHandler),
+		mgr:               mgr,
+		connector:         connector,
+		db:                db,
+		ownsDB:            ownsDB,
+		cfg:               cfg,
+		admission:         admission,
+		pressureReclaimer: pressureReclaimer,
+		baseCtx:           ctx,
+		cancelFn:          cancel,
+		conns:             make(map[net.Conn]struct{}),
+		backends:          make(map[backendKey]*connHandler),
 	}
 	s.nextPID.Store(1000)
 	return s
@@ -1534,25 +1546,60 @@ func (c *connHandler) runLoop() {
 	}
 }
 
+func (s *Server) markOOMPressure() {
+	if s == nil {
+		return
+	}
+	s.oomPressureSeq.Add(1)
+}
+
+func (s *Server) hasPendingOOM() bool {
+	if s == nil {
+		return false
+	}
+	return s.oomPressureSeq.Load() > s.oomHandledSeq.Load()
+}
+
+func (s *Server) reclaimPendingOrPressure() bool {
+	if s == nil || s.pressureReclaimer == nil {
+		return false
+	}
+	seq := s.oomPressureSeq.Load()
+	force := seq > s.oomHandledSeq.Load()
+	reclaimed := s.pressureReclaimer.maybeReclaimWithForce(force)
+	if force && reclaimed {
+		for {
+			cur := s.oomHandledSeq.Load()
+			if cur >= seq {
+				break
+			}
+			if s.oomHandledSeq.CompareAndSwap(cur, seq) {
+				break
+			}
+		}
+	}
+	return reclaimed
+}
+
 func (c *connHandler) noteMemoryLimitError() {
 	collections.TrimGlobalColumnBlockCacheForPressure()
-	if c.srv.admission != nil {
-		c.srv.admission.markOOMPressure()
-		c.srv.admission.reclaimPendingOrPressure()
+	if c.srv != nil {
+		c.srv.markOOMPressure()
+		c.srv.reclaimPendingOrPressure()
 	}
 }
 
 func (c *connHandler) failExtended(err error) error {
 	notified := c.oomNotified
 	c.oomNotified = false
-	if errors.Is(err, query.ErrMemoryLimitExceeded) && !notified {
-		c.noteMemoryLimitError()
-	}
 	if !c.hasExplicitTx() {
 		c.closeAllPortals()
 	}
 	c.rollbackImplicitTx()
 	c.inImplicitBatch = false
+	if errors.Is(err, query.ErrMemoryLimitExceeded) && !notified {
+		c.noteMemoryLimitError()
+	}
 	pgErr := MapError(err)
 	if c.txState == 'T' {
 		c.txState = 'E'
@@ -1571,12 +1618,12 @@ func (c *connHandler) failExtended(err error) error {
 func (c *connHandler) failSimple(err error) error {
 	notified := c.oomNotified
 	c.oomNotified = false
-	if errors.Is(err, query.ErrMemoryLimitExceeded) && !notified {
-		c.noteMemoryLimitError()
-	}
 	if !c.hasExplicitTx() && (c.hasImplicitTx() || c.implicitAdvExit != nil || len(c.isolation.changes) != 0 || len(c.localSessionUndo) != 0) {
 		c.closeAllPortals()
 		c.rollbackImplicitTx()
+	}
+	if errors.Is(err, query.ErrMemoryLimitExceeded) && !notified {
+		c.noteMemoryLimitError()
 	}
 	pgErr := MapError(err)
 	if c.txState == 'T' {
@@ -1716,8 +1763,8 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 	// crosses high-water (>65% on <=5 GiB hosts, >=75% on >5 GiB hosts) or
 	// while an unhandled ErrMemoryLimitExceeded notification is pending.
 	collections.TrimGlobalColumnBlockCacheForPressure()
-	if c.srv.admission.hasPendingOOM() {
-		c.srv.admission.reclaimPendingOrPressure()
+	if c.srv.hasPendingOOM() {
+		c.srv.reclaimPendingOrPressure()
 	}
 	origRel := rel
 	var released atomic.Bool
@@ -1725,7 +1772,7 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 		if released.CompareAndSwap(false, true) {
 			defer origRel()
 			collections.TrimGlobalColumnBlockCacheForPressure()
-			c.srv.admission.reclaimPendingOrPressure()
+			c.srv.reclaimPendingOrPressure()
 		}
 	}
 	return rel, nil, nil
@@ -1755,7 +1802,7 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 			defer release()
 			defer func() {
 				if errors.Is(sqlErr, query.ErrMemoryLimitExceeded) {
-					c.srv.admission.markOOMPressure()
+					c.srv.markOOMPressure()
 					c.oomNotified = true
 				}
 			}()

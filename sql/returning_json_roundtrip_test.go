@@ -273,6 +273,57 @@ func TestReturningJSONNormalizeParity(t *testing.T) {
 	}
 }
 
+func TestNormalizeReturningJSONObject_ExactCapacityForDuplicateRawKeys(t *testing.T) {
+	t.Run("unsorted_duplicates", func(t *testing.T) {
+		elems := []query.Value{
+			query.StringValue("z"), query.Int64Value(1),
+			query.StringValue("m"), query.StringValue("first"),
+			query.StringValue("a"), query.Int64Value(2),
+			query.StringValue("m"), query.StringValue("second"),
+			query.StringValue("z"), query.Int64Value(3),
+			query.StringValue("m"), query.StringValue("third"),
+		}
+		got, ok := normalizeReturningJSONObject(elems)
+		if !ok {
+			t.Fatal("normalizeReturningJSONObject returned ok=false")
+		}
+		if got.Kind != query.KindObject {
+			t.Fatalf("got.Kind = %v, want KindObject", got.Kind)
+		}
+		const wantSlots = 3 * 2 // unique raw keys: "a", "m", "z"
+		if len(got.Elems) != wantSlots || cap(got.Elems) != wantSlots {
+			t.Fatalf("len(Elems)=%d cap(Elems)=%d, want both %d", len(got.Elems), cap(got.Elems), wantSlots)
+		}
+		want := query.ObjectValue([]query.Value{
+			query.StringValue("a"), query.Int64Value(2),
+			query.StringValue("m"), query.StringValue("third"),
+			query.StringValue("z"), query.Int64Value(3),
+		})
+		assertQueryValueIdentical(t, got, want)
+	})
+
+	t.Run("invalid_utf8_duplicates_slow_path", func(t *testing.T) {
+		badKey := []byte{0xff, 'k'}
+		elems := []query.Value{
+			query.StringBytesValue([]byte("a")), query.Int64Value(10),
+			query.StringBytesValue(badKey), query.Int64Value(20),
+			query.StringBytesValue(badKey), query.Int64Value(30),
+		}
+		got, ok := normalizeReturningJSONObject(elems)
+		if !ok {
+			t.Fatal("normalizeReturningJSONObject returned ok=false")
+		}
+		const wantSlots = 2 * 2 // unique raw keys: "a", "\xffk"
+		if len(got.Elems) != wantSlots || cap(got.Elems) != wantSlots {
+			t.Fatalf("len(Elems)=%d cap(Elems)=%d, want both %d", len(got.Elems), cap(got.Elems), wantSlots)
+		}
+		// Last value wins for duplicate raw key.
+		if got.Elems[3].Kind != query.KindInt64 || got.Elems[3].I64 != 30 {
+			t.Fatalf("duplicate invalid-UTF-8 key value = %#v, want Int64(30)", got.Elems[3])
+		}
+	})
+}
+
 func BenchmarkReturningJSONNormalize(b *testing.B) {
 	jsonCol := &collections.RowColumnDef{Name: "payload", Type: collections.RowColJSON}
 	oid := [12]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}

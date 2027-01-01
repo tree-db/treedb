@@ -1644,7 +1644,14 @@ func normalizeReturningJSONObject(elems []query.Value) (query.Value, bool) {
 		}
 		return cmp.Compare(a.idx, b.idx)
 	})
-	pairs := make([]query.Value, 0, n*2)
+	uniqueGroups := 0
+	for i := 0; i < n; i++ {
+		if i+1 < n && entries[i].rawKey == entries[i+1].rawKey {
+			continue
+		}
+		uniqueGroups++
+	}
+	pairs := make([]query.Value, 0, uniqueGroups*2)
 	for i := 0; i < n; i++ {
 		if i+1 < n && entries[i].rawKey == entries[i+1].rawKey {
 			continue

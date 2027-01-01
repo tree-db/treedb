@@ -684,7 +684,9 @@ func TestFetchProjectedColumnRows_ColdSectionScopedMmapAndPointDictAndCorruption
 	}
 
 	// Verify the full-part checksum cache was NOT populated by cold CachedVerify
-	// (proving section-scoped lazy mmap was used instead of full-part rc.read!).
+	// on mmap-capable platforms (proving section-scoped lazy mmap was used
+	// instead of full-part rc.read!). On platforms without mmap support (e.g.
+	// Windows), acquireProjectedMappedView cleanly falls back to full reads.
 	rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(rootDir, firstRef.Namespace, ColumnAssetReadIntegrityCachedVerify)
 	if err != nil {
 		t.Fatalf("new read cache: %v", err)
@@ -695,9 +697,16 @@ func TestFetchProjectedColumnRows_ColdSectionScopedMmapAndPointDictAndCorruption
 	if err != nil {
 		t.Fatalf("acquireProjectedMappedView: %v", err)
 	}
-	if !usedLazy || !pview.sectionScoped || pview.fullVerified {
-		t.Fatalf("expected sectionScoped=true fullVerified=false after cold FetchProjectedColumnRows, got usedLazy=%v sectionScoped=%v fullVerified=%v",
-			usedLazy, pview.sectionScoped, pview.fullVerified)
+	if i2MmapPoolPlatformSupportsMmap() {
+		if !usedLazy || !pview.sectionScoped || pview.fullVerified {
+			t.Fatalf("expected sectionScoped=true fullVerified=false after cold FetchProjectedColumnRows, got usedLazy=%v sectionScoped=%v fullVerified=%v",
+				usedLazy, pview.sectionScoped, pview.fullVerified)
+		}
+	} else {
+		if usedLazy || pview.sectionScoped {
+			t.Fatalf("expected non-mmap fallback (usedLazy=false sectionScoped=false), got usedLazy=%v sectionScoped=%v fullVerified=%v",
+				usedLazy, pview.sectionScoped, pview.fullVerified)
+		}
 	}
 
 	// Concurrent -race stress across cold/warm/verify fetches.
@@ -748,6 +757,10 @@ func TestFetchProjectedColumnRows_ColdSectionScopedMmapAndPointDictAndCorruption
 
 	corruptAndExpectError := func(label string, flipRelOffset int) {
 		t.Helper()
+		resetAllColdColumnCachesForRoot(rootDir)
+		if bc := activeColumnBlockCache(); bc != nil {
+			bc.Clear()
+		}
 		corrupt := append([]byte(nil), origBytes...)
 		absOff := int(firstRef.Offset) + flipRelOffset
 		corrupt[absOff] ^= 0xff
@@ -755,6 +768,10 @@ func TestFetchProjectedColumnRows_ColdSectionScopedMmapAndPointDictAndCorruption
 			t.Fatalf("WriteFile(%s): %v", label, err)
 		}
 		defer func() {
+			resetAllColdColumnCachesForRoot(rootDir)
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.Clear()
+			}
 			_ = os.WriteFile(segPath, origBytes, 0o644)
 			resetAllColdColumnCachesForRoot(rootDir)
 			if bc := activeColumnBlockCache(); bc != nil {
@@ -792,43 +809,46 @@ func TestFetchProjectedColumnRows_ColdSectionScopedMmapAndPointDictAndCorruption
 	}
 	corruptAndExpectError("dict_section_payload_cold", dictSec.Offset+dictSec.Length-1)
 
-	// Warm-cache dictionary corruption test: warm blockCache, replace backing
-	// segment file with a corrupted dictionary byte (new inode / fileIdentity)
-	// WITHOUT clearing activeColumnBlockCache(), and verify section-scoped
-	// CachedVerify still fails closed instead of serving stale cached strings.
-	if _, _, err := col.FetchProjectedColumnRows(ctx, colNames, reqs[:1], ColumnarRowFetchOptions{
-		ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
-		Workers:       4,
-	}); err != nil {
-		t.Fatalf("warm before dict file replace: %v", err)
-	}
-	corrupt := append([]byte(nil), origBytes...)
-	corrupt[int(firstRef.Offset)+dictSec.Offset+dictSec.Length-1] ^= 0xff
-	tmpSeg := segPath + ".corrupt.tmp"
-	if err := os.WriteFile(tmpSeg, corrupt, 0o644); err != nil {
-		t.Fatalf("WriteFile(tmpSeg): %v", err)
-	}
-	_ = globalColumnAssetMmapPool.InvalidateSegment(segPath)
-	if err := os.Rename(tmpSeg, segPath); err != nil {
-		t.Fatalf("Rename(tmpSeg, segPath): %v", err)
-	}
-	defer func() {
-		_ = globalColumnAssetMmapPool.InvalidateSegment(segPath)
-		_ = os.WriteFile(segPath, origBytes, 0o644)
-		resetAllColdColumnCachesForRoot(rootDir)
-		if bc := activeColumnBlockCache(); bc != nil {
-			bc.Clear()
+	// Warm-cache dictionary corruption test (Unix section-scoped mmap path):
+	// warm blockCache, replace backing segment file with a corrupted dictionary
+	// byte (new inode / fileIdentity) WITHOUT clearing activeColumnBlockCache(),
+	// and verify section-scoped CachedVerify still fails closed instead of
+	// serving stale cached strings.
+	if i2MmapPoolPlatformSupportsMmap() {
+		if _, _, err := col.FetchProjectedColumnRows(ctx, colNames, reqs[:1], ColumnarRowFetchOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+			Workers:       4,
+		}); err != nil {
+			t.Fatalf("warm before dict file replace: %v", err)
 		}
-	}()
-	_, _, ferr := col.FetchProjectedColumnRows(ctx, colNames, reqs[:1], ColumnarRowFetchOptions{
-		ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
-		Workers:       4,
-	})
-	if ferr == nil {
-		t.Fatalf("expected fail-closed corruption error on warm cached dictionary after backing file replacement, got nil")
-	}
-	if !strings.Contains(strings.ToLower(ferr.Error()), "checksum") && !strings.Contains(strings.ToLower(ferr.Error()), "corrupt") {
-		t.Fatalf("expected checksum/corrupt error on warm dict replace, got %v", ferr)
+		corrupt := append([]byte(nil), origBytes...)
+		corrupt[int(firstRef.Offset)+dictSec.Offset+dictSec.Length-1] ^= 0xff
+		tmpSeg := segPath + ".corrupt.tmp"
+		if err := os.WriteFile(tmpSeg, corrupt, 0o644); err != nil {
+			t.Fatalf("WriteFile(tmpSeg): %v", err)
+		}
+		_ = globalColumnAssetMmapPool.InvalidateSegment(segPath)
+		if err := os.Rename(tmpSeg, segPath); err != nil {
+			t.Fatalf("Rename(tmpSeg, segPath): %v", err)
+		}
+		defer func() {
+			_ = globalColumnAssetMmapPool.InvalidateSegment(segPath)
+			_ = os.WriteFile(segPath, origBytes, 0o644)
+			resetAllColdColumnCachesForRoot(rootDir)
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.Clear()
+			}
+		}()
+		_, _, ferr := col.FetchProjectedColumnRows(ctx, colNames, reqs[:1], ColumnarRowFetchOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+			Workers:       4,
+		})
+		if ferr == nil {
+			t.Fatalf("expected fail-closed corruption error on warm cached dictionary after backing file replacement, got nil")
+		}
+		if !strings.Contains(strings.ToLower(ferr.Error()), "checksum") && !strings.Contains(strings.ToLower(ferr.Error()), "corrupt") {
+			t.Fatalf("expected checksum/corrupt error on warm dict replace, got %v", ferr)
+		}
 	}
 }
 

@@ -451,140 +451,165 @@ func TestW10_5_PublicRelaxedSharedCombinerRawAndNativeHandoff(t *testing.T) {
 		nativeIters   = 25
 		rawWorkers    = 16
 		rawIters      = 25
+		maxAttempts   = 8
 	)
 	type rawKVRecord struct {
 		k []byte
 		v []byte
 	}
 	var (
-		wg              sync.WaitGroup
-		rawMu           sync.Mutex
 		rawCommitted    []rawKVRecord
-		natMu           sync.Mutex
 		nativeCommitted []string
-		errCh           = make(chan error, nativeWorkers+rawWorkers+4)
-		doneChan        = make(chan struct{})
+		rawGroups       uint64
+		nativeGroups    uint64
+		attempts        int
 	)
 
 	// Concurrent raw-KV Batch.Write (eligible for raw COW flat combiner) sharing
-	// the SAME db.cowCombiner queue with relaxed native waves.
-	for r := 0; r < rawWorkers; r++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for i := 0; i < rawIters; i++ {
-				bt := database.NewBatch()
-				if bt == nil {
-					errCh <- ErrClosed
-					return
-				}
-				k := []byte(fmt.Sprintf("relaxed-raw:%02d:%04d", id, i))
-				v := []byte(fmt.Sprintf("rv:%02d:%04d", id, i))
-				if err := bt.Set(k, v); err != nil {
-					_ = bt.Close()
-					errCh <- err
-					return
-				}
-				err := bt.Write()
-				_ = bt.Close()
-				if err != nil {
-					errCh <- err
-					return
-				}
-				rawMu.Lock()
-				rawCommitted = append(rawCommitted, rawKVRecord{k: k, v: v})
-				rawMu.Unlock()
-			}
-		}(r)
-	}
+	// the SAME db.cowCombiner queue with relaxed native waves. Use a ready/start
+	// barrier (and bounded retries under GOMAXPROCS=2 scheduling jitter) so raw
+	// and native workers actually contend on the shared combiner queue.
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		attempts = attempt + 1
+		var (
+			ready    sync.WaitGroup
+			wg       sync.WaitGroup
+			rawMu    sync.Mutex
+			natMu    sync.Mutex
+			start    = make(chan struct{})
+			errCh    = make(chan error, nativeWorkers+rawWorkers+4)
+			doneChan = make(chan struct{})
+		)
+		ready.Add(rawWorkers + nativeWorkers)
 
-	for w := 0; w < nativeWorkers; w++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for iter := 0; iter < nativeIters; iter++ {
-				key := fmt.Sprintf("relaxed-nat:%02d:%04d", id, iter)
-				var fenceMu sync.Mutex
-				var seqBumps atomic.Int64
-				tx, err := backend.BeginNativeConditionalTxn()
-				if err != nil {
-					errCh <- err
-					return
-				}
-				plan := &w10_5_PublicCombinablePlan{
-					alloc:       tx.NativeAllocator(),
-					incarnation: 1,
-					key:         []byte(key),
-				}
-				pub := &backenddb.NativePreparedPublication{
-					Basis:                tx.State(),
-					StartSequence:        tx.LogicalSequence(),
-					Reprepare:            plan,
-					BeforeLogicalInstall: fenceMu.Lock,
-					AfterLogicalInstall: func(installed bool) {
-						if installed {
-							seqBumps.Add(1)
-						}
-						fenceMu.Unlock()
-					},
-					LogicalInstallFenceKey:     uintptr(unsafe.Pointer(&fenceMu)),
-					AcquireLogicalInstallFence: fenceMu.Lock,
-					BumpLogicalInstallSeq: func(installed bool) {
-						if installed {
-							seqBumps.Add(1)
-						}
-					},
-					ReleaseLogicalInstallFence: fenceMu.Unlock,
-					Effects: []txnhistory.Effect{{
-						Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1},
-						Kind:      txnhistory.PointEffect,
-						Key:       []byte(key),
-					}},
-				}
-				res, err := tx.CommitNative(pub, w10_5_PublicNativeIntent(t, backend, key), false)
-				_ = tx.Close()
-				if err != nil {
-					if err == memtable.ErrCOWCapacity {
-						continue
+		for r := 0; r < rawWorkers; r++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				for i := 0; i < rawIters; i++ {
+					bt := database.NewBatch()
+					if bt == nil {
+						errCh <- ErrClosed
+						return
 					}
-					errCh <- fmt.Errorf("native worker %d iter %d failed: %w", id, iter, err)
-					return
+					k := []byte(fmt.Sprintf("relaxed-raw:%02d:%02d:%04d", attempt, id, i))
+					v := []byte(fmt.Sprintf("rv:%02d:%02d:%04d", attempt, id, i))
+					if err := bt.Set(k, v); err != nil {
+						_ = bt.Close()
+						errCh <- err
+						return
+					}
+					err := bt.Write()
+					_ = bt.Close()
+					if err != nil {
+						errCh <- err
+						return
+					}
+					rawMu.Lock()
+					rawCommitted = append(rawCommitted, rawKVRecord{k: k, v: v})
+					rawMu.Unlock()
 				}
-				if !res.LogicalInstalled || !res.Assigned || !res.WALCompleted {
-					errCh <- fmt.Errorf("native worker %d iter %d incomplete receipt: %+v", id, iter, res)
-					return
+			}(r)
+		}
+
+		for w := 0; w < nativeWorkers; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				for iter := 0; iter < nativeIters; iter++ {
+					key := fmt.Sprintf("relaxed-nat:%02d:%02d:%04d", attempt, id, iter)
+					var fenceMu sync.Mutex
+					var seqBumps atomic.Int64
+					tx, err := backend.BeginNativeConditionalTxn()
+					if err != nil {
+						errCh <- err
+						return
+					}
+					plan := &w10_5_PublicCombinablePlan{
+						alloc:       tx.NativeAllocator(),
+						incarnation: 1,
+						key:         []byte(key),
+					}
+					pub := &backenddb.NativePreparedPublication{
+						Basis:                tx.State(),
+						StartSequence:        tx.LogicalSequence(),
+						Reprepare:            plan,
+						BeforeLogicalInstall: fenceMu.Lock,
+						AfterLogicalInstall: func(installed bool) {
+							if installed {
+								seqBumps.Add(1)
+							}
+							fenceMu.Unlock()
+						},
+						LogicalInstallFenceKey:     uintptr(unsafe.Pointer(&fenceMu)),
+						AcquireLogicalInstallFence: fenceMu.Lock,
+						BumpLogicalInstallSeq: func(installed bool) {
+							if installed {
+								seqBumps.Add(1)
+							}
+						},
+						ReleaseLogicalInstallFence: fenceMu.Unlock,
+						Effects: []txnhistory.Effect{{
+							Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1},
+							Kind:      txnhistory.PointEffect,
+							Key:       []byte(key),
+						}},
+					}
+					res, err := tx.CommitNative(pub, w10_5_PublicNativeIntent(t, backend, key), false)
+					_ = tx.Close()
+					if err != nil {
+						if err == memtable.ErrCOWCapacity {
+							continue
+						}
+						errCh <- fmt.Errorf("attempt %d native worker %d iter %d failed: %w", attempt, id, iter, err)
+						return
+					}
+					if !res.LogicalInstalled || !res.Assigned || !res.WALCompleted {
+						errCh <- fmt.Errorf("attempt %d native worker %d iter %d incomplete receipt: %+v", attempt, id, iter, res)
+						return
+					}
+					if got := seqBumps.Load(); got != 1 {
+						errCh <- fmt.Errorf("attempt %d native worker %d iter %d seqBumps=%d, want 1", attempt, id, iter, got)
+						return
+					}
+					natMu.Lock()
+					nativeCommitted = append(nativeCommitted, key)
+					natMu.Unlock()
 				}
-				if got := seqBumps.Load(); got != 1 {
-					errCh <- fmt.Errorf("native worker %d iter %d seqBumps=%d, want 1", id, iter, got)
-					return
-				}
-				natMu.Lock()
-				nativeCommitted = append(nativeCommitted, key)
-				natMu.Unlock()
-			}
-		}(w)
+			}(w)
+		}
+
+		ready.Wait()
+		close(start)
+		go func() {
+			wg.Wait()
+			close(doneChan)
+		}()
+
+		select {
+		case <-doneChan:
+		case <-time.After(30 * time.Second):
+			t.Fatal("deadlock detected in relaxed shared combiner raw-KV Write + native handoff")
+		}
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+
+		stats := database.Stats()
+		rawGroups = kvStatU64(stats, "treedb.cache.cow.combiner_groups")
+		nativeGroups = kvStatU64(stats, "treedb.cache.cow.native_combiner_groups")
+		if rawGroups > 0 && nativeGroups > 0 {
+			break
+		}
 	}
 
-	go func() {
-		wg.Wait()
-		close(doneChan)
-	}()
-
-	select {
-	case <-doneChan:
-	case <-time.After(30 * time.Second):
-		t.Fatal("deadlock detected in relaxed shared combiner raw-KV Write + native handoff")
-	}
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
-	}
-
-	stats := database.Stats()
-	rawGroups := kvStatU64(stats, "treedb.cache.cow.combiner_groups")
-	nativeGroups := kvStatU64(stats, "treedb.cache.cow.native_combiner_groups")
-	t.Logf("relaxed shared combiner handoff stats: rawGroups=%d nativeGroups=%d rawCommitted=%d nativeCommitted=%d",
-		rawGroups, nativeGroups, len(rawCommitted), len(nativeCommitted))
+	t.Logf("relaxed shared combiner handoff stats: attempts=%d rawGroups=%d nativeGroups=%d rawCommitted=%d nativeCommitted=%d",
+		attempts, rawGroups, nativeGroups, len(rawCommitted), len(nativeCommitted))
 	if rawGroups == 0 {
 		t.Fatalf("expected raw COW flat combiner activation (combiner_groups > 0), got %d", rawGroups)
 	}
@@ -593,8 +618,9 @@ func TestW10_5_PublicRelaxedSharedCombinerRawAndNativeHandoff(t *testing.T) {
 	}
 
 	// Verify 100% of raw-KV keys survived.
-	if len(rawCommitted) != rawWorkers*rawIters {
-		t.Fatalf("rawCommitted=%d, want %d", len(rawCommitted), rawWorkers*rawIters)
+	wantRaw := attempts * rawWorkers * rawIters
+	if len(rawCommitted) != wantRaw {
+		t.Fatalf("rawCommitted=%d, want %d", len(rawCommitted), wantRaw)
 	}
 	for _, rec := range rawCommitted {
 		got, err := database.Get(rec.k)

@@ -707,6 +707,9 @@ func (c *Collection) columnAssetGCWithMeta(ctx context.Context, opts ColumnAsset
 	defer recoverableRoots.Release()
 	recoverablePinnedMaxEnds, err := c.pinRecoverableColumnAssetSegmentsWithMaxEnds(ctx, recoverableRoots, planOpts.CandidateRefs, opts, plan.Namespace)
 	if err != nil {
+		if !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+			nonRetryableErr = true
+		}
 		return stats, meta, err
 	}
 	if hook := columnAssetStableDeleteAfterPlanHook(); hook != nil {
@@ -1244,7 +1247,7 @@ func (c *Collection) pinRecoverableColumnAssetSegmentsWithMaxEnds(ctx context.Co
 		return nil, err
 	}
 	if err := roots.Revalidate(); err != nil {
-		return nil, err
+		return nil, errors.Join(ErrColumnAssetGCPlanStale, err)
 	}
 	return maxEndByFile, nil
 }

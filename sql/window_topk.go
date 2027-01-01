@@ -21,6 +21,34 @@ type rowNumberTopKHint struct {
 	maxRN     int    // maximum row number that can survive the outer predicate (>= 0)
 }
 
+func exprIsPureDeterministicWindowKey(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr, *LiteralExpr:
+		return true
+	case *FuncExpr:
+		if n.Distinct || len(n.OrderBy) > 0 || len(n.WithinGroup) > 0 {
+			return false
+		}
+		if strings.EqualFold(n.Name, "COUNT") {
+			if n.Star {
+				return len(n.Args) == 0
+			}
+			for _, a := range n.Args {
+				if !exprIsPureDeterministicWindowKey(a) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func isSimpleRowNumberWindow(we *WindowExpr) bool {
 	if we == nil || we.Func == nil || we.Over == nil {
 		return false
@@ -28,7 +56,20 @@ func isSimpleRowNumberWindow(we *WindowExpr) bool {
 	if !strings.EqualFold(we.Func.Name, "ROW_NUMBER") || we.Func.Star || len(we.Func.Args) != 0 {
 		return false
 	}
-	return we.Over.Frame == nil
+	if we.Over.Frame != nil {
+		return false
+	}
+	for _, pe := range we.Over.PartitionBy {
+		if !exprIsPureDeterministicWindowKey(pe) {
+			return false
+		}
+	}
+	for _, ob := range we.Over.OrderBy {
+		if !exprIsPureDeterministicWindowKey(ob.Expr) {
+			return false
+		}
+	}
+	return true
 }
 
 func exprHasWindow(e Expr) bool {
@@ -72,8 +113,7 @@ func exprIsNonFallibleForTopK(e Expr) bool {
 		switch n.Op {
 		case query.OpAnd, query.OpOr,
 			query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
-			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
-			query.OpConcat:
+			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom:
 			return exprIsNonFallibleForTopK(n.Left) && exprIsNonFallibleForTopK(n.Right)
 		}
 		return false
@@ -703,7 +743,11 @@ func evalRowNumberTopK(
 	}
 
 	valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
-	baseItemBytes := int64(unsafe.Sizeof(rnHeapItem{})) + int64(len(orderExprs))*valSlotBytes
+	heapItemBytes := int64(unsafe.Sizeof(rnHeapItem{}))
+	entryKeyBytes := int64(len(orderExprs)) * valSlotBytes
+	if len(orderExprs) > 0 {
+		entryKeyBytes += 24 // slice header
+	}
 
 	siftUp := func(items []rnHeapItem, i int) {
 		for i > 0 {
@@ -807,6 +851,22 @@ func evalRowNumberTopK(
 		}
 
 		if len(ph.items) < maxRN {
+			if len(ph.items) == cap(ph.items) {
+				nextCap := cap(ph.items) * 2
+				if nextCap < 1 {
+					nextCap = 1
+				}
+				if nextCap > maxRN {
+					nextCap = maxRN
+				}
+				growBytes := int64(nextCap-cap(ph.items)) * heapItemBytes
+				if err := budget.addBytes(growBytes); err != nil {
+					return err
+				}
+				grown := make([]rnHeapItem, len(ph.items), nextCap)
+				copy(grown, ph.items)
+				ph.items = grown
+			}
 			var ownedKeys []query.Value
 			var extra int64
 			if hasOrder {
@@ -814,7 +874,7 @@ func evalRowNumberTopK(
 				copy(ownedKeys, ordBuf)
 				extra = rowNumberKeyExtraBytes(ownedKeys)
 			}
-			if err := budget.addBytes(baseItemBytes + extra); err != nil {
+			if err := budget.addBytes(entryKeyBytes + extra); err != nil {
 				return err
 			}
 			ph.items = append(ph.items, rnHeapItem{rowIdx: r, orderKeys: ownedKeys})
@@ -843,22 +903,22 @@ func evalRowNumberTopK(
 		}
 	}
 
+	type rankedSurvivor struct {
+		rowIdx int
+		rn     int64
+	}
 	surviving := 0
 	for i := range partList {
 		surviving += len(partList[i].items)
 	}
 	if surviving > 0 {
 		totalSlots := int64(len(newCols))
-		perRowBytes := int64(24) + totalSlots*valSlotBytes
+		perRowBytes := int64(24) + totalSlots*valSlotBytes + int64(unsafe.Sizeof(rankedSurvivor{}))
 		if err := reserveMatrixBytes(budget, surviving, perRowBytes); err != nil {
 			return err
 		}
 	}
 
-	type rankedSurvivor struct {
-		rowIdx int
-		rn     int64
-	}
 	survivors := make([]rankedSurvivor, 0, surviving)
 	for i := range partList {
 		items := partList[i].items

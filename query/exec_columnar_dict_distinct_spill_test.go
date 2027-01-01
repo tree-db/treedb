@@ -480,14 +480,19 @@ func TestEnsureStrSpillTmpBuf_ShortTailNeverExceedsWantRecs(t *testing.T) {
 	}
 }
 
-// Regression test (PRRT_kwDOWSOVKs7LN5BF): parallel Phase-2 spilled execution
-// under tight budget retries OOM-deferred partitions serially with spill files
-// intact and matches the unspilled reference output.
+// Regression test (PRRT_kwDOWSOVKs7LN5BF / PRRT_kwDOWSOVKs7LONBH): parallel
+// Phase-2 spilled execution (budget >= 1 MiB so tinyBudget=false and
+// phase2Workers > 1) retries an OOM-deferred spilled partition serially with
+// its spill file intact, matches the unspilled reference output, and cleans up.
 func TestDictDistinctPartSpill_ParallelPhase2RetryParity(t *testing.T) {
 	prevDisable := dictDistinctPartForceDisable.Swap(false)
 	defer dictDistinctPartForceDisable.Store(prevDisable)
+	prevInject := dictDistinctPhase2SpillInjectRetryOOM.Swap(false)
+	defer dictDistinctPhase2SpillInjectRetryOOM.Store(prevInject)
 
-	col, mgr, cleanup := buildDictDistinctSpillTestCollection(t, 40000, false)
+	// Build enough distinct (k, v) pairs to force Phase-1 spilling above 1 MiB
+	// (keeping tinyBudget=false so Phase 2 runs with phase2Workers > 1).
+	col, mgr, cleanup := buildDictDistinctSpillTestCollection(t, 80000, false)
 	defer cleanup()
 
 	plan := QueryPlan{
@@ -518,27 +523,31 @@ func TestDictDistinctPartSpill_ParallelPhase2RetryParity(t *testing.T) {
 	}
 	want := formatQueryRowsForParity(refRes.Rows)
 
-	for _, budget := range []int64{448 << 10, 512 << 10} {
-		getDirs := captureDictEvalSpillDirs(t)
-		spillsBefore := dictDistinctPartSpillEvents.Load()
-		cp, err := Compile(col, mgr, plan, QueryOptions{
-			Workers:        4,
-			NullSemantics:  NullSemanticsSQL,
-			MaxMemoryBytes: budget,
-		})
-		if err != nil {
-			t.Fatalf("Compile(%d KiB): %v", budget>>10, err)
-		}
-		gotRes, err := cp.Execute(context.Background())
-		if err != nil {
-			t.Fatalf("Execute(%d KiB): %v", budget>>10, err)
-		}
-		if dictDistinctPartSpillEvents.Load() <= spillsBefore {
-			t.Fatalf("expected spill events under %d KiB", budget>>10)
-		}
-		assertSpillDirsCleaned(t, getDirs())
-		if got := formatQueryRowsForParity(gotRes.Rows); !reflect.DeepEqual(got, want) {
-			t.Fatalf("parallel Phase-2 spill parity mismatch at %d KiB", budget>>10)
-		}
+	getDirs := captureDictEvalSpillDirs(t)
+	spillsBefore := dictDistinctPartSpillEvents.Load()
+	retriesBefore := dictDistinctPhase2SpillOOMRetries.Load()
+	dictDistinctPhase2SpillInjectRetryOOM.Store(true)
+	cp, err := Compile(col, mgr, plan, QueryOptions{
+		Workers:        4,
+		NullSemantics:  NullSemanticsSQL,
+		MaxMemoryBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("Compile(1 MiB): %v", err)
+	}
+	gotRes, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute(1 MiB): %v", err)
+	}
+	if dictDistinctPartSpillEvents.Load() <= spillsBefore {
+		t.Fatalf("expected spill events under 1 MiB")
+	}
+	if dictDistinctPhase2SpillOOMRetries.Load() <= retriesBefore {
+		t.Fatalf("expected parallel Phase-2 spilled partition retry to fire (retriesBefore=%d after=%d)",
+			retriesBefore, dictDistinctPhase2SpillOOMRetries.Load())
+	}
+	assertSpillDirsCleaned(t, getDirs())
+	if got := formatQueryRowsForParity(gotRes.Rows); !reflect.DeepEqual(got, want) {
+		t.Fatalf("parallel Phase-2 spill parity mismatch at 1 MiB")
 	}
 }

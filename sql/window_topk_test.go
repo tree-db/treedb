@@ -401,6 +401,35 @@ func TestRowNumberTopK_Round2ShadowingAndErrorParity(t *testing.T) {
 	if got := execRowNumberQueryRows(t, db, tieQ); !reflect.DeepEqual(got, [][]any{{"b", int64(10)}}) {
 		t.Fatalf("tie-order LIMIT 1 mismatch: got %v, want [[b 10]]", got)
 	}
+
+	// 6. Volatile window keys (nextval/currval) must fall back to evalWindows (PRRT_kwDOWSOVKs7LONBA).
+	// Note: TreeDB auto-creates sequences on first nextval() starting at 1.
+	execRNMust(t, db, `CREATE TABLE rn_vol (id INT)`)
+	execRNMust(t, db, `INSERT INTO rn_vol VALUES (10), (20), (30)`)
+	volQ := `SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY (nextval('rn_seq') > 0) ORDER BY currval('rn_seq') DESC) AS rn FROM rn_vol) r WHERE rn = 1`
+	parsedVol, err := Parse(volQ)
+	if err != nil {
+		t.Fatalf("Parse volatile query: %v", err)
+	}
+	volStmt := parsedVol.(*SelectStmt)
+	if _, matched := matchSingleRowNumberSubquery(volStmt.From.Subquery, volStmt.Where, volStmt.From.Alias, volStmt.From.ColumnAliases, nil); matched {
+		t.Fatalf("expected volatile window keys to fall back to evalWindows")
+	}
+	// On full evalWindows, all PARTITION BY keys run before ORDER BY keys, so
+	// currval('rn_seq') is constant (3) for every row and the first input row (10) wins.
+	if got := execRowNumberQueryRows(t, db, volQ); !reflect.DeepEqual(got, [][]any{{int64(10)}}) {
+		t.Fatalf("volatile window key winner mismatch: got %v, want [[10]]", got)
+	}
+
+	// 7. OpConcat (||) lowering to JSONB concat can fail on invalid JSON in pruned rows (PRRT_kwDOWSOVKs7LONBC).
+	execRNMust(t, db, `CREATE TABLE rn_jconcat (id INT, j JSONB, s TEXT)`)
+	execRNMust(t, db, `INSERT INTO rn_jconcat VALUES (1, '{"a":1}', '{"b":2}'), (2, '{"a":2}', '{invalid')`)
+	concatQ := `SELECT id, c FROM (SELECT id, j || s AS c, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn FROM rn_jconcat) r WHERE rn = 1`
+	rows, err := db.Query(concatQ)
+	if err == nil {
+		_ = rows.Close()
+		t.Fatalf("expected JSONB concat error on pruned row with invalid JSON, got nil")
+	}
 }
 
 func TestRowNumberTopK_BoundedMemoryParityAndTieBreak(t *testing.T) {

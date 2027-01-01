@@ -135,6 +135,8 @@ var (
 	dictDistinctPhase2SkewLastMaxShards    atomic.Int64
 	dictDistinctPhase2SkewOOMFallbacks     atomic.Int64
 	dictDistinctPhase2SkewInjectShardOOM   atomic.Bool
+	dictDistinctPhase2SpillInjectRetryOOM  atomic.Bool
+	dictDistinctPhase2SpillOOMRetries      atomic.Int64
 	dictDistinctPhase2SkewOnMerge          atomic.Pointer[func(partIdx, shard int)]
 )
 
@@ -6074,11 +6076,15 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					releaseWorkerSet()
 					rerr = readSpill()
 				}
+				if rerr == nil && deferOOM && dictDistinctPhase2SpillInjectRetryOOM.Swap(false) {
+					rerr = ErrMemoryLimitExceeded
+				}
 				if rerr != nil {
 					if errors.Is(rerr, errUnnestEarlyStop) {
 						return false
 					}
 					if deferOOM && errors.Is(rerr, ErrMemoryLimitExceeded) {
+						dictDistinctPhase2SpillOOMRetries.Add(1)
 						clear(tbl.zeroCopyChunks)
 						tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
 						if tbl.accounted > 0 {

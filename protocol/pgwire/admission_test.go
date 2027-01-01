@@ -1948,3 +1948,103 @@ func TestPGWire_AdmissionControl_SimpleOOMReclaimsBeforeQueuedWaiter(t *testing.
 		t.Fatalf("expected exactly 1 forced reclaim for q1 OOM, got %d", got)
 	}
 }
+
+func TestPGWire_AdmissionControl_LiveHeapBackpressureAndReclaim(t *testing.T) {
+	const GiB = int64(1 << 30)
+	limit := (int64(192) << 30) / 10 // 19.2 GiB (32 GiB host auto-GOMEMLIMIT)
+
+	g := newQueryAdmissionGate(4)
+	var liveHeap atomic.Int64
+	var idleBytes atomic.Int64
+	var usedBytes atomic.Int64
+	var reclaimCalls atomic.Int32
+	var freeOSOnlyCalls atomic.Int32
+
+	g.pressureReclaimer.memLimitFn = func() int64 { return limit }
+	g.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return usedBytes.Load(), true }
+	g.pressureReclaimer.heapIdleFn = func() (int64, bool) { return idleBytes.Load(), true }
+	g.pressureReclaimer.liveHeapFn = func() (int64, bool) { return liveHeap.Load(), true }
+	g.pressureReclaimer.minInterval = 0
+	g.pressureReclaimer.reclaimFn = func() { reclaimCalls.Add(1) }
+	g.pressureReclaimer.freeOSOnlyFn = func() { freeOSOnlyCalls.Add(1) }
+
+	// 1. First query acquires unconditionally even if live heap is already high (no deadlock).
+	high := (limit / 100) * 85
+	liveHeap.Store(high)
+	usedBytes.Store(high) // real runtime invariant: total - released >= HeapInuse + StackInuse
+	rel1, err, ok := g.tryAcquire(context.Background())
+	if err != nil || !ok || rel1 == nil {
+		t.Fatalf("first query must acquire even under high live heap: err=%v ok=%v", err, ok)
+	}
+
+	// 2. Second query pauses on tryAcquire while live heap >= 80% of 19.2 GiB.
+	if rel2, err2, ok2 := g.tryAcquire(context.Background()); err2 != nil || ok2 || rel2 != nil {
+		t.Fatalf("second query must backpressure on live heap >= 80%%: relNil=%v err=%v ok=%v", rel2 == nil, err2, ok2)
+	}
+
+	// 3. Blocking acquire unblocks cleanly once live heap drops below 80%.
+	acqDone := make(chan func(), 1)
+	go func() {
+		r, aErr := g.acquireBlocking(context.Background())
+		if aErr != nil {
+			t.Errorf("acquireBlocking unexpected error: %v", aErr)
+			return
+		}
+		acqDone <- r
+	}()
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-acqDone:
+		t.Fatal("second query admitted while live heap remained >= 80%")
+	default:
+	}
+	if reclaimCalls.Load() == 0 && freeOSOnlyCalls.Load() == 0 {
+		t.Fatal("expected backpressure wait to attempt pressure reclaim")
+	}
+
+	// Drop live heap below 80% and notify.
+	low := (limit / 100) * 50
+	liveHeap.Store(low)
+	usedBytes.Store(low)
+	g.notifyPressureChange()
+	var rel2 func()
+	select {
+	case rel2 = <-acqDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second query to unblock after live heap dropped")
+	}
+
+	// 4. Context cancel while parked on live-heap backpressure returns promptly.
+	liveHeap.Store((limit / 100) * 85)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if r3, aErr := g.acquireBlocking(ctx); !errors.Is(aErr, context.DeadlineExceeded) || r3 != nil {
+		t.Fatalf("expected context.DeadlineExceeded during backpressure wait, got relNil=%v err=%v", r3 == nil, aErr)
+	}
+
+	rel2()
+	rel1()
+
+	// 5. Large-host (>5 GiB) post-query unscavenged HeapIdle-HeapReleased >= 25% triggers FreeOSMemory-only reclaim.
+	beforeFree := freeOSOnlyCalls.Load()
+	usedBytes.Store(10 * GiB) // ~52% (< 75% high-water)
+	idleBytes.Store((limit / 100) * 26)
+	if !g.reclaimPressure(false) {
+		t.Fatal("expected idle-only FreeOSMemory reclaim when HeapIdle-HeapReleased >= 25% of GOMEMLIMIT")
+	}
+	if got := freeOSOnlyCalls.Load(); got != beforeFree+1 {
+		t.Fatalf("freeOSOnlyCalls=%d, want %d", got, beforeFree+1)
+	}
+
+	// Below 25% idle and below 75% used stays silent.
+	idleBytes.Store((limit / 100) * 20)
+	if g.reclaimPressure(false) {
+		t.Fatal("expected no reclaim when both used < 75% and idle < 25%")
+	}
+
+	// 6. Real runtime/metrics reader returns valid non-negative live heap value.
+	realReclaimer := newSmallHostPressureReclaimer()
+	if got, ok := realReclaimer.readLiveHeapInuse(); !ok || got <= 0 {
+		t.Fatalf("real readLiveHeapInuse failed: got=%d ok=%v", got, ok)
+	}
+}

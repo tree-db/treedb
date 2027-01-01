@@ -26,6 +26,18 @@ const (
 	// scavenging on > 5 GiB hosts so normal hot-cache operation between 65% and
 	// 75% only sheds cold block-cache entries without paying FreeOSMemory latency.
 	largeHostPressureReclaimHighWaterPct int64 = 75
+	// smallHostLiveHeapBackpressurePct / largeHostLiveHeapBackpressurePct pause
+	// admitting additional concurrent heavy queries (while len(sem) > 0) when
+	// live HeapInuse+StackInuse crosses the high-water fraction of GOMEMLIMIT.
+	smallHostLiveHeapBackpressurePct int64 = 75
+	largeHostLiveHeapBackpressurePct int64 = 80
+	// largeHostHeapIdleReclaimPct triggers debug.FreeOSMemory() post-query on
+	// > 5 GiB hosts when unscavenged HeapIdle-HeapReleased stays >= 25% of
+	// GOMEMLIMIT even if total active memory dropped below 75%.
+	largeHostHeapIdleReclaimPct int64 = 25
+	// liveHeapBackpressureRecheckInterval bounds wait time while actively
+	// parked on live-heap backpressure if GC frees memory mid-flight.
+	liveHeapBackpressureRecheckInterval = 50 * time.Millisecond
 	// smallHostPressureReclaimMinInterval throttles consecutive FreeOSMemory
 	// calls so bursts of fast queries cannot thrash GC when resident memory
 	// stays near the high-water mark.
@@ -39,13 +51,18 @@ const (
 type smallHostPressureReclaimer struct {
 	mu            sync.Mutex
 	samples       [2]metrics.Sample
+	idleSample    [1]metrics.Sample
+	liveSamples   [3]metrics.Sample
 	hasReclaimed  bool
 	lastReclaimAt time.Time
 	minInterval   time.Duration
 
 	memLimitFn    func() int64
 	runtimeUsedFn func() (int64, bool)
+	heapIdleFn    func() (int64, bool)
+	liveHeapFn    func() (int64, bool)
 	reclaimFn     func()
+	freeOSOnlyFn  func()
 	nowFn         func() time.Time
 }
 
@@ -55,8 +72,83 @@ func newSmallHostPressureReclaimer() *smallHostPressureReclaimer {
 			{Name: "/memory/classes/total:bytes"},
 			{Name: "/memory/classes/heap/released:bytes"},
 		},
+		idleSample: [1]metrics.Sample{
+			{Name: "/memory/classes/heap/free:bytes"},
+		},
+		liveSamples: [3]metrics.Sample{
+			{Name: "/memory/classes/heap/objects:bytes"},
+			{Name: "/memory/classes/heap/unused:bytes"},
+			{Name: "/memory/classes/heap/stacks:bytes"},
+		},
 		minInterval: smallHostPressureReclaimMinInterval,
 	}
+}
+
+func (r *smallHostPressureReclaimer) readHeapIdleUnscavengedLocked() (int64, bool) {
+	if r.heapIdleFn != nil {
+		return r.heapIdleFn()
+	}
+	if r.runtimeUsedFn != nil {
+		// Keep mocked runtimeUsedFn tests deterministic unless heapIdleFn is set.
+		return 0, false
+	}
+	metrics.Read(r.idleSample[:])
+	if r.idleSample[0].Value.Kind() != metrics.KindUint64 {
+		return 0, false
+	}
+	v := r.idleSample[0].Value.Uint64()
+	if v > math.MaxInt64 {
+		v = math.MaxInt64
+	}
+	return int64(v), true
+}
+
+func (r *smallHostPressureReclaimer) readLiveHeapInuse() (int64, bool) {
+	if r.liveHeapFn != nil {
+		return r.liveHeapFn()
+	}
+	r.mu.Lock()
+	metrics.Read(r.liveSamples[:])
+	ok := r.liveSamples[0].Value.Kind() == metrics.KindUint64 &&
+		r.liveSamples[1].Value.Kind() == metrics.KindUint64 &&
+		r.liveSamples[2].Value.Kind() == metrics.KindUint64
+	var sum uint64
+	if ok {
+		sum = r.liveSamples[0].Value.Uint64() +
+			r.liveSamples[1].Value.Uint64() +
+			r.liveSamples[2].Value.Uint64()
+	}
+	r.mu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	if sum > math.MaxInt64 {
+		sum = math.MaxInt64
+	}
+	return int64(sum), true
+}
+
+func liveHeapBackpressureHighWater(limit int64) int64 {
+	pct := largeHostLiveHeapBackpressurePct
+	if limit <= smallHostPressureReclaimMaxGoMemLimitBytes {
+		pct = smallHostLiveHeapBackpressurePct
+	}
+	return (limit/100)*pct + ((limit%100)*pct)/100
+}
+
+func (r *smallHostPressureReclaimer) isLiveHeapPressured() bool {
+	if r == nil {
+		return false
+	}
+	limit := r.currentMemLimit()
+	if limit <= 0 || limit == math.MaxInt64 {
+		return false
+	}
+	live, ok := r.readLiveHeapInuse()
+	if !ok {
+		return false
+	}
+	return live >= liveHeapBackpressureHighWater(limit)
 }
 
 func (r *smallHostPressureReclaimer) currentMemLimit() int64 {
@@ -131,20 +223,34 @@ func (r *smallHostPressureReclaimer) maybeReclaimWithForce(force bool) bool {
 	if r.hasReclaimed && r.minInterval > 0 && now.Sub(r.lastReclaimAt) < r.minInterval {
 		return false
 	}
+	idleOnly := false
 	if !force {
 		used, ok := r.readRuntimeMemUsageLocked()
 		if !ok {
 			return false
 		}
-		if isSmallHost {
-			if used <= highWater {
+		overUsed := (isSmallHost && used > highWater) || (!isSmallHost && used >= highWater)
+		if !overUsed {
+			if isSmallHost {
 				return false
 			}
-		} else if used < highWater {
-			return false
+			idle, idleOK := r.readHeapIdleUnscavengedLocked()
+			idleHighWater := (limit/100)*largeHostHeapIdleReclaimPct + ((limit%100)*largeHostHeapIdleReclaimPct)/100
+			if !idleOK || idle < idleHighWater {
+				return false
+			}
+			idleOnly = true
 		}
 	}
-	if r.reclaimFn != nil {
+	if idleOnly {
+		if r.freeOSOnlyFn != nil {
+			r.freeOSOnlyFn()
+		} else if r.reclaimFn != nil {
+			r.reclaimFn()
+		} else {
+			debug.FreeOSMemory()
+		}
+	} else if r.reclaimFn != nil {
 		r.reclaimFn()
 	} else {
 		// Go's sync.Pool retains freshly Put entries in a victim cache across
@@ -166,6 +272,8 @@ type queryAdmissionGate struct {
 	pressureReclaimer *smallHostPressureReclaimer
 	oomPressureSeq    atomic.Uint64
 	oomHandledSeq     atomic.Uint64
+	pressureMu        sync.Mutex
+	pressureNotify    chan struct{}
 }
 
 func newQueryAdmissionGate(limit int) *queryAdmissionGate {
@@ -175,7 +283,41 @@ func newQueryAdmissionGate(limit int) *queryAdmissionGate {
 	return &queryAdmissionGate{
 		sem:               make(chan struct{}, limit),
 		pressureReclaimer: newSmallHostPressureReclaimer(),
+		pressureNotify:    make(chan struct{}),
 	}
+}
+
+func (g *queryAdmissionGate) notifyPressureChange() {
+	if g == nil {
+		return
+	}
+	g.pressureMu.Lock()
+	if g.pressureNotify != nil {
+		close(g.pressureNotify)
+		g.pressureNotify = make(chan struct{})
+	}
+	g.pressureMu.Unlock()
+}
+
+func (g *queryAdmissionGate) pressureWaitCh() <-chan struct{} {
+	g.pressureMu.Lock()
+	ch := g.pressureNotify
+	if ch == nil {
+		ch = make(chan struct{})
+		g.pressureNotify = ch
+	}
+	g.pressureMu.Unlock()
+	return ch
+}
+
+// isLiveHeapBackpressured reports whether admitting an additional heavy query
+// should pause because at least one query is already active and live
+// HeapInuse+StackInuse has crossed the GOMEMLIMIT high-water mark.
+func (g *queryAdmissionGate) isLiveHeapBackpressured() bool {
+	if g == nil || g.pressureReclaimer == nil || len(g.sem) == 0 {
+		return false
+	}
+	return g.pressureReclaimer.isLiveHeapPressured()
 }
 
 func (g *queryAdmissionGate) reclaimSmallHostPressure() bool {
@@ -186,7 +328,11 @@ func (g *queryAdmissionGate) reclaimPressure(force bool) bool {
 	if g == nil || g.pressureReclaimer == nil {
 		return false
 	}
-	return g.pressureReclaimer.maybeReclaimWithForce(force)
+	reclaimed := g.pressureReclaimer.maybeReclaimWithForce(force)
+	if reclaimed {
+		g.notifyPressureChange()
+	}
+	return reclaimed
 }
 
 func (g *queryAdmissionGate) markOOMPressure() {
@@ -228,6 +374,9 @@ func (g *queryAdmissionGate) reclaimPendingOrPressure() bool {
 			}
 		}
 	}
+	if reclaimed {
+		g.notifyPressureChange()
+	}
 	return reclaimed
 }
 
@@ -236,13 +385,15 @@ func (g *queryAdmissionGate) makeRelease() func() {
 	return func() {
 		if released.CompareAndSwap(false, true) {
 			<-g.sem
+			g.notifyPressureChange()
 		}
 	}
 }
 
 // tryAcquire attempts to acquire an admission permit without blocking.
 // It returns (release, nil, true) on immediate acquisition, (nil, ctx.Err(), false)
-// if ctx is already canceled, or (nil, nil, false) if all permits are busy.
+// if ctx is already canceled, or (nil, nil, false) if all permits are busy or
+// live-heap backpressure is active with another query already running.
 func (g *queryAdmissionGate) tryAcquire(ctx context.Context) (func(), error, bool) {
 	if g == nil {
 		return nil, nil, true
@@ -254,11 +405,15 @@ func (g *queryAdmissionGate) tryAcquire(ctx context.Context) (func(), error, boo
 		default:
 		}
 	}
+	if g.isLiveHeapBackpressured() {
+		return nil, nil, false
+	}
 	select {
 	case g.sem <- struct{}{}:
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				<-g.sem
+				g.notifyPressureChange()
 				return nil, err, false
 			}
 		}
@@ -278,17 +433,47 @@ func (g *queryAdmissionGate) acquireBlocking(ctx context.Context) (func(), error
 		default:
 		}
 	}
-	select {
-	case g.sem <- struct{}{}:
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				<-g.sem
-				return nil, err
+	for {
+		if g.isLiveHeapBackpressured() {
+			g.reclaimPressure(false)
+			if g.isLiveHeapBackpressured() {
+				waitCh := g.pressureWaitCh()
+				timer := time.NewTimer(liveHeapBackpressureRecheckInterval)
+				select {
+				case <-waitCh:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					continue
+				case <-timer.C:
+					continue
+				case <-done:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					return nil, ctx.Err()
+				}
 			}
 		}
-		return g.makeRelease(), nil
-	case <-done:
-		return nil, ctx.Err()
+		select {
+		case g.sem <- struct{}{}:
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					<-g.sem
+					g.notifyPressureChange()
+					return nil, err
+				}
+			}
+			return g.makeRelease(), nil
+		case <-done:
+			return nil, ctx.Err()
+		}
 	}
 }
 

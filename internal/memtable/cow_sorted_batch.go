@@ -35,8 +35,10 @@ type COWSortedBatchCursor struct {
 	bulkEntered       uint32
 	bulkNeedRevalMask uint32
 	bulkSkip          uint16
+	l0Skip            uint16
 	prevLen           int
 	l0Exhausted       bool
+	l0Entered         bool
 	l1Exhausted       bool
 	bulkAllExhausted  bool
 	hasPrev           bool
@@ -55,6 +57,11 @@ func (c *COWSortedBatchCursor) Init(root *COWRoot) {
 	c.hasPrev = false
 	c.prevLen = 0
 	c.prevTruncated = false
+	if root != nil && len(root.delta) >= 2 {
+		c.l0Skip = cowSharedPrefixU16(root.delta[0].key, root.delta[len(root.delta)-1].key)
+	} else {
+		c.l0Skip = 0
+	}
 	if root != nil && root.bulk != nil && len(root.bulk.runs) > 0 {
 		c.bulkSkip = cowSharedPrefixU16(root.bulk.minKey, root.bulk.maxKey)
 	} else {
@@ -79,6 +86,7 @@ func (c *COWSortedBatchCursor) Reset() {
 func (c *COWSortedBatchCursor) resetLayers() {
 	c.l0Pos = 0
 	c.l0Exhausted = false
+	c.l0Entered = false
 	c.l1Chunk = 0
 	c.l1Entry = 0
 	c.l1Exhausted = false
@@ -107,8 +115,12 @@ func (c *COWSortedBatchCursor) revalidateTruncatedL0L1(r *COWRoot, key []byte) {
 		if c.l0Exhausted && cowKeyCompareFast(r.delta[len(r.delta)-1].key, key) >= 0 {
 			c.l0Exhausted = false
 			c.l0Pos = 0
+			c.l0Entered = false
 		} else if c.l0Pos > 0 && c.l0Pos <= len(r.delta) && cowKeyCompareFast(r.delta[c.l0Pos-1].key, key) >= 0 {
 			c.l0Pos = 0
+			c.l0Entered = false
+		} else if c.l0Pos == 0 {
+			c.l0Entered = false
 		}
 	}
 	if r.l1 != nil && len(r.l1.chunks) > 0 {
@@ -198,14 +210,20 @@ func (c *COWSortedBatchCursor) LookupRaw(key []byte) (COWRecord, bool) {
 
 	// Layer 1: L0 delta (highest precedence).
 	if len(r.delta) > 0 && !c.l0Exhausted {
-		idx, ok := cowDeltaAdvanceFindSkip(r.delta, c.l0Pos, key, 0)
-		c.l0Pos = idx
-		if idx >= len(r.delta) {
+		if cowKeyCompareFast(r.delta[len(r.delta)-1].key, key) < 0 {
 			c.l0Exhausted = true
-		}
-		if ok {
-			e := r.delta[idx]
-			return e.value.record(e.key), true
+			c.l0Pos = len(r.delta)
+		} else if c.l0Entered || cowKeyCompareFast(r.delta[0].key, key) <= 0 {
+			c.l0Entered = true
+			idx, ok := cowDeltaAdvanceFindSkip(r.delta, c.l0Pos, key, int(c.l0Skip))
+			c.l0Pos = idx
+			if idx >= len(r.delta) {
+				c.l0Exhausted = true
+			}
+			if ok {
+				e := r.delta[idx]
+				return e.value.record(e.key), true
+			}
 		}
 	}
 

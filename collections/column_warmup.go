@@ -167,8 +167,11 @@ func (c *Collection) WarmColumnMetadata(ctx context.Context) error {
 // intentionally skipping process-local summary caching so ColumnGenerationSummaryCached
 // returns false.
 func ColumnGenerationSummaryCacheSupported() bool {
+	// Keep in sync with the Unix stamp build tag:
+	// darwin || linux || freebsd || netbsd || openbsd
+	// (Go maps GOOS=ios -> darwin and GOOS=android -> linux).
 	switch runtime.GOOS {
-	case "darwin", "linux", "freebsd", "netbsd", "openbsd":
+	case "darwin", "ios", "linux", "android", "freebsd", "netbsd", "openbsd":
 		return true
 	default:
 		return false

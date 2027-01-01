@@ -475,14 +475,22 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsExpr(
 		}
 	}
 
+	outerDomain := cb1b5GetOuterDomain(ec.ctx)
+	origCtx := ec.ctx
+	ec.ctx = cb1b5ClearOuterDomain(origCtx)
+	defer func() { ec.ctx = origCtx }()
+
 	// Project inner correlation keys and push IS NOT NULL + positional GROUP BY
 	// so NULL keys are discarded early and duplicates are collapsed inside the
 	// inner columnar GROUP BY engine.
 	k := len(innerCorrExprs)
 	innerProj := make([]SelectItem, k)
 	innerGroupBy := make([]Expr, k)
-	whereConj := make([]Expr, 0, len(innerOnly)+k)
+	whereConj := make([]Expr, 0, len(innerOnly)+k+4)
 	whereConj = append(whereConj, innerOnly...)
+	if outerDomain != nil {
+		whereConj = append(whereConj, outerDomain.instantiate(ec, sub, innerCorrExprs, outerCorrExprs, outerUUIDCol)...)
+	}
 	for i, ie := range innerCorrExprs {
 		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
 		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
@@ -1030,8 +1038,16 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 		}
 	}
 
-	whereConj := make([]Expr, 0, len(innerOnly)+k+m+1)
+	outerDomain := cb1b5GetOuterDomain(ec.ctx)
+	origCtx := ec.ctx
+	ec.ctx = cb1b5ClearOuterDomain(origCtx)
+	defer func() { ec.ctx = origCtx }()
+
+	whereConj := make([]Expr, 0, len(innerOnly)+k+m+5)
 	whereConj = append(whereConj, innerOnly...)
+	if outerDomain != nil {
+		whereConj = append(whereConj, outerDomain.instantiate(ec, sub, innerCorrExprs, outerCorrExprs, outerUUIDCol)...)
+	}
 	for _, ie := range innerCorrExprs {
 		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
 	}
@@ -2080,6 +2096,13 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 	if outer != nil || stmt == nil || ec.loadTable != nil {
 		return nil, nil, nil, nil, false, nil
 	}
+	if stmt.From.Name == "" && stmt.From.Subquery != nil && outer == nil && stmt.Join == nil && len(stmt.ExtraJoins) == 0 && stmt.Unnest == nil && stmt.Where != nil {
+		if tbl, handled, err := ec.cb1b5TryOuterDerivedOrCTEExists(stmt, outer); err != nil {
+			return nil, nil, nil, nil, false, err
+		} else if handled {
+			return tbl, nil, nil, nil, true, nil
+		}
+	}
 	if stmt.From.Name == "" || stmt.From.Subquery != nil || stmt.From.TableFunc != nil {
 		return nil, nil, nil, nil, false, nil
 	}
@@ -2087,6 +2110,11 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 		return nil, nil, nil, nil, false, nil
 	}
 	if _, isCTE := ec.ctes[stmt.From.Name]; isCTE {
+		if tbl, handled, err := ec.cb1b5TryOuterDerivedOrCTEExists(stmt, outer); err != nil {
+			return nil, nil, nil, nil, false, err
+		} else if handled {
+			return tbl, nil, nil, nil, true, nil
+		}
 		return nil, nil, nil, nil, false, nil
 	}
 
@@ -2188,6 +2216,20 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 		curScope.columns[cn] = true
 	}
 
+	outerUUIDCol := cb1b5BuildOuterUUIDCol(meta, stmt.From.Name, primaryAlias)
+
+	// CB1B-5: Outer-WHERE correlation domain propagation (q031, q092) and
+	// queryspill-backed EXISTS/NOT EXISTS semi/anti-join spill (q092).
+	if hasWhereSubquery && !hasSelectSubquery && !hasHavingSubquery && stmt.Where != nil {
+		if tbl, fbWhere, handled, attempted, dErr := ec.cb1b5TryDecorrelateWithOuterDomain(col, meta, stmt, curScope, outerUUIDCol); dErr != nil {
+			return nil, nil, nil, nil, false, dErr
+		} else if handled {
+			return tbl, nil, nil, nil, true, nil
+		} else if attempted {
+			return nil, fbWhere, nil, nil, false, nil
+		}
+	}
+
 	if hasWhereSubquery {
 		supported, err := ec.exprHasSupportedNativeWhereSubqueries(stmt.Where, curScope)
 		if err != nil {
@@ -2226,43 +2268,6 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 		}
 		if !supported {
 			return nil, nil, nil, nil, false, nil
-		}
-	}
-
-	var outerUUIDCol func(*IdentExpr) bool
-	if schema := meta.Options.RowSchema; schema != nil {
-		bareFrom := bareTableQualifier(stmt.From.Name)
-		outerUUIDCol = func(id *IdentExpr) bool {
-			if id == nil || len(id.Parts) == 0 {
-				return false
-			}
-			if len(id.Parts) == 2 {
-				q := id.Parts[0]
-				if q != primaryAlias && q != stmt.From.Name && q != bareFrom {
-					return false
-				}
-			} else if len(id.Parts) > 2 {
-				return false
-			}
-			colDef, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
-			return ok && colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
-		}
-	} else if dc := meta.Options.DocumentConstraints; dc != nil {
-		bareFrom := bareTableQualifier(stmt.From.Name)
-		outerUUIDCol = func(id *IdentExpr) bool {
-			if id == nil || len(id.Parts) == 0 {
-				return false
-			}
-			if len(id.Parts) == 2 {
-				q := id.Parts[0]
-				if q != primaryAlias && q != stmt.From.Name && q != bareFrom {
-					return false
-				}
-			} else if len(id.Parts) > 2 {
-				return false
-			}
-			colDef, _, ok := docConstraintsColumnByName(dc, id.Parts[len(id.Parts)-1])
-			return ok && colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
 		}
 	}
 
@@ -2531,6 +2536,29 @@ func (ec *extendedExecCtx) decorrelateScalarAggSubquery(n *SubqueryExpr, outer *
 		}
 	}
 
+	outerDomain := cb1b5GetOuterDomain(ec.ctx)
+	origCtx := ec.ctx
+	ec.ctx = cb1b5ClearOuterDomain(origCtx)
+	defer func() { ec.ctx = origCtx }()
+
+	var domainPreds []Expr
+	if outerDomain != nil {
+		domainPreds = outerDomain.instantiate(ec, sub, innerCorrExprs, outerCorrExprs, nil)
+	}
+
+	// CB1B-5: Single-pass streaming CTE group-agg decorrelation (q076),
+	// avoiding copying/filtering the full CTE slice before grouping.
+	if cte, isCTE := ec.ctes[sub.From.Name]; isCTE && !aggFn.Distinct {
+		if directRes, isUUIDArg, handled, dErr := ec.cb1b5EvalCTEScalarAggDirect(sub, cte, innerOnly, innerCorrExprs, outerCorrExprs, aggFn, emptyVal, domainPreds); dErr != nil {
+			return nil, dErr
+		} else if handled {
+			if isUUIDArg {
+				return &CastExpr{Expr: directRes, TargetType: "UUID"}, nil
+			}
+			return directRes, nil
+		}
+	}
+
 	// Evaluate inner grouped aggregate ONCE:
 	//   SELECT <innerCorr_0>, ..., <innerCorr_{k-1}>, <aggFn>
 	//   FROM <innerFrom>
@@ -2539,8 +2567,9 @@ func (ec *extendedExecCtx) decorrelateScalarAggSubquery(n *SubqueryExpr, outer *
 	k := len(innerCorrExprs)
 	innerProj := make([]SelectItem, k+1)
 	innerGroupBy := make([]Expr, k)
-	whereConj := make([]Expr, 0, len(innerOnly)+k)
+	whereConj := make([]Expr, 0, len(innerOnly)+len(domainPreds)+k)
 	whereConj = append(whereConj, innerOnly...)
+	whereConj = append(whereConj, domainPreds...)
 	for i, ie := range innerCorrExprs {
 		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
 		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
@@ -2877,5 +2906,1084 @@ func compileResolvedScalarAggMemExpr(n *resolvedScalarAggSubqueryExpr, tbl *memT
 			}
 		}
 		return emptyVal, nil
+	}, nil
+}
+
+func cb1b5BuildOuterUUIDCol(meta collections.CollectionMeta, tableName, primaryAlias string) func(*IdentExpr) bool {
+	if schema := meta.Options.RowSchema; schema != nil {
+		bareFrom := bareTableQualifier(tableName)
+		return func(id *IdentExpr) bool {
+			if id == nil || len(id.Parts) == 0 {
+				return false
+			}
+			if len(id.Parts) == 2 {
+				q := id.Parts[0]
+				if q != primaryAlias && q != tableName && q != bareFrom {
+					return false
+				}
+			} else if len(id.Parts) > 2 {
+				return false
+			}
+			colDef, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
+			return ok && colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+		}
+	}
+	if dc := meta.Options.DocumentConstraints; dc != nil {
+		bareFrom := bareTableQualifier(tableName)
+		return func(id *IdentExpr) bool {
+			if id == nil || len(id.Parts) == 0 {
+				return false
+			}
+			if len(id.Parts) == 2 {
+				q := id.Parts[0]
+				if q != primaryAlias && q != tableName && q != bareFrom {
+					return false
+				}
+			} else if len(id.Parts) > 2 {
+				return false
+			}
+			colDef, _, ok := docConstraintsColumnByName(dc, id.Parts[len(id.Parts)-1])
+			return ok && colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+		}
+	}
+	return nil
+}
+
+func cb1b5ShouldSpillExists(outerRows, innerRows, k int, budget *memBudget) bool {
+	if budget == nil || budget.limit < cb1b5MinSpillBudgetBytes || innerRows == 0 || outerRows == 0 {
+		return false
+	}
+	innerKeyBytes := int64(innerRows) * (int64(k)*cb1b5ExistsEntryBytes + 32)
+	return innerKeyBytes > budget.limit/2 || budget.used+innerKeyBytes > budget.limit
+}
+
+// cb1b5ExtractPureExistsCorrelation extracts pure-equality correlation info
+// from a correlated EXISTS/NOT EXISTS expression. Declines inequality EXISTS,
+// CHAR(N) trimming, volatile expressions, and outer references outside WHERE.
+func (ec *extendedExecCtx) cb1b5ExtractPureExistsCorrelation(
+	ex *ExistsExpr,
+	outer *outerScope,
+) (innerOnly []Expr, innerCorrExprs []Expr, outerCorrExprs []Expr, ok bool) {
+	if ex == nil || ex.Query == nil {
+		return nil, nil, nil, false
+	}
+	sub := ex.Query
+	if sub.setOp != nil || sub.recursive != nil || sub.Values != nil || sub.Where == nil {
+		return nil, nil, nil, false
+	}
+	if len(sub.GroupBy) > 0 || sub.Having != nil || sub.Limit != nil || sub.Offset != nil {
+		return nil, nil, nil, false
+	}
+	if selectHasVolatileDecorrelate(sub) {
+		return nil, nil, nil, false
+	}
+	for _, item := range sub.Select {
+		if !item.Star && containsNonWindowAggregate(item.Expr) {
+			return nil, nil, nil, false
+		}
+	}
+	for _, ob := range sub.OrderBy {
+		if containsNonWindowAggregate(ob.Expr) {
+			return nil, nil, nil, false
+		}
+	}
+	scopeCTEs := ec.ctes
+	if len(sub.With) > 0 {
+		scopeCTEs = make(map[string]*memTable, len(ec.ctes)+len(sub.With))
+		for k, v := range ec.ctes {
+			scopeCTEs[k] = v
+		}
+		for _, cte := range sub.With {
+			if cte.Query != nil {
+				cAliases, cCols := collectInnerScope(cte.Query, ec.mgr, scopeCTEs)
+				if selectRefsOuter(cte.Query, outer, cAliases, cCols, ec.mgr, scopeCTEs) {
+					return nil, nil, nil, false
+				}
+			}
+			advanceLocalCTESchema(scopeCTEs, cte, ec.mgr)
+		}
+	}
+	innerAliases, innerCols, err := ec.resolveInnerScope(sub, outer, scopeCTEs)
+	if err != nil {
+		return nil, nil, nil, false
+	}
+	if !exprRefsOuter(sub.Where, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+		return nil, nil, nil, false
+	}
+	if sub.From.Subquery != nil {
+		dAliases, dCols := collectInnerScope(sub.From.Subquery, ec.mgr, scopeCTEs)
+		if selectRefsOuter(sub.From.Subquery, outer, dAliases, dCols, ec.mgr, scopeCTEs) {
+			return nil, nil, nil, false
+		}
+	}
+	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+		return nil, nil, nil, false
+	}
+	for _, ej := range sub.ExtraJoins {
+		if joinRefsOuter(ej, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+			return nil, nil, nil, false
+		}
+	}
+	for _, item := range sub.Select {
+		if !item.Star && exprRefsOuter(item.Expr, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+			return nil, nil, nil, false
+		}
+	}
+	conjs := splitAndConjuncts(sub.Where)
+	for _, conj := range conjs {
+		if !exprRefsOuter(conj, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+			if exprIsVolatileForDecorrelate(conj) {
+				return nil, nil, nil, false
+			}
+			innerOnly = append(innerOnly, conj)
+			continue
+		}
+		bin, isBin := conj.(*BinaryExpr)
+		if !isBin || bin.Op != query.OpEq {
+			return nil, nil, nil, false
+		}
+		lOuter := exprRefsOuter(bin.Left, outer, innerAliases, innerCols, ec.mgr, scopeCTEs)
+		rOuter := exprRefsOuter(bin.Right, outer, innerAliases, innerCols, ec.mgr, scopeCTEs)
+		lInner := exprRefsInner(bin.Left, innerAliases, innerCols, outer)
+		rInner := exprRefsInner(bin.Right, innerAliases, innerCols, outer)
+		var ie, oe Expr
+		if lOuter && !lInner && !rOuter {
+			oe, ie = bin.Left, bin.Right
+		} else if rOuter && !rInner && !lOuter {
+			oe, ie = bin.Right, bin.Left
+		} else {
+			return nil, nil, nil, false
+		}
+		if isFixedCharCastExpr(ie) || isFixedCharCastExpr(oe) || exprIsVolatileForDecorrelate(ie) || exprIsVolatileForDecorrelate(oe) {
+			return nil, nil, nil, false
+		}
+		if containsNonWindowAggregate(ie) || exprContainsWindow(ie) {
+			return nil, nil, nil, false
+		}
+		innerCorrExprs = append(innerCorrExprs, ie)
+		outerCorrExprs = append(outerCorrExprs, oe)
+	}
+	if len(innerCorrExprs) == 0 {
+		return nil, nil, nil, false
+	}
+	return innerOnly, innerCorrExprs, outerCorrExprs, true
+}
+
+func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeys(sub *SelectStmt, innerOnly, innerCorrExprs, domainPreds []Expr) (*memTable, error) {
+	k := len(innerCorrExprs)
+	innerProj := make([]SelectItem, k)
+	innerGroupBy := make([]Expr, k)
+	whereConj := make([]Expr, 0, len(innerOnly)+len(domainPreds)+k)
+	whereConj = append(whereConj, innerOnly...)
+	whereConj = append(whereConj, domainPreds...)
+	for i, ie := range innerCorrExprs {
+		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
+		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
+		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
+	}
+	innerCopy := *sub
+	innerCopy.Select = innerProj
+	innerCopy.Where = combineAndConjuncts(whereConj)
+	innerCopy.GroupBy = innerGroupBy
+	innerCopy.Having = nil
+	innerCopy.OrderBy = nil
+
+	origCtx := ec.ctx
+	ec.ctx = cb1b5ClearOuterDomain(origCtx)
+	defer func() { ec.ctx = origCtx }()
+	return ec.evalDecorrelatedInner(&innerCopy)
+}
+
+// cb1b5ExtractMemTableCandidateDomain extracts IN (...) (when <= 8192 distinct
+// non-null scalar keys and <= 64 KiB string bytes) and/or [min, max] range
+// bounds from an already-materialized outer memTable (e.g. q058 derived table u)
+// so inner EXISTS/NOT EXISTS scans prune non-candidate rows early.
+func (ec *extendedExecCtx) cb1b5ExtractMemTableCandidateDomain(
+	outerTbl *memTable,
+	aliasedOuter *memTable,
+	outerCorrExprs []Expr,
+	existing *cb1b5OuterDomain,
+) (*cb1b5OuterDomain, bool) {
+	d := existing
+	if d == nil {
+		d = &cb1b5OuterDomain{}
+	}
+	added := false
+	for _, oe := range outerCorrExprs {
+		id, isIdent := oe.(*IdentExpr)
+		if !isIdent || d.hasCol(id) || isFixedCharCastExpr(id) || aliasedOuter.isUUIDColumn(id) {
+			continue
+		}
+		ce, err := compileMemExpr(id, aliasedOuter, ec.params)
+		if err != nil {
+			continue
+		}
+		seen := make(map[uint64][]query.Value)
+		var uniq []query.Value
+		var minV, maxV query.Value
+		haveMinMax := false
+		var strBytes int64
+		inEligible := true
+		for i, row := range outerTbl.rows {
+			if i&4095 == 0 && ec.ctx.Err() != nil {
+				return d, added
+			}
+			v, vErr := ce.eval(row)
+			if vErr != nil {
+				inEligible = false
+				haveMinMax = false
+				break
+			}
+			if v.IsNullOrMissing() {
+				continue
+			}
+			if !isNativeInListScalarValue(v) {
+				inEligible = false
+				haveMinMax = false
+				break
+			}
+			if !haveMinMax {
+				minV, maxV = v, v
+				haveMinMax = true
+			} else {
+				if cmp, ok := query.CompareValues(v, minV, query.NullSemanticsSQL); ok && cmp < 0 {
+					minV = v
+				} else if !ok {
+					haveMinMax = false
+				}
+				if haveMinMax {
+					if cmp, ok := query.CompareValues(v, maxV, query.NullSemanticsSQL); ok && cmp > 0 {
+						maxV = v
+					} else if !ok {
+						haveMinMax = false
+					}
+				}
+			}
+			if inEligible {
+				if v.Kind == query.KindString {
+					strBytes += int64(len(v.Bytes))
+					if strBytes > cb1b5MaxOuterDomainBytes {
+						inEligible = false
+						continue
+					}
+				}
+				h := query.HashValue(v)
+				dup := false
+				for _, ex := range seen[h] {
+					if cmp, ok := query.CompareValues(ex, v, query.NullSemanticsSQL); ok && cmp == 0 {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					if len(uniq) >= cb1b5MaxOuterDomainInVals {
+						inEligible = false
+						continue
+					}
+					seen[h] = append(seen[h], v)
+					uniq = append(uniq, v)
+				}
+			}
+		}
+		if inEligible && len(uniq) > 0 {
+			litList := make([]Expr, len(uniq))
+			for i, v := range uniq {
+				litList[i] = &LiteralExpr{Val: v}
+			}
+			d.addPred(id, &InExpr{Child: id, List: litList})
+			cb1b5OuterDomainPushdownOps.Add(1)
+			added = true
+		} else if haveMinMax {
+			d.addPred(id, &BinaryExpr{Op: query.OpGte, Left: id, Right: &LiteralExpr{Val: minV}})
+			d.addPred(id, &BinaryExpr{Op: query.OpLte, Left: id, Right: &LiteralExpr{Val: maxV}})
+			cb1b5OuterDomainPushdownOps.Add(1)
+			added = true
+		}
+	}
+	return d, added
+}
+
+// cb1b5TryOuterDerivedOrCTEExists handles selective derived-table (q058) and
+// CTE (q027) outer sources with top-level pure-equality correlated EXISTS /
+// NOT EXISTS:
+//   - extracts candidate IN / [minKey, maxKey] bounds from outerTbl to prune the
+//     inner scan (avoiding 98%-row full scans on hits!), and
+//   - spills the semi/anti-join via internal/queryspill.Store when inner keys
+//     exceed memBudget/2 (>= 256 KiB).
+//
+// CRITICAL: Never returns ErrUnsupportedSQL when declining — returns handled=false
+// so the existing decorrelator runs cleanly.
+func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, outer *outerScope) (*memTable, bool, error) {
+	if outer != nil || stmt == nil || stmt.Where == nil {
+		return nil, false, nil
+	}
+	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil {
+		return nil, false, nil
+	}
+
+	var (
+		outerTbl  *memTable
+		isDerived bool
+		origAlias string
+		origName  string
+	)
+	if stmt.From.Subquery != nil && stmt.From.Name == "" {
+		// Only intercept derived tables whose WHERE has a correlated EXISTS/NOT EXISTS.
+		if !exprHasExists(stmt.Where) {
+			return nil, false, nil
+		}
+		isDerived = true
+		origAlias = stmt.From.Alias
+		origName = origAlias
+	} else {
+		var isCTE bool
+		outerTbl, isCTE = ec.ctes[stmt.From.Name]
+		if !isCTE || outerTbl == nil || len(outerTbl.rows) == 0 {
+			return nil, false, nil
+		}
+		origName = stmt.From.Name
+		origAlias = stmt.From.Alias
+		if origAlias == "" {
+			origAlias = stmt.From.Name
+		}
+	}
+
+	// Quick pre-check before materializing a derived table: must have a top-level
+	// *ExistsExpr conjunct.
+	conjs := splitAndConjuncts(stmt.Where)
+	hasAnyExists := false
+	for _, c := range conjs {
+		if _, ok := c.(*ExistsExpr); ok {
+			hasAnyExists = true
+			break
+		}
+	}
+	if !hasAnyExists {
+		return nil, false, nil
+	}
+
+	// Only take derived-table interception when the subquery is non-volatile and
+	// at least one top-level pure-equality correlated EXISTS conjunct exists,
+	// so we never execute a volatile subquery or double-execute an ineligible one.
+	if isDerived {
+		subQ := stmt.From.Subquery
+		if subQ == nil || subQ.setOp != nil || subQ.recursive != nil || selectHasVolatileDecorrelate(subQ) {
+			return nil, false, nil
+		}
+		// Build a tentative outer scope from the derived subquery's projected aliases.
+		tentCols := make(map[string]bool, len(subQ.Select)+2)
+		for _, item := range subQ.Select {
+			if item.Star {
+				return nil, false, nil
+			}
+			if item.Alias != "" {
+				tentCols[item.Alias] = true
+			} else if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
+				tentCols[id.Parts[len(id.Parts)-1]] = true
+			}
+		}
+		tentScope := &outerScope{
+			aliases: make(map[string]bool, 4),
+			columns: tentCols,
+		}
+		registerScopeSourceAlias(tentScope.aliases, origName, origAlias)
+		eligible := false
+		for _, c := range conjs {
+			ex, ok := c.(*ExistsExpr)
+			if !ok {
+				continue
+			}
+			if _, _, _, okCorr := ec.cb1b5ExtractPureExistsCorrelation(ex, tentScope); okCorr {
+				eligible = true
+				break
+			}
+		}
+		if !eligible {
+			return nil, false, nil
+		}
+		var err error
+		outerTbl, err = ec.evalSelect(subQ, nil)
+		if err != nil {
+			if errors.Is(err, ErrUnsupportedSQL) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		if outerTbl == nil || len(outerTbl.rows) == 0 {
+			return nil, false, nil
+		}
+	}
+	if len(outerTbl.recordSlots) > 0 || len(outerTbl.syntheticDocSlots) > 0 || len(outerTbl.syntheticBSONDocSlots) > 0 {
+		return nil, false, nil
+	}
+
+	curScope := &outerScope{
+		aliases: make(map[string]bool, 4),
+		columns: make(map[string]bool, len(outerTbl.columns)+2),
+	}
+	registerScopeSourceAlias(curScope.aliases, origName, origAlias)
+	for _, cn := range outerTbl.columns {
+		curScope.columns[cn] = true
+	}
+
+	targetIdx := -1
+	var (
+		targetEx       *ExistsExpr
+		innerOnly      []Expr
+		innerCorrExprs []Expr
+		outerCorrExprs []Expr
+	)
+	for i, conj := range conjs {
+		ex, ok := conj.(*ExistsExpr)
+		if !ok {
+			continue
+		}
+		io, ic, oc, okCorr := ec.cb1b5ExtractPureExistsCorrelation(ex, curScope)
+		if !okCorr {
+			continue
+		}
+		targetIdx = i
+		targetEx = ex
+		innerOnly = io
+		innerCorrExprs = ic
+		outerCorrExprs = oc
+		break
+	}
+	if targetIdx < 0 {
+		return nil, false, nil
+	}
+
+	aliasedOuter := outerTbl.cloneWithAlias(origAlias, origName)
+	directDomain := cb1b5ExtractDirectOuterDomain(conjs, aliasedOuter.isUUIDColumn)
+	outerDomain, addedCand := ec.cb1b5ExtractMemTableCandidateDomain(outerTbl, aliasedOuter, outerCorrExprs, directDomain)
+	var domainPreds []Expr
+	if outerDomain != nil {
+		domainPreds = outerDomain.instantiate(ec, targetEx.Query, innerCorrExprs, outerCorrExprs, aliasedOuter.isUUIDColumn)
+	}
+
+	k := len(innerCorrExprs)
+	spillEligible := ec.budget != nil && ec.budget.limit >= cb1b5MinSpillBudgetBytes
+	// For CTEs without candidate pushdown or spill need, leave the existing path untouched.
+	if !isDerived && !addedCand && !spillEligible {
+		return nil, false, nil
+	}
+
+	innerTbl, err := ec.cb1b5EvalInnerCorrKeys(targetEx.Query, innerOnly, innerCorrExprs, domainPreds)
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedSQL) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	needSpill := cb1b5ShouldSpillExists(len(outerTbl.rows), len(innerTbl.rows), k, ec.budget)
+	if !needSpill && !addedCand {
+		return nil, false, nil
+	}
+
+	outerCorrCEs := make([]*compiledMemExpr, k)
+	for i, oe := range outerCorrExprs {
+		ce, cErr := compileMemExpr(oe, aliasedOuter, ec.params)
+		if cErr != nil {
+			return nil, false, nil
+		}
+		outerCorrCEs[i] = ce
+	}
+
+	var filtered *memTable
+	if needSpill {
+		filtered, err = cb1b5SpillExistsSemiJoin(ec.ctx, outerTbl, outerCorrCEs, innerTbl.rows, k, targetEx.Negated, ec.budget)
+		if err != nil {
+			return nil, false, err
+		}
+	} else {
+		// In-memory semi/anti-join probe using the candidate-pruned inner key set.
+		keySet := make(map[uint64][][]query.Value, len(innerTbl.rows))
+		for i, r := range innerTbl.rows {
+			if i&4095 == 0 {
+				if err := ec.ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
+			if len(r) < k {
+				continue
+			}
+			hasNull := false
+			for j := 0; j < k; j++ {
+				if r[j].IsNullOrMissing() {
+					hasNull = true
+					break
+				}
+			}
+			if hasNull {
+				continue
+			}
+			tup := r[:k:k]
+			h := query.HashValueTuple(tup)
+			dup := false
+			for _, ex := range keySet[h] {
+				if valueTuplesEqual(ex, tup) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				keySet[h] = append(keySet[h], tup)
+			}
+		}
+		outRows := make([][]query.Value, 0, len(outerTbl.rows))
+		keyBuf := make([]query.Value, k)
+		for i, row := range outerTbl.rows {
+			if i&4095 == 0 {
+				if err := ec.ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
+			hasNull := false
+			for j, ce := range outerCorrCEs {
+				v, vErr := ce.eval(row)
+				if vErr != nil {
+					return nil, false, nil
+				}
+				if v.IsNullOrMissing() {
+					hasNull = true
+					break
+				}
+				keyBuf[j] = v
+			}
+			found := false
+			if !hasNull {
+				h := query.HashValueTuple(keyBuf)
+				for _, cand := range keySet[h] {
+					if valueTuplesEqual(cand, keyBuf) {
+						found = true
+						break
+					}
+				}
+			}
+			if found != targetEx.Negated {
+				outRows = append(outRows, row)
+			}
+		}
+		filtered = newMemTable(outerTbl.columns)
+		filtered.inheritColumnMetadata(outerTbl)
+		filtered.rows = outRows
+	}
+
+	const tmpCTEName = "__cb1b5_exists_res"
+	prevTmp, hadPrev := ec.ctes[tmpCTEName]
+	ec.ctes[tmpCTEName] = filtered
+	defer func() {
+		if hadPrev {
+			ec.ctes[tmpCTEName] = prevTmp
+		} else {
+			delete(ec.ctes, tmpCTEName)
+		}
+	}()
+
+	rem := make([]Expr, 0, len(conjs)-1)
+	for i, c := range conjs {
+		if i != targetIdx {
+			rem = append(rem, c)
+		}
+	}
+	stmtCopy := *stmt
+	stmtCopy.With = nil
+	stmtCopy.From = TableRef{Name: tmpCTEName, Alias: origAlias}
+	stmtCopy.Where = combineAndConjuncts(rem)
+	stmtCopy.HasExtended = true
+	res, err := ec.evalSelect(&stmtCopy, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	return res, true, nil
+}
+
+func exprHasExists(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *ExistsExpr:
+		return true
+	case *BinaryExpr:
+		return exprHasExists(n.Left) || exprHasExists(n.Right)
+	case *UnaryExpr:
+		return exprHasExists(n.Child)
+	default:
+		return false
+	}
+}
+
+// cb1b5TryDecorrelateWithOuterDomain propagates outer-WHERE domain constraints
+// into sibling correlated scalar aggregate subqueries (q031) and selective
+// outer-filter EXISTS/NOT EXISTS subqueries (q092), and spills oversized
+// EXISTS/NOT EXISTS semi/anti-joins via internal/queryspill.Store.
+func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
+	col *collections.Collection,
+	meta collections.CollectionMeta,
+	stmt *SelectStmt,
+	curScope *outerScope,
+	outerUUIDCol func(*IdentExpr) bool,
+) (*memTable, Expr, bool, bool, error) {
+	conjs := splitAndConjuncts(stmt.Where)
+	if len(conjs) < 2 {
+		return nil, nil, false, false, nil
+	}
+
+	hasCorrScalarAgg := false
+	hasCorrExists := false
+	hasSupport := false
+	cb1b5IsCorrScalarAgg := func(sub *SubqueryExpr) bool {
+		if sub == nil || sub.Query == nil || len(sub.Query.Select) != 1 || sub.Query.Select[0].Star {
+			return false
+		}
+		if _, _, ok := classifyDecorrelatableScalarAgg(sub.Query.Select[0].Expr); !ok {
+			return false
+		}
+		ia, ic, err := ec.resolveInnerScope(sub.Query, curScope, ec.ctes)
+		return err == nil && selectRefsOuter(sub.Query, curScope, ia, ic, ec.mgr, ec.ctes)
+	}
+	for _, conj := range conjs {
+		if bin, ok := conj.(*BinaryExpr); ok && bin.Op == query.OpEq {
+			if sub, okL := bin.Left.(*SubqueryExpr); okL && !exprHasSubquery(bin.Right) {
+				if cb1b5IsCorrScalarAgg(sub) {
+					hasCorrScalarAgg = true
+					continue
+				}
+			}
+			if sub, okR := bin.Right.(*SubqueryExpr); okR && !exprHasSubquery(bin.Left) {
+				if cb1b5IsCorrScalarAgg(sub) {
+					hasCorrScalarAgg = true
+					continue
+				}
+			}
+		}
+		if ex, ok := conj.(*ExistsExpr); ok {
+			if _, _, _, okCorr := ec.cb1b5ExtractPureExistsCorrelation(ex, curScope); okCorr {
+				hasCorrExists = true
+				continue
+			}
+		}
+		if !exprHasSubquery(conj) && !exprIsVolatileForDecorrelate(conj) && !exprNeedsExtended(conj) {
+			hasSupport = true
+			continue
+		}
+		if inSub, ok := conj.(*InSubqueryExpr); ok && !inSub.Negated {
+			ia, ic, err := ec.resolveInnerScope(inSub.Query, curScope, ec.ctes)
+			if err == nil && !selectRefsOuter(inSub.Query, curScope, ia, ic, ec.mgr, ec.ctes) {
+				hasSupport = true
+			}
+		}
+	}
+	if (!hasCorrScalarAgg && !hasCorrExists) || !hasSupport {
+		return nil, nil, false, false, nil
+	}
+
+	workConjs := make([]Expr, len(conjs))
+	copy(workConjs, conjs)
+	var pureOuterFilters []Expr
+
+	// Pass 1: Resolve uncorrelated IN subqueries first (e.g. q031's LIMIT 5 IPs).
+	for i, conj := range workConjs {
+		if inSub, ok := conj.(*InSubqueryExpr); ok && !inSub.Negated {
+			ia, ic, err := ec.resolveInnerScope(inSub.Query, curScope, ec.ctes)
+			if err != nil {
+				if errors.Is(err, ErrUnsupportedSQL) {
+					return nil, nil, false, false, nil
+				}
+				return nil, nil, false, false, err
+			}
+			if !selectRefsOuter(inSub.Query, curScope, ia, ic, ec.mgr, ec.ctes) {
+				resolved, err := ec.resolveInSubqueryForNative(inSub, curScope, outerUUIDCol)
+				if err != nil {
+					if errors.Is(err, ErrUnsupportedSQL) {
+						return nil, nil, false, false, nil
+					}
+					return nil, nil, false, false, err
+				}
+				workConjs[i] = resolved
+			}
+		}
+		if !exprHasSubquery(workConjs[i]) && !exprIsVolatileForDecorrelate(workConjs[i]) && !exprNeedsExtended(workConjs[i]) && !exprHasCustomNode(workConjs[i]) {
+			pureOuterFilters = append(pureOuterFilters, workConjs[i])
+		}
+	}
+
+	// Pass 2: Extract direct outer domain constraints (=, IN, range, BETWEEN).
+	domain := cb1b5ExtractDirectOuterDomain(workConjs, outerUUIDCol)
+	if domain == nil {
+		domain = &cb1b5OuterDomain{}
+	}
+
+	// Pass 3 (q067, q088, q092): When pure outer filters exist (e.g.
+	// h.AdvEngineID <> 0, h.SearchPhrase <> '' AND h.SearchEngineID <> 0) and a
+	// correlated EXISTS correlation column is unconstrained, extract its
+	// complete candidate value domain (bounded at <= 8192 distinct scalars via
+	// GROUP BY 1 LIMIT 8193) and fall back to [MIN(col), MAX(col)] bounds when
+	// cardinality exceeds 8192.
+	shortCircuitFalse := false
+	if hasCorrExists && len(pureOuterFilters) > 0 {
+		for i, conj := range workConjs {
+			ex, ok := conj.(*ExistsExpr)
+			if !ok {
+				continue
+			}
+			_, _, outerCorrExprs, okCorr := ec.cb1b5ExtractPureExistsCorrelation(ex, curScope)
+			if !okCorr {
+				continue
+			}
+			for _, oe := range outerCorrExprs {
+				if domain.hasCol(oe) {
+					continue
+				}
+				id, isIdent := oe.(*IdentExpr)
+				if !isIdent || isUUIDExpr(outerUUIDCol, id) || isFixedCharCastExpr(id) {
+					continue
+				}
+				candConj := make([]Expr, 0, len(pureOuterFilters)+1)
+				candConj = append(candConj, pureOuterFilters...)
+				candConj = append(candConj, &UnaryExpr{Op: query.OpIsNotNull, Child: id})
+				candStmt := &SelectStmt{
+					Select:  []SelectItem{{Expr: id, Alias: "__cand"}},
+					From:    stmt.From,
+					Where:   combineAndConjuncts(candConj),
+					GroupBy: []Expr{&LiteralExpr{Val: query.Int64Value(1)}},
+					Limit:   &LiteralExpr{Val: query.Int64Value(int64(cb1b5MaxOuterDomainInVals + 1))},
+				}
+				candTbl, cErr := ec.evalDecorrelatedInner(candStmt)
+				if cErr != nil {
+					continue
+				}
+				if len(candTbl.rows) == 0 {
+					if !ex.Negated {
+						workConjs[i] = &LiteralExpr{Val: query.BoolValue(false)}
+						shortCircuitFalse = true
+						break
+					}
+					continue
+				}
+				if len(candTbl.rows) <= cb1b5MaxOuterDomainInVals {
+					uniq, allScalar, uErr := ec.collectUniqueSingleKeyValues(candTbl.rows)
+					if uErr == nil && allScalar && len(uniq) > 0 && len(uniq) <= cb1b5MaxOuterDomainInVals {
+						var strBytes int64
+						tooBig := false
+						litList := make([]Expr, len(uniq))
+						for li, v := range uniq {
+							if v.Kind == query.KindString {
+								strBytes += int64(len(v.Bytes))
+								if strBytes > cb1b5MaxOuterDomainBytes {
+									tooBig = true
+									break
+								}
+							}
+							litList[li] = &LiteralExpr{Val: v}
+						}
+						if !tooBig {
+							domain.addPred(id, &InExpr{Child: id, List: litList})
+							cb1b5OuterDomainPushdownOps.Add(1)
+							continue
+						}
+					}
+				}
+				// Cardinality > 8192 or string bytes > 64 KiB: push [MIN, MAX] range bounds.
+				mmStmt := &SelectStmt{
+					Select: []SelectItem{
+						{Expr: &FuncExpr{Name: "MIN", Args: []Expr{id}}, Alias: "__min_c"},
+						{Expr: &FuncExpr{Name: "MAX", Args: []Expr{id}}, Alias: "__max_c"},
+					},
+					From:  stmt.From,
+					Where: combineAndConjuncts(candConj),
+				}
+				if mmTbl, mmErr := ec.evalDecorrelatedInner(mmStmt); mmErr == nil && len(mmTbl.rows) == 1 && len(mmTbl.rows[0]) == 2 {
+					minV, maxV := mmTbl.rows[0][0], mmTbl.rows[0][1]
+					if !minV.IsNullOrMissing() && !maxV.IsNullOrMissing() && isNativeInListScalarValue(minV) && isNativeInListScalarValue(maxV) {
+						domain.addPred(id, &BinaryExpr{Op: query.OpGte, Left: id, Right: &LiteralExpr{Val: minV}})
+						domain.addPred(id, &BinaryExpr{Op: query.OpLte, Left: id, Right: &LiteralExpr{Val: maxV}})
+						cb1b5OuterDomainPushdownOps.Add(1)
+					}
+				}
+			}
+			if shortCircuitFalse {
+				break
+			}
+		}
+	}
+
+	origCtx := ec.ctx
+	if len(domain.byCol) > 0 {
+		ec.ctx = cb1b5WithOuterDomain(origCtx, domain)
+	}
+	defer func() { ec.ctx = origCtx }()
+
+	// Pass 4: Decorrelate sibling correlated scalar agg (q031) and EXISTS (q092).
+	for i, conj := range workConjs {
+		if bin, ok := conj.(*BinaryExpr); ok && bin.Op == query.OpEq {
+			if sub, okL := bin.Left.(*SubqueryExpr); okL && !exprHasSubquery(bin.Right) && cb1b5IsCorrScalarAgg(sub) {
+				dec, dErr := ec.decorrelateScalarAggSubquery(sub, curScope)
+				if dErr != nil {
+					if errors.Is(dErr, ErrUnsupportedSQL) {
+						return nil, nil, false, false, nil
+					}
+					return nil, nil, false, false, dErr
+				}
+				if agg, isAgg := dec.(*resolvedScalarAggSubqueryExpr); isAgg {
+					if nat, okNat := cb1b5RewriteSmallScalarAggConjunctToNative(bin, agg, bin.Right, outerUUIDCol); okNat {
+						workConjs[i] = nat
+						continue
+					}
+				}
+				workConjs[i] = &BinaryExpr{Op: bin.Op, Left: dec, Right: bin.Right}
+				continue
+			}
+			if sub, okR := bin.Right.(*SubqueryExpr); okR && !exprHasSubquery(bin.Left) && cb1b5IsCorrScalarAgg(sub) {
+				dec, dErr := ec.decorrelateScalarAggSubquery(sub, curScope)
+				if dErr != nil {
+					if errors.Is(dErr, ErrUnsupportedSQL) {
+						return nil, nil, false, false, nil
+					}
+					return nil, nil, false, false, dErr
+				}
+				if agg, isAgg := dec.(*resolvedScalarAggSubqueryExpr); isAgg {
+					if nat, okNat := cb1b5RewriteSmallScalarAggConjunctToNative(bin, agg, bin.Left, outerUUIDCol); okNat {
+						workConjs[i] = nat
+						continue
+					}
+				}
+				workConjs[i] = &BinaryExpr{Op: bin.Op, Left: bin.Left, Right: dec}
+				continue
+			}
+		}
+		if ex, ok := conj.(*ExistsExpr); ok {
+			if io, ic, oc, okCorr := ec.cb1b5ExtractPureExistsCorrelation(ex, curScope); okCorr {
+				// Under a spill-eligible budget with selective pure outer filters,
+				// check if a queryspill-backed semi/anti-join avoids materializing
+				// an oversized inner KeySet in memory (q092). When spill is not
+				// needed, reuse innerTbl directly instead of re-executing the inner query.
+				if ec.budget != nil && ec.budget.limit >= cb1b5MinSpillBudgetBytes && len(pureOuterFilters) > 0 {
+					domainPreds := domain.instantiate(ec, ex.Query, ic, oc, outerUUIDCol)
+					innerTbl, iErr := ec.cb1b5EvalInnerCorrKeys(ex.Query, io, ic, domainPreds)
+					if iErr != nil && !errors.Is(iErr, ErrUnsupportedSQL) {
+						return nil, nil, false, false, iErr
+					}
+					if iErr == nil {
+						if cb1b5ShouldSpillExists(len(innerTbl.rows), len(innerTbl.rows), len(ic), ec.budget) {
+							origAlias := stmt.From.Alias
+							if origAlias == "" {
+								origAlias = stmt.From.Name
+							}
+							outerFilteredStmt := &SelectStmt{
+								Select: []SelectItem{{Star: true}},
+								From:   stmt.From,
+								Where:  combineAndConjuncts(pureOuterFilters),
+							}
+							outerTbl, oErr := ec.evalDecorrelatedInner(outerFilteredStmt)
+							if oErr != nil && !errors.Is(oErr, ErrUnsupportedSQL) {
+								return nil, nil, false, false, oErr
+							}
+							if oErr == nil && cb1b5ShouldSpillExists(len(outerTbl.rows), len(innerTbl.rows), len(ic), ec.budget) {
+								aliasedOuter := outerTbl.cloneWithAlias(origAlias, stmt.From.Name)
+								outerCorrCEs := make([]*compiledMemExpr, len(oc))
+								allOK := true
+								for ci, oe := range oc {
+									ce, cErr := compileMemExpr(oe, aliasedOuter, ec.params)
+									if cErr != nil {
+										allOK = false
+										break
+									}
+									outerCorrCEs[ci] = ce
+								}
+								if allOK {
+									filtered, sErr := cb1b5SpillExistsSemiJoin(ec.ctx, outerTbl, outerCorrCEs, innerTbl.rows, len(ic), ex.Negated, ec.budget)
+									if sErr != nil {
+										return nil, nil, false, false, sErr
+									}
+									const tmpCTEName = "__cb1b5_exists_phys_res"
+									prevTmp, hadPrev := ec.ctes[tmpCTEName]
+									ec.ctes[tmpCTEName] = filtered
+									defer func() {
+										if hadPrev {
+											ec.ctes[tmpCTEName] = prevTmp
+										} else {
+											delete(ec.ctes, tmpCTEName)
+										}
+									}()
+									rem := make([]Expr, 0, len(workConjs)-1)
+									for ri, rc := range workConjs {
+										if ri != i {
+											rem = append(rem, rc)
+										}
+									}
+									stmtCopy := *stmt
+									stmtCopy.With = nil
+									stmtCopy.From = TableRef{Name: tmpCTEName, Alias: origAlias}
+									stmtCopy.Where = combineAndConjuncts(rem)
+									stmtCopy.HasExtended = true
+									res, rErr := ec.evalSelect(&stmtCopy, nil)
+									if rErr != nil {
+										return nil, nil, false, false, rErr
+									}
+									return res, nil, true, true, nil
+								}
+							}
+						}
+						// Reuse already-evaluated innerTbl instead of executing the inner query twice.
+						if reused, rErr := ec.cb1b5BuildExistsExprFromInnerRows(innerTbl, oc, ex.Negated, true, outerUUIDCol); rErr != nil {
+							if !errors.Is(rErr, ErrUnsupportedSQL) {
+								return nil, nil, false, false, rErr
+							}
+						} else if reused != nil {
+							workConjs[i] = reused
+							continue
+						}
+					}
+				}
+			}
+			resolved, rErr := ec.resolveExistsSubqueryWithMode(ex, curScope, true, outerUUIDCol)
+			if rErr != nil {
+				if errors.Is(rErr, ErrUnsupportedSQL) {
+					return nil, nil, false, false, nil
+				}
+				return nil, nil, false, false, rErr
+			}
+			workConjs[i] = resolved
+			continue
+		}
+		if exprHasSubquery(conj) {
+			resolved, rErr := ec.resolveWhereSubqueriesForNative(conj, curScope, outerUUIDCol)
+			if rErr != nil {
+				if errors.Is(rErr, ErrUnsupportedSQL) {
+					return nil, nil, false, false, nil
+				}
+				return nil, nil, false, false, rErr
+			}
+			workConjs[i] = resolved
+		}
+	}
+
+	resolvedWhere := combineAndConjuncts(workConjs)
+	if exprHasCustomNode(resolvedWhere) || exprNeedsExtended(resolvedWhere) {
+		return nil, resolvedWhere, false, true, nil
+	}
+	for _, item := range stmt.Select {
+		if item.Star || exprNeedsExtended(item.Expr) {
+			return nil, resolvedWhere, false, true, nil
+		}
+	}
+	if exprNeedsExtended(stmt.Having) {
+		return nil, resolvedWhere, false, true, nil
+	}
+
+	rewritten := *stmt
+	rewritten.Where = resolvedWhere
+	rewritten.With = nil
+	rewritten.HasExtended = false
+	tbl, err := ec.evalNativeSelect(col, &rewritten, meta.Options.RowSchema)
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedSQL) {
+			return nil, resolvedWhere, false, true, nil
+		}
+		return nil, nil, false, true, err
+	}
+	return tbl, nil, true, true, nil
+}
+
+// cb1b5BuildExistsExprFromInnerRows builds a native IN/NOT IN predicate or
+// resolvedExistsExpr directly from an already-materialized innerCorrKeys table
+// so Pass 4 never re-executes the inner subquery.
+func (ec *extendedExecCtx) cb1b5BuildExistsExprFromInnerRows(
+	innerTbl *memTable,
+	outerCorrExprs []Expr,
+	negated bool,
+	allowNativeInRewrite bool,
+	outerUUIDCol func(*IdentExpr) bool,
+) (Expr, error) {
+	k := len(outerCorrExprs)
+	if innerTbl == nil || len(innerTbl.rows) == 0 {
+		return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+	}
+	if allowNativeInRewrite && k == 1 && isNativePushdownOuterExpr(outerCorrExprs[0]) && !isUUIDExpr(outerUUIDCol, outerCorrExprs[0]) {
+		uniq, allScalar, uErr := ec.collectUniqueSingleKeyValues(innerTbl.rows)
+		if uErr != nil {
+			return nil, uErr
+		}
+		if allScalar {
+			if len(uniq) == 0 {
+				return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+			}
+			var extraBytes int64
+			for _, v := range uniq {
+				if v.Kind == query.KindString {
+					extraBytes += int64(len(v.Bytes))
+				}
+			}
+			if err := ec.budget.addBytes(int64(len(uniq))*96 + extraBytes + 64); err != nil {
+				return nil, err
+			}
+			litList := make([]Expr, len(uniq))
+			for i, v := range uniq {
+				litList[i] = &LiteralExpr{Val: v}
+			}
+			outerExpr := outerCorrExprs[0]
+			if negated {
+				return &BinaryExpr{
+					Op:    query.OpOr,
+					Left:  &UnaryExpr{Op: query.OpIsNull, Child: outerExpr},
+					Right: &InExpr{Child: outerExpr, List: litList, Negated: true},
+				}, nil
+			}
+			return &BinaryExpr{
+				Op:    query.OpAnd,
+				Left:  &UnaryExpr{Op: query.OpIsNotNull, Child: outerExpr},
+				Right: &InExpr{Child: outerExpr, List: litList, Negated: false},
+			}, nil
+		}
+	}
+	keySet := make(map[uint64][][]query.Value, len(innerTbl.rows))
+	var uniqueCount int64
+	for i, r := range innerTbl.rows {
+		if i&4095 == 0 {
+			if err := ec.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if len(r) < k {
+			continue
+		}
+		hasNull := false
+		for j := 0; j < k; j++ {
+			if r[j].IsNullOrMissing() {
+				hasNull = true
+				break
+			}
+		}
+		if hasNull {
+			continue
+		}
+		tup := r[:k:k]
+		h := query.HashValueTuple(tup)
+		dup := false
+		for _, existing := range keySet[h] {
+			if valueTuplesEqual(existing, tup) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		keySet[h] = append(keySet[h], tup)
+		uniqueCount++
+	}
+	if uniqueCount == 0 {
+		return &LiteralExpr{Val: query.BoolValue(negated)}, nil
+	}
+	if err := ec.budget.addBytes(uniqueCount*56 + 64); err != nil {
+		return nil, err
+	}
+	return &resolvedExistsExpr{
+		OuterExprs: outerCorrExprs,
+		KeySet:     keySet,
+		Negated:    negated,
 	}, nil
 }

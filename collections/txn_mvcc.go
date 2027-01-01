@@ -1685,13 +1685,14 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 			completed := true
 			slots := s.keyVersTbl.slots
 			if nSlots := len(slots); nSlots > 0 {
-				if s.pruneScanLen != nSlots || s.pruneScanMinSeq != minSeq || s.pruneScanPos < 0 || s.pruneScanPos >= nSlots {
+				if s.pruneScanLen != nSlots || s.pruneScanMinSeq == 0 || minSeq < s.pruneScanMinSeq || s.pruneScanPos < 0 || s.pruneScanPos >= nSlots {
 					s.pruneScanPos = 0
 					s.pruneScanLen = nSlots
 					s.pruneScanMinSeq = minSeq
 					s.pruneScanMinRem = 0
 					s.pruneScanStaleInsert = false
 				}
+				sweepMinSeq := s.pruneScanMinSeq
 				pos := s.pruneScanPos
 				for pos < nSlots && examined < entryBudget && probes < probeBudget {
 					sl := &slots[pos]
@@ -1701,7 +1702,12 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 						continue
 					}
 					examined++
-					if sl.seq <= minSeq {
+					if sl.seq <= sweepMinSeq {
+						if probes >= probeBudget {
+							examined--
+							probes--
+							break
+						}
 						shiftSteps := s.keyVersTbl.deleteAtCounted(uint64(pos))
 						probes += shiftSteps
 						deleted++
@@ -1731,6 +1737,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 				s.entryCount = s.keyVersTbl.count
 			}
 			if completed {
+				sweepMinSeq := s.pruneScanMinSeq
 				minRemaining := s.pruneScanMinRem
 				staleInsert := s.pruneScanStaleInsert
 				s.resetPruneSweepLocked()
@@ -1740,7 +1747,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 					s.setPruneScannedSeqLocked(0)
 				} else if !staleInsert {
 					s.setMinVerLocked(minRemaining)
-					s.setPruneScannedSeqLocked(minSeq)
+					s.setPruneScannedSeqLocked(sweepMinSeq)
 				} else {
 					s.setPruneScannedSeqLocked(0)
 				}
@@ -14979,14 +14986,25 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				})
 				if errors.Is(checkErr, errTxnLiveDocBufGrew) {
 					checkErr = nil
-					ntx.mu.Lock()
-					if ntx.core == nil {
-						checkErr = backenddb.ErrClosed
-					} else if ntx.failure != nil {
-						checkErr = ntx.failure
-					} else if g := ntx.binding(colName); g == nil {
-						checkErr = backenddb.ErrNativeSemanticUnsupported
-					} else if g.typed == nil && len(g.rows.rows) == 0 {
+					resumeFastPath := func() bool {
+						ntx.mu.Lock()
+						defer ntx.mu.Unlock()
+						if ntx.core == nil {
+							checkErr = backenddb.ErrClosed
+							return false
+						}
+						if ntx.failure != nil {
+							checkErr = ntx.failure
+							return false
+						}
+						g := ntx.binding(colName)
+						if g == nil {
+							checkErr = backenddb.ErrNativeSemanticUnsupported
+							return false
+						}
+						if g.typed != nil || len(g.rows.rows) > 0 {
+							return true
+						}
 						// VisitSortedBatchAndTrackReads already tracked every
 						// key in sortedIDs upfront on the fast path; resume
 						// directly on g.probe with the enlarged liveDocBuf
@@ -15026,8 +15044,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 							}
 							break
 						}
-					} else {
-						ntx.mu.Unlock()
+						return false
+					}
+					if resumeFastPath() {
 						for i := resumeIdx; i < len(pendingLiveItems); i++ {
 							it := &pendingLiveItems[i]
 							liveDoc, liveErr := ntx.GetFromInto(colName, it.docID, liveDocBuf[:0])
@@ -15045,10 +15064,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 								break
 							}
 						}
-						goto afterResumeLiveBatch
 					}
-					ntx.mu.Unlock()
-				afterResumeLiveBatch:
 				}
 			}
 		}
@@ -15396,22 +15412,31 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 
 			// Count distinct batch handles with at least one fast-path wave entry
 			// up front so prep.hookWaveBatchWraps never reallocates after taking
-			// &wrap.wrap pointers.
+			// &wrap.wrap pointers. Use a map when there are multiple candidates so
+			// grouping stays O(N).
 			wraps := prep.hookWaveBatchWraps[:0]
+			var wrapIdxByOrig map[*txnRebaseBatchHandle]int
 			distinctBatches := 0
+			var firstBatch *txnRebaseBatchHandle
 			for i := range waveRebaseEntries {
 				if !waveRebaseWasFast[i] || waveRebaseEntries[i].rebaseFn != nil || waveRebaseEntries[i].batch == nil {
 					continue
 				}
 				orig := waveRebaseEntries[i].batch
-				seen := false
-				for j := 0; j < i; j++ {
-					if waveRebaseWasFast[j] && waveRebaseEntries[j].rebaseFn == nil && waveRebaseEntries[j].batch == orig {
-						seen = true
-						break
-					}
+				if distinctBatches == 0 {
+					firstBatch = orig
+					distinctBatches = 1
+					continue
 				}
-				if !seen {
+				if orig == firstBatch {
+					continue
+				}
+				if wrapIdxByOrig == nil {
+					wrapIdxByOrig = make(map[*txnRebaseBatchHandle]int, 4)
+					wrapIdxByOrig[firstBatch] = -1
+				}
+				if _, seen := wrapIdxByOrig[orig]; !seen {
+					wrapIdxByOrig[orig] = -1
 					distinctBatches++
 				}
 			}
@@ -15445,15 +15470,17 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					}
 					orig := e.batch
 					wi := -1
-					for j := 0; j < nextWrap; j++ {
-						if wraps[j].orig == orig {
-							wi = j
-							break
-						}
+					if wrapIdxByOrig != nil {
+						wi = wrapIdxByOrig[orig]
+					} else if nextWrap > 0 && wraps[0].orig == orig {
+						wi = 0
 					}
 					if wi < 0 {
 						wi = nextWrap
 						nextWrap++
+						if wrapIdxByOrig != nil {
+							wrapIdxByOrig[orig] = wi
+						}
 						w := &wraps[wi]
 						w.orig = orig
 						w.wrap = *orig

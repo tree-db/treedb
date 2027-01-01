@@ -361,3 +361,85 @@ func Test2448_BatchedDirtyLiveRebaseLargeDocsReuseScratch(t *testing.T) {
 	}
 	t.Logf("12x300KiB dirty batched rebase TotalAlloc delta=%d bytes (naive=%d, hs.readBuf cap=%d)", allocDelta, naiveBytes, hsReadBufCap)
 }
+
+func Test2448_ResumedFastPathUnlockOnPanic(t *testing.T) {
+	ctx := context.Background()
+	const (
+		colName = "w43_panic_unlock"
+		padLen  = 300 << 10 // > maxSortedBatchReusedDstCap (256 KiB)
+	)
+	_, mgr, col := openTxnELRTestDBAt(t, t.TempDir(), colName, true)
+	pad := strings.Repeat("p", padLen)
+	doc0 := []byte(fmt.Sprintf(`{"v":0,"pad":"%s"}`, pad))
+	doc1 := []byte(fmt.Sprintf(`{"v":1,"pad":"%s"}`, pad))
+	doc1Updated := []byte(fmt.Sprintf(`{"v":2,"pad":"%s"}`, pad))
+	if _, err := col.Insert([]byte("k-000"), doc0); err != nil {
+		t.Fatalf("Insert(k-000): %v", err)
+	}
+	if _, err := col.Insert([]byte("k-001"), doc1); err != nil {
+		t.Fatalf("Insert(k-001): %v", err)
+	}
+	if _, err := col.Insert([]byte("k-disjoint"), []byte(`{"d":0}`)); err != nil {
+		t.Fatalf("Insert(k-disjoint): %v", err)
+	}
+
+	tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx1: %v", err)
+	}
+	defer func() { _ = tx1.Abort() }()
+
+	if matched, _, err := tx1.StageReadCommittedRebase(colName, []byte("k-000"), func(cur []byte) ([]byte, bool, error) {
+		return nil, false, nil
+	}); err != nil || !matched {
+		t.Fatalf("Stage k-000: matched=%v err=%v", matched, err)
+	}
+	var shouldPanic atomic.Bool
+	if matched, _, err := tx1.StageReadCommittedRebase(colName, []byte("k-001"), func(cur []byte) ([]byte, bool, error) {
+		if shouldPanic.Load() {
+			panic("boom inside resumed fast-path callback")
+		}
+		return nil, false, nil
+	}); err != nil || !matched {
+		t.Fatalf("Stage k-001: matched=%v err=%v", matched, err)
+	}
+
+	// Modify k-001 via concurrent tx2 so k-001 re-invokes the rebase callback
+	// during the resumed fast path (after k-000 triggered errTxnLiveDocBufGrew),
+	// and write disjoint key non-transactionally to force batched live reads.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx2: %v", err)
+	}
+	if ok, err := tx2.Replace(colName, []byte("k-001"), doc1Updated); err != nil || !ok {
+		t.Fatalf("tx2.Replace(k-001): ok=%v err=%v", ok, err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatalf("tx2.Commit: %v", err)
+	}
+	if ok, err := col.Replace([]byte("k-disjoint"), []byte(`{"d":1}`)); err != nil || !ok {
+		t.Fatalf("col.Replace(k-disjoint): ok=%v err=%v", ok, err)
+	}
+
+	shouldPanic.Store(true)
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = tx1.Commit(ctx)
+	}()
+	if recovered != "boom inside resumed fast-path callback" {
+		t.Fatalf("expected panic to unwind cleanly without deadlock, got %v", recovered)
+	}
+
+	// Subsequent transaction on the same collection must proceed without deadlock.
+	tx3, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx3: %v", err)
+	}
+	if ok, err := tx3.Replace(colName, []byte("k-disjoint"), []byte(`{"d":2}`)); err != nil || !ok {
+		t.Fatalf("tx3.Replace: ok=%v err=%v", ok, err)
+	}
+	if err := tx3.Commit(ctx); err != nil {
+		t.Fatalf("tx3.Commit: %v", err)
+	}
+}

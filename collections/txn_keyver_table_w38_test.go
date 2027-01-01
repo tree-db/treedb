@@ -328,15 +328,66 @@ func Test2422_PruneStaleIncrementalPartialSweepAndProbeBudget(t *testing.T) {
 		}
 	})
 
+	t.Run("sweep_progress_preserved_when_minSeq_increases", func(t *testing.T) {
+		var cs txnCommitShardTable
+		s := &cs.shards[0]
+		s.mu.Lock()
+		const nEntries = 1000
+		for i := 0; i < nEntries; i++ {
+			s.setKeyVerLocked(txnKeyID{collection: "mp", docID: fmt.Sprintf("k-%04d", i)}, 500)
+		}
+		s.setMinVerLocked(10)
+		s.mu.Unlock()
+		cs.dirtyMask.Store(1)
+		cs.totalKeyVer.Store(txnKeyVerIncrementalPruneThreshold + nEntries)
+
+		// Start sweep at cutoff 20.
+		_ = cs.pruneStaleIncremental(0, 20)
+		s.mu.Lock()
+		pos1 := s.pruneScanPos
+		cap1 := s.pruneScanMinSeq
+		s.mu.Unlock()
+		if pos1 <= 0 || cap1 != 20 {
+			t.Fatalf("after call 1: pos=%d cap=%d want pos>0 cap=20", pos1, cap1)
+		}
+
+		// Advancing minSeq to 30 mid-sweep must preserve pos and captured cutoff 20.
+		_ = cs.pruneStaleIncremental(0, 30)
+		s.mu.Lock()
+		pos2 := s.pruneScanPos
+		cap2 := s.pruneScanMinSeq
+		s.mu.Unlock()
+		if pos2 <= pos1 || cap2 != 20 {
+			t.Fatalf("after call 2 with higher minSeq: pos=%d (prev %d) cap=%d want pos>%d cap=20", pos2, pos1, cap2, pos1)
+		}
+
+		// Finish sweep while passing higher minSeq=30; published pruneScannedSeq must be 20.
+		for call := 0; call < 32 && s.pruneScannedSeqAtomic.Load() == 0; call++ {
+			_ = cs.pruneStaleIncremental(0, 30)
+		}
+		if got := s.pruneScannedSeqAtomic.Load(); got != 20 {
+			t.Fatalf("published pruneScannedSeq=%d want captured cutoff 20", got)
+		}
+		if got := s.minVerAtomic.Load(); got != 500 {
+			t.Fatalf("minVerAtomic=%d want 500", got)
+		}
+	})
+
 	t.Run("sparse_large_table_bounded_physical_probes", func(t *testing.T) {
 		var cs txnCommitShardTable
 		s := &cs.shards[0]
 		s.mu.Lock()
-		// Retain a large 16384-slot backing with only 5 live entries.
+		// Retain a large 16384-slot backing with only 5 live entries placed past
+		// slot txnKeyVerIncrementalPruneMaxProbes so the probe budget is exact.
 		s.keyVersTbl.slots = make([]txnKeyVerSlot, 16384)
 		for i := 0; i < 5; i++ {
-			s.setKeyVerLocked(txnKeyID{collection: "sp", docID: fmt.Sprintf("k%d", i)}, 500)
+			h := uint64(txnKeyVerIncrementalPruneMaxProbes + 1000 + i)
+			if !s.keyVersTbl.insertOwnedHash(h, "sp", fmt.Sprintf("k%d", i), 500) {
+				s.mu.Unlock()
+				t.Fatal("insert sparse entry failed")
+			}
 		}
+		s.entryCount = s.keyVersTbl.count
 		s.setMinVerLocked(500)
 		s.mu.Unlock()
 		cs.dirtyMask.Store(1)
@@ -348,16 +399,16 @@ func Test2422_PruneStaleIncrementalPartialSweepAndProbeBudget(t *testing.T) {
 		if freed != 0 {
 			t.Fatalf("freed=%d want 0", freed)
 		}
-		if probes == 0 || probes > txnKeyVerIncrementalPruneMaxProbes {
-			t.Fatalf("probes=%d want in [1, %d] on sparse 16384-slot shard", probes, txnKeyVerIncrementalPruneMaxProbes)
+		if probes != txnKeyVerIncrementalPruneMaxProbes {
+			t.Fatalf("probes=%d want exact budget %d on sparse 16384-slot shard", probes, txnKeyVerIncrementalPruneMaxProbes)
 		}
 		s.mu.Lock()
 		pos := s.pruneScanPos
 		scannedSeq := s.pruneScannedSeq
 		emptyScans := s.pruneEmptyScans
 		s.mu.Unlock()
-		if pos <= 0 || pos >= 16384 {
-			t.Fatalf("pruneScanPos=%d want strictly inside (0, 16384)", pos)
+		if pos != txnKeyVerIncrementalPruneMaxProbes {
+			t.Fatalf("pruneScanPos=%d want %d", pos, txnKeyVerIncrementalPruneMaxProbes)
 		}
 		if scannedSeq != 0 || emptyScans != 0 {
 			t.Fatalf("partial sparse sweep marked scanned: scannedSeq=%d emptyScans=%d", scannedSeq, emptyScans)
@@ -388,8 +439,8 @@ func Test2422_PruneStaleIncrementalPartialSweepAndProbeBudget(t *testing.T) {
 		if freed == 0 || freed >= 120 {
 			t.Fatalf("expected deleteAt cluster probe budget to stop mid-cluster: freed=%d probes=%d", freed, probes)
 		}
-		if probes < txnKeyVerIncrementalPruneMaxProbes {
-			t.Fatalf("expected probes=%d >= budget=%d when stopped mid-cluster", probes, txnKeyVerIncrementalPruneMaxProbes)
+		if probes < txnKeyVerIncrementalPruneMaxProbes-1 {
+			t.Fatalf("expected probes=%d >= budget-1=%d when stopped mid-cluster", probes, txnKeyVerIncrementalPruneMaxProbes-1)
 		}
 		// Subsequent calls finish draining the cluster cleanly.
 		for call := 0; call < 32 && freed < 120; call++ {

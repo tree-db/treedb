@@ -302,7 +302,7 @@ func TestRowNumberTopK_MatcherAndParity(t *testing.T) {
 			}
 			matched := false
 			if stmt.From.Subquery != nil {
-				_, matched = matchSingleRowNumberSubquery(stmt.From.Subquery, stmt.Where, stmt.From.Alias, stmt.From.ColumnAliases, nil)
+				_, matched = matchSingleRowNumberSubquery(stmt.From.Subquery, stmt.Where, stmt.From.Alias, "", stmt.From.ColumnAliases, nil)
 			} else if len(stmt.With) > 0 {
 				_, matched = matchSingleRowNumberCTE(stmt, len(stmt.With)-1, nil)
 			}
@@ -412,7 +412,7 @@ func TestRowNumberTopK_Round2ShadowingAndErrorParity(t *testing.T) {
 		t.Fatalf("Parse volatile query: %v", err)
 	}
 	volStmt := parsedVol.(*SelectStmt)
-	if _, matched := matchSingleRowNumberSubquery(volStmt.From.Subquery, volStmt.Where, volStmt.From.Alias, volStmt.From.ColumnAliases, nil); matched {
+	if _, matched := matchSingleRowNumberSubquery(volStmt.From.Subquery, volStmt.Where, volStmt.From.Alias, "", volStmt.From.ColumnAliases, nil); matched {
 		t.Fatalf("expected volatile window keys to fall back to evalWindows")
 	}
 	// On full evalWindows, all PARTITION BY keys run before ORDER BY keys, so
@@ -429,6 +429,104 @@ func TestRowNumberTopK_Round2ShadowingAndErrorParity(t *testing.T) {
 	if err == nil {
 		_ = rows.Close()
 		t.Fatalf("expected JSONB concat error on pruned row with invalid JSON, got nil")
+	}
+
+	// 8. Exact resolveIdentParts binding (PRRT_kwDOWSOVKs7LOhiL):
+	//    (a) Derived table exposing "_doc" with {"RN": 1} + rn must NOT match Top-K.
+	execRNMust(t, db, `CREATE TABLE rn_doc_fb (id INT)`)
+	execRNMust(t, db, `INSERT INTO rn_doc_fb VALUES (1), (2)`)
+	docFBQ := `SELECT d.id FROM (SELECT '{"RN":1}' AS "_doc", id, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn FROM rn_doc_fb) d WHERE d."RN" <= 1 ORDER BY d.id`
+	parsedDocFB, err := Parse(docFBQ)
+	if err != nil {
+		t.Fatalf("Parse doc fallback query: %v", err)
+	}
+	docFBStmt := parsedDocFB.(*SelectStmt)
+	if _, matched := matchSingleRowNumberSubquery(docFBStmt.From.Subquery, docFBStmt.Where, docFBStmt.From.Alias, "", docFBStmt.From.ColumnAliases, nil); matched {
+		t.Fatalf("expected derived _doc fallback query to bail out of Top-K")
+	}
+	if got := execRowNumberQueryRows(t, db, docFBQ); !reflect.DeepEqual(got, [][]any{{int64(1)}, {int64(2)}}) {
+		t.Fatalf("derived _doc fallback mismatch: got %v, want [[1] [2]]", got)
+	}
+
+	//    (b) Quoted uppercase d."RN" against lowercase AS rn without _doc must
+	//        NOT match Top-K and must evaluate to NULL <= 1 (0 rows, matching
+	//        lowerExprForMem on full evalWindows rather than the buggy 1 row).
+	upperQ := `SELECT d.id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn FROM rn_doc_fb) d WHERE d."RN" <= 1`
+	parsedUpper, err := Parse(upperQ)
+	if err != nil {
+		t.Fatalf("Parse uppercase ident query: %v", err)
+	}
+	upperStmt := parsedUpper.(*SelectStmt)
+	if _, matched := matchSingleRowNumberSubquery(upperStmt.From.Subquery, upperStmt.Where, upperStmt.From.Alias, "", upperStmt.From.ColumnAliases, nil); matched {
+		t.Fatalf("expected quoted uppercase d.\"RN\" against AS rn to bail out of Top-K")
+	}
+	if got := execRowNumberQueryRows(t, db, upperQ); len(got) != 0 {
+		t.Fatalf("quoted uppercase d.\"RN\" mismatch: got %v, want empty", got)
+	}
+
+	//    (c) CTE qualified with CTE name, alias, and CTE name while aliased.
+	execRNMust(t, db, `CREATE TABLE rn_cte_qual (id INT, grp TEXT)`)
+	execRNMust(t, db, `INSERT INTO rn_cte_qual VALUES (1, 'a'), (2, 'a'), (3, 'a'), (4, 'b'), (5, 'b')`)
+	cteQualCases := []struct {
+		name      string
+		q         string
+		wantMatch bool
+		wantRows  [][]any
+	}{
+		{
+			name:      "cte_name_qualified",
+			q:         `WITH ranked AS (SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn FROM rn_cte_qual) SELECT id FROM ranked WHERE ranked.rn <= 2 ORDER BY id`,
+			wantMatch: true,
+			wantRows:  [][]any{{int64(1)}, {int64(2)}, {int64(4)}, {int64(5)}},
+		},
+		{
+			name:      "cte_alias_qualified",
+			q:         `WITH ranked AS (SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn FROM rn_cte_qual) SELECT id FROM ranked r WHERE r.rn <= 2 ORDER BY id`,
+			wantMatch: true,
+			wantRows:  [][]any{{int64(1)}, {int64(2)}, {int64(4)}, {int64(5)}},
+		},
+		{
+			name:      "cte_name_qualified_when_aliased",
+			q:         `WITH ranked AS (SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn FROM rn_cte_qual) SELECT id FROM ranked r WHERE ranked.rn <= 2 ORDER BY id`,
+			wantMatch: true,
+			wantRows:  [][]any{{int64(1)}, {int64(2)}, {int64(4)}, {int64(5)}},
+		},
+	}
+	for _, tc := range cteQualCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Parse(tc.q)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			s := p.(*SelectStmt)
+			_, matched := matchSingleRowNumberCTE(s, len(s.With)-1, nil)
+			if matched != tc.wantMatch {
+				t.Fatalf("matchSingleRowNumberCTE got %v, want %v", matched, tc.wantMatch)
+			}
+			if got := execRowNumberQueryRows(t, db, tc.q); !reflect.DeepEqual(got, tc.wantRows) {
+				t.Fatalf("rows mismatch: got %v, want %v", got, tc.wantRows)
+			}
+		})
+	}
+
+	//    (d) Unordered ROW_NUMBER() fast path preserves exact scan order and ranks (PRRT_kwDOWSOVKs7LOhiT).
+	unorderedPartQ := `SELECT grp, id, rn FROM (SELECT grp, id, ROW_NUMBER() OVER (PARTITION BY grp) AS rn FROM rn_cte_qual) r WHERE rn <= 2 ORDER BY id`
+	parsedUnord, err := Parse(unorderedPartQ)
+	if err != nil {
+		t.Fatalf("Parse unordered query: %v", err)
+	}
+	unordStmt := parsedUnord.(*SelectStmt)
+	if _, matched := matchSingleRowNumberSubquery(unordStmt.From.Subquery, unordStmt.Where, unordStmt.From.Alias, "", unordStmt.From.ColumnAliases, nil); !matched {
+		t.Fatalf("expected unordered ROW_NUMBER() query to match Top-K")
+	}
+	wantUnord := [][]any{{"a", int64(1), int64(1)}, {"a", int64(2), int64(2)}, {"b", int64(4), int64(1)}, {"b", int64(5), int64(2)}}
+	if got := execRowNumberQueryRows(t, db, unorderedPartQ); !reflect.DeepEqual(got, wantUnord) {
+		t.Fatalf("unordered partitioned ROW_NUMBER() mismatch: got %v, want %v", got, wantUnord)
+	}
+	unorderedGlobalQ := `SELECT id, rn FROM (SELECT id, ROW_NUMBER() OVER () AS rn FROM rn_cte_qual) r WHERE rn <= 2`
+	wantGlobal := [][]any{{int64(1), int64(1)}, {int64(2), int64(2)}}
+	if got := execRowNumberQueryRows(t, db, unorderedGlobalQ); !reflect.DeepEqual(got, wantGlobal) {
+		t.Fatalf("unordered global ROW_NUMBER() mismatch: got %v, want %v", got, wantGlobal)
 	}
 }
 

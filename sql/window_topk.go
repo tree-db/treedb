@@ -346,20 +346,15 @@ func countCTERefsInSelect(stmt *SelectStmt, name string) int {
 	return count
 }
 
-// rnIdentMatches reports whether e is a bare `rnColName` or qualified
-// `tableAlias.rnColName` reference.
-func rnIdentMatches(e Expr, tableAlias, rnColName string) bool {
+// rnIdentMatches reports whether e resolves via outerSchema.resolveIdentParts
+// directly to the exact window slot rnIdx with no JSON sub-path.
+func rnIdentMatches(e Expr, outerSchema *memTable, rnIdx int) bool {
 	id, ok := e.(*IdentExpr)
-	if !ok || rnColName == "" {
+	if !ok || outerSchema == nil || rnIdx < 0 {
 		return false
 	}
-	if len(id.Parts) == 1 {
-		return strings.EqualFold(id.Parts[0], rnColName)
-	}
-	if len(id.Parts) == 2 && tableAlias != "" {
-		return strings.EqualFold(id.Parts[0], tableAlias) && strings.EqualFold(id.Parts[1], rnColName)
-	}
-	return false
+	slot, subParts, found := outerSchema.resolveIdentParts(id)
+	return found && slot == rnIdx && len(subParts) == 0
 }
 
 func clampInt64ToMaxRN(v int64) int {
@@ -373,19 +368,20 @@ func clampInt64ToMaxRN(v int64) int {
 }
 
 // extractRowNumberMaxRN inspects top-level AND conjuncts of where for strict
-// upper bounds on rnColName (`rn = k`, `rn <= k`, `rn < k`, `rn BETWEEN a AND b`,
-// and reversed literal forms). It never descends into OR or NOT.
-func extractRowNumberMaxRN(where Expr, tableAlias, rnColName string, params []ParamValue) (int, bool) {
-	if where == nil || rnColName == "" {
+// upper bounds on the window column rnIdx resolved against outerSchema
+// (`rn = k`, `rn <= k`, `rn < k`, `rn BETWEEN a AND b`, and reversed literal
+// forms). It never descends into OR or NOT.
+func extractRowNumberMaxRN(where Expr, outerSchema *memTable, rnIdx int, params []ParamValue) (int, bool) {
+	if where == nil || outerSchema == nil || rnIdx < 0 {
 		return 0, false
 	}
 	switch n := where.(type) {
 	case *BinaryExpr:
 		if n.Op == query.OpAnd {
-			lm, lok := extractRowNumberMaxRN(n.Left, tableAlias, rnColName, params)
+			lm, lok := extractRowNumberMaxRN(n.Left, outerSchema, rnIdx, params)
 			if lok {
 				if exprIsNonFallibleForTopK(n.Left) {
-					if rm, rok := extractRowNumberMaxRN(n.Right, tableAlias, rnColName, params); rok && rm < lm {
+					if rm, rok := extractRowNumberMaxRN(n.Right, outerSchema, rnIdx, params); rok && rm < lm {
 						return rm, true
 					}
 				}
@@ -395,11 +391,11 @@ func extractRowNumberMaxRN(where Expr, tableAlias, rnColName string, params []Pa
 			// left-side conjuncts are provably non-fallible so pruning never
 			// suppresses errors raised before the rank predicate runs.
 			if exprIsNonFallibleForTopK(n.Left) {
-				return extractRowNumberMaxRN(n.Right, tableAlias, rnColName, params)
+				return extractRowNumberMaxRN(n.Right, outerSchema, rnIdx, params)
 			}
 			return 0, false
 		}
-		if rnIdentMatches(n.Left, tableAlias, rnColName) {
+		if rnIdentMatches(n.Left, outerSchema, rnIdx) {
 			if v, ok := qrdEvalConstInt64(n.Right, params); ok {
 				switch n.Op {
 				case query.OpEq, query.OpLte:
@@ -412,7 +408,7 @@ func extractRowNumberMaxRN(where Expr, tableAlias, rnColName string, params []Pa
 				}
 			}
 		}
-		if rnIdentMatches(n.Right, tableAlias, rnColName) {
+		if rnIdentMatches(n.Right, outerSchema, rnIdx) {
 			if v, ok := qrdEvalConstInt64(n.Left, params); ok {
 				switch n.Op {
 				case query.OpEq, query.OpGte:
@@ -426,7 +422,7 @@ func extractRowNumberMaxRN(where Expr, tableAlias, rnColName string, params []Pa
 			}
 		}
 	case *BetweenExpr:
-		if !n.Negated && rnIdentMatches(n.Child, tableAlias, rnColName) &&
+		if !n.Negated && rnIdentMatches(n.Child, outerSchema, rnIdx) &&
 			exprIsNonFallibleForTopK(n.Low) && exprIsNonFallibleForTopK(n.High) {
 			if hi, ok := qrdEvalConstInt64(n.High, params); ok {
 				return clampInt64ToMaxRN(hi), true
@@ -442,7 +438,7 @@ func extractRowNumberMaxRN(where Expr, tableAlias, rnColName string, params []Pa
 func matchSingleRowNumberSubquery(
 	sub *SelectStmt,
 	outerWhere Expr,
-	outerAlias string,
+	outerAlias, outerTableName string,
 	colAliases []string,
 	params []ParamValue,
 ) (*rowNumberTopKHint, bool) {
@@ -519,14 +515,26 @@ func matchSingleRowNumberSubquery(
 	if exposedName == "" {
 		return nil, false
 	}
-	// Build the exact outer lookup index used by cloneWithAlias and verify no
-	// earlier column shadows exposedName (bare or qualified with outerAlias).
-	colIndex, _ := buildAliasedColIndexExcluding(outCols, nil, outerAlias, "")
-	if idx, ok := colIndex[exposedName]; !ok || idx != rnIdx {
+	// Fail closed if any output column can trigger synthetic/raw doc fallback
+	// in memTable.resolveIdentParts (e.g. d."RN" resolving through d._doc).
+	for _, col := range outCols {
+		if col == "_doc" || col == memTableRawDocCol || col == memTableRawBSONDocCol {
+			return nil, false
+		}
+	}
+	// Construct the exact outer schema produced by cloneWithAlias and verify
+	// resolveIdentParts binds bare and qualified references directly to rnIdx.
+	outerSchema := newMemTable(outCols).cloneWithAlias(outerAlias, outerTableName)
+	if slot, subParts, ok := outerSchema.resolveIdentParts(&IdentExpr{Parts: []string{exposedName}}); !ok || slot != rnIdx || len(subParts) != 0 {
 		return nil, false
 	}
 	if outerAlias != "" {
-		if idx, ok := colIndex[outerAlias+"."+exposedName]; !ok || idx != rnIdx {
+		if slot, subParts, ok := outerSchema.resolveIdentParts(&IdentExpr{Parts: []string{outerAlias, exposedName}}); !ok || slot != rnIdx || len(subParts) != 0 {
+			return nil, false
+		}
+	}
+	if outerTableName != "" {
+		if slot, subParts, ok := outerSchema.resolveIdentParts(&IdentExpr{Parts: []string{outerTableName, exposedName}}); !ok || slot != rnIdx || len(subParts) != 0 {
 			return nil, false
 		}
 	}
@@ -538,7 +546,7 @@ func matchSingleRowNumberSubquery(
 		}
 	}
 
-	maxRN, ok := extractRowNumberMaxRN(outerWhere, outerAlias, exposedName, params)
+	maxRN, ok := extractRowNumberMaxRN(outerWhere, outerSchema, rnIdx, params)
 	// Fall back to full evalWindows for zero/negative bounds so fallible window
 	// keys (e.g. mod(1, denom)) still evaluate and raise errors on nonempty input.
 	if !ok || maxRN <= 0 {
@@ -566,7 +574,9 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 	if stmt.Unnest != nil || stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.From.Subquery != nil || stmt.From.TableFunc != nil {
 		return nil, false
 	}
-	if !strings.EqualFold(stmt.From.Name, cte.Name) {
+	// Require exact case-sensitive CTE name match (matching ec.ctes[name]) and
+	// reject FROM-level column alias overrides.
+	if stmt.From.Name != cte.Name || len(stmt.From.ColumnAliases) > 0 {
 		return nil, false
 	}
 	// Require zero self-references and exactly one total reference across all
@@ -586,11 +596,7 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 	if totalRefs != 1 {
 		return nil, false
 	}
-	outerAlias := stmt.From.Alias
-	if outerAlias == "" {
-		outerAlias = cte.Name
-	}
-	return matchSingleRowNumberSubquery(cte.Query, stmt.Where, outerAlias, cte.Columns, params)
+	return matchSingleRowNumberSubquery(cte.Query, stmt.Where, stmt.From.Alias, cte.Name, cte.Columns, params)
 }
 
 func rnHintMatchesPlan(stmt *SelectStmt, selItems []SelectItem, winPlan *windowEvalPlan, hint *rowNumberTopKHint) bool {
@@ -740,10 +746,16 @@ func evalRowNumberTopK(
 	type partHeap struct {
 		key   []query.Value
 		items []rnHeapItem
+		count int
+	}
+	type rankedSurvivor struct {
+		rowIdx int
+		rn     int64
 	}
 
 	valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
 	heapItemBytes := int64(unsafe.Sizeof(rnHeapItem{}))
+	survivorBytes := int64(unsafe.Sizeof(rankedSurvivor{}))
 	entryKeyBytes := int64(len(orderExprs)) * valSlotBytes
 	if len(orderExprs) > 0 {
 		entryKeyBytes += 24 // slice header
@@ -782,6 +794,7 @@ func evalRowNumberTopK(
 	var partList []partHeap
 	var buckets map[uint64][]int
 	var keyBuf []query.Value
+	var unorderedSurvivors []rankedSurvivor
 	if len(partExprs) == 0 {
 		partList = make([]partHeap, 1)
 	} else {
@@ -790,6 +803,10 @@ func evalRowNumberTopK(
 	}
 	ordBuf := make([]query.Value, len(orderExprs))
 	hasOrder := len(orderExprs) > 0
+	maxUnorderedSurv := numRows
+	if len(partExprs) == 0 && maxRN < maxUnorderedSurv {
+		maxUnorderedSurv = maxRN
+	}
 
 	for r := 0; r < numRows; r++ {
 		if r&1023 == 0 {
@@ -835,19 +852,40 @@ func evalRowNumberTopK(
 		}
 
 		ph := &partList[pIdx]
-		// Without ORDER BY, rows are already in ascending rowIdx order, so the
-		// first maxRN rows in each partition are exact winners.
-		if !hasOrder && len(ph.items) >= maxRN {
-			continue
-		}
-		if hasOrder {
-			for i, ce := range orderExprs {
-				v, err := ce.eval(row)
-				if err != nil {
+		// Without ORDER BY, rows are already visited in ascending rowIdx order:
+		// record the first maxRN rows per partition directly in scan order with
+		// zero per-partition item slices and zero global sort.
+		if !hasOrder {
+			if ph.count >= maxRN {
+				continue
+			}
+			ph.count++
+			if len(unorderedSurvivors) == cap(unorderedSurvivors) {
+				nextCap := cap(unorderedSurvivors) * 2
+				if nextCap < 1 {
+					nextCap = 1
+				}
+				if nextCap > maxUnorderedSurv {
+					nextCap = maxUnorderedSurv
+				}
+				growBytes := int64(nextCap-cap(unorderedSurvivors)) * survivorBytes
+				if err := budget.addBytes(growBytes); err != nil {
 					return err
 				}
-				ordBuf[i] = v
+				grown := make([]rankedSurvivor, len(unorderedSurvivors), nextCap)
+				copy(grown, unorderedSurvivors)
+				unorderedSurvivors = grown
 			}
+			unorderedSurvivors = append(unorderedSurvivors, rankedSurvivor{rowIdx: r, rn: int64(ph.count)})
+			continue
+		}
+
+		for i, ce := range orderExprs {
+			v, err := ce.eval(row)
+			if err != nil {
+				return err
+			}
+			ordBuf[i] = v
 		}
 
 		if len(ph.items) < maxRN {
@@ -867,20 +905,14 @@ func evalRowNumberTopK(
 				copy(grown, ph.items)
 				ph.items = grown
 			}
-			var ownedKeys []query.Value
-			var extra int64
-			if hasOrder {
-				ownedKeys = make([]query.Value, len(ordBuf))
-				copy(ownedKeys, ordBuf)
-				extra = rowNumberKeyExtraBytes(ownedKeys)
-			}
+			ownedKeys := make([]query.Value, len(ordBuf))
+			copy(ownedKeys, ordBuf)
+			extra := rowNumberKeyExtraBytes(ownedKeys)
 			if err := budget.addBytes(entryKeyBytes + extra); err != nil {
 				return err
 			}
 			ph.items = append(ph.items, rnHeapItem{rowIdx: r, orderKeys: ownedKeys})
-			if hasOrder {
-				siftUp(ph.items, len(ph.items)-1)
-			}
+			siftUp(ph.items, len(ph.items)-1)
 			continue
 		}
 
@@ -903,40 +935,48 @@ func evalRowNumberTopK(
 		}
 	}
 
-	type rankedSurvivor struct {
-		rowIdx int
-		rn     int64
-	}
-	surviving := 0
-	for i := range partList {
-		surviving += len(partList[i].items)
-	}
-	if surviving > 0 {
-		totalSlots := int64(len(newCols))
-		perRowBytes := int64(24) + totalSlots*valSlotBytes + int64(unsafe.Sizeof(rankedSurvivor{}))
-		if err := reserveMatrixBytes(budget, surviving, perRowBytes); err != nil {
-			return err
+	var survivors []rankedSurvivor
+	if !hasOrder {
+		survivors = unorderedSurvivors
+		if len(survivors) > 0 {
+			totalSlots := int64(len(newCols))
+			perRowBytes := int64(24) + totalSlots*valSlotBytes
+			if err := reserveMatrixBytes(budget, len(survivors), perRowBytes); err != nil {
+				return err
+			}
 		}
-	}
+	} else {
+		surviving := 0
+		for i := range partList {
+			surviving += len(partList[i].items)
+		}
+		if surviving > 0 {
+			totalSlots := int64(len(newCols))
+			perRowBytes := int64(24) + totalSlots*valSlotBytes + survivorBytes
+			if err := reserveMatrixBytes(budget, surviving, perRowBytes); err != nil {
+				return err
+			}
+		}
 
-	survivors := make([]rankedSurvivor, 0, surviving)
-	for i := range partList {
-		items := partList[i].items
-		if hasOrder && len(items) > 1 {
-			sort.Slice(items, func(a, b int) bool {
-				return compareRowNumberKeys(items[a].orderKeys, items[b].orderKeys, items[a].rowIdx, items[b].rowIdx, over.OrderBy) < 0
+		survivors = make([]rankedSurvivor, 0, surviving)
+		for i := range partList {
+			items := partList[i].items
+			if len(items) > 1 {
+				sort.Slice(items, func(a, b int) bool {
+					return compareRowNumberKeys(items[a].orderKeys, items[b].orderKeys, items[a].rowIdx, items[b].rowIdx, over.OrderBy) < 0
+				})
+			}
+			for pos, it := range items {
+				survivors = append(survivors, rankedSurvivor{rowIdx: it.rowIdx, rn: int64(pos + 1)})
+			}
+		}
+		// Restore ascending original row index order so outer ORDER BY tie-breaking
+		// matches evalWindows bit-for-bit.
+		if len(survivors) > 1 {
+			sort.Slice(survivors, func(a, b int) bool {
+				return survivors[a].rowIdx < survivors[b].rowIdx
 			})
 		}
-		for pos, it := range items {
-			survivors = append(survivors, rankedSurvivor{rowIdx: it.rowIdx, rn: int64(pos + 1)})
-		}
-	}
-	// Restore ascending original row index order so outer ORDER BY tie-breaking
-	// matches evalWindows bit-for-bit.
-	if len(survivors) > 1 {
-		sort.Slice(survivors, func(a, b int) bool {
-			return survivors[a].rowIdx < survivors[b].rowIdx
-		})
 	}
 	newRows := make([][]query.Value, len(survivors))
 	for i, sv := range survivors {

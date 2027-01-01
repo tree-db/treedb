@@ -2810,7 +2810,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 	} else if stmt.From.Subquery != nil {
 		var subHint *rowNumberTopKHint
 		if !zeroRowMode && stmt.Unnest == nil && stmt.Join == nil && len(stmt.ExtraJoins) == 0 && stmt.Where != nil {
-			if h, ok := matchSingleRowNumberSubquery(stmt.From.Subquery, stmt.Where, stmt.From.Alias, stmt.From.ColumnAliases, ec.params); ok {
+			if h, ok := matchSingleRowNumberSubquery(stmt.From.Subquery, stmt.Where, stmt.From.Alias, "", stmt.From.ColumnAliases, ec.params); ok {
 				subHint = h
 			}
 		}

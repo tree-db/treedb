@@ -1006,8 +1006,11 @@ func TestPairHashCountDistinctSpill_NoFallbackAfterGroupRowSinkDelivery(t *testi
 	if execErr == nil {
 		t.Fatal("expected error when float SUM overflows after GroupRowSink delivery, got nil")
 	}
-	if !errors.Is(execErr, collections.ErrColumnQueryPlanUnsupported) {
-		t.Fatalf("expected wrapped ErrColumnQueryPlanUnsupported, got %v", execErr)
+	if errors.Is(execErr, collections.ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("post-sink error must NOT wrap ErrColumnQueryPlanUnsupported (would trigger fallback): %v", execErr)
+	}
+	if !strings.Contains(execErr.Error(), "cannot fall back after GroupRowSink delivery") {
+		t.Fatalf("expected terminal post-sink error message, got %v", execErr)
 	}
 	dirsMu.Lock()
 	nDirs := len(*dirs)

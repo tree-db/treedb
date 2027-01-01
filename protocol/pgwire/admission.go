@@ -135,12 +135,13 @@ func (r *smallHostPressureReclaimer) readLiveHeapInuse() (int64, bool) {
 	return int64(sum), true
 }
 
-func (r *smallHostPressureReclaimer) tryReadLiveHeapInuse() (int64, bool) {
+func (r *smallHostPressureReclaimer) tryReadLiveHeapInuse() (int64, bool, bool) {
 	if r.liveHeapFn != nil {
-		return r.liveHeapFn()
+		v, ok := r.liveHeapFn()
+		return v, ok, false
 	}
 	if !r.liveSamplesMu.TryLock() {
-		return 0, false
+		return 0, false, true
 	}
 	metrics.Read(r.liveSamples[:])
 	ok := r.liveSamples[0].Value.Kind() == metrics.KindUint64 &&
@@ -154,12 +155,12 @@ func (r *smallHostPressureReclaimer) tryReadLiveHeapInuse() (int64, bool) {
 	}
 	r.liveSamplesMu.Unlock()
 	if !ok {
-		return 0, false
+		return 0, false, false
 	}
 	if sum > math.MaxInt64 {
 		sum = math.MaxInt64
 	}
-	return int64(sum), true
+	return int64(sum), true, false
 }
 
 func liveHeapBackpressureHighWater(limit int64) int64 {
@@ -193,7 +194,10 @@ func (r *smallHostPressureReclaimer) tryIsLiveHeapPressured() bool {
 	if limit <= 0 || limit == math.MaxInt64 {
 		return false
 	}
-	live, ok := r.tryReadLiveHeapInuse()
+	live, ok, busy := r.tryReadLiveHeapInuse()
+	if busy {
+		return true
+	}
 	if !ok {
 		return false
 	}

@@ -2441,7 +2441,7 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpillWithPriorScan(
 		if err := processPartition(spillStore, pi, 0); err != nil {
 			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 				if emitter.sinkRows > 0 {
-					return nil, true, fmt.Errorf("query: cannot fall back after GroupRowSink delivery (%d rows): %w", emitter.sinkRows, err)
+					return nil, true, fmt.Errorf("query: cannot fall back after GroupRowSink delivery (%d rows): %v", emitter.sinkRows, err)
 				}
 				return nil, false, nil
 			}

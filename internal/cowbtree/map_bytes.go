@@ -66,41 +66,39 @@ func searchStringBytesWithSkip[V any](n *mapNode[string, V], key []byte, skipHin
 		skip := 0
 		if skipHint > 0 && len(key) >= skipHint {
 			skip = skipHint
-		} else if hi >= minSearchPrefixSkipItems {
+		}
+		if hi >= minSearchPrefixSkipItems {
 			first := items[0].key
 			last := items[hi-1].key
-			if len(first) >= 8 && len(last) >= 8 {
-				fp0 := stringPrefix8At(first, 0)
-				if fp0 == stringPrefix8At(last, 0) {
-					kp0 := binary.BigEndian.Uint64(key[:8])
-					if kp0 < fp0 {
+			lcpLimit := len(first)
+			if len(last) < lcpLimit {
+				lcpLimit = len(last)
+			}
+			if len(first) == len(last) {
+				lcpLimit--
+			}
+			if maxSearchPrefixSkip < lcpLimit {
+				lcpLimit = maxSearchPrefixSkip
+			}
+			for skip+8 <= lcpLimit {
+				fp := stringPrefix8At(first, skip)
+				if fp != stringPrefix8At(last, skip) {
+					break
+				}
+				if len(key) < skip+8 {
+					if compareStringBytes(first, key) > 0 {
 						return 0, false
 					}
-					if kp0 > fp0 {
-						return hi, false
-					}
-					skip = 8
-					for skip < maxSearchPrefixSkip && skip+8 <= len(first) && skip+8 <= len(last) {
-						fp := stringPrefix8At(first, skip)
-						if fp != stringPrefix8At(last, skip) {
-							break
-						}
-						if len(key) < skip+8 {
-							if compareStringBytes(first, key) > 0 {
-								return 0, false
-							}
-							return hi, false
-						}
-						kp := binary.BigEndian.Uint64(key[skip : skip+8])
-						if kp < fp {
-							return 0, false
-						}
-						if kp > fp {
-							return hi, false
-						}
-						skip += 8
-					}
+					return hi, false
 				}
+				kp := binary.BigEndian.Uint64(key[skip : skip+8])
+				if kp < fp {
+					return 0, false
+				}
+				if kp > fp {
+					return hi, false
+				}
+				skip += 8
 			}
 		}
 		if skip > len(key)-8 {
@@ -113,33 +111,23 @@ func searchStringBytesWithSkip[V any](n *mapNode[string, V], key []byte, skipHin
 			for lo < hi {
 				mid := int(uint(lo+hi) >> 1)
 				s := items[mid].key
-				if len(s) == expectLen {
+				if len(s) >= expectLen {
 					sp := stringPrefix8At(s, skip)
 					if sp < kp {
 						lo = mid + 1
 					} else if sp > kp {
 						hi = mid
-					} else {
+					} else if len(s) == expectLen {
 						return mid, true
-					}
-					continue
-				}
-				if len(s) > expectLen {
-					sp := stringPrefix8At(s, skip)
-					if sp < kp {
-						lo = mid + 1
 					} else {
 						hi = mid
 					}
 					continue
 				}
-				c := compareStringBytes(s[skip:], rem)
-				if c < 0 {
+				if compareStringBytes(s[skip:], rem) < 0 {
 					lo = mid + 1
-				} else if c > 0 {
-					hi = mid
 				} else {
-					return mid, true
+					hi = mid
 				}
 			}
 			return lo, false
@@ -147,35 +135,69 @@ func searchStringBytesWithSkip[V any](n *mapNode[string, V], key []byte, skipHin
 		if len(rem) > 8 {
 			kp := binary.BigEndian.Uint64(rem[:8])
 			kTail := rem[8:]
+			expectLen := skip + 8
+			if len(kTail) == 8 {
+				kp2 := binary.BigEndian.Uint64(kTail)
+				expectLen2 := expectLen + 8
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					s := items[mid].key
+					if len(s) >= expectLen {
+						sp := stringPrefix8At(s, skip)
+						if sp < kp {
+							lo = mid + 1
+						} else if sp > kp {
+							hi = mid
+						} else if len(s) >= expectLen2 {
+							sp2 := stringPrefix8At(s, expectLen)
+							if sp2 < kp2 {
+								lo = mid + 1
+							} else if sp2 > kp2 {
+								hi = mid
+							} else if len(s) == expectLen2 {
+								return mid, true
+							} else {
+								hi = mid
+							}
+						} else if len(s) == expectLen || compareStringBytes(s[expectLen:], kTail) < 0 {
+							lo = mid + 1
+						} else {
+							hi = mid
+						}
+						continue
+					}
+					if compareStringBytes(s[skip:], rem) < 0 {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				return lo, false
+			}
 			for lo < hi {
 				mid := int(uint(lo+hi) >> 1)
 				s := items[mid].key
-				var c int
-				if len(s)-skip >= 8 {
+				if len(s) >= expectLen {
 					sp := stringPrefix8At(s, skip)
 					if sp < kp {
 						lo = mid + 1
-						continue
-					}
-					if sp > kp {
+					} else if sp > kp {
 						hi = mid
-						continue
-					}
-					if len(s)-skip == 8 {
-						if len(kTail) == 0 {
+					} else if len(s) == expectLen {
+						lo = mid + 1
+					} else {
+						c := compareStringBytes(s[expectLen:], kTail)
+						if c < 0 {
+							lo = mid + 1
+						} else if c > 0 {
+							hi = mid
+						} else {
 							return mid, true
 						}
-						lo = mid + 1
-						continue
 					}
-					if len(kTail) == 0 {
-						hi = mid
-						continue
-					}
-					c = compareStringBytes(s[skip+8:], kTail)
-				} else {
-					c = compareStringBytes(s[skip:], rem)
+					continue
 				}
+				c := compareStringBytes(s[skip:], rem)
 				if c < 0 {
 					lo = mid + 1
 				} else if c > 0 {
@@ -484,13 +506,30 @@ func GetEntryBytes[V any](tr *Map[string, V], key []byte) (string, V, bool) {
 		var zero V
 		return "", zero, false
 	}
+	skipHint := 0
 	for n := tr.root; n != nil; {
-		i, found := searchStringBytes(n, key)
+		i, found := searchStringBytesWithSkip(n, key, skipHint)
 		if found {
 			return n.items[i].key, n.items[i].value, true
 		}
 		if n.leaf() {
 			return "", tr.empty.value, false
+		}
+		if i > 0 && i < len(n.items) && skipHint+8 < len(key) {
+			a, b := n.items[i-1].key, n.items[i].key
+			lim := len(a)
+			if len(b) < lim {
+				lim = len(b)
+			}
+			if len(key)-1 < lim {
+				lim = len(key) - 1
+			}
+			if lim > maxSearchPrefixSkip {
+				lim = maxSearchPrefixSkip
+			}
+			for skipHint+8 <= lim && stringPrefix8At(a, skipHint) == stringPrefix8At(b, skipHint) {
+				skipHint += 8
+			}
 		}
 		n = (*n.children)[i]
 	}

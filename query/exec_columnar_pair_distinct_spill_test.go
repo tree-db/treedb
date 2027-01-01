@@ -892,3 +892,120 @@ func TestPairHashCountDistinctSpill_FloatNaNAndOverflowFallback(t *testing.T) {
 		t.Fatalf("expected overflow safe=false fallback, got safe=%v err=%v", safe, err)
 	}
 }
+
+func TestPairHashCountDistinctSpill_NoFallbackAfterGroupRowSinkDelivery(t *testing.T) {
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "K", "path": "K", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "V", "path": "V", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "F", "path": "F", "value_type": "double", "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal options: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cb1b1_sink_ovf", Options: colOpts}); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("cb1b1_sink_ovf")
+	if err != nil {
+		t.Fatalf("open collection: %v", err)
+	}
+
+	// Build 128 distinct safe keys (F=1.0) plus 1 overflowing key (K=999999,
+	// two rows each with maxSafeFloatPartSum so mergeSibRaw returns safe=false)
+	// across enough rows to guarantee Phase-2 processes at least one safe
+	// partition before the overflowing partition.
+	const safeKeys = 128
+	var ids, docs [][]byte
+	rowID := 0
+	for k := 0; k < safeKeys; k++ {
+		ids = append(ids, []byte(fmt.Sprintf("s-%06d", rowID)))
+		docs = append(docs, []byte(fmt.Sprintf(`{"K":%d,"V":%d,"F":1.0}`, k, rowID)))
+		rowID++
+	}
+	// Repeat safe rows so spill occurs under 32 KiB.
+	for rep := 0; rep < 30; rep++ {
+		for k := 0; k < safeKeys; k++ {
+			ids = append(ids, []byte(fmt.Sprintf("s-%06d", rowID)))
+			docs = append(docs, []byte(fmt.Sprintf(`{"K":%d,"V":%d,"F":1.0}`, k, rep)))
+			rowID++
+		}
+	}
+	for i := 0; i < 2; i++ {
+		ids = append(ids, []byte(fmt.Sprintf("o-%d", i)))
+		docs = append(docs, []byte(fmt.Sprintf(`{"K":999999,"V":%d,"F":%g}`, i, maxSafeFloatPartSum)))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{}); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	plan := QueryPlan{
+		CollectionName: "cb1b1_sink_ovf",
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "K", Expr: Field("K")}},
+			Aggs: []AggSpec{
+				{Name: "d", Op: AggCountDistinct, Expr: Field("V")},
+				{Name: "fs", Op: AggSum, Expr: Field("F")},
+			},
+		},
+	}
+
+	var delivered atomic.Int64
+	seen := make(map[int64]int)
+	var seenMu sync.Mutex
+	_, _, _ = cb1b1InstallSpillHooks(t)
+	cp, err := Compile(col, mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        2,
+		MaxMemoryBytes: 32 << 10,
+		GroupRowSink: func(r Row) error {
+			delivered.Add(1)
+			seenMu.Lock()
+			seen[r.Values[0].I64]++
+			seenMu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	_, execErr := cp.Execute(ctx)
+	if execErr == nil {
+		t.Fatal("expected error when float SUM overflows after GroupRowSink delivery, got nil")
+	}
+	if !errors.Is(execErr, collections.ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("expected wrapped ErrColumnQueryPlanUnsupported, got %v", execErr)
+	}
+	if delivered.Load() == 0 {
+		t.Fatal("expected at least one safe row delivered before overflow partition")
+	}
+	seenMu.Lock()
+	for k, cnt := range seen {
+		if cnt != 1 {
+			seenMu.Unlock()
+			t.Fatalf("duplicate GroupRowSink delivery for key %d: count=%d", k, cnt)
+		}
+	}
+	seenMu.Unlock()
+}

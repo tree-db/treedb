@@ -421,6 +421,11 @@ func (g *queryAdmissionGate) tryAcquire(ctx context.Context) (func(), error, boo
 				return nil, err, false
 			}
 		}
+		if len(g.sem) > 1 && g.pressureReclaimer != nil && g.pressureReclaimer.isLiveHeapPressured() {
+			<-g.sem
+			g.notifyPressureChange()
+			return nil, nil, false
+		}
 		return g.makeRelease(), nil, true
 	default:
 		return nil, nil, false
@@ -484,6 +489,11 @@ func (g *queryAdmissionGate) acquireBlocking(ctx context.Context) (func(), error
 					g.notifyPressureChange()
 					return nil, err
 				}
+			}
+			if len(g.sem) > 1 && g.pressureReclaimer != nil && g.pressureReclaimer.isLiveHeapPressured() {
+				<-g.sem
+				g.notifyPressureChange()
+				continue
 			}
 			return g.makeRelease(), nil
 		case <-done:

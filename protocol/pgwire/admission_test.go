@@ -2047,4 +2047,60 @@ func TestPGWire_AdmissionControl_LiveHeapBackpressureAndReclaim(t *testing.T) {
 	if got, ok := realReclaimer.readLiveHeapInuse(); !ok || got <= 0 {
 		t.Fatalf("real readLiveHeapInuse failed: got=%d ok=%v", got, ok)
 	}
+
+	// 7. Request that queued on a full semaphore while heap was LOW must recheck
+	// live-heap pressure after waking on a freed permit (when another query stays active).
+	g2 := newQueryAdmissionGate(2)
+	var lh2 atomic.Int64
+	var used2 atomic.Int64
+	var rec2 atomic.Int32
+	g2.pressureReclaimer.memLimitFn = func() int64 { return limit }
+	g2.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return used2.Load(), true }
+	g2.pressureReclaimer.heapIdleFn = func() (int64, bool) { return 0, true }
+	g2.pressureReclaimer.liveHeapFn = func() (int64, bool) { return lh2.Load(), true }
+	g2.pressureReclaimer.minInterval = 0
+	g2.pressureReclaimer.reclaimFn = func() { rec2.Add(1) }
+
+	lh2.Store((limit / 100) * 40)
+	used2.Store((limit / 100) * 40)
+	s1, err1, ok1 := g2.tryAcquire(context.Background())
+	s2, err2, ok2 := g2.tryAcquire(context.Background())
+	if err1 != nil || !ok1 || err2 != nil || !ok2 {
+		t.Fatalf("expected both permits acquired under low heap: ok1=%v ok2=%v err1=%v err2=%v", ok1, ok2, err1, err2)
+	}
+	w3Done := make(chan func(), 1)
+	go func() {
+		r, wErr := g2.acquireBlocking(context.Background())
+		if wErr != nil {
+			t.Errorf("waiter acquireBlocking unexpected error: %v", wErr)
+			return
+		}
+		w3Done <- r
+	}()
+	// Give waiter a moment to enter the full-semaphore wait while heap is still low.
+	time.Sleep(15 * time.Millisecond)
+	// Raise heap above 80%, then release s1 while s2 remains active.
+	lh2.Store((limit / 100) * 85)
+	used2.Store((limit / 100) * 85)
+	s1()
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case <-w3Done:
+		t.Fatal("waiter bypassed live-heap pressure recheck after permit release while s2 stayed active")
+	default:
+	}
+	if rec2.Load() == 0 {
+		t.Fatal("expected waiter to trigger pressure reclaim after rechecking live heap")
+	}
+	// Release s2 (or drop heap) -> waiter must unblock cleanly.
+	lh2.Store((limit / 100) * 40)
+	used2.Store((limit / 100) * 40)
+	g2.notifyPressureChange()
+	select {
+	case s3 := <-w3Done:
+		s3()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter to proceed after heap dropped")
+	}
+	s2()
 }

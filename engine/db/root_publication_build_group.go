@@ -236,9 +236,31 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 		if hook := db.testBuildGroupAfterRuntimeCaptureHook; hook != nil {
 			hook()
 		}
-		builder, err := coordinator.AcquireBuilder(context.Background())
+
+		admission := func() error {
+			if lease == nil {
+				return db.checkWriteAdmissionLocked()
+			}
+			db.waitForVacuumCutoverWriteLocked()
+			if err := lease.ValidateDBV1(db); err != nil {
+				return err
+			}
+			return db.publicationPoisonedError()
+		}
+		// Use non-blocking builder admission under writeMu so we neither hold a
+		// BuilderToken across writeMu.Lock() nor hold writeMu while waiting on
+		// preparation or a growth-limited seal.
+		_, builder, err := db.acquireWriteMuAndRootPublicationBuilderV1(
+			context.Background(), true, admission, runtime,
+		)
+		if errors.Is(err, errRootPublicationRuntimeChanged) {
+			if db.closing.Load() {
+				return nil, ErrClosed
+			}
+			continue
+		}
 		if err != nil {
-			if err == rootpublication.ErrClosed && !db.closing.Load() {
+			if errors.Is(err, rootpublication.ErrClosed) && !db.closing.Load() {
 				db.mu.RLock()
 				displaced := db.rootPublication != nil && db.rootPublication != runtime
 				db.mu.RUnlock()
@@ -250,32 +272,6 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 				}
 			}
 			return nil, publicRootPublicationErrorV1(err)
-		}
-
-		db.publishPrepareMu.WaitWhileWriterWaiting()
-		db.writeMu.Lock()
-		var admissionErr error
-		if lease == nil {
-			admissionErr = db.checkWriteAdmissionLocked()
-		} else {
-			db.waitForVacuumCutoverWriteLocked()
-			admissionErr = lease.ValidateDBV1(db)
-			if admissionErr == nil {
-				admissionErr = db.publicationPoisonedError()
-			}
-		}
-		if err := admissionErr; err != nil {
-			db.writeMu.Unlock()
-			builder.Release()
-			return nil, err
-		}
-		if db.rootPublication != runtime {
-			db.writeMu.Unlock()
-			builder.Release()
-			if db.closing.Load() {
-				return nil, ErrClosed
-			}
-			continue
 		}
 		group.coordinator = coordinator
 		group.builder = builder

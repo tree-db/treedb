@@ -228,14 +228,6 @@ func (db *DB) drainAllTwigDeltasLocked(ctx context.Context) (retErr error) {
 		return ErrClosed
 	}
 
-	rootRuntime, builder, err := db.acquireRootPublicationBuilderForRuntimeV1()
-	if err != nil {
-		return err
-	}
-	if builder != nil {
-		defer builder.Release()
-	}
-
 	durablePublishLocked := false
 	releaseDurablePublish := func() {
 		if durablePublishLocked {
@@ -245,28 +237,20 @@ func (db *DB) drainAllTwigDeltasLocked(ctx context.Context) (retErr error) {
 	}
 	defer releaseDurablePublish()
 
-	db.publishPrepareMu.WaitWhileWriterWaiting()
-	db.writeMu.Lock()
+	_, builder, err := db.acquireWriteMuAndRootPublicationBuilderV1(
+		ctx, true, db.checkWriteAdmissionLocked, nil,
+	)
+	if err != nil {
+		return err
+	}
 	rootLocksReleased := false
 	defer func() {
 		if !rootLocksReleased {
 			db.writeMu.Unlock()
 		}
 	}()
-	if err := db.checkWriteAdmissionLocked(); err != nil {
-		return err
-	}
-	if db.rootPublication != rootRuntime {
-		if builder != nil {
-			builder.Release()
-		}
-		rootRuntime, builder, err = db.acquireRootPublicationBuilderForRuntimeV1()
-		if err != nil {
-			return err
-		}
-		if builder != nil {
-			defer builder.Release()
-		}
+	if builder != nil {
+		defer builder.Release()
 	}
 
 	db.durablePublishMu.Lock()

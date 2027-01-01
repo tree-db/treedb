@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -690,13 +691,6 @@ func (b *Batch) writeSerialized(sync bool, intent *commandWALBatchIntent, maxEnt
 func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent, maxEntryRevision page.EntryRevision, conditional *ConditionalTxn) error {
 	touchedValueLogSegments := b.batch.TouchedValueLogSegments()
 	rawSpanPlan := b.rawSpanNativeBatchPlan()
-	rootRuntime, builder, err := b.db.acquireRootPublicationBuilderForRuntimeV1()
-	if err != nil {
-		return err
-	}
-	if builder != nil {
-		defer func() { builder.Release() }()
-	}
 
 	durablePublishLocked := false
 	releaseDurablePublish := func() {
@@ -707,24 +701,21 @@ func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent,
 	}
 	defer releaseDurablePublish()
 	commitWaitStart := time.Now()
-	b.db.publishPrepareMu.WaitWhileWriterWaiting()
-	b.db.writeMu.Lock()
+	_, builder, err := b.db.acquireWriteMuAndRootPublicationBuilderV1(
+		context.Background(), true, b.db.checkWriteAdmissionLocked, nil,
+	)
 	b.db.observeFlushApplyCommitWait(time.Since(commitWaitStart))
+	if err != nil {
+		return err
+	}
 	rootLocksReleased := false
 	defer func() {
 		if !rootLocksReleased {
 			b.db.writeMu.Unlock()
 		}
 	}()
-	if err := b.db.checkWriteAdmissionLocked(); err != nil {
-		return err
-	}
-	if b.db.rootPublication != rootRuntime {
-		builder.Release()
-		rootRuntime, builder, err = b.db.acquireRootPublicationBuilderForRuntimeV1()
-		if err != nil {
-			return err
-		}
+	if builder != nil {
+		defer func() { builder.Release() }()
 	}
 	// Serialized fallback must join durable publication before it snapshots its
 	// base generation. A preceding publisher may have released writeMu while it

@@ -779,6 +779,7 @@ type DB struct {
 	testDurableRootCandidatePreparedHook           func()
 	testAfterDurableRootVisibleInstallHook         func()
 	testBuildGroupAfterRuntimeCaptureHook          func()
+	testBeforeWriteMuLockHook                      func()
 	testBeforeAcceptedRootPublicationWaitHook      func(rootpublication.PhysicalSealReceipt)
 	testRootPublicationDependencyBytes             atomic.Uint64
 	testScanCandidateExternalReferencesHook        func()

@@ -51,6 +51,51 @@ type builderLease struct {
 	released    bool
 }
 
+func (c *Coordinator) builderWaitNeededLocked() bool {
+	// At an idle builder boundary, let a scheduled publication capture
+	// a growing prefix before a new write extends it again. A durability
+	// waiter can replace the wake reason without removing the growth.
+	// New builders can still overlap the durable I/O after Prepare.
+	growthPreparePending := false
+	if c.publishNow && c.activeBuilders == 0 &&
+		!c.startupSynchronous && !c.publishing && c.activeDispatch == 0 &&
+		c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8) {
+		_, growthPreparePending = c.publisher.(PublisherPreparer)
+	}
+	// Keep a bounded successor batch available during I/O. The active
+	// seal already owns part of the pending growth. Hold new builders
+	// only when the uncaptured tail also exceeds its own allowance.
+	awaitGrowthSeal := false
+	if active := c.activeAttempt.candidate; active != nil &&
+		c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2) {
+		pages := c.pending[len(c.pending)-1].candidate.totalPages
+		awaitGrowthSeal = pages > active.totalPages &&
+			pages-active.totalPages > max(c.softPendingPageGrowth, c.durableLivePages/8)
+	}
+	return c.preparing || growthPreparePending || awaitGrowthSeal
+}
+
+// TryAcquireBuilder attempts to acquire a builder token without blocking.
+// If admission must wait for preparation or a growth-limited seal, it returns
+// (nil, changed, nil) so callers holding external locks (such as writeMu) can
+// release them while waiting on changed instead of blocking Publish callbacks.
+func (c *Coordinator) TryAcquireBuilder() (*BuilderToken, <-chan struct{}, error) {
+	c.mu.Lock()
+	if err := c.terminalErrorLocked(); err != nil {
+		c.mu.Unlock()
+		return nil, nil, err
+	}
+	if !c.builderWaitNeededLocked() {
+		c.activeBuilders++
+		lease := &builderLease{coordinator: c, refs: 1}
+		c.mu.Unlock()
+		return &BuilderToken{handle: &builderHandle{lease: lease}}, nil, nil
+	}
+	changed := c.changed
+	c.mu.Unlock()
+	return nil, changed, nil
+}
+
 func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error) {
 	for {
 		c.mu.Lock()
@@ -62,27 +107,7 @@ func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error)
 			c.mu.Unlock()
 			return nil, err
 		}
-		// At an idle builder boundary, let a scheduled publication capture
-		// a growing prefix before a new write extends it again. A durability
-		// waiter can replace the wake reason without removing the growth.
-		// New builders can still overlap the durable I/O after Prepare.
-		growthPreparePending := false
-		if c.publishNow && c.activeBuilders == 0 &&
-			!c.startupSynchronous && !c.publishing && c.activeDispatch == 0 &&
-			c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8) {
-			_, growthPreparePending = c.publisher.(PublisherPreparer)
-		}
-		// Keep a bounded successor batch available during I/O. The active
-		// seal already owns part of the pending growth. Hold new builders
-		// only when the uncaptured tail also exceeds its own allowance.
-		awaitGrowthSeal := false
-		if active := c.activeAttempt.candidate; active != nil &&
-			c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2) {
-			pages := c.pending[len(c.pending)-1].candidate.totalPages
-			awaitGrowthSeal = pages > active.totalPages &&
-				pages-active.totalPages > max(c.softPendingPageGrowth, c.durableLivePages/8)
-		}
-		if !c.preparing && !growthPreparePending && !awaitGrowthSeal {
+		if !c.builderWaitNeededLocked() {
 			c.activeBuilders++
 			lease := &builderLease{coordinator: c, refs: 1}
 			c.mu.Unlock()

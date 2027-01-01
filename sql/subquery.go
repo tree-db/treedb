@@ -2376,13 +2376,15 @@ type existsCmpEntry struct {
 }
 
 type resolvedExistsExpr struct {
-	OuterExprs    []Expr
-	Int64Domain   *ordinalset.Int64DomainSet
-	KeySet        map[uint64][][]query.Value
-	CmpOps        []query.BinaryOp
-	CmpOuterExprs []Expr
-	CmpEntries    map[uint64][]existsCmpEntry
-	Negated       bool
+	OuterExprs       []Expr
+	EqTrimFixedChar  []bool
+	Int64Domain      *ordinalset.Int64DomainSet
+	KeySet           map[uint64][][]query.Value
+	CmpOps           []query.BinaryOp
+	CmpOuterExprs    []Expr
+	CmpTrimFixedChar []bool
+	CmpEntries       map[uint64][]existsCmpEntry
+	Negated          bool
 }
 
 func (*resolvedExistsExpr) exprNode() {}
@@ -4896,6 +4898,11 @@ func exprReferencesIDOrDoc(e Expr) bool {
 				return true
 			}
 		}
+		for _, oe := range n.CmpOuterExprs {
+			if exprReferencesIDOrDoc(oe) {
+				return true
+			}
+		}
 		return false
 	case *resolvedScalarAggSubqueryExpr:
 		for _, oe := range n.OuterExprs {
@@ -5354,6 +5361,9 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			walkExpr(n.Child, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *resolvedExistsExpr:
 			for _, oe := range n.OuterExprs {
+				walkExpr(oe, allowAlias, isSubquery, subAliases, subInnerCols)
+			}
+			for _, oe := range n.CmpOuterExprs {
 				walkExpr(oe, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
 		case *resolvedScalarAggSubqueryExpr:
@@ -8855,6 +8865,11 @@ func containsNonWindowAggregate(e Expr) bool {
 		return containsNonWindowAggregate(n.Child)
 	case *resolvedExistsExpr:
 		for _, oe := range n.OuterExprs {
+			if containsNonWindowAggregate(oe) {
+				return true
+			}
+		}
+		for _, oe := range n.CmpOuterExprs {
 			if containsNonWindowAggregate(oe) {
 				return true
 			}

@@ -4316,6 +4316,76 @@ func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 				b.WriteByte(',')
 			}
 			b.WriteString(exprCanonicalKeyWith(oe, normIdent))
+			if i < len(n.EqTrimFixedChar) && n.EqTrimFixedChar[i] {
+				b.WriteString(":fc")
+			}
+		}
+		if len(n.CmpOps) > 0 {
+			b.WriteString(";cmp:")
+			for i, op := range n.CmpOps {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				fmt.Fprintf(&b, "%d", op)
+				if i < len(n.CmpTrimFixedChar) && n.CmpTrimFixedChar[i] {
+					b.WriteString(":fc")
+				}
+			}
+			b.WriteByte('(')
+			for i, oe := range n.CmpOuterExprs {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(exprCanonicalKeyWith(oe, normIdent))
+			}
+			b.WriteString("):[")
+			var cmpKeys []string
+			for _, bucket := range n.CmpEntries {
+				for _, entry := range bucket {
+					var eb strings.Builder
+					for i, kv := range entry.key {
+						if i > 0 {
+							eb.WriteByte('|')
+						}
+						eb.WriteString(canonicalQueryValueKey(kv))
+					}
+					eb.WriteString("=>")
+					if len(entry.tuples) == 0 && len(n.CmpOps) == 1 {
+						eb.WriteString(canonicalQueryValueKey(entry.minVal))
+						eb.WriteByte('/')
+						eb.WriteString(canonicalQueryValueKey(entry.maxVal))
+					} else {
+						tks := make([]string, len(entry.tuples))
+						for ti, ct := range entry.tuples {
+							var tb strings.Builder
+							for j, cv := range ct {
+								if j > 0 {
+									tb.WriteByte('|')
+								}
+								tb.WriteString(canonicalQueryValueKey(cv))
+							}
+							tks[ti] = tb.String()
+						}
+						sort.Strings(tks)
+						for ti, tk := range tks {
+							if ti > 0 {
+								eb.WriteByte(';')
+							}
+							eb.WriteString(tk)
+						}
+					}
+					cmpKeys = append(cmpKeys, eb.String())
+				}
+			}
+			sort.Strings(cmpKeys)
+			for i, ck := range cmpKeys {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(ck)
+			}
+			b.WriteString("])")
+			return b.String()
 		}
 		b.WriteString(":[")
 		for i, tk := range tupleKeys {

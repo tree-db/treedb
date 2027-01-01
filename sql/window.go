@@ -160,6 +160,9 @@ func (p *windowEvalPlan) reserveExprIdents(e Expr) {
 		for _, oe := range n.OuterExprs {
 			p.reserveExprIdents(oe)
 		}
+		for _, oe := range n.CmpOuterExprs {
+			p.reserveExprIdents(oe)
+		}
 	case *resolvedScalarAggSubqueryExpr:
 		for _, oe := range n.OuterExprs {
 			p.reserveExprIdents(oe)

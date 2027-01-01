@@ -1,8 +1,28 @@
 package sql
 
 import (
+	"fmt"
+	"strings"
+
 	"treedb.dev/query"
 )
+
+const maxFlattenClonedASTNodes = 4096
+
+type flattenCloneBudget struct {
+	remaining int
+}
+
+func (b *flattenCloneBudget) take() bool {
+	if b == nil {
+		return true
+	}
+	if b.remaining <= 0 {
+		return false
+	}
+	b.remaining--
+	return true
+}
 
 // flattenSelectDerivedTables returns a copy-on-write rewritten *SelectStmt with
 // provably equivalent single-table derived tables flattened into their parent
@@ -12,6 +32,11 @@ import (
 // It never mutates the input AST (parsed ASTs may be cached/shared across
 // executions). Only call this when evaluating at top-level (outer == nil).
 func flattenSelectDerivedTables(stmt *SelectStmt) *SelectStmt {
+	budget := &flattenCloneBudget{remaining: maxFlattenClonedASTNodes}
+	return flattenSelectDerivedTablesWithBudget(stmt, budget)
+}
+
+func flattenSelectDerivedTablesWithBudget(stmt *SelectStmt, budget *flattenCloneBudget) *SelectStmt {
 	if stmt == nil || stmt.recursive != nil || stmt.Values != nil {
 		return stmt
 	}
@@ -33,7 +58,7 @@ func flattenSelectDerivedTables(stmt *SelectStmt) *SelectStmt {
 			if cte == nil || cte.Query == nil {
 				continue
 			}
-			flatQ := flattenSelectDerivedTables(cte.Query)
+			flatQ := flattenSelectDerivedTablesWithBudget(cte.Query, budget)
 			if flatQ != cte.Query {
 				if newWith == nil {
 					newWith = make([]*CTEDef, len(stmt.With))
@@ -64,7 +89,7 @@ func flattenSelectDerivedTables(stmt *SelectStmt) *SelectStmt {
 		cur = out
 	}
 	if cur.From.Subquery != nil {
-		flatSub := flattenSelectDerivedTables(cur.From.Subquery)
+		flatSub := flattenSelectDerivedTablesWithBudget(cur.From.Subquery, budget)
 		if flatSub != cur.From.Subquery {
 			ensureCopy().From.Subquery = flatSub
 			cur = out
@@ -74,7 +99,7 @@ func flattenSelectDerivedTables(stmt *SelectStmt) *SelectStmt {
 	// 3. Recursively flatten JOIN subqueries internally (without pulling them
 	// into the outer join).
 	if cur.Join != nil && cur.Join.Subquery != nil {
-		flatJ := flattenSelectDerivedTables(cur.Join.Subquery)
+		flatJ := flattenSelectDerivedTablesWithBudget(cur.Join.Subquery, budget)
 		if flatJ != cur.Join.Subquery {
 			jCopy := *cur.Join
 			jCopy.Subquery = flatJ
@@ -88,7 +113,7 @@ func flattenSelectDerivedTables(stmt *SelectStmt) *SelectStmt {
 			if ej == nil || ej.Subquery == nil {
 				continue
 			}
-			flatEJ := flattenSelectDerivedTables(ej.Subquery)
+			flatEJ := flattenSelectDerivedTablesWithBudget(ej.Subquery, budget)
 			if flatEJ != ej.Subquery {
 				if newExtra == nil {
 					newExtra = make([]*JoinClause, len(cur.ExtraJoins))
@@ -106,7 +131,7 @@ func flattenSelectDerivedTables(stmt *SelectStmt) *SelectStmt {
 	}
 
 	// 4. Attempt to flatten cur.From.Subquery into cur itself.
-	if flat := tryFlattenSingleTableDerived(cur); flat != nil {
+	if flat := tryFlattenSingleTableDerivedWithBudget(cur, budget); flat != nil {
 		return flat
 	}
 	if out != nil {
@@ -122,6 +147,10 @@ func flattenSelectDerivedTables(stmt *SelectStmt) *SelectStmt {
 // into a single SELECT over <base>. Returns nil if any soundness guard declines
 // flattening.
 func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
+	return tryFlattenSingleTableDerivedWithBudget(outer, &flattenCloneBudget{remaining: maxFlattenClonedASTNodes})
+}
+
+func tryFlattenSingleTableDerivedWithBudget(outer *SelectStmt, budget *flattenCloneBudget) *SelectStmt {
 	if outer == nil || outer.setOp != nil || outer.recursive != nil || outer.Values != nil {
 		return nil
 	}
@@ -227,8 +256,8 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 	for i, item := range outer.Select {
 		if item.Alias != "" {
 			outerOutName[i] = item.Alias
-		} else if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
-			outerOutName[i] = id.Parts[len(id.Parts)-1]
+		} else {
+			outerOutName[i] = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
 		}
 		if outerOutName[i] != "" {
 			outerNameCount[outerOutName[i]]++
@@ -239,10 +268,22 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 	}
 
 	// Substitute derived-table column references simultaneously (never
-	// recursively into replacement expressions).
+	// recursively into replacement expressions). Save remaining budget so a
+	// rejected rewrite does not consume the budget of outer levels.
+	savedBudget := 0
+	if budget != nil {
+		savedBudget = budget.remaining
+	}
+	restoreBudget := func() {
+		if budget != nil {
+			budget.remaining = savedBudget
+		}
+	}
 	subst := &derivedSubst{
 		derivedAlias: derivedAlias,
 		innerMap:     innerMap,
+		usedCols:     make(map[string]bool, len(innerMap)),
+		budget:       budget,
 		ok:           true,
 	}
 
@@ -251,16 +292,19 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 	for i, item := range outer.Select {
 		newExpr := subst.expr(item.Expr)
 		if !subst.ok {
+			restoreBudget()
 			return nil
 		}
 		newAlias := item.Alias
 		if newAlias == "" {
-			if origID, ok := item.Expr.(*IdentExpr); ok && len(origID.Parts) > 0 {
-				origName := origID.Parts[len(origID.Parts)-1]
-				newID, isIdent := newExpr.(*IdentExpr)
-				if !isIdent || len(newID.Parts) == 0 || newID.Parts[len(newID.Parts)-1] != origName {
-					newAlias = origName
+			origName := defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
+			newName := defaultExprName(newExpr, fmt.Sprintf("col%d", i))
+			if newName != origName {
+				if strings.ContainsRune(origName, '.') && (len(outer.GroupBy) > 0 || outer.Having != nil) {
+					restoreBudget()
+					return nil
 				}
+				newAlias = origName
 			}
 		}
 		if !outerHasAgg && containsNonWindowAggregate(newExpr) {
@@ -271,11 +315,9 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 
 	var newWhere Expr
 	if outer.Where != nil {
-		subst.trackRisk = inner.Where != nil
-		subst.hasEvalRisk = false
 		newWhere = subst.expr(outer.Where)
-		subst.trackRisk = false
-		if !subst.ok || (inner.Where != nil && subst.hasEvalRisk) {
+		if !subst.ok || (inner.Where != nil && exprHasEvalRiskForFilterReorder(newWhere)) {
+			restoreBudget()
 			return nil
 		}
 	}
@@ -294,10 +336,17 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 					continue
 				}
 			}
-			newGroupBy[i] = subst.expr(ge)
+			ne := subst.expr(ge)
 			if !subst.ok {
+				restoreBudget()
 				return nil
 			}
+			// Never let a substituted bare integer literal be reinterpreted as a positional ordinal.
+			if lit, ok := ne.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+				restoreBudget()
+				return nil
+			}
+			newGroupBy[i] = ne
 		}
 	}
 
@@ -305,6 +354,7 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 	if outer.Having != nil {
 		newHaving = subst.expr(outer.Having)
 		if !subst.ok {
+			restoreBudget()
 			return nil
 		}
 	}
@@ -323,7 +373,23 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 			}
 			ne := subst.expr(ob.Expr)
 			if !subst.ok {
+				restoreBudget()
 				return nil
+			}
+			// Never let a substituted bare integer literal be reinterpreted as a positional ordinal.
+			if lit, ok := ne.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+				restoreBudget()
+				return nil
+			}
+			// Never let a substituted ORDER BY column become a bare identifier
+			// that collides (case-insensitively) with an outer SELECT alias.
+			if id, ok := ne.(*IdentExpr); ok && len(id.Parts) == 1 {
+				for _, selItem := range newSelect {
+					if selItem.Alias != "" && strings.EqualFold(selItem.Alias, id.Parts[0]) {
+						restoreBudget()
+						return nil
+					}
+				}
 			}
 			if !outerHasAgg && containsNonWindowAggregate(ne) {
 				outerHasAgg = true
@@ -334,6 +400,18 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 				NullsLast:     ob.NullsLast,
 				HasNullsOrder: ob.HasNullsOrder,
 			}
+		}
+	}
+
+	// Do not drop unused inner derived projections that can fail during
+	// compilation or execution (e.g. CAST('not-a-uuid' AS UUID), division, funcs).
+	for name, innerExpr := range innerMap {
+		if subst.usedCols[name] {
+			continue
+		}
+		if !flattenExprIsProvablyNonFallible(innerExpr) {
+			restoreBudget()
+			return nil
 		}
 	}
 
@@ -363,15 +441,18 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 			}
 			for _, item := range newSelect {
 				if !checkNoCollision(item.Expr) {
+					restoreBudget()
 					return nil
 				}
 			}
 			for _, ge := range newGroupBy {
 				if !checkNoCollision(ge) {
+					restoreBudget()
 					return nil
 				}
 			}
 			if !checkNoCollision(newHaving) {
+				restoreBudget()
 				return nil
 			}
 			for _, ob := range newOrderBy {
@@ -379,6 +460,7 @@ func tryFlattenSingleTableDerived(outer *SelectStmt) *SelectStmt {
 					continue
 				}
 				if !checkNoCollision(ob.Expr) {
+					restoreBudget()
 					return nil
 				}
 			}
@@ -644,15 +726,14 @@ func exprHasEvalRiskForFilterReorder(e Expr) bool {
 			}
 		}
 		return false
+	case *IdentExpr, *LiteralExpr, *ParamExpr:
+		return false
 	case *FuncExpr:
-		for _, a := range n.Args {
-			if exprHasEvalRiskForFilterReorder(a) {
-				return true
-			}
-		}
-		return false
+		// Fail closed on functions (e.g. MOD, SQRT, LOG, TO_DATE) that may error
+		// on rows filtered out by inner.Where.
+		return true
 	default:
-		return false
+		return true
 	}
 }
 
@@ -752,12 +833,33 @@ func exprHasUnsafeBaseColRef(e Expr, isSafeRef func(string) bool) bool {
 	}
 }
 
+// flattenExprIsProvablyNonFallible reports whether an unused inner derived
+// projection can safely be dropped without skipping compile-time or runtime
+// validation errors (e.g. CAST('not-a-uuid' AS UUID), division, functions,
+// or non-total comparisons such as uuid_col = 'invalid').
+func flattenExprIsProvablyNonFallible(e Expr) bool {
+	if e == nil {
+		return true
+	}
+	switch n := e.(type) {
+	case *IdentExpr, *LiteralExpr, *ParamExpr:
+		return true
+	case *UnaryExpr:
+		if n.Op == query.OpIsNull || n.Op == query.OpIsNotNull {
+			return flattenExprIsProvablyNonFallible(n.Child)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 type derivedSubst struct {
 	derivedAlias string
 	innerMap     map[string]Expr
+	usedCols     map[string]bool
+	budget       *flattenCloneBudget
 	ok           bool
-	trackRisk    bool
-	hasEvalRisk  bool
 }
 
 func (s *derivedSubst) expr(e Expr) Expr {
@@ -785,10 +887,13 @@ func (s *derivedSubst) expr(e Expr) Expr {
 			s.ok = false
 			return nil
 		}
-		if s.trackRisk && exprHasEvalRiskForFilterReorder(repl) {
-			s.hasEvalRisk = true
+		s.usedCols[col] = true
+		cloned, ok := cloneASTExprWithBudget(repl, s.budget)
+		if !ok {
+			s.ok = false
+			return nil
 		}
-		return cloneASTExpr(repl)
+		return cloned
 	case *LiteralExpr, *ParamExpr:
 		return e
 	case *BinaryExpr:
@@ -1082,9 +1187,12 @@ func (s *derivedSubst) expr(e Expr) Expr {
 	}
 }
 
-func cloneASTExpr(e Expr) Expr {
+func cloneASTExprWithBudget(e Expr, budget *flattenCloneBudget) (Expr, bool) {
 	if e == nil {
-		return nil
+		return nil, true
+	}
+	if !budget.take() {
+		return nil, false
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
@@ -1093,54 +1201,138 @@ func cloneASTExpr(e Expr) Expr {
 		if len(n.quotedParts) > 0 {
 			cp.quotedParts = append([]bool(nil), n.quotedParts...)
 		}
-		return &cp
+		return &cp, true
 	case *LiteralExpr, *ParamExpr:
-		return e
+		return e, true
 	case *BinaryExpr:
-		return &BinaryExpr{Op: n.Op, Left: cloneASTExpr(n.Left), Right: cloneASTExpr(n.Right)}
+		l, ok := cloneASTExprWithBudget(n.Left, budget)
+		if !ok {
+			return nil, false
+		}
+		r, ok := cloneASTExprWithBudget(n.Right, budget)
+		if !ok {
+			return nil, false
+		}
+		return &BinaryExpr{Op: n.Op, Left: l, Right: r}, true
 	case *UnaryExpr:
-		return &UnaryExpr{Op: n.Op, Child: cloneASTExpr(n.Child)}
+		ch, ok := cloneASTExprWithBudget(n.Child, budget)
+		if !ok {
+			return nil, false
+		}
+		return &UnaryExpr{Op: n.Op, Child: ch}, true
 	case *CastExpr:
-		return &CastExpr{Expr: cloneASTExpr(n.Expr), TargetType: n.TargetType}
+		ch, ok := cloneASTExprWithBudget(n.Expr, budget)
+		if !ok {
+			return nil, false
+		}
+		return &CastExpr{Expr: ch, TargetType: n.TargetType}, true
 	case *InExpr:
+		ch, ok := cloneASTExprWithBudget(n.Child, budget)
+		if !ok {
+			return nil, false
+		}
 		list := make([]Expr, len(n.List))
 		for i, it := range n.List {
-			list[i] = cloneASTExpr(it)
+			ri, ok := cloneASTExprWithBudget(it, budget)
+			if !ok {
+				return nil, false
+			}
+			list[i] = ri
 		}
-		return &InExpr{Child: cloneASTExpr(n.Child), List: list, Negated: n.Negated}
+		return &InExpr{Child: ch, List: list, Negated: n.Negated}, true
 	case *BetweenExpr:
-		return &BetweenExpr{Child: cloneASTExpr(n.Child), Low: cloneASTExpr(n.Low), High: cloneASTExpr(n.High), Negated: n.Negated}
+		ch, ok := cloneASTExprWithBudget(n.Child, budget)
+		if !ok {
+			return nil, false
+		}
+		lo, ok := cloneASTExprWithBudget(n.Low, budget)
+		if !ok {
+			return nil, false
+		}
+		hi, ok := cloneASTExprWithBudget(n.High, budget)
+		if !ok {
+			return nil, false
+		}
+		return &BetweenExpr{Child: ch, Low: lo, High: hi, Negated: n.Negated}, true
 	case *LikeExpr:
-		return &LikeExpr{Child: cloneASTExpr(n.Child), Pattern: cloneASTExpr(n.Pattern), CaseInsensitive: n.CaseInsensitive, Negated: n.Negated}
+		ch, ok := cloneASTExprWithBudget(n.Child, budget)
+		if !ok {
+			return nil, false
+		}
+		pat, ok := cloneASTExprWithBudget(n.Pattern, budget)
+		if !ok {
+			return nil, false
+		}
+		return &LikeExpr{Child: ch, Pattern: pat, CaseInsensitive: n.CaseInsensitive, Negated: n.Negated}, true
 	case *JSONPathExpr:
-		return &JSONPathExpr{Target: cloneASTExpr(n.Target), Path: append([]string(nil), n.Path...), AsText: n.AsText}
+		t, ok := cloneASTExprWithBudget(n.Target, budget)
+		if !ok {
+			return nil, false
+		}
+		return &JSONPathExpr{Target: t, Path: append([]string(nil), n.Path...), AsText: n.AsText}, true
 	case *ArrayExpr:
 		elems := make([]Expr, len(n.Elements))
 		for i, el := range n.Elements {
-			elems[i] = cloneASTExpr(el)
+			re, ok := cloneASTExprWithBudget(el, budget)
+			if !ok {
+				return nil, false
+			}
+			elems[i] = re
 		}
-		return &ArrayExpr{Elements: elems}
+		return &ArrayExpr{Elements: elems}, true
 	case *SubscriptExpr:
-		return &SubscriptExpr{Target: cloneASTExpr(n.Target), Index: cloneASTExpr(n.Index)}
+		t, ok := cloneASTExprWithBudget(n.Target, budget)
+		if !ok {
+			return nil, false
+		}
+		idx, ok := cloneASTExprWithBudget(n.Index, budget)
+		if !ok {
+			return nil, false
+		}
+		return &SubscriptExpr{Target: t, Index: idx}, true
 	case *CaseExpr:
+		op, ok := cloneASTExprWithBudget(n.Operand, budget)
+		if !ok {
+			return nil, false
+		}
+		el, ok := cloneASTExprWithBudget(n.Else, budget)
+		if !ok {
+			return nil, false
+		}
 		whens := make([]CaseWhen, len(n.Whens))
 		for i, w := range n.Whens {
-			whens[i] = CaseWhen{Cond: cloneASTExpr(w.Cond), Result: cloneASTExpr(w.Result)}
+			c, ok := cloneASTExprWithBudget(w.Cond, budget)
+			if !ok {
+				return nil, false
+			}
+			r, ok := cloneASTExprWithBudget(w.Result, budget)
+			if !ok {
+				return nil, false
+			}
+			whens[i] = CaseWhen{Cond: c, Result: r}
 		}
-		return &CaseExpr{Operand: cloneASTExpr(n.Operand), Whens: whens, Else: cloneASTExpr(n.Else)}
+		return &CaseExpr{Operand: op, Whens: whens, Else: el}, true
 	case *FuncExpr:
 		cp := *n
 		if len(n.Args) > 0 {
 			cp.Args = make([]Expr, len(n.Args))
 			for i, a := range n.Args {
-				cp.Args[i] = cloneASTExpr(a)
+				ra, ok := cloneASTExprWithBudget(a, budget)
+				if !ok {
+					return nil, false
+				}
+				cp.Args[i] = ra
 			}
 		}
 		if len(n.OrderBy) > 0 {
 			cp.OrderBy = make([]OrderByItem, len(n.OrderBy))
 			for i, ob := range n.OrderBy {
+				re, ok := cloneASTExprWithBudget(ob.Expr, budget)
+				if !ok {
+					return nil, false
+				}
 				cp.OrderBy[i] = OrderByItem{
-					Expr:          cloneASTExpr(ob.Expr),
+					Expr:          re,
 					Desc:          ob.Desc,
 					NullsLast:     ob.NullsLast,
 					HasNullsOrder: ob.HasNullsOrder,
@@ -1150,16 +1342,20 @@ func cloneASTExpr(e Expr) Expr {
 		if len(n.WithinGroup) > 0 {
 			cp.WithinGroup = make([]OrderByItem, len(n.WithinGroup))
 			for i, ob := range n.WithinGroup {
+				re, ok := cloneASTExprWithBudget(ob.Expr, budget)
+				if !ok {
+					return nil, false
+				}
 				cp.WithinGroup[i] = OrderByItem{
-					Expr:          cloneASTExpr(ob.Expr),
+					Expr:          re,
 					Desc:          ob.Desc,
 					NullsLast:     ob.NullsLast,
 					HasNullsOrder: ob.HasNullsOrder,
 				}
 			}
 		}
-		return &cp
+		return &cp, true
 	default:
-		return e
+		return e, true
 	}
 }

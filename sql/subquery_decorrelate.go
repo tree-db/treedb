@@ -701,11 +701,60 @@ func evalExistsSingleCmpBound(op query.BinaryOp, minVal, maxVal, outerVal query.
 	}
 }
 
+// innerKeyIsUUID reports whether innerKey has declared UUID type on sub's
+// source relation, or cannot be proven non-UUID (e.g. local WITH CTEs,
+// wrapped expressions, joins/derived sources, or nil mgr).
+func (ec *extendedExecCtx) innerKeyIsUUID(sub *SelectStmt, innerKey Expr) bool {
+	if sub == nil || ec.mgr == nil || len(sub.With) > 0 {
+		return true
+	}
+	id, ok := innerKey.(*IdentExpr)
+	if !ok || len(id.Parts) == 0 || len(id.Parts) > 2 {
+		return true
+	}
+	colName := id.Parts[len(id.Parts)-1]
+	if sub.From.Name != "" && sub.From.Subquery == nil && sub.From.TableFunc == nil && sub.Join == nil && len(sub.ExtraJoins) == 0 && sub.Unnest == nil {
+		alias := sub.From.Alias
+		if alias == "" {
+			alias = sub.From.Name
+		}
+		if len(id.Parts) == 2 {
+			q := id.Parts[0]
+			if q != alias && q != sub.From.Name && q != bareTableQualifier(sub.From.Name) {
+				return true
+			}
+		}
+		if cte, isCTE := ec.ctes[sub.From.Name]; isCTE {
+			if slot, _, found := cte.resolveIdent(id); found && slot < len(cte.scalarTypes) {
+				return isUUIDDeclaredType(cte.scalarTypes[slot])
+			}
+			return false
+		}
+		if col, err := ec.mgr.OpenCollection(sub.From.Name); err == nil {
+			meta := col.Meta()
+			if schema := meta.Options.RowSchema; schema != nil {
+				if colDef, found := rowSchemaColumnByName(schema, colName); found {
+					return colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+				}
+			} else if dc := meta.Options.DocumentConstraints; dc != nil {
+				if colDef, _, found := docConstraintsColumnByName(dc, colName); found {
+					return colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+				}
+			}
+			return false
+		}
+	}
+	// If the inner source is complex (joins/derived/tablefunc), conservatively
+	// treat UUID check as unknown -> decline optional semi-join pushdown.
+	return true
+}
+
 // buildOuterSemiJoinFilter builds an IN (...) filter on innerKey using the
 // distinct non-null scalar values of outerKey in outerTbl when outerTbl is
 // small (<= 1024 rows). Returns empty=true when outerTbl contains no non-null
 // matching values.
 func (ec *extendedExecCtx) buildOuterSemiJoinFilter(
+	sub *SelectStmt,
 	innerKey, outerKey Expr,
 	outerTbl *memTable,
 	outerUUIDCol func(*IdentExpr) bool,
@@ -714,7 +763,8 @@ func (ec *extendedExecCtx) buildOuterSemiJoinFilter(
 	if outerTbl == nil || len(outerTbl.rows) == 0 || len(outerTbl.rows) > maxSemiJoinOuterRows {
 		return nil, false, false
 	}
-	if exprIsVolatileForDecorrelate(outerKey) || isUUIDExpr(outerUUIDCol, outerKey) {
+	if exprIsVolatileForDecorrelate(outerKey) || isUUIDExpr(outerUUIDCol, outerKey) ||
+		isFixedCharCastExpr(innerKey) || isFixedCharCastExpr(outerKey) || ec.innerKeyIsUUID(sub, innerKey) {
 		return nil, false, false
 	}
 	ce, err := compileMemExpr(outerKey, outerTbl, ec.params)
@@ -818,6 +868,29 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 	k := len(innerCorrExprs)
 	m := len(cmpInnerExprs)
 
+	var eqTrimFixedChar []bool
+	anyEqTrimFixedChar := false
+	for i := 0; i < k; i++ {
+		if isFixedCharCastExpr(innerCorrExprs[i]) && isFixedCharCastExpr(outerCorrExprs[i]) {
+			if eqTrimFixedChar == nil {
+				eqTrimFixedChar = make([]bool, k)
+			}
+			eqTrimFixedChar[i] = true
+			anyEqTrimFixedChar = true
+		}
+	}
+	var cmpTrimFixedChar []bool
+	anyTrimFixedChar := false
+	for j := 0; j < m; j++ {
+		if isFixedCharCastExpr(cmpInnerExprs[j]) && isFixedCharCastExpr(cmpOuterExprs[j]) {
+			if cmpTrimFixedChar == nil {
+				cmpTrimFixedChar = make([]bool, m)
+			}
+			cmpTrimFixedChar[j] = true
+			anyTrimFixedChar = true
+		}
+	}
+
 	whereConj := make([]Expr, 0, len(innerOnly)+k+m+1)
 	whereConj = append(whereConj, innerOnly...)
 	for _, ie := range innerCorrExprs {
@@ -827,7 +900,7 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ce})
 	}
 	if k == 1 && outerTbl != nil {
-		if semi, empty, ok := ec.buildOuterSemiJoinFilter(innerCorrExprs[0], outerCorrExprs[0], outerTbl, outerUUIDCol); ok {
+		if semi, empty, ok := ec.buildOuterSemiJoinFilter(sub, innerCorrExprs[0], outerCorrExprs[0], outerTbl, outerUUIDCol); ok {
 			if empty {
 				return &LiteralExpr{Val: query.BoolValue(negated)}, nil
 			}
@@ -839,7 +912,9 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 	valSize := int64(unsafe.Sizeof(query.Value{}))
 
 	// Fast path for a single non-equality predicate: push MIN/MAX per eqKey.
-	if m == 1 {
+	// Skip when fixed-width CHAR trailing-space trimming applies so MIN/MAX
+	// bounds are never ordered on un-trimmed padding.
+	if m == 1 && !anyTrimFixedChar {
 		op := cmpOps[0]
 		needMin := op == query.OpLt || op == query.OpLte || op == query.OpNeq
 		needMax := op == query.OpGt || op == query.OpGte || op == query.OpNeq
@@ -913,6 +988,17 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 					continue
 				}
 				key := r[:k:k]
+				if anyEqTrimFixedChar {
+					kCopy := make([]query.Value, k)
+					for j := 0; j < k; j++ {
+						if eqTrimFixedChar[j] {
+							kCopy[j] = trimTrailingSpacesValue(key[j])
+						} else {
+							kCopy[j] = key[j]
+						}
+					}
+					key = kCopy
+				}
 				var entry existsCmpEntry
 				entry.key = key
 				if needMin {
@@ -967,11 +1053,13 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 				return &LiteralExpr{Val: query.BoolValue(negated)}, nil
 			}
 			return &resolvedExistsExpr{
-				OuterExprs:    outerCorrExprs,
-				CmpOps:        cmpOps,
-				CmpOuterExprs: cmpOuterExprs,
-				CmpEntries:    entries,
-				Negated:       negated,
+				OuterExprs:       outerCorrExprs,
+				EqTrimFixedChar:  eqTrimFixedChar,
+				CmpOps:           cmpOps,
+				CmpOuterExprs:    cmpOuterExprs,
+				CmpTrimFixedChar: cmpTrimFixedChar,
+				CmpEntries:       entries,
+				Negated:          negated,
 			}, nil
 		}
 		var se *SQLStateError
@@ -1029,7 +1117,29 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 			continue
 		}
 		key := r[:k:k]
+		if anyEqTrimFixedChar {
+			kCopy := make([]query.Value, k)
+			for j := 0; j < k; j++ {
+				if eqTrimFixedChar[j] {
+					kCopy[j] = trimTrailingSpacesValue(key[j])
+				} else {
+					kCopy[j] = key[j]
+				}
+			}
+			key = kCopy
+		}
 		ct := r[k : k+m : k+m]
+		if anyTrimFixedChar {
+			ctCopy := make([]query.Value, m)
+			for j := 0; j < m; j++ {
+				if cmpTrimFixedChar[j] {
+					ctCopy[j] = trimTrailingSpacesValue(ct[j])
+				} else {
+					ctCopy[j] = ct[j]
+				}
+			}
+			ct = ctCopy
+		}
 		var extra int64
 		for _, v := range ct {
 			if e := estimateValueBytes(v) - valSize; e > 0 {
@@ -1062,11 +1172,13 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 		return &LiteralExpr{Val: query.BoolValue(negated)}, nil
 	}
 	return &resolvedExistsExpr{
-		OuterExprs:    outerCorrExprs,
-		CmpOps:        cmpOps,
-		CmpOuterExprs: cmpOuterExprs,
-		CmpEntries:    entries,
-		Negated:       negated,
+		OuterExprs:       outerCorrExprs,
+		EqTrimFixedChar:  eqTrimFixedChar,
+		CmpOps:           cmpOps,
+		CmpOuterExprs:    cmpOuterExprs,
+		CmpTrimFixedChar: cmpTrimFixedChar,
+		CmpEntries:       entries,
+		Negated:          negated,
 	}, nil
 }
 
@@ -2431,6 +2543,8 @@ func compileResolvedExistsMemExpr(n *resolvedExistsExpr, tbl *memTable, params [
 			cmpOuterCEs[i] = ce
 		}
 		cmpOps := n.CmpOps
+		eqTrimFixedChar := n.EqTrimFixedChar
+		cmpTrimFixedChar := n.CmpTrimFixedChar
 		entries := n.CmpEntries
 		negated := n.Negated
 		return func(row []query.Value) (query.Value, error) {
@@ -2449,6 +2563,9 @@ func compileResolvedExistsMemExpr(n *resolvedExistsExpr, tbl *memTable, params [
 				if v.IsNullOrMissing() {
 					return query.BoolValue(negated), nil
 				}
+				if i < len(eqTrimFixedChar) && eqTrimFixedChar[i] {
+					v = trimTrailingSpacesValue(v)
+				}
 				key[i] = v
 			}
 			var cmpBuf [4]query.Value
@@ -2465,6 +2582,9 @@ func compileResolvedExistsMemExpr(n *resolvedExistsExpr, tbl *memTable, params [
 				}
 				if v.IsNullOrMissing() {
 					return query.BoolValue(negated), nil
+				}
+				if i < len(cmpTrimFixedChar) && cmpTrimFixedChar[i] {
+					v = trimTrailingSpacesValue(v)
 				}
 				cmpVals[i] = v
 			}

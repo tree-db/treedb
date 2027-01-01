@@ -218,7 +218,15 @@ func TestFlattenDerivedTables_ASTEligibilityAndImmutability(t *testing.T) {
 		{"select_star_inner", `SELECT a FROM (SELECT * FROM hits) t`},
 		{"duplicate_inner_name", `SELECT a FROM (SELECT x AS a, y AS a FROM hits) t`},
 		{"div_risk_with_both_where", `SELECT r FROM (SELECT 10 / x AS r FROM hits WHERE x <> 0) t WHERE r > 2`},
+		{"outer_where_cast_with_inner_where", `SELECT a FROM (SELECT a, b FROM hits WHERE b > 0) t WHERE CAST(a AS BIGINT) > 0`},
+		{"outer_where_func_with_inner_where", `SELECT a FROM (SELECT a, b FROM hits WHERE b > 0) t WHERE MOD(10, b) > 0`},
 		{"agg_alias_collision", `SELECT x AS a, SUM(a) FROM (SELECT a, x FROM hits) t GROUP BY x`},
+		{"dropped_fallible_inner_cast", `SELECT x FROM (SELECT x, CAST('not-a-uuid' AS UUID) AS ignored FROM hits) d`},
+		{"dropped_fallible_inner_cmp", `SELECT x FROM (SELECT x, (x = 'bad') AS ignored FROM hits) d`},
+		{"substituted_int_literal_order_by", `SELECT x FROM (SELECT x, 2 AS k FROM hits) d ORDER BY d.k`},
+		{"substituted_int_literal_group_by", `SELECT x, COUNT(*) FROM (SELECT x, 1 AS k FROM hits) d GROUP BY d.k`},
+		{"substituted_order_by_alias_collision", `SELECT y AS x FROM (SELECT x, y FROM hits) d ORDER BY d.x`},
+		{"substituted_order_by_alias_collision_ci", `SELECT y AS X FROM (SELECT x, y FROM hits) d ORDER BY d.x`},
 		{"q004_limit_groupby_not_flattened", `SELECT t.RemoteIP, t.hit_count, t.first_day FROM (SELECT RemoteIP, COUNT(*) AS hit_count, MIN(EventDate) AS first_day FROM hits GROUP BY RemoteIP ORDER BY hit_count DESC, RemoteIP LIMIT 50) t WHERE EXISTS (SELECT 1 FROM hits h WHERE h.RemoteIP = t.RemoteIP AND h.IsRefresh = 1 AND h.EventDate > t.first_day) ORDER BY t.hit_count DESC, t.RemoteIP`},
 	}
 
@@ -528,6 +536,58 @@ func TestFlattenDerivedTables_AliasSwapShadowingAndOuterWhere(t *testing.T) {
 	if !reflect.DeepEqual(rows, wantShadow) {
 		t.Fatalf("shadow where got=%v want=%v", rows, wantShadow)
 	}
+
+	// Complete unaliased projection label preservation (both directions).
+	_, cols = scanAllRowsForFlattenTest(t, db, `SELECT t.a FROM (SELECT a FROM sw) t ORDER BY t.a`)
+	if !reflect.DeepEqual(cols, []string{"t.a"}) {
+		t.Fatalf("qualified outer label got=%v want=[t.a]", cols)
+	}
+	_, cols = scanAllRowsForFlattenTest(t, db, `SELECT a FROM (SELECT t2.a FROM sw t2) t ORDER BY a`)
+	if !reflect.DeepEqual(cols, []string{"a"}) {
+		t.Fatalf("unqualified outer over qualified inner label got=%v want=[a]", cols)
+	}
+
+	// Substituted integer literal in ORDER BY must NOT be reinterpreted as positional ordinal.
+	rows, _ = scanAllRowsForFlattenTest(t, db, `SELECT b, a FROM (SELECT a, b, 2 AS k FROM sw WHERE b IS NOT NULL) d ORDER BY d.k, b`)
+	wantIntLitOrder := [][]any{{int64(50), int64(20)}, {int64(100), int64(10)}, {int64(300), int64(30)}}
+	if !reflect.DeepEqual(rows, wantIntLitOrder) {
+		t.Fatalf("int literal order by got=%v want=%v", rows, wantIntLitOrder)
+	}
+
+	// Substituted ORDER BY column must NOT bind to colliding outer SELECT alias.
+	rows, _ = scanAllRowsForFlattenTest(t, db, `SELECT -a AS a, id FROM (SELECT a, id FROM sw) d ORDER BY d.a`)
+	wantOrderAlias := [][]any{{int64(-10), int64(1)}, {int64(-20), int64(2)}, {int64(-30), int64(3)}, {int64(-40), int64(4)}}
+	if !reflect.DeepEqual(rows, wantOrderAlias) {
+		t.Fatalf("order by alias collision got=%v want=%v", rows, wantOrderAlias)
+	}
+
+	// Dropped fallible inner projection must still fail compilation/execution.
+	if _, err := db.Query(`SELECT a FROM (SELECT a, CAST('not-a-uuid' AS UUID) AS ignored FROM sw) d`); err == nil {
+		t.Fatalf("expected error from dropped fallible UUID cast in inner derived table")
+	}
+
+	// Outer WHERE CAST with inner WHERE filtering NULL/bad rows must not error.
+	if _, err := db.Exec(`CREATE TABLE sw_cast (a TEXT, b BIGINT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sw_cast VALUES ('bad', NULL), ('2', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = scanAllRowsForFlattenTest(t, db, `SELECT a FROM (SELECT a, b FROM sw_cast WHERE b > 0) t WHERE CAST(a AS BIGINT) > 0`)
+	if !reflect.DeepEqual(rows, [][]any{{"2"}}) {
+		t.Fatalf("outer where cast with inner where got=%v want=[[2]]", rows)
+	}
+
+	// Nested x + x AS x clone budget must cap AST growth and leave inner boundary intact.
+	qNested := `SELECT a AS x FROM sw`
+	for lvl := 0; lvl < 16; lvl++ {
+		qNested = fmt.Sprintf(`SELECT x + x AS x FROM (%s) t%d`, qNested, lvl)
+	}
+	origNested := parseSingleSelectForFlattenTest(t, qNested)
+	flatNested := flattenSelectDerivedTables(origNested)
+	if flatNested.From.Subquery == nil {
+		t.Fatalf("expected 16-level x+x expansion to stop at clone budget and leave a derived boundary")
+	}
 }
 
 func openTestManagerDB(t *testing.T) (*collections.CollectionManager, *sql.DB, func()) {
@@ -659,6 +719,138 @@ func TestCorrelatedExists_NonEqualityOperatorsAndNulls(t *testing.T) {
 	// Tight memory budget fails closed with ErrMemoryLimitExceeded.
 	_, _, cleanupMB := openTestManagerWithRows(t)
 	defer cleanupMB()
+}
+
+func TestCorrelatedExists_Round2Regressions(t *testing.T) {
+	_, db, cleanup := openTestManagerDB(t)
+	defer cleanup()
+
+	// 1. Canonical key: two inequality EXISTS aggregates sharing equality keys
+	//    must NOT deduplicate to the same aggregate result.
+	if _, err := db.Exec(`CREATE TABLE ex_ck_o (k BIGINT, v BIGINT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ex_ck_i (k BIGINT, v BIGINT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_ck_o VALUES (1, 5), (1, 20), (2, 10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_ck_i VALUES (1, 10), (2, 15)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := scanAllRowsForFlattenTest(t, db, `
+		SELECT o.k,
+			SUM(CASE WHEN EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND i.v > o.v) THEN 1 ELSE 0 END) AS gt_cnt,
+			SUM(CASE WHEN EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND i.v < o.v) THEN 1 ELSE 0 END) AS lt_cnt
+		FROM ex_ck_o o
+		GROUP BY o.k
+		ORDER BY o.k
+	`)
+	wantCK := [][]any{
+		{int64(1), int64(1), int64(1)},
+		{int64(2), int64(1), int64(0)},
+	}
+	if !reflect.DeepEqual(rows, wantCK) {
+		t.Fatalf("canonical key grouped EXISTS got=%v want=%v", rows, wantCK)
+	}
+
+	// 2. Fixed-width CHAR(N) trailing-space padding semantics:
+	//    CAST('a' AS CHAR(2)) <> CAST('a' AS CHAR(3)) must be FALSE.
+	if _, err := db.Exec(`CREATE TABLE ex_fc_o (id BIGINT, k BIGINT, s TEXT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ex_fc_i (k BIGINT, s TEXT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_fc_o VALUES (1, 1, 'a'), (2, 2, 'a'), (3, 3, NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_fc_i VALUES (1, 'a'), (2, 'b'), (3, 'a')`); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = scanAllRowsForFlattenTest(t, db, `
+		SELECT o.id FROM ex_fc_o o
+		WHERE EXISTS (SELECT 1 FROM ex_fc_i i WHERE i.k = o.k AND CAST(i.s AS CHAR(2)) <> CAST(o.s AS CHAR(3)))
+		ORDER BY o.id
+	`)
+	wantFC := [][]any{{int64(2)}}
+	if !reflect.DeepEqual(rows, wantFC) {
+		t.Fatalf("fixed-width CHAR EXISTS got=%v want=%v", rows, wantFC)
+	}
+	rows, _ = scanAllRowsForFlattenTest(t, db, `
+		SELECT o.id FROM ex_fc_o o
+		WHERE NOT EXISTS (SELECT 1 FROM ex_fc_i i WHERE i.k = o.k AND CAST(i.s AS CHAR(2)) <> CAST(o.s AS CHAR(3)))
+		ORDER BY o.id
+	`)
+	wantFCNot := [][]any{{int64(1)}, {int64(3)}}
+	if !reflect.DeepEqual(rows, wantFCNot) {
+		t.Fatalf("fixed-width CHAR NOT EXISTS got=%v want=%v", rows, wantFCNot)
+	}
+
+	// 3. Inner UUID key with non-UUID invalid TEXT outer key must return 0 rows (not 22P02).
+	if _, err := db.Exec(`CREATE TABLE ex_uuid_o (id BIGINT, k TEXT, v BIGINT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ex_uuid_i (k UUID, v BIGINT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_uuid_o VALUES (1, 'invalid', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_uuid_i VALUES ('11111111-1111-1111-1111-111111111111', 2)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = scanAllRowsForFlattenTest(t, db, `
+		SELECT o.id FROM ex_uuid_o o
+		WHERE EXISTS (SELECT 1 FROM ex_uuid_i i WHERE i.k = o.k AND i.v > o.v)
+	`)
+	if len(rows) != 0 {
+		t.Fatalf("inner UUID key with invalid text outer key got=%v want empty", rows)
+	}
+
+	// 4. Local sub.With CTE shadowing a non-UUID table with a UUID column must not trigger 22P02.
+	if _, err := db.Exec(`CREATE TABLE ex_shadow_base (k TEXT, v BIGINT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = scanAllRowsForFlattenTest(t, db, `
+		SELECT o.id FROM ex_uuid_o o
+		WHERE EXISTS (
+			WITH ex_shadow_base AS (SELECT k, v FROM ex_uuid_i)
+			SELECT 1 FROM ex_shadow_base i WHERE i.k = o.k AND i.v > o.v
+		)
+	`)
+	if len(rows) != 0 {
+		t.Fatalf("shadowed local UUID CTE with invalid text outer key got=%v want empty", rows)
+	}
+
+	// 5. buildOuterSemiJoinFilter must not break fixed-width CHAR equality keys.
+	rows, _ = scanAllRowsForFlattenTest(t, db, `
+		SELECT o.id FROM ex_fc_o o
+		WHERE EXISTS (SELECT 1 FROM ex_fc_i i WHERE CAST(i.s AS CHAR(3)) = CAST(o.s AS CHAR(2)) AND i.k >= o.k)
+		ORDER BY o.id
+	`)
+	if !reflect.DeepEqual(rows, [][]any{{int64(1)}, {int64(2)}}) {
+		t.Fatalf("fixed-width CHAR eq-key EXISTS got=%v want=[[1] [2]]", rows)
+	}
+
+	// 6. CmpOuterExprs traversal (exprReferencesIDOrDoc / containsNonWindowAggregate).
+	cmpAggExpr := &resolvedExistsExpr{
+		OuterExprs:    []Expr{&IdentExpr{Parts: []string{"k"}}},
+		CmpOps:        []query.BinaryOp{query.OpGt},
+		CmpOuterExprs: []Expr{&FuncExpr{Name: "SUM", Args: []Expr{&IdentExpr{Parts: []string{"v"}}}}},
+	}
+	if !containsNonWindowAggregate(cmpAggExpr) {
+		t.Fatalf("expected containsNonWindowAggregate to descend into CmpOuterExprs")
+	}
+	cmpIDExpr := &resolvedExistsExpr{
+		OuterExprs:    []Expr{&IdentExpr{Parts: []string{"k"}}},
+		CmpOps:        []query.BinaryOp{query.OpGt},
+		CmpOuterExprs: []Expr{&IdentExpr{Parts: []string{"_id"}}},
+	}
+	if !exprReferencesIDOrDoc(cmpIDExpr) {
+		t.Fatalf("expected exprReferencesIDOrDoc to descend into CmpOuterExprs")
+	}
 }
 
 func openTestManagerWithRows(t *testing.T) (*collections.CollectionManager, *sql.DB, func()) {

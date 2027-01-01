@@ -7701,6 +7701,9 @@ func selectHasVolatileSource(sel *SelectStmt) bool {
 			return true
 		}
 	}
+	if sel.recursive != nil && sel.recursive.term != nil && selectHasVolatileSource(sel.recursive.term) {
+		return true
+	}
 	if sel.setOp != nil {
 		for _, br := range sel.setOp.branches {
 			if selectHasVolatileSource(br.rhs) {
@@ -7725,6 +7728,18 @@ func exprHasVolatileSource(e Expr) bool {
 			if funcNameIsVolatileForFrom(n.Name) {
 				found = true
 				return cur, false, false, nil
+			}
+			for _, ob := range n.OrderBy {
+				if exprHasVolatileSource(ob.Expr) {
+					found = true
+					return cur, false, false, nil
+				}
+			}
+			for _, ob := range n.WithinGroup {
+				if exprHasVolatileSource(ob.Expr) {
+					found = true
+					return cur, false, false, nil
+				}
 			}
 		case *SubqueryExpr:
 			if selectHasVolatileSource(n.Query) {

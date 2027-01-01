@@ -2647,18 +2647,18 @@ func (c *sqlConn) execDMLASTCore(ctx context.Context, stmt Stmt, params []ParamV
 			})
 		}
 		if s.From != nil && len(s.Returning) == 0 && c.connector.mgr.UsesNativeCommandWALApply() {
-			if eligible, targetFmt := updateFromEligibleForMVCCTx(c.connector.mgr, s.Table, s.From, s.FromJoins); eligible {
+			if eligible, targetFmt, viewVolatile := updateFromEligibleForMVCCTx(ctx, c.connector.mgr, s.Table, s.From, s.FromJoins); eligible {
 				execCtx := ctx
-				if updateFromHasVolatileSource(s.From, s.FromJoins) {
+				if viewVolatile || updateFromHasVolatileSource(s.From, s.FromJoins) {
 					fromCache := &multiDMLFromCache{}
 					execCtx = withMultiDMLFromCache(execCtx, fromCache)
 					defer fromCache.release()
 				}
-				res, err := c.execAutocommitUpdateFromTx(execCtx, s.Table, autocommitUpdateFromOptions(execCtx), func() (driver.Result, error) {
+				res, err := c.execAutocommitUpdateFromTx(execCtx, s.Table, autocommitUpdateFromOptions(execCtx), func(txCtx context.Context) (driver.Result, error) {
 					if useParams {
-						return c.execDMLASTInTxParams(execCtx, stmt, params)
+						return c.execDMLASTInTxParams(txCtx, stmt, params)
 					}
-					return c.execDMLASTInTx(execCtx, stmt, args)
+					return c.execDMLASTInTx(txCtx, stmt, args)
 				})
 				if err == nil && res != nil {
 					if n, nErr := res.RowsAffected(); nErr == nil && n > 0 {

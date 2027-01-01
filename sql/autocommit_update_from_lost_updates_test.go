@@ -249,7 +249,7 @@ func Test2441VolatileFromEvaluatedOnceAcrossRCLockRefresh(t *testing.T) {
 			prev := testBeforeMultiDMLRCLock.Swap(&hook)
 			defer testBeforeMultiDMLRCLock.Store(prev)
 
-			updSQL := "UPDATE r SET b = v.d FROM (VALUES (1, CAST(random() * 1000000 AS BIGINT) + 1)) AS v(vid, d) WHERE r.id = v.vid" + tc.whereExtra
+			updSQL := "UPDATE r SET b = v.d FROM (VALUES (1, CASE WHEN random() < 2 THEN 12345 ELSE 67890 END)) AS v(vid, d) WHERE r.id = v.vid" + tc.whereExtra
 			type updOutcome struct {
 				res stdsql.Result
 				err error
@@ -292,8 +292,8 @@ func Test2441VolatileFromEvaluatedOnceAcrossRCLockRefresh(t *testing.T) {
 				if gotB != tc.wantB {
 					t.Fatalf("b = %d, want %d", gotB, tc.wantB)
 				}
-			} else if gotB <= 0 || gotB == 99 {
-				t.Fatalf("b = %d, expected retained random value in [1, 1000000] (not 0 or concurrent 99)", gotB)
+			} else if gotB != 12345 {
+				t.Fatalf("b = %d, want 12345 (retained volatile expression value)", gotB)
 			}
 		})
 	}
@@ -493,7 +493,7 @@ func Test2441UpdateFromRetainedColumnarSource(t *testing.T) {
 		t.Fatalf("Parse: %v", err)
 	}
 	upd := stmt.(*UpdateStmt)
-	if eligible, _ := updateFromEligibleForMVCCTx(mgr, upd.Table, upd.From, upd.FromJoins); eligible {
+	if eligible, _, _ := updateFromEligibleForMVCCTx(ctx, mgr, upd.Table, upd.From, upd.FromJoins); eligible {
 		t.Fatalf("expected updateFromEligibleForMVCCTx to return false for retained-columnar source")
 	}
 
@@ -513,5 +513,217 @@ func Test2441UpdateFromRetainedColumnarSource(t *testing.T) {
 	}
 	if gotB != 42 {
 		t.Fatalf("b = %d, want 42", gotB)
+	}
+}
+
+func Test2441UpdateFromAdvisoryLockRejected(t *testing.T) {
+	_, _, _, db := w10_4_openNativeCOWDB(t)
+	ctx := context.Background()
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE r (id BIGINT PRIMARY KEY, b BIGINT NOT NULL)"); err != nil {
+		t.Fatalf("CREATE TABLE r: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO r (id, b) VALUES (1, 10)"); err != nil {
+		t.Fatalf("INSERT r: %v", err)
+	}
+
+	holder, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn holder: %v", err)
+	}
+	defer func() { _ = holder.Close() }()
+
+	var locked any
+	if err := holder.QueryRowContext(ctx, "SELECT pg_advisory_lock(244101)").Scan(&locked); err != nil {
+		t.Fatalf("holder pg_advisory_lock: %v", err)
+	}
+	defer func() {
+		var ok any
+		_ = holder.QueryRowContext(ctx, "SELECT pg_advisory_unlock(244101)").Scan(&ok)
+	}()
+
+	// Routed autocommit UPDATE ... FROM holds the target-table read lock, so a
+	// blocking pg_advisory_lock inside FROM must be rejected immediately rather
+	// than waiting and risking a lock cycle with UPDATE ... RETURNING.
+	updCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err = db.ExecContext(updCtx, "UPDATE r SET b = v.d FROM (VALUES (1, pg_advisory_lock(244101))) AS v(vid, d) WHERE r.id = v.vid")
+	if err == nil {
+		t.Fatalf("expected blocking pg_advisory_lock inside routed autocommit UPDATE ... FROM to fail")
+	}
+	if !strings.Contains(err.Error(), "blocking advisory locks are not supported while holding a table lock") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func Test2441UpdateFromViewSourceKeepsMVCCRecheck(t *testing.T) {
+	_, mgr, _, db := w10_4_openNativeCOWDB(t)
+	ctx := context.Background()
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE r (id BIGINT PRIMARY KEY, b BIGINT NOT NULL)"); err != nil {
+		t.Fatalf("CREATE TABLE r: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO r (id, b) VALUES (1, 0)"); err != nil {
+		t.Fatalf("INSERT r: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "CREATE TABLE src (id BIGINT PRIMARY KEY, d BIGINT NOT NULL)"); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO src (id, d) VALUES (1, 42)"); err != nil {
+		t.Fatalf("INSERT src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "CREATE VIEW v_src AS SELECT id, d FROM src"); err != nil {
+		t.Fatalf("CREATE VIEW v_src: %v", err)
+	}
+
+	updSQL := "UPDATE r SET b = v_src.d FROM v_src WHERE r.id = v_src.id AND r.b = 0"
+	parsed, err := Parse(updSQL)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	upd := parsed.(*UpdateStmt)
+	eligible, _, _ := updateFromEligibleForMVCCTx(ctx, mgr, upd.Table, upd.From, upd.FromJoins)
+	if !eligible {
+		t.Fatalf("expected MVCC-backed view source v_src to remain MVCC-eligible")
+	}
+
+	// Hold an RC lock invalidating r.b = 0; the view-backed UPDATE ... FROM must
+	// stay on MVCC, wait for commit, recheck r.b = 0, and update 0 rows.
+	txHolder, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx holder: %v", err)
+	}
+	if _, err := txHolder.ExecContext(ctx, "UPDATE r SET b = 99 WHERE id = 1"); err != nil {
+		_ = txHolder.Rollback()
+		t.Fatalf("holder UPDATE: %v", err)
+	}
+
+	initialJoinDone := make(chan struct{})
+	var hookOnce sync.Once
+	hook := func() {
+		hookOnce.Do(func() { close(initialJoinDone) })
+	}
+	prev := testBeforeMultiDMLRCLock.Swap(&hook)
+	defer testBeforeMultiDMLRCLock.Store(prev)
+
+	type updOutcome struct {
+		res stdsql.Result
+		err error
+	}
+	outCh := make(chan updOutcome, 1)
+	go func() {
+		res, err := db.ExecContext(ctx, updSQL)
+		outCh <- updOutcome{res: res, err: err}
+	}()
+
+	select {
+	case <-initialJoinDone:
+	case out := <-outCh:
+		_ = txHolder.Rollback()
+		t.Fatalf("view-backed UPDATE ... FROM finished before RC lock wait: err=%v", out.err)
+	}
+	if err := txHolder.Commit(); err != nil {
+		t.Fatalf("commit txHolder: %v", err)
+	}
+	out := <-outCh
+	if out.err != nil {
+		t.Fatalf("view-backed UPDATE ... FROM: %v", out.err)
+	}
+	if aff, err := out.res.RowsAffected(); err != nil || aff != 0 {
+		t.Fatalf("RowsAffected = %d err=%v, want 0 after RC predicate invalidation", aff, err)
+	}
+	var gotB int64
+	if err := db.QueryRowContext(ctx, "SELECT b FROM r WHERE id = 1").Scan(&gotB); err != nil {
+		t.Fatalf("SELECT b: %v", err)
+	}
+	if gotB != 99 {
+		t.Fatalf("b = %d, want 99", gotB)
+	}
+}
+
+func Test2441Walkers_RecursiveCTEWithinGroupAndHiddenRetainedColumnar(t *testing.T) {
+	_, conn, db := w7_1385_openNativeCOWDB(t)
+	mgr := conn.mgr
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE r (id BIGINT PRIMARY KEY, b BIGINT NOT NULL)"); err != nil {
+		t.Fatalf("CREATE TABLE r: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "col_hidden",
+		Options: collections.CollectionOptions{
+			ColumnStore: &collections.ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         collections.ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingJSON,
+				Columns: []collections.ColumnStoreColumn{
+					{Name: "label", Path: "label", ValueType: collections.ColumnStoreValueString, Owner: collections.TypedStorageOwnerRowAsset},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection col_hidden: %v", err)
+	}
+
+	// Volatile checks: recursive CTE term and FuncExpr.WithinGroup.
+	volatileSQL := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "recursive_cte_term_volatile",
+			sql:  "UPDATE r SET b = t.n FROM (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + CAST(random() AS BIGINT) FROM t WHERE n < 2) SELECT n FROM t) AS t WHERE r.id = t.n",
+		},
+		{
+			name: "within_group_volatile",
+			sql:  "UPDATE r SET b = v.p FROM (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY random()) AS p FROM r) AS v WHERE r.id = 1",
+		},
+	}
+	for _, tc := range volatileSQL {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := Parse(tc.sql)
+			if err != nil {
+				t.Fatalf("Parse(%s): %v", tc.name, err)
+			}
+			upd := parsed.(*UpdateStmt)
+			if !updateFromHasVolatileSource(upd.From, upd.FromJoins) {
+				t.Fatalf("expected updateFromHasVolatileSource == true for %s", tc.name)
+			}
+		})
+	}
+
+	// Eligibility checks: retained-columnar hidden in expr subquery, recursive term, and self-named CTE.
+	ineligibleSQL := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "hidden_in_table_func_arg_subquery",
+			sql:  "UPDATE r SET b = g.x FROM generate_series(1, (SELECT COUNT(*) FROM col_hidden)) AS g(x) WHERE r.id = g.x",
+		},
+		{
+			name: "hidden_in_recursive_cte_term",
+			sql:  "UPDATE r SET b = t.n FROM (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t JOIN col_hidden ON t.n = col_hidden.id WHERE n < 2) SELECT n FROM t) AS t WHERE r.id = t.n",
+		},
+		{
+			name: "hidden_in_nonrecursive_self_named_cte",
+			sql:  "UPDATE r SET b = col_hidden.id FROM (WITH col_hidden AS (SELECT id FROM col_hidden) SELECT id FROM col_hidden) AS col_hidden WHERE r.id = col_hidden.id",
+		},
+	}
+	for _, tc := range ineligibleSQL {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := Parse(tc.sql)
+			if err != nil {
+				t.Fatalf("Parse(%s): %v", tc.name, err)
+			}
+			upd := parsed.(*UpdateStmt)
+			if eligible, _, _ := updateFromEligibleForMVCCTx(ctx, mgr, upd.Table, upd.From, upd.FromJoins); eligible {
+				t.Fatalf("expected updateFromEligibleForMVCCTx == false for %s", tc.name)
+			}
+		})
 	}
 }

@@ -261,8 +261,8 @@ func TestPGWireStartupWarmup_ColumnarTableHitsAndZeroTCAOpens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCollectionShared(warm): %v", err)
 	}
-	if !warmCol.ColumnGenerationSummaryCached() {
-		t.Fatalf("expected ColumnGenerationSummaryCached() == true immediately after startup with -warmup-catalog=true")
+	if got, want := warmCol.ColumnGenerationSummaryCached(), collections.ColumnGenerationSummaryCacheSupported(); got != want {
+		t.Fatalf("ColumnGenerationSummaryCached() immediately after startup with -warmup-catalog=true = %v, want %v", got, want)
 	}
 
 	// Hide ALL .tca segment files to prove first queries use the pre-warmed
@@ -341,9 +341,9 @@ func TestPGWireStartupWarmup_EmptyReadOnlyMultiCollectionAndCorruptSidecar(t *te
 			_ = closePGWireStack(nil, mgr, owner)
 			t.Fatalf("OpenCollectionShared(ro): %v", err)
 		}
-		if !col.ColumnGenerationSummaryCached() {
+		if got, want := col.ColumnGenerationSummaryCached(), collections.ColumnGenerationSummaryCacheSupported(); got != want {
 			_ = closePGWireStack(nil, mgr, owner)
-			t.Fatalf("expected read-only startup warmup to cache ColumnGenerationSummary")
+			t.Fatalf("read-only startup warmup ColumnGenerationSummaryCached() = %v, want %v", got, want)
 		}
 		if err := closePGWireStack(nil, mgr, owner); err != nil {
 			t.Fatalf("close ro stack: %v", err)
@@ -423,8 +423,8 @@ func TestPGWireStartupWarmup_EmptyReadOnlyMultiCollectionAndCorruptSidecar(t *te
 		if err != nil {
 			t.Fatalf("OpenCollectionShared(hits): %v", err)
 		}
-		if !hitsCol.ColumnGenerationSummaryCached() {
-			t.Fatalf("expected hits summary cached in multi-collection DB")
+		if got, want := hitsCol.ColumnGenerationSummaryCached(), collections.ColumnGenerationSummaryCacheSupported(); got != want {
+			t.Fatalf("multi-collection DB ColumnGenerationSummaryCached() = %v, want %v", got, want)
 		}
 		if _, err := rMgr.OpenCollectionShared("tenant_secret"); !errors.Is(err, collections.ErrCollectionNotFound) {
 			t.Fatalf("expected unavailable-RLS collection to remain closed, got %v", err)

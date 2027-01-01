@@ -1285,23 +1285,22 @@ func (db *DB) captureRecoveredRemoteDurableClosure(idx *indexGen, selected durab
 		return nil
 	}
 	maxEntries := maxRecoveredRemoteOuterLeaves
+	if maxEntries <= 0 {
+		return
+	}
 	outerLeaves := make(map[remoteVerifiedLeafPtr]struct{})
-	if maxEntries > 0 {
-		if err := leafrefscan.WalkRoots(context.Background(), rootIDs, idx.pager.Get, verifyPage, func(ptr page.LeafLogPtr) error {
-			if ptr.FileID == 0 || ptr.Offset < 4 {
-				return nil
-			}
-			if _, ok := outerFiles[ptr.ValueLogFileID()]; ok {
-				if len(outerLeaves) >= maxEntries {
-					return errStopRecoveredRemoteOuterLeafBudget
-				}
-				outerLeaves[makeRemoteVerifiedLeafPtr(ptr)] = struct{}{}
-			}
+	if err := leafrefscan.WalkRoots(context.Background(), rootIDs, idx.pager.Get, verifyPage, func(ptr page.LeafLogPtr) error {
+		if ptr.FileID == 0 || ptr.Offset < 4 {
 			return nil
-		}); err != nil && !errors.Is(err, errStopRecoveredRemoteOuterLeafBudget) {
-			return
 		}
-	} else if !collectionRootsPending {
+		if _, ok := outerFiles[ptr.ValueLogFileID()]; ok {
+			if len(outerLeaves) >= maxEntries {
+				return errStopRecoveredRemoteOuterLeafBudget
+			}
+			outerLeaves[makeRemoteVerifiedLeafPtr(ptr)] = struct{}{}
+		}
+		return nil
+	}); err != nil && !errors.Is(err, errStopRecoveredRemoteOuterLeafBudget) {
 		return
 	}
 	if len(outerLeaves) == 0 && !collectionRootsPending {

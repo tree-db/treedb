@@ -1096,26 +1096,50 @@ func (m *Manager) logf(format string, args ...any) {
 	m.safeLogf(format, args...)
 }
 
+func formatLogMessageSafe(format string, args ...any) (msg string, ok bool) {
+	defer func() {
+		if recover() != nil {
+			msg = ""
+			ok = false
+		}
+	}()
+	return fmt.Sprintf(format, args...), true
+}
+
 func (m *Manager) safeLogf(format string, args ...any) {
 	if m.opts.Logf == nil {
 		return
 	}
 	m.logMu.Lock()
-	if m.logActive {
-		// Format immediately so callers may mutate args after returning while
-		// keeping cross-goroutine Logf invocations strictly serialized and
-		// preventing re-entrant deadlock if Logf synchronously calls RunOnce.
-		m.logQueue = append(m.logQueue, queuedLog{
-			format: "%s",
-			args:   []any{fmt.Sprintf(format, args...)},
-		})
-		m.logMu.Unlock()
-		return
+	active := m.logActive
+	if !active {
+		m.logActive = true
 	}
-	m.logActive = true
 	m.logMu.Unlock()
 
 	msg := queuedLog{format: format, args: args}
+	if active {
+		// Format outside m.logMu with recover() so a panicking or re-entrant
+		// String()/Error() argument cannot wedge m.logMu or m.logActive, while
+		// ensuring queued entries remain immutable if callers mutate args.
+		formatted, ok := formatLogMessageSafe(format, args...)
+		if !ok {
+			return
+		}
+		msg = queuedLog{
+			format: "%s",
+			args:   []any{formatted},
+		}
+		m.logMu.Lock()
+		if m.logActive {
+			m.logQueue = append(m.logQueue, msg)
+			m.logMu.Unlock()
+			return
+		}
+		m.logActive = true
+		m.logMu.Unlock()
+	}
+
 	for {
 		func() {
 			defer func() { _ = recover() }()

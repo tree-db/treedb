@@ -1056,8 +1056,16 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			kept++
 		}
 	} else {
-		for i := 0; i < len(validSnaps) && i < keepRecent; i++ {
-			retainedIDs[validSnaps[i].snapID] = struct{}{}
+		kept := 0
+		for _, snap := range validSnaps {
+			if kept >= keepRecent {
+				break
+			}
+			if snap.snapID == rollbackSnapID && !hasRollbackParent {
+				continue
+			}
+			retainedIDs[snap.snapID] = struct{}{}
+			kept++
 		}
 	}
 	if opts.MinRetentionAge > 0 {

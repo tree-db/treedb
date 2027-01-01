@@ -28,11 +28,118 @@ import (
 //
 //	L0 (delta) > L1 (l1) > bulk.runs[len-1] > ... > bulk.runs[0] > tree
 const (
-	cowBulkMinBatchEntries = 64
-	cowBulkMinTreeEntries  = 512
-	cowBulkTierFanout      = 8
-	cowBulkMaxRuns         = 24
+	cowBulkMinBatchEntries   = 64
+	cowBulkMinTreeEntries    = 512
+	cowBulkTierFanout        = 8
+	cowBulkMaxRuns           = 24
+	cowBulkSuffix8MinEntries = 32
 )
+
+// cowBuildBulkSuffix8 extracts a contiguous slice of big-endian uint64 suffixes
+// when len(entries) >= cowBulkSuffix8MinEntries and every entry key has exact
+// length int(sharedPrefix)+8. Returns nil if any entry violates the exact
+// length invariant or when zero-copy string reads are disabled.
+func cowBuildBulkSuffix8(entries []cowDeltaEntry, sharedPrefix uint16) []uint64 {
+	n := len(entries)
+	if n < cowBulkSuffix8MinEntries || !bytesToStringZeroCopy {
+		return nil
+	}
+	skip := int(sharedPrefix)
+	expectLen := skip + 8
+	if len(entries[0].key) != expectLen || len(entries[n-1].key) != expectLen {
+		return nil
+	}
+	out := make([]uint64, n)
+	for i := 0; i < n; i++ {
+		k := entries[i].key
+		if len(k) != expectLen {
+			return nil
+		}
+		out[i] = cowKeyPrefix8AtExact(k, skip)
+	}
+	return out
+}
+
+// cowBulkFindSuffix8 binary-searches sorted contiguous big-endian uint64
+// suffixes for target. Caller must guarantee len(suffix8) matches
+// len(run.entries), every entry key and the probe key share run.sharedPrefix
+// bytes, and all have exact length int(run.sharedPrefix)+8.
+func cowBulkFindSuffix8(suffix8 []uint64, target uint64) (int, bool) {
+	lo, hi := 0, len(suffix8)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		vm := suffix8[mid]
+		if vm < target {
+			lo = mid + 1
+		} else if vm > target {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
+// cowBulkAdvanceFindSuffix8 advances startIdx in sorted contiguous big-endian
+// uint64 suffixes to the first index >= target using exponential galloping
+// search followed by binary search. Caller must guarantee len(suffix8) matches
+// len(run.entries), every entry key and the probe key share run.sharedPrefix
+// bytes, and all have exact length int(run.sharedPrefix)+8.
+func cowBulkAdvanceFindSuffix8(suffix8 []uint64, startIdx int, target uint64) (int, bool) {
+	n := len(suffix8)
+	if startIdx >= n {
+		return n, false
+	}
+	v := suffix8[startIdx]
+	if v >= target {
+		return startIdx, v == target
+	}
+	lo := startIdx + 1
+	if lo >= n {
+		return n, false
+	}
+	v = suffix8[lo]
+	if v >= target {
+		return lo, v == target
+	}
+	lo++
+	step := 1
+	hi := lo
+	for hi < n {
+		vh := suffix8[hi]
+		if vh >= target {
+			if vh == target {
+				return hi, true
+			}
+			if hi == lo {
+				return lo, false
+			}
+			break
+		}
+		lo = hi + 1
+		if lo >= n {
+			return n, false
+		}
+		if step >= (n-lo)>>1 {
+			hi = n
+			break
+		}
+		step <<= 1
+		hi = lo + step
+	}
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		vm := suffix8[mid]
+		if vm < target {
+			lo = mid + 1
+		} else if vm > target {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
 
 type cowBulkRun struct {
 	minKey       string
@@ -1244,13 +1351,15 @@ func cowBulkRunsRawInlineNormalizeCharge(runs []cowBulkRun) (uint64, bool) {
 }
 
 type cowBulkRuns struct {
-	runs         []cowBulkRun // oldest (runs[0]) to newest (runs[len-1]), tiers non-increasing
-	count        int          // sum of len(run.entries) across all runs
-	minKey       string
-	maxKey       string
-	refs         atomic.Int32
-	drainClaimed atomic.Bool
-	inlineRuns   [1]cowBulkRun // avoids separate slice allocation when len(runs) == 1
+	runs          []cowBulkRun // oldest (runs[0]) to newest (runs[len-1]), tiers non-increasing
+	count         int          // sum of len(run.entries) across all runs
+	minKey        string
+	maxKey        string
+	refs          atomic.Int32
+	drainClaimed  atomic.Bool
+	inlineRuns    [1]cowBulkRun // avoids separate slice allocation when len(runs) == 1
+	suffix8       [][]uint64    // optional per-run contiguous big-endian uint64 suffixes (parallel to runs); kept off cowBulkRun to preserve sizeof(cowBulkRun)==96
+	inlineSuffix8 [1][]uint64   // avoids separate slice allocation when len(runs) == 1
 }
 
 func (b *cowBulkRuns) retain() {
@@ -1283,6 +1392,9 @@ func (b *cowBulkRuns) drain() {
 	}
 	clear(b.runs)
 	b.runs = nil
+	clear(b.suffix8)
+	b.suffix8 = nil
+	b.inlineSuffix8[0] = nil
 }
 
 func (b *cowBulkRuns) release() {
@@ -1326,6 +1438,7 @@ func (b *cowBulkRuns) get(key []byte) (cowDeltaEntry, bool, bool) {
 	var wordHash uint
 	var mask uint64
 	hashed := false
+	suffix8Runs := b.suffix8
 	for i := len(b.runs) - 1; i >= 0; i-- {
 		run := &b.runs[i]
 		if cowKeyCompare(run.maxKey, key) < 0 || cowKeyCompare(run.minKey, key) > 0 {
@@ -1344,8 +1457,12 @@ func (b *cowBulkRuns) get(key []byte) (cowDeltaEntry, bool, bool) {
 		}
 		var idx int
 		var ok bool
-		if run.sharedPrefix > 0 {
-			idx, ok = cowDeltaFindSkip(run.entries, key, int(run.sharedPrefix))
+		skip := int(run.sharedPrefix)
+		if i < len(suffix8Runs) && len(suffix8Runs[i]) == len(run.entries) && len(key) == skip+8 {
+			target := binary.BigEndian.Uint64(key[skip:])
+			idx, ok = cowBulkFindSuffix8(suffix8Runs[i], target)
+		} else if skip > 0 {
+			idx, ok = cowDeltaFindSkip(run.entries, key, skip)
 		} else {
 			idx, ok = cowDeltaFind(run.entries, key)
 		}
@@ -1397,6 +1514,7 @@ func (b *cowBulkRuns) advanceGet(pos *[cowBulkMaxRuns]int, exhausted, entered, r
 	var wordHash uint
 	var mask uint64
 	hashed := false
+	suffix8Runs := b.suffix8
 	for i := len(b.runs) - 1; i >= 0; i-- {
 		run := &b.runs[i]
 		if i < cowBulkMaxRuns {
@@ -1439,7 +1557,15 @@ func (b *cowBulkRuns) advanceGet(pos *[cowBulkMaxRuns]int, exhausted, entered, r
 					continue
 				}
 			}
-			idx, ok := cowDeltaAdvanceFindSkip(run.entries, pos[i], key, int(run.sharedPrefix))
+			var idx int
+			var ok bool
+			skip := int(run.sharedPrefix)
+			if i < len(suffix8Runs) && len(suffix8Runs[i]) == len(run.entries) && len(key) == skip+8 {
+				target := binary.BigEndian.Uint64(key[skip:])
+				idx, ok = cowBulkAdvanceFindSuffix8(suffix8Runs[i], pos[i], target)
+			} else {
+				idx, ok = cowDeltaAdvanceFindSkip(run.entries, pos[i], key, skip)
+			}
 			pos[i] = idx
 			if idx >= len(run.entries) {
 				*exhausted |= bit
@@ -1468,7 +1594,16 @@ func (b *cowBulkRuns) advanceGet(pos *[cowBulkMaxRuns]int, exhausted, entered, r
 				continue
 			}
 		}
-		if idx, ok := cowDeltaFindSkip(run.entries, key, int(run.sharedPrefix)); ok {
+		var idx int
+		var ok bool
+		skip := int(run.sharedPrefix)
+		if i < len(suffix8Runs) && len(suffix8Runs[i]) == len(run.entries) && len(key) == skip+8 {
+			target := binary.BigEndian.Uint64(key[skip:])
+			idx, ok = cowBulkFindSuffix8(suffix8Runs[i], target)
+		} else {
+			idx, ok = cowDeltaFindSkip(run.entries, key, skip)
+		}
+		if ok {
 			e := run.entries[idx]
 			if run.rawInline {
 				return cowRawInlineRecord(e.key, e.value), false, true
@@ -1606,6 +1741,28 @@ func cowBulkLookupOlderPrevParallel(
 	outHits []cowBulkPrevHit,
 	runParallel func(tasks, work int, fn func(int)),
 ) (added int, logicalDelta cowLogicalDelta, ok bool) {
+	return cowBulkLookupOlderPrevParallelSuffix8(
+		private, privateMaxKey, hasPrivateMax,
+		oldRuns, nil, probeLimit, probeActive, checkPrivate,
+		entries, newEntries, rawInline, outHits, runParallel,
+	)
+}
+
+func cowBulkLookupOlderPrevParallelSuffix8(
+	private *btree.Map[string, cowValue],
+	privateMaxKey string,
+	hasPrivateMax bool,
+	oldRuns []cowBulkRun,
+	oldSuffix8 [][]uint64,
+	probeLimit int,
+	probeActive [cowBulkMaxRuns]bool,
+	checkPrivate bool,
+	entries []COWMutation,
+	newEntries []cowDeltaEntry,
+	rawInline bool,
+	outHits []cowBulkPrevHit,
+	runParallel func(tasks, work int, fn func(int)),
+) (added int, logicalDelta cowLogicalDelta, ok bool) {
 	n := len(entries)
 	if runParallel == nil || n < cowBulkParallelMinEntries {
 		return 0, cowLogicalDelta{}, false
@@ -1678,8 +1835,12 @@ func cowBulkLookupOlderPrevParallel(
 				}
 				var nextPos int
 				var found bool
-				if run.sharedPrefix > 0 {
-					nextPos, found = cowDeltaAdvanceFindSkip(run.entries, pos, key, int(run.sharedPrefix))
+				skip := int(run.sharedPrefix)
+				if r < len(oldSuffix8) && len(oldSuffix8[r]) == len(run.entries) && len(key) == skip+8 {
+					target := binary.BigEndian.Uint64(key[skip:])
+					nextPos, found = cowBulkAdvanceFindSuffix8(oldSuffix8[r], pos, target)
+				} else if skip > 0 {
+					nextPos, found = cowDeltaAdvanceFindSkip(run.entries, pos, key, skip)
 				} else {
 					nextPos, found = cowBulkAdvanceFind(run.entries, pos, key)
 				}
@@ -1773,8 +1934,10 @@ func cowBulkBuildAppendParallel(
 	}
 
 	var oldRuns []cowBulkRun
+	var oldSuffix8 [][]uint64
 	if old != nil {
 		oldRuns = old.runs
+		oldSuffix8 = old.suffix8
 	}
 	disjointStrictlyGreater := knownBrandNewKeys ||
 		((!hasPrivateMax || cowKeyCompare(privateMaxKey, entries[0].Key) < 0) &&
@@ -1849,8 +2012,12 @@ func cowBulkBuildAppendParallel(
 			}
 			var nextPos int
 			var found bool
-			if run.sharedPrefix > 0 {
-				nextPos, found = cowDeltaAdvanceFindSkip(run.entries, pos, key, int(run.sharedPrefix))
+			skip := int(run.sharedPrefix)
+			if r < len(oldSuffix8) && len(oldSuffix8[r]) == len(run.entries) && len(key) == skip+8 {
+				target := binary.BigEndian.Uint64(key[skip:])
+				nextPos, found = cowBulkAdvanceFindSuffix8(oldSuffix8[r], pos, target)
+			} else if skip > 0 {
+				nextPos, found = cowDeltaAdvanceFindSkip(run.entries, pos, key, skip)
 			} else {
 				nextPos, found = cowBulkAdvanceFind(run.entries, pos, key)
 			}
@@ -1870,6 +2037,7 @@ func cowBulkBuildAppendParallel(
 	var added int
 	var logicalDelta cowLogicalDelta
 	var builtRun cowBulkRun
+	var builtSuffix8 []uint64
 	var actualBloom uint64
 
 	if !plan.compact {
@@ -1880,9 +2048,9 @@ func cowBulkBuildAppendParallel(
 			} else {
 				usedParallel := false
 				if canParallelLookup {
-					if parAdded, parDelta, ok := cowBulkLookupOlderPrevParallel(
+					if parAdded, parDelta, ok := cowBulkLookupOlderPrevParallelSuffix8(
 						private, privateMaxKey, hasPrivateMax,
-						oldRuns, probeLimit, probeActive, checkPrivate,
+						oldRuns, oldSuffix8, probeLimit, probeActive, checkPrivate,
 						entries, prebuilt.entries, prebuilt.rawInline, nil, runParallel,
 					); ok {
 						added = parAdded
@@ -1923,6 +2091,7 @@ func cowBulkBuildAppendParallel(
 				tier:         plan.outTier,
 				rawInline:    prebuilt.rawInline,
 			}
+			builtSuffix8 = cowBuildBulkSuffix8(prebuilt.entries, sp)
 		} else {
 			var runEntries []cowDeltaEntry
 			runBacking := acquireCowDeltaEntryBacking(len(entries))
@@ -1935,9 +2104,9 @@ func cowBulkBuildAppendParallel(
 				for i, e := range entries {
 					runEntries[i] = enc.encode(i, e)
 				}
-				if parAdded, parDelta, ok := cowBulkLookupOlderPrevParallel(
+				if parAdded, parDelta, ok := cowBulkLookupOlderPrevParallelSuffix8(
 					private, privateMaxKey, hasPrivateMax,
-					oldRuns, probeLimit, probeActive, checkPrivate,
+					oldRuns, oldSuffix8, probeLimit, probeActive, checkPrivate,
 					entries, runEntries, false, nil, runParallel,
 				); ok {
 					added = parAdded
@@ -1969,15 +2138,17 @@ func cowBulkBuildAppendParallel(
 			}
 			minKey := runEntries[0].key
 			maxKey := runEntries[len(runEntries)-1].key
+			sp := cowSharedPrefixU16(minKey, maxKey)
 			builtRun = cowBulkRun{
 				minKey:       minKey,
 				maxKey:       maxKey,
 				entries:      runEntries,
 				entryBacking: runBacking,
 				bloom:        runBloom,
-				sharedPrefix: cowSharedPrefixU16(minKey, maxKey),
+				sharedPrefix: sp,
 				tier:         plan.outTier,
 			}
+			builtSuffix8 = cowBuildBulkSuffix8(runEntries, sp)
 		}
 	} else if prebuilt != nil && disjointStrictlyGreater {
 		tailRuns := oldRuns[plan.mergeStart:]
@@ -2032,16 +2203,18 @@ func cowBulkBuildAppendParallel(
 		}
 		minKey := merged[0].key
 		maxKey := merged[len(merged)-1].key
+		sp := cowSharedPrefixU16(minKey, maxKey)
 		builtRun = cowBulkRun{
 			minKey:       minKey,
 			maxKey:       maxKey,
 			entries:      merged,
 			entryBacking: mergedBacking,
 			bloom:        runBloom,
-			sharedPrefix: cowSharedPrefixU16(minKey, maxKey),
+			sharedPrefix: sp,
 			tier:         plan.outTier,
 			rawInline:    allRawInline,
 		}
+		builtSuffix8 = cowBuildBulkSuffix8(merged, sp)
 	} else {
 		// K-way merge oldRuns[plan.mergeStart:] + entries (newest) into one
 		// compacted run of tier plan.outTier using a zero-alloc stack tournament
@@ -2148,9 +2321,9 @@ func cowBulkBuildAppendParallel(
 		var preProbedPrev []cowBulkPrevHit
 		if canParallelLookup {
 			preProbedPrev = make([]cowBulkPrevHit, len(entries))
-			if _, _, ok := cowBulkLookupOlderPrevParallel(
+			if _, _, ok := cowBulkLookupOlderPrevParallelSuffix8(
 				private, privateMaxKey, hasPrivateMax,
-				oldRuns, probeLimit, probeActive, checkPrivate,
+				oldRuns, oldSuffix8, probeLimit, probeActive, checkPrivate,
 				entries, nil, false, preProbedPrev, runParallel,
 			); !ok {
 				preProbedPrev = nil
@@ -2281,15 +2454,17 @@ func cowBulkBuildAppendParallel(
 		}
 		minKey := merged[0].key
 		maxKey := merged[len(merged)-1].key
+		sp := cowSharedPrefixU16(minKey, maxKey)
 		builtRun = cowBulkRun{
 			minKey:       minKey,
 			maxKey:       maxKey,
 			entries:      merged,
 			entryBacking: mergedBacking,
 			bloom:        runBloom,
-			sharedPrefix: cowSharedPrefixU16(minKey, maxKey),
+			sharedPrefix: sp,
 			tier:         plan.outTier,
 		}
+		builtSuffix8 = cowBuildBulkSuffix8(merged, sp)
 	}
 
 	var next *cowBulkRuns
@@ -2301,6 +2476,10 @@ func cowBulkBuildAppendParallel(
 		}
 		next.inlineRuns[0] = builtRun
 		next.runs = next.inlineRuns[:1]
+		if builtSuffix8 != nil {
+			next.inlineSuffix8[0] = builtSuffix8
+			next.suffix8 = next.inlineSuffix8[:1]
+		}
 	} else {
 		outRuns := make([]cowBulkRun, plan.outRuns)
 		copy(outRuns, oldRuns[:plan.mergeStart])
@@ -2308,6 +2487,28 @@ func cowBulkBuildAppendParallel(
 			outRuns[i].entryBacking.retain()
 		}
 		outRuns[plan.mergeStart] = builtRun
+
+		var outSuffix8 [][]uint64
+		hasSuffix8 := builtSuffix8 != nil
+		lim := plan.mergeStart
+		if lim > len(oldSuffix8) {
+			lim = len(oldSuffix8)
+		}
+		if !hasSuffix8 {
+			for i := 0; i < lim; i++ {
+				if oldSuffix8[i] != nil {
+					hasSuffix8 = true
+					break
+				}
+			}
+		}
+		if hasSuffix8 {
+			outSuffix8 = make([][]uint64, plan.outRuns)
+			if lim > 0 {
+				copy(outSuffix8, oldSuffix8[:lim])
+			}
+			outSuffix8[plan.mergeStart] = builtSuffix8
+		}
 
 		totalCount := 0
 		minKey := outRuns[0].minKey
@@ -2322,10 +2523,11 @@ func cowBulkBuildAppendParallel(
 			}
 		}
 		next = &cowBulkRuns{
-			runs:   outRuns,
-			count:  totalCount,
-			minKey: minKey,
-			maxKey: maxKey,
+			runs:    outRuns,
+			count:   totalCount,
+			minKey:  minKey,
+			maxKey:  maxKey,
+			suffix8: outSuffix8,
 		}
 	}
 	next.refs.Store(1)
@@ -2349,13 +2551,19 @@ func cowKeyPrefix8AtSlow(s string, skip int) uint64 {
 	return v
 }
 
+// cowKeyPrefix8AtExact returns the 8 bytes of s starting at skip as a
+// big-endian uint64. Caller MUST guarantee len(s) >= skip+8.
+func cowKeyPrefix8AtExact(s string, skip int) uint64 {
+	return binary.BigEndian.Uint64(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s)), skip)), 8))
+}
+
 // cowKeyPrefix8At returns the 8 bytes of s starting at skip as a big-endian
 // uint64, zero-padded on the right if len(s)-skip < 8. For any two strings
 // sharing s[:skip], pA < pB strictly implies A < B, and pA > pB strictly
 // implies A > B (for all binary strings, including zero bytes and short keys).
 func cowKeyPrefix8At(s string, skip int) uint64 {
 	if len(s)-skip >= 8 {
-		return binary.BigEndian.Uint64(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s)), skip)), 8))
+		return cowKeyPrefix8AtExact(s, skip)
 	}
 	return cowKeyPrefix8AtSlow(s, skip)
 }

@@ -1391,10 +1391,6 @@ func marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena []byte, cfg 
 			reconstructed++
 			return nil
 		}
-		keyBytes, err := json.Marshal(key)
-		if err != nil {
-			return err
-		}
 		valueBytes, err := json.Marshal(value)
 		if err != nil {
 			return err
@@ -1403,7 +1399,9 @@ func marshalColumnReconstructedJSONObjectProjectedIntoBounded(arena []byte, cfg 
 			arena = append(arena, ',')
 		}
 		first = false
-		arena = append(arena, keyBytes...)
+		if arena, err = appendBoundedJSONString(arena, 0, 0, 0, key); err != nil {
+			return err
+		}
 		arena = append(arena, ':')
 		arena = append(arena, valueBytes...)
 		reconstructed++
@@ -1551,11 +1549,10 @@ func projectJSONDocument(raw []byte, projection *documentProjection, stats *Docu
 		if i != 0 {
 			out = append(out, ',')
 		}
-		keyJSON, err := json.Marshal(key)
-		if err != nil {
+		var err error
+		if out, err = appendBoundedJSONString(out, 0, 0, 0, key); err != nil {
 			return nil, err
 		}
-		out = append(out, keyJSON...)
 		out = append(out, ':')
 		value := obj[key]
 		if !utf8.Valid(value) || bytes.Contains(value, []byte(`\u`)) {
@@ -1588,9 +1585,8 @@ func projectJSONDocument(raw []byte, projection *documentProjection, stats *Docu
 }
 
 func marshalProjectedJSONObject(obj map[string]any, projection *documentProjection, stats *DocumentMaterializationStats) ([]byte, error) {
-	var b bytes.Buffer
-	b.WriteByte('{')
 	keys := make([]string, 0, len(obj))
+	capHint := 2
 	for key := range obj {
 		if !projection.wantsPath(key) {
 			if stats != nil {
@@ -1598,30 +1594,34 @@ func marshalProjectedJSONObject(obj map[string]any, projection *documentProjecti
 			}
 			continue
 		}
+		if len(keys) > 0 {
+			capHint++
+		}
+		capHint += len(key) + 4
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	out := make([]byte, 0, capHint)
+	out = append(out, '{')
 	for i, key := range keys {
 		if i != 0 {
-			b.WriteByte(',')
-		}
-		keyBytes, err := json.Marshal(key)
-		if err != nil {
-			return nil, err
+			out = append(out, ',')
 		}
 		valueBytes, err := json.Marshal(obj[key])
 		if err != nil {
 			return nil, err
 		}
-		b.Write(keyBytes)
-		b.WriteByte(':')
-		b.Write(valueBytes)
+		if out, err = appendBoundedJSONString(out, 0, 0, 0, key); err != nil {
+			return nil, err
+		}
+		out = append(out, ':')
+		out = append(out, valueBytes...)
 	}
-	b.WriteByte('}')
+	out = append(out, '}')
 	if stats != nil {
 		stats.FieldsReconstructed += uint64(len(keys))
 	}
-	return b.Bytes(), nil
+	return out, nil
 }
 
 func decodeColumnJSONObject(raw []byte) (map[string]any, error) {

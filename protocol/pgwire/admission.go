@@ -162,9 +162,10 @@ func (r *smallHostPressureReclaimer) maybeReclaimWithForce(force bool) bool {
 // queryAdmissionGate limits concurrently executing heavy queries in FIFO order
 // while letting trivial healthcheck/session/transaction probes bypass the gate.
 type queryAdmissionGate struct {
-	sem                chan struct{}
-	pressureReclaimer  *smallHostPressureReclaimer
-	oomPressurePending atomic.Bool
+	sem               chan struct{}
+	pressureReclaimer *smallHostPressureReclaimer
+	oomPressureSeq    atomic.Uint64
+	oomHandledSeq     atomic.Uint64
 }
 
 func newQueryAdmissionGate(limit int) *queryAdmissionGate {
@@ -192,14 +193,42 @@ func (g *queryAdmissionGate) markOOMPressure() {
 	if g == nil {
 		return
 	}
-	g.oomPressurePending.Store(true)
+	g.oomPressureSeq.Add(1)
 }
 
-func (g *queryAdmissionGate) consumeOOMPressure() bool {
+// hasPendingOOM reports whether an OOM notification has not yet been handled
+// by a completed forced reclaim.
+func (g *queryAdmissionGate) hasPendingOOM() bool {
 	if g == nil {
 		return false
 	}
-	return g.oomPressurePending.Swap(false)
+	return g.oomPressureSeq.Load() > g.oomHandledSeq.Load()
+}
+
+// reclaimPendingOrPressure triggers reclaim if either an unhandled OOM
+// notification is pending (force=true) or runtime memory exceeds the host
+// high-water threshold. A pending OOM is marked handled only if reclaim
+// actually runs, and only up to the sequence observed before reclaim started
+// so newer OOM notifications posted concurrently are never lost.
+func (g *queryAdmissionGate) reclaimPendingOrPressure() bool {
+	if g == nil || g.pressureReclaimer == nil {
+		return false
+	}
+	seq := g.oomPressureSeq.Load()
+	force := seq > g.oomHandledSeq.Load()
+	reclaimed := g.pressureReclaimer.maybeReclaimWithForce(force)
+	if force && reclaimed {
+		for {
+			cur := g.oomHandledSeq.Load()
+			if cur >= seq {
+				break
+			}
+			if g.oomHandledSeq.CompareAndSwap(cur, seq) {
+				break
+			}
+		}
+	}
+	return reclaimed
 }
 
 func (g *queryAdmissionGate) makeRelease() func() {

@@ -122,6 +122,41 @@ func TestArenaGroupTableCountDistinct_RealisticBudgetAndFailClosed(t *testing.T)
 		}
 	})
 
+	t.Run("exact_slice_growth_retries_smaller_cap_when_doubling_exceeds_budget", func(t *testing.T) {
+		aggSpecs := []compiledAggSpec{{op: AggCountDistinct}}
+		tbl, err := newArenaGroupTable(1, aggSpecs, NullSemanticsSQL, NewByteArena(0), NewValueArena(0), 0, nil)
+		if err != nil {
+			t.Fatalf("newArenaGroupTable: %v", err)
+		}
+		defer tbl.releaseMemory()
+		idx, err := tbl.findOrCreateGroup([]Value{Int64Value(1)})
+		if err != nil {
+			t.Fatalf("findOrCreateGroup: %v", err)
+		}
+		st := &tbl.aggs[idx]
+		st.op = AggCountDistinct
+
+		// Pre-fill a full slice of capacity 512 so the next distinct insert
+		// prefers doubling to 1024 (+512 * 80 = +40960 bytes).
+		for i := 0; i < 512; i++ {
+			if err := tbl.updateAggState(st, Int64Value(int64(i))); err != nil {
+				t.Fatalf("seed updateAggState(%d): %v", i, err)
+			}
+		}
+		ex := &tbl.aggExtras[st.extraIdx]
+		if len(ex.elems) != 512 || cap(ex.elems) != 512 {
+			t.Fatalf("expected full cap 512 slice, got len=%d cap=%d", len(ex.elems), cap(ex.elems))
+		}
+		// Allow exactly 1 extra Value slot + 1 hash entry (far less than +512 doubling).
+		tbl.maxMemBytes = tbl.memoryUsed() + valueElemSize + distinctElemHashEntryBytes
+		if err := tbl.updateAggState(st, Int64Value(99999)); err != nil {
+			t.Fatalf("expected tight exact +1 slice growth to succeed instead of failing doubling preflight: %v", err)
+		}
+		if st.count != 513 || cap(ex.elems) != 513 {
+			t.Fatalf("got count=%d cap=%d, want count=513 cap=513", st.count, cap(ex.elems))
+		}
+	})
+
 	t.Run("null_missing_and_add_to_set_parity", func(t *testing.T) {
 		aggSpecs := []compiledAggSpec{{op: AggCountDistinct}, {op: AggAddToSet}}
 		tbl, err := newArenaGroupTable(1, aggSpecs, NullSemanticsMongo, NewByteArena(0), NewValueArena(0), 0, nil)

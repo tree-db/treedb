@@ -2449,19 +2449,87 @@ func TestColumnBlockCache_PressureTrimEmergencyBypassAbove75Pct(t *testing.T) {
 		t.Fatalf("emergency trim double-evicted flat 90%% reading: afterSpike=%d got=%d", afterSpike, got)
 	}
 
-	// 5. Once GC completes past minNextTrimGCCycle, pending evicted bytes reset
+	// 5. Once GC completes past minNextTrimGCCycle, pending evicted batches reset
 	// so persistent pressure at 90% trims down to floor.
 	gcCycle.Store(10)
 	TrimGlobalColumnBlockCacheForPressure()
 	if got := cache.Stats().UsedBytes; got >= afterSpike {
 		t.Fatalf("expected further trim after GC advance: afterSpike=%d got=%d", afterSpike, got)
 	}
-	if got := cache.pendingTrimEvictedBytes.Load(); got == 0 && cache.Stats().UsedBytes < afterSpike {
-		t.Fatalf("expected pendingTrimEvictedBytes to reflect post-GC eviction")
+	cache.memTrimMu.Lock()
+	batchCount := len(cache.pendingTrimBatches)
+	cache.memTrimMu.Unlock()
+	if batchCount == 0 && cache.Stats().UsedBytes < afterSpike {
+		t.Fatalf("expected pendingTrimBatches to reflect post-GC eviction")
 	}
 	cache.Clear()
-	if got := cache.pendingTrimEvictedBytes.Load(); got != 0 {
-		t.Fatalf("Clear() left pendingTrimEvictedBytes=%d, want 0", got)
+	cache.memTrimMu.Lock()
+	afterClear := len(cache.pendingTrimBatches)
+	cache.memTrimMu.Unlock()
+	if afterClear != 0 {
+		t.Fatalf("Clear() left %d pendingTrimBatches, want 0", afterClear)
+	}
+}
+
+func TestColumnBlockCache_PressureTrimPerBatchExpiry(t *testing.T) {
+	const (
+		simLimit int64 = 40 << 20 // 40 MiB (65%=26MiB, 75%=30MiB, 50%=20MiB)
+		maxBytes int64 = 28 << 20
+	)
+	cache := newColumnBlockCache(maxBytes)
+	defer cache.Close()
+	restore := setGlobalColumnBlockCacheForTest(cache)
+	defer restore()
+
+	var (
+		usedBytes atomic.Int64
+		gcCycle   atomic.Uint64
+	)
+	cache.memLimitFn = func() int64 { return simLimit }
+	cache.memUsageFn = func() (int64, uint64, bool) { return usedBytes.Load(), gcCycle.Load(), true }
+
+	for i := 0; i < 192; i++ {
+		vals := make([]int64, 16384) // ~128 KiB each -> ~24 MiB total
+		vals[0] = (int64(3) << 40) + int64(i)
+		pk := i5BlockCachePartKey("/tmp/pressure_per_batch", "ns", uint32(i+1), 0)
+		if !cache.putGranule(pk, "c", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("putGranule %d failed", i)
+		}
+	}
+	initial := cache.Stats().UsedBytes
+
+	// Cycle 1: trim at 70% (28 MiB -> target 20 MiB, frees ~8 MiB, expires cycle 3).
+	gcCycle.Store(1)
+	usedBytes.Store(28 << 20)
+	TrimGlobalColumnBlockCacheForPressure()
+	after1 := cache.Stats().UsedBytes
+	freed1 := initial - after1
+	if freed1 < 6<<20 {
+		t.Fatalf("cycle 1 trim shed only %d bytes", freed1)
+	}
+
+	// Cycle 2: spike to 90% (36 MiB). Batch 1 (expires 3) is still active ->
+	// effectiveUsed = 36 - ~8 = ~28 MiB -> sheds ~8 MiB (expires cycle 4).
+	gcCycle.Store(2)
+	usedBytes.Store(36 << 20)
+	TrimGlobalColumnBlockCacheForPressure()
+	after2 := cache.Stats().UsedBytes
+	freed2 := after1 - after2
+	if freed2 < 6<<20 {
+		t.Fatalf("cycle 2 emergency trim shed only %d bytes", freed2)
+	}
+
+	// Cycle 3: batch 1 (expires 3) MUST expire while batch 2 (expires 4) stays
+	// discounted. At 36 MiB:
+	// - with stale cumulative discount (~16 MiB), effectiveUsed = 20 MiB (NO trim!)
+	// - with per-batch expiry (only ~8 MiB discounted), effectiveUsed = ~28 MiB > 26 MiB (TRIMS!)
+	gcCycle.Store(3)
+	usedBytes.Store(36 << 20)
+	TrimGlobalColumnBlockCacheForPressure()
+	after3 := cache.Stats().UsedBytes
+	if after3 >= after2-(4<<20) {
+		t.Fatalf("cycle 3 failed to expire batch 1 independently: after2=%d after3=%d (freed1=%d freed2=%d)",
+			after2, after3, freed1, freed2)
 	}
 }
 

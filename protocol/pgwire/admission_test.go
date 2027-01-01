@@ -1793,10 +1793,158 @@ func TestPGWire_AdmissionControl_LargeHostOOMTriggersForcedReclaim(t *testing.T)
 	if rOOM.err == nil {
 		t.Fatal("expected ErrMemoryLimitExceeded response")
 	}
-	if got := reclaimCalls.Load(); got == 0 {
-		t.Fatal("expected forced reclaim after ErrMemoryLimitExceeded on cap(sem)=4, got 0")
+	if got := reclaimCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 forced reclaim after ErrMemoryLimitExceeded (no double notify), got %d", got)
 	}
 	if len(srv.admission.sem) != 0 {
 		t.Fatalf("admission slot leaked: len(sem)=%d", len(srv.admission.sem))
+	}
+
+	// Verify pending OOM sequence semantics:
+	// 1) cooldown-blocked OOM stays pending until cooldown elapses
+	// 2) concurrent OOM raised during reclaim is NOT cleared
+	// 3) handled OOM does not trigger a second forced reclaim
+	seqGate := newQueryAdmissionGate(2)
+	seqNow := time.Unix(1700002000, 0)
+	var seqReclaims int
+	var bumpDuringReclaim bool
+	seqGate.pressureReclaimer.memLimitFn = func() int64 { return (192 << 30) / 10 }
+	seqGate.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 8 << 30, true }
+	seqGate.pressureReclaimer.nowFn = func() time.Time { return seqNow }
+	seqGate.pressureReclaimer.reclaimFn = func() {
+		seqReclaims++
+		if bumpDuringReclaim {
+			bumpDuringReclaim = false
+			seqGate.markOOMPressure()
+		}
+	}
+	// First reclaim runs and clears seq 1.
+	seqGate.markOOMPressure()
+	if !seqGate.reclaimPendingOrPressure() || seqReclaims != 1 || seqGate.hasPendingOOM() {
+		t.Fatalf("expected seq 1 handled: calls=%d pending=%v", seqReclaims, seqGate.hasPendingOOM())
+	}
+	// Next call with no new OOM must NOT reclaim again.
+	seqNow = seqNow.Add(smallHostPressureReclaimMinInterval)
+	if seqGate.reclaimPendingOrPressure() || seqReclaims != 1 {
+		t.Fatalf("expected no duplicate reclaim after handled OOM: calls=%d", seqReclaims)
+	}
+	// OOM arriving within cooldown must remain pending and fire once cooldown expires.
+	seqNow = seqNow.Add(smallHostPressureReclaimMinInterval - 10*time.Millisecond)
+	seqGate.markOOMPressure()
+	// Prime cooldown with a reclaim at t0.
+	seqNow = time.Unix(1700003000, 0)
+	bumpDuringReclaim = true
+	if !seqGate.reclaimPendingOrPressure() || seqReclaims != 2 || !seqGate.hasPendingOOM() {
+		t.Fatalf("expected concurrent OOM posted during reclaim to stay pending: calls=%d pending=%v",
+			seqReclaims, seqGate.hasPendingOOM())
+	}
+	// Immediately within cooldown: reclaim blocked, flag stays pending.
+	seqNow = seqNow.Add(50 * time.Millisecond)
+	if seqGate.reclaimPendingOrPressure() || seqReclaims != 2 || !seqGate.hasPendingOOM() {
+		t.Fatalf("expected cooldown to preserve pending OOM: calls=%d pending=%v",
+			seqReclaims, seqGate.hasPendingOOM())
+	}
+	// Once cooldown expires: preserved OOM fires and clears.
+	seqNow = seqNow.Add(smallHostPressureReclaimMinInterval)
+	if !seqGate.reclaimPendingOrPressure() || seqReclaims != 3 || seqGate.hasPendingOOM() {
+		t.Fatalf("expected preserved OOM to run after cooldown: calls=%d pending=%v",
+			seqReclaims, seqGate.hasPendingOOM())
+	}
+}
+
+func TestPGWire_AdmissionControl_SimpleOOMReclaimsBeforeQueuedWaiter(t *testing.T) {
+	q1Started := make(chan struct{})
+	q1Release := make(chan struct{})
+	var reclaimDone atomic.Bool
+	var q2SawReclaim atomic.Bool
+	var reclaimCalls atomic.Int32
+
+	drv := &disconnectTestDriver{
+		onQuery: func(ctx context.Context, q string) (driver.Rows, error) {
+			if strings.Contains(q, "q1_oom") {
+				close(q1Started)
+				<-q1Release
+				return nil, query.ErrMemoryLimitExceeded
+			}
+			if strings.Contains(q, "q2_after_oom") {
+				q2SawReclaim.Store(reclaimDone.Load())
+				return &disconnectStaticRows{vals: []string{"q2"}}, nil
+			}
+			return &disconnectStaticRows{vals: []string{"ok"}}, nil
+		},
+	}
+	srv, addr := startAdmissionTestServer(t, drv, 1)
+	srv.admission.pressureReclaimer.memLimitFn = func() int64 { return (192 << 30) / 10 } // 19.2 GiB
+	srv.admission.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 8 << 30, true }
+	srv.admission.pressureReclaimer.minInterval = 0
+	srv.admission.pressureReclaimer.reclaimFn = func() {
+		reclaimCalls.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		reclaimDone.Store(true)
+	}
+
+	c1 := dialPG(t, "tcp", addr, false)
+	c2 := dialPG(t, "tcp", addr, false)
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		wg.Wait()
+		c1.close()
+		c2.close()
+	})
+
+	q1Res := make(chan queryResult, 1)
+	q2Res := make(chan queryResult, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		q1Res <- c1.simpleQuery("SELECT ok FROM q1_oom")
+	}()
+	select {
+	case <-q1Started:
+	case <-time.After(3 * time.Second):
+		close(q1Release)
+		t.Fatal("timed out waiting for q1 to start")
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		q2Res <- c2.simpleQuery("SELECT ok FROM q2_after_oom")
+	}()
+	q2Queued := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		h := srv.backends[backendKey{pid: c2.pid, secret: c2.secret}]
+		srv.mu.Unlock()
+		if h != nil {
+			h.activeMu.Lock()
+			armed := h.activeCancel != nil
+			h.activeMu.Unlock()
+			if armed {
+				q2Queued = true
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !q2Queued {
+		close(q1Release)
+		t.Fatal("timed out waiting for q2 to queue behind q1")
+	}
+	close(q1Release)
+	wg.Wait()
+
+	if r1 := <-q1Res; r1.err == nil {
+		t.Fatalf("expected q1 ErrMemoryLimitExceeded, got nil")
+	}
+	if r2 := <-q2Res; r2.err != nil || len(r2.rows) != 1 || string(r2.rows[0][0]) != "q2" {
+		t.Fatalf("q2 unexpected result: %+v", r2)
+	}
+	if !q2SawReclaim.Load() {
+		t.Fatal("q2 started before q1's simple-query OOM reclaim completed")
+	}
+	if got := reclaimCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 forced reclaim for q1 OOM, got %d", got)
 	}
 }

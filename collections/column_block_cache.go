@@ -2606,16 +2606,21 @@ type columnBlockCache struct {
 	thrashSkipped     atomic.Uint64
 
 	// GOMEMLIMIT-aware adaptive cold-entry shedding state.
-	memTrimMu               sync.Mutex
-	memSamples              [3]metrics.Sample
-	lastTrimGCCycle         atomic.Uint64
-	minNextTrimGCCycle      atomic.Uint64
-	pendingTrimEvictedBytes atomic.Int64 // bytes unlinked since last completed post-trim GC cycle
-	hasTrimmed              atomic.Bool
-	memTrimFloorCap         int64                        // optional test override; <=0 -> defaultColumnBlockCacheMemTrimFloorMaxBytes
-	memLimitFn              func() int64                 // optional test hook; nil -> debug.SetMemoryLimit(-1)
-	memUsageFn              func() (int64, uint64, bool) // optional test hook; nil -> runtime/metrics
-	testEvictColdPassHook   func(pass int)               // optional test hook called after each evictColdBytes pass
+	memTrimMu             sync.Mutex
+	memSamples            [3]metrics.Sample
+	lastTrimGCCycle       atomic.Uint64
+	minNextTrimGCCycle    atomic.Uint64
+	pendingTrimBatches    []pendingTrimBatch // guarded by memTrimMu; per-batch GC expiry
+	hasTrimmed            atomic.Bool
+	memTrimFloorCap       int64                        // optional test override; <=0 -> defaultColumnBlockCacheMemTrimFloorMaxBytes
+	memLimitFn            func() int64                 // optional test hook; nil -> debug.SetMemoryLimit(-1)
+	memUsageFn            func() (int64, uint64, bool) // optional test hook; nil -> runtime/metrics
+	testEvictColdPassHook func(pass int)               // optional test hook called after each evictColdBytes pass
+}
+
+type pendingTrimBatch struct {
+	bytes       int64
+	expireCycle uint64
 }
 
 const (
@@ -4409,12 +4414,20 @@ func (c *columnBlockCache) trimForMemoryLimit(throttled bool, highWaterPct, targ
 	// postCycle+1 may have already been marking concurrently before unlink).
 	// For proactive pressure trims (!throttled), if runtime memory climbs past
 	// the 75% emergency mark before GC completes and remains above highWater
-	// even after discounting already-unlinked pre-GC evictions, shed the new
-	// excess immediately instead of pinning gigabytes across 2 stalled GC cycles.
+	// even after discounting still-unexpired pre-GC eviction batches, shed the
+	// new excess immediately instead of pinning gigabytes across stalled GCs.
 	if c.hasTrimmed.Load() {
-		if gcCycle > c.lastTrimGCCycle.Load() && gcCycle >= c.minNextTrimGCCycle.Load() {
-			c.pendingTrimEvictedBytes.Store(0)
-		} else {
+		kept := c.pendingTrimBatches[:0]
+		var pending int64
+		for _, b := range c.pendingTrimBatches {
+			if gcCycle < b.expireCycle {
+				kept = append(kept, b)
+				pending += b.bytes
+			}
+		}
+		c.pendingTrimBatches = kept
+
+		if gcCycle <= c.lastTrimGCCycle.Load() || gcCycle < c.minNextTrimGCCycle.Load() {
 			if throttled {
 				return 0
 			}
@@ -4423,7 +4436,6 @@ func (c *columnBlockCache) trimForMemoryLimit(throttled bool, highWaterPct, targ
 			if runtimeUsed <= emergencyWater {
 				return 0
 			}
-			pending := c.pendingTrimEvictedBytes.Load()
 			if pending >= effectiveUsed {
 				return 0
 			}
@@ -4458,7 +4470,14 @@ func (c *columnBlockCache) trimForMemoryLimit(throttled bool, highWaterPct, targ
 		}
 		c.lastTrimGCCycle.Store(postCycle)
 		c.minNextTrimGCCycle.Store(nextCycle)
-		c.pendingTrimEvictedBytes.Add(freed)
+		if n := len(c.pendingTrimBatches); n > 0 && c.pendingTrimBatches[n-1].expireCycle == nextCycle {
+			c.pendingTrimBatches[n-1].bytes += freed
+		} else {
+			c.pendingTrimBatches = append(c.pendingTrimBatches, pendingTrimBatch{
+				bytes:       freed,
+				expireCycle: nextCycle,
+			})
+		}
 		c.hasTrimmed.Store(true)
 	}
 	return freed
@@ -4844,10 +4863,12 @@ func (c *columnBlockCache) Clear() {
 	c.namespaces.clear()
 	c.cols.clear()
 	c.pruneColDictStates(nil)
+	c.memTrimMu.Lock()
+	c.pendingTrimBatches = nil
+	c.memTrimMu.Unlock()
 	c.hasTrimmed.Store(false)
 	c.minNextTrimGCCycle.Store(0)
 	c.lastTrimGCCycle.Store(0)
-	c.pendingTrimEvictedBytes.Store(0)
 }
 
 func (c *columnBlockCache) Close() {

@@ -1116,18 +1116,22 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			payloadDelta = 0
 		}
 		oldElemsCap := cap(ex.elems)
+		newElemsCap := oldElemsCap
 		var elemsGrowEst int64
-		if len(ex.elems) == oldElemsCap {
-			growElems := oldElemsCap
-			if growElems == 0 {
-				growElems = 1
-			} else if growElems >= 1024 {
-				growElems /= 4
+		needElemsGrow := len(ex.elems) == oldElemsCap
+		if needElemsGrow {
+			if oldElemsCap == 0 {
+				newElemsCap = 1
+			} else if oldElemsCap < 1024 {
+				newElemsCap = oldElemsCap * 2
+			} else {
+				growElems := oldElemsCap / 4
 				if growElems < 1 {
 					growElems = 1
 				}
+				newElemsCap = oldElemsCap + growElems
 			}
-			elemsGrowEst = int64(growElems) * valueElemSize
+			elemsGrowEst = int64(newElemsCap-oldElemsCap) * valueElemSize
 		}
 		oldIdxCap := cap(existingIdxs)
 		mapDelta := distinctElemHashEntryBytes
@@ -1139,17 +1143,42 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			}
 		}
 		if err := t.checkMemory(payloadDelta + elemsGrowEst + mapDelta); err != nil {
-			return err
+			if !needElemsGrow || newElemsCap <= oldElemsCap+1 {
+				return err
+			}
+			// Preferred geometric growth didn't fit; retry with the largest
+			// capacity that still admits the next element (down to oldElemsCap+1).
+			minCap := oldElemsCap + 1
+			if avail := t.remainingMemoryBudget() - payloadDelta - mapDelta; avail >= valueElemSize {
+				fitCap := oldElemsCap + int(avail/valueElemSize)
+				if fitCap < minCap {
+					fitCap = minCap
+				}
+				if fitCap < newElemsCap {
+					newElemsCap = fitCap
+				} else {
+					newElemsCap = minCap
+				}
+			} else {
+				newElemsCap = minCap
+			}
+			elemsGrowEst = int64(newElemsCap-oldElemsCap) * valueElemSize
+			if err := t.checkMemory(payloadDelta + elemsGrowEst + mapDelta); err != nil {
+				return err
+			}
 		}
 		cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 		if err != nil {
 			return err
 		}
 		newIdx := len(ex.elems)
-		ex.elems = append(ex.elems, cv)
-		if newCap := cap(ex.elems); newCap > oldElemsCap {
-			t.extraBytes += int64(newCap-oldElemsCap) * valueElemSize
+		if needElemsGrow {
+			grown := make([]Value, len(ex.elems), newElemsCap)
+			copy(grown, ex.elems)
+			ex.elems = grown
+			t.extraBytes += int64(newElemsCap-oldElemsCap) * valueElemSize
 		}
+		ex.elems = append(ex.elems, cv)
 		newIdxs := append(existingIdxs, newIdx)
 		ex.elemHash[h] = newIdxs
 		if !hasHash {

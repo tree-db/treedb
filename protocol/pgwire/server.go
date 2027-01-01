@@ -729,6 +729,7 @@ type connHandler struct {
 	hasCustomSearchPath bool
 	searchPathTouched   bool
 	inImplicitBatch     bool
+	oomNotified         bool
 	localSessionUndo    []localSessionUndoEntry
 	dbName              string
 	rawBaseCtx          context.Context
@@ -1537,12 +1538,14 @@ func (c *connHandler) noteMemoryLimitError() {
 	collections.TrimGlobalColumnBlockCacheForPressure()
 	if c.srv.admission != nil {
 		c.srv.admission.markOOMPressure()
-		c.srv.admission.reclaimPressure(true)
+		c.srv.admission.reclaimPendingOrPressure()
 	}
 }
 
 func (c *connHandler) failExtended(err error) error {
-	if errors.Is(err, query.ErrMemoryLimitExceeded) {
+	notified := c.oomNotified
+	c.oomNotified = false
+	if errors.Is(err, query.ErrMemoryLimitExceeded) && !notified {
 		c.noteMemoryLimitError()
 	}
 	if !c.hasExplicitTx() {
@@ -1566,7 +1569,9 @@ func (c *connHandler) failExtended(err error) error {
 }
 
 func (c *connHandler) failSimple(err error) error {
-	if errors.Is(err, query.ErrMemoryLimitExceeded) {
+	notified := c.oomNotified
+	c.oomNotified = false
+	if errors.Is(err, query.ErrMemoryLimitExceeded) && !notified {
 		c.noteMemoryLimitError()
 	}
 	if !c.hasExplicitTx() && (c.hasImplicitTx() || c.implicitAdvExit != nil || len(c.isolation.changes) != 0 || len(c.localSessionUndo) != 0) {
@@ -1709,26 +1714,25 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 	// so stale dictionaries do not stack with concurrent heavy queries.
 	// Heavier synchronous GC + debug.FreeOSMemory only runs when runtime memory
 	// crosses high-water (>65% on <=5 GiB hosts, >=75% on >5 GiB hosts) or
-	// after an ErrMemoryLimitExceeded error.
-	forceReclaim := c.srv.admission.consumeOOMPressure()
+	// while an unhandled ErrMemoryLimitExceeded notification is pending.
 	collections.TrimGlobalColumnBlockCacheForPressure()
-	if forceReclaim {
-		c.srv.admission.reclaimPressure(true)
+	if c.srv.admission.hasPendingOOM() {
+		c.srv.admission.reclaimPendingOrPressure()
 	}
 	origRel := rel
 	var released atomic.Bool
 	rel = func() {
 		if released.CompareAndSwap(false, true) {
 			defer origRel()
-			force := c.srv.admission.consumeOOMPressure()
 			collections.TrimGlobalColumnBlockCacheForPressure()
-			c.srv.admission.reclaimPressure(force)
+			c.srv.admission.reclaimPendingOrPressure()
 		}
 	}
 	return rel, nil, nil
 }
 
 func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sqlErr error, wireErr error) {
+	c.oomNotified = false
 	// Transaction control statements are handled first (including in 'E' state).
 	if handled, err := c.tryHandleTxnControl(ctx, stmt); handled {
 		return err, nil
@@ -1749,6 +1753,12 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 		}
 		if release != nil {
 			defer release()
+			defer func() {
+				if errors.Is(sqlErr, query.ErrMemoryLimitExceeded) {
+					c.srv.admission.markOOMPressure()
+					c.oomNotified = true
+				}
+			}()
 		}
 	}
 

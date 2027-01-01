@@ -1663,6 +1663,137 @@ func autocommitUpdateFromOptions(ctx context.Context) collections.TransactionOpt
 	return collections.TransactionOptions{Isolation: collections.IsolationReadCommitted}
 }
 
+// execAutocommitUpdateFromTx runs a standalone autocommit UPDATE ... FROM
+// statement inside an MVCC transaction while holding the shared DDL barrier
+// lock and target-table read lock in canonical lock order
+// (txDDLBarrierLockKey -> table). Holding the target-table read lock lets
+// concurrent non-RETURNING UPDATE ... FROM statements execute in parallel
+// under MVCC row locking / RC delta rebases while serializing against
+// UPDATE ... FROM ... RETURNING and direct ExecUpdate table write locks.
+func (c *sqlConn) execAutocommitUpdateFromTx(ctx context.Context, table string, opts collections.TransactionOptions, fn func(txCtx context.Context) (driver.Result, error)) (driver.Result, error) {
+	if err := c.acquireTxDDLReadLock(ctx); err != nil {
+		return nil, err
+	}
+	defer func() {
+		releaseTxDDLUnlock(c.detachTxDDLUnlock())
+	}()
+	unlockTable, err := acquireTableReadLock(ctx, c.connector.mgr, table)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockTable()
+	txCtx := withTableLockHeld(ctx)
+	return c.execAutocommitInConstraintTxWithOptions(txCtx, opts, func() (driver.Result, error) {
+		return fn(txCtx)
+	})
+}
+
+func autocommitUpdateFromStats(format collections.DocumentFormat, affected int64) UpdateStats {
+	var st UpdateStats
+	if affected <= 0 {
+		return st
+	}
+	if affected > 1 {
+		st.ChunksExecuted = 1
+	}
+	if format == collections.DocumentFormatJSON {
+		st.JSONPatchUsed = affected
+	}
+	return st
+}
+
+// updateFromEligibleForMVCCTx checks whether targetTable and every real
+// collection referenced by fromRef / fromJoins (reusing the existing SQL
+// relation walkers and expanding persisted SQL views recursively) support MVCC
+// transactions in tx.MetaView. It returns (false, "", false) for
+// retained-columnar storage, buffered indexed overlay roots, or unresolvable
+// relations so autocommit callers fall back to serialized ExecUpdate.
+// hasVolatileView reports whether any expanded persisted view definition
+// contains a volatile source expression.
+func updateFromEligibleForMVCCTx(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	targetTable string,
+	fromRef *TableRef,
+	fromJoins []*JoinClause,
+) (bool, collections.DocumentFormat, bool) {
+	if mgr == nil || !mgr.UsesNativeCommandWALApply() {
+		return false, "", false
+	}
+	seen := make(map[string]bool, 2+len(fromJoins))
+	visitedViews := make(map[string]bool)
+	queue := make([]string, 0, 2+len(fromJoins))
+	if targetTable != "" {
+		seen[targetTable] = true
+		queue = append(queue, targetTable)
+	}
+	walkTableRefPtr(fromRef, nil, seen, &queue)
+	for _, j := range fromJoins {
+		walkJoinTableRefs(j, nil, seen, &queue)
+	}
+	var (
+		targetFmt       collections.DocumentFormat
+		hasVolatileView bool
+	)
+	for i := 0; i < len(queue); i++ {
+		name := queue[i]
+		if name == "" {
+			continue
+		}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			if i > 0 && errors.Is(err, collections.ErrCollectionNotFound) {
+				viewSel, isView, vErr := LookupViewSelect(ctx, mgr, name)
+				if vErr != nil || !isView || viewSel == nil {
+					return false, "", false
+				}
+				if !visitedViews[name] {
+					visitedViews[name] = true
+					if selectHasVolatileSource(viewSel) {
+						hasVolatileView = true
+					}
+					walkSelectTableRefs(viewSel, nil, seen, &queue)
+				}
+				continue
+			}
+			return false, "", false
+		}
+		if i == 0 {
+			targetFmt = normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+		}
+		if !collectionMetaEligibleForMVCCTx(mgr, col.Meta()) {
+			return false, "", false
+		}
+		if partMeta, isPart, pErr := lookupPartitionedParent(mgr, name); pErr != nil {
+			return false, "", false
+		} else if isPart {
+			for _, child := range partMeta.Children {
+				if child.Name == "" {
+					continue
+				}
+				childCol, cErr := mgr.OpenCollection(child.Name)
+				if cErr != nil || !collectionMetaEligibleForMVCCTx(mgr, childCol.Meta()) {
+					return false, "", false
+				}
+			}
+		}
+	}
+	return true, targetFmt, hasVolatileView
+}
+
+func collectionMetaEligibleForMVCCTx(mgr *collections.CollectionManager, meta collections.CollectionMeta) bool {
+	if mgr == nil || !mgr.UsesNativeCommandWALApply() {
+		return false
+	}
+	if cfg := meta.Options.ColumnStore; cfg != nil && cfg.Enabled && cfg.RetainedPayload != collections.ColumnRetainedPayloadFull {
+		return false
+	}
+	if meta.Options.BufferedIndexedOverlayRoots && meta.Options.BufferedIndexedWrites && len(meta.Indexes) > 0 {
+		return false
+	}
+	return true
+}
+
 // execAutocommitInConstraintTx wraps a single autocommit DML statement in an
 // internal MVCC transaction so CHECK/FK validation and CASCADE/SET NULL actions
 // are 100% atomic.

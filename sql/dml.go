@@ -7557,6 +7557,214 @@ func releaseMultiDMLJoinScratch(s *multiDMLJoinScratch, n int) {
 // UPDATE ... FROM and DELETE ... USING semantics).
 //
 // When loadTable is non-nil (explicit MVCC transactions), all collections are
+// testAfterMultiDMLJoin is an optional test-only hook invoked inside
+// evalMultiDMLJoin right before returning a successful join result.
+var testAfterMultiDMLJoin atomic.Pointer[func()]
+
+// testMultiDMLFromEval is an optional test-only hook invoked inside
+// evalMultiDMLJoin each time FROM / JOIN sources are evaluated (not on cache hit).
+var testMultiDMLFromEval atomic.Pointer[func()]
+
+type multiDMLFromCacheKey struct{}
+
+// multiDMLFromCache retains evaluated volatile FROM / JOIN source rows across
+// evalMultiDMLJoinWithRCLock snapshot-refresh retries so volatile or
+// side-effecting expressions in FROM execute exactly once per statement.
+type multiDMLFromCache struct {
+	fromTbl     *memTable
+	budgetBytes int64
+	evaluated   bool
+}
+
+func withMultiDMLFromCache(ctx context.Context, cache *multiDMLFromCache) context.Context {
+	if cache == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, multiDMLFromCacheKey{}, cache)
+}
+
+func multiDMLFromCacheFromCtx(ctx context.Context) *multiDMLFromCache {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(multiDMLFromCacheKey{}).(*multiDMLFromCache)
+	return c
+}
+
+func (c *multiDMLFromCache) release() {
+	if c == nil || c.fromTbl == nil {
+		return
+	}
+	c.fromTbl.releaseOwnedSlab()
+	c.fromTbl = nil
+}
+
+func updateFromHasVolatileSource(fromRef *TableRef, fromJoins []*JoinClause) bool {
+	if tableRefHasVolatileSource(fromRef) {
+		return true
+	}
+	for _, j := range fromJoins {
+		if joinClauseHasVolatileSource(j) {
+			return true
+		}
+	}
+	return false
+}
+
+func funcNameIsVolatileForFrom(name string) bool {
+	upper := strings.ToUpper(name)
+	bare := strings.TrimPrefix(upper, "PG_CATALOG.")
+	return isVolatileBuiltinName(upper) || isVolatileBuiltinName(bare) ||
+		isVolatileGeneratedFuncName(upper) || isVolatileGeneratedFuncName(bare)
+}
+
+func tableRefHasVolatileSource(ref *TableRef) bool {
+	if ref == nil {
+		return false
+	}
+	if ref.TableFunc != nil {
+		if funcNameIsVolatileForFrom(ref.TableFunc.Name) {
+			return true
+		}
+		for _, arg := range ref.TableFunc.Args {
+			if exprHasVolatileSource(arg) {
+				return true
+			}
+		}
+	}
+	if ref.Subquery != nil && selectHasVolatileSource(ref.Subquery) {
+		return true
+	}
+	return false
+}
+
+func joinClauseHasVolatileSource(j *JoinClause) bool {
+	if j == nil {
+		return false
+	}
+	if j.TableFunc != nil {
+		if funcNameIsVolatileForFrom(j.TableFunc.Name) {
+			return true
+		}
+		for _, arg := range j.TableFunc.Args {
+			if exprHasVolatileSource(arg) {
+				return true
+			}
+		}
+	}
+	if j.Subquery != nil && selectHasVolatileSource(j.Subquery) {
+		return true
+	}
+	return j.OnExpr != nil && exprHasVolatileSource(j.OnExpr)
+}
+
+func selectHasVolatileSource(sel *SelectStmt) bool {
+	if sel == nil {
+		return false
+	}
+	for _, cte := range sel.With {
+		if cte != nil && selectHasVolatileSource(cte.Query) {
+			return true
+		}
+	}
+	for _, row := range sel.Values {
+		for _, e := range row {
+			if exprHasVolatileSource(e) {
+				return true
+			}
+		}
+	}
+	for _, item := range sel.Select {
+		if !item.Star && exprHasVolatileSource(item.Expr) {
+			return true
+		}
+	}
+	if tableRefHasVolatileSource(&sel.From) || joinClauseHasVolatileSource(sel.Join) {
+		return true
+	}
+	for _, j := range sel.ExtraJoins {
+		if joinClauseHasVolatileSource(j) {
+			return true
+		}
+	}
+	if exprHasVolatileSource(sel.Where) || exprHasVolatileSource(sel.Having) ||
+		exprHasVolatileSource(sel.Limit) || exprHasVolatileSource(sel.Offset) {
+		return true
+	}
+	for _, e := range sel.GroupBy {
+		if exprHasVolatileSource(e) {
+			return true
+		}
+	}
+	for _, ob := range sel.OrderBy {
+		if exprHasVolatileSource(ob.Expr) {
+			return true
+		}
+	}
+	if sel.recursive != nil && sel.recursive.term != nil && selectHasVolatileSource(sel.recursive.term) {
+		return true
+	}
+	if sel.setOp != nil {
+		for _, br := range sel.setOp.branches {
+			if selectHasVolatileSource(br.rhs) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exprHasVolatileSource(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		switch n := cur.(type) {
+		case *FuncExpr:
+			if funcNameIsVolatileForFrom(n.Name) {
+				found = true
+				return cur, false, false, nil
+			}
+			for _, ob := range n.OrderBy {
+				if exprHasVolatileSource(ob.Expr) {
+					found = true
+					return cur, false, false, nil
+				}
+			}
+			for _, ob := range n.WithinGroup {
+				if exprHasVolatileSource(ob.Expr) {
+					found = true
+					return cur, false, false, nil
+				}
+			}
+		case *SubqueryExpr:
+			if selectHasVolatileSource(n.Query) {
+				found = true
+				return cur, false, false, nil
+			}
+			return cur, false, false, nil
+		case *ExistsExpr:
+			if selectHasVolatileSource(n.Query) {
+				found = true
+				return cur, false, false, nil
+			}
+			return cur, false, false, nil
+		case *InSubqueryExpr:
+			if exprHasVolatileSource(n.Child) || selectHasVolatileSource(n.Query) {
+				found = true
+				return cur, false, false, nil
+			}
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return found
+}
+
 // loaded through the transaction's RYOW snapshot.
 func evalMultiDMLJoin(
 	ctx context.Context,
@@ -7627,102 +7835,125 @@ func evalMultiDMLJoin(
 	if fromRef.Lateral {
 		return nil, fmt.Errorf("%w: LATERAL is not supported in UPDATE FROM / DELETE USING", ErrUnsupportedSQL)
 	}
+	fromCache := multiDMLFromCacheFromCtx(ctx)
 	var (
 		fromTbl *memTable
 		err     error
 	)
-	if fromRef.TableFunc != nil {
-		fromTbl, err = ec.evalTableFunc(fromRef.TableFunc, fromRef.Alias, fromRef.ColumnAliases, nil)
-		if err != nil {
-			return nil, err
-		}
-	} else if fromRef.Subquery != nil {
-		if sub := fromRef.Subquery; len(sub.Values) > 0 && len(sub.With) == 0 && len(sub.OrderBy) == 0 && sub.Limit == nil && sub.Offset == nil && sub.setOp == nil && sub.recursive == nil && !sub.Distinct {
-			// Fresh unshared VALUES subquery: evaluate directly and rename/alias in place.
-			// Borrow from the DML slab pool only when len(fromJoins) == 0 so
-			// source joins (execMemJoin) never carry leading VALUES pool rounding slack.
-			subTbl, sErr := ec.evalValuesListWithOptions(sub, nil, len(fromJoins) == 0, fromRef.Alias, fromRef.ColumnAliases)
-			if sErr != nil {
-				return nil, sErr
+	if fromCache != nil && fromCache.evaluated {
+		fromTbl = fromCache.fromTbl
+		if fromCache.budgetBytes > 0 {
+			if err := ec.budget.addBytes(fromCache.budgetBytes); err != nil {
+				return nil, err
 			}
-			// Safe to release subTbl's pooled []query.Value backing slab once
-			// evalMultiDMLJoin finishes: all matched values are shallow-copied
-			// into joinedTbl.rows (Bytes/Elems live outside the pooled slab),
-			// and callers of evalMultiDMLJoin only ever inspect fromTbl metadata
-			// (columns, colIndex, rootAliases, asPGArrayCols), never fromTbl.rows.
-			defer subTbl.releaseOwnedSlab()
-			fromTbl = subTbl
-		} else {
-			subTbl, sErr := ec.evalSelect(fromRef.Subquery, nil)
-			if sErr != nil {
-				return nil, sErr
-			}
-			subTbl = normalizeDerivedMemTable(subTbl, fromRef.Subquery)
-			if len(fromRef.ColumnAliases) > 0 {
-				subTbl, sErr = renameMemTableColumns(subTbl, fromRef.Alias, fromRef.ColumnAliases)
-				if sErr != nil {
-					return nil, sErr
-				}
-			}
-			fromTbl = subTbl.cloneWithAlias(fromRef.Alias, "")
 		}
 	} else {
-		fromTbl, err = ec.loadTableSource(fromRef.Name, fromAlias)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if fromAlias == "doc" && fromTbl != nil {
-		fromTbl.explicitDocRootAlias = true
-		fromTbl.docRootIsDeclaredCol = false
-	}
-
-	for idx, j := range fromJoins {
-		if j.Lateral {
-			return nil, fmt.Errorf("%w: LATERAL is not supported in UPDATE FROM / DELETE USING", ErrUnsupportedSQL)
-		}
-		rightAlias := j.Alias
-		if rightAlias == "" {
-			if j.TableFunc != nil {
-				rightAlias = strings.ToLower(j.TableFunc.Name)
-			} else {
-				rightAlias = bareTableQualifier(j.Table)
+		if fromRef.TableFunc != nil {
+			fromTbl, err = ec.evalTableFunc(fromRef.TableFunc, fromRef.Alias, fromRef.ColumnAliases, nil)
+			if err != nil {
+				return nil, err
 			}
-		}
-		var rightTbl *memTable
-		var jErr error
-		if j.TableFunc != nil {
-			rightTbl, jErr = ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, nil)
-			if jErr != nil {
-				return nil, jErr
-			}
-		} else if j.Subquery != nil {
-			subTbl, sErr := ec.evalSelect(j.Subquery, nil)
-			if sErr != nil {
-				return nil, sErr
-			}
-			subTbl = normalizeDerivedMemTable(subTbl, j.Subquery)
-			if len(j.ColumnAliases) > 0 {
-				subTbl, sErr = renameMemTableColumns(subTbl, rightAlias, j.ColumnAliases)
+		} else if fromRef.Subquery != nil {
+			if sub := fromRef.Subquery; len(sub.Values) > 0 && len(sub.With) == 0 && len(sub.OrderBy) == 0 && sub.Limit == nil && sub.Offset == nil && sub.setOp == nil && sub.recursive == nil && !sub.Distinct {
+				// Fresh unshared VALUES subquery: evaluate directly and rename/alias in place.
+				// Borrow from the DML slab pool only when len(fromJoins) == 0 and no
+				// volatile-source cache retains fromTbl across retries.
+				subTbl, sErr := ec.evalValuesListWithOptions(sub, nil, len(fromJoins) == 0 && fromCache == nil, fromRef.Alias, fromRef.ColumnAliases)
 				if sErr != nil {
 					return nil, sErr
 				}
+				if fromCache == nil {
+					// Safe to release subTbl's pooled []query.Value backing slab once
+					// evalMultiDMLJoin finishes: all matched values are shallow-copied
+					// into joinedTbl.rows (Bytes/Elems live outside the pooled slab),
+					// and callers of evalMultiDMLJoin only ever inspect fromTbl metadata
+					// (columns, colIndex, rootAliases, asPGArrayCols), never fromTbl.rows.
+					defer subTbl.releaseOwnedSlab()
+				}
+				fromTbl = subTbl
+			} else {
+				subTbl, sErr := ec.evalSelect(fromRef.Subquery, nil)
+				if sErr != nil {
+					return nil, sErr
+				}
+				subTbl = normalizeDerivedMemTable(subTbl, fromRef.Subquery)
+				if len(fromRef.ColumnAliases) > 0 {
+					subTbl, sErr = renameMemTableColumns(subTbl, fromRef.Alias, fromRef.ColumnAliases)
+					if sErr != nil {
+						return nil, sErr
+					}
+				}
+				fromTbl = subTbl.cloneWithAlias(fromRef.Alias, "")
 			}
-			rightTbl = subTbl.cloneWithAlias(rightAlias, "")
 		} else {
-			rightTbl, jErr = ec.loadTableSource(j.Table, rightAlias)
+			fromTbl, err = ec.loadTableSource(fromRef.Name, fromAlias)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if fromAlias == "doc" && fromTbl != nil {
+			fromTbl.explicitDocRootAlias = true
+			fromTbl.docRootIsDeclaredCol = false
+		}
+
+		for idx, j := range fromJoins {
+			if j.Lateral {
+				return nil, fmt.Errorf("%w: LATERAL is not supported in UPDATE FROM / DELETE USING", ErrUnsupportedSQL)
+			}
+			rightAlias := j.Alias
+			if rightAlias == "" {
+				if j.TableFunc != nil {
+					rightAlias = strings.ToLower(j.TableFunc.Name)
+				} else {
+					rightAlias = bareTableQualifier(j.Table)
+				}
+			}
+			var rightTbl *memTable
+			var jErr error
+			if j.TableFunc != nil {
+				rightTbl, jErr = ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, nil)
+				if jErr != nil {
+					return nil, jErr
+				}
+			} else if j.Subquery != nil {
+				subTbl, sErr := ec.evalSelect(j.Subquery, nil)
+				if sErr != nil {
+					return nil, sErr
+				}
+				subTbl = normalizeDerivedMemTable(subTbl, j.Subquery)
+				if len(j.ColumnAliases) > 0 {
+					subTbl, sErr = renameMemTableColumns(subTbl, rightAlias, j.ColumnAliases)
+					if sErr != nil {
+						return nil, sErr
+					}
+				}
+				rightTbl = subTbl.cloneWithAlias(rightAlias, "")
+			} else {
+				rightTbl, jErr = ec.loadTableSource(j.Table, rightAlias)
+				if jErr != nil {
+					return nil, jErr
+				}
+			}
+			lAlias, lTable := "", ""
+			if idx == 0 {
+				lAlias = fromAlias
+				lTable = fromRef.Name
+			}
+			fromTbl, jErr = ec.execMemJoin(fromTbl, lAlias, lTable, rightTbl, rightAlias, j)
 			if jErr != nil {
 				return nil, jErr
 			}
 		}
-		lAlias, lTable := "", ""
-		if idx == 0 {
-			lAlias = fromAlias
-			lTable = fromRef.Name
+		if hook := testMultiDMLFromEval.Load(); hook != nil {
+			(*hook)()
 		}
-		fromTbl, jErr = ec.execMemJoin(fromTbl, lAlias, lTable, rightTbl, rightAlias, j)
-		if jErr != nil {
-			return nil, jErr
+		if fromCache != nil {
+			if fromTbl != nil {
+				fromTbl.detachPooledSlabToExact()
+			}
+			fromCache.fromTbl = fromTbl
+			fromCache.budgetBytes = ec.budget.used
+			fromCache.evaluated = true
 		}
 	}
 
@@ -8343,6 +8574,9 @@ func evalMultiDMLJoin(
 		pooledMatchedRawDocs = nil
 	}
 
+	if hook := testAfterMultiDMLJoin.Load(); hook != nil {
+		(*hook)()
+	}
 	return &multiDMLJoinResult{
 		ec:                   ec,
 		curScope:             curScope,

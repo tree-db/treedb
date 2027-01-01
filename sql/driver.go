@@ -2647,12 +2647,26 @@ func (c *sqlConn) execDMLASTCore(ctx context.Context, stmt Stmt, params []ParamV
 			})
 		}
 		if s.From != nil && len(s.Returning) == 0 && c.connector.mgr.UsesNativeCommandWALApply() {
-			return c.execAutocommitInConstraintTxWithOptions(ctx, autocommitUpdateFromOptions(ctx), func() (driver.Result, error) {
-				if useParams {
-					return c.execDMLASTInTxParams(ctx, stmt, params)
+			if eligible, targetFmt, viewVolatile := updateFromEligibleForMVCCTx(ctx, c.connector.mgr, s.Table, s.From, s.FromJoins); eligible {
+				execCtx := ctx
+				if viewVolatile || updateFromHasVolatileSource(s.From, s.FromJoins) {
+					fromCache := &multiDMLFromCache{}
+					execCtx = withMultiDMLFromCache(execCtx, fromCache)
+					defer fromCache.release()
 				}
-				return c.execDMLASTInTx(ctx, stmt, args)
-			})
+				res, err := c.execAutocommitUpdateFromTx(execCtx, s.Table, autocommitUpdateFromOptions(execCtx), func(txCtx context.Context) (driver.Result, error) {
+					if useParams {
+						return c.execDMLASTInTxParams(txCtx, stmt, params)
+					}
+					return c.execDMLASTInTx(txCtx, stmt, args)
+				})
+				if err == nil && res != nil {
+					if n, nErr := res.RowsAffected(); nErr == nil && n > 0 {
+						c.connector.recordUpdateStats(autocommitUpdateFromStats(targetFmt, n))
+					}
+				}
+				return res, err
+			}
 		}
 		if len(s.Returning) > 0 {
 			rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)

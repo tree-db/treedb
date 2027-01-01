@@ -198,34 +198,41 @@ func (s *cb1b5TupleSpill) Append(partIdx int, tup []query.Value) error {
 	buf := s.bufs[partIdx]
 	needCap := int64(len(buf) + encodedLen)
 	if needCap > s.bufCaps[partIdx] {
-		delta := needCap - s.bufCaps[partIdx]
-		if !queryspill.TryReserveAtomicMem(&s.curMem, &s.peakMem, delta, s.maxMem) {
-			// Flush current partition first and retry with an empty buffer.
-			if s.recs[partIdx] > 0 {
-				if err := s.flushPart(partIdx); err != nil {
-					return err
-				}
-			}
-			s.releaseBufMem(partIdx)
-			buf = nil
-			needCap = int64(encodedLen)
-			// Reclaim buffers from other partitions if needed to fit this record.
-			for !queryspill.TryReserveAtomicMem(&s.curMem, &s.peakMem, needCap, s.maxMem) {
-				if !s.evictLargestBuf() {
-					return query.ErrMemoryLimitExceeded
-				}
-			}
-			s.bufCaps[partIdx] = needCap
-		} else {
-			s.bufCaps[partIdx] = needCap
+		newCap := needCap
+		if s.bufCaps[partIdx] > 0 && s.bufCaps[partIdx]*2 > newCap && s.bufCaps[partIdx]*2 <= int64(s.chunkTarget) {
+			newCap = s.bufCaps[partIdx] * 2
 		}
+		delta := newCap - s.bufCaps[partIdx]
+		if !queryspill.TryReserveAtomicMem(&s.curMem, &s.peakMem, delta, s.maxMem) {
+			// Try exact needCap before evicting.
+			if newCap != needCap && queryspill.TryReserveAtomicMem(&s.curMem, &s.peakMem, needCap-s.bufCaps[partIdx], s.maxMem) {
+				newCap = needCap
+			} else {
+				// Flush current partition first and retry with an empty buffer.
+				if s.recs[partIdx] > 0 {
+					if err := s.flushPart(partIdx); err != nil {
+						return err
+					}
+				}
+				s.releaseBufMem(partIdx)
+				buf = nil
+				newCap = int64(encodedLen)
+				// Reclaim buffers from other partitions if needed to fit this record.
+				for !queryspill.TryReserveAtomicMem(&s.curMem, &s.peakMem, newCap, s.maxMem) {
+					if !s.evictLargestBuf() {
+						return query.ErrMemoryLimitExceeded
+					}
+				}
+			}
+		}
+		// Allocate exact reserved capacity BEFORE copying so Go's append never
+		// silently allocates past s.maxMem.
+		grown := make([]byte, len(buf), int(newCap))
+		copy(grown, buf)
+		buf = grown
+		s.bufCaps[partIdx] = newCap
 	}
 	buf = cb1b5AppendEncodedValueTuple(buf, tup)
-	// Account for any extra slice capacity allocated by Go's append growth.
-	if extra := int64(cap(buf)) - s.bufCaps[partIdx]; extra > 0 {
-		s.curMem.Add(extra)
-		s.bufCaps[partIdx] = int64(cap(buf))
-	}
 	s.bufs[partIdx] = buf
 	s.recs[partIdx]++
 	if len(buf) >= s.chunkTarget {
@@ -352,7 +359,9 @@ func cb1b5EncodedValueSize(v query.Value) int {
 		return 1
 	case query.KindBool:
 		return 2
-	case query.KindInt64, query.KindDateTime, query.KindUint64, query.KindFloat64:
+	case query.KindInt64:
+		return 10
+	case query.KindDateTime, query.KindUint64, query.KindFloat64:
 		return 9
 	case query.KindString, query.KindObjectID:
 		return 1 + cb1b5UvarintLen(uint64(len(v.Bytes))) + len(v.Bytes)
@@ -390,7 +399,16 @@ func cb1b5AppendEncodedValue(dst []byte, v query.Value) []byte {
 			return append(dst, 1)
 		}
 		return append(dst, 0)
-	case query.KindInt64, query.KindDateTime:
+	case query.KindInt64:
+		var unit byte
+		if v.IsMicroTimestamp() {
+			unit = 1
+		}
+		var b [9]byte
+		b[0] = unit
+		binary.LittleEndian.PutUint64(b[1:9], uint64(v.I64))
+		return append(dst, b[:]...)
+	case query.KindDateTime:
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], uint64(v.I64))
 		return append(dst, b[:]...)
@@ -464,11 +482,19 @@ func cb1b5DecodeValue(src []byte, pos, depth int) (query.Value, int, error) {
 		}
 		return query.BoolValue(src[pos] != 0), pos + 1, nil
 	case query.KindInt64:
-		if len(src)-pos < 8 {
+		if len(src)-pos < 9 {
 			return query.Value{}, 0, fmt.Errorf("cb1b5: truncated int64 value")
 		}
-		u := binary.LittleEndian.Uint64(src[pos : pos+8])
-		return query.Int64Value(int64(u)), pos + 8, nil
+		unit := src[pos]
+		u := binary.LittleEndian.Uint64(src[pos+1 : pos+9])
+		switch unit {
+		case 0:
+			return query.Int64Value(int64(u)), pos + 9, nil
+		case 1:
+			return query.MicroTimestampValue(int64(u)), pos + 9, nil
+		default:
+			return query.Value{}, 0, fmt.Errorf("cb1b5: unknown int64 timestamp unit %d", unit)
+		}
 	case query.KindDateTime:
 		if len(src)-pos < 8 {
 			return query.Value{}, 0, fmt.Errorf("cb1b5: truncated datetime value")
@@ -672,10 +698,10 @@ func cb1b5EvalSetOpSpilled(
 	)
 	checkResultAppend := func(r []query.Value) error {
 		rb := estimateRowBytes(r)
-		resBytes += rb
-		if budget != nil && budget.maxResultBytes > 0 && resBytes > budget.maxResultBytes {
-			return fmt.Errorf("%w: query result limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, resBytes, budget.maxResultBytes)
+		if budget != nil && budget.maxResultBytes > 0 && resBytes+rb > budget.maxResultBytes {
+			return fmt.Errorf("%w: query result limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, resBytes+rb, budget.maxResultBytes)
 		}
+		resBytes += rb
 		return nil
 	}
 
@@ -884,9 +910,20 @@ func cb1b5OuterDomainKey(e Expr) string {
 	if !ok || id == nil || len(id.Parts) == 0 {
 		return ""
 	}
-	// Fold only unquoted identifiers and preserve exact spelling for quoted
-	// identifiers so "IP" and "ip" never collide.
-	return id.PostgresPart(len(id.Parts) - 1)
+	// Preserve the full resolved field path (folding only unquoted parts via
+	// PostgresPart) so nested paths like o.a.x and o.b.x never collide and
+	// quoted "IP" and "ip" never collide. Only strip a leading part when the
+	// caller explicitly matches it via cb1b5OuterDomainKeyForScope.
+	if len(id.Parts) == 1 {
+		return id.PostgresPart(0)
+	}
+	var b []byte
+	for i := range id.Parts {
+		p := id.PostgresPart(i)
+		b = binary.AppendUvarint(b, uint64(len(p)))
+		b = append(b, p...)
+	}
+	return string(b)
 }
 
 func (d *cb1b5OuterDomain) addPred(colExpr Expr, predTemplate Expr) {
@@ -908,6 +945,15 @@ func (d *cb1b5OuterDomain) addPred(colExpr Expr, predTemplate Expr) {
 		outerKey: colExpr,
 		preds:    []Expr{predTemplate},
 	})
+}
+
+func cb1b5PickUnusedCTEName(ctes map[string]*memTable, base string) string {
+	for i := 0; ; i++ {
+		cand := fmt.Sprintf("%s_%d", base, i)
+		if _, exists := ctes[cand]; !exists {
+			return cand
+		}
+	}
 }
 
 func (d *cb1b5OuterDomain) hasCol(colExpr Expr) bool {
@@ -1592,16 +1638,19 @@ func (ec *extendedExecCtx) cb1b5EvalCTEScalarAggDirect(
 	valSize := int64(80)
 	if k == 1 {
 		intAccs := make(map[int64]*windowAggAcc)
+		var intAccsBytes int64
 		allInt64 := true
 		for i, row := range src.rows {
 			if i&4095 == 0 {
 				if err := ec.ctx.Err(); err != nil {
+					ec.budget.releaseBytes(intAccsBytes)
 					return nil, false, true, err
 				}
 			}
 			if whereCE != nil {
 				ok, err := whereCE.evalBool(row)
 				if err != nil {
+					ec.budget.releaseBytes(intAccsBytes)
 					return nil, false, true, err
 				}
 				if !ok {
@@ -1610,6 +1659,7 @@ func (ec *extendedExecCtx) cb1b5EvalCTEScalarAggDirect(
 			}
 			kv, err := keyCEs[0].eval(row)
 			if err != nil {
+				ec.budget.releaseBytes(intAccsBytes)
 				return nil, false, true, err
 			}
 			if kv.IsNullOrMissing() {
@@ -1623,14 +1673,18 @@ func (ec *extendedExecCtx) cb1b5EvalCTEScalarAggDirect(
 			if !aggFn.Star {
 				av, err = argCE.eval(row)
 				if err != nil {
+					ec.budget.releaseBytes(intAccsBytes)
 					return nil, false, true, err
 				}
 			}
 			acc, exists := intAccs[kv.I64]
 			if !exists {
-				if err := ec.budget.addBytes(8 + valSize + 32); err != nil {
+				delta := 8 + valSize + 32
+				if err := ec.budget.addBytes(delta); err != nil {
+					ec.budget.releaseBytes(intAccsBytes)
 					return nil, false, true, err
 				}
+				intAccsBytes += delta
 				acc = &windowAggAcc{op: aggFn.Name, star: aggFn.Star}
 				intAccs[kv.I64] = acc
 			}
@@ -1648,6 +1702,7 @@ func (ec *extendedExecCtx) cb1b5EvalCTEScalarAggDirect(
 				EmptyVal:   emptyVal,
 			}, isUUID, true, nil
 		}
+		ec.budget.releaseBytes(intAccsBytes)
 	}
 
 	type genEntry struct {
@@ -1765,8 +1820,11 @@ func cb1b5RewriteSmallScalarAggConjunctToNative(bin *BinaryExpr, agg *resolvedSc
 		branches = make([]Expr, 0, len(keys))
 		for _, k := range keys {
 			v := agg.Int64Map[k]
-			if v.IsNullOrMissing() || !isNativeInListScalarValue(v) {
+			if v.IsNullOrMissing() {
 				continue
+			}
+			if !isNativeInListScalarValue(v) {
+				return nil, false
 			}
 			branches = append(branches, &BinaryExpr{
 				Op:    query.OpAnd,
@@ -1799,8 +1857,11 @@ func cb1b5RewriteSmallScalarAggConjunctToNative(bin *BinaryExpr, agg *resolvedSc
 			if len(ent.key) != 1 || ent.key[0].IsNullOrMissing() || !isNativeInListScalarValue(ent.key[0]) {
 				return nil, false
 			}
-			if ent.val.IsNullOrMissing() || !isNativeInListScalarValue(ent.val) {
+			if ent.val.IsNullOrMissing() {
 				continue
+			}
+			if !isNativeInListScalarValue(ent.val) {
+				return nil, false
 			}
 			branches = append(branches, &BinaryExpr{
 				Op:    query.OpAnd,

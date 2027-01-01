@@ -322,6 +322,44 @@ func TestValuesSetOp_QuerySpillExceptAndUnion_Q022(t *testing.T) {
 		t.Fatalf("256 KiB budget must trigger set-op spill for oversized input")
 	}
 
+	// Remove unused warning helper if any; test MicroTimestampValue round-trip (top-level + nested).
+	microTop := query.MicroTimestampValue(1500000)
+	microArr := query.ArrayValue([]query.Value{microTop, query.Int64Value(1500000)})
+	microObj := query.ObjectValue([]query.Value{query.StringValue("ts"), microTop})
+	mEnc := cb1b5AppendEncodedValueTuple(nil, []query.Value{microTop, microArr, microObj})
+	mDec, mNext, err := cb1b5DecodeValueTuple(mEnc, 0)
+	if err != nil || mNext != len(mEnc) {
+		t.Fatalf("MicroTimestampValue decode failed: err=%v next=%d len=%d", err, mNext, len(mEnc))
+	}
+	if !mDec[0].IsMicroTimestamp() || mDec[0].I64 != 1500000 {
+		t.Fatalf("top-level micro timestamp lost tag: %+v", mDec[0])
+	}
+	if !mDec[1].Elems[0].IsMicroTimestamp() || mDec[1].Elems[1].IsMicroTimestamp() {
+		t.Fatalf("nested array micro timestamp tag mismatch: %+v", mDec[1])
+	}
+	if !mDec[2].Elems[1].IsMicroTimestamp() {
+		t.Fatalf("nested object micro timestamp tag mismatch: %+v", mDec[2])
+	}
+
+	// Verify nested field paths o.a.x vs o.b.x never collide in cb1b5OuterDomainKey.
+	oAX := &IdentExpr{Parts: []string{"o", "a", "x"}}
+	oBX := &IdentExpr{Parts: []string{"o", "b", "x"}}
+	if cb1b5OuterDomainKey(oAX) == cb1b5OuterDomainKey(oBX) {
+		t.Fatalf("nested paths o.a.x and o.b.x collided in cb1b5OuterDomainKey")
+	}
+	// Verify cb1b5RewriteSmallScalarAggConjunctToNative declines non-scalar (e.g. MIN(array)).
+	arrAgg := &resolvedScalarAggSubqueryExpr{
+		OuterExprs: []Expr{&IdentExpr{Parts: []string{"k"}}},
+		Int64Map: map[int64]query.Value{
+			1: query.ArrayValue([]query.Value{query.Int64Value(10), query.Int64Value(20)}),
+		},
+		EmptyVal: query.NullValue(),
+	}
+	arrBin := &BinaryExpr{Op: query.OpEq, Left: &IdentExpr{Parts: []string{"v"}}, Right: arrAgg}
+	if _, ok := cb1b5RewriteSmallScalarAggConjunctToNative(arrBin, arrAgg, &IdentExpr{Parts: []string{"v"}}, nil); ok {
+		t.Fatalf("expected non-scalar MIN(array) scalar agg rewrite to decline")
+	}
+
 	// Quoted "IP" and "ip" must NOT collide in cb1b5OuterDomainKey.
 	qUpper := &IdentExpr{Parts: []string{"IP"}, quotedParts: []bool{true}}
 	qLower := &IdentExpr{Parts: []string{"ip"}, quotedParts: []bool{true}}
@@ -528,6 +566,51 @@ func TestValuesSetOp_QuerySpillExceptAndUnion_Q022(t *testing.T) {
 		}
 		if cb1b5OuterDomainPushdownOps.Load() <= pushBefore {
 			t.Fatalf("expected MIN/MAX outer domain pushdown on > 8192 candidate keys")
+		}
+	})
+
+	// --- SQL toUnixTimestamp(fromUnixTimestamp64Micro(1500000)) across spill ---
+	t.Run("micro_timestamp_sql_spill_roundtrip", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE cb1b5_micro_t (id BIGINT, ts BIGINT) ENGINE = column`); err != nil {
+			t.Fatalf("CREATE TABLE cb1b5_micro_t: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cb1b5_micro_t VALUES (1, 1500000)`); err != nil {
+			t.Fatalf("INSERT cb1b5_micro_t: %v", err)
+		}
+		// Ensure MicroTimestampValue round-trips through cb1b5EvalSetOpSpilled.
+		lhs := [][]query.Value{{query.MicroTimestampValue(1500000)}}
+		rhs := [][]query.Value{{query.MicroTimestampValue(9999999)}}
+		out, _, err := cb1b5EvalSetOpSpilled(context.Background(), valuesSetOpExcept, lhs, rhs, newMemBudget(query.QueryOptions{MaxMemoryBytes: 512 << 10}))
+		if err != nil {
+			t.Fatalf("cb1b5EvalSetOpSpilled(micro): %v", err)
+		}
+		if len(out) != 1 || !out[0][0].IsMicroTimestamp() || out[0][0].I64 != 1500000 {
+			t.Fatalf("spilled micro timestamp mismatch: %+v", out)
+		}
+		got := cb1b5ReadAllRows(t, db, `SELECT toUnixTimestamp(fromUnixTimestamp64Micro(ts)) FROM cb1b5_micro_t`)
+		if len(got) != 1 || got[0][0] != "1" {
+			t.Fatalf("toUnixTimestamp(fromUnixTimestamp64Micro(1500000)) = %v, want [[1]]", got)
+		}
+	})
+
+	// --- Column-aliased derived table must decline cb1b5TryOuterDerivedOrCTEExists ---
+	t.Run("derived_column_aliases_declined", func(t *testing.T) {
+		stmt := cb1b5ParseSelect(t, `SELECT u.uid
+			FROM (SELECT userid FROM cb1b5_dec_hits WHERE advengineid <> 0) u(uid)
+			WHERE EXISTS (SELECT 1 FROM cb1b5_dec_hits h WHERE h.userid = u.uid AND h.advengineid = 0)`)
+		ec := &extendedExecCtx{
+			ctx:    context.Background(),
+			mgr:    mgr,
+			opts:   query.QueryOptions{NullSemantics: query.NullSemanticsSQL},
+			budget: newMemBudget(query.QueryOptions{}),
+			ctes:   make(map[string]*memTable),
+		}
+		_, handled, err := ec.cb1b5TryOuterDerivedOrCTEExists(stmt, nil)
+		if err != nil {
+			t.Fatalf("column-aliased derived check returned err: %v", err)
+		}
+		if handled {
+			t.Fatalf("column-aliased derived table must be declined")
 		}
 	})
 
@@ -951,6 +1034,51 @@ func TestDecorrelate_OuterFilterPushdown_RegionAgg_AndQuerySpillSemiJoin_Q027_Q0
 		}
 		if cb1b5OuterDomainPushdownOps.Load() <= pushBefore {
 			t.Fatalf("expected MIN/MAX outer domain pushdown on > 8192 candidate keys")
+		}
+	})
+
+	// --- SQL toUnixTimestamp(fromUnixTimestamp64Micro(1500000)) across spill ---
+	t.Run("micro_timestamp_sql_spill_roundtrip", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE cb1b5_micro_t (id BIGINT, ts BIGINT) ENGINE = column`); err != nil {
+			t.Fatalf("CREATE TABLE cb1b5_micro_t: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cb1b5_micro_t VALUES (1, 1500000)`); err != nil {
+			t.Fatalf("INSERT cb1b5_micro_t: %v", err)
+		}
+		// Ensure MicroTimestampValue round-trips through cb1b5EvalSetOpSpilled.
+		lhs := [][]query.Value{{query.MicroTimestampValue(1500000)}}
+		rhs := [][]query.Value{{query.MicroTimestampValue(9999999)}}
+		out, _, err := cb1b5EvalSetOpSpilled(context.Background(), valuesSetOpExcept, lhs, rhs, newMemBudget(query.QueryOptions{MaxMemoryBytes: 512 << 10}))
+		if err != nil {
+			t.Fatalf("cb1b5EvalSetOpSpilled(micro): %v", err)
+		}
+		if len(out) != 1 || !out[0][0].IsMicroTimestamp() || out[0][0].I64 != 1500000 {
+			t.Fatalf("spilled micro timestamp mismatch: %+v", out)
+		}
+		got := cb1b5ReadAllRows(t, db, `SELECT toUnixTimestamp(fromUnixTimestamp64Micro(ts)) FROM cb1b5_micro_t`)
+		if len(got) != 1 || got[0][0] != "1" {
+			t.Fatalf("toUnixTimestamp(fromUnixTimestamp64Micro(1500000)) = %v, want [[1]]", got)
+		}
+	})
+
+	// --- Column-aliased derived table must decline cb1b5TryOuterDerivedOrCTEExists ---
+	t.Run("derived_column_aliases_declined", func(t *testing.T) {
+		stmt := cb1b5ParseSelect(t, `SELECT u.uid
+			FROM (SELECT userid FROM cb1b5_dec_hits WHERE advengineid <> 0) u(uid)
+			WHERE EXISTS (SELECT 1 FROM cb1b5_dec_hits h WHERE h.userid = u.uid AND h.advengineid = 0)`)
+		ec := &extendedExecCtx{
+			ctx:    context.Background(),
+			mgr:    mgr,
+			opts:   query.QueryOptions{NullSemantics: query.NullSemanticsSQL},
+			budget: newMemBudget(query.QueryOptions{}),
+			ctes:   make(map[string]*memTable),
+		}
+		_, handled, err := ec.cb1b5TryOuterDerivedOrCTEExists(stmt, nil)
+		if err != nil {
+			t.Fatalf("column-aliased derived check returned err: %v", err)
+		}
+		if handled {
+			t.Fatalf("column-aliased derived table must be declined")
 		}
 	})
 

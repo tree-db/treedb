@@ -3217,7 +3217,7 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 	if outer != nil || stmt == nil || stmt.Where == nil {
 		return nil, false, nil
 	}
-	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil {
+	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil || len(stmt.From.ColumnAliases) > 0 {
 		return nil, false, nil
 	}
 
@@ -3470,7 +3470,7 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 		filtered.rows = outRows
 	}
 
-	const tmpCTEName = "__cb1b5_exists_res"
+	tmpCTEName := cb1b5PickUnusedCTEName(ec.ctes, "__cb1b5_exists_res")
 	prevTmp, hadPrev := ec.ctes[tmpCTEName]
 	ec.ctes[tmpCTEName] = filtered
 	defer func() {
@@ -3798,7 +3798,7 @@ func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
 									if sErr != nil {
 										return nil, nil, false, false, sErr
 									}
-									const tmpCTEName = "__cb1b5_exists_phys_res"
+									tmpCTEName := cb1b5PickUnusedCTEName(ec.ctes, "__cb1b5_exists_phys_res")
 									prevTmp, hadPrev := ec.ctes[tmpCTEName]
 									ec.ctes[tmpCTEName] = filtered
 									defer func() {

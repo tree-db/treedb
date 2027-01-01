@@ -939,25 +939,6 @@ func (e *pairDistSpillEmitter) emitGroup(fillBorrowed func([]Value), materialize
 	seq := e.groupSeq
 	e.groupSeq++
 
-	if e.useDirectLim {
-		if e.skipped < e.offset {
-			e.skipped++
-			return nil
-		}
-		owned := materializeOwned()
-		rowBytes := tupleApproxBytes(owned)
-		if !e.mem.reserve(rowBytes) {
-			return ErrMemoryLimitExceeded
-		}
-		e.tupleMem += rowBytes
-		e.tuples = append(e.tuples, owned)
-		e.rowsEmitted++
-		if len(e.tuples) >= e.limit {
-			e.stop = true
-		}
-		return nil
-	}
-
 	if e.cp.havingExpr != nil {
 		fillBorrowed(e.tupScratch)
 		ok, err := e.cp.havingExpr.EvalBool(e.tupScratch, RowMeta{}, &e.scratch.RowArena, e.schema.sem)
@@ -968,6 +949,28 @@ func (e *pairDistSpillEmitter) emitGroup(fillBorrowed func([]Value), materialize
 		if !ok {
 			return nil
 		}
+	}
+
+	if e.useDirectLim {
+		if e.skipped < e.offset {
+			e.skipped++
+			return nil
+		}
+		if len(e.tuples) >= e.limit {
+			return nil
+		}
+		owned := materializeOwned()
+		rowBytes := tupleApproxBytes(owned)
+		if !e.mem.reserve(rowBytes) {
+			return ErrMemoryLimitExceeded
+		}
+		e.tupleMem += rowBytes
+		e.tuples = append(e.tuples, owned)
+		e.rowsEmitted++
+		if e.cp.havingExpr == nil && len(e.tuples) >= e.limit {
+			e.stop = true
+		}
+		return nil
 	}
 
 	if e.useSink {
@@ -1971,7 +1974,7 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpillWithPriorScan(
 			emitter.keep = math.MaxInt
 		}
 		emitter.keyScratch = make([]Value, len(cp.orderBy))
-	case !cp.plan.Distinct && len(cp.orderBy) == 0 && cp.havingExpr == nil && cp.plan.Limit > 0:
+	case !cp.plan.Distinct && len(cp.orderBy) == 0 && cp.plan.Limit > 0:
 		emitter.useDirectLim = true
 	}
 

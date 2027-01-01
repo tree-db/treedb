@@ -24,6 +24,7 @@ type lane struct {
 	walFastCond    *sync.Cond
 	walFastQueue   []walFastItem
 	walFastHead    int
+	walFastStarted bool
 	walFastClosed  bool
 	walLiveBytes   atomic.Int64
 	walClosedBytes atomic.Int64

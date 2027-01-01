@@ -18702,8 +18702,6 @@ func (db *DB) startWALWriter(l *lane) {
 	l.walFastCond = sync.NewCond(&l.walFastMu)
 	db.wg.Add(1)
 	go db.walWriteLoop(l)
-	db.wg.Add(1)
-	go db.walFastLoop(l)
 }
 
 func (db *DB) startVlogWriter(l *lane) {
@@ -22762,6 +22760,11 @@ func (db *DB) appendWALFast(l *lane, record logRecord) error {
 		ack.wg.Done()
 		walAckPool.Put(ack)
 		return errWALClosed
+	}
+	if !l.walFastStarted {
+		l.walFastStarted = true
+		db.wg.Add(1)
+		go db.walFastLoop(l)
 	}
 	l.walFastQueue = append(l.walFastQueue, walFastItem{record: record, ack: ack})
 	l.walFastCond.Signal()

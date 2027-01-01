@@ -724,6 +724,8 @@ func TestPrepareCombinedNativePrimaryKWayMerge_ConcurrentTransfers(t *testing.T)
 	debit := rebaseAddDelta(-amount, 0, errors.New("underflow"))
 	credit := rebaseAddDelta(amount, 0, errors.New("overflow"))
 
+	var ready sync.WaitGroup
+	ready.Add(workers)
 	start := make(chan struct{})
 	errs := make([]error, workers)
 	var wg sync.WaitGroup
@@ -731,6 +733,7 @@ func TestPrepareCombinedNativePrimaryKWayMerge_ConcurrentTransfers(t *testing.T)
 	for w := 0; w < workers; w++ {
 		go func(worker int) {
 			defer wg.Done()
+			ready.Done()
 			<-start
 			for step := 0; step < txPerWorker; step++ {
 				from := (worker + step) % numAccounts
@@ -769,6 +772,7 @@ func TestPrepareCombinedNativePrimaryKWayMerge_ConcurrentTransfers(t *testing.T)
 			}
 		}(w)
 	}
+	ready.Wait()
 	close(start)
 	wg.Wait()
 	for w, cErr := range errs {

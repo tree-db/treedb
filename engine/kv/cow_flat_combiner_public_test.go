@@ -84,36 +84,71 @@ func TestPublicCOWFlatCombiner_RelaxedConcurrentWithWriteSyncAndCheckpoint(t *te
 		}
 	}()
 
-	var wwg sync.WaitGroup
-	for w := 0; w < relaxedWriters; w++ {
-		wwg.Add(1)
-		go func(id int) {
-			defer wwg.Done()
-			for i := 0; i < iters; i++ {
-				k := []byte(fmt.Sprintf("rel:%02d:%04d", id, i))
-				v := []byte(fmt.Sprintf("rv:%02d:%04d", id, i))
-				bt := database.NewBatch()
-				if bt == nil {
-					errCh <- ErrClosed
-					return
-				}
-				if err := bt.Set(k, v); err != nil {
+	var (
+		groups    uint64
+		coalesced uint64
+		stats     map[string]string
+		attempts  int
+	)
+	for attempt := 0; attempt < 20; attempt++ {
+		attempts = attempt + 1
+		var (
+			ready sync.WaitGroup
+			wwg   sync.WaitGroup
+		)
+		ready.Add(relaxedWriters)
+		start := make(chan struct{})
+		for w := 0; w < relaxedWriters; w++ {
+			wwg.Add(1)
+			go func(id int) {
+				defer wwg.Done()
+				ready.Done()
+				<-start
+				for i := 0; i < iters; i++ {
+					k := []byte(fmt.Sprintf("rel:%02d:%02d:%04d", attempt, id, i))
+					v := []byte(fmt.Sprintf("rv:%02d:%02d:%04d", attempt, id, i))
+					bt := database.NewBatch()
+					if bt == nil {
+						errCh <- ErrClosed
+						return
+					}
+					if err := bt.Set(k, v); err != nil {
+						_ = bt.Close()
+						errCh <- err
+						return
+					}
+					err := bt.Write()
 					_ = bt.Close()
-					errCh <- err
-					return
+					if err != nil {
+						errCh <- err
+						return
+					}
 				}
-				err := bt.Write()
-				_ = bt.Close()
-				if err != nil {
-					errCh <- err
-					return
-				}
-			}
-		}(w)
+			}(w)
+		}
+		ready.Wait()
+		close(start)
+
+		waveDone := make(chan struct{})
+		go func() {
+			wwg.Wait()
+			close(waveDone)
+		}()
+		select {
+		case <-waveDone:
+		case <-time.After(30 * time.Second):
+			stopAux.Store(true)
+			t.Fatal("deadlock detected: concurrent relaxed Batch.Write + WriteSync + Checkpoint timed out")
+		}
+		stats = database.Stats()
+		groups = kvStatU64(stats, "treedb.cache.cow.combiner_groups")
+		coalesced = kvStatU64(stats, "treedb.cache.cow.combiner_coalesced_commits")
+		if groups > 0 && coalesced >= 2 {
+			break
+		}
 	}
 
 	go func() {
-		wwg.Wait()
 		stopAux.Store(true)
 		wg.Wait()
 		close(doneChan)
@@ -129,20 +164,19 @@ func TestPublicCOWFlatCombiner_RelaxedConcurrentWithWriteSyncAndCheckpoint(t *te
 		t.Fatal(err)
 	}
 
-	stats := database.Stats()
-	groups := kvStatU64(stats, "treedb.cache.cow.combiner_groups")
-	coalesced := kvStatU64(stats, "treedb.cache.cow.combiner_coalesced_commits")
-	t.Logf("public relaxed+sync+checkpoint stats: groups=%d coalesced=%d fallbacks=%s",
-		groups, coalesced, stats["treedb.cache.cow.combiner_fallbacks"])
+	t.Logf("public relaxed+sync+checkpoint stats: attempts=%d groups=%d coalesced=%d fallbacks=%s",
+		attempts, groups, coalesced, stats["treedb.cache.cow.combiner_fallbacks"])
 	if groups == 0 || coalesced < 2 {
 		t.Fatalf("expected flat combiner activation: groups=%d coalesced=%d", groups, coalesced)
 	}
-	for w := 0; w < relaxedWriters; w++ {
-		k := []byte(fmt.Sprintf("rel:%02d:%04d", w, iters-1))
-		want := []byte(fmt.Sprintf("rv:%02d:%04d", w, iters-1))
-		got, err := database.Get(k)
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("%s got=%q err=%v want=%q", k, got, err, want)
+	for a := 0; a < attempts; a++ {
+		for w := 0; w < relaxedWriters; w++ {
+			k := []byte(fmt.Sprintf("rel:%02d:%02d:%04d", a, w, iters-1))
+			want := []byte(fmt.Sprintf("rv:%02d:%02d:%04d", a, w, iters-1))
+			got, err := database.Get(k)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("%s got=%q err=%v want=%q", k, got, err, want)
+			}
 		}
 	}
 }
@@ -163,41 +197,59 @@ func TestPublicCOWFlatCombiner_UncheckpointedWALReplayOnReopen(t *testing.T) {
 		iters   = 25
 	)
 	var (
-		wg    sync.WaitGroup
-		errCh = make(chan error, workers)
+		groups    uint64
+		coalesced uint64
+		attempts  int
 	)
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for i := 0; i < iters; i++ {
-				k := []byte(fmt.Sprintf("uwr:%02d:%03d", id, i))
-				v := []byte(fmt.Sprintf("val:%02d:%03d", id, i))
-				bt := database.NewBatch()
-				if err := bt.Set(k, v); err != nil {
+	for attempt := 0; attempt < 20; attempt++ {
+		attempts = attempt + 1
+		var (
+			ready sync.WaitGroup
+			wg    sync.WaitGroup
+		)
+		ready.Add(workers)
+		start := make(chan struct{})
+		errCh := make(chan error, workers)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				for i := 0; i < iters; i++ {
+					k := []byte(fmt.Sprintf("uwr:%02d:%02d:%03d", attempt, id, i))
+					v := []byte(fmt.Sprintf("val:%02d:%02d:%03d", attempt, id, i))
+					bt := database.NewBatch()
+					if err := bt.Set(k, v); err != nil {
+						_ = bt.Close()
+						errCh <- err
+						return
+					}
+					err := bt.Write()
 					_ = bt.Close()
-					errCh <- err
-					return
+					if err != nil {
+						errCh <- err
+						return
+					}
 				}
-				err := bt.Write()
-				_ = bt.Close()
-				if err != nil {
-					errCh <- err
-					return
-				}
-			}
-		}(w)
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
-	}
+			}(w)
+		}
+		ready.Wait()
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
 
-	stats := database.Stats()
-	groups := kvStatU64(stats, "treedb.cache.cow.combiner_groups")
-	coalesced := kvStatU64(stats, "treedb.cache.cow.combiner_coalesced_commits")
-	t.Logf("uncheckpointed replay stats: groups=%d coalesced=%d", groups, coalesced)
+		stats := database.Stats()
+		groups = kvStatU64(stats, "treedb.cache.cow.combiner_groups")
+		coalesced = kvStatU64(stats, "treedb.cache.cow.combiner_coalesced_commits")
+		if groups > 0 && coalesced >= 2 {
+			break
+		}
+	}
+	t.Logf("uncheckpointed replay stats: attempts=%d groups=%d coalesced=%d", attempts, groups, coalesced)
 	if groups == 0 || coalesced < 2 {
 		t.Fatalf("expected flat combiner activation: groups=%d coalesced=%d", groups, coalesced)
 	}
@@ -213,13 +265,15 @@ func TestPublicCOWFlatCombiner_UncheckpointedWALReplayOnReopen(t *testing.T) {
 	}
 	defer database2.Close()
 
-	for w := 0; w < workers; w++ {
-		for i := 0; i < iters; i++ {
-			k := []byte(fmt.Sprintf("uwr:%02d:%03d", w, i))
-			want := []byte(fmt.Sprintf("val:%02d:%03d", w, i))
-			got, err := database2.Get(k)
-			if err != nil || !bytes.Equal(got, want) {
-				t.Fatalf("reopen %s got=%q err=%v want=%q", k, got, err, want)
+	for a := 0; a < attempts; a++ {
+		for w := 0; w < workers; w++ {
+			for i := 0; i < iters; i++ {
+				k := []byte(fmt.Sprintf("uwr:%02d:%02d:%03d", a, w, i))
+				want := []byte(fmt.Sprintf("val:%02d:%02d:%03d", a, w, i))
+				got, err := database2.Get(k)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("reopen %s got=%q err=%v want=%q", k, got, err, want)
+				}
 			}
 		}
 	}

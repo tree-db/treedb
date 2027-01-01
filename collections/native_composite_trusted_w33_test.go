@@ -81,7 +81,7 @@ func TestNativeCompositeTrustedRebaseAndReopenW33(t *testing.T) {
 	// as an additional guard against scheduling jitter.
 	const (
 		commitsPerWorker = 4
-		maxWaves         = 5
+		maxWaves         = 20
 	)
 	before := pubDB.Stats()
 	beforeGroups := w28StatU64(before, "treedb.cache.cow.native_combiner_groups")

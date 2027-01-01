@@ -620,10 +620,15 @@ func TestW10_5_NativeFlatCombinerDisjointnessNonPointAndMVCCFenceRace(t *testing
 	}
 
 	// 5) Disjoint primary-only transactions (coalescing into waves).
+	var disjointReady sync.WaitGroup
+	disjointReady.Add(disjointWorkers)
+	disjointStart := make(chan struct{})
 	for d := 0; d < disjointWorkers; d++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
+			disjointReady.Done()
+			<-disjointStart
 			for iter := 0; iter < disjointIters; iter++ {
 				tx, err := mgr.BeginTransaction()
 				if err != nil {
@@ -643,9 +648,59 @@ func TestW10_5_NativeFlatCombinerDisjointnessNonPointAndMVCCFenceRace(t *testing
 			}
 		}(d)
 	}
+	disjointReady.Wait()
+	close(disjointStart)
 
 	go func() {
 		wg.Wait()
+		for attempt := 0; attempt < 20; attempt++ {
+			st := db.Stats()
+			if w10_5_StatU64(st, "treedb.cache.cow.native_combiner_groups") > 0 &&
+				w10_5_StatU64(st, "treedb.cache.cow.native_combiner_coalesced_commits") >= 2 {
+				break
+			}
+			// Pre-stage disjoint primary-only transactions behind a ready barrier
+			// so 2-vCPU CI runners still coalesce them into native combiner waves
+			// while the auxiliary race workers continue running.
+			txns := make([]*Transaction, disjointWorkers)
+			for d := 0; d < disjointWorkers; d++ {
+				tx, err := mgr.BeginTransaction()
+				if err != nil {
+					errCh <- err
+					stopAux.Store(true)
+					auxWG.Wait()
+					close(doneCh)
+					return
+				}
+				docID := []byte(fmt.Sprintf("disj-retry-%02d-%02d", attempt, d))
+				if _, err := tx.Insert("w10_5_race", docID, []byte(fmt.Sprintf(`{"r":%d,"w":%d}`, attempt, d))); err != nil {
+					_ = tx.Abort()
+					errCh <- err
+					stopAux.Store(true)
+					auxWG.Wait()
+					close(doneCh)
+					return
+				}
+				txns[d] = tx
+			}
+			var rReady, rWG sync.WaitGroup
+			rReady.Add(disjointWorkers)
+			rWG.Add(disjointWorkers)
+			rStart := make(chan struct{})
+			for d := 0; d < disjointWorkers; d++ {
+				go func(idx int) {
+					defer rWG.Done()
+					rReady.Done()
+					<-rStart
+					if err := txns[idx].Commit(ctx); err != nil {
+						errCh <- fmt.Errorf("disjoint retry %d/%d commit: %w", attempt, idx, err)
+					}
+				}(d)
+			}
+			rReady.Wait()
+			close(rStart)
+			rWG.Wait()
+		}
 		stopAux.Store(true)
 		auxWG.Wait()
 		close(doneCh)

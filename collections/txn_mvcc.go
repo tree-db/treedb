@@ -383,14 +383,15 @@ type txnInFlightSlotEntry struct {
 	docLen   uint16
 }
 
-func (sl *txnInFlightSlotEntry) matches(tag uint64, docKey string) bool {
-	if sl.tag != tag {
-		return false
-	}
+func (sl *txnInFlightSlotEntry) matchesKey(docKey string) bool {
 	if len(docKey) <= len(sl.smallKey) {
 		return int(sl.docLen) == len(docKey) && unsafeStringFromBytes(sl.smallKey[:sl.docLen]) == docKey
 	}
 	return sl.docLen == 0xFFFF && sl.bigKey == docKey
+}
+
+func (sl *txnInFlightSlotEntry) matches(tag uint64, docKey string) bool {
+	return sl.tag == tag && sl.matchesKey(docKey)
 }
 
 type txnInFlightTable struct {
@@ -579,6 +580,10 @@ func (t *txnInFlightTable) set(colName, docKey string, slot *txnInFlightSlot) {
 }
 
 func (t *txnInFlightTable) setHash(h uint64, colName, docKey string, slot *txnInFlightSlot) {
+	_ = t.setHashHint(h, colName, docKey, slot)
+}
+
+func (t *txnInFlightTable) setHashHint(h uint64, colName, docKey string, slot *txnInFlightSlot) uint32 {
 	if h == 0 {
 		h = txnRebaseInFlightHash(colName, docKey)
 	}
@@ -586,7 +591,7 @@ func (t *txnInFlightTable) setHash(h uint64, colName, docKey string, slot *txnIn
 		k := txnKeyID{collection: colName, docID: docKey}
 		if _, exists := t.overflow[k]; exists {
 			t.overflow[k] = slot
-			return
+			return 0
 		}
 	}
 	colID, ok := t.internColID(colName)
@@ -597,7 +602,7 @@ func (t *txnInFlightTable) setHash(h uint64, colName, docKey string, slot *txnIn
 		owned := txnKeyID{collection: strings.Clone(colName), docID: strings.Clone(docKey)}
 		t.overflow[owned] = slot
 		t.count++
-		return
+		return 0
 	}
 	slotCount := t.count - len(t.overflow)
 	if len(t.slots) == 0 || (slotCount+1)*10 >= len(t.slots)*6 {
@@ -620,13 +625,40 @@ func (t *txnInFlightTable) setHash(h uint64, colName, docKey string, slot *txnIn
 			}
 			sl.slot = slot
 			t.count++
-			return
+			if pos < uint64(^uint32(0)) {
+				return uint32(pos + 1)
+			}
+			return 0
 		}
 		if sl.matches(tag, docKey) {
 			sl.slot = slot
-			return
+			if pos < uint64(^uint32(0)) {
+				return uint32(pos + 1)
+			}
+			return 0
 		}
 		pos = (pos + 1) & mask
+	}
+}
+
+func (t *txnInFlightTable) delAt(pos, mask uint64) {
+	t.count--
+	t.colSaturated = false
+	// Backward-shift deletion preserves probe chains with zero tombstones.
+	hole := pos
+	cur := (hole + 1) & mask
+	for {
+		csl := &t.slots[cur]
+		if csl.slot == nil {
+			t.slots[hole] = txnInFlightSlotEntry{}
+			return
+		}
+		ideal := csl.tag & mask
+		if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
+			t.slots[hole] = *csl
+			hole = cur
+		}
+		cur = (cur + 1) & mask
 	}
 }
 
@@ -635,6 +667,26 @@ func (t *txnInFlightTable) del(colName, docKey string) {
 		return
 	}
 	t.delHash(txnRebaseInFlightHash(colName, docKey), colName, docKey)
+}
+
+func (t *txnInFlightTable) delHashHint(h uint64, colName, docKey string, hint uint32) {
+	if t.count == 0 {
+		return
+	}
+	if hint != 0 && len(t.slots) > 0 {
+		pos := uint64(hint - 1)
+		if pos < uint64(len(t.slots)) {
+			sl := &t.slots[pos]
+			if sl.slot != nil && (h == 0 || (sl.tag&txnKeyVerHashMask) == (h&txnKeyVerHashMask)) {
+				colID := uint16(sl.tag >> txnKeyVerColShift)
+				if colID != 0 && t.colNameForID(colID) == colName && sl.matchesKey(docKey) {
+					t.delAt(pos, uint64(len(t.slots)-1))
+					return
+				}
+			}
+		}
+	}
+	t.delHash(h, colName, docKey)
 }
 
 func (t *txnInFlightTable) delHash(h uint64, colName, docKey string) {
@@ -654,24 +706,8 @@ func (t *txnInFlightTable) delHash(h uint64, colName, docKey string) {
 				break
 			}
 			if sl.matches(tag, docKey) {
-				t.count--
-				t.colSaturated = false
-				// Backward-shift deletion preserves probe chains with zero tombstones.
-				hole := pos
-				cur := (hole + 1) & mask
-				for {
-					csl := &t.slots[cur]
-					if csl.slot == nil {
-						t.slots[hole] = txnInFlightSlotEntry{}
-						return
-					}
-					ideal := csl.tag & mask
-					if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
-						t.slots[hole] = *csl
-						hole = cur
-					}
-					cur = (cur + 1) & mask
-				}
+				t.delAt(pos, mask)
+				return
 			}
 			pos = (pos + 1) & mask
 		}
@@ -726,14 +762,15 @@ type txnRebaseInFlightSlot struct {
 	docLen   uint16
 }
 
-func (sl *txnRebaseInFlightSlot) matches(tag uint64, docKey string) bool {
-	if sl.tag != tag {
-		return false
-	}
+func (sl *txnRebaseInFlightSlot) matchesKey(docKey string) bool {
 	if len(docKey) <= len(sl.smallKey) {
 		return int(sl.docLen) == len(docKey) && unsafeStringFromBytes(sl.smallKey[:sl.docLen]) == docKey
 	}
 	return sl.docLen == 0xFFFF && sl.bigKey == docKey
+}
+
+func (sl *txnRebaseInFlightSlot) matches(tag uint64, docKey string) bool {
+	return sl.tag == tag && sl.matchesKey(docKey)
 }
 
 type txnRebaseInFlightTable struct {
@@ -947,6 +984,11 @@ func (t *txnRebaseInFlightTable) incOrInsert(colName, docKey string) (wasExistin
 }
 
 func (t *txnRebaseInFlightTable) incOrInsertHash(h uint64, colName, docKey string) (wasExisting bool) {
+	wasExisting, _ = t.incOrInsertHashHint(h, colName, docKey)
+	return wasExisting
+}
+
+func (t *txnRebaseInFlightTable) incOrInsertHashHint(h uint64, colName, docKey string) (wasExisting bool, hint uint32) {
 	if h == 0 {
 		h = txnRebaseInFlightHash(colName, docKey)
 	}
@@ -954,7 +996,7 @@ func (t *txnRebaseInFlightTable) incOrInsertHash(h uint64, colName, docKey strin
 		k := txnKeyID{collection: colName, docID: docKey}
 		if entry, exists := t.overflow[k]; exists {
 			entry.refs++
-			return true
+			return true, 0
 		}
 	}
 	colID, ok := t.internColID(colName)
@@ -965,7 +1007,7 @@ func (t *txnRebaseInFlightTable) incOrInsertHash(h uint64, colName, docKey strin
 		owned := txnKeyID{collection: strings.Clone(colName), docID: strings.Clone(docKey)}
 		t.overflow[owned] = acquireTxnRebaseInFlightEntry()
 		t.count++
-		return false
+		return false, 0
 	}
 	slotCount := t.count - len(t.overflow)
 	if len(t.slots) == 0 || (slotCount+1)*10 >= len(t.slots)*6 {
@@ -988,13 +1030,46 @@ func (t *txnRebaseInFlightTable) incOrInsertHash(h uint64, colName, docKey strin
 			}
 			sl.entry = acquireTxnRebaseInFlightEntry()
 			t.count++
-			return false
+			if pos < uint64(^uint32(0)) {
+				return false, uint32(pos + 1)
+			}
+			return false, 0
 		}
 		if sl.matches(tag, docKey) {
 			sl.entry.refs++
-			return true
+			if pos < uint64(^uint32(0)) {
+				return true, uint32(pos + 1)
+			}
+			return true, 0
 		}
 		pos = (pos + 1) & mask
+	}
+}
+
+func (t *txnRebaseInFlightTable) decAt(pos, mask uint64) *txnRebaseInFlightEntry {
+	entry := t.slots[pos].entry
+	entry.refs--
+	if entry.refs > 0 {
+		return nil
+	}
+	entry.slot.close()
+	t.count--
+	t.colSaturated = false
+	// Backward-shift deletion preserves probe chains with zero tombstones.
+	hole := pos
+	cur := (hole + 1) & mask
+	for {
+		csl := &t.slots[cur]
+		if csl.entry == nil {
+			t.slots[hole] = txnRebaseInFlightSlot{}
+			return entry
+		}
+		ideal := csl.tag & mask
+		if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
+			t.slots[hole] = *csl
+			hole = cur
+		}
+		cur = (cur + 1) & mask
 	}
 }
 
@@ -1003,6 +1078,25 @@ func (t *txnRebaseInFlightTable) decOrDelete(colName, docKey string) *txnRebaseI
 		return nil
 	}
 	return t.decOrDeleteHash(txnRebaseInFlightHash(colName, docKey), colName, docKey)
+}
+
+func (t *txnRebaseInFlightTable) decOrDeleteHashHint(h uint64, colName, docKey string, hint uint32) *txnRebaseInFlightEntry {
+	if t.count == 0 {
+		return nil
+	}
+	if hint != 0 && len(t.slots) > 0 {
+		pos := uint64(hint - 1)
+		if pos < uint64(len(t.slots)) {
+			sl := &t.slots[pos]
+			if sl.entry != nil && (h == 0 || (sl.tag&txnKeyVerHashMask) == (h&txnKeyVerHashMask)) {
+				colID := uint16(sl.tag >> txnKeyVerColShift)
+				if colID != 0 && t.colNameForID(colID) == colName && sl.matchesKey(docKey) {
+					return t.decAt(pos, uint64(len(t.slots)-1))
+				}
+			}
+		}
+	}
+	return t.decOrDeleteHash(h, colName, docKey)
 }
 
 func (t *txnRebaseInFlightTable) decOrDeleteHash(h uint64, colName, docKey string) *txnRebaseInFlightEntry {
@@ -1022,30 +1116,7 @@ func (t *txnRebaseInFlightTable) decOrDeleteHash(h uint64, colName, docKey strin
 				break
 			}
 			if sl.matches(tag, docKey) {
-				entry := sl.entry
-				entry.refs--
-				if entry.refs > 0 {
-					return nil
-				}
-				entry.slot.close()
-				t.count--
-				t.colSaturated = false
-				// Backward-shift deletion preserves probe chains with zero tombstones.
-				hole := pos
-				cur := (hole + 1) & mask
-				for {
-					csl := &t.slots[cur]
-					if csl.entry == nil {
-						t.slots[hole] = txnRebaseInFlightSlot{}
-						return entry
-					}
-					ideal := csl.tag & mask
-					if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
-						t.slots[hole] = *csl
-						hole = cur
-					}
-					cur = (cur + 1) & mask
-				}
+				return t.decAt(pos, mask)
 			}
 			pos = (pos + 1) & mask
 		}
@@ -1319,6 +1390,43 @@ func (t *txnKeyVerTable) updateExistingHashHint(newSeq uint64, hint, gen uint32)
 	return true
 }
 
+// updateExistingHashHintKey updates an existing entry using a cached slot hint.
+// When gen matches t.gen, it takes the O(1) unchecked path (no delete, grow,
+// compactColIDs, or reset occurred since getHashHint). When an unrelated
+// deleteAtCounted (or any layout change) bumped t.gen, it verifies directly at
+// hint-1 that the slot still holds the exact (colName, docKey) key via hash
+// mask, docKey, and O(1) colNameForID before falling back to linear probing.
+func (t *txnKeyVerTable) updateExistingHashHintKey(h uint64, colName, docKey string, newSeq uint64, hint, gen uint32) bool {
+	if hint == 0 || t.count == 0 {
+		return false
+	}
+	idx := int(hint - 1)
+	if idx >= len(t.slots) {
+		return false
+	}
+	sl := &t.slots[idx]
+	if sl.tag == 0 {
+		return false
+	}
+	if gen != 0 && gen == t.gen {
+		if newSeq > sl.seq {
+			sl.seq = newSeq
+		}
+		return true
+	}
+	if h != 0 && (sl.tag&txnKeyVerHashMask) != (h&txnKeyVerHashMask) {
+		return false
+	}
+	colID := uint16(sl.tag >> txnKeyVerColShift)
+	if colID == 0 || sl.docKey != docKey || t.colNameForID(colID) != colName {
+		return false
+	}
+	if newSeq > sl.seq {
+		sl.seq = newSeq
+	}
+	return true
+}
+
 func (t *txnKeyVerTable) updateExistingHash(h uint64, colName, docKey string, newSeq uint64) bool {
 	if t.count == 0 || len(t.slots) == 0 {
 		return false
@@ -1477,7 +1585,8 @@ type txnKeyVerShard struct {
 	pruneScanLen          int
 	pruneScanMinSeq       uint64
 	pruneScanMinRem       uint64
-	_                     [32]byte // cache-line padding to prevent false sharing across shards
+	pruneGrowSkipCap      int
+	_                     [24]byte // cache-line padding to prevent false sharing across shards
 }
 
 func (s *txnKeyVerShard) resetPruneSweepLocked() {
@@ -1539,6 +1648,7 @@ func (s *txnKeyVerShard) resetEmptyKeyVerBackingLocked() {
 		s.keySlab = nil
 	}
 	s.keySlabOff = 0
+	s.pruneGrowSkipCap = 0
 	s.resetPruneSweepLocked()
 }
 
@@ -10305,10 +10415,14 @@ func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLocked(s *txnKeyVerShard
 }
 
 func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLockedHash(s *txnKeyVerShard, hash uint64, colName, docKey string, baseSeq uint64, isRebase, allowRebaseShare bool, rebaseWaitCh *<-chan struct{}) (wait bool, hasInFlightRebase bool, err error) {
+	return tx.checkKeyConflictOrRebaseWaitShardLockedHashHint(s, hash, colName, docKey, baseSeq, isRebase, allowRebaseShare, rebaseWaitCh, nil, nil)
+}
+
+func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLockedHashHint(s *txnKeyVerShard, hash uint64, colName, docKey string, baseSeq uint64, isRebase, allowRebaseShare bool, rebaseWaitCh *<-chan struct{}, hint, gen *uint32) (wait bool, hasInFlightRebase bool, err error) {
 	if hash == 0 {
 		hash = txnRebaseInFlightHash(colName, docKey)
 	}
-	if !isRebase && tx.checkKeyVersionConflictShardLockedHash(s, hash, colName, docKey, baseSeq) {
+	if !isRebase && tx.checkKeyVersionConflictShardLockedHashHint(s, hash, colName, docKey, baseSeq, hint, gen) {
 		return false, false, ErrTxnConflict
 	}
 	if s.inFlight.len() > 0 {
@@ -13043,7 +13157,7 @@ func (tx *Transaction) recordCommittedKeyInLockedShardHashHint(
 			return
 		}
 	}
-	if s.keyVersTbl.updateExistingHashHint(newSeq, keyVerHint, keyVerGen) {
+	if s.keyVersTbl.updateExistingHashHintKey(keyHash, colName, docKey, newSeq, keyVerHint, keyVerGen) {
 		return
 	}
 	if keyHash == 0 {
@@ -13103,12 +13217,22 @@ func (tx *Transaction) recordCommittedKeyInLockedShardHashHint(
 	if tx.manager != nil {
 		if nSlots := len(s.keyVersTbl.slots); nSlots >= txnKeyVerShardMaxEntries*2 &&
 			(s.keyVersTbl.count+1)*10 >= nSlots*6 &&
-			*crossScannedMask&shardBit == 0 {
+			*crossScannedMask&shardBit == 0 &&
+			s.pruneGrowSkipCap != nSlots {
 			*minSeq = tx.manager.minActiveTxnSeq(tx)
 			if s.minVer == 0 || *minSeq >= s.minVer {
 				*crossScannedMask |= shardBit
-				cs.pruneStaleShardLocked(s, *minSeq)
+				deleted := cs.pruneStaleShardLocked(s, *minSeq)
 				updateShardPruneAtLocked(s)
+				// Require meaningful headroom reclaimed (>= 12.5% of table
+				// capacity) before allowing another prune-before-grow scan at
+				// this same table size; otherwise consecutive single-key
+				// commits near 60% repeatedly full-scan all slots.
+				if deleted < nSlots/8 {
+					s.pruneGrowSkipCap = nSlots
+				} else {
+					s.pruneGrowSkipCap = 0
+				}
 			}
 		}
 	}
@@ -13429,6 +13553,7 @@ type txnShardKeyOp struct {
 	isWrite          bool
 	isRebase         bool
 	allowRebaseShare bool
+	inFlightHint     uint32
 }
 
 type txnNativeCommitPrep struct {
@@ -13721,11 +13846,11 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 					tx.recordCommittedKeyInLockedShardHashHint(cs, s, idx, uint64(1)<<uint(idx), op.hash, op.colName, op.docKey, newSeq, &minSeq, &crossScannedMask, &preReserved, op.keyVerHint, op.keyVerGen)
 				}
 				if op.allowRebaseShare {
-					if entry := s.inFlightRebase.decOrDeleteHash(op.hash, op.colName, op.docKey); entry != nil {
+					if entry := s.inFlightRebase.decOrDeleteHashHint(op.hash, op.colName, op.docKey, op.inFlightHint); entry != nil {
 						toReleaseRebase = append(toReleaseRebase, entry)
 					}
 				} else {
-					s.inFlight.delHash(op.hash, op.colName, op.docKey)
+					s.inFlight.delHashHint(op.hash, op.colName, op.docKey, op.inFlightHint)
 				}
 			}
 			if recordKeys {
@@ -14472,7 +14597,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			s.mu.Lock()
 			for i := range ops {
 				op := &ops[i]
-				wait, hasInFlightRebase, err := tx.checkKeyConflictOrRebaseWaitShardLockedHash(s, op.hash, op.colName, op.docKey, op.baseSeq, op.isRebase, op.allowRebaseShare, rebaseWaitCh)
+				var hintPtr, genPtr *uint32
+				if op.isWrite {
+					hintPtr, genPtr = &op.keyVerHint, &op.keyVerGen
+				}
+				wait, hasInFlightRebase, err := tx.checkKeyConflictOrRebaseWaitShardLockedHashHint(s, op.hash, op.colName, op.docKey, op.baseSeq, op.isRebase, op.allowRebaseShare, rebaseWaitCh, hintPtr, genPtr)
 				if wait || err != nil {
 					waitFlag = wait
 					conflictErr = err
@@ -14497,14 +14626,16 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					if op.allowRebaseShare {
 						rebaseShardMask |= bit
 						reservedMask |= bit
-						if s.inFlightRebase.incOrInsertHash(op.hash, op.colName, op.docKey) {
+						wasExisting, hint := s.inFlightRebase.incOrInsertHashHint(op.hash, op.colName, op.docKey)
+						op.inFlightHint = hint
+						if wasExisting {
 							bumpedExistingRebase = true
 						}
 						cs.markShardDirty(idx)
 					} else {
 						writeShardMask |= bit
 						reservedMask |= bit
-						s.inFlight.setHash(op.hash, op.colName, op.docKey, prep.hookInFlightSlot)
+						op.inFlightHint = s.inFlight.setHashHint(op.hash, op.colName, op.docKey, prep.hookInFlightSlot)
 						if n := s.inFlight.len(); n > s.inFlightPeak {
 							s.inFlightPeak = n
 						}
@@ -14535,11 +14666,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 							continue
 						}
 						if op.allowRebaseShare {
-							if entry := us.inFlightRebase.decOrDeleteHash(op.hash, op.colName, op.docKey); entry != nil {
+							if entry := us.inFlightRebase.decOrDeleteHashHint(op.hash, op.colName, op.docKey, op.inFlightHint); entry != nil {
 								toReleaseRebase = append(toReleaseRebase, entry)
 							}
 						} else {
-							us.inFlight.delHash(op.hash, op.colName, op.docKey)
+							us.inFlight.delHashHint(op.hash, op.colName, op.docKey, op.inFlightHint)
 						}
 					}
 					us.mu.Unlock()

@@ -948,6 +948,59 @@ func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
 			t.Fatalf("application_name=%q, want \"basex\" (must evaluate once, not twice)", got)
 		}
 	})
+
+	// 23. Original table name qualifier alongside alias retains non-fallback column.
+	t.Run("original_table_name_qualifier_with_alias", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE rr_items (id BIGINT NOT NULL, payload TEXT NOT NULL) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE rr_items: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO rr_items VALUES (1, 'hello')`); err != nil {
+			t.Fatalf("INSERT rr_items: %v", err)
+		}
+		var payload string
+		var rn int64
+		if err := db.QueryRow(`SELECT rr_items.payload, ROW_NUMBER() OVER () FROM rr_items AS i`).Scan(&payload, &rn); err != nil {
+			t.Fatalf("SELECT rr_items.payload: %v", err)
+		}
+		if payload != "hello" || rn != 1 {
+			t.Fatalf("got (%q, %d), want (\"hello\", 1)", payload, rn)
+		}
+	})
+
+	// 24. Session read in SELECT scalar subquery sees WHERE set_config mutation on same connection.
+	t.Run("select_current_setting_not_hoisted_before_where_set_config", func(t *testing.T) {
+		ctx := context.Background()
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db.Conn: %v", err)
+		}
+		defer conn.Close()
+		var tmp string
+		if err := conn.QueryRowContext(ctx, `SELECT set_config('application_name', 'before', false)`).Scan(&tmp); err != nil {
+			t.Fatalf("reset application_name: %v", err)
+		}
+		var seen string
+		if err := conn.QueryRowContext(ctx, `SELECT (SELECT current_setting('application_name')) FROM rr_l l WHERE l.id = 1 AND set_config('application_name', 'after', false) = 'after'`).Scan(&seen); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if seen != "after" {
+			t.Fatalf("SELECT current_setting returned %q, want \"after\"", seen)
+		}
+	})
+
+	// 25. Dotted lookup on decoded JSON string must return NULL instead of reparsing string as object.
+	t.Run("decoded_json_string_not_reparsed_as_object", func(t *testing.T) {
+		var sVal, oVal any
+		if err := db.QueryRow(`SELECT s.j.k, o.j.k FROM (VALUES ('{"a":"{\"k\":1}"}'::jsonb -> 'a')) AS s(j), (VALUES ('{"a":{"k":2}}'::jsonb -> 'a')) AS o(j)`).Scan(&sVal, &oVal); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if sVal != nil {
+			t.Fatalf("expected NULL for JSON string dotted lookup s.j.k, got %#v", sVal)
+		}
+		if fmt.Sprint(oVal) != "2" {
+			t.Fatalf("expected 2 for JSON object dotted lookup o.j.k, got %#v", oVal)
+		}
+	})
 }
 
 func BenchmarkOmitPKExtended_AnalyticalQueries(b *testing.B) {

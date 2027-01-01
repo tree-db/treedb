@@ -5178,6 +5178,10 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		proj.strictCols[col] = true
 	}
 
+	matchesThisSource := func(q string) bool {
+		return sourceMatchesQualifier(q, alias, tableName) || (tableName != "" && q == tableName && !allAliases[q])
+	}
+
 	recordIdent := func(id *IdentExpr, allowAlias, isSubquery bool, subAliases, subInnerCols map[string]bool) {
 		if id == nil || len(id.Parts) == 0 {
 			return
@@ -5216,7 +5220,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 				if isSubquery && subAliases[id.Parts[1]] {
 					return
 				}
-				if sourceMatchesQualifier(id.Parts[1], alias, tableName) {
+				if matchesThisSource(id.Parts[1]) {
 					recordCol(id.Parts[2], false, false, false, nil)
 					return
 				}
@@ -5228,7 +5232,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		if isSubquery && subAliases[p0] {
 			return
 		}
-		if sourceMatchesQualifier(p0, alias, tableName) {
+		if matchesThisSource(p0) {
 			recordCol(id.Parts[1], false, false, false, nil)
 			return
 		}
@@ -10232,13 +10236,14 @@ func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExp
 			}
 			partsCopy := append([]string(nil), subParts...)
 			isDocBacked := tbl.isDocBackedCol(slot)
+			isDecodedJSON := tbl.isDecodedJSON(slot)
 			return &compiledMemExpr{
 				custom: func(row []query.Value) (query.Value, error) {
 					if slot < 0 || slot >= len(row) {
 						return query.NullValue(), nil
 					}
 					val := row[slot]
-					if (val.Kind == query.KindBytes || (!isDocBacked && val.Kind == query.KindString)) && len(val.Bytes) > 0 {
+					if (val.Kind == query.KindBytes || (!isDocBacked && !isDecodedJSON && val.Kind == query.KindString)) && len(val.Bytes) > 0 {
 						dec := json.NewDecoder(bytes.NewReader(val.Bytes))
 						dec.UseNumber()
 						if parsed, err := decodeOrderedJSONValue(dec); err == nil {

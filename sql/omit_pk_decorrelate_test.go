@@ -258,6 +258,9 @@ func TestOmitPKExtended_WhiteboxNativeActivationAndProjectionNarrowing(t *testin
 			`VALUES (1), (NEXTVAL('s'))`,
 			`SELECT ROW_NUMBER() OVER (ORDER BY NEXTVAL('s')) FROM hits_wb LIMIT 1`,
 			`SELECT SET_CONFIG('application_name', 'x', false)`,
+			`SELECT PG_CATALOG.SET_CONFIG('application_name', 'x', false)`,
+			`SELECT CURRENT_SETTING('application_name')`,
+			`SELECT PG_CATALOG.CURRENT_SETTING('application_name')`,
 		}
 		for _, q := range volatileSubqueries {
 			ast, err := Parse(q)

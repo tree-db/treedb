@@ -180,11 +180,12 @@ func exprHasRootJSONExtract(e Expr, alias, tableName string) bool {
 }
 
 func isVolatileDecorrelateFuncName(name string) bool {
-	upper := strings.ToUpper(name)
+	upper := strings.TrimPrefix(strings.ToUpper(name), "PG_CATALOG.")
 	switch upper {
 	case "RANDOM", "GEN_RANDOM_UUID", "UUID_GENERATE_V4",
 		"NOW", "CURRENT_TIMESTAMP", "CLOCK_TIMESTAMP", "STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP",
-		"TIMEOFDAY", "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL", "SET_CONFIG",
+		"TIMEOFDAY", "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
+		"SET_CONFIG", "CURRENT_SETTING",
 		"PG_SLEEP", "PG_SLEEP_FOR", "PG_SLEEP_UNTIL", "PG_CANCEL_BACKEND", "PG_TERMINATE_BACKEND",
 		"PG_RELOAD_CONF", "PG_ROTATE_LOGFILE", "TXID_CURRENT":
 		return true

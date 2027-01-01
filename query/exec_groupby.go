@@ -847,7 +847,8 @@ func (t *arenaGroupTable) UpdateRow(
 				continue
 			}
 		case aggFastFieldAddInt, aggFastFieldSubInt, aggFastFieldMulInt:
-			if t.semantics != NullSemanticsMongo && spec.fastSlot < len(tuple) {
+			if t.semantics != NullSemanticsMongo && spec.fastSlot < len(tuple) &&
+				(spec.op == AggSum || spec.op == AggAvg || spec.op == AggCount) {
 				if fv := tuple[spec.fastSlot]; fv.Kind == KindInt64 {
 					var val int64
 					switch spec.fastKind {
@@ -1830,7 +1831,8 @@ func (t *arenaGroupTable) cb1b2UpdateRowAtomic(
 				continue
 			}
 		case aggFastFieldAddInt, aggFastFieldSubInt, aggFastFieldMulInt:
-			if t.semantics != NullSemanticsMongo && spec.fastSlot < len(tuple) {
+			if t.semantics != NullSemanticsMongo && spec.fastSlot < len(tuple) &&
+				(spec.op == AggSum || spec.op == AggAvg || spec.op == AggCount) {
 				if fv := tuple[spec.fastSlot]; fv.Kind == KindInt64 {
 					switch spec.fastKind {
 					case aggFastFieldAddInt:
@@ -1942,6 +1944,15 @@ func (t *arenaGroupTable) cb1b2UpdateRowAtomic(
 			t.aggs = t.aggs[:prevAggsLen]
 		}
 		t.extraBytes = prevExtraBytes
+		// Reconcile accountedBytes/sharedMem with current memoryUsed() (which
+		// includes any retained slice capacity grown before the error).
+		if t.sharedMem != nil {
+			curUsed := t.memoryUsed()
+			if diff := curUsed - t.accountedBytes; diff != 0 {
+				t.sharedMem.Add(diff)
+				t.accountedBytes = curUsed
+			}
+		}
 	}
 
 	appliedIdx := -1

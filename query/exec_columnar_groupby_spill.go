@@ -617,7 +617,7 @@ type cb1b2SpillEmitter struct {
 }
 
 func newCB1B2SpillEmitter(cp *CompiledPlan, ctx context.Context, maxMem int64, totalMem, peakMem *atomic.Int64) *cb1b2SpillEmitter {
-	useSink := cp.opts.GroupRowSink != nil && len(cp.orderBy) == 0 && cp.plan.Limit == 0 && cp.plan.Offset == 0 && !cp.plan.Distinct
+	useSink := cp.opts.GroupRowSink != nil && cp.opts.MaxResultBytes <= 0 && len(cp.orderBy) == 0 && cp.plan.Limit == 0 && cp.plan.Offset == 0 && !cp.plan.Distinct
 	useTopK := !useSink && len(cp.orderBy) > 0 && cp.plan.Limit > 0 && !cp.plan.Distinct
 	useUnorderedLimit := !useSink && !useTopK && !cp.plan.Distinct && cp.plan.Limit > 0
 	var (

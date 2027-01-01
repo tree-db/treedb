@@ -2963,6 +2963,11 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			}
 			spiller = newCB1B2GroupBySpiller(1, maxMem, &totalMem)
 			scanOpts.Workers = 1
+			if hasLightDictLengths {
+				hasLightDictLengths = false
+				dictReqs = cp.computeGroupByDictRequirements(fastFilter, residualFilter, false)
+				scanOpts.DictRequirements = dictReqs
+			}
 			if preFilter != nil {
 				preFilter.release()
 				preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, 1, false)
@@ -3391,7 +3396,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					estExtra += src.memoryUsed() / 2
 				}
 			}
-			if curTotal+estExtra >= maxMem || (hasDynamicMergeState && curTotal >= maxMem/4) {
+			if curTotal+estExtra >= maxMem {
 				return spiller.flushAllAndReduce(ctx, cp, workerTbl, workerScr, stats)
 			}
 		}

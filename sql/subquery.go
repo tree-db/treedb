@@ -5167,6 +5167,12 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			walkExpr(n.Child, allowAlias, isSubquery, subAliases, subInnerCols)
 			walkExpr(n.Pattern, allowAlias, isSubquery, subAliases, subInnerCols)
 		case *FuncExpr:
+			if isSubquery && n.Name == "JSON_EXTRACT" && len(n.Args) > 0 {
+				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 &&
+					!subAliases[id.Parts[0]] && sourceMatchesQualifier(id.Parts[0], alias, tableName) {
+					proj.needDoc = true
+				}
+			}
 			for _, a := range n.Args {
 				walkExpr(a, allowAlias, isSubquery, subAliases, subInnerCols)
 			}
@@ -5274,7 +5280,9 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			}
 		}
 		if sub.From.Subquery != nil {
-			walkSubquery(sub.From.Subquery, mergedAliases, mergedCols)
+			// A derived FROM subquery cannot see sibling bindings introduced by
+			// sub itself; walk it in the outer scope (matching lateralOuterBinding).
+			walkSubquery(sub.From.Subquery, outerAliases, outerInnerCols)
 		}
 		// FROM table-function arguments bind in the pre-source (outer) scope,
 		// matching lateralOuterBinding before the function's output columns exist.

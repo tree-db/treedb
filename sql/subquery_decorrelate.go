@@ -319,6 +319,16 @@ func selectHasVolatileDecorrelate(sub *SelectStmt) bool {
 	if exprIsVolatileForDecorrelate(sub.Having) {
 		return true
 	}
+	for _, ge := range sub.GroupBy {
+		if exprIsVolatileForDecorrelate(ge) {
+			return true
+		}
+	}
+	for _, ob := range sub.OrderBy {
+		if exprIsVolatileForDecorrelate(ob.Expr) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -1452,17 +1462,18 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 			return nil, nil, nil, nil, false, nil
 		}
 	}
-	if hasSelectSubquery {
-		// Decline native fast path if a SELECT output alias collides with a real
-		// input column when GROUP BY is present (native GROUP BY substitutes
-		// output aliases ahead of input columns).
-		if len(stmt.GroupBy) > 0 {
-			for _, item := range stmt.Select {
-				if item.Alias != "" && curScope.columns[item.Alias] {
-					return nil, nil, nil, nil, false, nil
-				}
+	// Decline native fast path if a SELECT output alias collides with a real
+	// input column when GROUP BY is present (native GROUP BY substitutes
+	// output aliases ahead of input columns). Applies to WHERE/SELECT/HAVING
+	// decorrelation candidates alike.
+	if (hasSelectSubquery || hasHavingSubquery) && len(stmt.GroupBy) > 0 {
+		for _, item := range stmt.Select {
+			if item.Alias != "" && curScope.columns[item.Alias] {
+				return nil, nil, nil, nil, false, nil
 			}
 		}
+	}
+	if hasSelectSubquery {
 		for _, item := range stmt.Select {
 			supported, err := ec.exprHasSupportedNativeScalarSubqueries(item.Expr, curScope)
 			if err != nil {

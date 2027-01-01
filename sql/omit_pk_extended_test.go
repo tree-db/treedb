@@ -418,9 +418,16 @@ func TestOmitPKExtendedSQL_MultiRowScalarSubqueryErrorsAndFailClosed(t *testing.
 	_, db, closeFn := setupOmitPKAndPKTables(t, 20)
 	defer closeFn()
 
-	// Non-empty outer query with multi-row scalar subquery in SELECT must error.
-	if _, err := db.Query(`SELECT regionid, (SELECT userid FROM hits_none) FROM hits_none LIMIT 1`); err == nil {
-		t.Fatalf("expected cardinality error for multi-row scalar subquery in SELECT")
+	// Non-empty outer query with multi-row scalar subquery in SELECT must return cardinality error.
+	rows, err := db.Query(`SELECT regionid, (SELECT userid FROM hits_none) FROM hits_none LIMIT 1`)
+	if err == nil {
+		for rows.Next() {
+		}
+		err = rows.Err()
+		_ = rows.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "more than one row") {
+		t.Fatalf("expected \"more than one row\" cardinality error, got %v", err)
 	}
 
 	// Regression: qualified/SELECT undeclared JSON fields matching an output alias
@@ -730,7 +737,7 @@ func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
 		}
 	})
 
-	// 12. GROUP BY input-column precedence when SELECT scalar subquery alias matches column name.
+	// 12. GROUP BY input-column precedence when SELECT alias matches column name (both SELECT and HAVING subqueries).
 	t.Run("groupby_input_column_precedence_over_scalar_alias", func(t *testing.T) {
 		if _, err := db.Exec(`CREATE TABLE rr_gb (k BIGINT NOT NULL) ENGINE = row`); err != nil {
 			t.Fatalf("CREATE rr_gb: %v", err)
@@ -738,9 +745,13 @@ func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
 		if _, err := db.Exec(`INSERT INTO rr_gb VALUES (1), (2), (2)`); err != nil {
 			t.Fatalf("INSERT rr_gb: %v", err)
 		}
-		_, rows := queryAllRowsNormalized(t, db, `SELECT (SELECT 1) AS k, COUNT(*) FROM rr_gb GROUP BY k ORDER BY COUNT(*)`)
-		if len(rows) != 2 {
-			t.Fatalf("expected 2 groups (input column k has 2 distinct values), got %v", rows)
+		_, rows1 := queryAllRowsNormalized(t, db, `SELECT (SELECT 1) AS k, COUNT(*) FROM rr_gb GROUP BY k ORDER BY COUNT(*)`)
+		if len(rows1) != 2 {
+			t.Fatalf("SELECT subquery: expected 2 groups (input column k has 2 distinct values), got %v", rows1)
+		}
+		_, rows2 := queryAllRowsNormalized(t, db, `SELECT 1 AS k, COUNT(*) FROM rr_gb GROUP BY k HAVING COUNT(*) >= (SELECT 1) ORDER BY COUNT(*)`)
+		if len(rows2) != 2 {
+			t.Fatalf("HAVING subquery: expected 2 groups (input column k has 2 distinct values), got %v", rows2)
 		}
 	})
 
@@ -769,6 +780,26 @@ func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
 		}
 		if id != 1 || v != "v" {
 			t.Fatalf("got (%d, %q), want (1, \"v\")", id, v)
+		}
+	})
+
+	// 14. Nested derived FROM reusing outer alias preserves outer column.
+	t.Run("lateral_derived_from_outer_scope", func(t *testing.T) {
+		_, rows := queryAllRowsNormalized(t, db, `SELECT u.id, s.x FROM rr_l u CROSS JOIN LATERAL (SELECT u.x FROM (SELECT u.n AS x) u) s WHERE u.id = 1`)
+		if len(rows) != 1 || fmt.Sprint(rows[0][1]) != "2" {
+			t.Fatalf("got %v want [[1 2]]", rows)
+		}
+	})
+
+	// 15. Correlated JSON_EXTRACT(t, '$.extra') inside LATERAL retains _doc.
+	t.Run("lateral_correlated_json_extract_retains_doc", func(t *testing.T) {
+		var id int64
+		var got string
+		if err := db.QueryRow(`SELECT t.id, s.x FROM rr_doc t CROSS JOIN LATERAL (SELECT JSON_EXTRACT(t, '$.extra') AS x) s`).Scan(&id, &got); err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		if id != 1 || !strings.Contains(got, "9") || !strings.Contains(got, "10") {
+			t.Fatalf("got (%d, %q), want (1, \"[9,10]\")", id, got)
 		}
 	})
 }

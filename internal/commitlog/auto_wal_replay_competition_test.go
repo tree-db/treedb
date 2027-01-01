@@ -48,16 +48,26 @@ func TestAutoWALReplayCompetition(t *testing.T) {
 		}
 		return 100000
 	}
-	out, counters, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(nil, "items", docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync)
+	out, counters, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(nil, "items", docs, compresspolicy.GoalBalanced, compresspolicy.DurabilityStrictFsync)
 	testCommandWALEncodeElapsed = prevHook
 	if err != nil {
 		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo: %v", err)
 	}
 	if got := binary.LittleEndian.Uint16(out[0:2]); got != collectionBatchPayloadVersionMinLZ {
-		t.Fatalf("GoalAuto strict_fsync 64KiB (fast MinLZ) emitted version=%d, want %d (MinLZ); counters=%+v", got, collectionBatchPayloadVersionMinLZ, counters)
+		t.Fatalf("GoalBalanced strict_fsync 64KiB (fast MinLZ) emitted version=%d, want %d (MinLZ); counters=%+v", got, collectionBatchPayloadVersionMinLZ, counters)
 	}
-	if counters.RequestedIntent != "auto" || counters.EffectiveIntent != "wal:balanced" || counters.WinnerCodec != "minlz" || counters.SkipReason != "none" || counters.HoldoffActive {
-		t.Fatalf("unexpected GoalAuto 5-key counters: %+v", counters)
+	if counters.RequestedIntent != "balanced" || counters.EffectiveIntent != "wal:balanced" || counters.WinnerCodec != "minlz" || counters.SkipReason != "none" || counters.HoldoffActive {
+		t.Fatalf("unexpected GoalBalanced 5-key counters: %+v", counters)
+	}
+	autoOut, autoCounters, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(nil, "items", docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync)
+	if err != nil {
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(auto): %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(autoOut[0:2]); got != collectionBatchPayloadVersionMinLZ {
+		t.Fatalf("GoalAuto strict_fsync 64KiB emitted version=%d, want %d (MinLZ); counters=%+v", got, collectionBatchPayloadVersionMinLZ, autoCounters)
+	}
+	if autoCounters.RequestedIntent != "auto" || autoCounters.EffectiveIntent != "auto" || autoCounters.WinnerCodec != "minlz" || autoCounters.SkipReason != "none" || autoCounters.HoldoffActive {
+		t.Fatalf("unexpected GoalAuto 5-key counters: %+v", autoCounters)
 	}
 	decoded, err := DecodeCollectionInsertBatchByIDPayload(out)
 	if err != nil {
@@ -181,8 +191,9 @@ func TestAutoWALReplayCompetition(t *testing.T) {
 func TestAutoWALReplayCompetition_ZSTDWinsAndNoDoubleRawCopy(t *testing.T) {
 	docs := makeJSONCollectionBatchForWALTest(64 << 10)
 
-	// 1) When both MinLZ and ZSTD qualify under GoalAuto + strict fsync and
-	//    encode latency is tied, ZSTD's better ratio wins ResolveCommandWALCompetition.
+	// 1) When both MinLZ and ZSTD qualify under explicit GoalBalanced + strict
+	//    fsync and encode latency is tied, ZSTD's better ratio wins
+	//    ResolveCommandWALCompetition. Under GoalAuto (<= 8 MiB), MinLZ wins (#2487).
 	prevHook := testCommandWALEncodeElapsed
 	testCommandWALEncodeElapsed = func(codec valuelog.BlockCodec, measured int64) int64 {
 		return 1000
@@ -190,7 +201,7 @@ func TestAutoWALReplayCompetition_ZSTDWinsAndNoDoubleRawCopy(t *testing.T) {
 	t.Cleanup(func() { testCommandWALEncodeElapsed = prevHook })
 
 	out, counters, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
-		nil, "items", docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+		nil, "items", docs, compresspolicy.GoalBalanced, compresspolicy.DurabilityStrictFsync,
 	)
 	if err != nil {
 		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo: %v", err)
@@ -209,7 +220,7 @@ func TestAutoWALReplayCompetition_ZSTDWinsAndNoDoubleRawCopy(t *testing.T) {
 	var stats CommandWALDecisionStats
 	stats.Record(counters)
 	stats.Record(compresspolicy.BoundedDecisionCounters{
-		RequestedIntent: "balanced",
+		RequestedIntent: "auto",
 		EffectiveIntent: "wal:balanced",
 		WinnerCodec:     "minlz",
 		SkipReason:      "none",

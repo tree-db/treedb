@@ -4479,17 +4479,21 @@ type commandWALCodecSlot struct {
 	state atomic.Uint64
 }
 
-var commandWALCodecCache [commandWALCodecCacheSlots]commandWALCodecSlot
+var (
+	commandWALCodecCache     [commandWALCodecCacheSlots]commandWALCodecSlot
+	commandWALAutoCodecCache [commandWALCodecCacheSlots]commandWALCodecSlot
+)
 
 func resetCommandWALCodecCacheForTest() {
 	for i := range commandWALCodecCache {
 		commandWALCodecCache[i].state.Store(0)
+		commandWALAutoCodecCache[i].state.Store(0)
 	}
 }
 
 func canUseCommandWALCodecCache(intent compresspolicy.Intent) bool {
 	return testCommandWALEncodeElapsed == nil &&
-		intent.Goal == compresspolicy.GoalAuto &&
+		(intent.Goal == compresspolicy.GoalAuto || intent.Goal == compresspolicy.GoalBalanced) &&
 		(intent.BalanceProfile == compresspolicy.BalanceAuto || !intent.BalanceProfile.Valid()) &&
 		!intent.Override.HasMode &&
 		intent.Calibrator == nil &&
@@ -4500,6 +4504,10 @@ func canUseCommandWALCodecCache(intent compresspolicy.Intent) bool {
 }
 
 func commandWALCodecCacheSlot(collection string, total int) (*commandWALCodecSlot, uint64) {
+	return commandWALCodecCacheSlotForMode(collection, total, true)
+}
+
+func commandWALCodecCacheSlotForMode(collection string, total int, allowZSTD bool) (*commandWALCodecSlot, uint64) {
 	const (
 		offset64 uint64 = 14695981039346656037
 		prime64  uint64 = 1099511628211
@@ -4522,7 +4530,11 @@ func commandWALCodecCacheSlot(collection string, total int) (*commandWALCodecSlo
 	h *= prime64
 	h ^= bucket
 	h *= prime64
-	slot := &commandWALCodecCache[h&(commandWALCodecCacheSlots-1)]
+	table := &commandWALAutoCodecCache
+	if allowZSTD {
+		table = &commandWALCodecCache
+	}
+	slot := &table[h&(commandWALCodecCacheSlots-1)]
 	tag := (h >> commandWALTagShift) & commandWALTagMask
 	if tag == 0 {
 		tag = 1
@@ -4674,11 +4686,15 @@ func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
 		cacheTag  uint64
 		useCache  bool
 	)
-	if allowZSTD && useMinLZ && canUseCommandWALCodecCache(intent) {
-		cacheSlot, cacheTag = commandWALCodecCacheSlot(collection, total)
+	if useMinLZ && canUseCommandWALCodecCache(intent) {
+		// Isolate GoalAuto (!allowZSTD) and GoalBalanced (allowZSTD) tables so
+		// mixed policies on the same (collection, size-bucket) cannot poison each other.
+		cacheSlot, cacheTag = commandWALCodecCacheSlotForMode(collection, total, allowZSTD)
 		useCache = true
 		if cachedCodec, shouldProbe := cacheSlot.lookup(cacheTag); !shouldProbe {
-			dec.Counters.EffectiveIntent = "wal:balanced"
+			if allowZSTD {
+				dec.Counters.EffectiveIntent = "wal:balanced"
+			}
 			switch cachedCodec {
 			case commandWALCachedMinLZ:
 				if out, _, ok := tryEncodeCollectionInsertBatchMinLZWithLimitTo(dst, raw, total, commitLogMinLZEncodeLevel(total), maxSavedLen); ok {
@@ -4691,15 +4707,19 @@ func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
 				dec.Counters.SkipReason = "no_beneficial_candidate"
 				return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
 			case commandWALCachedZSTD:
-				if out, _, ok := tryEncodeCollectionInsertBatchZstdWithLimitTo(dst, raw, total, maxSavedLen); ok {
-					dec.Counters.WinnerCodec = "zstd"
-					dec.Counters.SkipReason = "none"
-					return out, dec.Counters, nil
+				if allowZSTD {
+					if out, _, ok := tryEncodeCollectionInsertBatchZstdWithLimitTo(dst, raw, total, maxSavedLen); ok {
+						dec.Counters.WinnerCodec = "zstd"
+						dec.Counters.SkipReason = "none"
+						return out, dec.Counters, nil
+					}
+					cacheSlot.store(cacheTag, commandWALCachedNone)
+					dec.Counters.WinnerCodec = "raw"
+					dec.Counters.SkipReason = "no_beneficial_candidate"
+					return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
 				}
-				cacheSlot.store(cacheTag, commandWALCachedNone)
-				dec.Counters.WinnerCodec = "raw"
-				dec.Counters.SkipReason = "no_beneficial_candidate"
-				return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
+				// Never emit ZSTD when !allowZSTD (e.g. GoalAuto sharing a slot
+				// with an earlier GoalBalanced write); fall through and re-probe.
 			case commandWALCachedRaw:
 				dec.Counters.WinnerCodec = "raw"
 				dec.Counters.SkipReason = "no_beneficial_candidate"
@@ -4739,10 +4759,16 @@ func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
 	if !allowZSTD {
 		if useMinLZ {
 			if out, _, ok := tryEncodeCollectionInsertBatchMinLZWithLimitTo(dst, raw, total, commitLogMinLZEncodeLevel(total), maxSavedLen); ok {
+				if useCache {
+					cacheSlot.store(cacheTag, commandWALCachedMinLZ)
+				}
 				dec.Counters.WinnerCodec = "minlz"
 				dec.Counters.SkipReason = "none"
 				return out, dec.Counters, nil
 			}
+		}
+		if useCache {
+			cacheSlot.store(cacheTag, commandWALCachedRaw)
 		}
 		dec.Counters.WinnerCodec = "raw"
 		dec.Counters.SkipReason = "no_beneficial_candidate"

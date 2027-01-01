@@ -625,7 +625,25 @@ func cowBulkInitPayloadEncoder(entries []COWMutation, admittedPayload uint64) co
 	}
 	maxInt := int(^uint(0) >> 1)
 
-	// Fast path 1: one combined arena for all keys and values.
+	// Fast path 1: prefer separate valArena and keyArena when both fit within
+	// budget so Go GC can reclaim overwritten valArenas independently of
+	// surviving key strings kept by compacted runs or flushed cowbtree nodes.
+	// Fall back to a single combined arena only when separate rounding exceeds
+	// budget (or only one side is non-empty).
+	if totalValBytes > 0 && totalKeyBytes > 0 && totalValBytes <= uint64(maxInt) && totalKeyBytes <= uint64(maxInt) {
+		valCharge := cowAllocation(totalValBytes)
+		keyCharge := cowAllocation(totalKeyBytes)
+		if valCharge <= valLimit && keyCharge <= keyLimit && valCharge <= entriesBudget && keyCharge <= entriesBudget-valCharge {
+			enc.valArena = make([]byte, totalValBytes)
+			enc.valArenaEnd = len(entries)
+			enc.keyArena = make([]byte, totalKeyBytes)
+			enc.keyArenaEnd = len(entries)
+			enc.baseCharge = valCharge + keyCharge
+			return enc
+		}
+	}
+
+	// Fast path 1b: one combined arena for all keys and values.
 	if totalBytes, ok := cowAdd(totalKeyBytes, totalValBytes); ok && totalBytes > 0 && totalBytes <= uint64(maxInt) {
 		if combinedCharge := cowAllocation(totalBytes); combinedCharge <= entriesBudget {
 			arena := make([]byte, totalBytes)

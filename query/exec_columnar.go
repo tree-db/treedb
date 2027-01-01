@@ -2716,11 +2716,16 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		workerSelRows    = make([][]int, workers)
 		workerLutScratch = make([][]uint8, workers)
 		workerPartLUTs   = make([]columnarPartLUTCache, workers)
+		workerRollback   = make([]cb1b2RowRollbackScratch, workers)
+		spiller          = newCB1B2GroupBySpiller(workers, maxMem, &totalMem)
 	)
 	for i := range workerPartLUTs {
 		workerPartLUTs[i].setMemoryBudget(&totalMem, maxMem)
 	}
 	defer func() {
+		if spiller != nil {
+			spiller.close()
+		}
 		for i := range workerPartLUTs {
 			workerPartLUTs[i].release()
 		}
@@ -2887,94 +2892,267 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			return workerPartLUTs[workerID].evalPartDictLikePrefilter(cp.columnarFields, fastFilter, gen, partID, partIdx, cp.opts.NullSemantics, lookup)
 		}
 	}
-	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
-		tbl, scratch, err := getWorkerState(workerID)
-		if err != nil {
-			return err
-		}
-		if preFilter == nil {
-			visCount := columnarBatchVisibleRows(batch)
-			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-				return ErrScanLimitExceeded
+	errCB1B2RestartSpill := errors.New("cb1b2: restart scan in single-worker spill mode")
+	initialScanCount := scanCount.Load()
+	var (
+		scanStats collections.ColumnarBatchScanStats
+		err       error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		forceSpillRowLoop := attempt > 0
+		if forceSpillRowLoop {
+			if spiller != nil {
+				spiller.close()
 			}
-		}
-		allPredsTrue := hasFastFilter && allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics)
-		if (cp.filterExpr == nil || (allPredsTrue && batch.Visible == nil)) && hasFastSingleKey {
-			if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
-				return err
+			for i := range workerPartLUTs {
+				workerPartLUTs[i].release()
 			}
-			if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
-				return err
-			}
-		}
-		if (cp.filterExpr == nil || (allPredsTrue && batch.Visible == nil)) && hasDictEvalPlan {
-			if handled, err := accumulateColumnarDictEvalPart(ctx, batch, dictEvalPlan, false, nil, tbl, scratch); handled {
-				return err
-			}
-		}
-		if hasFastFilter {
-			// Ultra-fast COUNT(*) with no group keys and no preProject: no row-index staging or tuple materialization.
-			if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar {
-				var cnt int64
-				var ok bool
-				if allPredsTrue {
-					cnt, ok = columnarBatchVisibleRows(batch), true
-				} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
-					cnt, ok = int64(len(preMatched)), true
-				} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-					cnt, ok = countColumnarDictFilterMatchesWithLUTs(batch, fastFilter, luts, order, &workerSelRows[workerID]), true
-				} else if (useZeroCopyGranules || useCountOnlyPartDictFilter) && fastFilterHasDictPred(fastFilter) {
-					luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
-					if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
-						return err
-					}
-					if valid {
-						if allTrue {
-							cnt = columnarBatchVisibleRows(batch)
-						} else if !impossible {
-							cnt = countColumnarDictFilterMatchesWithLUTs(batch, fastFilter, luts, order, &workerSelRows[workerID])
-						}
-						ok = true
-					}
-				} else {
-					cnt, ok = countColumnarDictFilterMatches(batch, fastFilter, &workerSelRows[workerID], &workerLutScratch[workerID], cp.opts.NullSemantics)
+			for i, t := range workerTbl {
+				if t != nil {
+					t.releaseMemory()
+					workerTbl[i] = nil
 				}
-				if ok {
-					if cnt > 0 {
-						idx, err := tbl.findOrCreateGroupWithHash(0, nil)
-						if err != nil {
+			}
+			for i, s := range workerScr {
+				if s != nil {
+					s.Release()
+					workerScr[i] = nil
+				}
+			}
+			spiller = newCB1B2GroupBySpiller(1, maxMem, &totalMem)
+			scanCount.Store(initialScanCount)
+			scanOpts.Workers = 1
+			if preFilter != nil {
+				preFilter.release()
+				preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, 1, false)
+				preFilter.setMemoryBudget(&totalMem, maxMem)
+				if usePreFilterGranule {
+					if !isCountOnlyFastPath {
+						preFilter.setCollectSurvivors(true)
+					}
+					scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
+				} else {
+					scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil)
+				}
+			}
+		}
+		updateRowSpillSafe := func(workerID int, tbl *arenaGroupTable, scratch *ExecutorScratch) error {
+			if spiller == nil {
+				return tbl.UpdateRow(scratch.Tuple, emptyMeta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena)
+			}
+			if spiller.shouldFlush(tbl) {
+				if fErr := spiller.flushTable(ctx, tbl, forceSpillRowLoop); fErr != nil {
+					return fErr
+				}
+			}
+			uErr := tbl.cb1b2UpdateRowAtomic(scratch.Tuple, emptyMeta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena, &workerRollback[workerID])
+			if uErr == nil {
+				return nil
+			}
+			if !errors.Is(uErr, ErrMemoryLimitExceeded) {
+				return uErr
+			}
+			if len(tbl.entries) > 0 {
+				if fErr := spiller.flushTable(ctx, tbl, true); fErr != nil {
+					return fErr
+				}
+			} else {
+				tbl.cb1b2ResetForSpill(true)
+			}
+			if rErr := tbl.cb1b2UpdateRowAtomic(scratch.Tuple, emptyMeta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena, &workerRollback[workerID]); rErr != nil {
+				if errors.Is(rErr, ErrMemoryLimitExceeded) && !forceSpillRowLoop {
+					return errCB1B2RestartSpill
+				}
+				return rErr
+			}
+			return nil
+		}
+		scanStats, err = cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+			tbl, scratch, err := getWorkerState(workerID)
+			if err != nil {
+				if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil && !forceSpillRowLoop {
+					return errCB1B2RestartSpill
+				}
+				return err
+			}
+			if preFilter == nil {
+				visCount := columnarBatchVisibleRows(batch)
+				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+					return ErrScanLimitExceeded
+				}
+			}
+			allowPerPartFast := !forceSpillRowLoop && (spiller == nil || (!spiller.isActive() && totalMem.Load() < spiller.spillTrigger))
+			allPredsTrue := hasFastFilter && allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics)
+			if allowPerPartFast && (cp.filterExpr == nil || (allPredsTrue && batch.Visible == nil)) && hasFastSingleKey {
+				if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
+					if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil {
+						return errCB1B2RestartSpill
+					}
+					return err
+				}
+				if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
+					if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil {
+						return errCB1B2RestartSpill
+					}
+					return err
+				}
+			}
+			if allowPerPartFast && (cp.filterExpr == nil || (allPredsTrue && batch.Visible == nil)) && hasDictEvalPlan {
+				if handled, err := accumulateColumnarDictEvalPart(ctx, batch, dictEvalPlan, false, nil, tbl, scratch); handled {
+					if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil {
+						return errCB1B2RestartSpill
+					}
+					return err
+				}
+			}
+			if hasFastFilter {
+				// Ultra-fast COUNT(*) with no group keys and no preProject: no row-index staging or tuple materialization.
+				if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar {
+					var cnt int64
+					var ok bool
+					if allPredsTrue {
+						cnt, ok = columnarBatchVisibleRows(batch), true
+					} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
+						cnt, ok = int64(len(preMatched)), true
+					} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+						cnt, ok = countColumnarDictFilterMatchesWithLUTs(batch, fastFilter, luts, order, &workerSelRows[workerID]), true
+					} else if (useZeroCopyGranules || useCountOnlyPartDictFilter) && fastFilterHasDictPred(fastFilter) {
+						luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+						if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
 							return err
 						}
-						tbl.aggs[idx*len(tbl.aggSpecs)].count += cnt
+						if valid {
+							if allTrue {
+								cnt = columnarBatchVisibleRows(batch)
+							} else if !impossible {
+								cnt = countColumnarDictFilterMatchesWithLUTs(batch, fastFilter, luts, order, &workerSelRows[workerID])
+							}
+							ok = true
+						}
+					} else {
+						cnt, ok = countColumnarDictFilterMatches(batch, fastFilter, &workerSelRows[workerID], &workerLutScratch[workerID], cp.opts.NullSemantics)
+					}
+					if ok {
+						if cnt > 0 {
+							idx, err := tbl.findOrCreateGroupWithHash(0, nil)
+							if err != nil {
+								return err
+							}
+							tbl.aggs[idx*len(tbl.aggSpecs)].count += cnt
+						}
+						return nil
+					}
+				}
+				var matched []int
+				var ok bool
+				var fromPreFilter bool
+				if allPredsTrue {
+					matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
+					ok = true
+				} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
+					matched = preMatched
+					ok = true
+					fromPreFilter = true
+				} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+					if allowPerPartFast && hasDictEvalPlan {
+						if handled, err := tryAccumulateColumnarDictEvalFusedNeqPart(ctx, batch, dictEvalPlan, fastFilter, luts, order, cp.opts.NullSemantics, tbl, scratch); handled {
+							if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil {
+								return errCB1B2RestartSpill
+							}
+							return err
+						}
+					}
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
+					ok = true
+				} else {
+					if allowPerPartFast && hasDictEvalPlan {
+						if handled, err := tryAccumulateColumnarDictEvalFusedNeqPart(ctx, batch, dictEvalPlan, fastFilter, nil, nil, cp.opts.NullSemantics, tbl, scratch); handled {
+							if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil {
+								return errCB1B2RestartSpill
+							}
+							return err
+						}
+					}
+					if fastFilterHasDictPred(fastFilter) {
+						luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+						if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+							return err
+						}
+						if valid {
+							if allTrue {
+								matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
+							} else if impossible {
+								matched = workerSelRows[workerID][:0]
+							} else {
+								matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
+							}
+							ok = true
+						}
+					} else {
+						matched, ok = evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics)
+					}
+				}
+				if ok {
+					if !fromPreFilter {
+						workerSelRows[workerID] = matched[:0]
+					}
+					if allowPerPartFast && hasFastSingleKey {
+						if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
+							if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil {
+								return errCB1B2RestartSpill
+							}
+							return err
+						}
+						if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
+							if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil {
+								return errCB1B2RestartSpill
+							}
+							return err
+						}
+					}
+					if allowPerPartFast && hasDictEvalPlan {
+						if handled, err := accumulateColumnarDictEvalPart(ctx, batch, dictEvalPlan, true, matched, tbl, scratch); handled {
+							if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil {
+								return errCB1B2RestartSpill
+							}
+							return err
+						}
+					}
+					if hasLightDictLengths && batchHasLightDictOnlyColumn(batch) {
+						return collections.ErrColumnQueryPlanUnsupported
+					}
+					for _, r := range matched {
+						fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
+						for _, pp := range cp.preProject {
+							v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+							if err != nil {
+								return err
+							}
+							scratch.Tuple[pp.slotIdx] = v
+						}
+						if err := updateRowSpillSafe(workerID, tbl, scratch); err != nil {
+							return err
+						}
+						scratch.RowArena.Reset()
 					}
 					return nil
 				}
 			}
-			var matched []int
-			var ok bool
-			var fromPreFilter bool
-			if allPredsTrue {
-				matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
-				ok = true
-			} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
-				matched = preMatched
-				ok = true
-				fromPreFilter = true
-			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-				if hasDictEvalPlan {
-					if handled, err := tryAccumulateColumnarDictEvalFusedNeqPart(ctx, batch, dictEvalPlan, fastFilter, luts, order, cp.opts.NullSemantics, tbl, scratch); handled {
-						return err
-					}
-				}
-				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
-				ok = true
-			} else {
-				if hasDictEvalPlan {
-					if handled, err := tryAccumulateColumnarDictEvalFusedNeqPart(ctx, batch, dictEvalPlan, fastFilter, nil, nil, cp.opts.NullSemantics, tbl, scratch); handled {
-						return err
-					}
-				}
-				if fastFilterHasDictPred(fastFilter) {
+			if hasPushedFilter && hasResidualFilter {
+				var matched []int
+				var ok bool
+				var fromPreFilter bool
+				if allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
+					matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
+					ok = true
+				} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
+					matched = preMatched
+					ok = true
+					fromPreFilter = true
+				} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
+					ok = true
+				} else if fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 					if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
 						return err
@@ -2992,147 +3170,82 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				} else {
 					matched, ok = evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics)
 				}
-			}
-			if ok {
-				if !fromPreFilter {
-					workerSelRows[workerID] = matched[:0]
-				}
-				if hasFastSingleKey {
-					if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
-						return err
+				if ok {
+					if !fromPreFilter {
+						workerSelRows[workerID] = matched[:0]
 					}
-					if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
-						return err
-					}
-				}
-				if hasDictEvalPlan {
-					if handled, err := accumulateColumnarDictEvalPart(ctx, batch, dictEvalPlan, true, matched, tbl, scratch); handled {
-						return err
-					}
-				}
-				if hasLightDictLengths && batchHasLightDictOnlyColumn(batch) {
-					return collections.ErrColumnQueryPlanUnsupported
-				}
-				for _, r := range matched {
-					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
-					for _, pp := range cp.preProject {
-						v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+					for i, r := range matched {
+						if i&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
+						pass, err := evalResidualExprs(residualFilter, scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 						if err != nil {
 							return err
 						}
-						scratch.Tuple[pp.slotIdx] = v
-					}
-					if err := tbl.UpdateRow(scratch.Tuple, emptyMeta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena); err != nil {
-						return err
-					}
-					scratch.RowArena.Reset()
-				}
-				return nil
-			}
-		}
-		if hasPushedFilter && hasResidualFilter {
-			var matched []int
-			var ok bool
-			var fromPreFilter bool
-			if allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
-				matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
-				ok = true
-			} else if preMatched, preOK := preFilter.consumePreFilteredRows(workerID, batch); preOK {
-				matched = preMatched
-				ok = true
-				fromPreFilter = true
-			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
-				ok = true
-			} else if fastFilterHasDictPred(fastFilter) {
-				luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
-				if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
-					return err
-				}
-				if valid {
-					if allTrue {
-						matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
-					} else if impossible {
-						matched = workerSelRows[workerID][:0]
-					} else {
-						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
-					}
-					ok = true
-				}
-			} else {
-				matched, ok = evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics)
-			}
-			if ok {
-				if !fromPreFilter {
-					workerSelRows[workerID] = matched[:0]
-				}
-				for i, r := range matched {
-					if i&1023 == 0 {
-						if err := ctx.Err(); err != nil {
+						if !pass {
+							scratch.RowArena.Reset()
+							continue
+						}
+						for _, pp := range cp.preProject {
+							v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+							if err != nil {
+								return err
+							}
+							scratch.Tuple[pp.slotIdx] = v
+						}
+						if err := updateRowSpillSafe(workerID, tbl, scratch); err != nil {
 							return err
 						}
+						scratch.RowArena.Reset()
 					}
-					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
-					pass, err := evalResidualExprs(residualFilter, scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+					return nil
+				}
+			}
+			if batchHasLightDictOnlyColumn(batch) {
+				return collections.ErrColumnQueryPlanUnsupported
+			}
+			for r := 0; r < batch.Rows; r++ {
+				if r&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if batch.Visible != nil && !batch.Visible[r] {
+					continue
+				}
+				fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
+				if cp.filterExpr != nil {
+					ok, err := cp.filterExpr.EvalBool(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 					if err != nil {
 						return err
 					}
-					if !pass {
+					if !ok {
 						scratch.RowArena.Reset()
 						continue
 					}
-					for _, pp := range cp.preProject {
-						v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
-						if err != nil {
-							return err
-						}
-						scratch.Tuple[pp.slotIdx] = v
-					}
-					if err := tbl.UpdateRow(scratch.Tuple, emptyMeta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena); err != nil {
+				}
+				for _, pp := range cp.preProject {
+					v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
 						return err
 					}
-					scratch.RowArena.Reset()
+					scratch.Tuple[pp.slotIdx] = v
 				}
-				return nil
-			}
-		}
-		if batchHasLightDictOnlyColumn(batch) {
-			return collections.ErrColumnQueryPlanUnsupported
-		}
-		for r := 0; r < batch.Rows; r++ {
-			if r&1023 == 0 {
-				if err := ctx.Err(); err != nil {
+				if err := updateRowSpillSafe(workerID, tbl, scratch); err != nil {
 					return err
 				}
+				scratch.RowArena.Reset()
 			}
-			if batch.Visible != nil && !batch.Visible[r] {
-				continue
-			}
-			fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
-			if cp.filterExpr != nil {
-				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
-				if err != nil {
-					return err
-				}
-				if !ok {
-					scratch.RowArena.Reset()
-					continue
-				}
-			}
-			for _, pp := range cp.preProject {
-				v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
-				if err != nil {
-					return err
-				}
-				scratch.Tuple[pp.slotIdx] = v
-			}
-			if err := tbl.UpdateRow(scratch.Tuple, emptyMeta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena); err != nil {
-				return err
-			}
-			scratch.RowArena.Reset()
+			return nil
+		})
+		if errors.Is(err, errCB1B2RestartSpill) && attempt == 0 {
+			continue
 		}
-		return nil
-	})
+		break
+	}
 	preFilter.release()
 	for i := range workerPartLUTs {
 		workerPartLUTs[i].release()
@@ -3149,6 +3262,10 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	stats.FullDocsMaterialized = 0
 	recordColumnarScanStats(stats, scanStats)
 	notifyColumnarPreFilterStatsHook(scanStats)
+
+	if spiller.isActive() {
+		return spiller.flushAllAndReduce(ctx, cp, workerTbl, workerScr, stats)
+	}
 
 	var nonEmpty []*arenaGroupTable
 	var nonEmptyIdx []int
@@ -3183,8 +3300,33 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		items[i] = mergeItem{tbl: nonEmpty[i], scrIdx: nonEmptyIdx[i]}
 	}
 	for len(items) > 1 {
+		if spiller != nil && totalMem.Load() >= spiller.spillTrigger {
+			return spiller.flushAllAndReduce(ctx, cp, workerTbl, workerScr, stats)
+		}
 		pairCount := len(items) / 2
 		nextLen := pairCount + (len(items) % 2)
+		// Pre-reserve merge capacity across all pairs before mutating any dst
+		// table so ErrMemoryLimitExceeded can spill all untouched items cleanly.
+		if spiller != nil {
+			needSpill := false
+			for p := 0; p < pairCount; p++ {
+				a := items[2*p]
+				b := items[2*p+1]
+				if len(b.tbl.entries) > len(a.tbl.entries) {
+					a, b = b, a
+				}
+				if err := a.tbl.reserveForMergeChecked(len(b.tbl.entries)); err != nil {
+					if errors.Is(err, ErrMemoryLimitExceeded) {
+						needSpill = true
+						break
+					}
+					return nil, err
+				}
+			}
+			if needSpill {
+				return spiller.flushAllAndReduce(ctx, cp, workerTbl, workerScr, stats)
+			}
+		}
 		nextItems := make([]mergeItem, nextLen)
 		var mergeErr error
 		var errOnce sync.Once

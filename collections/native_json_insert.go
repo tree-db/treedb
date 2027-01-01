@@ -2430,10 +2430,7 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 		partErr  [parallelMergeMaxParts]error
 		partFail [parallelMergeMaxParts]bool
 	}
-	var (
-		partPlans        [nativeMultiPrimaryFastMax]mergePartPlan
-		anyParallelMerge bool
-	)
+	var partPlans *[nativeMultiPrimaryFastMax]mergePartPlan
 	if runParallel != nil {
 		for k := 0; k < numCols; k++ {
 			runs := colRuns[k]
@@ -2505,7 +2502,6 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 			if !pivotsOK {
 				continue
 			}
-			pp := &partPlans[k]
 			// Binary-search each run at the P-1 pivots and verify boundary order
 			// so no key straddles adjacent partitions when runs are sorted.
 			var splitBounds [64][parallelMergeMaxParts + 1]int
@@ -2566,6 +2562,10 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 			if !splitsOK {
 				continue
 			}
+			if partPlans == nil {
+				partPlans = new([nativeMultiPrimaryFastMax]mergePartPlan)
+			}
+			pp := &partPlans[k]
 			// Backing slice for sub-run headers across all P partitions (1 small alloc).
 			flatSubRuns := make([][]memtable.COWMutation, nParts*len(runs))
 			off := 0
@@ -2587,7 +2587,6 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 			}
 			pp.nParts = nParts
 			pp.active = true
-			anyParallelMerge = true
 		}
 	}
 
@@ -2595,7 +2594,8 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 		next *nativeEngineVersion
 		err  error
 	)
-	if anyParallelMerge {
+	if partPlans != nil {
+		plans := partPlans
 		type mergeTask struct {
 			colIdx  int
 			partIdx int // -1 => full sortAndCompact(colIdx)
@@ -2603,8 +2603,8 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 		var tasksBuf [nativeMultiPrimaryFastMax * parallelMergeMaxParts]mergeTask
 		tasks := tasksBuf[:0]
 		for k := 0; k < numCols; k++ {
-			if partPlans[k].active {
-				for p := 0; p < partPlans[k].nParts; p++ {
+			if plans[k].active {
+				for p := 0; p < plans[k].nParts; p++ {
 					tasks = append(tasks, mergeTask{colIdx: k, partIdx: p})
 				}
 			} else {
@@ -2619,7 +2619,7 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 				wholeErrs[k] = sortAndCompact(k)
 				return
 			}
-			pp := &partPlans[k]
+			pp := &plans[k]
 			p := t.partIdx
 			if pp.partCap[p] == 0 {
 				pp.partLen[p] = 0
@@ -2640,13 +2640,13 @@ func prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc(
 			pp.partLen[p] = len(out)
 		})
 		for k := 0; k < numCols; k++ {
-			if !partPlans[k].active {
+			if !plans[k].active {
 				if wholeErrs[k] != nil {
 					return backenddb.NativeFinalizedPublication{}, wholeErrs[k]
 				}
 				continue
 			}
-			pp := &partPlans[k]
+			pp := &plans[k]
 			// Scan ALL partitions for unsorted-input fallback FIRST so a sibling
 			// partition's spurious partErr cannot preempt sortAndCompactFallback.
 			needFallback := false

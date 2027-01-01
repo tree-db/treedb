@@ -160,6 +160,9 @@ func (p *windowEvalPlan) reserveExprIdents(e Expr) {
 		for _, oe := range n.OuterExprs {
 			p.reserveExprIdents(oe)
 		}
+		for _, oe := range n.CmpOuterExprs {
+			p.reserveExprIdents(oe)
+		}
 	case *resolvedScalarAggSubqueryExpr:
 		for _, oe := range n.OuterExprs {
 			p.reserveExprIdents(oe)
@@ -320,11 +323,24 @@ func (p *windowEvalPlan) rewriteExpr(e Expr) Expr {
 				changed = true
 			}
 		}
+		var cmpOuts []Expr
+		if len(n.CmpOuterExprs) > 0 {
+			cmpOuts = make([]Expr, len(n.CmpOuterExprs))
+			for i, oe := range n.CmpOuterExprs {
+				cmpOuts[i] = p.rewriteExpr(oe)
+				if cmpOuts[i] != oe {
+					changed = true
+				}
+			}
+		}
 		if !changed {
 			return n
 		}
 		cp := *n
 		cp.OuterExprs = outs
+		if len(n.CmpOuterExprs) > 0 {
+			cp.CmpOuterExprs = cmpOuts
+		}
 		return &cp
 	case *resolvedScalarAggSubqueryExpr:
 		changed := false

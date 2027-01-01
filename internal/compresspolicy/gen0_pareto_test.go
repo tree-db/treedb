@@ -521,3 +521,161 @@ func TestResolveCommandWALCompression_SingleIncompressibleBatchNoHoldoff(t *test
 		t.Fatalf("single-batch incompressible bypass must not set HoldoffActive=true, got %+v", dec.Counters)
 	}
 }
+
+func TestResolveCommandWALCompressionForIntent_PreservesExplicitPins(t *testing.T) {
+	cases := []struct {
+		name           string
+		intent         Intent
+		rawLen         int
+		probeRatio     float64
+		wantMode       CommandWALMode
+		wantCompete    bool
+		wantWinner     string
+		wantSkipReason string
+	}{
+		{
+			name:        "unpinned_auto_strict_fsync_le_8mib_fast_path_minlz",
+			intent:      Intent{Goal: GoalAuto, Tier: TierGen0CommandWAL, Durability: DurabilityStrictFsync},
+			rawLen:      64 << 10,
+			probeRatio:  0.30,
+			wantMode:    CommandWALModeMinLZ,
+			wantCompete: false,
+			wantWinner:  "minlz",
+		},
+		{
+			name:        "unpinned_auto_strict_fsync_exact_8mib_fast_path_minlz",
+			intent:      Intent{Goal: GoalAuto, Tier: TierGen0CommandWAL, Durability: DurabilityStrictFsync},
+			rawLen:      gen0CommandWALMinLZMaxBlockBytes,
+			probeRatio:  0.30,
+			wantMode:    CommandWALModeMinLZ,
+			wantCompete: false,
+			wantWinner:  "minlz",
+		},
+		{
+			name:        "unpinned_auto_strict_fsync_above_8mib_uses_zstd",
+			intent:      Intent{Goal: GoalAuto, Tier: TierGen0CommandWAL, Durability: DurabilityStrictFsync},
+			rawLen:      gen0CommandWALMinLZMaxBlockBytes + 1,
+			probeRatio:  0.30,
+			wantMode:    CommandWALModeZSTD,
+			wantCompete: false,
+			wantWinner:  "zstd",
+		},
+		{
+			name: "auto_mode_block_zstd_pin_le_8mib_strict_fsync",
+			intent: Intent{
+				Goal:       GoalAuto,
+				Tier:       TierGen0CommandWAL,
+				Durability: DurabilityStrictFsync,
+				Override:   ExplicitOverride{HasMode: true, Mode: ModeBlock, HasBlockCodec: true, BlockCodec: valuelog.BlockCodecZSTD},
+			},
+			rawLen:      64 << 10,
+			probeRatio:  0.30,
+			wantMode:    CommandWALModeZSTD,
+			wantCompete: false,
+			wantWinner:  "zstd",
+		},
+		{
+			name: "auto_default_mode_zstd_pin_le_8mib_strict_fsync",
+			intent: Intent{
+				Goal:       GoalAuto,
+				Tier:       TierGen0CommandWAL,
+				Durability: DurabilityStrictFsync,
+				Override:   ExplicitOverride{HasBlockCodec: true, BlockCodec: valuelog.BlockCodecZSTD},
+			},
+			rawLen:      64 << 10,
+			probeRatio:  0.30,
+			wantMode:    CommandWALModeZSTD,
+			wantCompete: false,
+			wantWinner:  "zstd",
+		},
+		{
+			name: "auto_zstd_pin_relaxed_returns_raw",
+			intent: Intent{
+				Goal:       GoalAuto,
+				Tier:       TierGen0CommandWAL,
+				Durability: DurabilityRelaxed,
+				Override:   ExplicitOverride{HasMode: true, Mode: ModeBlock, HasBlockCodec: true, BlockCodec: valuelog.BlockCodecZSTD},
+			},
+			rawLen:         64 << 10,
+			probeRatio:     0.30,
+			wantMode:       CommandWALModeRaw,
+			wantCompete:    false,
+			wantWinner:     "raw",
+			wantSkipReason: "policy_disallows",
+		},
+		{
+			name: "auto_zstd_pin_no_fsync_returns_raw",
+			intent: Intent{
+				Goal:       GoalAuto,
+				Tier:       TierGen0CommandWAL,
+				Durability: DurabilityNoFsync,
+				Override:   ExplicitOverride{HasBlockCodec: true, BlockCodec: valuelog.BlockCodecZSTD},
+			},
+			rawLen:         64 << 10,
+			probeRatio:     0.30,
+			wantMode:       CommandWALModeRaw,
+			wantCompete:    false,
+			wantWinner:     "raw",
+			wantSkipReason: "policy_disallows",
+		},
+		{
+			name: "auto_mode_block_lz4_pin_returns_raw",
+			intent: Intent{
+				Goal:       GoalAuto,
+				Tier:       TierGen0CommandWAL,
+				Durability: DurabilityStrictFsync,
+				Override:   ExplicitOverride{HasMode: true, Mode: ModeBlock, HasBlockCodec: true, BlockCodec: valuelog.BlockCodecLZ4},
+			},
+			rawLen:         64 << 10,
+			probeRatio:     0.30,
+			wantMode:       CommandWALModeRaw,
+			wantCompete:    false,
+			wantWinner:     "raw",
+			wantSkipReason: "policy_disallows",
+		},
+		{
+			name: "auto_mode_block_minlz_pin_above_8mib_excludes_zstd",
+			intent: Intent{
+				Goal:       GoalAuto,
+				Tier:       TierGen0CommandWAL,
+				Durability: DurabilityStrictFsync,
+				Override:   ExplicitOverride{HasMode: true, Mode: ModeBlock, HasBlockCodec: true, BlockCodec: valuelog.BlockCodecMinLZ},
+			},
+			rawLen:      gen0CommandWALMinLZMaxBlockBytes + 1,
+			probeRatio:  0.30,
+			wantMode:    CommandWALModeMinLZ,
+			wantCompete: false,
+			wantWinner:  "minlz",
+		},
+		{
+			name: "auto_balance_fastest_with_mode_block_zstd_pin_preserves_pin",
+			intent: Intent{
+				Goal:           GoalAuto,
+				BalanceProfile: BalanceFastestPreferSpeed,
+				Tier:           TierGen0CommandWAL,
+				Durability:     DurabilityStrictFsync,
+				Override:       ExplicitOverride{HasMode: true, Mode: ModeBlock, HasBlockCodec: true, BlockCodec: valuelog.BlockCodecZSTD},
+			},
+			rawLen:      64 << 10,
+			probeRatio:  0.30,
+			wantMode:    CommandWALModeZSTD,
+			wantCompete: false,
+			wantWinner:  "zstd",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveCommandWALCompressionForIntent(tc.intent, tc.rawLen, tc.probeRatio)
+			if got.Mode != tc.wantMode || got.CompeteMinLZFirst != tc.wantCompete {
+				t.Fatalf("got=%+v want mode=%v compete=%t", got, tc.wantMode, tc.wantCompete)
+			}
+			if got.Counters.WinnerCodec != tc.wantWinner {
+				t.Fatalf("winner_codec=%q want %q (got=%+v)", got.Counters.WinnerCodec, tc.wantWinner, got)
+			}
+			if tc.wantSkipReason != "" && got.Counters.SkipReason != tc.wantSkipReason {
+				t.Fatalf("skip_reason=%q want %q (got=%+v)", got.Counters.SkipReason, tc.wantSkipReason, got)
+			}
+		})
+	}
+}

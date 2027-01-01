@@ -1,6 +1,8 @@
 package query
 
 import (
+	"encoding/binary"
+	"fmt"
 	"math"
 	"math/big"
 	"sync"
@@ -90,25 +92,29 @@ const (
 	// SwissTable ctrl metadata, and the separate heap backing for []int{newIdx}.
 	distinctElemHashEntryBytes int64 = 128
 	distinctElemIdxSlotBytes   int64 = int64(unsafe.Sizeof(int(0)))
+	// cb1b2AggBigIntBytes conservatively accounts for an overflow-only *big.Int
+	// struct and its small word slice backing in aggExtra.sumBig.
+	cb1b2AggBigIntBytes int64 = 96
 )
 
 // arenaGroupTable is a worker-local, open-addressed hash table backed by
 // ByteArena and ValueArena for zero-per-row-allocation GROUP BY execution.
 type arenaGroupTable struct {
-	semantics         NullSemantics
-	exactIntSumString bool
-	keyCount          int
-	aggSpecs          []compiledAggSpec
-	buckets           []groupBucket
-	entries           []groupEntry
-	aggs              []aggState
-	aggExtras         []aggExtra
-	byteArena         *ByteArena
-	valArena          *ValueArena
-	maxMemBytes       int64
-	extraBytes        int64 // tracks buckets + entries + aggs + aggExtras + distinct/push overhead
-	sharedMem         *atomic.Int64
-	accountedBytes    int64
+	semantics           NullSemantics
+	exactIntSumString   bool
+	keyCount            int
+	aggSpecs            []compiledAggSpec
+	buckets             []groupBucket
+	entries             []groupEntry
+	aggs                []aggState
+	aggExtras           []aggExtra
+	byteArena           *ByteArena
+	valArena            *ValueArena
+	maxMemBytes         int64
+	extraBytes          int64 // tracks buckets + entries + aggs + aggExtras + distinct/push overhead
+	sharedMem           *atomic.Int64
+	accountedBytes      int64
+	cb1b2InAtomicUpdate bool
 }
 
 func aggOpUsesExtra(op AggOp) bool {
@@ -288,7 +294,8 @@ func (t *arenaGroupTable) commitMemory() error {
 		diff := cur - t.accountedBytes
 		if diff > 0 {
 			t.accountedBytes = cur
-			if t.maxMemBytes > 0 && t.sharedMem.Add(diff) > t.maxMemBytes {
+			nv := t.sharedMem.Add(diff)
+			if t.maxMemBytes > 0 && nv > t.maxMemBytes {
 				return ErrMemoryLimitExceeded
 			}
 		}
@@ -840,7 +847,8 @@ func (t *arenaGroupTable) UpdateRow(
 				continue
 			}
 		case aggFastFieldAddInt, aggFastFieldSubInt, aggFastFieldMulInt:
-			if t.semantics != NullSemanticsMongo && spec.fastSlot < len(tuple) {
+			if t.semantics != NullSemanticsMongo && spec.fastSlot < len(tuple) &&
+				(spec.op == AggSum || spec.op == AggAvg || spec.op == AggCount) {
 				if fv := tuple[spec.fastSlot]; fv.Kind == KindInt64 {
 					var val int64
 					switch spec.fastKind {
@@ -921,6 +929,7 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 					if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
 						sf, _ := new(big.Float).SetInt(t.aggExtras[st.extraIdx].sumBig).Float64()
 						t.aggExtras[st.extraIdx].sumBig = nil
+						t.extraBytes -= cb1b2AggBigIntBytes
 						st.setSumFloat(sf)
 					} else {
 						st.setSumFloat(float64(st.sumInt()))
@@ -968,7 +977,7 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		ex := &t.aggExtras[st.extraIdx]
 		if v.Kind == KindString && ex.val.Kind == KindString {
 			if fastBytesCompare(v.Bytes, ex.val.Bytes) < 0 {
-				if len(v.Bytes) <= len(ex.val.Bytes) {
+				if !t.cb1b2InAtomicUpdate && len(v.Bytes) <= len(ex.val.Bytes) {
 					copy(ex.val.Bytes, v.Bytes)
 					ex.val.Bytes = ex.val.Bytes[:len(v.Bytes)]
 					return nil
@@ -1010,7 +1019,7 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		ex := &t.aggExtras[st.extraIdx]
 		if v.Kind == KindString && ex.val.Kind == KindString {
 			if fastBytesCompare(v.Bytes, ex.val.Bytes) > 0 {
-				if len(v.Bytes) <= len(ex.val.Bytes) {
+				if !t.cb1b2InAtomicUpdate && len(v.Bytes) <= len(ex.val.Bytes) {
 					copy(ex.val.Bytes, v.Bytes)
 					ex.val.Bytes = ex.val.Bytes[:len(v.Bytes)]
 					return nil
@@ -1064,21 +1073,50 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		if v.Kind == KindMissing && t.semantics == NullSemanticsMongo {
 			return nil
 		}
-		delta := ValueApproxBytes(v)
-		if err := t.checkMemory(delta); err != nil {
-			return err
-		}
 		ex, err := t.ensureAggExtra(st)
 		if err != nil {
 			return err
+		}
+		payloadDelta := ValueApproxBytes(v) - valueElemSize
+		if payloadDelta < 0 {
+			payloadDelta = 0
+		}
+		oldCap := cap(ex.elems)
+		newCap := oldCap
+		var growEst int64
+		needGrow := len(ex.elems) == oldCap
+		if needGrow {
+			if oldCap == 0 {
+				newCap = 1
+			} else if oldCap < 1024 {
+				newCap = oldCap * 2
+			} else {
+				newCap = oldCap + max(oldCap/4, 1)
+			}
+			growEst = int64(newCap-oldCap) * valueElemSize
+		}
+		if err := t.checkMemory(payloadDelta + growEst); err != nil {
+			if !needGrow || newCap <= oldCap+1 {
+				return err
+			}
+			newCap = oldCap + 1
+			growEst = valueElemSize
+			if err := t.checkMemory(payloadDelta + growEst); err != nil {
+				return err
+			}
 		}
 		cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 		if err != nil {
 			return err
 		}
+		if needGrow {
+			grown := make([]Value, len(ex.elems), newCap)
+			copy(grown, ex.elems)
+			ex.elems = grown
+			t.extraBytes += int64(newCap-oldCap) * valueElemSize
+		}
 		ex.elems = append(ex.elems, cv)
-		t.extraBytes += valueElemSize
-		return nil
+		return t.commitMemory()
 
 	case AggCountDistinct, AggAddToSet:
 		if st.op == AggCountDistinct {
@@ -1240,6 +1278,7 @@ func (t *arenaGroupTable) mergeAggState(dst, src *aggState, srcTable *arenaGroup
 				if dstBig != nil {
 					sf, _ := new(big.Float).SetInt(dstBig).Float64()
 					t.aggExtras[dst.extraIdx].sumBig = nil
+					t.extraBytes -= cb1b2AggBigIntBytes
 					dst.setSumFloat(sf)
 				} else {
 					dst.setSumFloat(float64(dst.sumInt()))
@@ -1260,20 +1299,34 @@ func (t *arenaGroupTable) mergeAggState(dst, src *aggState, srcTable *arenaGroup
 				return err
 			}
 			if ex.sumBig == nil {
+				if err := t.checkMemory(cb1b2AggBigIntBytes); err != nil {
+					return err
+				}
 				ex.sumBig = big.NewInt(dst.sumInt())
+				t.extraBytes += cb1b2AggBigIntBytes
 			}
 			if srcBig != nil {
 				ex.sumBig.Add(ex.sumBig, srcBig)
 			} else {
 				ex.sumBig.Add(ex.sumBig, big.NewInt(src.sumInt()))
 			}
+			if err := t.commitMemory(); err != nil {
+				return err
+			}
 		} else if dCur, sCur := dst.sumInt(), src.sumInt(); (sCur > 0 && dCur > math.MaxInt64-sCur) || (sCur < 0 && dCur < math.MinInt64-sCur) {
+			if err := t.checkMemory(cb1b2AggBigIntBytes); err != nil {
+				return err
+			}
 			ex, err := t.ensureAggExtra(dst)
 			if err != nil {
 				return err
 			}
 			ex.sumBig = big.NewInt(dCur)
 			ex.sumBig.Add(ex.sumBig, big.NewInt(sCur))
+			t.extraBytes += cb1b2AggBigIntBytes
+			if err := t.commitMemory(); err != nil {
+				return err
+			}
 		} else {
 			dst.addSumInt(src.sumInt())
 		}
@@ -1446,7 +1499,7 @@ func (t *arenaGroupTable) finalizeAggBorrowed(st *aggState) Value {
 		}
 		return Float64Value(st.sumFloat() / float64(st.count))
 	case AggMin, AggMax, AggFirst, AggLast:
-		if !st.hasVal() {
+		if !st.hasVal() || t.aggExtras[st.extraIdx].val.IsNullOrMissing() {
 			return NullValue()
 		}
 		return t.aggExtras[st.extraIdx].val
@@ -1516,25 +1569,32 @@ func (t *arenaGroupTable) Finalize() [][]Value {
 }
 
 func (t *arenaGroupTable) addAggSumInt(st *aggState, v int64) error {
-	st.count++
 	if st.hasFloat() {
+		st.count++
 		st.setSumFloat(st.sumFloat() + float64(v))
 		return nil
 	}
 	if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+		st.count++
 		t.aggExtras[st.extraIdx].sumBig.Add(t.aggExtras[st.extraIdx].sumBig, big.NewInt(v))
 		return nil
 	}
 	cur := st.sumInt()
 	if (v > 0 && cur > math.MaxInt64-v) || (v < 0 && cur < math.MinInt64-v) {
+		if err := t.checkMemory(cb1b2AggBigIntBytes); err != nil {
+			return err
+		}
 		ex, err := t.ensureAggExtra(st)
 		if err != nil {
 			return err
 		}
 		ex.sumBig = big.NewInt(cur)
 		ex.sumBig.Add(ex.sumBig, big.NewInt(v))
-		return nil
+		t.extraBytes += cb1b2AggBigIntBytes
+		st.count++
+		return t.commitMemory()
 	}
+	st.count++
 	st.addSumInt(v)
 	return nil
 }
@@ -1543,8 +1603,8 @@ func (t *arenaGroupTable) addAggSumUint(st *aggState, v uint64) error {
 	if v <= math.MaxInt64 {
 		return t.addAggSumInt(st, int64(v))
 	}
-	st.count++
 	if st.hasFloat() {
+		st.count++
 		st.setSumFloat(st.sumFloat() + float64(v))
 		return nil
 	}
@@ -1553,10 +1613,15 @@ func (t *arenaGroupTable) addAggSumUint(st *aggState, v uint64) error {
 		return err
 	}
 	if ex.sumBig == nil {
+		if err := t.checkMemory(cb1b2AggBigIntBytes); err != nil {
+			return err
+		}
 		ex.sumBig = big.NewInt(st.sumInt())
+		t.extraBytes += cb1b2AggBigIntBytes
 	}
 	ex.sumBig.Add(ex.sumBig, new(big.Int).SetUint64(v))
-	return nil
+	st.count++
+	return t.commitMemory()
 }
 
 func (t *arenaGroupTable) releaseMemory() {
@@ -1593,4 +1658,1035 @@ func (t *arenaGroupTable) releaseMemoryToPool(pool *sync.Pool) {
 	t.aggs = nil
 	t.aggExtras = nil
 	t.extraBytes = 0
+}
+
+// ============================================================================
+// CB1B-2: Spill Reset, Atomic Row Update, and Binary Record Serialization
+// ============================================================================
+
+const (
+	cb1b2RecKindGroup        byte = 0
+	cb1b2RecKindDistinctItem byte = 1
+
+	cb1b2RecFlagHasScalars byte = 1 << 0
+
+	cb1b2SumFlagFloat byte = 1 << 0
+	cb1b2SumFlagBig   byte = 1 << 1
+
+	cb1b2ValFlagTSUnit byte = 0x80
+	cb1b2ValKindMask   byte = 0x3f
+
+	cb1b2MaxValDepth = 64
+)
+
+func (t *arenaGroupTable) cb1b2ResetForSpill(releaseArenas bool) {
+	if t == nil {
+		return
+	}
+	clear(t.aggExtras)
+	t.aggExtras = t.aggExtras[:0]
+	clear(t.entries)
+	t.entries = t.entries[:0]
+	t.aggs = t.aggs[:0]
+	minBuckets := groupTableInitialCap
+	if t.keyCount == 0 {
+		minBuckets = 4
+	}
+	if releaseArenas {
+		if len(t.buckets) > minBuckets*4 {
+			t.buckets = make([]groupBucket, minBuckets)
+		} else {
+			clear(t.buckets)
+		}
+		if cap(t.entries) > 256 {
+			t.entries = nil
+		}
+		if cap(t.aggs) > 512 {
+			t.aggs = nil
+		}
+		if cap(t.aggExtras) > 256 {
+			t.aggExtras = nil
+		}
+		if t.byteArena != nil {
+			t.byteArena.Release()
+		}
+		if t.valArena != nil {
+			t.valArena.Release()
+		}
+	} else {
+		clear(t.buckets)
+		if t.byteArena != nil {
+			t.byteArena.Reset()
+		}
+		if t.valArena != nil {
+			t.valArena.Reset()
+		}
+	}
+	t.extraBytes = int64(len(t.buckets)) * groupBucketSize
+	if t.sharedMem != nil {
+		newUsed := t.memoryUsed()
+		delta := newUsed - t.accountedBytes
+		if delta != 0 {
+			t.sharedMem.Add(delta)
+		}
+		t.accountedBytes = newUsed
+	}
+}
+
+type cb1b2AggRollback struct {
+	state          aggState
+	hadExtra       bool
+	prevVal        Value
+	prevElemsLen   int
+	prevSumBig     *big.Int
+	elemHashWasNil bool
+	hashKey        uint64
+	hadHashKey     bool
+	prevHashIdxLen int
+}
+
+type cb1b2RowRollbackScratch struct {
+	aggVals []Value
+	aggs    []cb1b2AggRollback
+}
+
+func (rb *cb1b2RowRollbackScratch) ensure(numAggs int) {
+	if cap(rb.aggVals) < numAggs {
+		rb.aggVals = make([]Value, numAggs)
+	} else {
+		rb.aggVals = rb.aggVals[:numAggs]
+	}
+	if cap(rb.aggs) < numAggs {
+		rb.aggs = make([]cb1b2AggRollback, numAggs)
+	} else {
+		rb.aggs = rb.aggs[:numAggs]
+	}
+}
+
+// cb1b2FindGroupWithHash returns the entry index for (h, keys), or -1 if absent.
+func (t *arenaGroupTable) cb1b2FindGroupWithHash(h uint64, keys []Value) int {
+	if t.keyCount == 0 {
+		if len(t.entries) == 1 {
+			return 0
+		}
+		return -1
+	}
+	if len(t.entries) == 0 {
+		return -1
+	}
+	mask := uint64(len(t.buckets) - 1)
+	idx := h & mask
+	for {
+		b := t.buckets[idx]
+		if !b.occupied {
+			return -1
+		}
+		if b.hash == h && t.keysEqual(t.entries[b.entryIdx].keys, keys) {
+			return int(b.entryIdx)
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+// cb1b2UpdateRowAtomic evaluates keys and aggregates before mutating t, and
+// rolls back all per-row mutations if an error (such as ErrMemoryLimitExceeded)
+// occurs mid-row so the caller can flush t and safely retry the exact same row
+// with zero double-counting or phantom groups.
+func (t *arenaGroupTable) cb1b2UpdateRowAtomic(
+	tuple []Value,
+	meta RowMeta,
+	keyExprs []compiledNamedExpr,
+	keyScratch []Value,
+	rowArena *ByteArena,
+	rb *cb1b2RowRollbackScratch,
+) error {
+	numAggs := len(t.aggSpecs)
+	rb.ensure(numAggs)
+
+	var h uint64
+	if len(keyExprs) > 0 {
+		for i, ke := range keyExprs {
+			if ke.fastSlot >= 0 && ke.fastSlot < len(tuple) {
+				keyScratch[i] = tuple[ke.fastSlot]
+				continue
+			}
+			v, err := ke.expr.Eval(tuple, meta, rowArena, t.semantics)
+			if err != nil {
+				return err
+			}
+			keyScratch[i] = v
+		}
+		h = HashValueTuple(keyScratch[:len(keyExprs)])
+	}
+
+	for i := range t.aggSpecs {
+		spec := &t.aggSpecs[i]
+		if spec.op == AggCountStar {
+			continue
+		}
+		switch spec.fastKind {
+		case aggFastField:
+			if spec.fastSlot < len(tuple) {
+				rb.aggVals[i] = tuple[spec.fastSlot]
+				continue
+			}
+		case aggFastFieldAddInt, aggFastFieldSubInt, aggFastFieldMulInt:
+			if t.semantics != NullSemanticsMongo && spec.fastSlot < len(tuple) &&
+				(spec.op == AggSum || spec.op == AggAvg || spec.op == AggCount) {
+				if fv := tuple[spec.fastSlot]; fv.Kind == KindInt64 {
+					switch spec.fastKind {
+					case aggFastFieldAddInt:
+						rb.aggVals[i] = Int64Value(fv.I64 + spec.fastConst)
+					case aggFastFieldSubInt:
+						rb.aggVals[i] = Int64Value(fv.I64 - spec.fastConst)
+					case aggFastFieldMulInt:
+						rb.aggVals[i] = Int64Value(fv.I64 * spec.fastConst)
+					}
+					continue
+				}
+			}
+		}
+		v, err := spec.expr.Eval(tuple, meta, rowArena, t.semantics)
+		if err != nil {
+			return err
+		}
+		rb.aggVals[i] = v
+	}
+
+	prevEntriesLen := len(t.entries)
+	prevAggsLen := len(t.aggs)
+	prevExtrasLen := len(t.aggExtras)
+	prevExtraBytes := t.extraBytes
+
+	entryIdx := t.cb1b2FindGroupWithHash(h, keyScratch[:len(keyExprs)])
+	createdGroup := false
+	createdBucketIdx := -1
+	if entryIdx < 0 {
+		if t.keyCount == 0 {
+			var err error
+			entryIdx, err = t.insertNewGroupAt(0, nil, -1)
+			if err != nil {
+				if len(t.entries) > prevEntriesLen {
+					t.entries = t.entries[:prevEntriesLen]
+					t.aggs = t.aggs[:prevAggsLen]
+					t.extraBytes = prevExtraBytes
+				}
+				return err
+			}
+			createdGroup = true
+		} else {
+			if (len(t.entries)+1)*groupTableLoadDen > len(t.buckets)*groupTableLoadNum {
+				if err := t.grow(); err != nil {
+					return err
+				}
+				// Re-anchor baseline extraBytes after a successful grow().
+				prevExtraBytes = t.extraBytes
+			}
+			mask := uint64(len(t.buckets) - 1)
+			bIdx := h & mask
+			for t.buckets[bIdx].occupied {
+				bIdx = (bIdx + 1) & mask
+			}
+			var err error
+			entryIdx, err = t.insertNewGroupAt(h, keyScratch[:len(keyExprs)], int(bIdx))
+			if err != nil {
+				if len(t.entries) > prevEntriesLen {
+					t.buckets[bIdx].occupied = false
+					t.entries = t.entries[:prevEntriesLen]
+					t.aggs = t.aggs[:prevAggsLen]
+					t.extraBytes = prevExtraBytes
+				}
+				return err
+			}
+			createdGroup = true
+			createdBucketIdx = int(bIdx)
+		}
+	}
+
+	t.cb1b2InAtomicUpdate = true
+	defer func() { t.cb1b2InAtomicUpdate = false }()
+
+	aggBase := entryIdx * numAggs
+	rollbackApplied := func(lastIdx int) {
+		for i := lastIdx; i >= 0; i-- {
+			rec := &rb.aggs[i]
+			t.aggs[aggBase+i] = rec.state
+			if rec.hadExtra && rec.state.extraIdx >= 0 && int(rec.state.extraIdx) < len(t.aggExtras) {
+				ex := &t.aggExtras[rec.state.extraIdx]
+				ex.val = rec.prevVal
+				ex.sumBig = rec.prevSumBig
+				if len(ex.elems) > rec.prevElemsLen {
+					clear(ex.elems[rec.prevElemsLen:])
+					ex.elems = ex.elems[:rec.prevElemsLen]
+				}
+				if rec.elemHashWasNil {
+					ex.elemHash = nil
+				} else if rec.state.op == AggCountDistinct || rec.state.op == AggAddToSet {
+					if ex.elemHash != nil {
+						if !rec.hadHashKey {
+							delete(ex.elemHash, rec.hashKey)
+						} else if cur := ex.elemHash[rec.hashKey]; len(cur) > rec.prevHashIdxLen {
+							ex.elemHash[rec.hashKey] = cur[:rec.prevHashIdxLen]
+						}
+					}
+				}
+			}
+		}
+		if len(t.aggExtras) > prevExtrasLen {
+			clear(t.aggExtras[prevExtrasLen:])
+			t.aggExtras = t.aggExtras[:prevExtrasLen]
+		}
+		if createdGroup {
+			if createdBucketIdx >= 0 && createdBucketIdx < len(t.buckets) {
+				t.buckets[createdBucketIdx].occupied = false
+			}
+			t.entries = t.entries[:prevEntriesLen]
+			t.aggs = t.aggs[:prevAggsLen]
+		}
+		t.extraBytes = prevExtraBytes
+		// Reconcile accountedBytes/sharedMem with current memoryUsed() (which
+		// includes any retained slice capacity grown before the error).
+		if t.sharedMem != nil {
+			curUsed := t.memoryUsed()
+			if diff := curUsed - t.accountedBytes; diff != 0 {
+				t.sharedMem.Add(diff)
+				t.accountedBytes = curUsed
+			}
+		}
+	}
+
+	appliedIdx := -1
+	for i := 0; i < numAggs; i++ {
+		st := &t.aggs[aggBase+i]
+		rec := cb1b2AggRollback{state: *st}
+		if st.extraIdx >= 0 {
+			ex := &t.aggExtras[st.extraIdx]
+			rec.hadExtra = true
+			rec.prevVal = ex.val
+			rec.prevElemsLen = len(ex.elems)
+			if ex.sumBig != nil {
+				rec.prevSumBig = new(big.Int).Set(ex.sumBig)
+			}
+			if st.op == AggCountDistinct || st.op == AggAddToSet {
+				if ex.elemHash == nil {
+					rec.elemHashWasNil = true
+				} else {
+					v := rb.aggVals[i]
+					vh := HashValue(v)
+					rec.hashKey = vh
+					if idxs, ok := ex.elemHash[vh]; ok {
+						rec.hadHashKey = true
+						rec.prevHashIdxLen = len(idxs)
+					}
+				}
+			}
+		}
+		rb.aggs[i] = rec
+		appliedIdx = i
+
+		if st.op == AggCountStar {
+			st.count++
+			continue
+		}
+		if err := t.updateAggState(st, rb.aggVals[i]); err != nil {
+			rollbackApplied(appliedIdx)
+			return err
+		}
+	}
+	if t.sharedMem != nil && t.memoryUsed() > t.accountedBytes {
+		if err := t.commitMemory(); err != nil {
+			rollbackApplied(appliedIdx)
+			return err
+		}
+	}
+	return nil
+}
+
+func cb1b2AppendValue(dst []byte, v Value, depth int) ([]byte, error) {
+	if depth > cb1b2MaxValDepth {
+		return nil, fmt.Errorf("query: group spill value nesting exceeds %d", cb1b2MaxValDepth)
+	}
+	tag := byte(v.Kind) & cb1b2ValKindMask
+	if v.tsUnit != 0 {
+		tag |= cb1b2ValFlagTSUnit
+	}
+	dst = append(dst, tag)
+	if v.tsUnit != 0 {
+		dst = append(dst, v.tsUnit)
+	}
+	switch v.Kind {
+	case KindMissing, KindNull:
+	case KindBool:
+		if v.Bool {
+			dst = append(dst, 1)
+		} else {
+			dst = append(dst, 0)
+		}
+	case KindInt64, KindDateTime:
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(v.I64))
+	case KindUint64:
+		dst = binary.LittleEndian.AppendUint64(dst, v.U64)
+	case KindFloat64:
+		dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(v.F64))
+	case KindString, KindObjectID:
+		dst = binary.AppendUvarint(dst, uint64(len(v.Bytes)))
+		dst = append(dst, v.Bytes...)
+	case KindBytes:
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(v.I64))
+		dst = binary.AppendUvarint(dst, uint64(len(v.Bytes)))
+		dst = append(dst, v.Bytes...)
+	case KindArray, KindObject:
+		dst = binary.AppendUvarint(dst, uint64(len(v.Elems)))
+		var err error
+		for i := range v.Elems {
+			dst, err = cb1b2AppendValue(dst, v.Elems[i], depth+1)
+			if err != nil {
+				return nil, err
+			}
+		}
+	default:
+		return nil, fmt.Errorf("query: unsupported value kind %d in group spill", v.Kind)
+	}
+	return dst, nil
+}
+
+func cb1b2DecodeValue(src []byte, ba *ByteArena, va *ValueArena, depth int) (Value, int, error) {
+	if depth > cb1b2MaxValDepth {
+		return Value{}, 0, fmt.Errorf("query: group spill value nesting exceeds %d", cb1b2MaxValDepth)
+	}
+	if len(src) < 1 {
+		return Value{}, 0, fmt.Errorf("query: truncated group spill value tag")
+	}
+	tag := src[0]
+	pos := 1
+	kind := ValueKind(tag & cb1b2ValKindMask)
+	var tsUnit uint8
+	if tag&cb1b2ValFlagTSUnit != 0 {
+		if pos >= len(src) {
+			return Value{}, 0, fmt.Errorf("query: truncated group spill tsUnit")
+		}
+		tsUnit = src[pos]
+		pos++
+	}
+	switch kind {
+	case KindMissing, KindNull:
+		return Value{Kind: kind, tsUnit: tsUnit}, pos, nil
+	case KindBool:
+		if pos >= len(src) {
+			return Value{}, 0, fmt.Errorf("query: truncated group spill bool")
+		}
+		b := src[pos] != 0
+		return Value{Kind: KindBool, Bool: b, tsUnit: tsUnit}, pos + 1, nil
+	case KindInt64, KindDateTime:
+		if len(src)-pos < 8 {
+			return Value{}, 0, fmt.Errorf("query: truncated group spill int64")
+		}
+		v := int64(binary.LittleEndian.Uint64(src[pos : pos+8]))
+		return Value{Kind: kind, I64: v, tsUnit: tsUnit}, pos + 8, nil
+	case KindUint64:
+		if len(src)-pos < 8 {
+			return Value{}, 0, fmt.Errorf("query: truncated group spill uint64")
+		}
+		v := binary.LittleEndian.Uint64(src[pos : pos+8])
+		return Value{Kind: KindUint64, U64: v, tsUnit: tsUnit}, pos + 8, nil
+	case KindFloat64:
+		if len(src)-pos < 8 {
+			return Value{}, 0, fmt.Errorf("query: truncated group spill float64")
+		}
+		f := math.Float64frombits(binary.LittleEndian.Uint64(src[pos : pos+8]))
+		return Value{Kind: KindFloat64, F64: f, tsUnit: tsUnit}, pos + 8, nil
+	case KindString, KindObjectID:
+		l, n := binary.Uvarint(src[pos:])
+		if n <= 0 {
+			return Value{}, 0, fmt.Errorf("query: corrupt group spill string len")
+		}
+		pos += n
+		if uint64(len(src)-pos) < l {
+			return Value{}, 0, fmt.Errorf("query: truncated group spill string bytes")
+		}
+		var b []byte
+		if l > 0 {
+			if ba != nil {
+				var err error
+				b, err = ba.CopyBytes(src[pos : pos+int(l)])
+				if err != nil {
+					return Value{}, 0, err
+				}
+			} else {
+				b = append([]byte(nil), src[pos:pos+int(l)]...)
+			}
+		}
+		pos += int(l)
+		return Value{Kind: kind, Bytes: b, tsUnit: tsUnit}, pos, nil
+	case KindBytes:
+		if len(src)-pos < 8 {
+			return Value{}, 0, fmt.Errorf("query: truncated group spill bytes subtype")
+		}
+		sub := int64(binary.LittleEndian.Uint64(src[pos : pos+8]))
+		pos += 8
+		l, n := binary.Uvarint(src[pos:])
+		if n <= 0 {
+			return Value{}, 0, fmt.Errorf("query: corrupt group spill bytes len")
+		}
+		pos += n
+		if uint64(len(src)-pos) < l {
+			return Value{}, 0, fmt.Errorf("query: truncated group spill bytes payload")
+		}
+		var b []byte
+		if l > 0 {
+			if ba != nil {
+				var err error
+				b, err = ba.CopyBytes(src[pos : pos+int(l)])
+				if err != nil {
+					return Value{}, 0, err
+				}
+			} else {
+				b = append([]byte(nil), src[pos:pos+int(l)]...)
+			}
+		}
+		pos += int(l)
+		return Value{Kind: KindBytes, I64: sub, Bytes: b, tsUnit: tsUnit}, pos, nil
+	case KindArray, KindObject:
+		cnt, n := binary.Uvarint(src[pos:])
+		if n <= 0 || cnt > uint64(len(src)-pos) {
+			return Value{}, 0, fmt.Errorf("query: corrupt group spill composite len")
+		}
+		pos += n
+		var elems []Value
+		if cnt > 0 {
+			if va != nil {
+				var err error
+				elems, err = va.Alloc(int(cnt))
+				if err != nil {
+					return Value{}, 0, err
+				}
+			} else {
+				elems = make([]Value, int(cnt))
+			}
+			for i := 0; i < int(cnt); i++ {
+				ev, en, err := cb1b2DecodeValue(src[pos:], ba, va, depth+1)
+				if err != nil {
+					return Value{}, 0, err
+				}
+				elems[i] = ev
+				pos += en
+			}
+		}
+		return Value{Kind: kind, Elems: elems, tsUnit: tsUnit}, pos, nil
+	default:
+		return Value{}, 0, fmt.Errorf("query: unknown value kind %d in group spill", kind)
+	}
+}
+
+func cb1b2AggIsSliceOp(op AggOp) bool {
+	return op == AggCountDistinct || op == AggAddToSet || op == AggPush
+}
+
+// cb1b2SpillEntry encodes entryIdx into one or more compact binary records.
+// Large distinct/push element slices are split across continuation records so
+// every single framed chunk stays bounded near maxChunkBytes (with a minimum of
+// 1 element per continuation record for oversized individual values).
+func (t *arenaGroupTable) cb1b2SpillEntry(
+	entryIdx int,
+	maxChunkBytes int,
+	scratch *[]byte,
+	emit func(hash uint64, rec []byte) error,
+) error {
+	e := &t.entries[entryIdx]
+	numAggs := len(t.aggSpecs)
+	aggBase := entryIdx * numAggs
+
+	var buf []byte
+	if scratch != nil {
+		buf = (*scratch)[:0]
+	}
+
+	writeHeader := func(flags byte) error {
+		buf = buf[:0]
+		buf = append(buf, cb1b2RecKindGroup, flags)
+		buf = binary.LittleEndian.AppendUint64(buf, e.hash)
+		buf = binary.AppendUvarint(buf, uint64(len(e.keys)))
+		var err error
+		for i := range e.keys {
+			buf, err = cb1b2AppendValue(buf, e.keys[i], 0)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := writeHeader(cb1b2RecFlagHasScalars); err != nil {
+		return err
+	}
+
+	// Track remaining slice elements per agg across continuation records.
+	var elemOff []int
+	hasMore := false
+	for a := 0; a < numAggs; a++ {
+		st := &t.aggs[aggBase+a]
+		switch st.op {
+		case AggCountStar, AggCount:
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(st.count))
+		case AggSum:
+			var sf byte
+			if st.hasFloat() {
+				sf |= cb1b2SumFlagFloat
+			}
+			var sb []byte
+			if !st.hasFloat() && st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+				sf |= cb1b2SumFlagBig
+				var err error
+				sb, err = t.aggExtras[st.extraIdx].sumBig.GobEncode()
+				if err != nil {
+					return err
+				}
+			}
+			buf = append(buf, sf)
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(st.count))
+			buf = binary.LittleEndian.AppendUint64(buf, st.sumBits)
+			if sf&cb1b2SumFlagBig != 0 {
+				buf = binary.AppendUvarint(buf, uint64(len(sb)))
+				buf = append(buf, sb...)
+			}
+		case AggAvg:
+			var sf byte
+			if st.hasFloat() {
+				sf |= cb1b2SumFlagFloat
+			}
+			buf = append(buf, sf)
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(st.count))
+			buf = binary.LittleEndian.AppendUint64(buf, st.sumBits)
+		case AggMin, AggMax, AggFirst, AggLast:
+			if !st.hasVal() {
+				buf = append(buf, 0)
+			} else {
+				buf = append(buf, 1)
+				var err error
+				buf, err = cb1b2AppendValue(buf, t.aggExtras[st.extraIdx].val, 0)
+				if err != nil {
+					return err
+				}
+			}
+		case AggCountDistinct, AggAddToSet, AggPush:
+			if st.extraIdx < 0 || len(t.aggExtras[st.extraIdx].elems) == 0 {
+				if maxChunkBytes > 0 {
+					buf = binary.LittleEndian.AppendUint32(buf, 0)
+				} else {
+					buf = binary.AppendUvarint(buf, 0)
+				}
+				continue
+			}
+			elems := t.aggExtras[st.extraIdx].elems
+			if maxChunkBytes <= 0 {
+				buf = binary.AppendUvarint(buf, uint64(len(elems)))
+				var err error
+				for i := range elems {
+					buf, err = cb1b2AppendValue(buf, elems[i], 0)
+					if err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			// Reserve placeholder for varint count via fixed uint32 LE in chunked mode.
+			cntPos := len(buf)
+			buf = binary.LittleEndian.AppendUint32(buf, 0)
+			written := 0
+			var err error
+			for written < len(elems) {
+				if written > 0 && len(buf) >= maxChunkBytes {
+					break
+				}
+				buf, err = cb1b2AppendValue(buf, elems[written], 0)
+				if err != nil {
+					return err
+				}
+				written++
+			}
+			binary.LittleEndian.PutUint32(buf[cntPos:cntPos+4], uint32(written))
+			if elemOff == nil {
+				elemOff = make([]int, numAggs)
+			}
+			elemOff[a] = written
+			if written < len(elems) {
+				hasMore = true
+			}
+		}
+	}
+	if err := emit(e.hash, buf); err != nil {
+		if scratch != nil {
+			*scratch = buf[:0]
+		}
+		return err
+	}
+
+	// Emit continuation records containing only remaining slice-agg elements.
+	for hasMore {
+		hasMore = false
+		if err := writeHeader(0); err != nil {
+			if scratch != nil {
+				*scratch = buf[:0]
+			}
+			return err
+		}
+		for a := 0; a < numAggs; a++ {
+			st := &t.aggs[aggBase+a]
+			if !cb1b2AggIsSliceOp(st.op) {
+				continue
+			}
+			if st.extraIdx < 0 || elemOff[a] >= len(t.aggExtras[st.extraIdx].elems) {
+				buf = binary.LittleEndian.AppendUint32(buf, 0)
+				continue
+			}
+			elems := t.aggExtras[st.extraIdx].elems[elemOff[a]:]
+			cntPos := len(buf)
+			buf = binary.LittleEndian.AppendUint32(buf, 0)
+			written := 0
+			var err error
+			for written < len(elems) {
+				if written > 0 && len(buf) >= maxChunkBytes {
+					break
+				}
+				buf, err = cb1b2AppendValue(buf, elems[written], 0)
+				if err != nil {
+					if scratch != nil {
+						*scratch = buf[:0]
+					}
+					return err
+				}
+				written++
+			}
+			binary.LittleEndian.PutUint32(buf[cntPos:cntPos+4], uint32(written))
+			elemOff[a] += written
+			if elemOff[a] < len(t.aggExtras[st.extraIdx].elems) {
+				hasMore = true
+			}
+		}
+		if err := emit(e.hash, buf); err != nil {
+			if scratch != nil {
+				*scratch = buf[:0]
+			}
+			return err
+		}
+	}
+	if scratch != nil {
+		*scratch = buf[:0]
+	}
+	return nil
+}
+
+// cb1b2DecodeGroupHeader parses the header of a cb1b2RecKindGroup record.
+func cb1b2DecodeGroupHeader(rec []byte, ba *ByteArena, va *ValueArena) (flags byte, hash uint64, keys []Value, pos int, err error) {
+	if len(rec) < 11 {
+		return 0, 0, nil, 0, fmt.Errorf("query: truncated group spill record header")
+	}
+	if rec[0] != cb1b2RecKindGroup {
+		return 0, 0, nil, 0, fmt.Errorf("query: unexpected group spill record kind %d", rec[0])
+	}
+	flags = rec[1]
+	hash = binary.LittleEndian.Uint64(rec[2:10])
+	pos = 10
+	keyCnt, n := binary.Uvarint(rec[pos:])
+	if n <= 0 || keyCnt > uint64(len(rec)-pos) {
+		return 0, 0, nil, 0, fmt.Errorf("query: corrupt group spill key count")
+	}
+	pos += n
+	if keyCnt > 0 {
+		if va != nil {
+			keys, err = va.Alloc(int(keyCnt))
+			if err != nil {
+				return 0, 0, nil, 0, err
+			}
+		} else {
+			keys = make([]Value, int(keyCnt))
+		}
+		for i := 0; i < int(keyCnt); i++ {
+			kv, kn, kErr := cb1b2DecodeValue(rec[pos:], ba, va, 0)
+			if kErr != nil {
+				return 0, 0, nil, 0, kErr
+			}
+			keys[i] = kv
+			pos += kn
+		}
+	}
+	return flags, hash, keys, pos, nil
+}
+
+// cb1b2MergeSpillRecord decodes one cb1b2RecKindGroup record into t.
+// tmpBA/tmpVA hold transient decoded values so duplicate keys/distinct elements
+// never consume t.byteArena or t.valArena.
+func (t *arenaGroupTable) cb1b2MergeSpillRecord(
+	rec []byte,
+	chunkedSlices bool,
+	skipDistinct bool,
+	tmpBA *ByteArena,
+	tmpVA *ValueArena,
+	onDistinctElem func(hash uint64, aggIdx int, keys []Value, elem Value) error,
+) error {
+	flags, hash, keys, pos, err := cb1b2DecodeGroupHeader(rec, tmpBA, tmpVA)
+	if err != nil {
+		return err
+	}
+	if len(keys) != t.keyCount {
+		return fmt.Errorf("query: group spill key count mismatch: got %d want %d", len(keys), t.keyCount)
+	}
+	entryIdx, err := t.findOrCreateGroupWithHash(hash, keys)
+	if err != nil {
+		return err
+	}
+	hasScalars := flags&cb1b2RecFlagHasScalars != 0
+	numAggs := len(t.aggSpecs)
+	aggBase := entryIdx * numAggs
+
+	for a := 0; a < numAggs; a++ {
+		st := &t.aggs[aggBase+a]
+		switch st.op {
+		case AggCountStar, AggCount:
+			if !hasScalars {
+				continue
+			}
+			if len(rec)-pos < 8 {
+				return fmt.Errorf("query: truncated group spill count")
+			}
+			st.count += int64(binary.LittleEndian.Uint64(rec[pos : pos+8]))
+			pos += 8
+		case AggSum:
+			if !hasScalars {
+				continue
+			}
+			if len(rec)-pos < 17 {
+				return fmt.Errorf("query: truncated group spill sum")
+			}
+			sf := rec[pos]
+			pos++
+			sc := int64(binary.LittleEndian.Uint64(rec[pos : pos+8]))
+			pos += 8
+			sBits := binary.LittleEndian.Uint64(rec[pos : pos+8])
+			pos += 8
+			var srcBig *big.Int
+			if sf&cb1b2SumFlagBig != 0 {
+				bl, bn := binary.Uvarint(rec[pos:])
+				if bn <= 0 || uint64(len(rec)-pos-bn) < bl {
+					return fmt.Errorf("query: corrupt group spill sumBig")
+				}
+				pos += bn
+				srcBig = new(big.Int)
+				if err := srcBig.GobDecode(rec[pos : pos+int(bl)]); err != nil {
+					return err
+				}
+				pos += int(bl)
+			}
+			if sc == 0 {
+				continue
+			}
+			var srcFlags uint8
+			if sf&cb1b2SumFlagFloat != 0 {
+				srcFlags |= aggFlagHasFloat
+			}
+			src := aggState{count: sc, sumBits: sBits, op: AggSum, flags: srcFlags, extraIdx: -1}
+			if srcBig != nil {
+				if err := t.cb1b2MergeSumBig(st, &src, srcBig); err != nil {
+					return err
+				}
+			} else if err := t.mergeAggState(st, &src, nil); err != nil {
+				return err
+			}
+		case AggAvg:
+			if !hasScalars {
+				continue
+			}
+			if len(rec)-pos < 17 {
+				return fmt.Errorf("query: truncated group spill avg")
+			}
+			sf := rec[pos]
+			pos++
+			ac := int64(binary.LittleEndian.Uint64(rec[pos : pos+8]))
+			pos += 8
+			aBits := binary.LittleEndian.Uint64(rec[pos : pos+8])
+			pos += 8
+			st.count += ac
+			st.setSumFloat(st.sumFloat() + math.Float64frombits(aBits))
+			if sf&cb1b2SumFlagFloat != 0 {
+				st.setHasFloat()
+			}
+		case AggMin, AggMax, AggFirst, AggLast:
+			if !hasScalars {
+				continue
+			}
+			if pos >= len(rec) {
+				return fmt.Errorf("query: truncated group spill minmax flag")
+			}
+			hasVal := rec[pos] != 0
+			pos++
+			if !hasVal {
+				continue
+			}
+			val, vn, vErr := cb1b2DecodeValue(rec[pos:], tmpBA, tmpVA, 0)
+			if vErr != nil {
+				return vErr
+			}
+			pos += vn
+			switch st.op {
+			case AggMin, AggMax:
+				if err := t.updateAggState(st, val); err != nil {
+					return err
+				}
+			case AggFirst:
+				if !st.hasVal() {
+					ex, err := t.ensureAggExtra(st)
+					if err != nil {
+						return err
+					}
+					cv, err := CloneValueInto(val, t.byteArena, t.valArena)
+					if err != nil {
+						return err
+					}
+					ex.val = cv
+					st.setHasVal()
+				}
+			case AggLast:
+				ex, err := t.ensureAggExtra(st)
+				if err != nil {
+					return err
+				}
+				cv, err := CloneValueInto(val, t.byteArena, t.valArena)
+				if err != nil {
+					return err
+				}
+				ex.val = cv
+				st.setHasVal()
+			}
+		case AggCountDistinct, AggAddToSet, AggPush:
+			var cnt uint64
+			if chunkedSlices {
+				if len(rec)-pos < 4 {
+					return fmt.Errorf("query: truncated group spill elem count")
+				}
+				cnt = uint64(binary.LittleEndian.Uint32(rec[pos : pos+4]))
+				pos += 4
+			} else {
+				var n int
+				cnt, n = binary.Uvarint(rec[pos:])
+				if n <= 0 {
+					return fmt.Errorf("query: corrupt group spill elem count")
+				}
+				pos += n
+			}
+			for i := uint64(0); i < cnt; i++ {
+				ev, en, eErr := cb1b2DecodeValue(rec[pos:], tmpBA, tmpVA, 0)
+				if eErr != nil {
+					return eErr
+				}
+				pos += en
+				if skipDistinct && st.op == AggCountDistinct {
+					if onDistinctElem != nil && !ev.IsNullOrMissing() {
+						if err := onDistinctElem(hash, a, keys, ev); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+				if err := t.updateAggState(st, ev); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if pos != len(rec) {
+		return fmt.Errorf("query: trailing bytes in group spill record (%d != %d)", pos, len(rec))
+	}
+	if t.sharedMem != nil && t.memoryUsed() > t.accountedBytes {
+		if err := t.commitMemory(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *arenaGroupTable) cb1b2MergeSumBig(dst, src *aggState, srcBig *big.Int) error {
+	if dst.hasFloat() {
+		sf, _ := new(big.Float).SetInt(srcBig).Float64()
+		dst.setSumFloat(dst.sumFloat() + sf)
+		dst.count += src.count
+		return nil
+	}
+	ex, err := t.ensureAggExtra(dst)
+	if err != nil {
+		return err
+	}
+	if ex.sumBig == nil {
+		if err := t.checkMemory(cb1b2AggBigIntBytes); err != nil {
+			return err
+		}
+		ex.sumBig = big.NewInt(dst.sumInt())
+		t.extraBytes += cb1b2AggBigIntBytes
+	}
+	if err := t.commitMemory(); err != nil {
+		return err
+	}
+	ex.sumBig.Add(ex.sumBig, srcBig)
+	dst.count += src.count
+	return nil
+}
+
+func cb1b2AppendDistinctItem(dst []byte, groupHash uint64, aggIdx int, keys []Value, elem Value) ([]byte, error) {
+	dst = append(dst, cb1b2RecKindDistinctItem)
+	dst = binary.LittleEndian.AppendUint64(dst, groupHash)
+	dst = binary.AppendUvarint(dst, uint64(aggIdx))
+	dst = binary.AppendUvarint(dst, uint64(len(keys)))
+	var err error
+	for i := range keys {
+		dst, err = cb1b2AppendValue(dst, keys[i], 0)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return cb1b2AppendValue(dst, elem, 0)
+}
+
+func cb1b2DecodeDistinctItem(rec []byte, ba *ByteArena, va *ValueArena) (groupHash uint64, aggIdx int, keys []Value, elem Value, err error) {
+	if len(rec) < 11 || rec[0] != cb1b2RecKindDistinctItem {
+		return 0, 0, nil, Value{}, fmt.Errorf("query: corrupt distinct spill record header")
+	}
+	groupHash = binary.LittleEndian.Uint64(rec[1:9])
+	pos := 9
+	ai, n := binary.Uvarint(rec[pos:])
+	if n <= 0 || ai > math.MaxInt32 {
+		return 0, 0, nil, Value{}, fmt.Errorf("query: corrupt distinct spill aggIdx")
+	}
+	pos += n
+	aggIdx = int(ai)
+	kc, n := binary.Uvarint(rec[pos:])
+	if n <= 0 || kc > uint64(len(rec)-pos) {
+		return 0, 0, nil, Value{}, fmt.Errorf("query: corrupt distinct spill key count")
+	}
+	pos += n
+	if kc > 0 {
+		if va != nil {
+			keys, err = va.Alloc(int(kc))
+			if err != nil {
+				return 0, 0, nil, Value{}, err
+			}
+		} else {
+			keys = make([]Value, int(kc))
+		}
+		for i := 0; i < int(kc); i++ {
+			kv, kn, kErr := cb1b2DecodeValue(rec[pos:], ba, va, 0)
+			if kErr != nil {
+				return 0, 0, nil, Value{}, kErr
+			}
+			keys[i] = kv
+			pos += kn
+		}
+	}
+	elem, en, eErr := cb1b2DecodeValue(rec[pos:], ba, va, 0)
+	if eErr != nil {
+		return 0, 0, nil, Value{}, eErr
+	}
+	pos += en
+	if pos != len(rec) {
+		return 0, 0, nil, Value{}, fmt.Errorf("query: trailing bytes in distinct spill record")
+	}
+	return groupHash, aggIdx, keys, elem, nil
 }

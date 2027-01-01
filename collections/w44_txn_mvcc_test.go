@@ -89,9 +89,15 @@ func TestW44_TxnKeyVerTableHintMonotonicAndInvalidation(t *testing.T) {
 				break
 			}
 		}
-		// Verify txnShardKeyOp stays cache-line aligned (64B).
-		if sz := unsafe.Sizeof(txnShardKeyOp{}); sz != 64 {
-			t.Fatalf("unsafe.Sizeof(txnShardKeyOp{})=%d, want 64", sz)
+		// Verify txnShardKeyOp stays within a single 64B cache line
+		// (64B on 64-bit targets, smaller on 32-bit targets like 386).
+		sz := unsafe.Sizeof(txnShardKeyOp{})
+		if unsafe.Sizeof(uintptr(0)) == 8 {
+			if sz != 64 {
+				t.Fatalf("unsafe.Sizeof(txnShardKeyOp{})=%d, want 64 on 64-bit", sz)
+			}
+		} else if sz > 64 {
+			t.Fatalf("unsafe.Sizeof(txnShardKeyOp{})=%d, want <= 64", sz)
 		}
 	})
 

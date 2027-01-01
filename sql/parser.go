@@ -7052,6 +7052,11 @@ func exprContainsWindow(e Expr) bool {
 				return true
 			}
 		}
+		for _, oe := range n.CmpOuterExprs {
+			if exprContainsWindow(oe) {
+				return true
+			}
+		}
 	case *BetweenExpr:
 		return exprContainsWindow(n.Child) || exprContainsWindow(n.Low) || exprContainsWindow(n.High)
 	case *LikeExpr:

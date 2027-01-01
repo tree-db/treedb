@@ -2,12 +2,19 @@ package sql
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql/driver"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -1304,12 +1311,8 @@ func normalizeUpdateSetValueForRowCol(op compiledUpdateOp) query.Value {
 				}
 			}
 		default:
-			if raw, err := json.Marshal(returningQueryValueToJSONAny(v)); err == nil {
-				dec := json.NewDecoder(bytes.NewReader(raw))
-				dec.UseNumber()
-				if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil {
-					return decoded
-				}
+			if normalized, ok := normalizeReturningJSONValue(v); ok {
+				return normalized
 			}
 		}
 	case collections.RowColFloat32Vector:
@@ -1457,6 +1460,203 @@ func returningQueryValueToJSONAny(v query.Value) any {
 	default:
 		return queryValueToGo(v)
 	}
+}
+
+func cloneReturningStringBytes(b []byte) query.Value {
+	if len(b) == 0 {
+		return query.StringValue("")
+	}
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	return query.StringBytesValue(cp)
+}
+
+func normalizeReturningJSONStringValue(b []byte) query.Value {
+	if len(b) == 0 {
+		return query.StringValue("")
+	}
+	if utf8.Valid(b) {
+		return cloneReturningStringBytes(b)
+	}
+	var sb strings.Builder
+	sb.Grow(len(b))
+	for i := 0; i < len(b); {
+		if c := b[i]; c < utf8.RuneSelf {
+			sb.WriteByte(c)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			sb.WriteRune('\uFFFD')
+		} else {
+			sb.Write(b[i : i+size])
+		}
+		i += size
+	}
+	return query.StringValue(sb.String())
+}
+
+// normalizeReturningJSONValue mirrors json.Marshal(returningQueryValueToJSONAny(v))
+// followed by decodeOrderedJSONValue(UseNumber) without the intermediate any/JSON
+// round-trip. It returns ok=false when encoding/json would fail so the caller
+// falls back to returning the original value unchanged.
+func normalizeReturningJSONValue(v query.Value) (query.Value, bool) {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return query.NullValue(), true
+	case query.KindBool:
+		return query.BoolValue(v.Bool), true
+	case query.KindInt64:
+		return query.Int64Value(v.I64), true
+	case query.KindUint64:
+		if v.U64 <= math.MaxInt64 {
+			return query.Int64Value(int64(v.U64)), true
+		}
+		return query.Uint64Value(v.U64), true
+	case query.KindFloat64:
+		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+			return query.Value{}, false
+		}
+		if v.F64 == 0 {
+			return query.Int64Value(0), true
+		}
+		if v.F64 == math.Trunc(v.F64) {
+			if v.F64 >= -0x1p53 && v.F64 <= 0x1p53 {
+				return query.Int64Value(int64(v.F64)), true
+			}
+			// Above 2^53, encoding/json emits the shortest decimal representation
+			// (strconv 'f' with prec -1), which can round away from the exact value
+			// and change int64/uint64/float64 classification in decodeOrderedJSONToken.
+			if v.F64 >= -0x1p63 && v.F64 < 0x1p64 {
+				var buf [32]byte
+				s := string(strconv.AppendFloat(buf[:0], v.F64, 'f', -1, 64))
+				if i64, err := strconv.ParseInt(s, 10, 64); err == nil {
+					return query.Int64Value(i64), true
+				}
+				if u64, err := strconv.ParseUint(s, 10, 64); err == nil {
+					return query.Uint64Value(u64), true
+				}
+			}
+		}
+		return query.Float64Value(v.F64), true
+	case query.KindString:
+		return normalizeReturningJSONStringValue(v.Bytes), true
+	case query.KindBytes:
+		encoded := base64.StdEncoding.EncodeToString(v.Bytes)
+		if v.I64 != 0 {
+			return query.ObjectValue([]query.Value{
+				query.StringValue("Subtype"), query.Int64Value(int64(byte(v.I64))),
+				query.StringValue("Data"), query.StringValue(encoded),
+			}), true
+		}
+		return query.StringValue(encoded), true
+	case query.KindDateTime:
+		t := time.UnixMilli(v.I64).UTC()
+		if y := t.Year(); y < 0 || y >= 10000 {
+			return query.Value{}, false
+		}
+		return query.StringValue(t.Format(time.RFC3339Nano)), true
+	case query.KindObjectID:
+		if len(v.Bytes) == 12 {
+			return query.StringValue(hex.EncodeToString(v.Bytes)), true
+		}
+		if len(v.Bytes) == 0 {
+			return query.NullValue(), true
+		}
+		return query.StringValue(base64.StdEncoding.EncodeToString(v.Bytes)), true
+	case query.KindArray:
+		if len(v.Elems) == 0 {
+			return query.ArrayValue(nil), true
+		}
+		elems := make([]query.Value, len(v.Elems))
+		for i, e := range v.Elems {
+			ne, ok := normalizeReturningJSONValue(e)
+			if !ok {
+				return query.Value{}, false
+			}
+			elems[i] = ne
+		}
+		return query.ArrayValue(elems), true
+	case query.KindObject:
+		return normalizeReturningJSONObject(v.Elems)
+	default:
+		return query.NullValue(), true
+	}
+}
+
+func normalizeReturningJSONObject(elems []query.Value) (query.Value, bool) {
+	n := len(elems) / 2
+	if n == 0 {
+		return query.ObjectValue(nil), true
+	}
+	if n == 1 {
+		val, ok := normalizeReturningJSONValue(elems[1])
+		if !ok {
+			return query.Value{}, false
+		}
+		return query.ObjectValue([]query.Value{
+			normalizeReturningJSONStringValue(elems[0].Bytes),
+			val,
+		}), true
+	}
+	// Fast path: keys already strictly sorted with valid UTF-8 and no duplicates.
+	sortedValid := utf8.Valid(elems[0].Bytes)
+	if sortedValid {
+		prevKey := elems[0].AsStringUnsafe()
+		for i := 2; i+1 < len(elems); i += 2 {
+			kBytes := elems[i].Bytes
+			k := elems[i].AsStringUnsafe()
+			if k <= prevKey || !utf8.Valid(kBytes) {
+				sortedValid = false
+				break
+			}
+			prevKey = k
+		}
+	}
+	if sortedValid {
+		pairs := make([]query.Value, 0, n*2)
+		for i := 0; i+1 < len(elems); i += 2 {
+			val, ok := normalizeReturningJSONValue(elems[i+1])
+			if !ok {
+				return query.Value{}, false
+			}
+			pairs = append(pairs, cloneReturningStringBytes(elems[i].Bytes), val)
+		}
+		return query.ObjectValue(pairs), true
+	}
+	// Slow path: sort by raw key bytes (matching encoding/json map ordering),
+	// keep the last value for duplicate raw keys, then normalize keys and values.
+	type kvEntry struct {
+		rawKey string
+		idx    int
+	}
+	entries := make([]kvEntry, n)
+	for i := 0; i < n; i++ {
+		entries[i] = kvEntry{
+			rawKey: elems[i*2].AsStringUnsafe(),
+			idx:    i * 2,
+		}
+	}
+	slices.SortFunc(entries, func(a, b kvEntry) int {
+		if c := cmp.Compare(a.rawKey, b.rawKey); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	pairs := make([]query.Value, 0, n*2)
+	for i := 0; i < n; i++ {
+		if i+1 < n && entries[i].rawKey == entries[i+1].rawKey {
+			continue
+		}
+		idx := entries[i].idx
+		val, ok := normalizeReturningJSONValue(elems[idx+1])
+		if !ok {
+			return query.Value{}, false
+		}
+		pairs = append(pairs, normalizeReturningJSONStringValue(elems[idx].Bytes), val)
+	}
+	return query.ObjectValue(pairs), true
 }
 
 func returningHasAdvisoryLockFunc(items []SelectItem) bool {

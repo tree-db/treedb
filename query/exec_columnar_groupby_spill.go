@@ -107,21 +107,152 @@ func cb1b2NewSpillStore(numParts, maxOpenWriters int, maxMem int64, totalMem, pe
 	)
 }
 
-func cb1b2AppendFramedRecord(store *queryspill.Store, partIdx int, rec []byte, frameBuf *[]byte) error {
+func cb1b2NewBoundedByteArena(maxMem int64) *ByteArena {
+	if maxMem <= 0 {
+		return NewByteArena(0)
+	}
+	if maxMem <= 1<<20 {
+		return NewByteArena(max(maxMem/4, 16<<10))
+	}
+	return NewByteArena(maxMem)
+}
+
+func cb1b2NewBoundedValueArena(maxMem int64) *ValueArena {
+	if maxMem <= 0 {
+		return NewValueArena(0)
+	}
+	if maxMem <= 1<<20 {
+		return NewValueArena(max(maxMem/8, 8<<10))
+	}
+	if maxMem <= 4<<20 {
+		return NewValueArena(maxMem / 4)
+	}
+	return NewValueArena(maxMem)
+}
+
+type cb1b2ScratchArenas struct {
+	ba        *ByteArena
+	va        *ValueArena
+	maxMem    int64
+	totalMem  *atomic.Int64
+	peakMem   *atomic.Int64
+	accounted int64
+}
+
+func newCB1B2ScratchArenas(maxMem int64, totalMem, peakMem *atomic.Int64) *cb1b2ScratchArenas {
+	// Under tight budgets (<= 2 MiB), pass nil arenas so per-record decoding uses
+	// exact-sized allocations instead of reserving 64 KiB ByteArena + 320 KiB
+	// ValueArena default chunks.
+	if maxMem > 0 && maxMem <= 2<<20 {
+		return &cb1b2ScratchArenas{
+			maxMem:   maxMem,
+			totalMem: totalMem,
+			peakMem:  peakMem,
+		}
+	}
+	return &cb1b2ScratchArenas{
+		ba:       NewByteArena(maxMem),
+		va:       cb1b2NewBoundedValueArena(maxMem),
+		maxMem:   maxMem,
+		totalMem: totalMem,
+		peakMem:  peakMem,
+	}
+}
+
+func (a *cb1b2ScratchArenas) resetAndSync() error {
+	if a.ba != nil {
+		a.ba.Reset()
+	}
+	if a.va != nil {
+		a.va.Reset()
+	}
+	return a.sync()
+}
+
+func (a *cb1b2ScratchArenas) sync() error {
+	var cur int64
+	if a.ba != nil {
+		cur += a.ba.AllocatedBytes()
+	}
+	if a.va != nil {
+		cur += a.va.AllocatedBytes()
+	}
+	diff := cur - a.accounted
+	if diff == 0 {
+		return nil
+	}
+	if diff < 0 {
+		if a.totalMem != nil {
+			a.totalMem.Add(diff)
+		}
+		a.accounted = cur
+		return nil
+	}
+	if !queryspill.TryReserveAtomicMem(a.totalMem, a.peakMem, diff, a.maxMem) {
+		return ErrMemoryLimitExceeded
+	}
+	a.accounted = cur
+	return nil
+}
+
+func (a *cb1b2ScratchArenas) release() {
+	if a == nil {
+		return
+	}
+	if a.ba != nil {
+		a.ba.Release()
+	}
+	if a.va != nil {
+		a.va.Release()
+	}
+	if a.totalMem != nil && a.accounted > 0 {
+		a.totalMem.Add(-a.accounted)
+		a.accounted = 0
+	}
+}
+
+type cb1b2FrameBuf struct {
+	buf       []byte
+	maxMem    int64
+	totalMem  *atomic.Int64
+	peakMem   *atomic.Int64
+	accounted int64
+}
+
+func (fb *cb1b2FrameBuf) appendFramed(store *queryspill.Store, partIdx int, rec []byte) error {
 	if len(rec) == 0 {
 		return nil
 	}
 	need := 4 + len(rec)
-	buf := (*frameBuf)[:0]
-	if cap(buf) < need {
-		buf = make([]byte, need)
+	if cap(fb.buf) < need {
+		delta := int64(need) - fb.accounted
+		if delta > 0 && fb.totalMem != nil {
+			if !queryspill.TryReserveAtomicMem(fb.totalMem, fb.peakMem, delta, fb.maxMem) {
+				// Best-effort: drop writer buffers to reclaim headroom before failing.
+				_ = store.DropWriterBuffers()
+				if !queryspill.TryReserveAtomicMem(fb.totalMem, fb.peakMem, delta, fb.maxMem) {
+					return ErrMemoryLimitExceeded
+				}
+			}
+			fb.accounted += delta
+		}
+		fb.buf = make([]byte, need)
 	} else {
-		buf = buf[:need]
+		fb.buf = fb.buf[:need]
 	}
-	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(rec)))
-	copy(buf[4:], rec)
-	*frameBuf = buf[:0]
-	return store.AppendChunk(partIdx, buf, 1)
+	binary.LittleEndian.PutUint32(fb.buf[0:4], uint32(len(rec)))
+	copy(fb.buf[4:], rec)
+	err := store.AppendChunk(partIdx, fb.buf, 1)
+	fb.buf = fb.buf[:0]
+	return err
+}
+
+func (fb *cb1b2FrameBuf) release() {
+	fb.buf = nil
+	if fb.totalMem != nil && fb.accounted > 0 {
+		fb.totalMem.Add(-fb.accounted)
+		fb.accounted = 0
+	}
 }
 
 func cb1b2ForEachFramedRecord(chunk []byte, fn func(rec []byte) error) error {
@@ -241,8 +372,8 @@ func (s *cb1b2GroupBySpiller) flushTable(ctx context.Context, tbl *arenaGroupTab
 	store := s.ensureStore()
 	var (
 		encScratch   []byte
-		frameScratch []byte
 		reservedBuf  int64
+		frameScratch = cb1b2FrameBuf{maxMem: s.maxMem, totalMem: s.totalMem, peakMem: &s.peakMem}
 	)
 	if queryspill.TryReserveAtomicMem(s.totalMem, &s.peakMem, int64(s.maxChunkBytes), s.maxMem) {
 		reservedBuf = int64(s.maxChunkBytes)
@@ -255,8 +386,12 @@ func (s *cb1b2GroupBySpiller) flushTable(ctx context.Context, tbl *arenaGroupTab
 		}
 	}
 	defer func() {
+		if extra := int64(cap(encScratch)) - reservedBuf; extra > 0 && reservedBuf > 0 {
+			reservedBuf += extra
+			_ = queryspill.TryReserveAtomicMem(s.totalMem, &s.peakMem, extra, 0)
+		}
 		encScratch = nil
-		frameScratch = nil
+		frameScratch.release()
 		if reservedBuf > 0 {
 			s.totalMem.Add(-reservedBuf)
 		}
@@ -268,10 +403,17 @@ func (s *cb1b2GroupBySpiller) flushTable(ctx context.Context, tbl *arenaGroupTab
 				return err
 			}
 		}
+		prevCap := cap(encScratch)
 		err := tbl.cb1b2SpillEntry(i, s.maxChunkBytes, &encScratch, func(h uint64, rec []byte) error {
 			partIdx := int(h >> s.partShift)
-			return cb1b2AppendFramedRecord(store, partIdx, rec, &frameScratch)
+			return frameScratch.appendFramed(store, partIdx, rec)
 		})
+		if newCap := cap(encScratch); newCap > prevCap && int64(newCap) > reservedBuf {
+			delta := int64(newCap) - reservedBuf
+			if queryspill.TryReserveAtomicMem(s.totalMem, &s.peakMem, delta, s.maxMem) {
+				reservedBuf += delta
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -330,6 +472,7 @@ type cb1b2DistinctEntry struct {
 type cb1b2DistinctDedupSet struct {
 	semantics NullSemantics
 	ba        *ByteArena
+	va        *ValueArena
 	buckets   map[uint64][]cb1b2DistinctEntry
 	maxMem    int64
 	totalMem  *atomic.Int64
@@ -344,7 +487,8 @@ func newCB1B2DistinctDedupSet(semantics NullSemantics, maxMem int64, totalMem, p
 	}
 	return &cb1b2DistinctDedupSet{
 		semantics: semantics,
-		ba:        NewByteArena(maxMem),
+		ba:        cb1b2NewBoundedByteArena(maxMem),
+		va:        cb1b2NewBoundedValueArena(maxMem),
 		buckets:   make(map[uint64][]cb1b2DistinctEntry, 16),
 		maxMem:    maxMem,
 		totalMem:  totalMem,
@@ -355,7 +499,7 @@ func newCB1B2DistinctDedupSet(semantics NullSemantics, maxMem int64, totalMem, p
 }
 
 func (d *cb1b2DistinctDedupSet) syncMem(extraNeeded int64) error {
-	cur := d.extraMem + d.ba.AllocatedBytes() + extraNeeded
+	cur := d.extraMem + d.ba.AllocatedBytes() + d.va.AllocatedBytes() + extraNeeded
 	diff := cur - d.accounted
 	if diff <= 0 {
 		return nil
@@ -402,7 +546,7 @@ func (d *cb1b2DistinctDedupSet) add(groupHash uint64, aggIdx int, keys []Value, 
 	if len(keys) > 0 {
 		ownedKeys = make([]Value, len(keys))
 		for i := range keys {
-			cv, err := CloneValueInto(keys[i], d.ba, nil)
+			cv, err := CloneValueInto(keys[i], d.ba, d.va)
 			if err != nil {
 				return err
 			}
@@ -410,7 +554,7 @@ func (d *cb1b2DistinctDedupSet) add(groupHash uint64, aggIdx int, keys []Value, 
 		}
 		d.extraMem += int64(len(keys)) * valueElemSize
 	}
-	ce, err := CloneValueInto(elem, d.ba, nil)
+	ce, err := CloneValueInto(elem, d.ba, d.va)
 	if err != nil {
 		return err
 	}
@@ -435,6 +579,9 @@ func (d *cb1b2DistinctDedupSet) release() {
 	if d.ba != nil {
 		d.ba.Release()
 	}
+	if d.va != nil {
+		d.va.Release()
+	}
 	if d.totalMem != nil && d.accounted > 0 {
 		d.totalMem.Add(-d.accounted)
 		d.accounted = 0
@@ -450,6 +597,8 @@ type cb1b2SpillEmitter struct {
 	cp          *CompiledPlan
 	ctx         context.Context
 	maxMem      int64
+	totalMem    *atomic.Int64
+	peakMem     *atomic.Int64
 	useSink     bool
 	useTopK     bool
 	keep        int
@@ -463,7 +612,7 @@ type cb1b2SpillEmitter struct {
 	groupsTotal int64
 }
 
-func newCB1B2SpillEmitter(cp *CompiledPlan, ctx context.Context, maxMem int64) *cb1b2SpillEmitter {
+func newCB1B2SpillEmitter(cp *CompiledPlan, ctx context.Context, maxMem int64, totalMem, peakMem *atomic.Int64) *cb1b2SpillEmitter {
 	useSink := cp.opts.GroupRowSink != nil && len(cp.orderBy) == 0 && cp.plan.Limit == 0 && cp.plan.Offset == 0 && !cp.plan.Distinct
 	useTopK := !useSink && len(cp.orderBy) > 0 && cp.plan.Limit > 0 && !cp.plan.Distinct
 	var keep int
@@ -483,6 +632,8 @@ func newCB1B2SpillEmitter(cp *CompiledPlan, ctx context.Context, maxMem int64) *
 		cp:         cp,
 		ctx:        ctx,
 		maxMem:     maxMem,
+		totalMem:   totalMem,
+		peakMem:    peakMem,
 		useSink:    useSink,
 		useTopK:    useTopK,
 		keep:       keep,
@@ -492,10 +643,33 @@ func newCB1B2SpillEmitter(cp *CompiledPlan, ctx context.Context, maxMem int64) *
 	}
 }
 
+func (e *cb1b2SpillEmitter) chargeMem(delta int64) error {
+	if delta <= 0 {
+		if delta < 0 && e.totalMem != nil {
+			e.totalMem.Add(delta)
+		}
+		return nil
+	}
+	if !queryspill.TryReserveAtomicMem(e.totalMem, e.peakMem, delta, e.maxMem) {
+		return ErrMemoryLimitExceeded
+	}
+	return nil
+}
+
 func (e *cb1b2SpillEmitter) release() {
 	if e.scratch != nil {
 		e.scratch.Release()
 		e.scratch = nil
+	}
+	if e.totalMem != nil {
+		if e.topKMem > 0 {
+			e.totalMem.Add(-e.topKMem)
+			e.topKMem = 0
+		}
+		if e.allMem > 0 {
+			e.totalMem.Add(-e.allMem)
+			e.allMem = 0
+		}
 	}
 }
 
@@ -609,10 +783,10 @@ func (e *cb1b2SpillEmitter) emitTable(tbl *arenaGroupTable) error {
 				for vi := range tup {
 					b += ValueApproxBytes(tup[vi])
 				}
-				e.topKMem += b
-				if e.maxMem > 0 && e.topKMem > e.maxMem {
-					return ErrMemoryLimitExceeded
+				if err := e.chargeMem(b); err != nil {
+					return err
 				}
+				e.topKMem += b
 				e.topK = append(e.topK, cb1b2TopKEntry{sortKeys: ownedKeys, tuple: tup})
 				e.topKSiftUp(len(e.topK) - 1)
 				continue
@@ -634,10 +808,11 @@ func (e *cb1b2SpillEmitter) emitTable(tbl *arenaGroupTable) error {
 				for vi := range tup {
 					newB += ValueApproxBytes(tup[vi])
 				}
-				e.topKMem += newB - oldB
-				if e.maxMem > 0 && e.topKMem > e.maxMem {
-					return ErrMemoryLimitExceeded
+				diff := newB - oldB
+				if err := e.chargeMem(diff); err != nil {
+					return err
 				}
+				e.topKMem += diff
 				e.topK[0].tuple = tup
 				e.topKSiftDown(0)
 			} else {
@@ -650,10 +825,10 @@ func (e *cb1b2SpillEmitter) emitTable(tbl *arenaGroupTable) error {
 		for vi := range tup {
 			b += ValueApproxBytes(tup[vi])
 		}
-		e.allMem += b
-		if e.maxMem > 0 && e.allMem > e.maxMem {
-			return ErrMemoryLimitExceeded
+		if err := e.chargeMem(b); err != nil {
+			return err
 		}
+		e.allMem += b
 		e.allTuples = append(e.allTuples, tup)
 	}
 	return nil
@@ -686,6 +861,12 @@ func (e *cb1b2SpillEmitter) finalize(stats *ExecutionStats, peakMem int64) ([]Ro
 			selected[i] = h[i].tuple
 		}
 		return e.cp.emitGroupedRows(e.ctx, selected, stats)
+	}
+	if e.cp.havingExpr != nil {
+		// Having was already evaluated per row in emitTable; avoid evaluating twice.
+		cpNoHaving := *e.cp
+		cpNoHaving.havingExpr = nil
+		return cpNoHaving.finalizeGroupedTuples(e.ctx, e.allTuples, stats)
 	}
 	return e.cp.finalizeGroupedTuples(e.ctx, e.allTuples, stats)
 }
@@ -739,9 +920,11 @@ func (s *cb1b2GroupBySpiller) flushAllAndReduce(
 				semantics:         cp.opts.NullSemantics,
 				exactIntSumString: cp.opts.ExactIntSumString,
 			}
-			stats.GroupsCreated = 1
+			if stats != nil {
+				stats.GroupsCreated = 1
+			}
 			if cp.opts.GroupRowSink != nil && len(cp.orderBy) == 0 && cp.plan.Limit == 0 && cp.plan.Offset == 0 && !cp.plan.Distinct {
-				em := newCB1B2SpillEmitter(cp, ctx, s.maxMem)
+				em := newCB1B2SpillEmitter(cp, ctx, s.maxMem, s.totalMem, &s.peakMem)
 				defer em.release()
 				tup := emptyTbl.Finalize()[0]
 				if cp.havingExpr != nil {
@@ -780,7 +963,7 @@ func (s *cb1b2GroupBySpiller) flushAllAndReduce(
 		return nil, err
 	}
 
-	emitter := newCB1B2SpillEmitter(cp, ctx, s.maxMem)
+	emitter := newCB1B2SpillEmitter(cp, ctx, s.maxMem, s.totalMem, &s.peakMem)
 	defer emitter.release()
 
 	canDistinctSplit := cp.cb1b2CanDistinctSplit()
@@ -814,14 +997,12 @@ func (s *cb1b2GroupBySpiller) reducePartition(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ba := NewByteArena(s.maxMem)
-	va := NewValueArena(s.maxMem)
-	if s.maxMem > 0 && s.maxMem <= 2<<20 {
-		va = NewValueArena(s.maxMem / 4)
-	}
-	tmpBA := NewByteArena(s.maxMem)
+	ba := cb1b2NewBoundedByteArena(s.maxMem)
+	va := cb1b2NewBoundedValueArena(s.maxMem)
+	tmp := newCB1B2ScratchArenas(s.maxMem, s.totalMem, &s.peakMem)
 	pt, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, ba, va, s.maxMem, s.totalMem)
 	if err != nil {
+		tmp.release()
 		ba.Release()
 		va.Release()
 		return err
@@ -831,11 +1012,17 @@ func (s *cb1b2GroupBySpiller) reducePartition(
 	var chunkScratch []byte
 	mergeErr := store.ForEachChunk(ctx, partIdx, &chunkScratch, func(chunk []byte, _ int) error {
 		return cb1b2ForEachFramedRecord(chunk, func(rec []byte) error {
-			tmpBA.Reset()
-			return pt.cb1b2MergeSpillRecord(rec, true, false, tmpBA, nil, nil)
+			if err := tmp.resetAndSync(); err != nil {
+				return err
+			}
+			err := pt.cb1b2MergeSpillRecord(rec, true, false, tmp.ba, tmp.va, nil)
+			if sErr := tmp.sync(); err == nil {
+				err = sErr
+			}
+			return err
 		})
 	})
-	tmpBA.Release()
+	tmp.release()
 	groupsSeen := len(pt.entries)
 	if mergeErr == nil {
 		emitErr := emitter.emitTable(pt)
@@ -883,8 +1070,9 @@ func (s *cb1b2GroupBySpiller) subSplitPartitionByKey(
 
 	var (
 		chunkScratch []byte
-		frameScratch []byte
+		frameScratch = cb1b2FrameBuf{maxMem: s.maxMem, totalMem: s.totalMem, peakMem: &s.peakMem}
 	)
+	defer frameScratch.release()
 	err := parent.ForEachChunk(ctx, partIdx, &chunkScratch, func(chunk []byte, _ int) error {
 		return cb1b2ForEachFramedRecord(chunk, func(rec []byte) error {
 			if len(rec) < 10 || rec[0] != cb1b2RecKindGroup {
@@ -892,7 +1080,7 @@ func (s *cb1b2GroupBySpiller) subSplitPartitionByKey(
 			}
 			h := binary.LittleEndian.Uint64(rec[2:10])
 			sub := int(cb1b2MixHash(h, nextDepth) & (cb1b2SubSplitParts - 1))
-			return cb1b2AppendFramedRecord(child, sub, rec, &frameScratch)
+			return frameScratch.appendFramed(child, sub, rec)
 		})
 	})
 	if err != nil {
@@ -930,14 +1118,12 @@ func (s *cb1b2GroupBySpiller) reducePartitionDistinctSplit(
 	emitter *cb1b2SpillEmitter,
 ) error {
 	s.distinctElemSplits.Add(1)
-	ba := NewByteArena(s.maxMem)
-	va := NewValueArena(s.maxMem)
-	if s.maxMem > 0 && s.maxMem <= 2<<20 {
-		va = NewValueArena(s.maxMem / 4)
-	}
-	tmpBA := NewByteArena(s.maxMem)
+	ba := cb1b2NewBoundedByteArena(s.maxMem)
+	va := cb1b2NewBoundedValueArena(s.maxMem)
+	tmp := newCB1B2ScratchArenas(s.maxMem, s.totalMem, &s.peakMem)
 	scalarTbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, ba, va, s.maxMem, s.totalMem)
 	if err != nil {
+		tmp.release()
 		ba.Release()
 		va.Release()
 		return err
@@ -956,12 +1142,15 @@ func (s *cb1b2GroupBySpiller) reducePartitionDistinctSplit(
 	var (
 		chunkScratch []byte
 		itemScratch  []byte
-		frameScratch []byte
+		frameScratch = cb1b2FrameBuf{maxMem: s.maxMem, totalMem: s.totalMem, peakMem: &s.peakMem}
 	)
+	defer frameScratch.release()
 	err = parent.ForEachChunk(ctx, partIdx, &chunkScratch, func(chunk []byte, _ int) error {
 		return cb1b2ForEachFramedRecord(chunk, func(rec []byte) error {
-			tmpBA.Reset()
-			return scalarTbl.cb1b2MergeSpillRecord(rec, true, true, tmpBA, nil, func(gh uint64, aggIdx int, keys []Value, elem Value) error {
+			if err := tmp.resetAndSync(); err != nil {
+				return err
+			}
+			mErr := scalarTbl.cb1b2MergeSpillRecord(rec, true, true, tmp.ba, tmp.va, func(gh uint64, aggIdx int, keys []Value, elem Value) error {
 				var encErr error
 				itemScratch, encErr = cb1b2AppendDistinctItem(itemScratch[:0], gh, aggIdx, keys, elem)
 				if encErr != nil {
@@ -969,11 +1158,15 @@ func (s *cb1b2GroupBySpiller) reducePartitionDistinctSplit(
 				}
 				dh := cb1b2DistinctItemHash(gh, aggIdx, elem)
 				sub := int(cb1b2MixHash(dh, depth+1) & (cb1b2SubSplitParts - 1))
-				return cb1b2AppendFramedRecord(distinctStore, sub, itemScratch, &frameScratch)
+				return frameScratch.appendFramed(distinctStore, sub, itemScratch)
 			})
+			if sErr := tmp.sync(); mErr == nil {
+				mErr = sErr
+			}
+			return mErr
 		})
 	})
-	tmpBA.Release()
+	tmp.release()
 	if err != nil {
 		return err
 	}
@@ -1014,19 +1207,24 @@ func (s *cb1b2GroupBySpiller) countDistinctSubPart(
 	}
 	dedup, err := newCB1B2DistinctDedupSet(cp.opts.NullSemantics, s.maxMem, s.totalMem, &s.peakMem)
 	if err == nil {
-		tmpBA := NewByteArena(s.maxMem)
+		tmp := newCB1B2ScratchArenas(s.maxMem, s.totalMem, &s.peakMem)
 		var chunkScratch []byte
 		err = store.ForEachChunk(ctx, partIdx, &chunkScratch, func(chunk []byte, _ int) error {
 			return cb1b2ForEachFramedRecord(chunk, func(rec []byte) error {
-				tmpBA.Reset()
-				gh, aggIdx, keys, elem, dErr := cb1b2DecodeDistinctItem(rec, tmpBA, nil)
+				if rErr := tmp.resetAndSync(); rErr != nil {
+					return rErr
+				}
+				gh, aggIdx, keys, elem, dErr := cb1b2DecodeDistinctItem(rec, tmp.ba, tmp.va)
+				if sErr := tmp.sync(); dErr == nil {
+					dErr = sErr
+				}
 				if dErr != nil {
 					return dErr
 				}
 				return dedup.add(gh, aggIdx, keys, elem)
 			})
 		})
-		tmpBA.Release()
+		tmp.release()
 		if err == nil {
 			numAggs := len(scalarTbl.aggSpecs)
 			for _, bucket := range dedup.buckets {
@@ -1051,24 +1249,30 @@ func (s *cb1b2GroupBySpiller) countDistinctSubPart(
 	child := cb1b2NewSpillStore(cb1b2SubSplitParts, childOpen, s.maxMem, s.totalMem, &s.peakMem, store.Dir())
 	defer child.Close()
 
-	tmpBA := NewByteArena(s.maxMem)
+	tmp := newCB1B2ScratchArenas(s.maxMem, s.totalMem, &s.peakMem)
 	var (
 		chunkScratch []byte
-		frameScratch []byte
+		frameScratch = cb1b2FrameBuf{maxMem: s.maxMem, totalMem: s.totalMem, peakMem: &s.peakMem}
 	)
+	defer frameScratch.release()
 	err = store.ForEachChunk(ctx, partIdx, &chunkScratch, func(chunk []byte, _ int) error {
 		return cb1b2ForEachFramedRecord(chunk, func(rec []byte) error {
-			tmpBA.Reset()
-			gh, aggIdx, _, elem, dErr := cb1b2DecodeDistinctItem(rec, tmpBA, nil)
+			if rErr := tmp.resetAndSync(); rErr != nil {
+				return rErr
+			}
+			gh, aggIdx, _, elem, dErr := cb1b2DecodeDistinctItem(rec, tmp.ba, tmp.va)
+			if sErr := tmp.sync(); dErr == nil {
+				dErr = sErr
+			}
 			if dErr != nil {
 				return dErr
 			}
 			dh := cb1b2DistinctItemHash(gh, aggIdx, elem)
 			sub := int(cb1b2MixHash(dh, depth+1) & (cb1b2SubSplitParts - 1))
-			return cb1b2AppendFramedRecord(child, sub, rec, &frameScratch)
+			return frameScratch.appendFramed(child, sub, rec)
 		})
 	})
-	tmpBA.Release()
+	tmp.release()
 	if err != nil {
 		return err
 	}

@@ -369,6 +369,58 @@ func TestArenaGroupTable_DistinctExtraMemoryChargedAndSpillRoundTrip(t *testing.
 		if gotRows[0][1].tsUnit != 1 {
 			t.Fatalf("expected tsUnit=1 preserved, got %d", gotRows[0][1].tsUnit)
 		}
+
+		// Verify edge-case scalar bit patterns round-trip exactly (NaN, -0.0, +0.0,
+		// empty string, MinInt64, MaxInt64, MaxUint64).
+		edgeVals := []Value{
+			Float64Value(math.NaN()),
+			Float64Value(math.Copysign(0, -1)),
+			Float64Value(0.0),
+			StringValue(""),
+			Int64Value(math.MinInt64),
+			Int64Value(math.MaxInt64),
+			Uint64Value(math.MaxUint64),
+		}
+		edgeBA, edgeVA := NewByteArena(0), NewValueArena(0)
+		defer func() {
+			edgeBA.Release()
+			edgeVA.Release()
+		}()
+		for i, want := range edgeVals {
+			enc, err := cb1b2AppendValue(nil, want, 0)
+			if err != nil {
+				t.Fatalf("edge[%d] encode: %v", i, err)
+			}
+			got, n, err := cb1b2DecodeValue(enc, edgeBA, edgeVA, 0)
+			if err != nil || n != len(enc) {
+				t.Fatalf("edge[%d] decode: err=%v n=%d len=%d", i, err, n, len(enc))
+			}
+			if got.Kind != want.Kind {
+				t.Fatalf("edge[%d] kind mismatch: got=%v want=%v", i, got.Kind, want.Kind)
+			}
+			switch want.Kind {
+			case KindFloat64:
+				if math.IsNaN(want.F64) {
+					if !math.IsNaN(got.F64) {
+						t.Fatalf("edge[%d] expected NaN, got %v", i, got.F64)
+					}
+				} else if math.Float64bits(got.F64) != math.Float64bits(want.F64) {
+					t.Fatalf("edge[%d] float bits mismatch: got=%x want=%x", i, math.Float64bits(got.F64), math.Float64bits(want.F64))
+				}
+			case KindString:
+				if len(got.Bytes) != 0 {
+					t.Fatalf("edge[%d] expected empty string, got %q", i, string(got.Bytes))
+				}
+			case KindInt64:
+				if got.I64 != want.I64 {
+					t.Fatalf("edge[%d] int64 mismatch: got=%d want=%d", i, got.I64, want.I64)
+				}
+			case KindUint64:
+				if got.U64 != want.U64 {
+					t.Fatalf("edge[%d] uint64 mismatch: got=%d want=%d", i, got.U64, want.U64)
+				}
+			}
+		}
 	})
 
 	t.Run("atomic_row_update_rollback_no_double_count", func(t *testing.T) {
@@ -769,6 +821,217 @@ func TestColumnarGroupBySpill_MultiCountDistinctAndHighCardKeys(t *testing.T) {
 		}
 		if dirCreated.Load() {
 			t.Fatalf("tiny budget (< 64 KiB) must not create spill dir")
+		}
+	})
+
+	t.Run("composite_array_object_count_distinct_spill", func(t *testing.T) {
+		specs := []compiledAggSpec{{op: AggCountDistinct}}
+		var totalMem atomic.Int64
+		const budget = int64(512 << 10)
+		spiller := newCB1B2GroupBySpiller(1, budget, &totalMem)
+		defer spiller.close()
+
+		ba := NewByteArena(budget)
+		va := cb1b2NewBoundedValueArena(budget)
+		tbl, err := newArenaGroupTable(1, specs, NullSemanticsSQL, ba, va, budget, &totalMem)
+		if err != nil {
+			t.Fatalf("newArenaGroupTable: %v", err)
+		}
+		defer func() {
+			tbl.releaseMemory()
+			ba.Release()
+			va.Release()
+		}()
+
+		const numItems = 250
+		for i := 0; i < numItems; i++ {
+			k := ArrayValue([]Value{StringValue("k"), Int64Value(int64(i % 2))})
+			elem := ObjectValue([]Value{
+				StringValue("id"), Int64Value(int64(i % 120)),
+				StringValue("tag"), StringValue(fmt.Sprintf("tag-%04d-composite", i%120)),
+			})
+			idx, err := tbl.findOrCreateGroup([]Value{k})
+			if err != nil {
+				t.Fatalf("findOrCreateGroup(%d): %v", i, err)
+			}
+			if err := tbl.updateAggState(&tbl.aggs[idx], elem); err != nil {
+				t.Fatalf("updateAggState(%d): %v", i, err)
+			}
+		}
+		if err := spiller.flushTable(ctx, tbl, true); err != nil {
+			t.Fatalf("flushTable: %v", err)
+		}
+		store := spiller.ensureStore()
+		if err := store.DropWriterBuffers(); err != nil {
+			t.Fatalf("DropWriterBuffers: %v", err)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		cp := &CompiledPlan{
+			groupKeys: []compiledNamedExpr{{name: "k"}},
+			groupAggs: specs,
+			opts:      QueryOptions{NullSemantics: NullSemanticsSQL},
+		}
+		var gotTotal int64
+		emitter := newCB1B2SpillEmitter(cp, ctx, budget, &totalMem, &spiller.peakMem)
+		defer emitter.release()
+		for p := 0; p < spiller.numParts; p++ {
+			if !store.HasSpilled(p) || store.PartitionRecCount(p) == 0 {
+				store.ReleasePartition(p)
+				continue
+			}
+			if err := spiller.reducePartitionDistinctSplit(ctx, cp, store, p, 0, emitter); err != nil {
+				t.Fatalf("reducePartitionDistinctSplit(part=%d): %v", p, err)
+			}
+			store.ReleasePartition(p)
+		}
+		for _, tup := range emitter.allTuples {
+			gotTotal += tup[1].I64
+		}
+		// 120 distinct composite objects across parity buckets (each even/odd id maps to one key).
+		if gotTotal != 120 {
+			t.Fatalf("composite distinct total=%d want=120 (groups=%d)", gotTotal, len(emitter.allTuples))
+		}
+	})
+
+	t.Run("filtered_dict_lut_contention_under_tight_budget", func(t *testing.T) {
+		plan := QueryPlan{
+			CollectionName: "cb1b2_col",
+			Filter: And(
+				Neq(Field("grp"), Lit(StringValue("g11"))),
+				Or(
+					Like(Field("ref"), "%page%"),
+					Like(Field("ua"), "agent-0%"),
+				),
+			),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+				Aggs: []AggSpec{
+					{Name: "cnt", Op: AggCountStar},
+					{Name: "d_url", Op: AggCountDistinct, Expr: Field("url")},
+					{Name: "d_ref", Op: AggCountDistinct, Expr: Field("ref")},
+					{Name: "d_ua", Op: AggCountDistinct, Expr: Field("ua")},
+				},
+			},
+		}
+		rowPlan := plan
+		rowPlan.CollectionName = "cb1b2_row"
+		rowCP, err := Compile(fx.rowCol, fx.mgr, rowPlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+		if err != nil {
+			t.Fatalf("compile row: %v", err)
+		}
+		wantRes, err := rowCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec row: %v", err)
+		}
+
+		var (
+			mu        sync.Mutex
+			spillDirs []string
+		)
+		prev := cb1b2SpillHooks.Swap(&cb1b2SpillTestHooks{
+			onSpillDir: func(dir string) {
+				mu.Lock()
+				spillDirs = append(spillDirs, dir)
+				mu.Unlock()
+			},
+		})
+		defer cb1b2SpillHooks.Store(prev)
+
+		colCP, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        4,
+			MaxMemoryBytes: 512 << 10,
+		})
+		if err != nil {
+			t.Fatalf("compile col: %v", err)
+		}
+		gotRes, err := colCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec col filtered tight budget: %v", err)
+		}
+		cb1b2AssertParity(t, "filtered_dict_lut_contention_under_tight_budget", gotRes.Rows, wantRes.Rows, false)
+		mu.Lock()
+		dirsCopy := append([]string(nil), spillDirs...)
+		mu.Unlock()
+		for _, d := range dirsCopy {
+			cb1b2AssertDirGone(t, d)
+		}
+	})
+
+	t.Run("dict_eval_and_multikey_oom_fallthrough_to_spill", func(t *testing.T) {
+		plans := []struct {
+			name string
+			plan QueryPlan
+		}{
+			{
+				name: "dict_eval_shape",
+				plan: QueryPlan{
+					CollectionName: "cb1b2_col",
+					GroupBy: &GroupBySpec{
+						Keys: []NamedExpr{{Name: "ref", Expr: Field("ref")}},
+						Aggs: []AggSpec{
+							{Name: "cnt", Op: AggCountStar},
+							{Name: "min_ref", Op: AggMin, Expr: Field("ref")},
+						},
+					},
+				},
+			},
+			{
+				name: "multikey_shape",
+				plan: QueryPlan{
+					CollectionName: "cb1b2_col",
+					GroupBy: &GroupBySpec{
+						Keys: []NamedExpr{
+							{Name: "ip", Expr: Field("ip")},
+							{Name: "grp", Expr: Field("grp")},
+							{Name: "flag", Expr: Field("flag")},
+						},
+						Aggs: []AggSpec{
+							{Name: "cnt", Op: AggCountStar},
+							{Name: "sum_val", Op: AggSum, Expr: Field("val")},
+						},
+					},
+				},
+			},
+		}
+		for _, tc := range plans {
+			t.Run(tc.name, func(t *testing.T) {
+				rowPlan := tc.plan
+				rowPlan.CollectionName = "cb1b2_row"
+				rowCP, err := Compile(fx.rowCol, fx.mgr, rowPlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+				if err != nil {
+					t.Fatalf("compile row: %v", err)
+				}
+				wantRes, err := rowCP.Execute(ctx)
+				if err != nil {
+					t.Fatalf("exec row: %v", err)
+				}
+
+				var sinkRows []Row
+				colCP, err := Compile(fx.colCol, fx.mgr, tc.plan, QueryOptions{
+					NullSemantics:  NullSemanticsSQL,
+					Workers:        4,
+					MaxMemoryBytes: 128 << 10,
+					GroupRowSink: func(r Row) error {
+						sinkRows = append(sinkRows, r)
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatalf("compile col: %v", err)
+				}
+				gotRes, err := colCP.Execute(ctx)
+				if err != nil {
+					t.Fatalf("exec col (%s, 128KiB): %v", tc.name, err)
+				}
+				gotRows := gotRes.Rows
+				if len(gotRows) == 0 && len(sinkRows) > 0 {
+					gotRows = sinkRows
+				}
+				cb1b2AssertParity(t, tc.name, gotRows, wantRes.Rows, false)
+			})
 		}
 	})
 }

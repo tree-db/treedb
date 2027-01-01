@@ -2674,11 +2674,21 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		return rows, err
 	}
 	var scanCount atomic.Int64
-	if rows, used, err := cp.tryExecColumnarRadixGroupByWithScanCount(ctx, workers, maxMem, maxScan, &scanCount, stats); err != nil || used {
+	skipFastPaths := false
+	var radixStats ExecutionStats
+	if rows, used, err := cp.tryExecColumnarRadixGroupByWithScanCount(ctx, workers, maxMem, maxScan, &scanCount, &radixStats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 			return cp.execColumnarFallbackWithPriorScan(ctx, stats, scanCount.Load())
 		}
-		return rows, err
+		if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes {
+			scanCount.Store(0)
+			skipFastPaths = true
+		} else {
+			if stats != nil {
+				*stats = radixStats
+			}
+			return rows, err
+		}
 	}
 	priorScanned := scanCount.Load()
 	if maxScan > 0 && priorScanned > maxScan {
@@ -2688,24 +2698,41 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	if maxScan > 0 && priorScanned > 0 {
 		remMaxScan = maxScan - priorScanned
 	}
-	if priorScanned == 0 || maxScan == 0 || remMaxScan > 0 {
-		if rows, used, err := cp.tryExecColumnarDictEvalPartitioned(ctx, workers, maxMem, remMaxScan, stats); err != nil || used {
+	if !skipFastPaths && (priorScanned == 0 || maxScan == 0 || remMaxScan > 0) {
+		skipMultiKey := false
+		var fastStats ExecutionStats
+		if rows, used, err := cp.tryExecColumnarDictEvalPartitioned(ctx, workers, maxMem, remMaxScan, &fastStats); err != nil || used {
 			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 				return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)
 			}
-			if err == nil && stats != nil && priorScanned > 0 {
-				stats.RowsExamined += priorScanned
+			if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes {
+				skipMultiKey = true
+			} else {
+				if stats != nil {
+					*stats = fastStats
+					if err == nil && priorScanned > 0 {
+						stats.RowsExamined += priorScanned
+					}
+				}
+				return rows, err
 			}
-			return rows, err
 		}
-		if rows, used, err := cp.tryExecColumnarMultiKeyGroupBy(ctx, workers, maxMem, remMaxScan, stats); err != nil || used {
-			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-				return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)
+		if !skipMultiKey {
+			fastStats = ExecutionStats{}
+			if rows, used, err := cp.tryExecColumnarMultiKeyGroupBy(ctx, workers, maxMem, remMaxScan, &fastStats); err != nil || used {
+				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+					return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)
+				}
+				if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes) {
+					if stats != nil {
+						*stats = fastStats
+						if err == nil && priorScanned > 0 {
+							stats.RowsExamined += priorScanned
+						}
+					}
+					return rows, err
+				}
 			}
-			if err == nil && stats != nil && priorScanned > 0 {
-				stats.RowsExamined += priorScanned
-			}
-			return rows, err
 		}
 	}
 
@@ -2757,6 +2784,13 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			return workerTbl[workerID], workerScr[workerID], nil
 		}
 		scratch := AcquireExecutorScratch(maxMem)
+		if spiller != nil && maxMem <= 4<<20 {
+			// Bound per-worker arena chunk caps under tight spillable budgets so
+			// ValueArena's 320 KiB / ByteArena's 64 KiB default first chunks cannot
+			// immediately exhaust maxMem on row 1.
+			scratch.Bytes.SetMaxBytes(max(maxMem/4, 16<<10))
+			scratch.Values.SetMaxBytes(max(maxMem/8, 8<<10))
+		}
 		scratch.EnsureTuple(cp.totalRowSlots)
 		if cap(scratch.GroupKeys) < len(cp.groupKeys) {
 			scratch.GroupKeys = make([]Value, len(cp.groupKeys))
@@ -2906,6 +2940,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			}
 			for i := range workerPartLUTs {
 				workerPartLUTs[i].release()
+				workerPartLUTs[i].setFailOpenOnBudget(true)
 			}
 			for i, t := range workerTbl {
 				if t != nil {
@@ -2926,6 +2961,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				preFilter.release()
 				preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, 1, false)
 				preFilter.setMemoryBudget(&totalMem, maxMem)
+				preFilter.setFailOpenOnBudget(true)
 				if usePreFilterGranule {
 					if !isCountOnlyFastPath {
 						preFilter.setCollectSurvivors(true)
@@ -3019,6 +3055,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					} else if (useZeroCopyGranules || useCountOnlyPartDictFilter) && fastFilterHasDictPred(fastFilter) {
 						luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 						if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+							if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil && !forceSpillRowLoop {
+								return errCB1B2RestartSpill
+							}
 							return err
 						}
 						if valid {
@@ -3076,6 +3115,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					if fastFilterHasDictPred(fastFilter) {
 						luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 						if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+							if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil && !forceSpillRowLoop {
+								return errCB1B2RestartSpill
+							}
 							return err
 						}
 						if valid {
@@ -3155,6 +3197,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				} else if fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 					if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+						if errors.Is(err, ErrMemoryLimitExceeded) && spiller != nil && !forceSpillRowLoop {
+							return errCB1B2RestartSpill
+						}
 						return err
 					}
 					if valid {
@@ -3241,7 +3286,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			}
 			return nil
 		})
-		if errors.Is(err, errCB1B2RestartSpill) && attempt == 0 {
+		if (errors.Is(err, errCB1B2RestartSpill) || (spiller != nil && errors.Is(err, ErrMemoryLimitExceeded))) && attempt == 0 {
 			continue
 		}
 		break
@@ -3300,8 +3345,35 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		items[i] = mergeItem{tbl: nonEmpty[i], scrIdx: nonEmptyIdx[i]}
 	}
 	for len(items) > 1 {
-		if spiller != nil && totalMem.Load() >= spiller.spillTrigger {
-			return spiller.flushAllAndReduce(ctx, cp, workerTbl, workerScr, stats)
+		if spiller != nil {
+			curTotal := totalMem.Load()
+			if curTotal >= spiller.spillTrigger {
+				return spiller.flushAllAndReduce(ctx, cp, workerTbl, workerScr, stats)
+			}
+			// Estimate extra headroom required for merging worker tables (distinct/push
+			// slices and variable-length arena growth can exceed naive bucket reservation).
+			hasSliceAgg := false
+			for i := range cp.groupAggs {
+				if cb1b2AggIsSliceOp(cp.groupAggs[i].op) {
+					hasSliceAgg = true
+					break
+				}
+			}
+			var estExtra int64
+			for p := 0; p < len(items)/2; p++ {
+				src := items[2*p+1].tbl
+				if len(items[2*p+1].tbl.entries) > len(items[2*p].tbl.entries) {
+					src = items[2*p].tbl
+				}
+				if hasSliceAgg {
+					estExtra += src.memoryUsed()
+				} else {
+					estExtra += src.memoryUsed() / 2
+				}
+			}
+			if curTotal+estExtra >= maxMem {
+				return spiller.flushAllAndReduce(ctx, cp, workerTbl, workerScr, stats)
+			}
 		}
 		pairCount := len(items) / 2
 		nextLen := pairCount + (len(items) % 2)

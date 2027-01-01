@@ -1684,6 +1684,7 @@ func (t *arenaGroupTable) cb1b2ResetForSpill(releaseArenas bool) {
 	}
 	clear(t.aggExtras)
 	t.aggExtras = t.aggExtras[:0]
+	clear(t.entries)
 	t.entries = t.entries[:0]
 	t.aggs = t.aggs[:0]
 	minBuckets := groupTableInitialCap
@@ -2593,10 +2594,10 @@ func (t *arenaGroupTable) cb1b2MergeSpillRecord(
 }
 
 func (t *arenaGroupTable) cb1b2MergeSumBig(dst, src *aggState, srcBig *big.Int) error {
-	dst.count += src.count
 	if dst.hasFloat() {
 		sf, _ := new(big.Float).SetInt(srcBig).Float64()
 		dst.setSumFloat(dst.sumFloat() + sf)
+		dst.count += src.count
 		return nil
 	}
 	ex, err := t.ensureAggExtra(dst)
@@ -2610,8 +2611,12 @@ func (t *arenaGroupTable) cb1b2MergeSumBig(dst, src *aggState, srcBig *big.Int) 
 		ex.sumBig = big.NewInt(dst.sumInt())
 		t.extraBytes += cb1b2AggBigIntBytes
 	}
+	if err := t.commitMemory(); err != nil {
+		return err
+	}
 	ex.sumBig.Add(ex.sumBig, srcBig)
-	return t.commitMemory()
+	dst.count += src.count
+	return nil
 }
 
 func cb1b2AppendDistinctItem(dst []byte, groupHash uint64, aggIdx int, keys []Value, elem Value) ([]byte, error) {

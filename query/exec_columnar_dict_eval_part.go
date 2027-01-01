@@ -1,18 +1,14 @@
 package query
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/big"
 	"math/bits"
-	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -20,6 +16,7 @@ import (
 
 	"github.com/zeebo/xxh3"
 	"treedb.dev/collections"
+	"treedb.dev/internal/queryspill"
 )
 
 // ============================================================================
@@ -134,653 +131,31 @@ func dictEvalRecordByteSize(rec []byte, stride, numStr int) (int, error) {
 	return int(total), nil
 }
 
-type dictEvalSpillPart struct {
-	busy          bool
-	spilled       bool
-	path          string
-	file          *os.File
-	bw            *bufio.Writer
-	bufBytes      int64
-	recs          int64
-	diskBytes     int64
-	maxChunkBytes int64
-}
-
-// dictEvalSpillStore manages external hash-partitioned disk spill files for
-// tryExecColumnarDictEvalPartitioned. Each spilled chunk is framed on disk as
-// [uint32 LE byteLen][uint32 LE recCount][packedRecords...]. All writer/reader
-// buffers and read scratch allocations are strictly accounted in curMem/peakMem
-// against maxMem, and the number of simultaneously open spill writers is capped
-// at maxOpenWriters with LRU flush/close eviction and O_APPEND reopen.
-type dictEvalSpillStore struct {
-	numParts        int
-	maxOpenWriters  int
-	parts           []dictEvalSpillPart
-	parentDir       string
-	dirMu           sync.Mutex
-	dir             string
-	writerMu        sync.Mutex
-	writerCond      *sync.Cond
-	openQueue       []int // LRU order of open spill partition indices (front=oldest, back=MRU)
-	openWriters     int
-	peakOpenWriters int
-	writerBufSize   int
-	readerBufSize   int
-	curMem          *atomic.Int64
-	peakMem         *atomic.Int64
-	maxMem          int64
-	spilledBytes    atomic.Int64
-	spilledChunks   atomic.Int64
-	closed          atomic.Bool
-}
+// dictEvalSpillStore aliases the shared bounded-FD hash-partitioned disk spill
+// store in internal/queryspill so dict-eval and downstream query/sql operators
+// reuse a single spill implementation.
+type dictEvalSpillStore = queryspill.Store
 
 func newDictEvalSpillStore(numParts int, maxMem int64, curMem, peakMem *atomic.Int64, parentDir string) *dictEvalSpillStore {
 	return newDictEvalSpillStoreWithMaxOpen(numParts, dictEvalMaxOpenSpillWriters, maxMem, curMem, peakMem, parentDir)
 }
 
 func newDictEvalSpillStoreWithMaxOpen(numParts, maxOpenWriters int, maxMem int64, curMem, peakMem *atomic.Int64, parentDir string) *dictEvalSpillStore {
-	if numParts < 1 {
-		numParts = 1
-	}
-	if maxOpenWriters < 1 {
-		maxOpenWriters = 1
-	}
-	if maxOpenWriters > numParts {
-		maxOpenWriters = numParts
-	}
-	writerBuf := dictEvalSpillIOBufBytes
-	readerBuf := dictEvalSpillIOBufBytes
-	if maxMem > 0 {
-		perPartWriter := int(maxMem / int64(maxOpenWriters*8))
-		if perPartWriter < writerBuf {
-			writerBuf = perPartWriter
-		}
-		if writerBuf < 1024 {
-			writerBuf = 0
-		}
-		rCap := int(maxMem / 16)
-		if rCap < readerBuf {
-			readerBuf = rCap
-		}
-		if readerBuf < 1024 {
-			readerBuf = 0
-		}
-	}
-	s := &dictEvalSpillStore{
-		numParts:       numParts,
-		maxOpenWriters: maxOpenWriters,
-		parts:          make([]dictEvalSpillPart, numParts),
-		parentDir:      parentDir,
-		openQueue:      make([]int, 0, maxOpenWriters),
-		writerBufSize:  writerBuf,
-		readerBufSize:  readerBuf,
-		curMem:         curMem,
-		peakMem:        peakMem,
-		maxMem:         maxMem,
-	}
-	s.writerCond = sync.NewCond(&s.writerMu)
-	return s
-}
-
-func (s *dictEvalSpillStore) OpenWriterCount() int {
-	if s == nil {
-		return 0
-	}
-	s.writerMu.Lock()
-	n := s.openWriters
-	s.writerMu.Unlock()
-	return n
-}
-
-func (s *dictEvalSpillStore) PeakOpenWriterCount() int {
-	if s == nil {
-		return 0
-	}
-	s.writerMu.Lock()
-	n := s.peakOpenWriters
-	s.writerMu.Unlock()
-	return n
-}
-
-func (s *dictEvalSpillStore) removeFromOpenQueueLocked(partIdx int) {
-	for i, idx := range s.openQueue {
-		if idx == partIdx {
-			copy(s.openQueue[i:], s.openQueue[i+1:])
-			s.openQueue = s.openQueue[:len(s.openQueue)-1]
-			return
-		}
-	}
-}
-
-func (s *dictEvalSpillStore) touchOpenQueueLocked(partIdx int) {
-	for i, idx := range s.openQueue {
-		if idx == partIdx {
-			if i != len(s.openQueue)-1 {
-				copy(s.openQueue[i:], s.openQueue[i+1:])
-				s.openQueue[len(s.openQueue)-1] = partIdx
+	return queryspill.NewWithMaxOpen(
+		numParts,
+		maxOpenWriters,
+		maxMem,
+		curMem,
+		peakMem,
+		parentDir,
+		queryspill.WithErrMemoryLimit(ErrMemoryLimitExceeded),
+		queryspill.WithTempDirPrefix("treedb-dicteval-spill-*"),
+		queryspill.WithOnSpillDir(func(dir string) {
+			if hooks := dictEvalSpillHooks.Load(); hooks != nil && hooks.onSpillDir != nil {
+				hooks.onSpillDir(dir)
 			}
-			return
-		}
-	}
-	s.openQueue = append(s.openQueue, partIdx)
-}
-
-func (s *dictEvalSpillStore) Dir() string {
-	if s == nil {
-		return ""
-	}
-	s.dirMu.Lock()
-	d := s.dir
-	s.dirMu.Unlock()
-	return d
-}
-
-func (s *dictEvalSpillStore) ensureDir() (string, error) {
-	if s.closed.Load() {
-		return "", errors.New("query: dict-eval spill store closed")
-	}
-	s.dirMu.Lock()
-	defer s.dirMu.Unlock()
-	if s.closed.Load() {
-		return "", errors.New("query: dict-eval spill store closed")
-	}
-	if s.dir != "" {
-		return s.dir, nil
-	}
-	var (
-		dir string
-		err error
+		}),
 	)
-	if s.parentDir != "" {
-		dir, err = os.MkdirTemp(s.parentDir, "sub-*")
-	} else {
-		dir, err = os.MkdirTemp("", "treedb-dicteval-spill-*")
-	}
-	if err != nil {
-		return "", fmt.Errorf("query: create dict-eval spill dir: %w", err)
-	}
-	s.dir = dir
-	if hooks := dictEvalSpillHooks.Load(); hooks != nil && hooks.onSpillDir != nil {
-		hooks.onSpillDir(dir)
-	}
-	return dir, nil
-}
-
-func (s *dictEvalSpillStore) AppendChunk(partIdx int, data []byte, recs int) error {
-	if len(data) == 0 || recs <= 0 {
-		return nil
-	}
-	if s.closed.Load() {
-		return errors.New("query: dict-eval spill store closed")
-	}
-	if uint64(len(data)) > math.MaxUint32 || uint64(recs) > math.MaxUint32 {
-		return ErrMemoryLimitExceeded
-	}
-	dir, err := s.ensureDir()
-	if err != nil {
-		return err
-	}
-	p := &s.parts[partIdx]
-
-	// Acquire exclusive write ownership of partition partIdx while capping
-	// simultaneously open file descriptors at s.maxOpenWriters. All disk I/O
-	// (open, write, eviction flush/close) executes outside s.writerMu.
-	openedNew := false
-	s.writerMu.Lock()
-	for {
-		if s.closed.Load() {
-			s.writerMu.Unlock()
-			return errors.New("query: dict-eval spill store closed")
-		}
-		if p.busy {
-			s.writerCond.Wait()
-			continue
-		}
-		if p.file != nil {
-			p.busy = true
-			s.writerMu.Unlock()
-			break
-		}
-		if s.openWriters < s.maxOpenWriters {
-			s.openWriters++
-			if s.openWriters > s.peakOpenWriters {
-				s.peakOpenWriters = s.openWriters
-			}
-			p.busy = true
-			openedNew = true
-			s.writerMu.Unlock()
-			break
-		}
-		// At open-writer cap: find the oldest idle open writer to evict.
-		victimIdx := -1
-		for _, idx := range s.openQueue {
-			if !s.parts[idx].busy && s.parts[idx].file != nil {
-				victimIdx = idx
-				break
-			}
-		}
-		if victimIdx < 0 {
-			// All open writers are currently mid-I/O; wait for any to finish.
-			s.writerCond.Wait()
-			continue
-		}
-		v := &s.parts[victimIdx]
-		s.removeFromOpenQueueLocked(victimIdx)
-		v.busy = true
-		vf := v.file
-		vbw := v.bw
-		vBufBytes := v.bufBytes
-		v.file = nil
-		v.bw = nil
-		v.bufBytes = 0
-		s.writerMu.Unlock()
-
-		var evictErr error
-		if vbw != nil {
-			if err := vbw.Flush(); err != nil {
-				evictErr = fmt.Errorf("query: flush evicted dict-eval spill partition %d: %w", victimIdx, err)
-			}
-		}
-		if vf != nil {
-			if err := vf.Close(); err != nil && evictErr == nil {
-				evictErr = fmt.Errorf("query: close evicted dict-eval spill partition %d: %w", victimIdx, err)
-			}
-		}
-		if vBufBytes > 0 && s.curMem != nil {
-			s.curMem.Add(-vBufBytes)
-		}
-
-		s.writerMu.Lock()
-		s.openWriters--
-		v.busy = false
-		s.writerCond.Broadcast()
-		if evictErr != nil {
-			s.writerMu.Unlock()
-			return evictErr
-		}
-	}
-
-	if openedNew {
-		if !p.spilled {
-			path := filepath.Join(dir, fmt.Sprintf("part_%04d.bin", partIdx))
-			f, cErr := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-			if cErr != nil {
-				s.writerMu.Lock()
-				s.openWriters--
-				p.busy = false
-				s.writerCond.Broadcast()
-				s.writerMu.Unlock()
-				return fmt.Errorf("query: create dict-eval spill partition %d: %w", partIdx, cErr)
-			}
-			p.path = path
-			p.file = f
-			p.spilled = true
-		} else {
-			f, oErr := os.OpenFile(p.path, os.O_WRONLY|os.O_APPEND, 0o600)
-			if oErr != nil {
-				s.writerMu.Lock()
-				s.openWriters--
-				p.busy = false
-				s.writerCond.Broadcast()
-				s.writerMu.Unlock()
-				return fmt.Errorf("query: reopen dict-eval spill partition %d: %w", partIdx, oErr)
-			}
-			p.file = f
-		}
-	}
-	if p.bw == nil && s.writerBufSize > 0 {
-		if tryReserveAtomicMem(s.curMem, s.peakMem, int64(s.writerBufSize), s.maxMem) {
-			p.bw = bufio.NewWriterSize(p.file, s.writerBufSize)
-			p.bufBytes = int64(s.writerBufSize)
-		}
-	}
-	var hdr [8]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(data)))
-	binary.LittleEndian.PutUint32(hdr[4:8], uint32(recs))
-	var wErr error
-	if p.bw != nil {
-		if _, wErr = p.bw.Write(hdr[:]); wErr == nil {
-			_, wErr = p.bw.Write(data)
-		}
-	} else {
-		if _, wErr = p.file.Write(hdr[:]); wErr == nil {
-			_, wErr = p.file.Write(data)
-		}
-	}
-	if wErr == nil {
-		n := int64(len(data))
-		p.recs += int64(recs)
-		p.diskBytes += n
-		if n > p.maxChunkBytes {
-			p.maxChunkBytes = n
-		}
-		s.spilledBytes.Add(n)
-		s.spilledChunks.Add(1)
-	}
-
-	s.writerMu.Lock()
-	if p.file != nil {
-		s.touchOpenQueueLocked(partIdx)
-	}
-	p.busy = false
-	s.writerCond.Broadcast()
-	s.writerMu.Unlock()
-
-	if wErr != nil {
-		return fmt.Errorf("query: write dict-eval spill partition %d: %w", partIdx, wErr)
-	}
-	return nil
-}
-
-// DropWriterBuffers flushes and frees buffered spill writers without closing
-// underlying files so Phase-1 workers can reclaim writer-buffer RAM under tight budgets.
-func (s *dictEvalSpillStore) DropWriterBuffers() error {
-	if s == nil {
-		return nil
-	}
-	s.writerMu.Lock()
-	for i := range s.parts {
-		p := &s.parts[i]
-		for p.busy {
-			s.writerCond.Wait()
-		}
-		if s.closed.Load() {
-			s.writerMu.Unlock()
-			return nil
-		}
-		if p.bw == nil {
-			continue
-		}
-		p.busy = true
-		bw := p.bw
-		freed := p.bufBytes
-		p.bw = nil
-		p.bufBytes = 0
-		s.writerMu.Unlock()
-
-		err := bw.Flush()
-		if freed > 0 && s.curMem != nil {
-			s.curMem.Add(-freed)
-		}
-
-		s.writerMu.Lock()
-		p.busy = false
-		s.writerCond.Broadcast()
-		if err != nil {
-			s.writerMu.Unlock()
-			return fmt.Errorf("query: flush dict-eval spill partition %d: %w", i, err)
-		}
-	}
-	s.writerMu.Unlock()
-	return nil
-}
-
-func (s *dictEvalSpillStore) SealForRead() error {
-	if s == nil {
-		return nil
-	}
-	s.writerMu.Lock()
-	for i := range s.parts {
-		p := &s.parts[i]
-		for p.busy {
-			s.writerCond.Wait()
-		}
-		if s.closed.Load() {
-			s.writerMu.Unlock()
-			return errors.New("query: dict-eval spill store closed")
-		}
-		if p.bw == nil && p.file == nil {
-			continue
-		}
-		p.busy = true
-		bw := p.bw
-		freed := p.bufBytes
-		f := p.file
-		p.bw = nil
-		p.bufBytes = 0
-		p.file = nil
-		if f != nil {
-			s.removeFromOpenQueueLocked(i)
-		}
-		s.writerMu.Unlock()
-
-		var flushErr, closeErr error
-		if bw != nil {
-			flushErr = bw.Flush()
-		}
-		if f != nil {
-			closeErr = f.Close()
-		}
-		if freed > 0 && s.curMem != nil {
-			s.curMem.Add(-freed)
-		}
-
-		s.writerMu.Lock()
-		if f != nil {
-			s.openWriters--
-		}
-		p.busy = false
-		s.writerCond.Broadcast()
-		if flushErr != nil {
-			s.writerMu.Unlock()
-			return fmt.Errorf("query: flush dict-eval spill partition %d: %w", i, flushErr)
-		}
-		if closeErr != nil {
-			s.writerMu.Unlock()
-			return fmt.Errorf("query: close dict-eval spill partition %d: %w", i, closeErr)
-		}
-	}
-	s.writerMu.Unlock()
-	return nil
-}
-
-func (s *dictEvalSpillStore) HasSpilled(partIdx int) bool {
-	if s == nil || partIdx < 0 || partIdx >= len(s.parts) {
-		return false
-	}
-	return s.parts[partIdx].spilled
-}
-
-func (s *dictEvalSpillStore) PartitionRecCount(partIdx int) int64 {
-	if s == nil || partIdx < 0 || partIdx >= len(s.parts) {
-		return 0
-	}
-	return s.parts[partIdx].recs
-}
-
-func (s *dictEvalSpillStore) PartitionDiskBytes(partIdx int) int64 {
-	if s == nil || partIdx < 0 || partIdx >= len(s.parts) {
-		return 0
-	}
-	return s.parts[partIdx].diskBytes
-}
-
-func (s *dictEvalSpillStore) ForEachChunk(
-	ctx context.Context,
-	partIdx int,
-	scratch *[]byte,
-	fn func(chunk []byte, recs int) error,
-) error {
-	p := &s.parts[partIdx]
-	if !p.spilled || p.recs == 0 {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	// Drop any prior uncharged scratch before reserving exact transient read memory.
-	*scratch = nil
-	readerBufBytes := s.readerBufSize
-	maxFrame := p.maxChunkBytes
-	var reserved int64
-	if s.maxMem > 0 && s.curMem != nil {
-		candidates := [...]int{readerBufBytes, 4096, 1024, 0}
-		acquired := false
-		lastTried := -1
-		for _, cand := range candidates {
-			if cand > readerBufBytes || cand == lastTried {
-				continue
-			}
-			lastTried = cand
-			need := int64(cand) + maxFrame
-			if tryReserveAtomicMem(s.curMem, s.peakMem, need, s.maxMem) {
-				readerBufBytes = cand
-				reserved = need
-				acquired = true
-				break
-			}
-		}
-		if !acquired {
-			return ErrMemoryLimitExceeded
-		}
-		defer func() {
-			*scratch = nil
-			if reserved > 0 {
-				s.curMem.Add(-reserved)
-			}
-		}()
-	} else {
-		defer func() {
-			*scratch = nil
-		}()
-	}
-
-	f, err := os.Open(p.path)
-	if err != nil {
-		return fmt.Errorf("query: open dict-eval spill partition %d: %w", partIdx, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	var r io.Reader = f
-	if readerBufBytes > 0 {
-		r = bufio.NewReaderSize(f, readerBufBytes)
-	}
-	var (
-		hdr         [8]byte
-		readPayload int64
-	)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		_, err := io.ReadFull(r, hdr[:])
-		if errors.Is(err, io.EOF) {
-			if readPayload != p.diskBytes {
-				return fmt.Errorf("query: truncated dict-eval spill partition %d: read %d bytes, want %d: %w", partIdx, readPayload, p.diskBytes, io.ErrUnexpectedEOF)
-			}
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("query: read dict-eval spill header: %w", err)
-		}
-		rawLen := binary.LittleEndian.Uint32(hdr[0:4])
-		rawRecs := binary.LittleEndian.Uint32(hdr[4:8])
-		if uint64(rawLen) > uint64(math.MaxInt) || int64(rawLen) > maxFrame || p.diskBytes-readPayload < int64(rawLen) {
-			return fmt.Errorf("query: corrupt dict-eval spill chunk length %d (max %d, rem %d)", rawLen, maxFrame, p.diskBytes-readPayload)
-		}
-		n := int(rawLen)
-		if n == 0 {
-			continue
-		}
-		buf := *scratch
-		if cap(buf) < n {
-			*scratch = nil
-			buf = make([]byte, n)
-			*scratch = buf
-		} else {
-			buf = buf[:n]
-			*scratch = buf
-		}
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return fmt.Errorf("query: read dict-eval spill chunk body: %w", err)
-		}
-		readPayload += int64(n)
-		if err := fn(buf, int(rawRecs)); err != nil {
-			return err
-		}
-	}
-}
-
-func (s *dictEvalSpillStore) ReleasePartition(partIdx int) {
-	if s == nil || partIdx < 0 || partIdx >= len(s.parts) {
-		return
-	}
-	p := &s.parts[partIdx]
-	s.writerMu.Lock()
-	for p.busy {
-		s.writerCond.Wait()
-	}
-	freed := p.bufBytes
-	p.bufBytes = 0
-	p.bw = nil
-	f := p.file
-	p.file = nil
-	if f != nil {
-		s.removeFromOpenQueueLocked(partIdx)
-		s.openWriters--
-	}
-	path := p.path
-	p.path = ""
-	p.spilled = false
-	p.recs = 0
-	p.diskBytes = 0
-	p.maxChunkBytes = 0
-	s.writerCond.Broadcast()
-	s.writerMu.Unlock()
-	if f != nil {
-		_ = f.Close()
-	}
-	if freed > 0 && s.curMem != nil {
-		s.curMem.Add(-freed)
-	}
-	if path != "" {
-		_ = os.Remove(path)
-	}
-}
-
-func (s *dictEvalSpillStore) Close() {
-	if s == nil || !s.closed.CompareAndSwap(false, true) {
-		return
-	}
-	var (
-		totalFreed   int64
-		filesToClose []*os.File
-	)
-	s.writerMu.Lock()
-	s.writerCond.Broadcast()
-	for i := range s.parts {
-		p := &s.parts[i]
-		for p.busy {
-			s.writerCond.Wait()
-		}
-		totalFreed += p.bufBytes
-		p.bufBytes = 0
-		p.bw = nil
-		if p.file != nil {
-			filesToClose = append(filesToClose, p.file)
-			p.file = nil
-		}
-		p.path = ""
-		p.spilled = false
-	}
-	s.openQueue = nil
-	s.openWriters = 0
-	s.writerCond.Broadcast()
-	s.writerMu.Unlock()
-	for _, f := range filesToClose {
-		_ = f.Close()
-	}
-	if totalFreed > 0 && s.curMem != nil {
-		s.curMem.Add(-totalFreed)
-	}
-	s.dirMu.Lock()
-	dir := s.dir
-	s.dir = ""
-	s.dirMu.Unlock()
-	if dir != "" {
-		_ = os.RemoveAll(dir)
-	}
 }
 
 // partTierIndex returns the power-of-2 pool tier index in [0, maxPhase2PartTiers)
@@ -3832,8 +3207,8 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		if hooks := dictEvalSpillHooks.Load(); hooks != nil && hooks.onComplete != nil {
 			var sb, sc int64
 			if s := spillStorePtr.Load(); s != nil {
-				sb = s.spilledBytes.Load()
-				sc = s.spilledChunks.Load()
+				sb = s.SpilledBytes()
+				sc = s.SpilledChunks()
 			}
 			hooks.onComplete(dictEvalSpillTelemetry{
 				spilledBytes:        sb,
@@ -7020,7 +6395,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 			if maxMem == 0 {
 				subBufCap = 4096
 			} else {
-				readReserve := store.parts[partIdx].maxChunkBytes + int64(store.readerBufSize)
+				readReserve := store.PartitionMaxChunkBytes(partIdx) + int64(store.ReaderBufSize())
 				avail := maxMem - curMem.Load() - readReserve
 				if avail >= int64(subParts)*512 {
 					cand := int(min(avail/int64(subParts*4), 4096))

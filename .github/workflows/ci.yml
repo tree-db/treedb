@@ -235,7 +235,7 @@ jobs:
       - name: Test Query, SQL & PGWire
         run: |
           umask 0022
-          go test -trimpath -short -timeout 20m ./query ./sql ./protocol/pgwire
+          go test -trimpath -short -timeout 20m ./internal/queryspill ./query ./sql ./protocol/pgwire
       - name: Prune unused Go build cache entries (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
@@ -335,7 +335,7 @@ jobs:
       - name: Race Detector Smoke
         run: |
           umask 0022
-          go test -trimpath -race -short -timeout 20m ./engine/batch ./internal/crc ./internal/freelist ./internal/node ./internal/ordinalset ./internal/submatcher ./objstore ./objstore/backup ./objstore/meter ./replication ./engine/page ./internal/pager ./readonly ./internal/schemaadvisor ./internal/template ./internal/tree ./collections/vectorpartition ./internal/vectorops ./internal/zipper ./internal/authorityinventory ./internal/typedcolumn
+          go test -trimpath -race -short -timeout 20m ./engine/batch ./internal/crc ./internal/freelist ./internal/node ./internal/ordinalset ./internal/submatcher ./objstore ./objstore/backup ./objstore/meter ./replication ./engine/page ./internal/pager ./readonly ./internal/schemaadvisor ./internal/template ./internal/tree ./collections/vectorpartition ./internal/vectorops ./internal/zipper ./internal/authorityinventory ./internal/typedcolumn ./internal/queryspill
       - name: Prune unused Go build cache entries (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build

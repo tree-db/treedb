@@ -1589,6 +1589,61 @@ func (db *DB) valueLogGCAttempt(ctx context.Context, opts ValueLogGCOptions, sta
 	if err := runPostValueLogGCHook(); err != nil {
 		return stats, err
 	}
+	// On cached backends, PostValueLogGCHook reconciles/detaches retired
+	// segments from the layered valueLogReader (releasing its stable pins and
+	// shared read handles on Windows). Retry unpinned zombie removal right
+	// afterward so reclaimed segments do not sit waiting on async backoff.
+	if !opts.DryRun && len(candidates) > 0 && stats.SegmentsPending > 0 {
+		if err := vm.RemoveUnpinnedZombies(); err == nil {
+			alreadyDeleted := make(map[uint32]struct{}, len(deletedIDs))
+			for _, id := range deletedIDs {
+				alreadyDeleted[id] = struct{}{}
+			}
+			var newlyDeleted []uint32
+			for id, info := range candidates {
+				if info.path == "" {
+					continue
+				}
+				if _, seen := alreadyDeleted[id]; seen {
+					continue
+				}
+				if _, statErr := os.Stat(info.path); statErr != nil && os.IsNotExist(statErr) {
+					stats.SegmentsDeleted++
+					stats.BytesDeleted += info.size
+					newlyDeleted = append(newlyDeleted, id)
+					if info.observed {
+						stats.ObservedSourceSegmentsDeleted++
+						stats.ObservedSourceBytesDeleted += info.size
+					}
+				}
+			}
+			if len(newlyDeleted) > 0 {
+				if stats.SegmentsEligible >= stats.SegmentsDeleted {
+					stats.SegmentsPending = stats.SegmentsEligible - stats.SegmentsDeleted
+				} else {
+					stats.SegmentsPending = 0
+				}
+				if stats.BytesEligible >= stats.BytesDeleted {
+					stats.BytesPending = stats.BytesEligible - stats.BytesDeleted
+				} else {
+					stats.BytesPending = 0
+				}
+				if stats.ObservedSourceSegmentsEligible >= stats.ObservedSourceSegmentsDeleted {
+					stats.ObservedSourceSegmentsPending = stats.ObservedSourceSegmentsEligible - stats.ObservedSourceSegmentsDeleted
+				} else {
+					stats.ObservedSourceSegmentsPending = 0
+				}
+				if stats.ObservedSourceBytesEligible >= stats.ObservedSourceBytesDeleted {
+					stats.ObservedSourceBytesPending = stats.ObservedSourceBytesEligible - stats.ObservedSourceBytesDeleted
+				} else {
+					stats.ObservedSourceBytesPending = 0
+				}
+				if !db.readOnly {
+					valuelog.PruneRIDWatermarkFileIDs(db.dir, newlyDeleted)
+				}
+			}
+		}
+	}
 	return stats, nil
 }
 

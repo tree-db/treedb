@@ -186,6 +186,7 @@ func TestCompactStorageFull_PreservesUnderfilledActiveHotLanesAndCoalesces9MiBSe
 			break
 		}
 		if len(afterValueFiles) > 16 {
+			_ = db.cached.ReconcileRetiredValueLogReader()
 			db.PurgeReadCaches()
 		}
 		time.Sleep(50 * time.Millisecond)

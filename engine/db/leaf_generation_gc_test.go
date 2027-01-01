@@ -927,6 +927,23 @@ func TestLeafPageLogLanes_CheckpointReopenPublishesEveryCurrentLane(t *testing.T
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	db.mu.RLock()
+	checkpointMeta := db.meta
+	db.mu.RUnlock()
+	liveRefs, err := db.scanCandidateValueLogReferencesWithCountsAndLimitsV1(snap.idx, checkpointMeta, false, nil, nil)
+	if closeErr := snap.Close(); closeErr != nil {
+		t.Fatalf("Close snapshot: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("scanCandidateValueLogReferencesWithCountsAndLimitsV1: %v", err)
+	}
+	if len(liveRefs) == 0 {
+		t.Fatal("expected live value-log references after checkpoint")
+	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close DB: %v", err)
 	}
@@ -956,13 +973,36 @@ func TestLeafPageLogLanes_CheckpointReopenPublishesEveryCurrentLane(t *testing.T
 		t.Fatal("missing reopened value-log set")
 	}
 	for fileID, path := range currentLaneFileIDs {
+		if _, live := liveRefs[fileID]; !live {
+			continue
+		}
 		if _, ok := reopenedSet.Files[fileID]; !ok {
 			_ = reopened.valueLogManager.Release(reopenedSet)
-			t.Fatalf("reopened value-log set missing current lane segment %d (%s)", fileID, path)
+			t.Fatalf("reopened value-log set missing live current lane segment %d (%s)", fileID, path)
 		}
 	}
 	if err := reopened.valueLogManager.Release(reopenedSet); err != nil {
 		t.Fatalf("Release reopened value-log set: %v", err)
+	}
+	// Bounded recovery registers only segments named by the durable root's
+	// dependency manifest; an unreferenced base-lane writer (when parallel
+	// span-native updates rewrite leaf 0) is still preserved on disk and in the
+	// leaf-generation manifest and must appear after Refresh().
+	if err := reopened.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh reopened value-log manager: %v", err)
+	}
+	refreshedSet := reopened.valueLogManager.CurrentSetNoRefresh()
+	if refreshedSet == nil {
+		t.Fatal("missing refreshed reopened value-log set")
+	}
+	for fileID, path := range currentLaneFileIDs {
+		if _, ok := refreshedSet.Files[fileID]; !ok {
+			_ = reopened.valueLogManager.Release(refreshedSet)
+			t.Fatalf("refreshed reopened value-log set missing current lane segment %d (%s)", fileID, path)
+		}
+	}
+	if err := reopened.valueLogManager.Release(refreshedSet); err != nil {
+		t.Fatalf("Release refreshed reopened value-log set: %v", err)
 	}
 
 	for key, want := range expected {

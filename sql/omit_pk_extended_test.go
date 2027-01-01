@@ -651,6 +651,24 @@ func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
 			t.Fatalf("expected 0 rows, got %d", count)
 		}
 	})
+
+	// 7. Declared _id column must stay in narrowed projection when explicitly requested.
+	t.Run("declared_id_retained_in_narrowed_projection", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE rr_decl_id (_id TEXT PRIMARY KEY, n BIGINT NOT NULL) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE rr_decl_id: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO rr_decl_id VALUES ('pk1', 7)`); err != nil {
+			t.Fatalf("INSERT rr_decl_id: %v", err)
+		}
+		var id string
+		var rn int64
+		if err := db.QueryRow(`SELECT _id, ROW_NUMBER() OVER () FROM rr_decl_id`).Scan(&id, &rn); err != nil {
+			t.Fatalf("SELECT _id: %v", err)
+		}
+		if id != "pk1" || rn != 1 {
+			t.Fatalf("got (%q, %d), want (\"pk1\", 1)", id, rn)
+		}
+	})
 }
 
 func BenchmarkOmitPKExtended_AnalyticalQueries(b *testing.B) {

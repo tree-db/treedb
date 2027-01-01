@@ -5871,7 +5871,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 		} else {
 			selectedCols = make([]string, 0, len(proj.strictCols)+len(proj.unqualCols))
 			for _, cn := range schemaColNames {
-				if proj.strictCols[cn] || proj.unqualCols[cn] || proj.whereCols[cn] {
+				if proj.strictCols[cn] || proj.unqualCols[cn] || proj.whereCols[cn] || (cn == "_id" && needID) || (cn == "_doc" && needDoc) {
 					selectedCols = append(selectedCols, cn)
 				}
 			}

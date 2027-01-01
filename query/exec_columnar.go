@@ -2710,7 +2710,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 				return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)
 			}
-			if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes {
+			if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0 {
 				skipMultiKey = true
 			} else {
 				if stats != nil {
@@ -2731,7 +2731,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 					return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)
 				}
-				if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes) {
+				if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0) {
 					if stats != nil {
 						*stats = fastStats
 						if err == nil && priorScanned > 0 {

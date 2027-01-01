@@ -248,13 +248,14 @@ func tryFlattenSingleTableDerivedWithBudget(outer *SelectStmt, budget *flattenCl
 
 	derivedAlias := outer.From.Alias
 
-	// Collect unambiguous explicit outer SELECT aliases for bare ORDER BY
-	// binding (executors register only explicit aliases, not implicit
-	// defaultExprName labels).
+	// Collect explicit outer SELECT aliases (exact for bare ORDER BY binding;
+	// lower-cased for collision detection when synthesizing aliases).
 	explicitAliasCount := make(map[string]int, len(outer.Select))
+	explicitAliasFold := make(map[string]bool, len(outer.Select))
 	for _, item := range outer.Select {
 		if item.Alias != "" {
 			explicitAliasCount[item.Alias]++
+			explicitAliasFold[strings.ToLower(item.Alias)] = true
 		}
 	}
 	unambigExplicitOuterAlias := func(name string) bool {
@@ -291,16 +292,19 @@ func tryFlattenSingleTableDerivedWithBudget(outer *SelectStmt, budget *flattenCl
 		}
 		newAlias := item.Alias
 		if newAlias == "" {
-			origName := defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
-			newName := defaultExprName(newExpr, fmt.Sprintf("col%d", i))
-			if newName != origName {
-				// Never synthesize an explicit alias containing '.' (breaks
-				// normalizeDerivedMemTable when nested inside a CTE or outer derived table).
-				if strings.ContainsRune(origName, '.') {
+			fallback := fmt.Sprintf("col%d", i)
+			origTop, origDerived := selectItemLabels(item, fallback)
+			candTop, candDerived := selectItemLabels(SelectItem{Expr: newExpr}, fallback)
+			if candTop != origTop || candDerived != origDerived {
+				// Never synthesize an explicit alias when derivedLabel differs from
+				// topLabel (e.g. d.a -> breaks normalizeDerivedMemTable shortening),
+				// or when origTop collides case-insensitively with an existing
+				// explicit outer SELECT alias.
+				if origDerived != origTop || explicitAliasFold[strings.ToLower(origTop)] {
 					restoreBudget()
 					return nil
 				}
-				newAlias = origName
+				newAlias = origTop
 			}
 		}
 		if !outerHasAgg && containsNonWindowAggregate(newExpr) {
@@ -832,16 +836,29 @@ func exprHasUnsafeBaseColRef(e Expr, isSafeRef func(string) bool) bool {
 	}
 }
 
+// selectItemLabels returns (topLabel, derivedLabel) matching defaultExprName
+// and normalizeDerivedMemTable shortening rules for unaliased multi-part idents.
+func selectItemLabels(item SelectItem, fallback string) (topLabel, derivedLabel string) {
+	if item.Alias != "" {
+		return item.Alias, item.Alias
+	}
+	topLabel = defaultExprName(item.Expr, fallback)
+	if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 1 {
+		return topLabel, id.Parts[len(id.Parts)-1]
+	}
+	return topLabel, topLabel
+}
+
 // flattenExprIsProvablyNonFallible reports whether an unused inner derived
 // projection can safely be dropped without skipping compile-time or runtime
-// validation errors (e.g. CAST('not-a-uuid' AS UUID), division, functions,
-// or non-total comparisons such as uuid_col = 'invalid').
+// validation errors (e.g. CAST('not-a-uuid' AS UUID), out-of-range $99 params,
+// division, functions, or non-total comparisons such as uuid_col = 'invalid').
 func flattenExprIsProvablyNonFallible(e Expr) bool {
 	if e == nil {
 		return true
 	}
 	switch n := e.(type) {
-	case *IdentExpr, *LiteralExpr, *ParamExpr:
+	case *IdentExpr, *LiteralExpr:
 		return true
 	case *UnaryExpr:
 		if n.Op == query.OpIsNull || n.Op == query.OpIsNotNull {

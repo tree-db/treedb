@@ -822,65 +822,99 @@ func (ec *extendedExecCtx) buildOuterSemiJoinFilter(
 	return &InExpr{Child: innerKey, List: litList}, false, true
 }
 
-// exprIsDeclaredUUID reports whether e is an explicit CAST(... AS UUID) or a
-// plain column identifier whose declared type on lookup is UUID.
-func exprIsDeclaredUUID(e Expr, lookup func(*IdentExpr) bool) bool {
-	if c, ok := e.(*CastExpr); ok {
-		if norm, err := normalizeCastTargetType(c.TargetType); err == nil && norm == "UUID" {
-			return true
+func normalizeUUIDCmpASTOperand(e Expr) (Expr, error) {
+	if lit, ok := e.(*LiteralExpr); ok && !lit.Val.IsNullOrMissing() {
+		if lit.Val.Kind != query.KindString {
+			return nil, &SQLStateError{
+				Code:    "42883",
+				Message: fmt.Sprintf("operator does not exist: uuid vs %s", lit.Val.Kind),
+			}
 		}
-		return exprIsDeclaredUUID(c.Expr, lookup)
+		norm, ok := query.NormalizeUUID(lit.Val.AsString())
+		if !ok {
+			return nil, &SQLStateError{
+				Code:    sqlStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", lit.Val.AsString()),
+			}
+		}
+		return &LiteralExpr{Val: query.StringValue(norm)}, nil
 	}
-	if id, ok := e.(*IdentExpr); ok && lookup != nil {
-		return lookup(id)
+	if p, ok := e.(*ParamExpr); ok {
+		return &CastExpr{Expr: p, TargetType: "UUID"}, nil
 	}
-	return false
+	return e, nil
 }
 
-// isStrictInnerUUID reports whether e is explicitly CAST(... AS UUID) or a
-// plain column identifier with declared UUID type on sub's source relation
-// (returning false for non-UUID columns even in complex queries).
-func (ec *extendedExecCtx) isStrictInnerUUID(sub *SelectStmt, e Expr) bool {
-	return exprIsDeclaredUUID(e, func(id *IdentExpr) bool {
-		if sub == nil || ec.mgr == nil || len(id.Parts) == 0 || len(id.Parts) > 2 {
+func isStringLitOrParam(e Expr) bool {
+	if lit, ok := e.(*LiteralExpr); ok && !lit.Val.IsNullOrMissing() && lit.Val.Kind == query.KindString {
+		return true
+	}
+	_, isParam := e.(*ParamExpr)
+	return isParam
+}
+
+// innerColUUIDLookup returns a column UUID lookup function for sub's FROM
+// source plus resolved=false when sub has local WITH CTEs or complex FROM/JOIN
+// sources whose column types cannot be resolved reliably.
+func (ec *extendedExecCtx) innerColUUIDLookup(sub *SelectStmt) (func(*IdentExpr) bool, bool) {
+	if sub == nil || ec.mgr == nil || len(sub.With) > 0 {
+		return nil, false
+	}
+	if sub.From.Name == "" || sub.From.Subquery != nil || sub.From.TableFunc != nil || sub.Join != nil || len(sub.ExtraJoins) > 0 || sub.Unnest != nil {
+		return nil, false
+	}
+	alias := sub.From.Alias
+	if alias == "" {
+		alias = sub.From.Name
+	}
+	bareFrom := bareTableQualifier(sub.From.Name)
+	matchesQual := func(id *IdentExpr) bool {
+		if len(id.Parts) == 0 || len(id.Parts) > 2 {
 			return false
-		}
-		if sub.From.Name == "" || sub.From.Subquery != nil || sub.From.TableFunc != nil || sub.Join != nil || len(sub.ExtraJoins) > 0 || sub.Unnest != nil {
-			return false
-		}
-		alias := sub.From.Alias
-		if alias == "" {
-			alias = sub.From.Name
 		}
 		if len(id.Parts) == 2 {
 			q := id.Parts[0]
-			if q != alias && q != sub.From.Name && q != bareTableQualifier(sub.From.Name) {
+			if q != alias && q != sub.From.Name && q != bareFrom {
 				return false
 			}
 		}
-		if cte, isCTE := ec.ctes[sub.From.Name]; isCTE {
+		return true
+	}
+	if cte, isCTE := ec.ctes[sub.From.Name]; isCTE {
+		return func(id *IdentExpr) bool {
+			if !matchesQual(id) {
+				return false
+			}
 			if slot, _, found := cte.resolveIdent(id); found && slot < len(cte.scalarTypes) {
 				return isUUIDDeclaredType(cte.scalarTypes[slot])
 			}
 			return false
-		}
-		col, err := ec.mgr.OpenCollection(sub.From.Name)
-		if err != nil {
-			return false
-		}
-		meta := col.Meta()
-		colName := id.Parts[len(id.Parts)-1]
-		if schema := meta.Options.RowSchema; schema != nil {
-			if colDef, found := rowSchemaColumnByName(schema, colName); found {
-				return colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+		}, true
+	}
+	col, err := ec.mgr.OpenCollection(sub.From.Name)
+	if err != nil {
+		return nil, false
+	}
+	meta := col.Meta()
+	if schema := meta.Options.RowSchema; schema != nil {
+		return func(id *IdentExpr) bool {
+			if !matchesQual(id) {
+				return false
 			}
-		} else if dc := meta.Options.DocumentConstraints; dc != nil {
-			if colDef, _, found := docConstraintsColumnByName(dc, colName); found {
-				return colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+			colDef, found := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
+			return found && colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+		}, true
+	}
+	if dc := meta.Options.DocumentConstraints; dc != nil {
+		return func(id *IdentExpr) bool {
+			if !matchesQual(id) {
+				return false
 			}
-		}
-		return false
-	})
+			colDef, _, found := docConstraintsColumnByName(dc, id.Parts[len(id.Parts)-1])
+			return found && colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+		}, true
+	}
+	return nil, true
 }
 
 // buildDecorrelatedExistsCmpExpr evaluates a correlated EXISTS / NOT EXISTS
@@ -941,11 +975,34 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 		}
 		return false
 	}
+	innerUUIDCol, innerUUIDResolved := ec.innerColUUIDLookup(sub)
+	normCmpInner := make([]Expr, len(cmpInnerExprs))
+	normCmpOuter := make([]Expr, len(cmpOuterExprs))
+	copy(normCmpInner, cmpInnerExprs)
+	copy(normCmpOuter, cmpOuterExprs)
 	for j := range cmpInnerExprs {
-		if ec.isStrictInnerUUID(sub, cmpInnerExprs[j]) || exprIsDeclaredUUID(cmpOuterExprs[j], outerTblUUIDCol) {
-			return nil, fmt.Errorf("%w: correlated EXISTS inequality comparison on UUID operands is not supported", ErrUnsupportedSQL)
+		innerIsUUID := isUUIDExpr(innerUUIDCol, normCmpInner[j])
+		outerIsUUID := isUUIDExpr(outerTblUUIDCol, normCmpOuter[j])
+		if outerIsUUID {
+			nr, err := normalizeUUIDCmpASTOperand(normCmpInner[j])
+			if err != nil {
+				return nil, err
+			}
+			normCmpInner[j] = nr
+		}
+		if innerIsUUID {
+			nl, err := normalizeUUIDCmpASTOperand(normCmpOuter[j])
+			if err != nil {
+				return nil, err
+			}
+			normCmpOuter[j] = nl
+		}
+		if !innerUUIDResolved && !innerIsUUID && !outerIsUUID && isStringLitOrParam(normCmpOuter[j]) {
+			return nil, fmt.Errorf("%w: correlated EXISTS inequality with unresolved inner type and string literal/param is not supported", ErrUnsupportedSQL)
 		}
 	}
+	cmpInnerExprs = normCmpInner
+	cmpOuterExprs = normCmpOuter
 
 	k := len(innerCorrExprs)
 	m := len(cmpInnerExprs)

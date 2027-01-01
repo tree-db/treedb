@@ -578,6 +578,17 @@ func TestFlattenDerivedTables_AliasSwapShadowingAndOuterWhere(t *testing.T) {
 	if !reflect.DeepEqual(cols, []string{"q.id"}) || len(rows) != 4 {
 		t.Fatalf("nested derived qualified projection got cols=%v rows=%v", cols, rows)
 	}
+	// Synthesized alias must not collide with an explicit outer alias.
+	rows, _ = scanAllRowsForFlattenTest(t, db, `SELECT -a AS a, a FROM (SELECT t2.a FROM sw t2) d ORDER BY a`)
+	wantAliasCol := [][]any{{int64(-40), int64(40)}, {int64(-30), int64(30)}, {int64(-20), int64(20)}, {int64(-10), int64(10)}}
+	if !reflect.DeepEqual(rows, wantAliasCol) {
+		t.Fatalf("synthesized alias collision got=%v want=%v", rows, wantAliasCol)
+	}
+	// Quoted dotted name derived from qualified inner expr must keep full name in CTE.
+	rows, cols = scanAllRowsForFlattenTest(t, db, `WITH c AS (SELECT "t2.a" FROM (SELECT t2.a AS "t2.a" FROM sw t2) d) SELECT "t2.a" FROM c ORDER BY "t2.a"`)
+	if !reflect.DeepEqual(cols, []string{"t2.a"}) || len(rows) != 4 {
+		t.Fatalf("quoted dotted inner projection got cols=%v rows=%v", cols, rows)
+	}
 
 	// Referenced fallible inner projection must still fail when outer WHERE would filter out bad row.
 	if _, err := db.Exec(`CREATE TABLE sw_uuid (id BIGINT, raw TEXT)`); err != nil {
@@ -901,18 +912,45 @@ func TestCorrelatedExists_Round2Regressions(t *testing.T) {
 		t.Fatalf("expected exprReferencesIDOrDoc to descend into CmpOuterExprs")
 	}
 
-	// 7. Inequality EXISTS on UUID comparison operands must fail closed.
+	// 7. Inequality EXISTS on UUID comparison operands normalizes literals and rejects malformed UUID text (22P02).
 	if _, err := db.Exec(`CREATE TABLE ex_uu_o (k BIGINT, u UUID)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO ex_uu_o VALUES (1, '550e8400-e29b-41d4-a716-446655440000')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Query(`SELECT o.k FROM ex_uu_o o WHERE EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND o.u <> '550E8400-E29B-41D4-A716-446655440000')`); !errors.Is(err, ErrUnsupportedSQL) {
-		t.Fatalf("expected ErrUnsupportedSQL for UUID uppercase literal inequality EXISTS, got %v", err)
+	rows, _ = scanAllRowsForFlattenTest(t, db, `SELECT o.k FROM ex_uu_o o WHERE EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND o.u <> '550E8400-E29B-41D4-A716-446655440000')`)
+	if len(rows) != 0 {
+		t.Fatalf("expected 0 rows for UUID uppercase literal inequality EXISTS, got %v", rows)
 	}
-	if _, err := db.Query(`SELECT o.k FROM ex_uu_o o WHERE EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND o.u <> 'not-a-uuid')`); !errors.Is(err, ErrUnsupportedSQL) {
-		t.Fatalf("expected ErrUnsupportedSQL for malformed UUID literal inequality EXISTS, got %v", err)
+	rows, _ = scanAllRowsForFlattenTest(t, db, `SELECT o.k FROM ex_uu_o o WHERE EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND COALESCE(o.u, o.u) <> '550E8400-E29B-41D4-A716-446655440000')`)
+	if len(rows) != 0 {
+		t.Fatalf("expected 0 rows for wrapped COALESCE UUID inequality EXISTS, got %v", rows)
+	}
+	if _, err := db.Query(`SELECT o.k FROM ex_uu_o o WHERE EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND o.u <> 'not-a-uuid')`); err == nil {
+		t.Fatalf("expected 22P02 error for malformed UUID literal inequality EXISTS")
+	} else {
+		var se *SQLStateError
+		if !errors.As(err, &se) || se.Code != sqlStateInvalidTextRepr {
+			t.Fatalf("expected SQLSTATE %s for malformed UUID literal inequality EXISTS, got %v", sqlStateInvalidTextRepr, err)
+		}
+	}
+	// Two UUID columns compared with > must work cleanly.
+	if _, err := db.Exec(`CREATE TABLE ex_uu_pair_o (k BIGINT, u UUID)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ex_uu_pair_i (k BIGINT, u UUID)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_uu_pair_o VALUES (1, '11111111-1111-1111-1111-111111111111'), (2, 'ffffffff-ffff-ffff-ffff-ffffffffffff')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_uu_pair_i VALUES (1, '22222222-2222-2222-2222-222222222222'), (2, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')`); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = scanAllRowsForFlattenTest(t, db, `SELECT o.k FROM ex_uu_pair_o o WHERE EXISTS (SELECT 1 FROM ex_uu_pair_i i WHERE i.k = o.k AND i.u > o.u) ORDER BY o.k`)
+	if !reflect.DeepEqual(rows, [][]any{{int64(1)}}) {
+		t.Fatalf("two UUID column inequality EXISTS got=%v want=[[1]]", rows)
 	}
 
 	// 8. Volatile outer comparison operand must fail closed.

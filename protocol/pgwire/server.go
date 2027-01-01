@@ -139,9 +139,7 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 
 	admission := newQueryAdmissionGate(cfg.MaxConcurrentQueries)
 	var pressureReclaimer *smallHostPressureReclaimer
-	if admission != nil {
-		pressureReclaimer = admission.pressureReclaimer
-	} else {
+	if admission == nil {
 		pressureReclaimer = newSmallHostPressureReclaimer()
 	}
 
@@ -1550,6 +1548,10 @@ func (s *Server) markOOMPressure() {
 	if s == nil {
 		return
 	}
+	if s.admission != nil {
+		s.admission.markOOMPressure()
+		return
+	}
 	s.oomPressureSeq.Add(1)
 }
 
@@ -1557,11 +1559,20 @@ func (s *Server) hasPendingOOM() bool {
 	if s == nil {
 		return false
 	}
+	if s.admission != nil {
+		return s.admission.hasPendingOOM()
+	}
 	return s.oomPressureSeq.Load() > s.oomHandledSeq.Load()
 }
 
 func (s *Server) reclaimPendingOrPressure() bool {
-	if s == nil || s.pressureReclaimer == nil {
+	if s == nil {
+		return false
+	}
+	if s.admission != nil {
+		return s.admission.reclaimPendingOrPressure()
+	}
+	if s.pressureReclaimer == nil {
 		return false
 	}
 	seq := s.oomPressureSeq.Load()

@@ -64,10 +64,10 @@ func newOOMTestConnHandler(srv *Server, buf *bytes.Buffer) *connHandler {
 func TestPGWire_FailExtended_ReclaimAfterPortalAndImplicitTxCleanup(t *testing.T) {
 	var events []string
 	srv := New(nil, Config{MaxConcurrentQueries: 2})
-	srv.pressureReclaimer.memLimitFn = func() int64 { return 16 << 30 }
-	srv.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 1 << 30, true }
-	srv.pressureReclaimer.minInterval = 0
-	srv.pressureReclaimer.reclaimFn = func() {
+	srv.admission.pressureReclaimer.memLimitFn = func() int64 { return 16 << 30 }
+	srv.admission.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 1 << 30, true }
+	srv.admission.pressureReclaimer.minInterval = 0
+	srv.admission.pressureReclaimer.reclaimFn = func() {
 		events = append(events, "reclaim")
 	}
 
@@ -111,10 +111,10 @@ func TestPGWire_FailExtended_ReclaimAfterPortalAndImplicitTxCleanup(t *testing.T
 func TestPGWire_FailSimple_ReclaimAfterInheritedImplicitTxRollback(t *testing.T) {
 	var events []string
 	srv := New(nil, Config{MaxConcurrentQueries: 2})
-	srv.pressureReclaimer.memLimitFn = func() int64 { return 16 << 30 }
-	srv.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 1 << 30, true }
-	srv.pressureReclaimer.minInterval = 0
-	srv.pressureReclaimer.reclaimFn = func() {
+	srv.admission.pressureReclaimer.memLimitFn = func() int64 { return 16 << 30 }
+	srv.admission.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 1 << 30, true }
+	srv.admission.pressureReclaimer.minInterval = 0
+	srv.admission.pressureReclaimer.reclaimFn = func() {
 		events = append(events, "reclaim")
 	}
 
@@ -177,5 +177,56 @@ func TestPGWire_UncappedAdmission_OOMTriggersForcedReclaim(t *testing.T) {
 	}
 	if reclaims != 2 || srv.hasPendingOOM() {
 		t.Fatalf("after failExtended: reclaims=%d pendingOOM=%v, want (2, false)", reclaims, srv.hasPendingOOM())
+	}
+}
+
+func TestPGWire_CappedAdmission_NoSplitBrainWithServerOOMState(t *testing.T) {
+	srv := New(nil, Config{MaxConcurrentQueries: 2})
+	if srv.admission == nil {
+		t.Fatal("expected non-nil admission gate when MaxConcurrentQueries=2")
+	}
+	if srv.pressureReclaimer != nil {
+		t.Fatal("expected nil Server.pressureReclaimer when admission gate owns reclaim state")
+	}
+
+	reclaims := 0
+	srv.admission.pressureReclaimer.memLimitFn = func() int64 { return 16 << 30 }
+	srv.admission.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 1 << 30, true }
+	srv.admission.pressureReclaimer.minInterval = 0
+	srv.admission.pressureReclaimer.reclaimFn = func() { reclaims++ }
+
+	// Marking OOM directly on admission must be visible through Server.
+	srv.admission.markOOMPressure()
+	if !srv.hasPendingOOM() || !srv.admission.hasPendingOOM() {
+		t.Fatalf("expected pending OOM visible on both Server (%v) and admission (%v)", srv.hasPendingOOM(), srv.admission.hasPendingOOM())
+	}
+	if srv.oomPressureSeq.Load() != 0 || srv.oomHandledSeq.Load() != 0 {
+		t.Fatalf("expected Server fallback seqs untouched, got pressure=%d handled=%d", srv.oomPressureSeq.Load(), srv.oomHandledSeq.Load())
+	}
+
+	// Reclaiming via Server delegates to admission and clears both views.
+	if !srv.reclaimPendingOrPressure() || reclaims != 1 {
+		t.Fatalf("reclaimPendingOrPressure: reclaims=%d, want 1", reclaims)
+	}
+	if srv.hasPendingOOM() || srv.admission.hasPendingOOM() {
+		t.Fatalf("expected pending OOM cleared on both Server (%v) and admission (%v)", srv.hasPendingOOM(), srv.admission.hasPendingOOM())
+	}
+
+	// noteMemoryLimitError advances admission's sequences rather than Server's.
+	beforeSeq := srv.admission.oomPressureSeq.Load()
+	var wire bytes.Buffer
+	ch := newOOMTestConnHandler(srv, &wire)
+	ch.noteMemoryLimitError()
+	if srv.admission.oomPressureSeq.Load() != beforeSeq+1 {
+		t.Fatalf("admission.oomPressureSeq = %d, want %d", srv.admission.oomPressureSeq.Load(), beforeSeq+1)
+	}
+	if srv.admission.oomHandledSeq.Load() != beforeSeq+1 {
+		t.Fatalf("admission.oomHandledSeq = %d, want %d", srv.admission.oomHandledSeq.Load(), beforeSeq+1)
+	}
+	if reclaims != 2 {
+		t.Fatalf("reclaims = %d, want 2", reclaims)
+	}
+	if srv.oomPressureSeq.Load() != 0 || srv.oomHandledSeq.Load() != 0 {
+		t.Fatalf("expected Server fallback seqs still untouched, got pressure=%d handled=%d", srv.oomPressureSeq.Load(), srv.oomHandledSeq.Load())
 	}
 }

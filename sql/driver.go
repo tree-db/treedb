@@ -2345,6 +2345,10 @@ func (c *sqlConn) execQueryASTCore(ctx context.Context, stmt Stmt, params []Para
 	}
 	qopts := c.effectiveQueryOptsWithCtx(ctx)
 	if sel.HasExtended || selIsPart || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
+		if !selectStmtReferencesIDOrDoc(sel) {
+			qopts.OmitRowID = true
+			qopts.SkipOrderByDocIDTieBreak = true
+		}
 		return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 	}
 	col, colHandle, err := c.connector.acquireCollection(sel.From.Name)

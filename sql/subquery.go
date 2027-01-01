@@ -2680,11 +2680,13 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	}
 
 	// Pre-load decorrelation fast path: rewrite single-table WHERE EXISTS / NOT EXISTS,
-	// uncorrelated IN / NOT IN, and uncorrelated scalar subqueries into native
-	// columnar predicates so large tables skip memTable materialization.
+	// uncorrelated IN / NOT IN, and uncorrelated scalar subqueries in WHERE/SELECT/HAVING
+	// into native columnar predicates/literals so large tables skip memTable materialization.
 	var preResolvedWhere Expr
+	var preResolvedSelect []SelectItem
+	var preResolvedHaving Expr
 	if !zeroRowMode && ec.loadTable == nil && stmt.HasExtended {
-		tbl, resolvedWhere, handled, dErr := ec.tryExecNativeDecorrelatedWhere(stmt, outer)
+		tbl, resolvedWhere, resolvedSelect, resolvedHaving, handled, dErr := ec.tryExecNativeDecorrelatedWhere(stmt, outer)
 		if dErr != nil {
 			return nil, dErr
 		}
@@ -2692,6 +2694,8 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			return tbl, nil
 		}
 		preResolvedWhere = resolvedWhere
+		preResolvedSelect = resolvedSelect
+		preResolvedHaving = resolvedHaving
 	}
 
 	// Fast path: if this sub-SELECT has no extended features, no CTE reference,
@@ -2795,11 +2799,23 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			src.rows = nil
 		}
 	} else {
-		var pruneWhere Expr
+		proj := ec.buildMemTableProjection(stmt, stmt.From.Name, primaryAlias)
 		if stmt.Join == nil && len(stmt.ExtraJoins) == 0 {
-			pruneWhere = stmt.Where
+			proj.where = stmt.Where
+		} else if stmt.Join != nil && !stmt.Join.IsRight && !stmt.Join.IsFull && !hasRightOrFullJoin(stmt.ExtraJoins) {
+			proj.where = stmt.Where
+			proj.infallibleWhereOnly = true
 		}
-		src, err = ec.loadTableSourceWithWhere(stmt.From.Name, stmt.From.Alias, pruneWhere)
+		if semiWhere, emptyJoin := ec.buildCTESemiJoinPushdown(stmt, primaryAlias); emptyJoin {
+			proj.emptyResult = true
+		} else if semiWhere != nil {
+			if proj.where != nil {
+				proj.where = &BinaryExpr{Op: query.OpAnd, Left: semiWhere, Right: proj.where}
+			} else {
+				proj.where = semiWhere
+			}
+		}
+		src, err = ec.loadTableSourceWithProjection(stmt.From.Name, stmt.From.Alias, proj)
 		if err != nil {
 			return nil, err
 		}
@@ -2883,7 +2899,12 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 				rightTbl.rows = nil
 			}
 		} else {
-			rightTbl, jErr = ec.loadTableSource(j.Table, rightAlias)
+			rproj := ec.buildMemTableProjection(stmt, j.Table, rightAlias)
+			if j.Kind == query.JoinInner && !j.IsRight && !j.IsFull && !hasRightOrFullJoin(stmt.ExtraJoins) && stmt.Where != nil {
+				rproj.where = stmt.Where
+				rproj.infallibleWhereOnly = true
+			}
+			rightTbl, jErr = ec.loadTableSourceWithProjection(j.Table, rightAlias, rproj)
 			if jErr != nil {
 				return jErr
 			}
@@ -3041,19 +3062,23 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		}
 	}
 	selItems := make([]SelectItem, len(selectList))
-	for i, item := range selectList {
-		selItems[i] = item
-		if !item.Star && item.Expr != nil {
-			if shouldValidateZeroRow(item.Expr) {
-				if err := ec.validateSubqueriesZeroRow(item.Expr, curScope); err != nil {
-					return nil, err
+	if !qualStar && len(preResolvedSelect) == len(selectList) {
+		copy(selItems, preResolvedSelect)
+	} else {
+		for i, item := range selectList {
+			selItems[i] = item
+			if !item.Star && item.Expr != nil {
+				if shouldValidateZeroRow(item.Expr) {
+					if err := ec.validateSubqueriesZeroRow(item.Expr, curScope); err != nil {
+						return nil, err
+					}
+				} else {
+					re, err := ec.resolveSubqueriesInExpr(item.Expr, curScope, src)
+					if err != nil {
+						return nil, err
+					}
+					selItems[i].Expr = re
 				}
-			} else {
-				re, err := ec.resolveSubqueriesInExpr(item.Expr, curScope, src)
-				if err != nil {
-					return nil, err
-				}
-				selItems[i].Expr = re
 			}
 		}
 	}
@@ -3078,7 +3103,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	}
 	var having Expr
 	if stmt.Having != nil {
-		if shouldValidateZeroRow(stmt.Having) {
+		if preResolvedHaving != nil {
+			having = preResolvedHaving
+		} else if shouldValidateZeroRow(stmt.Having) {
 			if err := ec.validateSubqueriesZeroRow(stmt.Having, curScope); err != nil {
 				return nil, err
 			}
@@ -3756,7 +3783,12 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 }
 
 func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *SelectStmt, schema *collections.RowSchema) (*memTable, error) {
-	cs, err := compileSelectWithContext(ec.ctx, col, ec.mgr, stmt, ec.params, ec.opts, DatabaseNameFromContext(ec.ctx))
+	opts := ec.opts
+	if !selectStmtReferencesIDOrDoc(stmt) {
+		opts.OmitRowID = true
+		opts.SkipOrderByDocIDTieBreak = true
+	}
+	cs, err := compileSelectWithContext(ec.ctx, col, ec.mgr, stmt, ec.params, opts, DatabaseNameFromContext(ec.ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -4248,6 +4280,15 @@ func (ec *extendedExecCtx) loadTargetTableOmitDoc(name, alias string) (*memTable
 }
 
 func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Expr) (*memTable, error) {
+	return ec.loadTableSourceWithProjection(name, alias, memTableProjection{
+		allCols: true,
+		needID:  true,
+		needDoc: true,
+		where:   where,
+	})
+}
+
+func (ec *extendedExecCtx) loadTableSourceWithProjection(name, alias string, proj memTableProjection) (*memTable, error) {
 	// 1. Check active CTEs first (standard SQL shadowing).
 	if cteTbl, ok := ec.ctes[name]; ok {
 		return cteTbl.cloneWithAlias(alias, name), nil
@@ -4259,12 +4300,12 @@ func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Ex
 		if partMeta, isPart, pErr := lookupPartitionedParent(ec.mgr, name); pErr != nil {
 			return nil, pErr
 		} else if isPart {
-			return ec.loadPartitionedTableSource(col, partMeta, name, alias, where)
+			return ec.loadPartitionedTableSource(col, partMeta, name, alias, proj.where)
 		}
 		if ec.loadTable != nil {
 			return ec.loadTable(ec.ctx, col, name, alias, ec.budget)
 		}
-		return ec.loadCollectionToMemTable(col, name, alias)
+		return ec.loadCollectionToMemTableWithProjection(col, name, alias, false, proj)
 	}
 	if !errors.Is(err, collections.ErrCollectionNotFound) {
 		return nil, err
@@ -4572,11 +4613,1087 @@ func applyCollectionMemTableTypes(tbl *memTable, meta collections.CollectionMeta
 	}
 }
 
+func metaOmitsPrimaryKeyIndex(meta collections.CollectionMeta) bool {
+	return meta.Options.ColumnStore != nil &&
+		meta.Options.ColumnStore.Enabled &&
+		meta.Options.ColumnStore.OmitPrimaryKeyIndex
+}
+
+type memTableProjection struct {
+	allCols             bool
+	needID              bool
+	needDoc             bool
+	strictCols          map[string]bool // definitively attributed to this table (missing from schema => needDoc)
+	whereCols           map[string]bool // referenced in WHERE (not exempted by SELECT aliases)
+	unqualCols          map[string]bool // possibly belonging to another table in a JOIN / subquery
+	selectAliases       map[string]bool // SELECT output aliases (exempt non-WHERE refs from triggering needDoc)
+	where               Expr            // optional WHERE pushdown filter
+	infallibleWhereOnly bool            // true on JOIN pushdown (only push infallible single-table predicates)
+	emptyResult         bool            // true when INNER JOIN against empty/all-NULL small CTE proves 0 rows
+}
+
+func hasRightOrFullJoin(joins []*JoinClause) bool {
+	for _, j := range joins {
+		if j != nil && (j.IsRight || j.IsFull) {
+			return true
+		}
+	}
+	return false
+}
+
+func sourceMatchesQualifier(qual, alias, tableName string) bool {
+	if qual == "" {
+		return false
+	}
+	if alias != "" && alias != tableName {
+		return qual == alias
+	}
+	return qual == tableName || qual == bareTableQualifier(tableName)
+}
+
+func exprReferencesIDOrDoc(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		if n == nil {
+			return false
+		}
+		for _, p := range n.Parts {
+			if p == "_id" || p == "_doc" {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return exprReferencesIDOrDoc(n.Left) || exprReferencesIDOrDoc(n.Right)
+	case *UnaryExpr:
+		return exprReferencesIDOrDoc(n.Child)
+	case *BetweenExpr:
+		return exprReferencesIDOrDoc(n.Child) || exprReferencesIDOrDoc(n.Low) || exprReferencesIDOrDoc(n.High)
+	case *InExpr:
+		if exprReferencesIDOrDoc(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprReferencesIDOrDoc(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return exprReferencesIDOrDoc(n.Child) || exprReferencesIDOrDoc(n.Pattern)
+	case *JSONPathExpr:
+		return exprReferencesIDOrDoc(n.Target)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprReferencesIDOrDoc(a) {
+				return true
+			}
+		}
+		for _, ob := range n.OrderBy {
+			if exprReferencesIDOrDoc(ob.Expr) {
+				return true
+			}
+		}
+		for _, ob := range n.WithinGroup {
+			if exprReferencesIDOrDoc(ob.Expr) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return exprReferencesIDOrDoc(n.Expr)
+	case *arrayToStringCastExpr:
+		return exprReferencesIDOrDoc(n.Expr)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if exprReferencesIDOrDoc(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprReferencesIDOrDoc(n.Target) || exprReferencesIDOrDoc(n.Index)
+	case *CaseExpr:
+		if exprReferencesIDOrDoc(n.Operand) || exprReferencesIDOrDoc(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprReferencesIDOrDoc(w.Cond) || exprReferencesIDOrDoc(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *WindowExpr:
+		if n.Func != nil && exprReferencesIDOrDoc(n.Func) {
+			return true
+		}
+		if n.Over != nil {
+			for _, pb := range n.Over.PartitionBy {
+				if exprReferencesIDOrDoc(pb) {
+					return true
+				}
+			}
+			for _, ob := range n.Over.OrderBy {
+				if exprReferencesIDOrDoc(ob.Expr) {
+					return true
+				}
+			}
+			if n.Over.Frame != nil {
+				if exprReferencesIDOrDoc(n.Over.Frame.Start.Offset) || exprReferencesIDOrDoc(n.Over.Frame.End.Offset) {
+					return true
+				}
+			}
+		}
+		return false
+	case *SubqueryExpr:
+		return selectStmtReferencesIDOrDoc(n.Query)
+	case *InSubqueryExpr:
+		return exprReferencesIDOrDoc(n.Child) || selectStmtReferencesIDOrDoc(n.Query)
+	case *ExistsExpr:
+		return selectStmtReferencesIDOrDoc(n.Query)
+	case *resolvedInSubqueryExpr:
+		return exprReferencesIDOrDoc(n.Child)
+	case *resolvedExistsExpr:
+		for _, oe := range n.OuterExprs {
+			if exprReferencesIDOrDoc(oe) {
+				return true
+			}
+		}
+		return false
+	case *resolvedScalarAggSubqueryExpr:
+		for _, oe := range n.OuterExprs {
+			if exprReferencesIDOrDoc(oe) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func selectStmtReferencesIDOrDoc(stmt *SelectStmt) bool {
+	if stmt == nil {
+		return false
+	}
+	for _, cte := range stmt.With {
+		if cte != nil && selectStmtReferencesIDOrDoc(cte.Query) {
+			return true
+		}
+	}
+	if stmt.From.Subquery != nil && selectStmtReferencesIDOrDoc(stmt.From.Subquery) {
+		return true
+	}
+	if stmt.From.TableFunc != nil {
+		for _, arg := range stmt.From.TableFunc.Args {
+			if exprReferencesIDOrDoc(arg) {
+				return true
+			}
+		}
+	}
+	if stmt.Unnest != nil {
+		if stmt.Unnest.Path == "_id" || stmt.Unnest.Path == "_doc" ||
+			strings.HasPrefix(stmt.Unnest.Path, "_id.") || strings.HasPrefix(stmt.Unnest.Path, "_doc.") {
+			return true
+		}
+		if stmt.Unnest.PathIdent != nil && exprReferencesIDOrDoc(stmt.Unnest.PathIdent) {
+			return true
+		}
+	}
+	checkJoin := func(j *JoinClause) bool {
+		if j == nil {
+			return false
+		}
+		if j.Subquery != nil && selectStmtReferencesIDOrDoc(j.Subquery) {
+			return true
+		}
+		if j.TableFunc != nil {
+			for _, arg := range j.TableFunc.Args {
+				if exprReferencesIDOrDoc(arg) {
+					return true
+				}
+			}
+		}
+		if j.LeftField == "_id" || j.LeftField == "_doc" || j.RightField == "_id" || j.RightField == "_doc" {
+			return true
+		}
+		if j.leftIdent != nil && exprReferencesIDOrDoc(j.leftIdent) {
+			return true
+		}
+		if j.rightIdent != nil && exprReferencesIDOrDoc(j.rightIdent) {
+			return true
+		}
+		if exprReferencesIDOrDoc(j.OnExpr) {
+			return true
+		}
+		return false
+	}
+	if checkJoin(stmt.Join) {
+		return true
+	}
+	for _, ej := range stmt.ExtraJoins {
+		if checkJoin(ej) {
+			return true
+		}
+	}
+	for _, item := range stmt.Select {
+		if item.Star || exprReferencesIDOrDoc(item.Expr) {
+			return true
+		}
+	}
+	if exprReferencesIDOrDoc(stmt.Where) || exprReferencesIDOrDoc(stmt.Having) ||
+		exprReferencesIDOrDoc(stmt.Limit) || exprReferencesIDOrDoc(stmt.Offset) {
+		return true
+	}
+	for _, ge := range stmt.GroupBy {
+		if exprReferencesIDOrDoc(ge) {
+			return true
+		}
+	}
+	for _, ob := range stmt.OrderBy {
+		if exprReferencesIDOrDoc(ob.Expr) {
+			return true
+		}
+	}
+	for _, row := range stmt.Values {
+		for _, v := range row {
+			if exprReferencesIDOrDoc(v) {
+				return true
+			}
+		}
+	}
+	if stmt.setOp != nil {
+		for _, br := range stmt.setOp.branches {
+			if selectStmtReferencesIDOrDoc(br.rhs) {
+				return true
+			}
+		}
+		for _, ob := range stmt.setOp.orderBy {
+			if exprReferencesIDOrDoc(ob.Expr) {
+				return true
+			}
+		}
+	}
+	if stmt.recursive != nil && selectStmtReferencesIDOrDoc(stmt.recursive.term) {
+		return true
+	}
+	return false
+}
+
+func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, alias string) memTableProjection {
+	proj := memTableProjection{
+		strictCols:    make(map[string]bool),
+		whereCols:     make(map[string]bool),
+		unqualCols:    make(map[string]bool),
+		selectAliases: make(map[string]bool),
+	}
+	if stmt == nil {
+		proj.allCols = true
+		proj.needID = true
+		proj.needDoc = true
+		return proj
+	}
+	// If the target table itself is used with a table-valued function or
+	// JSON_TABLE / populate_record, fall back conservatively.
+	if stmt.From.TableFunc != nil || (stmt.Join != nil && stmt.Join.TableFunc != nil) {
+		proj.allCols = true
+		proj.needID = true
+		proj.needDoc = true
+		return proj
+	}
+	for _, ej := range stmt.ExtraJoins {
+		if ej != nil && ej.TableFunc != nil {
+			proj.allCols = true
+			proj.needID = true
+			proj.needDoc = true
+			return proj
+		}
+	}
+
+	allAliases := make(map[string]bool, 4)
+	registerAlias := func(tName, tAlias string) {
+		if tAlias != "" && tAlias != tName {
+			allAliases[tAlias] = true
+			return
+		}
+		if tName != "" {
+			allAliases[tName] = true
+			allAliases[bareTableQualifier(tName)] = true
+		}
+	}
+	registerAlias(stmt.From.Name, stmt.From.Alias)
+	if stmt.Unnest != nil && stmt.Unnest.Alias != "" {
+		allAliases[stmt.Unnest.Alias] = true
+	}
+	if stmt.Join != nil {
+		registerAlias(stmt.Join.Table, stmt.Join.Alias)
+	}
+	for _, ej := range stmt.ExtraJoins {
+		if ej != nil {
+			registerAlias(ej.Table, ej.Alias)
+		}
+	}
+
+	hasOtherSource := stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil
+
+	for _, item := range stmt.Select {
+		if item.Alias != "" {
+			proj.selectAliases[item.Alias] = true
+		}
+	}
+
+	recordCol := func(col string, inWhere, isUnqual, isSubquery bool, subInnerCols map[string]bool) {
+		if col == "" {
+			return
+		}
+		if col == "_id" {
+			if !isSubquery || !subInnerCols["_id"] {
+				proj.needID = true
+			}
+			return
+		}
+		if col == "_doc" {
+			if !isSubquery || !subInnerCols["_doc"] {
+				proj.needDoc = true
+			}
+			return
+		}
+		if isSubquery {
+			if !isUnqual || !subInnerCols[col] {
+				proj.unqualCols[col] = true
+			}
+			return
+		}
+		if isUnqual && hasOtherSource {
+			proj.unqualCols[col] = true
+			return
+		}
+		if inWhere {
+			proj.whereCols[col] = true
+		}
+		proj.strictCols[col] = true
+	}
+
+	recordIdent := func(id *IdentExpr, inWhere, isSubquery bool, subAliases, subInnerCols map[string]bool) {
+		if id == nil || len(id.Parts) == 0 {
+			return
+		}
+		if len(id.Parts) == 1 {
+			col := id.Parts[0]
+			if !isSubquery && (col == alias || (alias == "" && (col == tableName || col == bareTableQualifier(tableName)))) {
+				// Bare table name as value/record expression (rare).
+				proj.allCols = true
+				proj.needDoc = true
+				return
+			}
+			recordCol(col, inWhere, true, isSubquery, subInnerCols)
+			return
+		}
+		p0 := id.Parts[0]
+		if isSubquery && subAliases[p0] {
+			return
+		}
+		if sourceMatchesQualifier(p0, alias, tableName) {
+			recordCol(id.Parts[1], inWhere, false, false, nil)
+			return
+		}
+		if allAliases[p0] {
+			return
+		}
+		if len(id.Parts) >= 3 && sourceMatchesQualifier(id.Parts[1], alias, tableName) {
+			recordCol(id.Parts[2], inWhere, false, false, nil)
+			return
+		}
+		// Dotted column path (e.g., json_col.nested_key).
+		recordCol(p0, inWhere, true, isSubquery, subInnerCols)
+	}
+
+	var walkSubquery func(sub *SelectStmt, outerAliases, outerInnerCols map[string]bool)
+	var walkExpr func(e Expr, inWhere, isSubquery bool, subAliases, subInnerCols map[string]bool)
+
+	walkExpr = func(e Expr, inWhere, isSubquery bool, subAliases, subInnerCols map[string]bool) {
+		if e == nil || proj.allCols {
+			return
+		}
+		if !isSubquery && exprHasRootJSONExtract(e, alias, tableName) {
+			proj.needDoc = true
+		}
+		switch n := e.(type) {
+		case *IdentExpr:
+			recordIdent(n, inWhere, isSubquery, subAliases, subInnerCols)
+		case *JSONPathExpr:
+			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 && sourceMatchesQualifier(id.Parts[0], alias, tableName) {
+				proj.needDoc = true
+				recordCol(id.Parts[0], inWhere, false, isSubquery, subInnerCols)
+				return
+			}
+			walkExpr(n.Target, inWhere, isSubquery, subAliases, subInnerCols)
+		case *BinaryExpr:
+			walkExpr(n.Left, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Right, inWhere, isSubquery, subAliases, subInnerCols)
+		case *UnaryExpr:
+			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+		case *BetweenExpr:
+			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Low, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.High, inWhere, isSubquery, subAliases, subInnerCols)
+		case *InExpr:
+			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+			for _, item := range n.List {
+				walkExpr(item, inWhere, isSubquery, subAliases, subInnerCols)
+			}
+		case *LikeExpr:
+			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Pattern, inWhere, isSubquery, subAliases, subInnerCols)
+		case *FuncExpr:
+			for _, a := range n.Args {
+				walkExpr(a, inWhere, isSubquery, subAliases, subInnerCols)
+			}
+			for _, ob := range n.OrderBy {
+				walkExpr(ob.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+			}
+			for _, ob := range n.WithinGroup {
+				walkExpr(ob.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+			}
+		case *CastExpr:
+			walkExpr(n.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+		case *arrayToStringCastExpr:
+			walkExpr(n.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+		case *ArrayExpr:
+			for _, el := range n.Elements {
+				walkExpr(el, inWhere, isSubquery, subAliases, subInnerCols)
+			}
+		case *SubscriptExpr:
+			walkExpr(n.Target, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Index, inWhere, isSubquery, subAliases, subInnerCols)
+		case *CaseExpr:
+			walkExpr(n.Operand, inWhere, isSubquery, subAliases, subInnerCols)
+			walkExpr(n.Else, inWhere, isSubquery, subAliases, subInnerCols)
+			for _, w := range n.Whens {
+				walkExpr(w.Cond, inWhere, isSubquery, subAliases, subInnerCols)
+				walkExpr(w.Result, inWhere, isSubquery, subAliases, subInnerCols)
+			}
+		case *WindowExpr:
+			if n.Func != nil {
+				walkExpr(n.Func, inWhere, isSubquery, subAliases, subInnerCols)
+			}
+			if n.Over != nil {
+				for _, pb := range n.Over.PartitionBy {
+					walkExpr(pb, inWhere, isSubquery, subAliases, subInnerCols)
+				}
+				for _, ob := range n.Over.OrderBy {
+					walkExpr(ob.Expr, inWhere, isSubquery, subAliases, subInnerCols)
+				}
+				if n.Over.Frame != nil {
+					walkExpr(n.Over.Frame.Start.Offset, inWhere, isSubquery, subAliases, subInnerCols)
+					walkExpr(n.Over.Frame.End.Offset, inWhere, isSubquery, subAliases, subInnerCols)
+				}
+			}
+		case *SubqueryExpr:
+			walkSubquery(n.Query, subAliases, subInnerCols)
+		case *InSubqueryExpr:
+			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+			walkSubquery(n.Query, subAliases, subInnerCols)
+		case *ExistsExpr:
+			walkSubquery(n.Query, subAliases, subInnerCols)
+		case *resolvedInSubqueryExpr:
+			walkExpr(n.Child, inWhere, isSubquery, subAliases, subInnerCols)
+		case *resolvedExistsExpr:
+			for _, oe := range n.OuterExprs {
+				walkExpr(oe, inWhere, isSubquery, subAliases, subInnerCols)
+			}
+		case *resolvedScalarAggSubqueryExpr:
+			for _, oe := range n.OuterExprs {
+				walkExpr(oe, inWhere, isSubquery, subAliases, subInnerCols)
+			}
+		}
+	}
+
+	walkSubquery = func(sub *SelectStmt, outerAliases, outerInnerCols map[string]bool) {
+		if sub == nil || proj.allCols {
+			return
+		}
+		sAliases, sCols := collectInnerScope(sub, ec.mgr, ec.ctes)
+		mergedAliases := make(map[string]bool, len(outerAliases)+len(sAliases))
+		for k, v := range outerAliases {
+			mergedAliases[k] = v
+		}
+		for k, v := range sAliases {
+			mergedAliases[k] = v
+		}
+		mergedCols := make(map[string]bool, len(outerInnerCols)+len(sCols))
+		for k, v := range outerInnerCols {
+			mergedCols[k] = v
+		}
+		for k, v := range sCols {
+			mergedCols[k] = v
+		}
+		for _, cte := range sub.With {
+			if cte != nil {
+				walkSubquery(cte.Query, mergedAliases, mergedCols)
+			}
+		}
+		if sub.From.Subquery != nil {
+			walkSubquery(sub.From.Subquery, mergedAliases, mergedCols)
+		}
+		walkJoin := func(j *JoinClause) {
+			if j == nil {
+				return
+			}
+			if j.Subquery != nil {
+				walkSubquery(j.Subquery, mergedAliases, mergedCols)
+			}
+			if j.leftIdent != nil {
+				walkExpr(j.leftIdent, false, true, mergedAliases, mergedCols)
+			}
+			if j.rightIdent != nil {
+				walkExpr(j.rightIdent, false, true, mergedAliases, mergedCols)
+			}
+			walkExpr(j.OnExpr, false, true, mergedAliases, mergedCols)
+		}
+		walkJoin(sub.Join)
+		for _, ej := range sub.ExtraJoins {
+			walkJoin(ej)
+		}
+		for _, item := range sub.Select {
+			if item.Star {
+				if item.Expr != nil {
+					if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 0 && !mergedAliases[id.Parts[0]] && sourceMatchesQualifier(id.Parts[0], alias, tableName) {
+						proj.allCols = true
+						proj.needID = true
+						proj.needDoc = true
+						return
+					}
+				}
+				continue
+			}
+			walkExpr(item.Expr, false, true, mergedAliases, mergedCols)
+		}
+		walkExpr(sub.Where, true, true, mergedAliases, mergedCols)
+		walkExpr(sub.Having, false, true, mergedAliases, mergedCols)
+		for _, ge := range sub.GroupBy {
+			walkExpr(ge, false, true, mergedAliases, mergedCols)
+		}
+		for _, ob := range sub.OrderBy {
+			walkExpr(ob.Expr, false, true, mergedAliases, mergedCols)
+		}
+		walkExpr(sub.Limit, false, true, mergedAliases, mergedCols)
+		walkExpr(sub.Offset, false, true, mergedAliases, mergedCols)
+		if sub.setOp != nil {
+			for _, br := range sub.setOp.branches {
+				walkSubquery(br.rhs, outerAliases, outerInnerCols)
+			}
+			for _, ob := range sub.setOp.orderBy {
+				walkExpr(ob.Expr, false, true, mergedAliases, mergedCols)
+			}
+		}
+		if sub.recursive != nil {
+			walkSubquery(sub.recursive.term, outerAliases, outerInnerCols)
+		}
+	}
+
+	// SELECT list (including qualified star checks).
+	for _, item := range stmt.Select {
+		if item.Star {
+			if item.Expr == nil {
+				proj.allCols = true
+				proj.needID = true
+				proj.needDoc = true
+				return proj
+			}
+			if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 0 && sourceMatchesQualifier(id.Parts[len(id.Parts)-1], alias, tableName) {
+				proj.allCols = true
+				proj.needID = true
+				proj.needDoc = true
+				return proj
+			}
+			continue
+		}
+		walkExpr(item.Expr, false, false, nil, nil)
+	}
+
+	// UNNEST clause.
+	if stmt.Unnest != nil {
+		if stmt.Unnest.PathIdent != nil {
+			walkExpr(stmt.Unnest.PathIdent, false, false, nil, nil)
+		} else if stmt.Unnest.Path != "" {
+			recordIdent(&IdentExpr{Parts: strings.Split(stmt.Unnest.Path, ".")}, false, false, nil, nil)
+		}
+	}
+
+	// JOIN clauses.
+	walkJoin := func(j *JoinClause) {
+		if j == nil {
+			return
+		}
+		if j.leftIdent != nil {
+			recordIdent(j.leftIdent, false, false, nil, nil)
+		} else if j.LeftField != "" {
+			recordIdent(&IdentExpr{Parts: strings.Split(j.LeftField, ".")}, false, false, nil, nil)
+		}
+		if j.rightIdent != nil {
+			recordIdent(j.rightIdent, false, false, nil, nil)
+		} else if j.RightField != "" {
+			recordIdent(&IdentExpr{Parts: strings.Split(j.RightField, ".")}, false, false, nil, nil)
+		}
+		walkExpr(j.OnExpr, false, false, nil, nil)
+		if j.Subquery != nil && j.Lateral {
+			walkSubquery(j.Subquery, nil, nil)
+		}
+	}
+	walkJoin(stmt.Join)
+	for _, ej := range stmt.ExtraJoins {
+		walkJoin(ej)
+	}
+
+	walkExpr(stmt.Where, true, false, nil, nil)
+	walkExpr(stmt.Having, false, false, nil, nil)
+	for _, ge := range stmt.GroupBy {
+		walkExpr(ge, false, false, nil, nil)
+	}
+	for _, ob := range stmt.OrderBy {
+		walkExpr(ob.Expr, false, false, nil, nil)
+	}
+	walkExpr(stmt.Limit, false, false, nil, nil)
+	walkExpr(stmt.Offset, false, false, nil, nil)
+	return proj
+}
+
+func isPlainIntDeclaredType(dt string) bool {
+	u := strings.ToUpper(strings.TrimSpace(dt))
+	switch u {
+	case "", "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "MEDIUMINT",
+		"INT2", "INT4", "INT8", "INT16", "INT32", "INT64":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPlainStringDeclaredType(dt string) bool {
+	u := strings.ToUpper(strings.TrimSpace(dt))
+	if u == "" || u == "TEXT" || u == "VARCHAR" || u == "CHAR" || u == "BPCHAR" ||
+		u == "CHARACTER" || u == "CHARACTER VARYING" {
+		return true
+	}
+	for _, p := range []string{"VARCHAR(", "CHAR(", "BPCHAR(", "CHARACTER(", "CHARACTER VARYING("} {
+		if strings.HasPrefix(u, p) && strings.HasSuffix(u, ")") {
+			return true
+		}
+	}
+	return false
+}
+
+// buildCTESemiJoinPushdown builds an infallible IN-list predicate on stmt.From
+// when stmt is an INNER JOIN against a small materialized CTE (<= 4096 rows)
+// on a single column equality with uniform int64 or string key values.
+func (ec *extendedExecCtx) buildCTESemiJoinPushdown(stmt *SelectStmt, fromAlias string) (Expr, bool) {
+	const maxSemiJoinCTERows = 4096
+	if stmt == nil || stmt.Join == nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil {
+		return nil, false
+	}
+	j := stmt.Join
+	if j.Subquery != nil || j.TableFunc != nil || j.Lateral || j.IsRight || j.IsFull || j.IsCross || j.Kind != query.JoinInner {
+		return nil, false
+	}
+	cteTbl, isCTE := ec.ctes[j.Table]
+	if !isCTE || len(cteTbl.rows) > maxSemiJoinCTERows {
+		return nil, false
+	}
+	var idA, idB *IdentExpr
+	if j.OnExpr == nil {
+		if j.leftIdent != nil && j.rightIdent != nil {
+			idA, idB = j.leftIdent, j.rightIdent
+		} else if j.LeftField != "" && j.RightField != "" {
+			idA = &IdentExpr{Parts: strings.Split(j.LeftField, ".")}
+			idB = &IdentExpr{Parts: strings.Split(j.RightField, ".")}
+		}
+	} else if bin, ok := j.OnExpr.(*BinaryExpr); ok && bin.Op == query.OpEq {
+		l, lok := bin.Left.(*IdentExpr)
+		r, rok := bin.Right.(*IdentExpr)
+		if lok && rok {
+			idA, idB = l, r
+		}
+	}
+	if idA == nil || idB == nil {
+		return nil, false
+	}
+	rightAlias := j.Alias
+	if rightAlias == "" {
+		rightAlias = j.Table
+	}
+	resolvePair := func(leftID, rightID *IdentExpr) (leftCol string, rightSlot int, ok bool) {
+		if len(leftID.Parts) == 0 || len(leftID.Parts) > 2 || len(rightID.Parts) == 0 || len(rightID.Parts) > 2 {
+			return "", -1, false
+		}
+		if len(leftID.Parts) == 2 && !sourceMatchesQualifier(leftID.Parts[0], fromAlias, stmt.From.Name) {
+			return "", -1, false
+		}
+		if len(rightID.Parts) == 2 && !sourceMatchesQualifier(rightID.Parts[0], rightAlias, j.Table) {
+			return "", -1, false
+		}
+		lc := leftID.Parts[len(leftID.Parts)-1]
+		rc := rightID.Parts[len(rightID.Parts)-1]
+		slot, found := cteTbl.colIndex[rc]
+		if !found || slot < 0 {
+			return "", -1, false
+		}
+		return lc, slot, true
+	}
+	leftCol, rightSlot, ok := resolvePair(idA, idB)
+	if !ok {
+		leftCol, rightSlot, ok = resolvePair(idB, idA)
+	}
+	if !ok {
+		return nil, false
+	}
+	col, err := ec.mgr.OpenCollection(stmt.From.Name)
+	if err != nil {
+		return nil, false
+	}
+	meta := col.Meta()
+	var (
+		wantKind query.ValueKind
+		okKind   bool
+	)
+	if meta.Options.RowSchema != nil {
+		if colDef, ok := rowSchemaColumnByName(meta.Options.RowSchema, leftCol); ok && colDef.ArrayElementType == "" && !isUUIDDeclaredType(colDef.DeclaredType) {
+			switch {
+			case colDef.Type == collections.RowColInt64 && isPlainIntDeclaredType(colDef.DeclaredType):
+				wantKind, okKind = query.KindInt64, true
+			case colDef.Type == collections.RowColString && isPlainStringDeclaredType(colDef.DeclaredType):
+				wantKind, okKind = query.KindString, true
+			}
+		}
+	} else if meta.Options.DocumentConstraints != nil {
+		if cc, _, ok := docConstraintsColumnByName(meta.Options.DocumentConstraints, leftCol); ok {
+			colDef := cc.ToRowColumnDef()
+			if colDef.ArrayElementType == "" && !isUUIDDeclaredType(colDef.DeclaredType) {
+				switch {
+				case colDef.Type == collections.RowColInt64 && isPlainIntDeclaredType(colDef.DeclaredType):
+					wantKind, okKind = query.KindInt64, true
+				case colDef.Type == collections.RowColString && isPlainStringDeclaredType(colDef.DeclaredType):
+					wantKind, okKind = query.KindString, true
+				}
+			}
+		}
+	} else if layout, lErr := collections.ResolveTypedStorageLayout(meta); lErr == nil && layout.Enabled {
+		for _, f := range layout.Fields {
+			if f.Name != leftCol {
+				continue
+			}
+			switch f.ValueType {
+			case collections.ColumnStoreValueInt8, collections.ColumnStoreValueInt16,
+				collections.ColumnStoreValueInt32, collections.ColumnStoreValueInt64:
+				wantKind, okKind = query.KindInt64, true
+			case collections.ColumnStoreValueString:
+				if rightSlot >= len(cteTbl.scalarTypes) || isPlainStringDeclaredType(cteTbl.scalarTypes[rightSlot]) {
+					wantKind, okKind = query.KindString, true
+				}
+			}
+			break
+		}
+	}
+	if !okKind {
+		return nil, false
+	}
+	if len(cteTbl.rows) == 0 {
+		return nil, true
+	}
+	if wantKind == query.KindInt64 {
+		seen := make(map[int64]struct{}, len(cteTbl.rows))
+		uniq := make([]int64, 0, len(cteTbl.rows))
+		for _, r := range cteTbl.rows {
+			if rightSlot >= len(r) || r[rightSlot].IsNullOrMissing() {
+				continue
+			}
+			v := r[rightSlot]
+			if v.Kind != query.KindInt64 {
+				return nil, false
+			}
+			if _, dup := seen[v.I64]; dup {
+				continue
+			}
+			seen[v.I64] = struct{}{}
+			uniq = append(uniq, v.I64)
+		}
+		if len(uniq) == 0 {
+			return nil, true
+		}
+		if err := ec.budget.addBytes(int64(len(uniq))*96 + 64); err != nil {
+			return nil, false
+		}
+		lits := make([]LiteralExpr, len(uniq))
+		list := make([]Expr, len(uniq))
+		for i, v := range uniq {
+			lits[i].Val = query.Int64Value(v)
+			list[i] = &lits[i]
+		}
+		return &InExpr{Child: &IdentExpr{Parts: []string{leftCol}}, List: list}, false
+	}
+	seen := make(map[string]struct{}, len(cteTbl.rows))
+	uniq := make([]string, 0, len(cteTbl.rows))
+	var extraBytes int64
+	for _, r := range cteTbl.rows {
+		if rightSlot >= len(r) || r[rightSlot].IsNullOrMissing() {
+			continue
+		}
+		v := r[rightSlot]
+		if v.Kind != query.KindString {
+			return nil, false
+		}
+		s := v.AsString()
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		uniq = append(uniq, s)
+		extraBytes += int64(len(s))
+	}
+	if len(uniq) == 0 {
+		return nil, true
+	}
+	if err := ec.budget.addBytes(int64(len(uniq))*96 + extraBytes + 64); err != nil {
+		return nil, false
+	}
+	lits := make([]LiteralExpr, len(uniq))
+	list := make([]Expr, len(uniq))
+	for i, s := range uniq {
+		lits[i].Val = query.StringValue(s)
+		list[i] = &lits[i]
+	}
+	return &InExpr{Child: &IdentExpr{Parts: []string{leftCol}}, List: list}, false
+}
+
+func exprIsSafeForSingleTablePushdown(e Expr, tableName, alias string, schemaColSet map[string]bool) bool {
+	if e == nil {
+		return false
+	}
+	if exprHasRootJSONExtract(e, alias, tableName) {
+		return false
+	}
+	ok := true
+	var walk func(cur Expr)
+	walk = func(cur Expr) {
+		if cur == nil || !ok {
+			return
+		}
+		switch n := cur.(type) {
+		case *IdentExpr:
+			if len(n.Parts) == 1 {
+				if !schemaColSet[n.Parts[0]] {
+					ok = false
+				}
+			} else if len(n.Parts) == 2 {
+				if !sourceMatchesQualifier(n.Parts[0], alias, tableName) || !schemaColSet[n.Parts[1]] {
+					ok = false
+				}
+			} else {
+				ok = false
+			}
+		case *LiteralExpr, *ParamExpr:
+		case *BinaryExpr:
+			walk(n.Left)
+			walk(n.Right)
+		case *UnaryExpr:
+			walk(n.Child)
+		case *BetweenExpr:
+			walk(n.Child)
+			walk(n.Low)
+			walk(n.High)
+		case *InExpr:
+			walk(n.Child)
+			for _, item := range n.List {
+				walk(item)
+			}
+		case *LikeExpr:
+			walk(n.Child)
+			walk(n.Pattern)
+		case *CastExpr:
+			walk(n.Expr)
+		case *FuncExpr:
+			if isVolatileDecorrelateFuncName(n.Name) || len(n.OrderBy) > 0 || len(n.WithinGroup) > 0 {
+				ok = false
+				return
+			}
+			switch n.Name {
+			case "COUNT", "SUM", "AVG", "MIN", "MAX",
+				"ARRAY_AGG", "STRING_AGG", "JSONB_AGG", "JSON_AGG",
+				"PERCENTILE_CONT", "PERCENTILE_DISC":
+				ok = false
+				return
+			}
+			for _, a := range n.Args {
+				walk(a)
+			}
+		case *CaseExpr:
+			walk(n.Operand)
+			walk(n.Else)
+			for _, w := range n.Whens {
+				walk(w.Cond)
+				walk(w.Result)
+			}
+		case *ArrayExpr:
+			for _, el := range n.Elements {
+				walk(el)
+			}
+		default:
+			ok = false
+		}
+	}
+	walk(e)
+	return ok
+}
+
+func exprIsInfallibleSingleTable(e Expr, tableName, alias string, schemaColSet map[string]bool) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *LiteralExpr, *ParamExpr:
+		return true
+	case *IdentExpr:
+		if len(n.Parts) == 1 {
+			return schemaColSet[n.Parts[0]]
+		}
+		if len(n.Parts) == 2 {
+			return sourceMatchesQualifier(n.Parts[0], alias, tableName) && schemaColSet[n.Parts[1]]
+		}
+		return false
+	case *UnaryExpr:
+		switch n.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			return exprIsInfallibleSingleTable(n.Child, tableName, alias, schemaColSet)
+		default:
+			return false
+		}
+	case *BinaryExpr:
+		switch n.Op {
+		case query.OpAnd, query.OpOr,
+			query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+			return exprIsInfallibleSingleTable(n.Left, tableName, alias, schemaColSet) &&
+				exprIsInfallibleSingleTable(n.Right, tableName, alias, schemaColSet)
+		default:
+			return false
+		}
+	case *BetweenExpr:
+		return exprIsInfallibleSingleTable(n.Child, tableName, alias, schemaColSet) &&
+			exprIsInfallibleSingleTable(n.Low, tableName, alias, schemaColSet) &&
+			exprIsInfallibleSingleTable(n.High, tableName, alias, schemaColSet)
+	case *InExpr:
+		if !exprIsInfallibleSingleTable(n.Child, tableName, alias, schemaColSet) {
+			return false
+		}
+		for _, item := range n.List {
+			if !exprIsInfallibleSingleTable(item, tableName, alias, schemaColSet) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (ec *extendedExecCtx) compilePushdownWhereFilter(
+	col *collections.Collection,
+	meta collections.CollectionMeta,
+	name, alias string,
+	where Expr,
+	schemaColSet map[string]bool,
+	infallibleOnly bool,
+) *query.Expr {
+	if where == nil || col == nil || len(schemaColSet) == 0 {
+		return nil
+	}
+	sc := &selectCompiler{
+		col:           col,
+		catalogCtx:    ec.ctx,
+		databaseName:  DatabaseNameFromContext(ec.ctx),
+		sessionLookup: SessionParamLookupFromContext(ec.ctx),
+		meta:          meta,
+		stmt:          &SelectStmt{From: TableRef{Name: name, Alias: alias}},
+		params:        ec.params,
+		primaryTable:  name,
+		primaryAlias:  alias,
+		aggIndex:      make(map[string]string),
+		docColIdx:     -1,
+	}
+	conjs := splitAndConjuncts(where)
+	var pushed []*query.Expr
+	for _, conj := range conjs {
+		if infallibleOnly {
+			if !exprIsInfallibleSingleTable(conj, name, alias, schemaColSet) {
+				continue
+			}
+		} else if !exprIsSafeForSingleTablePushdown(conj, name, alias, schemaColSet) {
+			break
+		}
+		qe, err := sc.lowerWhere(conj)
+		if err != nil {
+			if infallibleOnly {
+				continue
+			}
+			break
+		}
+		pushed = append(pushed, qe)
+	}
+	if len(pushed) == 0 {
+		return nil
+	}
+	out := pushed[0]
+	for _, qe := range pushed[1:] {
+		out = query.And(out, qe)
+	}
+	return out
+}
+
+func pickCheapFallbackColumn(meta collections.CollectionMeta, schemaColNames []string) string {
+	if meta.Options.RowSchema != nil {
+		for _, c := range meta.Options.RowSchema.Columns {
+			switch c.Type {
+			case collections.RowColBool, collections.RowColInt64, collections.RowColUint64, collections.RowColFloat64:
+				return c.Name
+			}
+		}
+	} else if meta.Options.DocumentConstraints != nil {
+		for _, cc := range meta.Options.DocumentConstraints.Columns {
+			c := cc.ToRowColumnDef()
+			switch c.Type {
+			case collections.RowColBool, collections.RowColInt64, collections.RowColUint64, collections.RowColFloat64:
+				return c.Name
+			}
+		}
+	} else if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled {
+		for _, f := range layout.Fields {
+			switch f.ValueType {
+			case collections.ColumnStoreValueBool,
+				collections.ColumnStoreValueInt8, collections.ColumnStoreValueInt16, collections.ColumnStoreValueInt32, collections.ColumnStoreValueInt64,
+				collections.ColumnStoreValueUint8, collections.ColumnStoreValueUint16, collections.ColumnStoreValueUint32, collections.ColumnStoreValueUint64,
+				collections.ColumnStoreValueFloat32, collections.ColumnStoreValueDouble:
+				return f.Name
+			}
+		}
+	}
+	return schemaColNames[0]
+}
+
 func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
 	return ec.loadCollectionToMemTableWithOmitDoc(col, name, alias, false)
 }
 
 func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.Collection, name, alias string, omitDoc bool) (*memTable, error) {
+	return ec.loadCollectionToMemTableWithProjection(col, name, alias, omitDoc, memTableProjection{
+		allCols: true,
+		needID:  true,
+		needDoc: true,
+	})
+}
+
+func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collections.Collection, name, alias string, omitDoc bool, proj memTableProjection) (*memTable, error) {
 	meta := col.Meta()
 	if isExplicitZeroColumnTable(meta) {
 		opts := ec.opts
@@ -4604,20 +5721,70 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 	if schemaColNames := collectionDeclaredColumnNames(meta); len(schemaColNames) > 0 {
 		hasID := false
 		hasDoc := false
+		schemaColSet := make(map[string]bool, len(schemaColNames))
 		for _, cn := range schemaColNames {
+			schemaColSet[cn] = true
 			if cn == "_id" {
 				hasID = true
 			} else if cn == "_doc" {
 				hasDoc = true
 			}
 		}
-		cols := make([]string, 0, len(schemaColNames)+2)
-		postProj := make([]query.NamedExpr, 0, len(schemaColNames)+2)
-		if !hasID {
+
+		// Determine if any strictly-attributed identifier is absent from the
+		// declared schema (meaning it refers to an undeclared JSON field in _doc).
+		needDoc := proj.needDoc
+		needID := proj.needID
+		allCols := proj.allCols
+		if !allCols && !needDoc {
+			for cn := range proj.whereCols {
+				if !schemaColSet[cn] {
+					needDoc = true
+					break
+				}
+			}
+		}
+		if !allCols && !needDoc {
+			for cn := range proj.strictCols {
+				if !schemaColSet[cn] && !proj.selectAliases[cn] {
+					needDoc = true
+					break
+				}
+			}
+		}
+
+		omitIDAndDoc := !allCols && !needID && !needDoc
+		includeID := !omitIDAndDoc && !hasID
+		includeDoc := !omitIDAndDoc && !hasDoc
+		if metaOmitsPrimaryKeyIndex(meta) && omitIDAndDoc {
+			includeID = false
+			includeDoc = false
+		}
+
+		var selectedCols []string
+		if allCols {
+			selectedCols = schemaColNames
+		} else {
+			selectedCols = make([]string, 0, len(proj.strictCols)+len(proj.unqualCols))
+			for _, cn := range schemaColNames {
+				if proj.strictCols[cn] || proj.unqualCols[cn] || proj.whereCols[cn] {
+					selectedCols = append(selectedCols, cn)
+				}
+			}
+			if len(selectedCols) == 0 && !includeID && !includeDoc {
+				selectedCols = []string{pickCheapFallbackColumn(meta, schemaColNames)}
+			}
+		}
+
+		cols := make([]string, 0, len(selectedCols)+2)
+		postProj := make([]query.NamedExpr, 0, len(selectedCols)+2)
+		idColIdx := -1
+		if includeID {
+			idColIdx = len(cols)
 			cols = append(cols, "_id")
 			postProj = append(postProj, query.NamedExpr{Name: "_id", Expr: query.Field("_id")})
 		}
-		for _, cn := range schemaColNames {
+		for _, cn := range selectedCols {
 			cols = append(cols, cn)
 			expr := query.Field(escapeRowFieldProjectorPathForMeta(meta, cn))
 			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, cn); needsDecode {
@@ -4626,7 +5793,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: expr})
 		}
 		docColIdx := -1
-		if !hasDoc {
+		if includeDoc {
 			docColIdx = len(cols)
 			cols = append(cols, "_doc")
 			if omitDoc {
@@ -4636,44 +5803,73 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 			}
 		}
 		bsonDocColIdx := -1
-		if ec.budget.wantsRawBSON() && col != nil && meta.Options.RowSchema == nil && col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON {
+		if includeDoc && ec.budget.wantsRawBSON() && col != nil && meta.Options.RowSchema == nil && col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON {
 			bsonDocColIdx = len(cols)
 			cols = append(cols, memTableRawBSONDocCol)
 			postProj = append(postProj, query.NamedExpr{Name: memTableRawBSONDocCol, Expr: query.Field(query.PrimaryRawBSONDocField)})
 		}
+
+		buildMemTable := func() *memTable {
+			tbl := newMemTable(cols)
+			tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
+			hideSyntheticID := idColIdx >= 0 && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
+			if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID {
+				tbl.hidden = make([]bool, len(cols))
+				if docColIdx >= 0 {
+					tbl.hidden[docColIdx] = true
+					tbl.markSyntheticDocSlot(docColIdx)
+				}
+				if bsonDocColIdx >= 0 {
+					tbl.hidden[bsonDocColIdx] = true
+					tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
+				}
+				if hideSyntheticID {
+					tbl.hidden[idColIdx] = true
+				}
+			}
+			markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
+			markMemTableJSONBCols(tbl, meta.Options.RowSchema)
+			applyCollectionMemTableTypes(tbl, meta)
+			return tbl
+		}
+
+		if proj.emptyResult && !includeID && !includeDoc {
+			return buildMemTable().cloneWithAlias(alias, name), nil
+		}
+
 		opts := ec.opts
 		opts.NullSemantics = query.NullSemanticsSQL
-		cp, err := query.Compile(col, ec.mgr, query.QueryPlan{
+		opts.Params = ec.qParams
+		if omitIDAndDoc {
+			opts.OmitRowID = true
+			opts.SkipOrderByDocIDTieBreak = true
+		}
+		plan := query.QueryPlan{
 			CollectionName: name,
 			PostProject:    postProj,
-		}, opts)
+		}
+		if proj.where != nil && !proj.emptyResult {
+			plan.Filter = ec.compilePushdownWhereFilter(col, meta, name, alias, proj.where, schemaColSet, proj.infallibleWhereOnly)
+			if plan.Filter != nil && !metaOmitsPrimaryKeyIndex(meta) {
+				rewritePlanPrimaryKeyPredicates(&plan, meta, opts.Params)
+			}
+		}
+		cp, err := query.Compile(col, ec.mgr, plan, opts)
+		if err != nil && plan.Filter != nil && (errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan)) {
+			plan.Filter = nil
+			cp, err = query.Compile(col, ec.mgr, plan, opts)
+		}
 		if err != nil {
 			return nil, err
+		}
+		if proj.emptyResult && !((includeID || includeDoc) && metaOmitsPrimaryKeyIndex(meta)) {
+			return buildMemTable().cloneWithAlias(alias, name), nil
 		}
 		res, err := cp.Execute(ec.ctx)
 		if err != nil {
 			return nil, err
 		}
-		tbl := newMemTable(cols)
-		tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
-		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
-		if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID {
-			tbl.hidden = make([]bool, len(cols))
-			if docColIdx >= 0 {
-				tbl.hidden[docColIdx] = true
-				tbl.markSyntheticDocSlot(docColIdx)
-			}
-			if bsonDocColIdx >= 0 {
-				tbl.hidden[bsonDocColIdx] = true
-				tbl.markSyntheticBSONDocSlot(bsonDocColIdx)
-			}
-			if hideSyntheticID {
-				tbl.hidden[0] = true
-			}
-		}
-		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
-		markMemTableJSONBCols(tbl, meta.Options.RowSchema)
-		applyCollectionMemTableTypes(tbl, meta)
+		tbl := buildMemTable()
 		tbl.rows = make([][]query.Value, 0, len(res.Rows))
 		for _, r := range res.Rows {
 			row := make([]query.Value, len(cols))

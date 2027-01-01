@@ -1,0 +1,207 @@
+package sql
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/query"
+)
+
+func TestOmitPKExtended_WhiteboxNativeActivationAndProjectionNarrowing(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	db := OpenDB(mgr, WithAllowCopyFromFile(true))
+	defer func() {
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	const ddl = `CREATE TABLE hits_wb (
+    watchid BIGINT NOT NULL,
+    advengineid BIGINT NOT NULL,
+    eventdate TEXT NOT NULL,
+    eventtime BIGINT NOT NULL,
+    regionid BIGINT NOT NULL,
+    userid BIGINT NOT NULL,
+    resolutionwidth BIGINT NOT NULL,
+    searchphrase TEXT NOT NULL,
+    url TEXT NOT NULL,
+    unusedpada TEXT NOT NULL,
+    unusedpadb TEXT NOT NULL
+) ENGINE = column WITH (
+    document_format = 'json',
+    retained_payload = 'none',
+    omit_primary_key_index = true
+) ORDER BY (eventdate, regionid, userid, eventtime)`
+	if _, err := db.Exec(ddl); err != nil {
+		t.Fatalf("CREATE TABLE hits_wb: %v", err)
+	}
+	ndjsonPath := filepath.Join(dir, "hits_wb.ndjson")
+	f, err := os.Create(ndjsonPath)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	enc := json.NewEncoder(f)
+	for i := 0; i < 40; i++ {
+		_ = enc.Encode(map[string]any{
+			"watchid":         i,
+			"advengineid":     i % 4,
+			"eventdate":       fmt.Sprintf("2013-07-%02d", 1+(i%10)),
+			"eventtime":       1372636800 + i,
+			"regionid":        10 + (i % 5),
+			"userid":          100 + (i % 8),
+			"resolutionwidth": 800 + (i%4)*200,
+			"searchphrase":    fmt.Sprintf("p%d", i%5),
+			"url":             fmt.Sprintf("https://example.com/%d", i%10),
+			"unusedpada":      strings.Repeat("a", 32),
+			"unusedpadb":      strings.Repeat("b", 32),
+		})
+	}
+	_ = f.Close()
+	if _, err := db.Exec(fmt.Sprintf(`COPY hits_wb FROM '%s' (FORMAT ndjson, COMPACT true)`, ndjsonPath)); err != nil {
+		t.Fatalf("COPY: %v", err)
+	}
+
+	ctx := context.Background()
+	newEC := func() *extendedExecCtx {
+		return &extendedExecCtx{
+			ctx:    ctx,
+			mgr:    mgr,
+			opts:   query.QueryOptions{NullSemantics: query.NullSemanticsSQL},
+			budget: newMemBudget(query.QueryOptions{}),
+			ctes:   make(map[string]*memTable),
+		}
+	}
+
+	// 1. Verify q054, q084, q093 ALL execute via tryExecNativeDecorrelatedWhere
+	//    (handled == true, zero loadCollectionToMemTable materialization!).
+	nativeCases := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "q054_select_avg_case",
+			sql:  `SELECT regionid, AVG(CASE WHEN resolutionwidth > (SELECT AVG(resolutionwidth) FROM hits_wb) THEN 1.0 ELSE 0.0 END) FROM hits_wb GROUP BY regionid ORDER BY regionid`,
+		},
+		{
+			name: "q084_select_count_share",
+			sql:  `SELECT advengineid, COUNT(*) * 1.0 / (SELECT COUNT(*) FROM hits_wb) AS share FROM hits_wb GROUP BY advengineid ORDER BY advengineid`,
+		},
+		{
+			name: "q093_having_scalar_subquery",
+			sql:  `SELECT regionid, COUNT(*) AS c FROM hits_wb GROUP BY regionid HAVING COUNT(*) >= (SELECT AVG(cnt) FROM (SELECT COUNT(*) AS cnt FROM hits_wb GROUP BY regionid) t) ORDER BY regionid`,
+		},
+	}
+	for _, tc := range nativeCases {
+		t.Run("native/"+tc.name, func(t *testing.T) {
+			ast, err := Parse(tc.sql)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			sel := ast.(*SelectStmt)
+			ec := newEC()
+			tbl, _, _, _, handled, err := ec.tryExecNativeDecorrelatedWhere(sel, nil)
+			if err != nil {
+				t.Fatalf("tryExecNativeDecorrelatedWhere err=%v", err)
+			}
+			if !handled {
+				t.Fatalf("expected handled=true for %s", tc.name)
+			}
+			if len(tbl.rows) == 0 {
+				t.Fatalf("expected non-empty result for %s", tc.name)
+			}
+		})
+	}
+
+	// 2. Verify projection narrowing omits _id, _doc, and unused columns.
+	t.Run("projection_narrowing_q001_cte", func(t *testing.T) {
+		ast, err := Parse(`SELECT advengineid, regionid, ROW_NUMBER() OVER (PARTITION BY advengineid ORDER BY eventtime) AS rn FROM hits_wb WHERE advengineid <> 0`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		sel := ast.(*SelectStmt)
+		ec := newEC()
+		proj := ec.buildMemTableProjection(sel, "hits_wb", "hits_wb")
+		if proj.allCols || proj.needID || proj.needDoc {
+			t.Fatalf("unexpected flags allCols=%v needID=%v needDoc=%v", proj.allCols, proj.needID, proj.needDoc)
+		}
+		for _, want := range []string{"advengineid", "regionid", "eventtime"} {
+			if !proj.strictCols[want] {
+				t.Fatalf("missing required column %q in strictCols=%v", want, proj.strictCols)
+			}
+		}
+		for _, unwanted := range []string{"unusedpada", "unusedpadb", "url", "searchphrase"} {
+			if proj.strictCols[unwanted] || proj.unqualCols[unwanted] {
+				t.Fatalf("unexpected unused column %q in projection", unwanted)
+			}
+		}
+		col, err := mgr.OpenCollection("hits_wb")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		schemaColSet := make(map[string]bool)
+		for _, cn := range collectionDeclaredColumnNames(col.Meta()) {
+			schemaColSet[cn] = true
+		}
+		qe := ec.compilePushdownWhereFilter(col, col.Meta(), "hits_wb", "hits_wb", sel.Where, schemaColSet, false)
+		if qe == nil {
+			t.Fatalf("expected non-nil pushdown filter for WHERE advengineid <> 0")
+		}
+	})
+
+	// 3. Verify q100 small-CTE semi-join pushdown activates (and empty CTE sets emptyJoin=true).
+	t.Run("cte_semijoin_pushdown", func(t *testing.T) {
+		ast, err := Parse(`SELECT h.regionid, COUNT(*) FROM hits_wb h JOIN small_v v ON h.userid = v.userid GROUP BY h.regionid`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		sel := ast.(*SelectStmt)
+		ec := newEC()
+		cte := newMemTable([]string{"userid"})
+		cte.rows = [][]query.Value{{query.Int64Value(100)}, {query.Int64Value(101)}, {query.NullValue()}}
+		ec.ctes["small_v"] = cte
+
+		semiExpr, empty := ec.buildCTESemiJoinPushdown(sel, "h")
+		if empty {
+			t.Fatalf("unexpected empty=true for non-empty CTE")
+		}
+		inExpr, ok := semiExpr.(*InExpr)
+		if !ok || len(inExpr.List) != 2 {
+			col, _ := mgr.OpenCollection(sel.From.Name)
+			var metaInfo string
+			if col != nil {
+				m := col.Meta()
+				metaInfo = fmt.Sprintf("rs=%v dc=%v", m.Options.RowSchema != nil, m.Options.DocumentConstraints != nil)
+			}
+			t.Fatalf("expected InExpr with 2 non-null keys, got %#v (join=%+v on=%#v left=%#v right=%#v meta=%s)", semiExpr, sel.Join, sel.Join.OnExpr, sel.Join.leftIdent, sel.Join.rightIdent, metaInfo)
+		}
+
+		emptyCTE := newMemTable([]string{"userid"})
+		emptyCTE.rows = [][]query.Value{{query.NullValue()}}
+		ec.ctes["small_v"] = emptyCTE
+		_, empty = ec.buildCTESemiJoinPushdown(sel, "h")
+		if !empty {
+			t.Fatalf("expected empty=true for all-NULL CTE")
+		}
+	})
+}

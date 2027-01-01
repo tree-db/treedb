@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -608,10 +609,19 @@ func (ec *extendedExecCtx) collectUniqueSingleKeyValues(rows [][]query.Value) ([
 	return uniq, true, nil
 }
 
-// exprHasNativeWhereSubqueryCandidates reports whether e contains at least one
-// subquery node eligible for native WHERE pushdown (ExistsExpr, InSubqueryExpr,
-// or SubqueryExpr) and contains no WindowExpr or extended aggregate functions.
 func exprHasNativeWhereSubqueryCandidates(e Expr) (hasSubquery bool, ok bool) {
+	return exprHasNativeSubqueryCandidates(e, true)
+}
+
+func exprHasNativeScalarSubqueryCandidates(e Expr) (hasSubquery bool, ok bool) {
+	return exprHasNativeSubqueryCandidates(e, false)
+}
+
+// exprHasNativeSubqueryCandidates reports whether e contains at least one
+// subquery node eligible for native pushdown and no WindowExpr or extended
+// aggregate functions. When allowExistsIn is false (SELECT / HAVING), only
+// scalar SubqueryExpr nodes are allowed.
+func exprHasNativeSubqueryCandidates(e Expr, allowExistsIn bool) (hasSubquery bool, ok bool) {
 	ok = true
 	var walk func(cur Expr)
 	walk = func(cur Expr) {
@@ -620,10 +630,18 @@ func exprHasNativeWhereSubqueryCandidates(e Expr) (hasSubquery bool, ok bool) {
 		}
 		switch n := cur.(type) {
 		case *ExistsExpr:
+			if !allowExistsIn {
+				ok = false
+				return
+			}
 			hasSubquery = true
 		case *SubqueryExpr:
 			hasSubquery = true
 		case *InSubqueryExpr:
+			if !allowExistsIn {
+				ok = false
+				return
+			}
 			hasSubquery = true
 			walk(n.Child)
 		case *WindowExpr:
@@ -682,23 +700,28 @@ func exprHasNativeWhereSubqueryCandidates(e Expr) (hasSubquery bool, ok bool) {
 	return hasSubquery, ok
 }
 
-// exprHasSupportedNativeWhereSubqueries verifies that every subquery inside e
-// is supported for native WHERE pushdown:
-//   - *ExistsExpr (correlated or uncorrelated)
-//   - *InSubqueryExpr whose inner SELECT does NOT reference outer scope
-//   - *SubqueryExpr whose inner SELECT does NOT reference outer scope
-//
-// Correlated IN / scalar subqueries and WindowExprs return (false, nil) so the
-// caller falls back to evalSelectWithMode unchanged without executing any
-// subqueries prematurely.
 func (ec *extendedExecCtx) exprHasSupportedNativeWhereSubqueries(e Expr, outer *outerScope) (bool, error) {
+	return ec.exprHasSupportedNativeSubqueries(e, outer, false)
+}
+
+func (ec *extendedExecCtx) exprHasSupportedNativeScalarSubqueries(e Expr, outer *outerScope) (bool, error) {
+	return ec.exprHasSupportedNativeSubqueries(e, outer, true)
+}
+
+func (ec *extendedExecCtx) exprHasSupportedNativeSubqueries(e Expr, outer *outerScope, scalarOnly bool) (bool, error) {
 	if e == nil {
 		return true, nil
 	}
 	switch n := e.(type) {
 	case *ExistsExpr:
+		if scalarOnly {
+			return false, nil
+		}
 		return true, nil
 	case *SubqueryExpr:
+		if scalarOnly && selectHasVolatileDecorrelate(n.Query) {
+			return false, nil
+		}
 		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, ec.ctes)
 		if err != nil {
 			return false, err
@@ -708,7 +731,10 @@ func (ec *extendedExecCtx) exprHasSupportedNativeWhereSubqueries(e Expr, outer *
 		}
 		return true, nil
 	case *InSubqueryExpr:
-		ok, err := ec.exprHasSupportedNativeWhereSubqueries(n.Child, outer)
+		if scalarOnly {
+			return false, nil
+		}
+		ok, err := ec.exprHasSupportedNativeSubqueries(n.Child, outer, scalarOnly)
 		if err != nil || !ok {
 			return ok, err
 		}
@@ -723,87 +749,87 @@ func (ec *extendedExecCtx) exprHasSupportedNativeWhereSubqueries(e Expr, outer *
 	case *WindowExpr:
 		return false, nil
 	case *BinaryExpr:
-		ok, err := ec.exprHasSupportedNativeWhereSubqueries(n.Left, outer)
+		ok, err := ec.exprHasSupportedNativeSubqueries(n.Left, outer, scalarOnly)
 		if err != nil || !ok {
 			return ok, err
 		}
-		return ec.exprHasSupportedNativeWhereSubqueries(n.Right, outer)
+		return ec.exprHasSupportedNativeSubqueries(n.Right, outer, scalarOnly)
 	case *UnaryExpr:
-		return ec.exprHasSupportedNativeWhereSubqueries(n.Child, outer)
+		return ec.exprHasSupportedNativeSubqueries(n.Child, outer, scalarOnly)
 	case *BetweenExpr:
-		ok, err := ec.exprHasSupportedNativeWhereSubqueries(n.Child, outer)
+		ok, err := ec.exprHasSupportedNativeSubqueries(n.Child, outer, scalarOnly)
 		if err != nil || !ok {
 			return ok, err
 		}
-		ok, err = ec.exprHasSupportedNativeWhereSubqueries(n.Low, outer)
+		ok, err = ec.exprHasSupportedNativeSubqueries(n.Low, outer, scalarOnly)
 		if err != nil || !ok {
 			return ok, err
 		}
-		return ec.exprHasSupportedNativeWhereSubqueries(n.High, outer)
+		return ec.exprHasSupportedNativeSubqueries(n.High, outer, scalarOnly)
 	case *InExpr:
-		ok, err := ec.exprHasSupportedNativeWhereSubqueries(n.Child, outer)
+		ok, err := ec.exprHasSupportedNativeSubqueries(n.Child, outer, scalarOnly)
 		if err != nil || !ok {
 			return ok, err
 		}
 		for _, item := range n.List {
-			ok, err = ec.exprHasSupportedNativeWhereSubqueries(item, outer)
+			ok, err = ec.exprHasSupportedNativeSubqueries(item, outer, scalarOnly)
 			if err != nil || !ok {
 				return ok, err
 			}
 		}
 		return true, nil
 	case *LikeExpr:
-		ok, err := ec.exprHasSupportedNativeWhereSubqueries(n.Child, outer)
+		ok, err := ec.exprHasSupportedNativeSubqueries(n.Child, outer, scalarOnly)
 		if err != nil || !ok {
 			return ok, err
 		}
-		return ec.exprHasSupportedNativeWhereSubqueries(n.Pattern, outer)
+		return ec.exprHasSupportedNativeSubqueries(n.Pattern, outer, scalarOnly)
 	case *FuncExpr:
 		for _, a := range n.Args {
-			ok, err := ec.exprHasSupportedNativeWhereSubqueries(a, outer)
+			ok, err := ec.exprHasSupportedNativeSubqueries(a, outer, scalarOnly)
 			if err != nil || !ok {
 				return ok, err
 			}
 		}
 		return true, nil
 	case *CastExpr:
-		return ec.exprHasSupportedNativeWhereSubqueries(n.Expr, outer)
+		return ec.exprHasSupportedNativeSubqueries(n.Expr, outer, scalarOnly)
 	case *ArrayExpr:
 		for _, el := range n.Elements {
-			ok, err := ec.exprHasSupportedNativeWhereSubqueries(el, outer)
+			ok, err := ec.exprHasSupportedNativeSubqueries(el, outer, scalarOnly)
 			if err != nil || !ok {
 				return ok, err
 			}
 		}
 		return true, nil
 	case *SubscriptExpr:
-		ok, err := ec.exprHasSupportedNativeWhereSubqueries(n.Target, outer)
+		ok, err := ec.exprHasSupportedNativeSubqueries(n.Target, outer, scalarOnly)
 		if err != nil || !ok {
 			return ok, err
 		}
-		return ec.exprHasSupportedNativeWhereSubqueries(n.Index, outer)
+		return ec.exprHasSupportedNativeSubqueries(n.Index, outer, scalarOnly)
 	case *CaseExpr:
-		ok, err := ec.exprHasSupportedNativeWhereSubqueries(n.Operand, outer)
+		ok, err := ec.exprHasSupportedNativeSubqueries(n.Operand, outer, scalarOnly)
 		if err != nil || !ok {
 			return ok, err
 		}
-		ok, err = ec.exprHasSupportedNativeWhereSubqueries(n.Else, outer)
+		ok, err = ec.exprHasSupportedNativeSubqueries(n.Else, outer, scalarOnly)
 		if err != nil || !ok {
 			return ok, err
 		}
 		for _, w := range n.Whens {
-			ok, err = ec.exprHasSupportedNativeWhereSubqueries(w.Cond, outer)
+			ok, err = ec.exprHasSupportedNativeSubqueries(w.Cond, outer, scalarOnly)
 			if err != nil || !ok {
 				return ok, err
 			}
-			ok, err = ec.exprHasSupportedNativeWhereSubqueries(w.Result, outer)
+			ok, err = ec.exprHasSupportedNativeSubqueries(w.Result, outer, scalarOnly)
 			if err != nil || !ok {
 				return ok, err
 			}
 		}
 		return true, nil
 	case *JSONPathExpr:
-		return ec.exprHasSupportedNativeWhereSubqueries(n.Target, outer)
+		return ec.exprHasSupportedNativeSubqueries(n.Target, outer, scalarOnly)
 	default:
 		return true, nil
 	}
@@ -1082,26 +1108,37 @@ func (ec *extendedExecCtx) resolveInSubqueryForNative(
 	}, nil
 }
 
-// resolveWhereSubqueriesForNative replaces ExistsExpr, uncorrelated
-// InSubqueryExpr, and uncorrelated SubqueryExpr nodes inside e with native
-// literals / IN / NOT IN predicates when eligible.
 func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerScope, outerUUIDCol func(*IdentExpr) bool) (Expr, error) {
+	return ec.resolveSubqueriesForNative(e, outer, outerUUIDCol, false)
+}
+
+func (ec *extendedExecCtx) resolveScalarSubqueriesForNative(e Expr) (Expr, error) {
+	return ec.resolveSubqueriesForNative(e, nil, nil, true)
+}
+
+func (ec *extendedExecCtx) resolveSubqueriesForNative(e Expr, outer *outerScope, outerUUIDCol func(*IdentExpr) bool, scalarOnly bool) (Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
 	switch n := e.(type) {
 	case *ExistsExpr:
+		if scalarOnly {
+			return n, nil
+		}
 		return ec.resolveExistsSubqueryWithMode(n, outer, true, outerUUIDCol)
 	case *InSubqueryExpr:
+		if scalarOnly {
+			return n, nil
+		}
 		return ec.resolveInSubqueryForNative(n, outer, outerUUIDCol)
 	case *SubqueryExpr:
 		return ec.resolveScalarSubqueryForNative(n)
 	case *BinaryExpr:
-		l, err := ec.resolveWhereSubqueriesForNative(n.Left, outer, outerUUIDCol)
+		l, err := ec.resolveSubqueriesForNative(n.Left, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
-		r, err := ec.resolveWhereSubqueriesForNative(n.Right, outer, outerUUIDCol)
+		r, err := ec.resolveSubqueriesForNative(n.Right, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -1110,7 +1147,7 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		}
 		return &BinaryExpr{Op: n.Op, Left: l, Right: r}, nil
 	case *UnaryExpr:
-		ch, err := ec.resolveWhereSubqueriesForNative(n.Child, outer, outerUUIDCol)
+		ch, err := ec.resolveSubqueriesForNative(n.Child, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -1119,22 +1156,22 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		}
 		return &UnaryExpr{Op: n.Op, Child: ch}, nil
 	case *CaseExpr:
-		op, err := ec.resolveWhereSubqueriesForNative(n.Operand, outer, outerUUIDCol)
+		op, err := ec.resolveSubqueriesForNative(n.Operand, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
-		el, err := ec.resolveWhereSubqueriesForNative(n.Else, outer, outerUUIDCol)
+		el, err := ec.resolveSubqueriesForNative(n.Else, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
 		whens := make([]CaseWhen, len(n.Whens))
 		changed := op != n.Operand || el != n.Else
 		for i, w := range n.Whens {
-			c, err := ec.resolveWhereSubqueriesForNative(w.Cond, outer, outerUUIDCol)
+			c, err := ec.resolveSubqueriesForNative(w.Cond, outer, outerUUIDCol, scalarOnly)
 			if err != nil {
 				return nil, err
 			}
-			r, err := ec.resolveWhereSubqueriesForNative(w.Result, outer, outerUUIDCol)
+			r, err := ec.resolveSubqueriesForNative(w.Result, outer, outerUUIDCol, scalarOnly)
 			if err != nil {
 				return nil, err
 			}
@@ -1148,15 +1185,15 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		}
 		return &CaseExpr{Operand: op, Whens: whens, Else: el}, nil
 	case *BetweenExpr:
-		ch, err := ec.resolveWhereSubqueriesForNative(n.Child, outer, outerUUIDCol)
+		ch, err := ec.resolveSubqueriesForNative(n.Child, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
-		lo, err := ec.resolveWhereSubqueriesForNative(n.Low, outer, outerUUIDCol)
+		lo, err := ec.resolveSubqueriesForNative(n.Low, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
-		hi, err := ec.resolveWhereSubqueriesForNative(n.High, outer, outerUUIDCol)
+		hi, err := ec.resolveSubqueriesForNative(n.High, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -1165,14 +1202,14 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		}
 		return &BetweenExpr{Child: ch, Low: lo, High: hi, Negated: n.Negated}, nil
 	case *InExpr:
-		ch, err := ec.resolveWhereSubqueriesForNative(n.Child, outer, outerUUIDCol)
+		ch, err := ec.resolveSubqueriesForNative(n.Child, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
 		changed := ch != n.Child
 		list := make([]Expr, len(n.List))
 		for i, item := range n.List {
-			ri, err := ec.resolveWhereSubqueriesForNative(item, outer, outerUUIDCol)
+			ri, err := ec.resolveSubqueriesForNative(item, outer, outerUUIDCol, scalarOnly)
 			if err != nil {
 				return nil, err
 			}
@@ -1186,11 +1223,11 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		}
 		return &InExpr{Child: ch, List: list, Negated: n.Negated}, nil
 	case *LikeExpr:
-		ch, err := ec.resolveWhereSubqueriesForNative(n.Child, outer, outerUUIDCol)
+		ch, err := ec.resolveSubqueriesForNative(n.Child, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
-		pat, err := ec.resolveWhereSubqueriesForNative(n.Pattern, outer, outerUUIDCol)
+		pat, err := ec.resolveSubqueriesForNative(n.Pattern, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -1202,7 +1239,7 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		changed := false
 		args := make([]Expr, len(n.Args))
 		for i, a := range n.Args {
-			ra, err := ec.resolveWhereSubqueriesForNative(a, outer, outerUUIDCol)
+			ra, err := ec.resolveSubqueriesForNative(a, outer, outerUUIDCol, scalarOnly)
 			if err != nil {
 				return nil, err
 			}
@@ -1221,7 +1258,7 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		cp.Args = args
 		return &cp, nil
 	case *CastExpr:
-		ch, err := ec.resolveWhereSubqueriesForNative(n.Expr, outer, outerUUIDCol)
+		ch, err := ec.resolveSubqueriesForNative(n.Expr, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -1233,7 +1270,7 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		changed := false
 		elems := make([]Expr, len(n.Elements))
 		for i, el := range n.Elements {
-			re, err := ec.resolveWhereSubqueriesForNative(el, outer, outerUUIDCol)
+			re, err := ec.resolveSubqueriesForNative(el, outer, outerUUIDCol, scalarOnly)
 			if err != nil {
 				return nil, err
 			}
@@ -1247,11 +1284,11 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		}
 		return &ArrayExpr{Elements: elems}, nil
 	case *SubscriptExpr:
-		t, err := ec.resolveWhereSubqueriesForNative(n.Target, outer, outerUUIDCol)
+		t, err := ec.resolveSubqueriesForNative(n.Target, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
-		idx, err := ec.resolveWhereSubqueriesForNative(n.Index, outer, outerUUIDCol)
+		idx, err := ec.resolveSubqueriesForNative(n.Index, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -1260,7 +1297,7 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 		}
 		return &SubscriptExpr{Target: t, Index: idx}, nil
 	case *JSONPathExpr:
-		t, err := ec.resolveWhereSubqueriesForNative(n.Target, outer, outerUUIDCol)
+		t, err := ec.resolveSubqueriesForNative(n.Target, outer, outerUUIDCol, scalarOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -1273,96 +1310,129 @@ func (ec *extendedExecCtx) resolveWhereSubqueriesForNative(e Expr, outer *outerS
 	}
 }
 
-// tryExecNativeDecorrelatedWhere attempts to resolve EXISTS / NOT EXISTS,
-// uncorrelated IN / NOT IN, and uncorrelated scalar subqueries in stmt.Where
+// isFatalNativeScalarSubqueryErr reports errors that must propagate immediately
+// instead of falling back to evalSelectWithMode for zero-row deferral.
+func isFatalNativeScalarSubqueryErr(err error) bool {
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, query.ErrMemoryLimitExceeded) ||
+		errors.Is(err, query.ErrScanLimitExceeded) ||
+		errors.Is(err, query.ErrResultSizeExceeded) ||
+		errors.Is(err, collections.ErrPrimaryKeyIndexOmitted)
+}
+
+// tryExecNativeDecorrelatedWhere attempts to resolve:
+//   - EXISTS / NOT EXISTS, uncorrelated IN / NOT IN, and uncorrelated scalar
+//     subqueries in stmt.Where, and
+//   - non-volatile uncorrelated scalar subqueries in stmt.Select and stmt.Having
+//
 // and execute the outer query directly through TreeDB's native columnar engine
 // (evalNativeSelect), avoiding materializing a large outer table into an
 // in-memory memTable.
 //
 // If native execution is unavailable (e.g., multi-key EXISTS, non-scalar IN
-// values, or an expression rejected with ErrUnsupportedSQL), it returns the
-// already-resolved WHERE in preResolvedWhere so evalSelectWithMode does not
+// values, or an expression rejected with ErrUnsupportedSQL), it returns any
+// already-resolved WHERE/SELECT/HAVING clauses so evalSelectWithMode does not
 // re-evaluate inner subqueries.
-func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, outer *outerScope) (*memTable, Expr, bool, error) {
-	if outer != nil || stmt == nil || stmt.Where == nil || ec.loadTable != nil {
-		return nil, nil, false, nil
+func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, outer *outerScope) (*memTable, Expr, []SelectItem, Expr, bool, error) {
+	if outer != nil || stmt == nil || ec.loadTable != nil {
+		return nil, nil, nil, nil, false, nil
 	}
 	if stmt.From.Name == "" || stmt.From.Subquery != nil || stmt.From.TableFunc != nil {
-		return nil, nil, false, nil
+		return nil, nil, nil, nil, false, nil
 	}
 	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil {
-		return nil, nil, false, nil
+		return nil, nil, nil, nil, false, nil
 	}
 	if _, isCTE := ec.ctes[stmt.From.Name]; isCTE {
-		return nil, nil, false, nil
-	}
-	hasSubquery, okCandidates := exprHasNativeWhereSubqueryCandidates(stmt.Where)
-	if !hasSubquery || !okCandidates {
-		return nil, nil, false, nil
+		return nil, nil, nil, nil, false, nil
 	}
 
-	// Ensure all non-WHERE clauses are native-compatible (no qualified star,
-	// no SELECT * on RowSchema, no subqueries/windows/extended aggs).
+	var hasWhereSubquery bool
+	if stmt.Where != nil {
+		var okWhere bool
+		hasWhereSubquery, okWhere = exprHasNativeWhereSubqueryCandidates(stmt.Where)
+		if !okWhere {
+			return nil, nil, nil, nil, false, nil
+		}
+	}
+	hasSelectSubquery := false
 	for _, item := range stmt.Select {
 		if item.Star {
-			return nil, nil, false, nil
+			return nil, nil, nil, nil, false, nil
 		}
-		if exprNeedsExtended(item.Expr) {
-			return nil, nil, false, nil
+		h, okSel := exprHasNativeScalarSubqueryCandidates(item.Expr)
+		if !okSel {
+			return nil, nil, nil, nil, false, nil
+		}
+		if h {
+			hasSelectSubquery = true
 		}
 	}
-	if exprNeedsExtended(stmt.Having) {
-		return nil, nil, false, nil
+	hasHavingSubquery := false
+	if stmt.Having != nil {
+		var okHaving bool
+		hasHavingSubquery, okHaving = exprHasNativeScalarSubqueryCandidates(stmt.Having)
+		if !okHaving {
+			return nil, nil, nil, nil, false, nil
+		}
 	}
+	if !hasWhereSubquery && !hasSelectSubquery && !hasHavingSubquery {
+		return nil, nil, nil, nil, false, nil
+	}
+
+	// Ensure GROUP BY and ORDER BY are native-compatible (no subqueries,
+	// windows, or extended aggregates).
 	for _, ge := range stmt.GroupBy {
 		if exprNeedsExtended(ge) {
-			return nil, nil, false, nil
+			return nil, nil, nil, nil, false, nil
 		}
 	}
 	for _, ob := range stmt.OrderBy {
 		if exprNeedsExtended(ob.Expr) {
-			return nil, nil, false, nil
+			return nil, nil, nil, nil, false, nil
 		}
 	}
 
 	selIsPart, pErr := selectInvolvesPartitionedParent(ec.mgr, stmt)
 	if pErr != nil {
-		return nil, nil, false, pErr
+		return nil, nil, nil, nil, false, pErr
 	}
 	if selIsPart {
-		return nil, nil, false, nil
+		return nil, nil, nil, nil, false, nil
 	}
 
 	col, err := ec.mgr.OpenCollection(stmt.From.Name)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return nil, nil, false, nil
+			return nil, nil, nil, nil, false, nil
 		}
-		return nil, nil, false, err
+		return nil, nil, nil, nil, false, err
 	}
 	meta := col.Meta()
 	schemaCols := collectionDeclaredColumnNames(meta)
 	// Require declared schema columns so outerScope is exact without scanning.
 	if len(schemaCols) == 0 {
-		return nil, nil, false, nil
+		return nil, nil, nil, nil, false, nil
 	}
 	if selectHasMixedJSONWithLookup(stmt, meta, nil) {
-		return nil, nil, false, nil
+		return nil, nil, nil, nil, false, nil
 	}
 
 	primaryAlias := stmt.From.Alias
 	if primaryAlias == "" {
 		primaryAlias = stmt.From.Name
 	}
-	// Avoid native path if outer SELECT/WHERE references the table alias as a
-	// root JSON document (handled specially via memTable.rootAliases).
+	// Avoid native path if outer SELECT/WHERE/HAVING references the table alias
+	// as a root JSON document (handled specially via memTable.rootAliases).
 	for _, item := range stmt.Select {
 		if exprHasRootJSONExtract(item.Expr, primaryAlias, stmt.From.Name) {
-			return nil, nil, false, nil
+			return nil, nil, nil, nil, false, nil
 		}
 	}
-	if exprHasRootJSONExtract(stmt.Where, primaryAlias, stmt.From.Name) {
-		return nil, nil, false, nil
+	if exprHasRootJSONExtract(stmt.Where, primaryAlias, stmt.From.Name) ||
+		exprHasRootJSONExtract(stmt.Having, primaryAlias, stmt.From.Name) {
+		return nil, nil, nil, nil, false, nil
 	}
 
 	curScope := &outerScope{
@@ -1376,12 +1446,34 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 		curScope.columns[cn] = true
 	}
 
-	supported, err := ec.exprHasSupportedNativeWhereSubqueries(stmt.Where, curScope)
-	if err != nil {
-		return nil, nil, false, err
+	if hasWhereSubquery {
+		supported, err := ec.exprHasSupportedNativeWhereSubqueries(stmt.Where, curScope)
+		if err != nil {
+			return nil, nil, nil, nil, false, err
+		}
+		if !supported {
+			return nil, nil, nil, nil, false, nil
+		}
 	}
-	if !supported {
-		return nil, nil, false, nil
+	if hasSelectSubquery {
+		for _, item := range stmt.Select {
+			supported, err := ec.exprHasSupportedNativeScalarSubqueries(item.Expr, curScope)
+			if err != nil {
+				return nil, nil, nil, nil, false, err
+			}
+			if !supported {
+				return nil, nil, nil, nil, false, nil
+			}
+		}
+	}
+	if hasHavingSubquery {
+		supported, err := ec.exprHasSupportedNativeScalarSubqueries(stmt.Having, curScope)
+		if err != nil {
+			return nil, nil, nil, nil, false, err
+		}
+		if !supported {
+			return nil, nil, nil, nil, false, nil
+		}
 	}
 
 	var outerUUIDCol func(*IdentExpr) bool
@@ -1421,27 +1513,77 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 		}
 	}
 
-	resolvedWhere, err := ec.resolveWhereSubqueriesForNative(stmt.Where, curScope, outerUUIDCol)
-	if err != nil {
-		return nil, nil, false, err
+	resolvedWhere := stmt.Where
+	if hasWhereSubquery {
+		var err error
+		resolvedWhere, err = ec.resolveWhereSubqueriesForNative(stmt.Where, curScope, outerUUIDCol)
+		if err != nil {
+			return nil, nil, nil, nil, false, err
+		}
 	}
-	if exprHasCustomNode(resolvedWhere) || exprNeedsExtended(resolvedWhere) {
-		return nil, resolvedWhere, false, nil
+	var fallbackWhere Expr
+	if hasWhereSubquery {
+		fallbackWhere = resolvedWhere
+	}
+
+	resolvedSelect := stmt.Select
+	var fallbackSelect []SelectItem
+	if hasSelectSubquery {
+		resolvedSelect = make([]SelectItem, len(stmt.Select))
+		for i, item := range stmt.Select {
+			resolvedSelect[i] = item
+			re, err := ec.resolveScalarSubqueriesForNative(item.Expr)
+			if err != nil {
+				if isFatalNativeScalarSubqueryErr(err) {
+					return nil, nil, nil, nil, false, err
+				}
+				// Fall back so evalSelectWithMode preserves exact zero-row
+				// deferral for SELECT scalar subqueries.
+				return nil, fallbackWhere, nil, nil, false, nil
+			}
+			resolvedSelect[i].Expr = re
+		}
+		fallbackSelect = resolvedSelect
+	}
+
+	resolvedHaving := stmt.Having
+	var fallbackHaving Expr
+	if hasHavingSubquery {
+		var err error
+		resolvedHaving, err = ec.resolveScalarSubqueriesForNative(stmt.Having)
+		if err != nil {
+			if isFatalNativeScalarSubqueryErr(err) {
+				return nil, nil, nil, nil, false, err
+			}
+			return nil, fallbackWhere, fallbackSelect, nil, false, nil
+		}
+		fallbackHaving = resolvedHaving
+	}
+
+	if exprHasCustomNode(resolvedWhere) || exprNeedsExtended(resolvedWhere) || exprNeedsExtended(resolvedHaving) {
+		return nil, fallbackWhere, fallbackSelect, fallbackHaving, false, nil
+	}
+	for _, item := range resolvedSelect {
+		if exprHasCustomNode(item.Expr) || exprNeedsExtended(item.Expr) {
+			return nil, fallbackWhere, fallbackSelect, fallbackHaving, false, nil
+		}
 	}
 
 	rewritten := *stmt
+	rewritten.Select = resolvedSelect
 	rewritten.Where = resolvedWhere
+	rewritten.Having = resolvedHaving
 	rewritten.With = nil // CTEs were already materialized in step 1 and consumed by inner subqueries.
 	rewritten.HasExtended = false
 
 	tbl, err := ec.evalNativeSelect(col, &rewritten, meta.Options.RowSchema)
 	if err != nil {
 		if errors.Is(err, ErrUnsupportedSQL) {
-			return nil, resolvedWhere, false, nil
+			return nil, fallbackWhere, fallbackSelect, fallbackHaving, false, nil
 		}
-		return nil, nil, false, err
+		return nil, nil, nil, nil, false, err
 	}
-	return tbl, nil, true, nil
+	return tbl, nil, nil, nil, true, nil
 }
 
 // classifyDecorrelatableScalarAgg verifies that e is a single supported scalar

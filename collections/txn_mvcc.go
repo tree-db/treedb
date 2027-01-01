@@ -54,6 +54,8 @@ var (
 	// ErrTxnRebaseUnsupported is returned when StageReadCommittedRebase is called
 	// on a transaction whose isolation level is not IsolationReadCommitted.
 	ErrTxnRebaseUnsupported = errors.New("collections: commit-time rebase requires READ COMMITTED isolation")
+
+	errTxnLiveDocBufGrew = errors.New("collections: live doc buffer grew beyond batch cap")
 )
 
 // TxnReadCommittedRebaseFunc computes a rebased replacement document from the
@@ -354,6 +356,7 @@ const (
 	txnKeyVerIncrementalPruneThreshold  = 4096
 	txnKeyVerIncrementalPruneShards     = 2
 	txnKeyVerIncrementalPruneMaxEntries = 128
+	txnKeyVerIncrementalPruneMaxProbes  = 512
 	txnCollectionVerPruneThreshold      = 1024
 	txnKeyVerShardKeySlabInitBytes      = 512
 	txnKeyVerShardKeySlabChunkBytes     = 4096
@@ -391,13 +394,14 @@ func (sl *txnInFlightSlotEntry) matches(tag uint64, docKey string) bool {
 }
 
 type txnInFlightTable struct {
-	slots       []txnInFlightSlotEntry
-	count       int
-	colCache    [4]string
-	colCount    int
-	colExtra    []string
-	colExtraMap map[string]uint16
-	overflow    map[txnKeyID]*txnInFlightSlot
+	slots        []txnInFlightSlotEntry
+	count        int
+	colCache     [4]string
+	colCount     int
+	colExtra     []string
+	colExtraMap  map[string]uint16
+	colSaturated bool
+	overflow     map[txnKeyID]*txnInFlightSlot
 }
 
 func (t *txnInFlightTable) lookupColID(colName string) uint16 {
@@ -480,10 +484,15 @@ func (t *txnInFlightTable) internColID(colName string) (uint16, bool) {
 		return uint16(t.colCount), true
 	}
 	if t.colCount >= 0xFFFF {
-		t.compactColIDs()
-		if t.colCount >= 0xFFFF {
+		if t.colSaturated {
 			return 0, false
 		}
+		t.compactColIDs()
+		if t.colCount >= 0xFFFF {
+			t.colSaturated = true
+			return 0, false
+		}
+		t.colSaturated = false
 		if t.colCount < len(t.colCache) {
 			owned := strings.Clone(colName)
 			t.colCache[t.colCount] = owned
@@ -646,6 +655,7 @@ func (t *txnInFlightTable) delHash(h uint64, colName, docKey string) {
 			}
 			if sl.matches(tag, docKey) {
 				t.count--
+				t.colSaturated = false
 				// Backward-shift deletion preserves probe chains with zero tombstones.
 				hole := pos
 				cur := (hole + 1) & mask
@@ -686,6 +696,7 @@ func (t *txnInFlightTable) clearAll() {
 	t.colCount = 0
 	t.colExtra = nil
 	t.colExtraMap = nil
+	t.colSaturated = false
 	t.overflow = nil
 	t.count = 0
 }
@@ -703,6 +714,7 @@ func (t *txnInFlightTable) resetEmpty(oversized bool) {
 	t.colCount = 0
 	t.colExtra = nil
 	t.colExtraMap = nil
+	t.colSaturated = false
 	t.overflow = nil
 }
 
@@ -725,13 +737,14 @@ func (sl *txnRebaseInFlightSlot) matches(tag uint64, docKey string) bool {
 }
 
 type txnRebaseInFlightTable struct {
-	slots       []txnRebaseInFlightSlot
-	count       int
-	colCache    [4]string
-	colCount    int
-	colExtra    []string
-	colExtraMap map[string]uint16
-	overflow    map[txnKeyID]*txnRebaseInFlightEntry
+	slots        []txnRebaseInFlightSlot
+	count        int
+	colCache     [4]string
+	colCount     int
+	colExtra     []string
+	colExtraMap  map[string]uint16
+	colSaturated bool
+	overflow     map[txnKeyID]*txnRebaseInFlightEntry
 }
 
 func (t *txnRebaseInFlightTable) lookupColID(colName string) uint16 {
@@ -814,10 +827,15 @@ func (t *txnRebaseInFlightTable) internColID(colName string) (uint16, bool) {
 		return uint16(t.colCount), true
 	}
 	if t.colCount >= 0xFFFF {
-		t.compactColIDs()
-		if t.colCount >= 0xFFFF {
+		if t.colSaturated {
 			return 0, false
 		}
+		t.compactColIDs()
+		if t.colCount >= 0xFFFF {
+			t.colSaturated = true
+			return 0, false
+		}
+		t.colSaturated = false
 		if t.colCount < len(t.colCache) {
 			owned := strings.Clone(colName)
 			t.colCache[t.colCount] = owned
@@ -1011,6 +1029,7 @@ func (t *txnRebaseInFlightTable) decOrDeleteHash(h uint64, colName, docKey strin
 				}
 				entry.slot.close()
 				t.count--
+				t.colSaturated = false
 				// Backward-shift deletion preserves probe chains with zero tombstones.
 				hole := pos
 				cur := (hole + 1) & mask
@@ -1063,6 +1082,7 @@ func (t *txnRebaseInFlightTable) resetEmpty() {
 	t.colCount = 0
 	t.colExtra = nil
 	t.colExtraMap = nil
+	t.colSaturated = false
 	t.overflow = nil
 }
 
@@ -1307,16 +1327,22 @@ func (t *txnKeyVerTable) insertOwnedHash(h uint64, colName, ownedDocKey string, 
 }
 
 func (t *txnKeyVerTable) deleteAt(hole uint64) {
+	_ = t.deleteAtCounted(hole)
+}
+
+func (t *txnKeyVerTable) deleteAtCounted(hole uint64) int {
 	mask := uint64(len(t.slots) - 1)
 	t.count--
 	t.colSaturated = false
+	steps := 1
 	cur := (hole + 1) & mask
 	for {
 		csl := &t.slots[cur]
 		if csl.tag == 0 {
 			t.slots[hole] = txnKeyVerSlot{}
-			return
+			return steps
 		}
+		steps++
 		ideal := csl.tag & mask
 		if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
 			t.slots[hole] = *csl
@@ -1384,8 +1410,37 @@ type txnKeyVerShard struct {
 	pruneScannedSeq       uint64
 	pruneScannedSeqAtomic atomic.Uint64
 	pruneEmptyScans       uint8
+	pruneScanStaleInsert  bool
 	pruneScanPos          int
-	_                     [56]byte // cache-line padding to prevent false sharing across shards
+	pruneScanLen          int
+	pruneScanMinSeq       uint64
+	pruneScanMinRem       uint64
+	_                     [32]byte // cache-line padding to prevent false sharing across shards
+}
+
+func (s *txnKeyVerShard) resetPruneSweepLocked() {
+	s.pruneScanPos = 0
+	s.pruneScanLen = 0
+	s.pruneScanMinSeq = 0
+	s.pruneScanMinRem = 0
+	s.pruneScanStaleInsert = false
+}
+
+func (s *txnKeyVerShard) recordInsertedSeqForPruneLocked(ver uint64) {
+	if ver == 0 {
+		return
+	}
+	if s.pruneScanLen != 0 {
+		if ver <= s.pruneScanMinSeq {
+			s.pruneScanStaleInsert = true
+		}
+		if s.pruneScanMinRem == 0 || ver < s.pruneScanMinRem {
+			s.pruneScanMinRem = ver
+		}
+	}
+	if s.pruneScannedSeq != 0 && ver <= s.pruneScannedSeq {
+		s.setPruneScannedSeqLocked(0)
+	}
 }
 
 func (s *txnKeyVerShard) bumpChangeSeqLocked() {
@@ -1412,6 +1467,7 @@ func (s *txnKeyVerShard) setKeyVerLocked(k txnKeyID, ver uint64) {
 		return
 	}
 	s.entryCount = s.keyVersTbl.count
+	s.recordInsertedSeqForPruneLocked(ver)
 }
 
 func (s *txnKeyVerShard) resetEmptyKeyVerBackingLocked() {
@@ -1421,7 +1477,7 @@ func (s *txnKeyVerShard) resetEmptyKeyVerBackingLocked() {
 		s.keySlab = nil
 	}
 	s.keySlabOff = 0
-	s.pruneScanPos = 0
+	s.resetPruneSweepLocked()
 }
 
 func (s *txnKeyVerShard) internDocIDLocked(docID string) string {
@@ -1482,6 +1538,7 @@ type txnCommitShardTable struct {
 	pruneCursor             atomic.Uint32
 	incrementalPruneLocks   atomic.Uint64
 	incrementalPruneEntries atomic.Uint64
+	incrementalPruneProbes  atomic.Uint64
 }
 
 func txnKeyShardIndex(colName, docKey string) int {
@@ -1574,6 +1631,7 @@ func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq u
 	}
 	s.setMinVerLocked(minRemaining)
 	s.setPruneScannedSeqLocked(0)
+	s.resetPruneSweepLocked()
 	s.pruneEmptyScans = 0
 	if deleted > 0 {
 		cs.totalKeyVer.Add(-int64(deleted))
@@ -1583,11 +1641,13 @@ func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq u
 
 // pruneStaleIncremental performs a bounded non-blocking TryLock sweep over up
 // to txnKeyVerIncrementalPruneShards dirty non-held shards (capped at
-// txnKeyVerIncrementalPruneMaxEntries total entries examined per call) when
-// totalKeyVer is above txnKeyVerIncrementalPruneThreshold. Shards whose
-// conservative lower bound minVerAtomic is 0 or > minSeq are skipped lock-free
-// in O(1) without acquiring s.mu. It only deletes entries <= minSeq and never
-// advances any eviction watermark.
+// txnKeyVerIncrementalPruneMaxEntries occupied entries and
+// txnKeyVerIncrementalPruneMaxProbes physical slot probes including empty slots
+// and backward-shift deletion scans) when totalKeyVer is above
+// txnKeyVerIncrementalPruneThreshold. Shards whose conservative lower bound
+// minVerAtomic is 0 or > minSeq are skipped lock-free in O(1) without acquiring
+// s.mu. It only deletes entries <= minSeq, never advances any eviction
+// watermark, and only marks a shard scanned after completing a full slot sweep.
 func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uint64) int {
 	if cs.totalKeyVer.Load() < txnKeyVerIncrementalPruneThreshold {
 		return 0
@@ -1599,8 +1659,9 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 	start := int(cs.pruneCursor.Add(txnKeyVerIncrementalPruneShards)-txnKeyVerIncrementalPruneShards) & (txnKeyVerShards - 1)
 	reclaimed := 0
 	probed := 0
-	budget := txnKeyVerIncrementalPruneMaxEntries
-	for step := 0; step < txnKeyVerShards && probed < txnKeyVerIncrementalPruneShards && budget > 0; step++ {
+	entryBudget := txnKeyVerIncrementalPruneMaxEntries
+	probeBudget := txnKeyVerIncrementalPruneMaxProbes
+	for step := 0; step < txnKeyVerShards && probed < txnKeyVerIncrementalPruneShards && entryBudget > 0 && probeBudget > 0; step++ {
 		idx := (start + step) & (txnKeyVerShards - 1)
 		if dirty&(uint64(1)<<uint(idx)) == 0 {
 			continue
@@ -1608,7 +1669,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 		s := &cs.shards[idx]
 		// Lock-free O(1) skip when empty, when every retained entry has
 		// ver > minSeq (e.g. an old snapshot pins minSeq below all versions),
-		// or when bounded sampling already confirmed no stale entries at minSeq.
+		// or when a completed full sweep already confirmed no stale entries at minSeq.
 		if minV := s.minVerAtomic.Load(); minV == 0 || minSeq < minV || minSeq <= s.pruneScannedSeqAtomic.Load() {
 			continue
 		}
@@ -1620,64 +1681,79 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 		if s.entryCount > 0 && s.minVer != 0 && minSeq >= s.minVer && minSeq > s.pruneScannedSeq {
 			deleted := 0
 			examined := 0
-			var minRemaining uint64
+			probes := 0
 			completed := true
 			slots := s.keyVersTbl.slots
 			if nSlots := len(slots); nSlots > 0 {
-				if s.entryCount <= budget {
-					deleted, minRemaining = s.keyVersTbl.pruneOlderThan(minSeq)
-					examined = s.entryCount
-				} else {
-					pos := s.pruneScanPos
-					if pos < 0 || pos >= nSlots {
-						pos = 0
-					}
-					scannedSlots := 0
-					for scannedSlots < nSlots && examined < budget {
-						sl := &slots[pos]
-						if sl.tag == 0 {
-							pos++
-							if pos == nSlots {
-								pos = 0
-							}
-							scannedSlots++
-							continue
-						}
-						examined++
-						if sl.seq <= minSeq {
-							s.keyVersTbl.deleteAt(uint64(pos))
-							deleted++
-							continue
-						}
+				if s.pruneScanLen != nSlots || s.pruneScanMinSeq == 0 || minSeq < s.pruneScanMinSeq || s.pruneScanPos < 0 || s.pruneScanPos >= nSlots {
+					s.pruneScanPos = 0
+					s.pruneScanLen = nSlots
+					s.pruneScanMinSeq = minSeq
+					s.pruneScanMinRem = 0
+					s.pruneScanStaleInsert = false
+				}
+				sweepMinSeq := s.pruneScanMinSeq
+				pos := s.pruneScanPos
+				for pos < nSlots && examined < entryBudget && probes < probeBudget {
+					sl := &slots[pos]
+					probes++
+					if sl.tag == 0 {
 						pos++
-						if pos == nSlots {
-							pos = 0
-						}
-						scannedSlots++
+						continue
 					}
+					examined++
+					if sl.seq <= sweepMinSeq {
+						if probes >= probeBudget {
+							examined--
+							probes--
+							break
+						}
+						shiftSteps := s.keyVersTbl.deleteAtCounted(uint64(pos))
+						probes += shiftSteps
+						deleted++
+						continue
+					}
+					if s.pruneScanMinRem == 0 || sl.seq < s.pruneScanMinRem {
+						s.pruneScanMinRem = sl.seq
+					}
+					pos++
+				}
+				if pos >= nSlots {
+					completed = true
+				} else {
 					s.pruneScanPos = pos
 					completed = false
 				}
 			}
-			budget -= examined
+			entryBudget -= examined
+			probeBudget -= probes
 			if examined > 0 {
 				cs.incrementalPruneEntries.Add(uint64(examined))
+			}
+			if probes > 0 {
+				cs.incrementalPruneProbes.Add(uint64(probes))
 			}
 			if deleted > 0 {
 				s.entryCount = s.keyVersTbl.count
 			}
 			if completed {
-				s.setMinVerLocked(minRemaining)
-				s.setPruneScannedSeqLocked(0)
+				sweepMinSeq := s.pruneScanMinSeq
+				minRemaining := s.pruneScanMinRem
+				staleInsert := s.pruneScanStaleInsert
+				s.resetPruneSweepLocked()
 				s.pruneEmptyScans = 0
-			} else if deleted > 0 {
-				s.pruneEmptyScans = 0
-			} else {
-				s.pruneEmptyScans++
-				if s.pruneEmptyScans >= 2 {
-					s.setPruneScannedSeqLocked(minSeq)
-					s.pruneEmptyScans = 0
+				if s.entryCount == 0 {
+					s.setMinVerLocked(0)
+					s.setPruneScannedSeqLocked(0)
+				} else if !staleInsert {
+					s.setMinVerLocked(minRemaining)
+					s.setPruneScannedSeqLocked(sweepMinSeq)
+				} else {
+					s.setPruneScannedSeqLocked(0)
 				}
+			} else {
+				// Partial sweeps must not advance pruneEmptyScans or pruneScannedSeq.
+				s.pruneEmptyScans = 0
 			}
 			if deleted > 0 {
 				cs.totalKeyVer.Add(-int64(deleted))
@@ -1759,7 +1835,7 @@ func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, 
 	s.keySlab = nil
 	s.keySlabOff = 0
 	s.peakEntries = 0
-	s.pruneScanPos = 0
+	s.resetPruneSweepLocked()
 	s.setMinVerLocked(0)
 	s.setPruneScannedSeqLocked(0)
 	s.pruneEmptyScans = 0
@@ -1843,7 +1919,7 @@ func (cs *txnCommitShardTable) reset() {
 		s.entryCount = 0
 		s.keySlab = nil
 		s.keySlabOff = 0
-		s.pruneScanPos = 0
+		s.resetPruneSweepLocked()
 		if cleared > 0 {
 			cs.totalKeyVer.Add(-int64(cleared))
 		}
@@ -10083,9 +10159,10 @@ func (tx *Transaction) addRebaseRejected() {
 }
 
 type txnRebaseOutcome struct {
-	doc     []byte
-	oldDoc  []byte
-	changed bool
+	doc         []byte
+	oldDoc      []byte
+	changed     bool
+	countedFast bool
 }
 
 func (tx *Transaction) resolveRebaseAtCommitLocked(st *txnCollectionState, docKey string, liveDoc []byte, liveFound bool, rebaseFn TxnReadCommittedRebaseFunc, keepOldDoc, validateOnly bool) (out txnRebaseOutcome, fastPath bool, err error) {
@@ -12936,6 +13013,7 @@ func (tx *Transaction) recordCommittedKeyInLockedShardHash(
 	if newSeq > 0 && (s.minVer == 0 || newSeq < s.minVer) {
 		s.setMinVerLocked(newSeq)
 	}
+	s.recordInsertedSeqForPruneLocked(newSeq)
 	if s.entryCount > s.peakEntries {
 		s.peakEntries = s.entryCount
 	}
@@ -13258,6 +13336,9 @@ type txnNativeCommitPrep struct {
 	hookMergedIDs        [][]byte
 	hookMergedDocs       [][]byte
 	hookWaveRebase       []nativeWaveRebaseEntry
+	hookWaveWasFast      []bool
+	hookWaveFastFlags    []uint32
+	hookWaveBatchWraps   []txnWaveRebaseBatchWrap
 	hookDirtyRebaseKeys  map[txnKeyID]struct{}
 	hookShardStart       [txnKeyVerShards]int
 	hookShardEnd         [txnKeyVerShards]int
@@ -13294,6 +13375,12 @@ type txnNativeCommitPrep struct {
 	// Pooled commit-time batched live-read scratch (reused across commits).
 	pendingLiveItems []txnPendingLiveReadItem
 	pendingLiveIDs   [][]byte
+}
+
+type txnWaveRebaseBatchWrap struct {
+	orig          *txnRebaseBatchHandle
+	wrap          txnRebaseBatchHandle
+	fastFlagByIdx map[int]*uint32
 }
 
 type txnPendingLiveReadItem struct {
@@ -13354,6 +13441,41 @@ func (p *txnNativeCommitPrep) resetHookState() {
 		} else {
 			clear(p.hookWaveRebase)
 			p.hookWaveRebase = p.hookWaveRebase[:0]
+		}
+	}
+	if p.hookWaveWasFast != nil {
+		if cap(p.hookWaveWasFast) > txnNativeCommitPrepPoolMaxCap {
+			p.hookWaveWasFast = nil
+		} else {
+			clear(p.hookWaveWasFast)
+			p.hookWaveWasFast = p.hookWaveWasFast[:0]
+		}
+	}
+	if p.hookWaveFastFlags != nil {
+		if cap(p.hookWaveFastFlags) > txnNativeCommitPrepPoolMaxCap {
+			p.hookWaveFastFlags = nil
+		} else {
+			clear(p.hookWaveFastFlags)
+			p.hookWaveFastFlags = p.hookWaveFastFlags[:0]
+		}
+	}
+	if p.hookWaveBatchWraps != nil {
+		for i := range p.hookWaveBatchWraps {
+			w := &p.hookWaveBatchWraps[i]
+			w.orig = nil
+			w.wrap = txnRebaseBatchHandle{}
+			if w.fastFlagByIdx != nil {
+				if len(w.fastFlagByIdx) > txnNativeCommitPrepPoolMaxCap {
+					w.fastFlagByIdx = nil
+				} else {
+					clear(w.fastFlagByIdx)
+				}
+			}
+		}
+		if cap(p.hookWaveBatchWraps) > txnNativeCommitPrepPoolMaxCap {
+			p.hookWaveBatchWraps = nil
+		} else {
+			p.hookWaveBatchWraps = p.hookWaveBatchWraps[:0]
 		}
 	}
 	if p.hookDirtyRebaseKeys != nil {
@@ -14622,6 +14744,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				} else {
 					rebasedCount++
 				}
+				out.countedFast = fast
 				if attemptRebaseUpdates == nil {
 					hint := st.rebaseCount()
 					if hint > txnRebaseOutcomeMapPoolMaxLen {
@@ -14681,8 +14804,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					}
 					keepOldDoc := forceKeepOldDoc || m.changeStreamEnabled()
 					out := txnRebaseOutcome{
-						doc:     w.document,
-						changed: !w.noopRebase,
+						doc:         w.document,
+						changed:     !w.noopRebase,
+						countedFast: true,
 					}
 					resolvedFast := w.rebaseInput != nil
 					if resolvedFast && keepOldDoc && (out.changed || !w.readOnlyCallback) {
@@ -14834,17 +14958,114 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					sortedIDs = append(sortedIDs, pendingLiveItems[i].docID)
 				}
 				prep.pendingLiveIDs = sortedIDs
+				var resumeIdx int
 				checkErr = ntx.VisitSortedBatchAndTrackReads(colName, sortedIDs, liveDocBuf[:0], func(idx int, _ []byte, doc []byte, found bool) error {
 					it := &pendingLiveItems[idx]
 					var liveDoc []byte
+					grewLarge := false
 					if found {
 						liveDoc = doc
 						if liveDoc == nil {
 							liveDoc = []byte{}
 						}
+						if cap(doc) > cap(liveDocBuf) {
+							if cap(doc) > maxSortedBatchReusedDstCap {
+								grewLarge = true
+							}
+							liveDocBuf = doc
+						}
 					}
-					return resolveLive(it.docKey, it.isRebase, it.w, it.b, it.rebaseFn, liveDoc)
+					if err := resolveLive(it.docKey, it.isRebase, it.w, it.b, it.rebaseFn, liveDoc); err != nil {
+						return err
+					}
+					if grewLarge && idx+1 < len(pendingLiveItems) {
+						resumeIdx = idx + 1
+						return errTxnLiveDocBufGrew
+					}
+					return nil
 				})
+				if errors.Is(checkErr, errTxnLiveDocBufGrew) {
+					checkErr = nil
+					resumeFastPath := func() bool {
+						ntx.mu.Lock()
+						defer ntx.mu.Unlock()
+						if ntx.core == nil {
+							checkErr = backenddb.ErrClosed
+							return false
+						}
+						if ntx.failure != nil {
+							checkErr = ntx.failure
+							return false
+						}
+						g := ntx.binding(colName)
+						if g == nil {
+							checkErr = backenddb.ErrNativeSemanticUnsupported
+							return false
+						}
+						if g.typed != nil || len(g.rows.rows) > 0 {
+							return true
+						}
+						// VisitSortedBatchAndTrackReads already tracked every
+						// key in sortedIDs upfront on the fast path; resume
+						// directly on g.probe with the enlarged liveDocBuf
+						// without duplicating dependencies.
+						for start := resumeIdx; start < len(pendingLiveItems); {
+							var nextStart int
+							checkErr = g.probe.visitSortedBatchOnChild(sortedIDs[start:], liveDocBuf[:0], nil, true, func(relIdx int, _ []byte, doc []byte, _ DocumentFormat, found bool) error {
+								idx := start + relIdx
+								it := &pendingLiveItems[idx]
+								var liveDoc []byte
+								grewLarge := false
+								if found {
+									liveDoc = doc
+									if liveDoc == nil {
+										liveDoc = []byte{}
+									}
+									if cap(doc) > cap(liveDocBuf) {
+										if cap(doc) > maxSortedBatchReusedDstCap {
+											grewLarge = true
+										}
+										liveDocBuf = doc
+									}
+								}
+								if err := resolveLive(it.docKey, it.isRebase, it.w, it.b, it.rebaseFn, liveDoc); err != nil {
+									return err
+								}
+								if grewLarge && idx+1 < len(pendingLiveItems) {
+									nextStart = idx + 1
+									return errTxnLiveDocBufGrew
+								}
+								return nil
+							})
+							if errors.Is(checkErr, errTxnLiveDocBufGrew) {
+								checkErr = nil
+								start = nextStart
+								continue
+							}
+							break
+						}
+						return false
+					}
+					if resumeFastPath() {
+						for i := resumeIdx; i < len(pendingLiveItems); i++ {
+							it := &pendingLiveItems[i]
+							liveDoc, liveErr := ntx.GetFromInto(colName, it.docID, liveDocBuf[:0])
+							if liveErr != nil {
+								if errors.Is(liveErr, tree.ErrKeyNotFound) {
+									liveDoc = nil
+								} else {
+									checkErr = liveErr
+									break
+								}
+							} else if cap(liveDoc) > cap(liveDocBuf) {
+								liveDocBuf = liveDoc
+							}
+							if checkErr = resolveLive(it.docKey, it.isRebase, it.w, it.b, it.rebaseFn, liveDoc); checkErr != nil {
+								break
+							}
+						}
+					}
+				}
 			}
 		}
 		if len(pendingLiveItems) > 0 {
@@ -14888,6 +15109,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	mergedIDs := prep.hookMergedIDs[:0]
 	mergedDocs := prep.hookMergedDocs[:0]
 	waveRebaseEntries := prep.hookWaveRebase[:0]
+	waveRebaseWasFast := prep.hookWaveWasFast[:0]
 	allowWaveRebasePlan := concurrentNative && swapState == nil && !forceKeepOldDoc && !m.changeStreamEnabled() && !validateOnly && prep.hookRebaseShardMask != 0
 	for i := range prep.batches {
 		b := &prep.batches[i]
@@ -14960,6 +15182,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 								batchIdx:    rw.rebaseBatchIdx,
 								readOnly:    rw.readOnlyCallback,
 							})
+							waveRebaseWasFast = append(waveRebaseWasFast, out.countedFast)
 						}
 					}
 				}
@@ -14971,6 +15194,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				prep.hookMergedIDs = mergedIDs
 				prep.hookMergedDocs = mergedDocs
 				prep.hookWaveRebase = waveRebaseEntries
+				prep.hookWaveWasFast = waveRebaseWasFast
 				replaceIDs = mergedIDs[mergedStart:]
 				replaceDocs = mergedDocs[mergedStart:]
 			}
@@ -15166,11 +15390,182 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		*projected = nil
 		observeProjection = &projectedRefusal
 	}
+	var waveFastFlags []uint32
+	var waveBatchWrapCount int
 	if len(waveRebaseEntries) > 0 && !csCaptured && !forceKeepOldDoc {
+		hasFastWave := false
+		for i := range waveRebaseWasFast {
+			if waveRebaseWasFast[i] {
+				hasFastWave = true
+				break
+			}
+		}
+		if hasFastWave {
+			n := len(waveRebaseEntries)
+			if cap(prep.hookWaveFastFlags) < n {
+				waveFastFlags = make([]uint32, n)
+			} else {
+				waveFastFlags = prep.hookWaveFastFlags[:n]
+				clear(waveFastFlags)
+			}
+			prep.hookWaveFastFlags = waveFastFlags
+
+			// Count distinct batch handles with at least one fast-path wave entry
+			// up front so prep.hookWaveBatchWraps never reallocates after taking
+			// &wrap.wrap pointers. Use a map when there are multiple candidates so
+			// grouping stays O(N).
+			wraps := prep.hookWaveBatchWraps[:0]
+			var wrapIdxByOrig map[*txnRebaseBatchHandle]int
+			distinctBatches := 0
+			var firstBatch *txnRebaseBatchHandle
+			for i := range waveRebaseEntries {
+				if !waveRebaseWasFast[i] || waveRebaseEntries[i].rebaseFn != nil || waveRebaseEntries[i].batch == nil {
+					continue
+				}
+				orig := waveRebaseEntries[i].batch
+				if distinctBatches == 0 {
+					firstBatch = orig
+					distinctBatches = 1
+					continue
+				}
+				if orig == firstBatch {
+					continue
+				}
+				if wrapIdxByOrig == nil {
+					wrapIdxByOrig = make(map[*txnRebaseBatchHandle]int, 4)
+					wrapIdxByOrig[firstBatch] = -1
+				}
+				if _, seen := wrapIdxByOrig[orig]; !seen {
+					wrapIdxByOrig[orig] = -1
+					distinctBatches++
+				}
+			}
+			if distinctBatches > 0 {
+				if cap(wraps) < distinctBatches {
+					wraps = make([]txnWaveRebaseBatchWrap, distinctBatches)
+				} else {
+					wraps = wraps[:distinctBatches]
+				}
+				prep.hookWaveBatchWraps = wraps
+				nextWrap := 0
+				for i := range waveRebaseEntries {
+					if !waveRebaseWasFast[i] {
+						continue
+					}
+					e := &waveRebaseEntries[i]
+					flagPtr := &waveFastFlags[i]
+					if e.rebaseFn != nil {
+						origFn := e.rebaseFn
+						e.rebaseFn = func(liveDoc []byte) ([]byte, bool, error) {
+							newDoc, changed, rErr := origFn(liveDoc)
+							if rErr == nil && changed && len(newDoc) > 0 {
+								atomic.StoreUint32(flagPtr, 1)
+							}
+							return newDoc, changed, rErr
+						}
+						continue
+					}
+					if e.batch == nil {
+						continue
+					}
+					orig := e.batch
+					wi := -1
+					if wrapIdxByOrig != nil {
+						wi = wrapIdxByOrig[orig]
+					} else if nextWrap > 0 && wraps[0].orig == orig {
+						wi = 0
+					}
+					if wi < 0 {
+						wi = nextWrap
+						nextWrap++
+						if wrapIdxByOrig != nil {
+							wrapIdxByOrig[orig] = wi
+						}
+						w := &wraps[wi]
+						w.orig = orig
+						w.wrap = *orig
+						if w.fastFlagByIdx == nil {
+							w.fastFlagByIdx = make(map[int]*uint32, 4)
+						} else {
+							clear(w.fastFlagByIdx)
+						}
+						flagMap := w.fastFlagByIdx
+						if orig.commitFn != nil {
+							origCommit := orig.commitFn
+							w.wrap.commitFn = func(idx int, docBytes []byte) ([]byte, bool, error) {
+								newDoc, changed, rErr := origCommit(idx, docBytes)
+								if rErr == nil && changed && len(newDoc) > 0 {
+									if fp := flagMap[idx]; fp != nil {
+										atomic.StoreUint32(fp, 1)
+									}
+								}
+								return newDoc, changed, rErr
+							}
+						}
+						if orig.concurrentCommitFn != nil {
+							origConc := orig.concurrentCommitFn
+							w.wrap.concurrentCommitFn = func(idx int, current []byte) ([]byte, bool, bool, error) {
+								newDoc, changed, handled, rErr := origConc(idx, current)
+								if rErr == nil && handled && changed && len(newDoc) > 0 {
+									if fp := flagMap[idx]; fp != nil {
+										atomic.StoreUint32(fp, 1)
+									}
+								}
+								return newDoc, changed, handled, rErr
+							}
+						}
+						if orig.concurrentCommitIntoFn != nil {
+							origConcInto := orig.concurrentCommitIntoFn
+							w.wrap.concurrentCommitIntoFn = func(idx int, current, dst []byte) ([]byte, bool, bool, error) {
+								newDoc, changed, handled, rErr := origConcInto(idx, current, dst)
+								if rErr == nil && handled && changed && len(newDoc) > 0 {
+									if fp := flagMap[idx]; fp != nil {
+										atomic.StoreUint32(fp, 1)
+									}
+								}
+								return newDoc, changed, handled, rErr
+							}
+						}
+					}
+					wraps[wi].fastFlagByIdx[int(e.batchIdx)] = flagPtr
+					e.batch = &wraps[wi].wrap
+				}
+				waveBatchWrapCount = nextWrap
+			} else {
+				for i := range waveRebaseEntries {
+					if !waveRebaseWasFast[i] || waveRebaseEntries[i].rebaseFn == nil {
+						continue
+					}
+					e := &waveRebaseEntries[i]
+					flagPtr := &waveFastFlags[i]
+					origFn := e.rebaseFn
+					e.rebaseFn = func(liveDoc []byte) ([]byte, bool, error) {
+						newDoc, changed, rErr := origFn(liveDoc)
+						if rErr == nil && changed && len(newDoc) > 0 {
+							atomic.StoreUint32(flagPtr, 1)
+						}
+						return newDoc, changed, rErr
+					}
+				}
+			}
+		}
 		ntx.waveRebaseEntries = waveRebaseEntries
 	}
 	err = ntx.commitNativePlanObserved(false, nil, false, nil, nil, nil, observeProjection)
 	ntx.waveRebaseEntries = nil
+	if waveBatchWrapCount > 0 {
+		for i := 0; i < waveBatchWrapCount; i++ {
+			w := &prep.hookWaveBatchWraps[i]
+			if w.orig != nil {
+				if w.wrap.needsCleanup {
+					w.orig.needsCleanup = true
+				}
+				if w.wrap.needsRelease {
+					w.orig.needsRelease = true
+				}
+			}
+		}
+	}
 	if len(waveRebaseEntries) > 0 {
 		// Release any rebaseBatch per-attempt scratch marked inside
 		// RebaseWavePoint even when Step 3 took the rebasedCount == 0 fast path.
@@ -15266,7 +15661,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
 	if mustRecord {
-		if wb := uint64(ntx.CommittedWaveRebasedCount()); wb > 0 && fastPathCount > 0 {
+		if len(waveFastFlags) > 0 && fastPathCount > 0 {
+			var wb uint64
+			for i := range waveFastFlags {
+				if atomic.LoadUint32(&waveFastFlags[i]) != 0 {
+					wb++
+				}
+			}
 			if wb > fastPathCount {
 				wb = fastPathCount
 			}

@@ -257,8 +257,28 @@ func TestW39_BatchedDirtyLiveRebaseSortedAndUnsorted(t *testing.T) {
 			if err := tx2.Commit(ctx); err != nil {
 				t.Fatalf("tx2.Commit: %v", err)
 			}
+			// Disjoint non-transactional write invalidates the clean token so
+			// unchanged empty k-005 and ordinary insert k-017 must enter
+			// pendingLiveItems and reach VisitSortedBatchAndTrackReads.
+			if ok, err := col.Replace([]byte("k-039"), []byte(fmt.Sprintf(`{"v":%d}`, 39+baseOffset))); err != nil || !ok {
+				t.Fatalf("disjoint col.Replace(k-039): ok=%v err=%v", ok, err)
+			}
+			rebaseBefore := mgr.ReadCommittedRebaseStats()
+			performedBefore := txnCommitLiveReadsPerformed.Load()
+			skippedBefore := txnCommitLiveReadsSkipped.Load()
 			if err := tx1.Commit(ctx); err != nil {
 				t.Fatalf("tx1.Commit: %v", err)
+			}
+			performed := txnCommitLiveReadsPerformed.Load() - performedBefore
+			skipped := txnCommitLiveReadsSkipped.Load() - skippedBefore
+			if performed != 32 || skipped != 0 {
+				t.Fatalf("expected all 32 keys (incl. k-005 empty and k-017 missing) in batched live read: performed=%d skipped=%d", performed, skipped)
+			}
+			rebaseAfter := mgr.ReadCommittedRebaseStats()
+			gotFast := rebaseAfter.FastPathUnchanged - rebaseBefore.FastPathUnchanged
+			gotRebased := rebaseAfter.RebasedAtCommit - rebaseBefore.RebasedAtCommit
+			if gotFast != 1 || gotRebased != 30 {
+				t.Fatalf("expected FastPathUnchanged=1 (k-005 empty non-nil) RebasedAtCommit=30, got fast=%d rebased=%d", gotFast, gotRebased)
 			}
 			// Verify final values after batched dirty live-rebase validation.
 			for i := 0; i < 32; i++ {

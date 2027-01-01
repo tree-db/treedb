@@ -176,11 +176,12 @@ func TestRadixW12_LargeBudgetSpillTriggerAndSpilledNumericL2SubSplit(t *testing.
 		t.Fatalf("512MiB spillTrigger=%d want %d", sMed.spillTrigger, 256<<20)
 	}
 
-	// 2) Large budgets (>= 1 GiB) reserve max(maxMem/8, 2*256MiB) so 4 GiB
-	// keeps 3.5 GiB in memory before spilling instead of spilling at 2 GiB.
+	// 2) Large budgets (>= 1 GiB) reserve max(maxMem/4, 2*256MiB) so 4 GiB
+	// keeps 3.0 GiB (75%) in memory before spilling, leaving 1 GiB headroom for
+	// worker staging, Phase-2 tables, and GC overshoot.
 	s4G := newRadixSpillStore(1024, 4<<30, "")
 	defer s4G.Close()
-	want4G := int64(4<<30) - int64(512<<20)
+	want4G := int64(4<<30) - int64(1<<30)
 	if s4G.spillTrigger != want4G {
 		t.Fatalf("4GiB spillTrigger=%d want %d", s4G.spillTrigger, want4G)
 	}

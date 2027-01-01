@@ -81,6 +81,15 @@ const (
 	groupEntrySize  = int64(unsafe.Sizeof(groupEntry{}))
 	aggStateSize    = int64(unsafe.Sizeof(aggState{}))
 	aggExtraSize    = int64(unsafe.Sizeof(aggExtra{}))
+
+	// distinctElemHashInitBytes conservatively accounts for make(map[uint64][]int, 8)
+	// header, directory, and initial 8-slot group/bucket.
+	distinctElemHashInitBytes int64 = 384
+	// distinctElemHashEntryBytes accounts for one uint64 -> []int map slot
+	// (8B key + 24B slice header = 32B), Go map load-factor / doubling overhead,
+	// SwissTable ctrl metadata, and the separate heap backing for []int{newIdx}.
+	distinctElemHashEntryBytes int64 = 128
+	distinctElemIdxSlotBytes   int64 = int64(unsafe.Sizeof(int(0)))
 )
 
 // arenaGroupTable is a worker-local, open-addressed hash table backed by
@@ -376,8 +385,12 @@ func (t *arenaGroupTable) grow() error {
 // (or still tiny compared to additionalEntries), and whenever growing slices we
 // always grow geometrically (at least 2x existing cap) to preserve O(N) work.
 func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
+	_ = t.reserveForMergeChecked(additionalEntries)
+}
+
+func (t *arenaGroupTable) reserveForMergeChecked(additionalEntries int) error {
 	if t.keyCount == 0 || additionalEntries <= 0 {
-		return
+		return nil
 	}
 	curEntries := len(t.entries)
 	var targetEntries int
@@ -390,7 +403,7 @@ func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
 	} else {
 		// Table is already warm; let insertNewGroupAt / grow() expand on demand
 		// only if genuinely new keys push len(t.entries) past capacity.
-		return
+		return nil
 	}
 
 	newCap := len(t.buckets)
@@ -401,9 +414,8 @@ func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
 		newCap *= 2
 	}
 	if newCap > len(t.buckets) {
-		newBucketBytes := int64(newCap) * groupBucketSize
-		if t.checkMemory(newBucketBytes) == nil {
-			_ = t.growTo(newCap)
+		if err := t.growTo(newCap); err != nil {
+			return err
 		}
 	}
 	if cap(t.entries) < targetEntries {
@@ -411,22 +423,36 @@ func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
 		if dbl := cap(t.entries) * 2; dbl > newEntriesCap {
 			newEntriesCap = dbl
 		}
-		estDelta := int64(newEntriesCap-cap(t.entries)) * groupEntrySize
 		numAggs := len(t.aggSpecs)
-		newAggsCap := newEntriesCap * numAggs
-		if numAggs > 0 && cap(t.aggs) < newAggsCap {
-			estDelta += int64(newAggsCap-cap(t.aggs)) * aggStateSize
-		}
-		if t.checkMemory(estDelta) == nil {
-			newEntries := make([]groupEntry, len(t.entries), newEntriesCap)
-			copy(newEntries, t.entries)
-			t.entries = newEntries
-			if numAggs > 0 && cap(t.aggs) < newAggsCap {
-				newAggs := make([]aggState, len(t.aggs), newAggsCap)
-				copy(newAggs, t.aggs)
-				t.aggs = newAggs
+		computeDelta := func(entriesCap int) (aggsCap int, delta int64) {
+			delta = int64(entriesCap-cap(t.entries)) * groupEntrySize
+			aggsCap = entriesCap * numAggs
+			if numAggs > 0 && cap(t.aggs) < aggsCap {
+				delta += int64(aggsCap-cap(t.aggs)) * aggStateSize
 			}
-			_ = t.commitMemory()
+			return aggsCap, delta
+		}
+		newAggsCap, estDelta := computeDelta(newEntriesCap)
+		if err := t.checkMemory(estDelta); err != nil {
+			if newEntriesCap == targetEntries {
+				return err
+			}
+			newEntriesCap = targetEntries
+			newAggsCap, estDelta = computeDelta(newEntriesCap)
+			if err := t.checkMemory(estDelta); err != nil {
+				return err
+			}
+		}
+		newEntries := make([]groupEntry, len(t.entries), newEntriesCap)
+		copy(newEntries, t.entries)
+		t.entries = newEntries
+		if numAggs > 0 && cap(t.aggs) < newAggsCap {
+			newAggs := make([]aggState, len(t.aggs), newAggsCap)
+			copy(newAggs, t.aggs)
+			t.aggs = newAggs
+		}
+		if err := t.commitMemory(); err != nil {
+			return err
 		}
 	}
 	if extraPerGroup := t.extraAggsPerGroup(); extraPerGroup > 0 {
@@ -437,14 +463,25 @@ func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
 				newExtrasCap = dbl
 			}
 			extraDelta := int64(newExtrasCap-cap(t.aggExtras)) * aggExtraSize
-			if t.checkMemory(extraDelta) == nil {
-				newExtras := make([]aggExtra, len(t.aggExtras), newExtrasCap)
-				copy(newExtras, t.aggExtras)
-				t.aggExtras = newExtras
-				_ = t.commitMemory()
+			if err := t.checkMemory(extraDelta); err != nil {
+				if newExtrasCap == targetExtras {
+					return err
+				}
+				newExtrasCap = targetExtras
+				extraDelta = int64(newExtrasCap-cap(t.aggExtras)) * aggExtraSize
+				if err := t.checkMemory(extraDelta); err != nil {
+					return err
+				}
+			}
+			newExtras := make([]aggExtra, len(t.aggExtras), newExtrasCap)
+			copy(newExtras, t.aggExtras)
+			t.aggExtras = newExtras
+			if err := t.commitMemory(); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 func (t *arenaGroupTable) keysEqual(a, b []Value) bool {
@@ -1057,30 +1094,100 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		}
 		h := HashValue(v)
 		if ex.elemHash == nil {
+			if err := t.checkMemory(distinctElemHashInitBytes); err != nil {
+				return err
+			}
 			ex.elemHash = make(map[uint64][]int, 8)
-			t.extraBytes += 256
+			t.extraBytes += distinctElemHashInitBytes
+			if err := t.commitMemory(); err != nil {
+				return err
+			}
 		}
-		if idxs, ok := ex.elemHash[h]; ok {
-			for _, idx := range idxs {
+		existingIdxs, hasHash := ex.elemHash[h]
+		if hasHash {
+			for _, idx := range existingIdxs {
 				if ValuesEqualForGroup(ex.elems[idx], v, t.semantics) {
 					return nil
 				}
 			}
 		}
-		delta := ValueApproxBytes(v) + 32
-		if err := t.checkMemory(delta); err != nil {
-			return err
+		payloadDelta := ValueApproxBytes(v) - valueElemSize
+		if payloadDelta < 0 {
+			payloadDelta = 0
+		}
+		oldElemsCap := cap(ex.elems)
+		newElemsCap := oldElemsCap
+		var elemsGrowEst int64
+		needElemsGrow := len(ex.elems) == oldElemsCap
+		if needElemsGrow {
+			if oldElemsCap == 0 {
+				newElemsCap = 1
+			} else if oldElemsCap < 1024 {
+				newElemsCap = oldElemsCap * 2
+			} else {
+				growElems := oldElemsCap / 4
+				if growElems < 1 {
+					growElems = 1
+				}
+				newElemsCap = oldElemsCap + growElems
+			}
+			elemsGrowEst = int64(newElemsCap-oldElemsCap) * valueElemSize
+		}
+		oldIdxCap := cap(existingIdxs)
+		mapDelta := distinctElemHashEntryBytes
+		if hasHash {
+			if oldIdxCap > 0 && len(existingIdxs) == oldIdxCap {
+				mapDelta = int64(oldIdxCap) * distinctElemIdxSlotBytes
+			} else {
+				mapDelta = 0
+			}
+		}
+		if err := t.checkMemory(payloadDelta + elemsGrowEst + mapDelta); err != nil {
+			if !needElemsGrow || newElemsCap <= oldElemsCap+1 {
+				return err
+			}
+			// Preferred geometric growth didn't fit; retry with the largest
+			// capacity that still admits the next element (down to oldElemsCap+1).
+			minCap := oldElemsCap + 1
+			if avail := t.remainingMemoryBudget() - payloadDelta - mapDelta; avail >= valueElemSize {
+				fitCap := oldElemsCap + int(avail/valueElemSize)
+				if fitCap < minCap {
+					fitCap = minCap
+				}
+				if fitCap < newElemsCap {
+					newElemsCap = fitCap
+				} else {
+					newElemsCap = minCap
+				}
+			} else {
+				newElemsCap = minCap
+			}
+			elemsGrowEst = int64(newElemsCap-oldElemsCap) * valueElemSize
+			if err := t.checkMemory(payloadDelta + elemsGrowEst + mapDelta); err != nil {
+				return err
+			}
 		}
 		cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 		if err != nil {
 			return err
 		}
 		newIdx := len(ex.elems)
+		if needElemsGrow {
+			grown := make([]Value, len(ex.elems), newElemsCap)
+			copy(grown, ex.elems)
+			ex.elems = grown
+			t.extraBytes += int64(newElemsCap-oldElemsCap) * valueElemSize
+		}
 		ex.elems = append(ex.elems, cv)
-		ex.elemHash[h] = append(ex.elemHash[h], newIdx)
+		newIdxs := append(existingIdxs, newIdx)
+		ex.elemHash[h] = newIdxs
+		if !hasHash {
+			t.extraBytes += distinctElemHashEntryBytes
+		} else if newIdxCap := cap(newIdxs); newIdxCap > oldIdxCap {
+			t.extraBytes += int64(newIdxCap-oldIdxCap) * distinctElemIdxSlotBytes
+		}
 		st.count++
-		t.extraBytes += valueElemSize + 32
-		return nil
+		return t.commitMemory()
 	}
 	return nil
 }

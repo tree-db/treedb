@@ -2,6 +2,7 @@ package collections
 
 import (
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"unsafe"
@@ -183,4 +184,233 @@ func TestW38_3_ConcurrentShardKeyVerRace(t *testing.T) {
 	}
 	shard.resetEmptyKeyVerBackingLocked()
 	shard.mu.Unlock()
+}
+
+func Test2422_ColSaturatedCachedAndReset(t *testing.T) {
+	var tbl txnKeyVerTable
+	for i := 0; i < 0xFFFF; i++ {
+		col := fmt.Sprintf("sat_%d", i)
+		if !tbl.insertOwnedHash(0, col, "k", uint64(i+1)) {
+			t.Fatalf("insert %s failed before saturation", col)
+		}
+	}
+	if tbl.colSaturated {
+		t.Fatal("colSaturated must be false before overflow insert")
+	}
+	if id, ok := tbl.internColID("overflow_1"); ok || id != 0 {
+		t.Fatalf("expected saturation reject, got id=%d ok=%v", id, ok)
+	}
+	if !tbl.colSaturated {
+		t.Fatal("expected colSaturated=true after failed compactColIDs")
+	}
+	mapPtr := reflect.ValueOf(tbl.colExtraMap).Pointer()
+	if id, ok := tbl.internColID("overflow_2"); ok || id != 0 {
+		t.Fatalf("expected cached saturation reject, got id=%d ok=%v", id, ok)
+	}
+	if reflect.ValueOf(tbl.colExtraMap).Pointer() != mapPtr {
+		t.Fatal("compactColIDs rebuilt colExtraMap while colSaturated=true")
+	}
+
+	// Deleting any occupied slot clears colSaturated so freed IDs are reclaimed.
+	for i := range tbl.slots {
+		if tbl.slots[i].tag != 0 {
+			tbl.deleteAt(uint64(i))
+			break
+		}
+	}
+	if tbl.colSaturated {
+		t.Fatal("deleteAt did not clear colSaturated")
+	}
+	if id, ok := tbl.internColID("reclaimed_after_del"); !ok || id == 0 {
+		t.Fatalf("expected reclaim after deleteAt, got id=%d ok=%v", id, ok)
+	}
+
+	// reset() also clears colSaturated.
+	tbl.colSaturated = true
+	tbl.reset(false)
+	if tbl.colSaturated {
+		t.Fatal("reset(false) did not clear colSaturated")
+	}
+}
+
+func Test2422_RecordEvictedSeqOnInsertOwnedHashFalse(t *testing.T) {
+	var cs txnCommitShardTable
+	const shardIdx = 0
+	s := &cs.shards[shardIdx]
+	s.mu.Lock()
+	for i := 0; i < 0xFFFF; i++ {
+		col := fmt.Sprintf("ev_%d", i)
+		if !s.keyVersTbl.insertOwnedHash(0, col, "k", uint64(i+1)) {
+			s.mu.Unlock()
+			t.Fatalf("fill %s failed", col)
+		}
+	}
+	s.entryCount = s.keyVersTbl.count
+	s.pruneAt = 1 << 30
+	cs.totalKeyVer.Store(int64(s.entryCount))
+	var tx Transaction
+	var minSeq uint64
+	var crossScanned uint64
+	const newSeq = uint64(999999)
+	tx.recordCommittedKeyInLockedShardHash(&cs, s, shardIdx, uint64(1)<<shardIdx, 0, "overflow_new_col", "doc", newSeq, &minSeq, &crossScanned, nil)
+	sEvicted := s.evictedSeq
+	s.mu.Unlock()
+
+	if sEvicted < newSeq {
+		t.Fatalf("s.evictedSeq=%d want >= %d", sEvicted, newSeq)
+	}
+	if got := cs.evictedSeqMax.Load(); got < newSeq {
+		t.Fatalf("cs.evictedSeqMax=%d want >= %d", got, newSeq)
+	}
+	if got := cs.totalKeyVer.Load(); got != 0xFFFF {
+		t.Fatalf("totalKeyVer=%d want %d (failed insert must release reserved slot)", got, 0xFFFF)
+	}
+}
+
+func Test2422_PruneStaleIncrementalPartialSweepAndProbeBudget(t *testing.T) {
+	t.Run("partial_scan_never_bumps_pruneEmptyScans_or_hides_tail_stale", func(t *testing.T) {
+		var cs txnCommitShardTable
+		s := &cs.shards[0]
+		s.mu.Lock()
+		const nEntries = 1000
+		for i := 0; i < nEntries; i++ {
+			s.setKeyVerLocked(txnKeyID{collection: "c", docID: fmt.Sprintf("k-%04d", i)}, 500)
+		}
+		// Place a stale entry (seq=10) near the end of the slot slice.
+		nSlots := len(s.keyVersTbl.slots)
+		placedStale := false
+		for i := nSlots - 1; i >= nSlots*3/4; i-- {
+			if s.keyVersTbl.slots[i].tag != 0 {
+				s.keyVersTbl.slots[i].seq = 10
+				placedStale = true
+				break
+			}
+		}
+		if !placedStale {
+			s.mu.Unlock()
+			t.Fatal("failed to place stale entry in tail quarter of slots")
+		}
+		s.setMinVerLocked(10)
+		s.mu.Unlock()
+		cs.dirtyMask.Store(1)
+		cs.totalKeyVer.Store(txnKeyVerIncrementalPruneThreshold + nEntries)
+
+		// First two calls must be partial and must NOT bump pruneEmptyScans or
+		// mark pruneScannedSeq while tail slots remain unvisited.
+		for call := 0; call < 2; call++ {
+			freed := cs.pruneStaleIncremental(0, 20)
+			s.mu.Lock()
+			emptyScans := s.pruneEmptyScans
+			scannedSeq := s.pruneScannedSeq
+			scanPos := s.pruneScanPos
+			s.mu.Unlock()
+			if freed != 0 {
+				t.Fatalf("call %d unexpectedly freed %d before reaching tail", call, freed)
+			}
+			if emptyScans != 0 {
+				t.Fatalf("call %d bumped pruneEmptyScans=%d on partial scan", call, emptyScans)
+			}
+			if scannedSeq != 0 {
+				t.Fatalf("call %d set pruneScannedSeq=%d on partial scan (pos=%d/%d)", call, scannedSeq, scanPos, nSlots)
+			}
+		}
+
+		// Continuing bounded sweeps must eventually reach the tail and delete the stale entry.
+		totalFreed := 0
+		for call := 0; call < 32 && s.minVerAtomic.Load() <= 20; call++ {
+			totalFreed += cs.pruneStaleIncremental(0, 20)
+		}
+		if totalFreed != 1 {
+			t.Fatalf("totalFreed=%d want 1 (tail stale entry must not be hidden)", totalFreed)
+		}
+		if got := s.minVerAtomic.Load(); got != 500 {
+			t.Fatalf("minVerAtomic=%d want 500 after full sweep", got)
+		}
+	})
+
+	t.Run("sparse_large_table_bounded_physical_probes", func(t *testing.T) {
+		var cs txnCommitShardTable
+		s := &cs.shards[0]
+		s.mu.Lock()
+		// Retain a large 16384-slot backing with only 5 live entries.
+		s.keyVersTbl.slots = make([]txnKeyVerSlot, 16384)
+		for i := 0; i < 5; i++ {
+			s.setKeyVerLocked(txnKeyID{collection: "sp", docID: fmt.Sprintf("k%d", i)}, 500)
+		}
+		s.setMinVerLocked(500)
+		s.mu.Unlock()
+		cs.dirtyMask.Store(1)
+		cs.totalKeyVer.Store(txnKeyVerIncrementalPruneThreshold + 5)
+
+		cs.incrementalPruneProbes.Store(0)
+		freed := cs.pruneStaleIncremental(0, 600)
+		probes := cs.incrementalPruneProbes.Load()
+		if freed != 0 {
+			t.Fatalf("freed=%d want 0", freed)
+		}
+		if probes == 0 || probes > txnKeyVerIncrementalPruneMaxProbes {
+			t.Fatalf("probes=%d want in [1, %d] on sparse 16384-slot shard", probes, txnKeyVerIncrementalPruneMaxProbes)
+		}
+		s.mu.Lock()
+		pos := s.pruneScanPos
+		scannedSeq := s.pruneScannedSeq
+		emptyScans := s.pruneEmptyScans
+		s.mu.Unlock()
+		if pos <= 0 || pos >= 16384 {
+			t.Fatalf("pruneScanPos=%d want strictly inside (0, 16384)", pos)
+		}
+		if scannedSeq != 0 || emptyScans != 0 {
+			t.Fatalf("partial sparse sweep marked scanned: scannedSeq=%d emptyScans=%d", scannedSeq, emptyScans)
+		}
+	})
+
+	t.Run("deleteAt_cluster_work_charged_to_probe_budget", func(t *testing.T) {
+		var cs txnCommitShardTable
+		s := &cs.shards[0]
+		s.mu.Lock()
+		const forcedHash = uint64(0x1234)
+		// Build a 120-entry contiguous collision cluster where every entry is stale.
+		for i := 0; i < 120; i++ {
+			if !s.keyVersTbl.insertOwnedHash(forcedHash, "cl", fmt.Sprintf("d%03d", i), 5) {
+				s.mu.Unlock()
+				t.Fatal("insert collision entry failed")
+			}
+		}
+		s.entryCount = s.keyVersTbl.count
+		s.setMinVerLocked(5)
+		s.mu.Unlock()
+		cs.dirtyMask.Store(1)
+		cs.totalKeyVer.Store(txnKeyVerIncrementalPruneThreshold + 120)
+
+		cs.incrementalPruneProbes.Store(0)
+		freed := cs.pruneStaleIncremental(0, 10)
+		probes := cs.incrementalPruneProbes.Load()
+		if freed == 0 || freed >= 120 {
+			t.Fatalf("expected deleteAt cluster probe budget to stop mid-cluster: freed=%d probes=%d", freed, probes)
+		}
+		if probes < txnKeyVerIncrementalPruneMaxProbes {
+			t.Fatalf("expected probes=%d >= budget=%d when stopped mid-cluster", probes, txnKeyVerIncrementalPruneMaxProbes)
+		}
+		// Subsequent calls finish draining the cluster cleanly.
+		for call := 0; call < 32 && freed < 120; call++ {
+			freed += cs.pruneStaleIncremental(0, 10)
+		}
+		if freed != 120 {
+			t.Fatalf("total freed=%d want 120", freed)
+		}
+	})
+
+	t.Run("empty_backing_trigger_aligned", func(t *testing.T) {
+		var s txnKeyVerShard
+		s.keyVersTbl.slots = make([]txnKeyVerSlot, txnKeyVerShardMaxEntries*8)
+		s.resetEmptyKeyVerBackingLocked()
+		if len(s.keyVersTbl.slots) != txnKeyVerShardMaxEntries*8 {
+			t.Fatalf("expected backing at exact limit retained, got %d", len(s.keyVersTbl.slots))
+		}
+		s.keyVersTbl.slots = make([]txnKeyVerSlot, txnKeyVerShardMaxEntries*8*2)
+		s.resetEmptyKeyVerBackingLocked()
+		if s.keyVersTbl.slots != nil {
+			t.Fatalf("expected backing above txnKeyVerShardMaxEntries*8 dropped, got %d", len(s.keyVersTbl.slots))
+		}
+	})
 }

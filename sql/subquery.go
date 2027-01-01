@@ -1153,11 +1153,6 @@ func (t *memTable) resolveIdentPartsExact(id *IdentExpr) (int, []string, bool) {
 				return docSlot, nil, true
 			}
 		}
-		if name != "_id" && name != "_doc" {
-			if docSlot, ok := t.resolveSyntheticDocSlot(""); ok {
-				return docSlot, []string{name}, true
-			}
-		}
 		return -1, nil, false
 	}
 	if len(t.qualIndex) > 0 {
@@ -4630,16 +4625,17 @@ func metaOmitsPrimaryKeyIndex(meta collections.CollectionMeta) bool {
 }
 
 type memTableProjection struct {
-	allCols       bool
-	needID        bool
-	needDoc       bool
-	strictCols    map[string]bool // definitively attributed to this table (aliasable unqualified GROUP BY/HAVING/ORDER BY refs)
-	whereCols     map[string]bool // non-aliasable refs (WHERE, SELECT exprs, qualified refs, JOIN/UNNEST/LIMIT/OFFSET)
-	unqualCols    map[string]bool // possibly belonging to another table in a JOIN / subquery
-	selectAliases map[string]bool // SELECT output aliases (exempt non-WHERE refs from triggering needDoc)
-	where         Expr            // optional single-table WHERE pushdown filter
-	partWhere     Expr            // optional partition-pruning filter (base table only)
-	emptyResult   bool            // true when INNER JOIN against empty/all-NULL small CTE proves 0 rows
+	allCols        bool
+	needID         bool
+	needDoc        bool
+	strictCols     map[string]bool // definitively attributed to this table (aliasable unqualified GROUP BY/HAVING/ORDER BY refs)
+	whereCols      map[string]bool // non-aliasable refs (WHERE, SELECT exprs, qualified refs, JOIN/UNNEST/LIMIT/OFFSET)
+	unqualCols     map[string]bool // possibly belonging to another table in a JOIN / subquery
+	selectAliases  map[string]bool // SELECT output aliases (exempt non-WHERE refs from triggering needDoc)
+	where          Expr            // optional single-table WHERE pushdown filter
+	partWhere      Expr            // optional partition-pruning filter (base table only)
+	emptyResult    bool            // true when INNER JOIN against empty/all-NULL small CTE proves 0 rows
+	hasOtherSource bool            // true when stmt includes JOIN / ExtraJoins
 }
 
 func exprMentionsUnnestAlias(e Expr, unnestAlias, primaryAlias, tableName string) bool {
@@ -5070,6 +5066,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 	}
 
 	hasOtherSource := stmt.Join != nil || len(stmt.ExtraJoins) > 0
+	proj.hasOtherSource = hasOtherSource
 	otherColsAllKnown := false
 	var otherKnownCols map[string]bool
 	if hasOtherSource {
@@ -6000,6 +5997,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 		}
 
 		var selectedCols []string
+		var extraDocCols []string
 		if allCols {
 			selectedCols = schemaColNames
 		} else {
@@ -6009,13 +6007,34 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 					selectedCols = append(selectedCols, cn)
 				}
 			}
-			if len(selectedCols) == 0 && !includeID && !includeDoc {
+			// Only project hidden undeclared JSON fallback slots on single-table scans
+			// so they can never shadow another input's unqualified column in a JOIN.
+			if !proj.hasOtherSource && needDoc && !metaOmitsPrimaryKeyIndex(meta) && meta.Options.RowSchema == nil {
+				seenExtra := make(map[string]bool)
+				addExtra := func(cn string) {
+					if schemaColSet[cn] || seenExtra[cn] || cn == "_id" || cn == "_doc" || strings.ContainsAny(cn, `.\`) {
+						return
+					}
+					seenExtra[cn] = true
+					extraDocCols = append(extraDocCols, cn)
+				}
+				for cn := range proj.whereCols {
+					addExtra(cn)
+				}
+				for cn := range proj.strictCols {
+					if !proj.selectAliases[cn] {
+						addExtra(cn)
+					}
+				}
+				sort.Strings(extraDocCols)
+			}
+			if len(selectedCols) == 0 && len(extraDocCols) == 0 && !includeID && !includeDoc {
 				selectedCols = []string{pickCheapFallbackColumn(meta, schemaColNames)}
 			}
 		}
 
-		cols := make([]string, 0, len(selectedCols)+2)
-		postProj := make([]query.NamedExpr, 0, len(selectedCols)+2)
+		cols := make([]string, 0, len(selectedCols)+len(extraDocCols)+2)
+		postProj := make([]query.NamedExpr, 0, len(selectedCols)+len(extraDocCols)+2)
 		idColIdx := -1
 		if includeID {
 			idColIdx = len(cols)
@@ -6029,6 +6048,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
 			}
 			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: expr})
+		}
+		extraDocStart := len(cols)
+		for _, cn := range extraDocCols {
+			cols = append(cols, cn)
+			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: query.Field(escapeRowFieldProjectorPathForMeta(meta, cn))})
 		}
 		docColIdx := -1
 		if includeDoc {
@@ -6051,8 +6075,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collectio
 			tbl := newMemTable(cols)
 			tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
 			hideSyntheticID := idColIdx >= 0 && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
-			if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID {
+			if docColIdx >= 0 || bsonDocColIdx >= 0 || hideSyntheticID || len(extraDocCols) > 0 {
 				tbl.hidden = make([]bool, len(cols))
+				for i := range extraDocCols {
+					tbl.hidden[extraDocStart+i] = true
+				}
 				if docColIdx >= 0 {
 					tbl.hidden[docColIdx] = true
 					tbl.markSyntheticDocSlot(docColIdx)

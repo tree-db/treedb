@@ -3198,7 +3198,10 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			wg.Add(1)
 			go func(outIdx int, dst, src mergeItem) {
 				defer wg.Done()
-				dst.tbl.reserveForMerge(len(src.tbl.entries))
+				if err := dst.tbl.reserveForMergeChecked(len(src.tbl.entries)); err != nil {
+					errOnce.Do(func() { mergeErr = err })
+					return
+				}
 				if err := dst.tbl.Merge(src.tbl); err != nil {
 					errOnce.Do(func() { mergeErr = err })
 					return

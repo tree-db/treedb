@@ -1530,9 +1530,16 @@ func TestResolveAutoMaxConcurrentQueries(t *testing.T) {
 			want:           1,
 		},
 		{
-			name:           "8GiB_vm_1_6GiB_query_with_50pct_memlimit_and_20pct_headroom",
+			name:           "8GiB_vm_1_6GiB_query_with_50pct_memlimit_and_35pct_headroom",
 			hostRAM:        8 * GiB,
 			maxMemoryBytes: (16 * GiB) / 10,
+			gomaxprocs:     4,
+			want:           1,
+		},
+		{
+			name:           "8GiB_vm_1_3GiB_query_with_50pct_memlimit_and_35pct_headroom",
+			hostRAM:        8 * GiB,
+			maxMemoryBytes: (13 * GiB) / 10,
 			gomaxprocs:     4,
 			want:           2,
 		},
@@ -1555,21 +1562,35 @@ func TestResolveAutoMaxConcurrentQueries(t *testing.T) {
 			hostRAM:        10 * GiB,
 			maxMemoryBytes: 2 * GiB,
 			gomaxprocs:     4,
-			want:           2,
+			want:           1,
 		},
 		{
 			name:           "16GiB_vm_3_2GiB_query_reserves_headroom",
 			hostRAM:        16 * GiB,
 			maxMemoryBytes: (32 * GiB) / 10,
 			gomaxprocs:     8,
-			want:           2,
+			want:           1,
 		},
 		{
 			name:           "16GiB_vm_2_5GiB_query",
 			hostRAM:        16 * GiB,
 			maxMemoryBytes: (25 * GiB) / 10,
 			gomaxprocs:     8,
-			want:           3,
+			want:           2,
+		},
+		{
+			name:           "32GiB_vm_5_33GiB_clickbench_query_admits_2",
+			hostRAM:        32 * GiB,
+			maxMemoryBytes: (32 * GiB) / 6,
+			gomaxprocs:     16,
+			want:           2,
+		},
+		{
+			name:           "32GiB_vm_5GiB_query_admits_2",
+			hostRAM:        32 * GiB,
+			maxMemoryBytes: 5 * GiB,
+			gomaxprocs:     16,
+			want:           2,
 		},
 		{
 			name:           "32GiB_vm_4GiB_query_reserves_headroom",
@@ -1583,7 +1604,7 @@ func TestResolveAutoMaxConcurrentQueries(t *testing.T) {
 			hostRAM:        384 * GiB,
 			maxMemoryBytes: 24 * GiB,
 			gomaxprocs:     64,
-			want:           7,
+			want:           6,
 		},
 		{
 			name:           "exact_division_headroom_10GiB_over_5GiB",
@@ -1597,7 +1618,7 @@ func TestResolveAutoMaxConcurrentQueries(t *testing.T) {
 			goMemLimit:     10 * GiB,
 			maxMemoryBytes: 4 * GiB,
 			gomaxprocs:     8,
-			want:           2,
+			want:           1,
 		},
 		{
 			name:           "clamped_to_min_ceiling_16_on_small_cpu_host",
@@ -1626,6 +1647,15 @@ func TestResolveAutoMaxConcurrentQueries(t *testing.T) {
 				t.Fatalf("resolveAutoMaxConcurrentQueries(goMem=%d, maxMem=%d, procs=%d) = %d, want %d",
 					goMem, tc.maxMemoryBytes, tc.gomaxprocs, got, tc.want)
 			}
+			if got > 1 && goMem > 0 && tc.maxMemoryBytes > 0 {
+				budget := (goMem/100)*pgwireAutoMaxConcurrentQueryBudgetPct +
+					((goMem%100)*pgwireAutoMaxConcurrentQueryBudgetPct)/100
+				if int64(got)*tc.maxMemoryBytes > budget {
+					t.Fatalf("admitted %d * %d = %d exceeds %d%% of goMem %d (%d)",
+						got, tc.maxMemoryBytes, int64(got)*tc.maxMemoryBytes,
+						pgwireAutoMaxConcurrentQueryBudgetPct, goMem, budget)
+				}
+			}
 		})
 	}
 }
@@ -1646,16 +1676,16 @@ func TestPGWireMaxConcurrentQueriesFlagAndConfig(t *testing.T) {
 	}
 
 	// 2. Auto-derived when -max-memory-bytes > 0 and -max-concurrent-queries == 0.
-	// 16 GiB RAM -> 9.6 GiB GOMEMLIMIT -> 7.68 GiB query budget (80%) / 3.2 GiB = 2.
+	// 32 GiB RAM -> 19.2 GiB GOMEMLIMIT -> 12.48 GiB query budget (65%) / 5.33 GiB = 2.
 	autoCfg, err := parsePGWireArgs([]string{
 		"-dir", t.TempDir(),
-		"-max-memory-bytes", fmt.Sprintf("%d", (32*GiB)/10),
+		"-max-memory-bytes", fmt.Sprintf("%d", (32*GiB)/6),
 	})
 	if err != nil {
 		t.Fatalf("parsePGWireArgs(auto): %v", err)
 	}
-	if got := autoCfg.serverConfigWithLimits(resolveAutoGoMemLimitBytes(16*GiB), 8).MaxConcurrentQueries; got != 2 {
-		t.Fatalf("auto 16GiB/3.2GiB got MaxConcurrentQueries=%d, want 2", got)
+	if got := autoCfg.serverConfigWithLimits(resolveAutoGoMemLimitBytes(32*GiB), 16).MaxConcurrentQueries; got != 2 {
+		t.Fatalf("auto 32GiB/5.33GiB got MaxConcurrentQueries=%d, want 2", got)
 	}
 
 	// 3. Explicit positive -max-concurrent-queries overrides auto derivation even without -max-memory-bytes.
@@ -1690,7 +1720,7 @@ func TestPGWireMaxConcurrentQueriesFlagAndConfig(t *testing.T) {
 	}
 
 	// 5. Integration with applyPGWireGoMemLimitWithDetector + serverConfig().
-	// 8 GiB RAM -> 4.0 GiB GOMEMLIMIT (50% small-host cap) -> 3.2 GiB query budget (80%) / 1.6 GiB = 2.
+	// 8 GiB RAM -> 4.0 GiB GOMEMLIMIT (50% small-host cap) -> 2.6 GiB query budget (65%) / 1.3 GiB = 2.
 	prevLimit := debug.SetMemoryLimit(-1)
 	t.Cleanup(func() {
 		debug.SetMemoryLimit(prevLimit)
@@ -1705,7 +1735,7 @@ func TestPGWireMaxConcurrentQueriesFlagAndConfig(t *testing.T) {
 	}
 	liveCfg, err := parsePGWireArgs([]string{
 		"-dir", t.TempDir(),
-		"-max-memory-bytes", fmt.Sprintf("%d", (16*GiB)/10),
+		"-max-memory-bytes", fmt.Sprintf("%d", (13*GiB)/10),
 	})
 	if err != nil {
 		t.Fatalf("parsePGWireArgs(live): %v", err)

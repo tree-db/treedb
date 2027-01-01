@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"treedb.dev/query"
 )
 
 func startAdmissionTestServer(t *testing.T, drv *disconnectTestDriver, maxConcurrent int) (*Server, string) {
@@ -1492,8 +1494,8 @@ func TestSmallHostPressureReclaimer_ThresholdsAndCooldown(t *testing.T) {
 	if (*queryAdmissionGate)(nil).reclaimSmallHostPressure() {
 		t.Fatal("nil admission gate must not reclaim")
 	}
-	if g := newQueryAdmissionGate(3); g.pressureReclaimer != nil || g.reclaimSmallHostPressure() {
-		t.Fatalf("expected nil pressureReclaimer when limit=3, got non-nil")
+	if g := newQueryAdmissionGate(3); g.pressureReclaimer == nil {
+		t.Fatalf("expected non-nil pressureReclaimer when limit=3")
 	}
 	if g := newQueryAdmissionGate(2); g.pressureReclaimer == nil {
 		t.Fatalf("expected non-nil pressureReclaimer when limit=2")
@@ -1522,11 +1524,40 @@ func TestSmallHostPressureReclaimer_ThresholdsAndCooldown(t *testing.T) {
 		}
 	}
 
-	// Large-host GOMEMLIMIT (> 5 GiB) never reclaims.
-	limit = smallHostPressureReclaimMaxGoMemLimitBytes + 1
+	// Large-host GOMEMLIMIT (> 5 GiB, e.g. 19.2 GiB on 32 GiB RAM) stays silent below 75%.
+	limit = (192 << 30) / 10
+	used = (limit/100)*70 + ((limit%100)*70)/100
 	if r.maybeReclaim() || reclaimCount != 0 {
-		t.Fatalf(">5 GiB limit must not reclaim (count=%d)", reclaimCount)
+		t.Fatalf("19.2 GiB host at 70%% must not trigger GC/FreeOSMemory (count=%d)", reclaimCount)
 	}
+	// Just below 75% on > 5 GiB host still stays silent.
+	largeHighWater := (limit/100)*largeHostPressureReclaimHighWaterPct +
+		((limit%100)*largeHostPressureReclaimHighWaterPct)/100
+	used = largeHighWater - 1
+	if r.maybeReclaim() || reclaimCount != 0 {
+		t.Fatalf("19.2 GiB host below 75%% must not trigger GC/FreeOSMemory (count=%d)", reclaimCount)
+	}
+	// At >= 75% on > 5 GiB host, GC/FreeOSMemory triggers.
+	used = largeHighWater
+	if !r.maybeReclaim() || reclaimCount != 1 {
+		t.Fatalf("19.2 GiB host at 75%% should reclaim (count=%d)", reclaimCount)
+	}
+	now = now.Add(smallHostPressureReclaimMinInterval)
+	// Forced reclaim (after ErrMemoryLimitExceeded) fires even below threshold,
+	// while still honoring cooldown and finite GOMEMLIMIT checks.
+	used = (limit / 100) * 40
+	if !r.maybeReclaimWithForce(true) || reclaimCount != 2 {
+		t.Fatalf("forced reclaim after OOM should fire at 40%% (count=%d)", reclaimCount)
+	}
+	if r.maybeReclaimWithForce(true) || reclaimCount != 2 {
+		t.Fatalf("forced reclaim must still respect cooldown (count=%d)", reclaimCount)
+	}
+	now = now.Add(smallHostPressureReclaimMinInterval)
+	limit = math.MaxInt64
+	if r.maybeReclaimWithForce(true) || reclaimCount != 2 {
+		t.Fatalf("forced reclaim must stay disabled when GOMEMLIMIT is unset (count=%d)", reclaimCount)
+	}
+	reclaimCount = 0
 
 	// Exact inclusive boundary (5 GiB) reclaims when usage exceeds 65%.
 	limit = smallHostPressureReclaimMaxGoMemLimitBytes
@@ -1713,6 +1744,57 @@ func TestPGWire_AdmissionControl_SmallHostReclaimBeforeWakeup(t *testing.T) {
 	}
 	if got := reclaimCalls.Load(); got < 2 {
 		t.Fatalf("expected reclaim calls >= 2 (after q1 and q2), got %d", got)
+	}
+	if len(srv.admission.sem) != 0 {
+		t.Fatalf("admission slot leaked: len(sem)=%d", len(srv.admission.sem))
+	}
+}
+
+func TestPGWire_AdmissionControl_LargeHostOOMTriggersForcedReclaim(t *testing.T) {
+	var reclaimCalls atomic.Int32
+	var shouldOOM atomic.Bool
+	shouldOOM.Store(true)
+
+	drv := &disconnectTestDriver{
+		onQuery: func(ctx context.Context, q string) (driver.Rows, error) {
+			if shouldOOM.Load() {
+				shouldOOM.Store(false)
+				return nil, query.ErrMemoryLimitExceeded
+			}
+			return &disconnectStaticRows{vals: []string{"ok"}}, nil
+		},
+	}
+	srv, addr := startAdmissionTestServer(t, drv, 4) // cap(sem) > 2 (e.g. 32 GiB multi-slot host)
+	if srv.admission.pressureReclaimer == nil {
+		t.Fatal("expected pressureReclaimer for cap(sem)=4")
+	}
+	srv.admission.pressureReclaimer.memLimitFn = func() int64 { return (192 << 30) / 10 } // 19.2 GiB
+	srv.admission.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return 8 << 30, true }
+	srv.admission.pressureReclaimer.minInterval = 0
+	srv.admission.pressureReclaimer.reclaimFn = func() {
+		reclaimCalls.Add(1)
+	}
+
+	c := dialPG(t, "tcp", addr, false)
+	defer c.close()
+
+	// Normal query below 75% on 19.2 GiB host must NOT trigger GC/FreeOSMemory.
+	shouldOOM.Store(false)
+	if r := c.simpleQuery("SELECT ok FROM light_large_host"); r.err != nil {
+		t.Fatalf("unexpected error: %v", r.err)
+	}
+	if got := reclaimCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 GC reclaims below 75%% on 19.2 GiB host, got %d", got)
+	}
+
+	// Query returning ErrMemoryLimitExceeded must force reclaim even though usage < 75%.
+	shouldOOM.Store(true)
+	rOOM := c.simpleQuery("SELECT ok FROM oom_large_host")
+	if rOOM.err == nil {
+		t.Fatal("expected ErrMemoryLimitExceeded response")
+	}
+	if got := reclaimCalls.Load(); got == 0 {
+		t.Fatal("expected forced reclaim after ErrMemoryLimitExceeded on cap(sem)=4, got 0")
 	}
 	if len(srv.admission.sem) != 0 {
 		t.Fatalf("admission slot leaked: len(sem)=%d", len(srv.admission.sem))

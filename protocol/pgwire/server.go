@@ -1533,7 +1533,18 @@ func (c *connHandler) runLoop() {
 	}
 }
 
+func (c *connHandler) noteMemoryLimitError() {
+	collections.TrimGlobalColumnBlockCacheForPressure()
+	if c.srv.admission != nil {
+		c.srv.admission.markOOMPressure()
+		c.srv.admission.reclaimPressure(true)
+	}
+}
+
 func (c *connHandler) failExtended(err error) error {
+	if errors.Is(err, query.ErrMemoryLimitExceeded) {
+		c.noteMemoryLimitError()
+	}
 	if !c.hasExplicitTx() {
 		c.closeAllPortals()
 	}
@@ -1555,6 +1566,9 @@ func (c *connHandler) failExtended(err error) error {
 }
 
 func (c *connHandler) failSimple(err error) error {
+	if errors.Is(err, query.ErrMemoryLimitExceeded) {
+		c.noteMemoryLimitError()
+	}
 	if !c.hasExplicitTx() && (c.hasImplicitTx() || c.implicitAdvExit != nil || len(c.isolation.changes) != 0 || len(c.localSessionUndo) != 0) {
 		c.closeAllPortals()
 		c.rollbackImplicitTx()
@@ -1690,20 +1704,25 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 	if err != nil || rel == nil {
 		return rel, err, nil
 	}
-	if cap(c.srv.admission.sem) <= 2 {
-		// On memory-constrained hosts (1-2 heavy query slots), proactively shed
-		// cold block-cache entries between heavy queries when runtime memory
-		// exceeds 65% of GOMEMLIMIT so stale dictionaries do not stack with the
-		// active query's working set.
-		collections.TrimGlobalColumnBlockCacheForPressure()
-		origRel := rel
-		var released atomic.Bool
-		rel = func() {
-			if released.CompareAndSwap(false, true) {
-				defer origRel()
-				collections.TrimGlobalColumnBlockCacheForPressure()
-				c.srv.admission.reclaimSmallHostPressure()
-			}
+	// Proactively shed cold block-cache entries across all host sizes and
+	// admission capacities whenever runtime memory exceeds 65% of GOMEMLIMIT,
+	// so stale dictionaries do not stack with concurrent heavy queries.
+	// Heavier synchronous GC + debug.FreeOSMemory only runs when runtime memory
+	// crosses high-water (>65% on <=5 GiB hosts, >=75% on >5 GiB hosts) or
+	// after an ErrMemoryLimitExceeded error.
+	forceReclaim := c.srv.admission.consumeOOMPressure()
+	collections.TrimGlobalColumnBlockCacheForPressure()
+	if forceReclaim {
+		c.srv.admission.reclaimPressure(true)
+	}
+	origRel := rel
+	var released atomic.Bool
+	rel = func() {
+		if released.CompareAndSwap(false, true) {
+			defer origRel()
+			force := c.srv.admission.consumeOOMPressure()
+			collections.TrimGlobalColumnBlockCacheForPressure()
+			c.srv.admission.reclaimPressure(force)
 		}
 	}
 	return rel, nil, nil

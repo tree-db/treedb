@@ -15,15 +15,17 @@ import (
 )
 
 const (
-	// smallHostPressureReclaimMaxGoMemLimitBytes gates post-query synchronous
-	// GC + OS page scavenging strictly to servers with an explicit GOMEMLIMIT
-	// <= 5 GiB (matching <= 10 GiB hosts at 50% auto-limit, as well as
-	// explicitly low-capped instances). Servers with > 5 GiB GOMEMLIMIT or
-	// unlimited GOMEMLIMIT never pay synchronous FreeOSMemory latency.
+	// smallHostPressureReclaimMaxGoMemLimitBytes marks small-host explicit
+	// GOMEMLIMIT bounds (<= 5 GiB, matching <= 10 GiB hosts at 50% auto-limit)
+	// that trigger synchronous GC + OS page scavenging at > 65% of GOMEMLIMIT.
 	smallHostPressureReclaimMaxGoMemLimitBytes int64 = 5 << 30
 	// smallHostPressureReclaimHighWaterPct matches collections' 65%
 	// GOMEMLIMIT pressure threshold for shedding cold cache entries.
 	smallHostPressureReclaimHighWaterPct int64 = 65
+	// largeHostPressureReclaimHighWaterPct gates synchronous GC + OS page
+	// scavenging on > 5 GiB hosts so normal hot-cache operation between 65% and
+	// 75% only sheds cold block-cache entries without paying FreeOSMemory latency.
+	largeHostPressureReclaimHighWaterPct int64 = 75
 	// smallHostPressureReclaimMinInterval throttles consecutive FreeOSMemory
 	// calls so bursts of fast queries cannot thrash GC when resident memory
 	// stays near the high-water mark.
@@ -92,22 +94,35 @@ func (r *smallHostPressureReclaimer) now() time.Time {
 	return time.Now()
 }
 
-// maybeReclaim checks whether an explicit small-host GOMEMLIMIT (<= 5 GiB) is
-// active and Go's runtime memory footprint exceeds 65% of that limit; if so
-// (and outside the cooldown window), it runs runtime.GC() followed by
-// debug.FreeOSMemory() so dead query heap, freshly evicted block-cache
-// entries, and two-generation sync.Pool victim caches are all collected and
-// returned to the OS before the next queued query starts.
+// maybeReclaim checks whether an explicit finite GOMEMLIMIT is active and Go's
+// runtime memory footprint exceeds the host high-water threshold (> 65% on
+// <= 5 GiB hosts, >= 75% on > 5 GiB hosts). If so (and outside the cooldown
+// window), it runs runtime.GC() followed by debug.FreeOSMemory() so dead query
+// heap, freshly evicted block-cache entries, and two-generation sync.Pool
+// victim caches are collected and returned to the OS before the next queued
+// query starts.
 func (r *smallHostPressureReclaimer) maybeReclaim() bool {
+	return r.maybeReclaimWithForce(false)
+}
+
+// maybeReclaimWithForce runs the same guarded GC + OS page scavenge cycle as
+// maybeReclaim, and when force is true (e.g. after ErrMemoryLimitExceeded)
+// bypasses the memory-percentage threshold while still requiring a finite
+// GOMEMLIMIT and honoring the cooldown interval.
+func (r *smallHostPressureReclaimer) maybeReclaimWithForce(force bool) bool {
 	if r == nil {
 		return false
 	}
 	limit := r.currentMemLimit()
-	if limit <= 0 || limit == math.MaxInt64 || limit > smallHostPressureReclaimMaxGoMemLimitBytes {
+	if limit <= 0 || limit == math.MaxInt64 {
 		return false
 	}
-	highWater := (limit/100)*smallHostPressureReclaimHighWaterPct +
-		((limit%100)*smallHostPressureReclaimHighWaterPct)/100
+	isSmallHost := limit <= smallHostPressureReclaimMaxGoMemLimitBytes
+	highWaterPct := largeHostPressureReclaimHighWaterPct
+	if isSmallHost {
+		highWaterPct = smallHostPressureReclaimHighWaterPct
+	}
+	highWater := (limit/100)*highWaterPct + ((limit%100)*highWaterPct)/100
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -116,9 +131,18 @@ func (r *smallHostPressureReclaimer) maybeReclaim() bool {
 	if r.hasReclaimed && r.minInterval > 0 && now.Sub(r.lastReclaimAt) < r.minInterval {
 		return false
 	}
-	used, ok := r.readRuntimeMemUsageLocked()
-	if !ok || used <= highWater {
-		return false
+	if !force {
+		used, ok := r.readRuntimeMemUsageLocked()
+		if !ok {
+			return false
+		}
+		if isSmallHost {
+			if used <= highWater {
+				return false
+			}
+		} else if used < highWater {
+			return false
+		}
 	}
 	if r.reclaimFn != nil {
 		r.reclaimFn()
@@ -138,28 +162,44 @@ func (r *smallHostPressureReclaimer) maybeReclaim() bool {
 // queryAdmissionGate limits concurrently executing heavy queries in FIFO order
 // while letting trivial healthcheck/session/transaction probes bypass the gate.
 type queryAdmissionGate struct {
-	sem               chan struct{}
-	pressureReclaimer *smallHostPressureReclaimer
+	sem                chan struct{}
+	pressureReclaimer  *smallHostPressureReclaimer
+	oomPressurePending atomic.Bool
 }
 
 func newQueryAdmissionGate(limit int) *queryAdmissionGate {
 	if limit <= 0 {
 		return nil
 	}
-	g := &queryAdmissionGate{
-		sem: make(chan struct{}, limit),
+	return &queryAdmissionGate{
+		sem:               make(chan struct{}, limit),
+		pressureReclaimer: newSmallHostPressureReclaimer(),
 	}
-	if limit <= 2 {
-		g.pressureReclaimer = newSmallHostPressureReclaimer()
-	}
-	return g
 }
 
 func (g *queryAdmissionGate) reclaimSmallHostPressure() bool {
+	return g.reclaimPressure(false)
+}
+
+func (g *queryAdmissionGate) reclaimPressure(force bool) bool {
 	if g == nil || g.pressureReclaimer == nil {
 		return false
 	}
-	return g.pressureReclaimer.maybeReclaim()
+	return g.pressureReclaimer.maybeReclaimWithForce(force)
+}
+
+func (g *queryAdmissionGate) markOOMPressure() {
+	if g == nil {
+		return
+	}
+	g.oomPressurePending.Store(true)
+}
+
+func (g *queryAdmissionGate) consumeOOMPressure() bool {
+	if g == nil {
+		return false
+	}
+	return g.oomPressurePending.Swap(false)
 }
 
 func (g *queryAdmissionGate) makeRelease() func() {

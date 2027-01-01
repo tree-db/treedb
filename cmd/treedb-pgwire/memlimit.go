@@ -24,14 +24,16 @@ const (
 	pgwireAutoGoMemLimitFloorBytes        int64 = 256 << 20 // 256 MiB
 	pgwireCgroupMemoryUnlimitedSentinel   int64 = 1 << 60   // >= 1 EiB treated as unlimited (cgroup v1 sentinel)
 	pgwireAutoMaxConcurrentQueriesMinCap        = 16
-	pgwireAutoMaxConcurrentQueryBudgetPct int64 = 80 // reserve 20% of GOMEMLIMIT for DB metadata, caches, and buffers
+	pgwireAutoMaxConcurrentQueryBudgetPct int64 = 65 // reserve 35% of GOMEMLIMIT for block cache, GC overshoot, metadata, and buffers
 )
 
 // resolveAutoMaxConcurrentQueries derives a memory-safe query concurrency limit
-// from 80% of the effective Go soft memory limit (reserving 20% headroom for DB
-// metadata, caches, and buffers) divided by the per-query memory budget.
-// Returns 0 (unlimited) when either budget is non-positive so existing default
-// configurations without -max-memory-bytes remain unchanged.
+// from 65% of the effective Go soft memory limit (reserving 35% headroom for
+// block cache, GC overshoot, DB metadata, and buffers) divided by the per-query
+// memory budget so maxConcurrent * maxMemoryBytes <= 0.65 * effectiveGoMemLimit
+// (when >= 1 query fits). Returns 0 (unlimited) when either budget is
+// non-positive so existing default configurations without -max-memory-bytes
+// remain unchanged.
 func resolveAutoMaxConcurrentQueries(effectiveGoMemLimitBytes, maxMemoryBytes int64, gomaxprocs int) int {
 	if maxMemoryBytes <= 0 || effectiveGoMemLimitBytes <= 0 {
 		return 0

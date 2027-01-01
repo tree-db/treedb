@@ -767,9 +767,11 @@ func newRadixSpillStore(numParts int, maxMemBytes int64, parentDir string) *radi
 			// radixMaxZeroCopyWorkerBudgetBytes (256 MiB) and 512/1024 partitions
 			// keep Phase-2 tables compact, so reserving half of maxMem (e.g. 2 GiB
 			// out of 4 GiB) triggers premature disk spilling on multi-GB tuple sets.
-			// Reserve at least max(maxMemBytes/8, 2*radixMaxZeroCopyWorkerBudgetBytes)
-			// for worker staging and Phase-2 headroom.
-			headroom := maxMemBytes / 8
+			// Reserve at least max(maxMemBytes/4, 2*radixMaxZeroCopyWorkerBudgetBytes)
+			// so high-cardinality spilling starts by 75% full, leaving headroom for
+			// worker staging, Phase-2 tables, and Go GC overshoot before hitting
+			// ErrMemoryLimitExceeded or OOM.
+			headroom := maxMemBytes / 4
 			if minHeadroom := int64(2) * radixMaxZeroCopyWorkerBudgetBytes; headroom < minHeadroom {
 				headroom = minHeadroom
 			}

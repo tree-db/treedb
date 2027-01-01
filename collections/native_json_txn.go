@@ -5312,12 +5312,16 @@ func (t *NativeJSONTxn) allocBatchEffects(n int) []txnhistory.Effect {
 	return allocPooledBatchSlice(t.pooled, &t.batchEffects, &t.batchEffectsUsed, &t.batchEffectsOverflow, &nativeJSONTxnBatchEffStrongPool, n, nativeJSONTxnBatchEffPoolMaxCap, false)
 }
 
+// allocBatchRows and allocBatchChanged pass zeroReused=false because every
+// slice retained on t or stored in their strong pools is already cleared by
+// clearAndPromotePooledBatchSliceWithPool on return (and every returned slice
+// is 3-index capped so callers cannot write past *used or len(ov)).
 func (t *NativeJSONTxn) allocBatchRows(n int) []nativeJSONRow {
-	return allocPooledBatchSlice(t.pooled, &t.batchRows, &t.batchRowsUsed, &t.batchRowsOverflow, &nativeJSONTxnBatchRowsStrongPool, n, nativeJSONTxnBatchRowsPoolMaxCap, true)
+	return allocPooledBatchSlice(t.pooled, &t.batchRows, &t.batchRowsUsed, &t.batchRowsOverflow, &nativeJSONTxnBatchRowsStrongPool, n, nativeJSONTxnBatchRowsPoolMaxCap, false)
 }
 
 func (t *NativeJSONTxn) allocBatchChanged(n int) []preparedBatchUpdate {
-	return allocPooledBatchSlice(t.pooled, &t.batchChanged, &t.batchChangedUsed, &t.batchChangedOverflow, &nativeJSONTxnBatchChangedStrongPool, n, nativeJSONTxnBatchChangedPoolMaxCap, true)
+	return allocPooledBatchSlice(t.pooled, &t.batchChanged, &t.batchChangedUsed, &t.batchChangedOverflow, &nativeJSONTxnBatchChangedStrongPool, n, nativeJSONTxnBatchChangedPoolMaxCap, false)
 }
 
 func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {

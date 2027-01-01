@@ -386,3 +386,84 @@ func ResolveCommandWALCompression(goal CompressionGoal, durability DurabilitySen
 		},
 	}
 }
+
+// ResolveCommandWALCompressionForIntent compiles the Gen 0 command-WAL payload
+// compression decision for a full Intent, preserving explicit codec pins on
+// StreamWAL (including GoalAuto payloads <= 8 MiB that otherwise fast-path to
+// MinLZ). Unpinned GoalAuto <= 8 MiB intents route straight to
+// CommandWALModeMinLZ with zero ZSTD overhead.
+func ResolveCommandWALCompressionForIntent(intent Intent, rawLen int, probeRatio float64) CommandWALDecision {
+	if intent.Tier != TierGen0CommandWAL {
+		intent.Tier = TierGen0CommandWAL
+	}
+	goal := intent.Goal
+	if goal == GoalOff || intent.BalanceProfile == BalanceOff ||
+		(goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
+		dec := ResolveCommandWALCompression(GoalOff, intent.Durability, rawLen, probeRatio)
+		dec.Counters.RequestedIntent = "off"
+		dec.Counters.EffectiveIntent = "off"
+		return dec
+	}
+	// Preserve explicit GoalAuto + ModeBlock + concrete codec pins even if
+	// BalanceProfile is set (matching Resolve).
+	explicitModeBlockPin := goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock &&
+		intent.Override.HasBlockCodec &&
+		(isExplicitAutoBlockCodec(intent.Override.BlockCodec) || intent.Override.BlockCodec == valuelog.BlockCodecSnappy)
+	if !explicitModeBlockPin && intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+		switch intent.BalanceProfile {
+		case BalanceFastestPreferSpeed:
+			goal = GoalWriteSpeed
+		case BalanceReadLatency:
+			goal = GoalReadLatency
+		case BalanceBestCompressionBoundedSlow, BalanceReadHeavyFullSection:
+			goal = GoalStorageDense
+		default:
+			goal = GoalBalanced
+		}
+	}
+	dec := ResolveCommandWALCompression(goal, intent.Durability, rawLen, probeRatio)
+	if dec.Mode == CommandWALModeRaw {
+		return dec
+	}
+	// Preserve explicit codec eligibility on StreamWAL (e.g. GoalAuto with a
+	// ZSTD, LZ4, or Snappy pin) so MinLZ/ZSTD fast paths never emit an
+	// excluded codec.
+	if intent.Goal == GoalAuto && (intent.Override.HasMode || intent.Override.HasBlockCodec) {
+		minlzLegal := IsCandidateLegalForStream(intent, StreamWAL, CandidateID{Codec: valuelog.BlockCodecMinLZ}, int64(rawLen), false) == CandidateExcludeNone
+		zstdLegal := IsCandidateLegalForStream(intent, StreamWAL, CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelFastest}, int64(rawLen), false) == CandidateExcludeNone
+		switch dec.Mode {
+		case CommandWALModeMinLZ:
+			if !minlzLegal {
+				if zstdLegal {
+					dec.Mode = CommandWALModeZSTD
+					dec.CompeteMinLZFirst = false
+					dec.Counters.WinnerCodec = "zstd"
+					dec.Counters.SkipReason = "none"
+				} else {
+					dec.Mode = CommandWALModeRaw
+					dec.CompeteMinLZFirst = false
+					dec.Counters.WinnerCodec = "raw"
+					dec.Counters.SkipReason = "policy_disallows"
+				}
+			}
+		case CommandWALModeZSTD:
+			if !zstdLegal {
+				if minlzLegal {
+					dec.Mode = CommandWALModeMinLZ
+					dec.CompeteMinLZFirst = false
+					dec.Counters.WinnerCodec = "minlz"
+					dec.Counters.SkipReason = "none"
+				} else {
+					dec.Mode = CommandWALModeRaw
+					dec.CompeteMinLZFirst = false
+					dec.Counters.WinnerCodec = "raw"
+					dec.Counters.SkipReason = "policy_disallows"
+				}
+			} else if !minlzLegal {
+				dec.CompeteMinLZFirst = false
+				dec.Counters.WinnerCodec = "zstd"
+			}
+		}
+	}
+	return dec
+}

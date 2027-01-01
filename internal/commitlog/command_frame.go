@@ -3314,12 +3314,26 @@ func commandWALIntentDisabled(intent compresspolicy.Intent) bool {
 		(intent.Goal == compresspolicy.GoalAuto && intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeOff)
 }
 
+func commandWALExplicitModeBlockPin(intent compresspolicy.Intent) bool {
+	return intent.Goal == compresspolicy.GoalAuto &&
+		intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeBlock &&
+		intent.Override.HasBlockCodec &&
+		(intent.Override.BlockCodec == valuelog.BlockCodecLZ4 ||
+			intent.Override.BlockCodec == valuelog.BlockCodecZSTD ||
+			intent.Override.BlockCodec == valuelog.BlockCodecZSTDByteSplit4 ||
+			intent.Override.BlockCodec == valuelog.BlockCodecMinLZ ||
+			intent.Override.BlockCodec == valuelog.BlockCodecSnappy)
+}
+
 func commandWALIntentAllowsZSTD(intent compresspolicy.Intent) bool {
 	if commandWALIntentDisabled(intent) {
 		return false
 	}
 	if intent.Durability != compresspolicy.DurabilityStrictFsync {
 		return false
+	}
+	if commandWALExplicitModeBlockPin(intent) {
+		return compresspolicy.IsZSTDCodec(intent.Override.BlockCodec)
 	}
 	if intent.BalanceProfile != compresspolicy.BalanceAuto && intent.BalanceProfile.Valid() {
 		switch intent.BalanceProfile {
@@ -3337,6 +3351,61 @@ func commandWALAllowsZSTD(intent compresspolicy.Intent, dec compresspolicy.Comma
 		return false
 	}
 	return commandWALIntentAllowsZSTD(intent)
+}
+
+func commandWALHasExplicitObjectiveOverrides(intent compresspolicy.Intent) bool {
+	return intent.ObjectiveOverrides != (compresspolicy.BalanceObjectiveOverrides{})
+}
+
+func commandWALAcceptMinLZWithObjectives(
+	intent compresspolicy.Intent,
+	rawBytes, headerBytes, compLen, measuredEncodeNs, decodeBytes int64,
+	minSave float64,
+) (compresspolicy.BoundedDecisionCounters, bool) {
+	minlzID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
+	cands := [2]compresspolicy.CandidateObservation{
+		{
+			ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
+			RawBytes:           rawBytes,
+			StoredPayloadBytes: rawBytes,
+			SampleCount:        1,
+		},
+		{
+			ID:                 minlzID,
+			RawBytes:           rawBytes,
+			HeaderBytes:        headerBytes,
+			StoredPayloadBytes: compLen,
+			EncodeNs:           commandWALEncodeElapsed(valuelog.BlockCodecMinLZ, measuredEncodeNs),
+			DecodeNs:           commandWALCalibratedDecodeNs(intent, minlzID, decodeBytes),
+			SampleCount:        1,
+		},
+	}
+	res, err := compresspolicy.CompeteCandidates(
+		intent,
+		compresspolicy.StreamWAL,
+		compresspolicy.ObjectiveAuto,
+		compresspolicy.CompetitionLimits{MinCompressibilitySave: minSave},
+		0,
+		cands[:],
+	)
+	if err != nil {
+		return compresspolicy.BoundedDecisionCounters{
+			RequestedIntent: intent.Goal.String(),
+			EffectiveIntent: compresspolicy.ResolveEffectiveIntentLabel(intent, compresspolicy.StreamWAL, compresspolicy.ObjectiveAuto),
+			WinnerCodec:     "raw",
+			SkipReason:      "no_beneficial_candidate",
+		}, false
+	}
+	if res.WinnerIndex == 1 {
+		res.Counters.WinnerCodec = "minlz"
+		res.Counters.SkipReason = "none"
+		return res.Counters, true
+	}
+	res.Counters.WinnerCodec = "raw"
+	if res.Counters.SkipReason == "" || res.Counters.SkipReason == "none" {
+		res.Counters.SkipReason = "no_beneficial_candidate"
+	}
+	return res.Counters, false
 }
 
 func commandWALMinSavingsRatio(intent compresspolicy.Intent, dec compresspolicy.CommandWALDecision) float64 {
@@ -3405,22 +3474,10 @@ func commandWALObserveEncode(intent compresspolicy.Intent, id compresspolicy.Can
 }
 
 func resolveCommandWALDecisionForIntent(intent compresspolicy.Intent, rawLen int, probeRatio float64) compresspolicy.CommandWALDecision {
-	goal := intent.Goal
-	if commandWALIntentDisabled(intent) {
-		goal = compresspolicy.GoalOff
-	} else if intent.BalanceProfile != compresspolicy.BalanceAuto && intent.BalanceProfile.Valid() {
-		switch intent.BalanceProfile {
-		case compresspolicy.BalanceFastestPreferSpeed:
-			goal = compresspolicy.GoalWriteSpeed
-		case compresspolicy.BalanceReadLatency:
-			goal = compresspolicy.GoalReadLatency
-		case compresspolicy.BalanceBestCompressionBoundedSlow, compresspolicy.BalanceReadHeavyFullSection:
-			goal = compresspolicy.GoalStorageDense
-		default:
-			goal = compresspolicy.GoalBalanced
-		}
+	if intent.Tier != compresspolicy.TierGen0CommandWAL {
+		intent.Tier = compresspolicy.TierGen0CommandWAL
 	}
-	dec := compresspolicy.ResolveCommandWALCompression(goal, intent.Durability, rawLen, probeRatio)
+	dec := compresspolicy.ResolveCommandWALCompressionForIntent(intent, rawLen, probeRatio)
 	if commandWALIntentDisabled(intent) {
 		dec.Mode = compresspolicy.CommandWALModeRaw
 		dec.Counters.RequestedIntent = "off"
@@ -3553,6 +3610,13 @@ func CompressRawKVBatchPayloadWithIntent(dst, raw []byte, intent compresspolicy.
 				return raw, false, dec
 			}
 			commandWALObserveEncode(intent, compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, int64(len(raw)), measured)
+			if commandWALHasExplicitObjectiveOverrides(intent) {
+				if counters, accepted := commandWALAcceptMinLZWithObjectives(intent, int64(len(raw)), rawKVBatchCompressedHeaderSize, int64(len(comp)), measured, int64(len(raw)), minSave); !accepted {
+					dec.Mode = compresspolicy.CommandWALModeRaw
+					dec.Counters = counters
+					return raw, false, dec
+				}
+			}
 			out = writeFramed(buf, rawKVBatchPayloadVersionMinLZ, comp)
 			dec.Mode = compresspolicy.CommandWALModeMinLZ
 			dec.Counters.WinnerCodec = "minlz"
@@ -4336,8 +4400,15 @@ func CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent(docCount int, r
 	if commandWALIntentDisabled(intent) {
 		return 0
 	}
+	if intent.Tier != compresspolicy.TierGen0CommandWAL {
+		intent.Tier = compresspolicy.TierGen0CommandWAL
+	}
+	dec := resolveCommandWALDecisionForIntent(intent, int(rawPayloadBytes), 0)
+	if dec.Mode == compresspolicy.CommandWALModeRaw {
+		return 0
+	}
 	ws := rawPayloadBytes
-	if !commandWALIntentAllowsZSTD(intent) {
+	if !commandWALAllowsZSTD(intent, dec) {
 		if rawPayloadBytes <= minlz.MaxBlockSize {
 			if maxMLZ := minlz.MaxEncodedLen(int(rawPayloadBytes)); maxMLZ > 0 {
 				ws += collectionBatchS2HeaderSize + uint64(maxMLZ)
@@ -4496,6 +4567,7 @@ func canUseCommandWALCodecCache(intent compresspolicy.Intent) bool {
 		(intent.Goal == compresspolicy.GoalAuto || intent.Goal == compresspolicy.GoalBalanced) &&
 		(intent.BalanceProfile == compresspolicy.BalanceAuto || !intent.BalanceProfile.Valid()) &&
 		!intent.Override.HasMode &&
+		!intent.Override.HasBlockCodec &&
 		intent.Calibrator == nil &&
 		intent.Registry == nil &&
 		intent.CalibrationMode == 0 &&
@@ -4667,8 +4739,26 @@ func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
 		return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), dec.Counters, nil
 	}
 
+	var bsonStart time.Time
+	if !commandWALAllowsZSTD(intent, dec) && commandWALHasExplicitObjectiveOverrides(intent) {
+		bsonStart = time.Now()
+	}
 	if out, colCounters, ok := tryEncodeCollectionInsertBatchBSONColumnarWithIntentTo(dst, collection, ordered, total, intent, dec); ok {
-		return out, colCounters, nil
+		if !bsonStart.IsZero() && len(out) >= collectionBatchS2HeaderSize && binary.LittleEndian.Uint16(out[0:2]) == collectionBatchPayloadVersionBSONColumnarMinLZ {
+			measured := time.Since(bsonStart).Nanoseconds()
+			bodyLen := int64(binary.LittleEndian.Uint32(out[2:6]))
+			compLen := int64(len(out) - collectionBatchS2HeaderSize)
+			minlzID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
+			commandWALObserveEncode(intent, minlzID, int64(total), measured)
+			minSave := commandWALMinSavingsRatio(intent, dec)
+			if _, accepted := commandWALAcceptMinLZWithObjectives(intent, int64(total), collectionBatchS2HeaderSize, compLen, measured, bodyLen, minSave); accepted {
+				return out, colCounters, nil
+			}
+			// Rejected by explicit objective limits; fall through to evaluate
+			// flat MinLZ vs raw without running a ZSTD trial.
+		} else {
+			return out, colCounters, nil
+		}
 	}
 
 	rawBuf := acquireCollectionBatchScratch(&collectionBatchRawScratchPool, total)
@@ -4758,7 +4848,29 @@ func EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(
 
 	if !allowZSTD {
 		if useMinLZ {
-			if out, _, ok := tryEncodeCollectionInsertBatchMinLZWithLimitTo(dst, raw, total, commitLogMinLZEncodeLevel(total), maxSavedLen); ok {
+			var (
+				out      []byte
+				compLen  int
+				ok       bool
+				measured int64
+			)
+			if commandWALHasExplicitObjectiveOverrides(intent) {
+				t0 := time.Now()
+				out, compLen, ok = tryEncodeCollectionInsertBatchMinLZWithLimitTo(dst, raw, total, commitLogMinLZEncodeLevel(total), maxSavedLen)
+				measured = time.Since(t0).Nanoseconds()
+			} else {
+				out, compLen, ok = tryEncodeCollectionInsertBatchMinLZWithLimitTo(dst, raw, total, commitLogMinLZEncodeLevel(total), maxSavedLen)
+			}
+			if ok {
+				if commandWALHasExplicitObjectiveOverrides(intent) {
+					minlzID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
+					commandWALObserveEncode(intent, minlzID, int64(total), measured)
+					counters, accepted := commandWALAcceptMinLZWithObjectives(intent, int64(total), collectionBatchS2HeaderSize, int64(compLen), measured, int64(total), minSave)
+					if !accepted {
+						return copyCollectionInsertBatchRawTo(dst, raw, total), counters, nil
+					}
+					return out, counters, nil
+				}
 				if useCache {
 					cacheSlot.store(cacheTag, commandWALCachedMinLZ)
 				}

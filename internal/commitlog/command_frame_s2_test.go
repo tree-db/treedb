@@ -16,6 +16,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crc"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T) {
@@ -590,9 +591,31 @@ func TestCollectionInsertBatchByIDCompressionWorkspaceBytes(t *testing.T) {
 		t.Fatalf("above-max workspace=%d want 0", got)
 	}
 	const raw = uint64(64 << 10)
-	want := raw + collectionBatchS2HeaderSize + uint64(collectionBatchZstdMaxEncodedLen(int(raw))) + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(raw)))
-	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, raw); got != want {
-		t.Fatalf("eligible workspace=%d want %d", got, want)
+	// Default GoalAuto <= 8 MiB is MinLZ-only, so ZSTD scratch is excluded.
+	wantAuto := raw + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(raw)))
+	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, raw); got != wantAuto {
+		t.Fatalf("GoalAuto workspace=%d want %d", got, wantAuto)
+	}
+	// Exact 8 MiB boundary remains MinLZ-only under GoalAuto.
+	const atMinLZCap = uint64(minlz.MaxBlockSize)
+	wantAtCap := atMinLZCap + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(atMinLZCap)))
+	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, atMinLZCap); got != wantAtCap {
+		t.Fatalf("GoalAuto at-8MiB workspace=%d want %d", got, wantAtCap)
+	}
+	// GoalBalanced and GoalStorageDense keep ZSTD + MinLZ scratch when <= 8 MiB.
+	wantWithZstd := raw + collectionBatchS2HeaderSize + uint64(collectionBatchZstdMaxEncodedLen(int(raw))) + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(raw)))
+	for _, goal := range []compresspolicy.CompressionGoal{compresspolicy.GoalBalanced, compresspolicy.GoalStorageDense} {
+		if got := CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent(10, raw, compresspolicy.Intent{Goal: goal, Durability: compresspolicy.DurabilityStrictFsync}); got != wantWithZstd {
+			t.Fatalf("goal=%s workspace=%d want %d", goal, got, wantWithZstd)
+		}
+	}
+	// GoalAuto with explicit ZSTD pin retains ZSTD scratch even when <= 8 MiB.
+	if got := CollectionInsertBatchByIDCompressionWorkspaceBytesForIntent(10, raw, compresspolicy.Intent{
+		Goal:       compresspolicy.GoalAuto,
+		Durability: compresspolicy.DurabilityStrictFsync,
+		Override:   compresspolicy.ExplicitOverride{HasMode: true, Mode: compresspolicy.ModeBlock, HasBlockCodec: true, BlockCodec: valuelog.BlockCodecZSTD},
+	}); got != wantWithZstd {
+		t.Fatalf("GoalAuto ZSTD-pinned workspace=%d want %d", got, wantWithZstd)
 	}
 	const aboveMinLZ = uint64(minlz.MaxBlockSize + 1)
 	wantAbove := aboveMinLZ + collectionBatchS2HeaderSize + uint64(collectionBatchZstdMaxEncodedLen(int(aboveMinLZ)))
@@ -608,8 +631,8 @@ func TestCollectionInsertBatchByIDCompressionWorkspaceBytes(t *testing.T) {
 		if got := CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(10, aboveMinLZ, dur); got != aboveMinLZ {
 			t.Fatalf("dur=%s above-minlz workspace=%d want %d", dur, got, aboveMinLZ)
 		}
-		if wantRelaxed >= want {
-			t.Fatalf("expected relaxed workspace (%d) < strict workspace (%d)", wantRelaxed, want)
+		if wantRelaxed >= wantWithZstd {
+			t.Fatalf("expected relaxed workspace (%d) < ZSTD-eligible workspace (%d)", wantRelaxed, wantWithZstd)
 		}
 	}
 }

@@ -2803,8 +2803,10 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if stmt.Unnest == nil {
 			if stmt.Join == nil && len(stmt.ExtraJoins) == 0 {
 				proj.where = stmt.Where
-			} else if stmt.Join != nil && !stmt.Join.IsRight && !stmt.Join.IsFull &&
-				!hasRightOrFullJoin(stmt.ExtraJoins) && joinChainOnIsSafeForWherePushdown(stmt.Join, stmt.ExtraJoins) {
+			} else if stmt.Join != nil && !stmt.Join.Lateral && stmt.Join.TableFunc == nil && !hasLateralJoin(stmt.ExtraJoins) &&
+				!stmt.Join.IsRight && !stmt.Join.IsFull &&
+				!hasRightOrFullJoin(stmt.ExtraJoins) && joinChainOnIsSafeForWherePushdown(stmt.Join, stmt.ExtraJoins) &&
+				allWhereConjunctsSafeForJoinPushdown(stmt.Where, stmt.From.Name, primaryAlias, ec.mgr, stmt.From.Name) {
 				proj.where = stmt.Where
 				proj.infallibleWhereOnly = true
 			}
@@ -4643,6 +4645,42 @@ func hasRightOrFullJoin(joins []*JoinClause) bool {
 	return false
 }
 
+func hasLateralJoin(joins []*JoinClause) bool {
+	for _, j := range joins {
+		if j != nil && j.Lateral {
+			return true
+		}
+	}
+	return false
+}
+
+// allWhereConjunctsSafeForJoinPushdown ensures that pushing a subset of WHERE
+// conjuncts into a left JOIN input cannot mask a fallible residual conjunct
+// (e.g. when a pushed comparison evaluates to NULL or FALSE before division by zero).
+func allWhereConjunctsSafeForJoinPushdown(where Expr, tableName, alias string, mgr *collections.CollectionManager, colName string) bool {
+	if where == nil {
+		return false
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		return false
+	}
+	colNames := collectionDeclaredColumnNames(col.Meta())
+	if len(colNames) == 0 {
+		return false
+	}
+	schemaColSet := make(map[string]bool, len(colNames))
+	for _, cn := range colNames {
+		schemaColSet[cn] = true
+	}
+	for _, conj := range splitAndConjuncts(where) {
+		if !exprIsInfallibleSingleTable(conj, tableName, alias, schemaColSet) && !exprIsInfallibleNoSideEffects(conj) {
+			return false
+		}
+	}
+	return true
+}
+
 // joinChainOnIsSafeForWherePushdown reports whether every JOIN ON clause in
 // the chain is a plain equality join (OnExpr == nil) or an infallible,
 // side-effect-free predicate so pushing a WHERE conjunct ahead of the join
@@ -4962,8 +5000,11 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		return proj
 	}
 	// If the target table itself is used with a table-valued function or
-	// JSON_TABLE / populate_record, fall back conservatively.
-	if stmt.From.TableFunc != nil || (stmt.Join != nil && stmt.Join.TableFunc != nil) {
+	// JSON_TABLE / populate_record, or combines JOIN with UNNEST, fall back
+	// conservatively so pre-/post-JOIN UNNEST alias shadowing and undeclared
+	// document array fallbacks preserve exact semantics.
+	if stmt.From.TableFunc != nil || (stmt.Join != nil && stmt.Join.TableFunc != nil) ||
+		(stmt.Unnest != nil && (stmt.Join != nil || len(stmt.ExtraJoins) > 0)) {
 		proj.allCols = true
 		proj.needID = true
 		proj.needDoc = true
@@ -5209,29 +5250,31 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 				walkSubquery(cte.Query, mergedAliases, mergedCols)
 			}
 		}
-		walkTableFunc := func(tf *TableFunc) {
+		walkTableFunc := func(tf *TableFunc, tfAliases, tfCols map[string]bool) {
 			if tf == nil {
 				return
 			}
 			for _, arg := range tf.Args {
-				walkExpr(arg, false, true, mergedAliases, mergedCols)
+				walkExpr(arg, false, true, tfAliases, tfCols)
 			}
 			if tf.JSONTable != nil {
-				walkExpr(tf.JSONTable.CtxExpr, false, true, mergedAliases, mergedCols)
-				walkExpr(tf.JSONTable.PathExpr, false, true, mergedAliases, mergedCols)
+				walkExpr(tf.JSONTable.CtxExpr, false, true, tfAliases, tfCols)
+				walkExpr(tf.JSONTable.PathExpr, false, true, tfAliases, tfCols)
 				for _, ve := range tf.JSONTable.VarExprs {
-					walkExpr(ve, false, true, mergedAliases, mergedCols)
+					walkExpr(ve, false, true, tfAliases, tfCols)
 				}
 				for _, c := range tf.JSONTable.Cols {
-					walkExpr(c.EmpDefExpr, false, true, mergedAliases, mergedCols)
-					walkExpr(c.ErrDefExpr, false, true, mergedAliases, mergedCols)
+					walkExpr(c.EmpDefExpr, false, true, tfAliases, tfCols)
+					walkExpr(c.ErrDefExpr, false, true, tfAliases, tfCols)
 				}
 			}
 		}
 		if sub.From.Subquery != nil {
 			walkSubquery(sub.From.Subquery, mergedAliases, mergedCols)
 		}
-		walkTableFunc(sub.From.TableFunc)
+		// FROM table-function arguments bind in the pre-source (outer) scope,
+		// matching lateralOuterBinding before the function's output columns exist.
+		walkTableFunc(sub.From.TableFunc, outerAliases, outerInnerCols)
 		walkJoin := func(j *JoinClause) {
 			if j == nil {
 				return
@@ -5239,7 +5282,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			if j.Subquery != nil {
 				walkSubquery(j.Subquery, mergedAliases, mergedCols)
 			}
-			walkTableFunc(j.TableFunc)
+			walkTableFunc(j.TableFunc, mergedAliases, mergedCols)
 			if j.leftIdent != nil {
 				walkExpr(j.leftIdent, false, true, mergedAliases, mergedCols)
 			}

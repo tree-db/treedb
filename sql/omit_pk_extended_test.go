@@ -669,6 +669,48 @@ func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
 			t.Fatalf("got (%q, %d), want (\"pk1\", 1)", id, rn)
 		}
 	})
+
+	// 8. Pre-JOIN UNNEST(extra) and JOIN ON x = r.id CROSS JOIN UNNEST(arr) AS x preserve exact semantics.
+	t.Run("join_with_unnest_conservative_semantics", func(t *testing.T) {
+		_, rows1 := queryAllRowsNormalized(t, db, `SELECT e, r.id FROM rr_doc CROSS JOIN UNNEST(extra) AS e JOIN rr_r r ON rr_doc.id = r.id ORDER BY e`)
+		if len(rows1) != 2 || fmt.Sprint(rows1[0][0]) != "9" || fmt.Sprint(rows1[1][0]) != "10" {
+			t.Fatalf("pre-JOIN UNNEST(extra) got %v want [[9 1] [10 1]]", rows1)
+		}
+		_, rows2 := queryAllRowsNormalized(t, db, `SELECT r.id, e FROM rr_l l JOIN rr_r r ON x = r.id CROSS JOIN UNNEST(l.arr) AS e ORDER BY e`)
+		if len(rows2) != 0 {
+			t.Fatalf("expected 0 rows (l.x=99 != r.id=1), got %v", rows2)
+		}
+		// Ensure l.x is retained for JOIN ON alongside post-JOIN UNNEST.
+		if _, err := db.Exec(`INSERT INTO rr_l VALUES (2, 1, 2, 1, ARRAY[10, 20])`); err != nil {
+			t.Fatalf("insert rr_l row 2: %v", err)
+		}
+		_, rows3 := queryAllRowsNormalized(t, db, `SELECT l.id, e FROM rr_l l JOIN rr_r r ON x = r.id CROSS JOIN UNNEST(l.arr) AS e ORDER BY e`)
+		if len(rows3) != 2 || fmt.Sprint(rows3[0][1]) != "10" || fmt.Sprint(rows3[1][1]) != "20" {
+			t.Fatalf("JOIN ON x = r.id CROSS JOIN UNNEST(l.arr) AS e got %v want [[2 10] [2 20]]", rows3)
+		}
+	})
+
+	// 9. Fallible residual WHERE conjunct in JOIN must not be masked by later pushed conjunct.
+	t.Run("join_residual_where_error_not_masked", func(t *testing.T) {
+		rows, err := db.Query(`SELECT l.id, ROW_NUMBER() OVER () FROM rr_l l JOIN rr_r r ON l.id = r.id WHERE div(1, r.den) = 1 AND l.status = 999`)
+		if err == nil {
+			for rows.Next() {
+			}
+			err = rows.Err()
+			_ = rows.Close()
+		}
+		if err == nil {
+			t.Fatalf("expected division-by-zero error from residual WHERE, got nil")
+		}
+	})
+
+	// 10. Nested FROM table-function arg sharing name with output column retains outer column.
+	t.Run("lateral_from_tablefunc_shadowed_output_name", func(t *testing.T) {
+		_, rows := queryAllRowsNormalized(t, db, `SELECT l.id, s.n FROM rr_l l CROSS JOIN LATERAL (SELECT g.n FROM generate_series(1, n) AS g(n)) AS s WHERE l.id = 1 ORDER BY s.n`)
+		if len(rows) != 2 || fmt.Sprint(rows[0][1]) != "1" || fmt.Sprint(rows[1][1]) != "2" {
+			t.Fatalf("got %v want [[1 1] [1 2]]", rows)
+		}
+	})
 }
 
 func BenchmarkOmitPKExtended_AnalyticalQueries(b *testing.B) {

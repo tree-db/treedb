@@ -48,7 +48,8 @@ func WithErrMemoryLimit(err error) Option {
 }
 
 // WithOnSpillDir registers a callback invoked once when the spill temp directory is created.
-// The callback runs while holding the store's directory lock and must not call Dir or Close.
+// The callback runs while holding the store's directory lock and must not call Dir, Close,
+// or AppendChunk on the same Store.
 func WithOnSpillDir(fn func(dir string)) Option {
 	return func(s *Store) {
 		s.onSpillDir = fn
@@ -184,6 +185,12 @@ func NewWithMaxOpen(numParts, maxOpenWriters int, maxMem int64, curMem, peakMem 
 		}
 		if readerBuf < 1024 {
 			readerBuf = 0
+		}
+	}
+	if maxMem > 0 && curMem == nil {
+		curMem = &atomic.Int64{}
+		if peakMem == nil {
+			peakMem = &atomic.Int64{}
 		}
 	}
 	s := &Store{
@@ -717,6 +724,7 @@ func (s *Store) ForEachChunk(
 	var (
 		hdr         [8]byte
 		readPayload int64
+		readRecs    int64
 	)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -726,6 +734,9 @@ func (s *Store) ForEachChunk(
 		if errors.Is(err, io.EOF) {
 			if readPayload != p.diskBytes {
 				return fmt.Errorf("queryspill: truncated spill partition %d: read %d bytes, want %d: %w", partIdx, readPayload, p.diskBytes, io.ErrUnexpectedEOF)
+			}
+			if readRecs != p.recs {
+				return fmt.Errorf("queryspill: spill partition %d record count mismatch: read %d, want %d: %w", partIdx, readRecs, p.recs, io.ErrUnexpectedEOF)
 			}
 			return nil
 		}
@@ -737,10 +748,16 @@ func (s *Store) ForEachChunk(
 		if uint64(rawLen) > uint64(math.MaxInt) || int64(rawLen) > maxFrame || p.diskBytes-readPayload < int64(rawLen) {
 			return fmt.Errorf("queryspill: corrupt spill chunk length %d (max %d, rem %d)", rawLen, maxFrame, p.diskBytes-readPayload)
 		}
-		n := int(rawLen)
-		if n == 0 {
+		if rawLen == 0 {
+			if rawRecs != 0 {
+				return fmt.Errorf("queryspill: corrupt zero-length spill chunk with %d records", rawRecs)
+			}
 			continue
 		}
+		if int64(rawRecs) > p.recs-readRecs {
+			return fmt.Errorf("queryspill: corrupt spill chunk record count %d (rem %d)", rawRecs, p.recs-readRecs)
+		}
+		n := int(rawLen)
 		buf := *scratch
 		if cap(buf) < n {
 			*scratch = nil
@@ -754,6 +771,7 @@ func (s *Store) ForEachChunk(
 			return fmt.Errorf("queryspill: read spill chunk body: %w", err)
 		}
 		readPayload += int64(n)
+		readRecs += int64(rawRecs)
 		if err := fn(buf, int(rawRecs)); err != nil {
 			return err
 		}
@@ -761,8 +779,9 @@ func (s *Store) ForEachChunk(
 }
 
 // ReleasePartition closes any open writer for partIdx, releases its writer-buffer
-// memory reservation, and removes its backing file from disk. It must not be called
-// concurrently with AppendChunk on the same partIdx.
+// memory reservation, and removes its backing file from disk. The writer slot and
+// partition busy flag remain held until Close and Remove finish so openWriters never
+// exceeds maxOpenWriters and concurrent AppendChunk calls cannot race with unlink.
 func (s *Store) ReleasePartition(partIdx int) {
 	if s == nil || partIdx < 0 || partIdx >= len(s.parts) {
 		return
@@ -772,6 +791,7 @@ func (s *Store) ReleasePartition(partIdx int) {
 	for p.busy {
 		s.writerCond.Wait()
 	}
+	p.busy = true
 	freed := p.bufBytes
 	p.bufBytes = 0
 	p.bw = nil
@@ -779,7 +799,6 @@ func (s *Store) ReleasePartition(partIdx int) {
 	p.file = nil
 	if f != nil {
 		s.removeFromOpenQueueLocked(partIdx)
-		s.openWriters--
 	}
 	path := p.path
 	p.path = ""
@@ -787,7 +806,6 @@ func (s *Store) ReleasePartition(partIdx int) {
 	p.recs = 0
 	p.diskBytes = 0
 	p.maxChunkBytes = 0
-	s.writerCond.Broadcast()
 	s.writerMu.Unlock()
 	if f != nil {
 		_ = f.Close()
@@ -798,6 +816,13 @@ func (s *Store) ReleasePartition(partIdx int) {
 	if path != "" {
 		_ = os.Remove(path)
 	}
+	s.writerMu.Lock()
+	if f != nil {
+		s.openWriters--
+	}
+	p.busy = false
+	s.writerCond.Broadcast()
+	s.writerMu.Unlock()
 }
 
 // Close closes all open writer file descriptors (Windows-safe close-before-remove),

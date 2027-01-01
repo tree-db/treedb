@@ -356,4 +356,39 @@ func TestQuerySpillStore_HardeningAndNilSafety(t *testing.T) {
 	if store.PartitionRecCount(0) != 0 || store.PartitionDiskBytes(0) != 0 || store.PartitionMaxChunkBytes(0) != 0 {
 		t.Fatalf("expected partition counters cleared after Close")
 	}
+
+	// Verify positive maxMem with nil curMem allocates an internal counter and enforces read limit.
+	internalStore := New(2, 128, nil, nil, "")
+	defer internalStore.Close()
+	if err := internalStore.AppendChunk(0, bytes.Repeat([]byte("b"), 200), 2); err != nil {
+		t.Fatalf("internalStore AppendChunk: %v", err)
+	}
+	if err := internalStore.SealForRead(); err != nil {
+		t.Fatalf("internalStore SealForRead: %v", err)
+	}
+	if err := internalStore.ForEachChunk(ctx, 0, nil, func([]byte, int) error { return nil }); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded with nil curMem and oversized frame, got %v", err)
+	}
+
+	// Verify ForEachChunk rejects mismatched record counts in frame headers.
+	rcStore := New(2, 1<<20, nil, nil, "")
+	defer rcStore.Close()
+	if err := rcStore.AppendChunk(0, []byte("abcd"), 3); err != nil {
+		t.Fatalf("rcStore AppendChunk: %v", err)
+	}
+	if err := rcStore.SealForRead(); err != nil {
+		t.Fatalf("rcStore SealForRead: %v", err)
+	}
+	rcPath := filepath.Join(rcStore.Dir(), "part_0000.bin")
+	raw, err := os.ReadFile(rcPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	raw[4] = 2 // tamper recCount from 3 -> 2 while keeping payload length identical
+	if err := os.WriteFile(rcPath, raw, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := rcStore.ForEachChunk(ctx, 0, nil, func([]byte, int) error { return nil }); err == nil {
+		t.Fatalf("expected error on mismatched spill record count")
+	}
 }

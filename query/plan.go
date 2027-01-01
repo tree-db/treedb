@@ -59,7 +59,7 @@ type QueryOptions struct {
 	// QueryResult.Rows. When honored, QueryResult.Rows is left empty and rows are
 	// delivered serialized with owned value buffers; executors that do not yet
 	// support streaming may ignore GroupRowSink and populate QueryResult.Rows.
-	GroupRowSink func(Row) error
+	GroupRowSink func(Row) error `json:"-"`
 }
 
 func (o QueryOptions) effectiveMaxMemoryBytes() int64 {

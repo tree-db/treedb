@@ -46,7 +46,7 @@ func assertDecodedDocsEqual(t *testing.T, payload []byte, collection string, wan
 
 func defaultStrictAutoIntent() compresspolicy.Intent {
 	return compresspolicy.Intent{
-		Goal:       compresspolicy.GoalAuto,
+		Goal:       compresspolicy.GoalBalanced,
 		Tier:       compresspolicy.TierGen0CommandWAL,
 		Durability: compresspolicy.DurabilityStrictFsync,
 	}
@@ -128,7 +128,7 @@ func TestCommandWALCodecCache_SteadyStateAndReprobe(t *testing.T) {
 		}
 		if i == 0 {
 			wantCounters = counters
-			if counters.RequestedIntent != "auto" || counters.EffectiveIntent != "wal:balanced" || counters.SkipReason != "none" || counters.HoldoffActive {
+			if counters.RequestedIntent != "balanced" || counters.EffectiveIntent != "wal:balanced" || counters.SkipReason != "none" || counters.HoldoffActive {
 				t.Fatalf("batch 0 unexpected counters: %+v", counters)
 			}
 			var wantCodec uint64
@@ -166,7 +166,7 @@ func TestCommandWALCodecCache_SteadyStateAndReprobe(t *testing.T) {
 	if ver := binary.LittleEndian.Uint16(zOut[0:2]); ver != collectionBatchPayloadVersionZstd {
 		t.Fatalf("cached ZSTD version=%d want %d", ver, collectionBatchPayloadVersionZstd)
 	}
-	if zCounters.RequestedIntent != "auto" || zCounters.EffectiveIntent != "wal:balanced" || zCounters.WinnerCodec != "zstd" || zCounters.SkipReason != "none" || zCounters.HoldoffActive {
+	if zCounters.RequestedIntent != "balanced" || zCounters.EffectiveIntent != "wal:balanced" || zCounters.WinnerCodec != "zstd" || zCounters.SkipReason != "none" || zCounters.HoldoffActive {
 		t.Fatalf("cached ZSTD unexpected counters: %+v", zCounters)
 	}
 	assertDecodedDocsEqual(t, zOut, collection, ordered)
@@ -225,7 +225,7 @@ func TestCommandWALCodecCache_IncompressibleInvalidation(t *testing.T) {
 	if ver := binary.LittleEndian.Uint16(rawOut1[0:2]); ver != collectionBatchPayloadVersionRaw {
 		t.Fatalf("incomp 1 version=%d want raw (%d)", ver, collectionBatchPayloadVersionRaw)
 	}
-	if c1.RequestedIntent != "auto" || c1.EffectiveIntent != "wal:balanced" || c1.WinnerCodec != "raw" || c1.SkipReason != "no_beneficial_candidate" || c1.HoldoffActive {
+	if c1.RequestedIntent != "balanced" || c1.EffectiveIntent != "wal:balanced" || c1.WinnerCodec != "raw" || c1.SkipReason != "no_beneficial_candidate" || c1.HoldoffActive {
 		t.Fatalf("incomp 1 unexpected counters: %+v", c1)
 	}
 	if got := slot.state.Load(); got != 0 {
@@ -257,7 +257,7 @@ func TestCommandWALCodecCache_IncompressibleInvalidation(t *testing.T) {
 	if ver := binary.LittleEndian.Uint16(rawOut3[0:2]); ver != collectionBatchPayloadVersionRaw {
 		t.Fatalf("incomp 3 version=%d want raw (%d)", ver, collectionBatchPayloadVersionRaw)
 	}
-	if c3.RequestedIntent != "auto" || c3.EffectiveIntent != "wal:balanced" || c3.WinnerCodec != "raw" || c3.SkipReason != "no_beneficial_candidate" || c3.HoldoffActive {
+	if c3.RequestedIntent != "balanced" || c3.EffectiveIntent != "wal:balanced" || c3.WinnerCodec != "raw" || c3.SkipReason != "no_beneficial_candidate" || c3.HoldoffActive {
 		t.Fatalf("incomp 3 unexpected counters: %+v", c3)
 	}
 	if count := (slot.state.Load() >> commandWALCountShift) & commandWALCountMask; count != 1 {
@@ -336,7 +336,6 @@ func TestCommandWALCodecCache_NonDefaultIntentBypassesCache(t *testing.T) {
 		setHook        bool
 		expectCompress bool
 	}{
-		{name: "GoalBalanced", intent: with(func(in *compresspolicy.Intent) { in.Goal = compresspolicy.GoalBalanced }), expectCompress: true},
 		{name: "GoalStorageDense", intent: with(func(in *compresspolicy.Intent) { in.Goal = compresspolicy.GoalStorageDense }), expectCompress: true},
 		{name: "GoalWriteSpeed", intent: with(func(in *compresspolicy.Intent) { in.Goal = compresspolicy.GoalWriteSpeed }), expectCompress: true},
 		{name: "GoalReadLatency", intent: with(func(in *compresspolicy.Intent) { in.Goal = compresspolicy.GoalReadLatency }), expectCompress: true},
@@ -404,6 +403,82 @@ func TestCommandWALCodecCache_NonDefaultIntentBypassesCache(t *testing.T) {
 			}
 		})
 	}
+	// GoalAuto caches MinLZ/Raw and ignores a stale commandWALCachedZSTD slot
+	// (never emitting ZSTD).
+	t.Run("GoalAuto_MinLZAndRawCacheIgnoresStaleZSTD", func(t *testing.T) {
+		resetCommandWALCodecCacheForTest()
+		t.Cleanup(resetCommandWALCodecCacheForTest)
+
+		const col = "items_auto_minlz_cache"
+		docs := makeJSONCollectionBatchForWALTest(64 << 10)
+		ordered, err := canonicalCollectionDocuments(docs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total, err := collectionInsertBatchRawLen(col, ordered)
+		if err != nil {
+			t.Fatal(err)
+		}
+		autoIntent := compresspolicy.Intent{
+			Goal:       compresspolicy.GoalAuto,
+			Tier:       compresspolicy.TierGen0CommandWAL,
+			Durability: compresspolicy.DurabilityStrictFsync,
+		}
+		slot, tag := commandWALCodecCacheSlotForMode(col, total, false)
+
+		// Pre-seed ZSTD on the GoalAuto slot to verify !allowZSTD never emits ZSTD.
+		slot.store(tag, commandWALCachedZSTD)
+		out, c, err := EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(nil, col, docs, autoIntent)
+		if err != nil {
+			t.Fatalf("GoalAuto with stale ZSTD slot: %v", err)
+		}
+		if ver := binary.LittleEndian.Uint16(out[0:2]); ver != collectionBatchPayloadVersionMinLZ {
+			t.Fatalf("GoalAuto must not emit ZSTD from stale cache slot: ver=%d counters=%+v", ver, c)
+		}
+		if c.RequestedIntent != "auto" || c.EffectiveIntent != "auto" || c.WinnerCodec != "minlz" || c.SkipReason != "none" {
+			t.Fatalf("GoalAuto unexpected counters: %+v", c)
+		}
+		if gotCodec := slot.state.Load() & commandWALCodecMask; gotCodec != commandWALCachedMinLZ {
+			t.Fatalf("expected GoalAuto to cache MinLZ after replacing stale ZSTD, got codec=%d", gotCodec)
+		}
+		assertDecodedDocsEqual(t, out, col, ordered)
+
+		// Next GoalAuto call hits the cached MinLZ slot cleanly.
+		hitOut, hitC, err := EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(nil, col, docs, autoIntent)
+		if err != nil {
+			t.Fatalf("GoalAuto cache hit: %v", err)
+		}
+		if ver := binary.LittleEndian.Uint16(hitOut[0:2]); ver != collectionBatchPayloadVersionMinLZ || hitC != c {
+			t.Fatalf("GoalAuto hit mismatch: ver=%d counters=%+v want=%+v", binary.LittleEndian.Uint16(hitOut[0:2]), hitC, c)
+		}
+		if gotCount := (slot.state.Load() >> commandWALCountShift) & commandWALCountMask; gotCount != 1 {
+			t.Fatalf("GoalAuto expected hit count=1, got %d", gotCount)
+		}
+
+		// Incompressible batch under GoalAuto caches Raw.
+		const colIncomp = "items_auto_incomp_cache"
+		incompDocs := makeIncompressibleCollectionBatchForCacheTest(1234, 64<<10)
+		incompOrdered, err := canonicalCollectionDocuments(incompDocs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		incompTotal, err := collectionInsertBatchRawLen(colIncomp, incompOrdered)
+		if err != nil {
+			t.Fatal(err)
+		}
+		incompSlot, incompTag := commandWALCodecCacheSlotForMode(colIncomp, incompTotal, false)
+		rawOut, rawC, err := EncodeCollectionInsertBatchByIDPayloadWithIntentAndStatsTo(nil, colIncomp, incompDocs, autoIntent)
+		if err != nil {
+			t.Fatalf("GoalAuto incompressible: %v", err)
+		}
+		if ver := binary.LittleEndian.Uint16(rawOut[0:2]); ver != collectionBatchPayloadVersionRaw || rawC.WinnerCodec != "raw" {
+			t.Fatalf("GoalAuto incompressible expected raw, got ver=%d counters=%+v", binary.LittleEndian.Uint16(rawOut[0:2]), rawC)
+		}
+		if state := incompSlot.state.Load(); (state&commandWALCodecMask) != commandWALCachedRaw || ((state>>commandWALTagShift)&commandWALTagMask) != incompTag {
+			t.Fatalf("GoalAuto incompressible expected cached raw, got state=%#x", state)
+		}
+		assertDecodedDocsEqual(t, rawOut, colIncomp, incompOrdered)
+	})
 }
 
 func TestCommandWALCodecCache_ConcurrentRace(t *testing.T) {

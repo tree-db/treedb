@@ -116,7 +116,8 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 	}
 	testCommandWALEncodeElapsed = prevPolicyHook
 
-	// Competition under GoalAuto + StrictFsync: fast MinLZ beats ZSTD; tied encode cost lets ZSTD v7 win.
+	// Competition under GoalBalanced + StrictFsync: fast MinLZ beats ZSTD; tied encode cost lets ZSTD v7 win.
+	// Under GoalAuto + StrictFsync, Gen0 Command WAL always selects MinLZ (#2487).
 	prevHook := testCommandWALEncodeElapsed
 	t.Cleanup(func() { testCommandWALEncodeElapsed = prevHook })
 
@@ -127,7 +128,7 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 		return 100000
 	}
 	fastOut, fastComp, fastDec := CompressRawKVBatchPayloadWithIntent(nil, raw, compresspolicy.Intent{
-		Goal:       compresspolicy.GoalAuto,
+		Goal:       compresspolicy.GoalBalanced,
 		Tier:       compresspolicy.TierGen0CommandWAL,
 		Durability: compresspolicy.DurabilityStrictFsync,
 	}, true)
@@ -138,8 +139,17 @@ func TestCommandFrame_RawKVBatchV7ZSTDRoundTripCorruptRejectAndCompetition(t *te
 	testCommandWALEncodeElapsed = func(codec valuelog.BlockCodec, measured int64) int64 {
 		return 1000
 	}
-	tiedOut, tiedComp, tiedDec := CompressRawKVBatchPayloadWithIntent(nil, compRaw, compresspolicy.Intent{
+	autoOut, autoComp, autoDec := CompressRawKVBatchPayloadWithIntent(nil, compRaw, compresspolicy.Intent{
 		Goal:       compresspolicy.GoalAuto,
+		Tier:       compresspolicy.TierGen0CommandWAL,
+		Durability: compresspolicy.DurabilityStrictFsync,
+	}, true)
+	if !autoComp || binary.LittleEndian.Uint16(autoOut[0:2]) != rawKVBatchPayloadVersionMinLZ {
+		t.Fatalf("expected GoalAuto strict_fsync to select MinLZ v5 even when encode cost is tied: comp=%t ver=%d dec=%+v", autoComp, binary.LittleEndian.Uint16(autoOut[0:2]), autoDec)
+	}
+
+	tiedOut, tiedComp, tiedDec := CompressRawKVBatchPayloadWithIntent(nil, compRaw, compresspolicy.Intent{
+		Goal:       compresspolicy.GoalBalanced,
 		Tier:       compresspolicy.TierGen0CommandWAL,
 		Durability: compresspolicy.DurabilityStrictFsync,
 	}, true)
@@ -267,25 +277,37 @@ func TestCommandFrameBSONColumnar_CompetesZSTDUnderDenseAndStrictFsync(t *testin
 		t.Fatalf("GoalStorageDense expected v6 BSON-columnar ZSTD, got ver=%d counters=%+v", ver, denseC)
 	}
 
-	// GoalAuto + StrictFsync with tied encode cost -> v6 ZSTD MUST beat v7 MinLZ
+	// GoalBalanced + StrictFsync with tied encode cost -> v6 ZSTD MUST beat v7 MinLZ
 	// (previously impossible due to the unconditional CompeteMinLZFirst short-circuit).
 	prevHook := testCommandWALEncodeElapsed
 	t.Cleanup(func() { testCommandWALEncodeElapsed = prevHook })
 	testCommandWALEncodeElapsed = func(codec valuelog.BlockCodec, measured int64) int64 {
 		return 1000
 	}
-	tiedOut, tiedC, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(nil, "events", docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync)
+	tiedOut, tiedC, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(nil, "events", docs, compresspolicy.GoalBalanced, compresspolicy.DurabilityStrictFsync)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ver := binary.LittleEndian.Uint16(tiedOut[0:2]); ver != collectionBatchPayloadVersionBSONColumnarZstd {
-		t.Fatalf("GoalAuto strict_fsync tied cost expected v6 BSON-columnar ZSTD, got ver=%d counters=%+v", ver, tiedC)
+		t.Fatalf("GoalBalanced strict_fsync tied cost expected v6 BSON-columnar ZSTD, got ver=%d counters=%+v", ver, tiedC)
 	}
 	if decoded, err := DecodeCollectionInsertBatchByIDPayload(tiedOut); err != nil || len(decoded.Documents) != len(docs) {
 		t.Fatalf("DecodeCollectionInsertBatchByIDPayload(v6): n=%d err=%v", len(decoded.Documents), err)
 	}
 
-	// GoalAuto + StrictFsync on comparable-ratio BSON (shared prefix + random tail)
+	// GoalAuto + StrictFsync with tied encode cost -> v7 BSON-columnar MinLZ (#2487).
+	autoOut, autoC, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(nil, "events", docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver := binary.LittleEndian.Uint16(autoOut[0:2]); ver != collectionBatchPayloadVersionBSONColumnarMinLZ {
+		t.Fatalf("GoalAuto strict_fsync tied cost expected v7 BSON-columnar MinLZ, got ver=%d counters=%+v", ver, autoC)
+	}
+	if decoded, err := DecodeCollectionInsertBatchByIDPayload(autoOut); err != nil || len(decoded.Documents) != len(docs) {
+		t.Fatalf("DecodeCollectionInsertBatchByIDPayload(v7 auto): n=%d err=%v", len(decoded.Documents), err)
+	}
+
+	// GoalBalanced + StrictFsync on comparable-ratio BSON (shared prefix + random tail)
 	// with faster MinLZ -> v7 BSON-columnar MinLZ wins.
 	noisyDocs := make([]CollectionDocument, 256)
 	shared := string(bytes.Repeat([]byte("cp7-bson-shared-"), 8))
@@ -306,12 +328,12 @@ func TestCommandFrameBSONColumnar_CompetesZSTDUnderDenseAndStrictFsync(t *testin
 		}
 		return 100000
 	}
-	fastOut, fastC, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(nil, "events", noisyDocs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync)
+	fastOut, fastC, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(nil, "events", noisyDocs, compresspolicy.GoalBalanced, compresspolicy.DurabilityStrictFsync)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ver := binary.LittleEndian.Uint16(fastOut[0:2]); ver != collectionBatchPayloadVersionBSONColumnarMinLZ {
-		t.Fatalf("GoalAuto strict_fsync fast MinLZ on comparable-ratio BSON expected v7 BSON-columnar MinLZ, got ver=%d counters=%+v", ver, fastC)
+		t.Fatalf("GoalBalanced strict_fsync fast MinLZ on comparable-ratio BSON expected v7 BSON-columnar MinLZ, got ver=%d counters=%+v", ver, fastC)
 	}
 	if decoded, err := DecodeCollectionInsertBatchByIDPayload(fastOut); err != nil || len(decoded.Documents) != len(noisyDocs) {
 		t.Fatalf("DecodeCollectionInsertBatchByIDPayload(v7): n=%d err=%v", len(decoded.Documents), err)

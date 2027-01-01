@@ -29,7 +29,8 @@ const (
 	gen0MaxCandidateRatio            = 4.0
 	gen0CommandWALCompressMinBytes   = 16 << 10
 	gen0CommandWALCompressMaxBytes   = 128 << 20
-	gen0CommandWALMinSavingsFraction = 0.125 // >= 12.5% reduction required
+	gen0CommandWALMinLZMaxBlockBytes = 8 << 20 // matches minlz.MaxBlockSize
+	gen0CommandWALMinSavingsFraction = 0.125   // >= 12.5% reduction required
 )
 
 // Gen0CandidateStats holds measured empirical compression ratio and encode
@@ -270,10 +271,12 @@ func ScoreGen0Candidate(intent Intent, offStats Gen0CandidateStats, cand Gen0Can
 // Rules:
 //   - GoalOff, small/oversized payloads, or incompressible probe (ratio >= 0.96)
 //     return CommandWALModeRaw.
-//   - GoalWriteSpeed, GoalReadLatency, DurabilityNoFsync, and DurabilityRelaxed
-//     never use ZSTD; they return CommandWALModeMinLZ.
-//   - DurabilityStrictFsync (and GoalStorageDense under strict fsync) enables
-//     MinLZ-vs-ZSTD competition (CommandWALModeZSTD with CompeteMinLZFirst).
+//   - GoalWriteSpeed, GoalReadLatency, DurabilityNoFsync, DurabilityRelaxed,
+//     and GoalAuto for single-block MinLZ payloads (<= 8 MiB) never use ZSTD;
+//     they return CommandWALModeMinLZ.
+//   - Explicit GoalBalanced, GoalStorageDense, and GoalAuto payloads above
+//     8 MiB (where single-block MinLZ cannot run, e.g. 64 MiB bulk ingests)
+//     under DurabilityStrictFsync enable ZSTD (CommandWALModeZSTD).
 func ResolveCommandWALCompression(goal CompressionGoal, durability DurabilitySensitivity, rawLen int, probeRatio float64) CommandWALDecision {
 	reqGoal := goal
 	if !goal.Valid() {
@@ -336,8 +339,17 @@ func ResolveCommandWALCompression(goal CompressionGoal, durability DurabilitySen
 		Durability: durability,
 	}, StreamObservation{PayloadBytes: rawLen})
 
-	// Never use ZSTD on latency/write-speed goals or non-fsync/relaxed durability.
+	// Never use ZSTD on latency/write-speed goals, non-fsync/relaxed durability,
+	// or GoalAuto payloads within MinLZ's 8 MiB single-block limit. Gen 0 Command
+	// WAL frames are ephemeral crash-recovery logs discarded on checkpoint; on
+	// bare-metal host111 NVMe (c=8192, p=32 b=256, fdatasync avg 29 us, 167.7x
+	// coalesced), MinLZ-only (689,785.8 TPS, tx_p99=34.79ms) beats both GoalAuto
+	// ZSTD competition (679,587.8 TPS, tx_p99=36.24ms, ZSTD burning 3.16%-5.24%
+	// CPU) and raw (643,511.9 TPS, tx_p99=46.45ms). Above 8 MiB (e.g. default
+	// 64 MiB bulk ingests), single-block MinLZ cannot run, so GoalAuto falls
+	// back to ZSTD under DurabilityStrictFsync instead of writing raw (#2487).
 	if goal == GoalWriteSpeed || goal == GoalReadLatency ||
+		(goal == GoalAuto && rawLen <= gen0CommandWALMinLZMaxBlockBytes) ||
 		durability == DurabilityNoFsync || durability == DurabilityRelaxed {
 		return CommandWALDecision{
 			Mode:              CommandWALModeMinLZ,
@@ -353,9 +365,10 @@ func ResolveCommandWALCompression(goal CompressionGoal, durability DurabilitySen
 		}
 	}
 
-	// DurabilityStrictFsync (including GoalStorageDense, GoalBalanced, GoalAuto):
-	// compete MinLZ vs ZSTD so ZSTD is used when it saves meaningful fsync bytes.
-	competeFirst := goal != GoalStorageDense
+	// DurabilityStrictFsync (GoalStorageDense, explicit GoalBalanced, or
+	// GoalAuto > 8 MiB): enable ZSTD (competing MinLZ vs ZSTD when within
+	// MinLZ's 8 MiB single-block limit).
+	competeFirst := goal != GoalStorageDense && rawLen <= gen0CommandWALMinLZMaxBlockBytes
 	winner := "zstd"
 	if competeFirst {
 		winner = "minlz"

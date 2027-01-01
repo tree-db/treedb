@@ -1105,6 +1105,14 @@ type txnKeyVerTable struct {
 	colExtra     []string
 	colExtraMap  map[string]uint16
 	colSaturated bool
+	gen          uint32
+}
+
+func (t *txnKeyVerTable) bumpGen() {
+	t.gen++
+	if t.gen == 0 {
+		t.gen = 1
+	}
 }
 
 func txnKeyVerTag(colID uint16, h uint64) uint64 {
@@ -1183,6 +1191,7 @@ func (t *txnKeyVerTable) compactColIDs() {
 	t.colCount = newCount
 	t.colExtra = newExtra
 	t.colExtraMap = newExtraMap
+	t.bumpGen()
 }
 
 func (t *txnKeyVerTable) internColID(colName string) (uint16, bool) {
@@ -1234,6 +1243,7 @@ func (t *txnKeyVerTable) grow() {
 		newSlots[pos] = *sl
 	}
 	t.slots = newSlots
+	t.bumpGen()
 }
 
 func (t *txnKeyVerTable) getHash(h uint64, colName, docKey string) (uint64, bool) {
@@ -1260,6 +1270,53 @@ func (t *txnKeyVerTable) getHash(h uint64, colName, docKey string) (uint64, bool
 		}
 		pos = (pos + 1) & mask
 	}
+}
+
+func (t *txnKeyVerTable) getHashHint(h uint64, colName, docKey string) (uint64, uint32, uint32, bool) {
+	if t.count == 0 || len(t.slots) == 0 {
+		return 0, 0, 0, false
+	}
+	colID := t.lookupColID(colName)
+	if colID == 0 {
+		return 0, 0, 0, false
+	}
+	if h == 0 {
+		h = txnRebaseInFlightHash(colName, docKey)
+	}
+	tag := txnKeyVerTag(colID, h)
+	mask := uint64(len(t.slots) - 1)
+	pos := h & mask
+	for {
+		sl := &t.slots[pos]
+		if sl.tag == 0 {
+			return 0, 0, 0, false
+		}
+		if sl.tag == tag && sl.docKey == docKey {
+			if t.gen == 0 {
+				t.gen = 1
+			}
+			return sl.seq, uint32(pos + 1), t.gen, true
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *txnKeyVerTable) updateExistingHashHint(newSeq uint64, hint, gen uint32) bool {
+	if hint == 0 || gen == 0 || gen != t.gen || t.count == 0 {
+		return false
+	}
+	idx := int(hint - 1)
+	if idx >= len(t.slots) {
+		return false
+	}
+	sl := &t.slots[idx]
+	if sl.tag == 0 {
+		return false
+	}
+	if newSeq > sl.seq {
+		sl.seq = newSeq
+	}
+	return true
 }
 
 func (t *txnKeyVerTable) updateExistingHash(h uint64, colName, docKey string, newSeq uint64) bool {
@@ -1308,6 +1365,9 @@ func (t *txnKeyVerTable) insertOwnedHash(h uint64, colName, ownedDocKey string, 
 	for {
 		sl := &t.slots[pos]
 		if sl.tag == 0 {
+			if t.gen == 0 {
+				t.gen = 1
+			}
 			*sl = txnKeyVerSlot{
 				tag:    tag,
 				docKey: ownedDocKey,
@@ -1334,6 +1394,7 @@ func (t *txnKeyVerTable) deleteAtCounted(hole uint64) int {
 	mask := uint64(len(t.slots) - 1)
 	t.count--
 	t.colSaturated = false
+	t.bumpGen()
 	steps := 1
 	cur := (hole + 1) & mask
 	for {
@@ -1389,6 +1450,7 @@ func (t *txnKeyVerTable) reset(dropBacking bool) {
 	} else if len(t.slots) > 0 {
 		clear(t.slots)
 	}
+	t.bumpGen()
 }
 
 type txnKeyVerShard struct {
@@ -12873,6 +12935,24 @@ func (tx *Transaction) checkKeyVersionConflictShardLockedHash(s *txnKeyVerShard,
 	return false
 }
 
+func (tx *Transaction) checkKeyVersionConflictShardLockedHashHint(s *txnKeyVerShard, keyHash uint64, colName, docKey string, baseSeq uint64, hint *uint32, gen *uint32) bool {
+	if hint != nil && gen != nil {
+		*hint = 0
+		*gen = 0
+	}
+	if s.evictedSeq > baseSeq {
+		return true
+	}
+	if ver, h, g, ok := s.keyVersTbl.getHashHint(keyHash, colName, docKey); ok {
+		if hint != nil && gen != nil {
+			*hint = h
+			*gen = g
+		}
+		return ver > baseSeq
+	}
+	return false
+}
+
 func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) bool {
 	cs := tx.getCommitState()
 	baseSeq := tx.keyBaseSeqLocked(tx.lookupColLocked(colName), docKey)
@@ -12941,10 +13021,30 @@ func (tx *Transaction) recordCommittedKeyInLockedShardHash(
 	crossScannedMask *uint64,
 	preReserved *int,
 ) {
+	tx.recordCommittedKeyInLockedShardHashHint(cs, s, shardIdx, heldShardMask, keyHash, colName, docKey, newSeq, minSeq, crossScannedMask, preReserved, 0, 0)
+}
+
+func (tx *Transaction) recordCommittedKeyInLockedShardHashHint(
+	cs *txnCommitShardTable,
+	s *txnKeyVerShard,
+	shardIdx int,
+	heldShardMask uint64,
+	keyHash uint64,
+	colName, docKey string,
+	newSeq uint64,
+	minSeq *uint64,
+	crossScannedMask *uint64,
+	preReserved *int,
+	keyVerHint uint32,
+	keyVerGen uint32,
+) {
 	if tx.cold != nil && len(tx.cold.noopRebaseKeys) > 0 {
 		if tx.isNoopRebaseKeyLocked(txnKeyID{collection: colName, docID: docKey}) {
 			return
 		}
+	}
+	if s.keyVersTbl.updateExistingHashHint(newSeq, keyVerHint, keyVerGen) {
+		return
 	}
 	if keyHash == 0 {
 		keyHash = txnRebaseInFlightHash(colName, docKey)
@@ -12953,11 +13053,13 @@ func (tx *Transaction) recordCommittedKeyInLockedShardHash(
 		return
 	}
 	cs.markShardDirty(shardIdx)
+	shardBit := uint64(1) << uint(shardIdx)
 	if s.pruneAt == 0 {
 		s.pruneAt = txnKeyVerShardMaxEntries
 	}
 	if s.entryCount >= s.pruneAt {
 		*minSeq = tx.manager.minActiveTxnSeq(tx)
+		*crossScannedMask |= shardBit
 		cs.pruneStaleShardLocked(s, *minSeq)
 		updateShardPruneAtLocked(s)
 	}
@@ -12970,7 +13072,6 @@ func (tx *Transaction) recordCommittedKeyInLockedShardHash(
 	}
 	if !reserved {
 		*minSeq = tx.manager.minActiveTxnSeq(tx)
-		shardBit := uint64(1) << uint(shardIdx)
 		if *crossScannedMask&shardBit == 0 {
 			*crossScannedMask |= shardBit
 			deleted := cs.pruneStaleShardLocked(s, *minSeq)
@@ -12998,6 +13099,18 @@ func (tx *Transaction) recordCommittedKeyInLockedShardHash(
 	}
 	if !reserved {
 		return
+	}
+	if tx.manager != nil {
+		if nSlots := len(s.keyVersTbl.slots); nSlots >= txnKeyVerShardMaxEntries*2 &&
+			(s.keyVersTbl.count+1)*10 >= nSlots*6 &&
+			*crossScannedMask&shardBit == 0 {
+			*minSeq = tx.manager.minActiveTxnSeq(tx)
+			if s.minVer == 0 || *minSeq >= s.minVer {
+				*crossScannedMask |= shardBit
+				cs.pruneStaleShardLocked(s, *minSeq)
+				updateShardPruneAtLocked(s)
+			}
+		}
 	}
 	ownedDocID := s.internDocIDLocked(docKey)
 	if !s.keyVersTbl.insertOwnedHash(keyHash, colName, ownedDocID, newSeq) {
@@ -13310,6 +13423,8 @@ type txnShardKeyOp struct {
 	docKey           string
 	baseSeq          uint64
 	hash             uint64
+	keyVerHint       uint32
+	keyVerGen        uint32
 	shardIdx         uint8
 	isWrite          bool
 	isRebase         bool
@@ -13410,18 +13525,24 @@ func (p *txnNativeCommitPrep) resetHookState() {
 			globalTxnKeyIDSlicePool.put(rk)
 		}
 	}
-	clear(p.hookReservedCols)
+	if len(p.hookReservedCols) > 0 {
+		clear(p.hookReservedCols)
+	}
 	p.hookReservedCols = nil
 	if cap(p.hookShardOpsRaw) > txnNativeCommitPrepPoolMaxCap {
 		p.hookShardOpsRaw = nil
 	} else {
-		clear(p.hookShardOpsRaw)
+		if len(p.hookShardOpsRaw) > 0 {
+			clear(p.hookShardOpsRaw)
+		}
 		p.hookShardOpsRaw = p.hookShardOpsRaw[:0]
 	}
 	if cap(p.hookShardOps) > txnNativeCommitPrepPoolMaxCap {
 		p.hookShardOps = nil
 	} else {
-		clear(p.hookShardOps)
+		if len(p.hookShardOps) > 0 {
+			clear(p.hookShardOps)
+		}
 		p.hookShardOps = p.hookShardOps[:0]
 	}
 	p.hookMergedIDs = resetPooledByteSlices(p.hookMergedIDs, txnNativeCommitPrepPoolMaxCap)
@@ -13430,7 +13551,9 @@ func (p *txnNativeCommitPrep) resetHookState() {
 		if cap(p.pendingLiveItems) > txnNativeCommitPrepPoolMaxCap {
 			p.pendingLiveItems = nil
 		} else {
-			clear(p.pendingLiveItems[:cap(p.pendingLiveItems)])
+			if len(p.pendingLiveItems) > 0 {
+				clear(p.pendingLiveItems)
+			}
 			p.pendingLiveItems = p.pendingLiveItems[:0]
 		}
 	}
@@ -13439,7 +13562,9 @@ func (p *txnNativeCommitPrep) resetHookState() {
 		if cap(p.hookWaveRebase) > txnNativeCommitPrepPoolMaxCap {
 			p.hookWaveRebase = nil
 		} else {
-			clear(p.hookWaveRebase)
+			if len(p.hookWaveRebase) > 0 {
+				clear(p.hookWaveRebase)
+			}
 			p.hookWaveRebase = p.hookWaveRebase[:0]
 		}
 	}
@@ -13447,7 +13572,6 @@ func (p *txnNativeCommitPrep) resetHookState() {
 		if cap(p.hookWaveWasFast) > txnNativeCommitPrepPoolMaxCap {
 			p.hookWaveWasFast = nil
 		} else {
-			clear(p.hookWaveWasFast)
 			p.hookWaveWasFast = p.hookWaveWasFast[:0]
 		}
 	}
@@ -13455,7 +13579,6 @@ func (p *txnNativeCommitPrep) resetHookState() {
 		if cap(p.hookWaveFastFlags) > txnNativeCommitPrepPoolMaxCap {
 			p.hookWaveFastFlags = nil
 		} else {
-			clear(p.hookWaveFastFlags)
 			p.hookWaveFastFlags = p.hookWaveFastFlags[:0]
 		}
 	}
@@ -13595,7 +13718,7 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 					continue
 				}
 				if recordKeys {
-					tx.recordCommittedKeyInLockedShardHash(cs, s, idx, uint64(1)<<uint(idx), op.hash, op.colName, op.docKey, newSeq, &minSeq, &crossScannedMask, &preReserved)
+					tx.recordCommittedKeyInLockedShardHashHint(cs, s, idx, uint64(1)<<uint(idx), op.hash, op.colName, op.docKey, newSeq, &minSeq, &crossScannedMask, &preReserved, op.keyVerHint, op.keyVerGen)
 				}
 				if op.allowRebaseShare {
 					if entry := s.inFlightRebase.decOrDeleteHash(op.hash, op.colName, op.docKey); entry != nil {
@@ -14355,7 +14478,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					conflictErr = err
 					break
 				}
-				if op.isRebase && ((op.isWrite && hasInFlightRebase) || tx.checkKeyVersionConflictShardLockedHash(s, op.hash, op.colName, op.docKey, op.baseSeq)) {
+				if op.isRebase && ((op.isWrite && hasInFlightRebase) || tx.checkKeyVersionConflictShardLockedHashHint(s, op.hash, op.colName, op.docKey, op.baseSeq, &op.keyVerHint, &op.keyVerGen)) {
 					ensureDirtyRebaseKeys()[txnKeyID{collection: op.colName, docID: op.docKey}] = struct{}{}
 				}
 			}
@@ -14707,7 +14830,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 						if _, dirty := dirtyRebaseKeys[rk]; dirty {
 							continue
 						}
-						conflict := tx.checkKeyVersionConflictShardLockedHash(s, op.hash, colName, op.docKey, op.baseSeq)
+						conflict := tx.checkKeyVersionConflictShardLockedHashHint(s, op.hash, colName, op.docKey, op.baseSeq, &op.keyVerHint, &op.keyVerGen)
 						if !conflict && s.inFlightRebase.len() > 0 {
 							if entry := s.inFlightRebase.getHash(op.hash, colName, op.docKey); entry != nil && entry.refs > 1 {
 								conflict = true

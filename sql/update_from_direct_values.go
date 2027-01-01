@@ -7,12 +7,90 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"
 )
 
-const directValuesMaxAssigns = 4
+const (
+	directValuesMaxAssigns          = 4
+	directValuesOverlaySlotEstBytes = int64(32) // txnSortedBatchOverlaySlot: []byte (24) + kind (1, padded to 8)
+)
+
+func directValuesFoldAlias(s string) (string, bool) {
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return "", false
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if !hasUpper {
+		return s, true
+	}
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b), true
+}
+
+func directValuesNonOpsPerRowBytes(nAssign int, hasGuard bool) (preRowBytes int64, survMetaBytes int64, opsPerRowBytes int64) {
+	compiledOpSize := int64(unsafe.Sizeof(compiledUpdateOp{}))
+	rowSliceHdrSize := int64(unsafe.Sizeof([]compiledUpdateOp(nil)))
+	byteSliceHdrSize := int64(unsafe.Sizeof([]byte(nil)))
+	intSize := int64(unsafe.Sizeof(int(0)))
+	parsedRowSize := int64(unsafe.Sizeof(directValuesParsedRow{}))
+	guardElemSize := int64(0)
+	if hasGuard {
+		guardElemSize = int64(unsafe.Sizeof(sqlSimpleIntGuard{}))
+	}
+	preRowBytes = parsedRowSize + intSize +
+		byteSliceHdrSize + 16 + // candIDs header + 16-byte encoded PK ID
+		directValuesOverlaySlotEstBytes // worst-case txnSortedBatchOverlaySlot slice
+	survMetaBytes = byteSliceHdrSize + byteSliceHdrSize + // survIDs + survRawDocs headers
+		rowSliceHdrSize + // allOps[si] slice header
+		guardElemSize // simpleIntGuards[si]
+	opsPerRowBytes = int64(nAssign) * compiledOpSize
+	return preRowBytes, survMetaBytes, opsPerRowBytes
+}
+
+func directValuesEstPerRow(nAssign int, hasGuard bool) int64 {
+	pre, meta, ops := directValuesNonOpsPerRowBytes(nAssign, hasGuard)
+	return pre + meta + ops
+}
+
+func releaseDirectValuesRawDocChunks(chunks []*[]byte) {
+	for i, h := range chunks {
+		if h != nil {
+			releaseSQLPatchDocSlabChunk(h)
+			chunks[i] = nil
+		}
+	}
+}
+
+func tryReserveAtomicBytes(used *atomic.Int64, limit, delta int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	for {
+		cur := used.Load()
+		if delta > limit-cur {
+			return false
+		}
+		if used.CompareAndSwap(cur, cur+delta) {
+			return true
+		}
+	}
+}
 
 type directValuesParsedRow struct {
 	pk     int64
@@ -153,6 +231,29 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 	if nRows == 0 || nFromCols == 0 || nAssign == 0 || nAssign > directValuesMaxAssigns {
 		return 0, false, nil
 	}
+	// Validate first VALUES row width before allocating alias/column maps or
+	// checking alias uniqueness.
+	if len(vals[0]) != nFromCols {
+		return 0, false, nil
+	}
+
+	// Reject duplicate aliases (case-insensitive ASCII) in linear time before
+	// allocating target/from lookup maps. Fail closed on non-ASCII aliases so
+	// Unicode EqualFold semantics stay on the general path.
+	seenAliases := make(map[string]struct{}, nFromCols)
+	for _, cn := range stmt.From.ColumnAliases {
+		if cn == "" || strings.IndexByte(cn, '.') >= 0 {
+			return 0, false, nil
+		}
+		folded, asciiOK := directValuesFoldAlias(cn)
+		if !asciiOK {
+			return 0, false, nil
+		}
+		if _, dup := seenAliases[folded]; dup {
+			return 0, false, nil
+		}
+		seenAliases[folded] = struct{}{}
+	}
 
 	targetQuals := buildDMLTargetQuals(stmt.Table, stmt.Alias)
 	targetColSet := make(map[string]struct{}, len(schemaColNames)+1)
@@ -165,15 +266,6 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 	fromCols := make(map[string]struct{}, nFromCols*2)
 	fromColSlot := make(map[string]int, nFromCols*2)
 	for i, cn := range stmt.From.ColumnAliases {
-		if cn == "" || strings.IndexByte(cn, '.') >= 0 {
-			return 0, false, nil
-		}
-		// Reject duplicate aliases (including case-insensitive duplicates).
-		for j := 0; j < i; j++ {
-			if strings.EqualFold(stmt.From.ColumnAliases[j], cn) {
-				return 0, false, nil
-			}
-		}
 		fromCols[cn] = struct{}{}
 		if _, isT := targetColSet[cn]; !isT {
 			fromColSlot[cn] = i
@@ -407,14 +499,24 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		hasGuard = true
 	}
 
-	// Conservative memory budget check upfront so tight-memory queries fall back
-	// to the general budget-enforcing join path.
+	// Conservative memory budget check upfront using actual compiledUpdateOp
+	// and per-row slice storage sizes so tight-memory queries fall back to the
+	// general budget-enforcing join path.
 	limit := qOpts.MaxMemoryBytes
 	if limit <= 0 {
 		limit = query.DefaultMaxMemoryBytes
 	}
-	estPerRow := int64(96 + 48*nAssign + 24)
+	preRowBytes, survMetaBytes, opsPerRowBytes := directValuesNonOpsPerRowBytes(nAssign, hasGuard)
+	estPerRow := preRowBytes + survMetaBytes + opsPerRowBytes
 	if int64(nRows) > limit/estPerRow {
+		return 0, false, nil
+	}
+	valueStructSize := int64(unsafe.Sizeof(query.Value{}))
+	if valueStructSize <= 0 || int64(nFromCols) > limit/valueStructSize {
+		return 0, false, nil
+	}
+	valuesRowBase := 24 + int64(nFromCols)*valueStructSize
+	if valuesRowBase > limit || int64(nRows) > limit/valuesRowBase {
 		return 0, false, nil
 	}
 
@@ -450,6 +552,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 
 	isAsc := true
 	var prevPK int64
+	var valuesBytes int64
 	for ri, row := range vals {
 		if ri&255 == 0 {
 			if cErr := ctx.Err(); cErr != nil {
@@ -459,6 +562,10 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		if len(row) != nFromCols {
 			return 0, false, nil
 		}
+		if valuesRowBase > limit-valuesBytes {
+			return 0, false, nil
+		}
+		valuesBytes += valuesRowBase
 		if nFromCols <= 64 {
 			allUsed := (uint64(1) << uint(nFromCols)) - 1
 			if nFromCols == 64 {
@@ -467,9 +574,15 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			if unused := allUsed &^ usedColsMask; unused != 0 {
 				for c := 0; c < nFromCols; c++ {
 					if unused&(uint64(1)<<uint(c)) != 0 {
-						if _, ok := evalSimpleValuesScalar(row[c], params); !ok {
+						uv, ok := evalSimpleValuesScalar(row[c], params)
+						if !ok {
 							return 0, false, nil
 						}
+						dyn := estimateValueDynamicBytes(uv)
+						if dyn > limit-valuesBytes {
+							return 0, false, nil
+						}
+						valuesBytes += dyn
 					}
 				}
 			}
@@ -478,9 +591,15 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 				if c == pkFromSlot || c == guardAddSlot || c == guardRhsSlot || slices.Contains(assignFromSlot[:nAssign], c) {
 					continue
 				}
-				if _, ok := evalSimpleValuesScalar(row[c], params); !ok {
+				uv, ok := evalSimpleValuesScalar(row[c], params)
+				if !ok {
 					return 0, false, nil
 				}
+				dyn := estimateValueDynamicBytes(uv)
+				if dyn > limit-valuesBytes {
+					return 0, false, nil
+				}
+				valuesBytes += dyn
 			}
 		}
 
@@ -608,6 +727,28 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		}
 	}
 
+	// Fail closed BEFORE scanning if this transaction holds exclusive row locks
+	// on any candidate key, avoiding unnecessary sorted scan and locked-read
+	// overlay copies.
+	if tx.HasRowLocks() && tx.HasAnyExclusiveRowLock(stmt.Table, candIDs) {
+		return 0, false, nil
+	}
+
+	// Reserve actual parsed/ID/overlay/update-op storage and any excess VALUES
+	// payload bytes BEFORE acquiring parallel batch worker tokens so no early
+	// fallback return can leak activeBatchReadWorkers.
+	parsedRowSize := int64(unsafe.Sizeof(directValuesParsedRow{}))
+	valuesExtra := valuesBytes - int64(nRows)*parsedRowSize
+	if valuesExtra < 0 {
+		valuesExtra = 0
+	}
+	baseReserve := int64(nRows) * estPerRow
+	if valuesExtra > limit-baseReserve {
+		return 0, false, nil
+	}
+	rawBudgetLimit := limit - (baseReserve + valuesExtra)
+	var survRawBytes int64
+
 	// Single VisitSortedBatch / RunSortedBatchRanges scan: filter by optional
 	// simple int guard inline and capture surviving raw docs directly.
 	var baseProj *collections.RowFieldProjector
@@ -627,6 +768,9 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 	workers := 0
 	if nRows >= collections.SortedBatchParallelMinIDs {
 		workers = collections.AcquireSortedBatchWorkers(nRows)
+		if workers > 0 {
+			defer collections.ReleaseSortedBatchWorkers(workers)
+		}
 	}
 
 	var (
@@ -648,17 +792,11 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			putPooledMatchedIDs(survRawDocsH)
 		}
 		if len(rawDocChunks) > 0 {
-			putPooledIDChunks(rawDocChunks)
+			releaseDirectValuesRawDocChunks(rawDocChunks)
 		}
 	}()
 
-	var rawBudgetLimit int64
-	if limit > int64(nRows)*estPerRow {
-		rawBudgetLimit = limit - int64(nRows)*estPerRow
-	}
-
 	if workers > 1 {
-		defer collections.ReleaseSortedBatchWorkers(workers)
 		sortedBatchParallelBatches.Add(1)
 		sortedBatchParallelWorkers.Add(int64(workers))
 
@@ -691,7 +829,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		defer func() {
 			for w := range partRawChunks {
 				if len(partRawChunks[w]) > 0 {
-					putPooledIDChunks(partRawChunks[w])
+					releaseDirectValuesRawDocChunks(partRawChunks[w])
 				}
 			}
 		}()
@@ -712,23 +850,32 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			if projs != nil {
 				proj = projs[workerID]
 			}
-			copyRaw := func(src []byte) []byte {
+			copyRaw := func(src []byte) ([]byte, bool) {
 				if len(src) == 0 {
-					return nil
+					return nil, true
 				}
 				if len(src) > 16<<10 {
-					return append([]byte(nil), src...)
+					if !tryReserveAtomicBytes(&parRawBytes, rawBudgetLimit, int64(len(src))) {
+						return nil, false
+					}
+					return append([]byte(nil), src...), true
 				}
 				if len(rawChunk)+len(src) > cap(rawChunk) {
 					cCap := nextRawCap
 					if cCap < len(src) {
 						cCap = len(src)
 					}
-					var h *[]byte
-					rawChunk, h = getPooledIDChunk(cCap)
-					if h != nil {
-						pChunks = append(pChunks, h)
+					_, chunkCap := sqlPatchDocSlabPoolBucket(cCap)
+					if !tryReserveAtomicBytes(&parRawBytes, rawBudgetLimit, int64(chunkCap)) {
+						_, minCap := sqlPatchDocSlabPoolBucket(len(src))
+						if minCap >= chunkCap || !tryReserveAtomicBytes(&parRawBytes, rawBudgetLimit, int64(minCap)) {
+							return nil, false
+						}
+						chunkCap = minCap
 					}
+					h := acquireSQLPatchDocSlabChunk(chunkCap)
+					pChunks = append(pChunks, h)
+					rawChunk = (*h)[:0]
 					if nextRawCap < maxChunkBytes {
 						nextRawCap *= 4
 						if nextRawCap > maxChunkBytes {
@@ -738,7 +885,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 				}
 				off := len(rawChunk)
 				rawChunk = append(rawChunk, src...)
-				return rawChunk[off : off+len(src) : off+len(src)]
+				return rawChunk[off : off+len(src) : off+len(src)], true
 			}
 
 			rErr := readSub(rawBuf[:0], func(localIdx int, id, doc []byte, found bool) error {
@@ -774,12 +921,13 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 						return nil
 					}
 				}
-				if parRawBytes.Add(int64(len(doc))) > rawBudgetLimit {
+				copied, ok := copyRaw(doc)
+				if !ok {
 					fallbackNeed.Store(true)
 					return nil
 				}
 				pIDs = append(pIDs, id)
-				pDocs = append(pDocs, copyRaw(doc))
+				pDocs = append(pDocs, copied)
 				pIdxs = append(pIdxs, globalIdx)
 				return nil
 			})
@@ -802,6 +950,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		if totalSurv == 0 {
 			return 0, true, nil
 		}
+		survRawBytes = parRawBytes.Load()
 		survIDs, survIDsH = getPooledMatchedIDs(totalSurv)
 		survRawDocs, survRawDocsH = getPooledMatchedIDs(totalSurv)
 		survOrigIdx = pooledOrigIdx[:0]
@@ -815,9 +964,6 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			}
 		}
 	} else {
-		if workers > 0 {
-			collections.ReleaseSortedBatchWorkers(workers)
-		}
 		survIDs, survIDsH = getPooledMatchedIDs(nRows)
 		survRawDocs, survRawDocsH = getPooledMatchedIDs(nRows)
 		survOrigIdx = pooledOrigIdx[:0]
@@ -855,23 +1001,34 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			scalars    [1]collections.ProjectedScalar
 			needFB     bool
 		)
-		copyRaw := func(src []byte) []byte {
+		copyRaw := func(src []byte) ([]byte, bool) {
 			if len(src) == 0 {
-				return nil
+				return nil, true
 			}
 			if len(src) > 16<<10 {
-				return append([]byte(nil), src...)
+				if int64(len(src)) > rawBudgetLimit-rawBytes {
+					return nil, false
+				}
+				rawBytes += int64(len(src))
+				return append([]byte(nil), src...), true
 			}
 			if len(rawChunk)+len(src) > cap(rawChunk) {
 				cCap := nextRawCap
 				if cCap < len(src) {
 					cCap = len(src)
 				}
-				var h *[]byte
-				rawChunk, h = getPooledIDChunk(cCap)
-				if h != nil {
-					rawDocChunks = append(rawDocChunks, h)
+				_, chunkCap := sqlPatchDocSlabPoolBucket(cCap)
+				if int64(chunkCap) > rawBudgetLimit-rawBytes {
+					_, minCap := sqlPatchDocSlabPoolBucket(len(src))
+					if minCap >= chunkCap || int64(minCap) > rawBudgetLimit-rawBytes {
+						return nil, false
+					}
+					chunkCap = minCap
 				}
+				rawBytes += int64(chunkCap)
+				h := acquireSQLPatchDocSlabChunk(chunkCap)
+				rawDocChunks = append(rawDocChunks, h)
+				rawChunk = (*h)[:0]
 				if nextRawCap < maxChunkBytes {
 					nextRawCap *= 4
 					if nextRawCap > maxChunkBytes {
@@ -881,7 +1038,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			}
 			off := len(rawChunk)
 			rawChunk = append(rawChunk, src...)
-			return rawChunk[off : off+len(src) : off+len(src)]
+			return rawChunk[off : off+len(src) : off+len(src)], true
 		}
 
 		scanErr := tx.VisitSortedBatch(stmt.Table, candIDs, rawBuf[:0], func(i int, id, doc []byte, found bool) error {
@@ -919,13 +1076,13 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 					return nil
 				}
 			}
-			rawBytes += int64(len(doc))
-			if rawBytes > rawBudgetLimit {
+			copied, ok := copyRaw(doc)
+			if !ok {
 				needFB = true
 				return nil
 			}
 			survIDs = append(survIDs, id)
-			survRawDocs = append(survRawDocs, copyRaw(doc))
+			survRawDocs = append(survRawDocs, copied)
 			survOrigIdx = append(survOrigIdx, i)
 			return nil
 		})
@@ -938,12 +1095,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		if len(survIDs) == 0 {
 			return 0, true, nil
 		}
-	}
-
-	// Check for existing exclusive row locks AFTER VisitSortedBatch/RunSortedBatchRanges
-	// returns (never inside the callback, which holds tx.mu).
-	if tx.HasAnyExclusiveRowLock(stmt.Table, survIDs) {
-		return 0, false, nil
+		survRawBytes = rawBytes
 	}
 
 	// Build pooled per-row compiledUpdateOp slices and optional simpleIntGuards.
@@ -963,7 +1115,12 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		}
 	}()
 	if nSurv > 0 {
-		opsSlab, firstSlab = acquireUpdateOpsSlabForBudget(nil, nSurv, nAssign, poolDeltaOps)
+		nonOpsUsed := int64(nRows)*preRowBytes + valuesExtra + int64(nSurv)*survMetaBytes + survRawBytes
+		opsBudget := memBudget{limit: limit, used: nonOpsUsed}
+		opsSlab, firstSlab = acquireUpdateOpsSlabForBudget(&opsBudget, nSurv, nAssign, poolDeltaOps)
+		if opsSlab == nil {
+			return 0, false, nil
+		}
 		deltaLease.add(firstSlab)
 		if poolDeltaOps && firstSlab != nil && nSurv <= cap(firstSlab.buf) {
 			if cap(firstSlab.rowSlices) < nSurv {
@@ -979,13 +1136,8 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		pos := 0
 		for si, origIdx := range survOrigIdx {
 			pr := &parsedRows[origIdx]
-			var rowOps []compiledUpdateOp
-			if opsSlab != nil && pos+nAssign <= len(opsSlab) {
-				rowOps = opsSlab[pos : pos+nAssign : pos+nAssign]
-				pos += nAssign
-			} else {
-				rowOps = make([]compiledUpdateOp, nAssign)
-			}
+			rowOps := opsSlab[pos : pos+nAssign : pos+nAssign]
+			pos += nAssign
 			for aIdx, a := range stmt.Assignments {
 				rowOps[aIdx] = compiledUpdateOp{
 					Path:     a.Column,
@@ -1024,7 +1176,6 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			meta:             meta,
 			tableName:        stmt.Table,
 			alias:            stmt.Alias,
-			params:           cloneGuardParams(params),
 			qOpts:            qOpts,
 			simpleIntCol:     guardPath,
 			simpleIntColName: guardColName,
@@ -1032,8 +1183,11 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		}
 	}
 
-	// Transfer pooled buffers to tx post-commit/post-abort cleanup BEFORE staging
-	// rebase closures so backing memory stays valid through commit-time rebases.
+	// Transfer only commit-time referenced buffers (target IDs, update ops,
+	// simpleIntGuards) to tx post-commit/post-abort cleanup BEFORE staging
+	// rebase closures. Preloaded raw documents (survRawDocsH, rawDocChunks,
+	// and partRawChunks) are never retained past StageReadCommittedRebaseBatchIndexedWithPreloadedDocs
+	// and remain statement-owned so defer releases them immediately after staging.
 	if poolDeltaOps {
 		if !deltaLease.isEmpty() {
 			attachTxUpdateOpsLease(tx, deltaLease)
@@ -1043,34 +1197,22 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			attachTxSimpleIntGuards(tx, pooledSimpleGuardsH)
 			keepSimpleGuardsH = true
 		}
-		var allChunks []*[]byte
-		if len(idChunks) > 0 || len(rawDocChunks) > 0 {
-			allChunks = append(idChunks, rawDocChunks...)
-			idChunks = nil
-			rawDocChunks = nil
-		}
 		if survIDsH != nil {
 			*survIDsH = survIDs
 		}
-		if survRawDocsH != nil {
-			*survRawDocsH = survRawDocs
-		}
 		attachTxJoinResultBuffers(tx, &multiDMLJoinResult{
-			pooledMatchedIDs:     survIDsH,
-			pooledMatchedRawDocs: survRawDocsH,
-			pooledIDChunks:       allChunks,
+			pooledMatchedIDs: survIDsH,
+			pooledIDChunks:   idChunks,
 		})
 		survIDsH = nil
-		survRawDocsH = nil
+		idChunks = nil
 	} else {
-		// Unattached path: intentionally detach handles for GC without returning
-		// slices to pools while rebase closures retain references.
+		// Unattached path: intentionally detach commit-retained handles for GC
+		// without returning slices to pools while rebase closures retain references.
 		keepDeltaLease = true
 		keepSimpleGuardsH = true
 		survIDsH = nil
-		survRawDocsH = nil
 		idChunks = nil
-		rawDocChunks = nil
 	}
 
 	aff, sErr := stageDeltaRebasesWithDocs(survIDs, survRawDocs, nil, allOps, guardSpec)

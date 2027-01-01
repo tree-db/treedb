@@ -2676,6 +2676,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	var scanCount atomic.Int64
 	skipFastPaths := false
 	var radixStats ExecutionStats
+	if stats != nil {
+		radixStats = *stats
+	}
 	if rows, used, err := cp.tryExecColumnarRadixGroupByWithScanCount(ctx, workers, maxMem, maxScan, &scanCount, &radixStats); err != nil || used {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 			return cp.execColumnarFallbackWithPriorScan(ctx, stats, scanCount.Load())
@@ -2701,6 +2704,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	if !skipFastPaths && (priorScanned == 0 || maxScan == 0 || remMaxScan > 0) {
 		skipMultiKey := false
 		var fastStats ExecutionStats
+		if stats != nil {
+			fastStats = *stats
+		}
 		if rows, used, err := cp.tryExecColumnarDictEvalPartitioned(ctx, workers, maxMem, remMaxScan, &fastStats); err != nil || used {
 			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 				return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)
@@ -2719,6 +2725,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		}
 		if !skipMultiKey {
 			fastStats = ExecutionStats{}
+			if stats != nil {
+				fastStats = *stats
+			}
 			if rows, used, err := cp.tryExecColumnarMultiKeyGroupBy(ctx, workers, maxMem, remMaxScan, &fastStats); err != nil || used {
 				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 					return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)

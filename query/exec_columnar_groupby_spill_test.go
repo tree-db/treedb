@@ -468,6 +468,86 @@ func TestArenaGroupTable_DistinctExtraMemoryChargedAndSpillRoundTrip(t *testing.
 			t.Fatalf("after retry counts=%d,%d,%d want 2,2,2", tbl.aggs[0].count, tbl.aggs[1].count, tbl.aggs[2].count)
 		}
 	})
+
+	t.Run("short_push_before_large_distinct_no_continuation_dup", func(t *testing.T) {
+		specs := []compiledAggSpec{
+			{op: AggPush},          // 0: short, completes in record 0
+			{op: AggCountDistinct}, // 1: large, forces continuation records
+		}
+		srcBA, srcVA := NewByteArena(0), NewValueArena(0)
+		src, err := newArenaGroupTable(1, specs, NullSemanticsSQL, srcBA, srcVA, 0, nil)
+		if err != nil {
+			t.Fatalf("newArenaGroupTable src: %v", err)
+		}
+		defer func() {
+			src.releaseMemory()
+			srcBA.Release()
+			srcVA.Release()
+		}()
+
+		gIdx, err := src.findOrCreateGroup([]Value{StringValue("g-cont")})
+		if err != nil {
+			t.Fatalf("group: %v", err)
+		}
+		aggs := src.aggs[gIdx*2 : (gIdx+1)*2]
+		wantPush := []Value{StringValue("p1"), StringValue("p2"), StringValue("p3")}
+		for _, v := range wantPush {
+			if err := src.updateAggState(&aggs[0], v); err != nil {
+				t.Fatalf("push update: %v", err)
+			}
+		}
+		const distinctCount = 40
+		for i := 0; i < distinctCount; i++ {
+			if err := src.updateAggState(&aggs[1], StringValue(fmt.Sprintf("distinct-cont-%03d-payload", i))); err != nil {
+				t.Fatalf("distinct update(%d): %v", i, err)
+			}
+		}
+
+		var records [][]byte
+		var scratch []byte
+		if err := src.cb1b2SpillEntry(gIdx, 96, &scratch, func(_ uint64, rec []byte) error {
+			records = append(records, append([]byte(nil), rec...))
+			return nil
+		}); err != nil {
+			t.Fatalf("cb1b2SpillEntry: %v", err)
+		}
+		if len(records) < 3 {
+			t.Fatalf("expected continuation records (>=3), got %d", len(records))
+		}
+
+		dstBA, dstVA := NewByteArena(0), NewValueArena(0)
+		dst, err := newArenaGroupTable(1, specs, NullSemanticsSQL, dstBA, dstVA, 0, nil)
+		if err != nil {
+			t.Fatalf("newArenaGroupTable dst: %v", err)
+		}
+		defer func() {
+			dst.releaseMemory()
+			dstBA.Release()
+			dstVA.Release()
+		}()
+		for _, rec := range records {
+			if err := dst.cb1b2MergeSpillRecord(rec, true, false, nil, nil, nil); err != nil {
+				t.Fatalf("cb1b2MergeSpillRecord: %v", err)
+			}
+		}
+
+		gotRows := dst.Finalize()
+		if len(gotRows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(gotRows))
+		}
+		gotPush := gotRows[0][1]
+		if gotPush.Kind != KindArray || len(gotPush.Elems) != len(wantPush) {
+			t.Fatalf("AggPush mismatch: got=%v want len=%d", gotPush, len(wantPush))
+		}
+		for i := range wantPush {
+			if !reflect.DeepEqual(gotPush.Elems[i], wantPush[i]) {
+				t.Fatalf("AggPush[%d] mismatch: got=%v want=%v", i, gotPush.Elems[i], wantPush[i])
+			}
+		}
+		if gotRows[0][2].Kind != KindInt64 || gotRows[0][2].I64 != distinctCount {
+			t.Fatalf("COUNT(DISTINCT) mismatch: got=%v want=%d", gotRows[0][2], distinctCount)
+		}
+	})
 }
 
 func TestColumnarGroupBySpill_MultiCountDistinctAndHighCardKeys(t *testing.T) {

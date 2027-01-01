@@ -2294,11 +2294,11 @@ func (t *arenaGroupTable) cb1b2SpillEntry(
 				written++
 			}
 			binary.LittleEndian.PutUint32(buf[cntPos:cntPos+4], uint32(written))
+			if elemOff == nil {
+				elemOff = make([]int, numAggs)
+			}
+			elemOff[a] = written
 			if written < len(elems) {
-				if elemOff == nil {
-					elemOff = make([]int, numAggs)
-				}
-				elemOff[a] = written
 				hasMore = true
 			}
 		}

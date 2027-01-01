@@ -3130,3 +3130,73 @@ func TestManager_SafeLogfSerializedAcrossStartupSweepAndRunOnce(t *testing.T) {
 		t.Fatalf("expected RunOnce target failure log in output, got:\n%s", out)
 	}
 }
+
+func TestManager_ReentrantLogfCallingRunOnceDoesNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var (
+		mgr       *Manager
+		reentered atomic.Bool
+		inLogf    atomic.Int32
+		overlap   atomic.Bool
+		logMu     sync.Mutex
+		logs      []string
+		doneCh    = make(chan struct{})
+	)
+	var err error
+	mgr, err = NewManager(Options{
+		Backend:     mem,
+		StagingRoot: notADir,
+		Logf: func(format string, args ...any) {
+			if inLogf.Add(1) > 1 {
+				overlap.Store(true)
+			}
+			defer inLogf.Add(-1)
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+			if reentered.CompareAndSwap(false, true) {
+				// Synchronously re-enter RunOnce (which also logs via safeLogf).
+				_, _ = mgr.RunOnce(ctx, "")
+				close(doneCh)
+			}
+		},
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "missing",
+				Prefix:   "missing",
+				LocalDir: filepath.Join(t.TempDir(), "does-not-exist"),
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	mgr.Start(ctx)
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		mgr.Stop()
+		t.Fatal("re-entrant RunOnce from Logf deadlocked")
+	}
+	mgr.Stop()
+
+	if overlap.Load() {
+		t.Fatal("expected concurrent Logf invocations to remain serialized")
+	}
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "stale staging sweep") {
+		t.Fatalf("expected startup sweep log, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "backup failed") {
+		t.Fatalf("expected re-entrant RunOnce failure log, got:\n%s", joined)
+	}
+}

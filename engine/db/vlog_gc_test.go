@@ -2519,3 +2519,104 @@ func TestMarkValueLogZombies_LocalRetirementFailureDoesNotAbortOtherSegments(t *
 		}
 	}
 }
+
+func TestValueLogGC_PartialRemoveUnpinnedZombiesRescansAndUpdatesCounters(t *testing.T) {
+	db, _, _ := openValueLogGCLeafFixture(t, 32)
+	p1 := appendPointersInNewSegment(t, db.dir, 0, 1, 9_100, 1, func(int) []byte { return []byte("partial-seg-one") })
+	p2 := appendPointersInNewSegment(t, db.dir, 0, 2, 9_101, 1, func(int) []byte { return []byte("partial-seg-two") })
+	p3 := appendPointersInNewSegment(t, db.dir, 0, 3, 9_102, 1, func(int) []byte { return []byte("partial-seg-live") })
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatal(err)
+	}
+	// Keep p3 referenced so p1 and p2 are both eligible unreferenced segments.
+	b := db.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("keep-live"), p3[0]); err != nil {
+		_ = b.Close()
+		t.Fatal(err)
+	}
+	if err := errors.Join(b.WriteSync(), b.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	set := db.valueLogManager.CurrentSetNoRefresh()
+	if set == nil {
+		t.Fatal("expected non-nil value-log set")
+	}
+	id1, id2 := p1[0].FileID, p2[0].FileID
+	f1, f2 := set.Files[id1], set.Files[id2]
+	if f1 == nil || f2 == nil {
+		_ = db.valueLogManager.Release(set)
+		t.Fatalf("expected files %d and %d in value-log set", id1, id2)
+	}
+	path1, path2 := f1.Path, f2.Path
+	info1, err := os.Stat(path1)
+	if err != nil {
+		_ = db.valueLogManager.Release(set)
+		t.Fatal(err)
+	}
+	info2, err := os.Stat(path2)
+	if err != nil {
+		_ = db.valueLogManager.Release(set)
+		t.Fatal(err)
+	}
+	size1, size2 := info1.Size(), info2.Size()
+	_ = db.valueLogManager.Release(set)
+
+	// Pin both segments via a live ValueLogSet handle across GC so they are
+	// retired as zombies with SegmentsPending=2 instead of unlinked inline.
+	pinSet := db.valueLogManager.CurrentSetNoRefresh()
+	if pinSet == nil {
+		t.Fatal("expected non-nil pin value-log set")
+	}
+	var pinReleased bool
+	defer func() {
+		if !pinReleased {
+			_ = db.valueLogManager.Release(pinSet)
+		}
+	}()
+
+	bakPath := path2 + ".bak"
+	t.Cleanup(func() {
+		_ = os.RemoveAll(path2)
+		if _, statErr := os.Stat(bakPath); statErr == nil {
+			_ = os.Rename(bakPath, path2)
+		}
+	})
+	db.SetPostValueLogGCHook(func() error {
+		// Replace path2 with a non-empty directory BEFORE releasing pinSet so
+		// unlinking path2 fails while path1 can be removed (partial success).
+		if err := os.Rename(path2, bakPath); err != nil {
+			return err
+		}
+		if err := os.Mkdir(path2, 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(path2, "blocker"), []byte("x"), 0o600); err != nil {
+			return err
+		}
+		pinReleased = true
+		// Swallow the expected per-segment error from Release so ValueLogGC
+		// proceeds into RemoveUnpinnedZombies (which returns that error for
+		// path2 after path1 was already unlinked).
+		_ = db.valueLogManager.Release(pinSet)
+		return nil
+	})
+	defer db.SetPostValueLogGCHook(nil)
+
+	stats, err := db.ValueLogGC(context.Background(), ValueLogGCOptions{})
+	if err != nil {
+		t.Fatalf("ValueLogGC: %v", err)
+	}
+	if stats.SegmentsEligible != 2 {
+		t.Fatalf("SegmentsEligible=%d, want 2 (stats=%+v)", stats.SegmentsEligible, stats)
+	}
+	if stats.SegmentsDeleted != 1 || stats.SegmentsPending != 1 {
+		t.Fatalf("got SegmentsDeleted=%d SegmentsPending=%d, want 1/1 (stats=%+v)", stats.SegmentsDeleted, stats.SegmentsPending, stats)
+	}
+	if stats.BytesDeleted != size1 || stats.BytesPending != size2 {
+		t.Fatalf("got BytesDeleted=%d BytesPending=%d, want %d/%d (stats=%+v)", stats.BytesDeleted, stats.BytesPending, size1, size2, stats)
+	}
+	if _, statErr := os.Stat(path1); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %q deleted, stat err=%v", path1, statErr)
+	}
+}

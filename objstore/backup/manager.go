@@ -143,6 +143,8 @@ type Options struct {
 	TargetsFn func() []Target
 
 	// Logf optionally receives informational and error log messages.
+	// Concurrent calls are serialized per Manager; re-entrant calls back into
+	// Manager (such as RunOnce) from within Logf will not deadlock.
 	Logf func(format string, args ...any)
 }
 
@@ -253,7 +255,14 @@ type Manager struct {
 	pendingCleanups         []func() bool
 	pendingCleanupsReserved int
 
-	logMu sync.Mutex
+	logMu     sync.Mutex
+	logActive bool
+	logQueue  []queuedLog
+}
+
+type queuedLog struct {
+	format string
+	args   []any
 }
 
 const maxPendingLocklessCleanups = 16
@@ -1092,9 +1101,40 @@ func (m *Manager) safeLogf(format string, args ...any) {
 		return
 	}
 	m.logMu.Lock()
-	defer m.logMu.Unlock()
-	defer func() { _ = recover() }()
-	m.opts.Logf(format, args...)
+	if m.logActive {
+		// Format immediately so callers may mutate args after returning while
+		// keeping cross-goroutine Logf invocations strictly serialized and
+		// preventing re-entrant deadlock if Logf synchronously calls RunOnce.
+		m.logQueue = append(m.logQueue, queuedLog{
+			format: "%s",
+			args:   []any{fmt.Sprintf(format, args...)},
+		})
+		m.logMu.Unlock()
+		return
+	}
+	m.logActive = true
+	m.logMu.Unlock()
+
+	msg := queuedLog{format: format, args: args}
+	for {
+		func() {
+			defer func() { _ = recover() }()
+			m.opts.Logf(msg.format, msg.args...)
+		}()
+		m.logMu.Lock()
+		if len(m.logQueue) == 0 {
+			m.logActive = false
+			m.logMu.Unlock()
+			return
+		}
+		msg = m.logQueue[0]
+		m.logQueue[0] = queuedLog{}
+		m.logQueue = m.logQueue[1:]
+		if len(m.logQueue) == 0 {
+			m.logQueue = m.logQueue[:0]
+		}
+		m.logMu.Unlock()
+	}
 }
 
 func snapshotLogicalBytes(manifest *objstore.SnapshotManifest) int64 {

@@ -2,8 +2,13 @@ package kv
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -98,6 +103,7 @@ func TestPublicCOWFlatCombiner_RelaxedConcurrentWithWriteSyncAndCheckpoint(t *te
 		)
 		ready.Add(relaxedWriters)
 		start := make(chan struct{})
+		waveErrCh := make(chan error, relaxedWriters)
 		for w := 0; w < relaxedWriters; w++ {
 			wwg.Add(1)
 			go func(id int) {
@@ -109,18 +115,18 @@ func TestPublicCOWFlatCombiner_RelaxedConcurrentWithWriteSyncAndCheckpoint(t *te
 					v := []byte(fmt.Sprintf("rv:%02d:%02d:%04d", attempt, id, i))
 					bt := database.NewBatch()
 					if bt == nil {
-						errCh <- ErrClosed
+						waveErrCh <- ErrClosed
 						return
 					}
 					if err := bt.Set(k, v); err != nil {
 						_ = bt.Close()
-						errCh <- err
+						waveErrCh <- err
 						return
 					}
 					err := bt.Write()
 					_ = bt.Close()
 					if err != nil {
-						errCh <- err
+						waveErrCh <- err
 						return
 					}
 				}
@@ -139,6 +145,20 @@ func TestPublicCOWFlatCombiner_RelaxedConcurrentWithWriteSyncAndCheckpoint(t *te
 		case <-time.After(30 * time.Second):
 			stopAux.Store(true)
 			t.Fatal("deadlock detected: concurrent relaxed Batch.Write + WriteSync + Checkpoint timed out")
+		}
+		close(waveErrCh)
+		for err := range waveErrCh {
+			stopAux.Store(true)
+			auxDone := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(auxDone)
+			}()
+			select {
+			case <-auxDone:
+			case <-time.After(30 * time.Second):
+			}
+			t.Fatalf("relaxed writer wave %d failed: %v", attempt, err)
 		}
 		stats = database.Stats()
 		groups = kvStatU64(stats, "treedb.cache.cow.combiner_groups")
@@ -181,21 +201,29 @@ func TestPublicCOWFlatCombiner_RelaxedConcurrentWithWriteSyncAndCheckpoint(t *te
 	}
 }
 
-func TestPublicCOWFlatCombiner_UncheckpointedWALReplayOnReopen(t *testing.T) {
-	dir := t.TempDir()
+const (
+	uwrWorkers = 32
+	uwrIters   = 25
+)
+
+func uwrOptions(dir string) Options {
 	opts := OptionsFor(ProfileCommandWALRelaxed, dir)
 	opts.MemtableMode = "cow_btree"
 	opts.FlushThreshold = 64 << 20
 	opts.ValueLog.PointerThreshold = 1 << 30
-	database, err := Open(opts)
+	return opts
+}
+
+func TestPublicCOWFlatCombiner_UncheckpointedWALReplayHelper(t *testing.T) {
+	if os.Getenv("TREEDB_COW_UWR_HELPER") != "1" {
+		t.Skip("helper subprocess")
+	}
+	dir := os.Getenv("TREEDB_COW_UWR_DIR")
+	database, err := Open(uwrOptions(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	const (
-		workers = 32
-		iters   = 25
-	)
 	var (
 		groups    uint64
 		coalesced uint64
@@ -207,16 +235,16 @@ func TestPublicCOWFlatCombiner_UncheckpointedWALReplayOnReopen(t *testing.T) {
 			ready sync.WaitGroup
 			wg    sync.WaitGroup
 		)
-		ready.Add(workers)
+		ready.Add(uwrWorkers)
 		start := make(chan struct{})
-		errCh := make(chan error, workers)
-		for w := 0; w < workers; w++ {
+		errCh := make(chan error, uwrWorkers)
+		for w := 0; w < uwrWorkers; w++ {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
 				ready.Done()
 				<-start
-				for i := 0; i < iters; i++ {
+				for i := 0; i < uwrIters; i++ {
 					k := []byte(fmt.Sprintf("uwr:%02d:%02d:%03d", attempt, id, i))
 					v := []byte(fmt.Sprintf("val:%02d:%02d:%03d", attempt, id, i))
 					bt := database.NewBatch()
@@ -253,21 +281,46 @@ func TestPublicCOWFlatCombiner_UncheckpointedWALReplayOnReopen(t *testing.T) {
 	if groups == 0 || coalesced < 2 {
 		t.Fatalf("expected flat combiner activation: groups=%d coalesced=%d", groups, coalesced)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "attempts.txt"), []byte(strconv.Itoa(attempts)), 0o600); err != nil {
+		t.Fatalf("write attempts: %v", err)
+	}
+	// Exit WITHOUT calling Close() or Checkpoint() so reopen exercises real
+	// uncheckpointed CommandWAL replay.
+	os.Exit(0)
+}
 
-	// Close WITHOUT calling Checkpoint() first so reopen exercises CommandWAL replay.
-	if err := database.Close(); err != nil {
-		t.Fatalf("close: %v", err)
+func TestPublicCOWFlatCombiner_UncheckpointedWALReplayOnReopen(t *testing.T) {
+	dir := t.TempDir()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "-test.run=^TestPublicCOWFlatCombiner_UncheckpointedWALReplayHelper$", "-test.v")
+	cmd.Env = append(os.Environ(), "TREEDB_COW_UWR_HELPER=1", "TREEDB_COW_UWR_DIR="+dir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("crash helper failed: %v\n%s", err, out)
+	}
+	rawAttempts, err := os.ReadFile(filepath.Join(dir, "attempts.txt"))
+	if err != nil {
+		t.Fatalf("read attempts: %v\n%s", err, out)
+	}
+	attempts, err := strconv.Atoi(strings.TrimSpace(string(rawAttempts)))
+	if err != nil || attempts <= 0 {
+		t.Fatalf("invalid attempts %q: %v", rawAttempts, err)
 	}
 
-	database2, err := Open(opts)
+	database2, err := Open(uwrOptions(dir))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer database2.Close()
 
 	for a := 0; a < attempts; a++ {
-		for w := 0; w < workers; w++ {
-			for i := 0; i < iters; i++ {
+		for w := 0; w < uwrWorkers; w++ {
+			for i := 0; i < uwrIters; i++ {
 				k := []byte(fmt.Sprintf("uwr:%02d:%02d:%03d", a, w, i))
 				want := []byte(fmt.Sprintf("val:%02d:%02d:%03d", a, w, i))
 				got, err := database2.Get(k)

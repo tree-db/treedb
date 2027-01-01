@@ -1396,8 +1396,9 @@ func (b *FSBackend) getRangeVerifiedOnce(ctx context.Context, key, cleanKey, ful
 	// reads >1 MiB with an expectedETag, spool captured bytes to a temp file
 	// and allocate the returned buffer only after the ETag matches. If creating
 	// or writing the spool file fails, finish the hash pass with zero range
-	// allocation, validate expectedETag first, then ReadAt guarded by pre/post
-	// file identity.
+	// allocation, validate expectedETag first, then either ReadAt guarded by
+	// reliable pre/post file identity or re-read with a combined pass-2
+	// hash+capture when reliable file identity is unavailable.
 	const spoolRangeThreshold = 1 << 20
 	var (
 		buf      []byte
@@ -1542,12 +1543,12 @@ func (b *FSBackend) getRangeVerifiedOnce(ctx context.Context, key, cleanKey, ful
 			off += chunk
 		}
 	} else if readBack {
-		if !okPre && spoolErr != nil {
-			// File identity is unavailable and temp spooling failed: pass 1
-			// already validated expectedETag with zero range heap allocation.
-			// Re-read the file from offset 0 in a single pass that computes
-			// SHA-256 and captures [offset, offset+want) together, returning
-			// buf only if pass 2 matches expectedSize and expectedETag.
+		if (!okPre || !fsETagCacheIdentityReliable) && spoolErr != nil {
+			// Reliable file identity is unavailable and temp spooling failed:
+			// pass 1 already validated expectedETag with zero range heap
+			// allocation. Re-read the file from offset 0 in a single pass that
+			// computes SHA-256 and captures [offset, offset+want) together,
+			// returning buf only if pass 2 matches expectedSize and expectedETag.
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
 					return RangeResponse{}, err

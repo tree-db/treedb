@@ -54,6 +54,7 @@ const (
 // admission slot wakes the next queued heavy query.
 type smallHostPressureReclaimer struct {
 	mu            sync.Mutex
+	liveSamplesMu sync.Mutex
 	samples       [2]metrics.Sample
 	idleSample    [1]metrics.Sample
 	liveSamples   [3]metrics.Sample
@@ -111,7 +112,9 @@ func (r *smallHostPressureReclaimer) readLiveHeapInuse() (int64, bool) {
 	if r.liveHeapFn != nil {
 		return r.liveHeapFn()
 	}
-	r.mu.Lock()
+	// Separate lock from r.mu so live-heap checks never stall behind a
+	// synchronous runtime.GC() + debug.FreeOSMemory() cycle.
+	r.liveSamplesMu.Lock()
 	metrics.Read(r.liveSamples[:])
 	ok := r.liveSamples[0].Value.Kind() == metrics.KindUint64 &&
 		r.liveSamples[1].Value.Kind() == metrics.KindUint64 &&
@@ -122,7 +125,34 @@ func (r *smallHostPressureReclaimer) readLiveHeapInuse() (int64, bool) {
 			r.liveSamples[1].Value.Uint64() +
 			r.liveSamples[2].Value.Uint64()
 	}
-	r.mu.Unlock()
+	r.liveSamplesMu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	if sum > math.MaxInt64 {
+		sum = math.MaxInt64
+	}
+	return int64(sum), true
+}
+
+func (r *smallHostPressureReclaimer) tryReadLiveHeapInuse() (int64, bool) {
+	if r.liveHeapFn != nil {
+		return r.liveHeapFn()
+	}
+	if !r.liveSamplesMu.TryLock() {
+		return 0, false
+	}
+	metrics.Read(r.liveSamples[:])
+	ok := r.liveSamples[0].Value.Kind() == metrics.KindUint64 &&
+		r.liveSamples[1].Value.Kind() == metrics.KindUint64 &&
+		r.liveSamples[2].Value.Kind() == metrics.KindUint64
+	var sum uint64
+	if ok {
+		sum = r.liveSamples[0].Value.Uint64() +
+			r.liveSamples[1].Value.Uint64() +
+			r.liveSamples[2].Value.Uint64()
+	}
+	r.liveSamplesMu.Unlock()
 	if !ok {
 		return 0, false
 	}
@@ -149,6 +179,21 @@ func (r *smallHostPressureReclaimer) isLiveHeapPressured() bool {
 		return false
 	}
 	live, ok := r.readLiveHeapInuse()
+	if !ok {
+		return false
+	}
+	return live >= liveHeapBackpressureHighWater(limit)
+}
+
+func (r *smallHostPressureReclaimer) tryIsLiveHeapPressured() bool {
+	if r == nil {
+		return false
+	}
+	limit := r.currentMemLimit()
+	if limit <= 0 || limit == math.MaxInt64 {
+		return false
+	}
+	live, ok := r.tryReadLiveHeapInuse()
 	if !ok {
 		return false
 	}
@@ -272,12 +317,31 @@ func (r *smallHostPressureReclaimer) maybeReclaimWithForce(force bool) bool {
 // queryAdmissionGate limits concurrently executing heavy queries in FIFO order
 // while letting trivial healthcheck/session/transaction probes bypass the gate.
 type queryAdmissionGate struct {
-	sem               chan struct{}
-	pressureReclaimer *smallHostPressureReclaimer
-	oomPressureSeq    atomic.Uint64
-	oomHandledSeq     atomic.Uint64
-	pressureMu        sync.Mutex
-	pressureNotify    chan struct{}
+	sem                    chan struct{}
+	pressureReclaimer      *smallHostPressureReclaimer
+	oomPressureSeq         atomic.Uint64
+	oomHandledSeq          atomic.Uint64
+	pressureMu             sync.Mutex
+	pressureNotify         chan struct{}
+	admissionReclaimMu     sync.Mutex
+	hasAdmissionReclaim    bool
+	lastAdmissionReclaimAt time.Time
+}
+
+func (g *queryAdmissionGate) maybeReclaimForAdmissionWait() bool {
+	if g == nil || g.pressureReclaimer == nil {
+		return false
+	}
+	now := g.pressureReclaimer.now()
+	g.admissionReclaimMu.Lock()
+	if g.hasAdmissionReclaim && now.Sub(g.lastAdmissionReclaimAt) < liveHeapBackpressureReclaimBackoff {
+		g.admissionReclaimMu.Unlock()
+		return false
+	}
+	g.hasAdmissionReclaim = true
+	g.lastAdmissionReclaimAt = now
+	g.admissionReclaimMu.Unlock()
+	return g.reclaimPressure(false)
 }
 
 func newQueryAdmissionGate(limit int) *queryAdmissionGate {
@@ -409,7 +473,7 @@ func (g *queryAdmissionGate) tryAcquire(ctx context.Context) (func(), error, boo
 		default:
 		}
 	}
-	if g.isLiveHeapBackpressured() {
+	if len(g.sem) > 0 && g.pressureReclaimer != nil && g.pressureReclaimer.tryIsLiveHeapPressured() {
 		return nil, nil, false
 	}
 	select {
@@ -421,7 +485,7 @@ func (g *queryAdmissionGate) tryAcquire(ctx context.Context) (func(), error, boo
 				return nil, err, false
 			}
 		}
-		if len(g.sem) > 1 && g.pressureReclaimer != nil && g.pressureReclaimer.isLiveHeapPressured() {
+		if len(g.sem) > 1 && g.pressureReclaimer != nil && g.pressureReclaimer.tryIsLiveHeapPressured() {
 			<-g.sem
 			g.notifyPressureChange()
 			return nil, nil, false
@@ -442,18 +506,9 @@ func (g *queryAdmissionGate) acquireBlocking(ctx context.Context) (func(), error
 		default:
 		}
 	}
-	var (
-		reclaimedOnce       bool
-		lastBackpressureRec time.Time
-	)
 	for {
 		if g.isLiveHeapBackpressured() {
-			now := time.Now()
-			if !reclaimedOnce || now.Sub(lastBackpressureRec) >= liveHeapBackpressureReclaimBackoff {
-				g.reclaimPressure(false)
-				reclaimedOnce = true
-				lastBackpressureRec = now
-			}
+			g.maybeReclaimForAdmissionWait()
 			// Register wait channel BEFORE re-checking pressure so a concurrent
 			// slot release or reclaim notification cannot be missed.
 			waitCh := g.pressureWaitCh()

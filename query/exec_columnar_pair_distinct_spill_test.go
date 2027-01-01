@@ -940,8 +940,9 @@ func TestPairHashCountDistinctSpill_NoFallbackAfterGroupRowSinkDelivery(t *testi
 		docs = append(docs, []byte(fmt.Sprintf(`{"K":%d,"V":%d,"F":1.0}`, k, rowID)))
 		rowID++
 	}
-	// Repeat safe rows so spill occurs under 32 KiB.
-	for rep := 0; rep < 30; rep++ {
+	// Repeat safe rows so spill occurs under 128 KiB while Phase 2 processes
+	// safe partitions before hitting the overflowing partition.
+	for rep := 0; rep < 120; rep++ {
 		for k := 0; k < safeKeys; k++ {
 			ids = append(ids, []byte(fmt.Sprintf("s-%06d", rowID)))
 			docs = append(docs, []byte(fmt.Sprintf(`{"K":%d,"V":%d,"F":1.0}`, k, rep)))
@@ -974,11 +975,11 @@ func TestPairHashCountDistinctSpill_NoFallbackAfterGroupRowSinkDelivery(t *testi
 	var delivered atomic.Int64
 	seen := make(map[int64]int)
 	var seenMu sync.Mutex
-	_, _, _ = cb1b1InstallSpillHooks(t)
+	dirs, dirsMu, _ := cb1b1InstallSpillHooks(t)
 	cp, err := Compile(col, mgr, plan, QueryOptions{
 		NullSemantics:  NullSemanticsSQL,
 		Workers:        2,
-		MaxMemoryBytes: 32 << 10,
+		MaxMemoryBytes: 128 << 10,
 		GroupRowSink: func(r Row) error {
 			delivered.Add(1)
 			seenMu.Lock()
@@ -990,12 +991,29 @@ func TestPairHashCountDistinctSpill_NoFallbackAfterGroupRowSinkDelivery(t *testi
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	_, execErr := cp.Execute(ctx)
+	phPlan, ok := cp.compilePairHashCountDistinct()
+	if !ok {
+		t.Fatal("expected pairHashPlan")
+	}
+	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	var st ExecutionStats
+	_, used, execErr := cp.execColumnarPairDistinctSpillWithPriorScan(
+		ctx, phPlan, fastFilter, hasFastFilter, false, nil, nil, 2, 128<<10, 0, 0, &st,
+	)
+	if !used {
+		t.Fatalf("must NOT return used=false fallback after GroupRowSink delivery (err=%v, delivered=%d)", execErr, delivered.Load())
+	}
 	if execErr == nil {
 		t.Fatal("expected error when float SUM overflows after GroupRowSink delivery, got nil")
 	}
 	if !errors.Is(execErr, collections.ErrColumnQueryPlanUnsupported) {
 		t.Fatalf("expected wrapped ErrColumnQueryPlanUnsupported, got %v", execErr)
+	}
+	dirsMu.Lock()
+	nDirs := len(*dirs)
+	dirsMu.Unlock()
+	if nDirs == 0 {
+		t.Fatal("expected spill directory to be created during GroupRowSink overflow test")
 	}
 	if delivered.Load() == 0 {
 		t.Fatal("expected at least one safe row delivered before overflow partition")
@@ -1008,4 +1026,92 @@ func TestPairHashCountDistinctSpill_NoFallbackAfterGroupRowSinkDelivery(t *testi
 		}
 	}
 	seenMu.Unlock()
+}
+
+func TestPairHashCountDistinctSpill_PriorScanBudgetAndTinyFilter(t *testing.T) {
+	mgr, col, cleanup := cb1b1OpenEdgeCaseCollection(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	plan := QueryPlan{
+		CollectionName: "cb1b1_edge",
+		Filter:         Gte(Field("IntKey"), Lit(Int64Value(5))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "IntKey", Expr: Field("IntKey")}},
+			Aggs: []AggSpec{
+				{Name: "d", Op: AggCountDistinct, Expr: Field("IntVal")},
+				{Name: "cnt", Op: AggCountStar},
+			},
+		},
+		Limit: 10,
+	}
+
+	// 1. Exhausted prior scan allowance (priorScanned == maxScan) MUST fail closed
+	// with ErrScanLimitExceeded rather than treating 0 remaining as unlimited.
+	cp, err := Compile(col, mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        2,
+		MaxMemoryBytes: 64 << 10,
+		MaxScanDocs:    100,
+	})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	phPlan, ok := cp.compilePairHashCountDistinct()
+	if !ok {
+		t.Fatal("expected pairHashPlan")
+	}
+	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	var st ExecutionStats
+	_, used, execErr := cp.execColumnarPairDistinctSpillWithPriorScan(
+		ctx, phPlan, fastFilter, hasFastFilter, false, nil, nil, 2, 64<<10, 100, 100, &st,
+	)
+	if !used || !errors.Is(execErr, ErrScanLimitExceeded) {
+		t.Fatalf("expected ErrScanLimitExceeded with exhausted prior scan (prior==max), got used=%v err=%v", used, execErr)
+	}
+	if st.RowsExamined < 100 {
+		t.Fatalf("expected RowsExamined >= 100 including priorScanned, got %d", st.RowsExamined)
+	}
+
+	// 2. Filtered query under < 1 MiB budget uses direct row evaluation (no unbudgeted matched []int).
+	fullRefCP, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "cb1b1_edge",
+		Filter:         plan.Filter,
+		GroupBy:        plan.GroupBy,
+	}, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 20})
+	if err != nil {
+		t.Fatalf("compile ref: %v", err)
+	}
+	refRes, err := fullRefCP.Execute(ctx)
+	if err != nil {
+		t.Fatalf("exec ref: %v", err)
+	}
+	want := make(map[int64]string, len(refRes.Rows))
+	for _, r := range refRes.Rows {
+		want[r.Values[0].I64] = cb1b1CanonicalRowKey(r)
+	}
+	cpFilt, err := Compile(col, mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        2,
+		MaxMemoryBytes: 64 << 10,
+	})
+	if err != nil {
+		t.Fatalf("compile filt: %v", err)
+	}
+	res, err := cpFilt.Execute(ctx)
+	if err != nil {
+		t.Fatalf("exec tiny filtered spill: %v", err)
+	}
+	if len(res.Rows) != 10 {
+		t.Fatalf("filtered rows = %d, want 10", len(res.Rows))
+	}
+	for _, r := range res.Rows {
+		k := r.Values[0].I64
+		if k < 5 {
+			t.Fatalf("filter violated: got IntKey=%d", k)
+		}
+		if got := cb1b1CanonicalRowKey(r); got != want[k] {
+			t.Fatalf("mismatch for key %d: got %s want %s", k, got, want[k])
+		}
+	}
 }

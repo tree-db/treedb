@@ -6390,13 +6390,16 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				sameColCaches[i].release()
 			}
 			preFilter.release()
-			return cp.execColumnarPairDistinctSpill(
-				ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, dictReqs, workers, maxMem, maxScan, stats,
+			return cp.execColumnarPairDistinctSpillWithPriorScan(
+				ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, dictReqs, workers, maxMem, maxScan, scanCount.Load(), stats,
 			)
 		}
 		return nil, true, err
 	}
 	if fallbackHit.Load() {
+		if stats != nil {
+			stats.RowsExamined = scanCount.Load()
+		}
 		return nil, false, nil
 	}
 	for _, ws := range workerStates {
@@ -6523,8 +6526,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			releaseWorkerAll(ws)
 			workerStates[i] = nil
 		}
-		return cp.execColumnarPairDistinctSpill(
-			ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, dictReqs, workers, maxMem, maxScan, stats,
+		return cp.execColumnarPairDistinctSpillWithPriorScan(
+			ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, dictReqs, workers, maxMem, maxScan, scanCount.Load(), stats,
 		)
 	}
 

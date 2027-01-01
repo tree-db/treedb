@@ -2103,4 +2103,58 @@ func TestPGWire_AdmissionControl_LiveHeapBackpressureAndReclaim(t *testing.T) {
 		t.Fatal("timed out waiting for waiter to proceed after heap dropped")
 	}
 	s2()
+
+	// 8. Shared 1s reclaim backoff across staggered admission waiters, and
+	// tryAcquire does not block while r.mu is held during synchronous reclaim.
+	g3 := newQueryAdmissionGate(2)
+	now3 := time.Unix(1700005000, 0)
+	var now3Mu sync.Mutex
+	var rec3 atomic.Int32
+	g3.pressureReclaimer.memLimitFn = func() int64 { return limit }
+	g3.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return (limit / 100) * 85, true }
+	g3.pressureReclaimer.heapIdleFn = func() (int64, bool) { return 0, true }
+	g3.pressureReclaimer.liveHeapFn = nil // exercise real liveSamplesMu separation
+	g3.pressureReclaimer.nowFn = func() time.Time {
+		now3Mu.Lock()
+		defer now3Mu.Unlock()
+		return now3
+	}
+	g3.pressureReclaimer.reclaimFn = func() { rec3.Add(1) }
+
+	// First waiter triggers reclaim; staggered second waiter 200ms later shares cooldown.
+	if !g3.maybeReclaimForAdmissionWait() || rec3.Load() != 1 {
+		t.Fatalf("expected first admission-wait reclaim to run (rec=%d)", rec3.Load())
+	}
+	now3Mu.Lock()
+	now3 = now3.Add(200 * time.Millisecond)
+	now3Mu.Unlock()
+	if g3.maybeReclaimForAdmissionWait() || rec3.Load() != 1 {
+		t.Fatalf("expected second staggered waiter within 1s to be throttled (rec=%d)", rec3.Load())
+	}
+	now3Mu.Lock()
+	now3 = now3.Add(liveHeapBackpressureReclaimBackoff)
+	now3Mu.Unlock()
+	if !g3.maybeReclaimForAdmissionWait() || rec3.Load() != 2 {
+		t.Fatalf("expected reclaim after 1s shared backoff elapsed (rec=%d)", rec3.Load())
+	}
+
+	// Hold r.mu simulating an in-progress GC/FreeOSMemory; tryAcquire must return immediately.
+	g3.pressureReclaimer.mu.Lock()
+	tryDone := make(chan struct{})
+	go func() {
+		defer close(tryDone)
+		rel, tErr, ok := g3.tryAcquire(context.Background())
+		if tErr != nil || !ok || rel == nil {
+			t.Errorf("tryAcquire blocked or failed while r.mu held: err=%v ok=%v", tErr, ok)
+			return
+		}
+		rel()
+	}()
+	select {
+	case <-tryDone:
+	case <-time.After(500 * time.Millisecond):
+		g3.pressureReclaimer.mu.Unlock()
+		t.Fatal("tryAcquire blocked behind synchronous reclaim mutex r.mu")
+	}
+	g3.pressureReclaimer.mu.Unlock()
 }

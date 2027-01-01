@@ -1123,6 +1123,34 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, error) {
+	return cp.execColumnarPairDistinctSpillWithPriorScan(
+		ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, dictReqs, workers, maxMem, maxScan, 0, stats,
+	)
+}
+
+func (cp *CompiledPlan) execColumnarPairDistinctSpillWithPriorScan(
+	ctx context.Context,
+	p pairHashPlan,
+	fastFilter []columnarFastPred,
+	hasFastFilter bool,
+	sameColDictFilter bool,
+	zonePreds []collections.ColumnZonePredicate,
+	dictReqs map[string]collections.ProjectedDictRequirement,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	priorScanned int64,
+	stats *ExecutionStats,
+) ([]Row, bool, error) {
+	if priorScanned < 0 {
+		priorScanned = 0
+	}
+	if stats != nil && priorScanned > stats.RowsExamined {
+		stats.RowsExamined = priorScanned
+	}
+	if maxScan > 0 && priorScanned > maxScan {
+		return nil, true, ErrScanLimitExceeded
+	}
 	if maxMem > 0 && maxMem < pairDistinctMinSpillBudgetBytes {
 		return nil, true, ErrMemoryLimitExceeded
 	}
@@ -1141,16 +1169,18 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 	defer spillStore.Close()
 
 	type spillWorker struct {
-		bufs       [][]byte
-		recs       []int
-		bufMem     []int64
-		keyBuf     []byte
-		aggBuf     []typedAggAccum
-		aggArena   []byte
-		selRows    []int
-		selRowsMem int64
-		lut1       []uint8
-		lut2       []uint8
+		bufs        [][]byte
+		recs        []int
+		bufMem      []int64
+		keyBuf      []byte
+		keyBufMem   int64
+		aggBuf      []typedAggAccum
+		aggArena    []byte
+		aggArenaMem int64
+		selRows     []int
+		selRowsMem  int64
+		lut1        []uint8
+		lut2        []uint8
 	}
 	const pairDistIntElemBytes = int64(4 << (^uint(0) >> 63))
 	wsList := make([]*spillWorker, p1Workers)
@@ -1163,6 +1193,14 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 			w.bufMem[pi] = 0
 			w.bufs[pi] = nil
 			w.recs[pi] = 0
+		}
+		if w.keyBufMem > 0 {
+			mem.release(w.keyBufMem)
+			w.keyBufMem = 0
+		}
+		if w.aggArenaMem > 0 {
+			mem.release(w.aggArenaMem)
+			w.aggArenaMem = 0
 		}
 		if w.selRowsMem > 0 {
 			mem.release(w.selRowsMem)
@@ -1192,6 +1230,7 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 		fallbackHit atomic.Bool
 		schema      pairDistSpillSchema
 	)
+	scanCount.Store(priorScanned)
 
 	flushWorkerPart := func(w *spillWorker, pi int) error {
 		if w.recs[pi] == 0 || len(w.bufs[pi]) == 0 {
@@ -1252,7 +1291,9 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 				if err := flushWorkerLargest(w); err != nil {
 					return err
 				}
-				_ = spillStore.DropWriterBuffers()
+				if err := spillStore.DropWriterBuffers(); err != nil {
+					return err
+				}
 				if !mem.reserve(delta) {
 					return spillStore.AppendChunk(pi, rec, 1)
 				}
@@ -1389,6 +1430,9 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 
 		var (
 			matched        []int
+			activeLUTs     [][]uint8
+			activeOrder    []int
+			directRowFilt  bool
 			filterMode     dictKeyFilterMode
 			filterLUT      []uint8
 			filterCode     int64
@@ -1416,8 +1460,6 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 			if w.selRows == nil && (maxMem <= 0 || maxMem >= 1<<20) {
 				w.selRows = acquireSelRowsSlab(selRowsBudget)
 			}
-			var activeLUTs [][]uint8
-			var activeOrder []int
 			if cLUTs, cOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 				activeLUTs = cLUTs
 				activeOrder = cOrder
@@ -1441,35 +1483,27 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 				}
 			}
 			if batchHasFilter {
-				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, activeLUTs, activeOrder, w.selRows[:0])
-				newCapBytes := int64(cap(matched)) * pairDistIntElemBytes
-				if delta := newCapBytes - w.selRowsMem; delta > 0 {
-					if !mem.reserve(delta) {
-						if maxMem > 0 && maxMem < 1<<20 {
-							// Under tiny budgets, still drop uncharged slab after this batch.
-							w.selRows = nil
-						} else {
+				if maxMem > 0 && maxMem < 1<<20 {
+					// Avoid allocating an unbudgeted full-batch matched []int slice
+					// under tiny (< 1 MiB) budgets; evaluate active predicates per row.
+					directRowFilt = true
+				} else {
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, activeLUTs, activeOrder, w.selRows[:0])
+					newCapBytes := int64(cap(matched)) * pairDistIntElemBytes
+					if delta := newCapBytes - w.selRowsMem; delta > 0 {
+						if !mem.reserve(delta) {
 							w.selRows = matched[:0]
 							return ErrMemoryLimitExceeded
 						}
-					} else {
 						w.selRowsMem = newCapBytes
-						w.selRows = matched[:0]
-					}
-				} else {
-					if newCapBytes < w.selRowsMem {
+					} else if newCapBytes < w.selRowsMem {
 						mem.release(w.selRowsMem - newCapBytes)
 						w.selRowsMem = newCapBytes
 					}
 					w.selRows = matched[:0]
-				}
-				if len(matched) == 0 {
-					if maxMem > 0 && maxMem < 1<<20 {
-						mem.release(w.selRowsMem)
-						w.selRowsMem = 0
-						w.selRows = nil
+					if len(matched) == 0 {
+						return nil
 					}
-					return nil
 				}
 			}
 		}
@@ -1482,12 +1516,21 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 		}
 		key0Nullable := kCol0 != nil && (kCol0.Valid != nil || kCol0.Missing != nil)
 
-		var recBuf []byte
+		var (
+			recBuf    []byte
+			recBufMem int64
+		)
 		if pb := recScratchMu.Get(); pb != nil {
 			recBuf = (*pb.(*[]byte))[:0]
+			if cb := int64(cap(recBuf)); cb > 0 && mem.reserve(cb) {
+				recBufMem = cb
+			} else {
+				recBuf = nil
+			}
 		}
 		defer func() {
-			if cap(recBuf) <= 64<<10 {
+			mem.release(recBufMem)
+			if cap(recBuf) <= 64<<10 && recBuf != nil {
 				b := recBuf[:0]
 				recScratchMu.Put(&b)
 			}
@@ -1507,7 +1550,17 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 				} else {
 					var ktmp [8]byte
 					binary.LittleEndian.PutUint64(ktmp[:], uint64(kCol0.Int64s[r]))
-					w.keyBuf = append(w.keyBuf[:0], ktmp[:]...)
+					if cap(w.keyBuf) < 8 {
+						if delta := int64(8) - w.keyBufMem; delta > 0 {
+							if !mem.reserve(delta) {
+								return ErrMemoryLimitExceeded
+							}
+							w.keyBufMem = 8
+						}
+						w.keyBuf = make([]byte, 8)
+					}
+					w.keyBuf = w.keyBuf[:8]
+					copy(w.keyBuf, ktmp[:])
 					keyBytes = w.keyBuf
 					keyHash = xxh3.Hash(keyBytes)
 				}
@@ -1526,6 +1579,41 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 					}
 				}
 			default:
+				// Pre-compute encoded multi-key byte size before copying into w.keyBuf.
+				needKey := int64(0)
+				for ki, slot := range p.keySlots {
+					col := &batch.Columns[slot]
+					if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) {
+						needKey++
+						continue
+					}
+					switch schema.keyKinds[ki] {
+					case collections.ProjectedColumnInt64:
+						needKey += 9
+					case collections.ProjectedColumnString:
+						b, ok := readColumnStringBytes(col, r)
+						if !ok {
+							needKey++
+						} else {
+							needKey += 5 + int64(len(b))
+						}
+					case collections.ProjectedColumnBool:
+						needKey += 2
+					default:
+						fallbackHit.Store(true)
+						return errUnnestEarlyStop
+					}
+				}
+				if uint64(needKey) > math.MaxUint32 || (maxMem > 0 && needKey > maxMem/2) {
+					return ErrMemoryLimitExceeded
+				}
+				if needKey > w.keyBufMem {
+					if !mem.reserve(needKey - w.keyBufMem) {
+						return ErrMemoryLimitExceeded
+					}
+					w.keyBuf = make([]byte, 0, int(needKey))
+					w.keyBufMem = needKey
+				}
 				var ok bool
 				w.keyBuf, ok = encodeMultiKeyRow(w.keyBuf, batch, p.keySlots, schema.keyKinds, r)
 				if !ok {
@@ -1558,6 +1646,85 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 				} else {
 					valI64 = vCol.Int64s[r]
 				}
+			}
+
+			// Compute exact record size and required string-agg arena capacity
+			// from borrowed column values BEFORE copying into w.aggArena or recBuf.
+			estRec := uint64(9)
+			if !keyNull {
+				if uint64(len(keyBytes)) > math.MaxUint32 {
+					return ErrMemoryLimitExceeded
+				}
+				estRec += 4 + uint64(len(keyBytes))
+			}
+			if !valNull {
+				if schema.valIsStr {
+					if uint64(len(valBytes)) > math.MaxUint32 {
+						return ErrMemoryLimitExceeded
+					}
+					estRec += 4 + uint64(len(valBytes))
+				} else {
+					estRec += 8
+				}
+			}
+			var needAggArena uint64
+			for si, sp := range p.siblingAggs {
+				if sp.op == AggCountStar {
+					estRec += 8
+					continue
+				}
+				col := &batch.Columns[sp.colSlot]
+				isNull := (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r])
+				switch schema.sibKinds[si] {
+				case sibKindCountOnly:
+					estRec += 8
+				case sibKindInt64:
+					if sp.op == AggSum || sp.op == AggAvg {
+						estRec += 24
+					} else {
+						estRec += 16
+					}
+				case sibKindFloat64:
+					if sp.op == AggSum || sp.op == AggAvg {
+						estRec += 24
+					} else {
+						estRec += 17
+					}
+				case sibKindString:
+					estRec += 8
+					if !isNull {
+						sb, ok := readColumnStringBytes(col, r)
+						if ok {
+							if uint64(len(sb)) > math.MaxUint32 {
+								return ErrMemoryLimitExceeded
+							}
+							estRec += 4 + uint64(len(sb))
+							needAggArena += uint64(len(sb))
+						}
+					}
+				}
+			}
+			if estRec > math.MaxUint32 || needAggArena > math.MaxUint32 {
+				return ErrMemoryLimitExceeded
+			}
+			if maxMem > 0 && (int64(estRec) > maxMem/2 || int64(needAggArena) > maxMem/2) {
+				return ErrMemoryLimitExceeded
+			}
+			if int64(needAggArena) > w.aggArenaMem {
+				delta := int64(needAggArena) - w.aggArenaMem
+				if !mem.reserve(delta) {
+					return ErrMemoryLimitExceeded
+				}
+				w.aggArena = make([]byte, 0, int(needAggArena))
+				w.aggArenaMem = int64(needAggArena)
+			}
+			if int64(estRec) > recBufMem {
+				delta := int64(estRec) - recBufMem
+				if !mem.reserve(delta) {
+					return ErrMemoryLimitExceeded
+				}
+				recBuf = make([]byte, 0, int(estRec))
+				recBufMem = int64(estRec)
 			}
 
 			if schema.numSib > 0 {
@@ -1653,6 +1820,35 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 					}
 				}
 			}
+		} else if directRowFilt {
+			vis := batch.Visible
+			for r := 0; r < batch.Rows; r++ {
+				if vis != nil && !vis[r] {
+					continue
+				}
+				match := true
+				for _, fi := range activeOrder {
+					var lut []uint8
+					if fi < len(activeLUTs) {
+						lut = activeLUTs[fi]
+					}
+					if !rowMatchesColumnarFastPred(batch, &fastFilter[fi], lut, r) {
+						match = false
+						break
+					}
+				}
+				if !match {
+					continue
+				}
+				if err := emitRow(r); err != nil {
+					return err
+				}
+				if r&1023 == 1023 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+			}
 		} else if batchHasFilter {
 			for i, r := range matched {
 				if err := emitRow(r); err != nil {
@@ -1663,11 +1859,6 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 						return err
 					}
 				}
-			}
-			if maxMem > 0 && maxMem < 1<<20 {
-				mem.release(w.selRowsMem)
-				w.selRowsMem = 0
-				w.selRows = nil
 			}
 		} else {
 			vis := batch.Visible
@@ -1688,9 +1879,15 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 		return nil
 	})
 	if err != nil && !errors.Is(err, errUnnestEarlyStop) {
+		if stats != nil {
+			stats.RowsExamined = scanCount.Load()
+		}
 		return nil, true, err
 	}
 	if fallbackHit.Load() {
+		if stats != nil {
+			stats.RowsExamined = scanCount.Load()
+		}
 		return nil, false, nil
 	}
 
@@ -1719,10 +1916,16 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 		return nil, true, err
 	}
 	if err := spillStore.SealForRead(); err != nil {
+		if stats != nil {
+			stats.RowsExamined = scanCount.Load()
+		}
 		return nil, true, err
 	}
 
 	totalScanned := scanCount.Load()
+	if stats != nil {
+		stats.RowsExamined = totalScanned
+	}
 	if maxScan > 0 && totalScanned > maxScan {
 		return nil, true, ErrScanLimitExceeded
 	}

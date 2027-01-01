@@ -802,6 +802,81 @@ func TestOmitPKExtendedSQL_ReviewRegressions(t *testing.T) {
 			t.Fatalf("got (%d, %q), want (1, \"[9,10]\")", id, got)
 		}
 	})
+
+	// 16. Non-public schema-qualified 3-part references (app.t.n / s.t.v) retain the column after the qualifier.
+	t.Run("non_public_schema_qualified_three_part_ident", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE app.t (id BIGINT NOT NULL, app BIGINT NOT NULL, n BIGINT NOT NULL) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE app.t: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO app.t VALUES (1, 99, 42)`); err != nil {
+			t.Fatalf("INSERT app.t: %v", err)
+		}
+		var n, rn int64
+		if err := db.QueryRow(`SELECT app.t.n, ROW_NUMBER() OVER () FROM app.t`).Scan(&n, &rn); err != nil {
+			t.Fatalf("SELECT app.t.n: %v", err)
+		}
+		if n != 42 || rn != 1 {
+			t.Fatalf("app.t.n got (%d, %d), want (42, 1)", n, rn)
+		}
+		var id, n2, rn2 int64
+		if err := db.QueryRow(`SELECT t.id, app.t.n, ROW_NUMBER() OVER () FROM app.t`).Scan(&id, &n2, &rn2); err != nil {
+			t.Fatalf("SELECT t.id, app.t.n: %v", err)
+		}
+		if id != 1 || n2 != 42 || rn2 != 1 {
+			t.Fatalf("t.id, app.t.n got (%d, %d, %d), want (1, 42, 1)", id, n2, rn2)
+		}
+	})
+
+	// 17. Whole-document bare alias referenced inside LATERAL retains _doc.
+	t.Run("lateral_whole_doc_bare_alias_retains_doc", func(t *testing.T) {
+		var raw string
+		if err := db.QueryRow(`SELECT s.raw FROM rr_doc d CROSS JOIN LATERAL (SELECT d AS raw, d.id AS keep) s`).Scan(&raw); err != nil {
+			t.Fatalf("SELECT s.raw: %v", err)
+		}
+		if !strings.Contains(raw, "extra") || !strings.Contains(raw, "9") || !strings.Contains(raw, "10") {
+			t.Fatalf("got raw=%q, expected document containing extra=[9,10]", raw)
+		}
+	})
+
+	// 18. Unresolved unqualified column in omit-PK payload-free join fails closed with ErrPrimaryKeyIndexOmitted.
+	t.Run("omit_pk_join_unresolved_unqual_col_fails_closed", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE rr_hits_none (id BIGINT NOT NULL, regionid BIGINT NOT NULL) ENGINE = column WITH (document_format = 'json', retained_payload = 'none', omit_primary_key_index = true) ORDER BY (regionid, id)`); err != nil {
+			t.Fatalf("CREATE rr_hits_none: %v", err)
+		}
+		ndjsonPath := filepath.Join(dir, "rr_hits_none.ndjson")
+		if err := os.WriteFile(ndjsonPath, []byte("{\"id\":1,\"regionid\":7}\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`COPY rr_hits_none FROM '%s' (FORMAT ndjson, COMPACT true)`, ndjsonPath)); err != nil {
+			t.Fatalf("COPY rr_hits_none: %v", err)
+		}
+		rows, err := db.Query(`SELECT extra_undeclared, ROW_NUMBER() OVER () FROM rr_hits_none CROSS JOIN (SELECT 1 AS k) r`)
+		if err == nil {
+			for rows.Next() {
+			}
+			err = rows.Err()
+			_ = rows.Close()
+		}
+		if !errors.Is(err, collections.ErrPrimaryKeyIndexOmitted) {
+			t.Fatalf("expected ErrPrimaryKeyIndexOmitted for unresolved unqualified col in omit-PK join, got %v", err)
+		}
+		// Valid unqualified reference matching the other join source still succeeds.
+		var rk, k, rn int64
+		if err := db.QueryRow(`SELECT r.k, k, ROW_NUMBER() OVER () FROM rr_hits_none CROSS JOIN (SELECT 1 AS k) r`).Scan(&rk, &k, &rn); err != nil {
+			t.Fatalf("valid unqualified join col failed: %v", err)
+		}
+		if rk != 1 || k != 1 || rn != 1 {
+			t.Fatalf("got (%d, %d, %d), want (1, 1, 1)", rk, k, rn)
+		}
+	})
+
+	// 19. Nested CTE definition inside LATERAL binds in the pre-source outer scope.
+	t.Run("lateral_nested_cte_outer_scope", func(t *testing.T) {
+		_, rows := queryAllRowsNormalized(t, db, `SELECT u.id, s.x FROM rr_l u CROSS JOIN LATERAL (WITH c AS (SELECT u.n AS x) SELECT u.x FROM c u) s WHERE u.id = 1`)
+		if len(rows) != 1 || fmt.Sprint(rows[0][1]) != "2" {
+			t.Fatalf("got %v want [[1 2]]", rows)
+		}
+	})
 }
 
 func BenchmarkOmitPKExtended_AnalyticalQueries(b *testing.B) {

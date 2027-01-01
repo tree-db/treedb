@@ -2811,13 +2811,15 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 				proj.infallibleWhereOnly = true
 			}
 		}
-		if semiWhere, emptyJoin := ec.buildCTESemiJoinPushdown(stmt, primaryAlias); emptyJoin {
-			proj.emptyResult = true
-		} else if semiWhere != nil {
-			if proj.where != nil {
-				proj.where = &BinaryExpr{Op: query.OpAnd, Left: semiWhere, Right: proj.where}
-			} else {
-				proj.where = semiWhere
+		if ec.loadTable == nil {
+			if semiWhere, emptyJoin := ec.buildCTESemiJoinPushdown(stmt, primaryAlias); emptyJoin {
+				proj.emptyResult = true
+			} else if semiWhere != nil {
+				if proj.where != nil {
+					proj.where = &BinaryExpr{Op: query.OpAnd, Left: semiWhere, Right: proj.where}
+				} else {
+					proj.where = semiWhere
+				}
 			}
 		}
 		if zeroRowMode {
@@ -5024,7 +5026,11 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 	}
 
 	allAliases := make(map[string]bool, 4)
+	allSchemaQual := make(map[string]bool, 2)
 	registerAlias := func(tName, tAlias string) {
+		if strings.Contains(tName, ".") {
+			allSchemaQual[tName] = true
+		}
 		if tAlias != "" && tAlias != tName {
 			allAliases[tAlias] = true
 			return
@@ -5048,6 +5054,63 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 	}
 
 	hasOtherSource := stmt.Join != nil || len(stmt.ExtraJoins) > 0
+	otherColsAllKnown := false
+	var otherKnownCols map[string]bool
+	if hasOtherSource {
+		otherColsAllKnown = true
+		otherKnownCols = make(map[string]bool)
+		addOtherSource := func(ref TableRef) {
+			if !otherColsAllKnown {
+				return
+			}
+			// Skip the target source itself so self-name resolution stays local.
+			if ref.Subquery == nil && ref.TableFunc == nil && ref.Name == tableName &&
+				(ref.Alias == alias || (ref.Alias == "" && alias == ref.Name)) {
+				return
+			}
+			// Document collections that retain payload may hold undeclared JSON
+			// fields in _doc, so treat them as open unless they are strict
+			// RowSchema tables or payload-free omit-PK column stores.
+			if ref.Subquery == nil && ref.TableFunc == nil && ref.Name != "" && ec.ctes[ref.Name] == nil && ec.mgr != nil {
+				if col, err := ec.mgr.OpenCollection(ref.Name); err == nil {
+					meta := col.Meta()
+					if meta.Options.RowSchema == nil && !(metaOmitsPrimaryKeyIndex(meta) && meta.Options.ColumnStore.RetainedPayload == collections.ColumnRetainedPayloadNone) {
+						otherColsAllKnown = false
+						return
+					}
+				}
+			}
+			cols, known := collectTableRefColumns(ref, ec.mgr, ec.ctes)
+			if !known {
+				otherColsAllKnown = false
+				return
+			}
+			for c := range cols {
+				otherKnownCols[c] = true
+			}
+		}
+		addOtherSource(stmt.From)
+		if stmt.Join != nil {
+			addOtherSource(TableRef{
+				Name:          stmt.Join.Table,
+				Subquery:      stmt.Join.Subquery,
+				TableFunc:     stmt.Join.TableFunc,
+				Alias:         stmt.Join.Alias,
+				ColumnAliases: stmt.Join.ColumnAliases,
+			})
+		}
+		for _, ej := range stmt.ExtraJoins {
+			if ej != nil {
+				addOtherSource(TableRef{
+					Name:          ej.Table,
+					Subquery:      ej.Subquery,
+					TableFunc:     ej.TableFunc,
+					Alias:         ej.Alias,
+					ColumnAliases: ej.ColumnAliases,
+				})
+			}
+		}
+	}
 	unnestAlias := ""
 	if stmt.Unnest != nil {
 		unnestAlias = stmt.Unnest.Alias
@@ -5086,6 +5149,13 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			return
 		}
 		if isUnqual && hasOtherSource {
+			if otherColsAllKnown && !otherKnownCols[col] {
+				if !allowAlias {
+					proj.whereCols[col] = true
+				}
+				proj.strictCols[col] = true
+				return
+			}
 			proj.unqualCols[col] = true
 			return
 		}
@@ -5101,7 +5171,13 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		}
 		if len(id.Parts) == 1 {
 			col := id.Parts[0]
-			if !isSubquery && (col == alias || (alias == "" && (col == tableName || col == bareTableQualifier(tableName)))) {
+			if isSubquery {
+				if !subAliases[col] && !subInnerCols[col] && sourceMatchesQualifier(col, alias, tableName) {
+					proj.needDoc = true
+					recordCol(col, allowAlias, true, isSubquery, subInnerCols)
+					return
+				}
+			} else if col == alias || (alias == "" && (col == tableName || col == bareTableQualifier(tableName))) {
 				// Bare table name as value/record expression (rare).
 				proj.allCols = true
 				proj.needDoc = true
@@ -5111,6 +5187,31 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			return
 		}
 		p0 := id.Parts[0]
+		if len(id.Parts) >= 3 {
+			twoPart := p0 + "." + id.Parts[1]
+			if isSubquery && (subAliases[twoPart] || subAliases[p0]) {
+				return
+			}
+			if strings.Contains(tableName, ".") && twoPart == tableName {
+				recordCol(id.Parts[2], false, false, false, nil)
+				return
+			}
+			if allSchemaQual[twoPart] {
+				return
+			}
+			if strings.EqualFold(p0, "public") && !allAliases[p0] && !allAliases["public"] && !(isSubquery && subAliases["public"]) {
+				if isSubquery && subAliases[id.Parts[1]] {
+					return
+				}
+				if sourceMatchesQualifier(id.Parts[1], alias, tableName) {
+					recordCol(id.Parts[2], false, false, false, nil)
+					return
+				}
+				if allAliases[id.Parts[1]] {
+					return
+				}
+			}
+		}
 		if isSubquery && subAliases[p0] {
 			return
 		}
@@ -5119,10 +5220,6 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			return
 		}
 		if allAliases[p0] {
-			return
-		}
-		if len(id.Parts) >= 3 && strings.EqualFold(id.Parts[0], "public") && sourceMatchesQualifier(id.Parts[1], alias, tableName) {
-			recordCol(id.Parts[2], false, false, false, nil)
 			return
 		}
 		// Dotted column path (e.g., json_col.nested_key).
@@ -5257,7 +5354,9 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		}
 		for _, cte := range sub.With {
 			if cte != nil {
-				walkSubquery(cte.Query, mergedAliases, mergedCols)
+				// CTE definitions bind in the pre-source outer scope, matching
+				// lateralOuterBinding.rewriteSelect before sub's FROM aliases exist.
+				walkSubquery(cte.Query, outerAliases, outerInnerCols)
 			}
 		}
 		walkTableFunc := func(tf *TableFunc, tfAliases, tfCols map[string]bool) {

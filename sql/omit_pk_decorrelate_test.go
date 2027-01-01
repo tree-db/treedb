@@ -204,4 +204,50 @@ func TestOmitPKExtended_WhiteboxNativeActivationAndProjectionNarrowing(t *testin
 			t.Fatalf("expected empty=true for all-NULL CTE")
 		}
 	})
+
+	// 4. Verify custom loadTable (sql/txn.go) skips buildCTESemiJoinPushdown so budget is not charged.
+	t.Run("custom_load_table_skips_cte_semijoin_budget", func(t *testing.T) {
+		ast, err := Parse(`SELECT h.regionid, COUNT(*) FROM hits_wb h JOIN small_v v ON h.userid = v.userid GROUP BY h.regionid`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		sel := ast.(*SelectStmt)
+		cte := newMemTable([]string{"userid"})
+		for i := 0; i < 64; i++ {
+			cte.rows = append(cte.rows, []query.Value{query.Int64Value(int64(100 + i))})
+		}
+		run := func(limit int64) (int64, error) {
+			ec := newEC()
+			ec.budget = &memBudget{limit: limit}
+			ec.ctes["small_v"] = cte
+			ec.loadTable = func(_ context.Context, _ *collections.Collection, _, alias string, _ *memBudget) (*memTable, error) {
+				tbl := newMemTable([]string{"regionid", "userid"})
+				tbl.rows = [][]query.Value{{query.Int64Value(7), query.Int64Value(100)}}
+				return tbl.cloneWithAlias(alias, "hits_wb"), nil
+			}
+			_, err := ec.evalSelectWithMode(sel, nil, false)
+			return ec.budget.used, err
+		}
+		// Measure the budget charge of buildCTESemiJoinPushdown directly.
+		probeEC := newEC()
+		probeEC.budget = &memBudget{limit: 1 << 20}
+		probeEC.ctes["small_v"] = cte
+		semiExpr, empty := probeEC.buildCTESemiJoinPushdown(sel, "h")
+		if empty || semiExpr == nil || probeEC.budget.used <= 0 {
+			t.Fatalf("expected non-empty semi-join predicate charging budget, got expr=%#v empty=%v used=%d", semiExpr, empty, probeEC.budget.used)
+		}
+		// First pass with generous limit records exact custom-loader query usage.
+		baseUsed, err := run(1 << 20)
+		if err != nil {
+			t.Fatalf("custom loadTable baseline failed: %v", err)
+		}
+		// Second pass with limit == baseUsed leaves zero room for the unused IN list charge.
+		tightUsed, err := run(baseUsed)
+		if err != nil {
+			t.Fatalf("custom loadTable with exact budget %d failed (semi-join charge would be %d): %v", baseUsed, probeEC.budget.used, err)
+		}
+		if tightUsed != baseUsed {
+			t.Fatalf("expected tightUsed=%d == baseUsed=%d", tightUsed, baseUsed)
+		}
+	})
 }

@@ -363,15 +363,43 @@ func TestRowNumberTopK_Round2ShadowingAndErrorParity(t *testing.T) {
 			name: "fallible_outer_left_and",
 			q:    `SELECT id FROM (SELECT id, denom, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn FROM rn_err) r WHERE mod(1, denom) = 0 AND rn = 1`,
 		},
+		{
+			name: "between_fallible_lower_bound",
+			q:    `SELECT id FROM (SELECT id, denom, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn FROM rn_err) r WHERE rn BETWEEN mod(1, denom) AND 1`,
+		},
+		{
+			name: "inner_order_by_invalid_ordinal",
+			q:    `SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn FROM rn_err ORDER BY 99) r WHERE rn = 1`,
+		},
 	}
 	for _, tc := range errQueries {
 		t.Run(tc.name, func(t *testing.T) {
 			rows, err := db.Query(tc.q)
 			if err == nil {
 				_ = rows.Close()
-				t.Fatalf("expected division/modulo error for %s, got nil", tc.name)
+				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+
+	// 4. Generated col0 shadowing & partial table alias list (PRRT_kwDOWSOVKs7LN5Av / PRRT_kwDOWSOVKs7LN2O-).
+	execRNMust(t, db, `CREATE TABLE rn_gen (id INT)`)
+	execRNMust(t, db, `INSERT INTO rn_gen VALUES (1), (2)`)
+	col0Q := `SELECT id FROM (SELECT 1, id, ROW_NUMBER() OVER (ORDER BY id DESC) AS col0 FROM rn_gen) s WHERE col0 <= 1 ORDER BY id`
+	if got := execRowNumberQueryRows(t, db, col0Q); !reflect.DeepEqual(got, [][]any{{int64(1)}, {int64(2)}}) {
+		t.Fatalf("generated col0 shadowing mismatch: got %v, want [[1] [2]]", got)
+	}
+	partialAliasQ := `SELECT s."RN" FROM (SELECT ROW_NUMBER() OVER (ORDER BY id DESC) AS pos, 1 AS rn FROM rn_gen) AS s("RN") WHERE s.rn <= 1 ORDER BY s."RN"`
+	if got := execRowNumberQueryRows(t, db, partialAliasQ); !reflect.DeepEqual(got, [][]any{{int64(1)}, {int64(2)}}) {
+		t.Fatalf("partial alias shadowing mismatch: got %v, want [[1] [2]]", got)
+	}
+
+	// 5. Preserve original input row order for outer ORDER BY tie-breaking under LIMIT 1 (PRRT_kwDOWSOVKs7LN5A6).
+	execRNMust(t, db, `CREATE TABLE rn_tie (grp TEXT, tie_key INT, id INT)`)
+	execRNMust(t, db, `INSERT INTO rn_tie VALUES ('b', 1, 10), ('a', 1, 20)`)
+	tieQ := `SELECT grp, id FROM (SELECT grp, tie_key, id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn FROM rn_tie) r WHERE rn <= 1 ORDER BY tie_key LIMIT 1`
+	if got := execRowNumberQueryRows(t, db, tieQ); !reflect.DeepEqual(got, [][]any{{"b", int64(10)}}) {
+		t.Fatalf("tie-order LIMIT 1 mismatch: got %v, want [[b 10]]", got)
 	}
 }
 

@@ -386,7 +386,8 @@ func extractRowNumberMaxRN(where Expr, tableAlias, rnColName string, params []Pa
 			}
 		}
 	case *BetweenExpr:
-		if !n.Negated && rnIdentMatches(n.Child, tableAlias, rnColName) {
+		if !n.Negated && rnIdentMatches(n.Child, tableAlias, rnColName) &&
+			exprIsNonFallibleForTopK(n.Low) && exprIsNonFallibleForTopK(n.High) {
 			if hi, ok := qrdEvalConstInt64(n.High, params); ok {
 				return clampInt64ToMaxRN(hi), true
 			}
@@ -419,10 +420,10 @@ func matchSingleRowNumberSubquery(
 			return nil, false
 		}
 	}
-	for _, ob := range sub.OrderBy {
-		if !exprIsNonFallibleForTopK(ob.Expr) {
-			return nil, false
-		}
+	// Decline the hint when the inner query has its own ORDER BY so ordinal/expression
+	// validation (e.g. ORDER BY 99) and tie-ordering semantics are preserved.
+	if len(sub.OrderBy) > 0 {
+		return nil, false
 	}
 	rnIdx := -1
 	rnName := ""
@@ -447,46 +448,52 @@ func matchSingleRowNumberSubquery(
 	if rnIdx < 0 {
 		return nil, false
 	}
-	exposedName := rnName
+	// Compute the exact effective output column names matching evalSelectWithModeHint
+	// + normalizeDerivedMemTable + partial ColumnAliases overrides.
+	outCols := make([]string, len(sub.Select))
+	for i, item := range sub.Select {
+		var name string
+		if item.Alias != "" {
+			name = item.Alias
+		} else {
+			name = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
+			if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 1 {
+				name = id.Parts[len(id.Parts)-1]
+			}
+		}
+		outCols[i] = name
+	}
 	if len(colAliases) > 0 {
-		if rnIdx >= len(colAliases) {
+		// Fail closed on partial or mismatched alias lists so exact qualified
+		// bindings of unaliased trailing columns cannot disagree with the hint.
+		if len(colAliases) != len(outCols) {
 			return nil, false
 		}
-		exposedName = colAliases[rnIdx]
+		for i, ca := range colAliases {
+			if ca != "" {
+				outCols[i] = ca
+			}
+		}
 	}
+	exposedName := outCols[rnIdx]
 	if exposedName == "" {
 		return nil, false
 	}
-	// Bail out if another explicit projection shares the same column name.
-	if len(colAliases) > 0 {
-		dup := 0
-		for _, ca := range colAliases {
-			if strings.EqualFold(ca, exposedName) {
-				dup++
-			}
-		}
-		if dup != 1 {
+	// Build the exact outer lookup index used by cloneWithAlias and verify no
+	// earlier column shadows exposedName (bare or qualified with outerAlias).
+	colIndex, _ := buildAliasedColIndexExcluding(outCols, nil, outerAlias, "")
+	if idx, ok := colIndex[exposedName]; !ok || idx != rnIdx {
+		return nil, false
+	}
+	if outerAlias != "" {
+		if idx, ok := colIndex[outerAlias+"."+exposedName]; !ok || idx != rnIdx {
 			return nil, false
 		}
-	} else {
-		dup := 0
-		for i, item := range sub.Select {
-			if i == rnIdx || item.Star {
-				continue
-			}
-			name := item.Alias
-			if name == "" {
-				if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
-					name = id.Parts[len(id.Parts)-1]
-				} else if fe, ok := item.Expr.(*FuncExpr); ok && fe.Name != "" {
-					name = fe.Name
-				}
-			}
-			if name != "" && strings.EqualFold(name, exposedName) {
-				dup++
-			}
-		}
-		if dup > 0 {
+	}
+	// Reject any case-insensitive duplicate elsewhere in outCols so case-folding
+	// lookups (e.g. "RN" vs rn) can never bind to a different slot.
+	for i, col := range outCols {
+		if i != rnIdx && strings.EqualFold(col, exposedName) {
 			return nil, false
 		}
 	}
@@ -696,10 +703,7 @@ func evalRowNumberTopK(
 	}
 
 	valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
-	baseItemBytes := int64(8) + int64(len(orderExprs))*valSlotBytes
-	if len(orderExprs) > 0 {
-		baseItemBytes += 24 // slice header
-	}
+	baseItemBytes := int64(unsafe.Sizeof(rnHeapItem{})) + int64(len(orderExprs))*valSlotBytes
 
 	siftUp := func(items []rnHeapItem, i int) {
 		for i > 0 {
@@ -851,7 +855,11 @@ func evalRowNumberTopK(
 		}
 	}
 
-	newRows := make([][]query.Value, 0, surviving)
+	type rankedSurvivor struct {
+		rowIdx int
+		rn     int64
+	}
+	survivors := make([]rankedSurvivor, 0, surviving)
 	for i := range partList {
 		items := partList[i].items
 		if hasOrder && len(items) > 1 {
@@ -860,12 +868,23 @@ func evalRowNumberTopK(
 			})
 		}
 		for pos, it := range items {
-			orig := tbl.rows[it.rowIdx]
-			cloned := make([]query.Value, len(orig)+1)
-			copy(cloned, orig)
-			cloned[len(orig)] = query.Int64Value(int64(pos + 1))
-			newRows = append(newRows, cloned)
+			survivors = append(survivors, rankedSurvivor{rowIdx: it.rowIdx, rn: int64(pos + 1)})
 		}
+	}
+	// Restore ascending original row index order so outer ORDER BY tie-breaking
+	// matches evalWindows bit-for-bit.
+	if len(survivors) > 1 {
+		sort.Slice(survivors, func(a, b int) bool {
+			return survivors[a].rowIdx < survivors[b].rowIdx
+		})
+	}
+	newRows := make([][]query.Value, len(survivors))
+	for i, sv := range survivors {
+		orig := tbl.rows[sv.rowIdx]
+		cloned := make([]query.Value, len(orig)+1)
+		copy(cloned, orig)
+		cloned[len(orig)] = query.Int64Value(sv.rn)
+		newRows[i] = cloned
 	}
 
 	tbl.columns = newCols

@@ -6078,6 +6078,19 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					if errors.Is(rerr, errUnnestEarlyStop) {
 						return false
 					}
+					if deferOOM && errors.Is(rerr, ErrMemoryLimitExceeded) {
+						clear(tbl.zeroCopyChunks)
+						tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
+						if tbl.accounted > 0 {
+							curMem.Add(-tbl.accounted)
+							tbl.accounted = 0
+						}
+						releaseDictDistinctPhase2Table(tbl)
+						tbl = nil
+						releaseWorkerSet()
+						queueRetryPart(pi)
+						return true
+					}
 					setPhase2Err(rerr)
 					return false
 				}
@@ -6150,11 +6163,20 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				}
 			}
 
-			ok, skippedUnordered, oomDeferred := harvestPartitionTable(tbl, deferOOM && !partSpilled)
+			ok, skippedUnordered, oomDeferred := harvestPartitionTable(tbl, deferOOM)
 			if oomDeferred {
 				clear(tbl.zeroCopyChunks)
 				tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
-				tbl.reset()
+				if partSpilled {
+					if tbl.accounted > 0 {
+						curMem.Add(-tbl.accounted)
+						tbl.accounted = 0
+					}
+					releaseDictDistinctPhase2Table(tbl)
+					tbl = nil
+				} else {
+					tbl.reset()
+				}
 				releaseWorkerSet()
 				queueRetryPart(pi)
 				return true
@@ -6437,6 +6459,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}
 		} else {
 			deferOOM := hasShardedTasks && maxMem > 0
+			deferSpillOOM := spillStore != nil && maxMem > 0 && phase2Workers > 1
 			for {
 				if cancelPhase2.Load() {
 					return
@@ -6450,7 +6473,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						setPhase2Err(err)
 						return
 					}
-					if !runSinglePartition(nonEmptyParts[idx], false) {
+					if !runSinglePartition(nonEmptyParts[idx], deferSpillOOM) {
 						return
 					}
 					continue
@@ -7135,6 +7158,71 @@ func (pb *strDistinctPartBuf) compactInPlace(
 	return nil
 }
 
+func ensureStrSpillTmpBuf(
+	wantRecs int,
+	tmp *[]byte,
+	tmpHeld *int64,
+	stackRec []byte,
+	dropWriters func() error,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) ([]byte, int, error) {
+	if wantRecs < 1 {
+		wantRecs = 1
+	}
+	if maxMem <= 0 {
+		need := wantRecs * strDistinctRecBytes
+		if cap(*tmp) < need {
+			*tmp = make([]byte, need)
+		} else {
+			*tmp = (*tmp)[:need]
+		}
+		return *tmp, wantRecs, nil
+	}
+	if int64(wantRecs)*strDistinctRecBytes <= *tmpHeld {
+		*tmp = (*tmp)[:wantRecs*strDistinctRecBytes]
+		return *tmp, wantRecs, nil
+	}
+	// Release old scratch charge before reserving a smaller or larger frame.
+	if *tmpHeld > 0 {
+		curMem.Add(-*tmpHeld)
+		*tmpHeld = 0
+		*tmp = nil
+	}
+	for _, recs := range []int{wantRecs, wantRecs / 2, 16, 4, 1} {
+		if recs < 1 || recs > wantRecs {
+			continue
+		}
+		need := int64(recs) * strDistinctRecBytes
+		if tryReserveAtomicMem(curMem, peakMem, need, maxMem) {
+			*tmpHeld = need
+			*tmp = make([]byte, need)
+			return *tmp, recs, nil
+		}
+	}
+	if dropWriters != nil {
+		if err := dropWriters(); err != nil {
+			return nil, 0, err
+		}
+	}
+	avail := maxMem - curMem.Load()
+	recs := int(avail / strDistinctRecBytes)
+	if recs > wantRecs {
+		recs = wantRecs
+	}
+	if recs >= 1 {
+		need := int64(recs) * strDistinctRecBytes
+		if tryReserveAtomicMem(curMem, peakMem, need, maxMem) {
+			*tmpHeld = need
+			*tmp = make([]byte, need)
+			return *tmp, recs, nil
+		}
+	}
+	// Fall back to a zero-alloc 24-byte stack frame so spilling can always
+	// make forward progress and free memory even at 100% budget.
+	return stackRec[:strDistinctRecBytes], 1, nil
+}
+
 func dictColBytesAt(col *collections.ProjectedColumnSlice, code int64) ([]byte, bool) {
 	if col.DictBytes != nil {
 		if code < 0 || int(code) >= len(col.DictBytes) {
@@ -7314,58 +7402,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 			tmp = nil
 		}()
 		ensureTmp := func(wantRecs int) ([]byte, int, error) {
-			if wantRecs < 1 {
-				wantRecs = 1
-			}
-			if maxMem <= 0 {
-				need := wantRecs * strDistinctRecBytes
-				if cap(tmp) < need {
-					tmp = make([]byte, need)
-				} else {
-					tmp = tmp[:need]
-				}
-				return tmp, wantRecs, nil
-			}
-			if int64(wantRecs)*strDistinctRecBytes <= tmpHeld {
-				tmp = tmp[:wantRecs*strDistinctRecBytes]
-				return tmp, wantRecs, nil
-			}
-			// Release old scratch charge before reserving a smaller or larger frame.
-			if tmpHeld > 0 {
-				curMem.Add(-tmpHeld)
-				tmpHeld = 0
-				tmp = nil
-			}
-			for _, recs := range []int{wantRecs, wantRecs / 2, 16, 4, 1} {
-				if recs < 1 || recs > wantRecs {
-					continue
-				}
-				need := int64(recs) * strDistinctRecBytes
-				if tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
-					tmpHeld = need
-					tmp = make([]byte, need)
-					return tmp, recs, nil
-				}
-			}
-			if err := s.DropWriterBuffers(); err != nil {
-				return nil, 0, err
-			}
-			avail := maxMem - curMem.Load()
-			recs := int(avail / strDistinctRecBytes)
-			if recs > wantRecs {
-				recs = wantRecs
-			}
-			if recs >= 1 {
-				need := int64(recs) * strDistinctRecBytes
-				if tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
-					tmpHeld = need
-					tmp = make([]byte, need)
-					return tmp, recs, nil
-				}
-			}
-			// Fall back to a zero-alloc 24-byte stack frame so spilling can
-			// always make forward progress and free memory even at 100% budget.
-			return stackRec[:], 1, nil
+			return ensureStrSpillTmpBuf(wantRecs, &tmp, &tmpHeld, stackRec[:], s.DropWriterBuffers, maxMem, &curMem, &peakMem)
 		}
 		flushRecs := func(recs []strDistinctRec) error {
 			for off := 0; off < len(recs); {
@@ -7376,6 +7413,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 				dst, gotRecs, terr := ensureTmp(rem)
 				if terr != nil {
 					return terr
+				}
+				if gotRecs > rem {
+					gotRecs = rem
 				}
 				batch := recs[off : off+gotRecs]
 				for i, rec := range batch {

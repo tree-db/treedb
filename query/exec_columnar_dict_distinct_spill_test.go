@@ -8,6 +8,7 @@ import (
 	"os"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
@@ -440,5 +441,104 @@ func TestDictDistinctStringPartSpill_ParityAndCleanup(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("string spill parity mismatch (got %d rows, want %d rows):\ngot[0..5]:  %v\nwant[0..5]: %v",
 			len(got), len(want), got[:min(5, len(got))], want[:min(5, len(want))])
+	}
+}
+
+// Regression test (PRRT_kwDOWSOVKs7LN5BB): ensureStrSpillTmpBuf must never
+// return more records than wantRecs even when shared memory frees between
+// reservation attempts on a short tail.
+func TestEnsureStrSpillTmpBuf_ShortTailNeverExceedsWantRecs(t *testing.T) {
+	const wantRecs = 2
+	const maxMem = int64(256)
+	var curMem, peakMem atomic.Int64
+	var tmp []byte
+	var tmpHeld int64
+	var stackRec [strDistinctRecBytes]byte
+
+	// Pin memory so initial candidates fail, then free budget inside dropWriters
+	// (simulating a peer releasing shared budget mid-attempt).
+	curMem.Store(maxMem)
+	dropWriters := func() error {
+		curMem.Store(0)
+		return nil
+	}
+	dst, gotRecs, err := ensureStrSpillTmpBuf(wantRecs, &tmp, &tmpHeld, stackRec[:], dropWriters, maxMem, &curMem, &peakMem)
+	if err != nil {
+		t.Fatalf("ensureStrSpillTmpBuf: %v", err)
+	}
+	if gotRecs < 1 || gotRecs > wantRecs {
+		t.Fatalf("gotRecs=%d out of range [1..%d]", gotRecs, wantRecs)
+	}
+	if len(dst) < gotRecs*strDistinctRecBytes {
+		t.Fatalf("len(dst)=%d < gotRecs*24=%d", len(dst), gotRecs*strDistinctRecBytes)
+	}
+	if tmpHeld > 0 {
+		curMem.Add(-tmpHeld)
+	}
+	if curMem.Load() != 0 {
+		t.Fatalf("curMem leaked: got %d, want 0", curMem.Load())
+	}
+}
+
+// Regression test (PRRT_kwDOWSOVKs7LN5BF): parallel Phase-2 spilled execution
+// under tight budget retries OOM-deferred partitions serially with spill files
+// intact and matches the unspilled reference output.
+func TestDictDistinctPartSpill_ParallelPhase2RetryParity(t *testing.T) {
+	prevDisable := dictDistinctPartForceDisable.Swap(false)
+	defer dictDistinctPartForceDisable.Store(prevDisable)
+
+	col, mgr, cleanup := buildDictDistinctSpillTestCollection(t, 40000, false)
+	defer cleanup()
+
+	plan := QueryPlan{
+		CollectionName: "spill_distinct",
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+			Aggs: []AggSpec{
+				{Name: "cd", Op: AggCountDistinct, Expr: Field("v")},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Field: "cd", Desc: true},
+			{Field: "k", Desc: false},
+		},
+	}
+
+	refCP, err := Compile(col, mgr, plan, QueryOptions{
+		Workers:        4,
+		NullSemantics:  NullSemanticsSQL,
+		MaxMemoryBytes: 64 << 20,
+	})
+	if err != nil {
+		t.Fatalf("Compile ref: %v", err)
+	}
+	refRes, err := refCP.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute ref: %v", err)
+	}
+	want := formatQueryRowsForParity(refRes.Rows)
+
+	for _, budget := range []int64{448 << 10, 512 << 10} {
+		getDirs := captureDictEvalSpillDirs(t)
+		spillsBefore := dictDistinctPartSpillEvents.Load()
+		cp, err := Compile(col, mgr, plan, QueryOptions{
+			Workers:        4,
+			NullSemantics:  NullSemanticsSQL,
+			MaxMemoryBytes: budget,
+		})
+		if err != nil {
+			t.Fatalf("Compile(%d KiB): %v", budget>>10, err)
+		}
+		gotRes, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute(%d KiB): %v", budget>>10, err)
+		}
+		if dictDistinctPartSpillEvents.Load() <= spillsBefore {
+			t.Fatalf("expected spill events under %d KiB", budget>>10)
+		}
+		assertSpillDirsCleaned(t, getDirs())
+		if got := formatQueryRowsForParity(gotRes.Rows); !reflect.DeepEqual(got, want) {
+			t.Fatalf("parallel Phase-2 spill parity mismatch at %d KiB", budget>>10)
+		}
 	}
 }

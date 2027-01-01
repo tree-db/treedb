@@ -396,3 +396,156 @@ func TestW43_2436_MultiStmtTxDoesNotAccumulateRawDocHandlesAndParallelSafe(t *te
 		t.Fatalf("got (cnt=%d, sum=%d), want (%d, %d)", cnt, sum, nRows, nRows*5)
 	}
 }
+
+func TestW43_2436_CombinedBudgetFallbackDoesNotLeakWorkers(t *testing.T) {
+	requireMultiCPUForParallelTest(t)
+	ctx := context.Background()
+	_, mgr, _, db := w10_4_openNativeCOWDB(t)
+	execW40_1Must(t, db, ctx, "CREATE TABLE w43_wleak (id BIGINT PRIMARY KEY, b BIGINT NOT NULL) ENGINE = document WITH (document_format = 'json')")
+
+	col, err := mgr.OpenCollectionShared("w43_wleak")
+	if err != nil {
+		t.Fatalf("OpenCollectionShared: %v", err)
+	}
+	meta := col.Meta()
+	effSchema := docConstraintsEffectiveRowSchema(meta.Options.DocumentConstraints)
+	pkCol, ok := orderedPrimaryKeyColumn(meta)
+	if !ok {
+		t.Fatal("missing pkCol")
+	}
+	schemaCols := collectionDeclaredColumnNames(meta)
+
+	const nRows = 1200 // >= collections.SortedBatchParallelMinIDs
+	pad := strings.Repeat("z", 256)
+	var b strings.Builder
+	b.WriteString("UPDATE w43_wleak SET b = b + v.d FROM (VALUES ")
+	for i := 1; i <= nRows; i++ {
+		if i > 1 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "(%d, 1, '%s')", i, pad)
+	}
+	b.WriteString(") AS v(vid, d, unused) WHERE w43_wleak.id = v.vid")
+	pStmt, err := Parse(b.String())
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	upd := pStmt.(*UpdateStmt)
+
+	// Pick limit so BOTH upfront checks pass individually, yet
+	// baseReserve + valuesExtra > limit (triggers combined budget fallback).
+	baseReserve := int64(nRows) * directValuesEstPerRow(1, false)
+	valuesRowBase := 24 + 3*int64(unsafe.Sizeof(query.Value{}))
+	valuesBytes := int64(nRows) * (valuesRowBase + int64(len(pad)))
+	parsedRowSize := int64(unsafe.Sizeof(directValuesParsedRow{}))
+	valuesExtra := valuesBytes - int64(nRows)*parsedRowSize
+	limit := baseReserve
+	if valuesBytes > limit {
+		limit = valuesBytes
+	}
+	limit += 1024
+	if valuesExtra <= limit-baseReserve {
+		t.Fatalf("test setup invalid: valuesExtra=%d <= limit(%d)-baseReserve(%d)=%d", valuesExtra, limit, baseReserve, limit-baseReserve)
+	}
+
+	tx, err := mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	// Repeat more times than GOMAXPROCS so even a single leaked token per call
+	// would exhaust activeBatchReadWorkers.
+	iters := runtime.GOMAXPROCS(0) * 4
+	if iters < 8 {
+		iters = 8
+	}
+	for i := 0; i < iters; i++ {
+		_, handled, err := tryExecDirectValuesIntDeltaRebaseUpdate(
+			ctx, nil, mgr, tx, col, meta, meta.Options.DocumentFormat, effSchema, pkCol, schemaCols,
+			upd, nil, query.QueryOptions{MaxMemoryBytes: limit},
+			func(_ [][]byte, _ [][]byte, _ []compiledUpdateOp, _ [][]compiledUpdateOp, _ *sqlRCGuardSpec) (int64, error) {
+				t.Fatal("unexpected staging call on combined budget fallback")
+				return 0, nil
+			},
+		)
+		if err != nil || handled {
+			t.Fatalf("iter %d: got (handled=%v, err=%v), want (false, nil)", i, handled, err)
+		}
+	}
+
+	// Verify all batch worker tokens remain available.
+	w := collections.AcquireSortedBatchWorkers(nRows)
+	if w <= 1 {
+		t.Fatalf("AcquireSortedBatchWorkers(%d) = %d after %d combined-budget fallbacks (worker tokens leaked!)", nRows, w, iters)
+	}
+	collections.ReleaseSortedBatchWorkers(w)
+}
+
+func TestW43_2436_RawDocSlabCapacityBudgeted(t *testing.T) {
+	ctx := context.Background()
+	_, mgr, _, db := w10_4_openNativeCOWDB(t)
+	execW40_1Must(t, db, ctx, "CREATE TABLE w43_slabcap (id BIGINT PRIMARY KEY, b BIGINT NOT NULL) ENGINE = document WITH (document_format = 'json')")
+	execW40_1Must(t, db, ctx, "INSERT INTO w43_slabcap (id, b) VALUES (1, 10)")
+
+	col, err := mgr.OpenCollectionShared("w43_slabcap")
+	if err != nil {
+		t.Fatalf("OpenCollectionShared: %v", err)
+	}
+	meta := col.Meta()
+	effSchema := docConstraintsEffectiveRowSchema(meta.Options.DocumentConstraints)
+	pkCol, ok := orderedPrimaryKeyColumn(meta)
+	if !ok {
+		t.Fatal("missing pkCol")
+	}
+	schemaCols := collectionDeclaredColumnNames(meta)
+
+	pStmt, err := Parse("UPDATE w43_slabcap SET b = b + v.d FROM (VALUES (1, 5)) AS v(vid, d) WHERE w43_slabcap.id = v.vid")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	upd := pStmt.(*UpdateStmt)
+
+	tx, err := mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	baseReserve := directValuesEstPerRow(1, false)
+	valuesRowBase := 24 + 2*int64(unsafe.Sizeof(query.Value{}))
+	valuesExtra := valuesRowBase - int64(unsafe.Sizeof(directValuesParsedRow{}))
+	if valuesExtra < 0 {
+		valuesExtra = 0
+	}
+
+	// 512 bytes covers len(doc) (~16B) but NOT the minimum 4 KiB slab bucket.
+	underLimit := baseReserve + valuesExtra + 512
+	_, handled, err := tryExecDirectValuesIntDeltaRebaseUpdate(
+		ctx, nil, mgr, tx, col, meta, meta.Options.DocumentFormat, effSchema, pkCol, schemaCols,
+		upd, nil, query.QueryOptions{MaxMemoryBytes: underLimit},
+		func(_ [][]byte, _ [][]byte, _ []compiledUpdateOp, _ [][]compiledUpdateOp, _ *sqlRCGuardSpec) (int64, error) {
+			t.Fatal("unexpected staging call when 4 KiB raw-doc slab exceeds remaining budget")
+			return 0, nil
+		},
+	)
+	if err != nil || handled {
+		t.Fatalf("under slab bucket limit: got (handled=%v, err=%v), want (false, nil)", handled, err)
+	}
+
+	// Exact 4 KiB bucket headroom succeeds cleanly.
+	exactLimit := baseReserve + valuesExtra + sqlPatchDocSlabMinBytes
+	aff, handled, err := tryExecDirectValuesIntDeltaRebaseUpdate(
+		ctx, nil, mgr, tx, col, meta, meta.Options.DocumentFormat, effSchema, pkCol, schemaCols,
+		upd, nil, query.QueryOptions{MaxMemoryBytes: exactLimit},
+		func(ids [][]byte, docs [][]byte, _ []compiledUpdateOp, _ [][]compiledUpdateOp, _ *sqlRCGuardSpec) (int64, error) {
+			if len(ids) != 1 || len(docs) != 1 {
+				return 0, fmt.Errorf("unexpected staged lengths ids=%d docs=%d", len(ids), len(docs))
+			}
+			return 1, nil
+		},
+	)
+	if err != nil || !handled || aff != 1 {
+		t.Fatalf("exact slab bucket limit: got (aff=%d, handled=%v, err=%v), want (1, true, nil)", aff, handled, err)
+	}
+}

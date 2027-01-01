@@ -77,6 +77,21 @@ func releaseDirectValuesRawDocChunks(chunks []*[]byte) {
 	}
 }
 
+func tryReserveAtomicBytes(used *atomic.Int64, limit, delta int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	for {
+		cur := used.Load()
+		if delta > limit-cur {
+			return false
+		}
+		if used.CompareAndSwap(cur, cur+delta) {
+			return true
+		}
+	}
+}
+
 type directValuesParsedRow struct {
 	pk     int64
 	deltas [directValuesMaxAssigns]int64
@@ -719,6 +734,21 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		return 0, false, nil
 	}
 
+	// Reserve actual parsed/ID/overlay/update-op storage and any excess VALUES
+	// payload bytes BEFORE acquiring parallel batch worker tokens so no early
+	// fallback return can leak activeBatchReadWorkers.
+	parsedRowSize := int64(unsafe.Sizeof(directValuesParsedRow{}))
+	valuesExtra := valuesBytes - int64(nRows)*parsedRowSize
+	if valuesExtra < 0 {
+		valuesExtra = 0
+	}
+	baseReserve := int64(nRows) * estPerRow
+	if valuesExtra > limit-baseReserve {
+		return 0, false, nil
+	}
+	rawBudgetLimit := limit - (baseReserve + valuesExtra)
+	var survRawBytes int64
+
 	// Single VisitSortedBatch / RunSortedBatchRanges scan: filter by optional
 	// simple int guard inline and capture surviving raw docs directly.
 	var baseProj *collections.RowFieldProjector
@@ -738,6 +768,9 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 	workers := 0
 	if nRows >= collections.SortedBatchParallelMinIDs {
 		workers = collections.AcquireSortedBatchWorkers(nRows)
+		if workers > 0 {
+			defer collections.ReleaseSortedBatchWorkers(workers)
+		}
 	}
 
 	var (
@@ -763,22 +796,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		}
 	}()
 
-	// Reserve actual parsed/ID/overlay/update-op storage and any excess VALUES
-	// payload bytes before spending remaining budget on raw documents.
-	parsedRowSize := int64(unsafe.Sizeof(directValuesParsedRow{}))
-	valuesExtra := valuesBytes - int64(nRows)*parsedRowSize
-	if valuesExtra < 0 {
-		valuesExtra = 0
-	}
-	baseReserve := int64(nRows) * estPerRow
-	if valuesExtra > limit-baseReserve {
-		return 0, false, nil
-	}
-	rawBudgetLimit := limit - (baseReserve + valuesExtra)
-	var survRawBytes int64
-
 	if workers > 1 {
-		defer collections.ReleaseSortedBatchWorkers(workers)
 		sortedBatchParallelBatches.Add(1)
 		sortedBatchParallelWorkers.Add(int64(workers))
 
@@ -832,19 +850,30 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			if projs != nil {
 				proj = projs[workerID]
 			}
-			copyRaw := func(src []byte) []byte {
+			copyRaw := func(src []byte) ([]byte, bool) {
 				if len(src) == 0 {
-					return nil
+					return nil, true
 				}
 				if len(src) > 16<<10 {
-					return append([]byte(nil), src...)
+					if !tryReserveAtomicBytes(&parRawBytes, rawBudgetLimit, int64(len(src))) {
+						return nil, false
+					}
+					return append([]byte(nil), src...), true
 				}
 				if len(rawChunk)+len(src) > cap(rawChunk) {
 					cCap := nextRawCap
 					if cCap < len(src) {
 						cCap = len(src)
 					}
-					h := acquireSQLPatchDocSlabChunk(cCap)
+					_, chunkCap := sqlPatchDocSlabPoolBucket(cCap)
+					if !tryReserveAtomicBytes(&parRawBytes, rawBudgetLimit, int64(chunkCap)) {
+						_, minCap := sqlPatchDocSlabPoolBucket(len(src))
+						if minCap >= chunkCap || !tryReserveAtomicBytes(&parRawBytes, rawBudgetLimit, int64(minCap)) {
+							return nil, false
+						}
+						chunkCap = minCap
+					}
+					h := acquireSQLPatchDocSlabChunk(chunkCap)
 					pChunks = append(pChunks, h)
 					rawChunk = (*h)[:0]
 					if nextRawCap < maxChunkBytes {
@@ -856,7 +885,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 				}
 				off := len(rawChunk)
 				rawChunk = append(rawChunk, src...)
-				return rawChunk[off : off+len(src) : off+len(src)]
+				return rawChunk[off : off+len(src) : off+len(src)], true
 			}
 
 			rErr := readSub(rawBuf[:0], func(localIdx int, id, doc []byte, found bool) error {
@@ -892,12 +921,13 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 						return nil
 					}
 				}
-				if parRawBytes.Add(int64(len(doc))) > rawBudgetLimit {
+				copied, ok := copyRaw(doc)
+				if !ok {
 					fallbackNeed.Store(true)
 					return nil
 				}
 				pIDs = append(pIDs, id)
-				pDocs = append(pDocs, copyRaw(doc))
+				pDocs = append(pDocs, copied)
 				pIdxs = append(pIdxs, globalIdx)
 				return nil
 			})
@@ -934,9 +964,6 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			}
 		}
 	} else {
-		if workers > 0 {
-			collections.ReleaseSortedBatchWorkers(workers)
-		}
 		survIDs, survIDsH = getPooledMatchedIDs(nRows)
 		survRawDocs, survRawDocsH = getPooledMatchedIDs(nRows)
 		survOrigIdx = pooledOrigIdx[:0]
@@ -974,19 +1001,32 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			scalars    [1]collections.ProjectedScalar
 			needFB     bool
 		)
-		copyRaw := func(src []byte) []byte {
+		copyRaw := func(src []byte) ([]byte, bool) {
 			if len(src) == 0 {
-				return nil
+				return nil, true
 			}
 			if len(src) > 16<<10 {
-				return append([]byte(nil), src...)
+				if int64(len(src)) > rawBudgetLimit-rawBytes {
+					return nil, false
+				}
+				rawBytes += int64(len(src))
+				return append([]byte(nil), src...), true
 			}
 			if len(rawChunk)+len(src) > cap(rawChunk) {
 				cCap := nextRawCap
 				if cCap < len(src) {
 					cCap = len(src)
 				}
-				h := acquireSQLPatchDocSlabChunk(cCap)
+				_, chunkCap := sqlPatchDocSlabPoolBucket(cCap)
+				if int64(chunkCap) > rawBudgetLimit-rawBytes {
+					_, minCap := sqlPatchDocSlabPoolBucket(len(src))
+					if minCap >= chunkCap || int64(minCap) > rawBudgetLimit-rawBytes {
+						return nil, false
+					}
+					chunkCap = minCap
+				}
+				rawBytes += int64(chunkCap)
+				h := acquireSQLPatchDocSlabChunk(chunkCap)
 				rawDocChunks = append(rawDocChunks, h)
 				rawChunk = (*h)[:0]
 				if nextRawCap < maxChunkBytes {
@@ -998,7 +1038,7 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 			}
 			off := len(rawChunk)
 			rawChunk = append(rawChunk, src...)
-			return rawChunk[off : off+len(src) : off+len(src)]
+			return rawChunk[off : off+len(src) : off+len(src)], true
 		}
 
 		scanErr := tx.VisitSortedBatch(stmt.Table, candIDs, rawBuf[:0], func(i int, id, doc []byte, found bool) error {
@@ -1036,13 +1076,13 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 					return nil
 				}
 			}
-			rawBytes += int64(len(doc))
-			if rawBytes > rawBudgetLimit {
+			copied, ok := copyRaw(doc)
+			if !ok {
 				needFB = true
 				return nil
 			}
 			survIDs = append(survIDs, id)
-			survRawDocs = append(survRawDocs, copyRaw(doc))
+			survRawDocs = append(survRawDocs, copied)
 			survOrigIdx = append(survOrigIdx, i)
 			return nil
 		})

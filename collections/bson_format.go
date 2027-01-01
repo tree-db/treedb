@@ -1279,6 +1279,9 @@ func bsonRawStringBytes(value bson.RawValue) ([]byte, bool) {
 // into dst while rejecting documents whose Extended JSON output exceeds
 // maxBytes (when > 0) before buffering output.
 func AppendBSONExtJSONWithMaxBytes(dst []byte, raw bson.Raw, maxBytes int64) ([]byte, error) {
+	if maxBytes == 0 {
+		maxBytes = math.MaxInt64
+	}
 	return appendBSONExtJSONWithMaxBytesMode(dst, raw, maxBytes, true)
 }
 

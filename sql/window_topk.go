@@ -55,33 +55,255 @@ func orderByHasWindow(items []OrderByItem) bool {
 	return false
 }
 
-func exprHasSubqueryOrExists(e Expr) bool {
-	return exprHasSubquery(e)
-}
-
-func selectHasAnySubquery(stmt *SelectStmt) bool {
-	if stmt == nil {
-		return false
-	}
-	if exprHasSubqueryOrExists(stmt.Where) || exprHasSubqueryOrExists(stmt.Having) {
+func exprIsNonFallibleForTopK(e Expr) bool {
+	if e == nil {
 		return true
 	}
+	switch n := e.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return true
+	case *UnaryExpr:
+		switch n.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			return exprIsNonFallibleForTopK(n.Child)
+		}
+		return false
+	case *BinaryExpr:
+		switch n.Op {
+		case query.OpAnd, query.OpOr,
+			query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
+			query.OpConcat:
+			return exprIsNonFallibleForTopK(n.Left) && exprIsNonFallibleForTopK(n.Right)
+		}
+		return false
+	case *BetweenExpr:
+		return exprIsNonFallibleForTopK(n.Child) && exprIsNonFallibleForTopK(n.Low) && exprIsNonFallibleForTopK(n.High)
+	case *InExpr:
+		if !exprIsNonFallibleForTopK(n.Child) {
+			return false
+		}
+		for _, item := range n.List {
+			if !exprIsNonFallibleForTopK(item) {
+				return false
+			}
+		}
+		return true
+	case *LikeExpr:
+		return exprIsNonFallibleForTopK(n.Child) && exprIsNonFallibleForTopK(n.Pattern)
+	case *CaseExpr:
+		if !exprIsNonFallibleForTopK(n.Operand) || !exprIsNonFallibleForTopK(n.Else) {
+			return false
+		}
+		for _, w := range n.Whens {
+			if !exprIsNonFallibleForTopK(w.Cond) || !exprIsNonFallibleForTopK(w.Result) {
+				return false
+			}
+		}
+		return true
+	case *FuncExpr:
+		if n.Distinct || len(n.OrderBy) > 0 || len(n.WithinGroup) > 0 {
+			return false
+		}
+		switch strings.ToUpper(n.Name) {
+		case "COUNT":
+			if n.Star {
+				return len(n.Args) == 0
+			}
+			for _, a := range n.Args {
+				if !exprIsNonFallibleForTopK(a) {
+					return false
+				}
+			}
+			return true
+		case "COALESCE", "LOWER", "UPPER", "TRIM", "BTRIM", "LTRIM", "RTRIM", "LENGTH", "CHAR_LENGTH":
+			if n.Star {
+				return false
+			}
+			for _, a := range n.Args {
+				if !exprIsNonFallibleForTopK(a) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func countCTERefsInExpr(e Expr, name string) int {
+	if e == nil || name == "" {
+		return 0
+	}
+	count := 0
+	switch n := e.(type) {
+	case *SubqueryExpr:
+		count += countCTERefsInSelect(n.Query, name)
+	case *InSubqueryExpr:
+		count += countCTERefsInExpr(n.Child, name)
+		count += countCTERefsInSelect(n.Query, name)
+	case *ExistsExpr:
+		count += countCTERefsInSelect(n.Query, name)
+	case *resolvedInSubqueryExpr:
+		count += countCTERefsInExpr(n.Child, name)
+	case *resolvedExistsExpr:
+		for _, oe := range n.OuterExprs {
+			count += countCTERefsInExpr(oe, name)
+		}
+	case *resolvedScalarAggSubqueryExpr:
+		for _, oe := range n.OuterExprs {
+			count += countCTERefsInExpr(oe, name)
+		}
+	case *BinaryExpr:
+		count += countCTERefsInExpr(n.Left, name)
+		count += countCTERefsInExpr(n.Right, name)
+	case *UnaryExpr:
+		count += countCTERefsInExpr(n.Child, name)
+	case *BetweenExpr:
+		count += countCTERefsInExpr(n.Child, name)
+		count += countCTERefsInExpr(n.Low, name)
+		count += countCTERefsInExpr(n.High, name)
+	case *InExpr:
+		count += countCTERefsInExpr(n.Child, name)
+		for _, item := range n.List {
+			count += countCTERefsInExpr(item, name)
+		}
+	case *LikeExpr:
+		count += countCTERefsInExpr(n.Child, name)
+		count += countCTERefsInExpr(n.Pattern, name)
+	case *JSONPathExpr:
+		count += countCTERefsInExpr(n.Target, name)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			count += countCTERefsInExpr(a, name)
+		}
+		for _, ob := range n.OrderBy {
+			count += countCTERefsInExpr(ob.Expr, name)
+		}
+		for _, ob := range n.WithinGroup {
+			count += countCTERefsInExpr(ob.Expr, name)
+		}
+	case *CastExpr:
+		count += countCTERefsInExpr(n.Expr, name)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			count += countCTERefsInExpr(elem, name)
+		}
+	case *SubscriptExpr:
+		count += countCTERefsInExpr(n.Target, name)
+		count += countCTERefsInExpr(n.Index, name)
+	case *CaseExpr:
+		count += countCTERefsInExpr(n.Operand, name)
+		count += countCTERefsInExpr(n.Else, name)
+		for _, w := range n.Whens {
+			count += countCTERefsInExpr(w.Cond, name)
+			count += countCTERefsInExpr(w.Result, name)
+		}
+	case *WindowExpr:
+		count += countCTERefsInExpr(n.Func, name)
+		if n.Over != nil {
+			for _, pe := range n.Over.PartitionBy {
+				count += countCTERefsInExpr(pe, name)
+			}
+			for _, ob := range n.Over.OrderBy {
+				count += countCTERefsInExpr(ob.Expr, name)
+			}
+			if n.Over.Frame != nil {
+				count += countCTERefsInExpr(n.Over.Frame.Start.Offset, name)
+				count += countCTERefsInExpr(n.Over.Frame.End.Offset, name)
+			}
+		}
+	}
+	return count
+}
+
+func countCTERefsInJoin(j *JoinClause, name string) int {
+	if j == nil || name == "" {
+		return 0
+	}
+	count := 0
+	if j.Subquery != nil {
+		count += countCTERefsInSelect(j.Subquery, name)
+	} else if j.TableFunc != nil {
+		if j.TableFunc.JSONTable != nil {
+			// Conservatively fail closed on JSON_TABLE expressions.
+			count += 2
+		}
+		for _, a := range j.TableFunc.Args {
+			count += countCTERefsInExpr(a, name)
+		}
+	} else if strings.EqualFold(j.Table, name) {
+		count++
+	}
+	count += countCTERefsInExpr(j.OnExpr, name)
+	return count
+}
+
+func countCTERefsInSelect(stmt *SelectStmt, name string) int {
+	if stmt == nil || name == "" {
+		return 0
+	}
+	count := 0
+	for _, c := range stmt.With {
+		if c != nil {
+			count += countCTERefsInSelect(c.Query, name)
+		}
+	}
+	if stmt.From.Subquery != nil {
+		count += countCTERefsInSelect(stmt.From.Subquery, name)
+	} else if stmt.From.TableFunc != nil {
+		if stmt.From.TableFunc.JSONTable != nil {
+			count += 2
+		}
+		for _, a := range stmt.From.TableFunc.Args {
+			count += countCTERefsInExpr(a, name)
+		}
+	} else if strings.EqualFold(stmt.From.Name, name) {
+		count++
+	}
+	if stmt.Unnest != nil {
+		count += countCTERefsInExpr(stmt.Unnest.PathIdent, name)
+	}
+	count += countCTERefsInJoin(stmt.Join, name)
+	for _, ej := range stmt.ExtraJoins {
+		count += countCTERefsInJoin(ej, name)
+	}
 	for _, item := range stmt.Select {
-		if !item.Star && exprHasSubqueryOrExists(item.Expr) {
-			return true
+		if !item.Star {
+			count += countCTERefsInExpr(item.Expr, name)
 		}
 	}
+	for _, row := range stmt.Values {
+		for _, e := range row {
+			count += countCTERefsInExpr(e, name)
+		}
+	}
+	count += countCTERefsInExpr(stmt.Where, name)
 	for _, g := range stmt.GroupBy {
-		if exprHasSubqueryOrExists(g) {
-			return true
-		}
+		count += countCTERefsInExpr(g, name)
 	}
+	count += countCTERefsInExpr(stmt.Having, name)
 	for _, ob := range stmt.OrderBy {
-		if exprHasSubqueryOrExists(ob.Expr) {
-			return true
-		}
+		count += countCTERefsInExpr(ob.Expr, name)
 	}
-	return false
+	count += countCTERefsInExpr(stmt.Limit, name)
+	count += countCTERefsInExpr(stmt.Offset, name)
+	if stmt.setOp != nil {
+		for _, br := range stmt.setOp.branches {
+			count += countCTERefsInSelect(br.rhs, name)
+		}
+		for _, ob := range stmt.setOp.orderBy {
+			count += countCTERefsInExpr(ob.Expr, name)
+		}
+		count += countCTERefsInExpr(stmt.setOp.limit, name)
+		count += countCTERefsInExpr(stmt.setOp.offset, name)
+	}
+	if stmt.recursive != nil {
+		count += countCTERefsInSelect(stmt.recursive.term, name)
+	}
+	return count
 }
 
 // rnIdentMatches reports whether e is a bare `rnColName` or qualified
@@ -121,20 +343,21 @@ func extractRowNumberMaxRN(where Expr, tableAlias, rnColName string, params []Pa
 	case *BinaryExpr:
 		if n.Op == query.OpAnd {
 			lm, lok := extractRowNumberMaxRN(n.Left, tableAlias, rnColName, params)
-			rm, rok := extractRowNumberMaxRN(n.Right, tableAlias, rnColName, params)
-			switch {
-			case lok && rok:
-				if lm < rm {
-					return lm, true
+			if lok {
+				if exprIsNonFallibleForTopK(n.Left) {
+					if rm, rok := extractRowNumberMaxRN(n.Right, tableAlias, rnColName, params); rok && rm < lm {
+						return rm, true
+					}
 				}
-				return rm, true
-			case lok:
 				return lm, true
-			case rok:
-				return rm, true
-			default:
-				return 0, false
 			}
+			// Only push down a bound from the right operand when all preceding
+			// left-side conjuncts are provably non-fallible so pruning never
+			// suppresses errors raised before the rank predicate runs.
+			if exprIsNonFallibleForTopK(n.Left) {
+				return extractRowNumberMaxRN(n.Right, tableAlias, rnColName, params)
+			}
+			return 0, false
 		}
 		if rnIdentMatches(n.Left, tableAlias, rnColName) {
 			if v, ok := qrdEvalConstInt64(n.Right, params); ok {
@@ -196,13 +419,18 @@ func matchSingleRowNumberSubquery(
 			return nil, false
 		}
 	}
+	for _, ob := range sub.OrderBy {
+		if !exprIsNonFallibleForTopK(ob.Expr) {
+			return nil, false
+		}
+	}
 	rnIdx := -1
 	rnName := ""
-	hasStar := false
 	for i, item := range sub.Select {
+		// Fail closed on any star projection so expanded columns (e.g. t.rn)
+		// can never shadow the window alias.
 		if item.Star {
-			hasStar = true
-			continue
+			return nil, false
 		}
 		if we, ok := item.Expr.(*WindowExpr); ok {
 			if rnIdx >= 0 || !isSimpleRowNumberWindow(we) {
@@ -212,15 +440,11 @@ func matchSingleRowNumberSubquery(
 			rnName = item.Alias
 			continue
 		}
-		if exprHasWindow(item.Expr) {
+		if exprHasWindow(item.Expr) || !exprIsNonFallibleForTopK(item.Expr) {
 			return nil, false
 		}
 	}
 	if rnIdx < 0 {
-		return nil, false
-	}
-	// Avoid ambiguous column position shifts when SELECT * precedes ROW_NUMBER().
-	if hasStar && len(colAliases) > 0 {
 		return nil, false
 	}
 	exposedName := rnName
@@ -254,6 +478,8 @@ func matchSingleRowNumberSubquery(
 			if name == "" {
 				if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
 					name = id.Parts[len(id.Parts)-1]
+				} else if fe, ok := item.Expr.(*FuncExpr); ok && fe.Name != "" {
+					name = fe.Name
 				}
 			}
 			if name != "" && strings.EqualFold(name, exposedName) {
@@ -266,7 +492,9 @@ func matchSingleRowNumberSubquery(
 	}
 
 	maxRN, ok := extractRowNumberMaxRN(outerWhere, outerAlias, exposedName, params)
-	if !ok {
+	// Fall back to full evalWindows for zero/negative bounds so fallible window
+	// keys (e.g. mod(1, denom)) still evaluate and raise errors on nonempty input.
+	if !ok || maxRN <= 0 {
 		return nil, false
 	}
 	return &rowNumberTopKHint{
@@ -280,17 +508,35 @@ func matchSingleRowNumberSubquery(
 //
 //	WITH ..., r AS (SELECT ..., ROW_NUMBER() OVER (...) AS rn FROM ...)
 //	SELECT ... FROM r WHERE rn <= K ...
-func matchSingleRowNumberCTE(stmt *SelectStmt, cte *CTEDef, params []ParamValue) (*rowNumberTopKHint, bool) {
-	if stmt == nil || cte == nil || cte.Query == nil || cte.Name == "" {
+func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) (*rowNumberTopKHint, bool) {
+	if stmt == nil || cteIdx < 0 || cteIdx >= len(stmt.With) {
 		return nil, false
 	}
-	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.From.Subquery != nil || stmt.From.TableFunc != nil {
+	cte := stmt.With[cteIdx]
+	if cte == nil || cte.Query == nil || cte.Name == "" {
+		return nil, false
+	}
+	if stmt.Unnest != nil || stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.From.Subquery != nil || stmt.From.TableFunc != nil {
 		return nil, false
 	}
 	if !strings.EqualFold(stmt.From.Name, cte.Name) {
 		return nil, false
 	}
-	if selectHasAnySubquery(stmt) {
+	// Require zero self-references and exactly one total reference across all
+	// later CTEs and the main query (including IN/EXISTS/scalar subqueries).
+	if countCTERefsInSelect(cte.Query, cte.Name) != 0 {
+		return nil, false
+	}
+	totalRefs := 0
+	for i := cteIdx + 1; i < len(stmt.With); i++ {
+		if stmt.With[i] != nil {
+			totalRefs += countCTERefsInSelect(stmt.With[i].Query, cte.Name)
+		}
+	}
+	mainCopy := *stmt
+	mainCopy.With = nil
+	totalRefs += countCTERefsInSelect(&mainCopy, cte.Name)
+	if totalRefs != 1 {
 		return nil, false
 	}
 	outerAlias := stmt.From.Alias

@@ -168,8 +168,8 @@ func TestRowNumberTopK_MatcherAndParity(t *testing.T) {
 			},
 		},
 		{
-			name:      "rn_lte_zero_empty",
-			wantMatch: true,
+			name:      "rn_lte_zero_bails_out_to_full_eval",
+			wantMatch: false,
 			query: `SELECT grp, id FROM (
 				SELECT grp, id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
 				FROM rn_items
@@ -249,6 +249,45 @@ func TestRowNumberTopK_MatcherAndParity(t *testing.T) {
 				{"a", int64(2), int64(5)},
 			},
 		},
+		{
+			name:      "cte_in_subquery_bails_out",
+			wantMatch: false,
+			query: `WITH ranked AS (
+				SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn
+				FROM rn_items
+				WHERE grp = 'a'
+			)
+			SELECT id FROM ranked WHERE rn = 1 AND 2 IN (SELECT id FROM ranked)`,
+			wantRows: [][]any{
+				{int64(1)},
+			},
+		},
+		{
+			name:      "cte_union_all_in_exists_bails_out",
+			wantMatch: false,
+			query: `WITH ranked AS (
+				SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn
+				FROM rn_items
+				WHERE grp = 'a'
+			)
+			SELECT id FROM ranked WHERE rn = 1
+			  AND EXISTS (SELECT 1 FROM rn_items WHERE id = -1 UNION ALL SELECT 1 FROM ranked WHERE rn = 2)`,
+			wantRows: [][]any{
+				{int64(1)},
+			},
+		},
+		{
+			name:      "select_star_shadow_bails_out",
+			wantMatch: false,
+			query: `SELECT grp, id FROM (
+				SELECT rn_items.*, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn
+				FROM rn_items
+				WHERE grp = 'b'
+			) r WHERE rn <= 1`,
+			wantRows: [][]any{
+				{"b", int64(6)},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -265,7 +304,7 @@ func TestRowNumberTopK_MatcherAndParity(t *testing.T) {
 			if stmt.From.Subquery != nil {
 				_, matched = matchSingleRowNumberSubquery(stmt.From.Subquery, stmt.Where, stmt.From.Alias, stmt.From.ColumnAliases, nil)
 			} else if len(stmt.With) > 0 {
-				_, matched = matchSingleRowNumberCTE(stmt, stmt.With[len(stmt.With)-1], nil)
+				_, matched = matchSingleRowNumberCTE(stmt, len(stmt.With)-1, nil)
 			}
 			if matched != tc.wantMatch {
 				t.Fatalf("matcher got %v, want %v", matched, tc.wantMatch)
@@ -274,6 +313,63 @@ func TestRowNumberTopK_MatcherAndParity(t *testing.T) {
 			got := execRowNumberQueryRows(t, db, tc.query)
 			if !reflect.DeepEqual(got, tc.wantRows) {
 				t.Fatalf("rows mismatch:\ngot:  %v\nwant: %v", got, tc.wantRows)
+			}
+		})
+	}
+}
+
+func TestRowNumberTopK_Round2ShadowingAndErrorParity(t *testing.T) {
+	db, cleanup := openRNTopKTestDB(t)
+	defer cleanup()
+
+	// 1. SELECT * / t.* shadowing existing column named rn.
+	execRNMust(t, db, `CREATE TABLE rn_shadow (id INT, rn INT)`)
+	execRNMust(t, db, `INSERT INTO rn_shadow VALUES (1, 1), (2, 1)`)
+	starQ := `SELECT id FROM (SELECT rn_shadow.*, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM rn_shadow) s WHERE rn <= 1 ORDER BY id`
+	if got := execRowNumberQueryRows(t, db, starQ); !reflect.DeepEqual(got, [][]any{{int64(1)}, {int64(2)}}) {
+		t.Fatalf("SELECT t.* shadowing mismatch: got %v, want [[1] [2]]", got)
+	}
+
+	// 2. UNNEST alias shadowing rn (both derived-table and trailing-CTE callers).
+	execRNMust(t, db, `CREATE TABLE rn_unnest (id INT, items JSONB)`)
+	execRNMust(t, db, `INSERT INTO rn_unnest VALUES (1, '[1]'), (2, '[1]')`)
+	unnestDerivedQ := `SELECT s.id FROM (SELECT id, items, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM rn_unnest) s CROSS JOIN UNNEST(s.items) AS rn WHERE rn = 1 ORDER BY s.id`
+	if got := execRowNumberQueryRows(t, db, unnestDerivedQ); !reflect.DeepEqual(got, [][]any{{int64(1)}, {int64(2)}}) {
+		t.Fatalf("UNNEST derived-table shadowing mismatch: got %v, want [[1] [2]]", got)
+	}
+	unnestCTEQ := `WITH s AS (SELECT id, items, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM rn_unnest) SELECT s.id FROM s CROSS JOIN UNNEST(s.items) AS rn WHERE rn = 1 ORDER BY s.id`
+	if got := execRowNumberQueryRows(t, db, unnestCTEQ); !reflect.DeepEqual(got, [][]any{{int64(1)}, {int64(2)}}) {
+		t.Fatalf("UNNEST CTE shadowing mismatch: got %v, want [[1] [2]]", got)
+	}
+
+	// 3. Error parity: fallible window key with rn <= 0, fallible inner projection,
+	//    and fallible outer predicate before rn = 1 in AND order.
+	execRNMust(t, db, `CREATE TABLE rn_err (id INT, denom INT)`)
+	execRNMust(t, db, `INSERT INTO rn_err VALUES (1, 1), (2, 0)`)
+
+	errQueries := []struct {
+		name string
+		q    string
+	}{
+		{
+			name: "zero_bound_fallible_order_key",
+			q:    `SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY mod(1, denom)) AS rn FROM rn_err) r WHERE rn <= 0`,
+		},
+		{
+			name: "fallible_inner_projection",
+			q:    `SELECT id, m FROM (SELECT id, mod(1, denom) AS m, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn FROM rn_err) r WHERE rn = 1`,
+		},
+		{
+			name: "fallible_outer_left_and",
+			q:    `SELECT id FROM (SELECT id, denom, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn FROM rn_err) r WHERE mod(1, denom) = 0 AND rn = 1`,
+		},
+	}
+	for _, tc := range errQueries {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := db.Query(tc.q)
+			if err == nil {
+				_ = rows.Close()
+				t.Fatalf("expected division/modulo error for %s, got nil", tc.name)
 			}
 		})
 	}

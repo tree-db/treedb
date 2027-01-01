@@ -2681,7 +2681,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 		for cteIdx, cte := range stmt.With {
 			var cteHint *rowNumberTopKHint
 			if !zeroRowMode && cteIdx == len(stmt.With)-1 {
-				if h, ok := matchSingleRowNumberCTE(stmt, cte, ec.params); ok {
+				if h, ok := matchSingleRowNumberCTE(stmt, cteIdx, ec.params); ok {
 					cteHint = h
 				}
 			}
@@ -2809,7 +2809,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 		}
 	} else if stmt.From.Subquery != nil {
 		var subHint *rowNumberTopKHint
-		if !zeroRowMode && stmt.Join == nil && len(stmt.ExtraJoins) == 0 && stmt.Where != nil {
+		if !zeroRowMode && stmt.Unnest == nil && stmt.Join == nil && len(stmt.ExtraJoins) == 0 && stmt.Where != nil {
 			if h, ok := matchSingleRowNumberSubquery(stmt.From.Subquery, stmt.Where, stmt.From.Alias, stmt.From.ColumnAliases, ec.params); ok {
 				subHint = h
 			}

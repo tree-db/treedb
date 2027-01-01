@@ -1663,6 +1663,170 @@ func autocommitUpdateFromOptions(ctx context.Context) collections.TransactionOpt
 	return collections.TransactionOptions{Isolation: collections.IsolationReadCommitted}
 }
 
+// execAutocommitUpdateFromTx runs a standalone autocommit UPDATE ... FROM
+// statement inside an MVCC transaction while holding the shared DDL barrier
+// lock and target-table read lock in canonical lock order
+// (txDDLBarrierLockKey -> table). Holding the target-table read lock lets
+// concurrent non-RETURNING UPDATE ... FROM statements execute in parallel
+// under MVCC row locking / RC delta rebases while serializing against
+// UPDATE ... FROM ... RETURNING and direct ExecUpdate table write locks.
+func (c *sqlConn) execAutocommitUpdateFromTx(ctx context.Context, table string, opts collections.TransactionOptions, fn func() (driver.Result, error)) (driver.Result, error) {
+	if err := c.acquireTxDDLReadLock(ctx); err != nil {
+		return nil, err
+	}
+	defer func() {
+		releaseTxDDLUnlock(c.detachTxDDLUnlock())
+	}()
+	unlockTable, err := acquireTableReadLock(ctx, c.connector.mgr, table)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockTable()
+	return c.execAutocommitInConstraintTxWithOptions(ctx, opts, fn)
+}
+
+func autocommitUpdateFromStats(format collections.DocumentFormat, affected int64) UpdateStats {
+	var st UpdateStats
+	if affected <= 0 {
+		return st
+	}
+	if affected > 1 {
+		st.ChunksExecuted = 1
+	}
+	if format == collections.DocumentFormatJSON {
+		st.JSONPatchUsed = affected
+	}
+	return st
+}
+
+// updateFromEligibleForMVCCTx checks whether targetTable and every real
+// collection referenced by fromRef / fromJoins support MVCC transactions in
+// tx.MetaView (returning false for retained-columnar storage, buffered
+// indexed overlay roots, or tables that cannot be opened as collections so
+// autocommit callers fall back to serialized ExecUpdate).
+func updateFromEligibleForMVCCTx(
+	mgr *collections.CollectionManager,
+	targetTable string,
+	fromRef *TableRef,
+	fromJoins []*JoinClause,
+) (bool, collections.DocumentFormat) {
+	if mgr == nil || !mgr.UsesNativeCommandWALApply() {
+		return false, ""
+	}
+	tables := make([]string, 0, 2+len(fromJoins))
+	tables = append(tables, targetTable)
+	collectTableRefTables(fromRef, nil, &tables)
+	for _, j := range fromJoins {
+		collectJoinClauseTables(j, nil, &tables)
+	}
+	var targetFmt collections.DocumentFormat
+	seen := make(map[string]struct{}, len(tables))
+	for i, name := range tables {
+		if name == "" {
+			continue
+		}
+		if i > 0 {
+			if _, ok := seen[name]; ok {
+				continue
+			}
+		}
+		seen[name] = struct{}{}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			return false, ""
+		}
+		if i == 0 {
+			targetFmt = normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+		}
+		if !collectionMetaEligibleForMVCCTx(mgr, col.Meta()) {
+			return false, ""
+		}
+		if partMeta, isPart, pErr := lookupPartitionedParent(mgr, name); pErr != nil {
+			return false, ""
+		} else if isPart {
+			for _, child := range partMeta.Children {
+				if child.Name == "" {
+					continue
+				}
+				childCol, cErr := mgr.OpenCollection(child.Name)
+				if cErr != nil || !collectionMetaEligibleForMVCCTx(mgr, childCol.Meta()) {
+					return false, ""
+				}
+			}
+		}
+	}
+	return true, targetFmt
+}
+
+func collectionMetaEligibleForMVCCTx(mgr *collections.CollectionManager, meta collections.CollectionMeta) bool {
+	if mgr == nil || !mgr.UsesNativeCommandWALApply() {
+		return false
+	}
+	if cfg := meta.Options.ColumnStore; cfg != nil && cfg.Enabled && cfg.RetainedPayload != collections.ColumnRetainedPayloadFull {
+		return false
+	}
+	if meta.Options.BufferedIndexedOverlayRoots && meta.Options.BufferedIndexedWrites && len(meta.Indexes) > 0 {
+		return false
+	}
+	return true
+}
+
+func collectTableRefTables(ref *TableRef, ctes map[string]bool, out *[]string) {
+	if ref == nil {
+		return
+	}
+	if ref.Subquery != nil {
+		collectSelectTables(ref.Subquery, ctes, out)
+		return
+	}
+	if ref.Name != "" && !ctes[ref.Name] {
+		*out = append(*out, ref.Name)
+	}
+}
+
+func collectJoinClauseTables(j *JoinClause, ctes map[string]bool, out *[]string) {
+	if j == nil {
+		return
+	}
+	if j.Subquery != nil {
+		collectSelectTables(j.Subquery, ctes, out)
+		return
+	}
+	if j.Table != "" && !ctes[j.Table] {
+		*out = append(*out, j.Table)
+	}
+}
+
+func collectSelectTables(sel *SelectStmt, parentCTEs map[string]bool, out *[]string) {
+	if sel == nil {
+		return
+	}
+	ctes := parentCTEs
+	if len(sel.With) > 0 {
+		ctes = make(map[string]bool, len(parentCTEs)+len(sel.With))
+		for k, v := range parentCTEs {
+			ctes[k] = v
+		}
+		for _, cte := range sel.With {
+			if cte == nil {
+				continue
+			}
+			ctes[cte.Name] = true
+			collectSelectTables(cte.Query, ctes, out)
+		}
+	}
+	collectTableRefTables(&sel.From, ctes, out)
+	collectJoinClauseTables(sel.Join, ctes, out)
+	for _, j := range sel.ExtraJoins {
+		collectJoinClauseTables(j, ctes, out)
+	}
+	if sel.setOp != nil {
+		for _, br := range sel.setOp.branches {
+			collectSelectTables(br.rhs, ctes, out)
+		}
+	}
+}
+
 // execAutocommitInConstraintTx wraps a single autocommit DML statement in an
 // internal MVCC transaction so CHECK/FK validation and CASCADE/SET NULL actions
 // are 100% atomic.

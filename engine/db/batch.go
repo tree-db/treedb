@@ -690,13 +690,6 @@ func (b *Batch) writeSerialized(sync bool, intent *commandWALBatchIntent, maxEnt
 func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent, maxEntryRevision page.EntryRevision, conditional *ConditionalTxn) error {
 	touchedValueLogSegments := b.batch.TouchedValueLogSegments()
 	rawSpanPlan := b.rawSpanNativeBatchPlan()
-	rootRuntime, builder, err := b.db.acquireRootPublicationBuilderForRuntimeV1()
-	if err != nil {
-		return err
-	}
-	if builder != nil {
-		defer func() { builder.Release() }()
-	}
 
 	durablePublishLocked := false
 	releaseDurablePublish := func() {
@@ -719,12 +712,15 @@ func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent,
 	if err := b.db.checkWriteAdmissionLocked(); err != nil {
 		return err
 	}
-	if b.db.rootPublication != rootRuntime {
-		builder.Release()
-		rootRuntime, builder, err = b.db.acquireRootPublicationBuilderForRuntimeV1()
-		if err != nil {
-			return err
-		}
+	// Acquire the coordinator builder token only after writeMu so a writer
+	// blocked on writeMu cannot pin activeBuilders and deadlock online
+	// vacuum's fenced Coordinator.Drain(ctx).
+	_, builder, err := b.db.acquireRootPublicationBuilderForRuntimeV1()
+	if err != nil {
+		return err
+	}
+	if builder != nil {
+		defer func() { builder.Release() }()
 	}
 	// Serialized fallback must join durable publication before it snapshots its
 	// base generation. A preceding publisher may have released writeMu while it

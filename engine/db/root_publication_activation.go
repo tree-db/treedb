@@ -246,21 +246,22 @@ func (db *DB) acquireRootPublicationBuilderForRuntimeV1() (*rootPublicationRunti
 
 // acquireCommandWALPublicationBuilderV1 returns with writeMu held and the
 // builder bound to the runtime that is still live under that lock.
+// Acquire writeMu before the coordinator builder token so a caller blocked on
+// writeMu cannot pin activeBuilders and deadlock online vacuum's fenced
+// Coordinator.Drain(ctx).
 func (db *DB) acquireCommandWALPublicationBuilderV1() (*rootpublication.BuilderToken, error) {
 	for {
-		runtime, builder, err := db.acquireRootPublicationBuilderForRuntimeV1()
-		if err != nil {
-			return nil, err
-		}
 		if hook := db.testCommandWALAfterBuilderAcquireHook; hook != nil {
 			hook()
 		}
 		db.writeMu.Lock()
 		if err := db.checkWriteAdmissionLocked(); err != nil {
 			db.writeMu.Unlock()
-			if builder != nil {
-				builder.Release()
-			}
+			return nil, err
+		}
+		runtime, builder, err := db.acquireRootPublicationBuilderForRuntimeV1()
+		if err != nil {
+			db.writeMu.Unlock()
 			return nil, err
 		}
 		if db.rootPublication == runtime {

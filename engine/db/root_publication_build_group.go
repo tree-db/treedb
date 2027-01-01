@@ -236,22 +236,10 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 		if hook := db.testBuildGroupAfterRuntimeCaptureHook; hook != nil {
 			hook()
 		}
-		builder, err := coordinator.AcquireBuilder(context.Background())
-		if err != nil {
-			if err == rootpublication.ErrClosed && !db.closing.Load() {
-				db.mu.RLock()
-				displaced := db.rootPublication != nil && db.rootPublication != runtime
-				db.mu.RUnlock()
-				if displaced {
-					if poison := db.publicationPoisonedError(); poison != nil {
-						return nil, poison
-					}
-					continue
-				}
-			}
-			return nil, publicRootPublicationErrorV1(err)
-		}
 
+		// Acquire writeMu before the coordinator builder token so a caller
+		// blocked on writeMu cannot pin activeBuilders and deadlock online
+		// vacuum's fenced Coordinator.Drain(ctx).
 		db.publishPrepareMu.WaitWhileWriterWaiting()
 		db.writeMu.Lock()
 		var admissionErr error
@@ -266,16 +254,30 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 		}
 		if err := admissionErr; err != nil {
 			db.writeMu.Unlock()
-			builder.Release()
 			return nil, err
 		}
 		if db.rootPublication != runtime {
 			db.writeMu.Unlock()
-			builder.Release()
 			if db.closing.Load() {
 				return nil, ErrClosed
 			}
 			continue
+		}
+		builder, err := coordinator.AcquireBuilder(context.Background())
+		if err != nil {
+			db.writeMu.Unlock()
+			if err == rootpublication.ErrClosed && !db.closing.Load() {
+				db.mu.RLock()
+				displaced := db.rootPublication != nil && db.rootPublication != runtime
+				db.mu.RUnlock()
+				if displaced {
+					if poison := db.publicationPoisonedError(); poison != nil {
+						return nil, poison
+					}
+					continue
+				}
+			}
+			return nil, publicRootPublicationErrorV1(err)
 		}
 		group.coordinator = coordinator
 		group.builder = builder

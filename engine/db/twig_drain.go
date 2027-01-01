@@ -228,14 +228,6 @@ func (db *DB) drainAllTwigDeltasLocked(ctx context.Context) (retErr error) {
 		return ErrClosed
 	}
 
-	rootRuntime, builder, err := db.acquireRootPublicationBuilderForRuntimeV1()
-	if err != nil {
-		return err
-	}
-	if builder != nil {
-		defer builder.Release()
-	}
-
 	durablePublishLocked := false
 	releaseDurablePublish := func() {
 		if durablePublishLocked {
@@ -256,17 +248,15 @@ func (db *DB) drainAllTwigDeltasLocked(ctx context.Context) (retErr error) {
 	if err := db.checkWriteAdmissionLocked(); err != nil {
 		return err
 	}
-	if db.rootPublication != rootRuntime {
-		if builder != nil {
-			builder.Release()
-		}
-		rootRuntime, builder, err = db.acquireRootPublicationBuilderForRuntimeV1()
-		if err != nil {
-			return err
-		}
-		if builder != nil {
-			defer builder.Release()
-		}
+	// Acquire the coordinator builder token only after writeMu so a drain
+	// blocked on writeMu cannot pin activeBuilders and deadlock online
+	// vacuum's fenced Coordinator.Drain(ctx).
+	_, builder, err := db.acquireRootPublicationBuilderForRuntimeV1()
+	if err != nil {
+		return err
+	}
+	if builder != nil {
+		defer builder.Release()
 	}
 
 	db.durablePublishMu.Lock()

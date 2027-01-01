@@ -2,9 +2,11 @@ package query
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -125,7 +127,13 @@ func cb1b1CanonicalRowKey(row Row) string {
 		case KindInt64:
 			fmt.Fprintf(&b, "I:%d", v.I64)
 		case KindFloat64:
-			fmt.Fprintf(&b, "F:%g", v.F64)
+			// IEEE-754 / SQL MIN/MAX treat -0.0 and +0.0 as equal, so the
+			// sign of zero depends on merge order; normalize for canonical compare.
+			f := v.F64
+			if f == 0 {
+				f = 0
+			}
+			fmt.Fprintf(&b, "F:%g", f)
 		case KindString:
 			b.WriteString("S:")
 			b.Write(v.Bytes)
@@ -511,4 +519,376 @@ func TestPairHashCountDistinctSpill_TinyBudgetFailClosedAndCancelCleanup(t *test
 			}
 		}
 	})
+}
+
+func cb1b1OpenEdgeCaseCollection(t *testing.T) (*collections.CollectionManager, *collections.Collection, func()) {
+	t.Helper()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "StrKey", "path": "StrKey", "value_type": "string", "nullable": true, "dictionary": true, "owner": "typed_column_part"},
+				{"name": "StrVal", "path": "StrVal", "value_type": "string", "nullable": true, "dictionary": true, "owner": "typed_column_part"},
+				{"name": "IntKey", "path": "IntKey", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "IntVal", "path": "IntVal", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "BigNum", "path": "BigNum", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "FltVal", "path": "FltVal", "value_type": "double", "nullable": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		_ = d.Close()
+		cleanup()
+		t.Fatalf("unmarshal options: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cb1b1_edge", Options: colOpts}); err != nil {
+		_ = d.Close()
+		cleanup()
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("cb1b1_edge")
+	if err != nil {
+		_ = d.Close()
+		cleanup()
+		t.Fatalf("open collection: %v", err)
+	}
+
+	const totalRows = 25000
+	ids := make([][]byte, 0, totalRows)
+	docs := make([][]byte, 0, totalRows)
+	for r := 0; r < totalRows; r++ {
+		ids = append(ids, []byte(fmt.Sprintf("e-%05d", r)))
+		bigNum := int64(math.MaxInt64 - 10)
+		if r%2 == 1 {
+			bigNum = int64(math.MaxInt64 - 5)
+		}
+		if r >= 2000 && r < 2200 {
+			bigNum = int64(math.MinInt64 + 3)
+		}
+		flt := float64(r%17) * 0.5
+		if r%13 == 0 {
+			flt = math.Copysign(0, -1) // -0.0
+		}
+		intVal := (r * 17) % 1500
+		switch r % 10 {
+		case 0:
+			// Explicit NULL StrKey and NULL StrVal.
+			docs = append(docs, []byte(fmt.Sprintf(`{"StrKey":null,"StrVal":null,"IntKey":1,"IntVal":%d,"BigNum":%d,"FltVal":%g}`, intVal, bigNum, flt)))
+		case 1:
+			// Missing StrKey and Missing StrVal.
+			docs = append(docs, []byte(fmt.Sprintf(`{"IntKey":2,"IntVal":%d,"BigNum":%d,"FltVal":%g}`, intVal, bigNum, flt)))
+		case 2:
+			// Empty string "" for both StrKey and StrVal (must stay distinct from NULL!).
+			docs = append(docs, []byte(fmt.Sprintf(`{"StrKey":"","StrVal":"","IntKey":3,"IntVal":%d,"BigNum":%d,"FltVal":%g}`, intVal, bigNum, flt)))
+		case 3:
+			// Non-empty StrKey with empty StrVal.
+			docs = append(docs, []byte(fmt.Sprintf(`{"StrKey":"k-%d","StrVal":"","IntKey":%d,"IntVal":%d,"BigNum":%d,"FltVal":null}`, r%200, r%200, intVal, bigNum)))
+		case 4:
+			// Empty StrKey with non-empty StrVal.
+			docs = append(docs, []byte(fmt.Sprintf(`{"StrKey":"","StrVal":"v-%d","IntKey":%d,"IntVal":%d,"BigNum":%d,"FltVal":%g}`, r%500, r%200, intVal, bigNum, flt)))
+		default:
+			docs = append(docs, []byte(fmt.Sprintf(`{"StrKey":"k-%d","StrVal":"v-%d","IntKey":%d,"IntVal":%d,"BigNum":%d,"FltVal":%g}`, r%200, r%500, r%200, intVal, bigNum, flt)))
+		}
+	}
+	ctx := context.Background()
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		_ = d.Close()
+		cleanup()
+		t.Fatalf("insert edge rows: %v", err)
+	}
+	if _, err := col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{}); err != nil {
+		_ = d.Close()
+		cleanup()
+		t.Fatalf("compact edge rows: %v", err)
+	}
+	return mgr, col, func() {
+		_ = d.Close()
+		cleanup()
+	}
+}
+
+func TestPairHashCountDistinctSpill_EdgeCasesParity(t *testing.T) {
+	mgr, col, cleanup := cb1b1OpenEdgeCaseCollection(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Disable dictDistinctPart so nullable singleStrK hits execColumnarPairHashCountDistinct
+	// and execColumnarPairDistinctSpill directly.
+	prevDisable := dictDistinctPartForceDisable.Swap(true)
+	defer dictDistinctPartForceDisable.Store(prevDisable)
+
+	t.Run("NullableSingleStrK_AndEmptyStringDistinctFromNull", func(t *testing.T) {
+		plan := QueryPlan{
+			CollectionName: "cb1b1_edge",
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "StrKey", Expr: Field("StrKey")}},
+				Aggs: []AggSpec{
+					{Name: "d", Op: AggCountDistinct, Expr: Field("IntVal")},
+					{Name: "cnt", Op: AggCountStar},
+				},
+			},
+		}
+		refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 20})
+		if err != nil {
+			t.Fatalf("compile ref: %v", err)
+		}
+		refRes, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec ref: %v", err)
+		}
+		var sawNull, sawEmpty bool
+		for _, row := range refRes.Rows {
+			if row.Values[0].Kind == KindNull {
+				sawNull = true
+				// r%10 == 0 (2500 NULL) + r%10 == 1 (2500 Missing) = 5000 rows.
+				if row.Values[2].I64 != 5000 {
+					t.Fatalf("ref NULL group count = %d, want 5000", row.Values[2].I64)
+				}
+			} else if row.Values[0].Kind == KindString && len(row.Values[0].Bytes) == 0 {
+				sawEmpty = true
+				// r%10 == 2 (2500) + r%10 == 4 (2500) = 5000 rows.
+				if row.Values[2].I64 != 5000 {
+					t.Fatalf("ref empty-string group count = %d, want 5000", row.Values[2].I64)
+				}
+			}
+		}
+		if !sawNull || !sawEmpty {
+			t.Fatalf("expected both NULL and empty-string groups (sawNull=%v sawEmpty=%v)", sawNull, sawEmpty)
+		}
+
+		_, _, telP := cb1b1InstallSpillHooks(t)
+		cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxMemoryBytes: 128 << 10})
+		if err != nil {
+			t.Fatalf("compile spill: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec spill: %v", err)
+		}
+		if tel := telP.Load(); tel == nil || tel.spilledBytes <= 0 {
+			t.Fatalf("expected spill telemetry, got %+v", tel)
+		}
+		cb1b1AssertRowsUnorderedEqual(t, "NullableSingleStrK", res.Rows, refRes.Rows)
+	})
+
+	t.Run("EmptyStringVsNullDistinctValues", func(t *testing.T) {
+		plan := QueryPlan{
+			CollectionName: "cb1b1_edge",
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "IntKey", Expr: Field("IntKey")}},
+				Aggs: []AggSpec{
+					{Name: "d_str", Op: AggCountDistinct, Expr: Field("StrVal")},
+					{Name: "cnt", Op: AggCountStar},
+				},
+			},
+		}
+		refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 20})
+		if err != nil {
+			t.Fatalf("compile ref: %v", err)
+		}
+		refRes, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec ref: %v", err)
+		}
+		_, _, telP := cb1b1InstallSpillHooks(t)
+		cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxMemoryBytes: 256 << 10})
+		if err != nil {
+			t.Fatalf("compile spill: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec spill: %v", err)
+		}
+		if tel := telP.Load(); tel == nil || tel.spilledBytes <= 0 {
+			t.Fatalf("expected spill telemetry, got %+v", tel)
+		}
+		cb1b1AssertRowsUnorderedEqual(t, "EmptyStringVsNullDistinctValues", res.Rows, refRes.Rows)
+		// Group IntKey=3 only ever has StrVal="" (non-NULL), so COUNT(DISTINCT StrVal) == 1.
+		// Group IntKey=1 only ever has StrVal=NULL, so COUNT(DISTINCT StrVal) == 0.
+		var sawKey1, sawKey3 bool
+		for _, row := range res.Rows {
+			if row.Values[0].I64 == 1 {
+				sawKey1 = true
+				if row.Values[1].I64 != 0 {
+					t.Fatalf("IntKey=1 (all NULL StrVal) distinct = %d, want 0", row.Values[1].I64)
+				}
+			}
+			if row.Values[0].I64 == 3 {
+				sawKey3 = true
+				if row.Values[1].I64 != 1 {
+					t.Fatalf("IntKey=3 (all empty StrVal) distinct = %d, want 1", row.Values[1].I64)
+				}
+			}
+		}
+		if !sawKey1 || !sawKey3 {
+			t.Fatalf("expected IntKey 1 and 3 (sawKey1=%v sawKey3=%v)", sawKey1, sawKey3)
+		}
+	})
+
+	t.Run("FloatSiblings_And_Int64SumOverflowExactString", func(t *testing.T) {
+		plan := QueryPlan{
+			CollectionName: "cb1b1_edge",
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "IntKey", Expr: Field("IntKey")}},
+				Aggs: []AggSpec{
+					{Name: "d", Op: AggCountDistinct, Expr: Field("IntVal")},
+					{Name: "f_sum", Op: AggSum, Expr: Field("FltVal")},
+					{Name: "f_avg", Op: AggAvg, Expr: Field("FltVal")},
+					{Name: "f_min", Op: AggMin, Expr: Field("FltVal")},
+					{Name: "f_max", Op: AggMax, Expr: Field("FltVal")},
+					{Name: "big_sum", Op: AggSum, Expr: Field("BigNum")},
+				},
+			},
+		}
+		refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, ExactIntSumString: true, Workers: 1, MaxMemoryBytes: 64 << 20})
+		if err != nil {
+			t.Fatalf("compile ref: %v", err)
+		}
+		refRes, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec ref: %v", err)
+		}
+		_, _, telP := cb1b1InstallSpillHooks(t)
+		cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, ExactIntSumString: true, Workers: 2, MaxMemoryBytes: 256 << 10})
+		if err != nil {
+			t.Fatalf("compile spill: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec spill: %v", err)
+		}
+		if tel := telP.Load(); tel == nil || tel.spilledBytes <= 0 {
+			t.Fatalf("expected spill telemetry, got %+v", tel)
+		}
+		cb1b1AssertRowsUnorderedEqual(t, "FloatAndOverflow", res.Rows, refRes.Rows)
+	})
+
+	t.Run("UseDirectLimitOffset_NoOrderByNoHaving", func(t *testing.T) {
+		plan := QueryPlan{
+			CollectionName: "cb1b1_edge",
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "IntKey", Expr: Field("IntKey")}},
+				Aggs: []AggSpec{
+					{Name: "d", Op: AggCountDistinct, Expr: Field("IntVal")},
+					{Name: "cnt", Op: AggCountStar},
+				},
+			},
+			Offset: 5,
+			Limit:  10,
+		}
+		fullPlan := QueryPlan{
+			CollectionName: "cb1b1_edge",
+			GroupBy:        plan.GroupBy,
+		}
+		refCP, err := Compile(col, mgr, fullPlan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 64 << 20})
+		if err != nil {
+			t.Fatalf("compile full ref: %v", err)
+		}
+		refRes, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec full ref: %v", err)
+		}
+		wantByKey := make(map[int64]string, len(refRes.Rows))
+		for _, r := range refRes.Rows {
+			wantByKey[r.Values[0].I64] = cb1b1CanonicalRowKey(r)
+		}
+
+		_, _, telP := cb1b1InstallSpillHooks(t)
+		cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxMemoryBytes: 32 << 10})
+		if err != nil {
+			t.Fatalf("compile direct lim: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec direct lim: %v", err)
+		}
+		if tel := telP.Load(); tel == nil || tel.spilledBytes <= 0 {
+			t.Fatalf("expected spill telemetry, got %+v", tel)
+		}
+		if len(res.Rows) != 10 {
+			t.Fatalf("direct limit/offset rows = %d, want 10", len(res.Rows))
+		}
+		seen := make(map[int64]bool, len(res.Rows))
+		for _, r := range res.Rows {
+			k := r.Values[0].I64
+			if seen[k] {
+				t.Fatalf("duplicate key %d in direct limit/offset output", k)
+			}
+			seen[k] = true
+			if got := cb1b1CanonicalRowKey(r); got != wantByKey[k] {
+				t.Fatalf("mismatch for key %d:\n  got:  %s\n  want: %s", k, got, wantByKey[k])
+			}
+		}
+	})
+}
+
+func TestPairHashCountDistinctSpill_FloatNaNAndOverflowFallback(t *testing.T) {
+	// Test direct float NaN/-0.0 and float-overflow fallback directly through
+	// execColumnarPairDistinctSpill's sibling merge path.
+	schema := pairDistSpillSchema{
+		sibKinds:    []siblingAggKind{sibKindFloat64, sibKindFloat64, sibKindFloat64},
+		numSib:      3,
+		siblingAggs: []distinctSiblingAggSpec{{aggIdx: 0, op: AggSum}, {aggIdx: 1, op: AggMin}, {aggIdx: 2, op: AggMax}},
+		sem:         NullSemanticsSQL,
+	}
+	var cur, peak atomic.Int64
+	mem := pairDistMemTracker{cur: &cur, peak: &peak, maxMem: 64 << 10}
+
+	encodePair := func(aggs []typedAggAccum) []byte {
+		b, err := schema.encodeSibAggs(nil, aggs, nil)
+		if err != nil {
+			t.Fatalf("encodeSibAggs: %v", err)
+		}
+		return b
+	}
+
+	// NaN + -0.0 merge semantics.
+	var a1, a2, a3 typedAggAccum
+	a1.count = 1
+	a1.setFloatSum(math.Copysign(0, -1))
+	a1.setFloatAbsSum(0)
+	a2.count = 1
+	a2.setFloatExt(math.NaN())
+	a2.hasNaN = true
+	a3.count = 1
+	a3.setFloatExt(1.5)
+	raw1 := encodePair([]typedAggAccum{a1, a2, a3})
+	dst := make([]typedAggAccum, 3)
+	safe, err := schema.mergeSibRaw(raw1, dst, nil, mem)
+	if err != nil || !safe {
+		t.Fatalf("merge NaN/-0.0 failed: safe=%v err=%v", safe, err)
+	}
+	if !dst[1].hasNaN || !math.IsNaN(dst[1].floatExt()) {
+		t.Fatalf("expected MIN to preserve NaN, got %+v", dst[1])
+	}
+	if dst[0].floatSum() != 0 {
+		t.Fatalf("expected SUM(-0.0) == 0, got %v", dst[0].floatSum())
+	}
+	// Verify spill wire encoding preserves raw IEEE-754 -0.0 sign bit losslessly.
+	if gotBits := math.Float64frombits(binary.LittleEndian.Uint64(raw1[8:16])); !math.Signbit(gotBits) {
+		t.Fatalf("expected spill wire encoding to preserve -0.0 sign bit, got %v", gotBits)
+	}
+
+	// Overflow > maxSafeFloatPartSum triggers safe=false fallback cleanly.
+	var big typedAggAccum
+	big.count = 1
+	big.setFloatSum(maxSafeFloatPartSum)
+	big.setFloatAbsSum(maxSafeFloatPartSum)
+	rawBig := encodePair([]typedAggAccum{big, a2, a3})
+	dst2 := make([]typedAggAccum, 3)
+	if safe, err := schema.mergeSibRaw(rawBig, dst2, nil, mem); err != nil || !safe {
+		t.Fatalf("first big float merge failed: safe=%v err=%v", safe, err)
+	}
+	if safe, err := schema.mergeSibRaw(rawBig, dst2, nil, mem); err != nil || safe {
+		t.Fatalf("expected overflow safe=false fallback, got safe=%v err=%v", safe, err)
+	}
 }

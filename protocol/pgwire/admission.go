@@ -38,6 +38,10 @@ const (
 	// liveHeapBackpressureRecheckInterval bounds wait time while actively
 	// parked on live-heap backpressure if GC frees memory mid-flight.
 	liveHeapBackpressureRecheckInterval = 50 * time.Millisecond
+	// liveHeapBackpressureReclaimBackoff avoids forcing synchronous
+	// runtime.GC() + debug.FreeOSMemory() every 250ms while an active query
+	// legitimately holds live heap above the high-water mark.
+	liveHeapBackpressureReclaimBackoff = time.Second
 	// smallHostPressureReclaimMinInterval throttles consecutive FreeOSMemory
 	// calls so bursts of fast queries cannot thrash GC when resident memory
 	// stays near the high-water mark.
@@ -433,11 +437,22 @@ func (g *queryAdmissionGate) acquireBlocking(ctx context.Context) (func(), error
 		default:
 		}
 	}
+	var (
+		reclaimedOnce       bool
+		lastBackpressureRec time.Time
+	)
 	for {
 		if g.isLiveHeapBackpressured() {
-			g.reclaimPressure(false)
+			now := time.Now()
+			if !reclaimedOnce || now.Sub(lastBackpressureRec) >= liveHeapBackpressureReclaimBackoff {
+				g.reclaimPressure(false)
+				reclaimedOnce = true
+				lastBackpressureRec = now
+			}
+			// Register wait channel BEFORE re-checking pressure so a concurrent
+			// slot release or reclaim notification cannot be missed.
+			waitCh := g.pressureWaitCh()
 			if g.isLiveHeapBackpressured() {
-				waitCh := g.pressureWaitCh()
 				timer := time.NewTimer(liveHeapBackpressureRecheckInterval)
 				select {
 				case <-waitCh:

@@ -1021,7 +1021,7 @@ func (e *pairDistSpillEmitter) emitGroup(fillBorrowed func([]Value), materialize
 			return nil
 		}
 		if e.cp.compareTopKGroup(e.keyScratch, seq, e.topK[0].keys, e.topK[0].entryIdx) < 0 {
-			keys := e.topK[0].keys
+			keys := make([]Value, len(e.cp.orderBy))
 			var newBytes int64
 			for oi := range keys {
 				keys[oi] = CloneValueOwned(e.keyScratch[oi])
@@ -1141,16 +1141,18 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 	defer spillStore.Close()
 
 	type spillWorker struct {
-		bufs     [][]byte
-		recs     []int
-		bufMem   []int64
-		keyBuf   []byte
-		aggBuf   []typedAggAccum
-		aggArena []byte
-		selRows  []int
-		lut1     []uint8
-		lut2     []uint8
+		bufs       [][]byte
+		recs       []int
+		bufMem     []int64
+		keyBuf     []byte
+		aggBuf     []typedAggAccum
+		aggArena   []byte
+		selRows    []int
+		selRowsMem int64
+		lut1       []uint8
+		lut2       []uint8
 	}
+	const pairDistIntElemBytes = int64(4 << (^uint(0) >> 63))
 	wsList := make([]*spillWorker, p1Workers)
 	releaseWorker := func(w *spillWorker) {
 		if w == nil {
@@ -1161,6 +1163,10 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 			w.bufMem[pi] = 0
 			w.bufs[pi] = nil
 			w.recs[pi] = 0
+		}
+		if w.selRowsMem > 0 {
+			mem.release(w.selRowsMem)
+			w.selRowsMem = 0
 		}
 		if w.selRows != nil {
 			releaseSelRowsSlab(w.selRows)
@@ -1436,8 +1442,33 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 			}
 			if batchHasFilter {
 				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, activeLUTs, activeOrder, w.selRows[:0])
-				w.selRows = matched[:0]
+				newCapBytes := int64(cap(matched)) * pairDistIntElemBytes
+				if delta := newCapBytes - w.selRowsMem; delta > 0 {
+					if !mem.reserve(delta) {
+						if maxMem > 0 && maxMem < 1<<20 {
+							// Under tiny budgets, still drop uncharged slab after this batch.
+							w.selRows = nil
+						} else {
+							w.selRows = matched[:0]
+							return ErrMemoryLimitExceeded
+						}
+					} else {
+						w.selRowsMem = newCapBytes
+						w.selRows = matched[:0]
+					}
+				} else {
+					if newCapBytes < w.selRowsMem {
+						mem.release(w.selRowsMem - newCapBytes)
+						w.selRowsMem = newCapBytes
+					}
+					w.selRows = matched[:0]
+				}
 				if len(matched) == 0 {
+					if maxMem > 0 && maxMem < 1<<20 {
+						mem.release(w.selRowsMem)
+						w.selRowsMem = 0
+						w.selRows = nil
+					}
 					return nil
 				}
 			}
@@ -1481,13 +1512,18 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 					keyHash = xxh3.Hash(keyBytes)
 				}
 			case schema.singleStrK:
-				b, ok := readColumnStringBytes(kCol0, r)
-				if !ok {
+				if key0Nullable && columnarRowIsNullOrMissing(kCol0, r) {
 					keyNull = true
 					keyHash = pairDistinctSpillNullKeyHash
 				} else {
-					keyBytes = b
-					keyHash = xxh3.Hash(b)
+					b, ok := readColumnStringBytes(kCol0, r)
+					if !ok {
+						keyNull = true
+						keyHash = pairDistinctSpillNullKeyHash
+					} else {
+						keyBytes = b
+						keyHash = xxh3.Hash(b)
+					}
 				}
 			default:
 				var ok bool
@@ -1580,14 +1616,16 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 		}
 
 		if useSameCol {
-			dictCodes := kCol0.DictCodes
 			uDict := uint64(dictColumnLen(kCol0))
 			vis := batch.Visible
 			for r := 0; r < batch.Rows; r++ {
 				if (vis != nil && !vis[r]) || (key0Nullable && columnarRowIsNullOrMissing(kCol0, r)) {
 					continue
 				}
-				c := dictCodes[r]
+				c, ok := colDictCodeAt(kCol0, r)
+				if !ok {
+					continue
+				}
 				switch filterMode {
 				case dictFilterSingleExcl:
 					if c == filterCode || uint64(c) >= uDict {
@@ -1625,6 +1663,11 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 						return err
 					}
 				}
+			}
+			if maxMem > 0 && maxMem < 1<<20 {
+				mem.release(w.selRowsMem)
+				w.selRowsMem = 0
+				w.selRows = nil
 			}
 		} else {
 			vis := batch.Visible
@@ -1805,7 +1848,11 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 		defer child.Close()
 		tel.valSubSplits++
 
-		var encBuf []byte
+		var (
+			encBuf    []byte
+			encBufMem int64
+		)
+		defer func() { mem.release(encBufMem) }()
 		err := store.ForEachChunk(ctx, pi, &readScratch, func(chunk []byte, _ int) error {
 			pos := 0
 			for pos < len(chunk) {
@@ -1831,6 +1878,12 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 					encBuf = append(encBuf, rec.valBytes...)
 				} else {
 					encBuf = binary.LittleEndian.AppendUint64(encBuf, uint64(rec.valInt64))
+				}
+				if nc := int64(cap(encBuf)); nc > encBufMem {
+					if !mem.reserve(nc - encBufMem) {
+						return ErrMemoryLimitExceeded
+					}
+					encBufMem = nc
 				}
 				if err := child.AppendChunk(subIdx, encBuf, 1); err != nil {
 					return err
@@ -1959,19 +2012,24 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 		tel.recursiveSplits++
 
 		var (
-			hasFirst   bool
-			firstNull  bool
-			firstKey   []byte
-			multiKey   bool
-			singleAggs []typedAggAccum
-			singleStr  []byte
-			encBuf     []byte
+			hasFirst    bool
+			firstNull   bool
+			firstKey    []byte
+			firstKeyMem int64
+			multiKey    bool
+			singleAggs  []typedAggAccum
+			singleStr   []byte
+			encBuf      []byte
+			encBufMem   int64
 		)
 		defer func() {
 			if cap(singleStr) > 0 {
 				mem.release(int64(cap(singleStr)))
 				singleStr = nil
 			}
+			mem.release(firstKeyMem + encBufMem)
+			firstKeyMem = 0
+			encBufMem = 0
 		}()
 		if schema.numSib > 0 {
 			singleAggs = make([]typedAggAccum, schema.numSib)
@@ -1991,6 +2049,12 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 					firstNull = keyNull
 					if !keyNull {
 						firstKey = append(firstKey[:0], rec.keyBytes...)
+						if nc := int64(cap(firstKey)); nc > firstKeyMem {
+							if !mem.reserve(nc - firstKeyMem) {
+								return ErrMemoryLimitExceeded
+							}
+							firstKeyMem = nc
+						}
 					}
 				} else if !multiKey {
 					if keyNull != firstNull || (!keyNull && !bytes.Equal(firstKey, rec.keyBytes)) {
@@ -2025,6 +2089,12 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 				}
 				if (rec.flags&pairDistRecFlagHasSib) != 0 && len(rec.sibRaw) > 0 {
 					encBuf = append(encBuf, rec.sibRaw...)
+				}
+				if nc := int64(cap(encBuf)); nc > encBufMem {
+					if !mem.reserve(nc - encBufMem) {
+						return ErrMemoryLimitExceeded
+					}
+					encBufMem = nc
 				}
 				if err := child.AppendChunk(subIdx, encBuf, 1); err != nil {
 					return err
@@ -2085,6 +2155,12 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpill(
 							encBuf = append(encBuf, rec.valBytes...)
 						} else {
 							encBuf = binary.LittleEndian.AppendUint64(encBuf, uint64(rec.valInt64))
+						}
+						if nc := int64(cap(encBuf)); nc > encBufMem {
+							if !mem.reserve(nc - encBufMem) {
+								return ErrMemoryLimitExceeded
+							}
+							encBufMem = nc
 						}
 						if err := valChild.AppendChunk(vIdx, encBuf, 1); err != nil {
 							return err

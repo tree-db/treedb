@@ -15,35 +15,17 @@ import (
 )
 
 const (
-	pgwireAutoGoMemLimitPct                int64 = 60
-	pgwireAutoGoMemLimitSmallHostPct       int64 = 50
-	pgwireAutoGoMemLimitSmallHostMaxRAM    int64 = 10 << 30  // 10 GiB: small hosts use 50% for extra OS/GC headroom
-	pgwireAutoGoMemLimitReserveThreshold   int64 = 4 << 30   // 4 GiB
-	pgwireAutoGoMemLimitMinHeadroomBytes   int64 = 2 << 30   // 2 GiB OS page-cache/kernel reserve on >= 4 GiB hosts
-	pgwireAutoGoMemLimitFloorThreshold     int64 = 512 << 20 // 512 MiB
-	pgwireAutoGoMemLimitFloorBytes         int64 = 256 << 20 // 256 MiB
-	pgwireCgroupMemoryUnlimitedSentinel    int64 = 1 << 60   // >= 1 EiB treated as unlimited (cgroup v1 sentinel)
-	pgwireAutoMaxConcurrentQueriesMinCap         = 16
-	pgwireAutoMaxConcurrentQueryBudgetPct  int64 = 65 // reserve 35% of GOMEMLIMIT for block cache, GC overshoot, metadata, and buffers
-	pgwireSmallHostGoMemLimitMaxBytes      int64 = 5 << 30
-	pgwireSmallHostLiveHeapBackpressurePct int64 = 75
-	pgwireLargeHostLiveHeapBackpressurePct int64 = 80
+	pgwireAutoGoMemLimitPct               int64 = 60
+	pgwireAutoGoMemLimitSmallHostPct      int64 = 50
+	pgwireAutoGoMemLimitSmallHostMaxRAM   int64 = 10 << 30  // 10 GiB: small hosts use 50% for extra OS/GC headroom
+	pgwireAutoGoMemLimitReserveThreshold  int64 = 4 << 30   // 4 GiB
+	pgwireAutoGoMemLimitMinHeadroomBytes  int64 = 2 << 30   // 2 GiB OS page-cache/kernel reserve on >= 4 GiB hosts
+	pgwireAutoGoMemLimitFloorThreshold    int64 = 512 << 20 // 512 MiB
+	pgwireAutoGoMemLimitFloorBytes        int64 = 256 << 20 // 256 MiB
+	pgwireCgroupMemoryUnlimitedSentinel   int64 = 1 << 60   // >= 1 EiB treated as unlimited (cgroup v1 sentinel)
+	pgwireAutoMaxConcurrentQueriesMinCap        = 16
+	pgwireAutoMaxConcurrentQueryBudgetPct int64 = 65 // reserve 35% of GOMEMLIMIT for block cache, GC overshoot, metadata, and buffers
 )
-
-// resolveLiveHeapBackpressureBytes returns the live HeapInuse+StackInuse soft
-// ceiling used by pgwire's admission gate to pause admitting extra concurrent
-// heavy queries when GOMEMLIMIT pressure is already elevated. Returns 0 when
-// effectiveGoMemLimitBytes is non-positive or unlimited.
-func resolveLiveHeapBackpressureBytes(effectiveGoMemLimitBytes int64) int64 {
-	if effectiveGoMemLimitBytes <= 0 || effectiveGoMemLimitBytes == math.MaxInt64 {
-		return 0
-	}
-	pct := pgwireLargeHostLiveHeapBackpressurePct
-	if effectiveGoMemLimitBytes <= pgwireSmallHostGoMemLimitMaxBytes {
-		pct = pgwireSmallHostLiveHeapBackpressurePct
-	}
-	return (effectiveGoMemLimitBytes/100)*pct + ((effectiveGoMemLimitBytes%100)*pct)/100
-}
 
 // resolveAutoMaxConcurrentQueries derives a memory-safe query concurrency limit
 // from 65% of the effective Go soft memory limit (reserving 35% headroom for

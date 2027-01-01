@@ -7201,8 +7201,20 @@ func (s *sqlRCRebaseBatchState) tryApplyCommitRebaseStatelessInto(idx int, docBy
 }
 
 func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]byte, bool, error) {
-	if repl, chg, handled, err := s.tryApplyCommitRebaseStateless(idx, docBytes); handled {
-		return repl, chg, err
+	if s != nil && s.format == collections.DocumentFormatJSON && !s.hasChecks && !s.hasNarrowIntInc && !s.hasDomainInc && !rowSchemaHasGeneratedCols(s.schema) {
+		dst := s.commitPatchSlab.reserveDst(len(docBytes) + 32)
+		if repl, chg, handled, err := s.tryApplyCommitRebaseStatelessInto(idx, docBytes, dst); handled {
+			if err != nil {
+				return nil, false, err
+			}
+			if !chg {
+				return nil, false, nil
+			}
+			if dst != nil {
+				repl = s.commitPatchSlab.finish(dst, repl)
+			}
+			return repl, true, nil
+		}
 	}
 	id := s.targetIDs[idx]
 	if s.guardSpec != nil {

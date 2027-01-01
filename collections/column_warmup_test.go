@@ -225,19 +225,23 @@ func TestWarmColumnMetadata_ZeroPartOpensAndCachePopulation(t *testing.T) {
 		t.Fatalf("WarmColumnMetadata must not start background compaction workers")
 	}
 
-	// Verify globalColumnGenerationSummaryCache is populated.
+	// Verify globalColumnGenerationSummaryCache matches platform stamp support.
 	cachedSummary, cachedStamp, hit := globalColumnGenerationSummaryCache.get(cacheKey)
-	if !hit || !cachedStamp.valid || cachedSummary == nil {
-		t.Fatalf("expected globalColumnGenerationSummaryCache hit after WarmColumnMetadata")
+	if ColumnGenerationSummaryCacheSupported() {
+		if !hit || !cachedStamp.valid || cachedSummary == nil {
+			t.Fatalf("expected globalColumnGenerationSummaryCache hit after WarmColumnMetadata")
+		}
+	} else if hit {
+		t.Fatalf("expected no process-local summary cache hit on platform without stable file stamps")
 	}
 
-	// Verify write-domain catalog cache is warm AND ColumnGenerationSummaryCached is true.
+	// Verify write-domain catalog cache is warm AND ColumnGenerationSummaryCached matches platform support.
 	col, ok := mgr.openCollectionFromWriteDomainCache("hits")
 	if !ok || col == nil {
 		t.Fatalf("expected write-domain catalog cache hit for hits after WarmColumnMetadata")
 	}
-	if !col.ColumnGenerationSummaryCached() {
-		t.Fatalf("expected col.ColumnGenerationSummaryCached() == true after WarmColumnMetadata")
+	if got := col.ColumnGenerationSummaryCached(); got != ColumnGenerationSummaryCacheSupported() {
+		t.Fatalf("col.ColumnGenerationSummaryCached() = %v, want %v", got, ColumnGenerationSummaryCacheSupported())
 	}
 
 	// Verify metadata aggregates answer directly from warmed cache with .tca files still hidden.
@@ -291,8 +295,8 @@ func TestWarmColumnMetadata_ReadOnlyDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCollectionShared(ro_hits): %v", err)
 	}
-	if !col.ColumnGenerationSummaryCached() {
-		t.Fatalf("expected summary cached after read-only WarmColumnMetadata")
+	if got := col.ColumnGenerationSummaryCached(); got != ColumnGenerationSummaryCacheSupported() {
+		t.Fatalf("read-only col.ColumnGenerationSummaryCached() = %v, want %v", got, ColumnGenerationSummaryCacheSupported())
 	}
 
 	afterInfo, err := os.Stat(summaryPath)
@@ -520,8 +524,8 @@ func TestWarmColumnMetadata_RLSSafety(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenCollectionShared(rls_hits): %v", err)
 		}
-		if !col.ColumnGenerationSummaryCached() {
-			t.Fatalf("expected RLS-enabled collection summary cached after warmup")
+		if got := col.ColumnGenerationSummaryCached(); got != ColumnGenerationSummaryCacheSupported() {
+			t.Fatalf("RLS col.ColumnGenerationSummaryCached() = %v, want %v", got, ColumnGenerationSummaryCacheSupported())
 		}
 
 		// Query without principal MUST still fail closed with ErrRLSMissingPrincipal!
@@ -578,6 +582,15 @@ func TestWarmColumnMetadata_ContextCancellationBoundsAndEdgeCases(t *testing.T) 
 	if err := mgr.WarmColumnMetadata(context.Background(), 2); err != nil {
 		t.Fatalf("WarmColumnMetadata(max=2): %v", err)
 	}
+	warmedCatalogCount := 0
+	for _, name := range names {
+		if _, ok := mgr.openCollectionFromWriteDomainCache(name); ok {
+			warmedCatalogCount++
+		}
+	}
+	if warmedCatalogCount != 2 {
+		t.Fatalf("warmedCatalogCount after maxCollections=2 = %d, want 2", warmedCatalogCount)
+	}
 	cachedCount := 0
 	for _, name := range names {
 		col, err := mgr.OpenCollectionShared(name)
@@ -588,18 +601,33 @@ func TestWarmColumnMetadata_ContextCancellationBoundsAndEdgeCases(t *testing.T) 
 			cachedCount++
 		}
 	}
-	if cachedCount != 2 {
-		t.Fatalf("cachedCount after maxCollections=2 = %d, want 2", cachedCount)
+	wantCachedMax2 := 0
+	if ColumnGenerationSummaryCacheSupported() {
+		wantCachedMax2 = 2
+	}
+	if cachedCount != wantCachedMax2 {
+		t.Fatalf("cachedCount after maxCollections=2 = %d, want %d", cachedCount, wantCachedMax2)
 	}
 
 	// 3. maxCollections <= 0 defaults to DefaultWarmColumnMetadataMaxCollections (64) and warms all 4.
+	mgrAll := NewCollectionManager(d)
+	defer func() { _ = mgrAll.Close() }()
 	resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
-	if err := mgr.WarmColumnMetadata(context.Background(), 0); err != nil {
+	if err := mgrAll.WarmColumnMetadata(context.Background(), 0); err != nil {
 		t.Fatalf("WarmColumnMetadata(max=0): %v", err)
+	}
+	warmedCatalogCount = 0
+	for _, name := range names {
+		if _, ok := mgrAll.openCollectionFromWriteDomainCache(name); ok {
+			warmedCatalogCount++
+		}
+	}
+	if warmedCatalogCount != len(names) {
+		t.Fatalf("warmedCatalogCount after maxCollections=0 = %d, want %d", warmedCatalogCount, len(names))
 	}
 	cachedCount = 0
 	for _, name := range names {
-		col, err := mgr.OpenCollectionShared(name)
+		col, err := mgrAll.OpenCollectionShared(name)
 		if err != nil {
 			t.Fatalf("OpenCollectionShared(%s): %v", name, err)
 		}
@@ -607,8 +635,12 @@ func TestWarmColumnMetadata_ContextCancellationBoundsAndEdgeCases(t *testing.T) 
 			cachedCount++
 		}
 	}
-	if cachedCount != len(names) {
-		t.Fatalf("cachedCount after maxCollections=0 = %d, want %d", cachedCount, len(names))
+	wantCachedAll := 0
+	if ColumnGenerationSummaryCacheSupported() {
+		wantCachedAll = len(names)
+	}
+	if cachedCount != wantCachedAll {
+		t.Fatalf("cachedCount after maxCollections=0 = %d, want %d", cachedCount, wantCachedAll)
 	}
 
 	// 4. Concurrent warmup + metadata aggregate queries under -race.
@@ -754,8 +786,34 @@ func TestWarmColumnMetadata_DroppedCollectionStaleHandleAndDigestCheck(t *testin
 		if err := staleHandle.WarmColumnMetadata(ctx); err != nil {
 			t.Fatalf("staleHandle.WarmColumnMetadata: %v", err)
 		}
-		if !staleHandle.ColumnGenerationSummaryCached() {
-			t.Fatalf("expected staleHandle.WarmColumnMetadata to warm newly published generation via snapshot metadata")
+		if got := staleHandle.ColumnGenerationSummaryCached(); got != ColumnGenerationSummaryCacheSupported() {
+			t.Fatalf("staleHandle.ColumnGenerationSummaryCached() = %v, want %v", got, ColumnGenerationSummaryCacheSupported())
+		}
+
+		// Also prove on ALL platforms (including Windows where process-local
+		// summary caching is disabled) that staleHandle inspected live snapshot
+		// metadata rather than skipping on its stale nil ActiveManifest: a
+		// tampered sidecar must fail closed through staleHandle.WarmColumnMetadata.
+		view, closeView, err := writerHandle.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		summaryPath, _, err := columnGenerationSummaryFilePath(view.ColumnAssetRootDir, view.AssetNamespace)
+		closeView()
+		if err != nil {
+			t.Fatalf("columnGenerationSummaryFilePath: %v", err)
+		}
+		raw, err := os.ReadFile(summaryPath)
+		if err != nil {
+			t.Fatalf("ReadFile summary: %v", err)
+		}
+		raw[len(raw)-1] ^= 0xff
+		if err := os.WriteFile(summaryPath, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile tampered summary: %v", err)
+		}
+		resetAllColdColumnCachesIncludingGenSummaryForRoot(d.ColumnAssetRootDir())
+		if err := staleHandle.WarmColumnMetadata(ctx); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("expected staleHandle.WarmColumnMetadata to fail closed on tampered sidecar, got %v", err)
 		}
 	})
 
@@ -804,14 +862,43 @@ func TestWarmColumnMetadata_DroppedCollectionStaleHandleAndDigestCheck(t *testin
 			t.Fatalf("ColumnGenerationSummaryCached must return false when cached entry does not match live manifest parts")
 		}
 
-		// Real warmup loads and caches the verified summary matching exact parts.
+		// Real warmup loads and verifies the real summary; cache state matches platform stamp support.
 		if err := col.WarmColumnMetadata(ctx); err != nil {
 			t.Fatalf("WarmColumnMetadata: %v", err)
 		}
-		if !col.ColumnGenerationSummaryCached() {
-			t.Fatalf("ColumnGenerationSummaryCached must return true after real WarmColumnMetadata")
+		if got := col.ColumnGenerationSummaryCached(); got != ColumnGenerationSummaryCacheSupported() {
+			t.Fatalf("ColumnGenerationSummaryCached() after real WarmColumnMetadata = %v, want %v", got, ColumnGenerationSummaryCacheSupported())
 		}
 	})
+}
+
+func TestColumnGenerationSummaryCacheSupported_MatchesStampValidity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stamp_probe.tcs")
+	if err := os.WriteFile(path, []byte("probe"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	want := ColumnGenerationSummaryCacheSupported()
+
+	statStamp, exists, err := statColumnGenerationSummaryFile(path)
+	if err != nil || !exists {
+		t.Fatalf("statColumnGenerationSummaryFile: exists=%v err=%v", exists, err)
+	}
+	if statStamp.valid != want {
+		t.Fatalf("statColumnGenerationSummaryFile().valid = %v, want %v", statStamp.valid, want)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	fileStamp, err := columnGenerationSummaryFileStampFromFile(path, f)
+	if err != nil {
+		t.Fatalf("columnGenerationSummaryFileStampFromFile: %v", err)
+	}
+	if fileStamp.valid != want {
+		t.Fatalf("columnGenerationSummaryFileStampFromFile().valid = %v, want %v", fileStamp.valid, want)
+	}
 }
 
 func BenchmarkWarmColumnMetadata_ColdVsWarmedFirstQuery(b *testing.B) {

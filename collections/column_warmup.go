@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	backenddb "treedb.dev/engine/db"
@@ -157,11 +158,29 @@ func (c *Collection) WarmColumnMetadata(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// ColumnGenerationSummaryCacheSupported reports whether this platform exposes
+// stable file-identity stamps (dev/inode + ctime) required by the process-local
+// ColumnGenerationSummary cache to preserve fail-closed tamper detection.
+// Platforms without stable stamps (such as Windows, where NTFS ChangeTime has
+// coarse ~15.6ms granularity) still verify on-disk summary sidecars during
+// WarmColumnMetadata and answer queries with zero .tca opens, while
+// intentionally skipping process-local summary caching so ColumnGenerationSummaryCached
+// returns false.
+func ColumnGenerationSummaryCacheSupported() bool {
+	switch runtime.GOOS {
+	case "darwin", "linux", "freebsd", "netbsd", "openbsd":
+		return true
+	default:
+		return false
+	}
+}
+
 // ColumnGenerationSummaryCached reports whether a verified
 // ColumnGenerationSummary exactly matching the collection's live active
 // manifest (generation, manifest checksum, schema hash, parts digest, and
 // exact part references) is already present in the process-local summary cache.
-// Performs zero .tca opens and zero summary-sidecar disk reads.
+// Performs zero .tca opens and zero summary-sidecar disk reads. Always returns
+// false on platforms where ColumnGenerationSummaryCacheSupported() is false.
 func (c *Collection) ColumnGenerationSummaryCached() bool {
 	view, ready, err := c.prepareColumnWarmupSnapshotView(context.Background(), false)
 	if err != nil || !ready {

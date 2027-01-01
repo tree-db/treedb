@@ -436,8 +436,8 @@ func TestStageWaveRebasedIntentIntoSetsWaveRebasedCount(t *testing.T) {
 			if err != nil || !changed {
 				t.Fatalf("StageWaveRebasedIntentInto: changed=%v err=%v", changed, err)
 			}
-			if grp.waveRebasedCount != uint32(count) {
-				t.Fatalf("waveRebasedCount=%d, want %d", grp.waveRebasedCount, count)
+			if got := grp.waveRebasedCount.Load(); got != uint32(count) {
+				t.Fatalf("waveRebasedCount=%d, want %d", got, count)
 			}
 			if !intent.TrustedPayloadReplaced() {
 				t.Fatal("expected intent.TrustedPayloadReplaced() == true")
@@ -449,8 +449,8 @@ func TestStageWaveRebasedIntentIntoSetsWaveRebasedCount(t *testing.T) {
 			if _, changed2, _, err2 := grp.StageWaveRebasedIntentInto(intent, noMatch, dst[:0]); err2 != nil || changed2 {
 				t.Fatalf("no-match call: changed=%v err=%v", changed2, err2)
 			}
-			if grp.waveRebasedCount != 0 {
-				t.Fatalf("waveRebasedCount after no-match=%d, want 0", grp.waveRebasedCount)
+			if got := grp.waveRebasedCount.Load(); got != 0 {
+				t.Fatalf("waveRebasedCount after no-match=%d, want 0", got)
 			}
 		})
 	}

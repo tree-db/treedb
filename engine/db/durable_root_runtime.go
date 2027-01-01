@@ -1103,6 +1103,15 @@ func (db *DB) noteRecoveredRemoteSlotReuse(slotCommits [2]uint64) {
 
 var errStopRecoveredPhysicalWalk = errors.New("stop recovered physical walk")
 var errAbortRecoveredRemoteClosure = errors.New("abort recovered remote durable closure")
+var errStopRecoveredRemoteOuterLeafBudget = errors.New("stop recovered remote outer leaf budget")
+
+// defaultMaxRecoveredRemoteOuterLeaves bounds entries retained in
+// recoveredRemoteDurableClosure.outerLeaves across initial recovery and
+// deferred collection completion. Any pointer beyond the budget is omitted and
+// treated as unverified (fail-closed remote read).
+const defaultMaxRecoveredRemoteOuterLeaves = 262_144
+
+var maxRecoveredRemoteOuterLeaves = defaultMaxRecoveredRemoteOuterLeaves
 
 // captureRecoveredRemoteDurableClosure records the exact remote outer-leaf
 // pointers, immutable *valuelog.File bindings, and transitive value-log
@@ -1275,16 +1284,23 @@ func (db *DB) captureRecoveredRemoteDurableClosure(idx *indexGen, selected durab
 		}
 		return nil
 	}
+	maxEntries := maxRecoveredRemoteOuterLeaves
+	if maxEntries <= 0 {
+		return
+	}
 	outerLeaves := make(map[remoteVerifiedLeafPtr]struct{})
 	if err := leafrefscan.WalkRoots(context.Background(), rootIDs, idx.pager.Get, verifyPage, func(ptr page.LeafLogPtr) error {
 		if ptr.FileID == 0 || ptr.Offset < 4 {
 			return nil
 		}
 		if _, ok := outerFiles[ptr.ValueLogFileID()]; ok {
+			if len(outerLeaves) >= maxEntries {
+				return errStopRecoveredRemoteOuterLeafBudget
+			}
 			outerLeaves[makeRemoteVerifiedLeafPtr(ptr)] = struct{}{}
 		}
 		return nil
-	}); err != nil {
+	}); err != nil && !errors.Is(err, errStopRecoveredRemoteOuterLeafBudget) {
 		return
 	}
 	if len(outerLeaves) == 0 && !collectionRootsPending {
@@ -1375,17 +1391,32 @@ func (db *DB) ensureRecoveredCollectionRootsCompleted(ctx context.Context, snap 
 		}
 	}
 	if len(colRootIDs) > 0 {
+		maxEntries := maxRecoveredRemoteOuterLeaves
 		baseFilter := c.filter.Load()
-		baseCap := 0
+		baseLen := 0
 		if baseFilter != nil {
-			baseCap = len(baseFilter.outerLeaves)
+			baseLen = len(baseFilter.outerLeaves)
 		}
-		merged := make(map[remoteVerifiedLeafPtr]struct{}, baseCap+len(colRootIDs)*4)
+		if maxEntries <= 0 || baseLen >= maxEntries {
+			// Shared entry budget already exhausted; any collection leaf pointer
+			// beyond the budget remains unverified (fail-closed read).
+			c.collectionRootsPending.Store(false)
+			return
+		}
+		initCap := baseLen + len(colRootIDs)*4
+		if initCap > maxEntries {
+			initCap = maxEntries
+		}
+		merged := make(map[remoteVerifiedLeafPtr]struct{}, initCap)
 		if baseFilter != nil {
 			for k := range baseFilter.outerLeaves {
+				if len(merged) >= maxEntries {
+					break
+				}
 				merged[k] = struct{}{}
 			}
 		}
+		added := false
 		verifyAlways := snap.idx.pager.VerifyOnRead()
 		verifyPage := func(pageID uint64, n node.Node) error {
 			if verifyAlways || !snap.idx.pager.IsVerified(pageID) {
@@ -1403,17 +1434,27 @@ func (db *DB) ensureRecoveredCollectionRootsCompleted(ctx context.Context, snap 
 				return nil
 			}
 			if _, ok := c.outerFiles[ptr.ValueLogFileID()]; ok {
-				merged[makeRemoteVerifiedLeafPtr(ptr)] = struct{}{}
+				key := makeRemoteVerifiedLeafPtr(ptr)
+				if _, exists := merged[key]; exists {
+					return nil
+				}
+				if len(merged) >= maxEntries {
+					return errStopRecoveredRemoteOuterLeafBudget
+				}
+				merged[key] = struct{}{}
+				added = true
 			}
 			return nil
-		}); err != nil {
+		}); err != nil && !errors.Is(err, errStopRecoveredRemoteOuterLeafBudget) {
 			c.collectionRootsPending.Store(false)
 			return
 		}
-		c.filter.Store(&verifiedRemoteOuterLeafFilter{
-			outerFiles:  c.outerFiles,
-			outerLeaves: merged,
-		})
+		if added {
+			c.filter.Store(&verifiedRemoteOuterLeafFilter{
+				outerFiles:  c.outerFiles,
+				outerLeaves: merged,
+			})
+		}
 	}
 	c.collectionRootsPending.Store(false)
 }

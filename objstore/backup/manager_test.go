@@ -3130,3 +3130,126 @@ func TestManager_SafeLogfSerializedAcrossStartupSweepAndRunOnce(t *testing.T) {
 		t.Fatalf("expected RunOnce target failure log in output, got:\n%s", out)
 	}
 }
+
+func TestManager_ReentrantLogfCallingRunOnceDoesNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var (
+		mgr       *Manager
+		reentered atomic.Bool
+		inLogf    atomic.Int32
+		overlap   atomic.Bool
+		logMu     sync.Mutex
+		logs      []string
+		doneCh    = make(chan struct{})
+	)
+	var err error
+	mgr, err = NewManager(Options{
+		Backend:     mem,
+		StagingRoot: notADir,
+		Logf: func(format string, args ...any) {
+			if inLogf.Add(1) > 1 {
+				overlap.Store(true)
+			}
+			defer inLogf.Add(-1)
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+			if reentered.CompareAndSwap(false, true) {
+				// Synchronously re-enter RunOnce (which also logs via safeLogf).
+				_, _ = mgr.RunOnce(ctx, "")
+				close(doneCh)
+			}
+		},
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "missing",
+				Prefix:   "missing",
+				LocalDir: filepath.Join(t.TempDir(), "does-not-exist"),
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	mgr.Start(ctx)
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		mgr.Stop()
+		t.Fatal("re-entrant RunOnce from Logf deadlocked")
+	}
+	mgr.Stop()
+
+	if overlap.Load() {
+		t.Fatal("expected concurrent Logf invocations to remain serialized")
+	}
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "stale staging sweep") {
+		t.Fatalf("expected startup sweep log, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "backup failed") {
+		t.Fatalf("expected re-entrant RunOnce failure log, got:\n%s", joined)
+	}
+}
+
+type panickingStringer struct{}
+
+func (panickingStringer) String() string {
+	panic("formatter boom")
+}
+
+func TestManager_PanickingQueuedLogArgDoesNotDeadlockSafeLogf(t *testing.T) {
+	var (
+		mgr     *Manager
+		mu      sync.Mutex
+		logs    []string
+		entered atomic.Bool
+	)
+	mgr, err := NewManager(Options{
+		Backend: objstore.NewMemoryBackend(),
+		Logf: func(format string, args ...any) {
+			if entered.CompareAndSwap(false, true) {
+				// While logActive==true, enqueue a log whose String() panics
+				// and a valid follow-up log.
+				mgr.safeLogf("panic arg: %s", panickingStringer{})
+				mgr.safeLogf("queued ok")
+			}
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		mgr.safeLogf("outer")
+		mgr.safeLogf("after")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("safeLogf deadlocked after panicking queued formatter")
+	}
+
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	for _, want := range []string{"outer", "queued ok", "after"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in logs:\n%s", want, joined)
+		}
+	}
+}

@@ -687,19 +687,28 @@ func TestW10_5_NativeFlatCombinerDisjointnessNonPointAndMVCCFenceRace(t *testing
 			rReady.Add(disjointWorkers)
 			rWG.Add(disjointWorkers)
 			rStart := make(chan struct{})
+			waveErrCh := make(chan error, disjointWorkers)
 			for d := 0; d < disjointWorkers; d++ {
 				go func(idx int) {
 					defer rWG.Done()
 					rReady.Done()
 					<-rStart
 					if err := txns[idx].Commit(ctx); err != nil {
-						errCh <- fmt.Errorf("disjoint retry %d/%d commit: %w", attempt, idx, err)
+						waveErrCh <- fmt.Errorf("disjoint retry %d/%d commit: %w", attempt, idx, err)
 					}
 				}(d)
 			}
 			rReady.Wait()
 			close(rStart)
 			rWG.Wait()
+			close(waveErrCh)
+			if err, ok := <-waveErrCh; ok {
+				errCh <- err
+				stopAux.Store(true)
+				auxWG.Wait()
+				close(doneCh)
+				return
+			}
 		}
 		stopAux.Store(true)
 		auxWG.Wait()

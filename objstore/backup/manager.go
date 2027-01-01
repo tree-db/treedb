@@ -143,6 +143,8 @@ type Options struct {
 	TargetsFn func() []Target
 
 	// Logf optionally receives informational and error log messages.
+	// Concurrent calls are serialized per Manager; re-entrant calls back into
+	// Manager (such as RunOnce) from within Logf will not deadlock.
 	Logf func(format string, args ...any)
 }
 
@@ -253,7 +255,14 @@ type Manager struct {
 	pendingCleanups         []func() bool
 	pendingCleanupsReserved int
 
-	logMu sync.Mutex
+	logMu     sync.Mutex
+	logActive bool
+	logQueue  []queuedLog
+}
+
+type queuedLog struct {
+	format string
+	args   []any
 }
 
 const maxPendingLocklessCleanups = 16
@@ -1087,14 +1096,69 @@ func (m *Manager) logf(format string, args ...any) {
 	m.safeLogf(format, args...)
 }
 
+func formatLogMessageSafe(format string, args ...any) (msg string, ok bool) {
+	defer func() {
+		if recover() != nil {
+			msg = ""
+			ok = false
+		}
+	}()
+	return fmt.Sprintf(format, args...), true
+}
+
 func (m *Manager) safeLogf(format string, args ...any) {
 	if m.opts.Logf == nil {
 		return
 	}
 	m.logMu.Lock()
-	defer m.logMu.Unlock()
-	defer func() { _ = recover() }()
-	m.opts.Logf(format, args...)
+	active := m.logActive
+	if !active {
+		m.logActive = true
+	}
+	m.logMu.Unlock()
+
+	msg := queuedLog{format: format, args: args}
+	if active {
+		// Format outside m.logMu with recover() so a panicking or re-entrant
+		// String()/Error() argument cannot wedge m.logMu or m.logActive, while
+		// ensuring queued entries remain immutable if callers mutate args.
+		formatted, ok := formatLogMessageSafe(format, args...)
+		if !ok {
+			return
+		}
+		msg = queuedLog{
+			format: "%s",
+			args:   []any{formatted},
+		}
+		m.logMu.Lock()
+		if m.logActive {
+			m.logQueue = append(m.logQueue, msg)
+			m.logMu.Unlock()
+			return
+		}
+		m.logActive = true
+		m.logMu.Unlock()
+	}
+
+	for {
+		func() {
+			defer func() { _ = recover() }()
+			m.opts.Logf(msg.format, msg.args...)
+		}()
+		m.logMu.Lock()
+		if len(m.logQueue) == 0 {
+			m.logActive = false
+			m.logMu.Unlock()
+			return
+		}
+		msg = m.logQueue[0]
+		m.logQueue[0] = queuedLog{}
+		m.logQueue = m.logQueue[1:]
+		if len(m.logQueue) == 0 {
+			m.logQueue = m.logQueue[:0]
+		}
+		m.logMu.Unlock()
+	}
 }
 
 func snapshotLogicalBytes(manifest *objstore.SnapshotManifest) int64 {

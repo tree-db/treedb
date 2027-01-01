@@ -1758,6 +1758,52 @@ func TestFSBackend_GetRangeVerified_NoIdentityAndSpoolFailRehashes(t *testing.T)
 	}
 }
 
+func TestFSBackend_GetRangeVerified_UnreliableIdentityAndSpoolFailRehashes(t *testing.T) {
+	if fsETagCacheIdentityReliable {
+		t.Skip("platform has reliable file identity (fsETagCacheIdentityReliable=true)")
+	}
+	prevSpoolErr := testFSGetRangeSpoolErr
+	testFSGetRangeSpoolErr = errors.New("injected spool failure")
+	t.Cleanup(func() { testFSGetRangeSpoolErr = prevSpoolErr })
+
+	var pass2Ran int
+	prevHook := testFSAfterRangeHashHook
+	testFSAfterRangeHashHook = func(pass int) {
+		if pass == 2 {
+			pass2Ran++
+		}
+	}
+	t.Cleanup(func() { testFSAfterRangeHashHook = prevHook })
+
+	root := t.TempDir()
+	data := bytes.Repeat([]byte("W"), (1<<20)+4096)
+	sum := sha256.Sum256(data)
+	wantETag := formatSHA256ETag(sum)
+	if err := os.WriteFile(filepath.Join(root, "big.bin"), data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	b, err := NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	if resp, err := b.GetRangeVerified(context.Background(), "big.bin", 0, int64(len(data)), int64(len(data)), `"wrong"`); !errors.Is(err, ErrRemoteSnapshotStale) || len(resp.Data) != 0 {
+		t.Fatalf("mismatch got (len=%d, err=%v), want (0, ErrRemoteSnapshotStale)", len(resp.Data), err)
+	}
+	if pass2Ran != 0 {
+		t.Fatalf("expected pass 2 skipped on ETag mismatch, ran %d times", pass2Ran)
+	}
+	resp, err := b.GetRangeVerified(context.Background(), "big.bin", 0, int64(len(data)), int64(len(data)), wantETag)
+	if err != nil {
+		t.Fatalf("match err=%v", err)
+	}
+	if pass2Ran != 1 {
+		t.Fatalf("expected pass 2 to run exactly once on matching read, got %d", pass2Ran)
+	}
+	if resp.ETag != wantETag || resp.TotalSize != int64(len(data)) || !bytes.Equal(resp.Data, data) {
+		t.Fatalf("match unexpected response: len=%d total=%d etag=%q", len(resp.Data), resp.TotalSize, resp.ETag)
+	}
+}
+
 func TestStageIncrementalSnapshot_ReplacedPathnameAfterHashUsesOriginalFD(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows forbids atomically replacing an open file pathname")

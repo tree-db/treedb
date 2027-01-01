@@ -988,13 +988,20 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 	}
 	hasLiveParent := strings.TrimSpace(liveManifest.ParentSnapshotID) != ""
-	hasRollbackParent := rollbackManifest != nil && strings.TrimSpace(rollbackManifest.ParentSnapshotID) != ""
+	hasRollbackParent := false
+	if rollbackManifest != nil {
+		if parentID := strings.TrimSpace(rollbackManifest.ParentSnapshotID); parentID != "" && parentID != rollbackManifest.SnapshotID {
+			_, hasRollbackParent = validSnapByID[parentID]
+		}
+	}
 
 	// Enter ParentSnapshotID ancestry mode whenever either the live pointer or
-	// rollback pointer declares a parent, walking and deduplicating ancestry
-	// from live then rollback before filling remaining retention slots by
-	// timestamp. Unconditional live and rollback target protection remains in
-	// retainedIDs regardless of mode.
+	// rollback pointer declares a parent (with the rollback parent resolvable in
+	// validSnapByID so dangling/self-parent rollbacks stay unconditionally
+	// protected in retainedIDs without consuming a KeepRecentSnapshots slot).
+	// Walk and deduplicate ancestry from live then rollback before filling
+	// remaining retention slots by timestamp. Unconditional live and rollback
+	// target protection remains in retainedIDs regardless of mode.
 	if hasLiveParent || hasRollbackParent {
 		ancestryOrder := make([]string, 0, len(validSnaps))
 		ancestrySet := make(map[string]struct{}, len(validSnaps))
@@ -1042,12 +1049,23 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			if _, inChain := ancestrySet[snap.snapID]; inChain {
 				continue
 			}
+			if snap.snapID == rollbackSnapID && !hasRollbackParent {
+				continue
+			}
 			retainedIDs[snap.snapID] = struct{}{}
 			kept++
 		}
 	} else {
-		for i := 0; i < len(validSnaps) && i < keepRecent; i++ {
-			retainedIDs[validSnaps[i].snapID] = struct{}{}
+		kept := 0
+		for _, snap := range validSnaps {
+			if kept >= keepRecent {
+				break
+			}
+			if snap.snapID == rollbackSnapID && !hasRollbackParent {
+				continue
+			}
+			retainedIDs[snap.snapID] = struct{}{}
+			kept++
 		}
 	}
 	if opts.MinRetentionAge > 0 {

@@ -2172,3 +2172,49 @@ func TestScanCandidateExternalReferences_HybridCollectionsFreshSystemLeafVlogLaz
 		t.Fatalf("mutated collection ptr subindex %+v matched filter, want false", badSub)
 	}
 }
+
+func TestRecoveredRemoteDurableClosure_EnforcesOuterLeafBudget(t *testing.T) {
+	_, baseOpts, remoteSegs, _, _ := openHybridOuterLeafScanTestDB(t)
+
+	t.Run("cap_limits_captured_entries", func(t *testing.T) {
+		prev := maxRecoveredRemoteOuterLeaves
+		maxRecoveredRemoteOuterLeaves = 1
+		t.Cleanup(func() { maxRecoveredRemoteOuterLeaves = prev })
+
+		openOpts := baseOpts
+		openOpts.ValueLog.RemoteSegments = remoteSegs
+		openOpts.ValueLog.AllowHybridRemoteReadWrite = true
+		d, err := Open(openOpts)
+		if err != nil {
+			t.Fatalf("Open(hybrid): %v", err)
+		}
+		defer closeNoErr(t, d)
+
+		filter := d.recoveredRemoteDurableClosure.filter.Load()
+		if !d.recoveredRemoteDurableClosure.valid || filter == nil {
+			t.Fatalf("expected valid closure with capped filter, got valid=%v filter=%+v", d.recoveredRemoteDurableClosure.valid, filter)
+		}
+		if len(filter.outerLeaves) != 1 {
+			t.Fatalf("outerLeaves=%d, want 1", len(filter.outerLeaves))
+		}
+	})
+
+	t.Run("zero_budget_fails_closed", func(t *testing.T) {
+		prev := maxRecoveredRemoteOuterLeaves
+		maxRecoveredRemoteOuterLeaves = 0
+		t.Cleanup(func() { maxRecoveredRemoteOuterLeaves = prev })
+
+		openOpts := baseOpts
+		openOpts.ValueLog.RemoteSegments = remoteSegs
+		openOpts.ValueLog.AllowHybridRemoteReadWrite = true
+		d, err := Open(openOpts)
+		if err != nil {
+			t.Fatalf("Open(hybrid): %v", err)
+		}
+		defer closeNoErr(t, d)
+
+		if d.recoveredRemoteDurableClosure.valid {
+			t.Fatal("expected recoveredRemoteDurableClosure.valid=false with zero budget")
+		}
+	})
+}

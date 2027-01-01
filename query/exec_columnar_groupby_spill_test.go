@@ -961,7 +961,7 @@ func TestColumnarGroupBySpill_MultiCountDistinctAndHighCardKeys(t *testing.T) {
 				store.ReleasePartition(p)
 				continue
 			}
-			if err := spiller.reducePartitionDistinctSplit(ctx, cp, store, p, 0, emitter); err != nil {
+			if _, err := spiller.reducePartitionDistinctSplit(ctx, cp, store, p, 0, emitter); err != nil {
 				t.Fatalf("reducePartitionDistinctSplit(part=%d): %v", p, err)
 			}
 			store.ReleasePartition(p)
@@ -1112,6 +1112,168 @@ func TestColumnarGroupBySpill_MultiCountDistinctAndHighCardKeys(t *testing.T) {
 				}
 				cb1b2AssertParity(t, tc.name, gotRows, wantRes.Rows, false)
 			})
+		}
+	})
+
+	t.Run("emit_oom_no_repartition_dup", func(t *testing.T) {
+		var (
+			sinkCalls atomic.Int64
+			keySplits atomic.Int64
+		)
+		prev := cb1b2SpillHooks.Swap(&cb1b2SpillTestHooks{
+			onComplete: func(s cb1b2SpillTelemetry) {
+				keySplits.Store(s.recursiveKeySplits)
+			},
+		})
+		defer cb1b2SpillHooks.Store(prev)
+
+		// Force distinct-split emission by using global multi-COUNT(DISTINCT) under tight budget,
+		// and return ErrMemoryLimitExceeded on the 1st emitted row from GroupRowSink.
+		plan := QueryPlan{
+			CollectionName: "cb1b2_col",
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+				Aggs: []AggSpec{
+					{Name: "cnt", Op: AggCountStar},
+					{Name: "d_url", Op: AggCountDistinct, Expr: Field("url")},
+					{Name: "d_ref", Op: AggCountDistinct, Expr: Field("ref")},
+					{Name: "d_ua", Op: AggCountDistinct, Expr: Field("ua")},
+				},
+			},
+		}
+		colCP, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        2,
+			MaxMemoryBytes: 512 << 10,
+			GroupRowSink: func(_ Row) error {
+				if sinkCalls.Add(1) == 1 {
+					return ErrMemoryLimitExceeded
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		if _, err := colCP.Execute(ctx); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded from sink, got %v", err)
+		}
+		if got := sinkCalls.Load(); got != 1 {
+			t.Fatalf("expected sink to be called exactly once (no repartition/dup on emit OOM), got %d", got)
+		}
+		if got := keySplits.Load(); got != 0 {
+			t.Fatalf("expected 0 recursive key splits after emit OOM, got %d", got)
+		}
+	})
+
+	t.Run("having_exists_first_missing_parity", func(t *testing.T) {
+		specs := []compiledAggSpec{
+			{op: AggFirst},
+			{op: AggLast},
+		}
+		ba, va := NewByteArena(0), NewValueArena(0)
+		tbl, err := newArenaGroupTable(1, specs, NullSemanticsMongo, ba, va, 0, nil)
+		if err != nil {
+			t.Fatalf("newArenaGroupTable: %v", err)
+		}
+		defer func() {
+			tbl.releaseMemory()
+			ba.Release()
+			va.Release()
+		}()
+		idx, err := tbl.findOrCreateGroup([]Value{StringValue("g")})
+		if err != nil {
+			t.Fatalf("group: %v", err)
+		}
+		if err := tbl.updateAggState(&tbl.aggs[idx*2+0], MissingValue()); err != nil {
+			t.Fatalf("first missing: %v", err)
+		}
+		if err := tbl.updateAggState(&tbl.aggs[idx*2+1], MissingValue()); err != nil {
+			t.Fatalf("last missing: %v", err)
+		}
+		tup := make([]Value, 3)
+		tbl.fillEntryBorrowed(idx, tup)
+		want := tbl.Finalize()[0]
+		if tup[1].Kind != KindNull || want[1].Kind != KindNull {
+			t.Fatalf("borrowed FIRST missing=%v want NullValue (materialized=%v)", tup[1].Kind, want[1].Kind)
+		}
+		if tup[2].Kind != KindNull || want[2].Kind != KindNull {
+			t.Fatalf("borrowed LAST missing=%v want NullValue (materialized=%v)", tup[2].Kind, want[2].Kind)
+		}
+	})
+
+	t.Run("unordered_limit_offset_bounded_output", func(t *testing.T) {
+		plan := QueryPlan{
+			CollectionName: "cb1b2_col",
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{
+					{Name: "ip", Expr: Field("ip")},
+					{Name: "grp", Expr: Field("grp")},
+					{Name: "flag", Expr: Field("flag")},
+				},
+				Aggs: []AggSpec{
+					{Name: "cnt", Op: AggCountStar},
+					{Name: "d_url", Op: AggCountDistinct, Expr: Field("url")},
+				},
+			},
+			Having: Gte(Field("cnt"), Lit(Int64Value(1))),
+			Limit:  1,
+			Offset: 1,
+		}
+		colCP, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        2,
+			MaxMemoryBytes: 128 << 10,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		gotRes, err := colCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec unordered limit 1 offset 1 under 128KiB: %v", err)
+		}
+		if len(gotRes.Rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(gotRes.Rows))
+		}
+	})
+
+	t.Run("single_large_group_key_exceeding_quarter_budget", func(t *testing.T) {
+		const budget = int64(256 << 10)
+		// Key length 80 KiB > budget/4 (64 KiB), yet well within 256 KiB total budget.
+		bigKey := make([]byte, 80<<10)
+		for i := range bigKey {
+			bigKey[i] = 'k'
+		}
+		var totalMem atomic.Int64
+		spiller := newCB1B2GroupBySpiller(1, budget, &totalMem)
+		defer spiller.close()
+		ba := NewByteArena(budget / 4)
+		va := NewValueArena(budget / 8)
+		tbl, err := newArenaGroupTable(1, []compiledAggSpec{{op: AggCountStar}}, NullSemanticsSQL, ba, va, budget, &totalMem)
+		if err != nil {
+			t.Fatalf("newArenaGroupTable: %v", err)
+		}
+		defer func() {
+			tbl.releaseMemory()
+			ba.Release()
+			va.Release()
+		}()
+		keyExprs := []compiledNamedExpr{{fastSlot: 0}}
+		keyScr := make([]Value, 1)
+		rowArena := NewByteArena(budget)
+		defer rowArena.Release()
+		var rb cb1b2RowRollbackScratch
+		row := []Value{StringValue(string(bigKey))}
+		if err := tbl.cb1b2UpdateRowAtomic(row, RowMeta{}, keyExprs, keyScr, rowArena, &rb); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected initial soft cap rejection, got %v", err)
+		}
+		tbl.cb1b2ResetForSpill(true)
+		tbl.byteArena.SetMaxBytes(budget)
+		if err := tbl.cb1b2UpdateRowAtomic(row, RowMeta{}, keyExprs, keyScr, rowArena, &rb); err != nil {
+			t.Fatalf("expected single 80KiB key to succeed after bumping soft cap to %d: %v", budget, err)
+		}
+		if len(tbl.entries) != 1 || len(tbl.entries[0].keys[0].Bytes) != len(bigKey) {
+			t.Fatalf("unexpected group state for single large key")
 		}
 	})
 }

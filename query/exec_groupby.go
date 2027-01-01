@@ -1498,7 +1498,7 @@ func (t *arenaGroupTable) finalizeAggBorrowed(st *aggState) Value {
 		}
 		return Float64Value(st.sumFloat() / float64(st.count))
 	case AggMin, AggMax, AggFirst, AggLast:
-		if !st.hasVal() {
+		if !st.hasVal() || t.aggExtras[st.extraIdx].val.IsNullOrMissing() {
 			return NullValue()
 		}
 		return t.aggExtras[st.extraIdx].val

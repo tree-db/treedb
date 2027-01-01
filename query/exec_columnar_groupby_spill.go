@@ -386,10 +386,6 @@ func (s *cb1b2GroupBySpiller) flushTable(ctx context.Context, tbl *arenaGroupTab
 		}
 	}
 	defer func() {
-		if extra := int64(cap(encScratch)) - reservedBuf; extra > 0 && reservedBuf > 0 {
-			reservedBuf += extra
-			_ = queryspill.TryReserveAtomicMem(s.totalMem, &s.peakMem, extra, 0)
-		}
 		encScratch = nil
 		frameScratch.release()
 		if reservedBuf > 0 {
@@ -410,9 +406,13 @@ func (s *cb1b2GroupBySpiller) flushTable(ctx context.Context, tbl *arenaGroupTab
 		})
 		if newCap := cap(encScratch); newCap > prevCap && int64(newCap) > reservedBuf {
 			delta := int64(newCap) - reservedBuf
-			if queryspill.TryReserveAtomicMem(s.totalMem, &s.peakMem, delta, s.maxMem) {
-				reservedBuf += delta
+			if !queryspill.TryReserveAtomicMem(s.totalMem, &s.peakMem, delta, s.maxMem) {
+				_ = store.DropWriterBuffers()
+				if !queryspill.TryReserveAtomicMem(s.totalMem, &s.peakMem, delta, s.maxMem) {
+					return ErrMemoryLimitExceeded
+				}
 			}
+			reservedBuf += delta
 		}
 		if err != nil {
 			return err
@@ -594,28 +594,37 @@ type cb1b2TopKEntry struct {
 }
 
 type cb1b2SpillEmitter struct {
-	cp          *CompiledPlan
-	ctx         context.Context
-	maxMem      int64
-	totalMem    *atomic.Int64
-	peakMem     *atomic.Int64
-	useSink     bool
-	useTopK     bool
-	keep        int
-	scratch     *ExecutorScratch
-	tupScratch  []Value
-	keyScratch  []Value
-	topK        []cb1b2TopKEntry
-	topKMem     int64
-	allTuples   [][]Value
-	allMem      int64
-	groupsTotal int64
+	cp                *CompiledPlan
+	ctx               context.Context
+	maxMem            int64
+	totalMem          *atomic.Int64
+	peakMem           *atomic.Int64
+	useSink           bool
+	useTopK           bool
+	useUnorderedLimit bool
+	skipOffset        int64
+	keepLimit         int
+	seenPassing       int64
+	keep              int
+	scratch           *ExecutorScratch
+	tupScratch        []Value
+	keyScratch        []Value
+	topK              []cb1b2TopKEntry
+	topKMem           int64
+	allTuples         [][]Value
+	allMem            int64
+	groupsTotal       int64
 }
 
 func newCB1B2SpillEmitter(cp *CompiledPlan, ctx context.Context, maxMem int64, totalMem, peakMem *atomic.Int64) *cb1b2SpillEmitter {
 	useSink := cp.opts.GroupRowSink != nil && len(cp.orderBy) == 0 && cp.plan.Limit == 0 && cp.plan.Offset == 0 && !cp.plan.Distinct
 	useTopK := !useSink && len(cp.orderBy) > 0 && cp.plan.Limit > 0 && !cp.plan.Distinct
-	var keep int
+	useUnorderedLimit := !useSink && !useTopK && !cp.plan.Distinct && cp.plan.Limit > 0
+	var (
+		keep       int
+		skipOffset int64
+		keepLimit  int
+	)
 	if useTopK {
 		off := max(cp.plan.Offset, 0)
 		if cp.plan.Limit <= int(^uint(0)>>1)-off {
@@ -628,18 +637,25 @@ func newCB1B2SpillEmitter(cp *CompiledPlan, ctx context.Context, maxMem int64, t
 			useTopK = false
 		}
 	}
+	if useUnorderedLimit {
+		skipOffset = max(int64(cp.plan.Offset), 0)
+		keepLimit = cp.plan.Limit
+	}
 	return &cb1b2SpillEmitter{
-		cp:         cp,
-		ctx:        ctx,
-		maxMem:     maxMem,
-		totalMem:   totalMem,
-		peakMem:    peakMem,
-		useSink:    useSink,
-		useTopK:    useTopK,
-		keep:       keep,
-		scratch:    AcquireExecutorScratch(maxMem),
-		tupScratch: make([]Value, len(cp.groupKeys)+len(cp.groupAggs)),
-		keyScratch: make([]Value, len(cp.orderBy)),
+		cp:                cp,
+		ctx:               ctx,
+		maxMem:            maxMem,
+		totalMem:          totalMem,
+		peakMem:           peakMem,
+		useSink:           useSink,
+		useTopK:           useTopK,
+		useUnorderedLimit: useUnorderedLimit,
+		skipOffset:        skipOffset,
+		keepLimit:         keepLimit,
+		keep:              keep,
+		scratch:           AcquireExecutorScratch(maxMem),
+		tupScratch:        make([]Value, len(cp.groupKeys)+len(cp.groupAggs)),
+		keyScratch:        make([]Value, len(cp.orderBy)),
 	}
 }
 
@@ -820,6 +836,12 @@ func (e *cb1b2SpillEmitter) emitTable(tbl *arenaGroupTable) error {
 			}
 			continue
 		}
+		if e.useUnorderedLimit {
+			e.seenPassing++
+			if e.seenPassing <= e.skipOffset || len(e.allTuples) >= e.keepLimit {
+				continue
+			}
+		}
 		tup := tbl.materializeEntryOwned(i)
 		b := int64(len(tup)) * valueElemSize
 		for vi := range tup {
@@ -861,6 +883,13 @@ func (e *cb1b2SpillEmitter) finalize(stats *ExecutionStats, peakMem int64) ([]Ro
 			selected[i] = h[i].tuple
 		}
 		return e.cp.emitGroupedRows(e.ctx, selected, stats)
+	}
+	if e.useUnorderedLimit {
+		cpNoLim := *e.cp
+		cpNoLim.havingExpr = nil
+		cpNoLim.plan.Offset = 0
+		cpNoLim.plan.Limit = 0
+		return cpNoLim.finalizeGroupedTuples(e.ctx, e.allTuples, stats)
 	}
 	if e.cp.havingExpr != nil {
 		// Having was already evaluated per row in emitTable; avoid evaluating twice.
@@ -1024,6 +1053,7 @@ func (s *cb1b2GroupBySpiller) reducePartition(
 	})
 	tmp.release()
 	groupsSeen := len(pt.entries)
+	baMax := ba.maxBytes
 	if mergeErr == nil {
 		emitErr := emitter.emitTable(pt)
 		pt.releaseMemory()
@@ -1037,16 +1067,59 @@ func (s *cb1b2GroupBySpiller) reducePartition(
 	if !errors.Is(mergeErr, ErrMemoryLimitExceeded) {
 		return mergeErr
 	}
+	// If the soft initial arena cap rejected even the first group, retry once
+	// with the full maxMem cap (totalMem still enforces maxMem strictly).
+	if groupsSeen == 0 && baMax < s.maxMem {
+		rba := NewByteArena(s.maxMem)
+		rva := cb1b2NewBoundedValueArena(s.maxMem)
+		rtmp := newCB1B2ScratchArenas(s.maxMem, s.totalMem, &s.peakMem)
+		rpt, rErr := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, rba, rva, s.maxMem, s.totalMem)
+		if rErr == nil {
+			rpt.exactIntSumString = cp.opts.ExactIntSumString
+			var rScratch []byte
+			rErr = store.ForEachChunk(ctx, partIdx, &rScratch, func(chunk []byte, _ int) error {
+				return cb1b2ForEachFramedRecord(chunk, func(rec []byte) error {
+					if e := rtmp.resetAndSync(); e != nil {
+						return e
+					}
+					e := rpt.cb1b2MergeSpillRecord(rec, true, false, rtmp.ba, rtmp.va, nil)
+					if se := rtmp.sync(); e == nil {
+						e = se
+					}
+					return e
+				})
+			})
+			rtmp.release()
+			if rErr == nil {
+				emitErr := emitter.emitTable(rpt)
+				rpt.releaseMemory()
+				rba.Release()
+				rva.Release()
+				return emitErr
+			}
+			groupsSeen = len(rpt.entries)
+			rpt.releaseMemory()
+			rba.Release()
+			rva.Release()
+			if !errors.Is(rErr, ErrMemoryLimitExceeded) {
+				return rErr
+			}
+		} else {
+			rtmp.release()
+			rba.Release()
+			rva.Release()
+		}
+	}
 
 	// If the partition overflowed with very few groups and only COUNT(DISTINCT)
 	// slice aggs, the bottleneck is distinct-element cardinality per group —
 	// split distinct tuples by Hash(groupKey, aggIdx, elem).
 	if canDistinctSplit && (groupsSeen <= 16 || depth >= cb1b2MaxKeySplitDepth || len(cp.groupKeys) == 0) {
-		err := s.reducePartitionDistinctSplit(ctx, cp, store, partIdx, depth, emitter)
-		if err == nil || !errors.Is(err, ErrMemoryLimitExceeded) || depth >= cb1b2MaxKeySplitDepth || len(cp.groupKeys) == 0 {
+		emitted, err := s.reducePartitionDistinctSplit(ctx, cp, store, partIdx, depth, emitter)
+		if emitted || err == nil || !errors.Is(err, ErrMemoryLimitExceeded) || depth >= cb1b2MaxKeySplitDepth || len(cp.groupKeys) == 0 {
 			return err
 		}
-		// Scalar table itself overflowed: fall through to key sub-partitioning.
+		// Scalar table itself overflowed before emission: fall through to key sub-partitioning.
 	}
 	if depth >= cb1b2MaxKeySplitDepth || len(cp.groupKeys) == 0 {
 		return ErrMemoryLimitExceeded
@@ -1116,7 +1189,7 @@ func (s *cb1b2GroupBySpiller) reducePartitionDistinctSplit(
 	partIdx int,
 	depth int,
 	emitter *cb1b2SpillEmitter,
-) error {
+) (emitted bool, err error) {
 	s.distinctElemSplits.Add(1)
 	ba := cb1b2NewBoundedByteArena(s.maxMem)
 	va := cb1b2NewBoundedValueArena(s.maxMem)
@@ -1126,7 +1199,7 @@ func (s *cb1b2GroupBySpiller) reducePartitionDistinctSplit(
 		tmp.release()
 		ba.Release()
 		va.Release()
-		return err
+		return false, err
 	}
 	scalarTbl.exactIntSumString = cp.opts.ExactIntSumString
 	defer func() {
@@ -1168,18 +1241,18 @@ func (s *cb1b2GroupBySpiller) reducePartitionDistinctSplit(
 	})
 	tmp.release()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := distinctStore.DropWriterBuffers(); err != nil {
-		return err
+		return false, err
 	}
 	if err := distinctStore.SealForRead(); err != nil {
-		return err
+		return false, err
 	}
 
 	for sp := 0; sp < cb1b2SubSplitParts; sp++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		if !distinctStore.HasSpilled(sp) || distinctStore.PartitionRecCount(sp) == 0 {
 			distinctStore.ReleasePartition(sp)
@@ -1187,11 +1260,11 @@ func (s *cb1b2GroupBySpiller) reducePartitionDistinctSplit(
 		}
 		if err := s.countDistinctSubPart(ctx, cp, distinctStore, sp, depth+1, scalarTbl); err != nil {
 			distinctStore.ReleasePartition(sp)
-			return err
+			return false, err
 		}
 		distinctStore.ReleasePartition(sp)
 	}
-	return emitter.emitTable(scalarTbl)
+	return true, emitter.emitTable(scalarTbl)
 }
 
 func (s *cb1b2GroupBySpiller) countDistinctSubPart(

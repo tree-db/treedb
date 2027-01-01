@@ -2684,7 +2684,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			return cp.execColumnarFallbackWithPriorScan(ctx, stats, scanCount.Load())
 		}
 		if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes {
-			scanCount.Store(0)
 			skipFastPaths = true
 		} else {
 			if stats != nil {
@@ -2936,7 +2935,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		}
 	}
 	errCB1B2RestartSpill := errors.New("cb1b2: restart scan in single-worker spill mode")
-	initialScanCount := scanCount.Load()
 	var (
 		scanStats collections.ColumnarBatchScanStats
 		err       error
@@ -2964,7 +2962,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				}
 			}
 			spiller = newCB1B2GroupBySpiller(1, maxMem, &totalMem)
-			scanCount.Store(initialScanCount)
 			scanOpts.Workers = 1
 			if preFilter != nil {
 				preFilter.release()
@@ -3003,6 +3000,13 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				}
 			} else {
 				tbl.cb1b2ResetForSpill(true)
+				// Allow a single large group key/value up to maxMem if the soft initial
+				// arena chunk cap (maxMem/4 or maxMem/8) rejected row 1.
+				if tbl.byteArena != nil && tbl.byteArena.maxBytes < maxMem {
+					tbl.byteArena.SetMaxBytes(maxMem)
+				} else if tbl.valArena != nil && tbl.valArena.maxBytes < maxMem {
+					tbl.valArena.SetMaxBytes(maxMem)
+				}
 			}
 			if rErr := tbl.cb1b2UpdateRowAtomic(scratch.Tuple, emptyMeta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena, &workerRollback[workerID]); rErr != nil {
 				if errors.Is(rErr, ErrMemoryLimitExceeded) && !forceSpillRowLoop {
@@ -3359,13 +3363,20 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			if curTotal >= spiller.spillTrigger {
 				return spiller.flushAllAndReduce(ctx, cp, workerTbl, workerScr, stats)
 			}
-			// Estimate extra headroom required for merging worker tables (distinct/push
-			// slices and variable-length arena growth can exceed naive bucket reservation).
-			hasSliceAgg := false
+			hasDynamicMergeState := false
 			for i := range cp.groupAggs {
 				if cb1b2AggIsSliceOp(cp.groupAggs[i].op) {
-					hasSliceAgg = true
+					hasDynamicMergeState = true
 					break
+				}
+			}
+			if !hasDynamicMergeState {
+				for i := range items {
+					it := items[i].tbl
+					if it.byteArena.AllocatedBytes() > 0 || len(it.aggExtras) > 0 {
+						hasDynamicMergeState = true
+						break
+					}
 				}
 			}
 			var estExtra int64
@@ -3374,13 +3385,13 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				if len(items[2*p+1].tbl.entries) > len(items[2*p].tbl.entries) {
 					src = items[2*p].tbl
 				}
-				if hasSliceAgg {
+				if hasDynamicMergeState {
 					estExtra += src.memoryUsed()
 				} else {
 					estExtra += src.memoryUsed() / 2
 				}
 			}
-			if curTotal+estExtra >= maxMem {
+			if curTotal+estExtra >= maxMem || (hasDynamicMergeState && curTotal >= maxMem/4) {
 				return spiller.flushAllAndReduce(ctx, cp, workerTbl, workerScr, stats)
 			}
 		}

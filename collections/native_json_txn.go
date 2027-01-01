@@ -2557,7 +2557,7 @@ type nativeJSONLogicalGroup struct {
 	participants              []*backenddb.CommandWALIntent
 	swapPlan                  *nativeCatalogSwapPlan
 	rebase                    *nativeJSONWaveRebasePlan
-	waveRebasedCount          uint32
+	waveRebasedCount          atomic.Uint32
 	lastInspectInc            uint64
 	lastInspectKey            []byte
 	lastInspectEntry          *nativeWaveRebaseEntry
@@ -3130,11 +3130,11 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntent(intent *backenddb.Comman
 func (p *nativeJSONLogicalGroup) StageWaveRebasedIntentInto(intent *backenddb.CommandWALIntent, rebasedDocs []backenddb.NativeWaveRebasedDoc, dst []byte) (backenddb.CommandWALPayloadBackup, bool, []byte, error) {
 	if !p.HasRebasablePoints() || len(rebasedDocs) == 0 || intent == nil {
 		if p != nil {
-			p.waveRebasedCount = 0
+			p.waveRebasedCount.Store(0)
 		}
 		return backenddb.CommandWALPayloadBackup{}, false, dst, nil
 	}
-	p.waveRebasedCount = 0
+	p.waveRebasedCount.Store(0)
 	sc := waveRebaseIntentScratchPool.Get().(*waveRebaseIntentScratch)
 	maxDocsLen := 0
 	defer func() {
@@ -3243,7 +3243,7 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntentInto(intent *backenddb.Co
 		if err != nil {
 			return backenddb.CommandWALPayloadBackup{}, false, payload, err
 		}
-		p.waveRebasedCount = uint32(len(rebasedDocs))
+		p.waveRebasedCount.Store(uint32(len(rebasedDocs)))
 		return backup, true, payload, nil
 	}
 	var memberBuf [nativeMultiPrimaryFastMax]commitlog.CompositeMutationMember
@@ -3322,7 +3322,7 @@ func (p *nativeJSONLogicalGroup) StageWaveRebasedIntentInto(intent *backenddb.Co
 	if err != nil {
 		return backenddb.CommandWALPayloadBackup{}, false, payload, err
 	}
-	p.waveRebasedCount = uint32(len(rebasedDocs))
+	p.waveRebasedCount.Store(uint32(len(rebasedDocs)))
 	return backup, true, payload, nil
 }
 
@@ -4775,8 +4775,10 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	if pooledCompositeWALBuf != nil && err == nil && !result.Uncertain {
 		t.compositeWALPayloadBuf = pooledCompositeWALBuf[:0]
 	}
-	if err == nil && !result.Uncertain && plan.waveRebasedCount > 0 && intent != nil && intent.TrustedPayloadReplaced() {
-		t.committedWaveRebasedCount = plan.waveRebasedCount
+	if err == nil && !result.Uncertain && intent != nil && intent.TrustedPayloadReplaced() {
+		if wb := plan.waveRebasedCount.Load(); wb > 0 {
+			t.committedWaveRebasedCount = wb
+		}
 	}
 	// Sealed intents remain retained in st.sealedIntent past CommitNative and
 	// are released in finishCommitNativePlanSealed strictly after

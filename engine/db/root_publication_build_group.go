@@ -237,36 +237,30 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 			hook()
 		}
 
-		// Acquire writeMu before the coordinator builder token so a caller
-		// blocked on writeMu cannot pin activeBuilders and deadlock online
-		// vacuum's fenced Coordinator.Drain(ctx).
-		db.publishPrepareMu.WaitWhileWriterWaiting()
-		db.writeMu.Lock()
-		var admissionErr error
-		if lease == nil {
-			admissionErr = db.checkWriteAdmissionLocked()
-		} else {
-			db.waitForVacuumCutoverWriteLocked()
-			admissionErr = lease.ValidateDBV1(db)
-			if admissionErr == nil {
-				admissionErr = db.publicationPoisonedError()
+		admission := func() error {
+			if lease == nil {
+				return db.checkWriteAdmissionLocked()
 			}
+			db.waitForVacuumCutoverWriteLocked()
+			if err := lease.ValidateDBV1(db); err != nil {
+				return err
+			}
+			return db.publicationPoisonedError()
 		}
-		if err := admissionErr; err != nil {
-			db.writeMu.Unlock()
-			return nil, err
-		}
-		if db.rootPublication != runtime {
-			db.writeMu.Unlock()
+		// Use non-blocking builder admission under writeMu so we neither hold a
+		// BuilderToken across writeMu.Lock() nor hold writeMu while waiting on
+		// preparation or a growth-limited seal.
+		_, builder, err := db.acquireWriteMuAndRootPublicationBuilderV1(
+			context.Background(), true, admission, runtime,
+		)
+		if errors.Is(err, errRootPublicationRuntimeChanged) {
 			if db.closing.Load() {
 				return nil, ErrClosed
 			}
 			continue
 		}
-		builder, err := coordinator.AcquireBuilder(context.Background())
 		if err != nil {
-			db.writeMu.Unlock()
-			if err == rootpublication.ErrClosed && !db.closing.Load() {
+			if errors.Is(err, rootpublication.ErrClosed) && !db.closing.Load() {
 				db.mu.RLock()
 				displaced := db.rootPublication != nil && db.rootPublication != runtime
 				db.mu.RUnlock()

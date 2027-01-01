@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/valuelog"
@@ -112,6 +113,10 @@ func vacuumPreserveTwigsVerifyModel(t *testing.T, dbInst *DB, want map[string][]
 }
 
 func openBloatedDirtyTwigDB(t *testing.T, bloatIndex bool) (string, Options, *DB, *rewriteWriter, map[string][]byte) {
+	return openBloatedDirtyTwigDBWithDelay(t, bloatIndex, 0)
+}
+
+func openBloatedDirtyTwigDBWithDelay(t *testing.T, bloatIndex bool, fixedDelay time.Duration) (string, Options, *DB, *rewriteWriter, map[string][]byte) {
 	t.Helper()
 	dir := t.TempDir()
 	opts := Options{
@@ -122,6 +127,7 @@ func openBloatedDirtyTwigDB(t *testing.T, bloatIndex bool) (string, Options, *DB
 		IndexInternalCompactChildRefs:  true,
 		LeafPrefixCompression:          true,
 		IndexColumnarLeaves:            true,
+		rootPublicationFixedDelay:      fixedDelay,
 	}
 	d, err := Open(opts)
 	if err != nil {

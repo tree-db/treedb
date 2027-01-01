@@ -5673,23 +5673,17 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	// ordering before the visibility gate so a preceding publisher can finish
 	// capturing its set without seeing tentative files or waiting on us.
 	publishWaitStarted := time.Now()
-	db.writeMu.Lock()
+	_, rootBuilder, err := db.acquireWriteMuAndRootPublicationBuilderV1(ctx, false, nil, nil)
 	publishWait := time.Since(publishWaitStarted)
 	publishStarted := time.Now()
 	if runStats != nil {
 		runStats.PublishWaitNanos = publishWait.Nanoseconds()
 	}
-	// Acquire the builder token before publishPrepareMu.RLock so we never
-	// hold publishPrepareMu across Coordinator.AcquireBuilder waits.
-	var rootBuilder *rootpublication.BuilderToken
-	if runtime := db.rootPublication; runtime != nil {
-		var err error
-		rootBuilder, err = runtime.coordinator.AcquireBuilder(ctx)
-		if err != nil {
-			db.writeMu.Unlock()
-			_, _, cleanupErr := cleanupCreatedSegments(publicRootPublicationErrorV1(err))
-			return 0, 0, cleanupErr
-		}
+	if err != nil {
+		_, _, cleanupErr := cleanupCreatedSegments(publicRootPublicationErrorV1(err))
+		return 0, 0, cleanupErr
+	}
+	if rootBuilder != nil {
 		defer rootBuilder.Release()
 	}
 	// writeMu is already held; use nested read admission so a waiting GC writer

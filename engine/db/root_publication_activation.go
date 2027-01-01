@@ -244,34 +244,78 @@ func (db *DB) acquireRootPublicationBuilderForRuntimeV1() (*rootPublicationRunti
 	return runtime, builder, nil
 }
 
-// acquireCommandWALPublicationBuilderV1 returns with writeMu held and the
-// builder bound to the runtime that is still live under that lock.
-// Acquire writeMu before the coordinator builder token so a caller blocked on
-// writeMu cannot pin activeBuilders and deadlock online vacuum's fenced
-// Coordinator.Drain(ctx).
-func (db *DB) acquireCommandWALPublicationBuilderV1() (*rootpublication.BuilderToken, error) {
+var errRootPublicationRuntimeChanged = errors.New("root publication runtime changed")
+
+// acquireWriteMuAndRootPublicationBuilderV1 acquires writeMu, runs admission,
+// and acquires a root-publication BuilderToken without ever holding:
+//   - a BuilderToken while waiting on writeMu (which deadlocks online vacuum's
+//     fenced Coordinator.Drain), or
+//   - writeMu while waiting for Coordinator builder admission (which deadlocks
+//     if Publish durability callbacks acquire writeMu, e.g. SetLeafPageLog).
+//
+// On nil error, writeMu is held exclusively and builder (possibly nil when
+// root publication is disabled) belongs to the live db.rootPublication.
+// On non-nil error, neither writeMu nor a BuilderToken is held.
+func (db *DB) acquireWriteMuAndRootPublicationBuilderV1(
+	ctx context.Context,
+	waitPrepare bool,
+	admission func() error,
+	expectedRuntime *rootPublicationRuntimeV1,
+) (*rootPublicationRuntimeV1, *rootpublication.BuilderToken, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
-		if hook := db.testCommandWALAfterBuilderAcquireHook; hook != nil {
+		if waitPrepare {
+			db.publishPrepareMu.WaitWhileWriterWaiting()
+		}
+		if hook := db.testBeforeWriteMuLockHook; hook != nil {
 			hook()
 		}
 		db.writeMu.Lock()
-		if err := db.checkWriteAdmissionLocked(); err != nil {
-			db.writeMu.Unlock()
-			return nil, err
+		if admission != nil {
+			if err := admission(); err != nil {
+				db.writeMu.Unlock()
+				return nil, nil, err
+			}
 		}
-		runtime, builder, err := db.acquireRootPublicationBuilderForRuntimeV1()
+		runtime, coordinator := db.loadRootPublicationRuntimeV1()
+		if expectedRuntime != nil && runtime != expectedRuntime {
+			db.writeMu.Unlock()
+			return nil, nil, errRootPublicationRuntimeChanged
+		}
+		if runtime == nil || coordinator == nil {
+			return runtime, nil, nil
+		}
+		builder, waitCh, err := coordinator.TryAcquireBuilder()
 		if err != nil {
 			db.writeMu.Unlock()
-			return nil, err
+			return nil, nil, fmt.Errorf("acquire root-publication builder: %w", publicRootPublicationErrorV1(err))
 		}
-		if db.rootPublication == runtime {
-			return builder, nil
+		if builder != nil {
+			return runtime, builder, nil
 		}
 		db.writeMu.Unlock()
-		if builder != nil {
-			builder.Release()
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-waitCh:
 		}
 	}
+}
+
+// acquireCommandWALPublicationBuilderV1 returns with writeMu held and the
+// builder bound to the runtime that is still live under that lock.
+// Uses acquireWriteMuAndRootPublicationBuilderV1 so it neither holds a
+// BuilderToken across writeMu.Lock() nor holds writeMu across Coordinator waits.
+func (db *DB) acquireCommandWALPublicationBuilderV1() (*rootpublication.BuilderToken, error) {
+	if hook := db.testCommandWALAfterBuilderAcquireHook; hook != nil {
+		hook()
+	}
+	_, builder, err := db.acquireWriteMuAndRootPublicationBuilderV1(
+		context.Background(), false, db.checkWriteAdmissionLocked, nil,
+	)
+	return builder, err
 }
 
 func (runtime *rootPublicationRuntimeV1) cloneVisibleStableResource(selector rootpublication.StableResourceSelector) (*rootpublication.StableResourceSet, error) {

@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -60,8 +61,7 @@ func TestVacuumCoordinatorDrain_NoDeadlockWithWritersWaitingOnWriteMu(t *testing
 	})
 
 	t.Run("drainAllTwigDeltasLocked", func(t *testing.T) {
-		_, _, d, leafLog, _ := openBloatedDirtyTwigDB(t, false)
-		d.rootPublicationFixedDelay = 100 * time.Millisecond
+		_, _, d, leafLog, _ := openBloatedDirtyTwigDBWithDelay(t, false, 100*time.Millisecond)
 		defer func() {
 			if leafLog != nil {
 				d.SetLeafPageLog(nil)
@@ -104,9 +104,9 @@ func assertDrainCompletesWhileCallerWaitsOnWriteMu(t *testing.T, d *DB, runBlock
 	if d.rootPublication == nil || d.rootPublication.coordinator == nil {
 		t.Fatal("missing root publication coordinator")
 	}
-	// Hold writeMu exclusively (simulating vacuumIndexOnlineRebuildV1's fenced
-	// cutover after releasing durablePublishMu) while a concurrent caller
-	// blocks on writeMu.Lock().
+
+	// Mirror vacuumIndexOnlineRebuildV1's fenced cutover: acquire writeMu then
+	// durablePublishMu so pending debt stays pinned until right before Drain.
 	d.writeMu.Lock()
 	writeHeld := true
 	defer func() {
@@ -114,20 +114,48 @@ func assertDrainCompletesWhileCallerWaitsOnWriteMu(t *testing.T, d *DB, runBlock
 			d.writeMu.Unlock()
 		}
 	}()
+	d.durablePublishMu.Lock()
+	durableHeld := true
+	defer func() {
+		if durableHeld {
+			d.durablePublishMu.Unlock()
+		}
+	}()
 
-	entered := make(chan struct{})
+	if stats := d.rootPublication.coordinator.Stats(); stats.PendingCommits == 0 {
+		t.Fatalf("expected pending publication debt before Drain, got %+v", stats)
+	}
+
+	// Synchronize deterministically right at the writeMu.Lock() boundary.
+	atWriteMu := make(chan struct{})
+	var once sync.Once
+	d.testBeforeWriteMuLockHook = func() {
+		once.Do(func() { close(atWriteMu) })
+	}
+	defer func() { d.testBeforeWriteMuLockHook = nil }()
+
 	done := make(chan error, 1)
 	go func() {
-		close(entered)
 		done <- runBlocked()
 	}()
-	<-entered
-	// Give the goroutine time to enter the target path and block on writeMu.
-	time.Sleep(30 * time.Millisecond)
 
-	if got := d.rootPublication.coordinator.Stats().ActiveBuilders; got != 0 {
-		t.Fatalf("caller blocked on writeMu pinned ActiveBuilders=%d, want 0", got)
+	select {
+	case <-atWriteMu:
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller did not reach writeMu.Lock() boundary")
 	}
+
+	stats := d.rootPublication.coordinator.Stats()
+	if stats.ActiveBuilders != 0 {
+		t.Fatalf("caller at writeMu pinned ActiveBuilders=%d, want 0", stats.ActiveBuilders)
+	}
+	if stats.PendingCommits == 0 {
+		t.Fatalf("expected pending publication debt when calling Drain, got %+v", stats)
+	}
+
+	// Release durablePublishMu only (matching vacuum_online.go:1799) and drain.
+	durableHeld = false
+	d.durablePublishMu.Unlock()
 
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer drainCancel()
@@ -145,5 +173,136 @@ func assertDrainCompletesWhileCallerWaitsOnWriteMu(t *testing.T, d *DB, runBlock
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("blocked caller did not complete after writeMu release")
+	}
+}
+
+// TestAcquireWriteMuAndBuilder_ReleasesWriteMuDuringCoordinatorWait verifies
+// that acquireWriteMuAndRootPublicationBuilderV1 releases writeMu while
+// waiting on coordinator builder admission (so Publish/Prepare cannot deadlock
+// against a callback taking writeMu).
+func TestAcquireWriteMuAndBuilder_ReleasesWriteMuDuringCoordinatorWait(t *testing.T) {
+	dir := t.TempDir()
+	enableCommandWALFormat(t, dir)
+	d, err := Open(Options{
+		Dir:                       dir,
+		CommandWAL:                true,
+		DisableBackgroundPrune:    true,
+		rootPublicationFixedDelay: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.Set([]byte("seed"), []byte("1")); err != nil {
+		t.Fatalf("seed Set: %v", err)
+	}
+	targetSeq := d.State().CommitSeq
+
+	// Hold durablePublishMu so Coordinator Prepare stays in c.preparing == true.
+	d.durablePublishMu.Lock()
+	durableHeld := true
+	defer func() {
+		if durableHeld {
+			d.durablePublishMu.Unlock()
+		}
+	}()
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- d.rootPublication.coordinator.WaitThrough(context.Background(), targetSeq)
+	}()
+
+	// Wait until TryAcquireBuilder confirms admission must wait (c.preparing).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tok, waitCh, err := d.rootPublication.coordinator.TryAcquireBuilder()
+		if err != nil {
+			t.Fatalf("TryAcquireBuilder: %v", err)
+		}
+		if tok == nil && waitCh != nil {
+			break
+		}
+		if tok != nil {
+			tok.Release()
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("coordinator did not enter preparing wait state")
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+
+	atWriteMu := make(chan struct{})
+	secondAttempt := make(chan struct{})
+	var mu sync.Mutex
+	attempts := 0
+	d.testBeforeWriteMuLockHook = func() {
+		mu.Lock()
+		attempts++
+		n := attempts
+		mu.Unlock()
+		if n == 1 {
+			close(atWriteMu)
+		} else if n == 2 {
+			close(secondAttempt)
+		}
+	}
+	defer func() { d.testBeforeWriteMuLockHook = nil }()
+
+	acquireDone := make(chan error, 1)
+	go func() {
+		_, builder, err := d.acquireWriteMuAndRootPublicationBuilderV1(
+			context.Background(), true, d.checkWriteAdmissionLocked, nil,
+		)
+		if err != nil {
+			acquireDone <- err
+			return
+		}
+		d.writeMu.Unlock()
+		if builder != nil {
+			builder.Release()
+		}
+		acquireDone <- nil
+	}()
+
+	select {
+	case <-atWriteMu:
+	case <-time.After(2 * time.Second):
+		t.Fatal("acquireWriteMuAndRootPublicationBuilderV1 did not reach writeMu.Lock()")
+	}
+
+	// Prove writeMu is NOT held while waiting on coordinator admission.
+	time.Sleep(10 * time.Millisecond)
+	if !d.writeMu.TryLock() {
+		t.Fatal("acquireWriteMuAndRootPublicationBuilderV1 held writeMu while waiting on coordinator")
+	}
+	d.writeMu.Unlock()
+
+	select {
+	case err := <-acquireDone:
+		t.Fatalf("acquireWriteMuAndRootPublicationBuilderV1 returned early while preparing: %v", err)
+	default:
+	}
+
+	durableHeld = false
+	d.durablePublishMu.Unlock()
+
+	select {
+	case <-secondAttempt:
+	case <-time.After(2 * time.Second):
+		t.Fatal("acquireWriteMuAndRootPublicationBuilderV1 did not retry after waitCh closed")
+	}
+
+	select {
+	case err := <-acquireDone:
+		if err != nil {
+			t.Fatalf("acquireWriteMuAndRootPublicationBuilderV1: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("acquireWriteMuAndRootPublicationBuilderV1 did not finish after Prepare unblocked")
+	}
+
+	if err := <-waitDone; err != nil {
+		t.Fatalf("WaitThrough: %v", err)
 	}
 }

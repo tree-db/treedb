@@ -1082,5 +1082,17 @@ func TestDecorrelate_OuterFilterPushdown_RegionAgg_AndQuerySpillSemiJoin_Q027_Q0
 		}
 	})
 
+	// --- Volatile DISTINCT projections must not be deduplicated into one group key ---
+	t.Run("distinct_volatile_not_lowered", func(t *testing.T) {
+		before := cb1b5SelectDistinctLowerOps.Load()
+		got := cb1b5ReadAllRows(t, db, `SELECT DISTINCT gen_random_uuid() AS a, gen_random_uuid() AS b FROM cb1b5_micro_t`)
+		if len(got) != 1 || len(got[0]) != 2 || got[0][0] == "" || got[0][0] == got[0][1] {
+			t.Fatalf("expected two distinct UUIDs, got %v", got)
+		}
+		if after := cb1b5SelectDistinctLowerOps.Load(); after != before {
+			t.Fatalf("volatile SELECT DISTINCT must not be lowered (before=%d after=%d)", before, after)
+		}
+	})
+
 	cb1b5AssertNoLeakedSpillDirs(t)
 }

@@ -1496,7 +1496,12 @@ func (c *selectCompiler) cb1b5TryLowerDistinctToGroupBy(plan *query.QueryPlan, p
 		return false
 	}
 	for _, item := range c.stmt.Select {
-		if item.Star || cb1b5ASTExprHasJSONTextArrow(item.Expr) {
+		if item.Star || cb1b5ASTExprHasJSONTextArrow(item.Expr) || exprIsVolatileForDecorrelate(item.Expr) {
+			return false
+		}
+	}
+	for _, ob := range c.stmt.OrderBy {
+		if exprIsVolatileForDecorrelate(ob.Expr) {
 			return false
 		}
 	}

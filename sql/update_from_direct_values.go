@@ -156,6 +156,76 @@ func putPooledDirectValuesScratch(sc *directValuesScratch) {
 	directValuesScratchPool.Put(sc)
 }
 
+const maxPooledDirectValuesWorkerCap = 4096
+
+type directValuesWorkerScratch struct {
+	ids  [][]byte
+	docs [][]byte
+	idxs []int
+}
+
+var directValuesWorkerScratchPool = sync.Pool{
+	New: func() any {
+		return &directValuesWorkerScratch{}
+	},
+}
+
+func getDirectValuesWorkerScratch(nPart int) *directValuesWorkerScratch {
+	if nPart < 0 {
+		nPart = 0
+	}
+	if nPart > maxPooledDirectValuesWorkerCap {
+		return &directValuesWorkerScratch{
+			ids:  make([][]byte, 0, nPart),
+			docs: make([][]byte, 0, nPart),
+			idxs: make([]int, 0, nPart),
+		}
+	}
+	ws := directValuesWorkerScratchPool.Get().(*directValuesWorkerScratch)
+	if cap(ws.ids) < nPart {
+		ws.ids = make([][]byte, 0, nPart)
+	} else {
+		ws.ids = ws.ids[:0]
+	}
+	if cap(ws.docs) < nPart {
+		ws.docs = make([][]byte, 0, nPart)
+	} else {
+		ws.docs = ws.docs[:0]
+	}
+	if cap(ws.idxs) < nPart {
+		ws.idxs = make([]int, 0, nPart)
+	} else {
+		ws.idxs = ws.idxs[:0]
+	}
+	return ws
+}
+
+func putDirectValuesWorkerScratch(ws *directValuesWorkerScratch) {
+	if ws == nil {
+		return
+	}
+	if cap(ws.ids) == 0 || cap(ws.ids) > maxPooledDirectValuesWorkerCap {
+		ws.ids = nil
+	} else {
+		clear(ws.ids)
+		ws.ids = ws.ids[:0]
+	}
+	if cap(ws.docs) == 0 || cap(ws.docs) > maxPooledDirectValuesWorkerCap {
+		ws.docs = nil
+	} else {
+		clear(ws.docs)
+		ws.docs = ws.docs[:0]
+	}
+	if cap(ws.idxs) == 0 || cap(ws.idxs) > maxPooledDirectValuesWorkerCap {
+		ws.idxs = nil
+	} else {
+		ws.idxs = ws.idxs[:0]
+	}
+	if ws.ids != nil || ws.docs != nil || ws.idxs != nil {
+		directValuesWorkerScratchPool.Put(ws)
+	}
+}
+
 // tryFastFlatJSONSimpleIntGuard checks a simple signed-int64 guard directly on
 // a raw flat JSON document without constructing a memTable or RowFieldProjector.
 // Returns handled=false on any non-flat, non-integer, or unsupported value so
@@ -823,10 +893,17 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 		partIDs := make([][][]byte, workers)
 		partDocs := make([][][]byte, workers)
 		partIdxs := make([][]int, workers)
+		partHandles := make([]*directValuesWorkerScratch, workers)
 		partRawChunks := make([][]*[]byte, workers)
 		var parRawBytes atomic.Int64
 
 		defer func() {
+			for w := range partHandles {
+				if h := partHandles[w]; h != nil {
+					putDirectValuesWorkerScratch(h)
+					partHandles[w] = nil
+				}
+			}
 			for w := range partRawChunks {
 				if len(partRawChunks[w]) > 0 {
 					releaseDirectValuesRawDocChunks(partRawChunks[w])
@@ -836,9 +913,16 @@ func tryExecDirectValuesIntDeltaRebaseUpdate(
 
 		scanErr := tx.RunSortedBatchRanges(ctx, stmt.Table, candIDs, workers, func(workerID, start, end int, readSub func([]byte, func(int, []byte, []byte, bool) error) error) error {
 			nPart := end - start
-			pIDs := make([][]byte, 0, nPart)
-			pDocs := make([][]byte, 0, nPart)
-			pIdxs := make([]int, 0, nPart)
+			ws := getDirectValuesWorkerScratch(nPart)
+			pIDs := ws.ids
+			pDocs := ws.docs
+			pIdxs := ws.idxs
+			defer func() {
+				ws.ids = pIDs
+				ws.docs = pDocs
+				ws.idxs = pIdxs
+				partHandles[workerID] = ws
+			}()
 			var (
 				pChunks    []*[]byte
 				rawChunk   []byte

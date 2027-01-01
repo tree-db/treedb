@@ -2443,6 +2443,9 @@ func (cp *CompiledPlan) execColumnarPairDistinctSpillWithPriorScan(
 				if emitter.sinkRows > 0 {
 					return nil, true, fmt.Errorf("query: cannot fall back after GroupRowSink delivery (%d rows): %v", emitter.sinkRows, err)
 				}
+				if maxScan > 0 && scanCount.Load() > 0 {
+					return nil, true, fmt.Errorf("query: cannot fall back after scanning %d rows with MaxScanDocs=%d: %v", scanCount.Load(), maxScan, err)
+				}
 				return nil, false, nil
 			}
 			return nil, true, err

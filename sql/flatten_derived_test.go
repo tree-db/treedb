@@ -220,6 +220,9 @@ func TestFlattenDerivedTables_ASTEligibilityAndImmutability(t *testing.T) {
 		{"div_risk_with_both_where", `SELECT r FROM (SELECT 10 / x AS r FROM hits WHERE x <> 0) t WHERE r > 2`},
 		{"outer_where_cast_with_inner_where", `SELECT a FROM (SELECT a, b FROM hits WHERE b > 0) t WHERE CAST(a AS BIGINT) > 0`},
 		{"outer_where_func_with_inner_where", `SELECT a FROM (SELECT a, b FROM hits WHERE b > 0) t WHERE MOD(10, b) > 0`},
+		{"outer_where_fallible_referenced_inner_cast", `SELECT u FROM (SELECT id, CAST(raw AS UUID) AS u FROM hits) d WHERE id = 1`},
+		{"qualified_outer_implicit_label_not_flattened", `SELECT d.a FROM (SELECT a FROM hits) d`},
+		{"fixed_char_cast_in_inner_select", `SELECT x FROM (SELECT CAST(s AS CHAR(3)) AS x FROM hits) d`},
 		{"agg_alias_collision", `SELECT x AS a, SUM(a) FROM (SELECT a, x FROM hits) t GROUP BY x`},
 		{"dropped_fallible_inner_cast", `SELECT x FROM (SELECT x, CAST('not-a-uuid' AS UUID) AS ignored FROM hits) d`},
 		{"dropped_fallible_inner_cmp", `SELECT x FROM (SELECT x, (x = 'bad') AS ignored FROM hits) d`},
@@ -566,6 +569,52 @@ func TestFlattenDerivedTables_AliasSwapShadowingAndOuterWhere(t *testing.T) {
 		t.Fatalf("expected error from dropped fallible UUID cast in inner derived table")
 	}
 
+	// Nested qualified derived projections must preserve normal shortening through CTE/derived boundaries.
+	rows, cols = scanAllRowsForFlattenTest(t, db, `WITH c AS (SELECT d.a FROM (SELECT a FROM sw) d) SELECT a FROM c ORDER BY a`)
+	if !reflect.DeepEqual(cols, []string{"a"}) || len(rows) != 4 {
+		t.Fatalf("nested CTE qualified projection got cols=%v rows=%v", cols, rows)
+	}
+	rows, cols = scanAllRowsForFlattenTest(t, db, `SELECT q.id FROM (SELECT d.id FROM (SELECT id FROM sw) d) q ORDER BY q.id`)
+	if !reflect.DeepEqual(cols, []string{"q.id"}) || len(rows) != 4 {
+		t.Fatalf("nested derived qualified projection got cols=%v rows=%v", cols, rows)
+	}
+
+	// Referenced fallible inner projection must still fail when outer WHERE would filter out bad row.
+	if _, err := db.Exec(`CREATE TABLE sw_uuid (id BIGINT, raw TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sw_uuid VALUES (1, '11111111-1111-1111-1111-111111111111'), (2, 'not-a-uuid')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Query(`SELECT u FROM (SELECT id, CAST(raw AS UUID) AS u FROM sw_uuid) d WHERE id = 1`); err == nil {
+		t.Fatalf("expected error from invalid UUID on filtered row in inner derived projection")
+	}
+
+	// Implicit output label ABS(n) -> "abs" must NOT shadow inner column sort_key AS abs in ORDER BY.
+	if _, err := db.Exec(`CREATE TABLE sw_abs (n BIGINT, sort_key BIGINT, abs BIGINT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sw_abs VALUES (-1, 30, 1), (-2, 10, 2), (-3, 20, 3)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = scanAllRowsForFlattenTest(t, db, `SELECT ABS(n) FROM (SELECT n, sort_key AS abs FROM sw_abs) d ORDER BY abs`)
+	wantAbsOrder := [][]any{{int64(2)}, {int64(3)}, {int64(1)}}
+	if !reflect.DeepEqual(rows, wantAbsOrder) {
+		t.Fatalf("implicit label ORDER BY got=%v want=%v", rows, wantAbsOrder)
+	}
+
+	// Fixed-width CHAR cast inside derived projection must keep materialized padding comparison semantics.
+	if _, err := db.Exec(`CREATE TABLE sw_char (s TEXT) ENGINE = column`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sw_char VALUES ('a')`); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = scanAllRowsForFlattenTest(t, db, `SELECT x = CAST('a' AS CHAR(2)) FROM (SELECT CAST(s AS CHAR(3)) AS x FROM sw_char) d`)
+	if !reflect.DeepEqual(rows, [][]any{{false}}) {
+		t.Fatalf("derived CHAR(3) vs CHAR(2) got=%v want=[[false]]", rows)
+	}
+
 	// Outer WHERE CAST with inner WHERE filtering NULL/bad rows must not error.
 	if _, err := db.Exec(`CREATE TABLE sw_cast (a TEXT, b BIGINT) ENGINE = column`); err != nil {
 		t.Fatal(err)
@@ -850,6 +899,25 @@ func TestCorrelatedExists_Round2Regressions(t *testing.T) {
 	}
 	if !exprReferencesIDOrDoc(cmpIDExpr) {
 		t.Fatalf("expected exprReferencesIDOrDoc to descend into CmpOuterExprs")
+	}
+
+	// 7. Inequality EXISTS on UUID comparison operands must fail closed.
+	if _, err := db.Exec(`CREATE TABLE ex_uu_o (k BIGINT, u UUID)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_uu_o VALUES (1, '550e8400-e29b-41d4-a716-446655440000')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Query(`SELECT o.k FROM ex_uu_o o WHERE EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND o.u <> '550E8400-E29B-41D4-A716-446655440000')`); !errors.Is(err, ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for UUID uppercase literal inequality EXISTS, got %v", err)
+	}
+	if _, err := db.Query(`SELECT o.k FROM ex_uu_o o WHERE EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND o.u <> 'not-a-uuid')`); !errors.Is(err, ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for malformed UUID literal inequality EXISTS, got %v", err)
+	}
+
+	// 8. Volatile outer comparison operand must fail closed.
+	if _, err := db.Query(`SELECT o.k FROM ex_ck_o o WHERE EXISTS (SELECT 1 FROM ex_ck_i i WHERE i.k = o.k AND i.v > o.v + RANDOM())`); !errors.Is(err, ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for volatile outer comparison operand, got %v", err)
 	}
 }
 

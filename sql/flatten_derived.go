@@ -248,23 +248,17 @@ func tryFlattenSingleTableDerivedWithBudget(outer *SelectStmt, budget *flattenCl
 
 	derivedAlias := outer.From.Alias
 
-	// Collect unambiguous outer SELECT output names so bare ORDER BY aliases
-	// (e.g. ORDER BY hits_cnt, scheme) and bare GROUP BY aliases keep their
-	// exact outer-SELECT binding instead of being shadowed by inner columns.
-	outerOutName := make([]string, len(outer.Select))
-	outerNameCount := make(map[string]int, len(outer.Select))
-	for i, item := range outer.Select {
+	// Collect unambiguous explicit outer SELECT aliases for bare ORDER BY
+	// binding (executors register only explicit aliases, not implicit
+	// defaultExprName labels).
+	explicitAliasCount := make(map[string]int, len(outer.Select))
+	for _, item := range outer.Select {
 		if item.Alias != "" {
-			outerOutName[i] = item.Alias
-		} else {
-			outerOutName[i] = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
-		}
-		if outerOutName[i] != "" {
-			outerNameCount[outerOutName[i]]++
+			explicitAliasCount[item.Alias]++
 		}
 	}
-	unambigOuterAlias := func(name string) bool {
-		return name != "" && outerNameCount[name] == 1
+	unambigExplicitOuterAlias := func(name string) bool {
+		return name != "" && explicitAliasCount[name] == 1
 	}
 
 	// Substitute derived-table column references simultaneously (never
@@ -300,7 +294,9 @@ func tryFlattenSingleTableDerivedWithBudget(outer *SelectStmt, budget *flattenCl
 			origName := defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
 			newName := defaultExprName(newExpr, fmt.Sprintf("col%d", i))
 			if newName != origName {
-				if strings.ContainsRune(origName, '.') && (len(outer.GroupBy) > 0 || outer.Having != nil) {
+				// Never synthesize an explicit alias containing '.' (breaks
+				// normalizeDerivedMemTable when nested inside a CTE or outer derived table).
+				if strings.ContainsRune(origName, '.') {
 					restoreBudget()
 					return nil
 				}
@@ -331,7 +327,7 @@ func tryFlattenSingleTableDerivedWithBudget(outer *SelectStmt, budget *flattenCl
 				continue
 			}
 			if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 {
-				if _, inInner := innerMap[id.Parts[0]]; !inInner && unambigOuterAlias(id.Parts[0]) {
+				if _, inInner := innerMap[id.Parts[0]]; !inInner && unambigExplicitOuterAlias(id.Parts[0]) {
 					newGroupBy[i] = ge
 					continue
 				}
@@ -367,7 +363,7 @@ func tryFlattenSingleTableDerivedWithBudget(outer *SelectStmt, budget *flattenCl
 				newOrderBy[i] = ob
 				continue
 			}
-			if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 && unambigOuterAlias(id.Parts[0]) {
+			if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 && unambigExplicitOuterAlias(id.Parts[0]) {
 				newOrderBy[i] = ob
 				continue
 			}
@@ -403,10 +399,10 @@ func tryFlattenSingleTableDerivedWithBudget(outer *SelectStmt, budget *flattenCl
 		}
 	}
 
-	// Do not drop unused inner derived projections that can fail during
-	// compilation or execution (e.g. CAST('not-a-uuid' AS UUID), division, funcs).
+	// Do not move outer WHERE ahead of any fallible inner projection (even if
+	// referenced), and do not drop unused inner projections that can fail.
 	for name, innerExpr := range innerMap {
-		if subst.usedCols[name] {
+		if outer.Where == nil && subst.usedCols[name] {
 			continue
 		}
 		if !flattenExprIsProvablyNonFallible(innerExpr) {
@@ -456,7 +452,7 @@ func tryFlattenSingleTableDerivedWithBudget(outer *SelectStmt, budget *flattenCl
 				return nil
 			}
 			for _, ob := range newOrderBy {
-				if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 && unambigOuterAlias(id.Parts[0]) {
+				if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 && unambigExplicitOuterAlias(id.Parts[0]) {
 					continue
 				}
 				if !checkNoCollision(ob.Expr) {
@@ -516,6 +512,9 @@ func flattenExprCheck(e Expr, allowSubquery bool) bool {
 	case *UnaryExpr:
 		return flattenExprCheck(n.Child, allowSubquery)
 	case *CastExpr:
+		if isFixedCharCastExpr(n) {
+			return false
+		}
 		return flattenExprCheck(n.Expr, allowSubquery)
 	case *InExpr:
 		if !flattenExprCheck(n.Child, allowSubquery) {

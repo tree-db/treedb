@@ -822,6 +822,67 @@ func (ec *extendedExecCtx) buildOuterSemiJoinFilter(
 	return &InExpr{Child: innerKey, List: litList}, false, true
 }
 
+// exprIsDeclaredUUID reports whether e is an explicit CAST(... AS UUID) or a
+// plain column identifier whose declared type on lookup is UUID.
+func exprIsDeclaredUUID(e Expr, lookup func(*IdentExpr) bool) bool {
+	if c, ok := e.(*CastExpr); ok {
+		if norm, err := normalizeCastTargetType(c.TargetType); err == nil && norm == "UUID" {
+			return true
+		}
+		return exprIsDeclaredUUID(c.Expr, lookup)
+	}
+	if id, ok := e.(*IdentExpr); ok && lookup != nil {
+		return lookup(id)
+	}
+	return false
+}
+
+// isStrictInnerUUID reports whether e is explicitly CAST(... AS UUID) or a
+// plain column identifier with declared UUID type on sub's source relation
+// (returning false for non-UUID columns even in complex queries).
+func (ec *extendedExecCtx) isStrictInnerUUID(sub *SelectStmt, e Expr) bool {
+	return exprIsDeclaredUUID(e, func(id *IdentExpr) bool {
+		if sub == nil || ec.mgr == nil || len(id.Parts) == 0 || len(id.Parts) > 2 {
+			return false
+		}
+		if sub.From.Name == "" || sub.From.Subquery != nil || sub.From.TableFunc != nil || sub.Join != nil || len(sub.ExtraJoins) > 0 || sub.Unnest != nil {
+			return false
+		}
+		alias := sub.From.Alias
+		if alias == "" {
+			alias = sub.From.Name
+		}
+		if len(id.Parts) == 2 {
+			q := id.Parts[0]
+			if q != alias && q != sub.From.Name && q != bareTableQualifier(sub.From.Name) {
+				return false
+			}
+		}
+		if cte, isCTE := ec.ctes[sub.From.Name]; isCTE {
+			if slot, _, found := cte.resolveIdent(id); found && slot < len(cte.scalarTypes) {
+				return isUUIDDeclaredType(cte.scalarTypes[slot])
+			}
+			return false
+		}
+		col, err := ec.mgr.OpenCollection(sub.From.Name)
+		if err != nil {
+			return false
+		}
+		meta := col.Meta()
+		colName := id.Parts[len(id.Parts)-1]
+		if schema := meta.Options.RowSchema; schema != nil {
+			if colDef, found := rowSchemaColumnByName(schema, colName); found {
+				return colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+			}
+		} else if dc := meta.Options.DocumentConstraints; dc != nil {
+			if colDef, _, found := docConstraintsColumnByName(dc, colName); found {
+				return colDef.Type == collections.RowColString && isUUIDDeclaredType(colDef.DeclaredType)
+			}
+		}
+		return false
+	})
+}
+
 // buildDecorrelatedExistsCmpExpr evaluates a correlated EXISTS / NOT EXISTS
 // subquery containing at least one equality correlation predicate (k >= 1) and
 // one or more non-equality comparison predicates (>, >=, <, <=, !=).
@@ -862,6 +923,27 @@ func (ec *extendedExecCtx) buildDecorrelatedExistsCmpExpr(
 	for _, ce := range cmpInnerExprs {
 		if containsNonWindowAggregate(ce) || exprContainsWindow(ce) || exprIsVolatileForDecorrelate(ce) {
 			return nil, fmt.Errorf("%w: correlated EXISTS with invalid inner comparison predicate is not supported", ErrUnsupportedSQL)
+		}
+	}
+	for _, oe := range cmpOuterExprs {
+		if exprIsVolatileForDecorrelate(oe) {
+			return nil, fmt.Errorf("%w: correlated EXISTS with volatile outer comparison expression is not supported", ErrUnsupportedSQL)
+		}
+	}
+	outerTblUUIDCol := func(id *IdentExpr) bool {
+		if outerUUIDCol != nil && outerUUIDCol(id) {
+			return true
+		}
+		if outerTbl != nil {
+			if slot, _, found := outerTbl.resolveIdent(id); found && slot < len(outerTbl.scalarTypes) {
+				return isUUIDDeclaredType(outerTbl.scalarTypes[slot])
+			}
+		}
+		return false
+	}
+	for j := range cmpInnerExprs {
+		if ec.isStrictInnerUUID(sub, cmpInnerExprs[j]) || exprIsDeclaredUUID(cmpOuterExprs[j], outerTblUUIDCol) {
+			return nil, fmt.Errorf("%w: correlated EXISTS inequality comparison on UUID operands is not supported", ErrUnsupportedSQL)
 		}
 	}
 

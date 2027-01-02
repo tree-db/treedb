@@ -3517,12 +3517,30 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 		return nil, false, nil
 	}
 
+	var savedBudgetBeforeExists int64
+	if ec.budget != nil {
+		savedBudgetBeforeExists = ec.budget.used
+	}
+	trySpilledCTEFallback := func(origErr error) (*memTable, bool, error) {
+		if isDerived || !errors.Is(origErr, query.ErrMemoryLimitExceeded) || !ec.canUseJoinCTESpill() {
+			return nil, false, origErr
+		}
+		outerDomain.Release()
+		if ec.budget != nil {
+			ec.budget.used = savedBudgetBeforeExists
+		}
+		if res, handled, fbErr := ec.tryExecCTENotExistsSpilled(stmt, nil, true); fbErr != nil || handled {
+			return res, handled, fbErr
+		}
+		return nil, false, origErr
+	}
+
 	innerTbl, innerSpill, err := ec.cb1b5EvalInnerCorrKeysSpillable(targetEx.Query, innerOnly, innerCorrExprs, domainPreds)
 	if err != nil {
 		if errors.Is(err, ErrUnsupportedSQL) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return trySpilledCTEFallback(err)
 	}
 	if innerSpill != nil {
 		defer innerSpill.Close()
@@ -3546,12 +3564,14 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 	if innerSpill != nil {
 		filtered, err = cb1b5SpillExistsSemiJoinFromStore(ec.ctx, outerTbl, outerCorrCEs, innerSpill, k, targetEx.Negated, ec.budget)
 		if err != nil {
-			return nil, false, err
+			innerSpill.Close()
+			innerSpill = nil
+			return trySpilledCTEFallback(err)
 		}
 	} else if needSpill {
 		filtered, err = cb1b5SpillExistsSemiJoin(ec.ctx, outerTbl, outerCorrCEs, innerTbl.rows, k, targetEx.Negated, ec.budget)
 		if err != nil {
-			return nil, false, err
+			return trySpilledCTEFallback(err)
 		}
 	} else {
 		// In-memory semi/anti-join probe using the candidate-pruned inner key set.
@@ -4129,7 +4149,13 @@ func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
 													}
 													outRows := make([][]query.Value, 0, len(outerTbl.rows))
 													keyBuf := make([]query.Value, k)
-													for _, row := range outerTbl.rows {
+													for oi, row := range outerTbl.rows {
+														if oi&4095 == 0 {
+															if cErr := ec.ctx.Err(); cErr != nil {
+																fErr = cErr
+																break
+															}
+														}
 														hasNull := false
 														for j, ce := range outerCorrCEs {
 															v, vErr := ce.eval(row)
@@ -4364,7 +4390,14 @@ func (ec *extendedExecCtx) cb1b5BuildExistsExprFromInnerRows(
 	// columnar scan skips non-matching rows inside query/ before probing KeySet.
 	// Because each prefilter is `(col IS NOT NULL AND col IN (...))` with zero
 	// NULLs in the list, it is strictly 2-valued and logically implied by EXISTS.
-	if allowNativeInRewrite && !negated && k >= 2 {
+	allOuterInfallible := true
+	for _, oe := range outerCorrExprs {
+		if !exprIsInfallibleNoSideEffects(oe) {
+			allOuterInfallible = false
+			break
+		}
+	}
+	if allowNativeInRewrite && !negated && k >= 2 && allOuterInfallible {
 		maxInVals, maxStrBytes := cb1b5OuterDomainInLimits(ec.budget)
 		if maxInVals > 0 {
 			for ci := 0; ci < k; ci++ {

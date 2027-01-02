@@ -702,6 +702,17 @@ func matchRadixExtractIntExpr(
 	if ce == nil || ce.kind != ExprFunc {
 		return radixIntKeySource{}, false
 	}
+	if ce.fn == fnCast && !cb1b11ForceDisable.Load() {
+		inner, minBits, ok := unwrapSafeIntCastExpr(ce)
+		if !ok {
+			return radixIntKeySource{}, false
+		}
+		src, mok := matchRadixExtractIntExpr(inner, nCols, colValid, colTypes)
+		if !mok || !radixExtractFitsSignedBits(src, colTypes[src.colSlot], minBits) {
+			return radixIntKeySource{}, false
+		}
+		return src, true
+	}
 	var (
 		field extractFieldKind
 		arg   *CompiledExpr

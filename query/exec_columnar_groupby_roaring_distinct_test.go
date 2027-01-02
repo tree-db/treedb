@@ -530,8 +530,10 @@ func TestRoaringCountDistinct_Guardrail1Random64BitBailoutAndClickBenchRouting(t
 		}
 	}
 
-	// 1. Multi-COUNT(DISTINCT UserID, SearchPhrase) over random 64-bit UserID
-	// MUST trigger Guardrail-1 bailout (handled=false) and produce 100% exact parity via fallback.
+	// 1. Multi-COUNT(DISTINCT UserID, SearchPhrase) over random 64-bit UserID:
+	// With CB1B-11 (#2568) enabled (default), UserID executes natively via
+	// roaringDistinctColWideInt64 alongside Roaring string unifier with 0 bailouts;
+	// with cb1b11ForceDisable=true, legacy dynamic Roaring triggers Guardrail-1 bailout.
 	multiWidePlan := QueryPlan{
 		GroupBy: &GroupBySpec{
 			Keys: []NamedExpr{{Name: "r", Expr: Field("RegionID")}},
@@ -544,8 +546,13 @@ func TestRoaringCountDistinct_Guardrail1Random64BitBailoutAndClickBenchRouting(t
 		OrderBy: []OrderBySpec{{Field: "r", Desc: false}},
 	}
 	for _, w := range []int{1, 4} {
+		runRoaringABCompare(t, ctx, col, mgr, multiWidePlan, w, 64<<20, true, false)
+	}
+	cb1b11ForceDisable.Store(true)
+	for _, w := range []int{1, 4} {
 		runRoaringABCompare(t, ctx, col, mgr, multiWidePlan, w, 64<<20, false, true)
 	}
+	cb1b11ForceDisable.Store(false)
 
 	// 2. ClickBench Q9 / Q13 / Q22 single-COUNT(DISTINCT UserID) shapes over 64-bit int64
 	// MUST bypass Roaring at compile time (0 roaring hits, 0 bailouts) and route directly

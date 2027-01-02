@@ -536,18 +536,19 @@ type mkKeySpec struct {
 type mkAggKind uint8
 
 const (
-	mkAggCountStar  mkAggKind = iota // 1 word: [count]
-	mkAggCountCol                    // 1 word: [count]
-	mkAggSumInt64                    // 3 words: [count, sumLo, sumHi] (signed 128-bit)
-	mkAggSumFloat64                  // 2 words: [count, float64bits]
-	mkAggAvgInt64                    // 2 words: [count, float64bits]
-	mkAggAvgFloat64                  // 2 words: [count, float64bits]
-	mkAggMinInt64                    // 2 words: [count, minInt64]
-	mkAggMaxInt64                    // 2 words: [count, maxInt64]
-	mkAggMinFloat64                  // 2 words: [count, float64bits]
-	mkAggMaxFloat64                  // 2 words: [count, float64bits]
-	mkAggMinString                   // 0 words in aggWords; stored in strAggs[strAggIdx]
-	mkAggMaxString                   // 0 words in aggWords; stored in strAggs[strAggIdx]
+	mkAggCountStar         mkAggKind = iota // 1 word: [count]
+	mkAggCountCol                           // 1 word: [count]
+	mkAggSumInt64                           // 3 words: [count, sumLo, sumHi] (signed 128-bit)
+	mkAggSumFloat64                         // 2 words: [count, float64bits]
+	mkAggAvgInt64                           // 2 words: [count, float64bits]
+	mkAggAvgFloat64                         // 2 words: [count, float64bits]
+	mkAggMinInt64                           // 2 words: [count, minInt64]
+	mkAggMaxInt64                           // 2 words: [count, maxInt64]
+	mkAggMinFloat64                         // 2 words: [count, float64bits]
+	mkAggMaxFloat64                         // 2 words: [count, float64bits]
+	mkAggMinString                          // 0 words in aggWords; stored in strAggs[strAggIdx]
+	mkAggMaxString                          // 0 words in aggWords; stored in strAggs[strAggIdx]
+	mkAggBitmaskDistinct64                  // 1 word: [uint64 bitmask of (val - arithVal) in 0..63]
 )
 
 type mkAggSpec struct {
@@ -576,6 +577,8 @@ type mkPlan struct {
 	dictRefSlots     []bool // indexed by slot: true for string keys and string MIN/MAX aggs
 	referencedSlots  []int
 	referencedSlotMk []mkValKind // indexed by slot (len == numCols)
+	virtualCols      []cb1b11VColSpec
+	hasVirtualStrKey bool
 }
 
 func mkValKindForSchemaType(vt collections.ColumnStoreValueType) mkValKind {
@@ -1012,6 +1015,73 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 		}
 	}
 
+	var (
+		cb1b11SC       *cb1b11SchemaCtx
+		cb1b11SCInited bool
+		virtualCols    []cb1b11VColSpec
+		vColPhysSeen   []bool
+	)
+	getCB1B11SC := func() (*cb1b11SchemaCtx, bool) {
+		if cb1b11ForceDisable.Load() || cp.opts.NullSemantics != NullSemanticsSQL {
+			return nil, false
+		}
+		if !cb1b11SCInited {
+			cb1b11SCInited = true
+			sc, ok := newCB1B11SchemaCtx(cp)
+			if ok {
+				cb1b11SC = sc
+			}
+		}
+		return cb1b11SC, cb1b11SC != nil
+	}
+	addVirtualCol := func(spec cb1b11VColSpec) (int, bool) {
+		if vColPhysSeen == nil {
+			vColPhysSeen = make([]bool, numCols)
+		} else {
+			clear(vColPhysSeen)
+		}
+		switch spec.kind {
+		case cb1b11VColTrimString:
+			if spec.trimSpec.slot >= 0 && spec.trimSpec.slot < numCols {
+				vColPhysSeen[spec.trimSpec.slot] = true
+			}
+		case cb1b11VColIntExpr:
+			collectCB1B11IntSlots(spec.intExpr, vColPhysSeen)
+		}
+		if spec.filterCond != nil {
+			collectCB1B11CondSlots(spec.filterCond, vColPhysSeen)
+		}
+		for s := 0; s < numCols; s++ {
+			if vColPhysSeen[s] && !recordSlot(s, slotKinds[s]) {
+				return -1, false
+			}
+		}
+		vSlot := numCols + len(virtualCols)
+		virtualCols = append(virtualCols, spec)
+		return vSlot, true
+	}
+	tryCompileVirtualKey := func(ke *CompiledExpr) (mkKeySpec, bool) {
+		sc, ok := getCB1B11SC()
+		if !ok {
+			return mkKeySpec{}, false
+		}
+		if ts, tok := sc.matchTrimExpr(ke); tok {
+			vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts})
+			if !vok {
+				return mkKeySpec{}, false
+			}
+			return mkKeySpec{kind: mkKeyDirectString, valKind: mkValString, slot: vSlot}, true
+		}
+		if ie, iok := sc.compileIntExpr(ke, 0); iok {
+			vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie})
+			if !vok {
+				return mkKeySpec{}, false
+			}
+			return mkKeySpec{kind: mkKeyDirectInt64, valKind: mkValInt64, slot: vSlot}, true
+		}
+		return mkKeySpec{}, false
+	}
+
 	keys := make([]mkKeySpec, len(cp.groupKeys))
 	for i, gk := range cp.groupKeys {
 		ke, ok := resolvePreProj(gk.expr, 0)
@@ -1073,14 +1143,17 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			if ke.fn == fnCase && len(ke.args) >= 2 {
 				nArgs := len(ke.args)
 				branches = make([]mkCaseBranch, 0, nArgs/2)
+				caseOK := true
 				for j := 0; j+1 < nArgs; j += 2 {
 					cond, cok := compileCond(ke.args[j], 0)
 					if !cok {
-						return nil, false
+						caseOK = false
+						break
 					}
 					tv, tk, tok := compileCaseVal(ke.args[j+1])
 					if !tok || !mergeKind(tk) {
-						return nil, false
+						caseOK = false
+						break
 					}
 					var fast []mkFastIntPred
 					if extractFastConj(cond, &fast) && len(fast) > 0 {
@@ -1101,27 +1174,34 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 						branches = append(branches, mkCaseBranch{cond: cond, thenVal: tv})
 					}
 				}
-				if nArgs%2 == 1 {
+				if caseOK && nArgs%2 == 1 {
 					var eok bool
 					elseVal, elseKind, eok = compileCaseVal(ke.args[nArgs-1])
 					if !eok || !mergeKind(elseKind) {
-						return nil, false
+						caseOK = false
 					}
-				} else {
+				} else if caseOK {
 					elseVal = mkCaseVal{kind: mkCaseValNull}
+				}
+				if !caseOK {
+					if vk, vok := tryCompileVirtualKey(ke); vok {
+						keys[i] = vk
+						continue
+					}
+					return nil, false
 				}
 			} else if ke.fn == fnCond && len(ke.args) == 3 {
 				cond, cok := compileCond(ke.args[0], 0)
-				if !cok {
-					return nil, false
-				}
 				tv, tk, tok := compileCaseVal(ke.args[1])
-				if !tok || !mergeKind(tk) {
-					return nil, false
-				}
 				var eok bool
-				elseVal, elseKind, eok = compileCaseVal(ke.args[2])
-				if !eok || !mergeKind(elseKind) {
+				if cok && tok && mergeKind(tk) {
+					elseVal, elseKind, eok = compileCaseVal(ke.args[2])
+				}
+				if !cok || !tok || !eok || !mergeKind(elseKind) {
+					if vk, vok := tryCompileVirtualKey(ke); vok {
+						keys[i] = vk
+						continue
+					}
 					return nil, false
 				}
 				var fast []mkFastIntPred
@@ -1143,6 +1223,10 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 					branches = []mkCaseBranch{{cond: cond, thenVal: tv}}
 				}
 			} else {
+				if vk, vok := tryCompileVirtualKey(ke); vok {
+					keys[i] = vk
+					continue
+				}
 				return nil, false
 			}
 			if commonKind == mkValUnknown {
@@ -1155,6 +1239,10 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 				elseVal:  elseVal,
 			}
 		default:
+			if vk, vok := tryCompileVirtualKey(ke); vok {
+				keys[i] = vk
+				continue
+			}
 			return nil, false
 		}
 	}
@@ -1171,15 +1259,61 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			wordOff++
 		case AggCount:
 			ae, ok := resolvePreProj(a.expr, 0)
-			if !ok || ae == nil || ae.kind != ExprFieldRef || len(ae.subPath) != 0 || ae.slotIdx < 0 || ae.slotIdx >= numCols {
+			if !ok || ae == nil {
 				return nil, false
 			}
-			sk := slotKinds[ae.slotIdx]
-			if !recordSlot(ae.slotIdx, sk) {
+			if ae.kind == ExprFieldRef && len(ae.subPath) == 0 && ae.slotIdx >= 0 && ae.slotIdx < numCols {
+				sk := slotKinds[ae.slotIdx]
+				if !recordSlot(ae.slotIdx, sk) {
+					return nil, false
+				}
+				aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: ae.slotIdx, colKind: sk, wordOff: wordOff, strAggIdx: -1}
+				wordOff++
+				continue
+			}
+			sc, sok := getCB1B11SC()
+			if !sok {
 				return nil, false
 			}
-			aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: ae.slotIdx, colKind: sk, wordOff: wordOff, strAggIdx: -1}
-			wordOff++
+			if target, fCond, hasF, uok := sc.unwrapFilteredDistinct(ae); uok && hasF {
+				if ts, tok := sc.matchStrOperand(target); tok {
+					vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts, filterCond: fCond})
+					if !vok {
+						return nil, false
+					}
+					aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: vSlot, colKind: mkValString, wordOff: wordOff, strAggIdx: -1}
+					wordOff++
+					continue
+				}
+				if ie, iok := sc.compileIntExpr(target, 0); iok {
+					vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie, filterCond: fCond})
+					if !vok {
+						return nil, false
+					}
+					aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: vSlot, colKind: mkValInt64, wordOff: wordOff, strAggIdx: -1}
+					wordOff++
+					continue
+				}
+			}
+			if ts, tok := sc.matchTrimExpr(ae); tok {
+				vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts})
+				if !vok {
+					return nil, false
+				}
+				aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: vSlot, colKind: mkValString, wordOff: wordOff, strAggIdx: -1}
+				wordOff++
+				continue
+			}
+			if ie, iok := sc.compileIntExpr(ae, 0); iok {
+				vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie})
+				if !vok {
+					return nil, false
+				}
+				aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: vSlot, colKind: mkValInt64, wordOff: wordOff, strAggIdx: -1}
+				wordOff++
+				continue
+			}
+			return nil, false
 		case AggSum, AggAvg, AggMin, AggMax:
 			// Resolve PreProject alias if agg references a PreProject slot directly.
 			ae, ok := resolvePreProj(a.expr, 0)
@@ -1187,10 +1321,43 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 				return nil, false
 			}
 			fk, fslot, fconst := classifyAggFastExpr(ae)
+			var sk mkValKind
+			isVirtualSlot := false
 			if fk == aggFastNone || fslot < 0 || fslot >= numCols {
-				return nil, false
+				sc, sok := getCB1B11SC()
+				if !sok {
+					return nil, false
+				}
+				if (a.op == AggMin || a.op == AggMax) && sc != nil {
+					if ts, tok := sc.matchTrimExpr(ae); tok {
+						vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts})
+						if !vok {
+							return nil, false
+						}
+						fk = aggFastField
+						fslot = vSlot
+						sk = mkValString
+						isVirtualSlot = true
+					}
+				}
+				if !isVirtualSlot {
+					ie, iok := sc.compileIntExpr(ae, 0)
+					if !iok {
+						return nil, false
+					}
+					vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie})
+					if !vok {
+						return nil, false
+					}
+					fk = aggFastField
+					fslot = vSlot
+					fconst = 0
+					sk = mkValInt64
+					isVirtualSlot = true
+				}
+			} else {
+				sk = slotKinds[fslot]
 			}
-			sk := slotKinds[fslot]
 			// Arithmetic fast exprs (col +/-/* const) only apply to int64 SUM/AVG under non-Mongo semantics.
 			if fk != aggFastField {
 				if cp.opts.NullSemantics == NullSemanticsMongo || sk != mkValInt64 || (a.op != AggSum && a.op != AggAvg) {
@@ -1198,7 +1365,7 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 				}
 			}
 			if sk == mkValString && (a.op == AggMin || a.op == AggMax) {
-				if !recordSlot(fslot, mkValString) {
+				if !isVirtualSlot && !recordSlot(fslot, mkValString) {
 					return nil, false
 				}
 				k := mkAggMinString
@@ -1220,7 +1387,7 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			if sk != mkValInt64 && sk != mkValFloat64 {
 				return nil, false
 			}
-			if !recordSlot(fslot, sk) {
+			if !isVirtualSlot && !recordSlot(fslot, sk) {
 				return nil, false
 			}
 			spec := mkAggSpec{
@@ -1263,8 +1430,57 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 				wordOff += 2
 			}
 			aggs[i] = spec
+		case AggCountDistinct:
+			sc, sok := getCB1B11SC()
+			if !sok {
+				return nil, false
+			}
+			target, fCond, hasF, uok := sc.unwrapFilteredDistinct(a.expr)
+			if !uok {
+				return nil, false
+			}
+			// Keep plain single-column ExprFieldRef COUNT(DISTINCT) on dedicated
+			// PairHash / DictDistinctPart / Roaring executors unless computed or filtered.
+			isPlainField := !hasF && target.kind == ExprFieldRef && len(target.subPath) == 0
+			if isPlainField {
+				return nil, false
+			}
+			ie, iok := sc.compileIntExpr(target, 0)
+			if !iok {
+				return nil, false
+			}
+			if !ie.allNull {
+				if ie.maxVal < ie.minVal || uint64(ie.maxVal)-uint64(ie.minVal) >= 64 {
+					return nil, false
+				}
+			}
+			vSlot, vok := addVirtualCol(cb1b11VColSpec{
+				kind:       cb1b11VColIntExpr,
+				intExpr:    ie,
+				filterCond: fCond,
+			})
+			if !vok {
+				return nil, false
+			}
+			aggs[i] = mkAggSpec{
+				kind:      mkAggBitmaskDistinct64,
+				slot:      vSlot,
+				colKind:   mkValInt64,
+				wordOff:   wordOff,
+				strAggIdx: -1,
+				arithVal:  ie.minVal,
+			}
+			wordOff++
 		default:
 			return nil, false
+		}
+	}
+
+	if cb1b11SC != nil {
+		for slot := range cb1b11SC.preProjUsed {
+			if preProjReferenced != nil {
+				preProjReferenced[slot] = true
+			}
 		}
 	}
 
@@ -1284,9 +1500,10 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 	}
 
 	hasStrColKey := false
+	hasVirtualStrKey := false
 	numStrKeys := 0
 	strKeyIdx := make([]int, len(keys))
-	dictRefSlots := make([]bool, numCols)
+	dictRefSlots := make([]bool, numCols+len(virtualCols))
 	for i := range keys {
 		if keys[i].valKind == mkValString {
 			strKeyIdx[i] = numStrKeys
@@ -1297,22 +1514,32 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 		switch keys[i].kind {
 		case mkKeyDirectString:
 			hasStrColKey = true
-			dictRefSlots[keys[i].slot] = true
+			if keys[i].slot < numCols {
+				dictRefSlots[keys[i].slot] = true
+			} else {
+				hasVirtualStrKey = true
+			}
 		case mkKeyCase:
 			if keys[i].elseVal.kind == mkCaseValColString {
 				hasStrColKey = true
-				dictRefSlots[keys[i].elseVal.slot] = true
+				if keys[i].elseVal.slot < numCols {
+					dictRefSlots[keys[i].elseVal.slot] = true
+				}
 			}
 			for j := range keys[i].branches {
 				if keys[i].branches[j].thenVal.kind == mkCaseValColString {
 					hasStrColKey = true
-					dictRefSlots[keys[i].branches[j].thenVal.slot] = true
+					if keys[i].branches[j].thenVal.slot < numCols {
+						dictRefSlots[keys[i].branches[j].thenVal.slot] = true
+					}
 				}
 			}
 		}
 	}
 	for i := range strAggs {
-		dictRefSlots[strAggs[i].slot] = true
+		if strAggs[i].slot < numCols {
+			dictRefSlots[strAggs[i].slot] = true
+		}
 	}
 	dictRefBytes := 0
 	if hasStrColKey && numStrKeys > 0 {
@@ -1335,6 +1562,8 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 		dictRefSlots:     dictRefSlots,
 		referencedSlots:  refSlots,
 		referencedSlotMk: refSlotMk,
+		virtualCols:      virtualCols,
+		hasVirtualStrKey: hasVirtualStrKey,
 	}, true
 }
 
@@ -3026,6 +3255,18 @@ func mkExtractRowAggWords(
 				dst[off] = 1
 				dst[off+1] = math.Float64bits(col.Float64s[r])
 			}
+		case mkAggBitmaskDistinct64:
+			col := &cols[a.slot]
+			if columnarRowIsNullOrMissing(col, r) || r >= len(col.Int64s) {
+				dst[off] = 0
+			} else {
+				bit := uint64(col.Int64s[r] - a.arithVal)
+				if bit < 64 {
+					dst[off] = uint64(1) << bit
+				} else {
+					dst[off] = 0
+				}
+			}
 		}
 	}
 }
@@ -3128,6 +3369,14 @@ func mkAccumulateRowAggs(
 				}
 				dst[off]++
 			}
+		case mkAggBitmaskDistinct64:
+			col := &cols[a.slot]
+			if !columnarRowIsNullOrMissing(col, r) && r < len(col.Int64s) {
+				bit := uint64(col.Int64s[r] - a.arithVal)
+				if bit < 64 {
+					dst[off] |= uint64(1) << bit
+				}
+			}
 		}
 	}
 }
@@ -3185,6 +3434,8 @@ func mkMergeAggWords(dst, src []uint64, plan *mkPlan) {
 				dst[off+1] = src[off+1]
 			}
 			dst[off] += src[off]
+		case mkAggBitmaskDistinct64:
+			dst[off] |= src[off]
 		}
 	}
 }
@@ -3562,6 +3813,8 @@ func mkFinalizeAggs(words []uint64, strAggs []mkStrAggSlot, strArena []byte, dic
 		switch a.kind {
 		case mkAggCountStar, mkAggCountCol:
 			dst[i] = Int64Value(int64(words[off]))
+		case mkAggBitmaskDistinct64:
+			dst[i] = Int64Value(int64(bits.OnesCount64(words[off])))
 		case mkAggSumInt64:
 			if words[off] == 0 {
 				if semantics == NullSemanticsMongo {
@@ -7017,6 +7270,7 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 	ws.partLUTs = columnarPartLUTCache{}
 	ws.lazyLike.release()
 	ws.lazyLike.setMemoryBudget(nil, nil, 0)
+	ws.vcols.release(nil)
 	clear(ws.sortedCols)
 	ws.sortedCols = ws.sortedCols[:0]
 	ws.sortedBatch = collections.ProjectedColumnBatch{}
@@ -7141,6 +7395,7 @@ type mkPhase1Worker struct {
 	vecHashes         [mkVecBatch]uint64
 	keyScratch        []byte
 	aggScratch        []uint64
+	vcols             cb1b11VColWorkerState
 }
 
 func (ws *mkPhase1Worker) ensureWordPartSingle(p, k int, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
@@ -7225,9 +7480,12 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		return nil, false, nil
 	}
 
-	// Only run fast path when filter is absent or fully covered by fastFilter.
+	// Run fast path when filter is absent, covered by fastFilter, or splits
+	// into fastFilter + infallible CB1B-11 typed residual conjuncts.
 	zonePreds := cp.extractColumnarZonePredicates()
 	var fastFilter []columnarFastPred
+	var residualExprs []*CompiledExpr
+	var residualConds []*cb1b11CondNode
 	var hasFastFilter bool
 	var useLazyDictLike bool
 	var useAdaptiveReorder bool
@@ -7235,11 +7493,28 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	if cp.filterExpr != nil {
 		fastFilter, hasFastFilter = compileColumnarFastFilter(cp.filterExpr)
 		if !hasFastFilter {
-			return nil, false, nil
+			if cb1b11ForceDisable.Load() || cp.opts.NullSemantics != NullSemanticsSQL {
+				return nil, false, nil
+			}
+			sc, sok := newCB1B11SchemaCtx(cp)
+			if !sok {
+				return nil, false, nil
+			}
+			ff, res := compileColumnarFastFilterSplit(cp.filterExpr)
+			for _, re := range res {
+				cn, cok := sc.compileCond(re, 0)
+				if !cok {
+					return nil, false, nil
+				}
+				residualConds = append(residualConds, cn)
+			}
+			fastFilter = ff
+			residualExprs = res
+			hasFastFilter = len(fastFilter) > 0
 		}
-		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, residualExprs, false)
 		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
-		useLazyDictLike = !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
+		useLazyDictLike = !lazyDictLikeForceDisable.Load() && len(residualConds) == 0 && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
 		useAdaptiveReorder = useLazyDictLike && !adaptiveConjunctReorderDisable.Load()
 		if useLazyDictLike && len(zonePreds) > 0 {
 			// Drop substring ColumnZoneOpLike from zonePreds when lazy 3-state
@@ -7256,6 +7531,14 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
+	// Yield 1-key virtual-column queries already handled by dictEvalPlan (e.g.
+	// ClickBench Q27 untrimmed AVG(LENGTH(URL)) GROUP BY CounterID) so DLEN v1
+	// ProjectedDictLengthsOnly and fusedDictNeqFastPath bypass dictionary I/O.
+	if len(plan.virtualCols) > 0 && len(residualExprs) == 0 {
+		if _, hasDictEval := cp.compileColumnarDictEvalPlan(); hasDictEval {
+			return nil, false, nil
+		}
+	}
 
 	if workers < 1 {
 		workers = 1
@@ -7266,6 +7549,9 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	var filterOnlyCols []bool
 	if hasFastFilter && len(zonePreds) > 0 {
 		nonFilterSlots := make(map[int]bool, len(cp.columnarFields))
+		for _, re := range residualExprs {
+			collectCompiledExprSlots(re, nonFilterSlots)
+		}
 		for _, pp := range cp.preProject {
 			collectCompiledExprSlots(pp.expr, nonFilterSlots)
 		}
@@ -7337,7 +7623,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 	useDictRef := dictReg != nil && wantKeyDictRef
 	useStrAggDictRef := dictReg != nil && wantStrAggDictRef
-	planWordCapable := plan.countStarOnly && useDictRef && len(plan.keys) >= 1 && len(plan.keys) <= mkWordMaxKeys && !mkWordFastForceDisable.Load()
+	planWordCapable := plan.countStarOnly && useDictRef && !plan.hasVirtualStrKey && len(plan.keys) >= 1 && len(plan.keys) <= mkWordMaxKeys && !mkWordFastForceDisable.Load()
 	var keyValKinds []mkValKind
 	var keyIsStr []bool
 	if planWordCapable {
@@ -7374,6 +7660,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				releaseMKWordLocalTable(ws.wordLocal)
 				ws.wordLocal = nil
 			}
+			ws.vcols.release(&curMem)
 			releaseMKPhase1Worker(ws)
 			workerState[wi] = nil
 		}
@@ -7387,7 +7674,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		if ws := workerState[workerID]; ws != nil {
 			return ws, nil
 		}
-		ws := acquireMKPhase1Worker(numParts, len(cp.columnarFields), len(plan.keys), plan.aggStride)
+		ws := acquireMKPhase1Worker(numParts, len(cp.columnarFields)+len(plan.virtualCols), len(plan.keys), plan.aggStride)
 		ws.partLUTs.setMemoryBudget(&curMem, maxMem)
 		ws.lazyLike.setMemoryBudget(&curMem, &peakMem, maxMem)
 		ws.lazyLike.setAdaptiveReorder(useAdaptiveReorder)
@@ -7566,8 +7853,65 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			return nil
 		}
 
+		if len(residualConds) > 0 {
+			if useMatched {
+				w := 0
+				for _, r := range matched {
+					keep := true
+					for _, rc := range residualConds {
+						tri, cerr := ws.vcols.eval.evalCondTriRow(batch, rc, r, maxMem, &curMem, &peakMem)
+						if cerr != nil {
+							return cerr
+						}
+						if tri != 1 {
+							keep = false
+							break
+						}
+					}
+					if keep {
+						matched[w] = r
+						w++
+					}
+				}
+				matched = matched[:w]
+			} else {
+				dst := ws.selRows[:0]
+				for r := 0; r < batch.Rows; r++ {
+					keep := true
+					for _, rc := range residualConds {
+						tri, cerr := ws.vcols.eval.evalCondTriRow(batch, rc, r, maxMem, &curMem, &peakMem)
+						if cerr != nil {
+							return cerr
+						}
+						if tri != 1 {
+							keep = false
+							break
+						}
+					}
+					if keep {
+						dst = append(dst, r)
+					}
+				}
+				matched = dst
+				ws.selRows = matched[:0]
+				useMatched = true
+			}
+			rowCount = len(matched)
+			if rowCount == 0 {
+				return nil
+			}
+		}
+
 		// Prepare per-batch string column descriptors and non-null CASE fast-conj flags.
 		cols := batch.Columns
+		numPhys := len(cp.columnarFields)
+		if len(plan.virtualCols) > 0 {
+			var verr error
+			cols, verr = ws.vcols.prepareBatch(batch, numPhys, plan.virtualCols, useMatched, matched, maxMem, &curMem, &peakMem)
+			if verr != nil {
+				return verr
+			}
+		}
 		strCols := ws.strCols
 		for _, slot := range plan.referencedSlots {
 			if cols[slot].Kind == collections.ProjectedColumnString {
@@ -7581,6 +7925,12 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					}
 				}
 				strCols[slot] = sc
+			}
+		}
+		for vi := range plan.virtualCols {
+			vSlot := numPhys + vi
+			if cols[vSlot].Kind == collections.ProjectedColumnString {
+				strCols[vSlot] = prepareMKBatchStrCol(&cols[vSlot])
 			}
 		}
 		if useStrAggDictRef && !strAggDictRefUsed.Load() {

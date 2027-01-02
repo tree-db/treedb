@@ -1492,6 +1492,104 @@ func TestQ034_DeferredCTE_RowNumberTopK_FusedGroupRowSink(t *testing.T) {
 	if after := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-"); after > beforeDirs {
 		t.Fatalf("q034 end-to-end: leaked spill dirs: before=%d after=%d", beforeDirs, after)
 	}
+
+	// Regression: a sibling CTE between `a` and `r` that shadows `hits_q34` must
+	// decline deferral so `a` keeps its definition-time base-table binding.
+	qShadow := `WITH
+		a AS (SELECT URLRegionID, COUNT(*) AS n FROM hits_q34 GROUP BY URLRegionID),
+		hits_q34 AS (SELECT 999 AS URLRegionID),
+		r AS (SELECT URLRegionID, n, ROW_NUMBER() OVER (ORDER BY n DESC, URLRegionID ASC) AS rn FROM a)
+	SELECT URLRegionID, n, rn FROM r WHERE rn <= 1`
+	wantShadow := cb1b9QueryRowsWithoutDeferredHooks(t, db, qShadow)
+	beforeDeferred = windowAggTopKDeferredCTEs.Load()
+	gotShadow := cb1b4QueryRowsWithOpts(t, mgr, qShadow, query.QueryOptions{MaxMemoryBytes: 512 << 10})
+	if !reflect.DeepEqual(gotShadow, wantShadow) {
+		t.Fatalf("q034 shadow mismatch:\ngot:  %v\nwant: %v", gotShadow, wantShadow)
+	}
+	if d := windowAggTopKDeferredCTEs.Load() - beforeDeferred; d != 0 {
+		t.Fatalf("q034 shadow: expected windowAggTopKDeferredCTEs +0, got +%d", d)
+	}
+}
+
+func TestWindowAggPushdown_PR2572_ReviewFixes(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+
+	cb1b4ExecMust(t, db, `CREATE TABLE rf_hits (k INT NOT NULL, v INT NOT NULL) ENGINE = column`)
+	cb1b4ExecMust(t, db, `INSERT INTO rf_hits (k, v) VALUES (1, 10), (1, 20), (2, 30), (3, 40)`)
+
+	// 1. Qualified CTE name (no explicit alias) stays resolvable during fusion.
+	qQual := `WITH
+		a AS (SELECT k, COUNT(*) AS n FROM rf_hits GROUP BY k),
+		r AS (SELECT a.k AS k, a.n AS n, ROW_NUMBER() OVER (ORDER BY a.n DESC, a.k ASC) AS rn FROM a)
+	SELECT k, n, rn FROM r WHERE rn <= 2 ORDER BY rn ASC`
+	wantQual := cb1b9QueryRowsWithoutDeferredHooks(t, db, qQual)
+	beforeDeferred := windowAggTopKDeferredCTEs.Load()
+	beforeHits := windowAggTopKFusedHits.Load()
+	gotQual := cb1b4QueryRowsWithOpts(t, mgr, qQual, query.QueryOptions{MaxMemoryBytes: 512 << 10})
+	if !reflect.DeepEqual(gotQual, wantQual) {
+		t.Fatalf("qualified CTE name mismatch:\ngot:  %v\nwant: %v", gotQual, wantQual)
+	}
+	if d := windowAggTopKDeferredCTEs.Load() - beforeDeferred; d != 1 {
+		t.Fatalf("qualified CTE name: expected windowAggTopKDeferredCTEs +1, got +%d", d)
+	}
+	if d := windowAggTopKFusedHits.Load() - beforeHits; d <= 0 {
+		t.Fatalf("qualified CTE name: expected windowAggTopKFusedHits increment, got +%d", d)
+	}
+
+	// 2. Do not bypass an earlier streamDeferred CTE when a same-named physical table exists.
+	cb1b4ExecMust(t, db, `CREATE TABLE m (k INT NOT NULL, v INT NOT NULL) ENGINE = column`)
+	cb1b4ExecMust(t, db, `INSERT INTO m (k, v) VALUES (999, 1)`)
+	qStreamShadow := `WITH
+		m AS (SELECT k, COUNT(*) AS c FROM rf_hits GROUP BY k),
+		a AS (SELECT k, SUM(c) AS n FROM m GROUP BY k),
+		r AS (SELECT k, n, ROW_NUMBER() OVER (ORDER BY n DESC, k ASC) AS rn FROM a)
+	SELECT k, n, rn FROM r WHERE rn <= 2 ORDER BY rn ASC`
+	wantStreamShadow := cb1b9QueryRowsWithoutDeferredHooks(t, db, qStreamShadow)
+	beforeDeferred = windowAggTopKDeferredCTEs.Load()
+	gotStreamShadow := cb1b4QueryRowsWithOpts(t, mgr, qStreamShadow, query.QueryOptions{MaxMemoryBytes: 512 << 10})
+	if !reflect.DeepEqual(gotStreamShadow, wantStreamShadow) {
+		t.Fatalf("streamDeferred shadow mismatch:\ngot:  %v\nwant: %v", gotStreamShadow, wantStreamShadow)
+	}
+	if d := windowAggTopKDeferredCTEs.Load() - beforeDeferred; d != 0 {
+		t.Fatalf("streamDeferred shadow: expected windowAggTopKDeferredCTEs +0, got +%d", d)
+	}
+
+	// 3. Do not defer aggregate CTEs with observable side effects (nextval).
+	cb1b4ExecMust(t, db, `CREATE TABLE rf_one (k INT NOT NULL) ENGINE = column`)
+	cb1b4ExecMust(t, db, `INSERT INTO rf_one (k) VALUES (7)`)
+	_ = cb1b4QueryRows(t, db, `SELECT setval('rf_defer_seq', 0)`)
+	qSeq := `WITH
+		a AS (SELECT k, COUNT(*) AS n FROM rf_one WHERE nextval('rf_defer_seq') = 1 GROUP BY k),
+		side AS (SELECT nextval('rf_defer_seq') AS s),
+		r AS (SELECT k, n, ROW_NUMBER() OVER (ORDER BY n DESC, k ASC) AS rn FROM a)
+	SELECT k, n, rn FROM r WHERE rn <= 1`
+	beforeDeferred = windowAggTopKDeferredCTEs.Load()
+	gotSeq := cb1b4QueryRows(t, db, qSeq)
+	if !reflect.DeepEqual(gotSeq, [][]any{{int64(7), int64(1), int64(1)}}) {
+		t.Fatalf("sequence deferral mismatch: got %v, want [[7 1 1]]", gotSeq)
+	}
+	if d := windowAggTopKDeferredCTEs.Load() - beforeDeferred; d != 0 {
+		t.Fatalf("sequence deferral: expected windowAggTopKDeferredCTEs +0, got +%d", d)
+	}
+
+	// 4. Empty join still validates HAVING scalar subqueries (must raise ErrSyntax).
+	cb1b4ExecMust(t, db, `CREATE TABLE rf_empty (k INT NOT NULL) ENGINE = column`)
+	qEmptyHaving := `WITH
+		eb AS (SELECT k FROM rf_empty),
+		h AS (SELECT h.k, COUNT(*) AS n FROM rf_hits h INNER JOIN eb b ON h.k = b.k GROUP BY h.k HAVING (SELECT 1, 2) > 0),
+		r AS (SELECT k, n, ROW_NUMBER() OVER (ORDER BY n DESC, k ASC) AS rn FROM h)
+	SELECT k, n, rn FROM r WHERE rn <= 1`
+	rows, err := db.Query(qEmptyHaving)
+	if err == nil {
+		for rows.Next() {
+		}
+		err = rows.Err()
+		_ = rows.Close()
+	}
+	if !errors.Is(err, ErrSyntax) {
+		t.Fatalf("empty join invalid HAVING subquery: expected ErrSyntax, got %v", err)
+	}
 }
 
 func TestQ041_DeferredCTE_InnerJoinSmallCTE_RankTies_FusedGroupRowSink(t *testing.T) {

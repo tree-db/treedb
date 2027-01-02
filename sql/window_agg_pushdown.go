@@ -1684,14 +1684,9 @@ func (ec *extendedExecCtx) cb1b9EvalNativeGroupByIntoTopK(
 			defer ec.budget.releaseBytes(inCharge)
 		}
 		if emptyJoin {
-			// An ungrouped aggregate (e.g. COUNT(*)) over an empty join still
-			// emits its zero-valued row (unless HAVING rejects it); decline the
-			// empty shortcut so the standard executor preserves SQL semantics.
-			if len(innerStmt.GroupBy) == 0 {
-				return nil, false, nil
-			}
-			outCols := cb1b9ComputeWindowOutCols(winStmt, newMemTable(nil))
-			return newMemTable(outCols), true, nil
+			// Decline the empty-join shortcut so the standard executor runs full
+			// schema/column-count, HAVING subquery, and ungrouped aggregate validation.
+			return nil, false, nil
 		}
 		// Locate the projected join key column index when extraLookup is active.
 		if extraLookup != nil {
@@ -2333,7 +2328,7 @@ func shouldDeferGroupByCTEForWindowTopK(
 			return false, nil
 		}
 	}
-	if !cb1b9InnerShapeEligible(aDef.Query) {
+	if !cb1b9InnerShapeEligible(aDef.Query) || selectHasVolatileSource(aDef.Query) {
 		return false, nil
 	}
 	// Never defer if aDef references itself or any already-deferred CTE.
@@ -2346,6 +2341,11 @@ func shouldDeferGroupByCTEForWindowTopK(
 				return false, nil
 			}
 		}
+	}
+	// Preserve definition-time relation bindings: decline deferral if any later
+	// sibling CTE shares a name with a table or CTE referenced by aDef.Query.
+	if laterCTEShadowsRefs(stmt.With, cteIdx, aDef.Query) {
+		return false, nil
 	}
 	// Verify aDef's base table is a columnar non-BSON collection (and not a CTE).
 	if _, isCTE := ec.ctes[aDef.Query.From.Name]; isCTE {
@@ -2386,6 +2386,9 @@ func shouldDeferGroupByCTEForWindowTopK(
 		cand := stmt.With[i]
 		if cand == nil || cand.Query == nil {
 			continue
+		}
+		if equalFoldASCII(cand.Name, aDef.Name) {
+			return false, nil
 		}
 		refs := countCTERefsInSelect(cand.Query, aDef.Name)
 		if refs == 0 {
@@ -2449,11 +2452,15 @@ func evalDeferredWindowTopKCTE(
 	if cteHint != nil && cteHint.maxRN > 0 {
 		if rnIdx, winExpr, ok := cb1b9MatchSimpleWindowSelect(rDef.Query, cteHint); ok {
 			if !cb1b9ExprHasSubquery(rDef.Query.Where) && !exprHasWindow(rDef.Query.Where) && !containsNonWindowAggregate(rDef.Query.Where) {
+				innerAlias := rDef.Query.From.Alias
+				if innerAlias == "" {
+					innerAlias = rDef.Query.From.Name
+				}
 				mat, handled, err := ec.cb1b9EvalNativeGroupByIntoTopK(
 					aDef.Query,
 					nil,
 					nil,
-					rDef.Query.From.Alias,
+					innerAlias,
 					aDef.Columns,
 					rDef.Query,
 					winExpr,

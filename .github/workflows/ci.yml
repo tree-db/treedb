@@ -53,22 +53,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -87,7 +87,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   guards-and-powerloss-smoke:
     runs-on: ubuntu-latest
@@ -98,22 +98,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -141,7 +141,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   dstlint:
     runs-on: ubuntu-latest
@@ -152,22 +152,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -183,7 +183,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   vet-guards-and-wasm:
     needs: [vet-and-wasm, guards-and-powerloss-smoke, dstlint]
@@ -213,22 +213,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -244,7 +244,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   pure-go-core-cli-storage:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -256,22 +256,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -287,7 +287,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   pure-go-core:
     needs: [pure-go-core-query-sql, pure-go-core-cli-storage]
@@ -313,22 +313,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -344,7 +344,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   lean-proofs-build:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -434,24 +434,24 @@ jobs:
       - uses: actions/setup-go@v5
         if: steps.changes.outputs.run_lean == 'true'
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         if: steps.changes.outputs.run_lean == 'true'
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         if: steps.changes.outputs.run_lean == 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: steps.changes.outputs.run_lean == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -501,7 +501,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   lean-proofs-db-rootpub:
     needs: [lean-proofs-build]
@@ -512,22 +512,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -556,7 +556,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   lean-proofs-kv:
     needs: [lean-proofs-build]
@@ -567,22 +567,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -607,7 +607,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   lean-proofs-powerloss:
     needs: [lean-proofs-build]
@@ -618,22 +618,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -661,7 +661,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   lean-proofs:
     needs: [lean-proofs-build, lean-proofs-db-rootpub, lean-proofs-kv, lean-proofs-powerloss]
@@ -704,22 +704,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -735,7 +735,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   storage-maintenance-db-valuelog:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -745,22 +745,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -777,7 +777,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   storage-maintenance-collections-certify:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -787,22 +787,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -819,7 +819,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
 
   storage-maintenance-and-budgets:
     needs: [storage-maintenance-kv, storage-maintenance-db-valuelog, storage-maintenance-collections-certify]
@@ -849,22 +849,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
       - name: Restore Go build cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-
       - name: Mark Go build cache before build (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
@@ -882,4 +882,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ github.job }}-${{ github.sha }}

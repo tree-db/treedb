@@ -2944,13 +2944,23 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, error) {
-	var usedDictRef atomic.Bool
-	rows, ok, err := cp.tryExecColumnarDictEvalPartitionedMode(ctx, workers, maxMem, maxScan, stats, true, &usedDictRef)
-	if err != nil && errors.Is(err, ErrMemoryLimitExceeded) && usedDictRef.Load() && maxMem > 0 && !radixDictRefForceDisable.Load() {
+	var usedDictRef, sinkInvoked atomic.Bool
+	attemptCP := cp
+	if cp.opts.GroupRowSink != nil {
+		origSink := cp.opts.GroupRowSink
+		cpCopy := *cp
+		cpCopy.opts.GroupRowSink = func(r Row) error {
+			sinkInvoked.Store(true)
+			return origSink(r)
+		}
+		attemptCP = &cpCopy
+	}
+	rows, ok, err := attemptCP.tryExecColumnarDictEvalPartitionedMode(ctx, workers, maxMem, maxScan, stats, true, &usedDictRef)
+	if err != nil && !sinkInvoked.Load() && errors.Is(err, ErrMemoryLimitExceeded) && usedDictRef.Load() && maxMem > 0 && !radixDictRefForceDisable.Load() {
 		// All pinned dictionaries were released by tryExecColumnarDictEvalPartitionedMode's
 		// defer; retry once with dictRef disabled so large Phase-2 result sets that
 		// fit with inline extrema never fail solely due to pinned dictionaries.
-		return cp.tryExecColumnarDictEvalPartitionedMode(ctx, workers, maxMem, maxScan, stats, false, nil)
+		return attemptCP.tryExecColumnarDictEvalPartitionedMode(ctx, workers, maxMem, maxScan, stats, false, nil)
 	}
 	return rows, ok, err
 }

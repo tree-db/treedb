@@ -1713,6 +1713,9 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 		flushed       bool
 	)
 	requestedMaxMem := c.srv.cfg.MaxMemoryBytes
+	if requestedMaxMem <= 0 && c.srv.admission.sharedPoolBytes > 0 {
+		requestedMaxMem = query.DefaultMaxMemoryBytes
+	}
 	if raw, ok := c.session["max_memory_bytes"]; ok && !strings.EqualFold(strings.TrimSpace(raw), "default") {
 		if parsed, pErr := parseSessionMemoryBytes(raw); pErr == nil && parsed > 0 {
 			requestedMaxMem = parsed
@@ -4284,7 +4287,45 @@ func parseSessionMemoryBytes(raw string) (int64, error) {
 	if s == "" {
 		return 0, strconv.ErrSyntax
 	}
-	return strconv.ParseInt(s, 10, 64)
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n, nil
+	}
+	// Match SQL setting syntax with binary/decimal byte suffixes.
+	upper := strings.ToUpper(s)
+	var (
+		numStr string
+		mult   int64
+	)
+	switch {
+	case strings.HasSuffix(upper, "TIB"):
+		numStr, mult = strings.TrimSpace(s[:len(s)-3]), 1<<40
+	case strings.HasSuffix(upper, "GIB"):
+		numStr, mult = strings.TrimSpace(s[:len(s)-3]), 1<<30
+	case strings.HasSuffix(upper, "MIB"):
+		numStr, mult = strings.TrimSpace(s[:len(s)-3]), 1<<20
+	case strings.HasSuffix(upper, "KIB"):
+		numStr, mult = strings.TrimSpace(s[:len(s)-3]), 1<<10
+	case strings.HasSuffix(upper, "TB"):
+		numStr, mult = strings.TrimSpace(s[:len(s)-2]), 1_000_000_000_000
+	case strings.HasSuffix(upper, "GB"):
+		numStr, mult = strings.TrimSpace(s[:len(s)-2]), 1_000_000_000
+	case strings.HasSuffix(upper, "MB"):
+		numStr, mult = strings.TrimSpace(s[:len(s)-2]), 1_000_000
+	case strings.HasSuffix(upper, "KB"):
+		numStr, mult = strings.TrimSpace(s[:len(s)-2]), 1_000
+	case strings.HasSuffix(upper, "B"):
+		numStr, mult = strings.TrimSpace(s[:len(s)-1]), 1
+	default:
+		return 0, strconv.ErrSyntax
+	}
+	n, err := strconv.ParseInt(numStr, 10, 64)
+	if err != nil || n < 0 {
+		return 0, strconv.ErrSyntax
+	}
+	if mult > 1 && n > math.MaxInt64/mult {
+		return 0, strconv.ErrRange
+	}
+	return n * mult, nil
 }
 
 func (c *connHandler) findSessionKey(key string) (actualKey, val string, found bool) {

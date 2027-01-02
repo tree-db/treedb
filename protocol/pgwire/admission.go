@@ -418,19 +418,17 @@ func (g *queryAdmissionGate) tryReserveQueryBudget(baseMaxMem int64) (grant int6
 }
 
 func (g *queryAdmissionGate) releaseQueryBudget(charged int64) {
-	if g == nil {
+	if g == nil || charged <= 0 {
 		return
 	}
 	g.poolMu.Lock()
 	if g.reservedCount > 0 {
 		g.reservedCount--
 	}
-	if charged > 0 {
-		if charged >= g.reservedBytes {
-			g.reservedBytes = 0
-		} else {
-			g.reservedBytes -= charged
-		}
+	if charged >= g.reservedBytes {
+		g.reservedBytes = 0
+	} else {
+		g.reservedBytes -= charged
 	}
 	if g.reservedCount == 0 {
 		g.reservedBytes = 0

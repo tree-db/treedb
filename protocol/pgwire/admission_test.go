@@ -2313,4 +2313,24 @@ func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.
 		cancelWait()
 		t.Fatal("t2 did not wake after t1 released pool")
 	}
+
+	// Zero-charge release must never decrement or clear a live peer's reservation.
+	zPool := newQueryAdmissionGateWithPool(2, 4*GiB)
+	zSrv := &Server{
+		cfg:       Config{MaxMemoryBytes: 0, MaxConcurrentQueries: 2, SharedQueryMemoryPoolBytes: 4 * GiB},
+		admission: zPool,
+	}
+	zc := &connHandler{srv: zSrv, session: map[string]string{"max_memory_bytes": "2 GiB"}}
+	zRel, _, _ := zc.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	if zRel == nil {
+		t.Fatal("expected zRel")
+	}
+	zPool.releaseQueryBudget(0)
+	zPool.poolMu.Lock()
+	zCnt, zBytes := zPool.reservedCount, zPool.reservedBytes
+	zPool.poolMu.Unlock()
+	if zCnt != 1 || zBytes != 2*GiB {
+		t.Fatalf("zero-charge release corrupted peer ledger: count=%d bytes=%d want (1, %d)", zCnt, zBytes, 2*GiB)
+	}
+	zRel()
 }

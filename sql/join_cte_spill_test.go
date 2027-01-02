@@ -1529,19 +1529,187 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 		cb1b6AssertRowsEqual(t, "spilled_join_topk_large_k_heap", got, want)
 	})
 
-	// treedb-autoreview P2: LIMIT 0 referencing a spilled CTE twice must not
-	// materialize and charge every row of the spill under a tight budget.
+	// treedb-autoreview P2 + CodeRabbit P2: LIMIT 0 referencing an already-spilled
+	// CTE twice must not materialize or charge rows of the spill.
 	t.Run("spilled_cte_limit_zero_no_materialize", func(t *testing.T) {
-		q := `WITH d AS (
-				SELECT UserID, RegionID, URL FROM hits GROUP BY UserID, RegionID, URL
+		schema := newMemTable([]string{"k", "v"})
+		st := newJoinSpillStore(2, 2, 64<<10, new(atomic.Int64), new(atomic.Int64), "treedb-limit0-test-*")
+		defer st.Close()
+		w := newJoinSpillPartitionWriter(st, nil, 2, 64<<10)
+		for i := int64(1); i <= 50; i++ {
+			if err := w.WriteRow(int(i%2), []query.Value{query.Int64Value(i), query.StringValue(strings.Repeat("x", 200))}); err != nil {
+				w.Release()
+				t.Fatalf("WriteRow: %v", err)
+			}
+		}
+		if err := w.FlushAll(context.Background()); err != nil {
+			w.Release()
+			t.Fatalf("FlushAll: %v", err)
+		}
+		if err := st.SealForRead(); err != nil {
+			w.Release()
+			t.Fatalf("SealForRead: %v", err)
+		}
+		w.Release()
+		rel := &spilledCTERel{schema: schema, store: st, numParts: 2, partKeySlot: 0, totalRows: 50}
+		defer rel.Close()
+
+		parsed, err := Parse(`SELECT d1.k, d2.v FROM d d1 INNER JOIN d d2 ON d1.k = d2.k LIMIT 0`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		ec := &extendedExecCtx{
+			ctx:         context.Background(),
+			mgr:         mgr,
+			opts:        query.QueryOptions{NullSemantics: query.NullSemanticsSQL, MaxMemoryBytes: 1024},
+			budget:      &memBudget{limit: 1024},
+			ctes:        make(map[string]*memTable),
+			spilledCTEs: map[string]*spilledCTERel{"d": rel},
+		}
+		res, err := ec.evalSelect(parsed.(*SelectStmt), nil)
+		if err != nil {
+			t.Fatalf("LIMIT 0 over already-spilled CTE failed: %v", err)
+		}
+		if len(res.rows) != 0 {
+			t.Fatalf("expected 0 rows for LIMIT 0, got %d", len(res.rows))
+		}
+		if rel.cachedMat != nil || ec.budget.used != 0 {
+			t.Fatalf("expected LIMIT 0 not to materialize or charge spilled CTE: cached=%v used=%d", rel.cachedMat != nil, ec.budget.used)
+		}
+	})
+
+	// treedb-autoreview P1 + CodeRabbit P1: streaming outer GROUP BY planner
+	// must not bypass a spilled CTE shadowing a physical collection of the same name.
+	t.Run("spilled_cte_shadows_physical_table_in_streaming_outer_groupby", func(t *testing.T) {
+		shadowDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = shadowDB.Close() }()
+		var hitsSpilled atomic.Int64
+		prev := testJoinCTESpillHooks.Swap(&joinCTESpillTestHooks{
+			onCTESpill: func(name, _ string, _, _ int64) {
+				if name == "hits" {
+					hitsSpilled.Add(1)
+				}
+			},
+		})
+		defer testJoinCTESpillHooks.Store(prev)
+		q := `WITH hits AS (
+				SELECT UserID, MIN(Age) AS Age, MIN(EventDate) AS d1, MAX(EventDate) AS d2, MIN(EventTime) AS t1, MAX(EventTime) AS t2
+				FROM hits
+				WHERE SearchPhrase <> ''
+				GROUP BY UserID
+			),
+			agg AS (
+				SELECT COUNT(*) AS n
+				FROM (SELECT Age, COUNT(*) AS c FROM hits GROUP BY Age) t
 			)
-			SELECT d1.UserID, d2.RegionID
-			FROM d d1
-			INNER JOIN d d2 ON d1.UserID = d2.UserID
-			LIMIT 0`
+			SELECT n FROM agg`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, shadowDB, q)
+		cb1b6AssertRowsEqual(t, "shadow_streaming_outer_groupby", got, want)
+		if hitsSpilled.Load() == 0 {
+			t.Fatalf("expected CTE hits to spill during streaming outer GROUP BY shadow test")
+		}
+	})
+
+	// CodeRabbit P1: materializeSpilledCTE must cache rows and charge ec.budget
+	// once across repeated references (scalar subqueries / LATERAL) and release on Close.
+	t.Run("materialize_spilled_cte_cached_single_charge", func(t *testing.T) {
+		schema := newMemTable([]string{"k", "v"})
+		st := newJoinSpillStore(2, 2, 64<<10, new(atomic.Int64), new(atomic.Int64), "treedb-matcache-test-*")
+		defer st.Close()
+		w := newJoinSpillPartitionWriter(st, nil, 2, 64<<10)
+		for i := int64(1); i <= 40; i++ {
+			if err := w.WriteRow(int(i%2), []query.Value{query.Int64Value(i), query.StringValue(strings.Repeat("a", 120))}); err != nil {
+				w.Release()
+				t.Fatalf("WriteRow: %v", err)
+			}
+		}
+		if err := w.FlushAll(context.Background()); err != nil {
+			w.Release()
+			t.Fatalf("FlushAll: %v", err)
+		}
+		if err := st.SealForRead(); err != nil {
+			w.Release()
+			t.Fatalf("SealForRead: %v", err)
+		}
+		w.Release()
+		rel := &spilledCTERel{schema: schema, store: st, numParts: 2, partKeySlot: 0, totalRows: 40}
+		ec := &extendedExecCtx{
+			ctx:    context.Background(),
+			budget: &memBudget{limit: 64 << 10},
+		}
+		t1, err := ec.materializeSpilledCTE(rel, "c1", "c")
+		if err != nil {
+			rel.Close()
+			t.Fatalf("first materializeSpilledCTE: %v", err)
+		}
+		usedAfterFirst := ec.budget.used
+		if usedAfterFirst <= 0 || len(t1.rows) != 40 {
+			rel.Close()
+			t.Fatalf("unexpected first load: rows=%d used=%d", len(t1.rows), usedAfterFirst)
+		}
+		for i := 0; i < 10; i++ {
+			ti, err := ec.materializeSpilledCTE(rel, fmt.Sprintf("c%d", i+2), "c")
+			if err != nil {
+				rel.Close()
+				t.Fatalf("repeat materializeSpilledCTE %d: %v", i, err)
+			}
+			if len(ti.rows) != 40 {
+				rel.Close()
+				t.Fatalf("repeat load rows=%d want 40", len(ti.rows))
+			}
+		}
+		if ec.budget.used != usedAfterFirst {
+			rel.Close()
+			t.Fatalf("repeated materializeSpilledCTE double-charged budget: first=%d after10=%d", usedAfterFirst, ec.budget.used)
+		}
+		rel.Close()
+		if ec.budget.used != 0 {
+			t.Fatalf("expected budget.used == 0 after rel.Close(), got %d", ec.budget.used)
+		}
+	})
+
+	// CodeRabbit P1: streaming GROUP BY ORDER BY SELECT alias must not re-evaluate
+	// volatile expressions (e.g. nextval()) during sorting.
+	t.Run("streaming_groupby_order_by_alias_no_reeval_nextval", func(t *testing.T) {
+		q := `WITH c AS (SELECT DISTINCT RegionID AS k FROM hits WHERE RegionID <= 2)
+			SELECT nextval('cb1b6_ord_seq') AS n, COUNT(*) AS cnt
+			FROM hits h
+			INNER JOIN c ON h.RegionID = c.k
+			GROUP BY c.k
+			ORDER BY n
+			LIMIT 1`
+		got := cb1b6QueryRows(t, tightDB, q)
+		if len(got) != 1 || got[0][0] != int64(1) {
+			t.Fatalf("expected nextval() alias n=1 (not re-evaluated during ORDER BY), got %v", got)
+		}
+	})
+
+	// CodeRabbit P1: ROW_NUMBER Top-K join over spilled CTE must JSON-normalize
+	// mixed decoded JSON + non-JSON CASE projections.
+	t.Run("spilled_join_topk_mixed_json_case_projection", func(t *testing.T) {
+		q := `WITH per_u AS (
+				SELECT RegionID, UserID, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY RegionID, UserID
+			),
+			j AS (
+				SELECT k, j FROM cb1b6_json_setop
+			),
+			ranked AS (
+				SELECT p.RegionID, p.UserID,
+				       CASE WHEN p.cnt > 0 THEN j.j ELSE 'fallback' END AS mixed_j,
+				       ROW_NUMBER() OVER (PARTITION BY p.RegionID ORDER BY p.cnt DESC, p.UserID ASC) AS rn
+				FROM per_u p
+				INNER JOIN j ON p.RegionID = j.k
+			)
+			SELECT RegionID, UserID, mixed_j, rn
+			FROM ranked
+			WHERE rn <= 2
+			ORDER BY RegionID, rn`
 		want := cb1b6QueryRows(t, refDB, q)
 		got := cb1b6QueryRows(t, tightDB, q)
-		cb1b6AssertRowsEqual(t, "spilled_cte_limit_zero", got, want)
+		cb1b6AssertRowsEqual(t, "spilled_join_topk_mixed_json", got, want)
 	})
 
 	// treedb-autoreview P1: unqualified _id on a left physical table must

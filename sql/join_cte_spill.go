@@ -351,20 +351,29 @@ func joinSpillCloneRow(row []query.Value) []query.Value {
 // spilledCTERel holds a CTE or intermediate join input backed by a
 // hash-partitioned internal/queryspill.Store.
 type spilledCTERel struct {
-	schema      *memTable // 0-row schema & column metadata
-	store       *queryspill.Store
-	numParts    int
-	partKeySlot int // >= 0 when partitioned on joinSpillHashValue(row[partKeySlot], 0) % numParts; -1 if unpartitioned
-	totalRows   int64
-	owned       bool // true when consumer may eagerly ReleasePartition
-	curMem      atomic.Int64
-	peakMem     atomic.Int64
+	schema          *memTable // 0-row schema & column metadata
+	store           *queryspill.Store
+	numParts        int
+	partKeySlot     int // >= 0 when partitioned on joinSpillHashValue(row[partKeySlot], 0) % numParts; -1 if unpartitioned
+	totalRows       int64
+	owned           bool // true when consumer may eagerly ReleasePartition
+	curMem          atomic.Int64
+	peakMem         atomic.Int64
+	cachedMat       *memTable  // cached full materialization (charged once, released on Close)
+	cachedMatBytes  int64      // bytes charged to cachedMatBudget for cachedMat
+	cachedMatBudget *memBudget // budget owning cachedMatBytes
 }
 
 func (r *spilledCTERel) Close() {
 	if r == nil {
 		return
 	}
+	if r.cachedMatBytes > 0 && r.cachedMatBudget != nil {
+		r.cachedMatBudget.releaseBytes(r.cachedMatBytes)
+		r.cachedMatBytes = 0
+	}
+	r.cachedMat = nil
+	r.cachedMatBudget = nil
 	if r.store != nil {
 		r.store.Close()
 		r.store = nil
@@ -942,20 +951,33 @@ func (ec *extendedExecCtx) materializeSpilledCTE(rel *spilledCTERel, alias, tabl
 	if rel == nil {
 		return nil, nil
 	}
-	tbl := rel.schema.cloneWithAlias(alias, tableName)
+	if rel.cachedMat != nil {
+		return rel.cachedMat.cloneWithAlias(alias, tableName), nil
+	}
+	base := rel.schema.cloneWithAlias("", "")
 	var scratch []byte
+	var loadedBytes int64
 	for p := 0; p < rel.numParts; p++ {
 		if err := rel.forEachPartitionRow(ec.ctx, p, &scratch, func(row []query.Value) error {
-			if err := ec.budget.addValues(row); err != nil {
+			rb := estimateRowBytes(row)
+			if err := ec.budget.addBytes(rb); err != nil {
+				ec.budget.releaseBytes(rb)
 				return err
 			}
-			tbl.rows = append(tbl.rows, row)
+			loadedBytes += rb
+			base.rows = append(base.rows, row)
 			return nil
 		}); err != nil {
+			if loadedBytes > 0 {
+				ec.budget.releaseBytes(loadedBytes)
+			}
 			return nil, err
 		}
 	}
-	return tbl, nil
+	rel.cachedMat = base
+	rel.cachedMatBytes = loadedBytes
+	rel.cachedMatBudget = ec.budget
+	return base.cloneWithAlias(alias, tableName), nil
 }
 
 // --- CTE Co-Partition Hint Discovery ---
@@ -2882,8 +2904,10 @@ func (ec *extendedExecCtx) newStreamingJoinGroupAcc(
 			continue
 		}
 		if origOrderByAlias[i] != "" {
-			if aliased, found := rewrittenSelectAliases[origOrderByAlias[i]]; found {
-				newOrd[i].Expr = aliased
+			if _, found := rewrittenSelectAliases[origOrderByAlias[i]]; found {
+				// Preserve the bare SELECT alias so finalization reuses the
+				// already-projected value instead of re-evaluating volatile
+				// expressions (e.g. nextval()) during ORDER BY.
 				continue
 			}
 		}
@@ -6994,6 +7018,7 @@ func (ec *extendedExecCtx) tryEvalJoinWindowTopKOverSpilledCTE(
 	}
 
 	projCEs := make([]*compiledMemExpr, len(stmt.Select))
+	projMixedJSON := make([]bool, len(stmt.Select))
 	outCols := make([]string, len(stmt.Select))
 	for i, item := range stmt.Select {
 		if item.Alias != "" {
@@ -7004,7 +7029,16 @@ func (ec *extendedExecCtx) tryEvalJoinWindowTopKOverSpilledCTE(
 		if i == rnIdx {
 			continue
 		}
-		ce, cErr := compileMemExpr(item.Expr, joinedSchema, ec.params)
+		var (
+			ce   *compiledMemExpr
+			cErr error
+		)
+		if exprHasMixedJSON(item.Expr, joinedSchema.isDecodedJSONIdent) {
+			projMixedJSON[i] = true
+			ce = compileMixedJSONNormalizedExpr(item.Expr, joinedSchema, ec.params)
+		} else {
+			ce, cErr = compileMemExpr(item.Expr, joinedSchema, ec.params)
+		}
 		if cErr != nil {
 			return nil, nil, false, cErr
 		}
@@ -7023,6 +7057,9 @@ func (ec *extendedExecCtx) tryEvalJoinWindowTopKOverSpilledCTE(
 			continue
 		}
 		copyProjectedExprMetadata(outSchema, joinedSchema, i, stmt.Select[i].Expr, ce)
+		if projMixedJSON[i] {
+			markAsPGArrayCol(&outSchema.asJSONBCols, i)
+		}
 	}
 	if len(colAliases) == 0 {
 		outSchema = normalizeDerivedMemTable(outSchema, stmt)

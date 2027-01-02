@@ -12133,3 +12133,18 @@ func unnestPathIdent(u *UnnestClause) *IdentExpr {
 	}
 	return &IdentExpr{Parts: strings.Split(u.Path, ".")}
 }
+
+func init() {
+	// subquery.go sorts lexicographically after stream_outer_groupby_hook.go,
+	// so wrap tryEvalStreamingOuterGroupByHook here to guarantee the streaming
+	// outer GROUP BY planner never bypasses an active spilled CTE shadowing a
+	// physical collection of the same name.
+	if base := tryEvalStreamingOuterGroupByHook; base != nil {
+		tryEvalStreamingOuterGroupByHook = func(ec *extendedExecCtx, stmt *SelectStmt, outer *outerScope, zeroRowMode bool, rnHint *rowNumberTopKHint) (*memTable, bool, error) {
+			if ec != nil && ec.stmtTreeReferencesSpilledCTE(stmt) {
+				return nil, false, nil
+			}
+			return base(ec, stmt, outer, zeroRowMode, rnHint)
+		}
+	}
+}

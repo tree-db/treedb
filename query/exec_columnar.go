@@ -2658,9 +2658,20 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 	if !compiledExprHasDictRangePred(cp.filterExpr) {
 		if phPlan, ok := cp.compilePairHashCountDistinct(); ok {
-			rows, used, err := cp.execColumnarPairHashCountDistinct(ctx, phPlan, workers, maxMem, maxScan, stats)
+			var phSinkInvoked atomic.Bool
+			phCP := cp
+			if cp.opts.GroupRowSink != nil {
+				origSink := cp.opts.GroupRowSink
+				cpCopy := *cp
+				cpCopy.opts.GroupRowSink = func(r Row) error {
+					phSinkInvoked.Store(true)
+					return origSink(r)
+				}
+				phCP = &cpCopy
+			}
+			rows, used, err := phCP.execColumnarPairHashCountDistinct(ctx, phPlan, workers, maxMem, maxScan, stats)
 			if err != nil {
-				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+				if !phSinkInvoked.Load() && errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 					return cp.execColumnarFallback(ctx, stats)
 				}
 				return nil, err

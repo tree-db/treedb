@@ -240,6 +240,8 @@ func tryEvalStreamingOuterGroupBy(
 		innerSchema = normalizeDerivedMemTable(innerSchema, plan.innerStmt)
 	}
 	innerSchema.databaseName = DatabaseNameFromContext(ec.ctx)
+	innerSchema.catalogCtx = ec.ctx
+	innerSchema.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 
 	// Compile downstream projection CTEs, optional Stage 2, and outer branches
 	// against exact schemas BEFORE running the inner scan.
@@ -883,6 +885,7 @@ func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, param
 		nameTbl := newMemTable(nil)
 		scope := stageSrc.exprTypeScope()
 		var scalarTypes []string
+		var asPGArrayCols []bool
 		for j, item := range st.items {
 			ce, err := compileMemExpr(item.Expr, stageSrc, params)
 			if err != nil {
@@ -898,12 +901,19 @@ func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, param
 			}
 			t := InferExprType(item.Expr, scope)
 			setMemScalarType(&scalarTypes, j, sqlTypeToMemScalarString(t))
+			if exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
+				slot, subPath, ok := stageSrc.resolveIdent(id)
+				return ok && subPath == "" && stageSrc.isPGArray(slot)
+			}) {
+				markAsPGArrayCol(&asPGArrayCols, j)
+			}
 		}
 		next := newMemTable(cols)
 		next.databaseName = cur.databaseName
 		next.catalogCtx = cur.catalogCtx
 		next.sessionLookup = cur.sessionLookup
 		next.scalarTypes = scalarTypes
+		next.asPGArrayCols = asPGArrayCols
 		if len(st.outCol) != len(st.items) && st.stmt != nil {
 			next = normalizeDerivedMemTable(next, st.stmt)
 		}
@@ -1332,13 +1342,23 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 	grpSchema.databaseName = src.databaseName
 	grpSchema.catalogCtx = src.catalogCtx
 	grpSchema.sessionLookup = src.sessionLookup
+	srcIsPGArray := func(id *IdentExpr) bool {
+		slot, subPath, ok := src.resolveIdent(id)
+		return ok && subPath == "" && src.isPGArray(slot)
+	}
 	for i, ge := range out.groupKeyExprs {
 		t := InferExprType(ge, srcScope)
 		setMemScalarType(&grpSchema.scalarTypes, i, sqlTypeToMemScalarString(t))
+		if exprProducesPGArray(ge, srcIsPGArray) {
+			markAsPGArrayCol(&grpSchema.asPGArrayCols, i)
+		}
 	}
 	for i, a := range out.aggs {
 		t := InferExprType(a.fn, srcScope)
 		setMemScalarType(&grpSchema.scalarTypes, len(out.groupKeyExprs)+i, sqlTypeToMemScalarString(t))
+		if exprProducesPGArray(a.fn, srcIsPGArray) {
+			markAsPGArrayCol(&grpSchema.asPGArrayCols, len(out.groupKeyExprs)+i)
+		}
 	}
 	out.grpTblSchema = grpSchema
 
@@ -1351,9 +1371,16 @@ func (s *streamGroupStageSpec) outSchema() *memTable {
 	out.catalogCtx = s.srcSchema.catalogCtx
 	out.sessionLookup = s.srcSchema.sessionLookup
 	scope := s.grpTblSchema.exprTypeScope()
+	grpIsPGArray := func(id *IdentExpr) bool {
+		slot, subPath, ok := s.grpTblSchema.resolveIdent(id)
+		return ok && subPath == "" && s.grpTblSchema.isPGArray(slot)
+	}
 	for i, si := range s.selectItems {
 		t := InferExprType(si.Expr, scope)
 		setMemScalarType(&out.scalarTypes, i, sqlTypeToMemScalarString(t))
+		if exprProducesPGArray(si.Expr, grpIsPGArray) {
+			markAsPGArrayCol(&out.asPGArrayCols, i)
+		}
 	}
 	if !s.hasExplicitCTECols && s.stmt != nil {
 		out = normalizeDerivedMemTable(out, s.stmt)

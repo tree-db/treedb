@@ -1096,9 +1096,12 @@ func (e *pairDistSpillEmitter) finalize(ctx context.Context, stats *ExecutionSta
 		return nil, nil
 	}
 	// Release emitter tuple accounting before finalizeGroupedTuples charges output []Row.
+	// Clear havingExpr on a shallow plan copy because emitGroup already evaluated HAVING.
 	e.mem.release(e.tupleMem)
 	e.tupleMem = 0
-	return e.cp.finalizeGroupedTuples(ctx, e.tuples, stats)
+	cpNoHaving := *e.cp
+	cpNoHaving.havingExpr = nil
+	return cpNoHaving.finalizeGroupedTuples(ctx, e.tuples, stats)
 }
 
 func tupleApproxBytes(vals []Value) int64 {

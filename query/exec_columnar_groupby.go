@@ -1554,9 +1554,10 @@ const (
 )
 
 type distinctSiblingAggSpec struct {
-	aggIdx  int
-	op      AggOp
-	colSlot int // -1 for AggCountStar
+	aggIdx   int
+	op       AggOp
+	colSlot  int // -1 for AggCountStar
+	castMode cb1b14AggCastMode
 }
 
 // typedAggAccum is a pointer-free 40-byte scalar aggregate accumulator
@@ -1746,7 +1747,15 @@ func updateTypedAggsRow(
 				acc.count++
 			}
 		case sibKindFloat64:
-			v := col.Float64s[r]
+			var v float64
+			switch sp.castMode {
+			case cb1b14AggCastIntToFloat64:
+				v = float64(col.Int64s[r])
+			case cb1b14AggCastIntToFloat32:
+				v = float64(float32(col.Int64s[r]))
+			default:
+				v = col.Float64s[r]
+			}
 			switch sp.op {
 			case AggSum, AggAvg:
 				if v == v || sem == NullSemanticsMongo {
@@ -1992,6 +2001,9 @@ func finalizeTypedAggValue(
 			return Float64Value(acc.floatExt())
 		case sibKindString:
 			off, blen := acc.strRange()
+			if blen == 0 {
+				return Value{Kind: KindString}
+			}
 			b := arena[off : off+blen]
 			if borrowed {
 				return StringBytesValue(b)
@@ -2739,6 +2751,10 @@ func decodeMultiKeyValues(raw []byte, dst []Value, keyCount int, borrowed bool) 
 		case 0x02:
 			blen := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
 			pos += 4
+			if blen == 0 {
+				dst[ki] = Value{Kind: KindString}
+				continue
+			}
 			b := raw[pos : pos+blen]
 			pos += blen
 			if borrowed {
@@ -2793,6 +2809,27 @@ func (cp *CompiledPlan) compilePairHashCountDistinct() (pairHashPlan, bool) {
 		keySlots[i] = ke.slotIdx
 	}
 	p := pairHashPlan{keySlots: keySlots, valSlot: -1}
+	var cachedLayout *collections.CachedTypedStorageLayout
+	colTypeAt := func(slot int) (collections.ColumnStoreValueType, bool) {
+		if cp.col == nil || slot < 0 || slot >= len(cp.columnarFields) {
+			return "", false
+		}
+		if cachedLayout == nil {
+			var lerr error
+			cachedLayout, lerr = cp.col.CachedTypedStorageLayout()
+			if lerr != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled {
+				return "", false
+			}
+		}
+		f, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
+		if !ok && slot < len(cp.projectedFields) {
+			f, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+		}
+		if !ok || f.Owner != collections.TypedStorageOwnerColumnPart {
+			return "", false
+		}
+		return f.ValueType, true
+	}
 	for i, a := range cp.groupAggs {
 		switch a.op {
 		case AggCountStar:
@@ -2802,14 +2839,27 @@ func (cp *CompiledPlan) compilePairHashCountDistinct() (pairHashPlan, bool) {
 				colSlot: -1,
 			})
 		case AggCount, AggSum, AggAvg, AggMin, AggMax:
-			if a.expr == nil || a.expr.kind != ExprFieldRef || a.expr.slotIdx < 0 || len(a.expr.subPath) != 0 {
-				return pairHashPlan{}, false
+			if a.expr != nil && a.expr.kind == ExprFieldRef && a.expr.slotIdx >= 0 && len(a.expr.subPath) == 0 {
+				p.siblingAggs = append(p.siblingAggs, distinctSiblingAggSpec{
+					aggIdx:  i,
+					op:      a.op,
+					colSlot: a.expr.slotIdx,
+				})
+				continue
 			}
-			p.siblingAggs = append(p.siblingAggs, distinctSiblingAggSpec{
-				aggIdx:  i,
-				op:      a.op,
-				colSlot: a.expr.slotIdx,
-			})
+			if cSlot, cMode, isFltOut, cok := unwrapCB1B14NumericAggCast(a.expr, len(cp.columnarFields), colTypeAt, cp.opts.NullSemantics); cok {
+				if (cp.opts.MaxScanDocs > 0 || (cp.canStreamGroupRowsNoDistinct() && cMode == cb1b14AggCastIdentity)) && isFltOut && (a.op == AggSum || a.op == AggAvg) {
+					return pairHashPlan{}, false
+				}
+				p.siblingAggs = append(p.siblingAggs, distinctSiblingAggSpec{
+					aggIdx:   i,
+					op:       a.op,
+					colSlot:  cSlot,
+					castMode: cMode,
+				})
+				continue
+			}
+			return pairHashPlan{}, false
 		case AggCountDistinct:
 			if a.expr == nil || a.expr.kind != ExprFieldRef || a.expr.slotIdx < 0 || len(a.expr.subPath) != 0 {
 				return pairHashPlan{}, false
@@ -2915,6 +2965,13 @@ func classifyDistinctBatchSchemaWithValKind(
 		sc := &batch.Columns[sp.colSlot]
 		if sp.op == AggCount {
 			sibKinds[si] = sibKindCountOnly
+			continue
+		}
+		if sp.castMode != cb1b14AggCastIdentity {
+			if sc.Kind != collections.ProjectedColumnInt64 || len(sc.Int64s) != n {
+				return nil, nil, 0, false, false
+			}
+			sibKinds[si] = sibKindFloat64
 			continue
 		}
 		switch sc.Kind {
@@ -3039,7 +3096,11 @@ func validateDistinctBatchSchemaWithValKind(
 				return false
 			}
 		case sibKindFloat64:
-			if sc.Kind != collections.ProjectedColumnFloat64 || len(sc.Float64s) != n {
+			if sp.castMode != cb1b14AggCastIdentity {
+				if sc.Kind != collections.ProjectedColumnInt64 || len(sc.Int64s) != n {
+					return false
+				}
+			} else if sc.Kind != collections.ProjectedColumnFloat64 || len(sc.Float64s) != n {
 				return false
 			}
 		case sibKindString:

@@ -96,6 +96,7 @@ func extractJoinEquiKeyPairs(
 		addPair(li, ri)
 		return pairs
 	}
+	infallibleOn := exprIsInfallibleNoSideEffects(j.OnExpr)
 	for _, c := range splitJoinConjuncts(j.OnExpr, nil) {
 		if !exprIsInfallibleNoSideEffects(c) {
 			break
@@ -110,6 +111,9 @@ func extractJoinEquiKeyPairs(
 			continue
 		}
 		addPair(li, ri)
+		if !infallibleOn && len(pairs) > 0 {
+			break
+		}
 	}
 	return pairs
 }

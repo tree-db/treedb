@@ -3493,13 +3493,14 @@ func isFromJSONColLit(expr Expr) bool {
 	return ok && lit.FromJSONCol && lit.Val.Kind == query.KindString
 }
 
+func quoteDMLJSONString(s string) string {
+	var scratch [64]byte
+	return string(appendRowSchemaJSONString(scratch[:0], s))
+}
+
 func evalDMLExprForDocJSON(ctx context.Context, expr Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {
 	if lit, ok := expr.(*LiteralExpr); ok && lit.FromJSONCol && lit.Val.Kind == query.KindString {
-		quoted, err := json.Marshal(lit.Val.AsString())
-		if err != nil {
-			return query.Value{}, err
-		}
-		return query.StringValue(string(quoted)), nil
+		return query.StringValue(quoteDMLJSONString(lit.Val.AsString())), nil
 	}
 	evalSub := func(sub Expr) (query.Value, error) {
 		return evalDMLExprContext(ctx, sub, params, mgr)
@@ -3510,11 +3511,7 @@ func evalDMLExprForDocJSON(ctx context.Context, expr Expr, params []ParamValue, 
 			return query.Value{}, err
 		}
 		if v.Kind == query.KindString && isDec {
-			quoted, mErr := json.Marshal(v.AsString())
-			if mErr != nil {
-				return query.Value{}, mErr
-			}
-			return query.StringValue(string(quoted)), nil
+			return query.StringValue(quoteDMLJSONString(v.AsString())), nil
 		}
 		return v, nil
 	}
@@ -3523,11 +3520,7 @@ func evalDMLExprForDocJSON(ctx context.Context, expr Expr, params []ParamValue, 
 		return query.Value{}, err
 	}
 	if v.Kind == query.KindString && exprIsJSON(expr, nil) {
-		quoted, mErr := json.Marshal(v.AsString())
-		if mErr != nil {
-			return query.Value{}, mErr
-		}
-		return query.StringValue(string(quoted)), nil
+		return query.StringValue(quoteDMLJSONString(v.AsString())), nil
 	}
 	return v, nil
 }
@@ -9203,9 +9196,7 @@ func evalMultiUpdateOpsWithMetaCore(
 							return nil, lease, err
 						}
 						if v.Kind == query.KindString && isDec {
-							if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
-								v = query.StringValue(string(quoted))
-							}
+							v = query.StringValue(quoteDMLJSONString(v.AsString()))
 						}
 					} else {
 						v, err = compiledExprs[i].eval(row)
@@ -9213,9 +9204,7 @@ func evalMultiUpdateOpsWithMetaCore(
 							return nil, lease, err
 						}
 						if v.Kind == query.KindString && exprIsJSON(evalTarget, idIsJSON) {
-							if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
-								v = query.StringValue(string(quoted))
-							}
+							v = query.StringValue(quoteDMLJSONString(v.AsString()))
 						}
 					}
 				} else {

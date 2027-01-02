@@ -798,8 +798,8 @@ func TestQ007_ColumnarTop1_ZonePreds_PreFilter_AndSpillParity(t *testing.T) {
 		}
 	}
 
-	// Tight 384 KiB budget on q007 firsts Top-1 query (spillTrigger=192 KiB < ~324 KiB
-	// reducer bytes) forces internal/queryspill.Store partition spilling with zero
+	// Tight 384 KiB budget on q007 firsts Top-1 query (spillTrigger=48 KiB < ~57.6 KiB
+	// typed reducer bytes) forces internal/queryspill.Store partition spilling with zero
 	// raw loads and zero leaked spill dirs.
 	rawLoads.Store(0)
 	spilledBytes.Store(0)
@@ -1041,4 +1041,328 @@ func TestWindowTopK_FlushToSpillStoreEvictsIdleEmptyBuffers(t *testing.T) {
 	if totalRecs != smallCount+1 {
 		t.Fatalf("record count mismatch: got %d, want %d", totalRecs, smallCount+1)
 	}
+}
+
+func TestCB1B16_TypedParallelInt64Top1_ParityAndSpill(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+
+	cb1b4ExecMust(t, db, `CREATE TABLE cb1b16_items (
+		part_id BIGINT,
+		ord0 BIGINT,
+		ord1 BIGINT,
+		pay_i BIGINT,
+		pay_f DOUBLE PRECISION,
+		pay_b BOOLEAN,
+		ed TEXT
+	) ENGINE = column`)
+
+	seed := []string{
+		// Partition 0 (must NEVER collide with NULL partition!)
+		`(0, 100, 20, 10, 1.5, true, '2013-07-02')`,
+		`(0, 100, 10, 11, 2.5, false, '2013-07-03')`, // wins ASC on ord1 tie-break
+		`(0, 200, 5, 12, -3.25, true, '2013-07-04')`, // wins DESC on ord0
+		`(0, 1, 1, 999, 9.9, true, '2013-06-30')`,    // filtered out by EventDate
+		// Partition 1 with NULL ord0 / ord1 and NULL payloads
+		`(1, NULL, 50, 21, NULL, NULL, '2013-07-02')`,
+		`(1, 50, NULL, NULL, 4.5, false, '2013-07-03')`,
+		`(1, 50, 10, 23, 5.5, true, '2013-07-04')`,
+		`(1, 80, 1, 24, 6.5, false, '2013-07-05')`,
+		// Partition -5 (negative int64 key)
+		`(-5, -100, -2, -10, -0.5, false, '2013-07-01')`,
+		`(-5, -100, -5, -11, -1.5, true, '2013-07-07')`,
+		`(-5, 0, 0, 0, 0.0, false, '2013-07-08')`, // filtered out
+		// NULL partition (separate from 0!)
+		`(NULL, 30, 2, 101, 7.5, true, '2013-07-02')`,
+		`(NULL, 30, 1, 102, 8.5, false, '2013-07-03')`,
+		`(NULL, NULL, 9, 103, NULL, NULL, '2013-07-04')`,
+	}
+	cb1b4ExecMust(t, db, `INSERT INTO cb1b16_items (part_id, ord0, ord1, pay_i, pay_f, pay_b, ed) VALUES `+strings.Join(seed, ", "))
+
+	runCompare := func(t *testing.T, label, q string, opts query.QueryOptions) {
+		t.Helper()
+		testDisableTypedInt64Top1.Store(true)
+		want := cb1b4QueryRowsWithOpts(t, mgr, q, opts)
+		testDisableTypedInt64Top1.Store(false)
+
+		before := windowTopKTypedInt64Top1Hits.Load()
+		got := cb1b4QueryRowsWithOpts(t, mgr, q, opts)
+		if windowTopKTypedInt64Top1Hits.Load() <= before {
+			t.Fatalf("%s: expected typed parallel int64 Top-1 path to activate", label)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s parity mismatch:\ngot:  %v\nwant: %v", label, got, want)
+		}
+	}
+
+	t.Run("asc_desc_nulls_ordering_and_payload_types", func(t *testing.T) {
+		opts := query.QueryOptions{Workers: 4}
+		cases := []struct {
+			name string
+			q    string
+		}{
+			{
+				name: "two_key_asc_default_nulls_last",
+				q: `SELECT part_id, pay_i, pay_f, pay_b FROM (
+					SELECT part_id, pay_i, pay_f, pay_b,
+						ROW_NUMBER() OVER (PARTITION BY part_id ORDER BY ord0 ASC, ord1 ASC) AS rn
+					FROM cb1b16_items
+					WHERE ed >= '2013-07-01' AND ed <= '2013-07-07'
+				) r WHERE rn = 1 ORDER BY part_id ASC NULLS LAST`,
+			},
+			{
+				name: "two_key_desc_default_nulls_first",
+				q: `SELECT part_id, pay_i, pay_f, pay_b FROM (
+					SELECT part_id, pay_i, pay_f, pay_b,
+						ROW_NUMBER() OVER (PARTITION BY part_id ORDER BY ord0 DESC, ord1 DESC) AS rn
+					FROM cb1b16_items
+					WHERE ed >= '2013-07-01' AND ed <= '2013-07-07'
+				) r WHERE rn = 1 ORDER BY part_id ASC NULLS LAST`,
+			},
+			{
+				name: "two_key_desc_nulls_last_then_asc_nulls_first",
+				q: `SELECT part_id, pay_i, pay_f, pay_b FROM (
+					SELECT part_id, pay_i, pay_f, pay_b,
+						ROW_NUMBER() OVER (PARTITION BY part_id ORDER BY ord0 DESC NULLS LAST, ord1 ASC NULLS FIRST) AS rn
+					FROM cb1b16_items
+					WHERE ed >= '2013-07-01' AND ed <= '2013-07-07'
+				) r WHERE rn = 1 ORDER BY part_id ASC NULLS LAST`,
+			},
+			{
+				name: "one_key_asc_nulls_first_no_where",
+				q: `SELECT part_id, pay_i FROM (
+					SELECT part_id, pay_i,
+						ROW_NUMBER() OVER (PARTITION BY part_id ORDER BY ord0 ASC NULLS FIRST) AS rn
+					FROM cb1b16_items
+				) r WHERE rn = 1 ORDER BY part_id ASC NULLS LAST`,
+			},
+			{
+				name: "where_between_and_is_not_null",
+				q: `SELECT part_id, pay_i FROM (
+					SELECT part_id, pay_i,
+						ROW_NUMBER() OVER (PARTITION BY part_id ORDER BY ord0 ASC, ord1 ASC) AS rn
+					FROM cb1b16_items
+					WHERE ed BETWEEN '2013-07-01' AND '2013-07-07' AND ord0 IS NOT NULL
+				) r WHERE rn = 1 ORDER BY part_id ASC NULLS LAST`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				runCompare(t, tc.name, tc.q, opts)
+			})
+		}
+	})
+
+	t.Run("unsigned_uint64_order_and_partition_keys", func(t *testing.T) {
+		cb1b4ExecMust(t, db, `CREATE TABLE cb1b16_u64 (
+			uk UBIGINT NOT NULL,
+			uo UBIGINT NOT NULL,
+			pv BIGINT NOT NULL
+		) ENGINE = column`)
+		// 18446744073709551610 (> MaxInt64) must sort AFTER 5 under ASC unsigned order.
+		cb1b4ExecMust(t, db, `INSERT INTO cb1b16_u64 (uk, uo, pv) VALUES
+			(18446744073709551610, 18446744073709551610, 99),
+			(18446744073709551610, 5, 42),
+			(1, 18446744073709551600, 77),
+			(1, 10, 11)`)
+		qAsc := `SELECT uk, pv FROM (
+			SELECT uk, pv, ROW_NUMBER() OVER (PARTITION BY uk ORDER BY uo ASC) AS rn
+			FROM cb1b16_u64
+		) r WHERE rn = 1 ORDER BY uk ASC`
+		qDesc := `SELECT uk, pv FROM (
+			SELECT uk, pv, ROW_NUMBER() OVER (PARTITION BY uk ORDER BY uo DESC) AS rn
+			FROM cb1b16_u64
+		) r WHERE rn = 1 ORDER BY uk ASC`
+		runCompare(t, "u64_asc", qAsc, query.QueryOptions{Workers: 2})
+		runCompare(t, "u64_desc", qDesc, query.QueryOptions{Workers: 2})
+	})
+
+	t.Run("parallel_multi_worker_spill_zero_leaks_and_q007_cte_join", func(t *testing.T) {
+		cb1b4ExecMust(t, db, `CREATE TABLE cb1b16_q007_big (
+			UserID BIGINT NOT NULL,
+			EventTime BIGINT NOT NULL,
+			WatchID BIGINT NOT NULL,
+			TraficSourceID INT NOT NULL,
+			EventDate TEXT NOT NULL
+		) ENGINE = column`)
+
+		const numUsers = 2400
+		var vals []string
+		for u := 0; u < numUsers; u++ {
+			vals = append(vals,
+				fmt.Sprintf("(%d, 10, 1, 999, '2013-06-30')", u),
+				fmt.Sprintf("(%d, 1000, %d, %d, '2013-07-02')", u, 500+u, (u%7)+1),
+				fmt.Sprintf("(%d, 1000, %d, %d, '2013-07-04')", u, 100+u, (u%5)+10),
+				fmt.Sprintf("(%d, 2000, %d, %d, '2013-07-06')", u, 50+u, (u%3)+20),
+			)
+			if len(vals) >= 400 {
+				cb1b4ExecMust(t, db, `INSERT INTO cb1b16_q007_big (UserID, EventTime, WatchID, TraficSourceID, EventDate) VALUES `+strings.Join(vals, ", "))
+				vals = vals[:0]
+			}
+		}
+		if len(vals) > 0 {
+			cb1b4ExecMust(t, db, `INSERT INTO cb1b16_q007_big (UserID, EventTime, WatchID, TraficSourceID, EventDate) VALUES `+strings.Join(vals, ", "))
+		}
+
+		var spilledBytes, spilledChunks atomic.Int64
+		spillFn := func(b, c int64) {
+			spilledBytes.Add(b)
+			spilledChunks.Add(c)
+		}
+		prevSpill := testCB1B4TopKSpillHook.Swap(&spillFn)
+		t.Cleanup(func() { testCB1B4TopKSpillHook.Store(prevSpill) })
+
+		beforeDirs, _ := filepath.Glob(filepath.Join(os.TempDir(), "treedb-win-topk-*"))
+		rawLoads := cb1b4TrackRawLoads(t)
+
+		qTop1 := `SELECT UserID, TraficSourceID FROM (
+			SELECT UserID, TraficSourceID,
+				ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY EventTime ASC, WatchID ASC) AS rn
+			FROM cb1b16_q007_big
+			WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+		) r WHERE r.rn = 1 ORDER BY UserID ASC`
+
+		testDisableTypedInt64Top1.Store(true)
+		wantTop1 := cb1b4QueryRowsWithOpts(t, mgr, qTop1, query.QueryOptions{Workers: 1})
+		testDisableTypedInt64Top1.Store(false)
+
+		rawLoads.Store(0)
+		spilledBytes.Store(0)
+		spilledChunks.Store(0)
+		beforeTyped := windowTopKTypedInt64Top1Hits.Load()
+		// 1.5 MiB with 4 workers -> spillTrigger=192 KiB < ~230 KiB (2400*96 B),
+		// exercising concurrent multi-worker queryspill flushes under -race while
+		// leaving room for the 2400 boxed inner + outer ORDER BY rows.
+		gotTop1 := cb1b4QueryRowsWithOpts(t, mgr, qTop1, query.QueryOptions{MaxMemoryBytes: 1536 << 10, Workers: 4})
+		if windowTopKTypedInt64Top1Hits.Load() <= beforeTyped {
+			t.Fatalf("expected typed parallel Top-1 activation on spill test")
+		}
+		if rawLoads.Load() != 0 {
+			t.Fatalf("expected 0 raw loads, got %d", rawLoads.Load())
+		}
+		if spilledBytes.Load() <= 0 || spilledChunks.Load() <= 0 {
+			t.Fatalf("expected queryspill activity under 192 KiB / 4 workers, got bytes=%d chunks=%d", spilledBytes.Load(), spilledChunks.Load())
+		}
+		if !reflect.DeepEqual(gotTop1, wantTop1) {
+			t.Fatalf("spilled parallel Top-1 parity mismatch: got %d rows, want %d rows", len(gotTop1), len(wantTop1))
+		}
+
+		// Exact q007 CTE+JOIN feeding spillRowCollector / ec.spilledCTEs under 384 KiB.
+		q007Full := `WITH
+			firsts AS (
+				SELECT UserID, TraficSourceID,
+					ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY EventTime ASC, WatchID ASC) AS rn
+				FROM cb1b16_q007_big
+				WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+			),
+			utot AS (
+				SELECT UserID, COUNT(*) AS cnt
+				FROM cb1b16_q007_big
+				WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+				GROUP BY UserID
+			)
+		SELECT f.TraficSourceID AS first_source, COUNT(*) AS users, AVG(u.cnt) AS avg_hits
+		FROM firsts f
+		JOIN utot u ON f.UserID = u.UserID
+		WHERE f.rn = 1
+		GROUP BY f.TraficSourceID
+		ORDER BY users DESC, first_source ASC`
+		runCompare(t, "q007_full_cte_join_384k", q007Full, query.QueryOptions{MaxMemoryBytes: 384 << 10, Workers: 4})
+
+		afterDirs, _ := filepath.Glob(filepath.Join(os.TempDir(), "treedb-win-topk-*"))
+		if len(afterDirs) > len(beforeDirs) {
+			t.Fatalf("leaked spill dirs: before=%d after=%d", len(beforeDirs), len(afterDirs))
+		}
+	})
+}
+
+func BenchmarkCB1B16_TypedParallelInt64Top1_200k(b *testing.B) {
+	opts := treedb.OptionsFor(treedb.ProfileDurable, b.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		b.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	db := OpenDB(mgr)
+	b.Cleanup(func() {
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = cleanupDB()
+	})
+
+	if _, err := db.Exec(`CREATE TABLE hits_bench (
+		UserID BIGINT NOT NULL,
+		EventTime BIGINT NOT NULL,
+		WatchID BIGINT NOT NULL,
+		TraficSourceID INT NOT NULL,
+		EventDate TEXT NOT NULL
+	) ENGINE = column`); err != nil {
+		b.Fatalf("CREATE TABLE: %v", err)
+	}
+
+	const totalRows = 200000
+	const numUsers = 10000
+	const batchSize = 4000
+	col, err := mgr.OpenCollection("hits_bench")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+	ids := make([][]byte, 0, batchSize)
+	docs := make([][]byte, 0, batchSize)
+	for i := 0; i < totalRows; i++ {
+		uid := int64(i % numUsers)
+		day := ((i / numUsers) % 10) + 1 // days 1..7 in range, 8..10 out of range
+		et := int64(1372636800 + (totalRows - i))
+		wid := int64(i)
+		src := int64((i % 9) - 1)
+		ids = append(ids, []byte(fmt.Sprintf("r-%06d", i)))
+		docs = append(docs, []byte(fmt.Sprintf(
+			`{"UserID":%d,"EventTime":%d,"WatchID":%d,"TraficSourceID":%d,"EventDate":"2013-07-%02d"}`,
+			uid, et, wid, src, day,
+		)))
+		if len(ids) == batchSize {
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				b.Fatalf("InsertBatch: %v", err)
+			}
+			ids, docs = ids[:0], docs[:0]
+		}
+	}
+
+	q := `SELECT COUNT(*), SUM(TraficSourceID) FROM (
+		SELECT UserID, TraficSourceID,
+			ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY EventTime ASC, WatchID ASC) AS rn
+		FROM hits_bench
+		WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+	) r WHERE r.rn = 1`
+
+	runBench := func(b *testing.B, disableTyped bool) {
+		testDisableTypedInt64Top1.Store(disableTyped)
+		b.Cleanup(func() { testDisableTypedInt64Top1.Store(false) })
+		benchDB := OpenDB(mgr, WithWorkers(8))
+		b.Cleanup(func() { _ = benchDB.Close() })
+		// Warm up caches/column parts once before timing.
+		var warmCnt, warmSum int64
+		if err := benchDB.QueryRow(q).Scan(&warmCnt, &warmSum); err != nil {
+			b.Fatalf("warmup QueryRow: %v", err)
+		}
+		if warmCnt != numUsers {
+			b.Fatalf("warmup row count: got %d, want %d", warmCnt, numUsers)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var cnt, sum int64
+			if err := benchDB.QueryRow(q).Scan(&cnt, &sum); err != nil {
+				b.Fatalf("QueryRow: %v", err)
+			}
+			if cnt != numUsers {
+				b.Fatalf("row count: got %d, want %d", cnt, numUsers)
+			}
+		}
+	}
+
+	b.Run("BoxedPath", func(b *testing.B) { runBench(b, true) })
+	b.Run("TypedParallelPath", func(b *testing.B) { runBench(b, false) })
 }

@@ -33,7 +33,30 @@ const (
 	copyJSONMaxBatchBytes    = 64 << 20 // 64 MiB
 	copyJSONMaxLineBytes     = 16 << 20 // 16 MiB
 	copyJSONReadChunkBytes   = 64 << 10 // 64 KiB
+
+	copyRowValueEstimateBytes = 128 // conservative per-RowValue struct + slice overhead
+	copySliceHeaderBytes      = 24
+	copyAnyElemEstimateBytes  = 32 // conservative interface{} header + string header
 )
+
+func (c *connHandler) copyAdmittedBudget() int64 {
+	if c.srv == nil || c.srv.admission == nil || c.srv.admission.sharedPoolBytes <= 0 {
+		return 0
+	}
+	return c.admittedQueryMaxMem.Load()
+}
+
+func estimateCopyRowSchemaBytes(id []byte, vals []collections.RowValue) int64 {
+	n := int64(2*copySliceHeaderBytes + len(id) + len(vals)*copyRowValueEstimateBytes)
+	for i := range vals {
+		n += int64(len(vals[i].String) + len(vals[i].Bytes) + len(vals[i].Float32Vector)*4)
+	}
+	return n
+}
+
+func copyBudgetExceededError(budget int64) error {
+	return fmt.Errorf("%w: COPY exceeds admitted query memory budget (%d bytes)", query.ErrMemoryLimitExceeded, budget)
+}
 
 var copyJSONIDNeedle = []byte(`"_id"`)
 
@@ -695,6 +718,8 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, tx *stdsql.Tx, co
 	ids := make([][]byte, 0, copyInitialCap)
 	rows := make([][]collections.RowValue, 0, copyInitialCap)
 	maxRows := copyMaxAtomicRows
+	maxMem := c.copyAdmittedBudget()
+	var stagedBytes int64
 
 	stageRow := func(id []byte, vals []collections.RowValue) error {
 		if len(rows) >= maxRows {
@@ -702,6 +727,13 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, tx *stdsql.Tx, co
 				Code:    SQLStateProgramLimitExceeded,
 				Message: fmt.Sprintf("COPY exceeds maximum atomic import limit (%d rows)", maxRows),
 			}
+		}
+		if maxMem > 0 {
+			rowBytes := estimateCopyRowSchemaBytes(id, vals)
+			if rowBytes > maxMem-stagedBytes {
+				return copyBudgetExceededError(maxMem)
+			}
+			stagedBytes += rowBytes
 		}
 		ids = append(ids, id)
 		rows = append(rows, vals)
@@ -802,6 +834,8 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, tx *stdsql.Tx, col
 		docs = make([][]byte, 0, copyInitialCap)
 	}
 	maxRows := copyMaxAtomicRows
+	maxMem := c.copyAdmittedBudget()
+	var stagedBytes int64
 
 	parseErr := readCopyTextLines(stream, c.srv.cfg.MaxFrameBytes, func(fields []copyTextField) error {
 		if len(fields) != numCols {
@@ -815,6 +849,7 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, tx *stdsql.Tx, col
 				}
 			}
 			rowVals := make([]any, numCols)
+			rowBytes := int64(copySliceHeaderBytes + numCols*copyAnyElemEstimateBytes)
 			for i, f := range fields {
 				if i == idColIdx && f.isNull {
 					return &PGError{Code: SQLStateNotNullViolation, Message: "_id cannot be NULL"}
@@ -823,7 +858,14 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, tx *stdsql.Tx, col
 					rowVals[i] = nil
 				} else {
 					rowVals[i] = string(f.data)
+					rowBytes += int64(len(f.data))
 				}
+			}
+			if maxMem > 0 {
+				if rowBytes > maxMem-stagedBytes {
+					return copyBudgetExceededError(maxMem)
+				}
+				stagedBytes += rowBytes
 			}
 			txRows = append(txRows, rowVals)
 			return nil
@@ -862,6 +904,17 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, tx *stdsql.Tx, col
 		}
 		if err != nil {
 			return MapError(err)
+		}
+		if maxMem > 0 {
+			rowBytes := int64(2*copySliceHeaderBytes + len(id) + len(raw))
+			if format == collections.DocumentFormatTemplateV1 {
+				// TemplateV1 retains both raw JSON and encoded docs during flush.
+				rowBytes += int64(copySliceHeaderBytes + len(raw))
+			}
+			if rowBytes > maxMem-stagedBytes {
+				return copyBudgetExceededError(maxMem)
+			}
+			stagedBytes += rowBytes
 		}
 		ids = append(ids, id)
 		docs = append(docs, raw)

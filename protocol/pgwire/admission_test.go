@@ -1,13 +1,16 @@
 package pgwire
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"treedb.dev/query"
+	tdbsql "treedb.dev/sql"
 )
 
 func startAdmissionTestServer(t *testing.T, drv *disconnectTestDriver, maxConcurrent int) (*Server, string) {
@@ -2157,4 +2161,299 @@ func TestPGWire_AdmissionControl_LiveHeapBackpressureAndReclaim(t *testing.T) {
 		t.Fatal("tryAcquire blocked behind synchronous reclaim mutex r.mu")
 	}
 	g3.pressureReclaimer.mu.Unlock()
+}
+
+func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.T) {
+	const (
+		GiB           = int64(1 << 30)
+		baseMaxMem    = (32 * GiB) / 6       // ~5.33 GiB (ClickBench RAM/6)
+		sharedPoolCap = (13056 * GiB) / 1000 // ~13.056 GiB (68% of 19.2 GiB GOMEMLIMIT)
+	)
+	// Nil/zero pool keeps full baseMaxMem.
+	noPool := newQueryAdmissionGate(4)
+	if got := noPool.effectiveMaxMemoryBytes(baseMaxMem); got != baseMaxMem {
+		t.Fatalf("noPool effectiveMaxMemoryBytes=%d want %d", got, baseMaxMem)
+	}
+
+	g := newQueryAdmissionGateWithPool(4, sharedPoolCap)
+	srv := &Server{
+		cfg:       Config{MaxMemoryBytes: baseMaxMem, MaxConcurrentQueries: 4, SharedQueryMemoryPoolBytes: sharedPoolCap},
+		admission: g,
+	}
+	makeConn := func() *connHandler {
+		return &connHandler{srv: srv, session: make(map[string]string)}
+	}
+	effectiveBudget := func(c *connHandler) int64 {
+		v, ok := c.lookupSessionParam("max_memory_bytes")
+		if !ok {
+			return baseMaxMem
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			t.Fatalf("parse max_memory_bytes %q: %v", v, err)
+		}
+		return n
+	}
+
+	// Unadmitted query / probe retains full baseMaxMem (lookup returns false -> engine default).
+	cProbe := makeConn()
+	if v, ok := cProbe.lookupSessionParam("max_memory_bytes"); ok {
+		t.Fatalf("unadmitted lookupSessionParam = (%q, true), want (\"\", false)", v)
+	}
+
+	// Staggered arrival: c1 enters solo and locks full baseMaxMem, then c2..c4 arrive
+	// one-by-one. The reservation ledger must strictly keep sum <= sharedPoolCap.
+	c1, c2, c3, c4, c5 := makeConn(), makeConn(), makeConn(), makeConn(), makeConn()
+	rel1, _, _ := c1.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	if rel1 == nil {
+		t.Fatal("expected rel1")
+	}
+	if b1 := effectiveBudget(c1); b1 != baseMaxMem {
+		t.Fatalf("solo admitted budget=%d want full baseMaxMem=%d", b1, baseMaxMem)
+	}
+	rel2, _, _ := c2.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	b2 := effectiveBudget(c2)
+	rel3, _, _ := c3.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	b3 := effectiveBudget(c3)
+	rel4, _, _ := c4.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	b4 := effectiveBudget(c4)
+	if rel2 == nil || rel3 == nil || rel4 == nil {
+		t.Fatal("expected all 4 concurrent workers to be admitted")
+	}
+	sum := baseMaxMem + b2 + b3 + b4
+	if sum > sharedPoolCap {
+		t.Fatalf("staggered combined budgets %d (%d+%d+%d+%d) exceed shared pool %d", sum, baseMaxMem, b2, b3, b4, sharedPoolCap)
+	}
+	if b2 < 2*GiB || b3 < 2*GiB || b4 < 2*GiB {
+		t.Fatalf("expected non-starved staggered worker budgets >= 2 GiB, got b2=%d b3=%d b4=%d", b2, b3, b4)
+	}
+
+	// Explicit session SET max_memory_bytes below grant takes precedence and uses binary units matching SQL;
+	// explicit session SET above grant cannot exceed the admitted reservation.
+	c1.session["max_memory_bytes"] = "1 MB"
+	if v, ok := c1.lookupSessionParam("max_memory_bytes"); !ok || v != "1048576" {
+		t.Fatalf("explicit session override 1 MB got (%q, %v), want (\"1048576\", true)", v, ok)
+	}
+	c1.session["max_memory_bytes"] = "1GB"
+	if v, ok := c1.lookupSessionParam("max_memory_bytes"); !ok || v != strconv.FormatInt(1<<30, 10) {
+		t.Fatalf("explicit session override 1GB got (%q, %v), want (%d, true)", v, ok, 1<<30)
+	}
+	c1.session["max_memory_bytes"] = strconv.FormatInt(baseMaxMem*2, 10)
+	if v, ok := c1.lookupSessionParam("max_memory_bytes"); !ok || v != strconv.FormatInt(baseMaxMem, 10) {
+		t.Fatalf("explicit session override above grant got (%q, %v), want clamped %d", v, ok, baseMaxMem)
+	}
+	delete(c1.session, "max_memory_bytes")
+
+	// Releasing c1 replenishes budget for c5 without double-counting on double-release.
+	rel1()
+	rel1()
+	rel5, _, _ := c5.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	if rel5 == nil {
+		t.Fatal("expected rel5 after releasing c1")
+	}
+	b5 := effectiveBudget(c5)
+	if b2+b3+b4+b5 > sharedPoolCap {
+		t.Fatalf("replenished sum %d exceeds shared pool %d", b2+b3+b4+b5, sharedPoolCap)
+	}
+
+	// Release all workers -> activeAdmitted == 0 and reservedBytes == 0.
+	rel5()
+	rel4()
+	rel3()
+	rel2()
+	if got := g.activeAdmitted.Load(); got != 0 {
+		t.Fatalf("activeAdmitted after releasing all = %d, want 0", got)
+	}
+	g.poolMu.Lock()
+	rem := g.reservedBytes
+	g.poolMu.Unlock()
+	if rem != 0 {
+		t.Fatalf("reservedBytes after releasing all = %d, want 0", rem)
+	}
+
+	// Exhausted pool waits for release (or ctx cancellation) instead of granting 1 byte.
+	tightPool := newQueryAdmissionGateWithPool(2, 4*GiB)
+	tightSrv := &Server{
+		cfg:       Config{MaxMemoryBytes: 5 * GiB, MaxConcurrentQueries: 2, SharedQueryMemoryPoolBytes: 4 * GiB},
+		admission: tightPool,
+	}
+	t1 := &connHandler{srv: tightSrv, session: make(map[string]string)}
+	t2 := &connHandler{srv: tightSrv, session: map[string]string{"max_memory_bytes": "DEFAULT"}}
+	tRel1, _, _ := t1.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	if tRel1 == nil {
+		t.Fatal("expected tRel1")
+	}
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	t2Done := make(chan int64, 1)
+	go func() {
+		r, aErr, _ := t2.acquireQueryAdmission(waitCtx, "SELECT * FROM hits")
+		if aErr != nil || r == nil {
+			t2Done <- -1
+			return
+		}
+		v, ok := t2.lookupSessionParam("max_memory_bytes")
+		if !ok {
+			t2Done <- 5 * GiB
+		} else {
+			n, _ := strconv.ParseInt(v, 10, 64)
+			t2Done <- n
+		}
+		r()
+	}()
+	// Must NOT complete while t1 holds the entire 4 GiB pool.
+	select {
+	case got := <-t2Done:
+		cancelWait()
+		tRel1()
+		t.Fatalf("t2 unexpectedly proceeded while pool exhausted (budget=%d)", got)
+	case <-time.After(40 * time.Millisecond):
+	}
+	// Release t1 -> t2 wakes and receives the full 4 GiB pool (ignoring DEFAULT override).
+	tRel1()
+	select {
+	case got := <-t2Done:
+		cancelWait()
+		if got != 4*GiB {
+			t.Fatalf("t2 budget after wait = %d, want %d (DEFAULT ignored)", got, 4*GiB)
+		}
+	case <-time.After(2 * time.Second):
+		cancelWait()
+		t.Fatal("t2 did not wake after t1 released pool")
+	}
+
+	// Zero-charge release must never decrement or clear a live peer's reservation.
+	zPool := newQueryAdmissionGateWithPool(2, 4*GiB)
+	zSrv := &Server{
+		cfg:       Config{MaxMemoryBytes: 0, MaxConcurrentQueries: 2, SharedQueryMemoryPoolBytes: 4 * GiB},
+		admission: zPool,
+	}
+	zc := &connHandler{srv: zSrv, session: map[string]string{"max_memory_bytes": "2 GiB"}}
+	zRel, _, _ := zc.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	if zRel == nil {
+		t.Fatal("expected zRel")
+	}
+	zPool.releaseQueryBudget(0)
+	zPool.poolMu.Lock()
+	zCnt, zBytes := zPool.reservedCount, zPool.reservedBytes
+	zPool.poolMu.Unlock()
+	if zCnt != 1 || zBytes != 2*GiB {
+		t.Fatalf("zero-charge release corrupted peer ledger: count=%d bytes=%d want (1, %d)", zCnt, zBytes, 2*GiB)
+	}
+	zRel()
+
+	// Suspended portal retains its pool reservation when execution slot releases,
+	// reuses it on resume without deadlocking, and frees it on closeRows().
+	pPool := newQueryAdmissionGateWithPool(2, 4*GiB)
+	pSrv := &Server{
+		cfg:       Config{MaxMemoryBytes: 4 * GiB, MaxConcurrentQueries: 2, SharedQueryMemoryPoolBytes: 4 * GiB},
+		admission: pPool,
+	}
+	pc := &connHandler{srv: pSrv, session: make(map[string]string), portals: make(map[string]*portal)}
+	p := &portal{owner: pc}
+	pc.portals["p1"] = p
+	pRel, _, _ := pc.acquireQueryAdmissionForPortal(context.Background(), "SELECT * FROM hits", p)
+	if pRel == nil {
+		t.Fatal("expected pRel")
+	}
+	pRel() // Simulate PortalSuspended releasing execution slot while cursor remains open.
+	pPool.poolMu.Lock()
+	heldBytes, heldCnt := pPool.reservedBytes, pPool.reservedCount
+	pPool.poolMu.Unlock()
+	if heldCnt != 1 || heldBytes != 4*GiB {
+		t.Fatalf("suspended portal dropped reservation: count=%d bytes=%d want (1, %d)", heldCnt, heldBytes, 4*GiB)
+	}
+	// Resuming the suspended portal reuses its held grant without blocking.
+	pRel2, aErr2, _ := pc.acquireQueryAdmissionForPortal(context.Background(), "SELECT * FROM hits", p)
+	if aErr2 != nil || pRel2 == nil {
+		t.Fatalf("resume suspended portal failed: relNil=%v err=%v", pRel2 == nil, aErr2)
+	}
+	pRel2()
+	// A second distinct portal on the same connection must NOT bypass reservation or deadlock.
+	pOther := &portal{owner: pc}
+	p.directRows = &tdbsql.DirectRows{} // mark p as open on pc
+	pOtherRel, pOtherErr, _ := pc.acquireQueryAdmissionForPortal(context.Background(), "SELECT * FROM hits", pOther)
+	p.directRows = nil
+	if pOtherRel != nil || !errors.Is(pOtherErr, query.ErrMemoryLimitExceeded) {
+		if pOtherRel != nil {
+			pOtherRel()
+		}
+		t.Fatalf("second portal while pool exhausted by own portal = (relNil=%v, err=%v), want ErrMemoryLimitExceeded", pOtherRel == nil, pOtherErr)
+	}
+	// closeRows() releases the pool reservation idempotently.
+	p.closeRows()
+	p.closeRows()
+	pPool.poolMu.Lock()
+	afterBytes, afterCnt := pPool.reservedBytes, pPool.reservedCount
+	pPool.poolMu.Unlock()
+	if afterCnt != 0 || afterBytes != 0 {
+		t.Fatalf("closeRows leaked reservation: count=%d bytes=%d want (0, 0)", afterCnt, afterBytes)
+	}
+}
+
+func TestPGWire_CopyFromStdin_EnforcesSharedPoolGrant(t *testing.T) {
+	const poolBytes = 1024
+	env := startTestServer(t, Config{
+		DefaultEngine:              "row",
+		MaxConcurrentQueries:       2,
+		MaxMemoryBytes:             poolBytes,
+		SharedQueryMemoryPoolBytes: poolBytes,
+	})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE cp_budget_row (id bigint NOT NULL PRIMARY KEY, name text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE row table: %v", res.err)
+	}
+	if res := c.simpleQuery(`CREATE TABLE cp_budget_doc (_id text, body text)`); res.err != nil {
+		t.Fatalf("CREATE doc table: %v", res.err)
+	}
+
+	// Row-schema COPY exceeding the 1024-byte grant must fail before publishing rows.
+	_ = c.writeMsg(msgQuery, append([]byte("COPY cp_budget_row FROM STDIN (FORMAT text)"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+	var buf bytes.Buffer
+	big := strings.Repeat("x", 400)
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&buf, "%d\t%s\n", i, big)
+	}
+	_ = c.writeMsg(msgCopyData, buf.Bytes())
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("row COPY expected ErrorResponse on budget exceeded, got typ=%q err=%v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); !strings.Contains(pgErr.Message, "admitted query memory budget") {
+		t.Fatalf("row COPY unexpected error: %+v", pgErr)
+	}
+	expectReady(t, c, 'I')
+	if res := c.simpleQuery("SELECT COUNT(*) FROM cp_budget_row"); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("row COPY expected 0 rows after budget failure, got %+v", res)
+	}
+
+	// Document COPY exceeding the 1024-byte grant must fail before publishing rows.
+	_ = c.writeMsg(msgQuery, append([]byte("COPY cp_budget_doc (_id, body) FROM STDIN (FORMAT text)"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+	buf.Reset()
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&buf, "d%d\t%s\n", i, big)
+	}
+	_ = c.writeMsg(msgCopyData, buf.Bytes())
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("doc COPY expected ErrorResponse on budget exceeded, got typ=%q err=%v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); !strings.Contains(pgErr.Message, "admitted query memory budget") {
+		t.Fatalf("doc COPY unexpected error: %+v", pgErr)
+	}
+	expectReady(t, c, 'I')
+	if res := c.simpleQuery("SELECT COUNT(*) FROM cp_budget_doc"); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("doc COPY expected 0 rows after budget failure, got %+v", res)
+	}
 }

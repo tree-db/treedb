@@ -821,6 +821,8 @@ func (c *connHandler) handleCopyRowSchemaDirectTx(ctx context.Context, schema *c
 	ids := make([][]byte, 0, copyInitialCap)
 	rows := make([][]collections.RowValue, 0, copyInitialCap)
 	maxRows := copyMaxAtomicRows
+	maxMem := c.copyAdmittedBudget()
+	var stagedBytes int64
 
 	stageRow := func(id []byte, vals []collections.RowValue) error {
 		if len(rows) >= maxRows {
@@ -828,6 +830,13 @@ func (c *connHandler) handleCopyRowSchemaDirectTx(ctx context.Context, schema *c
 				Code:    SQLStateProgramLimitExceeded,
 				Message: fmt.Sprintf("COPY exceeds maximum atomic import limit (%d rows)", maxRows),
 			}
+		}
+		if maxMem > 0 {
+			rowBytes := estimateCopyRowSchemaBytes(id, vals)
+			if rowBytes > maxMem-stagedBytes {
+				return copyBudgetExceededError(maxMem)
+			}
+			stagedBytes += rowBytes
 		}
 		ids = append(ids, id)
 		rows = append(rows, vals)
@@ -914,6 +923,8 @@ func (c *connHandler) handleCopyDocumentDirectTx(ctx context.Context, spec *copy
 	defer stopCancel()
 	txRows := make([][]any, 0, copyInitialCap)
 	maxRows := copyMaxAtomicRows
+	maxMem := c.copyAdmittedBudget()
+	var stagedBytes int64
 
 	parseErr := readCopyTextLines(stream, c.srv.cfg.MaxFrameBytes, func(fields []copyTextField) error {
 		if len(fields) != numCols {
@@ -926,6 +937,7 @@ func (c *connHandler) handleCopyDocumentDirectTx(ctx context.Context, spec *copy
 			}
 		}
 		rowVals := make([]any, numCols)
+		rowBytes := int64(copySliceHeaderBytes + numCols*copyAnyElemEstimateBytes)
 		for i, f := range fields {
 			if i == idColIdx && f.isNull {
 				return &PGError{Code: SQLStateNotNullViolation, Message: "_id cannot be NULL"}
@@ -934,7 +946,14 @@ func (c *connHandler) handleCopyDocumentDirectTx(ctx context.Context, spec *copy
 				rowVals[i] = nil
 			} else {
 				rowVals[i] = string(f.data)
+				rowBytes += int64(len(f.data))
 			}
+		}
+		if maxMem > 0 {
+			if rowBytes > maxMem-stagedBytes {
+				return copyBudgetExceededError(maxMem)
+			}
+			stagedBytes += rowBytes
 		}
 		txRows = append(txRows, rowVals)
 		return nil

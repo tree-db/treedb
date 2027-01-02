@@ -55,6 +55,14 @@ type Config struct {
 	// transaction-control statements always bypass the gate.
 	MaxConcurrentQueries int
 
+	// SharedQueryMemoryPoolBytes sets an optional process-wide query memory pool
+	// ceiling in bytes shared across concurrently admitted heavy queries. When
+	// > 0 and active admitted queries >= 2, each admitted query without an
+	// explicit session SET max_memory_bytes override is capped to
+	// min(MaxMemoryBytes, SharedQueryMemoryPoolBytes / activeAdmitted). A solo
+	// admitted query (or unadmitted lightweight statement) keeps MaxMemoryBytes.
+	SharedQueryMemoryPoolBytes int64
+
 	// SQLOptions are forwarded to tdbsql.OpenDB when DB is nil.
 	SQLOptions []tdbsql.Option
 
@@ -141,7 +149,7 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 		db:        db,
 		ownsDB:    ownsDB,
 		cfg:       cfg,
-		admission: newQueryAdmissionGate(cfg.MaxConcurrentQueries),
+		admission: newQueryAdmissionGateWithPool(cfg.MaxConcurrentQueries, cfg.SharedQueryMemoryPoolBytes),
 		baseCtx:   ctx,
 		cancelFn:  cancel,
 		conns:     make(map[net.Conn]struct{}),
@@ -590,6 +598,8 @@ type portal struct {
 	rowCancel        context.CancelFunc
 	rowCancelID      uint64
 	savepointDepth   int
+	budgetRelease    func()
+	budgetGrant      int64
 }
 
 func (p *portal) materializeArgs() {
@@ -663,6 +673,17 @@ func (p *portal) closeRows() {
 		}
 		rowCancel()
 	}
+	p.releaseBudget()
+}
+
+func (p *portal) releaseBudget() {
+	if p == nil || p.budgetRelease == nil {
+		return
+	}
+	rel := p.budgetRelease
+	p.budgetRelease = nil
+	p.budgetGrant = 0
+	rel()
 }
 
 const (
@@ -730,6 +751,7 @@ type connHandler struct {
 	searchPathTouched   bool
 	inImplicitBatch     bool
 	oomNotified         bool
+	admittedQueryMaxMem atomic.Int64
 	localSessionUndo    []localSessionUndoEntry
 	dbName              string
 	rawBaseCtx          context.Context
@@ -1685,6 +1707,10 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 }
 
 func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (release func(), sqlErr error, wireErr error) {
+	return c.acquireQueryAdmissionForPortal(ctx, sql, nil)
+}
+
+func (c *connHandler) acquireQueryAdmissionForPortal(ctx context.Context, sql string, p *portal) (release func(), sqlErr error, wireErr error) {
 	// Active explicit or implicit transactions (and sessions holding
 	// transaction- or session-scoped advisory locks) may already hold locks
 	// that another admitted query is waiting on; bypass the admission queue to
@@ -1695,19 +1721,74 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 	if isLightweightAdmissionBypassSQL(sql) {
 		return nil, nil, nil
 	}
+	// Only a portal that already owns a reservation reuses it when resuming;
+	// new portals and simple queries must reserve from the pool normally.
+	skipPoolReserve := p != nil && (p.rows != nil || p.directRows != nil || p.budgetRelease != nil)
 	var (
-		rel func()
-		err error
-		ok  bool
+		rel           func()
+		err           error
+		ok            bool
+		grantedMaxMem int64
+		chargedMaxMem int64
+		flushed       bool
 	)
-	if rel, err, ok = c.srv.admission.tryAcquire(ctx); !ok && err == nil {
-		if wErr := c.flushBufferedReplies(); wErr != nil {
-			return nil, nil, wErr
-		}
-		rel, err = c.srv.admission.acquireBlocking(ctx)
+	requestedMaxMem := c.srv.cfg.MaxMemoryBytes
+	if requestedMaxMem <= 0 && c.srv.admission.sharedPoolBytes > 0 {
+		requestedMaxMem = query.DefaultMaxMemoryBytes
 	}
-	if err != nil || rel == nil {
-		return rel, err, nil
+	if raw, ok := c.session["max_memory_bytes"]; ok && !strings.EqualFold(strings.TrimSpace(raw), "default") {
+		if parsed, pErr := parseSessionMemoryBytes(raw); pErr == nil && parsed > 0 {
+			requestedMaxMem = parsed
+		}
+	}
+	for {
+		if rel, err, ok = c.srv.admission.tryAcquire(ctx); !ok && err == nil {
+			if !flushed {
+				if wErr := c.flushBufferedReplies(); wErr != nil {
+					return nil, nil, wErr
+				}
+				flushed = true
+			}
+			rel, err = c.srv.admission.acquireBlocking(ctx)
+		}
+		if err != nil || rel == nil {
+			return rel, err, nil
+		}
+		if skipPoolReserve {
+			if p != nil && p.budgetGrant > 0 {
+				grantedMaxMem = p.budgetGrant
+			}
+			break
+		}
+		waitCh := c.srv.admission.poolWaitCh()
+		grantedMaxMem, chargedMaxMem, ok = c.srv.admission.tryReserveQueryBudget(requestedMaxMem)
+		if ok {
+			break
+		}
+		// Shared query memory pool is currently exhausted; release the permit.
+		rel()
+		// Never wait on memory held by another open portal on this same
+		// single-threaded connection, which could not process Close/Sync.
+		if c.hasOtherOpenPortal(p) {
+			return nil, fmt.Errorf("%w: shared query memory pool exhausted while another portal is open on this connection", query.ErrMemoryLimitExceeded), nil
+		}
+		// Wait on poolWaitCh (never woken by our own permit release) until
+		// another query releases its reservation or ctx cancels.
+		if !flushed {
+			if wErr := c.flushBufferedReplies(); wErr != nil {
+				return nil, nil, wErr
+			}
+			flushed = true
+		}
+		var done <-chan struct{}
+		if ctx != nil {
+			done = ctx.Done()
+		}
+		select {
+		case <-waitCh:
+		case <-done:
+			return nil, ctx.Err(), nil
+		}
 	}
 	// Proactively shed cold block-cache entries across all host sizes and
 	// admission capacities whenever runtime memory exceeds 65% of GOMEMLIMIT,
@@ -1720,9 +1801,27 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 		c.srv.admission.reclaimPendingOrPressure()
 	}
 	origRel := rel
+	var budgetRel func()
+	if !skipPoolReserve && (grantedMaxMem > 0 || chargedMaxMem > 0) {
+		var budgetReleased atomic.Bool
+		budgetRel = func() {
+			if budgetReleased.CompareAndSwap(false, true) {
+				c.srv.admission.releaseQueryBudget(chargedMaxMem)
+			}
+		}
+		if p != nil {
+			p.budgetRelease = budgetRel
+			p.budgetGrant = grantedMaxMem
+		}
+	}
 	var released atomic.Bool
+	c.admittedQueryMaxMem.Store(grantedMaxMem)
 	rel = func() {
 		if released.CompareAndSwap(false, true) {
+			c.admittedQueryMaxMem.Store(0)
+			if p == nil && budgetRel != nil {
+				budgetRel()
+			}
 			defer origRel()
 			collections.TrimGlobalColumnBlockCacheForPressure()
 			c.srv.admission.reclaimPendingOrPressure()
@@ -2454,7 +2553,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.writeCommandComplete(ps.tag)
 		}
 		if c.srv.admission != nil {
-			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			release, aErr, wErr := c.acquireQueryAdmissionForPortal(ctx, ps.rawSQL, p)
 			if wErr != nil {
 				return wErr
 			}
@@ -2464,6 +2563,11 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			if release != nil {
 				defer release()
 			}
+			defer func() {
+				if p.rows == nil && p.directRows == nil {
+					p.releaseBudget()
+				}
+			}()
 		}
 		c.ensureImplicitAdvScope()
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
@@ -2660,7 +2764,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.writeCommandComplete(ps.tag)
 		}
 		if c.srv.admission != nil {
-			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			release, aErr, wErr := c.acquireQueryAdmissionForPortal(ctx, ps.rawSQL, p)
 			if wErr != nil {
 				return wErr
 			}
@@ -2670,6 +2774,11 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			if release != nil {
 				defer release()
 			}
+			defer func() {
+				if p.rows == nil && p.directRows == nil {
+					p.releaseBudget()
+				}
+			}()
 		}
 		c.ensureImplicitAdvScope()
 		startedImplicit, err := c.ensureImplicitDMLTx(c.sqlPreparedTarget(ps.ast))
@@ -4211,9 +4320,60 @@ func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 			return "on", true
 		}
 		return "off", true
+	case "max_memory_bytes":
+		if granted := c.admittedQueryMaxMem.Load(); granted > 0 {
+			if v, ok := c.session[param]; ok && !strings.EqualFold(strings.TrimSpace(v), "default") {
+				if parsed, pErr := parseSessionMemoryBytes(v); pErr == nil && parsed > 0 && parsed <= granted {
+					return strconv.FormatInt(parsed, 10), true
+				}
+			}
+			return strconv.FormatInt(granted, 10), true
+		}
+		if v, ok := c.session[param]; ok && !strings.EqualFold(strings.TrimSpace(v), "default") {
+			return v, true
+		}
+		return "", false
 	}
 	v, ok := c.session[param]
 	return v, ok
+}
+
+func parseSessionMemoryBytes(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return 0, strconv.ErrSyntax
+	}
+	// Match sql.parseMemoryBytesValue exactly (binary multipliers for KB/MB/GB).
+	upper := strings.ToUpper(s)
+	mult := int64(1)
+	numStr := upper
+	switch {
+	case strings.HasSuffix(upper, "GIB"):
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-3]), 1<<30
+	case strings.HasSuffix(upper, "GB"):
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-2]), 1<<30
+	case strings.HasSuffix(upper, "MIB"):
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-3]), 1<<20
+	case strings.HasSuffix(upper, "MB"):
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-2]), 1<<20
+	case strings.HasSuffix(upper, "KIB"):
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-3]), 1<<10
+	case strings.HasSuffix(upper, "KB"):
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-2]), 1<<10
+	case strings.HasSuffix(upper, "B") && len(upper) > 1:
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-1]), 1
+	}
+	n, err := strconv.ParseInt(numStr, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, strconv.ErrSyntax
+	}
+	if mult > 1 && n > math.MaxInt64/mult {
+		return 0, strconv.ErrRange
+	}
+	return n * mult, nil
 }
 
 func (c *connHandler) findSessionKey(key string) (actualKey, val string, found bool) {
